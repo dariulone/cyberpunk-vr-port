@@ -23,12 +23,18 @@ pub struct Launcher {
     pub custom_res: i32,
     /// 0: the launcher chose the desktop game; the plugin declines to load.
     pub vr_enabled: i32,
-    /// cvr::MonitorOutput: 0 the game's output, 1 the left eye, 2 the right eye.
+    /// cvr::MonitorOutput: 0 the game's output, 1 the left eye, 2 the right eye; 3, 4 and 5 the same in an ordinary
+    /// window the player sizes (desktop_window.rs).
     pub monitor_output: i32,
     /// The launcher's weapon-plane pick, until the live ini has saved it; -1 uses xr_weapon_plane_as_scene.
     pub weapon_plane: i32,
     /// How the VR menu is called (MENU_CALL_*): the right hand's swipe down with its modifier.
     pub menu_call: i32,
+    /// The windowed outputs' window (desktop_window.rs): its restored rectangle (x, y, width, height; zero until
+    /// first placed), maximised, borderless fullscreen.
+    pub desktop_rect: [i32; 4],
+    pub desktop_maximized: i32,
+    pub desktop_fullscreen: i32,
 }
 
 /// Before the file says otherwise.
@@ -44,6 +50,9 @@ pub const DEFAULTS: Launcher = Launcher {
     monitor_output: 0,
     weapon_plane: -1,
     menu_call: MENU_CALL_AUTO,
+    desktop_rect: [0; 4],
+    desktop_maximized: 0,
+    desktop_fullscreen: 0,
 };
 
 /// g_launcherVrEnabled, cvr::GetMonitorOutput, g_pendingLauncherWeaponPlane, g_launcherCustomRes (main's VrCore.cpp and
@@ -82,7 +91,15 @@ pub fn menu_call_effective() -> i32 {
 
 /// cvr::ParseMonitorOutput: missing and unrecognized values use the game's output.
 pub fn parse_monitor_output(value: i32) -> i32 {
-    if value == 1 || value == 2 { value } else { 0 }
+    if (0..=5).contains(&value) { value } else { 0 }
+}
+/// The picture a monitor_output shows: 0 the game's output, 1 the left eye, 2 the right eye.
+pub fn monitor_output_eye(value: i32) -> i32 {
+    parse_monitor_output(value) % 3
+}
+/// A monitor_output in an ordinary window (desktop_window.rs), not the window the port fits to its monitor.
+pub fn monitor_output_windowed(value: i32) -> bool {
+    parse_monitor_output(value) >= 3
 }
 
 /// `sscanf_s(line, "key=%d")` or `"key = %d"`, as the C++ loop tried both.
@@ -119,6 +136,11 @@ pub unsafe fn parse_line(line: *const c_char, l: &mut Launcher) {
             l.weapon_plane = (v != 0) as i32;
         } else if crt::scan(line, c"menu_call = %d", &[crt::ptr(&mut v)]) == 1 {
             l.menu_call = parse_menu_call(v);
+        } else if crt::scan(line, c"desktop_window_rect = %d,%d,%d,%d", &[crt::ptr(&mut l.desktop_rect[0]), crt::ptr(&mut l.desktop_rect[1]), crt::ptr(&mut l.desktop_rect[2]), crt::ptr(&mut l.desktop_rect[3])]) == 4 {
+        } else if crt::scan(line, c"desktop_maximized = %d", &[crt::ptr(&mut v)]) == 1 {
+            l.desktop_maximized = (v != 0) as i32;
+        } else if crt::scan(line, c"desktop_fullscreen = %d", &[crt::ptr(&mut v)]) == 1 {
+            l.desktop_fullscreen = (v != 0) as i32;
         } else if let Some(v) = key(line, c"launcher_delay_ms=%d", c"launcher_delay_ms = %d") {
             l.delay_ms = v.clamp(0, 10000);
         } else if let Some(v) = key(line, c"show_launcher=%d", c"show_launcher = %d") {
@@ -144,8 +166,18 @@ pub unsafe fn parse_line(line: *const c_char, l: &mut Launcher) {
 /// The file as `SaveLauncherConfig` writes it.
 pub fn text(l: &Launcher) -> String {
     let plane = if l.weapon_plane >= 0 { format!("weapon_plane={}\n", l.weapon_plane) } else { String::new() };
+    // The windowed outputs' window, once it has been placed.
+    let r = l.desktop_rect;
+    let desktop = if r != [0; 4] || l.desktop_maximized != 0 || l.desktop_fullscreen != 0 {
+        format!(
+            "desktop_window_rect={},{},{},{}\ndesktop_maximized={}\ndesktop_fullscreen={}\n",
+            r[0], r[1], r[2], r[3], l.desktop_maximized, l.desktop_fullscreen
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "width={}\nheight={}\nhmd_type={}\ncustom_res={}\ndebug={}\nshow_launcher={}\nvr_enabled={}\nmonitor_output={}\nmenu_call={}\n{plane}launcher_delay_ms={}\n",
+        "width={}\nheight={}\nhmd_type={}\ncustom_res={}\ndebug={}\nshow_launcher={}\nvr_enabled={}\nmonitor_output={}\nmenu_call={}\n{plane}{desktop}launcher_delay_ms={}\n",
         l.width, l.height, l.hmd_type, l.custom_res, l.debug, l.show, l.vr_enabled, l.monitor_output, l.menu_call, l.delay_ms
     )
 }
@@ -229,6 +261,9 @@ unsafe fn read(g: &Globals) -> Launcher {
             monitor_output: MONITOR_OUTPUT.load(Ordering::Relaxed),
             weapon_plane: PENDING_WEAPON_PLANE.load(Ordering::Relaxed),
             menu_call: MENU_CALL.load(Ordering::Relaxed),
+            desktop_rect: core::array::from_fn(|i| crate::desktop_window::RECT_SAVED[i].load(Ordering::Relaxed)),
+            desktop_maximized: crate::desktop_window::MAXIMIZED.load(Ordering::Relaxed),
+            desktop_fullscreen: crate::desktop_window::FULLSCREEN_SAVED.load(Ordering::Relaxed),
         }
     }
 }
@@ -249,6 +284,11 @@ unsafe fn write(g: &Globals, l: &Launcher) {
     MONITOR_OUTPUT.store(l.monitor_output, Ordering::Relaxed);
     PENDING_WEAPON_PLANE.store(l.weapon_plane, Ordering::Relaxed);
     MENU_CALL.store(l.menu_call, Ordering::Relaxed);
+    for (slot, v) in crate::desktop_window::RECT_SAVED.iter().zip(l.desktop_rect) {
+        slot.store(v, Ordering::Relaxed);
+    }
+    crate::desktop_window::MAXIMIZED.store(l.desktop_maximized, Ordering::Relaxed);
+    crate::desktop_window::FULLSCREEN_SAVED.store(l.desktop_fullscreen, Ordering::Relaxed);
 }
 
 /// LoadLauncherConfig: the defaults, then the file's lines over them (a missing file leaves the defaults).
@@ -365,5 +405,20 @@ mod tests {
         );
         let l = Launcher { weapon_plane: 0, monitor_output: 1, ..l };
         assert!(text(&l).contains("monitor_output=1\nmenu_call=0\nweapon_plane=0\nlauncher_delay_ms"));
+        // the windowed outputs' window, once placed, before the delay; read back as written
+        let l = Launcher { monitor_output: 4, desktop_rect: [-10, 20, 1280, 720], desktop_maximized: 1, ..l };
+        let written = text(&l);
+        assert!(written.contains("weapon_plane=0\ndesktop_window_rect=-10,20,1280,720\ndesktop_maximized=1\ndesktop_fullscreen=0\nlauncher_delay_ms"));
+        let lines: Vec<std::ffi::CString> = written.lines().map(|s| std::ffi::CString::new(format!("{s}\n")).unwrap()).collect();
+        let refs: Vec<&CStr> = lines.iter().map(|c| c.as_c_str()).collect();
+        assert_eq!(parse(&refs), l);
+    }
+
+    #[test]
+    fn the_windowed_outputs_show_the_same_pictures() {
+        assert_eq!((0..6).map(monitor_output_eye).collect::<Vec<_>>(), [0, 1, 2, 0, 1, 2]);
+        assert_eq!((0..6).map(monitor_output_windowed).collect::<Vec<_>>(), [false, false, false, true, true, true]);
+        assert_eq!(parse(&[c"monitor_output=5\n"]).monitor_output, 5);
+        assert_eq!(parse(&[c"monitor_output=6\n"]).monitor_output, 0);
     }
 }

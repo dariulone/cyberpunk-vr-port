@@ -1991,7 +1991,8 @@ unsafe fn create(hwnd: HWND) {
         fy += px(64);
         RC_LABEL_MONITOR.set(RECT { left: feature_left, top: fy, right: feature_right, bottom: fy + px(18) });
         H_MONITOR.set(make_combo(hwnd, ID_COMBO_MONITOR, feature_left, fy + px(26), feature_right - feature_left));
-        for label in ["Default", "Left eye", "Right eye"] {
+        // The item's index is monitor_output: the same three pictures again in an ordinary window (desktop_window.rs).
+        for label in ["Default", "Left eye", "Right eye", "Default (Windowed)", "Left eye (Windowed)", "Right eye (Windowed)"] {
             let label = wide(label);
             send(H_MONITOR.get(), CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
         }
@@ -2745,7 +2746,7 @@ mod window_tests {
                 }
                 6 => {
                     let monitor = item(window, ID_COMBO_MONITOR);
-                    check(send(monitor, CB_GETCOUNT, 0, 0) == 3 && send(monitor, CB_GETCURSEL, 0, 0) == 0 && combo_text(monitor, 1) == "Left eye" && combo_text(monitor, 2) == "Right eye", "monitor choices missing")?;
+                    check(send(monitor, CB_GETCOUNT, 0, 0) == 6 && send(monitor, CB_GETCURSEL, 0, 0) == 0 && combo_text(monitor, 1) == "Left eye" && combo_text(monitor, 2) == "Right eye" && combo_text(monitor, 3) == "Default (Windowed)" && combo_text(monitor, 4) == "Left eye (Windowed)" && combo_text(monitor, 5) == "Right eye (Windowed)", "monitor choices missing")?;
                     send(monitor, CB_SETCURSEL, 1, 0);
                     // OWN SIZES (engine stereo): typed sides, a typed aspect, - / +, the slider's keys, the switches
                     select_hmd(window, 2); // Quest 3

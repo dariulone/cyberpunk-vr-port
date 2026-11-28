@@ -10,6 +10,7 @@ pub mod first_launch;
 pub mod game_settings;
 pub mod hud_layout;
 pub mod json;
+pub mod desktop_window;
 pub mod launcher;
 pub mod launcher_dialog;
 pub mod launcher_presets;

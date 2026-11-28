@@ -192,8 +192,15 @@ pub fn monitor_window_rect(hwnd: HWND) -> Option<(RECT, RECT, RECT)> {
         Some((window, mi.rcMonitor, desired))
     }
 }
-/// A window size set in the launcher that differs from the render size is the player's; leave it alone.
+/// The launcher's windowed outputs (cvr_settings::desktop_window): the window is the player's. Set by the present
+/// before each render.
+pub static PLAYER_WINDOW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// A window size set in the launcher that differs from the render size is the player's; leave it alone. So is the
+/// windowed outputs' window (PLAYER_WINDOW).
 fn uses_automatic_desktop_window() -> bool {
+    if PLAYER_WINDOW.load(Ordering::Relaxed) {
+        return false;
+    }
     let window_width = query(&WINDOW_WIDTH);
     window_width == 0 || window_width == query(&DISPLAY_WIDTH)
 }

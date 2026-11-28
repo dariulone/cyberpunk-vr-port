@@ -1827,9 +1827,10 @@ static DESKTOP_EYE_CLEAR_HEAP: std::sync::Mutex<Option<windows::Win32::Graphics:
 pub fn release_desktop_eye_heap() {
     *DESKTOP_EYE_CLEAR_HEAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
-/// The launcher's MONITOR OUTPUT: 0 the game's output, 1 the left eye, 2 the right eye (cvr_settings::launcher).
+/// The launcher's MONITOR OUTPUT: 0 the game's output, 1 the left eye, 2 the right eye -- windowed or not
+/// (cvr_settings::launcher).
 pub fn monitor_eye() -> Option<u32> {
-    match cvr_settings::launcher::MONITOR_OUTPUT.load(core::sync::atomic::Ordering::Relaxed) {
+    match cvr_settings::launcher::monitor_output_eye(cvr_settings::launcher::MONITOR_OUTPUT.load(core::sync::atomic::Ordering::Relaxed)) {
         1 => Some(0),
         2 => Some(1),
         _ => None,

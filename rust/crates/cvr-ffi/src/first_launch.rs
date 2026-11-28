@@ -60,19 +60,19 @@ pub extern "C" fn cvr_launch_window_mode_apply() {
     if !exists(&player) {
         return; // the game writes it first
     }
-    let set = game_settings::set(
-        &wide(&player),
-        b"/video/display",
-        b"WindowMode",
-        b"BorderlessWindowed",
-        1,
-    );
+    // The launcher's windowed outputs (cvr_settings::desktop_window) start in the game's Windowed mode instead: a
+    // framed window the player sizes, which the port then leaves alone. The plugin's load shows the launcher first
+    // (choose_vr_launch), so this is the choice just made.
+    let free = cvr_settings::desktop_window::free();
+    let (mode, index): (&[u8], i32) = if free { (b"Windowed", 0) } else { (b"BorderlessWindowed", 1) };
+    let set = game_settings::set(&wide(&player), b"/video/display", b"WindowMode", mode, index);
     if !set.ok {
         log!("WindowMode: {} -- left as it is\n", set.error);
     } else if set.changed {
         log!(
-            "WindowMode: {} -> BorderlessWindowed for this launch\n",
-            String::from_utf8_lossy(&set.previous)
+            "WindowMode: {} -> {} for this launch\n",
+            String::from_utf8_lossy(&set.previous),
+            String::from_utf8_lossy(mode)
         );
     }
 }
