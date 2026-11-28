@@ -48,10 +48,10 @@ pub unsafe extern "C" fn OnSettingsResCallback(settings_ptr: *mut c_void) {
     if changed {
         let (mut forced_w, mut forced_h) = (0u32, 0u32);
         cvr_cpp_forced_render_size(&mut forced_w, &mut forced_h);
-        super::env::log(&format!(
+        cvr_host::vlog_to!(super::env::log,
             "SettingsRes hook: ptr={settings:016X} active={}x{} target={}x{} forced={forced_w}x{forced_h}\n",
             now[0], now[1], now[2], now[3]
-        ));
+        );
     }
 }
 

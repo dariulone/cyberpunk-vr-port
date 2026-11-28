@@ -266,12 +266,12 @@ pub unsafe extern "C" fn cvr_reuse_reflection_probes(a1: *mut c_void, a2: *mut c
             }
         }
         let vrcam = g_vrcam_ctx_key.load(SeqCst);
-        stereo_log(&format!(
+        cvr_host::vlog_to!(stereo_log,
             "[probes] first entry: a2={:016X} ctx=*(a2+0x18)={ctx:016X} key={key:X} vrcamKey={vrcam:X} match={} mode={}",
             a2 as usize,
             (ctx != 0 && key == vrcam) as i32,
             CyberpunkVR_ProbeReuseMode.load(Relaxed)
-        ));
+        );
     }
     // The repeating half: only while the switch is armed.
     let mode = CyberpunkVR_ProbeReuseMode.load(Relaxed);

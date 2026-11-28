@@ -290,6 +290,7 @@ unsafe extern "system" fn hooked_present(
         }
         LAST_PRESENT.store(hook_start, Relaxed);
         timing(0).fetch_add(1, Relaxed);
+        crate::frame_profiler::present(hook_start as i64);
     }
     let finish_start = ticks();
     (r.finish_gpu_frame)();
@@ -540,11 +541,11 @@ unsafe extern "system" fn hooked_set_fullscreen_state(
         unsafe { cvr_gpu::display_modes::cvr_display_modes_install_output(target) };
     }
     let orig = original(swapchain, 10);
-    log(&format!(
+    cvr_host::vlog_to!(log,
         "SetFullscreenState intercepted: fullscreen={} target={}.\n",
         (fullscreen != 0) as i32,
         ptr(target)
-    ));
+    );
     if fullscreen != 0 {
         return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     }
@@ -1164,6 +1165,11 @@ pub unsafe extern "C" fn cvr_swapchain_debug_name(
     }
 }
 
+/// The direct queue handed to the game's swapchain, published by depth_capture.
+pub(crate) fn game_present_queue() -> *mut c_void {
+    table::g_presentQueue.load(Relaxed)
+}
+
 // ---- the hub's table (formerly src/Hooks/SwapChain.cpp's): the state it reads and the subsystems it calls, in the
 // hub's order -- Rust's directly, the OpenXR manager's and the GPU frame timer's through the C++ half's services
 mod table {
@@ -1183,16 +1189,18 @@ mod table {
         static mut g_gameHwnd: *mut c_void;
     }
     unsafe extern "C" fn metrics() -> bool {
-        cvr_gpu::framegen_core::cvr_framegen_metrics_enabled()
+        // framegen's statistics or the frame profiler (frame_profiler.rs)
+        cvr_gpu::framegen_core::cvr_framegen_metrics_enabled() || crate::frame_profiler::on()
     }
     unsafe extern "C" fn on_gpu_frame(ms: f64) {
+        crate::frame_profiler::gpu_frame(ms);
         cvr_gpu::framegen_core::cvr_framegen_on_gpu_frame(ms)
     }
     /// cvr::framegen::FinishGpuFrame under the image-submission lock.
     extern "C" fn finish_gpu_frame() {
         cvr_host::submission::cvr_image_submission_lock();
         // SAFETY: the frame timer's callbacks of their types.
-        unsafe { cvr_gpu::frame_timer::cvr_gpu_frame_timer_finish(metrics, on_gpu_frame) };
+        unsafe { cvr_gpu::frame_timer::cvr_gpu_frame_timer_finish(super::game_present_queue(), metrics, on_gpu_frame) };
         cvr_host::submission::cvr_image_submission_unlock();
     }
     extern "C" fn gpu_profile_poll() {

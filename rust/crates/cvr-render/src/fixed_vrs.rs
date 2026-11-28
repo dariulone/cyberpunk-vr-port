@@ -63,6 +63,8 @@ struct State {
     recording_epoch: u64,
     map_width: u32,
     map_height: u32,
+    viewport_count: u32,
+    viewport_x: f32,
     selected: Option<ID3D12Resource>,
     override_image: *mut c_void,
     rate_fn: Option<RateFn>,
@@ -87,6 +89,8 @@ impl Default for State {
             recording_epoch: 0,
             map_width: 0,
             map_height: 0,
+            viewport_count: 0,
+            viewport_x: 0.0,
             selected: None,
             override_image: core::ptr::null_mut(),
             rate_fn: None,
@@ -149,6 +153,68 @@ static RECORDING_EPOCH: AtomicU64 = AtomicU64::new(1);
 static DRAWS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static SCENE_DRAWS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static ELIGIBLE_DRAWS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Live diagnostic: 1 counts every draw's engine shading-rate state per render-graph node (whether the engine bound a
+/// rate image, its combiners and base rate, the pipeline's eligibility, the viewports); 2 writes the census to the log
+/// ("[vrs-census]") and stops.
+#[unsafe(no_mangle)]
+pub static CyberpunkVR_FixedVrsCensus: AtomicU32 = AtomicU32::new(0);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CensusKey {
+    node: u32,
+    image: bool,
+    combiners: [i32; 2],
+    rate: i32,
+    eligible: bool,
+    viewports: u32,
+    right: bool,
+}
+struct Census {
+    draws: FastMap<CensusKey, u64>,
+    images: FastMap<usize, (u64, u32, i32)>,
+}
+static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
+fn census_on() -> bool {
+    CyberpunkVR_FixedVrsCensus.load(Ordering::Relaxed) != 0
+}
+fn census_note(s: &State, node: u32) {
+    let key = CensusKey {
+        node,
+        image: !s.image.is_null(),
+        combiners: [s.combiners[0].0, s.combiners[1].0],
+        rate: s.rate.0,
+        eligible: s.eligible,
+        viewports: s.viewport_count,
+        right: s.viewport_x > 0.0,
+    };
+    let mut guard = CENSUS.lock().unwrap_or_else(|p| p.into_inner());
+    let c = guard.get_or_insert_with(|| Census { draws: cvr_host::fast::fast_map(), images: cvr_host::fast::fast_map() });
+    *c.draws.entry(key).or_insert(0) += 1;
+    if !s.image.is_null() && !c.images.contains_key(&(s.image as usize)) {
+        // SAFETY: the engine's live rate image, bound on this list.
+        let desc = unsafe { ID3D12Resource::from_raw_borrowed(&s.image) }.map(|r| unsafe { r.GetDesc() });
+        let shape = desc.map_or((0, 0, 0), |d| (d.Width, d.Height, d.Format.0));
+        c.images.insert(s.image as usize, shape);
+    }
+}
+fn census_dump() {
+    let taken = CENSUS.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let Some(c) = taken else {
+        cvr_host::log!("[vrs-census] nothing counted\n");
+        return;
+    };
+    let mut rows: Vec<_> = c.draws.into_iter().collect();
+    rows.sort_by_key(|(k, n)| (k.node, core::cmp::Reverse(*n)));
+    for (k, n) in rows {
+        cvr_host::log!(
+            "[vrs-census] node=0x{:X} draws={} image={} combiners={},{} rate={} eligible={} viewports={} right={}\n",
+            k.node, n, k.image as i32, k.combiners[0], k.combiners[1], k.rate, k.eligible as i32, k.viewports, k.right as i32
+        );
+    }
+    for (image, (w, h, f)) in c.images {
+        cvr_host::log!("[vrs-census] image=0x{:X} {}x{} format={}\n", image, w, h, f);
+    }
+}
 
 /// The registry of list states: list address -> its state, leaked so it never moves (entries are only reset).
 static STATES: Mutex<Option<FastMap<usize, usize>>> = Mutex::new(None);
@@ -217,8 +283,11 @@ fn restore_state(list: *mut c_void, s: &mut State) {
     }
     s.override_image = core::ptr::null_mut();
 }
+fn tracking() -> bool {
+    ENABLED.load(Ordering::Relaxed) || census_on()
+}
 fn edit(list: *mut c_void, f: impl FnOnce(&mut State)) {
-    if internal() || !ENABLED.load(Ordering::Relaxed) {
+    if internal() || !tracking() {
         return;
     }
     if let Some(s) = find_state(list, false) {
@@ -357,6 +426,10 @@ fn create_map(g: &mut Global, map: &mut Map, queue: &ID3D12CommandQueue) -> bool
     }
 }
 
+/// The settings applied (the request a second after its last change).
+pub fn applied_settings() -> Settings {
+    with_global(|g| g.applied)
+}
 /// GetSettings.
 pub fn get_settings() -> Settings {
     with_global(|g| g.requested)
@@ -408,12 +481,15 @@ pub fn graphics_created(pso: &ID3D12PipelineState, d: &D3D12_GRAPHICS_PIPELINE_S
 }
 /// Reset: a list starts recording (`known`: its engine-side rate state is known).
 pub fn reset(list: *mut c_void, known: bool, pso: *mut c_void) {
+    if census_on() {
+        EVER_ENABLED.store(true, Ordering::Relaxed);
+    }
     if internal() || !EVER_ENABLED.load(Ordering::Relaxed) {
         return;
     }
     // SAFETY: the engine's live list (or null).
     let direct = unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }.is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT);
-    let active = ENABLED.load(Ordering::Relaxed) && known && direct;
+    let active = tracking() && known && direct;
     if let Some(s) = find_state(list, active) {
         *s = State {
             known: active,
@@ -438,10 +514,12 @@ pub fn pipeline(list: *mut c_void, pso: *mut c_void) {
     edit(list, |s| set_pipeline(s, pso));
 }
 /// Viewports: `one` is the list's viewport when exactly one was set (else the scene size is unknown).
-pub fn viewports(list: *mut c_void, one: Option<&D3D12_VIEWPORT>) {
+pub fn viewports(list: *mut c_void, count: u32, one: Option<&D3D12_VIEWPORT>) {
     edit(list, |s| {
         s.width = 0;
         s.height = 0;
+        s.viewport_count = count;
+        s.viewport_x = one.map_or(0.0, |v| v.TopLeftX);
         let Some(v) = one else { return };
         let size = |x: f32| (64.0..=16384.0).contains(&x) && (x as u32) as f32 == x;
         if v.TopLeftX != 0.0 || v.TopLeftY != 0.0 || !size(v.Width) || !size(v.Height) {
@@ -478,6 +556,14 @@ pub unsafe fn prepare_draw(list: *mut c_void, node: u32, eye: i32, set_rate: Opt
     let Some(s) = find_state(list, false) else { return };
     if !s.known {
         return;
+    }
+    match CyberpunkVR_FixedVrsCensus.load(Ordering::Relaxed) {
+        0 => {}
+        1 => census_note(s, node),
+        _ => {
+            CyberpunkVR_FixedVrsCensus.store(0, Ordering::Relaxed);
+            census_dump();
+        }
     }
     let (Some(set_rate), Some(set_image)) = (set_rate, set_image) else {
         restore_state(list, s);
@@ -608,6 +694,16 @@ pub fn tick(current: &ID3D12Device, queue: &ID3D12CommandQueue) {
                 publish_report(t, g);
             }
         }
+        // Engine stereo foveates the engine's own rate image instead (rate_foveation.rs); it applies the settings too.
+        // SAFETY: a plain clock read.
+        if g.applied != g.requested && unsafe { GetTickCount64() } >= g.apply_after {
+            g.applied = g.requested;
+            g.requests.clear();
+            REVISION.fetch_add(1, Ordering::Release);
+        }
+        #[cfg(feature = "rust-build")]
+        crate::rate_foveation::tick(g.applied.mode);
+        crate::engine_vrs::tick();
         if !ENABLED.load(Ordering::Relaxed) {
             return;
         }
@@ -767,7 +863,7 @@ pub extern "C" fn cvr_vrs_pipeline(list: *mut c_void, pso: *mut c_void) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cvr_vrs_viewports(list: *mut c_void, count: u32, v: *const D3D12_VIEWPORT) {
     // SAFETY: the caller's viewport, when there is exactly one.
-    viewports(list, if count == 1 { unsafe { v.as_ref() } } else { None });
+    viewports(list, count, if count == 1 { unsafe { v.as_ref() } } else { None });
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn cvr_vrs_targets(list: *mut c_void, count: u32, depth: bool) {

@@ -6,6 +6,13 @@
 //! and the command list is still recording, so NR and its colour codec are appended to the same list. The hooks go in
 //! only once the switch is on (on_present); before that nothing here runs.
 //!
+//! THE MODEL IS DRIVEN DIRECTLY (2026-11-28). Asked through the core (CreateFeature 18 on _nvngx.dll) the runtime never
+//! starts in this game -- 0xBAD0000B with NVIDIA's signed nvngx_dlssnr.dll as with a modified one. As OptiScaler's
+//! DLSS-NR does it (tig3rmast3r/OptiScaler_DLSSNR_VR), the runtime is loaded and called by the port's helper
+//! cyberpunkvrport\nvngx.dll_dlssnr.dll (crates/cvr-nr-forwarder; the runtime takes calls only from a module whose
+//! path holds "nvngx.dll"), with the core's capability block as its parameters: Init_Ext once, then one feature per
+//! DLSS handle and size, created in one frame and first evaluated in the next.
+//!
 //! PER EYE. Under engine stereo DLSS runs once per eye (engine_stereo_dlss.rs): the left eye writes its half of the
 //! side-by-side output, the right eye a target of its own copied into its half afterwards. evaluating_areas says which
 //! eye it is and where its output, depth and motion are in the resources NGX was given, so NR reads and writes that
@@ -20,10 +27,9 @@
 //! release -- run inside cvr-engine's guarded range, through the dispatcher's own entries (the originals behind this
 //! module's detours), so only NGX's frames are ever unwound.
 #![allow(non_upper_case_globals, unsafe_op_in_unsafe_fn)]
-use core::cell::Cell;
 use core::ffi::{c_char, c_void, CStr};
 use core::mem::ManuallyDrop;
-use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::core::{w, Interface, PCWSTR};
@@ -140,15 +146,6 @@ fn fault(reason: i32) {
     put!(CyberpunkVR_NrDisabled, 1);
 }
 
-thread_local! {
-    /// An NR evaluation of this module's own also crosses the dispatcher hook: not evaluated again.
-    static OURS: Cell<bool> = const { Cell::new(false) };
-}
-fn ours() -> bool {
-    OURS.with(Cell::get)
-}
-
-const FEATURE_DLSS_NR: usize = 18;
 /// The core NGX modules. The per-feature DLLs (nvngx_dlss.dll, ...) are not the dispatcher -- foveated_dlss.rs hooks
 /// nvngx_dlss.dll's own evaluate -- and are never touched here.
 const NGX_MODULES: [PCWSTR; 2] = [w!("_nvngx.dll"), w!("nvngx.dll")];
@@ -159,8 +156,12 @@ fn ngx_failed(r: u32) -> bool {
     r & 0xFFF0_0000 == 0xBAD0_0000
 }
 
-// ---- NGX's parameter object, by its measured vtable (CP2077 + Streamline), not the SDK's declaration order ---------
-/// A parameter object of NGX's.
+// ---- NGX's parameter object, by its measured vtable, not the SDK's declaration order --------------------------------
+/// A parameter object of NGX's: the core's capability block. MSVC lays a class's overloads out in reverse: the eight
+/// setters are void* (0), ID3D12Resource* (1), ID3D11Resource* (2), the two 32-bit integers (3, 4), double (5), float
+/// (6), u64 (7), then the getters in the same order (8..15). The runtime reads a resource stored through slot 0 (a
+/// pointer-sized value) and an integer through slot 3 -- what the working callers write (OptiScaler's DLSS-NR
+/// forwarder); a resource through the typed setter (1) was left unset there.
 #[derive(Clone, Copy)]
 struct Params(*mut c_void);
 impl Params {
@@ -168,32 +169,22 @@ impl Params {
         let vtbl = *(self.0 as *const *const u8);
         *(vtbl.add(offset) as *const usize)
     }
+    /// A pointer-sized value: a resource, or null.
     unsafe fn set_ptr(&self, name: &CStr, v: *mut c_void) {
         let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) = core::mem::transmute(self.slot(0x00));
-        f(self.0, name.as_ptr(), v)
-    }
-    unsafe fn set_resource(&self, name: &CStr, v: *mut c_void) {
-        let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) = core::mem::transmute(self.slot(0x08));
         f(self.0, name.as_ptr(), v)
     }
     unsafe fn set_uint(&self, name: &CStr, v: u32) {
         let f: extern "C" fn(*mut c_void, *const c_char, u32) = core::mem::transmute(self.slot(0x18));
         f(self.0, name.as_ptr(), v)
     }
-    unsafe fn set_int(&self, name: &CStr, v: i32) {
-        let f: extern "C" fn(*mut c_void, *const c_char, i32) = core::mem::transmute(self.slot(0x20));
-        f(self.0, name.as_ptr(), v)
-    }
     unsafe fn set_float(&self, name: &CStr, v: f32) {
         let f: extern "C" fn(*mut c_void, *const c_char, f32) = core::mem::transmute(self.slot(0x30));
         f(self.0, name.as_ptr(), v)
     }
-    unsafe fn get_uint(&self, name: &CStr, out: &mut u32) -> u32 {
-        let f: extern "C" fn(*mut c_void, *const c_char, *mut u32) -> u32 = core::mem::transmute(self.slot(0x58));
-        f(self.0, name.as_ptr(), out)
-    }
-    unsafe fn get_int(&self, name: &CStr, out: &mut i32) -> u32 {
-        let f: extern "C" fn(*mut c_void, *const c_char, *mut i32) -> u32 = core::mem::transmute(self.slot(0x60));
+    /// The float getter (slot 14) into an 8-byte cell: what a getter of another type would write still fits.
+    unsafe fn get_float_bits(&self, name: &CStr, out: &mut u64) -> u32 {
+        let f: extern "C" fn(*mut c_void, *const c_char, *mut u64) -> u32 = core::mem::transmute(self.slot(0x70));
         f(self.0, name.as_ptr(), out)
     }
 }
@@ -213,29 +204,14 @@ unsafe fn read_resource(params: *const c_void, key: &CStr) -> Option<(ID3D12Reso
     (d.Width != 0 && d.Height != 0).then_some((r, d))
 }
 
-/// The runtime asks this while it decides how much to scale (the add-on's callback).
-extern "C" fn compute_scaling_ratio(p: *mut c_void) -> u32 {
-    if p.is_null() {
-        return 0xBAD0_0005;
-    }
-    let p = Params(p);
-    // SAFETY: the runtime's parameter object.
-    unsafe {
-        let mut upscaling = 0u32;
-        if ngx_failed(p.get_uint(c"DLSSNR.Upscaling", &mut upscaling)) {
-            upscaling = 0;
-        }
-        let (mut input, mut output) = (0i32, 0i32);
-        if ngx_failed(p.get_int(c"DLSSNR.InputWidth", &mut input)) {
-            input = 0;
-        }
-        if ngx_failed(p.get_int(c"DLSSNR.OutputWidth", &mut output)) {
-            output = 0;
-        }
-        let ratio = if upscaling != 0 && input != 0 && output != 0 { input as f32 / output as f32 } else { 1.0 };
-        p.set_float(c"DLSSNR.ScalingRatio", ratio);
-    }
-    1
+/// Whether a float written through the setter (slot 6) reads back through the getter (slot 14): the block keeps floats
+/// where this module writes them (the model's intensity and strengths are floats).
+unsafe fn floats_round_trip(p: Params) -> bool {
+    const PROBE: f32 = 0.375; // exact in binary
+    p.set_float(c"DLSSNR.CvrFloatProbe", PROBE);
+    let mut bits = 0u64;
+    let r = p.get_float_bits(c"DLSSNR.CvrFloatProbe", &mut bits);
+    !ngx_failed(r) && f32::from_bits(bits as u32) == PROBE
 }
 
 // ---- the colour codec -----------------------------------------------------------------------------------------------
@@ -385,17 +361,32 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource) {
 }
 
 // ---- NGX: its entries once, one NR feature per DLSS handle ---------------------------------------------------------
+/// THE RUNTIME DRIVEN DIRECTLY. The core (the driver's _nvngx.dll) gives the parameter blocks -- its capability block,
+/// which carries the callbacks a feature is built with (a block from AllocateParameters has none: CreateFeature 0xBAD0000B)
+/// -- and the runtime itself, nvngx_dlssnr.dll, is called through the port's helper, nvngx.dll_dlssnr.dll in the port's
+/// folder (crates/cvr-nr-forwarder: the runtime takes calls only from a module whose path holds "nvngx.dll"). Through
+/// the core's own CreateFeature the runtime is never reached for this game: 0xBAD0000B with NVIDIA's signed runtime too.
 #[derive(Clone, Copy, Default)]
 struct Ngx {
-    allocate: usize,
+    /// The core's NVSDK_NGX_D3D12_GetCapabilityParameters and DestroyParameters.
+    capability: usize,
     destroy_params: usize,
+    /// The helper's cvr_nr_init / create / evaluate / release.
+    init: usize,
     create: usize,
     evaluate: usize,
     release: usize,
+    /// The runtime's Init_Ext has answered success.
+    started: bool,
 }
 
+/// The NGX application id the runtime is started with: the generic one the working direct callers pass (OptiScaler's).
+const NR_APPLICATION_ID: u64 = 0x2448_0451;
+/// The port's helper, in the port's folder.
+const FORWARDER: &str = "nvngx.dll_dlssnr.dll";
+
 /// One NR feature, its two textures (the SDR proxy in, the NR result out, both the eye's output size) and the one
-/// parameter object it was created with: the runtime ties the object to its feature, a fresh one at evaluate is
+/// parameter block it was created with: the runtime ties the block to its feature, a fresh one at evaluate is
 /// refused (0xBAD00005).
 #[derive(Default)]
 struct Context {
@@ -409,6 +400,9 @@ struct Context {
     broken: bool,
     /// Its first evaluate resets the history.
     fresh: bool,
+    /// The Present count it was created in: its first evaluate waits for the next frame (a feature created and
+    /// evaluated in one command list is how the working callers hung the GPU).
+    created: u32,
 }
 
 /// Four timestamps a pass -- before the encode, before NR, after NR, after the decode -- resolved into a readback ring of
@@ -517,9 +511,6 @@ fn original(slot: *const *mut c_void) -> usize {
     // SAFETY: a trampoline slot written once by MinHook before the detour is enabled.
     unsafe { core::ptr::read_volatile(slot) as usize }
 }
-/// The dispatcher's evaluate as this module calls it: the original behind its own detour (so a fault unwinds NGX's frames
-/// only), or the entry itself before the detour is in.
-static EVALUATE_ENTRY: AtomicUsize = AtomicUsize::new(0);
 
 unsafe fn module() -> Option<windows::Win32::Foundation::HMODULE> {
     NGX_MODULES.iter().find_map(|&name| GetModuleHandleW(name).ok())
@@ -529,26 +520,69 @@ unsafe fn export(core: windows::Win32::Foundation::HMODULE, name: &CStr) -> usiz
 }
 
 impl State {
+    /// The core's parameter entries, the helper and, through it, the runtime: once, or a fault saying which is missing.
     unsafe fn init(&mut self) {
         if self.ngx.is_some() {
             return;
         }
-        for &name in &NGX_MODULES {
-            let Ok(core) = GetModuleHandleW(name) else { continue };
-            let n = Ngx {
-                allocate: export(core, c"NVSDK_NGX_D3D12_AllocateParameters"),
-                destroy_params: export(core, c"NVSDK_NGX_D3D12_DestroyParameters"),
-                create: export(core, c"NVSDK_NGX_D3D12_CreateFeature"),
-                evaluate: export(core, c"NVSDK_NGX_D3D12_EvaluateFeature"),
-                release: export(core, c"NVSDK_NGX_D3D12_ReleaseFeature"),
-            };
-            if n.allocate != 0 && n.destroy_params != 0 && n.create != 0 && n.evaluate != 0 && n.release != 0 {
+        let Some((capability, destroy_params)) = NGX_MODULES.iter().find_map(|&name| {
+            let core = GetModuleHandleW(name).ok()?;
+            let entries = (export(core, c"NVSDK_NGX_D3D12_GetCapabilityParameters"), export(core, c"NVSDK_NGX_D3D12_DestroyParameters"));
+            (entries.0 != 0 && entries.1 != 0).then_some(entries)
+        }) else {
+            log("[nr] the NGX core has no GetCapabilityParameters / DestroyParameters\n");
+            fault(2);
+            return;
+        };
+        let helper = cvr_host::paths::file(cvr_host::paths::Folder::Root, FORWARDER);
+        let wide = |p: &std::path::Path| -> Vec<u16> { p.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect() };
+        let module = windows::Win32::System::LibraryLoader::LoadLibraryExW(
+            PCWSTR(wide(&helper).as_ptr()),
+            None,
+            windows::Win32::System::LibraryLoader::LOAD_WITH_ALTERED_SEARCH_PATH,
+        );
+        let Ok(module) = module else {
+            log(&format!("[nr] the port's DLSS 5 helper {} is missing or would not load\n", helper.display()));
+            fault(9);
+            return;
+        };
+        let load = export(module, c"cvr_nr_load");
+        let n = Ngx {
+            capability,
+            destroy_params,
+            init: export(module, c"cvr_nr_init"),
+            create: export(module, c"cvr_nr_create"),
+            evaluate: export(module, c"cvr_nr_evaluate"),
+            release: export(module, c"cvr_nr_release"),
+            started: false,
+        };
+        if load == 0 || n.init == 0 || n.create == 0 || n.evaluate == 0 || n.release == 0 {
+            log(&format!("[nr] the helper {} lacks its entries (not this release's)\n", helper.display()));
+            fault(9);
+            return;
+        }
+        let Some(runtime) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("nvngx_dlssnr.dll"))) else {
+            fault(1);
+            return;
+        };
+        let path = wide(&runtime);
+        let loaded = cvr_engine::code::guarded_call4(load, path.as_ptr().cast_mut().cast(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut())
+            .map_or(0, |r| r as usize as u32 as i32);
+        match loaded {
+            1 => {
+                log(&format!("[nr] the DLSS 5 runtime {} loaded through the helper {}\n", runtime.display(), helper.display()));
                 self.ngx = Some(n);
                 put!(CyberpunkVR_NrInited, 1);
-                return;
+            }
+            0 => {
+                log(&format!("[nr] the DLSS 5 runtime {} would not load\n", runtime.display()));
+                fault(1);
+            }
+            _ => {
+                log(&format!("[nr] {} has no NGX D3D12 entries: not a DLSS 5 runtime\n", runtime.display()));
+                fault(2);
             }
         }
-        fault(2);
     }
 
     fn live(&self) -> i32 {
@@ -564,15 +598,9 @@ impl State {
         let c = core::mem::take(&mut self.contexts[index]);
         let mut released = 0u32;
         if let (Some(n), true) = (self.ngx, c.feature != 0) {
-            // the original behind the release detour when it is in
-            let release = match original(&raw const ORIG_RELEASE) {
-                0 => n.release,
-                f => f,
-            };
-            OURS.with(|o| o.set(true));
-            released = cvr_engine::code::guarded_call4(release, c.feature as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut())
+            // the runtime's own release, through the helper
+            released = cvr_engine::code::guarded_call4(n.release, c.feature as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut())
                 .map_or(GUARD_FAULT_RELEASE, |r| r as usize as u32);
-            OURS.with(|o| o.set(false));
         }
         self.destroy_params(c.params);
         log(&format!("[nr] context handle {:#x} released ({why}): 0x{released:08X}\n", c.handle));
@@ -617,18 +645,40 @@ impl State {
         };
         let n = self.ngx?;
         let before = self.vram(device.GetAdapterLuid());
+        // the core's capability block, one per feature (the block a feature is built with carries its callbacks)
         let mut params: *mut c_void = core::ptr::null_mut();
-        let allocate: unsafe extern "C" fn(*mut *mut c_void) -> u32 = core::mem::transmute(n.allocate);
-        if ngx_failed(allocate(&mut params)) || params.is_null() {
+        let capability: unsafe extern "C" fn(*mut *mut c_void) -> u32 = core::mem::transmute(n.capability);
+        let got = capability(&mut params);
+        if ngx_failed(got) || params.is_null() {
+            log(&format!("[nr] the NGX core gave no capability parameters: 0x{got:08X}\n"));
             fault(2);
             return None;
         }
-        fill_create_params(Params(params), w as i32, h as i32);
+        static FLOATS_CHECKED: AtomicU8 = AtomicU8::new(0);
+        if FLOATS_CHECKED.swap(1, Relaxed) == 0 {
+            let ok = floats_round_trip(Params(params));
+            log(&format!("[nr] the capability block keeps floats at its setter slot 6: {}\n", if ok { "yes" } else { "NO -- the model's strengths will not reach it" }));
+        }
+        if !self.ngx.is_some_and(|n| n.started) {
+            let data = cvr_host::paths::dir(cvr_host::paths::Folder::Log);
+            let data: Vec<u16> = data.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+            let r = cvr_engine::code::guarded_call4(n.init, device.as_raw(), params, data.as_ptr().cast_mut().cast(), NR_APPLICATION_ID as usize as *mut c_void)
+                .map_or(GUARD_FAULT_CREATE, |r| r as usize as u32);
+            log(&format!("[nr] the DLSS 5 runtime's Init_Ext: 0x{r:08X}\n"));
+            if r != 1 {
+                self.destroy_params(params as usize);
+                put!(CyberpunkVR_NrCreateResult, r);
+                fault(if r == GUARD_FAULT_CREATE { 5 } else { 10 });
+                return None;
+            }
+            if let Some(ngx) = self.ngx.as_mut() {
+                ngx.started = true;
+            }
+        }
+        fill_create_params(Params(params), w, h);
         let mut feature: *mut c_void = core::ptr::null_mut();
-        OURS.with(|o| o.set(true));
-        let r = cvr_engine::code::guarded_call4(n.create, list.as_raw(), FEATURE_DLSS_NR as *mut c_void, params, (&raw mut feature).cast())
+        let r = cvr_engine::code::guarded_call4(n.create, list.as_raw(), params, (&raw mut feature).cast(), core::ptr::null_mut())
             .map_or(GUARD_FAULT_CREATE, |r| r as usize as u32);
-        OURS.with(|o| o.set(false));
         put!(CyberpunkVR_NrCreateResult, r);
         if r == GUARD_FAULT_CREATE {
             self.contexts[index] = Context { handle, params: params as usize, w, h, broken: true, ..Default::default() };
@@ -653,7 +703,8 @@ impl State {
             self.codec = Codec::new(device);
         }
         let broken = color.is_none() || output.is_none() || self.codec.is_none();
-        self.contexts[index] = Context { handle, feature: feature as usize, params: params as usize, color, output, w, h, broken, fresh: true };
+        let created = PRESENT_FRAME.load(Relaxed);
+        self.contexts[index] = Context { handle, feature: feature as usize, params: params as usize, color, output, w, h, broken, fresh: true, created };
         put!(CyberpunkVR_NrContexts, self.live());
         let after = self.vram(device.GetAdapterLuid());
         let now = windows::Win32::System::SystemInformation::GetLocalTime();
@@ -674,29 +725,51 @@ impl State {
     }
 }
 
-unsafe fn fill_create_params(p: Params, w: i32, h: i32) {
-    p.set_int(c"Width", w);
-    p.set_int(c"Height", h);
-    p.set_int(c"OutWidth", w);
-    p.set_int(c"OutHeight", h);
-    p.set_int(c"DLSSNR.Width", w);
-    p.set_int(c"DLSSNR.Height", h);
-    p.set_int(c"DLSSNR.InputWidth", w);
-    p.set_int(c"DLSSNR.InputHeight", h);
-    p.set_int(c"DLSSNR.OutputWidth", w);
-    p.set_int(c"DLSSNR.OutputHeight", h);
-    p.set_int(c"DLSSNR.Output.Width", w);
-    p.set_int(c"DLSSNR.Output.Height", h);
+/// What the model reads once, when the feature is built: a native pass (input and output one size, no upscaling), the
+/// HDR game's flags, and the model's tuning -- the preset, style, intensity and strengths are latched here (set only
+/// at evaluate they do nothing), so a change takes the feature made again.
+unsafe fn fill_create_params(p: Params, w: u32, h: u32) {
+    for (name, v) in [
+        (c"Width", w),
+        (c"Height", h),
+        (c"OutWidth", w),
+        (c"OutHeight", h),
+        (c"DLSSNR.Width", w),
+        (c"DLSSNR.Height", h),
+        (c"DLSSNR.InputWidth", w),
+        (c"DLSSNR.InputHeight", h),
+        (c"DLSSNR.OutputWidth", w),
+        (c"DLSSNR.OutputHeight", h),
+    ] {
+        p.set_uint(name, v);
+    }
     p.set_float(c"DLSSNR.ScalingRatio", 1.0);
     p.set_float(c"DLSSNR.Scale", 1.0);
     p.set_uint(c"DLSSNR.Upscaling", 0);
-    p.set_ptr(c"DLSSNRComputeScalingRatioCallback", compute_scaling_ratio as *const () as *mut c_void);
-    p.set_int(c"DLSSNR.Hint.Render.Preset", get!(CyberpunkVR_NrPreset));
-    p.set_uint(c"PerfQualityValue", 0);
-    // the add-on's
+    // the game's DLSS flags (HDR, low-resolution and inverted-depth motion, auto exposure)
     p.set_uint(c"DLSS.Feature.Create.Flags", 0x4B);
-    p.set_int(c"CreationNodeMask", 1);
-    p.set_int(c"VisibilityNodeMask", 1);
+    p.set_float(c"DLSS.Pre.Exposure", 1.0);
+    p.set_float(c"DLSS.Exposure.Scale", 1.0);
+    p.set_uint(c"DLSS.Indicator.Invert.X.Axis", 0);
+    p.set_uint(c"DLSS.Indicator.Invert.Y.Axis", 0);
+    p.set_uint(c"DLSSNR.Enabled", 1);
+    p.set_uint(c"CreationNodeMask", 1);
+    p.set_uint(c"VisibilityNodeMask", 1);
+    p.set_uint(c"DLSSNR.Hint.Render.Preset", get!(CyberpunkVR_NrPreset).max(0) as u32);
+    set_tuning(p);
+    // no interface layer is given to the model
+    p.set_uint(c"DLSSNR.UICorrection", 0);
+}
+
+/// The model's tuning, at creation (where it takes effect) and again at every evaluate.
+unsafe fn set_tuning(p: Params) {
+    let unit = |v: f32| v.clamp(0.0, 1.0);
+    p.set_float(c"DLSSNR.Intensity", unit(get!(CyberpunkVR_NrIntensity)));
+    p.set_float(c"DLSSNR.LocalToneStrength", unit(get!(CyberpunkVR_NrLocalTone)));
+    p.set_float(c"DLSSNR.LocalStructureStrength", unit(get!(CyberpunkVR_NrLocalStructure)));
+    p.set_float(c"DLSSNR.SkinStructureStrength", unit(get!(CyberpunkVR_NrSkinStructure)));
+    p.set_uint(c"DLSSNR.UseAutoMask", u32::from(get!(CyberpunkVR_NrAutoMask) != 0));
+    p.set_uint(c"DLSSNR.Style", get!(CyberpunkVR_NrStyle).max(0) as u32);
 }
 
 unsafe fn texture(device: &ID3D12Device, w: u32, h: u32, name: PCWSTR) -> Option<ID3D12Resource> {
@@ -801,40 +874,44 @@ impl State {
         stamp(self, 1);
 
         let p = params;
-        p.set_resource(c"DLSSNR.Color", color.as_raw());
-        p.set_resource(c"DLSSNR.Output", result.as_raw());
-        p.set_resource(c"DLSSNR.MVec", j.motion.as_raw());
-        p.set_resource(c"DLSSNR.Depth", j.depth.as_raw());
-        let (wi, hi) = (w as i32, h as i32);
-        p.set_int(c"Width", wi);
-        p.set_int(c"Height", hi);
-        p.set_int(c"OutWidth", wi);
-        p.set_int(c"OutHeight", hi);
-        p.set_int(c"DLSSNR.ColorSubrectBaseX", 0);
-        p.set_int(c"DLSSNR.ColorSubrectBaseY", 0);
-        p.set_int(c"DLSSNR.ColorSubrectWidth", wi);
-        p.set_int(c"DLSSNR.ColorSubrectHeight", hi);
-        p.set_int(c"DLSSNR.OutputSubrectBaseX", 0);
-        p.set_int(c"DLSSNR.OutputSubrectBaseY", 0);
-        p.set_int(c"DLSSNR.OutputSubrectWidth", wi);
-        p.set_int(c"DLSSNR.OutputSubrectHeight", hi);
+        p.set_ptr(c"DLSSNR.Color", color.as_raw());
+        p.set_ptr(c"DLSSNR.Output", result.as_raw());
+        p.set_ptr(c"DLSSNR.MVec", j.motion.as_raw());
+        p.set_ptr(c"DLSSNR.Depth", j.depth.as_raw());
         let (d, m) = (j.depth_area, j.motion_area);
-        p.set_int(c"DLSSNR.DepthSubrectBaseX", d.left as i32);
-        p.set_int(c"DLSSNR.DepthSubrectBaseY", d.top as i32);
-        p.set_int(c"DLSSNR.DepthSubrectWidth", d.width as i32);
-        p.set_int(c"DLSSNR.DepthSubrectHeight", d.height as i32);
-        p.set_int(c"DLSSNR.MVecSubrectBaseX", m.left as i32);
-        p.set_int(c"DLSSNR.MVecSubrectBaseY", m.top as i32);
-        p.set_int(c"DLSSNR.MVecSubrectWidth", m.width as i32);
-        p.set_int(c"DLSSNR.MVecSubrectHeight", m.height as i32);
-        p.set_int(c"DLSSNR.InputWidth", wi);
-        p.set_int(c"DLSSNR.InputHeight", hi);
-        p.set_int(c"DLSSNR.OutputWidth", wi);
-        p.set_int(c"DLSSNR.OutputHeight", hi);
+        for (name, v) in [
+            (c"Width", w),
+            (c"Height", h),
+            (c"OutWidth", w),
+            (c"OutHeight", h),
+            (c"DLSSNR.Width", w),
+            (c"DLSSNR.Height", h),
+            (c"DLSSNR.ColorSubrectBaseX", 0),
+            (c"DLSSNR.ColorSubrectBaseY", 0),
+            (c"DLSSNR.ColorSubrectWidth", w),
+            (c"DLSSNR.ColorSubrectHeight", h),
+            (c"DLSSNR.OutputSubrectBaseX", 0),
+            (c"DLSSNR.OutputSubrectBaseY", 0),
+            (c"DLSSNR.OutputSubrectWidth", w),
+            (c"DLSSNR.OutputSubrectHeight", h),
+            (c"DLSSNR.DepthSubrectBaseX", d.left),
+            (c"DLSSNR.DepthSubrectBaseY", d.top),
+            (c"DLSSNR.DepthSubrectWidth", d.width),
+            (c"DLSSNR.DepthSubrectHeight", d.height),
+            (c"DLSSNR.MVecSubrectBaseX", m.left),
+            (c"DLSSNR.MVecSubrectBaseY", m.top),
+            (c"DLSSNR.MVecSubrectWidth", m.width),
+            (c"DLSSNR.MVecSubrectHeight", m.height),
+            (c"DLSSNR.InputWidth", w),
+            (c"DLSSNR.InputHeight", h),
+            (c"DLSSNR.OutputWidth", w),
+            (c"DLSSNR.OutputHeight", h),
+        ] {
+            p.set_uint(name, v);
+        }
         p.set_float(c"DLSSNR.ScalingRatio", 1.0);
         p.set_float(c"DLSSNR.Scale", 1.0);
         p.set_uint(c"DLSSNR.Upscaling", 0);
-        p.set_ptr(c"DLSSNRComputeScalingRatioCallback", compute_scaling_ratio as *const () as *mut c_void);
         // A wrong motion scale is moving colour noise: the history reprojects with MVec * scale, in pixels.
         let (render_x, render_y) = (j.motion_scale[0] * m.width as f32, j.motion_scale[1] * m.height as f32);
         let (base_x, base_y) = match get!(CyberpunkVR_NrMVecScaleMode) {
@@ -850,26 +927,14 @@ impl State {
         let fresh = self.contexts[index].fresh;
         p.set_uint(c"DLSSNR.Reset", u32::from(get!(CyberpunkVR_NrReset) != 0 || fresh));
         self.contexts[index].fresh = false;
-        let unit = |v: f32| v.clamp(0.0, 1.0);
-        p.set_float(c"DLSSNR.Intensity", unit(get!(CyberpunkVR_NrIntensity)));
-        p.set_float(c"DLSSNR.LocalToneStrength", unit(get!(CyberpunkVR_NrLocalTone)));
-        p.set_float(c"DLSSNR.LocalStructureStrength", unit(get!(CyberpunkVR_NrLocalStructure)));
-        p.set_float(c"DLSSNR.SkinStructureStrength", unit(get!(CyberpunkVR_NrSkinStructure)));
-        p.set_uint(c"DLSSNR.UseAutoMask", u32::from(get!(CyberpunkVR_NrAutoMask) != 0));
-        p.set_int(c"DLSSNR.Style", get!(CyberpunkVR_NrStyle));
+        set_tuning(p);
         p.set_uint(c"DLSSNR.UICorrection", 0);
         // set last, as the add-on does; without them the runtime refused the evaluate (0xBAD00005)
         p.set_uint(c"DLSS.Indicator.Invert.X.Axis", 0);
         p.set_uint(c"DLSS.Indicator.Invert.Y.Axis", 0);
 
-        // through the dispatcher's original (OURS lets the detour pass it in any case)
-        let evaluate = match EVALUATE_ENTRY.load(Relaxed) {
-            0 => n.evaluate,
-            f => f,
-        };
-        OURS.with(|o| o.set(true));
-        let r = cvr_engine::code::guarded_call4(evaluate, j.list.as_raw(), feature as *mut c_void, params.0, core::ptr::null_mut());
-        OURS.with(|o| o.set(false));
+        // the runtime's own evaluate, through the helper
+        let r = cvr_engine::code::guarded_call4(n.evaluate, j.list.as_raw(), feature as *mut c_void, params.0, core::ptr::null_mut());
         let Some(r) = r.map(|r| r as usize as u32) else { return false };
         stamp(self, 2);
         put!(CyberpunkVR_NrLastResult, r);
@@ -1056,7 +1121,8 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
     let (w, h) = (areas.output.width, areas.output.height);
     let Some(index) = s.context_for(handle as usize, &device, list, w, h) else { return };
     let c = &s.contexts[index];
-    if c.broken || c.w != w || c.h != h {
+    // made in this frame: its set-up goes through the game's submit first, the first evaluate is the next frame's
+    if c.broken || c.w != w || c.h != h || c.created == frame {
         return;
     }
     if s.timer.is_none() && !s.timer_tried {
@@ -1096,8 +1162,7 @@ unsafe extern "C" fn hooked_evaluate(list: *mut c_void, handle: *const c_void, p
     let f: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, *mut c_void) -> u32 =
         core::mem::transmute(original(&raw const ORIG_EVALUATE));
     let r = f(list, handle, params, callback);
-    if !ours()
-        && get!(CyberpunkVR_NrEnable) != 0
+    if get!(CyberpunkVR_NrEnable) != 0
         && get!(CyberpunkVR_NrDisabled) == 0
         && !ngx_failed(r)
         && !list.is_null()
@@ -1109,7 +1174,7 @@ unsafe extern "C" fn hooked_evaluate(list: *mut c_void, handle: *const c_void, p
 }
 /// The game's NGX teardown: NR's goes first.
 unsafe extern "C" fn hooked_release(handle: *mut c_void) -> u32 {
-    if !ours() && !handle.is_null() {
+    if !handle.is_null() {
         let mut s = state();
         for i in 0..s.contexts.len() {
             if s.contexts[i].handle == handle as usize {
@@ -1121,36 +1186,71 @@ unsafe extern "C" fn hooked_release(handle: *mut c_void) -> u32 {
     f(handle)
 }
 unsafe extern "C" fn hooked_shutdown1(device: *mut c_void) -> u32 {
-    if !ours() {
-        state().teardown("game shuts NGX down");
-    }
+    state().teardown("game shuts NGX down");
     let f: unsafe extern "C" fn(*mut c_void) -> u32 = core::mem::transmute(original(&raw const ORIG_SHUTDOWN1));
     f(device)
 }
 unsafe extern "C" fn hooked_shutdown() -> u32 {
-    if !ours() {
-        state().teardown("game shuts NGX down");
-    }
+    state().teardown("game shuts NGX down");
     let f: unsafe extern "C" fn() -> u32 = core::mem::transmute(original(&raw const ORIG_SHUTDOWN));
     f()
 }
 
-/// THE MODEL'S RUNTIME: NGX finds a feature's DLL beside the game's exe (bin\x64, as nvngx_dlss.dll), and without
-/// nvngx_dlssnr.dll every creation fails with 0xBAD0000B -- shown as "the runtime does not expose NR" while the file
-/// was simply not there. Asked once a switch-on, before the hooks go in; its size logged.
-fn runtime_present() -> bool {
-    let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else { return true };
-    let path = dir.join("nvngx_dlssnr.dll");
-    match std::fs::metadata(&path) {
-        Ok(m) => {
-            log(&format!("[neural-render] the DLSS 5 runtime {} ({:.1} MB)\n", path.display(), m.len() as f64 / 1048576.0));
-            true
-        }
-        Err(_) => {
-            log(&format!("[neural-render] no DLSS 5 runtime: {} is missing (the port's package puts it in bin\\x64)\n", path.display()));
-            false
-        }
+/// Whether a PE file carries an Authenticode signature: its certificate table (data directory 4, IMAGE_DIRECTORY_ENTRY_
+/// SECURITY) is not empty. None when the headers cannot be read.
+fn pe_has_signature(path: &std::path::Path) -> Option<bool> {
+    use std::io::Read;
+    let mut head = [0u8; 4096];
+    let n = std::fs::File::open(path).ok()?.read(&mut head).ok()?;
+    let at = |o: usize, len: usize| head.get(o..o + len).filter(|_| o + len <= n);
+    let u16_at = |o: usize| at(o, 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| at(o, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if u16_at(0)? != 0x5A4D {
+        return None;
     }
+    let pe = u32_at(0x3C)? as usize;
+    if u32_at(pe)? != 0x0000_4550 {
+        return None;
+    }
+    let optional = pe + 24;
+    // PE32+ (0x20B): the data directories from +112; PE32 (0x10B): from +96
+    let directories = match u16_at(optional)? {
+        0x20B => optional + 112,
+        0x10B => optional + 96,
+        _ => return None,
+    };
+    let security_size = u32_at(directories + 4 * 8 + 4)?;
+    Some(security_size != 0)
+}
+
+/// THE MODEL'S RUNTIME, nvngx_dlssnr.dll beside the game's exe (bin\x64), and the port's helper that calls it
+/// (cyberpunkvrport\nvngx.dll_dlssnr.dll): both there, checked once a switch-on before the hooks go in. The runtime is
+/// loaded by the helper itself, not by the driver's signed loader, so a build NVIDIA did not sign loads too; whether it
+/// is signed is only logged.
+fn runtime_check() -> Result<(), i32> {
+    let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else { return Ok(()) };
+    let path = dir.join("nvngx_dlssnr.dll");
+    let Ok(m) = std::fs::metadata(&path) else {
+        log(&format!("[neural-render] no DLSS 5 runtime: {} is missing (nvngx_dlssnr.dll from a game or driver package that ships DLSS 5 goes there)\n", path.display()));
+        return Err(1);
+    };
+    let signed = pe_has_signature(&path);
+    log(&format!(
+        "[neural-render] the DLSS 5 runtime {} ({:.1} MB, {})\n",
+        path.display(),
+        m.len() as f64 / 1048576.0,
+        match signed {
+            Some(true) => "signed by NVIDIA",
+            Some(false) => "not signed",
+            None => "unreadable headers",
+        }
+    ));
+    let helper = cvr_host::paths::file(cvr_host::paths::Folder::Root, FORWARDER);
+    if std::fs::metadata(&helper).is_err() {
+        log(&format!("[neural-render] the port's DLSS 5 helper {} is missing\n", helper.display()));
+        return Err(9);
+    }
+    Ok(())
 }
 
 /// The NGX hooks, lifecycle first (before any evaluation can make a context), as one chain: all in, or NR faults.
@@ -1189,7 +1289,6 @@ unsafe fn arm() {
             for d in &detours {
                 log(&format!("[neural-render] hooked {} at {:#x}\n", d.name, d.target));
             }
-            EVALUATE_ENTRY.store(original(&raw const ORIG_EVALUATE), Relaxed);
             put!(CyberpunkVR_NrArmed, 1);
         }
         Err(e) => {
@@ -1217,14 +1316,41 @@ pub fn on_present() {
     }
     if enabled && !armed && get!(CyberpunkVR_NrDisabled) == 0 {
         static ASKED: AtomicU8 = AtomicU8::new(0);
-        if ASKED.swap(1, Relaxed) == 0 && !runtime_present() {
-            ASKED.store(0, Relaxed); // asked again after the menu's Retry
-            fault(1);
-            return;
+        if ASKED.swap(1, Relaxed) == 0 {
+            if let Err(reason) = runtime_check() {
+                ASKED.store(0, Relaxed); // asked again after the menu's Retry
+                fault(reason);
+                return;
+            }
         }
         // SAFETY: NGX's exports, hooked once.
         unsafe { arm() };
     }
+}
+
+/// The switch as the page's checkbox sets it, a fault cleared as its Retry does (the dev command `nr`).
+pub fn dev_switch(on: bool) {
+    if on {
+        put!(CyberpunkVR_NrFault, 0);
+        put!(CyberpunkVR_NrDisabled, 0);
+    }
+    put!(CyberpunkVR_NrEnable, i32::from(on));
+}
+/// The state as the page shows it, one line (the dev command `nr`).
+pub fn status() -> String {
+    format!(
+        "enable {} armed {} inited {} contexts {} disabled {} fault {} create 0x{:08X} last 0x{:08X} evals {:?} passes/s {:.1}",
+        get!(CyberpunkVR_NrEnable),
+        get!(CyberpunkVR_NrArmed),
+        get!(CyberpunkVR_NrInited),
+        get!(CyberpunkVR_NrContexts),
+        get!(CyberpunkVR_NrDisabled),
+        get!(CyberpunkVR_NrFault),
+        get!(CyberpunkVR_NrCreateResult),
+        get!(CyberpunkVR_NrLastResult),
+        get!(CyberpunkVR_NrEvals),
+        get!(CyberpunkVR_NrPassesPerSec)
+    )
 }
 
 /// The STEREO page's DLSS 5 NEURAL RENDERING section (main's DrawNeuralRenderControls).
@@ -1257,13 +1383,13 @@ pub fn draw_controls() {
     };
     crate::vr_widgets::section(c"DLSS 5 NEURAL RENDERING");
     ui::text_wrapped(
-        c"Turn DLSS on in the game's graphics settings, then tick DLSS 5 Neural Render here. Needs an RTX GPU, an NVIDIA driver with DLSS 5 (616.64 or newer) and nvngx_dlssnr.dll in bin\\x64 (the port's package carries it). Starts off at every launch.",
+        c"Turn DLSS on in the game's graphics settings, then tick DLSS 5 Neural Render here. Needs an RTX GPU, an NVIDIA driver with DLSS 5 (616.64 or newer) and nvngx_dlssnr.dll, NVIDIA's DLSS 5 runtime, in bin\\x64. Starts off at every launch.",
         &[],
     );
     ui::separator();
     checkbox(c"DLSS 5 Neural Render", &raw mut CyberpunkVR_NrEnable);
     ui::tooltip(c"Runs the neural render pass on both eyes and puts its picture in the headset.\nOff = the game's own DLSS picture, untouched.");
-    const FAULTS: [&CStr; 9] = [
+    const FAULTS: [&CStr; 11] = [
         c"",
         c"nvngx_dlssnr.dll (the DLSS 5 runtime) is not in the game's bin\\x64 folder.",
         c"An NGX function is missing.",
@@ -1273,6 +1399,8 @@ pub fn draw_controls() {
         c"The neural render pass crashed.",
         c"The game's DLSS picture is in a format this cannot read.",
         c"The DLSS hook could not be put in.",
+        c"The port's DLSS 5 helper (cyberpunkvrport\\nvngx.dll_dlssnr.dll) is missing: install the release again.",
+        c"The DLSS 5 runtime would not start on this GPU and driver.",
     ];
     let (red, amber, green) = ([1.0, 0.4, 0.4, 1.0], [1.0, 0.8, 0.35, 1.0], [0.45, 0.9, 0.5, 1.0]);
     if get!(CyberpunkVR_NrDisabled) != 0 {

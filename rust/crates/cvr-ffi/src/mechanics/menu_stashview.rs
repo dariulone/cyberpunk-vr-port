@@ -88,11 +88,14 @@ fn snapshot(ctx: &idt::Ctx, object: &Handle, manager: &Handle) -> Snapshot {
     rt::call(&idt::ui_inventory(), "FlushTempData", &[]);
     let pl = player();
     let eid = id16(&pl, "GetEntityID", &[]);
+    let g = rt::game();
     for side in 0..2 {
         let list = if side == 0 { item_list(&pl) } else { rt::objs(manager, "GetStorageItems", &[]) };
         for raw in list {
             if side == 1 && visible(&raw, 1) {
-                rt::call(&raw, "ReinitializePlayerStats", &[eid.a()]);
+                // ReinitializePlayerStats(gameInstance, ownerID): both given (the owner alone went in the game
+                // instance's place)
+                rt::call(&raw, "ReinitializePlayerStats", &[A::P((&g as *const crate::script_call::GameInstance).cast()), eid.a()]);
             }
             if let Some(t) = thing(ctx, object, &raw, side) {
                 out.by_key.insert(t.item.key.clone(), t.clone());

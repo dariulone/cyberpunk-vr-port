@@ -176,14 +176,20 @@ pub mod cpu_collector;
 pub mod collector_probe;
 pub mod scene_visibility;
 pub mod depth_policy;
+/// The DLSS model per quality mode (xr_dlss_preset): K instead of the FP8 presets on GPUs before Ada.
+pub mod dlss_presets;
 pub mod dxil_patch;
 pub mod eager_depth;
+/// The engine's own adaptive VRS cutoff under the port (xr_vrs_adaptive_cutoff).
+pub mod engine_vrs;
 pub mod engine_stereo;
 #[cfg(feature = "rust-build")]
 pub mod engine_stereo_dlss;
 #[cfg(feature = "stereo")]
 pub mod engine_stereo_sdk;
 pub mod fixed_vrs;
+/// Foveated VRS under engine stereo: the engine's own rate image made coarser outside each eye's centre.
+pub mod rate_foveation;
 #[cfg(feature = "rust-build")]
 pub mod framegen_inputs;
 #[cfg(feature = "rust-build")]
@@ -231,6 +237,8 @@ pub mod menu_lobby;
 pub mod pair_probe;
 pub mod pipeline_stream;
 pub mod pso_twins;
+#[cfg(feature = "rust-build")]
+pub mod pso_cache;
 pub mod paired_root;
 #[cfg(feature = "stereo")]
 pub mod plane_patches;
@@ -242,6 +250,12 @@ pub mod scope_graph_dag;
 pub mod anr_fg;
 #[cfg(feature = "rust-build")]
 pub mod debug_draw_stereo;
+#[cfg(feature = "rust-build")]
+pub mod engine_single_pass;
+pub mod engine_single_pass_rules;
+pub mod frame_profiler;
+#[cfg(feature = "rust-build")]
+pub mod archive_read_pool;
 pub mod scope_dlss;
 pub mod scope_resolution;
 pub mod vehicle_audio;
@@ -476,6 +490,8 @@ pub mod stereo_api;
 pub mod stereo_tables;
 #[cfg(feature = "rust-build")]
 pub mod framegen_presenter;
+#[cfg(any(feature = "rust-build", test))]
+mod ofxr;
 #[cfg(feature = "rust-build")]
 pub mod depth_layer;
 #[cfg(feature = "rust-build")]

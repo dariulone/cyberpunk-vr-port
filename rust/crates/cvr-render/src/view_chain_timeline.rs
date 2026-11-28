@@ -147,14 +147,21 @@ pub unsafe extern "C" fn cvr_timeline_view_job(view: *mut i64, job: *mut c_void)
 #[no_mangle]
 pub unsafe extern "C" fn cvr_timeline_game_frame(game: *mut c_void, dt: f32, frame: *mut u32, extra: *mut c_void) -> i8 {
     let f: unsafe extern "C" fn(*mut c_void, f32, *mut u32, *mut c_void) -> i8 = core::mem::transmute(cvr_timeline_game_frame_original);
-    if !on() {
+    let profile = crate::frame_profiler::on();
+    if !on() && !profile {
         return f(game, dt, frame, extra);
     }
     let t0 = now();
     IN_GAME_FRAME.set(true);
     let r = f(game, dt, frame, extra);
     IN_GAME_FRAME.set(false);
-    add(t0, now(), 0, 10, 0);
+    let t1 = now();
+    if profile {
+        crate::frame_profiler::game_frame(t0, t1);
+    }
+    if on() {
+        add(t0, t1, 0, 10, 0);
+    }
     r
 }
 /// RenderFrameTick job sub_1404F2170.

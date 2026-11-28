@@ -284,13 +284,15 @@ pub fn patch(list: *mut c_void) {
     unsafe { crate::single_pass::cvr_single_pass_install(vtable, last) };
     let mut ignored = 0u32;
     unsafe { VirtualProtect(vtable.add(FIRST_SLOT).cast(), bytes, old, &mut ignored) };
-    (r.log)(
-        format!(
-            "[mirror] command-list hooked list={:016X} vt={:016X} om={:016X} rb={:016X} cr={:016X}\0",
-            list as usize, vtable as usize, entry.head[1], entry.head[2], entry.head[4]
-        )
-        .as_ptr(),
-    );
+    if cvr_host::log::verbose() {
+        (r.log)(
+            format!(
+                "[mirror] command-list hooked list={:016X} vt={:016X} om={:016X} rb={:016X} cr={:016X}\0",
+                list as usize, vtable as usize, entry.head[1], entry.head[2], entry.head[4]
+            )
+            .as_ptr(),
+        );
+    }
 }
 
 // ---- the C ABI

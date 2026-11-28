@@ -231,7 +231,7 @@ fn release_idle(r: &mut Render, channel: u32) {
         released += 1;
     }
     if released > 0 {
-        cvr_host::log!(
+        cvr_host::vlog!(
             "[hud-panel] channel {channel} empty {} s: {released} slot(s)' textures released ({held} still in use)\n",
             IDLE_RELEASE_MS / 1000
         );

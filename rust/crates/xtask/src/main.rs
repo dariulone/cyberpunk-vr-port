@@ -29,6 +29,7 @@
 //!       --check, made again and compared with the committed files.
 mod release;
 
+use release::LOADER_DLL;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -180,6 +181,30 @@ impl Package {
 }
 
 /// Need: a file that has to be there.
+/// Whether a PE file carries an Authenticode signature (its certificate table, data directory 4, is not empty); None
+/// when it is not a readable PE.
+fn pe_has_signature(path: &Path) -> Option<bool> {
+    use std::io::Read;
+    let mut head = [0u8; 4096];
+    let n = fs::File::open(path).ok()?.read(&mut head).ok()?;
+    let u16_at = |o: usize| (o + 2 <= n).then(|| u16::from_le_bytes([head[o], head[o + 1]]));
+    let u32_at = |o: usize| (o + 4 <= n).then(|| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]));
+    if u16_at(0)? != 0x5A4D {
+        return None;
+    }
+    let pe = u32_at(0x3C)? as usize;
+    if u32_at(pe)? != 0x0000_4550 {
+        return None;
+    }
+    let optional = pe + 24;
+    let directories = match u16_at(optional)? {
+        0x20B => optional + 112,
+        0x10B => optional + 96,
+        _ => return None,
+    };
+    Some(u32_at(directories + 4 * 8 + 4)? != 0)
+}
+
 fn need(p: PathBuf, what: &str) -> R<PathBuf> {
     if p.exists() {
         Ok(p)
@@ -233,7 +258,7 @@ const GIT: &str = "$(git -C $RepoRoot rev-parse --short HEAD 2>$null)";
 const DATE: &str = "$(Get-Date -Format \"yyyy-MM-dd\")";
 
 fn dist(args: &[String]) -> R<()> {
-    let mut version = "0.2.5.9".to_string();
+    let mut version = "0.2.6".to_string();
     let mut build_dir = release::DEFAULT_BUILD_DIR.to_string();
     let (mut zip, mut force) = (false, false);
     let mut it = args.iter();
@@ -271,19 +296,24 @@ fn dist(args: &[String]) -> R<()> {
 
     // ---- the plugin: ONE plugin and the TweakDB names (CET's list, read when CET is not installed)
     p.add(&need(release.join("cyberpunkvrport.dll"), "cyberpunkvrport.dll")?, &format!("{plugin}\\cyberpunkvrport.dll"))?;
-    // the loader: a proxy of the system's powrprof.dll that starts the port (crates/cvr-loader)
-    p.add(&need(release.join("powrprof.dll"), "the port's loader powrprof.dll")?, "bin\\x64\\powrprof.dll")?;
+    // the loader: a proxy of the system's xinput9_1_0.dll that starts the port (crates/cvr-loader)
+    p.add(&need(release.join(LOADER_DLL), "the port's loader XINPUT9_1_0.dll")?, &format!("bin\\x64\\{LOADER_DLL}"))?;
+    // DLSS 5's helper: the module the DLSS 5 runtime takes its calls from (crates/cvr-nr-forwarder)
+    p.add(&need(release.join(release::NR_FORWARDER_DLL), "DLSS 5's helper nvngx.dll_dlssnr.dll")?, &format!("{plugin}\\{}", release::NR_FORWARDER_DLL))?;
     for n in ["tweakdbstr.kark", "usedhashes.kark", "LICENSE.txt"] {
         p.add(&need(release.join("config\\tweakdb").join(n), &format!("TweakDB names {n}"))?, &format!("{plugin}\\config\\tweakdb\\{n}"))?;
     }
-    // ---- DLSS 5 NEURAL RENDERING's runtime (cvr-render neural_render.rs): NGX loads it from beside the game's exe.
-    // NVIDIA's binary is not in git; the repo's copy at externals\dlss5\nvngx_dlssnr.dll goes in when it is there
+    // ---- DLSS 5 NEURAL RENDERING's runtime (cvr-render neural_render.rs): beside the game's exe, loaded and called by
+    // the port's helper (cyberpunkvrport\nvngx.dll_dlssnr.dll), not by the driver's signed loader. NVIDIA's binary is not
+    // in git; the copy at externals\dlss5\nvngx_dlssnr.dll goes in (0.2.6: NVIDIA's signed 310.8.0, 158 MB -- the
+    // 310.9.16 of 0.2.5 was a modified 263 MB build)
     let nr = root.join("externals\\dlss5\\nvngx_dlssnr.dll");
-    if nr.exists() {
-        p.add(&nr, "bin\\x64\\nvngx_dlssnr.dll")?;
-        println!("  DLSS 5 NR runtime: bin\\x64\\nvngx_dlssnr.dll");
+    if !nr.exists() {
+        println!("  note: no {} -- the package has no DLSS 5 Neural Rendering runtime (the player supplies NVIDIA's)", nr.display());
     } else {
-        println!("  WARNING: no {} -- the package has no DLSS 5 Neural Rendering runtime", nr.display());
+        p.add(&nr, "bin\\x64\\nvngx_dlssnr.dll")?;
+        let signed = if pe_has_signature(&nr) == Some(true) { "signed by NVIDIA" } else { "NOT signed" };
+        println!("  DLSS 5 NR runtime: bin\\x64\\nvngx_dlssnr.dll ({signed})");
     }
     // ---- ANR FG (Apex Neural Rendering, github.com/apex-compute/ANR): the frame generator's dlssg folder, unchanged
     // (cmake/NativeFramegen.cmake fetches the pinned release beside the plugin; cvr-render anr_fg.rs loads it from
@@ -365,6 +395,11 @@ fn dist(args: &[String]) -> R<()> {
     for f in counted("stereo_merge", 332, "engine-stereo merge twins")? {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_merge\\{name}"))?;
+    }
+    // the ambient pass's merge twins without the merge: bound while no SSR pass runs
+    for f in counted("stereo_ambient_eye", 8, "ambient twins without the SSR merge")? {
+        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        p.add(&f, &format!("{plugin}\\shaders\\stereo_ambient_eye\\{name}"))?;
     }
     for f in counted("stereo_rt", 38, "ray-traced reflection twins")? {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -468,7 +503,7 @@ fn dist(args: &[String]) -> R<()> {
         .iter()
         .filter(|(path, bytes)| *bytes > 0 && !own_dirs.iter().any(|d| path.starts_with(&format!("{d}\\"))))
         // the loader stays: without cyberpunkvrport\ it starts nothing and the game runs flat (UNINSTALL.txt says so)
-        .filter(|(path, _)| !path.eq_ignore_ascii_case("bin\\x64\\powrprof.dll"))
+        .filter(|(path, _)| !path.eq_ignore_ascii_case(&format!("bin\\x64\\{LOADER_DLL}")))
         .map(|(path, _)| path.clone())
         .collect();
     loose.push("engine\\config\\platform\\pc\\vrcam_cpu_tweaks.ini".into());
@@ -524,11 +559,14 @@ fn dist(args: &[String]) -> R<()> {
         let names: Vec<String> = plugins.iter().map(|p| p.display().to_string()).collect();
         return Err(format!("the package must hold exactly one plugin, the port's (found: {})", names.join(", ")));
     }
-    if !out.join("bin\\x64\\powrprof.dll").exists() {
-        return Err("the package must hold the port's loader, bin\\x64\\powrprof.dll".into());
+    if !out.join(format!("bin\\x64\\{LOADER_DLL}")).exists() {
+        return Err(format!("the package must hold the port's loader, bin\\x64\\{LOADER_DLL}"));
+    }
+    if out.join("bin\\x64\\powrprof.dll").exists() {
+        return Err("bin\\x64\\powrprof.dll (the loader up to 0.2.5) must not be in the package".into());
     }
     let dlls = all.iter().filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"))).count();
-    println!("  one plugin: {plugin}\\cyberpunkvrport.dll, its loader bin\\x64\\powrprof.dll ({dlls} DLLs in the package)");
+    println!("  one plugin: {plugin}\\cyberpunkvrport.dll, its loader bin\\x64\\{LOADER_DLL} ({dlls} DLLs in the package)");
     if out.join("r6\\scripts\\cache").exists() {
         return Err("Shared script cache must not be owned by the release package".into());
     }

@@ -232,10 +232,10 @@ pub unsafe extern "C" fn cvr_single_pass_root_created(
     count(0).store(roots.len() as u64, Relaxed);
     ROOT_COUNT.store(roots.len() as u32, Release);
     crate::single_pass::cvr_single_pass_activate();
-    log(&format!(
+    cvr_host::vlog_to!(log,
         "[single-pass] material root {:016X}: twin {:016X} (38 tables)\n",
         root as usize, twin_raw
-    ));
+    );
 }
 
 // The last roots each thread asked for (root, twin, the root count when looked up): the draw hook asks once or twice
@@ -504,6 +504,8 @@ struct Pipeline {
     _ps_blob: Option<Arc<Vec<u8>>>,
     /// Vertex buffer slots the input layout reads.
     slots: u32,
+    /// Slots every element of which is per-instance data with step rate 1 (engine single pass compares the instances a draw reads).
+    instance_slots: u32,
     /// [0] the engine's shaders, [1] their hidden-area replacements: 0 idle, 1 queued, 2 ready, 3 failed.
     state: [AtomicI32; 2],
     /// Whether a hidden-area twin replaces a stage (asked once, not per draw).
@@ -960,10 +962,10 @@ fn worker() {
         };
         error(&format!("compiler: {reason}"));
     } else {
-        log(&format!(
+        cvr_host::vlog_to!(log,
             "[single-pass] DXC loaded; twins cached in {}\n",
             cache_dir()
-        ));
+        );
     }
     loop {
         let job = {
@@ -1062,10 +1064,28 @@ fn new_pipeline(device: *mut c_void, create: CreateStreamFn, root: usize) -> Pip
         _vs_blob: None,
         _ps_blob: None,
         slots: 0,
+        instance_slots: 0,
         state: [AtomicI32::new(0), AtomicI32::new(0)],
         replaced: AtomicI32::new(-1),
         twin: [OnceLock::new(), OnceLock::new()],
     }
+}
+/// The slots whose every element is per-instance data with step rate 1.
+unsafe fn instance_slots(input: &D3D12_INPUT_LAYOUT_DESC) -> u32 {
+    let (mut instance, mut other) = (0u32, 0u32);
+    if !input.pInputElementDescs.is_null() {
+        for i in 0..input.NumElements as usize {
+            // SAFETY: the layout's own element array.
+            let e = unsafe { &*input.pInputElementDescs.add(i) };
+            let bit = 1u32 << (e.InputSlot & 31);
+            if e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA && e.InstanceDataStepRate == 1 {
+                instance |= bit;
+            } else {
+                other |= bit;
+            }
+        }
+    }
+    instance & !other
 }
 unsafe fn input_slots(input: &D3D12_INPUT_LAYOUT_DESC) -> u32 {
     let mut slots = 0u32;
@@ -1125,6 +1145,7 @@ pub unsafe extern "C" fn cvr_single_pass_graphics_created(
     p._vs_blob = vs_blob;
     p._ps_blob = ps_blob;
     p.slots = input_slots(&desc.InputLayout);
+    p.instance_slots = instance_slots(&desc.InputLayout);
     p.graphics = Some(graphics);
     register(pso, p);
 }
@@ -1191,6 +1212,7 @@ pub unsafe extern "C" fn cvr_single_pass_stream_created(
     }
     stream.parts.shaders = Vec::new();
     p.slots = input_slots(&info.input);
+    p.instance_slots = instance_slots(&info.input);
     if ps_at != usize::MAX {
         p.ps = core::ptr::read_unaligned(base.add(ps_at) as *const D3D12_SHADER_BYTECODE);
     }
@@ -1232,6 +1254,10 @@ pub unsafe extern "C" fn cvr_single_pass_root_of(p: *const c_void) -> *mut c_voi
     (p as *const PipelineCom)
         .as_ref()
         .map_or(core::ptr::null_mut(), |c| c.p.root as *mut c_void)
+}
+#[no_mangle]
+pub unsafe extern "C" fn cvr_single_pass_instance_slots(p: *const c_void) -> u32 {
+    (p as *const PipelineCom).as_ref().map_or(0, |c| c.p.instance_slots)
 }
 #[no_mangle]
 pub unsafe extern "C" fn cvr_single_pass_input_slots(p: *const c_void) -> u32 {

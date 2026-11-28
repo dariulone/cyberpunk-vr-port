@@ -54,7 +54,7 @@ pub unsafe extern "C" fn OnUnifixHookCallback(projection: *mut c_void, render: *
     if hits <= 5 || (cvr_host::log::verbose() && hits % 600 == 0) {
         should_log = true;
     }
-    if should_log {
+    if should_log && cvr_host::log::verbose() {
         let log = super::env::log;
         log(&format!(
             "Unifix: hits={hits} r13zero={} rbxZero={}\n",

@@ -11,12 +11,11 @@ use super::pose::{reader_pose, step_pose_inputs};
 use super::px::{self, at, PxTransform, P};
 use super::settings::{self, Settings};
 use super::shapes::{arm_reach, far_since, pose_shapes, unstick, TELEPORT_PUT_MOST_MS, TELEPORT_PUT_MS, TELEPORT_STEP};
-use super::touch::{hands_apart, hold_feature, in_self, other_hand_out, other_in_gun, path_free, person_at, person_pose, touches_world, ways_out, TOUCH_ALL};
+use super::touch::{hands_apart, hold_feature, in_self, other_hand_out, other_in_gun, path_free, person_at, person_pose, touches_world, ways_out, TOUCH_ALL, TOUCH_WORLD};
 use super::types::{HoldPose, Wanted};
 use super::worker::WANTED;
 use super::{qpc, tick_ms};
 use core::sync::atomic::Ordering::*;
-use cvr_host::log;
 use cvr_physhands::climb_support::Feature;
 use cvr_physhands::handspace::{self, Motion, Reference, Rotation, Vector};
 use cvr_physhands::person::PersonContact;
@@ -158,6 +157,13 @@ unsafe fn prepare_rig_bodies(origin: &[f32; 3], s: &Settings, previous_tracking:
 // ---- BeforeSimulate's own statics
 static mut TRACK_WAS: [[f32; 3]; 2] = [[0.0; 3]; 2];
 static mut TRACK_WAS_VALID: [bool; 2] = [false; 2];
+/// When each hand began to be held off its tracking by the other hand (0 not held).
+static mut HANDS_HELD_FROM: [u64; 2] = [0; 2];
+/// The hands are to stop meeting (one held off by the other long enough); cleared once they are apart again.
+static mut HANDS_THROUGH: bool = false;
+static mut HANDS_THROUGH_TOLD: u64 = 0;
+/// Since when the hands passing each other have been apart (0 not apart).
+static mut HANDS_APART_SINCE: u64 = 0;
 static mut LAST_ENTITY: [f32; 3] = [0.0; 3];
 static mut LAST_ENTITY_VALID: bool = false;
 static mut PUT_UNTIL: u64 = 0;
@@ -233,6 +239,19 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
         let hands_was = hands_meet_on;
         if !want_hands {
             hands_meet_on = false;
+        } else if HANDS_THROUGH {
+            // passing each other: meeting again only once they have been apart a second (at once, a palm held over the
+            // other forearm met, was held and let through again and again, a jump each time)
+            hands_meet_on = false;
+            if !hands_apart() {
+                HANDS_APART_SINCE = 0;
+            } else if HANDS_APART_SINCE == 0 {
+                HANDS_APART_SINCE = tick;
+            } else if tick - HANDS_APART_SINCE >= 1000 {
+                HANDS_APART_SINCE = 0;
+                HANDS_THROUGH = false;
+                hands_meet_on = true;
+            }
         } else if !hands_meet_on && hands_apart() {
             hands_meet_on = true;
         }
@@ -274,7 +293,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
         if LAST_ENTITY_VALID && d2 > TELEPORT_STEP * TELEPORT_STEP {
             PUT_UNTIL = tick + TELEPORT_PUT_MS;
             PUT_FROM = tick;
-            log!(
+            cvr_host::vlog!(
                 "[physhands] the player moved {:.2} m in a step (a teleport): the hands are put where tracking is for {} ms or while it still jumps\n",
                 d2.sqrt(),
                 TELEPORT_PUT_MS
@@ -353,7 +372,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
                 flag(px::ENABLE_SPECULATIVE_CCD, true);
             }
             applied_ccd[side] = s.ccd;
-            log!(
+            cvr_host::vlog!(
                 "[physhands] {} hand: continuous collision {}\n",
                 if side == 1 { "right" } else { "left" },
                 match s.ccd {
@@ -382,7 +401,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
                 set(sh);
             }
             applied_contact_offset[side] = s.contact_offset;
-            log!("[physhands] {} hand's shapes: contact offset {:.3} m (PhysX's own {:.3})\n", if side == 1 { "right" } else { "left" }, c, own_contact_offset[side]);
+            cvr_host::vlog!("[physhands] {} hand's shapes: contact offset {:.3} m (PhysX's own {:.3})\n", if side == 1 { "right" } else { "left" }, c, own_contact_offset[side]);
         }
         if applied_depenetration[side] != s.depenetration {
             at::<unsafe extern "C" fn(P, f32)>(actor[side], px::SET_MAX_DEPENETRATION)(actor[side], s.depenetration);
@@ -409,7 +428,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
             if inside != was && tick.wrapping_sub(ENCLOSURE_TOLD_AT[side]) >= 1000 {
                 ENCLOSURE_TOLD_AT[side] = tick;
                 let mask = u64::from(hand_filter[2]) | (u64::from(hand_filter[3]) << 32);
-                log!(
+                cvr_host::vlog!(
                     "[physhands] {} palm {} an enclosure (groups {:016x}): the hand gives up {:016x}\n",
                     if side == 1 { "right" } else { "left" },
                     if inside { "inside" } else { "out of" },
@@ -475,7 +494,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
         self::grab_step(side, &s, &origin, &mut to, &body_now, hold_grip, press_fresh, holding, dt, tick);
         if !hold_grip && climb_on[side] {
             climb_on[side] = false;
-            log!("[physhands] {} hand lets go (the grip opened 150 ms ago)\n", if side == 1 { "right" } else { "left" });
+            cvr_host::vlog!("[physhands] {} hand lets go (the grip opened 150 ms ago)\n", if side == 1 { "right" } else { "left" });
         } else if !grab_on[side] && !climb_on[side] && (press_fresh || caught) && s.climb != 0 && holding & (1 << side) == 0 {
             let feature = hold_feature(side, &body_now, &origin);
             if feature != Feature::None {
@@ -484,7 +503,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
                 }
                 climb_turn[side] = body_now.q;
                 climb_on[side] = true;
-                log!(
+                cvr_host::vlog!(
                     "[physhands] {} hand holds on ({}{}) at {:.2} {:.2} {:.2}\n",
                     if side == 1 { "right" } else { "left" },
                     if feature == Feature::Top {
@@ -616,13 +635,56 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
                     LOOSE_LET_THROUGH.fetch_add(1, Relaxed);
                     if tick.wrapping_sub(LOOSE_TOLD_AT[side]) >= 1000 {
                         LOOSE_TOLD_AT[side] = tick;
-                        log!("[physhands] {} hand held {:.0} mm off by a loose thing for 150 ms: let through it for 0.4 s\n", if side == 1 { "right" } else { "left" }, 1000.0 * gap);
+                        cvr_host::vlog!("[physhands] {} hand held {:.0} mm off by a loose thing for 150 ms: let through it for 0.4 s\n", if side == 1 { "right" } else { "left" }, 1000.0 * gap);
                     }
                 }
             }
             let mut held = gap.is_finite() && gap > 0.03 && !put && holding & (1 << side) == 0;
             if held {
                 held = !touches_world(side, &to, &s, TOUCH_ALL, None) && !palm_in_loose(side, &to);
+            }
+            // HELD OFF BY THE OTHER HAND OR ITS GUN, the controllers closer than their shapes allow: the hands stop meeting
+            // until they are apart again, the gun until the hand is out of it. Kept meeting, they fought -- standing still
+            // one leant off the other, running or turning the head it jumped about (a palm over the other forearm: 70 mm
+            // off tracking, 20 jumps of over 30 mm in 6 s; with the hands not meeting, 1 mm) (2026-11-29).
+            let other = 1 - side;
+            // against tracking itself, not the target sent: the meeting already takes the other hand out of that one; and
+            // the world's own statics only (`held` and on_world count the met hand as world)
+            let raw_gap = if track_is_valid[side] { (0..3).map(|k| (track_is[side][k] - now.p[k]) * (track_is[side][k] - now.p[k])).sum::<f32>().sqrt() } else { 0.0 };
+            let meets_other = hands_meet_on || gun_meet_on[other];
+            let by_other = raw_gap.is_finite()
+                && raw_gap > 0.03
+                && !put
+                && holding & (1 << side) == 0
+                && meets_other
+                && !actor[other].is_null()
+                && {
+                    // the palms within reach of each other (a gun's length when the other hand's gun meets this one)
+                    let o = global_pose(actor[other]);
+                    let (a, b) = (qrot(&now.q, &made_centre[side]), qrot(&o.q, &made_centre[other]));
+                    let reach = if gun_meet_on[other] { 0.8 } else { 0.2 };
+                    (0..3).map(|k| (now.p[k] + a[k] - o.p[k] - b[k]) * (now.p[k] + a[k] - o.p[k] - b[k])).sum::<f32>() < reach * reach
+                }
+                && !touches_world(side, &now, &s, TOUCH_WORLD, None);
+            if !by_other {
+                HANDS_HELD_FROM[side] = 0;
+            } else if HANDS_HELD_FROM[side] == 0 {
+                HANDS_HELD_FROM[side] = tick;
+            } else if tick - HANDS_HELD_FROM[side] >= 120 {
+                HANDS_HELD_FROM[side] = 0;
+                let gun = gun_meet_on[other];
+                HANDS_THROUGH = hands_meet_on;
+                // (taken up again once this hand is out of the gun: other_in_gun)
+                gun_meet_on[other] = false;
+                if tick.wrapping_sub(HANDS_THROUGH_TOLD) >= 1000 {
+                    HANDS_THROUGH_TOLD = tick;
+                    cvr_host::vlog!(
+                        "[physhands] {} hand held {:.0} mm off tracking by the other hand{} for 120 ms: it passes them until apart\n",
+                        if side == 1 { "right" } else { "left" },
+                        1000.0 * raw_gap,
+                        if gun { " or its gun" } else { "" }
+                    );
+                }
             }
             if held {
                 if HELD_FROM[side] == 0 {
@@ -644,7 +706,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
                             Some(Err(m)) => m,
                             _ => "nothing".into(),
                         };
-                        log!(
+                        cvr_host::vlog!(
                             "[physhands] {} hand held {:.0} mm off tracking {} ms with tracking's palm in nothing: on the world {}, touching {}, the arm's reach took {:.0} mm, settling {:.2} {:.2}; between the palms: {}\n",
                             if side == 1 { "right" } else { "left" },
                             1000.0 * gap,
@@ -661,7 +723,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
             } else if HELD_FROM[side] != 0 {
                 if HELD_ON[side] && tick.wrapping_sub(HELD_END_TOLD[side]) >= 1000 {
                     HELD_END_TOLD[side] = tick;
-                    log!(
+                    cvr_host::vlog!(
                         "[physhands] {} hand held off tracking for {} ms, {:.0} mm at the most, now {:.0} mm off\n",
                         if side == 1 { "right" } else { "left" },
                         tick - HELD_FROM[side],
@@ -748,7 +810,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
             }
             if s.trace != 0 && tick.wrapping_sub(PULL_TOLD_AT) >= 250 {
                 PULL_TOLD_AT = tick;
-                log!("[physhands] holding on: pull {:.2} {:.2} {:.2} m/s, the feet {:.2} m under the highest hold\n", p.v[0], p.v[1], p.v[2], top_z - player_pos()[2]);
+                cvr_host::vlog!("[physhands] holding on: pull {:.2} {:.2} {:.2} m/s, the feet {:.2} m under the highest hold\n", p.v[0], p.v[1], p.v[2], top_z - player_pos()[2]);
             }
         }
         BODY_PULLS.write(&p);
@@ -829,7 +891,7 @@ unsafe fn grab_step(side: usize, s: &Settings, origin: &[f32; 3], to: &mut PxTra
                 if s.trace != 0 && tick.wrapping_sub(GRAB_TOLD_AT[side]) >= 150 {
                     GRAB_TOLD_AT[side] = tick;
                     let moved = (0..3).map(|k| (cap.p[k] - grab_mid[side][k]).powi(2)).sum::<f32>().sqrt();
-                    log!(
+                    cvr_host::vlog!(
                         "[physhands] {} hold on part {}: capsule middle {:.3} {:.3} {:.3} (moved {:.3}) axis {:.2} {:.2} {:.2} (swung {:.0} deg); hold {:.3} {:.3} {:.3}, controller {:.3} {:.3} {:.3}\n",
                         name,
                         grab_owner[side] % 32,
@@ -878,7 +940,7 @@ unsafe fn grab_step(side: usize, s: &Settings, origin: &[f32; 3], to: &mut PxTra
         if off {
             grab_on[side] = false;
             let gp = grab_pull[side];
-            log!(
+            cvr_host::vlog!(
                 "[physhands] {} hand lets go of a person ({}; their part {}, {:.2} m from the controller)\n",
                 name,
                 why,
@@ -899,7 +961,7 @@ unsafe fn grab_step(side: usize, s: &Settings, origin: &[f32; 3], to: &mut PxTra
             grab_seen_at[side] = tick;
             grab_last[side] = *body_now;
             let d2: f32 = (0..3).map(|k| (to.p[k] - body_now.p[k]) * (to.p[k] - body_now.p[k])).sum();
-            log!(
+            cvr_host::vlog!(
                 "[physhands] {} hand takes hold of a person (their part {}, id {}), {:.2} m from the controller\n",
                 name,
                 grab_owner[side] % 32,
@@ -946,7 +1008,7 @@ unsafe fn grab_step(side: usize, s: &Settings, origin: &[f32; 3], to: &mut PxTra
                         w.p[k] = grab_last[side].p[k] + t[k];
                     }
                     grab_seating[side] = true;
-                    log!(
+                    cvr_host::vlog!(
                         "[physhands] {} hand seats on the person's part {} for its grasp: moved {:.3} m, turned {:.0} deg\n",
                         name,
                         grab_owner[side] % 32,
@@ -981,7 +1043,7 @@ pub unsafe fn after_fetch(sc: P) {
         if world != scene {
             super::blade::release_blade_joint();
             if !scene.is_null() {
-                log!("[physhands] the world scene changed ({:p} -> {:p}): the hands start again\n", scene, world);
+                cvr_host::vlog!("[physhands] the world scene changed ({:p} -> {:p}): the hands start again\n", scene, world);
             }
             scene = world;
             // the bodies of a released scene were taken out of it, not released; they are put in the new one when made
@@ -1025,7 +1087,7 @@ pub unsafe fn after_fetch(sc: P) {
             let waited = now - census_done_at > CENSUS_REDO_WAIT_MS && census_tries_here < CENSUS_REDO_TRIES;
             if moved2.is_finite() && (elsewhere || waited) {
                 census_tries_here = if elsewhere { 0 } else { census_tries_here + 1 };
-                log!(
+                cvr_host::vlog!(
                     "[physhands] the census saw {} static shapes{}: taken again ({}, {:.0} m away)\n",
                     census.statics,
                     if filter_ready { "" } else { " and nothing to meet" },

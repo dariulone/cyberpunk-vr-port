@@ -112,6 +112,96 @@ fn open_storage(call: &mut Call) {
         call.set_result_bool(true);
     }
 }
+/// PopupsManager.OnFrameSwitcherEvent: a smart frame's photo switcher on the VR menu instead of the game's popup.
+fn frame_switcher(call: &mut Call) {
+    let evt = call.arg_handle(0);
+    if super::menu_frame::begin(&evt) {
+        call.set_result_bool(true);
+    }
+}
+/// GalleryMenuGameController.OnScreenshotsForLoadReady for the switcher's own listener: the gallery's photos (the
+/// listener is a bare controller: the original would read its missing widgets).
+fn frame_shots(call: &mut Call) {
+    if !super::menu_frame::is_listener(&call.this()) {
+        return;
+    }
+    if let Some((ptr, ty)) = call.arg(0) {
+        super::menu_frame::shots_ready(super::lobby_rtti::Val { ptr, ty });
+    }
+    call.set_result_bool(true);
+}
+/// GalleryScreenshotItem.OnScreenshotLoaded for the switcher's thumbnail targets: the photo's size.
+fn frame_shot_loaded(call: &mut Call) {
+    let this = call.this();
+    if !super::menu_frame::is_target(&this) {
+        return;
+    }
+    // SAFETY: the first parameter is a Vector2 (two Floats).
+    let size = call.arg(0).map(|(p, _)| unsafe { *(p as *const [f32; 2]) });
+    let error = call.arg_number(1).unwrap_or(0.0);
+    super::menu_frame::shot_loaded(&this, size, error);
+    call.skip();
+}
+/// MenuScenario_Wardrobe.OnEnterScenario: an apartment closet's wardrobe on the VR menu instead of the game's screen --
+/// its menu never switched to; the scenario is sent back to idle by the VR menu's next tick (asked from here, during the
+/// switch, it stayed: the game paused under an empty menu background). The closet's own steps before it,
+/// WardrobeControllerPS.OnOpenWardrobeUI and MenuScenario_Idle.OnOpenWardrobeMenu, are called by the engine past the
+/// script VM: hooked, neither ran.
+fn open_wardrobe(call: &mut Call) {
+    if super::menu_wardrobe::begin(call.this()) {
+        call.set_result_bool(true);
+    }
+}
+/// LevelUpNotification.SetNotificationData: a level-up banner (level, skill, Street Cred, relic) cropped for its own
+/// window. Each banner is a 3840 x 2160 holder with one area at (1366..1380, 250); moved to a separate window for the HUD
+/// panel (hud_natives.rs), the entry's crop was measured mid-animation (142 units below the area's top, the banner's
+/// part off it) -- the panel showed nothing. The crop is the areas' bounds with a margin for their glow; the panel places
+/// the window where the game draws the banner.
+fn level_up_banner(call: &mut Call) {
+    use super::lobby_rtti::{self as rt, Val, A};
+    const GLOW: f64 = 24.0;
+    if !crate::hud_natives::separate_windows() {
+        return;
+    }
+    let Some(holder) = rt::call(&call.this(), "GetRootWidget", &[]).map(|o| Val::of(&o).handle()) else { return };
+    let root = rt::obj(&holder, "GetParentWidget", &[]);
+    if root.is_null() {
+        return;
+    }
+    let pair = |w: &Handle, f: &str, a: &str, b: &str| {
+        rt::call(w, f, &[]).map(|o| {
+            let v = Val::of(&o);
+            [v.f(a).and_then(|x| x.num()).unwrap_or(0.0), v.f(b).and_then(|x| x.num()).unwrap_or(0.0)]
+        })
+    };
+    let n = rt::num(&holder, "GetNumChildren", &[]).unwrap_or(0.0) as i32;
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for i in 0..n {
+        let area = rt::obj(&holder, "GetWidgetByIndex", &[A::N(f64::from(i))]);
+        let (Some(at), Some(size)) = (pair(&area, "GetMargin", "left", "top"), pair(&area, "GetSize", "X", "Y")) else { continue };
+        if size[0] <= 0.0 || size[1] <= 0.0 {
+            continue;
+        }
+        for k in 0..2 {
+            lo[k] = lo[k].min(at[k]);
+            hi[k] = hi[k].max(at[k] + size[k]);
+        }
+    }
+    if lo[0] > hi[0] {
+        return;
+    }
+    let x = (lo[0] - GLOW).max(0.0);
+    let y = (lo[1] - GLOW).max(0.0);
+    let crop = [x, y, (hi[0] + GLOW).min(3840.0) - x, (hi[1] + GLOW).min(2160.0) - y].map(|v| v.round() as f32);
+    let info = rt::obj(&root, "GetUserData", &[A::Name(CName::hashed("inkHudEntryInfo").0)]);
+    let before = crate::hud_natives::level_up_crop(&root, &info, crop);
+    rt::call(&root, "FlagForVisualInvalidation", &[]);
+    cvr_host::vlog!("[hud-panel] level-up banner: crop {:?} (was {:?}) (from Rust)\n", crop, before);
+}
+/// PhoneHotkeyController.UpdateData ran: the phone's badge for the VR menu's phone icon.
+fn phone_badge(call: &mut Call) {
+    super::phone_badge::from_hotkey(&call.this());
+}
 fn saves_ready(call: &mut Call) {
     let Some(m) = marker(call) else { return };
     let names = call.arg_strings(0).join("\n");
@@ -270,6 +360,12 @@ pub(super) fn install_all() {
         ("VendorHubMenuGameController", "SetupMenuTabs", Kind::After, hub_tabs),
         ("gameuiInGameMenuGameController", "OnOpenStorage", Kind::Override, open_storage),
         ("LoadGameMenuGameController", "OnSavesForLoadReady", Kind::Override, saves_ready),
+        ("PopupsManager", "OnFrameSwitcherEvent", Kind::Override, frame_switcher),
+        ("PhoneHotkeyController", "UpdateData", Kind::After, phone_badge),
+        ("MenuScenario_Wardrobe", "OnEnterScenario", Kind::Override, open_wardrobe),
+        ("LevelUpNotification", "SetNotificationData", Kind::After, level_up_banner),
+        ("GalleryMenuGameController", "OnScreenshotsForLoadReady", Kind::Override, frame_shots),
+        ("GalleryScreenshotItem", "OnScreenshotLoaded", Kind::Override, frame_shot_loaded),
         ("LoadGameMenuGameController", "OnSaveMetadataReady", Kind::Override, save_metadata),
         ("PlayerPuppet", "OnGameAttached", Kind::Before, game_attached),
         ("PlayerPuppet", "OnGameAttached", Kind::Before, attached_before),

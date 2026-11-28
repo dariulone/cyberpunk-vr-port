@@ -168,12 +168,12 @@ unsafe fn hook_iat(module: usize, dll: &str, function: &str, detour: usize, orig
                         original.store(*slot, Ordering::Release);
                         *slot = detour;
                         VirtualProtect(slot as *const c_void, 8, old, &mut old);
-                        log(&format!(
+                        cvr_host::vlog_to!(log,
                             "HookIAT: Successfully hooked '{dll}!{function}' in module {} (original={}, hooked={})\n",
                             p(base as *const c_void),
                             p(original.load(Ordering::Acquire) as *const c_void),
                             p(detour as *const c_void)
-                        ));
+                        );
                         return true;
                     }
                 }
@@ -183,11 +183,11 @@ unsafe fn hook_iat(module: usize, dll: &str, function: &str, detour: usize, orig
         }
         descriptor += 20;
     }
-    log(&format!(
+    cvr_host::vlog_to!(log,
         "HookIAT: Failed to find function '{function}' in DLL '{dll}' for module {}{}\n",
         p(base as *const c_void),
         if dll_found { "" } else { " (DLL import descriptor not found)" }
-    ));
+    );
     false
 }
 

@@ -164,7 +164,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         }
         if let Some(seen) = seen {
             if seen.hits > 0 && !HIT_REPORTED.swap(true, Ordering::Relaxed) {
-                log!(
+                cvr_host::vlog!(
                     "[mechanics] hud clearance: first rays that hit, from Rust (clearance={clearance:.3} hits={}/15 people={:?} preset={})\n",
                     seen.hits,
                     seen.people,
@@ -172,7 +172,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
                 );
             }
             if REPORTED.first() {
-                log!(
+                cvr_host::vlog!(
                     "[mechanics] hud clearance: measured from Rust (clearance={clearance:.3} hits={}/15 people={:?} preset={} camera=({:.2}, {:.2}, {:.2}); ray down: {}; ray through the player: {})\n",
                     seen.hits,
                     seen.people,

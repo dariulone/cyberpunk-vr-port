@@ -131,6 +131,11 @@ pub unsafe extern "C" fn set_viewport(viewport: *mut Viewport) -> i64 {
         // SAFETY: this thread's live node state and the engine's viewport.
         unsafe { (*s).viewport = Some(*viewport) };
     }
+    if !viewport.is_null() {
+        // an eye switch's viewport (engine_single_pass.rs)
+        // SAFETY: the engine's viewport.
+        crate::engine_single_pass::viewport_set(unsafe { (*viewport).x });
+    }
     let f: SetViewportFn = original(1);
     // SAFETY: the trampoline.
     unsafe { f(viewport) }
@@ -160,8 +165,17 @@ pub unsafe extern "C" fn draw_list(drawer: *mut c_void, draw_ctx: *mut c_void, l
     // SAFETY: this thread's live node state.
     let state = unsafe { s.as_ref() };
     let (Some(viewport), Some(camera)) = (state.and_then(|s| s.viewport), state.and_then(|s| s.camera)) else {
+        // A scene pass driver's record (engine_single_pass.rs): once for both eyes, skipped, or as the engine sends it.
+        use crate::engine_single_pass as esp;
+        // SAFETY: the engine's record arguments.
+        let record = unsafe { esp::record_begin(draw_ctx as *const u8) };
+        if record == esp::Record::Skip {
+            return 0;
+        }
         // SAFETY: the trampoline.
-        return unsafe { f(drawer, draw_ctx, list, a4, a5) };
+        let r = unsafe { f(drawer, draw_ctx, list, a4, a5) };
+        esp::record_end(record);
+        return r;
     };
     // SAFETY: the node's camera copy.
     let (left, right) = unsafe { (eye_camera(camera.camera, 1), eye_camera(camera.camera, 2)) };

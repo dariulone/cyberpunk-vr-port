@@ -72,6 +72,13 @@ tools\vr_bench\build_stereo_check.bat                               # stereo_che
   fills at run time, e.g. `DLSS=Ultra Performance#5`), `--etw-cpu <trajectory>` (CPU of the game's process in that
   window by module, thread and port function: `etw_cpu.py`, wpr + tracerpt, elevated shell; the trace is deleted
   after the analysis), `--no-telegram`.
+- Every window also reports the plugin's frame profiler (cvr-render `frame_profiler.rs`, one record per game Present,
+  `CyberpunkVR_FrameProfileRing`): p50/p95/p99 of the render graph's CPU (every top-level node's time summed over the
+  render workers -- what the frame's rendering cost the CPU), the render path (first node of the frame -> its Present:
+  the render frame's CPU critical path), the game thread's frame, the GPU frame (first list -> last) and the chunks
+  engine single pass recorded once / twice (`docs/engine-single-pass-20261127.md`); `ab` prints the same per variant.
+  CPU-bound or GPU-bound: compare the render path and the game thread with the GPU busy time (`--timeline-on`); on a
+  slow GPU lower `vrport-launcher.ini` width/height (custom_res=1) and set `xr_fps_cap=0` to see the CPU side.
 - Every window also reports `repro%`: the share of the XR thread's display cycles that showed the game frame the
   previous cycle had already shown (`CyberpunkVR_XrProjectionCycles` / `CyberpunkVR_XrRepeatCycles`), i.e. what the
   runtime reprojects.
@@ -95,3 +102,63 @@ tools\vr_bench\build_stereo_check.bat                               # stereo_che
   after the check. Telegram reports read `%LOCALAPPDATA%\vr_bench\telegram.json` (`{"token": ..., "chat_id": ...}`),
   never the repository.
 - `gpu_caps.cpp`: the D3D12 feature queries this work relies on (view instancing tier, shader model, ...).
+
+### Streaming hitches (`docs/streaming-hitches-20261128.md`)
+
+```
+py -3.13 -B tools/vr_bench/hitch_bench.py --label x [--hops "none;roof:-1282,1266;home;open;..."] [--etw]
+py -3.13 -B tools/vr_bench/hitch_etw.py build/vr-bench/<stamp>-hitch-x [--top 8] [--keep-etl]
+py -3.13 -B tools/vr_bench/hitch_bench.py --summarize build/vr-bench/<stamp>-hitch-x
+tools\vr_bench\build_etw_dump.bat                                   # etw_hitch.exe + etw_dump.exe (C++)
+```
+
+- `hitch_bench.py`: hops through the port's development commands (`dev_cmd.rs`; the marker `cvr_dev_commands` is put
+  beside the exe for the run) -- `roof:x,y`, `open` (the City Center roof, 870 m), `tp:x,y,z`, `home`, `none` -- each
+  followed by 1 s still, `yaw_fast` and 1.5 s still; every frame of the frame profiler with its Present QPC, per
+  window fps / p99 / max / hitches (over twice the median and 12 ms over it) / frames over 50 and 100 ms / the excess
+  time of the hitches / the port's loading screens. `--peek rva:fmt` reads a game global, `--export Name[n]` a
+  plugin counter. `--etw`: wpr CPU + DiskIO + FileIO over the sequence (`trace.etl`, a few GB; the run's DLL and PDB
+  copied to `symbols/`).
+- `hitch_etw.py`: `etw_hitch.exe` accounts the trace per frame (on QPC, the profiler's clock): CPU per game thread and
+  per process, the game thread's waits (reason, readier, stacks), samples, disk / file reads, hard faults; the script
+  names the stacks (IDA function table of 2.5, the run's PDB, system exports, kernel PDBs from Microsoft's symbol
+  server through the game's dbghelp + symsrv, cached in `%LOCALAPPDATA%\vr_bench\symcache`) and writes
+  `hitch_etw.md`: hitch vs normal frames, the worst hitches one by one. The trace is deleted afterwards unless
+  `--keep-etl`.
+
+### Two Rust builds (`docs/bench-two-machines-20261128.md`)
+
+```
+py -3.13 -B tools/vr_bench/builds_ab.py --build A=<dir> --build B=<dir> --plan "vr:A,vr:B,vr:B,vr:A" --ini xr_fps_cap=0 --keep B
+py -3.13 -B tools/vr_bench/builds_ab.py ... --plan "ab:B:still,ab:B:yaw_fast,hitch:A,hitch:B,hitch:B,hitch:A"
+py -3.13 -B tools/vr_bench/builds_ab.py ... --launcher custom_res=1 --launcher width=768 --launcher height=832
+```
+
+- `<dir>`: a build's `cyberpunkvrport.dll` + `.pdb`, copied into `<game>\cyberpunkvrport` before each step; steps
+  `vr` (vr_bench run), `hitch` (hitch_bench on ManualSave-491), `ab` (engine single pass 0 / 1). The benchmark
+  simulator is HKLM's runtime for each launch only; vrport.ini (`ab_builds.BENCH_INI` + `--ini`), the launcher ini, the
+  runtime and the installed pair go back afterwards (`build/bench-aside-<stamp>`).
+- After every DLL swap a throwaway launch: with a loader of 0.2.5 or older (powrprof.dll) the first launch after the
+  files changed once loaded the system's powrprof.dll and came up flat (the XINPUT9_1_0.dll loader of 0.2.6 has no such
+  race). A step whose launch did not start the port (`log\loader-trace.txt`) runs again once.
+- `hitch_bench` needs the frame profiler (58d61731c and later): an older build cannot be the hitch base.
+
+### GPU savers (`docs/gpu-savers-20261128.md`)
+
+```
+py -3.13 -B tools/vr_bench/gpu_features.py --label x [--variants "off;fdlss:xr_foveated_dlss=2;vrs:xr_vrs=2;ham:xr_hidden_area=1;off"]
+                                           [--diag] [--no-paired] [--no-capture]
+tools\vr_bench\build_image_quality.bat                              # image_quality.exe (C++)
+```
+
+- `gpu_features.py`: one launch; each variant is a set of `vrport.ini` values written over the run's copy of the file
+  (the port reads it by its write time; the file is restored byte for byte). Per variant: fps and the GPU frame of a
+  still window, the GPU time per node, the savers' reports (foveated DLSS, VRS, the hidden area's counters, the VRS
+  foveation's counters and -- for a VRS or mask variant -- its readback probe and the rate image's barriers), and both
+  eyes captured with a reference capture with the savers off right after (`--no-paired` skips it). `--diag`: the
+  engine's shading-rate census per node and the native depth clears / scene-depth barriers first.
+- `image_quality.exe A B OUT [--region w,h,ox,oy] [--band %]`: two captures' luma -- PSNR and the sharpness ratio (B's
+  Laplacian energy over A's) over the image, a 6x6 grid and a foveated region's centre / band / periphery; a difference
+  map, B's picture and 1:1 crops across the region's edges.
+- The OpenXR simulator gets `XR_KHR_visibility_mask` from `simulator/runtime-visibility-mask.patch` (an ellipse at
+  108 % of each eye's FOV clipped by its rectangle).

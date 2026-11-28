@@ -27,7 +27,7 @@ fn prompt_visible() -> Result<bool, String> {
     let defs = super::boards::defs()?;
     let Ok(choices) = super::boards::hub_choices(&defs)? else { return Ok(false) };
     if REPORTED_HUB.first() {
-        log!("[mechanics] interaction depth: InteractionChoiceHub read from Rust (choices={choices:?})\n");
+        cvr_host::vlog!("[mechanics] interaction depth: InteractionChoiceHub read from Rust (choices={choices:?})\n");
     }
     Ok(choices.is_some_and(|n| n > 0))
 }
@@ -91,7 +91,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
                     log!("[mechanics] interaction depth: measuring again\n");
                 }
                 if d > 0.0 && !REPORTED_DEPTH.swap(true, Ordering::Relaxed) {
-                    log!("[mechanics] interaction depth: measured from Rust (depth={d:.3}, {source})\n");
+                    cvr_host::vlog!("[mechanics] interaction depth: measured from Rust (depth={d:.3}, {source})\n");
                 }
             }
             Err(e) => {

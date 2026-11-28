@@ -210,14 +210,15 @@ pub fn install_stage(stage: Stage) -> i32 {
     let (failed, due) = install_registered(stage, |name, outcome| match outcome {
         // Switched off is not broken: its own line, so a feature that is simply not wanted never reads as a hook that
         // stopped matching the game.
-        Outcome::Skipped => log!(
+        Outcome::Skipped => cvr_host::vlog!(
             "[hooks] {:<11} {:<24} skipped (disabled)\n",
             stage.name(),
             name
         ),
-        // EVERY result, not just the failures: a hook that stops matching after a game patch is the most common way
-        // this mod breaks, and the symptom -- some one feature quietly gone -- is unreadable without this line.
-        Outcome::Ok => log!("[hooks] {:<11} {:<24} ok\n", stage.name(), name),
+        // An installed one is the verbose log's; every failure is written -- a hook that stops matching after a game patch
+        // is the most common way this mod breaks, and the symptom -- some one feature quietly gone -- is unreadable
+        // without this line.
+        Outcome::Ok => cvr_host::vlog!("[hooks] {:<11} {:<24} ok\n", stage.name(), name),
         Outcome::Failed => log!("[hooks] {:<11} {:<24} FAILED\n", stage.name(), name),
     });
     if failed > 0 {

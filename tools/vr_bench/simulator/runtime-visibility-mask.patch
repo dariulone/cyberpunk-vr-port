@@ -1,0 +1,94 @@
+diff --git a/src/runtime.cpp b/src/runtime.cpp
+index 78e828e..75a4f54 100644
+--- a/src/runtime.cpp
++++ b/src/runtime.cpp
+@@ -2867,9 +2867,59 @@ static const char* kSupportedExtensions[] = {
+     XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME,
+     XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME,
+     XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME,  // UEVR uses this for UI layers
+-    "XR_KHR_win32_convert_performance_counter_time"    // Unity often requires this
++    "XR_KHR_win32_convert_performance_counter_time",   // Unity often requires this
++    XR_KHR_VISIBILITY_MASK_EXTENSION_NAME              // a lens-shaped visible area per eye
+ };
+ 
++// XR_KHR_visibility_mask: what each eye would see through a lens -- an ellipse 8 % beyond the eye's FOV rectangle,
++// normalised per quadrant, clipped by the rectangle (the corners hidden, as on a headset), in the view's projection
++// plane at one metre: tangents, x right, y up. LINE_LOOP gives its outline, VISIBLE_TRIANGLE_MESH a fan over it,
++// HIDDEN_TRIANGLE_MESH the strips between it and the rectangle.
++static std::vector<XrVector2f> VisibilityOutline(uint32_t eye);
++static XrResult XRAPI_PTR xrGetVisibilityMaskKHR_runtime(XrSession session, XrViewConfigurationType type, uint32_t viewIndex,
++                                                         XrVisibilityMaskTypeKHR kind, XrVisibilityMaskKHR* mask) {
++    if (!session || !mask || mask->type != XR_TYPE_VISIBILITY_MASK_KHR) return XR_ERROR_VALIDATION_FAILURE;
++    if (type != XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO) return XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
++    if (viewIndex > 1) return XR_ERROR_VALIDATION_FAILURE;
++    const std::vector<XrVector2f> loop = VisibilityOutline(viewIndex);
++    const uint32_t n = uint32_t(loop.size());
++    std::vector<XrVector2f> vertices;
++    std::vector<uint32_t> indices;
++    if (kind == XR_VISIBILITY_MASK_TYPE_LINE_LOOP_KHR) {
++        vertices = loop;
++        for (uint32_t i = 0; i < n; ++i) indices.push_back(i);
++    } else if (kind == XR_VISIBILITY_MASK_TYPE_VISIBLE_TRIANGLE_MESH_KHR) {
++        vertices = loop;
++        vertices.push_back(XrVector2f{ 0.0f, 0.0f });
++        for (uint32_t i = 0; i < n; ++i) { indices.push_back(n); indices.push_back(i); indices.push_back((i + 1) % n); }
++    } else if (kind == XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR) {
++        const XrFovf f = rt::GetViewFov(viewIndex);
++        const float l = std::tan(f.angleLeft), r = std::tan(f.angleRight), u = std::tan(f.angleUp), d = std::tan(f.angleDown);
++        for (uint32_t i = 0; i < n; ++i) {
++            // the loop's point pushed out along its ray to the rectangle
++            const XrVector2f p = loop[i];
++            const float sx = p.x < 0 ? l / std::min(p.x, -1e-6f) : r / std::max(p.x, 1e-6f);
++            const float sy = p.y < 0 ? d / std::min(p.y, -1e-6f) : u / std::max(p.y, 1e-6f);
++            const float k = std::max(1.0f, std::min(sx, sy));
++            vertices.push_back(p);
++            vertices.push_back(XrVector2f{ p.x * k, p.y * k });
++        }
++        for (uint32_t i = 0; i < n; ++i) {
++            const uint32_t a = 2 * i, b = 2 * i + 1, c = 2 * ((i + 1) % n), e = 2 * ((i + 1) % n) + 1;
++            indices.insert(indices.end(), { a, b, e, a, e, c });
++        }
++    } else {
++        return XR_ERROR_VALIDATION_FAILURE;
++    }
++    mask->vertexCountOutput = uint32_t(vertices.size());
++    mask->indexCountOutput = uint32_t(indices.size());
++    if (mask->vertexCapacityInput == 0 && mask->indexCapacityInput == 0) return XR_SUCCESS;
++    if (mask->vertexCapacityInput < vertices.size() || mask->indexCapacityInput < indices.size()) return XR_ERROR_SIZE_INSUFFICIENT;
++    std::copy(vertices.begin(), vertices.end(), mask->vertices);
++    std::copy(indices.begin(), indices.end(), mask->indices);
++    return XR_SUCCESS;
++}
++
+ static XrResult XRAPI_PTR xrEnumerateApiLayerProperties_runtime(uint32_t propertyCapacityInput,
+                                                                 uint32_t* propertyCountOutput,
+                                                                 XrApiLayerProperties* properties) {
+@@ -8128,6 +8178,7 @@ static const NameFn kFnTable[] = {
+     {"xrLocateViews", (PFN_xrVoidFunction)xrLocateViews_runtime},
+     {"xrGetD3D11GraphicsRequirementsKHR", (PFN_xrVoidFunction)xrGetD3D11GraphicsRequirementsKHR_runtime},
+     {"xrGetD3D12GraphicsRequirementsKHR", (PFN_xrVoidFunction)xrGetD3D12GraphicsRequirementsKHR_runtime},
++    {"xrGetVisibilityMaskKHR", (PFN_xrVoidFunction)xrGetVisibilityMaskKHR_runtime},
+     {"xrGetOpenGLGraphicsRequirementsKHR", (PFN_xrVoidFunction)xrGetOpenGLGraphicsRequirementsKHR_runtime},
+     // XR_KHR_vulkan_enable
+     {"xrGetVulkanGraphicsRequirementsKHR", (PFN_xrVoidFunction)xrGetVulkanGraphicsRequirementsKHR_runtime},
+@@ -8204,3 +8255,20 @@ static XrResult XRAPI_PTR xrGetInstanceProcAddr_runtime(XrInstance instance, con
+     }
+     return XR_ERROR_FUNCTION_UNSUPPORTED;
+ }
++
++// The visible outline of xrGetVisibilityMaskKHR_runtime: 64 points of the quadrant ellipse at 108 % of the eye's
++// half-FOV tangents, clipped by its FOV rectangle.
++static std::vector<XrVector2f> VisibilityOutline(uint32_t eye) {
++    const XrFovf f = rt::GetViewFov(eye);
++    const float l = std::tan(f.angleLeft), r = std::tan(f.angleRight), u = std::tan(f.angleUp), d = std::tan(f.angleDown);
++    std::vector<XrVector2f> loop;
++    const int n = 64;
++    for (int i = 0; i < n; ++i) {
++        const float a = 6.28318530718f * float(i) / float(n);
++        const float c = std::cos(a), s = std::sin(a);
++        const float x = 1.08f * (c < 0 ? -l * c : r * c);
++        const float y = 1.08f * (s > 0 ? u * s : -d * s);
++        loop.push_back(XrVector2f{ std::min(std::max(x, l), r), std::min(std::max(y, d), u) });
++    }
++    return loop;
++}

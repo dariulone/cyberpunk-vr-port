@@ -329,6 +329,14 @@ pub(super) struct Shared {
 }
 
 /// The menu's state (menu.lua's S).
+/// The phone icon's badge: a disc with the phone's count or "!" at the icon's top right, redrawn when the phone's badge
+/// changes (`shown`: the badge revision drawn).
+pub(super) struct PhoneBadgeUi {
+    pub host: Handle,
+    pub disc: Handle,
+    pub text: Handle,
+    pub shown: u64,
+}
 #[derive(Default)]
 pub(super) struct Menu {
     pub time: f64,
@@ -364,6 +372,8 @@ pub(super) struct Menu {
     pub sound_in_click: bool,
     pub volume: f64,
     pub icons: Vec<BtnRef>,
+    /// The phone's badge on the phone icon (phone_badge.rs), built with the column.
+    pub phone_badge: Option<PhoneBadgeUi>,
     pub summary_rect: Option<GRect>,
     pub resource_rect: Option<GRect>,
     pub layer_col: Handle,
@@ -525,9 +535,13 @@ pub(super) fn ready(h: &mut Surf) -> bool {
     }
     let display = sp::find_comp(&h.entity, "display");
     if display.is_null() {
+        cvr_host::log!("[VRMenu] the surface is painted but its entity has no display component (from Rust)\n");
         return false;
     }
     h.ready = super::belt::toggle(&display, true);
+    if !h.ready {
+        cvr_host::log!("[VRMenu] the surface is painted but its display did not switch on (from Rust)\n");
+    }
     h.ready
 }
 /// transformFor: the quad's pose for its centre, right and up.

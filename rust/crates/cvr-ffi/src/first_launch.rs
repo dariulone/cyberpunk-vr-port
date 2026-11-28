@@ -5,7 +5,9 @@
 //! and what a fresh install puts there is shaped for a monitor. So the port ships the settings it was developed and
 //! measured against and installs them ONCE: first_launch in vrport.ini reads the way it is named -- 1 means "do it" --
 //! and it is CLEARED to 0 only after the merge has succeeded, so a failure retries next launch. From then on the file
-//! belongs to the player. Called from the plugin's load, before the game creates its D3D12 device.
+//! belongs to the player. Called from the plugin's load (the port's Main(Load), at the start of the game's WinMain),
+//! before the game reads its settings: what is written here holds for this very launch (checked 2026-11-28: WindowMode
+//! written Windowed -> BorderlessWindowed here, the game's window came up borderless in the same launch).
 //!
 //! Every launch starts in the game's own borderless window mode (/video/display WindowMode = BorderlessWindowed, list
 //! index 1): the monitor shows the headset's picture in a window the port fits, and a framed window puts a caption and
@@ -142,7 +144,7 @@ pub unsafe extern "C" fn cvr_first_launch_apply(runtime: *const Runtime) {
             .into_owned()
     };
     log!(
-        "FirstLaunch: merged {} VR game settings; personal settings preserved\n             from {}\n             to   {}\n             previous settings kept at {}\n             first_launch=0 {} -- the game may need one more launch to read them\n",
+        "FirstLaunch: merged {} VR game settings; personal settings preserved\n             from {}\n             to   {}\n             previous settings kept at {}\n             first_launch=0 {} -- the game reads them in this launch\n",
         installed.changed,
         src.display(),
         dst.display(),

@@ -20,7 +20,6 @@ use super::pose::step_target;
 use super::px::{self, at, PxBounds, PxTransform, P};
 use super::tick_ms;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use cvr_host::log;
 use cvr_physhands::person::filter_person_hands;
 
 extern "C" {
@@ -101,7 +100,7 @@ unsafe fn release_all(why: &str) {
         }
         *c = COPY0;
     }
-    log!("[physhands] the car's cabin for the hands dropped ({why})\n");
+    cvr_host::vlog!("[physhands] the car's cabin for the hands dropped ({why})\n");
     COPY_N = 0;
     CABIN_SHAPES.store(0, Relaxed);
     CAR_GROUPS.store(0, Relaxed);
@@ -346,13 +345,13 @@ unsafe fn take_cabin(sc: P, origin: &[f32; 3], frame: &([f32; 3], [f32; 4])) {
     }
     LAST_SAID = said;
     let hands_group = u64::from(hand_filter[0]) | (u64::from(hand_filter[1]) << 32) | bit_person_left | bit_person_right;
-    log!(
+    cvr_host::vlog!(
         "[physhands] the car's own simulated parts round the seat, not met by the hands seated: groups {:016x}, masks {:016x}{}\n",
         seen.groups,
         seen.masks,
         if seen.masks & hands_group != 0 { " (their masks hold the hands' group: those pairs still meet)" } else { "" }
     );
-    log!(
+    cvr_host::vlog!(
         "[physhands] the car's cabin for the hands: {} shapes of {} of its actors ({} kinematic actors round the seat, {} shapes left out as volumes round the player; {} actors seen, {} of them kinematic), in the player's frame; the chest at ({:.2} {:.2} {:.2})\n",
         seen.shapes,
         COPY_N,
@@ -405,7 +404,7 @@ pub unsafe fn cabin_step(sc: P, origin: &[f32; 3], hands_on: bool) {
     }
     if COPY_N == 0 && (frame.is_none() || pace >= STILL) && tick.wrapping_sub(WAIT_TOLD_AT) >= 5000 {
         WAIT_TOLD_AT = tick;
-        log!(
+        cvr_host::vlog!(
             "[physhands] the car's cabin waits: {}\n",
             if frame.is_none() { "no fresh frame of the player's".to_string() } else { format!("the player moves at {pace:.2} m/s") }
         );

@@ -31,10 +31,14 @@ const ANIM_POSE_RVA: usize = 0x1B_3C08;
 /// 2.5: an animated object's update, its entry verified with the pose-copy target.
 const ANIM_OBJECT_UPDATE_RVA: usize = 0x1B_3E00;
 const ANIM_OBJECT_UPDATE_ENTRY: [u8; 7] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18];
+/// The function's own bytes at +16, past any jump another plugin's hook writes over its entry.
+const ANIM_OBJECT_UPDATE_BODY: [u8; 12] = [0x41, 0x57, 0x48, 0x8D, 0xA8, 0xA8, 0xFA, 0xFF, 0xFF, 0x48, 0x81, 0xEC];
 /// 2.5: a pose descriptor's local-to-model conversion, and the return address of its call at the end of an object's
 /// update (the same conversion also resets an object at the START of its update).
 const POSE_LOCAL_TO_MODEL_RVA: usize = 0x58_2B3C;
 const POSE_LOCAL_TO_MODEL_ENTRY: [u8; 6] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x40];
+const POSE_LOCAL_TO_MODEL_BODY: [u8; 12] = [0x0C, 0x33, 0xD2, 0x0F, 0x29, 0x74, 0x24, 0x30, 0x45, 0x85, 0xC0, 0x0F];
+const BODY_AT: usize = 16;
 const COMPLETED_CONVERSION_RETURN_RVA: usize = 0x1B_427D;
 
 /// The engine's own apply, written by the install.
@@ -153,19 +157,73 @@ unsafe extern "C" fn hooked_anim_pose_apply(a1: *mut c_void, a2: *mut c_void, a3
     result
 }
 
-/// InstallAnimPoseHook (the native's): the detour on the engine's pose-apply.
-#[no_mangle]
-pub extern "C" fn cvr_cpp_install_anim_pose_hook() -> bool {
-    static INSTALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if INSTALLED.load(core::sync::atomic::Ordering::Acquire) {
+/// Where the code at `address` goes when it begins with a jump (a hook's E9 or FF 25), followed through its relays;
+/// None when it is not a jump or does not end in readable code.
+fn jump_target(address: usize) -> Option<usize> {
+    use cvr_engine::code::read;
+    let mut at = address;
+    for hop in 0..8 {
+        at = match read::<[u8; 2]>(at)? {
+            [0xE9, _] => (at + 5).wrapping_add_signed(read::<i32>(at + 1)? as isize),
+            [0xFF, 0x25] => read::<usize>((at + 6).wrapping_add_signed(read::<i32>(at + 2)? as isize))?,
+            _ if hop == 0 => return None,
+            _ => return Some(at),
+        };
+    }
+    None
+}
+/// The file name of the module `address` is in.
+fn module_at(address: usize) -> Option<String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
+    let mut module = null_mut();
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    let mut path = [0u16; 512];
+    // SAFETY: an address looked up and a path read into a buffer of the length given.
+    let n = unsafe {
+        if GetModuleHandleExW(flags, address as *const u16, &mut module) == 0 || module.is_null() {
+            return None;
+        }
+        GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize
+    };
+    let path = String::from_utf16_lossy(&path[..n.min(path.len())]);
+    path.rsplit('\\').next().map(str::to_string).filter(|f| !f.is_empty())
+}
+/// An engine function the auxiliary hooks take: its own entry, or another plugin's hook on it -- a jump into a loaded
+/// module over a function whose body is the expected one. MinHook goes over such a jump (its trampoline calls on into
+/// that hook), as the player's hook does already. Refused there, every AMM player (its AppearanceRuntimePlugin holds
+/// both functions) was left without the object scope: the reload's rig writes went to every copy of the gun (the
+/// Malorian's slide, held, stood beside the gun in another copy's place), the NPC grips and the car doors had no
+/// completed pose (2026-11-29).
+fn hookable(target: usize, entry: &[u8], body: &[u8], what: &str) -> bool {
+    let mut have = vec![0u8; entry.len()];
+    if !cvr_engine::code::read_bytes(target, &mut have) {
+        return false;
+    }
+    if have == entry {
         return true;
     }
-    let installed = install();
-    if installed {
-        INSTALLED.store(true, core::sync::atomic::Ordering::Release);
-    }
-    installed
+    let mut own = vec![0u8; body.len()];
+    let body_ok = cvr_engine::code::read_bytes(target + BODY_AT, &mut own) && own == body;
+    let Some(owner) = jump_target(target).filter(|_| body_ok).and_then(module_at) else {
+        super::env::log(&format!("[npcgrip] {what}: its entry is changed and not by a hook known to chain\n"));
+        return false;
+    };
+    super::env::log(&format!("[npcgrip] {what}: hooked by {owner}, chained over it\n"));
+    true
 }
+
+/// Install the player's pose-apply hook. The auxiliary hooks are left out when an engine function they use is not the
+/// one this was written for.
+#[no_mangle]
+pub extern "C" fn cvr_cpp_install_anim_pose_hook() -> bool {
+    static INSTALLED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut installed = INSTALLED.lock().unwrap_or_else(|p| p.into_inner());
+    if !*installed {
+        *installed = install();
+    }
+    *installed
+}
+
 fn install() -> bool {
     let name: Vec<u16> = "Cyberpunk2077.exe".encode_utf16().chain(Some(0)).collect();
     // SAFETY: a terminated name.
@@ -173,47 +231,60 @@ fn install() -> bool {
     if module.is_null() {
         return false;
     }
-    let target = (module as usize + ANIM_POSE_RVA) as *mut c_void;
-    let object_target = (module as usize + ANIM_OBJECT_UPDATE_RVA) as *mut c_void;
-    let conversion_target = (module as usize + POSE_LOCAL_TO_MODEL_RVA) as *mut c_void;
-    COMPLETED_CONVERSION_RETURN.store(module as usize + COMPLETED_CONVERSION_RETURN_RVA, core::sync::atomic::Ordering::Relaxed);
-    // SAFETY: the executable's code, mapped.
-    let (object_entry, conversion_entry) = unsafe {
-        (
-            core::slice::from_raw_parts(object_target as *const u8, ANIM_OBJECT_UPDATE_ENTRY.len()),
-            core::slice::from_raw_parts(conversion_target as *const u8, POSE_LOCAL_TO_MODEL_ENTRY.len()),
-        )
-    };
-    if object_entry != ANIM_OBJECT_UPDATE_ENTRY || conversion_entry != POSE_LOCAL_TO_MODEL_ENTRY {
-        super::env::log("[npcgrip] complete object pose hook has an unsupported entry
-");
+    let player = [(
+        (module as usize + ANIM_POSE_RVA) as *mut c_void,
+        hooked_anim_pose_apply as *const () as *mut c_void,
+        (&raw mut ORIGINAL).cast(),
+    )];
+    if !install_sites(&player) {
+        super::env::log("[vrik] player pose apply hook failed\n");
         return false;
     }
-    let sites: [(*mut c_void, *mut c_void, *mut *mut c_void); 3] = [
-        (target, hooked_anim_pose_apply as *const () as *mut c_void, (&raw mut ORIGINAL).cast()),
+    super::env::log("[vrik] player pose apply hook active\n");
+
+    let object_target = (module as usize + ANIM_OBJECT_UPDATE_RVA) as *mut c_void;
+    let conversion_target = (module as usize + POSE_LOCAL_TO_MODEL_RVA) as *mut c_void;
+    let object_ok = hookable(object_target as usize, &ANIM_OBJECT_UPDATE_ENTRY, &ANIM_OBJECT_UPDATE_BODY, "the animated object's update");
+    let conversion_ok = hookable(conversion_target as usize, &POSE_LOCAL_TO_MODEL_ENTRY, &POSE_LOCAL_TO_MODEL_BODY, "the pose's model conversion");
+    if !object_ok || !conversion_ok {
+        super::env::log("[npcgrip] auxiliary pose hooks skipped: an engine entry is already changed\n");
+        return true;
+    }
+
+    COMPLETED_CONVERSION_RETURN.store(module as usize + COMPLETED_CONVERSION_RETURN_RVA, core::sync::atomic::Ordering::Relaxed);
+    let auxiliary = [
         (object_target, hooked_anim_object_update as *const () as *mut c_void, (&raw mut ORIGINAL_OBJECT_UPDATE).cast()),
         (conversion_target, cvr_pose_local_to_model_detour as *const () as *mut c_void, (&raw mut ORIGINAL_LOCAL_TO_MODEL).cast()),
     ];
-    // SAFETY: MinHook on the engine's functions (initialising it is a no-op when done); all three or none.
+    if install_sites(&auxiliary) {
+        super::env::log("[npcgrip] complete object pose hook active after all native graph controllers\n");
+    } else {
+        super::env::log("[npcgrip] auxiliary pose hooks failed\n");
+    }
+    true
+}
+
+type HookSite = (*mut c_void, *mut c_void, *mut *mut c_void);
+
+fn install_sites(sites: &[HookSite]) -> bool {
+    // SAFETY: MinHook on the engine's functions (initialising it is a no-op when done).
     unsafe {
         MH_Initialize();
-        for (i, &(t, detour, original)) in sites.iter().enumerate() {
-            if MH_CreateHook(t, detour, original) != MH_OK {
-                for &(undo, _, _) in &sites[..i] {
-                    MH_RemoveHook(undo);
+        for (i, &(target, detour, original)) in sites.iter().enumerate() {
+            if MH_CreateHook(target, detour, original) != MH_OK {
+                for &(created, _, _) in &sites[..i] {
+                    MH_RemoveHook(created);
                 }
                 return false;
             }
         }
-        if sites.iter().any(|&(t, _, _)| MH_EnableHook(t) != MH_OK) {
-            for &(t, _, _) in &sites {
-                MH_DisableHook(t);
-                MH_RemoveHook(t);
+        if sites.iter().any(|&(target, _, _)| MH_EnableHook(target) != MH_OK) {
+            for &(target, _, _) in sites {
+                MH_DisableHook(target);
+                MH_RemoveHook(target);
             }
             return false;
         }
     }
-    super::env::log("[npcgrip] complete object pose hook active after all native graph controllers
-");
     true
 }

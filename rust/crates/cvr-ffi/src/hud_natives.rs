@@ -224,15 +224,55 @@ fn entry_channel(name: u64, sniper_nest: bool) -> u32 {
         MAIN
     }
 }
+/// The HUD entries are moved to separate windows (the HUD panel's mode; off only through CVR_HUD_SEPARATE_WINDOWS=0).
+pub(crate) fn separate_windows() -> bool {
+    CyberpunkVR_HudSeparateWindows.load(Relaxed) != 0
+}
+/// The level-up banner's crop (design units: x, y, width, height), set by game_hooks.rs from the banner's area.
+static LEVEL_UP_CROP: Mutex<Option<[f32; 4]>> = Mutex::new(None);
+/// A level-up banner's crop: its entry's inkHudEntryInfo cropped to the banner's area (x, y, width, height in the
+/// 3840 x 2160 design of its window; the window's texture follows the info, the entry's root is translated by the
+/// crop's offset as the engine does), kept for the banner's placement. The info's crop before it, or None when the user
+/// data is no inkHudEntryInfo.
+pub(crate) fn level_up_crop(root: &Handle, data: &Handle, crop: [f32; 4]) -> Option<[f32; 4]> {
+    let info = entry_info(data);
+    if info.is_null() || root.is_null() {
+        return None;
+    }
+    let _ = call_vector2(root.instance as usize, "SetTranslation", [-crop[0], -crop[1]]);
+    let p = info.instance as usize;
+    // SAFETY: the live inkHudEntryInfo, held.
+    let before = unsafe {
+        let (offset, size) = (at::<[f32; 2]>(p, INFO_OFFSET), at::<[f32; 2]>(p, INFO_SIZE));
+        set(p, INFO_OFFSET, [crop[0], crop[1]]);
+        set(p, INFO_SIZE, [crop[2], crop[3]]);
+        [offset[0], offset[1], size[0], size[1]]
+    };
+    *LEVEL_UP_CROP.lock().unwrap_or_else(|e| e.into_inner()) = Some(crop);
+    Some(before)
+}
+/// The level-up banner's window where the game draws the banner: its crop's place in the 3840 x 2160 design fitted to
+/// the root (centred across, 250 units down without one).
+fn level_up_place(r: Rect, root_w: f32, root_h: f32) -> Rect {
+    let scale = (root_w / 3840.0).min(root_h / 2160.0);
+    let left = (root_w - 3840.0 * scale) * 0.5;
+    let top = (root_h - 2160.0 * scale) * 0.5;
+    match *LEVEL_UP_CROP.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(c) => Rect { x: left + c[0] * scale, y: top + c[1] * scale, ..r },
+        None => Rect { x: (root_w - r.width) * 0.5, y: top + 250.0 * scale, ..r },
+    }
+}
 /// cvr::hud::NeedsSeparateWindow.
 fn needs_separate_window(name: u64) -> bool {
-    const NAMES: [&[u8]; 14] = [
+    const NAMES: [&[u8]; 15] = [
         b"new_phone",
         b"songbird_holocall",
         b"subtitles",
         b"interactions_root",
         b"Notifications_Journal",
         b"items_notification_queue",
+        // the level-ups (Street Cred's too): drawn straight into the HUD layer otherwise, never on the HUD panel
+        b"level up notifications",
         b"hud tank",
         b"q304_dossier",
         b"q304_imprint_active_indicator",
@@ -448,10 +488,10 @@ unsafe extern "C" fn copy_entries_detour(resource: usize, entries: usize) -> usi
         } else if size != 0 {
             log::write("[hud-panel] invalid CVR_HUD_SEPARATE_WINDOWS; expected 0 or 1, retaining diagnostic mode\n");
         }
-        log::write(&format!(
+        cvr_host::vlog_to!(log::write,
             "[hud-panel] startup separate-window override={}; only new spawn entries are affected\n",
             CyberpunkVR_HudSeparateWindows.load(Relaxed)
-        ));
+        );
     });
     let counts = &CyberpunkVR_HudSeparateWindowsCounts;
     counts[0].fetch_add(1, Relaxed);
@@ -476,10 +516,10 @@ unsafe extern "C" fn copy_entries_detour(resource: usize, entries: usize) -> usi
                     counts[3].fetch_add(1, Relaxed);
                 }
                 set(e, ENTRY_SEPARATE_WINDOW, true);
-                log::write(&format!(
+                cvr_host::vlog_to!(log::write,
                     "[hud-panel] separate window enabled for {} before spawn\n",
                     CName(name).text()
-                ));
+                );
             }
         }
     }
@@ -986,7 +1026,7 @@ fn note_fit(name: u64, r: Rect, texture_width: f32, texture_height: f32) {
     }
     seen.push(name);
     let index = cvr_settings::hud_layout::element_index(name);
-    log!(
+    cvr_host::vlog!(
         "[hud-panel] the slot of entry {name:#x} (element {index}{}) is {:.0} x {:.0} (aspect {:.3}), its texture {texture_width:.0} x {texture_height:.0} (aspect {:.3})\n",
         if name == entry_hash(b"subtitles") { ", the subtitles: fitted" } else { "" },
         r.width,
@@ -1737,6 +1777,9 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
                     },
                     dirty,
                 );
+                if name == entry_hash(b"level up notifications") {
+                    rect = level_up_place(rect, root_width as f32, height as f32);
+                }
                 if width != root_width {
                     rect = to_eye_root(
                         rect,
@@ -1790,7 +1833,7 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
                     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
                     if *last != now && SAID.fetch_add(1, Relaxed) < 24 {
                         *last = now;
-                        log!(
+                        cvr_host::vlog!(
                             "[hud-panel] subtitles: the slot at ({}, {}) {} x {} (aspect {:.3}), its texture {} x {} (aspect {:.3}), the canvas {} x {} (root {} x {}, ratio {:.3})\n",
                             now[0], now[1], now[2], now[3], rect.width / rect.height.max(1.0), tw, th, tw as f32 / (th.max(1) as f32), width, height, root_width, height, design_ratio
                         );
@@ -1941,7 +1984,7 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
             static PREVIOUS: core::sync::atomic::AtomicI32 =
                 core::sync::atomic::AtomicI32::new(-1000);
             if PREVIOUS.swap(current, Relaxed) != current {
-                log::write(&format!(
+                cvr_host::vlog_to!(log::write,
                     "[hud-panel] main={} interactions={} masked={}/{} canvas={}x{}\n",
                     snapshots[0].sprites.len(),
                     snapshots[1].sprites.len(),
@@ -1949,7 +1992,7 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
                     snapshots[1].masked as i32,
                     width,
                     height
-                ));
+                );
             }
         }
         publish_all(&mut snapshots);

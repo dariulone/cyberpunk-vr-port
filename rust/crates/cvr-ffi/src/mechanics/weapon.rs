@@ -63,6 +63,11 @@ struct State {
     install_timer: f64,
     recoil_killed: Option<u64>,
     kick_mods: HashMap<u64, Vec<Handle>>,
+    /// The drawn weapon's stats object the camera kick was taken off, read back every half second (kick_watch).
+    kick_target: Option<[u64; 2]>,
+    kick_watch_clock: f64,
+    /// Weapons whose kick came back once already (said once each).
+    kick_back_seen: std::collections::HashSet<u64>,
     last_class: i32,
     left_killed: Option<u64>,
     left_prep_clock: f64,
@@ -310,8 +315,8 @@ fn is_smart_weapon(s: &mut State, wpn: &Handle) -> bool {
     s.smart_is
 }
 /// The camera kick off one weapon: a Multiplier of CAMERA_KICK_SCALE on the item's stats object (else on `fallback`,
-/// the gun entity), one set per object (the previous set taken off first).
-fn zero_camera_kick_item(s: &mut State, p: &Handle, item: [u64; 2], fallback: Option<u64>, wid: Option<u64>) -> R<()> {
+/// the gun entity), one set per object (the previous set taken off first). The object it went on.
+fn zero_camera_kick_item(s: &mut State, p: &Handle, item: [u64; 2], fallback: Option<u64>, wid: Option<u64>) -> R<[u64; 2]> {
     let ts = super::game_system("GetTransactionSystem");
     let data = h(&ts, "GetItemData", &[Value::Handle(p), Value::Ptr(item.as_ptr().cast())]);
     let sid = m::<[u64; 2]>(&data, "GetStatsObjectID", &[]).ok().filter(|s| s[0] != 0);
@@ -337,7 +342,33 @@ fn zero_camera_kick_item(s: &mut State, p: &Handle, item: [u64; 2], fallback: Op
         mods.push(md);
     }
     s.kick_mods.insert(key, mods);
-    Ok(())
+    Ok(target)
+}
+/// The drawn weapon's camera kick read back from its stats object every half second: a kick there again (its stats
+/// rebuilt after the draw -- a tier or level rescale, another mod's modifiers or a stats reset dropping ours) is taken
+/// off again on the next frame, and said once per weapon (issue #317: the camera moved sideways on every shot).
+fn kick_watch(s: &mut State, wid: Option<u64>, dt: f64) {
+    s.kick_watch_clock += dt;
+    if s.kick_watch_clock < 0.5 || CAMERA_KICK_SCALE != 0.0 || s.recoil_killed.is_none() || s.recoil_killed != wid {
+        return;
+    }
+    s.kick_watch_clock = 0.0;
+    let Some(target) = s.kick_target else { return };
+    let ss = super::game_system("GetStatsSystem");
+    let read = |name: &str| {
+        crate::script_call::enum_value("gamedataStatType", name)
+            .and_then(|st| m::<f32>(&ss, "GetStatValue", &[Value::Ptr(target.as_ptr().cast()), Value::U64(st as u64)]).ok())
+            .unwrap_or(0.0)
+    };
+    let (name, kick) = RECOIL_STATS[..4].iter().map(|n| (*n, read(n))).fold(("", 0.0f32), |a, b| if b.1.abs() > a.1.abs() { b } else { a });
+    if kick.abs() <= 1e-4 {
+        return;
+    }
+    let key = wid.unwrap_or(target[0]);
+    if s.kick_back_seen.insert(key) {
+        log!("[CyberpunkVRPort_Weapon] recoil: the camera kick came back on the drawn weapon ({name} {kick:.3}): taken off again\n");
+    }
+    s.recoil_killed = None;
 }
 fn kill_camera_recoil(s: &mut State, p: &Handle, wpn: &Handle, wid: Option<u64>) {
     if s.recoil_killed == wid {
@@ -370,7 +401,11 @@ fn kill_camera_recoil(s: &mut State, p: &Handle, wpn: &Handle, wid: Option<u64>)
     log_probe(&format!("key={key_s} kick={kick} wid={wid_s} cls={cls} type={it_s}"));
     let item = m::<[u64; 2]>(wpn, "GetItemID", &[]);
     match item.and_then(|i| zero_camera_kick_item(s, p, i, entity_hash(wpn), wid)) {
-        Ok(()) => s.recoil_killed = wid,
+        Ok(target) => {
+            s.recoil_killed = wid;
+            s.kick_target = Some(target);
+            s.kick_watch_clock = 0.0;
+        }
         Err(e) => log!("[CyberpunkVRPort_Weapon] recoil: kill failed: {e}\n"),
     }
 }
@@ -409,7 +444,7 @@ fn left_gun_frame(s: &mut State, p: &Handle, dt: f64, primary_wid: Option<u64>) 
     let (key, _, kick, cls, _, _) = recoil_profile(&gun);
     native::<()>("SetVRLeftWeaponKick", &[Value::Float(kick as f32), Value::Int32(cls)]);
     match m::<[u64; 2]>(&gun, "GetItemID", &[]).and_then(|i| zero_camera_kick_item(s, p, i, wid, wid)) {
-        Ok(()) => s.left_killed = wid,
+        Ok(_) => s.left_killed = wid,
         Err(e) => log!("[CyberpunkVRPort_Weapon] recoil: left kill failed: {e}\n"),
     }
     log!("[CyberpunkVRPort_Weapon] recoil: left key={} kick={kick} class={cls} (from Rust)\n", key.as_deref().unwrap_or("nil"));
@@ -770,6 +805,7 @@ fn weapon_frame(s: &mut State, p: &Handle, dt: f64) {
     super::weapon_wrist::frame(p, &wpn, cur, dt);
     if !wpn.is_null() {
         kill_camera_recoil(s, p, &wpn, cur);
+        kick_watch(s, cur, dt);
         if s.active_supported.is_some() {
             update_support_accent(s, dt);
         }
@@ -777,6 +813,7 @@ fn weapon_frame(s: &mut State, p: &Handle, dt: f64) {
         s.active_solo = None;
         s.active_supported = None;
         s.recoil_killed = None;
+        s.kick_target = None;
     }
     super::attachment_recoil::update(1, p, (!wpn.is_null()).then_some(&wpn), cur, dt);
     if let Err(e) = left_gun_frame(s, p, dt, cur) {

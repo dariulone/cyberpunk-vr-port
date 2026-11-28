@@ -401,8 +401,9 @@ pub static mut CyberpunkVR_DebugCarryReach: f32 = -1.0;
 pub static mut CyberpunkVR_TwoHandAimGain: f32 = 1.00;
 #[no_mangle]
 pub static mut CyberpunkVR_TwoHandLeverFull: f32 = 0.35;
+/// The time constant (s) of a low-pass on the support hand's steer; 0 = none.
 #[no_mangle]
-pub static mut CyberpunkVR_TwoHandAimTau: f32 = 0.12;
+pub static mut CyberpunkVR_TwoHandAimTau: f32 = 0.0;
 #[no_mangle]
 pub static mut CyberpunkVR_TwoHandAimMaxDeg: f32 = 60.0;
 #[no_mangle]

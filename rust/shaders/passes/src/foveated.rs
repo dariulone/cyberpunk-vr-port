@@ -1,12 +1,13 @@
 //! The foveated passes (rust/crates/cvr-gpu/src/foveated_gpu.rs), formerly its HLSL: Prepare -- the centre of an eye
 //! resampled into the smaller input the upscaler takes (colour by a bilinear tap, depth and motion by the pixel, a
-//! downsampled depth choosing its surface with its motion at a discontinuity) -- and Composite -- the upscaled centre
-//! blended into the periphery over a border of 4% of the region.
+//! downsampled depth choosing its surface with its motion at a discontinuity) -- and Composite -- the centre's output
+//! read pixel for pixel (its crop lands on the output's pixels), the periphery's upscaled by Catmull-Rom clamped to its
+//! four nearest texels, the two blended over a border of 4% of the region.
 //!
 //! Bindings (descriptor set 0): 0 the constants (b0), 1-5 Color, Depth, Motion, Center, Peripheral (t0-t4), 6-9
 //! ColorOut, DepthOut, MotionOut, Output (u0-u3), 10 the linear clamp sampler (s0). The storage images are declared in
 //! float formats so that naga writes HLSL's format-free RWTexture2D<float4 / float / float2>, as the HLSL had them.
-use spirv_std::glam::{vec2, vec4, IVec2, UVec2, UVec3, Vec4};
+use spirv_std::glam::{vec2, vec4, IVec2, UVec2, UVec3, Vec2, Vec4};
 use spirv_std::num_traits::Float;
 use spirv_std::{spirv, Image, Sampler};
 
@@ -125,26 +126,65 @@ pub fn composite(
     #[spirv(descriptor_set = 0, binding = 9)] output: &OutColor,
     #[spirv(descriptor_set = 0, binding = 10)] linear: &Sampler,
 ) {
+    // The composite's dimensions are (render w/h, output w/h): `render_w`/`render_h` here are the output's.
     if id.x >= k.render_w || id.y >= k.render_h {
         return;
     }
-    let uv = vec2((id.x as f32 + 0.5) / k.render_w as f32, (id.y as f32 + 0.5) / k.render_h as f32);
-    let peripheral: Vec4 = peripheral_t.sample_by_lod(*linear, uv, 0.0);
     let local = vec2(id.x as f32 + 0.5 - k.region_x as f32, id.y as f32 + 0.5 - k.region_y as f32);
     let edge = local.min(vec2(k.region_w as f32, k.region_h as f32) - local);
     let blend = saturate(edge.x.min(edge.y) / (0.04 * k.region_w.min(k.region_h) as f32).max(1.0));
-    let mut value = peripheral;
-    if blend > 0.0 {
-        let source = vec2(
-            (id.x as f32 + 0.5) * k.input_w as f32 / k.render_w as f32,
-            (id.y as f32 + 0.5) * k.input_h as f32 / k.render_h as f32,
-        );
-        let center_uv = vec2((source.x - k.rect_x) / k.rect_w, (source.y - k.rect_y) / k.rect_h);
-        let c: Vec4 = center.sample_by_lod(*linear, center_uv, 0.0);
-        value = peripheral + blend * (c - peripheral);
+    // The centre's output covers exactly the region's output pixels: read, never resampled.
+    let texel = clamp2(
+        IVec2::new(id.x as i32 - k.region_x as i32, id.y as i32 - k.region_y as i32),
+        IVec2::new(k.region_w as i32 - 1, k.region_h as i32 - 1),
+    );
+    let mut value: Vec4;
+    if blend >= 1.0 {
+        value = center.fetch(texel);
+    } else {
+        let uv = vec2((id.x as f32 + 0.5) / k.render_w as f32, (id.y as f32 + 0.5) / k.render_h as f32);
+        value = upscaled(peripheral_t, linear, uv);
+        if blend > 0.0 {
+            let c: Vec4 = center.fetch(texel);
+            value = value + blend * (c - value);
+        }
     }
     if k.low_res_motion != 0 && edge.x >= 0.0 && edge.y >= 0.0 && edge.x.min(edge.y) < 3.0 {
         value = vec4(1.0, 0.0, 0.0, 1.0);
     }
     unsafe { output.write(UVec2::new(id.x, id.y), value) };
+}
+
+/// The periphery at `uv` through Catmull-Rom (nine bilinear taps), clamped to the range of its four nearest texels.
+fn upscaled(peripheral: &Picture, linear: &Sampler, uv: Vec2) -> Vec4 {
+    let size_u: UVec2 = peripheral.query_size_lod(0);
+    let size = vec2(size_u.x as f32, size_u.y as f32);
+    let position = uv * size;
+    let p1 = vec2((position.x - 0.5).floor() + 0.5, (position.y - 0.5).floor() + 0.5);
+    let f = position - p1;
+    let w0 = f * (vec2(-0.5, -0.5) + f * (vec2(1.0, 1.0) - 0.5 * f));
+    let w1 = vec2(1.0, 1.0) + f * f * (vec2(-2.5, -2.5) + 1.5 * f);
+    let w2 = f * (vec2(0.5, 0.5) + f * (vec2(2.0, 2.0) - 1.5 * f));
+    let w3 = f * f * (vec2(-0.5, -0.5) + 0.5 * f);
+    let w12 = w1 + w2;
+    let t0 = (p1 - vec2(1.0, 1.0)) / size;
+    let t12 = (p1 + w2 / w12) / size;
+    let t3 = (p1 + vec2(2.0, 2.0)) / size;
+    let tap = |x: f32, y: f32| -> Vec4 { peripheral.sample_by_lod(*linear, vec2(x, y), 0.0) };
+    let c = tap(t0.x, t0.y) * (w0.x * w0.y)
+        + tap(t12.x, t0.y) * (w12.x * w0.y)
+        + tap(t3.x, t0.y) * (w3.x * w0.y)
+        + tap(t0.x, t12.y) * (w0.x * w12.y)
+        + tap(t12.x, t12.y) * (w12.x * w12.y)
+        + tap(t3.x, t12.y) * (w3.x * w12.y)
+        + tap(t0.x, t3.y) * (w0.x * w3.y)
+        + tap(t12.x, t3.y) * (w12.x * w3.y)
+        + tap(t3.x, t3.y) * (w3.x * w3.y);
+    let q = IVec2::new((p1.x - 0.5) as i32, (p1.y - 0.5) as i32);
+    let last = IVec2::new(size_u.x as i32 - 1, size_u.y as i32 - 1);
+    let a: Vec4 = peripheral.fetch(clamp2(q, last));
+    let b: Vec4 = peripheral.fetch(clamp2(q + IVec2::new(1, 0), last));
+    let d: Vec4 = peripheral.fetch(clamp2(q + IVec2::new(0, 1), last));
+    let e: Vec4 = peripheral.fetch(clamp2(q + IVec2::new(1, 1), last));
+    c.max(a.min(b).min(d.min(e))).min(a.max(b).max(d.max(e)))
 }

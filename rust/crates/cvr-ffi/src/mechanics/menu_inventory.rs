@@ -1126,17 +1126,17 @@ pub(super) fn before_build(_m: &mut Menu) {}
 const COLS: usize = 3;
 const TILE_H: f64 = 206.0;
 #[derive(Default)]
-struct WRowOpts {
-    disabled: bool,
-    selected: bool,
-    size: Option<f64>,
-    clip: Option<usize>,
-    right_w: f64,
-    note_col: Option<[f64; 3]>,
-    key: String,
+pub(super) struct WRowOpts {
+    pub disabled: bool,
+    pub selected: bool,
+    pub size: Option<f64>,
+    pub clip: Option<usize>,
+    pub right_w: f64,
+    pub note_col: Option<[f64; 3]>,
+    pub key: String,
 }
-type Extra = Rc<dyn Fn(&mut Menu, &Handle, f64, f64, &RowCtx)>;
-fn wrow(label: String, note: Option<String>, click: Act, o: WRowOpts, extra: Option<Extra>) -> Row {
+pub(super) type Extra = Rc<dyn Fn(&mut Menu, &Handle, f64, f64, &RowCtx)>;
+pub(super) fn wrow(label: String, note: Option<String>, click: Act, o: WRowOpts, extra: Option<Extra>) -> Row {
     let o = Rc::new(o);
     Row {
         h: 96.0,

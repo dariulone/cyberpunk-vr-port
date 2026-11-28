@@ -1,7 +1,7 @@
 # THE PORT'S OWN BELT.
 #
 # Shaped like the Ezio belt's own record -- a garment on the inner-chest clothing base, the Camera
-# suffix, iconic quality -- but the mesh behind it is the game's own NCPD duty belt, so no third-party
+# suffix -- but the mesh behind it is the game's own NCPD duty belt, so no third-party
 # mod has to be installed and no third-party archive has to be repacked.
 #
 #   entityName        the factory row in base\vrport\vrp_props.csv
@@ -16,9 +16,10 @@ Items.vrp_belt:
     - !append AttachmentSlots.VRPortWaist
   entityName: vrp_belt
   appearanceName: vrp_belt_
-  quality: Quality.Legendary
+  # Common, not the Ezio belt's Legendary + IconicItem: the player's OnItemAddedToInventory asks for an
+  # autosave for every Legendary or Iconic item it gets, and the belt is given at every load.
+  quality: Quality.Common
   appearanceSuffixes:
     - !append itemsFactoryAppearanceSuffix.Camera
   statModifiers:
-    - !append Quality.IconicItem
     - !append Character.ScaleToPlayerLevel

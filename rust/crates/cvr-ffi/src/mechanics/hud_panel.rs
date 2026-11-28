@@ -293,7 +293,7 @@ fn scan(s: &mut State, layer: &Handle) -> R<()> {
         ));
     }
     if REPORTED.first() {
-        log!(
+        cvr_host::vlog!(
             "[mechanics] hud panel: scanned from Rust (gaze={} phones={} subtitles={} native={})\n",
             s.gaze.len(),
             s.phones.len(),
@@ -483,7 +483,7 @@ fn tick_hud(s: &mut State) -> R<i32> {
     // SAFETY: the window held for the call, on the main thread.
     let sprites = unsafe { crate::hud_natives::panel_update(window, loot_visible) };
     if let Some(found) = FOUND_PENDING.lock().unwrap_or_else(|p| p.into_inner()).take() {
-        log!("[mechanics] hud panel: first roots found from Rust ({found}), the panels' update answered {sprites}\n");
+        cvr_host::vlog!("[mechanics] hud panel: first roots found from Rust ({found}), the panels' update answered {sprites}\n");
     }
     Ok(sprites)
 }

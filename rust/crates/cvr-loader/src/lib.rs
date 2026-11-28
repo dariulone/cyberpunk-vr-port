@@ -1,9 +1,16 @@
-//! THE PORT'S OWN LOADER: bin\x64\powrprof.dll. The game imports the system's powrprof.dll (for one function); this
-//! proxy stands in for it -- every export a jump to the real one in System32 -- and, in Cyberpunk2077.exe, loads the
-//! port from its folder at the game's root (<game>\cyberpunkvrport\cyberpunkvrport.dll) and hands it the start
-//! (CyberpunkVRPort_LoaderAttach: the port hooks WinMain, the game states and quick_exit, as RED4ext would). No
-//! other mod loads through powrprof.dll (RED4ext's loader is winmm.dll, CET's version.dll), so they sit side by side.
-//! Without the port's folder the proxy only forwards.
+//! THE PORT'S OWN LOADER: bin\x64\XINPUT9_1_0.dll. The game imports the system's xinput9_1_0.dll (for one function,
+//! XInputGetState); this proxy stands in for it -- every export a jump to the real one in System32 -- and, in
+//! Cyberpunk2077.exe, loads the port from its folder at the game's root (<game>\cyberpunkvrport\cyberpunkvrport.dll)
+//! and hands it the start (CyberpunkVRPort_LoaderAttach: the port hooks WinMain, the game states and quick_exit, as
+//! RED4ext would). No other mod of this game loads through xinput9_1_0.dll (RED4ext's loader is winmm.dll, CET's
+//! version.dll), so they sit side by side. Without the port's folder the proxy only forwards.
+//!
+//! WHY XINPUT9_1_0, NOT POWRPROF (the loader until 0.2.5): the game's imports are mapped by the loader's parallel
+//! workers, and a name binds to whichever module of that name is mapped first. powrprof.dll is also an API set's host
+//! (dxgi, through libxell, imports api-ms-win-power-*), and an API set always resolves into System32 -- so System32's
+//! powrprof.dll raced the proxy, and won whenever the proxy mapped slowly: the first launch after it was copied (a new
+//! file, scanned before its first mapping) came up flat, the port never started. Only the game's exe imports
+//! xinput9_1_0.dll, by name, and a name is looked up beside the exe first: the proxy is the only candidate.
 //!
 //! WHEN: AT WinMain, AS RED4EXT LOADS ITS PLUGINS. The port's own start reads the engine (its statics are made with the
 //! game's), so it is loaded only once the game's C runtime has made the game's statics -- not from this DllMain (under
@@ -30,16 +37,16 @@ include!(concat!(env!("OUT_DIR"), "/stubs.rs"));
 #[no_mangle]
 pub static mut REAL: [usize; COUNT] = [0; COUNT];
 
-/// An export the system's DLL lacks (an older Windows): ERROR_CALL_NOT_IMPLEMENTED as the status.
+/// An export the system's DLL lacks: ERROR_DEVICE_NOT_CONNECTED, XInput's own answer for "no controller there".
 unsafe extern "system" fn missing() -> u32 {
-    120
+    1167
 }
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// The real powrprof.dll from System32, its functions into the table.
+/// The real DLL from System32 (by its full path: the proxy holds its name), its functions into the table.
 unsafe fn load_real() {
     let mut dir = [0u16; 520];
     // SAFETY: the buffer and its size.
@@ -47,7 +54,7 @@ unsafe fn load_real() {
     if n == 0 || n >= dir.len() {
         return;
     }
-    let path = format!("{}\\powrprof.dll", String::from_utf16_lossy(&dir[..n]));
+    let path = format!("{}\\{PROXY}.dll", String::from_utf16_lossy(&dir[..n]));
     // SAFETY: a NUL-terminated full path.
     let module = unsafe { LoadLibraryW(wide(&path).as_ptr()) };
     for (i, name) in NAMES.iter().enumerate() {

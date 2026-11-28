@@ -76,6 +76,13 @@ pub struct Runtime {
     pub near_resets: *const AtomicU64,
     /// The eye's runtime FOV and the window the engine renders for it, in tangents (side 0 MAIN).
     pub frustum: unsafe extern "C" fn(side: i32, fov: *mut Fov, rendered: *mut Fov) -> bool,
+    /// The same by physical eye (engine stereo: both eyes in MAIN's one target).
+    pub frustum_eye: unsafe extern "C" fn(eye: i32, fov: *mut Fov, rendered: *mut Fov) -> bool,
+    /// The physical eye of a view side (0 left, 1 right).
+    pub eye_of_side: unsafe extern "C" fn(side: i32) -> i32,
+    /// The runtime's lens outline of a physical eye (cvr_xr::visibility_mask), and the outlines' generation.
+    pub lens_outline: fn(eye: usize) -> Option<Arc<Vec<[f32; 2]>>>,
+    pub lens_generation: fn() -> u64,
     pub menu_mode: unsafe extern "C" fn() -> bool,
     pub engine_stereo: unsafe extern "C" fn() -> bool,
     /// The render target's aspect (the launcher's width over height, 1 when unknown).
@@ -110,6 +117,20 @@ fn enabled(r: &Runtime) -> bool {
 fn radius(r: &Runtime) -> f32 {
     f32::from_bits(load(r.radius))
 }
+/// The runtime's outline of physical eye `eye` while the mask takes it (Settings::enabled LENS).
+fn outline(r: &Runtime, eye: usize) -> Option<Arc<Vec<[f32; 2]>>> {
+    (load(r.enabled) as i32 == hidden_area::LENS).then(|| (r.lens_outline)(eye)).flatten()
+}
+/// What decides the cells: the radius, and which outlines (their generation, or none).
+fn shape_key(r: &Runtime) -> (f32, u64) {
+    let lens = load(r.enabled) as i32 == hidden_area::LENS;
+    (radius(r), if lens { 1 + (r.lens_generation)() } else { 0 })
+}
+/// The runtime's lens outlines' sizes (vertices of the left and right eye), when it gave both.
+pub fn lens_outlines() -> Option<(usize, usize)> {
+    let r = runtime()?;
+    Some(((r.lens_outline)(0)?.len(), (r.lens_outline)(1)?.len()))
+}
 fn bump(counters: *const AtomicU64, side: usize) {
     // SAFETY: an attached two-counter export.
     if let Some(c) = unsafe { counters.add(side).as_ref() } {
@@ -129,6 +150,7 @@ struct Cache {
     width: u32,
     height: u32,
     radius: f32,
+    outlines: u64,
     rendered: Fov,
     fov: Fov,
     rects: Arc<Vec<Rect>>,
@@ -159,9 +181,19 @@ impl Default for EllipseCache {
         }
     }
 }
+/// Engine stereo's scene depth holds both eyes side by side: each half gets its eye's cells.
+struct StereoCache {
+    width: u32,
+    height: u32,
+    radius: f32,
+    outlines: u64,
+    frusta: [(Fov, Fov); 2],
+    rects: Arc<Vec<Rect>>,
+}
 #[derive(Default)]
 struct Rects {
     cache: [Option<Cache>; 2],
+    stereo: Option<StereoCache>,
     ellipse: [EllipseCache; 2],
 }
 static RECTS: Mutex<Option<Rects>> = Mutex::new(None);
@@ -386,9 +418,55 @@ fn frustum(r: &Runtime, side: i32) -> Option<(Fov, Fov)> {
     // SAFETY: the attached C++ read.
     unsafe { (r.frustum)(side, &mut fov, &mut rendered) }.then_some((fov, rendered))
 }
+fn frustum_eye(r: &Runtime, eye: i32) -> Option<(Fov, Fov)> {
+    let (mut fov, mut rendered) = (UNSET, UNSET);
+    // SAFETY: the attached read.
+    unsafe { (r.frustum_eye)(eye, &mut fov, &mut rendered) }.then_some((fov, rendered))
+}
+/// Engine stereo: the cells of each eye in its half of the `w` x `h` target (the left half the left eye), each eye
+/// through its own frustum.
+fn stereo_rects(r: &Runtime, w: u32, h: u32) -> Option<Arc<Vec<Rect>>> {
+    let frusta = [frustum_eye(r, 0)?, frustum_eye(r, 1)?];
+    let (radius, outlines) = shape_key(r);
+    let eye = w / 2;
+    let mut guard = lock(&RECTS);
+    let rects = guard.get_or_insert_with(Rects::default);
+    let stale = rects.stereo.as_ref().is_none_or(|c| {
+        c.width != w
+            || c.height != h
+            || c.radius != radius
+            || c.outlines != outlines
+            || (0..2).any(|e| !same_fov(&c.frusta[e].0, &frusta[e].0) || !same_fov(&c.frusta[e].1, &frusta[e].1))
+    });
+    if stale {
+        let mut all = Vec::new();
+        for (e, (fov, rendered)) in frusta.iter().enumerate() {
+            let shift = (e as u32 * eye) as i32;
+            let lens = outline(r, e);
+            let visible = lens.as_deref().map_or(hidden_area::Visible::Ellipse(radius), |p| hidden_area::Visible::Outline(p));
+            all.extend(hidden_area::build_rects_in(fov, visible, eye, h, rendered, CELL, MARGIN).into_iter().map(|q| Rect {
+                left: q.left + shift,
+                top: q.top,
+                right: q.right + shift,
+                bottom: q.bottom,
+            }));
+        }
+        let built = Arc::new(all);
+        let hidden = (100.0 * hidden_area::coverage(&built, w, h)) as f32;
+        LAST_HIDDEN[0].store(hidden.to_bits(), Ordering::Relaxed);
+        rects.stereo = Some(StereoCache { width: w, height: h, radius, outlines, frusta, rects: built });
+    }
+    rects.stereo.as_ref().map(|c| c.rects.clone())
+}
 fn rects_for(r: &Runtime, side: usize, w: u32, h: u32) -> Option<Arc<Vec<Rect>>> {
+    // SAFETY: the attached read.
+    if unsafe { (r.engine_stereo)() } {
+        return stereo_rects(r, w, h);
+    }
     let (fov, rendered) = frustum(r, side as i32)?;
-    let radius = radius(r);
+    let (radius, outlines) = shape_key(r);
+    // SAFETY: the attached read.
+    let lens = outline(r, unsafe { (r.eye_of_side)(side as i32) }.clamp(0, 1) as usize);
     let mut guard = lock(&RECTS);
     let rects = guard.get_or_insert_with(Rects::default);
     let cache = &mut rects.cache[side];
@@ -396,12 +474,14 @@ fn rects_for(r: &Runtime, side: usize, w: u32, h: u32) -> Option<Arc<Vec<Rect>>>
         c.width != w
             || c.height != h
             || c.radius != radius
+            || c.outlines != outlines
             || !same_fov(&c.rendered, &rendered)
             || !same_fov(&c.fov, &fov)
     });
     if stale {
-        let built = Arc::new(hidden_area::build_rects(
-            &fov, radius, w, h, &rendered, CELL, MARGIN,
+        let visible = lens.as_deref().map_or(hidden_area::Visible::Ellipse(radius), |p| hidden_area::Visible::Outline(p));
+        let built = Arc::new(hidden_area::build_rects_in(
+            &fov, visible, w, h, &rendered, CELL, MARGIN,
         ));
         let hidden = (100.0 * hidden_area::coverage(&built, w, h)) as f32;
         LAST_HIDDEN[side].store(hidden.to_bits(), Ordering::Relaxed);
@@ -409,6 +489,7 @@ fn rects_for(r: &Runtime, side: usize, w: u32, h: u32) -> Option<Arc<Vec<Rect>>>
             width: w,
             height: h,
             radius,
+            outlines,
             rendered,
             fov,
             rects: built,
@@ -465,9 +546,8 @@ unsafe fn clear_hidden(
     clear: Option<ClearFn>,
     depth: f32,
 ) -> bool {
-    // Engine stereo puts both eyes in one target; the mask is laid out for one eye per target.
     let Some(clear) = clear else { return false };
-    if !(0..=1).contains(&side) || !enabled(r) || (r.menu_mode)() || (r.engine_stereo)() {
+    if !(0..=1).contains(&side) || !enabled(r) || (r.menu_mode)() {
         return false;
     }
     let raw = resource as *mut c_void;
@@ -651,7 +731,8 @@ pub unsafe extern "C" fn cvr_hidden_area_after_depth_clear(
         height: 0,
         resource: 0,
     });
-    let aspect = (r.aspect)();
+    // Engine stereo's scene depth is both eyes side by side: twice the eye's aspect.
+    let aspect = if (r.engine_stereo)() { 2.0 * (r.aspect)() } else { (r.aspect)() };
     let only = load(r.node);
     let mut masked = on
         && (0..=1).contains(&side)
@@ -677,7 +758,10 @@ pub unsafe extern "C" fn cvr_hidden_area_after_depth_clear(
             );
             bump(r.masked, side as usize);
             remember_scene(t.resource, side);
-            publish_shader_ellipse(r, side as usize);
+            // The patched shaders test one ellipse about the view's NDC centre: not two eyes side by side.
+            if !(r.engine_stereo)() {
+                publish_shader_ellipse(r, side as usize);
+            }
             LAST_RECTS[side as usize].store(cover.len() as u32, Ordering::Relaxed);
             LAST_WIDTH[side as usize].store(t.width, Ordering::Relaxed);
             LAST_HEIGHT[side as usize].store(t.height, Ordering::Relaxed);

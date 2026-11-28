@@ -674,6 +674,20 @@ fn watch(m: &mut Menu) {
 }
 pub(super) fn update(m: &mut Menu) {
     watch(m);
+    fit_images(m);
+    match m.section.clone().as_deref() {
+        Some("inventory") => return super::menu_inventory::update(m),
+        Some("cyberware") => return super::menu_cyberware::update(m),
+        Some("crafting") => return super::menu_crafting::update(m),
+        Some("trade") => return super::menu_trade::update(m),
+        Some("stash") => return super::menu_stashview::update(m),
+        Some("load") => return super::menu_load::update(m),
+        _ => {}
+    }
+    update_rest(m);
+}
+/// The pictures drawn (`picture`) sized once their atlas part has loaded: fitted into their boxes and shown.
+pub(super) fn fit_images(m: &mut Menu) {
     let mut adds = Vec::new();
     for img in m.gp.images.iter_mut().filter(|i| !i.fitted) {
         let size = rt::call(&img.widget, "GetDesiredSize", &[]).map(|o| {
@@ -701,15 +715,9 @@ pub(super) fn update(m: &mut Menu) {
     for (a, x, y, w, h) in adds {
         button(m, "p2", &a, x, y, w, h, None, None);
     }
-    match m.section.clone().as_deref() {
-        Some("inventory") => return super::menu_inventory::update(m),
-        Some("cyberware") => return super::menu_cyberware::update(m),
-        Some("crafting") => return super::menu_crafting::update(m),
-        Some("trade") => return super::menu_trade::update(m),
-        Some("stash") => return super::menu_stashview::update(m),
-        Some("load") => return super::menu_load::update(m),
-        _ => {}
-    }
+}
+/// The other sections' update: their data polled once a second.
+fn update_rest(m: &mut Menu) {
     if m.time - m.gp.last_poll.unwrap_or(0.0) < 1.0 {
         return;
     }

@@ -431,14 +431,30 @@ pub unsafe extern "C" fn SetVRSmokeCigOffset(_this: *mut c_void, frame: *mut Fra
 
 // ---- the model/world frame pair -------------------------------------------------------------------------------
 
-/// VRViewWorldPos() -> Vector4: the rendered view pose in world space (W = valid).
+/// When the body's pose last wrote the view pose (ms since the first note): the pose hook publishes it only while
+/// VRIK runs -- suspended for a scene (a bar's stool, a workspot) the last pose stays, still marked valid.
+static VIEW_WRITTEN_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static VIEW_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+fn now_ms() -> u64 {
+    VIEW_EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+/// The pose hook wrote the view pose this frame.
+pub fn note_view_written() {
+    VIEW_WRITTEN_MS.store(now_ms(), core::sync::atomic::Ordering::Relaxed);
+}
+/// The view pose was written within the last quarter second.
+fn view_fresh() -> bool {
+    let at = VIEW_WRITTEN_MS.load(core::sync::atomic::Ordering::Relaxed);
+    at != 0 && now_ms().saturating_sub(at) < 250
+}
+/// VRViewWorldPos() -> Vector4: the rendered view pose in world space (W = valid). Not valid once the pose stopped
+/// being written (VRIK suspended for a scene): the menus fall back on the game's active camera, where V's head is --
+/// a menu opened seated at a bar was put before the standing spot left behind, behind the camera, never painted.
 #[no_mangle]
 pub unsafe extern "C" fn VRViewWorldPos(_this: *mut c_void, frame: *mut Frame, out: *mut Vector4, _unused: i64) {
     params!(frame);
-    put(
-        out,
-        v4(g_VRViewWorldPos[0], g_VRViewWorldPos[1], g_VRViewWorldPos[2], g_VRViewWorldValid as f32),
-    );
+    let valid = g_VRViewWorldValid != 0 && view_fresh();
+    put(out, v4(g_VRViewWorldPos[0], g_VRViewWorldPos[1], g_VRViewWorldPos[2], if valid { 1.0 } else { 0.0 }));
 }
 /// VRViewWorldPos's answer: the rendered view pose in world space (W = valid).
 ///

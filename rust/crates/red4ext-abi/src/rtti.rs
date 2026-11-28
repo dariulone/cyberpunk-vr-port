@@ -248,6 +248,13 @@ impl IType {
         type F = unsafe extern "C" fn(*const IType, *const c_void, *const c_void, u32) -> bool;
         unsafe { vfunc::<F>(self as *const _ as _, 0x48)(self, lhs, rhs, 0) }
     }
+    /// `IType::GetAllocator` (+0xB8): the allocator a value of this type is kept in out of line (a Variant too large
+    /// for its inline storage is allocated and freed there).
+    pub fn allocator(&self) -> *mut c_void {
+        type F = unsafe extern "C" fn(*const IType) -> *mut c_void;
+        // SAFETY: a const member without parameters.
+        unsafe { vfunc::<F>(self as *const _ as _, 0xB8)(self) }
+    }
     /// `IType::FromString(instance, text)` (+0x70): the value parsed from its text form.
     ///
     /// # Safety

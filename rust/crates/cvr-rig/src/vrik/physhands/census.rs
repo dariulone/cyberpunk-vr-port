@@ -11,7 +11,6 @@
 use super::body::{actor, hand_filter, hand_filter_static};
 use super::px::{self, P};
 use super::{settings, tick_ms};
-use cvr_host::log;
 
 pub const KIND_STATIC: usize = 0;
 pub const KIND_LIGHT: usize = 1;
@@ -257,7 +256,7 @@ pub unsafe fn sample(a: P, mut kind_of: i32) {
             census.seen[j].n[KIND_PLAYER] += 1;
             if census.player_said < 8 {
                 census.player_said += 1;
-                log!(
+                cvr_host::vlog!(
                     "[physhands]   the player's? a kinematic shape, geometry {}, bounds {:.2} x {:.2} x {:.2} m from {:.2} m over the feet, group {:016x} mask {:016x}\n",
                     geometry,
                     b.hi[0] - b.lo[0],
@@ -430,8 +429,8 @@ pub unsafe fn census_slice(sc: P, origin: &[f32; 3]) {
             bit_self_right = if self_bits_ready { bits[3] } else { 0 };
             bit_person_left = if found >= 6 && filter_ready { bits[4] } else { 0 };
             bit_person_right = if found >= 6 && filter_ready { bits[5] } else { 0 };
-            log!("[physhands] NPC contact identities: left {:016x}, right {:016x}\n", bit_person_left, bit_person_right);
-            log!(
+            cvr_host::vlog!("[physhands] NPC contact identities: left {:016x}, right {:016x}\n", bit_person_left, bit_person_right);
+            cvr_host::vlog!(
                 "[physhands] the hands' own bits: left {:016x}, right {:016x}, V's body for the left {:016x}, for the right {:016x}{}\n",
                 bit_left,
                 bit_right,
@@ -440,7 +439,7 @@ pub unsafe fn census_slice(sc: P, origin: &[f32; 3]) {
                 if self_bits_ready { "" } else { " (too few free: the hands meet neither V nor each other)" }
             );
         }
-        log!(
+        cvr_host::vlog!(
             "[physhands] census of {} shapes within {:.0} m (and {} of every group): static {} (groups {:016x}), light {} ({:016x}), kinematic {} ({:016x}), heavy {} ({:016x}), to the game's callback {} (groups {:016x}); every mask {:016x}. The hands: group {:016x}, mask {:016x} (holding: {:016x}){}\n",
             census.shapes,
             CENSUS_RADIUS,

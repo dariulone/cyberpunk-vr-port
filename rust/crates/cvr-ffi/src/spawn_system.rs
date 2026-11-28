@@ -626,7 +626,7 @@ fn template_record(path: &str) -> u64 {
     }
     // SAFETY: TweakDB::CreateRecord of the record type.
     if unsafe { rt_tdb_create_record(db, record, record_type) } {
-        log!("[spawn] record {} made for {path}\n", record_text(record));
+        cvr_host::vlog!("[spawn] record {} made for {path}\n", record_text(record));
         return record;
     }
     log!("[spawn] the TweakDB made no record for {path}\n");

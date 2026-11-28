@@ -143,23 +143,41 @@ pub(crate) fn build(root: &Path, o: &BuildOpts) -> R<()> {
     loader(root, o)
 }
 
-/// The port's own loader (crates/cvr-loader: bin\x64\powrprof.dll), built in release beside the plugin's output.
+/// The port's own loader's file (crates/cvr-loader, [lib] name): bin\x64\XINPUT9_1_0.dll in the game (powrprof.dll up to
+/// 0.2.5).
+pub(crate) const LOADER_DLL: &str = "XINPUT9_1_0.dll";
+
+/// DLSS 5's helper (crates/cvr-nr-forwarder): <game>\cyberpunkvrport\nvngx.dll_dlssnr.dll -- the name is what the DLSS 5
+/// runtime checks its caller's path for ("nvngx.dll").
+pub(crate) const NR_FORWARDER_DLL: &str = "nvngx.dll_dlssnr.dll";
+
+/// The port's own loader (crates/cvr-loader: bin\x64\XINPUT9_1_0.dll) and DLSS 5's helper (crates/cvr-nr-forwarder),
+/// built in release beside the plugin's output.
 fn loader(root: &Path, o: &BuildOpts) -> R<()> {
     let target = o.build_dir.join("cvr-loader-target");
-    println!("[build] building the loader powrprof.dll");
+    println!("[build] building the loader {LOADER_DLL} and DLSS 5's helper {NR_FORWARDER_DLL}");
     let mut c = Command::new("cargo");
-    c.args(["build", "--release", "-p", "cvr-loader", "--manifest-path"])
+    c.args(["build", "--release", "-p", "cvr-loader", "-p", "cvr-nr-forwarder", "--manifest-path"])
         .arg(root.join("rust\\Cargo.toml"))
         .arg("--target-dir")
         .arg(&target);
-    run(&mut c, "cargo build cvr-loader")?;
+    run(&mut c, "cargo build cvr-loader cvr-nr-forwarder")?;
     let out = o.build_dir.join(RELEASE_OUT);
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    for name in ["powrprof.dll", "powrprof.pdb"] {
-        let src = target.join("release").join(name);
+    // cargo names the files by [lib] name (lower case); the game's import is upper case, and the copy keeps its case
+    for (built, name) in [
+        ("xinput9_1_0.dll", LOADER_DLL),
+        ("xinput9_1_0.pdb", "XINPUT9_1_0.pdb"),
+        ("nvngx_dlssnr_forwarder.dll", NR_FORWARDER_DLL),
+    ] {
+        let src = target.join("release").join(built);
         if src.exists() {
             fs::copy(&src, out.join(name)).map_err(|e| format!("{}: {e}", src.display()))?;
         }
+    }
+    // the loader up to 0.2.5: not left in the output, where dist could still find it
+    for stale in ["powrprof.dll", "powrprof.pdb"] {
+        let _ = fs::remove_file(out.join(stale));
     }
     Ok(())
 }

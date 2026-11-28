@@ -99,16 +99,19 @@ fn entity_hash(o: &Handle) -> Option<u64> {
 }
 fn is_of_type(id: &[u64; 2], ty: &str) -> bool {
     let Some(t) = crate::script_call::enum_value("gamedataItemType", ty) else { return false };
-    static_function("WeaponObject", "IsOfType")
+    // the overload the ItemID fits in place, not the first by name (IsOfType / IsMelee also take a record handle)
+    let values = [Value::Ptr(id.as_ptr().cast()), Value::U64(t as u64)];
+    crate::script_call::static_function_for("WeaponObject", "IsOfType", &values)
         // SAFETY: a static function (no context).
-        .and_then(|f| unsafe { crate::script_call::invoke::<bool>(core::ptr::null_mut(), f, &[Value::Ptr(id.as_ptr().cast()), Value::U64(t as u64)]) })
+        .and_then(|f| unsafe { crate::script_call::invoke::<bool>(core::ptr::null_mut(), f, &values) })
         .unwrap_or(false)
 }
 fn is_melee(w: &Handle) -> bool {
     let Ok(id) = m::<[u64; 2]>(w, "GetItemID", &[]) else { return false };
-    static_function("WeaponObject", "IsMelee")
+    let values = [Value::Ptr(id.as_ptr().cast())];
+    crate::script_call::static_function_for("WeaponObject", "IsMelee", &values)
         // SAFETY: as above.
-        .and_then(|f| unsafe { crate::script_call::invoke::<bool>(core::ptr::null_mut(), f, &[Value::Ptr(id.as_ptr().cast())]) })
+        .and_then(|f| unsafe { crate::script_call::invoke::<bool>(core::ptr::null_mut(), f, &values) })
         .unwrap_or(false)
 }
 
@@ -923,7 +926,7 @@ fn combat_frame(s: &mut State, dt: f64) -> R<()> {
     }
     if !s.reported && !pl.is_null() {
         s.reported = true;
-        log!("[mechanics] weapon combat: from Rust (kind {k}, input kind {}, throwing {throwing})\n", input_kind(s));
+        cvr_host::vlog!("[mechanics] weapon combat: from Rust (kind {k}, input kind {}, throwing {throwing})\n", input_kind(s));
     }
     Ok(())
 }

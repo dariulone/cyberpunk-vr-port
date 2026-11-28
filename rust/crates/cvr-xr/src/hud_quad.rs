@@ -551,7 +551,7 @@ impl Quad {
             self.published_tick = 0;
             self.published_masked = false;
             self.published_loot_visible = false;
-            log!("[hud-panel] XR layer ready {}x{} ({} images)\n", w, h, count);
+            cvr_host::vlog!("[hud-panel] XR layer ready {}x{} ({} images)\n", w, h, count);
             true
         }
     }

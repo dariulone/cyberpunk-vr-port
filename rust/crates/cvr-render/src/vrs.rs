@@ -1,6 +1,7 @@
 //! Fixed foveated variable-rate shading's policy (formerly src/Render/FixedVrsSettings.cpp): its settings (the mode,
-//! the full-rate centre's size and offset in percent of the view), the rate map over the shading-rate tiles, and the
-//! pipelines the rate may apply to.
+//! the full-rate centre's size in percent of the view and its offset from the eye's lens axis), the rate map over the
+//! shading-rate tiles, and the pipelines the rate may apply to. Under engine stereo the engine's own rate image is
+//! foveated instead (rate_foveation.rs) with the same settings.
 use core::ffi::{c_char, c_void};
 use cvr_crt::{cpp_clamp, format, ptr, scan, Arg};
 use windows::Win32::Graphics::Direct3D12::D3D12_GRAPHICS_PIPELINE_STATE_DESC;
@@ -34,9 +35,10 @@ pub fn normalize(mut s: Settings) -> Settings {
     s.mode = s.mode.clamp(0, 2);
     s.width = percent(s.width, 70.0);
     s.height = percent(s.height, 65.0);
-    let (x, y) = ((100.0 - s.width) * 0.5, (100.0 - s.height) * 0.5);
-    s.offset_x = cpp_clamp(if s.offset_x.is_finite() { s.offset_x } else { 0.0 }, -x, x);
-    s.offset_y = cpp_clamp(if s.offset_y.is_finite() { s.offset_y } else { 0.0 }, -y, y);
+    // From the lens axis; the placement keeps the centre inside the image.
+    let range = crate::foveated::OFFSET_RANGE;
+    s.offset_x = cpp_clamp(if s.offset_x.is_finite() { s.offset_x } else { 0.0 }, -range, range);
+    s.offset_y = cpp_clamp(if s.offset_y.is_finite() { s.offset_y } else { 0.0 }, -range, range);
     s
 }
 
@@ -180,7 +182,7 @@ mod tests {
     #[test]
     fn normalizes_as_the_cpp() {
         let s = normalize(Settings { mode: 9, width: f32::NAN, height: 150.0, offset_x: 100.0, offset_y: f32::NAN });
-        assert_eq!(s, Settings { mode: 2, width: 70.0, height: 100.0, offset_x: 15.0, offset_y: 0.0 });
+        assert_eq!(s, Settings { mode: 2, width: 70.0, height: 100.0, offset_x: 25.0, offset_y: 0.0 });
     }
 
     #[test]

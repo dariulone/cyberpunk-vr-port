@@ -57,6 +57,41 @@ unsafe extern "C" fn frustum(side: i32, fov: *mut Fov, rendered: *mut Fov) -> bo
         )
     }
 }
+/// The frustum of physical eye `eye` (0 left, 1 right): its runtime FOV and the window rendered for it (Frustum's, by
+/// eye instead of by view side: engine stereo renders both eyes into MAIN).
+pub fn eye_frustum(eye: usize) -> Option<(Fov, Fov)> {
+    if eye > 1 {
+        return None;
+    }
+    // SAFETY: an export of the plugin.
+    let main_right = unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_MainIsRightEye) } != 0;
+    // Frustum's side for this eye: MAIN (side 0) is the right eye when the stereo assignment says so.
+    let side = if main_right { 1 - eye as i32 } else { eye as i32 };
+    let (mut fov, mut rendered) = (
+        Fov { left: 0.0, right: 0.0, up: 0.0, down: 0.0 },
+        Fov { left: 0.0, right: 0.0, up: 0.0, down: 0.0 },
+    );
+    // SAFETY: local outputs.
+    unsafe { frustum(side, &mut fov, &mut rendered) }.then_some((fov, rendered))
+}
+unsafe extern "C" fn eye_frustum_abi(eye: i32, fov: *mut Fov, rendered: *mut Fov) -> bool {
+    match eye_frustum(eye as usize) {
+        Some((f, r)) if !fov.is_null() && !rendered.is_null() => {
+            // SAFETY: the caller's outputs.
+            unsafe {
+                *fov = f;
+                *rendered = r;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+unsafe extern "C" fn eye_of_side(side: i32) -> i32 {
+    // SAFETY: an export of the plugin.
+    let main_right = unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_MainIsRightEye) } != 0;
+    if (side == 0) == main_right { 1 } else { 0 }
+}
 unsafe extern "C" fn menu_mode() -> bool {
     // SAFETY: a plain getter of the plugin.
     unsafe { GetMenuMode() != 0 }
@@ -89,6 +124,10 @@ pub static RT: Runtime = Runtime {
     sky_resets: (&raw const CyberpunkVR_HiddenAreaSkyResets).cast(),
     near_resets: (&raw const CyberpunkVR_HiddenAreaNearResets).cast(),
     frustum,
+    frustum_eye: eye_frustum_abi,
+    eye_of_side,
+    lens_outline: cvr_xr::visibility_mask::outline,
+    lens_generation: cvr_xr::visibility_mask::generation,
     menu_mode,
     engine_stereo,
     aspect,

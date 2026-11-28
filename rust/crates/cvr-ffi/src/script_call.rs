@@ -21,6 +21,10 @@ pub enum Value {
     Handle(*const Handle),
     /// Any other value in place (a struct such as a BlackboardID_Bool, the game instance).
     Ptr(*const c_void),
+    /// A value handed by reference to a `script_ref<T>` parameter (`const menuID: script_ref<String>`): the call wraps
+    /// it as RED4ext's ScriptRef -- 0x10 bytes, the inner type, the pointer to the value, a CName -- which is what the
+    /// engine reads there.
+    Ref(*const c_void),
     /// An `out` parameter's storage (a TraceResult, a Transform): the function writes its value there, as CET hands an
     /// out parameter a placeholder and reads it back after the call.
     Out(*mut c_void),
@@ -35,11 +39,41 @@ impl Value {
             Value::Float(f) => f.to_bits() as u64,
             Value::U64(v) => v,
             Value::Handle(h) => return h as *mut c_void,
-            Value::Ptr(p) => return p as *mut c_void,
+            Value::Ptr(p) | Value::Ref(p) => return p as *mut c_void,
             Value::Out(p) => return p,
         };
         slot as *mut u64 as *mut c_void
     }
+}
+
+/// The type a `script_ref<T>` parameter refers to (by its name "script_ref:T").
+fn script_ref_inner(t: &red4ext_abi::rtti::IType) -> Option<*const red4ext_abi::rtti::IType> {
+    let name = t.name();
+    let inner = name.text().strip_prefix("script_ref:")?;
+    RttiSystem::get()?.get_type(CName::hashed(inner)).map(|t| t as *const red4ext_abi::rtti::IType)
+}
+/// Where a parameter reads a value: `Value::place`, except for a `script_ref<T>` parameter, which the engine reads as a
+/// ScriptRef (the value's pointer at +0x18): a value by reference, a handle or a scalar is wrapped as one (kept in
+/// `refs` until the call is over); a value in place goes as it is only when it is a ScriptRef already (the menus' and
+/// the hooks' own), else the call is refused (None) -- a String in place there crashed the engine in
+/// ComputerInkGameController.GoToMenu (a computer's Messages tab touched).
+fn bind(value: Value, ty: *mut red4ext_abi::rtti::IType, slot: &mut u64, refs: &mut Vec<Box<[usize; 5]>>) -> Option<*mut c_void> {
+    use red4ext_abi::rtti::RttiKind;
+    // SAFETY: the parameter's own type (types live as long as the game).
+    let Some(t) = (unsafe { ty.as_ref() }).filter(|t| t.kind() == RttiKind::ScriptReference as u8) else {
+        return Some(value.place(slot));
+    };
+    let Some(inner) = script_ref_inner(t) else { return Some(value.place(slot)) };
+    let at = match value {
+        Value::Ptr(p) => {
+            // a ScriptRef already: its inner type at +0x10 (a guarded read: a value in place may be smaller)
+            return (!p.is_null() && cvr_engine::code::read::<usize>(p as usize + 0x10) == Some(inner as usize)).then_some(p as *mut c_void);
+        }
+        Value::Out(p) => return Some(p),
+        other => other.place(slot),
+    };
+    refs.push(Box::new([0, 0, inner as usize, at as usize, 0]));
+    refs.last().map(|r| r.as_ptr() as *mut c_void)
 }
 
 /// ScriptGameInstance: the game instance as scripts pass it (`unk8` 1, `unk10` 0, as its constructor sets them).
@@ -307,6 +341,7 @@ unsafe fn resolve_for(object: *mut c_void, name: &str, values: &[Value]) -> Opti
             Value::U64(_) => "u",
             Value::Handle(_) => "h",
             Value::Ptr(_) => "p",
+            Value::Ref(_) => "r",
             Value::Out(_) => "o",
         };
         fnv_extend(h, k)
@@ -436,6 +471,7 @@ unsafe fn execute_outs(context: *mut c_void, f: &BaseFunction, values: &[Value],
     let game = game_instance();
     let mut filled: Vec<Owned> = Vec::new();
     let mut slots: Vec<u64> = vec![0; values.len()];
+    let mut refs: Vec<Box<[usize; 5]>> = Vec::new();
     let mut args: Vec<StackType> = Vec::with_capacity(params.len());
     let mut next = 0usize;
     for (i, &p) in params.iter().enumerate() {
@@ -443,7 +479,13 @@ unsafe fn execute_outs(context: *mut c_void, f: &BaseFunction, values: &[Value],
         let ty = prop.map_or(core::ptr::null_mut(), |p| p.ty);
         let value = match (mapping, prop) {
             (Mapping::Explicit, _) => match values.get(i) {
-                Some(value) => value.place(&mut slots[i]),
+                Some(&value) => match bind(value, ty, &mut slots[i], &mut refs) {
+                    Some(at) => at,
+                    None => {
+                        audit_failed(f, "a value in place for a script_ref parameter (Value::Ref wraps it)");
+                        return false;
+                    }
+                },
                 None => core::ptr::null_mut(),
             },
             (Mapping::Cet, Some(p)) if is_game_instance(p) => {
@@ -464,9 +506,18 @@ unsafe fn execute_outs(context: *mut c_void, f: &BaseFunction, values: &[Value],
                 at
             }
             (Mapping::Cet, _) => {
-                let v = values.get(next).map(|v| v.place(&mut slots[next]));
+                let v = match values.get(next) {
+                    Some(&value) => match bind(value, ty, &mut slots[next], &mut refs) {
+                        Some(at) => at,
+                        None => {
+                            audit_failed(f, "a value in place for a script_ref parameter (Value::Ref wraps it)");
+                            return false;
+                        }
+                    },
+                    None => core::ptr::null_mut(),
+                };
                 next += 1;
-                v.unwrap_or(core::ptr::null_mut())
+                v
             }
         };
         args.push(StackType { ty, value });
@@ -696,12 +747,29 @@ fn values_fit(f: &BaseFunction, values: &[Value]) -> bool {
             Value::Out(_) => true,
             // a value in place: a struct, an id or a handle's storage -- never a Float, a Double or a Bool
             Value::Ptr(_) => !float && !boolean && name != CName::hashed("Double"),
+            Value::Ref(_) => kind == RttiKind::ScriptReference as u8,
             Value::Float(_) => float,
             Value::Bool(_) => boolean,
             Value::Int32(_) => !handle && !float && !boolean && (kind == RttiKind::Fundamental as u8 || kind == RttiKind::Enum as u8),
             // a CName, a TweakDBID, an EntityID, a 64-bit number or an enum: never a 16-byte struct (ItemID)
             Value::U64(_) => !handle && !float && !boolean && ty.size() <= 8,
         }
+    })
+}
+/// Whether a value in place (Ptr) would go to a handle or weak handle parameter of `f`: right for a handle's storage,
+/// but a struct's bytes (an ItemID's) would be read as a handle.
+fn ptr_to_handle(f: &BaseFunction, values: &[Value]) -> bool {
+    use red4ext_abi::rtti::RttiKind;
+    let params = f.params.as_slice();
+    let Some(mapping) = mapping_of(params, values.len()) else { return false };
+    let filled: Vec<&red4ext_abi::function::Property> = match mapping {
+        Mapping::Explicit => params.iter().filter_map(|&p| param(p)).collect(),
+        Mapping::Cet => given(params),
+    };
+    values.iter().zip(filled).any(|(v, p)| {
+        // SAFETY: the parameter's own type (types live as long as the game).
+        let kind = unsafe { p.ty.as_ref() }.map_or(0, |t| t.kind());
+        matches!(v, Value::Ptr(_)) && (kind == RttiKind::Handle as u8 || kind == RttiKind::WeakHandle as u8)
     })
 }
 /// Every static of `class` named `name`, in the order static_function prefers them: the class chain's statics, the
@@ -737,6 +805,21 @@ fn static_overloads(class: &str, name: &str) -> Vec<&'static BaseFunction> {
 /// once).
 pub fn static_function_for(class: &str, name: &str, values: &[Value]) -> Option<&'static BaseFunction> {
     let first = static_function(class, name)?;
+    // An overload that takes every value in place (Ptr) in place comes before one that would read a value's bytes as a
+    // handle: WeaponObject.IsMelee(ItemID) before IsMelee(ref<WeaponItem_Record>), whichever the script bundle's order
+    // put first. With redscript compiling other mods' scripts the record overload came first, the ItemID's second word
+    // was taken as the handle's reference count block, and every weapon draw crashed (issue #320).
+    if by_kind() && values.iter().any(|v| matches!(v, Value::Ptr(_))) {
+        if values_fit(first, values) && !ptr_to_handle(first, values) {
+            return Some(first);
+        }
+        if let Some(g) = static_overloads(class, name).into_iter().find(|f| values_fit(f, values) && !ptr_to_handle(f, values)) {
+            if cvr_host::log::verbose() {
+                switched(class, name, first, g, values.len() as u64);
+            }
+            return Some(g);
+        }
+    }
     if !by_kind() || values_fit(first, values) {
         return Some(first);
     }

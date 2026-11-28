@@ -1,8 +1,10 @@
 //! Foveated DLSS's own GPU passes (formerly src/Render/FoveatedGpu.cpp): Prepare crops the full-resolution centre (or
 //! scales the whole frame for the periphery) out of the engine's colour, depth and motion into private inputs -- depth
 //! and motion chosen together at discontinuities when downsampling, motion rescaled to the region's pixels -- and
-//! Composite blends the centre's upscaled output into the periphery's over a soft edge. The shader stays HLSL,
-//! compiled at first use as the C++ did.
+//! Composite writes the eye image: the centre's DLSS output copied pixel for pixel (its crop is aligned to the output's
+//! pixels, crate foveated::center_region of cvr-render), the periphery's upscaled with a Catmull-Rom filter clamped to
+//! its four nearest texels (sharp without ringing), the two blended over a soft edge. The shader stays HLSL, compiled
+//! at first use as the C++ did.
 use core::ffi::c_void;
 use std::sync::Mutex;
 
@@ -55,18 +57,51 @@ cbuffer Constants : register(b0) {
 Texture2D<float4> Center : register(t3);
 Texture2D<float4> Peripheral : register(t4);
 RWTexture2D<float4> Output : register(u3);
+// The periphery at `uv` through Catmull-Rom (nine bilinear taps), clamped to the range of the four nearest texels.
+float4 Upscaled(float2 uv) {
+    uint pw, ph; Peripheral.GetDimensions(pw, ph);
+    const float2 size = float2(pw, ph);
+    const float2 position = uv * size;
+    const float2 p1 = floor(position - 0.5) + 0.5;
+    const float2 f = position - p1;
+    const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    const float2 w3 = f * f * (-0.5 + 0.5 * f);
+    const float2 w12 = w1 + w2;
+    const float2 t0 = (p1 - 1.0) / size;
+    const float2 t12 = (p1 + w2 / w12) / size;
+    const float2 t3 = (p1 + 2.0) / size;
+    float4 c = Peripheral.SampleLevel(LinearClamp, float2(t0.x, t0.y), 0) * (w0.x * w0.y);
+    c += Peripheral.SampleLevel(LinearClamp, float2(t12.x, t0.y), 0) * (w12.x * w0.y);
+    c += Peripheral.SampleLevel(LinearClamp, float2(t3.x, t0.y), 0) * (w3.x * w0.y);
+    c += Peripheral.SampleLevel(LinearClamp, float2(t0.x, t12.y), 0) * (w0.x * w12.y);
+    c += Peripheral.SampleLevel(LinearClamp, float2(t12.x, t12.y), 0) * (w12.x * w12.y);
+    c += Peripheral.SampleLevel(LinearClamp, float2(t3.x, t12.y), 0) * (w3.x * w12.y);
+    c += Peripheral.SampleLevel(LinearClamp, float2(t0.x, t3.y), 0) * (w0.x * w3.y);
+    c += Peripheral.SampleLevel(LinearClamp, float2(t12.x, t3.y), 0) * (w12.x * w3.y);
+    c += Peripheral.SampleLevel(LinearClamp, float2(t3.x, t3.y), 0) * (w3.x * w3.y);
+    const int2 q = int2(p1 - 0.5);
+    const int2 last = int2(pw, ph) - 1;
+    const float4 a = Peripheral.Load(int3(clamp(q, int2(0, 0), last), 0));
+    const float4 b = Peripheral.Load(int3(clamp(q + int2(1, 0), int2(0, 0), last), 0));
+    const float4 d = Peripheral.Load(int3(clamp(q + int2(0, 1), int2(0, 0), last), 0));
+    const float4 e = Peripheral.Load(int3(clamp(q + int2(1, 1), int2(0, 0), last), 0));
+    return clamp(c, min(min(a, b), min(d, e)), max(max(a, b), max(d, e)));
+}
 [numthreads(8,8,1)] void Composite(uint3 id : SV_DispatchThreadID) {
     if(any(id.xy >= dimensions.zw)) return;
-    float2 uv = (id.xy+0.5)/dimensions.zw;
-    float4 peripheral = Peripheral.SampleLevel(LinearClamp,uv,0);
-    float2 local = float2(id.xy)+0.5-region.xy;
-    float2 edge = min(local,float2(region.zw)-local);
-    float blend = saturate(min(edge.x,edge.y)/max(1.0,0.04*min(region.z,region.w)));
-    float4 value = peripheral;
-    if(blend>0) {
-        float2 sourcePosition=(id.xy+0.5)*dimensions.xy/dimensions.zw;
-        float2 centerUV=(sourcePosition-sourceRect.xy)/sourceRect.zw;
-        value=lerp(peripheral,Center.SampleLevel(LinearClamp,centerUV,0),blend);
+    const float2 local = float2(id.xy) + 0.5 - float2(region.xy);
+    const float2 edge = min(local, float2(region.zw) - local);
+    const float blend = saturate(min(edge.x, edge.y) / max(1.0, 0.04 * min(region.z, region.w)));
+    // The centre's output covers exactly the region's output pixels: read, never resampled.
+    const int2 texel = clamp(int2(id.xy) - int2(region.xy), int2(0, 0), int2(region.zw) - 1);
+    float4 value;
+    if (blend >= 1.0) {
+        value = Center.Load(int3(texel, 0));
+    } else {
+        value = Upscaled((float2(id.xy) + 0.5) / float2(dimensions.zw));
+        if (blend > 0.0) value = lerp(value, Center.Load(int3(texel, 0)), blend);
     }
     if(flags.x && all(edge>=0) && min(edge.x,edge.y)<3) value=float4(1,0,0,1);
     Output[id.xy]=value;

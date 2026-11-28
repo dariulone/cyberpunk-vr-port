@@ -7,7 +7,6 @@
 use super::belt::{conj, f3, f4, has, m, native, player, qmul, qrot, st, tdb_str, transactions, V3, Q};
 use super::reload_data::{self as data, Lua, Pose};
 use crate::script_call::Value;
-use cvr_host::log;
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::Handle;
 use serde_json::Value as J;
@@ -587,7 +586,7 @@ pub(super) fn ray_hit(s: &mut State, a: V3, b: V3) -> Option<(V3, V3)> {
             let t = &tr.0;
             if s.ray_log < 4 {
                 s.ray_log += 1;
-                log!("[MagDrop] hit via {} at z={:.3} n=({:.2},{:.2},{:.2}) (from Rust)\n", RAY_PRESETS[i], t[2], t[3], t[4], t[5]);
+                cvr_host::vlog!("[MagDrop] hit via {} at z={:.3} n=({:.2},{:.2},{:.2}) (from Rust)\n", RAY_PRESETS[i], t[2], t[3], t[4], t[5]);
             }
             return Some(([f64::from(t[0]), f64::from(t[1]), f64::from(t[2])], [f64::from(t[3]), f64::from(t[4]), f64::from(t[5])]));
         }

@@ -112,6 +112,7 @@ mod fight_test;
 mod reload_probe;
 mod reload_reach;
 mod dev_cmd;
+mod dev_devices;
 pub(crate) mod quickboot;
 pub(crate) mod arm_b;
 mod aim_threat;
@@ -181,6 +182,9 @@ mod menu_crafting;
 #[allow(dead_code)]
 mod menu_trade;
 mod menu_appearance;
+mod menu_frame;
+mod menu_wardrobe;
+mod phone_badge;
 pub(crate) mod menu_tooltip;
 mod menu_glamdoc;
 #[allow(dead_code)]
@@ -454,6 +458,7 @@ pub unsafe extern "C" fn update(_app: *mut GameApplication) -> bool {
     // RefCell borrowed twice did), and the guard round the call in the loader never saw it. False keeps the callback
     // for the next frame.
     let span = cvr_host::hitch::start();
+    crate::record_guard::start();
     let keep = cvr_host::guard::guard("the mechanics' update", false, update_frame);
     cvr_host::hitch::end(span, 8.0, || "the mechanics' whole update".to_string());
     keep
@@ -486,6 +491,7 @@ fn update_frame() -> bool {
         if coop_gate::hooks_may_install() {
             reds_hooks::install_all();
             game_hooks::install_all();
+            menu_wardrobe::install_request_hook();
             coop_gate::tick();
             // the hooked and defined functions' signatures as the engine has them, for tools/audit/check_reads.py
             // (written again only when their number changed; with the verbose diagnostics)
@@ -576,6 +582,7 @@ fn update_frame() -> bool {
         hud_clearance::tick(dt);
         story_attention::tick(dt);
         interaction_depth::tick(dt);
+        menu_wardrobe::watch();
     }
     false
 }
@@ -1527,7 +1534,7 @@ mod physical_crouch {
         feedback(if blocked { -1 } else { applied as i32 }, actual as i32);
         static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            log!("[mechanics] physical crouch: bridge ready from Rust (applied={applied} actual={actual} blocked={blocked})\n");
+            cvr_host::vlog!("[mechanics] physical crouch: bridge ready from Rust (applied={applied} actual={actual} blocked={blocked})\n");
         }
         // SAFETY: the headset's crouch request.
         let wanted = !blocked && unsafe { cvr_rig::vrik::xr_calls::physical_crouch_requested() };
@@ -1647,7 +1654,7 @@ mod swimming {
         // SAFETY: the swim strokes' publication on the main thread.
         unsafe { cvr_swimming_publish_state(player.instance as usize, state, fast, paused, water) };
         if !player.is_null() && !REPORTED.swap(true, Ordering::Relaxed) {
-            log!("[mechanics] swimming: state bridge from Rust (state={state} fast={fast} paused={paused} water={water})\n");
+            cvr_host::vlog!("[mechanics] swimming: state bridge from Rust (state={state} fast={fast} paused={paused} water={water})\n");
         }
         Ok(())
     }
@@ -1883,7 +1890,7 @@ mod ladder {
         // SAFETY: the ladder's publication with the captured description.
         unsafe { cvr_rig::vrik::ladder_input::publish_state(who, state, paused, description) };
         if !player.is_null() && !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            log!("[mechanics] ladder: state bridge from Rust (state={state} paused={paused})\n");
+            cvr_host::vlog!("[mechanics] ladder: state bridge from Rust (state={state} paused={paused})\n");
         }
         match publish_top(s, &player, dt) {
             Err(error) => {
@@ -2083,7 +2090,7 @@ mod crosshair {
         let scaled = scale_smart_hud(&container, if smart { SMART_HUD_SCALE } else { 1.0 });
         if !s.reported {
             s.reported = true;
-            log!("[mechanics] crosshair: update from Rust (hidden={hidden} smart={smart} scaled={scaled:?})\n");
+            cvr_host::vlog!("[mechanics] crosshair: update from Rust (hidden={hidden} smart={smart} scaled={scaled:?})\n");
         }
     }
 }
@@ -2322,7 +2329,7 @@ mod driving {
                 (Ok(inner), Ok(outer)) => format!("deadzones {inner:.3}/{outer:.3}"),
                 (Err(e), _) | (_, Err(e)) => format!("settings NOT readable: {e}"),
             };
-            log!("[mechanics] driving: {settings}\n");
+            cvr_host::vlog!("[mechanics] driving: {settings}\n");
         }
         match update(s, dt) {
             Err(error) => {
@@ -2399,7 +2406,6 @@ pub(crate) fn requests_handler() -> Result<red4ext_abi::handle::Handle, String> 
 mod world_map {
     use crate::script_call::{call_bool_with, call_global_handle, call_handle, property_of_kind, Value};
     use red4ext_abi::rtti::RttiKind;
-    use cvr_host::log;
     use red4ext_abi::handle::Handle;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2446,7 +2452,7 @@ mod world_map {
                 Some(false) => "false (read from Rust)",
                 None => "NOT readable",
             };
-            log!("[mechanics] world map: UI_System.IsInMenu {read}\n");
+            cvr_host::vlog!("[mechanics] world map: UI_System.IsInMenu {read}\n");
         }
         cvr_rig::vrik::pose_rig::set_vr_menu_open(alive && in_menu == Some(true));
     }
@@ -2574,7 +2580,7 @@ mod basketball {
         caps_queries_off(&mut s, now, player.instance);
         if !s.reported {
             s.reported = true;
-            log!("[mechanics] basketball: the ball's physics from Rust (mechanics/ball.rs)\n");
+            cvr_host::vlog!("[mechanics] basketball: the ball's physics from Rust (mechanics/ball.rs)\n");
         }
         if !super::ball::has() {
             drop(s);
@@ -2655,7 +2661,7 @@ mod smoking {
         super::smoke::self_test(f64::from(dt));
         if !d.reported {
             d.reported = true;
-            log!("[mechanics] smoking: the gestures from Rust (mechanics/smoke.rs)\n");
+            cvr_host::vlog!("[mechanics] smoking: the gestures from Rust (mechanics/smoke.rs)\n");
         }
         if !debug(&mut d) {
             return;

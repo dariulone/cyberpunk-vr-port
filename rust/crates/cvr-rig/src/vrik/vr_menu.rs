@@ -44,6 +44,15 @@ extern "C" {
     static g_VRCamModelPos: [f32; 3];
     static g_VRCamModelRot: [f32; 4];
     static g_VRPalmModelValid: i32;
+    /// The wrists' calibration (grip -> hand bone), as the arms apply it.
+    static g_VRWristR_I: f32;
+    static g_VRWristR_J: f32;
+    static g_VRWristR_K: f32;
+    static g_VRWristR_R: f32;
+    static g_VRWristL_I: f32;
+    static g_VRWristL_J: f32;
+    static g_VRWristL_K: f32;
+    static g_VRWristL_R: f32;
     /// The right hand's blend onto the steering wheel (a float's bits).
     static g_wheelBlendRight: AtomicU32;
     fn cvr_cpp_xr_raw_controller_state(out: *mut VrController) -> bool;
@@ -95,8 +104,11 @@ pub unsafe fn hand_collision_mask() -> i32 {
             }
         }
         // the people near (NPC capsules) and V's own body: on foot, and seated with the hands' collision there on (the
-        // passengers, someone at the window)
-        if !g_isInVehicle || cvr_settings::lc!(xrHandCollisionVehicle) != 0 {
+        // passengers, someone at the window) -- not with a weapon drawn there, when the hands' collision is off
+        // (physhands/worker.rs)
+        // the weapon flag (Utils/SharedSlots.hpp vrshared::kWeaponFlag)
+        let vehicle_weapon = g_isInVehicle && super::physhands::body::shared_hand(144).is_some_and(|v| v > 0.5);
+        if (!g_isInVehicle || cvr_settings::lc!(xrHandCollisionVehicle) != 0) && !vehicle_weapon {
             mask |= 4;
         }
         if !g_isInVehicle && cvr_settings::lc!(xrHandPush) != 0 {
@@ -507,8 +519,48 @@ pub unsafe fn menu_pointer(center: [f32; 4], right: [f32; 4], up: [f32; 4], size
     let v = |a: [f32; 4]| v4(a[0], a[1], a[2], a[3]);
     pointer(v(center), v(right), v(up), v(size)).into_iter().map(|p| [p.x, p.y, p.z, p.w]).collect()
 }
+/// The game's active camera (world position, rotation) the menu hands over while the body's pose is not being written
+/// (VRIK suspended for a scene -- a bar's stool): the rig's hands and their aim stay where the scene began, so the
+/// pointers come from the controllers' own poses about the headset, put on that camera (it turns with the headset).
+static SCENE_CAMERA: Mutex<Option<([f32; 3], [f32; 4])>> = Mutex::new(None);
+/// The menu's camera for the pointers while the body's pose is not written, None while it is.
+pub fn set_scene_camera(camera: Option<([f32; 3], [f32; 4])>) {
+    *SCENE_CAMERA.lock().unwrap_or_else(|p| p.into_inner()) = camera;
+}
+fn qmul(a: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+/// A controller's ray from its grip pose about the headset (SharedPose: OpenXR axes, x right, y up, z back), put on
+/// the camera in the game's axes (x right, y forward, z up): origin and direction in the world. The direction is the
+/// hand bone's `along` axis with the wrist's calibration, as the arms build the hand (the camera * grip * wrist) and
+/// the rig's pointer runs it.
+unsafe fn scene_ray(camera: &([f32; 3], [f32; 4]), side: usize, along: &[f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    let base = if side != 0 { 8 } else { 0 };
+    if super::snapshot::SharedPose(base) <= 0.0 {
+        return None;
+    }
+    let s = |i: i32| super::snapshot::SharedPose(base + i);
+    let (p, q) = ([s(1), s(2), s(3)], [s(4), s(5), s(6), s(7)]);
+    let (pg, qg) = ([p[0], -p[2], p[1]], [q[0], -q[2], q[1], q[3]]);
+    let wrist = if side != 0 { [g_VRWristR_I, g_VRWristR_J, g_VRWristR_K, g_VRWristR_R] } else { [g_VRWristL_I, g_VRWristL_J, g_VRWristL_K, g_VRWristL_R] };
+    let (cp, cq) = camera;
+    let o = rotate(cq, &pg);
+    let mut hand = qmul(&qmul(cq, &qg), &wrist);
+    let n = (hand.iter().map(|v| v * v).sum::<f32>()).sqrt();
+    if n > 1e-6 {
+        hand = hand.map(|v| v / n);
+    }
+    let d = rotate(&hand, along);
+    Some(([cp[0] + o[0], cp[1] + o[1], cp[2] + o[2]], d))
+}
 unsafe fn pointer(center: Vector4, right: Vector4, up: Vector4, size: Vector4) -> Vec<Vector4> {
     let mut out = Vec::with_capacity(8);
+    let scene_camera = *SCENE_CAMERA.lock().unwrap_or_else(|p| p.into_inner());
     let (c, rx, uy) = (
         [center.x, center.y, center.z],
         [right.x, right.y, right.z],
@@ -552,7 +604,9 @@ unsafe fn pointer(center: Vector4, right: Vector4, up: Vector4, size: Vector4) -
         };
         let along = [if side != 0 { -1.0f32 } else { 1.0 }, 0.0, 0.0];
         let end = [along[0] * TIP, 0.0, 0.0];
-        if let Some(m2w) = m2w.as_ref() {
+        // in a scene the rig's hands are the scene's: no fingertip, the controllers' own rays
+        let m2w = if scene_camera.is_some() { None } else { m2w.as_ref() };
+        if let Some(m2w) = m2w {
             if let Some(p) = bone_world(m2w, INDEX3[side], &end) {
                 let l = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
                 tip = v4(
@@ -562,7 +616,13 @@ unsafe fn pointer(center: Vector4, right: Vector4, up: Vector4, size: Vector4) -
                     1.0,
                 );
             }
-            if let Some((o, d)) = aim_world(m2w, side, &along) {
+        }
+        let aim = match scene_camera.as_ref() {
+            Some(camera) => scene_ray(camera, side, &along),
+            None => m2w.and_then(|m2w| aim_world(m2w, side, &along)),
+        };
+        {
+            if let Some((o, d)) = aim {
                 origin = v4(o[0], o[1], o[2], trigger);
                 let l = [o[0] - c[0], o[1] - c[1], o[2] - c[2]];
                 let (front, into) = (dot(&l, &nz), dot(&d, &nz));

@@ -14,9 +14,10 @@ Items.vrp_belt_lh:
     - !append AttachmentSlots.VRPortWaist
   entityName: vrp_belt_lh
   appearanceName: vrp_belt_lh_
-  quality: Quality.Legendary
+  # Common, not the Ezio belt's Legendary + IconicItem: the player's OnItemAddedToInventory asks for an
+  # autosave for every Legendary or Iconic item it gets, and the belt is given at every load.
+  quality: Quality.Common
   appearanceSuffixes:
     - !append itemsFactoryAppearanceSuffix.Camera
   statModifiers:
-    - !append Quality.IconicItem
     - !append Character.ScaleToPlayerLevel

@@ -1,7 +1,8 @@
 //! THE PORT'S OWN LOADER (2026-11-24): RED4ext's part of the port built in, so a player installs one thing. The port
 //! lives in its own folder at the game's root (<game>\cyberpunkvrport\), loaded by a proxy of the system's
-//! powrprof.dll in bin\x64 (rust/crates/cvr-loader: the game imports it for one function, no other mod uses it --
-//! RED4ext's loader is winmm.dll, CET's version.dll). The proxy loads the port when the game's WinMain is entered
+//! xinput9_1_0.dll in bin\x64 (rust/crates/cvr-loader: only the game's exe imports it, for one function, and no other
+//! mod uses it -- RED4ext's loader is winmm.dll, CET's version.dll; up to 0.2.5 the proxy was powrprof.dll, which
+//! System32's copy could beat at a launch). The proxy loads the port when the game's WinMain is entered
 //! (where RED4ext loads its plugins: the game's statics are made by then) and calls `CyberpunkVRPort_LoaderAttach`;
 //! from there this module does for the port what RED4ext does for a plugin:
 //!
@@ -307,7 +308,8 @@ fn red4ext_present() -> bool {
 /// start (the log says why); the game then runs as it is.
 ///
 /// # Safety
-/// Called once by bin\x64\powrprof.dll, on the game's main thread in WinMain, with this module's handle.
+/// Called by bin\x64\XINPUT9_1_0.dll (or an earlier release's bin\x64\powrprof.dll), on the game's main thread in
+/// WinMain, with this module's handle; a second call (both loaders there) does nothing.
 #[no_mangle]
 pub unsafe extern "C" fn CyberpunkVRPort_LoaderAttach(module: *mut c_void) -> bool {
     if ATTACHED.swap(true, AcqRel) {

@@ -583,6 +583,8 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
     let timeline_mode = CyberpunkVR_NodeTimeline.load(Relaxed);
     let timeline = timeline_mode != 0 && (timeline_depth == 0 || timeline_mode >= 2);
     let timeline_t0 = if timeline { cvr_stereo_prof_now() } else { 0 };
+    // the frame profiler's render CPU: top-level nodes only (SceneDrv's passes nest)
+    let frame_t0 = if timeline_depth == 0 && crate::frame_profiler::on() { cvr_stereo_prof_now() } else { 0 };
     *p_depth += 1;
     let (mut prof_t0, mut prof_saved_child) = (0i64, 0i64);
     if prof_on {
@@ -668,6 +670,9 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
         }
     }
     *p_depth -= 1;
+    if frame_t0 != 0 {
+        crate::frame_profiler::node(frame_t0, cvr_stereo_prof_now());
+    }
     if timeline {
         // extra: bit 8 a scene pass, bits 0-7 its rtId; nested spans add the side (bits 12-13) and depth (16-19).
         let side = if vrcam_node {

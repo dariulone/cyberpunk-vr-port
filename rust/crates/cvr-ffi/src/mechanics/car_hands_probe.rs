@@ -89,8 +89,9 @@ fn unmount(pl: &Handle, car: &Handle) {
         rt::call(&facility, "Unmount", &[A::H(&req)]);
     }
 }
-/// The "car" / "mount" / "unmount" development commands (dev_cmd.rs): an Archer spawned beside the player (as the
-/// probe places it), the player mounted in its driver's seat at once, and out of it again. The answer for the log.
+/// The "car" / "bike" / "mount" / "unmount" development commands (dev_cmd.rs): an Archer (or an Arch motorcycle)
+/// spawned beside the player (as the probe places it), the player mounted in its driver's seat at once, and out of it
+/// again. The answer for the log.
 static DEV_CAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(in crate::mechanics) fn dev(word: &str) -> String {
     let pl = super::menu_rt::player();
@@ -100,14 +101,15 @@ pub(in crate::mechanics) fn dev(word: &str) -> String {
     let id = DEV_CAR.load(core::sync::atomic::Ordering::Relaxed);
     let car = if id != 0 { crate::spawn_system::spawned(id) } else { Handle::null() };
     match word {
-        "car" => {
+        "car" | "bike" => {
             let at = super::belt::m::<[f32; 4]>(&pl, "GetWorldPosition", &[]).unwrap_or([0.0; 4]);
             let f = super::belt::m::<[f32; 4]>(&pl, "GetWorldForward", &[]).unwrap_or([0.0, 1.0, 0.0, 0.0]);
             let right = [f[1], -f[0]];
             let pos = [at[0] + right[0] * 2.6 + f[0] * 0.5, at[1] + right[1] * 2.6 + f[1] * 0.5, at[2], 1.0];
             let yaw = (-f[0]).atan2(f[1]);
             let q = [0.0, 0.0, (yaw * 0.5).sin(), (yaw * 0.5).cos()];
-            let id = crate::spawn_system::spawn_record(red4ext_abi::tweakdbid::from_name("Vehicle.v_standard2_archer_hella_player"), &pos, &q);
+            let record = if word == "bike" { "Vehicle.v_sportbike2_arch_player" } else { "Vehicle.v_standard2_archer_hella_player" };
+            let id = crate::spawn_system::spawn_record(red4ext_abi::tweakdbid::from_name(record), &pos, &q);
             DEV_CAR.store(id, core::sync::atomic::Ordering::Relaxed);
             format!("spawned {id}")
         }
@@ -121,7 +123,7 @@ pub(in crate::mechanics) fn dev(word: &str) -> String {
             unmount(&pl, &car);
             "asked".into()
         }
-        _ => "car | mount | unmount".into(),
+        _ => "car | bike | mount | unmount".into(),
     }
 }
 /// One second's look at the hands: wanted, touching, on the world, the body's distance from where it was sent.

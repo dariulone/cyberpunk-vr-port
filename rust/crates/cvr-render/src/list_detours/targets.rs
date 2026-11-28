@@ -154,6 +154,7 @@ pub unsafe extern "system" fn resource_barrier(list: List, count: u32, barriers:
             if clear != 0 {
                 cvr_lh_hidden_plain_barriers(true, list, count, barriers, ctx.side, node, clear);
             }
+            crate::rate_foveation::note_barriers(list, count, barriers.cast());
             cvr_lh_barriers(2, list, count, barriers);
         }
         cvr_lh_barriers(3, list, count, barriers);

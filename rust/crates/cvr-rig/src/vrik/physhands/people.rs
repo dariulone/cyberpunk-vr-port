@@ -22,7 +22,6 @@ use super::settings::Settings;
 use super::tick_ms;
 use super::types::{SelfCap, SelfShown, MOST_SELF};
 use core::sync::atomic::{AtomicI32, Ordering::*};
-use cvr_host::log;
 use cvr_physhands::handspace::Reference;
 use cvr_physhands::person::filter_person_hands;
 use cvr_settings::lc;
@@ -231,7 +230,7 @@ pub unsafe fn people_step(origin: &[f32; 3], s: &Settings) {
             person_live[i] = true;
             let said = MADE_SAID.fetch_add(1, Relaxed);
             if said < 4 || (own && j == 0) {
-                log!("[physhands] {} capsule made ({}): radius {:.3} m, {:.3} m long\n", if own { "V's own" } else { "a person's" }, i, cr, 2.0 * half);
+                cvr_host::vlog!("[physhands] {} capsule made ({}): radius {:.3} m, {:.3} m long\n", if own { "V's own" } else { "a person's" }, i, cr, 2.0 * half);
             }
         } else {
             if (cr - person_geom[i][0]).abs() > 5e-4 || (half - person_geom[i][1]).abs() > 5e-4 {

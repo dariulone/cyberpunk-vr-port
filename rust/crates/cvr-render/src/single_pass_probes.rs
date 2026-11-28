@@ -80,6 +80,12 @@ unsafe extern "system" fn bind_camera_probe(binding: u32, handle: u32, stages: u
     let original: BindCamera = unsafe { core::mem::transmute(BIND_CAMERA_ORIGINAL) };
     // SAFETY: the engine's own call.
     let result = unsafe { original(binding, handle, stages) };
+    // an eye switch's camera binding (engine single pass); the probes below only when they were wanted
+    // SAFETY: right after the engine's bind, on its thread.
+    unsafe { crate::engine_single_pass::after_bind(binding, stages) };
+    if !CAMERA_PROBES.load(Relaxed) {
+        return result;
+    }
     annotate(0, binding, handle, stages);
     crate::early_depth_native::cvr_ned_bound_camera(binding, handle, stages);
     let t = tls();
@@ -105,6 +111,13 @@ unsafe extern "system" fn bind_camera_probe(binding: u32, handle: u32, stages: u
 extern "C" fn want_native_camera_probe() -> bool {
     // SAFETY: a plain C++ query (families::Enabled); native_probe::Enabled is stereo_probe_creation.rs'.
     crate::stereo_probe_creation::enabled() || unsafe { families_enabled() }
+}
+/// The camera binding's probes were wanted at install (else the detour is engine single pass' alone).
+static CAMERA_PROBES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+extern "C" fn want_camera_binding() -> bool {
+    let probes = want_native_camera_probe();
+    CAMERA_PROBES.store(probes, Relaxed);
+    probes || crate::engine_stereo::cvr_engine_stereo_enabled()
 }
 
 /// The native material binding (0x336B54): after the engine's bind, the material binding and the source CBVs.
@@ -136,6 +149,20 @@ extern "C" fn want_native_source_srv() -> bool {
 /// The bounded native geometry packets (0x334CC0): the deferred present waited, then the stage replay's consumer (which
 /// may skip a replayed stage with its probes) or the probes around the engine's consumer.
 unsafe extern "system" fn render_packets_probe(renderer: *mut c_void, arguments: *const c_void, span: *const c_void) -> i64 {
+    // A scene pass driver's record of a chunk split over jobs (engine_single_pass.rs): once for both eyes, skipped,
+    // or as the engine sends it.
+    use crate::engine_single_pass as esp;
+    // SAFETY: the engine's record arguments.
+    let record = unsafe { esp::record_begin(arguments.cast()) };
+    if record == esp::Record::Skip {
+        return 0;
+    }
+    // SAFETY: as the engine's own call.
+    let r = unsafe { render_packets_recorded(renderer, arguments, span) };
+    esp::record_end(record);
+    r
+}
+unsafe fn render_packets_recorded(renderer: *mut c_void, arguments: *const c_void, span: *const c_void) -> i64 {
     crate::submit_chain::CyberpunkVR_WaitDeferredPresentForPackets();
     if crate::stage_replay_runtime::cvr_srt_active() {
         let t = tls();
@@ -228,7 +255,7 @@ pub(crate) fn register(detour: fn(&'static str, usize, *const (), *mut c_void, O
         0x337968,
         bind_camera_probe as *const (),
         (&raw mut BIND_CAMERA_ORIGINAL).cast(),
-        Some(want_native_camera_probe),
+        Some(want_camera_binding),
     );
     detour(
         "[single-pass] native material binding",

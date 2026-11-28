@@ -52,10 +52,10 @@ pub unsafe extern "C" fn OnDLSSResCallback(dlss_ptr: *mut c_void) {
     let changed = now != seen.last;
     seen.last = now;
     if changed {
-        super::env::log(&format!(
+        cvr_host::vlog_to!(super::env::log,
             "DLSSRes hook: ptr={dlss:016X} render={render_w}x{render_h} target={target_w}x{target_h} scale={:.3}/{:.3}\n",
             sx as f64, sy as f64
-        ));
+        );
     }
 }
 

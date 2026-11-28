@@ -168,7 +168,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     // SAFETY: the root held for the call.
     let active = unsafe { cvr_rig::vrik::keypad::update(&root) };
     if s.error.is_none() && REPORTED.first() {
-        log!("[mechanics] keypad input: resolved from Rust (keypad={} active={active})\n", !root.is_null());
+        cvr_host::vlog!("[mechanics] keypad input: resolved from Rust (keypad={} active={active})\n", !root.is_null());
     }
 }
 

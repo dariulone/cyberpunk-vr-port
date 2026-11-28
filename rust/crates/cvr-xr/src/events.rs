@@ -182,6 +182,10 @@ pub unsafe extern "C" fn cvr_xr_poll_events(instance: u64, session: u64) {
         let mut event: xr::EventDataBuffer = core::mem::zeroed();
         event.ty = xr::StructureType::EVENT_DATA_BUFFER;
         while xrPollEvent(instance, &mut event) == xr::Result::SUCCESS {
+            if event.ty == xr::StructureType::EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR {
+                log!("OpenXRManager: the runtime changed its lens outlines\n");
+                crate::visibility_mask::changed();
+            }
             if event.ty == xr::StructureType::EVENT_DATA_SESSION_STATE_CHANGED {
                 let changed = &*(&event as *const xr::EventDataBuffer as *const xr::EventDataSessionStateChanged);
                 let previous = xr::SessionState::from_raw(SHARED.state.load(Ordering::Relaxed));

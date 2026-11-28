@@ -10,13 +10,22 @@
 //!   weapon <record>           give the weapon (and handgun rounds), equip it to the active slot and draw it
 //!   equip <record>            give the item and ask the equipment system to equip it (cyberware into its area)
 //!   car | mount | unmount     an Archer spawned beside the player; the player put in its driver's seat; out again
-//!   teleport <x> <y> <z>      the player put there
+//!   teleport <x> <y> <z> [yaw] the player put there (facing yaw degrees, 0 = +Y)
+//!   screen <class> [n]        before the n-th nearest loaded world screen whose owner is a <class> (Computer ...),
+//!                             facing it (dev_devices.rs)
 //!   roof [x y]                an open City Center roof; with a point, the highest flat roof round it
 //!   ammo <n>                  the held gun's magazine set to n rounds
 //!   holster                   every weapon put away (the equipment system's UnequipAll)
 //!   menu [section]            the VR menu opened before the eyes, on that section (inventory, character, map ...) (with "reach 1" its rays go to log/menu_ray.json)
 //!   lobby <row>               the main menu lobby's top page: that row pressed as a hand presses it (e.g. "new")
 //!   reach <1|0>               the free hand's grip targets written to log/reload_reach.json (reload_reach.rs)
+//!   hand <left|right>         the controls' handedness switched (the left-handed mode on or off)
+//!   xp [type] [amount]        experience of a proficiency (StreetCred, Level, Assault ...; 1000 by default) granted
+//!   levelup [type] [level]    the level-up signal (UI_LevelUp.level) of a proficiency (StreetCred, 50 by default)
+//!   nr [1|0]                  DLSS 5 neural rendering on / off as the STEREO page's checkbox; alone, its state
+//!   carry [kg]                the carry capacity raised for this session (10000 kg by default: an overloaded save sprints)
+//!   god                       the player invulnerable and immortal (GodModeSystem)
+//!   wanted [0-5]              the police's heat at that many stars (3 by default; 0 calls them off)
 use crate::script_call::Value;
 use std::cell::Cell;
 
@@ -76,7 +85,7 @@ fn run(line: &str) {
             super::reload_probe::dev_weapon(rest);
             cvr_host::log!("[dev] weapon '{rest}': giving\n");
         }
-        "car" | "mount" | "unmount" => {
+        "car" | "bike" | "mount" | "unmount" => {
             let said = super::car_hands_probe::dev(cmd);
             cvr_host::log!("[dev] {cmd}: {said}\n");
         }
@@ -87,12 +96,19 @@ fn run(line: &str) {
         "teleport" => {
             let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
             if v.len() < 3 {
-                cvr_host::log!("[dev] teleport: x y z wanted\n");
+                cvr_host::log!("[dev] teleport: x y z [yaw] wanted\n");
                 return;
             }
-            teleport([v[0], v[1], v[2]]);
+            teleport_yaw([v[0], v[1], v[2]], v.get(3).copied().unwrap_or(0.0));
             cvr_host::log!("[dev] teleport ({}, {}, {}): done\n", v[0], v[1], v[2]);
         }
+        "screen" => match super::dev_devices::place(rest) {
+            Ok((at, yaw)) => {
+                teleport_yaw(at, yaw);
+                cvr_host::log!("[dev] screen '{rest}': put before it\n");
+            }
+            Err(e) => cvr_host::log!("[dev] screen '{rest}': {e}\n"),
+        },
         "roof" => {
             // without a point: a known open roof (City Center, nothing over it); the search below can land under a
             // roof whose top has no collision (a megabuilding's) -- inside the geometry
@@ -128,18 +144,129 @@ fn run(line: &str) {
             cvr_rig::vrik::reach_dev::set(on);
             cvr_host::log!("[dev] reach: {on}\n");
         }
+        "hand" => {
+            // the controls' handedness switched as the settings switch it (VRSetLeftHanded)
+            let left = rest == "left";
+            let set = super::belt::native::<bool>("VRSetLeftHanded", &[Value::Bool(left)]);
+            let now = super::belt::native::<bool>("VRLeftHanded", &[]);
+            cvr_host::log!("[dev] hand {rest}: set {set:?}, left-handed now {now:?}\n");
+        }
+        "xp" => {
+            // experience as the game grants it (AddExperience to PlayerDevelopmentSystem): a level-up when enough
+            let mut it = rest.split_whitespace();
+            let kind = it.next().unwrap_or("StreetCred").to_string();
+            let amount: f64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(1000.0);
+            let said = add_experience(&kind, amount);
+            cvr_host::log!("[dev] xp {kind} {amount}: {said}\n");
+        }
+        "levelup" => {
+            // the level-up signal itself (UI_LevelUp.level): a banner for a proficiency already at its cap
+            let mut it = rest.split_whitespace();
+            let kind = it.next().unwrap_or("StreetCred").to_string();
+            let lvl: f64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(50.0);
+            let said = level_up_signal(&kind, lvl).unwrap_or_else(|e| e);
+            cvr_host::log!("[dev] levelup {kind} {lvl}: {said}\n");
+        }
+        "god" => {
+            // the player invulnerable and immortal (GodModeSystem, as fight_test.rs does it)
+            cvr_host::log!("[dev] god: {}\n", super::fight_test::add_god_mode(&super::belt::player()));
+        }
+        "wanted" => {
+            // the police's heat (PreventionSystem's console instruction): 1..5 stars, 0 calls them off
+            let stars = rest.trim().parse::<u32>().unwrap_or(3).min(5);
+            let queued = super::fight_test::heat(&format!("Heat_{stars}"));
+            cvr_host::log!("[dev] wanted {stars}: {}\n", if queued { "queued" } else { "no prevention system" });
+        }
+        "carry" => {
+            // the carry capacity raised for this session (an overloaded test save walks: no sprint, no dash)
+            let kg: f64 = rest.trim().parse().unwrap_or(10000.0);
+            cvr_host::log!("[dev] carry {kg}: {}\n", raise_carry(kg));
+        }
+        "nr" => {
+            // DLSS 5 neural rendering switched as the STEREO page's checkbox does; "nr" alone only reports
+            if !rest.is_empty() {
+                cvr_render::neural_render::dev_switch(rest != "0");
+            }
+            cvr_host::log!("[dev] nr {rest}: {}\n", cvr_render::neural_render::status());
+        }
         _ => cvr_host::log!("[dev] unknown command '{line}'\n"),
     }
 }
 
+/// An additive CarryCapacity modifier of `kg` on the player (not saved: AddModifier, not AddSavedModifier), the weight
+/// counted again; the capacity after it.
+fn raise_carry(kg: f64) -> String {
+    use super::lobby_rtti::A;
+    use super::menu_rt::{ev, id16, n, so};
+    let player = super::belt::player();
+    let stats = super::game_system("GetStatsSystem");
+    if player.is_null() || stats.is_null() {
+        return "no player".into();
+    }
+    let eid = id16(&player, "GetEntityID", &[]);
+    let stat = ev("gamedataStatType", "CarryCapacity");
+    let modifier = so("RPGManager", "CreateStatModifier", &[A::N(stat), A::N(ev("gameStatModifierType", "Additive")), A::N(kg)]);
+    if modifier.is_null() {
+        return "no modifier".into();
+    }
+    let added = super::lobby_rtti::call(&stats, "AddModifier", &[eid.a(), A::H(&modifier)]).is_some();
+    super::menu_invdata::refresh_weight();
+    let capacity = n(&stats, "GetStatValue", &[eid.a(), A::N(stat)]);
+    format!("modifier added {added}, capacity now {capacity:.0} kg")
+}
+
+/// AddExperience(player, amount, type, false) queued to the PlayerDevelopmentSystem.
+fn add_experience(kind: &str, amount: f64) -> String {
+    use super::lobby_rtti::{self as rt, A};
+    let container = super::game_system("GetScriptableSystemsContainer");
+    let pds = rt::obj(&container, "Get", &[A::Name(super::menu_rt::cname("PlayerDevelopmentSystem"))]);
+    let req = super::lobby_ink::new("AddExperience");
+    if pds.is_null() || req.is_null() {
+        return "no development system".into();
+    }
+    let player = super::belt::player();
+    let ty = super::menu_rt::ev("gamedataProficiencyType", kind);
+    rt::call(&req, "Set", &[A::H(&player), A::N(amount), A::N(ty), A::B(false)]);
+    if rt::call(&pds, "QueueRequest", &[A::H(&req)]).is_some() { "queued".into() } else { "not queued".into() }
+}
+/// UI_LevelUp.level set to a LevelUpData of that proficiency and level, as the development system sets it on a
+/// level-up: the HUD's level-up queue shows its banner (Street Cred's on a save where it is already at its cap).
+fn level_up_signal(kind: &str, lvl: f64) -> Result<String, String> {
+    use super::lobby_rtti::{self as rt, Val, A};
+    let rtti = red4ext_abi::rtti::RttiSystem::get().ok_or("no RTTI")?;
+    // the script's LevelUpData is a native struct, registered under its native name
+    let ty = ["questLevelUpData", "LevelUpData"]
+        .iter()
+        .find_map(|n| rtti.get_type(red4ext_abi::cname::CName::hashed(n)))
+        .ok_or("no LevelUpData")?;
+    let data = crate::script_call::Owned::of_type(ty).ok_or("no LevelUpData value")?;
+    let v = Val::of(&data);
+    super::menu_rt::set(&v, "lvl", lvl);
+    super::menu_rt::set(&v, "type", super::menu_rt::ev("gamedataProficiencyType", kind));
+    let defs = super::boards::defs()?;
+    let def = super::boards::definition(&defs, "UI_LevelUp")?.clone();
+    let board = super::boards::system_board(&def)?;
+    if board.is_null() {
+        return Err("no UI_LevelUp board".into());
+    }
+    let id = super::boards::field(&def, "level")?;
+    let var = super::menu_rt::variant_of(&data).ok_or("no variant")?;
+    rt::call(&board, "SetVariant", &[A::P(id.cast_const()), A::P(var.as_ptr().cast()), A::B(true)]).ok_or("SetVariant failed")?;
+    Ok("signalled".into())
+}
 /// An open roof in City Center: flat, lit, nobody about, sky over it.
 const OPEN_ROOF: [f32; 3] = [-666.89, 850.52, 64.2];
 
 fn teleport(p: [f32; 3]) {
+    teleport_yaw(p, 0.0);
+}
+
+/// The player put at `p` facing `yaw` degrees (EulerAngles: roll, pitch, yaw; 0 = +Y, positive to the left).
+fn teleport_yaw(p: [f32; 3], yaw: f32) {
     let pl = super::belt::player();
     let tf = super::game_system("GetTeleportationFacility");
     let to = [p[0], p[1], p[2], 1.0];
-    let rot = [0.0f32; 3];
+    let rot = [0.0f32, 0.0, yaw];
     super::lobby_ink::call(&tf, "Teleport", &[Value::Handle(&pl), Value::Ptr(to.as_ptr().cast()), Value::Ptr(rot.as_ptr().cast())]);
 }
 

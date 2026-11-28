@@ -89,7 +89,7 @@ pub use cvr_gpu as gpu;
 pub use cvr_render as render;
 #[cfg(all(feature = "plugin"))]
 pub mod plugin;
-// The port's own loader: RED4ext's part built in (bin/x64/powrprof.dll calls it).
+// The port's own loader: RED4ext's part built in (bin/x64/XINPUT9_1_0.dll calls it).
 #[cfg(all(feature = "plugin"))]
 pub mod loader;
 // HookServices.cpp's RTTI and engine-object services (the plugin's; vrik_tests keeps its stubs).
@@ -125,6 +125,7 @@ pub(crate) mod class_probe;
 pub(crate) mod script_classes;
 #[cfg(all(feature = "plugin", feature = "vrik"))]
 pub(crate) mod tdb_names;
+pub(crate) mod record_guard;
 #[cfg(all(feature = "plugin", feature = "vrik"))]
 pub(crate) mod cet_migration;
 

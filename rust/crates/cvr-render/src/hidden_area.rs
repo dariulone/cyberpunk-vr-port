@@ -12,6 +12,8 @@ use cvr_crt::{cpp_clamp, format, ptr, scan, Arg};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
+    /// 0 off; 1 on, the headset's lens outline when the runtime gives one (XR_KHR_visibility_mask), else the ellipse;
+    /// 2 on with the ellipse only.
     pub enabled: i32,
     /// The visible ellipse's radius, percent of each half-FOV.
     pub radius: f32,
@@ -19,6 +21,9 @@ pub struct Settings {
 pub const DEFAULT_RADIUS: f32 = 115.0;
 pub const MIN_RADIUS: f32 = 70.0;
 pub const MAX_RADIUS: f32 = 145.0;
+/// Settings::enabled: on with the lens outline when the runtime gives one; on with the ellipse only.
+pub const LENS: i32 = 1;
+pub const ELLIPSE: i32 = 2;
 
 /// The eye's FOV as tangents: left/down negative, right/up positive.
 #[repr(C)]
@@ -39,7 +44,7 @@ pub struct Rect {
 }
 
 pub fn normalize(mut s: Settings) -> Settings {
-    s.enabled = (s.enabled != 0) as i32;
+    s.enabled = s.enabled.clamp(0, 2);
     s.radius = if s.radius.is_finite() { cpp_clamp(s.radius, MIN_RADIUS, MAX_RADIUS) } else { DEFAULT_RADIUS };
     s
 }
@@ -69,6 +74,62 @@ pub fn hidden(f: &Fov, radius_percent: f32, x: f32, y: f32) -> bool {
     }
     let (nx, ny, r) = (x / extent_x, y / extent_y, radius_percent * 0.01);
     nx * nx + ny * ny > r * r
+}
+
+/// Whether (x, y) lies inside the polygon `p` (even-odd rule).
+pub fn inside_polygon(p: &[[f32; 2]], x: f32, y: f32) -> bool {
+    if p.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = p.len() - 1;
+    for i in 0..p.len() {
+        let ([xi, yi], [xj, yj]) = (p[i], p[j]);
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// What an eye sees: the ellipse of a radius in percent of each half-FOV (`hidden`), or the lens outline the runtime
+/// gives (XR_KHR_visibility_mask's line loop: tangents, x right, y up).
+#[derive(Clone, Copy, Debug)]
+pub enum Visible<'a> {
+    Ellipse(f32),
+    Outline(&'a [[f32; 2]]),
+}
+/// Whether the direction with tangents (x right, y up) is hidden; everything outside the FOV's rectangle is.
+pub fn hidden_in(f: &Fov, v: Visible, x: f32, y: f32) -> bool {
+    match v {
+        Visible::Ellipse(radius) => hidden(f, radius, x, y),
+        Visible::Outline(p) => !(x >= f.left && x <= f.right && y >= f.down && y <= f.up) || !inside_polygon(p, x, y),
+    }
+}
+/// The smallest quadrant ellipse about the axis (tangents 0, 0) holding the whole outline: its radii left, right, up,
+/// down -- everything outside it is hidden for certain.
+pub fn outline_radii(p: &[[f32; 2]]) -> [f32; 4] {
+    let mut e = [1e-6f32; 4];
+    for &[x, y] in p {
+        if x < 0.0 {
+            e[0] = e[0].max(-x);
+        } else {
+            e[1] = e[1].max(x);
+        }
+        if y > 0.0 {
+            e[2] = e[2].max(y);
+        } else {
+            e[3] = e[3].max(-y);
+        }
+    }
+    let mut k = 1.0f32;
+    for &[x, y] in p {
+        let nx = x / if x < 0.0 { e[0] } else { e[1] };
+        let ny = y / if y > 0.0 { e[2] } else { e[3] };
+        k = k.max((nx * nx + ny * ny).sqrt());
+    }
+    e.map(|v| v * k)
 }
 
 /// The axis-aligned ellipse about NDC 0 the patched shaders test (left, right, up, down scales), grown until it holds
@@ -122,6 +183,10 @@ pub fn shader_ellipse_scales(f: &Fov, radius_percent: f32, rendered: &Fov) -> Op
 /// The rectangles of `cell`-pixel cells hidden in full whose neighbours within `margin` cells are hidden too, for a
 /// width x height target rendering the window `rendered`; rows with identical runs merged.
 pub fn build_rects(f: &Fov, radius_percent: f32, w: u32, h: u32, rendered: &Fov, cell: u32, margin: u32) -> Vec<Rect> {
+    build_rects_in(f, Visible::Ellipse(radius_percent), w, h, rendered, cell, margin)
+}
+/// build_rects for any visible area.
+pub fn build_rects_in(f: &Fov, visible: Visible, w: u32, h: u32, rendered: &Fov, cell: u32, margin: u32) -> Vec<Rect> {
     let span_x = rendered.right - rendered.left;
     let span_y = rendered.up - rendered.down;
     if w == 0 || h == 0 || w > 16384 || h > 16384 || !(span_x > 0.0) || !(span_y > 0.0) || cell == 0 || cell > 64 || margin > 8 {
@@ -131,7 +196,7 @@ pub fn build_rects(f: &Fov, radius_percent: f32, w: u32, h: u32, rendered: &Fov,
     let rows = h.div_ceil(cell);
     let (wf, hf) = (w as f32, h as f32);
     // Pixel position -> tangent of the rendered window (y up).
-    let hid = |px: f32, py: f32| hidden(f, radius_percent, rendered.left + px / wf * span_x, rendered.up - py / hf * span_y);
+    let hid = |px: f32, py: f32| hidden_in(f, visible, rendered.left + px / wf * span_x, rendered.up - py / hf * span_y);
     let mut full = vec![false; (columns * rows) as usize];
     for r in 0..rows {
         for c in 0..columns {
@@ -324,5 +389,23 @@ mod tests {
         let c = coverage(&r, 256, 256);
         assert!(c > 0.1 && c < 0.25, "{c}");
         assert!(shader_ellipse_scales(&square, 100.0, &square).is_some());
+    }
+
+    #[test]
+    fn an_outline_masks_what_lies_outside_it() {
+        let square = Fov { left: -1.0, right: 1.0, up: 1.0, down: -1.0 };
+        // an octagon: the corners cut at 45 degrees from 0.6 of the edge
+        let o: Vec<[f32; 2]> = vec![[-0.6, 1.0], [0.6, 1.0], [1.0, 0.6], [1.0, -0.6], [0.6, -1.0], [-0.6, -1.0], [-1.0, -0.6], [-1.0, 0.6]];
+        assert!(inside_polygon(&o, 0.0, 0.0) && !inside_polygon(&o, 0.95, 0.95) && inside_polygon(&o, 0.7, 0.7));
+        let r = build_rects_in(&square, Visible::Outline(&o), 256, 256, &square, 8, 0);
+        // the four cut corners: 4 * 0.5 * 0.4 * 0.4 / 4 = 8 % of the square, less the cells the edge crosses
+        let c = coverage(&r, 256, 256);
+        assert!(c > 0.04 && c < 0.08, "{c}");
+        let radii = outline_radii(&o);
+        for &[x, y] in &o {
+            let nx = x / if x < 0.0 { radii[0] } else { radii[1] };
+            let ny = y / if y > 0.0 { radii[2] } else { radii[3] };
+            assert!(nx * nx + ny * ny <= 1.0001);
+        }
     }
 }

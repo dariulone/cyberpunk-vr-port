@@ -21,6 +21,7 @@ use crate::framegen_inputs::NodePose;
 extern "C" {
     static mut CyberpunkVR_FoveatedReport: [u8; 32768];
     static CyberpunkVR_FoveatedReportSeq: AtomicU32;
+    static CyberpunkVR_MainIsRightEye: i32;
     fn GetMenuMode() -> i32;
     /// src/Framegen/Inputs.cpp: the node pose's fields (cvr::camera::CurrentNodePoseIdentity).
     fn cvr_cpp_framegen_node_pose(out: *mut NodePose);
@@ -360,6 +361,8 @@ struct State {
     quality: u32,
     presets: [u32; 6],
     settings: Settings,
+    /// The centre it was built for (on the eye's lens axis at that time).
+    center_region: foveated::Region,
     evaluations: u64,
     resets: u64,
     first: bool,
@@ -801,10 +804,12 @@ fn owned_resource(p: *mut c_void) -> Option<ID3D12Resource> {
     // SAFETY: one reference handed over (or null).
     (!p.is_null()).then(|| unsafe { ID3D12Resource::from_raw(p) })
 }
+#[allow(clippy::too_many_arguments)]
 unsafe fn create_state(
     list: &ID3D12GraphicsCommandList,
     s: &Source,
     settings: Settings,
+    center_region: foveated::Region,
     original: usize,
     config: &FeatureConfig,
     release: Option<ReleaseFn>,
@@ -813,9 +818,7 @@ unsafe fn create_state(
     // SAFETY: the recording list.
     unsafe { list.GetDevice(&mut device) }.ok()?;
     let device = device?;
-    let center = gpu_region(foveated::center_region(
-        settings, s.render_w, s.render_h, s.output_w, s.output_h,
-    ));
+    let center = gpu_region(center_region);
     let scales = [1.0f32, 1.0, 0.75, 0.5];
     let mut peripheral = GpuRegion::default();
     peripheral.width = dimension(s.render_w as f32 * scales[settings.mode as usize]);
@@ -865,6 +868,7 @@ unsafe fn create_state(
         quality: config.quality,
         presets: config.presets,
         settings,
+        center_region,
         evaluations: 0,
         resets: 0,
         first: true,
@@ -1085,6 +1089,23 @@ unsafe fn process(
         message("Waiting for game DLSS configuration; native rendering");
         return native(&mut g);
     }
+    // The physical eye: engine stereo evaluates eye 0 (left) and 1; MAIN / VRCAM are views 1 and 2, MAIN being the
+    // right eye when the stereo assignment says so.
+    let physical = if stereo_eye >= 0 {
+        stereo_eye as usize
+    } else {
+        // SAFETY: an export of the plugin.
+        let main_right = unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_MainIsRightEye) } != 0;
+        (pose.view as usize - 1) ^ main_right as usize
+    };
+    let wanted = foveated::center_region(
+        settings,
+        source.render_w,
+        source.render_h,
+        source.output_w,
+        source.output_h,
+        foveated::eye_axis(physical),
+    );
     let stale = match &g.views[eye] {
         None => true,
         Some(r) => {
@@ -1099,6 +1120,7 @@ unsafe fn process(
                 || s.quality != quality
                 || s.presets != config.presets
                 || !s.settings.same_reconstruction(&settings)
+                || s.center_region != wanted
         }
     };
     if stale {
@@ -1108,8 +1130,9 @@ unsafe fn process(
             f => Some(unsafe { core::mem::transmute::<usize, ReleaseFn>(f) }),
         };
         // SAFETY: the recording list.
-        g.views[eye] =
-            unsafe { create_state(l, &source, settings, handle as usize, &config, release) };
+        g.views[eye] = unsafe {
+            create_state(l, &source, settings, wanted, handle as usize, &config, release)
+        };
     }
     let Some(state_ref) = g.views[eye].clone().filter(|s| keep(l, s)) else {
         message("Foveated resource initialization failed");
@@ -1203,7 +1226,7 @@ unsafe extern "C" fn create_hook(
                 .game_features
                 .remember(*handle as usize, p as usize, view, config);
             let pr = config.presets;
-            log(&format!(
+            cvr_host::vlog_to!(log,
                 "[foveated-native] game feature={:016X} params={:016X} view={} output={}x{} quality={} flags=0x{:X} presets={}/{}/{}/{}/{}/{}\n",
                 *handle as usize,
                 p as usize,
@@ -1218,7 +1241,7 @@ unsafe extern "C" fn create_hook(
                 pr[3],
                 pr[4],
                 pr[5]
-            ));
+            );
         }
         result
     }

@@ -11,7 +11,6 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use cvr_engine::code::{expect, image_base, Pattern};
 use cvr_engine::hooks::{install_chain, Detour};
-use cvr_host::log;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 const ZERO64: AtomicU64 = AtomicU64::new(0);
@@ -320,7 +319,7 @@ unsafe fn get_surface(renderer: usize, owner: usize) -> Option<Arc<Surface>> {
     s.entries.insert(renderer, Some(next.clone()));
     s.groups.insert(owner, Arc::downgrade(&next));
     CyberpunkVR_OpticsSurfaceCreated.fetch_add(1, Relaxed);
-    log!(
+    cvr_host::vlog!(
         "[optics-surface] native UI texture {}x{} for renderer={:016X}\n",
         next.width,
         next.height,

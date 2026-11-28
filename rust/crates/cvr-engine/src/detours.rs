@@ -192,6 +192,7 @@ pub fn install(
     if let Some(prepare) = prepare {
         prepare();
     }
+    let mut installed = 0;
     let (failed, due) = install_registered(
         base,
         game_build::unmapped,
@@ -207,8 +208,13 @@ pub fn install(
             }
         },
         |name, rva, outcome| {
-            // EVERY result, with the address: an RVA that no longer holds the expected function is a game-patch
+            // Every failure, with the address: an RVA that no longer holds the expected function is a game-patch
             // problem and this line is the whole diagnosis.
+            installed += usize::from(matches!(outcome, Outcome::Ok(_)));
+            // (an installed or a switched-off one: the verbose log's)
+            if matches!(outcome, Outcome::Disabled | Outcome::Ok(_)) && !cvr_host::log::verbose() {
+                return;
+            }
             let text = match outcome {
                 Outcome::Disabled => format!("[detour] {name:<46} skipped (disabled)"),
                 Outcome::Unmapped => {
@@ -223,6 +229,7 @@ pub fn install(
             line(log, text);
         },
     );
+    line(log, format!("[detour] {installed} of {due} installed, {failed} failed, the rest switched off"));
     if failed > 0 {
         line(
             log,

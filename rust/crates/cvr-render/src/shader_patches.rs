@@ -17,7 +17,8 @@ use core::ffi::c_void;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use cvr_host::paths::{self, Folder};
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
@@ -153,6 +154,7 @@ static PLUGIN: Detached = {
             group!(CyberpunkVR_StereoProbeCullPatch, CyberpunkVR_StereoProbeCullPatchLoaded, CyberpunkVR_StereoProbeCullPatchBuilt, CyberpunkVR_StereoProbeCullPatchFailed, CyberpunkVR_StereoProbeCullPatchBinds),
             group!(CyberpunkVR_StereoRtPatch, CyberpunkVR_StereoRtPatchLoaded, CyberpunkVR_StereoRtPatchBuilt, CyberpunkVR_StereoRtPatchFailed, CyberpunkVR_StereoRtPatchBinds),
             group!(CyberpunkVR_StereoLightMergePatch, CyberpunkVR_StereoLightMergePatchLoaded, CyberpunkVR_StereoLightMergePatchBuilt, CyberpunkVR_StereoLightMergePatchFailed, CyberpunkVR_StereoLightMergePatchBinds),
+            group!(CyberpunkVR_StereoAmbientEyePatch, CyberpunkVR_StereoAmbientEyePatchLoaded, CyberpunkVR_StereoAmbientEyePatchBuilt, CyberpunkVR_StereoAmbientEyePatchFailed, CyberpunkVR_StereoAmbientEyePatchBinds),
         ],
     })
 };
@@ -222,11 +224,12 @@ pub unsafe extern "C" fn cvr_shader_patches_attach(
 
 // ---- the groups
 
-const GROUPS: usize = 17;
+const GROUPS: usize = 18;
 const STEREO_RT: usize = 15;
 const LIGHT_MERGE: usize = 16;
+const AMBIENT_EYE: usize = 17;
 /// Each fixed group's folder, and whether its twin is created with the original pipeline (eager) instead of at its
-/// first bind. 16 is an alternate: a second twin of a shader another group already twins.
+/// first bind. 16 and 17 are alternates: a second twin of a shader another group already twins.
 const FOLDERS: [(&str, bool); GROUPS] = [
     ("asym", false),
     ("asym_ssr", false),
@@ -245,9 +248,61 @@ const FOLDERS: [(&str, bool); GROUPS] = [
     ("stereo_probe_cull", false),
     ("stereo_rt", false),
     ("stereo_light_merge", false),
+    ("stereo_ambient_eye", false),
 ];
 fn group_enabled(group: usize) -> bool {
     a32(counters().groups[group].enabled).load(Ordering::Relaxed) != 0
+}
+fn is_alternate(group: usize) -> bool {
+    group == LIGHT_MERGE || group == AMBIENT_EYE
+}
+/// Whether an alternate twin is bound in place of its shader's fixed twin: its switch on under engine stereo, and for
+/// the ambient pass's merge-less twin, no SSR pass running.
+fn alternate_wanted(group: usize) -> bool {
+    group_enabled(group) && engine_stereo() && (group != AMBIENT_EYE || !ssr_running())
+}
+
+// ---- whether the SSR pass runs
+
+/// ScreenSpaceReflections (2.5, src/Stereo/NodeNames.inc): it binds its pipelines only while SSR is on.
+const SSR_NODE: u32 = 0x77_A100;
+/// The tick (ms) the SSR pass last bound a pipeline; 0 never.
+static SSR_SEEN: AtomicU64 = AtomicU64::new(0);
+/// How long an SSR pass counts as running: a frame at 10 fps and the next one's recording.
+const SSR_WINDOW_MS: u64 = 1000;
+fn tick() -> u64 {
+    // SAFETY: a plain clock read.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+/// NotePipeline: the engine set a pipeline while recording render-graph node `node`.
+pub fn note_pipeline_node(node: u32) {
+    if node == SSR_NODE {
+        SSR_SEEN.store(tick(), Ordering::Relaxed);
+    }
+}
+/// Whether an SSR pass ran within the last second (the merge twin is worth its cost only then).
+pub fn ssr_running() -> bool {
+    let seen = SSR_SEEN.load(Ordering::Relaxed);
+    seen != 0 && tick().wrapping_sub(seen) < SSR_WINDOW_MS
+}
+
+#[cfg(test)]
+mod ssr_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_ssr_node_counts_and_it_expires() {
+        assert!(!ssr_running());
+        note_pipeline_node(0x3401FC); // RenderLightsIntegrate
+        assert!(!ssr_running());
+        note_pipeline_node(SSR_NODE);
+        assert!(ssr_running());
+        SSR_SEEN.store(tick().wrapping_sub(SSR_WINDOW_MS + 1), Ordering::Relaxed);
+        assert!(!ssr_running());
+        // the merge-less ambient twin is an alternate, chosen per bind; the light pass's stays one too
+        assert!(is_alternate(AMBIENT_EYE) && is_alternate(LIGHT_MERGE) && !is_alternate(8));
+        assert_eq!(FOLDERS[AMBIENT_EYE].0, "stereo_ambient_eye");
+    }
 }
 /// Groups 10..=14 only make sense under engine stereo.
 fn stereo_only(group: usize) -> bool {
@@ -357,7 +412,7 @@ fn library() -> &'static FastMap<u64, Patch> {
         // Fixed patches: a signed container, nothing appended. The alternate group goes last: it attaches to the fixed
         // twin already loaded for its shader.
         for (group, (folder, _)) in FOLDERS.iter().enumerate() {
-            let alternate = group == LIGHT_MERGE;
+            let alternate = is_alternate(group);
             let mut count = 0u32;
             for (name, bytes) in dxil_files(&root.join(folder)) {
                 if bytes.len() < 32 || &bytes[..4] != b"DXBC" || word(&bytes, 24) as usize != bytes.len() || !signed(&bytes) {
@@ -575,6 +630,15 @@ impl EntryRef {
         })))
     }
 }
+impl Entry {
+    /// One more counted reference to this live entry.
+    fn new_ref(&self) -> EntryRef {
+        let raw = self as *const Entry as *mut Entry;
+        // SAFETY: the entry is alive (the caller borrows it); the new reference keeps it so.
+        unsafe { entry_add_ref(raw.cast()) };
+        EntryRef(raw)
+    }
+}
 impl core::ops::Deref for EntryRef {
     type Target = Entry;
     fn deref(&self) -> &Entry {
@@ -621,7 +685,11 @@ fn build(e: &Entry, inner: &mut Inner, params: Params) -> *mut c_void {
     a32(if twin.is_null() { c.ham_failed } else { c.ham_built }).fetch_add(1, Ordering::Relaxed);
     twin
 }
-/// The one twin of a fixed patch (or a hidden-area patch's fallback), created once.
+/// The one twin of a fixed patch (or a hidden-area patch's fallback), created once. Its creation is queued to a twin
+/// worker when the original pipeline is created (register); a bind before the worker is done waits for it under the
+/// entry's lock, or makes the twin itself if the worker has not started it. Under engine stereo the original pipeline
+/// is never bound in its place (binding the originals while their twins compiled removed the device at the loading
+/// screen).
 fn fixed_twin(e: &Entry, container: &[u8], group: usize) -> *mut c_void {
     let twin = e.fixed_twin.load(Ordering::Acquire);
     if !twin.is_null() || e.fixed_done.load(Ordering::Acquire) != 0 {
@@ -638,8 +706,8 @@ fn fixed_twin(e: &Entry, container: &[u8], group: usize) -> *mut c_void {
     e.fixed_done.store(1, Ordering::Release);
     twin
 }
-/// The alternate twin (group 16), created once: with the original pipeline while its switch is on (register), else at
-/// its first bind (creating the 78 light-pass twins at their first binds made one 50 ms frame).
+/// The alternate twin (groups 16 and 17), created once: queued to a twin worker with the original pipeline while its
+/// switch is on (register), else made at its first bind (a bind before the worker is done waits for it).
 fn create_alternate(e: &Entry) -> *mut c_void {
     let twin = e.alternate_twin.load(Ordering::Acquire);
     if !twin.is_null() || e.alternate_done.load(Ordering::Acquire) != 0 {
@@ -672,7 +740,7 @@ fn bind_fixed(e: &Entry, container: &[u8], group: usize, pso: *mut c_void) -> *m
 }
 fn bind_alternate(e: &Entry) -> Option<*mut c_void> {
     let group = e.patch.alternate_group?;
-    if !group_enabled(group) || !engine_stereo() {
+    if !alternate_wanted(group) {
         return None;
     }
     let twin = create_alternate(e);
@@ -686,6 +754,62 @@ fn fallback(e: Option<&Entry>, pso: *mut c_void) -> *mut c_void {
     match (e, e.and_then(|e| e.patch.fallback_group)) {
         (Some(e), Some(group)) if !e.patch.fallback.is_empty() => bind_fixed(e, &e.patch.fallback, group, pso),
         _ => pso,
+    }
+}
+
+// ---- the twin workers
+
+/// A twin made ahead of its first bind, off the frame: the entry (one counted reference) and which of its twins. Made at
+/// the first bind, inside the frame's render jobs, a twin's compile with a cold shader cache froze the frame 300-500 ms
+/// while driving.
+enum TwinJob {
+    Fixed { entry: EntryRef, container: &'static [u8], group: usize, drop_description: bool },
+    Alternate(EntryRef),
+}
+// SAFETY: an EntryRef counts a reference to an entry that is Send and Sync.
+unsafe impl Send for TwinJob {}
+static TWIN_JOBS: Mutex<VecDeque<TwinJob>> = Mutex::new(VecDeque::new());
+static TWIN_WAKE: Condvar = Condvar::new();
+static TWIN_WORKERS: OnceLock<()> = OnceLock::new();
+/// Two workers below normal priority: the driver's compiles stay off the engine's job threads, and the engine's jobs
+/// still come first.
+const TWIN_WORKER_COUNT: usize = 2;
+
+fn queue_twin(job: TwinJob) {
+    TWIN_WORKERS.get_or_init(|| {
+        for i in 0..TWIN_WORKER_COUNT {
+            let _ = std::thread::Builder::new().name(format!("cvr shader twins {i}")).spawn(twin_worker);
+        }
+    });
+    lock(&TWIN_JOBS).push_back(job);
+    TWIN_WAKE.notify_one();
+}
+fn twin_worker() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    // SAFETY: this thread's own priority.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    loop {
+        let job = {
+            let mut jobs = lock(&TWIN_JOBS);
+            loop {
+                if let Some(job) = jobs.pop_front() {
+                    break job;
+                }
+                jobs = TWIN_WAKE.wait(jobs).unwrap_or_else(|p| p.into_inner());
+            }
+        };
+        match job {
+            TwinJob::Fixed { entry, container, group, drop_description } => {
+                fixed_twin(&entry, container, group);
+                // (an alternate still to be made needs the description)
+                if drop_description && (entry.patch.alternate_group.is_none() || entry.alternate_done.load(Ordering::Acquire) != 0) {
+                    lock(&entry.inner).create = None; // done for good: drop the owned description
+                }
+            }
+            TwinJob::Alternate(entry) => {
+                create_alternate(&entry);
+            }
+        }
     }
 }
 
@@ -712,7 +836,7 @@ pub fn bound_code(code: &[u8]) -> Option<&'static [u8]> {
     let p = patch_for(code)?;
     let on = |group: Option<usize>| group.is_some_and(|g| group_enabled(g) && (!stereo_only(g) || engine_stereo()));
     if p.fixed {
-        if p.alternate_group.is_some_and(group_enabled) && engine_stereo() {
+        if p.alternate_group.is_some_and(alternate_wanted) {
             return Some(&p.alternate);
         }
         return on(Some(p.group)).then_some(&p.container[..]);
@@ -748,12 +872,17 @@ pub fn register(original: &ID3D12PipelineState, code: &[u8], create: Creator) {
         }
         a32(counters().ham_registered).store(REGISTERED.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
+    // the twins a bind would ask for now, made ahead on the twin workers
+    let on = |group: usize| group_enabled(group) && (!stereo_only(group) || engine_stereo());
     if patch.alternate_group.is_some_and(group_enabled) {
-        create_alternate(&entry);
+        queue_twin(TwinJob::Alternate(entry.new_ref()));
     }
-    if patch.fixed && FOLDERS[patch.group].1 && group_enabled(patch.group) {
-        fixed_twin(&entry, &patch.container, patch.group);
-        lock(&entry.inner).create = None; // done for good: drop the owned description
+    if patch.fixed && on(patch.group) {
+        // the eager groups' description is dropped once their twin is made
+        let drop_description = FOLDERS[patch.group].1;
+        queue_twin(TwinJob::Fixed { entry: entry.new_ref(), container: &patch.container, group: patch.group, drop_description });
+    } else if let Some(group) = patch.fallback_group.filter(|&g| !patch.fixed && !patch.fallback.is_empty() && on(g)) {
+        queue_twin(TwinJob::Fixed { entry: entry.new_ref(), container: &patch.fallback, group, drop_description: false });
     }
 }
 /// Bind: the pipeline to bind for `pso` in view `side`.

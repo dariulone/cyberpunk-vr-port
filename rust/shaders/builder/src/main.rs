@@ -65,9 +65,9 @@ const SHADERS: &[Shader] = &[
     // srgb_pass.rs: b0 one root constant, t0
     Shader { entry: "fullscreen::srgb_vs", out: "srgb_vs", bindings: &[] },
     Shader { entry: "fullscreen::srgb_ps", out: "srgb_ps", bindings: &[(0, Reg::B(0)), (1, Reg::T(0))] },
-    // sharpen_pass.rs (b0 four root constants, t0, s0 point) and depth_resolve.rs (t0, s0 point): one vertex shader
+    // sharpen_pass.rs (b0 four root constants, t0 read by the pixel) and depth_resolve.rs (t0, s0 point): one vertex shader
     Shader { entry: "fullscreen::uv_vs", out: "fullscreen_uv_vs", bindings: &[] },
-    Shader { entry: "fullscreen::sharpen_ps", out: "sharpen_ps", bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::S(0))] },
+    Shader { entry: "fullscreen::sharpen_ps", out: "sharpen_ps", bindings: &[(0, Reg::B(0)), (1, Reg::T(0))] },
     Shader { entry: "fullscreen::depth_resolve_ps", out: "depth_resolve_ps", bindings: &[(1, Reg::T(0)), (2, Reg::S(0))] },
     // group_resolve.rs: b0 the eye, t0-t2 the colour slices, t3 the depth, t4 the stencil
     Shader { entry: "group_resolve::vs", out: "group_resolve_vs", bindings: &[] },
@@ -163,6 +163,8 @@ const SHADERS: &[Shader] = &[
         out: "finer_vrs_reduce_cs",
         bindings: &[(0, Reg::B(0)), (1, Reg::TArray(0, 512)), (2, Reg::U(0)), (3, Reg::U(1))],
     },
+    // rate_foveation.rs (cvr-render): b0 the foveation (root constants), u0 the engine's rate image
+    Shader { entry: "rate_foveation::foveate", out: "rate_foveation_cs", bindings: &[(0, Reg::B(0)), (1, Reg::U(0))] },
     // osr.rs: b0 the constants (a root CBV); t0..t5 SrcColor, SrcDepth, HistColor, HistDepth, ResColor, ResDepth;
     // u0..u5 StereoT, HistT, OutColor, OutDepth, Final, NearD; s0 the linear clamp sampler
     Shader {

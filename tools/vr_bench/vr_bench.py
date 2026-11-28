@@ -72,7 +72,12 @@ SYMBOLS = ['CyberpunkVR_FrameRingCount', 'CyberpunkVR_FrameRingCpu', 'CyberpunkV
            'CyberpunkVR_GpuTimelineRequest', 'CyberpunkVR_GpuTimelineState', 'CyberpunkVR_GpuTimelineCount',
            'CyberpunkVR_GpuTimelineCalib', 'CyberpunkVR_GpuTimelineRecords', 'CyberpunkVR_ShaderCensus',
            'CyberpunkVR_ShaderCensusLog', 'CyberpunkVR_ShaderCensusRecording', 'CyberpunkVR_NodeTimeline',
-           'CyberpunkVR_NodeTimelineRing', 'CyberpunkVR_NodeTimelineCursor']
+           'CyberpunkVR_NodeTimelineRing', 'CyberpunkVR_NodeTimelineCursor',
+           # the frame profiler and engine single pass (absent from older builds: a wildcard finds none, no error)
+           'CyberpunkVR_FrameProfile*', 'CyberpunkVR_EngineSinglePass*']
+# cvr-render frame_profiler.rs FrameRecord: present QPC, interval, render CPU, render span, nodes, game, GPU (us),
+# engine single pass chunks once / twice
+PROFILE_RECORD, PROFILE_RING = struct.Struct('<qIIIIIIII'), 4096
 
 
 def log(text):
@@ -151,6 +156,22 @@ class Game:
             return self.seqlock('CyberpunkVR_FramegenReport', 'CyberpunkVR_FramegenReportSeq', 2048)
         except (ValueError, RuntimeError):
             return {}
+
+    # the frame profiler (cvr-render frame_profiler.rs): one record per game Present
+    def profile_count(self):
+        return self.u64('CyberpunkVR_FrameProfileCount') if 'CyberpunkVR_FrameProfileCount' in self.symbols else None
+
+    def profile(self, start, end):
+        if start is None or end is None or end <= start:
+            return []
+        start = max(start, end - PROFILE_RING)
+        raw = self.read(self.addr('CyberpunkVR_FrameProfileRing'), PROFILE_RECORD.size * PROFILE_RING)
+        out = []
+        for i in range(start, end):
+            v = PROFILE_RECORD.unpack_from(raw, (i % PROFILE_RING) * PROFILE_RECORD.size)
+            out.append(dict(interval=v[1] / 1000, renderCpu=v[2] / 1000, renderSpan=v[3] / 1000, nodes=v[4],
+                            game=v[5] / 1000, gpu=v[6] / 1000, once=v[7], twice=v[8]))
+        return out
 
     def close(self):
         if self.h:
@@ -321,6 +342,25 @@ def thread_cpu(pid, seconds, out):
                         sorted(rows, key=lambda r: -r['percentOfCore'])[:8]])
     except Exception as error:   # diagnostics only, never fail a run on them
         out['error'] = str(error)
+
+
+def profile_stats(records):
+    """The frame profiler's records of a window: per metric mean / p50 / p95 / p99 (ms), the chunks recorded once and
+    twice per frame, and what bounds the frame -- the GPU when its frame time is the frame interval, else the CPU."""
+    if not records:
+        return {}
+
+    def pct(v, p):
+        s = sorted(v)
+        return s[min(len(s) - 1, int(round(p * (len(s) - 1))))]
+    out = dict(frames=len(records))
+    for key in ('interval', 'renderCpu', 'renderSpan', 'game', 'gpu'):
+        v = [r[key] for r in records]
+        out[key] = dict(mean=statistics.mean(v), p50=pct(v, .5), p95=pct(v, .95), p99=pct(v, .99), max=max(v))
+    out['nodes'] = statistics.mean(r['nodes'] for r in records)
+    out['chunksOnce'] = statistics.mean(r['once'] for r in records)
+    out['chunksTwice'] = statistics.mean(r['twice'] for r in records)
+    return out
 
 
 def frame_stats(cpu, gpu, period_ms):
@@ -1214,6 +1254,7 @@ def run(args):
             xr0 = xr_cycles(game)
             seconds = play(name, base, ident)
             c0, g0 = game.ring_counts()
+            p0 = game.profile_count()
             ft0 = etw_cpu.filetime_now()
             if name in args.timeline_on:
                 timeline_request(game)
@@ -1227,6 +1268,7 @@ def run(args):
                 capture = arm_capture(game)
             wait_done(ident, seconds + 10)
             c1, g1 = game.ring_counts()
+            p1 = game.profile_count()
             ft1 = etw_cpu.filetime_now()
             xr1 = xr_cycles(game)
             report1 = game.frame_report()
@@ -1246,6 +1288,7 @@ def run(args):
                 etw_live = False
                 log('  ETW CPU sampling saved (analysed after the game closes)')
             row.update(seconds=seconds, peak=trajectories.peak_speed(name), gpuUtil=gpu_util, threads=threads)
+            row['profile'] = profile_stats(game.profile(p0, p1))
             if xr0 and xr1 and xr1[0] > xr0[0]:
                 row['displayCycles'] = xr1[0] - xr0[0]
                 row['reprojection'] = (xr1[1] - xr0[1]) / (xr1[0] - xr0[0])
@@ -1373,6 +1416,13 @@ def render_summary(result):
                      f'{fmt(r.get("low1"), 1):>6} {fmt(r.get("low01"), 1):>7} {r.get("overPeriod", "-"):>5}  '
                      f'{fmt((r.get("gpuUtil") or {}).get("utilization"), 0):>4}  {fmt(th.get("gameThread"), 0):>3}  '
                      f'{fmt(r["reprojection"] * 100 if r.get("reprojection") is not None else None, 1):>5}')
+        pr = r.get('profile') or {}
+        if pr.get('frames'):
+            q = lambda k: f'{fmt(pr[k]["p50"])}/{fmt(pr[k]["p95"])}/{fmt(pr[k]["p99"])}'
+            lines.append(f'{"":12s}   кадр по профилировщику p50/p95/p99 мс: CPU рендер-графа (сумма по воркерам) '
+                         f'{q("renderCpu")}, путь рендера (первая нода -> Present) {q("renderSpan")}, GameThread '
+                         f'{q("game")}, GPU кадр {q("gpu")}; нод {pr["nodes"]:.0f}, чанков один раз/дважды '
+                         f'{pr["chunksOnce"]:.0f}/{pr["chunksTwice"]:.0f}')
         tl = r.get('gpuTimeline') or {}
         if tl.get('frames'):
             lines.append(f'{"":12s}   GPU busy/frame p50/p95/p99/max {fmt(tl["busyP50"])}/{fmt(tl["busyP95"])}/{fmt(tl["busyP99"])}/'
@@ -1549,6 +1599,7 @@ def ab(args):
                     etw_live = True
                 seconds = play(args.traj, base, ident)
                 c0, g0 = game.ring_counts()
+                p0 = game.profile_count()
                 ft0 = etw_cpu.filetime_now()
                 counters0 = {n: game.u64(*counter_symbol(n)) for n in args.counters}
                 capture = None
@@ -1558,9 +1609,11 @@ def ab(args):
                     capture = arm_capture(game)
                 wait_done(ident, seconds + 10)
                 c1, g1 = game.ring_counts()
+                p1 = game.profile_count()
                 ft1 = etw_cpu.filetime_now()
                 row = frame_stats(game.ring('CyberpunkVR_FrameRingCpu', c0, c1),
                                   game.ring('CyberpunkVR_FrameRingGpu', g0, g1), period)
+                row['frameProfile'] = profile_stats(game.profile(p0, p1))
                 if args.etw_cpu:
                     etl = etw_cpu.stop(out / f'cpu-{len(result["rows"])}-{attempt}.etl')
                     etw_live = False
@@ -1583,9 +1636,13 @@ def ab(args):
             if capture:
                 row['stereo'] = collect_capture(game, capture, out / 'stereo' / f'{labels[i]}-{len(result["rows"])}')
             result['rows'].append(row)
+            fp = row.get('frameProfile') or {}
+            fpq = lambda k: fmt((fp.get(k) or {}).get('p50'))
             log(f'  {labels[i]:>10s}: gpu p50 {fmt(row.get("gpuP50"))} p99 {fmt(row.get("gpuP99"))}  cpu p50 '
                 f'{fmt(row.get("cpuP50"))}  fps {fmt(row.get("fps"), 1)}  nodes '
-                f'{fmt((row.get("profile") or {}).get("totals", {}).get("all"))}')
+                f'{fmt((row.get("profile") or {}).get("totals", {}).get("all"))}  | render CPU {fpq("renderCpu")} '
+                f'path {fpq("renderSpan")} GT {fpq("game")} GPU {fpq("gpu")} once/twice '
+                f'{fmt(fp.get("chunksOnce"), 0)}/{fmt(fp.get("chunksTwice"), 0)}')
         for n, v in original.items():
             game.set32(n, v)
     finally:
@@ -1638,6 +1695,17 @@ def render_ab(result):
         lo, hi = spread(per[i], 'gpuP50')
         lines.append(f'{label:10s} {fmt(mean(per[i], "gpuP50"))} ({fmt(lo)}..{fmt(hi)})   {fmt(mean(per[i], "gpuP99"))}   '
                      f'{fmt(mean(per[i], "cpuP50"))}   {fmt(mean(per[i], "fps"), 1)}')
+    framed = {i: [r['frameProfile'] for r in per[i] if (r.get('frameProfile') or {}).get('frames')] for i in per}
+    if framed and all(framed.values()):
+        lines += ['', 'профилировщик кадра (p50 мс, среднее по окнам): CPU рендер-графа (сумма по воркерам) / путь '
+                      'рендера (первая нода -> Present) / GameThread / GPU кадр / интервал; p95 CPU рендер-графа; '
+                      'чанков один раз/дважды за кадр']
+        for i, label in enumerate(labels):
+            got = framed[i]
+            m = lambda k, q='p50': statistics.mean(p[k][q] for p in got)
+            lines.append(f'{label:10s} {m("renderCpu"):6.2f} / {m("renderSpan"):5.2f} / {m("game"):5.2f} / {m("gpu"):5.2f} / '
+                         f'{m("interval"):5.2f};  p95 {m("renderCpu", "p95"):6.2f};  '
+                         f'{statistics.mean(p["chunksOnce"] for p in got):.0f}/{statistics.mean(p["chunksTwice"] for p in got):.0f}')
     profiled = {i: [r['profile'] for r in per[i] if r.get('profile', {}).get('frames')] for i in per}
     if all(profiled.values()):
         nodes = {}

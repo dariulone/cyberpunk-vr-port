@@ -291,3 +291,19 @@ pub static CyberpunkVR_StereoLightMergePatchBuilt: AtomicU32 = AtomicU32::new(0)
 pub static CyberpunkVR_StereoLightMergePatchFailed: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 pub static CyberpunkVR_StereoLightMergePatchBinds: AtomicU64 = AtomicU64::new(0);
+/// Group 17 (stereo_ambient_eye\, tools/asym_tests/stereo_ssr_merge_shaders.py --ambient-eye-out): 2.5 engine stereo
+/// only. The deferred ambient pass's SSR-composite permutations with their eye's view direction but without the
+/// stereo_merge twin's cross-eye SSR merge -- an ALTERNATE of that twin, bound instead of it while no SSR pass ran in
+/// the last second (shader_patches::ssr_running). With SSR off every confidence is 0, so the merge reprojected every
+/// pixel into the other eye for nothing: RenderLightsIntegrate 1.63 -> 1.38 ms with the merge off (vr_bench ab
+/// ambient-merge-cost, x2, still, 1081x1169 per eye, RTX 3060).
+#[no_mangle]
+pub static CyberpunkVR_StereoAmbientEyePatch: AtomicU32 = AtomicU32::new(1);
+#[no_mangle]
+pub static CyberpunkVR_StereoAmbientEyePatchLoaded: AtomicU32 = AtomicU32::new(0);
+#[no_mangle]
+pub static CyberpunkVR_StereoAmbientEyePatchBuilt: AtomicU32 = AtomicU32::new(0);
+#[no_mangle]
+pub static CyberpunkVR_StereoAmbientEyePatchFailed: AtomicU32 = AtomicU32::new(0);
+#[no_mangle]
+pub static CyberpunkVR_StereoAmbientEyePatchBinds: AtomicU64 = AtomicU64::new(0);

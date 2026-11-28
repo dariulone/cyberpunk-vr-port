@@ -16,7 +16,7 @@ void* cvr_gpu_sharpen_pass_new();
 void cvr_gpu_sharpen_pass_free(void* pass);
 bool cvr_gpu_sharpen_pass_ensure(const void* pass, ID3D12Device* device, int format, uint32_t width, uint32_t height);
 bool cvr_gpu_sharpen_pass_record(const void* pass, ID3D12GraphicsCommandList* cmdList, ID3D12Resource* srcColor,
-                                 ID3D12Resource* dstColor, float sharpness, float amount);
+                                 ID3D12Resource* dstColor, float sharpness, float amount, uint32_t split);
 void cvr_gpu_sharpen_pass_shutdown(const void* pass);
 }
 class SharpenPass {
@@ -31,10 +31,11 @@ public:
         return cvr_gpu_sharpen_pass_ensure(m_rust, device, static_cast<int>(colorFormat), width, height);
     }
     // Source stays COPY_SOURCE, destination stays RENDER_TARGET; src==dst sharpens in place and restores COPY_SOURCE.
-    // sharpness = Emphasis (0..1), amount = CAS Sharpening (0..1). False records no commands.
+    // sharpness = Emphasis (0..1), amount = CAS Sharpening (0..1), split = the second eye's first column of a
+    // side-by-side image (0: one image). False records no commands.
     bool RecordSharpen(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* srcColor, ID3D12Resource* dstColor,
-                       float sharpness, float amount) {
-        return cvr_gpu_sharpen_pass_record(m_rust, cmdList, srcColor, dstColor, sharpness, amount);
+                       float sharpness, float amount, uint32_t split = 0) {
+        return cvr_gpu_sharpen_pass_record(m_rust, cmdList, srcColor, dstColor, sharpness, amount, split);
     }
     void Shutdown() { cvr_gpu_sharpen_pass_shutdown(m_rust); }
 

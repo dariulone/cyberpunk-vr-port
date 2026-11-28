@@ -51,6 +51,7 @@ dxil! {
     MULTILAYER_MEMBERSHIP_CS = "multilayer_membership_cs";
     FINER_VRS_INITIALIZE_CS = "finer_vrs_initialize_cs";
     FINER_VRS_REDUCE_CS = "finer_vrs_reduce_cs";
+    RATE_FOVEATION_CS = "rate_foveation_cs";
     OSR_CLEAR_CS = "osr_clear_cs";
     OSR_SPLAT_CS = "osr_splat_cs";
     OSR_RESOLVE_CS = "osr_resolve_cs";

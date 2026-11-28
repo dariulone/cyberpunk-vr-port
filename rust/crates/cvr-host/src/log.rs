@@ -95,6 +95,15 @@ pub fn verbose() -> bool {
     DEBUG_ON.load(core::sync::atomic::Ordering::Relaxed) || *ENV.get_or_init(|| std::env::var("CVR_LOG_VERBOSE").is_ok_and(|v| v == "1"))
 }
 
+/// `vlog_to!(f, ...)`: a line given to the log function `f` (a `fn(&str)`) only with the verbose diagnostics on.
+#[macro_export]
+macro_rules! vlog_to {
+    ($f:path, $($arg:tt)*) => {
+        if $crate::log::verbose() {
+            $f(&::std::format!($($arg)*))
+        }
+    };
+}
 /// `vlog!(...)`: a `log!` line written only with the verbose diagnostics on (the format is not even built otherwise).
 #[macro_export]
 macro_rules! vlog {

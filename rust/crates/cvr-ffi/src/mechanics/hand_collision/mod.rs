@@ -614,7 +614,7 @@ impl State {
             self.wb.parts_at = now;
             if let Some((parts, family)) = weapon_parts(&w) {
                 if self.wb.said.as_deref() != Some(&family) {
-                    log!("[HandColl] gun body: {}, {} boxes\n", family, parts.len());
+                    cvr_host::vlog!("[HandColl] gun body: {}, {} boxes\n", family, parts.len());
                     self.wb.said = Some(family);
                 }
                 self.wb.parts = Some(parts);

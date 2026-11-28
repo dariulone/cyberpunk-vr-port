@@ -809,7 +809,7 @@ fn scan(s: &mut State, player: &Handle, weapon: &Handle) -> R<()> {
         }
         if !s.reported {
             s.reported = true;
-            log!("[mechanics] optics: weapon scanned from Rust (path {:?}, magnification {mag:.2}, built-in sight {})\n", s.path, INTEGRATED[g].key);
+            cvr_host::vlog!("[mechanics] optics: weapon scanned from Rust (path {:?}, magnification {mag:.2}, built-in sight {})\n", s.path, INTEGRATED[g].key);
         }
         return Ok(());
     }
@@ -911,7 +911,7 @@ fn scan(s: &mut State, player: &Handle, weapon: &Handle) -> R<()> {
     s.error = None;
     if !s.reported {
         s.reported = true;
-        log!("[mechanics] optics: weapon scanned from Rust (path {:?}, magnification {mag:.2}, profile {})\n", s.path, profile.map_or("none", |p| PROFILES[p].key));
+        cvr_host::vlog!("[mechanics] optics: weapon scanned from Rust (path {:?}, magnification {mag:.2}, profile {})\n", s.path, profile.map_or("none", |p| PROFILES[p].key));
     }
     Ok(())
 }

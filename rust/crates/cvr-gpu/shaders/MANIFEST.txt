@@ -9,7 +9,7 @@ space_quad_light.dxil  ps_6_0  4420 bytes  space_quad::light  {"cb0", "s0", "t0"
 srgb_vs.dxil  vs_6_0  2960 bytes  fullscreen::srgb_vs  {}
 srgb_ps.dxil  ps_6_0  4632 bytes  fullscreen::srgb_ps  {"cb0", "t0"}
 fullscreen_uv_vs.dxil  vs_6_0  3112 bytes  fullscreen::uv_vs  {}
-sharpen_ps.dxil  ps_6_0  6068 bytes  fullscreen::sharpen_ps  {"cb0", "s0", "t0"}
+sharpen_ps.dxil  ps_6_0  6424 bytes  fullscreen::sharpen_ps  {"cb0", "t0"}
 depth_resolve_ps.dxil  ps_6_0  3684 bytes  fullscreen::depth_resolve_ps  {"s0", "t0"}
 group_resolve_vs.dxil  vs_6_0  2916 bytes  group_resolve::vs  {}
 group_resolve_ps.dxil  ps_6_0  5812 bytes  group_resolve::ps  {"cb0", "t0", "t1", "t2", "t3", "t4"}
@@ -21,7 +21,7 @@ color_blit_hud_ps.dxil  ps_6_0  11444 bytes  color_blit::hud_ps  {"cb0", "cb1", 
 color_blit_dot_vs.dxil  vs_6_0  3808 bytes  color_blit::dot_vs  {"cb0"}
 color_blit_dot_ps.dxil  ps_6_0  3916 bytes  color_blit::dot_ps  {"cb0"}
 foveated_prepare_cs.dxil  cs_6_0  6880 bytes  foveated::prepare  {"cb0", "s0", "t0", "t1", "t2", "u0", "u1", "u2"}
-foveated_composite_cs.dxil  cs_6_0  5360 bytes  foveated::composite  {"cb0", "s0", "t3", "t4", "u3"}
+foveated_composite_cs.dxil  cs_6_0  7260 bytes  foveated::composite  {"cb0", "s0", "t3", "t4", "u3"}
 stereo_depth_cs.dxil  cs_6_0  6596 bytes  stereo_depth::main  {"cb0", "t0", "t1", "u0"}
 depth_commit_gate_depth_cs.dxil  cs_6_0  4280 bytes  single_pass::depth_gate  {"t0", "t1", "u0"}
 depth_commit_gate_buffer_cs.dxil  cs_6_0  3824 bytes  single_pass::buffer_gate  {"cb0", "t0", "t1", "u0"}
@@ -30,6 +30,7 @@ geometry_compare_cs.dxil  cs_6_0  4392 bytes  single_pass::geometry_compare  {"c
 multilayer_membership_cs.dxil  cs_6_0  8932 bytes  single_pass::membership_check  {"cb0", "t0", "t1", "t2", "t3", "t4", "u0", "u1"}
 finer_vrs_initialize_cs.dxil  cs_6_0  2688 bytes  finer_vrs::initialize  {"u1"}
 finer_vrs_reduce_cs.dxil  cs_6_0  4736 bytes  finer_vrs::reduce  {"cb0", "t0", "u0", "u1"}
+rate_foveation_cs.dxil  cs_6_0  4956 bytes  rate_foveation::foveate  {"cb0", "u0"}
 osr_clear_cs.dxil  cs_6_0  5084 bytes  osr::clear  {"cb0", "t1", "u0", "u1", "u5"}
 osr_splat_cs.dxil  cs_6_0  6516 bytes  osr::splat  {"cb0", "t1", "t3", "u0", "u1"}
 osr_resolve_cs.dxil  cs_6_0  16556 bytes  osr::resolve  {"cb0", "s0", "t0", "t1", "t2", "t3", "u0", "u1", "u2", "u3", "u5"}

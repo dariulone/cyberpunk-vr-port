@@ -234,7 +234,8 @@ pub extern "C" fn cvr_engine_detours_attach() {
     detour("[timeline] frame submit sub_1403D6D84", 0x3D_6D84, timeline::cvr_timeline_frame_submit as *const (), addr_of_mut!(timeline::cvr_timeline_frame_submit_original).cast(), chain);
     detour("[timeline] view flush sub_1403D7030", 0x3D_7030, timeline::cvr_timeline_view_flush as *const (), addr_of_mut!(timeline::cvr_timeline_view_flush_original).cast(), chain);
     detour("[timeline] view job sub_140B60324", 0xB6_0324, timeline::cvr_timeline_view_job as *const (), addr_of_mut!(timeline::cvr_timeline_view_job_original).cast(), chain);
-    detour("[timeline] game frame sub_1405D48F0", 0x5D_48F0, timeline::cvr_timeline_game_frame as *const (), addr_of_mut!(timeline::cvr_timeline_game_frame_original).cast(), chain);
+    // always: the frame profiler times the game thread's frame (frame_profiler.rs)
+    detour("[timeline] game frame sub_1405D48F0", 0x5D_48F0, timeline::cvr_timeline_game_frame as *const (), addr_of_mut!(timeline::cvr_timeline_game_frame_original).cast(), None);
     detour("[timeline] RenderFrameTick job sub_1404F2170", 0x4F_2170, timeline::cvr_timeline_frame_tick as *const (), addr_of_mut!(timeline::cvr_timeline_frame_tick_original).cast(), chain);
     detour("[timeline] sub-scene job sub_140B243B8", 0xB2_43B8, timeline::cvr_timeline_sub_scene as *const (), addr_of_mut!(timeline::cvr_timeline_sub_scene_original).cast(), chain);
     detour("[timeline] sub-scene list sub_140B2428C", 0xB2_428C, timeline::cvr_timeline_sub_scene_list as *const (), addr_of_mut!(timeline::cvr_timeline_sub_scene_list_original).cast(), chain);
@@ -271,6 +272,17 @@ pub extern "C" fn cvr_engine_detours_attach() {
         detour("[debugdraw-stereo] bind camera sub_140297904", dds::BIND_CAMERA_RVA, dds::bind_camera as *const (), o[2].as_ptr().cast(), None);
         detour("[debugdraw-stereo] draw fragment list sub_14229D450", dds::DRAW_FRAGMENT_LIST_RVA, dds::draw_list as *const (), o[3].as_ptr().cast(), None);
     }
+    {
+        // Engine single pass: a stereo chunk recorded once for both eyes (its records are the two above and the
+        // geometry packets' detour; its camera binding is the camera binding probe's)
+        use crate::engine_single_pass as esp;
+        let o = &esp::cvr_esp_originals;
+        let stereo: Option<WantedFn> = Some(engine_stereo_wanted);
+        detour("[engine-single-pass] eye switch sub_142093FB0", esp::EYE_SWITCH_RVA, esp::eye_switch as *const (), o[0].as_ptr().cast(), stereo);
+        detour("[engine-single-pass] table materializer sub_140335C3C", esp::MATERIALIZE_RVA, esp::materialize as *const (), o[1].as_ptr().cast(), stereo);
+    }
+    // The archive reader's scratch buffer guard (archive_read_pool.rs) is not installed: with it the streaming stalled
+    // for about a minute while driving (0.2.6); the engine allocates and frees its buffers as it always did.
     detour("[scope] RR options sizing", 0x229_02D0, crate::scope_dlss::cvr_scope_rr_options as *const (),
            crate::scope_dlss::cvr_scope_rr_options_original.as_ptr().cast(), Some(crate::scope_dlss::rr_options_site_matches));
     detour("[water] state-assign sub_14067B380", 0x67_B380, fg::cvr_fg_water_assign as *const (), graph[3].as_ptr().cast(), None);

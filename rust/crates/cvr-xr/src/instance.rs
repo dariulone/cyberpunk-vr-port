@@ -122,6 +122,8 @@ pub unsafe extern "C" fn cvr_xr_create_instance(out: *mut InstanceSetup) -> bool
                 } else if name == STEAM_FRAME {
                     out.steam_frame_enabled = true;
                     extensions.push(STEAM_FRAME.as_ptr());
+                } else if name == crate::visibility_mask::EXTENSION {
+                    extensions.push(crate::visibility_mask::EXTENSION.as_ptr());
                 }
             }
         } else {
@@ -159,6 +161,10 @@ pub unsafe extern "C" fn cvr_xr_create_instance(out: *mut InstanceSetup) -> bool
             return false;
         }
         cvr_cpp_xr_on_instance_created(instance.into_raw());
+        if extensions.contains(&crate::visibility_mask::EXTENSION.as_ptr()) {
+            crate::visibility_mask::enabled(instance.into_raw());
+            log!("OpenXRManager: the runtime's lens outlines (XR_KHR_visibility_mask) enabled\n");
+        }
 
         let mut props: xr::InstanceProperties = core::mem::zeroed();
         props.ty = xr::StructureType::INSTANCE_PROPERTIES;

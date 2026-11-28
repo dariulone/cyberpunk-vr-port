@@ -15,6 +15,22 @@ pub struct AllocationResult {
 }
 assert_layout!(AllocationResult, size = 16);
 
+/// `IAllocator::AllocAligned(size, alignment)` (+0x08) of an allocator the engine hands out (`IType::allocator`):
+/// `size` bytes, uninitialised; `None` without the allocator or memory.
+///
+/// # Safety
+/// `allocator` is null or a live engine `IAllocator`.
+pub unsafe fn allocator_alloc_aligned(allocator: *mut c_void, size: u64, alignment: u32) -> Option<*mut c_void> {
+    if allocator.is_null() {
+        return None;
+    }
+    // a member returning the 16-byte AllocationResult through a hidden pointer after `this`
+    type F = unsafe extern "C" fn(*mut c_void, *mut AllocationResult, u64, u32) -> *mut AllocationResult;
+    let mut result = AllocationResult { memory: core::ptr::null_mut(), size: 0 };
+    unsafe { crate::rtti::vfunc::<F>(allocator, 0x08)(allocator, &mut result, size, alignment) };
+    (!result.memory.is_null()).then_some(result.memory)
+}
+
 #[repr(C)]
 pub struct PoolStorage {
     pub allocator_storage: u64,

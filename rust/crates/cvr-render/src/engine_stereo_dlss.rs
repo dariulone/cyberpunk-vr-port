@@ -616,15 +616,21 @@ unsafe extern "C" fn hooked_set_options(
     viewport: *const ViewportHandle,
     options: *const DlssOptions,
 ) -> SlResult {
+    // The model per mode (dlss_presets): the engine leaves the presets at eDefault; a rewritten copy goes on.
+    let mut rewritten = code::read::<DlssOptions>(options as usize).filter(|o| o.base.struct_version >= 3);
+    if let Some(o) = rewritten.as_mut() {
+        crate::dlss_presets::apply(o);
+    }
+    let passed = rewritten.as_ref().map_or(options, |o| o as *const DlssOptions);
     let (_g, s) = lock();
     let v = viewport_value(viewport as *const c_void);
     if !own_viewport(v) && v != crate::scope_dlss::VIEWPORT {
-        copy_options(s, options, v);
+        copy_options(s, passed, v);
         debug()[7] += 1;
     }
     let f: SetOptionsFn = fn_at(&SET_OPTIONS).expect("hooked");
-    // SAFETY: the trampoline.
-    unsafe { f(viewport, options) }
+    // SAFETY: the trampoline, with the engine's options or the rewritten copy (its chain pointer kept).
+    unsafe { f(viewport, passed) }
 }
 unsafe extern "C" fn hooked_set_rr_options(
     viewport: *const ViewportHandle,
@@ -703,7 +709,7 @@ unsafe extern "C" fn hooked_get_optimal_settings(options: *const DlssOptions, se
     s.render_width_min *= 2;
     s.render_width_max *= 2;
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
-        log!(
+        cvr_host::vlog!(
             "[engine-stereo-dlss] optimal settings for {}x{} (wider than DLSS takes) asked per eye: mode {} eye output {}x{} -> render {}x{}, given back as {}x{} (min {} max {})\n",
             asked.output_width,
             asked.output_height,
@@ -785,7 +791,7 @@ fn install_rr_options_hook() {
         log!("[engine-stereo-dlss] slDLSSDSetOptions could not be hooked; Ray Reconstruction stays over both eyes\n");
     } else {
         SET_RR_OPTIONS.store(original as usize, Ordering::Release);
-        log!("[engine-stereo-dlss] slDLSSDSetOptions hooked\n");
+        cvr_host::vlog!("[engine-stereo-dlss] slDLSSDSetOptions hooked\n");
     }
     RR_OPTIONS_HOOKED.store(true, Ordering::Release);
 }
@@ -797,6 +803,8 @@ pub extern "C" fn cvr_engine_stereo_dlss_install_options_hook() {
     if OPTIONS_HOOKED.load(Ordering::Acquire) {
         return;
     }
+    // The GPU's architecture for the preset policy, asked once here rather than inside the first options call.
+    let _ = crate::dlss_presets::architecture();
     let mut hooked = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
     if OPTIONS_HOOKED.load(Ordering::Relaxed) {
         return;
@@ -864,7 +872,7 @@ pub extern "C" fn cvr_engine_stereo_dlss_install_options_hook() {
     } else {
         SET_OPTIONS.store(original as usize, Ordering::Release);
         OPTIONS_INTERCEPTED.store(true, Ordering::Release);
-        log!("[engine-stereo-dlss] slDLSSSetOptions hooked\n");
+        cvr_host::vlog!("[engine-stereo-dlss] slDLSSSetOptions hooked\n");
     }
     let target = module.map_or(0, |m| feature_function(m, FEATURE_DLSS, b"slDLSSGetOptimalSettings\0"));
     if target != 0 {
@@ -876,7 +884,7 @@ pub extern "C" fn cvr_engine_stereo_dlss_install_options_hook() {
         };
         if ok {
             GET_OPTIMAL_SETTINGS.store(original as usize, Ordering::Release);
-            log!("[engine-stereo-dlss] slDLSSGetOptimalSettings hooked (side-by-side wider than {DLSS_MAX_OUTPUT_WIDTH} asked per eye)\n");
+            cvr_host::vlog!("[engine-stereo-dlss] slDLSSGetOptimalSettings hooked (side-by-side wider than {DLSS_MAX_OUTPUT_WIDTH} asked per eye)\n");
         } else {
             // SAFETY: as above.
             unsafe { MH_RemoveHook(target as *mut c_void) };
@@ -1021,7 +1029,7 @@ fn own_copy(
                 &mut staging,
             )
         };
-        log!(
+        cvr_host::vlog!(
             "[engine-stereo-dlss] {} eye tag {}: whole-depth staging {}x{} format {}: 0x{:08X}\n",
             name,
             ty,
@@ -1071,7 +1079,7 @@ fn own_copy(
     let hr = unsafe {
         device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut resource)
     };
-    log!(
+    cvr_host::vlog!(
         "[engine-stereo-dlss] {} eye {} tag {}: {}x{} format {} (source format {}): 0x{:08X}\n",
         name,
         if output { "output" } else { "input" },
@@ -1289,7 +1297,7 @@ fn log_rr_once(c: &Constants, o: &DlssdOptions) {
     }
     let row = |name: &str, m: &Float4x4| {
         let f = |v: f32| v as f64;
-        log!(
+        cvr_host::vlog!(
             "[engine-stereo-dlss]   {} ({:.4} {:.4} {:.4} {:.4}) ({:.4} {:.4} {:.4} {:.4}) ({:.4} {:.4} {:.4} {:.4}) ({:.4} {:.4} {:.4} {:.4})\n",
             name,
             f(m[0].x),
@@ -1310,7 +1318,7 @@ fn log_rr_once(c: &Constants, o: &DlssdOptions) {
             f(m[3].w)
         );
     };
-    log!(
+    cvr_host::vlog!(
         "[engine-stereo-dlss] per-eye RR: options v{} mode {} output {}x{} normalRoughness {}; camera pos ({:.3} {:.3} {:.3}) right ({:.3} {:.3} {:.3}) fov {:.4} aspect {:.4}; eye separation {:.4}\n",
         o.base.struct_version as u32,
         o.mode,
@@ -1422,6 +1430,7 @@ fn derived(input: &Extent, out: &Extent, exposure_tagged: bool) -> DlssOptions {
     };
     o.color_buffers_hdr = TRUE;
     o.use_auto_exposure = if exposure_tagged { FALSE } else { TRUE };
+    crate::dlss_presets::apply(&mut o);
     o
 }
 static LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
@@ -1436,7 +1445,7 @@ fn log_once(
     if LOGGED_ONCE.swap(true, Ordering::Relaxed) {
         return;
     }
-    log!(
+    cvr_host::vlog!(
         "[engine-stereo-dlss] per-eye DLSS: viewport {} -> {}/{}, input {}x{} at ({},{}), output {}x{} at ({},{})\n",
         t.viewport,
         EYE_VIEWPORT[0],
@@ -1455,7 +1464,7 @@ fn log_once(
         let a = area(tag).unwrap_or_default();
         // SAFETY: the set's own resource copy.
         let state = unsafe { tag.resource.as_ref() }.map_or(0, |r| r.state);
-        log!(
+        cvr_host::vlog!(
             "[engine-stereo-dlss]   tag type {} lifecycle {} extent {}x{} at ({},{}) resource {}x{} state 0x{:X}\n",
             tag.ty,
             tag.lifecycle,
@@ -1468,7 +1477,7 @@ fn log_once(
             state
         );
     }
-    log!(
+    cvr_host::vlog!(
         "[engine-stereo-dlss]   constants jitter ({:.4},{:.4}) mvecScale ({:.6},{:.6}) depthInverted {} mvJittered {} cameraMotion {} mv3D {} reset {}\n",
         c.jitter_offset.x as f64,
         c.jitter_offset.y as f64,
@@ -1480,7 +1489,7 @@ fn log_once(
         c.motion_vectors_3d as i8,
         c.reset as i8
     );
-    log!(
+    cvr_host::vlog!(
         "[engine-stereo-dlss]   options ({}) v{} mode {} output {}x{} preExposure {:.3} exposureScale {:.3} hdr {} autoExposure {} presets {}/{}/{}/{}/{}/{}\n",
         if recorded { "the engine's" } else { "derived" },
         o.base.struct_version as u64,
@@ -1730,7 +1739,7 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
     }
 
     static LOGGED: AtomicU32 = AtomicU32::new(0);
-    let log_now = LOGGED.fetch_add(1, Ordering::Relaxed) < 3;
+    let log_now = cvr_host::log::verbose() && LOGGED.fetch_add(1, Ordering::Relaxed) < 3;
     if log_now {
         let mut line = format!(
             "[engine-stereo-dlss] evaluate frame {} viewport {} inputs {} (mode {}):",
@@ -2046,7 +2055,7 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             let hi = half(&input, eye);
             let ho = half(&out, if mode & 2 != 0 { 0 } else { eye });
             let hw = half(&out, eye);
-            log!(
+            cvr_host::vlog!(
                 "[engine-stereo-dlss]   eye {}: tags {} constants {} evaluate {}; in ({},{} {}x{}) out ({},{} {}x{})\n",
                 eye,
                 res[1],

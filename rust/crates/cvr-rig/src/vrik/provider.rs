@@ -362,27 +362,6 @@ fn pos_prov_is_players_attack(provider: usize) -> bool {
     }
     matches!(attack_mask(attack, player), Some(m) if m != 0)
 }
-/// Natives/Natives.cpp IsReadable: committed, accessible memory covering n bytes (a VirtualQuery).
-fn is_readable(a: usize, n: usize) -> bool {
-    use windows_sys::Win32::System::Memory::*;
-    if a < 0x10000 {
-        return false;
-    }
-    // SAFETY: an out-parameter query of an address.
-    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
-    if unsafe { VirtualQuery(a as *const c_void, &mut mbi, core::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-        return false;
-    }
-    if mbi.State != MEM_COMMIT || mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
-        return false;
-    }
-    let readable = PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY;
-    if mbi.Protect & readable == 0 {
-        return false;
-    }
-    a + n <= mbi.BaseAddress as usize + mbi.RegionSize
-}
-
 type ProvFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
 fn call_original(original: usize, rcx: usize, rdx: usize, r8: usize, r9: usize) -> usize {
     if original == 0 {
@@ -438,7 +417,9 @@ unsafe extern "C" fn prov_stub<const C: usize, const S: usize>(rcx: usize, rdx: 
     let carries_shot = S == 30 || (C == 2 && (S == 33 || S == 34));
     let need_out =
         carries_shot || (OVERRIDE_CLS.load(Ordering::Relaxed) == C as i32 && OVERRIDE_SLOT.load(Ordering::Relaxed) == S as i32) || CyberpunkVR_XrDeepDiag != 0;
-    if !need_out || !is_readable(outp, 16) {
+    // the out-buffer read under SEH, not checked with VirtualQuery first (a page-table walk of its heap region, 7 to
+    // 13 ms a call on the game's heap: these slots run for every provider the world updates)
+    if !need_out || outp < 0x10000 {
         return ret;
     }
     let Some(mut q) = cvr_engine::code::read::<[f32; 4]>(outp) else { return ret };

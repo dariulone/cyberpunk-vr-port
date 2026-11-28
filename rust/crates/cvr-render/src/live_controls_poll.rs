@@ -699,7 +699,7 @@ fn seed(v: &mut LiveControlsValues) {
 }
 
 /// LiveControlsSubsystems (include/Core/LiveControlsParse.hpp) as Rust lays it out: the HUD's element layout, frame
-/// generation's, foveated DLSS's, fixed VRS's, the hidden area's and the VR overlay's settings (976 bytes, 4-aligned, as
+/// generation's, foveated DLSS's, fixed VRS's, the hidden area's and the VR overlay's settings (996 bytes, 4-aligned, as
 /// the C++ struct; formerly built and applied by src/Core/LiveControlsPoll.cpp's services).
 #[repr(C)]
 pub struct SubsystemsValue {
@@ -711,9 +711,9 @@ pub struct SubsystemsValue {
     pub overlay: cvr_body::vr_overlay::Settings,
 }
 const _: () = assert!(
-    core::mem::size_of::<SubsystemsValue>() == 976
+    core::mem::size_of::<SubsystemsValue>() == 996
         && core::mem::align_of::<SubsystemsValue>() == 4
-        && cvr_settings::hud_layout::COUNT == 41
+        && cvr_settings::hud_layout::COUNT == 42
 );
 
 #[allow(non_upper_case_globals)]
@@ -877,6 +877,9 @@ pub extern "C" fn cvr_poll_live_controls() {
         return;
     }
     apply(&mut v, &subsystems);
+    // a key of its own module (not in the values the C++ half shares)
+    crate::dlss_presets::read_ini(r.live_control_path);
+    crate::engine_vrs::read_ini(r.live_control_path);
 }
 
 fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {

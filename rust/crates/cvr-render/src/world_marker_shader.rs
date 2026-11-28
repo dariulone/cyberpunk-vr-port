@@ -106,7 +106,7 @@ pub fn vertex_shader_result(original: &[u8], success: bool) {
     } else {
         let bit = 1u32 << variant;
         if INSTALLED.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
-            log!("[world-markers] native ink VS variant {} installed\n", variant);
+            cvr_host::vlog!("[world-markers] native ink VS variant {} installed\n", variant);
         }
     }
 }

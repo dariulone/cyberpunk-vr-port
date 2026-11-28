@@ -1,0 +1,16 @@
+[package]
+name = "cvr-nr-forwarder"
+description = "DLSS 5 Neural Rendering's caller: <game>\\cyberpunkvrport\\nvngx.dll_dlssnr.dll, the module the DLSS 5 runtime (nvngx_dlssnr.dll) accepts its calls from"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nvngx_dlssnr_forwarder"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[lints]
+workspace = true

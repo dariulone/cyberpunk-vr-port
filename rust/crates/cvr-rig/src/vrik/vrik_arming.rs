@@ -14,7 +14,6 @@
 use super::cyberware::VRIK_ConfigureCyberwareTracks;
 use super::env::*;
 use super::rig::VRIK_ConfigureRigPolicy;
-use super::snapshot::VRIK_IsReadable;
 use super::MAX_BONES;
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
@@ -353,21 +352,18 @@ unsafe fn arm_player_locked() -> i32 {
     g_solveCacheN = 0;
     g_solveCacheModel = false;
     g_solveCacheTick = 0xFFFF_FFFF;
+    // The engine's objects are read under SEH, never checked with VirtualQuery first: on the game's heap a VirtualQuery
+    // walks the page tables of the whole region (7 to 13 ms a call, more as streaming grows the heap), and this resolve
+    // runs every frame while the rig is not armed -- after a teleport it held the game thread ~20 ms a frame.
     let anim = player_object();
-    if anim == 0 || !VRIK_IsReadable(anim as *const c_void, 0x40) {
+    if anim == 0 {
         return -1;
     }
     let Some(binding) = read_binding(anim) else { return -1 };
-    let mut track_a = 0usize;
-    let mut track_b = 0usize;
-    let owner_a = *((anim + 0x8) as *const usize);
-    if VRIK_IsReadable(owner_a as *const c_void, 0x48) {
-        track_a = *((owner_a + 0x40) as *const usize);
-    }
-    let owner_b = *((anim + 0x18) as *const usize);
-    if VRIK_IsReadable(owner_b as *const c_void, 0x20) {
-        track_b = *((owner_b + 0x18) as *const usize);
-    }
+    let owner_a = read::<usize>(anim + 0x8).unwrap_or(0);
+    let track_a = if owner_a != 0 { read::<usize>(owner_a + 0x40).unwrap_or(0) } else { 0 };
+    let owner_b = read::<usize>(anim + 0x18).unwrap_or(0);
+    let track_b = if owner_b != 0 { read::<usize>(owner_b + 0x18).unwrap_or(0) } else { 0 };
 
     // The head, hand and arm bones by the meta-rig's bone names: an exact match, else the shortest name containing
     // the needles (the hand root, not a finger like "RightHandThumb1").
@@ -572,12 +568,15 @@ unsafe fn arm_player_locked() -> i32 {
             let reference_count = *((meta_rig + meta::BONE_TRANSFORMS + 0xC) as *const u32) as usize;
             let reference = if reference_count > 0 { reference_entries } else { core::ptr::null() };
             let reference_limit = reference_count.min(written);
-            let reference_readable = !reference.is_null() && reference_limit > 0 && VRIK_IsReadable(reference as *const c_void, reference_limit * 48);
+            // the reference pose copied under SEH (the policy reads it only during the call)
+            let mut reference_copy = vec![0u8; reference_limit * 48];
+            let reference_readable =
+                !reference.is_null() && reference_limit > 0 && cvr_engine::code::read_bytes(reference as usize, &mut reference_copy);
             let female = player_female();
             VRIK_ConfigureRigPolicy(
                 policy_names.as_ptr(),
                 written as i32,
-                if reference_readable { reference } else { core::ptr::null() },
+                if reference_readable { reference_copy.as_ptr() } else { core::ptr::null() },
                 if reference_readable { reference_limit as i32 } else { 0 },
                 female,
             );

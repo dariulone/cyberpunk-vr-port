@@ -273,6 +273,13 @@ pub unsafe extern "C" fn cvr_gestures_publish_equipment(mask: i32) {
     EQUIPMENT.store((now_ms() << 2) | ((mask & 3) as u64), Ordering::Release);
 }
 
+/// The game holds a weapon in this side's hand, as the equipment mask said within the last half second.
+fn weapon_held(side: i32, now: u64) -> bool {
+    let held = EQUIPMENT.load(Ordering::Acquire);
+    let at = held >> 2;
+    held != 0 && (held >> side) & 1 != 0 && now >= at && now - at <= 500
+}
+
 /// One hand's digits: from the bone's current local toward straight, then toward the native fist, per digit group.
 /// `press_back_at`: the time to press a finger's first joint back by what a surface asks (finger_bend), 0 for none.
 unsafe fn pose_digits(buffer: *mut u8, side: i32, pose: &Targets, calibration: Option<&CalibrationWeights>, posed: &mut [i32; 5], thumb_rig_open: bool, press_back_at: u64) {
@@ -459,6 +466,13 @@ pub unsafe extern "C" fn cvr_gestures_apply_gloves(buffer: *mut u8) {
         let s = side as usize;
         let mut curl = [0.0f32; 5];
         if !super::fingergrip::cvr_fingergrip_tracked_curl(side, curl.as_mut_ptr()) {
+            GLOVES[s] = GLOVE0;
+            continue;
+        }
+        // A hand on a weapon -- the gun in it, the support hand of a two-handed grip, or something the port puts in it
+        // (a magazine, a cigarette, a carried body) -- keeps that hold's fingers: the real fingers round a controller's
+        // handle are not round the gun's grip, and laid over the hold they went through it (issue #313).
+        if weapon_held(side, now) || cvr_gestures_port_holds(side) || core::ptr::read_volatile(&raw const CyberpunkVR_TwoHandActive) != 0 {
             GLOVES[s] = GLOVE0;
             continue;
         }

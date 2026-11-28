@@ -165,6 +165,8 @@ static STEER: Mutex<Steer> = Mutex::new(Steer {
 static mut WHEEL_FRAME: u64 = 0;
 /// Low two bits ownership, the rest a grab epoch.
 static GRAB_STATE: AtomicU64 = AtomicU64::new(0);
+/// The hands gripping the wheel, with or without a target this frame (GRAB_STATE's bits need one).
+static ENGAGED: AtomicU64 = AtomicU64::new(0);
 static PHYSICAL_RADIUS: AtomicU32 = AtomicU32::new(0x3E42_8F5C); // 0.19f
 /// Where on the rim each hand holds (radians from 3 o'clock), for the steering.
 static RIM_ANGLE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
@@ -574,7 +576,7 @@ pub unsafe extern "C" fn cvr_anim_wheel_update(dtSec: f32) {
                 rim_angle = angle;
                 w.at_wheel = (radial - SPAN * 0.5).abs() <= RIM_BAND && depth.abs() <= RIM_DEPTH;
                 if grip && !w.grip_prev && !w.engaged {
-                    super::env::log(&format!(
+                    cvr_host::vlog_to!(super::env::log,
                         "[wheel] {} grip {} the rim: {:.0} deg, {:.3} m from the hub (rim {:.3}), {:+.3} m off its face\n",
                         if h == 0 { "right" } else { "left" },
                         if w.at_wheel { "on" } else { "off" },
@@ -582,7 +584,7 @@ pub unsafe extern "C" fn cvr_anim_wheel_update(dtSec: f32) {
                         radial,
                         SPAN * 0.5,
                         depth
-                    ));
+                    );
                 }
             } else {
                 let dx = w.target[0] - w.anim_pos[0];
@@ -647,11 +649,11 @@ pub unsafe extern "C" fn cvr_anim_wheel_update(dtSec: f32) {
     } else if ANY_HELD {
         ANY_HELD = false;
         if STEER_SEEN > 20.0 {
-            super::env::log(&format!(
+            cvr_host::vlog_to!(super::env::log,
                 "[wheel] let go: the drawn wheel turned at most {:.0} deg, the hands {:.0} deg\n",
                 TURN_SEEN * 57.295_779_5,
                 STEER_SEEN
-            ));
+            );
         }
     }
 
@@ -723,11 +725,16 @@ pub unsafe extern "C" fn cvr_anim_wheel_update(dtSec: f32) {
 #[no_mangle]
 pub unsafe extern "C" fn cvr_anim_wheel_publish_grab() {
     let mut held = 0u64;
+    let mut engaged = 0u64;
     for h in 0..2 {
-        if WHEEL[h].engaged && WHEEL[h].target_valid {
-            held |= 1 << h;
+        if WHEEL[h].engaged {
+            engaged |= 1 << h;
+            if WHEEL[h].target_valid {
+                held |= 1 << h;
+            }
         }
     }
+    ENGAGED.store(engaged, Ordering::Release);
     let previous = GRAB_STATE.load(Ordering::Relaxed);
     let epoch = (previous >> 2) + if (previous & 3) == 0 && held != 0 { 1 } else { 0 };
     if SPAN > 0.15 {
@@ -788,8 +795,14 @@ pub unsafe extern "C" fn cvr_anim_wheel_holds_car() -> bool {
 pub unsafe extern "C" fn cvr_anim_wheel_steer_input() -> f32 {
     let state = cvr_anim_wheel_control_state();
     let grab = GRAB_STATE.load(Ordering::Acquire);
+    // A hand still gripping the wheel with no target this frame (its arm not yet posed after a hitch, its tracking
+    // lost for a moment) is a gap, not a hand let go: steered by the other hand alone and then by both again, the wheel
+    // was measured afresh from a turn already off and stayed 55 degrees from the hands for the rest of the grab
+    // (2026-11-29, a 0.7 s freeze while turning).
+    let engaged = ENGAGED.load(Ordering::Acquire) & 3;
+    let gap = (grab & 3) != 0 && engaged & !(grab & 3) != 0;
     // Held, but the animation has not published for a while: the grab is only paused.
-    if (state & 4) != 0 && (state & 3) == 0 && (grab & 3) != 0 {
+    if (state & 4) != 0 && ((state & 3) == 0 || gap) && (grab & 3) != 0 {
         let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
         if s.sampled_grab_epoch == grab >> 2 {
             let mut out = s.steering.suspend(now_us());

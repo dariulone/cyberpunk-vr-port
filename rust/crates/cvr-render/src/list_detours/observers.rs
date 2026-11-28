@@ -134,6 +134,9 @@ pub unsafe extern "system" fn shading_image(list: List, image: *mut c_void) {
             cvr_scene_shading_rate_image(list as usize, image as usize);
         }
         cvr_vrs_shading_image(list, image);
+        if !internal() {
+            crate::rate_foveation::note_image(image);
+        }
     }
 }
 /// VrsClearState.
@@ -197,6 +200,8 @@ pub unsafe extern "system" fn close(list: List) -> i32 {
         }
         cvr_lh_early_depth(2, list, null_mut(), 0);
         cvr_vrs_restore(list);
+        // the engine's rate image foveated at the end of the list that wrote it (nothing of the engine's follows)
+        crate::rate_foveation::before_close(list);
         cvr_mono_cascades_close(list);
         cvr_scene_profile_close(list);
         let result = original(list);
@@ -327,6 +332,7 @@ pub unsafe extern "system" fn enhanced_barrier(list: List, count: u32, groups: *
         if clear != 0 {
             cvr_lh_hidden_barriers(true, list, count, groups.cast(), side, node, clear);
         }
+        crate::rate_foveation::note_enhanced(list, count, groups.cast());
     }
 }
 pub unsafe extern "system" fn stream_output(list: List, first: u32, count: u32, views: *const D3D12_STREAM_OUTPUT_BUFFER_VIEW) {

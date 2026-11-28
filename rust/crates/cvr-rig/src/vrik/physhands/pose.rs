@@ -6,7 +6,6 @@ use super::seq::Seq;
 use super::tick_ms;
 use super::types::{DrawnHand, Forearm, PoseFrame, PoseInputs, SelfCap, Shoulder, Target, MOST_SELF};
 use core::sync::atomic::{AtomicU32, Ordering::*};
-use cvr_host::log;
 use cvr_physhands::handspace::{self, Rotation, Vector};
 use cvr_physhands::person::GripControl;
 use cvr_settings::lc;
@@ -351,7 +350,7 @@ unsafe fn build_self_capsules(out: &mut [SelfCap; MOST_SELF], entity_position: &
         }
     }
     if !SELF_SAID.swap(true, Relaxed) {
-        log!(
+        cvr_host::vlog!(
             "[physhands] V's own body for the hands: {} capsules (trunk {:.2} m, shoulders {:.2} m apart; forward in the model {:.2} {:.2} {:.2})\n",
             n,
             len(&up) * up_len,

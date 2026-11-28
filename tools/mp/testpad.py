@@ -1,4 +1,4 @@
-"""The port's bounded test pad, written into the running game: buttons, the left stick and the triggers, each held for
+"""The port's bounded test pad, written into the running game: buttons, the sticks and the triggers, each held for
 a few seconds at most (the port lets an expired value go). Works with the game window in front, where the game polls
 the pad (with the simulator's window in front the game ignores XInput): `front()` puts the game there.
 
@@ -48,9 +48,11 @@ class Pad:
         time.sleep(seconds)
         self._put('CyberpunkVR_TestPadButtons', struct.pack('<i', 0))
 
-    def stick(self, x=0.0, y=0.0, seconds=1.0):
+    def stick(self, x=0.0, y=0.0, seconds=1.0, right=False):
+        """The left stick (the right one with right=True: a turn, a dash), held `seconds` at most (10 s)."""
         xi, yi = int(max(-1, min(1, x)) * 32767) & 0xFFFF, int(max(-1, min(1, y)) * 32767) & 0xFFFF
-        self._put('CyberpunkVR_TestPadLeft', struct.pack('<Q', (self._deadline(seconds) << 32) | (yi << 16) | xi))
+        name = 'CyberpunkVR_TestPadRight' if right else 'CyberpunkVR_TestPadLeft'
+        self._put(name, struct.pack('<Q', (self._deadline(seconds) << 32) | (yi << 16) | xi))
 
     def triggers(self, left=0.0, right=0.0, seconds=0.2):
         lv, rv = int(max(0, min(1, left)) * 255), int(max(0, min(1, right)) * 255)

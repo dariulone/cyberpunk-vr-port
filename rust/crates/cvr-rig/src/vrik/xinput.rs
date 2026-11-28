@@ -163,6 +163,7 @@ extern "C" {
     static CyberpunkVR_ScannerButtonToggle: i32;
     static CyberpunkVR_CrouchPulseMs: i32;
     static CyberpunkVR_TestPadLeft: AtomicU64;
+    static CyberpunkVR_TestPadRight: AtomicU64;
     static CyberpunkVR_TestPadTriggers: AtomicU64;
     static CyberpunkVR_VehicleDialogConfirmOnA: i32;
     static CyberpunkVR_ScannerStickNav: i32;
@@ -513,6 +514,16 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         if remaining > 0 && remaining <= 10000 {
             vr.left_thumb_x = (test & 0xFFFF) as u16 as i16 as f32 / 32767.0;
             vr.left_thumb_y = ((test >> 16) & 0xFFFF) as u16 as i16 as f32 / 32767.0;
+        }
+    }
+    // The bounded right test stick, the same way: a turn, a dash on a headset's runtime, where the simulator's
+    // sticks are not there.
+    let test = CyberpunkVR_TestPadRight.load(Ordering::Relaxed);
+    if test != 0 {
+        let remaining = ((test >> 32) as u32).wrapping_sub(GetTickCount()) as i32;
+        if remaining > 0 && remaining <= 10000 {
+            vr.right_thumb_x = (test & 0xFFFF) as u16 as i16 as f32 / 32767.0;
+            vr.right_thumb_y = ((test >> 16) & 0xFFFF) as u16 as i16 as f32 / 32767.0;
         }
     }
     // The bounded test triggers, the same way (the left in bits 0-7, the right in bits 8-15).

@@ -14,7 +14,6 @@ use super::stats::*;
 use super::tick_ms;
 use super::types::{Offset, PoseFrame, Step, Wanted};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
-use cvr_host::log;
 use cvr_physhands::handspace::{self, Motion, Rotation, Vector};
 use cvr_settings::lc;
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
@@ -164,7 +163,7 @@ impl Work {
                 SETTINGS.write(&fresh);
                 super::super::xinput::PHYSHANDS_TRACE.store(fresh.trace != 0, Relaxed);
                 self.s = fresh;
-                log!(
+                cvr_host::vlog!(
                     "[physhands] settings read: on {}, {:.2} kg, {:.0} N, {:.0} rad/s^2, deadband {:.3} m\n",
                     self.s.enabled,
                     self.s.mass,
@@ -180,12 +179,17 @@ impl Work {
         let weapon = shared_hand(K_WEAPON_FLAG).is_some_and(|v| v > 0.5);
         let scene = scene_owns_arms();
         let scanner = cvr_input::scanner::SCANNER_HAND_PHYSICS.active();
+        let in_vehicle = core::ptr::read_volatile(&raw const g_isInVehicle);
+        // A weapon drawn in a vehicle turns the hands' collision off: the gun hand aims out of the windows and across the
+        // cabin, which would hold it (and the support hand) at the glass and the pillars.
+        let vehicle_weapon = in_vehicle && weapon;
         let world = !scanner
             && s.enabled != 0
             && lc!(xrHandPhysics) != 0
             && lc!(xrHandCollision) != 0
             && menu_mode() == 0
-            && (!core::ptr::read_volatile(&raw const g_isInVehicle) || lc!(xrHandCollisionVehicle) != 0 || IN_VEHICLE.load(Relaxed))
+            && (!in_vehicle || lc!(xrHandCollisionVehicle) != 0 || IN_VEHICLE.load(Relaxed))
+            && !vehicle_weapon
             && player_valid()
             && !cvr_cpp_lobby_world_shown()
             && !cvr_ladder_active()
@@ -197,7 +201,7 @@ impl Work {
             w.on[side] = world && TARGETS[side].read().is_some_and(|t| now.wrapping_sub(t.at) < 150);
             if w.on[side] != self.was_on[side] {
                 self.was_on[side] = w.on[side];
-                log!(
+                cvr_host::vlog!(
                     "[physhands] {} hand {}\n",
                     if side == 1 { "right" } else { "left" },
                     if w.on[side] {
@@ -206,6 +210,8 @@ impl Work {
                         "not wanted: scanner or world slow motion (tracking stays live)"
                     } else if scene {
                         "not wanted: a scene plays the body (the cutscene tier, a grapple, a carried body, a finisher, a camera)"
+                    } else if vehicle_weapon {
+                        "not wanted: a weapon drawn in a vehicle"
                     } else {
                         "not wanted (vehicle, menu, ladder, water, no tracking, or a weapon with with_weapon=0)"
                     }
@@ -670,15 +676,15 @@ impl Work {
             BACK_PRESSED.swap(0, Relaxed)
         );
         if say {
-            log!("{}", lines1);
-            log!("{}", lines2);
-            log!("{}", lines3);
-            log!("{}", lines4);
+            cvr_host::vlog!("{}", lines1);
+            cvr_host::vlog!("{}", lines2);
+            cvr_host::vlog!("{}", lines3);
+            cvr_host::vlog!("{}", lines4);
             // the bends the solver gives each finger now (rad past the animation's, knuckle/middle/last): negative
             // straightens, positive curls toward the palm
             for sd in 0..2 {
                 let b = |f: usize, j: usize| f32::from_bits(SHOWN_BENDS[sd][f][j].load(Relaxed));
-                log!(
+                cvr_host::vlog!(
                     "[physhands] {} bends: thumb {:+.2} {:+.2} {:+.2}, index {:+.2} {:+.2} {:+.2}, middle {:+.2} {:+.2} {:+.2}, ring {:+.2} {:+.2} {:+.2}, little {:+.2} {:+.2} {:+.2}\n",
                     if sd == 1 { "right" } else { "left" },
                     b(4, 0), b(4, 1), b(4, 2), b(0, 0), b(0, 1), b(0, 2), b(1, 0), b(1, 1), b(1, 2), b(2, 0), b(2, 1), b(2, 2), b(3, 0), b(3, 1), b(3, 2)

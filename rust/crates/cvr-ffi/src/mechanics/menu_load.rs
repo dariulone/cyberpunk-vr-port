@@ -12,7 +12,6 @@ use super::menu_locale as loc;
 use super::menu_rt::*;
 use crate::script_call::Value;
 use red4ext_abi::handle::Handle;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -88,18 +87,26 @@ struct Ctx {
     closed: bool,
     _validation: Handle,
 }
-thread_local! {
-    static LOAD: RefCell<Option<Ctx>> = const { RefCell::new(None) };
-    static EPOCH: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+/// The listing's state, one for the process: the save callbacks (OnSavesForLoadReady / OnSaveMetadataReady) come on the
+/// game's script thread and the menu ticks on the mechanics' thread -- a thread-local copy left the menu's side empty.
+struct SharedLoad(Ctx);
+// SAFETY: the handles inside are the engine's reference-counted objects, used under the lock only.
+unsafe impl Send for SharedLoad {}
+static LOAD: std::sync::Mutex<Option<SharedLoad>> = std::sync::Mutex::new(None);
+static EPOCH: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
+/// The listing's lock (no game call is made while it is held: a callback reached from one would wait for it).
+fn load() -> std::sync::MutexGuard<'static, Option<SharedLoad>> {
+    LOAD.lock().unwrap_or_else(|p| p.into_inner())
 }
 fn with<R>(f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
-    LOAD.with(|l| l.borrow_mut().as_mut().map(f))
+    load().as_mut().map(|s| f(&mut s.0))
 }
 fn open() {
-    let epoch = EPOCH.with(|e| {
-        e.set(e.get() + 1.0);
-        e.get()
-    });
+    let epoch = {
+        let mut e = EPOCH.lock().unwrap_or_else(|p| p.into_inner());
+        *e += 1.0;
+        *e
+    };
     let handler = super::requests_handler().unwrap_or_else(|_| Handle::null());
     let listener = ink::new("LoadGameMenuGameController");
     let marker = MARKER - epoch;
@@ -112,9 +119,7 @@ fn open() {
         "[VRMenu] load: the saves asked for, marker {}, {registered} callback(s) registered (from Rust)\n",
         rt::field(&listener, "sourceIndex").and_then(|v| v.num()).map_or("none".to_string(), |v| v.to_string())
     );
-    LOAD.with(|l| {
-        *l.borrow_mut() = Some(Ctx { handler: handler.clone(), listener, marker, records: HashMap::new(), names: Vec::new(), images: HashMap::new(), revision: 0, received: 0, total: 0, loading: true, timed_out: false, error: false, pending: None, ready_load: None, closed: false, _validation: Handle::null() })
-    });
+    load().replace(SharedLoad(Ctx { handler: handler.clone(), listener, marker, records: HashMap::new(), names: Vec::new(), images: HashMap::new(), revision: 0, received: 0, total: 0, loading: true, timed_out: false, error: false, pending: None, ready_load: None, closed: false, _validation: Handle::null() }));
     rt::call(&handler, "RequestSavesForLoad", &[]);
 }
 fn refresh() {
@@ -256,7 +261,7 @@ fn begin_load(i: &Info) -> bool {
     }
 }
 fn close() {
-    let c = LOAD.with(|l| l.borrow_mut().take());
+    let c = load().take().map(|s| s.0);
     if let Some(c) = c.filter(|c| !c.closed) {
         for cb in ["OnSavesForLoadReady", "OnSaveMetadataReady"] {
             rt::call(&c.handler, "UnregisterFromCallback", &[A::Name(cname(cb)), A::H(&c.listener), A::Name(cname(cb))]);
@@ -398,7 +403,7 @@ fn loc_of(s: &str) -> String {
     super::menu_rt::loc(s)
 }
 pub(super) fn draw(m: &mut Menu, p: &Handle, _p2: &Handle) {
-    if !m.gp.load.open || LOAD.with(|l| l.borrow().is_none()) {
+    if !m.gp.load.open || load().is_none() {
         m.gp.load = LoadState { open: true, started: m.time, ..Default::default() };
         open();
     }

@@ -254,6 +254,18 @@ struct List {
     targets_contiguous: i32,
     targets: [usize; 8],
     depth_target: usize,
+    // ENGINE SINGLE PASS (engine_single_pass.rs): the right eye's handle of each root table the engine's materializer
+    // made a second time with the right eye's camera; bit i of right_mask: right[i] holds it for what the engine bound
+    // at i since.
+    right: RightTables,
+    right_mask: u64,
+}
+#[derive(Clone, Copy)]
+struct RightTables([u64; TABLES]);
+impl Default for RightTables {
+    fn default() -> Self {
+        RightTables([0; TABLES])
+    }
 }
 
 /// Bytes compared as memcmp does.
@@ -296,7 +308,7 @@ fn of<'a>(list: L) -> &'a mut List {
 }
 fn hold(l: &List) -> bool {
     // SAFETY: exports of the C++ half.
-    l.unsent != 0
+    (l.unsent != 0 || esp::broadcast())
         && unsafe {
             CyberpunkVR_SinglePassLazy.load(Relaxed) != 0
                 && CyberpunkVR_SinglePass.load(Relaxed) != 0
@@ -306,6 +318,11 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 fn active() -> bool {
     ACTIVE.load(Relaxed)
 }
+/// The first material root exists (the lists' state is kept).
+pub(crate) fn is_active() -> bool {
+    active()
+}
+use crate::engine_single_pass as esp;
 
 // ---- applying state
 
@@ -512,7 +529,128 @@ fn near(a: f32, b: f32) -> bool {
 fn mismatch(why: usize) -> bool {
     // SAFETY: an export of the C++ half.
     unsafe { CyberpunkVR_SinglePassMismatch[why].fetch_add(1, Relaxed) };
+    esp::note_mismatch(why);
     false
+}
+
+// ---- ENGINE SINGLE PASS: the record runs once and every draw goes to both eyes (engine_single_pass.rs)
+
+/// The right eye's views: the engine's own, moved by the eyes' distance.
+fn right_views(l: &List, dx: i32) -> ([D3D12_VIEWPORT; VIEWS], [RECT; VIEWS]) {
+    let mut vp = l.eng.vp;
+    let mut sc = l.eng.sc;
+    for v in &mut vp[..l.eng.vp_count as usize] {
+        v.TopLeftX += dx as f32;
+    }
+    for s in &mut sc[..l.eng.sc_count as usize] {
+        s.left += dx;
+        s.right += dx;
+    }
+    (vp, sc)
+}
+/// The engine's tables with the right eye's in the parameters it has them for.
+fn right_tables(l: &List) -> [u64; ALL] {
+    let mut tables = l.eng.i.tables;
+    let camera = l.right_mask & l.eng.i.mask;
+    for (i, t) in tables.iter_mut().enumerate().take(TABLES) {
+        if (camera >> i) & 1 != 0 {
+            *t = l.right.0[i];
+        }
+    }
+    tables
+}
+/// The right eye's state on the list (the engine's root, its tables with the right eye's camera, the moved views).
+unsafe fn apply_right(list: L, e: &Hook, l: &mut List) {
+    let tables = right_tables(l);
+    let (vp, sc) = right_views(l, esp::right_dx());
+    let (root, mask, vn, sn) = (l.eng.i.root, l.eng.i.mask, l.eng.vp_count as usize, l.eng.sc_count as usize);
+    if root != 0 {
+        apply_root(list, e, l, root, &tables, mask, TABLES);
+    }
+    let input = l.eng.i;
+    apply_input(list, e, l, &input);
+    apply_views(list, e, l, &vp[..vn], &sc[..sn]);
+    l.dirty = true;
+}
+/// A draw of a broadcast record: one draw of the pipeline's view-instanced twin, or the draw for each eye.
+unsafe fn broadcast_draw(list: L, l: &mut List, kind: u32, args: &[u32; 5]) -> bool {
+    let Some(e) = originals(list) else { return false };
+    if e.groot_original.is_none() || e.grootdt_original.is_none() || e.viewports_original.is_none() || e.scissor_original.is_none() || l.eng.i.root == 0 {
+        esp::hazard(0);
+        return false;
+    }
+    esp::touch_list(list);
+    if l.unsent != 0 {
+        flush_list(list, l);
+    }
+    l.phase = 0;
+    if l.right_mask & l.eng.i.mask == 0 {
+        // No right eye's camera for this draw (its tables never held the captured one): the stage goes back to two
+        // records; this frame the right eye's draw has the left eye's tables.
+        esp::hazard(1);
+    }
+    if l.rec_pso != l.eng_pso {
+        l.rec = pipelines::cvr_single_pass_find(l.eng_pso as *mut c_void) as usize;
+        l.rec_pso = l.eng_pso;
+    }
+    let camera = l.right_mask & l.eng.i.mask;
+    let material = l.rec != 0
+        && pipelines::cvr_single_pass_root_of(l.rec as *const c_void) as usize == l.eng.i.root
+        && !pipelines::cvr_single_pass_twin_root(l.eng.i.root as *mut c_void).is_null()
+        && l.eng.i.mask & 1 != 0
+        && (l.eng.i.mask >> 18) & 1 != 0
+        && camera & !(1u64 | 1u64 << 18) == 0
+        && camera != 0
+        && l.eng.vp_count == 1
+        && l.eng.sc_count == 1
+        && pipelines::cvr_single_pass_available();
+    let twin = if material {
+        pipelines::cvr_single_pass_twin(l.rec as *mut c_void, l.eng_pso as *mut c_void, l.eng.i.pso as *mut c_void) as usize
+    } else {
+        0
+    };
+    l.dirty = true;
+    if twin != 0 {
+        let twin_root = pipelines::cvr_single_pass_twin_root(l.eng.i.root as *mut c_void) as usize;
+        let mut tables = right_tables(l);
+        tables[36] = l.eng.i.tables[0];
+        tables[37] = l.eng.i.tables[18];
+        let mask = l.eng.i.mask | (3u64 << 36);
+        apply_root(list, e, l, twin_root, &tables, mask, ALL);
+        let mut input = l.eng.i;
+        input.pso = twin;
+        apply_input(list, e, l, &input);
+        let (rvp, rsc) = right_views(l, esp::right_dx());
+        let vp = [l.eng.vp[0], rvp[0]];
+        let sc = [l.eng.sc[0], rsc[0]];
+        apply_views(list, e, l, &vp, &sc);
+        occ::draw(list, e, l, kind, args);
+        esp::count(esp::C_TWIN);
+        return true;
+    }
+    // the left eye as the engine bound it, then the right eye
+    let eng = l.eng;
+    apply_root(list, e, l, eng.i.root, &eng.i.tables, eng.i.mask, TABLES);
+    apply_input(list, e, l, &eng.i);
+    apply_views(list, e, l, &eng.vp[..eng.vp_count as usize], &eng.sc[..eng.sc_count as usize]);
+    send(list, e, kind, args);
+    apply_right(list, e, l);
+    send(list, e, kind, args);
+    esp::count(esp::C_TWICE);
+    true
+}
+/// A broadcast record returned: the list gets the engine's state back.
+///
+/// # Safety
+/// A list this thread records.
+pub(crate) unsafe fn broadcast_end(list: L) {
+    if !active() {
+        return;
+    }
+    let l = of(list);
+    if l.unsent != 0 || l.dirty {
+        flush_list(list, l);
+    }
 }
 unsafe fn matches(p: &Pending, l: &List, kind: u32, args: &[u32; 5]) -> bool {
     let a = &p.input;
@@ -534,9 +672,29 @@ unsafe fn matches(p: &Pending, l: &List, kind: u32, args: &[u32; 5]) -> bool {
     }
     // The index buffer of an indexed draw and the vertex buffers its input layout reads (other slots may hold anything
     // the batch bound before).
+    // While engine single pass learns a stage, a buffer the right record put elsewhere with the same bytes (the
+    // engine uploads per record what it draws from: instance data, say) is no difference between the eyes.
+    // Compared is what the draw reads: the indices [first, first + count), a per-instance slot's instances from each
+    // eye's own start instance, a non-indexed draw's vertices [start, start + count).
+    let learning = esp::learning();
+    let mut moved = false;
     if kind == 2 && !same(&a.ib, &b.i.ib) {
-        return mismatch(3);
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
+        let size = if a.ib.Format == DXGI_FORMAT_R16_UINT {
+            2u64
+        } else if a.ib.Format == DXGI_FORMAT_R32_UINT {
+            4
+        } else {
+            0
+        };
+        let range = (args[2] as u64 * size, args[0] as u64 * size);
+        if learning && size != 0 && a.ib.Format == b.i.ib.Format && same_range(&ib_view(&a.ib), &ib_view(&b.i.ib), range, range) {
+            moved = true;
+        } else {
+            return mismatch(3);
+        }
     }
+    let instances = pipelines::cvr_single_pass_instance_slots(l.rec as *const c_void);
     let slots = pipelines::cvr_single_pass_input_slots(l.rec as *const c_void);
     let none = D3D12_VERTEX_BUFFER_VIEW::default();
     for i in 0..VB {
@@ -554,7 +712,25 @@ unsafe fn matches(p: &Pending, l: &List, kind: u32, args: &[u32; 5]) -> bool {
             &none
         };
         if !same(x, y) {
-            return mismatch(3);
+            let stride = x.StrideInBytes as u64;
+            let instance_arg = if kind == 2 { 4 } else { 3 };
+            let (ra, rb) = if (instances >> i) & 1 != 0 {
+                // this eye's instances: from its own start instance, as many as the draw draws
+                let n = args[1] as u64 * stride;
+                ((p.args[instance_arg] as u64 * stride, n), (args[instance_arg] as u64 * stride, n))
+            } else if kind == 1 {
+                let r = (args[2] as u64 * stride, args[0] as u64 * stride);
+                (r, r)
+            } else {
+                // an indexed draw's vertices: the whole views
+                ((0, x.SizeInBytes as u64), (0, y.SizeInBytes as u64))
+            };
+            let views = ((x.BufferLocation, x.SizeInBytes as u64), (y.BufferLocation, y.SizeInBytes as u64));
+            if learning && x.StrideInBytes == y.StrideInBytes && stride != 0 && same_range(&views.0, &views.1, ra, rb) {
+                moved = true;
+            } else {
+                return mismatch(3);
+            }
         }
     }
     if a.stencil_known != b.i.stencil_known || a.stencil != b.i.stencil {
@@ -587,12 +763,120 @@ unsafe fn matches(p: &Pending, l: &List, kind: u32, args: &[u32; 5]) -> bool {
     {
         return mismatch(6);
     }
+    if moved {
+        // the same draw from moved buffers (reason 11): drawn as the engine sent it, the eyes do not differ
+        // SAFETY: an export of the C++ half.
+        unsafe { CyberpunkVR_SinglePassMismatch[11].fetch_add(1, Relaxed) };
+        return false;
+    }
     if a.mask & 1 != 0 && (a.mask >> 18) & 1 != 0 {
         true
     } else {
         mismatch(7)
     }
 }
+/// A draw as engine single pass' learning compares the eyes' records (any order): the engine's pipeline and the bound
+/// one, the arguments (not the start instance: the per-instance data is uploaded per record), the topology and root,
+/// the index buffer, the vertex buffers the pipeline reads except per-instance ones, stencil, blend factor and the
+/// viewport's size. Not the descriptor tables (made again per record) and not the viewport's place.
+unsafe fn signature(l: &mut List, kind: u32, args: &[u32; 5]) -> u64 {
+    if l.rec_pso != l.eng_pso {
+        l.rec = pipelines::cvr_single_pass_find(l.eng_pso as *mut c_void) as usize;
+        l.rec_pso = l.eng_pso;
+    }
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    let mut eat = |v: u64| {
+        for b in v.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01B3);
+        }
+    };
+    let e = &l.eng;
+    eat(l.eng_pso as u64);
+    eat(e.i.pso as u64);
+    eat(kind as u64);
+    let instance_arg = if kind == 2 { 4 } else { 3 };
+    for (i, &a) in args.iter().enumerate() {
+        if i != instance_arg {
+            eat(a as u64);
+        }
+    }
+    eat(e.i.topo as u64);
+    eat(e.i.root as u64);
+    if kind == 2 {
+        eat(e.i.ib.BufferLocation);
+        eat(e.i.ib.SizeInBytes as u64 | (e.i.ib.Format.0 as u64) << 32);
+    }
+    // SAFETY: the pipeline record's plain reads (null gives every slot / none per-instance).
+    let (slots, instances) = unsafe {
+        (pipelines::cvr_single_pass_input_slots(l.rec as *const c_void), pipelines::cvr_single_pass_instance_slots(l.rec as *const c_void))
+    };
+    for i in 0..(e.i.vb_used as usize).min(VB) {
+        if (slots >> i) & 1 == 0 {
+            continue;
+        }
+        let v = &e.i.vb[i];
+        if (instances >> i) & 1 == 0 {
+            eat(v.BufferLocation);
+            eat(v.SizeInBytes as u64);
+        }
+        eat(v.StrideInBytes as u64 | (i as u64) << 32);
+    }
+    eat(if e.i.stencil_known { e.i.stencil as u64 | 1 << 40 } else { 0 });
+    if e.i.blend_known {
+        for f in e.i.blend {
+            eat(f.to_bits() as u64);
+        }
+    }
+    if e.vp_count != 0 {
+        eat((e.vp[0].Width.to_bits() as u64) << 32 | e.vp[0].Height.to_bits() as u64);
+    }
+    h
+}
+fn ib_view(ib: &D3D12_INDEX_BUFFER_VIEW) -> (u64, u64) {
+    (ib.BufferLocation, ib.SizeInBytes as u64)
+}
+/// The ranges `ra` of view `a` and `rb` of view `b` (offset, bytes) hold the same bytes, both inside their views and in
+/// registered upload heaps (the upload registry's mapped copies; up to 1 MiB).
+fn same_range(a: &(u64, u64), b: &(u64, u64), ra: (u64, u64), rb: (u64, u64)) -> bool {
+    const CHUNK: usize = 64 * 1024;
+    // what it found, once per pair of views: 0 sizes differ, too big or outside a view, 1 unreadable, 2 other bytes
+    let said = |what: usize, at: u64| {
+        static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < 32 && !seen.contains(&(a.0, b.0)) {
+            seen.push((a.0, b.0));
+            let why = ["other size, too big or outside the view", "not in a registered upload heap", "other bytes"][what];
+            cvr_host::vlog_to!(log,
+                "[engine-single-pass] buffer differs between the eyes: {why} (left {:#X}+{} {} B of {} B, right {:#X}+{} {} B of {} B, at byte {at})\n",
+                a.0, ra.0, ra.1, a.1, b.0, rb.0, rb.1, b.1
+            );
+        }
+        false
+    };
+    if ra.1 != rb.1 || ra.1 > 16 * CHUNK as u64 || ra.0 + ra.1 > a.1 || rb.0 + rb.1 > b.1 || a.0 == 0 || b.0 == 0 {
+        return said(0, 0);
+    }
+    let (mut x, mut y) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
+    let mut done = 0u64;
+    while done < ra.1 {
+        let n = (CHUNK as u64).min(ra.1 - done) as usize;
+        // SAFETY: the registry copies n bytes into the local buffers, or refuses.
+        let read = unsafe {
+            crate::upload_registry::cvr_upload_read(a.0 + ra.0 + done, x.as_mut_ptr().cast(), n, false)
+                && crate::upload_registry::cvr_upload_read(b.0 + rb.0 + done, y.as_mut_ptr().cast(), n, false)
+        };
+        if !read {
+            return said(1, done);
+        }
+        if x[..n] != y[..n] {
+            let first = x[..n].iter().zip(&y[..n]).position(|(p, q)| p != q).unwrap_or(0) as u64;
+            return said(2, done + first);
+        }
+        done += n as u64;
+    }
+    true
+}
+
 fn eye_of(l: &List) -> i32 {
     if l.eng.vp_count != 1 || l.eng.sc_count != 1 {
         return -1;
@@ -1000,6 +1284,11 @@ mod occ {
 /// Before a chained command: what is kept goes first (the slot counted as the cause).
 unsafe fn flush_for(list: L, slot: usize) {
     if active() {
+        // What a record sent once cannot give the right eye: a dispatch (its compute tables keep the left camera), a
+        // clear (of the left eye's rectangle, perhaps).
+        if matches!(slot, 14 | 47..=50 | 76 | 79) && esp::broadcast() {
+            esp::hazard(slot);
+        }
         let l = of(list);
         if l.unsent != 0 {
             cause(slot);
@@ -1048,7 +1337,25 @@ flushing!(begin_query, 52, (a: P, b: i32, c: u32));
 flushing!(end_query, 53, (a: P, b: i32, c: u32));
 flushing!(resolve_query, 54, (a: P, b: i32, c: u32, d: u32, e: P, f: u64));
 flushing!(set_predication, 55, (a: P, b: u64, c: i32));
-flushing!(execute_indirect, 59, (a: P, b: u32, c: P, d: u64, e: P, f: u64));
+/// ExecuteIndirect: in a broadcast record (engine_single_pass.rs) the right eye's draws again, with its tables and
+/// views.
+unsafe extern "system" fn execute_indirect(this: L, a: P, b: u32, c: P, d: u64, e: P, f: u64) {
+    flush_for(this, 59);
+    let original: unsafe extern "system" fn(L, P, u32, P, u64, P, u64) = core::mem::transmute(next(this, 59));
+    original(this, a, b, c, d, e, f);
+    if active() && esp::broadcast() {
+        if let Some(h) = originals(this) {
+            let l = of(this);
+            if l.eng.i.root == 0 || l.right_mask & l.eng.i.mask == 0 {
+                esp::hazard(59);
+            }
+            esp::touch_list(this);
+            apply_right(this, h, l);
+            original(this, a, b, c, d, e, f);
+            esp::count(esp::C_TWICE);
+        }
+    }
+}
 flushing!(atomic_copy32, 60, (a: P, b: u64, c: P, d: u64, e: u32, f: P, g: P));
 flushing!(atomic_copy64, 61, (a: P, b: u64, c: P, d: u64, e: u32, f: P, g: P));
 flushing!(depth_bounds, 62, (a: f32, b: f32));
@@ -1172,6 +1479,7 @@ unsafe extern "system" fn root(this: L, root: P) {
         }
         if r != l.eng.i.root {
             l.eng.i.mask = 0;
+            l.right_mask = 0;
         }
         l.eng.i.root = r;
         l.act.i.root = r;
@@ -1181,8 +1489,20 @@ unsafe extern "system" fn root(this: L, root: P) {
 }
 unsafe extern "system" fn table(this: L, index: u32, handle: D3D12_GPU_DESCRIPTOR_HANDLE) {
     if active() && (index as usize) < TABLES {
-        let l = of(this);
         let i = index as usize;
+        // The engine's materializer making the right eye's tables (engine_single_pass.rs): kept for the right eye,
+        // not bound -- the list keeps what the engine believes it bound.
+        if let Some(params) = esp::binding_right() {
+            if (params >> i) & 1 != 0 {
+                let l = of(this);
+                l.right.0[i] = handle.ptr;
+                l.right_mask |= 1u64 << i;
+            }
+            return;
+        }
+        esp::note_bound(i);
+        let l = of(this);
+        l.right_mask &= !(1u64 << i);
         l.eng.i.tables[i] = handle.ptr;
         l.eng.i.mask |= 1u64 << i;
         if hold(l) && l.act.i.root == l.eng.i.root {
@@ -1353,10 +1673,10 @@ pub unsafe extern "C" fn cvr_single_pass_install(vtable: *mut usize, last_slot: 
     put(24, stencil_ref as *const () as usize);
     put(77, shading_rate as *const () as usize);
     put(78, shading_image as *const () as usize);
-    log(&format!(
+    cvr_host::vlog_to!(log,
         "[single-pass] command-list vtable {:016X} chained (slots 9..{last_slot})\n",
         vtable as usize
-    ));
+    );
 }
 /// Activate: the first material root exists: from now on the lists' state is kept.
 #[no_mangle]
@@ -1569,6 +1889,14 @@ pub unsafe extern "C" fn cvr_single_pass_draw(
     }
     let args = &*args;
     let l = of(list);
+    esp::note_draw();
+    if esp::learning_any() && (1..=2).contains(&kind) {
+        let s = signature(l, kind, args);
+        esp::learned_draw(list as usize, s);
+    }
+    if esp::broadcast() && (1..=2).contains(&kind) {
+        return broadcast_draw(list, l, kind, args);
+    }
     let mode = CyberpunkVR_SinglePass.load(Relaxed);
     let native = |l: &mut List, why: usize| -> bool {
         if l.unsent != 0 {
@@ -1647,9 +1975,13 @@ pub unsafe extern "C" fn cvr_single_pass_draw(
             if l.unsent != 0 || l.dirty {
                 flush_list(list, l);
             }
-            // Its partner goes as it is.
+            // Its partner goes as it is (compared with it while engine single pass learns the stage).
             l.pending.push(Pending {
                 engine: l.eng_pso,
+                input: l.eng.i,
+                vp: l.eng.vp[0],
+                sc: l.eng.sc[0],
+                args: *args,
                 sent: true,
                 kind,
                 ..Default::default()
@@ -1691,6 +2023,10 @@ pub unsafe extern "C" fn cvr_single_pass_draw(
     let index = l.cursor;
     l.cursor += 1;
     if l.pending[index].sent {
+        if esp::learning() {
+            let p = l.pending[index];
+            matches(&p, l, kind, args);
+        }
         bump(3);
         return native(l, 93);
     }

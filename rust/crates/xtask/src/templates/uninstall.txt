@@ -10,7 +10,7 @@ file this mod adds is inside the Cyberpunk 2077 game folder, and deleting them I
 The two lists below are generated from the package itself, so they name exactly what it added.
 
 If you only want to TURN IT OFF for a session you need none of this. Rename
-bin\x64\powrprof.dll (the port's loader) and the game starts flat: everything the port does is
+bin\x64\XINPUT9_1_0.dll (the port's loader) and the game starts flat: everything the port does is
 in cyberpunkvrport\cyberpunkvrport.dll, and nothing else starts it.
 
 1. DELETE THESE FOLDERS -- every one of them is ours, nothing else lives in them
@@ -21,8 +21,10 @@ $dirLines
 
 $looseLines
 
-    bin\x64\powrprof.dll, the port's loader, is left in place: without the cyberpunkvrport folder
-    it starts nothing and the game runs flat.
+    bin\x64\XINPUT9_1_0.dll, the port's loader, is left in place: without the cyberpunkvrport
+    folder it starts nothing (it only hands the game's controller calls to Windows' own
+    xinput9_1_0.dll) and the game runs flat. An earlier release's loader,
+    bin\x64\powrprof.dll, is left in place too: do not delete it.
 
 3. AND THESE -- the plugin writes them at runtime, so they are not in the package
 

@@ -146,7 +146,7 @@ pub(in crate::mechanics) fn settled() -> bool {
     };
     static REPORTED: super::PerPlayer = super::PerPlayer::new();
     if settled && REPORTED.first() {
-        log!("[mechanics] vrcam: the eyes settled on the player, for Optics, from Rust (want={:?} enabled={})\n", s.applied_want, s.enabled_count);
+        cvr_host::vlog!("[mechanics] vrcam: the eyes settled on the player, for Optics, from Rust (want={:?} enabled={})\n", s.applied_want, s.enabled_count);
     }
     settled
 }

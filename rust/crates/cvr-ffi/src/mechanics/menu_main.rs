@@ -153,7 +153,7 @@ fn mark_icons(m: &Menu) {
 /// openSection: a section opened (or, the same again, closed) -- the column moves aside, the panels rebuild.
 /// The mirror's appearance editor and the Glamdoc stand alone: none of the column's sections can be reached from them.
 fn standalone(m: &Menu) -> bool {
-    matches!(m.section.as_deref(), Some("appearance" | "glamdoc"))
+    matches!(m.section.as_deref(), Some("appearance" | "glamdoc" | "frame" | "wardrobe"))
 }
 pub(super) fn open_section(m: &mut Menu, key: Option<&str>, keep_open: bool) {
     if standalone(m) || !m.open || !m.menu.as_ref().is_some_and(|s| s.built) {
@@ -245,6 +245,37 @@ fn icon_button(m: &mut Menu, key: &str, g: IconGlyph, y: f64, click: Act, size: 
     b.repaint(false);
     b
 }
+/// The phone icon's badge (phone_badge.rs): at the icon's top right, over its ring; shown as the phone's is.
+fn build_phone_badge(m: &mut Menu) {
+    m.phone_badge = None;
+    let Some(canvas) = m.icons.iter().find(|b| b.key().as_deref() == Some("contacts")).and_then(|b| b.icon.borrow().as_ref().map(|ib| ib.canvas.clone())) else {
+        return;
+    };
+    let d = 46.0;
+    let host = ink::canvas(&canvas, ICON - d + 8.0, -6.0, d, d);
+    let disc = k::round_fill(&host, 0.0, 0.0, d, d, k::RED, 1.0, Some(d / 2.0));
+    let text = k::text(&host, 0.0, 0.0, d, d, "", 26.0, k::BLACK, "center", false);
+    ink::visible(&host, false);
+    m.phone_badge = Some(PhoneBadgeUi { host, disc, text, shown: u64::MAX });
+    refresh_phone_badge(m);
+}
+/// The badge drawn again when the phone's changed.
+fn refresh_phone_badge(m: &mut Menu) {
+    let Some(ui) = m.phone_badge.as_mut() else { return };
+    let (badge, revision) = super::phone_badge::current();
+    if ui.shown == revision {
+        return;
+    }
+    ui.shown = revision;
+    match badge {
+        Some(b) => {
+            ink::tint(&ui.disc, if b.quest { k::YELLOW } else { k::RED });
+            ink::set_text(&ui.text, &b.text);
+            ink::visible(&ui.host, true);
+        }
+        None => ink::visible(&ui.host, false),
+    }
+}
 fn build_column(m: &mut Menu) {
     clear_buttons(m, "col");
     drop_anims(m, "col");
@@ -284,6 +315,7 @@ fn build_column(m: &mut Menu) {
         slide_in(m, "col", &c, x0, y0, i as f64 * 0.05, 0.0, 70.0, Some(b.clone()));
     }
     m.icons = icons;
+    build_phone_badge(m);
     let top = col_y("close") - RES_H / 2.0;
     let status = ink::canvas(&m.layer_col, COLX + 90.0, top, 650.0, RES_H);
     m.resource_bg = k::round_fill(&status, -16.0, 0.0, 650.0, RES_H, k::NAVY, 0.14, Some(8.0));
@@ -846,6 +878,17 @@ pub(super) fn build_panels(m: &mut Menu, anim1: bool, anim2: bool) {
                 let host = ink::canvas(&l, ax, P1Y, P1W, CH - P1Y);
                 super::menu_appearance::draw(m, &host, ax);
             }
+            Some("frame") => {
+                // beside the smart frame the menu opened centred on, as the mirror's
+                let ax = if super::belt::left_handed() { CW - P2X - P1W } else { P2X };
+                let host = ink::canvas(&l, ax, P1Y, P1W, CH - P1Y);
+                super::menu_frame::draw(m, &host, ax);
+            }
+            Some("wardrobe") => {
+                // the closet's sets and their clothes, before the player
+                let host = ink::canvas(&l, super::menu_wardrobe::WD_X, P1Y, super::menu_wardrobe::WD_W, CH - P1Y);
+                super::menu_wardrobe::draw(m, &host);
+            }
             Some("load" | "stash" | "trade" | "cyberware" | "crafting" | "inventory" | "character" | "journal" | "codex" | "shards" | "tarot" | "timeskip") => super::menu_gameplay::build(m, &p1, &p2),
             Some("contacts") => super::menu_messages::build(m, &p1, &p2),
             Some("vehicles") => {
@@ -904,6 +947,7 @@ fn build_all(m: &mut Menu) {
     if standalone(m) {
         clear_buttons(m, "col");
         m.icons = Vec::new();
+        m.phone_badge = None;
         (m.money_widget, m.weight_widget, m.resource_rect) = (Handle::null(), Handle::null(), None);
     } else {
         build_column(m);
@@ -1001,6 +1045,13 @@ pub(super) fn open(m: &mut Menu, cam: Option<Cam>, initial: Option<&str>) -> boo
     if super::menu_appearance::current() && initial != Some("appearance") {
         return false;
     }
+    if initial != Some("frame") {
+        // the menu opened otherwise: a smart frame's switcher left open ends, its photo put back
+        super::menu_frame::finish();
+    }
+    if initial != Some("wardrobe") {
+        super::menu_wardrobe::finish();
+    }
     if super::menu_glamdoc::open_session() && initial != Some("glamdoc") {
         return false;
     }
@@ -1031,6 +1082,13 @@ pub(super) fn open(m: &mut Menu, cam: Option<Cam>, initial: Option<&str>) -> boo
     m.volume = d::effects_volume();
     m.t = texts();
     let Some((c, r, u)) = frame(m) else { return false };
+    let pl = super::belt::player();
+    let me = super::belt::m::<[f32; 4]>(&pl, "GetWorldPosition", &[]).ok();
+    cvr_host::vlog!(
+        "[VRMenu] open at ({:.2}, {:.2}, {:.2}): the view at ({:.2}, {:.2}, {:.2}) facing ({:.2}, {:.2}), the player at {me:?}, a surface {} (from Rust)\n",
+        c[0], c[1], c[2], cam.p[0], cam.p[1], cam.p[2], cam.f[0], cam.f[1],
+        if m.menu.as_ref().is_some_and(|s| s.id.is_some()) { "kept" } else { "spawned" }
+    );
     if m.menu.as_ref().is_none_or(|s| s.id.is_none()) {
         let (p, q) = pose(c, r, u);
         m.menu = Some(spawn(m, ENT, p, q));
@@ -1057,6 +1115,12 @@ pub(super) fn close(m: &mut Menu) {
         }
         Some("glamdoc") => {
             super::menu_glamdoc::finish(false);
+        }
+        Some("frame") => {
+            super::menu_frame::finish();
+        }
+        Some("wardrobe") => {
+            super::menu_wardrobe::finish();
         }
         _ => {}
     }
@@ -1343,6 +1407,9 @@ fn busy_with(p: &HandP, by: &str) -> bool {
     p.drag_by == Some(by) || p.pend.as_ref().is_some_and(|g| g.by == by) || p.scroll.as_ref().is_some_and(|s| s.1 == by)
 }
 fn pointers(m: &mut Menu, cam: &Cam, c: V3, r: V3, u: V3) {
+    // the body's pose not written (VRIK suspended for a scene): the pointers from the controllers about the game's camera
+    let scene = if sp::view_world().is_none() { super::menu_bits::active_camera() } else { None };
+    cvr_rig::vrik::vr_menu::set_scene_camera(scene.map(|(p, q)| ([p[0] as f32, p[1] as f32, p[2] as f32], q.map(|v| v as f32))));
     let vs = [[c[0] as f32, c[1] as f32, c[2] as f32, 1.0], [r[0] as f32, r[1] as f32, r[2] as f32, 0.0], [u[0] as f32, u[1] as f32, u[2] as f32, 0.0], [W as f32, H as f32, 0.0, 0.0]];
     let out = sp::native_v4s("VRMenuPointer", &[Value::Ptr(vs[0].as_ptr().cast()), Value::Ptr(vs[1].as_ptr().cast()), Value::Ptr(vs[2].as_ptr().cast()), Value::Ptr(vs[3].as_ptr().cast())]);
     if out.len() < 8 {
@@ -1520,6 +1587,10 @@ fn tick(m: &mut Menu, dt: f64) {
         }
     }
     trace("tick");
+    if m.open {
+        refresh_phone_badge(m);
+    }
+    stage("transition");
     if super::menu_gameplay::transition(m, dt) {
         return;
     }
@@ -1550,6 +1621,7 @@ fn tick(m: &mut Menu, dt: f64) {
             m.open_when_unarmed = None;
         }
     }
+    stage("not open");
     if !m.open {
         return;
     }
@@ -1565,15 +1637,20 @@ fn tick(m: &mut Menu, dt: f64) {
     if m.slow > 0.25 {
         m.slow = 0.0;
         let vehicle = m.anchor.is_some_and(|a| a.vehicle);
-        if (!standalone(m) && (armed() || scene_tier() >= 3)) || vehicle != !d::mounted().is_null() {
+        // a visit's menu stays in a scene: the drinks ordered at a bar's stool come from its workspot scene
+        let held = standalone(m) || super::menu_vendor::visit_open();
+        if (!held && (armed() || scene_tier() >= 3)) || vehicle != !d::mounted().is_null() {
+            cvr_host::log!("[VRMenu] closed: armed {}, scene tier {}, vehicle anchor {vehicle} (from Rust)\n", armed(), scene_tier());
             close(m);
             return;
         }
     }
+    stage("frame or camera");
     let (Some((c, r, u)), Some(cam)) = (frame(m), camera()) else {
         close(m);
         return;
     };
+    stage("walk away");
     if !m.anchor.is_some_and(|a| a.vehicle) {
         let col = add(add(c, mul(r, (COLX + m.column_offset - CW / 2.0) / PX)), mul(u, (CH / 2.0 - COLY) / PX));
         let dv = sub(col, cam.p);
@@ -1587,6 +1664,7 @@ fn tick(m: &mut Menu, dt: f64) {
     let resolved = resolve(m, &mut s);
     m.menu = Some(s);
     trace(if resolved { "resolved" } else { "not resolved" });
+    stage("not resolved");
     if !resolved {
         return;
     }
@@ -1597,7 +1675,7 @@ fn tick(m: &mut Menu, dt: f64) {
         trace("build_all");
         build_all(m);
         trace("build_all done");
-        cvr_host::log!("[VRMenu] screen ready {:.2} s after the spawn (from Rust)\n", m.menu.as_ref().and_then(|s| s.ready_in).unwrap_or(-1.0));
+        cvr_host::vlog!("[VRMenu] screen ready {:.2} s after the spawn (from Rust)\n", m.menu.as_ref().and_then(|s| s.ready_in).unwrap_or(-1.0));
     }
     trace("resources");
     update_resources(m, dt);
@@ -1607,13 +1685,22 @@ fn tick(m: &mut Menu, dt: f64) {
     if ready(&mut s) && (vehicle || !s.placed) {
         let (p, q) = pose(c, r, u);
         place(&s, p, q);
+        if !s.placed {
+            let at = super::belt::m::<[f32; 4]>(&s.entity, "GetWorldPosition", &[]).ok();
+            cvr_host::vlog!(
+                "[VRMenu] placed at ({:.2}, {:.2}, {:.2}) (entity at {at:?}), the view at ({:.2}, {:.2}, {:.2}) facing ({:.2}, {:.2}), scene tier {} (from Rust)\n",
+                p[0], p[1], p[2], cam.p[0], cam.p[1], cam.p[2], cam.f[0], cam.f[1], scene_tier()
+            );
+        }
         s.placed = true;
     }
     let placed = s.placed;
     m.menu = Some(s);
+    stage("not ready (the surface's GPU write or its display)");
     if !placed {
         return;
     }
+    stage("placed");
     if !m.surface_warmup.is_null() {
         if let Some(root) = m.menu.as_ref().map(|s| s.root.clone()) {
             ink::call(&root, "RemoveChild", &[Value::Handle(&m.surface_warmup)]);
@@ -1722,6 +1809,38 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
     if m.open && m.section.as_deref() == Some("appearance") && !super::menu_appearance::current() {
         close(m);
     }
+    // a smart frame's photo switcher (menu_frame.rs): standalone beside the frame, as the mirror's
+    if super::menu_frame::poll() {
+        if m.open && m.section.as_deref() != Some("frame") {
+            close(m);
+        }
+        if !m.open {
+            open_centred(m, Some("frame"));
+        }
+    }
+    if m.open && m.section.as_deref() == Some("frame") {
+        if super::menu_frame::current() {
+            super::menu_frame::tick(m);
+        } else {
+            close(m);
+        }
+    }
+    // the apartment closet's wardrobe (menu_wardrobe.rs): standalone before the player
+    if super::menu_wardrobe::poll(m) {
+        if m.open && m.section.as_deref() != Some("wardrobe") {
+            close(m);
+        }
+        if !m.open && !open_centred(m, Some("wardrobe")) {
+            super::menu_wardrobe::finish();
+        }
+    }
+    if m.open && m.section.as_deref() == Some("wardrobe") {
+        if super::menu_wardrobe::current() {
+            super::menu_wardrobe::tick(m);
+        } else {
+            close(m);
+        }
+    }
     fbt(m);
     let placed = m.open && m.menu.as_ref().is_some_and(|s| s.placed);
     m.hud.update(placed, dt);
@@ -1737,6 +1856,10 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
         }
     }
     if super::belt::player().is_null() {
+        if m.open {
+            cvr_host::log!("[VRMenu] no player: the menu dropped (from Rust)
+");
+        }
         m.hud.restore();
         super::menu_vendor::cancel_all(m);
         super::menu_gameplay::cancel_transition(m);
@@ -1750,14 +1873,77 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
         return;
     }
     tick(m, dt);
+    report_unplaced(m);
     tour(m);
     if let Some(section) = DEV_OPEN.with(|c| c.borrow_mut().take()) {
+        if section == "off" {
+            if m.open {
+                close(m);
+            }
+            cvr_host::log!("[dev] menu: closed, open {}\n", m.open);
+            return;
+        }
+        // click:<prefix>: the first shown button whose key starts with it, pressed through its own click (the tour's)
+        if let Some(prefix) = section.strip_prefix("click:") {
+            let keys: Vec<String> = m.buttons.iter().filter(|b| b.visible.get()).filter_map(|b| b.key()).take(60).collect();
+            // click:#N: the N-th shown button (the panels' keyless ones: an attribute, a perk)
+            let hit = match prefix.strip_prefix('#').and_then(|n| n.parse::<usize>().ok()) {
+                Some(n) => m.buttons.iter().filter(|b| b.visible.get()).nth(n).cloned(),
+                None => m.buttons.iter().find(|b| b.visible.get() && b.key().is_some_and(|k| k.starts_with(prefix))).cloned(),
+            };
+            let shown: Vec<String> = m
+                .buttons
+                .iter()
+                .filter(|b| b.visible.get())
+                .enumerate()
+                .map(|(i, b)| format!("#{i} {}/{} at ({:.0}, {:.0}) {:.0}x{:.0}{}", b.group, b.key().unwrap_or_default(), b.x.get(), b.y.get(), b.w, b.h, if b.click.is_some() { "" } else { " (no click)" }))
+                .collect();
+            cvr_host::log!("[dev] menu: {} buttons shown: {}\n", shown.len(), shown.join("; "));
+            cvr_host::log!("[dev] menu click {prefix:?}: {:?} (keys {keys:?})\n", hit.as_ref().and_then(|b| b.key()));
+            if let Some(f) = hit.and_then(|b| b.click.clone()) {
+                f(m, 0);
+            }
+            return;
+        }
         let ok = m.open || open(m, camera(), None);
         if ok && !section.is_empty() {
+            if !m.menu.as_ref().is_some_and(|s| s.built) {
+                // the section opens once the menu is built (open_section ignores it before)
+                DEV_OPEN.with(|c| *c.borrow_mut() = Some(section));
+                return;
+            }
             open_section(m, Some(&section), true);
         }
         cvr_host::log!("[dev] menu: open {ok}, section {:?}\n", m.section);
     }
+}
+thread_local! {
+    /// The last stage the menu's tick reached this frame (report_unplaced).
+    static STAGE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    /// The surface whose missing placement was reported (its anchor generation).
+    static UNPLACED_SAID: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+fn stage(s: &'static str) {
+    STAGE.with(|c| c.set(s));
+}
+/// An open menu not in the world 3 s after its surface's spawn: where its tick stopped, once per opening.
+fn report_unplaced(m: &Menu) {
+    if !m.open {
+        return;
+    }
+    let Some(s) = m.menu.as_ref().filter(|s| !s.placed && m.time - s.at > 3.0) else { return };
+    if UNPLACED_SAID.with(|c| c.replace(m.anchor_gen)) == m.anchor_gen {
+        return;
+    }
+    cvr_host::log!(
+        "[VRMenu] not placed {:.1} s after the spawn: stopped at {:?} (resolved {}, built {}, ready {}) (from Rust)
+",
+        m.time - s.at,
+        STAGE.with(|c| c.get()),
+        !s.root.is_null(),
+        s.built,
+        s.ready
+    );
 }
 thread_local! {
     /// The "menu [section]" development command (dev_cmd.rs): the menu opened before the eyes on the next update, on
@@ -1785,6 +1971,8 @@ fn publish_ray(hand: usize, origin: [f32; 4], hit: [f32; 4], ray: [f32; 4], cam:
 }
 pub(super) fn release(m: &mut Menu) {
     super::menu_appearance::release();
+    super::menu_frame::release();
+    super::menu_wardrobe::finish();
     super::menu_glamdoc::finish(false);
     sp::native::<()>("VRMenuVendorPoll", &[Value::Bool(false)]);
     m.hud.restore();

@@ -638,14 +638,18 @@ fn in_hand_data(call: &mut Call) {
     }
     let data = call.arg_variant_handle(0);
     if data.is_null() {
+        hud_data_log("no SlotDataHolder in the Variant".into());
         return;
     }
     let weapon_id = |side: &str| rt::field(&data, side).and_then(|w| w.f("weaponID")).map_or(NONE, |v| item_at(v.ptr));
-    if valid(&weapon_id("rightWeapon")) || !valid(&weapon_id("leftWeapon")) {
+    let (right, left) = (weapon_id("rightWeapon"), weapon_id("leftWeapon"));
+    hud_data_log(format!("right {:016X} left {:016X}", right[0], left[0]));
+    if valid(&right) || !valid(&left) {
         return;
     }
     let held = super::lobby_ink::new("SlotDataHolder");
     if held.is_null() {
+        hud_data_log("no SlotDataHolder made".into());
         return;
     }
     // SAFETY: the two objects' struct properties, each assigned by its own type.
@@ -656,12 +660,33 @@ fn in_hand_data(call: &mut Call) {
             }
         }
     }
-    let Some(ty) = red4ext_abi::rtti::RttiSystem::get().and_then(|r| r.get_type(CName::hashed("handle:SlotDataHolder"))) else { return };
+    // the handle's type as the Variant holds it (its RTTI name is the native class's, handle:gameSlotDataHolder: asked
+    // as handle:SlotDataHolder the lookup found nothing and the HUD never got the left weapon)
+    let Some((p, _)) = call.arg(0) else { return };
+    // SAFETY: a Variant: its type word first (the inline flag in the low bit).
+    let Some(ty) = (unsafe { (((*(p as *const usize)) & !1) as *const red4ext_abi::rtti::IType).as_ref() }) else {
+        hud_data_log("the Variant has no type".into());
+        return;
+    };
     let Some(mut h) = Owned::of_type(ty) else { return };
     // SAFETY: a handle value of its own type, assigned from ours.
     unsafe { ty.assign(h.as_mut_ptr().cast(), (&held as *const Handle).cast()) };
-    if let Some(var) = super::menu_rt::variant_of(&h) {
-        call.set_arg_from(0, var.as_ptr().cast());
+    let Some(var) = super::menu_rt::variant_of(&h) else {
+        hud_data_log("no Variant made".into());
+        return;
+    };
+    call.set_arg_from(0, var.as_ptr().cast());
+    let now = call.arg_variant_handle(0);
+    let moved = rt::field(&now, "rightWeapon").and_then(|w| w.f("weaponID")).map_or(NONE, |v| item_at(v.ptr));
+    hud_data_log(format!("the left weapon handed over as rightWeapon: {} ({:016X})", same(&moved, &left), moved[0]));
+}
+/// The HUD weapon data's handling, logged when it changes (a blackboard signal repeats it every few frames).
+fn hud_data_log(line: String) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if *last != line {
+        cvr_host::log!("[LeftHanded] HUD weapon data: {line} (from Rust)\n");
+        *last = line;
     }
 }
 

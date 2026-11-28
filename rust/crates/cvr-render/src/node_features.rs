@@ -364,6 +364,8 @@ fn weapon_passes(node: usize) -> Option<(usize, u32)> {
 /// weapon plane runs on a copy of its first 64 bytes whose list (+48, count +60) leaves those passes out.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_nd_pass_driver(node: usize, work: usize, args: usize) {
+    // engine single pass: the eye switches and records of this call are its (engine_single_pass.rs)
+    let _single_pass = crate::engine_single_pass::driver_enter();
     let r = rt();
     let original: unsafe extern "C" fn(usize, usize, usize) =
         core::mem::transmute(cvr_nd_originals[1].load(Acquire));

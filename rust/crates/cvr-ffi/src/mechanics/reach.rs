@@ -348,7 +348,7 @@ fn marker_update(s: &mut Marker, dt: f64) {
         if resolve(s, hand) {
             if !s.reported {
                 s.reported = true;
-                log!("[mechanics] reach: marker spawned and resolved from Rust (hand {})\n", hand + 1);
+                cvr_host::vlog!("[mechanics] reach: marker spawned and resolved from Rust (hand {})\n", hand + 1);
             }
             let lock = if t.is_some_and(|t| matches!(t.kind, Kind::Lock | Kind::Pull)) { 1.0 } else { 0.0 };
             let goal = match t {
@@ -625,7 +625,8 @@ fn holds(pl: &Handle, hand: usize) -> bool {
     let free = (|| -> R<bool> {
         let id = item_id(&item)?;
         let f = native_class_function("WeaponObject", "IsOfType")
-            .or_else(|| crate::script_call::static_function("WeaponObject", "IsOfType"))
+            // the overload the ItemID fits in place, not the first by name (it also takes a record handle)
+            .or_else(|| crate::script_call::static_function_for("WeaponObject", "IsOfType", &[Value::Ptr(id.as_ptr().cast()), Value::U64(0)]))
             .ok_or("no WeaponObject.IsOfType")?;
         let is = |t: &str| -> R<bool> {
             let v = crate::script_call::enum_value("gamedataItemType", t).ok_or("no gamedataItemType")?;
@@ -823,7 +824,7 @@ fn refresh(w: &mut World, pl: &Handle) {
     match &result {
         Ok((ok, parts)) => {
             if REFRESH_REPORTED.first() {
-                log!("[mechanics] reach: GetTargetParts from Rust (ok={ok}, {parts} parts, {} usable things)\n", list.len());
+                cvr_host::vlog!("[mechanics] reach: GetTargetParts from Rust (ok={ok}, {parts} parts, {} usable things)\n", list.len());
             }
         }
         Err(e) => {
@@ -1320,7 +1321,7 @@ fn world_update(w: &mut World, dt: f64, marks: &mut [Option<Mark>; 2]) {
         w.list_at = w.time;
         if !w.reported && !w.things.is_empty() {
             w.reported = true;
-            log!("[mechanics] reach: things round the player from Rust ({} of them)\n", w.things.len());
+            cvr_host::vlog!("[mechanics] reach: things round the player from Rust ({} of them)\n", w.things.len());
         }
     }
     for i in 0..w.things.len() {

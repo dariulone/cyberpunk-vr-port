@@ -202,17 +202,31 @@ pub(super) fn id16(h: &Handle, name: &str, args: &[A]) -> Id16 {
 /// ToVariant(value) for a small value: a Variant holding it inline (its type with the inline flag, then the value).
 pub(super) fn variant_of(v: &Owned) -> Option<Owned> {
     let ty = v.ty();
-    if ty.size() > 16 || ty.alignment() > 8 {
-        return None;
-    }
     let vty = red4ext_abi::rtti::RttiSystem::get()?.get_type(red4ext_abi::cname::CName::hashed("Variant"))?;
+    if ty.size() <= 16 && ty.alignment() <= 8 {
+        let mut var = Owned::of_type(vty)?;
+        let p = var.as_mut_ptr();
+        // SAFETY: a constructed (empty) Variant: its type word, then the inline storage the value is built in.
+        unsafe {
+            *(p as *mut usize) = (ty as *const red4ext_abi::rtti::IType as usize) | 1;
+            ty.construct(p.add(8).cast());
+            ty.assign(p.add(8).cast(), v.as_ptr().cast());
+        }
+        return Some(var);
+    }
+    // too large to be held inline (VendorData: a String, an EntityID, a Bool): as RED4ext's Variant::Init, the value
+    // in the type's own allocator, its pointer after the type word (no inline bit) -- the Variant's destruction gives
+    // it back there
+    // SAFETY: the type's allocator, asked for one value of it.
+    let mem = unsafe { red4ext_abi::memory::allocator_alloc_aligned(ty.allocator(), u64::from(ty.size()), ty.alignment()) }?;
     let mut var = Owned::of_type(vty)?;
     let p = var.as_mut_ptr();
-    // SAFETY: a constructed (empty) Variant: its type word, then the inline storage the value is built in.
+    // SAFETY: a constructed (empty) Variant; `mem` holds `size()` bytes aligned for the type.
     unsafe {
-        *(p as *mut usize) = (ty as *const red4ext_abi::rtti::IType as usize) | 1;
-        ty.construct(p.add(8).cast());
-        ty.assign(p.add(8).cast(), v.as_ptr().cast());
+        ty.construct(mem);
+        ty.assign(mem, v.as_ptr().cast());
+        *(p as *mut usize) = ty as *const red4ext_abi::rtti::IType as usize;
+        *(p.add(8) as *mut *mut c_void) = mem;
     }
     Some(var)
 }

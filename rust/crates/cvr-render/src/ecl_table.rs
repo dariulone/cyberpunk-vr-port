@@ -107,13 +107,15 @@ extern "C" fn image_lock(lock: bool) {
     }
 }
 unsafe extern "C" fn frame_metrics() -> bool {
-    cvr_gpu::framegen_core::cvr_framegen_metrics_enabled()
+    // framegen's statistics or the frame profiler (frame_profiler.rs) want the GPU frame time
+    cvr_gpu::framegen_core::cvr_framegen_metrics_enabled() || crate::frame_profiler::on()
 }
 unsafe extern "C" fn frame_sink(ms: f64) {
+    crate::frame_profiler::gpu_frame(ms);
     cvr_gpu::framegen_core::cvr_framegen_on_gpu_frame(ms);
 }
 extern "C" fn before(queue: Queue, _count: u32, _lists: Lists) {
-    if queue == game_queue() {
+    if queue == crate::swapchain::game_present_queue() && !internal() {
         // framegen::BeforeGameCommands: the GPU frame timer (frame_timer.rs) with framegen's metrics switch and frame sink.
         // SAFETY: the game queue.
         unsafe {

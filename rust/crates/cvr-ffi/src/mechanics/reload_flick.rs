@@ -4,7 +4,7 @@
 //! its two ends (9528baf08's arc); a B edge hands a seated pistol magazine straight to an available grip (H3VR2's
 //! MagazineRelease.OnMagazineRemove -> GrabMagazine -> ForceGrab, 4a50f93cb).
 use super::belt::{native, V3};
-use crate::script_call::{static_function, Value};
+use crate::script_call::Value;
 use red4ext_abi::handle::Handle;
 
 /// The flick's sample stamps wrap at 2^24 ms.
@@ -45,9 +45,11 @@ fn paused() -> bool {
 pub(super) fn is_handgun(weapon: &Handle) -> bool {
     let Ok(id) = super::belt::m::<[u64; 2]>(weapon, "GetItemID", &[]) else { return false };
     let Some(t) = crate::script_call::enum_value("gamedataItemType", "Wea_Handgun") else { return false };
-    static_function("WeaponObject", "IsOfType")
+    // the overload the ItemID fits in place, not the first by name (IsOfType also takes a record handle)
+    let values = [Value::Ptr(id.as_ptr().cast()), Value::U64(t as u64)];
+    crate::script_call::static_function_for("WeaponObject", "IsOfType", &values)
         // SAFETY: a static function (no context).
-        .and_then(|f| unsafe { crate::script_call::invoke::<bool>(core::ptr::null_mut(), f, &[Value::Ptr(id.as_ptr().cast()), Value::U64(t as u64)]) })
+        .and_then(|f| unsafe { crate::script_call::invoke::<bool>(core::ptr::null_mut(), f, &values) })
         .unwrap_or(false)
 }
 /// readFrame: the physical weapon hand's throw frame -- the tracking origin, the sample clock, the hand, the

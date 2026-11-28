@@ -126,16 +126,19 @@ pub(super) struct Cam {
     pub r: V3,
 }
 /// Space.view: the eyes and the level heading they face (forward, right).
+/// The game's active camera in the world (position, rotation): where V's head is when the body's pose is not written
+/// (a scene's workspot); it turns with the headset.
+pub(super) fn active_camera() -> Option<(V3, [f64; 4])> {
+    let cs = super::game_system("GetCameraSystem");
+    let mut t = [[0f32; 4]; 2];
+    if cs.is_null() {
+        return None;
+    }
+    ink::call(&cs, "GetActiveCameraWorldTransform", &[crate::script_call::Value::Out(t.as_mut_ptr().cast())]);
+    Some(([f64::from(t[0][0]), f64::from(t[0][1]), f64::from(t[0][2])], t[1].map(f64::from)))
+}
 pub(super) fn camera() -> Option<Cam> {
-    let (p, q) = sp::view_world().or_else(|| {
-        let cs = super::game_system("GetCameraSystem");
-        let mut t = [[0f32; 4]; 2];
-        if cs.is_null() {
-            return None;
-        }
-        ink::call(&cs, "GetActiveCameraWorldTransform", &[crate::script_call::Value::Out(t.as_mut_ptr().cast())]);
-        Some(([f64::from(t[0][0]), f64::from(t[0][1]), f64::from(t[0][2])], t[1].map(f64::from)))
-    })?;
+    let (p, q) = sp::view_world().or_else(active_camera)?;
     let f = super::belt::qrot(q, [0.0, 1.0, 0.0]);
     let l = (f[0] * f[0] + f[1] * f[1]).sqrt();
     let fh = if l < 1e-6 { [0.0; 3] } else { [f[0] / l, f[1] / l, 0.0] };

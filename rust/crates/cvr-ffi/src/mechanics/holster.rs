@@ -1238,10 +1238,10 @@ fn scan(s: &mut State, pl: &Handle, pd: &Handle, enabled: bool) {
         if items.is_empty() && DIAG_EMPTY.first() {
             let area = crate::script_call::enum_value("gamedataEquipmentArea", "Weapon");
             let first = equip_slot_item(pd, area.unwrap_or(0) as u64, 0);
-            log!("[mechanics] holsters: scan from Rust -- no weapon in the equip slots (area {area:?}, slot 0 reads {first:?})\n");
+            cvr_host::vlog!("[mechanics] holsters: scan from Rust -- no weapon in the equip slots (area {area:?}, slot 0 reads {first:?})\n");
         }
         if !items.is_empty() && SCAN_REPORT.first() {
-            log!("[mechanics] holsters: scan from Rust -- {} weapon(s) equipped, {} carried: {}\n", items.len(), seen.len(), seen.join("; "));
+            cvr_host::vlog!("[mechanics] holsters: scan from Rust -- {} weapon(s) equipped, {} carried: {}\n", items.len(), seen.len(), seen.join("; "));
         }
     }
     let keys: Vec<u64> = s.copies.keys().copied().collect();
@@ -1980,7 +1980,7 @@ fn update(s: &mut State, dt: f64, enabled: bool) -> R<()> {
         hand(s, &pl, &HashSet::new(), &HashMap::new(), false);
         if DIAG_PD.first() {
             let es = h(&super::game_system("GetScriptableSystemsContainer"), "Get", &[cn("EquipmentSystem")]);
-            log!("[mechanics] holsters: no EquipmentSystem player data (the system {})\n", if es.is_null() { "not found" } else { "found" });
+            cvr_host::vlog!("[mechanics] holsters: no EquipmentSystem player data (the system {})\n", if es.is_null() { "not found" } else { "found" });
         }
         return Ok(());
     }
@@ -2001,7 +2001,7 @@ fn update(s: &mut State, dt: f64, enabled: bool) -> R<()> {
     if !s.reported && s.copies.values().any(|c| c.attached) {
         s.reported = true;
         let on: Vec<String> = s.copies.values().map(|c| format!("{} at {}", c.look, c.place.name)).collect();
-        log!("[mechanics] holsters: {} on the body from Rust ({}), {} shell(s)\n", s.copies.len(), on.join(", "), s.shells.len());
+        cvr_host::vlog!("[mechanics] holsters: {} on the body from Rust ({}), {} shell(s)\n", s.copies.len(), on.join(", "), s.shells.len());
     }
     Ok(())
 }

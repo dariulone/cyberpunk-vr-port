@@ -228,7 +228,7 @@ fn take(p: &mut Patch) -> bool {
     p.own_alt = alt;
     if !p.logged {
         p.logged = true;
-        log(&format!("[steer-curve] {:#x}: wheel curve on (maxWheelTurnDeg {own:.1}, alternative turn update {alt})\n", p.vehicle));
+        cvr_host::vlog_to!(log, "[steer-curve] {:#x}: wheel curve on (maxWheelTurnDeg {own:.1}, alternative turn update {alt})\n", p.vehicle);
     }
     true
 }

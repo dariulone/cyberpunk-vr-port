@@ -18,7 +18,6 @@ use super::px::PxTransform;
 use super::body::SELF_ON_SHOWN;
 use super::near::NearList;
 use core::sync::atomic::{AtomicU64, Ordering::*};
-use cvr_host::log;
 use cvr_physhands::handspace::{self, Motion, Rotation, Vector};
 use cvr_physhands::held_grip;
 use cvr_settings::lc;
@@ -277,7 +276,7 @@ unsafe fn keep_drawn_out(side: usize, o: &Offset, at: &mut [f32; 3], model_rot: 
             let pp = [o.raw[0] + d[0], o.raw[1] + d[1], o.raw[2] + d[2]];
             let before = shape_depth(&bs.s[which], &pp, &wq, &o.origin, l, p, side);
             let at_body = shape_depth(&bs.s[which], &o.raw, &bq, &o.origin, l, p, side);
-            log!(
+            cvr_host::vlog!(
                 "[physhands] {} hand drawn {:.1} mm in by its shape {} (type {}, of {}): {:.1} mm before the cut, {:.1} at the body; {} shapes cut for, to {:.2} of {:.1} mm; pressed {}\n",
                 if side == 1 { "right" } else { "left" },
                 1000.0 * (worst - o.margin),

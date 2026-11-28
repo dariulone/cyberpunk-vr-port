@@ -1,8 +1,14 @@
 //! CAS sharpening (formerly src/Render/SharpenPass.cpp): the colour copied into a private scratch (which also takes a
 //! source denied to shaders), filtered through AMD's contrast-adaptive sharpening onto the destination -- in place for
-//! an exclusively owned capture, restoring COPY_SOURCE -- with the emphasis and the amount as root constants and an
-//! sRGB target re-encoded by hand. Everything the draw uses is kept alive until the GPU has run it
-//! (command_resources). The shaders stay HLSL, compiled at first use as the C++ did.
+//! an exclusively owned capture, restoring COPY_SOURCE -- and an sRGB target re-encoded by hand. Everything the draw
+//! uses is kept alive until the GPU has run it (command_resources). The shaders stay HLSL, compiled at first use as the
+//! C++ did.
+//!
+//! The amount (0..1, `xr_sharpmix`) is CAS as AMD defines it, never pushed past it: up to 0.5 it fades the filter in at
+//! CAS's lowest sharpness, above 0.5 it raises CAS's sharpness to its maximum at 1 (the emphasis, `xr_sharpness`, is a
+//! floor for that sharpness). The filtered colour is never extrapolated (the filter limits itself per pixel by the local
+//! contrast; mixing past it brings back the halos it avoids). On a side-by-side image of both eyes the 3x3 taps stay
+//! inside the pixel's own eye.
 use core::ffi::c_void;
 use std::sync::Mutex;
 
@@ -42,7 +48,7 @@ VSOut VSMain(uint vid : SV_VertexID) {
 
 const PIXEL_SHADER: &str = r#"
 cbuffer FilterCB : register(b0) {
-    float4 filterParam; // x=Emphasis, y=4*amount, z=typed sRGB RTV
+    float4 filterParam; // x=CAS sharpness, y=share of the filtered colour, z=typed sRGB RTV, w=second eye's first column (0: none)
 }
 Texture2D<float4> g_source : register(t0);
 SamplerState g_sampler : register(s0);
@@ -52,25 +58,27 @@ struct VSOut {
     float2 uv : TEXCOORD0;
 };
 
-float3 tap(float2 uv, float2 off) {
-    return g_source.SampleLevel(g_sampler, uv + off, 0.0).rgb;
-}
-
 float4 PSMain(VSOut input) : SV_Target {
-    float w, h;
+    uint w, h;
     g_source.GetDimensions(w, h);
-    float2 inv = float2(1.0 / w, 1.0 / h);
-    float2 uv = input.uv;
-
-    float3 a = tap(uv, float2(-inv.x, -inv.y));
-    float3 b = tap(uv, float2(    0.0, -inv.y));
-    float3 c = tap(uv, float2( inv.x, -inv.y));
-    float3 d = tap(uv, float2(-inv.x,    0.0));
-    float3 e = tap(uv, float2(    0.0,    0.0));
-    float3 f = tap(uv, float2( inv.x,    0.0));
-    float3 g = tap(uv, float2(-inv.x,  inv.y));
-    float3 hh= tap(uv, float2(    0.0,  inv.y));
-    float3 i = tap(uv, float2( inv.x,  inv.y));
+    const int2 centre = int2(input.position.xy);
+    // The taps stay inside the pixel's own eye: x in [lo, hi].
+    const int split = int(filterParam.w);
+    int lo = 0, hi = int(w) - 1;
+    if (split > 0) {
+        if (centre.x >= split) lo = split; else hi = split - 1;
+    }
+    #define TAP(dx, dy) g_source.Load(int3(clamp(centre.x + (dx), lo, hi), clamp(centre.y + (dy), 0, int(h) - 1), 0)).rgb
+    float3 a = TAP(-1, -1);
+    float3 b = TAP( 0, -1);
+    float3 c = TAP( 1, -1);
+    float3 d = TAP(-1,  0);
+    float3 e = TAP( 0,  0);
+    float3 f = TAP( 1,  0);
+    float3 g = TAP(-1,  1);
+    float3 hh= TAP( 0,  1);
+    float3 i = TAP( 1,  1);
+    #undef TAP
 
     float3 mn = min(min(min(d, e), min(f, b)), hh);
     mn += min(mn, min(min(a, c), min(g, i)));
@@ -369,8 +377,9 @@ impl Pass {
     }
 
     /// RecordSharpen: the source (in COPY_SOURCE) sharpened onto the destination (in RENDER_TARGET, or the source itself,
-    /// returned to COPY_SOURCE); false records no commands.
-    pub fn record(&self, list: &ID3D12GraphicsCommandList, src: &ID3D12Resource, dst: &ID3D12Resource, sharpness: f32, amount: f32) -> bool {
+    /// returned to COPY_SOURCE) -- `sharpness` the emphasis, `amount` the strength (module doc), `split` the first column
+    /// of the second eye of a side-by-side image (0: one image); false records no commands.
+    pub fn record(&self, list: &ID3D12GraphicsCommandList, src: &ID3D12Resource, dst: &ID3D12Resource, sharpness: f32, amount: f32, split: u32) -> bool {
         let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let Some(st) = s.as_ref() else { return false };
         // SAFETY (whole body): the live objects and the recording list.
@@ -398,11 +407,12 @@ impl Pass {
             if !crate::command_resources::keep(list, &keep) {
                 return false;
             }
+            let (cas_sharpness, share) = strength(sharpness, amount);
             let constants = [
-                cpp_clamp(sharpness, 0.0, 1.0),
-                4.0 * cpp_clamp(amount, 0.0, 1.0),
+                cas_sharpness,
+                share,
                 if is_srgb(st.color_format) { 1.0 } else { 0.0 },
-                0.0f32,
+                if split > 0 && split < st.width { split as f32 } else { 0.0 },
             ];
             list.CopyResource(&st.scratch, src);
             let to_read = transition(&st.scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -458,6 +468,14 @@ impl Pass {
     }
 }
 
+/// CAS's sharpness and the share of its filtered colour for an emphasis and an amount (module doc).
+pub fn strength(emphasis: f32, amount: f32) -> (f32, f32) {
+    let a = cpp_clamp(amount, 0.0, 1.0);
+    let share = (2.0 * a).min(1.0);
+    let sharpness = cpp_clamp(cpp_clamp(emphasis, 0.0, 1.0).max(2.0 * a - 1.0), 0.0, 1.0);
+    (sharpness, share)
+}
+
 /// std::clamp(v, lo, hi) (a NaN passes through; callers have checked finiteness).
 fn cpp_clamp(v: f32, lo: f32, hi: f32) -> f32 {
     if v < lo {
@@ -506,6 +524,7 @@ pub unsafe extern "C" fn cvr_gpu_sharpen_pass_record(
     dst: *mut c_void,
     sharpness: f32,
     amount: f32,
+    split: u32,
 ) -> bool {
     // SAFETY: the caller's objects.
     unsafe {
@@ -515,7 +534,7 @@ pub unsafe extern "C" fn cvr_gpu_sharpen_pass_record(
             ID3D12Resource::from_raw_borrowed(&src),
             ID3D12Resource::from_raw_borrowed(&dst),
         ) {
-            (Some(p), Some(l), Some(s), Some(d)) => p.record(l, s, d, sharpness, amount),
+            (Some(p), Some(l), Some(s), Some(d)) => p.record(l, s, d, sharpness, amount, split),
             _ => false,
         }
     }
@@ -527,5 +546,21 @@ pub unsafe extern "C" fn cvr_gpu_sharpen_pass_shutdown(pass: *const Pass) {
     // SAFETY: the caller's pass.
     if let Some(p) = unsafe { pass.as_ref() } {
         p.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strength;
+
+    #[test]
+    fn the_amount_is_cas_never_past_it() {
+        assert_eq!(strength(0.0, 0.0), (0.0, 0.0));
+        assert_eq!(strength(0.0, 0.25), (0.0, 0.5));
+        assert_eq!(strength(0.0, 0.5), (0.0, 1.0));
+        assert_eq!(strength(0.0, 1.0), (1.0, 1.0));
+        assert_eq!(strength(0.6, 0.5), (0.6, 1.0));
+        let (s, m) = strength(0.0, 0.75);
+        assert!((s - 0.5).abs() < 1e-6 && m == 1.0);
     }
 }

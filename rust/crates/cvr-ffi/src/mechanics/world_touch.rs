@@ -257,7 +257,7 @@ fn walk(s: &mut State, view: V4) -> R<()> {
         }
     }
     if walked > 0 && !WALK_REPORTED.swap(true, Ordering::Relaxed) {
-        log!("[mechanics] world touch: first walk from Rust ({walked} world screen controllers, {} device owners, {} within reach)\n", seen.len(), s.near.len());
+        cvr_host::vlog!("[mechanics] world touch: first walk from Rust ({walked} world screen controllers, {} device owners, {} within reach)\n", seen.len(), s.near.len());
     }
     Ok(())
 }
@@ -453,10 +453,11 @@ fn computer_activate(b: &Button) -> R<bool> {
         }
         Kind::Menu => {
             let control = b.control.as_ref().ok_or("no control")?;
-            // SAFETY: the CName result owned until read.
+            // SAFETY: the String result owned until the call.
             let id = unsafe { method_owned(control.instance, "GetMenuID", &[]) }.ok_or("GetMenuID failed")?;
-            // SAFETY: as above; GoToMenu(menuID: String).
-            unsafe { method::<()>(c.controller.instance, "GoToMenu", &[Value::Ptr(id.as_ptr().cast())]) }.ok_or("GoToMenu failed")?;
+            // SAFETY: as above; GoToMenu(const menuID: script_ref<String>) -- by reference (a String in place there
+            // crashed the engine when the Messages tab was touched).
+            unsafe { method::<()>(c.controller.instance, "GoToMenu", &[Value::Ref(id.as_ptr().cast())]) }.ok_or("GoToMenu failed")?;
         }
         // Retains the native read flags and quest callbacks; never sets facts here.
         Kind::Document => m::<()>(&c.controller, "OpenDocument", &[Value::Handle(b.control.as_ref().ok_or("no control")?)])?,
@@ -468,8 +469,9 @@ fn computer_activate(b: &Button) -> R<bool> {
             let control = b.control.as_ref().ok_or("no control")?;
             // SAFETY: the banner data result owned until the call.
             let data = unsafe { method_owned(control.instance, "GetBannerData", &[]) }.ok_or("GetBannerData failed")?;
-            // SAFETY: ShowFullBanner(controller, data) with the data in place.
-            unsafe { method::<()>(c.layout.instance, "ShowFullBanner", &[Value::Handle(&c.controller), Value::Ptr(data.as_ptr().cast())]) }
+            // SAFETY: ShowFullBanner(gameController, const widgetData: script_ref<SBannerWidgetPackage>): the data by
+            // reference.
+            unsafe { method::<()>(c.layout.instance, "ShowFullBanner", &[Value::Handle(&c.controller), Value::Ref(data.as_ptr().cast())]) }
                 .ok_or("ShowFullBanner failed")?;
         }
         Kind::Link => {
@@ -486,8 +488,8 @@ fn computer_activate(b: &Button) -> R<bool> {
             } else {
                 // SAFETY: the address result owned until the call.
                 let address = unsafe { method_owned(control.instance, "GetLinkAddress", &[]) }.ok_or("GetLinkAddress failed")?;
-                // SAFETY: LoadWebPage(address: String) with the text in place.
-                unsafe { method::<()>(b.browser.as_ref().ok_or("no browser")?.instance, "LoadWebPage", &[Value::Ptr(address.as_ptr().cast())]) }
+                // SAFETY: LoadWebPage(const address: script_ref<String>): the text by reference.
+                unsafe { method::<()>(b.browser.as_ref().ok_or("no browser")?.instance, "LoadWebPage", &[Value::Ref(address.as_ptr().cast())]) }
                     .ok_or("LoadWebPage failed")?;
             }
         }
@@ -870,7 +872,7 @@ fn activate(s: &mut State, panel: usize, button: usize, hand: usize) -> R<bool> 
         let _ = m::<()>(b.control.as_ref().expect("checked"), "TriggerOnReleaseAnimations", &[]);
     }
     s.clicks += 1;
-    log!("[mechanics] world touch: click {} on {} by hand {hand} from Rust\n", b.key, p.owner);
+    cvr_host::vlog!("[mechanics] world touch: click {} on {} by hand {hand} from Rust\n", b.key, p.owner);
     haptic(20, hand);
     // Changed or removed buttons reread before another contact.
     s.elapsed = 0.1;
@@ -1074,7 +1076,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         Ok(()) => {
             s.error = None;
             if !s.components.is_empty() && REPORTED.first() {
-                log!(
+                cvr_host::vlog!(
                     "[mechanics] world touch: screens within reach from Rust ({} panels, {} buttons, {} scrolls; first {})\n",
                     s.components.len(),
                     s.components.iter().map(|p| p.buttons.len()).sum::<usize>(),

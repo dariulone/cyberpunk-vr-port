@@ -12,7 +12,6 @@
 //! second. The CET overlay's tuning window stays the Lua host's (it edits wrist.cfg).
 use super::wrist_hud_spec::SPEC;
 use crate::script_call::{call_handle, call_native, enum_value, method, method_owned, method_typed, Value};
-use cvr_host::log;
 use red4ext_abi::cname::CName;
 use red4ext_abi::cstring::CString;
 use red4ext_abi::handle::Handle;
@@ -691,7 +690,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     }
     if !s.reported {
         s.reported = true;
-        log!("[mechanics] wrist hud: {} from Rust (children {}, ticks {})\n", s.note, s.child_mark, s.tick_n);
+        cvr_host::vlog!("[mechanics] wrist hud: {} from Rust (children {}, ticks {})\n", s.note, s.child_mark, s.tick_n);
     }
 }
 

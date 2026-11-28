@@ -171,6 +171,9 @@ pub static mut CyberpunkVR_ScannerButtonToggle: i32 = 1;
 /// controller replacement in normal play; a lost harness expires within ten seconds.
 #[no_mangle]
 pub static CyberpunkVR_TestPadLeft: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The right stick's bounded test value, as the left's (a turn or a dash on a headset's runtime).
+#[no_mangle]
+pub static CyberpunkVR_TestPadRight: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// A bounded background test pair of triggers, as the test stick: the left trigger 0..255 in bits 0-7, the right in bits
 /// 8-15, a GetTickCount deadline in the high DWORD (ten seconds at most).
 #[no_mangle]

@@ -54,14 +54,14 @@ dependencies = [
 
 [[package]]
 name = "cvr-body"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cvr-crt",
 ]
 
 [[package]]
 name = "cvr-camera"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cvr-body",
  "cvr-host",
@@ -69,11 +69,11 @@ dependencies = [
 
 [[package]]
 name = "cvr-crt"
-version = "0.2.5"
+version = "0.2.6"
 
 [[package]]
 name = "cvr-engine"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cc",
  "cvr-host",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "cvr-ffi"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cvr-body",
  "cvr-camera",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "cvr-gpu"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cvr-body",
  "cvr-crt",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "cvr-host"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "red4ext-abi",
  "windows-sys",
@@ -125,22 +125,29 @@ dependencies = [
 
 [[package]]
 name = "cvr-input"
-version = "0.2.5"
+version = "0.2.6"
 
 [[package]]
 name = "cvr-loader"
-version = "0.2.5"
+version = "0.2.6"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "cvr-nr-forwarder"
+version = "0.2.6"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "cvr-physhands"
-version = "0.2.5"
+version = "0.2.6"
 
 [[package]]
 name = "cvr-probe"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cvr-host",
  "red4ext-abi",
@@ -148,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "cvr-render"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cvr-body",
  "cvr-camera",
@@ -167,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "cvr-rig"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cvr-body",
  "cvr-camera",
@@ -185,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "cvr-settings"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cvr-crt",
  "cvr-host",
@@ -195,14 +202,14 @@ dependencies = [
 
 [[package]]
 name = "cvr-tool"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "cvr-xr"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cvr-body",
  "cvr-camera",
@@ -314,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "red4ext-abi"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "windows-sys",
 ]
@@ -539,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "windows-sys",
 ]

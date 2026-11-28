@@ -368,9 +368,9 @@ unsafe fn ensure_history(s: &mut State, width: u32, height: u32, device: &ID3D12
     let _ = h1.SetName(windows::core::w!("CVR camera scope history 1"));
     s.width = width;
     s.height = height;
-    log(&format!(
+    cvr_host::vlog_to!(log,
         "[optics] Camera source resolve {width}x{height}\n"
-    ));
+    );
     true
 }
 /// Current NDC (x, y, 1) -> previous homogeneous NDC, rotation only: a ray through the current pixel in world space,
@@ -701,9 +701,9 @@ pub extern "C" fn cvr_optics_camera_copy_node_end() {
             } else {
                 "no target"
             };
-            log(&format!(
+            cvr_host::vlog_to!(log,
                 "[optics] Camera source resolve: copy node bound no camera image ({why})\n"
-            ));
+            );
         }
         return;
     };
@@ -731,7 +731,7 @@ pub extern "C" fn cvr_optics_camera_copy_node_end() {
     if CAPTURE_LOG.fetch_add(1, Ordering::Relaxed) < 3 {
         // SAFETY: the captured image, held.
         let d = unsafe { capture.target.GetDesc() };
-        log(&format!(
+        cvr_host::vlog_to!(log,
             "[optics] Camera source resolve: image {}x{} format {} state 0x{:X} camera {} (tan {:.4} x {:.4})\n",
             d.Width,
             d.Height,
@@ -740,7 +740,7 @@ pub extern "C" fn cvr_optics_camera_copy_node_end() {
             if capture.camera.valid { "valid" } else { "invalid" },
             capture.camera.tan_x,
             capture.camera.tan_y
-        ));
+        );
     }
     WATCHED.store(capture.target.as_raw() as usize, Ordering::Release);
 }
@@ -827,7 +827,7 @@ pub unsafe extern "C" fn cvr_optics_camera_barriers(
             }
         }
         if WATCH_LOG.fetch_add(1, Ordering::Relaxed) < 12 {
-            log(&format!(
+            cvr_host::vlog_to!(log,
                 "[optics] Camera image transition 0x{:X} -> 0x{:X} list {:016X} thread {} in-node {} pending-list {}\n",
                 t.StateBefore.0 as u32,
                 after,
@@ -835,7 +835,7 @@ pub unsafe extern "C" fn cvr_optics_camera_barriers(
                 windows::Win32::System::Threading::GetCurrentThreadId(),
                 in_node as i32,
                 matched as i32
-            ));
+            );
         }
     }
 }

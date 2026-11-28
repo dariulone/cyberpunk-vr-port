@@ -18,13 +18,28 @@ Repository: <https://github.com/dariulone/cyberpunk-vr-port>
 
 ## Installation
 
-1. **Launch the game once without the mod**, get to the main menu and quit.
+1. **Launch the game once without the mod**, get to the main menu and quit (the game writes its settings file).
 2. **Extract the release archive into the game folder** — the one that contains `bin\` and `archive\`
    (for Steam: `steamapps\common\Cyberpunk 2077`).
 3. **Start your OpenXR runtime, then launch the game.** In the small launcher window pick your headset and
    resolution and press *Start*.
-4. **Restart the game after the first launch.** The first start creates the port's files (its settings and
-   config); the plugin is fully on from the next start.
+
+The port starts itself through its own loader, `bin\x64\XINPUT9_1_0.dll` (it hands every controller call on to
+Windows' own `xinput9_1_0.dll`); leave an earlier release's loader, `bin\x64\powrprof.dll`, where it is.
+Another mod with its own `bin\x64\XINPUT9_1_0.dll` (an XInput wrapper such as x360ce) cannot sit beside it. Under
+Proton or Wine add the loader to the launch options, as for RED4ext and CET: `WINEDLLOVERRIDES="xinput9_1_0=n,b" %command%`.
+
+### Game settings that must be off in VR
+
+The port turns these off at its first launch. If you skipped that (`first_launch=0`) or changed them later, turn them
+off in the game's own *Settings*:
+
+| Where | Off |
+|---|---|
+| *Graphics → Frame generation* | **Frame Generation** — DLSS (Multi) Frame Generation, FSR and XeSS alike; the port has its own, in its overlay |
+| *Graphics → Basic* | **Lens Flare**, **Chromatic Aberration**, **Film Grain**, **Motion Blur**, **Depth of Field**, **Vignette** |
+| *Graphics → Resolution scaling* | **Dynamic Resolution Scaling** (DLSS, DLAA, FSR and XeSS upscaling are fine) |
+| *Video* | **VSync**, **Maximum FPS**, **HDR**, **NVIDIA Reflex** / Intel XeLL / AMD Anti-Lag |
 
 ## Controls
 
@@ -123,7 +138,8 @@ Each hand is independent: hold the wheel with one and keep a gun in the other.
 - **Frame generation in VR** — NVIDIA optical flow + FidelityFX, FSR 3 interpolation or extrapolation, DLSS Frame
   Generation and ANR FG, with adaptive pacing and a performance overlay.
 - **Upscalers per eye** — DLSS, DLAA, FSR 2 / 3 / 4 and XeSS, each eye with its own history; ray tracing works in
-  both eyes. Experimental DLSS 5 Neural Rendering.
+  both eyes. Experimental DLSS 5 Neural Rendering on each eye (RTX GPU, driver 616.64 or newer; the runtime comes
+  in the package).
 - **GPU savers** — fixed foveated DLSS, peripheral VRS, shared sun shadows
 - **Everything in stereo** — braindances, surveillance cameras, turrets, the Basilisk, sniper nests, third-person and
   external vehicle cameras.

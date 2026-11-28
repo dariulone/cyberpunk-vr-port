@@ -189,12 +189,12 @@ pub unsafe extern "C" fn cvr_census_pso_ids_record(
                     bytes: b.to_vec(),
                     written: false,
                 });
-                log(&format!(
+                cvr_host::vlog_to!(log,
                     "[pso] sight-PS pipeline #{} uses VS {:016X} ({} bytes)",
                     cache.len(),
                     ids.vs,
                     b.len()
-                ));
+                );
             }
         }
     }

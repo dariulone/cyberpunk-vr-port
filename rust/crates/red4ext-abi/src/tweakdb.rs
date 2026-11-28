@@ -278,6 +278,34 @@ pub unsafe fn record_type(db: *mut c_void, id: u64) -> *mut c_void {
     unsafe { crate::rtti::vfunc::<F>(record.instance, 0)(record.instance) }
 }
 
+/// Every record of `recordsByID` (under `mutex01`): `visit(id, instance, counts)` for each one with its counts.
+///
+/// # Safety
+/// `db` is the live TweakDB.
+pub unsafe fn for_each_record(db: *mut c_void, mut visit: impl FnMut(u64, *mut c_void, &crate::handle::RefCnt)) {
+    // SAFETY: the database's lock and map: every bucket's chain of nodes.
+    unsafe {
+        let _held = SharedSpinLock::of(db, RECORDS_LOCK).shared();
+        let map = &*(db.cast::<u8>().add(RECORDS_BY_ID) as *const HashMap);
+        if map.size == 0 || map.index_table.is_null() || map.nodes.is_null() {
+            return;
+        }
+        for bucket in 0..map.capacity as usize {
+            let mut index = *map.index_table.add(bucket);
+            let mut guard = 0u32;
+            while index != INVALID_INDEX && guard <= map.capacity {
+                let node = map.nodes.add(index as usize * NODE_BYTES);
+                let handle = &*(node.add(0x10) as *const crate::handle::Handle);
+                if let Some(counts) = handle.ref_count.as_ref() {
+                    visit(*(node.add(8) as *const u64), handle.instance, counts);
+                }
+                index = *(node as *const u32);
+                guard += 1;
+            }
+        }
+    }
+}
+
 /// `recordsByType.Get(type)`'s first record's id (under `mutex01`), or 0.
 ///
 /// # Safety

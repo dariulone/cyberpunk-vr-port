@@ -18,6 +18,7 @@ pub mod mirror;
 pub mod optics;
 pub mod optics_resolve;
 pub mod osr;
+pub mod rate_foveation;
 pub mod sight;
 pub mod sight_ps;
 pub mod single_pass;

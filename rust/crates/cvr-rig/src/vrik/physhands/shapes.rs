@@ -16,7 +16,6 @@ use super::settings::Settings;
 use super::tick_ms;
 use super::touch::{path_free, touches_world, BodyShapes, BODY_SHAPES, BODY_SHAPES0, BODY_SHAPES_SEQ, TOUCH_ALL};
 use core::sync::atomic::Ordering::*;
-use cvr_host::log;
 
 /// The gun in a hand (script thread writes, physics thread reads): its boxes in its own frame, the gun's frame in the
 /// hand bone's (rotation x y z w, then position).
@@ -110,7 +109,7 @@ pub unsafe fn unstick(side: usize, to: &PxTransform, origin: &[f32; 3], holding:
     let refuse = |why: &str| {
         if distant && tick.wrapping_sub(STUCK_TOLD_AT[side]) >= 1000 {
             STUCK_TOLD_AT[side] = tick;
-            log!("[physhands] {} hand {:.2} m off tracking for {} ms, left there: {}\n", if side == 1 { "right" } else { "left" }, gap2.sqrt(), tick - far_since[side], why);
+            cvr_host::vlog!("[physhands] {} hand {:.2} m off tracking for {} ms, left there: {}\n", if side == 1 { "right" } else { "left" }, gap2.sqrt(), tick - far_since[side], why);
         }
         false
     };
@@ -192,7 +191,7 @@ pub unsafe fn unstick(side: usize, to: &PxTransform, origin: &[f32; 3], holding:
             return false;
         }
     }
-    log!(
+    cvr_host::vlog!(
         "[physhands] {} hand stuck {:.2} m off tracking for {} ms behind something: put back where tracking is\n",
         if side == 1 { "right" } else { "left" },
         gap2.sqrt(),
@@ -284,7 +283,7 @@ unsafe fn pose_shapes_inner(side: usize, s: &Settings) {
             made_along[side] = centre[0].abs();
             made_skin[side] = skin_of;
             applied_mass[side] = -1.0; // the inertia again, for the new box
-            log!(
+            cvr_host::vlog!(
                 "[physhands] {} hand's palm fitted to {} skin: box {:.3} x {:.3} x {:.3} m about ({:.3} {:.3} {:.3})\n",
                 if side == 1 { "right" } else { "left" },
                 match skin_of {

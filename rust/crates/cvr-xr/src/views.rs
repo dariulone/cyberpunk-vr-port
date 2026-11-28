@@ -306,6 +306,8 @@ pub extern "C" fn cvr_xr_locate_views(display_time: i64, asym_active: bool, asym
             }
         }
         cvr_xr_log_runtime_fov(&pair[0], &pair[1], out.hfov_deg, out.vfov_deg, out.ipd);
+        let angles = |f: &xr::Fovf| [f.angle_left, f.angle_right, f.angle_up, f.angle_down];
+        crate::visibility_mask::refresh(session, [angles(&v0.fov), angles(&v1.fov)]);
     }
     out
 }

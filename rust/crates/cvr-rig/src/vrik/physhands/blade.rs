@@ -10,7 +10,6 @@ use super::px::{self, at, PxTransform, P};
 use super::tick_ms;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use cvr_engine::code::{guarded_call4, read};
-use cvr_host::log;
 use cvr_physhands::blade::{self as bl, BladeAttachment, BladeWristLeash, RailTravel};
 use cvr_physhands::handspace::{self, conjugate, length_squared, multiply, rotate, Rotation, Vector};
 use std::sync::Mutex;
@@ -286,7 +285,7 @@ unsafe fn probe_blade_rail(sc: P) {
     if !joint.is_null() {
         if let (Some(left), Some(right)) = (held_pose(*first), held_pose(*second)) {
             let mode = at::<unsafe extern "C" fn(P, i32) -> i32>(*joint, 30);
-            log!(
+            cvr_host::vlog!(
                 "[blade-rail-test] xA={:.6} xB={:.6} yA={:.6} yB={:.6} modeX={} modeY={}\n",
                 left.p[0] - 10.0,
                 right.p[0] - 10.0,
@@ -753,7 +752,7 @@ pub unsafe fn step_blade_joint(sc: P, origin: &[f32; 3], step: f32, allowed: boo
     };
     let su = side.max(0) as usize;
     if report {
-        log!(
+        cvr_host::vlog!(
             "[blade-d6] serial={} side={} allowed={} sim={} boxes={} age={}\n",
             request.serial,
             side,
@@ -765,7 +764,7 @@ pub unsafe fn step_blade_joint(sc: P, origin: &[f32; 3], step: f32, allowed: boo
     }
     if !allowed || side < 0 || holding & (1 << side) != 0 || request.serial == 0 || now.wrapping_sub(request.at) > 100 || !simulating[su] || actor[su].is_null() || weapon_on[su] == 0 {
         if !blade_joint.is_null() {
-            log!(
+            cvr_host::vlog!(
                 "[blade-d6] release key={} allowed={} side={} holding={} serial={} age={} sim={} boxes={}\n",
                 joint_key,
                 i32::from(allowed),
@@ -817,7 +816,7 @@ pub unsafe fn step_blade_joint(sc: P, origin: &[f32; 3], step: f32, allowed: boo
                             coupled_stroke = 0;
                             REPAIRED = (key, now);
                             joint_flags = 0;
-                            log!("[blade-d6] restored broken constraint key={} gap={:.3}\n", key, gap2.sqrt());
+                            cvr_host::vlog!("[blade-d6] restored broken constraint key={} gap={:.3}\n", key, gap2.sqrt());
                         }
                     }
                 }
@@ -852,7 +851,7 @@ pub unsafe fn step_blade_joint(sc: P, origin: &[f32; 3], step: f32, allowed: boo
                     match super::hold::body_surface(body, origin, &hand_point) {
                         Some((_, gap)) if gap <= 0.045 => {}
                         _ => {
-                            log!("[blade-d6] edge left actor key={}\n", key);
+                            cvr_host::vlog!("[blade-d6] edge left actor key={}\n", key);
                             release_blade_joint();
                             return;
                         }
@@ -886,7 +885,7 @@ pub unsafe fn step_blade_joint(sc: P, origin: &[f32; 3], step: f32, allowed: boo
                         request.cut = false;
                         request.hold_depth = true;
                     } else {
-                        log!("[blade-d6] shaft withdrawn key={} slide={:.3}\n", key, slide);
+                        cvr_host::vlog!("[blade-d6] shaft withdrawn key={} slide={:.3}\n", key, slide);
                         release_blade_joint();
                         return;
                     }
@@ -935,7 +934,7 @@ pub unsafe fn step_blade_joint(sc: P, origin: &[f32; 3], step: f32, allowed: boo
                         }
                         if trace_blade() && request.inserting {
                             let removed = v3(&previous_velocity) - v3(&hand_speed);
-                            log!(
+                            cvr_host::vlog!(
                                 "[blade-d6] insertion key={} kinematic={} load={:.3} step={:.5} velocityCorrection={:.4}\n",
                                 joint_key,
                                 i32::from(kinematic),
@@ -952,7 +951,7 @@ pub unsafe fn step_blade_joint(sc: P, origin: &[f32; 3], step: f32, allowed: boo
                 return;
             }
         }
-        log!(
+        cvr_host::vlog!(
             "[blade-d6] detached key={} next={} flags={} proxy={}/{} body={}/{}\n",
             joint_key,
             key,
@@ -974,7 +973,7 @@ pub unsafe fn step_blade_joint(sc: P, origin: &[f32; 3], step: f32, allowed: boo
         return;
     }
     if report {
-        log!("[blade-d6] target proxy={} body={} flags={}\n", request.proxy, request.body, px::rigid_body_flags(body));
+        cvr_host::vlog!("[blade-d6] target proxy={} body={} flags={}\n", request.proxy, request.body, px::rigid_body_flags(body));
     }
     match super::hold::body_surface(body, origin, &request.point) {
         Some((_, gap)) if gap <= 0.045 => {}
@@ -1007,6 +1006,6 @@ pub unsafe fn step_blade_joint(sc: P, origin: &[f32; 3], step: f32, allowed: boo
     }
     BLADE_BOUND.store(key, Release);
     if trace_blade() {
-        log!("[blade-d6] bound serial={} proxy={} body={}\n", request.serial, request.proxy, request.body);
+        cvr_host::vlog!("[blade-d6] bound serial={} proxy={} body={}\n", request.serial, request.proxy, request.body);
     }
 }

@@ -581,7 +581,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             }
             // Half a second in, the popup scan has run: a report per player (the menu's puppet, the save's player).
             if REPORT.first() {
-                log!(
+                cvr_host::vlog!(
                     "[mechanics] camera bridge: publishing from Rust (popup {}, tier {}, takeover {}, notifications container {})\n",
                     s.ui_what,
                     scene_tier(&p),

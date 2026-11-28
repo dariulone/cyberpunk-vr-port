@@ -85,39 +85,44 @@ pub fn uv_vs(#[spirv(vertex_index)] vertex_id: i32, #[spirv(position)] out_posit
     *out_uv = corner_uv(vertex_id);
 }
 
-/// sharpen_pass.rs, b0: x = emphasis, y = 4 * amount, z = the target view is typed sRGB.
+/// sharpen_pass.rs, b0: x = CAS's sharpness, y = the share of the filtered colour (0..1), z = the target view is typed
+/// sRGB, w = the first pixel column of the second eye when both eyes share the image side by side (0: one image).
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct FilterParams {
     pub param: Vec4,
 }
 
-/// AMD's contrast-adaptive sharpening (CAS), as the HLSL had it: the 3x3 neighbourhood by point taps of level 0, the
-/// sharpening weight from the local contrast, mixed with the centre by the amount; decoded to linear when the target
-/// encodes sRGB itself.
+/// AMD's contrast-adaptive sharpening (CAS), as the HLSL has it: the 3x3 neighbourhood read by the pixel (kept inside
+/// the pixel's own eye of a side-by-side image), the sharpening weight from the local contrast, mixed with the centre by
+/// the share; decoded to linear when the target encodes sRGB itself.
 #[spirv(fragment)]
 pub fn sharpen_ps(
     uv: Vec2,
     #[spirv(uniform, descriptor_set = 0, binding = 0)] filter: &FilterParams,
     #[spirv(descriptor_set = 0, binding = 1)] source: &Picture,
-    #[spirv(descriptor_set = 0, binding = 2)] point: &Sampler,
     out_color: &mut Vec4,
 ) {
     let size: UVec2 = source.query_size_lod(0);
-    let inv = vec2(1.0 / size.x as f32, 1.0 / size.y as f32);
-    let tap = |off: Vec2| -> Vec3 {
-        let c: Vec4 = source.sample_by_lod(*point, uv + off, 0.0);
+    let centre = IVec2::new((uv.x * size.x as f32) as i32, (uv.y * size.y as f32) as i32);
+    // The taps stay inside the pixel's own eye: x in [lo, hi].
+    let split = filter.param.w as i32;
+    let (lo, hi) = if split > 0 && centre.x >= split { (split, size.x as i32 - 1) } else if split > 0 { (0, split - 1) } else { (0, size.x as i32 - 1) };
+    let tap = |dx: i32, dy: i32| -> Vec3 {
+        let x = (centre.x + dx).max(lo).min(hi);
+        let y = (centre.y + dy).max(0).min(size.y as i32 - 1);
+        let c: Vec4 = source.fetch(IVec2::new(x, y));
         c.truncate()
     };
-    let a = tap(vec2(-inv.x, -inv.y));
-    let b = tap(vec2(0.0, -inv.y));
-    let c = tap(vec2(inv.x, -inv.y));
-    let d = tap(vec2(-inv.x, 0.0));
-    let e = tap(vec2(0.0, 0.0));
-    let f = tap(vec2(inv.x, 0.0));
-    let g = tap(vec2(-inv.x, inv.y));
-    let hh = tap(vec2(0.0, inv.y));
-    let i = tap(vec2(inv.x, inv.y));
+    let a = tap(-1, -1);
+    let b = tap(0, -1);
+    let c = tap(1, -1);
+    let d = tap(-1, 0);
+    let e = tap(0, 0);
+    let f = tap(1, 0);
+    let g = tap(-1, 1);
+    let hh = tap(0, 1);
+    let i = tap(1, 1);
 
     let mut mn = d.min(e).min(f.min(b)).min(hh);
     mn += mn.min(a.min(c).min(g.min(i)));

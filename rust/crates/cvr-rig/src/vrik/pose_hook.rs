@@ -1261,6 +1261,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
                     g_VRViewWorldPos = vp_view;
                     g_VRViewWorldRot = vq;
                     g_VRViewWorldValid = 1;
+                    super::hand_body::note_view_written();
                     {
                         let mo = g_VRSmokeSmokePos;
                         let mo_w = qrot(&vq, &mo);

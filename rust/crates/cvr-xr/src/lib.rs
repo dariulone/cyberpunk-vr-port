@@ -65,6 +65,7 @@ pub mod runtime_info;
 pub mod runtime_queue;
 pub mod xr_trace;
 pub mod view_configs;
+pub mod visibility_mask;
 pub mod gaze;
 pub mod capture_ring;
 pub mod switches;

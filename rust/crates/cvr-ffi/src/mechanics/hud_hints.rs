@@ -458,7 +458,7 @@ fn prefixes(s: &mut State) {
             }
             if s.said < 96 {
                 s.said += 1;
-                log!("[hud-hints] {} shown as {part} (the grips are the shoulders in a menu)\n", name_of(&root));
+                cvr_host::vlog!("[hud-hints] {} shown as {part} (the grips are the shoulders in a menu)\n", name_of(&root));
             }
         }
         replaced.push((id, serial));
@@ -583,7 +583,7 @@ fn prefixes(s: &mut State) {
         };
         if s.said < 96 {
             s.said += 1;
-            log!(
+            cvr_host::vlog!(
                 "[hud-hints] {} with {} in {} in {} ({how}), {size:.0} units\n",
                 first.part,
                 name_of(&root),
@@ -647,7 +647,7 @@ fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str) {
             s.spread.push(Spread { name, widget: w, was, room });
         }
         s.check = 0;
-        log!("[hud-hints] the quick slots' row drawn apart for the chords' hints ({} slots)\n", s.spread.len());
+        cvr_host::vlog!("[hud-hints] the quick slots' row drawn apart for the chords' hints ({} slots)\n", s.spread.len());
     } else if !pad && !s.spread.is_empty() {
         for sp in s.spread.drain(..) {
             let was = sp.was;
@@ -674,7 +674,7 @@ fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str) {
             }
             if s.said < 40 {
                 s.said += 1;
-                log!(
+                cvr_host::vlog!(
                     "[hud-hints] {}: {} (margin {:?}, kept {:?}): moved apart again\n",
                     sp.name,
                     if renewed { "made anew" } else { "laid out again by the game" },
@@ -706,7 +706,7 @@ fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str) {
             // where LB + RB was: centred at the top of the hints' box
             set_anchor(&c.canvas, "TopCenter", [0.5, 0.0]);
             ink::margin(&c.canvas, 0.0, 0.0, 0.0, 0.0);
-            log!("[hud-hints] the cyberware's LB + RB shown as its chord: the left grip + the left stick's click\n");
+            cvr_host::vlog!("[hud-hints] the cyberware's LB + RB shown as its chord: the left grip + the left stick's click\n");
             s.cyber.chord = Some(c);
         }
         ink::visible(&lbrb, false);
@@ -745,7 +745,7 @@ fn dialog(s: &mut State) {
         let line = format!("controller {} open {open} hub {} choices {choices} hub root {}", !c.is_null(), !hub.is_null(), !hub_root.is_null());
         let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
         if *last != line {
-            log!("[hud-hints] dialogue state: {line}\n");
+            cvr_host::vlog!("[hud-hints] dialogue state: {line}\n");
             *last = line;
         }
     }
@@ -797,7 +797,7 @@ fn dialog(s: &mut State) {
         };
         if s.said < 24 {
             s.said += 1;
-            log!(
+            cvr_host::vlog!(
                 "[hud-hints] dialogue: {choices} choices, the hint ({} + {}) out to the left of the hub, {size:.0} units\n",
                 first.part,
                 stick.part

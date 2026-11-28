@@ -73,12 +73,29 @@ fn read_json(name: &str) -> Option<Map<String, J>> {
         _ => None,
     }
 }
+/// The mod's files written on a thread of their own: a create, a write and a close on the game thread stalled its
+/// frame by 60-235 ms while the world streamed (the virus scanner reads every file closed under Program Files).
+fn write_file(name: &str, text: String) {
+    use std::sync::mpsc::{channel, Sender};
+    static WRITER: Mutex<Option<Sender<(PathBuf, String)>>> = Mutex::new(None);
+    let mut guard = WRITER.lock().unwrap_or_else(|p| p.into_inner());
+    let tx = guard.get_or_insert_with(|| {
+        let (tx, rx) = channel::<(PathBuf, String)>();
+        let _ = std::thread::Builder::new().name("cvr quickboot files".into()).spawn(move || {
+            while let Ok((path, text)) = rx.recv() {
+                let _ = std::fs::write(path, text);
+            }
+        });
+        tx
+    });
+    let _ = tx.send((folder().join(name), text));
+}
 fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 fn write_status(b: &mut Boot, phase: &str) {
     b.phase = phase.to_string();
-    let _ = std::fs::write(folder().join("quickboot_state.txt"), format!("{phase}\n"));
+    write_file("quickboot_state.txt", format!("{phase}\n"));
 }
 fn write_detailed(b: &Boot, extra: Map<String, J>) {
     let mut v = Map::new();
@@ -111,7 +128,7 @@ fn write_detailed(b: &Boot, extra: Map<String, J>) {
         v.insert("menuEvidence".into(), menu_evidence());
     }
     if let Ok(text) = serde_json::to_string(&J::Object(v)) {
-        let _ = std::fs::write(folder().join("quickboot_status.json"), text);
+        write_file("quickboot_status.json", text);
     }
 }
 fn handler() -> Handle {
@@ -316,7 +333,9 @@ fn sample_world(dt: f64) {
             b.status_elapsed = 0.0;
         }
         b.status_elapsed += dt;
-        if b.status_elapsed >= 0.5 || changed {
+        // in a ready world only a change of phase is reported: the report's menu evidence walks the UI's widgets on the
+        // game thread
+        if changed || (phase != "world_ready" && b.status_elapsed >= 0.5) {
             b.status_elapsed = 0.0;
             write_detailed(b, sample);
         }
@@ -392,7 +411,7 @@ fn start() {
                 }
             }
         }
-        let _ = std::fs::write(folder().join("quickboot.json"), format!("{{\n  \"enabled\": {},\n  \"delay\": {:.2}\n}}\n", b.enabled, b.delay));
+        write_file("quickboot.json", format!("{{\n  \"enabled\": {},\n  \"delay\": {:.2}\n}}\n", b.enabled, b.delay));
         let phase = if b.enabled { "ready" } else { "disabled" };
         write_status(b, phase);
         write_detailed(b, Map::new());
@@ -406,7 +425,7 @@ pub(super) fn toggle() {
     }
     with(|b| {
         b.enabled = !b.enabled;
-        let _ = std::fs::write(folder().join("quickboot.json"), format!("{{\n  \"enabled\": {},\n  \"delay\": {:.2}\n}}\n", b.enabled, b.delay));
+        write_file("quickboot.json", format!("{{\n  \"enabled\": {},\n  \"delay\": {:.2}\n}}\n", b.enabled, b.delay));
         let phase = if b.enabled { "ready" } else { "disabled" };
         write_status(b, phase);
         write_detailed(b, Map::new());

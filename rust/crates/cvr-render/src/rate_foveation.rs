@@ -1,0 +1,799 @@
+//! FOVEATED VARIABLE-RATE SHADING UNDER ENGINE STEREO: the engine's own adaptive shading-rate image (FidelityFX VRS,
+//! computed every frame by the ComputeShadingRateImage node over the side-by-side target of both eyes, one 16-pixel tile
+//! per texel) made coarser in place outside each eye's full-rate centre -- 2x2, and 4x4 beyond a ring with mode 2 --
+//! and on the tiles the hidden-area mask hides, each axis the coarser of the engine's rate and the foveation's. The
+//! engine binds that image itself for the draws it shades at a variable rate (the G-buffer's scene draws, with the
+//! OVERRIDE combiner: ~285 000 draws a second, a census of 2026-11-28) and keeps its adaptive coarse tiles in the
+//! centre; the old fixed VRS (fixed_vrs.rs, one eye per target) replaced that image with a fixed one instead.
+//!
+//! The pass goes at the END of the command list that writes the image (just before its Close): nothing the engine
+//! records follows it there, so the engine's cached pipeline, root signature and descriptor heaps need no restoring.
+//! That list is found by the image's own barriers, not by a node: the one that moves it into UNORDERED_ACCESS
+//! (PrepareShadingRateImage, 0x557C28 in 2.5 -- ComputeShadingRateImage, 0x55831C, only reads it, in
+//! NON_PIXEL_SHADER_RESOURCE; Synchronize, 0x655FAC, hands it to the draws as SHADING_RATE_SOURCE: a barrier log of
+//! 2026-11-28). Its state at the list's end is followed through the list's later barriers; an enhanced or split barrier
+//! on it leaves the frame as the engine made it. The constants are each eye's geometry: its lens axis (foveated::eye_axis), the VRS centre's size and offset
+//! (fixed_vrs's applied settings), the hidden area's visible ellipse and FOV in the eye's pixels.
+//!
+//! Live switch `CyberpunkVR_RateFoveation` (1); `CyberpunkVR_RateFoveationCounts`: passes recorded, frames left as the
+//! engine made them (blocked), failures, images seen.
+
+
+/// The shader's constants (b0, 48 root constants).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Constants {
+    pub grid: [u32; 4],
+    pub mode: [u32; 4],
+    pub centre: [[f32; 4]; 2],
+    pub ring: [[f32; 4]; 2],
+    pub axis: [[f32; 4]; 2],
+    pub radii: [[f32; 4]; 2],
+    pub fov: [[f32; 4]; 2],
+}
+const _: () = assert!(core::mem::size_of::<Constants>() == 48 * 4);
+
+/// One eye's hidden area in its own pixels: the lens axis, the visible ellipse's radii (left, right, up, down) and the
+/// FOV's rectangle (left, top, right, bottom).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EyeHidden {
+    pub axis: [f32; 2],
+    pub radii: [f32; 4],
+    pub fov: [f32; 4],
+}
+
+/// The hidden area of an eye `w` x `h` pixels rendering the window `rendered` (tangents), its runtime FOV `fov` and the
+/// visible radius in percent of each half-FOV (hidden_area::hidden in pixels).
+pub fn eye_hidden(fov: &crate::hidden_area::Fov, rendered: &crate::hidden_area::Fov, radius_percent: f32, w: f32, h: f32) -> Option<EyeHidden> {
+    let r = radius_percent * 0.01;
+    eye_hidden_radii(fov, rendered, [r * -fov.left, r * fov.right, r * fov.up, r * -fov.down], w, h)
+}
+/// The same with the visible ellipse's radii in tangents (left, right, up, down) -- for the runtime's outline, the
+/// smallest such ellipse holding it (hidden_area::outline_radii): everything outside is hidden for certain.
+pub fn eye_hidden_radii(fov: &crate::hidden_area::Fov, rendered: &crate::hidden_area::Fov, radii: [f32; 4], w: f32, h: f32) -> Option<EyeHidden> {
+    let (sx, sy) = (rendered.right - rendered.left, rendered.up - rendered.down);
+    if !(sx > 0.0 && sy > 0.0 && w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let (px, py) = (w / sx, h / sy);
+    let axis = [-rendered.left * px, rendered.up * py];
+    Some(EyeHidden {
+        axis,
+        radii: [radii[0] * px, radii[1] * px, radii[2] * py, radii[3] * py],
+        fov: [axis[0] + fov.left * px, axis[1] - fov.up * py, axis[0] + fov.right * px, axis[1] - fov.down * py],
+    })
+}
+
+/// The VRS centre of an eye `w` x `h` pixels: `width` x `height` percent of it about the lens axis `axis` (fractions)
+/// moved by the offsets (percent), kept inside the image; the ring 8 % of the image further out.
+pub fn eye_centre(s: &crate::vrs::Settings, axis: [f32; 2], w: f32, h: f32) -> ([f32; 4], [f32; 4]) {
+    let (cw, ch) = (w * s.width / 100.0, h * s.height / 100.0);
+    let cx = (axis[0] + s.offset_x / 100.0) * w;
+    let cy = (axis[1] + s.offset_y / 100.0) * h;
+    let left = (cx - cw * 0.5).clamp(0.0, (w - cw).max(0.0));
+    let top = (cy - ch * 0.5).clamp(0.0, (h - ch).max(0.0));
+    let centre = [left, top, left + cw, top + ch];
+    let (gx, gy) = (0.08 * w, 0.08 * h);
+    (centre, [centre[0] - gx, centre[1] - gy, centre[2] + gx, centre[3] + gy])
+}
+
+/// The constants for an engine rate image of `tiles` (across, down) of `tile` pixels over two eyes `eye` (w, h) wide side
+/// by side; None when there is nothing to coarsen or the image does not hold the eyes.
+pub fn constants(
+    tiles: (u32, u32),
+    tile: u32,
+    eye: (u32, u32),
+    vrs: &crate::vrs::Settings,
+    additional: bool,
+    axes: [[f32; 2]; 2],
+    hidden: [Option<EyeHidden>; 2],
+) -> Option<Constants> {
+    let (ew, eh) = eye;
+    if ew == 0 || eh == 0 || tile == 0 || 2 * ew > tiles.0 * tile || eh > tiles.1 * tile {
+        return None;
+    }
+    let mut mode = vrs.mode.clamp(0, 2) as u32;
+    if mode == 2 && !additional {
+        mode = 1;
+    }
+    let hidden_on = hidden.iter().any(Option::is_some);
+    if mode == 0 && !hidden_on {
+        return None;
+    }
+    let mut k = Constants {
+        grid: [tiles.0, tiles.1, tile, ew],
+        mode: [mode, if additional { 2 } else { 1 }, hidden_on as u32, 0],
+        ..Constants::default()
+    };
+    let (w, h) = (ew as f32, eh as f32);
+    for e in 0..2 {
+        let (centre, ring) = eye_centre(vrs, axes[e], w, h);
+        k.centre[e] = centre;
+        k.ring[e] = ring;
+        // an eye without a hidden area: its whole image visible
+        let eh_ = hidden[e].unwrap_or(EyeHidden { axis: [w * 0.5, h * 0.5], radii: [1e9; 4], fov: [-1e9, -1e9, 1e9, 1e9] });
+        k.axis[e] = [eh_.axis[0], eh_.axis[1], 0.0, 0.0];
+        k.radii[e] = eh_.radii;
+        k.fov[e] = eh_.fov;
+    }
+    Some(k)
+}
+
+/// The engine's rate state per tile as the shader combines it: each axis' log2 the coarser of the two.
+pub fn combine(engine: u8, level: u32) -> u8 {
+    let (x, y) = ((engine >> 2) as u32, (engine & 3) as u32);
+    ((x.max(level) << 2) | y.max(level)) as u8
+}
+
+// ---- the frame (the plugin's hooks call these)
+
+#[cfg(feature = "rust-build")]
+pub use frame::*;
+#[cfg(feature = "rust-build")]
+mod frame {
+    use super::*;
+    use core::ffi::c_void;
+    unsafe extern "C" {
+        fn GetMenuMode() -> i32;
+    }
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::Mutex;
+
+    use cvr_host::fast::FastMap;
+    use windows::core::{Interface, PCSTR};
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+
+    /// Live switch: 0 leaves the engine's rate image as it is.
+    #[unsafe(no_mangle)]
+    pub static CyberpunkVR_RateFoveation: AtomicU32 = AtomicU32::new(1);
+    /// Passes recorded, frames left as the engine made them (an enhanced or split barrier on the image), failures, images,
+    /// draws recorded after the image's dispatch on the list that wrote it (they read it before the pass at its end).
+    #[unsafe(no_mangle)]
+    pub static CyberpunkVR_RateFoveationCounts: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    /// Diagnostic: 1 copies the rate image before and after the next pass into a readback and logs both histograms
+    /// ("[rate-foveation] probe") a few frames later; back to 0 then.
+    #[unsafe(no_mangle)]
+    pub static CyberpunkVR_RateFoveationProbe: AtomicU32 = AtomicU32::new(0);
+    struct Probe {
+        readback: ID3D12Resource,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        size: u64,
+        frames: u32,
+        constants: Constants,
+    }
+    // SAFETY: a free-threaded D3D12 object, used under the mutex.
+    unsafe impl Send for Probe {}
+    static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
+    fn histogram(bytes: &[u8], footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, offset: usize) -> [u64; 11] {
+        let mut h = [0u64; 11];
+        let (w, rows, pitch) = (footprint.Footprint.Width as usize, footprint.Footprint.Height as usize, footprint.Footprint.RowPitch as usize);
+        for y in 0..rows {
+            for x in 0..w {
+                let v = bytes[offset + footprint.Offset as usize + y * pitch + x] as usize;
+                h[v.min(10)] += 1;
+            }
+        }
+        h
+    }
+    fn probe_tick() {
+        let mut guard = PROBE.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(probe) = guard.as_mut() else { return };
+        probe.frames += 1;
+        if probe.frames < 6 {
+            return;
+        }
+        let mut data = core::ptr::null_mut();
+        let range = D3D12_RANGE { Begin: 0, End: (2 * probe.size) as usize };
+        // SAFETY: the readback buffer, written by copies a few frames ago.
+        if unsafe { probe.readback.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null() {
+            // SAFETY: the mapped buffer's bytes.
+            let bytes = unsafe { core::slice::from_raw_parts(data as *const u8, (2 * probe.size) as usize) };
+            let before = histogram(bytes, &probe.footprint, 0);
+            let after = histogram(bytes, &probe.footprint, probe.size as usize);
+            cvr_host::log!(
+                "[rate-foveation] probe {}x{}: rates (1x1,1x2,2x1,2x2,2x4,4x2,4x4) before {:?} after {:?}; constants {:?}\n",
+                probe.footprint.Footprint.Width,
+                probe.footprint.Footprint.Height,
+                [before[0], before[1], before[4], before[5], before[6], before[9], before[10]],
+                [after[0], after[1], after[4], after[5], after[6], after[9], after[10]],
+                probe.constants
+            );
+            // SAFETY: as above.
+            unsafe { probe.readback.Unmap(0, None) };
+        }
+        *guard = None;
+        CyberpunkVR_RateFoveationProbe.store(0, Relaxed);
+    }
+
+    const SHADER: &str = r#"
+    RWTexture2D<uint> Rates : register(u0);
+    cbuffer Foveation : register(b0) {
+        uint4 grid;      // tiles across, down, the tile's pixels, the right eye's first pixel column (0: one image)
+        uint4 mode;      // 0 / 1 2x2 outside the centre / 2 also 4x4 outside the ring; the coarsest log2; the hidden test
+        float4 centre[2];
+        float4 ring[2];
+        float4 axis[2];
+        float4 radii[2]; // the visible ellipse's left, right, up, down radii
+        float4 fov[2];
+    }
+    bool Outside(float4 r, float2 a, float2 b) { return b.x <= r.x || a.x >= r.z || b.y <= r.y || a.y >= r.w; }
+    [numthreads(8, 8, 1)] void Foveate(uint3 id : SV_DispatchThreadID) {
+        if (any(id.xy >= grid.xy)) return;
+        float2 a = float2(id.xy) * float(grid.z);
+        float2 b = a + float(grid.z);
+        uint eye = 0;
+        if (grid.w > 0) {
+            const float seam = float(grid.w);
+            if (a.x < seam && b.x > seam) return;   // a tile over the eyes' seam keeps the engine's rate
+            if (a.x >= seam) { eye = 1; a.x -= seam; b.x -= seam; }
+        }
+        uint level = 0;
+        if (mode.x > 0 && Outside(centre[eye], a, b)) level = (mode.x == 2 && Outside(ring[eye], a, b)) ? 2 : 1;
+        if (mode.z != 0) {
+            bool hidden = Outside(fov[eye], a, b);
+            if (!hidden) {
+                const float2 q = clamp(axis[eye].xy, a, b) - axis[eye].xy;
+                const float2 r = float2(q.x < 0 ? radii[eye].x : radii[eye].y, q.y < 0 ? radii[eye].z : radii[eye].w);
+                const float2 n = q / max(r, 1e-3);
+                hidden = dot(n, n) > 1.0;
+            }
+            if (hidden) level = 2;
+        }
+        level = min(level, mode.y);
+        if (level == 0) return;
+        const uint e = Rates[id.xy];
+        Rates[id.xy] = (max(e >> 2, level) << 2) | max(e & 3, level);
+    }
+    "#;
+
+
+    /// The pass is wanted this frame (tick): engine stereo, the switch on, VRS or the hidden area on, no menu.
+    static WANTED: AtomicBool = AtomicBool::new(false);
+    /// The rate image the engine last bound (unowned; the pass holds its own reference).
+    static IMAGE: AtomicUsize = AtomicUsize::new(0);
+    /// Lists that moved the image into UNORDERED_ACCESS (they write it) this recording, with its state since.
+    #[derive(Clone, Copy)]
+    struct Mark {
+        state: D3D12_RESOURCE_STATES,
+        blocked: bool,
+        /// The image the list moved into UNORDERED_ACCESS (the engine may make a new one at a resolution change).
+        image: usize,
+    }
+    static MARKS: Mutex<Option<FastMap<usize, Mark>>> = Mutex::new(None);
+    static MARKED: AtomicU32 = AtomicU32::new(0);
+
+    /// UAV slots for the engine's images: one is rewritten only when a sixteenth new image arrives.
+    const SLOTS: usize = 16;
+    struct Pass {
+        root: ID3D12RootSignature,
+        pso: ID3D12PipelineState,
+        heap: ID3D12DescriptorHeap,
+        /// The images given a UAV (slot i of the heap), oldest replaced first.
+        images: [Option<ID3D12Resource>; SLOTS],
+        next: usize,
+        stride: u32,
+        tile: u32,
+        additional: bool,
+    }
+    // SAFETY: free-threaded D3D12 objects, used under the mutex.
+    unsafe impl Send for Pass {}
+    /// None: not tried yet; Some(None): unsupported or failed for the process.
+    static PASS: Mutex<Option<Option<Pass>>> = Mutex::new(None);
+
+    fn count(i: usize) {
+        CyberpunkVR_RateFoveationCounts[i].fetch_add(1, Relaxed);
+    }
+    fn internal() -> bool {
+        cvr_host::probe::internal()
+    }
+
+    /// Tick: once a frame; whether the pass is wanted.
+    pub fn tick(vrs_mode: i32) {
+        let hidden = crate::used_moved_exports_rest::CyberpunkVR_HiddenAreaEnabled.load(Relaxed) != 0;
+        // SAFETY: a plain getter of the plugin.
+        let menu = unsafe { GetMenuMode() } != 0;
+        let wanted = CyberpunkVR_RateFoveation.load(Relaxed) != 0 && crate::engine_stereo::enabled() && (vrs_mode != 0 || hidden) && !menu;
+        WANTED.store(wanted, Relaxed);
+        probe_tick();
+    }
+
+    /// The engine bound a rate image (RSSetShadingRateImage).
+    pub fn note_image(image: *mut c_void) {
+        if !image.is_null() && WANTED.load(Relaxed) && IMAGE.load(Relaxed) != image as usize {
+            IMAGE.store(image as usize, Relaxed);
+            count(3);
+        }
+    }
+
+
+    /// The list's barriers after the original: the list that moves the image into UNORDERED_ACCESS writes it and is
+    /// marked; the image's state is followed on a marked list.
+    ///
+    /// # Safety
+    /// `barriers` holds `count` barriers.
+    pub unsafe fn note_barriers(list: *mut c_void, count: u32, barriers: *const D3D12_RESOURCE_BARRIER) {
+        if barriers.is_null() || internal() {
+            return;
+        }
+        if CyberpunkVR_RateFoveationProbe.load(Relaxed) == 3 {
+            // SAFETY: the caller's barriers.
+            unsafe { log_image_barriers(list, count, barriers) };
+        }
+        let image = IMAGE.load(Relaxed);
+        if image == 0 || (!WANTED.load(Relaxed) && MARKED.load(Relaxed) == 0) {
+            return;
+        }
+        for i in 0..count as usize {
+            // SAFETY: the caller's barriers.
+            let b = unsafe { &*barriers.add(i) };
+            if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                continue;
+            }
+            // SAFETY: a transition's union member and its pointer's bits.
+            let t = unsafe { &b.Anonymous.Transition };
+            let resource: usize = unsafe { core::mem::transmute_copy(&t.pResource) };
+            if resource != image {
+                continue;
+            }
+            let split = b.Flags.0 & (D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY.0) != 0;
+            let mut guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
+            let marks = guard.get_or_insert_with(cvr_host::fast::fast_map);
+            match marks.get_mut(&(list as usize)) {
+                Some(mark) if split => mark.blocked = true,
+                Some(mark) => mark.state = t.StateAfter,
+                None if WANTED.load(Relaxed) && !split && t.StateAfter == D3D12_RESOURCE_STATE_UNORDERED_ACCESS => {
+                    marks.insert(list as usize, Mark { state: t.StateAfter, blocked: false, image });
+                    MARKED.fetch_add(1, Relaxed);
+                }
+                None => {}
+            }
+        }
+    }
+    /// Diagnostic (probe 3): every distinct transition of the image (node, before, after, the list's mark), logged.
+    static LOGGED: Mutex<Vec<(u32, i32, i32, bool)>> = Mutex::new(Vec::new());
+    unsafe fn log_image_barriers(list: *mut c_void, count: u32, barriers: *const D3D12_RESOURCE_BARRIER) {
+        let image = IMAGE.load(Relaxed);
+        for i in 0..count as usize {
+            // SAFETY: the caller's barriers.
+            let b = unsafe { &*barriers.add(i) };
+            if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                continue;
+            }
+            // SAFETY: a transition's member and its pointer's bits.
+            let t = unsafe { &b.Anonymous.Transition };
+            let resource: usize = unsafe { core::mem::transmute_copy(&t.pResource) };
+            if resource != image {
+                continue;
+            }
+            let node = crate::list_detours::Context::read().node();
+            let marked = MARKS.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|m| m.contains_key(&(list as usize)));
+            let key = (node, t.StateBefore.0, t.StateAfter.0, marked);
+            let mut logged = LOGGED.lock().unwrap_or_else(|p| p.into_inner());
+            if logged.len() < 64 && !logged.contains(&key) {
+                logged.push(key);
+                cvr_host::log!(
+                    "[rate-foveation] image barrier node=0x{:X} 0x{:X} -> 0x{:X} flags {} marked {}
+",
+                    node,
+                    t.StateBefore.0,
+                    t.StateAfter.0,
+                    b.Flags.0,
+                    marked as i32
+                );
+            }
+        }
+    }
+
+    /// The list's enhanced barriers: one on the image leaves the frame as the engine made it.
+    ///
+    /// # Safety
+    /// `groups` holds `count` groups.
+    pub unsafe fn note_enhanced(list: *mut c_void, count: u32, groups: *const D3D12_BARRIER_GROUP) {
+        if MARKED.load(Relaxed) == 0 || groups.is_null() || internal() {
+            return;
+        }
+        let image = IMAGE.load(Relaxed);
+        let mut touches = false;
+        for g in 0..count as usize {
+            // SAFETY: the caller's groups.
+            let group = unsafe { &*groups.add(g) };
+            if group.Type != D3D12_BARRIER_TYPE_TEXTURE {
+                continue;
+            }
+            // SAFETY: a texture group's member.
+            let barriers = unsafe { group.Anonymous.pTextureBarriers };
+            if barriers.is_null() {
+                continue;
+            }
+            // SAFETY: the group's barriers.
+            for b in unsafe { core::slice::from_raw_parts(barriers, group.NumBarriers as usize) } {
+                // SAFETY: the pointer's bits.
+                let resource: usize = unsafe { core::mem::transmute_copy(&b.pResource) };
+                touches |= resource == image;
+            }
+        }
+        if touches {
+            let mut guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(mark) = guard.as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+                mark.blocked = true;
+            }
+        }
+    }
+
+    /// A draw on `list`: one recorded after the image's write on the list that wrote it reads the image unfoveated.
+    pub fn note_draw(list: *mut c_void) {
+        if MARKED.load(Relaxed) == 0 || internal() {
+            return;
+        }
+        let guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.as_ref().is_some_and(|m| m.contains_key(&(list as usize))) {
+            count(4);
+        }
+    }
+
+    /// Before the list's Close: the pass at its end when its dispatch wrote the image.
+    pub fn before_close(list: *mut c_void) {
+        if MARKED.load(Relaxed) == 0 || internal() {
+            return;
+        }
+        let mark = {
+            let mut guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
+            guard.as_mut().and_then(|m| m.remove(&(list as usize)))
+        };
+        let Some(mark) = mark else { return };
+        MARKED.fetch_sub(1, Relaxed);
+        if mark.blocked {
+            count(1);
+            return;
+        }
+        // SAFETY: the engine's live list, being recorded on this thread.
+        let Some(l) = (unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }) else { return };
+        if !record(l, mark.state, mark.image) {
+            count(2);
+        }
+    }
+
+    fn compile() -> Option<cvr_gpu::dxil::Code> {
+        cvr_gpu::dxil::pick(cvr_gpu::dxil::RATE_FOVEATION_CS, || {
+            let (mut code, mut error): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+            // SAFETY: the source's bytes and length, NUL-terminated entry and target, out-blobs.
+            let hr = unsafe {
+                D3DCompile(
+                    SHADER.as_ptr() as *const c_void,
+                    SHADER.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    PCSTR(c"Foveate".as_ptr() as *const u8),
+                    PCSTR(c"cs_5_0".as_ptr() as *const u8),
+                    1 << 15,
+                    0,
+                    &mut code,
+                    Some(&mut error),
+                )
+            };
+            if hr.is_err() {
+                cvr_host::log!("[rate-foveation] the shader did not compile\n");
+                return None;
+            }
+            code
+        })
+    }
+
+    fn build(device: &ID3D12Device) -> Option<Pass> {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        // SAFETY: the options struct and its size.
+        unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &mut options as *mut _ as *mut c_void, core::mem::size_of_val(&options) as u32)
+        }
+        .ok()?;
+        if options.VariableShadingRateTier.0 < D3D12_VARIABLE_SHADING_RATE_TIER_2.0 || options.ShadingRateImageTileSize == 0 {
+            cvr_host::log!("[rate-foveation] no Tier 2 variable-rate shading: off\n");
+            return None;
+        }
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            ..Default::default()
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 48 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };
+        let (mut blob, mut error): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+        // SAFETY (whole block): descriptions on the stack outliving the calls; the live device.
+        unsafe {
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut error)).ok()?;
+            let blob = blob?;
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, core::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).ok()?;
+            let code = compile()?;
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: core::mem::transmute_copy(&root),
+                CS: code.bytecode(),
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&pso_desc).ok()?;
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: SLOTS as u32,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .ok()?;
+            let _ = heap.SetName(windows::core::w!("CVR_rate_foveation"));
+            cvr_host::log!(
+                "[rate-foveation] ready: tile {} px, additional rates {}\n",
+                options.ShadingRateImageTileSize,
+                options.AdditionalShadingRatesSupported.as_bool() as i32
+            );
+            Some(Pass {
+                root,
+                pso,
+                heap,
+                images: Default::default(),
+                next: 0,
+                stride: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+                tile: options.ShadingRateImageTileSize,
+                additional: options.AdditionalShadingRatesSupported.as_bool(),
+            })
+        }
+    }
+
+    fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: core::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: the same pointer without an AddRef; ManuallyDrop never releases it.
+                    pResource: unsafe { core::mem::transmute_copy(resource) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        }
+    }
+    fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                // SAFETY: the same pointer without an AddRef; ManuallyDrop never releases it.
+                UAV: core::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: unsafe { core::mem::transmute_copy(resource) } }),
+            },
+        }
+    }
+
+    /// Each eye's geometry now: its lens axis and hidden area (when the mask is on).
+    fn eyes(eye: (u32, u32)) -> ([[f32; 2]; 2], [Option<EyeHidden>; 2]) {
+        let axes = [crate::foveated::eye_axis(0), crate::foveated::eye_axis(1)];
+        let mut hidden = [None, None];
+        let mode = crate::used_moved_exports_rest::CyberpunkVR_HiddenAreaEnabled.load(Relaxed) as i32;
+        if mode != 0 {
+            let radius = crate::hidden_area::cvr_hidden_area_normalize(crate::hidden_area::Settings {
+                enabled: 1,
+                radius: f32::from_bits(crate::typed_moved_exports::CyberpunkVR_HiddenAreaRadius.load(Relaxed)),
+            })
+            .radius;
+            for (e, slot) in hidden.iter_mut().enumerate() {
+                if let Some((fov, rendered)) = crate::hidden_area_table::eye_frustum(e) {
+                    let lens = (mode == crate::hidden_area::LENS).then(|| cvr_xr::visibility_mask::outline(e)).flatten();
+                    *slot = match lens {
+                        Some(p) => eye_hidden_radii(&fov, &rendered, crate::hidden_area::outline_radii(&p), eye.0 as f32, eye.1 as f32),
+                        None => eye_hidden(&fov, &rendered, radius, eye.0 as f32, eye.1 as f32),
+                    };
+                }
+            }
+        }
+        (axes, hidden)
+    }
+
+    fn record(list: &ID3D12GraphicsCommandList, state: D3D12_RESOURCE_STATES, image: usize) -> bool {
+        let image_raw = image as *mut c_void;
+        // SAFETY: the engine's image, alive while it binds it (the pass takes its own reference below).
+        let Some(image) = (unsafe { ID3D12Resource::from_raw_borrowed(&image_raw) }) else { return false };
+        let _internal = cvr_host::probe::Internal::new();
+        let mut guard = PASS.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            let mut device: Option<ID3D12Device> = None;
+            // SAFETY: the live list.
+            let built = unsafe { list.GetDevice(&mut device) }.ok().and(device).and_then(|d| build(&d));
+            *guard = Some(built);
+        }
+        let Some(Some(pass)) = guard.as_mut() else { return false };
+        // SAFETY: the live image.
+        let d = unsafe { image.GetDesc() };
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || d.Format != DXGI_FORMAT_R8_UINT
+            || !d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            || d.Width > u32::MAX as u64
+        {
+            return false;
+        }
+        let vrs = crate::fixed_vrs::applied_settings();
+        let eye = crate::engine_stereo::eye_size();
+        let (axes, hidden) = eyes(eye);
+        let Some(k) = constants((d.Width as u32, d.Height), pass.tile, eye, &vrs, pass.additional, axes, hidden) else {
+            return true;
+        };
+        // SAFETY (whole block): the live device objects, the engine's image and its list being recorded.
+        unsafe {
+            let slot = match pass.images.iter().position(|i| i.as_ref().map(Interface::as_raw) == Some(image_raw)) {
+                Some(slot) => slot,
+                None => {
+                    let slot = pass.next;
+                    pass.next = (pass.next + 1) % SLOTS;
+                    pass.images[slot] = None;
+                    slot
+                }
+            };
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: pass.heap.GetCPUDescriptorHandleForHeapStart().ptr + slot * pass.stride as usize,
+            };
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: pass.heap.GetGPUDescriptorHandleForHeapStart().ptr + (slot * pass.stride as usize) as u64,
+            };
+            if pass.images[slot].is_none() {
+                let mut device: Option<ID3D12Device> = None;
+                if list.GetDevice(&mut device).is_err() {
+                    return false;
+                }
+                let Some(device) = device else { return false };
+                let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8_UINT,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
+                device.CreateUnorderedAccessView(image, None, Some(&view), cpu);
+                pass.images[slot] = Some(image.clone());
+            }
+            let keep = [pass.heap.as_raw(), pass.root.as_raw(), pass.pso.as_raw(), image_raw];
+            if !cvr_gpu::command_resources::keep(list, &keep) {
+                return false;
+            }
+            list.ResourceBarrier(&[if state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                uav_barrier(image)
+            } else {
+                transition(image, state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            }]);
+            // The probe: the image as the engine wrote it, before the pass.
+            let probe = if CyberpunkVR_RateFoveationProbe.load(Relaxed) == 1 && PROBE.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
+                let mut device: Option<ID3D12Device> = None;
+                let _ = list.GetDevice(&mut device);
+                device.and_then(|device| {
+                    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                    let mut size = 0u64;
+                    device.GetCopyableFootprints(&d, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut size));
+                    let size = size.div_ceil(512) * 512;
+                    let desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 2 * size,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    };
+                    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+                    let mut readback: Option<ID3D12Resource> = None;
+                    device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback).ok()?;
+                    readback.map(|readback| Probe { readback, footprint, size, frames: 0, constants: k })
+                })
+            } else {
+                None
+            };
+            let copy = |probe: &Probe, slot: u64| {
+                let mut placed = probe.footprint;
+                placed.Offset += slot * probe.size;
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: core::mem::transmute_copy(&probe.readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: core::mem::transmute_copy(image),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.ResourceBarrier(&[transition(image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                list.ResourceBarrier(&[transition(image, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            };
+            if let Some(p) = &probe {
+                let _ = cvr_gpu::command_resources::keep(list, &[p.readback.as_raw()]);
+                copy(p, 0);
+            }
+            list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+            list.SetComputeRootSignature(&pass.root);
+            list.SetPipelineState(&pass.pso);
+            list.SetComputeRoot32BitConstants(0, 48, &k as *const Constants as *const c_void, 0);
+            list.SetComputeRootDescriptorTable(1, gpu);
+            list.Dispatch(k.grid[0].div_ceil(8), k.grid[1].div_ceil(8), 1);
+            if let Some(p) = probe {
+                list.ResourceBarrier(&[uav_barrier(image)]);
+                copy(&p, 1);
+                CyberpunkVR_RateFoveationProbe.store(2, Relaxed);
+                *PROBE.lock().unwrap_or_else(|q| q.into_inner()) = Some(p);
+            }
+            list.ResourceBarrier(&[if state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                uav_barrier(image)
+            } else {
+                transition(image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, state)
+            }]);
+        }
+        count(0);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hidden_area::Fov;
+
+    fn quest3_left() -> (Fov, Fov) {
+        let fov = Fov { left: (-0.942f32).tan(), right: 0.698f32.tan(), up: 0.778f32.tan(), down: (-0.954f32).tan() };
+        (fov, fov)
+    }
+
+    #[test]
+    fn the_coarser_axis_wins() {
+        // engine 1x2 (0,1) with ours 2x2 -> 2x2; engine 2x4 (1,2) with ours 2x2 -> 2x4; 4x4 over anything -> 4x4
+        assert_eq!(combine(1, 1), 5);
+        assert_eq!(combine(6, 1), 6);
+        assert_eq!(combine(0, 2), 10);
+        assert_eq!(combine(9, 0), 9);
+        // never 1x4 or 4x1
+        for e in [0u8, 1, 4, 5, 6, 9, 10] {
+            for l in 0..3 {
+                assert!([0u8, 1, 4, 5, 6, 9, 10].contains(&combine(e, l)), "{e} {l}");
+            }
+        }
+    }
+
+    #[test]
+    fn constants_follow_each_eye() {
+        let vrs = crate::vrs::Settings { mode: 1, width: 70.0, height: 65.0, offset_x: 0.0, offset_y: 0.0 };
+        let (fov, rendered) = quest3_left();
+        let hidden = eye_hidden(&fov, &rendered, 100.0, 1081.0, 1169.0).unwrap();
+        // the axis 62 % across, 41 % down; radius 100 % touches the panel's edges
+        assert!((hidden.axis[0] / 1081.0 - 0.621).abs() < 0.01 && (hidden.axis[1] / 1169.0 - 0.41).abs() < 0.01);
+        assert!((hidden.fov[0]).abs() < 0.5 && (hidden.fov[2] - 1081.0).abs() < 0.5);
+        let k = constants((136, 74), 16, (1081, 1169), &vrs, true, [[0.621, 0.41], [0.379, 0.41]], [Some(hidden), None]).unwrap();
+        assert_eq!(k.grid, [136, 74, 16, 1081]);
+        assert_eq!(k.mode, [1, 2, 1, 0]);
+        // each centre about its own lens axis: the left eye's towards its right (nasal) side, the right eye's mirrored
+        let mid = |r: [f32; 4]| (r[0] + r[2]) * 0.5;
+        assert!((mid(k.centre[0]) - 0.621 * 1081.0).abs() < 1.0 && (mid(k.centre[1]) - 0.379 * 1081.0).abs() < 1.0, "{:?}", k.centre);
+        // a centre wider than the room beside the axis is kept inside the image
+        let wide = crate::vrs::Settings { width: 95.0, ..vrs };
+        let (c, _) = eye_centre(&wide, [0.621, 0.41], 1081.0, 1169.0);
+        assert!(c[0] >= 0.0 && (c[2] - 1081.0).abs() < 0.5, "{c:?}");
+        // no 4x4 ring without mode 2; nothing at all with VRS and the mask off
+        let off = crate::vrs::Settings { mode: 0, ..vrs };
+        assert!(constants((136, 74), 16, (1081, 1169), &off, true, [[0.5, 0.5]; 2], [None, None]).is_none());
+        // an image too small for the eyes is left alone
+        assert!(constants((60, 74), 16, (1081, 1169), &vrs, true, [[0.5, 0.5]; 2], [None, None]).is_none());
+    }
+}

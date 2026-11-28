@@ -1,7 +1,12 @@
 //! Foveated DLSS's policy (formerly src/Render/FoveatedDlssSettings.cpp): its settings (the mode, the full-resolution
-//! centre's size and offset in percent of the view, the boundary overlay), the delayed application (an expensive
-//! rebuild waits a second after the last change and while the panel is being edited), and the centre region in render
-//! and output pixels.
+//! centre's size in percent of the view and its offset from the lens axis, the boundary overlay), the delayed
+//! application (an expensive rebuild waits a second after the last change and while the panel is being edited), and the
+//! centre region in render and output pixels.
+//!
+//! The centre sits on the eye's lens axis -- the point of its rendered image the eye looks straight ahead through (on an
+//! asymmetric headset ~12 % of the width towards the nose and ~9 % of the height above the image centre on a Quest 3)
+//! -- plus the user's offset. Its crop is chosen so that its origin and size land on whole output pixels: the centre's
+//! own DLSS output is then copied into the eye image pixel for pixel, never resampled.
 use core::ffi::{c_char, c_void};
 use std::sync::Mutex;
 
@@ -27,9 +32,19 @@ const DEFAULTS: Settings = Settings {
     height_percent: 65.0,
     show_boundary: false,
     offset_x_percent: 0.0,
-    offset_y_percent: -10.0,
+    offset_y_percent: 0.0,
     parsed_dimensions: 0,
 };
+/// The offsets' range in percent of the eye image (the placement keeps the region inside the image).
+pub const OFFSET_RANGE: f32 = 25.0;
+/// parsed_dimensions: the width, the height, the centre's x and y offsets read from their own keys.
+const PARSED_WIDTH: u8 = 1;
+const PARSED_HEIGHT: u8 = 2;
+const PARSED_CENTER_X: u8 = 4;
+const PARSED_CENTER_Y: u8 = 8;
+/// The image-centred offset the old keys defaulted to (xr_foveated_offset_y=-10: about where a Quest 3's lens axis
+/// lies); an old offset is migrated relative to it.
+const OLD_DEFAULT_OFFSET_Y: f32 = -10.0;
 impl Default for Settings {
     fn default() -> Settings {
         DEFAULTS
@@ -66,9 +81,9 @@ pub fn normalize(mut v: Settings) -> Settings {
     v.mode = v.mode.clamp(0, 3);
     v.width_percent = if v.width_percent.is_finite() { cpp_clamp(v.width_percent, 20.0, 100.0) } else { DEFAULTS.width_percent };
     v.height_percent = if v.height_percent.is_finite() { cpp_clamp(v.height_percent, 20.0, 100.0) } else { DEFAULTS.height_percent };
-    let (max_x, max_y) = ((100.0 - v.width_percent) * 0.5, (100.0 - v.height_percent) * 0.5);
-    v.offset_x_percent = cpp_clamp(if v.offset_x_percent.is_finite() { v.offset_x_percent } else { DEFAULTS.offset_x_percent }, -max_x, max_x);
-    v.offset_y_percent = cpp_clamp(if v.offset_y_percent.is_finite() { v.offset_y_percent } else { DEFAULTS.offset_y_percent }, -max_y, max_y);
+    let range = OFFSET_RANGE;
+    v.offset_x_percent = cpp_clamp(if v.offset_x_percent.is_finite() { v.offset_x_percent } else { DEFAULTS.offset_x_percent }, -range, range);
+    v.offset_y_percent = cpp_clamp(if v.offset_y_percent.is_finite() { v.offset_y_percent } else { DEFAULTS.offset_y_percent }, -range, range);
     v.parsed_dimensions = 0;
     v
 }
@@ -114,28 +129,93 @@ impl SettingsDelay {
     }
 }
 
-/// CenterRegion: the full-resolution centre, at least 32 render pixels, placed by the offset and clamped inside.
-pub fn center_region(settings: Settings, render_w: u32, render_h: u32, output_w: u32, output_h: u32) -> Region {
+/// The straight-ahead point of a rendered image with this window (tangents), as fractions of the image from its left
+/// and top edges; the centre for a window that does not hold it.
+pub fn axis_of(l: f32, r: f32, d: f32, u: f32) -> [f32; 2] {
+    let (sx, sy) = (r - l, u - d);
+    if !(sx > 0.0 && sy > 0.0 && l < 0.0 && r > 0.0 && d < 0.0 && u > 0.0) {
+        return [0.5, 0.5];
+    }
+    // Quantised to 1/400: the windows come from float tracking data; the region must not move with their noise.
+    let q = |v: f32| (v.clamp(0.1, 0.9) * 400.0).round() / 400.0;
+    [q(-l / sx), q(u / sy)]
+}
+
+/// The lens axis of physical eye `eye` (0 left, 1 right) in its rendered image: its asymmetric window when the
+/// projection gives each eye its own, else the image centre (a symmetric window is centred on the axis).
+#[cfg(feature = "rust-build")]
+pub fn eye_axis(eye: usize) -> [f32; 2] {
+    if eye > 1 || !crate::eye_windows::projection_active() {
+        return [0.5, 0.5];
+    }
+    crate::eye_windows::eye_windows(true).map_or([0.5, 0.5], |w| axis_of(w[eye].l, w[eye].r, w[eye].d, w[eye].u))
+}
+/// Without the plugin's views (the unit tests' build): the image centre.
+#[cfg(not(feature = "rust-build"))]
+pub fn eye_axis(_eye: usize) -> [f32; 2] {
+    [0.5, 0.5]
+}
+
+/// One axis of the centre: a size near `percent` of `full` render pixels and an origin near `centre` (a fraction of
+/// `full`) whose images at `scale` output pixels per render pixel are as close to whole pixels as a few pixels' search
+/// finds -- the centre's DLSS output then lands on the eye image's pixel grid.
+fn place(full: u32, percent: f32, centre: f32, scale: f64) -> (u32, u32) {
+    let off_grid = |v: f64| (v - v.round()).abs();
+    let least = 32.min(full as i64);
+    let wanted = (lroundf(full as f32 * percent / 100.0) as i64).clamp(least, full as i64);
+    let mut size = wanted;
+    let mut best = f64::MAX;
+    for d in -8i64..=8 {
+        let candidate = wanted + d;
+        if candidate < least || candidate > full as i64 {
+            continue;
+        }
+        let cost = off_grid(candidate as f64 * scale) + d.unsigned_abs() as f64 * 1e-4;
+        if cost < best {
+            best = cost;
+            size = candidate;
+        }
+    }
+    let last = full as i64 - size;
+    let wanted_origin = ((centre as f64 * full as f64) - size as f64 * 0.5).round() as i64;
+    let mut origin = wanted_origin.clamp(0, last);
+    let mut best = f64::MAX;
+    for d in -8i64..=8 {
+        let candidate = wanted_origin.clamp(0, last) + d;
+        if candidate < 0 || candidate > last {
+            continue;
+        }
+        let cost = off_grid(candidate as f64 * scale) + d.unsigned_abs() as f64 * 1e-4;
+        if cost < best {
+            best = cost;
+            origin = candidate;
+        }
+    }
+    (origin as u32, size as u32)
+}
+
+/// CenterRegion: the full-resolution centre, at least 32 render pixels, on the lens axis `axis` (fractions of the image,
+/// eye_axis) moved by the offset, inside the image, its crop aligned to the output's pixels (place).
+pub fn center_region(settings: Settings, render_w: u32, render_h: u32, output_w: u32, output_h: u32, axis: [f32; 2]) -> Region {
     if render_w == 0 || render_h == 0 || output_w == 0 || output_h == 0 {
         return Region::default();
     }
     let s = normalize(settings);
-    let mut r = Region {
-        input_w: render_w.min(32u32.max(lroundf(render_w as f32 * s.width_percent / 100.0) as u32)),
-        input_h: render_h.min(32u32.max(lroundf(render_h as f32 * s.height_percent / 100.0) as u32)),
-        ..Region::default()
-    };
-    let origin = |full: u32, size: u32, offset: f32| {
-        let o = ((full - size) / 2) as i32 + lroundf(full as f32 * offset / 100.0);
-        o.clamp(0, (full - size) as i32) as u32
-    };
-    r.source_x = origin(render_w, r.input_w, s.offset_x_percent);
-    r.source_y = origin(render_h, r.input_h, s.offset_y_percent);
-    r.width = (r.input_w as f64 * output_w as f64 / render_w as f64).ceil() as u32;
-    r.height = (r.input_h as f64 * output_h as f64 / render_h as f64).ceil() as u32;
-    r.x = (r.source_x as f64 * output_w as f64 / render_w as f64) as u32;
-    r.y = (r.source_y as f64 * output_h as f64 / render_h as f64) as u32;
-    r
+    let (scale_x, scale_y) = (output_w as f64 / render_w as f64, output_h as f64 / render_h as f64);
+    let (source_x, input_w) = place(render_w, s.width_percent, axis[0] + s.offset_x_percent / 100.0, scale_x);
+    let (source_y, input_h) = place(render_h, s.height_percent, axis[1] + s.offset_y_percent / 100.0, scale_y);
+    let x = ((source_x as f64 * scale_x).round() as u32).min(output_w - 1);
+    let y = ((source_y as f64 * scale_y).round() as u32).min(output_h - 1);
+    Region {
+        x,
+        y,
+        width: ((input_w as f64 * scale_x).round() as u32).clamp(1, output_w - x),
+        height: ((input_h as f64 * scale_y).round() as u32).clamp(1, output_h - y),
+        input_w,
+        input_h,
+        source_x,
+        source_y,
+    }
 }
 
 /// ParseSetting: one ini line, as `sscanf_s` reads it; xr_foveated_edges (the old form) sets the axes no explicit key set.
@@ -152,28 +232,44 @@ pub unsafe fn parse_setting(line: *const c_char, v: &mut Settings) -> bool {
         }
         if scan(line, c"xr_foveated_width = %f", &[ptr(&mut amount)]) == 1 {
             v.width_percent = amount;
-            v.parsed_dimensions |= 1;
+            v.parsed_dimensions |= PARSED_WIDTH;
             return true;
         }
         if scan(line, c"xr_foveated_height = %f", &[ptr(&mut amount)]) == 1 {
             v.height_percent = amount;
-            v.parsed_dimensions |= 2;
+            v.parsed_dimensions |= PARSED_HEIGHT;
             return true;
         }
-        if scan(line, c"xr_foveated_offset_x = %f", &[ptr(&mut amount)]) == 1 {
+        if scan(line, c"xr_foveated_center_x = %f", &[ptr(&mut amount)]) == 1 {
             v.offset_x_percent = amount;
+            v.parsed_dimensions |= PARSED_CENTER_X;
+            return true;
+        }
+        if scan(line, c"xr_foveated_center_y = %f", &[ptr(&mut amount)]) == 1 {
+            v.offset_y_percent = amount;
+            v.parsed_dimensions |= PARSED_CENTER_Y;
+            return true;
+        }
+        // The old keys were offsets from the image centre; their default (0, -10) put the region about on a Quest 3's
+        // lens axis, so an old offset becomes one from the axis relative to that default.
+        if scan(line, c"xr_foveated_offset_x = %f", &[ptr(&mut amount)]) == 1 {
+            if v.parsed_dimensions & PARSED_CENTER_X == 0 {
+                v.offset_x_percent = amount;
+            }
             return true;
         }
         if scan(line, c"xr_foveated_offset_y = %f", &[ptr(&mut amount)]) == 1 {
-            v.offset_y_percent = amount;
+            if v.parsed_dimensions & PARSED_CENTER_Y == 0 {
+                v.offset_y_percent = amount - OLD_DEFAULT_OFFSET_Y;
+            }
             return true;
         }
         if scan(line, c"xr_foveated_edges = %f", &[ptr(&mut amount)]) == 1 {
             let size = 100.0 - 2.0 * cpp_clamp(amount, 0.0, 40.0);
-            if v.parsed_dimensions & 1 == 0 {
+            if v.parsed_dimensions & PARSED_WIDTH == 0 {
                 v.width_percent = if amount.is_finite() { size } else { DEFAULTS.width_percent };
             }
-            if v.parsed_dimensions & 2 == 0 {
+            if v.parsed_dimensions & PARSED_HEIGHT == 0 {
                 v.height_percent = if amount.is_finite() { size } else { DEFAULTS.height_percent };
             }
             return true;
@@ -190,7 +286,7 @@ pub unsafe fn parse_setting(line: *const c_char, v: &mut Settings) -> bool {
 pub fn settings_text(v: Settings) -> std::ffi::CString {
     let v = normalize(v);
     format(
-        c"xr_foveated_dlss=%d\nxr_foveated_width=%.2f\nxr_foveated_height=%.2f\nxr_foveated_boundary=%d\nxr_foveated_offset_x=%.2f\nxr_foveated_offset_y=%.2f\n",
+        c"xr_foveated_dlss=%d\nxr_foveated_width=%.2f\nxr_foveated_height=%.2f\nxr_foveated_boundary=%d\nxr_foveated_center_x=%.2f\nxr_foveated_center_y=%.2f\n",
         &[
             Arg::I(v.mode),
             Arg::F(v.width_percent as f64),
@@ -245,7 +341,7 @@ pub extern "C" fn cvr_foveated_update_settings() {
 }
 #[no_mangle]
 pub extern "C" fn cvr_foveated_center_region(v: Settings, render_w: u32, render_h: u32, output_w: u32, output_h: u32) -> Region {
-    center_region(v, render_w, render_h, output_w, output_h)
+    center_region(v, render_w, render_h, output_w, output_h, [0.5, 0.5])
 }
 /// # Safety
 /// `line` is a C string, `v` a Settings.
@@ -299,12 +395,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn centre_region_as_the_bench() {
+    fn centre_region_lands_on_output_pixels() {
         let s = Settings { mode: 1, width_percent: 60.0, height_percent: 60.0, show_boundary: false, offset_x_percent: 0.0, offset_y_percent: 0.0, parsed_dimensions: 0 };
-        let r = center_region(s, 1485, 1485, 2560, 2560);
-        assert_eq!((r.input_w, r.input_h), (891, 891));
-        assert_eq!(r.source_x, (1485 - 891) / 2);
-        assert!(r.width >= 1535 && r.x + r.width <= 2560);
+        for (render, output) in [(1485u32, 2560u32), (1081, 1864), (1169, 2016)] {
+            let r = center_region(s, render, render, output, output, [0.5, 0.5]);
+            let scale = output as f64 / render as f64;
+            assert!((r.input_w as i64 - (render as f64 * 0.6).round() as i64).abs() <= 8);
+            assert!(((r.source_x as f64 + r.input_w as f64 * 0.5) - render as f64 * 0.5).abs() <= 9.0);
+            // origin and size within a twentieth of an output pixel of whole pixels
+            for v in [r.source_x as f64 * scale, r.input_w as f64 * scale] {
+                assert!((v - v.round()).abs() < 0.05, "{render}->{output}: {v}");
+            }
+            assert!(r.x + r.width <= output && r.y + r.height <= output);
+        }
+    }
+
+    #[test]
+    fn centre_follows_the_lens_axis() {
+        let s = Settings { mode: 2, width_percent: 70.0, height_percent: 65.0, show_boundary: false, offset_x_percent: 0.0, offset_y_percent: 0.0, parsed_dimensions: 0 };
+        // Quest 3's left eye: 54 deg left, 40 right, 44.6 up, 54.7 down
+        let axis = axis_of((-0.942f32).tan(), 0.698f32.tan(), (-0.954f32).tan(), 0.778f32.tan());
+        assert!((axis[0] - 0.621).abs() < 0.01 && (axis[1] - 0.41).abs() < 0.01, "{axis:?}");
+        let r = center_region(s, 1081, 1169, 1864, 2016, axis);
+        let centre = (r.source_x as f32 + r.input_w as f32 * 0.5) / 1081.0;
+        // 0.621 wanted; a 70 % region stops at the image's right edge first
+        assert!(r.source_x + r.input_w <= 1081 && centre > 0.6, "{r:?}");
+        let vertical = (r.source_y as f32 + r.input_h as f32 * 0.5) / 1169.0;
+        assert!((vertical - 0.41).abs() < 0.01, "{r:?}");
+    }
+
+    #[test]
+    fn old_offsets_migrate_to_the_axis() {
+        let mut v = DEFAULTS;
+        unsafe {
+            assert!(parse_setting(c"xr_foveated_offset_x = 3".as_ptr(), &mut v));
+            assert!(parse_setting(c"xr_foveated_offset_y = -10".as_ptr(), &mut v));
+        }
+        assert_eq!((v.offset_x_percent, v.offset_y_percent), (3.0, 0.0));
+        let mut v = DEFAULTS;
+        unsafe {
+            assert!(parse_setting(c"xr_foveated_center_y = 4".as_ptr(), &mut v));
+            assert!(parse_setting(c"xr_foveated_offset_y = -10".as_ptr(), &mut v));
+        }
+        assert_eq!(v.offset_y_percent, 4.0);
+        assert!(settings_text(DEFAULTS).to_str().unwrap().contains("xr_foveated_center_y=0.00"));
     }
 
     #[test]

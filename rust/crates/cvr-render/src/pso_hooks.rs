@@ -92,10 +92,9 @@ mod consumers {
         // SAFETY: the live pipeline and its description.
         unsafe { crate::fixed_vrs::cvr_vrs_graphics_created(pso, &d) };
     }
-    /// The engine's stream creation, as single pass takes it.
+    /// The engine's stream creation, as single pass takes it: through the pipeline cache once the device's own is known.
     fn original_stream() -> Option<crate::single_pass_pipelines::CreateStreamFn> {
-        // SAFETY: the slot holds the engine's function or zero.
-        unsafe { core::mem::transmute::<usize, Option<crate::single_pass_pipelines::CreateStreamFn>>(super::cvr_pso_original_stream.load(Acquire)) }
+        (super::cvr_pso_original_stream.load(Acquire) != 0).then_some(crate::pso_cache::stream as crate::single_pass_pipelines::CreateStreamFn)
     }
     /// A stream pipeline made: the native probe, the families, VRS and single pass (with the engine's creation).
     pub(super) extern "C" fn stream_created(device: *mut c_void, desc: *const Desc, pso: *mut c_void) {
@@ -127,9 +126,11 @@ mod consumers {
     }
 }
 static RT: Runtime = Runtime {
-    original_stream: (&raw const cvr_pso_original_stream).cast(),
-    original_graphics: (&raw const cvr_pso_original_graphics).cast(),
-    original_compute: (&raw const cvr_pso_original_compute).cast(),
+    // The device's creations through the pipeline cache (pso_cache.rs): every pipeline the hooks, the shader twins and
+    // engine single pass make goes through these slots.
+    original_stream: (&raw const crate::pso_cache::CACHED_STREAM).cast(),
+    original_graphics: (&raw const crate::pso_cache::CACHED_GRAPHICS).cast(),
+    original_compute: (&raw const crate::pso_cache::CACHED_COMPUTE).cast(),
     stream_created: consumers::stream_created,
     graphics_created: consumers::graphics_created,
     log: consumers::log,
@@ -181,7 +182,9 @@ fn sight_twin_add(r: &Runtime, sight: *mut c_void, variant: *mut c_void, mask: *
         let n = unsafe { core::sync::atomic::AtomicU64::from_ptr(&raw mut crate::used_moved_exports::CyberpunkVR_SightScopeTwins) }
             .fetch_add(1, SeqCst)
             + 1;
-        log(r, format!("[pso] sight scope twin {n}: {:016X} -> {:016X}", sight as usize, variant as usize));
+        if cvr_host::log::verbose() {
+            log(r, format!("[pso] sight scope twin {n}: {:016X} -> {:016X}", sight as usize, variant as usize));
+        }
     } else if hr.is_err() {
         log(r, format!("[pso] sight variants attachment failed hr={:08X}", hr.0 as u32));
     }
@@ -402,7 +405,9 @@ pub unsafe fn create_stream(device: *mut c_void, desc: *const Desc, riid: *const
                 if hr.is_ok() {
                     bump!(CyberpunkVR_DebugSightSwaps);
                     bump!(CyberpunkVR_DebugPsoStream);
-                    log(r, format!("[pso] sight PS substituted (stream desc) pso={:016X}", first(out) as usize));
+                    if cvr_host::log::verbose() {
+                        log(r, format!("[pso] sight PS substituted (stream desc) pso={:016X}", first(out) as usize));
+                    }
                     if created(out) {
                         let mut twin: *mut c_void = core::ptr::null_mut();
                         if let Some(variant) = blob(2) {
@@ -573,7 +578,9 @@ pub unsafe fn create_graphics(device: *mut c_void, desc: *const Graphics, riid: 
             let hr = call(&*sight, out);
             if hr.is_ok() {
                 bump!(CyberpunkVR_DebugSightSwaps);
-                log(r, format!("[pso] sight PS substituted (graphics desc) pso={:016X}", first(out) as usize));
+                if cvr_host::log::verbose() {
+                    log(r, format!("[pso] sight PS substituted (graphics desc) pso={:016X}", first(out) as usize));
+                }
                 if created(out) {
                     let mut twin = core::ptr::null_mut();
                     if let Some(variant) = blob(2) {

@@ -17,7 +17,6 @@ use super::types::Step;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 use cvr_engine::code::{guarded_call4, guarded_call6, read};
-use cvr_host::log;
 
 #[derive(Clone, Copy)]
 pub struct Loose {
@@ -670,7 +669,7 @@ unsafe fn log_taken(a: P) {
     }
     let flags = px::rigid_body_flags(a);
     let b = px::world_bounds(a);
-    log!(
+    cvr_host::vlog!(
         "[physhands] taken: actor {:p}, userData {:016x}, {:.2} kg, flags {:02x}, asleep {}, {:.3} x {:.3} x {:.3} m\n",
         a,
         user_of(a),
@@ -773,7 +772,7 @@ pub unsafe fn taken_from_stack(taken: P) {
     d.watch_until = 0;
     d.said = 0;
     DROPS_MADE.fetch_add(1, Relaxed);
-    log!("[physhands] taken off a stack: {} things stood on it (the lowest asleep {}), coming down {:.3} m together\n", d.n, i32::from(is_sleeping(up[0].a)), distance);
+    cvr_host::vlog!("[physhands] taken off a stack: {} things stood on it (the lowest asleep {}), coming down {:.3} m together\n", d.n, i32::from(is_sleeping(up[0].a)), distance);
 }
 
 pub unsafe fn drop_step(sc: P, dt: f32) {
@@ -793,7 +792,7 @@ pub unsafe fn drop_step(sc: P, dt: f32) {
                     let asleep = is_sleeping(d.actor[i]);
                     if !asleep || (gp.p[2] - d.rest[i]).abs() > 0.005 {
                         d.said += 1;
-                        log!(
+                        cvr_host::vlog!(
                             "[physhands] let down: thing {} {}, {:.3} m from where it was put ({} ms after)\n",
                             i,
                             if asleep { "asleep" } else { "AWAKE" },
@@ -843,7 +842,7 @@ pub unsafe fn drop_step(sc: P, dt: f32) {
             let at_pose = global_pose(d.actor[0]);
             let mut lv = [0.0f32; 3];
             at::<unsafe extern "C" fn(P, *mut f32)>(d.actor[0], px::GET_LINEAR_VELOCITY)(d.actor[0], lv.as_mut_ptr());
-            log!(
+            cvr_host::vlog!(
                 "[physhands] coming down: fallen {:.3} of {:.3} m; the first thing at z {:.3} moving {:.3} m/s (gravity {:.2}, step {:.4} s)\n",
                 d.fallen,
                 d.distance,
@@ -947,7 +946,7 @@ unsafe fn dump_shapes(sc: P, p: &[f32; 3], origin: &[f32; 3]) {
             let wp = [global.p[0] + lp[0] + origin[0], global.p[1] + lp[1] + origin[1], global.p[2] + lp[2] + origin[2]];
             said += 1;
             let off = ((wp[0] - origin[0] - p[0]).powi(2) + (wp[1] - origin[1] - p[1]).powi(2) + (wp[2] - origin[2] - p[2]).powi(2)).sqrt();
-            log!(
+            cvr_host::vlog!(
                 "[physhands] shape: actor {:p} {}{} {:.1} kg user {:016x}; geometry {} ({:.3} {:.3} {:.3}) at ({:.3} {:.3} {:.3}), {:.2} m off; flags {:02x} group {:08x}{:08x} mask {:08x}{:08x}\n",
                 a,
                 if kind == 0 {
@@ -988,7 +987,7 @@ unsafe fn dump_shapes(sc: P, p: &[f32; 3], origin: &[f32; 3]) {
             one(member);
         }
     }
-    log!("[physhands] shapes round ({:.2} {:.2} {:.2}): {} listed (of {} actors, {} aggregates)\n", p[0] + origin[0], p[1] + origin[1], p[2] + origin[2], said, count, ag);
+    cvr_host::vlog!("[physhands] shapes round ({:.2} {:.2} {:.2}): {} listed (of {} actors, {} aggregates)\n", p[0] + origin[0], p[1] + origin[1], p[2] + origin[2], said, count, ag);
 }
 
 pub unsafe fn test_stack_step(sc: P, origin: &[f32; 3], dt: f32) {
@@ -1023,7 +1022,7 @@ pub unsafe fn test_stack_step(sc: P, origin: &[f32; 3], dt: f32) {
                 super::body::set_velocities(stack_made[i], &zero, &zero, false);
                 put_to_sleep(stack_made[i]);
             }
-            log!("[physhands] test stack {}\n", if there { "in place, asleep" } else { "not all there in time, asleep where they were" });
+            cvr_host::vlog!("[physhands] test stack {}\n", if there { "in place, asleep" } else { "not all there in time, asleep where they were" });
             stack_steps = 0;
         }
     }
@@ -1044,7 +1043,7 @@ pub unsafe fn test_stack_step(sc: P, origin: &[f32; 3], dt: f32) {
                 continue;
             }
             let b = px::world_bounds(e.actor);
-            log!(
+            cvr_host::vlog!(
                 "[physhands] loose {:016x}: {:.2} kg, asleep {}, centre ({:.3} {:.3} {:.3}), {:.3} x {:.3} x {:.3} m\n",
                 e.user,
                 px::mass(e.actor),
@@ -1083,7 +1082,7 @@ pub unsafe fn test_stack_step(sc: P, origin: &[f32; 3], dt: f32) {
     c.sort_by(|x, y| x.d.total_cmp(&y.d));
     stack_n = c.len().min(3);
     if stack_n < 2 {
-        log!("[physhands] test stack: {} light loose things within 0.8 m of ({:.2} {:.2} {:.2}), not enough\n", c.len(), ask.at[0], ask.at[1], ask.at[2]);
+        cvr_host::vlog!("[physhands] test stack: {} light loose things within 0.8 m of ({:.2} {:.2} {:.2}), not enough\n", c.len(), ask.at[0], ask.at[1], ask.at[2]);
         stack_n = 0;
         return;
     }
@@ -1106,7 +1105,7 @@ pub unsafe fn test_stack_step(sc: P, origin: &[f32; 3], dt: f32) {
         top += c[i].b.hi[2] - c[i].b.lo[2];
     }
     stack_steps = 240;
-    log!(
+    cvr_host::vlog!(
         "[physhands] test stack of {} at ({:.2} {:.2}), top {:.3} m over the first's foot; userData {:016x} {:016x} {:016x}\n",
         stack_n,
         cx + origin[0],

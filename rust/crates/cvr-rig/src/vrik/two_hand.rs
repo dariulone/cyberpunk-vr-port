@@ -911,7 +911,8 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
             AIM_X = 1.2;
         }
     }
-    // THE STEER, measured only while the hand is on the weapon, low-passed in the bone's own frame.
+    // THE STEER, measured only while the hand is on the weapon, in the bone's own frame (low-passed there by
+    // CyberpunkVR_TwoHandAimTau, off by default).
     if steer && CyberpunkVR_TwoHandActive != 0 {
         if let Some(la) = left_at {
             let rl = sqrt(held_off[0] * held_off[0] + held_off[1] * held_off[1] + held_off[2] * held_off[2]);
@@ -933,8 +934,8 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
                     tau_lever = 1.0;
                 }
                 let scaled = CyberpunkVR_TwoHandAimTau * (1.0 - 0.75 * tau_lever);
-                let tau = if scaled > 0.01 { scaled } else { 0.01 };
-                let a = 1.0 - exp(-dt / tau);
+                // 0 (the default): no low-pass -- the controllers come here already through the hand filter.
+                let a = if scaled > 0.0 { 1.0 - exp(-dt / scaled) } else { 1.0 };
                 for i in 0..3 {
                     S_DL[i] += (d_l[i] - S_DL[i]) * a;
                 }

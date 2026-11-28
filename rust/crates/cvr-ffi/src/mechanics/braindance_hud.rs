@@ -68,7 +68,7 @@ pub(in crate::mechanics) fn in_braindance() -> bool {
 pub(in crate::mechanics) fn arm() {
     let on = in_braindance();
     if !REPORTED.swap(true, Ordering::Relaxed) {
-        log!("[mechanics] braindance hud: controller seen from Rust (in braindance: {on})\n");
+        cvr_host::vlog!("[mechanics] braindance hud: controller seen from Rust (in braindance: {on})\n");
     }
     if !on {
         return;
@@ -207,7 +207,7 @@ fn pass(s: &mut State) {
     }
     if let Some(plate) = out.plate.as_ref().filter(|_| !s.plate_done) {
         s.plate_done = place_plate(plate);
-        log!("[mechanics] braindance hud: notification plate placed\n");
+        cvr_host::vlog!("[mechanics] braindance hud: notification plate placed\n");
     }
     if let Some(hints) = out.hints.as_ref().filter(|_| !s.box_done) {
         s.box_done = build_close_box(hints);
@@ -221,7 +221,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     static PROBED: super::PerPlayer = super::PerPlayer::new();
     if PROBED.first() {
         let system = native_class_function("ScriptGameInstance", "GetScriptableSystemsContainer").is_some();
-        log!("[mechanics] braindance hud: BraindanceSystem asked from Rust (container function: {system}, in braindance: {})\n", in_braindance());
+        cvr_host::vlog!("[mechanics] braindance hud: BraindanceSystem asked from Rust (container function: {system}, in braindance: {})\n", in_braindance());
     }
     let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
     if !s.armed {

@@ -162,7 +162,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         }
     }
     if ok && !attended.is_null() && REPORTED.first() {
-        log!("[mechanics] story attention: from Rust ({c:?} mode={mode} clue={found})\n");
+        cvr_host::vlog!("[mechanics] story attention: from Rust ({c:?} mode={mode} clue={found})\n");
     }
 }
 

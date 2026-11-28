@@ -232,7 +232,7 @@ impl Call {
                 // SAFETY: the result slot of the call, read by its type's size (a Bool's byte).
                 unsafe { (*(self.out as *const u8)).to_string() }
             };
-            cvr_host::log!("[script-hooks] {name}: the original ran: {ok}, result byte {result} (from Rust)\n");
+            cvr_host::vlog!("[script-hooks] {name}: the original ran: {ok}, result byte {result} (from Rust)\n");
         }
         ok
     }
@@ -467,7 +467,7 @@ static ENTERED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 fn first_call(slot: usize, how: &str) {
     if first(&ENTERED, slot) {
         let name = CHAINS.read().ok().and_then(|c| c.get(slot).map(|c| c.name.clone())).unwrap_or_default();
-        cvr_host::log!("[script-hooks] {name}: first call ({how}, from Rust)\n");
+        cvr_host::vlog!("[script-hooks] {name}: first call ({how}, from Rust)\n");
     }
 }
 fn chain(slot: usize) -> Option<(Vec<Hook>, *mut BaseFunction, bool)> {

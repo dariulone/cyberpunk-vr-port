@@ -61,7 +61,11 @@ return {
         -- Its twin's reason, and its own measurement: the magazine leaves out of the BACK, towards the shooter
         -- (`wellAxis` below, 1.5 deg worst deviation), so the free hand can take it where it sits. See the
         -- Kappa's config for why the other eleven leave this unset.
-        handPull   = true,
+        --
+        -- OFF (user, 2026-11-29), as the Kappa's since 2026-10-16: the magazine sits right where the free hand
+        -- rests, so a grip squeeze meant for something else pulled it. It leaves on the button only; a magazine
+        -- in the hand still seats exactly as before.
+        handPull   = false,
         -- WHAT THE CARRIER DRAWS. The same mesh the spawned entity used, so nothing about the magazine
         -- changes on screen -- only who carries it. Read out of this weapon's own vrp_mag_*.ent rather
         -- than chosen; a weapon without this line keeps the entity route.

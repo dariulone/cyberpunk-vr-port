@@ -87,7 +87,18 @@ fn length(p: WheelPoint) -> f32 {
     hypot(p.x, p.y)
 }
 
-/// Calibrate at each grab/hand change, then integrate signed angle changes (WheelSteering).
+/// The largest turn one sample may add before it is taken for a tracking jump (degrees).
+const MAX_STEP_DEG: f32 = 60.0;
+/// Samples a jump is held off for; one that lasts longer is where the hands are.
+const JUMP_SAMPLES: u8 = 3;
+
+/// Calibrate at each grab/hand change, then measure the turn from there (WheelSteering).
+///
+/// The turn is the hands' vector against the one they had at the grab -- absolute, not a sum of per-sample steps. A
+/// sum kept every bad sample for good: one jumped tracking frame in a hitch or a crash (a runtime's predicted pose
+/// thrown far, the head and the hands sampled apart) left the wheel turned away from the controllers until the grab
+/// ended. Measured from the grab, a bad sample is wrong for itself only; a step over MAX_STEP_DEG or a vector whose
+/// length jumped is held off for JUMP_SAMPLES samples, and taken after that as where the hands now are.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WheelSteering {
     held: u8,
@@ -95,11 +106,18 @@ pub struct WheelSteering {
     angle: f32,
     pivot: WheelPoint,
     previous: WheelPoint,
+    /// The angle at the grab and the hands' vector then.
+    base: f32,
+    reference: WheelPoint,
+    /// The turn since the grab, unwrapped past half a turn.
+    turn: f32,
+    held_off: u8,
 }
 
 impl WheelSteering {
     pub const fn new() -> Self {
-        WheelSteering { held: 0, valid: false, angle: 0.0, pivot: WheelPoint { x: 0.0, y: 0.0 }, previous: WheelPoint { x: 0.0, y: 0.0 } }
+        const ZERO: WheelPoint = WheelPoint { x: 0.0, y: 0.0 };
+        WheelSteering { held: 0, valid: false, angle: 0.0, pivot: ZERO, previous: ZERO, base: 0.0, reference: ZERO, turn: 0.0, held_off: 0 }
     }
     pub fn reset(&mut self) {
         *self = Self::default();
@@ -134,16 +152,37 @@ impl WheelSteering {
         let len = length(v);
         let minimum = if held == 3 { 0.08 } else { 0.04 };
         if len < minimum || !len.is_finite() {
-            self.valid = false;
+            // no direction in it: skipped. Only a grab not yet measured waits for a first good sample -- a held wheel
+            // keeps its grab's reference (made to measure afresh, a sample with the hands thrown together in a hitch
+            // left the wheel 55 degrees off them for the rest of the grab)
+            if rebase {
+                self.valid = false;
+            }
             return Self::output(self.angle, limit, dead_degrees);
         }
-        let previous_length = length(self.previous);
-        let cross = self.previous.x * v.y - self.previous.y * v.x;
-        let dot = self.previous.x * v.x + self.previous.y * v.y;
-        let delta = -atan2(cross, dot) * DEGREES;
-        if !rebase && previous_length > 0.0 && len < previous_length * 2.0 && previous_length < len * 2.0 && delta.abs() < 150.0 {
-            self.angle += delta;
+        if rebase {
+            self.base = self.angle;
+            self.reference = v;
+            self.turn = 0.0;
+            self.held_off = 0;
+            self.previous = v;
+            self.valid = true;
+            return Self::output(self.angle, limit, dead_degrees);
         }
+        let cross = self.reference.x * v.y - self.reference.y * v.x;
+        let dot = self.reference.x * v.x + self.reference.y * v.y;
+        let raw = -atan2(cross, dot) * DEGREES;
+        // the turn nearest the one so far: the hands go on past half a turn
+        let turn = raw + 360.0 * ((self.turn - raw) / 360.0).round();
+        let previous_length = length(self.previous);
+        let jumped = (turn - self.turn).abs() > MAX_STEP_DEG || !(len < previous_length * 2.0 && previous_length < len * 2.0);
+        if jumped && self.held_off < JUMP_SAMPLES {
+            self.held_off += 1;
+            return Self::output(self.angle, limit, dead_degrees);
+        }
+        self.held_off = 0;
+        self.turn = turn;
+        self.angle = self.base + turn;
         self.previous = v;
         self.valid = true;
         Self::output(self.angle, limit, dead_degrees)
@@ -361,6 +400,11 @@ impl TrackedWheelSteering {
             return 0.0;
         }
         let tracked = held & frame.valid_hands;
+        // a held hand untracked for a sample is a gap: the wheel waits for it rather than going over to the other hand
+        // alone and measuring afresh from there when it is back
+        if tracked != held {
+            return self.suspend(now);
+        }
         let q = frame.head_orientation;
         let norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
         if tracked == 0 || !frame.head_valid || frame.origin == 0 || frame.sequence == 0 || frame.stamp_us == 0
@@ -469,6 +513,110 @@ mod tests {
         let out = w.update(3, r1, l1, 0.19, 90.0, 0.0, f32::NAN, f32::NAN);
         assert!((w.angle() - a.to_degrees()).abs() < 1e-3, "{}", w.angle());
         assert!(out > 0.3 && out < 0.33, "{out}");
+    }
+
+    fn pair(degrees: f32) -> (WheelPoint, WheelPoint) {
+        let a = degrees.to_radians();
+        (WheelPoint { x: 0.19 * a.cos(), y: -0.19 * a.sin() }, WheelPoint { x: -0.19 * a.cos(), y: 0.19 * a.sin() })
+    }
+
+    #[test]
+    fn a_jumped_sample_leaves_no_turn_behind() {
+        // a hitch's thrown pose: one sample 120 degrees off, then the hands where they were
+        let mut w = WheelSteering::default();
+        let (r, l) = pair(0.0);
+        w.update(3, r, l, 0.19, 160.0, 0.0, f32::NAN, f32::NAN);
+        for d in [10.0, 20.0, 30.0] {
+            let (r, l) = pair(d);
+            w.update(3, r, l, 0.19, 160.0, 0.0, f32::NAN, f32::NAN);
+        }
+        let (r, l) = pair(150.0);
+        w.update(3, r, l, 0.19, 160.0, 0.0, f32::NAN, f32::NAN);
+        assert!((w.angle() - 30.0).abs() < 1e-3, "held off: {}", w.angle());
+        let (r, l) = pair(35.0);
+        w.update(3, r, l, 0.19, 160.0, 0.0, f32::NAN, f32::NAN);
+        assert!((w.angle() - 35.0).abs() < 1e-3, "back with the hands: {}", w.angle());
+        // a vector that halves for a sample (one hand thrown in) is held off as well
+        w.update(3, WheelPoint { x: 0.05, y: 0.0 }, WheelPoint { x: 0.0, y: 0.0 }, 0.19, 160.0, 0.0, f32::NAN, f32::NAN);
+        assert!((w.angle() - 35.0).abs() < 1e-3, "{}", w.angle());
+    }
+
+    #[test]
+    fn hands_thrown_together_for_a_sample_keep_the_grab() {
+        let mut w = WheelSteering::default();
+        for d in [0.0, 15.0, 30.0, 45.0] {
+            let (r, l) = pair(d);
+            w.update(3, r, l, 0.19, 160.0, 0.0, f32::NAN, f32::NAN);
+        }
+        // a hitch's thrown pose: the two hands 5 cm apart, then where they really are, 100 degrees
+        w.update(3, WheelPoint { x: -0.03, y: 0.16 }, WheelPoint { x: 0.0, y: 0.18 }, 0.19, 160.0, 0.0, f32::NAN, f32::NAN);
+        for _ in 0..4 {
+            let (r, l) = pair(100.0);
+            w.update(3, r, l, 0.19, 160.0, 0.0, f32::NAN, f32::NAN);
+        }
+        assert!((w.angle() - 100.0).abs() < 1e-2, "{}", w.angle());
+        for d in [70.0, 40.0, 10.0, 0.0] {
+            let (r, l) = pair(d);
+            w.update(3, r, l, 0.19, 160.0, 0.0, f32::NAN, f32::NAN);
+        }
+        assert!(w.angle().abs() < 1e-2, "centred with the hands: {}", w.angle());
+    }
+
+    #[test]
+    fn a_lasting_change_is_taken_and_the_turn_goes_past_half() {
+        let mut w = WheelSteering::default();
+        let (r, l) = pair(0.0);
+        w.update(3, r, l, 0.19, 160.0, 0.0, f32::NAN, f32::NAN);
+        // the hands really moved 90 degrees across a freeze: held off three samples, then taken
+        for _ in 0..4 {
+            let (r, l) = pair(90.0);
+            w.update(3, r, l, 0.19, 160.0, 0.0, f32::NAN, f32::NAN);
+        }
+        assert!((w.angle() - 90.0).abs() < 1e-3, "{}", w.angle());
+        for d in [130.0, 170.0, 200.0] {
+            let (r, l) = pair(d);
+            w.update(3, r, l, 0.19, 160.0, 0.0, f32::NAN, f32::NAN);
+        }
+        assert!((w.angle() - 200.0).abs() < 1e-2, "past half a turn: {}", w.angle());
+    }
+
+    fn frame(right: WheelPoint, left: WheelPoint, valid: u8, sequence: u64) -> WheelTrackingFrame {
+        WheelTrackingFrame {
+            head_orientation: Quat::IDENTITY,
+            head_position: Vec3::default(),
+            hands: [Vec3 { x: right.x, y: right.y, z: -0.4 }, Vec3 { x: left.x, y: left.y, z: -0.4 }],
+            sequence,
+            origin: 1,
+            stamp_us: 1_000_000 + sequence * 11_000,
+            valid_hands: valid,
+            head_valid: true,
+        }
+    }
+
+    #[test]
+    fn a_hand_lost_for_a_moment_does_not_rebase_the_wheel() {
+        // both hands held at 45, one hand's tracking gone for a sample while they move on to 100, then both back
+        let mut w = TrackedWheelSteering::default();
+        let mut seq = 1u64;
+        let mut at = |w: &mut TrackedWheelSteering, d: f32, valid: u8| {
+            let (r, l) = pair(d);
+            let f = frame(r, l, valid, seq);
+            let now = f.stamp_us;
+            seq += 1;
+            w.update(3, &f, now, 0.19, 160.0, 0.0, 0.0, f32::NAN, f32::NAN, false, 0.0);
+        };
+        for d in [0.0, 15.0, 30.0, 45.0] {
+            at(&mut w, d, 3);
+        }
+        at(&mut w, 100.0, 1);
+        for _ in 0..4 {
+            at(&mut w, 100.0, 3);
+        }
+        assert!((w.angle() - 100.0).abs() < 1e-2, "with the hands: {}", w.angle());
+        for d in [80.0, 60.0, 40.0, 20.0, 0.0] {
+            at(&mut w, d, 3);
+        }
+        assert!(w.angle().abs() < 1e-2, "centred with the hands: {}", w.angle());
     }
 
     #[test]

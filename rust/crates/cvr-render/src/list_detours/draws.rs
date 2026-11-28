@@ -488,6 +488,7 @@ pub unsafe extern "system" fn set_pipeline(list: List, pso: *mut c_void) {
             cvr_lh_probe(0, list, pso as u64, 0, 0);
         }
         let ctx = Context::read();
+        crate::shader_patches::note_pipeline_node(ctx.node());
         let bound = crate::pso_hooks::sight_twin(0, cvr_shader_patches_bind(pso, ctx.side));
         if !cvr_lh_single_pass(1, list, pso as u64, bound as u64, null()) {
             original(list, bound);
@@ -540,6 +541,7 @@ pub unsafe extern "system" fn draw_instanced(list: List, vertices: u32, instance
         }
         cvr_census_cascade_draw_seen(ctx.work, ctx.base, ctx.side);
         cvr_vrs_prepare_draw(list, node, ctx.side, e.head[head::SHADING_RATE], e.head[head::SHADING_IMAGE]);
+        crate::rate_foveation::note_draw(list);
         handoff_draw(list);
         access_shader(list, true);
         let action = cost_action(list, &ctx);
@@ -728,6 +730,7 @@ pub unsafe extern "system" fn draw_indexed(list: List, indices: u32, instances: 
         }
         {
             cvr_vrs_prepare_draw(list, node, ctx.side, e.head[head::SHADING_RATE], e.head[head::SHADING_IMAGE]);
+            crate::rate_foveation::note_draw(list);
             handoff_draw(list);
             access_shader(list, true);
             let action = cost_action(list, &ctx);
@@ -837,6 +840,7 @@ pub unsafe extern "system" fn execute_indirect(list: List, signature: *mut c_voi
         early_unsupported(list, 3);
         {
             cvr_vrs_prepare_draw(list, ctx.node(), ctx.side, e.head[head::SHADING_RATE], e.head[head::SHADING_IMAGE]);
+            crate::rate_foveation::note_draw(list);
             if !cvr_mono_cascades_skip_indirect(list, signature) {
                 let stride = pure_stride(signature);
                 observe(stride);

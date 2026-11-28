@@ -30,7 +30,13 @@ they are; so is every pixel at full confidence.
 Output: <FNV-1a of the original>.dxil signed containers for `stereo_merge\\` (Render/HiddenAreaShaders.cpp
 group 8, CyberpunkVR_StereoMergePatch).
 
-  py -3.13 -B stereo_ssr_merge_shaders.py --shaders DIR_WITH_ORIGINAL_DXIL --out OUT_DIR
+--ambient-eye-out DIR also writes the SSR-composite permutations (SHADERS) with the eye's view only, no merge, for
+`stereo_ambient_eye\\` (shader_patches.rs group 17, CyberpunkVR_StereoAmbientEyePatch): the twin bound while no SSR
+pass runs. With SSR off the confidence is 0 at every pixel, so the merge's guard (confidence below 1) lets every pixel
+reproject into the other eye -- four b12 rows, a projection and three loads that change nothing, 0.25 ms a frame at
+1081x1169 per eye on an RTX 3060 (and the registers of an already 127-register shader).
+
+  py -3.13 -B stereo_ssr_merge_shaders.py --shaders DIR_WITH_ORIGINAL_DXIL --out OUT_DIR [--ambient-eye-out DIR]
 """
 import argparse
 import re
@@ -429,9 +435,26 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--forward', action='store_true',
                         help='build the forward material set (stereo_forward_shaders.txt; --shaders = shader_final.cache extract)')
+    parser.add_argument('--ambient-eye-out', type=Path,
+                        help='also write the SSR-composite permutations without the merge (eye view only) here')
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     failed = 0
+    if args.ambient_eye_out and not args.forward:
+        args.ambient_eye_out.mkdir(parents=True, exist_ok=True)
+        for key, name in SHADERS.items():
+            source = args.shaders / ('%016x.dxil' % key)
+            if not source.exists():
+                print('MISSING %016x %s' % (key, name)); failed += 1; continue
+            original = source.read_bytes()
+            if ham.fnv1a(original) != key:
+                raise RuntimeError('%s does not hash to its name' % source)
+            try:
+                patched = build(original, with_merge=False)
+            except Exception as error:
+                print('FAILED %016x %s (eye only): %s' % (key, name, error)); failed += 1; continue
+            (args.ambient_eye_out / ('%016x.dxil' % key)).write_bytes(patched)
+            print('OK %016x %s, eye only: %d -> %d bytes' % (key, name, len(original), len(patched)))
     if args.forward:
         rows = [line.split() for line in (Path(__file__).parent / 'stereo_forward_shaders.txt').read_text().splitlines()
                 if line and not line.startswith('#')]

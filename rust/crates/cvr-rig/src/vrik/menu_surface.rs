@@ -282,13 +282,13 @@ unsafe fn create(s: &mut Surface, size: [u32; 2]) -> bool {
         return false;
     }
     stat(0).fetch_add(1, Ordering::SeqCst);
-    log(&format!(
+    cvr_host::vlog_to!(log,
         "[menu-surface] native target {}x{} component={:016X} texture={:016X}\n",
         size[0],
         size[1],
         s.component.lock().instance as usize,
         s.texture.instance as usize
-    ));
+    );
     true
 }
 

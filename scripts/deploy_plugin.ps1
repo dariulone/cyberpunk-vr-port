@@ -2,7 +2,7 @@
 # just-tested log outside the game. Never launches or restarts the game.
 #
 # The Rust build lives in its own folder at the game's root (<game>\cyberpunkvrport), started by its own loader
-# (bin\x64\powrprof.dll); an install under red4ext\plugins\cyberpunkvrport is moved there once. -Red4extLayout keeps
+# (bin\x64\XINPUT9_1_0.dll); an install under red4ext\plugins\cyberpunkvrport is moved there once. -Red4extLayout keeps
 # the RED4ext plugin layout (the C++ build).
 param(
     [Parameter(Mandatory=$true)][string]$GameRoot,
@@ -60,20 +60,26 @@ $builtHash = Hash $source
 Copy-Item -LiteralPath $source -Destination $target -Force
 if ((Hash $target) -ne $builtHash) { throw 'Installed DLL mismatch' }
 $changed += $relative
-$loaderTarget = Join-Path $GameRoot 'bin\x64\powrprof.dll'
+$loaderTarget = Join-Path $GameRoot 'bin\x64\XINPUT9_1_0.dll'
+# the loader up to 0.2.5 (bin\x64\powrprof.dll, the port's own only when it names CyberpunkVRPort_LoaderAttach)
+$oldLoader = Join-Path $GameRoot 'bin\x64\powrprof.dll'
+if ((Test-Path -LiteralPath $oldLoader) -and ([IO.File]::ReadAllText($oldLoader, [Text.Encoding]::ASCII)).Contains('CyberpunkVRPort_LoaderAttach')) {
+    Move-Item -LiteralPath $oldLoader -Destination (Join-Path $backup 'powrprof.before.dll')
+    $changed += 'bin\x64\powrprof.dll (the old loader, removed)'
+}
 if ($Red4extLayout) {
     # the C++ build is RED4ext's plugin: the port's loader stays out of its way
     if (Test-Path -LiteralPath $loaderTarget) {
-        Move-Item -LiteralPath $loaderTarget -Destination (Join-Path $backup 'powrprof.before.dll')
-        $changed += 'bin\x64\powrprof.dll (removed)'
+        Move-Item -LiteralPath $loaderTarget -Destination (Join-Path $backup 'XINPUT9_1_0.before.dll')
+        $changed += 'bin\x64\XINPUT9_1_0.dll (removed)'
     }
 } else {
-    $loaderSource = Join-Path $release 'powrprof.dll'
+    $loaderSource = Join-Path $release 'XINPUT9_1_0.dll'
     if (!(Test-Path -LiteralPath $loaderSource -PathType Leaf)) { throw "Loader not built: $loaderSource" }
-    if (Test-Path -LiteralPath $loaderTarget) { Copy-Item -LiteralPath $loaderTarget -Destination (Join-Path $backup 'powrprof.before.dll') }
+    if (Test-Path -LiteralPath $loaderTarget) { Copy-Item -LiteralPath $loaderTarget -Destination (Join-Path $backup 'XINPUT9_1_0.before.dll') }
     Copy-Item -LiteralPath $loaderSource -Destination $loaderTarget -Force
     if ((Hash $loaderTarget) -ne (Hash $loaderSource)) { throw 'Installed loader mismatch' }
-    $changed += 'bin\x64\powrprof.dll'
+    $changed += 'bin\x64\XINPUT9_1_0.dll'
 }
 $iniAfter = if (Test-Path -LiteralPath $ini) { Hash $ini } else { $null }
 if ($iniBefore -ne $iniAfter) { throw 'Runtime settings changed during deployment' }

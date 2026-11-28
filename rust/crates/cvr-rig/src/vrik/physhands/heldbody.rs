@@ -752,7 +752,7 @@ unsafe fn seat_for(st: &mut State, i: usize, dt: f32) {
         s.grasp_tried = true;
         let mut hull = vec![0.0f32; 3 * HULL_MOST.max(PROFILE_POINTS)];
         let Some((shape, mut half, mut local, mut hull_n)) = grasp_shape(s.actor as P, Some(&mut hull)) else {
-            log!("[heldbody] proxy {} body {}: no shape for the grasp (or too big for one hand)\n", s.proxy, s.body);
+            cvr_host::vlog!("[heldbody] proxy {} body {}: no shape for the grasp (or too big for one hand)\n", s.proxy, s.body);
             return;
         };
         // the thing in the hand's frame: where the actor is there, then the shape in the actor
@@ -849,7 +849,7 @@ unsafe fn seat_for(st: &mut State, i: usize, dt: f32) {
                     s.seat[3..7].copy_from_slice(&b.q);
                     kind = b.kind;
                     baked = true;
-                    log!(
+                    cvr_host::vlog!(
                         "[heldbody] proxy {} body {}: mesh {:016x} baked grasp (kind {}), {:.1} deg and {:.1} mm from the game's seat\n",
                         s.proxy,
                         s.body,
@@ -859,7 +859,7 @@ unsafe fn seat_for(st: &mut State, i: usize, dt: f32) {
                         b.dist * 1000.0
                     );
                 }
-                None => log!("[heldbody] proxy {} body {}: mesh {:016x} baked, none near the game's seat: the solved grasp\n", s.proxy, s.body, mesh),
+                None => cvr_host::vlog!("[heldbody] proxy {} body {}: mesh {:016x} baked, none near the game's seat: the solved grasp\n", s.proxy, s.body, mesh),
             }
         }
         s.seat_from[..3].copy_from_slice(&s.offset);
@@ -870,7 +870,7 @@ unsafe fn seat_for(st: &mut State, i: usize, dt: f32) {
         s.grasp_kind = kind;
         let how = grasp::debug_grasp_approach(side as usize);
         let d = [s.seat[0] - s.offset[0], s.seat[1] - s.offset[1], s.seat[2] - s.offset[2]];
-        log!(
+        cvr_host::vlog!(
             "[heldbody] proxy {} body {}: seated in the {} hand for a {}{} grasp (shape {}{}, half {:.3} {:.3} {:.3}, hull {} points, mesh {:016x}{}), {:.3} m from where it was taken; palm to its axis {:.2}, along it {:.2} of its half, that end to up {:.2}; input palm in shape ({:.3} {:.3} {:.3}), body in hand ({:.3} {:.3} {:.3})\n",
             s.proxy,
             s.body,
@@ -1128,7 +1128,7 @@ unsafe extern "C" fn update(instance: *mut u8, span_arg: *mut c_void, count: u32
 }
 fn report(s: &Slot) {
     let took = if s.first_tick != 0 { tick_ms() - s.first_tick } else { 0 };
-    log!(
+    cvr_host::vlog!(
         "[heldbody] proxy {} body {} of {} let go ({}): {:.0} frames a second; {} frames, {} sent at the submit, the engine's own {} (thread {}), body behind the hand mean {:.3} most {:.3} m, blocked {} frames, too far {}, submit after engine's own {:.1} ms\n",
         s.proxy,
         s.body,
@@ -1227,7 +1227,7 @@ pub fn hold_body(proxy: u32, body: u32, bone: i32, offset: &[f32; 3], turn: &[f3
         let (t2, _) = super::qpc();
         let look_ms = (t2 - t1) as f64 * 1000.0 / frequency as f64;
         if look_ms > 0.5 && SLOW_SAID.fetch_add(1, Relaxed) < 16 {
-            log!("[heldbody] proxy {} body {}: looked up in {:.2} ms (the step's hooks {:.2} ms)\n", proxy, body, look_ms, (t1 - t0) as f64 * 1000.0 / frequency as f64);
+            cvr_host::vlog!("[heldbody] proxy {} body {}: looked up in {:.2} ms (the step's hooks {:.2} ms)\n", proxy, body, look_ms, (t1 - t0) as f64 * 1000.0 / frequency as f64);
         }
         if found.is_none() {
             *MISS.lock().unwrap_or_else(|e| e.into_inner()) = (proxy, body, now);
@@ -1249,7 +1249,7 @@ pub fn hold_body(proxy: u32, body: u32, bone: i32, offset: &[f32; 3], turn: &[f3
         s.scene = scene as usize;
         s.driving = false;
         s.origin = origin;
-        log!(
+        cvr_host::vlog!(
             "[heldbody] proxy {} body {}: held by its own body, actor {:#x} of scene {:#x}, origin ({:.2} {:.2} {:.2})\n",
             proxy,
             body,
@@ -1421,7 +1421,7 @@ fn alive(s: &Slot) -> bool {
 /// Gone: nothing of it is touched again, not even to put back what holding it changed (the actor that had it is no
 /// more).
 fn forget(fingers: &mut [Fingers; 2], s: &mut Slot, why: &str) {
-    log!("[heldbody] proxy {} body {}: its actor {:#x} is {}; let go of it without touching it\n", s.proxy, s.body, s.actor, why);
+    cvr_host::vlog!("[heldbody] proxy {} body {}: its actor {:#x} is {}; let go of it without touching it\n", s.proxy, s.body, s.actor, why);
     // and its body interface is refused from now on (hand_body.rs)
     debug_view::note_gone(s.proxy, s.body);
     unseat(fingers, s);
@@ -1505,7 +1505,7 @@ unsafe fn queries_at_step(scene: P) {
             continue;
         }
         if !actor_still(w.actor, w.proxy, w.body) {
-            log!("[heldbody] proxy {} body {}: its actor {:#x} is gone; its queries let be\n", w.proxy, w.body, w.actor);
+            cvr_host::vlog!("[heldbody] proxy {} body {}: its actor {:#x} is gone; its queries let be\n", w.proxy, w.body, w.actor);
             debug_view::note_gone(w.proxy, w.body);
             w.used = false;
             continue;
@@ -1627,7 +1627,7 @@ pub unsafe fn before_simulate(scene: P, dt: f32) {
             }
             if input.first && filter(actor, &mut s.shapes, &mut s.filters, &mut s.shape_count) && s.shape_count != 0 {
                 super::api::filter_again(scene, actor);
-                log!(
+                cvr_host::vlog!(
                     "[heldbody] proxy {} body {}: {} shapes held apart from the loose things, or as asked (was {:08x} {:08x} {:08x} {:08x})\n",
                     s.proxy,
                     s.body,
@@ -1641,7 +1641,7 @@ pub unsafe fn before_simulate(scene: P, dt: f32) {
             match steer(actor, &input, &mut s.saved) {
                 Some((gap, mass)) => {
                     if input.first {
-                        log!(
+                        cvr_host::vlog!(
                             "[heldbody] proxy {} body {}: steered into the hand, {:.2} kg, {:.3} m off at the first step ({:.1} ms)\n",
                             s.proxy,
                             s.body,
@@ -1655,7 +1655,7 @@ pub unsafe fn before_simulate(scene: P, dt: f32) {
                 }
                 None => {
                     if s.drive_failed < 4 {
-                        log!("[heldbody] proxy {} body {}: PhysX refused\n", s.proxy, s.body);
+                        cvr_host::vlog!("[heldbody] proxy {} body {}: PhysX refused\n", s.proxy, s.body);
                     }
                     s.drive_failed += 1;
                 }
@@ -1670,7 +1670,7 @@ pub unsafe fn before_simulate(scene: P, dt: f32) {
                 super::api::filter_again(scene, actor);
             }
             s.shape_count = 0;
-            log!(
+            cvr_host::vlog!(
                 "[heldbody] proxy {} body {} let go after {} steps in the hand: {}, {} ({:.2} {:.2} {:.2}) m/s\n",
                 s.proxy,
                 s.body,
@@ -1718,7 +1718,7 @@ pub unsafe fn at_frame_submit() {
         if !s.spun && !s.measure_only {
             s.spun = true;
             let (raised, was) = debug_view::raise_spin(s.proxy, s.body, MOST_SPIN);
-            log!("[heldbody] proxy {} body {}: most spin {}, was {:.1} rad/s\n", s.proxy, s.body, if raised { "raised" } else { "left alone" }, was);
+            cvr_host::vlog!("[heldbody] proxy {} body {}: most spin {}, was {:.1} rad/s\n", s.proxy, s.body, if raised { "raised" } else { "left alone" }, was);
         }
         if s.blocked && s.asked {
             s.blocked_frames += 1;
@@ -1766,7 +1766,7 @@ pub unsafe fn at_frame_submit() {
                 s.instances = count;
                 s.first_tick = tick_ms();
                 let q = record_quat(&copy[at..]);
-                log!(
+                cvr_host::vlog!(
                     "[heldbody] proxy {} body {} of {}: first frame, body at ({:.3} {:.3} {:.3}), hand has it at ({:.3} {:.3} {:.3}), quat {:.3} {:.3} {:.3} {:.3} and {:.3} {:.3} {:.3} {:.3}, submit thread {}\n",
                     s.proxy,
                     s.body,
@@ -2048,7 +2048,7 @@ pub unsafe extern "C" fn VRThingHighlight(_this: *mut c_void, frame: *mut Frame,
         let mut said = SAID_TYPE.lock().unwrap_or_else(|e| e.into_inner());
         if said[kind as usize] < 1 {
             said[kind as usize] += 1;
-            log!(
+            cvr_host::vlog!(
                 "[heldbody] outline on proxy {}: render object type {}, {}\n",
                 proxy,
                 kind,
@@ -2056,7 +2056,7 @@ pub unsafe extern "C" fn VRThingHighlight(_this: *mut c_void, frame: *mut Frame,
             );
         }
     } else if kind < 0 && !SAID_NO_ANSWER.swap(true, Relaxed) {
-        log!("[heldbody] outline on proxy {}: no render object answers\n", proxy);
+        cvr_host::vlog!("[heldbody] outline on proxy {}: no render object answers\n", proxy);
     }
     if kind != 1 && kind != 5 && kind != 7 {
         return;

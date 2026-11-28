@@ -35,11 +35,17 @@ REQUIREMENTS
     Cyberpunk 2077 2.5 (this build's engine offsets are matched to it; 2.31 will not work)
     An OpenXR runtime, started BEFORE the game
 
-    RED4ext is NOT needed: the port brings its own loader (bin\x64\powrprof.dll starts
+    RED4ext is NOT needed: the port brings its own loader (bin\x64\XINPUT9_1_0.dll starts
     cyberpunkvrport\cyberpunkvrport.dll, reading the engine's addresses from the address library the
     game ships, bin\x64\cyberpunk2077_addresses.json). If other mods of yours need RED4ext, keep it:
-    the two run side by side -- RED4ext's loader is winmm.dll, the port's powrprof.dll, and the port
-    is not a RED4ext plugin any more.
+    the two run side by side -- RED4ext's loader is winmm.dll, the port's XINPUT9_1_0.dll, and the
+    port is not a RED4ext plugin any more. The loader hands every controller call on to Windows' own
+    xinput9_1_0.dll. Another mod that installs its own bin\x64\XINPUT9_1_0.dll (an XInput wrapper
+    such as x360ce, or an ASI loader under that name) cannot sit beside it: move that one out.
+    Under Proton or Wine a DLL named like one of Windows' own is loaded from bin\x64 only when the
+    launch options ask for it -- as RED4ext and CET ask for winmm and version: add
+    xinput9_1_0 to WINEDLLOVERRIDES, e.g. WINEDLLOVERRIDES="xinput9_1_0=n,b" %command%
+    (or "winmm,version,xinput9_1_0=n,b" beside RED4ext and CET).
 
     Cyber Engine Tweaks and redscript are not needed and are not part of this package: everything
     the port does is inside the plugin -- no Lua mods to run, no scripts to compile. If other mods
@@ -67,6 +73,10 @@ REQUIREMENTS
 INSTALL
     Extract the contents of this folder into your Cyberpunk 2077 game root -- the folder that
     contains bin\, r6\ and archive\. The paths inside already match.
+
+    Upgrading from 0.2.5 or older: the loader was bin\x64\powrprof.dll. Leave that file where
+    it is -- do not rename or delete it. The port does not touch it and starts once, whichever loader
+    comes first.
 
     Upgrading from a release that lived in red4ext\plugins\cyberpunkvrport: nothing to do by hand.
     At its first start the port copies your settings from there (config\ and grips\ files it does not
@@ -104,8 +114,18 @@ INSTALL
     Then start your OpenXR runtime, then the game. A small launcher window appears first: pick
     your headset and per-eye render resolution there.
 
-    RESTART THE GAME AFTER THE FIRST LAUNCH. The first start creates the port's files (its
-    settings and config); the plugin is fully on from the next start.
+    The port is on from the very first launch, no restart needed: it creates its own files
+    (settings, config) and merges the VR settings before the game reads them. The merge needs the
+    game's own UserSettings.json, which the game writes the first time it runs -- on a game never
+    started on this PC, start it once without the port (to the main menu) before you install.
+
+GAME SETTINGS THAT MUST BE OFF IN VR
+    The merge turns these off. If you skipped it or changed them later, turn them off in the game's
+    own Settings:
+        Frame Generation      DLSS (Multi) Frame Generation, FSR and XeSS alike -- the port has its own
+        Lens Flare, Chromatic Aberration, Film Grain, Motion Blur, Depth of Field, Vignette
+        Dynamic Resolution Scaling      (DLSS, DLAA, FSR and XeSS upscaling are fine)
+        VSync, Maximum FPS, HDR, NVIDIA Reflex / Intel XeLL / AMD Anti-Lag
 
 WHAT LANDS WHERE
     cyberpunkvrport\      the VR plugin and its folders: shaders, grips, config, log

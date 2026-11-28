@@ -779,7 +779,12 @@ pub extern "C" fn cvr_draw_stereo_controls() {
         (c"RIGHT", c"LEFT")
     };
 
-    if submit_on && eye_fresh {
+    // Under engine stereo the engine renders both eyes: the VRCAM eye's freshness says nothing about the headset (it
+    // read "no second eye" in gameplay with both eyes rendered).
+    let engine = crate::engine_stereo::enabled();
+    if engine {
+        ui::text_colored([0.45, 0.9, 0.5, 1.0], c"Stereo active  (engine stereo: the engine renders both eyes)", &[]);
+    } else if submit_on && eye_fresh {
         ui::text_colored(
             [0.45, 0.9, 0.5, 1.0],
             c"Stereo active  (%s = VRCAM, %s = MAIN)",
@@ -795,17 +800,19 @@ pub extern "C" fn cvr_draw_stereo_controls() {
     } else {
         ui::text_disabled(c"Stereo submit off -> both eyes get MAIN (mono)", &[]);
     }
-    if diagnostics() && eye_ever_produced {
-        ui::text_disabled(
-            c"vrcam eye age %u ms  (stale over %u)   eye submits %llu",
-            &[
-                Arg::U(eye_age as u64),
-                Arg::U(g!(CyberpunkVR_StereoEyeMaxAgeMs) as u64),
-                Arg::U(g!(CyberpunkVR_DebugStereoEyeSubmits)),
-            ],
-        );
-    } else if diagnostics() {
-        ui::text_disabled(c"vrcam eye: never produced a frame", &[]);
+    if !engine && diagnostics() {
+        if eye_ever_produced {
+            ui::text_disabled(
+                c"vrcam eye age %u ms  (stale over %u)   eye submits %llu",
+                &[
+                    Arg::U(eye_age as u64),
+                    Arg::U(g!(CyberpunkVR_StereoEyeMaxAgeMs) as u64),
+                    Arg::U(g!(CyberpunkVR_DebugStereoEyeSubmits)),
+                ],
+            );
+        } else {
+            ui::text_disabled(c"vrcam eye: never produced a frame", &[]);
+        }
     }
     ui::separator();
 
@@ -1804,30 +1811,29 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         editing |= ui::is_item_active();
         ui::tooltip(c"Full-quality region height as a percentage of each eye image.");
         *foveated = crate::foveated::cvr_foveated_normalize(*foveated);
-        let max_x = (100.0 - foveated.width_percent) * 0.5;
-        let max_y = (100.0 - foveated.height_percent) * 0.5;
-        ui::begin_disabled(max_x == 0.0);
+        let range = crate::foveated::OFFSET_RANGE;
+        ui::begin_disabled(foveated.width_percent >= 100.0);
         changed |= ui::slider_float(
             c"Center offset X",
             &mut foveated.offset_x_percent,
-            -max_x,
-            max_x,
+            -range,
+            range,
             c"%.1f %%",
         );
         editing |= ui::is_item_active();
-        ui::tooltip(c"Percentage of eye-image width. Negative = left, positive = right.");
+        ui::tooltip(c"From the lens centre (where the eye looks straight ahead), in percent of eye-image width. Negative = left, positive = right. The region always stays inside the image.");
         ui::end_disabled();
-        ui::begin_disabled(max_y == 0.0);
+        ui::begin_disabled(foveated.height_percent >= 100.0);
         changed |= ui::slider_float(
             c"Center offset Y",
             &mut foveated.offset_y_percent,
-            -max_y,
-            max_y,
+            -range,
+            range,
             c"%.1f %%",
         );
         editing |= ui::is_item_active();
         ui::tooltip(
-            c"Percentage of eye-image height. Negative = up, positive = down toward the hands.",
+            c"From the lens centre, in percent of eye-image height. Negative = up, positive = down toward the hands.",
         );
         ui::end_disabled();
         if !foveated_editing.is_null() {
@@ -1915,6 +1921,23 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         changed |= checkbox_int(c"Mask lens edges", &mut h.enabled);
         ui::tooltip(c"Skips shading the parts of each eye image the lens never shows. The visible area is unchanged.");
         ui::begin_disabled(h.enabled == 0);
+        // The headset's own lens shape (XR_KHR_visibility_mask) when the runtime gives one; the ellipse otherwise.
+        let outlines = crate::hidden_area_runtime::lens_outlines();
+        let mut lens = h.enabled != crate::hidden_area::ELLIPSE;
+        if ui::checkbox(c"Headset lens shape", &mut lens) && h.enabled != 0 {
+            h.enabled = if lens { crate::hidden_area::LENS } else { crate::hidden_area::ELLIPSE };
+            changed = true;
+        }
+        ui::tooltip(c"Use the exact visible area the VR runtime reports for each lens. Off: an ellipse sized by the slider below.");
+        let lens_used = h.enabled == crate::hidden_area::LENS && outlines.is_some();
+        match &outlines {
+            Some((left, right)) => ui::text_disabled(
+                c"Runtime lens shape: %d / %d points",
+                &[Arg::I(*left as i32), Arg::I(*right as i32)],
+            ),
+            None => ui::text_disabled(c"The runtime gives no lens shape: ellipse", &[]),
+        }
+        ui::begin_disabled(lens_used);
         changed |= ui::slider_float(
             c"Visible radius",
             &mut h.radius,
@@ -1922,7 +1945,8 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             crate::hidden_area::MAX_RADIUS,
             c"%.0f %%",
         );
-        ui::tooltip(c"Size of the shaded area as a percentage of the eye's field of view: 100%% touches its edges, 141%% masks nothing inside it.\nLower it until a dark border appears at the edge of the lens, then raise it until the border is gone.");
+        ui::tooltip(c"The ellipse's size as a percentage of the eye's field of view: 100%% touches its edges, 141%% masks nothing inside it.\nLower it until a dark border appears at the edge of the lens, then raise it until the border is gone.");
+        ui::end_disabled();
         ui::end_disabled();
         *h = crate::hidden_area::cvr_hidden_area_normalize(*h);
         if h.enabled != 0 {
@@ -1930,6 +1954,8 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             (rt.hidden_area_status)(&mut s);
             if s.masked[0] == 0 && s.masked[1] == 0 {
                 ui::text_disabled(c"Waiting for the scene depth", &[]);
+            } else if crate::engine_stereo::enabled() {
+                ui::text_disabled(c"Masked %.1f %% of pixels (both eyes)", &[Arg::F(s.hidden_percent[0] as f64)]);
             } else {
                 ui::text_disabled(
                     c"Masked %.1f %% / %.1f %% of pixels (MAIN / VRCAM)",

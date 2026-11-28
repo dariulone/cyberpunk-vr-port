@@ -1310,6 +1310,8 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
                     continue;
                 };
                 let desc = resource.GetDesc();
+                // Engine stereo's snapshot holds both eyes side by side: the filter keeps to each half.
+                let halves = if c.split && color == c.snapshot { (desc.Width / 2) as u32 } else { 0 };
                 if cvr_gpu::sharpen_pass::cvr_gpu_sharpen_pass_ensure(
                     pass,
                     c.device,
@@ -1324,6 +1326,7 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
                         color,
                         c.sharpness,
                         c.cas_amount,
+                        halves,
                     );
                 }
             }

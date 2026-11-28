@@ -17,7 +17,7 @@ const fn e(name: &'static str, label: &'static str, key: &'static str) -> Elemen
     Element { name, label, key }
 }
 /// cvr::hud::Elements, in its order.
-pub const ELEMENTS: [Element; 41] = [
+pub const ELEMENTS: [Element; 42] = [
     e("player_health_bar", "Health", "health"),
     e("activity_log", "Activity log", "activity"),
     e("bottom_hints", "Button hints", "hints"),
@@ -76,6 +76,8 @@ pub const ELEMENTS: [Element; 41] = [
     e("scanner", "Scanner reticle / progress", "scanner_reticle"),
     // main's 0.2.4
     e("items_notification_queue", "Money / item notifications", "item_notifications"),
+    // level, attribute, perk, skill and Street Cred level-ups (LevelUpNotificationQueue)
+    e("level up notifications", "Level-up notifications", "levelup_notifications"),
 ];
 pub const COUNT: usize = ELEMENTS.len();
 

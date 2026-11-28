@@ -10,7 +10,6 @@ use super::lobby_rtti::{self as rt, A};
 use super::menu_core::Menu;
 use super::menu_rt::*;
 use red4ext_abi::handle::Handle;
-use std::cell::RefCell;
 
 #[derive(Default)]
 pub(super) struct Purchase {
@@ -63,11 +62,36 @@ struct VShared {
     stash: Option<StashVisit>,
     clock: f64,
 }
+/// The visits' state, one for the process. The game's hooks (OnOpenStorage, RequestVendorMenu, the vendor scenario's
+/// and hub's callbacks) run on the game's script thread and the menu ticks on the mechanics' thread: a thread-local copy
+/// left each side its own -- a stash visit begun on the hook's thread never reached the menu (nothing opened), a
+/// vendor's hand-off flags were set on one side and cleared on the other.
+struct SharedVs(VShared);
+// SAFETY: the handles inside are the engine's reference-counted objects, used under the lock only.
+unsafe impl Send for SharedVs {}
+static VS: std::sync::Mutex<Option<SharedVs>> = std::sync::Mutex::new(None);
 thread_local! {
-    static VS: RefCell<VShared> = RefCell::new(VShared::default());
+    /// This thread holds VS: a hook reached from inside `with` on the same thread finds it held.
+    static IN_VS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 fn with<R>(f: impl FnOnce(&mut VShared) -> R) -> R {
-    VS.with(|v| f(&mut v.borrow_mut()))
+    if IN_VS.with(|c| c.get()) {
+        // re-entered on this thread (a game call inside a borrow reached a hook): a scratch state instead of a
+        // deadlock on the lock -- the inner caller sees no visit
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| cvr_host::log!("[VRMenu] the visits' state re-entered on one thread: an empty one used (from Rust)\n"));
+        return f(&mut VShared::default());
+    }
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            IN_VS.with(|c| c.set(false));
+        }
+    }
+    IN_VS.with(|c| c.set(true));
+    let _held = Held;
+    let mut g = VS.lock().unwrap_or_else(|p| p.into_inner());
+    f(&mut g.get_or_insert_with(|| SharedVs(VShared::default())).0)
 }
 /// availability.lua: one gate for direct opens and the native vendor / storage interception (xr_vr_interface).
 pub(super) fn interface_enabled() -> bool {
@@ -136,14 +160,20 @@ fn near(a: &Handle) -> bool {
 }
 
 // ---------------------------------------------------------------- the visit's signals and the native shell
+/// The UI_Vendor board's VendorData.isActive, as the native hub's SetupBB / OnUninitialize write it: a quest-driven
+/// vendor's dialogue waits for the false before it offers its choices again.
 fn vendor_board(active: bool) {
-    let Ok(defs) = super::boards::defs() else { return };
-    let Ok(dd) = super::boards::definition(&defs, "UI_Vendor") else { return };
-    let (Ok(bb), Ok(f)) = (super::boards::system_board(dd), super::boards::field(dd, "VendorData")) else { return };
-    let Some(data) = new_struct("VendorData") else { return };
+    let said = |what: &str| cvr_host::log!("[VRMenu] vendor board isActive {active}: {what} (from Rust)\n");
+    let Ok(defs) = super::boards::defs() else { return said("no blackboard definitions") };
+    let Ok(dd) = super::boards::definition(&defs, "UI_Vendor") else { return said("no UI_Vendor definition") };
+    let (Ok(bb), Ok(f)) = (super::boards::system_board(dd), super::boards::field(dd, "VendorData")) else {
+        return said("no board or field");
+    };
+    let Some(data) = new_struct("VendorData") else { return said("no VendorData") };
     set(&val(&data), "isActive", if active { 1.0 } else { 0.0 });
-    let Some(var) = variant_of(&data) else { return };
-    rt::call(&bb, "SetVariant", &[A::P(f.cast_const()), A::P(var.as_ptr().cast()), A::B(true)]);
+    let Some(var) = variant_of(&data) else { return said("no Variant of it") };
+    let sent = rt::call(&bb, "SetVariant", &[A::P(f.cast_const()), A::P(var.as_ptr().cast()), A::B(true)]).is_some();
+    said(if sent { "set" } else { "SetVariant failed" });
 }
 fn open_board(v: &mut Visit) -> bool {
     if v.board_open {
@@ -261,15 +291,24 @@ fn begin(panel: &Handle, scenario: &Handle) -> bool {
     if !interface_enabled() {
         return false;
     }
-    let Some((vendor, ripper, glamdoc)) = eligible(panel) else { return false };
+    let Some((vendor, ripper, glamdoc)) = eligible(panel) else {
+        cvr_host::log!("[VRMenu] vendor visit: not eligible (no vendor record or entity); the game's own menu (from Rust)\n");
+        return false;
+    };
     let vh = hash_of(&vendor);
     if with(|v| v.trade_opening.as_ref().is_some_and(|t| Some(&t.0) == panel_entity_hash(panel).as_ref())) {
+        cvr_host::log!("[VRMenu] vendor visit: its own trade menu being opened; the game's menu (from Rust)\n");
         return false;
     }
     let scen = !scenario.is_null();
     if scen && with(|v| v.handoff && v.ripper.as_ref().is_some_and(|r| hash_of(&r.vendor) == vh)) {
+        cvr_host::log!("[VRMenu] vendor visit: already handed off (from Rust)\n");
         return false;
     }
+    cvr_host::log!(
+        "[VRMenu] vendor visit: begins (scene-driven {scen}, ripperdoc {ripper}, glamdoc {glamdoc}, a visit already {}) (from Rust)\n",
+        with(|v| v.ripper.as_ref().map_or("none", |r| if r.active { "active" } else if r.pending { "pending" } else { "idle" }))
+    );
     if scen {
         hide_presentation();
     }
@@ -433,6 +472,15 @@ pub(super) fn trade() -> bool {
 pub(super) fn close_sessions(_m: &mut Menu) {
     let close_board = with(|v| {
         let active = v.ripper.as_ref().is_some_and(|r| r.active);
+        if v.ripper.is_some() || v.stash.is_some() {
+            cvr_host::log!(
+                "[VRMenu] visit closed (vendor {}, stash {}, trade opening {:?}, handoff {}) (from Rust)\n",
+                v.ripper.as_ref().map_or("none", |r| if r.active { "active" } else { "not active" }),
+                v.stash.as_ref().map_or("none", |s| if s.active { "active" } else { "not active" }),
+                v.trade_opening.as_ref().map(|t| t.1),
+                v.handoff
+            );
+        }
         let board = active && v.ripper.as_mut().is_some_and(|r| std::mem::replace(&mut r.board_open, false));
         if active {
             // quitting: the visit's vendor, manager and panel are not released into a taken-down engine
@@ -463,8 +511,20 @@ pub(super) fn cancel_all(_m: &mut Menu) {
 pub(super) fn restore_presentation(_m: &mut Menu) {
     restore_presentation_vs();
 }
-fn stash_current() -> bool {
+/// The game's menus' window hidden (as before Vendor.OnEnter) for the wardrobe's takeover (menu_wardrobe.rs).
+pub(super) fn hide_game_menus() {
+    hide_presentation();
+}
+/// The game's menus' window shown again after the wardrobe's takeover hid it.
+pub(super) fn show_game_menus() {
+    restore_presentation_vs();
+}fn stash_current() -> bool {
     with(|v| v.stash.as_ref().map(|s| (s.active, s.object.clone()))).is_some_and(|(a, o)| a && near(&o))
+}
+/// A vendor's or the stash's visit holds the menu: it was opened from the world's own interaction -- a bar's drinks
+/// are ordered seated, in the stool's workspot scene, which alone closes the menu otherwise.
+pub(super) fn visit_open() -> bool {
+    with(|v| v.ripper.as_ref().is_some_and(|r| r.active) || v.stash.as_ref().is_some_and(|s| s.active))
 }
 pub(super) fn stash_current_m(_m: &Menu) -> bool {
     stash_current()
@@ -502,11 +562,13 @@ pub(super) fn poll(m: &mut Menu) -> bool {
                     let ctrl = menu_controller();
                     super::menu_data::menu_event(&ctrl, "OnCloseHubMenuRequest");
                 }
+                cvr_host::log!("[VRMenu] stash: taken over (the menu {} first) (from Rust)\n", if m.open { "still open" } else { "closed" });
                 return true;
             }
             if !super::menu_main::paused() {
                 if !m.open {
-                    super::menu_main::open_centred(m, None);
+                    let opened = super::menu_main::open_centred(m, None);
+                    cvr_host::log!("[VRMenu] stash: the menu opened for it: {opened} (from Rust)\n");
                 }
                 if m.menu.as_ref().is_some_and(|s| s.built) {
                     with(|v| {
@@ -515,6 +577,12 @@ pub(super) fn poll(m: &mut Menu) -> bool {
                         }
                     });
                     super::menu_main::open_section(m, Some("stash"), true);
+                    cvr_host::log!("[VRMenu] stash: its section open (from Rust)\n");
+                }
+            } else {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 300 == 0 {
+                    cvr_host::log!("[VRMenu] stash: waiting, the game is paused (from Rust)\n");
                 }
             }
         }
@@ -567,13 +635,20 @@ pub(super) fn poll(m: &mut Menu) -> bool {
 // ---------------------------------------------------------------- the hooks (VRMenuHook from the Lua host)
 fn stash_begin(data: &Handle, close_native: bool) -> bool {
     if !interface_enabled() {
+        cvr_host::log!("[VRMenu] stash: the interface is off; the game's own storage menu (from Rust)\n");
         return false;
     }
     let pl = player();
     let object = pf(data, "storageObject").map(|v| v.handle()).unwrap_or_else(Handle::null);
     if pl.is_null() || object.is_null() {
+        cvr_host::log!(
+            "[VRMenu] stash: no {} ({}); the game's own storage menu (from Rust)\n",
+            if pl.is_null() { "player" } else { "storage object" },
+            if data.is_null() { "no user data".to_string() } else { super::belt::class_name(data) }
+        );
         return false;
     }
+    cvr_host::log!("[VRMenu] stash: a visit of {} begins (from Rust)\n", super::belt::class_name(&object));
     let manager = ink::new("VendorDataManager");
     let eid = id16(&object, "GetEntityID", &[]);
     rt::call_typed(&manager, "Initialize", &["whandle:GameObject", "entEntityID"], &[A::H(&pl), eid.a()]);
@@ -591,6 +666,12 @@ pub(crate) fn hook(kind: i32, a: &Handle, b: &Handle, name: u64) -> bool {
                 hide_presentation();
                 with(|v| v.presentation_early = true);
             }
+            // The wardrobe's scenario when its request was not taken over first (a closet device's own
+            // OnOpenWardrobeUI; the apartments' closets are taken over at the in-game menu's OnTriggerMenuEvent): its
+            // menus' window hidden as the vendor's, given back when the wardrobe closes (menu_wardrobe::watch)
+            if interface_enabled() && is("MenuScenario_Wardrobe") {
+                super::menu_wardrobe::hide_ahead();
+            }
             false
         }
         2 => {
@@ -604,9 +685,14 @@ pub(crate) fn hook(kind: i32, a: &Handle, b: &Handle, name: u64) -> bool {
                 cancel_handoff();
             }
             with(|v| v.trade_opening = None);
+            cvr_host::log!("[VRMenu] vendor scenario left (from Rust)\n");
             false
         }
-        4 => begin(b, &Handle::null()),
+        4 => {
+            let taken = begin(b, &Handle::null());
+            cvr_host::log!("[VRMenu] vendor menu requested: taken over {taken} (from Rust)\n");
+            taken
+        }
         5 => {
             let panel = if pf(b, "data").is_some() { b.clone() } else { pf(b, "vendorData").map(|v| v.handle()).unwrap_or_else(Handle::null) };
             begin(&panel, a);
@@ -805,7 +891,9 @@ fn vendor_walk(dt: f64) {
                 let at = [vp[0] + f[0] * 1.6, vp[1] + f[1] * 1.6, vp[2] + 0.05];
                 let tf = super::game_system("GetTeleportationFacility");
                 let to = [at[0] as f32, at[1] as f32, at[2] as f32, 1.0];
-                let rot = [0.0f32; 3];
+                // facing the vendor (EulerAngles roll, pitch, yaw; yaw 0 = +Y, positive to the left)
+                let yaw = (-(vp[0] - at[0])).atan2(vp[1] - at[1]).to_degrees() as f32;
+                let rot = [0.0f32, 0.0, yaw];
                 crate::mechanics::lobby_ink::call(&tf, "Teleport", &[crate::script_call::Value::Handle(&pl), crate::script_call::Value::Ptr(to.as_ptr().cast()), crate::script_call::Value::Ptr(rot.as_ptr().cast())]);
                 cvr_host::log!(
                     "[VRMenu] vendor walk: the nearest vendor {d:.1} m away at ({:.1}, {:.1}, {:.1}); the player put 1.6 m in front of it (from Rust)\n",

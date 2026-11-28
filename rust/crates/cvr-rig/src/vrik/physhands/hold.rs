@@ -17,7 +17,6 @@ use super::px::{self, PxTransform, P};
 use super::tick_ms;
 use super::types::{BodyHold, HoldLoad};
 use cvr_engine::code::{guarded_call4x, read};
-use cvr_host::log;
 use cvr_physhands::{held_body_mass, held_grip, held_grip_contact};
 use cvr_settings::lc;
 
@@ -342,7 +341,7 @@ unsafe fn hold_release(side: usize) {
         if h.holders <= 0 {
             let still = held_alive(h.actor, h.proxy, h.body) && !body_gone(h.proxy, h.body);
             let given = still && held_give(h).is_some();
-            log!(
+            cvr_host::vlog!(
                 "[physhands] {} hand lets go of the body it held (proxy {} body {}) after {} steps: {}; its centre ended a step {:.3} m off the hands on average, {:.3} at the most; turned off the hands' turn by its weight {:.0} deg at the most\n",
                 if side == 1 { "right" } else { "left" },
                 h.proxy,
@@ -361,7 +360,7 @@ unsafe fn hold_release(side: usize) {
             );
             *h = HELD0;
         } else {
-            log!("[physhands] {} hand lets go of the body both held (proxy {} body {}): the other holds it alone\n", if side == 1 { "right" } else { "left" }, h.proxy, h.body);
+            cvr_host::vlog!("[physhands] {} hand lets go of the body both held (proxy {} body {}): the other holds it alone\n", if side == 1 { "right" } else { "left" }, h.proxy, h.body);
         }
     }
     HOLD_LOADS[side].write(&HoldLoad { at: tick_ms(), ..Default::default() });
@@ -399,7 +398,7 @@ unsafe fn hold_side(side: usize, sc: P, origin: &[f32; 3], step: f32) {
         let j2: f32 = (0..3).map(|k| (dh.p[k] - r.hand_p[k]) * (dh.p[k] - r.hand_p[k])).sum();
         if j2 > HOLD_JUMP * HOLD_JUMP {
             take = true;
-            log!("[physhands] {} hand jumped {:.2} m holding a body: eased in again from where the body is\n", if side == 1 { "right" } else { "left" }, j2.sqrt());
+            cvr_host::vlog!("[physhands] {} hand jumped {:.2} m holding a body: eased in again from where the body is\n", if side == 1 { "right" } else { "left" }, j2.sqrt());
         }
     }
     if take {
@@ -451,7 +450,7 @@ unsafe fn hold_side(side: usize, sc: P, origin: &[f32; 3], step: f32) {
             }
             if at_i >= 0 {
                 helds[at_i as usize].holders += 1;
-                log!("[physhands] {} hand holds the body the other holds too (proxy {} body {}): held by both, the pull shared\n", if side == 1 { "right" } else { "left" }, h.proxy, h.body);
+                cvr_host::vlog!("[physhands] {} hand holds the body the other holds too (proxy {} body {}): held by both, the pull shared\n", if side == 1 { "right" } else { "left" }, h.proxy, h.body);
             } else {
                 for i in 0..2 {
                     if at_i < 0 && helds[i].holders <= 0 {
@@ -471,7 +470,7 @@ unsafe fn hold_side(side: usize, sc: P, origin: &[f32; 3], step: f32) {
                 n.body = h.body;
                 n.holders = 1;
                 let g2: f32 = (0..3).map(|k| (r.want_p[k] - r.from_p[k]) * (r.want_p[k] - r.from_p[k])).sum();
-                log!(
+                cvr_host::vlog!(
                     "[physhands] {} hand holds a body (proxy {} body {}{}) at the point it closed on, as a pistol: {:.1} kg carried as {:.0}, {:.3} m from where the hold has it, eased in over {:.0} ms; turned by a grip of {:.0} N m\n",
                     if side == 1 { "right" } else { "left" },
                     h.proxy,
@@ -569,7 +568,7 @@ pub unsafe fn hold_steps(sc: P, origin: &[f32; 3], dt: f32) {
         }
         if now.wrapping_sub(h.said_at) > 2000 && eased {
             h.said_at = now;
-            log!(
+            cvr_host::vlog!(
                 "[physhands] a body held by {} (proxy {} body {}): turned {:.0} deg off the hand{} by its weight (a grip of {:.0} N m), its centre {:.3} m off\n",
                 if sides.len() == 2 {
                     "both hands"
@@ -631,7 +630,7 @@ pub unsafe fn hold_body(side: usize, a: P, actor_scene: P, proxy: u32, body: u32
     BODY_HOLDS[side].write(&h);
     if !a.is_null() && !h.on && !HOLD_SAID[side] {
         HOLD_SAID[side] = true;
-        log!(
+        cvr_host::vlog!(
             "[physhands] {} hand cannot hold a body fast (proxy {} body {}): {}\n",
             if side == 1 { "right" } else { "left" },
             proxy,

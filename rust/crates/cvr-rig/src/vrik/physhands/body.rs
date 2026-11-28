@@ -16,7 +16,6 @@ use super::touch::{touches_world, TOUCH_ALL, TOUCH_PEOPLE};
 use super::types::MotorProbe;
 use super::{qpc, tick_ms};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use cvr_host::log;
 use cvr_physhands::hand_skin::skin_for;
 
 // ---- physics thread only ----
@@ -248,8 +247,8 @@ fn wide(w: &[u32; 4], i: usize) -> u64 {
 /// THE PALM'S AND THE FINGERS' FILTERS: the world's (with the loose things, or the world alone), and V's own body and
 /// the other hand while the hand meets them. The fingers meet the world alone, as made. A GUN'S BOXES meet nothing of
 /// the world -- a gun stopped by a wall turned the aim -- and the other hand by this hand's own bit while the two meet:
-/// in that bit's group, meeting nothing themselves (the pair rule is an or). THE FOREARM meets the world, and the other
-/// hand's palm and fingers by the same bit (the other hand went through it); not V's own body (it lies along the trunk)
+/// in that bit's group, meeting nothing themselves (the pair rule is an or). THE FOREARM meets the world and people; not
+/// the other hand (posed from the elbow, it shoved a tracked palm near it), not V's own body (it lies along the trunk)
 /// and not the other forearm (arms cross). (palm, fingers, weapon, forearm)
 pub unsafe fn hand_filters(side: usize, loose: bool) -> ([u32; 4], [u32; 4], [u32; 4], [u32; 4]) {
     let base = if loose { hand_filter } else { hand_filter_static };
@@ -262,11 +261,13 @@ pub unsafe fn hand_filters(side: usize, loose: bool) -> ([u32; 4], [u32; 4], [u3
     group |= person_bit;
     fore_group |= person_bit;
     let (bit, other_bit) = if side == 1 { (bit_right, bit_left) } else { (bit_left, bit_right) };
+    // the forearm is not the other hand's: it is posed from V's elbow, which the running gait and the trunk turning after
+    // the head swing about, and swept through a palm held near it, it shoved that tracked hand off its controller --
+    // the hands jumped beside each other while running and turning the head (2026-11-29)
     if hands_meet_on {
         group |= bit;
         mask |= other_bit;
         mask_f |= other_bit;
-        fore_group |= bit;
     }
     // the gun's boxes carry this hand's bit while they meet the other hand; this hand meets the other's gun by its bit
     if gun_meet_on[side] {
@@ -474,7 +475,7 @@ pub unsafe fn make(side: usize, at_pose: &PxTransform, s: &Settings) -> bool {
     made_centre[side] = box_centre;
     made_along[side] = box_centre[0].abs();
     made_skin[side] = skin_of;
-    log!(
+    cvr_host::vlog!(
         "[physhands] {} hand made: body {:p}, a {:.1} kg box {:.3} x {:.3} x {:.3} m about ({:.3} {:.3} {:.3}), {}, group {:08x}{:08x} mask {:08x}{:08x}\n",
         if side == 1 { "right" } else { "left" },
         a,

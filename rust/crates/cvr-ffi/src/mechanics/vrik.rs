@@ -239,7 +239,7 @@ fn pump(s: &mut State, dt: f64) -> R<()> {
     native::<i32>("SetVRPlayerYaw", &values)?;
     if !s.reported {
         s.reported = true;
-        log!(
+        cvr_host::vlog!(
             "[mechanics] vrik: pump from Rust (camera ({:.2}, {:.2}, {:.2}), yaw {yaw:.1}, mouse Y off {})\n",
             cam_pos[0],
             cam_pos[1],

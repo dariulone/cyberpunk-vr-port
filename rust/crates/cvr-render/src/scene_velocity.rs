@@ -80,6 +80,11 @@ pub unsafe extern "C" fn cvr_scene_velocity_stage_ctor(dst: *mut Pass, flags: u3
     type Ctor = unsafe extern "C" fn(*mut Pass, u32, *const c_char, u8, u8) -> *mut Pass;
     let original: Ctor = unsafe { core::mem::transmute(cvr_scene_velocity_stage_original.load(Acquire)) };
     let result = unsafe { original(dst, flags, name, bucket, sort_mode) };
+    if !result.is_null() && !name.is_null() {
+        // every stage's name, for engine single pass' reports
+        // SAFETY: the stage's literal name, NUL-terminated; the descriptor the constructor just filled.
+        unsafe { crate::engine_single_pass_rules::name_stage((*result).stage, core::ffi::CStr::from_ptr(name).to_bytes()) };
+    }
     if !result.is_null() && !name.is_null() && flags == 0x11 && bucket == 0 {
         // SAFETY: the stage's literal name, NUL-terminated.
         let name = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();

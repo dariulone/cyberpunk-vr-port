@@ -15,7 +15,6 @@ use super::touch::{other_hand_shapes, BodyShapes, BODY_SHAPES, BODY_SHAPES0};
 use super::types::{FingerChain, FingerHand, Step};
 use super::{qpc, tick_ms};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use cvr_host::log;
 
 pub static FINGER_HANDS: [Seq<FingerHand>; 2] = [Seq::new(FINGER_HAND0), Seq::new(FINGER_HAND0)];
 const CHAIN0: FingerChain = FingerChain { base: [0.0; 7], local: [[0.0; 7]; 3], tip: [0.0; 3], hinge: [[0.0; 3]; 3], lo: [0.0; 3], hi: [0.0; 3], flex: [0.0; 3], radius: [0.0; 3], offset: [[0.0; 3]; 3], moves: [0; 3] };
@@ -314,7 +313,7 @@ unsafe fn solve_finger(c: &FingerChain, hq: &[f32; 4], hp: &[f32; 3], l: &NearLi
                 let mut dummy = 0;
                 line.push_str(&format!(" {:.1}", 1000.0 * segments(c, &j_, Some(&f_), l, &mut dummy)));
             }
-            log!("{}\n", line);
+            cvr_host::vlog!("{}\n", line);
         }
         if !touches_at(0.06, calls) {
             // THE FIRST TOUCH ON THE WAY IN, stepped for and then halved between the last step clear and the first that
@@ -719,7 +718,7 @@ pub unsafe fn solve_fingers(st: &Step, s: &Settings, dt_s: f64) {
                 }
                 let moved: f32 = (0..3).map(|k| (hp[k] - st.pose[side][4 + k]) * (hp[k] - st.pose[side][4 + k])).sum();
                 let mut dummy = 0;
-                log!(
+                cvr_host::vlog!(
                     "[physhands] right fingers probe: posed down {:.1} mm, palm {:.1} mm in, wrap {}; mm in at curl 0/half/all: index {:.1}/{:.1}/{:.1}, middle {:.1}/{:.1}/{:.1}, ring {:.1}/{:.1}/{:.1}, little {:.1}/{:.1}/{:.1}; near shapes {}\n",
                     1000.0 * moved.sqrt(),
                     1000.0 * palm_depth(side, &hq, &hp, l, &mut dummy),
@@ -876,7 +875,7 @@ pub unsafe fn solve_fingers(st: &Step, s: &Settings, dt_s: f64) {
                             let d_open = chain_depth(&want_open[f], &mut put_calls);
                             let d_anim = chain_depth(&[0.0; 3], &mut put_calls);
                             let palm = palm_depth(side, &sq, &sp, l, &mut put_calls);
-                            log!(
+                            cvr_host::vlog!(
                                 "[physhands] {} finger {} left {:.1} mm in: shown {:.2} {:.2} {:.2}, solve {:.2} {:.2} {:.2} ({:.1} mm), open {:.2} {:.2} {:.2} ({:.1} mm), animation's ({:.1} mm), palm {:.1} mm in\n",
                                 if side == 1 { "right" } else { "left" },
                                 f,

@@ -1043,7 +1043,7 @@ fn note_class(controller: usize, outcome: &str) {
     let key = (class.0, CName::hashed(outcome).0);
     let fresh = SAID.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(Default::default).insert(key);
     if fresh {
-        log!("[world-markers] a {} marker: {outcome}\n", class.text());
+        cvr_host::vlog!("[world-markers] a {} marker: {outcome}\n", class.text());
     }
 }
 fn collect_mappin(controller: usize, position: *const f32) {

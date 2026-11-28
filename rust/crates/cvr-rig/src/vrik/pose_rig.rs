@@ -2,7 +2,6 @@
 //! bone of a weapon rig a script may write, in what space (the write queue the pose hook applies), the rig
 //! identification (signatures, censuses, pairs), the recorded-pose replay the reload module drives the hands with, the
 //! rest and two-hand captures, and the scanner HUD's layout.
-use super::snapshot::VRIK_IsReadable;
 use core::ffi::{c_char, c_void, CStr};
 use cvr_body::cmath::sqrt;
 use red4ext_abi::cname::CName;
@@ -1129,18 +1128,20 @@ pub unsafe extern "C" fn VRWeaponRigArm(_this: *mut c_void, frame: *mut Frame, o
     if anim.is_null() {
         anim = from_player;
     }
-    if anim.is_null() || !VRIK_IsReadable(anim, 0x40) {
+    // read under SEH, not checked with VirtualQuery (a page-table walk of the game's heap region, 7 to 13 ms a call)
+    if anim.is_null() {
         return;
     }
-    let base = anim as *const u8;
-    let owner_a = *(base.add(0x8) as *const *const u8);
-    if VRIK_IsReadable(owner_a as *const c_void, 0x48) {
-        g_WeaponTrackBufA = *(owner_a.add(0x40) as *const usize);
+    let base = anim as usize;
+    let Some(owner_a) = cvr_engine::code::read::<usize>(base + 0x8) else { return };
+    if owner_a != 0 {
+        g_WeaponTrackBufA = cvr_engine::code::read::<usize>(owner_a + 0x40).unwrap_or(0);
     }
-    let owner_b = *(base.add(0x18) as *const *const u8);
-    if VRIK_IsReadable(owner_b as *const c_void, 0x20) {
-        g_WeaponTrackBufB = *(owner_b.add(0x18) as *const usize);
+    let owner_b = cvr_engine::code::read::<usize>(base + 0x18).unwrap_or(0);
+    if owner_b != 0 {
+        g_WeaponTrackBufB = cvr_engine::code::read::<usize>(owner_b + 0x18).unwrap_or(0);
     }
+    let owner_a = owner_a as *const u8;
     g_WeaponRigDiag[1] = (g_WeaponTrackBufA != 0) as i32;
     g_WeaponRigDiag[2] = (g_WeaponTrackBufB != 0) as i32;
     if g_WeaponTrackBufA == 0 && g_WeaponTrackBufB == 0 {

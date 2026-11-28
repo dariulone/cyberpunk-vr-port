@@ -1120,8 +1120,10 @@ fn read_state(s: &mut Belt) -> BeltState {
             st_.grenade = is_valid(&id) && is_grenade(&id);
         }
         let pd = h(&es, "GetPlayerData", &[Value::Handle(&pl)]);
+        let mut active_grenade = false;
         if let Ok(id) = m::<[u64; 2]>(&pd, "GetActiveGadget", &[]) {
             if is_valid(&id) {
+                active_grenade = is_grenade(&id);
                 if let Some(nm) = record_name(id[0]) {
                     let low = nm.to_lowercase();
                     st_.gtype = GRENADE_KINDS.iter().find(|k| low.contains(*k)).copied();
@@ -1129,8 +1131,15 @@ fn read_state(s: &mut Belt) -> BeltState {
             }
         }
         st_.gcount = m::<i32>(&pl, "GetGrenadeCharges", &[]).ok();
+        // A grenade in another gadget slot or the active gadget -- only what can be thrown. Never the whole inventory each
+        // frame: TransactionSystem.GetItemQuantityByTag walks every item and its record, and a dead record among them took
+        // the game down from here (an access violation in the engine's handle release, 0.2.6).
         if !st_.grenade {
-            st_.grenade = m::<i32>(&transactions(), "GetItemQuantityByTag", &[Value::Handle(&pl), cn("Grenade")]).is_ok_and(|n| n > 0);
+            st_.grenade = active_grenade
+                || (1..3).any(|slot| {
+                    m::<[u64; 2]>(&es, "GetItemInEquipSlot", &[Value::Handle(&pl), area("Gadget"), Value::Int32(slot)])
+                        .is_ok_and(|id| is_valid(&id) && is_grenade(&id))
+                });
         }
         // where weapons may not be drawn the grenades are neither shown nor taken
         if super::holster::weapons_forbidden(&pl) {
@@ -2341,7 +2350,7 @@ fn frame(s: &mut Belt, dt: f64) -> R<()> {
     if !s.reported && !s.comps.is_empty() {
         s.reported = true;
         let shown: Vec<&String> = s.comps.iter().filter(|(_, c)| enabled(c) == Some(true)).map(|(n, _)| n).collect();
-        log!(
+        cvr_host::vlog!(
             "[mechanics] belt: worn from Rust ({} elements, {} shown, state weapon {} grenade {} mag {:?}, scene {})\n",
             s.comps.len(),
             shown.len(),
@@ -2360,7 +2369,7 @@ fn frame(s: &mut Belt, dt: f64) -> R<()> {
             shown.sort();
             let mut cls: Vec<&&str> = s.state.wclass.iter().collect();
             cls.sort();
-            log!(
+            cvr_host::vlog!(
                 "[mechanics] belt: after 8 s from Rust -- shown {:?}; weapon {} grenade {} ({:?}, {:?} charges) mag {:?} classes {:?}; pieces {}, props {}\n",
                 shown,
                 s.state.weapon,

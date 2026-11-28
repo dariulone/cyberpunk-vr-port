@@ -338,7 +338,7 @@ pub unsafe extern "C" fn cvr_hud_adopt_by_node(res: *mut c_void) {
             let now = tick();
             if now.saturating_sub(LAST.load(Relaxed)) >= 5000 {
                 LAST.store(now, Relaxed);
-                stereo_log(&format!(
+                cvr_host::vlog_to!(stereo_log,
                     "[hud] surface named by DrawHUD: res={:016X} {}x{} mips={} fmt={} (+{} more adoptions since the last line -- the engine pools these)",
                     res as usize,
                     d.Width,
@@ -346,7 +346,7 @@ pub unsafe extern "C" fn cvr_hud_adopt_by_node(res: *mut c_void) {
                     d.MipLevels,
                     d.Format.0,
                     SKIPPED.swap(0, Relaxed)
-                ));
+                );
             } else {
                 SKIPPED.fetch_add(1, Relaxed);
             }
@@ -403,10 +403,10 @@ pub unsafe extern "C" fn cvr_hud_register_rtv(
     let d = d.unwrap();
     if res != *r.hud_res {
         adopt(&mut s, res, &d);
-        stereo_log(&format!(
+        cvr_host::vlog_to!(stereo_log,
             "[hud] surface res={:016X} {}x{} mips={} fmt={}",
             res as usize, d.Width, d.Height, d.MipLevels, d.Format.0
-        ));
+        );
     }
     if !s.handles.contains(&handle) && s.handles.len() < 8 {
         s.handles.push(handle);
@@ -949,13 +949,13 @@ pub unsafe extern "C" fn cvr_hud_dump_capability_mask(work_context: usize, vrcam
             }
             let missing = req & !have;
             if req != 0 || missing != 0 {
-                stereo_log(&format!("[hudmask] {who} w{i:02} req={req:016X} have={have:016X} missing={missing:016X}"));
+                cvr_host::vlog_to!(stereo_log, "[hudmask] {who} w{i:02} req={req:016X} have={have:016X} missing={missing:016X}");
             }
             if missing != 0 {
                 missing_words += 1;
             }
         }
-        stereo_log(&format!("[hudmask] {who} summary: qwords with missing bits = {missing_words} (0 means this view would pass)"));
+        cvr_host::vlog_to!(stereo_log, "[hudmask] {who} summary: qwords with missing bits = {missing_words} (0 means this view would pass)");
         let null = core::ptr::null_mut();
         let vd = cvr_engine::code::guarded_call4(
             base() + 0x33C248,
@@ -967,10 +967,10 @@ pub unsafe extern "C" fn cvr_hud_dump_capability_mask(work_context: usize, vrcam
         .unwrap_or(null) as usize;
         let blocks: usize = if vd != 0 { read(vd + 0x168)? } else { 0 };
         let layer_tag: u32 = read(work_context + 0x14)?;
-        stereo_log(&format!(
+        cvr_host::vlog_to!(stereo_log,
             "[hudmask] {who} ctx={ctx:016X} viewData={vd:016X} blocks(+0x168)={blocks:016X} watch={:016X} layerTag=0x{layer_tag:02X}",
             if vd != 0 { vd + 0x168 } else { 0 }
-        ));
+        );
         Some(())
     })();
 }

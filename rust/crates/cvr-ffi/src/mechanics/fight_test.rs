@@ -33,7 +33,7 @@ fn god_modes(pl: &Handle) -> (bool, bool) {
     };
     (has("Invulnerable"), has("Immortal"))
 }
-fn add_god_mode(pl: &Handle) -> String {
+pub(super) fn add_god_mode(pl: &Handle) -> String {
     let god = super::game_system("GetGodModeSystem");
     let id = [super::melee::entity_id(pl), 0u64];
     let mut said = Vec::new();
@@ -48,7 +48,7 @@ fn prevention() -> Handle {
     let c = super::game_system("GetScriptableSystemsContainer");
     rt::obj(&c, "Get", &[n("PreventionSystem")])
 }
-fn heat(stage: &str) -> bool {
+pub(super) fn heat(stage: &str) -> bool {
     let ps = prevention();
     let req = super::lobby_ink::new("PreventionConsoleInstructionRequest");
     if ps.is_null() || req.is_null() {

@@ -671,10 +671,10 @@ unsafe extern "system" fn create_descriptor_heap(
                     d.Flags.0 as u32,
                 );
             }
-            log(&format!(
+            cvr_host::vlog_to!(log,
                 "[descheap] shader-visible CBV_SRV_UAV num={} flags=0x{:X} caller_abs=0x{ret_abs:X} rva=0x{rva:X}",
                 d.NumDescriptors, d.Flags.0
-            ));
+            );
             // SAFETY: the C++ half's settings.
             let (enlarge, target) = unsafe { (*rt.enable_desc_heap_enlarge, *rt.desc_heap_target) };
             if enlarge && d.NumDescriptors < target {

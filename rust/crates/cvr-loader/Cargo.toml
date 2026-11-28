@@ -1,13 +1,13 @@
 [package]
 name = "cvr-loader"
-description = "The port's own loader: bin\\x64\\powrprof.dll, a proxy of the system's powrprof.dll that loads <game>\\cyberpunkvrport\\cyberpunkvrport.dll while the game starts (RED4ext's part of the port built in)"
+description = "The port's own loader: bin\\x64\\XINPUT9_1_0.dll, a proxy of the system's xinput9_1_0.dll that loads <game>\\cyberpunkvrport\\cyberpunkvrport.dll while the game starts (RED4ext's part of the port built in)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 build = "build.rs"
 
 [lib]
-name = "powrprof"
+name = "xinput9_1_0"
 crate-type = ["cdylib"]
 
 [dependencies]

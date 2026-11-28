@@ -325,10 +325,10 @@ unsafe fn fg_observe(a4: usize, full: bool) {
             let mut s = observe_state();
             if !s.logged.contains(&key) && s.logged.len() < 32 {
                 s.logged.push(key);
-                stereo_log(&format!(
+                cvr_host::vlog_to!(stereo_log,
                     "[fgflags] {which} key={key:016X} {w}x{h} f0={f0:016X} f1={f1:016X}{}",
                     if key == vrcam { " <-VRCAM" } else { "" }
-                ));
+                );
             }
         }
         // RE-ARM ON EVERY TRANSITION, NOT ON FIRST SIGHTING (the map and the inventory rebuild the graph under a new

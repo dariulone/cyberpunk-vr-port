@@ -8,7 +8,7 @@ folder: one owned vr_bench.py run per build, the same save, simulator, trajector
 
 The two installs:
   C++   <game>\\red4ext\\plugins\\cyberpunkvrport\\ (RED4ext loads it)
-  Rust  <game>\\cyberpunkvrport\\ and <game>\\bin\\x64\\powrprof.dll (the port's own loader)
+  Rust  <game>\\cyberpunkvrport\\ and <game>\\bin\\x64\\XINPUT9_1_0.dll (the port's own loader; powrprof.dll up to 0.2.5)
 Each run sets the other build's files aside (build/bench-aside-<stamp>/; on the game's drive, so a rename) -- the
 Rust loader retires an install it finds under red4ext\\plugins, so the C++ folder must not be there for its run --
 writes one vrport.ini into the running build's config (the C++ install's own, with the base-benchmark keys below),
@@ -30,7 +30,7 @@ ROOT = HERE.parents[1]
 GAME = Path(r'C:\Program Files (x86)\Steam\steamapps\common\Cyberpunk 2077')
 CPP = GAME / 'red4ext/plugins/cyberpunkvrport'
 RUST = GAME / 'cyberpunkvrport'
-LOADER = GAME / 'bin/x64/powrprof.dll'
+LOADER = GAME / 'bin/x64/XINPUT9_1_0.dll'
 SIM_DLL = Path(os.environ.get('CVR_SIM_DLL') or Path.home() / 'Desktop/OpenXR-Simulator-bench/bin/openxr_simulator.dll')
 SIM_JSON = SIM_DLL.with_suffix('.json')
 KEY = r'HKLM\SOFTWARE\Khronos\OpenXR\1'
@@ -96,7 +96,9 @@ def bring_back(build, aside):
 def settle(build):
     """Read the build's DLLs end to end and give the disk a moment: a launch one second after the files came back by a
     rename once got System32's powrprof.dll instead of the port's loader (the port never started, the game ran flat)
-    while two later launches of the same files loaded it -- the files freshly in place, still being scanned."""
+    while two later launches of the same files loaded it -- the files freshly in place, still being scanned. The
+    loader is XINPUT9_1_0.dll since 0.2.6, which nothing else in the process imports, so that race is gone; the read
+    stays for builds older than that."""
     dlls = [CPP / 'cyberpunkvrport.dll'] if build == 'cpp' else [RUST / 'cyberpunkvrport.dll', LOADER]
     for dll in dlls:
         with open(dll, 'rb') as f:

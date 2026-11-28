@@ -249,6 +249,10 @@ pub extern "C" fn cvr_ensure_live_control_file_exists() {
     w(c"xr_ipd_scale=1.0\n");
     w(c"xr_sharpness=0.0\n");
     w(&format(c"xr_sharpmix=%.1f\n", &[Arg::F(0.0)])); // cvr::sharpen::DefaultAmount
+    // 0 auto: DLSS preset K for Performance / Ultra Performance on GPUs without FP8 (dlss_presets.rs); 1 DLSS's own; 2 K
+    w(c"xr_dlss_preset=0\n");
+    // the engine's adaptive VRS luminance cutoff (engine_vrs.rs); 0 the engine's own 0.025
+    w(c"xr_vrs_adaptive_cutoff=0.2\n");
     (r.write_default_subsystems)(file.as_ptr());
     let mut w = |text: &core::ffi::CStr| file.puts(text);
     w(c"xr_mono_cascades=1\n");
