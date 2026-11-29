@@ -202,6 +202,26 @@ pub fn settings_text(v: Settings) -> std::ffi::CString {
     )
 }
 
+/// Matches NVIDIA's NGX OTA / Driver Override cache path for DLSS Super Resolution
+/// (e.g. `...\NVIDIA\NGX\models\dlss\versions\20318480\files\160_E658700.bin`),
+/// excluding Frame Generation (`dlssg`), Ray Reconstruction (`dlssd`), Neural Rendering (`dlssnr`),
+/// and Streamline interposer plugins (`sl_dlss_override_0`).
+pub fn is_ngx_dlss_sr_module_path(path: &str) -> bool {
+    let mut norm = String::with_capacity(path.len());
+    for ch in path.chars() {
+        norm.push(if ch == '/' { '\\' } else { ch.to_ascii_lowercase() });
+    }
+    let marker = "\\ngx\\models\\";
+    let Some(idx) = norm.rfind(marker) else {
+        return false;
+    };
+    let rest = &norm[idx + marker.len()..];
+    let Some((model_dir, tail)) = rest.split_once('\\') else {
+        return false;
+    };
+    !tail.is_empty() && (model_dir == "dlss" || model_dir.starts_with("dlss_override"))
+}
+
 // ---- the settings the passes read (GetSettings / SetSettings ...)
 
 static DELAY: Mutex<SettingsDelay> = Mutex::new(SettingsDelay::NEW);
@@ -330,5 +350,39 @@ mod tests {
             assert!(parse_setting(c"xr_foveated_edges = 10".as_ptr(), &mut v));
         }
         assert_eq!((v.width_percent, v.height_percent), (50.0, 80.0));
+    }
+
+    #[test]
+    fn ngx_ota_dlss_sr_path_matches_sr_and_rejects_other_ngx_models() {
+        assert!(is_ngx_dlss_sr_module_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss\versions\20318480\files\160_E658700.bin"
+        ));
+        assert!(is_ngx_dlss_sr_module_path(
+            "c:/programdata/nvidia/ngx/models/dlss_override_0/versions/134672/files/160_E658700.bin"
+        ));
+        assert!(is_ngx_dlss_sr_module_path(
+            r"\\?\C:\ProgramData\NVIDIA\NGX\models\dlss\versions\20318480\files\160_E658700.bin"
+        ));
+        assert!(!is_ngx_dlss_sr_module_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlssg\versions\20318480\files\160_E658700.bin"
+        ));
+        assert!(!is_ngx_dlss_sr_module_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlssd\versions\20318480\files\160_E658700.bin"
+        ));
+        assert!(!is_ngx_dlss_sr_module_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlssnr\versions\20318480\files\160_E658700.bin"
+        ));
+        assert!(!is_ngx_dlss_sr_module_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\sl_dlss_override_0\versions\134672\files\190_E658700.dll"
+        ));
+        assert!(!is_ngx_dlss_sr_module_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss_d_override_0\versions\134672\files\160_E658700.bin"
+        ));
+        assert!(!is_ngx_dlss_sr_module_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss\"
+        ));
+        assert!(!is_ngx_dlss_sr_module_path(
+            r"C:\Program Files (x86)\Steam\steamapps\common\Cyberpunk 2077\bin\x64\nvngx_dlss.dll"
+        ));
     }
 }

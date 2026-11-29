@@ -274,6 +274,9 @@ impl Registry {
             _ => false,
         }
     }
+    fn has_matching_config(&self, config: &FeatureConfig) -> bool {
+        self.entries.iter().any(|e| e.3.matches(config))
+    }
 }
 
 type CreateFn = unsafe extern "C" fn(*mut c_void, u32, *mut Parameters, *mut *mut c_void) -> Result;
@@ -1081,9 +1084,36 @@ unsafe fn process(
         .game_features
         .find(handle as usize, params as usize, pose.view, &mut config)
     {
-        g.views[eye] = None;
-        message("Waiting for game DLSS configuration; native rendering");
-        return native(&mut g);
+        if g.game_features.has_matching_config(&config) {
+            g.views[eye] = None;
+            message("Waiting for game DLSS configuration; native rendering");
+            return native(&mut g);
+        }
+        // NGX OTA modules (`\NGX\models\dlss\...\*.bin`) may load inside the first CreateFeature
+        // call before `install()` attaches `create_hook`; adopt the live feature's parameters.
+        for (i, key) in PRESET_KEYS.iter().enumerate() {
+            // SAFETY: `params` is the game's live NGX parameter object.
+            config.presets[i] = unsafe { integer(params, key, 0) };
+        }
+        g.game_features
+            .remember(handle as usize, params as usize, pose.view, config);
+        let pr = config.presets;
+        log(&format!(
+            "[foveated-native] adopted live feature={:016X} params={:016X} view={} output={}x{} quality={} flags=0x{:X} presets={}/{}/{}/{}/{}/{}\n",
+            handle as usize,
+            params as usize,
+            pose.view,
+            config.output_w,
+            config.output_h,
+            config.quality,
+            config.flags,
+            pr[0],
+            pr[1],
+            pr[2],
+            pr[3],
+            pr[4],
+            pr[5]
+        ));
     }
     let stale = match &g.views[eye] {
         None => true,
@@ -1268,12 +1298,85 @@ unsafe fn hook_ngx(target: *mut c_void, detour: *mut c_void, original: *mut *mut
     }
 }
 
+unsafe fn has_ngx_d3d12_sr_exports(module: windows::Win32::Foundation::HMODULE) -> bool {
+    use windows::core::s;
+    use windows::Win32::System::LibraryLoader::GetProcAddress;
+    // SAFETY: `module` is a loaded module in this process.
+    unsafe {
+        GetProcAddress(module, s!("NVSDK_NGX_D3D12_CreateFeature")).is_some()
+            && GetProcAddress(module, s!("NVSDK_NGX_D3D12_ReleaseFeature")).is_some()
+            && (GetProcAddress(module, s!("NVSDK_NGX_D3D12_EvaluateFeature")).is_some()
+                || GetProcAddress(module, s!("NVSDK_NGX_D3D12_EvaluateFeature_C")).is_some())
+    }
+}
+
+unsafe fn find_dlss_sr_module() -> Option<(windows::Win32::Foundation::HMODULE, String)> {
+    use windows::core::w;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: Win32 module queries within the current process.
+    unsafe {
+        if let Ok(m) = GetModuleHandleW(w!("nvngx_dlss.dll")) {
+            return Some((m, "nvngx_dlss.dll".into()));
+        }
+        let process = GetCurrentProcess();
+        let mut modules: Vec<*mut c_void> = vec![core::ptr::null_mut(); 512];
+        let mut needed = 0u32;
+        if EnumProcessModules(
+            process,
+            modules.as_mut_ptr(),
+            (modules.len() * core::mem::size_of::<*mut c_void>()) as u32,
+            &mut needed,
+        ) == 0
+        {
+            return None;
+        }
+        let total = needed as usize / core::mem::size_of::<*mut c_void>();
+        if total > modules.len() {
+            modules.resize(total, core::ptr::null_mut());
+            if EnumProcessModules(
+                process,
+                modules.as_mut_ptr(),
+                (modules.len() * core::mem::size_of::<*mut c_void>()) as u32,
+                &mut needed,
+            ) == 0
+            {
+                return None;
+            }
+        }
+        let count = (needed as usize / core::mem::size_of::<*mut c_void>()).min(modules.len());
+        let mut buf = [0u16; 1024];
+        for &raw in &modules[..count] {
+            if raw.is_null() {
+                continue;
+            }
+            let len = GetModuleFileNameW(raw, buf.as_mut_ptr(), buf.len() as u32) as usize;
+            if len == 0 || len >= buf.len() {
+                continue;
+            }
+            let path = String::from_utf16_lossy(&buf[..len]);
+            if !foveated::is_ngx_dlss_sr_module_path(&path) {
+                continue;
+            }
+            let candidate = HMODULE(raw);
+            if has_ngx_d3d12_sr_exports(candidate) {
+                return Some((candidate, path));
+            }
+        }
+        None
+    }
+}
+
 fn install() {
     use windows::core::{s, w};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     // SAFETY: module queries and MinHook on NGX's exports.
     unsafe {
-        let Ok(module) = GetModuleHandleW(w!("nvngx_dlss.dll")) else {
+        let Some((module, module_label)) = find_dlss_sr_module() else {
             return;
         };
         if GetModuleHandleW(w!("CheekyFoveatedDLSSRuntime.dll")).is_ok() {
@@ -1331,7 +1434,7 @@ fn install() {
             ) {
                 INSTALLED.store(true, SeqCst);
                 log(&format!(
-                    "[foveated-native] hooked {}\n",
+                    "[foveated-native] hooked {} ({module_label})\n",
                     names[i].to_string_lossy()
                 ));
             }
