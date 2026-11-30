@@ -213,6 +213,7 @@ pub(crate) mod fsr3_shaders;
 // Native DLSS Frame Generation through NGX (formerly src/Framegen/DlssFrameGen.cpp's; NGX's entries lent by the .cpp).
 #[cfg(feature = "rust-build")]
 pub mod dlssg_native;
+pub mod eye_gaze;
 pub mod foveated;
 #[cfg(feature = "stereo")]
 pub mod game_thread_queues;

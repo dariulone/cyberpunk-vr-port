@@ -140,7 +140,7 @@ Each hand is independent: hold the wheel with one and keep a gun in the other.
 - **Upscalers per eye** — DLSS, DLAA, FSR 2 / 3 / 4 and XeSS, each eye with its own history; ray tracing works in
   both eyes. Experimental DLSS 5 Neural Rendering on each eye (RTX GPU, driver 616.64 or newer; the runtime comes
   in the package).
-- **GPU savers** — fixed foveated DLSS, peripheral VRS, shared sun shadows
+- **GPU savers** — fixed or eye-tracked foveated DLSS, peripheral VRS, shared sun shadows
 - **Everything in stereo** — braindances, surveillance cameras, turrets, the Basilisk, sniper nests, third-person and
   external vehicle cameras.
 

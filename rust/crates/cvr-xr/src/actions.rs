@@ -96,6 +96,7 @@ pub unsafe extern "C" fn cvr_xr_create_actions(instance: u64, input_actions: boo
         let Some(out) = out.as_mut() else { return };
         *out = ActionSetup::default();
         let instance = xr::Instance::from_raw(instance);
+        crate::eye_gaze::create_actions(instance);
         let mut info: xr::ActionSetCreateInfo = core::mem::zeroed();
         info.ty = xr::StructureType::ACTION_SET_CREATE_INFO;
         copy_name(&mut info.action_set_name, "gameplay");

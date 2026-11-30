@@ -1,14 +1,17 @@
-# Fixed Foveated DLSS
+# Foveated DLSS
 
-General > Fixed Foveated Rendering uses the port's own D3D12/NGX implementation.
+General > Foveated Rendering uses the port's own D3D12/NGX implementation.
 The center inherits the game's DLSS/DLAA quality and render-preset hints. Only
-peripheral quality is selected in the overlay. The game's render resolution,
-graphics settings and DLSS configuration are not changed.
+peripheral quality and region tracking (`Fixed` or `Eye-tracked`) are selected
+in the overlay. The game's render resolution, graphics settings and DLSS
+configuration are not changed.
 
 This reduces DLSS reconstruction work, not geometry, raster shading or ray
 tracing work. It is not VRS. NVIDIA RTX and active game DLSS Super Resolution
-or DLAA are required. No eye tracker, external DLL, proxy or OpenXR layer is
-needed. Ray Reconstruction uses a separate NGX feature and is not implemented.
+or DLAA are required. Fixed mode needs no eye tracker; optional `Eye-tracked`
+mode uses standard OpenXR `XR_EXT_eye_gaze_interaction` natively with no
+external DLL, proxy or OpenXR API layer. Ray Reconstruction uses a separate NGX
+feature and is not implemented.
 
 ## Controls
 
@@ -25,18 +28,26 @@ all three profiles. Peripheral output is reconstructed at the smaller
 resolution and spatially scaled to the eye image.
 
 `Center width` and `Center height` independently set 20..100% of each eye image,
-with defaults of 70% width and 65% height. `Center offset X/Y` shifts the region in percentages
-of the eye image; zero is centered, positive X moves right, and positive Y
-moves down toward the hands. Travel is limited by the selected region size so
-the entire region remains in bounds. X defaults to 0%, Y to -10%.
+with defaults of 70% width and 65% height. In `Fixed` mode (and as the fallback
+center when eye tracking is unavailable or inactive), the region sits on each
+eye's optical lens axis plus `Center offset X/Y` (`-25%..+25%` of the eye image;
+positive X moves right, positive Y moves down toward the hands, defaulting to
+`0%` on both axes). In `Eye-tracked` mode, `XR_EXT_eye_gaze_interaction`
+steers each eye's center using 2.0 m IPD vergence projection, a velocity-adaptive
+3D fixation filter, a 350 ms blink hold, and smooth exponential decay back to
+the fixed center when tracking is lost.
 
-Reconstruction changes apply once, one second after editing stops. Holding a
+Mode and region-size changes apply once, one second after editing stops. Holding a
 slider still or using numeric entry keeps the previous region active until
 release, followed by the full one-second delay. Rapid INI changes are also
-debounced. Closing the panel ends the hold. Off and the boundary toggle remain
-immediate; they do not require rebuilding private DLSS features.
+debounced. Closing the panel ends the hold. Off, center offset moves and the
+boundary toggle apply immediately without rebuilding private DLSS features;
+moving the center crop updates central motion vectors (`cropShift`) so DLSS
+temporal history stays aligned (resetting only the central feature on jumps
+exceeding 60% of the central crop span).
 
-A 4% feather blends the two results. `Show region
+A 4% feather blends the 1:1 pixel-aligned center output with the 9-tap clamped
+Catmull-Rom upscaled periphery. `Show region
 boundary` enables a diagnostic border. At 100% on both axes, the private center
 covers the full frame; select Off to bypass all private processing overhead.
 
@@ -46,8 +57,11 @@ Settings in `vrport.ini`:
 - `xr_foveated_width=70.00`: central width percentage.
 - `xr_foveated_height=65.00`: central height percentage.
 - `xr_foveated_boundary=0`: diagnostic border.
-- `xr_foveated_offset_x=0.00`: horizontal center displacement in percent.
-- `xr_foveated_offset_y=-10.00`: vertical center displacement in percent, positive down.
+- `xr_foveated_center_x=0.00`: horizontal offset from the lens axis in percent (`xr_foveated_offset_x` migrates).
+- `xr_foveated_center_y=0.00`: vertical offset from the lens axis in percent, positive down (`xr_foveated_offset_y` migrates relative to `-10`).
+- `xr_eye_tracked_foveation=0`: `0` = Fixed, `1` = Eye-tracked (`XR_EXT_eye_gaze_interaction`).
+- `xr_eye_gaze_smoothing=0.50`: fixation smoothing (`0.00..0.95`).
+- `xr_eye_gaze_deadzone=1.50`: fixation deadzone (`0.00..10.00`).
 
 The former `xr_foveated_edges` key migrates to `100 - 2*edges` on each axis.
 Explicit width/height keys take precedence regardless of INI line order.

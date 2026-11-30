@@ -41,6 +41,7 @@ pub mod calibration;
 pub mod core_handles;
 pub mod cycle;
 pub mod events;
+pub mod eye_gaze;
 pub mod frame;
 // The frame generation's statistics panel as an XR quad (formerly src/Framegen/StatsOverlay.cpp's Prepare and Shutdown).
 pub mod framegen_overlay;

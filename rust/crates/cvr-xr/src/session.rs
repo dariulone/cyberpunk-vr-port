@@ -197,15 +197,28 @@ pub unsafe extern "C" fn cvr_xr_create_spaces(
         crate::frame::SESSION.store(session.into_raw(), core::sync::atomic::Ordering::Release);
         crate::frame::LOCAL_SPACE.store(out.local, core::sync::atomic::Ordering::Release);
         crate::frame::VIEW_SPACE.store(out.view, core::sync::atomic::Ordering::Release);
+        let eye_set = crate::eye_gaze::action_set();
+        let mut attach_sets = [xr::ActionSet::NULL; 2];
+        let mut attach_count = 0usize;
         if action_set != 0 {
-            let set = xr::ActionSet::from_raw(action_set);
+            attach_sets[attach_count] = xr::ActionSet::from_raw(action_set);
+            attach_count += 1;
+        }
+        if eye_set != 0 {
+            attach_sets[attach_count] = xr::ActionSet::from_raw(eye_set);
+            attach_count += 1;
+        }
+        if attach_count > 0 {
             let attach = xr::SessionActionSetsAttachInfo {
                 ty: xr::StructureType::SESSION_ACTION_SETS_ATTACH_INFO,
                 next: core::ptr::null(),
-                count_action_sets: 1,
-                action_sets: &set,
+                count_action_sets: attach_count as u32,
+                action_sets: attach_sets.as_ptr(),
             };
             xrAttachSessionActionSets(session, &attach);
+        }
+        crate::eye_gaze::on_session_created(session.into_raw());
+        if action_set != 0 {
             for i in 0..2 {
                 let path = xr::Path::from_raw(*hand_paths.add(i));
                 let space_of = |action: u64| {

@@ -18,7 +18,7 @@ type OutMotion = Image!(2D, format = rg16f, sampled = false);
 
 /// b0, one scalar a field: HLSL's packing of float4 sourceRect; uint4 dimensions (prepared input w/h, original render
 /// w/h); uint4 bases (original colour and depth origins); uint2 motionBase; float2 pixelScale; uint4 flags (low-res
-/// motion, inverted depth, original output w/h); uint4 region (output x/y/w/h).
+/// motion, inverted depth, original output w/h); uint4 region (output x/y/w/h); float2 cropShift.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Constants {
@@ -46,6 +46,8 @@ pub struct Constants {
     pub region_y: u32,
     pub region_w: u32,
     pub region_h: u32,
+    pub crop_shift_x: f32,
+    pub crop_shift_y: f32,
 }
 
 fn saturate(x: f32) -> f32 {
@@ -114,7 +116,12 @@ pub fn prepare(
     let mpos = vec2((p.x as f32 + 0.5) / k.render_w as f32, (p.y as f32 + 0.5) / k.render_h as f32) * scale;
     let m = UVec2::new(k.motion_base_x + mpos.x as u32, k.motion_base_y + mpos.y as u32);
     let motion: Vec4 = motion_t.fetch(IVec2::new(m.x as i32, m.y as i32));
-    unsafe { motion_out.write(at, vec2(motion.x, motion.y) * vec2(k.pixel_scale_x, k.pixel_scale_y)) };
+    unsafe {
+        motion_out.write(
+            at,
+            vec2(motion.x, motion.y) * vec2(k.pixel_scale_x, k.pixel_scale_y) + vec2(k.crop_shift_x, k.crop_shift_y),
+        )
+    };
 }
 
 #[spirv(compute(threads(8, 8, 1)))]

@@ -263,6 +263,9 @@ unsafe fn cycle(h: &FrameHost, shared: &cvr_xr::events::SessionShared) {
         let mut head: cvr_xr::head::CycleHead = core::mem::zeroed();
         cvr_xr::head::cvr_xr_locate_cycle_head(&head_in, &mut head);
         let head_pose: xr::Posef = core::mem::transmute(head.location);
+        if !head.located {
+            cvr_xr::eye_gaze::note_unlocated();
+        }
         if head.located {
             // THE HANDS and the overlay's tracking (cvr_xr::cycle).
             let mut ui = UiTracking {
