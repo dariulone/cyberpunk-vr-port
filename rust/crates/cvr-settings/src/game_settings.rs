@@ -11,6 +11,7 @@
 //! carried.
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::json::{self, Value};
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::HashMap;
 use std::os::windows::ffi::OsStringExt;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_WRITE, INVALID_HANDLE_VALUE};
@@ -250,18 +251,32 @@ fn accepts(target: &Value, source: &Value, value: &mut Value, index: &mut Value)
     *value = wanted.clone();
     true
 }
-/// The time and process a temporary file and a backup are named by.
-fn suffix() -> Vec<u16> {
+/// The time, process, and sequence counter a temporary file and a backup are named by.
+pub(crate) fn suffix() -> Vec<u16> {
+    static SEQ: AtomicU32 = AtomicU32::new(0);
     // SAFETY: plain system queries into a local.
     let (t, pid) = unsafe {
         let mut t = core::mem::zeroed();
         GetLocalTime(&mut t);
         (t, GetCurrentProcessId())
     };
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     wide(&format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}-{}",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, pid
+        "{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}-{}-{}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, pid, seq
     ))
+}
+
+pub(crate) fn validate_bytes(raw: &[u8]) -> Result<(), String> {
+    parse(raw).map(|_| ())
+}
+
+pub(crate) fn read_player_bytes(path: &[u16]) -> Option<Vec<u8>> {
+    read(path)
+}
+
+pub(crate) fn write_bytes_atomically(target: &[u16], bytes: &[u8]) -> Result<(), String> {
+    write_atomically(target, bytes, &suffix(), None)
 }
 
 pub struct Merged {

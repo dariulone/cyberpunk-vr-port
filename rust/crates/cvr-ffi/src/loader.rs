@@ -9,11 +9,11 @@
 //!   addresses   resolved by red4ext-abi::reloc -- RED4ext's resolver when RED4ext runs, else the game's own address
 //!               library beside its executable (cyberpunk2077_addresses.json), the file RED4ext reads;
 //!   Main(Load)  at once, inside WinMain before the game's own (the proxy found WinMain by hash 240386859);
-//!   game states CGameApplication::AddState (hash 4223801011) hooked: each state's class gets OnEnter / OnUpdate /
-//!               OnExit wrappers in its vtable's slots 3..5 calling the callbacks the plugin added (each called until
-//!               it returns true; BaseInitialization's update holds the state while one is pending, its status set as
-//!               RED4ext sets it);
-//!   quick_exit  (hash 388826167) hooked: Main(Unload) while D3D is still alive;
+//!   game states CGameApplication::AddState (hash 4223801011) hooked only once VR launch is accepted: each state's
+//!               class gets OnEnter / OnUpdate / OnExit wrappers in its vtable's slots 3..5 calling the callbacks the
+//!               plugin added (each called until it returns true; BaseInitialization's update holds the state while
+//!               one is pending, its status set as RED4ext sets it);
+//!   quick_exit  (hash 388826167) hooked only once VR launch is accepted: Main(Unload) while D3D is still alive;
 //!   hooking     MinHook (the plugin's attach / detach);
 //!   scripts     none: the Rust build compiles no redscript.
 //!
@@ -34,7 +34,12 @@ const QUICK_EXIT_HASH: u32 = 388_826_167;
 /// This module's HMODULE (the plugin handle the plugin's Main is given).
 static MODULE: AtomicUsize = AtomicUsize::new(0);
 static ATTACHED: AtomicBool = AtomicBool::new(false);
+static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static UNLOADED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_attached() -> bool {
+    ATTACHED.load(Acquire)
+}
 
 // ---------------------------------------------------------------- the SDK the plugin is given
 static RUNTIME: SemVer = SemVer::new(1, 29, 1);
@@ -281,8 +286,10 @@ static mut ORIGINAL_ADD_STATE: *mut c_void = core::ptr::null_mut();
 static mut ORIGINAL_QUICK_EXIT: *mut c_void = core::ptr::null_mut();
 
 unsafe extern "C" fn add_state(app: *mut GameApplication, state: *mut c_void) -> bool {
-    // SAFETY: the game's state object, before it is added.
-    unsafe { wrap_state(state) };
+    if !crate::plugin::is_disabled() {
+        // SAFETY: the game's state object, before it is added.
+        unsafe { wrap_state(state) };
+    }
     type F = unsafe extern "C" fn(*mut GameApplication, *mut c_void) -> bool;
     // SAFETY: the trampoline.
     unsafe { core::mem::transmute::<*mut c_void, F>(ORIGINAL_ADD_STATE)(app, state) }
@@ -304,21 +311,14 @@ fn red4ext_present() -> bool {
     !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(name.as_ptr()) }.is_null()
 }
 
-/// The proxy's call at the game's WinMain: the hooks made, then the plugin's Main(Load). False when the port does not
-/// start (the log says why); the game then runs as it is.
+/// Resolves and installs the loader's CGameApplication::AddState and quick_exit hooks once VR launch is confirmed.
 ///
 /// # Safety
-/// Called by bin\x64\XINPUT9_1_0.dll (or an earlier release's bin\x64\powrprof.dll), on the game's main thread in
-/// WinMain, with this module's handle; a second call (both loaders there) does nothing.
-#[no_mangle]
-pub unsafe extern "C" fn CyberpunkVRPort_LoaderAttach(module: *mut c_void) -> bool {
-    if ATTACHED.swap(true, AcqRel) {
+/// Must be called on the game's main thread during WinMain startup after `CyberpunkVRPort_LoaderAttach` has run.
+pub(crate) unsafe fn install_hooks() -> bool {
+    if HOOKS_INSTALLED.swap(true, AcqRel) {
         return true;
     }
-    MODULE.store(module as usize, Release);
-    log!("=== CyberpunkVRPort: the port's own loader ({}) ===\n", cvr_host::paths::dir(cvr_host::paths::Folder::Root).display());
-    // An install of the port under red4ext\plugins: its settings come here, its DLL is retired before RED4ext looks.
-    cvr_host::paths::retire_red4ext_install();
     let resolve = |hash: u32, what: &str| {
         let a = red4ext_abi::reloc::resolve(hash);
         if a.is_none() {
@@ -327,6 +327,7 @@ pub unsafe extern "C" fn CyberpunkVRPort_LoaderAttach(module: *mut c_void) -> bo
         a
     };
     let (Some(add_state_at), Some(exit_at)) = (resolve(ADD_STATE_HASH, "CGameApplication::AddState"), resolve(QUICK_EXIT_HASH, "quick_exit")) else {
+        HOOKS_INSTALLED.store(false, Release);
         return false;
     };
     log!(
@@ -343,13 +344,52 @@ pub unsafe extern "C" fn CyberpunkVRPort_LoaderAttach(module: *mut c_void) -> bo
     // SAFETY: each detour has its target's signature (AddState(app, state) -> bool, quick_exit(int)).
     if let Err(e) = unsafe { install_chain_on_any_build("loader", &detours) } {
         log!("[loader] the loader's hooks: {e}\n");
+        HOOKS_INSTALLED.store(false, Release);
         return false;
     }
     log!("[loader] WinMain: the port starts (its own loader{})\n", if red4ext_present() { ", RED4ext runs beside it" } else { ", no RED4ext" });
+    true
+}
+
+/// The proxy's call at the game's WinMain: calls the plugin's Main(Load), which installs the loader's hooks only when
+/// VR launch is accepted. False when the port does not start (Desktop launch chosen, or the log says why); the game
+/// then runs as it is with zero hooks.
+///
+/// # Safety
+/// Called by bin\x64\XINPUT9_1_0.dll (or an earlier release's bin\x64\powrprof.dll), on the game's main thread in
+/// WinMain, with this module's handle; a second call (both loaders there) does nothing.
+#[no_mangle]
+pub unsafe extern "C" fn CyberpunkVRPort_LoaderAttach(module: *mut c_void) -> bool {
+    if ATTACHED.swap(true, AcqRel) {
+        return true;
+    }
+    MODULE.store(module as usize, Release);
+    log!("=== CyberpunkVRPort: the port's own loader ({}) ===\n", cvr_host::paths::dir(cvr_host::paths::Folder::Root).display());
+    // An install of the port under red4ext\plugins: its settings come here, its DLL is retired before RED4ext looks.
+    cvr_host::paths::retire_red4ext_install();
     // SAFETY: the plugin's entry, as RED4ext calls it: our module, Load, the SDK above.
     let loaded = unsafe { crate::plugin::Main(module, MainReason::Load as u8, &SDK.0) };
-    if !loaded {
-        log!("[loader] the plugin declined the load: the game runs without it\n");
+    if loaded && crate::plugin::is_disabled() {
+        let _ = std::fs::remove_file(cvr_host::paths::file(cvr_host::paths::Folder::Log, "loader.txt"));
+        cvr_host::log::flush();
+        return true;
     }
-    loaded
+    if loaded {
+        if !unsafe { install_hooks() } {
+            log!("[loader] the plugin declined the load: the game runs without it\n");
+            cvr_host::log::flush();
+            return false;
+        }
+        let _ = std::fs::remove_file(cvr_host::paths::file(cvr_host::paths::Folder::Log, "loader.txt"));
+        return true;
+    }
+    if crate::plugin::desktop_selected() {
+        let _ = std::fs::remove_file(cvr_host::paths::file(cvr_host::paths::Folder::Log, "loader.txt"));
+        log!("[loader] Desktop mode selected: the game runs flat without VR hooks\n");
+        cvr_host::log::flush();
+        return true;
+    }
+    log!("[loader] the plugin declined the load: the game runs without it\n");
+    cvr_host::log::flush();
+    false
 }

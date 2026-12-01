@@ -1,7 +1,9 @@
-//! The launcher window (formerly src/Overlay/LauncherDialog.cpp, main's since 2026-11): desktop or VR, the headset,
-//! the runtime, one eye's render size (the ladder, a slider, - / + and typed fields), the VR features (the lobby, the
-//! interface, hand physics, the weapon plane), the monitor's eye and the debug switch, picked before the game starts; Start writes them through the C++ half's setters, which persist
-//! them (src/Core/VrCore.cpp). The ladders are [`crate::launcher_presets`].
+//! The launcher window (formerly src/Overlay/LauncherDialog.cpp, main's since 2026-11): the headset, the runtime,
+//! one eye's render size (the ladder, a slider, - / + and typed fields), the VR features (the lobby, the interface,
+//! hand physics, the weapon plane), the monitor's eye (including windowed output), the VR menu call, the debug
+//! switch and the update check, picked before the game starts. Start in VR saves them through the C++ half's setters
+//! (src/Core/VrCore.cpp) and enables VR; Start Desktop launches flat play without overwriting VR settings. The ladders
+//! are [`crate::launcher_presets`].
 //!
 //! A dark window in the game's colours: near-black surfaces and the yellow of its UI as the one accent (the start
 //! button, a focused field, the entry under the pointer, the debug switch on). Every control is drawn here. The game's
@@ -35,7 +37,7 @@ use windows_sys::Win32::System::WindowsProgramming::MulDiv;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    GetFocus, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -71,6 +73,7 @@ pub struct Runtime {
     hand_physics: extern "C" fn() -> i32,
     set_hand_physics: extern "C" fn(i32),
     /// Desktop or VR, and the weapon plane; set together at Start.
+    #[allow(dead_code)]
     vr_enabled: extern "C" fn() -> i32,
     weapon_plane: extern "C" fn() -> i32,
     set_modes: extern "C" fn(i32, i32),
@@ -190,6 +193,7 @@ static H_HMD: Ui<HWND> = Ui::new(null_mut());
 static H_RES: Ui<HWND> = Ui::new(null_mut());
 static H_DEBUG: Ui<HWND> = Ui::new(null_mut());
 static H_START: Ui<HWND> = Ui::new(null_mut());
+static H_START_DESKTOP: Ui<HWND> = Ui::new(null_mut());
 /// The control under the pointer.
 static HOT: Ui<HWND> = Ui::new(null_mut());
 static DEBUG_ON: Ui<bool> = Ui::new(false);
@@ -235,7 +239,6 @@ static H_PHYSICS: Ui<HWND> = Ui::new(null_mut());
 static LOBBY_ON: Ui<bool> = Ui::new(true);
 static INTERFACE_ON: Ui<bool> = Ui::new(true);
 static PHYSICS_ON: Ui<bool> = Ui::new(true);
-static VR_ON: Ui<bool> = Ui::new(true);
 static PLANE_ON: Ui<bool> = Ui::new(false);
 static RC_FEATURES: Ui<RECT> = Ui::new(NO_RECT);
 /// The pick the controls show.
@@ -278,13 +281,13 @@ const ID_EDIT_ASPECT: i32 = 111;
 const ID_CHECK_LOBBY: i32 = 112;
 const ID_CHECK_INTERFACE: i32 = 113;
 const ID_CHECK_PHYSICS: i32 = 114;
-const ID_CHECK_VR: i32 = 115;
 const ID_CHECK_PLANE: i32 = 116;
 const ID_COMBO_MONITOR: i32 = 117;
 const ID_COMBO_MENU_CALL: i32 = 118;
 const ID_CHECK_UPDATES: i32 = 119;
 const ID_BUTTON_UPDATE: i32 = 120;
 const ID_BUTTON_LATER: i32 = 121;
+const ID_BUTTON_START_DESKTOP: i32 = 122;
 
 /// The on / off switches' own check state (an owner-drawn button keeps none).
 fn switch_state(id: i32) -> Option<&'static Ui<bool>> {
@@ -293,7 +296,6 @@ fn switch_state(id: i32) -> Option<&'static Ui<bool>> {
         ID_CHECK_LOBBY => Some(&LOBBY_ON),
         ID_CHECK_INTERFACE => Some(&INTERFACE_ON),
         ID_CHECK_PHYSICS => Some(&PHYSICS_ON),
-        ID_CHECK_VR => Some(&VR_ON),
         ID_CHECK_PLANE => Some(&PLANE_ON),
         ID_CHECK_UPDATES => Some(&UPDATES_ON),
         _ => None,
@@ -725,12 +727,6 @@ unsafe extern "system" fn button_proc(
             BM_SETCHECK => {
                 if let Some(state) = switch_state(GetDlgCtrlID(hwnd)) {
                     state.set(wparam == BST_CHECKED as WPARAM);
-                    if GetDlgCtrlID(hwnd) == ID_CHECK_VR && !H_MONITOR.get().is_null() {
-                        EnableWindow(H_MONITOR.get(), VR_ON.get() as BOOL);
-                    }
-                    if GetDlgCtrlID(hwnd) == ID_CHECK_VR && !H_MENU_CALL.get().is_null() {
-                        EnableWindow(H_MENU_CALL.get(), VR_ON.get() as BOOL);
-                    }
                     InvalidateRect(hwnd, core::ptr::null(), 0);
                     return 0;
                 }
@@ -1508,7 +1504,7 @@ unsafe fn paint_window(dc: HDC, rc: &RECT) {
         );
         text(
             dc,
-            &wide("Choose desktop or VR and start the game."),
+            &wide("Configure VR below and click Start in VR, or Start Desktop for flat play."),
             RC_SUB.get(),
             FONT_SUB.get(),
             COL_MUTED,
@@ -1672,6 +1668,12 @@ unsafe fn update_changed(hwnd: HWND) {
     // SAFETY: the launcher's own window and controls.
     unsafe {
         let offer = matches!(crate::updater::state(), crate::updater::State::Available { .. });
+        if !offer {
+            let focus = GetFocus();
+            if !focus.is_null() && (focus == H_UPDATE_INSTALL.get() || focus == H_UPDATE_LATER.get()) {
+                SetFocus(H_HMD.get());
+            }
+        }
         for b in [H_UPDATE_INSTALL.get(), H_UPDATE_LATER.get()] {
             if !b.is_null() {
                 ShowWindow(b, if offer { SW_SHOW } else { SW_HIDE });
@@ -1702,13 +1704,30 @@ unsafe fn draw_start(d: &DRAWITEMSTRUCT) {
         }
         text(
             d.hDC,
-            &wide("START GAME"),
+            &wide("START IN VR"),
             d.rcItem,
             FONT_BUTTON.get(),
             COL_ON_ACCENT,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             px(1),
         );
+    }
+}
+
+unsafe fn draw_start_desktop(d: &DRAWITEMSTRUCT) {
+    // SAFETY: the button's DC for this paint.
+    unsafe {
+        FillRect(d.hDC, &d.rcItem, BRUSH_BG.get());
+        let (down, hot, focus) = (d.itemState & ODS_SELECTED != 0, HOT.get() == d.hwndItem, d.itemState & ODS_FOCUS != 0);
+        let fill = if down { rgb(18, 20, 26) } else if hot { COL_SURFACE_HOT } else { COL_SURFACE };
+        rounded(d.hDC, &d.rcItem, px(6), fill, if focus || hot { COL_ACCENT } else { COL_BORDER_HOT });
+        if focus {
+            let mut ring = d.rcItem;
+            InflateRect(&mut ring, -px(3), -px(3));
+            rounded(d.hDC, &ring, px(4), fill, COL_ACCENT);
+        }
+        let ink = if hot || down || focus { COL_ACCENT } else { COL_TEXT };
+        text(d.hDC, &wide("START DESKTOP"), d.rcItem, FONT_BUTTON.get(), ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE, px(1));
     }
 }
 
@@ -1873,26 +1892,19 @@ unsafe fn draw_list_item(d: &DRAWITEMSTRUCT) {
     }
 }
 
-unsafe fn start_game(hwnd: HWND) {
+unsafe fn start_vr(hwnd: HWND) {
     let Some(rt) = rt() else { return };
     // SAFETY: the launcher's own window and controls.
     unsafe {
-        if VR_ON.get() {
-            let selection = send(H_MONITOR.get(), CB_GETCURSEL, 0, 0) as i32;
-            if selection != CB_ERR {
-                crate::launcher::MONITOR_OUTPUT.store(crate::launcher::parse_monitor_output(selection), Ordering::Relaxed);
-            }
-            let call = send(H_MENU_CALL.get(), CB_GETCURSEL, 0, 0) as i32;
-            if call != CB_ERR {
-                crate::launcher::MENU_CALL.store(crate::launcher::parse_menu_call(call), Ordering::Relaxed);
-            }
+        let selection = send(H_MONITOR.get(), CB_GETCURSEL, 0, 0) as i32;
+        if selection != CB_ERR {
+            crate::launcher::MONITOR_OUTPUT.store(crate::launcher::parse_monitor_output(selection), Ordering::Relaxed);
         }
-        (rt.set_modes)(VR_ON.get() as i32, PLANE_ON.get() as i32);
-        if !VR_ON.get() {
-            RESTORE_GAME_FOCUS.set(GetForegroundWindow() == hwnd);
-            DestroyWindow(hwnd);
-            return;
+        let call = send(H_MENU_CALL.get(), CB_GETCURSEL, 0, 0) as i32;
+        if call != CB_ERR {
+            crate::launcher::MENU_CALL.store(crate::launcher::parse_menu_call(call), Ordering::Relaxed);
         }
+        (rt.set_modes)(1, PLANE_ON.get() as i32);
         // a field still being typed in counts as taken
         let focus = GetFocus();
         if !focus.is_null() && (focus == H_EDIT_W.get() || focus == H_EDIT_H.get() || focus == H_EDIT_ASPECT.get()) {
@@ -1918,6 +1930,16 @@ unsafe fn start_game(hwnd: HWND) {
             (rt.set_custom_resolution)(1);
             (rt.set_window_resolution)(RES_W.get(), RES_H.get());
         }
+        RESTORE_GAME_FOCUS.set(GetForegroundWindow() == hwnd);
+        DestroyWindow(hwnd);
+    }
+}
+
+unsafe fn start_desktop(hwnd: HWND) {
+    let Some(rt) = rt() else { return };
+    // SAFETY: the launcher's own window and controls.
+    unsafe {
+        (rt.set_modes)(0, (rt.weapon_plane)());
         RESTORE_GAME_FOCUS.set(GetForegroundWindow() == hwnd);
         DestroyWindow(hwnd);
     }
@@ -2071,13 +2093,10 @@ unsafe fn create(hwnd: HWND) {
         LOBBY_ON.set((rt.lobby)() != 0);
         INTERFACE_ON.set((rt.interface)() != 0);
         PHYSICS_ON.set((rt.hand_physics)() != 0);
-        VR_ON.set((rt.vr_enabled)() != 0);
         PLANE_ON.set((rt.weapon_plane)() != 0);
         let feature = |id: i32, label: &str, fy: i32| {
             make_button(hwnd, id, label, RECT { left: feature_left, top: fy, right: feature_right, bottom: fy + px(48) })
         };
-        feature(ID_CHECK_VR, "Launch in VR", fy);
-        fy += px(58);
         H_LOBBY.set(feature(ID_CHECK_LOBBY, "VR Lobby", fy));
         fy += px(58);
         H_INTERFACE.set(feature(ID_CHECK_INTERFACE, "VR Interface", fy));
@@ -2095,7 +2114,6 @@ unsafe fn create(hwnd: HWND) {
         }
         send(H_MONITOR.get(), CB_SETCURSEL, crate::launcher::MONITOR_OUTPUT.load(Ordering::Relaxed) as WPARAM, 0);
         size_list(H_MONITOR.get());
-        EnableWindow(H_MONITOR.get(), VR_ON.get() as BOOL);
         // the VR menu's call, under the monitor's output
         let mut r = NO_RECT;
         GetWindowRect(H_MONITOR.get(), &mut r);
@@ -2108,7 +2126,9 @@ unsafe fn create(hwnd: HWND) {
         }
         send(H_MENU_CALL.get(), CB_SETCURSEL, crate::launcher::MENU_CALL.load(Ordering::Relaxed) as WPARAM, 0);
         size_list(H_MENU_CALL.get());
-        EnableWindow(H_MENU_CALL.get(), VR_ON.get() as BOOL);
+        let mut mr = NO_RECT;
+        GetWindowRect(H_MENU_CALL.get(), &mut mr);
+        let right_y = fy + px(26) + (mr.bottom - mr.top) + px(24);
 
         // Master switch for every probe, census and dump in the mod (cvr_host::debug_gate). Off is the normal way to
         // play: on, the log grows by tens of MB and the frame time with it, because probes like SightAxisProbe take a
@@ -2130,20 +2150,10 @@ unsafe fn create(hwnd: HWND) {
         H_UPDATES.set(make_button(hwnd, ID_CHECK_UPDATES, "Check for updates", RECT { left: margin, top: y, right, bottom: y + px(42) }));
         y += px(42) + px(24);
 
-        H_START.set(make_button(
-            hwnd,
-            ID_BUTTON_START,
-            "Start Game",
-            RECT {
-                left: margin,
-                top: y,
-                right,
-                bottom: y + px(48),
-            },
-        ));
-        y += px(48) + px(28);
-        // the right column's last field (the VR menu's call: its label's line, the closed box) when it runs longer
-        CLIENT_H.set(y.max(fy + px(26) + px(40) + px(28)));
+        let (button_top, button_bottom) = (y.max(right_y), y.max(right_y) + px(48));
+        H_START.set(make_button(hwnd, ID_BUTTON_START, "Start Game", RECT { left: margin, top: button_top, right, bottom: button_bottom }));
+        H_START_DESKTOP.set(make_button(hwnd, ID_BUTTON_START_DESKTOP, "Start Desktop", RECT { left: feature_left, top: button_top, right: feature_right, bottom: button_bottom }));
+        CLIENT_H.set(button_bottom + px(28));
         crate::updater::attach(hwnd);
         if UPDATES_ON.get() {
             crate::updater::start_check(hwnd);
@@ -2180,11 +2190,12 @@ unsafe extern "system" fn launcher_wnd_proc(
                     draw_list_item(d);
                 } else if d.CtlID == ID_BUTTON_START as u32 {
                     draw_start(d);
+                } else if d.CtlID == ID_BUTTON_START_DESKTOP as u32 {
+                    draw_start_desktop(d);
                 } else {
                     let on = |state: &Ui<bool>| state.get();
                     match d.CtlID as i32 {
                         ID_CHECK_DEBUG => draw_switch(d, on(&DEBUG_ON), "Debug mode", "Probes and a verbose log. Slower; for bug reports."),
-                        ID_CHECK_VR => draw_switch(d, on(&VR_ON), "Launch in VR", "Turn off for the desktop game."),
                         ID_CHECK_PLANE => draw_switch(d, on(&PLANE_ON), "Weapon plane", "Draw equipped weapons in a separate plane."),
                         ID_CHECK_LOBBY => draw_switch(d, on(&LOBBY_ON), "VR Lobby", "The main menu in its own VR world."),
                         ID_CHECK_INTERFACE => draw_switch(d, on(&INTERFACE_ON), "VR Interface", "SAO menu, shops and storage in VR."),
@@ -2255,9 +2266,9 @@ unsafe extern "system" fn launcher_wnd_proc(
                     BRUSH_SURFACE.set(null_mut());
                 }
                 for h in [
-                    &H_HMD, &H_RUNTIME, &H_MONITOR, &H_MENU_CALL, &H_RES, &H_DEBUG, &H_START, &HOT, &H_RES_DOWN, &H_RES_UP, &H_SLIDER,
-                    &H_EDIT_W, &H_EDIT_H, &H_EDIT_ASPECT, &H_LOBBY, &H_INTERFACE, &H_PHYSICS, &H_UPDATES, &H_UPDATE_INSTALL,
-                    &H_UPDATE_LATER,
+                    &H_HMD, &H_RUNTIME, &H_MONITOR, &H_MENU_CALL, &H_RES, &H_DEBUG, &H_START, &H_START_DESKTOP, &HOT,
+                    &H_RES_DOWN, &H_RES_UP, &H_SLIDER, &H_EDIT_W, &H_EDIT_H, &H_EDIT_ASPECT, &H_LOBBY, &H_INTERFACE,
+                    &H_PHYSICS, &H_UPDATES, &H_UPDATE_INSTALL, &H_UPDATE_LATER,
                 ] {
                     h.set(null_mut());
                 }
@@ -2292,14 +2303,8 @@ unsafe fn command(hwnd: HWND, notif: u32, id: i32, lparam: LPARAM) {
         }
         if (id == ID_BUTTON_RES_DOWN || id == ID_BUTTON_RES_UP) && notif == BN_CLICKED {
             step_pick(if id == ID_BUTTON_RES_UP { 1 } else { -1 });
-        } else if (id == ID_CHECK_VR || id == ID_CHECK_PLANE) && notif == BN_CLICKED {
-            if let Some(state) = switch_state(id) {
-                state.set(!state.get());
-            }
-            if id == ID_CHECK_VR {
-                EnableWindow(H_MONITOR.get(), VR_ON.get() as BOOL);
-                EnableWindow(H_MENU_CALL.get(), VR_ON.get() as BOOL);
-            }
+        } else if id == ID_CHECK_PLANE && notif == BN_CLICKED {
+            PLANE_ON.set(!PLANE_ON.get());
             InvalidateRect(GetDlgItem(hwnd, id), core::ptr::null(), 0);
         } else if id == ID_CHECK_LOBBY && notif == BN_CLICKED {
             LOBBY_ON.set(!LOBBY_ON.get());
@@ -2331,8 +2336,23 @@ unsafe fn command(hwnd: HWND, notif: u32, id: i32, lparam: LPARAM) {
         } else if id == ID_BUTTON_LATER && notif == BN_CLICKED {
             crate::updater::dismiss();
             update_changed(hwnd);
-        } else if id == ID_BUTTON_START || id == IDOK {
-            start_game(hwnd);
+        } else if id == ID_BUTTON_START && notif == BN_CLICKED {
+            start_vr(hwnd);
+        } else if id == ID_BUTTON_START_DESKTOP && notif == BN_CLICKED {
+            start_desktop(hwnd);
+        } else if id == IDOK {
+            let focus = GetFocus();
+            if !H_START_DESKTOP.get().is_null() && focus == H_START_DESKTOP.get() {
+                start_desktop(hwnd);
+            } else if !H_UPDATE_INSTALL.get().is_null() && focus == H_UPDATE_INSTALL.get() && IsWindowVisible(focus) != 0 {
+                crate::updater::start_install();
+                update_changed(hwnd);
+            } else if !H_UPDATE_LATER.get().is_null() && focus == H_UPDATE_LATER.get() && IsWindowVisible(focus) != 0 {
+                crate::updater::dismiss();
+                update_changed(hwnd);
+            } else {
+                start_vr(hwnd);
+            }
         } else if id == IDCANCEL {
             RESTORE_GAME_FOCUS.set(GetForegroundWindow() == hwnd);
             DestroyWindow(hwnd);
@@ -2829,7 +2849,23 @@ mod window_tests {
             check(IsWindow(window) != 0, "reentrant request destroyed the active launcher")?;
             match mode {
                 0 => {
-                    check(!item(window, ID_BUTTON_START).is_null() && !item(window, ID_COMBO_HMD).is_null(), "launcher controls missing")?;
+                    check(
+                        !item(window, ID_BUTTON_START).is_null()
+                            && !item(window, ID_BUTTON_START_DESKTOP).is_null()
+                            && !item(window, ID_CHECK_UPDATES).is_null()
+                            && item(window, 115).is_null()
+                            && !item(window, ID_COMBO_HMD).is_null(),
+                        "launcher controls missing or old VR switch present",
+                    )?;
+                    check(field_text(window, ID_BUTTON_START) == "Start Game", "start button window title changed")?;
+                    check(field_text(window, ID_BUTTON_START_DESKTOP) == "Start Desktop", "start desktop button window title changed")?;
+                    let (mut vr_btn, mut desk_btn) = (NO_RECT, NO_RECT);
+                    GetWindowRect(item(window, ID_BUTTON_START), &mut vr_btn);
+                    GetWindowRect(item(window, ID_BUTTON_START_DESKTOP), &mut desk_btn);
+                    check(
+                        vr_btn.top == desk_btn.top && vr_btn.bottom == desk_btn.bottom && desk_btn.left > vr_btn.right,
+                        "start buttons are not aligned side-by-side",
+                    )?;
                     let headset = item(window, ID_COMBO_HMD);
                     check(send(headset, CB_GETCOUNT, 0, 0) == 19, "headset count changed unexpectedly")?;
                     check(combo_text(headset, 3) == "Pico4" && combo_text(headset, 12) == "Bigscreen Beyond 2/2e", "existing headset IDs moved")?;
@@ -2909,7 +2945,7 @@ mod window_tests {
                     send(item(window, ID_CHECK_LOBBY), BM_SETCHECK, BST_UNCHECKED as WPARAM, 0);
                     let mut left = NO_RECT;
                     GetWindowRect(item(window, ID_COMBO_HMD), &mut left);
-                    for id in [ID_CHECK_LOBBY, ID_CHECK_INTERFACE, ID_CHECK_PHYSICS, ID_CHECK_VR, ID_CHECK_PLANE] {
+                    for id in [ID_CHECK_LOBBY, ID_CHECK_INTERFACE, ID_CHECK_PHYSICS, ID_CHECK_PLANE] {
                         let toggle = item(window, id);
                         check(!toggle.is_null(), "feature toggle missing")?;
                         let mut right_column = NO_RECT;
@@ -2951,15 +2987,19 @@ mod window_tests {
                     check(send(item(window, ID_COMBO_MONITOR), CB_GETCURSEL, 0, 0) == 2, "right eye did not reload")?;
                     send(item(window, ID_COMBO_MONITOR), CB_SETCURSEL, 0, 0);
                     check(checked(window, ID_CHECK_PLANE), "weapon plane choice did not reload")?;
-                    click(window, ID_CHECK_VR);
-                    click(window, ID_BUTTON_START);
+                    click(window, ID_BUTTON_START_DESKTOP);
                     check(g(&VR) == 0, "desktop selection was not saved")?;
+                    check(g(&PLANE) == 1, "desktop launch altered saved weapon plane")?;
                     check(crate::launcher::MONITOR_OUTPUT.load(Ordering::Relaxed) == 2, "desktop launch replaced VR mirror choice")?;
                 }
                 _ => {
-                    check(IsWindowEnabled(item(window, ID_COMBO_MONITOR)) == 0, "desktop launch enabled eye selection")?;
-                    check(!checked(window, ID_CHECK_VR), "desktop choice did not reload")?;
-                    PostMessageW(window, WM_CLOSE, 0, 0);
+                    check(IsWindowEnabled(item(window, ID_COMBO_MONITOR)) != 0, "VR monitor combo should stay enabled")?;
+                    check(IsWindowEnabled(item(window, ID_COMBO_MENU_CALL)) != 0, "VR menu call combo should stay enabled")?;
+                    check(GetFocus() == item(window, ID_COMBO_HMD), "launcher did not focus headset combo on open")?;
+                    SetFocus(item(window, ID_BUTTON_START_DESKTOP));
+                    s(&VR, 1);
+                    send(window, WM_COMMAND, IDOK as usize, 0);
+                    check(g(&VR) == 0, "keyboard IDOK on Start Desktop did not launch desktop")?;
                 }
             }
             Ok(())
