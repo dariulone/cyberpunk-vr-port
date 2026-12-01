@@ -83,6 +83,30 @@ pub extern "C" fn cvr_launch_window_mode_apply() {
 /// 12 GiB (12288 MB) or a little under it (reserved memory), an "11 GB" one 11264 MB: the line sits between them.
 const LOW_VRAM_BELOW_MB: u64 = 11776;
 
+/// Picks `UserSettings_LowVram.json` over `UserSettings.json` when dedicated VRAM is below 12 GB.
+fn select_shipped_vr_preset(log_prefix: &str) -> PathBuf {
+    let default = cvr_host::paths::file(cvr_host::paths::Folder::Config, "UserSettings.json");
+    let vram = cvr_xr::session::largest_dedicated_vram_mb();
+    let low = cvr_host::paths::file(cvr_host::paths::Folder::Config, "UserSettings_LowVram.json");
+    match &vram {
+        Some((mb, name)) if *mb < LOW_VRAM_BELOW_MB && exists(&low) => {
+            log!(
+                "{log_prefix}: {name} has {mb} MB of video memory (under 12 GB) -- the lighter preset {}\n",
+                low.display()
+            );
+            low
+        }
+        Some((mb, name)) => {
+            log!("{log_prefix}: {name} has {mb} MB of video memory -- the standard preset\n");
+            default
+        }
+        None => {
+            log!("{log_prefix}: video memory unknown (DXGI) -- the standard preset\n");
+            default
+        }
+    }
+}
+
 /// ApplyFirstLaunchGameSettings: the shipped preset merged into the player's settings, once.
 ///
 /// # Safety
@@ -104,17 +128,7 @@ pub unsafe extern "C" fn cvr_first_launch_apply(runtime: *const Runtime) {
     }
     // The shipped copy sits in the plugin's config folder: under 12 GB of video memory its lighter twin (medium
     // textures, screen-space reflections and ambient occlusion off), when the release has it.
-    let mut src = cvr_host::paths::file(cvr_host::paths::Folder::Config, "UserSettings.json");
-    let vram = cvr_xr::session::largest_dedicated_vram_mb();
-    let low = cvr_host::paths::file(cvr_host::paths::Folder::Config, "UserSettings_LowVram.json");
-    match &vram {
-        Some((mb, name)) if *mb < LOW_VRAM_BELOW_MB && exists(&low) => {
-            log!("FirstLaunch: {name} has {mb} MB of video memory (under 12 GB) -- the lighter preset {}\n", low.display());
-            src = low;
-        }
-        Some((mb, name)) => log!("FirstLaunch: {name} has {mb} MB of video memory -- the standard preset\n"),
-        None => log!("FirstLaunch: video memory unknown (DXGI) -- the standard preset\n"),
-    }
+    let src = select_shipped_vr_preset("FirstLaunch");
     if !exists(&src) {
         log!(
             "FirstLaunch: no shipped UserSettings.json in the plugin's config folder ({}) -- nothing to do, leaving first_launch=1\n",
@@ -171,5 +185,35 @@ pub unsafe extern "C" fn cvr_first_launch_apply(runtime: *const Runtime) {
             "FirstLaunch: preset's {} not applied (not in this game build, or a value it would not read)\n",
             String::from_utf8_lossy(skipped)
         );
+    }
+}
+
+/// Switches or initializes `UserSettings.json` between VR and Desktop profiles before game boot.
+#[cfg_attr(not(all(feature = "plugin", feature = "vrik")), allow(dead_code))]
+pub(crate) fn apply_launch_settings_profile(vr: bool, previous_vr_enabled: bool) {
+    let Some(player) = player_settings() else {
+        log!("[settings-profile] LOCALAPPDATA unavailable or too long -- profile switching skipped.\n");
+        return;
+    };
+    let raw = std::fs::read(cvr_host::paths::file(cvr_host::paths::Folder::Config, "vrport.ini")).ok();
+    let pending = cvr_settings::first_launch::is_pending(raw.as_deref());
+    let mode = if vr { cvr_settings::settings_profile::Mode::Vr } else { cvr_settings::settings_profile::Mode::Desktop };
+    let resolve = || {
+        if !vr { return None; }
+        let preset = select_shipped_vr_preset("[settings-profile]");
+        exists(&preset).then_some(preset)
+    };
+    for line in cvr_settings::settings_profile::apply_for_launch(&player, resolve, mode, pending, previous_vr_enabled) {
+        cvr_host::log::write(&line);
+    }
+}
+
+/// Updates `UserSettings.vr.json` after first-launch preset merge and launch window-mode edits.
+#[cfg_attr(not(all(feature = "plugin", feature = "vrik")), allow(dead_code))]
+pub(crate) fn sync_vr_settings_profile_after_boot() {
+    if let Some(player) = player_settings() {
+        for line in cvr_settings::settings_profile::sync_active_vr_profile(&player) {
+            cvr_host::log::write(&line);
+        }
     }
 }
