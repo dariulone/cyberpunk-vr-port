@@ -381,16 +381,12 @@ pub static mut CyberpunkVR_SinglePassError: [u8; 256] = [0; 256];
 #[no_mangle]
 pub static CyberpunkVR_SinglePassPipelines: AtomicU32 = AtomicU32::new(1);
 
-// ---- src/Runtimes/HudQuad.cpp
+// ---- the HUD (hud_frame.rs)
 
 #[no_mangle]
 pub static CyberpunkVR_HudPoseDebugSeq: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 pub static CyberpunkVR_HudSubmittedFrames: AtomicU64 = AtomicU64::new(0);
-/// Internal A/B: 0 preserves the prior per-panel fence wait; 1 rotates fenced
-/// command allocators and reuses the last published HUD when all slots are busy.
-#[no_mangle]
-pub static CyberpunkVR_HudSubmitRing: AtomicU32 = AtomicU32::new(1);
 
 // ---- src/Runtimes/OpenXRCapture.cpp
 
@@ -2540,9 +2536,9 @@ pub static CyberpunkVR_DebugCursorMap: [AtomicI32; 4] = [const { AtomicI32::new(
 pub static mut CyberpunkVR_HiddenAreaClearLog: [crate::hidden_area_runtime::ClearRecord; 32] = unsafe { core::mem::zeroed() };
 #[no_mangle]
 pub static mut CyberpunkVR_HiddenAreaBarrierLog: [crate::hidden_area_runtime::BarrierRecord; 32] = unsafe { core::mem::zeroed() };
-// src/Runtimes/HudQuad.cpp: the HUD quad's pose (cvr-xr's hud_quad.rs writes it).
+// The HUD panel's pose (hud_frame.rs writes it).
 #[no_mangle]
-pub static mut CyberpunkVR_HudPoseDebug: cvr_xr::hud_quad::PoseDebug = unsafe { core::mem::zeroed() };
+pub static mut CyberpunkVR_HudPoseDebug: crate::hud_frame::PoseDebug = unsafe { core::mem::zeroed() };
 // src/Stereo/Grading.cpp: the camera blocks uploaded, with the node and the side, in a ring (grading_uploads.rs).
 #[no_mangle]
 pub static mut CyberpunkVR_DebugCamBlocks: [crate::grading_uploads::CamBlockNote; 64] = unsafe { core::mem::zeroed() };

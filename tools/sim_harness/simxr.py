@@ -1,5 +1,5 @@
 """simxr.py -- the OpenXR Simulator, driven from a test: full hand poses (position, rotation, roll), the head, the
-buttons and axes, and captures of the COMPOSITED frame (HUD quads included) as stills or video.
+buttons and axes, and captures of the COMPOSITED frame (every layer included) as stills or video.
 
 USE THIS for pictures and clips of the game, not the simulator window's screenshot.bmp: that one is the mirror at
 the window's size and zoom (a 1920x310 strip when the window is a strip), while a capture here is each eye at its own

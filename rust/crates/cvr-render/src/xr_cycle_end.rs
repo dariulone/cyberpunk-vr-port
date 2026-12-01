@@ -4,9 +4,9 @@
 //! same captured frame repeats, each eye copied into its swapchain image and its projection view composed, the depth
 //! layer (depth_layer.rs), the copies submitted and the images released. The end (cycle_end): the
 //! depth infos dropped when the depth images were not released, the frame's
-//! layers -- the menu quad (a pause menu on its quad) or the projection, the HUD channels, the frame generation's
-//! statistics panel, the VR menu's panel and its ray -- one layer only while the menu blinks or the lobby's curtain is
-//! shut, xrEndFrame, and for an accepted frame: the last copy kept for reuse, the submission recorded for resubmits,
+//! layers -- the menu quad (a pause menu on its quad) or the projection, the frame generation's statistics panel, the VR
+//! menu's panel and its ray -- one layer only while the menu blinks or the lobby's curtain is shut (the HUD is in the
+//! pictures: hud_frame.rs), xrEndFrame, and for an accepted frame: the last copy kept for reuse, the submission recorded for resubmits,
 //! the cycle's counters, the frame generation told, the captured reads released, the frame-sync event set.
 //!
 //! The submit's resources and the cycle's records are xr_submit.rs's, which builds the cycle's input; the frame
@@ -71,7 +71,11 @@ pub struct CycleEndIn {
     pub eye_sources: [*mut c_void; 2],
     pub present_serial: u64,
     pub mono_pose_ids: [u64; 2],
-    pub quads: [*mut cvr_xr::hud_quad::Quad; 5],
+    /// The HUD in the captured picture (hud_frame.rs HANDLED | MAIN_SHOWN), the eye swapchains' format, the submit
+    /// allocator: a picture without it gets the panels in its eye images.
+    pub hud: u32,
+    pub swap_format: i32,
+    pub allocator_index: u32,
     pub framegen_overlay: *mut cvr_xr::framegen_overlay::Overlay,
     pub settings_panel: *mut cvr_xr::vr_panel::Panel,
     pub tracking_origin: u64,
@@ -146,7 +150,7 @@ pub(crate) unsafe fn release_captured_read(submit: *mut c_void, resource: *mut c
 ///
 /// # Safety
 /// `c` is the cycle's record as documented: `projection_views` holds `view_count` views, the pointers are
-/// OpenXRManager's members, the quads, overlay and panel the manager's Rust objects.
+/// OpenXRManager's members, the overlay and panel the manager's Rust objects.
 unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_layer::Cycle) -> bool {
     // SAFETY (whole body): as the caller promises.
     unsafe {
@@ -163,14 +167,14 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
             return false;
         }
 
-        // The HUD quads' Prepare below may recreate their swapchains: from here on the record of the last accepted
-        // frame may name a destroyed one, until this cycle's own end succeeds and writes a new record.
+        // The optional panels' Prepare below may recreate their swapchains: from here on the record of the last
+        // accepted frame may name a destroyed one, until this cycle's own end succeeds and writes a new record.
         (*c.last_submission).valid = false;
         let mut layer_proj: xr::CompositionLayerProjection = core::mem::zeroed();
         layer_proj.ty = xr::StructureType::COMPOSITION_LAYER_PROJECTION;
         let mut layer_quad: xr::CompositionLayerQuad = core::mem::zeroed();
         layer_quad.ty = xr::StructureType::COMPOSITION_LAYER_QUAD;
-        const LAYERS: usize = 1 + 2 * 6 + 3;
+        const LAYERS: usize = 1 + 3;
         let mut layers: [*const xr::CompositionLayerBaseHeader; LAYERS] =
             [core::ptr::null(); LAYERS];
 
@@ -214,37 +218,8 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
         end_info.layer_count = 1;
         let mut settings: cvr_gpu::framegen_core::Settings = core::mem::zeroed();
         cvr_gpu::framegen_core::cvr_framegen_get_settings(&mut settings);
-        let hud_in = cvr_xr::hud_quad::HudLayersIn {
-            head_located: c.head_located,
-            menu_rect: c.menu_rect_active,
-            framegen_overlay: settings.overlay,
-            display_time: c.display_time,
-            device: c.device,
-            queue: c.queue,
-            quads: c.quads,
-            render_pose: views[0].pose,
-            // HUD canvases are drawn on the game's queue; copied on the runtime's own queue they must be finished
-            // first (the newest finished canvas whenever the runtime has a queue of its own, or under SteamVR).
-            completed_source: cvr_xr::runtime_info::RUNTIME.steamvr.load(core::sync::atomic::Ordering::Relaxed)
-                || cvr_xr::runtime_queue::has_own(),
-        };
-        let mut hud: cvr_xr::hud_quad::HudLayersOut = core::mem::zeroed();
-        let capacity = (LAYERS - 3) as u32;
-        end_info.layer_count += cvr_xr::hud_quad::cvr_xr_hud_layers(
-            &hud_in,
-            layers.as_mut_ptr().add(1),
-            capacity - 1,
-            &mut hud,
-        );
-        let hud_layer = hud.main;
-        let hud_head = hud.head;
-        // One picture without a menu (MaskNative): the panels are off but the game shows its HUD, so their slots must
-        // not stay masked as for a menu.
-        if c.menu_rect_active && GetMenuRectMode() == 0 && GetMenuMode() == 0 {
-            for channel in 0..cvr_gpu::hud_panel::CHANNELS as u32 {
-                cvr_gpu::hud_panel::cvr_hud_panel_drop_consumer(channel);
-            }
-        }
+        // The head at the display time, for the statistics panel.
+        let panel_head = if c.head_located && settings.overlay { cvr_xr::head::head_at(c.display_time) } else { None };
         let metrics = cvr_xr::framegen_overlay::cvr_xr_framegen_overlay_prepare(
             c.framegen_overlay,
             c.session,
@@ -252,11 +227,7 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
             c.device,
             c.queue,
             c.local_space,
-            if hud.tracked {
-                &hud_head
-            } else {
-                core::ptr::null()
-            },
+            panel_head.as_ref().map_or(core::ptr::null(), |h| h as *const xr::Posef),
             c.tracking_origin,
             c.display_time,
         );
@@ -285,7 +256,7 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
             end_info.layer_count = 1;
         }
         // Only the appended optional layers are filtered: the primary image at layers[0] can itself be a menu quad.
-        end_info.layer_count = 1 + cvr_xr::hud_quad::filter_submittable_quads(layers.as_mut_ptr().add(1), end_info.layer_count - 1);
+        end_info.layer_count = 1 + cvr_xr::swapchains::filter_submittable_quads(layers.as_mut_ptr().add(1), end_info.layer_count - 1);
         crate::menu_lobby::trace_boot_text(|| format!(
             "end layers {} first {} curtain_shut {} blink {:.2}",
             end_info.layer_count,
@@ -383,7 +354,7 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
             let real_submission = !c.fg_selected || !c.fg_synthetic;
             let last_submitted = *c.last_submitted_serial;
             let submitted = cvr_xr::cycle::Submitted {
-                hud: !hud_layer.is_null() && !c.menu_rect_active,
+                hud: c.hud & crate::hud_frame::MAIN_SHOWN != 0 && !c.menu_rect_active,
                 real: real_submission,
                 should_render: c.should_render,
                 depth: use_depth_layer,
@@ -495,8 +466,22 @@ extern "C" {
     static CyberpunkVR_XrProjectionCycles: core::sync::atomic::AtomicU64;
     static CyberpunkVR_XrRepeatCycles: core::sync::atomic::AtomicU64;
 }
-/// cvr::gpu::profile::Stage::SubmitColor.
+/// cvr::gpu::profile::Stage::SubmitColor, HudSubmit.
 const STAGE_SUBMIT_COLOR: u32 = 3;
+const STAGE_HUD: u32 = 10;
+
+/// The HUD's panels over an eye's copied picture, timed as HudSubmit.
+unsafe extern "C" fn hud_overlay(ctx: *const c_void, list: *mut c_void, target: *mut c_void, eye: u32, profile: *mut c_void) {
+    let batch = profile as *const cvr_gpu::stage_profile::Batch;
+    // SAFETY: the cycle's plan, list, image and profile batch (or null).
+    unsafe {
+        let scope = if batch.is_null() { u32::MAX } else { cvr_gpu::stage_profile::cvr_gpu_stage_scope_begin(batch, STAGE_HUD) };
+        (*(ctx as *const crate::hud_frame::XrPlan)).record(list, target, eye);
+        if scope != u32::MAX {
+            cvr_gpu::stage_profile::cvr_gpu_stage_scope_end(batch, scope);
+        }
+    }
+}
 
 unsafe extern "C" fn decode(
     pass: *mut c_void,
@@ -632,8 +617,38 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
         if repeat {
             CyberpunkVR_XrRepeatCycles.fetch_add(1, Relaxed);
         }
+        // THE HUD (hud_frame.rs): in the captured picture already when the engine's list drew it; else drawn into the
+        // eyes' images below -- a generated frame, the other stereo modes --; a menu pauses it. The images copied on
+        // another queue than the game's read only canvases that queue is done with.
+        let mut hud = None;
+        crate::hud_frame::xr_cycle(c.end.allocator_index);
+        if c.end.menu_rect_active {
+            // One picture without a menu (MaskNative): the game shows its HUD in it, so its slots must not stay masked.
+            crate::hud_frame::pause(GetMenuRectMode() == 0 && GetMenuMode() == 0);
+        } else if c.end.hud & crate::hud_frame::HANDLED != 0 {
+            crate::hud_frame::alive();
+        } else if c.end.head_located && !curtain_shut {
+            let size = [0, 1].map(|eye| swaps.get(eye).map_or((0, 0), |s| (s.width, s.height)));
+            let head = cvr_xr::head::head_at(c.end.display_time).unwrap_or(c.end.head_pose);
+            let finished = c.end.copy_queue != *cvr_xr::submit_state::SUBMIT.queue.get();
+            let plan = crate::hud_frame::XrPlan::new(&head, finished, c.end.device, c.end.swap_format, size, c.end.allocator_index);
+            c.end.hud = if plan.main_shown() { crate::hud_frame::MAIN_SHOWN } else { 0 };
+            hud = Some(plan);
+        }
         for eye in 0..view_count {
             let swap = &swaps[eye];
+            cvr_xr::views::cvr_xr_compose_projection_view(
+                &c.projection,
+                eye as u32,
+                swap.handle,
+                swap.width as u32,
+                swap.height as u32,
+                &mut views[eye],
+            );
+            if let (Some(plan), true) = (hud.as_mut(), eye < 2) {
+                plan.poses[eye] = views[eye].pose;
+                plan.fovs[eye] = views[eye].fov;
+            }
             if !reuse_images {
                 let copy = cvr_xr::swapchains::EyeCopy {
                     swapchain: swap.handle,
@@ -654,6 +669,8 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
                     scope_open: Some(scope_open),
                     scope_close: Some(scope_close),
                     profile: profile as *mut c_void,
+                    overlay: hud.as_ref().map(|_| hud_overlay as _),
+                    overlay_ctx: hud.as_ref().map_or(core::ptr::null(), |p| p as *const crate::hud_frame::XrPlan).cast(),
                 };
                 let copied = cvr_xr::swapchains::cvr_xr_copy_eye(&copy, eye as u32);
                 if copied != cvr_xr::swapchains::EYE_NOT_ACQUIRED {
@@ -664,14 +681,6 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
                     break;
                 }
             }
-            cvr_xr::views::cvr_xr_compose_projection_view(
-                &c.projection,
-                eye as u32,
-                swap.handle,
-                swap.width as u32,
-                swap.height as u32,
-                &mut views[eye],
-            );
         }
 
         // The depth infos the views point at, alive until the end has gone out.

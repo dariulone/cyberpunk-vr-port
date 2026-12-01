@@ -62,6 +62,7 @@ extern "C" fn write_default_subsystems(file: *mut c_void) {
     // SAFETY: the caller's open FILE.
     unsafe {
         crate::foveated::cvr_foveated_write_settings(file, crate::foveated::Settings::default());
+        crate::eye_gaze::write_settings(file, crate::eye_gaze::Settings::default());
         crate::vrs::cvr_vrs_write_settings(file, crate::vrs::Settings::default());
         crate::hidden_area::cvr_hidden_area_write_settings(
             file,

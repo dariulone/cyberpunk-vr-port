@@ -27,6 +27,7 @@ dxil! {
     SPACE_QUAD_OVER = "space_quad_over";
     SPACE_QUAD_COPY = "space_quad_copy";
     SPACE_QUAD_LIGHT = "space_quad_light";
+    SPACE_QUAD_PANEL = "space_quad_panel";
     SRGB_VS = "srgb_vs";
     SRGB_PS = "srgb_ps";
     FULLSCREEN_UV_VS = "fullscreen_uv_vs";

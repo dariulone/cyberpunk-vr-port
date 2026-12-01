@@ -116,7 +116,7 @@ struct Pipeline {
     device: Option<ID3D12Device>,
     root: Option<ID3D12RootSignature>,
     pso: Option<ID3D12PipelineState>,
-    slots: [Slot; 3],
+    slots: [Slot; crate::SUBMIT_RING],
 }
 pub struct Renderer {
     p: Pipeline,
@@ -135,7 +135,7 @@ impl Renderer {
         self.p.slots.iter().all(Slot::idle)
     }
     unsafe fn reset(&mut self) {
-        for s in 0..3 {
+        for s in 0..crate::SUBMIT_RING {
             self.release_keeps(s);
         }
         self.p = Pipeline::default();
@@ -303,7 +303,7 @@ pub unsafe extern "C" fn cvr_gpu_stereo_depth_idle(r: *const c_void) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn cvr_gpu_stereo_depth_poll(r: *mut c_void) {
     let r = &mut *(r as *mut Renderer);
-    for s in 0..3 {
+    for s in 0..crate::SUBMIT_RING {
         if r.p.slots[s].idle() {
             r.release_keeps(s);
             r.p.slots[s].destination = [None, None];
@@ -345,7 +345,7 @@ pub unsafe extern "C" fn cvr_gpu_stereo_depth_record(
     ) else {
         return refuse(r);
     };
-    if queue.is_null() || value == 0 || index >= 3 {
+    if queue.is_null() || value == 0 || index as usize >= crate::SUBMIT_RING {
         return refuse(r);
     }
     if r.p

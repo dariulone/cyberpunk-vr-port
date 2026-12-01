@@ -10,6 +10,7 @@ pub mod first_launch;
 pub mod game_settings;
 pub mod hud_layout;
 pub mod json;
+pub mod desktop_window;
 pub mod launcher;
 pub mod launcher_dialog;
 pub mod launcher_presets;
@@ -21,6 +22,7 @@ pub mod live_controls_block;
 pub mod live_controls_ui_state;
 pub mod haptic_route;
 pub mod wheel_range;
+pub mod updater;
 
 use core::ffi::{c_char, c_void};
 pub use live_controls::LiveControlsValues;

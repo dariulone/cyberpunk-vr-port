@@ -2,7 +2,7 @@
 //! inline helpers -- LocatedPose, Ahead, FreeLookHeading -- stay in include/Render/SpaceQuad.hpp). A quad placed in the
 //! space the eyes are tracked in is drawn into one eye's image through the pose and frustum that image is submitted
 //! with, so the compositor shows it where it hangs and the eyes fuse it at its distance. One drawer for every such
-//! picture (the intro's overlay, the loading screen); frame-capture thread only, as the C++ class was. The shaders
+//! picture (the intro's overlay, the loading screen, the HUD's panels), each with its own instance. The shaders
 //! are Rust (rust/shaders/passes/src/space_quad.rs), embedded as DXIL (dxil.rs). The HLSL they replace stays below only
 //! as the reference of the A/B (CVR_SHADER_AB, shader_ab.rs) and the way back (CVR_SHADER_HLSL) until the replacement
 //! is confirmed in both eyes.
@@ -45,6 +45,13 @@ VSOut VSMain(uint id : SV_VertexID) {
 }
 float4 PSFill(VSOut i) : SV_Target { return g_colour; }
 float4 PSOver(VSOut i) : SV_Target { return float4(g_picture.Sample(g_footprint, i.uv).rgb, g_params.x); }
+float4 PSPanel(VSOut i) : SV_Target {
+    const float2 dx = ddx(i.uv), dy = ddy(i.uv);
+    const float2 a = dx * 0.125 + dy * 0.375, b = dx * 0.375 - dy * 0.125;
+    return (g_picture.SampleGrad(g_footprint, i.uv + a, dx * 0.5, dy * 0.5) + g_picture.SampleGrad(g_footprint, i.uv - a, dx * 0.5, dy * 0.5)
+          + g_picture.SampleGrad(g_footprint, i.uv + b, dx * 0.5, dy * 0.5) + g_picture.SampleGrad(g_footprint, i.uv - b, dx * 0.5, dy * 0.5))
+          * (0.25 * g_params.x);
+}
 float4 PSCopy(VSOut i) : SV_Target { return float4(g_picture.SampleLevel(g_linear, i.uv, 0.0).rgb, 1.0); }
 float4 PSLight(VSOut i) : SV_Target {
     float3 c = g_picture.Sample(g_footprint, i.uv).rgb;
@@ -114,6 +121,8 @@ pub enum Blend {
     Over,
     /// Light added to what is there: black is clear, light under the black point dropped.
     Light,
+    /// Premultiplied colour over what is there (a HUD canvas), read by four taps of half the pixel's footprint.
+    Panel,
 }
 
 fn rotate(q: &Quat, v: Vec3) -> Vec3 {
@@ -233,17 +242,19 @@ struct Pipelines {
     over: ID3D12PipelineState,
     light: ID3D12PipelineState,
     copy: ID3D12PipelineState,
+    panel: ID3D12PipelineState,
 }
 
 use crate::dxil::Code;
 
-/// The pass's five stages: the vertex shader and the four pixel shaders.
+/// The pass's six stages: the vertex shader and the five pixel shaders.
 struct Stages {
     vs: Code,
     fill: Code,
     over: Code,
     light: Code,
     copy: Code,
+    panel: Code,
 }
 impl Stages {
     fn dxil() -> Self {
@@ -253,6 +264,7 @@ impl Stages {
             over: Code::Dxil(crate::dxil::SPACE_QUAD_OVER),
             light: Code::Dxil(crate::dxil::SPACE_QUAD_LIGHT),
             copy: Code::Dxil(crate::dxil::SPACE_QUAD_COPY),
+            panel: Code::Dxil(crate::dxil::SPACE_QUAD_PANEL),
         }
     }
     fn hlsl() -> Option<Self> {
@@ -262,6 +274,7 @@ impl Stages {
             over: Code::Hlsl(compile(c"PSOver", c"ps_5_0")?),
             light: Code::Hlsl(compile(c"PSLight", c"ps_5_0")?),
             copy: Code::Hlsl(compile(c"PSCopy", c"ps_5_0")?),
+            panel: Code::Hlsl(compile(c"PSPanel", c"ps_5_0")?),
         })
     }
 }
@@ -290,7 +303,7 @@ fn bytecode(code: &Code) -> D3D12_SHADER_BYTECODE {
     code.bytecode()
 }
 
-/// The pass's four pipelines for a target format from `stages` (not made when one fails).
+/// The pass's five pipelines for a target format from `stages` (not made when one fails).
 fn make_pipelines(device: &ID3D12Device, root: &ID3D12RootSignature, stages: &Stages, format: i32) -> Option<Pipelines> {
     // SAFETY: the description borrows the root signature (released below without a release of its own) and the
     // shaders' code, alive across the calls.
@@ -317,13 +330,13 @@ fn make_pipelines(device: &ID3D12Device, root: &ID3D12RootSignature, stages: &St
             blend.DestBlendAlpha = D3D12_BLEND_ONE;
             blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         }
-        // The fill and a solid picture blend by their alpha; light adds; a resample writes.
-        let mut make = |ps: &Code, light: bool, enable: bool| -> Option<ID3D12PipelineState> {
+        // The fill and a solid picture blend by their alpha; light adds; a resample writes; a panel is premultiplied.
+        let mut make = |ps: &Code, source: D3D12_BLEND, target: D3D12_BLEND, enable: bool| -> Option<ID3D12PipelineState> {
             desc.PS = bytecode(ps);
             let blend = &mut desc.BlendState.RenderTarget[0];
             blend.BlendEnable = enable.into();
-            blend.SrcBlend = if light { D3D12_BLEND_ONE } else { D3D12_BLEND_SRC_ALPHA };
-            blend.DestBlend = if light { D3D12_BLEND_ONE } else { D3D12_BLEND_INV_SRC_ALPHA };
+            blend.SrcBlend = source;
+            blend.DestBlend = target;
             match device.CreateGraphicsPipelineState(&desc) {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -333,11 +346,13 @@ fn make_pipelines(device: &ID3D12Device, root: &ID3D12RootSignature, stages: &St
             }
         };
         let made = (|| {
-            let fill = make(&stages.fill, false, true)?;
-            let over = make(&stages.over, false, true)?;
-            let light = make(&stages.light, true, true)?;
-            let copy = make(&stages.copy, false, false)?;
-            Some(Pipelines { fill, over, light, copy })
+            let (alpha, rest, one) = (D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE);
+            let fill = make(&stages.fill, alpha, rest, true)?;
+            let over = make(&stages.over, alpha, rest, true)?;
+            let light = make(&stages.light, one, one, true)?;
+            let copy = make(&stages.copy, alpha, rest, false)?;
+            let panel = make(&stages.panel, one, rest, true)?;
+            Some(Pipelines { fill, over, light, copy, panel })
         })();
         let _ = core::mem::ManuallyDrop::into_inner(core::mem::take(&mut desc.pRootSignature)).map(core::mem::forget);
         made
@@ -465,7 +480,7 @@ impl SpaceQuads {
         true
     }
 
-    /// The four pipelines for a target format, made at its first use (not kept when one fails); with the A/B, the
+    /// The pipelines for a target format, made at its first use (not kept when one fails); with the A/B, the
     /// HLSL reference's beside them.
     fn pipelines_for(&mut self, format: i32) -> bool {
         if self.pipelines.contains_key(&format) {
@@ -674,10 +689,10 @@ impl SpaceQuads {
             constants[16..20].copy_from_slice(&quad.uv);
             constants[20] = cmath::clamp(opacity, 0.0, 1.0);
             constants[21] = black_point;
-            if blend == Blend::Light {
-                self.draw_with(list, target, "light", |p| &p.light, &constants);
-            } else {
-                self.draw_with(list, target, "over", |p| &p.over, &constants);
+            match blend {
+                Blend::Light => self.draw_with(list, target, "light", |p| &p.light, &constants),
+                Blend::Over => self.draw_with(list, target, "over", |p| &p.over, &constants),
+                Blend::Panel => self.draw_with(list, target, "panel", |p| &p.panel, &constants),
             }
         }
         true
@@ -858,5 +873,108 @@ pub unsafe extern "C" fn cvr_gpu_space_quads_shutdown(quads: *mut SpaceQuads) {
     // SAFETY: the caller's object.
     if let Some(q) = unsafe { quads.as_mut() } {
         q.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::Bench;
+
+    const FOV: Fov = Fov { angle_left: -0.7, angle_right: 0.7, angle_up: 0.7, angle_down: -0.7 };
+    fn eye(x: f32) -> Pose {
+        Pose { orientation: Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, position: Vec3 { x, y: 0.0, z: 0.0 } }
+    }
+    fn quad(x: f32, size: f32) -> SpaceQuad {
+        SpaceQuad {
+            pose: Pose { orientation: Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, position: Vec3 { x, y: 0.0, z: -1.0 } },
+            width: size,
+            height: size,
+            uv: [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+    /// The panel blend over a mid grey: each shader set's bytes.
+    fn panels(canvas: &dyn Fn(u32, u32) -> [u8; 4], size: u32, eye: Pose, quad: SpaceQuad) -> [Vec<u8>; 2] {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut b = Bench::warp();
+        let picture = b.texture(DXGI_FORMAT_R8G8B8A8_UNORM, size, size, false);
+        let mut bytes = Vec::new();
+        for y in 0..size {
+            for x in 0..size {
+                bytes.extend_from_slice(&canvas(x, y));
+            }
+        }
+        b.upload(&picture, &bytes);
+        [false, true].map(|dxil| {
+            let target = b.target(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64);
+            b.upload(&target, &[128u8; 64 * 64 * 4]);
+            let mut quads = SpaceQuads::default();
+            let device = b.device.clone();
+            assert!(quads.ensure_device(Some(&device)));
+            quads.stages = Some(if dxil { Stages::dxil() } else { Stages::hlsl().expect("the HLSL compiles") });
+            let to = Target {
+                resource: target.resource.as_raw(),
+                view: DXGI_FORMAT_R8G8B8A8_UNORM.0,
+                rect: RECT { left: 0, top: 0, right: 64, bottom: 64 },
+                mip: 0,
+            };
+            b.run(|list| {
+                assert!(quads.draw(
+                    Some(&device),
+                    Some(list),
+                    &to,
+                    &eye,
+                    &FOV,
+                    Some(&picture.resource),
+                    DXGI_FORMAT_R8G8B8A8_UNORM.0,
+                    &quad,
+                    Blend::Panel,
+                    1.0,
+                    0.0
+                ));
+            });
+            b.read(&target)
+        })
+    }
+    fn texel(bytes: &[u8], x: usize, y: usize) -> [u8; 4] {
+        let at = (y * 64 + x) * 4;
+        bytes[at..at + 4].try_into().unwrap()
+    }
+
+    /// The panel's two shader sets draw one picture; premultiplied colour over what is there, the alpha kept.
+    #[test]
+    fn panel_shaders_alike_and_premultiplied() {
+        let [hlsl, dxil] = panels(
+            &|x, y| if (x / 3 + y / 5) % 2 == 0 { [(x * 2) as u8, (y * 2) as u8, 10, 200] } else { [0, 0, 0, 0] },
+            96,
+            eye(0.03),
+            quad(0.05, 1.1),
+        );
+        let worst = hlsl.iter().zip(&dxil).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 1, "the HLSL and the DXIL differ by {worst}");
+        // opaque, half covered, clear
+        let [opaque, _] = panels(&|_, _| [250, 10, 20, 255], 16, eye(0.0), quad(0.0, 1.0));
+        assert_eq!(texel(&opaque, 32, 32), [250, 10, 20, 128], "opaque replaces the colour, keeps the target's alpha");
+        let [half, _] = panels(&|_, _| [100, 0, 0, 128], 16, eye(0.0), quad(0.0, 1.0));
+        let t = texel(&half, 32, 32);
+        assert!(t[0].abs_diff(164) <= 1 && t[1].abs_diff(64) <= 1, "premultiplied: {t:?}");
+        let [clear, _] = panels(&|_, _| [0, 0, 0, 0], 16, eye(0.0), quad(0.0, 1.0));
+        assert!(clear.iter().all(|&v| v == 128), "a clear canvas changes nothing");
+    }
+    /// The panel lands where the eye's frustum puts it: 1 m ahead, half a metre each side of the axis.
+    #[test]
+    fn panel_stands_in_the_frustum() {
+        let [p, _] = panels(&|_, _| [255, 255, 255, 255], 16, eye(0.0), quad(0.0, 1.0));
+        let half = 0.5 / 0.7f32.tan() * 32.0; // pixels each side of the centre
+        let (l, r) = ((32.0 - half) as usize, (32.0 + half) as usize);
+        assert_eq!(texel(&p, l + 2, 32)[0], 255);
+        assert_eq!(texel(&p, r - 2, 32)[0], 255);
+        assert_eq!(texel(&p, l - 2, 32)[0], 128);
+        assert_eq!(texel(&p, r + 2, 32)[0], 128);
+        // the eye moved right by 10 cm: the panel moves left by 0.1 / tan(0.7) of half the image
+        let [q, _] = panels(&|_, _| [255, 255, 255, 255], 16, eye(0.1), quad(0.0, 1.0));
+        let shift = (0.1 / 0.7f32.tan() * 32.0).round() as usize;
+        assert_eq!(texel(&q, r - 2, 32)[0], 128);
+        assert_eq!(texel(&q, l - shift + 2, 32)[0], 255);
     }
 }

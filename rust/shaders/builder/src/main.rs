@@ -62,6 +62,7 @@ const SHADERS: &[Shader] = &[
     Shader { entry: "space_quad::over", out: "space_quad_over", bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::S(0))] },
     Shader { entry: "space_quad::copy", out: "space_quad_copy", bindings: &[(1, Reg::T(0)), (3, Reg::S(1))] },
     Shader { entry: "space_quad::light", out: "space_quad_light", bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::S(0))] },
+    Shader { entry: "space_quad::panel", out: "space_quad_panel", bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::S(0))] },
     // srgb_pass.rs: b0 one root constant, t0
     Shader { entry: "fullscreen::srgb_vs", out: "srgb_vs", bindings: &[] },
     Shader { entry: "fullscreen::srgb_ps", out: "srgb_ps", bindings: &[(0, Reg::B(0)), (1, Reg::T(0))] },

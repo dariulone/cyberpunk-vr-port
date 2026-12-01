@@ -217,6 +217,12 @@ impl Bench {
         resource.unwrap()
     }
 
+    /// `record` recorded on the bench's list and run.
+    pub fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+        self.begin();
+        record(&self.list);
+        self.submit();
+    }
     /// The texture's bytes, rows tightly packed (width * texel bytes each).
     pub fn upload(&mut self, t: &Texture, bytes: &[u8]) {
         let row = (t.width * t.texel) as usize;

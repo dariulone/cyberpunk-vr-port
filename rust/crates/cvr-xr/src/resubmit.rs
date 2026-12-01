@@ -102,7 +102,7 @@ pub unsafe extern "C" fn cvr_xr_resubmit_last_frame(
         }
         // The extras point at the persistent, mutable overlay objects, not copies: validated again on held-frame
         // cycles, not only when each HUD was prepared.
-        last.extra_count = crate::hud_quad::filter_submittable_quads(last.extra.as_mut_ptr(), (last.extra_count as usize).min(MAX_EXTRA) as u32);
+        last.extra_count = crate::swapchains::filter_submittable_quads(last.extra.as_mut_ptr(), (last.extra_count as usize).min(MAX_EXTRA) as u32);
         let mut count = 1usize;
         for i in 0..(last.extra_count as usize).min(MAX_EXTRA) {
             layers[count] = last.extra[i];

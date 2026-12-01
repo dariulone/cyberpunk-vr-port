@@ -1878,7 +1878,7 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
         }
         // THE QUEST TEXT UNDER THE PROJECTED MAP, left-aligned with it as on the HUD, at three quarters of its HUD size
         // against the map's (the map texture's pixels per HUD pixel), its rows stretched as the map's are on the
-        // projected image so the letters keep their shape there (vehicle_minimap.rs, hud_quad.rs). The quest list's
+        // projected image so the letters keep their shape there (vehicle_minimap.rs, hud_place.rs). The quest list's
         // widget is far taller than its text, which starts at its top: the canvas shows a band of half the map's height
         // under it, about three lines, and clips the rest. The band is there whenever the map is projected, so the
         // image keeps its size when the quest text comes and goes.

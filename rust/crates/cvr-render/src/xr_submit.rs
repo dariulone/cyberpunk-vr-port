@@ -40,16 +40,18 @@ struct Eye {
 struct Submit {
     eyes: Vec<Eye>,
     rtv_heap: Option<ID3D12DescriptorHeap>,
-    allocators: [Option<ID3D12CommandAllocator>; 3],
-    lists: [Option<ID3D12GraphicsCommandList>; 3],
+    allocators: [Option<ID3D12CommandAllocator>; cvr_gpu::SUBMIT_RING],
+    lists: [Option<ID3D12GraphicsCommandList>; cvr_gpu::SUBMIT_RING],
     fence: Option<ID3D12Fence>,
     event: HANDLE,
     fence_value: u64,
     /// The fence value of the last submission recorded from each allocator: it may be reset once the fence passes it.
-    allocator_fence: [u64; 3],
+    allocator_fence: [u64; cvr_gpu::SUBMIT_RING],
     allocator_index: u32,
     /// The swapchain does not declare the eye bytes as sRGB: the eyes go through the decode (cvr_gpu::srgb_pass).
     convert: bool,
+    /// The swapchains' DXGI format.
+    swap_format: i32,
     srgb_pass: *mut c_void,
     last_copy: LastCopy,
     last_submission: LastSubmission,
@@ -64,14 +66,15 @@ static SUBMIT: LazyLock<Mutex<Submit>> = LazyLock::new(|| {
     Mutex::new(Submit {
         eyes: Vec::new(),
         rtv_heap: None,
-        allocators: [None, None, None],
-        lists: [None, None, None],
+        allocators: [const { None }; cvr_gpu::SUBMIT_RING],
+        lists: [const { None }; cvr_gpu::SUBMIT_RING],
         fence: None,
         event: HANDLE::default(),
         fence_value: 0,
-        allocator_fence: [0; 3],
+        allocator_fence: [0; cvr_gpu::SUBMIT_RING],
         allocator_index: 0,
         convert: false,
+        swap_format: 0,
         srgb_pass: core::ptr::null_mut(),
         // SAFETY: as above.
         last_copy: unsafe { core::mem::zeroed() },
@@ -87,6 +90,14 @@ fn submit() -> MutexGuard<'static, Submit> {
 /// again, a resize put off until the GPU is done with the old resources (main's 8255f379b).
 #[no_mangle]
 pub static CyberpunkVR_XrSubmitResourceCache: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// THE OTHER RUNTIMES' FRAME GENERATION ON THE RUNTIME'S QUEUE (2026-11-30; 0 = on the game's queue, as before). Without
+/// SteamVR the cycle takes the newest capture while generation is on. Its generation and copies ran on the game's
+/// queue, and there the generator waits for NVIDIA's optical flow, which runs on an engine of its own: the game's next
+/// frame queued behind that wait, its GPU idle meanwhile -- ~3 ms a frame on an RTX 3060, 40-41 real frames a second
+/// instead of 45. Now they go on the runtime's own high-priority queue, which waits for the capture on the GPU: the same
+/// newest frame, no CPU wait, and the game's queue never waits for the generator.
+#[no_mangle]
+pub static CyberpunkVR_XrGenerateOnRuntimeQueue: AtomicI32 = AtomicI32::new(1);
 static EYE_COUNT: AtomicU32 = AtomicU32::new(0);
 static EYE1_WIDTH: AtomicI32 = AtomicI32::new(0);
 
@@ -112,8 +123,8 @@ impl Submit {
     /// The ring's lists and allocators (a resize): the fence and its event are the session's, not the size's -- their
     /// timeline goes on, as capture readers can still hold receipts from it (main's 8255f379b).
     fn release_lists(&mut self) {
-        self.lists = [None, None, None];
-        self.allocators = [None, None, None];
+        self.lists = [const { None }; cvr_gpu::SUBMIT_RING];
+        self.allocators = [const { None }; cvr_gpu::SUBMIT_RING];
     }
     fn release_ring(&mut self) {
         if !self.event.is_invalid() {
@@ -123,8 +134,8 @@ impl Submit {
         }
         self.fence = None;
         *crate::xr_capture_state::SUBMIT_FENCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.lists = [None, None, None];
-        self.allocators = [None, None, None];
+        self.lists = [const { None }; cvr_gpu::SUBMIT_RING];
+        self.allocators = [const { None }; cvr_gpu::SUBMIT_RING];
     }
     fn fence_raw(&self) -> *mut c_void {
         self.fence
@@ -367,7 +378,7 @@ unsafe fn submit_ensure(i: &EnsureIn) -> bool {
         // handle values, with no image released yet).
         s.last_submission.valid = false;
         s.last_copy.valid = false;
-        s.allocator_fence = [0; 3];
+        s.allocator_fence = [0; cvr_gpu::SUBMIT_RING];
         s.release_lists();
 
         let mut made: cvr_xr::swapchains::EyeSwapchains = core::mem::zeroed();
@@ -418,6 +429,7 @@ unsafe fn submit_ensure(i: &EnsureIn) -> bool {
         cvr_host::log::write(&format!("{summary}\n"));
 
         // No swapchain format declares the eye bytes as sRGB: each eye is drawn through the decode instead.
+        s.swap_format = selected as i32;
         s.convert = false;
         if convert {
             if s.srgb_pass.is_null() {
@@ -439,8 +451,8 @@ unsafe fn submit_ensure(i: &EnsureIn) -> bool {
             s.convert = true;
         }
 
-        let mut allocators = [core::ptr::null_mut::<c_void>(); 3];
-        let mut lists = [core::ptr::null_mut::<c_void>(); 3];
+        let mut allocators = [core::ptr::null_mut::<c_void>(); cvr_gpu::SUBMIT_RING];
+        let mut lists = [core::ptr::null_mut::<c_void>(); cvr_gpu::SUBMIT_RING];
         let mut fence = core::ptr::null_mut::<c_void>();
         let ok = cvr_xr::swapchains::cvr_xr_create_submit_objects(
             i.device,
@@ -448,7 +460,7 @@ unsafe fn submit_ensure(i: &EnsureIn) -> bool {
             lists.as_mut_ptr(),
             &mut fence,
         );
-        for k in 0..3 {
+        for k in 0..cvr_gpu::SUBMIT_RING {
             s.allocators[k] =
                 (!allocators[k].is_null()).then(|| ID3D12CommandAllocator::from_raw(allocators[k]));
             s.lists[k] =
@@ -541,7 +553,6 @@ pub struct CycleSubmitIn {
     /// The head located this cycle (location.pose).
     pub head_pose: xr::Posef,
     pub tracking_origin: u64,
-    pub quads: [*mut c_void; 5],
     pub framegen_overlay: *mut c_void,
     pub settings_panel: *mut c_void,
     pub frame_sync_event: *mut c_void,
@@ -562,11 +573,10 @@ pub struct CycleSubmitIn {
     pub asym_active: bool,
 }
 const _: () = assert!(
-    core::mem::size_of::<CycleSubmitIn>() == 216
+    core::mem::size_of::<CycleSubmitIn>() == 176
         && core::mem::offset_of!(CycleSubmitIn, head_pose) == 80
-        && core::mem::offset_of!(CycleSubmitIn, quads) == 120
-        && core::mem::offset_of!(CycleSubmitIn, view_count) == 184
-        && core::mem::offset_of!(CycleSubmitIn, depth) == 196
+        && core::mem::offset_of!(CycleSubmitIn, view_count) == 144
+        && core::mem::offset_of!(CycleSubmitIn, depth) == 156
 );
 
 /// THE CYCLE'S SUBMISSION (the frame loop from the captured frame taken to its end): with the submit's resources ready
@@ -661,12 +671,14 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
         let mut pose_ids = [0u64; 2];
         let mut capture_ms = 0.0f64;
         let mut dark = false;
+        let mut hud = 0u32;
         let mut fovs: [xr::Fovf; 2] = core::mem::zeroed();
         let mut has_view = [false; 2];
         let mut inputs: [*const Inputs; 2] = [core::ptr::null(); 2];
         let mut picked = SelectedOut {
             color: [core::ptr::null_mut(); 2],
             synthetic: false,
+            hud: 0,
         };
         // The eye MAIN's picture is in the frame taken below.
         let mut main_eye = if read(&*(&raw const CyberpunkVR_MainIsRightEye)) != 0 {
@@ -690,7 +702,14 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
             } else {
                 !current_fg
             };
-        let synthesis_queue = if steamvr && finished_capture { runtime_queue } else { c.queue };
+        // The other runtimes with generation: the newest capture, generated from and copied on the runtime's queue
+        // ordered after it on the GPU (CyberpunkVR_XrGenerateOnRuntimeQueue).
+        let newest_on_runtime = own_queue
+            && !steamvr
+            && current_fg
+            && !finished_capture
+            && CyberpunkVR_XrGenerateOnRuntimeQueue.load(Relaxed) != 0;
+        let synthesis_queue = if (steamvr && finished_capture) || newest_on_runtime { runtime_queue } else { c.queue };
 
         // THE NEWEST CAPTURED FRAME (xr_capture_state.rs): the image pinned and referenced with its poses, FOVs and
         // labels, the frame generator's inputs, and with the stereo submit the second eye's picture of the same frame.
@@ -712,6 +731,7 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
             serial = taken.serial;
             capture_ms = taken.capture_ms;
             dark = taken.dark;
+            hud = taken.hud;
             main_eye = taken.main_eye;
             poses = taken.poses;
             pose_ids = taken.pose_ids;
@@ -721,6 +741,16 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
             vrcam_eye = taken.second;
             if taken.second_reused && diagnostics() {
                 CyberpunkVR_DebugVrcamEyeReused.fetch_add(1, Relaxed);
+            }
+            // the capture may still be on the game's queue: the runtime's waits for it there (a second eye of an older
+            // frame was written before it)
+            if newest_on_runtime {
+                if let (Some((fence, value)), Some(queue)) = (
+                    crate::xr_capture_state::written(serial),
+                    windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue::from_raw_borrowed(&runtime_queue),
+                ) {
+                    let _ = queue.Wait(&fence, value);
+                }
             }
         }
 
@@ -743,11 +773,12 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
                 pose_ids = owed.pose_ids;
                 has_view = [true, true];
                 inputs = owed.inputs;
+                hud = 0;
             }
         }
         // Colour is capture-fence complete; the depth and motion snapshots carry their own producer fences: ordered on
         // the runtime's queue without a CPU wait or a wait behind the next game frame.
-        if steamvr && finished_capture {
+        if (steamvr && finished_capture) || newest_on_runtime {
             for input in inputs {
                 if let Some(input) = input.as_ref() {
                     if let (Some(fence), true) = (&input.ready_fence, input.fence_value != 0) {
@@ -800,7 +831,9 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
             origin: c.tracking_origin,
             view_count,
             main_eye,
-            gameplay: c.gameplay,
+            // a picture with the HUD in it (captured before the generation was switched on) is no endpoint
+            gameplay: c.gameplay && (hud == 0 || !current_fg),
+            hud,
         };
         cvr_xr::xr_trace::stage(cvr_xr::xr_trace::STAGE_SELECTION);
         let select_start = cvr_xr::tracking::now_ms();
@@ -873,7 +906,9 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
                 eye_sources: [core::ptr::null_mut(); 2],
                 present_serial: serial,
                 mono_pose_ids: pose_ids,
-                quads: c.quads.map(|q| q.cast()),
+                hud: if fg_selected { picked.hud } else { hud },
+                swap_format: s.swap_format,
+                allocator_index: index as u32,
                 framegen_overlay: c.framegen_overlay.cast(),
                 settings_panel: c.settings_panel.cast(),
                 tracking_origin: c.tracking_origin,
@@ -888,7 +923,7 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
                 // the runtime's queue, otherwise the game's
                 copy_queue: if fg_selected && picked.synthetic {
                     synthesis_queue
-                } else if finished_capture {
+                } else if finished_capture || newest_on_runtime {
                     runtime_queue
                 } else {
                     c.queue

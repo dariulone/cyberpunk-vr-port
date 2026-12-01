@@ -23,9 +23,11 @@ use super::pose_identity::{
     cvr_pose_capture, cvr_pose_invalidate, cvr_pose_next_identity, cvr_pose_publish_blended, cvr_pose_publish_serialized, cvr_pose_publish_setup,
     cvr_pose_transfer, PoseReceipt, WeightedPoseReceipt,
 };
-use super::roomscale_move::now_us;
+use super::body_heading::resume_offset;
+use super::roomscale_move::{cvr_roomscale_player_identity, now_us};
 use core::cell::Cell;
 use core::ffi::c_void;
+use cvr_body::cmath::{cos, sin};
 use cvr_body::xr::{Quat, Vec3};
 use cvr_camera::external_view::{compose_external, external_eye, normalize_external, planar_external_forward, ExternalViewKey, ExternalViewLease, ExternalViewPose};
 use cvr_camera::pose_ledger::Fingerprint;
@@ -302,13 +304,19 @@ fn ipd_in_world() -> bool {
 fn compose_external_main(base: &ExternalViewPose, head: &ExternalHead) -> Option<ExternalViewPose> {
     let h = &head.head;
     let eye = if ipd_in_world() { cvr_camera_desired_half_ipd() * main_eye_sign() } else { 0.0 };
-    compose_external(
-        base,
-        Quat { x: h.ori[0], y: h.ori[1], z: h.ori[2], w: h.ori[3] },
-        Vec3 { x: h.pos[0], y: h.pos[1], z: h.pos[2] },
-        cvr_camera_world_scale(),
-        eye,
-    )
+    let mut orientation = Quat { x: h.ori[0], y: h.ori[1], z: h.ori[2], w: h.ori[3] };
+    let mut position = Vec3 { x: h.pos[0], y: h.pos[1], z: h.pos[2] };
+    // THE TURN PATCHCAMERA LEAVES OUT OF THE VIEW'S BASE STAYS OUT OF THE EXTERNAL CAMERA'S TOO: a player who turned round
+    // in the room before the game took the camera (a car's third-person camera blended in as MAIN) looked behind it.
+    // The head, rotation and translation, is turned back by it about the room's up (OpenXR +Y) before it is composed.
+    if let Some(taken) = resume_offset(cvr_roomscale_player_identity(), h.origin_serial) {
+        let (s, c) = (sin(-taken * 0.5), cos(-taken * 0.5));
+        let q = orientation;
+        orientation = Quat { x: c * q.x + s * q.z, y: c * q.y + s * q.w, z: c * q.z - s * q.x, w: c * q.w - s * q.y };
+        let (s, c) = (sin(-taken), cos(-taken));
+        position = Vec3 { x: c * position.x + s * position.z, y: position.y, z: c * position.z - s * position.x };
+    }
+    compose_external(base, orientation, position, cvr_camera_world_scale(), eye)
 }
 fn external_key() -> ExternalViewKey {
     // SAFETY: C++ services.

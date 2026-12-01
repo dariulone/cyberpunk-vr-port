@@ -1,7 +1,6 @@
 //! OpenXRManager's frame loop (formerly src/Runtimes/OpenXRFrameLoop.cpp's FrameThreadMain, PumpInlineFrame and
 //! ReportXrFrameRates and src/Runtimes/OpenXRManager.cpp's SubmitThreadMain, SubmitThreadThunk and InitGraphics): the
-//! cycle's host (the HUD quads, the frame generation overlay and the settings panel the manager holds, the PSVR2
-//! heartbeat), the inline pump, the submit thread's host and the graphics binding. The loop itself is cvr-xr's and
+//! cycle's host (the frame generation overlay and the settings panel the manager holds, the PSVR2 heartbeat), the inline pump, the submit thread's host and the graphics binding. The loop itself is cvr-xr's and
 //! xr_frame_loop.rs's; the manager's members are the C++ half's services.
 
 use core::ffi::c_void;
@@ -19,9 +18,8 @@ unsafe extern "C" {
     #[link_name = "?g_verboseLog@@3HC"]
     static g_verboseLog: i32;
     // the C++ half's services
-    /// The manager's five HUD quads (main, interaction, Basilisk, surveillance, hit marker), its frame generation
-    /// overlay and its settings panel, as their Rust handles (src/Runtimes/OpenXRFrameLoop.cpp).
-    fn cvr_cpp_xr_frame_objects(quads: *mut *mut c_void, framegen_overlay: *mut *mut c_void, settings_panel: *mut *mut c_void);
+    /// The manager's frame generation overlay and its settings panel, as their Rust handles (xr_frame_objects.rs).
+    fn cvr_cpp_xr_frame_objects(framegen_overlay: *mut *mut c_void, settings_panel: *mut *mut c_void);
     /// cvr::psvr2::Haptics().Heartbeat().
     safe fn cvr_cpp_psvr2_heartbeat();
 }
@@ -38,13 +36,12 @@ pub fn frame_thread_main() -> u32 {
     let mut host = FrameHost {
         ctx: core::ptr::null_mut(),
         verbose: &raw const g_verboseLog,
-        quads: [core::ptr::null_mut(); 5],
         framegen_overlay: core::ptr::null_mut(),
         settings_panel: core::ptr::null_mut(),
         heartbeat,
     };
     // SAFETY: the host's slots to fill.
-    unsafe { cvr_cpp_xr_frame_objects(host.quads.as_mut_ptr(), &mut host.framegen_overlay, &mut host.settings_panel) };
+    unsafe { cvr_cpp_xr_frame_objects(&mut host.framegen_overlay, &mut host.settings_panel) };
     // SAFETY: a host of the manager's objects, alive for the cycle.
     unsafe { crate::xr_frame_loop::cvr_xr_frame_thread_main(&host) }
 }

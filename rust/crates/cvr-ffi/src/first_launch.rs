@@ -62,22 +62,26 @@ pub extern "C" fn cvr_launch_window_mode_apply() {
     if !exists(&player) {
         return; // the game writes it first
     }
-    let set = game_settings::set(
-        &wide(&player),
-        b"/video/display",
-        b"WindowMode",
-        b"BorderlessWindowed",
-        1,
-    );
+    // The launcher's windowed outputs (cvr_settings::desktop_window) start in the game's Windowed mode instead: a
+    // framed window the player sizes, which the port then leaves alone. The plugin's load shows the launcher first
+    // (choose_vr_launch), so this is the choice just made.
+    let free = cvr_settings::desktop_window::free();
+    let (mode, index): (&[u8], i32) = if free { (b"Windowed", 0) } else { (b"BorderlessWindowed", 1) };
+    let set = game_settings::set(&wide(&player), b"/video/display", b"WindowMode", mode, index);
     if !set.ok {
         log!("WindowMode: {} -- left as it is\n", set.error);
     } else if set.changed {
         log!(
-            "WindowMode: {} -> BorderlessWindowed for this launch\n",
-            String::from_utf8_lossy(&set.previous)
+            "WindowMode: {} -> {} for this launch\n",
+            String::from_utf8_lossy(&set.previous),
+            String::from_utf8_lossy(mode)
         );
     }
 }
+
+/// Below this much dedicated video memory the first launch installs the lighter preset. A "12 GB" card reports
+/// 12 GiB (12288 MB) or a little under it (reserved memory), an "11 GB" one 11264 MB: the line sits between them.
+const LOW_VRAM_BELOW_MB: u64 = 11776;
 
 /// ApplyFirstLaunchGameSettings: the shipped preset merged into the player's settings, once.
 ///
@@ -98,8 +102,19 @@ pub unsafe extern "C" fn cvr_first_launch_apply(runtime: *const Runtime) {
     if rt.first_launch.is_null() || unsafe { core::ptr::read_volatile(rt.first_launch) } == 0 {
         return;
     }
-    // The shipped copy sits in the plugin's config folder.
-    let src = cvr_host::paths::file(cvr_host::paths::Folder::Config, "UserSettings.json");
+    // The shipped copy sits in the plugin's config folder: under 12 GB of video memory its lighter twin (medium
+    // textures, screen-space reflections and ambient occlusion off), when the release has it.
+    let mut src = cvr_host::paths::file(cvr_host::paths::Folder::Config, "UserSettings.json");
+    let vram = cvr_xr::session::largest_dedicated_vram_mb();
+    let low = cvr_host::paths::file(cvr_host::paths::Folder::Config, "UserSettings_LowVram.json");
+    match &vram {
+        Some((mb, name)) if *mb < LOW_VRAM_BELOW_MB && exists(&low) => {
+            log!("FirstLaunch: {name} has {mb} MB of video memory (under 12 GB) -- the lighter preset {}\n", low.display());
+            src = low;
+        }
+        Some((mb, name)) => log!("FirstLaunch: {name} has {mb} MB of video memory -- the standard preset\n"),
+        None => log!("FirstLaunch: video memory unknown (DXGI) -- the standard preset\n"),
+    }
     if !exists(&src) {
         log!(
             "FirstLaunch: no shipped UserSettings.json in the plugin's config folder ({}) -- nothing to do, leaving first_launch=1\n",

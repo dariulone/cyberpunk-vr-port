@@ -1112,8 +1112,8 @@ bool OpenXRManager::ResubmitLastFrame(XrTime displayTime) {
 // The cycle's host is Rust's (rust/crates/cvr-render/src/xr_manager_loop.rs); the manager's objects and the PSVR2
 // heartbeat are these services.
 #if !CVR_RUST_VRIK || CVR_RUST_TEST_FACADES   // the plugin's frame objects are rust/crates/cvr-render/src/xr_frame_objects.rs'
-extern "C" void cvr_cpp_xr_frame_objects(void** quads, void** framegenOverlay, void** settingsPanel) {
-    OpenXRManager::Get().FrameObjectsForRust(quads, framegenOverlay, settingsPanel);
+extern "C" void cvr_cpp_xr_frame_objects(void** framegenOverlay, void** settingsPanel) {
+    OpenXRManager::Get().FrameObjectsForRust(framegenOverlay, settingsPanel);
 }
 #endif
 // cvr_cpp_psvr2_heartbeat: rust/crates/cvr-render/src/psvr2_haptics.rs.
@@ -1127,9 +1127,6 @@ DWORD OpenXRManager::FrameThreadMain() {
     CvrXrFrameHost host{};
     host.ctx = this;
     host.verbose = const_cast<const int*>(&g_verboseLog);
-    const void* quads[5] = {m_hudQuad.Raw(), m_interactionQuad.Raw(), m_basiliskQuad.Raw(), m_surveillanceQuad.Raw(),
-                            m_hitMarkerQuad.Raw()};
-    for (int q = 0; q < 5; ++q) host.quads[q] = const_cast<void*>(quads[q]);
     host.framegenOverlay = m_framegenOverlay.Raw();
     host.settingsPanel = m_settingsPanel.Raw();
     host.heartbeat = [](void* ctx) {
@@ -2821,13 +2818,13 @@ DWORD OpenXRManager::FrameThreadMain() {
 
                         if (!releaseOk) m_lastCopy.valid = false;
                         if (releaseOk) {
-                            // The HUD quads' Prepare below may recreate their swapchains: from here on the
+                            // The optional panels' Prepare below may recreate their swapchains: from here on the
                             // record of the last accepted frame may name a destroyed one, until this cycle's
                             // own end succeeds and writes a new record.
                             m_lastSubmission.valid = false;
                             XrCompositionLayerProjection layerProj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
                             XrCompositionLayerQuad layerQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-                            const XrCompositionLayerBaseHeader* layers[1+2*cvr::hud::ChannelCount+3] = {};
+                            const XrCompositionLayerBaseHeader* layers[1+3] = {};
 
                             if (menuRectActive) {
                                 layerQuad.space = m_localSpace;
@@ -2863,89 +2860,27 @@ DWORD OpenXRManager::FrameThreadMain() {
                             XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
                             endInfo.displayTime = frameState.predictedDisplayTime;
                             endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-                            XrSpaceLocation hudHead{XR_TYPE_SPACE_LOCATION};
-                            XrView hudViews[2]={{XR_TYPE_VIEW},{XR_TYPE_VIEW}};
-                            XrVector3f eyeOffsets[2]{};
-                            bool hudTracked=false, hudEyes=false;
+                            XrSpaceLocation panelHead{XR_TYPE_SPACE_LOCATION};
+                            bool panelTracked=false;
                             if(headPoseLocated && (!menuRectActive || cvr::framegen::GetSettings().overlay)) {
                                 constexpr auto valid=XR_SPACE_LOCATION_ORIENTATION_VALID_BIT|XR_SPACE_LOCATION_POSITION_VALID_BIT;
-                                hudTracked=XR_SUCCEEDED(xrLocateSpace(m_viewSpace,m_localSpace,
-                                    frameState.predictedDisplayTime,&hudHead)) && (hudHead.locationFlags&valid)==valid;
-                                XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
-                                locate.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-                                locate.displayTime=frameState.predictedDisplayTime;locate.space=m_localSpace;
-                                XrViewState state{XR_TYPE_VIEW_STATE};uint32_t count=0;
-                                hudEyes=hudTracked && XR_SUCCEEDED(xrLocateViews(m_session,&locate,&state,2,&count,hudViews)) &&
-                                    count==2 && (state.viewStateFlags&XR_VIEW_STATE_POSITION_VALID_BIT);
-                                if(hudEyes) for(int i=0;i<2;++i) eyeOffsets[i]={hudViews[i].pose.position.x-hudHead.pose.position.x,
-                                    hudViews[i].pose.position.y-hudHead.pose.position.y,hudViews[i].pose.position.z-hudHead.pose.position.z};
+                                panelTracked=XR_SUCCEEDED(xrLocateSpace(m_viewSpace,m_localSpace,
+                                    frameState.predictedDisplayTime,&panelHead)) && (panelHead.locationFlags&valid)==valid;
                             }
-                            float hudBodyYaw=0;
-                            { std::lock_guard lock(m_renderPoseMutex);
-                              if(m_basePoseSet) {const auto& q=m_basePose.orientation;
-                                  hudBodyYaw=atan2f(2*(q.w*q.y+q.x*q.z),1-2*(q.x*q.x+q.y*q.y));} }
-                            hudBodyYaw+=BodyYawFollowOffset();
                             endInfo.layerCount = 1;
-                            const XrCompositionLayerBaseHeader* hudLayer=m_hudQuad.Prepare(m_session,m_localSpace,m_d3dDevice,m_d3dQueue,
-                                !menuRectActive,hudTracked,hudHead.pose,GetTrackingOriginSerial(),
-                                frameState.predictedDisplayTime,hudEyes?eyeOffsets:nullptr,hudBodyYaw);
-                            if(hudLayer) {
-                                layers[endInfo.layerCount++]=hudLayer;
-                                if(const auto* other=m_hudQuad.SecondEye())layers[endInfo.layerCount++]=other;
-                            }
-                            if(const auto* interactions=m_interactionQuad.Prepare(m_session,m_localSpace,m_d3dDevice,m_d3dQueue,
-                                !menuRectActive,hudTracked,hudHead.pose,GetTrackingOriginSerial(),
-                                frameState.predictedDisplayTime,hudEyes?eyeOffsets:nullptr,hudBodyYaw)){
-                                layers[endInfo.layerCount++]=interactions;
-                                if(const auto* other=m_interactionQuad.SecondEye())layers[endInfo.layerCount++]=other;
-                            }
-                            if(const auto* basilisk=m_basiliskQuad.Prepare(m_session,m_localSpace,m_d3dDevice,m_d3dQueue,
-                                !menuRectActive,hudTracked,hudHead.pose,GetTrackingOriginSerial(),
-                                frameState.predictedDisplayTime,hudEyes?eyeOffsets:nullptr,hudBodyYaw)){
-                                layers[endInfo.layerCount++]=basilisk;
-                                if(const auto* other=m_basiliskQuad.SecondEye())layers[endInfo.layerCount++]=other;
-                            }
-                            if(const auto* surveillance=m_surveillanceQuad.Prepare(m_session,m_localSpace,m_d3dDevice,m_d3dQueue,
-                                !menuRectActive,hudTracked,hudHead.pose,GetTrackingOriginSerial(),
-                                frameState.predictedDisplayTime,hudEyes?eyeOffsets:nullptr,hudBodyYaw)){
-                                layers[endInfo.layerCount++]=surveillance;
-                                if(const auto* other=m_surveillanceQuad.SecondEye())layers[endInfo.layerCount++]=other;
-                                if(cvr::RuntimeDiagnosticsEnabled() && hudTracked && hudEyes) {
-                                    static uint64_t lastScannerLog=0;const auto tick=GetTickCount64();
-                                    if(tick-lastScannerLog>=1000) {
-                                        lastScannerLog=tick;
-                                        const auto* quad=reinterpret_cast<const XrCompositionLayerQuad*>(surveillance);
-                                        const auto& h=hudHead.pose;const auto& q=quad->pose;
-                                        const auto& e=hudViews[0].pose;const auto& p=projectionViews[0].pose;
-                                        Log("[scanner-pose] headQ=(%.6f,%.6f,%.6f,%.6f) eyeQ=(%.6f,%.6f,%.6f,%.6f) renderQ=(%.6f,%.6f,%.6f,%.6f) panelQ=(%.6f,%.6f,%.6f,%.6f) delta=(%.6f,%.6f,%.6f) size=(%.4f,%.4f) image=%dx%d\n",
-                                            h.orientation.x,h.orientation.y,h.orientation.z,h.orientation.w,
-                                            e.orientation.x,e.orientation.y,e.orientation.z,e.orientation.w,
-                                            p.orientation.x,p.orientation.y,p.orientation.z,p.orientation.w,
-                                            q.orientation.x,q.orientation.y,q.orientation.z,q.orientation.w,
-                                            q.position.x-e.position.x,q.position.y-e.position.y,q.position.z-e.position.z,
-                                            quad->size.width,quad->size.height,quad->subImage.imageRect.extent.width,quad->subImage.imageRect.extent.height);
-                                    }
-                                }
-                            }
-                            if(const auto* hitMarker=m_hitMarkerQuad.Prepare(m_session,m_localSpace,m_d3dDevice,m_d3dQueue,
-                                !menuRectActive,hudTracked,hudHead.pose,GetTrackingOriginSerial(),
-                                frameState.predictedDisplayTime,hudEyes?eyeOffsets:nullptr,hudBodyYaw)){
-                                layers[endInfo.layerCount++]=hitMarker;
-                                if(const auto* other=m_hitMarkerQuad.SecondEye())layers[endInfo.layerCount++]=other;
-                            }
                             // NOT WHILE THE SETTINGS PANEL IS OPEN. It is submitted before the panel, but a
                             // compositor that sorts quads by distance (the FPS layer sits at 1.25 m, the
                             // panel at 2.3 m on the test setup) still drew it over the panel. The panel
                             // shows the same statistics itself.
                             if(const auto* metrics=m_framegenOverlay.Prepare(m_session,m_viewSpace,m_d3dDevice,m_d3dQueue,
-                                m_localSpace,hudTracked?&hudHead.pose:nullptr,GetTrackingOriginSerial(),frameState.predictedDisplayTime))
+                                m_localSpace,panelTracked?&panelHead.pose:nullptr,GetTrackingOriginSerial(),frameState.predictedDisplayTime))
                                 if(!cvr::vrui::Visible())layers[endInfo.layerCount++]=metrics;
                             endInfo.layers = layers;
                             if(const auto* panel=m_settingsPanel.Prepare(m_session,m_localSpace,m_d3dDevice,m_d3dQueue)){
                                 layers[endInfo.layerCount++]=panel;
                                 if(const auto* ray=m_settingsPanel.Ray())layers[endInfo.layerCount++]=ray;
                             }
-                            // Separate HUD/metrics quads must not remain visible through closed eyes.
+                            // Separate metrics quads must not remain visible through closed eyes.
                             if (menuBlink > 0.0f || curtainShut) endInfo.layerCount = 1;
                             CVR_DIAGNOSTIC(CyberpunkVR_DebugXrEnds.fetch_add(1, std::memory_order_relaxed));
                             CVR_DIAGNOSTIC(CyberpunkVR_DebugXrEndsWithLayer.fetch_add(1, std::memory_order_relaxed));
@@ -3049,8 +2984,6 @@ DWORD OpenXRManager::FrameThreadMain() {
                                     static_assert(sizeof(layers) / sizeof(layers[0]) - 1 <= LastSubmission::kMaxExtra,
                                                   "the record must hold every layer after the first");
                                 }
-                                if(hudLayer && !menuRectActive)
-                                    CVR_DIAGNOSTIC(CyberpunkVR_HudSubmittedFrames.fetch_add(1,std::memory_order_relaxed));
                                 for(int eye=0;eye<2;++eye)
                                     CVR_DIAGNOSTIC(CyberpunkVR_PoseIdLastSubmit[eye].store(monoPoseIds[eye],std::memory_order_relaxed));
                                 XrMark('E');

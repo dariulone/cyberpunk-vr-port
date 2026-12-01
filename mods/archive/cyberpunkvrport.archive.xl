@@ -63,6 +63,39 @@ resource:
 # while the weapon is alone in the left hand (vr_left_handed, w_<weapon>_left).
 animations:
   - entity:
+      - base\characters\entities\player\player_ma_fpp.ent
+      - base\characters\entities\player\replacer\braindance_replacer.ent
+      - base\characters\entities\player\replacer\johnny_silverhand_replacer.ent
+      - base\characters\entities\player\replacer\tutorial_replacer.ent
+      - ep1\characters\entities\player\player_ma_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_ma_replacer.ent
+      - ep1\characters\entities\player\replacer\kurt_replacer.ent
+      - ep1\characters\entities\player\replacer\theo_replacer.ent
+    component: root
+    set: vrport\lefthanded\pma_baton_left.anims
+    vars: [vr_left_handed, w_melee_baton_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_wa_fpp.ent
+      - base\characters\entities\player\replacer\player_wa_fpp_replacer.ent
+      - ep1\characters\entities\player\player_wa_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_wa_replacer.ent
+      - ep1\characters\entities\player\replacer\bella_replacer.ent
+    component: root
+    set: vrport\lefthanded\pwa_baton_left.anims
+    vars: [vr_left_handed, w_melee_baton_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_wa_fpp.ent
+      - base\characters\entities\player\replacer\player_wa_fpp_replacer.ent
+      - ep1\characters\entities\player\player_wa_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_wa_replacer.ent
+      - ep1\characters\entities\player\replacer\bella_replacer.ent
+    component: root
+    set: vrport\lefthanded\default_melee_weapon_left.anims
+    vars: [vr_left_handed]
+    priority: 196
+  - entity:
       - base\characters\entities\player\player_wa_fpp.ent
       - base\characters\entities\player\replacer\player_wa_fpp_replacer.ent
       - ep1\characters\entities\player\player_wa_fpp_ep1.ent
@@ -1209,7 +1242,204 @@ animations:
       - ep1\characters\entities\player\replacer\kurt_replacer.ent
       - ep1\characters\entities\player\replacer\theo_replacer.ent
     component: root
+    set: vrport\lefthanded\pma_katana_left.anims
+    vars: [vr_left_handed, w_melee_katana_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_wa_fpp.ent
+      - base\characters\entities\player\replacer\player_wa_fpp_replacer.ent
+      - ep1\characters\entities\player\player_wa_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_wa_replacer.ent
+      - ep1\characters\entities\player\replacer\bella_replacer.ent
+    component: root
+    set: vrport\lefthanded\pwa_katana_left.anims
+    vars: [vr_left_handed, w_melee_katana_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_ma_fpp.ent
+      - base\characters\entities\player\replacer\braindance_replacer.ent
+      - base\characters\entities\player\replacer\johnny_silverhand_replacer.ent
+      - base\characters\entities\player\replacer\tutorial_replacer.ent
+      - ep1\characters\entities\player\player_ma_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_ma_replacer.ent
+      - ep1\characters\entities\player\replacer\kurt_replacer.ent
+      - ep1\characters\entities\player\replacer\theo_replacer.ent
+    component: root
+    set: vrport\lefthanded\pma_knife_left.anims
+    vars: [vr_left_handed, knife_thumb_override_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_ma_fpp.ent
+      - base\characters\entities\player\replacer\braindance_replacer.ent
+      - base\characters\entities\player\replacer\johnny_silverhand_replacer.ent
+      - base\characters\entities\player\replacer\tutorial_replacer.ent
+      - ep1\characters\entities\player\player_ma_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_ma_replacer.ent
+      - ep1\characters\entities\player\replacer\kurt_replacer.ent
+      - ep1\characters\entities\player\replacer\theo_replacer.ent
+    component: root
+    set: vrport\lefthanded\pma_knife_left.anims
+    vars: [vr_left_handed, w_melee_knife_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_wa_fpp.ent
+      - base\characters\entities\player\replacer\player_wa_fpp_replacer.ent
+      - ep1\characters\entities\player\player_wa_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_wa_replacer.ent
+      - ep1\characters\entities\player\replacer\bella_replacer.ent
+    component: root
+    set: vrport\lefthanded\pwa_knife_left.anims
+    vars: [vr_left_handed, knife_thumb_override_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_wa_fpp.ent
+      - base\characters\entities\player\replacer\player_wa_fpp_replacer.ent
+      - ep1\characters\entities\player\player_wa_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_wa_replacer.ent
+      - ep1\characters\entities\player\replacer\bella_replacer.ent
+    component: root
+    set: vrport\lefthanded\pwa_knife_left.anims
+    vars: [vr_left_handed, w_melee_knife_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_ma_fpp.ent
+      - base\characters\entities\player\replacer\braindance_replacer.ent
+      - base\characters\entities\player\replacer\johnny_silverhand_replacer.ent
+      - base\characters\entities\player\replacer\tutorial_replacer.ent
+      - ep1\characters\entities\player\player_ma_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_ma_replacer.ent
+      - ep1\characters\entities\player\replacer\kurt_replacer.ent
+      - ep1\characters\entities\player\replacer\theo_replacer.ent
+    component: root
+    set: vrport\lefthanded\pma_one_handed_blunt_dildo_left.anims
+    vars: [vr_left_handed, dildo_left]
+    priority: 123
+  - entity:
+      - base\characters\entities\player\player_wa_fpp.ent
+      - base\characters\entities\player\replacer\player_wa_fpp_replacer.ent
+      - ep1\characters\entities\player\player_wa_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_wa_replacer.ent
+      - ep1\characters\entities\player\replacer\bella_replacer.ent
+    component: root
+    set: vrport\lefthanded\pwa_one_handed_blunt_dildo_left.anims
+    vars: [vr_left_handed, dildo_left]
+    priority: 123
+  - entity:
+      - base\characters\entities\player\player_ma_fpp.ent
+      - base\characters\entities\player\replacer\braindance_replacer.ent
+      - base\characters\entities\player\replacer\johnny_silverhand_replacer.ent
+      - base\characters\entities\player\replacer\tutorial_replacer.ent
+      - ep1\characters\entities\player\player_ma_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_ma_replacer.ent
+      - ep1\characters\entities\player\replacer\kurt_replacer.ent
+      - ep1\characters\entities\player\replacer\theo_replacer.ent
+    component: root
+    set: vrport\lefthanded\pma_one_handed_blunt_left.anims
+    vars: [vr_left_handed, additives_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_ma_fpp.ent
+      - base\characters\entities\player\replacer\braindance_replacer.ent
+      - base\characters\entities\player\replacer\johnny_silverhand_replacer.ent
+      - base\characters\entities\player\replacer\tutorial_replacer.ent
+      - ep1\characters\entities\player\player_ma_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_ma_replacer.ent
+      - ep1\characters\entities\player\replacer\kurt_replacer.ent
+      - ep1\characters\entities\player\replacer\theo_replacer.ent
+    component: root
+    set: vrport\lefthanded\pma_one_handed_blunt_left.anims
+    vars: [vr_left_handed, w_melee_one_hand_blunt_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_wa_fpp.ent
+      - base\characters\entities\player\replacer\player_wa_fpp_replacer.ent
+      - ep1\characters\entities\player\player_wa_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_wa_replacer.ent
+      - ep1\characters\entities\player\replacer\bella_replacer.ent
+    component: root
+    set: vrport\lefthanded\pwa_one_handed_blunt_left.anims
+    vars: [vr_left_handed, additives_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_wa_fpp.ent
+      - base\characters\entities\player\replacer\player_wa_fpp_replacer.ent
+      - ep1\characters\entities\player\player_wa_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_wa_replacer.ent
+      - ep1\characters\entities\player\replacer\bella_replacer.ent
+    component: root
+    set: vrport\lefthanded\pwa_one_handed_blunt_left.anims
+    vars: [vr_left_handed, w_melee_one_hand_blunt_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_ma_fpp.ent
+      - base\characters\entities\player\replacer\braindance_replacer.ent
+      - base\characters\entities\player\replacer\johnny_silverhand_replacer.ent
+      - base\characters\entities\player\replacer\tutorial_replacer.ent
+      - ep1\characters\entities\player\player_ma_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_ma_replacer.ent
+      - ep1\characters\entities\player\replacer\kurt_replacer.ent
+      - ep1\characters\entities\player\replacer\theo_replacer.ent
+    component: root
+    set: vrport\lefthanded\pma_default_melee_weapon_left.anims
+    vars: [vr_left_handed]
+    priority: 196
+  - entity:
+      - base\characters\entities\player\player_ma_fpp.ent
+      - base\characters\entities\player\replacer\braindance_replacer.ent
+      - base\characters\entities\player\replacer\johnny_silverhand_replacer.ent
+      - base\characters\entities\player\replacer\tutorial_replacer.ent
+      - ep1\characters\entities\player\player_ma_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_ma_replacer.ent
+      - ep1\characters\entities\player\replacer\kurt_replacer.ent
+      - ep1\characters\entities\player\replacer\theo_replacer.ent
+    component: root
     set: vrport\lefthanded\pma_default_weapon_left.anims
     vars: [vr_left_handed]
     priority: 196
+  - entity:
+      - base\characters\entities\player\player_ma_fpp.ent
+      - base\characters\entities\player\replacer\braindance_replacer.ent
+      - base\characters\entities\player\replacer\johnny_silverhand_replacer.ent
+      - base\characters\entities\player\replacer\tutorial_replacer.ent
+      - ep1\characters\entities\player\player_ma_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_ma_replacer.ent
+      - ep1\characters\entities\player\replacer\kurt_replacer.ent
+      - ep1\characters\entities\player\replacer\theo_replacer.ent
+    component: root
+    set: vrport\lefthanded\pma_two_handed_blunt_left.anims
+    vars: [vr_left_handed, w_two_hand_blunt_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_wa_fpp.ent
+      - base\characters\entities\player\replacer\player_wa_fpp_replacer.ent
+      - ep1\characters\entities\player\player_wa_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_wa_replacer.ent
+      - ep1\characters\entities\player\replacer\bella_replacer.ent
+    component: root
+    set: vrport\lefthanded\pwa_two_handed_blunt_left.anims
+    vars: [vr_left_handed, w_two_hand_blunt_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_ma_fpp.ent
+      - base\characters\entities\player\replacer\braindance_replacer.ent
+      - base\characters\entities\player\replacer\johnny_silverhand_replacer.ent
+      - base\characters\entities\player\replacer\tutorial_replacer.ent
+      - ep1\characters\entities\player\player_ma_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_ma_replacer.ent
+      - ep1\characters\entities\player\replacer\kurt_replacer.ent
+      - ep1\characters\entities\player\replacer\theo_replacer.ent
+    component: root
+    set: vrport\lefthanded\pma_two_handed_hammer_left.anims
+    vars: [vr_left_handed, w_melee_hammer_left]
+    priority: 124
+  - entity:
+      - base\characters\entities\player\player_wa_fpp.ent
+      - base\characters\entities\player\replacer\player_wa_fpp_replacer.ent
+      - ep1\characters\entities\player\player_wa_fpp_ep1.ent
+      - ep1\characters\entities\player\replacer\assasin_wa_replacer.ent
+      - ep1\characters\entities\player\replacer\bella_replacer.ent
+    component: root
+    set: vrport\lefthanded\pwa_two_handed_hammer_left.anims
+    vars: [vr_left_handed, w_melee_hammer_left]
+    priority: 124
 # <<< left-handed weapon animations

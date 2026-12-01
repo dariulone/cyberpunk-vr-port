@@ -45,6 +45,13 @@ impl NativeBodyHeading {
         self.body = wrap(body_yaw);
         true
     }
+    /// The view put where a camera the game drove left it (a scene's base), the body kept: the head's own yaw, in the
+    /// HMD's orientation all along, stays out of it.
+    pub fn resume_view(&mut self, view: f32) {
+        if self.valid && view.is_finite() {
+            self.view = wrap(view);
+        }
+    }
     pub fn commit(&mut self, body_yaw: f32, native_turn: f32) {
         if !self.valid || !body_yaw.is_finite() || !native_turn.is_finite() {
             return;

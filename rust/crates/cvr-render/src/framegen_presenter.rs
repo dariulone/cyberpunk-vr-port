@@ -189,6 +189,8 @@ struct Frame {
     fov: [xr::Fovf; 2],
     inputs: [Option<InputsRef>; 2],
     lease: Option<Lease>,
+    /// The HUD in its pictures (hud_frame.rs HANDLED | MAIN_SHOWN).
+    hud: u32,
 }
 /// The zeroed pose (the C++ `{}`).
 fn zero_pose() -> xr::Posef {
@@ -222,6 +224,7 @@ impl Default for Frame {
             fov: [fov; 2],
             inputs: [None, None],
             lease: None,
+            hud: 0,
         }
     }
 }
@@ -231,6 +234,8 @@ impl Default for Frame {
 pub struct SelectedOut {
     pub color: [*mut c_void; 2],
     pub synthetic: bool,
+    /// The HUD in the pictures (hud_frame.rs HANDLED | MAIN_SHOWN): none in a generated one.
+    pub hud: u32,
 }
 const _: () = assert!(core::mem::size_of::<SelectedOut>() == 24);
 
@@ -997,6 +1002,8 @@ pub struct CapturedSelectIn {
     pub view_count: u32,
     pub main_eye: u32,
     pub gameplay: bool,
+    /// The HUD in the captured pictures (hud_frame.rs HANDLED | MAIN_SHOWN).
+    pub hud: u32,
 }
 const _: () = assert!(
     core::mem::size_of::<CapturedSelectIn>() == 120
@@ -1084,6 +1091,7 @@ pub unsafe extern "C" fn cvr_xr_framegen_select(
         }
     }
     frame.inputs = inputs;
+    frame.hud = i.hud;
     if core_fg::cvr_framegen_enabled() && frame.identity.inputs {
         let fence = i.submit_fence;
         let mut lease = ReadLease {
@@ -1122,6 +1130,7 @@ pub unsafe extern "C" fn cvr_xr_framegen_select(
             selection.frame.color[1] as *mut c_void,
         ],
         synthetic: selection.synthetic,
+        hud: if selection.synthetic { 0 } else { selection.frame.hud },
     };
     p.last = Some(selection);
     true

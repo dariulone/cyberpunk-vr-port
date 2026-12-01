@@ -8,7 +8,6 @@
 //!   events    the session's life: its events, begun and ended, presence recenters; it owns the session's state
 //!   teardown  the haptic pulse, and the spaces, session, action set and instance destroyed at shutdown
 //!   hud       the panels' yaw-follow: the head's heading, the display clock, the free-look cone and its catch-up
-//!   hud_quad  a HUD channel's quad layer: its swapchain, the canvas copies, the panel's placement
 //!   head      the head on the XR thread: the yaw-only recenter base, the head filters
 //!   hands     the hands' poses: located, made head-relative, their motion, where they point (the aim yaw)
 //!   simulator_recenter  the OpenXR Simulator's Reset View bracketed as an external pose reset
@@ -41,6 +40,7 @@ pub mod calibration;
 pub mod core_handles;
 pub mod cycle;
 pub mod events;
+pub mod eye_gaze;
 pub mod frame;
 // The frame generation's statistics panel as an XR quad (formerly src/Framegen/StatsOverlay.cpp's Prepare and Shutdown).
 pub mod framegen_overlay;
@@ -51,7 +51,6 @@ pub mod head;
 /// The panels' yaw-follow lives in cvr-body (pure, so the test benches link it without the DLL).
 pub use cvr_body::hud;
 pub mod hud_natives;
-pub mod hud_quad;
 pub mod input;
 pub mod manager_init;
 pub mod menu;

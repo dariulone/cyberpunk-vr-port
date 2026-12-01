@@ -729,6 +729,7 @@ fn hidden_area_set_settings(s: crate::hidden_area::Settings) {
 /// `new (p) LiveControlsSubsystems{}` -- every member at its default -- with frame generation's and the VR overlay's
 /// current settings.
 extern "C" fn subsystems_seed(p: *mut c_void) {
+    crate::eye_gaze::seed_pending();
     let mut framegen = cvr_gpu::framegen_core::Settings::default();
     cvr_gpu::framegen_core::cvr_framegen_get_settings(&mut framegen);
     let mut overlay = cvr_body::vr_overlay::Settings::default();
@@ -756,7 +757,10 @@ extern "C" fn subsystems_apply(which: i32, p: *const c_void) {
         match which {
             0 => cvr_settings::hud_layout::cvr_hud_layout_set_settings(s.hud_elements.as_ptr()),
             1 => cvr_gpu::framegen_core::cvr_framegen_set_settings(&s.framegen),
-            2 => crate::foveated::cvr_foveated_set_settings(s.foveated),
+            2 => {
+                crate::foveated::cvr_foveated_set_settings(s.foveated);
+                crate::eye_gaze::apply_pending();
+            }
             3 => crate::fixed_vrs::cvr_vrs_set_settings(s.vrs),
             4 => hidden_area_set_settings(s.hidden_area),
             5 => cvr_body::vr_overlay::cvr_vrui_set_settings(&s.overlay),
@@ -766,7 +770,9 @@ extern "C" fn subsystems_apply(which: i32, p: *const c_void) {
 }
 
 /// The value's destructor: its members are plain data.
-extern "C" fn subsystems_drop(_: *mut c_void) {}
+extern "C" fn subsystems_drop(_: *mut c_void) {
+    crate::eye_gaze::clear_pending();
+}
 
 /// One settings line parsed into one subsystem's settings (indices as subsystems_apply's); false when it is not that
 /// subsystem's (formerly src/Core/LiveControlsParse.cpp's; tools/vrik_tests keep that one).
@@ -784,7 +790,7 @@ pub unsafe extern "C" fn cvr_cpp_settings_parse_subsystem(which: i32, line: *con
         match which {
             0 => cvr_settings::hud_layout::cvr_hud_layout_parse(line, s.hud_elements.as_mut_ptr()),
             1 => cvr_gpu::framegen_core::cvr_framegen_parse_setting(line, &mut s.framegen),
-            2 => crate::foveated::cvr_foveated_parse_setting(line, &mut s.foveated),
+            2 => crate::foveated::cvr_foveated_parse_setting(line, &mut s.foveated) || crate::eye_gaze::parse_setting(line),
             3 => crate::vrs::cvr_vrs_parse_setting(line, &mut s.vrs),
             4 => crate::hidden_area::cvr_hidden_area_parse_setting(line, &mut s.hidden_area),
             5 => cvr_body::vr_overlay::cvr_vrui_parse_setting(line, &mut s.overlay),

@@ -48,6 +48,40 @@ fn heading() -> std::sync::MutexGuard<'static, NativeBodyHeading> {
     HEADING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The body's turn away from the view (body - view: how far the head-led body turned with the player's own head) as
+/// last read on foot, with the player and the tracking origin it was read for. It outlives the heading's reset: a
+/// camera the game takes over next (a scene, an interaction) starts from the body's yaw, the head's own yaw is in
+/// the view already, so that camera's base leaves this turn out.
+static LAST_OFFSET: Mutex<Option<(usize, u64, f32)>> = Mutex::new(None);
+
+/// The body's turn away from the view as last read on foot, for this player and tracking origin (None for another
+/// player or after the runtime recentred).
+pub fn last_body_offset(owner: usize, origin: u64) -> Option<f32> {
+    match *LAST_OFFSET.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((o, g, offset)) if owner != 0 && o == owner && g == origin => Some(offset),
+        _ => None,
+    }
+}
+
+/// The turn a camera the game took left out of its base (PatchCamera's), held until the heading is back: the heading
+/// starts again from it, its view the body's yaw less that turn -- where the scene's base left the view. Started from
+/// the body's yaw alone, the view turned by the head's own yaw at the scene's end (a player turned round in the room
+/// saw the world spin past behind V, 2026-11-30).
+static RESUME: Mutex<Option<(usize, u64, f32)>> = Mutex::new(None);
+
+/// Held (Some) while the game's camera has the turn left out (a scene, a vehicle's seat), cleared (None) once the
+/// heading is back.
+pub fn hold_resume(resume: Option<(usize, u64, f32)>) {
+    *RESUME.lock().unwrap_or_else(|e| e.into_inner()) = resume;
+}
+/// The turn a camera the game took leaves out of the view's base, while held (the scene and up to the heading's return).
+pub fn resume_offset(owner: usize, origin: u64) -> Option<f32> {
+    match *RESUME.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((o, g, offset)) if owner != 0 && o == owner && g == origin => Some(offset),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct PendingTurn {
     adapter: usize,
@@ -97,7 +131,13 @@ pub unsafe extern "C" fn cvr_body_heading_motion(provider: *mut c_void, position
     let Some(native_turn) = yaw_of(&r) else { return };
     let offset = {
         let mut h = heading();
+        let fresh = !h.matches(owner, origin);
         h.observe(owner, origin, before);
+        if fresh {
+            if let Some(taken) = resume_offset(owner, origin) {
+                h.resume_view(before - taken);
+            }
+        }
         h.offset()
     };
     let step = if CyberpunkVR_DebugBodyHeadingSkip != 0 { 0.0 } else { cvr_body_yaw_follow_step(offset) };
@@ -232,6 +272,7 @@ pub unsafe extern "C" fn cvr_body_read_tracking_yaw(yaw: *mut f32) -> bool {
         return false;
     }
     *yaw = h.view();
+    *LAST_OFFSET.lock().unwrap_or_else(|e| e.into_inner()) = Some((owner, origin, h.offset()));
     true
 }
 #[no_mangle]

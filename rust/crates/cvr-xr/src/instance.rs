@@ -129,6 +129,7 @@ pub unsafe extern "C" fn cvr_xr_create_instance(out: *mut InstanceSetup) -> bool
         } else {
             properties.clear();
         }
+        crate::eye_gaze::choose_extensions(&properties, &mut extensions);
         let mut optional = [core::ptr::null::<c_char>(); 8];
         let added = cvr_cpp_xr_optional_extensions(properties.as_ptr(), properties.len() as u32, optional.as_mut_ptr(), optional.len() as u32);
         extensions.extend_from_slice(&optional[..(added as usize).min(optional.len())]);
@@ -218,6 +219,7 @@ pub unsafe extern "C" fn cvr_xr_create_instance(out: *mut InstanceSetup) -> bool
                 (sys.tracking_properties.orientation_tracking != xr::FALSE) as i32
             );
         }
+        crate::eye_gaze::inspect_system(instance, system);
 
         let mut view_count = 0u32;
         let stereo = xr::ViewConfigurationType::PRIMARY_STEREO;

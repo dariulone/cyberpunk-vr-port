@@ -87,6 +87,7 @@ pub unsafe extern "system" fn set_targets(list: List, count: u32, handles: *cons
             }
         }
         cvr_capture_om_observe(count, handles, depth);
+        crate::hud_frame::target_bound(list, count, handles, ctx.node(), ctx.side);
         if !handles.is_null()
             && count != 0
             && ctx.active_view_known
@@ -155,6 +156,7 @@ pub unsafe extern "system" fn resource_barrier(list: List, count: u32, barriers:
                 cvr_lh_hidden_plain_barriers(true, list, count, barriers, ctx.side, node, clear);
             }
             crate::rate_foveation::note_barriers(list, count, barriers.cast());
+            crate::hud_frame::note_barriers(list, count, barriers.cast());
             cvr_lh_barriers(2, list, count, barriers);
         }
         cvr_lh_barriers(3, list, count, barriers);

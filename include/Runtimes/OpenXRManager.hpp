@@ -24,7 +24,8 @@ struct AsymEyeWindows { cvr::projection::EyeWindow eye[2]; };
 #include "Render/SharpenPass.hpp"
 #include "Render/ColorBlit.hpp"
 #include "Render/SrgbToLinearPass.hpp"
-#include "Runtimes/HudQuad.hpp"
+#include "Runtimes/HudFollow.hpp"
+#include "Render/HudPanel.hpp"
 #include "Render/IntroOverlay.hpp"
 #include "Render/LoadingScreen.hpp"
 #include "Runtimes/RoomscaleMovement.hpp"
@@ -1171,10 +1172,7 @@ public:
     // The loading screen, for the capture's services (src/Runtimes/OpenXRCapture.cpp).
     cvr::loading::Screen& LoadingScreenForRust() { return m_loadingScreen; }
     // The cycle's objects as their Rust handles, for the frame loop (rust/crates/cvr-render/src/xr_manager_loop.rs).
-    void FrameObjectsForRust(void** quads, void** framegenOverlay, void** settingsPanel) const {
-        const void* held[5] = {m_hudQuad.Raw(), m_interactionQuad.Raw(), m_basiliskQuad.Raw(), m_surveillanceQuad.Raw(),
-                               m_hitMarkerQuad.Raw()};
-        for (int q = 0; q < 5; ++q) quads[q] = const_cast<void*>(held[q]);
+    void FrameObjectsForRust(void** framegenOverlay, void** settingsPanel) const {
         *framegenOverlay = m_framegenOverlay.Raw();
         *settingsPanel = m_settingsPanel.Raw();
     }
@@ -1564,8 +1562,8 @@ private:
     // allocator still busy, no snapshot, a failed acquire). An end with no layer is not "hold the last
     // frame": the OpenXR simulator wipes its view to black on one, and a headset runtime shows nothing.
     // The layers name swapchains whose last RELEASED image is still that frame's, so they are valid as
-    // they stand; the HUD quads are pointers to their own layer structs, unchanged while no Prepare
-    // runs, which is why the record is dropped the moment one does (OpenXRFrameLoop.cpp).
+    // they stand; the optional panels (statistics, settings) are pointers to their own layer structs, unchanged
+    // while no Prepare runs, which is why the record is dropped the moment one does (OpenXRFrameLoop.cpp).
     struct LastSubmission {
         bool valid = false;
         bool menuQuad = false;
@@ -1587,7 +1585,7 @@ private:
     // ~0.25 ms of GPU a cycle at 2648x2864 on an RTX 3060). A cycle whose frame is the one copied last skips the
     // acquire, the copies and the release: its layers name the same swapchains, and xrEndFrame composites each
     // swapchain's most recently released image (OpenXR 1.0/1.1, xrReleaseSwapchainImage / xrEndFrame), which holds
-    // this frame already. Everything else of the cycle (poses, HUD quads, menus) runs as before.
+    // this frame already. Everything else of the cycle (poses, optional panels, menus) runs as before.
     // CyberpunkVR_XrReuseImages 0 copies every cycle (A/B).
     struct LastCopy {
         bool valid = false;
@@ -2209,11 +2207,6 @@ private:
     // whenever no menu is active. Frame-thread only.
     //   Quad path: shared HUD follow policy, including a delayed catch-up after a turn.
     //   Projection path: m_menuEyePoses[] latched, re-latched (snap) past the threshold.
-    cvr::hud::Quad m_hudQuad;
-    cvr::hud::Quad m_interactionQuad{cvr::hud::Channel::Interaction};
-    cvr::hud::Quad m_basiliskQuad{cvr::hud::Channel::Basilisk};
-    cvr::hud::Quad m_surveillanceQuad{cvr::hud::Channel::Surveillance};
-    cvr::hud::Quad m_hitMarkerQuad{cvr::hud::Channel::HitMarker};
     cvr::vrui::Panel m_settingsPanel;
 #if CVR_RUST_VRIK
     cvr::hud::Follow& m_menuFollow = cvr_xr_menu_shared()->follow;

@@ -348,7 +348,8 @@ unsafe extern "system" fn get_cursor_info(info: *mut CURSORINFO) -> i32 {
 unsafe extern "system" fn clip_cursor(rect: *const RECT) -> i32 {
     let original = orig::<ClipCursorFn>(&ORIG_CLIP_CURSOR);
     let call = |r: *const RECT| original.map_or(0, |f| f(r));
-    if launcher_open() {
+    // The launcher's dialog, and the free desktop window (cvr_settings::desktop_window): never confined.
+    if launcher_open() || cvr_settings::desktop_window::releases_cursor() {
         return call(core::ptr::null());
     }
     if verbose() {
@@ -450,6 +451,9 @@ unsafe extern "system" fn get_window_rect(hwnd: HWND, rect: *mut RECT) -> i32 {
 }
 /// The game's window in the automatic mode (no window size of its own in the launcher).
 unsafe fn is_automatic_game_window(hwnd: HWND) -> bool {
+    if cvr_settings::desktop_window::free() {
+        return false;
+    }
     let forced = GetForcedWindowWidth();
     !hwnd.is_null() && hwnd == game_hwnd() && (forced == 0 || forced == GetForcedDisplayModeWidth())
 }
@@ -475,8 +479,14 @@ unsafe fn place(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32, i32, i32)> {
     }
     None
 }
+/// The free desktop window is the player's: the game's own moves and resizes of it are dropped, the rest kept.
+fn players_window(hwnd: HWND) -> bool {
+    cvr_settings::desktop_window::free() && !hwnd.is_null() && hwnd == game_hwnd()
+}
 unsafe extern "system" fn set_window_pos(hwnd: HWND, after: HWND, mut x: i32, mut y: i32, mut cx: i32, mut cy: i32, mut flags: u32) -> i32 {
-    if flags & SWP_NOSIZE == 0 {
+    if players_window(hwnd) {
+        flags |= SWP_NOMOVE | SWP_NOSIZE;
+    } else if flags & SWP_NOSIZE == 0 {
         if let Some((px, py, w, h)) = place(hwnd, cx, cy) {
             (x, y, cx, cy) = (px, py, w, h);
             flags &= !SWP_NOMOVE;
@@ -485,6 +495,9 @@ unsafe extern "system" fn set_window_pos(hwnd: HWND, after: HWND, mut x: i32, mu
     orig::<SetWindowPosFn>(&ORIG_SET_WINDOW_POS).map_or(0, |f| f(hwnd, after, x, y, cx, cy, flags))
 }
 unsafe extern "system" fn move_window(hwnd: HWND, mut x: i32, mut y: i32, mut w: i32, mut h: i32, repaint: i32) -> i32 {
+    if players_window(hwnd) {
+        return 1;
+    }
     if let Some((px, py, pw, ph)) = place(hwnd, w, h) {
         (x, y, w, h) = (px, py, pw, ph);
     }
@@ -651,7 +664,7 @@ unsafe fn clamped_client_rect(hwnd: HWND) -> Option<RECT> {
 #[no_mangle]
 pub unsafe extern "C" fn cvr_os_input_update_cursor_capture(hwnd: HWND) {
     let clipped = &mut *cvr_cpp_cursor_clipped();
-    if launcher_open() || cvr_cpp_overlay_visible() {
+    if launcher_open() || cvr_cpp_overlay_visible() || cvr_settings::desktop_window::releases_cursor() {
         if *clipped {
             set_physical_cursor_clip(core::ptr::null());
             *clipped = false;

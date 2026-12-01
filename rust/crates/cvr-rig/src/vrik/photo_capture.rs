@@ -1,15 +1,24 @@
 //! PhotoModeCapture (formerly src/Hooks/PhotoModeCapture.cpp; the policy's C++ header stays for
-//! tools/photo_capture_tests): a Photo Mode capture is taken at the VR window's size rather than the engine's, and its
-//! readback is not clamped to 3840x2160 when it is exactly that size. The capture-size query (2.5 sub_1420B5AE0) is
-//! detoured to src/Hooks/PhotoCaptureClampThunk.asm's register-neutral CvrPhotoSizeDetour (the native query first, then
-//! `CvrPhotoSizePolicy`), and only the readback's call of the clamp (exe+0x20B5BDD) goes through CvrPhotoClampDetour
-//! (`CvrPhotoClampSkip`, else the native clamp): the clamp's own entry stays untouched for the world widgets that call
-//! it with live R8/R9. The exports and the registration (Boot, 86) stay in src/Hooks/PhotoModeCapture.cpp.
+//! tools/photo_capture_tests): a Photo Mode capture is taken at the size the VR view renders at, and its readback is not
+//! clamped to 3840x2160 when it is exactly that size.
+//!
+//! IN 2.5 A CAPTURE RENDERS ONLY ONCE ITS VIEW HAS THE CAPTURE'S SIZE: the view producer (sub_1403D6EB0) compares the
+//! size query's answer with its frame's size and, while they differ, asks the viewport to resize and renders nothing.
+//! The VR view keeps its own size, so a photo at the game's size (1920x1080 for mode 7) never rendered: no frame was
+//! presented again and the photo's file stayed empty -- the game locked on "take a photo" (2026-11-30). The producer is
+//! detoured to note its frame's size for its thread, and the size query (sub_1420B5AE0, through
+//! src/Hooks/PhotoCaptureClampThunk.asm's register-neutral CvrPhotoSizeDetour: the native query first, then
+//! `CvrPhotoSizePolicy`) answers an active capture with it. Only the readback's call of the clamp (exe+0x20B5BDD) goes
+//! through CvrPhotoClampDetour (`CvrPhotoClampSkip`, else the native clamp): the clamp's own entry stays untouched for
+//! the world widgets that call it with live R8/R9. The exports and the registration (Boot, 86) stay in
+//! src/Hooks/PhotoModeCapture.cpp.
 //!
 //! Also PatchBuffer (formerly src/Hooks/PatchBuffer.cpp): an observer of the engine's float buffer copy, registered but
 //! off (its tracer constant is 0).
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
+use cvr_engine::addresses::rva::VIEW_PRODUCER_RVA;
 use cvr_engine::code::{find_pattern, image_base, read, read_bytes};
 use cvr_engine::hooks::{install_chain, Detour};
 use cvr_engine::trampoline::{allocate, patch_jump, Code};
@@ -36,46 +45,56 @@ extern "system" {
 pub static mut CvrPhotoClampOriginal: usize = 0;
 #[no_mangle]
 pub static mut CvrPhotoSizeOriginal: *mut c_void = core::ptr::null_mut();
+static mut VIEW_PRODUCER_ORIGINAL: *mut c_void = core::ptr::null_mut();
 
-/// Native request types written by RVA 1D87940: Photo Mode 1, the savegame screenshot 3 (the +1C0 active byte shared).
-const PHOTO_MODE_REQUEST: u32 = 1;
+/// The capture's type (+1C4): the savegame screenshot (3) takes its own path, at the queried size and without a resize.
+const SAVEGAME_REQUEST: u32 = 3;
 /// The readback's call of the clamp returns here.
 const READBACK_CLAMP_RETURN: usize = 0x20B5BE2;
 const CLAMP_RVA: usize = 0x27FEB44;
+const VIEW_PRODUCER_BYTES: &str = "48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57";
+
+thread_local! {
+    /// The frame size of the view the producer on this thread is rendering ([0, 0] outside it).
+    static VIEW_SIZE: Cell<[u32; 2]> = const { Cell::new([0, 0]) };
+}
 
 fn diagnostics() -> bool {
     // SAFETY: a plain read of the C++ half's flag.
     unsafe { CyberpunkVR_RuntimeDiagnostics != 0 }
 }
-/// The renderer's current capture's type (0 when there is none).
-fn current_capture_type() -> u32 {
-    let base = image_base();
-    let renderer = read::<usize>(base + 0x3BBFB38).unwrap_or(0);
-    if renderer == 0 {
-        return 0;
-    }
-    let capture = read::<usize>(renderer + 0x320).unwrap_or(0);
-    if capture == 0 {
-        return 0;
-    }
-    read::<u32>(capture + 0x1C4).unwrap_or(0)
+
+/// The view producer sub_1403D6EB0 (viewport, frame, context): the frame's size (its first two words) noted for the
+/// size query and the readback's clamp it calls.
+unsafe extern "C" fn view_producer(viewport: usize, frame: usize, context: usize) -> u64 {
+    // SAFETY: the trampoline the install wrote, called with the engine's own arguments.
+    let original: unsafe extern "C" fn(usize, usize, usize) -> u64 = unsafe { core::mem::transmute(VIEW_PRODUCER_ORIGINAL) };
+    let size = read::<[u32; 2]>(frame).unwrap_or([0, 0]);
+    let outer = VIEW_SIZE.replace(size);
+    // SAFETY: as above.
+    let result = unsafe { original(viewport, frame, context) };
+    VIEW_SIZE.set(outer);
+    result
 }
 
-/// From CvrPhotoClampDetour with the clamp's width and height: true skips the clamp (a Photo Mode readback of exactly
-/// the VR window's size).
+/// From CvrPhotoClampDetour with the clamp's width and height: true skips the clamp (a capture's readback of exactly the
+/// size its view renders at).
 #[no_mangle]
 pub unsafe extern "C" fn CvrPhotoClampSkip(width: *mut u32, height: *mut u32) -> bool {
-    let (vw, vh) = (GetForcedWindowWidth(), GetForcedWindowHeight());
-    let (Some(w), Some(h)) = (width.as_ref(), height.as_ref()) else {
+    // SAFETY: the clamp's two operands, or null.
+    let (Some(w), Some(h)) = (unsafe { width.as_ref() }, unsafe { height.as_ref() }) else {
         return false;
     };
-    let preserve = current_capture_type() == PHOTO_MODE_REQUEST && vw != 0 && vh != 0 && *w == vw && *h == vh;
+    let [vw, vh] = VIEW_SIZE.get();
+    let preserve = vw != 0 && vh != 0 && *w == vw && *h == vh;
     if preserve && diagnostics() {
-        CyberpunkVR_PhotoCaptureClampOverrides.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: an exported counter.
+        unsafe { CyberpunkVR_PhotoCaptureClampOverrides.fetch_add(1, Ordering::Relaxed) };
     }
     preserve
 }
-/// From CvrPhotoSizeDetour after the native query: an active Photo Mode request's size becomes the VR window's.
+/// From CvrPhotoSizeDetour after the native query: an active capture's size becomes the size its view renders at (the VR
+/// window's outside the producer), so the producer renders it instead of waiting for a resize that never comes.
 #[no_mangle]
 pub unsafe extern "C" fn CvrPhotoSizePolicy(capture: usize, size: *mut [u32; 2], requested: bool) {
     if !requested || size.is_null() {
@@ -84,14 +103,21 @@ pub unsafe extern "C" fn CvrPhotoSizePolicy(capture: usize, size: *mut [u32; 2],
     let (Some(active), Some(ty)) = (read::<u8>(capture + 0x1C0), read::<u32>(capture + 0x1C4)) else {
         return;
     };
-    if active == 0 || ty != PHOTO_MODE_REQUEST {
+    if active == 0 || ty == SAVEGAME_REQUEST {
         return;
     }
-    let (w, h) = (GetForcedWindowWidth(), GetForcedWindowHeight());
-    if w != 0 && h != 0 && ((*size)[0] != w || (*size)[1] != h) {
-        *size = [w, h];
-        if diagnostics() {
-            CyberpunkVR_PhotoCaptureSizeOverrides.fetch_add(1, Ordering::Relaxed);
+    let [w, h] = match VIEW_SIZE.get() {
+        [w, h] if w != 0 && h != 0 => [w, h],
+        // SAFETY: the C++ half's size queries.
+        _ => unsafe { [GetForcedWindowWidth(), GetForcedWindowHeight()] },
+    };
+    // SAFETY: the query's out value, checked above.
+    unsafe {
+        if w != 0 && h != 0 && ((*size)[0] != w || (*size)[1] != h) {
+            *size = [w, h];
+            if diagnostics() {
+                CyberpunkVR_PhotoCaptureSizeOverrides.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -129,14 +155,24 @@ pub unsafe extern "C" fn cvr_hook_photo_mode_capture_install() -> bool {
     core::ptr::copy_nonoverlapping(jump.as_ptr(), relay as *mut u8, jump.len());
     FlushInstructionCache(GetCurrentProcess(), relay as *const c_void, 14);
     CvrPhotoClampOriginal = clamp;
-    let detours = [Detour {
-        name: "capture size query sub_1420B5AE0",
-        target,
-        absolute: true,
-        detour: CvrPhotoSizeDetour as *const c_void,
-        original: &raw mut CvrPhotoSizeOriginal,
-        expect: None,
-    }];
+    let detours = [
+        Detour {
+            name: "capture size query sub_1420B5AE0",
+            target,
+            absolute: true,
+            detour: CvrPhotoSizeDetour as *const c_void,
+            original: &raw mut CvrPhotoSizeOriginal,
+            expect: None,
+        },
+        Detour {
+            name: "view producer sub_1403D6EB0",
+            target: VIEW_PRODUCER_RVA,
+            absolute: false,
+            detour: view_producer as *const c_void,
+            original: &raw mut VIEW_PRODUCER_ORIGINAL,
+            expect: Some(VIEW_PRODUCER_BYTES),
+        },
+    ];
     if install_chain("photo-mode-capture", &detours).is_err() {
         return false;
     }
@@ -157,7 +193,7 @@ pub unsafe extern "C" fn cvr_hook_photo_mode_capture_install() -> bool {
         return false;
     }
     FlushInstructionCache(GetCurrentProcess(), call as *const c_void, 5);
-    super::env::log("[photo-capture] readback-only clamp call installed; native UI clamp untouched\n");
+    super::env::log("[photo-capture] captures at the view's size, readback-only clamp call installed; native UI clamp untouched\n");
     true
 }
 

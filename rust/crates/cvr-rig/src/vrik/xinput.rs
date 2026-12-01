@@ -316,6 +316,16 @@ pub static PRIMARY_WEAPON_REVISION: AtomicU64 = AtomicU64::new(0);
 /// The physics hands' finger-layer trace (main's cvr::physhands::Tracing, the PhysHands settings' trace=1): the right
 /// grip's published reason is logged while it is on. Set by the physics hands' settings.
 pub static PHYSHANDS_TRACE: AtomicBool = AtomicBool::new(false);
+/// The controllers' buttons as they mean to the game (left-handed mode's trade applied), published by every merge
+/// before a VR menu or UI capture masks them: the tick count in the high half, the XInput button bits in the low.
+pub static MENU_FACE_BUTTONS: AtomicU64 = AtomicU64::new(0);
+/// Whether these gamepad buttons (XINPUT_GAMEPAD bits) are held now: a merge within the last quarter second saw them.
+pub fn face_buttons_held(mask: u16) -> bool {
+    let v = MENU_FACE_BUTTONS.load(Ordering::Relaxed);
+    // SAFETY: a plain kernel32 call.
+    let now = unsafe { GetTickCount() };
+    now.wrapping_sub((v >> 32) as u32) < 250 && (v as u16) & mask == mask
+}
 
 #[no_mangle]
 pub extern "C" fn cvr_input_publish_scanner_vision(state: i32) {
@@ -547,6 +557,8 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     if left_handed {
         vr = mirrored(vr, lc.left_handed_bindings);
     }
+    // the face buttons as the game means them, before a VR capture masks them (the VR menu's own holds read them)
+    MENU_FACE_BUTTONS.store(u64::from(GetTickCount()) << 32 | u64::from(vr.buttons), Ordering::Relaxed);
     if cvr_cpp_reach_use_held() {
         vr.buttons |= 0x4000;
     }

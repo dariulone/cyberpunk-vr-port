@@ -6,27 +6,19 @@ cmake --build build/hud-tests --config Release
 ctest --test-dir build/hud-tests -C Release --output-on-failure
 ```
 
-The 33 C++ checks run production follow math, ColorBlit, panel capture and XR quad
-code. D3D12 uses WARP; XR lifecycle is mocked, including a wait timeout and capture
-serials with identical timestamps. Pixel readback checks all 64 sprite descriptors,
-placement, transparent margins, tint and alpha, plus the native gain and shadow.
-Held frames cannot be reused. Additional cases exercise stereo cancellation with
-moving head poses, asymmetric and canted eye projections, body follow, precise display time, vertical look, layout latching,
-per-element transforms and settings round trips.
+The C++ checks run production follow math, ColorBlit and panel capture code. D3D12
+uses WARP. Pixel readback checks all 64 sprite descriptors, placement, transparent
+margins, tint and alpha, plus the native gain and shadow. Held frames cannot be
+reused. Additional cases exercise vertical look, layout latching, per-element
+transforms and settings round trips. Where the panels stand and how they are drawn
+is Rust's (cvr-body hud_place, cvr-gpu space_quad, cvr-render hud_frame), tested by
+`cargo test` there.
 
 Delayed follow is enabled for menu and HUD head-follow mode: a yaw offset strictly
 above 10 degrees and below the configured cone follows after three seconds at
 rest (0.5-degree jitter tolerance). Tests cover continued turning, strict angle
-limits, wrapping, slow frames, tracking loss/recenter and actual HUD quad wiring.
+limits, wrapping, slow frames and tracking loss/recenter.
 The FPS overlay keeps the original cone behavior without delayed follow.
-The diagnostic snapshot test verifies that DEBUG off stops snapshot writes while
-the HUD still renders and follows. Live motion probes require launcher DEBUG or
-`CyberpunkVR_RuntimeDiagnostics`; frozen counters are not tracking evidence.
-The interaction channel checks texture/readiness isolation and its own90-degree
-head cone, with no3-second catch-up and no dependency on main HUD body mode.
-Its loot case publishes visible-content metadata with the captured frame, uses
-the default10-degree loot cone, and restores the ordinary interaction cone when
-loot closes. Reopening loot catches up smoothly without resetting the anchor.
 Subtitles remain in Main; world interaction/dialog choices use Interaction, while
 ordinary button hints remain in Main. Bounds fixtures initialize the converted
 interaction window and extend the subtitle crop to include a negative mainPanel

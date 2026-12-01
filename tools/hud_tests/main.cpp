@@ -4,9 +4,7 @@
 extern "C" { int CyberpunkVR_RuntimeDiagnostics=0; }
 #include "Render/ColorBlit.hpp"
 #include "Render/HudPanel.hpp"
-#include "Runtimes/HudQuad.hpp"
 #include "Anim/WheelGrab.hpp"
-#include "Runtimes/OpenXRManager.hpp"
 #include "Runtimes/HudClearance.hpp"
 namespace cvr::anim { bool WheelReadMinimapAnchor(uint64_t,cvr::hud::VehicleMinimapAnchor&) {return false;} }
 // Standalone panel tests have no game-world depth query or tracked hands.
@@ -17,10 +15,7 @@ namespace cvr::hud::clearance {
 float Published(uint64_t) {return kFree;}
 float GrowFactor(float,float,float) {return 1;}
 }
-OpenXRManager& OpenXRManager::Get() {std::abort();}
-bool OpenXRManager::GetHandPose(int,OpenXRHeadPose*) const {return false;}
 #include "Render/GpuStageProfile.hpp"
-extern "C" { extern cvr::hud::PoseDebug CyberpunkVR_HudPoseDebug; extern std::atomic<uint32_t> CyberpunkVR_HudPoseDebugSeq; }
 #include "Core/LiveControls.hpp"
 #include "Runtimes/HudLayout.hpp"
 #include "Runtimes/HudCrop.hpp"
@@ -55,43 +50,6 @@ ComPtr<ID3D12Resource> testHudConstants,testFrameConstants;
 extern "C" ID3D12Resource* CyberpunkVR_GetFrameConstantBuffer() {return testFrameConstants.Get();}
 extern "C" ID3D12Resource* CyberpunkVR_GetHudConstantBuffer() {return testHudConstants.Get();}
 extern "C" ID3D12Resource* CyberpunkVR_GetHudExposureBuffer() {return nullptr;}
-namespace xrtest {
-ID3D12Device* device=nullptr;
-ComPtr<ID3D12Resource> image;
-bool acquired=false,waited=false,timeout=false;
-int acquireCalls=0,releaseCalls=0;
-}
-extern "C" {
-XRAPI_ATTR XrResult XRAPI_CALL xrEnumerateSwapchainFormats(XrSession,uint32_t cap,uint32_t* count,int64_t* values) {
-    *count=1;if(cap)values[0]=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;return XR_SUCCESS;
-}
-XRAPI_ATTR XrResult XRAPI_CALL xrCreateSwapchain(XrSession,const XrSwapchainCreateInfo* info,XrSwapchain* out) {
-    D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=info->width;d.Height=info->height;
-    d.DepthOrArraySize=1;d.MipLevels=1;d.SampleDesc.Count=1;d.Format=DXGI_FORMAT_R8G8B8A8_TYPELESS;d.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    if(FAILED(xrtest::device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_RENDER_TARGET,nullptr,IID_PPV_ARGS(&xrtest::image))))return XR_ERROR_RUNTIME_FAILURE;
-    *out=reinterpret_cast<XrSwapchain>(1);return XR_SUCCESS;
-}
-XRAPI_ATTR XrResult XRAPI_CALL xrEnumerateSwapchainImages(XrSwapchain,uint32_t cap,uint32_t* count,XrSwapchainImageBaseHeader* images) {
-    *count=1;if(cap)reinterpret_cast<XrSwapchainImageD3D12KHR*>(images)->texture=xrtest::image.Get();return XR_SUCCESS;
-}
-XRAPI_ATTR XrResult XRAPI_CALL xrAcquireSwapchainImage(XrSwapchain,const XrSwapchainImageAcquireInfo*,uint32_t* index) {
-    if(xrtest::acquired)return XR_ERROR_CALL_ORDER_INVALID;
-    xrtest::acquired=true;xrtest::waited=false;++xrtest::acquireCalls;*index=0;return XR_SUCCESS;
-}
-XRAPI_ATTR XrResult XRAPI_CALL xrWaitSwapchainImage(XrSwapchain,const XrSwapchainImageWaitInfo*) {
-    if(!xrtest::acquired)return XR_ERROR_CALL_ORDER_INVALID;
-    if(xrtest::timeout){xrtest::timeout=false;return XR_TIMEOUT_EXPIRED;}
-    xrtest::waited=true;return XR_SUCCESS;
-}
-XRAPI_ATTR XrResult XRAPI_CALL xrReleaseSwapchainImage(XrSwapchain,const XrSwapchainImageReleaseInfo*) {
-    if(!xrtest::acquired || !xrtest::waited)return XR_ERROR_CALL_ORDER_INVALID;
-    xrtest::acquired=false;++xrtest::releaseCalls;return XR_SUCCESS;
-}
-XRAPI_ATTR XrResult XRAPI_CALL xrDestroySwapchain(XrSwapchain) {xrtest::image.Reset();xrtest::acquired=false;return XR_SUCCESS;}
-}
-
-
 struct Gpu {
     ComPtr<ID3D12Device> device; ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator; ComPtr<ID3D12GraphicsCommandList> cmd;
@@ -128,14 +86,10 @@ struct Gpu {
     }
 };
 
-void GpuTest(bool leases, const std::string& quadCase = "") {
-    // These cases exercise angular/infinity placement, regardless of the
-    // configured default for ordinary finite-depth HUD panels.
-    if(quadCase=="gpu_quad_basilisk" || quadCase=="gpu_quad_recenter" ||
-       quadCase=="gpu_quad_alignment" || quadCase=="gpu_quad_projection")g_liveControls.xrHudStereoDepth=0;
+void GpuTest(bool leases, const std::string& gpuCase = "") {
     Gpu gpu;
-    const bool styleCase=quadCase=="gpu_style";
-    const bool windshieldCase=quadCase=="gpu_windshield";
+    const bool styleCase=gpuCase=="gpu_style";
+    const bool windshieldCase=gpuCase=="gpu_windshield";
     testHudConstants=gpu.Buffer(512,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
     testFrameConstants=gpu.Buffer(512,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
     void* constants=nullptr;Hr(testHudConstants->Map(0,nullptr,&constants));std::memset(constants,0,512);
@@ -163,7 +117,7 @@ void GpuTest(bool leases, const std::string& quadCase = "") {
         snapshot->sprites.push_back(sprite);uploads.push_back(upload);
     }
     gpu.Submit();
-    if(quadCase=="gpu_idle_sources") {
+    if(gpuCase=="gpu_idle_sources") {
         for(unsigned mode=0;mode<3;++mode) {
             const auto channel=cvr::hud::Channel::VehicleMinimap;
             auto active=std::make_shared<cvr::hud::Snapshot>(*snapshot);
@@ -184,7 +138,7 @@ void GpuTest(bool leases, const std::string& quadCase = "") {
             Check(keptWhilePending,"inactive channel released source textures before GPU completion");
             Check(sourceOwner.expired(),"inactive channel retained completed native source textures until slot reuse");
             Check(heldOutput && heldOutput->canvas && heldOutput->canvas->GetDesc().Width==128,
-                "source retirement revoked an XR consumer's output canvas");
+                "source retirement revoked a consumer's output canvas");
             cvr::hud::Shutdown(channel);
         }
         testHudConstants.Reset();testFrameConstants.Reset();return;
@@ -194,7 +148,7 @@ void GpuTest(bool leases, const std::string& quadCase = "") {
         auto next=std::make_shared<cvr::hud::Snapshot>(*snapshot);next->stamp=GetTickCount64();next->generation=pass+1;
         cvr::hud::Publish(next);cvr::hud::Capture(gpu.device.Get(),gpu.queue.Get());gpu.Wait();
         auto frame=cvr::hud::Latest();Check(frame!=nullptr,"panel capture missing");
-        if(quadCase=="gpu_completed_source") {
+        if(gpuCase=="gpu_completed_source") {
             ComPtr<ID3D12Fence> gate;Hr(gpu.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)));
             Hr(gpu.queue->Wait(gate.Get(),1));
             auto newer=std::make_shared<cvr::hud::Snapshot>(*next);newer->stamp=GetTickCount64();newer->generation=2;
@@ -207,216 +161,6 @@ void GpuTest(bool leases, const std::string& quadCase = "") {
             Check(completed==frame,"inline HUD did not retain the preceding completed canvas");
             Check(cvr::hud::Latest(cvr::hud::Channel::Main,true)==pending,"completed newer canvas was never selected");
             cvr::hud::Shutdown();return;
-        }
-        const bool lootCase=quadCase=="gpu_quad_loot";
-        const bool interaction=quadCase=="gpu_quad_interaction" || lootCase;
-        const bool basilisk=quadCase=="gpu_quad_basilisk";
-        const bool sniper=quadCase=="gpu_quad_sniper";
-        const bool gazeCase=quadCase=="gpu_quad_gaze";
-        const bool surveillance=quadCase=="gpu_quad_surveillance" || sniper || gazeCase;
-        if(gazeCase)cvr::gaze::Publish({-.231229f,-.1931f});
-        const auto channel=surveillance?cvr::hud::Channel::Surveillance:
-            (basilisk?cvr::hud::Channel::Basilisk:(interaction?cvr::hud::Channel::Interaction:cvr::hud::Channel::Main));
-        if(sniper)Check(cvr::hud::EntryChannel(cvr::hud::EntryHash("briefing_sequence_player"),true)==channel,
-                        "sniper briefing root did not select its head-locked channel");
-        if(interaction || basilisk || surveillance){
-            auto other=std::make_shared<cvr::hud::Snapshot>(*next);other->generation=99;
-            other->lootVisible=lootCase;
-            cvr::hud::Publish(other,channel);
-            cvr::hud::Capture(gpu.device.Get(),gpu.queue.Get(),channel);gpu.Wait();
-            auto otherFrame=cvr::hud::Latest(channel);
-            Check(otherFrame && otherFrame->canvas!=frame->canvas && frame->generation!=99 && otherFrame->generation==99,"HUD channels alias textures or identity");
-            cvr::hud::SetConsumerReady(true);cvr::hud::SetConsumerReady(false,cvr::hud::Channel::Interaction);
-            Check(cvr::hud::ConsumerReady() && !cvr::hud::ConsumerReady(cvr::hud::Channel::Interaction),"consumer readiness leaked across channels");
-        }
-        if (!quadCase.empty() && !styleCase && !windshieldCase) {
-            xrtest::device=gpu.device.Get(); cvr::hud::Quad quad(channel);
-            XrPosef head{};head.orientation.w=1;head.position={1,2,3};
-            XrVector3f eyes[2]={{-.032f,0,0},{.032f,0,0}};
-            XrTime time=1000000000;float bodyYaw=0;
-            auto prepare=[&](bool tracked=true,uint64_t origin=1) {time+=11111111;return quad.Prepare(reinterpret_cast<XrSession>(1),reinterpret_cast<XrSpace>(1),gpu.device.Get(),gpu.queue.Get(),true,tracked,head,origin,time,tracked?eyes:nullptr,bodyYaw);};
-            if(basilisk || surveillance){
-                g_liveControls.xrHudFollowMode=1;g_liveControls.xrHudFollowDeg=90;bodyYaw=1;
-                for(float a:{.001f,.4f,-.6f,1.2f,0.f}) {
-                    // Rotation around a tilted axis exercises yaw, pitch, roll
-                    // and micro-movements below every other HUD cone.
-                    head.orientation={sinf(a)*.36f,sinf(a)*.48f,sinf(a)*.8f,cosf(a)};
-                    auto l=reinterpret_cast<const XrCompositionLayerQuad*>(prepare());
-                    Check(l && quad.SecondEye(),"Basilisk HUD missing from an eye");
-                    Check(std::abs(l->pose.orientation.x-head.orientation.x)<1e-6f &&
-                          std::abs(l->pose.orientation.y-head.orientation.y)<1e-6f &&
-                          std::abs(l->pose.orientation.z-head.orientation.z)<1e-6f &&
-                          std::abs(l->pose.orientation.w-head.orientation.w)<1e-6f,"Basilisk HUD lagged, followed body, or retained a cone");
-                    const float d=g_liveControls.xrHudDistance;
-                    const auto& q=head.orientation;
-                    const float gy=gazeCase?cvr::gaze::Read().tangentY*d:0;
-                    const float expectedX=head.position.x-2*(q.x*q.z+q.w*q.y)*d+eyes[0].x+2*(q.x*q.y-q.w*q.z)*gy;
-                    const float expectedY=head.position.y-2*(q.y*q.z-q.w*q.x)*d+eyes[0].y+(1-2*(q.x*q.x+q.z*q.z))*gy;
-                    const float expectedZ=head.position.z-(1-2*(q.x*q.x+q.y*q.y))*d+eyes[0].z+2*(q.y*q.z+q.w*q.x)*gy;
-                    Check(std::abs(l->pose.position.x-expectedX)<1e-5f && std::abs(l->pose.position.y-expectedY)<1e-5f &&
-                          std::abs(l->pose.position.z-expectedZ)<1e-5f,"Basilisk HUD centre did not follow pitch/yaw immediately");
-                    const auto* right=reinterpret_cast<const XrCompositionLayerQuad*>(quad.SecondEye());
-                    Check(std::abs((right->pose.position.x-eyes[1].x)-(l->pose.position.x-eyes[0].x))<1.e-6f &&
-                          std::abs(right->pose.position.y-l->pose.position.y)<1.e-6f,"gaze differs between eyes");
-                }
-            } else if(lootCase){
-                g_liveControls.xrHudFollowMode=1;bodyYaw=1;g_liveControls.xrHudFollowDeg=5;
-                g_liveControls.xrInteractionFollowDeg=90;
-                Check(g_liveControls.xrLootFollowDeg==0,"loot default must be 0 degrees (head-locked)");
-                g_liveControls.xrLootFollowDeg=10;
-                Check(cvr::hud::Latest(cvr::hud::Channel::Interaction)->lootVisible && !frame->lootVisible,
-                      "loot context missing from capture or leaked into main HUD");
-                auto yaw=[&] {
-                    auto l=reinterpret_cast<const XrCompositionLayerQuad*>(prepare());
-                    Check(l!=nullptr,"loot layer missing");
-                    return 2*std::atan2(l->pose.orientation.y,l->pose.orientation.w);
-                };
-                Check(yaw()==0,"initial loot heading changed");
-                head.orientation={0,sinf(4.5f*rad),0,cosf(4.5f*rad)};
-                for(int i=0;i<400;++i)Check(yaw()==0,"loot followed inside its 10-degree cone");
-                head.orientation={0,sinf(6*rad),0,cosf(6*rad)};
-                Check(yaw()>0,"loot inherited the 90-degree interaction cone");
-                for(int i=0;i<40;++i)yaw();
-                const float settled=yaw();
-                Check(std::abs(settled-12*rad)<2.1f*rad,"loot catch-up did not settle");
-                auto closed=std::make_shared<cvr::hud::Snapshot>(*next);closed->stamp=GetTickCount64();closed->lootVisible=false;
-                cvr::hud::Publish(closed,cvr::hud::Channel::Interaction);
-                cvr::hud::Capture(gpu.device.Get(),gpu.queue.Get(),cvr::hud::Channel::Interaction);gpu.Wait();
-                Check(!cvr::hud::Latest(cvr::hud::Channel::Interaction)->lootVisible,"loot close did not reach the captured frame");
-                const float headYaw=settled+80*rad;
-                head.orientation={0,sinf(headYaw*.5f),0,cosf(headYaw*.5f)};
-                for(int i=0;i<400;++i)Check(std::abs(yaw()-settled)<1e-6f,"dialog cone or yaw anchor changed after closing loot");
-                auto reopened=std::make_shared<cvr::hud::Snapshot>(*closed);reopened->stamp=GetTickCount64();reopened->lootVisible=true;
-                cvr::hud::Publish(reopened,cvr::hud::Channel::Interaction);
-                cvr::hud::Capture(gpu.device.Get(),gpu.queue.Get(),cvr::hud::Channel::Interaction);gpu.Wait();
-                const float nextYaw=yaw();
-                Check(nextYaw>settled && nextYaw-settled<3*rad,"opening loot did not smoothly apply its own cone");
-            } else if(interaction){
-                g_liveControls.xrHudFollowMode=1;bodyYaw=1;g_liveControls.xrHudFollowDeg=5;
-                Check(g_liveControls.xrInteractionFollowDeg==0 && g_liveControls.xrInteractionDistance==2 &&
-                      g_liveControls.xrInteractionFov==75,"interaction defaults must be cone 0, 2 m, 75 degrees");
-                // A zero cone is head-locked: the full HMD orientation, at once.
-                head.orientation={0,sinf(20*rad),0,cosf(20*rad)};
-                {auto l=reinterpret_cast<const XrCompositionLayerQuad*>(prepare());
-                 Check(l && std::abs(l->pose.orientation.y-head.orientation.y)<1e-6f &&
-                       std::abs(l->pose.orientation.w-head.orientation.w)<1e-6f,"zero interaction cone did not lock to the head");}
-                head.orientation={0,0,0,1};
-                g_liveControls.xrInteractionFollowDeg=90;g_liveControls.xrInteractionDistance=2;
-                Check(prepare()!=nullptr,"interaction layer missing");
-                head.orientation={0,sinf(40*rad),0,cosf(40*rad)};
-                for(int i=0;i<400;++i){auto l=reinterpret_cast<const XrCompositionLayerQuad*>(prepare());
-                    Check(l && l->pose.orientation.y==0,"interaction followed body, HUD cone or three-second rest timer");}
-                head.orientation={0,sinf(50*rad),0,cosf(50*rad)};
-                auto l=reinterpret_cast<const XrCompositionLayerQuad*>(prepare());
-                Check(l && l->pose.orientation.y>0,"interaction failed to follow beyond 90 degrees");
-                for(int i=0;i<100;++i)l=reinterpret_cast<const XrCompositionLayerQuad*>(prepare());
-                Check(std::abs(2*std::atan2(l->pose.orientation.y,l->pose.orientation.w)-100*rad)<2.1f*rad,"interaction catch-up did not settle");
-                g_liveControls.xrInteractionPanel=0;
-                Check(!prepare() && !cvr::hud::ConsumerReady(cvr::hud::Channel::Interaction) && cvr::hud::ConsumerReady(),"disabling interaction changed main HUD readiness");
-            } else if(quadCase=="gpu_quad_timeout") {
-                xrtest::timeout=true;Check(!prepare(),"timeout was treated as successful wait");
-                Check(xrtest::acquireCalls==1 && xrtest::releaseCalls==0,"timed out image was released");
-                Check(prepare()!=nullptr,"timed out image could not be resumed");
-                Check(xrtest::acquireCalls==1 && xrtest::releaseCalls==1,"acquired a second image before finishing the first");
-            } else if(quadCase=="gpu_quad_serial") {
-                Check(prepare()!=nullptr,"first panel missing");gpu.Wait();
-                auto sameTime=std::make_shared<cvr::hud::Snapshot>(*snapshot);sameTime->stamp=frame->stamp;
-                cvr::hud::Publish(sameTime);cvr::hud::Capture(gpu.device.Get(),gpu.queue.Get());gpu.Wait();
-                Check(prepare()!=nullptr && xrtest::acquireCalls==2,"different captures with same timestamp were aliased");
-            } else if(quadCase=="gpu_quad_alignment" || quadCase=="gpu_quad_projection") {
-                for(int i=0;i<80;++i) {
-                    float yaw=float(i)*.02f;head.orientation={0,sinf(yaw*.5f),0,cosf(yaw*.5f)};
-                    head.position={sinf(yaw)*.4f,1.6f+cosf(yaw)*.1f,-cosf(yaw)*.2f};
-                    eyes[0]={-.032f*cosf(yaw),0,.032f*sinf(yaw)};eyes[1]={-eyes[0].x,0,-eyes[0].z};
-                    auto l=reinterpret_cast<const XrCompositionLayerQuad*>(prepare());
-                    auto r=reinterpret_cast<const XrCompositionLayerQuad*>(quad.SecondEye());
-                    Check(l && r && l->eyeVisibility==XR_EYE_VISIBILITY_LEFT && r->eyeVisibility==XR_EYE_VISIBILITY_RIGHT,"eye-specific HUD layers missing");
-                    Check(std::abs((l->pose.position.x-eyes[0].x)-(r->pose.position.x-eyes[1].x))<1e-6f &&
-                          std::abs((l->pose.position.z-eyes[0].z)-(r->pose.position.z-eyes[1].z))<1e-6f,"HUD angular positions differ between eyes");
-                    if(quadCase=="gpu_quad_projection") {
-                        // The simulator exposes asymmetric frusta. Compare rays after
-                        // projection/unprojection, not the raw pixels in its two previews.
-                        const XrFovf fovs[2]={{-54*rad,40*rad,43.98f*rad,-54.27f*rad},
-                                              {-40*rad,54*rad,43.98f*rad,-54.27f*rad}};
-                        const XrCompositionLayerQuad* layers[2]={l,r};
-                        for(float offsetX:{-.3f,0.0f,.3f}) for(float offsetY:{-.1f,0.0f,.1f}) {
-                            XrVector3f rays[2]{};float pixelX[2]{};
-                            const float panelYaw=2*std::atan2(l->pose.orientation.y,l->pose.orientation.w);
-                            for(int eye=0;eye<2;++eye) {
-                                const auto& p=layers[eye]->pose.position;
-                                XrVector3f v{p.x+cosf(panelYaw)*offsetX-head.position.x-eyes[eye].x,
-                                             p.y+offsetY-head.position.y-eyes[eye].y,
-                                             p.z-sinf(panelYaw)*offsetX-head.position.z-eyes[eye].z};
-                                // Also exercise opposite view cant: the same world ray
-                                // need not have the same angle in each eye's local frame.
-                                const float viewYaw=yaw+(i%2 ? (eye==0 ? -.08f : .08f) : 0);
-                                const float c=cosf(viewYaw),s=sinf(viewYaw);
-                                const float x=c*v.x-s*v.z,z=s*v.x+c*v.z;
-                                Check(z<0,"test HUD point behind view");
-                                const auto& f=fovs[eye];
-                                pixelX[eye]=(x/-z-tanf(f.angleLeft))/(tanf(f.angleRight)-tanf(f.angleLeft));
-                                const float pixelY=(tanf(f.angleUp)-v.y/-z)/(tanf(f.angleUp)-tanf(f.angleDown));
-                                const float tx=tanf(f.angleLeft)+pixelX[eye]*(tanf(f.angleRight)-tanf(f.angleLeft));
-                                const float ty=tanf(f.angleUp)-pixelY*(tanf(f.angleUp)-tanf(f.angleDown));
-                                XrVector3f ray{c*tx-s,ty,-s*tx-c};
-                                const float norm=std::sqrt(ray.x*ray.x+ray.y*ray.y+ray.z*ray.z);
-                                rays[eye]={ray.x/norm,ray.y/norm,ray.z/norm};
-                            }
-                            Check(std::abs(rays[0].x-rays[1].x)<2e-6f && std::abs(rays[0].y-rays[1].y)<2e-6f &&
-                                  std::abs(rays[0].z-rays[1].z)<2e-6f,"projected HUD rays diverge between eyes");
-                            if(i%2==0) Check(std::abs(pixelX[0]-pixelX[1]-.242512f)<1e-5f,
-                                "asymmetric preview offset was incorrectly cancelled in angular HUD mode");
-                        }
-                    }
-                }
-            } else if(quadCase=="gpu_quad_body") {
-                g_liveControls.xrHudFollowMode=1;bodyYaw=.4f;
-                auto l=reinterpret_cast<const XrCompositionLayerQuad*>(prepare());
-                Check(l && std::abs(l->pose.orientation.y-sinf(.2f))<1e-6f,"body heading not applied");
-                head.orientation={0,sinf(.8f),0,cosf(.8f)};l=reinterpret_cast<const XrCompositionLayerQuad*>(prepare());
-                Check(std::abs(l->pose.orientation.y-sinf(.2f))<1e-6f,"head turn overrode body mode");
-                g_liveControls.xrHudFollowMode=0;
-            } else if(quadCase=="gpu_quad_debug_gate") {
-                Check(prepare()!=nullptr,"debug-off hid the HUD");
-                Check(CyberpunkVR_HudPoseDebugSeq==0,"debug-off wrote the HUD snapshot");
-                CyberpunkVR_RuntimeDiagnostics=1;
-                Check(prepare()!=nullptr && CyberpunkVR_HudPoseDebugSeq==2 && CyberpunkVR_HudPoseDebug.frames==1,"debug-on snapshot missing");
-                CyberpunkVR_RuntimeDiagnostics=0;
-                head.orientation={0,sinf(45*rad),0,cosf(45*rad)};
-                auto layer=reinterpret_cast<const XrCompositionLayerQuad*>(prepare());
-                Check(layer && layer->pose.orientation.y>0,"debug-off stopped HUD follow");
-                Check(CyberpunkVR_HudPoseDebugSeq==2 && CyberpunkVR_HudPoseDebug.frames==1,"HUD diagnostic snapshot kept updating");
-            } else if(quadCase=="gpu_quad_delay") {
-                g_liveControls.xrHudFollowDeg=60;
-                Check(prepare()!=nullptr,"initial panel missing");
-                head.orientation={0,sinf(10*rad),0,cosf(10*rad)};
-                auto yaw=[&](bool tracked=true) {
-                    auto layer=reinterpret_cast<const XrCompositionLayerQuad*>(prepare(tracked));
-                    Check(layer!=nullptr,"delayed panel missing");
-                    return 2*std::atan2(layer->pose.orientation.y,layer->pose.orientation.w);
-                };
-                yaw();
-                for(int i=0;i<250;++i)Check(yaw()==0,"HUD moved before the delay");
-                Check(yaw(false)==0,"tracking loss moved HUD");
-                yaw();
-                for(int i=0;i<250;++i)Check(yaw()==0,"tracking loss did not restart the wait");
-                for(int i=0;i<40;++i)yaw();
-                Check(std::abs(yaw()-20*rad)<2.1f*rad,"HUD did not catch up after rest");
-            } else if(quadCase=="gpu_quad_tracking") {
-                Check(!prepare(false),"untracked initial panel submitted");Check(!cvr::hud::ConsumerReady(),"native HUD masked before first valid pose");
-                auto layer=reinterpret_cast<const XrCompositionLayerQuad*>(prepare());Check(layer!=nullptr,"valid panel missing");
-                auto before=layer->pose;head.position={9,9,9};
-                layer=reinterpret_cast<const XrCompositionLayerQuad*>(prepare(false));Check(layer && layer->pose.position.x==before.position.x,"tracking loss jumped panel");
-            } else {
-                Check(prepare()!=nullptr,"first panel missing");head.orientation={0,sinf(45*rad),0,cosf(45*rad)};
-                auto layer=reinterpret_cast<const XrCompositionLayerQuad*>(prepare(true,2));
-                Check(layer && std::abs(layer->pose.orientation.y-head.orientation.y)<0.001f,"recenter retained old HUD yaw");
-                Check(layer->eyeVisibility==XR_EYE_VISIBILITY_LEFT && quad.SecondEye(),"HUD missing from one eye");
-                Check(layer->layerFlags==XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,"HUD alpha mode changed");
-                Check(!quad.Prepare(reinterpret_cast<XrSession>(1),reinterpret_cast<XrSpace>(1),gpu.device.Get(),gpu.queue.Get(),false,true,head,2),"menu did not hide gameplay HUD");
-                Check(!cvr::hud::ConsumerReady(),"menu did not restore native slots");
-            }
-            gpu.Wait();quad.Shutdown();xrtest::device=nullptr;
         }
         if(leases && pass<3) held.push_back(frame);
         if(leases && pass==3) {
@@ -605,7 +349,6 @@ int main(int argc,char** argv) try {
         cvr::hud::LayoutSettings restored{};char line[160];while(std::fgets(line,sizeof(line),file))cvr::hud::ParseLayoutSetting(line,restored);fclose(file);
         Check(restored[index].x==12 && restored[index].opacity==.4f,"layout save/reload lost values");
     } else if(name=="gpu_style" || name=="gpu_completed_source" || name=="gpu_windshield" || name=="gpu_idle_sources") { GpuTest(false,name); }
-    else if(name.rfind("gpu_quad_",0)==0) { GpuTest(false,name); }
     else if(name=="gpu_sprites" || name=="gpu_leases") { GpuTest(name=="gpu_leases"); }
     else if(name=="delayed_catchup") {
         f.Update(0,60*rad,.05f,true);f.Update(20*rad,60*rad,.05f,true);

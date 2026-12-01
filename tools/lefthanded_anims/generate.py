@@ -61,14 +61,24 @@ def depot_of(path):
     return str(path.relative_to(S.PACK)).replace('/', '\\')
 
 
+MELEE_KINDS = ('katana', 'knife', 'baton', 'one_handed_blunt', 'two_handed_blunt', 'two_handed_hammer')
+DEFAULT_SETS = ('pma_default_weapon.anims', 'default_weapon.anims', 'pma_default_melee_weapon.anims', 'default_melee_weapon.anims')
+
+
 def mirrored(set_path):
-    """A set worth mirroring: a firearm's, or the default every weapon falls back on -- never a dual wield set."""
+    """A set worth mirroring: a firearm's, a melee weapon's, or the defaults every weapon falls back on -- never a dual
+    wield set, nor a finisher (played in step with its victim's own, which stays as it is).
+
+    A melee weapon's set is keyed on its friendlyName (w_melee_katana ...), so on the left slot (w_melee_katana_left)
+    the right hand's set is off and the melee graph fell back on default_melee_weapon, a right hand's hold: the left
+    hand's fingers stayed open on the blade."""
     low = set_path.lower()
     name = low.rsplit('\\', 1)[-1]
-    if '\\animations\\weapon\\' not in low or '\\dual_wield\\' in low:
+    if '\\animations\\weapon\\' not in low or '\\dual_wield\\' in low or 'finisher' in name:
         return False
-    # the default is pma_default_weapon on the man and default_weapon on the woman
-    return '\\firearms\\' in low or name in ('pma_default_weapon.anims', 'default_weapon.anims')
+    melee = any(f'\\{kind}\\' in low for kind in MELEE_KINDS)
+    # the defaults: pma_ on the man, none on the woman
+    return '\\firearms\\' in low or melee or name in DEFAULT_SETS
 
 
 def left_name(set_path):

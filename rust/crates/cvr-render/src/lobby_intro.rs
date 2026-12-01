@@ -234,7 +234,7 @@ pub extern "C" fn cvr_intro_running() -> bool {
 // ---- the overlay
 
 /// The view an eye's image is written through: its sRGB form, so the picture's linear light is encoded on write.
-fn linear_view(format: DXGI_FORMAT) -> DXGI_FORMAT {
+pub(crate) fn linear_view(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_TYPELESS => {
             DXGI_FORMAT_R8G8B8A8_UNORM_SRGB

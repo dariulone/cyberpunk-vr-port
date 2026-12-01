@@ -103,6 +103,7 @@ mod keypad_input;
 mod optics;
 mod cyberware;
 mod left_handed;
+mod held_hand;
 mod melee;
 mod melee_throw;
 mod world_markers;
@@ -490,6 +491,7 @@ fn update_frame() -> bool {
         // with NightCoop in the process, after its own wraps (coop_gate.rs)
         if coop_gate::hooks_may_install() {
             reds_hooks::install_all();
+            held_hand::install();
             game_hooks::install_all();
             menu_wardrobe::install_request_hook();
             coop_gate::tick();
@@ -542,6 +544,7 @@ fn update_frame() -> bool {
         no_anims::self_test(f64::from(dt));
         fight_test::tick(f64::from(dt));
         reload_probe::drive(f64::from(dt));
+        held_hand::tick(f64::from(dt));
         left_handed::self_test(f64::from(dt));
         hold::self_test(f64::from(dt));
         melee::self_test(f64::from(dt));

@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// Three submit command lists, two eyes each.
-const DESCRIPTORS: u32 = 6;
+const DESCRIPTORS: u32 = (crate::SUBMIT_RING * 2) as u32;
 const D3DCOMPILE_ENABLE_STRICTNESS: u32 = 1 << 11;
 
 const VERTEX_SHADER: &str = r#"

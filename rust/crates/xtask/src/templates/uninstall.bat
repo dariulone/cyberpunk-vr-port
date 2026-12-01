@@ -1,6 +1,9 @@
 @echo off
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
+rem /auto: the launcher's update (autoupdate.bat) -- no questions, the Cyberpunk settings left alone, nothing paused.
+set "AUTO="
+if /i "%~1"=="/auto" set "AUTO=1"
 
 echo.
 echo   CyberpunkVRPort $Version  --  uninstall
@@ -28,12 +31,14 @@ echo.
 echo   See UNINSTALL.txt for the complete removal and settings-restoration instructions.
 echo   Your Cyberpunk settings are offered back at the end.
 echo.
+if defined AUTO goto :remove
 set "GO="
 set /p "GO=  Remove CyberpunkVRPort now? [y/N] "
 rem First character only, so y / Y / yes / a stray trailing space all mean yes, and an empty
 rem answer (just Enter) does not.
 if /i not "!GO:~0,1!"=="y" goto :nothingdone
 echo.
+:remove
 
 set /a GONE=0
 set /a ABSENT=0
@@ -56,6 +61,7 @@ if !STUCK! GTR 0 (
   echo.
   echo   Something is holding those files. Close the game and Steam and run this again.
 )
+if defined AUTO exit /b !STUCK!
 
 rem ---- offer the player's own settings back ---------------------------------------------------
 rem The newest backup, because the plugin only ever writes one and only on a first launch, but a
@@ -98,7 +104,7 @@ echo.
 echo   Done. UNINSTALL.txt is still here if you want to check anything by hand --
 echo   delete it, INSTALL.txt and this file whenever you like.
 echo.
-pause
+if not defined AUTO pause
 exit /b 0
 
 :notgameroot
@@ -108,7 +114,7 @@ echo.
 echo   bin\x64\Cyberpunk2077.exe is not here. UNINSTALL.bat belongs in the game root --
 echo   the folder that holds bin\, r6\, red4ext\ and archive\ -- and has to run there.
 echo.
-pause
+if not defined AUTO pause
 exit /b 1
 
 :stillrunning
@@ -117,14 +123,14 @@ echo.
 echo   Close it first: the plugin DLL is locked while the game is up, and the game
 echo   rewrites its settings file on exit, which would undo the restore below.
 echo.
-pause
+if not defined AUTO pause
 exit /b 1
 
 :nothingdone
 echo.
 echo   Nothing was deleted.
 echo.
-pause
+if not defined AUTO pause
 exit /b 0
 
 rem ---- helpers, past every exit so nothing falls into them ------------------------------------

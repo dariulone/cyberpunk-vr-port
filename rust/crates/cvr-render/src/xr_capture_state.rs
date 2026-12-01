@@ -158,6 +158,8 @@ struct Captured {
     /// a reader on the runtime's own queue takes only a finished capture).
     origin: u64,
     capture_fence: u64,
+    /// The HUD in its pictures (hud_frame.rs HANDLED | MAIN_SHOWN).
+    hud: u32,
 }
 const NO_CAPTURED: Captured = Captured {
     texture: core::ptr::null_mut(),
@@ -177,6 +179,7 @@ const NO_CAPTURED: Captured = Captured {
     main_eye: 1,
     origin: 0,
     capture_fence: 0,
+    hud: 0,
 };
 
 /// The newest serial the XR submit sent (m_lastSubmittedSerial), for the capture's protection of the frame before the
@@ -602,6 +605,8 @@ pub struct Publish {
     pub inputs: [*const Inputs; 2],
     /// The second eye's slot holds this frame's second eye.
     pub second_eye: bool,
+    /// The HUD in its pictures (hud_frame.rs HANDLED | MAIN_SHOWN).
+    pub hud: u32,
 }
 
 const _: () = assert!(
@@ -689,6 +694,7 @@ pub unsafe fn publish_fenced(frame: *const Publish, writes: *mut usize, fence: O
         c.serial = f.serial;
         c.origin = origin;
         c.capture_fence = value;
+        c.hud = f.hud;
         if let Some(fence) = fence {
             // SAFETY: the ring's live fence.
             unsafe { cvr_xr::xr_trace::watch_capture(fence.as_raw(), f.serial, cvr_xr::tracking::now_ms(), value) };
@@ -766,6 +772,8 @@ pub struct Taken {
     /// its own pose, FOV and pose id are in the eye's entries above.
     pub second: *mut c_void,
     pub second_reused: bool,
+    /// The HUD in its pictures (hud_frame.rs HANDLED | MAIN_SHOWN).
+    pub hud: u32,
 }
 
 const _: () = assert!(
@@ -871,6 +879,7 @@ pub unsafe fn take(stereo: bool, reuse_max: u32, keep_inputs: bool, finished: Fi
     o.capture_ms = c.capture_ms;
     o.dark = c.dark;
     o.main_eye = u32::from(c.main_eye != 0);
+    o.hud = c.hud;
     for eye in 0..2 {
         if !keep_inputs {
             let dropped = core::mem::replace(&mut c.inputs[eye], core::ptr::null());
@@ -928,6 +937,22 @@ pub unsafe fn take(stereo: bool, reuse_max: u32, keep_inputs: bool, finished: Fi
         }
     }
     true
+}
+
+/// The capture fence and the value it reaches once frame `serial` is written -- both eyes' pictures, recorded in one
+/// list before its signal -- for a queue that reads the frame and waits for it on the GPU. A frame no longer the newest
+/// nor the one before it: the newest's value, signalled later on the same queue. None before any capture.
+pub fn written(serial: u64) -> Option<(ID3D12Fence, u64)> {
+    let s = state();
+    let fence = s.capture_fence.clone()?;
+    let value = [&s.captured, &s.previous]
+        .into_iter()
+        .find(|c| c.serial != 0 && c.serial == serial)
+        .map_or(s.captured.capture_fence, |c| c.capture_fence);
+    if value == 0 {
+        return None;
+    }
+    Some((fence, value))
 }
 
 /// A read lease on a pool's resource (the frame generator's hold on the pictures it keeps); whether it was taken.

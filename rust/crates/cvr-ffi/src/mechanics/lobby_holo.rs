@@ -405,6 +405,9 @@ pub(super) struct HandS {
     down: Option<Down>,
     over: Option<String>,
     pub at: Option<At>,
+    /// A page came up under this hand: it presses nothing until it is seen let go (the trigger or the finger that chose
+    /// the hand on the first launch's setup went on to choose the avatar card at the same place on the next page).
+    wait_release: bool,
 }
 struct Preview {
     s: Surface,
@@ -1474,9 +1477,14 @@ fn gesture(l: &mut Lobby, hand: usize, pr: &PanelRef, t: &Touch, hh: Option<Hit>
     let has_down = l.holo.hands[hand].down.is_some();
     let engaged = if t.tip { t.depth <= TOUCH } else { (has_down && t.trigger > LET_GO) || t.trigger >= PULL };
     if !engaged {
+        l.holo.hands[hand].wait_release = false;
         if has_down {
             release(l, hand, true);
         }
+        return;
+    }
+    // still holding the press that brought this page up
+    if l.holo.hands[hand].wait_release && !has_down {
         return;
     }
     let time = l.holo.time;
@@ -1658,6 +1666,9 @@ pub(super) fn pointing(l: &Lobby) -> [Option<f64>; 2] {
 pub(super) fn push(l: &mut Lobby, page: PageRef) {
     if l.holo.anchor.is_none() {
         return;
+    }
+    for h in &mut l.holo.hands {
+        h.wait_release = true;
     }
     page.scroll.set(0.0);
     if let Some(top) = l.holo.stack.last().cloned() {

@@ -6,6 +6,7 @@ space_quad_fill.dxil  ps_6_0  3248 bytes  space_quad::fill  {"cb0"}
 space_quad_over.dxil  ps_6_0  4204 bytes  space_quad::over  {"cb0", "s0", "t0"}
 space_quad_copy.dxil  ps_6_0  3708 bytes  space_quad::copy  {"s1", "t0"}
 space_quad_light.dxil  ps_6_0  4420 bytes  space_quad::light  {"cb0", "s0", "t0"}
+space_quad_panel.dxil  ps_6_0  4684 bytes  space_quad::panel  {"cb0", "s0", "t0"}
 srgb_vs.dxil  vs_6_0  2960 bytes  fullscreen::srgb_vs  {}
 srgb_ps.dxil  ps_6_0  4632 bytes  fullscreen::srgb_ps  {"cb0", "t0"}
 fullscreen_uv_vs.dxil  vs_6_0  3112 bytes  fullscreen::uv_vs  {}

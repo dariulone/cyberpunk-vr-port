@@ -13,7 +13,9 @@ use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_FENCE_FLAG_NONE,
-    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RTV_DIMENSION_TEXTURE2D,
+    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RTV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use xr::Handle as _;
@@ -139,7 +141,7 @@ pub unsafe extern "C" fn cvr_xr_create_eye_swapchains(session: u64, device: *mut
                 ty: xr::StructureType::SWAPCHAIN_CREATE_INFO,
                 next: core::ptr::null(),
                 create_flags: xr::SwapchainCreateFlags::EMPTY,
-                // SteamVR samples the projection images during composition, as it does the HUD quads (main's 1cba63ec0).
+                // SteamVR samples the projection images during composition (main's 1cba63ec0).
                 usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::TRANSFER_DST | xr::SwapchainUsageFlags::SAMPLED,
                 format,
                 sample_count: 1,
@@ -225,15 +227,15 @@ pub unsafe extern "C" fn cvr_xr_create_eye_swapchains(session: u64, device: *mut
 /// The submit's command allocators and lists (three, closed) and its fence, named; the references are transferred.
 ///
 /// # Safety
-/// `device` is a live ID3D12Device*; the out arrays hold three pointers each.
+/// `device` is a live ID3D12Device*; the out arrays hold cvr_gpu::SUBMIT_RING pointers each.
 #[cfg(not(test))]
 #[no_mangle]
 pub unsafe extern "C" fn cvr_xr_create_submit_objects(device: *mut c_void, allocators: *mut *mut c_void, lists: *mut *mut c_void, fence: *mut *mut c_void) -> bool {
-    // SAFETY (whole body): the live device; the caller's three-slot arrays and fence slot.
+    // SAFETY (whole body): the live device; the caller's SUBMIT_RING-slot arrays and fence slot.
     unsafe {
         let Some(device) = ID3D12Device::from_raw_borrowed(&device) else { return false };
-        let mut made: Vec<ID3D12CommandAllocator> = Vec::with_capacity(3);
-        for i in 0..3 {
+        let mut made: Vec<ID3D12CommandAllocator> = Vec::with_capacity(cvr_gpu::SUBMIT_RING);
+        for i in 0..cvr_gpu::SUBMIT_RING {
             match device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT) {
                 Ok(a) => {
                     set_name(&a, "OpenXR_submit_allocator");
@@ -301,6 +303,73 @@ mod tests {
     }
 }
 
+// ---- the optional layers' guard, and the copies' barriers
+
+/// A numeric guard, not full layer validation (handles, image rectangles and extensions stay the runtime's
+/// responsibility): XrPosef requires unit length within 1 %.
+pub fn submittable(quad: &xr::CompositionLayerQuad) -> bool {
+    let (p, q) = (quad.pose.position, quad.pose.orientation);
+    let norm2 = q.x as f64 * q.x as f64 + q.y as f64 * q.y as f64 + q.z as f64 * q.z as f64 + q.w as f64 * q.w as f64;
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && norm2.is_finite() && norm2 >= 0.99 * 0.99 && norm2 <= 1.01 * 1.01
+        && quad.size.width.is_finite() && quad.size.height.is_finite() && quad.size.width > 0.0 && quad.size.height > 0.0
+}
+/// FilterSubmittableQuads: only the optional layers the caller passes are compacted, in order (the primary world or
+/// menu layer is never inferred from a type). Returns how many are kept.
+///
+/// # Safety
+/// `layers` holds `count` layer pointers (or nulls).
+pub unsafe fn filter_submittable_quads(layers: *mut *const xr::CompositionLayerBaseHeader, count: u32) -> u32 {
+    let mut kept = 0u32;
+    for i in 0..count as usize {
+        // SAFETY: as the caller vouches.
+        let layer = unsafe { *layers.add(i) };
+        let Some(header) = (unsafe { layer.as_ref() }) else { continue };
+        if header.ty != xr::StructureType::COMPOSITION_LAYER_QUAD || submittable(unsafe { &*(layer as *const xr::CompositionLayerQuad) }) {
+            unsafe { *layers.add(kept as usize) = layer };
+            kept += 1;
+        } else {
+            // a bad optional quad must not reject the world submission: dropped, said once (main's 0.2.4)
+            static LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                // SAFETY: a quad layer, checked above.
+                let q = unsafe { &*(layer as *const xr::CompositionLayerQuad) };
+                let (o, p) = (q.pose.orientation, q.pose.position);
+                cvr_host::log!(
+                    "OpenXRManager: invalid optional quad layer dropped: eye {} orientation ({},{},{},{}) position ({},{},{}) size {}x{}\n",
+                    q.eye_visibility.into_raw(),
+                    o.x,
+                    o.y,
+                    o.z,
+                    o.w,
+                    p.x,
+                    p.y,
+                    p.z,
+                    q.size.width,
+                    q.size.height
+                );
+            }
+        }
+    }
+    kept
+}
+
+/// A transition of every subresource.
+pub(crate) fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: core::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: a borrowed reference for the call that records the barrier; ManuallyDrop never releases it.
+                pResource: unsafe { core::mem::transmute_copy(resource) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
 // ---- one eye's picture into its swapchain (FrameThreadMain)
 
 /// One eye's copy: its swapchain (the handle, the runtime's images, their render-target views, the size), the submit's
@@ -335,6 +404,9 @@ pub struct EyeCopy {
     pub scope_open: Option<unsafe extern "C" fn(profile: *mut c_void) -> *mut c_void>,
     pub scope_close: Option<unsafe extern "C" fn(scope: *mut c_void)>,
     pub profile: *mut c_void,
+    /// What is drawn over the copied picture (the HUD's panels), before the eyelids: the image is in RENDER_TARGET.
+    pub overlay: Option<unsafe extern "C" fn(ctx: *const c_void, list: *mut c_void, target: *mut c_void, eye: u32, profile: *mut c_void)>,
+    pub overlay_ctx: *const c_void,
 }
 
 /// How an eye's copy went: the image was not acquired, was acquired but not filled, or was filled.
@@ -358,6 +430,7 @@ extern "C" {
 /// never hang the frame loop), the picture copied in (or drawn through the sRGB decode when the swapchain is not
 /// sRGB; the picture rests in COPY_SOURCE, the image in RENDER_TARGET), and with the eyelids closing their black bands
 /// cleared over it. Returns EYE_NOT_ACQUIRED, EYE_ACQUIRED_FAILED or EYE_COPIED.
+/// What the caller draws over the picture (the HUD's panels) goes in between, under the eyelids.
 ///
 /// # Safety
 /// `copy` is valid: live handles, the runtime's image array, a recording command list.
@@ -369,7 +442,6 @@ pub unsafe extern "C" fn cvr_xr_copy_eye(copy: *const EyeCopy, eye: u32) -> i32 
         ID3D12GraphicsCommandList, ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
     };
-    use crate::hud_quad::transition;
     // SAFETY (whole body): the caller's live handles and recording list; the runtime's images as enumerated.
     unsafe {
         let Some(c) = copy.as_ref() else { return EYE_NOT_ACQUIRED };
@@ -423,6 +495,9 @@ pub unsafe extern "C" fn cvr_xr_copy_eye(copy: *const EyeCopy, eye: u32) -> i32 
             list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(target, source);
             list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        }
+        if let Some(overlay) = c.overlay {
+            overlay(c.overlay_ctx, c.list, texture_raw, eye, c.profile);
         }
         if c.second_eye && core::ptr::read_volatile(core::ptr::addr_of!(CyberpunkVR_RuntimeDiagnostics)) != 0 {
             let p = core::ptr::addr_of_mut!(CyberpunkVR_DebugStereoEyeSubmits);
@@ -616,7 +691,7 @@ pub unsafe extern "C" fn cvr_xr_next_allocator(fence: *mut c_void, event: *mut c
     // SAFETY (whole body): the caller's ring.
     unsafe {
         let Some(f) = ID3D12Fence::from_raw_borrowed(&fence) else { return false };
-        let next = (*index + 1) % 3;
+        let next = (*index + 1) % cvr_gpu::SUBMIT_RING as u32;
         let busy = *allocator_fence.add(next as usize);
         let mut free = busy == 0 || f.GetCompletedValue() >= busy;
         if !free {

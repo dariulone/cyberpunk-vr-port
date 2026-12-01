@@ -11,7 +11,7 @@ set(sdk "${CVR_SDK_BUILD}/fidelityfx-native/sdk")
 # Framegen.cpp, StatsOverlay.cpp and Paths.cpp call the plugin's Rust (rust/crates/cvr-gpu, cvr-ffi) in both builds.
 include(${root}/cmake/RustStaticlib.cmake)
 # The C++ reference build of the framegen files. (A CVR_RUST_VRIK=1 variant needs the plugin's rust-build modules,
-# whose C++ seams -- the menu, the HUD quads' GPU profile -- a test program does not define.)
+# whose C++ seams -- the menu -- a test program does not define.)
 set(dlss "${CVR_SDK_BUILD}/dlss-sdk")
 set(framegen_cases policy cadence presenter_timeline stereo_depth settings pacing adaptive_pacing metrics metrics_disabled
     debug_gate history gpu_fidelityfx gpu_fidelityfx_rgba16 input_copy gpu_fidelityfx_flow gpu_fidelityfx_half_motion

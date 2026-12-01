@@ -1,7 +1,7 @@
 //! OpenXRManager's Init and Shutdown and the plugin's unload (formerly Runtimes/OpenXRManager.cpp's and Main.cpp's):
 //! the manager's init lock is a Rust mutex; Init constructs the manager (its C++ objects, through the frame objects'
 //! service) before the runtime's own init; Shutdown stops the runtime, shuts the frame's objects down (the frame
-//! generation, the stereo depth, the overlays and panels, the quads, the intro, the loading screen and the HUD channels)
+//! generation, the stereo depth, the overlays and panels, the intro, the loading screen, the HUD and its channels)
 //! and tears the runtime down, all under that lock.
 
 use core::ffi::c_void;
@@ -13,7 +13,7 @@ static INIT: Mutex<()> = Mutex::new(());
 
 unsafe extern "C" {
     /// Runtimes/OpenXRFrameLoop.cpp: the manager's objects as their Rust handles (OpenXRManager::Get() constructs it).
-    fn cvr_cpp_xr_frame_objects(quads: *mut *mut c_void, framegen_overlay: *mut *mut c_void, settings_panel: *mut *mut c_void);
+    fn cvr_cpp_xr_frame_objects(framegen_overlay: *mut *mut c_void, settings_panel: *mut *mut c_void);
     fn cvr_foveated_dlss_shutdown();
     fn cvr_vrs_shutdown();
     fn cvr_xr_remove_simulator_recenter();
@@ -26,7 +26,6 @@ unsafe extern "C" {
     fn cvr_xr_framegen_overlay_shutdown(overlay: *mut c_void, wait: bool);
     fn cvr_vrui_panel_shutdown(panel: *mut c_void);
     fn cvr_gpu_hw_telemetry_stop();
-    fn cvr_xr_hud_quad_shutdown(quad: *mut c_void);
     fn cvr_intro_overlay_shutdown();
     /// cvr::haptics::Clear (cvr-rig).
     fn cvr_haptics_clear();
@@ -34,14 +33,12 @@ unsafe extern "C" {
     fn cvr_overlay_set_device_and_queue(device: *mut c_void, queue: *mut c_void);
 }
 
-/// The manager's frame objects: its five quads (the HUD, interaction, Basilisk, surveillance and hit marker channels'),
-/// the frame generation overlay and the settings panel.
-fn frame_objects() -> ([*mut c_void; 5], *mut c_void, *mut c_void) {
-    let mut quads = [null_mut(); 5];
+/// The manager's frame objects: the frame generation overlay and the settings panel.
+fn frame_objects() -> (*mut c_void, *mut c_void) {
     let (mut overlay, mut panel) = (null_mut(), null_mut());
     // SAFETY: room for each.
-    unsafe { cvr_cpp_xr_frame_objects(quads.as_mut_ptr(), &mut overlay, &mut panel) };
-    (quads, overlay, panel)
+    unsafe { cvr_cpp_xr_frame_objects(&mut overlay, &mut panel) };
+    (overlay, panel)
 }
 
 /// InitOpenXREarly's init (formerly cvr_cpp_xr_init -> OpenXRManager::Init): the manager constructed, then the
@@ -68,7 +65,7 @@ fn shutdown() {
         cvr_xr_remove_simulator_recenter();
     }
     let _init = INIT.lock().unwrap_or_else(|p| p.into_inner());
-    let (quads, overlay, panel) = frame_objects();
+    let (overlay, panel) = frame_objects();
     // SAFETY: as above; the objects are the manager's, alive for the process.
     unsafe {
         cvr_xr_manager_stop();
@@ -78,10 +75,7 @@ fn shutdown() {
         cvr_xr_framegen_overlay_shutdown(overlay, true);
         cvr_vrui_panel_shutdown(panel);
         cvr_gpu_hw_telemetry_stop();
-        for quad in quads {
-            cvr_xr_hud_quad_shutdown(quad);
-        }
-        cvr_xr_hud_quad_shutdown(cvr_xr::hud_quad::minimap_quad().cast());
+        crate::hud_frame::shutdown();
         cvr_intro_overlay_shutdown();
         crate::loading_host::shutdown();
         // The HUD channels: Main, Interaction, Basilisk, Surveillance, HitMarker, VehicleMinimap.

@@ -1227,6 +1227,15 @@ mod table {
     /// DesktopMirrorRender: only with a swapchain and a window.
     extern "C" fn desktop_mirror_render(swap_chain: *mut c_void, hwnd: *mut c_void) {
         if !swap_chain.is_null() && !hwnd.is_null() {
+            // The launcher's windowed outputs: the window is the player's, set up on its own thread at the first
+            // present (cvr_settings::desktop_window).
+            let free = cvr_settings::desktop_window::free();
+            cvr_gpu::desktop_mirror::PLAYER_WINDOW.store(free, core::sync::atomic::Ordering::Relaxed);
+            if free {
+                // SAFETY: plain getters.
+                let (w, h) = unsafe { (super::GetForcedDisplayModeWidth(), super::GetForcedDisplayModeHeight()) };
+                cvr_settings::desktop_window::on_present(hwnd as _, w, h);
+            }
             // SAFETY: the game's swapchain and window.
             unsafe { cvr_gpu::desktop_mirror::cvr_desktop_mirror_render(swap_chain, hwnd) }
         }

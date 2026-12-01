@@ -69,6 +69,15 @@
 //!   space_quad  pictures hung in the tracking space, drawn into an eye's image through its pose and frustum
 //!               (formerly src/Render/SpaceQuad.cpp)
 //!   sharpen_pass  CAS sharpening of a captured eye, in place or into another target (formerly src/Render/SharpenPass.cpp)
+/// THE XR SUBMIT RING (2026-11-30): the submit cycle's command allocators (cvr-render xr_submit.rs) and, with them, the
+/// slots of what a cycle's list records and keeps until the GPU is done -- the sRGB decode's descriptors (two per
+/// cycle), the depth layer's slots, the HUD canvases held for the eyes' images. Six, three until 2026-11-30: with frame
+/// generation two cycles go out per game frame while the GPU is still busy with the next one, and at 41 game frames a
+/// second on an RTX 3060 all three allocators were in flight for 8.7 cycles a second -- each such cycle refused after
+/// a 3 ms wait on the game's Present thread, its generated frame lost and the history reset (the status flipping to
+/// "Priming frame history").
+pub const SUBMIT_RING: usize = 6;
+
 pub mod caption;
 pub mod color_blit;
 pub mod command_resources;

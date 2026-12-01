@@ -207,6 +207,12 @@ static H_MONITOR: Ui<HWND> = Ui::new(null_mut());
 static RC_LABEL_MONITOR: Ui<RECT> = Ui::new(NO_RECT);
 /// How the VR menu is called (crate::launcher::MENU_CALL).
 static H_MENU_CALL: Ui<HWND> = Ui::new(null_mut());
+/// The update (crate::updater): the switch, the offer's two buttons and the corner it all shows in.
+static H_UPDATES: Ui<HWND> = Ui::new(null_mut());
+static H_UPDATE_INSTALL: Ui<HWND> = Ui::new(null_mut());
+static H_UPDATE_LATER: Ui<HWND> = Ui::new(null_mut());
+static RC_UPDATE: Ui<RECT> = Ui::new(NO_RECT);
+static UPDATES_ON: Ui<bool> = Ui::new(true);
 static RC_LABEL_MENU_CALL: Ui<RECT> = Ui::new(NO_RECT);
 /// The VR menu's calls in MENU_CALL's order: automatic, the thumbrest, the thumbstick, the right grip (each with the swipe).
 const MENU_CALL_OPTIONS: [&str; 4] = ["Auto (thumbrest on Quest 3)", "Thumbrest + gesture", "Thumbstick + gesture", "Grip + gesture"];
@@ -276,6 +282,9 @@ const ID_CHECK_VR: i32 = 115;
 const ID_CHECK_PLANE: i32 = 116;
 const ID_COMBO_MONITOR: i32 = 117;
 const ID_COMBO_MENU_CALL: i32 = 118;
+const ID_CHECK_UPDATES: i32 = 119;
+const ID_BUTTON_UPDATE: i32 = 120;
+const ID_BUTTON_LATER: i32 = 121;
 
 /// The on / off switches' own check state (an owner-drawn button keeps none).
 fn switch_state(id: i32) -> Option<&'static Ui<bool>> {
@@ -286,6 +295,7 @@ fn switch_state(id: i32) -> Option<&'static Ui<bool>> {
         ID_CHECK_PHYSICS => Some(&PHYSICS_ON),
         ID_CHECK_VR => Some(&VR_ON),
         ID_CHECK_PLANE => Some(&PLANE_ON),
+        ID_CHECK_UPDATES => Some(&UPDATES_ON),
         _ => None,
     }
 }
@@ -1588,6 +1598,86 @@ unsafe fn paint_window(dc: HDC, rc: &RECT) {
             DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS,
             0,
         );
+        paint_update(dc);
+    }
+}
+
+/// The update's corner, top right: what the check found, the offer (its buttons are controls), the download's bar.
+unsafe fn paint_update(dc: HDC) {
+    use crate::updater::State;
+    let rc = RC_UPDATE.get();
+    // SAFETY: the window's (buffered) DC.
+    unsafe {
+        if IsRectEmpty(&rc) != 0 {
+            return;
+        }
+        let line = |top: i32, h: i32| RECT { left: rc.left, top: rc.top + top, right: rc.right, bottom: rc.top + top + h };
+        let one = DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS;
+        let title = |s: &str, col: COLORREF| text(dc, &wide(s), line(0, px(24)), FONT_BUTTON.get(), col, one, px(1));
+        let note = |top: i32, s: &str| text(dc, &wide(s), line(top, px(20)), FONT_HINT.get(), COL_MUTED, one, 0);
+        match crate::updater::state() {
+            State::Idle => {}
+            State::Checking => note(0, "Checking for updates ..."),
+            State::UpToDate => note(0, &format!("Up to date  ({})", cvr_host::RELEASE)),
+            State::Available { tag, size, .. } => {
+                title(&format!("UPDATE {tag} AVAILABLE"), COL_ACCENT);
+                let mb = if size > 0 { format!("  ({:.0} MB)", size as f64 / 1048576.0) } else { String::new() };
+                note(px(26), &format!("Install it now?{mb} The game closes and starts again."));
+            }
+            State::Downloading { tag, got, size } => {
+                title(&format!("DOWNLOADING {tag}"), COL_ACCENT);
+                let track = line(px(32), px(10));
+                rounded(dc, &track, px(5), COL_SURFACE, COL_BORDER);
+                let share = if size > 0 { (got as f64 / size as f64).clamp(0.0, 1.0) } else { 0.0 };
+                let w = ((track.right - track.left) as f64 * share) as i32;
+                if w > px(10) {
+                    let fill = RECT { right: track.left + w, ..track };
+                    rounded(dc, &fill, px(5), COL_ACCENT, COL_ACCENT);
+                }
+                let mb = |b: u64| b as f64 / 1048576.0;
+                note(px(48), &format!("{:.0}%    {:.1} / {:.1} MB", share * 100.0, mb(got), mb(size)));
+            }
+            State::Installing { tag } => {
+                title(&format!("INSTALLING {tag}"), COL_ACCENT);
+                note(px(26), "The game closes; the update window installs and starts it again.");
+            }
+            State::Failed(why) => {
+                title("UPDATE FAILED", COL_MUTED);
+                note(px(26), &why);
+            }
+        }
+    }
+}
+
+/// The offer's buttons: INSTALL in the accent, LATER as a field.
+unsafe fn draw_offer_button(d: &DRAWITEMSTRUCT, label: &str, accent: bool) {
+    // SAFETY: the button's DC for this paint.
+    unsafe {
+        FillRect(d.hDC, &d.rcItem, BRUSH_BG.get());
+        let hot = HOT.get() == d.hwndItem;
+        let down = d.itemState & ODS_SELECTED != 0;
+        let (fill, border, ink) = if accent {
+            let f = if down { COL_ACCENT_DOWN } else if hot { COL_ACCENT_HOT } else { COL_ACCENT };
+            (f, f, COL_ON_ACCENT)
+        } else {
+            (if down || hot { COL_SURFACE_HOT } else { COL_SURFACE }, if hot { COL_BORDER_HOT } else { COL_BORDER }, COL_TEXT)
+        };
+        rounded(d.hDC, &d.rcItem, px(6), fill, border);
+        text(d.hDC, &wide(label), d.rcItem, FONT_BUTTON.get(), ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE, px(1));
+    }
+}
+
+/// The offer's buttons shown while there is an offer; the corner painted again.
+unsafe fn update_changed(hwnd: HWND) {
+    // SAFETY: the launcher's own window and controls.
+    unsafe {
+        let offer = matches!(crate::updater::state(), crate::updater::State::Available { .. });
+        for b in [H_UPDATE_INSTALL.get(), H_UPDATE_LATER.get()] {
+            if !b.is_null() {
+                ShowWindow(b, if offer { SW_SHOW } else { SW_HIDE });
+            }
+        }
+        InvalidateRect(hwnd, &RC_UPDATE.get(), 0);
     }
 }
 
@@ -1865,9 +1955,16 @@ unsafe fn create(hwnd: HWND) {
         RC_SUB.set(RECT {
             left: margin,
             top: y + px(44),
-            right: feature_right,
+            right,
             bottom: y + px(84),
         });
+        // the update's corner: the right column's head, above the rule
+        RC_UPDATE.set(RECT { left: feature_left, top: y, right: feature_right, bottom: y + px(92) });
+        let offer_top = y + px(54);
+        H_UPDATE_INSTALL.set(make_button(hwnd, ID_BUTTON_UPDATE, "Install", RECT { left: feature_left, top: offer_top, right: feature_left + px(170), bottom: offer_top + px(34) }));
+        H_UPDATE_LATER.set(make_button(hwnd, ID_BUTTON_LATER, "Later", RECT { left: feature_left + px(182), top: offer_top, right: feature_left + px(292), bottom: offer_top + px(34) }));
+        ShowWindow(H_UPDATE_INSTALL.get(), SW_HIDE);
+        ShowWindow(H_UPDATE_LATER.get(), SW_HIDE);
         y += px(98);
         RC_RULE.set(RECT {
             left: margin,
@@ -1991,7 +2088,8 @@ unsafe fn create(hwnd: HWND) {
         fy += px(64);
         RC_LABEL_MONITOR.set(RECT { left: feature_left, top: fy, right: feature_right, bottom: fy + px(18) });
         H_MONITOR.set(make_combo(hwnd, ID_COMBO_MONITOR, feature_left, fy + px(26), feature_right - feature_left));
-        for label in ["Default", "Left eye", "Right eye"] {
+        // The item's index is monitor_output: the same three pictures again in an ordinary window (desktop_window.rs).
+        for label in ["Default", "Left eye", "Right eye", "Default (Windowed)", "Left eye (Windowed)", "Right eye (Windowed)"] {
             let label = wide(label);
             send(H_MONITOR.get(), CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
         }
@@ -2027,6 +2125,9 @@ unsafe fn create(hwnd: HWND) {
                 bottom: y + px(42),
             },
         ));
+        y += px(42) + px(12);
+        UPDATES_ON.set(crate::launcher::CHECK_UPDATES.load(Ordering::Relaxed) != 0);
+        H_UPDATES.set(make_button(hwnd, ID_CHECK_UPDATES, "Check for updates", RECT { left: margin, top: y, right, bottom: y + px(42) }));
         y += px(42) + px(24);
 
         H_START.set(make_button(
@@ -2043,6 +2144,11 @@ unsafe fn create(hwnd: HWND) {
         y += px(48) + px(28);
         // the right column's last field (the VR menu's call: its label's line, the closed box) when it runs longer
         CLIENT_H.set(y.max(fy + px(26) + px(40) + px(28)));
+        crate::updater::attach(hwnd);
+        if UPDATES_ON.get() {
+            crate::updater::start_check(hwnd);
+        }
+        update_changed(hwnd);
     }
 }
 
@@ -2083,6 +2189,9 @@ unsafe extern "system" fn launcher_wnd_proc(
                         ID_CHECK_LOBBY => draw_switch(d, on(&LOBBY_ON), "VR Lobby", "The main menu in its own VR world."),
                         ID_CHECK_INTERFACE => draw_switch(d, on(&INTERFACE_ON), "VR Interface", "SAO menu, shops and storage in VR."),
                         ID_CHECK_PHYSICS => draw_switch(d, on(&PHYSICS_ON), "Hand physics", "Collisions, object/NPC grabs and climbing."),
+                        ID_CHECK_UPDATES => draw_switch(d, on(&UPDATES_ON), "Check for updates", "Look for a new release when the launcher opens."),
+                        ID_BUTTON_UPDATE => draw_offer_button(d, "INSTALL", true),
+                        ID_BUTTON_LATER => draw_offer_button(d, "LATER", false),
                         ID_BUTTON_RES_DOWN | ID_BUTTON_RES_UP => draw_step(d, d.CtlID as i32 == ID_BUTTON_RES_UP),
                         _ => {}
                     }
@@ -2112,6 +2221,10 @@ unsafe extern "system" fn launcher_wnd_proc(
                 return 0;
             }
             WM_MOUSEMOVE => set_hot(null_mut()),
+            crate::updater::WM_UPDATE => {
+                update_changed(hwnd);
+                return 0;
+            }
             WM_COMMAND => command(
                 hwnd,
                 (wparam >> 16 & 0xFFFF) as u32,
@@ -2143,10 +2256,13 @@ unsafe extern "system" fn launcher_wnd_proc(
                 }
                 for h in [
                     &H_HMD, &H_RUNTIME, &H_MONITOR, &H_MENU_CALL, &H_RES, &H_DEBUG, &H_START, &HOT, &H_RES_DOWN, &H_RES_UP, &H_SLIDER,
-                    &H_EDIT_W, &H_EDIT_H, &H_EDIT_ASPECT, &H_LOBBY, &H_INTERFACE, &H_PHYSICS,
+                    &H_EDIT_W, &H_EDIT_H, &H_EDIT_ASPECT, &H_LOBBY, &H_INTERFACE, &H_PHYSICS, &H_UPDATES, &H_UPDATE_INSTALL,
+                    &H_UPDATE_LATER,
                 ] {
                     h.set(null_mut());
                 }
+                // a download under way goes with the window
+                crate::updater::detach();
                 SLIDER_DRAG.set(false);
             }
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2197,6 +2313,24 @@ unsafe fn command(hwnd: HWND, notif: u32, id: i32, lparam: LPARAM) {
         } else if id == ID_CHECK_DEBUG && notif == BN_CLICKED {
             DEBUG_ON.set(!DEBUG_ON.get());
             InvalidateRect(H_DEBUG.get(), core::ptr::null(), 0);
+        } else if id == ID_CHECK_UPDATES && notif == BN_CLICKED {
+            // kept at once: it decides the next launch's check as well
+            UPDATES_ON.set(!UPDATES_ON.get());
+            crate::launcher::CHECK_UPDATES.store(UPDATES_ON.get() as i32, Ordering::Relaxed);
+            crate::launcher::cvr_launcher_save(0, 0);
+            if UPDATES_ON.get() {
+                crate::updater::start_check(hwnd);
+            } else {
+                crate::updater::dismiss();
+            }
+            InvalidateRect(H_UPDATES.get(), core::ptr::null(), 0);
+            update_changed(hwnd);
+        } else if id == ID_BUTTON_UPDATE && notif == BN_CLICKED {
+            crate::updater::start_install();
+            update_changed(hwnd);
+        } else if id == ID_BUTTON_LATER && notif == BN_CLICKED {
+            crate::updater::dismiss();
+            update_changed(hwnd);
         } else if id == ID_BUTTON_START || id == IDOK {
             start_game(hwnd);
         } else if id == IDCANCEL {
@@ -2745,7 +2879,7 @@ mod window_tests {
                 }
                 6 => {
                     let monitor = item(window, ID_COMBO_MONITOR);
-                    check(send(monitor, CB_GETCOUNT, 0, 0) == 3 && send(monitor, CB_GETCURSEL, 0, 0) == 0 && combo_text(monitor, 1) == "Left eye" && combo_text(monitor, 2) == "Right eye", "monitor choices missing")?;
+                    check(send(monitor, CB_GETCOUNT, 0, 0) == 6 && send(monitor, CB_GETCURSEL, 0, 0) == 0 && combo_text(monitor, 1) == "Left eye" && combo_text(monitor, 2) == "Right eye" && combo_text(monitor, 3) == "Default (Windowed)" && combo_text(monitor, 4) == "Left eye (Windowed)" && combo_text(monitor, 5) == "Right eye (Windowed)", "monitor choices missing")?;
                     send(monitor, CB_SETCURSEL, 1, 0);
                     // OWN SIZES (engine stereo): typed sides, a typed aspect, - / +, the slider's keys, the switches
                     select_hmd(window, 2); // Quest 3

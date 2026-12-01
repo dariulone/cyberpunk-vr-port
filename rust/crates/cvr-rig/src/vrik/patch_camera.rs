@@ -8,7 +8,7 @@
 //! The compare-exchange on the aim epoch is not decoration: the site is reached from several engine job threads, so
 //! "compose once per interval" needs it to mean once. The long notes on every decision below are at the C++
 //! original's lines; this port keeps the decisions and their order, operation for operation.
-use super::body_heading::{cvr_body_heading_offset, cvr_body_read_tracking_yaw};
+use super::body_heading::{cvr_body_heading_offset, cvr_body_read_tracking_yaw, hold_resume, last_body_offset};
 use super::camera_link::{
     cvr_camera_anchor_recipe_read, cvr_camera_body_anchor_yaw, cvr_camera_cam_write_quat_publish, cvr_camera_cam_write_quat_read,
     cvr_camera_cam_write_record_push, cvr_camera_main_eye_centre_publish, cvr_camera_placed_pose_enabled, cvr_camera_placed_pose_push, HeadPose, Vec2,
@@ -264,6 +264,8 @@ struct Compose {
     yaw_held_valid: bool,
     prev_yaw: f32,
     prev_yaw_valid: bool,
+    /// The body's turn away from the view when the game took the player's camera, and the tracking origin it holds for.
+    taken: Option<(f32, u64)>,
 }
 static COMPOSE: Mutex<Option<Compose>> = Mutex::new(None);
 /// The census snapshots (last MAIN and VRCAM positions and the head delta each was patched against).
@@ -286,7 +288,30 @@ impl Compose {
             yaw_held_valid: false,
             prev_yaw: 0.0,
             prev_yaw_valid: false,
+            taken: None,
         }
+    }
+    /// A CAMERA THE GAME TAKES (a scene, an interaction, a vehicle's seat) STARTS FROM THE BODY'S YAW, and the head-led
+    /// body had turned with the player's own head: that head yaw is in the HMD's orientation already, so the base
+    /// leaves the body's turn out -- where the player looks, the game's camera looks. Without it a player who had
+    /// turned round in the room and back with the stick watched the scene behind V, and sat in a car facing its back
+    /// (2026-11-30). Latched when the game takes the camera, kept until the on-foot heading is back (which starts from
+    /// it); none once the runtime recentres the head.
+    fn taken_camera_offset(&mut self, player: usize, origin: u64) -> f32 {
+        let (offset, from) = *self.taken.get_or_insert_with(|| (last_body_offset(player, origin).unwrap_or(0.0), origin));
+        let offset = if from == origin { offset } else { 0.0 };
+        hold_resume(Some((player, origin, offset)));
+        offset
+    }
+    /// The game gave the camera back: the turn still left out until the heading is back (`None` while it is not).
+    fn taken_until_heading(&mut self, player: usize, origin: u64, heading_back: bool) -> Option<f32> {
+        if heading_back {
+            if self.taken.take().is_some() {
+                hold_resume(None);
+            }
+            return None;
+        }
+        self.taken.map(|_| self.taken_camera_offset(player, origin))
     }
     /// THE SCENE YAW, INTEGRATED HERE BECAUSE THIS IS WHERE IT IS SPENT: against the time since the previous
     /// composition; closing the gate zeroes it, so a scene that ends hands the view back to the game's yaw.
@@ -525,11 +550,13 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                 let mut native_stick_yaw = 0.0f32;
                 if native_main_base && CyberpunkVR_HeadingFromPreWrite != 0 {
                     let scene_yaw = c.scene_stick_yaw_rad();
-                    native_stick_yaw = scene_yaw;
+                    let origin = if selected { selected_pose.origin_serial } else { cvr_cpp_xr_tracking_origin_serial() };
+                    let taken = c.taken_camera_offset(current_player, origin);
+                    native_stick_yaw = scene_yaw - taken;
                     let entity = if have_camera_owner && camera_owner_before.owner == current_player { Some(&camera_owner_before.rotation) } else { None };
                     let hs = core::ptr::read_volatile(&raw const g_headingSy);
                     let hc = core::ptr::read_volatile(&raw const g_headingCy);
-                    native_heading = c.vehicle.for_frame(epoch, entity, 2.0 * atan2(hs, hc) + scene_yaw, scene_yaw);
+                    native_heading = c.vehicle.for_frame(epoch, entity, 2.0 * atan2(hs, hc) + native_stick_yaw, native_stick_yaw);
                 } else {
                     c.fpp_comfort_stop(); // the next FPP cinematic starts on its own camera
                 }
@@ -596,6 +623,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         let mut h_sy = core::ptr::read_volatile(&raw const g_headingSy);
                         let mut h_cy = core::ptr::read_volatile(&raw const g_headingCy);
                         if have_body_tracking_yaw {
+                            c.taken_until_heading(current_player, p.origin_serial, true);
                             let yaw = body_tracking_yaw + c.scene_stick_yaw_rad();
                             g_viewYawUsedRad = yaw;
                             g_viewYawUsedValid = 1;
@@ -654,6 +682,10 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                                 }
                             }
                             yaw += c.scene_stick_yaw_rad();
+                            // BETWEEN THE SCENE'S END AND THE HEADING'S RETURN the turn stays left out.
+                            if let Some(taken) = c.taken_until_heading(current_player, p.origin_serial, false) {
+                                yaw -= taken;
+                            }
                             g_viewYawUsedRad = yaw;
                             g_viewYawUsedValid = 1;
                             h_sy = sin(yaw * 0.5);

@@ -5,13 +5,19 @@ its own cpvr_hud_hints.archive until 0.2.6).
 
 BASE_JSON_DIR holds vr_hud_hints.xbm.json / .inkatlas.json as WolvenKit writes them from the archive in the repository
 (the controls guide's sheet: Kenney's Meta Quest glyphs and the first "rest"). Two rows of 112-px cells are added below
-the sheet with the glyphs the HUD's chord hints use, drawn as the game's own pad glyphs are
-(base\\gameplay\\gui\\common\\input\\icons_durango.inkatlas): a white shape with its letters cut out, premultiplied, so
-the HUD's tint colours it like the glyph beside it:
+the sheet with the glyphs the HUD's chord hints use, all of Kenney's Meta Quest family (Input Prompts, CC0) so they read
+as one with the joysticks: a white shape with its letters cut out, premultiplied, so the HUD's tint colours it like the
+glyph beside it:
 
-    vr_rest_l / vr_rest_r   a Touch controller's thumbrest (a flat pad: a pill, the side's corner cut as LB / RB)
-    vr_grip_l / vr_grip_r   the grip (a tall pad on the side, as LT / RT are tall)
+    vr_rest_l / vr_rest_r   a Touch controller's thumbrest (Kenney has none): the grip's tall capsule (quest_grip_left's
+                            outline) with the side's letter over "REST", each as large as fits (Bahnschrift Bold, the
+                            word in its condensed cut) -- read at the HUD's size
+    vr_grip_l / vr_grip_r   the grip: Kenney's own LG / RG (the sheet's lg / rg)
     vr_tri                  PSVR2's Triangle touch
+    ls_left / ls_right      the left stick pushed left / right and left-right, in the sheet's own joystick style: the
+    ls_horizontal           left stick's body (ls) with the arrows of the right stick's rs_left / rs_right /
+                            rs_horizontal (the guide's sheet has them for the right stick only; the HUD's hints show the
+                            left stick's directions when the D-pad's chord is mirrored)
 
 The sheet grows from 560 to 784 rows; the old parts keep their pixels (their UVs scaled to the new height). OUT_DIR gets
 both JSON files, for WolvenKit's json_to_cr2w; the two cooked files then go into the extracted tree of the one archive
@@ -21,14 +27,22 @@ import copy
 import json
 import pathlib
 import sys
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 CELL = 112
 SCALE = 4
 NEW_ROWS = 2
 
 
-def font(px):
+def font(px, variation='Bold'):
+    """Bahnschrift (Windows' DIN-like face, as the HUD's own type) in its bold or bold condensed cut; Segoe UI Black or
+    Arial Black without it."""
+    try:
+        f = ImageFont.truetype('bahnschrift.ttf', px)
+        f.set_variation_by_name(variation)
+        return f
+    except (OSError, ValueError):
+        pass
     for name in ('seguibl.ttf', 'ariblk.ttf', 'arialbd.ttf'):
         try:
             return ImageFont.truetype(name, px)
@@ -37,42 +51,50 @@ def font(px):
     return ImageFont.load_default()
 
 
-def cut_text(d, box, text, px):
-    """The text cut out of the shape (drawn in 0), centred in box."""
-    f = font(px)
-    b = d.textbbox((0, 0), text, font=f)
-    tw, th = b[2] - b[0], b[3] - b[1]
+def cut_text(d, box, text, variation='Bold'):
+    """The text cut out of the shape (drawn in 0), as large as fits the box, centred in it."""
     x0, y0, x1, y1 = box
+    px, best = 8, None
+    while True:
+        f = font(px, variation)
+        b = d.textbbox((0, 0), text, font=f)
+        if b[2] - b[0] > x1 - x0 or b[3] - b[1] > y1 - y0:
+            break
+        best = (f, b)
+        px += 2
+    f, b = best
+    tw, th = b[2] - b[0], b[3] - b[1]
     d.text(((x0 + x1 - tw) / 2 - b[0], (y0 + y1 - th) / 2 - b[1]), text, font=f, fill=0)
 
 
-def pad(side, text, tall):
-    """A pad glyph: a rounded body, one corner cut on its side (as the game's LB / RB), the word cut out."""
+def rest_capsule(sheet, side):
+    """The thumbrest: the outline of Kenney's grip glyph (the sheet's lg: a tall capsule), filled, with the side's
+    letter over the word REST cut out of it."""
+    # the capsule as large as LG's (its bounding box less its antialiased rim)
+    x0, y0, x1, y1 = [v * SCALE for v in sheet('lg').getchannel('A').getbbox()]
+    x0, y0, x1, y1 = x0 + 2 * SCALE, y0 + 2 * SCALE, x1 - 2 * SCALE, y1 - 2 * SCALE
     s = CELL * SCALE
     im = Image.new('L', (s, s), 0)
     d = ImageDraw.Draw(im)
-    if tall:
-        w, h = int(s * 0.62), int(s * 0.84)
-    else:
-        w, h = int(s * 0.94), int(s * 0.66)
-    x0, y0 = (s - w) // 2, (s - h) // 2
-    x1, y1 = x0 + w, y0 + h
-    r = int(min(w, h) * 0.30)
-    d.rounded_rectangle([x0, y0, x1, y1], radius=r, fill=255)
-    cut = int(min(w, h) * 0.42)
-    # the side's top corner cut away, as the game's LB / RB (its outer side)
-    if side == 'l':
-        d.polygon([(x0 - 2, y0 - 2), (x0 + cut, y0 - 2), (x0 - 2, y0 + cut)], fill=0)
-    else:
-        d.polygon([(x1 + 2, y0 - 2), (x1 - cut, y0 - 2), (x1 + 2, y0 + cut)], fill=0)
-    # two lines: the side's letter over the word
-    if tall:
-        cut_text(d, (x0, y0 + h * 0.10, x1, y0 + h * 0.48), side.upper(), int(h * 0.30))
-        cut_text(d, (x0, y0 + h * 0.48, x1, y1 - h * 0.08), text, int(w * 0.27))
-    else:
-        cut_text(d, (x0, y0 + h * 0.06, x1, y0 + h * 0.46), side.upper(), int(h * 0.36))
-        cut_text(d, (x0, y0 + h * 0.44, x1, y1 - h * 0.06), text, int(h * 0.36))
+    w, h = x1 - x0, y1 - y0
+    d.rounded_rectangle([x0, y0, x1, y1], radius=w // 2, fill=255)
+    cut_text(d, (x0 + w * 0.28, y0 + h * 0.14, x1 - w * 0.28, y0 + h * 0.46), side.upper())
+    cut_text(d, (x0 + w * 0.12, y0 + h * 0.52, x1 - w * 0.12, y1 - h * 0.16), 'REST', 'Bold Condensed')
     return im.resize((CELL, CELL), Image.Resampling.LANCZOS)
+
+
+def joystick_with_arrows(sheet, body, arrows, plain):
+    """The right stick's arrow glyph `arrows` with the letter of the stick `body`: the joysticks are drawn alike at the
+    same place in their cells and differ only in the letter cut into the stick's top, so the box where `plain` (the
+    right stick's plain glyph) and `body` differ is taken from `body`, all else (rim, arrows, the gaps cut between
+    them) from `arrows`."""
+    def get(name):
+        return sheet(name).getchannel('A')
+    x0, y0, x1, y1 = ImageChops.difference(get(plain), get(body)).getbbox()
+    box = (x0 - 2, y0 - 2, x1 + 2, y1 + 2)
+    a = get(arrows).copy()
+    a.paste(get(body).crop(box), box[:2])
+    return a
 
 
 def triangle():
@@ -89,13 +111,18 @@ def triangle():
     return im.resize((CELL, CELL), Image.Resampling.LANCZOS)
 
 
+# each drawn from nothing, or (the left stick's directions) from the sheet's own parts: sheet(name) is a part's cell
 GLYPHS = [
-    ('vr_rest_l', lambda: pad('l', 'REST', False)),
-    ('vr_rest_r', lambda: pad('r', 'REST', False)),
-    ('vr_grip_l', lambda: pad('l', 'GRIP', True)),
-    ('vr_grip_r', lambda: pad('r', 'GRIP', True)),
-    ('vr_tri', triangle),
+    ('vr_rest_l', lambda sheet: rest_capsule(sheet, 'l')),
+    ('vr_rest_r', lambda sheet: rest_capsule(sheet, 'r')),
+    ('vr_grip_l', lambda sheet: sheet('lg').getchannel('A')),
+    ('vr_grip_r', lambda sheet: sheet('rg').getchannel('A')),
+    ('vr_tri', lambda sheet: triangle()),
+    ('ls_left', lambda sheet: joystick_with_arrows(sheet, 'ls', 'rs_left', 'rs')),
+    ('ls_right', lambda sheet: joystick_with_arrows(sheet, 'ls', 'rs_right', 'rs')),
+    ('ls_horizontal', lambda sheet: joystick_with_arrows(sheet, 'ls', 'rs_horizontal', 'rs')),
 ]
+ADDED = {name for name, _ in GLYPHS}
 
 
 def main():
@@ -112,10 +139,16 @@ def main():
     parts = ink['Data']['RootChunk']['slots']['Elements'][0]['parts']
     names = [p['partName']['$value'] for p in parts]
     # an earlier run's glyphs are drawn again, not added twice
-    keep = [p for p in parts if not p['partName']['$value'].startswith('vr_')]
+    keep = [p for p in parts if p['partName']['$value'] not in ADDED]
     if len(keep) != len(parts):
-        h = max(round(p['clippingRectInUVCoords']['Bottom'] * h) for p in keep)
+        # the kept parts' UVs are of the grown sheet: made the cropped sheet's
+        grown = h
+        h = max(round(p['clippingRectInUVCoords']['Bottom'] * grown) for p in keep)
         old = old.crop((0, 0, w, h))
+        for p in keep:
+            uv = p['clippingRectInUVCoords']
+            uv['Top'] = uv['Top'] * grown / h
+            uv['Bottom'] = uv['Bottom'] * grown / h
         parts[:] = keep
     nh = h + NEW_ROWS * CELL
     sheet = Image.new('RGBA', (w, nh), (0, 0, 0, 0))
@@ -126,9 +159,15 @@ def main():
         uv['Bottom'] = uv['Bottom'] * h / nh
     cols = w // CELL
     template = copy.deepcopy(parts[0])
+    uv_of = {p['partName']['$value']: p['clippingRectInUVCoords'] for p in parts}
+
+    def cell(name):
+        uv = uv_of[name]
+        return old.crop((round(uv['Left'] * w), round(uv['Top'] * nh), round(uv['Right'] * w), round(uv['Bottom'] * nh)))
     for i, (name, draw) in enumerate(GLYPHS):
         x, y = (i % cols) * CELL, h + (i // cols) * CELL
-        a = draw()
+        a = draw(cell)
+        assert a.size == (CELL, CELL), (name, a.size)
         # premultiplied white: the colour is the coverage
         sheet.paste(Image.merge('RGBA', (a, a, a, a)), (x, y))
         p = copy.deepcopy(template)

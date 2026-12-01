@@ -363,6 +363,7 @@ struct State {
     settings: Settings,
     /// The centre it was built for (on the eye's lens axis at that time).
     center_region: foveated::Region,
+    effective_offset: [f32; 2],
     evaluations: u64,
     resets: u64,
     first: bool,
@@ -810,6 +811,7 @@ unsafe fn create_state(
     s: &Source,
     settings: Settings,
     center_region: foveated::Region,
+    effective_offset: [f32; 2],
     original: usize,
     config: &FeatureConfig,
     release: Option<ReleaseFn>,
@@ -869,6 +871,7 @@ unsafe fn create_state(
         presets: config.presets,
         settings,
         center_region,
+        effective_offset,
         evaluations: 0,
         resets: 0,
         first: true,
@@ -1098,14 +1101,38 @@ unsafe fn process(
         let main_right = unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_MainIsRightEye) } != 0;
         (pose.view as usize - 1) ^ main_right as usize
     };
-    let wanted = foveated::center_region(
-        settings,
-        source.render_w,
-        source.render_h,
-        source.output_w,
-        source.output_h,
-        foveated::eye_axis(physical),
+    let base_axis = foveated::eye_axis(physical);
+    let (gaze_axis, eff_ox, eff_oy, _driving) = crate::eye_gaze::resolve_eye_center(
+        physical,
+        base_axis,
+        settings.width_percent,
+        settings.height_percent,
+        settings.offset_x_percent,
+        settings.offset_y_percent,
     );
+    let wanted = match gaze_axis {
+        Some(axis) => {
+            let mut zero_offset = settings;
+            zero_offset.offset_x_percent = 0.0;
+            zero_offset.offset_y_percent = 0.0;
+            foveated::center_region(
+                zero_offset,
+                source.render_w,
+                source.render_h,
+                source.output_w,
+                source.output_h,
+                axis,
+            )
+        }
+        None => foveated::center_region(
+            settings,
+            source.render_w,
+            source.render_h,
+            source.output_w,
+            source.output_h,
+            base_axis,
+        ),
+    };
     let stale = match &g.views[eye] {
         None => true,
         Some(r) => {
@@ -1119,8 +1146,11 @@ unsafe fn process(
                 || s.flags != flags
                 || s.quality != quality
                 || s.presets != config.presets
-                || !s.settings.same_reconstruction(&settings)
-                || s.center_region != wanted
+                || !s.settings.same_allocation(&settings)
+                || s.center.region.width != wanted.width
+                || s.center.region.height != wanted.height
+                || s.center.region.input_w != wanted.input_w
+                || s.center.region.input_h != wanted.input_h
         }
     };
     if stale {
@@ -1131,7 +1161,16 @@ unsafe fn process(
         };
         // SAFETY: the recording list.
         g.views[eye] = unsafe {
-            create_state(l, &source, settings, wanted, handle as usize, &config, release)
+            create_state(
+                l,
+                &source,
+                settings,
+                wanted,
+                [eff_ox, eff_oy],
+                handle as usize,
+                &config,
+                release,
+            )
         };
     }
     let Some(state_ref) = g.views[eye].clone().filter(|s| keep(l, s)) else {
@@ -1141,15 +1180,37 @@ unsafe fn process(
     let _private_commands = cvr_host::probe::Internal::new();
     // SAFETY: under CORE's lock; the state's only user.
     let state = unsafe { state_ref.state() };
+    state.settings = settings;
+    state.effective_offset = [eff_ox, eff_oy];
     // SAFETY: the game's parameter object.
     let reset = state.first || unsafe { integer(params, c"Reset", 0) } != 0;
+    let prev_region = foveated::Region {
+        x: state.center.region.x,
+        y: state.center.region.y,
+        width: state.center.region.width,
+        height: state.center.region.height,
+        input_w: state.center.region.input_w,
+        input_h: state.center.region.input_h,
+        source_x: state.center.region.source_x,
+        source_y: state.center.region.source_y,
+    };
+    let (moved, center_reset, saccade_reset, crop_shift) =
+        foveated::compute_crop_step(reset, prev_region, wanted);
+    let moved_gpu = gpu_region(wanted);
+    if moved {
+        state.center_region = wanted;
+        state.center.region = moved_gpu;
+        state.gpu.move_center(moved_gpu, crop_shift);
+    } else {
+        state.gpu.move_center(state.center.region, [0.0, 0.0]);
+    }
     // SAFETY: the recording list, the game's parameters and NGX's entry points.
     unsafe {
         let timer = timer(l, false);
         let mut result = evaluate_region(l, p, &source, state, index, false, reset);
         stamp(l, &timer, 1);
         if success(result) {
-            result = evaluate_region(l, p, &source, state, index, true, reset);
+            result = evaluate_region(l, p, &source, state, index, true, center_reset);
         }
         stamp(l, &timer, 2);
         if success(result) && state.gpu.composite(l, &source, settings.show_boundary) {
@@ -1157,7 +1218,7 @@ unsafe fn process(
             finish_timer(l, timer, 4);
             state.first = false;
             state.evaluations += 1;
-            state.resets += reset as u64;
+            state.resets += (reset || saccade_reset) as u64;
             g.view_calls[eye] += 1;
             ACTIVE.fetch_add(1, SeqCst);
             g.native_reset[eye] = true;
@@ -1456,6 +1517,11 @@ fn publish(g: &Core) {
     let same = settings.same_reconstruction(&requested)
         && settings.show_boundary == requested.show_boundary;
     root.insert("pending_settings", Json::Bool(!same));
+    let gaze = crate::eye_gaze::get_status();
+    root.insert("eye_tracked", Json::Bool(gaze.enabled));
+    root.insert("eye_gaze_state", Json::S(gaze.state.as_str().into()));
+    root.insert("eye_gaze_blend", Json::F(f64::from(gaze.blend)));
+    root.insert("eye_gaze_valid_samples", Json::U(gaze.valid_samples));
     let current = {
         let mut s = stats();
         let installed = INSTALLED.load(SeqCst);
@@ -1521,11 +1587,11 @@ fn publish(g: &Core) {
         v.insert("center_quality", Json::U(u64::from(state.quality)));
         v.insert(
             "offset_x_percent",
-            Json::F(f64::from(state.settings.offset_x_percent)),
+            Json::F(f64::from(state.effective_offset[0])),
         );
         v.insert(
             "offset_y_percent",
-            Json::F(f64::from(state.settings.offset_y_percent)),
+            Json::F(f64::from(state.effective_offset[1])),
         );
         v.insert(
             "center_presets",

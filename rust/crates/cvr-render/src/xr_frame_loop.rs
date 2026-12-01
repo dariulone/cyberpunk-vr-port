@@ -29,16 +29,14 @@ pub struct FrameHost {
     pub ctx: *mut c_void,
     /// g_verboseLog.
     pub verbose: *const i32,
-    pub quads: [*mut c_void; 5],
     pub framegen_overlay: *mut c_void,
     pub settings_panel: *mut c_void,
     /// The PSVR2 Toolkit bridge's haptic channel heartbeat (cvr::psvr2::Haptics().Heartbeat()).
     pub heartbeat: extern "C" fn(ctx: *mut c_void),
 }
 const _: () = assert!(
-    core::mem::size_of::<FrameHost>() == 80
-        && core::mem::offset_of!(FrameHost, quads) == 16
-        && core::mem::offset_of!(FrameHost, heartbeat) == 72
+    core::mem::size_of::<FrameHost>() == 40
+        && core::mem::offset_of!(FrameHost, heartbeat) == 32
 );
 
 /// cvr::vrui::Tracking (include/Overlay/VrInteraction.hpp): this cycle's head and hands for the overlay.
@@ -263,6 +261,9 @@ unsafe fn cycle(h: &FrameHost, shared: &cvr_xr::events::SessionShared) {
         let mut head: cvr_xr::head::CycleHead = core::mem::zeroed();
         cvr_xr::head::cvr_xr_locate_cycle_head(&head_in, &mut head);
         let head_pose: xr::Posef = core::mem::transmute(head.location);
+        if !head.located {
+            cvr_xr::eye_gaze::note_unlocated();
+        }
         if head.located {
             // THE HANDS and the overlay's tracking (cvr_xr::cycle).
             let mut ui = UiTracking {
@@ -320,7 +321,6 @@ unsafe fn cycle(h: &FrameHost, shared: &cvr_xr::events::SessionShared) {
             wait_ms: frame.wait_ms,
             head_pose,
             tracking_origin: cvr_xr::tracking::origin_serial(),
-            quads: h.quads,
             framegen_overlay: h.framegen_overlay,
             settings_panel: h.settings_panel,
             frame_sync_event: submission.frame_sync_event(),

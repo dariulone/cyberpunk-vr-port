@@ -66,6 +66,7 @@ unsafe extern "C" {
     safe fn cvr_hook_held_body_install() -> bool;
     safe fn cvr_hook_physx_step_install() -> bool;
     safe fn cvr_hook_dynamic_texture_origins_install() -> bool;
+    safe fn cvr_hook_activator_resize_install() -> bool;
 }
 
 /// XInputWanted: the live controls' xrXInputInstall.
@@ -90,7 +91,7 @@ extern "C" fn weapon_aim_wanted() -> bool {
 pub extern "C" fn cvr_hooks_register_rust() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let hooks: [(&'static str, i32, i32, InstallFn, Option<EnabledFn>); 56] = [
+        let hooks: [(&'static str, i32, i32, InstallFn, Option<EnabledFn>); 57] = [
         ("AftermathDiagnostics", 0, 5, cvr_hook_aftermath_install as InstallFn, Some(cvr_hook_aftermath_wanted as EnabledFn)),
         ("ViewKey", 2, 10, cvr_hook_view_key_install as InstallFn, Some(cvr_hook_view_key_wanted as EnabledFn)),
         ("LocateCamera", 1, 10, cvr_hook_locate_camera_install as InstallFn, None),
@@ -127,6 +128,8 @@ pub extern "C" fn cvr_hooks_register_rust() {
         // main's 730f5d78a: after MenuSurface and PhysicalOpticsSurface (83) checked the factory's own prologue
         ("DynamicTextureOrigins", 1, 84, cvr_hook_dynamic_texture_origins_install as InstallFn, None),
         ("SettingsRes", 1, 85, cvr_hook_settings_res_install as InstallFn, None),
+        // the 0.25 m on-foot capsule resizes a new player puppet: its trigger activator's handler (cvr-ffi native_tweaks)
+        ("TriggerActivatorResize", 1, 84, cvr_hook_activator_resize_install as InstallFn, None),
         // main's physics hands: the carried things' pictures (the instances' records) and the PhysX step
         ("HeldBody", 1, 84, cvr_hook_held_body_install as InstallFn, None),
         ("PhysXStep", 1, 85, cvr_hook_physx_step_install as InstallFn, None),

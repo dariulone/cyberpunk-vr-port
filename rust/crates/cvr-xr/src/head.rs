@@ -28,6 +28,29 @@ pub fn yaw_only_base(head: &Pose) -> (Pose, f32) {
     (base, yaw)
 }
 
+#[cfg(not(test))]
+extern "system" {
+    #[link_name = "xrLocateSpace"]
+    fn locate_space(space: openxr_sys::Space, base: openxr_sys::Space, time: openxr_sys::Time, location: *mut openxr_sys::SpaceLocation) -> openxr_sys::Result;
+}
+/// The head at `time` in the tracking space; none while the runtime has no pose of it.
+#[cfg(not(test))]
+pub fn head_at(time: i64) -> Option<openxr_sys::Posef> {
+    use openxr_sys as xr;
+    use std::sync::atomic::Ordering;
+    use xr::Handle as _;
+    let (view, local) = (crate::frame::VIEW_SPACE.load(Ordering::Acquire), crate::frame::LOCAL_SPACE.load(Ordering::Acquire));
+    // SAFETY: the session's live spaces; a zeroed location with its type.
+    let head = unsafe {
+        let mut head: xr::SpaceLocation = core::mem::zeroed();
+        head.ty = xr::StructureType::SPACE_LOCATION;
+        let result = locate_space(xr::Space::from_raw(view), xr::Space::from_raw(local), xr::Time::from_nanos(time), &mut head);
+        (result.into_raw() >= 0).then_some(head)?
+    };
+    let valid = xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::POSITION_VALID;
+    head.location_flags.contains(valid).then_some(head.pose)
+}
+
 /// The base captured (a recenter, the first pose, an external reset), logged as OpenXRManager logged it.
 ///
 /// # Safety

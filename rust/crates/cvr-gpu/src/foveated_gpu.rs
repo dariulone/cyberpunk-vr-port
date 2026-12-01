@@ -32,6 +32,7 @@ cbuffer Constants : register(b0) {
     float2 pixelScale;
     uint4 flags; // low-res motion, inverted depth, original output width/height
     uint4 region; // output x/y/width/height
+    float2 cropShift;
 }
 [numthreads(8,8,1)] void Prepare(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= dimensions.xy)) return;
@@ -52,7 +53,7 @@ cbuffer Constants : register(b0) {
     DepthOut[id.xy] = depth;
     float2 mpos = (p+0.5) / dimensions.zw * (flags.x ? dimensions.zw : flags.zw);
     float2 motion = Motion.Load(int3(motionBase+uint2(mpos),0));
-    MotionOut[id.xy] = motion * pixelScale;
+    MotionOut[id.xy] = motion * pixelScale + cropShift;
 }
 Texture2D<float4> Center : register(t3);
 Texture2D<float4> Peripheral : register(t4);
@@ -155,8 +156,9 @@ struct Constants {
     pixel_scale: [f32; 2],
     flags: [u32; 4],
     region: [u32; 4],
+    crop_shift: [f32; 2],
 }
-const _: () = assert!(core::mem::size_of::<Constants>() == 96);
+const _: () = assert!(core::mem::size_of::<Constants>() == 104);
 
 fn view_format(f: DXGI_FORMAT) -> DXGI_FORMAT {
     match f {
@@ -239,11 +241,14 @@ fn hlsl(entry: &core::ffi::CStr) -> Option<ID3DBlob> {
     }
     code
 }
-/// The pass's pipeline for `entry` (Prepare or Composite): the shaders made from Rust
-/// (rust/shaders/passes/src/foveated.rs); the HLSL above with CVR_SHADER_HLSL.
+/// The pass's pipeline for `entry` (Prepare or Composite): `Prepare` compiles from the HLSL above until
+/// `foveated_prepare_cs.dxil` is regenerated with `cropShift` (`cargo xtask shaders`); `Composite` uses `dxil::pick`.
 fn compile(device: &ID3D12Device, root: &ID3D12RootSignature, entry: &core::ffi::CStr) -> Option<ID3D12PipelineState> {
-    let dxil = if entry == c"Prepare" { crate::dxil::FOVEATED_PREPARE_CS } else { crate::dxil::FOVEATED_COMPOSITE_CS };
-    let code = crate::dxil::pick(dxil, || hlsl(entry))?;
+    let code = if entry == c"Prepare" {
+        crate::dxil::Code::Hlsl(hlsl(entry)?)
+    } else {
+        crate::dxil::pick(crate::dxil::FOVEATED_COMPOSITE_CS, || hlsl(entry))?
+    };
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: the same pointer without an AddRef; the field is ManuallyDrop.
         pRootSignature: unsafe { core::mem::transmute_copy(root) },
@@ -277,6 +282,7 @@ struct State {
     stride: u32,
     center: Prepared,
     periphery: Prepared,
+    center_shift: [f32; 2],
 }
 // SAFETY: free-threaded D3D12 objects under the mutex.
 unsafe impl Send for State {}
@@ -368,6 +374,7 @@ impl Gpu {
         s.device = Some(device.clone());
         s.center.region = center;
         s.periphery.region = periphery;
+        s.center_shift = [0.0; 2];
         // SAFETY: the live device.
         s.stride = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         for central in [true, false] {
@@ -505,6 +512,7 @@ impl Gpu {
             pixel_scale: [src.motion_scale_x * r.input_w as f32 / motion_w, src.motion_scale_y * r.input_h as f32 / motion_h],
             flags: [src.low_motion as u32, src.inverted as u32, src.output_w, src.output_h],
             region: [0; 4],
+            crop_shift: if central { s.center_shift } else { [0.0; 2] },
         };
         // SAFETY (whole block): the recording list and live objects.
         unsafe {
@@ -587,6 +595,19 @@ impl Gpu {
             }
         }
         true
+    }
+
+    /// Updates the central crop's origin and render-pixel motion shift (`cropShift`) without reallocating resources.
+    pub fn move_center(&self, center: Region, shift: [f32; 2]) {
+        let mut s = self.lock();
+        if center.input_w == s.center.region.input_w
+            && center.input_h == s.center.region.input_h
+            && center.width == s.center.region.width
+            && center.height == s.center.region.height
+        {
+            s.center.region = center;
+            s.center_shift = shift;
+        }
     }
 
     /// The pass's region and resources (each one more reference, or null).
@@ -673,6 +694,213 @@ pub unsafe extern "C" fn cvr_foveated_gpu_prepared(gpu: *const Gpu, central: boo
                     drop(ID3D12Resource::from_raw(p));
                 }
             }
+        }
+    }
+}
+
+/// # Safety
+/// `gpu` is live or null.
+#[no_mangle]
+pub unsafe extern "C" fn cvr_foveated_gpu_move_center(gpu: *const Gpu, center: Region, shift_x: f32, shift_y: f32) {
+    // SAFETY: the caller's object.
+    if let Some(g) = unsafe { gpu.as_ref() } {
+        g.move_center(center, [shift_x, shift_y]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+    #[test]
+    fn prepare_adds_crop_shift_to_center_motion_only() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        const IN_W: u32 = 32;
+        const IN_H: u32 = 24;
+        const SRC_PITCH: usize = W as usize * 8;
+        const OUT_PITCH: usize = IN_W as usize * 8; // 256 bytes: D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
+        const OUT_BYTES: usize = OUT_PITCH * IN_H as usize;
+
+        // SAFETY (whole test): local WARP D3D12 resources created, executed, fenced, and unmapped here.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return };
+            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else { return };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else { return };
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+
+            let make_tex = |w: u32, h: u32, format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: w as u64,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let make_buf = |kind: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+
+            let src_color = make_tex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let src_depth = make_tex(W, H, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let src_motion = make_tex(W, H, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let src_output = make_tex(W * 2, H * 2, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            let upload_bytes = SRC_PITCH * H as usize;
+            let upload = make_buf(D3D12_HEAP_TYPE_UPLOAD, upload_bytes as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut mapped: *mut c_void = core::ptr::null_mut();
+            upload.Map(0, None, Some(&mut mapped)).unwrap();
+            let floats = core::slice::from_raw_parts_mut(mapped.cast::<f32>(), upload_bytes / 4);
+            for texel in floats.chunks_exact_mut(2) {
+                texel[0] = 4.0;
+                texel[1] = -1.5;
+            }
+            upload.Unmap(0, None);
+
+            let copy_tex = |dst_res: &ID3D12Resource, src_res: &ID3D12Resource, w: u32, h: u32, pitch: u32, offset: u64, into_buf: bool| {
+                let tex_loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: core::mem::transmute_copy(r),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let buf_loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: core::mem::transmute_copy(r),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: offset,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32G32_FLOAT,
+                                Width: w,
+                                Height: h,
+                                Depth: 1,
+                                RowPitch: pitch,
+                            },
+                        },
+                    },
+                };
+                let (dst, src) = if into_buf { (buf_loc(dst_res), tex_loc(src_res)) } else { (tex_loc(dst_res), buf_loc(src_res)) };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            };
+            copy_tex(&src_motion, &upload, W, H, SRC_PITCH as u32, 0, false);
+            barrier(&list, &src_motion, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+            let center = Region { x: 24, y: 44, width: 64, height: 48, input_w: IN_W, input_h: IN_H, source_x: 12, source_y: 22 };
+            let periphery = Region { x: 0, y: 0, width: 64, height: 48, input_w: IN_W, input_h: IN_H, source_x: 0, source_y: 0 };
+            let gpu = Gpu::default();
+            assert!(gpu.initialize(&device, center, periphery));
+
+            // Verify `FOVEATED_COMPOSITE_CS` DXIL also binds cleanly against the 26-dword root signature.
+            {
+                let s = gpu.lock();
+                let root = s.root.as_ref().unwrap();
+                let dxil_code = crate::dxil::Code::Dxil(crate::dxil::FOVEATED_COMPOSITE_CS);
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: core::mem::transmute_copy(root),
+                    CS: dxil_code.bytecode(),
+                    ..Default::default()
+                };
+                assert!(device.CreateComputePipelineState::<ID3D12PipelineState>(&desc).is_ok());
+            }
+
+            gpu.move_center(center, [7.5, -4.25]);
+
+            let src = Source {
+                color: src_color.as_raw(),
+                depth: src_depth.as_raw(),
+                motion: src_motion.as_raw(),
+                output: src_output.as_raw(),
+                render_w: W,
+                render_h: H,
+                output_w: W * 2,
+                output_h: H * 2,
+                color_x: 0,
+                color_y: 0,
+                depth_x: 0,
+                depth_y: 0,
+                motion_x: 0,
+                motion_y: 0,
+                motion_scale_x: 1.0,
+                motion_scale_y: 1.0,
+                low_motion: true,
+                inverted: false,
+            };
+            assert!(gpu.prepare(&list, &src, true));
+            assert!(gpu.prepare(&list, &src, false));
+
+            let take_motion = |central: bool| {
+                let (_, [c, d, m, o]) = gpu.prepared(central);
+                for p in [c, d, o] {
+                    if !p.is_null() {
+                        drop(ID3D12Resource::from_raw(p));
+                    }
+                }
+                ID3D12Resource::from_raw(m)
+            };
+            let c_motion = take_motion(true);
+            let p_motion = take_motion(false);
+            let readback = make_buf(D3D12_HEAP_TYPE_READBACK, (OUT_BYTES * 2) as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+            for (i, m) in [&c_motion, &p_motion].iter().enumerate() {
+                barrier(&list, m, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                copy_tex(&readback, m, IN_W, IN_H, OUT_PITCH as u32, (OUT_BYTES * i) as u64, true);
+            }
+
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+
+            readback.Map(0, None, Some(&mut mapped)).unwrap();
+            let out = core::slice::from_raw_parts(mapped.cast::<f32>(), (OUT_BYTES * 2) / 4);
+            let stride = OUT_BYTES / 4;
+            for y in 0..IN_H as usize {
+                for x in 0..IN_W as usize {
+                    let i = (y * OUT_PITCH) / 4 + x * 2;
+                    assert_eq!([out[i], out[i + 1]], [11.5, -5.75], "center motion mismatch at ({x},{y})");
+                    assert_eq!([out[stride + i], out[stride + i + 1]], [2.0, -0.75], "periphery motion mismatch at ({x},{y})");
+                }
+            }
+            readback.Unmap(0, None);
         }
     }
 }

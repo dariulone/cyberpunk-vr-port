@@ -96,6 +96,7 @@ pub unsafe extern "C" fn cvr_xr_create_actions(instance: u64, input_actions: boo
         let Some(out) = out.as_mut() else { return };
         *out = ActionSetup::default();
         let instance = xr::Instance::from_raw(instance);
+        crate::eye_gaze::create_actions(instance);
         let mut info: xr::ActionSetCreateInfo = core::mem::zeroed();
         info.ty = xr::StructureType::ACTION_SET_CREATE_INFO;
         copy_name(&mut info.action_set_name, "gameplay");
@@ -248,6 +249,10 @@ pub unsafe extern "C" fn cvr_xr_create_actions(instance: u64, input_actions: boo
                     (f[6], c"/user/hand/left/input/view/click"),
                     (f[7], c"/user/hand/left/input/bumper/click"),
                     (f[7], c"/user/hand/right/input/bumper/click"),
+                    // Without these the Frame controllers never vibrated: the haptic action had no binding in this
+                    // profile. Both paths are on Valve's Steam Frame input page.
+                    (haptic, c"/user/hand/left/output/haptic"),
+                    (haptic, c"/user/hand/right/output/haptic"),
                 ],
             );
         }

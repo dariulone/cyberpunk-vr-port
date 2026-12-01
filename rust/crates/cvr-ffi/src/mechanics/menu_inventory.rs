@@ -1044,7 +1044,8 @@ pub(super) fn star(p: &Handle, cx: f64, cy: f64, r: f64, col: [f64; 3], alpha: f
         .collect();
     (0..10).map(|i| gp::line(p, pts[i].0, pts[i].1, pts[(i + 1) % 10].0, pts[(i + 1) % 10].1, col, alpha, width)).collect()
 }
-/// The tooltip of the item pointed at (after a short rest) or selected, compared with the equipped one.
+/// The tooltip of the item pointed at (after a short rest), compared with the equipped one -- only while it is pointed
+/// at: a selected item's tooltip would stay beside the slot after an equip.
 fn tooltip(m: &mut Menu) {
     if m.gp.inv.tip_host.is_null() {
         return;
@@ -1053,7 +1054,7 @@ fn tooltip(m: &mut Menu) {
     if let Some(plates) = &m.gp.inv.tip_plates {
         iv::set_plates(plates, &m.gp.inv.tips);
     }
-    let key = hover_key().or_else(|| m.gp.inv.s.selection.clone());
+    let key = hover_key();
     if Some(&key) == m.gp.inv.tip_shown.as_ref() || m.time - HOVER_AT.with(|c| c.get()) < 0.15 {
         return;
     }
@@ -1951,7 +1952,8 @@ fn backpack_update(m: &mut Menu) {
     if let Some(plates) = &m.gp.inv.bp.plates {
         iv::set_plates(plates, &m.gp.inv.bp.tips);
     }
-    let key = hover_key().or_else(|| m.gp.inv.bp.selected.clone());
+    // only while pointed at, as the slots' tooltip
+    let key = hover_key();
     if m.gp.inv.bp.tip_host.is_null() || Some(&key) == m.gp.inv.bp.shown.as_ref() || m.time - HOVER_AT.with(|c| c.get()) <= 0.12 {
         return;
     }

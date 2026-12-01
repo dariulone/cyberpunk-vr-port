@@ -4,6 +4,7 @@
 //! callers are still C++, and tools/body_rotation_tests runs every case against both, plus a bit-for-bit trace.
 //!
 //!   hud         the panels' yaw-follow and the display timeline (formerly include/Runtimes/HudFollow.hpp)
+//!   hud_place   where the HUD's panels stand in the tracking space for one frame (the cone, the distances, the sizes)
 //!   vr_overlay  the settings panel in VR: its placement, the pointer, the L3 + R3 hold (formerly
 //!               src/Overlay/VrOverlay.cpp, with include/Overlay/VrInteraction.hpp's pose policy)
 pub mod aim_dwell;
@@ -18,6 +19,7 @@ pub mod head_led;
 /// The visible body's dead zones (main's BodyDeadZones.hpp, off by default).
 pub mod dead_zones;
 pub mod hud;
+pub mod hud_place;
 pub mod hybrid_yaw;
 pub mod look_down;
 pub mod native_heading;

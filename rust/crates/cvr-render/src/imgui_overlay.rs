@@ -1683,6 +1683,12 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // The launcher's windowed outputs (cvr_settings::desktop_window): the window's setup, Alt+Enter and remembering
+    // where it is, before anything else.
+    // SAFETY: this window's own procedure.
+    if let Some(result) = unsafe { cvr_settings::desktop_window::on_message(hwnd.0, msg, wparam.0, lparam.0) } {
+        return LRESULT(result);
+    }
     let mut lparam = lparam.0;
     let client_mouse_x = loword(lparam) as f32;
     let client_mouse_y = hiword(lparam) as f32;

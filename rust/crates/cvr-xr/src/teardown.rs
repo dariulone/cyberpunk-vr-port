@@ -136,6 +136,7 @@ pub unsafe extern "C" fn cvr_xr_destroy_session(t: *mut Teardown) {
         space(&mut t.view_space);
         space(&mut t.local_space);
         space(&mut t.stage_space);
+        crate::eye_gaze::on_session_destroying();
         if t.session != 0 {
             cvr_cpp_xr_session_destroying();
             xrDestroySession(xr::Session::from_raw(t.session));
@@ -143,6 +144,7 @@ pub unsafe extern "C" fn cvr_xr_destroy_session(t: *mut Teardown) {
             // the runtime's own queue goes with the session it was bound to
             crate::runtime_queue::release();
         }
+        crate::eye_gaze::destroy_actions();
         if t.action_set != 0 {
             xrDestroyActionSet(xr::ActionSet::from_raw(t.action_set));
             t.action_set = 0;
@@ -156,6 +158,7 @@ pub unsafe extern "C" fn cvr_xr_destroy_session(t: *mut Teardown) {
 #[cfg(not(test))]
 #[no_mangle]
 pub unsafe extern "C" fn cvr_xr_destroy_instance(instance: u64) {
+    crate::eye_gaze::shutdown();
     crate::view_configs::set_system(0, 0);
     if instance != 0 {
         // SAFETY: the caller's live instance, destroyed once.

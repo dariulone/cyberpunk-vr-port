@@ -26,6 +26,7 @@
 //!   carry [kg]                the carry capacity raised for this session (10000 kg by default: an overloaded save sprints)
 //!   god                       the player invulnerable and immortal (GodModeSystem)
 //!   wanted [0-5]              the police's heat at that many stars (3 by default; 0 calls them off)
+//!   activator <1|0>           the player's TriggerActivator on / off (off: no trigger object, the resize guard's case)
 use crate::script_call::Value;
 use std::cell::Cell;
 
@@ -159,6 +160,24 @@ fn run(line: &str) {
             let said = add_experience(&kind, amount);
             cvr_host::log!("[dev] xp {kind} {amount}: {said}\n");
         }
+        "npc" => {
+            // "npc <record>" spawns it 6 m before the player facing them; "npc hostile" turns the last one on the
+            // player (attitude and threat); "npc clear" removes them
+            cvr_host::log!("[dev] npc {rest}: {}\n", dev_npc(rest.trim()));
+        }
+        "held" => {
+            // the rules' view of the left hand's weapon (held_hand.rs) on or off
+            super::held_hand::set_enabled(rest.trim() != "0");
+            cvr_host::log!("[dev] held {rest}
+");
+        }
+        "perk" => {
+            // a perk bought up to a level as the perk screen buys it (BuyNewPerk, forced: no points spent)
+            let mut it = rest.split_whitespace();
+            let kind = it.next().unwrap_or("").to_string();
+            let level: f64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+            cvr_host::log!("[dev] perk {kind} {level}: {}\n", buy_perk(&kind, level));
+        }
         "levelup" => {
             // the level-up signal itself (UI_LevelUp.level): a banner for a proficiency already at its cap
             let mut it = rest.split_whitespace();
@@ -166,6 +185,10 @@ fn run(line: &str) {
             let lvl: f64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(50.0);
             let said = level_up_signal(&kind, lvl).unwrap_or_else(|e| e);
             cvr_host::log!("[dev] levelup {kind} {lvl}: {said}\n");
+        }
+        "hub" => {
+            // a dialogue hub of three choices (the HUD hints' self-test): "hub 0" takes it away
+            cvr_host::log!("[dev] hub {rest}: {}\n", super::hud_hints::dev_hub(rest != "0"));
         }
         "god" => {
             // the player invulnerable and immortal (GodModeSystem, as fight_test.rs does it)
@@ -181,6 +204,10 @@ fn run(line: &str) {
             // the carry capacity raised for this session (an overloaded test save walks: no sprint, no dash)
             let kg: f64 = rest.trim().parse().unwrap_or(10000.0);
             cvr_host::log!("[dev] carry {kg}: {}\n", raise_carry(kg));
+        }
+        "activator" => {
+            // the player's TriggerActivator toggled (off: its trigger object released, as before it is registered)
+            cvr_host::log!("[dev] activator {rest}: {}\n", toggle_activator(rest != "0"));
         }
         "nr" => {
             // DLSS 5 neural rendering switched as the STEREO page's checkbox does; "nr" alone only reports
@@ -228,6 +255,81 @@ fn add_experience(kind: &str, amount: f64) -> String {
     let ty = super::menu_rt::ev("gamedataProficiencyType", kind);
     rt::call(&req, "Set", &[A::H(&player), A::N(amount), A::N(ty), A::B(false)]);
     if rt::call(&pds, "QueueRequest", &[A::H(&req)]).is_some() { "queued".into() } else { "not queued".into() }
+}
+/// The "npc" development command (a person to test against: the blade's block and deflect, a hostile shooter).
+fn dev_npc(arg: &str) -> String {
+    use super::lobby_rtti::{self as rt, A};
+    static LAST: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+    let pl = super::belt::player();
+    if pl.is_null() {
+        return "no player".into();
+    }
+    match arg {
+        "clear" => {
+            super::lobby_spawn::clear("cvr_dev_npc");
+            "removed".into()
+        }
+        "hostile" => {
+            let id = *LAST.lock().unwrap_or_else(|p| p.into_inner());
+            let npc = super::lobby_spawn::find_entity(id);
+            if npc.is_null() {
+                return "the last one is not there (yet)".into();
+            }
+            let (agent, theirs) = (rt::obj(&npc, "GetAttitudeAgent", &[]), rt::obj(&pl, "GetAttitudeAgent", &[]));
+            rt::call(&agent, "SetAttitudeTowards", &[A::H(&theirs), A::N(super::menu_rt::ev("EAIAttitude", "AIA_Hostile"))]);
+            rt::static_call("TargetTrackingExtension", "InjectThreat", &[A::H(&npc), A::H(&pl)]);
+            rt::static_call("NPCPuppet", "ChangeHighLevelState", &[A::H(&npc), A::N(super::menu_rt::ev("gamedataNPCHighLevelState", "Combat"))]);
+            "hostile".into()
+        }
+        record if !record.is_empty() => {
+            let p = super::belt::m::<[f32; 4]>(&pl, "GetWorldPosition", &[]).unwrap_or([0.0; 4]);
+            let f = super::belt::m::<[f32; 4]>(&pl, "GetWorldForward", &[]).unwrap_or([0.0, 1.0, 0.0, 0.0]);
+            let (fx, fy) = (f64::from(f[0]), f64::from(f[1]));
+            let len = (fx * fx + fy * fy).sqrt().max(1e-6);
+            let (fx, fy) = (fx / len, fy / len);
+            let pos = [f64::from(p[0]) + fx * 6.0, f64::from(p[1]) + fy * 6.0, f64::from(p[2])];
+            // facing the player: the yaw whose forward (-sin, cos) is -f
+            let yaw = (fx).atan2(-fy);
+            let q = [0.0, 0.0, (yaw * 0.5).sin(), (yaw * 0.5).cos()];
+            let id = super::lobby_spawn::spawn_record(record, pos, q, "cvr_dev_npc");
+            *LAST.lock().unwrap_or_else(|p| p.into_inner()) = id;
+            format!("spawned {id:?} at {:.1} {:.1} {:.1}", pos[0], pos[1], pos[2])
+        }
+        _ => "npc <record> | hostile | clear".into(),
+    }
+}
+/// PlayerDevelopmentData.BuyNewPerk(type, forceBuy) until the perk is at `level`; the level it ends at.
+fn buy_perk(kind: &str, level: f64) -> String {
+    use super::lobby_rtti::{self as rt, A};
+    let data = rt::static_obj("PlayerDevelopmentSystem", "GetData", &[A::H(&super::belt::player())]);
+    if data.is_null() || kind.is_empty() {
+        return "no development data or no perk named".into();
+    }
+    let ty = super::menu_rt::ev("gamedataNewPerkType", kind);
+    let now = || rt::num(&data, "IsNewPerkBought", &[A::N(ty)]).unwrap_or(-1.0);
+    for _ in 0..4 {
+        if now() >= level {
+            break;
+        }
+        rt::call(&data, "BuyNewPerk", &[A::N(ty), A::B(true)]);
+    }
+    format!("level {}", now())
+}
+/// The player's TriggerActivator component toggled; its trigger object (component + 0x140) as it is afterwards.
+fn toggle_activator(on: bool) -> String {
+    use super::lobby_rtti::{self as rt, A};
+    let player = super::belt::player();
+    if player.is_null() {
+        return "no player".into();
+    }
+    let comp = rt::obj(&player, "FindComponentByName", &[A::Name(red4ext_abi::cname::CName::hashed("TriggerActivator").0)]);
+    if comp.is_null() {
+        return "no TriggerActivator".into();
+    }
+    rt::call(&comp, "Toggle", &[A::B(on)]);
+    // SAFETY: the live component; the trigger object pointer is a field of it.
+    let object = unsafe { *(comp.instance.cast::<u8>().add(0x140) as *const usize) };
+    format!("component {:p}, trigger object {object:#x}", comp.instance)
 }
 /// UI_LevelUp.level set to a LevelUpData of that proficiency and level, as the development system sets it on a
 /// level-up: the HUD's level-up queue shows its banner (Street Cred's on a save where it is already at its cap).

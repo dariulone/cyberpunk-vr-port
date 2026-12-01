@@ -1323,7 +1323,6 @@ CyberpunkVR_SinglePassError
 CyberpunkVR_SinglePassPipelines
 CyberpunkVR_HudPoseDebugSeq
 CyberpunkVR_HudSubmittedFrames
-CyberpunkVR_HudSubmitRing
 CyberpunkVR_HudDistanceM
 CyberpunkVR_SecondEyeCopy
 CyberpunkVR_XrPaceByRuntime

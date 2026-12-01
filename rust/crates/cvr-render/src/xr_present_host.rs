@@ -68,6 +68,8 @@ pub fn on_present(swap_chain: *mut c_void) {
         }
         *last = span;
     }
+    // SAFETY: the game's swapchain (or null).
+    unsafe { crate::hud_frame::present(swap_chain) };
     let host = PresentHost { ctx: core::ptr::null_mut(), camera_offset, capture_mono, ticks };
     // SAFETY: a host of this module's functions; the game's swapchain (or null).
     unsafe { cvr_xr_on_present(&host, swap_chain) };
@@ -82,6 +84,7 @@ unsafe extern "C" fn ticks(_: *mut c_void) {
     let (device, queue) = device_queue();
     let phase = cvr_xr::xr_trace::phase_start();
     let span = cvr_host::hitch::start();
+    crate::eye_gaze::tick();
     crate::foveated_dlss::cvr_foveated_dlss_tick();
     // SAFETY: the game's device and queue (or null, which the tick checks).
     unsafe {
@@ -197,6 +200,7 @@ unsafe extern "C" fn capture_mono(
         }
         return false;
     }
+    crate::hud_frame::located(&[poses[0], poses[1]], &[head_centers[0], head_centers[1]], &[fovs[0], fovs[1]]);
     let _lock = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // a runtime pose reset in progress: no picture is labelled with a pose it is about to invalidate (8255f379b)
     if cvr_xr::published::external_reset_pending() {

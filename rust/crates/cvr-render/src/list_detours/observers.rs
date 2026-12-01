@@ -202,6 +202,8 @@ pub unsafe extern "system" fn close(list: List) -> i32 {
         cvr_vrs_restore(list);
         // the engine's rate image foveated at the end of the list that wrote it (nothing of the engine's follows)
         crate::rate_foveation::before_close(list);
+        // the HUD's panels at the end of the list that drew the frame into the back buffer
+        crate::hud_frame::before_close(list);
         cvr_mono_cascades_close(list);
         cvr_scene_profile_close(list);
         let result = original(list);

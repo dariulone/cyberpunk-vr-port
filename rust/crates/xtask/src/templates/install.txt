@@ -12,6 +12,10 @@ BEFORE YOU INSTALL -- READ THIS ONE
 
         %LOCALAPPDATA%\CD Projekt Red\Cyberpunk 2077\UserSettings.json
 
+    On a graphics card with less than 12 GB of video memory the lighter preset
+    (UserSettings_LowVram.json: medium textures, screen-space reflections and ambient occlusion
+    off) is merged instead; the log says which one was used.
+
     Graphics, all input bindings/controls, HUD and comfort values come from the preset. Your
     language, audio, game difficulty, telemetry, cloud-save preference and gallery favorites
     are preserved. Groups and settings absent from the preset are retained too.

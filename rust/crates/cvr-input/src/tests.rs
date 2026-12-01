@@ -597,3 +597,59 @@ fn the_left_click_held_in_a_car_is_the_games() {
     assert_eq!(step(true, false, false, 6_000), (false, false));
     assert_eq!(step(false, false, false, 6_100), (true, false));
 }
+
+/// The parts of vrport\ui\vr_hud_hints.inkatlas (tools/controls_icons/make_hud_hints.py) the joysticks are.
+const ATLAS_STICKS: &[&str] = &[
+    "ls", "ls_up", "ls_down", "ls_vertical", "ls_press", "ls_left", "ls_right", "ls_horizontal", "rs", "rs_up", "rs_down",
+    "rs_left", "rs_right", "rs_horizontal", "rs_vertical", "rs_press",
+];
+#[test]
+fn every_stick_glyph_of_the_pad_atlas_is_a_joystick_of_the_ports_atlas() {
+    use crate::prompts::{is_stick_part, stick_glyph};
+    let mut seen = alloc::vec::Vec::new();
+    for stick in ["left", "right"] {
+        for rest in ["axis_up", "axis_down", "axis_left", "axis_right", "axis_updown", "axis_leftright", "axis_all", "thumb"] {
+            for hold in ["", "_hold"] {
+                let part = alloc::format!("{stick}_{rest}{hold}");
+                assert!(is_stick_part(&part), "{part}");
+                let glyph = stick_glyph(&part).unwrap_or_else(|| panic!("{part} has no joystick"));
+                assert!(ATLAS_STICKS.contains(&glyph), "{part} -> {glyph}");
+                assert_eq!(glyph.starts_with('l'), stick == "left", "{part} -> {glyph}");
+                seen.push(glyph);
+            }
+        }
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), ATLAS_STICKS.len());
+}
+#[test]
+fn the_other_pad_glyphs_are_no_sticks() {
+    use crate::prompts::{is_stick_part, stick_glyph};
+    for part in ["dpad_up", "dpad_left_hold", "a", "x_hold", "left_shoulder", "right_trigger", "left_trigger_hold", "back", "kb_f"] {
+        assert!(!is_stick_part(part), "{part}");
+        assert_eq!(stick_glyph(part), None, "{part}");
+    }
+}
+#[test]
+fn every_part_a_chord_shows_for_a_stick_has_a_joystick() {
+    use crate::prompts::*;
+    // what chord_part gives the D-pad, the zoom, the gadget, the dash, the crouch and the sprint: each a joystick
+    let foot = Place { menu: false, mounted: false, click_sprint: false };
+    let car = Place { menu: false, mounted: true, click_sprint: false };
+    for (part, action, at) in [
+        ("dpad_up", "", foot),
+        ("dpad_left_right", "", foot),
+        ("dpad_down_hold", "", car),
+        ("dpad_up", "ZoomIn", foot),
+        ("right_shoulder", "UseCombatGadget", foot),
+        ("b", "Dodge", foot),
+        ("b", "ToggleCrouch", foot),
+        ("left_thumb", "ToggleSprint", foot),
+    ] {
+        for mirrored in [false, true] {
+            let (mapped, _) = chord_part(part, action, mirrored, at).unwrap_or_else(|| panic!("{part} {action}"));
+            assert!(is_stick_part(&mapped) && stick_glyph(&mapped).is_some(), "{part} {action} -> {mapped}");
+        }
+    }
+}

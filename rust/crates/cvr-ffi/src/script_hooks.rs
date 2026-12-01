@@ -767,6 +767,58 @@ fn install_as(class: &str, name: &str, kind: Kind, hook: HookFn, inner: bool) ->
     true
 }
 
+/// `handler` in place of the native member `class.name`'s own, swapped in as [`install`] swaps its slot -- for a
+/// native called too often for the hooks' chain (its arguments moved into storage made for them, the chain copied,
+/// the hooks run under a panic guard): the handler reads its arguments from the frame itself and runs the original
+/// with [`run_replaced`]. The object holding the original, or None (missing, not native, static, hooked already).
+pub(crate) fn replace_native(class: &str, name: &str, handler: NativeFn) -> Option<usize> {
+    let cls = crate::script_call::class_any(class)?;
+    let real = find(cls, name)?;
+    if real.flags & function_flags::IS_NATIVE == 0 || real.flags & function_flags::IS_STATIC != 0 {
+        cvr_host::log!("[script-hooks] {class}.{name}: not a native member, not replaced\n");
+        return None;
+    }
+    let real_ptr = real as *const BaseFunction as usize;
+    if CHAINS.read().unwrap_or_else(|p| p.into_inner()).iter().any(|c| c.real == real_ptr) {
+        cvr_host::log!("[script-hooks] {class}.{name}: hooked already, not replaced\n");
+        return None;
+    }
+    let (Ok(full), Ok(short)) = (std::ffi::CString::new(real.full_name.text()), std::ffi::CString::new(name)) else { return None };
+    // SAFETY: the real function is a class member (CClassFunction); ours is made by the engine's constructor.
+    unsafe {
+        let real_class = (*(real_ptr as *const ClassFunction)).parent;
+        let ours = ClassFunction::create(real_class, &full, &short, handler, real.flags | function_flags::IS_NATIVE)?;
+        ours.parent = real_class;
+        if !ours.base.take_signature(real) {
+            cvr_host::log!("[script-hooks] {class}.{name}: its signature could not be taken\n");
+            return None;
+        }
+        let a = real_ptr as *mut u8;
+        let b = ours as *mut ClassFunction as *mut u8;
+        let mut held = [0u8; core::mem::size_of::<ClassFunction>()];
+        core::ptr::copy_nonoverlapping(a, held.as_mut_ptr(), held.len());
+        core::ptr::copy_nonoverlapping(b, a, held.len());
+        core::ptr::copy_nonoverlapping(held.as_ptr(), b, held.len());
+        Some(b as usize)
+    }
+}
+/// The original of a [`replace_native`]d function (the object it returned) with these arguments, its result written
+/// where `result` says; false when it did not run.
+///
+/// # Safety
+/// `original` is what replace_native returned; the arguments are live values of the function's parameter types and
+/// the result constructed storage of its return type.
+pub(crate) unsafe fn run_replaced(original: usize, context: *mut c_void, args: &mut [StackType], result: *mut StackType) -> bool {
+    let Some(rtti) = RttiSystem::get() else { return false };
+    // SAFETY: the object holding the original.
+    let Some(f) = (unsafe { (original as *const BaseFunction).as_ref() }) else { return false };
+    let Some(mut stack) = CStack::new(rtti, context, args, result) else { return false };
+    let Some(address) = f.execute_address() else { return false };
+    type Execute = unsafe extern "C" fn(*mut BaseFunction, *mut CStack, *mut c_void) -> u8;
+    // SAFETY: CBaseFunction::Execute over the original and the stack built above.
+    unsafe { core::mem::transmute::<usize, Execute>(address)(original as *mut BaseFunction, &mut stack, core::ptr::null_mut()) != 0 }
+}
+
 /// `hook` on a scripted class's static `class.name` -- a global function "Class::name;Params" -- for every caller (it
 /// has no object to filter by); false when it is missing or no slot is left.
 pub(crate) fn install_static(class: &str, name: &str, kind: Kind, hook: HookFn) -> bool {

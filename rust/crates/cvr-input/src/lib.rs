@@ -929,6 +929,38 @@ pub mod prompts {
     use alloc::format;
     use alloc::string::{String, ToString};
 
+    /// A part of the game's pad atlas (icons_durango) that pictures a stick: pushed (left_axis_up ...), turned
+    /// (..._updown, ..._all) or clicked (left_thumb, right_thumb).
+    pub fn is_stick_part(part: &str) -> bool {
+        let base = part.strip_suffix("_hold").unwrap_or(part);
+        base.starts_with("right_axis_") || base.starts_with("left_axis_") || matches!(base, "right_thumb" | "left_thumb")
+    }
+    /// The pad atlas's stick glyph -> the VR controller's joystick of the port's atlas (vrport\ui\vr_hud_hints.inkatlas,
+    /// the controls guide's glyphs; tools/controls_icons/make_hud_hints.py), which the HUD's hints show in its place.
+    pub fn stick_glyph(part: &str) -> Option<&'static str> {
+        let base = part.strip_suffix("_hold").unwrap_or(part);
+        let (stick, rest) = if let Some(r) = base.strip_prefix("right_") { ('r', r) } else { ('l', base.strip_prefix("left_")?) };
+        Some(match (stick, rest) {
+            ('r', "axis_up") => "rs_up",
+            ('r', "axis_down") => "rs_down",
+            ('r', "axis_left") => "rs_left",
+            ('r', "axis_right") => "rs_right",
+            ('r', "axis_updown") => "rs_vertical",
+            ('r', "axis_leftright") => "rs_horizontal",
+            ('r', "axis_all") => "rs",
+            ('r', "thumb") => "rs_press",
+            ('l', "axis_up") => "ls_up",
+            ('l', "axis_down") => "ls_down",
+            ('l', "axis_left") => "ls_left",
+            ('l', "axis_right") => "ls_right",
+            ('l', "axis_updown") => "ls_vertical",
+            ('l', "axis_leftright") => "ls_horizontal",
+            ('l', "axis_all") => "ls",
+            ('l', "thumb") => "ls_press",
+            _ => return None,
+        })
+    }
+
     /// A glyph shown for the D-pad: the modifier held (cvr_input::modifier) and a stick's direction.
     pub const CHORD_DPAD: u8 = 1;
     /// A glyph shown for RB, the combat gadget: the right grip held and the right stick pressed in (cvr_input::gadget_hold).

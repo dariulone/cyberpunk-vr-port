@@ -273,7 +273,6 @@ src/Render/WorldMarkerShader.cpp
 src/Runtimes/HapticsDevice.cpp
 src/Runtimes/HapticsState.cpp
 src/Runtimes/HudLayout.cpp
-src/Runtimes/HudQuad.cpp
 src/Runtimes/OpenXRCalibration.cpp
 src/Runtimes/OpenXRCapture.cpp
 src/Runtimes/OpenXRFrameLoop.cpp

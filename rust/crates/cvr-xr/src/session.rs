@@ -197,15 +197,28 @@ pub unsafe extern "C" fn cvr_xr_create_spaces(
         crate::frame::SESSION.store(session.into_raw(), core::sync::atomic::Ordering::Release);
         crate::frame::LOCAL_SPACE.store(out.local, core::sync::atomic::Ordering::Release);
         crate::frame::VIEW_SPACE.store(out.view, core::sync::atomic::Ordering::Release);
+        let eye_set = crate::eye_gaze::action_set();
+        let mut attach_sets = [xr::ActionSet::NULL; 2];
+        let mut attach_count = 0usize;
         if action_set != 0 {
-            let set = xr::ActionSet::from_raw(action_set);
+            attach_sets[attach_count] = xr::ActionSet::from_raw(action_set);
+            attach_count += 1;
+        }
+        if eye_set != 0 {
+            attach_sets[attach_count] = xr::ActionSet::from_raw(eye_set);
+            attach_count += 1;
+        }
+        if attach_count > 0 {
             let attach = xr::SessionActionSetsAttachInfo {
                 ty: xr::StructureType::SESSION_ACTION_SETS_ATTACH_INFO,
                 next: core::ptr::null(),
-                count_action_sets: 1,
-                action_sets: &set,
+                count_action_sets: attach_count as u32,
+                action_sets: attach_sets.as_ptr(),
             };
             xrAttachSessionActionSets(session, &attach);
+        }
+        crate::eye_gaze::on_session_created(session.into_raw());
+        if action_set != 0 {
             for i in 0..2 {
                 let path = xr::Path::from_raw(*hand_paths.add(i));
                 let space_of = |action: u64| {
@@ -233,6 +246,36 @@ pub unsafe extern "C" fn cvr_xr_create_spaces(
 
 /// The hands' grip and aim spaces as created, for the frame thread (cleared at teardown).
 pub static HAND_SPACES: std::sync::Mutex<([u64; 2], [u64; 2])> = std::sync::Mutex::new(([0; 2], [0; 2]));
+
+/// The largest dedicated video memory of the hardware adapters (MB), and that adapter's name; None when DXGI cannot be
+/// asked. Read before the game makes its device (the first launch's settings preset), so every adapter is looked at.
+#[cfg(not(test))]
+pub fn largest_dedicated_vram_mb() -> Option<(u64, String)> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+    // SAFETY: DXGI objects created here and released on drop.
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let mut best: Option<(u64, String)> = None;
+        let mut i = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let mb = desc.DedicatedVideoMemory as u64 / (1024 * 1024);
+            if best.as_ref().is_none_or(|b| mb > b.0) {
+                let len = desc.Description.iter().position(|&ch| ch == 0).unwrap_or(desc.Description.len());
+                best = Some((mb, String::from_utf16_lossy(&desc.Description[..len])));
+            }
+        }
+        best
+    }
+}
+#[cfg(test)]
+pub fn largest_dedicated_vram_mb() -> Option<(u64, String)> {
+    None
+}
 
 /// The game device's adapter in the log (formerly LogDxgiAdapterForDevice): its name, ids, memory, whether it is the
 /// software rasteriser, and the driver's version.

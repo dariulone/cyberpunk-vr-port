@@ -600,6 +600,16 @@ pub(super) struct CyberState {
     tip_block: Option<BtnRef>,
     tip_block_bar: Option<BtnRef>,
     tip_plates: Option<iv::Plates>,
+    /// Where the shown tooltip sits (the panel's x).
+    tip_x: f64,
+    /// X held over an upgradable implant: its key and when the hold began; the press spent (until X is released); the
+    /// tooltip's loop animation; the menu's own bar when the tooltip has no upgrade module.
+    hold: Option<(String, f64)>,
+    hold_spent: bool,
+    hold_proxy: Handle,
+    hold_own: Handle,
+    /// The sale of this implant armed for its confirming press (its key, when).
+    sell_armed: Option<(String, f64)>,
 }
 thread_local! {
     static HOVER: RefCell<(Option<String>, Option<&'static str>)> = const { RefCell::new((None, None)) };
@@ -965,13 +975,20 @@ pub(super) fn draw(m: &mut Menu, p: &Handle, _p2: &Handle) {
                     );
                 } else {
                     let (ru, en) = if sel.vendor { (format!("КУПИТЬ И УСТАНОВИТЬ  €$ {}", gd::fmt_g(sel.price)), format!("{}  €$ {}", loc::t("BUY AND INSTALL"), gd::fmt_g(sel.price))) } else { ("УСТАНОВИТЬ".into(), "INSTALL".into()) };
+                    let sale = sale_price(&sel);
+                    if let Some(price) = sale {
+                        let armed = m.gp.cyber.sell_armed.as_ref().is_some_and(|(k0, _)| *k0 == sel.item.key);
+                        let (sru, sen) = if armed { ("ПОДТВЕРДИТЬ ПРОДАЖУ".to_string(), "CONFIRM SALE".to_string()) } else { (format!("ПРОДАТЬ  €$ {}", gd::fmt_g(price)), format!("{}  €$ {}", loc::t("SELL"), gd::fmt_g(price))) };
+                        let s3 = sel.clone();
+                        action(m, p, 530.0, 1110.0, 390.0, &sru, &sen, Rc::new(move |m: &mut Menu, _| sell(m, &s3)), true, "cyberSell");
+                    }
                     let s2 = sel.clone();
                     action(
                         m,
                         p,
                         190.0,
                         1110.0,
-                        730.0,
+                        if sale.is_some() { 330.0 } else { 730.0 },
                         &ru,
                         &en,
                         Rc::new(move |m: &mut Menu, _| {
@@ -1119,6 +1136,171 @@ fn draw_upgrade(m: &mut Menu, p: &Handle, origin: &At, up: Rc<RefCell<Prepared>>
         "cyberUpgradeConfirm",
     );
 }
+/// How long a SELL press waits for its confirming one.
+const SELL_ARMED: f64 = 4.0;
+/// inputContexts.xml: <hold action="upgrade_cyberware" timeout="0.5" />.
+const UPGRADE_HOLD: f64 = 0.5;
+/// XINPUT_GAMEPAD_X: upgrade_cyberware's IK_Pad_X_SQUARE.
+const PAD_X: u16 = 0x4000;
+/// What the ripperdoc pays for an implant of the player's that is not installed and can be sold (its disassemble_item,
+/// RipperDocGameController.OnSlotClick): none for the vendor's own stock, an installed one, or one that cannot be sold.
+fn sale_price(c: &Cw) -> Option<f64> {
+    if c.vendor || c.item.equipped || c.item.ui.is_null() || !super::menu_vendor::ripper_session() || !b(&c.item.ui, "IsSellable", &[]) {
+        return None;
+    }
+    let (_, manager) = super::menu_vendor::visit_parts()?;
+    Some(n(&manager, "GetSellingPrice", &[c.item.id.a()]))
+}
+/// SELL: the first press arms it (the button asks to confirm), the second sells through the visit's data manager
+/// (OnSellConfirmationPopupClosed's SellItemToVendor) when the ripperdoc has the money.
+fn sell(m: &mut Menu, c: &Cw) {
+    let Some(price) = sale_price(c) else {
+        let t = m.tx("blocked");
+        toast(m, &t);
+        return;
+    };
+    let armed = m.gp.cyber.sell_armed.as_ref().is_some_and(|(k0, t)| *k0 == c.item.key && m.time - t <= SELL_ARMED);
+    if !armed {
+        m.gp.cyber.sell_armed = Some((c.item.key.clone(), m.time));
+        gp::redraw(m);
+        return;
+    }
+    m.gp.cyber.sell_armed = None;
+    let Some((vendor, manager)) = super::menu_vendor::visit_parts() else { return };
+    let ts = super::game_system("GetTransactionSystem");
+    if !b(&ts, "HasItem", &[A::H(&player()), c.item.id.a()]) {
+        let t = m.tx("blocked");
+        toast(m, &t);
+        gp::redraw(m);
+        return;
+    }
+    let money = sn("MarketSystem", "GetVendorMoney", &[A::H(&vendor)]);
+    if money < price {
+        let t = format!("{}  €$ {}", tr("У рипера недостаточно денег:", "The ripperdoc doesn't have enough money:"), gd::fmt_g(money));
+        toast(m, &t);
+        gp::redraw(m);
+        return;
+    }
+    rt::call(&manager, "SellItemToVendor", &[A::H(&c.item.raw), A::N(1.0)]);
+    cvr_host::log!("[VRMenu] cyberware sold: {} for {} (from Rust)\n", c.item.key, price);
+    let t = format!("{} {}  €$ {}", tr("Продано:", "Sold:"), c.item.name, gd::fmt_g(price));
+    toast(m, &t);
+    m.gp.cyber.selected = None;
+    m.gp.cyber.refresh_at = Some(m.time + 0.6);
+}
+fn field_handle(h: &Handle, name: &str) -> Option<Handle> {
+    if h.is_null() {
+        return None;
+    }
+    rt::field(h, &format!("m_{name}")).or_else(|| rt::field(h, name)).map(|v| v.handle()).filter(|x| !x.is_null())
+}
+/// The shown tooltip's cyberware upgrade module (ItemTooltipCommonController's m_itemCWUpgradeController) and its hold
+/// bar (m_upgradeProgressBar).
+fn upgrade_module(m: &Menu) -> Option<(Handle, Handle)> {
+    let tip = m.gp.cyber.tips.iter().find(|t| !t.widget().is_null())?;
+    let root = o(tip.widget(), "GetController", &[]);
+    let ctrl = field_handle(&root, "itemCWUpgradeController")?;
+    let bar = field_handle(&ctrl, "upgradeProgressBar")?;
+    Some((ctrl, bar))
+}
+/// The hold's progress on the tooltip's own bar, as its OnUpgradePress / OnUpgradeHold / ResetProgress set it (a linear
+/// wipe named `progress`, its `transition` the share held), or on the menu's bar over the tooltip without the module.
+/// None puts it away.
+fn hold_bar(m: &mut Menu, progress: Option<f64>) {
+    let wipe = ev("inkEffectType", "LinearWipe");
+    let effect = cname("progress");
+    if let Some((_, bar)) = upgrade_module(m) {
+        let v = progress.unwrap_or(0.0);
+        rt::call(&bar, "SetEffectParamValue", &[A::N(wipe), A::Name(effect), A::Name(cname("transition")), A::N(v)]);
+        rt::call(&bar, "SetEffectEnabled", &[A::N(wipe), A::Name(effect), A::B(progress.is_some())]);
+        ink::visible(&bar, progress.is_some());
+        if progress.is_none() && !m.gp.cyber.hold_proxy.is_null() {
+            rt::call(&m.gp.cyber.hold_proxy, "GotoStartAndStop", &[]);
+            m.gp.cyber.hold_proxy = Handle::null();
+        }
+        return;
+    }
+    let host = m.gp.cyber.tip_host.clone();
+    match progress {
+        Some(v) if !host.is_null() => {
+            if m.gp.cyber.hold_own.is_null() {
+                let c = ink::canvas(&host, m.gp.cyber.tip_x, 166.0, 630.0, 10.0);
+                k::rect(&c, 0.0, 0.0, 630.0, 10.0, k::BLACK, 0.8);
+                m.gp.cyber.hold_own = c;
+            }
+            let own = m.gp.cyber.hold_own.clone();
+            ink::remove_all(&own);
+            k::rect(&own, 0.0, 0.0, 630.0, 10.0, k::BLACK, 0.8);
+            k::rect(&own, 0.0, 0.0, 630.0 * v, 10.0, k::YELLOW, 1.0);
+        }
+        _ => {
+            let own = core::mem::replace(&mut m.gp.cyber.hold_own, Handle::null());
+            if !own.is_null() && !host.is_null() {
+                rt::call(&host, "RemoveChild", &[A::H(&own)]);
+            }
+        }
+    }
+}
+/// HOLD X TO UPGRADE, as the ripperdoc's tooltip says: over the shown implant -- installed, upgradable -- the tooltip's
+/// bar fills while X is held (upgrade_cyberware's half second); full, the upgrade page opens (the game's StartCWUpgrade).
+/// Let go early, nothing happens; the press that opened the page, or that was refused, is spent until X is released.
+fn hold_upgrade(m: &mut Menu, now: f64) {
+    let held = cvr_rig::vrik::xinput::face_buttons_held(PAD_X);
+    if !held {
+        m.gp.cyber.hold_spent = false;
+    }
+    let shown = m.gp.cyber.shown.clone().flatten();
+    let target = shown
+        .and_then(|k0| m.gp.cyber.snapshot.as_ref().and_then(|s| s.by_key.get(&k0).cloned()))
+        .filter(|c| c.item.equipped && !c.vendor && c.upgrade.is_some() && super::menu_vendor::ripper_session());
+    let Some(c) = target.filter(|_| held && !m.gp.cyber.hold_spent) else {
+        if m.gp.cyber.hold.take().is_some() {
+            hold_bar(m, None);
+        }
+        return;
+    };
+    let start = match &m.gp.cyber.hold {
+        Some((k0, t)) if *k0 == c.item.key => *t,
+        _ => {
+            if m.gp.cyber.hold.take().is_some() {
+                hold_bar(m, None);
+            }
+            let module = upgrade_module(m);
+            if !c.upgrade.as_ref().is_some_and(|u| u.allowed) {
+                // the tooltip's own refusal (reqNotMet), once per press
+                m.gp.cyber.hold_spent = true;
+                if let Some((ctrl, _)) = module {
+                    rt::call(&ctrl, "PlayLibraryAnimation", &[A::Name(cname("reqNotMet"))]);
+                }
+                let t = tr("Недостаточно компонентов для улучшения", "Not enough components to upgrade");
+                toast(m, &t);
+                return;
+            }
+            if let Some((ctrl, _)) = module {
+                m.gp.cyber.hold_proxy = o(&ctrl, "PlayLibraryAnimation", &[A::Name(cname("upgradeLoop"))]);
+            }
+            m.gp.cyber.hold = Some((c.item.key.clone(), now));
+            now
+        }
+    };
+    let progress = ((now - start) / UPGRADE_HOLD).clamp(0.0, 1.0);
+    hold_bar(m, Some(progress));
+    if progress >= 1.0 {
+        m.gp.cyber.hold = None;
+        m.gp.cyber.hold_spent = true;
+        hold_bar(m, None);
+        match prepare_upgrade(&c) {
+            Some(pp) => {
+                m.gp.cyber.upgrade = Some(Rc::new(RefCell::new(pp)));
+                gp::redraw(m);
+            }
+            None => {
+                let t = m.tx("blocked");
+                toast(m, &t);
+            }
+        }
+    }
+}
 pub(super) fn update(m: &mut Menu) {
     NOW.with(|c| c.set(m.time));
     let now = m.time;
@@ -1170,6 +1352,7 @@ pub(super) fn update(m: &mut Menu) {
                     }
                 }
                 tooltip(m, &host, &c, x + 10.0, 180.0, 630.0, 890.0, false, None);
+                m.gp.cyber.tip_x = x + 10.0;
                 if let Some(b) = &m.gp.cyber.tip_block {
                     b.x.set(P1X + x);
                     b.visible.set(true);
@@ -1187,6 +1370,15 @@ pub(super) fn update(m: &mut Menu) {
                 body_focus(b, area, zoom);
             }
         }
+        hold_upgrade(m, now);
+        if m.gp.cyber.upgrade.is_some() {
+            return;
+        }
+    }
+    if m.gp.cyber.sell_armed.as_ref().is_some_and(|(_, t)| now - t > SELL_ARMED) {
+        m.gp.cyber.sell_armed = None;
+        gp::redraw(m);
+        return;
     }
     if now - m.gp.cyber.poll > 1.0 {
         m.gp.cyber.poll = now;
@@ -1203,6 +1395,8 @@ pub(super) fn before_build(m: &mut Menu) {
     let s = &mut m.gp.cyber;
     s.body = None;
     s.tip_host = Handle::null();
+    s.hold_own = Handle::null();
+    s.hold_proxy = Handle::null();
     s.tips.clear();
     s.pulses.clear();
 }

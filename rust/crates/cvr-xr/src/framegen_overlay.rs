@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use xr::Handle as _;
 
-use crate::hud_quad::transition;
+use crate::swapchains::transition;
 
 #[cfg(not(test))]
 extern "system" {

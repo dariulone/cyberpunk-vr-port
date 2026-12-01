@@ -229,6 +229,60 @@ pub extern "C" fn cvr_tweak_capsule_radius() -> f32 {
     }
 }
 
+// ---- the trigger activator's resize
+
+/// entTriggerActivatorComponent's EntityResize handler (Cyberpunk2077.exe 2.5, RVA 0x18C7068, registered for
+/// enteventsEntityResize by sub_14122239C): it hands the event's extents to the component's trigger object
+/// (component + 0x140) without looking at it.
+///
+/// A RESIZE BEFORE THE ACTIVATOR IS IN THE TRIGGER SYSTEM. The trigger object is null until the component is
+/// registered with the trigger system, and the component's own code checks it everywhere else (its bounds update,
+/// sub_14046B84C). The state machine resizes the controller whenever a state's capsule differs from it
+/// (sub_14090701C reads the state's capsuleHeight / capsuleRadius, sub_141861A64 resizes and sends EntityResizeEvent).
+/// The templates' capsule is 0.40 m, the game's on-foot radius, so a new player puppet never got a resize at its
+/// first state. The port's 0.25 m (above) gives it one, and a puppet the quest spawns mid-scene can still be outside
+/// the trigger system when it arrives. The handler then wrote to a null object on a job thread: the identity change
+/// in "I've Seen That Face Before" (2026-12-01; the event's extents 0.25 / 0.25 / 0.9, the new puppet the one the
+/// log had just named). The object made later takes the component's own extents; the resize skipped
+/// was only for an object that did not exist yet.
+const ACTIVATOR_RESIZE_RVA: usize = 0x18C_7068;
+const ACTIVATOR_RESIZE_BYTES: &str =
+    "48 83 EC 38 F3 0F 10 52 48 F2 0F 10 5A 40 48 8D 54 24 20 F3 0F 10 0D ?? ?? ?? ?? 48 8B 89 40 01 00 00";
+/// The component's trigger object.
+const ACTIVATOR_TRIGGER_OBJECT: usize = 0x140;
+
+type ActivatorResizeFn = unsafe extern "C" fn(*mut u8, *mut c_void) -> u64;
+static mut ORIGINAL_ACTIVATOR_RESIZE: *mut c_void = core::ptr::null_mut();
+static ACTIVATOR_RESIZES_SKIPPED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+unsafe extern "C" fn activator_resize(component: *mut u8, event: *mut c_void) -> u64 {
+    // SAFETY: the component the engine dispatches the event to; its trigger object pointer is a field of it.
+    let object = unsafe { *(component.add(ACTIVATOR_TRIGGER_OBJECT) as *const usize) };
+    if object == 0 {
+        if ACTIVATOR_RESIZES_SKIPPED.fetch_add(1, Ordering::Relaxed) < 8 {
+            log!("[tweaks] trigger activator {component:p} resized before it is in the trigger system: left to its own extents\n");
+        }
+        return 0;
+    }
+    // SAFETY: the original handler, with the engine's own arguments.
+    unsafe { core::mem::transmute::<*mut c_void, ActivatorResizeFn>(ORIGINAL_ACTIVATOR_RESIZE)(component, event) }
+}
+
+/// The hook (registered at Boot, order 84, in cvr-render's hook table).
+#[no_mangle]
+pub extern "C" fn cvr_hook_activator_resize_install() -> bool {
+    let detours = [cvr_engine::hooks::Detour {
+        name: "entTriggerActivatorComponent EntityResize sub_1418C7068",
+        target: ACTIVATOR_RESIZE_RVA,
+        absolute: false,
+        detour: activator_resize as *const c_void,
+        original: core::ptr::addr_of_mut!(ORIGINAL_ACTIVATOR_RESIZE),
+        expect: Some(ACTIVATOR_RESIZE_BYTES),
+    }];
+    // SAFETY: the handler's own signature (component, event); the trampoline is written before the detour can run.
+    unsafe { cvr_engine::hooks::install_chain("activator-resize", &detours) }.is_ok()
+}
+
 // ---- the launcher's ready state
 
 const ROOT: &str = "playerStateMachineLeftHandCyberware.";

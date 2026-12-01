@@ -223,6 +223,10 @@ impl Tip {
     fn blank(ui: &Handle, parent: &Handle, x: f64, y: f64, w: f64, h: f64, price: Option<f64>) -> Tip {
         Tip { widget: Handle::null(), x, y, w, h, back: Handle::null(), back_size: (0.0, 0.0), ui: ui.clone(), parent: parent.clone(), price, born: clock(), pending: None, fell: false, card: Handle::null(), laid: false, no_card: false, plate: None }
     }
+    /// The game's tooltip widget (null while it loads, or when the menu's card stands in).
+    pub(super) fn widget(&self) -> &Handle {
+        &self.widget
+    }
     /// Its plate drawn on `back` (a canvas made behind the widget, tip_back).
     pub(super) fn backed(self, back: Handle) -> Tip {
         Tip { back, ..self }

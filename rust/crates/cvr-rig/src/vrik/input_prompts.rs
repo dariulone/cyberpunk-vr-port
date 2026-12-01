@@ -15,7 +15,7 @@ use cvr_body::policy::vehicle_button_policy;
 use cvr_engine::code::{image_base, read};
 use cvr_engine::hooks::{install_chain, Detour};
 use cvr_input::handedness::mirrored_part;
-pub use cvr_input::prompts::{chord_part, Place, CHORD_DPAD, CHORD_GADGET, CHORD_ZOOM, GRIP_LEFT, GRIP_RIGHT, UNREACHABLE};
+pub use cvr_input::prompts::{chord_part, is_stick_part, stick_glyph, Place, CHORD_DPAD, CHORD_GADGET, CHORD_ZOOM, GRIP_LEFT, GRIP_RIGHT, UNREACHABLE};
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::{RefCnt, WeakHandle};
 use red4ext_abi::stack::StackFrame;
@@ -140,7 +140,15 @@ std::thread_local! {
     static HINT_ACTION: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
     /// Inside an input display's refresh: only there is a chord's other half shown.
     static IN_DISPLAY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// The stick's glyph this thread's icon lookup has just given an input display (a CName's hash, 0 for none).
+    static STICK_PART: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
+
+/// THE STICK'S OWN GLYPH: called after an input display's refresh that set a stick's glyph of the pad atlas (the
+/// controller's own weak reference and the part), with no pad of the game's own (NATIVE_PAD off) -- the HUD's hints
+/// (cvr-ffi mechanics::hud_hints) put the VR controller's joystick in its place before the frame is drawn. A
+/// `fn(&WeakHandle, u64)`, 0 until the hints set it.
+pub static STICK_SHOWN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// The displays a hint gave only keys, with the hint's action: (display, its key, the action's hash), the newest 256.
 static HINT_DISPLAYS: Mutex<Vec<(usize, u64, u64)>> = Mutex::new(Vec::new());
@@ -255,6 +263,7 @@ unsafe fn display_action(controller: *mut c_void) -> u64 {
 
 unsafe extern "C" fn display_refresh(controller: *mut c_void) {
     CHORD_SEEN.with(|c| c.set(0));
+    STICK_PART.with(|c| c.set(0));
     let action = display_action(controller);
     DISPLAY_ACTION.with(|c| c.set(action));
     IN_DISPLAY.with(|c| c.set(true));
@@ -263,6 +272,14 @@ unsafe extern "C" fn display_refresh(controller: *mut c_void) {
     DISPLAY_ACTION.with(|c| c.set(0));
     let kind = CHORD_SEEN.with(|c| c.replace(0));
     note_display(controller, kind);
+    let stick = STICK_PART.with(|c| c.replace(0));
+    let hook = STICK_SHOWN.load(core::sync::atomic::Ordering::Acquire);
+    if stick != 0 && hook != 0 && !controller.is_null() {
+        let weak = own_weak(controller);
+        if !weak.ref_count.is_null() {
+            core::mem::transmute::<usize, fn(&WeakHandle, u64)>(hook)(&weak, stick);
+        }
+    }
 }
 
 /// gameuiInputHintController's displays set up (2.5 sub_1406F8EF8): each gets a key of the hint's action (+0xC8), and the
@@ -291,6 +308,17 @@ unsafe extern "C" fn text_icons(text: *mut c_void) -> usize {
 }
 
 unsafe extern "C" fn icon_lookup(mapping: *mut c_void, key: *mut c_void, out: *mut u8, device: i32) -> u8 {
+    let found = icon_lookup_mapped(mapping, key, out, device);
+    // the part an input display is given, as mapped: a stick's is told to the hints after the refresh
+    if found != 0 && !out.is_null() && IN_DISPLAY.with(|c| c.get()) && !native_pad() {
+        let part = &*(out.add(24) as *const CName);
+        if is_stick_part(part.text()) {
+            STICK_PART.with(|c| c.set(part.0));
+        }
+    }
+    found
+}
+unsafe fn icon_lookup_mapped(mapping: *mut c_void, key: *mut c_void, out: *mut u8, device: i32) -> u8 {
     let found = core::mem::transmute::<*mut c_void, IconLookup>(ORIGINAL_LOOKUP)(mapping, key, out, device);
     if found == 0 || out.is_null() || mapping.is_null() {
         return found;

@@ -35,6 +35,13 @@ weirdReflection.rdc): a pass drawn once over both eyes that takes a surface norm
 a position built with the frame camera (the rain's G-buffer wetness, static ps 6ceb2ea336059978) takes, in the
 two-halves mode, the pixel's half and its eye's clip -> world, so both eyes wet the same surface alike.
 
+A fourth recipe (cell_side, 2026-12-01, a floor flashing white in either eye, artefactfloorwhite.rdc): the indirect
+diffuse gather (static ps df2b39190d722b7b) takes the cell of its light-probe grid as int(sat(position * scale + offset)
+* size), and a floor on a cell's border (z 132.0, the grid's 51.0 exactly) falls into the cell above or below it by the
+rounding of each eye's reconstructed position (131.99998 and 132.00002). From the cell below, the walk over the probes
+found nothing: no indirect light, and the reflections, normalised by it, at full brightness. The twin looks the cell up
+CELL_SIDE metres along the surface's normal, the side it faces; the walk keeps the position itself.
+
 Output:<FNV-1a of the original>.dxil signed containers for `stereo_eye\\` (Render/HiddenAreaShaders.cpp
 group 9, CyberpunkVR_StereoEyePatch). `--shaders` may hold pixel shaders too (static_ps).
 
@@ -42,6 +49,7 @@ group 9, CyberpunkVR_StereoEyePatch). `--shaders` may hold pixel shaders too (st
 """
 import argparse
 import re
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -389,6 +397,60 @@ def eye_derivative_position(ir):
     return '\n'.join(lines), 1
 
 
+CELL_SIDE = 2e-3                  # metres along the normal (the positions' rounding is 0.02-0.05 mm)
+
+
+def cell_side(ir):
+    """The probe grid's cell looked up CELL_SIDE along the surface's normal: the engine's int(sat(p * scale + offset) *
+    size) into a 3D texture, the normal being the shader's own (a fetched vector normalized by rsqrt of its dot3)."""
+    value = r'(%[\w.]+)'
+    cell = re.search(
+        r'(?m)' + ''.join(r'^  %s = call float @dx\.op\.unary\.f32\(i32 7, float %s\)[^\n]*\n' % (value, value) for _ in range(3))
+        + r'^  %s = uitofp i32 %%[\w.]+ to float\n' % value
+        + ''.join(r'^  %s = fmul fast float %s, %s\n' % (value, value, value) for _ in range(3))
+        + ''.join(r'^  %s = fptosi float %s to i32\n' % (value, value) for _ in range(3))
+        + r'^  %[\w.]+ = call %dx\.types\.ResRet\.i32 @dx\.op\.textureLoad\.i32\(i32 66, %dx\.types\.Handle %[\w.]+, i32 0, '
+        + r'i32 %s, i32 %s, i32 %s, ' % (value, value, value), ir)
+    if not cell:
+        return ir, 0
+    g = cell.groups()
+    sats, coords, size = (g[0], g[2], g[4]), (g[1], g[3], g[5]), g[6]
+    muls, ints, loads = ((g[7], g[8], g[9]), (g[10], g[11], g[12]), (g[13], g[14], g[15])), (g[16:18], g[18:20], g[20:22]), g[22:25]
+    if any(m[1] != s or m[2] != size for m, s in zip(muls, sats)) or any(i[1] != m[0] for i, m in zip(ints, muls)) \
+            or loads != tuple(i[0] for i in ints):
+        return ir, 0
+    define = lambda v: re.search(r'(?m)^  ' + re.escape(v) + r' = (.*)$', ir)
+    scales = []
+    for c in coords:
+        add = re.match(r'fadd fast float %s, %s$' % (value, value), define(c).group(1))
+        mul = add and re.match(r'fmul fast float %s, %s$' % (value, value), define(add.group(1)).group(1))
+        scale = mul and define(mul.group(1))
+        if not scale or 'extractvalue %dx.types.CBufRet.f32' not in scale.group(1):
+            return ir, 0
+        scales.append(mul.group(1))
+    before = ir[:cell.start()]
+    normal = None
+    for m in re.finditer(r'(?m)^  %s = call float @dx\.op\.unary\.f32\(i32 25, float %s\)[^\n]*\n' % (value, value)
+                         + ''.join(r'^  %s = fmul fast float %s, \1\n' % (value, value) for _ in range(3)), before):
+        normal = (m.group(3), m.group(5), m.group(7))
+    if normal is None:
+        return ir, 0
+    code = []
+    for axis, c, scale, n in zip('xyz', coords, scales, normal):
+        code += ['  %%cs.s%s = fmul fast float %s, %s' % (axis, n, scale),
+                 '  %%cs.o%s = fmul fast float %%cs.s%s, %s' % (axis, axis, '0x%016X' % CELL_SIDE_BITS),
+                 '  %%cs.c%s = fadd fast float %s, %%cs.o%s' % (axis, c, axis)]
+    patched = cell.group(0)
+    for s, c, axis in zip(sats, coords, 'xyz'):
+        patched = patched.replace('  %s = call float @dx.op.unary.f32(i32 7, float %s)' % (s, c),
+                                  '  %s = call float @dx.op.unary.f32(i32 7, float %%cs.c%s)' % (s, axis))
+    return before + '\n'.join(code) + '\n' + patched + ir[cell.end():], 1
+
+
+# LLVM writes a float constant as the double of the float's value
+CELL_SIDE_BITS = struct.unpack('<Q', struct.pack('<d', struct.unpack('<f', struct.pack('<f', CELL_SIDE))[0]))[0]
+
+
 def _built_from(ir, value, leaf, depth=6):
     """`value` uses `leaf` within a few definitions."""
     frontier, seen = [value], set()
@@ -418,6 +480,8 @@ def build(original):
         sites += world
         ir, wet = eye_derivative_position(ir)
         sites += wet
+        ir, cells = cell_side(ir)
+        sites += cells
         if not sites:
             return None, 0
         container = ham.assemble(ir, work)

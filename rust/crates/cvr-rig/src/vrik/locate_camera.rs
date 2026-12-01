@@ -8,7 +8,7 @@
 //! The long notes on every decision are at the C++ original's lines; this port keeps the decisions and their order,
 //! operation for operation. RefreshPlayerCameraState (the player's RTTI flags) stays C++ until the engine's scripting
 //! is in Rust (src/Camera/PlayerCameraState.cpp).
-use super::body_heading::{cvr_body_centre_yaw, cvr_body_read_tracking_yaw, cvr_body_tracking_yaw};
+use super::body_heading::{cvr_body_centre_yaw, cvr_body_read_tracking_yaw, cvr_body_tracking_yaw, resume_offset};
 use super::camera_link::{
     cvr_camera_anchor_recipe_publish, cvr_camera_body_anchor_yaw, cvr_camera_cam_write_quat_publish, cvr_camera_cam_write_quat_read,
     cvr_camera_cam_write_record_push, cvr_camera_located_frame_publish, cvr_camera_main_eye_centre_read, cvr_camera_view_frame_publish, HeadPose,
@@ -20,11 +20,11 @@ use super::camera_math::{
 };
 use super::pose_identity::{cvr_pose_invalidate, cvr_pose_publish_setup};
 use super::pose_transport::cvr_pose_transport_serialized_component;
-use super::roomscale_move::{cvr_roomscale_camera_consumed_at, cvr_roomscale_physical_body_heading_owned};
+use super::roomscale_move::{cvr_roomscale_camera_consumed_at, cvr_roomscale_physical_body_heading_owned, cvr_roomscale_player_identity};
 use super::xinput::InputControls;
 use cvr_body::cmath::{atan2, cos, sin, sqrt};
 use cvr_body::policy::is_passenger_window_combat;
-use cvr_camera::anchor::{active_vehicle_camera_offset, av, compose_view_translation, make_anchor_recipe};
+use cvr_camera::anchor::{active_vehicle_camera_offset, av, compose_view_translation, make_anchor_recipe, rotate_anchor_yaw};
 use cvr_camera::frames::{composition_base_yaw, use_native_main_heading};
 use cvr_camera::scene_comfort::{angle_deg, SceneCameraComfort, SceneComfortSettings};
 use cvr_engine::code::{image_base, read, write};
@@ -144,6 +144,7 @@ extern "C" {
     fn cvr_cpp_xr_push_render_head_pose(pose: *const HeadPose);
     fn cvr_xr_store_render_eye_pose(eye: i32, pose: *const HeadPose, seq: u32);
     fn cvr_cpp_xr_camera_offset(out: *mut f32);
+    fn cvr_cpp_xr_tracking_origin_serial() -> u64;
     fn cvr_xr_get_hand_pose(hand: i32, out: *mut HeadPose) -> bool;
 }
 #[link(name = "kernel32")]
@@ -612,6 +613,15 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
         if cvr_body_read_tracking_yaw(&mut tracking_yaw) {
             body_fwd_x = -sin(tracking_yaw);
             body_fwd_y = cos(tracking_yaw);
+        } else if !g_isInVehicle
+            && !use_native_main_heading(false, g_sceneTier.load(Ordering::Relaxed), cvr_cpp_device_cam_active(), g_bdActive.load(Ordering::Relaxed) != 0)
+        {
+            // BETWEEN A SCENE'S END AND THE HEADING'S RETURN the turn PatchCamera left out of the scene stays out.
+            if let Some(taken) = resume_offset(cvr_roomscale_player_identity(), cvr_cpp_xr_tracking_origin_serial()) {
+                let yaw = atan2(-body_fwd_x, body_fwd_y) - taken;
+                body_fwd_x = -sin(yaw);
+                body_fwd_y = cos(yaw);
+            }
         }
         // THE FRAME'S ONE HEAD SAMPLE -- the same struct PatchCamera composes the orientation from.
         let mut xr_pose = HeadPose::default();
@@ -703,7 +713,15 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             CyberpunkVR_DebugTidLocateCam = GetCurrentThreadId();
             let xr_game = [xr_pose.ori[0], -xr_pose.ori[2], xr_pose.ori[1], xr_pose.ori[3]];
             // Camera = tracking reference * full HMD orientation; yaw * pitch * HMD.
-            let mut head = mul_quat([0.0, 0.0, sy, cy], [ps, 0.0, 0.0, pc]);
+            // SEATED, THE TURN PATCHCAMERA LEAVES OUT OF THE SEAT'S BASE STAYS OUT OF THIS ONE TOO: it is the hands' view
+            // frame (the view packet) -- without it a player who turned round in the room before getting in had the
+            // hands turned round the head. The heading published above stays the seat's: PatchCamera takes the turn
+            // out of it itself.
+            let (head_sy, head_cy) = match resume_offset(cvr_roomscale_player_identity(), xr_pose.origin_serial) {
+                Some(taken) if g_isInVehicle => (sin((game_yaw - taken) * 0.5), cos((game_yaw - taken) * 0.5)),
+                _ => (sy, cy),
+            };
+            let mut head = mul_quat([0.0, 0.0, head_sy, head_cy], [ps, 0.0, 0.0, pc]);
             // IN A BRAINDANCE THE BASE IS THE SCENE'S OWN CAMERA, NOT THE HEADING.
             if g_bdActive.load(Ordering::Relaxed) != 0 && g_bdScenePoseValid.load(Ordering::Acquire) != 0 {
                 let mut from_buffer = false;
@@ -876,6 +894,14 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             );
             anchor.body_orbit = cvr_roomscale_physical_body_heading_owned();
             anchor.centre_yaw = cvr_body_centre_yaw(anchor.model_yaw);
+            // THE SEAT'S OFFSETS ARE THE CAR'S, NOT THE ROOM'S: with a turn left out of the view's base (PatchCamera's,
+            // the player turned round in the room before getting in) the recenter axes stand that much off the seat,
+            // so the offsets are turned back onto it -- the head stays ahead of the neck, not behind it.
+            if g_isInVehicle {
+                if let Some(taken) = resume_offset(cvr_roomscale_player_identity(), xr_pose.origin_serial) {
+                    anchor.tracking_offset = rotate_anchor_yaw(anchor.tracking_offset, taken);
+                }
+            }
             cvr_camera_anchor_recipe_publish(&anchor);
             let consumed = if CyberpunkVR_OneSamplePerFrame != 0 { xr_consumed } else { consumed_at(xr_pose.origin_serial) };
             local_right -= consumed.x * pos_scale;

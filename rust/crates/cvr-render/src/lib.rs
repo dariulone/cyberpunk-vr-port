@@ -213,6 +213,7 @@ pub(crate) mod fsr3_shaders;
 // Native DLSS Frame Generation through NGX (formerly src/Framegen/DlssFrameGen.cpp's; NGX's entries lent by the .cpp).
 #[cfg(feature = "rust-build")]
 pub mod dlssg_native;
+pub mod eye_gaze;
 pub mod foveated;
 #[cfg(feature = "stereo")]
 pub mod game_thread_queues;
@@ -254,6 +255,9 @@ pub mod debug_draw_stereo;
 pub mod engine_single_pass;
 pub mod engine_single_pass_rules;
 pub mod frame_profiler;
+#[cfg(feature = "rust-build")]
+/// The HUD's panels drawn into the engine's frame (no OpenXR layer carries any of it).
+pub mod hud_frame;
 #[cfg(feature = "rust-build")]
 pub mod archive_read_pool;
 pub mod scope_dlss;

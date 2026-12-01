@@ -258,7 +258,7 @@ const GIT: &str = "$(git -C $RepoRoot rev-parse --short HEAD 2>$null)";
 const DATE: &str = "$(Get-Date -Format \"yyyy-MM-dd\")";
 
 fn dist(args: &[String]) -> R<()> {
-    let mut version = "0.2.6".to_string();
+    let mut version = "0.2.7".to_string();
     let mut build_dir = release::DEFAULT_BUILD_DIR.to_string();
     let (mut zip, mut force) = (false, false);
     let mut it = args.iter();
@@ -405,7 +405,7 @@ fn dist(args: &[String]) -> R<()> {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_rt\\{name}"))?;
     }
-    for h in ["8a6c46c528ce5160", "c944329b340f33c2", "4145873fbf34bf87", "6ceb2ea336059978"] {
+    for h in ["8a6c46c528ce5160", "c944329b340f33c2", "4145873fbf34bf87", "6ceb2ea336059978", "df2b39190d722b7b", "ed62935d4943036d"] {
         p.add(&need(shaders.join("stereo_eye").join(format!("{h}.dxil")), &format!("engine-stereo eye twin {h}"))?, &format!("{plugin}\\shaders\\stereo_eye\\{h}.dxil"))?;
     }
     for (dir, h, what) in [
@@ -419,6 +419,8 @@ fn dist(args: &[String]) -> R<()> {
     }
     // ---- the settings preset, merged once on the first launch
     p.add(&need(root.join("mods\\config\\UserSettings.json"), "UserSettings.json")?, &format!("{plugin}\\config\\UserSettings.json"))?;
+    // its lighter twin for a GPU under 12 GB (medium textures, screen-space reflections and ambient occlusion off)
+    p.add(&need(root.join("mods\\config\\UserSettings_LowVram.json"), "UserSettings_LowVram.json")?, &format!("{plugin}\\config\\UserSettings_LowVram.json"))?;
     // ---- the captured grip poses, enumerated
     let config = root.join("mods\\config");
     for e in entries(&config)? {

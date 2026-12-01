@@ -4,6 +4,7 @@
 //!
 //! Bindings (descriptor set 0): 0 the quad's constants (b0, 28 root constants), 1 the picture (t0), 2 the footprint
 //! sampler (s0), 3 the linear sampler (s1).
+use spirv_std::arch::Derivative;
 use spirv_std::glam::{vec2, Vec2, Vec4};
 use spirv_std::{spirv, Image, Sampler};
 
@@ -86,4 +87,27 @@ pub fn light(
         c *= k;
     }
     *out_color = (c * quad.params.x).extend(0.0);
+}
+
+/// A panel of premultiplied colour (the HUD's canvases), scaled by the opacity: four taps on the pixel's rotated grid,
+/// each read through the mips by half of the pixel's footprint -- a canvas drawn smaller than it is keeps its thin
+/// strokes sharp and does not shimmer.
+#[spirv(fragment)]
+pub fn panel(
+    uv: Vec2,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] quad: &Quad,
+    #[spirv(descriptor_set = 0, binding = 1)] picture: &Picture,
+    #[spirv(descriptor_set = 0, binding = 2)] footprint: &Sampler,
+    out_color: &mut Vec4,
+) {
+    let dx: Vec2 = uv.dfdx();
+    let dy: Vec2 = uv.dfdy();
+    let (gx, gy) = (dx * 0.5, dy * 0.5);
+    let a = dx * 0.125 + dy * 0.375;
+    let b = dx * 0.375 - dy * 0.125;
+    let t0: Vec4 = picture.sample_by_gradient(*footprint, uv + a, gx, gy);
+    let t1: Vec4 = picture.sample_by_gradient(*footprint, uv - a, gx, gy);
+    let t2: Vec4 = picture.sample_by_gradient(*footprint, uv + b, gx, gy);
+    let t3: Vec4 = picture.sample_by_gradient(*footprint, uv - b, gx, gy);
+    *out_color = (t0 + t1 + t2 + t3) * (0.25 * quad.params.x);
 }

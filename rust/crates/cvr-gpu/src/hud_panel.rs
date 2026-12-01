@@ -8,9 +8,10 @@
 //! publish a snapshot of the channel's separate-window sprites; each frame the capture draws the newest one into a
 //! fenced slot of three -- the sprites over a cleared five-mip canvas, its mips and a half-size four-mip blur pyramid,
 //! then the engine's own HUD composite (layer only, the panel's brightness, shadow and glow, the engine's curvature
-//! when it has one) into the slot's canvas -- and publishes the slot as the channel's latest frame, which the XR quad
-//! copies. A slot is reused once its fence passed and no consumer holds its frame. A snapshot whose windows show
-//! nothing publishes an empty frame instead (no canvas, no GPU work); a snapshot older than 300 ms publishes none.
+//! when it has one) into the slot's canvas and its mips -- and publishes the slot as the channel's latest frame, which
+//! cvr-render's hud_frame draws into the engine's frame. A slot is reused once its fence passed and no consumer holds
+//! its frame. A snapshot whose windows show nothing publishes an empty frame instead (no canvas, no GPU work); a
+//! snapshot older than 300 ms publishes none.
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::color_blit::{Blit, HUD_PARAMS};
 use crate::stage_profile;
@@ -23,6 +24,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 pub const CHANNELS: usize = 6;
+/// The canvas's mips: a panel drawn smaller than its canvas (the projected map, 3 to 4 times) reads through them.
+const CANVAS_MIPS: u16 = 4;
 /// cvr::hud::Channel::VehicleMinimap.
 pub const VEHICLE_MINIMAP: u32 = 5;
 /// cvr::hud::MaxSprites: the sprites one channel's snapshot takes.
@@ -155,7 +158,7 @@ pub struct Frame {
     pub loot_visible: bool,
     /// No canvas: the channel shows nothing this frame (the snapshot's windows are empty).
     pub empty: bool,
-    /// The producing queue's fence: the canvas is finished once it reaches `serial`. A reader on another queue copies it
+    /// The producing queue's fence: the canvas is finished once it reaches `serial`. A reader on another queue reads it
     /// only after.
     pub fence: Option<ID3D12Fence>,
     pub windshield_map: bool,
@@ -201,8 +204,8 @@ const IDLE_RELEASE_MS: u64 = 20_000;
 /// ReleaseIdle: a channel empty for IDLE_RELEASE_MS gives back its slots' canvases, mip sources and blur targets -- three
 /// slots of ~90 MB each at the eye's size, held for the whole session once the channel had shown (the interaction
 /// window's, the scanner's, the hit marker's: ~0.8 GB of VRAM mostly idle; SteamVR leaves the game the least). They are
-/// made again off the Present thread when it shows again (a frame or two later). Slots still on the GPU or still read
-/// by XR are left for a later call.
+/// made again off the Present thread when it shows again (a frame or two later). Slots still on the GPU or still held
+/// by the frame's drawer are left for a later call.
 fn release_idle(r: &mut Render, channel: u32) {
     if r.last_content == 0 || now().wrapping_sub(r.last_content) < IDLE_RELEASE_MS {
         return;
@@ -561,8 +564,9 @@ fn make_textures(device: &ID3D12Device, width: u32, height: u32) -> Option<Textu
     };
     // SAFETY: the live device and our descriptions.
     unsafe {
-        let canvas = committed(device, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COPY_SOURCE, Some(&clear))?;
-        let _ = canvas.SetName(w!("CyberpunkVR separate HUD panel"));
+        desc.MipLevels = CANVAS_MIPS;
+        let canvas = committed(device, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, Some(&clear))?;
+        let _ = canvas.SetName(w!("CyberpunkVR HUD canvas"));
         desc.MipLevels = 5;
         let raw = committed(device, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, Some(&clear))?;
         desc.Width = (width as u64 / 2).max(1);
@@ -608,7 +612,7 @@ pub unsafe extern "C" fn cvr_hud_panel_publish(view: *const SnapshotView, channe
     };
     drop(previous);
 }
-/// ConsumerReady: the channel's XR consumer acknowledged it within 300 ms.
+/// ConsumerReady: the frame's drawer acknowledged the channel within 300 ms.
 #[no_mangle]
 pub extern "C" fn cvr_hud_panel_consumer_ready(channel: u32) -> bool {
     pipeline(channel).is_some_and(|p| {
@@ -636,8 +640,16 @@ pub extern "C" fn cvr_hud_panel_consumer_primed(channel: u32) -> bool {
         p.primed.load(Acquire) && seen != 0 && now().wrapping_sub(seen) < 1000
     })
 }
-/// DropConsumer: a consumer that cannot show the channel at all (switched off, no swapchain, another device): the game's
-/// own slots come back.
+/// The frames the channel is in are still shown while the game makes no new one: a primed channel stays so.
+pub fn consumer_alive(channel: u32) {
+    if let Some(p) = pipeline(channel) {
+        if p.primed.load(Acquire) {
+            p.consumer_seen.store(now(), Release);
+        }
+    }
+}
+/// DropConsumer: a consumer that cannot show the channel at all (switched off, another device): the game's own slots come
+/// back.
 #[no_mangle]
 pub extern "C" fn cvr_hud_panel_drop_consumer(channel: u32) {
     if let Some(p) = pipeline(channel) {
@@ -679,7 +691,7 @@ pub unsafe extern "C" fn cvr_hud_panel_capture(
     let mut guard = p.render.lock().unwrap_or_else(|e| e.into_inner());
     let r = &mut *guard;
     // A channel can disappear for the rest of the session (the vehicle map, a turret, surveillance): its last output may
-    // still be leased by XR, but the native inputs are needed only until the producing copy finishes -- retired here,
+    // still be held by the frame's drawer, but the native inputs are needed only until the capture finishes -- retired here,
     // before the empty and stale returns, instead of waiting for the slot's reuse.
     if let Some(fence) = r.fence.as_ref() {
         let completed = fence.GetCompletedValue();
@@ -738,9 +750,9 @@ pub unsafe extern "C" fn cvr_hud_panel_capture(
         ..
     } = r;
     for slot in slots.iter_mut() {
-        // The XR reader holds Frame until its copy is queued on this same queue. Thus a free slot cannot be
-        // overwritten before that read. Its own producer fence protects both the command allocator/descriptors and
-        // all native source texture leases.
+        // The frame's drawer holds Frame until its list is queued (on this same queue; a reader on another holds it
+        // until that read is done). Thus a free slot cannot be overwritten before that read. Its own producer fence
+        // protects both the command allocator/descriptors and all native source texture leases.
         if slot.fence_value > completed
             || slot
                 .frame
@@ -869,13 +881,7 @@ pub unsafe extern "C" fn cvr_hud_panel_capture(
         }
         {
             let styling = scope(STAGE_HUD_STYLE);
-            transition(
-                &cmd,
-                &canvas,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                rt,
-                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            );
+            transition(&cmd, &canvas, psr, rt, 0);
             let held = |f: Option<unsafe extern "C" fn() -> *mut c_void>| {
                 f.and_then(|f| {
                     let p = f();
@@ -921,13 +927,25 @@ pub unsafe extern "C" fn cvr_hud_panel_capture(
                 }
                 _ => ok = false,
             }
-            transition(
-                &cmd,
-                &canvas,
-                rt,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            );
+            transition(&cmd, &canvas, rt, psr, 0);
+            for mip in 1..CANVAS_MIPS as u32 {
+                transition(&cmd, &canvas, psr, rt, mip);
+                ok &= slot.blit.record_overlay(
+                    &cmd,
+                    &canvas,
+                    &canvas,
+                    4,
+                    true,
+                    [0.0, 0.0],
+                    [(source.width >> mip).max(1) as f32, (source.height >> mip).max(1) as f32],
+                    None,
+                    mip - 1,
+                    mip,
+                    0,
+                    0.0,
+                );
+                transition(&cmd, &canvas, rt, psr, mip);
+            }
             end(styling);
         }
         if cmd.Close().is_err() {
@@ -966,8 +984,8 @@ pub unsafe extern "C" fn cvr_hud_panel_capture(
 }
 
 /// Latest: the channel's newest frame if under 300 ms old; `completed_only` the newest one its queue has finished (a
-/// reader on another queue: inline it runs right after the capture, when the newest is usually still on the GPU, and
-/// waiting for it kept the copy refused -- the HUD blinked on every runtime with a queue of its own, main's 6f33af62c).
+/// reader on another queue -- frame generation's pictures on the runtime's -- runs right after the capture, when the
+/// newest is usually still on the GPU).
 pub fn latest(channel: u32, completed_only: bool) -> Option<Arc<Frame>> {
     let p = pipeline(channel)?;
     let r = p.render.lock().unwrap_or_else(|e| e.into_inner());
@@ -991,77 +1009,6 @@ pub fn latest(channel: u32, completed_only: bool) -> Option<Arc<Frame>> {
         .filter(|f| f.serial != 0 && f.serial <= completed && t.wrapping_sub(f.stamp) < 300)
         .max_by_key(|f| f.serial)
         .cloned()
-}
-/// The channel's newest captured frame, as the XR quad holds it.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct FrameView {
-    /// A hold on the frame, its own per latest_view call (released with frame_release), or null for none.
-    pub handle: *mut c_void,
-    pub canvas: *mut c_void,
-    pub width: u32,
-    pub height: u32,
-    pub stamp: u64,
-    pub serial: u64,
-    pub masked: bool,
-    pub loot_visible: bool,
-    pub empty: bool,
-    /// The producing queue's fence (ID3D12Fence, borrowed for the hold), null for none.
-    pub fence: *mut c_void,
-    pub windshield_map: bool,
-    pub windshield_split: f32,
-    pub hud_rect: [f32; 4],
-}
-/// The channel's newest frame into `out` (the newest finished one with `completed_only`), held until frame_release;
-/// false (and `out` empty) without one.
-pub fn latest_view(channel: u32, completed_only: bool, out: &mut FrameView) -> bool {
-    *out = FrameView {
-        handle: core::ptr::null_mut(),
-        canvas: core::ptr::null_mut(),
-        width: 0,
-        height: 0,
-        stamp: 0,
-        serial: 0,
-        masked: false,
-        loot_visible: false,
-        empty: false,
-        fence: core::ptr::null_mut(),
-        windshield_map: false,
-        windshield_split: 1.0,
-        hud_rect: [0.0; 4],
-    };
-    let Some(frame) = latest(channel, completed_only) else {
-        return false;
-    };
-    if let Some(canvas) = frame.canvas.as_ref() {
-        out.canvas = canvas.as_raw();
-        // SAFETY: a live resource.
-        let d = unsafe { canvas.GetDesc() };
-        out.width = d.Width as u32;
-        out.height = d.Height;
-    }
-    out.stamp = frame.stamp;
-    out.serial = frame.serial;
-    out.masked = frame.masked;
-    out.loot_visible = frame.loot_visible;
-    out.empty = frame.empty;
-    out.fence = frame.fence.as_ref().map_or(core::ptr::null_mut(), |f| f.as_raw());
-    out.windshield_map = frame.windshield_map;
-    out.windshield_split = frame.windshield_split;
-    out.hud_rect = frame.hud_rect;
-    // A handle of its own per call, as the C++ adapter's new std::shared_ptr was: the quad tells a frame its copy slot
-    // still holds from one it was just given by the handle, so two holds of one frame must not compare equal.
-    out.handle = Box::into_raw(Box::new(frame)) as *mut c_void;
-    true
-}
-/// The release of a frame latest_view held.
-///
-/// # Safety
-/// `handle` came from latest_view and is released once, or is null.
-pub unsafe fn frame_release(handle: *mut c_void) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle as *mut Arc<Frame>));
-    }
 }
 /// Shutdown: the channel's slots released once the GPU passed them (kept otherwise: the manager drains first).
 #[no_mangle]

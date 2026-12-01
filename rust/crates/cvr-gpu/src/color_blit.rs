@@ -263,7 +263,7 @@ float4 PSMain(VSOut input) : SV_Target {
     hud *= expo;
     if(layerOnly > 0.5) {
         // Factor the native composite into premultiplied color + transmission.
-        // The runtime supplies the scene behind this transparent HUD layer.
+        // The picture the panel is drawn over is the scene behind this transparent canvas.
         float transmission=saturate(cover*sh);
         float3 color=(hud + glow*(kGlow*expo)*transmission + halo)*panelBrightness;
         return float4(color,1.0-transmission);

@@ -188,7 +188,7 @@ impl Drop for Scope {
     }
 }
 
-fn transition(
+pub(crate) fn transition(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
@@ -1168,7 +1168,7 @@ fn read_image(resource: *mut c_void) -> ImagePose {
 
 /// Camera/ImagePoseMath.hpp RebaseImageEyePose: the eye's offset from the head it was located with, carried onto the
 /// head the image was rendered at.
-fn rebase_image_eye_pose(
+pub(crate) fn rebase_image_eye_pose(
     previous_head: &xr::Posef,
     previous_eye: &xr::Posef,
     image_head: &xr::Posef,
@@ -1296,6 +1296,8 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
         ) else {
             return;
         };
+        // What the engine's list gave this back buffer of the HUD (hud_frame.rs): the pictures copied from it carry it.
+        let hud = crate::hud_frame::take_drawn(c.back_buffer);
         // CAS: each owned real capture filtered once. Framegen and every later repeat see the same filtered endpoint;
         // generated images never run through CAS again.
         if c.cas_amount > 0.0 {
@@ -1486,6 +1488,7 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
             generations,
             inputs,
             second_eye,
+            hud: if c.split { hud } else { 0 },
         };
         crate::xr_capture_state::publish_fenced(&frame, c.writes, Some(fence), value);
         if !c.present_event.is_null() {
@@ -1830,9 +1833,10 @@ static DESKTOP_EYE_CLEAR_HEAP: std::sync::Mutex<Option<windows::Win32::Graphics:
 pub fn release_desktop_eye_heap() {
     *DESKTOP_EYE_CLEAR_HEAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
-/// The launcher's MONITOR OUTPUT: 0 the game's output, 1 the left eye, 2 the right eye (cvr_settings::launcher).
+/// The launcher's MONITOR OUTPUT: 0 the game's output, 1 the left eye, 2 the right eye -- windowed or not
+/// (cvr_settings::launcher).
 pub fn monitor_eye() -> Option<u32> {
-    match cvr_settings::launcher::MONITOR_OUTPUT.load(core::sync::atomic::Ordering::Relaxed) {
+    match cvr_settings::launcher::monitor_output_eye(cvr_settings::launcher::MONITOR_OUTPUT.load(core::sync::atomic::Ordering::Relaxed)) {
         1 => Some(0),
         2 => Some(1),
         _ => None,

@@ -1,7 +1,7 @@
 //! The HUD panels' two script inputs (formerly src/Natives/HudClearance.cpp and src/Natives/InteractionDepth.cpp): the
 //! script modules publish, every ~33 ms, the nearest surface along the camera's forward axis (SetVRHudClearance; 99 =
 //! open space) and the depth of the interaction prompt's object (SetVRInteractionDepth; 0 = no target). A value older
-//! than half a second reads as none: the module stopped. The panels (`hud_quad`) read them here.
+//! than half a second reads as none: the module stopped. The panels' placement (cvr-render's hud_frame) reads them here.
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use red4ext_abi::stack::StackFrame;
@@ -99,7 +99,7 @@ pub extern "C" fn cvr_hud_clearance_published(now_ms: u64) -> f32 {
 }
 #[no_mangle]
 pub extern "C" fn cvr_hud_clearance_grow_factor(configured: f32, distance: f32, grow: f32) -> f32 {
-    crate::hud_quad::clearance::grow_factor(configured, distance, grow)
+    cvr_body::hud_place::clearance::grow_factor(configured, distance, grow)
 }
 #[no_mangle]
 pub extern "C" fn cvr_interaction_target_depth(now_ms: u64) -> f32 {

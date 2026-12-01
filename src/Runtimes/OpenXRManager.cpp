@@ -2696,11 +2696,6 @@ void OpenXRManager::Shutdown() {
     m_framegenOverlay.Shutdown(true);
     m_settingsPanel.Shutdown();
     cvr::framegen::StopHardwareTelemetry();
-    m_hudQuad.Shutdown();
-    m_interactionQuad.Shutdown();
-    m_basiliskQuad.Shutdown();
-    m_surveillanceQuad.Shutdown();
-    m_hitMarkerQuad.Shutdown();
     m_introOverlay.Shutdown();
     m_loadingScreen.Shutdown();
     cvr::hud::Shutdown();

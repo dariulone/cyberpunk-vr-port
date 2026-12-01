@@ -51,11 +51,15 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    /// SameReconstruction: everything that needs a rebuild (not the boundary overlay).
-    pub fn same_reconstruction(&self, o: &Settings) -> bool {
+    /// SameAllocation: the mode and the centre's dimensions (moving its offset reuses the textures and NGX features).
+    pub fn same_allocation(&self, o: &Settings) -> bool {
         self.mode == o.mode
             && self.width_percent == o.width_percent
             && self.height_percent == o.height_percent
+    }
+    /// SameReconstruction: everything that needs a rebuild (not the boundary overlay).
+    pub fn same_reconstruction(&self, o: &Settings) -> bool {
+        self.same_allocation(o)
             && self.offset_x_percent == o.offset_x_percent
             && self.offset_y_percent == o.offset_y_percent
     }
@@ -103,17 +107,20 @@ pub struct SettingsDelay {
 const _: () = assert!(core::mem::size_of::<SettingsDelay>() == 72 && core::mem::offset_of!(SettingsDelay, apply_after) == 56);
 impl SettingsDelay {
     pub const NEW: SettingsDelay = SettingsDelay { requested: DEFAULTS, applied: DEFAULTS, apply_after: 0, editing: false };
-    /// A new request: a change that needs a rebuild waits a second; the boundary overlay is applied at once, and Off
-    /// never waits for a pending rebuild.
+    /// A new request: a change that needs a rebuild waits a second; offset moves and the boundary overlay apply at
+    /// once, and Off never waits for a pending rebuild.
     pub fn request(&mut self, value: Settings, now: u64) {
         let value = normalize(value);
-        if !value.same_reconstruction(&self.requested) {
+        if !value.same_allocation(&self.requested) {
             self.apply_after = now + 1000;
         }
         self.requested = value;
         self.applied.show_boundary = value.show_boundary;
         if !enabled(value) {
             self.applied = value;
+        } else if self.applied.same_allocation(&value) && !self.editing && now >= self.apply_after {
+            self.applied.offset_x_percent = value.offset_x_percent;
+            self.applied.offset_y_percent = value.offset_y_percent;
         }
     }
     pub fn set_editing(&mut self, active: bool, now: u64) {
@@ -215,6 +222,32 @@ pub fn center_region(settings: Settings, render_w: u32, render_h: u32, output_w:
         input_h,
         source_x,
         source_y,
+    }
+}
+
+/// Computes `(moved, center_reset, saccade_reset, crop_shift)` between two same-sized central crops.
+///
+/// Small and medium moves shift central motion vectors by `(next.source_x - prev.source_x, next.source_y - prev.source_y)`
+/// so DLSS temporal history tracks the moving crop; jumps larger than 60% of the central crop span reset ONLY the
+/// central DLSS feature (`center_reset = true, crop_shift = [0, 0]`) while leaving peripheral DLSS untouched.
+pub fn compute_crop_step(explicit_reset: bool, prev: Region, next: Region) -> (bool, bool, bool, [f32; 2]) {
+    let moved = prev.x != next.x
+        || prev.y != next.y
+        || prev.source_x != next.source_x
+        || prev.source_y != next.source_y;
+    if explicit_reset {
+        return (moved, true, false, [0.0, 0.0]);
+    }
+    if !moved {
+        return (false, false, false, [0.0, 0.0]);
+    }
+    let dx = next.source_x as f32 - prev.source_x as f32;
+    let dy = next.source_y as f32 - prev.source_y as f32;
+    let large_saccade = dx.abs() > prev.input_w as f32 * 0.60 || dy.abs() > prev.input_h as f32 * 0.60;
+    if large_saccade {
+        (true, true, true, [0.0, 0.0])
+    } else {
+        (true, false, false, [dx, dy])
     }
 }
 
@@ -464,5 +497,34 @@ mod tests {
             assert!(parse_setting(c"xr_foveated_edges = 10".as_ptr(), &mut v));
         }
         assert_eq!((v.width_percent, v.height_percent), (50.0, 80.0));
+    }
+
+    #[test]
+    fn offset_only_changes_apply_immediately_without_rebuild_delay() {
+        let mut d = SettingsDelay::NEW;
+        let mut s = DEFAULTS;
+        s.mode = 2;
+        d.request(s, 0);
+        d.update(1000);
+        assert_eq!(d.applied.mode, 2);
+
+        s.offset_x_percent = 12.5;
+        s.offset_y_percent = -8.0;
+        d.request(s, 1100);
+        assert_eq!((d.applied.offset_x_percent, d.applied.offset_y_percent), (12.5, -8.0));
+    }
+
+    #[test]
+    fn compute_crop_step_shifts_small_moves_and_resets_large_saccades() {
+        let prev = Region { x: 100, y: 100, width: 800, height: 800, input_w: 400, input_h: 400, source_x: 50, source_y: 50 };
+        assert_eq!(compute_crop_step(false, prev, prev), (false, false, false, [0.0, 0.0]));
+
+        let small = Region { x: 140, y: 80, source_x: 70, source_y: 40, ..prev };
+        assert_eq!(compute_crop_step(false, prev, small), (true, false, false, [20.0, -10.0]));
+
+        let saccade = Region { x: 620, y: 100, source_x: 310, source_y: 50, ..prev }; // dx = 260 > 400 * 0.60 = 240
+        assert_eq!(compute_crop_step(false, prev, saccade), (true, true, true, [0.0, 0.0]));
+
+        assert_eq!(compute_crop_step(true, prev, small), (true, true, false, [0.0, 0.0]));
     }
 }
