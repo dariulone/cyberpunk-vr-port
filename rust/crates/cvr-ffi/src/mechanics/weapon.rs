@@ -104,6 +104,8 @@ struct State {
     /// record yet).
     smart_key: Option<u64>,
     smart_is: bool,
+    /// The camera zoom last sent (SetVRZoomLevel), None after the player went.
+    zoom_sent: Option<f32>,
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread, where the mechanics tick.
 unsafe impl Send for State {}
@@ -147,8 +149,9 @@ fn player() -> Handle {
     unsafe { crate::anim_lookup::get_player(&mut p) };
     p
 }
+/// The player's active weapon: the frame's one answer (mechanics.rs frame_active_weapon), null when it failed.
 fn active_weapon(p: &Handle) -> Handle {
-    static_handle("ScriptedPuppet", "GetActiveWeapon", &[Value::Handle(p)])
+    super::frame_active_weapon(p).unwrap_or_else(|_| Handle::null())
 }
 fn entity_hash(o: &Handle) -> Option<u64> {
     m::<u64>(o, "GetEntityID", &[]).ok()
@@ -293,9 +296,9 @@ fn update_support_accent(s: &mut State, dt: f64) {
     s.support_blend = next;
     native::<()>("SetVRWeaponKick", &[Value::Float((solo + (supported - solo) * next) as f32)]);
 }
-/// A smart gun (its record's evolution), asked once per drawn weapon entity.
-fn is_smart_weapon(s: &mut State, wpn: &Handle) -> bool {
-    let key = entity_hash(wpn);
+/// A smart gun (its record's evolution), asked once per drawn weapon entity: `key` the weapon's entity id, read once
+/// by weapon_frame.
+fn is_smart_weapon(s: &mut State, wpn: &Handle, key: Option<u64>) -> bool {
     if key.is_none() || key != s.smart_key {
         let record = h(wpn, "GetWeaponRecord", &[]);
         if record.is_null() {
@@ -450,8 +453,12 @@ fn left_gun_frame(s: &mut State, p: &Handle, dt: f64, primary_wid: Option<u64>) 
     log!("[CyberpunkVRPort_Weapon] recoil: left key={} kick={kick} class={cls} (from Rust)\n", key.as_deref().unwrap_or("nil"));
     Ok(())
 }
-/// The guard's two stat modifiers on the player, matching the wanted phase.
+/// The guard's two stat modifiers on the player, matching the wanted phase. Nothing wanted and nothing on (every frame
+/// outside a blade's guard) is nothing to do: returned before the stats system, the player's id and the enum are asked.
 fn guard_stats(s: &mut State, p: &Handle, parry: bool, block: bool) {
+    if !parry && !block && s.guard_parry.is_null() && s.guard_block.is_null() {
+        return;
+    }
     let ss = super::game_system("GetStatsSystem");
     let Some(id) = entity_hash(p) else { return };
     let target = [id, 0u64];
@@ -491,7 +498,7 @@ pub(super) fn muzzle_words_position(words: &[u32; 8]) -> [f32; 3] {
         [0, 1, 2].map(|i| words[i] as i32 as f32 / 131072.0)
     }
 }
-fn update_muzzle(s: &mut State, wpn: &Handle) {
+fn update_muzzle(s: &mut State, wpn: &Handle, id: Option<u64>) {
     // SAFETY: the weapon, held.
     let Some(f) = (unsafe { crate::script_call::find_function(wpn.instance, "GetMuzzleSlotWorldTransform", 0) }) else { return };
     let mut xf = WorldTransform([0; 8]);
@@ -503,7 +510,7 @@ fn update_muzzle(s: &mut State, wpn: &Handle) {
     native::<()>("SetVRMuzzleQuat", &[Value::Float(q[0]), Value::Float(q[1]), Value::Float(q[2]), Value::Float(q[3])]);
     // Smart guns lock targets in a cone around the targeting ray; the plugin points that ray down the barrel while this
     // reports a smart gun, refreshed every frame with the muzzle.
-    let smart = is_smart_weapon(s, wpn);
+    let smart = is_smart_weapon(s, wpn, id);
     native::<()>("SetVRSmartWeapon", &[Value::Bool(smart)]);
     let pos = muzzle_position(&xf);
     native::<()>("SetVRMuzzlePos", &[Value::Float(pos[0]), Value::Float(pos[1]), Value::Float(pos[2])]);
@@ -604,8 +611,9 @@ fn quat_from_basis(b: [[f32; 3]; 3]) -> [f32; 4] {
         [(m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s, (m[1][0] - m[0][1]) / s]
     }
 }
-fn cyber_kind(s: &mut State, _p: &Handle, wpn: &Handle) -> i32 {
-    let id = entity_hash(wpn);
+/// The arm implant in hand (melee::kind), asked once per weapon entity: `id` the weapon's entity id (None without a
+/// weapon), as the caller read it.
+fn cyber_kind(s: &mut State, _p: &Handle, wpn: &Handle, id: Option<u64>) -> i32 {
     if s.kind_for != id || id.is_none() {
         s.kind_for = id;
         s.kind = if wpn.is_null() { 0 } else { super::melee::kind(wpn) };
@@ -628,7 +636,7 @@ fn carry_tick(s: &mut State, p: &Handle) -> R<()> {
         return Ok(());
     }
     let wpn = active_weapon(p);
-    if cyber_kind(s, p, &wpn) != 0 {
+    if cyber_kind(s, p, &wpn, entity_hash(&wpn)) != 0 {
         return Ok(());
     }
     let ts = super::game_system("GetTransactionSystem");
@@ -797,10 +805,12 @@ fn handedness_frame(s: &mut State, p: &Handle, dt: f64) {
 /// The mod's weaponFrame.
 fn weapon_frame(s: &mut State, p: &Handle, dt: f64) {
     let wpn = active_weapon(p);
+    // the weapon's entity id, read once here for the muzzle's smart-gun check, the arm implant's and the rest (the
+    // frame's one read: mechanics.rs frame_entity_id)
+    let cur = if wpn.is_null() { None } else { super::frame_entity_id(&wpn) };
     if !wpn.is_null() {
-        update_muzzle(s, &wpn);
+        update_muzzle(s, &wpn, cur);
     }
-    let cur = if wpn.is_null() { None } else { entity_hash(&wpn) };
     // the drawn weapon's own wrist turn (the overlay's "VR weapon grip")
     super::weapon_wrist::frame(p, &wpn, cur, dt);
     if !wpn.is_null() {
@@ -831,12 +841,14 @@ fn weapon_frame(s: &mut State, p: &Handle, dt: f64) {
         }
     }
     if let Ok(z) = m::<f32>(&h(p, "GetFPPCameraComponent", &[]), "GetZoom", &[]) {
-        if z > 0.0 {
-            native::<()>("SetVRZoomLevel", &[Value::Float(z)]);
+        // only a change sent: the native only stores it (shared [28], read by the diagnostics); a send that did not
+        // run is tried again next frame
+        if z > 0.0 && s.zoom_sent != Some(z) && native::<()>("SetVRZoomLevel", &[Value::Float(z)]).is_some() {
+            s.zoom_sent = Some(z);
         }
     }
     s.guard_clock += dt;
-    if cyber_kind(s, p, &wpn) != 0 {
+    if cyber_kind(s, p, &wpn, cur) != 0 {
         guard_stats(s, p, false, false);
         s.guard_was_on = false;
         return;
@@ -908,6 +920,8 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         // The modifiers belonged to the session that ended.
         s.guard_parry = Handle::null();
         s.guard_block = Handle::null();
+        // the zoom sent again to the next session's shared block
+        s.zoom_sent = None;
         super::attachment_recoil::reset();
         return;
     }

@@ -13,7 +13,7 @@
 //!   between the frames' geometry (VRCyberwareContacts; the Monowire also collides its wire, VRCyberwareCollideWire);
 //! - an ordinary melee weapon's swing from the grip's physical movement (VRMeleeInputFrame), the blade swept between
 //!   frames (VRMeleeSweepHit).
-use crate::script_call::{call_native, method, static_function, Value};
+use crate::script_call::{call_native, method, Value};
 use cvr_host::log;
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::Handle;
@@ -94,8 +94,10 @@ fn shared(i: i32) -> f32 {
 fn paused() -> bool {
     super::requests_handler().ok().filter(|r| !r.is_null()).is_some_and(|r| m::<bool>(&r, "IsGamePaused", &[]).unwrap_or(false))
 }
+/// A weapon's entity id: read once a frame per handle (mechanics.rs frame_entity_id; weapon::tick read the active
+/// weapon's already), None for a null handle.
 fn entity_hash(o: &Handle) -> Option<u64> {
-    m::<u64>(o, "GetEntityID", &[]).ok()
+    super::frame_entity_id(o)
 }
 fn is_of_type(id: &[u64; 2], ty: &str) -> bool {
     let Some(t) = crate::script_call::enum_value("gamedataItemType", ty) else { return false };
@@ -888,14 +890,9 @@ fn combat_frame(s: &mut State, dt: f64) -> R<()> {
     let mut pl = Handle::null();
     // SAFETY: GetPlayer(GameInstance) into a handle of ours.
     unsafe { crate::anim_lookup::get_player(&mut pl) };
-    let wpn = if pl.is_null() {
-        Handle::null()
-    } else {
-        static_function("ScriptedPuppet", "GetActiveWeapon")
-            // SAFETY: a static function (no context).
-            .and_then(|f| unsafe { crate::script_call::invoke_handle(core::ptr::null_mut(), f, &[Value::Handle(&pl)]) })
-            .unwrap_or_else(Handle::null)
-    };
+    // the frame's one GetActiveWeapon (mechanics.rs frame_active_weapon: weapon::tick asked it already), the physical
+    // blade put in its place below
+    let wpn = if pl.is_null() { Handle::null() } else { super::frame_active_weapon(&pl).unwrap_or_else(|_| Handle::null()) };
     let mut wpn = wpn;
     if !pl.is_null() {
         let held = super::blade::physical_weapon(&pl);

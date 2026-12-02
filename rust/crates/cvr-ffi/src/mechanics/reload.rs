@@ -4,7 +4,7 @@
 //! in, else the nearer tracked hand, latched), then the reload's frame (reload_frame.rs and its parts) unless the
 //! game's own reload has the gun, the glow on the gun, and the wrist the reload owns this frame published
 //! (SetVRReloadOwnedHand). The overlay's magazine tuner stays the Lua host's and reports to VRReloadTune.
-use super::belt::{native, player, st_handle};
+use super::belt::{native, player};
 use super::reload_core::State;
 use super::reload_data::{self as data, Lua};
 use crate::script_call::Value;
@@ -70,8 +70,14 @@ fn new_reload() -> Reload {
         held_objs: Vec::new(),
     }
 }
+/// The player's active weapon: the frame's one answer (mechanics.rs frame_active_weapon; held_weapon and
+/// holder_from_slot both ask, after weapon::tick), null when it failed.
 fn active_weapon(pl: &Handle) -> Handle {
-    st_handle("ScriptedPuppet", "GetActiveWeapon", &[Value::Handle(pl)])
+    super::frame_active_weapon(pl).unwrap_or_else(|_| Handle::null())
+}
+/// A weapon's entity id, read once a frame per handle (mechanics.rs frame_entity_id).
+fn weapon_id(w: &Handle) -> Option<u64> {
+    super::frame_entity_id(w)
 }
 /// heldWeapon: the active weapon, else the one the real hand slots hold, right first (main's 4b743a124: an entity can
 /// answer GetWorldPosition for a second after holstering, which is no evidence its reload highlight belongs in the
@@ -107,7 +113,7 @@ fn read_weapon(r: &mut Reload) -> usize {
     if super::reload_core::player_frame().is_none() {
         return 0;
     }
-    let key = super::belt::entity_hash(&w);
+    let key = weapon_id(&w);
     if key != r.slot_ent {
         (r.slot_comp, r.slot_ent) = (Handle::null(), key);
     }
@@ -131,14 +137,14 @@ fn holder_from_slot(r: &mut Reload) -> Option<usize> {
         (r.slot_holder, r.slot_holder_for) = (None, None);
         return None;
     }
-    let wid = super::belt::entity_hash(&w)?;
+    let wid = weapon_id(&w)?;
     if r.slot_holder_for == Some(wid) {
         return r.slot_holder;
     }
     let mut found = None;
     for (side, slot) in [(1, "AttachmentSlots.WeaponRight"), (0, "AttachmentSlots.WeaponLeft")] {
         let it = super::belt::in_slot(&pl, slot);
-        if !it.is_null() && super::belt::entity_hash(&it) == Some(wid) {
+        if !it.is_null() && weapon_id(&it) == Some(wid) {
             found = Some(side);
             break;
         }
@@ -272,8 +278,10 @@ fn publish_held(r: &mut Reload, have_gun: bool, dt: f64) {
     r.held_t = 0.0;
     r.held_for = w;
     let mut objs = Vec::new();
-    // CVR_RIG_HELD_FILTER=0: every copy of the gun read and written as before (an A/B switch)
-    if w != 0 && std::env::var("CVR_RIG_HELD_FILTER").as_deref() != Ok("0") {
+    // CVR_RIG_HELD_FILTER=0: every copy of the gun read and written as before (an A/B switch, read once: only ever
+    // inherited at launch)
+    static FILTER_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if w != 0 && !*FILTER_OFF.get_or_init(|| std::env::var("CVR_RIG_HELD_FILTER").as_deref() == Ok("0")) {
         let mut ents = vec![w];
         let pl = player();
         for slot in ["AttachmentSlots.WeaponLeft", "AttachmentSlots.WeaponRight"] {
@@ -431,7 +439,9 @@ pub(in crate::mechanics) fn ammo_test(dt: f64) {
     thread_local! {
         static T: std::cell::Cell<(f64, u32, usize, i32)> = const { std::cell::Cell::new((0.0, 0, 0, -1)) };
     }
-    if std::env::var_os("CVR_AMMO_TEST").is_none() {
+    // the switch read once (it ticks every frame; only ever inherited at launch)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_AMMO_TEST").is_some()) {
         return;
     }
     let pl = player();

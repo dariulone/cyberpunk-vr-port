@@ -479,6 +479,8 @@ macro_rules! each {
 
 fn update_frame() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
+    // the frame's one GetActiveWeapon and its entity ids (frame_active_weapon), let go when this returns
+    let _weapon_frame = weapon_frame_begin();
     {
         // The lobby is the main menu's: it ticks before the world's player exists.
         static LOBBY_LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -2379,6 +2381,145 @@ pub(crate) fn game_system(getter: &str) -> red4ext_abi::handle::Handle {
         )
     }
     .unwrap_or_else(red4ext_abi::handle::Handle::null)
+}
+
+// ---------------------------------------------------------------- the frame's active weapon
+/// ONE GetActiveWeapon A FRAME, AND ONE GetEntityID PER WEAPON HANDLE. With a gun drawn, one update_frame asked
+/// ScriptedPuppet.GetActiveWeapon(player) about nine times -- weapon::tick, weapon_combat::tick, reload::tick (the held
+/// gun and its hand slot), optics::tick and hand_collision::tick (the held gun up to twice and its hand slot) -- each
+/// an uncached static lookup (the class chain's static and member lists walked, then the scripted static's index) and
+/// a scripted body that asks the transaction system; and the same weapon's GetEntityID about eight times. The first
+/// caller of a frame now asks, and the later ones get its answer:
+/// - the answer is the raw GetActiveWeapon result, kept per frame (a counter bumped at the top of update_frame) and
+///   per player (its instance): a caller's own fallbacks on top of it (hand_collision's and reload's last weapon,
+///   weapon_combat's physical blade) run as before, on the same answer;
+/// - only an answer is kept: a missing static or a call that did not run is asked again by the next caller, as before;
+/// - nothing is kept outside update_frame or on another thread: a hook, a dev command or a script's call asks the game
+///   as before, and the guard update_frame holds lets go of the weapon when it returns (no handle of ours outlives the
+///   frame into a load). The weapon cannot change within the frame under the callers' feet: draws and holsters go
+///   through EquipmentSystem.QueueRequest, which the game runs between frames.
+/// The entity ids are kept by the handle they were read from (held, so its address is not reused within the frame):
+/// hand_collision and reload can be holding their last weapon while the active one is already null.
+#[derive(Default)]
+struct WeaponFrame {
+    /// Inside update_frame, on this thread (the guard's).
+    open: bool,
+    frame: u64,
+    /// The frame, the player's instance and GetActiveWeapon's answer for it.
+    weapon: Option<(u64, usize, red4ext_abi::handle::Handle)>,
+    /// GetEntityID's answers this frame: the frame, the handle read and its id.
+    ids: Vec<(u64, red4ext_abi::handle::Handle, u64)>,
+}
+thread_local! {
+    static FRAME_WEAPON: core::cell::RefCell<WeaponFrame> = core::cell::RefCell::new(WeaponFrame::default());
+}
+/// The ids kept a frame: the weapon, a last weapon, a blade, the hand slots' items (a few at most).
+const WEAPON_FRAME_IDS: usize = 16;
+/// update_frame's hold on the frame's weapon answers: dropped when it returns (an early return or a panic included),
+/// letting go of every handle kept.
+struct WeaponFrameScope;
+impl Drop for WeaponFrameScope {
+    fn drop(&mut self) {
+        let kept = FRAME_WEAPON
+            .try_with(|c| {
+                c.try_borrow_mut().ok().map(|mut f| {
+                    f.open = false;
+                    (f.weapon.take(), std::mem::take(&mut f.ids))
+                })
+            })
+            .ok()
+            .flatten();
+        // the handles released outside the borrow (a last reference's destructor can call back into the game)
+        drop(kept);
+    }
+}
+fn weapon_frame_begin() -> WeaponFrameScope {
+    let _ = FRAME_WEAPON.try_with(|c| {
+        if let Ok(mut f) = c.try_borrow_mut() {
+            f.open = true;
+            f.frame = f.frame.wrapping_add(1);
+        }
+    });
+    WeaponFrameScope
+}
+/// ScriptedPuppet.GetActiveWeapon(`pl`), asked once a frame for that player inside update_frame (see [`WeaponFrame`]);
+/// outside it, or for a null player, asked every time. Err names what failed: the static is not there, or the call did
+/// not run (neither is kept). The overload is static_function_for's with the player's handle: static_function's first
+/// whenever the handle fits it, which GetActiveWeapon(GameObject)'s one overload does.
+pub(crate) fn frame_active_weapon(pl: &red4ext_abi::handle::Handle) -> Result<red4ext_abi::handle::Handle, &'static str> {
+    use crate::script_call::Value;
+    let who = pl.instance as usize;
+    let kept = if pl.is_null() {
+        // no player: nothing of a session that ended kept (the guard lets go at the frame's end as well)
+        let dropped = FRAME_WEAPON.try_with(|c| c.try_borrow_mut().ok().and_then(|mut f| f.weapon.take())).ok().flatten();
+        drop(dropped);
+        None
+    } else {
+        FRAME_WEAPON
+            .try_with(|c| {
+                c.try_borrow().ok().and_then(|f| {
+                    let frame = f.frame;
+                    f.weapon.as_ref().filter(|(at, p, _)| f.open && *at == frame && *p == who).map(|(_, _, w)| w.clone())
+                })
+            })
+            .ok()
+            .flatten()
+    };
+    if let Some(w) = kept {
+        return Ok(w);
+    }
+    // asked with nothing borrowed: the scripted body runs the game's hooks (left_handed's GetSlotActiveWeapon)
+    let values = [Value::Handle(pl)];
+    let f = crate::script_call::static_function_for("ScriptedPuppet", "GetActiveWeapon", &values).ok_or("no ScriptedPuppet.GetActiveWeapon")?;
+    // SAFETY: a static function (no context), the player held by the caller.
+    let w = unsafe { crate::script_call::invoke_handle(core::ptr::null_mut(), f, &values) }.ok_or("GetActiveWeapon failed")?;
+    if !pl.is_null() {
+        let replaced = FRAME_WEAPON
+            .try_with(|c| {
+                c.try_borrow_mut().ok().and_then(|mut f| {
+                    if !f.open {
+                        return None;
+                    }
+                    let frame = f.frame;
+                    f.weapon.replace((frame, who, w.clone()))
+                })
+            })
+            .ok()
+            .flatten();
+        drop(replaced);
+    }
+    Ok(w)
+}
+/// `e`'s GetEntityID, read once a frame per handle inside update_frame (see [`WeaponFrame`]); None for a null handle or
+/// a call that did not run (not kept: asked again).
+pub(crate) fn frame_entity_id(e: &red4ext_abi::handle::Handle) -> Option<u64> {
+    if e.is_null() {
+        return None;
+    }
+    let at = e.instance as usize;
+    let kept = FRAME_WEAPON
+        .try_with(|c| {
+            c.try_borrow().ok().and_then(|f| {
+                let frame = f.frame;
+                f.ids.iter().find(|(seen, h, _)| f.open && *seen == frame && h.instance as usize == at).map(|k| k.2)
+            })
+        })
+        .ok()
+        .flatten();
+    if kept.is_some() {
+        return kept;
+    }
+    // SAFETY: the caller's live object, held.
+    let id = unsafe { crate::script_call::method::<u64>(e.instance, "GetEntityID", &[]) }?;
+    let _ = FRAME_WEAPON.try_with(|c| {
+        if let Ok(mut f) = c.try_borrow_mut() {
+            if f.open && f.ids.len() < WEAPON_FRAME_IDS {
+                let frame = f.frame;
+                f.ids.push((frame, e.clone(), id));
+            }
+        }
+    });
+    Some(id)
 }
 /// Game.FindEntityByID(id): the entity, null when it is not there.
 pub(crate) fn find_entity(id: u64) -> Result<red4ext_abi::handle::Handle, String> {
