@@ -224,6 +224,8 @@ pub extern "C" fn cvr_ensure_live_control_file_exists() {
     w(c"xr_threaded_submit=-1\n");
     w(c"xr_stage_replay=0\nxr_submit_chain=1\nxr_defer_present=1\nxr_gt_skip_render_queue=0\nxr_submit_chain_rev=1\n");
     w(c"xr_force_fov=0\n");
+    // The game pinned to the 3D V-Cache die at Load (cvr-ffi vcache_affinity.rs); 0 leaves the affinity alone.
+    w(c"xr_vcache_affinity=1\n");
     w(c"xr_menu_rect=0\n");
     w(c"xr_menu_fov=65.0\n");
     w(c"xr_menu_follow_deg=60.0\n");

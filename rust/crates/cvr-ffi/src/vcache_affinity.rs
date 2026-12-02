@@ -1,8 +1,8 @@
 //! THE GAME ON THE 3D V-CACHE DIE (2026-12-02): on a Ryzen whose core complexes carry L3 caches of different sizes
 //! (7900X3D, 7950X3D, 9900X3D, 9950X3D: one die with the stacked 64 MB, one without), the whole game process is pinned
-//! to the logical processors that share the largest L3, once, at the loader's attach -- inside WinMain, before the
-//! engine makes its job threads, so its worker pool is created on those cores (SetProcessAffinityMask also moves the
-//! threads that already exist).
+//! to the logical processors that share the largest L3, once, at the plugin's Main(Load) (plugin.rs, past the returns
+//! where the port steps aside) -- still inside WinMain, before the engine makes its job threads, so its worker pool is
+//! created on those cores (SetProcessAffinityMask also moves the threads that already exist).
 //!
 //! WHY THE PORT DOES IT: AMD's V-Cache driver (amd3dvcache) parks the frequency die only while Windows Game Mode sees
 //! the game as the foreground app. A VR session does not give it that -- Virtual Desktop's or SteamVR's streamer owns
@@ -13,13 +13,18 @@
 //! running game from outside (tools/vr_bench/live_monitor.py's pin); here the pin comes before the engine sizes its
 //! worker pool, which then sees the narrowed affinity -- not yet measured live.
 //!
-//! WHEN IT DOES NOTHING (the log says which):
+//! WHEN IT DOES NOTHING (the log says which, except for the first case, where it is never called):
+//!   - the port steps aside at Load: another copy installed, Desktop chosen in the launcher, a game build the port
+//!     does not know. The game then runs as it is, affinity included (a flat session has Game Mode's foreground);
 //!   - more than one processor group (only group 0's caches are read; a process spanning groups has no single mask);
 //!   - the process affinity already differs from the system's (the player, a launcher or Process Lasso narrowed it:
 //!     their choice stands);
 //!   - fewer than two L3 caches, or all of the same size (a single-die CPU, a 7950X, any Intel);
-//!   - `xr_vcache_affinity=0` in <port>\config\vrport.ini (read straight from the file here: the settings are not
-//!     loaded yet at WinMain). A missing key or file means 1, on.
+//!   - `xr_vcache_affinity=0` in <port>\config\vrport.ini (read straight from the file here: the live controls
+//!     are not polled yet at Load; by then migrate_legacy_layout has moved an earlier release's ini into config). A
+//!     missing key or file means 1, on. The value read is kept in cvr_settings::VCACHE_AFFINITY, which the overlay's
+//!     whole-file save writes back (cvr-render live_controls_ui.rs) and the first launch's defaults name
+//!     (runtime_paths.rs), so the off switch survives an overlay change.
 //!
 //! The detection is live_monitor.py's vcache_mask(), tested there on the 7950X3D: GetLogicalProcessorInformationEx
 //! (RelationCache), each record read by its byte offsets (CACHE_RELATIONSHIP: Level @8, CacheSize @12, GroupMask.Mask
@@ -29,7 +34,7 @@ use cvr_host::log;
 /// The ini key; 0 turns the pin off.
 const KEY: &str = "xr_vcache_affinity";
 
-/// What the attach found, for its one log line.
+/// What the detection found, for the one log line.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pick {
     /// The logical processors sharing the largest L3 (every such cache's, should there be more than one).
@@ -114,13 +119,16 @@ fn cache_records() -> Option<Vec<u8>> {
     Some(unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), len) }.to_vec())
 }
 
-/// At the loader's attach, on the game's main thread in WinMain: the pin, or the reason there is none, in one log line.
-/// Never fails the attach.
-pub fn apply_at_attach() {
+/// At the plugin's Main(Load), on the game's main thread in WinMain, once the port has decided to run: the pin, or the
+/// reason there is none, in one log line. Never fails the load.
+pub fn apply_at_load() {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::Threading::{GetActiveProcessorGroupCount, GetCurrentProcess, GetProcessAffinityMask, SetProcessAffinityMask};
     let ini = cvr_host::paths::file(cvr_host::paths::Folder::Config, "vrport.ini");
-    if std::fs::read(&ini).ok().and_then(|b| ini_value(&String::from_utf8_lossy(&b))) == Some(0) {
+    let value = std::fs::read(&ini).ok().and_then(|b| ini_value(&String::from_utf8_lossy(&b))).unwrap_or(1);
+    // Kept for the overlay's whole-file save, which writes the key back from here (VCACHE_AFFINITY's comment).
+    cvr_settings::VCACHE_AFFINITY.store(value, core::sync::atomic::Ordering::Relaxed);
+    if value == 0 {
         log!("[vcache] disabled by ini ({KEY}=0): affinity left alone\n");
         return;
     }

@@ -346,10 +346,6 @@ pub unsafe extern "C" fn CyberpunkVRPort_LoaderAttach(module: *mut c_void) -> bo
         return false;
     }
     log!("[loader] WinMain: the port starts (its own loader{})\n", if red4ext_present() { ", RED4ext runs beside it" } else { ", no RED4ext" });
-    // The game's process on the 3D V-Cache die (a 7950X3D-type CPU in a VR session, where Game Mode does not park the
-    // other die): here, before the engine makes its job threads, so its worker pool starts on those cores. One log
-    // line; never stops the load (vcache_affinity.rs).
-    crate::vcache_affinity::apply_at_attach();
     // SAFETY: the plugin's entry, as RED4ext calls it: our module, Load, the SDK above.
     let loaded = unsafe { crate::plugin::Main(module, MainReason::Load as u8, &SDK.0) };
     if !loaded {

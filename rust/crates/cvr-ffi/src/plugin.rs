@@ -232,6 +232,13 @@ unsafe fn load(handle: PluginHandle, sdk_ptr: *const Sdk) -> bool {
     } else {
         log!("[build] game {} matches the port's build.\n", id.running);
     }
+    // The game's process on the 3D V-Cache die (a 7950X3D-type CPU in a VR session, where Game Mode does not park the
+    // other die). Here and not at the loader's attach: past every return above where the port steps aside (another
+    // copy installed, Desktop chosen in the launcher, a game build it does not know -- the game then runs as it is,
+    // unpinned) and past migrate_legacy_layout/init_runtime_paths, so the ini it reads is the one this launch uses.
+    // Still synchronous inside WinMain, before the engine makes its job threads. One log line; never stops the load
+    // (vcache_affinity.rs).
+    crate::vcache_affinity::apply_at_load();
     unsafe {
         cvr_cpp_input_config_apply();
         cvr_cpp_tweak_records_install(handle, sdk_ptr);
