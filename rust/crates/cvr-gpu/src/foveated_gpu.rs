@@ -39,7 +39,24 @@ cbuffer Constants : register(b0) {
     const float2 uv = (id.xy + 0.5) / dimensions.xy;
     const float2 pixel = sourceRect.xy + uv * sourceRect.zw;
     uint cw,ch; Color.GetDimensions(cw,ch);
-    ColorOut[id.xy] = Color.SampleLevel(LinearClamp,(bases.xy+pixel)/float2(cw,ch),0);
+    const float2 scale = sourceRect.zw / dimensions.xy;
+    float4 color;
+    if (any(scale > 1.5)) {
+        // 4-tap box filter clamped to this eye's sub-rect for 2x-3x periphery downscales.
+        const float2 delta = 0.25 * scale;
+        const float2 inv = 1.0 / float2(cw, ch);
+        const float2 lo = float2(bases.xy) + 0.5;
+        const float2 hi = float2(bases.xy + dimensions.zw) - 0.5;
+        const float2 center = float2(bases.xy) + pixel;
+        color = 0.25 * (
+            Color.SampleLevel(LinearClamp, clamp(center + float2(-delta.x, -delta.y), lo, hi) * inv, 0) +
+            Color.SampleLevel(LinearClamp, clamp(center + float2( delta.x, -delta.y), lo, hi) * inv, 0) +
+            Color.SampleLevel(LinearClamp, clamp(center + float2(-delta.x,  delta.y), lo, hi) * inv, 0) +
+            Color.SampleLevel(LinearClamp, clamp(center + float2( delta.x,  delta.y), lo, hi) * inv, 0));
+    } else {
+        color = Color.SampleLevel(LinearClamp,(bases.xy+pixel)/float2(cw,ch),0);
+    }
+    ColorOut[id.xy] = color;
     int2 p = clamp(int2(floor(pixel)),int2(0,0),int2(dimensions.zw)-1);
     float depth = Depth.Load(int3(int2(bases.zw)+p,0));
     // Downsampling selects a surface and its motion together at discontinuities.
@@ -101,7 +118,12 @@ float4 Upscaled(float2 uv) {
     if (blend >= 1.0) {
         value = Center.Load(int3(texel, 0));
     } else {
-        value = Upscaled((float2(id.xy) + 0.5) / float2(dimensions.zw));
+        const float2 uv = (float2(id.xy) + 0.5) / float2(dimensions.zw);
+        uint pw, ph; Peripheral.GetDimensions(pw, ph);
+        // Use bilinear above 2.25x upscale (mode 3) to avoid Catmull-Rom stair-stepping.
+        value = any(float2(dimensions.zw) > 2.25 * float2(pw, ph))
+            ? Peripheral.SampleLevel(LinearClamp, uv, 0)
+            : Upscaled(uv);
         if (blend > 0.0) value = lerp(value, Center.Load(int3(texel, 0)), blend);
     }
     if(flags.x && all(edge>=0) && min(edge.x,edge.y)<3) value=float4(1,0,0,1);
@@ -163,10 +185,13 @@ const _: () = assert!(core::mem::size_of::<Constants>() == 104);
 fn view_format(f: DXGI_FORMAT) -> DXGI_FORMAT {
     match f {
         DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
         DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM => DXGI_FORMAT_R16_UNORM,
         DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
         DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
         DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
         other => other,
     }
 }
@@ -321,7 +346,13 @@ impl State {
         };
         // SAFETY (whole block): the live device; the sources are the caller's live resources.
         unsafe {
-            let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).ok()?;
+            let heap: ID3D12DescriptorHeap = match device.CreateDescriptorHeap(&desc) {
+                Ok(h) => h,
+                Err(e) => {
+                    log!("[foveated] bind: CreateDescriptorHeap failed hr=0x{:08X}\n", e.code().0 as u32);
+                    return None;
+                }
+            };
             let mut cpu = heap.GetCPUDescriptorHandleForHeapStart();
             let srvs = [s.color, s.depth, s.motion, raw(&self.center.output), raw(&self.periphery.output)];
             for t in srvs {
@@ -473,8 +504,12 @@ impl Gpu {
     /// Prepare: the centre's (or periphery's) private colour, depth and motion from the engine's, left readable.
     pub fn prepare(&self, list: &ID3D12GraphicsCommandList, src: &Source, central: bool) -> bool {
         let mut s = self.lock();
-        let Some(index) = s.bind(src) else { return false };
+        let Some(index) = s.bind(src) else {
+            log!("[foveated] prepare(central={central}): bind failed\n");
+            return false;
+        };
         let (Some(root), Some(prepare)) = (s.root.clone(), s.prepare.clone()) else {
+            log!("[foveated] prepare(central={central}): missing root or pipeline\n");
             return false;
         };
         let heap = s.bindings[index].heap.clone();
@@ -494,6 +529,7 @@ impl Gpu {
             raw(&pass.output),
         ];
         if !crate::command_resources::keep(list, &keep) {
+            log!("[foveated] prepare(central={central}): command_resources::keep failed\n");
             return false;
         }
         // Periphery's source is the whole frame even when its private output is smaller.
