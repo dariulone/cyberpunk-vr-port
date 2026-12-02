@@ -128,21 +128,32 @@ static BOARDS: Mutex<Option<Boards>> = Mutex::new(None);
 
 /// The cached boards when `player` is the one they were read for; else the cache emptied and keyed on `player` (or
 /// dropped, for a null one).
+///
+/// The replaced boards are dropped after the lock is released: their last release (and the old player's weak
+/// reference's) may run engine destructors, which must not run with the cache taken.
 fn boards_for<T>(player: &Handle, read: impl FnOnce(&mut Boards) -> T) -> Option<T> {
-    let mut g = BOARDS.lock().unwrap_or_else(|p| p.into_inner());
-    if player.is_null() {
-        *g = None;
-        return None;
-    }
-    let same = g.as_ref().is_some_and(|b| b.player.alive_instance() == player.instance);
-    if !same {
-        *g = Some(Boards {
-            player: WeakHandle::from_handle(player),
-            psm: Handle::null(),
-            com_device: Handle::null(),
-        });
-    }
-    g.as_mut().map(read)
+    let old;
+    let out = {
+        let mut g = BOARDS.lock().unwrap_or_else(|p| p.into_inner());
+        if player.is_null() {
+            old = g.take();
+            None
+        } else {
+            let same = g.as_ref().is_some_and(|b| b.player.alive_instance() == player.instance);
+            old = if same {
+                None
+            } else {
+                g.replace(Boards {
+                    player: WeakHandle::from_handle(player),
+                    psm: Handle::null(),
+                    com_device: Handle::null(),
+                })
+            };
+            g.as_mut().map(read)
+        }
+    };
+    drop(old);
+    out
 }
 
 /// player:GetPlayerStateMachineBlackboard(), read once per player instance; Err as the call's failure, null (not kept)
@@ -165,6 +176,13 @@ pub(super) fn psm_board(player: &Handle) -> Result<Handle, String> {
 /// Game.GetBlackboardSystem():Get(defs.UI_ComDevice), read once per player instance (the system's boards live as long
 /// as the session); null (not kept) without the system or the board. A null player empties the cache and reads it
 /// uncached, as before.
+///
+/// The miss path asks GetAllBlackboardDefs for the definition afresh rather than taking the process cache's: nothing
+/// shows that the definitions object is the same one after a load or a return to the main menu, and if Get keys on the
+/// definition instance, an old session's definition would fetch (or make) a board the game never writes, then kept for
+/// the whole player instance (ContactsActive false all session, the phone no longer a UI popup). Every other
+/// system_board caller passes a fresh definition too. The miss runs once per player instance, so the process cache
+/// saved nothing here; the ContactsActive field id stays cached, as no_anims keeps its PlayerStateMachine ids.
 pub(super) fn com_device_board(player: &Handle) -> Result<Handle, String> {
     if player.is_null() {
         boards_for(player, |_| ());
@@ -174,7 +192,8 @@ pub(super) fn com_device_board(player: &Handle) -> Result<Handle, String> {
     if let Some(board) = boards_for(player, |b| b.com_device.clone()).filter(|b| !b.is_null()) {
         return Ok(board);
     }
-    let board = system_board(&cached_definition("UI_ComDevice")?)?;
+    let defs = defs()?;
+    let board = system_board(definition(&defs, "UI_ComDevice")?)?;
     if !board.is_null() {
         boards_for(player, |b| b.com_device = board.clone());
     }
