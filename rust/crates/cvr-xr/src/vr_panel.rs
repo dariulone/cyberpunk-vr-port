@@ -511,7 +511,7 @@ impl Panel {
     }
 
     /// The latest canvas copied into the next swapchain image (when it changed, and the last copy completed), on the
-    /// producer's queue under the image submission mutex.
+    /// runtime's queue after the canvas's fence, under the image submission mutex.
     unsafe fn copy(
         &mut self,
         source: &Arc<Canvas>,
@@ -577,8 +577,15 @@ impl Panel {
             }
             && list.Close().is_ok();
         if recorded {
+            let producer = {
+                let s = source.sync();
+                s.fence.clone().map(|f| (f, s.value))
+            };
             let rt = &*RUNTIME.load(Acquire);
             (rt.submission_lock)();
+            if let Some((producer, value)) = producer {
+                let _ = queue.Wait(&producer, value);
+            }
             let lists = [Some(
                 list.cast::<ID3D12CommandList>().expect("a command list"),
             )];
@@ -625,7 +632,8 @@ impl Panel {
         let Some(source) = pool().latest.clone() else {
             return core::ptr::null();
         };
-        // Same queue as the producer. Hold its lease until this copy has completed.
+        // The copy GPU-waits for the canvas's draw (a runtime queue of its own runs beside the game's) and holds the
+        // canvas until it has completed.
         if self.swapchain == xr::Swapchain::NULL && !self.create(session, device) {
             return core::ptr::null();
         }
