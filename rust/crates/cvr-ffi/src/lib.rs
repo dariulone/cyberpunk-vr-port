@@ -89,6 +89,8 @@ pub use cvr_gpu as gpu;
 pub use cvr_render as render;
 #[cfg(all(feature = "plugin"))]
 pub mod plugin;
+// The game pinned to the 3D V-Cache die at the plugin's Load (vcache_affinity.rs's header: why, and when not).
+pub mod vcache_affinity;
 // The port's own loader: RED4ext's part built in (bin/x64/XINPUT9_1_0.dll calls it).
 #[cfg(all(feature = "plugin"))]
 pub mod loader;

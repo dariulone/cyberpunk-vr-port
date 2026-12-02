@@ -703,6 +703,9 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
         b(g!(CyberpunkVR_ScopeGraphDag) != 0),
     );
     o.i(c"xr_scope_rr_full_resolution=%d\n", b(crate::scope_resolution::FULL_RESOLUTION.load(Relaxed)));
+    // Read once at the plugin's Load (the 3D V-Cache pin, cvr-ffi vcache_affinity.rs): written back as Load found it,
+    // so an `xr_vcache_affinity=0` is not deleted by this rewrite.
+    o.i(c"xr_vcache_affinity=%d\n", cvr_settings::VCACHE_AFFINITY.load(Relaxed));
     o.i(c"xr_submit_chain=%d\n", g!(CyberpunkVR_SubmitChainSetting));
     o.i(
         c"xr_defer_present=%d\n",
