@@ -1607,11 +1607,12 @@ mod physical_crouch {
 /// pause and the fast-stroke state into the swim strokes (SetVRSwimmingState); a surface or idle state (0, 3) ends a
 /// fast stroke. A failing bridge is reported once until it works again; the Running state's exit publishes "no player".
 mod swimming {
-    use crate::script_call::{call_global_handle, call_handle, method, property_of_kind, Value};
+    use super::Held;
+    use crate::script_call::method;
     use cvr_host::log;
     use red4ext_abi::handle::Handle;
-    use red4ext_abi::rtti::RttiKind;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::Mutex;
 
     pub(super) static FAST: AtomicI32 = AtomicI32::new(-1);
     static REPORTED_ERROR: AtomicBool = AtomicBool::new(false);
@@ -1621,24 +1622,38 @@ mod swimming {
         fn cvr_swimming_publish_state(player: usize, state: i32, fast: i32, paused: bool, water_context: bool);
     }
 
-    /// (state, water context) from the player's state machine blackboard and its water tests.
+    /// What this bridge read this frame that the ladder's (the next tick in update_frame's list) reads too: the player
+    /// (GetPlayer) and the pause (GetSystemRequestsHandler and IsGamePaused) -- three script calls a frame the ladder
+    /// asked again. The pause is kept as its Result, so the ladder keeps its own early return on a failing read, at its
+    /// own point (after its clear); None where this bridge stopped before reading it, and the ladder reads it itself.
+    /// The slot is emptied at the start of every swimming tick and taken by the ladder's, so a frame never sees
+    /// another frame's values (a panicking swimming tick leaves it empty).
+    pub(super) struct Frame {
+        pub(super) player: Held,
+        pub(super) paused: Option<Result<bool, String>>,
+    }
+    static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
+    /// This frame's player and pause as the swimming bridge read them, once; None when it did not run this frame.
+    pub(super) fn take_frame() -> Option<Frame> {
+        FRAME.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    /// (state, water context) from the player's state machine blackboard and its water tests. The board is kept per
+    /// player instance and the definition's field ids for the process (boards' caches): every frame asked
+    /// GetPlayerStateMachineBlackboard and GetAllBlackboardDefs again and looked 3 names up. The steps fail as before,
+    /// in the same order (the logged words can differ: boards' "no PlayerStateMachine definition", "no Swimming field").
     fn player_state(player: &Handle) -> Result<(i32, bool), String> {
         let mut state = -1;
         let mut water = false;
-        // SAFETY: the player, held by the caller; each object held by its handle for the calls after it.
+        let board = super::boards::psm_board(player)?;
+        if !board.is_null() {
+            let swimming = super::boards::cached_field("PlayerStateMachine", "Swimming")?;
+            let high_level = super::boards::cached_field("PlayerStateMachine", "HighLevel")?;
+            state = super::boards::get::<i32>(&board, "GetInt", swimming)?;
+            water = super::boards::get::<i32>(&board, "GetInt", high_level)? == 6;
+        }
+        // SAFETY: the player, held by the caller.
         unsafe {
-            let board = call_handle(player.instance, "GetPlayerStateMachineBlackboard", &[]).ok_or("GetPlayerStateMachineBlackboard failed")?;
-            if !board.is_null() {
-                let defs = call_global_handle(core::ptr::null_mut(), "GetAllBlackboardDefs", &[]).filter(|h| !h.is_null()).ok_or("GetAllBlackboardDefs failed")?;
-                let psm = &*(property_of_kind(defs.instance, "PlayerStateMachine", RttiKind::Handle as u8).ok_or("no PlayerStateMachine")? as *const Handle);
-                if psm.is_null() {
-                    return Err("no PlayerStateMachine".into());
-                }
-                let swimming = property_of_kind(psm.instance, "Swimming", RttiKind::Class as u8).ok_or("no Swimming")?;
-                let high_level = property_of_kind(psm.instance, "HighLevel", RttiKind::Class as u8).ok_or("no HighLevel")?;
-                state = method::<i32>(board.instance, "GetInt", &[Value::Ptr(swimming)]).ok_or("GetInt failed")?;
-                water = method::<i32>(board.instance, "GetInt", &[Value::Ptr(high_level)]).ok_or("GetInt failed")? == 6;
-            }
             water = water
                 || method::<bool>(player.instance, "IsUnderwater", &[]).ok_or("IsUnderwater failed")?
                 || method::<bool>(player.instance, "HasHeadUnderwater", &[]).ok_or("HasHeadUnderwater failed")?;
@@ -1646,11 +1661,20 @@ mod swimming {
         Ok((state, water))
     }
 
-    fn bridge() -> Result<(), String> {
+    fn bridge(frame: &mut Option<Frame>) -> Result<(), String> {
         let mut player = Handle::null();
         // SAFETY: GetPlayer(GameInstance) into a handle of ours.
         unsafe { crate::anim_lookup::get_player(&mut player) };
-        let paused = super::game_paused()?;
+        if player.is_null() {
+            // no player: the boards kept for the last one go
+            let _ = super::boards::psm_board(&player);
+        }
+        let paused = super::game_paused();
+        *frame = Some(Frame {
+            player: Held(player.clone()),
+            paused: Some(paused.clone()),
+        });
+        let paused = paused?;
         let (state, water) = if player.is_null() { (-1, false) } else { player_state(&player)? };
         if state == 0 || state == 3 {
             FAST.store(-1, Ordering::Relaxed);
@@ -1665,7 +1689,11 @@ mod swimming {
     }
 
     pub(super) fn tick() {
-        match bridge() {
+        *FRAME.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let mut frame = None;
+        let result = bridge(&mut frame);
+        *FRAME.lock().unwrap_or_else(|p| p.into_inner()) = frame;
+        match result {
             Err(error) => {
                 if !REPORTED_ERROR.swap(true, Ordering::Relaxed) {
                     log!("[swimming] state bridge unavailable: {error}\n");
@@ -1688,7 +1716,7 @@ mod swimming {
 /// are reported once until they pass; the Running state's exit publishes "no ladder".
 mod ladder {
     use super::Held;
-    use crate::script_call::{call_global_handle, call_handle, method, property_of_kind, Value};
+    use crate::script_call::{call_handle, method, property_of_kind, Value};
     use cvr_host::log;
     use cvr_rig::ladder_climb::Vec as V3;
     use red4ext_abi::cname::CName;
@@ -1865,30 +1893,32 @@ mod ladder {
         Ok(())
     }
 
+    /// The player and the pause come from the swimming bridge's read this frame when it made one (the tick before this
+    /// one), else are read here as before; the board and the field id from boards' caches (per player instance, for
+    /// the process). Each step still fails at the same point as before: the board before the clear, the pause after it.
     fn bridge(s: &mut State, dt: f64) -> Result<(), String> {
-        let mut player = Handle::null();
-        // SAFETY: GetPlayer(GameInstance) into a handle of ours.
-        unsafe { crate::anim_lookup::get_player(&mut player) };
+        let frame = super::swimming::take_frame();
+        let (player, shared_paused) = match frame {
+            Some(f) => (f.player.0, f.paused),
+            None => {
+                let mut player = Handle::null();
+                // SAFETY: GetPlayer(GameInstance) into a handle of ours.
+                unsafe { crate::anim_lookup::get_player(&mut player) };
+                (player, None)
+            }
+        };
         let mut state = -1;
         if !player.is_null() {
-            // SAFETY: the player; each object held by its handle for the calls after it.
-            unsafe {
-                let board = call_handle(player.instance, "GetPlayerStateMachineBlackboard", &[]).ok_or("GetPlayerStateMachineBlackboard failed")?;
-                if !board.is_null() {
-                    let defs = call_global_handle(core::ptr::null_mut(), "GetAllBlackboardDefs", &[]).filter(|h| !h.is_null()).ok_or("GetAllBlackboardDefs failed")?;
-                    let psm = &*(property_of_kind(defs.instance, "PlayerStateMachine", RttiKind::Handle as u8).ok_or("no PlayerStateMachine")? as *const Handle);
-                    if psm.is_null() {
-                        return Err("no PlayerStateMachine".into());
-                    }
-                    let detailed = property_of_kind(psm.instance, "LocomotionDetailed", RttiKind::Class as u8).ok_or("no LocomotionDetailed")?;
-                    state = method::<i32>(board.instance, "GetInt", &[Value::Ptr(detailed)]).ok_or("GetInt failed")?;
-                }
+            let board = super::boards::psm_board(&player)?;
+            if !board.is_null() {
+                let detailed = super::boards::cached_field("PlayerStateMachine", "LocomotionDetailed")?;
+                state = super::boards::get::<i32>(&board, "GetInt", detailed)?;
             }
         }
         if !(10..=12).contains(&state) {
             clear(s);
         }
-        let paused = super::game_paused()?;
+        let paused = shared_paused.unwrap_or_else(super::game_paused)?;
         let who = s.owner.as_ref().map_or(player.instance as usize, |o| o.0.instance as usize);
         let null = Handle::null();
         let description = s.description.as_ref().map_or(&null, |d| &d.0);
