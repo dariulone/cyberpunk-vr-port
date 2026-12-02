@@ -174,6 +174,16 @@ pub(super) fn player() -> Handle {
     unsafe { crate::anim_lookup::get_player(&mut p) };
     p
 }
+/// The player for code that runs inside the belt's frame: the handle frame() fetched at its start, the live
+/// GetPlayer outside it. GetPlayer is a script call (an RTTI function lookup, the cpPlayerSystem lookup and an invoke,
+/// anim_lookup::get_player) and the frame asked it again in hips_model_frame_now, grenade::tick and update_props every
+/// frame, and in update_highlight, mark_reach, mark_set, reach_radius and belt_components on their own beats: three to
+/// seven answers a frame that cannot differ from the first, since the player entity does not change within one tick
+/// (frame() returns before any of them when it is null). tick() drops the handle after the frame, so the belt keeps no
+/// reference to the player between frames that it did not keep before.
+pub(super) fn frame_player(s: &Belt) -> Handle {
+    s.frame_pl.clone().unwrap_or_else(player)
+}
 pub(super) fn entity_hash(o: &Handle) -> Option<u64> {
     m::<u64>(o, "GetEntityID", &[]).ok()
 }
@@ -526,8 +536,24 @@ pub(super) struct Belt {
     frame: u64,
     hips_frame: u64,
     hips: Option<(V3, Q)>,
+    /// The player's model basis (position, world -> model rotation) hips_model_frame_now read for `hips` in the same
+    /// frame: mark_reach used to ask GetWorldPosition/GetWorldOrientation again a few calls later, on a player that has
+    /// not moved in between (nothing in the belt's frame moves it). Only read while `hips_frame` is this frame.
+    hips_basis: Option<(V3, Q)>,
     palm_frame: [u64; 2],
     palm: [Option<V3>; 2],
+    /// The player frame() fetched, for the rest of that one frame (see frame_player); None outside frame().
+    frame_pl: Option<Handle>,
+    /// What IsEnabled answered for each ucbelt* element when apply_elements last read it (4 Hz), so update_highlight's
+    /// 20 Hz target scan does not ask every markable element again. apply_elements is the only code that toggles
+    /// ucbelt* elements (belt_grenade, reload, props, menus and hands_only switch other components; hands_only's nudge
+    /// puts back what it found); an element it toggles is dropped from the map, so the scan reads that one live until
+    /// the next apply_elements reads the result. Cleared wherever s.comps is replaced or emptied (belt_components,
+    /// clear_garment_cache, drop_if_player_changed) and a miss falls back to the live call, so a freshly worn belt is
+    /// lit before its first apply_elements. With the default config that is up to 12 IsEnabled script calls per highlight
+    /// tick (ucbeltammo_shell1-3 and the 9 ucbeltgrenade elements: the hosts with a centre that markable lets through),
+    /// about 6 a frame at 35-40 fps, gone.
+    comp_on: HashMap<String, bool>,
     errors: HashSet<String>,
     reported: bool,
     late_at: Option<f64>,
@@ -619,8 +645,11 @@ impl Belt {
             frame: 0,
             hips_frame: u64::MAX,
             hips: None,
+            hips_basis: None,
             palm_frame: [u64::MAX; 2],
             palm: [None, None],
+            frame_pl: None,
+            comp_on: HashMap::new(),
             errors: HashSet::new(),
             reported: false,
             late_at: None,
@@ -703,7 +732,7 @@ fn lists_slot(rec: &str, slot: &str) -> bool {
 
 // ---------------------------------------------------------------- the belt's components
 fn belt_components(s: &mut Belt) -> bool {
-    let pl = player();
+    let pl = frame_player(s);
     let (slot, _) = s.slot();
     let obj = h(&transactions(), "GetItemInSlot", &[Value::Handle(&pl), Value::U64(slot)]);
     if pl.is_null() {
@@ -711,6 +740,7 @@ fn belt_components(s: &mut Belt) -> bool {
     }
     if obj.is_null() {
         (s.belt_hash, s.comps) = (None, HashMap::new());
+        s.comp_on.clear();
         s.belt_mirrored = false;
         return false;
     }
@@ -745,6 +775,7 @@ fn belt_components(s: &mut Belt) -> bool {
     (s.belt_parts, s.belt_parts_for, s.belt_parts_scan) = (Some(parts), who, t);
     s.piece_map_gen += 1;
     s.comps = found;
+    s.comp_on.clear();
     s.to_dress = true;
     if !s.comps.is_empty() && !s.dumped {
         s.dumped = true;
@@ -962,7 +993,7 @@ fn ensure_equipped(s: &mut Belt, now_t: f64) {
         return;
     }
     s.last_equip_try = now_t;
-    let pl = player();
+    let pl = frame_player(s);
     if pl.is_null() {
         return;
     }
@@ -1109,7 +1140,7 @@ fn weapon_classes(id: &[u64; 2], mk: Option<&str>) -> HashSet<&'static str> {
 }
 fn read_state(s: &mut Belt) -> BeltState {
     let mut st_ = BeltState::default();
-    let pl = player();
+    let pl = frame_player(s);
     if pl.is_null() {
         return st_;
     }
@@ -1211,7 +1242,7 @@ pub(super) fn in_vehicle(s: &mut Belt) -> bool {
     if t - s.mounted_at >= 0.25 || t < s.mounted_at {
         s.mounted_at = t;
         static CACHE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let pl = player();
+        let pl = frame_player(s);
         s.mounted = !pl.is_null()
             && crate::script_call::global_by_short_name("GetMountedVehicle", &CACHE)
                 // SAFETY: a global script function (no context).
@@ -1258,8 +1289,19 @@ fn apply_elements(s: &mut Belt) {
             }
         }
         let is = enabled(&comp);
-        if (!twin || hide_all) && is.is_some_and(|v| v != want) {
-            toggle(&comp, want);
+        // What update_highlight reads until the next pass (comp_on): the answer just read, or none for an element
+        // toggled now or unreadable, which the highlight then asks live.
+        match is {
+            Some(v) if (!twin || hide_all) && v != want => {
+                toggle(&comp, want);
+                s.comp_on.remove(&name);
+            }
+            Some(v) => {
+                s.comp_on.insert(name.clone(), v);
+            }
+            None => {
+                s.comp_on.remove(&name);
+            }
         }
         if let Some(off) = s.offset_for(&name) {
             let sx = s.mirror_sign(&name);
@@ -1303,7 +1345,7 @@ fn slots_component(s: &mut Belt) -> Handle {
         return s.slots_comp.clone();
     }
     s.slots_at = Some(t);
-    s.slots_comp = h(&player(), "FindComponentByName", &[cn("slots")]);
+    s.slots_comp = h(&frame_player(s), "FindComponentByName", &[cn("slots")]);
     s.slots_comp.clone()
 }
 #[repr(C, align(16))]
@@ -1315,12 +1357,13 @@ pub(super) fn model_basis(pl: &Handle) -> Option<(V3, Q)> {
     Some((b, conj(q)))
 }
 fn hips_model_frame_now(s: &mut Belt) -> Option<(V3, Q)> {
-    let pl = player();
+    let pl = frame_player(s);
     let sc = slots_component(s);
     if pl.is_null() || sc.is_null() {
         return None;
     }
     let (b, c) = model_basis(&pl)?;
+    s.hips_basis = Some((b, c));
     let mut wt = WorldTransform([0; 8]);
     if m::<bool>(&sc, "GetSlotTransform", &[cn("hips"), Value::Out((&mut wt as *mut WorldTransform).cast())]) != Ok(true) {
         return None;
@@ -1333,6 +1376,7 @@ fn hips_model_frame_now(s: &mut Belt) -> Option<(V3, Q)> {
 fn hips_model_frame(s: &mut Belt) -> Option<(V3, Q)> {
     if s.hips_frame != s.frame {
         s.hips_frame = s.frame;
+        s.hips_basis = None;
         s.hips = hips_model_frame_now(s);
     }
     s.hips
@@ -1388,7 +1432,7 @@ fn markable(s: &Belt, host: &str) -> bool {
 }
 /// The element lit (its "_lit" appearance) or put back.
 fn mark_set(s: &mut Belt, host: &str, on: bool) -> bool {
-    let pl = player();
+    let pl = frame_player(s);
     if pl.is_null() {
         return false;
     }
@@ -1464,7 +1508,7 @@ fn reach_radius(s: &mut Belt) -> f64 {
     let t = now();
     if s.crouch_at.is_none_or(|a| t - a > 0.25) {
         s.crouch_at = Some(t);
-        s.crouched = m::<bool>(&h(&player(), "GetPuppetPS", &[]), "IsCrouch", &[]).unwrap_or(false);
+        s.crouched = m::<bool>(&h(&frame_player(s), "GetPuppetPS", &[]), "IsCrouch", &[]).unwrap_or(false);
     }
     if s.crouched {
         r *= s.cfg.f("crouch_reach_scale", 1.0);
@@ -1525,7 +1569,10 @@ fn mark_reach(s: &mut Belt) {
         return;
     }
     let Some((hp, hq)) = hips_model_frame(s) else { return };
-    let Some((b, c)) = model_basis(&player()) else { return };
+    // The basis hips_model_frame read for these hips this frame (it is Some whenever the hips are); the live read only
+    // if that ever is not so.
+    let basis = if s.hips_frame == s.frame { s.hips_basis } else { None };
+    let Some((b, c)) = basis.or_else(|| model_basis(&frame_player(s))) else { return };
     for side in 0..2usize {
         let (Some(a), true) = (s.ring_at[side], s.lit_hand[side].is_some()) else { continue };
         let mm = qrot(hq, a);
@@ -1562,7 +1609,7 @@ fn update_highlight(s: &mut Belt, dt: f64) {
     let enter = reach_radius(s);
     // A margin past the reach, not a factor (main's 58a9afab9: 1.35 times the crouched reach let go 34 cm away).
     let leave = enter + s.cfg.f("highlight_release_m", 0.03);
-    let pl = player();
+    let pl = frame_player(s);
     // A hand with a weapon still lights the garment; only a free hand can grab.
     let weapon_drawn = !pl.is_null() && player_plane(s, &pl, now()) == Some(2);
     let before = s.lit_hand.clone();
@@ -1580,7 +1627,10 @@ fn update_highlight(s: &mut Belt, dt: f64) {
             let mut t = Vec::new();
             for (host, comp) in hosts {
                 let Some(e) = element_centre(s, &host) else { continue };
-                if markable(s, &host) && enabled(&comp) == Some(true) {
+                // apply_elements' last reading (comp_on), the live IsEnabled when it has none for this element; asked
+                // only of a markable one, as before
+                let on = || s.comp_on.get(&host).map_or_else(|| enabled(&comp), |v| Some(*v));
+                if markable(s, &host) && on() == Some(true) {
                     let a = to_hips_frame(e);
                     let w = qrot(hq, a);
                     t.push((host, [hp[0] + w[0], hp[1] + w[1], hp[2] + w[2]], a));
@@ -1701,7 +1751,7 @@ fn active_gadget(pl: &Handle) -> Option<[u64; 2]> {
 }
 /// What the equipped grenade's prop is: its own record per type (data: Items.VRPortGrenade_<kind>).
 pub(super) fn prop_item_grenade(s: &mut Belt) -> Option<(String, String)> {
-    let pl = player();
+    let pl = frame_player(s);
     let id = active_gadget(&pl)?;
     let nm = record_name(id[0]).filter(|n| !n.is_empty())?;
     if !is_grenade(&id) {
@@ -1893,7 +1943,7 @@ fn prop_obj(s: &mut Belt, i: usize, p: &J, t: f64) -> Handle {
     if fresh && (!ps.obj.is_null() || (!on && ps.empty_slot.as_deref() == Some(slot.as_str()))) {
         return ps.obj.clone();
     }
-    let pl = player();
+    let pl = frame_player(s);
     if pl.is_null() {
         return Handle::null();
     }
@@ -1974,7 +2024,7 @@ pub(super) fn tdb_str(text: &str) -> ArgStr {
 }
 fn update_props(s: &mut Belt, t: f64) {
     let props = s.cfg.v("props").as_array().cloned().unwrap_or_default();
-    let pl = player();
+    let pl = frame_player(s);
     if pl.is_null() {
         return;
     }
@@ -2205,6 +2255,7 @@ fn startup_step(s: &mut Belt, t: f64, pl: &Handle) -> R<Option<bool>> {
 // ---------------------------------------------------------------- the frame
 fn clear_garment_cache(s: &mut Belt) {
     (s.belt_hash, s.comps, s.dumped) = (None, HashMap::new(), false);
+    s.comp_on.clear();
     (s.belt_parts, s.belt_parts_for) = (None, None);
     s.piece_map_gen += 1;
     s.dressed.clear();
@@ -2231,6 +2282,7 @@ fn drop_if_player_changed(s: &mut Belt, pl: &Handle, who: Option<u64>) {
     s.hold_off = Some(now() + 1.0);
     grenade::release(s, pl);
     s.comps.clear();
+    s.comp_on.clear();
     s.dressed.clear();
     (s.belt_parts, s.belt_parts_for) = (None, None);
     s.piece_map_gen += 1;
@@ -2277,6 +2329,7 @@ fn frame(s: &mut Belt, dt: f64) -> R<()> {
         memo_drop(s);
         return Ok(());
     }
+    s.frame_pl = Some(pl.clone());
     if handler.as_ref().is_some_and(|r| m::<bool>(r, "IsGamePaused", &[]).unwrap_or(false)) {
         return Ok(());
     }
@@ -2413,7 +2466,10 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     for a in actions {
         window_action(s, a);
     }
-    if let Err(e) = frame(s, f64::from(dt)) {
+    let res = frame(s, f64::from(dt));
+    // The frame's player handle is for that frame only (frame_player).
+    s.frame_pl = None;
+    if let Err(e) = res {
         if s.errors.insert(e.clone()) {
             log!("[belt] {e} (from Rust)\n");
         }
