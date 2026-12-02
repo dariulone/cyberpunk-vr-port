@@ -850,26 +850,57 @@ state_setter!(SetVRSprintActive, "SetVRSprintActive(active) -> Int32: the game's
     g_VRSprintActive = (active != 0) as i32;
 });
 state_setter!(SetVRLocomotionState, "SetVRLocomotionState(state) -> Int32 (gamePSMLocomotionStates; negative unknown).", state: i32 = -1, {
-    g_VRLocomotionState = state;
+    set_locomotion_state(state);
 });
 state_setter!(SetVRLocomotionDetailed, "SetVRLocomotionDetailed(state) -> Int32 (gamePSMDetailedLocomotionStates).", state: i32 = -1, {
-    g_VRLocomotionDetailed = state;
+    set_locomotion_detailed(state);
 });
 state_setter!(SetVRScannerState, "SetVRScannerState(state) -> Int32.", state: i32 = 0, {
-    cvr_input_publish_scanner_vision(state);
+    set_scanner_state(state);
 });
 state_setter!(SetVRWorldTimeScale, "SetVRWorldTimeScale(scale) -> Int32: the world's time dilation (main's 0.2.4).", scale: f32 = 1.0, {
-    cvr_input_world_time_scale(scale);
+    set_world_time_scale(scale);
 });
 /// SetVRPairedAnimationState(takedown, bodyCarrying, bodyDisposal) -> Int32 (negative unknown).
 #[no_mangle]
 pub unsafe extern "C" fn SetVRPairedAnimationState(_this: *mut c_void, frame: *mut Frame, out: *mut i32, _unused: i64) {
     let (mut takedown, mut carrying, mut disposal) = (-1i32, -1i32, -1i32);
     params!(frame, takedown, carrying, disposal);
-    g_VRTakedownState = takedown;
-    g_VRBodyCarryingState = carrying;
-    g_VRBodyDisposalState = disposal;
+    set_paired_animation_state(takedown, carrying, disposal);
     put(out, 1);
+}
+/// THE VRIK PUMP'S FIVE STATE SETTERS, FOR RUST (rust/crates/cvr-ffi/src/mechanics/vrik.rs push_locomotion): the
+/// natives above forward to these, and the pump calls them directly every frame instead of through the script VM --
+/// five VM round trips a frame (a function lookup, the argument marshalling with its heap allocations, a stack frame,
+/// the guarded execute and params! on this side) for what is a global store or one atomic publish each. The natives
+/// stay registered: the mechanics' startup check looks for them and the CET Lua path still calls them. Nothing is
+/// skipped when a value is unchanged -- the scanner publish stamps its tick for freshness. None of these reach C++ code
+/// (the globals are plain stores, the two publishes are cvr-rig's own atomics), so the call needs no SEH guard.
+pub fn set_locomotion_state(state: i32) {
+    // SAFETY: the export, written on the main thread as the native writes it.
+    unsafe { g_VRLocomotionState = state };
+}
+/// SetVRLocomotionDetailed's effect (see [`set_locomotion_state`]).
+pub fn set_locomotion_detailed(state: i32) {
+    // SAFETY: as in set_locomotion_state.
+    unsafe { g_VRLocomotionDetailed = state };
+}
+/// SetVRScannerState's effect (see [`set_locomotion_state`]).
+pub fn set_scanner_state(state: i32) {
+    cvr_input_publish_scanner_vision(state);
+}
+/// SetVRWorldTimeScale's effect (see [`set_locomotion_state`]).
+pub fn set_world_time_scale(scale: f32) {
+    cvr_input_world_time_scale(scale);
+}
+/// SetVRPairedAnimationState's effect (see [`set_locomotion_state`]).
+pub fn set_paired_animation_state(takedown: i32, carrying: i32, disposal: i32) {
+    // SAFETY: the three exports, written on the main thread as the native writes them.
+    unsafe {
+        g_VRTakedownState = takedown;
+        g_VRBodyCarryingState = carrying;
+        g_VRBodyDisposalState = disposal;
+    }
 }
 state_setter!(SetVRBodyCarryBothHands, "SetVRBodyCarryBothHands(bothHands) -> Int32 (AnimFeature_Carry.useBothHands).", both: bool = false, {
     g_VRBodyCarryBothHands = both as i32;
