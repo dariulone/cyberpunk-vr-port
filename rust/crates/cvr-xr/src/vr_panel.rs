@@ -461,7 +461,7 @@ impl Panel {
             < 0
             || count == 0
         {
-            self.shutdown();
+            self.shutdown(false);
             return false;
         }
         let mut images: Vec<xr::SwapchainImageD3D12KHR> = (0..count)
@@ -503,7 +503,7 @@ impl Panel {
             };
         self.images = images.iter().map(|i| i.texture).collect();
         if !ok {
-            self.shutdown();
+            self.shutdown(false);
             return false;
         }
         let _ = self.list.as_ref().expect("made above").Close();
@@ -611,7 +611,7 @@ impl Panel {
     ) -> *const xr::CompositionLayerBaseHeader {
         self.ray_visible = false;
         if !vrui::cvr_vrui_visible() {
-            self.shutdown();
+            self.shutdown(false);
             return core::ptr::null();
         }
         let mut view: vrui::View = core::mem::zeroed();
@@ -744,8 +744,17 @@ impl Panel {
     }
 
     /// Panel::Shutdown: the swapchain and the copy's objects let go once the last copy completed (an acquired image
-    /// released first); the canvases cleared.
-    pub unsafe fn shutdown(&mut self) {
+    /// released first); the canvases cleared. `unload`: the last copy waited for (up to 500 ms), the objects let go even
+    /// when the image cannot be released, and the blitter too.
+    pub unsafe fn shutdown(&mut self, unload: bool) {
+        if unload {
+            for _ in 0..250 {
+                if self.fence.is_none() || self.completed() >= self.fence_value {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
         if self.fence.is_some() && self.completed() < self.fence_value {
             return;
         }
@@ -755,17 +764,19 @@ impl Panel {
                 next: core::ptr::null(),
                 timeout: xr::Duration::from_nanos(0),
             };
-            if xrWaitSwapchainImage(self.swapchain, &wait) != xr::Result::SUCCESS {
-                return;
-            }
             let release = xr::SwapchainImageReleaseInfo {
                 ty: xr::StructureType::SWAPCHAIN_IMAGE_RELEASE_INFO,
                 next: core::ptr::null(),
             };
-            if xrReleaseSwapchainImage(self.swapchain, &release).into_raw() < 0 {
+            let released = xrWaitSwapchainImage(self.swapchain, &wait) == xr::Result::SUCCESS
+                && xrReleaseSwapchainImage(self.swapchain, &release).into_raw() >= 0;
+            if !released && !unload {
                 return;
             }
             self.acquired = false;
+        }
+        if unload {
+            self.blit.shutdown();
         }
         if self.swapchain != xr::Swapchain::NULL {
             xrDestroySwapchain(self.swapchain);
@@ -837,6 +848,6 @@ pub unsafe extern "C" fn cvr_vrui_panel_ray(
 pub unsafe extern "C" fn cvr_vrui_panel_shutdown(panel: *mut Panel) {
     // SAFETY: as the caller promises.
     if let Some(p) = unsafe { panel.as_mut() } {
-        unsafe { p.shutdown() }
+        unsafe { p.shutdown(true) }
     }
 }

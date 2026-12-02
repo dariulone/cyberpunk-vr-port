@@ -611,14 +611,13 @@ impl Overlay {
                     next: core::ptr::null(),
                     timeout: xr::Duration::from_nanos(0),
                 };
-                if xrWaitSwapchainImage(self.swapchain, &ready) != xr::Result::SUCCESS {
-                    return;
-                }
                 let release = xr::SwapchainImageReleaseInfo {
                     ty: xr::StructureType::SWAPCHAIN_IMAGE_RELEASE_INFO,
                     next: core::ptr::null(),
                 };
-                if xrReleaseSwapchainImage(self.swapchain, &release).into_raw() < 0 {
+                let released = xrWaitSwapchainImage(self.swapchain, &ready) == xr::Result::SUCCESS
+                    && xrReleaseSwapchainImage(self.swapchain, &release).into_raw() >= 0;
+                if !released && !wait {
                     return;
                 }
             }
