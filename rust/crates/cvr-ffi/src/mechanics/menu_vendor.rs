@@ -772,11 +772,17 @@ pub(in crate::mechanics) fn vendor_test(dt: f64) {
         static T: std::cell::Cell<(f64, u32, usize)> = const { std::cell::Cell::new((0.0, 0, 0)) };
     }
     trade_tick(dt);
-    if std::env::var_os("CVR_VENDOR_WALK").is_some() || WALK_ON.with(|c| c.get()) {
+    // CVR_VENDOR_WALK read once, at the first tick (inherited at launch, like CVR_VENDOR_TEST below: set it before the
+    // game starts); WALK_ON, the dev command's runtime switch, is still asked every frame
+    static WALK_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *WALK_ENV.get_or_init(|| std::env::var_os("CVR_VENDOR_WALK").is_some()) || WALK_ON.with(|c| c.get()) {
         vendor_walk(dt);
         return;
     }
-    if std::env::var_os("CVR_VENDOR_TEST").is_none() {
+    // the switch read once, at the first tick (it is inherited at launch: set it before the game starts); this runs
+    // every frame, and each read took the environment's lock and scanned its block for nothing
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_VENDOR_TEST").is_some()) {
         return;
     }
     let pl = player();

@@ -562,7 +562,10 @@ fn self_test(dt: f64) {
         static T: std::cell::Cell<(f64, u32)> = const { std::cell::Cell::new((0.0, 0)) };
         static FIRST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
-    if std::env::var_os("CVR_BALL_TEST").is_none() {
+    // the switch read once, at the first tick (it is inherited at launch: set it before the game starts); this runs
+    // every frame, and each read took the environment's lock and scanned its block for nothing
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_BALL_TEST").is_some()) {
         return;
     }
     let p = super::belt::player().instance as usize;
