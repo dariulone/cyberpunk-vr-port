@@ -239,7 +239,9 @@ pub unsafe extern "C" fn cvr_gpu_framegen_copy_input(
         bottom: tag.y + height,
         back: 1,
     };
-    list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&bounds));
+    // a depth copy of the whole subresource takes no box
+    let whole = tag.kind == 0 && tag.x == 0 && tag.y == 0 && width as u64 == desc.Width && height == desc.Height;
+    list.CopyTextureRegion(&dst, 0, 0, 0, &src, if whole { None } else { Some(&bounds) });
     barrier(list, source, D3D12_RESOURCE_STATE_COPY_SOURCE, state, 0);
     barrier(
         list,
