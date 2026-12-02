@@ -1,7 +1,7 @@
 The port's shaders in DXIL, made from rust/shaders/passes by `cargo xtask shaders` -- not edited by hand.
 rust-gpu 0.11.0 (spirv-builder), naga 30, dxcompiler.dll: 1.9(5184-21d28f72)(1.9.2602.17) - 1.9.2602.17 (21d28f727)
 
-space_quad_vs.dxil  vs_6_0  3904 bytes  space_quad::vs  {"cb0"}
+space_quad_vs.dxil  vs_6_0  4040 bytes  space_quad::vs  {"cb0"}
 space_quad_fill.dxil  ps_6_0  3248 bytes  space_quad::fill  {"cb0"}
 space_quad_over.dxil  ps_6_0  4204 bytes  space_quad::over  {"cb0", "s0", "t0"}
 space_quad_copy.dxil  ps_6_0  3708 bytes  space_quad::copy  {"s1", "t0"}

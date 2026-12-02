@@ -29,11 +29,11 @@ constexpr char kShader[] = R"(
 Texture2D<float4> g_picture : register(t0);
 SamplerState g_footprint : register(s0);
 SamplerState g_linear : register(s1);
-cbuffer Quad : register(b0) { float4 g_corner[4]; float4 g_uv; float4 g_params; float4 g_colour; };
+cbuffer Quad : register(b0) { float4 g_c0; float4 g_c1; float4 g_c2; float4 g_c3; float4 g_uv; float4 g_params; float4 g_colour; };
 struct VSOut { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint id : SV_VertexID) {
     VSOut o;
-    o.position = g_corner[id];
+    o.position = id == 0 ? g_c0 : (id == 1 ? g_c1 : (id == 2 ? g_c2 : g_c3));
     o.uv = lerp(g_uv.xy, g_uv.zw, float2(id & 1, id >> 1));
     return o;
 }
