@@ -63,9 +63,24 @@ pub fn status() -> Status {
     Status { engine_present, text }
 }
 pub fn shutdown() {
-    let mut s = state();
-    s.eyes = [None, None];
-    HAS_EYES.store(false, SeqCst);
+    let (eyes, contexts) = {
+        let mut s = state();
+        HAS_EYES.store(false, SeqCst);
+        (core::mem::take(&mut s.eyes), s.periphery_contexts.each_mut().map(Option::take))
+    };
+    // Command resources hold an eye until the GPU has run its lists; wait (bounded) for ours to be the last reference.
+    for _ in 0..250 {
+        cvr_gpu::command_resources::collect_all();
+        if eyes.iter().flatten().all(|r| unsafe { r.0.as_ref() }.refs.load(SeqCst) == 1) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    drop(eyes);
+    for c in contexts.into_iter().flatten() {
+        retire(c);
+    }
+    unsafe { flush_retired() };
 }
 pub fn seed_pending() {
     PENDING.store(0, SeqCst);
@@ -208,9 +223,14 @@ pub struct Api {
     pub configure: unsafe extern "C" fn(*mut *mut c_void, *const u64) -> u32,
 }
 
+// ffxAllocationCallbacks (user data, alloc, dealloc), copied so destroy never reads the engine's temporary.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Allocation([*const c_void; 3]);
 struct Context {
     handle: Box<*mut c_void>,
     primed: bool,
+    allocation: Option<Allocation>,
 }
 unsafe impl Send for Context {}
 impl Context {
@@ -222,7 +242,8 @@ impl Context {
         if result != 0 || handle.is_null() {
             return None;
         }
-        Some(Context { handle, primed: false })
+        let allocation = (!allocation.is_null()).then(|| *(allocation as *const Allocation));
+        Some(Context { handle, primed: false, allocation })
     }
 }
 
@@ -246,7 +267,8 @@ fn retire(c: Context) {
 unsafe fn flush_retired() {
     let all: Vec<Retired> = core::mem::take(&mut *RETIRED.lock().unwrap_or_else(|p| p.into_inner()));
     for mut r in all {
-        (r.destroy)(&mut *r.context.handle, core::ptr::null());
+        let allocation = r.context.allocation.as_ref().map_or(core::ptr::null(), |a| a as *const Allocation as *const c_void);
+        (r.destroy)(&mut *r.context.handle, allocation);
     }
 }
 
@@ -929,7 +951,7 @@ pub unsafe fn dispatch(api: &Api, description: *const u64, engine: *mut *mut c_v
     if !PROBED.swap(true, SeqCst) {
         probe(d, flags, side);
     }
-    if s.broken {
+    if s.broken || flags & FLAG_DISPLAY_RESOLUTION_MOTION != 0 {
         return false;
     }
     let Some(full) = source_of(d, flags) else {
