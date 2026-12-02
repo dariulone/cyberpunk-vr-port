@@ -683,7 +683,7 @@ fn record_type(record: &Handle) -> R<i64> {
     m::<i32>(record, "Type", &[]).map(|v| v as i64)
 }
 fn scan(s: &mut State, player: &Handle, weapon: &Handle) -> R<()> {
-    let id = if weapon.is_null() { None } else { m::<u64>(weapon, "GetEntityID", &[]).ok() };
+    let id = if weapon.is_null() { None } else { super::frame_entity_id(weapon) };
     if id != s.weapon_id {
         restore_weapon(s);
         s.weapon_id = id;
@@ -1187,12 +1187,11 @@ fn update(s: &mut State, delta: f64) -> R<()> {
         return Ok(());
     }
     // CET's player:GetActiveWeapon() is the static ScriptedPuppet.GetActiveWeapon(obj) (a static found on the class
-    // chain takes the object as its first argument); its wref result locked.
-    let f = crate::script_call::static_function("ScriptedPuppet", "GetActiveWeapon").ok_or("no ScriptedPuppet.GetActiveWeapon")?;
-    // SAFETY: the scripted static with the player held.
-    let weapon = unsafe { crate::script_call::invoke_handle(core::ptr::null_mut(), f, &[Value::Handle(&player)]) }.ok_or("GetActiveWeapon failed")?;
+    // chain takes the object as its first argument); its wref result locked. The frame's one answer (mechanics.rs
+    // frame_active_weapon: weapon::tick asked it already), its two failures the errors they were.
+    let weapon = super::frame_active_weapon(&player)?;
     s.elapsed += delta;
-    let id = if weapon.is_null() { None } else { m::<u64>(&weapon, "GetEntityID", &[]).ok() };
+    let id = if weapon.is_null() { None } else { super::frame_entity_id(&weapon) };
     if id != s.weapon_id || s.elapsed >= 0.2 {
         s.elapsed = 0.0;
         scan(s, &player, &weapon)?;

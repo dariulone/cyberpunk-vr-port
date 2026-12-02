@@ -476,19 +476,23 @@ impl State {
         if self.frame().is_none() {
             return 0;
         }
-        let key = entity_hash(&w);
+        let key = weapon_id(&w);
         if key != self.slot_ent {
             self.slot_comp = Handle::null();
             self.slot_ent = key;
         }
         if self.slot_comp.is_null() {
-            for c in crate::engine_objects::entity_components(&w) {
-                let class = m::<u64>(&c, "GetClassName", &[]).map(name_text).unwrap_or_default();
-                if class.contains("SlotComponent") && slot_transform(&c, d.silver[0].slot).is_some() {
-                    self.slot_comp = c;
-                    break;
-                }
-            }
+            // THE SLOT COMPONENTS PICKED OUT NATIVELY. vrp_barrel is on 13 weapons (12 handguns and the Overture); with
+            // any other gun or a blade drawn nothing answers, and every frame walked all of the weapon's components
+            // asking each its GetClassName (a script call and a String apiece). They are now picked out by the class
+            // on the object (entity_components_of: entSlotComponent or derived, the only class whose name holds
+            // "SlotComponent", in the entity's own order), a walk of pointers; only those few are asked for the slot.
+            // Still every frame until one answers, so a slot component that arrives after the draw (or with another
+            // appearance on the same entity) is found on the same frame as before.
+            self.slot_comp = crate::engine_objects::entity_components_of(&w, CName::hashed("entSlotComponent"))
+                .into_iter()
+                .find(|c| slot_transform(c, d.silver[0].slot).is_some())
+                .unwrap_or_else(Handle::null);
             if self.slot_comp.is_null() {
                 return 0;
             }
@@ -515,14 +519,14 @@ impl State {
             self.slot_holder_for = None;
             return None;
         }
-        let wid = entity_hash(&w)?;
+        let wid = weapon_id(&w)?;
         if self.slot_holder_for == Some(wid) {
             return self.slot_holder;
         }
         let mut found = None;
         for (side, slot) in [(1, "AttachmentSlots.WeaponRight"), (0, "AttachmentSlots.WeaponLeft")] {
             let item = super::belt::in_slot(&pl, slot);
-            if !item.is_null() && entity_hash(&item) == Some(wid) {
+            if !item.is_null() && weapon_id(&item) == Some(wid) {
                 found = Some(side);
                 break;
             }
@@ -568,7 +572,7 @@ impl State {
     }
     /// Whether the weapon in the hand is a gun. Asked again until it says yes: one just drawn answers no for a few frames.
     pub fn weapon_ranged(&mut self, w: &Handle) -> bool {
-        let key = entity_hash(w);
+        let key = weapon_id(w);
         if key != self.ranged_key {
             self.ranged_key = key;
             self.ranged_answer = false;
@@ -605,7 +609,7 @@ impl State {
             return;
         };
         let now = clock();
-        let key = entity_hash(&w);
+        let key = weapon_id(&w);
         if key != self.wb.key {
             self.wb = WeaponBody { key, parts_at: -10.0, frame_at: -10.0, side: self.wb.side, sent_at: self.wb.sent_at, said: self.wb.said.take(), last: self.wb.last, ..WeaponBody::default() };
         }
@@ -750,11 +754,17 @@ impl State {
         log!("[BodyCaps] OFF -- mounted ({} capsules)\n", self.vb_comps.len());
     }
 }
+/// The player's active weapon: the frame's one answer (mechanics.rs frame_active_weapon; held_weapon and
+/// holder_from_slot ask it up to three times a tick, after weapon::tick and reload::tick did), null when it failed.
+/// held_weapon's last weapon and its W_GIVE_UP count stay on top of it, per call, as before.
 fn active_weapon(pl: &Handle) -> Handle {
-    crate::script_call::static_function("ScriptedPuppet", "GetActiveWeapon")
-        // SAFETY: the scripted static with the player held.
-        .and_then(|f| unsafe { crate::script_call::invoke_handle(core::ptr::null_mut(), f, &[Value::Handle(pl)]) })
-        .unwrap_or_else(Handle::null)
+    super::frame_active_weapon(pl).unwrap_or_else(|_| Handle::null())
+}
+/// A weapon's entity id, read once a frame per handle (mechanics.rs frame_entity_id): the held weapon's in read_weapon,
+/// holder_from_slot, weapon_ranged and weapon_body. Only the weapons': the people's and the carried things' ids stay
+/// [`entity_hash`]'s.
+fn weapon_id(w: &Handle) -> Option<u64> {
+    super::frame_entity_id(w)
 }
 /// The gun's family as its mesh components name it: w_handgun__arasaka_kenshin__base1_01 -> w_handgun__arasaka_kenshin
 /// (main's '^(w_[%w_]-__[%w_]-)__').

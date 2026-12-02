@@ -1262,7 +1262,7 @@ fn update_prop_plane(s: &mut Belt, pl: &Handle, t: f64) {
 /// updateGrenadeGrab: every frame.
 pub(super) fn tick(s: &mut Belt, t: f64, dt: f64) {
     TRACE.store(s.cfg.b("grab_trace"), std::sync::atomic::Ordering::Relaxed);
-    let pl = player();
+    let pl = super::belt::frame_player(s);
     if pl.is_null() {
         return;
     }

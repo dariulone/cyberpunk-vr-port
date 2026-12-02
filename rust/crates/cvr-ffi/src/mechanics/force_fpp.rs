@@ -196,25 +196,27 @@ fn popup_widget_open(s: &mut State) -> (bool, &'static str) {
     }
     (false, "-")
 }
-fn phone_open() -> bool {
+/// UI_ComDevice.ContactsActive. The board (Game.GetBlackboardSystem():Get(UI_ComDevice)) and the field id come from
+/// boards' caches, kept per player instance and for the process: this runs every frame on foot, and each frame it did
+/// GetAllBlackboardDefs, GetBlackboardSystem and Get plus two RTTI lookups for the same board and id. Without a player
+/// the board is read uncached, as before; false on any failure, as before.
+fn phone_open(p: &Handle) -> bool {
     (|| -> R<bool> {
-        let defs = super::boards::defs()?;
-        let d = super::boards::definition(&defs, "UI_ComDevice")?;
-        let board = super::boards::system_board(d)?;
+        let board = super::boards::com_device_board(p)?;
         if board.is_null() {
             return Ok(false);
         }
-        super::boards::get::<bool>(&board, "GetBool", super::boards::field(d, "ContactsActive")?)
+        super::boards::get::<bool>(&board, "GetBool", super::boards::cached_field("UI_ComDevice", "ContactsActive")?)
     })()
     .unwrap_or(false)
 }
-fn publish_ui_popup(s: &mut State, dt: f64) {
+fn publish_ui_popup(s: &mut State, p: &Handle, dt: f64) {
     s.ui_acc += dt;
     if s.ui_acc >= 0.1 {
         s.ui_acc = 0.0;
         (s.ui_widget, s.ui_what) = popup_widget_open(s);
     }
-    let open = s.ui_widget || phone_open();
+    let open = s.ui_widget || phone_open(p);
     let want = i32::from(open);
     if s.ui_sent != Some(want) {
         native("VRUiPopup", &[Value::Int32(want)]);
@@ -225,15 +227,18 @@ fn publish_ui_popup(s: &mut State, dt: f64) {
 fn scene_interface() -> Handle {
     h(&super::game_system("GetSceneSystem"), "GetScriptInterface", &[])
 }
+/// PlayerStateMachine.SceneTier on the player's board: -1 without the board or on any failure. A single GetInt a
+/// frame: the board is kept per player instance and the field id for the process (boards' caches), where every frame
+/// asked GetPlayerStateMachineBlackboard and GetAllBlackboardDefs again and looked the definition and the field up by
+/// name.
 fn scene_tier(p: &Handle) -> i32 {
     (|| -> R<i32> {
-        let bb = h(p, "GetPlayerStateMachineBlackboard", &[]);
+        // a failing call was a null board here (h): -1 either way
+        let bb = super::boards::psm_board(p)?;
         if bb.is_null() {
             return Ok(-1);
         }
-        let defs = super::boards::defs()?;
-        let d = super::boards::definition(&defs, "PlayerStateMachine")?;
-        super::boards::get::<i32>(&bb, "GetInt", super::boards::field(d, "SceneTier")?)
+        super::boards::get::<i32>(&bb, "GetInt", super::boards::cached_field("PlayerStateMachine", "SceneTier")?)
     })()
     .unwrap_or(-1)
 }
@@ -560,7 +565,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         _ => {}
     }
     let p = player();
-    publish_ui_popup(s, dt);
+    publish_ui_popup(s, &p, dt);
     publish_braindance(s, &p, dt);
     publish_remote_camera(s, &p);
     s.cleanup_time += dt;

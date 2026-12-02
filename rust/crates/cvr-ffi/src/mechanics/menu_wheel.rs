@@ -1304,14 +1304,25 @@ fn tick(w: &mut Wheel, menu_open: bool) {
             w.smoke_at = None;
         }
     }
-    let Some(b) = body() else { return };
+    // The body's pose (the player's GetWorldPosition and GetWorldOrientation, two script calls) only on a frame that can
+    // read it: the wheel open (its frame), opening (hold 2) or not yet prepared. A closed, prepared wheel -- every frame
+    // of normal play -- never reads it. On such a frame a failed body read no longer ends the tick early; nothing below
+    // that runs then (the resolve, the prewarm, the hotkey scan) reads the body.
+    let b = if w.open || hold == 2 || w.screen.id.is_none() {
+        let Some(b) = body() else { return };
+        Some(b)
+    } else {
+        None
+    };
     if w.open {
         follow_head(w);
     }
     // made ahead (the entities below the body, the inventory manager): kept for the session like the game's radial
     // wheel's widgets, so no Y press spawns them; a press before that makes them then
     if w.screen.id.is_none() && ((w.present > WARM_AFTER && !menu_open) || (hold >= 1 && allowed)) {
-        prepare(w, &b);
+        if let Some(b) = &b {
+            prepare(w, b);
+        }
     }
     if resolve(&mut w.screen, UI) {
         if w.frame.is_none() {
@@ -1326,7 +1337,9 @@ fn tick(w: &mut Wheel, menu_open: bool) {
         }
     }
     if hold == 2 && !w.open && allowed {
-        open(w, &pl, &b);
+        if let Some(b) = &b {
+            open(w, &pl, b);
+        }
     }
     if w.open && (!allowed || hold == 0) {
         let applied = hold == 0 && allowed && {
@@ -1361,7 +1374,7 @@ fn tick(w: &mut Wheel, menu_open: bool) {
         w.arc_shown = None;
     }
     fit_pictures(w);
-    let Some((c, r, u)) = frame_of(w, &b) else { return };
+    let Some((c, r, u)) = b.as_ref().and_then(|b| frame_of(w, b)) else { return };
     place(&w.screen, c, r, u);
     if !w.screen.gpu {
         return;

@@ -114,26 +114,36 @@ fn is_game_instance(p: &red4ext_abi::function::Property) -> bool {
     // SAFETY: the property's own type.
     unsafe { p.ty.as_ref() }.is_some_and(|t| t.name() == CName::hashed("ScriptGameInstance"))
 }
-/// The parameters a CET call gives values to (neither out nor the game instance).
-fn given(params: &Params) -> Vec<&'static red4ext_abi::function::Property> {
-    params.iter().filter_map(|&p| param(p)).filter(|p| !is_out(p) && !is_game_instance(p)).collect()
+/// The parameters the values fill under `mapping`, in order: every one (null entries aside) for Explicit, those a CET
+/// call gives values to (neither out nor the game instance) for Cet. An iterator, not a list: every script call asked
+/// this two to four times (values_fit, mapping_of, execute_outs) and each time collected a Vec on the heap -- with
+/// the unread result's storage and the call's own buffers, 2-5 allocations a call over the few hundred calls the
+/// mechanics make a frame (20-80 us a frame by the review's reading of the code, not measured). Lazy, it also stops
+/// at the last value: the parameters past them are not asked their type's name (a virtual call each).
+fn filled_params(params: &Params, mapping: Mapping) -> impl Iterator<Item = &'static red4ext_abi::function::Property> + '_ {
+    params.iter().filter_map(|&p| param(p)).filter(move |p| mapping == Mapping::Explicit || (!is_out(p) && !is_game_instance(p)))
 }
 fn mapping_of(params: &Params, count: usize) -> Option<Mapping> {
     if params.len() >= count && params[count..].iter().all(|&p| param(p).is_some_and(is_optional)) {
         return Some(Mapping::Explicit);
     }
-    let given = given(params);
-    (given.len() < params.len() && given.len() >= count && given[count..].iter().all(|p| is_optional(p))).then_some(Mapping::Cet)
+    // CET's: fewer given parameters than parameters (an out or the game instance among them), at least `count` of
+    // them, and the given ones past the values all optional -- counted in one pass, without collecting them (a
+    // required one past the values is no CET mapping whatever follows, so the walk stops there)
+    let mut given = 0usize;
+    for p in filled_params(params, Mapping::Cet) {
+        if given >= count && !is_optional(p) {
+            return None;
+        }
+        given += 1;
+    }
+    (given < params.len() && given >= count).then_some(Mapping::Cet)
 }
 /// Whether the parameters the values fill under `mapping` lead with the named types.
 fn leading_types(params: &Params, mapping: Mapping, types: &[&str]) -> bool {
-    let filled: Vec<&red4ext_abi::function::Property> = match mapping {
-        Mapping::Explicit => params.iter().filter_map(|&p| param(p)).collect(),
-        Mapping::Cet => given(params),
-    };
-    types.len() <= filled.len()
-        // SAFETY: the parameters' own types.
-        && types.iter().zip(filled).all(|(t, p)| unsafe { p.ty.as_ref() }.is_some_and(|ty| type_named(ty.name(), t)))
+    let mut filled = filled_params(params, mapping);
+    // SAFETY: the parameters' own types.
+    types.iter().all(|t| filled.next().is_some_and(|p| unsafe { p.ty.as_ref() }.is_some_and(|ty| type_named(ty.name(), t))))
 }
 /// Whether the type named `actual` is the one written `wanted`: the same name, or a handle of the same class by its
 /// other name -- "whandle:GameObject" (the scripts' name) for the RTTI's "whandle:gameObject" (the native one): the
@@ -333,19 +343,7 @@ unsafe fn resolve_for(object: *mut c_void, name: &str, values: &[Value]) -> Opti
     static FITTED: std::sync::LazyLock<std::sync::Mutex<Fitted>> = std::sync::LazyLock::new(Default::default);
     // SAFETY: the caller's live object.
     let first = unsafe { object_class(object) }?;
-    let kinds = values.iter().fold(FNV_OFFSET, |h, v| {
-        let k = match v {
-            Value::Bool(_) => "b",
-            Value::Int32(_) => "i",
-            Value::Float(_) => "f",
-            Value::U64(_) => "u",
-            Value::Handle(_) => "h",
-            Value::Ptr(_) => "p",
-            Value::Ref(_) => "r",
-            Value::Out(_) => "o",
-        };
-        fnv_extend(h, k)
-    });
+    let kinds = kinds_of(values);
     let key = (first as *const red4ext_abi::rtti::Class as usize, CName::hashed(name).0, kinds);
     let known = FITTED.lock().unwrap_or_else(|p| p.into_inner()).get(&key).copied();
     let fitted = match known {
@@ -381,6 +379,23 @@ unsafe fn resolve_for(object: *mut c_void, name: &str, values: &[Value]) -> Opti
         }
     };
     Some(fitted.map_or(t, Target::Member))
+}
+/// The values' kinds as one hash (a letter each, folded by FNV-1a): all an overload's choice by kind reads of them, the
+/// count included (one letter a value).
+fn kinds_of(values: &[Value]) -> u64 {
+    values.iter().fold(FNV_OFFSET, |h, v| {
+        let k = match v {
+            Value::Bool(_) => "b",
+            Value::Int32(_) => "i",
+            Value::Float(_) => "f",
+            Value::U64(_) => "u",
+            Value::Handle(_) => "h",
+            Value::Ptr(_) => "p",
+            Value::Ref(_) => "r",
+            Value::Out(_) => "o",
+        };
+        fnv_extend(h, k)
+    })
 }
 /// A call that found no function to run, said once per class, name and count (CET says so in its log; the call did
 /// nothing either way).
@@ -470,9 +485,31 @@ unsafe fn execute_outs(context: *mut c_void, f: &BaseFunction, values: &[Value],
     };
     let game = game_instance();
     let mut filled: Vec<Owned> = Vec::new();
-    let mut slots: Vec<u64> = vec![0; values.len()];
+    // The scalars' slots and the call's arguments on the stack when they fit in INLINE (nearly every call), else on
+    // the heap as before: two allocations a call fewer. Both have their final length from the start and are never
+    // resized, so a slot's address `bind` hands out stays put until the call is over. Not a fixed array for every
+    // call: an optional parameter left out is a 1-byte Nop in execute_function's code, so a call can have ~23
+    // arguments, and a function any number of parameters.
+    const INLINE: usize = 8;
+    let mut slots_inline = [0u64; INLINE];
+    let mut slots_heap: Vec<u64>;
+    let slots: &mut [u64] = if values.len() <= INLINE {
+        &mut slots_inline[..values.len()]
+    } else {
+        slots_heap = vec![0; values.len()];
+        &mut slots_heap
+    };
+    // each entry boxed: `bind` hands out its address, which a growing list must not move
     let mut refs: Vec<Box<[usize; 5]>> = Vec::new();
-    let mut args: Vec<StackType> = Vec::with_capacity(params.len());
+    let none = StackType { ty: core::ptr::null(), value: core::ptr::null_mut() };
+    let mut args_inline = [none; INLINE];
+    let mut args_heap: Vec<StackType>;
+    let args: &mut [StackType] = if params.len() <= INLINE {
+        &mut args_inline[..params.len()]
+    } else {
+        args_heap = vec![none; params.len()];
+        &mut args_heap
+    };
     let mut next = 0usize;
     for (i, &p) in params.iter().enumerate() {
         let prop = param(p);
@@ -520,24 +557,40 @@ unsafe fn execute_outs(context: *mut c_void, f: &BaseFunction, values: &[Value],
                 v
             }
         };
-        args.push(StackType { ty, value });
+        args[i] = StackType { ty, value };
     }
     // A result nobody reads still has its storage, constructed by its type before the call and destroyed after it, as
-    // CET gives every call one (a function with a result was not called at all without it).
-    let mut unread = None;
+    // CET gives every call one (a function with a result was not called at all without it). One of up to 64 bytes
+    // (a Bool, a handle, a Vector4, a Matrix: nearly all) is constructed in place in a buffer on this stack, which is
+    // never moved while the value lives, and destroyed by its type when `_unread_stack` drops -- the heap's Owned
+    // for a larger one, as before: one allocation fewer for every call whose result is not read.
+    let mut unread_buf = [0u128; 4];
+    let mut _unread_stack: Option<InPlace> = None;
+    let mut unread_heap: Owned;
+    let mut out = result.unwrap_or(core::ptr::null_mut());
     if result.is_none() && !return_type.is_null() {
         // SAFETY: the function's own return type (types live as long as the game).
-        match Owned::of_type(unsafe { &*return_type }) {
-            Some(o) => unread = Some(o),
-            None => {
-                audit_failed(f, "no storage for its result");
-                return false;
+        let ty: &'static red4ext_abi::rtti::IType = unsafe { &*return_type };
+        if ty.alignment() <= 16 && ty.size() as usize <= core::mem::size_of_val(&unread_buf) {
+            let at = unread_buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: zeroed storage of at least the type's size and alignment, not moved until the guard destroys
+            // the value (it drops before the buffer, declared after it).
+            unsafe { ty.construct(at.cast()) };
+            _unread_stack = Some(InPlace { ty, at });
+            out = at.cast();
+        } else {
+            match Owned::of_type(ty) {
+                Some(o) => unread_heap = o,
+                None => {
+                    audit_failed(f, "no storage for its result");
+                    return false;
+                }
             }
+            out = unread_heap.as_mut_ptr().cast();
         }
     }
-    let out = result.or_else(|| unread.as_mut().map(|o| o.as_mut_ptr().cast())).unwrap_or(core::ptr::null_mut());
     // SAFETY: the caller's context and values; the result storage made above or the caller's.
-    let ran = unsafe { execute_function(f, object, &args, out, return_type) };
+    let ran = unsafe { execute_function(f, object, args, out, return_type) };
     if !ran {
         audit_failed(f, "did not run (InternalExecute false or a fault)");
     }
@@ -698,8 +751,39 @@ pub unsafe fn call_global_handle(context: *mut c_void, full_name: &str, values: 
     unsafe { execute_ref(context, f, values) }
 }
 
+/// The functions found by name for a class -- static_function's, static_function_for's, native_class_function's, each
+/// its own table, as each answers its own question -- kept once found: (the class name's hash, the function name's
+/// hash, the values' kinds or 0) -> the function. Nothing of these was kept: every ScriptedPuppet.GetActiveWeapon
+/// (weapon, weapon_combat, reload, optics, hand_collision: every frame on foot), AnimationControllerComponent's
+/// SetInputFloat (vrik, every frame) and every game_system(...) getter looked the class up in the RTTI twice, walked
+/// its whole parent chain comparing every function, then looked in the global functions' index -- 0.05-0.3 ms a frame
+/// by the review's reading of the code (not measured). Kept as find_overload's RESOLVED is: only once the registry is
+/// complete (rtti_complete, checked before the lookup: an answer from a registry still filling is not kept), the
+/// functions alive for the process (a script hook swaps a function's contents, not its address). Only a hit is kept:
+/// a miss looks again every call and is still said once, so a function another mod registers late is found when it
+/// comes. A hit's audit lines (an overload switched to, said once with the verbose diagnostics) are said by its first
+/// lookup only, which is when they were said before too.
+type Kept = std::collections::HashMap<(u64, u64, u64), usize>;
+fn kept(table: &std::sync::RwLock<Kept>, key: (u64, u64, u64), find: impl FnOnce() -> Option<&'static BaseFunction>) -> Option<&'static BaseFunction> {
+    if let Some(&f) = table.read().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        // SAFETY: a registered function, alive for the process (only hits are kept: never 0).
+        return unsafe { (f as *const BaseFunction).as_ref() };
+    }
+    let complete = rtti_complete();
+    let found = find();
+    if let Some(f) = found.filter(|_| complete) {
+        table.write().unwrap_or_else(|p| p.into_inner()).insert(key, f as *const BaseFunction as usize);
+    }
+    found
+}
+
 /// The static function `name` of the script class `class` (e.g. StatusEffectSystem.ObjectHasStatusEffectWithTag).
 pub fn static_function(class: &str, name: &str) -> Option<&'static BaseFunction> {
+    static KEPT: std::sync::LazyLock<std::sync::RwLock<Kept>> = std::sync::LazyLock::new(Default::default);
+    kept(&KEPT, (CName::hashed(class).0, CName::hashed(name).0, 0), || static_function_found(class, name))
+}
+/// static_function's lookup.
+fn static_function_found(class: &str, name: &str) -> Option<&'static BaseFunction> {
     let rtti = RttiSystem::get()?;
     // Only a static, as CET's `Class.name(...)` takes: a member of the same name comes first in the class's lookup
     // (AnimationControllerComponent's private native SetInputFloat(name, value) before its static
@@ -731,11 +815,7 @@ fn values_fit(f: &BaseFunction, values: &[Value]) -> bool {
     use red4ext_abi::rtti::RttiKind;
     let params = f.params.as_slice();
     let Some(mapping) = mapping_of(params, values.len()) else { return false };
-    let filled: Vec<&red4ext_abi::function::Property> = match mapping {
-        Mapping::Explicit => params.iter().filter_map(|&p| param(p)).collect(),
-        Mapping::Cet => given(params),
-    };
-    values.iter().zip(filled).all(|(v, p)| {
+    values.iter().zip(filled_params(params, mapping)).all(|(v, p)| {
         // SAFETY: the parameter's own type (types live as long as the game).
         let Some(ty) = (unsafe { p.ty.as_ref() }) else { return true };
         let kind = ty.kind();
@@ -762,11 +842,7 @@ fn ptr_to_handle(f: &BaseFunction, values: &[Value]) -> bool {
     use red4ext_abi::rtti::RttiKind;
     let params = f.params.as_slice();
     let Some(mapping) = mapping_of(params, values.len()) else { return false };
-    let filled: Vec<&red4ext_abi::function::Property> = match mapping {
-        Mapping::Explicit => params.iter().filter_map(|&p| param(p)).collect(),
-        Mapping::Cet => given(params),
-    };
-    values.iter().zip(filled).any(|(v, p)| {
+    values.iter().zip(filled_params(params, mapping)).any(|(v, p)| {
         // SAFETY: the parameter's own type (types live as long as the game).
         let kind = unsafe { p.ty.as_ref() }.map_or(0, |t| t.kind());
         matches!(v, Value::Ptr(_)) && (kind == RttiKind::Handle as u8 || kind == RttiKind::WeakHandle as u8)
@@ -804,6 +880,12 @@ fn static_overloads(class: &str, name: &str) -> Vec<&'static BaseFunction> {
 /// The static `class.name` for a call with `values`: the overload they fit (static_function's first otherwise, said
 /// once).
 pub fn static_function_for(class: &str, name: &str, values: &[Value]) -> Option<&'static BaseFunction> {
+    // kept by the values' kinds too (all the choice below reads of them, their count included): the same overload
+    static KEPT: std::sync::LazyLock<std::sync::RwLock<Kept>> = std::sync::LazyLock::new(Default::default);
+    kept(&KEPT, (CName::hashed(class).0, CName::hashed(name).0, kinds_of(values)), || static_function_for_found(class, name, values))
+}
+/// static_function_for's lookup.
+fn static_function_for_found(class: &str, name: &str, values: &[Value]) -> Option<&'static BaseFunction> {
     let first = static_function(class, name)?;
     // An overload that takes every value in place (Ptr) in place comes before one that would read a value's bytes as a
     // handle: WeaponObject.IsMelee(ItemID) before IsMelee(ref<WeaponItem_Record>), whichever the script bundle's order
@@ -989,7 +1071,9 @@ pub(crate) fn scripted_static(class: &str, name: &str) -> Option<&'static BaseFu
 /// `Game.X()` looks up the game instance's class this way when no global function has the short name); a name the
 /// scripts use for a native class (inkWidgetRef for inkWidgetReference, TS_TargetPartInfo ...) is looked up too.
 pub fn native_class_function(class: &str, name: &str) -> Option<&'static BaseFunction> {
-    class_any(class)?.function(CName::hashed(name))
+    // kept once found (see `kept`): every game_system(...) getter came here, a scan of ScriptGameInstance's functions
+    static KEPT: std::sync::LazyLock<std::sync::RwLock<Kept>> = std::sync::LazyLock::new(Default::default);
+    kept(&KEPT, (CName::hashed(class).0, CName::hashed(name).0, 0), || class_any(class)?.function(CName::hashed(name)))
 }
 /// A class by its native name, else by the name the scripts know it by (CET resolves both).
 pub fn class_any(name: &str) -> Option<&'static red4ext_abi::rtti::Class> {
@@ -1312,6 +1396,19 @@ impl Drop for Owned {
         unsafe { self.ty.destruct(self.storage.as_mut_ptr().cast()) }
     }
 }
+/// A value its type constructed in storage the caller keeps in place (execute_outs' unread result on its stack),
+/// destroyed by that type when this drops -- as Owned, without the heap. Only the address is held: the value itself is
+/// never moved (an engine value need not survive a byte copy).
+struct InPlace {
+    ty: &'static red4ext_abi::rtti::IType,
+    at: *mut u8,
+}
+impl Drop for InPlace {
+    fn drop(&mut self) {
+        // SAFETY: the value constructed at `at` by its own type, its storage still there (declared before this guard).
+        unsafe { self.ty.destruct(self.at.cast()) }
+    }
+}
 
 /// The function `name` of `object`'s class chain taking `count` values (its optional tail aside).
 ///
@@ -1509,4 +1606,64 @@ pub unsafe fn call_float(object: *mut c_void, name: &str) -> Option<f32> {
     unsafe { resolve(object, name, 0) }
         .is_some_and(|t| unsafe { run_target(object, t, &[], Some((&mut value as *mut u64).cast())) })
         .then_some(f32::from_bits(value as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use red4ext_abi::function::Property;
+
+    /// mapping_of as it was before it stopped collecting the given parameters: the oracle the one-pass count is held to.
+    fn mapping_of_collected(params: &Params, count: usize) -> Option<Mapping> {
+        if params.len() >= count && params[count..].iter().all(|&p| param(p).is_some_and(is_optional)) {
+            return Some(Mapping::Explicit);
+        }
+        let given: Vec<&Property> = params.iter().filter_map(|&p| param(p)).filter(|p| !is_out(p) && !is_game_instance(p)).collect();
+        (given.len() < params.len() && given.len() >= count && given[count..].iter().all(|p| is_optional(p))).then_some(Mapping::Cet)
+    }
+
+    /// A parameter of no type (is_game_instance reads none: no engine needed) with `flags`, kept for the test's life.
+    fn prop(flags: u64) -> *mut Property {
+        Box::leak(Box::new(Property {
+            ty: core::ptr::null_mut(),
+            name: CName(0),
+            group: CName(0),
+            parent: core::ptr::null_mut(),
+            value_offset: 0,
+            flags,
+        }))
+    }
+
+    #[test]
+    fn mapping_of_matches_the_collecting_one() {
+        use red4ext_abi::function::property_flags::{IS_OPTIONAL, IS_OUT};
+        // each parameter: a null entry, a plain one, optional, out, optional out
+        let kinds: [Option<u64>; 5] = [None, Some(0), Some(IS_OPTIONAL), Some(IS_OUT), Some(IS_OUT | IS_OPTIONAL)];
+        let mut checked = 0;
+        for len in 0..=5usize {
+            for mut code in 0..kinds.len().pow(len as u32) {
+                let params: Vec<*mut Property> = (0..len)
+                    .map(|_| {
+                        let k = kinds[code % kinds.len()];
+                        code /= kinds.len();
+                        k.map_or(core::ptr::null_mut(), prop)
+                    })
+                    .collect();
+                for count in 0..=len + 1 {
+                    assert!(mapping_of(&params, count) == mapping_of_collected(&params, count), "len {len} count {count}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 10_000);
+    }
+
+    #[test]
+    fn filled_params_are_the_given_ones_under_cet() {
+        use red4ext_abi::function::property_flags::{IS_OPTIONAL, IS_OUT};
+        let params = [prop(0), core::ptr::null_mut(), prop(IS_OUT), prop(IS_OPTIONAL)];
+        assert_eq!(filled_params(&params, Mapping::Explicit).count(), 3);
+        let cet: Vec<*const Property> = filled_params(&params, Mapping::Cet).map(|p| p as *const Property).collect();
+        assert_eq!(cet, vec![params[0] as *const Property, params[3] as *const Property]);
+    }
 }
