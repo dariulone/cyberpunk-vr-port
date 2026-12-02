@@ -469,10 +469,13 @@ fn heap(device: &ID3D12Device, kind: D3D12_DESCRIPTOR_HEAP_TYPE, count: u32, vis
 
 /// The view a HUD-family texture is sampled through: the engine's R8G8B8A8_TYPELESS surfaces as sRGB.
 fn hud_view(format: DXGI_FORMAT) -> DXGI_FORMAT {
-    if format == DXGI_FORMAT_R8G8B8A8_TYPELESS {
-        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-    } else {
-        format
+    match format {
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        other => other,
     }
 }
 fn texture_srv(format: DXGI_FORMAT, most_detailed: u32, levels: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1063,7 +1066,7 @@ impl Blit {
         let (srv_cpu, srv_gpu, rtv_cpu) = (st.srv_cpu(&st.srv_heap, slot), st.srv_gpu(&st.srv_heap, slot), st.rtv_cpu(slot));
         // SAFETY: the live objects and the recording list.
         unsafe {
-            st.device.CreateShaderResourceView(src, Some(&texture_srv(src.GetDesc().Format, 0, 1)), srv_cpu);
+            st.device.CreateShaderResourceView(src, Some(&texture_srv(hud_view(src.GetDesc().Format), 0, 1)), srv_cpu);
             st.device.CreateRenderTargetView(dst, Some(&rtv(st.color_format, 0)), rtv_cpu);
             st.target_full(list, rtv_cpu);
             list.SetGraphicsRootSignature(&st.root);
