@@ -249,9 +249,6 @@ struct State {
     w_miss: u32,
     slot_comp: Handle,
     slot_ent: Option<u64>,
-    /// The held weapon's slot components (entSlotComponent), listed once per weapon while none answers the first part's
-    /// slot; let go once one does.
-    slot_candidates: Vec<Handle>,
     wgn: usize,
     slot_holder: Option<i32>,
     slot_holder_for: Option<u64>,
@@ -308,7 +305,6 @@ impl State {
             w_miss: 0,
             slot_comp: Handle::null(),
             slot_ent: None,
-            slot_candidates: Vec::new(),
             wgn: 0,
             slot_holder: None,
             slot_holder_for: None,
@@ -475,7 +471,6 @@ impl State {
         if w.is_null() {
             self.slot_comp = Handle::null();
             self.slot_ent = None;
-            self.slot_candidates.clear();
             return 0;
         }
         if self.frame().is_none() {
@@ -485,24 +480,19 @@ impl State {
         if key != self.slot_ent {
             self.slot_comp = Handle::null();
             self.slot_ent = key;
-            self.slot_candidates.clear();
         }
         if self.slot_comp.is_null() {
-            // THE SLOT COMPONENTS LISTED ONCE PER WEAPON, NOT EVERY FRAME. vrp_barrel is on 13 weapons (12 handguns and
-            // the Overture); with any other gun or a blade drawn nothing answers, and every frame walked all of the
-            // weapon's components asking each its GetClassName (a script call and a String apiece). The list is now
-            // made natively (entity_components_of: the class checked on the object, entSlotComponent or derived, in
-            // the entity's own order) when the weapon changes, made again while it is empty (a weapon whose components
-            // are not there yet), and only its few slot components are asked for the slot every frame, as before:
-            // the same one found, on the same frame.
-            if self.slot_candidates.is_empty() {
-                self.slot_candidates = crate::engine_objects::entity_components_of(&w, CName::hashed("entSlotComponent"));
-            }
-            if let Some(i) = self.slot_candidates.iter().position(|c| slot_transform(c, d.silver[0].slot).is_some()) {
-                // found: the list let go (no component of the weapon held past what it was before)
-                self.slot_comp = self.slot_candidates.swap_remove(i);
-                self.slot_candidates.clear();
-            }
+            // THE SLOT COMPONENTS PICKED OUT NATIVELY. vrp_barrel is on 13 weapons (12 handguns and the Overture); with
+            // any other gun or a blade drawn nothing answers, and every frame walked all of the weapon's components
+            // asking each its GetClassName (a script call and a String apiece). They are now picked out by the class
+            // on the object (entity_components_of: entSlotComponent or derived, the only class whose name holds
+            // "SlotComponent", in the entity's own order), a walk of pointers; only those few are asked for the slot.
+            // Still every frame until one answers, so a slot component that arrives after the draw (or with another
+            // appearance on the same entity) is found on the same frame as before.
+            self.slot_comp = crate::engine_objects::entity_components_of(&w, CName::hashed("entSlotComponent"))
+                .into_iter()
+                .find(|c| slot_transform(c, d.silver[0].slot).is_some())
+                .unwrap_or_else(Handle::null);
             if self.slot_comp.is_null() {
                 return 0;
             }

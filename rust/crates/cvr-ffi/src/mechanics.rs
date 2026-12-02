@@ -2396,8 +2396,11 @@ pub(crate) fn game_system(getter: &str) -> red4ext_abi::handle::Handle {
 /// - only an answer is kept: a missing static or a call that did not run is asked again by the next caller, as before;
 /// - nothing is kept outside update_frame or on another thread: a hook, a dev command or a script's call asks the game
 ///   as before, and the guard update_frame holds lets go of the weapon when it returns (no handle of ours outlives the
-///   frame into a load). The weapon cannot change within the frame under the callers' feet: draws and holsters go
-///   through EquipmentSystem.QueueRequest, which the game runs between frames.
+///   frame into a load). Draws and holsters go through EquipmentSystem.QueueRequest, which the game runs between
+///   frames, so the weapon does not change within one. The exception is a synchronous slot write in the middle of
+///   the list (smoking::tick's AddItemToSlot into WeaponRight, between reload::tick and optics::tick; a handedness
+///   change's put-away in weapon::tick): the ticks after it see the frame's earlier answer for that one frame, and
+///   already live with a weapon that blinks between frames (hand_collision's last weapon, reload's held gun).
 /// The entity ids are kept by the handle they were read from (held, so its address is not reused within the frame):
 /// hand_collision and reload can be holding their last weapon while the active one is already null.
 #[derive(Default)]
