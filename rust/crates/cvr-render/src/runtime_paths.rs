@@ -252,8 +252,8 @@ pub extern "C" fn cvr_ensure_live_control_file_exists() {
     w(&format(c"xr_sharpmix=%.1f\n", &[Arg::F(0.0)])); // cvr::sharpen::DefaultAmount
     // 0 auto: DLSS preset K for Performance / Ultra Performance on GPUs without FP8 (dlss_presets.rs); 1 DLSS's own; 2 K
     w(c"xr_dlss_preset=0\n");
-    // the engine's adaptive VRS luminance cutoff (engine_vrs.rs); 0 the engine's own 0.025
-    w(c"xr_vrs_adaptive_cutoff=0.2\n");
+    // the engine's adaptive VRS luminance cutoff (engine_vrs.rs); 0 off (every tile 1x1)
+    w(c"xr_vrs_adaptive_cutoff=0\n");
     (r.write_default_subsystems)(file.as_ptr());
     let mut w = |text: &core::ffi::CStr| file.puts(text);
     w(c"xr_mono_cascades=1\n");
