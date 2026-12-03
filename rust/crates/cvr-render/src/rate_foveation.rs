@@ -125,6 +125,49 @@ pub fn combine(engine: u8, level: u32) -> u8 {
     ((x.max(level) << 2) | y.max(level)) as u8
 }
 
+/// The shader's level for tile (`tx`, `ty`) of the image (Foveate, line for line): None for a tile it leaves alone (off
+/// the grid, over the eyes' seam, or level 0), else the log2 rate both axes are raised to.
+pub fn tile_level(k: &Constants, tx: u32, ty: u32) -> Option<u32> {
+    if tx >= k.grid[0] || ty >= k.grid[1] {
+        return None;
+    }
+    let tile = k.grid[2] as f32;
+    let (mut a, mut b) = ([tx as f32 * tile, ty as f32 * tile], [(tx + 1) as f32 * tile, (ty + 1) as f32 * tile]);
+    let mut eye = 0;
+    if k.grid[3] > 0 {
+        let seam = k.grid[3] as f32;
+        if a[0] < seam && b[0] > seam {
+            return None;
+        }
+        if a[0] >= seam {
+            eye = 1;
+            a[0] -= seam;
+            b[0] -= seam;
+        }
+    }
+    let outside = |r: [f32; 4]| b[0] <= r[0] || a[0] >= r[2] || b[1] <= r[1] || a[1] >= r[3];
+    let mut level = 0;
+    if k.mode[0] > 0 && outside(k.centre[eye]) {
+        level = if k.mode[0] == 2 && outside(k.ring[eye]) { 2 } else { 1 };
+    }
+    if k.mode[2] != 0 {
+        let mut hidden = outside(k.fov[eye]);
+        if !hidden {
+            let (ax, ay) = (k.axis[eye][0], k.axis[eye][1]);
+            let q = [ax.max(a[0]).min(b[0]) - ax, ay.max(a[1]).min(b[1]) - ay];
+            let r = k.radii[eye];
+            let rr = [if q[0] < 0.0 { r[0] } else { r[1] }, if q[1] < 0.0 { r[2] } else { r[3] }];
+            let n = [q[0] / rr[0].max(1e-3), q[1] / rr[1].max(1e-3)];
+            hidden = n[0] * n[0] + n[1] * n[1] > 1.0;
+        }
+        if hidden {
+            level = 2;
+        }
+    }
+    let level = level.min(k.mode[1]);
+    (level > 0).then_some(level)
+}
+
 // ---- the frame (the plugin's hooks call these)
 
 #[cfg(feature = "rust-build")]
@@ -795,5 +838,58 @@ mod tests {
         assert!(constants((136, 74), 16, (1081, 1169), &off, true, [[0.5, 0.5]; 2], [None, None]).is_none());
         // an image too small for the eyes is left alone
         assert!(constants((60, 74), 16, (1081, 1169), &vrs, true, [[0.5, 0.5]; 2], [None, None]).is_none());
+    }
+
+    /// RDNA 3 under engine stereo (8-pixel tiles, no additional rates, xr_vrs=0, xr_hidden_area=1): the hidden area's
+    /// only effect is 2x2 on tiles wholly hidden in their own eye, mirrored between mirrored eyes, none over the seam.
+    fn rdna3_hidden_tiles(frusta: [(Fov, Fov); 2]) -> u32 {
+        let (ew, eh, tile) = (1080u32, 1168u32, 8u32);
+        let hidden = [0, 1].map(|e| eye_hidden(&frusta[e].0, &frusta[e].1, 100.0, ew as f32, eh as f32));
+        let axes = [0, 1].map(|e| hidden[e].map_or([0.5, 0.5], |h| [h.axis[0] / ew as f32, h.axis[1] / eh as f32]));
+        let vrs = crate::vrs::Settings { mode: 0, width: 75.0, height: 70.0, offset_x: 0.0, offset_y: 0.0 };
+        let tiles = ((2 * ew).div_ceil(tile), eh.div_ceil(tile));
+        let k = constants(tiles, tile, (ew, eh), &vrs, false, axes, hidden).unwrap();
+        assert_eq!(k.mode, [0, 1, 1, 0], "no foveation, 2x2 at most, the hidden test on");
+        let per_eye = ew / tile;
+        let mut coarse = 0;
+        for ty in 0..tiles.1 {
+            for tx in 0..tiles.0 {
+                let level = tile_level(&k, tx, ty);
+                assert!(level.is_none_or(|l| l == 1), "({tx}, {ty}): {level:?}");
+                let eye = (tx >= per_eye) as usize;
+                let lx = tx - eye as u32 * per_eye;
+                if eye == 0 {
+                    assert_eq!(level, tile_level(&k, 2 * per_eye - 1 - tx, ty), "mirrored eyes, mirrored tiles ({tx}, {ty})");
+                }
+                let Some(_) = level else { continue };
+                coarse += 1;
+                // every pixel centre of a coarse tile is hidden in its own eye's frustum
+                let (f, r) = &frusta[eye];
+                for py in ty * tile..(ty + 1) * tile {
+                    for px in lx * tile..(lx + 1) * tile {
+                        let x = r.left + (px as f32 + 0.5) / ew as f32 * (r.right - r.left);
+                        let y = r.up - (py as f32 + 0.5) / eh as f32 * (r.up - r.down);
+                        assert!(crate::hidden_area::hidden(f, 100.0, x, y), "eye {eye} pixel ({px}, {py}) coarse but visible");
+                    }
+                }
+            }
+        }
+        // the hidden area off and no VRS: no pass at all
+        assert!(constants(tiles, tile, (ew, eh), &vrs, false, axes, [None, None]).is_none());
+        coarse
+    }
+    fn mirrored(f: Fov) -> Fov {
+        Fov { left: -f.right, right: -f.left, ..f }
+    }
+
+    #[test]
+    fn rdna3_hidden_tiles_stay_hidden() {
+        let (left, _) = quest3_left();
+        // the projection's window: rendered = the runtime FOV
+        assert!(rdna3_hidden_tiles([(left, left), (mirrored(left), mirrored(left))]) > 0, "the corners are hidden at radius 100");
+        // the game's symmetric window, wider than the asymmetric runtime FOV: the FOV rectangle's test fires too
+        let window = Fov { left: -1.45, right: 1.45, up: 1.25, down: -1.25 };
+        let wide = rdna3_hidden_tiles([(left, window), (mirrored(left), window)]);
+        assert!(wide > rdna3_hidden_tiles([(left, left), (mirrored(left), mirrored(left))]), "{wide}");
     }
 }
