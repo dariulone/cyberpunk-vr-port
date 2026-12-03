@@ -639,7 +639,13 @@ impl Panel {
         }
         if self.completed() >= self.fence_value {
             self.flight = None;
-            if self.last_serial != source.sync().serial || self.acquired {
+            // Once a panel frame is already published, wait until the newer ImGui canvas has
+            // finished drawing on the game's queue before copying: issuing runtime_queue.Wait
+            // behind an in-flight game frame stalls the 90 Hz XR compositor queue whenever the
+            // VR menu is open.
+            if (self.last_serial != source.sync().serial || self.acquired)
+                && (!self.published || !source.busy())
+            {
                 self.copy(&source, device, queue);
             }
         }
