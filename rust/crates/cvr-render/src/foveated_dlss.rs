@@ -1045,7 +1045,7 @@ unsafe fn process(
     // One evaluate over both eyes side by side (per-eye DLSS off) has no single centre region to keep sharp.
     // SAFETY: the C++ half's function.
     if !foveated::enabled(settings)
-        || unsafe { GetMenuMode() } != 0
+        || (unsafe { GetMenuMode() } != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown())
         || (crate::engine_stereo::enabled() && stereo_eye < 0)
     {
         g.views[eye] = None;
