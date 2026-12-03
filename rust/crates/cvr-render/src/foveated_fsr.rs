@@ -932,7 +932,8 @@ fn half_source(full: &Source, eye: usize, low_motion: bool) -> Source {
 
 pub unsafe fn dispatch(api: &Api, description: *const u64, engine: *mut *mut c_void, second: *mut *mut c_void) -> bool {
     let m = mode();
-    if m == 0 || GetMenuMode() != 0 {
+    let flat_menu = GetMenuMode() != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown();
+    if m == 0 || flat_menu {
         return false;
     }
     let side = crate::render_tls::view_side();
