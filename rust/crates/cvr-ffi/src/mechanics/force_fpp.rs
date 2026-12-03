@@ -52,6 +52,8 @@ struct State {
     stand_on: bool,
     stand_tone: Option<u64>,
     stand_shown: bool,
+    /// Seconds since the player attached: the stand-in waits until the load has settled.
+    stand_settle: f64,
     dev_obj: usize,
     dev_cam: Handle,
     dev_fov0: Option<f32>,
@@ -543,6 +545,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         stand_on: false,
         stand_tone: None,
         stand_shown: false,
+        stand_settle: 0.0,
         dev_obj: 0,
         dev_cam: Handle::null(),
         dev_fov0: None,
@@ -554,7 +557,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     match ATTACHED.swap(-1, Ordering::Relaxed) {
         1 => {
             s.cleaned = None;
-            (s.stand_on, s.stand_tone, s.stand_shown) = (true, None, false);
+            (s.stand_on, s.stand_tone, s.stand_shown, s.stand_settle) = (true, None, false, 0.0);
         }
         0 => (s.stand_on, s.stand_tone, s.stand_shown) = (false, None, false),
         _ => {}
@@ -564,6 +567,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     publish_braindance(s, &p, dt);
     publish_remote_camera(s, &p);
     s.cleanup_time += dt;
+    s.stand_settle += dt;
     if s.cleanup_time >= 0.5 {
         s.cleanup_time = 0.0;
         if p.is_null() {
@@ -573,7 +577,13 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             s.notif_window = Handle::null();
         } else {
             clear_legacy_restriction(s, &p);
-            if s.stand_on && !pre_game() {
+            // A save loaded from inside a running game attaches the new player while the load is still "Waiting for
+            // systems": toggling its components then faults inside the game and crashes it a moment later. Wait for
+            // the loading screen to be gone and two seconds more.
+            if super::vrcam_select::loading_screen() {
+                s.stand_settle = 0.0;
+            }
+            if s.stand_on && s.stand_settle >= 2.0 && !pre_game() {
                 if let Err(e) = stand_in_update(s, &p) {
                     log!("[ForceFPP] body stand-in failed: {e} (from Rust)\n");
                     s.stand_on = false;
