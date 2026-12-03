@@ -64,9 +64,6 @@ pub fn reflex_vs(
     out_t4: &mut Vec4,
     #[spirv(clip_distance)] out_clip: &mut [f32; 1],
 ) {
-    let rebase = UVec4::new(k25.v[38].x.to_bits(), k25.v[38].y.to_bits(), k25.v[38].z.to_bits(), k25.v[38].w.to_bits());
-    // Dequantise: _30_m0[4] is the bounding box, _30_m0[5] its centre.
-    let lp = (k30.v[4].xyz() * position) + k30.v[5].xyz();
     let wsum = fmax(1e-05, dot4(blend_weight, Vec4::ONE));
     let w = blend_weight / wsum;
     let (b0r0, b0r1, b0r2) = load_bone(bones, blend_indices.x, skinning);
@@ -76,6 +73,67 @@ pub fn reflex_vs(
     let m0 = b0r0 * w.x + b1r0 * w.y + b2r0 * w.z + b3r0 * w.w;
     let m1 = b0r1 * w.x + b1r1 * w.y + b2r1 * w.z + b3r1 * w.w;
     let m2 = b0r2 * w.x + b1r2 * w.y + b2r2 * w.z + b3r2 * w.w;
+    reticle(
+        [m0, m1, m2], position, texcoord, normal, tangent, [instance_0, instance_1, instance_2], k15, k20, k25, k30, out_pos, out_t0, out_t1, out_t2,
+        out_t3, out_t4, out_clip,
+    );
+}
+
+/// The static-mesh reticle (sight attachments): the engine's static VS is the skinned one without the bones.
+#[spirv(vertex)]
+#[allow(clippy::too_many_arguments)]
+pub fn reflex_vs_static(
+    position: Vec3,
+    texcoord: Vec2,
+    normal: Vec3,
+    tangent: Vec4,
+    _color: Vec4,
+    _texcoord_1: Vec2,
+    instance_0: Vec4,
+    instance_1: Vec4,
+    instance_2: Vec4,
+    #[spirv(uniform, descriptor_set = 0, binding = 7)] k15: &Rows<32>,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] k20: &Rows<33>,
+    #[spirv(uniform, descriptor_set = 0, binding = 1)] k25: &Rows<53>,
+    #[spirv(uniform, descriptor_set = 0, binding = 5)] k30: &Rows<7>,
+    #[spirv(position)] out_pos: &mut Vec4,
+    out_t0: &mut Vec4,
+    out_t1: &mut Vec4,
+    out_t2: &mut Vec4,
+    out_t3: &mut Vec4,
+    out_t4: &mut Vec4,
+    #[spirv(clip_distance)] out_clip: &mut [f32; 1],
+) {
+    reticle(
+        [Vec4::X, Vec4::Y, Vec4::Z], position, texcoord, normal, tangent, [instance_0, instance_1, instance_2], k15, k20, k25, k30, out_pos, out_t0, out_t1,
+        out_t2, out_t3, out_t4, out_clip,
+    );
+}
+
+/// The reticle quad from the skin matrix rows (the identity for a static mesh) on.
+#[allow(clippy::too_many_arguments)]
+fn reticle(
+    [m0, m1, m2]: [Vec4; 3],
+    position: Vec3,
+    texcoord: Vec2,
+    normal: Vec3,
+    tangent: Vec4,
+    [instance_0, instance_1, instance_2]: [Vec4; 3],
+    k15: &Rows<32>,
+    k20: &Rows<33>,
+    k25: &Rows<53>,
+    k30: &Rows<7>,
+    out_pos: &mut Vec4,
+    out_t0: &mut Vec4,
+    out_t1: &mut Vec4,
+    out_t2: &mut Vec4,
+    out_t3: &mut Vec4,
+    out_t4: &mut Vec4,
+    out_clip: &mut [f32; 1],
+) {
+    let rebase = UVec4::new(k25.v[38].x.to_bits(), k25.v[38].y.to_bits(), k25.v[38].z.to_bits(), k25.v[38].w.to_bits());
+    // Dequantise: _30_m0[4] is the bounding box, _30_m0[5] its centre.
+    let lp = (k30.v[4].xyz() * position) + k30.v[5].xyz();
     let sp = Vec3::new(m0.w + dot3(m0.xyz(), lp), m1.w + dot3(m1.xyz(), lp), m2.w + dot3(m2.xyz(), lp));
     // Instance placement: the translation is int32 fixed point at 1/131072, rebased per frame.
     let fixed = |t: f32, base: u32| (t.to_bits().wrapping_sub(base) as i32) as f32 * 7.62939453125e-06;

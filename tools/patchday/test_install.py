@@ -58,6 +58,7 @@ OWN_SHADERS = {
     'CyberpunkVR_SightPs.dxil': 'sight_reflex_ps.dxil',
     'CyberpunkVR_SightVs.dxil': 'sight_reflex_vs.dxil',
     'CyberpunkVR_SightPsScope.dxil': 'sight_reflex_ps_scope.dxil',
+    'CyberpunkVR_SightVsStatic.dxil': 'sight_reflex_vs_static.dxil',
     'CyberpunkVR_LensVelocityPs.dxil': 'lens_velocity_ps.dxil',
     'CyberpunkVR_LensMaskPs.dxil': 'lens_mask_ps.dxil',
     'CyberpunkVR_SightMaskPs.dxil': 'sight_mask_ps.dxil',

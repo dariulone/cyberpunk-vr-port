@@ -60,6 +60,7 @@ Write-Host "[+] Installed $ModName.dll to $PlugDir  (sha $sha)"
 
 Copy-Item (Join-Path $Shaders "sight_reflex_ps.dxil") (Join-Path $PlugDir "CyberpunkVR_SightPs.dxil") -Force
 Copy-Item (Join-Path $Shaders "sight_reflex_vs.dxil") (Join-Path $PlugDir "CyberpunkVR_SightVs.dxil") -Force
+Copy-Item (Join-Path $Shaders "sight_reflex_vs_static.dxil") (Join-Path $PlugDir "CyberpunkVR_SightVsStatic.dxil") -Force
 Copy-Item (Join-Path $Shaders "sight_reflex_ps_scope.dxil") (Join-Path $PlugDir "CyberpunkVR_SightPsScope.dxil") -Force
 foreach ($variant in @('649567EB5A039A01', '372EEC30C414B67A')) {
     Copy-Item -LiteralPath (Join-Path $Shaders "scope_glass_$variant.dxil") -Destination (Join-Path $PlugDir "CyberpunkVR_ScopeGlass_$variant.dxil") -Force

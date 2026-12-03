@@ -312,6 +312,12 @@ const SHADERS: &[Shader] = &[
         out: "sight_reflex_vs",
         bindings: &[(7, Reg::B(7)), (0, Reg::B(0)), (1, Reg::B(1)), (5, Reg::B(5)), (10, Reg::T(10))],
     },
+    // the same on a static mesh (sight attachments): no skinning buffer
+    Shader {
+        entry: "sight::reflex_vs_static",
+        out: "sight_reflex_vs_static",
+        bindings: &[(7, Reg::B(7)), (0, Reg::B(0)), (1, Reg::B(1)), (5, Reg::B(5))],
+    },
     // sight_ps.rs: b0 globals, b4 the sight's constants, t0 the reticle atlas, s0; the bindless noise maps at t0, space1
     Shader {
         entry: "sight_ps::reflex_ps",
@@ -434,6 +440,19 @@ const SIGHT_VS_INPUT: &[(&str, &str)] = &[
     ("INSTANCE_SKINNING_DATA0", "uint4"),
     ("SV_VertexID", "uint"),
 ];
+/// The static-mesh reticle's input (the engine's static layout).
+const SIGHT_VS_STATIC_INPUT: &[(&str, &str)] = &[
+    ("POSITION0", "float3"),
+    ("TEXCOORD0", "float2"),
+    ("NORMAL0", "float3"),
+    ("TANGENT0", "float4"),
+    ("COLOR0", "float4"),
+    ("TEXCOORD1", "float2"),
+    ("INSTANCE_TRANSFORM0", "float4"),
+    ("INSTANCE_TRANSFORM1", "float4"),
+    ("INSTANCE_TRANSFORM2", "float4"),
+    ("SV_VertexID", "uint"),
+];
 /// The reticle quad's output: the sight PS's input and the clip distance.
 const SIGHT_VS_OUTPUT: &[(&str, &str)] = &[
     ("SV_Position", "float4"),
@@ -456,6 +475,7 @@ const VERTEX_SIGNATURES: &[(&str, &[(&str, &str)], &[(&str, &str)])] = &[
     ("world_markers::sprite_main", INK_INPUT, SPRITE_OUTPUT),
     ("world_markers::procedural_main", INK_INPUT_ID, PROCEDURAL_OUTPUT),
     ("sight::reflex_vs", SIGHT_VS_INPUT, SIGHT_VS_OUTPUT),
+    ("sight::reflex_vs_static", SIGHT_VS_STATIC_INPUT, SIGHT_VS_OUTPUT),
     ("world_markers::sprite_stereo_main", INK_INPUT, SPRITE_OUTPUT),
     ("world_markers::text_stereo_main", INK_INPUT, SPRITE_OUTPUT),
     ("world_markers::sprite_stereo_z_main", INK_INPUT, SPRITE_OUTPUT),
@@ -570,6 +590,7 @@ const IEEE_STRICT: &[&str] = &[
     "world_markers::sprite_stereo_one_main",
     "vision::main",
     "sight::reflex_vs",
+    "sight::reflex_vs_static",
     "sight_ps::reflex_ps",
     "sight_ps::reflex_ps_scope",
 ];

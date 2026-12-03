@@ -1370,6 +1370,9 @@ pub static mut CyberpunkVR_DebugSightSwaps: u64 = 0;
 /// what changed in it).
 #[no_mangle]
 pub static mut CyberpunkVR_SightVsHash: u64 = 13373554453412272501;
+/// The same reticle on a static mesh (sight attachments): game 2.5 1197D4B617D23877.
+#[no_mangle]
+pub static mut CyberpunkVR_SightVsStaticHash: u64 = 0x1197_D4B6_17D2_3877;
 /// MAGNIFIED SCOPES KEEP THE RETICLE ON THE GLASS. The collimator build sizes its reticle by angle
 /// (SIGHT_RETICLE_RELIEF), which is right for a reflex window and wrong for a scope: a scope's
 /// reticle is authored to fill its eyepiece, and at the angular size it shrank to a third at 5 cm.

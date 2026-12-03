@@ -2261,6 +2261,7 @@ CyberpunkVR_DebugPsoStream
 CyberpunkVR_SightPsSwap
 CyberpunkVR_DebugSightSwaps
 CyberpunkVR_SightVsHash
+CyberpunkVR_SightVsStaticHash
 CyberpunkVR_OpticsPath
 CyberpunkVR_SightScopeTwin
 CyberpunkVR_SightTwinForce

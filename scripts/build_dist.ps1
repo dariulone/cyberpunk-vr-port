@@ -104,6 +104,7 @@ foreach ($n in @("tweakdbstr.kark", "usedhashes.kark", "LICENSE.txt")) {
 # skipped and the only symptom is one line in the log.
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\sight_reflex_ps.dxil") "sight PS") "red4ext\plugins\cyberpunkvrport\shaders\CyberpunkVR_SightPs.dxil"
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\sight_reflex_vs.dxil") "sight VS") "red4ext\plugins\cyberpunkvrport\shaders\CyberpunkVR_SightVs.dxil"
+Add-File (Need (Join-Path $RepoRoot "src\Shaders\sight_reflex_vs_static.dxil") "sight static-mesh VS") "red4ext\plugins\cyberpunkvrport\shaders\CyberpunkVR_SightVsStatic.dxil"
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\sight_reflex_ps_scope.dxil") "sight PS scope variant") "red4ext\plugins\cyberpunkvrport\shaders\CyberpunkVR_SightPsScope.dxil"
 foreach ($variant in @('649567EB5A039A01', '372EEC30C414B67A')) {
     Add-File (Need (Join-Path $RepoRoot "src\Shaders\scope_glass_$variant.dxil") "scope glass PS $variant") "red4ext\plugins\cyberpunkvrport\shaders\CyberpunkVR_ScopeGlass_$variant.dxil"

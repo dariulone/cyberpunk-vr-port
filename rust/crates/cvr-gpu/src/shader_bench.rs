@@ -637,6 +637,80 @@ fn sight_vertex_shader_alike() {
     }
 }
 
+/// The static-mesh sight VS (sight.rs reflex_vs_static) against src/Shaders/sight_reflex_vs_static.hlsl, as above
+/// without the bones.
+#[test]
+fn sight_static_vertex_shader_alike() {
+    use crate::bench::{Attribute, Captured};
+    let mut b = Bench::warp();
+    let root = signature(
+        &b.device,
+        &[7, 0, 1, 5],
+        &[],
+        false,
+        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT,
+    );
+    let layout = [
+        Attribute { semantic: c"POSITION", index: 0, format: DXGI_FORMAT_R32G32B32_FLOAT, offset: 0 },
+        Attribute { semantic: c"TEXCOORD", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 12 },
+        Attribute { semantic: c"NORMAL", index: 0, format: DXGI_FORMAT_R32G32B32_FLOAT, offset: 20 },
+        Attribute { semantic: c"TANGENT", index: 0, format: DXGI_FORMAT_R32G32B32A32_FLOAT, offset: 32 },
+        Attribute { semantic: c"COLOR", index: 0, format: DXGI_FORMAT_R32G32B32A32_FLOAT, offset: 48 },
+        Attribute { semantic: c"TEXCOORD", index: 1, format: DXGI_FORMAT_R32G32_FLOAT, offset: 64 },
+        Attribute { semantic: c"INSTANCE_TRANSFORM", index: 0, format: DXGI_FORMAT_R32G32B32A32_FLOAT, offset: 72 },
+        Attribute { semantic: c"INSTANCE_TRANSFORM", index: 1, format: DXGI_FORMAT_R32G32B32A32_FLOAT, offset: 88 },
+        Attribute { semantic: c"INSTANCE_TRANSFORM", index: 2, format: DXGI_FORMAT_R32G32B32A32_FLOAT, offset: 104 },
+    ];
+    let rebase = [0x4000_0000u32, 0x3fff_0000, 0x4000_8000, 0];
+    let mut vertex = Vec::new();
+    let raw = bench::pattern(77, 6 * 64);
+    for v in 0..6usize {
+        let f = |i: usize| raw[v * 64 + i] as f32 / 255.0;
+        let put = |vertex: &mut Vec<u8>, x: &[f32]| x.iter().for_each(|x| vertex.extend_from_slice(&x.to_le_bytes()));
+        put(&mut vertex, &[f(0) * 2.0 - 1.0, f(1) * 2.0 - 1.0, f(2) * 2.0 - 1.0]);
+        put(&mut vertex, &[f(5), f(6)]);
+        put(&mut vertex, &[f(7), f(8), 0.9]);
+        put(&mut vertex, &[f(9), 0.2, f(10), if v % 2 == 0 { 1.0 } else { 0.0 }]);
+        put(&mut vertex, &[0.5, 0.5, 0.5, 1.0]);
+        put(&mut vertex, &[0.25, 0.75]);
+        let t = |k: u32, row: usize| f32::from_bits(rebase[row].wrapping_add(131072 * k + v as u32 * 977));
+        put(&mut vertex, &[0.99, 0.05, -0.02, t(3, 0)]);
+        put(&mut vertex, &[-0.05, 0.98, 0.1, t(5, 1)]);
+        put(&mut vertex, &[0.03, -0.1, 0.97, t(7, 2)]);
+    }
+    let captured = [
+        Captured { semantic: c"SV_Position", index: 0, start: 0, count: 4 },
+        Captured { semantic: c"TEXCOORD", index: 0, start: 0, count: 4 },
+        Captured { semantic: c"TEXCOORD", index: 1, start: 0, count: 4 },
+        Captured { semantic: c"TEXCOORD", index: 2, start: 0, count: 4 },
+        Captured { semantic: c"TEXCOORD", index: 3, start: 0, count: 4 },
+        Captured { semantic: c"TEXCOORD", index: 4, start: 0, count: 4 },
+        Captured { semantic: c"SV_ClipDistance", index: 0, start: 0, count: 1 },
+    ];
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../src/Shaders/sight_reflex_vs_static.hlsl");
+    let strict = bench::dxc_with(&std::fs::read_to_string(&path).unwrap(), "main", "vs_6_0", &["-Gis"]);
+    let shipped = reference("sight_reflex_vs_static");
+    for (n, (boxes, shadow)) in [([0.0128f32, 0.0001, 0.0133], false), ([0.0002, 0.012, 0.013], false), ([0.012, 0.013, 0.0001], true)].into_iter().enumerate() {
+        let k15 = rows(601, 32, &[(1, [if shadow { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0])]);
+        let k20 = rows(602, 33, &[(31, [0.0, f32::from_bits(2), 0.0, 0.0])]);
+        let mut k25 = rows(603, 53, &[(36, [1.5, -0.25, 0.75, 0.0]), (37, [1.6, -0.2, 0.7, 0.0]), (50, [0.0, 0.0, 1.0, 0.5])]);
+        for (i, r) in rebase.iter().enumerate() {
+            k25[38 * 4 + i] = f32::from_bits(*r);
+        }
+        let k30 = rows(604, 7, &[(4, [boxes[0], boxes[1], boxes[2], 0.0]), (5, [0.001, -0.002, 0.026, 0.0])]);
+        let cbvs = [b.constants(&floats(&k15)), b.constants(&floats(&k20)), b.constants(&floats(&k25)), b.constants(&floats(&k30))];
+        let args = [Arg::Cbv(0, &cbvs[0]), Arg::Cbv(1, &cbvs[1]), Arg::Cbv(2, &cbvs[2]), Arg::Cbv(3, &cbvs[3])];
+        let mut results = Vec::new();
+        for code in [bench::code(&strict), bench::dxil(crate::dxil::SIGHT_REFLEX_VS_STATIC), bench::code(&shipped)] {
+            results.push(b.stream_out(&root, code, &layout, &vertex, 120, &captured, &args));
+        }
+        let differ = results[0].iter().zip(&results[1]).filter(|(x, y)| x != y).count();
+        assert_eq!(differ, 0, "case {n}: {differ} of {} bytes differ (first at {:?})", results[0].len(), results[0].iter().zip(&results[1]).position(|(x, y)| x != y));
+        let apart = results[2].iter().zip(&results[1]).filter(|(x, y)| x != y).count();
+        println!("static sight VS case {n}: the shipped fast-math DXIL {apart} of {} bytes apart", results[1].len());
+    }
+}
+
 /// The sight's pixel shaders (rust/shaders/passes/src/sight_ps.rs: the collimator build and the scope build) against
 /// src/Shaders/sight_reflex_ps.hlsl compiled by DXC IEEE-strict with the build's defines, drawn with a vertex shader
 /// giving the sight VS's outputs: the collimator with and without the glitch and flipped, the camera surfaces (image,

@@ -82,6 +82,7 @@ dxil! {
     WORLD_MARKER_SPRITE_STEREO_ONE_VS = "world_marker_sprite_stereo_one_vs";
     VISION_HIGHLIGHT_CS = "vision_highlight_cs";
     SIGHT_REFLEX_VS = "sight_reflex_vs";
+    SIGHT_REFLEX_VS_STATIC = "sight_reflex_vs_static";
     SIGHT_REFLEX_PS = "sight_reflex_ps";
     SIGHT_REFLEX_PS_SCOPE = "sight_reflex_ps_scope";
 }

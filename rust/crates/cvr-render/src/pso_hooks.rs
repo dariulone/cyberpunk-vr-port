@@ -254,10 +254,24 @@ fn vision_target(cs: &Bytecode) -> bool {
     let mut head = [0u8; 20];
     cvr_engine::stack::read(cs.pShaderBytecode as u64, &mut head) && &head[..4] == b"DXBC" && head[4..20] == VISION_DIGEST && unsafe { cvr_dh_vision_ready() }
 }
-fn sight_target(ps: &Bytecode, vs: &Bytecode) -> bool {
+/// The replacement VS for the sight's pipeline (the skinned or the static-mesh one), or none.
+fn sight_target(ps: &Bytecode, vs: &Bytecode) -> Option<Bytecode> {
+    use crate::used_moved_exports as x;
     // SAFETY: the Rust-defined exports.
-    let (swap, ps_hash, vs_hash) = unsafe { (crate::used_moved_exports::CyberpunkVR_SightPsSwap, crate::used_moved_exports::CyberpunkVR_SightPsHash, crate::used_moved_exports::CyberpunkVR_SightVsHash) };
-    swap != 0 && !ps.pShaderBytecode.is_null() && ps.BytecodeLength != 0 && !vs.pShaderBytecode.is_null() && vs.BytecodeLength != 0 && fnv(ps) == ps_hash && fnv(vs) == vs_hash && unsafe { cvr_dh_sight_ready() }
+    let (swap, ps_hash, vs_hash, vs_static_hash) = unsafe { (x::CyberpunkVR_SightPsSwap, x::CyberpunkVR_SightPsHash, x::CyberpunkVR_SightVsHash, x::CyberpunkVR_SightVsStaticHash) };
+    if swap == 0 || ps.pShaderBytecode.is_null() || ps.BytecodeLength == 0 || vs.pShaderBytecode.is_null() || vs.BytecodeLength == 0 || fnv(ps) != ps_hash {
+        return None;
+    }
+    let which = match fnv(vs) {
+        h if h == vs_hash => 1,
+        h if h == vs_static_hash => 3 + crate::shader_blobs::SIGHT_VARIANT_FILES.len() as u32,
+        _ => return None,
+    };
+    // SAFETY: a plain C ABI query.
+    if !unsafe { cvr_dh_sight_ready() } {
+        return None;
+    }
+    blob(which).map(bytecode)
 }
 fn glass(ps: &Bytecode) -> Option<Bytecode> {
     let mut out = Bytecode::default();
@@ -395,8 +409,8 @@ pub unsafe fn create_stream(device: *mut c_void, desc: *const Desc, riid: *const
             }
         }
         if let (Some(ps), Some(vs)) = (s.at(s.offsets.ps), s.at(s.offsets.vs)) {
-            if sight_target(&ps, &vs) {
-                let (sight_ps, sight_vs) = (blob(0).map(bytecode).unwrap_or_default(), blob(1).map(bytecode).unwrap_or_default());
+            if let Some(sight_vs) = sight_target(&ps, &vs) {
+                let sight_ps = blob(0).map(bytecode).unwrap_or_default();
                 let substituted = Stream { bytes: s.with(&[(s.offsets.ps, sight_ps), (s.offsets.vs, sight_vs)], false), offsets: PipelineStreamOffsets { ..s.offsets } };
                 let mut copy = substituted.bytes.clone();
                 let hr = call(&local(&mut copy), out);
@@ -571,10 +585,10 @@ pub unsafe fn create_graphics(device: *mut c_void, desc: *const Graphics, riid: 
         if !d.PS.pShaderBytecode.is_null() && d.PS.BytecodeLength != 0 && fnv(&d.PS) == unsafe { crate::used_moved_exports::CyberpunkVR_SightPsHash } {
             rootsig_dump(r, as_raw_root(d));
         }
-        if sight_target(&d.PS, &d.VS) {
+        if let Some(sight_vs) = sight_target(&d.PS, &d.VS) {
             let mut sight = copy_graphics(d);
             sight.PS = blob(0).map(bytecode).unwrap_or_default();
-            sight.VS = blob(1).map(bytecode).unwrap_or_default();
+            sight.VS = sight_vs;
             let hr = call(&*sight, out);
             if hr.is_ok() {
                 bump!(CyberpunkVR_DebugSightSwaps);

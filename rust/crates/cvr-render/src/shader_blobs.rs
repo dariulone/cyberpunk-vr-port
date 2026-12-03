@@ -19,10 +19,15 @@ use std::sync::OnceLock;
 /// The sight's path variants, by index.
 pub const SIGHT_VARIANT_FILES: [&str; 1] = ["CyberpunkVR_SightPsScope.dxil"];
 
+/// The static-mesh sights' vertex shader (optional).
+pub const SIGHT_STATIC_VS_FILE: &str = "CyberpunkVR_SightVsStatic.dxil";
+
 /// The sight's shaders, once both are read.
 pub struct Sight {
     pub ps: Vec<u8>,
     pub vs: Vec<u8>,
+    /// The vertex shader for static-mesh sights (attachments); empty: those keep the game's reticle.
+    pub vs_static: Vec<u8>,
     pub variants: [Vec<u8>; SIGHT_VARIANT_FILES.len()],
 }
 
@@ -51,10 +56,13 @@ pub fn load_sight(dir: &Path, log: &mut impl FnMut(String)) -> Option<Sight> {
         log(format!("[pso] sight variant {name} {what} ({} B)", blob.len()));
         blob
     });
+    let vs_static = read_dxbc(&dir.join(SIGHT_STATIC_VS_FILE)).unwrap_or_default();
+    let what = if vs_static.is_empty() { "NOT found -- attached sights keep the game's reticle" } else { "loaded" };
+    log(format!("[pso] sight static-mesh VS {SIGHT_STATIC_VS_FILE} {what} ({} B)", vs_static.len()));
     let vs = pair.pop().unwrap_or_default();
     let ps = pair.pop().unwrap_or_default();
     log(format!("[pso] sight replacement loaded: PS {} B, VS {} B", ps.len(), vs.len()));
-    Some(Sight { ps, vs, variants })
+    Some(Sight { ps, vs, vs_static, variants })
 }
 /// vision_cs_blob_ready's read.
 pub fn load_vision(dir: &Path, log: &mut impl FnMut(String)) -> Option<Vec<u8>> {
@@ -75,7 +83,7 @@ static SIGHT: OnceLock<Option<Sight>> = OnceLock::new();
 static VISION: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 
 /// The bytes of a shader that was read (0 the sight's pixel shader, 1 its vertex shader, 2 + n its path variant n,
-/// then the outline); none until it was read or when it is missing.
+/// then the outline, then the static-mesh sight VS); none until it was read or when it is missing.
 pub fn blob(which: u32) -> Option<&'static [u8]> {
     let sight = SIGHT.get().and_then(Option::as_ref);
     let variants = SIGHT_VARIANT_FILES.len() as u32;
@@ -84,6 +92,7 @@ pub fn blob(which: u32) -> Option<&'static [u8]> {
         1 => &sight?.vs,
         n if n >= 2 && n < 2 + variants => &sight?.variants[(n - 2) as usize],
         n if n == 2 + variants => VISION.get().and_then(Option::as_ref)?,
+        n if n == 3 + variants => &sight?.vs_static,
         _ => return None,
     };
     (!bytes.is_empty()).then_some(bytes)
@@ -111,19 +120,25 @@ mod abi {
 
     #[no_mangle]
     pub extern "C" fn cvr_dh_sight_ready() -> bool {
-        use cvr_gpu::dxil::{hlsl_for, SIGHT_REFLEX_PS, SIGHT_REFLEX_PS_SCOPE, SIGHT_REFLEX_VS};
+        use cvr_gpu::dxil::{hlsl_for, SIGHT_REFLEX_PS, SIGHT_REFLEX_PS_SCOPE, SIGHT_REFLEX_VS, SIGHT_REFLEX_VS_STATIC};
         SIGHT
             .get_or_init(|| {
-                if hlsl_for(SIGHT_REFLEX_PS) || hlsl_for(SIGHT_REFLEX_VS) || hlsl_for(SIGHT_REFLEX_PS_SCOPE) {
+                if hlsl_for(SIGHT_REFLEX_PS) || hlsl_for(SIGHT_REFLEX_VS) || hlsl_for(SIGHT_REFLEX_PS_SCOPE) || hlsl_for(SIGHT_REFLEX_VS_STATIC) {
                     return load_sight(shaders(), &mut stereo_log);
                 }
                 stereo_log(format!(
-                    "[pso] sight replacement made from Rust: PS {} B, VS {} B, scope PS {} B",
+                    "[pso] sight replacement made from Rust: PS {} B, VS {} B, static VS {} B, scope PS {} B",
                     SIGHT_REFLEX_PS.len(),
                     SIGHT_REFLEX_VS.len(),
+                    SIGHT_REFLEX_VS_STATIC.len(),
                     SIGHT_REFLEX_PS_SCOPE.len()
                 ));
-                Some(Sight { ps: SIGHT_REFLEX_PS.to_vec(), vs: SIGHT_REFLEX_VS.to_vec(), variants: [SIGHT_REFLEX_PS_SCOPE.to_vec()] })
+                Some(Sight {
+                    ps: SIGHT_REFLEX_PS.to_vec(),
+                    vs: SIGHT_REFLEX_VS.to_vec(),
+                    vs_static: SIGHT_REFLEX_VS_STATIC.to_vec(),
+                    variants: [SIGHT_REFLEX_PS_SCOPE.to_vec()],
+                })
             })
             .is_some()
     }
@@ -193,10 +208,14 @@ mod tests {
         lines.clear();
         let s = load_sight(&dir, &mut |l| lines.push(l)).unwrap();
         assert_eq!((s.ps.len(), s.vs.len(), s.variants[0].len()), (200, 100, 0));
+        assert_eq!(s.vs_static.len(), 0);
         assert_eq!(lines, [
             "[pso] sight variant CyberpunkVR_SightPsScope.dxil NOT found -- that path keeps the collimator build (0 B)".to_string(),
+            "[pso] sight static-mesh VS CyberpunkVR_SightVsStatic.dxil NOT found -- attached sights keep the game's reticle (0 B)".to_string(),
             "[pso] sight replacement loaded: PS 200 B, VS 100 B".to_string(),
         ]);
+        std::fs::write(dir.join("CyberpunkVR_SightVsStatic.dxil"), dxbc(150)).unwrap();
+        assert_eq!(load_sight(&dir, &mut |_| ()).unwrap().vs_static.len(), 150);
         std::fs::write(dir.join("CyberpunkVR_SightPsScope.dxil"), dxbc(300)).unwrap();
         lines.clear();
         assert_eq!(load_sight(&dir, &mut |l| lines.push(l)).unwrap().variants[0].len(), 300);

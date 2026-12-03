@@ -333,6 +333,7 @@ fn dist(args: &[String]) -> R<()> {
         ("scope_glass_372EEC30C414B67A.dxil", "CyberpunkVR_ScopeGlass_372EEC30C414B67A.dxil"),
         ("sight_reflex_ps.dxil", "CyberpunkVR_SightPs.dxil"),
         ("sight_reflex_vs.dxil", "CyberpunkVR_SightVs.dxil"),
+        ("sight_reflex_vs_static.dxil", "CyberpunkVR_SightVsStatic.dxil"),
         ("sight_reflex_ps_scope.dxil", "CyberpunkVR_SightPsScope.dxil"),
         ("lens_velocity_ps.dxil", "CyberpunkVR_LensVelocityPs.dxil"),
         ("lens_mask_ps.dxil", "CyberpunkVR_LensMaskPs.dxil"),
