@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::framegen_generator::{
-    barrier, raw, resource as wrap, Context, FfxDimensions2D, FfxFloatCoords2D,
+    raw, resource as wrap, Context, FfxDimensions2D, FfxFloatCoords2D,
     FfxFrameInterpolationContextDescription, FfxFrameInterpolationDispatchDescription, FfxInterface,
     FfxOpticalflowContextDescription, FfxOpticalflowDispatchDescription, FfxRect2D, FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB,
     FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INFINITE, FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED, FFX_OK,
@@ -283,6 +283,26 @@ unsafe fn texture(device: &ID3D12Device, w: u64, h: u32, format: DXGI_FORMAT, st
     let texture = created?;
     let _ = texture.SetName(name);
     Some(texture)
+}
+
+fn transition_barrier(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: core::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrows the resource pointer for the ResourceBarrier call only.
+                pResource: unsafe { core::mem::transmute_copy(resource) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
 }
 
 fn uav_barrier(list: &ID3D12GraphicsCommandList, resource: Option<&ID3D12Resource>) {
@@ -764,6 +784,13 @@ impl State {
             let ms = (t[4] - t[0]) as f64 * self.ticks_to_ms;
             self.generation_ms = if self.generation_ms > 0.0 { self.generation_ms * 0.9 + ms * 0.1 } else { ms };
             core_fg::cvr_framegen_on_generation(ms, ms);
+            static TIMED_FRAMES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            let n = TIMED_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            if n == 60 || n % 2000 == 0 {
+                let dilate_ms = (t[2] - t[0]) as f64 * self.ticks_to_ms;
+                let fi_ms = (t[4] - t[2]) as f64 * self.ticks_to_ms;
+                log(&format!("[fsr3] gpu timing (#{n}): total={ms:.3} ms (dilate={dilate_ms:.3} ms, of+fi={fi_ms:.3} ms)\n"));
+            }
         }
         readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
     }
@@ -956,102 +983,139 @@ impl State {
         self.stamp(&list, index, 0);
         let flow = self.wanted.optical_flow;
         let mut ok = true;
+        // Phase 1: resolve output slots and run both eyes' dilate passes before transitioning colours/outputs together.
+        let mut outputs: [Option<ID3D12Resource>; 2] = [None, None];
+        let mut dims: [(u32, u32); 2] = [(0, 0); 2];
+        let mut resets = [false; 2];
         for eye in 0..2 {
             let i = inputs[eye].get();
             let desc = colors[eye].GetDesc();
-            let (dw, dh) = (desc.Width as u32, desc.Height);
+            dims[eye] = (desc.Width as u32, desc.Height);
             let Some(output) = self.pool_slot(device, eye, desc.Width, desc.Height) else {
                 ok = false;
                 break;
             };
+            outputs[eye] = Some(output);
             let mut reset = !follows;
             if self.first_dispatch[eye] {
                 reset = true;
                 self.first_dispatch[eye] = false;
             }
+            resets[eye] = reset;
             // The engine's vectors are UV offsets to the previous frame once its own scale is applied.
             let scale = i.camera.motion_scale.map(|s| if s != 0.0 { s } else { 1.0 });
             if !self.dilate(device, &list, index * TABLES_PER_LIST + eye * 2, eye, i, scale) {
                 ok = false;
                 break;
             }
-            self.stamp(&list, index, 1 + eye * 2);
-            barrier(&list, Some(colors[eye]), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            barrier(&list, Some(&output), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            self.stamp(&list, index, 1 + eye);
+        }
+        if ok {
+            let out_refs = [outputs[0].as_ref().unwrap(), outputs[1].as_ref().unwrap()];
+            let distinct_colors = colors[0].as_raw() != colors[1].as_raw();
+            // Single batched barrier: UAV barrier for dilate outputs + transitions for both eyes' colours and outputs.
+            let mut pre = Vec::with_capacity(5);
+            pre.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: core::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: core::mem::ManuallyDrop::new(None) }),
+                },
+            });
+            pre.push(transition_barrier(colors[0], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            if distinct_colors {
+                pre.push(transition_barrier(colors[1], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            }
+            pre.push(transition_barrier(out_refs[0], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            pre.push(transition_barrier(out_refs[1], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            list.ResourceBarrier(&pre);
             let command_list = ffx::ffxGetCommandListDX12(list.as_raw());
             let unorm = DXGI_FORMAT_R8G8B8A8_UNORM;
-            // Optical flow first, from the same colour, as AMD's own FSR3 orchestration does.
-            let mut have_flow = false;
-            if flow && self.of_valid[eye] && self.ensure_optical_flow(device, eye, dw, dh) {
-                let of = FfxOpticalflowDispatchDescription {
-                    command_list,
-                    color: wrap(colors[eye].as_raw(), FFX_RESOURCE_STATE_COMPUTE_READ, unorm),
-                    optical_flow_vector: wrap(raw(self.of_vector[eye].as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN),
-                    optical_flow_scd: wrap(raw(self.of_scd[eye].as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN),
-                    reset,
-                    backbuffer_transfer_function: FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB,
-                    min_max_luminance: FfxFloatCoords2D { x: 0.0, y: 1.0 },
-                };
-                let context = self.of[eye].as_mut().map_or(core::ptr::null_mut(), Context::ptr);
-                match guarded(ffx::ffxOpticalflowContextDispatch as *const () as usize, context, (&raw const of).cast()) {
-                    Some(code) => have_flow = code == FFX_OK,
+            for eye in 0..2 {
+                let i = inputs[eye].get();
+                let (dw, dh) = dims[eye];
+                let output = out_refs[eye];
+                let reset = resets[eye];
+                // Optical flow first, from the same colour, as AMD's own FSR3 orchestration does.
+                let mut have_flow = false;
+                if flow && self.of_valid[eye] && self.ensure_optical_flow(device, eye, dw, dh) {
+                    let of = FfxOpticalflowDispatchDescription {
+                        command_list,
+                        color: wrap(colors[eye].as_raw(), FFX_RESOURCE_STATE_COMPUTE_READ, unorm),
+                        optical_flow_vector: wrap(raw(self.of_vector[eye].as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN),
+                        optical_flow_scd: wrap(raw(self.of_scd[eye].as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN),
+                        reset,
+                        backbuffer_transfer_function: FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB,
+                        min_max_luminance: FfxFloatCoords2D { x: 0.0, y: 1.0 },
+                    };
+                    let context = self.of[eye].as_mut().map_or(core::ptr::null_mut(), Context::ptr);
+                    match guarded(ffx::ffxOpticalflowContextDispatch as *const () as usize, context, (&raw const of).cast()) {
+                        Some(code) => have_flow = code == FFX_OK,
+                        None => {
+                            let _ = list.Close();
+                            self.fault(c"FSR3 interpolation fault");
+                            return;
+                        }
+                    }
+                }
+                let Some(p) = self.passes.as_ref() else { return };
+                let e = &p.eyes[eye];
+                // SAFETY: plain data; all zeros is the C++ `{}`.
+                let mut d: FfxFrameInterpolationDispatchDescription = core::mem::zeroed();
+                d.command_list = command_list;
+                d.display_size = FfxDimensions2D { width: dw, height: dh };
+                d.render_size = FfxDimensions2D { width: i.width, height: i.height };
+                d.current_back_buffer = wrap(colors[eye].as_raw(), FFX_RESOURCE_STATE_COMPUTE_READ, unorm);
+                d.output = wrap(output.as_raw(), FFX_RESOURCE_STATE_UNORDERED_ACCESS, unorm);
+                d.dilated_depth = wrap(raw(e.depth.as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN);
+                d.dilated_motion_vectors = wrap(raw(e.motion.as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN);
+                d.reconstructed_prev_depth = wrap(raw(e.previous.as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN);
+                d.interpolation_rect = FfxRect2D { left: 0, top: 0, width: dw as i32, height: dh as i32 };
+                if have_flow {
+                    d.optical_flow_vector = wrap(raw(self.of_vector[eye].as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN);
+                    d.optical_flow_scene_change_detection =
+                        wrap(raw(self.of_scd[eye].as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN);
+                    d.optical_flow_buffer_size = FfxDimensions2D { width: dw.div_ceil(8), height: dh.div_ceil(8) };
+                    d.optical_flow_scale = FfxFloatCoords2D { x: 1.0 / dw as f32, y: 1.0 / dh as f32 };
+                }
+                d.optical_flow_block_size = 8;
+                d.camera_near = i.camera.near_plane;
+                d.camera_far = i.camera.far_plane;
+                d.camera_fov_angle_vertical = i.camera.vertical_fov;
+                d.view_space_to_meters_factor = 1.0;
+                d.frame_id = serial;
+                d.frame_time_delta = frame_ms as f32;
+                d.reset = reset;
+                d.back_buffer_transfer_function = FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+                d.min_max_luminance = [0.0, 1.0];
+                let context = self.fi[eye].as_mut().map_or(core::ptr::null_mut(), Context::ptr);
+                let result = match guarded(ffx::ffxFrameInterpolationDispatch as *const () as usize, context, (&raw const d).cast()) {
+                    Some(code) => code,
                     None => {
                         let _ = list.Close();
                         self.fault(c"FSR3 interpolation fault");
                         return;
                     }
+                };
+                self.stamp(&list, index, 3 + eye);
+                if result != FFX_OK {
+                    if self.dispatch_logs < 8 {
+                        self.dispatch_logs += 1;
+                        log(&format!("[fsr3] dispatch eye {eye} failed 0x{:08X}\n", result as u32));
+                    }
+                    ok = false;
+                    break;
                 }
             }
-            let Some(p) = self.passes.as_ref() else { return };
-            let e = &p.eyes[eye];
-            // SAFETY: plain data; all zeros is the C++ `{}`.
-            let mut d: FfxFrameInterpolationDispatchDescription = core::mem::zeroed();
-            d.command_list = command_list;
-            d.display_size = FfxDimensions2D { width: dw, height: dh };
-            d.render_size = FfxDimensions2D { width: i.width, height: i.height };
-            d.current_back_buffer = wrap(colors[eye].as_raw(), FFX_RESOURCE_STATE_COMPUTE_READ, unorm);
-            d.output = wrap(output.as_raw(), FFX_RESOURCE_STATE_UNORDERED_ACCESS, unorm);
-            d.dilated_depth = wrap(raw(e.depth.as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN);
-            d.dilated_motion_vectors = wrap(raw(e.motion.as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN);
-            d.reconstructed_prev_depth = wrap(raw(e.previous.as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN);
-            d.interpolation_rect = FfxRect2D { left: 0, top: 0, width: dw as i32, height: dh as i32 };
-            if have_flow {
-                d.optical_flow_vector = wrap(raw(self.of_vector[eye].as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN);
-                d.optical_flow_scene_change_detection =
-                    wrap(raw(self.of_scd[eye].as_ref()), FFX_RESOURCE_STATE_UNORDERED_ACCESS, DXGI_FORMAT_UNKNOWN);
-                d.optical_flow_buffer_size = FfxDimensions2D { width: dw.div_ceil(8), height: dh.div_ceil(8) };
-                d.optical_flow_scale = FfxFloatCoords2D { x: 1.0 / dw as f32, y: 1.0 / dh as f32 };
+            // Always restore both eyes' resources back to COPY_SOURCE in a single batched barrier.
+            let mut post = Vec::with_capacity(4);
+            post.push(transition_barrier(out_refs[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            post.push(transition_barrier(out_refs[1], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            post.push(transition_barrier(colors[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            if distinct_colors {
+                post.push(transition_barrier(colors[1], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE));
             }
-            d.optical_flow_block_size = 8;
-            d.camera_near = i.camera.near_plane;
-            d.camera_far = i.camera.far_plane;
-            d.camera_fov_angle_vertical = i.camera.vertical_fov;
-            d.view_space_to_meters_factor = 1.0;
-            d.frame_id = serial;
-            d.frame_time_delta = frame_ms as f32;
-            d.reset = reset;
-            d.back_buffer_transfer_function = FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
-            d.min_max_luminance = [0.0, 1.0];
-            let context = self.fi[eye].as_mut().map_or(core::ptr::null_mut(), Context::ptr);
-            let result = match guarded(ffx::ffxFrameInterpolationDispatch as *const () as usize, context, (&raw const d).cast()) {
-                Some(code) => code,
-                None => {
-                    let _ = list.Close();
-                    self.fault(c"FSR3 interpolation fault");
-                    return;
-                }
-            };
-            barrier(&list, Some(&output), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            barrier(&list, Some(colors[eye]), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            self.stamp(&list, index, 2 + eye * 2);
-            if result != FFX_OK {
-                if self.dispatch_logs < 8 {
-                    self.dispatch_logs += 1;
-                    log(&format!("[fsr3] dispatch eye {eye} failed 0x{:08X}\n", result as u32));
-                }
-                ok = false;
-                break;
-            }
+            list.ResourceBarrier(&post);
         }
         self.submit(index, &list, ok, waits, inputs);
         if !ok {
@@ -1112,43 +1176,73 @@ impl State {
         let Some((index, list)) = self.begin_list(inputs) else { return false };
         self.stamp(&list, index, 0);
         let mut ok = true;
+        let mut outputs: [Option<ID3D12Resource>; 2] = [None, None];
+        let mut dims: [(u32, u32); 2] = [(0, 0); 2];
         for eye in 0..2 {
             let i = inputs[eye].get();
             let desc = colors[eye].GetDesc();
+            dims[eye] = (desc.Width as u32, desc.Height);
             let Some(output) = self.pool_slot(device, eye, desc.Width, desc.Height) else {
                 ok = false;
                 break;
             };
+            outputs[eye] = Some(output);
             let scale = i.camera.motion_scale.map(|s| if s != 0.0 { s } else { 1.0 });
             if !self.dilate(device, &list, index * TABLES_PER_LIST + eye * 2, eye, i, scale) {
                 ok = false;
                 break;
             }
-            self.stamp(&list, index, 1 + eye * 2);
-            let motion = self.passes.as_ref().and_then(|p| p.eyes[eye].motion.clone());
+            self.stamp(&list, index, 1 + eye);
+        }
+        if ok {
+            let out_refs = [outputs[0].as_ref().unwrap(), outputs[1].as_ref().unwrap()];
+            let distinct_colors = colors[0].as_raw() != colors[1].as_raw();
+            let motions = [
+                self.passes.as_ref().and_then(|p| p.eyes[0].motion.clone()),
+                self.passes.as_ref().and_then(|p| p.eyes[1].motion.clone()),
+            ];
             let (read, uav_state, copy) =
                 (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            barrier(&list, Some(colors[eye]), copy, read);
-            barrier(&list, motion.as_ref(), uav_state, read);
-            barrier(&list, Some(&output), copy, uav_state);
-            ok = self.warp(
-                device,
-                &list,
-                index * TABLES_PER_LIST + eye * 2 + 1,
-                colors[eye],
-                motion.as_ref(),
-                &output,
-                [desc.Width as u32, desc.Height],
-                [i.width, i.height],
-                EXTRAPOLATION_FACTOR,
-            );
-            barrier(&list, Some(&output), uav_state, copy);
-            barrier(&list, motion.as_ref(), read, uav_state);
-            barrier(&list, Some(colors[eye]), read, copy);
-            self.stamp(&list, index, 2 + eye * 2);
-            if !ok {
-                break;
+            let mut pre = Vec::with_capacity(6);
+            for eye in 0..2 {
+                if eye == 0 || distinct_colors {
+                    pre.push(transition_barrier(colors[eye], copy, read));
+                }
+                if let Some(m) = motions[eye].as_ref() {
+                    pre.push(transition_barrier(m, uav_state, read));
+                }
+                pre.push(transition_barrier(out_refs[eye], copy, uav_state));
             }
+            list.ResourceBarrier(&pre);
+            for eye in 0..2 {
+                let i = inputs[eye].get();
+                ok = self.warp(
+                    device,
+                    &list,
+                    index * TABLES_PER_LIST + eye * 2 + 1,
+                    colors[eye],
+                    motions[eye].as_ref(),
+                    out_refs[eye],
+                    [dims[eye].0, dims[eye].1],
+                    [i.width, i.height],
+                    EXTRAPOLATION_FACTOR,
+                );
+                self.stamp(&list, index, 3 + eye);
+                if !ok {
+                    break;
+                }
+            }
+            let mut post = Vec::with_capacity(6);
+            for eye in 0..2 {
+                post.push(transition_barrier(out_refs[eye], uav_state, copy));
+                if let Some(m) = motions[eye].as_ref() {
+                    post.push(transition_barrier(m, read, uav_state));
+                }
+                if eye == 0 || distinct_colors {
+                    post.push(transition_barrier(colors[eye], read, copy));
+                }
+            }
+            list.ResourceBarrier(&post);
         }
         self.submit(index, &list, ok, waits, inputs);
         if !ok {
