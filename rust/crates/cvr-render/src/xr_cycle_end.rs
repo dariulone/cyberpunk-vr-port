@@ -560,6 +560,8 @@ pub(crate) unsafe fn cycle_copies(c: &mut CycleCopiesIn) -> bool {
 /// As cycle_copies; `profile` the cycle's batch or null.
 unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
     use core::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface as _;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
     // SAFETY (whole body): as the caller promises.
     unsafe {
         let view_count = c.end.view_count as usize;
@@ -621,7 +623,8 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
         // eyes' images below -- a generated frame, the other stereo modes --; a menu pauses it. The images copied on
         // another queue than the game's read only canvases that queue is done with.
         let mut hud = None;
-        crate::hud_frame::xr_cycle(c.end.allocator_index);
+        let completed = ID3D12Fence::from_raw_borrowed(&c.fence).map_or(0, |f| f.GetCompletedValue());
+        crate::hud_frame::xr_cycle(c.end.allocator_index, completed);
         if c.end.menu_rect_active {
             // One picture without a menu (MaskNative): the game shows its HUD in it, so its slots must not stay masked.
             crate::hud_frame::pause(GetMenuRectMode() == 0 && GetMenuMode() == 0);
@@ -631,7 +634,7 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
             let size = [0, 1].map(|eye| swaps.get(eye).map_or((0, 0), |s| (s.width, s.height)));
             let head = cvr_xr::head::head_at(c.end.display_time).unwrap_or(c.end.head_pose);
             let finished = c.end.copy_queue != *cvr_xr::submit_state::SUBMIT.queue.get();
-            let plan = crate::hud_frame::XrPlan::new(&head, finished, c.end.device, c.end.swap_format, size, c.end.allocator_index);
+            let plan = crate::hud_frame::XrPlan::new(&head, finished, c.end.device, c.end.swap_format, size, c.end.allocator_index, *c.fence_value + 1);
             c.end.hud = if plan.main_shown() { crate::hud_frame::MAIN_SHOWN } else { 0 };
             hud = Some(plan);
         }

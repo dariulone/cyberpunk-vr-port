@@ -343,7 +343,7 @@ impl State {
         }
     }
 
-    unsafe fn ensure_contexts(&mut self, device: &ID3D12Device, render: [u32; 2], display: [u32; 2], inverted: bool, infinite: bool) -> bool {
+    unsafe fn ensure_contexts(&mut self, device: &ID3D12Device, render: [u32; 2], display: [u32; 2], inverted: bool, infinite: bool) -> Option<bool> {
         if !self.backend_ready {
             // 2 eyes x (frame interpolation + optical flow)
             let size = ffx::ffxGetScratchMemorySizeDX12(4);
@@ -353,7 +353,7 @@ impl State {
             {
                 self.scratch = Vec::new();
                 log("[fsr3] ffxGetInterfaceDX12 failed\n");
-                return false;
+                return Some(false);
             }
             self.backend_ready = true;
         }
@@ -364,7 +364,10 @@ impl State {
             && display[0] <= self.context_display[0]
             && display[1] <= self.context_display[1]
         {
-            return true;
+            return Some(true);
+        }
+        if self.fi_valid.iter().chain(&self.of_valid).any(|&v| v) && !self.gpu_idle() {
+            return None;
         }
         let render = [render[0].max(self.context_render[0]), render[1].max(self.context_render[1])];
         let display = [display[0].max(self.context_display[0]), display[1].max(self.context_display[1])];
@@ -386,11 +389,11 @@ impl State {
                 Some(_) => {
                     log(&format!("[fsr3] frame interpolation context eye {eye} failed\n"));
                     self.destroy_contexts();
-                    return false;
+                    return Some(false);
                 }
                 None => {
                     self.fault(c"FSR3 interpolation fault");
-                    return false;
+                    return Some(false);
                 }
             }
             let mut of = FfxOpticalflowContextDescription {
@@ -403,7 +406,7 @@ impl State {
                 Some(code) => self.of_valid[eye] = code == FFX_OK,
                 None => {
                     self.fault(c"FSR3 interpolation fault");
-                    return false;
+                    return Some(false);
                 }
             }
             if !self.of_valid[eye] {
@@ -418,7 +421,7 @@ impl State {
             "[fsr3] contexts (re)created: render {}x{} display {}x{}\n",
             render[0], render[1], display[0], display[1]
         ));
-        true
+        Some(true)
     }
 
     /// Optical flow's two outputs, sized as ffxOpticalflowGetSharedResourceDescriptions documents: one vector per 8x8
@@ -427,6 +430,9 @@ impl State {
         let (w, h) = (display_w.div_ceil(8), display_h.div_ceil(8));
         let [have_w, have_h] = self.of_vector_size[eye];
         if self.of_vector[eye].is_none() || w > have_w || h > have_h {
+            if self.of_vector[eye].is_some() && !self.gpu_idle() {
+                return false;
+            }
             let (w, h) = (w.max(have_w), h.max(have_h));
             self.of_vector[eye] = texture(device, u64::from(w), h, DXGI_FORMAT_R16G16_SINT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, w!("CVR_FSR3_Flow"));
             if self.of_vector[eye].is_none() {
@@ -444,17 +450,20 @@ impl State {
     /// it held. The captures' format family, typeless as the second eye's captures are: the XR loop copies it into the
     /// swapchain image or reads it through its sRGB decode exactly like a capture.
     unsafe fn pool_slot(&mut self, device: &ID3D12Device, eye: usize, width: u64, height: u32) -> Option<ID3D12Resource> {
-        let slot = &mut self.pool[eye][self.pool_next[eye]];
-        slot.serial = 0;
-        if let Some(t) = &slot.texture {
+        let next = self.pool_next[eye];
+        self.pool[eye][next].serial = 0;
+        if let Some(t) = self.pool[eye][next].texture.clone() {
             let d = t.GetDesc();
             if d.Width == width && d.Height == height {
-                return Some(t.clone());
+                return Some(t);
             }
-            *slot = Slot::default();
+            if !self.gpu_idle() {
+                return None;
+            }
+            self.pool[eye][next] = Slot::default();
         }
         let t = texture(device, width, height, DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D12_RESOURCE_STATE_COPY_SOURCE, w!("CVR_FSR3_Interpolated"))?;
-        slot.texture = Some(t.clone());
+        self.pool[eye][next].texture = Some(t.clone());
         Some(t)
     }
 
@@ -926,7 +935,14 @@ impl State {
         let (a, b) = (inputs[0].get(), inputs[1].get());
         let color = colors[0].GetDesc();
         if !self.ensure_lists(device)
-            || !self.ensure_contexts(device, [a.width, a.height], [color.Width as u32, color.Height], a.camera.inverted, a.camera.infinite)
+            || !match self.ensure_contexts(device, [a.width, a.height], [color.Width as u32, color.Height], a.camera.inverted, a.camera.infinite) {
+                Some(ready) => ready,
+                // The GPU still holds the old contexts: resize next frame.
+                None => {
+                    self.status.skipped += 1;
+                    return;
+                }
+            }
             || !self.ensure_passes(device)
         {
             if !self.faulted {
@@ -1162,6 +1178,14 @@ impl State {
         true
     }
 
+    /// Both fences caught up: nothing queued still reads the contexts or textures.
+    fn gpu_idle(&mut self) -> bool {
+        self.poll();
+        // SAFETY: the module's live fences.
+        let busy = |f: &Option<ID3D12Fence>, value: u64| f.as_ref().is_some_and(|f| unsafe { f.GetCompletedValue() } < value);
+        !busy(&self.fence, self.fence_value) && !busy(&self.consumer_fence, self.consumer_value)
+    }
+
     fn poll(&mut self) {
         let Some(fence) = &self.fence else { return };
         // SAFETY: the module's live fence.
@@ -1187,10 +1211,7 @@ impl State {
         if self.layout.is_none() {
             return true;
         }
-        self.poll();
-        // SAFETY: the module's live fences.
-        let busy = |f: &Option<ID3D12Fence>, value: u64| f.as_ref().is_some_and(|f| unsafe { f.GetCompletedValue() } < value);
-        if busy(&self.fence, self.fence_value) || busy(&self.consumer_fence, self.consumer_value) {
+        if !self.gpu_idle() {
             return false;
         }
         // SAFETY: the GPU is done with every context and resource.

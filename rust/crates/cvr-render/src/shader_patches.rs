@@ -685,6 +685,22 @@ fn build(e: &Entry, inner: &mut Inner, params: Params) -> *mut c_void {
     a32(if twin.is_null() { c.ham_failed } else { c.ham_built }).fetch_add(1, Ordering::Relaxed);
     twin
 }
+thread_local! {
+    /// The HRESULT of the twin creation this thread just ran (set by pso_twins::twin_made).
+    static TWIN_HR: core::cell::Cell<Option<i32>> = const { core::cell::Cell::new(None) };
+}
+pub(crate) fn note_twin_hr(hr: HRESULT) {
+    TWIN_HR.set(Some(hr.0));
+}
+/// Counts a group's twin as built or failed; a group's first failure is logged with its HRESULT.
+fn count_twin(group: usize, twin: *mut c_void) {
+    let g = &counters().groups[group];
+    let first = a32(if twin.is_null() { g.failed } else { g.built }).fetch_add(1, Ordering::Relaxed) == 0;
+    if twin.is_null() && first {
+        let hr = TWIN_HR.get().map_or("unknown".to_string(), |h| format!("0x{:08X}", h as u32));
+        cvr_host::log!("[shader-twins] group {} twin PSO creation failed hr={} -- original pipeline kept\n", FOLDERS[group].0, hr);
+    }
+}
 /// The one twin of a fixed patch (or a hidden-area patch's fallback), created once. Its creation is queued to a twin
 /// worker when the original pipeline is created (register); a bind before the worker is done waits for it under the
 /// entry's lock, or makes the twin itself if the worker has not started it. Under engine stereo the original pipeline
@@ -699,9 +715,9 @@ fn fixed_twin(e: &Entry, container: &[u8], group: usize) -> *mut c_void {
     if e.fixed_done.load(Ordering::Relaxed) != 0 {
         return e.fixed_twin.load(Ordering::Acquire);
     }
+    TWIN_HR.set(None);
     let twin = inner.create.as_ref().map_or(core::ptr::null_mut(), |c| c.create(container));
-    let g = &counters().groups[group];
-    a32(if twin.is_null() { g.failed } else { g.built }).fetch_add(1, Ordering::Relaxed);
+    count_twin(group, twin);
     e.fixed_twin.store(twin, Ordering::Release);
     e.fixed_done.store(1, Ordering::Release);
     twin
@@ -717,9 +733,9 @@ fn create_alternate(e: &Entry) -> *mut c_void {
     let inner = lock(&e.inner);
     if e.alternate_done.load(Ordering::Relaxed) == 0 {
         if let Some(create) = inner.create.as_ref() {
+            TWIN_HR.set(None);
             let twin = create.create(&e.patch.alternate);
-            let g = &counters().groups[group];
-            a32(if twin.is_null() { g.failed } else { g.built }).fetch_add(1, Ordering::Relaxed);
+            count_twin(group, twin);
             e.alternate_twin.store(twin, Ordering::Release);
         }
     }

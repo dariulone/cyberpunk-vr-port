@@ -1,16 +1,15 @@
 //! The XR manager's frame objects (formerly members of the C++ OpenXRManager singleton, handed to the Rust cycle by
 //! src/Runtimes/OpenXRFrameLoop.cpp's cvr_cpp_xr_frame_objects): the frame generation's stats overlay and the settings
 //! panel. Made on first use in the C++ members' order (the overlay, the panel);
-//! destroyed at the DLL's exit in the reverse order, followed by the stereo depth renderer's shutdown that the manager's
-//! depth member ran (the singleton's destructor, registered the same way when it was first built).
+//! left to the process at the DLL's exit (the unload released their D3D12 objects while the device lived; anything left
+//! would be released into AMD's freed driver memory), followed by the stereo depth renderer's shutdown that the
+//! manager's depth member ran (the singleton's destructor, registered the same way when it was first built).
 use core::ffi::c_void;
 use std::sync::OnceLock;
 
 unsafe extern "C" {
     fn cvr_xr_framegen_overlay_new() -> *mut c_void;
-    fn cvr_xr_framegen_overlay_free(overlay: *mut c_void);
     fn cvr_vrui_panel_new() -> *mut c_void;
-    fn cvr_vrui_panel_free(panel: *mut c_void);
     /// depth_layer.rs: the stereo depth renderer freed.
     fn cvr_xr_depth_shutdown();
     /// The CRT's: runs `callback` at the DLL's exit, after what was registered later.
@@ -36,13 +35,8 @@ fn objects() -> &'static Objects {
 }
 
 extern "C" fn destroy() {
-    let Some(objects) = OBJECTS.get() else { return };
-    // SAFETY: the objects made above, freed once at the DLL's exit.
-    unsafe {
-        cvr_vrui_panel_free(objects.settings_panel as *mut c_void);
-        cvr_xr_framegen_overlay_free(objects.framegen_overlay as *mut c_void);
-        cvr_xr_depth_shutdown();
-    }
+    // SAFETY: the renderer's own free, once at the DLL's exit.
+    unsafe { cvr_xr_depth_shutdown() };
 }
 
 /// The frame objects for the cycle (xr_manager_loop.rs) and the shutdown (xr_manager_shutdown.rs).

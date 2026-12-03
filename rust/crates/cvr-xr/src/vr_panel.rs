@@ -461,7 +461,7 @@ impl Panel {
             < 0
             || count == 0
         {
-            self.shutdown();
+            self.shutdown(false);
             return false;
         }
         let mut images: Vec<xr::SwapchainImageD3D12KHR> = (0..count)
@@ -503,7 +503,7 @@ impl Panel {
             };
         self.images = images.iter().map(|i| i.texture).collect();
         if !ok {
-            self.shutdown();
+            self.shutdown(false);
             return false;
         }
         let _ = self.list.as_ref().expect("made above").Close();
@@ -511,7 +511,7 @@ impl Panel {
     }
 
     /// The latest canvas copied into the next swapchain image (when it changed, and the last copy completed), on the
-    /// producer's queue under the image submission mutex.
+    /// runtime's queue after the canvas's fence, under the image submission mutex.
     unsafe fn copy(
         &mut self,
         source: &Arc<Canvas>,
@@ -577,8 +577,15 @@ impl Panel {
             }
             && list.Close().is_ok();
         if recorded {
+            let producer = {
+                let s = source.sync();
+                s.fence.clone().map(|f| (f, s.value))
+            };
             let rt = &*RUNTIME.load(Acquire);
             (rt.submission_lock)();
+            if let Some((producer, value)) = producer {
+                let _ = queue.Wait(&producer, value);
+            }
             let lists = [Some(
                 list.cast::<ID3D12CommandList>().expect("a command list"),
             )];
@@ -611,7 +618,7 @@ impl Panel {
     ) -> *const xr::CompositionLayerBaseHeader {
         self.ray_visible = false;
         if !vrui::cvr_vrui_visible() {
-            self.shutdown();
+            self.shutdown(false);
             return core::ptr::null();
         }
         let mut view: vrui::View = core::mem::zeroed();
@@ -625,13 +632,20 @@ impl Panel {
         let Some(source) = pool().latest.clone() else {
             return core::ptr::null();
         };
-        // Same queue as the producer. Hold its lease until this copy has completed.
+        // The copy GPU-waits for the canvas's draw (a runtime queue of its own runs beside the game's) and holds the
+        // canvas until it has completed.
         if self.swapchain == xr::Swapchain::NULL && !self.create(session, device) {
             return core::ptr::null();
         }
         if self.completed() >= self.fence_value {
             self.flight = None;
-            if self.last_serial != source.sync().serial || self.acquired {
+            // Once a panel frame is already published, wait until the newer ImGui canvas has
+            // finished drawing on the game's queue before copying: issuing runtime_queue.Wait
+            // behind an in-flight game frame stalls the 90 Hz XR compositor queue whenever the
+            // VR menu is open.
+            if (self.last_serial != source.sync().serial || self.acquired)
+                && (!self.published || !source.busy())
+            {
                 self.copy(&source, device, queue);
             }
         }
@@ -744,8 +758,17 @@ impl Panel {
     }
 
     /// Panel::Shutdown: the swapchain and the copy's objects let go once the last copy completed (an acquired image
-    /// released first); the canvases cleared.
-    pub unsafe fn shutdown(&mut self) {
+    /// released first); the canvases cleared. `unload`: the last copy waited for (up to 500 ms), the objects let go even
+    /// when the image cannot be released, and the blitter too.
+    pub unsafe fn shutdown(&mut self, unload: bool) {
+        if unload {
+            for _ in 0..250 {
+                if self.fence.is_none() || self.completed() >= self.fence_value {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
         if self.fence.is_some() && self.completed() < self.fence_value {
             return;
         }
@@ -755,17 +778,19 @@ impl Panel {
                 next: core::ptr::null(),
                 timeout: xr::Duration::from_nanos(0),
             };
-            if xrWaitSwapchainImage(self.swapchain, &wait) != xr::Result::SUCCESS {
-                return;
-            }
             let release = xr::SwapchainImageReleaseInfo {
                 ty: xr::StructureType::SWAPCHAIN_IMAGE_RELEASE_INFO,
                 next: core::ptr::null(),
             };
-            if xrReleaseSwapchainImage(self.swapchain, &release).into_raw() < 0 {
+            let released = xrWaitSwapchainImage(self.swapchain, &wait) == xr::Result::SUCCESS
+                && xrReleaseSwapchainImage(self.swapchain, &release).into_raw() >= 0;
+            if !released && !unload {
                 return;
             }
             self.acquired = false;
+        }
+        if unload {
+            self.blit.shutdown();
         }
         if self.swapchain != xr::Swapchain::NULL {
             xrDestroySwapchain(self.swapchain);
@@ -837,6 +862,6 @@ pub unsafe extern "C" fn cvr_vrui_panel_ray(
 pub unsafe extern "C" fn cvr_vrui_panel_shutdown(panel: *mut Panel) {
     // SAFETY: as the caller promises.
     if let Some(p) = unsafe { panel.as_mut() } {
-        unsafe { p.shutdown() }
+        unsafe { p.shutdown(true) }
     }
 }

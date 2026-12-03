@@ -45,17 +45,13 @@ fn motion_pixel_bytes(format: DXGI_FORMAT) -> u32 {
         _ => 0,
     }
 }
-unsafe fn barrier(
-    list: &ID3D12GraphicsCommandList,
+unsafe fn transition_barrier(
     resource: &ID3D12Resource,
     a: D3D12_RESOURCE_STATES,
     b: D3D12_RESOURCE_STATES,
     subresource: u32,
-) {
-    if a == b {
-        return;
-    }
-    let v = D3D12_RESOURCE_BARRIER {
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -66,8 +62,7 @@ unsafe fn barrier(
                 StateAfter: b,
             }),
         },
-    };
-    list.ResourceBarrier(&[v]);
+    }
 }
 fn device_of<T: Interface>(object: &T) -> Option<ID3D12Device> {
     let child: ID3D12DeviceChild = object.cast().ok()?;
@@ -203,20 +198,26 @@ pub unsafe extern "C" fn cvr_gpu_framegen_copy_input(
                 Err(_) => return false,
             }
         }
-    } else if let Some(t) = target.as_ref() {
-        barrier(
-            list,
-            t,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-        );
     }
     let Some(copy) = target.as_ref() else {
         return false;
     };
     let state = D3D12_RESOURCE_STATES(tag.state as i32);
-    barrier(list, source, state, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
+    let mut pre = Vec::with_capacity(2);
+    if !recreate {
+        pre.push(transition_barrier(
+            copy,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        ));
+    }
+    if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+        pre.push(transition_barrier(source, state, D3D12_RESOURCE_STATE_COPY_SOURCE, 0));
+    }
+    if !pre.is_empty() {
+        list.ResourceBarrier(&pre);
+    }
     let src = D3D12_TEXTURE_COPY_LOCATION {
         pResource: core::mem::transmute_copy(source),
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -239,15 +240,20 @@ pub unsafe extern "C" fn cvr_gpu_framegen_copy_input(
         bottom: tag.y + height,
         back: 1,
     };
-    list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&bounds));
-    barrier(list, source, D3D12_RESOURCE_STATE_COPY_SOURCE, state, 0);
-    barrier(
-        list,
+    // a depth copy of the whole subresource takes no box
+    let whole = tag.kind == 0 && tag.x == 0 && tag.y == 0 && width as u64 == desc.Width && height == desc.Height;
+    list.CopyTextureRegion(&dst, 0, 0, 0, &src, if whole { None } else { Some(&bounds) });
+    let mut post = Vec::with_capacity(2);
+    if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+        post.push(transition_barrier(source, D3D12_RESOURCE_STATE_COPY_SOURCE, state, 0));
+    }
+    post.push(transition_barrier(
         copy,
         D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-    );
+    ));
+    list.ResourceBarrier(&post);
     if tag.kind == 0 {
         *out.width = width;
         *out.height = height;
