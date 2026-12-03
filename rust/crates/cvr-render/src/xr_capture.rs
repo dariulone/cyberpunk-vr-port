@@ -687,6 +687,86 @@ fn copy_eye_half(
     unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&region)) };
 }
 
+/// THE CAPTURE'S COPY AND ITS CAS IN ONE. With CAS on (`xr_sharpmix` > 0) the submission used to filter each captured
+/// image in place: the backbuffer (or its half) copied into the image, the image copied again into the pass's scratch,
+/// drawn back over itself. A picture that is the backbuffer's bits and nothing else -- MAIN's snapshot, engine stereo's
+/// second half -- is instead copied straight into the scratch and drawn onto the image here, one full-size copy fewer:
+/// the scratch holds the same bits either way, so the picture is the same. The submission skips what was filtered here.
+/// A picture something is drawn onto after its copy (VRCAM's eye: HUD, outline, dot, overlay, intro) keeps the old
+/// order, as does any image this cannot filter (the caller then copies as before).
+#[derive(Clone, Copy, Default)]
+struct CasFuse {
+    /// GetVrSharpmix() and GetVrSharpness() for this capture (0: no CAS).
+    amount: f32,
+    sharpness: f32,
+    /// The images already filtered (0: none).
+    snapshot: usize,
+    slot: usize,
+}
+thread_local! {
+    static CAS_FUSE: core::cell::Cell<CasFuse> = const { core::cell::Cell::new(CasFuse { amount: 0.0, sharpness: 0.0, snapshot: 0, slot: 0 }) };
+}
+/// Clears the capture's CAS plan when the capture ends, whichever way it leaves.
+struct CasFuseScope;
+impl CasFuseScope {
+    fn begin(amount: f32, sharpness: f32) -> CasFuseScope {
+        CAS_FUSE.with(|f| f.set(CasFuse { amount, sharpness, snapshot: 0, slot: 0 }));
+        CasFuseScope
+    }
+}
+impl Drop for CasFuseScope {
+    fn drop(&mut self) {
+        CAS_FUSE.with(|f| f.set(CasFuse::default()));
+    }
+}
+/// The destination-sized region of `src` at column `x` (in COPY_SOURCE) copied and CAS-filtered onto `dst` (in
+/// COPY_DEST, left there), as the submission would have filtered `dst` after a plain copy (`halves`: its split). `size`:
+/// the region the plain copy took, which must be the whole of `dst`. False records nothing: CAS off for this capture,
+/// or an image the pass cannot take.
+///
+/// # Safety
+/// A recording list and live resources; `device` an ID3D12Device.
+unsafe fn copy_sharpened(
+    list: &ID3D12GraphicsCommandList,
+    device: *mut c_void,
+    src: &ID3D12Resource,
+    x: u32,
+    dst: &ID3D12Resource,
+    size: (u32, u32),
+    halves: bool,
+) -> bool {
+    let plan = CAS_FUSE.with(|f| f.get());
+    if !(plan.amount > 0.0) {
+        return false;
+    }
+    // SAFETY (whole body): as the caller promises; the pass lives as long as the capture's resources.
+    unsafe {
+        let desc = dst.GetDesc();
+        if desc.Width != u64::from(size.0) || desc.Height != size.1 {
+            return false;
+        }
+        let pass = crate::xr_capture_state::sharpen_pass().cast::<cvr_gpu::sharpen_pass::Pass>();
+        let Some(p) = pass.as_ref() else { return false };
+        if !cvr_gpu::sharpen_pass::cvr_gpu_sharpen_pass_ensure(pass, device, desc.Format.0, desc.Width as u32, desc.Height) {
+            return false;
+        }
+        let split = if halves { (desc.Width / 2) as u32 } else { 0 };
+        p.record_from(list, src, x, dst, D3D12_RESOURCE_STATE_COPY_DEST, plan.sharpness, plan.amount, split)
+    }
+}
+/// Notes an image `copy_sharpened` filtered, for the submission to skip.
+fn note_sharpened(snapshot: bool, image: *mut c_void) {
+    CAS_FUSE.with(|f| {
+        let mut plan = f.get();
+        if snapshot {
+            plan.snapshot = image as usize;
+        } else {
+            plan.slot = image as usize;
+        }
+        f.set(plan);
+    });
+}
+
 /// The capture's pictures, on its list after the lobby's intro went into the backbuffer: MAIN's eye copied into its
 /// snapshot slot -- the menu's window squeezed into it, or the loading screen hung in the dark, or the backbuffer's half
 /// (engine stereo) or the whole of it; then the boot's notice made the window's own picture once the eyes have it; then
@@ -831,7 +911,20 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
             }
         }
         if !squeezed {
-            if c.engine_stereo {
+            // A whole-backbuffer copy is CopyResource's: the same size, or no fused CAS either.
+            // The region the plain copy takes: the eye's half, or the whole backbuffer (CopyResource's: the same size).
+            let (x, size) = if c.engine_stereo {
+                (half_x(main), (eye_w, eye_h))
+            } else {
+                // SAFETY: a live resource.
+                let d = unsafe { bb.GetDesc() };
+                (0, (d.Width as u32, d.Height))
+            };
+            // SAFETY: a recording list and live resources, the capture's device.
+            if unsafe { copy_sharpened(list, s.device, bb, x, snapshot, size, c.split) }
+            {
+                note_sharpened(true, c.snapshot);
+            } else if c.engine_stereo {
                 copy_eye_half(list, snapshot, bb, half_x(main), eye_w, eye_h);
             } else {
                 // SAFETY: a recording list and live resources.
@@ -1023,7 +1116,12 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
             ];
             // SAFETY: a recording list.
             unsafe { list.ResourceBarrier(&there) };
-            copy_eye_half(list, slot, bb, half_x(main ^ 1), eye_w, eye_h);
+            // SAFETY: a recording list and live resources, the capture's device.
+            if unsafe { copy_sharpened(list, s.device, bb, half_x(main ^ 1), slot, (eye_w, eye_h), false) } {
+                note_sharpened(false, slot_raw);
+            } else {
+                copy_eye_half(list, slot, bb, half_x(main ^ 1), eye_w, eye_h);
+            }
             let back = [
                 transition(
                     bb,
@@ -1307,7 +1405,15 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
             } else {
                 core::ptr::null_mut()
             };
+            // The pictures filtered while copying them out of the backbuffer (copy_sharpened) are not filtered again.
+            let fused = CAS_FUSE.with(|f| f.replace(CasFuse::default()));
             for color in [c.snapshot, eye_slot] {
+                if !color.is_null()
+                    && ((color == c.snapshot && fused.snapshot == color as usize)
+                        || (color == eye_slot && fused.slot == color as usize))
+                {
+                    continue;
+                }
                 let Some(resource) = ID3D12Resource::from_raw_borrowed(&color) else {
                     continue;
                 };
@@ -2334,6 +2440,8 @@ unsafe fn frame_body(
             loading_window: false,
             afw_warped: false,
         };
+        // The CAS this capture applies, for the pictures to fuse with their copies (cleared when the capture ends).
+        let _cas = CasFuseScope::begin(c.cas_amount, c.sharpness);
         cvr_xr_capture_pictures(&pictures, &mut out);
         if out.status < 0 {
             let _ = list.Close();
