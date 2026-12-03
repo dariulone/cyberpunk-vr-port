@@ -28,6 +28,31 @@ const MAX_RECTS_PER_CLEAR: usize = 64;
 /// hidden area with this much of the radius to spare for filters reading neighbours.
 const SHADER_MARGIN: f32 = 0.02;
 
+/// Live switch (default 0): 1 masks the scene depth under engine stereo too, for an A/B of the artefact below.
+///
+/// Under engine stereo the depth mask stays off. The near plane keeps the G-buffer from ever being written in the
+/// hidden cells, so they keep whatever the aliased transient memory held before. Per view, the patched shaders
+/// (ConeAO writing AO = 1, the fog overlay discarding) kept that memory from reaching the visible pixels. Under engine
+/// stereo those patches are off (shader_patches returns the original pipeline, publish_shader_ellipse is skipped), so
+/// ConeAO, SSS and the other passes that do not test depth for sky read the stale G-buffer. On RDNA 3 that memory can hold
+/// NaN bit patterns (the likely reading of the capture, not yet proven by a readback), and blurs, bloom and FSR history carry them into the visible image: the cyan/white blow-up in the
+/// left eye's bottom-left corner (build/amd-deep-audit/live-bike/bike_uncapped_ham1.jpg). The rectangle clears also
+/// cost more than they save there (+0.17 ms SetRenderTargetsGBuffer, +0.09 InitVelocityBuffer, +0.03 RenderBackground
+/// against -0.27 RenderLightBuffers; 22.70 vs 21.85 ms in all, one profile each). A far-plane-only reset is no way out:
+/// it still pays a rectangle clear at every exit from DEPTH_WRITE, and geometry would write stencil in cells that read as
+/// sky by depth, so a pass classifying by stencil would rebuild positions at depth 0. Under engine stereo the hidden area acts
+/// only through rate_foveation's coarse hidden tiles, which change no data the later passes read.
+#[no_mangle]
+pub static CyberpunkVR_HiddenAreaStereoDepth: AtomicU32 = AtomicU32::new(0);
+/// Whether the scene depth is masked: always per view, under engine stereo only with the A/B switch.
+pub fn depth_mask_on(engine_stereo: bool, stereo_depth: u32) -> bool {
+    !engine_stereo || stereo_depth != 0
+}
+fn depth_mask(r: &Runtime) -> bool {
+    // SAFETY: the attached read.
+    depth_mask_on(unsafe { (r.engine_stereo)() }, CyberpunkVR_HiddenAreaStereoDepth.load(Ordering::Relaxed))
+}
+
 /// One distinct native depth clear (CyberpunkVR_HiddenAreaClearLog).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -425,10 +450,25 @@ fn frustum_eye(r: &Runtime, eye: i32) -> Option<(Fov, Fov)> {
 }
 /// Engine stereo: the cells of each eye in its half of the `w` x `h` target (the left half the left eye), each eye
 /// through its own frustum.
+/// The cells of both eyes side by side in a `w` x `h` target: each eye's cells built in its own `w / 2` half (the left
+/// half the left eye) and none crossing the seam.
+pub fn side_by_side_rects(frusta: &[(Fov, Fov); 2], visible: [hidden_area::Visible; 2], w: u32, h: u32) -> Vec<Rect> {
+    let eye = w / 2;
+    let mut all = Vec::new();
+    for (e, (fov, rendered)) in frusta.iter().enumerate() {
+        let shift = (e as u32 * eye) as i32;
+        all.extend(hidden_area::build_rects_in(fov, visible[e], eye, h, rendered, CELL, MARGIN).into_iter().map(|q| Rect {
+            left: q.left + shift,
+            top: q.top,
+            right: q.right + shift,
+            bottom: q.bottom,
+        }));
+    }
+    all
+}
 fn stereo_rects(r: &Runtime, w: u32, h: u32) -> Option<Arc<Vec<Rect>>> {
     let frusta = [frustum_eye(r, 0)?, frustum_eye(r, 1)?];
     let (radius, outlines) = shape_key(r);
-    let eye = w / 2;
     let mut guard = lock(&RECTS);
     let rects = guard.get_or_insert_with(Rects::default);
     let stale = rects.stereo.as_ref().is_none_or(|c| {
@@ -439,19 +479,9 @@ fn stereo_rects(r: &Runtime, w: u32, h: u32) -> Option<Arc<Vec<Rect>>> {
             || (0..2).any(|e| !same_fov(&c.frusta[e].0, &frusta[e].0) || !same_fov(&c.frusta[e].1, &frusta[e].1))
     });
     if stale {
-        let mut all = Vec::new();
-        for (e, (fov, rendered)) in frusta.iter().enumerate() {
-            let shift = (e as u32 * eye) as i32;
-            let lens = outline(r, e);
-            let visible = lens.as_deref().map_or(hidden_area::Visible::Ellipse(radius), |p| hidden_area::Visible::Outline(p));
-            all.extend(hidden_area::build_rects_in(fov, visible, eye, h, rendered, CELL, MARGIN).into_iter().map(|q| Rect {
-                left: q.left + shift,
-                top: q.top,
-                right: q.right + shift,
-                bottom: q.bottom,
-            }));
-        }
-        let built = Arc::new(all);
+        let lenses = [outline(r, 0), outline(r, 1)];
+        let visible = |e: usize| lenses[e].as_deref().map_or(hidden_area::Visible::Ellipse(radius), |p| hidden_area::Visible::Outline(p));
+        let built = Arc::new(side_by_side_rects(&frusta, [visible(0), visible(1)], w, h));
         let hidden = (100.0 * hidden_area::coverage(&built, w, h)) as f32;
         LAST_HIDDEN[0].store(hidden.to_bits(), Ordering::Relaxed);
         rects.stereo = Some(StereoCache { width: w, height: h, radius, outlines, frusta, rects: built });
@@ -547,7 +577,7 @@ unsafe fn clear_hidden(
     depth: f32,
 ) -> bool {
     let Some(clear) = clear else { return false };
-    if !(0..=1).contains(&side) || !enabled(r) || (r.menu_mode)() {
+    if !(0..=1).contains(&side) || !enabled(r) || (r.menu_mode)() || !depth_mask(r) {
         return false;
     }
     let raw = resource as *mut c_void;
@@ -743,6 +773,7 @@ pub unsafe extern "C" fn cvr_hidden_area_after_depth_clear(
         && t.height >= 256
         && (t.width as f32 / t.height as f32 - aspect).abs() <= 0.02 * aspect
         && (only == 0 || only == node)
+        && depth_mask(r)
         && !(r.menu_mode)();
     if masked {
         let cover = rects_for(r, side as usize, t.width, t.height).filter(|c| !c.is_empty());
@@ -1054,6 +1085,61 @@ pub unsafe extern "C-unwind" fn cvr_ha_frustum(own: *const [f32; 4], window: *co
             true
         }
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod stereo_tests {
+    use super::{depth_mask_on, side_by_side_rects, Fov};
+    use crate::hidden_area::{hidden, Visible};
+
+    #[test]
+    fn engine_stereo_leaves_the_depth_alone() {
+        assert!(depth_mask_on(false, 0) && depth_mask_on(false, 1), "per view: masked as before");
+        assert!(!depth_mask_on(true, 0), "engine stereo: no depth mask by default");
+        assert!(depth_mask_on(true, 1), "the A/B switch");
+    }
+
+    /// Quest 3-like asymmetric eyes, the right the left mirrored.
+    fn eyes() -> [(Fov, Fov); 2] {
+        let left = Fov { left: (-0.942f32).tan(), right: 0.698f32.tan(), up: 0.778f32.tan(), down: (-0.954f32).tan() };
+        let right = Fov { left: -left.right, right: -left.left, ..left };
+        [(left, left), (right, right)]
+    }
+
+    #[test]
+    fn each_eye_keeps_to_its_own_half() {
+        let (w, h) = (2160u32, 1168u32);
+        let f = eyes();
+        let r = side_by_side_rects(&f, [Visible::Ellipse(100.0); 2], w, h);
+        assert!(!r.is_empty());
+        let half = (w / 2) as i32;
+        for q in &r {
+            assert!(q.left < q.right && q.top < q.bottom && q.top >= 0 && q.bottom <= h as i32, "{q:?}");
+            assert!(q.right <= half || q.left >= half, "a rectangle over the seam: {q:?}");
+            assert!(q.left >= 0 && q.right <= w as i32);
+        }
+        // Mirrored eyes, mirrored cells: the left half's hidden pixels reflected are the right half's.
+        let covered = |x: i32, y: i32| r.iter().any(|q| x >= q.left && x < q.right && y >= q.top && y < q.bottom);
+        let mut left_pixels = 0;
+        for y in (0..h as i32).step_by(7) {
+            for x in (0..half).step_by(5) {
+                assert_eq!(covered(x, y), covered(2 * half - 1 - x, y), "({x}, {y})");
+                left_pixels += covered(x, y) as i32;
+            }
+        }
+        assert!(left_pixels > 0);
+        // Every masked pixel of either eye is hidden in that eye's own frustum (the bottom-left corner included).
+        for (e, (fov, rendered)) in f.iter().enumerate() {
+            for q in r.iter().filter(|q| (q.left >= half) == (e == 1)) {
+                for (px, py) in [(q.left, q.top), (q.right - 1, q.bottom - 1), (q.left, q.bottom - 1), (q.right - 1, q.top)] {
+                    let lx = (px - e as i32 * half) as f32 + 0.5;
+                    let tx = rendered.left + lx / half as f32 * (rendered.right - rendered.left);
+                    let ty = rendered.up - (py as f32 + 0.5) / h as f32 * (rendered.up - rendered.down);
+                    assert!(hidden(fov, 100.0, tx, ty), "eye {e} pixel ({px}, {py}) masked but visible");
+                }
+            }
+        }
     }
 }
 
