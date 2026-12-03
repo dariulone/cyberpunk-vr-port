@@ -517,6 +517,13 @@ pub struct Creator {
 // SAFETY: the C++ callable is used under the entry's mutex only, and freed once.
 unsafe impl Send for Creator {}
 impl Creator {
+    /// A creator from its parts (the same contract as cvr_shader_patches_register's).
+    ///
+    /// # Safety
+    /// `call` and `free` are valid for `ctx`; the creator owns `ctx` and frees it once, when dropped.
+    pub(crate) unsafe fn from_raw(ctx: *mut c_void, call: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void, free: unsafe extern "C" fn(*mut c_void)) -> Creator {
+        Creator { ctx, call, free }
+    }
     fn create(&self, code: &[u8]) -> *mut c_void {
         // SAFETY: the C++ callable with bytes that outlive the call.
         unsafe { (self.call)(self.ctx, code.as_ptr(), code.len()) }
@@ -948,6 +955,16 @@ fn queue_twin(job: TwinJob) {
     lock(&TWIN_JOBS).push_back(job);
     TWIN_WAKE.notify_one();
 }
+/// A job whose pipeline is gone: the job holds the entry's only reference (the pipeline's private data held another
+/// until the pipeline was released; register's own is dropped before it returns), so no bind will ask for its twin
+/// and its compile is skipped. A loading screen's short-lived pipelines no longer hold up the twins wanted next.
+/// With two jobs on one entry neither is skipped (two references): a compile more, never one less.
+fn orphaned(job: &TwinJob) -> bool {
+    let entry = match job {
+        TwinJob::Fixed { entry, .. } | TwinJob::Alternate(entry) => entry,
+    };
+    entry.refs.load(Ordering::Acquire) == 1
+}
 fn twin_worker() {
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
     // SAFETY: this thread's own priority.
@@ -962,6 +979,9 @@ fn twin_worker() {
                 jobs = TWIN_WAKE.wait(jobs).unwrap_or_else(|p| p.into_inner());
             }
         };
+        if orphaned(&job) {
+            continue; // dropping the job frees the entry and its description
+        }
         match job {
             TwinJob::Fixed { entry, container, group, drop_description } => {
                 fixed_twin(&entry, container, group);
@@ -981,6 +1001,13 @@ fn twin_worker() {
 
 pub fn has_patch(code: &[u8]) -> bool {
     patch_for(code).is_some()
+}
+/// A shader's patch, as the device hooks look it up: one FNV-1a pass over the stage's bytes serves both the question
+/// (has_patch) and the registration (register_patch), where has_patch then register hashed the stage twice.
+#[derive(Clone, Copy)]
+pub(crate) struct PatchRef(&'static Patch);
+pub(crate) fn patch_of(code: &[u8]) -> Option<PatchRef> {
+    patch_for(code).map(PatchRef)
 }
 /// LibraryTwin: the stereo_rt twin of a state object's DXIL library while that group is on.
 pub fn library_twin(code: &[u8]) -> Option<&'static [u8]> {
@@ -1019,6 +1046,11 @@ pub fn fixed_vertex_twin(code: &[u8]) -> Option<&'static [u8]> {
 /// Register: `original` was created with `code`; `create` rebuilds its description around a twin's bytecode.
 pub fn register(original: &ID3D12PipelineState, code: &[u8], create: Creator) {
     let Some(patch) = patch_for(code) else { return };
+    register_patch(original, PatchRef(patch), create);
+}
+/// Register with the patch already looked up (patch_of).
+pub(crate) fn register_patch(original: &ID3D12PipelineState, patch: PatchRef, create: Creator) {
+    let patch = patch.0;
     let addr = original.as_raw() as usize;
     let entry = EntryRef::new(addr, patch, create);
     {
