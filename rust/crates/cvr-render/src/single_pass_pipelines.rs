@@ -144,7 +144,7 @@ unsafe fn decide_twins(device: &ID3D12Device) {
             match (allowed, forced) {
                 (true, true) => "on (CVR_SINGLE_PASS_TWINS=1)",
                 (true, false) => "on",
-                _ => "off (Radeon: each eye drawn on its own; CVR_SINGLE_PASS_TWINS=1 turns them on)",
+                _ => "off (Radeon: single-pass disabled; CVR_SINGLE_PASS_TWINS=1 turns them on)",
             }
         ));
     }
@@ -165,6 +165,9 @@ pub unsafe extern "C" fn cvr_single_pass_root_created(
         return;
     }
     decide_twins(device);
+    if TWINS_ALLOWED.load(Acquire) == 0 {
+        return;
+    }
     let mut raw: *mut c_void = core::ptr::null_mut();
     if D3D12CreateVersionedRootSignatureDeserializer(
         blob,
