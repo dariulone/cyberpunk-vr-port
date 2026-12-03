@@ -61,6 +61,7 @@ fn shutdown() {
     unsafe {
         cvr_haptics_clear();
         cvr_foveated_dlss_shutdown();
+        crate::foveated_fsr::shutdown();
         cvr_vrs_shutdown();
         cvr_xr_remove_simulator_recenter();
     }

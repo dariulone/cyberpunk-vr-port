@@ -1791,7 +1791,18 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             b"Off\0Quality\0Balanced\0Performance\0\0",
         );
         ui::tooltip(c"The center follows game DLSS/DLAA. Peripheral DLAA uses 100%% / 75%% / 50%% of the game's render resolution.");
-        ui::begin_disabled(foveated.mode == 0);
+        let mut fsr_mode = crate::foveated_fsr::mode();
+        if ui::combo_z(
+            c"FSR peripheral quality",
+            &mut fsr_mode,
+            b"Off\0Quality\0Balanced\0Performance\0\0",
+        ) {
+            crate::foveated_fsr::set_mode(fsr_mode);
+            changed = true;
+        }
+        ui::tooltip(c"For AMD FSR 3/4 (FidelityFX). The center uses full FSR quality; the periphery uses 100%% / 75%% / 50%% of the game's render resolution. Shares the region controls below. If started Off, toggle FSR in Video settings or restart to activate.");
+        let any_foveated = foveated.mode != 0 || fsr_mode != 0;
+        ui::begin_disabled(!any_foveated);
         let mut region_tracking = i32::from(crate::eye_gaze::get_settings().enabled != 0);
         if ui::combo_z(
             c"Region tracking",
@@ -1852,15 +1863,21 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         }
         changed |= ui::checkbox(c"Show region boundary", &mut foveated.show_boundary);
         ui::end_disabled();
+        let fsr_status = crate::foveated_fsr::status();
         // SAFETY: plain numbers and a C string, all written by the call.
         let mut status: crate::foveated_dlss::Status = unsafe { core::mem::zeroed() };
         // SAFETY: a status to fill.
         unsafe { crate::foveated_dlss::cvr_foveated_dlss_status(&mut status) };
-        ui::text_disabled(
-            c"%s",
-            &[Arg::S(status.text.as_ptr() as *const core::ffi::c_char)],
-        );
-        if foveated.mode != 0 && region_tracking != 0 {
+        if foveated.mode != 0 || !fsr_status.engine_present {
+            ui::text_disabled(
+                c"%s",
+                &[Arg::S(status.text.as_ptr() as *const core::ffi::c_char)],
+            );
+        }
+        if fsr_mode != 0 || fsr_status.engine_present {
+            ui::text_disabled(c"%s", &[Arg::S(fsr_status.text.as_ptr())]);
+        }
+        if any_foveated && region_tracking != 0 {
             let gaze_msg = match gaze_status.state {
                 crate::eye_gaze::TrackingState::Active => c"Eye gaze: Active (OpenXR)",
                 crate::eye_gaze::TrackingState::HoldingBlink => c"Eye gaze: Holding blink",
