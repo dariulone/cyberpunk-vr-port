@@ -4,7 +4,7 @@
 //! off in menus, for the device camera and the head-aimed weapon). The header's atomics are references to these; its
 //! Read, CanvasOffset and the C++ shims read them there.
 //!
-//! By default the published centre is head-forward (zero): on a headset whose vertical FOV is asymmetric (Quest 3: tan
+//! While the HUD panel is on, the published centre is head-forward (zero): on a headset whose vertical FOV is asymmetric (Quest 3: tan
 //! up 0.97, down -1.43) the windows' middle is ~13 degrees below where the eyes look, and the scanner reticle, the
 //! persistent dot and the targeting ray all followed it there (2026-12-03 report: the scanner opens "looking down").
 //! `CyberpunkVR_GazeOnDisplayCentre=1` restores the display's vertical middle.
@@ -45,9 +45,16 @@ pub fn published_centre(windows: [f32; 2], on_display_centre: bool) -> [f32; 2] 
         [0.0; 2]
     }
 }
-/// The frame loop's publish: the windows' centre through the opt-in.
-pub fn publish_from_windows(windows: [f32; 2]) {
-    let c = published_centre(windows, CyberpunkVR_GazeOnDisplayCentre.load(Ordering::Relaxed) != 0);
+/// Whether the gaze centre stays on the display's vertical middle: when opted in, or when the HUD panel is off. Without
+/// the panel the game's own 2D HUD (the scanner reticle with it) is drawn into each eye about the window's middle, and
+/// the targeting ray must stay re-aimed there to agree with it.
+pub fn on_display_centre(opted_in: bool, hud_panel_on: bool) -> bool {
+    opted_in || !hud_panel_on
+}
+/// The frame loop's publish: the windows' centre, head-forward while the HUD panel places the scanner.
+pub fn publish_from_windows(windows: [f32; 2], hud_panel_on: bool) {
+    let opted_in = CyberpunkVR_GazeOnDisplayCentre.load(Ordering::Relaxed) != 0;
+    let c = published_centre(windows, on_display_centre(opted_in, hud_panel_on));
     publish(c[0], c[1]);
 }
 /// cvr::gaze::Read: the centre while the head looks along it, else none.
@@ -85,5 +92,9 @@ mod tests {
         assert_eq!(published_centre(windows, false), [0.0, 0.0]);
         assert_eq!(published_centre(windows, true), windows);
         assert_eq!(published_centre([0.0, 0.0], true), [0.0, 0.0]);
+        // head-forward only while the panel places the scanner; without it the game's HUD sits on the window middle
+        assert!(!on_display_centre(false, true));
+        assert!(on_display_centre(false, false));
+        assert!(on_display_centre(true, true));
     }
 }
