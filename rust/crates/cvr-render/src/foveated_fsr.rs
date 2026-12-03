@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::
 use std::sync::Mutex;
 
 use cvr_crt::{ptr, scan};
-use cvr_gpu::foveated_gpu::{uav_barrier, Gpu, Masks, Region as GpuRegion, Source};
+use cvr_gpu::foveated_gpu::{uav_barrier, Gpu, Masks, ReactiveMerge, Region as GpuRegion, Source};
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -564,7 +564,8 @@ fn private_resource(raw: *mut c_void, w: u32, h: u32, format: u32, state: u32, u
 }
 
 /// Reports the engine's motion-vector texture from a FidelityFX upscale dispatch to optics so glass scopes
-/// arm velocity redraw and stabilised lens resolve on AMD even when Streamline and framegen are inactive.
+/// arm velocity redraw and stabilised lens resolve on AMD even when Streamline and framegen are inactive; then the
+/// scope's history mask, when the glass was redrawn into it, merged into this dispatch's reactive mask.
 pub unsafe fn note_motion_vectors(description: *const u64) {
     if description.is_null() {
         return;
@@ -572,6 +573,104 @@ pub unsafe fn note_motion_vectors(description: *const u64) {
     let d = &*(description as *const DispatchUpscale);
     if !d.motion.resource.is_null() {
         cvr_gpu::optics::cvr_optics_motion_vectors_tagged(d.motion.resource, false);
+    }
+    scope_reactive(d, description);
+}
+
+// THE SCOPE'S HISTORY MASK ON AMD. Streamline takes the mask as DLSS's colour-bias hint (cvr-gpu optics.rs); FidelityFX
+// has no such input, but its reactive mask asks the same of the upscaler (1: the current frame, no history). Right before
+// each upscale dispatch (hook_dispatch calls note_motion_vectors first) the eye's mask -- or both eyes' for a side-by-
+// side frame -- is merged with the engine's reactive mask into a private R8 texture and cleared on the dispatch's list;
+// the foveated dispatch or the engine's own (through native_prepare's copy) is handed the merged mask as its reactive
+// mask, the transparency mask left as the engine gave it. No glass drawn since the last dispatch: nothing is recorded and
+// the dispatch is the engine's, untouched.
+static MERGE: std::sync::OnceLock<ReactiveMerge> = std::sync::OnceLock::new();
+struct ScopeReactive {
+    description: usize,
+    merged: ID3D12Resource,
+    size: [u32; 2],
+}
+thread_local! {
+    static SCOPE_REACTIVE: core::cell::RefCell<Option<ScopeReactive>> = const { core::cell::RefCell::new(None) };
+}
+/// The merged mask made for `description`, borrowed (the stash and the merge pass hold it).
+fn scope_reactive_for(description: *const u64) -> Option<(*mut c_void, [u32; 2])> {
+    SCOPE_REACTIVE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .filter(|r| r.description == description as usize)
+            .map(|r| (r.merged.as_raw(), r.size))
+    })
+}
+unsafe fn scope_reactive(d: &DispatchUpscale, description: *const u64) {
+    SCOPE_REACTIVE.with(|s| s.borrow_mut().take());
+    if !cvr_gpu::optics::cvr_optics_mask_enabled() || d.motion.resource.is_null() {
+        return;
+    }
+    let list_raw = d.command_list;
+    let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&list_raw) else {
+        return;
+    };
+    // The mask rests in RENDER_TARGET: a direct list's state.
+    if list.GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return;
+    }
+    // The mask is drawn at the armed velocity target's size, in its pixels.
+    let Some(velocity) = cvr_gpu::optics::motion_vectors() else {
+        return;
+    };
+    if velocity.as_raw() != d.motion.resource {
+        return;
+    }
+    let wide = crate::engine_stereo::enabled() && d.upscale_size[0] as f32 >= 1.4 * d.upscale_size[1] as f32;
+    let side = crate::render_tls::view_side();
+    let (unit, sides): (usize, &[usize]) = if wide {
+        (0, &[0, 1])
+    } else if side == 0 {
+        (0, &[0])
+    } else if side == 1 {
+        (1, &[1])
+    } else {
+        return;
+    };
+    let _private_commands = cvr_host::probe::Internal::new();
+    // The mask's clears through the list's unhooked entry, as the Streamline path's (stereo_tables.rs mask_set_tag).
+    let clear = crate::list_vtable::entry(list_raw).map_or(0, |e| e.tail[crate::list_detours::tail::CLEAR_RTV]);
+    let taken: Vec<cvr_gpu::optics::ReactiveScope> =
+        sides.iter().filter_map(|&s| cvr_gpu::optics::reactive_mask_take(list, s, &velocity, clear)).collect();
+    if taken.is_empty() {
+        return;
+    }
+    // Only where the masks share the reactive mask's pixel grid: render-resolution motion, a reactive mask the
+    // upscaler reads in compute (or none), a velocity target covering the render size.
+    let create_flags = state().create_flags;
+    let vd = velocity.GetDesc();
+    let [rw, rh] = d.render_size;
+    let engine_reactive = if d.reactive.resource.is_null() { core::ptr::null_mut() } else { d.reactive.resource };
+    let usable = create_flags.is_some_and(|f| f & FLAG_DISPLAY_RESOLUTION_MOTION == 0)
+        && (engine_reactive.is_null() || d.reactive.state & STATE_COMPUTE_READ != 0)
+        && rw > 0
+        && rh > 0
+        && vd.Width >= u64::from(rw)
+        && vd.Height >= rh
+        && vd.Width <= 16384;
+    let size = [vd.Width as u32, vd.Height];
+    let merged = if usable {
+        let merge = MERGE.get_or_init(ReactiveMerge::default);
+        merge.record(list, unit, engine_reactive, [taken.first().map(|t| &t.mask), taken.get(1).map(|t| &t.mask)], size[0], size[1])
+    } else {
+        None
+    };
+    let delivered = merged.is_some();
+    for t in taken {
+        cvr_gpu::optics::reactive_mask_done(list, t, delivered, clear);
+    }
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if delivered && !LOGGED.swap(true, Relaxed) {
+        log(&format!("[foveated-fsr] scope history mask merged into the reactive mask ({}x{}, unit {unit})\n", size[0], size[1]));
+    }
+    if let Some(merged) = merged {
+        SCOPE_REACTIVE.with(|s| *s.borrow_mut() = Some(ScopeReactive { description: description as usize, merged, size }));
     }
 }
 
@@ -866,7 +965,14 @@ unsafe fn run_units_batched(
     let region_masks = |eye: &Eye, central: bool| -> (*mut c_void, *mut c_void) {
         let (r, t) = eye.gpu.prepared_masks_raw(central);
         let r_out = if have_reactive { r } else { core::ptr::null_mut() };
-        let t_out = if distinct_transparency { t } else { r_out };
+        // No transparency mask of the engine's (only the scope's merged reactive one): none handed on either.
+        let t_out = if distinct_transparency {
+            t
+        } else if masks.transparency.is_null() {
+            core::ptr::null_mut()
+        } else {
+            r_out
+        };
         (r_out, t_out)
     };
     let mut failed: Option<(usize, u32)> = None;
@@ -1076,7 +1182,11 @@ pub unsafe fn dispatch(api: &Api, description: *const u64, engine: *mut *mut c_v
     s.wide = wide;
     let game_output = full.output;
     let low_motion = full.low_motion;
-    let masks = masks_of(d, &full);
+    let mut masks = masks_of(d, &full);
+    // The scope's merged mask replaces the reactive mask only; the transparency mask stays the engine's.
+    if let Some((merged, _)) = scope_reactive_for(description) {
+        masks.reactive = merged;
+    }
     let units: Vec<(usize, usize, Source)> = if wide {
         (0..2usize).map(|e| (e, e, half_source(&full, e, low_motion))).collect()
     } else {
@@ -1149,8 +1259,20 @@ pub unsafe fn dispatch(api: &Api, description: *const u64, engine: *mut *mut c_v
     ok
 }
 
-/// Returns a copy of `description` with `reset = true` when the engine's context needs a history reset.
+/// Returns a copy of `description` with `reset = true` when the engine's context needs a history reset, and with the
+/// scope's merged mask as its reactive mask when one was made for it (scope_reactive).
 pub unsafe fn native_prepare(description: *const u64) -> Option<NativeCopy> {
+    let scope = scope_reactive_for(description);
+    let restart = native_restart(description);
+    let Some((merged, [w, h])) = scope else {
+        return restart.map(NativeCopy);
+    };
+    let mut copy = restart.unwrap_or(*(description as *const DispatchUpscale));
+    copy.reactive = private_resource(merged, w, h, FORMAT_R8_UNORM, STATE_COMPUTE_READ, USAGE_READ_ONLY);
+    Some(NativeCopy(copy))
+}
+/// The engine's description with `reset = true` when its context needs a history reset.
+unsafe fn native_restart(description: *const u64) -> Option<DispatchUpscale> {
     if mode() == 0 && !HAS_EYES.load(Relaxed) {
         return None;
     }
@@ -1177,7 +1299,7 @@ pub unsafe fn native_prepare(description: *const u64) -> Option<NativeCopy> {
     s.engine_behind[side] = false;
     let mut copy = *(description as *const DispatchUpscale);
     copy.reset = true;
-    Some(NativeCopy(copy))
+    Some(copy)
 }
 pub struct NativeCopy(DispatchUpscale);
 impl NativeCopy {

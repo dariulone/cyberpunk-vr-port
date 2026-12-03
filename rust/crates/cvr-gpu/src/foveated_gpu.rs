@@ -325,12 +325,16 @@ fn texture(device: &ID3D12Device, w: u32, h: u32, format: DXGI_FORMAT) -> Option
 }
 /// The HLSL the Rust shaders replaced, compiled by FXC (CVR_SHADER_HLSL).
 fn hlsl(entry: &core::ffi::CStr) -> Option<ID3DBlob> {
+    compile_source(SHADER, entry)
+}
+/// A compute entry of `source` compiled by FXC.
+fn compile_source(source: &str, entry: &core::ffi::CStr) -> Option<ID3DBlob> {
     let (mut code, mut error): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
     // SAFETY: the source's bytes and length, NUL-terminated entry and target, out-blobs.
     let hr = unsafe {
         D3DCompile(
-            SHADER.as_ptr() as *const c_void,
-            SHADER.len(),
+            source.as_ptr() as *const c_void,
+            source.len(),
             PCSTR::null(),
             None,
             None,
@@ -874,6 +878,281 @@ impl Gpu {
     }
 }
 
+// ---- the scope's reactive mask (AMD): FidelityFX takes no separate history hint, so the eyes' scope history masks
+// (optics.rs, the glass redrawn into an R8 mask at the velocity target's size) join the engine's reactive mask, the
+// pixel's maximum, in a private R8 texture the upscaler is handed in its place. Reactive 1 is FidelityFX's "take the
+// current frame", the same request DLSS's colour-bias hint makes.
+
+const MERGE_SHADER: &str = r#"
+Texture2D<float> Reactive : register(t0);
+Texture2D<float> Scope0 : register(t1);
+Texture2D<float> Scope1 : register(t2);
+RWTexture2D<float> Merged : register(u0);
+cbuffer Constants : register(b0) { uint2 size; uint flags; uint unused; }
+[numthreads(8,8,1)] void Merge(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= size)) return;
+    const int3 p = int3(id.xy, 0);
+    float r = (flags & 1u) != 0u ? Reactive.Load(p) : 0.0;
+    if ((flags & 2u) != 0u) r = max(r, Scope0.Load(p));
+    if ((flags & 4u) != 0u) r = max(r, Scope1.Load(p));
+    Merged[id.xy] = r;
+}
+"#;
+
+struct MergeBinding {
+    sources: [usize; 4],
+    _held: Vec<ID3D12Resource>,
+    heap: ID3D12DescriptorHeap,
+}
+#[derive(Default)]
+struct MergeState {
+    device: Option<ID3D12Device>,
+    root: Option<ID3D12RootSignature>,
+    pipeline: Option<ID3D12PipelineState>,
+    /// Per unit (an eye, or both halves of a side-by-side frame as unit 0): the merged mask, resting in
+    /// NON_PIXEL_SHADER_RESOURCE between uses, and its size.
+    merged: [Option<(ID3D12Resource, u32, u32)>; 2],
+    bindings: Vec<MergeBinding>,
+    stride: u32,
+    failed: bool,
+}
+// SAFETY: free-threaded D3D12 objects under the mutex.
+unsafe impl Send for MergeState {}
+
+/// The scope masks merged into the engine's reactive mask for one FidelityFX dispatch.
+#[derive(Default)]
+pub struct ReactiveMerge {
+    state: Mutex<MergeState>,
+}
+
+impl MergeState {
+    fn initialize(&mut self, device: &ID3D12Device) -> bool {
+        if self.device.as_ref().is_some_and(|d| d.as_raw() == device.as_raw()) && self.pipeline.is_some() {
+            return true;
+        }
+        if self.failed {
+            return false;
+        }
+        *self = MergeState::default();
+        self.failed = true;
+        let ranges = [
+            D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 3, ..Default::default() },
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: 1,
+                OffsetInDescriptorsFromTableStart: 3,
+                ..Default::default()
+            },
+        ];
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 2,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: core::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let (mut blob, mut error): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+        // SAFETY (whole block): the description's arrays outlive the calls; the live device.
+        let root: Option<ID3D12RootSignature> = unsafe {
+            if D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut error)).is_err() {
+                log!("[foveated] reactive merge: root signature failed\n");
+                return false;
+            }
+            let Some(blob) = blob else { return false };
+            device
+                .CreateRootSignature(0, core::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()))
+                .ok()
+        };
+        let Some(root) = root else { return false };
+        let Some(code) = compile_source(MERGE_SHADER, c"Merge") else { return false };
+        let code = crate::dxil::Code::Hlsl(code);
+        let pso = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: the same pointer without an AddRef; the field is ManuallyDrop.
+            pRootSignature: unsafe { core::mem::transmute_copy(&root) },
+            CS: code.bytecode(),
+            ..Default::default()
+        };
+        // SAFETY: the live device and a description whose pointers outlive the call.
+        let Ok(pipeline) = (unsafe { device.CreateComputePipelineState::<ID3D12PipelineState>(&pso) }) else {
+            log!("[foveated] reactive merge: pipeline failed\n");
+            return false;
+        };
+        self.device = Some(device.clone());
+        self.root = Some(root);
+        self.pipeline = Some(pipeline);
+        // SAFETY: the live device.
+        self.stride = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        self.failed = false;
+        true
+    }
+    /// The unit's merged mask at `w` x `h`, made (or remade) in NON_PIXEL_SHADER_RESOURCE.
+    fn merged(&mut self, unit: usize, w: u32, h: u32) -> Option<ID3D12Resource> {
+        if let Some((r, mw, mh)) = &self.merged[unit] {
+            if (*mw, *mh) == (w, h) {
+                return Some(r.clone());
+            }
+        }
+        // A replaced mask lives on in the lists that used it (command_resources); its views go.
+        if let Some((old, _, _)) = self.merged[unit].take() {
+            let old = old.as_raw() as usize;
+            self.bindings.retain(|b| b.sources[3] != old);
+        }
+        let device = self.device.clone()?;
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w as u64,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: the live device; descriptions on the stack.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, None, &mut r)
+                .ok()?;
+        }
+        let r = r?;
+        // SAFETY: a live resource.
+        let _ = unsafe { r.SetName(windows::core::w!("CVR scope reactive mask")) };
+        self.merged[unit] = Some((r.clone(), w, h));
+        Some(r)
+    }
+    fn bind(&mut self, reactive: *mut c_void, scopes: [*mut c_void; 2], merged: &ID3D12Resource) -> Option<ID3D12DescriptorHeap> {
+        let key = [reactive as usize, scopes[0] as usize, scopes[1] as usize, merged.as_raw() as usize];
+        if let Some(b) = self.bindings.iter().find(|b| b.sources == key) {
+            return Some(b.heap.clone());
+        }
+        let device = self.device.clone()?;
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 4,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        let mut held = Vec::with_capacity(4);
+        // SAFETY (whole block): the live device; the sources are the caller's live resources or null.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).ok()?;
+            let mut cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            for t in [reactive, scopes[0], scopes[1]] {
+                let texture = borrowed(&t);
+                // A null view reads 0.
+                let format = texture.map_or(DXGI_FORMAT_R8_UNORM, |t| view_format(t.GetDesc().Format));
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+                };
+                device.CreateShaderResourceView(texture, Some(&srv), cpu);
+                if let Some(t) = texture {
+                    held.push(t.clone());
+                }
+                cpu.ptr += self.stride as usize;
+            }
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R8_UNORM,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            device.CreateUnorderedAccessView(merged, None, Some(&uav), cpu);
+            held.push(merged.clone());
+            if self.bindings.len() >= 8 {
+                self.bindings.remove(0);
+            }
+            self.bindings.push(MergeBinding { sources: key, _held: held, heap: heap.clone() });
+            Some(heap)
+        }
+    }
+}
+
+impl ReactiveMerge {
+    /// The scope masks (in RENDER_TARGET, returned to it) merged with the engine's reactive mask (`reactive`, readable by
+    /// compute, or null) into the unit's private mask at `width` x `height`, which is left in NON_PIXEL_SHADER_RESOURCE
+    /// (FidelityFX's COMPUTE_READ) and returned; None records nothing. Every texture is read at the merged pixel's own
+    /// coordinates (the masks and the reactive mask share the colour's pixel grid); outside a texture it reads 0.
+    pub fn record(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        unit: usize,
+        reactive: *mut c_void,
+        scopes: [Option<&ID3D12Resource>; 2],
+        width: u32,
+        height: u32,
+    ) -> Option<ID3D12Resource> {
+        if unit > 1 || width == 0 || height == 0 || scopes.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: the recording list.
+        unsafe { list.GetDevice(&mut device) }.ok()?;
+        let device = device?;
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !s.initialize(&device) {
+            return None;
+        }
+        let merged = s.merged(unit, width, height)?;
+        let scope_raw = scopes.map(|m| m.map_or(core::ptr::null_mut(), Interface::as_raw));
+        let heap = s.bind(reactive, scope_raw, &merged)?;
+        let (Some(root), Some(pipeline)) = (s.root.clone(), s.pipeline.clone()) else { return None };
+        let mut keep = vec![heap.as_raw(), merged.as_raw(), root.as_raw(), pipeline.as_raw()];
+        keep.extend([reactive, scope_raw[0], scope_raw[1]].into_iter().filter(|p| !p.is_null()));
+        if !crate::command_resources::keep(list, &keep) {
+            return None;
+        }
+        let flags = (!reactive.is_null() as u32) | ((scopes[0].is_some() as u32) << 1) | ((scopes[1].is_some() as u32) << 2);
+        let constants = [width, height, flags, 0u32];
+        let mut before = vec![transition_barrier(
+            &merged,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )];
+        let mut after = vec![transition_barrier(
+            &merged,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )];
+        for m in scopes.into_iter().flatten() {
+            before.push(transition_barrier(m, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            after.push(transition_barrier(m, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET));
+        }
+        // SAFETY (whole block): the recording list and live objects.
+        unsafe {
+            list.ResourceBarrier(&before);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pipeline);
+            list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+            list.SetComputeRoot32BitConstants(1, 4, constants.as_ptr() as *const c_void, 0);
+            list.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+            list.ResourceBarrier(&after);
+        }
+        Some(merged)
+    }
+}
+
 // ---- the C ABI (include/Render/FoveatedGpu.hpp)
 
 #[no_mangle]
@@ -966,6 +1245,7 @@ pub unsafe extern "C" fn cvr_foveated_gpu_move_center(gpu: *const Gpu, center: R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
 
@@ -1411,6 +1691,142 @@ mod tests {
             assert_eq!(px(EYE_OUT_W as usize, 0), [half_one, 0, 0, half_one], "boundary edge must not feather to periphery");
             assert_eq!(px(EYE_OUT_W as usize + 28, 28), [0, half_one, 0, half_one], "outside region must sample periphery");
             rb_out.Unmap(0, None);
+        }
+    }
+
+    #[test]
+    fn reactive_merge_takes_the_maximum_and_returns_the_scope_masks() {
+        const W: u32 = 32;
+        const H: u32 = 32;
+        const PITCH: u32 = 256;
+        // SAFETY (whole test): local WARP D3D12 resources created, executed, fenced, and unmapped here.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return };
+            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else { return };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else { return };
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let make_tex = |w: u32, h: u32, format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: w as u64,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let make_buf = |kind: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let tex_loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: core::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let buf_loc = |r: &ID3D12Resource, fmt: DXGI_FORMAT, w: u32, h: u32, pitch: u32, offset: u64| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: core::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: offset,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: fmt, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+
+            let reactive = make_tex(W, H, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let scope0 = make_tex(W, H, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            let scope1 = make_tex(W, H, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            let upload = make_buf(D3D12_HEAP_TYPE_UPLOAD, (PITCH * H) as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut mapped: *mut c_void = core::ptr::null_mut();
+            upload.Map(0, None, Some(&mut mapped)).unwrap();
+            let bytes = core::slice::from_raw_parts_mut(mapped.cast::<u8>(), (PITCH * H) as usize);
+            bytes.fill(0);
+            bytes[5 * PITCH as usize + 3] = 255; // the engine's own spark
+            bytes[10 * PITCH as usize + 10] = 50; // under the scope: the scope's 255 wins
+            upload.Unmap(0, None);
+            list.CopyTextureRegion(&tex_loc(&reactive), 0, 0, 0, &buf_loc(&upload, DXGI_FORMAT_R8_UNORM, W, H, PITCH, 0), None);
+            barrier(&list, &reactive, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+            // The scope masks as the glass redraw leaves them: 0 with the lens drawn as 1 (scope 1 at half).
+            let rtv_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 2, ..Default::default() })
+                .unwrap();
+            let rtv_stride = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let mut rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            for (scope, rect, value) in [
+                (&scope0, RECT { left: 8, top: 8, right: 12, bottom: 12 }, 1.0f32),
+                (&scope1, RECT { left: 20, top: 2, right: 22, bottom: 4 }, 0.5f32),
+            ] {
+                device.CreateRenderTargetView(scope, None, rtv);
+                list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                list.ClearRenderTargetView(rtv, &[value, 0.0, 0.0, 0.0], Some(&[rect]));
+                rtv.ptr += rtv_stride;
+            }
+
+            let merge = ReactiveMerge::default();
+            assert!(merge.record(&list, 0, reactive.as_raw(), [None, None], W, H).is_none(), "no scope mask: nothing recorded");
+            let merged = merge.record(&list, 0, reactive.as_raw(), [Some(&scope0), Some(&scope1)], W, H).unwrap();
+            // The scope masks are back in RENDER_TARGET: clear one again (rect outside every probe below).
+            list.ClearRenderTargetView(rtv_heap.GetCPUDescriptorHandleForHeapStart(), &[0.0; 4], Some(&[RECT { left: 30, top: 30, right: 32, bottom: 32 }]));
+            // A second use of the unit's mask, without the engine's reactive mask (scope 0 only).
+            let only_scope = merge.record(&list, 1, core::ptr::null_mut(), [Some(&scope0), None], W, H).unwrap();
+
+            let rb = make_buf(D3D12_HEAP_TYPE_READBACK, (PITCH * H * 2) as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+            for (i, m) in [&merged, &only_scope].into_iter().enumerate() {
+                barrier(&list, m, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                list.CopyTextureRegion(&buf_loc(&rb, DXGI_FORMAT_R8_UNORM, W, H, PITCH, (PITCH * H) as u64 * i as u64), 0, 0, 0, &tex_loc(m), None);
+                barrier(&list, m, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+            rb.Map(0, None, Some(&mut mapped)).unwrap();
+            let out = core::slice::from_raw_parts(mapped.cast::<u8>(), (PITCH * H * 2) as usize);
+            let at = |i: usize, x: usize, y: usize| out[i * (PITCH * H) as usize + y * PITCH as usize + x];
+            assert_eq!(at(0, 3, 5), 255, "the engine's reactive mask kept");
+            assert_eq!(at(0, 10, 10), 255, "the scope's 1 over the engine's 50");
+            assert_eq!(at(0, 8, 8), 255);
+            assert_eq!(at(0, 21, 3), 128, "the second eye's mask");
+            assert_eq!(at(0, 0, 0), 0);
+            assert_eq!(at(0, 12, 12), 0, "outside the lens");
+            assert_eq!(at(1, 3, 5), 0, "no engine reactive mask: the scope alone");
+            assert_eq!(at(1, 9, 9), 255);
+            assert_eq!(at(1, 21, 3), 0);
+            rb.Unmap(0, None);
         }
     }
 }
