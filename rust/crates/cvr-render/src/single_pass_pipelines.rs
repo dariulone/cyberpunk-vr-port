@@ -121,6 +121,35 @@ fn wanted() -> bool {
     unsafe { CyberpunkVR_SinglePassPipelines.load(Relaxed) != 0 }
 }
 
+/// Whether material pipelines get view-instanced twins: -1 undecided, 0 no (each eye drawn on its own), 1 yes.
+static TWINS_ALLOWED: AtomicI32 = AtomicI32::new(-1);
+
+/// Decided once, from the adapter of the device that creates the first material root (view_twin_gate.rs: not on a
+/// Radeon, where the twin draw blackens the left eye's triangles).
+unsafe fn decide_twins(device: &ID3D12Device) {
+    if TWINS_ALLOWED.load(Acquire) != -1 {
+        return;
+    }
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+    let vendor = CreateDXGIFactory1::<IDXGIFactory4>()
+        .ok()
+        .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()).ok())
+        .and_then(|a| a.GetDesc1().ok())
+        .map_or(0, |d| d.VendorId);
+    let forced = crate::view_twin_gate::forced_by_environment();
+    let allowed = crate::view_twin_gate::view_instanced_twins_allowed(vendor, forced);
+    if TWINS_ALLOWED.compare_exchange(-1, allowed as i32, AcqRel, Acquire).is_ok() {
+        log(&format!(
+            "[single-pass] GPU vendor 0x{vendor:04X}: view-instanced twins {}\n",
+            match (allowed, forced) {
+                (true, true) => "on (CVR_SINGLE_PASS_TWINS=1)",
+                (true, false) => "on",
+                _ => "off (Radeon: single-pass disabled; CVR_SINGLE_PASS_TWINS=1 turns them on)",
+            }
+        ));
+    }
+}
+
 /// RootCreated: a material root gets its twin (the device's root just created from `blob`).
 #[no_mangle]
 pub unsafe extern "C" fn cvr_single_pass_root_created(
@@ -133,6 +162,10 @@ pub unsafe extern "C" fn cvr_single_pass_root_created(
         return;
     };
     if root.is_null() || blob.is_null() || bytes == 0 || !wanted() {
+        return;
+    }
+    decide_twins(device);
+    if TWINS_ALLOWED.load(Acquire) == 0 {
         return;
     }
     let mut raw: *mut c_void = core::ptr::null_mut();
@@ -1277,6 +1310,10 @@ pub unsafe extern "C" fn cvr_single_pass_twin(
     let Some(record) = raw.as_ref() else {
         return core::ptr::null_mut();
     };
+    // No twin on a GPU that draws them wrong: the callers send each eye's draw on its own (none queued or compiled).
+    if TWINS_ALLOWED.load(Relaxed) == 0 {
+        return core::ptr::null_mut();
+    }
     let p = &record.p;
     let mut variant = 0usize;
     if bound != engine {
