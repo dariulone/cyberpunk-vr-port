@@ -3,7 +3,16 @@
 //! asymmetric windows each cycle the views carry stats, and whether the head looks along it (the HUD natives switch it
 //! off in menus, for the device camera and the head-aimed weapon). The header's atomics are references to these; its
 //! Read, CanvasOffset and the C++ shims read them there.
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+//!
+//! By default the published centre is head-forward (zero): on a headset whose vertical FOV is asymmetric (Quest 3: tan
+//! up 0.97, down -1.43) the windows' middle is ~13 degrees below where the eyes look, and the scanner reticle, the
+//! persistent dot and the targeting ray all followed it there (2026-12-03 report: the scanner opens "looking down").
+//! `CyberpunkVR_GazeOnDisplayCentre=1` restores the display's vertical middle.
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+
+/// 1: the gaze centre is the windows' vertical middle (the pre-2026-12-03 behaviour); 0 (default): head-forward.
+#[no_mangle]
+pub static CyberpunkVR_GazeOnDisplayCentre: AtomicI32 = AtomicI32::new(0);
 
 #[repr(C)]
 pub struct GazeShared {
@@ -26,6 +35,20 @@ pub fn center_bits(tangent_y: f32, ndc_y: f32) -> u64 {
 /// cvr::gaze::Publish.
 pub fn publish(tangent_y: f32, ndc_y: f32) {
     GAZE.center_bits.store(center_bits(tangent_y, ndc_y), Ordering::Release);
+}
+/// The centre a cycle publishes from its windows' centre ({tangentY, ndcY}): head-forward unless opted into the
+/// display's vertical middle.
+pub fn published_centre(windows: [f32; 2], on_display_centre: bool) -> [f32; 2] {
+    if on_display_centre {
+        windows
+    } else {
+        [0.0; 2]
+    }
+}
+/// The frame loop's publish: the windows' centre through the opt-in.
+pub fn publish_from_windows(windows: [f32; 2]) {
+    let c = published_centre(windows, CyberpunkVR_GazeOnDisplayCentre.load(Ordering::Relaxed) != 0);
+    publish(c[0], c[1]);
 }
 /// cvr::gaze::Read: the centre while the head looks along it, else none.
 pub fn read() -> (f32, f32) {
@@ -52,5 +75,15 @@ mod tests {
         assert_eq!(read(), (0.0, 0.0));
         GAZE.head_look.store(true, Ordering::Relaxed);
         publish(0.0, 0.0);
+    }
+
+    #[test]
+    fn head_forward_unless_opted_into_the_display_centre() {
+        // the Quest 3 windows' middle: tan up 0.9669, down -1.4293 -> -0.2312 (~13 degrees below head-forward)
+        let windows = [-0.2312, -0.1934];
+        assert_eq!(CyberpunkVR_GazeOnDisplayCentre.load(Ordering::Relaxed), 0, "head-forward is the default");
+        assert_eq!(published_centre(windows, false), [0.0, 0.0]);
+        assert_eq!(published_centre(windows, true), windows);
+        assert_eq!(published_centre([0.0, 0.0], true), [0.0, 0.0]);
     }
 }

@@ -246,7 +246,7 @@ unsafe fn cycle(h: &FrameHost, shared: &cvr_xr::events::SessionShared) {
             cvr_xr::xr_trace::stage(cvr_xr::xr_trace::STAGE_LOCATED);
             if located.stats {
                 runtime.store_view_stats(located.hfov_deg, located.vfov_deg, located.ipd);
-                cvr_xr::gaze::publish(located.gaze[0], located.gaze[1]);
+                cvr_xr::gaze::publish_from_windows(located.gaze);
             }
         }
 
