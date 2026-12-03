@@ -270,6 +270,7 @@ pub mod single_pass;
 pub mod stereo_dlss;
 #[cfg(feature = "rust-build")]
 pub mod view_reuse;
+pub mod view_twin_gate;
 #[cfg(feature = "rust-build")]
 pub mod frame_graph;
 pub mod fog_history;
