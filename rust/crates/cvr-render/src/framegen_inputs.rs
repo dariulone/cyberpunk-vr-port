@@ -1541,6 +1541,10 @@ unsafe fn capture(list: *mut c_void, from_library: bool) {
                 return;
             }
         }
+        // Scope lenses write their velocity into this target (AMD: TAA, FSR 2/3, XeSS). This, not
+        // cvr_framegen_record_native_inputs (C++ NativeInputs.cpp's caller, empty in the Rust build), is the live
+        // native path; the call is idempotent for the current target.
+        cvr_gpu::optics::cvr_optics_motion_vectors_tagged(tags[1].resource, cvr_cpp_framegen_verbose());
     }
     let recorded = {
         let _internal = cvr_host::probe::Internal::new();
