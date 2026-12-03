@@ -20,17 +20,24 @@ const SHADER: &str = r#"
 Texture2D<float4> Color : register(t0);
 Texture2D<float> Depth : register(t1);
 Texture2D<float2> Motion : register(t2);
+Texture2D<float4> Center : register(t3);
+Texture2D<float4> Peripheral : register(t4);
+Texture2D<float> Reactive : register(t5);
+Texture2D<float> Transparency : register(t6);
 RWTexture2D<float4> ColorOut : register(u0);
 RWTexture2D<float> DepthOut : register(u1);
 RWTexture2D<float2> MotionOut : register(u2);
+RWTexture2D<float4> Output : register(u3);
+RWTexture2D<float> ReactiveOut : register(u4);
+RWTexture2D<float> TransparencyOut : register(u5);
 SamplerState LinearClamp : register(s0);
 cbuffer Constants : register(b0) {
     float4 sourceRect;
     uint4 dimensions; // prepared input width/height, original render width/height
-    uint4 bases; // original color and depth origins
+    uint4 bases; // Prepare: original color and depth origins; Composite: output base x/y in xy
     uint2 motionBase;
     float2 pixelScale;
-    uint4 flags; // low-res motion, inverted depth, original output width/height
+    uint4 flags; // low-res motion (or boundary in Composite), bit0 inverted depth / bit1 reactive / bit2 transparency, original output width/height
     uint4 region; // output x/y/width/height
     float2 cropShift;
 }
@@ -57,24 +64,62 @@ cbuffer Constants : register(b0) {
         color = Color.SampleLevel(LinearClamp,(bases.xy+pixel)/float2(cw,ch),0);
     }
     ColorOut[id.xy] = color;
-    int2 p = clamp(int2(floor(pixel)),int2(0,0),int2(dimensions.zw)-1);
+    const int2 last = int2(dimensions.zw) - 1;
+    const int2 p0 = clamp(int2(floor(pixel)), int2(0, 0), last);
+    int2 p = p0;
     float depth = Depth.Load(int3(int2(bases.zw)+p,0));
+    const bool inverted = (flags.y & 1u) != 0u;
     // Downsampling selects a surface and its motion together at discontinuities.
-    if (any(sourceRect.zw / dimensions.xy > 1.0)) {
+    if (any(scale > 1.0)) {
         [unroll] for(int y=0;y<2;++y) [unroll] for(int x=0;x<2;++x) {
-            int2 q=clamp(int2(floor(pixel-0.5))+int2(x,y),int2(0,0),int2(dimensions.zw)-1);
+            int2 q=clamp(int2(floor(pixel-0.5))+int2(x,y),int2(0,0),last);
             float d=Depth.Load(int3(int2(bases.zw)+q,0));
-            if(flags.y ? d>depth : d<depth) {depth=d;p=q;}
+            if(inverted ? d>depth : d<depth) {depth=d;p=q;}
         }
     }
     DepthOut[id.xy] = depth;
     float2 mpos = (p+0.5) / dimensions.zw * (flags.x ? dimensions.zw : flags.zw);
     float2 motion = Motion.Load(int3(motionBase+uint2(mpos),0));
     MotionOut[id.xy] = motion * pixelScale + cropShift;
+    if ((flags.y & 2u) != 0u) {
+        const int2 base = int2(bases.xy);
+        float r = Reactive.Load(int3(base + p0, 0));
+        if (any(scale > 1.0)) {
+            const float2 hs = 0.5 * scale;
+            const int2 lo = clamp(int2(floor(pixel - hs)), int2(0, 0), last);
+            const int2 hi = clamp(int2(floor(pixel + hs)), int2(0, 0), last);
+            const int2 mid = (lo + hi) >> 1;
+            r = max(r, Reactive.Load(int3(base + int2(lo.x, lo.y), 0)));
+            r = max(r, Reactive.Load(int3(base + int2(hi.x, lo.y), 0)));
+            r = max(r, Reactive.Load(int3(base + int2(lo.x, hi.y), 0)));
+            r = max(r, Reactive.Load(int3(base + int2(hi.x, hi.y), 0)));
+            r = max(r, Reactive.Load(int3(base + int2(mid.x, lo.y), 0)));
+            r = max(r, Reactive.Load(int3(base + int2(mid.x, hi.y), 0)));
+            r = max(r, Reactive.Load(int3(base + int2(lo.x, mid.y), 0)));
+            r = max(r, Reactive.Load(int3(base + int2(hi.x, mid.y), 0)));
+        }
+        ReactiveOut[id.xy] = r;
+    }
+    if ((flags.y & 4u) != 0u) {
+        const int2 base = int2(bases.xy);
+        float t = Transparency.Load(int3(base + p0, 0));
+        if (any(scale > 1.0)) {
+            const float2 hs = 0.5 * scale;
+            const int2 lo = clamp(int2(floor(pixel - hs)), int2(0, 0), last);
+            const int2 hi = clamp(int2(floor(pixel + hs)), int2(0, 0), last);
+            const int2 mid = (lo + hi) >> 1;
+            t = max(t, Transparency.Load(int3(base + int2(lo.x, lo.y), 0)));
+            t = max(t, Transparency.Load(int3(base + int2(hi.x, lo.y), 0)));
+            t = max(t, Transparency.Load(int3(base + int2(lo.x, hi.y), 0)));
+            t = max(t, Transparency.Load(int3(base + int2(hi.x, hi.y), 0)));
+            t = max(t, Transparency.Load(int3(base + int2(mid.x, lo.y), 0)));
+            t = max(t, Transparency.Load(int3(base + int2(mid.x, hi.y), 0)));
+            t = max(t, Transparency.Load(int3(base + int2(lo.x, mid.y), 0)));
+            t = max(t, Transparency.Load(int3(base + int2(hi.x, mid.y), 0)));
+        }
+        TransparencyOut[id.xy] = t;
+    }
 }
-Texture2D<float4> Center : register(t3);
-Texture2D<float4> Peripheral : register(t4);
-RWTexture2D<float4> Output : register(u3);
 // The periphery at `uv` through Catmull-Rom (nine bilinear taps), clamped to the range of the four nearest texels.
 float4 Upscaled(float2 uv) {
     uint pw, ph; Peripheral.GetDimensions(pw, ph);
@@ -110,7 +155,13 @@ float4 Upscaled(float2 uv) {
 [numthreads(8,8,1)] void Composite(uint3 id : SV_DispatchThreadID) {
     if(any(id.xy >= dimensions.zw)) return;
     const float2 local = float2(id.xy) + 0.5 - float2(region.xy);
-    const float2 edge = min(local, float2(region.zw) - local);
+    const float2 rawEdge = min(local, float2(region.zw) - local);
+    // Skip feathering on any edge that sits on the eye's output boundary (e.g. nasal edge on asymmetric FOV).
+    const float left = region.x == 0u ? 1e9 : local.x;
+    const float right = (region.x + region.z >= dimensions.z) ? 1e9 : (float(region.z) - local.x);
+    const float top = region.y == 0u ? 1e9 : local.y;
+    const float bottom = (region.y + region.w >= dimensions.w) ? 1e9 : (float(region.w) - local.y);
+    const float2 edge = float2(min(left, right), min(top, bottom));
     const float blend = saturate(min(edge.x, edge.y) / max(1.0, 0.04 * min(region.z, region.w)));
     // The centre's output covers exactly the region's output pixels: read, never resampled.
     const int2 texel = clamp(int2(id.xy) - int2(region.xy), int2(0, 0), int2(region.zw) - 1);
@@ -126,8 +177,8 @@ float4 Upscaled(float2 uv) {
             : Upscaled(uv);
         if (blend > 0.0) value = lerp(value, Center.Load(int3(texel, 0)), blend);
     }
-    if(flags.x && all(edge>=0) && min(edge.x,edge.y)<3) value=float4(1,0,0,1);
-    Output[id.xy]=value;
+    if(flags.x && all(rawEdge>=0) && min(rawEdge.x,rawEdge.y)<3) value=float4(1,0,0,1);
+    Output[id.xy + bases.xy]=value;
 }
 "#;
 
@@ -191,13 +242,33 @@ fn view_format(f: DXGI_FORMAT) -> DXGI_FORMAT {
         DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
         DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
         DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R8_TYPELESS => DXGI_FORMAT_R8_UNORM,
         DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
         other => other,
     }
 }
-/// A transition of every subresource, borrowing the resource.
-fn barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
-    let b = D3D12_RESOURCE_BARRIER {
+/// Optional engine reactive and transparency masks (null when unused, e.g. DLSS).
+#[derive(Clone, Copy)]
+pub struct Masks {
+    pub reactive: *mut c_void,
+    pub transparency: *mut c_void,
+}
+impl Default for Masks {
+    fn default() -> Self {
+        Self {
+            reactive: core::ptr::null_mut(),
+            transparency: core::ptr::null_mut(),
+        }
+    }
+}
+
+/// Builds a resource-transition barrier borrowing `resource`.
+pub fn transition_barrier(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -209,7 +280,25 @@ fn barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, before: 
                 StateAfter: after,
             }),
         },
-    };
+    }
+}
+/// Builds a UAV barrier borrowing `resource`.
+pub fn uav_barrier(resource: *mut c_void) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            // SAFETY: the same pointer without an AddRef; ManuallyDrop never releases it.
+            UAV: core::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: unsafe { core::mem::transmute_copy(&resource) },
+            }),
+        },
+    }
+}
+/// A transition of every subresource, borrowing the resource.
+#[cfg(test)]
+fn barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
+    let b = transition_barrier(resource, before, after);
     // SAFETY: the recording list.
     unsafe { list.ResourceBarrier(&[b]) };
 }
@@ -266,14 +355,10 @@ fn hlsl(entry: &core::ffi::CStr) -> Option<ID3DBlob> {
     }
     code
 }
-/// The pass's pipeline for `entry` (Prepare or Composite): `Prepare` compiles from the HLSL above until
-/// `foveated_prepare_cs.dxil` is regenerated with `cropShift` (`cargo xtask shaders`); `Composite` uses `dxil::pick`.
+/// Both `Prepare` and `Composite` compile from the HLSL above until `foveated_*_cs.dxil` are regenerated
+/// (`cargo xtask shaders`) with reactive/transparency resampling, output-origin offset, and boundary-edge feathering.
 fn compile(device: &ID3D12Device, root: &ID3D12RootSignature, entry: &core::ffi::CStr) -> Option<ID3D12PipelineState> {
-    let code = if entry == c"Prepare" {
-        crate::dxil::Code::Hlsl(hlsl(entry)?)
-    } else {
-        crate::dxil::pick(crate::dxil::FOVEATED_COMPOSITE_CS, || hlsl(entry))?
-    };
+    let code = crate::dxil::Code::Hlsl(hlsl(entry)?);
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: the same pointer without an AddRef; the field is ManuallyDrop.
         pRootSignature: unsafe { core::mem::transmute_copy(root) },
@@ -292,9 +377,11 @@ pub struct Prepared {
     pub depth: Option<ID3D12Resource>,
     pub motion: Option<ID3D12Resource>,
     pub output: Option<ID3D12Resource>,
+    pub reactive: Option<ID3D12Resource>,
+    pub transparency: Option<ID3D12Resource>,
 }
 struct Binding {
-    sources: [Option<ID3D12Resource>; 4],
+    sources: [Option<ID3D12Resource>; 6],
     heap: ID3D12DescriptorHeap,
 }
 #[derive(Default)]
@@ -328,8 +415,27 @@ fn raw(r: &Option<ID3D12Resource>) -> *mut c_void {
 }
 
 impl State {
-    fn bind(&mut self, s: &Source) -> Option<usize> {
-        let wanted = [s.color, s.depth, s.motion, s.output];
+    fn ensure_transparency(&mut self) -> bool {
+        let Some(device) = self.device.clone() else { return false };
+        for pass in [&mut self.center, &mut self.periphery] {
+            if pass.transparency.is_none() {
+                let r = pass.region;
+                pass.transparency = texture(&device, r.input_w, r.input_h, DXGI_FORMAT_R8_UNORM);
+                if pass.transparency.is_none() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    fn bind(&mut self, s: &Source, masks: Masks) -> Option<usize> {
+        let distinct_transparency = !masks.transparency.is_null() && masks.transparency != masks.reactive;
+        if distinct_transparency && !self.ensure_transparency() {
+            return None;
+        }
+        let reactive_src = if masks.reactive.is_null() { s.color } else { masks.reactive };
+        let transparency_src = if distinct_transparency { masks.transparency } else { s.color };
+        let wanted = [s.color, s.depth, s.motion, s.output, reactive_src, transparency_src];
         if let Some(i) = self
             .bindings
             .iter()
@@ -340,7 +446,7 @@ impl State {
         let device = self.device.clone()?;
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 13,
+            NumDescriptors: 19,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         };
@@ -354,7 +460,15 @@ impl State {
                 }
             };
             let mut cpu = heap.GetCPUDescriptorHandleForHeapStart();
-            let srvs = [s.color, s.depth, s.motion, raw(&self.center.output), raw(&self.periphery.output)];
+            let srvs = [
+                s.color,
+                s.depth,
+                s.motion,
+                raw(&self.center.output),
+                raw(&self.periphery.output),
+                reactive_src,
+                transparency_src,
+            ];
             for t in srvs {
                 let texture = borrowed(&t)?;
                 let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -372,7 +486,19 @@ impl State {
                 cpu.ptr += self.stride as usize;
             }
             for pass in [&self.center, &self.periphery] {
-                for t in [raw(&pass.color), raw(&pass.depth), raw(&pass.motion), s.output] {
+                let trans_uav = if pass.transparency.is_some() {
+                    raw(&pass.transparency)
+                } else {
+                    raw(&pass.reactive)
+                };
+                for t in [
+                    raw(&pass.color),
+                    raw(&pass.depth),
+                    raw(&pass.motion),
+                    s.output,
+                    raw(&pass.reactive),
+                    trans_uav,
+                ] {
                     let texture = borrowed(&t)?;
                     let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                         Format: view_format(texture.GetDesc().Format),
@@ -383,7 +509,7 @@ impl State {
                     cpu.ptr += self.stride as usize;
                 }
             }
-            if self.bindings.len() >= 8 {
+            if self.bindings.len() >= 16 {
                 self.bindings.remove(0);
             }
             self.bindings.push(Binding {
@@ -427,16 +553,21 @@ impl Gpu {
             if pass.output.is_none() {
                 return false;
             }
+            pass.reactive = texture(device, r.input_w, r.input_h, DXGI_FORMAT_R8_UNORM);
+            if pass.reactive.is_none() {
+                return false;
+            }
+            pass.transparency = None;
         }
         let ranges = [
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 5,
+                NumDescriptors: 7,
                 ..Default::default()
             },
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                NumDescriptors: 4,
+                NumDescriptors: 6,
                 ..Default::default()
             },
         ];
@@ -501,10 +632,10 @@ impl Gpu {
         s.composite.is_some()
     }
 
-    /// Prepare: the centre's (or periphery's) private colour, depth and motion from the engine's, left readable.
-    pub fn prepare(&self, list: &ID3D12GraphicsCommandList, src: &Source, central: bool) -> bool {
+    /// Dispatches `Prepare` without emitting barriers so callers can batch transitions across regions and eyes.
+    pub fn prepare_dispatch(&self, list: &ID3D12GraphicsCommandList, src: &Source, masks: Masks, central: bool) -> bool {
         let mut s = self.lock();
-        let Some(index) = s.bind(src) else {
+        let Some(index) = s.bind(src, masks) else {
             log!("[foveated] prepare(central={central}): bind failed\n");
             return false;
         };
@@ -515,7 +646,10 @@ impl Gpu {
         let heap = s.bindings[index].heap.clone();
         let pass = if central { &s.center } else { &s.periphery };
         let r = pass.region;
-        let keep = [
+        let write_reactive = !masks.reactive.is_null();
+        let write_transparency = !masks.transparency.is_null() && masks.transparency != masks.reactive;
+        let mut keep = Vec::with_capacity(15);
+        keep.extend_from_slice(&[
             heap.as_raw(),
             src.color,
             src.depth,
@@ -527,7 +661,13 @@ impl Gpu {
             raw(&pass.depth),
             raw(&pass.motion),
             raw(&pass.output),
-        ];
+            raw(&pass.reactive),
+        ]);
+        for opt in [masks.reactive, masks.transparency, raw(&pass.transparency)] {
+            if !opt.is_null() {
+                keep.push(opt);
+            }
+        }
         if !crate::command_resources::keep(list, &keep) {
             log!("[foveated] prepare(central={central}): command_resources::keep failed\n");
             return false;
@@ -540,13 +680,14 @@ impl Gpu {
         };
         let motion_w = if src.low_motion { rect[2] } else if central { r.width as f32 } else { src.output_w as f32 };
         let motion_h = if src.low_motion { rect[3] } else if central { r.height as f32 } else { src.output_h as f32 };
+        let flag_bits = (src.inverted as u32) | ((write_reactive as u32) << 1) | ((write_transparency as u32) << 2);
         let data = Constants {
             rect,
             dimensions: [r.input_w, r.input_h, src.render_w, src.render_h],
             bases: [src.color_x, src.color_y, src.depth_x, src.depth_y],
             motion_base: [src.motion_x, src.motion_y],
             pixel_scale: [src.motion_scale_x * r.input_w as f32 / motion_w, src.motion_scale_y * r.input_h as f32 / motion_h],
-            flags: [src.low_motion as u32, src.inverted as u32, src.output_w, src.output_h],
+            flags: [src.low_motion as u32, flag_bits, src.output_w, src.output_h],
             region: [0; 4],
             crop_shift: if central { s.center_shift } else { [0.0; 2] },
         };
@@ -557,22 +698,53 @@ impl Gpu {
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&prepare);
             list.SetComputeRootDescriptorTable(0, gpu);
-            gpu.ptr += (if central { 5 } else { 9 }) as u64 * s.stride as u64;
+            gpu.ptr += (if central { 7 } else { 13 }) as u64 * s.stride as u64;
             list.SetComputeRootDescriptorTable(1, gpu);
             list.SetComputeRoot32BitConstants(2, (core::mem::size_of::<Constants>() / 4) as u32, &data as *const Constants as *const c_void, 0);
             list.Dispatch(r.input_w.div_ceil(8), r.input_h.div_ceil(8), 1);
         }
-        let pass = if central { &s.center } else { &s.periphery };
-        for t in [&pass.color, &pass.depth, &pass.motion].into_iter().flatten() {
-            barrier(list, t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
         true
     }
 
-    /// Composite: the centre's output over the periphery's into the source's output (a red edge when `boundary`).
-    pub fn composite(&self, list: &ID3D12GraphicsCommandList, src: &Source, boundary: bool) -> bool {
+    /// Appends transitions for one pass's prepared inputs (`color`, `depth`, `motion`, `reactive`, optional `transparency`).
+    pub fn push_prepared_transitions(
+        &self,
+        central: bool,
+        before: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+        out: &mut Vec<D3D12_RESOURCE_BARRIER>,
+    ) {
+        let s = self.lock();
+        let pass = if central { &s.center } else { &s.periphery };
+        for t in [&pass.color, &pass.depth, &pass.motion, &pass.reactive, &pass.transparency].into_iter().flatten() {
+            out.push(transition_barrier(t, before, after));
+        }
+    }
+
+    /// Appends transitions for both passes' upscaler outputs (`center.output`, `periphery.output`).
+    pub fn push_output_transitions(
+        &self,
+        before: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+        out: &mut Vec<D3D12_RESOURCE_BARRIER>,
+    ) {
+        let s = self.lock();
+        for t in [&s.center.output, &s.periphery.output].into_iter().flatten() {
+            out.push(transition_barrier(t, before, after));
+        }
+    }
+
+    /// Dispatches `Composite` into `src.output` at `output_origin` without emitting barriers.
+    pub fn composite_dispatch(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        src: &Source,
+        masks: Masks,
+        output_origin: [u32; 2],
+        boundary: bool,
+    ) -> bool {
         let mut s = self.lock();
-        let Some(index) = s.bind(src) else { return false };
+        let Some(index) = s.bind(src, masks) else { return false };
         let (Some(root), Some(composite)) = (s.root.clone(), s.composite.clone()) else {
             return false;
         };
@@ -588,12 +760,10 @@ impl Gpu {
         if !crate::command_resources::keep(list, &keep) {
             return false;
         }
-        for t in [&s.center.output, &s.periphery.output].into_iter().flatten() {
-            barrier(list, t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
         let c = s.center.region;
         let data = Constants {
             dimensions: [src.render_w, src.render_h, src.output_w, src.output_h],
+            bases: [output_origin[0], output_origin[1], 0, 0],
             flags: [boundary as u32, 0, 0, 0],
             rect: [c.source_x as f32, c.source_y as f32, c.input_w as f32, c.input_h as f32],
             region: [c.x, c.y, c.width, c.height],
@@ -606,30 +776,69 @@ impl Gpu {
             list.SetPipelineState(&composite);
             let mut gpu = heap.GetGPUDescriptorHandleForHeapStart();
             list.SetComputeRootDescriptorTable(0, gpu);
-            gpu.ptr += 5 * s.stride as u64;
+            gpu.ptr += 7 * s.stride as u64;
             list.SetComputeRootDescriptorTable(1, gpu);
             list.SetComputeRoot32BitConstants(2, (core::mem::size_of::<Constants>() / 4) as u32, &data as *const Constants as *const c_void, 0);
             list.Dispatch(src.output_w.div_ceil(8), src.output_h.div_ceil(8), 1);
-            let uav = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    // SAFETY: the same pointer without an AddRef; ManuallyDrop never releases it.
-                    UAV: core::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: core::mem::transmute_copy(&src.output),
-                    }),
-                },
-            };
-            list.ResourceBarrier(&[uav]);
         }
-        for pass in [&s.center, &s.periphery] {
-            if let Some(o) = &pass.output {
-                barrier(list, o, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            }
-            for t in [&pass.color, &pass.depth, &pass.motion].into_iter().flatten() {
-                barrier(list, t, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            }
+        true
+    }
+
+    /// Prepare: the centre's (or periphery's) private colour, depth and motion from the engine's, left readable.
+    pub fn prepare(&self, list: &ID3D12GraphicsCommandList, src: &Source, central: bool) -> bool {
+        if !self.prepare_dispatch(list, src, Masks::default(), central) {
+            return false;
         }
+        let mut barriers = Vec::with_capacity(5);
+        self.push_prepared_transitions(
+            central,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            &mut barriers,
+        );
+        if !barriers.is_empty() {
+            // SAFETY: the recording list and borrowed live resources.
+            unsafe { list.ResourceBarrier(&barriers) };
+        }
+        true
+    }
+
+    /// Composite: the centre's output over the periphery's into the source's output (a red edge when `boundary`).
+    pub fn composite(&self, list: &ID3D12GraphicsCommandList, src: &Source, boundary: bool) -> bool {
+        let mut pre = Vec::with_capacity(2);
+        self.push_output_transitions(
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            &mut pre,
+        );
+        if !pre.is_empty() {
+            // SAFETY: the recording list and borrowed live resources.
+            unsafe { list.ResourceBarrier(&pre) };
+        }
+        if !self.composite_dispatch(list, src, Masks::default(), [0, 0], boundary) {
+            return false;
+        }
+        let mut post = Vec::with_capacity(13);
+        post.push(uav_barrier(src.output));
+        self.push_output_transitions(
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            &mut post,
+        );
+        self.push_prepared_transitions(
+            true,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            &mut post,
+        );
+        self.push_prepared_transitions(
+            false,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            &mut post,
+        );
+        // SAFETY: the recording list and borrowed live resources.
+        unsafe { list.ResourceBarrier(&post) };
         true
     }
 
@@ -652,6 +861,16 @@ impl Gpu {
         let pass = if central { &s.center } else { &s.periphery };
         let take = |r: &Option<ID3D12Resource>| r.clone().map_or(core::ptr::null_mut(), Interface::into_raw);
         (pass.region, [take(&pass.color), take(&pass.depth), take(&pass.motion), take(&pass.output)])
+    }
+
+    /// Raw pointers to the pass's private reactive and transparency textures (borrowed from `Gpu`).
+    /// When no separate transparency texture was allocated, returns the reactive pointer for both.
+    pub fn prepared_masks_raw(&self, central: bool) -> (*mut c_void, *mut c_void) {
+        let s = self.lock();
+        let pass = if central { &s.center } else { &s.periphery };
+        let r = raw(&pass.reactive);
+        let t = if pass.transparency.is_some() { raw(&pass.transparency) } else { r };
+        (r, t)
     }
 }
 
@@ -937,6 +1156,261 @@ mod tests {
                 }
             }
             readback.Unmap(0, None);
+        }
+    }
+
+    #[test]
+    fn prepare_resamples_reactive_and_composite_writes_sbs_offset_without_boundary_feather() {
+        const W: u32 = 32;
+        const H: u32 = 32;
+        const C_IN_W: u32 = 16;
+        const C_IN_H: u32 = 16;
+        const P_IN_W: u32 = 16;
+        const P_IN_H: u32 = 16;
+        const EYE_OUT_W: u32 = 32;
+        const EYE_OUT_H: u32 = 32;
+        const PITCH_R8: u32 = 256;
+        const PITCH_OUT: u32 = 512; // 64 * 8 bytes (wide SBS: 2 * EYE_OUT_W)
+
+        // SAFETY (whole test): local WARP D3D12 resources created, executed, fenced, and unmapped here.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return };
+            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else { return };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else { return };
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+
+            let make_tex = |w: u32, h: u32, format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: w as u64,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let make_buf = |kind: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+
+            let src_color = make_tex(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let src_depth = make_tex(W, H, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let src_motion = make_tex(W, H, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let src_reactive = make_tex(W, H, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let wide_output = make_tex(
+                EYE_OUT_W * 2,
+                EYE_OUT_H,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+
+            // Paint a 1-pixel spark (255) at (3, 5) inside the centre crop and at (25, 25) outside the centre crop.
+            let upload_r8 = make_buf(D3D12_HEAP_TYPE_UPLOAD, (PITCH_R8 * H) as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut mapped: *mut c_void = core::ptr::null_mut();
+            upload_r8.Map(0, None, Some(&mut mapped)).unwrap();
+            let bytes = core::slice::from_raw_parts_mut(mapped.cast::<u8>(), (PITCH_R8 * H) as usize);
+            bytes.fill(0);
+            bytes[5 * PITCH_R8 as usize + 3] = 255;
+            bytes[25 * PITCH_R8 as usize + 25] = 200;
+            upload_r8.Unmap(0, None);
+
+            let tex_loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: core::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let buf_loc = |r: &ID3D12Resource, fmt: DXGI_FORMAT, w: u32, h: u32, pitch: u32, offset: u64| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: core::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: offset,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: fmt, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            list.CopyTextureRegion(
+                &tex_loc(&src_reactive),
+                0,
+                0,
+                0,
+                &buf_loc(&upload_r8, DXGI_FORMAT_R8_UNORM, W, H, PITCH_R8, 0),
+                None,
+            );
+            barrier(&list, &src_reactive, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+            // Centre sits flush against left/top boundary (x=0, y=0) so nasal edge must NOT feather to periphery.
+            let center = Region { x: 0, y: 0, width: 24, height: 24, input_w: C_IN_W, input_h: C_IN_H, source_x: 0, source_y: 0 };
+            let periphery = Region { x: 0, y: 0, width: 16, height: 16, input_w: P_IN_W, input_h: P_IN_H, source_x: 0, source_y: 0 };
+            let gpu = Gpu::default();
+            assert!(gpu.initialize(&device, center, periphery));
+
+            // Fill centre output with (1, 0, 0, 1) and periphery output with (0, 1, 0, 1) via Clear/upload.
+            let upload_c = make_buf(D3D12_HEAP_TYPE_UPLOAD, (256 * 24) as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+            upload_c.Map(0, None, Some(&mut mapped)).unwrap();
+            let half_one: u16 = 0x3C00; // 1.0 in f16
+            let c_u16 = core::slice::from_raw_parts_mut(mapped.cast::<u16>(), (256 * 24) / 2);
+            for row in 0..24 {
+                for col in 0..24 {
+                    let o = row * 128 + col * 4;
+                    c_u16[o] = half_one;
+                    c_u16[o + 1] = 0;
+                    c_u16[o + 2] = 0;
+                    c_u16[o + 3] = half_one;
+                }
+            }
+            upload_c.Unmap(0, None);
+            let upload_p = make_buf(D3D12_HEAP_TYPE_UPLOAD, (256 * 16) as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+            upload_p.Map(0, None, Some(&mut mapped)).unwrap();
+            let p_u16 = core::slice::from_raw_parts_mut(mapped.cast::<u16>(), (256 * 16) / 2);
+            for row in 0..16 {
+                for col in 0..16 {
+                    let o = row * 128 + col * 4;
+                    p_u16[o] = 0;
+                    p_u16[o + 1] = half_one;
+                    p_u16[o + 2] = 0;
+                    p_u16[o + 3] = half_one;
+                }
+            }
+            upload_p.Unmap(0, None);
+
+            let take_out = |central: bool| {
+                let (_, [c, d, m, o]) = gpu.prepared(central);
+                for p in [c, d, m] {
+                    if !p.is_null() {
+                        drop(ID3D12Resource::from_raw(p));
+                    }
+                }
+                ID3D12Resource::from_raw(o)
+            };
+            let c_out = take_out(true);
+            let p_out = take_out(false);
+            let src = Source {
+                color: src_color.as_raw(),
+                depth: src_depth.as_raw(),
+                motion: src_motion.as_raw(),
+                output: wide_output.as_raw(),
+                render_w: W,
+                render_h: H,
+                output_w: EYE_OUT_W,
+                output_h: EYE_OUT_H,
+                color_x: 0,
+                color_y: 0,
+                depth_x: 0,
+                depth_y: 0,
+                motion_x: 0,
+                motion_y: 0,
+                motion_scale_x: 1.0,
+                motion_scale_y: 1.0,
+                low_motion: true,
+                inverted: false,
+            };
+            let masks = Masks { reactive: src_reactive.as_raw(), transparency: src_reactive.as_raw() };
+            assert!(gpu.prepare_dispatch(&list, &src, masks, true));
+            assert!(gpu.prepare_dispatch(&list, &src, masks, false));
+            let mut b1 = Vec::new();
+            gpu.push_prepared_transitions(true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut b1);
+            gpu.push_prepared_transitions(false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut b1);
+            b1.push(transition_barrier(&c_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST));
+            b1.push(transition_barrier(&p_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST));
+            list.ResourceBarrier(&b1);
+
+            // Seed centre and periphery outputs, then composite directly to right half (x = EYE_OUT_W).
+            list.CopyTextureRegion(&tex_loc(&c_out), 0, 0, 0, &buf_loc(&upload_c, DXGI_FORMAT_R16G16B16A16_FLOAT, 24, 24, 256, 0), None);
+            list.CopyTextureRegion(&tex_loc(&p_out), 0, 0, 0, &buf_loc(&upload_p, DXGI_FORMAT_R16G16B16A16_FLOAT, 16, 16, 256, 0), None);
+            list.ResourceBarrier(&[
+                transition_barrier(&c_out, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition_barrier(&p_out, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+            assert!(gpu.composite_dispatch(&list, &src, masks, [EYE_OUT_W, 0], false));
+            list.ResourceBarrier(&[
+                uav_barrier(wide_output.as_raw()),
+                transition_barrier(&wide_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+
+            let (c_react_raw, _) = gpu.prepared_masks_raw(true);
+            let (p_react_raw, _) = gpu.prepared_masks_raw(false);
+            let c_react = ID3D12Resource::from_raw_borrowed(&c_react_raw).unwrap();
+            let p_react = ID3D12Resource::from_raw_borrowed(&p_react_raw).unwrap();
+            let rb_c = make_buf(D3D12_HEAP_TYPE_READBACK, (PITCH_R8 * C_IN_H) as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+            let rb_p = make_buf(D3D12_HEAP_TYPE_READBACK, (PITCH_R8 * P_IN_H) as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+            let rb_out = make_buf(D3D12_HEAP_TYPE_READBACK, (PITCH_OUT * EYE_OUT_H) as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+            list.CopyTextureRegion(&buf_loc(&rb_c, DXGI_FORMAT_R8_UNORM, C_IN_W, C_IN_H, PITCH_R8, 0), 0, 0, 0, &tex_loc(c_react), None);
+            list.CopyTextureRegion(&buf_loc(&rb_p, DXGI_FORMAT_R8_UNORM, P_IN_W, P_IN_H, PITCH_R8, 0), 0, 0, 0, &tex_loc(p_react), None);
+            list.CopyTextureRegion(
+                &buf_loc(&rb_out, DXGI_FORMAT_R16G16B16A16_FLOAT, EYE_OUT_W * 2, EYE_OUT_H, PITCH_OUT, 0),
+                0,
+                0,
+                0,
+                &tex_loc(&wide_output),
+                None,
+            );
+
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+
+            // 1. Centre reactive preserved 1:1 at (3, 5).
+            rb_c.Map(0, None, Some(&mut mapped)).unwrap();
+            let rc = core::slice::from_raw_parts(mapped.cast::<u8>(), (PITCH_R8 * C_IN_H) as usize);
+            assert_eq!(rc[5 * PITCH_R8 as usize + 3], 255);
+            assert_eq!(rc[0], 0);
+            rb_c.Unmap(0, None);
+
+            // 2. Periphery reactive max-box preserved both sparks at downscaled coords ~(1, 2) and ~(12, 12).
+            rb_p.Map(0, None, Some(&mut mapped)).unwrap();
+            let rp = core::slice::from_raw_parts(mapped.cast::<u8>(), (PITCH_R8 * P_IN_H) as usize);
+            assert_eq!(rp[2 * PITCH_R8 as usize + 1], 255);
+            assert_eq!(rp[12 * PITCH_R8 as usize + 12], 200);
+            rb_p.Unmap(0, None);
+
+            // 3. Wide output right half (x = EYE_OUT_W + 0, y = 0) sits on nasal edge -> pure centre red (1, 0), NOT feathered!
+            //    Right half periphery (x = EYE_OUT_W + 28, y = 28) -> pure periphery green (0, 1).
+            //    Left half (x = 0, y = 0) untouched -> (0, 0).
+            rb_out.Map(0, None, Some(&mut mapped)).unwrap();
+            let ro = core::slice::from_raw_parts(mapped.cast::<u16>(), (PITCH_OUT * EYE_OUT_H) as usize / 2);
+            let px = |x: usize, y: usize| {
+                let o = y * (PITCH_OUT as usize / 2) + x * 4;
+                [ro[o], ro[o + 1], ro[o + 2], ro[o + 3]]
+            };
+            assert_eq!(px(0, 0), [0, 0, 0, 0], "left eye half must remain untouched");
+            assert_eq!(px(EYE_OUT_W as usize, 0), [half_one, 0, 0, half_one], "boundary edge must not feather to periphery");
+            assert_eq!(px(EYE_OUT_W as usize + 28, 28), [0, half_one, 0, half_one], "outside region must sample periphery");
+            rb_out.Unmap(0, None);
         }
     }
 }

@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::
 use std::sync::Mutex;
 
 use cvr_crt::{ptr, scan};
-use cvr_gpu::foveated_gpu::{Gpu, Region as GpuRegion, Source};
+use cvr_gpu::foveated_gpu::{uav_barrier, Gpu, Masks, Region as GpuRegion, Source};
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -284,11 +284,9 @@ struct Eye {
     periphery_size: [u32; 2],
     periphery_input: [u32; 2],
     flags: u32,
+    wide: bool,
     first_centre: bool,
     first_periphery: bool,
-    half_output: Option<ID3D12Resource>,
-    mask: Option<ID3D12Resource>,
-    mask_size: [u32; 2],
     ready_at: u64,
 }
 
@@ -565,6 +563,37 @@ fn private_resource(raw: *mut c_void, w: u32, h: u32, format: u32, state: u32, u
     }
 }
 
+/// Reports the engine's motion-vector texture from a FidelityFX upscale dispatch to optics so glass scopes
+/// arm velocity redraw and stabilised lens resolve on AMD even when Streamline and framegen are inactive.
+pub unsafe fn note_motion_vectors(description: *const u64) {
+    if description.is_null() {
+        return;
+    }
+    let d = &*(description as *const DispatchUpscale);
+    if !d.motion.resource.is_null() {
+        cvr_gpu::optics::cvr_optics_motion_vectors_tagged(d.motion.resource, false);
+    }
+}
+
+unsafe fn masks_of(d: &DispatchUpscale, full: &Source) -> Masks {
+    let readable = |r: &Resource| {
+        !r.resource.is_null()
+            && r.state & STATE_COMPUTE_READ != 0
+            && texture_bounds(r.resource, full.render_w, full.render_h)
+    };
+    let reactive = if readable(&d.reactive) { d.reactive.resource } else { core::ptr::null_mut() };
+    let transparency = if readable(&d.transparency) { d.transparency.resource } else { reactive };
+    Masks { reactive, transparency }
+}
+
+fn empty_resource() -> Resource {
+    Resource {
+        resource: core::ptr::null_mut(),
+        description: ResourceDescription::default(),
+        state: 0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn dispatch_region(
     api: &Api,
@@ -576,15 +605,23 @@ unsafe fn dispatch_region(
     jitter_scale: [f32; 2],
     fov: f32,
     reset: bool,
-    mask: (*mut c_void, [u32; 2]),
+    masks: (*mut c_void, *mut c_void),
 ) -> u32 {
     let mut p = *d;
     p.header.next = core::ptr::null_mut();
     p.color = private_resource(textures[0], input[0], input[1], FORMAT_R16G16B16A16_FLOAT, STATE_COMPUTE_READ, USAGE_READ_ONLY);
     p.depth = private_resource(textures[1], input[0], input[1], FORMAT_R32_FLOAT, STATE_COMPUTE_READ, USAGE_READ_ONLY);
     p.motion = private_resource(textures[2], input[0], input[1], FORMAT_R32G32_FLOAT, STATE_COMPUTE_READ, USAGE_READ_ONLY);
-    p.reactive = private_resource(mask.0, mask.1[0], mask.1[1], FORMAT_R8_UNORM, STATE_COMPUTE_READ | STATE_PIXEL_READ, USAGE_UAV);
-    p.transparency = p.reactive;
+    p.reactive = if masks.0.is_null() {
+        empty_resource()
+    } else {
+        private_resource(masks.0, input[0], input[1], FORMAT_R8_UNORM, STATE_COMPUTE_READ, USAGE_READ_ONLY)
+    };
+    p.transparency = if masks.1.is_null() {
+        empty_resource()
+    } else {
+        private_resource(masks.1, input[0], input[1], FORMAT_R8_UNORM, STATE_COMPUTE_READ, USAGE_READ_ONLY)
+    };
     p.output = private_resource(textures[3], output[0], output[1], FORMAT_R16G16B16A16_FLOAT, STATE_UNORDERED_ACCESS, USAGE_UAV);
     p.jitter = [d.jitter[0] * jitter_scale[0], d.jitter[1] * jitter_scale[1]];
     p.motion_scale = [1.0, 1.0];
@@ -594,81 +631,6 @@ unsafe fn dispatch_region(
     p.reset = d.reset || reset;
     p.flags = d.flags;
     (api.dispatch)(handle, &p as *const DispatchUpscale as *const u64)
-}
-
-unsafe fn transition(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
-    let b = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: core::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                pResource: core::mem::transmute_copy(resource),
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                StateBefore: before,
-                StateAfter: after,
-            }),
-        },
-    };
-    list.ResourceBarrier(&[b]);
-}
-unsafe fn half_texture(device: &ID3D12Device, w: u32, h: u32) -> Option<ID3D12Resource> {
-    let d = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: u64::from(w),
-        Height: h,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT,
-        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        ..Default::default()
-    };
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let mut r: Option<ID3D12Resource> = None;
-    device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut r).ok()?;
-    r
-}
-unsafe fn mask_texture(device: &ID3D12Device, w: u32, h: u32) -> Option<ID3D12Resource> {
-    let d = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: u64::from(w),
-        Height: h,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM,
-        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        ..Default::default()
-    };
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let mut r: Option<ID3D12Resource> = None;
-    device
-        .CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            &d,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            None,
-            &mut r,
-        )
-        .ok()?;
-    r
-}
-unsafe fn copy_half(list: &ID3D12GraphicsCommandList, half: &ID3D12Resource, output: *mut c_void, x: u32) -> bool {
-    let Some(out) = ID3D12Resource::from_raw_borrowed(&output) else {
-        return false;
-    };
-    transition(list, half, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    transition(list, out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-    let location = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
-        pResource: core::mem::transmute_copy(r),
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-    };
-    list.CopyTextureRegion(&location(out), x, 0, 0, &location(half), None);
-    transition(list, out, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    transition(list, half, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -690,7 +652,7 @@ unsafe fn eye_state(
             let e = r.eye();
             e.render != [src.render_w, src.render_h]
                 || e.output != [src.output_w, src.output_h]
-                || e.half_output.is_some() != wide
+                || e.wide != wide
                 || e.mode != mode
                 || e.flags != flags
                 || !e.settings.same_allocation(&settings)
@@ -725,9 +687,6 @@ unsafe fn eye_state(
         log("[foveated-fsr] the private textures or passes could not be made\n");
         return None;
     }
-    let half_output = if wide { Some(half_texture(&device, src.output_w, src.output_h)?) } else { None };
-    let mask_size = [wanted.input_w.max(periphery_in[0]), wanted.input_h.max(periphery_in[1])];
-    let mask = mask_texture(&device, mask_size[0], mask_size[1])?;
     let textures = |central: bool| {
         let (_, r) = gpu.prepared(central);
         // `prepared` hands out one more reference of each; the GPU object keeps its own for as long as it lives.
@@ -745,6 +704,7 @@ unsafe fn eye_state(
         wanted.input_w, wanted.input_h, wanted.width, wanted.height, wanted.x, wanted.y, periphery[0], periphery[1]
     ));
     log(&format!("[foveated-fsr] unit {index}: periphery {}x{} -> {}x{}\n", periphery_in[0], periphery_in[1], periphery[0], periphery[1]));
+    let ready_at = if s.active == 0 { tick() + READY_DELAY_MS } else { 0 };
     let r = Ref::new(Eye {
         gpu,
         centre_textures,
@@ -757,12 +717,10 @@ unsafe fn eye_state(
         periphery_size: periphery,
         periphery_input: periphery_in,
         flags,
+        wide,
         first_centre: true,
         first_periphery: true,
-        half_output,
-        mask: Some(mask),
-        mask_size,
-        ready_at: tick() + READY_DELAY_MS,
+        ready_at,
     });
     s.eyes[index] = Some(r.clone());
     HAS_EYES.store(true, SeqCst);
@@ -783,122 +741,270 @@ fn layout_differs(s: &mut State, index: usize, src: &Source) -> bool {
     false
 }
 
+struct PreparedUnit {
+    index: usize,
+    eye_ref: Ref,
+    src: Source,
+    wanted: foveated::Region,
+    centre_reset: bool,
+    fov_centre: f32,
+    centre_handle: *mut *mut c_void,
+    periphery_handle: *mut *mut c_void,
+}
+
 #[allow(clippy::too_many_arguments)]
-unsafe fn run_unit(
+unsafe fn run_units_batched(
     s: &mut State,
     api: &Api,
     list: &ID3D12GraphicsCommandList,
     d: &DispatchUpscale,
-    mut src: Source,
+    units: Vec<(usize, usize, Source)>,
+    masks: Masks,
     game_output: *mut c_void,
-    shared: *mut *mut c_void,
+    engine: *mut *mut c_void,
+    second: *mut *mut c_void,
     flags: u32,
-    index: usize,
-    physical: usize,
     wide: bool,
     mode: i32,
+    settings: foveated::Settings,
 ) -> bool {
-    let settings = foveated::normalize(foveated::cvr_foveated_get_settings());
-    let axis = foveated::eye_axis(physical);
-    let wanted = foveated::center_region(settings, src.render_w, src.render_h, src.output_w, src.output_h, axis);
-    let Some(eye_ref) = eye_state(s, api, list, &src, flags, index, wide, mode, settings, wanted) else {
-        log("[foveated-fsr] the unit's state could not be made; turned off until the engine recreates its context\n");
-        s.broken = true;
-        return false;
+    let mut active: Vec<PreparedUnit> = Vec::with_capacity(units.len());
+    for (index, physical, src) in units {
+        let axis = foveated::eye_axis(physical);
+        let wanted = foveated::center_region(settings, src.render_w, src.render_h, src.output_w, src.output_h, axis);
+        let Some(eye_ref) = eye_state(s, api, list, &src, flags, index, wide, mode, settings, wanted) else {
+            log("[foveated-fsr] the unit's state could not be made; turned off until the engine recreates its context\n");
+            s.broken = true;
+            return false;
+        };
+        if !cvr_gpu::command_resources::keep(list, &[eye_ref.raw()]) {
+            s.fallback += 1;
+            return false;
+        }
+        let centre_handle = if index == 0 { engine } else { second };
+        // SAFETY: under STATE's lock; the handle's box lives as long as the context.
+        let periphery_handle: *mut *mut c_void =
+            s.periphery_contexts[index].as_mut().map_or(core::ptr::null_mut(), |c| &mut *c.handle as *mut *mut c_void);
+        if centre_handle.is_null() || periphery_handle.is_null() {
+            static NO_CONTEXT: AtomicU32 = AtomicU32::new(0);
+            if NO_CONTEXT.fetch_add(1, Relaxed) < 3 {
+                log("[foveated-fsr] no context for this unit (the key was off when the engine created its upscaler?); the engine's dispatch\n");
+            }
+            s.fallback += 1;
+            return false;
+        }
+        let fov_centre = 2.0 * ((d.camera_fov * 0.5).tan() * wanted.input_h as f32 / src.render_h as f32).atan();
+        active.push(PreparedUnit {
+            index,
+            eye_ref,
+            src,
+            wanted,
+            centre_reset: false,
+            fov_centre,
+            centre_handle,
+            periphery_handle,
+        });
+    }
+    // Commit crop-step state only after every unit's state, resources and handles succeeded.
+    for u in &mut active {
+        let eye = u.eye_ref.eye();
+        eye.settings = settings;
+        let prev = eye.centre_region;
+        let (moved, centre_reset, _saccade, shift) = foveated::compute_crop_step(d.reset, prev, u.wanted);
+        u.centre_reset = centre_reset;
+        if moved {
+            eye.centre_region = u.wanted;
+            eye.gpu.move_center(gpu_region(u.wanted), shift);
+        } else {
+            eye.gpu.move_center(gpu_region(prev), [0.0, 0.0]);
+        }
+    }
+
+    // Phase 1: dispatch Prepare for all regions and eyes back-to-back with no intermediate pipe drains.
+    for u in &active {
+        let eye = u.eye_ref.eye();
+        if !eye.gpu.prepare_dispatch(list, &u.src, masks, true) {
+            log(&format!("[foveated-fsr] unit {}: the centre's prepare failed\n", u.index));
+            s.eyes[u.index] = None;
+            s.broken = true;
+            s.fallback += 1;
+            return false;
+        }
+        if !eye.gpu.prepare_dispatch(list, &u.src, masks, false) {
+            log(&format!("[foveated-fsr] unit {}: the periphery's prepare failed\n", u.index));
+            s.eyes[u.index] = None;
+            s.broken = true;
+            s.fallback += 1;
+            return false;
+        }
+    }
+
+    // Barrier 1: single batched transition of all prepared inputs UAV -> NON_PIXEL_SHADER_RESOURCE.
+    let mut b1 = Vec::with_capacity(active.len() * 10);
+    for u in &active {
+        let eye = u.eye_ref.eye();
+        eye.gpu.push_prepared_transitions(
+            true,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            &mut b1,
+        );
+        eye.gpu.push_prepared_transitions(
+            false,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            &mut b1,
+        );
+    }
+    if !b1.is_empty() {
+        list.ResourceBarrier(&b1);
+    }
+
+    // Phase 2: dispatch FFX upscalers for all regions and eyes back-to-back.
+    let have_reactive = !masks.reactive.is_null();
+    let distinct_transparency = !masks.transparency.is_null() && masks.transparency != masks.reactive;
+    let region_masks = |eye: &Eye, central: bool| -> (*mut c_void, *mut c_void) {
+        let (r, t) = eye.gpu.prepared_masks_raw(central);
+        let r_out = if have_reactive { r } else { core::ptr::null_mut() };
+        let t_out = if distinct_transparency { t } else { r_out };
+        (r_out, t_out)
     };
-    if !cvr_gpu::command_resources::keep(list, &[eye_ref.raw()]) {
+    let mut failed: Option<(usize, u32)> = None;
+    for u in &active {
+        let eye = u.eye_ref.eye();
+        let c_masks = region_masks(eye, true);
+        let r_c = dispatch_region(
+            api,
+            u.centre_handle,
+            d,
+            eye.centre_textures,
+            [u.wanted.input_w, u.wanted.input_h],
+            [u.wanted.width, u.wanted.height],
+            [1.0, 1.0],
+            u.fov_centre,
+            eye.first_centre || u.centre_reset,
+            c_masks,
+        );
+        if r_c != 0 {
+            failed = Some((u.index, r_c));
+            break;
+        }
+        let p_masks = region_masks(eye, false);
+        let jitter_periphery = [
+            eye.periphery_input[0] as f32 / u.src.render_w as f32,
+            eye.periphery_input[1] as f32 / u.src.render_h as f32,
+        ];
+        let r_p = dispatch_region(
+            api,
+            u.periphery_handle,
+            d,
+            eye.periphery_textures,
+            eye.periphery_input,
+            eye.periphery_size,
+            jitter_periphery,
+            d.camera_fov,
+            eye.first_periphery || d.reset,
+            p_masks,
+        );
+        if r_p != 0 {
+            failed = Some((u.index, r_p));
+            break;
+        }
+    }
+
+    if let Some((fail_idx, result)) = failed {
+        // Restore prepared inputs back to UAV before falling back so resource states stay valid.
+        let mut restore = Vec::with_capacity(active.len() * 10);
+        for u in &active {
+            let eye = u.eye_ref.eye();
+            eye.gpu.push_prepared_transitions(
+                true,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                &mut restore,
+            );
+            eye.gpu.push_prepared_transitions(
+                false,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                &mut restore,
+            );
+        }
+        if !restore.is_empty() {
+            list.ResourceBarrier(&restore);
+        }
+        log(&format!("[foveated-fsr] the private dispatch of unit {fail_idx} failed (result {result}); the engine's dispatch, turned off until the engine recreates its context\n"));
+        for u in &active {
+            s.eyes[u.index] = None;
+        }
+        s.broken = true;
         s.fallback += 1;
         return false;
     }
-    let eye = eye_ref.eye();
-    if let Some(h) = &eye.half_output {
-        src.output = h.as_raw();
+
+    // Barrier 2: single batched transition of all FFX outputs UAV -> NON_PIXEL_SHADER_RESOURCE.
+    let mut b2 = Vec::with_capacity(active.len() * 2);
+    for u in &active {
+        u.eye_ref.eye().gpu.push_output_transitions(
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            &mut b2,
+        );
     }
-    eye.settings = settings;
-    let prev = eye.centre_region;
-    let reset_all = d.reset;
-    let (moved, centre_reset, _saccade, shift) = foveated::compute_crop_step(reset_all, prev, wanted);
-    if moved {
-        eye.centre_region = wanted;
-        eye.gpu.move_center(gpu_region(wanted), shift);
-    } else {
-        eye.gpu.move_center(gpu_region(prev), [0.0, 0.0]);
+    if !b2.is_empty() {
+        list.ResourceBarrier(&b2);
     }
-    let fov_centre = 2.0 * ((d.camera_fov * 0.5).tan() * wanted.input_h as f32 / src.render_h as f32).atan();
-    let periphery_size = eye.periphery_size;
-    let periphery_input = eye.periphery_input;
-    let mask = (eye.mask.as_ref().map_or(core::ptr::null_mut(), |m| m.as_raw()), eye.mask_size);
-    let mut result = 1u32;
-    let centre_handle = shared;
-    // SAFETY: under STATE's lock; the handle's box lives as long as the context.
-    let periphery_handle: *mut *mut c_void =
-        s.periphery_contexts[index].as_mut().map_or(core::ptr::null_mut(), |c| &mut *c.handle as *mut *mut c_void);
-    if !centre_handle.is_null() && !periphery_handle.is_null() {
-        let jitter_periphery = [periphery_input[0] as f32 / src.render_w as f32, periphery_input[1] as f32 / src.render_h as f32];
-        let prepared_centre = eye.gpu.prepare(list, &src, true);
-        if !prepared_centre {
-            log(&format!("[foveated-fsr] unit {index}: the centre's prepare failed\n"));
-        }
-        result = if prepared_centre {
-            dispatch_region(
-                api,
-                centre_handle,
-                d,
-                eye.centre_textures,
-                [wanted.input_w, wanted.input_h],
-                [wanted.width, wanted.height],
-                [1.0, 1.0],
-                fov_centre,
-                eye.first_centre || centre_reset,
-                mask,
-            )
-        } else {
-            1
-        };
-        if result == 0 {
-            let prepared_periphery = eye.gpu.prepare(list, &src, false);
-            if !prepared_periphery {
-                log(&format!("[foveated-fsr] unit {index}: the periphery's prepare failed\n"));
-            }
-            result = if prepared_periphery {
-                dispatch_region(
-                    api,
-                    periphery_handle,
-                    d,
-                    eye.periphery_textures,
-                    periphery_input,
-                    periphery_size,
-                    jitter_periphery,
-                    d.camera_fov,
-                    eye.first_periphery || reset_all,
-                    mask,
-                )
-            } else {
-                1
-            };
-        }
-    } else {
-        static NO_CONTEXT: AtomicU32 = AtomicU32::new(0);
-        if NO_CONTEXT.fetch_add(1, Relaxed) < 3 {
-            log("[foveated-fsr] no context for this unit (the key was off when the engine created its upscaler?); the engine's dispatch\n");
+
+    // Phase 3: composite each eye directly into the engine's output at its side-by-side origin (no intermediate copy).
+    let mut composited = true;
+    for u in &active {
+        let origin = if wide { [u.index as u32 * u.src.output_w, 0] } else { [0, 0] };
+        if !u.eye_ref.eye().gpu.composite_dispatch(list, &u.src, masks, origin, settings.show_boundary) {
+            log(&format!("[foveated-fsr] unit {}: composite failed\n", u.index));
+            composited = false;
+            break;
         }
     }
-    let composited = result == 0 && eye.gpu.composite(list, &src, settings.show_boundary);
-    let copied = composited
-        && match &eye.half_output {
-            Some(h) => copy_half(list, h, game_output, index as u32 * src.output_w),
-            None => true,
-        };
-    if !composited {
-        log(&format!("[foveated-fsr] unit {index}: not composited (result {result})\n"));
+
+    // Barrier 3: single batched UAV barrier on engine output (unconditional in case unit 0 wrote before unit 1 failed)
+    // + restore all private textures to UAV.
+    let mut b3 = Vec::with_capacity(1 + active.len() * 12);
+    b3.push(uav_barrier(game_output));
+    for u in &active {
+        let eye = u.eye_ref.eye();
+        eye.gpu.push_output_transitions(
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            &mut b3,
+        );
+        eye.gpu.push_prepared_transitions(
+            true,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            &mut b3,
+        );
+        eye.gpu.push_prepared_transitions(
+            false,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            &mut b3,
+        );
     }
-    if copied {
-        eye.first_centre = false;
-        eye.first_periphery = false;
+    if !b3.is_empty() {
+        list.ResourceBarrier(&b3);
+    }
+
+    if composited {
+        for u in &active {
+            let eye = u.eye_ref.eye();
+            eye.first_centre = false;
+            eye.first_periphery = false;
+        }
         return true;
     }
-    log(&format!("[foveated-fsr] the private dispatch of unit {index} failed (result {result}); the engine's dispatch, turned off until the engine recreates its context\n"));
-    s.eyes[index] = None;
+    for u in &active {
+        s.eyes[u.index] = None;
+    }
     s.broken = true;
     s.fallback += 1;
     false
@@ -970,6 +1076,7 @@ pub unsafe fn dispatch(api: &Api, description: *const u64, engine: *mut *mut c_v
     s.wide = wide;
     let game_output = full.output;
     let low_motion = full.low_motion;
+    let masks = masks_of(d, &full);
     let units: Vec<(usize, usize, Source)> = if wide {
         (0..2usize).map(|e| (e, e, half_source(&full, e, low_motion))).collect()
     } else {
@@ -1030,11 +1137,7 @@ pub unsafe fn dispatch(api: &Api, description: *const u64, engine: *mut *mut c_v
         s.fallback += 1;
         return false;
     }
-    let mut ok = true;
-    for (index, physical, src) in units {
-        let shared = if index == 0 { engine } else { second };
-        ok = ok && run_unit(&mut s, api, list, d, src, game_output, shared, flags, index, physical, wide, m);
-    }
+    let ok = run_units_batched(&mut s, api, list, d, units, masks, game_output, engine, second, flags, wide, m, settings);
     if ok {
         s.engine_behind[if wide { 0 } else { side.max(0) as usize }] = true;
         s.active += 1;

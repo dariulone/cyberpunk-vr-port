@@ -110,7 +110,7 @@ pub fn prepare(
             let q = clamp2(corner + o, last);
             let s: Vec4 = depth_t.fetch(base + q);
             let d = s.x;
-            let nearer = if k.inverted_depth != 0 { d > depth } else { d < depth };
+            let nearer = if (k.inverted_depth & 1) != 0 { d > depth } else { d < depth };
             if nearer {
                 depth = d;
                 p = q;
@@ -152,7 +152,12 @@ pub fn composite(
         return;
     }
     let local = vec2(id.x as f32 + 0.5 - k.region_x as f32, id.y as f32 + 0.5 - k.region_y as f32);
-    let edge = local.min(vec2(k.region_w as f32, k.region_h as f32) - local);
+    let raw_edge = local.min(vec2(k.region_w as f32, k.region_h as f32) - local);
+    let left = if k.region_x == 0 { 1e9 } else { local.x };
+    let right = if k.region_x + k.region_w >= k.render_w { 1e9 } else { k.region_w as f32 - local.x };
+    let top = if k.region_y == 0 { 1e9 } else { local.y };
+    let bottom = if k.region_y + k.region_h >= k.render_h { 1e9 } else { k.region_h as f32 - local.y };
+    let edge = vec2(left.min(right), top.min(bottom));
     let blend = saturate(edge.x.min(edge.y) / (0.04 * k.region_w.min(k.region_h) as f32).max(1.0));
     // The centre's output covers exactly the region's output pixels: read, never resampled.
     let texel = clamp2(
@@ -175,10 +180,10 @@ pub fn composite(
             value = value + blend * (c - value);
         }
     }
-    if k.low_res_motion != 0 && edge.x >= 0.0 && edge.y >= 0.0 && edge.x.min(edge.y) < 3.0 {
+    if k.low_res_motion != 0 && raw_edge.x >= 0.0 && raw_edge.y >= 0.0 && raw_edge.x.min(raw_edge.y) < 3.0 {
         value = vec4(1.0, 0.0, 0.0, 1.0);
     }
-    unsafe { output.write(UVec2::new(id.x, id.y), value) };
+    unsafe { output.write(UVec2::new(id.x + k.color_base_x, id.y + k.color_base_y), value) };
 }
 
 /// The periphery at `uv` through Catmull-Rom (nine bilinear taps), clamped to the range of its four nearest texels.
