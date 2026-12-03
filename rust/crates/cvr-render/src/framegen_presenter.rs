@@ -762,7 +762,7 @@ impl Presenter {
         self.sdk_frame += 1;
         // SAFETY: the presenter's generator, the caller's objects, the frame's held inputs.
         let ok = unsafe {
-            crate::framegen_generator::cvr_framegen_generator_generate(
+            crate::framegen_generator::generate_with_lease(
                 self.generator,
                 device,
                 queue,
@@ -774,6 +774,7 @@ impl Presenter {
                 !interpolate,
                 self.sdk_frame,
                 &mut generated,
+                current.lease.clone(),
             )
         };
         if !ok {
@@ -1221,6 +1222,14 @@ pub fn last_selection_trace() -> (f64, f64) {
 #[no_mangle]
 pub extern "C" fn cvr_framegen_presenter_pending() -> bool {
     presenter().cadence.pending != 0
+}
+/// Order `queue` behind the generator's async compute queue when active (no-op on shared queues).
+pub(crate) fn queue_wait_for_generator(queue: *mut c_void) {
+    let p = presenter();
+    // SAFETY: the presenter's live generator and the caller's queue.
+    unsafe {
+        crate::framegen_generator::queue_wait_for_last(p.generator, queue);
+    }
 }
 /// Presenter::WantsFsr3Cycle: FSR3 has a frame for one more display cycle -- the real endpoint after an interpolated
 /// frame, or the extrapolated frame after the real one (the inline frame loop runs a second cycle for it).

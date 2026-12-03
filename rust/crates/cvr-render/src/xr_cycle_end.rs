@@ -742,9 +742,11 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
             release_ok: false,
             depth_ok: false,
         };
-        // a generated frame copied here is FSR3's compute queue's work: the copies wait for its last generation
-        if c.end.fg_selected && crate::fsr3::enabled() {
+        // a generated frame copied here may come from an async compute queue (FSR3 or FidelityFX):
+        // the copies wait for its last generation and its reads of the capture (both are no-ops when inactive)
+        if c.end.fg_selected {
             crate::fsr3::queue_wait_for_last(c.end.copy_queue);
+            crate::framegen_presenter::queue_wait_for_generator(c.end.copy_queue);
         }
         cvr_xr::swapchains::cvr_xr_submit_copies(&submit, &mut submitted);
         c.end.captured_read_fence = submitted.read_fence;
