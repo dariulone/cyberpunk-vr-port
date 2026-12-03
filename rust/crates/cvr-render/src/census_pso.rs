@@ -307,7 +307,7 @@ pub unsafe extern "C" fn cvr_census_sight_note(pso: *mut c_void, rva: u32, vrcam
         let mut cache = lock(&SIGHT_VS);
         for e in cache.iter_mut().filter(|e| e.hash == ids.vs && !e.written) {
             e.written = true;
-            sight_ps_dump(&e.bytes, "cyberpunkvr_sight_vs.bin");
+            sight_ps_dump(&e.bytes, &format!("cyberpunkvr_sight_vs_{:016X}.bin", e.hash));
             log(&format!(
                 "[pso] sight VS IN USE {:016X} ({} bytes) -- that is the one to replace",
                 e.hash,
