@@ -236,7 +236,12 @@ fn first(out: *mut *mut c_void) -> *mut c_void {
     }
 }
 fn created(out: *mut *mut c_void) -> bool {
-    !first(out).is_null()
+    let pso = first(out);
+    if !pso.is_null() {
+        crate::shader_patches::invalidate_address(pso);
+        return true;
+    }
+    false
 }
 fn record(pso: *mut c_void, ps: &Bytecode, vs: &Bytecode) {
     // SAFETY: a created pipeline and its shaders.
@@ -728,17 +733,18 @@ fn pipeline_created(pso: *mut c_void, cs: &Bytecode, ps: &Bytecode, vs: &Bytecod
 #[allow(clippy::too_many_arguments)]
 fn stream_twins(r: &'static Runtime, device: *mut c_void, desc: *const Desc, pso: *mut c_void, cs: &Bytecode, ps: &Bytecode, vs: &Bytecode, compute: bool) {
     pipeline_created(pso, cs, ps, vs);
-    let vertex_patch = !compute && !has_patch(ps) && has_patch(vs);
-    let patched = if compute {
-        cs
-    } else if vertex_patch {
-        vs
+    let (patched, vertex_patch) = if compute {
+        if !has_patch(cs) {
+            return;
+        }
+        (cs, false)
+    } else if has_patch(ps) {
+        (ps, false)
+    } else if has_patch(vs) {
+        (vs, true)
     } else {
-        ps
-    };
-    if !has_patch(patched) {
         return;
-    }
+    };
     // SAFETY: the caller's description, parsed into an owned copy.
     let Some(d) = (unsafe { desc.as_ref() }) else { return };
     // SAFETY: the description's stream.
