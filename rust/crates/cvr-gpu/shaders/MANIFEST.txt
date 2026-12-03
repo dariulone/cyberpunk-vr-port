@@ -41,7 +41,7 @@ framegen_flow_cs.dxil  cs_6_0  4632 bytes  framegen::flow  {"cb0", "t1", "u1", "
 framegen_scene_cut_cs.dxil  cs_6_0  6468 bytes  framegen::scene_cut  {"cb0", "s0", "t0", "t2", "u2"}
 framegen_prepare_inputs_cs.dxil  cs_6_0  5632 bytes  framegen::prepare_inputs  {"cb0", "t0", "t1", "u0", "u1"}
 fsr3_dilate_clear_cs.dxil  cs_6_0  3588 bytes  fsr3::dilate_clear  {"cb0", "u2"}
-fsr3_dilate_cs.dxil  cs_6_0  7048 bytes  fsr3::dilate  {"cb0", "t0", "t1", "u0", "u1", "u2", "u4"}
+fsr3_dilate_cs.dxil  cs_6_0  7020 bytes  fsr3::dilate  {"cb0", "t0", "t1", "u0", "u1", "u2", "u4"}
 fsr3_dilate_resolve_cs.dxil  cs_6_0  3796 bytes  fsr3::dilate_resolve  {"cb0", "u2", "u3"}
 fsr3_warp_cs.dxil  cs_6_0  5276 bytes  fsr3::warp  {"cb0", "s0", "t0", "t1", "u0"}
 nr_encode_cs.dxil  cs_6_0  4652 bytes  neural_render::encode  {"cb0", "t0", "u0"}

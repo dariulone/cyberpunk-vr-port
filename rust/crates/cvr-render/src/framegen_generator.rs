@@ -2831,15 +2831,27 @@ unsafe fn test_marker(name: &str) -> bool {
     GetFileAttributesW(full.as_ptr()) != u32::MAX
 }
 
+/// The device nvidia_optical_flow last checked (0: none yet) and what it found.
+static OFA_CHECKED: AtomicUsize = AtomicUsize::new(0);
+static OFA_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// NVIDIA optical flow as the generator last found it, for the VR Settings panel: -1 not checked yet (frame
+/// generation has not run on a device), 0 unavailable (AMD, Intel, no nvofapi64.dll, or the cvr_simulate_amd.txt
+/// test), 1 available.
+pub fn nvidia_optical_flow_status() -> i32 {
+    if OFA_CHECKED.load(Acquire) == 0 {
+        -1
+    } else {
+        i32::from(OFA_AVAILABLE.load(Relaxed))
+    }
+}
+
 /// NVIDIA's optical-flow engine needs an NVIDIA GPU and its driver library. Anywhere else (AMD, Intel) the FidelityFX
 /// optical flow stands in, so the NVIDIA setting -- the default -- still generates.
 unsafe fn nvidia_optical_flow(device: &ID3D12Device) -> bool {
-    static CHECKED: AtomicUsize = AtomicUsize::new(0);
-    static AVAILABLE: AtomicBool = AtomicBool::new(false);
-    if device.as_raw() as usize == CHECKED.load(Relaxed) {
-        return AVAILABLE.load(Relaxed);
+    if device.as_raw() as usize == OFA_CHECKED.load(Relaxed) {
+        return OFA_AVAILABLE.load(Relaxed);
     }
-    CHECKED.store(device.as_raw() as usize, Relaxed);
     let mut available = false;
     let mut vendor = 0u32;
     if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() {
@@ -2871,7 +2883,9 @@ unsafe fn nvidia_optical_flow(device: &ID3D12Device) -> bool {
             "unavailable, FidelityFX optical flow is used"
         }
     ));
-    AVAILABLE.store(available, Relaxed);
+    OFA_AVAILABLE.store(available, Relaxed);
+    // published after the result, so the panel never reads a checked device with a stale answer
+    OFA_CHECKED.store(device.as_raw() as usize, Release);
     available
 }
 

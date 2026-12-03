@@ -2227,17 +2227,35 @@ pub unsafe extern "C" fn cvr_draw_live_controls_framegen(state: *mut LiveControl
         );
     } else if fg.backend == BACKEND_ANR && fg.enabled && active != BACKEND_ANR {
         ui::text_wrapped(c"ANR FG is not available here (%s); FidelityFX is used.", &[Arg::S((rt.dlssg_reason)(1))]);
-    } else if fg.backend == BACKEND_NVIDIA && fg.enabled && active == BACKEND_FIDELITYFX {
-        ui::text_wrapped(
-            c"NVIDIA optical flow is not available on this GPU; FidelityFX optical flow is used.",
-            &[],
-        );
-    } else if fg.backend == BACKEND_NVIDIA && fg.flow_scale != 0 {
-        changed |= ui::combo_z(
-            c"NVIDIA quality",
-            &mut fg.quality,
-            b"Fast (performance)\0Medium (balanced)\0Slow (best)\0\0",
-        );
+    } else if fg.backend == BACKEND_NVIDIA {
+        // xr_framegen_quality is only NVIDIA OFA's performance level: FidelityFX (backend 0, or backend 1 downgraded on
+        // AMD/Intel) has no such setting, so the combo is hidden there; Optical flow below stays as it is. -1: the
+        // generator has not checked this GPU yet (frame generation not run), 0: no NVIDIA optical flow, 1: available.
+        let ofa = crate::framegen_generator::nvidia_optical_flow_status();
+        // flow_scale 0 also runs FidelityFX (game vectors only), which is not a missing NVIDIA OFA
+        let downgraded = fg.enabled && fg.flow_scale != 0 && active == BACKEND_FIDELITYFX;
+        if ofa == 0 || downgraded {
+            ui::text_wrapped(
+                c"NVIDIA optical flow is not available on this GPU; FidelityFX optical flow is used (NVIDIA quality does not apply).",
+                &[],
+            );
+        } else if fg.flow_scale != 0 {
+            let unknown = ofa < 0;
+            ui::begin_disabled(unknown);
+            changed |= ui::combo_z(
+                c"NVIDIA quality",
+                &mut fg.quality,
+                b"Fast (performance)\0Medium (balanced)\0Slow (best)\0\0",
+            );
+            if ui::is_item_hovered_flags(ALLOW_WHEN_DISABLED) {
+                if unknown {
+                    ui::set_tooltip(c"NVIDIA optical flow's performance level. Available once frame generation has run and found NVIDIA optical flow on this GPU.", &[]);
+                } else {
+                    ui::set_tooltip(c"NVIDIA optical flow's performance level. Does not affect FidelityFX.", &[]);
+                }
+            }
+            ui::end_disabled();
+        }
     }
     if fg.backend == BACKEND_FIDELITYFX || fg.backend == BACKEND_NVIDIA {
         let mut scale = match fg.flow_scale {
