@@ -453,6 +453,8 @@ mod ffx_api {
             return dispatch()(context, description);
         }
         if kind == DISPATCH_UPSCALE {
+            #[cfg(feature = "rust-build")]
+            crate::foveated_fsr::note_motion_vectors(description);
             let list = first_member(description.cast(), 16); // after the {type, next} header
             if !list.is_null() {
                 cvr_framegen_capture_upscaler_inputs(list);

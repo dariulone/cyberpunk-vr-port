@@ -309,6 +309,8 @@ pub unsafe extern "C" fn cvr_optics_full_rate(
 struct Velocity {
     resource: Option<ID3D12Resource>,
     heap: Option<ID3D12DescriptorHeap>,
+    /// Previous heaps kept alive for the session so any in-flight LensVelocityPass RTV CPU handle never dangles.
+    retired_heaps: Vec<ID3D12DescriptorHeap>,
     rtv: usize,
     ready: bool,
 }
@@ -317,6 +319,7 @@ unsafe impl Send for Velocity {}
 static VELOCITY: Mutex<Velocity> = Mutex::new(Velocity {
     resource: None,
     heap: None,
+    retired_heaps: Vec::new(),
     rtv: 0,
     ready: false,
 });
@@ -324,7 +327,9 @@ fn velocity() -> MutexGuard<'static, Velocity> {
     VELOCITY.lock().unwrap_or_else(|e| e.into_inner())
 }
 static VELOCITY_FORMAT_LOGGED: AtomicBool = AtomicBool::new(false);
-/// MotionVectorsTagged: Streamline's MotionVectors tag (sl::BufferType 1) names the velocity target.
+/// MotionVectorsTagged: Streamline's MotionVectors tag (sl::BufferType 1) or AMD's native/FFX motion input names
+/// the velocity target. Validates the candidate before mutating state so an incompatible resource never clobbers
+/// an already-valid target.
 ///
 /// # Safety
 /// `resource` is null or live.
@@ -337,12 +342,6 @@ pub unsafe extern "C" fn cvr_optics_motion_vectors_tagged(resource: *mut c_void,
     if v.resource.as_ref().is_some_and(|x| x.as_raw() == resource) {
         return;
     }
-    *v = Velocity {
-        resource: None,
-        heap: None,
-        rtv: 0,
-        ready: false,
-    };
     let desc = r.GetDesc();
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || desc.Format != DXGI_FORMAT_R16G16_FLOAT
@@ -350,7 +349,7 @@ pub unsafe extern "C" fn cvr_optics_motion_vectors_tagged(resource: *mut c_void,
     {
         if !VELOCITY_FORMAT_LOGGED.swap(true, Ordering::Relaxed) {
             log(&format!(
-                "[optics] Velocity tag format {} flags {:X} unsupported; lens velocity off\n",
+                "[optics] Velocity tag format {} flags {:X} unsupported; ignoring candidate\n",
                 desc.Format.0 as u32, desc.Flags.0 as u32
             ));
         }
@@ -377,12 +376,13 @@ pub unsafe extern "C" fn cvr_optics_motion_vectors_tagged(resource: *mut c_void,
     };
     let rtv = heap.GetCPUDescriptorHandleForHeapStart();
     device.CreateRenderTargetView(r, Some(&view), rtv);
-    *v = Velocity {
-        resource: Some(r.clone()),
-        heap: Some(heap),
-        rtv: rtv.ptr,
-        ready: true,
-    };
+    if let Some(old_heap) = v.heap.take() {
+        v.retired_heaps.push(old_heap);
+    }
+    v.resource = Some(r.clone());
+    v.heap = Some(heap);
+    v.rtv = rtv.ptr;
+    v.ready = true;
     // Re-tagged every time the game recreates its motion vectors: a line for the debug log only.
     if verbose {
         log(&format!(

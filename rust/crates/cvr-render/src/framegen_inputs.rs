@@ -1024,7 +1024,14 @@ pub unsafe extern "C" fn cvr_framegen_record_native_inputs(
     if tags.is_null() {
         return false;
     }
-    record_inputs(core::slice::from_raw_parts(tags, 2), list, true)
+    let slice = core::slice::from_raw_parts(tags, 2);
+    // Scope lenses write their velocity into this target on AMD too (Streamline slSetTag does not run here).
+    for tag in slice {
+        if tag.kind == 1 && !tag.resource.is_null() {
+            cvr_gpu::optics::cvr_optics_motion_vectors_tagged(tag.resource, cvr_cpp_framegen_verbose());
+        }
+    }
+    record_inputs(slice, list, true)
 }
 
 /// InstallInputHooks: slSetConstants and slEvaluateFeature, once sl.interposer.dll is loaded, then engine stereo's
