@@ -207,6 +207,14 @@ const IDLE_RELEASE_MS: u64 = 20_000;
 /// made again off the Present thread when it shows again (a frame or two later). Slots still on the GPU or still held
 /// by the frame's drawer are left for a later call.
 fn release_idle(r: &mut Render, channel: u32) {
+    // Never give the slots back (#335, #200). On a 12 GB card the game fills its budget within minutes; a slot made
+    // again after a native menu (or any 20 s idle) then lands in system memory and every frame's capture reads the
+    // HUD canvas over PCIe (GPU 99 % busy at a third of its power). Kept from their first making, they stay resident
+    // and the game's own streaming works around them.
+    const KEEP_SLOTS: bool = true;
+    if KEEP_SLOTS {
+        return;
+    }
     if r.last_content == 0 || now().wrapping_sub(r.last_content) < IDLE_RELEASE_MS {
         return;
     }
