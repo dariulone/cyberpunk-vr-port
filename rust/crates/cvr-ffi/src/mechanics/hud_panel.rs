@@ -121,11 +121,11 @@ fn info_field(info: &Handle, name: &str) -> R<*mut [f32; 2]> {
         .map(|p| p as *mut [f32; 2])
         .ok_or_else(|| format!("no inkHudEntryInfo {name}"))
 }
-fn read_field(info: &Handle, name: &str) -> R<[f64; 2]> {
+pub(super) fn read_field(info: &Handle, name: &str) -> R<[f64; 2]> {
     // SAFETY: the field just found.
     Ok(v2(unsafe { *info_field(info, name)? }))
 }
-fn write_field(info: &Handle, name: &str, value: [f64; 2]) -> R<()> {
+pub(super) fn write_field(info: &Handle, name: &str, value: [f64; 2]) -> R<()> {
     // SAFETY: as above.
     unsafe { *info_field(info, name)? = [value[0] as f32, value[1] as f32] };
     Ok(())

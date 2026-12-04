@@ -3,7 +3,7 @@
 //! - which UI overlay owns the B button (VRUiPopup): the phone (UI_ComDevice.ContactsActive, every frame), the radio
 //!   port and the vehicle list (their marker widgets -- RadioportTitle, vehicleIconContainer -- under a visible slot
 //!   of the HUD's NotificationsContainer, ten times a second; the container found once through the ink layers and
-//!   kept while it answers). The two popups' Root sits lower in VR, a share of the window height (8 % / 15 %);
+//!   kept while it answers). The radio's Root stays level, the vehicle list's 15 % lower without the panel;
 //! - a braindance (VRInBraindance) and the scene gate (VRBraindance, VRSceneCamera, VRPlayerCamera, VRBdSceneFov): open
 //!   in a braindance, or at SceneTier 2+ latched on the scene's first frame when the active camera's fov differs from
 //!   the player's camera component's and the scene reports a camera of its own (let go after 0.5 s without one), never
@@ -23,7 +23,7 @@ use cvr_host::log;
 use red4ext_abi::cname::CName;
 use red4ext_abi::cstring::CString;
 use red4ext_abi::handle::Handle;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 const RESTRICTION: &str = "GameplayRestriction.VehicleFPP";
@@ -47,6 +47,8 @@ struct State {
     ui_sent: Option<i32>,
     notif: Handle,
     notif_window: Handle,
+    /// The class of the layer holding the container (log).
+    notif_layer: u64,
     cleaned: Option<u64>,
     cleanup_time: f64,
     stand_on: bool,
@@ -150,28 +152,147 @@ fn notifications_container(s: &mut State) -> Handle {
         if !cont.is_null() {
             s.notif = cont;
             s.notif_window = vw;
+            s.notif_layer = m::<u64>(&layer, "GetClassName", &[]).unwrap_or(0);
             break;
         }
     }
     s.notif.clone()
 }
-/// The radio port's and the vehicle list's Root, lowered by a share of the window height.
+/// The radio/vehicle popup is drawn in-eye (a per-eye layer) with or without the HUD panel. The radio stays level; the
+/// vehicle list is lowered a share of the window without the panel. The vignette stays, stretched past the window.
 fn drop_popup(s: &State, root: &Handle, what: &str) {
     let share = match what {
-        "radio" => 0.08,
+        "radio" => 0.0,
         "vehicle" => 0.15,
         _ => return,
     };
-    let Ok(size) = m::<[f32; 2]>(&s.notif_window, "GetSize", &[]) else { return };
-    if size[1] <= 0.0 || root.is_null() {
+    if root.is_null() {
         return;
     }
-    let want = share * size[1];
+    let panel = cvr_settings::lc!(xrHudPanel) != 0;
+    let win = m::<[f32; 2]>(&s.notif_window, "GetSize", &[]).ok().filter(|w| w[0] > 0.0 && w[1] > 0.0);
+    let want = if panel || share == 0.0 {
+        0.0
+    } else {
+        let Some(win) = win else { return };
+        share * win[1]
+    };
     let Ok(t) = m::<[f32; 2]>(root, "GetTranslation", &[]) else { return };
     if (t[1] - want).abs() > 0.5 || t[0].abs() > 0.5 {
-        let v = [0.0f32, want];
-        // SAFETY: the widget, held; the value lives for the call.
-        unsafe { method_typed::<()>(root.instance, "SetTranslation", &["Vector2"], &[Value::Ptr(v.as_ptr().cast())]) };
+        set_translation(root, [0.0, want]);
+    }
+    let rs = m::<[f32; 2]>(root, "GetSize", &[]).ok().filter(|r| r[0] > 0.0 && r[1] > 0.0);
+    // the game shrinks the Root (0.69 for the radio) and centres it above the eye's middle: cover that too
+    let shrink = m::<[f32; 2]>(root, "GetScale", &[]).ok().map(|k| k[0].min(k[1])).filter(|k| *k > 0.05).unwrap_or(1.0);
+    let scale = match (win, rs) {
+        (Some(w), Some(r)) => cover_scale(w, r).map(|[x, y]| [x * COVER / shrink, y * COVER / shrink]),
+        _ => None,
+    };
+    let mut first = Handle::null();
+    keep_backdrop(root, want, what, scale, 1, &mut first);
+    let bit = if what == "radio" { 1 } else { 2 };
+    if TREE_LOGGED.load(Ordering::Relaxed) & bit == 0 {
+        let mut names = String::new();
+        describe_tree(root, 1, &mut names);
+        if !names.is_empty() && TREE_LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            let rt = m::<[f32; 2]>(root, "GetTranslation", &[]).unwrap_or([f32::NAN; 2]);
+            let vs = m::<[f32; 2]>(&first, "GetSize", &[]).unwrap_or([0.0; 2]);
+            let [sx, sy] = scale.unwrap_or([1.0, 1.0]);
+            let [ww, wh] = win.unwrap_or([0.0; 2]);
+            let [rw, rh] = rs.unwrap_or([0.0; 2]);
+            log!(
+                "[force-fpp] the {what} popup: Root at ({:.0}, {:.0}), backdrop {} ({:.0} x {:.0}) scaled {sx:.2} x {sy:.2} to cover the {ww:.0} x {wh:.0} window (Root {rw:.0} x {rh:.0}, layer {}, panel {}); Root:{names}\n",
+                rt[0],
+                rt[1],
+                if first.is_null() { "-".to_string() } else { name_of(&first) },
+                vs[0],
+                vs[1],
+                CName(s.notif_layer).text(),
+                if panel { "on" } else { "off" }
+            );
+        }
+    }
+}
+fn set_translation(w: &Handle, v: [f32; 2]) {
+    // SAFETY: the widget, held; the value lives for the call.
+    unsafe { method_typed::<()>(w.instance, "SetTranslation", &["Vector2"], &[Value::Ptr(v.as_ptr().cast())]) };
+}
+/// Full-window backdrop widgets near the Root (outside the content marker): kept centred on the window and stretched.
+const BACKDROP: [&str; 4] = ["vignette", "background", "backdrop", "gradient"];
+/// The popups (1 radio, 2 vehicle) whose tree was logged.
+static TREE_LOGGED: AtomicU32 = AtomicU32::new(0);
+fn is_backdrop(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    BACKDROP.iter().any(|k| n.contains(k))
+}
+/// Past the window's edge by this much (rounding, the lens's black border).
+const OVERSCAN: f32 = 1.03;
+/// On top of the game's own backdrop scale: the popup's centre sits off the eye's middle, and the eye clips the excess.
+const COVER: f32 = 2.0;
+/// The backdrop's scale so the Root's design area (fitted by one axis) covers the whole window on the other axis.
+fn cover_scale(win: [f32; 2], root: [f32; 2]) -> Option<[f32; 2]> {
+    let (wa, ra) = (win[1] / win[0], root[1] / root[0]);
+    if !(wa.is_finite() && ra.is_finite() && wa > 0.0 && ra > 0.0) {
+        return None;
+    }
+    let sy = ((wa / ra).max(1.0) * OVERSCAN).min(4.0);
+    let sx = ((ra / wa).max(1.0) * OVERSCAN).min(4.0);
+    Some([sx, sy])
+}
+/// Our last backdrop translation (y), as f32 bits: values the game set itself are left alone.
+static BACKDROP_T: AtomicU32 = AtomicU32::new(0);
+fn keep_backdrop(w: &Handle, drop: f32, what: &str, scale: Option<[f32; 2]>, depth: i32, first: &mut Handle) {
+    if depth > 2 {
+        return;
+    }
+    let marker = if what == "radio" { "RadioportTitle" } else { "vehicleIconContainer" };
+    for k in 0..children(w) {
+        let c = child(w, k);
+        if c.is_null() || name_of(&c) == marker || subtree_has(&c, marker, depth) {
+            continue;
+        }
+        if !is_backdrop(&name_of(&c)) {
+            keep_backdrop(&c, drop, what, scale, depth + 1, first);
+            continue;
+        }
+        if first.is_null() {
+            *first = c.clone();
+        }
+        // leave game-animated translations alone
+        if let Ok(t) = m::<[f32; 2]>(&c, "GetTranslation", &[]) {
+            let last = f32::from_bits(BACKDROP_T.load(Ordering::Relaxed));
+            let ours = t[0].abs() <= 0.5 && (t[1].abs() <= 0.5 || (t[1] - last).abs() <= 0.5);
+            if ours && (t[1] + drop).abs() > 0.5 {
+                set_translation(&c, [0.0, -drop]);
+            }
+            if ours {
+                BACKDROP_T.store((-drop).to_bits(), Ordering::Relaxed);
+            }
+        }
+        // stretched about its centre: a render transform, the Root's layout untouched. The game sets its own scale
+        // (1.05 x 1.42 on the radio, below k): ours goes on top of it, again whenever the game sets it back.
+        if let (Some(k), Ok(cur)) = (scale, m::<[f32; 2]>(&c, "GetScale", &[])) {
+            if cur[0] < k[0] * 0.99 || cur[1] < k[1] * 0.99 {
+                let want = [(cur[0].max(1.0) * k[0]).min(8.0), (cur[1].max(1.0) * k[1]).min(8.0)];
+                super::lobby_ink::v2(&c, "SetRenderTransformPivot", 0.5, 0.5);
+                super::lobby_ink::v2(&c, "SetScale", f64::from(want[0]), f64::from(want[1]));
+            }
+        }
+    }
+}
+/// The Root's widgets two levels down, by name, for the log (which of them is the backdrop).
+fn describe_tree(w: &Handle, depth: i32, out: &mut String) {
+    if depth > 2 {
+        return;
+    }
+    for k in 0..children(w) {
+        let c = child(w, k);
+        if c.is_null() {
+            continue;
+        }
+        let name = name_of(&c);
+        out.push_str(&format!(" {}{}{}", "-".repeat(depth as usize), name, if is_backdrop(&name) { "*" } else { "" }));
+        describe_tree(&c, depth + 1, out);
     }
 }
 fn popup_widget_open(s: &mut State) -> (bool, &'static str) {
@@ -538,6 +659,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         ui_sent: None,
         notif: Handle::null(),
         notif_window: Handle::null(),
+        notif_layer: 0,
         cleaned: None,
         cleanup_time: 0.5,
         stand_on: false,
@@ -663,4 +785,18 @@ pub(super) fn dev_window(frame: [f32; 2]) {
         w::text("Blocking is the game's own: GameplayRestriction.VehicleFPP makes");
         w::text("IsVehicleCameraChangeBlocked true, so ToggleVehCamera does nothing.");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cover_scale;
+    #[test]
+    fn backdrop_covers_a_tall_eye_window() {
+        let [sx, sy] = cover_scale([2648.0, 2864.0], [3840.0, 2160.0]).unwrap();
+        assert!((sx - 1.03).abs() < 1e-4);
+        assert!((sy - 1.92 * 1.03).abs() < 0.01, "{sy}");
+        let [sx, sy] = cover_scale([3840.0, 2160.0], [3840.0, 2160.0]).unwrap();
+        assert!((sx - 1.03).abs() < 1e-4 && (sy - 1.03).abs() < 1e-4);
+        assert!(cover_scale([0.0, 1.0], [1.0, 1.0]).is_none());
+    }
 }
