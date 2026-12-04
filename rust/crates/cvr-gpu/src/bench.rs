@@ -330,6 +330,20 @@ impl Bench {
         // SAFETY: a live buffer and the bench's heap.
         unsafe { self.device.CreateShaderResourceView(buffer, Some(&desc), self.slot(n)) };
     }
+    /// A raw buffer SRV (`ByteAddressBuffer`, `DXGI_FORMAT_R32_TYPELESS`, `D3D12_BUFFER_SRV_FLAG_RAW`, `dwords` 32-bit
+    /// elements) over `buffer` at slot `n`.
+    pub fn raw_buffer_srv(&self, n: u32, buffer: &ID3D12Resource, dwords: u32) {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: dwords, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+            },
+        };
+        // SAFETY: a live buffer and the bench's heap.
+        unsafe { self.device.CreateShaderResourceView(buffer, Some(&desc), self.slot(n)) };
+    }
     /// A UAV of `t` (or a null UAV of `format`) at slot `n`.
     pub fn uav(&self, n: u32, t: Option<&Texture>, format: DXGI_FORMAT) {
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {

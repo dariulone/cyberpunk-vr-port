@@ -60,6 +60,6 @@ world_marker_text_stereo_vs.dxil  vs_6_0  7284 bytes  world_markers::text_stereo
 world_marker_sprite_stereo_z_vs.dxil  vs_6_0  7304 bytes  world_markers::sprite_stereo_z_main  {"cb1", "cb5", "cb7"}
 world_marker_sprite_stereo_one_vs.dxil  vs_6_0  7288 bytes  world_markers::sprite_stereo_one_main  {"cb1", "cb5", "cb7"}
 vision_highlight_cs.dxil  cs_6_0  36588 bytes  vision::main  {"cb0", "cb1", "cb12", "cb6", "s11", "t0", "t1", "t2", "t4", "t5", "t6", "t7", "t8", "u0", "u1"}
-sight_reflex_vs.dxil  vs_6_0  12376 bytes  sight::reflex_vs  {"cb0", "cb1", "cb5", "cb7", "t10"}
+sight_reflex_vs.dxil  vs_6_0  12284 bytes  sight::reflex_vs  {"cb0", "cb1", "cb5", "cb7", "t10"}
 sight_reflex_ps.dxil  ps_6_0  25996 bytes  sight_ps::reflex_ps  {"cb0", "cb4", "s0", "t0", "t0,space1"}
 sight_reflex_ps_scope.dxil  ps_6_0  24716 bytes  sight_ps::reflex_ps_scope  {"cb0", "cb4", "s0", "t0", "t0,space1"}
