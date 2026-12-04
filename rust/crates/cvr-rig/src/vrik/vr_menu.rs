@@ -57,6 +57,8 @@ extern "C" {
     static g_wheelBlendRight: AtomicU32;
     fn cvr_cpp_xr_raw_controller_state(out: *mut VrController) -> bool;
     fn cvr_cpp_fbt_calibrating() -> bool;
+    /// The game's own menu mode (pause, hub, map...): 0 in gameplay.
+    fn cvr_cpp_menu_mode() -> i32;
     /// xr_menu_gesture, xr_vr_weapon_wheel.
     fn cvr_cpp_menu_controls(gesture: *mut i32, weapon_wheel: *mut i32);
     fn cvr_cpp_vrui_consume_menu_summon() -> bool;
@@ -338,7 +340,17 @@ pub extern "C" fn cvr_vrmenu_blink_closure() -> f32 {
 #[no_mangle]
 pub extern "C" fn cvr_vrmenu_captures_buttons() -> bool {
     // SAFETY: a C++ service reading a flag.
-    (interface_on() && CAPTURE.load(Relaxed)) || unsafe { cvr_cpp_fbt_calibrating() }
+    if unsafe { cvr_cpp_fbt_calibrating() } {
+        return true;
+    }
+    // While one of the game's own menus is up (pause, hub, map, a vendor), it gets the face buttons and the triggers,
+    // even if the VR menu still believes it is open (#263). The VR menu is a world panel and never sets the game's
+    // menu mode, so in gameplay this changes nothing.
+    // SAFETY: a C++ service reading the game's menu mode.
+    if unsafe { cvr_cpp_menu_mode() } != 0 {
+        return false;
+    }
+    interface_on() && CAPTURE.load(Relaxed)
 }
 /// The VR interface (xr_vr_interface): off, the menus, the wheel and the vendor and storage routes leave the game alone.
 fn interface_on() -> bool {
