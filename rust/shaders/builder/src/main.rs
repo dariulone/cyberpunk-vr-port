@@ -574,11 +574,11 @@ const IEEE_STRICT: &[&str] = &[
     "sight_ps::reflex_ps_scope",
 ];
 
-/// The typed buffers a shader reads (entry point, register, the HLSL type): written in Rust as a read-only storage
-/// buffer of u32 (naga has no texel buffers: a ByteAddressBuffer), its declaration made the engine's typed view and each
-/// `Load(i*4+0)` of a dword element `i` the view's `Load(i).x` -- the sight's skinning matrices, read as raw dwords from
-/// a Buffer<uint4> over R32_UINT exactly as the engine's shader does.
-const TYPED_BUFFERS: &[(&str, &str, &str)] = &[("sight::reflex_vs", "t10", "Buffer<uint4>")];
+/// The typed buffers a shader reads (entry point, register, the HLSL type).
+/// Note: game 2.5's skinned sight VS (B99868EB53FB5975) binds t10 as SRVRaw (ByteAddressBuffer),
+/// so sight::reflex_vs keeps naga's native ByteAddressBuffer instead of rewriting to Buffer<uint4>
+/// (a typed load on a raw R32_TYPELESS descriptor fails on AMD RDNA 3 and collapses the sight quad).
+const TYPED_BUFFERS: &[(&str, &str, &str)] = &[];
 
 /// The buffer at `register` in `hlsl` made `ty`, its loads by dword index.
 fn typed_buffer(hlsl: &str, register: &str, ty: &str) -> Result<String, String> {
