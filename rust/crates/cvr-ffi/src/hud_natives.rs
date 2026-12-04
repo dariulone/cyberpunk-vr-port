@@ -1027,13 +1027,109 @@ fn note_fit(name: u64, r: Rect, texture_width: f32, texture_height: f32) {
     seen.push(name);
     let index = cvr_settings::hud_layout::element_index(name);
     cvr_host::vlog!(
-        "[hud-panel] the slot of entry {name:#x} (element {index}{}) is {:.0} x {:.0} (aspect {:.3}), its texture {texture_width:.0} x {texture_height:.0} (aspect {:.3})\n",
+        "[hud-panel] the slot of entry {} ({name:#x}, element {index}{}) is {:.0} x {:.0} (aspect {:.3}), its texture {texture_width:.0} x {texture_height:.0} (aspect {:.3})\n",
+        CName(name).text(),
         if name == entry_hash(b"subtitles") { ", the subtitles: fitted" } else { "" },
         r.width,
         r.height,
         r.width / r.height,
         texture_width / texture_height
     );
+}
+/// A HUD entry crop the port grew (hud_hints): the widget holding its info, the info, the crop as authored [x, y, w, h].
+/// Its texture only grows, so the entry stays registered until the HUD root changes.
+struct CropGrowth {
+    holder: Handle,
+    info: Handle,
+    authored: [f32; 4],
+    /// The entry's root widget once matched (the holder or one of its parents), and the frames spent looking.
+    entry_root: usize,
+    tries: u32,
+}
+// SAFETY: the handles are made, used and dropped on the game's main thread.
+unsafe impl Send for CropGrowth {}
+static CROP_GROWTH: Mutex<Vec<CropGrowth>> = Mutex::new(Vec::new());
+static CROP_GROWTH_ROOT: AtomicUsize = AtomicUsize::new(0);
+/// hud_hints grew this entry's crop: its sprite rect follows the texture (grown_rect). The first authored crop is kept.
+pub(crate) fn note_crop_growth(holder: &Handle, info: &Handle, authored: [f32; 4]) {
+    if holder.is_null() || info.is_null() || !(authored[2] > 0.0 && authored[3] > 0.0) {
+        return;
+    }
+    let mut g = CROP_GROWTH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = g.iter_mut().find(|c| c.holder.instance == holder.instance) {
+        if c.info.instance != info.instance {
+            c.info = info.clone();
+        }
+        return;
+    }
+    if g.len() < 16 {
+        g.push(CropGrowth { holder: holder.clone(), info: info.clone(), authored, entry_root: 0, tries: 0 });
+    }
+}
+/// The registered growth of the entry rooted at `entry_root`: the holder matched once by its parent chain.
+unsafe fn crop_growth_of(g: &mut [CropGrowth], entry_root: usize, name: u64) -> Option<&CropGrowth> {
+    if entry_root == 0 {
+        return None;
+    }
+    let i = match g.iter().position(|c| c.entry_root == entry_root) {
+        Some(i) => i,
+        None => {
+            let i = g.iter_mut().position(|c| {
+                if c.entry_root != 0 || c.tries > 600 {
+                    return false;
+                }
+                let mut w = c.holder.clone();
+                for _ in 0..6 {
+                    if w.is_null() {
+                        break;
+                    }
+                    if w.instance as usize == entry_root {
+                        return true;
+                    }
+                    w = lock_weak(w.instance as usize, WIDGET_PARENT);
+                }
+                false
+            })?;
+            g[i].entry_root = entry_root;
+            let a = g[i].authored;
+            log!(
+                "[hud-panel] entry {} ({name:#x}): its crop grown from {:.0} x {:.0} at ({:.0}, {:.0}), its sprite follows the texture\n",
+                CName(name).text(),
+                a[2],
+                a[3],
+                a[0],
+                a[1]
+            );
+            i
+        }
+    };
+    Some(&g[i])
+}
+/// The slot's rect (laid out for the authored crop) stretched to the texture's real extent at the slot's own scale, so
+/// a grown crop is drawn 1:1 instead of squeezed into the authored slot. Unchanged when the texture is the crop's size.
+fn grown_rect(r: Rect, authored: [f32; 4], offset: [f32; 2], texture_width: f32, texture_height: f32, design_scale: f32) -> Rect {
+    let ok = |v: f32| v.is_finite() && v > 0.0;
+    if !(ok(design_scale) && ok(authored[2]) && ok(authored[3]) && ok(texture_width) && ok(texture_height) && ok(r.width) && ok(r.height)) {
+        return r;
+    }
+    // the slot already follows the texture (fit_aspect's 2 %): nothing to stretch
+    if ((r.width / r.height) / (texture_width / texture_height) - 1.0).abs() <= 0.02 {
+        return r;
+    }
+    let kx = r.width / authored[2];
+    let ky = r.height / authored[3];
+    let width = texture_width / design_scale * kx;
+    let height = texture_height / design_scale * ky;
+    // a texture far from the authored crop is not ours to follow
+    if !(0.5..=3.0).contains(&(width / r.width)) || !(0.5..=3.0).contains(&(height / r.height)) {
+        return r;
+    }
+    Rect {
+        x: r.x + (offset[0] - authored[0]) * kx,
+        y: r.y + (offset[1] - authored[1]) * ky,
+        width,
+        height,
+    }
 }
 /// THE ENGINE'S STEREO LAYS THE HUD OUT TWO EYES WIDE: the panel is built on the one-eye root instead. The HUD's
 /// windows hang from its 3840 x 2160 design area, which the layer centres in either root, so the move is one scale about
@@ -1683,6 +1779,9 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
             return 0;
         }
         if r != s.last_root {
+            if CROP_GROWTH_ROOT.swap(r, Relaxed) != r {
+                CROP_GROWTH.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
             restore(s);
             s.layout_cache.clear();
             s.last_root = r;
@@ -1727,6 +1826,15 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
         let (mut map_rect, mut quest_rect) = (Rect::default(), Rect::default());
         let mut quest_sprite: Option<usize> = None;
         {
+            let mut growth = CROP_GROWTH.lock().unwrap_or_else(|e| e.into_inner());
+            let design_scale = hud_design_scale();
+            for c in growth.iter_mut().filter(|c| c.entry_root == 0) {
+                c.tries += 1;
+                if c.tries == 601 {
+                    log!("[hud-panel] a grown crop's holder is under no HUD entry's root: its sprite is not followed
+");
+                }
+            }
             let _lock = SharedLock::new(hud + HUD_LAYER_LOCK);
             for e in entries(hud) {
                 let slot_widget: usize = at(e, ENTRY_SLOT_WIDGET);
@@ -1777,6 +1885,15 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
                     },
                     dirty,
                 );
+                // A crop hud_hints grew: the sprite follows the grown texture instead of squeezing it into the slot.
+                if !growth.is_empty() {
+                    if let Some(c) = crop_growth_of(&mut growth, at(e, ENTRY_ROOT_WIDGET), name) {
+                        let offset = at::<[f32; 2]>(c.info.instance as usize, INFO_OFFSET);
+                        let tw = at::<u32>(slot_texture, TEXTURE_WIDTH) as f32;
+                        let th = at::<u32>(slot_texture, TEXTURE_HEIGHT) as f32;
+                        rect = grown_rect(rect, c.authored, offset, tw, th, design_scale);
+                    }
+                }
                 if name == entry_hash(b"level up notifications") {
                     rect = level_up_place(rect, root_width as f32, height as f32);
                 }
@@ -2214,5 +2331,30 @@ pub unsafe extern "C" fn VRPhysicalOpticsProbe(
     let source = handle_at(c, RTT_CAMERA_SOURCE);
     if !source.is_null() && !out.is_null() {
         *(out as *mut bool) = request(source.instance as usize);
+    }
+}
+
+#[cfg(test)]
+mod crop_growth_tests {
+    use super::{grown_rect, Rect};
+    #[test]
+    fn grown_texture_keeps_the_slot_scale() {
+        let slot = Rect { x: 100.0, y: 50.0, width: 350.0, height: 285.0 };
+        let a = [0.0, 0.0, 700.0, 570.0];
+        let ds = 0.5;
+        // the texture the authored crop's size: unchanged
+        let same = grown_rect(slot, a, [0.0, 0.0], 350.0, 285.0, ds);
+        assert!((same.width - 350.0).abs() < 1e-3 && (same.x - 100.0).abs() < 1e-3);
+        // 807 units wide: drawn 807 units wide at the slot's 0.5 px per unit, the height kept
+        let grown = grown_rect(slot, a, [0.0, 0.0], 403.5, 285.0, ds);
+        assert!((grown.width - 403.5).abs() < 1e-3 && (grown.height - 285.0).abs() < 1e-3);
+        assert!((grown.x - 100.0).abs() < 1e-3);
+        // an offset moved left by 20 units moves the sprite by 10 px
+        assert!((grown_rect(slot, a, [-20.0, 0.0], 403.5, 285.0, ds).x - 90.0).abs() < 1e-3);
+        // a slot laid out at the texture's size already: untouched
+        let fitted = Rect { width: 403.5, ..slot };
+        assert!((grown_rect(fitted, a, [0.0, 0.0], 403.5, 285.0, ds).width - 403.5).abs() < 1e-3);
+        // no design scale: untouched
+        assert!((grown_rect(slot, a, [0.0, 0.0], 403.5, 285.0, 0.0).width - 350.0).abs() < 1e-3);
     }
 }
