@@ -251,6 +251,88 @@ struct Slots {
     cyber: Cyber,
     check: u32,
     said: u32,
+    /// HUD entry crop grown to fit the moved row.
+    crop: Option<Crop>,
+}
+/// The car row is moved right by LEFT_ROOM, past its HUD entry's fixed crop (the last consumable was cut off),
+/// so the crop is widened by that room while the row is moved.
+struct Crop {
+    info: Handle,
+    root: Handle,
+    /// Original size.
+    was: [f64; 2],
+    grow: f64,
+}
+const CAR_CROP_ROOM: f64 = LEFT_ROOM;
+/// inkHudEntryInfo on the root or up to two parents above it.
+fn entry_info(root: &Handle) -> Handle {
+    let mut w = root.clone();
+    for _ in 0..3 {
+        if w.is_null() {
+            break;
+        }
+        let info = h(&w, "GetUserData", &[Value::U64(CName::hashed("inkHudEntryInfo").0)]);
+        if !info.is_null() {
+            return info;
+        }
+        w = h(&w, "GetParentWidget", &[]);
+    }
+    Handle::null()
+}
+/// Widen the crop by `grow`; a size the game sets later becomes the new original.
+fn grow_crop(s: &mut Slots, root: &Handle, grow: f64) {
+    use super::hud_panel::{read_field, write_field};
+    if grow <= 0.0 {
+        return;
+    }
+    let info = entry_info(root);
+    if info.is_null() {
+        if s.said < 40 {
+            s.said += 1;
+            cvr_host::vlog!("[hud-hints] the quick slots' row has no HUD entry crop to grow\n");
+        }
+        return;
+    }
+    let Ok(size) = read_field(&info, "size") else { return };
+    if !(size[0] > 0.0 && size[1] > 0.0 && size[0] < 16384.0) {
+        return;
+    }
+    match &mut s.crop {
+        Some(c) if c.info.instance == info.instance => {
+            if (size[0] - (c.was[0] + c.grow)).abs() < 0.5 {
+                return;
+            }
+            c.was = size;
+            c.grow = grow;
+        }
+        _ => {
+            restore_crop(s);
+            s.crop = Some(Crop { info: info.clone(), root: root.clone(), was: size, grow });
+        }
+    }
+    let Some(c) = s.crop.as_ref() else { return };
+    if write_field(&c.info, "size", [c.was[0] + c.grow, c.was[1]]).is_ok() {
+        m::<()>(&c.root, "FlagForVisualInvalidation", &[]);
+        if s.said < 40 {
+            s.said += 1;
+            cvr_host::log!(
+                "[hud-hints] the car's quick slots: their HUD entry's crop {:.0} x {:.0} grown to {:.0} wide for the row moved {:.0} to the right\n",
+                c.was[0],
+                c.was[1],
+                c.was[0] + c.grow,
+                c.grow
+            );
+        }
+    }
+}
+/// Put the crop back unless the game has changed it since.
+fn restore_crop(s: &mut Slots) {
+    use super::hud_panel::{read_field, write_field};
+    if let Some(c) = s.crop.take() {
+        if read_field(&c.info, "size").is_ok_and(|size| (size[0] - (c.was[0] + c.grow)).abs() < 0.5) && write_field(&c.info, "size", c.was).is_ok() {
+            m::<()>(&c.root, "FlagForVisualInvalidation", &[]);
+        }
+    }
 }
 impl Slots {
     /// What was moved put back as the game had it, and the row forgotten: its controller was replaced (the HUD's quick
@@ -265,6 +347,7 @@ impl Slots {
         if let Some(c) = self.cyber.chord.take() {
             drop_chord(&c);
         }
+        restore_crop(self);
         *self = Slots::default();
     }
     fn found(&mut self, controller: &Handle) {
@@ -696,7 +779,7 @@ fn tint_prefixes(s: &State) {
 
 // ---------------------------------------------------------------- the quick slots
 /// A row of quick slots on the pad: moved apart for the hints, the cyberware's LB + RB shown as its own chord.
-fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str) {
+fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str, crop_room: f64) {
     let root = h(&s.controller, "GetRootWidget", &[]);
     if root.is_null() {
         return;
@@ -727,11 +810,15 @@ fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str) {
         }
         s.check = 0;
         cvr_host::vlog!("[hud-hints] the quick slots' row drawn apart for the chords' hints ({} slots)\n", s.spread.len());
+        if !s.spread.is_empty() {
+            grow_crop(s, &root, crop_room);
+        }
     } else if !pad && !s.spread.is_empty() {
         for sp in s.spread.drain(..) {
             let was = sp.was;
             ink::margin(&sp.widget, f64::from(was[0]), f64::from(was[1]), f64::from(was[2]), f64::from(was[3]));
         }
+        restore_crop(s);
     }
     // KEPT APART (about once a second): the game lays these widgets out again at times -- a margin of its own set anew,
     // a slot made again under the same name -- and the room added once was lost or stood twice: the row over the radio,
@@ -740,6 +827,9 @@ fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str) {
     s.check += 1;
     if pad && s.check >= 10 {
         s.check = 0;
+        if !s.spread.is_empty() {
+            grow_crop(s, &root, crop_room);
+        }
         for sp in s.spread.iter_mut() {
             let w = find(&root, sp.name, 3);
             if w.is_null() {
@@ -953,10 +1043,10 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     }
     s.acc = 0.0;
     dialog(s);
-    quick_slots(&mut s.foot, FOOT, "consumable");
+    quick_slots(&mut s.foot, FOOT, "consumable", 0.0);
     // SAFETY: the plugin's flag.
     if unsafe { core::ptr::read_volatile(&raw const cvr_rig::vrik::env::g_isInVehicle) } {
-        quick_slots(&mut s.car, CAR, "container");
+        quick_slots(&mut s.car, CAR, "container", CAR_CROP_ROOM);
     }
     prefixes(s);
     drop(g);

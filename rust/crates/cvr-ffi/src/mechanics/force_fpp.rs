@@ -155,23 +155,103 @@ fn notifications_container(s: &mut State) -> Handle {
     }
     s.notif.clone()
 }
-/// The radio port's and the vehicle list's Root, lowered by a share of the window height.
+/// Lowers the radio/vehicle popup Root for in-eye HUD. On the head-forward HUD panel there is no drop and the
+/// full-window vignette is hidden (its edges showed as red lines at the panel's top and bottom).
 fn drop_popup(s: &State, root: &Handle, what: &str) {
     let share = match what {
         "radio" => 0.08,
         "vehicle" => 0.15,
         _ => return,
     };
-    let Ok(size) = m::<[f32; 2]>(&s.notif_window, "GetSize", &[]) else { return };
-    if size[1] <= 0.0 || root.is_null() {
+    if root.is_null() {
         return;
     }
-    let want = share * size[1];
+    let panel = cvr_settings::lc!(xrHudPanel) != 0;
+    let want = if panel {
+        0.0
+    } else {
+        let Ok(size) = m::<[f32; 2]>(&s.notif_window, "GetSize", &[]) else { return };
+        if size[1] <= 0.0 {
+            return;
+        }
+        share * size[1]
+    };
     let Ok(t) = m::<[f32; 2]>(root, "GetTranslation", &[]) else { return };
     if (t[1] - want).abs() > 0.5 || t[0].abs() > 0.5 {
-        let v = [0.0f32, want];
-        // SAFETY: the widget, held; the value lives for the call.
-        unsafe { method_typed::<()>(root.instance, "SetTranslation", &["Vector2"], &[Value::Ptr(v.as_ptr().cast())]) };
+        set_translation(root, [0.0, want]);
+    }
+    keep_backdrop(root, want, what, panel, 1);
+    if !TREE_LOGGED.load(Ordering::Relaxed) {
+        let mut names = String::new();
+        describe_tree(root, 1, &mut names);
+        if !names.is_empty() && !TREE_LOGGED.swap(true, Ordering::Relaxed) {
+            if panel {
+                log!("[force-fpp] the {what} popup on the HUD panel: not lowered, backdrop hidden; Root:{names}\n");
+            } else {
+                log!("[force-fpp] the {what} popup lowered {want:.0} px, backdrop kept in place; Root:{names}\n");
+            }
+        }
+    }
+}
+fn set_translation(w: &Handle, v: [f32; 2]) {
+    // SAFETY: the widget, held; the value lives for the call.
+    unsafe { method_typed::<()>(w.instance, "SetTranslation", &["Vector2"], &[Value::Ptr(v.as_ptr().cast())]) };
+}
+/// Full-window backdrop widgets near the Root (outside the content marker): kept in place on drop, hidden on the panel.
+const BACKDROP: [&str; 4] = ["vignette", "background", "backdrop", "gradient"];
+static TREE_LOGGED: AtomicBool = AtomicBool::new(false);
+fn is_backdrop(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    BACKDROP.iter().any(|k| n.contains(k))
+}
+/// The backdrop we hid, so only we show it again.
+static HIDDEN_BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn keep_backdrop(w: &Handle, drop: f32, what: &str, panel: bool, depth: i32) {
+    if depth > 2 {
+        return;
+    }
+    let marker = if what == "radio" { "RadioportTitle" } else { "vehicleIconContainer" };
+    for k in 0..children(w) {
+        let c = child(w, k);
+        if c.is_null() || name_of(&c) == marker || subtree_has(&c, marker, depth) {
+            continue;
+        }
+        if is_backdrop(&name_of(&c)) {
+            let at = c.instance as usize;
+            if panel {
+                if m::<bool>(&c, "IsVisible", &[]).unwrap_or(false) {
+                    m::<()>(&c, "SetVisible", &[Value::Bool(false)]).ok();
+                    HIDDEN_BACKDROP.store(at, Ordering::Relaxed);
+                }
+                continue;
+            }
+            if HIDDEN_BACKDROP.compare_exchange(at, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                m::<()>(&c, "SetVisible", &[Value::Bool(true)]).ok();
+            }
+            // leave game-animated translations alone
+            if let Ok(t) = m::<[f32; 2]>(&c, "GetTranslation", &[]) {
+                if t[0].abs() <= 0.5 && t[1].abs() <= 0.5 {
+                    set_translation(&c, [0.0, -drop]);
+                }
+            }
+        } else {
+            keep_backdrop(&c, drop, what, panel, depth + 1);
+        }
+    }
+}
+/// The Root's widgets two levels down, by name, for the log (which of them is the backdrop).
+fn describe_tree(w: &Handle, depth: i32, out: &mut String) {
+    if depth > 2 {
+        return;
+    }
+    for k in 0..children(w) {
+        let c = child(w, k);
+        if c.is_null() {
+            continue;
+        }
+        let name = name_of(&c);
+        out.push_str(&format!(" {}{}{}", "-".repeat(depth as usize), name, if is_backdrop(&name) { "*" } else { "" }));
+        describe_tree(&c, depth + 1, out);
     }
 }
 fn popup_widget_open(s: &mut State) -> (bool, &'static str) {
