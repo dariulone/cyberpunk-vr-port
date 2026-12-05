@@ -414,6 +414,63 @@ pub fn level_axes(source: &SourceProjection) -> ([f32; 3], [f32; 3]) {
     ];
     (right, up)
 }
+/// The level axes of the line from the source's origin to `point` instead of the source's forward: a card spanned by
+/// them faces the eye wherever the point is in the view, where the picture plane's lies flat across the view and turns
+/// away from the eye towards the view's edge. For a point straight ahead they are the level axes; straight up or down,
+/// or at the origin, the level axes stay.
+pub fn facing_axes(source: &SourceProjection, point: &[f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let d: [f64; 3] = core::array::from_fn(|i| point[i] as f64 - source.origin[i] as f64);
+    let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if !(length.is_finite() && length > 1e-3) {
+        return level_axes(source);
+    }
+    let mut toward = *source;
+    toward.forward = core::array::from_fn(|i| (d[i] / length) as f32);
+    if !((d[0] * d[0] + d[1] * d[1]).sqrt() > 1e-3 * length) {
+        return level_axes(source);
+    }
+    level_axes(&toward)
+}
+/// A canvas pixel out from the anchor along `axes`, at the anchor's depth (None: nothing written).
+fn canvas_to_world_along(
+    source: &SourceProjection,
+    anchor: &MarkerAnchor,
+    inverse_depth: f32,
+    x: f32,
+    y: f32,
+    axes: ([f32; 3], [f32; 3]),
+) -> Option<[f32; 3]> {
+    if !anchor.valid
+        || !source.valid()
+        || !inverse_depth.is_finite()
+        || inverse_depth <= 0.0
+        || inverse_depth > 20.0
+        || !x.is_finite()
+        || !y.is_finite()
+    {
+        return None;
+    }
+    let (right, up) = axes;
+    let vx = 2.0 * (x - anchor.canvas[0]) as f64 / (source.width * source.p00) as f64;
+    let vy = -2.0 * (y - anchor.canvas[1]) as f64 / (source.height * source.p11) as f64;
+    let world: [f32; 3] = core::array::from_fn(|i| {
+        (anchor.world[i] as f64 + (vx * right[i] as f64 + vy * up[i] as f64) / inverse_depth as f64)
+            as f32
+    });
+    Some(world)
+}
+/// canvas_to_world_level with the marker facing the eye (facing_axes): the point stays exact and the size on the
+/// canvas is kept; only the card's turn changes.
+pub fn canvas_to_world_facing(
+    source: &SourceProjection,
+    anchor: &MarkerAnchor,
+    inverse_depth: f32,
+    x: f32,
+    y: f32,
+) -> Option<[f32; 3]> {
+    canvas_to_world_along(source, anchor, inverse_depth, x, y, facing_axes(source, &anchor.world))
+        .filter(|world| world.iter().all(|v| v.is_finite()))
+}
 /// The marker hangs level from its point: the point stays exact, the pixels around it go out along the level axes, at
 /// its depth.
 pub fn canvas_to_world_level(
@@ -434,24 +491,7 @@ pub fn canvas_to_world_level_written(
     x: f32,
     y: f32,
 ) -> Option<[f32; 3]> {
-    if !anchor.valid
-        || !source.valid()
-        || !inverse_depth.is_finite()
-        || inverse_depth <= 0.0
-        || inverse_depth > 20.0
-        || !x.is_finite()
-        || !y.is_finite()
-    {
-        return None;
-    }
-    let (right, up) = level_axes(source);
-    let vx = 2.0 * (x - anchor.canvas[0]) as f64 / (source.width * source.p00) as f64;
-    let vy = -2.0 * (y - anchor.canvas[1]) as f64 / (source.height * source.p11) as f64;
-    let world: [f32; 3] = core::array::from_fn(|i| {
-        (anchor.world[i] as f64 + (vx * right[i] as f64 + vy * up[i] as f64) / inverse_depth as f64)
-            as f32
-    });
-    Some(world)
+    canvas_to_world_along(source, anchor, inverse_depth, x, y, level_axes(source))
 }
 /// The text builder rounds the matrix's translation to the canvas pixel while the HUD snaps; the record's own
 /// translation goes back where the builder rounds from.
@@ -475,6 +515,25 @@ pub fn text_to_world(
     inverse_depth: f32,
     anchor: Option<&MarkerAnchor>,
 ) -> bool {
+    text_to_world_with(matrix, source, inverse_depth, anchor, false)
+}
+/// text_to_world with the glyphs facing the eye from a valid anchor (facing_axes), as canvas_to_world_facing places
+/// the marker's quads.
+pub fn text_to_world_facing(
+    matrix: &mut [f32; 16],
+    source: &SourceProjection,
+    inverse_depth: f32,
+    anchor: Option<&MarkerAnchor>,
+) -> bool {
+    text_to_world_with(matrix, source, inverse_depth, anchor, true)
+}
+fn text_to_world_with(
+    matrix: &mut [f32; 16],
+    source: &SourceProjection,
+    inverse_depth: f32,
+    anchor: Option<&MarkerAnchor>,
+    facing: bool,
+) -> bool {
     if matrix[2] != 0.0
         || matrix[6] != 0.0
         || matrix[10] != 1.0
@@ -488,14 +547,15 @@ pub fn text_to_world(
     }
     let level = anchor.filter(|a| a.valid);
     let origin = match level {
+        Some(a) if facing => canvas_to_world_facing(source, a, inverse_depth, matrix[12], matrix[13]),
         Some(a) => canvas_to_world_level(source, a, inverse_depth, matrix[12], matrix[13]),
         None => canvas_to_world(source, inverse_depth, matrix[12], matrix[13]),
     };
     let Some(origin) = origin else { return false };
-    let (right, up) = if level.is_some() {
-        level_axes(source)
-    } else {
-        (source.right, source.up)
+    let (right, up) = match level {
+        Some(a) if facing => facing_axes(source, &a.world),
+        Some(_) => level_axes(source),
+        None => (source.right, source.up),
     };
     let x = 2.0 / (source.width * source.p00 * inverse_depth) as f64;
     let y = -2.0 / (source.height * source.p11 * inverse_depth) as f64;
@@ -1017,5 +1077,79 @@ mod tests {
                 "roll turns the glyphs"
             );
         }
+    }
+
+    #[test]
+    fn facing() {
+        let source = marker_source();
+        let o = source.origin;
+        let dot = |a: [f32; 3], b: [f64; 3]| (0..3).map(|i| a[i] as f64 * b[i]).sum::<f64>();
+        let cross = |a: [f32; 3], b: [f32; 3]| {
+            [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        };
+        let toward = |p: [f32; 3]| -> [f64; 3] {
+            let d: [f64; 3] = core::array::from_fn(|i| p[i] as f64 - o[i] as f64);
+            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            core::array::from_fn(|i| d[i] / l)
+        };
+
+        // Straight ahead the facing axes are the level axes, bit for bit.
+        let ahead = [o[0], o[1] + 3.0, o[2]];
+        assert_eq!(facing_axes(&source, &ahead), level_axes(&source), "ahead: facing differs from level");
+        // Straight up, or at the eye, there is no line to face along: the level axes stay.
+        assert_eq!(facing_axes(&source, &[o[0], o[1], o[2] + 5.0]), level_axes(&source));
+        assert_eq!(facing_axes(&source, &o), level_axes(&source));
+
+        for point in [
+            [o[0] + 2.0, o[1] + 2.0, o[2] + 0.5],  // 45 degrees right, a little up
+            [o[0] - 1.5, o[1] + 1.0, o[2] - 0.8],  // well left and below
+            [o[0] + 0.4, o[1] + 6.0, o[2] + 0.2],  // near the middle, far
+        ] {
+            let dir = toward(point);
+            let (right, up) = facing_axes(&source, &point);
+            // Unit, square to each other and to the line from the eye, right level, up upright, not mirrored: the
+            // card's normal (right x up) points back at the eye exactly as the level card's does straight ahead.
+            assert!((dot(right, right.map(|v| v as f64)) - 1.0).abs() < 1e-5, "right not unit");
+            assert!((dot(up, up.map(|v| v as f64)) - 1.0).abs() < 1e-5, "up not unit");
+            assert!(dot(right, up.map(|v| v as f64)).abs() < 1e-5, "axes not square");
+            assert!(dot(right, dir).abs() < 1e-5 && dot(up, dir).abs() < 1e-5, "card not square to the eye");
+            assert!(right[2] == 0.0 && up[2] > 0.0, "card rolled or upside down");
+            assert!((dot(cross(right, up), dir) + 1.0).abs() < 1e-5, "card does not face the eye");
+
+            let anchor = anchor_of(&source, &point);
+            assert!(anchor.valid, "anchor rejected");
+            let inverse_depth = 1.0 / source_depth(&source, &point);
+            // The marker's own pixel stays exactly on its point.
+            let at = canvas_to_world_facing(&source, &anchor, inverse_depth, anchor.canvas[0], anchor.canvas[1])
+                .expect("facing lift rejected");
+            assert_eq!(at, point, "the anchor pixel left its point");
+            // Any other pixel keeps its distance from the point (the size on the canvas is the level lift's) and
+            // lies in the facing card.
+            let (px, py) = (anchor.canvas[0] + 120.0, anchor.canvas[1] - 45.0);
+            let face = canvas_to_world_facing(&source, &anchor, inverse_depth, px, py).expect("facing lift rejected");
+            let level = canvas_to_world_level(&source, &anchor, inverse_depth, px, py).expect("level lift rejected");
+            let off = |w: [f32; 3]| -> [f64; 3] { core::array::from_fn(|i| w[i] as f64 - point[i] as f64) };
+            let length = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            assert!((length(off(face)) - length(off(level))).abs() < 1e-3, "facing changed the marker's size");
+            let normal = cross(right, up);
+            assert!(dot(normal, off(face)).abs() < 1e-3, "pixel not in the facing card");
+
+            // The glyphs follow the quads: same origin, same axes.
+            let mut glyph = identity();
+            glyph[12] = px;
+            glyph[13] = py;
+            assert!(text_to_world_facing(&mut glyph, &source, inverse_depth, Some(&anchor)), "glyph not lifted");
+            for i in 0..3 {
+                assert!((glyph[12 + i] - face[i]).abs() < 1e-4, "glyph origin differs from the quad's");
+            }
+            let column = [glyph[0], glyph[1], glyph[2]];
+            let scale = dot(column, column.map(|v| v as f64)).sqrt();
+            assert!(scale > 0.0 && (dot(column, dir) / scale).abs() < 1e-5, "glyph axis not in the facing card");
+        }
+
+        // Off to the side the level card does NOT face the eye (what this placement is for).
+        let side = [o[0] + 2.0, o[1] + 2.0, o[2]];
+        let (r, u) = level_axes(&source);
+        assert!(dot(cross(r, u), toward(side)) > -0.9, "level card already faces the eye");
     }
 }
