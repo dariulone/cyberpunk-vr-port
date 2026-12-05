@@ -1752,6 +1752,16 @@ const DEFAULT_OPEN: i32 = 1 << 5;
 /// ImGuiHoveredFlags_AllowWhenDisabled.
 const ALLOW_WHEN_DISABLED: i32 = 1 << 10;
 
+fn eye_gaze_status_text(state: crate::eye_gaze::TrackingState) -> &'static core::ffi::CStr {
+    match state {
+        crate::eye_gaze::TrackingState::Active => c"Eye gaze: Active (OpenXR)",
+        crate::eye_gaze::TrackingState::HoldingBlink => c"Eye gaze: Holding blink",
+        crate::eye_gaze::TrackingState::Unbound => c"Eye gaze: Unbound (check OpenXR bindings)",
+        crate::eye_gaze::TrackingState::Inactive => c"Eye gaze: Inactive",
+        crate::eye_gaze::TrackingState::Unavailable => c"Eye gaze: Unavailable",
+    }
+}
+
 /// DrawLiveControls' GENERAL section: CAS sharpening, fixed foveated rendering, shared sun shadows, the scope lens's
 /// stabilisation, variable rate shading, the hidden area mask, the game menus' quad, tracking and camera offsets, the
 /// debug gizmos, the verbose log.
@@ -1861,14 +1871,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             &[Arg::S(status.text.as_ptr() as *const core::ffi::c_char)],
         );
         if foveated.mode != 0 && region_tracking != 0 {
-            let gaze_msg = match gaze_status.state {
-                crate::eye_gaze::TrackingState::Active => c"Eye gaze: Active (OpenXR)",
-                crate::eye_gaze::TrackingState::HoldingBlink => c"Eye gaze: Holding blink",
-                crate::eye_gaze::TrackingState::Unbound => c"Eye gaze: Unbound (check OpenXR bindings)",
-                crate::eye_gaze::TrackingState::Inactive => c"Eye gaze: Inactive",
-                crate::eye_gaze::TrackingState::Unavailable => c"Eye gaze: Unavailable",
-            };
-            ui::text_disabled(gaze_msg, &[]);
+            ui::text_disabled(eye_gaze_status_text(gaze_status.state), &[]);
         }
         if foveated.mode != 0 && status.evaluations != 0 {
             ui::text(
@@ -1894,42 +1897,76 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             b"Off\0 2 x 2\0 4 x 4\0\0",
         );
         ui::tooltip(c"Opaque scene materials in both eyes. The center stays 1 x 1. Unsupported 4 x 4 falls back to 2 x 2.");
+        let stereo_vrs = crate::engine_stereo::enabled();
         ui::begin_disabled(v.mode == 0);
+        let region_tracking = if stereo_vrs {
+            let mut rt_val = i32::from(crate::eye_gaze::get_settings().enabled != 0);
+            if ui::combo_z(
+                c"Region tracking",
+                &mut rt_val,
+                b"Fixed\0Eye-tracked\0\0",
+            ) {
+                crate::eye_gaze::set_enabled(rt_val != 0);
+                changed = true;
+            }
+            ui::tooltip(c"Fixed uses Center offset X/Y. Eye-tracked follows your OpenXR gaze and falls back smoothly to Center offset X/Y when tracking is unavailable.");
+            rt_val
+        } else {
+            0
+        };
         changed |= ui::slider_float(c"Center width", &mut v.width, 20.0, 100.0, c"%.1f %%");
         changed |= ui::slider_float(c"Center height", &mut v.height, 20.0, 100.0, c"%.1f %%");
         *v = crate::vrs::cvr_vrs_normalize(*v);
         let x = (100.0 - v.width) * 0.5;
         let y = (100.0 - v.height) * 0.5;
-        ui::begin_disabled(x == 0.0);
+        let gaze_status = stereo_vrs.then(crate::eye_gaze::get_status);
+        let gaze_driving = stereo_vrs
+            && region_tracking != 0
+            && gaze_status.is_some_and(|gs| gs.state.is_driving());
+        ui::begin_disabled(x == 0.0 || gaze_driving);
         changed |= ui::slider_float(c"Center offset X", &mut v.offset_x, -x, x, c"%.1f %%");
         ui::end_disabled();
-        ui::begin_disabled(y == 0.0);
+        ui::begin_disabled(y == 0.0 || gaze_driving);
         changed |= ui::slider_float(c"Center offset Y", &mut v.offset_y, -y, y, c"%.1f %%");
         ui::end_disabled();
         ui::end_disabled();
-        // SAFETY: plain numbers and flags, written by the call.
-        let mut s: crate::fixed_vrs::Status = unsafe { core::mem::zeroed() };
-        // SAFETY: a status to fill.
-        unsafe { crate::fixed_vrs::cvr_vrs_get_status(&mut s) };
         if v.mode != 0 {
-            if s.failed {
-                ui::text_disabled(c"Unavailable: GPU resource error", &[]);
-            } else if s.checked && !s.supported {
-                ui::text_disabled(c"VRS Tier 2 unavailable", &[]);
-            } else if s.ready_maps == 0 {
-                ui::text_disabled(c"Preparing", &[]);
+            let (vrs_state, tile_size, additional_rates) = if stereo_vrs {
+                crate::rate_foveation::ui_status()
             } else {
-                ui::text_disabled(
+                // SAFETY: plain numbers and flags, written by the call.
+                let mut s: crate::fixed_vrs::Status = unsafe { core::mem::zeroed() };
+                // SAFETY: a status to fill.
+                unsafe { crate::fixed_vrs::cvr_vrs_get_status(&mut s) };
+                let state = if s.failed {
+                    3
+                } else if s.checked && !s.supported {
+                    2
+                } else if s.ready_maps == 0 {
+                    0
+                } else {
+                    1
+                };
+                (state, s.tile_size, s.additional_rates)
+            };
+            match vrs_state {
+                3 => ui::text_disabled(c"Unavailable: GPU resource error", &[]),
+                2 => ui::text_disabled(c"VRS Tier 2 unavailable", &[]),
+                1 => ui::text_disabled(
                     c"%s | %u px tiles",
                     &[
-                        Arg::S(if v.mode == 2 && s.additional_rates {
+                        Arg::S(if v.mode == 2 && additional_rates {
                             c"4 x 4".as_ptr()
                         } else {
                             c"2 x 2".as_ptr()
                         }),
-                        Arg::U(s.tile_size as u64),
+                        Arg::U(tile_size as u64),
                     ],
-                );
+                ),
+                _ => ui::text_disabled(c"Preparing", &[]),
+            }
+            if let Some(gs) = gaze_status.filter(|_| region_tracking != 0) {
+                ui::text_disabled(eye_gaze_status_text(gs.state), &[]);
             }
         }
         ui::pop_id();

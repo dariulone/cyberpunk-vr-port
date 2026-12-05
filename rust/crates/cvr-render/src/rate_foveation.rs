@@ -12,8 +12,9 @@
 //! (PrepareShadingRateImage, 0x557C28 in 2.5 -- ComputeShadingRateImage, 0x55831C, only reads it, in
 //! NON_PIXEL_SHADER_RESOURCE; Synchronize, 0x655FAC, hands it to the draws as SHADING_RATE_SOURCE: a barrier log of
 //! 2026-11-28). Its state at the list's end is followed through the list's later barriers; an enhanced or split barrier
-//! on it leaves the frame as the engine made it. The constants are each eye's geometry: its lens axis (foveated::eye_axis), the VRS centre's size and offset
-//! (fixed_vrs's applied settings), the hidden area's visible ellipse and FOV in the eye's pixels.
+//! on it leaves the frame as the engine made it. The constants are each eye's geometry: its lens axis (foveated::eye_axis)
+//! or live gaze centre (`eye_gaze::resolve_eye_center`), the VRS centre's size and offset (fixed_vrs's applied settings),
+//! and the hidden area's visible ellipse and FOV in the eye's pixels.
 //!
 //! Live switch `CyberpunkVR_RateFoveation` (1); `CyberpunkVR_RateFoveationCounts`: passes recorded, frames left as the
 //! engine made them (blocked), failures, images seen.
@@ -64,17 +65,32 @@ pub fn eye_hidden_radii(fov: &crate::hidden_area::Fov, rendered: &crate::hidden_
     })
 }
 
-/// The VRS centre of an eye `w` x `h` pixels: `width` x `height` percent of it about the lens axis `axis` (fractions)
-/// moved by the offsets (percent), kept inside the image; the ring 8 % of the image further out.
-pub fn eye_centre(s: &crate::vrs::Settings, axis: [f32; 2], w: f32, h: f32) -> ([f32; 4], [f32; 4]) {
-    let (cw, ch) = (w * s.width / 100.0, h * s.height / 100.0);
-    let cx = (axis[0] + s.offset_x / 100.0) * w;
-    let cy = (axis[1] + s.offset_y / 100.0) * h;
+/// Places a VRS centre of `width_percent` x `height_percent` of the eye image `w` x `h` centered at `center_uv`,
+/// kept inside `[0, w] x [0, h]`, with the 8 % transition ring further out.
+pub fn placed_centre(
+    width_percent: f32,
+    height_percent: f32,
+    center_uv: [f32; 2],
+    w: f32,
+    h: f32,
+) -> ([f32; 4], [f32; 4]) {
+    let wp = if width_percent.is_finite() { width_percent.clamp(20.0, 100.0) } else { 70.0 };
+    let hp = if height_percent.is_finite() { height_percent.clamp(20.0, 100.0) } else { 65.0 };
+    let ux = if center_uv[0].is_finite() { center_uv[0] } else { 0.5 };
+    let uy = if center_uv[1].is_finite() { center_uv[1] } else { 0.5 };
+    let (cw, ch) = (w * wp / 100.0, h * hp / 100.0);
+    let (cx, cy) = (ux * w, uy * h);
     let left = (cx - cw * 0.5).clamp(0.0, (w - cw).max(0.0));
     let top = (cy - ch * 0.5).clamp(0.0, (h - ch).max(0.0));
     let centre = [left, top, left + cw, top + ch];
     let (gx, gy) = (0.08 * w, 0.08 * h);
     (centre, [centre[0] - gx, centre[1] - gy, centre[2] + gx, centre[3] + gy])
+}
+
+/// The VRS centre of an eye `w` x `h` pixels: `width` x `height` percent of it about the lens axis `axis` (fractions)
+/// moved by the offsets (percent), kept inside the image; the ring 8 % of the image further out.
+pub fn eye_centre(s: &crate::vrs::Settings, axis: [f32; 2], w: f32, h: f32) -> ([f32; 4], [f32; 4]) {
+    placed_centre(s.width, s.height, [axis[0] + s.offset_x / 100.0, axis[1] + s.offset_y / 100.0], w, h)
 }
 
 /// The constants for an engine rate image of `tiles` (across, down) of `tile` pixels over two eyes `eye` (w, h) wide side
@@ -86,6 +102,21 @@ pub fn constants(
     vrs: &crate::vrs::Settings,
     additional: bool,
     axes: [[f32; 2]; 2],
+    hidden: [Option<EyeHidden>; 2],
+) -> Option<Constants> {
+    constants_with_gaze(tiles, tile, eye, vrs, additional, axes, [None, None], hidden)
+}
+
+/// The same as [`constants`], with optional per-eye resolved gaze centres (`eff_uv` from `eye_gaze::resolve_eye_center`,
+/// which already includes blended user offsets and clamping).
+pub fn constants_with_gaze(
+    tiles: (u32, u32),
+    tile: u32,
+    eye: (u32, u32),
+    vrs: &crate::vrs::Settings,
+    additional: bool,
+    axes: [[f32; 2]; 2],
+    gaze: [Option<[f32; 2]>; 2],
     hidden: [Option<EyeHidden>; 2],
 ) -> Option<Constants> {
     let (ew, eh) = eye;
@@ -107,7 +138,11 @@ pub fn constants(
     };
     let (w, h) = (ew as f32, eh as f32);
     for e in 0..2 {
-        let (centre, ring) = eye_centre(vrs, axes[e], w, h);
+        let (centre, ring) = match gaze[e] {
+            // `eff_uv` already blends base_axis + user_offset/100 with live gaze; do not re-apply vrs.offset_x/y.
+            Some(eff_uv) => placed_centre(vrs.width, vrs.height, eff_uv, w, h),
+            None => eye_centre(vrs, axes[e], w, h),
+        };
         k.centre[e] = centre;
         k.ring[e] = ring;
         // an eye without a hidden area: its whole image visible
@@ -127,6 +162,11 @@ pub fn combine(engine: u8, level: u32) -> u8 {
 
 // ---- the frame (the plugin's hooks call these)
 
+#[cfg(not(feature = "rust-build"))]
+pub fn ui_status() -> (u32, u32, bool) {
+    (0, 0, false)
+}
+
 #[cfg(feature = "rust-build")]
 pub use frame::*;
 #[cfg(feature = "rust-build")]
@@ -136,7 +176,10 @@ mod frame {
     unsafe extern "C" {
         fn GetMenuMode() -> i32;
     }
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{
+        AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    };
     use std::sync::Mutex;
 
     use cvr_host::fast::FastMap;
@@ -283,6 +326,21 @@ mod frame {
     unsafe impl Send for Pass {}
     /// None: not tried yet; Some(None): unsupported or failed for the process.
     static PASS: Mutex<Option<Option<Pass>>> = Mutex::new(None);
+    /// UI status for EngineStereo VRS: 0 = preparing, 1 = ready, 2 = unsupported, 3 = failed.
+    static PASS_STATE: AtomicU32 = AtomicU32::new(0);
+    /// Packed ready info: `tile_size | ((additional as u32) << 16)`.
+    static PASS_INFO: AtomicU32 = AtomicU32::new(0);
+
+    /// Current EngineStereo VRS status for UI display: `(state, tile_size, additional_rates)`.
+    pub fn ui_status() -> (u32, u32, bool) {
+        let state = PASS_STATE.load(Acquire);
+        if state == 1 {
+            let info = PASS_INFO.load(Acquire);
+            (state, info & 0xFFFF, (info >> 16) != 0)
+        } else {
+            (state, 0, false)
+        }
+    }
 
     fn count(i: usize) {
         CyberpunkVR_RateFoveationCounts[i].fetch_add(1, Relaxed);
@@ -484,17 +542,7 @@ mod frame {
         })
     }
 
-    fn build(device: &ID3D12Device) -> Option<Pass> {
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
-        // SAFETY: the options struct and its size.
-        unsafe {
-            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &mut options as *mut _ as *mut c_void, core::mem::size_of_val(&options) as u32)
-        }
-        .ok()?;
-        if options.VariableShadingRateTier.0 < D3D12_VARIABLE_SHADING_RATE_TIER_2.0 || options.ShadingRateImageTileSize == 0 {
-            cvr_host::log!("[rate-foveation] no Tier 2 variable-rate shading: off\n");
-            return None;
-        }
+    fn build_resources(device: &ID3D12Device, options: &D3D12_FEATURE_DATA_D3D12_OPTIONS6) -> Option<Pass> {
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
             NumDescriptors: 1,
@@ -558,6 +606,36 @@ mod frame {
         }
     }
 
+    fn build(device: &ID3D12Device) -> Option<Pass> {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        // SAFETY: the options struct and its size.
+        if unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS6,
+                &mut options as *mut _ as *mut c_void,
+                core::mem::size_of_val(&options) as u32,
+            )
+        }
+        .is_err()
+        {
+            PASS_STATE.store(3, Release);
+            return None;
+        }
+        if options.VariableShadingRateTier.0 < D3D12_VARIABLE_SHADING_RATE_TIER_2.0 || options.ShadingRateImageTileSize == 0 {
+            cvr_host::log!("[rate-foveation] no Tier 2 variable-rate shading: off\n");
+            PASS_STATE.store(2, Release);
+            return None;
+        }
+        let Some(pass) = build_resources(device, &options) else {
+            PASS_STATE.store(3, Release);
+            return None;
+        };
+        let info = (pass.tile & 0xFFFF) | ((pass.additional as u32) << 16);
+        PASS_INFO.store(info, Release);
+        PASS_STATE.store(1, Release);
+        Some(pass)
+    }
+
     fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
         D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -617,7 +695,13 @@ mod frame {
         if guard.is_none() {
             let mut device: Option<ID3D12Device> = None;
             // SAFETY: the live list.
-            let built = unsafe { list.GetDevice(&mut device) }.ok().and(device).and_then(|d| build(&d));
+            let built = match unsafe { list.GetDevice(&mut device) }.ok().and(device) {
+                Some(d) => build(&d),
+                None => {
+                    PASS_STATE.store(3, Release);
+                    None
+                }
+            };
             *guard = Some(built);
         }
         let Some(Some(pass)) = guard.as_mut() else { return false };
@@ -633,7 +717,12 @@ mod frame {
         let vrs = crate::fixed_vrs::applied_settings();
         let eye = crate::engine_stereo::eye_size();
         let (axes, hidden) = eyes(eye);
-        let Some(k) = constants((d.Width as u32, d.Height), pass.tile, eye, &vrs, pass.additional, axes, hidden) else {
+        let gaze = if vrs.mode != 0 {
+            crate::eye_gaze::resolve_eye_centers(axes, vrs.width, vrs.height, vrs.offset_x, vrs.offset_y)
+        } else {
+            [None, None]
+        };
+        let Some(k) = constants_with_gaze((d.Width as u32, d.Height), pass.tile, eye, &vrs, pass.additional, axes, gaze, hidden) else {
             return true;
         };
         // SAFETY (whole block): the live device objects, the engine's image and its list being recorded.
@@ -795,5 +884,113 @@ mod tests {
         assert!(constants((136, 74), 16, (1081, 1169), &off, true, [[0.5, 0.5]; 2], [None, None]).is_none());
         // an image too small for the eyes is left alone
         assert!(constants((60, 74), 16, (1081, 1169), &vrs, true, [[0.5, 0.5]; 2], [None, None]).is_none());
+    }
+
+    #[test]
+    fn constants_with_gaze_fixed_fallback_matches_constants() {
+        let vrs = crate::vrs::Settings { mode: 2, width: 60.0, height: 55.0, offset_x: 15.0, offset_y: -10.0 };
+        let axes = [[0.621, 0.41], [0.379, 0.41]];
+        let (fov, rendered) = quest3_left();
+        let hidden = [eye_hidden(&fov, &rendered, 90.0, 1081.0, 1169.0), None];
+        let fixed = constants((136, 74), 16, (1081, 1169), &vrs, true, axes, hidden).unwrap();
+        let fallback = constants_with_gaze((136, 74), 16, (1081, 1169), &vrs, true, axes, [None, None], hidden).unwrap();
+        assert_eq!(fixed, fallback);
+    }
+
+    #[test]
+    fn constants_with_gaze_places_per_eye_without_double_offset_and_clamps() {
+        let (ew, eh) = (1000u32, 800u32);
+        let (w, h) = (ew as f32, eh as f32);
+        let vrs = crate::vrs::Settings { mode: 2, width: 40.0, height: 50.0, offset_x: 15.0, offset_y: -10.0 };
+        let axes = [[0.62, 0.41], [0.38, 0.41]];
+        let left_uv = [0.30, 0.60];
+        let right_uv = [0.75, 0.25];
+        let k = constants_with_gaze((125, 50), 16, (ew, eh), &vrs, true, axes, [Some(left_uv), Some(right_uv)], [None, None]).unwrap();
+
+        let mid_x = |r: [f32; 4]| (r[0] + r[2]) * 0.5;
+        let mid_y = |r: [f32; 4]| (r[1] + r[3]) * 0.5;
+        assert!((mid_x(k.centre[0]) - left_uv[0] * w).abs() < 1e-3, "{:?}", k.centre[0]);
+        assert!((mid_y(k.centre[0]) - left_uv[1] * h).abs() < 1e-3, "{:?}", k.centre[0]);
+        assert!((mid_x(k.centre[1]) - right_uv[0] * w).abs() < 1e-3, "{:?}", k.centre[1]);
+        assert!((mid_y(k.centre[1]) - right_uv[1] * h).abs() < 1e-3, "{:?}", k.centre[1]);
+        assert!((k.centre[0][2] - k.centre[0][0] - w * 0.4).abs() < 1e-3);
+        assert!((k.centre[0][3] - k.centre[0][1] - h * 0.5).abs() < 1e-3);
+        // 8% ring shifts around the gaze-placed centre
+        let (gx, gy) = (0.08 * w, 0.08 * h);
+        for e in 0..2 {
+            assert!((k.ring[e][0] - (k.centre[e][0] - gx)).abs() < 1e-3);
+            assert!((k.ring[e][1] - (k.centre[e][1] - gy)).abs() < 1e-3);
+            assert!((k.ring[e][2] - (k.centre[e][2] + gx)).abs() < 1e-3);
+            assert!((k.ring[e][3] - (k.centre[e][3] + gy)).abs() < 1e-3);
+        }
+
+        // Peripheral corner gaze stays clamped inside [0, w] x [0, h]
+        let clamped = constants_with_gaze(
+            (125, 50),
+            16,
+            (ew, eh),
+            &vrs,
+            true,
+            axes,
+            [Some([0.02, 0.03]), Some([0.98, 0.97])],
+            [None, None],
+        )
+        .unwrap();
+        assert_eq!(clamped.centre[0], [0.0, 0.0, w * 0.4, h * 0.5]);
+        assert_eq!(clamped.centre[1], [w * 0.6, h * 0.5, w, h]);
+    }
+
+    #[test]
+    fn constants_with_gaze_mode_zero_with_hidden_area_valid() {
+        let vrs = crate::vrs::Settings { mode: 0, width: 70.0, height: 65.0, offset_x: 0.0, offset_y: 0.0 };
+        let (fov, rendered) = quest3_left();
+        let hidden = [eye_hidden(&fov, &rendered, 100.0, 1081.0, 1169.0), None];
+        let axes = [[0.621, 0.41], [0.379, 0.41]];
+        let k_none = constants_with_gaze((136, 74), 16, (1081, 1169), &vrs, true, axes, [None, None], hidden).unwrap();
+        let k_gaze = constants_with_gaze((136, 74), 16, (1081, 1169), &vrs, true, axes, [Some([0.3, 0.7]), Some([0.7, 0.3])], hidden).unwrap();
+        assert_eq!(k_none.mode, [0, 2, 1, 0]);
+        assert_eq!(k_gaze.mode, [0, 2, 1, 0]);
+        assert_eq!(k_none.radii, k_gaze.radii);
+        assert_eq!(k_none.fov, k_gaze.fov);
+    }
+
+    #[test]
+    fn placed_centre_handles_non_finite_inputs() {
+        let default_res = placed_centre(70.0, 65.0, [0.5, 0.5], 1000.0, 800.0);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let r = placed_centre(bad, bad, [bad, bad], 1000.0, 800.0);
+            assert_eq!(r, default_res, "non-finite input {bad} should fall back to defaults");
+            assert!(r.0.iter().all(|v| v.is_finite()) && r.1.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn constants_with_gaze_integrates_partial_blink_decay_from_eye_gaze() {
+        let _guard = crate::eye_gaze::test_guard();
+        let (ew, eh) = (1000u32, 800u32);
+        let (w, h) = (ew as f32, eh as f32);
+        let vrs = crate::vrs::Settings { mode: 2, width: 40.0, height: 50.0, offset_x: 10.0, offset_y: -5.0 };
+        let axes = [[0.62, 0.41], [0.38, 0.41]];
+        // Partial blink decay (blend = 0.4, Inactive) with asymmetric eye gaze UVs
+        crate::eye_gaze::set_test_gaze(
+            true,
+            true,
+            crate::eye_gaze::TrackingState::Inactive,
+            0.4,
+            [[0.30, 0.70], [0.75, 0.25]],
+        );
+        let gaze = crate::eye_gaze::resolve_eye_centers(axes, vrs.width, vrs.height, vrs.offset_x, vrs.offset_y);
+        assert!(gaze[0].is_some() && gaze[1].is_some());
+        let k = constants_with_gaze((125, 50), 16, (ew, eh), &vrs, true, axes, gaze, [None, None]).unwrap();
+
+        // Expected blended UV: fixed_x = clamp(bx + 0.10, 0.20, 0.80), lerp toward clamped gaze_x by 0.4
+        // Left eye: fixed = [0.72, 0.36], gaze = [0.30, 0.70] -> eff = [0.552, 0.496]
+        // Right eye: fixed = [0.48, 0.36], gaze = [0.75, 0.25] -> eff = [0.588, 0.316]
+        let mid_x = |r: [f32; 4]| (r[0] + r[2]) * 0.5;
+        let mid_y = |r: [f32; 4]| (r[1] + r[3]) * 0.5;
+        assert!((mid_x(k.centre[0]) - 0.552 * w).abs() < 1e-2, "{:?}", k.centre[0]);
+        assert!((mid_y(k.centre[0]) - 0.496 * h).abs() < 1e-2, "{:?}", k.centre[0]);
+        assert!((mid_x(k.centre[1]) - 0.588 * w).abs() < 1e-2, "{:?}", k.centre[1]);
+        assert!((mid_y(k.centre[1]) - 0.316 * h).abs() < 1e-2, "{:?}", k.centre[1]);
     }
 }
