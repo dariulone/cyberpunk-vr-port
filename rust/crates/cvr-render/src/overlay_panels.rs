@@ -2394,6 +2394,12 @@ pub unsafe extern "C" fn cvr_draw_live_controls_hud(state: *mut LiveControlsUiSt
         );
         changed |= checkbox_int(c"Prompt at the object's depth", &mut st.xrInteractionAnchor);
         ui::tooltip(c"The prompt sits 10 cm in front of the object it names.\nInteraction distance is then used only when nothing is targeted.");
+        let mut face = crate::world_markers::face_eye() as i32;
+        if checkbox_int(c"World markers face you", &mut face) {
+            crate::world_markers::set_face_eye(face != 0);
+            changed = true;
+        }
+        ui::tooltip(c"A marker placed in the world (map pins, nameplates, script markers) turns to face you.\nOff: it lies flat across the view and turns away from you towards the view's edge.");
         changed |= ui::slider_float(
             c"Interaction FOV",
             &mut st.xrInteractionFov,
