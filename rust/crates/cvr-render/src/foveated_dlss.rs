@@ -835,8 +835,11 @@ unsafe fn read_source(
     }
 }
 fn dimension(v: f32) -> u32 {
-    // std::max(32u, unsigned(std::lround(v)))
-    ((v.round() as i32) as u32).max(32)
+    if v.is_finite() && v > 0.0 {
+        (v.round() as u32).max(32)
+    } else {
+        32
+    }
 }
 fn gpu_region(r: Region) -> GpuRegion {
     GpuRegion {
@@ -870,11 +873,11 @@ unsafe fn create_state(
     unsafe { list.GetDevice(&mut device) }.ok()?;
     let device = device?;
     let center = gpu_region(center_region);
-    let scales = [1.0f32, 1.0, 0.75, 0.5];
+    let scale = foveated::peripheral_scale(settings.mode);
     let mut peripheral = GpuRegion::default();
-    peripheral.width = dimension(s.render_w as f32 * scales[settings.mode as usize]);
+    peripheral.width = dimension(s.render_w as f32 * scale);
     peripheral.input_w = peripheral.width;
-    peripheral.height = dimension(s.render_h as f32 * scales[settings.mode as usize]);
+    peripheral.height = dimension(s.render_h as f32 * scale);
     peripheral.input_h = peripheral.height;
     let gpu = Gpu::default();
     let ok = gpu.initialize(&device, center, peripheral);

@@ -47,10 +47,11 @@ cbuffer Constants : register(b0) {
     const float2 pixel = sourceRect.xy + uv * sourceRect.zw;
     uint cw,ch; Color.GetDimensions(cw,ch);
     const float2 scale = sourceRect.zw / dimensions.xy;
+    const bool wide = any(scale > 2.01);
     float4 color;
     if (any(scale > 1.5)) {
-        // 4-tap box filter clamped to this eye's sub-rect for 2x-3x periphery downscales.
-        const float2 delta = 0.25 * scale;
+        // 4-tap box filter clamped to this eye's sub-rect (exact 2x2 at scale=2, exact 3x3 at scale=3).
+        const float2 delta = wide ? max(float2(0.0, 0.0), (scale - 1.0) / 3.0) : (0.25 * scale);
         const float2 inv = 1.0 / float2(cw, ch);
         const float2 lo = float2(bases.xy) + 0.5;
         const float2 hi = float2(bases.xy + dimensions.zw) - 0.5;
@@ -71,8 +72,10 @@ cbuffer Constants : register(b0) {
     const bool inverted = (flags.y & 1u) != 0u;
     // Downsampling selects a surface and its motion together at discontinuities.
     if (any(scale > 1.0)) {
+        const float2 d0 = wide ? (pixel - scale / 3.0) : (pixel - 0.5);
+        const float2 dStep = wide ? (scale * (2.0 / 3.0)) : float2(1.0, 1.0);
         [unroll] for(int y=0;y<2;++y) [unroll] for(int x=0;x<2;++x) {
-            int2 q=clamp(int2(floor(pixel-0.5))+int2(x,y),int2(0,0),last);
+            int2 q=clamp(int2(floor(d0 + float2(x,y) * dStep)),int2(0,0),last);
             float d=Depth.Load(int3(int2(bases.zw)+q,0));
             if(inverted ? d>depth : d<depth) {depth=d;p=q;}
         }
@@ -1870,6 +1873,259 @@ mod tests {
             assert_eq!(at(1, 9, 9), 255);
             assert_eq!(at(1, 21, 3), 0);
             rb.Unmap(0, None);
+        }
+    }
+
+    #[test]
+    fn prepare_three_x_downsample_box_filters_without_sbs_bleed() {
+        const W: u32 = 96;
+        const H: u32 = 96;
+        const IN_W: u32 = 32;
+        const IN_H: u32 = 32;
+        // SBS color is 2*W wide (192 * 16 = 3072 bytes/row, 256-aligned).
+        const COLOR_SRC_PITCH: usize = (W as usize * 2) * 16;
+        const DEPTH_SRC_PITCH: usize = 512; // ceil(96 * 4 / 256) * 256
+        const MOTION_SRC_PITCH: usize = W as usize * 8; // 768 bytes/row, 256-aligned
+        const DEPTH_OUT_PITCH: usize = 256; // ceil(32 * 4 / 256) * 256
+        const MOTION_OUT_PITCH: usize = IN_W as usize * 8; // 256 bytes/row
+
+        // SAFETY (whole test): local WARP D3D12 resources created, executed, fenced, and unmapped here.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return };
+            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else { return };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else { return };
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+
+            let make_tex = |w: u32, h: u32, format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: w as u64,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let make_buf = |kind: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let copy_tex = |dst_res: &ID3D12Resource,
+                            src_res: &ID3D12Resource,
+                            format: DXGI_FORMAT,
+                            w: u32,
+                            h: u32,
+                            pitch: u32,
+                            into_buf: bool| {
+                let tex_loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: core::mem::transmute_copy(r),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let buf_loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: core::mem::transmute_copy(r),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format,
+                                Width: w,
+                                Height: h,
+                                Depth: 1,
+                                RowPitch: pitch,
+                            },
+                        },
+                    },
+                };
+                let (dst, src) = if into_buf { (buf_loc(dst_res), tex_loc(src_res)) } else { (tex_loc(dst_res), buf_loc(src_res)) };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            };
+
+            let src_color = make_tex(W * 2, H, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let src_depth = make_tex(W, H, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let src_motion = make_tex(W, H, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let src_output = make_tex(W * 2, H * 2, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            // Left eye: 0.0 everywhere except impulse 9.0 at (0,0) -> exact 3x3 average at output (0,0) = 1.0.
+            // Right eye (x >= W): poison 100.0 everywhere -> must NOT bleed into left eye's rightmost output column.
+            let up_color = make_buf(D3D12_HEAP_TYPE_UPLOAD, (COLOR_SRC_PITCH * H as usize) as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut mapped: *mut c_void = core::ptr::null_mut();
+            up_color.Map(0, None, Some(&mut mapped)).unwrap();
+            let c_floats = core::slice::from_raw_parts_mut(mapped.cast::<f32>(), (COLOR_SRC_PITCH * H as usize) / 4);
+            for y in 0..H as usize {
+                let row = y * (COLOR_SRC_PITCH / 4);
+                for x in 0..(W as usize * 2) {
+                    let v = if x >= W as usize {
+                        100.0
+                    } else if x == 0 && y == 0 {
+                        9.0
+                    } else {
+                        0.0
+                    };
+                    c_floats[row + x * 4] = v;
+                    c_floats[row + x * 4 + 1] = v;
+                    c_floats[row + x * 4 + 2] = v;
+                    c_floats[row + x * 4 + 3] = 1.0;
+                }
+            }
+            up_color.Unmap(0, None);
+
+            // Depth (inverted=true: larger is nearer): background 0.1, foreground 0.9 at top-left (0,0) of block (0,0).
+            let up_depth = make_buf(D3D12_HEAP_TYPE_UPLOAD, (DEPTH_SRC_PITCH * H as usize) as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+            up_depth.Map(0, None, Some(&mut mapped)).unwrap();
+            let d_floats = core::slice::from_raw_parts_mut(mapped.cast::<f32>(), (DEPTH_SRC_PITCH * H as usize) / 4);
+            for y in 0..H as usize {
+                let row = y * (DEPTH_SRC_PITCH / 4);
+                for x in 0..W as usize {
+                    d_floats[row + x] = if x == 0 && y == 0 { 0.9 } else { 0.1 };
+                }
+            }
+            up_depth.Unmap(0, None);
+
+            // Motion: background (0, 0), foreground at (0,0) = (9.0, -6.0) -> scaled by 1/3 => (3.0, -2.0).
+            let up_motion = make_buf(D3D12_HEAP_TYPE_UPLOAD, (MOTION_SRC_PITCH * H as usize) as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+            up_motion.Map(0, None, Some(&mut mapped)).unwrap();
+            let m_floats = core::slice::from_raw_parts_mut(mapped.cast::<f32>(), (MOTION_SRC_PITCH * H as usize) / 4);
+            for y in 0..H as usize {
+                let row = y * (MOTION_SRC_PITCH / 4);
+                for x in 0..W as usize {
+                    let (mx, my) = if x == 0 && y == 0 { (9.0, -6.0) } else { (0.0, 0.0) };
+                    m_floats[row + x * 2] = mx;
+                    m_floats[row + x * 2 + 1] = my;
+                }
+            }
+            up_motion.Unmap(0, None);
+
+            copy_tex(&src_color, &up_color, DXGI_FORMAT_R32G32B32A32_FLOAT, W * 2, H, COLOR_SRC_PITCH as u32, false);
+            copy_tex(&src_depth, &up_depth, DXGI_FORMAT_R32_FLOAT, W, H, DEPTH_SRC_PITCH as u32, false);
+            copy_tex(&src_motion, &up_motion, DXGI_FORMAT_R32G32_FLOAT, W, H, MOTION_SRC_PITCH as u32, false);
+            barrier(&list, &src_color, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            barrier(&list, &src_depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            barrier(&list, &src_motion, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+            let center = Region { x: 0, y: 0, width: 64, height: 64, input_w: 32, input_h: 32, source_x: 0, source_y: 0 };
+            let periphery = Region { x: 0, y: 0, width: IN_W, height: IN_H, input_w: IN_W, input_h: IN_H, source_x: 0, source_y: 0 };
+            let gpu = Gpu::default();
+            assert!(gpu.initialize(&device, center, periphery));
+
+            let src = Source {
+                color: src_color.as_raw(),
+                depth: src_depth.as_raw(),
+                motion: src_motion.as_raw(),
+                output: src_output.as_raw(),
+                render_w: W,
+                render_h: H,
+                output_w: W * 2,
+                output_h: H * 2,
+                color_x: 0,
+                color_y: 0,
+                depth_x: 0,
+                depth_y: 0,
+                motion_x: 0,
+                motion_y: 0,
+                motion_scale_x: 1.0,
+                motion_scale_y: 1.0,
+                low_motion: true,
+                inverted: true,
+            };
+            assert!(gpu.prepare(&list, &src, false));
+
+            let (_, [c, d, m, o]) = gpu.prepared(false);
+            let p_color = ID3D12Resource::from_raw(c);
+            let p_depth = ID3D12Resource::from_raw(d);
+            let p_motion = ID3D12Resource::from_raw(m);
+            drop(ID3D12Resource::from_raw(o));
+
+            // Prepared color is R16G16B16A16_FLOAT (8 bytes/texel -> 256 bytes/row for IN_W=32).
+            const PREP_COLOR_PITCH: usize = IN_W as usize * 8;
+            let rb_color = make_buf(D3D12_HEAP_TYPE_READBACK, (PREP_COLOR_PITCH * IN_H as usize) as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+            let rb_depth = make_buf(D3D12_HEAP_TYPE_READBACK, (DEPTH_OUT_PITCH * IN_H as usize) as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+            let rb_motion = make_buf(D3D12_HEAP_TYPE_READBACK, (MOTION_OUT_PITCH * IN_H as usize) as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+            barrier(&list, &p_color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(&list, &p_depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(&list, &p_motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            copy_tex(&rb_color, &p_color, DXGI_FORMAT_R16G16B16A16_FLOAT, IN_W, IN_H, PREP_COLOR_PITCH as u32, true);
+            copy_tex(&rb_depth, &p_depth, DXGI_FORMAT_R32_FLOAT, IN_W, IN_H, DEPTH_OUT_PITCH as u32, true);
+            copy_tex(&rb_motion, &p_motion, DXGI_FORMAT_R32G32_FLOAT, IN_W, IN_H, MOTION_OUT_PITCH as u32, true);
+
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+
+            let f16_to_f32 = |h: u16| -> f32 {
+                let sign = ((h >> 15) as u32) << 31;
+                let exp = ((h >> 10) & 0x1F) as u32;
+                let mant = (h & 0x3FF) as u32;
+                if exp == 0 {
+                    f32::from_bits(sign)
+                } else {
+                    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+                }
+            };
+            rb_color.Map(0, None, Some(&mut mapped)).unwrap();
+            let halfs = core::slice::from_raw_parts(mapped.cast::<u16>(), (PREP_COLOR_PITCH * IN_H as usize) / 2);
+            // Output (0,0): exact 3x3 average of a 9.0 impulse at (0,0) is 1.0 (not 0.0 or 2.25).
+            let r00 = f16_to_f32(halfs[0]);
+            assert!((r00 - 1.0).abs() < 0.02, "expected exact 3x3 box average ~1.0 at (0,0), got {r00}");
+            // Rightmost column of left eye must stay strictly 0 (zero bleed from 100.0 right eye across SBS seam).
+            for y in 0..IN_H as usize {
+                let idx = (y * PREP_COLOR_PITCH) / 2 + (IN_W as usize - 1) * 4;
+                assert_eq!(halfs[idx], 0, "SBS seam bleed at rightmost column y={y}: raw fp16=0x{:04X}", halfs[idx]);
+            }
+            rb_color.Unmap(0, None);
+
+            rb_depth.Map(0, None, Some(&mut mapped)).unwrap();
+            let d_out = core::slice::from_raw_parts(mapped.cast::<f32>(), (DEPTH_OUT_PITCH * IN_H as usize) / 4);
+            assert!((d_out[0] - 0.9).abs() < 1e-5, "quincunx depth scan missed top-left (0,0) foreground: {}", d_out[0]);
+            assert!((d_out[1] - 0.1).abs() < 1e-5, "unexpected depth at (1,0): {}", d_out[1]);
+            rb_depth.Unmap(0, None);
+
+            rb_motion.Map(0, None, Some(&mut mapped)).unwrap();
+            let m_out = core::slice::from_raw_parts(mapped.cast::<f32>(), (MOTION_OUT_PITCH * IN_H as usize) / 4);
+            assert!(
+                (m_out[0] - 3.0).abs() < 1e-4 && (m_out[1] - -2.0).abs() < 1e-4,
+                "motion mismatch for selected foreground pixel at (0,0): ({}, {})",
+                m_out[0],
+                m_out[1]
+            );
+            rb_motion.Unmap(0, None);
         }
     }
 }

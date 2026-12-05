@@ -9,7 +9,7 @@ namespace cvr::foveated {
 namespace { std::mutex mutex; SettingsDelay settingsDelay; }
 Settings Normalize(Settings value) {
     const Settings defaults;
-    value.mode = std::clamp(value.mode, 0, 3);
+    value.mode = std::clamp(value.mode, 0, 4);
     value.widthPercent = std::isfinite(value.widthPercent) ? std::clamp(value.widthPercent, 20.0f, 100.0f) : defaults.widthPercent;
     value.heightPercent = std::isfinite(value.heightPercent) ? std::clamp(value.heightPercent, 20.0f, 100.0f) : defaults.heightPercent;
     const float maxX = (100.0f-value.widthPercent)*0.5f, maxY = (100.0f-value.heightPercent)*0.5f;

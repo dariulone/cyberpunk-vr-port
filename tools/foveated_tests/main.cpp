@@ -8,12 +8,12 @@ void Check(bool value, const char* message) { if (!value) throw std::runtime_err
 int main() try {
     Check(GetSettings().mode == 0, "must default off");
     Check(GetSettings() == Settings{0,70,65,false,0,-10},"default region must be 70 x 65 percent with Y=-10 percent");
-    for (int mode = 0; mode <= 3; ++mode) for (float width : {20.0f, 60.0f, 100.0f}) for (float height : {30.0f, 70.0f, 100.0f}) {
+    for (int mode = 0; mode <= 4; ++mode) for (float width : {20.0f, 60.0f, 100.0f}) for (float height : {30.0f, 70.0f, 100.0f}) {
         const auto value=Normalize({mode,width,height,true});
         Check(Enabled(value)==(mode!=0),"off bypass");
         Check(value.widthPercent==width && value.heightPercent==height,"independent region dimensions");
     }
-    Check(Normalize({9,190,190,false}) == Settings{3,100,100,false,0,0}, "upper clamp");
+    Check(Normalize({9,190,190,false}) == Settings{4,100,100,false,0,0}, "upper clamp");
     Check(Normalize({-1,-10,-10,false}) == Settings{0,20,20,false}, "lower clamp");
     Check(Normalize({1,NAN,NAN,false,NAN,NAN}) == Settings{1,70,65,false,0,-10}, "invalid values must use current defaults");
     Check(Normalize({1,60,80,false,40,-40}) == Settings{1,60,80,false,20,-10},"offset must keep the region in bounds");

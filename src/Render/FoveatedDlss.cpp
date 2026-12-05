@@ -167,9 +167,10 @@ ComPtr<State> CreateState(ID3D12GraphicsCommandList* list,const Source& s,Settin
     ComPtr<State> state;state.Attach(new State);
     if(FAILED(list->GetDevice(IID_PPV_ARGS(&state->device))))return {};
     const Region center=CenterRegion(settings,s.renderW,s.renderH,s.outputW,s.outputH);
-    const float scales[]{1,1,.75f,.5f};
-    Region peripheral{};peripheral.width=peripheral.inputW=Dimension(s.renderW*scales[settings.mode]);
-    peripheral.height=peripheral.inputH=Dimension(s.renderH*scales[settings.mode]);
+    const float scales[]{1.0f, 1.0f, .75f, .5f, 1.0f / 3.0f};
+    const float scale = scales[std::clamp(settings.mode, 0, 4)];
+    Region peripheral{};peripheral.width=peripheral.inputW=Dimension(s.renderW*scale);
+    peripheral.height=peripheral.inputH=Dimension(s.renderH*scale);
     if(!state->gpu.Initialize(state->device.Get(),center,peripheral))return {};
     state->settings=settings;state->original=original;state->flags=config.flags;state->quality=config.quality;
     state->presets=config.presets;

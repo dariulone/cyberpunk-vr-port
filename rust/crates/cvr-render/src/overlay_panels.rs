@@ -1958,9 +1958,9 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         changed |= ui::combo_z(
             c"Peripheral quality",
             &mut foveated.mode,
-            b"Off\0Quality\0Balanced\0Performance\0\0",
+            b"Off\0Quality\0Balanced\0Performance\0Ultra Performance\0\0",
         );
-        ui::tooltip(c"The center follows game DLSS/DLAA. Peripheral DLAA uses 100%% / 75%% / 50%% of the game's render resolution.");
+        ui::tooltip(c"The center follows game DLSS/DLAA. Peripheral DLAA uses 100%% / 75%% / 50%% / 33%% of the game's render resolution.");
         let mut fsr_mode = crate::foveated_fsr::mode();
         if ui::combo_z(
             c"FSR peripheral quality",

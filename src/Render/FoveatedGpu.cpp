@@ -31,14 +31,36 @@ cbuffer Constants : register(b0) {
     if (any(id.xy >= dimensions.xy)) return;
     const float2 uv = (id.xy + 0.5) / dimensions.xy;
     const float2 pixel = sourceRect.xy + uv * sourceRect.zw;
+    const float2 step = sourceRect.zw / float2(dimensions.xy);
     uint cw,ch; Color.GetDimensions(cw,ch);
-    ColorOut[id.xy] = Color.SampleLevel(LinearClamp,(bases.xy+pixel)/float2(cw,ch),0);
+    const float2 invColor = 1.0 / float2(cw,ch);
+    const float2 minPixel = sourceRect.xy + 0.5;
+    const float2 maxPixel = sourceRect.xy + sourceRect.zw - 0.5;
+    float4 color;
+    if (any(step > 2.01)) {
+        const float2 off = max(float2(0.0, 0.0), (step - 1.0) / 3.0);
+        const float2 p0 = clamp(pixel - off, minPixel, maxPixel);
+        const float2 p1 = clamp(pixel + off, minPixel, maxPixel);
+        color = 0.25 * (
+            Color.SampleLevel(LinearClamp, (float2(bases.xy) + float2(p0.x, p0.y)) * invColor, 0) +
+            Color.SampleLevel(LinearClamp, (float2(bases.xy) + float2(p1.x, p0.y)) * invColor, 0) +
+            Color.SampleLevel(LinearClamp, (float2(bases.xy) + float2(p0.x, p1.y)) * invColor, 0) +
+            Color.SampleLevel(LinearClamp, (float2(bases.xy) + float2(p1.x, p1.y)) * invColor, 0)
+        );
+    } else {
+        const float2 clamped = clamp(pixel, minPixel, maxPixel);
+        color = Color.SampleLevel(LinearClamp, (float2(bases.xy) + clamped) * invColor, 0);
+    }
+    ColorOut[id.xy] = color;
     int2 p = clamp(int2(floor(pixel)),int2(0,0),int2(dimensions.zw)-1);
     float depth = Depth.Load(int3(int2(bases.zw)+p,0));
     // Downsampling selects a surface and its motion together at discontinuities.
-    if (any(sourceRect.zw / dimensions.xy > 1.0)) {
+    if (any(step > 1.0)) {
+        const bool wide = any(step > 2.01);
+        const float2 d0 = wide ? (pixel - step / 3.0) : (pixel - 0.5);
+        const float2 dStep = wide ? (step * (2.0 / 3.0)) : float2(1.0, 1.0);
         [unroll] for(int y=0;y<2;++y) [unroll] for(int x=0;x<2;++x) {
-            int2 q=clamp(int2(floor(pixel-0.5))+int2(x,y),int2(0,0),int2(dimensions.zw)-1);
+            int2 q=clamp(int2(floor(d0 + float2(x,y) * dStep)),int2(0,0),int2(dimensions.zw)-1);
             float d=Depth.Load(int3(int2(bases.zw)+q,0));
             if(flags.y ? d>depth : d<depth) {depth=d;p=q;}
         }

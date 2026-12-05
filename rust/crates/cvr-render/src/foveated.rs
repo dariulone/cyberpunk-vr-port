@@ -16,7 +16,7 @@ use cvr_crt::{cpp_clamp, format, lroundf, ptr, scan, Arg};
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
-    /// Off, Quality, Balanced, Performance.
+    /// Off, Quality, Balanced, Performance, Ultra Performance.
     pub mode: i32,
     pub width_percent: f32,
     pub height_percent: f32,
@@ -25,6 +25,13 @@ pub struct Settings {
     pub offset_y_percent: f32,
     /// INI migration only; explicit axes take precedence.
     pub parsed_dimensions: u8,
+}
+/// Highest peripheral quality mode (0 = Off, 1 = Quality, 2 = Balanced, 3 = Performance, 4 = Ultra Performance).
+pub const MAX_MODE: i32 = 4;
+/// Peripheral DLAA input/output scale relative to the game's render resolution for `mode`.
+pub fn peripheral_scale(mode: i32) -> f32 {
+    const SCALES: [f32; 5] = [1.0, 1.0, 0.75, 0.5, 1.0 / 3.0];
+    SCALES[mode.clamp(0, MAX_MODE) as usize]
 }
 const DEFAULTS: Settings = Settings {
     mode: 0,
@@ -80,9 +87,9 @@ pub struct Region {
     pub source_y: u32,
 }
 
-/// Normalize: the mode 0..3, the centre 20..100% (non-finite: the defaults), its offset within the view.
+/// Normalize: the mode 0..4, the centre 20..100% (non-finite: the defaults), its offset within the view.
 pub fn normalize(mut v: Settings) -> Settings {
-    v.mode = v.mode.clamp(0, 3);
+    v.mode = v.mode.clamp(0, MAX_MODE);
     v.width_percent = if v.width_percent.is_finite() { cpp_clamp(v.width_percent, 20.0, 100.0) } else { DEFAULTS.width_percent };
     v.height_percent = if v.height_percent.is_finite() { cpp_clamp(v.height_percent, 20.0, 100.0) } else { DEFAULTS.height_percent };
     let range = OFFSET_RANGE;
@@ -621,5 +628,35 @@ mod tests {
         assert!(is_shipped_game_dlss_path("D:/Cyberpunk 2077/BIN/X64/NVNGX_DLSS.DLL"));
         assert!(!is_shipped_game_dlss_path(r"C:\ProgramData\NVIDIA\NGX\models\dlss\versions\1\files\160_E658700.bin"));
         assert!(!is_shipped_game_dlss_path(r"C:\DLSS\nvngx_dlss.dll"));
+    }
+
+    #[test]
+    fn ultra_performance_mode_clamps_scales_and_round_trips() {
+        let mut s = DEFAULTS;
+        s.mode = 4;
+        assert_eq!(normalize(s).mode, 4);
+        assert!(enabled(s));
+        assert!((peripheral_scale(4) - (1.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(peripheral_scale(3), 0.5);
+        assert_eq!(peripheral_scale(2), 0.75);
+        assert_eq!(peripheral_scale(1), 1.0);
+        assert_eq!(peripheral_scale(0), 1.0);
+
+        let mut high = DEFAULTS;
+        high.mode = 9;
+        assert_eq!(normalize(high).mode, MAX_MODE);
+        assert!((peripheral_scale(9) - (1.0 / 3.0)).abs() < 1e-6);
+
+        let mut low = DEFAULTS;
+        low.mode = -3;
+        assert_eq!(normalize(low).mode, 0);
+        assert_eq!(peripheral_scale(-3), 1.0);
+
+        let mut parsed = DEFAULTS;
+        unsafe {
+            assert!(parse_setting(c"xr_foveated_dlss = 4".as_ptr(), &mut parsed));
+        }
+        assert_eq!(parsed.mode, 4);
+        assert!(settings_text(parsed).to_str().unwrap().contains("xr_foveated_dlss=4\n"));
     }
 }

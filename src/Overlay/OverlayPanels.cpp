@@ -928,8 +928,8 @@ bool DrawLiveControls(LiveControlsUiState& state,int section,bool* foveatedEditi
             UI::EndDisabled();
             if (UI::CollapsingHeader("FIXED FOVEATED RENDERING", ImGuiTreeNodeFlags_DefaultOpen)) {
                 auto& foveated = state.foveated;
-                changed |= widgets::Combo("Peripheral quality", &foveated.mode, "Off\0Quality\0Balanced\0Performance\0");
-                if (UI::IsItemHovered()) UI::SetTooltip("The center follows game DLSS/DLAA. Peripheral DLAA uses 100%% / 75%% / 50%% of the game's render resolution.");
+                changed |= widgets::Combo("Peripheral quality", &foveated.mode, "Off\0Quality\0Balanced\0Performance\0Ultra Performance\0");
+                if (UI::IsItemHovered()) UI::SetTooltip("The center follows game DLSS/DLAA. Peripheral DLAA uses 100%% / 75%% / 50%% / 33%% of the game's render resolution.");
                 UI::BeginDisabled(foveated.mode == 0);
                 changed |= widgets::SliderFloat("Center width", &foveated.widthPercent, 20.0f, 100.0f, "%.1f %%");
                 bool editing=UI::IsItemActive();

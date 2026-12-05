@@ -76,10 +76,15 @@ pub fn prepare(
     let at = UVec2::new(id.x, id.y);
     let uv = vec2((id.x as f32 + 0.5) / k.input_w as f32, (id.y as f32 + 0.5) / k.input_h as f32);
     let pixel = vec2(k.rect_x, k.rect_y) + uv * vec2(k.rect_w, k.rect_h);
-    let size: UVec2 = color.query_size_lod(0);
     let scale = vec2(k.rect_w / k.input_w as f32, k.rect_h / k.input_h as f32);
+    let wide = scale.x > 2.01 || scale.y > 2.01;
+    let size: UVec2 = color.query_size_lod(0);
     let c: Vec4 = if scale.x > 1.5 || scale.y > 1.5 {
-        let delta = 0.25 * scale;
+        let delta = if wide {
+            vec2(((scale.x - 1.0) / 3.0).max(0.0), ((scale.y - 1.0) / 3.0).max(0.0))
+        } else {
+            0.25 * scale
+        };
         let inv = vec2(1.0 / size.x as f32, 1.0 / size.y as f32);
         let lo = vec2(k.color_base_x as f32 + 0.5, k.color_base_y as f32 + 0.5);
         let hi = vec2((k.color_base_x + k.render_w) as f32 - 0.5, (k.color_base_y + k.render_h) as f32 - 0.5);
@@ -104,10 +109,12 @@ pub fn prepare(
     let mut depth = first.x;
     // Downsampling selects a surface and its motion together at discontinuities: the 2x2 written out (a loop whose
     // result is read after it loses its last iteration in naga's HLSL).
-    if k.rect_w / k.input_w as f32 > 1.0 || k.rect_h / k.input_h as f32 > 1.0 {
-        let corner = IVec2::new((pixel.x - 0.5).floor() as i32, (pixel.y - 0.5).floor() as i32);
-        let mut consider = |o: IVec2| {
-            let q = clamp2(corner + o, last);
+    if scale.x > 1.0 || scale.y > 1.0 {
+        let d0 = if wide { pixel - scale * (1.0 / 3.0) } else { pixel - vec2(0.5, 0.5) };
+        let d_step = if wide { scale * (2.0 / 3.0) } else { vec2(1.0, 1.0) };
+        let mut consider = |ox: f32, oy: f32| {
+            let pos = d0 + vec2(ox * d_step.x, oy * d_step.y);
+            let q = clamp2(IVec2::new(pos.x.floor() as i32, pos.y.floor() as i32), last);
             let s: Vec4 = depth_t.fetch(base + q);
             let d = s.x;
             let nearer = if (k.inverted_depth & 1) != 0 { d > depth } else { d < depth };
@@ -116,10 +123,10 @@ pub fn prepare(
                 p = q;
             }
         };
-        consider(IVec2::new(0, 0));
-        consider(IVec2::new(1, 0));
-        consider(IVec2::new(0, 1));
-        consider(IVec2::new(1, 1));
+        consider(0.0, 0.0);
+        consider(1.0, 0.0);
+        consider(0.0, 1.0);
+        consider(1.0, 1.0);
     }
     unsafe { depth_out.write(at, depth) };
     let scale = if k.low_res_motion != 0 {
