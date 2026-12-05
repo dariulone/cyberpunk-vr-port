@@ -54,8 +54,19 @@ PLUGIN_LOG = PORT / 'log'
 INI = PORT / 'config/vrport.ini'
 BUILT = ROOT / 'build/patchday/sdk25-build/bin/red4ext/plugins/cyberpunkvrport/Release/cyberpunkvrport.dll'
 SIM = Path(os.environ['LOCALAPPDATA']) / 'OpenXR-Simulator'
-# the simulator built with head_trajectory.h (simulator/): CVR_SIM_DLL on a machine that keeps it elsewhere
-SIM_DLL = Path(os.environ.get('CVR_SIM_DLL') or r'C:\Users\lone33\Desktop\OpenXR-Simulator\bin\openxr_simulator.dll')
+# the simulator built with head_trajectory.h (simulator/): CVR_SIM_DLL, then local build/OpenXR-Simulator, else Desktop
+LOCAL_SIM_DLL = ROOT / 'build/OpenXR-Simulator/bin/openxr_simulator.dll'
+
+
+def resolve_sim_dll(env_path=None, local_path=LOCAL_SIM_DLL):
+    if env_path:
+        return Path(env_path)
+    if local_path.exists():
+        return local_path
+    return Path(r'C:\Users\lone33\Desktop\OpenXR-Simulator\bin\openxr_simulator.dll')
+
+
+SIM_DLL = resolve_sim_dll(os.environ.get('CVR_SIM_DLL'))
 LIVE = ROOT / 'tools/single_pass_tests/geometry_cost_live.py'
 STEREO_CHECK = HERE / 'stereo_check.exe'
 OUT_ROOT = ROOT / 'build/vr-bench'
@@ -73,8 +84,9 @@ SYMBOLS = ['CyberpunkVR_FrameRingCount', 'CyberpunkVR_FrameRingCpu', 'CyberpunkV
            'CyberpunkVR_GpuTimelineCalib', 'CyberpunkVR_GpuTimelineRecords', 'CyberpunkVR_ShaderCensus',
            'CyberpunkVR_ShaderCensusLog', 'CyberpunkVR_ShaderCensusRecording', 'CyberpunkVR_NodeTimeline',
            'CyberpunkVR_NodeTimelineRing', 'CyberpunkVR_NodeTimelineCursor',
-           # the frame profiler and engine single pass (absent from older builds: a wildcard finds none, no error)
-           'CyberpunkVR_FrameProfile*', 'CyberpunkVR_EngineSinglePass*']
+           # the frame profiler, engine single pass, and foveation reports (wildcards find none on older builds, no error)
+           'CyberpunkVR_FrameProfile*', 'CyberpunkVR_EngineSinglePass*',
+           'CyberpunkVR_FoveatedReport*', 'CyberpunkVR_RateFoveationCounts*']
 # cvr-render frame_profiler.rs FrameRecord: present QPC, interval, render CPU, render span, nodes, game, GPU (us),
 # engine single pass chunks once / twice
 PROFILE_RECORD, PROFILE_RING = struct.Struct('<qIIIIIIII'), 4096
@@ -156,6 +168,22 @@ class Game:
             return self.seqlock('CyberpunkVR_FramegenReport', 'CyberpunkVR_FramegenReportSeq', 2048)
         except (ValueError, RuntimeError):
             return {}
+
+    def foveated_report(self):
+        if 'CyberpunkVR_FoveatedReport' not in self.symbols or 'CyberpunkVR_FoveatedReportSeq' not in self.symbols:
+            return {}
+        try:
+            return self.seqlock('CyberpunkVR_FoveatedReport', 'CyberpunkVR_FoveatedReportSeq', 32768)
+        except (KeyError, ValueError, RuntimeError, OSError):
+            return {}
+
+    def rate_foveation_counts(self):
+        if 'CyberpunkVR_RateFoveationCounts' not in self.symbols:
+            return None
+        try:
+            return [self.u64('CyberpunkVR_RateFoveationCounts', i) for i in range(5)]
+        except (KeyError, OSError):
+            return None
 
     # the frame profiler (cvr-render frame_profiler.rs): one record per game Present
     def profile_count(self):
@@ -1180,6 +1208,13 @@ def _running(image):
     return image.lower() in result.stdout.lower()
 
 
+def validate_run_ini(ini, allow_foveated=False):
+    if ini.get('xr_framegen') not in (None, '0'):
+        raise SystemExit('frame generation must be off for a base benchmark (xr_framegen=0)')
+    if not allow_foveated and (ini.get('xr_foveated_dlss') not in (None, '0') or ini.get('xr_vrs') not in (None, '0')):
+        raise SystemExit('foveated rendering (xr_foveated_dlss / xr_vrs) must be off (pass --allow-foveated to benchmark it)')
+
+
 def run(args):
     problems = [p for p in preflight() if not (args.any_dll and 'differs from the build' in p)]
     if problems:
@@ -1194,13 +1229,10 @@ def run(args):
         if t not in trajectories.TRAJECTORIES:
             raise SystemExit(f'unknown trajectory {t}')
     meta = dict(label=args.label, stamp=stamp, save=args.save, dll=sha(DLL), simulator=sha(SIM_DLL),
-                ini=ini_values({'xr_engine_stereo', 'xr_afw', 'xr_osr', 'xr_framegen', 'xr_foveated_dlss', 'xr_vrs',
-                                'xr_hidden_area', 'xr_fps_cap', 'xr_depth_submit'}),
-                trajectories=traj, note=args.note)
-    if meta['ini'].get('xr_framegen') not in (None, '0'):
-        raise SystemExit('frame generation must be off for a base benchmark (xr_framegen=0)')
-    if meta['ini'].get('xr_foveated_dlss') not in (None, '0') or meta['ini'].get('xr_vrs') not in (None, '0'):
-        raise SystemExit('foveated rendering (xr_foveated_dlss / xr_vrs) must be off')
+                ini=ini_values({'xr_engine_stereo', 'xr_afw', 'xr_osr', 'xr_framegen', 'xr_foveated_dlss',
+                                'xr_eye_tracked_foveation', 'xr_vrs', 'xr_hidden_area', 'xr_fps_cap', 'xr_depth_submit'}),
+                trajectories=traj, note=args.note, allowFoveated=bool(args.allow_foveated))
+    validate_run_ini(meta['ini'], allow_foveated=args.allow_foveated)
     result = dict(meta=meta, runs={}, profiles=None, stereo={})
     if args.telegram:
         telegram.send(f'vr_bench "{args.label}": старт ({args.save}, траектории: {", ".join(traj)})')
@@ -1340,6 +1372,12 @@ def run(args):
                         f'VS {v["vsInvocations"]:.0f} PS {v["psInvocations"]:.0f}' for eye, v in sorted(ps['eyes'].items())))
                 result['portStages'] = port_stages(game)
                 log(f'  port GPU stages: {result["portStages"]["perFrameUs"]:.0f} us/frame')
+                fov = game.foveated_report()
+                if fov:
+                    result['foveatedReport'] = fov
+                rate_counts = game.rate_foveation_counts()
+                if rate_counts is not None:
+                    result['rateFoveation'] = rate_counts
                 if args.pairs:
                     result['pairs'] = pair_records(game, 2)
                     log(f'  pairs: {json.dumps({k: v for k, v in result["pairs"].items() if k != "patterns"})[:400]}')
@@ -1402,6 +1440,20 @@ def fmt(v, digits=2):
     return '-' if v is None else f'{v:.{digits}f}'
 
 
+def foveated_summary_line(report):
+    apis = (report or {}).get('apis') or []
+    api = apis[1] if len(apis) > 1 and isinstance(apis[1], dict) else None
+    if not api:
+        return None
+    periph = api.get('peripheral_ms')
+    center = api.get('foveated_ms')
+    total = api.get('after_pipeline_ms')
+    comp = max(0.0, total - periph - center) if all(v is not None for v in (total, periph, center)) else None
+    return (f'state={api.get("state", "-")} active={api.get("active", 0)}/{api.get("evaluations", 0)} '
+            f'fail={api.get("failures", 0)} periph={fmt(periph)} center={fmt(center)} '
+            f'comp={fmt(comp)} total={fmt(total)} native={fmt(api.get("native_ms"))} ms')
+
+
 def render_summary(result):
     m = result['meta']
     lines = [f'vr_bench {m["label"]} {m["stamp"]} | {m.get("save")} | DLL {m["dll"][:12]}',
@@ -1432,6 +1484,11 @@ def render_summary(result):
             if idle.get('frames'):
                 lines.append(f'{"":12s}   GPU idle/frame {fmt(idle["idle"])} ms: starved (CPU late) {fmt(idle["starved"])}, '
                              f'held (fence/driver) {fmt(idle["held"])}, {fmt(idle["gaps"], 1)} gaps')
+    fov_line = foveated_summary_line(result.get('foveatedReport'))
+    if fov_line:
+        lines += ['', f'foveated DLSS (per eye): {fov_line}']
+    if result.get('rateFoveation') is not None:
+        lines.append(f'rate foveation counts: {result["rateFoveation"]}')
     p = result.get('profiles')
     if p and p.get('frames'):
         t = p['totals']
@@ -1630,6 +1687,9 @@ def ab(args):
                        counters={n: game.u64(*counter_symbol(n)) - v for n, v in counters0.items()})
             if args.port_stages:
                 row['portStages'] = port_stages(game)
+            fov = game.foveated_report()
+            if fov:
+                row['foveatedReport'] = fov
             if args.profile_frames:
                 profile = scene_profile(game, args.profile_frames)
                 row['profile'] = summarize_profiles([profile], names)
@@ -1746,6 +1806,12 @@ def render_ab(result):
             total = statistics.mean(e['cpuMsPerFrame'] for e in mine)
             mods = {m: statistics.mean(dict(e['modules']).get(m, 0.0) for e in mine) for m in focus}
             lines.append(f'  {label:10s} всего {total:7.2f}  ' + '  '.join(f'{m.split(".")[0]} {v:6.2f}' for m, v in mods.items()))
+    fov_rows = [(r['label'], foveated_summary_line(r.get('foveatedReport'))) for r in result['rows']]
+    fov_rows = [(label, line) for label, line in fov_rows if line]
+    if fov_rows:
+        lines += ['', 'foveated DLSS (per eye):']
+        for label, line in fov_rows:
+            lines.append(f'  {label:10s} {line}')
     stereo = [r for r in result['rows'] if r.get('stereo') and 'leftToRight' in r['stereo']]
     if stereo:
         lines += ['', 'стерео (L->R геом. согласие / ср. разн.):']
@@ -1836,6 +1902,8 @@ def main():
                    help='after the trajectories: stereo checks at IPD 58/70/64 mm and a symmetric and a wide asymmetric FOV')
     r.add_argument('--etw-cpu', default='', help='trajectory sampled with wpr (CPU per module / thread / port function; '
                                                   'elevated shell)')
+    r.add_argument('--allow-foveated', action='store_true',
+                   help='allow xr_foveated_dlss / xr_vrs in vrport.ini (excluded from base stereo runs by default)')
     r.add_argument('--any-dll', action='store_true', help='run even if the installed DLL is not the build')
     r.add_argument('--no-telegram', dest='telegram', action='store_false')
     c_ = sub.add_parser('compare')

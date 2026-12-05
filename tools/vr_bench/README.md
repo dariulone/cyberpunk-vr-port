@@ -71,7 +71,8 @@ tools\vr_bench\build_stereo_check.bat                               # stereo_che
   `--setting Name=Value` (a game setting for this launch, restored after; `Name=Value#index` for a list the game
   fills at run time, e.g. `DLSS=Ultra Performance#5`), `--etw-cpu <trajectory>` (CPU of the game's process in that
   window by module, thread and port function: `etw_cpu.py`, wpr + tracerpt, elevated shell; the trace is deleted
-  after the analysis), `--no-telegram`.
+  after the analysis), `--allow-foveated` (allows `xr_foveated_dlss` / `xr_vrs` in `vrport.ini` and reports per-eye
+  foveated DLSS / rate-foveation telemetry), `--no-telegram`.
 - Every window also reports the plugin's frame profiler (cvr-render `frame_profiler.rs`, one record per game Present,
   `CyberpunkVR_FrameProfileRing`): p50/p95/p99 of the render graph's CPU (every top-level node's time summed over the
   render workers -- what the frame's rendering cost the CPU), the render path (first node of the frame -> its Present:
@@ -97,7 +98,8 @@ tools\vr_bench\build_stereo_check.bat                               # stereo_che
   shader it links with). Build them with `build_view_twin_test.bat` / `build_view_pso_test.bat`. The plugin loads
   `dxc\dxcompiler.dll` and `dxc\dxil.dll` beside itself; `deploy` copies them from the Windows SDK.
 - Head trajectories need the simulator with `head_trajectory.h` (`simulator/`: the header and the patch of its
-  `runtime.cpp`; the simulator lives in its own repository).
+  `runtime.cpp`; the simulator lives in its own repository). `vr_bench.py` resolves `openxr_simulator.dll` from
+  `CVR_SIM_DLL`, then `build/OpenXR-Simulator/bin/openxr_simulator.dll`, before falling back to Desktop.
 - Results go to `build/vr-bench/<stamp>-<label>/`; only the newest 10 stereo folders are kept, raw frames are deleted
   after the check. Telegram reports read `%LOCALAPPDATA%\vr_bench\telegram.json` (`{"token": ..., "chat_id": ...}`),
   never the repository.

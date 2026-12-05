@@ -32,7 +32,8 @@ if a.out.exists():
     raise RuntimeError('Use a fresh output directory')
 a.out.mkdir(parents=True)
 game = boot.DEFAULT_GAME
-ini = game/'red4ext/plugins/cyberpunkvrport/config/vrport.ini'
+port_dir = game/'cyberpunkvrport' if (game/'cyberpunkvrport/config/vrport.ini').exists() else game/'red4ext/plugins/cyberpunkvrport'
+ini = port_dir/'config/vrport.ini'
 sim = Path.home()/'AppData/Local/OpenXR-Simulator'
 mod = game/'bin/x64/plugins/cyber_engine_tweaks/mods/CyberpunkVRPort_QuickBoot'
 original = ini.read_bytes()
