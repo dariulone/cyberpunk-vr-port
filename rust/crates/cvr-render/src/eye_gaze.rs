@@ -705,6 +705,36 @@ pub fn tick() {
     tick_with_inputs(&mut g, now_us, &xr_snap, windows, ipd);
 }
 
+fn resolve_eye_uv(
+    base_axis: [f32; 2],
+    width_percent: f32,
+    height_percent: f32,
+    user_offset_x_percent: f32,
+    user_offset_y_percent: f32,
+    blend: f32,
+    uv: [f32; 2],
+) -> ([f32; 2], f32, f32) {
+    let w_pct = if width_percent.is_finite() { cpp_clamp(width_percent, 20.0, 100.0) } else { 70.0 };
+    let h_pct = if height_percent.is_finite() { cpp_clamp(height_percent, 20.0, 100.0) } else { 65.0 };
+    let half_w = (w_pct * 0.005).min(0.5);
+    let half_h = (h_pct * 0.005).min(0.5);
+    let bx = if base_axis[0].is_finite() { cpp_clamp(base_axis[0], 0.0, 1.0) } else { 0.5 };
+    let by = if base_axis[1].is_finite() { cpp_clamp(base_axis[1], 0.0, 1.0) } else { 0.5 };
+    let ox = if user_offset_x_percent.is_finite() { user_offset_x_percent } else { 0.0 };
+    let oy = if user_offset_y_percent.is_finite() { user_offset_y_percent } else { 0.0 };
+
+    let fixed_x = cpp_clamp(bx + ox * 0.01, half_w, 1.0 - half_w);
+    let fixed_y = cpp_clamp(by + oy * 0.01, half_h, 1.0 - half_h);
+    let gaze_x = cpp_clamp(uv[0], half_w, 1.0 - half_w);
+    let gaze_y = cpp_clamp(uv[1], half_h, 1.0 - half_h);
+    let t = cpp_clamp(blend, 0.0, 1.0);
+    let eff_x = cpp_clamp(fixed_x + (gaze_x - fixed_x) * t, half_w, 1.0 - half_w);
+    let eff_y = cpp_clamp(fixed_y + (gaze_y - fixed_y) * t, half_h, 1.0 - half_h);
+    let eff_ox = (eff_x - bx) * 100.0;
+    let eff_oy = (eff_y - by) * 100.0;
+    ([eff_x, eff_y], eff_ox, eff_oy)
+}
+
 /// Resolves the placed foveation centre for physical `eye` (`0 = left`, `1 = right`) on `0.2.6`.
 ///
 /// Returns `(gaze_axis_uv, effective_offset_x_percent, effective_offset_y_percent, driving)`:
@@ -730,33 +760,93 @@ pub fn resolve_eye_center(
     if eye > 1 || !enabled || !valid || !(blend > 0.0) {
         return (None, user_offset_x_percent, user_offset_y_percent, false);
     }
-    let w_pct = if width_percent.is_finite() { cpp_clamp(width_percent, 20.0, 100.0) } else { 70.0 };
-    let h_pct = if height_percent.is_finite() { cpp_clamp(height_percent, 20.0, 100.0) } else { 65.0 };
-    let half_w = (w_pct * 0.005).min(0.5);
-    let half_h = (h_pct * 0.005).min(0.5);
-    let bx = if base_axis[0].is_finite() { cpp_clamp(base_axis[0], 0.0, 1.0) } else { 0.5 };
-    let by = if base_axis[1].is_finite() { cpp_clamp(base_axis[1], 0.0, 1.0) } else { 0.5 };
-    let ox = if user_offset_x_percent.is_finite() { user_offset_x_percent } else { 0.0 };
-    let oy = if user_offset_y_percent.is_finite() { user_offset_y_percent } else { 0.0 };
+    let (eff_uv, eff_ox, eff_oy) = resolve_eye_uv(
+        base_axis,
+        width_percent,
+        height_percent,
+        user_offset_x_percent,
+        user_offset_y_percent,
+        blend,
+        uv,
+    );
+    (Some(eff_uv), eff_ox, eff_oy, st.is_driving())
+}
 
-    let fixed_x = cpp_clamp(bx + ox * 0.01, half_w, 1.0 - half_w);
-    let fixed_y = cpp_clamp(by + oy * 0.01, half_h, 1.0 - half_h);
-    let gaze_x = cpp_clamp(uv[0], half_w, 1.0 - half_w);
-    let gaze_y = cpp_clamp(uv[1], half_h, 1.0 - half_h);
-    let t = cpp_clamp(blend, 0.0, 1.0);
-    let eff_x = cpp_clamp(fixed_x + (gaze_x - fixed_x) * t, half_w, 1.0 - half_w);
-    let eff_y = cpp_clamp(fixed_y + (gaze_y - fixed_y) * t, half_h, 1.0 - half_h);
-    let eff_ox = (eff_x - bx) * 100.0;
-    let eff_oy = (eff_y - by) * 100.0;
-    (Some([eff_x, eff_y]), eff_ox, eff_oy, st.is_driving())
+/// Atomically resolves both eyes' foveation centres from a single lock of `STATE`,
+/// avoiding torn left/right samples across concurrent `tick()` updates.
+pub fn resolve_eye_centers(
+    base_axes: [[f32; 2]; 2],
+    width_percent: f32,
+    height_percent: f32,
+    user_offset_x_percent: f32,
+    user_offset_y_percent: f32,
+) -> [Option<[f32; 2]>; 2] {
+    let (enabled, valid, blend, eye_uv) = {
+        let g = state();
+        (g.settings.enabled != 0, g.status.valid, g.status.blend, g.status.eye_uv)
+    };
+    if !enabled || !valid || !(blend > 0.0) {
+        return [None, None];
+    }
+    [0, 1].map(|eye| {
+        Some(
+            resolve_eye_uv(
+                base_axes[eye],
+                width_percent,
+                height_percent,
+                user_offset_x_percent,
+                user_offset_y_percent,
+                blend,
+                eye_uv[eye],
+            )
+            .0,
+        )
+    })
+}
+
+#[cfg(test)]
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct TestGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        let mut g = state();
+        *g = State::new();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_guard() -> TestGuard {
+    let guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = state();
+    *g = State::new();
+    TestGuard(guard)
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_gaze(
+    enabled: bool,
+    valid: bool,
+    tracking_state: TrackingState,
+    blend: f32,
+    eye_uv: [[f32; 2]; 2],
+) {
+    let mut g = state();
+    g.settings.enabled = enabled as i32;
+    g.status.enabled = enabled;
+    g.status.valid = valid;
+    g.status.state = tracking_state;
+    g.status.blend = blend;
+    g.status.eye_uv = eye_uv;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::CString;
-
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn sym_window() -> FrustumTangents {
         FrustumTangents { left: -1.0, right: 1.0, down: -1.0, up: 1.0 }
@@ -1075,5 +1165,40 @@ mod tests {
                 assert!(!val.contains("Bigscreen"), "stale Bigscreen string in {loc} for {key:?}");
             }
         }
+    }
+
+    #[test]
+    fn resolve_eye_centers_matches_per_eye_resolve_eye_center() {
+        let _guard = test_guard();
+        let axes = [[0.62, 0.41], [0.38, 0.41]];
+
+        // Disabled -> [None, None], matching resolve_eye_center
+        assert_eq!(
+            resolve_eye_centers(axes, 50.0, 45.0, 8.0, -5.0),
+            [
+                resolve_eye_center(0, axes[0], 50.0, 45.0, 8.0, -5.0).0,
+                resolve_eye_center(1, axes[1], 50.0, 45.0, 8.0, -5.0).0,
+            ]
+        );
+
+        // Active with asymmetric eye UVs and non-zero user offsets
+        set_test_gaze(true, true, TrackingState::Active, 1.0, [[0.85, 0.12], [0.18, 0.77]]);
+        assert_eq!(
+            resolve_eye_centers(axes, 40.0, 50.0, 12.0, -7.0),
+            [
+                resolve_eye_center(0, axes[0], 40.0, 50.0, 12.0, -7.0).0,
+                resolve_eye_center(1, axes[1], 40.0, 50.0, 12.0, -7.0).0,
+            ]
+        );
+
+        // Partial blink decay blend with extreme peripheral UV clamping
+        set_test_gaze(true, true, TrackingState::Inactive, 0.4, [[0.99, 0.01], [0.02, 0.96]]);
+        assert_eq!(
+            resolve_eye_centers(axes, 40.0, 50.0, 12.0, -7.0),
+            [
+                resolve_eye_center(0, axes[0], 40.0, 50.0, 12.0, -7.0).0,
+                resolve_eye_center(1, axes[1], 40.0, 50.0, 12.0, -7.0).0,
+            ]
+        );
     }
 }
