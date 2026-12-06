@@ -579,10 +579,7 @@ static mut RETURNED: bool = false;
 
 /// FPP-CAMERA BONE FREEZE: the five fppCamera joints' rest captured on the first pass, their deviation measured every
 /// pass, and per mode their swing (and translation) pinned to rest, the twist about the model vertical left live.
-/// Blends smoothly over `super::body::current_exit_blend_w()` after vehicle/cutscene exit so the 5 `fppCamera` bones
-/// never snap in 1 frame at the moment VRIK resumes.
 unsafe fn camera_bone_freeze(bone_buf: *mut u8) {
-    let freeze_w = super::body::current_exit_blend_w();
     let mut max_dev_deg = 0.0f32;
     let mut max_dev_bone = -1.0f32;
     for ci in 0..5usize {
@@ -613,30 +610,18 @@ unsafe fn camera_bone_freeze(bone_buf: *mut u8) {
                 max_dev_bone = ci as f32;
             }
         }
-        if freeze_w <= 1e-4 {
-            continue;
-        }
         let aim_jnt = ci == 1;
         let freeze = g_VRCamBoneFreeze;
         let freeze_this = freeze == 4 || (aim_jnt && (freeze == 1 || freeze == 2 || freeze == 3));
         if !freeze_this {
             continue;
         }
-        let q_raw = a4(q);
         if aim_jnt && freeze == 2 {
             let r = CAM_REST[ci];
-            if freeze_w >= 0.999 {
-                *t = r[0];
-                *t.add(1) = r[1];
-                *t.add(2) = r[2];
-                put4(q, &[r[3], r[4], r[5], r[6]]);
-            } else {
-                *t += (r[0] - *t) * freeze_w;
-                *t.add(1) += (r[1] - *t.add(1)) * freeze_w;
-                *t.add(2) += (r[2] - *t.add(2)) * freeze_w;
-                let qb = super::body::quat_nlerp(&q_raw, &[r[3], r[4], r[5], r[6]], freeze_w);
-                put4(q, &qb);
-            }
+            *t = r[0];
+            *t.add(1) = r[1];
+            *t.add(2) = r[2];
+            put4(q, &[r[3], r[4], r[5], r[6]]);
             continue;
         }
         // Swing-only freeze (modes 1/3 on Aim_JNT; mode 4 on all five).
@@ -674,22 +659,11 @@ unsafe fn camera_bone_freeze(bone_buf: *mut u8) {
             let mut q_out = quat_mul(&swing_rest, &tw_live);
             quat_norm(&mut q_out);
             if aim_jnt && freeze == 1 {
-                if freeze_w >= 0.999 {
-                    *t = r[0];
-                    *t.add(1) = r[1];
-                    *t.add(2) = r[2];
-                } else {
-                    *t += (r[0] - *t) * freeze_w;
-                    *t.add(1) += (r[1] - *t.add(1)) * freeze_w;
-                    *t.add(2) += (r[2] - *t.add(2)) * freeze_w;
-                }
+                *t = r[0];
+                *t.add(1) = r[1];
+                *t.add(2) = r[2];
             }
-            if freeze_w >= 0.999 {
-                put4(q, &q_out);
-            } else {
-                let qb = super::body::quat_nlerp(&q_raw, &q_out, freeze_w);
-                put4(q, &qb);
-            }
+            put4(q, &q_out);
         }
     }
     if !g_pSharedHands.is_null() {
@@ -903,9 +877,6 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
     let arm_to_anim_r = cvr_anim_wheel_hands_off(0) || carry_right_arm;
     let arm_to_anim_l = cvr_anim_wheel_hands_off(1) || carry_left_arm;
     VRIK_BeginBodySolve(bone_buf);
-    if !vrik_in_vehicle && !pose_ladder && super::body::exit_blend_active() {
-        super::body::capture_pre_dampen_exit_pose(bone_buf);
-    }
     if !vrik_in_vehicle && !pose_ladder {
         VRIK_DampenTorsoWeaponPose(bone_buf);
         VRIK_PinGirdleTranslations(bone_buf);
@@ -1690,9 +1661,6 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
             }
         }
         cvr_anim_wheel_publish_grab();
-        if !vrik_in_vehicle && !pose_ladder {
-            super::body::apply_arm_exit_blend(bone_buf);
-        }
         holster_distances(c[2] != 0, lh_wrist_valid, &lh_wrist_model, rh_wrist_valid, &rh_wrist_model);
         if !pose_ladder && (!vrik_in_vehicle || (vrik_window_combat && vehicle_upper_solved)) {
             VRIK_ApplyCyberwarePose(bone_buf, track_buf as *mut f32, track_count);

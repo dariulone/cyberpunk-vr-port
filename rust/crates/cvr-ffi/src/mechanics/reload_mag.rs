@@ -2939,109 +2939,20 @@ pub(super) fn lt_block(s: &mut State, on: bool) {
     native::<()>("SetVRLeftTriggerBlock", &[Value::Int32(i32::from(on))]);
 }
 
-/// Empty-handed (holstered) belt magazine grab & hold for either hand (right or left), strictly gated to
-/// genuine magazine-fed weapons (`has_detachable_mag`). Returns `true` while holding a free-standing belt mag.
-pub(super) fn tick_free_belt_mag(s: &mut State, dt: f64) -> bool {
-    let find_belt_cfg = |key: &str| -> Option<&'static J> {
-        let low = key.to_lowercase();
-        data::configs().iter().copied().find(|cfg| {
-            super::reload_frame::has_detachable_mag(cfg)
-                && (cfg.s("id").is_some_and(|id| id.to_lowercase().contains(&low))
-                    || cfg
-                        .g("match")
-                        .arr()
-                        .iter()
-                        .any(|m| m.as_str().is_some_and(|ms| ms.to_lowercase().contains(&low))))
-        })
-    };
-    let place_free = |s: &mut State, mc: &J, side: usize| {
-        let (ho0, hb) = hold_at(s, mc);
-        let ho = hand_hold(side, Some(ho0)).unwrap_or([0.0; 3]);
-        let mut k = hand_hold_rot(side, hb);
-        let ol = qrot(k, mc.v3("originOffset").unwrap_or([0.0; 3]));
-        let mut l0 = add(ho, ol);
-        let fr = wrist_to_slot(side, true);
-        let fb = fr.and_then(|(r, e)| slot_bind(side, r, e));
-        if let (Some((fr_r, fr_e)), Some(b)) = (fr, fb) {
-            let bq7 = [b[3], b[4], b[5], b[6]];
-            let p2 = qrot(bq7, l0);
-            l0 = qrot(neg(fr_e), sub(add([b[0], b[1], b[2]], p2), fr_r));
-            let c1 = qmul(bq7, k);
-            k = qmul(neg(fr_e), c1);
-        }
-        hold_place(s, side, l0, k);
-    };
-    if let Some(cfg_id) = s.frame.mag.free_belt_cfg {
-        let h = s.frame.mag.hand.unwrap_or(1);
-        let cfg = data::configs().iter().copied().find(|c| c.s("id") == Some(cfg_id));
-        let grip = hand_model(h).is_some() && grip_of(h);
-        if grip {
-            if let Some(cfg) = cfg {
-                let mc = cfg.g("mag");
-                place_free(s, mc, h);
-                fade_tick(s, dt, None);
-                belt_mag_taken(true);
-                s.frame.mag.belt_wants_hand = None;
-                for side in 0..2 {
-                    s.frame.mag.free_belt_grip_was[side] = grip_of(side);
-                }
-                return true;
-            }
-        }
-        s.frame.mag.free_belt_cfg = None;
-        super::reload_frame::mag_home(s);
-        fade_out(s);
-        belt_mag_taken(false);
-        for side in 0..2 {
-            s.frame.mag.free_belt_grip_was[side] = grip_of(side);
-        }
-        return false;
+/// Seated magazine detachment (including left/support trigger pull) is disabled while two-handed grip owns the support hand.
+pub(super) fn block_seated_mag_for_two_hand(state: &str, two_hand_active: bool) -> bool {
+    state == "in" && two_hand_active
+}
+
+/// Holsters (e.g. a hip katana next to the left-hip mag pouch) take priority over belt magazine grabs:
+/// - While the current magazine is still seated (`mag_seated`), any reachable holster for that hand always wins.
+/// - Once the old magazine is out (`!mag_seated`), a holster wins whenever it is at least as close as the mag pouch.
+pub(super) fn belt_mag_yields_to_holster(mag_dist: f64, holster_dist: Option<f64>, mag_seated: bool) -> bool {
+    match holster_dist {
+        None => false,
+        Some(_) if mag_seated => true,
+        Some(hd) => hd <= mag_dist,
     }
-    let mut wants = None;
-    let belt_cfg = super::belt::mag_key_name().and_then(find_belt_cfg);
-    if let Some(cfg) = belt_cfg {
-        let r = belt_mag_radius();
-        for side in [1usize, 0usize] {
-            let near = belt_mag_dist(side).is_some_and(|d| d <= r);
-            let grip = hand_model(side).is_some() && grip_of(side);
-            let edge = grip && !s.frame.mag.free_belt_grip_was[side];
-            if near {
-                wants = Some(side);
-                if edge && !s.frame.mag.grip_lock {
-                    let mc = cfg.g("mag");
-                    if let Some(mesh) = mc.s("mesh") {
-                        if hold_show(s, side, mesh, None) {
-                            place_free(s, mc, side);
-                            s.frame.mag.route = Some("carrier".into());
-                            s.frame.mag.state = "hand";
-                            s.frame.mag.hand = Some(side);
-                            s.frame.mag.from_belt = true;
-                            s.frame.mag.seated_in_gun = true;
-                            s.frame.mag.armed = true;
-                            s.frame.mag.free_belt_cfg = cfg.s("id");
-                            belt_mag_taken(true);
-                            fade_in(s, side, mc.s("pose"));
-                            fade_tick(s, dt, None);
-                            for k in 0..2 {
-                                s.frame.mag.free_belt_grip_was[k] = grip_of(k);
-                            }
-                            log!(
-                                "[MagBelt] drew free-standing belt mag ({}) into {} hand\n",
-                                cfg.s("id").unwrap_or("?"),
-                                if side == 1 { "right" } else { "left" }
-                            );
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    s.frame.mag.belt_wants_hand = wants;
-    for side in 0..2 {
-        s.frame.mag.free_belt_grip_was[side] = grip_of(side);
-    }
-    false
 }
 
 /// The magazine part of the frame.
@@ -3086,7 +2997,7 @@ fn mag_frame(s: &mut State, c: &Ctx, mc: &J, w: V3) {
     if !grip {
         s.frame.mag.grip_lock = false;
     }
-    let grip_take = grip && !s.frame.mag.grip_lock;
+    let mut grip_take = grip && !s.frame.mag.grip_lock;
     s.frame.mag.pose_ok = Some(mc.s("pose").and_then(data::pose).is_some());
     let tw = mag_wrist_target(s, c, mc, w, free, None);
     s.frame.mag.seat_wt = tw.filter(|_| s.frame.mag.state == "in").map(|(p, q)| [p[0], p[1], p[2], q[0], q[1], q[2], q[3]]);
@@ -3142,6 +3053,15 @@ fn mag_frame(s: &mut State, c: &Ctx, mc: &J, w: V3) {
             s.frame.mag.dbg2.push_str(&format!(" snapD={snap_d:.3} gap=({:+.3},{:+.3},{:+.3}) palm={:.2}", g7[0], g7[1], g7[2], s.frame.mag.palm_dot.unwrap_or(-9.0)));
         }
     }
+    let two_hand_owns_support = native::<bool>("GetVRTwoHandActive", &[]) == Some(true);
+    if block_seated_mag_for_two_hand(s.frame.mag.state, two_hand_owns_support) {
+        // Two-handed grip owns the support hand: pressing the support trigger (ADS / Steady Aim Focus)
+        // must never yank the seated magazine out or block the trigger, and the continuous 2H grip
+        // squeeze stays locked out of magazine grabs until the player physically opens their hand.
+        s.frame.mag.grip_lock = true;
+        grip_take = false;
+        snap_d = -1.0;
+    }
     let detachable = super::reload_frame::has_detachable_mag(c.cfg)
         && !(c.cfg.g("hatch").b("manual") && s.frame.hatch.p <= 0.9);
     let trig_held = squeeze(Some("trigger"), free);
@@ -3151,23 +3071,33 @@ fn mag_frame(s: &mut State, c: &Ctx, mc: &J, w: V3) {
     //   then squeeze trigger (identical to left hand on right-held rifles).
     // - On pistols (`!handPull`, where the mag sits inside the grip), require trigger held so plain right grip
     //   still catches the pistol back into the right hand while right grip + right trigger detaches the mag!
-    s.frame.mag.wants_hand = if s.frame.mag.state == "well" && detachable {
+    s.frame.mag.wants_hand = if s.frame.mag.state == "well" && detachable && !two_hand_owns_support {
         Some(free)
-    } else if s.frame.mag.state == "in" && detachable && snap_in_reach && (mc.b("handPull") || trig_held) {
+    } else if s.frame.mag.state == "in" && !two_hand_owns_support && detachable && snap_in_reach && (mc.b("handPull") || trig_held) {
         Some(free)
     } else {
         None
     };
-    s.frame.mag.belt_wants_hand = if detachable
+    let belt_hand_ok = belt_mag_hand_allowed(free, dominant_hand());
+    let belt_d_now = belt_mag_dist(free);
+    let holster_d_now = super::holster::nearest_reach_dist(free);
+    let holster_blocks_belt = super::holster::grip_consumed(free)
+        || belt_mag_yields_to_holster(
+            belt_d_now.unwrap_or(f64::MAX),
+            holster_d_now,
+            s.frame.mag.state == "in",
+        );
+    let belt_wants = detachable
+        && belt_hand_ok
+        && !two_hand_owns_support
+        && !holster_blocks_belt
         && matches!(s.frame.mag.state, "in" | "gone")
         && reserve_ammo(&c.weapon) > 0
-        && (belt_mag_dist(free).is_some_and(|d| d <= belt_mag_radius())
-            || (s.frame.mag.state == "gone" && body_mag_reach(free)))
-    {
-        Some(free)
-    } else {
-        None
-    };
+        && (belt_d_now.is_some_and(|d| d <= belt_mag_radius())
+            || (s.frame.mag.state == "gone" && body_mag_reach(free)));
+    s.frame.mag.belt_wants_hand = belt_wants.then_some(free);
+    s.frame.mag.belt_wants_seated = belt_wants && s.frame.mag.state == "in";
+    s.frame.mag.belt_wants_dist = if belt_wants { belt_d_now.unwrap_or(f64::MAX) } else { f64::MAX };
     let mut b_caught = false;
     if s.frame.mag.state == "in" && !mc.b("handPull") && !mc.g("eject").present() {
         // a B edge hands a seated pistol magazine to an available grip (main's mag_release.lua, 4a50f93cb);
@@ -3285,6 +3215,10 @@ fn mag_frame(s: &mut State, c: &Ctx, mc: &J, w: V3) {
         s.frame.mag.ins_d = Some(gone_d);
         s.frame.mag.from_belt = belt_d.is_some();
         take_anywhere = !busy && !loose_near && (at_body || belt_d.is_none());
+        if !belt_hand_ok || holster_blocks_belt {
+            catch_w = 0.0;
+            take_anywhere = false;
+        }
     }
     match s.frame.mag.state {
         "in" | "gone" => {
@@ -3487,6 +3421,9 @@ fn mag_frame(s: &mut State, c: &Ctx, mc: &J, w: V3) {
                     }
                 }
             } else if s.frame.mag.state == "in"
+                && !two_hand_owns_support
+                && belt_hand_ok
+                && !holster_blocks_belt
                 && grip_take
                 && catch_w <= 0.0
                 && !s.frame.slide.grabbed
@@ -4106,7 +4043,7 @@ fn mag_frame(s: &mut State, c: &Ctx, mc: &J, w: V3) {
         }
         "well" => {
             // a rifle's release is the free hand's trigger (pullTrigger), a pistol's the button
-            let release = btn || (mc.b("pullTrigger") && squeeze(Some("trigger"), free));
+            let release = btn || (mc.b("pullTrigger") && !two_hand_owns_support && squeeze(Some("trigger"), free));
             well_frame(s, c, &x, mc, grip_take, release);
         }
         "glide" => {
@@ -4283,5 +4220,37 @@ mod tests {
         // Normal pistol keeps VR 0.84 floor
         assert!((seat_frac(&s, ws.g("constitutional_unity").g("mag")) - 0.84).abs() < 1e-6);
         assert!(ws.g("malorian_silverhand").g("slide").v3("restLocal").is_some(), "malorian must have slide.restLocal");
+    }
+
+    #[test]
+    fn two_hand_grip_blocks_seated_mag_trigger_pull() {
+        assert!(block_seated_mag_for_two_hand("in", true));
+        assert!(!block_seated_mag_for_two_hand("in", false));
+        assert!(!block_seated_mag_for_two_hand("gone", true));
+        assert!(!block_seated_mag_for_two_hand("hand", true));
+        assert!(!block_seated_mag_for_two_hand("well", true));
+    }
+
+    #[test]
+    fn belt_mag_forbids_dominant_hand_and_yields_to_holsters() {
+        // Right-handed mode (dominant = 1): only left hand (0) may draw belt mags.
+        assert!(belt_mag_hand_allowed(0, 1));
+        assert!(!belt_mag_hand_allowed(1, 1));
+        // Left-handed mode (dominant = 0): only right hand (1) may draw belt mags.
+        assert!(belt_mag_hand_allowed(1, 0));
+        assert!(!belt_mag_hand_allowed(0, 0));
+
+        // No holster in reach -> belt mag is allowed (both seated dual-mag and empty-mag reload).
+        assert!(!belt_mag_yields_to_holster(0.08, None, true));
+        assert!(!belt_mag_yields_to_holster(0.08, None, false));
+
+        // Any reachable holster ALWAYS beats grabbing a 2nd spare mag while old mag is still seated.
+        assert!(belt_mag_yields_to_holster(0.04, Some(0.12), true));
+        assert!(belt_mag_yields_to_holster(0.12, Some(0.05), true));
+
+        // When old mag is already ejected, whichever is physically closer wins (ties favor holster).
+        assert!(belt_mag_yields_to_holster(0.10, Some(0.07), false));
+        assert!(belt_mag_yields_to_holster(0.10, Some(0.10), false));
+        assert!(!belt_mag_yields_to_holster(0.05, Some(0.11), false));
     }
 }

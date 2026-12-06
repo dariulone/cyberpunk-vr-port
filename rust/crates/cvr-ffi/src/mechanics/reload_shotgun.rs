@@ -1229,10 +1229,19 @@ fn b_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
     let break_shell_r = f64::from(super::belt::shell_reach_radius());
     if g.b.held.is_none() && (g.b.act == "open" || g.b.act == "opening") && need > 0 {
         let bd = belt_mag_dist(free);
-        if bd.is_some_and(|d| d <= break_shell_r) {
+        let belt_hand_ok = belt_mag_hand_allowed(free, dominant_hand());
+        let holster_blocks = super::holster::grip_consumed(free)
+            || super::reload_mag::belt_mag_yields_to_holster(
+                bd.unwrap_or(f64::MAX),
+                super::holster::nearest_reach_dist(free),
+                false,
+            );
+        if belt_hand_ok && !holster_blocks && bd.is_some_and(|d| d <= break_shell_r) {
             s.frame.mag.belt_wants_hand = Some(free);
+            s.frame.mag.belt_wants_seated = false;
+            s.frame.mag.belt_wants_dist = bd.unwrap_or(f64::MAX);
         }
-        if grip_edge {
+        if grip_edge && belt_hand_ok && !holster_blocks {
             if let Some(wr) = wr {
                 let ok = match bd {
                     Some(bd) => bd <= break_shell_r,
@@ -1874,13 +1883,23 @@ fn p_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
     }
     if g.p.shell.is_none() && !g.p.engaged && am < cap {
         let bd = super::belt::shell_dist(free as i32);
+        let bd_opt = (bd >= 0.0).then_some(f64::from(bd));
         let shell_r = f64::from(super::belt::shell_reach_radius());
-        if bd >= 0.0 && f64::from(bd) <= shell_r {
+        let belt_hand_ok = belt_mag_hand_allowed(free, dominant_hand());
+        let holster_blocks = super::holster::grip_consumed(free)
+            || super::reload_mag::belt_mag_yields_to_holster(
+                bd_opt.unwrap_or(f64::MAX),
+                super::holster::nearest_reach_dist(free),
+                false,
+            );
+        if belt_hand_ok && !holster_blocks && bd_opt.is_some_and(|d| d <= shell_r) {
             s.frame.mag.belt_wants_hand = Some(free);
+            s.frame.mag.belt_wants_seated = false;
+            s.frame.mag.belt_wants_dist = bd_opt.unwrap_or(f64::MAX);
         }
-        if grip_edge {
+        if grip_edge && belt_hand_ok && !holster_blocks {
             if let Some(w) = wr {
-                let ok = if bd >= 0.0 { f64::from(bd) <= shell_r } else { len3v(w[0] - wm[0], w[1] - wm[1], w[2] - wm[2]) > 0.35 };
+                let ok = if let Some(bd) = bd_opt { bd <= shell_r } else { len3v(w[0] - wm[0], w[1] - wm[1], w[2] - wm[2]) > 0.35 };
                 let mc = sc.g("multi");
                 let n = if mc.present() { (mc.f("count", 1.0) as i32).min(cap - am) } else { 1 };
                 let carry = hold_frame(sc.g("carry"));
@@ -2241,6 +2260,9 @@ fn with<R>(s: &mut State, f: impl FnOnce(&mut State, &mut Shotgun) -> R) -> R {
 }
 /// M.frame: the shotgun's frame; (where it ended, the wrist this module pinned).
 pub(super) fn frame(s: &mut State, weapon: &Handle, slot_comp: &Handle, holder: usize, dt: f64, cfg: &'static J) -> (&'static str, Option<usize>) {
+    s.frame.mag.belt_wants_hand = None;
+    s.frame.mag.belt_wants_seated = false;
+    s.frame.mag.belt_wants_dist = f64::MAX;
     with(s, |s, g| {
         let sc = cfg.g("shotgun");
         let key = super::belt::entity_hash(weapon);

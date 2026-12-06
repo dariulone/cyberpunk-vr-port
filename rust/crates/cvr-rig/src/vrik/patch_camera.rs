@@ -386,76 +386,6 @@ fn wrap_pi(mut a: f32) -> f32 {
     a
 }
 
-/// Absorbs instantaneous vertical Z discontinuities in the engine camera during/after vehicle exit, cutscenes, or
-/// workspots (e.g. FppCamera switching to `peZ + 1.60m` +12.7 cm above the exit animation head before CCT gravity
-/// settles `peZ` to the road 2 frames later) and decays any permanent height change smoothly to zero.
-struct ExitCamZSmoother {
-    player: usize,
-    prev_raw_z: f32,
-    prev_valid: bool,
-    z_offset: f32,
-    last_qpc: i64,
-    armed_until_qpc: i64,
-}
-impl ExitCamZSmoother {
-    const fn new() -> Self {
-        Self { player: 0, prev_raw_z: 0.0, prev_valid: false, z_offset: 0.0, last_qpc: 0, armed_until_qpc: 0 }
-    }
-    fn step(&mut self, player: usize, raw_z: f32, active_source: bool, now: i64, freq: i64) -> f32 {
-        if player == 0 || !raw_z.is_finite() {
-            self.prev_valid = false;
-            self.z_offset = 0.0;
-            return 0.0;
-        }
-        if self.player != player {
-            self.player = player;
-            self.prev_raw_z = raw_z;
-            self.prev_valid = true;
-            self.z_offset = 0.0;
-            self.last_qpc = now;
-            self.armed_until_qpc = if active_source && freq > 0 { now.saturating_add(freq / 2) } else { 0 };
-            return 0.0;
-        }
-        if active_source && freq > 0 {
-            self.armed_until_qpc = now.saturating_add(freq / 2); // 0.50 s post-exit window
-        }
-        let armed = active_source || (self.armed_until_qpc != 0 && now < self.armed_until_qpc);
-        let dt = if self.last_qpc != 0 && freq > 0 {
-            ((now - self.last_qpc) as f64 / freq as f64).clamp(0.0, 0.1) as f32
-        } else {
-            0.0
-        };
-        self.last_qpc = now;
-        // Decay prior offset FIRST (over elapsed dt since last frame), then absorb any new instantaneous Z jump
-        // so that a discontinuity arriving after an idle gap (e.g. 50-60 ms between exit workspot end and FppCamera
-        // activation) is cancelled 100% on the transition frame rather than leaking decay*dz immediately.
-        if self.z_offset != 0.0 && dt > 0.0 {
-            let tau = if self.z_offset.abs() > 0.01 { 0.22 } else { 0.12 };
-            self.z_offset *= (-dt / tau).exp();
-            if self.z_offset.abs() < 0.0005 {
-                self.z_offset = 0.0;
-            }
-        }
-        if self.prev_valid && armed {
-            let dz = raw_z - self.prev_raw_z;
-            // Threshold 5.5 cm ignores legitimate smooth stand-up animation (~2.5-4.0 cm/frame) while catching
-            // engine FppCamera/CCT discontinuities (e.g. +12.7 cm jump up / -10.2 cm drop back down).
-            if dz.abs() > 0.055 && dz.abs() < 0.65 {
-                self.z_offset = (self.z_offset - dz).clamp(-0.65, 0.65);
-            } else if dz.abs() >= 0.65 {
-                // Real teleport / scene cut: do not smooth across floors.
-                self.z_offset = 0.0;
-            }
-        }
-        self.prev_raw_z = raw_z;
-        self.prev_valid = true;
-        self.z_offset
-    }
-    fn current(&self, player: usize) -> f32 {
-        if self.player == player { self.z_offset } else { 0.0 }
-    }
-}
-static EXIT_Z_SMOOTHER: Mutex<ExitCamZSmoother> = Mutex::new(ExitCamZSmoother::new());
 /// The census snapshots (last MAIN and VRCAM positions and the head delta each was patched against).
 static CENSUS: Mutex<[[i32; 3]; 4]> = Mutex::new([[0; 3]; 4]);
 /// The learned mount vector of the player's camera in the body frame.
@@ -1229,7 +1159,6 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                 }
             }
             let bd_active = g_bdActive.load(Ordering::Relaxed) != 0;
-            let mut copied_main_pos = false;
             // The braindance EDITOR's shared base, as one predicate.
             let bd_editor_align = cam_kind == 2
                 && ok
@@ -1262,7 +1191,6 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
             {
                 p = CyberpunkVR_EngineCamPosFP;
                 dirty = true;
-                copied_main_pos = true;
                 diag!(CyberpunkVR_DebugVrcamPosFromMain += 1);
             }
             if cam_kind == 3 {
@@ -1341,38 +1269,6 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         }
                         p[0] = p[0].wrapping_add((dx * 131072.0) as i32);
                         p[1] = p[1].wrapping_add((dy * 131072.0) as i32);
-                        dirty = true;
-                    }
-                }
-            }
-            // Absorb 1-frame vertical camera Z jumps during/after vehicle exit, cutscenes, or workspots
-            // (e.g., FppCamera jumping +12.7 cm before CCT gravity settles the capsule to the ground).
-            if ok && !bd_on_scene && !cvr_cpp_device_cam_active() {
-                if cam_kind == 1 {
-                    let active_z_source = g_isInVehicle
-                        || veh_state_mount == 4
-                        || veh_state_mount == 7
-                        || g_sceneTier.load(Ordering::Relaxed) >= 3
-                        || cvr_cpp_ladder_active()
-                        || g_VRLocomotionState == 9
-                        || bd_active;
-                    let (now_z, freq_z) = qpc();
-                    let raw_z = p[2] as f32 / 131072.0;
-                    let z_off = EXIT_Z_SMOOTHER.lock().unwrap_or_else(|q| q.into_inner()).step(
-                        current_player,
-                        raw_z,
-                        active_z_source,
-                        now_z,
-                        freq_z,
-                    );
-                    if z_off != 0.0 {
-                        p[2] = p[2].wrapping_add((z_off * 131072.0) as i32);
-                        dirty = true;
-                    }
-                } else if cam_kind == 2 && !copied_main_pos {
-                    let z_off = EXIT_Z_SMOOTHER.lock().unwrap_or_else(|q| q.into_inner()).current(current_player);
-                    if z_off != 0.0 {
-                        p[2] = p[2].wrapping_add((z_off * 131072.0) as i32);
                         dirty = true;
                     }
                 }
@@ -1808,35 +1704,6 @@ mod tests {
         assert!(!is_main_self_readback(&qz(80.4), &native, Some(&native)));
         // Exact bit-for-bit untouched repeat IS flagged even when HMD is straight ahead.
         assert!(is_main_self_readback(&native, &native, Some(&native)));
-    }
-
-    #[test]
-    fn exit_cam_z_smoother_cancels_up_down_exit_bounce() {
-        let mut s = ExitCamZSmoother::new();
-        let freq = 10_000_000i64; // 10 MHz QPC
-        let mut t = 1_000_000i64;
-        // Smooth stand-up animation (+3.5 cm/frame) must NOT accumulate lag!
-        assert_eq!(s.step(1, 10.517, true, t, freq), 0.0);
-        t += freq / 60;
-        assert_eq!(s.step(1, 10.552, true, t, freq), 0.0);
-        t += freq / 60;
-        assert_eq!(s.step(1, 10.587, true, t, freq), 0.0);
-        // 60ms idle gap then engine jumps +12.7cm UP to 10.714 m -> smoother absorbs 100% with 0.000 m jump!
-        t += freq * 60 / 1000;
-        let off1 = s.step(1, 10.714, false, t, freq);
-        let out1 = 10.714 + off1;
-        assert!((out1 - 10.587).abs() < 1e-4, "out1={out1} jumped from 10.587");
-        // 33ms later: CCT gravity drops raw Z back down -10.2cm to 10.612 m -> offsets cancel!
-        t += freq / 30;
-        let off2 = s.step(1, 10.612, false, t, freq);
-        let out2 = 10.612 + off2;
-        assert!((out2 - out1).abs() < 0.020, "out2={out2} dropped from out1={out1}");
-        // Settles cleanly back to 0.0 after ~2 seconds
-        for _ in 0..120 {
-            t += freq / 60;
-            s.step(1, 10.591, false, t, freq);
-        }
-        assert_eq!(s.current(1), 0.0);
     }
 
     #[test]

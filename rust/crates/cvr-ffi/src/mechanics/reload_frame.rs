@@ -420,12 +420,12 @@ pub(super) struct MagS {
     pub need: Option<(V3, V3)>,
     /// Free hand currently wanting a seated/in-well detachable magazine grab (`gun_flight` yields grip).
     pub wants_hand: Option<usize>,
-    /// Hand currently hovering over a detachable-mag belt pouch (`gun_flight` and `holster` yield grip).
+    /// Off-hand currently hovering over a detachable-mag/shell belt pouch (`gun_flight` yields grip).
     pub belt_wants_hand: Option<usize>,
-    /// Weapon config id while holding a belt-drawn magazine empty-handed (before a gun is drawn).
-    pub free_belt_cfg: Option<&'static str>,
-    /// Grip edge tracker for empty-handed belt magazine grabs.
-    pub free_belt_grip_was: [bool; 2],
+    /// Whether `belt_wants_hand` is a tactical draw while the gun's current magazine is still seated.
+    pub belt_wants_seated: bool,
+    /// Distance (m) from `belt_wants_hand` to the belt pouch when published.
+    pub belt_wants_dist: f64,
 }
 pub(super) struct FrameState {
     pub slide: SlideS,
@@ -484,7 +484,6 @@ pub(super) fn mag_home(s: &mut State) {
     }
     s.frame.mag.palm = PalmMag::default();
     let had_seated = std::mem::take(&mut s.frame.mag.seated_in_gun);
-    s.frame.mag.free_belt_cfg = None;
     s.frame.mag.wants_hand = None;
     s.frame.mag.belt_wants_hand = None;
     hold_hide(s, None);
@@ -1601,6 +1600,7 @@ pub(super) fn frame(s: &mut State, weapon: &Handle, slot_comp: &Handle, holder: 
         s.flick.cancel();
         s.frame.mag.btn_was = true;
         s.frame.mag.wants_hand = None;
+        s.frame.mag.belt_wants_hand = None;
         set_trg(s, 0);
         reset_spin(s);
         if s.frame.mag.state == "well" && !weapon.is_null() {
@@ -1609,18 +1609,6 @@ pub(super) fn frame(s: &mut State, weapon: &Handle, slot_comp: &Handle, holder: 
                 give_reserve(weapon, n);
                 set_mag_ammo(s, weapon, cur + n);
             }
-        }
-        // If empty-handed (holstered), allow grabbing & holding a belt magazine with either hand (right or left)
-        // for genuine magazine-fed weapons (`has_detachable_mag`).
-        if super::reload_mag::tick_free_belt_mag(s, dt) {
-            if s.frame.slide.grabbed {
-                rig_write_clear();
-                (s.frame.slide.grabbed, s.frame.slide.hand, s.frame.slide.grab_with, s.frame.slide.lt_near) = (false, None, None, false);
-                clear_press(s);
-            }
-            super::reload_shotgun::lost(s);
-            s.exit_at = "freebelt";
-            return;
         }
         if s.frame.mag.state != "in" || s.frame.mag.ent_id.is_some() {
             mag_home(s);
@@ -1660,39 +1648,7 @@ pub(super) fn frame(s: &mut State, weapon: &Handle, slot_comp: &Handle, holder: 
     };
     let wkey = super::belt::entity_hash(weapon);
     if wkey != s.frame.slide.weapon_key {
-        let keep_free = s
-            .frame
-            .mag
-            .free_belt_cfg
-            .filter(|id| Some(*id) == cfg.s("id"))
-            .zip(s.frame.mag.hand.filter(|&h| h != holder));
-        if let Some((_, h)) = keep_free {
-            let route = s.frame.mag.route.take();
-            let hold_on = s.hold.on[h];
-            let hold_mesh = s.hold.mesh[h].clone();
-            let hold_skin = s.hold.skin[h].clone();
-            new_weapon(s, cfg, wkey);
-            if hold_on {
-                if let Some(mesh) = hold_mesh.as_deref() {
-                    hold_show(s, h, mesh, hold_skin.as_deref());
-                }
-            }
-            s.frame.mag.route = route.or_else(|| Some("carrier".into()));
-            s.frame.mag.free_belt_cfg = None;
-            s.frame.mag.state = "hand";
-            s.frame.mag.hand = Some(h);
-            s.frame.mag.seated_in_gun = true;
-            s.frame.mag.from_belt = true;
-            s.frame.mag.armed = true;
-            s.frame.mag.depth = Some(1.0);
-            s.frame.mag.variant = Some(1);
-            s.frame.mag.ins_w = Some(0.0);
-            belt_mag_taken(true);
-            fade_in(s, h, cfg.g("mag").s("pose"));
-        } else {
-            s.frame.mag.free_belt_cfg = None;
-            new_weapon(s, cfg, wkey);
-        }
+        new_weapon(s, cfg, wkey);
     }
     let flight_holder = super::gun_flight::grip_held_by().is_some();
     if flight_holder {

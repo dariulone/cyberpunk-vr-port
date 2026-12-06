@@ -588,6 +588,9 @@ unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// The belt's lit grenade holder per hand (VRBeltGrenadeReach): the grip is the grenade's.
 static BELT_REACH: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// True for `side` on the frame `holster` actively consumed that hand's grip (draw/pull/stow),
+/// so `reload::tick` (which runs later in the same frame) never steals the same grip for a belt mag.
+static GRIP_CONSUMED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 /// VRHolsterRelease asked (the player detaching).
 static RELEASE_ASKED: AtomicU8 = AtomicU8::new(0);
 static SCAN_REPORT: super::PerPlayer = super::PerPlayer::new();
@@ -2029,15 +2032,17 @@ fn draw(pl: &Handle, c: &Copy) {
 /// copy's weapon drawn as a grip at its holster draws it (DrawItemRequest).
 pub(super) fn dev(rest: &str) -> String {
     let pl = super::belt::player();
-    let g = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(s) = g.as_ref() else { return "no holster state".into() };
+    let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(s) = g.as_mut() else { return "no holster state".into() };
     let mut a = rest.split_whitespace();
     match a.next() {
         Some("draw") => {
             let want = a.next().unwrap_or("").to_ascii_lowercase();
-            let Some(c) = s.copies.values().find(|c| record_name(&c.item).to_ascii_lowercase().contains(&want)) else {
+            let Some(draw_key) = s.copies.values().find(|c| record_name(&c.item).to_ascii_lowercase().contains(&want)).map(|c| c.key) else {
                 return format!("no copy of '{want}'");
             };
+            handoff_flying_copy(s, &pl, draw_key);
+            let Some(c) = s.copies.get(&draw_key) else { return format!("no copy of '{want}'") };
             draw(&pl, c);
             format!("draw {} asked", record_name(&c.item))
         }
@@ -2084,7 +2089,6 @@ fn grip_owned_elsewhere(pl: &Handle, left: bool) -> bool {
     }
     let side = usize::from(!left);
     if BELT_REACH[side].load(Ordering::Relaxed)
-        || super::reload::belt_mag_wants(side)
         || super::reload::mag_held_by(side)
     {
         return true;
@@ -2186,7 +2190,7 @@ fn pull_tick(s: &mut State, pl: &Handle, grip: bool) {
         }
         if let Some(c) = s.copies.get(&key) {
             let draw_key = c.key;
-            handoff_flying_copy(s, draw_key);
+            handoff_flying_copy(s, pl, draw_key);
         }
         if let Some(c) = s.copies.get(&key) {
             draw(pl, c);
@@ -2229,18 +2233,23 @@ fn grab(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
             }
         }
     }
-    let Some((nk, _)) = nearest else { return };
+    let Some((nk, nd)) = nearest else { return };
+    if super::reload::belt_mag_takes_priority(side as usize, nd) {
+        return;
+    }
     let Some(n) = s.copies.get(&nk) else { return };
     if n.pair {
         let other = partner_of(s, n);
         if let Some(p) = &s.pull {
             if other == Some(p.key) {
                 take_partner(s, nk, side, true);
+                GRIP_CONSUMED[side as usize].store(true, Ordering::Relaxed);
             }
             return;
         }
         if held.contains(&nk) && !in_hand(n, held, real) {
             take_partner(s, nk, side, false);
+            GRIP_CONSUMED[side as usize].store(true, Ordering::Relaxed);
             return;
         }
     } else if s.pull.is_some() {
@@ -2265,6 +2274,7 @@ fn grab(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
             }
         }
         holster_held(pl);
+        GRIP_CONSUMED[side as usize].store(true, Ordering::Relaxed);
         s.cooldown = COOLDOWN;
         return;
     }
@@ -2273,6 +2283,7 @@ fn grab(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
         let melee = n.place.melee;
         s.pull = Some(Pull { key: nk, side, h0: hp, s: 0.0, rel });
         s.drew_with_grip[side as usize] = true;
+        GRIP_CONSUMED[side as usize].store(true, Ordering::Relaxed);
         grasp_on(s, side, melee, rel, hold_side(HOLD_EMPTY, left));
         if let (Some(c), Some(rel)) = (s.copies.get(&nk), rel) {
             if let Some((wp, wq)) = copy_world(pl, c, 0.0) {
@@ -2290,16 +2301,19 @@ fn grab(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
     }
     if let Some(c) = s.copies.get(&nk) {
         let draw_key = c.key;
-        handoff_flying_copy(s, draw_key);
+        handoff_flying_copy(s, pl, draw_key);
     }
     if let Some(c) = s.copies.get(&nk) {
         draw(pl, c);
     }
     s.last_draw_at = t;
     s.drew_with_grip[side as usize] = true;
+    GRIP_CONSUMED[side as usize].store(true, Ordering::Relaxed);
     s.cooldown = COOLDOWN;
 }
 fn hand(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Handle>, enabled: bool) {
+    GRIP_CONSUMED[0].store(false, Ordering::Relaxed);
+    GRIP_CONSUMED[1].store(false, Ordering::Relaxed);
     let draw_side = if draw_left() { 0 } else { 1 };
     let mut grips = [false; 2];
     let mut edges = [false; 2];
@@ -2320,6 +2334,7 @@ fn hand(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
     }
     if let Some(p) = &s.pull {
         let g = grips[p.side as usize];
+        GRIP_CONSUMED[p.side as usize].store(true, Ordering::Relaxed);
         pull_tick(s, pl, g);
     }
     // Once a hand that drew a weapon has moved away from its holster while still gripping, releasing grip
@@ -2521,6 +2536,35 @@ fn update(s: &mut State, dt: f64, enabled: bool) -> R<()> {
     }
     Ok(())
 }
+/// True when `holster` consumed `side`'s grip this tick (active pull, draw, or stow).
+pub(super) fn grip_consumed(side: usize) -> bool {
+    GRIP_CONSUMED[side.min(1)].load(Ordering::Relaxed)
+}
+/// Distance (m) from `side`'s hand to the nearest reachable holstered weapon assigned to `side`,
+/// within that holster's exact `grab()` reach radius; `None` if no holster is in reach.
+pub(super) fn nearest_reach_dist(side: usize) -> Option<f64> {
+    let Ok(g) = STATE.try_lock() else { return None };
+    let s = g.as_ref()?;
+    let pl = player();
+    if pl.is_null() {
+        return None;
+    }
+    let hp = hand_pos(side == 0)?;
+    let draw_side = if draw_left() { 0 } else { 1 };
+    let mut best: Option<f64> = None;
+    for c in s.copies.values() {
+        if !reachable(c) || side_of_copy(c, draw_side) != side as i32 || super::gun_flight::loose_item_key() == Some(c.key) {
+            continue;
+        }
+        if let Some((a, b)) = grab_span(&pl, c) {
+            let d = span_dist(hp, a, b);
+            if d < c.place.reach && best.is_none_or(|b| d < b) {
+                best = Some(d);
+            }
+        }
+    }
+    best
+}
 /// True when `side` is currently within reach of a holstered weapon OTHER than `exclude_key`
 /// (so `gun_flight` does not consume a hip-pistol draw grip while a thrown rifle is flying away).
 pub(super) fn near_other_holster(side: usize, exclude_key: Option<u64>) -> bool {
@@ -2545,28 +2589,65 @@ pub(super) fn near_other_holster(side: usize, exclude_key: Option<u64>) -> bool 
     false
 }
 /// If another weapon is currently flying via `gun_flight` and the player is drawing `draw_key`, detach that flying
-/// weapon's independent holster copy into `Mode::Flight` at the flying pose so `DrawItemRequest` can safely swap
-/// `WeaponRight` to the new sidearm without despawning or blinking the flying weapon!
-fn handoff_flying_copy(s: &mut State, draw_key: u64) {
+/// weapon's independent holster copy into `Mode::Flight` at the flying pose, hide the real `WeaponObject`, and
+/// synchronously restore its hand-local root transform BEFORE `DrawItemRequest` puts it away (otherwise REDengine
+/// keeps world coordinates in its cached `localTransform`, making the weapon invisible on the next draw!).
+fn handoff_flying_copy(s: &mut State, pl: &Handle, draw_key: u64) {
     let Some(lk) = super::gun_flight::loose_item_key().filter(|&k| k != draw_key) else { return };
     let scene = s.scene;
-    let Some(c) = s.copies.get_mut(&lk) else { return };
+    let copy_ent = if let Some(c) = s.copies.get_mut(&lk) {
+        if !c.entity.is_null() && c.mode != Some(Mode::Flight) {
+            native::<bool>("VRDetachFromSlot", &[Value::Handle(&c.entity)]);
+            c.attached = false;
+            c.mode = Some(Mode::Flight);
+            c.shown = None;
+            show(c, !scene);
+            if let Some((p, q)) = super::gun_flight::loose_world_pose() {
+                let pv = v4(p, 1.0);
+                let qv = [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32];
+                let _ = m::<()>(&c.entity, "Teleport", &[Value::Ptr(pv.as_ptr().cast()), Value::Ptr(qv.as_ptr().cast())]);
+            }
+            log!("[Holster] handed off flying weapon copy ({}) for immediate sidearm draw\n", c.look);
+            Some(c.entity.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let real_back = match copy_ent {
+        Some(ent) => super::gun_flight::handoff_visual_copy(lk, ent),
+        None => super::gun_flight::abort_visual_for_swap(lk),
+    };
+    if let Some((fw, hold)) = real_back {
+        hide_real(s, lk, &fw);
+        let until = s.t + LEAVING;
+        if let Some(rec) = s.hidden_real.get_mut(&lk) {
+            rec.leaving = Some(until);
+        }
+        super::gun_flight::restore_real_weapon(&fw, pl, hold);
+    }
+}
+/// Called from `gun_flight` when a non-holster swap (weapon wheel / hotkeys) put another weapon into the hand
+/// while item `lk` was flying: detaches `lk`'s holster copy into `Mode::Flight` at `(p, q)` so it can finish
+/// flying home smoothly without touching the newly equipped weapon.
+pub(super) fn handoff_copy_for(lk: u64, p: V3, q: Q) -> Option<Handle> {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = g.as_mut()?;
+    let scene = s.scene;
+    let c = s.copies.get_mut(&lk)?;
     if c.entity.is_null() || c.mode == Some(Mode::Flight) {
-        return;
+        return None;
     }
     native::<bool>("VRDetachFromSlot", &[Value::Handle(&c.entity)]);
     c.attached = false;
     c.mode = Some(Mode::Flight);
     c.shown = None;
     show(c, !scene);
-    if let Some((p, q)) = super::gun_flight::loose_world_pose() {
-        let pv = v4(p, 1.0);
-        let qv = [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32];
-        let _ = m::<()>(&c.entity, "Teleport", &[Value::Ptr(pv.as_ptr().cast()), Value::Ptr(qv.as_ptr().cast())]);
-    }
-    let ent = c.entity.clone();
-    super::gun_flight::handoff_visual_copy(lk, ent);
-    log!("[Holster] handed off flying weapon copy ({}) for immediate sidearm draw\n", c.look);
+    let pv = v4(p, 1.0);
+    let qv = [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32];
+    let _ = m::<()>(&c.entity, "Teleport", &[Value::Ptr(pv.as_ptr().cast()), Value::Ptr(qv.as_ptr().cast())]);
+    Some(c.entity.clone())
 }
 /// Where the holster of the gun `item` takes it in, in the world: its mouth (the seat drawn out along the pull axis)
 /// and the seat's rotation -- a loose gun flies there (gun_flight.rs). None without a copy for it.
@@ -2596,6 +2677,9 @@ pub(super) fn abort_flight(item: &[u64; 2]) {
             c.shown = None;
             log!("[Holster] aborted flight handoff for {} -- restoring to holster\n", c.look);
         }
+    }
+    if let Some(rec) = s.hidden_real.get_mut(&k) {
+        rec.leaving = None;
     }
 }
 /// A loose gun back at its holster (gun_flight.rs): when `snap` is true, teleports cleanly straight onto its seated

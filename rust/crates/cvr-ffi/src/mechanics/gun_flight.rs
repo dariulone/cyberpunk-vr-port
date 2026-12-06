@@ -99,6 +99,31 @@ struct HandoffCopy(Option<(u64, Handle)>);
 // SAFETY: handles are created and consumed strictly on the game's main thread.
 unsafe impl Send for HandoffCopy {}
 static HANDOFF_COPY: Mutex<HandoffCopy> = Mutex::new(HandoffCopy(None));
+struct LooseReal(Option<(u64, WeakHandle, (V3, Q))>);
+// SAFETY: handles are created, locked, and dropped strictly on the game's main thread.
+unsafe impl Send for LooseReal {}
+static LOOSE_REAL: Mutex<LooseReal> = Mutex::new(LooseReal(None));
+/// Item key whose flight must be aborted because the player drew another weapon and there was no holster copy
+/// to take over visual flight.
+static HANDOFF_ABORT_KEY: AtomicU64 = AtomicU64::new(0);
+
+fn record_loose_real(ik: u64, weapon: &Handle, hold: (V3, Q)) {
+    HANDOFF_ABORT_KEY.store(0, Relaxed);
+    if let Ok(mut g) = LOOSE_REAL.lock() {
+        g.0 = Some((ik, WeakHandle::from_handle(weapon), hold));
+    }
+}
+fn take_loose_real(ik: u64) -> Option<(Handle, (V3, Q))> {
+    let entry = LOOSE_REAL.lock().ok().and_then(|mut g| {
+        if g.0.as_ref().is_some_and(|(k, _, _)| *k == ik) {
+            g.0.take()
+        } else {
+            None
+        }
+    })?;
+    let fw = entry.1.lock();
+    (!fw.is_null()).then_some((fw, entry.2))
+}
 
 /// The mode (xr_weapon_grip_hold, the overlay's "Hold the gun by the grip"): a gun stays only while the grip is held.
 fn grip_hold() -> bool {
@@ -127,10 +152,12 @@ pub(super) fn loose_world_pose() -> Option<(V3, Q)> {
     LOOSE_POSE.lock().ok().and_then(|g| g.map(|(_, p, q)| (p, q)))
 }
 /// Called by `holster.rs` right before `DrawItemRequest` for a different weapon while a thrown gun is in flight:
-/// transfers visual flight to the thrown gun's independent holster copy and immediately clears `WEAPON_LOOSE` /
-/// `HAND_EMPTY` so the newly drawn sidearm works on frame 0 (shooting, aim, recoil, reload) while the thrown rifle
-/// keeps flying, hitting/stunning enemies, and arcing home!
-pub(super) fn handoff_visual_copy(item_key: u64, copy_ent: Handle) {
+/// transfers visual flight to the thrown gun's independent holster copy, immediately clears `WEAPON_LOOSE` /
+/// `HAND_EMPTY` so the newly drawn weapon works on frame 0, and returns the real detached `WeaponObject` + its
+/// saved hand-local `hold` transform so `holster.rs` can hide it and restore its root transform BEFORE
+/// `DrawItemRequest` puts it away (otherwise REDengine reuses the cached entity with world coords in its root
+/// localTransform, making the weapon invisible on the next draw!).
+pub(super) fn handoff_visual_copy(item_key: u64, copy_ent: Handle) -> Option<(Handle, (V3, Q))> {
     if let Ok(mut g) = HANDOFF_COPY.lock() {
         g.0 = Some((item_key, copy_ent));
     }
@@ -138,6 +165,23 @@ pub(super) fn handoff_visual_copy(item_key: u64, copy_ent: Handle) {
     cvr_rig::vrik::xinput::WEAPON_LOOSE.store(false, Relaxed);
     cvr_rig::vrik::xinput::WEAPON_HELD_LOOSE.store(false, Relaxed);
     cvr_rig::vrik::xinput::HAND_EMPTY.store(false, Relaxed);
+    take_loose_real(item_key)
+}
+/// Called by `holster.rs` right before `DrawItemRequest` for a different weapon when the flying weapon has NO
+/// independent holster copy to take over visual flight: marks the flight for abort, clears loose flags, and
+/// returns the real detached `WeaponObject` + saved `hold` for synchronous restore before swap.
+pub(super) fn abort_visual_for_swap(item_key: u64) -> Option<(Handle, (V3, Q))> {
+    HANDOFF_ABORT_KEY.store(item_key, Relaxed);
+    cvr_rig::vrik::xinput::LOOSE_WEAPON_PTR.store(0, Relaxed);
+    cvr_rig::vrik::xinput::WEAPON_LOOSE.store(false, Relaxed);
+    cvr_rig::vrik::xinput::WEAPON_HELD_LOOSE.store(false, Relaxed);
+    cvr_rig::vrik::xinput::HAND_EMPTY.store(false, Relaxed);
+    take_loose_real(item_key)
+}
+/// Synchronously restore a detached real `WeaponObject`'s slot attachment and hand-local root transform
+/// (does not lock `gun_flight::STATE` or `holster::STATE`).
+pub(super) fn restore_real_weapon(weapon: &Handle, pl: &Handle, hold: (V3, Q)) {
+    give_back(weapon, pl, hold);
 }
 /// The loose weapon's holster item key (0 -> None).
 pub(super) fn loose_item_key() -> Option<u64> {
@@ -159,6 +203,10 @@ fn set_loose(key: u64, weapon_ptr: usize) {
         if let Ok(mut g) = HANDOFF_COPY.lock() {
             g.0 = None;
         }
+        if let Ok(mut g) = LOOSE_REAL.lock() {
+            g.0 = None;
+        }
+        HANDOFF_ABORT_KEY.store(0, Relaxed);
     } else {
         cvr_rig::vrik::xinput::LOOSE_WEAPON_PTR.store(weapon_ptr, Relaxed);
     }
@@ -261,6 +309,11 @@ struct Flight {
     carried_at: f64,
     /// True when this flight originated from a two-handed hold / handover (suppresses BOTH hands for 600 ms).
     from_two_hand: bool,
+    /// True once `give_back` has restored the real `WeaponObject`'s hand-local root transform.
+    real_restored: bool,
+    /// True once `active_weapon` has actually left this weapon after visual handoff (so the 1-3 frames before
+    /// `DrawItemRequest` swaps the other weapon in never falsely trigger a mid-flight "re-drawn" abort).
+    handoff_left_hand: bool,
 }
 #[derive(Default)]
 struct State {
@@ -278,6 +331,9 @@ struct State {
     no_catch_until: [f64; 2],
     /// Last timestamp when two-hand grip was active on the held weapon (catches Left releasing shortly before Right).
     last_two_hand_at: f64,
+    /// Known clean hand-local root transform `(pos, rot)` per weapon `item_key`, used as a self-healing guard if a
+    /// cached weapon ever re-enters the hand with a detached world-space root transform.
+    known_holds: std::collections::HashMap<u64, (V3, Q)>,
     armed: bool,
     armed_key: u64,
     flight: Option<Flight>,
@@ -851,7 +907,7 @@ pub(super) fn attach_to_hand(weapon: &Handle, slots: &Handle, side: usize) -> bo
 /// it. The flight's detach (flag 1) and its placing write the world's transform there instead. Left so, the next draw
 /// hung the gun at its world coordinates off the hand -- the fingers closed on nothing, the gun two kilometres away --
 /// and the next flight took that for its hold.
-fn give_back(weapon: &Handle, pl: &Handle, hold: (V3, Q)) {
+fn give_back(weapon: &Handle, pl: &Handle, hold: (V3, Q)) -> bool {
     let side = draw_side();
     let slot = red4ext_abi::tweakdbid::from_name(&format!("AttachmentSlots.{}", hand_slot(side)));
     let item = h(&super::belt::transactions(), "GetItemInSlot", &[Value::Handle(pl), Value::U64(slot)]);
@@ -859,9 +915,16 @@ fn give_back(weapon: &Handle, pl: &Handle, hold: (V3, Q)) {
     let held = item.instance == weapon.instance;
     let on = !held || attach_to_hand(weapon, &slot_component(pl), side);
     let (root, _) = root_local(weapon);
-    if !(out && on && set_local(&root, hold.0, hold.1)) {
+    let ok = out && on && !root.is_null() && set_local(&root, hold.0, hold.1);
+    if !ok {
         log!("[GunFlight] the weapon could not be given back to the hand's slot as it was (out {out}, on {on})\n");
     }
+    ok
+}
+/// Pure check for whether a held weapon's root local position looks corrupted with world coordinates
+/// (a detached flight transform left behind when REDengine reused a cached weapon entity).
+fn root_local_corrupted(local_pos: V3, known_hold: (V3, Q)) -> bool {
+    lb::len(local_pos) > 0.5 && lb::len(known_hold.0) <= 0.5
 }
 
 fn is_handgun_family(family: &str) -> bool {
@@ -920,7 +983,7 @@ fn launch(s: &mut State, pl: &Handle, weapon: &Handle, given: Option<(V3, V3)>, 
         "[GunFlight] let go (2H={suppress_2h}, ring={ringed_hand:?}): {family} ({mass:.1} kg), v ({:.2} {:.2} {:.2}) {:.2} m/s, w ({:.1} {:.1} {:.1}) {:.1} rad/s, centre of mass ({:.3} {:.3} {:.3}), hold ({:.3} {:.3} {:.3}), {} probes, {} exact parts\n",
         v[0], v[1], v[2], speed, w[0], w[1], w[2], lb::len(w), com[0], com[1], com[2], hold.0[0], hold.0[1], hold.0[2], shape.probes.len(), exact.as_ref().map_or(0, |c| c.parts.len())
     );
-    s.flight = Some(Flight { weapon: WeakHandle::from_handle(weapon), key, item, body, shape, com, mass, hold, phase: Phase::Flying, started: s.t, rest_at: None, root, family, rays: 0, impacts: 0, origin_prev: None, carry_local: None, ease: None, carry_hand: None, carry_vel: [0.0; 3], rack: (0.0, 0.0), rack_travel: None, rack_rest: 0.0, rack_open: false, slide_lock_off: 0.0, slide_by_trigger: false, pin: None, pump: (0.0, 0.0), pump_travel: None, pump_none: false, pump_rest: 0.0, pump_flick_t0: None, pump_moving: false, exact, hands: LooseHands::default(), ring: [0.0; 2], ring_axis: [None; 2], turns: 0.0, visual: None, hit_npcs: std::collections::HashMap::new(), carried_at: 0.0, from_two_hand: suppress_2h });
+    s.flight = Some(Flight { weapon: WeakHandle::from_handle(weapon), key, item, body, shape, com, mass, hold, phase: Phase::Flying, started: s.t, rest_at: None, root, family, rays: 0, impacts: 0, origin_prev: None, carry_local: None, ease: None, carry_hand: None, carry_vel: [0.0; 3], rack: (0.0, 0.0), rack_travel: None, rack_rest: 0.0, rack_open: false, slide_lock_off: 0.0, slide_by_trigger: false, pin: None, pump: (0.0, 0.0), pump_travel: None, pump_none: false, pump_rest: 0.0, pump_flick_t0: None, pump_moving: false, exact, hands: LooseHands::default(), ring: [0.0; 2], ring_axis: [None; 2], turns: 0.0, visual: None, hit_npcs: std::collections::HashMap::new(), carried_at: 0.0, from_two_hand: suppress_2h, real_restored: false, handoff_left_hand: false });
     if let Some(f) = s.flight.as_mut() {
         if suppress_2h {
             // Suppress BOTH hands for 600 ms so a thrown rifle clears both palms/forearms without snagging!
@@ -951,10 +1014,14 @@ fn launch(s: &mut State, pl: &Handle, weapon: &Handle, given: Option<(V3, V3)>, 
     }
     s.catch_until = [0.0; 2];
     let ik = super::holster::item_key(&item);
+    if lb::len(hold.0) <= 0.5 {
+        s.known_holds.insert(ik, hold);
+    }
     LOOSE_ITEM_KEY.store(ik, Relaxed);
     if let Ok(mut g) = LOOSE_POSE.lock() {
         *g = Some((ik, origin, q));
     }
+    record_loose_real(ik, weapon, hold);
     set_loose(key, weapon.instance as usize);
     s.samples.clear();
     clear_hand_motions(s);
@@ -988,7 +1055,7 @@ fn hand_over(s: &mut State, weapon: &Handle, to: usize) -> bool {
     cvr_rig::vrik::two_hand::REENGAGE_TWO_HAND.store(false, Relaxed);
     native::<()>("SetVRCarryLeft", &[Value::Int32(1)]);
     log!("[GunFlight] {family}: the drawing hand let go, the support hand keeps it\n");
-    s.flight = Some(Flight { weapon: WeakHandle::from_handle(weapon), key, item, body, shape, com, mass, hold, phase: Phase::Carried { side: to }, started: s.t, rest_at: None, root, family, rays: 0, impacts: 0, origin_prev: None, carry_local: None, ease: None, carry_hand: None, carry_vel: [0.0; 3], rack: (0.0, 0.0), rack_travel: None, rack_rest: 0.0, rack_open: false, slide_lock_off: 0.0, slide_by_trigger: false, pin: None, pump: (0.0, 0.0), pump_travel: None, pump_none: false, pump_rest: 0.0, pump_flick_t0: None, pump_moving: false, exact, hands: LooseHands::default(), ring: [0.0; 2], ring_axis: [None; 2], turns: 0.0, visual: None, hit_npcs: std::collections::HashMap::new(), carried_at: s.t, from_two_hand: true });
+    s.flight = Some(Flight { weapon: WeakHandle::from_handle(weapon), key, item, body, shape, com, mass, hold, phase: Phase::Carried { side: to }, started: s.t, rest_at: None, root, family, rays: 0, impacts: 0, origin_prev: None, carry_local: None, ease: None, carry_hand: None, carry_vel: [0.0; 3], rack: (0.0, 0.0), rack_travel: None, rack_rest: 0.0, rack_open: false, slide_lock_off: 0.0, slide_by_trigger: false, pin: None, pump: (0.0, 0.0), pump_travel: None, pump_none: false, pump_rest: 0.0, pump_flick_t0: None, pump_moving: false, exact, hands: LooseHands::default(), ring: [0.0; 2], ring_axis: [None; 2], turns: 0.0, visual: None, hit_npcs: std::collections::HashMap::new(), carried_at: s.t, from_two_hand: true, real_restored: false, handoff_left_hand: false });
     if let Some(f) = s.flight.as_mut() {
         f.carry_local = carried_at;
     }
@@ -996,7 +1063,12 @@ fn hand_over(s: &mut State, weapon: &Handle, to: usize) -> bool {
     let ds = draw_side();
     cvr_rig::vrik::physhands::body::suppress_hand_collision(ds, TWO_HAND_SUPPRESS_MS);
     s.no_catch_until[ds] = s.t + POST_THROW_NO_CATCH_S;
-    LOOSE_ITEM_KEY.store(super::holster::item_key(&item), Relaxed);
+    let ik = super::holster::item_key(&item);
+    if lb::len(hold.0) <= 0.5 {
+        s.known_holds.insert(ik, hold);
+    }
+    LOOSE_ITEM_KEY.store(ik, Relaxed);
+    record_loose_real(ik, weapon, hold);
     set_loose(key, weapon.instance as usize);
     // Publish holder/loose hand synchronously on Frame 0 so `reload::tick` immediately sees `grip_held_by() == Some(to)`
     // instead of running `release_for_loose` for 1 frame!
@@ -1064,12 +1136,17 @@ fn slide_over(s: &mut State, pl: &Handle, weapon: &Handle, to: usize) -> bool {
         super::reload::slide_fingers(to, Some(g.pose.as_str()));
     }
     let still_locked = super::reload::slide_lock_offset(weapon) > 0.0;
-    s.flight = Some(Flight { weapon: WeakHandle::from_handle(weapon), key, item, body, shape, com, mass, hold, phase: Phase::Slide { side: to }, started: s.t, rest_at: None, root, family, rays: 0, impacts: 0, origin_prev: None, carry_local: Some(to_local), ease: Some((carried_at, s.t)), carry_hand: None, carry_vel: [0.0; 3], rack: (cur_back, 0.0), rack_travel: None, rack_rest: 0.0, rack_open: cur_back > 0.0005 && !still_locked, slide_lock_off: cur_back, slide_by_trigger: by_trigger, pin: None, pump: (0.0, 0.0), pump_travel: None, pump_none: false, pump_rest: 0.0, pump_flick_t0: None, pump_moving: false, exact, hands: LooseHands::default(), ring: [0.0; 2], ring_axis: [None; 2], turns: 0.0, visual: None, hit_npcs: std::collections::HashMap::new(), carried_at: s.t, from_two_hand: false });
+    s.flight = Some(Flight { weapon: WeakHandle::from_handle(weapon), key, item, body, shape, com, mass, hold, phase: Phase::Slide { side: to }, started: s.t, rest_at: None, root, family, rays: 0, impacts: 0, origin_prev: None, carry_local: Some(to_local), ease: Some((carried_at, s.t)), carry_hand: None, carry_vel: [0.0; 3], rack: (cur_back, 0.0), rack_travel: None, rack_rest: 0.0, rack_open: cur_back > 0.0005 && !still_locked, slide_lock_off: cur_back, slide_by_trigger: by_trigger, pin: None, pump: (0.0, 0.0), pump_travel: None, pump_none: false, pump_rest: 0.0, pump_flick_t0: None, pump_moving: false, exact, hands: LooseHands::default(), ring: [0.0; 2], ring_axis: [None; 2], turns: 0.0, visual: None, hit_npcs: std::collections::HashMap::new(), carried_at: s.t, from_two_hand: false, real_restored: false, handoff_left_hand: false });
     if to != draw_side() {
         cvr_rig::vrik::two_hand::CARRY_NO_BLEND.store(true, Relaxed);
         native::<()>("SetVRCarryLeft", &[Value::Int32(1)]);
     }
-    LOOSE_ITEM_KEY.store(super::holster::item_key(&item), Relaxed);
+    let ik = super::holster::item_key(&item);
+    if lb::len(hold.0) <= 0.5 {
+        s.known_holds.insert(ik, hold);
+    }
+    LOOSE_ITEM_KEY.store(ik, Relaxed);
+    record_loose_real(ik, weapon, hold);
     set_loose(key, weapon.instance as usize);
     s.samples.clear();
     s.armed = false;
@@ -1810,8 +1887,13 @@ fn finish_home(s: &mut State, pl: &Handle, at: (V3, Q)) {
     // hidden first, so it does not show in the hand it is given back to; put away from there, as any weapon
     let handed_off = f.visual.is_some();
     let fw = f.weapon.lock();
+    // Always guarantee the real WeaponObject's root localTransform was restored to `f.hold` even when
+    // visual flight was handed off to the holster copy (prevents invisible gun on next draw!).
+    if handed_off && !f.real_restored && !fw.is_null() {
+        give_back(&fw, pl, f.hold);
+    }
     let back = || {
-        if !handed_off && !fw.is_null() {
+        if !handed_off && !f.real_restored && !fw.is_null() {
             give_back(&fw, pl, f.hold);
         }
     };
@@ -1902,16 +1984,107 @@ fn fly(s: &mut State, pl: &Handle, dt: f64) {
     }
     let drop = s.dev_drop.take();
     let Some(f) = s.flight.as_mut() else { return };
+    let ik = super::holster::item_key(&f.item);
+    // If holster.rs aborted flight because the player drew another weapon and this gun had no holster copy:
+    if HANDOFF_ABORT_KEY.load(Relaxed) == ik {
+        if let Some(mut old) = s.flight.take() {
+            if let Phase::Slide { side } = old.phase {
+                unpin(&mut old, side);
+            }
+            if !old.real_restored {
+                if let Some((fw, hold)) = take_loose_real(ik) {
+                    give_back(&fw, pl, hold);
+                } else {
+                    let fw = old.weapon.lock();
+                    if !fw.is_null() {
+                        give_back(&fw, pl, old.hold);
+                    }
+                }
+            }
+        }
+        release_flags();
+        return;
+    }
     // Adopt an independent holster copy if the player just drew another weapon while this gun is flying.
     if f.visual.is_none() {
-        let ik = super::holster::item_key(&f.item);
         if let Ok(mut g) = HANDOFF_COPY.lock() {
             if g.0.as_ref().is_some_and(|(k, _)| *k == ik) {
                 if let Some((_, copy_ent)) = g.0.take() {
+                    if !f.real_restored {
+                        if let Some((fw, hold)) = take_loose_real(ik) {
+                            give_back(&fw, pl, hold);
+                        }
+                        f.real_restored = true;
+                    }
+                    let (vis_p, vis_q) = match f.phase {
+                        Phase::Home { from, .. } => from,
+                        _ => (f.body.origin(f.com), f.body.q),
+                    };
+                    place(&copy_ent, vis_p, vis_q);
                     f.visual = Some(copy_ent);
+                    f.handoff_left_hand = false;
                     f.root = Handle::null();
                 }
             }
+        }
+    }
+    // Handle non-holster weapon swaps (weapon wheel, hotkeys 1/2/3, dev commands) and mid-flight re-draw of
+    // the SAME thrown weapon so `fw` never keeps a world-space root transform and never blocks the new gun.
+    let cur_active = active_weapon(pl);
+    if f.visual.is_none() {
+        let fw_now = f.weapon.lock();
+        if !cur_active.is_null() && !fw_now.is_null() && cur_active.instance != fw_now.instance {
+            if !f.real_restored {
+                let _ = take_loose_real(ik);
+                give_back(&fw_now, pl, f.hold);
+                f.real_restored = true;
+            }
+            let cur_origin = f.body.origin(f.com);
+            let cur_q = f.body.q;
+            if let Some(copy_ent) = super::holster::handoff_copy_for(ik, cur_origin, cur_q) {
+                f.visual = Some(copy_ent);
+                f.handoff_left_hand = true;
+                f.root = Handle::null();
+                cvr_rig::vrik::xinput::LOOSE_WEAPON_PTR.store(0, Relaxed);
+                cvr_rig::vrik::xinput::WEAPON_LOOSE.store(false, Relaxed);
+                cvr_rig::vrik::xinput::WEAPON_HELD_LOOSE.store(false, Relaxed);
+                cvr_rig::vrik::xinput::HAND_EMPTY.store(false, Relaxed);
+                log!("[GunFlight] {} handed off to holster copy after non-holster weapon swap\n", f.family);
+            } else {
+                if let Some(mut old) = s.flight.take() {
+                    if let Phase::Slide { side } = old.phase {
+                        unpin(&mut old, side);
+                    }
+                    log!("[GunFlight] {} flight ended after non-holster weapon swap (no holster copy)\n", old.family);
+                }
+                release_flags();
+                return;
+            }
+        }
+    } else {
+        let active_is_same = !cur_active.is_null()
+            && m::<[u64; 2]>(&cur_active, "GetItemID", &[]).is_ok_and(|id| super::holster::item_key(&id) == ik);
+        if !active_is_same {
+            f.handoff_left_hand = true;
+        } else if f.handoff_left_hand {
+            // Player re-drew the SAME weapon AFTER the swapped gun had entered the hand, while this gun's holster
+            // copy was still returning: abort copy flight immediately and guarantee its root localTransform is clean.
+            if let Some(mut old) = s.flight.take() {
+                if let Phase::Slide { side } = old.phase {
+                    unpin(&mut old, side);
+                }
+                if !old.real_restored {
+                    give_back(&cur_active, pl, old.hold);
+                } else if let (_, Some((lp, _))) = root_local(&cur_active) {
+                    if root_local_corrupted(lp, old.hold) {
+                        give_back(&cur_active, pl, old.hold);
+                    }
+                }
+                super::holster::abort_flight(&old.item);
+                log!("[GunFlight] {} re-drawn while returning -- aborted copy flight cleanly\n", old.family);
+            }
+            release_flags();
+            return;
         }
     }
     // If the engine already destroyed the weapon without a visual copy handoff (e.g. unequipped/removed), end flight cleanly.
@@ -2082,6 +2255,7 @@ fn update(s: &mut State, dt: f64) -> R<()> {
             release_flags();
         }
         s.owner = owner;
+        s.known_holds.clear();
     }
     let mut edges = [false; 2];
     let mut opened = [false; 2];
@@ -2215,7 +2389,7 @@ fn update(s: &mut State, dt: f64) -> R<()> {
                                 let fw = f.weapon.lock();
                                 world_pose(&fw).map(|(p, q)| (f.item, fw, f.hold, p, q))
                             })
-                            .is_some_and(|(item, weapon, hold, p, q)| super::holster::release_into_loose(side, &weapon, &item, p, q, || give_back(&weapon, &pl, hold)));
+                            .is_some_and(|(item, weapon, hold, p, q)| super::holster::release_into_loose(side, &weapon, &item, p, q, || { let _ = give_back(&weapon, &pl, hold); }));
                     let slide_other = s.flight.as_ref().map(|f| f.weapon.lock()).filter(|w| !w.is_null() && super::reload::slide_held_by(w, 1 - side));
                     if let Some(w) = slide_other {
                         native::<()>("SetVRCarryLeft", &[Value::Int32(0)]);
@@ -2297,7 +2471,7 @@ fn update(s: &mut State, dt: f64) -> R<()> {
                             let fw = f.weapon.lock();
                             world_pose(&fw).map(|(p, q)| (f.item, fw, f.hold, p, q))
                         })
-                        .is_some_and(|(item, weapon, hold, p, q)| super::holster::release_into_loose(side, &weapon, &item, p, q, || give_back(&weapon, &pl, hold)));
+                        .is_some_and(|(item, weapon, hold, p, q)| super::holster::release_into_loose(side, &weapon, &item, p, q, || { let _ = give_back(&weapon, &pl, hold); }));
                     if stowed {
                         s.flight = None;
                         release_flags();
@@ -2348,6 +2522,28 @@ fn update(s: &mut State, dt: f64) -> R<()> {
         s.armed_key = key;
         s.armed = key != 0 && s.grip[ds];
         s.samples.clear();
+        // Self-healing guard: if a previously thrown weapon is drawn again with a stale world-space root
+        // localTransform (e.g., an async engine unequip race), restore its clean hand-local hold immediately.
+        if !weapon.is_null() {
+            if let Ok(id) = m::<[u64; 2]>(&weapon, "GetItemID", &[]) {
+                let ik = super::holster::item_key(&id);
+                if let (root, Some((lp, lq))) = root_local(&weapon) {
+                    if let Some(&known) = s.known_holds.get(&ik) {
+                        if root_local_corrupted(lp, known) {
+                            log!(
+                                "[GunFlight] healing corrupted root localTransform ({:.2}, {:.2}, {:.2}) on re-draw of item {ik:#x}\n",
+                                lp[0], lp[1], lp[2]
+                            );
+                            if !give_back(&weapon, &pl, known) && !root.is_null() {
+                                set_local(&root, known.0, known.1);
+                            }
+                        }
+                    } else if lb::len(lp) <= 0.5 {
+                        s.known_holds.insert(ik, (lp, lq));
+                    }
+                }
+            }
+        }
     }
     if weapon.is_null() {
         return Ok(());
@@ -2476,7 +2672,8 @@ pub(in crate::mechanics) fn detach() {
         }
     }
     let old_handoff = HANDOFF_COPY.lock().ok().and_then(|mut g| g.0.take());
-    drop((old_flight, old_sq, old_handoff));
+    let old_real = LOOSE_REAL.lock().ok().and_then(|mut g| g.0.take());
+    drop((old_flight, old_sq, old_handoff, old_real));
     release_flags();
 }
 
@@ -2788,5 +2985,30 @@ mod tests {
         assert!(!d_mid_close && f_mid_close > 0.4 && f_mid_close < 0.6, "close ramp mid={f_mid_close}");
         let (f_end, d_end) = pump_flick_profile(0.260);
         assert_eq!((f_end, d_end), (0.0, true));
+    }
+
+    #[test]
+    fn root_local_corrupted_catches_world_space_offset_only() {
+        let hold = ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
+        assert!(!root_local_corrupted([0.0, 0.0, 0.0], hold));
+        assert!(!root_local_corrupted([0.02, -0.05, 0.03], hold));
+        assert!(root_local_corrupted([-1420.5, 830.2, 42.1], hold));
+        assert!(root_local_corrupted([0.6, 0.0, 0.0], hold));
+        // If a weapon legitimately had a large hold offset, do not misclassify it.
+        assert!(!root_local_corrupted([1.0, 0.0, 0.0], ([0.8, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])));
+    }
+
+    #[test]
+    fn abort_visual_for_swap_marks_key_and_clears_loose_flags() {
+        cvr_rig::vrik::xinput::WEAPON_LOOSE.store(true, Relaxed);
+        cvr_rig::vrik::xinput::HAND_EMPTY.store(true, Relaxed);
+        cvr_rig::vrik::xinput::LOOSE_WEAPON_PTR.store(0x1234, Relaxed);
+        assert!(abort_visual_for_swap(0xABCD).is_none());
+        assert_eq!(HANDOFF_ABORT_KEY.load(Relaxed), 0xABCD);
+        assert!(!cvr_rig::vrik::xinput::WEAPON_LOOSE.load(Relaxed));
+        assert!(!cvr_rig::vrik::xinput::HAND_EMPTY.load(Relaxed));
+        assert_eq!(cvr_rig::vrik::xinput::LOOSE_WEAPON_PTR.load(Relaxed), 0);
+        set_loose(0, 0);
+        assert_eq!(HANDOFF_ABORT_KEY.load(Relaxed), 0);
     }
 }

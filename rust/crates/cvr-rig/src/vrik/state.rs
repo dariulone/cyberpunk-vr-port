@@ -97,10 +97,6 @@ pub static mut s_squatInit: bool = false;
 pub static mut s_bendLimitW: f32 = 0.0;
 pub static mut s_bendEased: f32 = 0.0;
 pub static mut s_bendLimitUs: i64 = 0;
-/// Armed when leaving a cutscene, workspot, or vehicle so `VRIK_PlaceBodyUnderHMD` eases in smoothly over 0.30 s
-/// from the native stand-up/exit animation instead of vertically teleporting hips and legs on Frame 0.
-pub static mut s_vrikExitBlendArmed: bool = false;
-pub static mut s_vrikExitBlendStartUs: i64 = 0;
 pub static mut s_stanceMotion: f32 = 0.0; // SymmetricStance
 pub static mut s_stancePrev: [[f32; 2]; 2] = [[0.0; 2]; 2];
 pub static mut s_stancePrevValid: bool = false;

@@ -395,10 +395,28 @@ pub(in crate::mechanics) fn mag_wants(side: usize) -> bool {
     let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
     guard.as_ref().is_some_and(|r| r.s.frame.mag.wants_hand == Some(side))
 }
-/// Whether `side` is hovering over a detachable-mag belt pouch (`gun_flight` & `holster` yield grip).
+/// Whether `side` is hovering over a detachable-mag/shell belt pouch (`gun_flight` yields grip).
 pub(in crate::mechanics) fn belt_mag_wants(side: usize) -> bool {
     let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
     guard.as_ref().is_some_and(|r| r.s.frame.mag.belt_wants_hand == Some(side))
+}
+/// Whether a belt magazine/shell pouch should take priority over a reachable holster at `holster_dist` for `side`.
+/// Dominant (weapon-drawing) hand and seated-magazine tactical draws NEVER block holsters; when the old mag is
+/// already ejected (or reloading shells), the pouch only wins if it is strictly closer than the holster.
+pub(in crate::mechanics) fn belt_mag_takes_priority(side: usize, holster_dist: f64) -> bool {
+    if !super::reload_core::belt_mag_hand_allowed(side, super::reload_core::dominant_hand()) {
+        return false;
+    }
+    let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(r) = guard.as_ref() else { return false };
+    if r.s.frame.mag.belt_wants_hand != Some(side) {
+        return false;
+    }
+    !super::reload_mag::belt_mag_yields_to_holster(
+        r.s.frame.mag.belt_wants_dist,
+        Some(holster_dist),
+        r.s.frame.mag.belt_wants_seated,
+    )
 }
 /// Whether `side` is currently holding a magazine (in hand or manipulating in well).
 pub(in crate::mechanics) fn mag_held_by(side: usize) -> bool {

@@ -1620,6 +1620,7 @@ fn update_highlight(s: &mut Belt, dt: f64) {
     let pl = frame_player(s);
     // A hand with a weapon still lights the garment; only a free hand can grab.
     let weapon_drawn = !pl.is_null() && player_plane(s, &pl, now()) == Some(2);
+    let dominant = usize::from(!left_handed());
     let before = s.lit_hand.clone();
     let mut targets: Option<Vec<(String, V3, V3)>> = None;
     for side in 0..2usize {
@@ -1630,6 +1631,8 @@ fn update_highlight(s: &mut Belt, dt: f64) {
             continue;
         };
         let no_grenades = weapon_drawn && weapon_in_hands(&pl, Some(side));
+        // Belt magazines/shells are never highlighted for the dominant hand or while unarmed.
+        let no_mag = !s.state.inhand || side == dominant;
         if targets.is_none() {
             let hosts: Vec<(String, Handle)> = s.comps.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             let mut t = Vec::new();
@@ -1654,6 +1657,7 @@ fn update_highlight(s: &mut Belt, dt: f64) {
         for (host, at, _) in ts {
             let d = dist(*at, p);
             let grenade = host.starts_with("ucbeltgrenade");
+            let is_mag = host.starts_with(MAG_PREFIX) || is_shell_belt_host(host);
             if grenade {
                 if held.as_deref() == Some(host.as_str()) {
                     held_grenade_d = Some(d);
@@ -1663,7 +1667,7 @@ fn update_highlight(s: &mut Belt, dt: f64) {
                     (hover, hover_d) = (Some(host.clone()), Some(d));
                 }
             }
-            if !(no_grenades && grenade) && best_d.is_none_or(|b| d < b) {
+            if !(no_grenades && grenade) && !(no_mag && is_mag) && best_d.is_none_or(|b| d < b) {
                 (best, best_d) = (Some(host.clone()), Some(d));
             }
         }
@@ -1706,7 +1710,11 @@ fn update_highlight(s: &mut Belt, dt: f64) {
             s.lit_hand[side] = None;
             held = None;
         }
-        if best.as_deref().is_some_and(|b| b.starts_with("ucbeltgrenade")) {
+        if no_mag && held.as_deref().is_some_and(|h| h.starts_with(MAG_PREFIX) || is_shell_belt_host(h)) {
+            s.lit_hand[side] = None;
+            held = None;
+        }
+        if best.as_deref().is_some_and(|b| b.starts_with("ucbeltgrenade") || b.starts_with(MAG_PREFIX) || is_shell_belt_host(b)) {
             let hol = super::holster::near(p[0] as f32, p[1] as f32, p[2] as f32, side as i32);
             if hol >= 0.0 && best_d.is_some_and(|b| f64::from(hol) <= b) {
                 (best, best_d) = (None, None);
@@ -2559,10 +2567,6 @@ pub(in crate::mechanics) fn set_shell_taken(on: bool, side: i32) {
 }
 pub(in crate::mechanics) fn mag_key() -> i32 {
     PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).mag_key
-}
-pub(in crate::mechanics) fn mag_key_name() -> Option<&'static str> {
-    let k = mag_key();
-    (k >= 0).then(|| WEAPON_MAG.get(k as usize).copied()).flatten()
 }
 pub(in crate::mechanics) fn mag_dist(side: i32) -> f32 {
     PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).mag_d[side.clamp(0, 1) as usize]

@@ -496,6 +496,14 @@ pub(super) fn hand_hold_rot(hand: usize, k: Q) -> Q {
 pub(super) fn aim_hand() -> usize {
     usize::from(native::<bool>("VRLeftHanded", &[]) == Some(true))
 }
+/// The player's dominant (weapon-drawing) hand: right (1) in right-handed mode, left (0) in left-handed mode.
+pub(super) fn dominant_hand() -> usize {
+    if native::<bool>("VRLeftHanded", &[]) == Some(true) { 0 } else { 1 }
+}
+/// Belt magazines/shells may only be grabbed by the non-dominant (support/off) hand, never the dominant weapon hand.
+pub(super) fn belt_mag_hand_allowed(side: usize, dominant: usize) -> bool {
+    side != dominant
+}
 pub(super) fn support_hand() -> usize {
     usize::from(native::<bool>("VRWeaponInLeftHand", &[]) == Some(true))
 }

@@ -51,21 +51,33 @@ const WM_SET_ENV_PROLOGUE: &str = "48 89 5C 24 08 55 48 8B EC 48 83 EC 70 4C 8B 
 //    Patches cam_viewport_ctx so mappin clusters use the 3D map camera and 3840x2160 viewport too.
 const WM_CLUSTERS_RVA: usize = 0x2D56334;
 const WM_CLUSTERS_PROLOGUE: &str = "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55";
+// 6) gamegpsGPSSystem::Tick(gps, dt_ctx)
+//    While the embedded VR map pauses world time (`TimeDilation = 0.0`), `*dt_ctx` becomes 0.0, freezing
+//    GPSSystem's retry/update timers (sub_140D98D5C) so newly tracked quest routes stall at 2 stub points
+//    until the map closes. Feeding real frame dt into GPSSystem::Tick lets quest routes finish building live
+//    while the rest of the game world remains 100% paused.
+const GPS_TICK_RVA: usize = 0x7C00C0;
+const GPS_TICK_PROLOGUE: &str = "40 55 53 56 57 41 56 48 8B EC 48 83 EC 30";
 
 type RegRttCamFn = unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, i32);
 type KickMappinsFn = unsafe extern "C" fn(usize, usize, usize) -> usize;
 type WmOnTickFn = unsafe extern "C" fn(usize, usize) -> usize;
 type WmSetEnvFn = unsafe extern "C" fn(usize, u8) -> f64;
 type WmClustersFn = unsafe extern "C" fn(usize, usize, usize) -> usize;
+type GpsTickFn = unsafe extern "C" fn(usize, usize) -> usize;
 
 static mut ORIGINAL_REG_RTT_CAM: *mut core::ffi::c_void = core::ptr::null_mut();
 static mut ORIGINAL_KICK_MAPPINS: *mut core::ffi::c_void = core::ptr::null_mut();
 static mut ORIGINAL_WM_ONTICK: *mut core::ffi::c_void = core::ptr::null_mut();
 static mut ORIGINAL_WM_SET_ENV: *mut core::ffi::c_void = core::ptr::null_mut();
 static mut ORIGINAL_WM_CLUSTERS: *mut core::ffi::c_void = core::ptr::null_mut();
+static mut ORIGINAL_GPS_TICK: *mut core::ffi::c_void = core::ptr::null_mut();
 static MAP_HOOKS_DONE: AtomicBool = AtomicBool::new(false);
 static MAP_RTT_COMP: AtomicUsize = AtomicUsize::new(0);
 static MAP_CAM_LOGGED: AtomicBool = AtomicBool::new(false);
+static GPS_SYS_PTR: AtomicUsize = AtomicUsize::new(0);
+static GPS_RAW_DT_BITS: AtomicU32 = AtomicU32::new(0);
+static GPS_LAST_SEGS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 // Lock-free snapshot of 3dmap_view.ent's virtual_camera_comp for worker-thread mappin projection & cursor raycasting:
 // [0..3]=pos, [3..6]=fwd, [6..9]=right, [9..12]=up, [12]=fx, [13]=fy, [14]=valid (u32 0/1), [15]=eff_fov_deg, [16]=aspect
@@ -414,6 +426,45 @@ unsafe extern "C" fn detour_wm_clusters(ctrl: usize, a2: usize, a3: usize) -> us
     unsafe { orig(ctrl, a2, a3) }
 }
 
+unsafe extern "C" fn detour_gps_tick(gps: usize, dt_ctx: usize) -> usize {
+    let orig = unsafe { core::mem::transmute::<*mut core::ffi::c_void, GpsTickFn>(ORIGINAL_GPS_TICK) };
+    if gps != 0 {
+        GPS_SYS_PTR.store(gps, Ordering::Release);
+    }
+    if dt_ctx != 0 {
+        let raw_dt = unsafe { *(dt_ctx as *const f32) };
+        GPS_RAW_DT_BITS.store(raw_dt.to_bits(), Ordering::Relaxed);
+        if EMBED_WANTED.load(Ordering::Acquire) {
+            if gps != 0 {
+                // If an async follow-up navmesh chunk appended extra segments to a channel since the previous
+                // tick without re-arming its notify flag (+164), re-arm +164 so WorldMapMenuGameController
+                // immediately receives the full route instead of waiting for map close/reopen.
+                for (i, slot) in GPS_LAST_SEGS.iter().enumerate() {
+                    let ch = gps + 208 + i * 216;
+                    if let Some(segs) = cvr_engine::code::read::<u32>(ch + 108) {
+                        let prev = slot.swap(segs, Ordering::AcqRel);
+                        if segs != prev && segs > 0 {
+                            // SAFETY: `ch + 164` is `GPSSystem` channel's `bool m_pathDirty` flag (sub_1407C0188).
+                            unsafe {
+                                *(ch.wrapping_add(164) as *mut u8) = 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if !raw_dt.is_finite() || raw_dt < 0.005 {
+                let mut patched = [0u8; 64];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(dt_ctx as *const u8, patched.as_mut_ptr(), 32);
+                    *(patched.as_mut_ptr() as *mut f32) = 0.033f32;
+                }
+                return unsafe { orig(gps, patched.as_ptr() as usize) };
+            }
+        }
+    }
+    unsafe { orig(gps, dt_ctx) }
+}
+
 fn ensure_map_hooks() {
     if MAP_HOOKS_DONE.load(Ordering::Acquire) || !cvr_engine::game_build::supported() {
         return;
@@ -425,6 +476,7 @@ fn ensure_map_hooks() {
         ("WorldMap::OnTick", base + WM_ONTICK_RVA, WM_ONTICK_PROLOGUE, detour_wm_ontick as *const core::ffi::c_void, core::ptr::addr_of_mut!(ORIGINAL_WM_ONTICK)),
         ("WorldMapPreview::SetViewEnvironment", base + WM_SET_ENV_RVA, WM_SET_ENV_PROLOGUE, detour_wm_set_env as *const core::ffi::c_void, core::ptr::addr_of_mut!(ORIGINAL_WM_SET_ENV)),
         ("WorldMap::UpdateClusters", base + WM_CLUSTERS_RVA, WM_CLUSTERS_PROLOGUE, detour_wm_clusters as *const core::ffi::c_void, core::ptr::addr_of_mut!(ORIGINAL_WM_CLUSTERS)),
+        ("GPSSystem::Tick", base + GPS_TICK_RVA, GPS_TICK_PROLOGUE, detour_gps_tick as *const core::ffi::c_void, core::ptr::addr_of_mut!(ORIGINAL_GPS_TICK)),
     ];
     let mut detours = Vec::with_capacity(specs.len());
     for (name, addr, pat_str, detour, original) in specs {
@@ -892,6 +944,9 @@ pub(super) fn enter(m: &mut Menu, c: V3, r: V3, u: V3) {
     m.map.prev_btns = current_btn_mask();
     EMBED_WANTED.store(true, Ordering::Release);
     MAP_RTT_COMP.store(0, Ordering::Release);
+    for s in &GPS_LAST_SEGS {
+        s.store(0, Ordering::Release);
+    }
     MAP_CAM_DATA[14].store(0, Ordering::Release);
     MAP_CAM_LOGGED.store(false, Ordering::Release);
     cvr_render::frame_graph::set_vr_map_rtt_clamp(true);
@@ -922,6 +977,9 @@ pub(super) fn leave(m: &mut Menu) {
     }
     EMBED_WANTED.store(false, Ordering::Release);
     MAP_RTT_COMP.store(0, Ordering::Release);
+    for s in &GPS_LAST_SEGS {
+        s.store(0, Ordering::Release);
+    }
     MAP_CAM_DATA[14].store(0, Ordering::Release);
     cvr_render::frame_graph::set_vr_map_rtt_clamp(false);
     cvr_rig::vrik::vr_menu::set_map_stick_capture(false);
@@ -1535,6 +1593,167 @@ pub(super) fn dev(arg: &str) -> String {
             toggle_camera_mode(&ctrl);
             "cam_3d toggled".into()
         }
+        "gps_diag" => {
+            if ctrl.is_null() {
+                return "no ctrl".into();
+            }
+            let ptr = ctrl.instance as usize;
+            let dump_path = |slot: usize, w: &Handle| -> String {
+                let base = ptr + 536 + slot * 40;
+                let wdata = cvr_engine::code::read::<usize>(base + 16).unwrap_or(0);
+                let wcnt = cvr_engine::code::read::<u32>(base + 28).unwrap_or(0);
+                let mut wpts = Vec::new();
+                if wdata != 0 {
+                    for i in 0..wcnt.min(4) as usize {
+                        if let Some(p) = cvr_engine::code::read::<[f32; 3]>(wdata + i * 16) {
+                            wpts.push(format!("({:.0},{:.0},{:.0})", p[0], p[1], p[2]));
+                        }
+                    }
+                }
+                if w.is_null() {
+                    return format!("wpts={wcnt}[{}] widget=null", wpts.join(","));
+                }
+                let wp = w.instance as usize;
+                let vis = b(w, "IsVisible", &[]);
+                let st = s(w, "GetState", &[]);
+                let op = n(w, "GetOpacity", &[]);
+                let par = o(w, "GetParentWidget", &[]);
+                let par_op = if !par.is_null() { n(&par, "GetOpacity", &[]) } else { -1.0 };
+                let par_vis = !par.is_null() && b(&par, "IsVisible", &[]);
+                let tint = rt::call(w, "GetTintColor", &[])
+                    .map(|v| {
+                        let tv = Val::of(&v);
+                        format!("({:.2},{:.2},{:.2},{:.2})", fnum(&tv, "Red"), fnum(&tv, "Green"), fnum(&tv, "Blue"), fnum(&tv, "Alpha"))
+                    })
+                    .unwrap_or_else(|| "?".into());
+                let atlas = cvr_engine::code::read::<usize>(wp + 624).unwrap_or(0);
+                let loaded = cvr_engine::code::read::<u8>(wp + 785).unwrap_or(0);
+                let vdata = cvr_engine::code::read::<usize>(wp + 848).unwrap_or(0);
+                let vcnt = cvr_engine::code::read::<u32>(wp + 860).unwrap_or(0);
+                let vlen = cvr_engine::code::read::<f32>(wp + 864).unwrap_or(-1.0);
+                let mut vpts = Vec::new();
+                if vdata != 0 {
+                    for i in 0..vcnt.min(4) as usize {
+                        if let Some(p) = cvr_engine::code::read::<[f32; 2]>(vdata + i * 12) {
+                            vpts.push(format!("({:.0},{:.0})", p[0], p[1]));
+                        }
+                    }
+                }
+                format!(
+                    "wpts={wcnt}[{}] vis={vis} st={st} op={op:.2} par=(vis:{par_vis},op:{par_op:.2}) tint={tint} atlas={atlas:#x} ld={loaded} verts={vcnt}(len={vlen:.0})[{}]",
+                    wpts.join(","),
+                    vpts.join(",")
+                )
+            };
+            let q_w = pf(&ctrl, "gpsQuestPathWidget").map(|v| fh(&v, "widget")).unwrap_or_else(Handle::null);
+            let p_w = pf(&ctrl, "gpsPlayerTrackedPathWidget").map(|v| fh(&v, "widget")).unwrap_or_else(Handle::null);
+            let q_info = dump_path(0, &q_w);
+            let p_info = dump_path(1, &p_w);
+            let sel = pf(&ctrl, "selectedMappin").map(|v| v.handle()).unwrap_or_else(Handle::null);
+            let gps_ptr = GPS_SYS_PTR.load(Ordering::Acquire);
+            let raw_dt = f32::from_bits(GPS_RAW_DT_BITS.load(Ordering::Relaxed));
+            let gps_extra = if gps_ptr != 0 {
+                let ch0 = gps_ptr + 208;
+                let ch1 = gps_ptr + 424;
+                let dump_ch = |ch: usize| -> String {
+                    let tok = cvr_engine::code::read::<i32>(ch + 12).unwrap_or(-2);
+                    let tgt = cvr_engine::code::read::<usize>(ch + 32).unwrap_or(0);
+                    let acc = cvr_engine::code::read::<f32>(ch + 64).unwrap_or(-1.0);
+                    let rflg = cvr_engine::code::read::<u8>(ch + 68).unwrap_or(0);
+                    let rtm = cvr_engine::code::read::<f32>(ch + 72).unwrap_or(-1.0);
+                    let en = cvr_engine::code::read::<u8>(ch + 76).unwrap_or(0);
+                    let segs = cvr_engine::code::read::<u32>(ch + 108).unwrap_or(0);
+                    let prio = cvr_engine::code::read::<u8>(ch + 172).unwrap_or(0);
+                    format!("tok={tok} tgt={tgt:#x} en={en} segs={segs} acc={acc:.2} r=({rflg},{rtm:.2}) prio={prio}")
+                };
+                let nav_mgr = cvr_engine::code::read::<usize>(gps_ptr + 128).unwrap_or(0);
+                let qcnt = if nav_mgr != 0 { cvr_engine::code::read::<u32>(nav_mgr + 156).unwrap_or(0) } else { 0 };
+                let mut qst = String::new();
+                if nav_mgr != 0 && qcnt > 0 {
+                    let qbase = cvr_engine::code::read::<usize>(nav_mgr + 144).unwrap_or(0);
+                    if qbase != 0 {
+                        for qi in 0..qcnt.min(4) as usize {
+                            let qe = qbase + qi * 368;
+                            let id = cvr_engine::code::read::<u32>(qe).unwrap_or(0);
+                            let step = cvr_engine::code::read::<u32>(qe + 312).unwrap_or(0);
+                            let leg = cvr_engine::code::read::<u32>(qe + 316).unwrap_or(0);
+                            let sptr = cvr_engine::code::read::<usize>(qe + 352).unwrap_or(0);
+                            let stxt = if sptr > 0x10000 {
+                                // SAFETY: ASCII diagnostic string literal stored by engine in query + 352.
+                                unsafe { std::ffi::CStr::from_ptr(sptr as *const i8).to_string_lossy().into_owned() }
+                            } else {
+                                "-".into()
+                            };
+                            qst.push_str(&format!("#{id}(leg={leg},step={step},s={stxt}) "));
+                        }
+                    }
+                }
+                format!("gps={gps_ptr:#x} raw_dt={raw_dt:.4} ch0[{}] ch1[{}] active_q={qcnt}[{}]", dump_ch(ch0), dump_ch(ch1), qst.trim())
+            } else {
+                format!("gps=0 raw_dt={raw_dt:.4}")
+            };
+            format!("Q[{q_info}] | P[{p_info}] | {gps_extra} | sel={}", !sel.is_null())
+        }
+        rest if rest == "click_quest" || rest.starts_with("click_quest ") => {
+            if ctrl.is_null() {
+                return "no ctrl".into();
+            }
+            let c = o(&ctrl, "GetSpawnContainer", &[]);
+            if c.is_null() {
+                return "no container".into();
+            }
+            let nth: usize = rest.strip_prefix("click_quest ").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            let count = (n(&c, "GetNumChildren", &[]) as usize).min(600);
+            let mut seen = 0usize;
+            let mut chosen: Option<(usize, f64, f64, Handle)> = None;
+            for i in 0..count {
+                let w = o(&c, "GetWidgetByIndex", &[A::N(i as f64)]);
+                if w.is_null() || !b(&w, "IsVisible", &[]) {
+                    continue;
+                }
+                let mc = o(&w, "GetController", &[]);
+                if mc.is_null() {
+                    continue;
+                }
+                let can_q = rt::call_typed(&ctrl, "CanQuestTrackMappin", &["whandle:gameuiBaseWorldMapMappinController"], &[A::H(&mc)])
+                    .map(|o| Val::of(&o).bool()).unwrap_or(false);
+                if !can_q || b(&mc, "IsTracked", &[]) {
+                    continue;
+                }
+                let Some(mg) = rt::call(&w, "GetMargin", &[]) else { continue };
+                let mv = Val::of(&mg);
+                let mut wx = fnum(&mv, "left");
+                let mut wy = fnum(&mv, "top");
+                if let Some(tr) = rt::call(&w, "GetTranslation", &[]) {
+                    let tv = Val::of(&tr);
+                    wx += fnum(&tv, "X");
+                    wy += fnum(&tv, "Y");
+                }
+                if wx > 200.0 && wx < 3640.0 && wy > 200.0 && wy < 1900.0 {
+                    if seen == nth {
+                        chosen = Some((i, wx, wy, mc));
+                        break;
+                    }
+                    seen += 1;
+                }
+            }
+            let Some((idx, wx, wy, target_mc)) = chosen else {
+                return format!("no untracked visible quest pin #{nth} in bounds (found {seen})");
+            };
+            write_ink_cursor(wx as f32, wy as f32);
+            let hit = hit_test_mappin(&ctrl, wx, wy);
+            let hit_same = hit.instance == target_mc.instance;
+            rt::call(&ctrl, "SetSelectedMappin", &[A::H(&hit)]);
+            let sel_after = pf(&ctrl, "selectedMappin").map(|v| !v.handle().is_null()).unwrap_or(false);
+            let try_res = rt::call(&ctrl, "TryTrackQuestOrSetWaypoint", &[]).is_some();
+            let ptr = ctrl.instance as usize;
+            let q_pts = cvr_engine::code::read::<u32>(ptr + 564).unwrap_or(0);
+            let p_pts = cvr_engine::code::read::<u32>(ptr + 604).unwrap_or(0);
+            format!(
+                "pin#{idx}({wx:.0},{wy:.0}) hit={} hit_same={hit_same} sel={sel_after} try_call={try_res} pts=[q:{q_pts},p:{p_pts}]",
+                !hit.is_null()
+            )
+        }
         "track" => {
             track_or_waypoint(&ctrl, None);
             "track ok".into()
@@ -1575,6 +1794,7 @@ pub(super) fn detach() {
     EMBED_WANTED.store(false, Ordering::Release);
     EMBED_CTRL_PTR.store(0, Ordering::Release);
     MAP_RTT_COMP.store(0, Ordering::Release);
+    GPS_SYS_PTR.store(0, Ordering::Release);
     MAP_CAM_DATA[14].store(0, Ordering::Release);
     let old = shared_lock().take();
     drop(old);
