@@ -501,6 +501,23 @@ pub unsafe extern "C" fn cvr_grading_buf_upload(idx: u32, size: u32, src: *mut c
             return forward(idx, ship, extended.0.as_mut_ptr().cast());
         }
     }
+    if t.at(SSR_NODE_RVA)
+        && size == SSR_ENGINE_BLOCK
+        && crate::upload_registry::registered_cbv_fits(
+            idx,
+            crate::block_rewrites::SSR_FOVEATED_BYTES,
+        )
+    {
+        let mut extended = Aligned([0u8; SSR_BLOCK]);
+        if let Some(ship) = crate::block_rewrites::ssr_foveation_write(
+            size,
+            src.cast(),
+            extended.0.as_mut_ptr(),
+            t.side,
+        ) {
+            return forward(idx, ship, extended.0.as_mut_ptr().cast());
+        }
+    }
     if t.at(HISTOGRAM_UPDATE_NODE_RVA) {
         expo_upload_note(&t, size, false, csrc);
         let mut centred = Aligned([0u8; EXPO_BLOCK_MAX]);
@@ -823,9 +840,9 @@ fn log(text: &str) {
 /// The grading block GenerateTonemappingLUT uploads (688 bytes), and its node.
 const GRADE_CB_BYTES: usize = 0x2B0;
 const TONEMAP_LUT_NODE_RVA: u32 = 0xF6_0474;
-/// The SSR raymarch block (the engine's 656 bytes, grown to 704 for the merge).
+/// The SSR raymarch block (the engine's 656 bytes, grown to 704 for the merge, 720 for foveation).
 const SSR_ENGINE_BLOCK: u32 = 656;
-const SSR_BLOCK: usize = 704;
+const SSR_BLOCK: usize = 720;
 /// The fields mirrored MAIN -> the second view, one bit of CyberpunkVR_GradeMirrorMask each (bits 17-18: the LUT's
 /// scale and bias; 19-25: the descriptor indices).
 const GRADE_MIRROR_OFF: [usize; 26] = [
@@ -961,7 +978,24 @@ pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i
                 grown.0.as_mut_ptr(),
                 &mut ship,
             ) {
+                if node == SSR_NODE_RVA {
+                    ship = crate::block_rewrites::ssr_foveation_extend(
+                        grown.0.as_mut_ptr(),
+                        ship,
+                        t.side,
+                    );
+                }
                 return forward(ship, grown.0.as_mut_ptr().cast());
+            }
+            if node == SSR_NODE_RVA {
+                if let Some(fov_ship) = crate::block_rewrites::ssr_foveation_write(
+                    size,
+                    src.cast(),
+                    grown.0.as_mut_ptr(),
+                    t.side,
+                ) {
+                    return forward(fov_ship, grown.0.as_mut_ptr().cast());
+                }
             }
         }
     }

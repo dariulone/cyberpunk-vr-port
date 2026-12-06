@@ -31,6 +31,10 @@ pub const AO_FOVEATED_TAG_HI24: u32 = 0x4641_4F00; // "FAO\0"
 pub const LIGHT_BUF_BLOCK_BYTES: u32 = 192;
 pub const LIGHT_BUF_FOVEATED_BYTES: u32 = 208;
 pub const LIGHT_BUF_FOVEATED_TAG_HI24: u32 = 0x464C_4200; // "FLB\0"
+pub const SSR_BLOCK_BYTES: u32 = 656;
+pub const SSR_MERGE_BYTES: u32 = 704;
+pub const SSR_FOVEATED_BYTES: u32 = 720;
+pub const SSR_FOVEATED_TAG_HI24: u32 = 0x4653_5200; // "FSR\0"
 pub const AO_BLOCK_MAX: u32 = 1024;
 pub const EXPO_CENTRE_TAG: u32 = 0x4173_4531;
 pub const EXPO_BLOCK_MAX: u32 = 256;
@@ -48,6 +52,13 @@ pub static CyberpunkVR_DebugFoveatedAoUploads: AtomicU64 = AtomicU64::new(0);
 pub static CyberpunkVR_FoveatedLightBuffersMode: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 pub static CyberpunkVR_DebugFoveatedLightUploads: AtomicU64 = AtomicU64::new(0);
+
+/// Live switch for foveated ScreenSpaceReflections (cb6[44]):
+/// 0 = off, 1 = conservative, 2 = balanced, 3 = aggressive.
+#[no_mangle]
+pub static CyberpunkVR_FoveatedSsrMode: AtomicU32 = AtomicU32::new(0);
+#[no_mangle]
+pub static CyberpunkVR_DebugFoveatedSsrUploads: AtomicU64 = AtomicU64::new(0);
 
 /// The exports.
 #[repr(C)]
@@ -437,6 +448,119 @@ pub unsafe fn light_buffers_foveation_write(
     } else {
         None
     }
+}
+
+/// Writes ScreenSpaceReflections foveation parameters into cb6[44] (bytes 704..719) inside the same 768-byte CBV page.
+#[allow(clippy::too_many_arguments)]
+pub fn ssr_foveation_pack_row44(
+    out: &mut [u8],
+    size: u32,
+    side: i32,
+    main_is_right: bool,
+    engine_stereo_on: bool,
+    engine_stereo_rendering: bool,
+    mode: u32,
+    left_uv: [f32; 2],
+    right_uv: [f32; 2],
+    radii: [f32; 2],
+) -> u32 {
+    if (size != SSR_BLOCK_BYTES && size != SSR_MERGE_BYTES) || out.len() < SSR_FOVEATED_BYTES as usize {
+        return size;
+    }
+    if size == SSR_BLOCK_BYTES {
+        // Zero ssr_merge rows 41..43 so wide_merge's tag (row 41.w) stays 0 when ssr_merge did not run.
+        out[SSR_BLOCK_BYTES as usize..SSR_MERGE_BYTES as usize].fill(0);
+    }
+    let row = 44 * 16;
+    let stereo_active = engine_stereo_on && engine_stereo_rendering;
+    let effective_mode = if (side != 0 && side != 1) || (engine_stereo_on && !engine_stereo_rendering) {
+        0
+    } else if stereo_active && side != 0 {
+        0
+    } else {
+        mode.min(3)
+    };
+    if effective_mode == 0 {
+        put_u32(out, row, 0);
+        put_u32(out, row + 4, 0);
+        put_u32(out, row + 8, 0);
+        put_u32(out, row + 12, SSR_FOVEATED_TAG_HI24);
+        return SSR_FOVEATED_BYTES;
+    }
+    let slot_x = if stereo_active {
+        left_uv
+    } else {
+        let phys_right = (side == 0) == main_is_right;
+        if phys_right { right_uv } else { left_uv }
+    };
+    put_u32(out, row, pack_unorm16_pair(slot_x[0], slot_x[1]));
+    put_u32(out, row + 4, pack_unorm16_pair(right_uv[0], right_uv[1]));
+    put_u32(out, row + 8, pack_unorm16_pair(radii[0], radii[1]));
+    put_u32(out, row + 12, SSR_FOVEATED_TAG_HI24 | effective_mode);
+    SSR_FOVEATED_BYTES
+}
+
+/// Extends an already-populated 656- or 704-byte SSR cb6 buffer in `out` to 720 bytes with live gaze/radii/mode in cb6[44].
+///
+/// # Safety
+/// `out` has room for at least `SSR_FOVEATED_BYTES` (720) bytes, with `out[..size]` already populated.
+pub unsafe fn ssr_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
+    if (size != SSR_BLOCK_BYTES && size != SSR_MERGE_BYTES) || out.is_null() {
+        return size;
+    }
+    // SAFETY: caller provides a 720-byte aligned buffer.
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, SSR_FOVEATED_BYTES as usize) };
+    let mode = CyberpunkVR_FoveatedSsrMode.load(Ordering::Relaxed).min(3);
+    let engine_stereo_on = engine_stereo::enabled();
+    let engine_stereo_rendering = engine_stereo::rendering();
+    let skip_gaze = mode == 0
+        || (side != 0 && side != 1)
+        || (engine_stereo_on && (!engine_stereo_rendering || side != 0));
+    let (left_uv, right_uv) = if skip_gaze {
+        ([0.5, 0.5], [0.5, 0.5])
+    } else {
+        let base = [crate::foveated::eye_axis(0), crate::foveated::eye_axis(1)];
+        let resolved = crate::eye_gaze::resolve_eye_centers(base, 20.0, 20.0, 0.0, 0.0);
+        (resolved[0].unwrap_or(base[0]), resolved[1].unwrap_or(base[1]))
+    };
+    let ship = ssr_foveation_pack_row44(
+        buf,
+        size,
+        side,
+        main_is_right_eye(),
+        engine_stereo_on,
+        engine_stereo_rendering,
+        mode,
+        left_uv,
+        right_uv,
+        [0.22, 0.36],
+    );
+    if ship == SSR_FOVEATED_BYTES {
+        CyberpunkVR_DebugFoveatedSsrUploads.fetch_add(1, Ordering::Relaxed);
+    }
+    ship
+}
+
+/// Copies a 656-byte SSR cb6 upload into `out` and extends it to 720 bytes with live gaze/radii/mode in cb6[44].
+///
+/// # Safety
+/// `src` points to `size` bytes; `out` has room for at least `SSR_FOVEATED_BYTES` (720) bytes.
+pub unsafe fn ssr_foveation_write(
+    size: u32,
+    src: *const u8,
+    out: *mut u8,
+    side: i32,
+) -> Option<u32> {
+    if size != SSR_BLOCK_BYTES || src.is_null() || out.is_null() {
+        return None;
+    }
+    // SAFETY: caller provides a 720-byte aligned buffer.
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, SSR_FOVEATED_BYTES as usize) };
+    if !code::read_bytes(src as usize, &mut buf[..SSR_BLOCK_BYTES as usize]) {
+        return None;
+    }
+    let ship = unsafe { ssr_foveation_extend(out, size, side) };
+    (ship == SSR_FOVEATED_BYTES).then_some(ship)
 }
 
 /// expo_centre_write: true with the block to ship in `out` and its size in `ship`.
@@ -1192,6 +1316,57 @@ mod tests {
         assert_eq!(
             light_buffers_foveation_pack_row12(&mut buf, 160, 0, true, true, true, 2, [0.5, 0.5], [0.5, 0.5], [0.22, 0.34]),
             160
+        );
+    }
+
+    #[test]
+    fn ssr_foveation_row44_packs_stereo_and_per_eye() {
+        let mut buf = vec![0xA5u8; SSR_FOVEATED_BYTES as usize];
+        let prefix = buf[..SSR_BLOCK_BYTES as usize].to_vec();
+        let r44 = |b: &[u8], off: usize| u32::from_ne_bytes(b[704 + off..708 + off].try_into().unwrap());
+
+        // Engine stereo active (656B input): zeroes rows 41..43, packs left/right into cb6[44].xy, clamps mode at 3.
+        let ship = ssr_foveation_pack_row44(
+            &mut buf, SSR_BLOCK_BYTES, 0, true, true, true, 99, [0.30, 0.45], [0.70, 0.55], [0.22, 0.36],
+        );
+        assert_eq!(ship, SSR_FOVEATED_BYTES);
+        assert_eq!(&buf[..SSR_BLOCK_BYTES as usize], &prefix[..]);
+        assert!(buf[SSR_BLOCK_BYTES as usize..SSR_MERGE_BYTES as usize].iter().all(|&b| b == 0));
+        assert_eq!(r44(&buf, 0), pack_unorm16_pair(0.30, 0.45));
+        assert_eq!(r44(&buf, 4), pack_unorm16_pair(0.70, 0.55));
+        assert_eq!(r44(&buf, 8), pack_unorm16_pair(0.22, 0.36));
+        assert_eq!(r44(&buf, 12), SSR_FOVEATED_TAG_HI24 | 3);
+
+        // Extending a 704B ssr_merge block preserves rows 41..43 intact.
+        buf[656..704].fill(0x3C);
+        let ship = ssr_foveation_pack_row44(
+            &mut buf, SSR_MERGE_BYTES, 0, true, false, false, 2, [0.25, 0.40], [0.75, 0.60], [0.22, 0.36],
+        );
+        assert_eq!(ship, SSR_FOVEATED_BYTES);
+        assert!(buf[656..704].iter().all(|&b| b == 0x3C));
+        assert_eq!(r44(&buf, 0), pack_unorm16_pair(0.75, 0.60));
+        assert_eq!(r44(&buf, 12), SSR_FOVEATED_TAG_HI24 | 2);
+
+        // Scope/mirror (side == -1), secondary view under engine_stereo (side == 1), and mono frame (!rendering) force mode 0.
+        let _ = ssr_foveation_pack_row44(
+            &mut buf, SSR_BLOCK_BYTES, -1, true, true, true, 3, [0.30, 0.45], [0.70, 0.55], [0.22, 0.36],
+        );
+        assert_eq!(r44(&buf, 0), 0);
+        assert_eq!(r44(&buf, 12), SSR_FOVEATED_TAG_HI24);
+        let _ = ssr_foveation_pack_row44(
+            &mut buf, SSR_BLOCK_BYTES, 1, true, true, true, 3, [0.30, 0.45], [0.70, 0.55], [0.22, 0.36],
+        );
+        assert_eq!(r44(&buf, 0), 0);
+        assert_eq!(r44(&buf, 12), SSR_FOVEATED_TAG_HI24);
+        let _ = ssr_foveation_pack_row44(
+            &mut buf, SSR_BLOCK_BYTES, 0, true, true, false, 3, [0.30, 0.45], [0.70, 0.55], [0.22, 0.36],
+        );
+        assert_eq!(r44(&buf, 12), SSR_FOVEATED_TAG_HI24);
+
+        // Wrong size: untouched.
+        assert_eq!(
+            ssr_foveation_pack_row44(&mut buf, 512, 0, true, true, true, 2, [0.5, 0.5], [0.5, 0.5], [0.22, 0.36]),
+            512
         );
     }
 }

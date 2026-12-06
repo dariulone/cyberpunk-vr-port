@@ -125,7 +125,7 @@ foreach ($hash in @('3bec9b299e5c0610', '601954c7c7c00b49', 'b098a198a7565e1d', 
 # The screen-space and planar reflection twins, same reason: without them reflections are traced from the
 # wrong points. One per SSR quality's trace (tools/asym_tests/asym_ssr_shaders.py); the traces and the clear of
 # the tiles without coarse hits (c36da...) also merge the two eyes' reflections (Render/SsrWideMerge.cpp).
-foreach ($hash in @('842ab722bfe403cd', 'b86f8871454997e6', 'c827b32cf54f25fb', '8661cc86756e2ecc', '07c867b70fba5da4', 'acaedc11005a92d0', '5e01aaacc7c617d2', 'e5741046a837b9cc')) {
+foreach ($hash in @('842ab722bfe403cd', 'b86f8871454997e6', 'c827b32cf54f25fb', '8661cc86756e2ecc', '07c867b70fba5da4', 'acaedc11005a92d0', '5e01aaacc7c617d2', 'e5741046a837b9cc', '9c9679515ec51bd3')) {
     Add-File (Need (Join-Path $RepoRoot "src\Shaders\asym_ssr\$hash.dxil") "SSR shift twin $hash") "red4ext\plugins\cyberpunkvrport\shaders\asym_ssr\$hash.dxil"
 }
 # The shadow-mask twin: merges the two eyes' sun contact shadows as one wide display (Render/SsrWideMerge.cpp).
