@@ -6,7 +6,7 @@
 use super::body::{made_centre, made_half, LIVE, HANDS_MEET_SHOWN, SELF_ON_SHOWN};
 use super::loose::{penetration, LooseShapesNear, LOOSE_SHAPES_NEAR};
 use super::math::{axis_angle, compose, cross, qmul, qnorm, qrot};
-use super::near::{near_lists, NearList, NearShape, MOST_NEAR, NEAR_FRONT, NEAR_LOCK};
+use super::near::{front_if_fresh, NearList, NearShape, MOST_NEAR, NEAR_LOCK, NEAR_MAX_AGE_MS};
 use super::people::{PeopleNear, MOST_BODIES, PEOPLE_NEAR, SELF_OWNER};
 use super::px::{self, BoxGeometry, CapsuleGeometry, PxTransform};
 use super::seq::Seq;
@@ -145,6 +145,11 @@ pub unsafe fn segments(c: &FingerChain, j0: &[[f32; 3]; 4], f_: Option<&Chain7>,
                 continue;
             }
             deepest = deepest.max(depth);
+        }
+        // the gun in the other hand: a finger stops on it as on the world
+        let gun = super::held_shape::finger_depth(&ja, &jb, c.radius[s]);
+        if gun > 0.0005 {
+            deepest = deepest.max(gun);
         }
     }
     deepest
@@ -485,8 +490,7 @@ fn chain_base(c: &FingerChain) -> ([f32; 4], [f32; 3]) {
 pub unsafe fn solve_fingers(st: &Step, s: &Settings, dt_s: f64) {
     let (t0, freq) = qpc();
     let _shared = NEAR_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let front = if s.fingers != 0 { NEAR_FRONT.load(Acquire) } else { -1 };
-    let l0: Option<&NearList> = (front >= 0).then(|| &near_lists[front as usize]);
+    let l0: Option<&NearList> = if s.fingers != 0 { front_if_fresh(Some(&st.origin), NEAR_MAX_AGE_MS) } else { None };
     // ...and the people near and the loose things by the hands, posed this step, V's own body while a hand meets it and
     // the other hand while the two meet: the world's list and theirs, one list a hand
     let mut lists: [Option<&NearList>; 2] = [l0, l0];
@@ -555,9 +559,15 @@ pub unsafe fn solve_fingers(st: &Step, s: &Settings, dt_s: f64) {
         let mut want = [[0.0f32; 3]; 5];
         let mut want_yield = [[0.0f32; 3]; 5];
         let mut want_open = [[0.0f32; 3]; 5];
+        // the gun the other hand holds, for this hand's fingers (held_shape.rs): where that hand's body is after the step
+        super::held_shape::set_finger_gun(
+            super::held_shape::finger_gun(side, |o| st.valid[o].then(|| ([st.pose[o][0], st.pose[o][1], st.pose[o][2], st.pose[o][3]], [st.pose[o][4], st.pose[o][5], st.pose[o][6]])))
+                .map(|(a, q, p)| (a, q, p, side)),
+        );
         let hand = FINGER_HANDS[side].read();
         let h = hand.unwrap_or(FINGER_HAND0);
         let on = s.fingers != 0
+            && !super::body::palm_only_preview(side)
             && px::penetration().is_some()
             && l.is_some()
             && st.valid[side]
@@ -566,8 +576,7 @@ pub unsafe fn solve_fingers(st: &Step, s: &Settings, dt_s: f64) {
             && h.free
             && tick_ms().wrapping_sub(h.at) < 200
             && l.is_some_and(|l| tick_ms().wrapping_sub(l.at) < 5000);
-        if on {
-            let l = l.unwrap_or(&near_lists[0]);
+        if let Some(l) = l.filter(|_| on) {
             let hq = [st.pose[side][0], st.pose[side][1], st.pose[side][2], st.pose[side][3]];
             let mut hp = [st.pose[side][4], st.pose[side][5], st.pose[side][6]];
             // PRESSED, THE FINGERS GIVE: solved where the hand would be held by its palm alone -- moved on toward where
@@ -771,8 +780,7 @@ pub unsafe fn solve_fingers(st: &Step, s: &Settings, dt_s: f64) {
             }
             // THE EASED FINGER IN SOMETHING: out of it at once, by the least of the way to the solve that does it, eased
             // on from there
-            if on {
-                let l = l.unwrap_or(&near_lists[0]);
+            if let Some(l) = l.filter(|_| on) {
                 let in_most = finger_slack + 0.0006;
                 let c = &h.f[f];
                 let (cq, cp) = chain_base(c);

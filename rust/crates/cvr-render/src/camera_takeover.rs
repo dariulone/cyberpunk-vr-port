@@ -562,6 +562,7 @@ pub extern "C" fn cvr_device_cam_restore_fov() {
 /// TakeoverLensRelease: the takeover's objects dropped (VRRemoteCamera(0)).
 #[no_mangle]
 pub extern "C" fn cvr_takeover_lens_release() {
+    crate::camera_owner::cvr_patch_fast_disarm();
     let rt = rt();
     LENS_WRITTEN_VALID.store(false, Relaxed);
     let lens = r(rt.lens_comp).swap(0, Relaxed);

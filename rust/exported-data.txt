@@ -2760,3 +2760,5 @@ CyberpunkVR_FixedVrsCensus
 CyberpunkVR_RateFoveation
 CyberpunkVR_RateFoveationCounts
 CyberpunkVR_RateFoveationProbe
+CyberpunkVR_GazeOnDisplayCentre
+CyberpunkVR_HiddenAreaStereoDepth

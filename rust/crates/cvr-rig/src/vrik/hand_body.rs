@@ -597,6 +597,8 @@ pub unsafe extern "C" fn VRHandStopModel(_this: *mut c_void, frame: *mut Frame, 
     let side = if right != 0 { 1 } else { 0 };
     if !active {
         g_VRHandStopValid[side] = 0;
+        g_VRHandRotLockOn[side] = 0;
+        super::arm::set_rel_stop(side, None);
         put(out, true);
         return;
     }

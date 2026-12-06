@@ -11,7 +11,8 @@ endif()
 get_filename_component(CVR_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 find_program(CVR_CARGO cargo HINTS "$ENV{USERPROFILE}/.cargo/bin" REQUIRED)
 set(CVR_RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo")
-set(CVR_RUST_LIB "${CVR_RUST_TARGET_DIR}/release/cvr_rust.lib")
+set(CVR_RUST_PROFILE "release" CACHE STRING "Cargo profile for cvr-ffi (release or release-fast)")
+set(CVR_RUST_LIB "${CVR_RUST_TARGET_DIR}/${CVR_RUST_PROFILE}/cvr_rust.lib")
 
 # The redscript release whose compiler ships beside the plugin (CMakeLists.txt's CVR_REDSCRIPT_TAG), for the log.
 if(DEFINED CVR_REDSCRIPT_TAG)
@@ -34,11 +35,11 @@ else()
 endif()
 add_custom_target(cvr_rust_build ALL
     COMMAND ${CMAKE_COMMAND} -E env CVR_REDSCRIPT_VERSION=${CVR_RUST_REDSCRIPT_VERSION} ${CVR_RUST_DXC_ENV}
-            ${CVR_CARGO} build --release --locked -p cvr-ffi ${CVR_RUST_FEATURE_ARGS}
+            ${CVR_CARGO} build --profile ${CVR_RUST_PROFILE} --locked -p cvr-ffi ${CVR_RUST_FEATURE_ARGS}
             --manifest-path "${CVR_REPO_ROOT}/rust/Cargo.toml" --target-dir "${CVR_RUST_TARGET_DIR}"
     BYPRODUCTS ${CVR_RUST_LIB}
     WORKING_DIRECTORY "${CVR_REPO_ROOT}/rust"
-    COMMENT "cargo: cvr_rust.lib"
+    COMMENT "cargo: cvr_rust.lib (${CVR_RUST_PROFILE})"
     VERBATIM
 )
 add_library(cvr_rust STATIC IMPORTED GLOBAL)

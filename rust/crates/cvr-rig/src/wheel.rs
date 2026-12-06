@@ -312,6 +312,33 @@ pub struct WheelTrackingFrame {
     pub head_valid: bool,
 }
 
+impl WheelTrackingFrame {
+    /// Remove the room-space body-turn offset (`taken`, radians CCW about OpenXR +Y) that PatchCamera already
+    /// subtracted from the vehicle view base, bringing `head_orientation` and `head_position` back into cabin-facing
+    /// coordinates so steering and bike body lean are never inverted after entering a vehicle without recentering.
+    pub fn undo_room_yaw(&mut self, taken: f32) {
+        if !taken.is_finite() || taken.abs() <= 1e-4 {
+            return;
+        }
+        let half = -taken * 0.5;
+        let (sy, cy) = (cvr_body::cmath::sin(half), cvr_body::cmath::cos(half));
+        let q = self.head_orientation;
+        self.head_orientation = Quat {
+            x: cy * q.x + sy * q.z,
+            y: cy * q.y + sy * q.w,
+            z: cy * q.z - sy * q.x,
+            w: cy * q.w - sy * q.y,
+        };
+        let (s, c) = (cvr_body::cmath::sin(-taken), cvr_body::cmath::cos(-taken));
+        let p = self.head_position;
+        self.head_position = Vec3 {
+            x: p.x * c + p.z * s,
+            y: p.y,
+            z: -p.x * s + p.z * c,
+        };
+    }
+}
+
 impl Default for WheelTrackingFrame {
     fn default() -> Self {
         WheelTrackingFrame {
@@ -636,5 +663,42 @@ mod tests {
         assert_eq!(wheel_gamepad_axis(0.0, 0.35, 0.9), 0.0);
         assert!((wheel_gamepad_axis(1.0, 0.35, 0.9) - 0.9).abs() < 1e-6);
         assert!((wheel_gamepad_axis(-0.5, 0.6, 0.9) + 0.625).abs() < 1e-6, "an invalid profile falls back");
+    }
+
+    #[test]
+    fn room_turn_without_recenter_keeps_steering_uninverted() {
+        // Player physically turned by `taken` (0, 90, 180, -90 deg) in OpenXR tracking space before entering a car
+        // without recentering: PatchCamera cancels `taken` visually, so `undo_room_yaw(taken)` must yield identical
+        // non-inverted steering for 2-hand, 1-hand top, and 1-hand side grips.
+        for &taken_deg in &[0.0f32, 90.0, 180.0, -90.0] {
+            let taken = taken_deg.to_radians();
+            let q_room = Quat { x: 0.0, y: (taken * 0.5).sin(), z: 0.0, w: (taken * 0.5).cos() };
+
+            // 1. Two hands turning wheel +45 deg clockwise (right turn)
+            let mut w2 = TrackedWheelSteering::default();
+            for (seq, d) in [0.0f32, 15.0, 30.0, 45.0].into_iter().enumerate() {
+                let (r, l) = pair(d);
+                let mut f = frame(r, l, 3, (seq + 1) as u64);
+                f.head_orientation = q_room;
+                f.undo_room_yaw(taken);
+                w2.update(3, &f, f.stamp_us, 0.19, 160.0, 0.0, 0.0, f32::NAN, f32::NAN, false, 0.0);
+            }
+            assert!((w2.angle() - 45.0).abs() < 0.1, "2H taken={taken_deg}: got {}", w2.angle());
+
+            // 2. One hand at top of rim (12 o'clock) turning +20 deg clockwise (right) and -20 deg (left)
+            let mut w_top = TrackedWheelSteering::default();
+            for (seq, deg) in [0.0f32, 20.0, -20.0].into_iter().enumerate() {
+                let a = deg.to_radians();
+                let mut f = frame(WheelPoint { x: 0.19 * a.sin(), y: 0.19 * a.cos() }, WheelPoint::default(), 1, (seq + 1) as u64);
+                f.head_orientation = q_room;
+                f.undo_room_yaw(taken);
+                w_top.update(1, &f, f.stamp_us, 0.19, 90.0, 0.0, 0.0, core::f32::consts::FRAC_PI_2, f32::NAN, false, 0.0);
+                if seq == 1 {
+                    assert!((w_top.angle() - 20.0).abs() < 0.2, "1H-top right taken={taken_deg}: got {}", w_top.angle());
+                } else if seq == 2 {
+                    assert!((w_top.angle() + 20.0).abs() < 0.2, "1H-top left taken={taken_deg}: got {}", w_top.angle());
+                }
+            }
+        }
     }
 }

@@ -85,7 +85,7 @@
         "$storage": "string",
         "$value": "maelstrom"
        },
-       "motionBlurScale": 0,
+       "motionBlurScale": 1,
        "name": {
         "$type": "CName",
         "$storage": "string",
@@ -96,7 +96,7 @@
         "navmeshImpact": "Ignored"
        },
        "numInstances": 0,
-       "objectTypeID": "ROT_Static",
+       "objectTypeID": "ROT_Weapon",
        "order": 0,
        "overrideMeshNavigationImpact": 1,
        "parentTransform": null,
@@ -168,7 +168,7 @@
       "$storage": "string",
       "$value": "maelstrom"
      },
-     "motionBlurScale": 0,
+     "motionBlurScale": 1,
      "name": {
       "$type": "CName",
       "$storage": "string",
@@ -179,7 +179,7 @@
       "navmeshImpact": "Ignored"
      },
      "numInstances": 0,
-     "objectTypeID": "ROT_Static",
+     "objectTypeID": "ROT_Weapon",
      "order": 0,
      "overrideMeshNavigationImpact": 1,
      "parentTransform": null,

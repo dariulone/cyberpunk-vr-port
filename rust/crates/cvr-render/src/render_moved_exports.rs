@@ -2542,9 +2542,9 @@ pub static mut CyberpunkVR_HudPoseDebug: crate::hud_frame::PoseDebug = unsafe { 
 // src/Stereo/Grading.cpp: the camera blocks uploaded, with the node and the side, in a ring (grading_uploads.rs).
 #[no_mangle]
 pub static mut CyberpunkVR_DebugCamBlocks: [crate::grading_uploads::CamBlockNote; 64] = unsafe { core::mem::zeroed() };
-// src/Stereo/NodeDispatch.cpp: the render-mask bits the second view is granted (0, 1 and 11).
+// src/Stereo/NodeDispatch.cpp: the render-mask bits the second view and optics camera are granted (0, 1, 11 and 20 ForwardNoTXAA).
 #[no_mangle]
-pub static CyberpunkVR_RenderMaskGrant: AtomicU32 = AtomicU32::new((1 << 0) | (1 << 1) | (1 << 11));
+pub static CyberpunkVR_RenderMaskGrant: AtomicU32 = AtomicU32::new((1 << 0) | (1 << 1) | (1 << 11) | (1 << 20));
 // src/Stereo/Profiler.cpp: the node timeline's ring (stereo_profiler.rs writes it; tools/hitch_tests/node_timeline.py).
 #[no_mangle]
 pub static mut CyberpunkVR_NodeTimelineRing: [crate::stereo_profiler::ProfSpan; crate::stereo_profiler::SPAN_COUNT as usize] =

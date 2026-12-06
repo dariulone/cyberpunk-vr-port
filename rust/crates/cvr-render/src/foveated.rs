@@ -423,6 +423,60 @@ pub unsafe extern "C" fn cvr_foveated_delay_update(d: *mut SettingsDelay, now: u
     }
 }
 
+fn le_u16(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
+}
+fn le_u32(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+
+/// Returns `true` when a PE image's `IMAGE_EXPORT_DIRECTORY.Name` is `"nvngx_dlss.dll"` (identifying DLSS Super
+/// Resolution across `nvngx_dlss.dll`, NGX OTA `.bin` modules, and custom overrides).
+pub fn pe_export_name_is_dlss_sr<'a>(mut read_at: impl FnMut(usize, usize) -> Option<&'a [u8]>) -> bool {
+    let mut check = || -> Option<bool> {
+        let dos = read_at(0, 64)?;
+        if dos.len() < 64 || le_u16(dos, 0)? != 0x5A4D {
+            return Some(false);
+        }
+        let pe = le_u32(dos, 0x3C)? as usize;
+        let coff = read_at(pe, 24)?;
+        if coff.len() < 24 || le_u32(coff, 0)? != 0x0000_4550 {
+            return Some(false);
+        }
+        let opt = read_at(pe.checked_add(24)?, usize::from(le_u16(coff, 20)?).min(240))?;
+        let (size_of_image, exp_rva, exp_size) = match le_u16(opt, 0)? {
+            0x020B if opt.len() >= 120 => (le_u32(opt, 56)?, le_u32(opt, 112)?, le_u32(opt, 116)?),
+            0x010B if opt.len() >= 104 => (le_u32(opt, 56)?, le_u32(opt, 96)?, le_u32(opt, 100)?),
+            _ => return Some(false),
+        };
+        if exp_rva == 0 || exp_size < 40 || exp_rva.checked_add(40)? > size_of_image {
+            return Some(false);
+        }
+        let exp = read_at(exp_rva as usize, 40)?;
+        if exp.len() < 40 {
+            return Some(false);
+        }
+        let name_rva = le_u32(exp, 12)? as usize;
+        let image_size = size_of_image as usize;
+        if name_rva == 0 || name_rva >= image_size || (image_size - name_rva).min(64) < 15 {
+            return Some(false);
+        }
+        let name = read_at(name_rva, 15)?;
+        Some(name.len() >= 15 && name[14] == 0 && name[..14].eq_ignore_ascii_case(b"nvngx_dlss.dll"))
+    };
+    check().unwrap_or(false)
+}
+
+/// Returns `true` when `path` points to the game's shipped `\bin\x64\nvngx_dlss.dll`.
+pub fn is_shipped_game_dlss_path(path: &str) -> bool {
+    let suffix = b"\\bin\\x64\\nvngx_dlss.dll";
+    let bytes = path.as_bytes();
+    bytes.len() >= suffix.len()
+        && bytes[bytes.len() - suffix.len()..].iter().zip(suffix).all(|(&a, &b)| {
+            (if a == b'/' { b'\\' } else { a }).eq_ignore_ascii_case(&b)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +580,46 @@ mod tests {
         assert_eq!(compute_crop_step(false, prev, saccade), (true, true, true, [0.0, 0.0]));
 
         assert_eq!(compute_crop_step(true, prev, small), (true, true, false, [0.0, 0.0]));
+    }
+
+    #[test]
+    fn pe_export_name_and_shipped_path_identify_dlss_sr_overrides() {
+        let make_pe64 = |name: &[u8], exp_rva: u32, name_rva: u32| -> Vec<u8> {
+            let total = name_rva as usize + name.len();
+            let mut b = vec![0u8; total.max(0x280)];
+            b[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+            b[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            b[0x80..0x84].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+            b[0x80 + 20..0x80 + 22].copy_from_slice(&240u16.to_le_bytes());
+            b[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+            b[0x98 + 56..0x98 + 60].copy_from_slice(&(total as u32).to_le_bytes());
+            b[0x98 + 112..0x98 + 116].copy_from_slice(&exp_rva.to_le_bytes());
+            b[0x98 + 116..0x98 + 120].copy_from_slice(&40u32.to_le_bytes());
+            if (exp_rva as usize) + 16 <= b.len() {
+                b[exp_rva as usize + 12..exp_rva as usize + 16].copy_from_slice(&name_rva.to_le_bytes());
+            }
+            if (name_rva as usize) + name.len() <= b.len() {
+                b[name_rva as usize..name_rva as usize + name.len()].copy_from_slice(name);
+            }
+            b
+        };
+        let check = |b: &[u8]| pe_export_name_is_dlss_sr(|off, len| b.get(off..off.checked_add(len)?));
+        assert!(check(&make_pe64(b"nvngx_dlss.dll\0", 0x200, 0x240)));
+        assert!(check(&make_pe64(b"NVNGX_DLSS.DLL\0", 0x200, 0x240)));
+        for other in [b"nvngx_dlssd.dll\0".as_slice(), b"nvngx_dlssg.dll\0", b"sl.dlss.dll\0", b"nvngx_dlss.dll_x\0"] {
+            assert!(!check(&make_pe64(other, 0x200, 0x240)));
+        }
+        assert!(!check(&make_pe64(b"nvngx_dlss.dll\0", 0, 0x240)));
+        let mut bad = make_pe64(b"nvngx_dlss.dll\0", 0x200, 0x240);
+        bad[0x200 + 12..0x200 + 16].copy_from_slice(&0x900u32.to_le_bytes());
+        assert!(!check(&bad));
+        bad[0x98 + 112..0x98 + 116].copy_from_slice(&0x900u32.to_le_bytes());
+        assert!(!check(&bad));
+        let valid = make_pe64(b"nvngx_dlss.dll\0", 0x200, 0x240);
+        assert!(!check(&[]) && !check(&valid[..32]) && !check(&valid[..0x80 + 20]));
+        assert!(is_shipped_game_dlss_path(r"C:\Games\Cyberpunk 2077\bin\x64\nvngx_dlss.dll"));
+        assert!(is_shipped_game_dlss_path("D:/Cyberpunk 2077/BIN/X64/NVNGX_DLSS.DLL"));
+        assert!(!is_shipped_game_dlss_path(r"C:\ProgramData\NVIDIA\NGX\models\dlss\versions\1\files\160_E658700.bin"));
+        assert!(!is_shipped_game_dlss_path(r"C:\DLSS\nvngx_dlss.dll"));
     }
 }

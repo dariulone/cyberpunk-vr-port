@@ -46,7 +46,8 @@ import ham_shaders as ham
 import dxil_container as dc
 
 GLOBAL, ROW_SCREEN = 0, 3            # b0: the global block, row 3 .xy = render width, height
-CAMERA, ROW_INVERSE, ROW_EYE, ROW_FORWARD = 1, 4, 36, 41   # b1: the camera block (Render/StereoShaderCamera.hpp)
+CAMERA, ROW_INVERSE, ROW_PROJ_Z, ROW_EYE, ROW_FORWARD = 1, 4, 10, 36, 41   # b1: camera block (row 10.zw = P22, P23)
+SHARED, ROW_DEPTH_LIN, ROW_DEPTH_FLIP = 12, 25, 26   # b12: SharedPixelConsts linearize (a, b) and reverse-Z (-1, 1)
 ROW_VIEW_SIZE = 47                   # b1 row 47.xy: the view's pixel size (Stereo/ViewConstants.cpp camcb_note)
 DEF = re.compile(r'(?m)^  (%[\w.]+) = (.*)$')
 
@@ -154,6 +155,97 @@ def view_ray(q, b0, b1, sv, forward):
     return L
 
 
+def fix_reverse_z_depth(ir, b1):
+    """Replace `(-raw + 1) * a + b` depth linearization (b12 rows 26/25) with exact `(raw - P22) / P23` from b1[10].
+
+    Under reverse-Z at ~3 km (raw ~ 5e-6), `1.0 - raw` loses 18 bits of float32 mantissa and `(-49.999939) + 50.0`
+    adds a ~13 m bias, quantizing distant scene depth into ~35 m staircases that shift with camera yaw/pitch and
+    flip soft-particle fade sharply between 0 and 1 across distant buildings."""
+    b12s = re.findall(r'(?m)^  (%\d+) = call %dx\.types\.Handle @dx\.op\.createHandle\(i32 57, i8 2, i32 \d+, i32 '
+                      + str(SHARED) + r', i1 false\)', ir)
+    if len(b12s) != 1:
+        return ir, 0
+    b12 = b12s[0]
+    defs = {k: v for k, v in DEF.findall(ir)}
+    l26 = set(loads(ir, b12, ROW_DEPTH_FLIP))
+    l25 = set(loads(ir, b12, ROW_DEPTH_LIN))
+    if not l26 or not l25:
+        return ir, 0
+
+    def extracted_from(load_set, comp):
+        out = set()
+        for k, v in defs.items():
+            m = re.fullmatch(r'extractvalue %dx\.types\.CBufRet\.f32 (%\d+), ' + str(comp) + r'(\s*;.*)?', v)
+            if m and m.group(1) in load_set:
+                out.add(k)
+        return out
+
+    c0s = extracted_from(l26, 0)
+    c1s = extracted_from(l26, 1)
+    as_ = extracted_from(l25, 0)
+    bs_ = extracted_from(l25, 1)
+
+    def binop(op, s):
+        m = re.match(rf'{op} (?:fast )?float (%[\w.]+), (%[\w.]+)(\s*;.*)?$', s)
+        return (m.group(1), m.group(2)) if m else None
+
+    m1_map = {}
+    for k, v in defs.items():
+        p = binop('fmul', v)
+        if p:
+            if p[0] in c0s:
+                m1_map[k] = (p[0], p[1])
+            elif p[1] in c0s:
+                m1_map[k] = (p[1], p[0])
+    a1_map = {}
+    for k, v in defs.items():
+        p = binop('fadd', v)
+        if p:
+            if p[0] in m1_map and p[1] in c1s:
+                a1_map[k] = m1_map[p[0]]
+            elif p[1] in m1_map and p[0] in c1s:
+                a1_map[k] = m1_map[p[1]]
+    m2_map = {}
+    for k, v in defs.items():
+        p = binop('fmul', v)
+        if p:
+            if p[0] in a1_map and p[1] in as_:
+                m2_map[k] = a1_map[p[0]]
+            elif p[1] in a1_map and p[0] in as_:
+                m2_map[k] = a1_map[p[1]]
+
+    sites = 0
+    for k, v in list(defs.items()):
+        p = binop('fadd', v)
+        if not p:
+            continue
+        if p[0] in m2_map and p[1] in bs_:
+            c0, raw = m2_map[p[0]]
+        elif p[1] in m2_map and p[0] in bs_:
+            c0, raw = m2_map[p[1]]
+        else:
+            continue
+        q = '%%dp%d.' % sites
+        old_rhs = v.split(';')[0].strip()
+        repl = '\n'.join([
+            f'  {q}p = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle {b1}, i32 {ROW_PROJ_Z})',
+            f'  {q}p22 = extractvalue %dx.types.CBufRet.f32 {q}p, 2',
+            f'  {q}p23 = extractvalue %dx.types.CBufRet.f32 {q}p, 3',
+            f'  {q}rev = fcmp olt float {c0}, 0.000000e+00',
+            f'  {q}pos = fcmp ogt float {q}p23, 0.000000e+00',
+            f'  {q}ok = and i1 {q}rev, {q}pos',
+            f'  {q}num = fsub float {raw}, {q}p22',
+            f'  {q}ex = fdiv float {q}num, {q}p23',
+            f'  {q}old = {old_rhs}',
+            f'  {k} = select i1 {q}ok, float {q}ex, float {q}old',
+        ])
+        ir, n = re.subn(r'(?m)^  ' + re.escape(k) + r' = fadd .*$', lambda _m, r=repl: r, ir, count=1)
+        if n != 1:
+            raise RuntimeError('depth linearize %s not rewritten' % k)
+        sites += 1
+    return ir, sites
+
+
 def patch(ir):
     """Returns (ir, kind, number of forward loads rewritten)."""
     b0, b1 = handle(ir, GLOBAL), handle(ir, CAMERA)
@@ -200,7 +292,9 @@ def patch(ir):
                 out.append(pat.sub(q + 'v%d' % k, code) + sep + comment)
             tail = ''.join(out)
         ir = head + insert + tail
-    return ir, '+'.join(sorted(kinds)), len(forward)
+    ir, dsites = fix_reverse_z_depth(ir, b1)
+    label = '+'.join(sorted(kinds)) + (f'+depth({dsites})' if dsites else '')
+    return ir, label, len(forward)
 
 
 def build(original):

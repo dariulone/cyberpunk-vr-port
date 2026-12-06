@@ -27,7 +27,7 @@ use super::lobby_rtti::{self as rt, A};
 use crate::script_call::{call_native, method, Ret, Value};
 use cvr_host::log;
 use red4ext_abi::cname::CName;
-use red4ext_abi::handle::Handle;
+use red4ext_abi::handle::{Handle, WeakHandle};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -212,6 +212,10 @@ struct WeaponBody {
     key: Option<u64>,
     parts: Option<Vec<[f32; 6]>>,
     parts_at: f64,
+    /// its exact shape (physhands held_shape.rs) when the file has it, for which magazine out of it, and when read
+    exact: Option<std::sync::Arc<cvr_physhands::part_shape::Compound>>,
+    exact_for: Option<Option<u64>>,
+    exact_at: f64,
     frame: Option<[f32; 7]>,
     frame_at: f64,
     side: i32,
@@ -244,10 +248,10 @@ struct State {
     pub skip: [bool; 2],
     /// the hands have PhysX bodies of their own (VRHandCollision's 64)
     pub phys: bool,
-    // the weapon
-    pub last_w: Handle,
+    // the weapon (held weakly so this cache never keeps a gameweaponObject alive past engine teardown)
+    pub last_w: WeakHandle,
     w_miss: u32,
-    slot_comp: Handle,
+    slot_comp: WeakHandle,
     slot_ent: Option<u64>,
     wgn: usize,
     slot_holder: Option<i32>,
@@ -260,8 +264,8 @@ struct State {
     ranged_answer: bool,
     ranged_wait: u32,
     wb: WeaponBody,
-    // the body's capsule components, kept off
-    vb_comps: Vec<Handle>,
+    // the body's capsule components, kept off (held weakly)
+    vb_comps: Vec<WeakHandle>,
     vb_scan_at: f64,
     vb_wanted: Option<bool>,
     vb_empty_at: f64,
@@ -288,6 +292,8 @@ struct State {
 // SAFETY: the handles are made, used and dropped on the game's main thread, where the mechanics tick.
 unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// The development switch `gun exact off`: the gun in a hand met by its boxes again instead of its exact shape.
+pub(in crate::mechanics) static EXACT_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl State {
     fn new() -> State {
@@ -301,9 +307,9 @@ impl State {
             px: [None; 2],
             skip: [true; 2],
             phys: false,
-            last_w: Handle::null(),
+            last_w: WeakHandle::null(),
             w_miss: 0,
-            slot_comp: Handle::null(),
+            slot_comp: WeakHandle::null(),
             slot_ent: None,
             wgn: 0,
             slot_holder: None,
@@ -436,24 +442,38 @@ impl State {
         const W_GIVE_UP: u32 = 30;
         let pl = player();
         if pl.is_null() {
-            self.last_w = Handle::null();
+            self.last_w = WeakHandle::null();
             self.w_miss = 0;
             return Handle::null();
         }
         let w = active_weapon(&pl);
+        // a gun let go of (gun_flight.rs) is on no hand's body while it flies or lies; caught, carried or hanging from
+        // its slide it is on the hand that has it (holder_of: gun_flight's hand) -- the game keeps it in its slot all
+        // the while. Taken for none, a gun handed to the left hand was met by no shape, and the right hand went
+        // through it
+        if super::gun_flight::active_is_loose(&w) {
+            self.w_miss = 0;
+            if super::gun_flight::held_by().is_some() && !w.is_null() {
+                self.last_w = WeakHandle::from_handle(&w);
+                return w;
+            }
+            self.last_w = WeakHandle::null();
+            return Handle::null();
+        }
         if !w.is_null() {
-            self.last_w = w.clone();
+            self.last_w = WeakHandle::from_handle(&w);
             self.w_miss = 0;
             return w;
         }
-        if !self.last_w.is_null() {
-            if world_pos(&self.last_w).is_some() {
+        if !self.last_w.ref_count.is_null() {
+            let cached = self.last_w.lock();
+            if !cached.is_null() && world_pos(&cached).is_some() {
                 self.w_miss += 1;
                 if self.w_miss < W_GIVE_UP {
-                    return self.last_w.clone();
+                    return cached;
                 }
             }
-            self.last_w = Handle::null();
+            self.last_w = WeakHandle::null();
             self.w_miss = 0;
         }
         Handle::null()
@@ -469,33 +489,40 @@ impl State {
         }
         let w = self.held_weapon();
         if w.is_null() {
-            self.slot_comp = Handle::null();
+            self.slot_comp = WeakHandle::null();
             self.slot_ent = None;
             return 0;
         }
         if self.frame().is_none() {
             return 0;
         }
-        let key = entity_hash(&w);
+        let key = weapon_id(&w);
         if key != self.slot_ent {
-            self.slot_comp = Handle::null();
+            self.slot_comp = WeakHandle::null();
             self.slot_ent = key;
         }
-        if self.slot_comp.is_null() {
-            for c in crate::engine_objects::entity_components(&w) {
-                let class = m::<u64>(&c, "GetClassName", &[]).map(name_text).unwrap_or_default();
-                if class.contains("SlotComponent") && slot_transform(&c, d.silver[0].slot).is_some() {
-                    self.slot_comp = c;
-                    break;
-                }
-            }
-            if self.slot_comp.is_null() {
+        let mut sc = self.slot_comp.lock();
+        if sc.is_null() {
+            // THE SLOT COMPONENTS PICKED OUT NATIVELY. vrp_barrel is on 13 weapons (12 handguns and the Overture); with
+            // any other gun or a blade drawn nothing answers, and every frame walked all of the weapon's components
+            // asking each its GetClassName (a script call and a String apiece). They are now picked out by the class
+            // on the object (entity_components_of: entSlotComponent or derived, the only class whose name holds
+            // "SlotComponent", in the entity's own order), a walk of pointers; only those few are asked for the slot.
+            // Still every frame until one answers, so a slot component that arrives after the draw (or with another
+            // appearance on the same entity) is found on the same frame as before.
+            sc = crate::engine_objects::entity_components_of(&w, CName::hashed("entSlotComponent"))
+                .into_iter()
+                .find(|c| slot_transform(c, d.silver[0].slot).is_some())
+                .unwrap_or_else(Handle::null);
+            if sc.is_null() {
+                self.slot_comp = WeakHandle::null();
                 return 0;
             }
+            self.slot_comp = WeakHandle::from_handle(&sc);
         }
         let mut n = 0;
         for c in &d.silver {
-            if slot_transform(&self.slot_comp, c.slot).is_some() {
+            if slot_transform(&sc, c.slot).is_some() {
                 n += 1;
                 if !full {
                     break;
@@ -515,14 +542,14 @@ impl State {
             self.slot_holder_for = None;
             return None;
         }
-        let wid = entity_hash(&w)?;
+        let wid = weapon_id(&w)?;
         if self.slot_holder_for == Some(wid) {
             return self.slot_holder;
         }
         let mut found = None;
         for (side, slot) in [(1, "AttachmentSlots.WeaponRight"), (0, "AttachmentSlots.WeaponLeft")] {
             let item = super::belt::in_slot(&pl, slot);
-            if !item.is_null() && entity_hash(&item) == Some(wid) {
+            if !item.is_null() && weapon_id(&item) == Some(wid) {
                 found = Some(side);
                 break;
             }
@@ -539,6 +566,12 @@ impl State {
         // the grip's model place is no longer written (the weapon's capsules moved to their own bones): these distances
         // are from the player's feet, as main's
         let dist = |v: Option<V3>| v.map_or(-1.0, |v| len(&v));
+        // a loose gun (gun_flight.rs) is held by the hand that has it, by its grip or its slide, and by none while it flies
+        // or lies: the game keeps it in its slot all the while, and the other hand met no gun, or one where it was not
+        let last_w = self.last_w.lock();
+        if super::gun_flight::active_is_loose(&last_w) {
+            return super::gun_flight::held_by().map(|s| s as i32);
+        }
         if let Some(s) = self.holder_from_slot() {
             self.holder_side = Some(s);
             self.holder_ent = self.slot_ent;
@@ -568,7 +601,7 @@ impl State {
     }
     /// Whether the weapon in the hand is a gun. Asked again until it says yes: one just drawn answers no for a few frames.
     pub fn weapon_ranged(&mut self, w: &Handle) -> bool {
-        let key = entity_hash(w);
+        let key = weapon_id(w);
         if key != self.ranged_key {
             self.ranged_key = key;
             self.ranged_answer = false;
@@ -586,6 +619,7 @@ impl State {
         self.ranged_answer
     }
     fn weapon_body_clear(&mut self) {
+        cvr_rig::vrik::physhands::held_shape::clear();
         if self.wb.side >= 0 {
             // SAFETY: the physics hands' script-side staging.
             unsafe { cvr_rig::vrik::physhands::api::set_weapon(self.wb.side as usize, 0, Some(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])) };
@@ -605,7 +639,7 @@ impl State {
             return;
         };
         let now = clock();
-        let key = entity_hash(&w);
+        let key = weapon_id(&w);
         if key != self.wb.key {
             self.wb = WeaponBody { key, parts_at: -10.0, frame_at: -10.0, side: self.wb.side, sent_at: self.wb.sent_at, said: self.wb.said.take(), last: self.wb.last, ..WeaponBody::default() };
         }
@@ -640,17 +674,44 @@ impl State {
             self.wb.frame_at = now;
         }
         let Some(f) = self.wb.frame else { return };
+        // THE GUN AS IT IS (physhands held_shape.rs) in place of its boxes when the file has its meshes' shapes: read again
+        // every couple of seconds (what is mounted can change) and when its magazine goes out or comes in (the magazine's
+        // mesh stays, hidden by its bones' scale: taken off the shape while the magazine is out)
+        let out = super::reload::magazine_out(&w);
+        let off = EXACT_OFF.load(std::sync::atomic::Ordering::Relaxed);
+        if self.wb.exact_for != Some(out) || now - self.wb.exact_at > 2.0 || off == self.wb.exact.is_some() {
+            let was = self.wb.exact.as_ref().map(|e| e.parts.len());
+            self.wb.exact = if off { None } else { super::loose_hands::exact_shape_without(&w, out).map(std::sync::Arc::new) };
+            let n = self.wb.exact.as_ref().map(|e| e.parts.len());
+            if self.wb.exact_for != Some(out) || n != was {
+                cvr_host::vlog!("[HandColl] the gun's exact shape: {:?} parts{}\n", n, if out.is_some() { ", its magazine out" } else { "" });
+            }
+            (self.wb.exact_for, self.wb.exact_at, self.wb.sent_at) = (Some(out), now, -10.0);
+        }
         if self.wb.side != holder {
             self.weapon_body_clear();
+            // the gun's frame was measured in the other hand's bone
+            (self.wb.frame, self.wb.frame_at) = (None, -10.0);
         }
         if self.wb.side != holder || now - self.wb.sent_at > 0.5 {
-            let parts = self.wb.parts.as_ref().expect("checked");
-            for (i, b) in parts.iter().enumerate() {
-                // SAFETY: the physics hands' script-side staging.
-                unsafe { cvr_rig::vrik::physhands::api::set_weapon_part(holder as usize, i, &[b[0], b[2], b[4]], &[b[1], b[3], b[5]]) };
+            let frame = [f[3], f[4], f[5], f[6], f[0], f[1], f[2]];
+            match &self.wb.exact {
+                Some(exact) => {
+                    // SAFETY: the physics hands' script-side staging; no boxes, the frame kept.
+                    unsafe { cvr_rig::vrik::physhands::api::set_weapon(holder as usize, 0, Some(&frame)) };
+                    cvr_rig::vrik::physhands::held_shape::set(holder as usize, &frame, exact.clone());
+                }
+                None => {
+                    cvr_rig::vrik::physhands::held_shape::clear();
+                    let parts = self.wb.parts.as_ref().expect("checked");
+                    for (i, b) in parts.iter().enumerate() {
+                        // SAFETY: the physics hands' script-side staging.
+                        unsafe { cvr_rig::vrik::physhands::api::set_weapon_part(holder as usize, i, &[b[0], b[2], b[4]], &[b[1], b[3], b[5]]) };
+                    }
+                    // SAFETY: as above; the frame as VRPhysHandWeapon passes it (turn x y z w, then the place).
+                    unsafe { cvr_rig::vrik::physhands::api::set_weapon(holder as usize, parts.len() as i32, Some(&frame)) };
+                }
             }
-            // SAFETY: as above; the frame as VRPhysHandWeapon passes it (turn x y z w, then the place).
-            unsafe { cvr_rig::vrik::physhands::api::set_weapon(holder as usize, parts.len() as i32, Some(&[f[3], f[4], f[5], f[6], f[0], f[1], f[2]])) };
             self.wb.side = holder;
             self.wb.sent_at = now;
         }
@@ -732,7 +793,7 @@ impl State {
             if !pl.is_null() && nat::<bool>("VRShouldScanBodyCapsules", &[Value::Handle(&pl)]) != Some(false) {
                 for c in crate::engine_objects::entity_components(&pl) {
                     if component_name(&c).contains("VRPortBody_") {
-                        found.push(c);
+                        found.push(WeakHandle::from_handle(&c));
                     }
                 }
             }
@@ -743,18 +804,34 @@ impl State {
             self.vb_comps = found;
             self.vb_scan_at = now;
         }
-        for c in &self.vb_comps {
-            m::<()>(c, "Toggle", &[Value::Bool(want)]);
+        let mut live = 0usize;
+        for w in &self.vb_comps {
+            let c = w.lock();
+            if !c.is_null() {
+                m::<()>(&c, "Toggle", &[Value::Bool(want)]);
+                live += 1;
+            }
+        }
+        if live == 0 {
+            self.vb_comps.clear();
+            self.vb_empty_at = now;
+            return;
         }
         self.vb_wanted = Some(want);
-        log!("[BodyCaps] OFF -- mounted ({} capsules)\n", self.vb_comps.len());
+        log!("[BodyCaps] OFF -- mounted ({live} capsules)\n");
     }
 }
+/// The player's active weapon: the frame's one answer (mechanics.rs frame_active_weapon; held_weapon and
+/// holder_from_slot ask it up to three times a tick, after weapon::tick and reload::tick did), null when it failed.
+/// held_weapon's last weapon and its W_GIVE_UP count stay on top of it, per call, as before.
 fn active_weapon(pl: &Handle) -> Handle {
-    crate::script_call::static_function("ScriptedPuppet", "GetActiveWeapon")
-        // SAFETY: the scripted static with the player held.
-        .and_then(|f| unsafe { crate::script_call::invoke_handle(core::ptr::null_mut(), f, &[Value::Handle(pl)]) })
-        .unwrap_or_else(Handle::null)
+    super::frame_active_weapon(pl).unwrap_or_else(|_| Handle::null())
+}
+/// A weapon's entity id, read once a frame per handle (mechanics.rs frame_entity_id): the held weapon's in read_weapon,
+/// holder_from_slot, weapon_ranged and weapon_body. Only the weapons': the people's and the carried things' ids stay
+/// [`entity_hash`]'s.
+fn weapon_id(w: &Handle) -> Option<u64> {
+    super::frame_entity_id(w)
 }
 /// The gun's family as its mesh components name it: w_handgun__arasaka_kenshin__base1_01 -> w_handgun__arasaka_kenshin
 /// (main's '^(w_[%w_]-__[%w_]-)__').
@@ -821,7 +898,7 @@ fn attachment_of(name: &str) -> Option<&str> {
 }
 /// weaponParts(w): the gun's boxes, with a mounted muzzle on from the front of the foremost box and a scope standing on
 /// top of the middle; 14 at the most (the first ones dropped).
-fn weapon_parts(w: &Handle) -> Option<(Vec<[f32; 6]>, String)> {
+pub(in crate::mechanics) fn weapon_parts(w: &Handle) -> Option<(Vec<[f32; 6]>, String)> {
     let d = data::data();
     let mut family = None;
     let (mut reach, mut up, mut wide) = (0.0f32, 0.0f32, 0.0f32);
@@ -874,6 +951,10 @@ fn weapon_parts(w: &Handle) -> Option<(Vec<[f32; 6]>, String)> {
 fn release_hand(side: i32) {
     let zero = [0f32; 4];
     nat::<()>("VRHandStopModel", &[Value::Int32(side), Value::Bool(false), vp(&zero)]);
+    nat::<()>(
+        "VRHandStopRot",
+        &[Value::Int32(side), Value::Int32(0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(1.0)],
+    );
 }
 
 /// canGrabNear (main's HandCollision API, asked by Reach): the hand (0 left, 1 right) has a physical body it could
@@ -974,7 +1055,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     if !coll_on {
         s.stage = "colloff";
         if s.trace_on {
-            s.note = format!("gun={have_gun} holder={holder:?} slotComp={}", !s.slot_comp.is_null());
+            s.note = format!("gun={have_gun} holder={holder:?} slotComp={}", !s.slot_comp.alive_instance().is_null());
         }
         for side in 0..2 {
             if own != Some(side) {
@@ -989,12 +1070,13 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     s.skip[0] = own == Some(0) || coll_mask % 2 == 0;
     s.skip[1] = own == Some(1) || (coll_mask / 2) % 2 == 0;
     // WHAT THE SOLVE IS WORKING WITH, once per change.
+    let has_w = !s.last_w.alive_instance().is_null();
     let state_key = i64::from(coll_mask) * 1000
         + i64::from(holder.unwrap_or(2) + 1) * 100
         + i64::from(own.unwrap_or(2) + 1) * 10
         + i64::from(s.skip[0])
         + 2 * i64::from(s.skip[1])
-        + 4 * i64::from(!s.last_w.is_null());
+        + 4 * i64::from(has_w);
     if s.state_key != Some(state_key) {
         s.state_key = Some(state_key);
         cvr_host::vlog!(
@@ -1004,15 +1086,17 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             own.map_or("nil".into(), |h| h.to_string()),
             s.skip[0],
             s.skip[1],
-            !s.last_w.is_null()
+            has_w
         );
     }
     // People, on foot, with empty hands or a gun.
     s.people.n = 0;
     let mut npc_on = world_on;
-    if npc_on && holder.is_some() && !s.last_w.is_null() {
-        let w = s.last_w.clone();
-        npc_on = s.weapon_ranged(&w);
+    if npc_on && holder.is_some() {
+        let w = s.last_w.lock();
+        if !w.is_null() {
+            npc_on = s.weapon_ranged(&w);
+        }
     }
     s.pf("reading");
     if npc_on {
@@ -1069,13 +1153,51 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         s.ms_n = 0;
     }
 }
+/// PlayerPuppet.OnDetach: release all session-bound entity/component handles before the old world tears down.
+pub(in crate::mechanics) fn detach() {
+    let mut dropped = None;
+    {
+        let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = guard.as_mut() {
+            s.weapon_body_clear();
+            s.wb.key = None;
+            s.last_w = WeakHandle::null();
+            s.w_miss = 0;
+            s.slot_comp = WeakHandle::null();
+            s.slot_ent = None;
+            s.slot_holder = None;
+            s.slot_holder_for = None;
+            s.holder_side = None;
+            s.holder_ent = None;
+            s.ranged_key = None;
+            s.ranged_answer = false;
+            s.ranged_wait = 0;
+            s.vb_comps.clear();
+            s.vb_wanted = None;
+            s.template_player = None;
+            s.self_pad_at = None;
+            s.self_pad = None;
+            dropped = Some((hair::take_handles(s), people::take_handles(s), carry::detach(s)));
+        }
+    }
+    drop(dropped);
+}
 /// The mod's onShutdown: what it holds let go, the carrying state taken off, the plugin's wrist stops as it ships.
 pub(in crate::mechanics) fn shutdown() {
-    let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(s) = guard.as_mut() {
-        carry::suspend(s);
-        carry::carry_state(s, false);
+    let mut dropped = None;
+    {
+        let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = guard.as_mut() {
+            carry::suspend(s);
+            carry::carry_state(s, false);
+            s.weapon_body_clear();
+            s.last_w = WeakHandle::null();
+            s.slot_comp = WeakHandle::null();
+            s.vb_comps.clear();
+            dropped = Some((hair::take_handles(s), people::take_handles(s), carry::detach(s)));
+        }
     }
+    drop(dropped);
     let zero = [0f32; 4];
     for side in 0..2 {
         nat::<()>("VRHandStopModel", &[Value::Int32(side), Value::Bool(false), vp(&zero)]);

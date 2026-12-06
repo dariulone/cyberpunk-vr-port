@@ -334,7 +334,7 @@ extern "C" __declspec(dllexport) float CyberpunkVR_SniperBackMul   = 5.00f;
 // ALL OF IT, 30% LESS (2026-10-16): one factor over the finished angle and throw of every weapon,
 // applied after the ceilings so the heavy weapons that sit on the cap lose the same share as the rest.
 // The per-weapon and per-class ladders above are untouched. ini: xr_recoil_scale.
-extern "C" __declspec(dllexport) float CyberpunkVR_RecoilScale     = 0.70f;
+extern "C" __declspec(dllexport) float CyberpunkVR_RecoilScale     = 1.0f;
 // WHAT A SECOND HAND LEAVES OF THE BACKWARD THROW -- and it is deliberately NOT the angle's factor.
 //
 // Sharing that factor (0.286) is what this session already got wrong: it cut a rifle's shoulder shove
@@ -357,7 +357,7 @@ extern "C" __declspec(dllexport) float CyberpunkVR_HandRecoilMaxDeg    = 28.0f; 
 // than the lightest smart pistol.
 // 0.15 -- NEARLY FLAT, and that is the correction that matters here. At 0.60 an Overture computed
 // 575 ms and sat on the ceiling, so the heaviest weapons were the SLOWEST to come home: a wallow, when
-// what a .50 does to a wrist is a crack. Seen against Bodycam (heavy pistols such as a Deagle
+// what a .50 does to a wrist is a crack. Seen against first-person tactical (heavy pistols such as a Deagle
 // kick very sharply).
 //
 // A trace of dependence is kept rather than none, because a heavier weapon really does stretch the

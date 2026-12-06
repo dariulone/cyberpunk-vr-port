@@ -163,11 +163,17 @@ fn workspot_changed(call: &mut Call) {
     rt::global_call("SetVRFinisherActive", &[A::B(finisher)]);
 }
 // ---- WorldMap
-fn map_open(_call: &mut Call) {
+fn map_open(call: &mut Call) {
+    if super::menu_map::is_embedded(&call.this()) {
+        return;
+    }
     rt::global_call("SetVRMenuOpen", &[A::N(1.0)]);
     ft_log("[VRPortMap] world map OPEN -> head-lock on");
 }
-fn map_close(_call: &mut Call) {
+fn map_close(call: &mut Call) {
+    if super::menu_map::is_embedded(&call.this()) {
+        return;
+    }
     rt::global_call("SetVRMenuOpen", &[A::N(0.0)]);
     ft_log("[VRPortMap] world map CLOSE -> head-lock off");
 }
@@ -191,7 +197,7 @@ fn has_melee(interface: &red4ext_abi::handle::Handle) -> bool {
     rt::call(&ts, "HasTag", &[A::H(&owner), A::Name(tag), id.a()]).is_some_and(|o| Val::of(&o).bool())
 }
 fn should_enter_safe(call: &mut Call) {
-    if has_melee(&call.arg_handle(1)) {
+    if super::shooting_range::in_range() || has_melee(&call.arg_handle(1)) {
         call.set_result_bool(false);
     }
 }
@@ -302,41 +308,49 @@ fn transition(name: &str, call: &Call) -> bool {
 fn ready(name: &str, call: &Call) -> bool {
     rt::static_call("ShootTransition", name, &[A::H(&call.arg_handle(0)), A::H(&call.arg_handle(1))]).is_some_and(|o| Val::of(&o).bool())
 }
-fn right_to_left(call: &mut Call) {
+fn dual_wanted() -> (bool, bool, bool) {
     let (active, left, right) = triggers();
+    if !active {
+        return (false, false, false);
+    }
+    let buf_l = cvr_rig::vrik::xinput::cvr_input_dual_finger_action(true) != 0;
+    let buf_r = cvr_rig::vrik::xinput::cvr_input_dual_finger_action(false) != 0;
+    (true, left || buf_l, right || buf_r)
+}
+fn right_to_left(call: &mut Call) {
+    let (active, left, right) = dual_wanted();
     if active && transition("HasLeftWeaponEquipped", call) {
         let v = left && (!right || !ready("IsRightWeaponReady", call));
         call.set_result_bool(v);
     }
 }
 fn left_to_right(call: &mut Call) {
-    let (active, left, right) = triggers();
+    let (active, left, right) = dual_wanted();
     if active && transition("HasRightWeaponEquipped", call) {
         let v = right && (!left || !ready("IsLeftWeaponReady", call));
         call.set_result_bool(v);
     }
 }
 fn both_enter(call: &mut Call) {
-    let (active, left, right) = triggers();
+    let (active, left, right) = dual_wanted();
     if active {
         let v = left
             && right
             && transition("HasRightWeaponEquipped", call)
             && transition("HasLeftWeaponEquipped", call)
-            && ready("IsRightWeaponReady", call)
-            && ready("IsLeftWeaponReady", call);
+            && (ready("IsRightWeaponReady", call) || ready("IsLeftWeaponReady", call));
         call.set_result_bool(v);
     }
 }
 fn exit_to_left(call: &mut Call) {
-    let (active, left, right) = triggers();
+    let (active, left, right) = dual_wanted();
     if active && super::menu_rt::is_a(&call.this(), "BothWeaponsDecisions") {
         let v = left && !right && ready("IsLeftWeaponReady", call);
         call.set_result_bool(v);
     }
 }
 fn exit_to_right(call: &mut Call) {
-    let (active, left, right) = triggers();
+    let (active, left, right) = dual_wanted();
     if active && super::menu_rt::is_a(&call.this(), "BothWeaponsDecisions") {
         let v = right && !left && ready("IsRightWeaponReady", call);
         call.set_result_bool(v);
@@ -474,11 +488,13 @@ fn zoom_feature(call: &mut Call) {
     let owner = handle_field(&interface, "executionOwner");
     let weapon = super::menu_rt::so("ScriptedPuppet", "GetActiveWeapon", &[A::H(&owner)]);
     let flag = |o: &red4ext_abi::handle::Handle, f: &str, args: &[A]| rt::call(o, f, args).is_some_and(|r| Val::of(&r).bool());
+    // Also suppress flat-screen optical zoom when holding a non-ranged melee weapon (e.g. left-handed katana
+    // guard trigger, Issue #356) outside of scanner vision mode.
+    let melee_weapon = !weapon.is_null() && !flag(&weapon, "IsRanged", &[]);
     let keep_game = !optics()
         || !super::menu_rt::is_a(&owner, "PlayerPuppet")
         || weapon.is_null()
-        || !flag(&weapon, "IsRanged", &[])
-        || smart_sniper(&weapon)
+        || (!melee_weapon && smart_sniper(&weapon))
         || flag(&this, "IsInVisionModeActiveState", &[A::H(&context), A::H(&interface)])
         || flag(&context, "IsStateActive", &[A::Name(super::menu_rt::cname("UpperBody")), A::Name(super::menu_rt::cname("temporaryUnequip"))])
         || flag(&this, "IsControllingDevice", &[A::H(&context), A::H(&interface)]);
@@ -555,6 +571,7 @@ fn journal_watch_detach(call: &mut Call) {
     super::journal_watch::detach();
     super::launcher_ready::forget();
     super::holster::forget_holster_intent();
+    super::aim_threat::reset();
 }
 
 static STATIC_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -614,12 +631,18 @@ pub(super) fn install_all() {
     hooks.extend_from_slice(&super::world_markers::HOOKS);
     hooks.extend_from_slice(&super::workspot::HOOKS);
     hooks.extend_from_slice(&super::wilson_range::HOOKS);
+    hooks.extend_from_slice(&super::shooting_range::HOOKS);
     // a deferred one (NightCoop wraps it later: coop_gate.rs) counts as placed; it goes in from coop_gate::tick
     let mut ok = hooks
         .iter()
         .filter(|(class, name, kind, hook)| super::coop_gate::defer(class, name, *kind, *hook) || install(class, name, *kind, *hook))
         .count();
-    let statics: Vec<(&str, &str, Kind, HookFn)> = super::melee::STATIC_HOOKS.iter().chain(super::melee_throw::STATIC_HOOKS.iter()).copied().collect();
+    let statics: Vec<(&str, &str, Kind, HookFn)> = super::melee::STATIC_HOOKS
+        .iter()
+        .chain(super::melee_throw::STATIC_HOOKS.iter())
+        .chain(super::shooting_range::STATIC_HOOKS.iter())
+        .copied()
+        .collect();
     ok += statics.iter().filter(|(class, name, kind, hook)| crate::script_hooks::install_static_inner(class, name, *kind, *hook)).count();
     let total = hooks.len() + statics.len();
     if super::quickboot::ACTIVE.load(Ordering::Relaxed) {

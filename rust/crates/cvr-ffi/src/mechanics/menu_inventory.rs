@@ -1118,8 +1118,23 @@ pub(super) fn leave(m: &mut Menu) {
     (m.gp.inv.refresh_at, m.gp.inv.seq) = (None, None);
     let s = &mut m.gp.inv.s;
     (s.wardrobe, s.wardrobe_delete, s.holster_pick) = (false, None, None);
+    m.gp.inv.by_key.clear();
+    m.gp.inv.equipped = None;
+    m.gp.inv.comparison = None;
+    m.gp.inv.tips.clear();
+    m.gp.inv.tip_host = Handle::null();
+    m.gp.inv.tip_shown = None;
+    m.gp.inv.tip_block = None;
+    m.gp.inv.tip_plates = None;
+    m.gp.inv.bp.sorted = None;
     m.gp.inv.bp.tips.clear();
     m.gp.inv.bp.tip_host = Handle::null();
+    m.gp.inv.bp.shown = None;
+    m.gp.inv.bp.block = None;
+    m.gp.inv.bp.plates = None;
+}
+pub(super) fn detach(m: &mut Menu) {
+    m.gp.inv = InvState::default();
 }
 pub(super) fn before_build(_m: &mut Menu) {}
 

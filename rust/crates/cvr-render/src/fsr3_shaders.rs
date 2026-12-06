@@ -20,7 +20,7 @@ pub(crate) fn compile_cs(source: &str, entry: &str, what: &str) -> Option<window
             None,
             windows::core::PCSTR(entry_c.as_ptr().cast()),
             windows::core::s!("cs_5_0"),
-            0,
+            1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
             0,
             &mut code,
             Some(&mut error),

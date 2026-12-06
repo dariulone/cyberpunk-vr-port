@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 extern "C" {
     static mut g_gamePitchRadians: f32;
     fn cvr_cpp_verbose_log() -> i32;
+    fn cvr_cpp_device_cam_active() -> bool;
 }
 
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -26,7 +27,8 @@ pub unsafe extern "C" fn OnPitchHookCallback(pitch_state: usize, original_pitch:
     let mut controls = InputControls::default();
     // SAFETY: a C++ service filling a local.
     unsafe { super::live_reads::input_controls(&mut controls) };
-    let desired = if controls.disable_mouse_y != 0 { 0.0 } else { original_pitch };
+    // Item #13: keep native pitch during taken-over cameras/turrets so AV helicopter turret elevation works!
+    let desired = if controls.disable_mouse_y != 0 && !unsafe { cvr_cpp_device_cam_active() } { 0.0 } else { original_pitch };
     let min_pitch = read::<f32>(pitch_state.wrapping_add(0x14)).unwrap_or(0.0);
     let max_pitch = read::<f32>(pitch_state.wrapping_add(0x18)).unwrap_or(0.0);
     // (std::max)(min, (std::min)(max, desired))

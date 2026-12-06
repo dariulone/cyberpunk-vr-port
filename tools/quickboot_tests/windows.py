@@ -30,7 +30,10 @@ def visit(hwnd,_):
             'client':[client.right-client.left,client.bottom-client.top],
             'rect':[outer.left,outer.top,outer.right,outer.bottom]})
     return True
-if not u.EnumWindows(visit,0):raise c.WinError(c.get_last_error())
+c.set_last_error(0)
+if not u.EnumWindows(visit,0):
+    err=c.get_last_error()
+    if err:raise c.WinError(err)
 games=[r for r in rows if r['class']=='W2ViewportClass']
 small=any(not r['minimized'] and 0<r['client'][0]<=1280 and 0<r['client'][1]<=800 for r in games)
 print(json.dumps({'pid':a.pid,'launcherVisible':any(r['class']=='CyberpunkVRPortLauncherClass' and r['visible'] for r in rows),

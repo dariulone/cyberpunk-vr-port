@@ -152,8 +152,11 @@ def reporter_window_pids():
             found.add(process_id(hwnd))
         return True
 
+    c.set_last_error(0)
     if not user32.EnumWindows(visit, 0):
-        raise c.WinError(c.get_last_error())
+        err = c.get_last_error()
+        if err:
+            raise c.WinError(err)
     return found
 
 
@@ -242,8 +245,11 @@ def windows_for(pid):
                      "height": rect.bottom - rect.top})
         return True
 
+    c.set_last_error(0)
     if not user32.EnumWindows(visit, 0):
-        raise c.WinError(c.get_last_error())
+        err = c.get_last_error()
+        if err:
+            raise c.WinError(err)
     return rows
 
 

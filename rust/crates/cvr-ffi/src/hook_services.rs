@@ -33,20 +33,37 @@ const ENTITY_ID: usize = 0x48;
 /// `component` is a live entIComponent; `out` is writable.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_cpp_surveillance_control(component: usize, out: *mut SurveillanceControl) -> bool {
-    if component == 0 || out.is_null() {
+    if component < 0x10000 || out.is_null() {
         return false;
     }
-    // SAFETY: the component's own fields, then its owner's.
+    // Item #15: guard every read with SEH-safe `code::read` so tearing-down takeover entities (e.g. recon drone
+    // returning in Riders on the Storm) never fault inside CP2077's VEH crash handler.
+    let Some(owner) = cvr_engine::code::read::<usize>(component + COMPONENT_OWNER) else { return false };
+    let Some(enabled_byte) = cvr_engine::code::read::<u8>(component + COMPONENT_ENABLED) else { return false };
+    let enabled = enabled_byte != 0;
+    // SAFETY: `out` is writable.
     unsafe {
-        let owner = *((component + COMPONENT_OWNER) as *const usize);
-        let enabled = *((component + COMPONENT_ENABLED) as *const bool);
         *out = SurveillanceControl { owner, entity: 0, enabled, kind: 0 };
-        if owner == 0 {
+        if owner < 0x10000 {
             return true;
         }
-        (*out).entity = *((owner + ENTITY_ID) as *const u64);
-        let name = object_class(owner as *const c_void).map(|c| c.class_name());
-        (*out).kind = if name == Some(CName::hashed("SniperNest")) {
+        let Some(entity) = cvr_engine::code::read::<u64>(owner + ENTITY_ID) else { return false };
+        let Some(vtable) = cvr_engine::code::read::<usize>(owner) else { return false };
+        if vtable < 0x10000 {
+            return false;
+        }
+        (*out).entity = entity;
+        let cls = object_class(owner as *const c_void);
+        let name = cls.map(|c| c.class_name());
+        let text = name.map(|n| n.text()).unwrap_or("");
+        // Item #13: recognize AV turrets (`vehicleAVBaseObject` / `SecurityTurret` / `*Turret*`) alongside
+        // `SniperNest` as kind=2 (pitch+yaw turret head-follow) so Johnny's helicopter turret rotates freely!
+        (*out).kind = if name == Some(CName::hashed("SniperNest"))
+            || name == Some(CName::hashed("SecurityTurret"))
+            || name == Some(CName::hashed("vehicleAVBaseObject"))
+            || text.contains("Turret")
+            || text.contains("AVBase")
+        {
             2
         } else if name == Some(CName::hashed("SurveillanceCamera")) {
             1

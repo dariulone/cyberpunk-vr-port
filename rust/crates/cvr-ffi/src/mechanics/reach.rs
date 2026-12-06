@@ -313,7 +313,7 @@ fn show(hd: &mut MHand, part: usize, level: i32) {
         return;
     }
     if let Some(comps) = &hd.comps {
-        crate::engine_objects::component_change_appearance(&comps[part], CName::hashed(&format!("l{level}")).0, true);
+        crate::engine_objects::component_change_appearance(&comps[part], CName::hashed(&format!("l{level}")).0, false);
         hd.level[part] = Some(level);
     }
 }
@@ -551,6 +551,7 @@ struct World {
     held: Option<(V3, f64)>,
     slot_comp: Option<Handle>,
     slot_owner: Option<u64>,
+    free_memo: FreeMemo,
     reported: bool,
     edible: std::collections::HashMap<u64, Option<Edible>>,
     eating: Option<Eating>,
@@ -587,6 +588,7 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
             held: None,
             slot_comp: None,
             slot_owner: None,
+            free_memo: FreeMemo::default(),
             reported: false,
             edible: Default::default(),
             eating: None,
@@ -606,35 +608,88 @@ fn item_id(o: &Handle) -> R<[u8; 16]> {
     out[8..].copy_from_slice(&v[1].to_le_bytes());
     Ok(out)
 }
+/// The weapon slots' TweakDBIDs (AttachmentSlots.WeaponLeft, .WeaponRight), hashed once: holds() hashed the name for
+/// both hands every frame. Hashing through from_name, once, still tells tdb_names the two names.
+fn weapon_slot(hand: usize) -> u64 {
+    static SLOTS: std::sync::OnceLock<[u64; 2]> = std::sync::OnceLock::new();
+    let slots = SLOTS.get_or_init(|| {
+        [red4ext_abi::tweakdbid::from_name("AttachmentSlots.WeaponLeft"), red4ext_abi::tweakdbid::from_name("AttachmentSlots.WeaponRight")]
+    });
+    slots[usize::from(hand != 1)]
+}
+/// WeaponObject.IsOfType, the overload the ItemID fits in place: kept once found (a miss is looked up again next call).
+fn is_of_type(id: &[u8; 16]) -> Option<&'static red4ext_abi::function::BaseFunction> {
+    // the function's address: RTTI functions live as long as the process
+    static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if let Some(&f) = F.get() {
+        // SAFETY: a function object RTTI keeps for the whole process, found below.
+        return Some(unsafe { &*(f as *const red4ext_abi::function::BaseFunction) });
+    }
+    let f = native_class_function("WeaponObject", "IsOfType")
+        // the overload the ItemID fits in place, not the first by name (it also takes a record handle)
+        .or_else(|| crate::script_call::static_function_for("WeaponObject", "IsOfType", &[Value::Ptr(id.as_ptr().cast()), Value::U64(0)]))?;
+    let _ = F.set(f as *const red4ext_abi::function::BaseFunction as usize);
+    Some(f)
+}
+/// gamedataItemType.<t> for the two free-hand types (0: Wea_Fists, 1: Cyb_StrongArms), kept once resolved (a miss
+/// is looked up again next call): each was an enum lookup and a linear scan of its members, every frame per hand.
+fn free_type(k: usize) -> Option<i64> {
+    static VALUES: [std::sync::OnceLock<i64>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    if let Some(&v) = VALUES[k].get() {
+        return Some(v);
+    }
+    let v = crate::script_call::enum_value("gamedataItemType", ["Wea_Fists", "Cyb_StrongArms"][k])?;
+    let _ = VALUES[k].set(v);
+    Some(v)
+}
+/// The free-hand verdicts already worked out (an item's type is its TweakDB record's: it never changes for an
+/// ItemID), so a held gun costs GetItemID a frame instead of GetItemID and two IsOfType calls. Only an answer is kept:
+/// a failed check stays "busy" for that frame alone, as before. Cleared when the player instance changes, and when
+/// it reaches FREE_MEMO_MAX items (a long session's inventory cycled through the hands).
+#[derive(Default)]
+struct FreeMemo {
+    player: usize,
+    free: std::collections::HashMap<[u8; 16], bool>,
+}
+const FREE_MEMO_MAX: usize = 64;
 /// A hand with something in it takes nothing: an item in its weapon slot (bare fists and Gorilla Arms are a free hand),
-/// or what the port put there (VRHandHolds).
-fn holds(pl: &Handle, hand: usize) -> bool {
+/// or what the port put there (VRHandHolds). `ts` is the transaction system for both hands of a frame, fetched by the
+/// first hand that needs it (it was fetched once per hand).
+fn holds(memo: &mut FreeMemo, ts: &mut Option<Handle>, pl: &Handle, hand: usize) -> bool {
     if cvr_rig::vrik::reach::hand_holds(hand as i32 - 1) {
         return true;
     }
-    let ts_held = super::game_system("GetTransactionSystem");
-    let ts = ts_held.instance;
+    let ts = ts.get_or_insert_with(|| super::game_system("GetTransactionSystem")).instance;
     if ts.is_null() {
         return false;
     }
-    let slot = red4ext_abi::tweakdbid::from_name(if hand == 1 { "AttachmentSlots.WeaponLeft" } else { "AttachmentSlots.WeaponRight" });
+    let slot = weapon_slot(hand);
     // SAFETY: the transaction system; the item held by its handle.
     let Some(item) = (unsafe { call_handle(ts, "GetItemInSlot", &[Value::Handle(pl), Value::U64(slot)]) }).filter(|i| !i.is_null()) else {
         return false;
     };
+    if memo.player != pl.instance as usize {
+        memo.player = pl.instance as usize;
+        memo.free.clear();
+    }
     let free = (|| -> R<bool> {
         let id = item_id(&item)?;
-        let f = native_class_function("WeaponObject", "IsOfType")
-            // the overload the ItemID fits in place, not the first by name (it also takes a record handle)
-            .or_else(|| crate::script_call::static_function_for("WeaponObject", "IsOfType", &[Value::Ptr(id.as_ptr().cast()), Value::U64(0)]))
-            .ok_or("no WeaponObject.IsOfType")?;
-        let is = |t: &str| -> R<bool> {
-            let v = crate::script_call::enum_value("gamedataItemType", t).ok_or("no gamedataItemType")?;
+        if let Some(&free) = memo.free.get(&id) {
+            return Ok(free);
+        }
+        let f = is_of_type(&id).ok_or("no WeaponObject.IsOfType")?;
+        let is = |k: usize| -> R<bool> {
+            let v = free_type(k).ok_or("no gamedataItemType")?;
             // SAFETY: the static with the ItemID in place.
             unsafe { crate::script_call::invoke::<bool>(core::ptr::null_mut(), f, &[Value::Ptr(id.as_ptr().cast()), Value::U64(v as u64)]) }
                 .ok_or_else(|| "IsOfType failed".into())
         };
-        Ok(is("Wea_Fists")? || is("Cyb_StrongArms")?)
+        let free = is(0)? || is(1)?;
+        if memo.free.len() >= FREE_MEMO_MAX {
+            memo.free.clear();
+        }
+        memo.free.insert(id, free);
+        Ok(free)
     })()
     .unwrap_or(false);
     !free
@@ -694,17 +749,20 @@ fn blocked_now(pl: &Handle) -> R<bool> {
     if vehicle.is_some_and(|v| !v.is_null()) {
         return Ok(true);
     }
-    let defs = super::boards::defs()?;
-    let d = super::boards::definition(&defs, "PlayerStateMachine")?;
-    let psm = h(pl, "GetPlayerStateMachineBlackboard", &[])?;
+    // The definition and the field ids are boards' process cache, the board its per-player-instance one: every frame
+    // asked GetAllBlackboardDefs and GetPlayerStateMachineBlackboard again and looked 4 names up. The definition is
+    // still asked first, so a missing one fails before the board, as before.
+    use super::boards::{cached_field, get};
+    super::boards::cached_definition("PlayerStateMachine")?;
+    let psm = super::boards::psm_board(pl)?;
     if psm.is_null() {
         return Err("no state machine board".into());
     }
-    use super::boards::{field, get};
     // The scanner up, a body carried, a grapple or a takedown: both hands are taken.
-    Ok(get::<i32>(&psm, "GetInt", field(d, "Vision")?)? != 0
-        || get::<bool>(&psm, "GetBool", field(d, "Carrying")?)?
-        || get::<i32>(&psm, "GetInt", field(d, "Takedown")?)? != 0)
+    const D: &str = "PlayerStateMachine";
+    Ok(get::<i32>(&psm, "GetInt", cached_field(D, "Vision")?)? != 0
+        || get::<bool>(&psm, "GetBool", cached_field(D, "Carrying")?)?
+        || get::<i32>(&psm, "GetInt", cached_field(D, "Takedown")?)? != 0)
 }
 /// Whether the game offers a choice hub now (an NPC's or a device's choices on the UIInteractions board).
 pub(super) fn choice_hub_up() -> bool {
@@ -869,8 +927,9 @@ fn hands(w: &mut World, pl: &Handle, dt: f64) -> R<()> {
     };
     let hits = (hits.len() >= 8).then_some(hits);
     let (pp, pq) = (v3_of(wp), q64(m::<[f32; 4]>(pl, "GetWorldOrientation", &[])?));
+    let mut ts = None;
     for hand in 1..=2 {
-        let busy = holds(pl, hand);
+        let busy = holds(&mut w.free_memo, &mut ts, pl, hand);
         let hd = &mut w.hands[hand - 1];
         hd.pos = None;
         hd.palm = None;
@@ -1491,6 +1550,11 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         }
         marker_update(&mut s.marker, dt);
     });
+}
+/// Drop cached world item/entity and marker handles before world teardown.
+pub(in crate::mechanics) fn detach_session() {
+    let old = STATE.lock().unwrap_or_else(|p| p.into_inner()).take();
+    drop(old);
 }
 /// Another mod's mark (the Lua host's shim of M.mark): a hand's mark for this frame.
 pub(in crate::mechanics) fn mark(hand: usize, mark: Mark) {

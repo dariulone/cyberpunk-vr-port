@@ -57,6 +57,8 @@ extern "C" {
     static g_wheelBlendRight: AtomicU32;
     fn cvr_cpp_xr_raw_controller_state(out: *mut VrController) -> bool;
     fn cvr_cpp_fbt_calibrating() -> bool;
+    /// The game's own menu mode (pause, hub, map...): 0 in gameplay.
+    fn cvr_cpp_menu_mode() -> i32;
     /// xr_menu_gesture, xr_vr_weapon_wheel.
     fn cvr_cpp_menu_controls(gesture: *mut i32, weapon_wheel: *mut i32);
     fn cvr_cpp_vrui_consume_menu_summon() -> bool;
@@ -160,6 +162,66 @@ const TIP: f32 = 0.024;
 static BLINK: AtomicU32 = AtomicU32::new(0);
 static BLINK_UPDATED: AtomicU64 = AtomicU64::new(0);
 static CAPTURE: AtomicBool = AtomicBool::new(false);
+static MAP_STICK_CAPTURE: AtomicBool = AtomicBool::new(false);
+static MAP_STICKS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static MAP_GRIPS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+pub fn set_map_stick_capture(on: bool) {
+    MAP_STICK_CAPTURE.store(on, Relaxed);
+    if !on {
+        for s in &MAP_STICKS {
+            s.store(0, Relaxed);
+        }
+        for g in &MAP_GRIPS {
+            g.store(0, Relaxed);
+        }
+    }
+}
+pub(super) fn map_stick_capture() -> bool {
+    MAP_STICK_CAPTURE.load(Relaxed)
+}
+pub(super) fn publish_map_sticks(axes: [f32; 4]) {
+    for (i, v) in axes.into_iter().enumerate() {
+        MAP_STICKS[i].store(v.to_bits(), Relaxed);
+    }
+}
+pub(super) fn publish_map_grips(grips: [f32; 2]) {
+    for (i, v) in grips.into_iter().enumerate() {
+        MAP_GRIPS[i].store(v.to_bits(), Relaxed);
+    }
+}
+pub fn map_sticks() -> [f32; 4] {
+    if !MAP_STICK_CAPTURE.load(Relaxed) {
+        return [0.0; 4];
+    }
+    core::array::from_fn(|i| f32::from_bits(MAP_STICKS[i].load(Relaxed)))
+}
+pub fn map_grips() -> [f32; 2] {
+    if !MAP_STICK_CAPTURE.load(Relaxed) {
+        return [0.0; 2];
+    }
+    core::array::from_fn(|i| f32::from_bits(MAP_GRIPS[i].load(Relaxed)))
+}
+/// Live 3D hand position for pinch-to-zoom on the VR map (prefers rendered world fingertip, falls back to HMD-local SharedPose).
+pub fn map_hand_pos(side: usize) -> Option<[f32; 3]> {
+    let mut world = [0.0f32; 3];
+    // SAFETY: `world` is a 3-float stack buffer.
+    if unsafe { cvr_vrmenu_finger_world(side as i32, world.as_mut_ptr()) } {
+        return Some(world);
+    }
+    let base = if side != 0 { 8 } else { 0 };
+    // SAFETY: reads the published OpenXR controller pose slots.
+    unsafe {
+        if super::snapshot::SharedPose(base) > 0.0 {
+            return Some([
+                super::snapshot::SharedPose(base + 1),
+                super::snapshot::SharedPose(base + 2),
+                super::snapshot::SharedPose(base + 3),
+            ]);
+        }
+    }
+    None
+}
 /// The wheel script's last call (it calls every frame it can open the wheel).
 static WHEEL_BEAT: AtomicU64 = AtomicU64::new(0);
 /// The hold as the input merge last decided it: 0 none, 1 pressed and undecided, 2 the wheel's hold.
@@ -338,7 +400,17 @@ pub extern "C" fn cvr_vrmenu_blink_closure() -> f32 {
 #[no_mangle]
 pub extern "C" fn cvr_vrmenu_captures_buttons() -> bool {
     // SAFETY: a C++ service reading a flag.
-    (interface_on() && CAPTURE.load(Relaxed)) || unsafe { cvr_cpp_fbt_calibrating() }
+    if unsafe { cvr_cpp_fbt_calibrating() } {
+        return true;
+    }
+    // While one of the game's own menus is up (pause, hub, map, a vendor), it gets the face buttons and the triggers,
+    // even if the VR menu still believes it is open (#263). The VR menu is a world panel and never sets the game's
+    // menu mode, so in gameplay this changes nothing.
+    // SAFETY: a C++ service reading the game's menu mode.
+    if unsafe { cvr_cpp_menu_mode() } != 0 {
+        return false;
+    }
+    interface_on() && CAPTURE.load(Relaxed)
 }
 /// The VR interface (xr_vr_interface): off, the menus, the wheel and the vendor and storage routes leave the game alone.
 fn interface_on() -> bool {

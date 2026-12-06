@@ -20,7 +20,7 @@ use cvr_host::fast::FastMap;
 /// kTwinSpace: register space of the second eye's b0..b3.
 pub const TWIN_SPACE: u32 = 10;
 /// kTwinRecipe: bump when the rewrite changes (cached twins are keyed by it).
-pub const TWIN_RECIPE: u32 = 2;
+pub const TWIN_RECIPE: u32 = 3;
 
 /// IrTwin: the result of a rewrite.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -367,6 +367,7 @@ fn system_input(kind: u32) -> bool {
 }
 
 const HANDLE: &[u8] = b"call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 ";
+const SRV_HANDLE: &[u8] = b"call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 ";
 
 /// RewriteForViews: `vertex` is the disassembly of the vertex shader a pixel shader is linked with (its outputs complete
 /// the pixel shader's inputs when that one reads a system input); None for a vertex shader.
@@ -447,13 +448,31 @@ fn rewrite(text: &[u8], vertex: Option<&[u8]>) -> R<IrTwin> {
     if sm_major != 6 {
         return fail("shader model not 6.x");
     }
-    // ---- the CBVs at b0..b3 space 0
+    // ---- the CBVs at b0..b3 space 0 (and PS SRV t63 space 0 for SBS interior depth mask)
+    let is_ps = sm[0] == b"!\"ps\"";
     let mut cbvs: Vec<Cbv> = Vec::new();
+    let mut t63_ranges: Vec<u32> = Vec::new();
     let (mut cbv_list, mut max_id) = (0u32, 0u32);
     if resources_line != none {
         let lists = fields(node_body(named_ref(resources_line)?)?);
         if lists.len() != 4 {
             return fail("unexpected resource list");
+        }
+        if is_ps && lists[0] != b"null" {
+            let srv_list = node_ref(lists[0])?;
+            for m in fields(node_body(srv_list)?) {
+                let mid = node_ref(m)?;
+                let f = fields(node_body(mid)?);
+                if f.len() >= 6 {
+                    let id = number(from(f[0], 4)?)?;
+                    let space = number(from(f[3], 4)?)?;
+                    let reg = number(from(f[4], 4)?)?;
+                    let count = number(from(f[5], 4)?)?;
+                    if space == 0 && reg == 63 && count == 1 {
+                        t63_ranges.push(id);
+                    }
+                }
+            }
         }
         if lists[2] != b"null" {
             cbv_list = node_ref(lists[2])?;
@@ -566,20 +585,17 @@ fn rewrite(text: &[u8], vertex: Option<&[u8]>) -> R<IrTwin> {
             }
         }
     }
-    if cbvs.is_empty() && !out.signature {
-        out.ok = true;
-        out.unchanged = true;
-        return Ok(out);
-    }
     let mut twin_id: FastMap<u32, u32> = cvr_host::fast::fast_map(); // original range id -> twin range id
     for (i, c) in cbvs.iter().enumerate() {
         twin_id.insert(c.id, max_id.wrapping_add(1).wrapping_add(i as u32));
     }
     let twin_of = |id: u32| -> R<u32> { twin_id.get(&id).copied().map_or_else(|| fail(MAP_KEY), Ok) };
-    // ---- handles, loads, extracts
+    // ---- handles, loads, extracts, plus PS t63 SBS half-map and SpeedTree IGN cutout stabilization
     let mut handle_twin: FastMap<Vec<u8>, Vec<u8>> = cvr_host::fast::fast_map(); // %h -> %cvr.hN
     let mut load_twin: FastMap<Vec<u8>, (Vec<u8>, &'static [u8])> = cvr_host::fast::fast_map(); // %v -> twin load
-    let mut kind = vec![0u8; lines.len()]; // 1 handle def, 2 load def, 3 extract
+    let mut t63_handles: Vec<Vec<u8>> = Vec::new();
+    let (mut t63_samples, mut ign_sites) = (0u32, 0u32);
+    let mut kind = vec![0u8; lines.len()]; // 1 handle def, 2 load def, 3 extract, 4 t63 sampleLevel, 5 IGN cutout
     for i in define..lines.len() {
         let Some((name, rest)) = definition(lines[i]) else { continue };
         let code = code_part(rest);
@@ -595,6 +611,66 @@ fn rewrite(text: &[u8], vertex: Option<&[u8]>) -> R<IrTwin> {
                 kind[i] = 1;
             }
             continue;
+        }
+        if is_ps && !t63_ranges.is_empty() && code.starts_with(SRV_HANDLE) {
+            let f = fields(sub(code, SRV_HANDLE.len() - 4, code.len().wrapping_sub(SRV_HANDLE.len() - 4).wrapping_sub(1))?);
+            if f.len() == 3 && f[1] == b"i32 63" && f[2] == b"i1 false" {
+                let id = number(from(f[0], 4)?)?;
+                if t63_ranges.contains(&id) {
+                    t63_handles.push(name.to_vec());
+                }
+            }
+            continue;
+        }
+        if is_ps && !t63_handles.is_empty() && code.starts_with(b"call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(") {
+            let open = find_byte(code, b'(', 0).unwrap_or(usize::MAX);
+            let f = fields(sub(code, open.wrapping_add(1), code.len().wrapping_sub(open).wrapping_sub(2))?);
+            if f.len() >= 5 && f[0] == b"i32 62" && f[1].starts_with(b"%dx.types.Handle ") && f[3].starts_with(b"float ") {
+                let h = from(f[1], 17)?;
+                let u_arg = from(f[3], 6)?;
+                if u_arg != b"undef" && t63_handles.iter().any(|th| th.as_slice() == h) {
+                    kind[i] = 4;
+                    t63_samples += 1;
+                    continue;
+                }
+            }
+        }
+        if is_ps && i >= define + 4 {
+            let ign_match = if code.starts_with(b"fadd fast float ") && code.ends_with(b", 1.000000e+00") {
+                Some((5u8, trim(&code[16..code.len() - 14])))
+            } else if code.starts_with(b"fsub fast float ") {
+                let f = fields(from(code, 16)?);
+                if f.len() == 2 {
+                    Some((6u8, f[1]))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((ign_kind, ign_op)) = ign_match {
+                if let Some((prev_name, prev_rest)) = definition(lines[i - 1]) {
+                    if prev_name == ign_op
+                        && find(prev_rest, b"@dx.op.unary.f32(i32 22,", 0).is_some()
+                        && find(lines[i - 2], b"0x404A7DD040000000", 0).is_some()
+                        && find(lines[i - 3], b"@dx.op.unary.f32(i32 22,", 0).is_some()
+                        && find(lines[i - 4], b"0x3FB12E2860000000", 0).is_some()
+                        && find(lines[i - 4], b"0x3F77E8B200000000", 0).is_some()
+                    {
+                        let end_chk = (i + 3).min(lines.len().saturating_sub(1));
+                        let ok_tail = if ign_kind == 5 {
+                            lines[i + 1..=end_chk].iter().any(|nl| find(nl, b"0x3FECCCCCC0000000", 0).is_some())
+                        } else {
+                            lines[i + 1..=end_chk].iter().any(|nl| find(nl, b"@dx.op.discard(", 0).is_some())
+                        };
+                        if ok_tail {
+                            kind[i] = ign_kind;
+                            ign_sites += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
         }
         if code.starts_with(b"call %dx.types.CBufRet.") {
             let Some(at) = find(code, b" @dx.op.cbufferLoadLegacy.", 0) else { continue };
@@ -629,6 +705,11 @@ fn rewrite(text: &[u8], vertex: Option<&[u8]>) -> R<IrTwin> {
                 out.extracts += 1;
             }
         }
+    }
+    if cbvs.is_empty() && !out.signature && t63_samples == 0 && ign_sites == 0 {
+        out.ok = true;
+        out.unchanged = true;
+        return Ok(out);
     }
     // ---- every other use of a twinned handle or load is outside the recognised shape
     for i in define..lines.len() {
@@ -675,6 +756,7 @@ fn rewrite(text: &[u8], vertex: Option<&[u8]>) -> R<IrTwin> {
     let (sm_node, version_node, props_node) = (take(), take(), take());
     let twin_nodes: Vec<u32> = cbvs.iter().map(|_| take()).collect();
     let mut extract_serial = 0u32;
+    let mut t63_serial = 0u32;
     // entry point properties: ShaderFlags (tag 0) gains ViewID (bit 21)
     let entry_node = named_ref(entry_line)?;
     let props = {
@@ -719,7 +801,7 @@ fn rewrite(text: &[u8], vertex: Option<&[u8]>) -> R<IrTwin> {
             continue;
         }
         if let Some((id, body)) = metadata_node(l)? {
-            if id == cbv_list {
+            if !twin_nodes.is_empty() && id == cbv_list {
                 let mut b = body.to_vec();
                 for n in &twin_nodes {
                     b.extend_from_slice(&cat(&[b", !", &num(n)]));
@@ -754,7 +836,41 @@ fn rewrite(text: &[u8], vertex: Option<&[u8]>) -> R<IrTwin> {
             continue;
         }
         if i == define {
-            line(l);
+            if kind[i] == 4 {
+            if let Some((name, rest)) = definition(l) {
+                let code = code_part(rest);
+                let open = find_byte(code, b'(', 0).unwrap_or(usize::MAX);
+                let mut f = fields(sub(code, open.wrapping_add(1), code.len().wrapping_sub(open).wrapping_sub(2))?);
+                let u_arg = from(f[3], 6)?;
+                let serial = num(t63_serial);
+                t63_serial += 1;
+                let half = cat(&[b"%cvr.t63h", &serial]);
+                let right = cat(&[b"%cvr.t63r", &serial]);
+                let u_new = cat(&[b"%cvr.t63u", &serial]);
+                line(&cat(&[b"  ", &half, b" = fmul fast float ", u_arg, b", 5.000000e-01"]));
+                line(&cat(&[b"  ", &right, b" = fadd fast float ", &half, b", 5.000000e-01"]));
+                line(&cat(&[b"  ", &u_new, b" = select i1 %cvr.left, float ", &half, b", float ", &right]));
+                let u_field = cat(&[b"float ", &u_new]);
+                f[3] = &u_field;
+                let mut rebuilt = cat(&[b"  ", name, b" = ", sub(code, 0, open.wrapping_add(1))?]);
+                for (k, arg) in f.iter().enumerate() {
+                    if k != 0 {
+                        rebuilt.extend_from_slice(b", ");
+                    }
+                    rebuilt.extend_from_slice(arg);
+                }
+                rebuilt.push(b')');
+                line(&rebuilt);
+                continue;
+            }
+        }
+        if kind[i] == 5 {
+            if let Some((name, _)) = definition(l) {
+                line(&cat(&[b"  ", name, b" = fadd fast float 5.000000e-01, 1.000000e+00"]));
+                continue;
+            }
+        }
+        line(l);
             line(b"  %cvr.view = call i32 @dx.op.viewID.i32(i32 138)  ; ViewID()");
             line(b"  %cvr.left = icmp eq i32 %cvr.view, 0");
             continue;
@@ -796,7 +912,41 @@ fn rewrite(text: &[u8], vertex: Option<&[u8]>) -> R<IrTwin> {
         }
         if kind[i] == 1 {
             if let Some((name, rest)) = definition(l) {
-                line(l);
+                if kind[i] == 4 {
+            if let Some((name, rest)) = definition(l) {
+                let code = code_part(rest);
+                let open = find_byte(code, b'(', 0).unwrap_or(usize::MAX);
+                let mut f = fields(sub(code, open.wrapping_add(1), code.len().wrapping_sub(open).wrapping_sub(2))?);
+                let u_arg = from(f[3], 6)?;
+                let serial = num(t63_serial);
+                t63_serial += 1;
+                let half = cat(&[b"%cvr.t63h", &serial]);
+                let right = cat(&[b"%cvr.t63r", &serial]);
+                let u_new = cat(&[b"%cvr.t63u", &serial]);
+                line(&cat(&[b"  ", &half, b" = fmul fast float ", u_arg, b", 5.000000e-01"]));
+                line(&cat(&[b"  ", &right, b" = fadd fast float ", &half, b", 5.000000e-01"]));
+                line(&cat(&[b"  ", &u_new, b" = select i1 %cvr.left, float ", &half, b", float ", &right]));
+                let u_field = cat(&[b"float ", &u_new]);
+                f[3] = &u_field;
+                let mut rebuilt = cat(&[b"  ", name, b" = ", sub(code, 0, open.wrapping_add(1))?]);
+                for (k, arg) in f.iter().enumerate() {
+                    if k != 0 {
+                        rebuilt.extend_from_slice(b", ");
+                    }
+                    rebuilt.extend_from_slice(arg);
+                }
+                rebuilt.push(b')');
+                line(&rebuilt);
+                continue;
+            }
+        }
+        if kind[i] == 5 {
+            if let Some((name, _)) = definition(l) {
+                line(&cat(&[b"  ", name, b" = fadd fast float 5.000000e-01, 1.000000e+00"]));
+                continue;
+            }
+        }
+        line(l);
                 let code = code_part(rest);
                 let f = fields(sub(code, HANDLE.len() - 4, code.len().wrapping_sub(HANDLE.len() - 4).wrapping_sub(1))?);
                 let twin = at(&handle_twin, name)?;
@@ -817,7 +967,41 @@ fn rewrite(text: &[u8], vertex: Option<&[u8]>) -> R<IrTwin> {
         }
         if kind[i] == 2 {
             if let Some((name, rest)) = definition(l) {
-                line(l);
+                if kind[i] == 4 {
+            if let Some((name, rest)) = definition(l) {
+                let code = code_part(rest);
+                let open = find_byte(code, b'(', 0).unwrap_or(usize::MAX);
+                let mut f = fields(sub(code, open.wrapping_add(1), code.len().wrapping_sub(open).wrapping_sub(2))?);
+                let u_arg = from(f[3], 6)?;
+                let serial = num(t63_serial);
+                t63_serial += 1;
+                let half = cat(&[b"%cvr.t63h", &serial]);
+                let right = cat(&[b"%cvr.t63r", &serial]);
+                let u_new = cat(&[b"%cvr.t63u", &serial]);
+                line(&cat(&[b"  ", &half, b" = fmul fast float ", u_arg, b", 5.000000e-01"]));
+                line(&cat(&[b"  ", &right, b" = fadd fast float ", &half, b", 5.000000e-01"]));
+                line(&cat(&[b"  ", &u_new, b" = select i1 %cvr.left, float ", &half, b", float ", &right]));
+                let u_field = cat(&[b"float ", &u_new]);
+                f[3] = &u_field;
+                let mut rebuilt = cat(&[b"  ", name, b" = ", sub(code, 0, open.wrapping_add(1))?]);
+                for (k, arg) in f.iter().enumerate() {
+                    if k != 0 {
+                        rebuilt.extend_from_slice(b", ");
+                    }
+                    rebuilt.extend_from_slice(arg);
+                }
+                rebuilt.push(b')');
+                line(&rebuilt);
+                continue;
+            }
+        }
+        if kind[i] == 5 {
+            if let Some((name, _)) = definition(l) {
+                line(&cat(&[b"  ", name, b" = fadd fast float 5.000000e-01, 1.000000e+00"]));
+                continue;
+            }
+        }
+        line(l);
                 let code = code_part(rest);
                 let open = find_byte(code, b'(', 0).unwrap_or(usize::MAX);
                 let f = fields(sub(code, open.wrapping_add(1), code.len().wrapping_sub(open).wrapping_sub(2))?);
@@ -862,6 +1046,48 @@ fn rewrite(text: &[u8], vertex: Option<&[u8]>) -> R<IrTwin> {
                     b" ",
                     &own,
                 ]));
+                continue;
+            }
+        }
+        if kind[i] == 4 {
+            if let Some((name, rest)) = definition(l) {
+                let code = code_part(rest);
+                let open = find_byte(code, b'(', 0).unwrap_or(usize::MAX);
+                let mut f = fields(sub(code, open.wrapping_add(1), code.len().wrapping_sub(open).wrapping_sub(2))?);
+                let u_arg = from(f[3], 6)?;
+                let serial = num(t63_serial);
+                t63_serial += 1;
+                let half = cat(&[b"%cvr.t63h", &serial]);
+                let right = cat(&[b"%cvr.t63r", &serial]);
+                let u_new = cat(&[b"%cvr.t63u", &serial]);
+                line(&cat(&[b"  ", &half, b" = fmul fast float ", u_arg, b", 5.000000e-01"]));
+                line(&cat(&[b"  ", &right, b" = fadd fast float ", &half, b", 5.000000e-01"]));
+                line(&cat(&[b"  ", &u_new, b" = select i1 %cvr.left, float ", &half, b", float ", &right]));
+                let u_field = cat(&[b"float ", &u_new]);
+                f[3] = &u_field;
+                let mut rebuilt = cat(&[b"  ", name, b" = ", sub(code, 0, open.wrapping_add(1))?]);
+                for (k, arg) in f.iter().enumerate() {
+                    if k != 0 {
+                        rebuilt.extend_from_slice(b", ");
+                    }
+                    rebuilt.extend_from_slice(arg);
+                }
+                rebuilt.push(b')');
+                line(&rebuilt);
+                continue;
+            }
+        }
+        if kind[i] == 5 {
+            if let Some((name, _)) = definition(l) {
+                line(&cat(&[b"  ", name, b" = fadd fast float 5.000000e-01, 1.000000e+00"]));
+                continue;
+            }
+        }
+        if kind[i] == 6 {
+            if let Some((name, rest)) = definition(l) {
+                let code = code_part(rest);
+                let f = fields(from(code, 16)?);
+                line(&cat(&[b"  ", name, b" = fsub fast float ", f[0], b", 5.000000e-01"]));
                 continue;
             }
         }
@@ -966,5 +1192,80 @@ pub unsafe extern "C" fn cvr_view_twin_ir_free(twin: *mut IrTwin) {
     if !twin.is_null() {
         // SAFETY: the rewrite handed out once.
         drop(unsafe { Box::from_raw(twin) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t63_sample_level_is_stereo_half_mapped() {
+        let ir = concat!(
+            "define void @ps_main() {\n",
+            "  %1 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 4, i32 63, i1 false)\n",
+            "  %2 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 3, i32 0, i32 10, i1 false)\n",
+            "  %3 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 1, i32 0, i1 false)\n",
+            "  %4 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %3, i32 0)\n",
+            "  %5 = extractvalue %dx.types.CBufRet.f32 %4, 0\n",
+            "  %6 = call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(i32 62, %dx.types.Handle %1, %dx.types.Handle %2, float %5, float 5.000000e-01, float undef, float undef, i32 0, i32 0, i32 undef, float 0.000000e+00)\n",
+            "  ret void\n",
+            "}\n",
+            "!dx.version = !{!0}\n",
+            "!dx.shaderModel = !{!1}\n",
+            "!dx.resources = !{!2}\n",
+            "!dx.entryPoints = !{!3}\n",
+            "!0 = !{i32 1, i32 0}\n",
+            "!1 = !{!\"ps\", i32 6, i32 0}\n",
+            "!2 = !{!4, null, !5, null}\n",
+            "!3 = !{void ()* @ps_main, !\"ps_main\", null, !2, null}\n",
+            "!4 = !{!6}\n",
+            "!5 = !{!7}\n",
+            "!6 = !{i32 4, %struct.T* undef, !\"\", i32 0, i32 63, i32 1, i32 2, i32 0, null}\n",
+            "!7 = !{i32 1, %struct.C* undef, !\"\", i32 0, i32 0, i32 1, i32 64, null}\n",
+        );
+        let twin = rewrite_for_views(ir.as_bytes(), None);
+        assert!(twin.ok, "err={}", String::from_utf8_lossy(&twin.error));
+        assert!(!twin.unchanged);
+        let out = String::from_utf8_lossy(&twin.text);
+        assert!(out.contains("%cvr.t63h0 = fmul fast float %5, 5.000000e-01"), "{out}");
+        assert!(out.contains("%cvr.t63r0 = fadd fast float %cvr.t63h0, 5.000000e-01"), "{out}");
+        assert!(out.contains("%cvr.t63u0 = select i1 %cvr.left, float %cvr.t63h0, float %cvr.t63r0"), "{out}");
+        assert!(out.contains("sampleLevel.f32(i32 62, %dx.types.Handle %1, %dx.types.Handle %2, float %cvr.t63u0, float 5.000000e-01"), "{out}");
+    }
+
+    #[test]
+    fn foliage_ign_cutout_variants_stabilized() {
+        let ir = concat!(
+            "define void @ps_main() {\n",
+            "  %10 = call float @dx.op.dot2.f32(i32 54, float %1, float %2, float 0x3FB12E2860000000, float 0x3F77E8B200000000)\n",
+            "  %11 = call float @dx.op.unary.f32(i32 22, float %10)\n",
+            "  %12 = fmul fast float %11, 0x404A7DD040000000\n",
+            "  %13 = call float @dx.op.unary.f32(i32 22, float %12)\n",
+            "  %14 = fadd fast float %13, 1.000000e+00\n",
+            "  %15 = fmul fast float %14, %3\n",
+            "  %16 = call float @dx.op.binary.f32(i32 36, float %15, float 0x3FECCCCCC0000000)\n",
+            "  %20 = call float @dx.op.dot2.f32(i32 54, float %1, float %2, float 0x3FB12E2860000000, float 0x3F77E8B200000000)\n",
+            "  %21 = call float @dx.op.unary.f32(i32 22, float %20)\n",
+            "  %22 = fmul fast float %21, 0x404A7DD040000000\n",
+            "  %23 = call float @dx.op.unary.f32(i32 22, float %22)\n",
+            "  %24 = fsub fast float %4, %23\n",
+            "  %25 = fcmp fast olt float %24, 0.000000e+00\n",
+            "  call void @dx.op.discard(i32 82, i1 %25)\n",
+            "  ret void\n",
+            "}\n",
+            "!dx.version = !{!0}\n",
+            "!dx.shaderModel = !{!1}\n",
+            "!dx.entryPoints = !{!3}\n",
+            "!0 = !{i32 1, i32 0}\n",
+            "!1 = !{!\"ps\", i32 6, i32 0}\n",
+            "!3 = !{void ()* @ps_main, !\"ps_main\", null, null, null}\n",
+        );
+        let twin = rewrite_for_views(ir.as_bytes(), None);
+        assert!(twin.ok, "err={}", String::from_utf8_lossy(&twin.error));
+        assert!(!twin.unchanged);
+        let out = String::from_utf8_lossy(&twin.text);
+        assert!(out.contains("  %14 = fadd fast float 5.000000e-01, 1.000000e+00\n"), "{out}");
+        assert!(out.contains("  %24 = fsub fast float %4, 5.000000e-01\n"), "{out}");
     }
 }

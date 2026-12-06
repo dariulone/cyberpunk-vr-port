@@ -314,3 +314,6 @@ mods/archive/cyberpunkvrport.archive
 /menu images/
 /cyberware images/
 /art/vr_lobby/
+
+# Local agent workspace files
+/.agents/

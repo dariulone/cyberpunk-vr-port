@@ -104,7 +104,8 @@ fn current_place() -> Place {
     unsafe {
         let menu_mode = cvr_cpp_menu_mode() != 0;
         let shared = cvr_cpp_shot_shared();
-        let map = !shared.is_null() && core::ptr::read_volatile((shared as *const u32).add(K_MAP_OPEN)) != 0;
+        let map = (!shared.is_null() && core::ptr::read_volatile((shared as *const u32).add(K_MAP_OPEN)) != 0)
+            || super::vr_menu::map_stick_capture();
         let mounted = core::ptr::read_volatile(&raw const g_isInVehicle);
         let mut controls = InputControls::default();
         super::live_reads::input_controls(&mut controls);
@@ -460,6 +461,39 @@ unsafe fn refresh_prompt_icons() -> bool {
     type Notify = unsafe extern "C" fn(usize, u32, u32) -> i64;
     core::mem::transmute::<usize, Notify>(base + NOTIFY_RVA)(mapping + 48, 0, read::<u32>(mapping + 504).unwrap_or(0));
     true
+}
+/// Trigger an immediate prompt-icon refresh (forcing gamepad prompt lookup when VR controllers are active
+/// so embedded native ink widgets show VR controller HUD hints instead of keyboard keycaps).
+pub fn refresh_prompt_icons_vr() -> bool {
+    const NOTIFY_RVA: usize = 0x798A10;
+    const ENGINE_RVA: usize = 0x3C2B390;
+    // SAFETY: main-thread call into InkSystem icon-mapping notifier verified on build 2.5.
+    unsafe {
+        let base = image_base();
+        if !cvr_engine::game_build::supported() || (*(&raw const ORIGINAL_LOOKUP)).is_null() {
+            return false;
+        }
+        let pattern = cvr_engine::code::Pattern::parse("48 89 5C 24 10 48 89 74 24 18 55 57");
+        if !pattern.is_some_and(|p| cvr_engine::code::expect(base + NOTIFY_RVA, &p)) {
+            return false;
+        }
+        let engine = read::<usize>(base + ENGINE_RVA).unwrap_or(0);
+        let mapping = if engine != 0 { read::<usize>(engine + 528).unwrap_or(0) } else { 0 };
+        if mapping == 0 {
+            return false;
+        }
+        let cur = read::<u32>(mapping + 504).unwrap_or(0);
+        // In InkSystem icon mapping: 1 = Keyboard/Mouse, 2 = Gamepad (which input_prompts + hud_hints remap to VR glyphs).
+        let target = if cur == 0 || cur == 1 {
+            *((mapping + 504) as *mut u32) = 2;
+            2
+        } else {
+            cur
+        };
+        type Notify = unsafe extern "C" fn(usize, u32, u32) -> i64;
+        core::mem::transmute::<usize, Notify>(base + NOTIFY_RVA)(mapping + 48, 0, target);
+        true
+    }
 }
 /// The layout the icons on screen were looked up with.
 static SHOWN: Mutex<PromptLayout> = Mutex::new(PromptLayout {

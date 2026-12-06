@@ -9,7 +9,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.7"
+version = "0.2.8"
 edition = "2021"
 license = "MIT"
 rust-version = "1.93"
@@ -18,13 +18,23 @@ rust-version = "1.93"
 unsafe_op_in_unsafe_fn = "deny"
 
 [profile.release]
-# Symbols in the release build, as the C++ DLL has them (CMakeLists.txt): a tester's dump must resolve.
-debug = "full"
+# Line-table symbols resolve crash dumps, inline frames, and PDB audits without full CodeView type bloat.
+debug = "line-tables-only"
 split-debuginfo = "packed"
 # A panic is caught at every boundary the game calls into (cvr_plugin::guard); unwinding stays possible for that.
 panic = "unwind"
-lto = "thin"
-codegen-units = 4
+# Intra-crate ThinLocal LTO (lto = false) avoids writing ~300 MB of unused LLVM bitcode into cvr_rust.lib while
+# producing identical single-crate optimization; 16 CGUs utilizes all threads instead of stalling on 4.
+lto = false
+codegen-units = 16
+
+[profile.release-fast]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 32
+incremental = false
+debug = "line-tables-only"
 
 [profile.dev]
 panic = "unwind"

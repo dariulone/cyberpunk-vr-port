@@ -7,7 +7,7 @@ license.workspace = true
 
 [lib]
 name = "cvr_rust"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["staticlib"]
 
 [dependencies]
 cvr-input = { path = "../cvr-input" }
@@ -24,7 +24,7 @@ cvr-host = { path = "../cvr-host" }
 cvr-engine = { path = "../cvr-engine" }
 red4ext-abi = { path = "../red4ext-abi" }
 serde_json = "1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 # The plugin's entry points (src/plugin.rs): only the DLL links them -- they call the C++ half's seams, which a test

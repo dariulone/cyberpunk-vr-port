@@ -270,6 +270,7 @@ pub mod single_pass;
 pub mod stereo_dlss;
 #[cfg(feature = "rust-build")]
 pub mod view_reuse;
+pub mod view_twin_gate;
 #[cfg(feature = "rust-build")]
 pub mod frame_graph;
 pub mod fog_history;
@@ -323,6 +324,8 @@ pub mod grading_lut;
 pub mod afw;
 #[cfg(feature = "rust-build")]
 pub mod foveated_dlss;
+#[cfg(feature = "rust-build")]
+pub mod foveated_fsr;
 #[cfg(feature = "rust-build")]
 pub mod swapchain;
 // The Rust hooks' registrations (formerly their CVR_HOOK lines).

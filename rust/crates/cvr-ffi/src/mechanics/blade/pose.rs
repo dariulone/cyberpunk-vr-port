@@ -14,7 +14,7 @@ struct Sample {
     tip: V4,
 }
 struct Seat {
-    weapon: Handle,
+    weapon: WeakHandle,
     serial: u32,
     track_at: V4,
     joint_serial: u32,
@@ -44,7 +44,7 @@ struct Seat {
     clock: f64,
 }
 struct Waiting {
-    weapon: Handle,
+    weapon: WeakHandle,
     serial: u32,
     track: V4,
 }
@@ -86,10 +86,16 @@ fn pose_offset(side: i32, d: V4) -> bool {
 fn clear(s: &mut State, phase: &'static str) {
     let side = s.side.unwrap_or(1);
     if let Some(seat) = s.seat.take() {
-        release_contact(&seat.weapon, seat.serial);
+        let w = seat.weapon.lock();
+        if !w.is_null() {
+            release_contact(&w, seat.serial);
+        }
         bn::clear_joint(side);
-    } else if let Some(w) = s.waiting.take() {
-        release_contact(&w.weapon, w.serial);
+    } else if let Some(wt) = s.waiting.take() {
+        let w = wt.weapon.lock();
+        if !w.is_null() {
+            release_contact(&w, wt.serial);
+        }
     }
     if s.sent {
         pose_offset(side, ZERO);
@@ -97,6 +103,18 @@ fn clear(s: &mut State, phase: &'static str) {
     }
     s.waiting = None;
     s.phase = phase;
+}
+/// WeaponObject.OnDetach: drop any seat/waiting pose bound to the detaching weapon.
+pub(super) fn weapon_detached(id: u64) {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        if s.weapon_id == Some(id) {
+            clear(&mut s, "idle");
+            s.serial = None;
+            s.weapon_id = None;
+            s.side = None;
+        }
+    });
 }
 /// M.reset: the contact let go, the pose's state forgotten.
 pub(in crate::mechanics) fn reset() {
@@ -240,7 +258,7 @@ fn frame(s: &mut State, dt: f64, pl: &Handle, w: &Handle, position: V4, axis: V4
             if depth <= 0.0 {
                 if puncture {
                     if s.waiting.is_none() {
-                        s.waiting = Some(Waiting { weapon: w.clone(), serial: n, track: tracked });
+                        s.waiting = Some(Waiting { weapon: WeakHandle::from_handle(w), serial: n, track: tracked });
                     }
                     s.phase = "awaiting overlap";
                     return;
@@ -250,7 +268,7 @@ fn frame(s: &mut State, dt: f64, pl: &Handle, w: &Handle, position: V4, axis: V4
             }
             let last_track = s.waiting.as_ref().map_or(tracked, |wt| wt.track);
             s.seat = Some(Seat {
-                weapon: w.clone(),
+                weapon: WeakHandle::from_handle(w),
                 serial: n,
                 track_at: tracked,
                 joint_serial: receipt_joint,

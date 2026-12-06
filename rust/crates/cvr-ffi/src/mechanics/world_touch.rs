@@ -337,6 +337,7 @@ fn computer_entry(computer: &Computer, widget: Handle, kind: Kind, control: Opti
         keypad: None,
         control,
         key,
+        device_kind: DeviceKind::Action,
         computer: Some((computer.clone(), kind)),
         browser: None,
         web_page: None,
@@ -372,7 +373,11 @@ fn computer_collect(computer: &Option<Computer>, w: &Handle, controller: &Option
         };
         b = computer_entry(c, widget_ref(controller, "closeButtonWidget")?, kind, None, format!("{path}/close"));
     } else if is_a(controller, "ComputerBannerWidgetController")? {
-        b = computer_entry(c, w.clone(), Kind::Banner, Some(controller.clone()), path.into());
+        let mut target = widget_ref(controller, "bannerButtonWidget")?;
+        if target.is_null() {
+            target = w.clone();
+        }
+        b = computer_entry(c, target, Kind::Banner, Some(controller.clone()), path.into());
     } else if is_a(controller, "LinkController")? {
         let browser = h(&c.layout, "GetInternetController", &[])?;
         if !browser.is_null() {
@@ -407,6 +412,36 @@ fn add_window_close(computer: &Option<Computer>, buttons: &mut Vec<Button>) -> R
     let Some(c) = computer else { return Ok(()) };
     if let Some(b) = computer_entry(c, h(&c.layout, "GetWindowCloseButton", &[])?, Kind::WindowClose, None, "computer_window_close".into()) {
         buttons.push(b);
+    }
+    Ok(())
+}
+/// Explicitly collect top-bar menu tabs from `menuButtonList` so heavy `window` content (webpages, device lists)
+/// can never starve or hide the computer's navigation tabs.
+fn add_menu_buttons(computer: &Option<Computer>, buttons: &mut Vec<Button>) -> R<()> {
+    let Some(c) = computer else { return Ok(()) };
+    let list = widget_ref(&c.layout, "menuButtonList")?;
+    if list.is_null() || !is_a(&list, "inkCompoundWidget")? {
+        return Ok(());
+    }
+    for i in 0..m::<i32>(&list, "GetNumChildren", &[])? {
+        let child = h(&list, "GetWidgetByIndex", &[Value::Int32(i)])?;
+        if child.is_null() || !m::<bool>(&child, "IsVisible", &[])? || m::<f32>(&child, "GetOpacity", &[])? <= 0.01 {
+            continue;
+        }
+        let ctrl = h(&child, "GetController", &[])?;
+        if ctrl.is_null() || !is_a(&ctrl, "ComputerMenuButtonController")? {
+            continue;
+        }
+        let mut target = handle_field(&ctrl, "targetWidget")?;
+        if target.is_null() {
+            target = child;
+        }
+        if buttons.iter().any(|b| b.widget.instance == target.instance) {
+            continue;
+        }
+        if let Some(b) = computer_entry(c, target, Kind::Menu, Some(ctrl), format!("computer_menu/{i}")) {
+            buttons.push(b);
+        }
     }
     Ok(())
 }
@@ -499,11 +534,18 @@ fn computer_activate(b: &Button) -> R<bool> {
 
 // ---- world_touch.lua ---------------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceKind {
+    Action,
+    Thumbnail,
+    TerminalReturn,
+}
 struct Button {
     widget: Handle,
     keypad: Option<Handle>,
     control: Option<Handle>,
     key: String,
+    device_kind: DeviceKind,
     computer: Option<(Computer, Kind)>,
     browser: Option<Handle>,
     web_page: Option<Handle>,
@@ -625,7 +667,7 @@ fn collect_buttons(root: &Handle, game_controller: &Handle) -> R<(Vec<Button>, V
         scrolls: &mut Vec<Scroll>,
     ) -> R<()> {
         *visited += 1;
-        if w.is_null() || *visited > 1200 || depth > 32 || !m::<bool>(&w, "IsVisible", &[])? || m::<f32>(&w, "GetOpacity", &[])? <= 0.01 {
+        if w.is_null() || *visited > 4096 || depth > 32 || !m::<bool>(&w, "IsVisible", &[])? || m::<f32>(&w, "GetOpacity", &[])? <= 0.01 {
             return Ok(());
         }
         let controller = some(h(&w, "GetController", &[])?);
@@ -644,6 +686,22 @@ fn collect_buttons(root: &Handle, game_controller: &Handle) -> R<(Vec<Button>, V
         if computer_collect(computer, &w, &controller, &path, result)? {
             return Ok(());
         }
+        if opt_is_a(&controller, "TerminalMainLayoutWidgetController")? {
+            let ret = h(controller.as_ref().expect("checked"), "GetReturnButton", &[])?;
+            if !ret.is_null() && !result.iter().any(|b| b.widget.instance == ret.instance) {
+                let rc = some(h(&ret, "GetController", &[])?);
+                result.push(Button {
+                    widget: ret,
+                    keypad: None,
+                    control: rc,
+                    key: format!("{path}/terminal_return"),
+                    device_kind: DeviceKind::TerminalReturn,
+                    computer: None,
+                    browser: None,
+                    web_page: None,
+                });
+            }
+        }
         let mut keypad = keypad;
         if opt_is_a(&controller, "KeypadDeviceController")? {
             keypad = controller.clone();
@@ -656,6 +714,7 @@ fn collect_buttons(root: &Handle, game_controller: &Handle) -> R<(Vec<Button>, V
                 keypad: keypad.clone(),
                 control: controller.clone(),
                 key: format!("{path}/{name}"),
+                device_kind: DeviceKind::Action,
                 computer: None,
                 browser: None,
                 web_page: None,
@@ -670,6 +729,27 @@ fn collect_buttons(root: &Handle, game_controller: &Handle) -> R<(Vec<Button>, V
                     keypad: None,
                     control: Some(c.clone()),
                     key: format!("{path}/{name}"),
+                    device_kind: DeviceKind::Action,
+                    computer: None,
+                    browser: None,
+                    web_page: None,
+                });
+            }
+            return Ok(());
+        } else if opt_is_a(&controller, "DeviceThumbnailWidgetControllerBase")? {
+            // Surveillance Cameras, Cameras, Turrets, Doors & Security Systems on Computer Local Network & Terminals.
+            let c = controller.as_ref().expect("checked");
+            let mut target = handle_field(c, "targetWidget")?;
+            if target.is_null() {
+                target = w.clone();
+            }
+            if !target.is_null() && m::<bool>(&target, "IsInteractive", &[])? {
+                result.push(Button {
+                    widget: target,
+                    keypad: None,
+                    control: Some(c.clone()),
+                    key: format!("{path}/{name}"),
+                    device_kind: DeviceKind::Thumbnail,
                     computer: None,
                     browser: None,
                     web_page: None,
@@ -687,6 +767,7 @@ fn collect_buttons(root: &Handle, game_controller: &Handle) -> R<(Vec<Button>, V
     }
     walk(root.clone(), None, 0, String::new(), &mut visited, &computer, vertical, &mut result, &mut scrolls)?;
     add_window_close(&computer, &mut result)?;
+    add_menu_buttons(&computer, &mut result)?;
     Ok((result, scrolls))
 }
 
@@ -703,14 +784,23 @@ fn usable(b: &Button) -> R<bool> {
     if let Some(keypad) = &b.keypad {
         return m::<bool>(keypad, "CanHandleClickAction", &[]);
     }
-    let control = b.control.as_ref().ok_or("no control")?;
-    if !m::<bool>(control, "CanExecuteAction", &[])? {
-        return Ok(false);
+    match b.device_kind {
+        DeviceKind::TerminalReturn => Ok(true),
+        DeviceKind::Thumbnail => {
+            let control = b.control.as_ref().ok_or("no control")?;
+            Ok(!h(control, "GetAction", &[])?.is_null())
+        }
+        DeviceKind::Action => {
+            let control = b.control.as_ref().ok_or("no control")?;
+            if !m::<bool>(control, "CanExecuteAction", &[])? {
+                return Ok(false);
+            }
+            // SAFETY: the controller, held; the array result owned until its length is read.
+            let actions = unsafe { method_owned(control.instance, "GetActions", &[]) }.ok_or("GetActions failed")?;
+            // SAFETY: a DynArray: entries, capacity, size.
+            Ok(unsafe { *(actions.as_ptr().add(0x0C) as *const u32) } > 0)
+        }
     }
-    // SAFETY: the controller, held; the array result owned until its length is read.
-    let actions = unsafe { method_owned(control.instance, "GetActions", &[]) }.ok_or("GetActions failed")?;
-    // SAFETY: a DynArray: entries, capacity, size.
-    Ok(unsafe { *(actions.as_ptr().add(0x0C) as *const u32) } > 0)
 }
 /// The widget's global rectangle (x, y, width, height); None for a rotated or sheared one or no size.
 fn rect(w: &Handle) -> R<Option<[f64; 4]>> {
@@ -864,6 +954,30 @@ fn activate(s: &mut State, panel: usize, button: usize, hand: usize) -> R<bool> 
         // The same per-key handler as OnMouseButtonReleased: digit limits, authorization, password checks, sounds and
         // the native door action callbacks kept.
         m::<()>(keypad, "HandleButtonClicked", &[Value::Handle(&b.widget)])?;
+    } else if b.device_kind == DeviceKind::Thumbnail {
+        let control = b.control.as_ref().ok_or("no control")?;
+        let action = h(control, "GetAction", &[])?;
+        if action.is_null() {
+            return Ok(false);
+        }
+        let mut pl = Handle::null();
+        // SAFETY: GetPlayer(GameInstance) into a handle of ours.
+        unsafe { crate::anim_lookup::get_player(&mut pl) };
+        let weak_pl = red4ext_abi::handle::WeakHandle::from_handle(&pl);
+        m::<()>(
+            &p.controller,
+            "ExecuteAction",
+            &[Value::Handle(&action), Value::Ptr((&weak_pl as *const red4ext_abi::handle::WeakHandle).cast())],
+        )?;
+    } else if b.device_kind == DeviceKind::TerminalReturn {
+        let owner = h(&p.controller, "GetOwnerEntity", &[])?;
+        if owner.is_null() {
+            return Ok(false);
+        }
+        let class = crate::script_call::class_any("RequestBreadCrumbBarUpdateEvent").ok_or("no RequestBreadCrumbBarUpdateEvent")?;
+        // SAFETY: a new event owned by its handle; default breadCrumbData has empty elementName -> ClearBreadcrumbStack + ResolveBreadcrumbLevel.
+        let event = unsafe { Handle::from_instance(class.create_instance()) };
+        m::<()>(&owner, "QueueEvent", &[Value::Handle(&event)])?;
     } else {
         m::<()>(&b.widget, "CallCustomCallback", &[Value::U64(CName::hashed("OnExecuteButtonAction").0)])?;
     }
@@ -1103,4 +1217,9 @@ pub(in crate::mechanics) fn shutdown() {
         s.player_id = None;
         s.elapsed = 0.0;
     }
+}
+/// Drop cached world-widget/device handles without script calls before world teardown.
+pub(in crate::mechanics) fn detach() {
+    let old = STATE.lock().unwrap_or_else(|p| p.into_inner()).take();
+    drop(old);
 }

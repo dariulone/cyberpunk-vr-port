@@ -68,7 +68,7 @@ return {
         -- dropping out again (it caught too weakly). The radius is what decides both when the fingers fade in and
         -- how far out a grip can be taken, and this pistol is the longest of the set -- 240 mm from the slide slot to
         -- the muzzle against the Unity's 149 -- so the same 50 mm reads as a much tighter target on it.
-        previewRadius = 0.075,
+        previewRadius = 0.050,
         blendTime  = 0.15,
         pullSndAt  = 0.20,
         ejectAt    = 0.55,
@@ -95,6 +95,7 @@ return {
             -- comes at the slide from a different arm than a tracked one does -- but where a VR palm wants to land
             -- is a thing only the headset can answer.
             overhand = { off = { -0.0631, -0.0899, -0.0341 },
+                         previewOff = { 0.0, 0.010, 0.025 },
                          rot = {  0.1781, -0.4405,  0.0719,  0.8769 },
                          pose = 'liberty_slide_left_palm' },
             -- 8 frames, 4.9 mm, 3.55 deg. Note off[2] = -0.1772 against the Unity's measured -0.1780: two different

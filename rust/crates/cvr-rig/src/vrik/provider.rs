@@ -81,6 +81,7 @@ extern "C" {
     static mut CyberpunkVR_DualWieldUntil: u64;
     static CyberpunkVR_MainIsRightEye: i32;
     static CyberpunkVR_IpdInWorldPos: i32;
+    static g_lastLocateQuat: [f32; 4];
     static mut g_VRSprintActive: i32;
     static mut g_VRTakedownState: i32;
     static mut g_VRBodyCarryingState: i32;
@@ -462,31 +463,50 @@ unsafe extern "C" fn prov_stub<const C: usize, const S: usize>(rcx: usize, rdx: 
         };
         match mode {
             6 => {
-                // The muzzle with the spread kept: the whole cone turned onto the barrel (delta from the frame's
-                // first pellet).
+                // Turn the projectile's launch cone from the un-spread engine camera frame onto the VR muzzle so
+                // every projectile (single-shot and multi-pellet) preserves true vanilla + attachment spread
+                // instead of latching pellet #0's randomized angle (which erased single-shot spread and tilted
+                // multi-pellet smart bursts upward/off-axis).
                 let mq = MUZZLE_Q.get();
                 if mq[0] * mq[0] + mq[1] * mq[1] + mq[2] * mq[2] + mq[3] * mq[3] > 0.5 {
-                    let seq = g_provMuzzleSeq.load(Ordering::Relaxed);
-                    if DELTA_SEQ.load(Ordering::Relaxed) != seq {
-                        let (cqx, cqy, cqz, cqw) = (-q[0], -q[1], -q[2], q[3]);
-                        DELTA_Q.set([
-                            mq[3] * cqx + mq[0] * cqw + mq[1] * cqz - mq[2] * cqy,
-                            mq[3] * cqy - mq[0] * cqz + mq[1] * cqw + mq[2] * cqx,
-                            mq[3] * cqz + mq[0] * cqy - mq[1] * cqx + mq[2] * cqw,
-                            mq[3] * cqw - mq[0] * cqx - mq[1] * cqy - mq[2] * cqz,
-                        ]);
-                        DELTA_SEQ.store(seq, Ordering::Relaxed);
+                    let cam_q = unsafe { core::ptr::read_volatile(&raw const g_lastLocateQuat) };
+                    let cam_n = cam_q[0] * cam_q[0] + cam_q[1] * cam_q[1] + cam_q[2] * cam_q[2] + cam_q[3] * cam_q[3];
+                    let smart_at = SMART_WEAPON_STAMP_MS.load(Ordering::Relaxed);
+                    let is_smart = smart_at != 0
+                        && windows_sys::Win32::System::SystemInformation::GetTickCount64().wrapping_sub(smart_at) < 250;
+                    let q_fwd = prov_rot_vec(&q, &[0.0, 1.0, 0.0]);
+                    let mq_fwd = prov_rot_vec(&mq, &[0.0, 1.0, 0.0]);
+                    let cam_ok = cam_n.is_finite() && (0.95..=1.05).contains(&cam_n);
+                    let skip_double_rot = is_smart && cam_ok && {
+                        let cam_fwd = prov_rot_vec(&cam_q, &[0.0, 1.0, 0.0]);
+                        let dot_mq = q_fwd[0] * mq_fwd[0] + q_fwd[1] * mq_fwd[1] + q_fwd[2] * mq_fwd[2];
+                        let dot_cam = q_fwd[0] * cam_fwd[0] + q_fwd[1] * cam_fwd[1] + q_fwd[2] * cam_fwd[2];
+                        dot_mq > 0.90 && dot_cam < 0.85
+                    };
+                    if !skip_double_rot {
+                        let base_q = if cam_ok {
+                            cam_q
+                        } else {
+                            let seq = g_provMuzzleSeq.load(Ordering::Relaxed);
+                            if DELTA_SEQ.load(Ordering::Relaxed) != seq {
+                                let (cqx, cqy, cqz, cqw) = (-q[0], -q[1], -q[2], q[3]);
+                                DELTA_Q.set(mul(mq, [cqx, cqy, cqz, cqw]));
+                                DELTA_SEQ.store(seq, Ordering::Relaxed);
+                            }
+                            // Fall back to cached DELTA_Q when camera quat is unavailable.
+                            let d = DELTA_Q.get();
+                            q = mul(d, q);
+                            changed = true;
+                            [0.0; 4]
+                        };
+                        if cam_ok {
+                            let d = mul(mq, [-base_q[0], -base_q[1], -base_q[2], base_q[3]]);
+                            DELTA_Q.set(d);
+                            DELTA_SEQ.store(g_provMuzzleSeq.load(Ordering::Relaxed), Ordering::Relaxed);
+                            q = mul(d, q);
+                            changed = true;
+                        }
                     }
-                    let d = DELTA_Q.get();
-                    let (dx, dy, dz, dw) = (d[0], d[1], d[2], d[3]);
-                    let (ax, ay, az, aw) = (q[0], q[1], q[2], q[3]);
-                    q = [
-                        dw * ax + dx * aw + dy * az - dz * ay,
-                        dw * ay - dx * az + dy * aw + dz * ax,
-                        dw * az + dx * ay - dy * ax + dz * aw,
-                        dw * aw - dx * ax - dy * ay - dz * az,
-                    ];
-                    changed = true;
                 }
             }
             5 => {
@@ -850,26 +870,57 @@ state_setter!(SetVRSprintActive, "SetVRSprintActive(active) -> Int32: the game's
     g_VRSprintActive = (active != 0) as i32;
 });
 state_setter!(SetVRLocomotionState, "SetVRLocomotionState(state) -> Int32 (gamePSMLocomotionStates; negative unknown).", state: i32 = -1, {
-    g_VRLocomotionState = state;
+    set_locomotion_state(state);
 });
 state_setter!(SetVRLocomotionDetailed, "SetVRLocomotionDetailed(state) -> Int32 (gamePSMDetailedLocomotionStates).", state: i32 = -1, {
-    g_VRLocomotionDetailed = state;
+    set_locomotion_detailed(state);
 });
 state_setter!(SetVRScannerState, "SetVRScannerState(state) -> Int32.", state: i32 = 0, {
-    cvr_input_publish_scanner_vision(state);
+    set_scanner_state(state);
 });
 state_setter!(SetVRWorldTimeScale, "SetVRWorldTimeScale(scale) -> Int32: the world's time dilation (main's 0.2.4).", scale: f32 = 1.0, {
-    cvr_input_world_time_scale(scale);
+    set_world_time_scale(scale);
 });
 /// SetVRPairedAnimationState(takedown, bodyCarrying, bodyDisposal) -> Int32 (negative unknown).
 #[no_mangle]
 pub unsafe extern "C" fn SetVRPairedAnimationState(_this: *mut c_void, frame: *mut Frame, out: *mut i32, _unused: i64) {
     let (mut takedown, mut carrying, mut disposal) = (-1i32, -1i32, -1i32);
     params!(frame, takedown, carrying, disposal);
-    g_VRTakedownState = takedown;
-    g_VRBodyCarryingState = carrying;
-    g_VRBodyDisposalState = disposal;
+    set_paired_animation_state(takedown, carrying, disposal);
     put(out, 1);
+}
+/// THE VRIK PUMP'S FIVE STATE SETTERS, FOR RUST (rust/crates/cvr-ffi/src/mechanics/vrik.rs push_locomotion): the
+/// natives above forward to these, and the pump calls them directly every frame instead of through the script VM --
+/// five VM round trips a frame (a function lookup, the argument marshalling with its heap allocations, a stack frame,
+/// the guarded execute and params! on this side) for what is a global store or one atomic publish each. The natives
+/// stay registered: the mechanics' startup check looks for them and the CET Lua path still calls them. Nothing is
+/// skipped when a value is unchanged -- the scanner publish stamps its tick for freshness. None of these reach C++ code
+/// (the globals are plain stores, the two publishes are cvr-rig's own atomics), so the call needs no SEH guard.
+pub fn set_locomotion_state(state: i32) {
+    // SAFETY: the export, written on the main thread as the native writes it.
+    unsafe { g_VRLocomotionState = state };
+}
+/// SetVRLocomotionDetailed's effect (see [`set_locomotion_state`]).
+pub fn set_locomotion_detailed(state: i32) {
+    // SAFETY: as in set_locomotion_state.
+    unsafe { g_VRLocomotionDetailed = state };
+}
+/// SetVRScannerState's effect (see [`set_locomotion_state`]).
+pub fn set_scanner_state(state: i32) {
+    cvr_input_publish_scanner_vision(state);
+}
+/// SetVRWorldTimeScale's effect (see [`set_locomotion_state`]).
+pub fn set_world_time_scale(scale: f32) {
+    cvr_input_world_time_scale(scale);
+}
+/// SetVRPairedAnimationState's effect (see [`set_locomotion_state`]).
+pub fn set_paired_animation_state(takedown: i32, carrying: i32, disposal: i32) {
+    // SAFETY: the three exports, written on the main thread as the native writes them.
+    unsafe {
+        g_VRTakedownState = takedown;
+        g_VRBodyCarryingState = carrying;
+        g_VRBodyDisposalState = disposal;
+    }
 }
 state_setter!(SetVRBodyCarryBothHands, "SetVRBodyCarryBothHands(bothHands) -> Int32 (AnimFeature_Carry.useBothHands).", both: bool = false, {
     g_VRBodyCarryBothHands = both as i32;

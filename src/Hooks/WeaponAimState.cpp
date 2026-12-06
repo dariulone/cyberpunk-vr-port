@@ -25,7 +25,7 @@ extern "C" __declspec(dllexport) unsigned long long CyberpunkVR_DebugPhysicalRay
 extern "C" __declspec(dllexport) float CyberpunkVR_DebugPhysicalRaySightLift[4] = {};
 extern "C" __declspec(dllexport) float CyberpunkVR_DebugPhysicalRayRawForward[4] = {};
 extern "C" __declspec(dllexport) float CyberpunkVR_DebugPhysicalRayOutForward[4] = {};
-extern "C" __declspec(dllexport) int32_t CyberpunkVR_ConeCentreFromCamera = 0;
+extern "C" __declspec(dllexport) int32_t CyberpunkVR_ConeCentreFromCamera = 1;
 extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugConeFirstRay = 0;
 extern "C" __declspec(dllexport) unsigned long long CyberpunkVR_DebugPhysicalRayShared = 0;
 extern "C" __declspec(dllexport) int CyberpunkVR_HitscanSharedRay = 1;

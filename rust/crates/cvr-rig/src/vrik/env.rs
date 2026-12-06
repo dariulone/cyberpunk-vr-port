@@ -116,6 +116,9 @@ extern "C" {
     pub static mut g_VRFKSnapPos: [[f32; 3]; MAX_BONES];
     pub static mut g_VRFKSnapRot: [[f32; 4]; MAX_BONES];
     pub static mut g_VRFKSnapCount: i32;
+    pub static mut g_VRFKSnapEntityPos: [f32; 3];
+    pub static mut g_VRFKSnapEntityQuat: [f32; 4];
+    pub static mut g_VRFKSnapEntityValid: i32;
     pub static mut g_VRUpperOwned: [bool; MAX_BONES];
     pub static mut g_VRShadowSource: [i32; MAX_BONES];
     pub static mut g_VRHeadReferenceValid: bool;

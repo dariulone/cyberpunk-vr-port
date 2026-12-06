@@ -638,8 +638,9 @@ void VRHudPanelUpdate(RED4ext::IScriptable*, RED4ext::CStackFrame* frame, int32_
     FlushRepaints(2);   // still queued: no frame submit since the last update
     // Before anything below can return: the script's upkeep ran whatever the HUD panel's state.
     CommitScan();
-    // Dedicated camera/turret weapons retain their own optical aiming axis.
-    cvr::gaze::headLook.store(g_menuModeValue==0 && !DeviceCamActive() && !cvr::anim::IsHeadAimWeaponActive(),std::memory_order_relaxed);
+    // SniperNest / turret & head-aimed weapons retain the optical axis; recon drone & surveillance cameras share
+    // the unified vertical gaze centre so their HUD and scanner sit at the comfortable eye level.
+    cvr::gaze::headLook.store(g_menuModeValue==0 && !cvr::camera::SniperHeadFollowActive() && !cvr::anim::IsHeadAimWeaponActive(),std::memory_order_relaxed);
     auto proxy = root ? root->layerProxy : Handle<ink::LayerProxy>{};
     auto layer = proxy ? proxy->layer.Lock() : Handle<ink::Layer>{};
     const bool hudLayer = layer && layer->GetType()->GetName() == CName("inkHUDLayer");

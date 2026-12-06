@@ -540,3 +540,19 @@ pub(super) fn publish(s: &mut State) {
     // SAFETY: the physics hands' script-side staging.
     unsafe { cvr_rig::vrik::physhands::people::set_people(b.sent as i32) };
 }
+/// Detach all cached NPC / slot-component handles without touching the detaching world; caller drops outside lock.
+pub(super) fn take_handles(s: &mut State) -> (Vec<Handle>, HashMap<u64, NpcRef>, [Option<NpcRef>; NPC_MAX], [Option<NpcRef>; 2]) {
+    let b = &mut s.people;
+    b.n = 0;
+    b.nw = [None; NPC_MAX];
+    b.nf = [None; NPC_MAX];
+    b.drawn.clear();
+    // SAFETY: the physics hands' script-side staging.
+    unsafe { cvr_rig::vrik::physhands::people::set_people(0) };
+    (
+        std::mem::take(&mut b.list),
+        std::mem::take(&mut b.recs),
+        std::mem::take(&mut b.at),
+        std::mem::take(&mut b.held_rec),
+    )
+}

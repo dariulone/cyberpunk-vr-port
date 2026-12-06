@@ -190,6 +190,7 @@ const ROOT_SCANNER: u32 = 1;
 const ROOT_WINDOW_ORIGIN: u32 = 2;
 const ROOT_INTERACTION: u32 = 4;
 const ROOT_GAZE_DOT: u32 = 8;
+const ROOT_LEFT_PAD: u32 = 16;
 
 const fn entry_hash(name: &[u8]) -> u64 {
     let mut h: u64 = 14695981039346656037;
@@ -712,6 +713,9 @@ fn publish_masks(s: &State) {
 /// visibility request.
 unsafe fn restore_mask(mask: &Mask) {
     let widget = mask.widget.instance as usize;
+    if widget < 0x10000 || !cvr_engine::code::read::<usize>(widget).is_some_and(|vt| vt >= 0x10000) {
+        return;
+    }
     let wanted = mask.wanted_visible.load(Relaxed);
     let layout_changed = at::<bool>(widget, WIDGET_AFFECTS_LAYOUT) != mask.original_affects_layout;
     set(widget, WIDGET_AFFECTS_LAYOUT, mask.original_affects_layout);
@@ -1197,9 +1201,9 @@ fn upkeep_roots(s: &mut State, hud: usize, g: &GameState) -> bool {
             continue;
         }
         if r.flags & ROOT_GAZE_DOT != 0 {
-            // The persistent dot and the braindance HUD: full-screen roots laid out about the screen's middle, which
-            // under the asymmetric projection is not where the head looks. Moved onto the gaze line like the scanner's
-            // crop.
+            // The persistent dot and braindance HUD live on the native 2D canvas whose unshifted centre is 50%
+            // screen height (`middle_tan`); `CanvasOffset` (`-(tangent_y - middle_tan)/half_tan * H/2`) shifts them
+            // onto the exact unified gaze ray (-9.3 deg / 47.2% on Quest 3) regardless of 3D HUD panel mode.
             let y = if g.menu_mode == 0 {
                 // SAFETY: the adapter; the export read.
                 unsafe {
@@ -1257,12 +1261,16 @@ fn upkeep_roots(s: &mut State, hud: usize, g: &GameState) -> bool {
             )
         };
         let padding = r.padding;
-        let (mut x, mut y, mut width, mut height) = (
-            -padding,
-            -padding,
-            size[0] + padding * 2.0,
-            size[1] + padding * 2.0,
-        );
+        let (mut x, mut y, mut width, mut height) = if r.flags & ROOT_LEFT_PAD != 0 {
+            (-padding, 0.0, size[0] + padding, size[1])
+        } else {
+            (
+                -padding,
+                -padding,
+                size[0] + padding * 2.0,
+                size[1] + padding * 2.0,
+            )
+        };
         if r.flags & ROOT_WINDOW_ORIGIN != 0 {
             // Centered roots with anchorPoint (0,0): the crop starts at the root's offset within its window.
             let origin = child_position(window, &r.root);
@@ -1629,8 +1637,9 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
         flush_repaints(s, 2); // still queued: no frame submit since the last update
                               // Before anything below can return: the script's upkeep ran whatever the HUD panel's state.
         commit_scan(s);
-        // Dedicated camera/turret weapons retain their own optical aiming axis.
-        cvr_cpp_gaze_head_look(g.menu_mode == 0 && !g.device_cam && !g.head_aim_weapon);
+        // SniperNest / turret & head-aimed weapons retain the optical axis; recon drone & surveillance cameras share
+        // the unified vertical gaze centre so their HUD and scanner sit at the comfortable eye level.
+        cvr_cpp_gaze_head_look(g.menu_mode == 0 && !g.sniper_follow && !g.head_aim_weapon);
         let r = root.instance as usize;
         let proxy: usize = if r != 0 { at(r, WIDGET_LAYER_PROXY) } else { 0 };
         let layer = if proxy != 0 {

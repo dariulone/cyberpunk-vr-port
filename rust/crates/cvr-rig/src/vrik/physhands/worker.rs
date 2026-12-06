@@ -184,6 +184,7 @@ impl Work {
         // cabin, which would hold it (and the support hand) at the glass and the pillars.
         let vehicle_weapon = in_vehicle && weapon;
         let world = !scanner
+            && !super::in_moving_elevator()
             && s.enabled != 0
             && lc!(xrHandPhysics) != 0
             && lc!(xrHandCollision) != 0
@@ -198,7 +199,9 @@ impl Work {
             && !scene;
         let mut w = Wanted::default();
         for side in 0..2 {
-            w.on[side] = world && TARGETS[side].read().is_some_and(|t| now.wrapping_sub(t.at) < 150);
+            // Item #18: disable per-hand physics while gripping the steering wheel so collision cannot fight rim IK.
+            let wheel_held = in_vehicle && super::super::wheel_grab::cvr_anim_wheel_blend(side as i32) > 0.0;
+            w.on[side] = world && !wheel_held && TARGETS[side].read().is_some_and(|t| now.wrapping_sub(t.at) < 150);
             if w.on[side] != self.was_on[side] {
                 self.was_on[side] = w.on[side];
                 cvr_host::vlog!(

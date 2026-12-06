@@ -10,6 +10,11 @@ use std::time::Instant;
 use red4ext_abi::api::GameApplication;
 use red4ext_abi::stack::StackFrame;
 
+extern "C" {
+    fn cvr_cpp_face_tick();
+    fn cvr_cpp_face_shutdown();
+}
+
 /// VRRustMechanics' bits: the mechanics whose Lua the plugin replaces.
 pub const SMOKING: i32 = 1 << 0;
 pub const BASKETBALL: i32 = 1 << 1;
@@ -93,6 +98,9 @@ mod car_hands_probe;
 mod hold;
 mod holster;
 mod holster_data;
+mod gun_flight;
+mod loose_hands;
+mod gun_sounds;
 mod hands_only;
 mod hands_only_data;
 mod hud_clearance;
@@ -123,6 +131,9 @@ pub(crate) mod journal_watch;
 pub(crate) mod engine_services;
 mod workspot;
 mod wilson_range;
+mod shooting_range;
+mod shooting_range_spawner;
+mod shooting_range_targets;
 pub(crate) mod hotkeys;
 pub(crate) mod dev_overlay;
 mod dev_windows;
@@ -159,6 +170,8 @@ mod menu_core;
 #[allow(dead_code)]
 mod menu_data;
 #[allow(dead_code)]
+mod menu_gsettings;
+#[allow(dead_code)]
 mod menu_pictures;
 #[allow(dead_code)]
 mod menu_ink;
@@ -192,6 +205,10 @@ mod menu_glamdoc;
 mod menu_stashview;
 #[allow(dead_code)]
 mod menu_load;
+#[allow(dead_code)]
+mod menu_save;
+#[allow(dead_code)]
+mod menu_map;
 #[allow(dead_code)]
 mod menu_rt;
 #[allow(dead_code)]
@@ -479,6 +496,8 @@ macro_rules! each {
 
 fn update_frame() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
+    // the frame's one GetActiveWeapon and its entity ids (frame_active_weapon), let go when this returns
+    let _weapon_frame = weapon_frame_begin();
     {
         // The lobby is the main menu's: it ticks before the world's player exists.
         static LOBBY_LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -530,11 +549,15 @@ fn update_frame() -> bool {
     each! {
         vrik::tick(dt);
         vrik_mirror::tick(f64::from(dt));
+        // SAFETY: C++ face tracking tick (src/Anim/FaceTracking.cpp).
+        unsafe { cvr_cpp_face_tick() };
         coop_props::tick();
         world_markers::coop_markers_tick();
+        world_markers::smart_markers_tick();
         force_fpp::tick(dt);
         weapon::tick(dt);
         weapon_combat::tick(dt);
+        gun_flight::tick(dt);
         holster::tick(dt);
         belt::tick(dt);
         reload::tick(dt);
@@ -565,6 +588,7 @@ fn update_frame() -> bool {
         arm_b::tick(dt);
         aim_threat::tick();
         wilson_range::tick();
+        shooting_range::tick(dt);
         vrcam_select::tick();
         hud_panel::tick();
         hud_hints::tick(dt);
@@ -588,6 +612,37 @@ fn update_frame() -> bool {
         menu_wardrobe::watch();
     }
     false
+}
+
+/// Drop every cached session/entity/item/UI handle across all mechanics before world teardown
+/// (`Session/BeforeEnd`, `PlayerPuppet::OnDetach`, and right before `LoadSavedGame`) so no strong
+/// `Handle<gameItemData>` / `Handle<gameItemObject>` / `InventoryDataManagerV2` is ever dropped
+/// after `gameStatsSystem` has cleared (which NULL-derefs at `Cyberpunk2077.exe+0x196725`).
+pub(in crate::mechanics) fn detach_session_handles() {
+    coop_props::forget();
+    holster::ask_release();
+    hand_collision::detach();
+    reload::detach();
+    gun_flight::detach();
+    belt::detach();
+    optics::detach();
+    melee::detach();
+    blade::detach();
+    blade::pose_reset();
+    boards::detach();
+    weapon::detach();
+    reach::detach_session();
+    ball::detach();
+    world_touch::detach();
+    wrist_hud::detach();
+    hud_hints::detach();
+    hud_panel::detach();
+    force_fpp::detach();
+    aim_threat::detach();
+    menu_wheel::detach();
+    menu_main::detach();
+    ladder::clear_captured();
+    driving::modal_list(None);
 }
 
 /// Once, from the first frame with a player: every class static, scripted static, game system getter and plugin
@@ -678,6 +733,7 @@ pub unsafe extern "C" fn exit(_app: *mut GameApplication) -> bool {
         arm_b::shutdown();
         aim_threat::shutdown();
         wilson_range::shutdown();
+        shooting_range::shutdown();
         story_attention::shutdown();
         keypad_input::shutdown();
         hud_panel::shutdown();
@@ -688,12 +744,15 @@ pub unsafe extern "C" fn exit(_app: *mut GameApplication) -> bool {
         hands_only::shutdown();
         hand_collision::shutdown();
         weapon::shutdown();
+        gun_flight::shutdown();
         holster::shutdown();
         belt::shutdown();
         reload::shutdown();
         lobby::shutdown();
         menu_main::shutdown();
         vrik_mirror::shutdown();
+        // SAFETY: C++ face tracking shutdown (src/Anim/FaceTracking.cpp).
+        unsafe { cvr_cpp_face_shutdown() };
         reload_recorder::shutdown();
     }
     true
@@ -1605,11 +1664,12 @@ mod physical_crouch {
 /// pause and the fast-stroke state into the swim strokes (SetVRSwimmingState); a surface or idle state (0, 3) ends a
 /// fast stroke. A failing bridge is reported once until it works again; the Running state's exit publishes "no player".
 mod swimming {
-    use crate::script_call::{call_global_handle, call_handle, method, property_of_kind, Value};
+    use super::Held;
+    use crate::script_call::method;
     use cvr_host::log;
     use red4ext_abi::handle::Handle;
-    use red4ext_abi::rtti::RttiKind;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::Mutex;
 
     pub(super) static FAST: AtomicI32 = AtomicI32::new(-1);
     static REPORTED_ERROR: AtomicBool = AtomicBool::new(false);
@@ -1619,24 +1679,38 @@ mod swimming {
         fn cvr_swimming_publish_state(player: usize, state: i32, fast: i32, paused: bool, water_context: bool);
     }
 
-    /// (state, water context) from the player's state machine blackboard and its water tests.
+    /// What this bridge read this frame that the ladder's (the next tick in update_frame's list) reads too: the player
+    /// (GetPlayer) and the pause (GetSystemRequestsHandler and IsGamePaused) -- three script calls a frame the ladder
+    /// asked again. The pause is kept as its Result, so the ladder keeps its own early return on a failing read, at its
+    /// own point (after its clear); None where this bridge stopped before reading it, and the ladder reads it itself.
+    /// The slot is emptied at the start of every swimming tick and taken by the ladder's, so a frame never sees
+    /// another frame's values (a panicking swimming tick leaves it empty).
+    pub(super) struct Frame {
+        pub(super) player: Held,
+        pub(super) paused: Option<Result<bool, String>>,
+    }
+    static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
+    /// This frame's player and pause as the swimming bridge read them, once; None when it did not run this frame.
+    pub(super) fn take_frame() -> Option<Frame> {
+        FRAME.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    /// (state, water context) from the player's state machine blackboard and its water tests. The board is kept per
+    /// player instance and the definition's field ids for the process (boards' caches): every frame asked
+    /// GetPlayerStateMachineBlackboard and GetAllBlackboardDefs again and looked 3 names up. The steps fail as before,
+    /// in the same order (the logged words can differ: boards' "no PlayerStateMachine definition", "no Swimming field").
     fn player_state(player: &Handle) -> Result<(i32, bool), String> {
         let mut state = -1;
         let mut water = false;
-        // SAFETY: the player, held by the caller; each object held by its handle for the calls after it.
+        let board = super::boards::psm_board(player)?;
+        if !board.is_null() {
+            let swimming = super::boards::cached_field("PlayerStateMachine", "Swimming")?;
+            let high_level = super::boards::cached_field("PlayerStateMachine", "HighLevel")?;
+            state = super::boards::get::<i32>(&board, "GetInt", swimming)?;
+            water = super::boards::get::<i32>(&board, "GetInt", high_level)? == 6;
+        }
+        // SAFETY: the player, held by the caller.
         unsafe {
-            let board = call_handle(player.instance, "GetPlayerStateMachineBlackboard", &[]).ok_or("GetPlayerStateMachineBlackboard failed")?;
-            if !board.is_null() {
-                let defs = call_global_handle(core::ptr::null_mut(), "GetAllBlackboardDefs", &[]).filter(|h| !h.is_null()).ok_or("GetAllBlackboardDefs failed")?;
-                let psm = &*(property_of_kind(defs.instance, "PlayerStateMachine", RttiKind::Handle as u8).ok_or("no PlayerStateMachine")? as *const Handle);
-                if psm.is_null() {
-                    return Err("no PlayerStateMachine".into());
-                }
-                let swimming = property_of_kind(psm.instance, "Swimming", RttiKind::Class as u8).ok_or("no Swimming")?;
-                let high_level = property_of_kind(psm.instance, "HighLevel", RttiKind::Class as u8).ok_or("no HighLevel")?;
-                state = method::<i32>(board.instance, "GetInt", &[Value::Ptr(swimming)]).ok_or("GetInt failed")?;
-                water = method::<i32>(board.instance, "GetInt", &[Value::Ptr(high_level)]).ok_or("GetInt failed")? == 6;
-            }
             water = water
                 || method::<bool>(player.instance, "IsUnderwater", &[]).ok_or("IsUnderwater failed")?
                 || method::<bool>(player.instance, "HasHeadUnderwater", &[]).ok_or("HasHeadUnderwater failed")?;
@@ -1644,11 +1718,20 @@ mod swimming {
         Ok((state, water))
     }
 
-    fn bridge() -> Result<(), String> {
+    fn bridge(frame: &mut Option<Frame>) -> Result<(), String> {
         let mut player = Handle::null();
         // SAFETY: GetPlayer(GameInstance) into a handle of ours.
         unsafe { crate::anim_lookup::get_player(&mut player) };
-        let paused = super::game_paused()?;
+        if player.is_null() {
+            // no player: the boards kept for the last one go
+            let _ = super::boards::psm_board(&player);
+        }
+        let paused = super::game_paused();
+        *frame = Some(Frame {
+            player: Held(player.clone()),
+            paused: Some(paused.clone()),
+        });
+        let paused = paused?;
         let (state, water) = if player.is_null() { (-1, false) } else { player_state(&player)? };
         if state == 0 || state == 3 {
             FAST.store(-1, Ordering::Relaxed);
@@ -1663,7 +1746,11 @@ mod swimming {
     }
 
     pub(super) fn tick() {
-        match bridge() {
+        *FRAME.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let mut frame = None;
+        let result = bridge(&mut frame);
+        *FRAME.lock().unwrap_or_else(|p| p.into_inner()) = frame;
+        match result {
             Err(error) => {
                 if !REPORTED_ERROR.swap(true, Ordering::Relaxed) {
                     log!("[swimming] state bridge unavailable: {error}\n");
@@ -1686,7 +1773,7 @@ mod swimming {
 /// are reported once until they pass; the Running state's exit publishes "no ladder".
 mod ladder {
     use super::Held;
-    use crate::script_call::{call_global_handle, call_handle, method, property_of_kind, Value};
+    use crate::script_call::{call_handle, method, property_of_kind, Value};
     use cvr_host::log;
     use cvr_rig::ladder_climb::Vec as V3;
     use red4ext_abi::cname::CName;
@@ -1863,30 +1950,32 @@ mod ladder {
         Ok(())
     }
 
+    /// The player and the pause come from the swimming bridge's read this frame when it made one (the tick before this
+    /// one), else are read here as before; the board and the field id from boards' caches (per player instance, for
+    /// the process). Each step still fails at the same point as before: the board before the clear, the pause after it.
     fn bridge(s: &mut State, dt: f64) -> Result<(), String> {
-        let mut player = Handle::null();
-        // SAFETY: GetPlayer(GameInstance) into a handle of ours.
-        unsafe { crate::anim_lookup::get_player(&mut player) };
+        let frame = super::swimming::take_frame();
+        let (player, shared_paused) = match frame {
+            Some(f) => (f.player.0, f.paused),
+            None => {
+                let mut player = Handle::null();
+                // SAFETY: GetPlayer(GameInstance) into a handle of ours.
+                unsafe { crate::anim_lookup::get_player(&mut player) };
+                (player, None)
+            }
+        };
         let mut state = -1;
         if !player.is_null() {
-            // SAFETY: the player; each object held by its handle for the calls after it.
-            unsafe {
-                let board = call_handle(player.instance, "GetPlayerStateMachineBlackboard", &[]).ok_or("GetPlayerStateMachineBlackboard failed")?;
-                if !board.is_null() {
-                    let defs = call_global_handle(core::ptr::null_mut(), "GetAllBlackboardDefs", &[]).filter(|h| !h.is_null()).ok_or("GetAllBlackboardDefs failed")?;
-                    let psm = &*(property_of_kind(defs.instance, "PlayerStateMachine", RttiKind::Handle as u8).ok_or("no PlayerStateMachine")? as *const Handle);
-                    if psm.is_null() {
-                        return Err("no PlayerStateMachine".into());
-                    }
-                    let detailed = property_of_kind(psm.instance, "LocomotionDetailed", RttiKind::Class as u8).ok_or("no LocomotionDetailed")?;
-                    state = method::<i32>(board.instance, "GetInt", &[Value::Ptr(detailed)]).ok_or("GetInt failed")?;
-                }
+            let board = super::boards::psm_board(&player)?;
+            if !board.is_null() {
+                let detailed = super::boards::cached_field("PlayerStateMachine", "LocomotionDetailed")?;
+                state = super::boards::get::<i32>(&board, "GetInt", detailed)?;
             }
         }
         if !(10..=12).contains(&state) {
             clear(s);
         }
-        let paused = super::game_paused()?;
+        let paused = shared_paused.unwrap_or_else(super::game_paused)?;
         let who = s.owner.as_ref().map_or(player.instance as usize, |o| o.0.instance as usize);
         let null = Handle::null();
         let description = s.description.as_ref().map_or(&null, |d| &d.0);
@@ -1926,26 +2015,14 @@ mod ladder {
     }
 }
 
-/// mods/cet/CyberpunkVRPort_Crosshair: on every crosshair state change or update, the native crosshair hidden while the
-/// VR aim is in charge -- shown only for a Smart weapon, whose HUD parts (frame, dots, background, fluff, watermark, the
-/// smart FOTS and the no-link reticle) are scaled to 0.4 instead.
-mod crosshair {
-    use crate::script_call::{call, call_bool_with, call_handle, enum_value, method, Value};
+/// mods/cet/CyberpunkVRPort_Crosshair: on every crosshair state change or update, the native crosshair is hidden while
+/// VR aim is in charge -- EXCEPT for Smart weapons, where the container stays visible so enemy lock-on markers render
+/// in stereo while the flat HUD square reticle box and fluff widgets are hidden.
+pub(crate) mod crosshair {
+    use crate::script_call::{call, call_handle, enum_value, method, Value};
     use cvr_host::log;
-    use red4ext_abi::cname::CName;
     use red4ext_abi::handle::{Handle, WeakHandle};
     use std::sync::Mutex;
-
-    const SMART_HUD_SCALE: f32 = 0.4;
-    const SMART_HUD_PARTS: [&[&str]; 7] = [
-        &["smartGun", "smartGunFrame"],
-        &["smartGun", "dotContainer"],
-        &["smartGun", "smartGunBG"],
-        &["smartGun", "smartGunFluff"],
-        &["smartGun", "wmrk"],
-        &["smartFots"],
-        &["reticle_no_smart_link"],
-    ];
 
     /// The container, weakly (IsDefined fails once it is gone), and the Smart weapon cache.
     struct State {
@@ -1965,7 +2042,8 @@ mod crosshair {
         log!("[VR] Crosshair container captured\n");
     }
 
-    /// The mod's smartSniperActive: whether the active weapon's evolution is Smart (cached per weapon).
+    /// The mod's smartSniperActive: whether the active weapon's evolution is Smart (cached per weapon only once
+    /// GetWeaponRecord and Evolution resolve, so a transient null during draw never poisons the cache as false).
     fn smart_sniper_active(s: &mut State) -> Result<bool, String> {
         let mut player = Handle::null();
         // SAFETY: GetPlayer(GameInstance) into a handle of ours.
@@ -1982,6 +2060,7 @@ mod crosshair {
         };
         let Some(weapon) = weapon else {
             s.smart_key = None;
+            s.smart_value = false;
             return Ok(false);
         };
         // SAFETY: the weapon, held.
@@ -1989,8 +2068,6 @@ mod crosshair {
         if s.smart_key == Some(key) {
             return Ok(s.smart_value);
         }
-        s.smart_key = Some(key);
-        s.smart_value = false;
         // SAFETY: as above; the record and its evolution held for the calls after them.
         let record = unsafe { call_handle(weapon.instance, "GetWeaponRecord", &[]) }.ok_or("GetWeaponRecord failed")?;
         if record.is_null() {
@@ -1998,55 +2075,19 @@ mod crosshair {
         }
         // SAFETY: as above.
         let evolution = unsafe { call_handle(record.instance, "Evolution", &[]) }.ok_or("Evolution failed")?;
-        if !evolution.is_null() {
-            // SAFETY: as above; the enum read in an 8-byte slot (its own width zero-extended).
-            let kind = unsafe { method::<u64>(evolution.instance, "Type", &[]) }.ok_or("Type failed")?;
-            let smart = enum_value("gamedataWeaponEvolution", "Smart").ok_or("no gamedataWeaponEvolution.Smart")?;
-            s.smart_value = kind as i64 == smart;
+        if evolution.is_null() {
+            return Ok(false);
         }
-        Ok(s.smart_value)
+        // SAFETY: as above; the enum read in an 8-byte slot (its own width zero-extended).
+        let kind = unsafe { method::<u64>(evolution.instance, "Type", &[]) }.ok_or("Type failed")?;
+        let smart = enum_value("gamedataWeaponEvolution", "Smart").ok_or("no gamedataWeaponEvolution.Smart")?;
+        let is_smart = kind as i64 == smart;
+        s.smart_key = Some(key);
+        s.smart_value = is_smart;
+        Ok(is_smart)
     }
 
-    /// The mod's child(): `widget`'s child called `name`, when the widget is a compound one.
-    fn child(widget: &Handle, name: &str) -> Option<Handle> {
-        // SAFETY: the widget, held by the caller; each child held by its handle.
-        unsafe {
-            if !call_bool_with(widget.instance, "IsA", &[Value::U64(CName::add(c"inkCompoundWidget").0)])? {
-                return None;
-            }
-            let count = method::<i32>(widget.instance, "GetNumChildren", &[])?;
-            for i in 0..count.max(0) {
-                let Some(c) = call_handle(widget.instance, "GetWidgetByIndex", &[Value::Int32(i)]).filter(|c| !c.is_null()) else { continue };
-                let n = method::<u64>(c.instance, "GetName", &[])?;
-                if CName(n).text() == name {
-                    return Some(c);
-                }
-            }
-        }
-        None
-    }
-
-    /// The mod's scaleSmartHud: the Smart HUD's parts scaled; the number scaled.
-    fn scale_smart_hud(container: &Handle, scale: f32) -> Option<usize> {
-        // SAFETY: the container, held by the caller.
-        let root = unsafe { call_handle(container.instance, "GetActiveCrosshairWidget", &[]) }.filter(|r| !r.is_null())?;
-        let mut n = 0;
-        for path in SMART_HUD_PARTS {
-            let mut w = Some(root.clone());
-            for name in path {
-                w = w.and_then(|w| child(&w, name));
-            }
-            if let Some(w) = w {
-                let v = [scale, scale];
-                // SAFETY: the part, held; a Vector2 in place.
-                unsafe { call(w.instance, "SetScale", &[Value::Ptr(v.as_ptr().cast())]) };
-                n += 1;
-            }
-        }
-        Some(n)
-    }
-
-    pub(super) fn update() {
+    pub(crate) fn update() {
         let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
         let Some(weak) = s.container.as_ref() else { return };
         let container = weak.0.lock();
@@ -2054,14 +2095,13 @@ mod crosshair {
             s.container = None;
             return;
         }
-        // The mod's hideCrosshair (GetVRWeaponAim always answers 0, which Lua takes for true): hidden unless Smart.
+        // Hidden for non-Smart weapons while VR aim is active; full native crosshair shown for Smart weapons.
         let was = s.smart_key;
         let smart = match smart_sniper_active(&mut s) {
             Ok(v) => v,
             Err(e) => {
                 if s.smart_key != was {
-                    log!("[mechanics] crosshair: the weapon's evolution unread: {e}
-");
+                    log!("[mechanics] crosshair: the weapon's evolution unread: {e}\n");
                 }
                 false
             }
@@ -2071,13 +2111,15 @@ mod crosshair {
         let shown = unsafe {
             let root = call_handle(container.instance, "GetRootWidget", &[]).filter(|w| !w.is_null());
             let active = call_handle(container.instance, "GetActiveCrosshairWidget", &[]).filter(|w| !w.is_null());
-            // As the mod: the root first; a missing widget stops the update there (the Lua call errored).
             match root {
                 Some(root) => {
                     call(root.instance, "SetVisible", &[Value::Bool(!hidden)]);
                     match active {
                         Some(active) => {
                             call(active.instance, "SetVisible", &[Value::Bool(!hidden)]);
+                            if smart {
+                                super::world_markers::hide_smart_reticle_tree(&active);
+                            }
                             true
                         }
                         None => false,
@@ -2089,11 +2131,9 @@ mod crosshair {
         if !shown {
             return;
         }
-        let smart = smart_sniper_active(&mut s).unwrap_or(false);
-        let scaled = scale_smart_hud(&container, if smart { SMART_HUD_SCALE } else { 1.0 });
         if !s.reported {
             s.reported = true;
-            cvr_host::vlog!("[mechanics] crosshair: update from Rust (hidden={hidden} smart={smart} scaled={scaled:?})\n");
+            cvr_host::vlog!("[mechanics] crosshair: update from Rust (hidden={hidden} smart={smart})\n");
         }
     }
 }
@@ -2379,6 +2419,148 @@ pub(crate) fn game_system(getter: &str) -> red4ext_abi::handle::Handle {
         )
     }
     .unwrap_or_else(red4ext_abi::handle::Handle::null)
+}
+
+// ---------------------------------------------------------------- the frame's active weapon
+/// ONE GetActiveWeapon A FRAME, AND ONE GetEntityID PER WEAPON HANDLE. With a gun drawn, one update_frame asked
+/// ScriptedPuppet.GetActiveWeapon(player) about nine times -- weapon::tick, weapon_combat::tick, reload::tick (the held
+/// gun and its hand slot), optics::tick and hand_collision::tick (the held gun up to twice and its hand slot) -- each
+/// an uncached static lookup (the class chain's static and member lists walked, then the scripted static's index) and
+/// a scripted body that asks the transaction system; and the same weapon's GetEntityID about eight times. The first
+/// caller of a frame now asks, and the later ones get its answer:
+/// - the answer is the raw GetActiveWeapon result, kept per frame (a counter bumped at the top of update_frame) and
+///   per player (its instance): a caller's own fallbacks on top of it (hand_collision's and reload's last weapon,
+///   weapon_combat's physical blade) run as before, on the same answer;
+/// - only an answer is kept: a missing static or a call that did not run is asked again by the next caller, as before;
+/// - nothing is kept outside update_frame or on another thread: a hook, a dev command or a script's call asks the game
+///   as before, and the guard update_frame holds lets go of the weapon when it returns (no handle of ours outlives the
+///   frame into a load). Draws and holsters go through EquipmentSystem.QueueRequest, which the game runs between
+///   frames, so the weapon does not change within one. The exception is a synchronous slot write in the middle of
+///   the list (smoking::tick's AddItemToSlot into WeaponRight, between reload::tick and optics::tick; a handedness
+///   change's put-away in weapon::tick): the ticks after it see the frame's earlier answer for that one frame, and
+///   already live with a weapon that blinks between frames (hand_collision's last weapon, reload's held gun).
+/// The entity ids are kept by the handle they were read from (held, so its address is not reused within the frame):
+/// hand_collision and reload can be holding their last weapon while the active one is already null.
+#[derive(Default)]
+struct WeaponFrame {
+    /// Inside update_frame, on this thread (the guard's).
+    open: bool,
+    frame: u64,
+    /// The frame, the player's instance and GetActiveWeapon's answer for it.
+    weapon: Option<(u64, usize, red4ext_abi::handle::Handle)>,
+    /// GetEntityID's answers this frame: the frame, the handle read and its id.
+    ids: Vec<(u64, red4ext_abi::handle::Handle, u64)>,
+}
+thread_local! {
+    static FRAME_WEAPON: core::cell::RefCell<WeaponFrame> = core::cell::RefCell::new(WeaponFrame::default());
+}
+/// The ids kept a frame: the weapon, a last weapon, a blade, the hand slots' items (a few at most).
+const WEAPON_FRAME_IDS: usize = 16;
+/// update_frame's hold on the frame's weapon answers: dropped when it returns (an early return or a panic included),
+/// letting go of every handle kept.
+struct WeaponFrameScope;
+impl Drop for WeaponFrameScope {
+    fn drop(&mut self) {
+        let kept = FRAME_WEAPON
+            .try_with(|c| {
+                c.try_borrow_mut().ok().map(|mut f| {
+                    f.open = false;
+                    (f.weapon.take(), std::mem::take(&mut f.ids))
+                })
+            })
+            .ok()
+            .flatten();
+        // the handles released outside the borrow (a last reference's destructor can call back into the game)
+        drop(kept);
+    }
+}
+fn weapon_frame_begin() -> WeaponFrameScope {
+    let _ = FRAME_WEAPON.try_with(|c| {
+        if let Ok(mut f) = c.try_borrow_mut() {
+            f.open = true;
+            f.frame = f.frame.wrapping_add(1);
+        }
+    });
+    WeaponFrameScope
+}
+/// ScriptedPuppet.GetActiveWeapon(`pl`), asked once a frame for that player inside update_frame (see [`WeaponFrame`]);
+/// outside it, or for a null player, asked every time. Err names what failed: the static is not there, or the call did
+/// not run (neither is kept). The overload is static_function_for's with the player's handle: static_function's first
+/// whenever the handle fits it, which GetActiveWeapon(GameObject)'s one overload does.
+pub(crate) fn frame_active_weapon(pl: &red4ext_abi::handle::Handle) -> Result<red4ext_abi::handle::Handle, &'static str> {
+    use crate::script_call::Value;
+    let who = pl.instance as usize;
+    let kept = if pl.is_null() {
+        // no player: nothing of a session that ended kept (the guard lets go at the frame's end as well)
+        let dropped = FRAME_WEAPON.try_with(|c| c.try_borrow_mut().ok().and_then(|mut f| f.weapon.take())).ok().flatten();
+        drop(dropped);
+        None
+    } else {
+        FRAME_WEAPON
+            .try_with(|c| {
+                c.try_borrow().ok().and_then(|f| {
+                    let frame = f.frame;
+                    f.weapon.as_ref().filter(|(at, p, _)| f.open && *at == frame && *p == who).map(|(_, _, w)| w.clone())
+                })
+            })
+            .ok()
+            .flatten()
+    };
+    if let Some(w) = kept {
+        return Ok(w);
+    }
+    // asked with nothing borrowed: the scripted body runs the game's hooks (left_handed's GetSlotActiveWeapon)
+    let values = [Value::Handle(pl)];
+    let f = crate::script_call::static_function_for("ScriptedPuppet", "GetActiveWeapon", &values).ok_or("no ScriptedPuppet.GetActiveWeapon")?;
+    // SAFETY: a static function (no context), the player held by the caller.
+    let w = unsafe { crate::script_call::invoke_handle(core::ptr::null_mut(), f, &values) }.ok_or("GetActiveWeapon failed")?;
+    if !pl.is_null() {
+        let replaced = FRAME_WEAPON
+            .try_with(|c| {
+                c.try_borrow_mut().ok().and_then(|mut f| {
+                    if !f.open {
+                        return None;
+                    }
+                    let frame = f.frame;
+                    f.weapon.replace((frame, who, w.clone()))
+                })
+            })
+            .ok()
+            .flatten();
+        drop(replaced);
+    }
+    Ok(w)
+}
+/// `e`'s GetEntityID, read once a frame per handle inside update_frame (see [`WeaponFrame`]); None for a null handle or
+/// a call that did not run (not kept: asked again).
+pub(crate) fn frame_entity_id(e: &red4ext_abi::handle::Handle) -> Option<u64> {
+    if e.is_null() {
+        return None;
+    }
+    let at = e.instance as usize;
+    let kept = FRAME_WEAPON
+        .try_with(|c| {
+            c.try_borrow().ok().and_then(|f| {
+                let frame = f.frame;
+                f.ids.iter().find(|(seen, h, _)| f.open && *seen == frame && h.instance as usize == at).map(|k| k.2)
+            })
+        })
+        .ok()
+        .flatten();
+    if kept.is_some() {
+        return kept;
+    }
+    // SAFETY: the caller's live object, held.
+    let id = unsafe { crate::script_call::method::<u64>(e.instance, "GetEntityID", &[]) }?;
+    let _ = FRAME_WEAPON.try_with(|c| {
+        if let Ok(mut f) = c.try_borrow_mut() {
+            if f.open && f.ids.len() < WEAPON_FRAME_IDS {
+                let frame = f.frame;
+                f.ids.push((frame, e.clone(), id));
+            }
+        }
+    });
+    Some(id)
 }
 /// Game.FindEntityByID(id): the entity, null when it is not there.
 pub(crate) fn find_entity(id: u64) -> Result<red4ext_abi::handle::Handle, String> {

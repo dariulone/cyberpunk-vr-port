@@ -7,7 +7,75 @@ use super::env::*;
 use super::*;
 use core::ffi::{c_char, CStr};
 use crate::printf::format_g9;
-use cvr_body::cmath::sqrt;
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use cvr_body::cmath::{cos, sin, sqrt};
+
+/// Holding-hand palm press-in / inward grip roll during thumb slide-release (kind=1) and
+/// magazine-release (kind=2) interactions (RH & LH symmetric, updated on main thread, read in pose hook).
+static THUMB_SHIFT_HAND: AtomicI32 = AtomicI32::new(-1);
+static THUMB_SHIFT_KIND: AtomicI32 = AtomicI32::new(0);
+static THUMB_SHIFT_WEIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// Set the active holding-hand thumb-press shift (`hand`: 0 left / 1 right / -1 none,
+/// `kind`: 1 slide release / 2 mag release, `weight`: 0..1).
+pub fn set_thumb_shift(hand: i32, kind: i32, weight: f32) {
+    let w = if weight.is_finite() { weight.clamp(0.0, 1.0) } else { 0.0 };
+    if hand < 0 || hand > 1 || kind <= 0 || w <= 1e-4 {
+        THUMB_SHIFT_WEIGHT.store(0, Ordering::Relaxed);
+        THUMB_SHIFT_KIND.store(0, Ordering::Relaxed);
+        THUMB_SHIFT_HAND.store(-1, Ordering::Relaxed);
+    } else {
+        THUMB_SHIFT_KIND.store(kind, Ordering::Relaxed);
+        THUMB_SHIFT_WEIGHT.store(w.to_bits(), Ordering::Relaxed);
+        THUMB_SHIFT_HAND.store(hand, Ordering::Relaxed);
+    }
+}
+
+/// Apply the subtle holding-hand palm press-in and inward roll to `target` & `controller_rot`
+/// in the steered controller's local frame (mirrored cleanly for left-handed `hand == 0`).
+pub(crate) fn apply_thumb_shift(hand: usize, target: &mut [f32; 3], controller_rot: &mut [f32; 4]) -> bool {
+    if THUMB_SHIFT_HAND.load(Ordering::Relaxed) != hand as i32 {
+        return false;
+    }
+    let w = f32::from_bits(THUMB_SHIFT_WEIGHT.load(Ordering::Relaxed));
+    if !w.is_finite() || w <= 1e-4 {
+        return false;
+    }
+    let kind = THUMB_SHIFT_KIND.load(Ordering::Relaxed);
+    let side_sign = if hand == 1 { 1.0f32 } else { -1.0f32 };
+    let (local_t, pitch_deg, roll_deg, yaw_deg) = match kind {
+        // Slide release (stick click): press palm forward-inward into the grip tang while canting
+        // slightly toward the thumb so the thumb drives the slide-stop lever down cleanly.
+        1 => ([-0.0025 * side_sign * w, 0.0055 * w, -0.0022 * w], -3.8 * w, -4.8 * side_sign * w, 2.2 * side_sign * w),
+        // Magazine release (B / Y): subtle palm press-in and minimal inward grip tilt so the inner
+        // side edge of the thumb presses the mag-catch button naturally without twisting the thumb.
+        2 => ([-0.0024 * side_sign * w, 0.0032 * w, -0.0012 * w], -1.4 * w, -2.8 * side_sign * w, 1.8 * side_sign * w),
+        _ => return false,
+    };
+    let d2r = 0.017_453_292_52f32;
+    let (hx, hy, hz) = (0.5 * pitch_deg * d2r, 0.5 * roll_deg * d2r, 0.5 * yaw_deg * d2r);
+    let qx = [sin(hx), 0.0, 0.0, cos(hx)];
+    let qy = [0.0, sin(hy), 0.0, cos(hy)];
+    let qz = [0.0, 0.0, sin(hz), cos(hz)];
+    let qm = |a: &[f32; 4], b: &[f32; 4]| -> [f32; 4] {
+        let mut q = super::physhands::math::qmul(a, b);
+        let n = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+        if n > 1e-6 {
+            for c in &mut q {
+                *c /= n;
+            }
+        }
+        q
+    };
+    let q_local = qm(&qm(&qz, &qy), &qx);
+    let rq = qm(controller_rot, &q_local);
+    let dt = super::physhands::math::qrot(&rq, &local_t);
+    target[0] += dt[0];
+    target[1] += dt[1];
+    target[2] += dt[2];
+    *controller_rot = rq;
+    true
+}
 
 extern "C" {
     static mut g_VRSmokeFingerCount: i32;
@@ -109,6 +177,18 @@ unsafe fn replay(boneBuf: *mut u8, idx: &[i32; 32], n: i32, rot: &[[f32; 4]; 32]
     wrote
 }
 
+static mut EMPTY_W: f32 = 0.0;
+static mut EMPTY_QPC: i64 = 0;
+/// The gun let go of (cvr-ffi gun_flight.rs): how far the drawing hand is a free one.
+/// Opens over 0.09 s on release and closes in 0.05 s on catch (matching CATCH_EASE=0.06 s so fingers wrap
+/// around the grip in sync with the gun landing in the palm instead of closing late through it).
+pub(crate) unsafe fn empty_weight() -> f32 {
+    let on = super::xinput::HAND_EMPTY.load(core::sync::atomic::Ordering::Relaxed);
+    let dt = super::two_hand::pass_dt(&mut EMPTY_QPC);
+    EMPTY_W = (EMPTY_W + if on { dt / 0.09 } else { -dt / 0.05 }).clamp(0.0, 1.0);
+    EMPTY_W * EMPTY_W * (3.0 - 2.0 * EMPTY_W)
+}
+
 /// THE LEFT HAND AT REST: captured on request with empty hands, replayed while a weapon is out (cvr::anim).
 #[no_mangle]
 pub unsafe extern "C" fn cvr_anim_rest_finger_pose(boneBuf: *mut u8, force: bool) {
@@ -160,8 +240,8 @@ pub unsafe extern "C" fn cvr_anim_rest_finger_pose(boneBuf: *mut u8, force: bool
     if g_VRRestFingerHave == 0 || (g_VRRestFingerApply == 0 && !force) {
         return;
     }
-    // LEFT-HANDED this is the hand holding the weapon.
-    if super::weapon_arm::cvr_anim_weapon_in_left_hand() && !force {
+    // LEFT-HANDED (or carrying a weapon in the left hand): this is the hand holding the weapon.
+    if (super::weapon_arm::cvr_anim_weapon_in_left_hand() || CyberpunkVR_CarryLeft != 0) && !force {
         return;
     }
     // DUAL WIELDING: this hand holds the second gun.
@@ -304,6 +384,7 @@ pub unsafe extern "C" fn cvr_anim_carry_grip_pose_right(boneBuf: *mut u8) {
     // LEARN IT, while the hand is really holding the weapon.
     if g_hasWeaponEquipped
         && CyberpunkVR_CarryLeft == 0
+        && EMPTY_W <= 0.0
         && !super::weapon_arm::cvr_anim_weapon_in_left_hand()
         && g_VRSmokeFingerActive == 0
         && g_VRReloadFingerActive[1] == 0

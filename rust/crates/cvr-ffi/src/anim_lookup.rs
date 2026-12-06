@@ -196,18 +196,46 @@ pub(crate) fn scan_for_animation_system(
 /// cvr_cpp_get_player): the global function called in cpPlayerSystem's context with the framework's game instance
 /// (`unk8` 1, `unk10` 0, as ScriptGameInstance's constructor sets them), its handle result into `out`.
 ///
+/// THE LOOKUPS ARE KEPT, THE CALL IS NOT. Every frame's ticks reach this some 10-30 times (each module's player()
+/// helper, the VRIK pump, the wrist HUD, the cvr-rig externs), and each call used to ask the RTTI for the GetPlayer
+/// function and for cpPlayerSystem's class twice (here, then again inside `system_named`) before running the
+/// function. Both are registered for the life of the process, so the first hit of each is kept (a miss is asked again
+/// next call, as before: nothing is cached before the RTTI has them). The game instance and its GetSystem are still
+/// read on every call -- the instance changes with a session -- and GetPlayer itself still runs every call, so the
+/// handle is always the current player's. (CStack::new's own IScriptable lookup stays: that constructor is
+/// red4ext-abi's.)
+///
 /// # Safety
 /// `out` is a handle slot of the caller's (null, it is assigned). True when the script call ran (the SDK's
 /// ExecuteGlobalFunction's result).
 pub(crate) unsafe fn get_player(out: *mut Handle) -> bool {
+    use red4ext_abi::function::GlobalFunction;
     use red4ext_abi::stack::{CStack, StackType};
+    static FUNCTION: OnceLock<usize> = OnceLock::new();
+    static SYSTEM_CLASS: OnceLock<usize> = OnceLock::new();
     let Some(rtti) = red4ext_abi::rtti::RttiSystem::get() else { return false };
-    let Some(function) = rtti.get_function(CName::hashed("GetPlayer;GameInstance")) else { return false };
-    if rtti.get_class(CName::hashed("cpPlayerSystem")).is_none() {
-        return false;
-    }
-    // The context the SDK passes: the game instance's cpPlayerSystem (a global function does not use it).
-    let context = red4ext_abi::engine::system_named("cpPlayerSystem");
+    let function: &'static GlobalFunction = match FUNCTION.get() {
+        // SAFETY: a registered global function, alive for the process.
+        Some(&f) => unsafe { &*(f as *const GlobalFunction) },
+        None => {
+            let Some(f) = rtti.get_function(CName::hashed("GetPlayer;GameInstance")) else { return false };
+            let _ = FUNCTION.set(f as *const GlobalFunction as usize);
+            f
+        }
+    };
+    let system_class: *const Class = match SYSTEM_CLASS.get() {
+        Some(&c) => c as *const Class,
+        None => {
+            let Some(c) = rtti.get_class(CName::hashed("cpPlayerSystem")) else { return false };
+            let _ = SYSTEM_CLASS.set(c as *const Class as usize);
+            c
+        }
+    };
+    // The context the SDK passes: the game instance's cpPlayerSystem (a global function does not use it). This is
+    // `engine::system_named("cpPlayerSystem")` with its class lookup taken from above: the instance read now, then
+    // GameInstance::GetSystem.
+    // SAFETY: the current game instance (null-checked inside) and an RTTI class pointer.
+    let context = unsafe { red4ext_abi::engine::get_system(red4ext_abi::engine::game_instance(), system_class.cast()) };
     #[repr(C)]
     struct ScriptGameInstance {
         instance: *mut c_void,

@@ -42,7 +42,7 @@ local function collectButtons(root,gameController)
     if wake then return {wake},scrolls end
     local function walk(w,keypad,depth,path)
         visited=visited+1
-        if not w or visited>1200 or depth>32 or not w:IsVisible() or w:GetOpacity()<=.01 then return end
+        if not w or visited>4096 or depth>32 or not w:IsVisible() or w:GetOpacity()<=.01 then return end
         local controller=w:GetController()
         -- Mail lists, mail text and similar lists: the native wheel/stick scroller.
         -- Collected parent first, so the innermost area comes last.
@@ -51,6 +51,16 @@ local function collectButtons(root,gameController)
             if area then scrolls[#scrolls+1]={control=controller,area=area} end
         end
         if Computer.collect(computer,w,controller,path,result) then return end
+        if controller and controller:IsA('TerminalMainLayoutWidgetController') then
+            local ret=controller:GetReturnButton()
+            if ret then
+                local dup=false
+                for _,ex in ipairs(result) do if ex.widget==ret then dup=true;break end end
+                if not dup then
+                    result[#result+1]={widget=ret,control=ret:GetController(),terminalReturn=true,key=path..'/terminal_return'}
+                end
+            end
+        end
         if controller and controller:IsA('KeypadDeviceController') then keypad=controller end
         local name=NameToString(w:GetName())
         local digit=keypad and (name=='Cancel' or name=='AuthorizeUser' or name:match('^%d$'))
@@ -63,6 +73,12 @@ local function collectButtons(root,gameController)
                 result[#result+1]={widget=target,control=controller,key=path..'/'..name}
             end
             return
+        elseif controller and controller:IsA('DeviceThumbnailWidgetControllerBase') then
+            local target=controller.targetWidget or w
+            if target and target:IsInteractive() then
+                result[#result+1]={widget=target,control=controller,thumbnail=true,key=path..'/'..name}
+            end
+            return
         end
         if w:IsA('inkCompoundWidget') then
             for i=0,w:GetNumChildren()-1 do walk(w:GetWidgetByIndex(i),keypad,depth+1,path..'/'..i) end
@@ -70,6 +86,7 @@ local function collectButtons(root,gameController)
     end
     walk(root,nil,0,'')
     Computer.addWindowClose(computer,result)
+    Computer.addMenuButtons(computer,result)
     return result,scrolls
 end
 local function usable(b)
@@ -77,6 +94,8 @@ local function usable(b)
     if b.computer then return Computer.usable(b) end
     if not b.widget:IsInteractive() then return false end
     if b.keypad then return b.keypad:CanHandleClickAction() end
+    if b.terminalReturn then return true end
+    if b.thumbnail then return b.control and b.control:GetAction()~=nil end
     return b.control:CanExecuteAction() and #b.control:GetActions()>0
 end
 local function rect(w)
@@ -174,6 +193,14 @@ local function activate(panel,b,hand)
         -- Same per-key handler as OnMouseButtonReleased; retains digit limits,
         -- authorization, password checks, sounds and native door action callbacks.
         b.keypad:HandleButtonClicked(b.widget)
+    elseif b.thumbnail then
+        local action=b.control:GetAction()
+        if not action then return false end
+        panel.controller:ExecuteAction(action,Game.GetPlayer())
+    elseif b.terminalReturn then
+        local owner=panel.controller:GetOwnerEntity()
+        if not owner then return false end
+        owner:QueueEvent(RequestBreadCrumbBarUpdateEvent.new())
     else
         b.widget:CallCustomCallback('OnExecuteButtonAction')
     end

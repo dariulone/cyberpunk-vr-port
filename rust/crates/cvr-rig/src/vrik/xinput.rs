@@ -20,7 +20,7 @@ use cvr_input::secondary::GameplaySecondary;
 use cvr_input::stick::{analog_axis, at_full_travel, full_input, use_analog_movement, StickPulse};
 use cvr_input::trigger::{FingerAction, FingerButton};
 use cvr_input::wheel_hold::WheelHold;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 /// VRControllerState (include/Runtimes/OpenXRManager.hpp), field for field; InputServices.cpp checks the layout.
@@ -106,6 +106,18 @@ const LEFT_SHOULDER: u16 = 0x0100;
 const RIGHT_SHOULDER: u16 = 0x0200;
 const K_LEFT_TRIGGER_ANALOG: i32 = 154;
 const K_LEFT_GRIP_PRESSED: i32 = 155;
+/// The left grip's slot as last written and why (a diagnostic: a grip held on the controller read as open drops a gun
+/// the left hand carries).
+static mut LEFT_GRIP_SAID: (f32, &str) = (-1.0, "");
+unsafe fn set_left_grip(v: f32, why: &'static str, physical: f32) {
+    cvr_cpp_xr_set_shared_slot(K_LEFT_GRIP_PRESSED, v);
+    if LEFT_GRIP_SAID.0 != v || (v == 0.0 && LEFT_GRIP_SAID.1 != why) {
+        if LEFT_GRIP_SAID.0 >= 0.0 && physical > 0.5 {
+            cvr_host::vlog!("[input] the left grip slot {} ({}) with the controller's grip held {:.2}\n", v, why, physical);
+        }
+        LEFT_GRIP_SAID = (v, why);
+    }
+}
 const K_DEBUG_LOG: i32 = 156;
 const K_RIGHT_SECONDARY_BTN: i32 = 157;
 const K_LEFT_SECONDARY_BTN: i32 = 158;
@@ -187,6 +199,8 @@ extern "C" {
     static CyberpunkVR_WeaponClass: i32;
     static CyberpunkVR_RuntimeDiagnostics: i32;
     static g_hasWeaponEquipped: bool;
+    static g_bdActive: AtomicI32;
+    static g_sceneTier: AtomicI32;
     static g_VRSprintActive: i32;
     static g_wheelBlendRight: AtomicU32;
     static g_wheelBlendLeft: AtomicU32;
@@ -220,6 +234,7 @@ extern "C" {
     fn cvr_cpp_braindance_active() -> bool;
     fn cvr_cpp_menu_mode() -> i32;
     fn cvr_cpp_pose_vehicle_state() -> i32;
+    fn cvr_cpp_pose_scene_tier() -> i32;
     fn cvr_cpp_shot_shared() -> *mut f32;
     fn cvr_cpp_take_pending_snap_yaw() -> i32;
     fn cvr_cpp_set_pending_snap_yaw(bits: i32);
@@ -231,6 +246,9 @@ extern "C" {
     fn cvr_cpp_game_window_in_front() -> bool;
     fn GetTickCount() -> u32;
     fn cvr_cpp_send_input(count: u32, inputs: *const c_void, size: i32) -> u32;
+    fn cvr_cpp_fbt_note_locomotion_stick(moving: bool);
+    fn cvr_xr_cyberfinger_buttons() -> u16;
+    fn cvr_cpp_vrui_toggle();
 }
 
 fn diagnostics() -> bool {
@@ -307,12 +325,60 @@ unsafe fn send_list_key(up: bool) {
 static WEAPON_TRIGGER_ENABLED: AtomicBool = AtomicBool::new(false);
 static WEAPON_TRIGGER_STAMP: AtomicU64 = AtomicU64::new(0);
 static FINGER_ACTION: AtomicU64 = AtomicU64::new(0);
+static DUAL_FINGER_ACTION: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static DUAL_FINGER_CONSUMED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static SCANNER_VISION: AtomicU64 = AtomicU64::new(0);
 static SPRINT_INPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DEV_SPRINT_OVERRIDE: AtomicI32 = AtomicI32::new(-1);
+static DEV_SPRINT_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
+
+/// Dev inspection / override for sprint mode (`"0"`, `"1"`, `"-1"` to clear, or `"status"`).
+pub fn dev_sprint(arg: &str) -> String {
+    let t = arg.trim();
+    if let Ok(v) = t.parse::<i32>() {
+        DEV_SPRINT_OVERRIDE.store(v.clamp(-1, 2), Ordering::Relaxed);
+    }
+    let s = DEV_SPRINT_SNAPSHOT.load(Ordering::Relaxed);
+    let mode = (s & 0xFF) as i32;
+    let click = (s >> 8) & 1 != 0;
+    let want = (s >> 9) & 1 != 0;
+    let pulse = (s >> 10) & 1 != 0;
+    let active = (s >> 11) & 1 != 0;
+    let loco = ((s >> 16) & 0xFF) as i8 as i32;
+    format!("override={} mode={mode} click_sprint={click} want={want} pulse={pulse} active={active} loco={loco}", DEV_SPRINT_OVERRIDE.load(Ordering::Relaxed))
+}
 /// PrimaryWeaponRevision (main's Hooks/LocateCamera.cpp): bumped by the player state's refresh (cvr-ffi
 /// player_camera_state.rs) whenever the weapon in the primary hand changes, so a trigger held through an equip never
 /// presses for the new weapon.
 pub static PRIMARY_WEAPON_REVISION: AtomicU64 = AtomicU64::new(0);
+pub static LEFT_WEAPON_REVISION: AtomicU64 = AtomicU64::new(0);
+/// THE GUN IS OUT OF THE HAND (cvr-ffi gun_flight.rs, 2026-11-30): let go and flying, lying or carried home -- the
+/// right trigger presses nothing.
+pub static WEAPON_LOOSE: AtomicBool = AtomicBool::new(false);
+/// Entity pointer of the currently loose `WeaponObject` (0 when none or after visual flight has been handed off to
+/// an independent holster copy), so drawing a secondary pistol while a thrown rifle flies immediately restores full
+/// weapon state on the newly drawn pistol.
+pub static LOOSE_WEAPON_PTR: AtomicUsize = AtomicUsize::new(0);
+/// True while a loose weapon is actively held in a hand (`Phase::Carried`, `Phase::Slide`, `Phase::Caught`) so
+/// self-body torso collision (`physhands` `self_on` & `keep_drawn_out`) stays disabled while carrying it.
+pub static WEAPON_HELD_LOOSE: AtomicBool = AtomicBool::new(false);
+/// ...and the drawing hand is empty of it (not taking it back): its fingers are a free hand's (reload.rs).
+pub static HAND_EMPTY: AtomicBool = AtomicBool::new(false);
+/// A hand's index finger is through the loose gun's trigger guard (gun_flight.rs): the hand points, its other fingers in
+/// a fist, whatever its grip.
+pub static FINGER_RINGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// Raw analog grip squeeze [left, right] (0..1, masked to 0 while a ladder or monowire owns grip), stored as f32 bits.
+/// Published alongside binary shared slots 49/155 so gun_flight can release early on analog finger-opening instead of
+/// waiting for the binary 0.50 cutoff.
+static GRIP_ANALOG: [core::sync::atomic::AtomicU32; 2] = [
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+];
+static GRIP_ANALOG_LIVE: AtomicBool = AtomicBool::new(false);
+/// Analog grip value [0..1] for `side` (0 left, 1 right), or None before xinput has published.
+pub fn grip_analog(side: usize) -> Option<f32> {
+    GRIP_ANALOG_LIVE.load(Ordering::Relaxed).then(|| f32::from_bits(GRIP_ANALOG[side.min(1)].load(Ordering::Relaxed)))
+}
 /// The physics hands' finger-layer trace (main's cvr::physhands::Tracing, the PhysHands settings' trace=1): the right
 /// grip's published reason is logged while it is on. Set by the physics hands' settings.
 pub static PHYSHANDS_TRACE: AtomicBool = AtomicBool::new(false);
@@ -347,6 +413,24 @@ pub extern "C" fn cvr_input_current_finger_action() -> u64 {
         return 0;
     }
     FINGER_ACTION.load(Ordering::Acquire)
+}
+/// Per-hand 1-deep rising-edge trigger break token for dual-wielding (`left_hand = true` -> index 0,
+/// `false` -> index 1), allowing both pistols to fire rapidly and independently with zero shared-trigger lockout.
+pub fn cvr_input_dual_finger_action(left_hand: bool) -> u64 {
+    if !cvr_input_weapon_trigger_enabled() || !unsafe { super::xr_calls::session_focused() } {
+        return 0;
+    }
+    DUAL_FINGER_ACTION[usize::from(!left_hand)].load(Ordering::Acquire)
+}
+/// Mark a dual-wield per-hand break token as consumed by `ShootEvents::OnEnter` / `SemiAutoDecisions::OnAttach`
+/// so `dual_wanted()` and `want_fire` drop immediately on trigger release instead of staying latched for 100 ms.
+pub fn cvr_input_consume_dual_finger_action(left_hand: bool, token: u64) {
+    if token == 0 {
+        return;
+    }
+    let idx = usize::from(!left_hand);
+    DUAL_FINGER_CONSUMED[idx].store(token, Ordering::Release);
+    let _ = DUAL_FINGER_ACTION[idx].compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
 }
 #[no_mangle]
 pub extern "C" fn cvr_input_scanner_vision() -> i32 {
@@ -396,6 +480,7 @@ struct Merge {
     dual_right: bool,
     dual_hold_until: u64,
     dual_break: [FingerButton; 2],
+    dual_finger_action: [FingerAction; 2],
     dual_rapid: DualWieldRapidFire,
     nav_armed_dir: i32,
     walking: bool,
@@ -424,6 +509,9 @@ struct Merge {
     y_taps: f32,
     wheel_hold: WheelHold,
     psvr2_logged: u16,
+    last_reset_count: [u64; 2],
+    was_in_scene_or_workspot: bool,
+    scene_exit_jump_suppress_until: u64,
 }
 static MERGE: LazyLock<Mutex<Merge>> = LazyLock::new(|| Mutex::new(Merge { clicks_seen: -1, right_grip_why: -1, ..Merge::default() }));
 
@@ -453,6 +541,13 @@ impl Merge {
     fn close_trigger_route(&mut self) {
         self.secondary.reset();
         self.weapon_trigger = FingerButton::default();
+        self.finger_action = FingerAction::default();
+        self.dual_finger_action = [FingerAction::default(); 2];
+        FINGER_ACTION.store(0, Ordering::Release);
+        DUAL_FINGER_ACTION[0].store(0, Ordering::Release);
+        DUAL_FINGER_ACTION[1].store(0, Ordering::Release);
+        DUAL_FINGER_CONSUMED[0].store(0, Ordering::Release);
+        DUAL_FINGER_CONSUMED[1].store(0, Ordering::Release);
         WEAPON_TRIGGER_ENABLED.store(false, Ordering::Relaxed);
     }
     fn sense_event(&mut self, pressed: bool, available: bool) -> u16 {
@@ -557,6 +652,18 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     if left_handed {
         vr = mirrored(vr, lc.left_handed_bindings);
     }
+    // CyberFinger named actions merge after handedness so Y never mirrors to B; bit 0x0400 toggles the VR menu.
+    {
+        static CF_SETTINGS_HELD: AtomicBool = AtomicBool::new(false);
+        let cf = cvr_xr_cyberfinger_buttons();
+        vr.buttons |= cf & !0x0400;
+        let settings_down = (cf & 0x0400) != 0;
+        if settings_down && !CF_SETTINGS_HELD.swap(true, Ordering::Relaxed) {
+            cvr_cpp_vrui_toggle();
+        } else if !settings_down {
+            CF_SETTINGS_HELD.store(false, Ordering::Relaxed);
+        }
+    }
     // the face buttons as the game means them, before a VR capture masks them (the VR menu's own holds read them)
     MENU_FACE_BUTTONS.store(u64::from(GetTickCount()) << 32 | u64::from(vr.buttons), Ordering::Relaxed);
     if cvr_cpp_reach_use_held() {
@@ -587,15 +694,31 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         cvr_cpp_set_look_stick_x(0.0);
         cvr_cpp_swimming_reset_input();
         cvr_cpp_ladder_reset_input();
-        for slot in [30, 49, K_RIGHT_SECONDARY_BTN, K_LEFT_SECONDARY_BTN, K_RIGHT_STICK_CLICK, K_LEFT_GRIP_PRESSED, K_RIGHT_TRIGGER_ANALOG, K_LEFT_TRIGGER_ANALOG] {
+        for slot in [30, 49, K_RIGHT_SECONDARY_BTN, K_LEFT_SECONDARY_BTN, K_RIGHT_STICK_CLICK, K_RIGHT_TRIGGER_ANALOG, K_LEFT_TRIGGER_ANALOG] {
             cvr_cpp_xr_set_shared_slot(slot, 0.0);
         }
+        GRIP_ANALOG[0].store(0.0f32.to_bits(), Ordering::Relaxed);
+        GRIP_ANALOG[1].store(0.0f32.to_bits(), Ordering::Relaxed);
+        set_left_grip(0.0, "the VR UI takes the input", physical.left_grip);
         m.note_right_grip(4, physical.right_grip);
         m.publish_packet(st);
         return r;
     }
     let hand_input = physical;
     let menu_capture = cvr_cpp_vrmenu_captures_buttons();
+    let map_sticks = super::vr_menu::map_stick_capture();
+    if map_sticks {
+        super::vr_menu::publish_map_sticks([vr.left_thumb_x, vr.left_thumb_y, vr.right_thumb_x, vr.right_thumb_y]);
+        super::vr_menu::publish_map_grips([vr.left_grip, vr.right_grip]);
+        vr.left_thumb_x = 0.0;
+        vr.left_thumb_y = 0.0;
+        vr.right_thumb_x = 0.0;
+        vr.right_thumb_y = 0.0;
+        physical.left_thumb_x = 0.0;
+        physical.left_thumb_y = 0.0;
+        physical.right_thumb_x = 0.0;
+        physical.right_thumb_y = 0.0;
+    }
     if menu_capture {
         vr.buttons &= 0x00FF;
         vr.left_grip = 0.0;
@@ -605,6 +728,12 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         physical.right_grip = 0.0;
     }
     let menu_mask = |st: &mut XState| {
+        if map_sticks {
+            st.pad.thumb_lx = 0;
+            st.pad.thumb_ly = 0;
+            st.pad.thumb_rx = 0;
+            st.pad.thumb_ry = 0;
+        }
         if !menu_capture {
             return;
         }
@@ -641,6 +770,21 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         owned_now = if vehicle_buttons.owned != 0 { vehicle_buttons.owned } else { port_owned };
     }
     st.pad.buttons |= vr.buttons & !owned_now;
+    // Item #19: Suppress unintended jump (`A` = 0x1000) for 350 ms right after exiting a cutscene/workspot/scene
+    // (or until A is released) so skip/stand-up presses on A never make V hop vertically on cutscene exit.
+    {
+        let now = tick();
+        let in_scene = cvr_cpp_pose_scene_tier() >= 2 || g_VRLocomotionState == 9 || bd_active;
+        if m.was_in_scene_or_workspot && !in_scene {
+            m.scene_exit_jump_suppress_until = now.wrapping_add(350);
+        }
+        m.was_in_scene_or_workspot = in_scene;
+        if !in_scene && gameplay_screen && !mounted {
+            if now < m.scene_exit_jump_suppress_until {
+                st.pad.buttons &= !0x1000;
+            }
+        }
+    }
 
     // MENU-ONLY: the grips stand in for the shoulders, a squeeze that starts inside the menu.
     let in_braindance = cvr_cpp_in_braindance();
@@ -735,7 +879,9 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         cvr_cpp_xr_set_shared_slot(K_RIGHT_SECONDARY_BTN, 0.0);
         cvr_cpp_xr_set_shared_slot(K_LEFT_SECONDARY_BTN, 0.0);
         cvr_cpp_xr_set_shared_slot(K_RIGHT_STICK_CLICK, 0.0);
-        cvr_cpp_xr_set_shared_slot(K_LEFT_GRIP_PRESSED, 0.0);
+        GRIP_ANALOG[0].store(0.0f32.to_bits(), Ordering::Relaxed);
+        GRIP_ANALOG[1].store(0.0f32.to_bits(), Ordering::Relaxed);
+        set_left_grip(0.0, "a menu, the keypad or a braindance", physical.left_grip);
         cvr_cpp_xr_set_shared_slot(K_RIGHT_TRIGGER_ANALOG, physical.right_trigger);
         cvr_cpp_xr_set_shared_slot(K_LEFT_TRIGGER_ANALOG, physical.left_trigger);
         menu_mask(st);
@@ -798,7 +944,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         m.scanner_latch = latch;
         scanner_hold = enabled && if CyberpunkVR_ScannerToggle != 0 { m.scanner_latch } else { physical.scanner_held };
     }
-    // ---- THE SCANNER ON THE LB BUTTON, AS A TOGGLE (2026-11-12, the user: the scanner should toggle). The game's LB is
+    // ---- THE SCANNER ON THE LB BUTTON, AS A TOGGLE. The game's LB is
     // Vision_Hold_Button, a hold; a button bound to LB (the Frame's bumper) went straight through as the raw hold. One
     // press opens, the next closes: the raw LB is taken out of the merge and asserted from the latch. On foot the
     // gesture's request check releases a press the game did not take; in a device takeover (the q303 SniperNest) the
@@ -872,7 +1018,11 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
 
     cvr_cpp_xr_set_shared_slot(30, if vr.right_trigger > 0.5 { 1.0 } else { 0.0 });
     cvr_cpp_xr_set_shared_slot(K_RIGHT_TRIGGER_ANALOG, physical.right_trigger);
-    cvr_cpp_xr_set_shared_slot(49, if !on_ladder && !wire_owns_grip && physical.right_grip > 0.5 { 1.0 } else { 0.0 });
+    let grip_allowed = !on_ladder && !wire_owns_grip;
+    GRIP_ANALOG[0].store((if grip_allowed { physical.left_grip } else { 0.0 }).to_bits(), Ordering::Relaxed);
+    GRIP_ANALOG[1].store((if grip_allowed { physical.right_grip } else { 0.0 }).to_bits(), Ordering::Relaxed);
+    GRIP_ANALOG_LIVE.store(true, Ordering::Relaxed);
+    cvr_cpp_xr_set_shared_slot(49, if grip_allowed && physical.right_grip > 0.5 { 1.0 } else { 0.0 });
     m.note_right_grip(
         if menu_capture && hand_input.right_grip > 0.5 {
             6
@@ -888,7 +1038,17 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         hand_input.right_grip,
     );
     cvr_cpp_xr_set_shared_slot(K_LEFT_TRIGGER_ANALOG, physical.left_trigger);
-    cvr_cpp_xr_set_shared_slot(K_LEFT_GRIP_PRESSED, if !on_ladder && !wire_owns_grip && physical.left_grip > 0.5 { 1.0 } else { 0.0 });
+    set_left_grip(
+        if !on_ladder && !wire_owns_grip && physical.left_grip > 0.5 { 1.0 } else { 0.0 },
+        if on_ladder {
+            "on a ladder"
+        } else if wire_owns_grip {
+            "the monowire"
+        } else {
+            "the controller"
+        },
+        physical.left_grip,
+    );
     {
         // THE MAGAZINE DROP, AND THE SECOND AFTER A POPUP CLOSES.
         let closed_ms = cvr_cpp_ui_popup_closed_ms();
@@ -907,10 +1067,23 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
             && !device_takeover
             && !bd_active
             && !on_ladder;
-        let held = m.secondary.update(eligible, vr.buttons & 0x2000 != 0, if left_button { 0 } else { 1 });
+        let dual_now_check = CyberpunkVR_DualWieldInput != 0 && tick() < CyberpunkVR_DualWieldUntil;
+        // In dual wield, physical B drops the right gun's mag and physical Y drops the left gun's mag regardless of
+        // left-handed button mirroring.
+        let right_mag_btn = if dual_now_check {
+            physical.buttons & 0x2000 != 0
+        } else {
+            vr.buttons & 0x2000 != 0
+        };
+        let held = m.secondary.update(eligible, right_mag_btn, if !dual_now_check && left_button { 0 } else { 1 });
         cvr_cpp_xr_set_shared_slot(K_RIGHT_SECONDARY_BTN, if held { 1.0 } else { 0.0 });
     }
-    cvr_cpp_xr_set_shared_slot(K_LEFT_SECONDARY_BTN, if vr.buttons & 0x8000 != 0 { 1.0 } else { 0.0 });
+    let left_sec_down = if CyberpunkVR_DualWieldInput != 0 && tick() < CyberpunkVR_DualWieldUntil {
+        physical.buttons & 0x8000 != 0
+    } else {
+        vr.buttons & 0x8000 != 0
+    };
+    cvr_cpp_xr_set_shared_slot(K_LEFT_SECONDARY_BTN, if left_sec_down { 1.0 } else { 0.0 });
     cvr_cpp_xr_set_shared_slot(K_RIGHT_STICK_CLICK, if vr.buttons & 0x0080 != 0 { 1.0 } else { 0.0 });
     cvr_cpp_xr_set_shared_slot(K_DEBUG_LOG, if cvr_cpp_verbose_log() != 0 { 1.0 } else { 0.0 });
     // Melee RT IMPULSE: a frame countdown the CET mod raises on a detected VR swing.
@@ -921,14 +1094,14 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     } else if rt > st.pad.right_trigger {
         st.pad.right_trigger = rt;
     }
-    // THE PORT'S OWN SAY OVER THE TRIGGER: 1 swallow, 2 press fully.
+    // THE PORT'S OWN SAY OVER THE TRIGGER: 1 swallow, 2 press fully (e.g. thumb-cocked Revolver SA hair-trigger).
     let trg_mode = cvr_cpp_xr_get_shared_slot(K_TRIGGER_OVERRIDE);
     if trg_mode > 1.5 {
-        st.pad.right_trigger = if !firearm_trigger || fire_held { 255 } else { 0 };
+        st.pad.right_trigger = 255;
     } else if trg_mode > 0.5 {
         st.pad.right_trigger = 0;
     }
-    if CyberpunkVR_CarryLeft != 0 {
+    if CyberpunkVR_CarryLeft != 0 || WEAPON_LOOSE.load(Ordering::Relaxed) {
         st.pad.right_trigger = 0;
     }
     // NONE OF THE THREE WHILE A DEVICE CAMERA IS TAKEN OVER: V's own hands hold nothing there, and the q303 SniperNest
@@ -946,7 +1119,8 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         st.pad.right_trigger = 0;
     }
 
-    // DUAL WIELDING: the left trigger fires the left gun, each breaking where the other does.
+    // DUAL WIELDING: each hand owns its own independent VR rising-edge break buffer (`DUAL_FINGER_ACTION[0..2]`)
+    // so rapid alternating or simultaneous semi-auto pistol pulls never stall on a shared-trigger delay (Issue #360).
     let dual_wield = CyberpunkVR_DualWieldInput != 0
         && tick() < CyberpunkVR_DualWieldUntil
         && gameplay_screen
@@ -956,22 +1130,56 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         && !menu_capture
         && !scanner_active;
     {
-        let left = m.dual_break[0].poll(dual_wield, weapon_source, physical.finger_pull[0]);
-        let right = m.dual_break[1].poll(dual_wield, weapon_source, physical.finger_pull[1]);
-        let hurricane = m.dual_rapid.update(dual_wield, left, right, tick());
-        if (left && !m.dual_left) || (right && !m.dual_right) {
-            m.dual_hold_until = tick() + CyberpunkVR_DualWieldPressDelayMs.max(0) as u64;
+        let now = tick();
+        let left_source = LEFT_WEAPON_REVISION.load(Ordering::Relaxed) << 1;
+        let right_source = (PRIMARY_WEAPON_REVISION.load(Ordering::Relaxed) << 1) | 1;
+        let hand_sources = [left_source, right_source];
+        let left = m.dual_break[0].poll(dual_wield, hand_sources[0], physical.finger_pull[0]);
+        let right = m.dual_break[1].poll(dual_wield, hand_sources[1], physical.finger_pull[1]);
+        let hurricane = m.dual_rapid.update(dual_wield, left, right, now);
+        let dual_open = dual_wield
+            && trg_mode <= 0.5
+            && CyberpunkVR_CarryLeft == 0
+            && !WEAPON_LOOSE.load(Ordering::Relaxed);
+        let mut dual_buf = [0u64; 2];
+        for side in 0..2 {
+            let bs = cvr_input::trigger::break_serial(side);
+            let tok = if bs != 0 { (bs << 1) | (side as u64) } else { 0 };
+            let mut b = m.dual_finger_action[side].sample_buffered(tok, hand_sources[side], dual_open, now);
+            if !dual_open {
+                DUAL_FINGER_CONSUMED[side].store(0, Ordering::Release);
+                b = 0;
+            } else if b != 0 && b == DUAL_FINGER_CONSUMED[side].load(Ordering::Acquire) {
+                // Already accepted by ShootEvents/SemiAuto: do not re-latch want_fire / dual_wanted.
+                b = 0;
+            }
+            dual_buf[side] = b;
+            DUAL_FINGER_ACTION[side].store(b, Ordering::Release);
+            let rst = cvr_input::trigger::reset_count(side);
+            if dual_wield && rst != m.last_reset_count[side] {
+                m.last_reset_count[side] = rst;
+                if dual_open {
+                    super::haptics::trigger_reset(side as i32);
+                }
+            }
+        }
+        // Only apply optional press-delay if explicitly configured > 0 AND another hand was already holding RT;
+        // default `CyberpunkVR_DualWieldPressDelayMs` is 0 so rapid dual-wield shots fire immediately with zero lag.
+        let delay_ms = CyberpunkVR_DualWieldPressDelayMs.max(0) as u64;
+        if delay_ms > 0 && ((left && !m.dual_left && m.dual_right) || (right && !m.dual_right && m.dual_left)) {
+            m.dual_hold_until = now + delay_ms;
         }
         m.dual_left = left;
         m.dual_right = right;
         if dual_wield {
             st.pad.left_trigger = 0;
-            let fire = if left || right { 255 } else { st.pad.right_trigger };
-            st.pad.right_trigger = if tick() < m.dual_hold_until { 0 } else { fire };
+            let want_fire = left || right || dual_buf[0] != 0 || dual_buf[1] != 0;
+            let fire = if want_fire { 255 } else { st.pad.right_trigger };
+            st.pad.right_trigger = if delay_ms > 0 && now < m.dual_hold_until { 0 } else { fire };
         }
         let v = if dual_wield {
-            (1 | if left { K_DUAL_WIELD_LEFT_FIRES } else { 0 }
-                | if right { K_DUAL_WIELD_RIGHT_FIRES } else { 0 }
+            (1 | if left || dual_buf[0] != 0 { K_DUAL_WIELD_LEFT_FIRES } else { 0 }
+                | if right || dual_buf[1] != 0 { K_DUAL_WIELD_RIGHT_FIRES } else { 0 }
                 | if hurricane { K_DUAL_WIELD_HURRICANE } else { 0 }) as f32
         } else {
             0.0
@@ -1048,6 +1256,16 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
             m.walking = false;
         }
     }
+    cvr_cpp_fbt_note_locomotion_stick(
+        gameplay_screen
+            && !g_isInVehicle
+            && !menu_capture
+            && !ui_popup_open
+            && !cvr_cpp_lobby_world_shown()
+            && !cvr_cpp_vrui_captures_input()
+            && !bd_active
+            && (lx * lx + ly * ly > 0.003),
+    );
     if lx.abs() > (st.pad.thumb_lx as f32 / 32767.0).abs() {
         st.pad.thumb_lx = float_to_short(lx);
     }
@@ -1131,7 +1349,8 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         }
         let loco = g_VRLocomotionState;
         let crouched = loco == 1 || loco == 12 || loco == 13;
-        let crouch_blocks = (CyberpunkVR_SprintFromCrouch == 0 && crouched) || super::xr_calls::physical_crouch_requested();
+        let phys_crouch = super::xr_calls::physical_crouch_requested();
+        let crouch_blocks = (CyberpunkVR_SprintFromCrouch == 0 && crouched) || phys_crouch;
         let full_forward = at_full_travel(ly_detent, analog_movement, full, false);
         let detent = full_forward && !g_isInVehicle && !crouch_blocks;
         if detent {
@@ -1141,18 +1360,30 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         }
         let hold_ms = if CyberpunkVR_SprintHoldMs >= 0 { CyberpunkVR_SprintHoldMs as f64 } else { 200.0 };
         let mut want = detent && m.detent_ms >= hold_ms;
+        let sprint_mode = {
+            let ov = DEV_SPRINT_OVERRIDE.load(Ordering::Relaxed);
+            if ov >= 0 { ov } else { lc.sprint_mode }
+        };
         {
             const CLICK_WAIT_MS: f64 = 600.0;
-            const CLICK_REST_MS: f64 = 100.0;
+            const CLICK_REST_MS: f64 = 280.0;
             let clicks = core::ptr::read_volatile(core::ptr::addr_of!(CyberpunkVR_LeftStickClicks));
             let clicked = m.clicks_seen >= 0 && clicks != m.clicks_seen;
             m.clicks_seen = clicks;
-            if lc.sprint_mode == 1 {
-                let pushed = if analog_movement { full_forward } else { lx * lx + ly * ly > 1e-4 };
+            if sprint_mode == 1 {
+                // Keep click-sprint armed across dashes, slides (even if Cyberpunk lands in Crouch after a slide),
+                // jumps, and slight steering until the player genuinely stops pushing the stick forward.
+                let pushed = if analog_movement {
+                    (lx * lx + ly * ly) > (0.20 * 0.20) && ly > 0.15
+                } else {
+                    lx * lx + ly * ly > 1e-4
+                };
                 if clicked && !m.click_sprint {
                     m.click_sprint = true;
                     m.pushed_since_click = false;
                     m.rest_ms = 0.0;
+                    m.ask_ms = 0.0;
+                    m.gave_up = false;
                 }
                 if pushed {
                     m.pushed_since_click = true;
@@ -1160,10 +1391,10 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
                 } else {
                     m.rest_ms += dt_ms;
                 }
-                if g_isInVehicle || crouch_blocks || m.rest_ms > if m.pushed_since_click { CLICK_REST_MS } else { CLICK_WAIT_MS } {
+                if g_isInVehicle || m.rest_ms > if m.pushed_since_click { CLICK_REST_MS } else { CLICK_WAIT_MS } {
                     m.click_sprint = false;
                 }
-                want = m.click_sprint && pushed;
+                want = m.click_sprint && pushed && !phys_crouch && !g_isInVehicle;
             } else {
                 m.click_sprint = false;
             }
@@ -1181,26 +1412,43 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
             m.phase_ms = 0.0;
             m.ask_ms = 0.0;
             m.gave_up = false;
-        } else if !have_feedback || sprinting || m.gave_up {
+        } else if !have_feedback || sprinting {
+            want_sprint = true;
+            m.phase_ms = 0.0;
+            m.ask_ms = 0.0;
+            m.gave_up = false;
+        } else if m.gave_up && sprint_mode != 1 {
             want_sprint = true;
             m.phase_ms = 0.0;
         } else {
             m.ask_ms += dt_ms;
             let give_up = if CyberpunkVR_SprintGiveUpMs > 0 { CyberpunkVR_SprintGiveUpMs as f64 } else { 1500.0 };
-            if m.ask_ms > give_up {
+            if sprint_mode != 1 && m.ask_ms > give_up {
                 m.gave_up = true;
                 want_sprint = true;
             } else {
                 let hold = if CyberpunkVR_SprintPulseMs > 0 { CyberpunkVR_SprintPulseMs as f64 } else { 240.0 };
                 let gap = if CyberpunkVR_SprintGapMs > 0 { CyberpunkVR_SprintGapMs as f64 } else { 60.0 };
+                // In click-sprint mode, keep re-arming with a gentle pulse even after give_up (e.g., after a
+                // long slide, air-dash, or reload) until sprinting resumes or the player stops moving.
+                let eff_gap = if sprint_mode == 1 && m.ask_ms > give_up { gap.max(120.0) } else { gap };
                 m.phase_ms += dt_ms;
-                let period = hold + gap;
+                let period = hold + eff_gap;
                 while m.phase_ms >= period {
                     m.phase_ms -= period;
                 }
                 want_sprint = m.phase_ms < hold;
             }
         }
+        DEV_SPRINT_SNAPSHOT.store(
+            ((sprint_mode & 0xFF) as u64)
+                | (u64::from(m.click_sprint) << 8)
+                | (u64::from(want) << 9)
+                | (u64::from(want_sprint) << 10)
+                | (u64::from(sprinting) << 11)
+                | (((loco & 0xFF) as u64) << 16),
+            Ordering::Relaxed,
+        );
     }
     {
         let sf = g_VRSprintActive;
@@ -1286,15 +1534,20 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
             dash_pulse = false;
         }
     }
-    if full_up && !device_screen {
+    if full_up && !device_screen && !device_cam {
         ry = 0.0;
     }
-    if lc.disable_mouse_y != 0 && !device_screen {
+    if lc.disable_mouse_y != 0 && !device_screen && !device_cam {
         ry = 0.0;
     }
-    // Snap turn: not in a device camera, not in a scene the port's own yaw turns, not where the native heading owns it.
+    // Snap turn: not in a device camera, not in a cutscene/workspot/braindance, not in a scene the port's own yaw
+    // turns, and not where the native heading owns it (prevents stick nudges during cutscenes from firing a delayed
+    // snap turn on exit).
+    let in_cutscene_or_workspot =
+        g_VRLocomotionState == 9 || g_bdActive.load(Ordering::Relaxed) != 0 || g_sceneTier.load(Ordering::Relaxed) >= 3;
     let snap_enabled = lc.snap_turn != 0
         && !device_cam
+        && !in_cutscene_or_workspot
         && !cvr_cpp_scene_stick_yaw_armed()
         && !native_owns_turn(g_isInVehicle, cvr_cpp_pose_vehicle_state(), cvr_cpp_ladder_active());
     let turn = route_controller_turn(
@@ -1388,9 +1641,14 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
             ));
         }
     }
-    // Y WHILE TWO GUNS ARE IN HAND: a tap drops the left gun's magazine, a hold is the game's Y again.
+    // Y WHILE TWO GUNS ARE IN HAND: a tap drops the left gun's magazine (always physical Y in dual wield),
+    // a hold is the game's Y again.
     {
-        let y_down = vr.buttons & 0x8000 != 0;
+        let y_down = if dual_wield {
+            physical.buttons & 0x8000 != 0
+        } else {
+            vr.buttons & 0x8000 != 0
+        };
         let now = tick();
         if dual_wield && y_down {
             if m.y_down_at == 0 {
@@ -1421,13 +1679,30 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         cvr_cpp_vrmenu_publish_wheel_hold(wheel.pending, wheel.held);
     }
     menu_mask(st);
-    // The weapon finger's fresh pull for the script side's semi-automatic fire: only a pull the game saw as a full
-    // press of a firearm's trigger, published for 100 ms from its start, never one a block consumed.
-    let pull = physical.finger_pull[if left_handed { 0 } else { 1 }];
-    let token = if fire_held { (pull << 1) | left_handed as u64 } else { 0 };
+    // VR disconnector reset haptic click on the active trigger hand as finger lets forward past reset!
+    let trig_hand = if left_handed { 0usize } else { 1usize };
+    let rst_now = cvr_input::trigger::reset_count(trig_hand);
+    if rst_now != m.last_reset_count[trig_hand] {
+        m.last_reset_count[trig_hand] = rst_now;
+        if firearm_trigger && trg_mode <= 0.5 && CyberpunkVR_CarryLeft == 0 && !WEAPON_LOOSE.load(Ordering::Relaxed) {
+            super::haptics::trigger_reset(trig_hand as i32);
+        }
+    }
+    // VR 1-deep rising-edge pull buffer (90 ms TTL): survives sub-frame / fast double-tap release while
+    // cancelling immediately on pause, menu, reload, weapon swap, carry, or SetVRTriggerMode(1)!
+    let break_serial = cvr_input::trigger::break_serial(trig_hand);
+    let break_token = if break_serial != 0 { (break_serial << 1) | left_handed as u64 } else { 0 };
     let now = tick();
-    let finger_allowed = firearm_trigger && !dual_wield && fire_held && st.pad.right_trigger == 255;
-    FINGER_ACTION.store(m.finger_action.sample(token, finger_allowed, now), Ordering::Release);
+    let route_open = firearm_trigger
+        && !dual_wield
+        && trg_mode <= 0.5
+        && CyberpunkVR_CarryLeft == 0
+        && !WEAPON_LOOSE.load(Ordering::Relaxed)
+        && !(physical_cyberware && !device_takeover)
+        && !(scanner_active && CyberpunkVR_ScannerTriggerTag != 0);
+    // If a fast tap was buffered while physically held or released within 90 ms, keep FINGER_ACTION live so SemiAutoDecisions fires immediately!
+    let buffered = m.finger_action.sample_buffered(break_token, weapon_source, route_open, now);
+    FINGER_ACTION.store(buffered, Ordering::Release);
     WEAPON_TRIGGER_STAMP.store(now, Ordering::Relaxed);
     WEAPON_TRIGGER_ENABLED.store(firearm_trigger, Ordering::Relaxed);
     m.publish_packet(st);
@@ -1568,4 +1843,19 @@ pub unsafe extern "C" fn cvr_hook_xinput_install() -> bool {
     }
     log(&format!("XInput: no XInputGetState import slot found (patched={}) -- controller input unavailable\n", patched));
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grip_analog_publishes_and_bounds_sides() {
+        GRIP_ANALOG[0].store(0.82f32.to_bits(), Ordering::Relaxed);
+        GRIP_ANALOG[1].store(0.31f32.to_bits(), Ordering::Relaxed);
+        GRIP_ANALOG_LIVE.store(true, Ordering::Relaxed);
+        assert_eq!(grip_analog(0), Some(0.82));
+        assert_eq!(grip_analog(1), Some(0.31));
+        assert_eq!(grip_analog(2), None);
+    }
 }

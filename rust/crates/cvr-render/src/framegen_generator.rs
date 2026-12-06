@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 use windows::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 
 const FIDELITY_FX: i32 = 0;
@@ -240,6 +240,7 @@ pub(crate) const FFX_OK: i32 = 0;
 pub(crate) const FFX_SURFACE_FORMAT_R8G8B8A8_UNORM: i32 = 10;
 pub(crate) const FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB: i32 = 0;
 pub(crate) const FFX_RESOURCE_USAGE_READ_ONLY: i32 = 0;
+#[allow(dead_code)]
 pub(crate) const FFX_RESOURCE_STATE_COMMON: i32 = 1;
 pub(crate) const FFX_RESOURCE_STATE_UNORDERED_ACCESS: i32 = 1 << 1;
 pub(crate) const FFX_RESOURCE_STATE_COMPUTE_READ: i32 = 1 << 2;
@@ -452,6 +453,37 @@ fn status(text: &core::ffi::CStr, active: bool) {
     unsafe { framegen_core::cvr_framegen_status(text.as_ptr(), active) };
 }
 
+/// Build a single transition barrier borrowing `pointer` (no refcount taken or dropped).
+unsafe fn make_transition(
+    pointer: *mut c_void,
+    a: D3D12_RESOURCE_STATES,
+    b: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: core::mem::transmute_copy(&pointer),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: a,
+                StateAfter: b,
+            }),
+        },
+    }
+}
+/// Build a resource-targeted UAV barrier borrowing `pointer` (null means global UAV barrier).
+unsafe fn make_uav(pointer: *mut c_void) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: core::mem::transmute_copy(&pointer),
+            }),
+        },
+    }
+}
 pub(crate) fn barrier(
     list: &ID3D12GraphicsCommandList,
     resource: Option<&ID3D12Resource>,
@@ -464,19 +496,7 @@ pub(crate) fn barrier(
     let pointer = raw(resource);
     // SAFETY: the barrier borrows the resource's interface pointer for the call (no reference is taken or dropped).
     unsafe {
-        let v = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: core::mem::transmute_copy(&pointer),
-                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: a,
-                    StateAfter: b,
-                }),
-            },
-        };
-        list.ResourceBarrier(&[v]);
+        list.ResourceBarrier(&[make_transition(pointer, a, b)]);
     }
 }
 pub(crate) fn raw(resource: Option<&ID3D12Resource>) -> *mut c_void {
@@ -545,6 +565,18 @@ impl Texture {
     fn to(&mut self, list: &ID3D12GraphicsCommandList, target: D3D12_RESOURCE_STATES) {
         barrier(list, self.resource.as_ref(), self.state, target);
         self.state = target;
+    }
+    unsafe fn push_transition(
+        &mut self,
+        out: &mut Vec<D3D12_RESOURCE_BARRIER>,
+        target: D3D12_RESOURCE_STATES,
+    ) {
+        if self.state != target {
+            if let Some(res) = &self.resource {
+                out.push(make_transition(res.as_raw(), self.state, target));
+            }
+            self.state = target;
+        }
     }
     fn raw(&self) -> *mut c_void {
         raw(self.resource.as_ref())
@@ -1164,6 +1196,7 @@ impl Eye {
         &mut self,
         list: &ID3D12GraphicsCommandList,
         color: &ID3D12Resource,
+        color_state: i32,
         inputs: &Inputs,
         frame_ms: f64,
         reset: bool,
@@ -1254,7 +1287,7 @@ impl Eye {
             render_size: p.render_size,
             current_back_buffer: resource(
                 color.as_raw(),
-                FFX_RESOURCE_STATE_COPY_SRC,
+                color_state,
                 DXGI_FORMAT_R8G8B8A8_UNORM,
             ),
             current_back_buffer_hudless: FfxResource::default(),
@@ -1314,6 +1347,8 @@ struct Work {
     timing: bool,
     /// The inputs this slot's pair read, held until its fence passes.
     inputs: [Option<Arc<Record>>; 2],
+    /// Capture read lease held until this slot's GPU work finishes (needed on async compute queue).
+    lease: Option<crate::framegen_presenter::Lease>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1331,7 +1366,15 @@ struct Signature {
 
 struct Impl {
     device: ID3D12Device,
+    /// Caller's synthesis queue (DIRECT): used for identity checks and producer_fence signalling.
     queue: ID3D12CommandQueue,
+    /// Queue that executes this generator's work: an own NORMAL-priority COMPUTE queue on
+    /// FidelityFX so generation overlaps game graphics on RDNA async-compute rings instead of
+    /// preempting the game on the runtime's HIGH-priority DIRECT queue.
+    exec_queue: ID3D12CommandQueue,
+    own_compute: bool,
+    producer_fence: Option<ID3D12Fence>,
+    producer_value: u64,
     fence: Option<ID3D12Fence>,
     consumer_fence: Option<ID3D12Fence>,
     value: u64,
@@ -1415,6 +1458,25 @@ impl Impl {
             return false;
         };
         self.fence = Some(fence.clone());
+        // On FidelityFX, run all compute passes (Pack, OF, Flow, PrepareInputs, FI) on an own
+        // NORMAL-priority COMPUTE queue rather than the runtime's HIGH-priority DIRECT queue,
+        // avoiding graphics-pipe preemption on single-pipe GPUs (RDNA 3).
+        if self.mode == FIDELITY_FX {
+            let qd = D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                ..Default::default()
+            };
+            if let (Ok(cq), Ok(pf)) = (
+                device.CreateCommandQueue::<ID3D12CommandQueue>(&qd),
+                device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE),
+            ) {
+                let _ = cq.SetName(w!("CVR_FG_Compute"));
+                self.exec_queue = cq;
+                self.producer_fence = Some(pf);
+                self.own_compute = true;
+            }
+        }
         let ranges = [
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -1556,39 +1618,46 @@ impl Impl {
             self.pipelines[i] = Some(pipeline);
             i += 1;
         }
+        let list_type = if self.own_compute {
+            D3D12_COMMAND_LIST_TYPE_COMPUTE
+        } else {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        };
+        let need_finish = self.mode == NVIDIA;
         for w in self.work.iter_mut() {
-            let (Ok(allocator), Ok(finish_allocator)) = (
-                device.CreateCommandAllocator::<ID3D12CommandAllocator>(
-                    D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ),
-                device.CreateCommandAllocator::<ID3D12CommandAllocator>(
-                    D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ),
-            ) else {
+            let Ok(allocator) = device.CreateCommandAllocator::<ID3D12CommandAllocator>(list_type)
+            else {
                 return false;
             };
             w.allocator = Some(allocator.clone());
-            w.finish_allocator = Some(finish_allocator.clone());
             let Ok(list) = device.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(
                 0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                list_type,
                 &allocator,
                 None,
             ) else {
                 return false;
             };
             w.list = Some(list.clone());
-            let Ok(finish) = device.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &finish_allocator,
-                None,
-            ) else {
-                return false;
-            };
-            w.finish = Some(finish.clone());
             let _ = list.Close();
-            let _ = finish.Close();
+            if need_finish {
+                let Ok(finish_allocator) =
+                    device.CreateCommandAllocator::<ID3D12CommandAllocator>(list_type)
+                else {
+                    return false;
+                };
+                w.finish_allocator = Some(finish_allocator.clone());
+                let Ok(finish) = device.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(
+                    0,
+                    list_type,
+                    &finish_allocator,
+                    None,
+                ) else {
+                    return false;
+                };
+                w.finish = Some(finish.clone());
+                let _ = finish.Close();
+            }
             let h = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 NumDescriptors: 48,
@@ -1817,7 +1886,7 @@ impl Impl {
         {
             0
         } else {
-            self.queue.GetTimestampFrequency().unwrap_or(0)
+            self.exec_queue.GetTimestampFrequency().unwrap_or(0)
         };
         if frequency == 0 || created_queries.is_none() || created_readback.is_none() {
             self.timing_unavailable = true;
@@ -1844,7 +1913,8 @@ impl Impl {
         if self.queue.as_raw() != queue.as_raw() {
             return format!("another queue ({:?} -> {:?})", self.queue.as_raw(), queue.as_raw());
         }
-        if s.backend != self.settings.backend || s.quality != self.settings.quality || s.flow_scale != self.settings.flow_scale {
+        let quality_changed = s.backend == NVIDIA && s.quality != self.settings.quality;
+        if s.backend != self.settings.backend || quality_changed || s.flow_scale != self.settings.flow_scale {
             return format!(
                 "settings backend {}->{} quality {}->{} flow {}->{}",
                 self.settings.backend, s.backend, self.settings.quality, s.quality, self.settings.flow_scale, s.flow_scale
@@ -1871,8 +1941,9 @@ impl Impl {
         inputs: [&Inputs; 2],
         s: &Settings,
     ) -> bool {
+        let quality_changed = s.backend == NVIDIA && s.quality != self.settings.quality;
         if s.backend != self.settings.backend
-            || s.quality != self.settings.quality
+            || quality_changed
             || s.flow_scale != self.settings.flow_scale
         {
             return false;
@@ -1912,6 +1983,7 @@ impl Impl {
         size: [u32; 4],
         reset: bool,
         clear_scd: bool,
+        uav_targets: &[Option<*mut c_void>],
     ) {
         let device = &self.device;
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1994,16 +2066,13 @@ impl Impl {
         } else {
             list.Dispatch(dw.div_ceil(8), dh.div_ceil(8), 1);
         }
-        let uav = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                    pResource: ManuallyDrop::new(None),
-                }),
-            },
-        };
-        list.ResourceBarrier(&[uav]);
+        if !uav_targets.is_empty() {
+            let mut barriers = Vec::with_capacity(uav_targets.len());
+            for target in uav_targets {
+                barriers.push(make_uav(target.unwrap_or(core::ptr::null_mut())));
+            }
+            list.ResourceBarrier(&barriers);
+        }
     }
     unsafe fn submit(&mut self, list: &ID3D12GraphicsCommandList, w: usize) -> bool {
         if list.Close().is_err() {
@@ -2012,13 +2081,31 @@ impl Impl {
         let Ok(command_list) = list.cast::<ID3D12CommandList>() else {
             return false;
         };
-        self.queue.ExecuteCommandLists(&[Some(command_list)]);
+        if self.own_compute {
+            // Order our async compute queue behind (1) caller's queue (which already waits on
+            // capture write + depth/MV ready fences) and (2) the previous headset copy reading
+            // eye.output so we never overwrite an in-flight output.
+            if let Some(pf) = self.producer_fence.clone() {
+                self.producer_value += 1;
+                if self.queue.Signal(&pf, self.producer_value).is_err()
+                    || self.exec_queue.Wait(&pf, self.producer_value).is_err()
+                {
+                    return false;
+                }
+            }
+            if let (Some(cf), true) = (&self.consumer_fence, self.consumer_value != 0) {
+                if self.exec_queue.Wait(cf, self.consumer_value).is_err() {
+                    return false;
+                }
+            }
+        }
+        self.exec_queue.ExecuteCommandLists(&[Some(command_list)]);
         self.value += 1;
         self.work[w].fence = self.value;
         let Some(fence) = &self.fence else {
             return false;
         };
-        self.queue.Signal(fence, self.value).is_ok()
+        self.exec_queue.Signal(fence, self.value).is_ok()
     }
     unsafe fn prepare_inputs(
         &mut self,
@@ -2033,8 +2120,14 @@ impl Impl {
         if !e.prepare_inputs {
             return;
         }
-        e.prepared_depth.to(list, UAV);
-        e.prepared_motion.to(list, UAV);
+        {
+            let mut b = Vec::with_capacity(2);
+            e.prepared_depth.push_transition(&mut b, UAV);
+            e.prepared_motion.push_transition(&mut b, UAV);
+            if !b.is_empty() {
+                list.ResourceBarrier(&b);
+            }
+        }
         let device = &self.device;
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         let slot = &mut self.work[w];
@@ -2111,8 +2204,14 @@ impl Impl {
         ];
         list.SetComputeRoot32BitConstants(2, 6, params.as_ptr() as *const c_void, 0);
         list.Dispatch(e.render_width.div_ceil(8), e.render_height.div_ceil(8), 1);
-        e.prepared_depth.to(list, READ);
-        e.prepared_motion.to(list, READ);
+        {
+            let mut b = Vec::with_capacity(2);
+            e.prepared_depth.push_transition(&mut b, READ);
+            e.prepared_motion.push_transition(&mut b, READ);
+            if !b.is_empty() {
+                list.ResourceBarrier(&b);
+            }
+        }
     }
     fn poll(&mut self) {
         let Some(fence) = &self.fence else { return };
@@ -2122,6 +2221,7 @@ impl Impl {
             if old.fence != 0 && completed >= old.fence {
                 old.inputs[0] = None;
                 old.inputs[1] = None;
+                old.lease = None;
             }
         }
     }
@@ -2132,6 +2232,7 @@ impl Impl {
         frame_ms: f64,
         reset: bool,
         frame_id: u64,
+        capture_lease: Option<crate::framegen_presenter::Lease>,
     ) -> bool {
         self.poll();
         let cursor = self.cursor as usize;
@@ -2170,23 +2271,34 @@ impl Impl {
             }
         }
         self.work[cursor].timing = false;
-        let (Some(allocator), Some(list), Some(finish_allocator), Some(finish)) = (
+        let (Some(allocator), Some(list)) = (
             self.work[cursor].allocator.clone(),
             self.work[cursor].list.clone(),
-            self.work[cursor].finish_allocator.clone(),
-            self.work[cursor].finish.clone(),
         ) else {
             return false;
         };
-        if allocator.Reset().is_err()
-            || list.Reset(&allocator, None).is_err()
-            || finish_allocator.Reset().is_err()
-            || finish.Reset(&finish_allocator, None).is_err()
-        {
+        if allocator.Reset().is_err() || list.Reset(&allocator, None).is_err() {
             return false;
         }
+        let finish = if self.mode == NVIDIA {
+            let (Some(finish_allocator), Some(finish)) = (
+                self.work[cursor].finish_allocator.clone(),
+                self.work[cursor].finish.clone(),
+            ) else {
+                let _ = list.Close();
+                return false;
+            };
+            if finish_allocator.Reset().is_err() || finish.Reset(&finish_allocator, None).is_err() {
+                let _ = list.Close();
+                return false;
+            }
+            Some(finish)
+        } else {
+            None
+        };
         self.work[cursor].descriptors = 0;
         self.work[cursor].inputs = [Some(lease(inputs[0])), Some(lease(inputs[1]))];
+        self.work[cursor].lease = capture_lease;
         let input = [&*inputs[0], &*inputs[1]];
         let queries = self.queries.clone();
         let stamp = |list: &ID3D12GraphicsCommandList, q: u32| {
@@ -2211,7 +2323,6 @@ impl Impl {
             stamp(&list, 0);
         }
         if ngx_backend(self.mode) {
-            let _ = finish.Close();
             for i in 0..2 {
                 if !self.record_dlss(&list, i, colors[i], input[i], reset) {
                     self.failed = true;
@@ -2243,6 +2354,250 @@ impl Impl {
         }
         let nvidia = self.settings.backend == NVIDIA;
         let optical_flow = self.eyes[0].as_ref().is_some_and(|e| e.optical_flow);
+        if !nvidia {
+            // FidelityFX single-submit, cross-eye batched-barrier path (runs on own compute queue).
+            let distinct_colors = colors[0].as_raw() != colors[1].as_raw();
+            let restore_colors = |list: &ID3D12GraphicsCommandList| {
+                let mut back = Vec::with_capacity(2);
+                back.push(make_transition(colors[0].as_raw(), READ, COPY));
+                if distinct_colors {
+                    back.push(make_transition(colors[1].as_raw(), READ, COPY));
+                }
+                list.ResourceBarrier(&back);
+            };
+            {
+                let mut pre = Vec::with_capacity(4);
+                pre.push(make_transition(colors[0].as_raw(), COPY, READ));
+                if distinct_colors {
+                    pre.push(make_transition(colors[1].as_raw(), COPY, READ));
+                }
+                if optical_flow {
+                    for i in 0..2 {
+                        if let Some(eye) = self.eyes[i].as_mut() {
+                            let cur = eye.current as usize;
+                            eye.packed[cur].push_transition(&mut pre, UAV);
+                        }
+                    }
+                }
+                list.ResourceBarrier(&pre);
+            }
+            if optical_flow {
+                for i in 0..2 {
+                    let Some(eye) = self.eyes[i].as_ref() else {
+                        self.failed = true;
+                        restore_colors(&list);
+                        let _ = list.Close();
+                        return false;
+                    };
+                    let cur = eye.current as usize;
+                    let (packed, width, height, fw, fh) = (
+                        eye.packed[cur].raw(),
+                        eye.width,
+                        eye.height,
+                        eye.flow_width,
+                        eye.flow_height,
+                    );
+                    self.dispatch(
+                        cursor,
+                        &list,
+                        0,
+                        colors[i].as_raw(),
+                        DXGI_FORMAT_R8G8B8A8_UNORM,
+                        None,
+                        core::ptr::null_mut(),
+                        [packed, core::ptr::null_mut(), core::ptr::null_mut()],
+                        [width, height, fw, fh],
+                        reset,
+                        false,
+                        &[],
+                    );
+                }
+                {
+                    let mut b = Vec::with_capacity(2);
+                    for i in 0..2 {
+                        if let Some(eye) = self.eyes[i].as_mut() {
+                            let cur = eye.current as usize;
+                            eye.packed[cur].push_transition(&mut b, READ);
+                        }
+                    }
+                    if !b.is_empty() {
+                        list.ResourceBarrier(&b);
+                    }
+                }
+                for i in 0..2 {
+                    let Some(eye) = self.eyes[i].as_mut() else {
+                        restore_colors(&list);
+                        let _ = list.Close();
+                        return false;
+                    };
+                    let cur = eye.current as usize;
+                    let d = FfxOpticalflowDispatchDescription {
+                        command_list: ffxGetCommandListDX12(list.as_raw()),
+                        color: texture_resource(&eye.packed[cur], FFX_RESOURCE_STATE_COMPUTE_READ),
+                        optical_flow_vector: texture_resource(
+                            &eye.raw_flow,
+                            FFX_RESOURCE_STATE_UNORDERED_ACCESS,
+                        ),
+                        optical_flow_scd: texture_resource(
+                            &eye.scd,
+                            FFX_RESOURCE_STATE_UNORDERED_ACCESS,
+                        ),
+                        reset,
+                        backbuffer_transfer_function: FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB,
+                        min_max_luminance: FfxFloatCoords2D { x: 0.0, y: 1.0 },
+                    };
+                    if !ffx(
+                        ffxOpticalflowContextDispatch(eye.of.ptr(), &d),
+                        "Optical flow dispatch",
+                    ) {
+                        self.failed = true;
+                        restore_colors(&list);
+                        self.submit(&list, cursor);
+                        return false;
+                    }
+                }
+                if timed {
+                    stamp(&list, 1);
+                    stamp(&list, 2);
+                }
+                {
+                    let mut b = Vec::with_capacity(2);
+                    for i in 0..2 {
+                        if let Some(eye) = self.eyes[i].as_mut() {
+                            eye.raw_flow.push_transition(&mut b, READ);
+                        }
+                    }
+                    if !b.is_empty() {
+                        list.ResourceBarrier(&b);
+                    }
+                }
+                for i in 0..2 {
+                    let Some(eye) = self.eyes[i].as_ref() else {
+                        restore_colors(&list);
+                        let _ = list.Close();
+                        return false;
+                    };
+                    let (raw_flow, raw_format, rfw, rfh) = (
+                        eye.raw_flow.raw(),
+                        eye.raw_flow.format,
+                        eye.raw_flow.width,
+                        eye.raw_flow.height,
+                    );
+                    let (flow, fw, fh) = (eye.flow.raw(), eye.flow.width, eye.flow.height);
+                    self.dispatch(
+                        cursor,
+                        &list,
+                        1,
+                        core::ptr::null_mut(),
+                        DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Some((raw_flow, raw_format)),
+                        core::ptr::null_mut(),
+                        [core::ptr::null_mut(), flow, core::ptr::null_mut()],
+                        [rfw, rfh, fw, fh],
+                        reset,
+                        false,
+                        &[],
+                    );
+                }
+                {
+                    let mut b = Vec::with_capacity(4);
+                    for i in 0..2 {
+                        if let Some(eye) = self.eyes[i].as_mut() {
+                            eye.raw_flow.push_transition(&mut b, UAV);
+                            b.push(make_uav(eye.flow.raw()));
+                        }
+                    }
+                    if !b.is_empty() {
+                        list.ResourceBarrier(&b);
+                    }
+                }
+            } else {
+                if timed {
+                    stamp(&list, 1);
+                    stamp(&list, 2);
+                }
+                for i in 0..2 {
+                    let Some(eye) = self.eyes[i].as_ref() else {
+                        restore_colors(&list);
+                        let _ = list.Close();
+                        return false;
+                    };
+                    let (flow, scd, fw, fh) = (
+                        eye.flow.raw(),
+                        eye.scd.raw(),
+                        eye.flow.width,
+                        eye.flow.height,
+                    );
+                    self.dispatch(
+                        cursor,
+                        &list,
+                        1,
+                        core::ptr::null_mut(),
+                        DXGI_FORMAT_R8G8B8A8_UNORM,
+                        None,
+                        core::ptr::null_mut(),
+                        [core::ptr::null_mut(), flow, scd],
+                        [1, 1, fw, fh],
+                        true,
+                        true,
+                        &[],
+                    );
+                }
+                let mut b = Vec::with_capacity(4);
+                for i in 0..2 {
+                    if let Some(eye) = self.eyes[i].as_ref() {
+                        b.push(make_uav(eye.flow.raw()));
+                        b.push(make_uav(eye.scd.raw()));
+                    }
+                }
+                if !b.is_empty() {
+                    list.ResourceBarrier(&b);
+                }
+            }
+            for i in 0..2 {
+                self.prepare_inputs(cursor, &list, i, input[i]);
+                let Some(eye) = self.eyes[i].as_mut() else {
+                    restore_colors(&list);
+                    let _ = list.Close();
+                    return false;
+                };
+                if !eye.interpolate(
+                    &list,
+                    colors[i],
+                    FFX_RESOURCE_STATE_COMPUTE_READ,
+                    input[i],
+                    frame_ms,
+                    reset,
+                    frame_id,
+                    false,
+                ) {
+                    self.failed = true;
+                    restore_colors(&list);
+                    self.submit(&list, cursor);
+                    return false;
+                }
+            }
+            restore_colors(&list);
+            if timed {
+                stamp(&list, 3);
+                resolve(&list, &self.readback);
+            }
+            let finished_submitted = self.submit(&list, cursor);
+            if timed {
+                self.last_timing_fence = self.value;
+            }
+            if !finished_submitted {
+                self.failed = true;
+                return false;
+            }
+            self.work[cursor].timing = timed;
+            self.cursor = (self.cursor + 1) % 3;
+            return true;
+        }
+        let Some(finish) = finish else {
+            let _ = list.Close();
+            return false;
+        };
         let mut i = 0;
         while i < 2 && optical_flow {
             let Some(eye) = self.eyes[i].as_mut() else {
@@ -2270,38 +2625,13 @@ impl Impl {
                 [width, height, fw, fh],
                 reset,
                 false,
+                &[],
             );
             let Some(eye) = self.eyes[i].as_mut() else {
                 return false;
             };
             eye.packed[current].to(&list, D3D12_RESOURCE_STATE_COMMON);
             barrier(&list, Some(colors[i]), READ, COPY);
-            if !nvidia {
-                let d = FfxOpticalflowDispatchDescription {
-                    command_list: ffxGetCommandListDX12(list.as_raw()),
-                    color: texture_resource(&eye.packed[current], FFX_RESOURCE_STATE_COMMON),
-                    optical_flow_vector: texture_resource(
-                        &eye.raw_flow,
-                        FFX_RESOURCE_STATE_UNORDERED_ACCESS,
-                    ),
-                    optical_flow_scd: texture_resource(
-                        &eye.scd,
-                        FFX_RESOURCE_STATE_UNORDERED_ACCESS,
-                    ),
-                    reset,
-                    backbuffer_transfer_function: FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB,
-                    min_max_luminance: FfxFloatCoords2D { x: 0.0, y: 1.0 },
-                };
-                if !ffx(
-                    ffxOpticalflowContextDispatch(eye.of.ptr(), &d),
-                    "Optical flow dispatch",
-                ) {
-                    self.failed = true;
-                    self.submit(&list, cursor);
-                    let _ = finish.Close();
-                    return false;
-                }
-            }
             i += 1;
         }
         if optical_flow {
@@ -2319,7 +2649,7 @@ impl Impl {
                 return false;
             }
             let packed_value = self.value;
-            if nvidia && !reset {
+            if !reset {
                 for e in 0..2 {
                     let Some(eye) = self.eyes[e].as_mut() else {
                         return false;
@@ -2378,6 +2708,7 @@ impl Impl {
                     [rfw, rfh, fw, fh],
                     reset,
                     false,
+                    &[Some(flow)],
                 );
                 if let Some(eye) = self.eyes[i].as_mut() {
                     eye.raw_flow.to(&list, raw_state);
@@ -2401,12 +2732,13 @@ impl Impl {
                     [1, 1, fw, fh],
                     true,
                     true,
+                    &[Some(flow), Some(scd)],
                 );
             }
             let Some(eye) = self.eyes[i].as_mut() else {
                 return false;
             };
-            if nvidia && eye.optical_flow {
+            if eye.optical_flow {
                 let current = eye.current as usize;
                 let previous = if reset { current } else { current ^ 1 };
                 eye.packed[current].to(&list, READ);
@@ -2433,6 +2765,7 @@ impl Impl {
                     [fw, fh, 3, 1],
                     reset,
                     false,
+                    &[Some(scd)],
                 );
                 let Some(eye) = self.eyes[i].as_mut() else {
                     return false;
@@ -2447,13 +2780,20 @@ impl Impl {
                 return false;
             };
             if !eye.interpolate(
-                &list, colors[i], input[i], frame_ms, reset, frame_id, nvidia,
+                &list,
+                colors[i],
+                FFX_RESOURCE_STATE_COPY_SRC,
+                input[i],
+                frame_ms,
+                reset,
+                frame_id,
+                true,
             ) {
                 self.failed = true;
                 self.submit(&list, cursor);
                 return false;
             }
-            if nvidia && eye.optical_flow {
+            if eye.optical_flow {
                 eye.current ^= 1;
             }
         }
@@ -2491,15 +2831,27 @@ unsafe fn test_marker(name: &str) -> bool {
     GetFileAttributesW(full.as_ptr()) != u32::MAX
 }
 
+/// The device nvidia_optical_flow last checked (0: none yet) and what it found.
+static OFA_CHECKED: AtomicUsize = AtomicUsize::new(0);
+static OFA_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// NVIDIA optical flow as the generator last found it, for the VR Settings panel: -1 not checked yet (frame
+/// generation has not run on a device), 0 unavailable (AMD, Intel, no nvofapi64.dll, or the cvr_simulate_amd.txt
+/// test), 1 available.
+pub fn nvidia_optical_flow_status() -> i32 {
+    if OFA_CHECKED.load(Acquire) == 0 {
+        -1
+    } else {
+        i32::from(OFA_AVAILABLE.load(Relaxed))
+    }
+}
+
 /// NVIDIA's optical-flow engine needs an NVIDIA GPU and its driver library. Anywhere else (AMD, Intel) the FidelityFX
 /// optical flow stands in, so the NVIDIA setting -- the default -- still generates.
 unsafe fn nvidia_optical_flow(device: &ID3D12Device) -> bool {
-    static CHECKED: AtomicUsize = AtomicUsize::new(0);
-    static AVAILABLE: AtomicBool = AtomicBool::new(false);
-    if device.as_raw() as usize == CHECKED.load(Relaxed) {
-        return AVAILABLE.load(Relaxed);
+    if device.as_raw() as usize == OFA_CHECKED.load(Relaxed) {
+        return OFA_AVAILABLE.load(Relaxed);
     }
-    CHECKED.store(device.as_raw() as usize, Relaxed);
     let mut available = false;
     let mut vendor = 0u32;
     if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() {
@@ -2523,6 +2875,12 @@ unsafe fn nvidia_optical_flow(device: &ID3D12Device) -> bool {
         vendor = 0x1002;
         log("[framegen] TEST: non-NVIDIA GPU simulated (cvr_simulate_amd.txt)\n");
     }
+    // Under an Nsight Graphics launch the device is the capture interception's wrapper, which nvofapi64.dll cannot
+    // drive: its session creation calls through an invalid function pointer and the game dies on entering the world.
+    if available && GetModuleHandleW(w!("ngfx-capture-interception.dll")).is_ok() {
+        available = false;
+        log("[framegen] Nsight Graphics capture interception loaded: NVIDIA optical flow not used\n");
+    }
     log(&format!(
         "[framegen] GPU vendor 0x{vendor:04X}: NVIDIA optical flow {}\n",
         if available {
@@ -2531,7 +2889,9 @@ unsafe fn nvidia_optical_flow(device: &ID3D12Device) -> bool {
             "unavailable, FidelityFX optical flow is used"
         }
     ));
-    AVAILABLE.store(available, Relaxed);
+    OFA_AVAILABLE.store(available, Relaxed);
+    // published after the result, so the panel never reads a checked device with a stale answer
+    OFA_CHECKED.store(device.as_raw() as usize, Release);
     available
 }
 
@@ -2628,10 +2988,61 @@ pub unsafe extern "C" fn cvr_framegen_generator_consumer_fence(
     fence: *mut c_void,
     value: u64,
 ) {
+    if value == 0 {
+        return;
+    }
     if let Some(s) = generator.as_mut().and_then(|g| g.state.as_mut()) {
         s.consumer_fence = ID3D12Fence::from_raw_borrowed(&fence).cloned();
         s.consumer_value = value;
     }
+}
+/// When the generator runs on its own async compute queue, `queue` waits on the GPU for the last
+/// generation before copying its output or releasing the capture read.
+pub(crate) unsafe fn queue_wait_for_last(generator: *const Generator, queue: *mut c_void) {
+    let Some(s) = generator.as_ref().and_then(|g| g.state.as_ref()) else {
+        return;
+    };
+    if !s.own_compute || s.value == 0 {
+        return;
+    }
+    if let (Some(queue), Some(fence)) = (
+        ID3D12CommandQueue::from_raw_borrowed(&queue),
+        &s.fence,
+    ) {
+        let _ = queue.Wait(fence, s.value);
+    }
+}
+/// Rust-internal entry point that also retains the capture read lease on the work slot until the
+/// async compute queue's fence completes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn generate_with_lease(
+    generator: *mut Generator,
+    device: *mut c_void,
+    queue: *mut c_void,
+    colors: *const *mut c_void,
+    inputs: *const *const Inputs,
+    cameras: *const [[EyeCamera; 2]; 2],
+    settings: *const Settings,
+    frame_ms: f64,
+    reset: bool,
+    frame_id: u64,
+    interpolated: *mut bool,
+    capture_lease: Option<crate::framegen_presenter::Lease>,
+) -> bool {
+    generate_inner(
+        generator,
+        device,
+        queue,
+        colors,
+        inputs,
+        cameras,
+        settings,
+        frame_ms,
+        reset,
+        frame_id,
+        interpolated,
+        capture_lease,
+    )
 }
 /// Generator::Generate: the pair's frame captured when armed, the backend chosen (DLSS-G needs an RTX 40/50 and the
 /// SDK in this build, NVIDIA's flow its engine; FidelityFX runs anywhere), the backend (re)created when the frames
@@ -2650,6 +3061,36 @@ pub unsafe extern "C" fn cvr_framegen_generator_generate(
     reset: bool,
     frame_id: u64,
     interpolated: *mut bool,
+) -> bool {
+    generate_inner(
+        generator,
+        device,
+        queue,
+        colors,
+        inputs,
+        cameras,
+        settings,
+        frame_ms,
+        reset,
+        frame_id,
+        interpolated,
+        None,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn generate_inner(
+    generator: *mut Generator,
+    device: *mut c_void,
+    queue: *mut c_void,
+    colors: *const *mut c_void,
+    inputs: *const *const Inputs,
+    cameras: *const [[EyeCamera; 2]; 2],
+    settings: *const Settings,
+    frame_ms: f64,
+    reset: bool,
+    frame_id: u64,
+    interpolated: *mut bool,
+    capture_lease: Option<crate::framegen_presenter::Lease>,
 ) -> bool {
     if !interpolated.is_null() {
         *interpolated = false;
@@ -2710,6 +3151,10 @@ pub unsafe extern "C" fn cvr_framegen_generator_generate(
         let mut s = Box::new(Impl {
             device: device.clone(),
             queue: queue.clone(),
+            exec_queue: queue.clone(),
+            own_compute: false,
+            producer_fence: None,
+            producer_value: 0,
             fence: None,
             consumer_fence: None,
             value: 0,
@@ -2743,7 +3188,7 @@ pub unsafe extern "C" fn cvr_framegen_generator_generate(
     let Some(s) = g.state.as_mut() else {
         return false;
     };
-    let result = s.generate(colors, inputs, frame_ms, reset, frame_id);
+    let result = s.generate(colors, inputs, frame_ms, reset, frame_id, capture_lease);
     if result && !interpolated.is_null() {
         *interpolated = !reset;
     }

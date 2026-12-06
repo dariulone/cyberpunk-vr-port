@@ -307,7 +307,7 @@ void SceneComfortStop() {
 // raw: the scene camera orientation chosen as MAIN's base this frame; position: that camera's, metres.
 void SceneComfortFilter(float& x,float& y,float& z,float& w,const float* position) {
     const float deadDeg=g_liveControls.xrSceneCamComfortDeg;
-    // Never in a vehicle (user, 2026-11-06: "in the car it is not needed"): a scene there turns with the car, and
+    // Never in a vehicle: a scene there turns with the car, and
     // holding its camera back would hold the car's own turning back with it. The FPP path excludes mounts too.
     if(!(deadDeg>0.0f) || g_isInVehicle) { SceneComfortStop();return; }
     cvr::camera::SceneComfortSettings settings{};
@@ -1432,7 +1432,7 @@ extern "C" void __fastcall OnLocateCameraCallback(float* rbxPtr, float xmm0_val)
     // nodes had no pose identity, the image had no label, and framegen found no depth and motion vectors belonging
     // to the submitted pose. It sat at "Waiting for matching depth and motion vectors in both eyes" for the whole
     // scene (measured 2026-11-06 in the montage: input stage 2 = 0 of 1210 calls, 482 unlabelled captures in 3 s).
-    // User: "framegen does not work in bd/scene cam".
+    // Note: framegen must stay active in braindance/scene cameras.
     //
     // Published here, after the last write to the buffer (the half-IPD above), so the fingerprint is what the
     // engine copies on. The blender and MainRead carry it to the view like any other, the same chain as the

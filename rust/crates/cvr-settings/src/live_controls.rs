@@ -262,8 +262,11 @@ pub struct LiveControlsValues {
     pub xrBikeBarLockDeg: f32,
     pub xrBikeBodyLean: f32,
     pub savedPlaneAsScene: i32,
+    /// xr_weapon_grip_hold (2026-11-30): a gun stays in the hand only while its grip is held (1, the default), or
+    /// stays until it is put away (0)
+    pub xrWeaponGripHold: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1088); // static_assert in src/Core/LiveControlsPoll.cpp
+const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1092); // 1088 in src/Core/LiveControlsPoll.cpp, + xrWeaponGripHold
 
 extern "C" {
     fn cvr_cpp_settings_parse_subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool;
@@ -1264,7 +1267,11 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
                 v.xrWheelAnywhere = intValue;
                 break 'line;
             }
-            if ((scan(line, c"xr_wheel_radius=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_wheel_radius = %f", &[ptr(&mut value)]) == 1i32)) {
+            if ((scan(line, c"xr_weapon_grip_hold=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_weapon_grip_hold = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrWeaponGripHold = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_wheel_radius2=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_wheel_radius2 = %f", &[ptr(&mut value)]) == 1i32)) {
                 v.xrWheelRadius = value;
                 break 'line;
             }

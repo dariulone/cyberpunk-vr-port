@@ -124,14 +124,15 @@ fn log(text: String) {
         unsafe { cvr_cpp_stereo_log(text.as_ptr()) };
     }
 }
-/// Half a second of QPC ticks: how long a wait holds on before it gives up.
+/// Three seconds of QPC ticks: tolerates transient WDDM VRAM paging pauses without breaking `wait_submitted()`
+/// out early while a valid queued command-list submission is still finishing (Issue #358).
 fn give_up() -> i64 {
     static TICKS: OnceLock<i64> = OnceLock::new();
     *TICKS.get_or_init(|| {
         let mut f = 0i64;
         // SAFETY: a plain system query into a local.
         unsafe { QueryPerformanceFrequency(&mut f) };
-        f / 2
+        f * 3
     })
 }
 

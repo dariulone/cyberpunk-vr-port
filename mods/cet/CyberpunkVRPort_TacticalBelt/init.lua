@@ -138,7 +138,7 @@ local CFG = {
     -- The mod calls these black / green / FDE tan, but every element mesh carries its OWN material table
     -- under the same appearance name, so what an index looks like is a question for the eye: 02 reads
     -- yellow on the magazine pouch. Indexes kept, labels honest.
-    variant_names = { "01 dark", "02 khaki", "03 tan", "NCPD (наш)" },
+    variant_names = { "01 dark", "02 khaki", "03 tan", "NCPD (default)" },
     variant = 4,
     -- BUMP THIS WHEN THE LIST CHANGES. belt.cfg keeps the chosen index, which is right -- it is the
     -- player's choice -- but an index means nothing once the list under it has moved, and a file
@@ -1740,7 +1740,7 @@ local function forceBeltAppearance(pl, ts)
     end
     S.appAsked = w
     pcall(function() o:ScheduleAppearanceChange(CName.new(w)) end)
-    logDebug("belt appearance: было %s, прошу %s", now, w)
+    logDebug("belt appearance: was %s, requesting %s", now, w)
 end
 
 -- THE ITEM'S REAL ID, out of the player's own inventory.
@@ -4286,7 +4286,7 @@ registerForEvent("onDraw", function()
         ImGui.Text(string.format("   in hand: %s  slot %s  plane %s  parts %s",
             tostring(S.grab.host or "-"), tostring(S.grab.slot or "-"), tostring(S.grab.plane or "-"),
             S.grab.parts and tostring(#S.grab.parts) or "-"))
-        if ImGui.CollapsingHeader("как граната сидит в руке") then
+        if ImGui.CollapsingHeader("grenade hold pose") then
             -- WHOSE HOLD IS BEING EDITED, said out loud: these sliders move the type currently held and
             -- nothing else. With one shared set, every fix for one grenade broke another.
             local hk = S.grab.kind
@@ -4298,34 +4298,34 @@ registerForEvent("onDraw", function()
                                                   rx = g.rx or 0.0, ry = g.ry or 0.0, rz = g.rz or 0.0 }
                 end
             end
-            ImGui.Text(string.format("   правится: %s", hk or "общая (ничего в руке)"))
+            ImGui.Text(string.format("   editing: %s", hk or "default (nothing in hand)"))
             -- THE THING HAS TO BE IN THE HAND TO BE AIMED AT. Gripping puts it there and releasing
             -- takes it away, which is exactly wrong for tuning: the sliders are on the other side of
             -- the overlay and both hands are needed for them. These put it there and leave it.
-            if ImGui.Button("в правую руку") then
+            if ImGui.Button("right hand") then
                 if GRENADE then GRENADE.pin(1, grenadeElementShowing()) end
             end
             ImGui.SameLine()
-            if ImGui.Button("в левую") then
+            if ImGui.Button("left hand") then
                 if GRENADE then GRENADE.pin(0, grenadeElementShowing()) end
             end
             ImGui.SameLine()
-            if ImGui.Button("убрать") then
+            if ImGui.Button("unpin") then
                 if GRENADE then GRENADE.unpin() end
             end
-            ImGui.Text(string.format("   закреплена: %s   до чеки %s   тяга %s",
-                (GRENADE and GRENADE.pinned()) and "да" or "нет",
+            ImGui.Text(string.format("   pinned: %s   to pin %s   pull %s",
+                (GRENADE and GRENADE.pinned()) and "yes" or "no",
                 S.grab.pinDist and string.format("%.3f", S.grab.pinDist) or "-",
                 S.grab.pinPull and string.format("%.3f", S.grab.pinPull) or "-"))
-            ImGui.Text(string.format("   вдоль оси: %s м   скорость: %s м/с",
+            ImGui.Text(string.format("   along axis: %s m   speed: %s m/s",
                 S.grab.pinAlong and string.format("%.3f", S.grab.pinAlong) or "-",
                 S.grab.pinSpeed and string.format("%.2f", S.grab.pinSpeed) or "-"))
-            CFG.grenade_pin = ImGui.Checkbox("чека выдёргивается свободной рукой", CFG.grenade_pin)
-            CFG.grenade_pin_preview_m = ImGui.DragFloat("preview, м##pin",
+            CFG.grenade_pin = ImGui.Checkbox("pull pin with free hand", CFG.grenade_pin)
+            CFG.grenade_pin_preview_m = ImGui.DragFloat("preview, m##pin",
                 CFG.grenade_pin_preview_m, 0.005, 0.05, 0.50, "%.3f")
-            CFG.grenade_pin_grip_m = ImGui.DragFloat("захват, м##pin",
+            CFG.grenade_pin_grip_m = ImGui.DragFloat("grab, m##pin",
                 CFG.grenade_pin_grip_m, 0.005, 0.02, 0.40, "%.3f")
-            CFG.grenade_pin_slide_m = ImGui.DragFloat("выход чеки, м##pin",
+            CFG.grenade_pin_slide_m = ImGui.DragFloat("pin slide, m##pin",
                 CFG.grenade_pin_slide_m, 0.001, 0.000, 0.05, "%.4f")
             -- THE AXIS BELONGS TO THE TYPE IN THE HAND. Tuning it while holding an incendiary must not
             -- move the frag's, which is already right; the incendiary's pin came out the wrong way.
@@ -4338,44 +4338,44 @@ registerForEvent("onDraw", function()
                 end
                 pa = CFG.grenade_pin_axis_kind[kind]
             end
-            ImGui.Text(string.format("   направление выхода (куда едет чека) -- %s",
-                kind or "по умолчанию"))
-            pa.x = ImGui.DragFloat("выход x##pin", pa.x, 0.01, -1.0, 1.0, "%.3f")
-            pa.y = ImGui.DragFloat("выход y##pin", pa.y, 0.01, -1.0, 1.0, "%.3f")
-            pa.z = ImGui.DragFloat("выход z##pin", pa.z, 0.01, -1.0, 1.0, "%.3f")
+            ImGui.Text(string.format("   pin pull axis -- %s",
+                kind or "default"))
+            pa.x = ImGui.DragFloat("pull x##pin", pa.x, 0.01, -1.0, 1.0, "%.3f")
+            pa.y = ImGui.DragFloat("pull y##pin", pa.y, 0.01, -1.0, 1.0, "%.3f")
+            pa.z = ImGui.DragFloat("pull z##pin", pa.z, 0.01, -1.0, 1.0, "%.3f")
 
             ImGui.Separator()
-            ImGui.Text(string.format("   рычаг: %s",
+            ImGui.Text(string.format("   lever: %s",
                 S.grab.lever and string.format("%.2f", S.grab.lever) or "-"))
-            CFG.grenade_lever = ImGui.Checkbox("триггер прожимает рычаг", CFG.grenade_lever)
-            CFG.grenade_trigger_block = ImGui.Checkbox("не стрелять, пока граната в руке",
+            CFG.grenade_lever = ImGui.Checkbox("trigger presses spoon lever", CFG.grenade_lever)
+            CFG.grenade_trigger_block = ImGui.Checkbox("block firing while holding grenade",
                 CFG.grenade_trigger_block)
-            CFG.grenade_lever_speed = ImGui.DragFloat("скорость прожатия##lev",
+            CFG.grenade_lever_speed = ImGui.DragFloat("lever press speed##lev",
                 CFG.grenade_lever_speed, 0.5, 1.0, 30.0, "%.1f")
-            CFG.grenade_lever_open = ImGui.DragFloat("раскрытие рычага##lev",
+            CFG.grenade_lever_open = ImGui.DragFloat("lever release angle##lev",
                 CFG.grenade_lever_open, 0.05, -2.0, 0.0, "%.2f")
 
             ImGui.Separator()
-            ImGui.Text(string.format("   рука: %s м/с   пик: %s м/с",
+            ImGui.Text(string.format("   hand: %s m/s   peak: %s m/s",
                 S.grab.throwSpeed and string.format("%.2f", S.grab.throwSpeed) or "-",
                 S.grab.throwPeak and string.format("%.2f", S.grab.throwPeak) or "-"))
-            CFG.grenade_throw = ImGui.Checkbox("бросок: отпустить грип с выдернутой чекой", CFG.grenade_throw)
-            ImGui.Text("   1.0 = ровно как кисть,  3.5 = как кидает игра (19-25 м/с)")
-            CFG.grenade_throw_gain = ImGui.DragFloat("сила броска##thr",
+            CFG.grenade_throw = ImGui.Checkbox("throw: release grip with pin pulled", CFG.grenade_throw)
+            ImGui.Text("   1.0 = raw hand velocity,  3.5 = native throw speed (19-25 m/s)")
+            CFG.grenade_throw_gain = ImGui.DragFloat("throw gain##thr",
                 CFG.grenade_throw_gain, 0.05, 0.2, 5.0, "%.2f")
-            CFG.grenade_throw_min = ImGui.DragFloat("мин, м/с##thr",
+            CFG.grenade_throw_min = ImGui.DragFloat("min, m/s##thr",
                 CFG.grenade_throw_min, 0.1, 0.0, 10.0, "%.1f")
-            CFG.grenade_throw_max = ImGui.DragFloat("макс, м/с##thr",
+            CFG.grenade_throw_max = ImGui.DragFloat("max, m/s##thr",
                 CFG.grenade_throw_max, 0.5, 5.0, 60.0, "%.1f")
-            CFG.grenade_throw_window = ImGui.DragFloat("окно пика, с##thr",
+            CFG.grenade_throw_window = ImGui.DragFloat("peak window, s##thr",
                 CFG.grenade_throw_window, 0.01, 0.05, 0.60, "%.2f")
-            CFG.grenade_throw_consume = ImGui.Checkbox("списывать гранату из инвентаря",
+            CFG.grenade_throw_consume = ImGui.Checkbox("consume grenade from inventory",
                 CFG.grenade_throw_consume)
-            ImGui.Text(string.format("   гранат в инвентаре: %s",
+            ImGui.Text(string.format("   grenades in inventory: %s",
                 (S.state and S.state.gcount) and tostring(S.state.gcount) or "-"))
 
             ImGui.Separator()
-            CFG.grenade_sound = ImGui.Checkbox("звуки гранаты", CFG.grenade_sound)
+            CFG.grenade_sound = ImGui.Checkbox("grenade sounds", CFG.grenade_sound)
             -- Each name is playable on its own, so a candidate can be heard without doing the gesture
             -- that fires it -- which is the only way to tell a wrong name from a silent one.
             for _, k in ipairs({ "grab", "pin", "lever", "leverOff", "throw", "stow" }) do
@@ -4389,9 +4389,9 @@ registerForEvent("onDraw", function()
                     end)
                 end
             end
-            CFG.grenade_pin_pull_m = ImGui.DragFloat("рывок сверх упора, м##pin",
+            CFG.grenade_pin_pull_m = ImGui.DragFloat("pull past stop, m##pin",
                 CFG.grenade_pin_pull_m, 0.005, 0.01, 0.30, "%.3f")
-            CFG.grenade_pin_speed = ImGui.DragFloat("рывок, м/с##pin",
+            CFG.grenade_pin_speed = ImGui.DragFloat("pull speed, m/s##pin",
                 CFG.grenade_pin_speed, 0.05, 0.0, 6.0, "%.2f")
             -- WHERE the hand takes hold is not the same as WHERE the pin goes, and the two are easy to
             -- confuse: ring z only moves the hand's magnet higher. It does, and the labels now say so.
@@ -4405,22 +4405,22 @@ registerForEvent("onDraw", function()
                 end
                 po = CFG.grenade_pin_off_kind[kind]
             end
-            ImGui.Text(string.format("   точка хвата (где встаёт рука) -- %s", kind or "по умолчанию"))
-            po.x = ImGui.DragFloat("хват x##pin", po.x, 0.002, -0.10, 0.10, "%.4f")
-            po.y = ImGui.DragFloat("хват y##pin", po.y, 0.002, -0.10, 0.10, "%.4f")
-            po.z = ImGui.DragFloat("хват z##pin", po.z, 0.002, -0.10, 0.10, "%.4f")
+            ImGui.Text(string.format("   pin grab point -- %s", kind or "default"))
+            po.x = ImGui.DragFloat("grab x##pin", po.x, 0.002, -0.10, 0.10, "%.4f")
+            po.y = ImGui.DragFloat("grab y##pin", po.y, 0.002, -0.10, 0.10, "%.4f")
+            po.z = ImGui.DragFloat("grab z##pin", po.z, 0.002, -0.10, 0.10, "%.4f")
             -- The numbers have to be able to LEAVE the session: belt.cfg keeps them, but baking one
             -- into the defaults means reading it, and a slider position is not readable.
-            if ImGui.SmallButton("в лог##pin") then
-                log("pin %s  хват %.4f %.4f %.4f   выход %.3f %.3f %.3f",
+            if ImGui.SmallButton("log##pin") then
+                log("pin %s  grab %.4f %.4f %.4f   pull %.3f %.3f %.3f",
                     kind or "default", po.x or 0.0, po.y or 0.0, po.z or 0.0,
                     pa.x or 0.0, pa.y or 0.0, pa.z or 0.0)
             end
             ImGui.SameLine()
-            if ImGui.SmallButton("все в лог##pin") then
+            if ImGui.SmallButton("log all##pin") then
                 for k2, v2 in pairs(CFG.grenade_pin_off_kind or {}) do
                     local a2 = (CFG.grenade_pin_axis_kind or {})[k2] or CFG.grenade_pin_axis
-                    log("pin %s  хват %.4f %.4f %.4f   выход %.3f %.3f %.3f",
+                    log("pin %s  grab %.4f %.4f %.4f   pull %.3f %.3f %.3f",
                         k2, v2.x or 0.0, v2.y or 0.0, v2.z or 0.0,
                         a2.x or 0.0, a2.y or 0.0, a2.z or 0.0)
                 end
@@ -4437,7 +4437,7 @@ registerForEvent("onDraw", function()
                 o.x, o.y, o.z, o.rx, o.ry, o.rz = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
             end
             ImGui.SameLine()
-            if ImGui.Button("в лог##gh") then
+            if ImGui.Button("log##gh") then
                 log("grenade_hold  %.4f %.4f %.4f   %.1f %.1f %.1f", o.x, o.y, o.z, o.rx, o.ry, o.rz)
             end
         end
@@ -4453,18 +4453,18 @@ registerForEvent("onDraw", function()
         for side = 0, 1 do
             local h = (S.handSide or {})[side]
             ImGui.Text(string.format("   %s: %s   %s m",
-                side == 1 and "правая" or "левая",
+                side == 1 and "right" or "left",
                 h and tostring(h.best or "-") or "-",
                 (h and h.d) and string.format("%.3f", h.d) or "-"))
         end
         CFG.highlight_radius_m = ImGui.DragFloat("radius##hl", CFG.highlight_radius_m, 0.005, 0.03, 0.40, "%.3f")
         CFG.crouch_reach_scale = ImGui.DragFloat("x crouched##hl", CFG.crouch_reach_scale or 1.2, 0.05, 1.0, 3.0, "%.2f")
 
-        ImGui.Text("точка на руке: костяшка среднего пальца + смещение в осях ладони (м)")
+        ImGui.Text("hand reference point: middle knuckle + palm-frame offset (m)")
         local ho = CFG.highlight_hand_off
-        ho.x = ImGui.DragFloat("поперёк ладони##hoff", ho.x or 0.0, 0.002, -0.20, 0.20, "%.3f")
-        ho.y = ImGui.DragFloat("вдоль пальцев##hoff", ho.y or 0.0, 0.002, -0.20, 0.20, "%.3f")
-        ho.z = ImGui.DragFloat("из ладони##hoff", ho.z or 0.0, 0.002, -0.20, 0.20, "%.3f")
+        ho.x = ImGui.DragFloat("across palm##hoff", ho.x or 0.0, 0.002, -0.20, 0.20, "%.3f")
+        ho.y = ImGui.DragFloat("along fingers##hoff", ho.y or 0.0, 0.002, -0.20, 0.20, "%.3f")
+        ho.z = ImGui.DragFloat("out of palm##hoff", ho.z or 0.0, 0.002, -0.20, 0.20, "%.3f")
         if ImGui.SmallButton("0##hoff") then ho.x, ho.y, ho.z = 0.0, 0.0, 0.0 end
 
         ImGui.Separator()
@@ -4492,11 +4492,11 @@ registerForEvent("onDraw", function()
         -- THE TABLE IN FORCE, not always the male one: the two bodies wear different meshes, so
         -- editing the wrong one looks like the panel doing nothing.
         local fem = (bodyTag() == "wa")
-        ImGui.Text(fem and "тело: женское (i1_016_wa_belt__police_eq)"
-                        or "тело: мужское (куски i1_016_ma_belt__police*)")
-        local aio = ImGui.Checkbox("пояс целиком (с подсумками)", beltAllInOne())
+        ImGui.Text(fem and "body: female (i1_016_wa_belt__police_eq)"
+                        or "body: male (pieces i1_016_ma_belt__police*)")
+        local aio = ImGui.Checkbox("full belt (with pouches)", beltAllInOne())
         if fem then CFG.belt_all_in_one_female = aio else CFG.belt_all_in_one = aio end
-        ImGui.Text("отдельные куски (галка = показать)")
+        ImGui.Text("individual pieces (check = show)")
         local bp = beltPieceTable()
         if type(bp) ~= "table" then
             bp = {}
@@ -4508,9 +4508,9 @@ registerForEvent("onDraw", function()
             bp[k] = ImGui.Checkbox(k .. "##piece", bp[k] == true)
             if bp[k] == true then shown = shown + 1 end
         end
-        ImGui.Text(string.format("   включено кусков: %d   компонентов найдено: %d",
+        ImGui.Text(string.format("   pieces enabled: %d   components found: %d",
             shown, (function() local n = 0 for _ in pairs(S.beltParts or {}) do n = n + 1 end return n end)()))
-        if ImGui.SmallButton("голый ремень##piece") then
+        if ImGui.SmallButton("bare strap##piece") then
             -- On the female body the pieces do not exist, so the bare belt there is the all-in-one
             -- with its pouches masked off, not a strap component.
             for _, k in ipairs(BELT_PIECES) do bp[k] = false end
@@ -4522,20 +4522,20 @@ registerForEvent("onDraw", function()
             end
         end
         ImGui.SameLine()
-        if ImGui.SmallButton("вернуть как было##piece") then
+        if ImGui.SmallButton("restore defaults##piece") then
             for _, k in ipairs(BELT_PIECES) do bp[k] = false end
             if fem then CFG.belt_all_in_one_female = true else CFG.belt_all_in_one = true end
         end
         ImGui.SameLine()
-        if ImGui.SmallButton("в лог##piece") then
+        if ImGui.SmallButton("log##piece") then
             local on = {}
             for _, k in ipairs(BELT_PIECES) do if bp[k] == true then on[#on + 1] = k end end
-            log("belt pieces: целиком=%s, куски [%s]", tostring(CFG.belt_all_in_one ~= false),
+            log("belt pieces: all_in_one=%s, pieces [%s]", tostring(CFG.belt_all_in_one ~= false),
                 table.concat(on, ","))
         end
 
         ImGui.Separator()
-        ImGui.Text("куски пояса (галка = спрятать)")
+        ImGui.Text("belt mesh chunks (check = hide)")
         local off = beltChunkTable()
         if type(off) ~= "table" then
             off = {}
@@ -4549,16 +4549,16 @@ registerForEvent("onDraw", function()
         for i = 0, 31 do
             if off[i + 1] ~= true then m = m + 2 ^ i end
         end
-        ImGui.Text(string.format("   маска: %.0f   действует на: %s", m,
+        ImGui.Text(string.format("   mask: %.0f   applies to: %s", m,
             tostring(S.beltCompName or "-")))
-        if ImGui.SmallButton("все видны##chunk") then
+        if ImGui.SmallButton("show all##chunk") then
             for i = 1, 32 do off[i] = false end
         end
         ImGui.SameLine()
-        if ImGui.SmallButton("в лог##chunk") then
+        if ImGui.SmallButton("log##chunk") then
             local hid = {}
             for i = 0, 31 do if off[i + 1] == true then hid[#hid + 1] = tostring(i) end end
-            log("belt chunks: маска %.0f, спрятаны [%s]", m, table.concat(hid, ","))
+            log("belt chunks: mask %.0f, hidden [%s]", m, table.concat(hid, ","))
         end
 
         ImGui.Separator()
@@ -4655,7 +4655,7 @@ registerForEvent("onDraw", function()
             -- EVERY BELT COMPONENT, THREE SLIDERS EACH. The list is whatever is actually on the
             -- player right now, so it covers the belt's own pouches and anything the port added.
             -- Values are metres in entity space: x right, y forward, z up.
-            if ImGui.CollapsingHeader("положение элементов пояса") then
+            if ImGui.CollapsingHeader("belt element offsets") then
                 -- NO SLIDERS FOR THE MARK TWINS. A `*_lit` component draws the same mesh as the
                 -- element it marks, so it is moved by the same bake and there is nothing to tune on it
                 -- separately -- a second set of sliders for it is a way to put the mark somewhere its
@@ -4689,7 +4689,7 @@ registerForEvent("onDraw", function()
                     elseif string.sub(x, 1, 10) == "ucbeltmag_" then nmag = nmag + 1
                     elseif string.sub(x, 1, 11) == "ucbeltammo_" then nam = nam + 1 end
                 end
-                ImGui.Text(string.format("в списке %d: гранат %d, магазинов %d, патронов %d, на теле %d",
+                ImGui.Text(string.format("listed %d: grenades %d, mags %d, ammo %d, worn %d",
                     #names, ng, nmag, nam, liveCount))
                 -- A FILTER INSTEAD OF FORTY-SIX COLLAPSING HEADERS.
                 --
@@ -4704,25 +4704,25 @@ registerForEvent("onDraw", function()
                 -- whose presence and signature this module has never verified in this CET build, so it
                 -- is the one that gets the guard; the buttons below reach every row without it.
                 local okf, txt = pcall(function()
-                    return ImGui.InputText("фильтр##off", S.offFilter, 64)
+                    return ImGui.InputText("filter##off", S.offFilter, 64)
                 end)
                 if okf and type(txt) == "string" then
                     S.offFilter = txt
                 elseif not okf then
-                    ImGui.Text("(поле ввода недоступно -- пользуйся кнопками)")
+                    ImGui.Text("(text input unavailable -- use the buttons)")
                 end
-                if ImGui.SmallButton("всё##offfilter") then S.offFilter = "ucbelt" end
+                if ImGui.SmallButton("all##offfilter") then S.offFilter = "ucbelt" end
                 ImGui.SameLine()
-                if ImGui.SmallButton("на теле##offfilter") then S.offFilter = "" end
+                if ImGui.SmallButton("worn##offfilter") then S.offFilter = "" end
                 ImGui.SameLine()
-                if ImGui.SmallButton("маг##offfilter") then S.offFilter = "ucbeltmag_" end
+                if ImGui.SmallButton("mag##offfilter") then S.offFilter = "ucbeltmag_" end
                 ImGui.SameLine()
-                if ImGui.SmallButton("гран##offfilter") then S.offFilter = "ucbeltgrenade" end
+                if ImGui.SmallButton("gren##offfilter") then S.offFilter = "ucbeltgrenade" end
                 ImGui.SameLine()
-                if ImGui.SmallButton("патр##offfilter") then S.offFilter = "ucbeltammo_" end
-                ImGui.Text(string.format("фильтр = [%s]", tostring(S.offFilter)))
-                if ImGui.SmallButton("в лог##offlist") then
-                    log("offsets list: всего %d, гранат %d, магазинов %d, патронов %d, на теле %d",
+                if ImGui.SmallButton("ammo##offfilter") then S.offFilter = "ucbeltammo_" end
+                ImGui.Text(string.format("filter = [%s]", tostring(S.offFilter)))
+                if ImGui.SmallButton("log##offlist") then
+                    log("offsets list: total %d, grenades %d, mags %d, ammo %d, worn %d",
                         #names, ng, nmag, nam, liveCount)
                     log("offsets list: %s", table.concat(names, ", "))
                 end
@@ -4759,7 +4759,7 @@ registerForEvent("onDraw", function()
                                  or (f == "" and i <= liveCount)
                     if open then
                     local label = nm
-                    if i <= liveCount then label = label .. "  <- на теле" end
+                    if i <= liveCount then label = label .. "  <- worn" end
                     if tuned then label = label .. "  *" end
                     ImGui.Text(label)
                     o.x = ImGui.DragFloat("x##" .. nm, o.x, 0.002, -0.6, 0.6, "%.4f")
@@ -4779,9 +4779,9 @@ registerForEvent("onDraw", function()
                     ImGui.Separator()
                     end
                 end
-                if ImGui.Button("записать offsets.json") then S.offDirty = 0.0 end
+                if ImGui.Button("save offsets.json") then S.offDirty = 0.0 end
                 ImGui.SameLine()
-                if ImGui.Button("напечатать всё в лог") then
+                if ImGui.Button("print all to log") then
                     for _, nm in ipairs(names) do
                         local o = CFG.offsets[nm] or {}
                         local qi, qj, qk, qr = eulerQuat(o.rx, o.ry, o.rz)

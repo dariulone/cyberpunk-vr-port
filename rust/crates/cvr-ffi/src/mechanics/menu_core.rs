@@ -395,6 +395,7 @@ pub(super) struct Menu {
     pub column_action: Option<(BtnRef, f64)>,
     pub last_click: f64,
     pub pending: Option<(f64, String)>,
+    pub pending_load: Option<(i64, Handle)>,
     pub slow: f64,
     pub armed_until: Option<(String, f64)>,
     pub open_when_unarmed: Option<f64>,
@@ -427,6 +428,8 @@ pub(super) struct Menu {
     pub phone: super::menu_messages::Phone,
     pub setv: super::menu_setview::SetState,
     pub gp: super::menu_gameplay::Gp,
+    pub map: super::menu_map::MapState,
+    pub gsettings: super::menu_gsettings::GSettingsState,
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread, where the mechanics tick.
 unsafe impl Send for Menu {}
@@ -569,20 +572,23 @@ pub(super) fn despawn_glass(m: &mut Menu) {
 /// syncGlass: a glass (or icon, or opaque) plane behind each panel, icon and readout, placed and shown with it.
 pub(super) fn sync_glass(m: &mut Menu, c: V3, r: V3, u: V3, moving: bool) {
     let mut want: Vec<GRect> = Vec::new();
-    for b in &m.icons {
-        let ib = b.icon.borrow();
-        let Some(ib) = ib.as_ref() else { continue };
-        let alpha = ink::get::<f32>(&ib.canvas, "GetOpacity", &[]).map_or(0.0, f64::from);
-        let size = b.w - 8.0;
-        want.push(GRect { x: ib.x0 + m.column_offset + (b.w - size) / 2.0, y: ib.y0 + (b.h - size) / 2.0, w: size, h: size, depth: None, icon: true, opaque: false, visible: alpha > 0.05 });
-    }
-    if let Some(mut s) = m.summary_rect {
-        s.visible = !m.layer_summary.is_null() && ink::get::<f32>(&m.layer_summary, "GetOpacity", &[]).is_some_and(|o| o > 0.2);
-        m.summary_rect = Some(s);
-        want.push(s);
-    }
-    if let Some(r0) = m.resource_rect {
-        want.push(r0);
+    let full_window = matches!(m.section.as_deref(), Some("map" | "game_settings"));
+    if !full_window {
+        for b in &m.icons {
+            let ib = b.icon.borrow();
+            let Some(ib) = ib.as_ref() else { continue };
+            let alpha = ink::get::<f32>(&ib.canvas, "GetOpacity", &[]).map_or(0.0, f64::from);
+            let size = b.w - 8.0;
+            want.push(GRect { x: ib.x0 + m.column_offset + (b.w - size) / 2.0, y: ib.y0 + (b.h - size) / 2.0, w: size, h: size, depth: None, icon: true, opaque: false, visible: alpha > 0.05 });
+        }
+        if let Some(mut s) = m.summary_rect {
+            s.visible = !m.layer_summary.is_null() && ink::get::<f32>(&m.layer_summary, "GetOpacity", &[]).is_some_and(|o| o > 0.2);
+            m.summary_rect = Some(s);
+            want.push(s);
+        }
+        if let Some(r0) = m.resource_rect {
+            want.push(r0);
+        }
     }
     if m.glass_on {
         let vis = !m.layer_panel.is_null() && ink::get::<f32>(&m.layer_panel, "GetOpacity", &[]).is_some_and(|o| o > 0.2);

@@ -2,7 +2,7 @@
 //! -- from the middle of the hands on the wheel or the bars (game units ~ metres, model forward/up) -- and its size.
 //! A car: like an automotive HUD's virtual image beyond the glass over the hood, about 1.4 m out on the measured car, a
 //! little below eye level. A bike: over the middle of the bars, a hand above them, where a bike's dash display sits,
-//! seen from half a metre. Sizes halved 2026-11-14 at the user's word (the car's was 0.40 x 0.24 m, the bike's
+//! seen from half a metre. Sizes halved 2026-11-14 (the car's was 0.40 x 0.24 m, the bike's
 //! 0.17 x 0.10): the map with the quest text under it, which scales with it. The bike's lowered 4 cm the same day.
 use crate::cmath::{atan2, cos, max, sin};
 use crate::xr::{conjugate_quat, multiply_quat, rotate_vector, Quat, Vec3};

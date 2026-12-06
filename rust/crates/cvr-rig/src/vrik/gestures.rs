@@ -386,20 +386,39 @@ pub unsafe extern "C" fn cvr_gestures_apply(buffer: *mut u8) {
             STATE[s] = STATE0;
             continue;
         }
-        let owned = ((held >> side) & 1) != 0 || cvr_gestures_port_holds(side);
+        // the drawing hand that let go of its gun is a free hand, the gun's own fingers eased out of it and back in
+        let draw_side = if super::weapon_arm::cvr_anim_weapon_in_left_hand() { 0 } else { 1 };
+        let empty = if side == draw_side { super::reload::empty_weight() } else { 0.0 };
+        let owned = (((held >> side) & 1) != 0 && empty <= 0.0) || cvr_gestures_port_holds(side);
         if owned {
             STATE[s] = STATE0;
             CyberpunkVR_GestureMode[s] = 0;
             continue;
         }
+        let ringed = super::xinput::FINGER_RINGED[s].load(Ordering::Relaxed);
         let grip = ((controls >> (side * 8)) & 255) as f32 / 255.0;
         let trigger = ((controls >> (16 + side * 8)) & 255) as f32 / 255.0;
+        let mut kept = [[0.0f32; 4]; 32];
+        let eased = empty > 0.0 && empty < 1.0;
+        if eased {
+            for k in 0..g_VRSmokeFingerCount.clamp(0, 32) as usize {
+                if (0..MAXB).contains(&g_VRSmokeFingerIdx[k]) {
+                    kept[k] = a4(br(buffer, g_VRSmokeFingerIdx[k]));
+                }
+            }
+        }
         // R3 belongs only to the right hand. L3 remains the game's ability.
         let thumb = side == 1 && ((controls >> 32) & 1) != 0;
         let wire = kind == 3;
         let st = &mut STATE[s];
         if st.epoch != epoch {
             let mut wanted = evaluate(grip, trigger, thumb, wire, cvr_cyberware_wire_deployment(side));
+            if ringed {
+                // the finger in the guard is left as it is, the others out of the gun's way
+                for digit in 2..5 {
+                    wanted.closed[digit] = 1.0;
+                }
+            }
             for digit in 0..5 {
                 GESTURE_WANTED[s][digit].store(wanted.closed[digit]);
             }
@@ -452,6 +471,15 @@ pub unsafe extern "C" fn cvr_gestures_apply(buffer: *mut u8) {
         let mut posed = [0i32; 5];
         let (pose, calibration) = (STATE[s].pose, STATE[s].calibration);
         pose_digits(buffer, side, &pose, Some(&calibration), &mut posed, false, now);
+        if eased {
+            for k in 0..g_VRSmokeFingerCount.clamp(0, 32) as usize {
+                if (0..MAXB).contains(&g_VRSmokeFingerIdx[k]) && kept[k] != [0.0; 4] {
+                    let q = br(buffer, g_VRSmokeFingerIdx[k]);
+                    let out = blend(&kept[k], &a4(q), empty);
+                    put4(q, &out);
+                }
+            }
+        }
     }
 }
 

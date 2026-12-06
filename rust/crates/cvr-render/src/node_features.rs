@@ -579,13 +579,28 @@ fn share_world_render_mask(ctx: usize, eye: bool) {
         CyberpunkVR_MaskShareCalls.fetch_add(1, SeqCst);
     }
 }
+/// Populate the shared world render-mask snapshot from MAIN (needed under Engine Stereo where VRCAM is off,
+/// so auxiliary views like `vr_optics_feed` still receive MAIN's world categories such as `ForwardNoTXAA`).
+#[no_mangle]
+pub extern "C" fn cvr_nd_share_main_render_mask(ctx: usize) {
+    if ctx == 0 || base() == 0 {
+        return;
+    }
+    share_world_render_mask(ctx, true);
+}
 /// The categories in CyberpunkVR_RenderMaskGrant (bit per kRenderMasks row: DistantLights, AutoGrass,
-/// GameplayPostProcess by default) OR-ed into the view's mask -- their union built once per value on each thread --,
-/// then the world categories shared; the eye's context noted for the render-mask report.
+/// GameplayPostProcess, ForwardNoTXAA by default) OR-ed into the view's mask -- their union built once per value on
+/// each thread --, then the world categories shared; the eye's context noted for the render-mask report.
 #[no_mangle]
 pub extern "C" fn cvr_nd_render_mask_grant(ctx: usize, eye: bool) {
     // SAFETY: an export.
-    let want = unsafe { CyberpunkVR_RenderMaskGrant.load(Relaxed) };
+    let mut want = unsafe { CyberpunkVR_RenderMaskGrant.load(Relaxed) };
+    // Always include ForwardNoTXAA (bit 20) on auxiliary views (vr_optics_feed) even if an older vrport.ini
+    // persisted xr_render_mask_grant=2051, so 3D world-UI surfaces (bullseye target, range menus, VR menu)
+    // stay visible through sniper PiP scopes.
+    if !eye {
+        want |= 1 << 20;
+    }
     if ctx == 0 || want == 0 || base() == 0 {
         return;
     }

@@ -31,7 +31,7 @@
 -- aside (VRLobbySuspend: the menu, its input and its picture are the game's again), keeping the place where it is,
 -- and comes back when the game returns to the root (init.lua watches the menu's scenarios). The things on the table
 -- are physical bodies to pick up and throw (modules/items.lua); they are put there once the place stands, the
--- table's collider with it. The terminal's СВЕТ dial dims and brightens the place's lamps
+-- table's collider with it. The terminal's LIGHT dial dims and brightens the place's lamps
 -- (modules/lights.lua). Both are taken hold of by the hands of modules/hands.lua, read once a frame. Everything is
 -- spawned under the lobby's tag (modules/spawner.lua).
 --

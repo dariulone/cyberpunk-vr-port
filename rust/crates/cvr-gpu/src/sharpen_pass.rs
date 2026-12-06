@@ -356,47 +356,45 @@ fn build(device: &ID3D12Device, color_format: DXGI_FORMAT, scratch_format: DXGI_
     }
 }
 
-impl Pass {
-    /// EnsureInitialized: the pass for `device`, the output colour format (an sRGB one kept, the others taken as their
-    /// colour view) and the size; multi-call safe.
-    pub fn ensure(&self, device: &ID3D12Device, color_format: DXGI_FORMAT, width: u32, height: u32) -> bool {
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let scratch_format = color_view_format(color_format);
-        let color_format = if is_srgb(color_format) { color_format } else { scratch_format };
-        if width == 0 || height == 0 || color_format == DXGI_FORMAT_UNKNOWN {
-            return false;
-        }
-        if let Some(st) = s.as_ref() {
-            if st.device.as_raw() == device.as_raw() && st.color_format == color_format && st.width == width && st.height == height {
-                return true;
-            }
-        }
-        *s = None;
-        *s = build(device, color_format, scratch_format, width, height);
-        s.is_some()
-    }
+/// Where the scratch's picture comes from: a whole texture of the pass's size, or the pass-sized region of a larger one
+/// at a column (one eye's half of a side-by-side backbuffer).
+enum Source<'a> {
+    Whole(&'a ID3D12Resource),
+    Region(&'a ID3D12Resource, u32),
+}
 
-    /// RecordSharpen: the source (in COPY_SOURCE) sharpened onto the destination (in RENDER_TARGET, or the source itself,
-    /// returned to COPY_SOURCE) -- `sharpness` the emphasis, `amount` the strength (module doc), `split` the first column
-    /// of the second eye of a side-by-side image (0: one image); false records no commands.
-    pub fn record(&self, list: &ID3D12GraphicsCommandList, src: &ID3D12Resource, dst: &ID3D12Resource, sharpness: f32, amount: f32, split: u32) -> bool {
-        let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(st) = s.as_ref() else { return false };
-        // SAFETY (whole body): the live objects and the recording list.
+impl State {
+    /// The source copied into the scratch and filtered onto `dst` (in `dst_state` before and after; RENDER_TARGET while
+    /// drawn). `keep_source`: the source joins the list's kept objects.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sharpen(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        source: Source,
+        dst: &ID3D12Resource,
+        dst_state: D3D12_RESOURCE_STATES,
+        sharpness: f32,
+        amount: f32,
+        split: u32,
+        keep_source: bool,
+    ) -> bool {
+        // SAFETY (whole body): the caller's recording list and live resources.
         unsafe {
-            let (sd, dd) = (src.GetDesc(), dst.GetDesc());
+            let st = self;
+            let dd = dst.GetDesc();
             let view = color_view_format(st.color_format);
             if !sharpness.is_finite()
                 || !amount.is_finite()
-                || !compatible(&sd, view, st.width, st.height)
                 || !compatible(&dd, view, st.width, st.height)
                 || (is_srgb(dd.Format) && dd.Format != st.color_format)
                 || !dd.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
             {
                 return false;
             }
-            let keep = [
-                src.as_raw(),
+            let src = match source {
+                Source::Whole(r) | Source::Region(r, _) => r,
+            };
+            let mut keep = vec![
                 dst.as_raw(),
                 st.scratch.as_raw(),
                 st.srv_heap.as_raw(),
@@ -404,6 +402,9 @@ impl Pass {
                 st.root.as_raw(),
                 st.pso.as_raw(),
             ];
+            if keep_source {
+                keep.insert(0, src.as_raw());
+            }
             if !crate::command_resources::keep(list, &keep) {
                 return false;
             }
@@ -414,12 +415,26 @@ impl Pass {
                 if is_srgb(st.color_format) { 1.0 } else { 0.0 },
                 if split > 0 && split < st.width { split as f32 } else { 0.0 },
             ];
-            list.CopyResource(&st.scratch, src);
+            match source {
+                Source::Whole(src) => list.CopyResource(&st.scratch, src),
+                Source::Region(src, x) => {
+                    let location = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                        // SAFETY: a borrowed reference for the copy's recording, not released by it.
+                        pResource: core::mem::transmute_copy(r),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    let region = D3D12_BOX { left: x, top: 0, front: 0, right: x + st.width, bottom: st.height, back: 1 };
+                    list.CopyTextureRegion(&location(&st.scratch), 0, 0, 0, &location(src), Some(&region));
+                }
+            }
             let to_read = transition(&st.scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            list.ResourceBarrier(&[to_read]);
-            let in_place = src.as_raw() == dst.as_raw();
-            if in_place {
-                list.ResourceBarrier(&[transition(dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            let retarget = dst_state != D3D12_RESOURCE_STATE_RENDER_TARGET;
+            if retarget {
+                let to_rt = transition(dst, dst_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                list.ResourceBarrier(&[to_read, to_rt]);
+            } else {
+                list.ResourceBarrier(&[to_read]);
             }
             let rtv_cpu = st.rtv_heap.GetCPUDescriptorHandleForHeapStart();
             let rtv = D3D12_RENDER_TARGET_VIEW_DESC {
@@ -451,16 +466,97 @@ impl Pass {
             list.SetGraphicsRootDescriptorTable(1, st.srv_heap.GetGPUDescriptorHandleForHeapStart());
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.DrawInstanced(3, 1, 0, 0);
-            if in_place {
-                list.ResourceBarrier(&[transition(dst, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let to_copy = transition(&st.scratch, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            if retarget {
+                let dst_back = transition(dst, D3D12_RESOURCE_STATE_RENDER_TARGET, dst_state);
+                list.ResourceBarrier(&[dst_back, to_copy]);
+            } else {
+                list.ResourceBarrier(&[to_copy]);
             }
-            list.ResourceBarrier(&[transition(
-                &st.scratch,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
+            true
         }
-        true
+    }
+}
+
+impl Pass {
+    /// EnsureInitialized: the pass for `device`, the output colour format (an sRGB one kept, the others taken as their
+    /// colour view) and the size; multi-call safe.
+    pub fn ensure(&self, device: &ID3D12Device, color_format: DXGI_FORMAT, width: u32, height: u32) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let scratch_format = color_view_format(color_format);
+        let color_format = if is_srgb(color_format) { color_format } else { scratch_format };
+        if width == 0 || height == 0 || color_format == DXGI_FORMAT_UNKNOWN {
+            return false;
+        }
+        if let Some(st) = s.as_ref() {
+            if st.device.as_raw() == device.as_raw() && st.color_format == color_format && st.width == width && st.height == height {
+                return true;
+            }
+        }
+        *s = None;
+        *s = build(device, color_format, scratch_format, width, height);
+        s.is_some()
+    }
+
+    /// RecordSharpen: the source (in COPY_SOURCE) sharpened onto the destination (in RENDER_TARGET, or the source itself,
+    /// returned to COPY_SOURCE) -- `sharpness` the emphasis, `amount` the strength (module doc), `split` the first column
+    /// of the second eye of a side-by-side image (0: one image); false records no commands.
+    pub fn record(&self, list: &ID3D12GraphicsCommandList, src: &ID3D12Resource, dst: &ID3D12Resource, sharpness: f32, amount: f32, split: u32) -> bool {
+        let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(st) = s.as_ref() else { return false };
+        // SAFETY: live resources.
+        let sd = unsafe { src.GetDesc() };
+        if !compatible(&sd, color_view_format(st.color_format), st.width, st.height) {
+            return false;
+        }
+        let in_place = src.as_raw() == dst.as_raw();
+        let dst_state = if in_place { D3D12_RESOURCE_STATE_COPY_SOURCE } else { D3D12_RESOURCE_STATE_RENDER_TARGET };
+        // SAFETY: the live objects and the recording list.
+        unsafe { st.sharpen(list, Source::Whole(src), dst, dst_state, sharpness, amount, split, true) }
+    }
+
+    /// RecordSharpenFrom: the capture's copy and its sharpening in one -- the destination-sized region of `src` (in
+    /// COPY_SOURCE) whose left edge is column `src_x` copied straight into the private scratch and filtered onto `dst`,
+    /// which is in `dst_state` before and after. The picture is the one `record` makes after the region was first copied
+    /// into `dst` (the same bits reach the scratch), minus that copy. `src` is not kept alive here (a swapchain buffer
+    /// must not outlive its swapchain's resize): it must live until the list has run, as the presented backbuffer does.
+    /// `src` and `dst` are different resources; false records no commands (the caller then copies as before).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_from(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        src: &ID3D12Resource,
+        src_x: u32,
+        dst: &ID3D12Resource,
+        dst_state: D3D12_RESOURCE_STATES,
+        sharpness: f32,
+        amount: f32,
+        split: u32,
+    ) -> bool {
+        if src.as_raw() == dst.as_raw() {
+            return false;
+        }
+        let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(st) = s.as_ref() else { return false };
+        // SAFETY: live resources.
+        let sd = unsafe { src.GetDesc() };
+        let fits = sd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && color_view_format(sd.Format) == color_view_format(st.color_format)
+            && u64::from(src_x) + u64::from(st.width) <= sd.Width
+            && st.height <= sd.Height
+            && sd.DepthOrArraySize == 1
+            && sd.MipLevels == 1
+            && sd.SampleDesc.Count == 1;
+        if !fits {
+            return false;
+        }
+        let source = if src_x == 0 && sd.Width == u64::from(st.width) && sd.Height == st.height {
+            Source::Whole(src)
+        } else {
+            Source::Region(src, src_x)
+        };
+        // SAFETY: the live objects and the recording list.
+        unsafe { st.sharpen(list, source, dst, dst_state, sharpness, amount, split, false) }
     }
 
     pub fn shutdown(&self) {
@@ -562,5 +658,152 @@ mod tests {
         assert_eq!(strength(0.6, 0.5), (0.6, 1.0));
         let (s, m) = strength(0.0, 0.75);
         assert!((s - 0.5).abs() < 1e-6 && m == 1.0);
+    }
+
+    /// The capture's fused copy + CAS (record_from) against the old order (a plain copy into the image, then the image
+    /// filtered in place): byte for byte, for a whole image and for one eye's half of a side-by-side source.
+    #[test]
+    fn record_from_matches_copy_then_in_place() {
+        use super::Pass;
+        use core::ffi::c_void;
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        const W: u32 = 64;
+        const H: u32 = 32;
+        const PITCH: u32 = W * 4;
+        // SAFETY (whole test): local WARP D3D12 resources created, executed, fenced, and unmapped here.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return };
+            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else { return };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else { return };
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let make_tex = |w: u32, h: u32, format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: w as u64,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let make_buf = |kind: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let tex_loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: core::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let buf_loc = |r: &ID3D12Resource, fmt: DXGI_FORMAT, w: u32, h: u32, pitch: u32, offset: u64| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: core::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: offset,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: fmt, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+
+            let barrier = |r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+                list.ResourceBarrier(&[super::transition(r, before, after)]);
+            };
+            let pattern = |w: u32, salt: u32| -> Vec<u8> {
+                (0..w * H * 4).map(|i| ((i.wrapping_mul(2654435761).wrapping_add(salt)) >> 13) as u8 ^ (i as u8)).collect()
+            };
+            for (format, wide) in [
+                (DXGI_FORMAT_R8G8B8A8_UNORM, false),
+                (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, false),
+                (DXGI_FORMAT_R8G8B8A8_UNORM, true),
+            ] {
+                let src_w = if wide { 2 * W } else { W };
+                let x = if wide { W } else { 0 };
+                let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                // The backbuffer, the old image (copied, then filtered in place) and the fused one.
+                let src = make_tex(src_w, H, format, rt, D3D12_RESOURCE_STATE_COPY_DEST);
+                let old = make_tex(W, H, format, rt, D3D12_RESOURCE_STATE_COPY_DEST);
+                let fused = make_tex(W, H, format, rt, D3D12_RESOURCE_STATE_COPY_DEST);
+                let bytes = pattern(src_w, x);
+                let upload = make_buf(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut mapped: *mut c_void = core::ptr::null_mut();
+                upload.Map(0, None, Some(&mut mapped)).unwrap();
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
+                upload.Unmap(0, None);
+                list.CopyTextureRegion(&tex_loc(&src), 0, 0, 0, &buf_loc(&upload, format, src_w, H, src_w * 4, 0), None);
+                barrier(&src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+                let pass = Pass::default();
+                assert!(pass.ensure(&device, format, W, H));
+                // The old order: the capture's copy, then the submission's in-place CAS (COPY_SOURCE in and out).
+                let region = D3D12_BOX { left: x, top: 0, front: 0, right: x + W, bottom: H, back: 1 };
+                list.CopyTextureRegion(&tex_loc(&old), 0, 0, 0, &tex_loc(&src), Some(&region));
+                barrier(&old, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                assert!(pass.record(&list, &old, &old, 0.3, 0.5, 0));
+                // The fused order: straight from the backbuffer, the image in COPY_DEST in and out.
+                assert!(!pass.record_from(&list, &fused, 0, &fused, D3D12_RESOURCE_STATE_COPY_DEST, 0.3, 0.5, 0), "never in place");
+                assert!(pass.record_from(&list, &src, x, &fused, D3D12_RESOURCE_STATE_COPY_DEST, 0.3, 0.5, 0));
+                barrier(&fused, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+                let size = (PITCH * H) as u64;
+                let rb = make_buf(D3D12_HEAP_TYPE_READBACK, 2 * size, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyTextureRegion(&buf_loc(&rb, format, W, H, PITCH, 0), 0, 0, 0, &tex_loc(&old), None);
+                list.CopyTextureRegion(&buf_loc(&rb, format, W, H, PITCH, size), 0, 0, 0, &tex_loc(&fused), None);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+                let value = fence.GetCompletedValue() + 1;
+                queue.Signal(&fence, value).unwrap();
+                while fence.GetCompletedValue() < value {
+                    std::thread::yield_now();
+                }
+                rb.Map(0, None, Some(&mut mapped)).unwrap();
+                let out = core::slice::from_raw_parts(mapped.cast::<u8>(), 2 * size as usize);
+                let (a, b) = out.split_at(size as usize);
+                assert!(a == b, "fused CAS differs from copy + in-place CAS ({format:?}, wide {wide})");
+                // The filter did something: the image is not the source's region.
+                let mut plain = Vec::with_capacity(size as usize);
+                for y in 0..H as usize {
+                    let row = y * src_w as usize * 4 + x as usize * 4;
+                    plain.extend_from_slice(&bytes[row..row + PITCH as usize]);
+                }
+                assert!(a != plain.as_slice(), "CAS left the image unchanged");
+                rb.Unmap(0, None);
+                allocator.Reset().unwrap();
+                list.Reset(&allocator, None).unwrap();
+            }
+        }
     }
 }

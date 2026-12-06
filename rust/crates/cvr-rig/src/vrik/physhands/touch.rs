@@ -3,7 +3,7 @@
 use super::body::{actor, hands_meet_on, made_centre, made_half, MOST_WEAPON_BOXES};
 use super::loose::{global_pose, penetration};
 use super::math::{compose, qrot};
-use super::near::{near_lists, world_bounds_fn, NearShape, NEAR_FRONT};
+use super::near::{front_if_fresh, world_bounds_fn, NearShape, NEAR_MAX_AGE_MS};
 use super::people::{person_meets, person_meets_hand, person_near, person_near_n, person_owner, person_simulates, SELF_OWNER};
 use super::px::{self, BoxGeometry, CapsuleGeometry, PxTransform, SphereGeometry};
 use super::seq::Seq;
@@ -11,7 +11,6 @@ use super::settings::Settings;
 use super::tick_ms;
 use super::types::TouchInfo;
 use core::ffi::c_void;
-use core::sync::atomic::Ordering::*;
 use cvr_physhands::climb_support::{self, Feature, Hit, MAX_HITS};
 use cvr_physhands::handspace::{length_squared, Vector};
 
@@ -82,11 +81,12 @@ static mut OTHER: [NearShape; BODY_SHAPES] = [NearShape::ZERO; BODY_SHAPES];
 /// reads is never written while it is the front one) -- or any of the body's other shapes, its fingers' and its
 /// forearm's capsules grown by a centimetre: a hand held off a wall by its fingertips or its thumb is on the wall.
 pub unsafe fn touches_world(side: usize, at_pose: &PxTransform, _s: &Settings, what: i32, mut info: Option<&mut TouchInfo>) -> bool {
-    let front = NEAR_FRONT.load(Acquire);
-    if front < 0 || px::penetration().is_none() {
+    if px::penetration().is_none() {
         return false;
     }
-    let l = &near_lists[front as usize];
+    let Some(l) = front_if_fresh(None, NEAR_MAX_AGE_MS) else {
+        return false;
+    };
     // THE OTHER HAND while the two meet is the world here too: pressed on, a hand is held soft as on a wall. Taken for a
     // loose thing, it was pushed at a loose thing's strength and the two went 4 cm into each other (2026-11-10).
     let mut other_n = 0usize;
@@ -215,12 +215,13 @@ pub unsafe fn touches_world(side: usize, at_pose: &PxTransform, _s: &Settings, w
 /// forearm's capsules by a centimetre, against the world and the people near (not the other hand: the two ride
 /// together), each one's way out as PhysX gives it; ways within 25 degrees of one already found are the same face.
 pub unsafe fn ways_out(side: usize, at_pose: &PxTransform, ways: &mut [[f32; 3]]) -> usize {
-    let front = NEAR_FRONT.load(Acquire);
     let cap = ways.len();
-    if front < 0 || px::penetration().is_none() || cap == 0 {
+    if px::penetration().is_none() || cap == 0 {
         return 0;
     }
-    let l = &near_lists[front as usize];
+    let Some(l) = front_if_fresh(None, NEAR_MAX_AGE_MS) else {
+        return 0;
+    };
     let mut n = 0usize;
     let mut calls = 0;
     let add = |d: &[f32; 3], ways: &mut [[f32; 3]], n: &mut usize| {
@@ -287,14 +288,12 @@ pub unsafe fn ways_out(side: usize, at_pose: &PxTransform, ways: &mut [[f32; 3]]
 /// HoldFeature: only current static geometry may establish a climb hold. The worker bends drawn fingers on people and
 /// loose things too; its curl and its animation hysteresis are not contact evidence.
 pub unsafe fn hold_feature(side: usize, at_pose: &PxTransform, origin: &[f32; 3]) -> Feature {
-    let front = NEAR_FRONT.load(Acquire);
-    if front < 0 || px::penetration().is_none() {
+    if px::penetration().is_none() {
         return Feature::None;
     }
-    let l = &near_lists[front as usize];
-    if l.origin != *origin || tick_ms().wrapping_sub(l.at) >= 5000 {
+    let Some(l) = front_if_fresh(Some(origin), NEAR_MAX_AGE_MS) else {
         return Feature::None;
-    }
+    };
     let mut hits: Vec<Hit> = Vec::with_capacity(MAX_HITS);
     let mut calls = 0;
     // Reserve 16 of the pre-existing 160 queries for verifying seams and rail tops. The grown probe's extreme along the
@@ -664,11 +663,12 @@ pub unsafe fn other_in_gun(side: usize) -> bool {
 /// PathFree: nothing static near the player on the straight line from a to b (PhysX's space): a ball walked along it.
 /// Physics thread, like touches_world. None when there is no list to ask; Some(Err(what was met)) when it is not free.
 pub unsafe fn path_free(a: &[f32; 3], b: &[f32; 3], radius: f32) -> Option<Result<(), String>> {
-    let front = NEAR_FRONT.load(Acquire);
-    if front < 0 || px::penetration().is_none() {
+    if px::penetration().is_none() {
         return None;
     }
-    let l = &near_lists[front as usize];
+    let Some(l) = front_if_fresh(None, NEAR_MAX_AGE_MS) else {
+        return None;
+    };
     let ball = SphereGeometry { kind: px::GEOM_SPHERE, radius };
     let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();

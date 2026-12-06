@@ -376,6 +376,9 @@ impl Movement {
         self.active = false;
         self.follow.reset();
     }
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub fn begin(&mut self, sample: &Sample, now_us: u64, dt: f32, scale: f32, tracking_yaw: f32, allowed: bool,
@@ -408,9 +411,14 @@ impl Movement {
             return step;
         }
         if !allowed || !dt.is_finite() || dt <= 0.000001 || dt > 0.25 {
+            self.pending = Vec2::default();
+            self.follow.reset();
             self.previous = sample.head;
             self.have_head = true;
             self.sequence = sample.sequence;
+            if finite(sample.eye_from_neck) {
+                self.eye_from_neck = sample.eye_from_neck;
+            }
             self.active = false;
             step.reason = Reason::Suspended;
             return step;
@@ -420,6 +428,9 @@ impl Movement {
             self.previous = sample.head;
             self.have_head = true;
             self.sequence = sample.sequence;
+            if finite(sample.eye_from_neck) {
+                self.eye_from_neck = sample.eye_from_neck;
+            }
             self.active = true;
             self.previous_runtime = sample.runtime_head;
             self.runtime_known = sample.runtime_head_known;
@@ -534,6 +545,22 @@ impl Movement {
             self.consumed
         } else {
             Vec2::default()
+        }
+    }
+
+    /// Planar residual between the last sampled neck and `consumed`, in tracking metres.
+    pub fn neck_error(&self, origin: u64) -> Option<Vec2> {
+        if self.origin == 0 || origin != self.origin || !self.have_head {
+            return None;
+        }
+        let err = self.previous - self.consumed;
+        finite(err).then_some(err)
+    }
+
+    /// Absorb a smooth recenter glide step into `consumed` without touching the CCT capsule.
+    pub fn shift_consumed(&mut self, origin: u64, delta: Vec2) {
+        if self.origin != 0 && origin == self.origin && finite(delta) {
+            self.consumed = self.consumed + delta;
         }
     }
 

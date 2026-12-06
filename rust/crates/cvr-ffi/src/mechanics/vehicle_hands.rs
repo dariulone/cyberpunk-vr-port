@@ -102,6 +102,16 @@ struct Hand {
     pressed_at: f64,
     last: Option<(V3, f64)>,
     velocity: V3,
+    /// The grip lease last given the plugin (VRVehicleHandClaim), None when not known (a new hand, clear()).
+    claim_sent: Option<bool>,
+}
+/// VRVehicleHandClaim(side, on): a hand holding a panel renews its 250 ms lease every frame; a free hand's "no" is sent
+/// once, on the change (it was sent every frame, two natives a frame on foot, each storing the same 0), and again
+/// after clear() forgot it. Only a call that ran is remembered.
+fn send_claim(h: &mut Hand, side: usize, on: bool) {
+    if (on || h.claim_sent != Some(false)) && native::<()>("VRVehicleHandClaim", &[Value::Int32(side as i32), Value::Bool(on)]).is_some() {
+        h.claim_sent = Some(on);
+    }
 }
 #[derive(Default)]
 struct State {
@@ -465,7 +475,13 @@ fn frame(s: &mut State, pl: &Handle, dt: f32) {
     let others: Vec<(u64, i32)> = s.panels.iter().filter(|p| p.held_by.is_some()).map(|p| (p.id, p.part)).collect();
     for side in 0..2 {
         let grip = test_hand(side).map_or(shared(if side == 0 { 155 } else { 49 }) > 0.5, |t| t.1);
-        let hand_free = free(pl, side);
+        // THE HAND ASKED ABOUT ONLY WHEN SOMETHING USES IT: a grip (the grab, its press), or a panel out (a free hand's
+        // push reads the velocity below). On foot with no panel (nearly every frame) its slot (free: the transaction
+        // system's GetItemInSlot, and two IsOfType with a weapon drawn) and its wrist went unread; the hand is then as
+        // one not seen (no last place, no velocity), and a push's velocity starts from rest on its first frame after
+        // a panel is taken -- by this side's grip or, per side in this loop, the other's.
+        let track = grip || !s.panels.is_empty();
+        let hand_free = track && free(pl, side);
         let pos = if hand_free { hand_world(side) } else { None };
         let h = &mut s.hands[side];
         // the hand's velocity (for a push)
@@ -492,7 +508,7 @@ fn frame(s: &mut State, pl: &Handle, dt: f32) {
                 }
             }
             h.grip = false;
-            native::<()>("VRVehicleHandClaim", &[Value::Int32(side as i32), Value::Bool(false)]);
+            send_claim(h, side, false);
             continue;
         }
         let pressed = !h.grip;
@@ -514,7 +530,7 @@ fn frame(s: &mut State, pl: &Handle, dt: f32) {
             for panel in s.panels.iter_mut().filter(|p| p.held_by == Some(side)) {
                 panel.held_by = None;
             }
-            native::<()>("VRVehicleHandClaim", &[Value::Int32(side as i32), Value::Bool(false)]);
+            send_claim(&mut s.hands[side], side, false);
             continue;
         }
         let holding = s.panels.iter().any(|p| p.held_by == Some(side));
@@ -527,15 +543,20 @@ fn frame(s: &mut State, pl: &Handle, dt: f32) {
             }
         }
         let holding = s.panels.iter().any(|p| p.held_by == Some(side));
-        native::<()>("VRVehicleHandClaim", &[Value::Int32(side as i32), Value::Bool(holding)]);
+        send_claim(&mut s.hands[side], side, holding);
     }
     // each panel: driven by its hand, else swinging, pushed, settling
+    // the hands as the panels below read them -- not asked with no panel out (the loop reads nothing then)
     let held: [bool; 2] = [0, 1].map(|side| s.panels.iter().any(|p| p.held_by == Some(side)));
-    let hands_now: [(Option<V3>, V3, bool); 2] = [0, 1].map(|side| {
-        // a hand holding a panel turns it from where tracking puts it: its drawn hand is held on the handle
-        let at = if held[side] { raw_world(side).or_else(|| hand_world(side)) } else { hand_world(side) };
-        (at.filter(|_| free(pl, side)), s.hands[side].velocity, s.hands[side].grip)
-    });
+    let hands_now: [(Option<V3>, V3, bool); 2] = if s.panels.is_empty() {
+        [(None, [0.0; 3], false); 2]
+    } else {
+        [0, 1].map(|side| {
+            // a hand holding a panel turns it from where tracking puts it: its drawn hand is held on the handle
+            let at = if held[side] { raw_world(side).or_else(|| hand_world(side)) } else { hand_world(side) };
+            (at.filter(|_| free(pl, side)), s.hands[side].velocity, s.hands[side].grip)
+        })
+    };
     let mut magnet_want: [Option<(V3, V4)>; 2] = [None, None];
     let mut done = Vec::new();
     for (i, panel) in s.panels.iter_mut().enumerate() {

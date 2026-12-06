@@ -297,14 +297,12 @@ void DrawFbtCalibrationHelpers() {
     const int step = cvr::fbt::game::CalibrationStep();
     const std::string stepText = cvr::fbt::game::StepText(step);
     const std::string refusal = cvr::fbt::game::RefusalText();   // a pull not taken: why, under the instruction
-    const float* boneModel[cvr::trackers::kRoleCount] = {ref.hipsPos, ref.footPos[0], ref.footPos[1]};
-    float tracker[cvr::trackers::kRoleCount][3]{}, bone[cvr::trackers::kRoleCount][3]{};
+    float tracker[cvr::trackers::kRoleCount][3]{};
     bool have[cvr::trackers::kRoleCount]{};
     for (int r = 0; r < cvr::trackers::kRoleCount; ++r) {
         cvr::trackers::Pose p{};
         have[r] = cvr::trackers::Read(static_cast<cvr::trackers::Role>(r), &p);
-        toWorld(p.pos, tracker[r]);
-        boneWorld(boneModel[r], bone[r]);
+        if (have[r]) toWorld(p.pos, tracker[r]);
     }
     float hand[2][3]{};
     bool haveHand[2]{};
@@ -365,7 +363,15 @@ void DrawFbtCalibrationHelpers() {
             }
         }
         if (step == 2) {
-            for (int r = 0; r < cvr::trackers::kRoleCount; ++r) if (have[r]) Line(dl, v, eye, tracker[r], bone[r]);
+            auto drawLink = [&](cvr::trackers::Role role, const float (&model)[3]) {
+                if (!have[role]) return;
+                float bone[3];
+                boneWorld(model, bone);
+                Line(dl, v, eye, tracker[role], bone);
+            };
+            drawLink(cvr::trackers::kWaist, ref.hipsPos);
+            drawLink(cvr::trackers::kLeftFoot, ref.footPos[0]);
+            drawLink(cvr::trackers::kRightFoot, ref.footPos[1]);
             for (int r = 0; r < cvr::trackers::kRoleCount; ++r) if (have[r]) Ball(dl, v, eye, tracker[r]);
         }
         if (step == 2)

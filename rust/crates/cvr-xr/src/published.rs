@@ -276,20 +276,23 @@ pub unsafe extern "C" fn cvr_xr_flush_hands(frame_head: *const HeadPose, frame_t
     // SAFETY (whole body): the caller's heads; the shared block mapped above; the runtime's spaces.
     unsafe {
         let frame_head = frame_head.as_ref();
-        let hand_guard = HANDS.lock.lock();
         let block = shared_block();
         if block.is_null() {
             return;
         }
-        let published = PUBLISHED.data.get(&hand_guard);
         let publish_us = now_us();
         let origin = crate::tracking::origin_serial();
-        if frame_head.is_none() && published.gate.native_owns(publish_us, origin, cvr_roomscale_pose_frame_allowed()) {
-            if diagnostics() {
-                CyberpunkVR_PresentHandPublishSkipped.fetch_add(1, Ordering::Relaxed);
+        let mut src = {
+            let hand_guard = HANDS.lock.lock();
+            let published = PUBLISHED.data.get(&hand_guard);
+            if frame_head.is_none() && published.gate.native_owns(publish_us, origin, cvr_roomscale_pose_frame_allowed()) {
+                if diagnostics() {
+                    CyberpunkVR_PresentHandPublishSkipped.fetch_add(1, Ordering::Relaxed);
+                }
+                return;
             }
-            return;
-        }
+            *HANDS.hands.get(&hand_guard)
+        };
         let mut reference = HeadPose::EMPTY;
         match frame_head {
             Some(h) => reference = *h,
@@ -316,7 +319,6 @@ pub unsafe extern "C" fn cvr_xr_flush_hands(frame_head: *const HeadPose, frame_t
             orientation: multiply_quat(base.orientation, ref_ori),
             position: Vec3 { x: base.position.x + hp.x, y: base.position.y + hp.y, z: base.position.z + hp.z },
         };
-        let mut src = *HANDS.hands.get(&hand_guard);
         // Cached offsets belong to the XR thread's reference: a native frame gets fresh controllers or none.
         if frame_head.is_some() {
             src[0].valid = false;
@@ -384,6 +386,19 @@ pub unsafe extern "C" fn cvr_xr_flush_hands(frame_head: *const HeadPose, frame_t
                     }
                 }
             }
+        }
+        // Re-acquire HANDS.lock ONLY after all OpenXR runtime calls and roomscale lookups have finished.
+        let hand_guard = HANDS.lock.lock();
+        let block = shared_block();
+        if block.is_null() {
+            return;
+        }
+        let published = PUBLISHED.data.get(&hand_guard);
+        if frame_head.is_none() && published.gate.native_owns(now_us(), origin, cvr_roomscale_pose_frame_allowed()) {
+            if diagnostics() {
+                CyberpunkVR_PresentHandPublishSkipped.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
         }
         // Ordinary melee measures the grip's own speed before the visual smoothing.
         let raw_melee = src;

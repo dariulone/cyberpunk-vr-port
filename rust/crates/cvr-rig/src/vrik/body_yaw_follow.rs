@@ -64,6 +64,9 @@ struct Follow {
     mode: RotationMode,
     hybrid: HybridBodyYaw,
     head_led: HeadLedBodyTurn,
+    /// Ramp HeadLedBodyTurn max speed from 0 -> full over 0.35 s after reactivation from suspended/vehicle (Bug #15-F).
+    was_active: bool,
+    resume_start_us: u64,
 }
 static FOLLOW: LazyLock<Mutex<Follow>> = LazyLock::new(|| {
     Mutex::new(Follow {
@@ -72,6 +75,8 @@ static FOLLOW: LazyLock<Mutex<Follow>> = LazyLock::new(|| {
         mode: RotationMode::Off,
         hybrid: HybridBodyYaw::default(),
         head_led: HeadLedBodyTurn::default(),
+        was_active: false,
+        resume_start_us: 0,
     })
 });
 fn follow() -> std::sync::MutexGuard<'static, Follow> {
@@ -184,6 +189,21 @@ pub unsafe extern "C" fn cvr_body_native_pair_publish(centre: *const i32, body_b
     }
 }
 
+/// Explicitly invalidate the on-foot native camera/entity pair (e.g. while mounted in a vehicle or inside a scene
+/// camera) so VRIK never reads a stale pre-car / pre-cutscene height on the first frame of exit.
+#[no_mangle]
+pub unsafe extern "C" fn cvr_body_native_pair_invalidate() {
+    if PAIR.valid.load(Ordering::Relaxed) == 0 && PAIR.stamp_ms.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let _w = PAIR_WRITER.lock().unwrap_or_else(|p| p.into_inner());
+    PAIR.seq.fetch_add(1, Ordering::AcqRel);
+    PAIR.valid.store(0, Ordering::Relaxed);
+    PAIR.unavailable.store(1, Ordering::Relaxed);
+    PAIR.stamp_ms.store(0, Ordering::Relaxed);
+    PAIR.seq.fetch_add(1, Ordering::Release);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn cvr_body_native_pair_read(out: *mut VrikTransformSnapshot) -> bool {
     if out.is_null() {
@@ -288,6 +308,8 @@ pub unsafe extern "C" fn cvr_body_yaw_follow_release() {
     f.tracked.reset(0.0, hybrid);
     f.hybrid.reset();
     f.head_led.reset();
+    f.was_active = false;
+    f.resume_start_us = 0;
     publish_follower_state(&f);
 }
 
@@ -310,10 +332,34 @@ pub unsafe extern "C" fn cvr_body_yaw_follow_step(observed_offset: f32) -> f32 {
     if !f.follower.enabled() || !cvr_roomscale_physical_body_allowed() || !have_head || cvr_cpp_fbt_calibrating() {
         f.tracked.suspend();
         f.hybrid.suspend(false);
+        f.was_active = false;
+        f.resume_start_us = 0;
         return 0.0;
     }
     f.follower.observe(observed_offset, head.origin);
     let now = steady_us() as u64;
+    if !f.was_active {
+        f.was_active = true;
+        f.resume_start_us = now;
+    }
+    // Post-suspend settle hold (0.25 s) followed by a smooth 0.55 s ease-in (0.25..0.80 s) across ALL rotation
+    // modes so exiting a vehicle or cutscene with the head turned sideways never whips the entity on Tick 0.
+    let turn_ramp = if f.resume_start_us != 0 {
+        let elapsed_s = (now.saturating_sub(f.resume_start_us) as f64 * 1e-6) as f32;
+        const HOLD_S: f32 = 0.25;
+        const RAMP_S: f32 = 0.55;
+        if elapsed_s >= HOLD_S + RAMP_S {
+            f.resume_start_us = 0;
+            1.0
+        } else if elapsed_s <= HOLD_S {
+            0.0
+        } else {
+            let t = ((elapsed_s - HOLD_S) / RAMP_S).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        }
+    } else {
+        1.0
+    };
     if diagnostics() {
         CyberpunkVR_DebugBodyFollowErrDeg =
             if head.yaw_defined { remainder(head.yaw - f.follower.offset(), 6.283_185_307_18) * 57.295_779_5 } else { 0.0 };
@@ -365,6 +411,8 @@ pub unsafe extern "C" fn cvr_body_yaw_follow_step(observed_offset: f32) -> f32 {
         if cone > 0 && cone <= 90 {
             config.upper_tolerance_deg = cone as f32;
         }
+        config.upper_speed_dps *= turn_ramp;
+        config.lower_speed_dps *= turn_ramp;
         let out = f.head_led.step(head.yaw * 57.295_779_5, pitch, dt, &config, LOOK_DOWN_ANGLE_DEG);
         CyberpunkVR_DebugHeadLedTurn[0] = if pitch < LOOK_DOWN_ANGLE_DEG { 1.0 } else { 0.0 };
         CyberpunkVR_DebugHeadLedTurn[1] = turn_clamp_axis(head.yaw * 57.295_779_5);
@@ -395,7 +443,7 @@ pub unsafe extern "C" fn cvr_body_yaw_follow_step(observed_offset: f32) -> f32 {
         CyberpunkVR_DebugHybridNeckPullDeg = command.neck_pull * 57.295_779_5;
         CyberpunkVR_DebugHybridAlignDeg = command.alignment * 57.295_779_5;
         CyberpunkVR_DebugHybridEstimate = command.estimate as i32;
-        let step = f.follower.step(command.target_yaw, 0.0, now, head.origin);
+        let step = f.follower.step(command.target_yaw, 0.0, now, head.origin) * turn_ramp;
         publish_follower_state(&f);
         applied(step);
         return step;
@@ -403,7 +451,7 @@ pub unsafe extern "C" fn cvr_body_yaw_follow_step(observed_offset: f32) -> f32 {
     if f.mode == RotationMode::Tracked {
         CyberpunkVR_BodyYawFollowDeadDeg = 0.0; // no standing, look-down or swimming cone in this mode
         let target = if result.valid { result.yaw } else { f.follower.offset() };
-        let step = f.follower.step(target, 0.0, now, head.origin);
+        let step = f.follower.step(target, 0.0, now, head.origin) * turn_ramp;
         publish_follower_state(&f);
         applied(step);
         return step;
@@ -413,7 +461,7 @@ pub unsafe extern "C" fn cvr_body_yaw_follow_step(observed_offset: f32) -> f32 {
     }
     CyberpunkVR_BodyYawFollowDeadDeg =
         body_free_look_cone(cvr_cpp_swimming_active(), c.body_free_look_swim_deg, head.down_degrees, c.body_free_look_deg, c.body_free_look_down_deg, head.bend);
-    let step = f.follower.step(head.yaw, CyberpunkVR_BodyYawFollowDeadDeg * 0.017_453_292_52, now, head.origin);
+    let step = f.follower.step(head.yaw, CyberpunkVR_BodyYawFollowDeadDeg * 0.017_453_292_52, now, head.origin) * turn_ramp;
     publish_follower_state(&f);
     applied(step);
     step
@@ -435,12 +483,16 @@ pub unsafe extern "C" fn cvr_body_yaw_follow_tick(engine_z: f32, engine_w: f32, 
         return;
     }
     let pos = [*engine_pos, *engine_pos.add(1), *engine_pos.add(2)];
+    let pos_valid = pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite()
+        && (pos[0].abs() + pos[1].abs() + pos[2].abs() > 0.01);
     let yaw = 2.0 * atan2(wz, ww);
     let h = yaw * 0.5;
     let quat = [0.0f32, 0.0, sin(h), cos(h)];
     {
         let mut f = BODY_FRAME.lock().unwrap_or_else(|e| e.into_inner());
-        f.position = pos;
+        if pos_valid {
+            f.position = pos;
+        }
         f.rotation = quat;
         f.tracking_yaw = cvr_body_tracking_yaw(yaw);
         f.owner = cvr_roomscale_player_identity();

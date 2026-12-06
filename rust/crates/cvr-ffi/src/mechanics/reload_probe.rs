@@ -38,12 +38,26 @@ fn write_at() -> f64 {
 /// The weapon a test's "weapon" command asked for (over CVR_RELOAD_PROBE).
 static ASKED: Mutex<Option<String>> = Mutex::new(None);
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Raised (after ASKED is written) by the "weapon" command. Until then ASKED is None and its lock is not taken; ASKED
+/// is never cleared, so once this is up the lock is asked at every call, as before.
+static ASKED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The weapon the probe runs on: the "weapon" command's, else CVR_RELOAD_PROBE. drive asks this every frame (and row
+/// every reload frame). The command's record is still checked first, at every call; the variable -- inherited at
+/// launch, so set it before the game starts -- is read once, at the first call, where every frame used to lock
+/// ASKED, clone it and read the environment block under the process's lock.
 fn record() -> Option<String> {
-    ASKED.lock().unwrap_or_else(|p| p.into_inner()).clone().or_else(|| std::env::var("CVR_RELOAD_PROBE").ok().filter(|v| !v.is_empty()))
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if ASKED_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        if let Some(asked) = ASKED.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            return Some(asked);
+        }
+    }
+    ENV.get_or_init(|| std::env::var("CVR_RELOAD_PROBE").ok().filter(|v| !v.is_empty())).clone()
 }
 /// The "weapon" command: that record given, equipped and drawn, now (the running game's player counts).
 pub(super) fn dev_weapon(rec: &str) {
     *ASKED.lock().unwrap_or_else(|p| p.into_inner()) = Some(rec.trim().to_string());
+    ASKED_ANY.store(true, std::sync::atomic::Ordering::Release);
     RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 /// The "equip <record>" development command: the item given and an equip request queued for it (cyberware goes to its

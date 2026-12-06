@@ -30,11 +30,14 @@
 #include <RED4ext/Scripting/Natives/ScriptGameInstance.hpp>
 #include <RED4ext/Scripting/Utils.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #if !CVR_RUST_VRIK
@@ -68,39 +71,132 @@ void RefreshAppearance(RED4ext::ent::IComponent* component) {
     auto** table = *reinterpret_cast<void***>(component);
     reinterpret_cast<void (*)(RED4ext::ent::IComponent*)>(table[kRefreshAppearanceSlot / sizeof(void*)])(component);
 }
+
+// Captures a JobQueue's completion JobHandle without leaking the dummy JobInternalHandle that RED4ext::JobQueue::Capture()
+// default-constructs before calling JobQueue_Capture (which overwrites the output slot in-place).
+RED4ext::JobHandle CaptureQueue(RED4ext::JobQueue& queue) {
+    using func_t = RED4ext::JobHandle* (*)(RED4ext::JobQueue*, RED4ext::JobHandle*);
+    static RED4ext::UniversalRelocFunc<func_t> capture(RED4ext::Detail::AddressHashes::JobQueue_Capture);
+    alignas(RED4ext::JobHandle) uint8_t storage[sizeof(RED4ext::JobHandle)]{};
+    auto* out = reinterpret_cast<RED4ext::JobHandle*>(storage);
+    capture(&queue, out);
+    RED4ext::JobHandle result(std::move(*out));
+    out->~JobHandle();
+    return result;
+}
+
+struct InFlightReload {
+    RED4ext::JobHandle job;
+    std::shared_ptr<std::atomic<bool>> finished;
+};
+
+struct ReloadTracker {
+    std::mutex lock;
+    std::unordered_map<void*, InFlightReload> entries;
+};
+
+// Immortal singleton so static atexit teardown never invokes JobHandle_dtor after REDengine shuts down its job pool.
+ReloadTracker& GetReloadTracker() {
+    static auto* tracker = new ReloadTracker();
+    return *tracker;
+}
 }  // namespace
 
 extern "C" {
 
 // The component's resource loaded anew and its appearance rebuilt once it is in; with `wait`, the call returns once
 // that is done (5 s at most), so the caller's next frame already shows it.
+// Per-component serialization: entMeshComponent::LoadResource's worker callback writes component+0x158 (Handle<CMesh>)
+// and +0x168 without synchronization, so overlapping async reloads on the same component cause a Handle double-decref
+// underflow (crash 20261204-132207). Chaining each new JobQueue onto the component's previous in-flight JobHandle via
+// queue.Wait(prev) keeps the main thread non-blocking while guaranteeing strict sequential execution per component.
 bool cvr_cpp_component_reload(const Handle<RED4ext::ent::IComponent>* handle, bool wait) {
     const Handle<RED4ext::ent::IComponent>& component = *handle;
     if (!component || !component->owner) return false;
+    void* key = component.instance;
+
+    auto& tracker = GetReloadTracker();
+    std::optional<RED4ext::JobHandle> prev;
+    std::vector<RED4ext::JobHandle> retired;
+    {
+        std::lock_guard<std::mutex> guard(tracker.lock);
+        for (auto it = tracker.entries.begin(); it != tracker.entries.end();) {
+            if (it->second.finished->load(std::memory_order_acquire)) {
+                if (it->second.job.internal) {
+                    retired.push_back(std::move(it->second.job));
+                }
+                it = tracker.entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (auto it = tracker.entries.find(key); it != tracker.entries.end() && it->second.job.internal) {
+            prev.emplace(it->second.job);
+        }
+    }
+    retired.clear();
+
     auto** table = *reinterpret_cast<void***>(component.instance);
     using LoadResourceFn = uint64_t (*)(RED4ext::ent::IComponent*, RED4ext::JobQueue&);
     RED4ext::JobQueue queue;
+    if (prev && prev->internal) {
+        queue.Wait(*prev);
+    }
     reinterpret_cast<LoadResourceFn>(table[kLoadResourceSlot / sizeof(void*)])(component.instance, queue);
     RED4ext::WeakHandle<RED4ext::ent::IComponent> weak(component);
     queue.Dispatch([weak] {
         if (auto held = weak.Lock(); held && held->owner) RefreshAppearance(held.instance);
     });
-    if (wait) {
-        struct Done {
-            std::mutex lock;
-            std::condition_variable signal;
-            bool done = false;
-        };
-        auto done = std::make_shared<Done>();
-        queue.Dispatch([done] {
-            std::lock_guard<std::mutex> guard(done->lock);
-            done->done = true;
-            done->signal.notify_all();
-        });
-        std::unique_lock<std::mutex> guard(done->lock);
-        done->signal.wait_for(guard, std::chrono::seconds(5), [&] { return done->done; });
+
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    struct Done {
+        std::mutex lock;
+        std::condition_variable signal;
+        bool done = false;
+    };
+    std::shared_ptr<Done> waiter = wait ? std::make_shared<Done>() : nullptr;
+    queue.Dispatch([finished, waiter] {
+        finished->store(true, std::memory_order_release);
+        if (waiter) {
+            std::lock_guard<std::mutex> guard(waiter->lock);
+            waiter->done = true;
+            waiter->signal.notify_all();
+        }
+    });
+
+    RED4ext::JobHandle next = CaptureQueue(queue);
+    if (next.internal) {
+        std::optional<RED4ext::JobHandle> replaced;
+        {
+            std::lock_guard<std::mutex> guard(tracker.lock);
+            if (auto it = tracker.entries.find(key); it != tracker.entries.end()) {
+                if (it->second.job.internal) {
+                    replaced.emplace(std::move(it->second.job));
+                }
+                it->second.job = std::move(next);
+                it->second.finished = finished;
+            } else {
+                tracker.entries.emplace(key, InFlightReload{std::move(next), finished});
+            }
+        }
+        replaced.reset();
+    }
+
+    if (waiter) {
+        std::unique_lock<std::mutex> guard(waiter->lock);
+        waiter->signal.wait_for(guard, std::chrono::seconds(5), [&] { return waiter->done; });
     }
     return true;
+}
+
+bool cvr_cpp_component_reload_pending(const Handle<RED4ext::ent::IComponent>* handle) {
+    if (!handle || !(*handle)) return false;
+    void* key = handle->instance;
+    auto& tracker = GetReloadTracker();
+    std::lock_guard<std::mutex> guard(tracker.lock);
+    auto it = tracker.entries.find(key);
+    return it != tracker.entries.end() && it->second.finished &&
+           !it->second.finished->load(std::memory_order_acquire);
 }
 
 // The game controllers of a world layer's widget components that have a window, as weak handles.

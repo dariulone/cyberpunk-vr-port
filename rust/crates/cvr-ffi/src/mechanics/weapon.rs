@@ -27,29 +27,96 @@ use std::sync::Mutex;
 const GUARD_THRUST_DOT: f64 = 0.50;
 const GUARD_PARRY_WINDOW: f64 = 0.25;
 const CAMERA_KICK_SCALE: f32 = 0.0;
-const RECOIL_STATS: [&str; 6] = ["RecoilKickMin", "RecoilKickMax", "RecoilKickMinADS", "RecoilKickMaxADS", "RecoilAngle", "RecoilAngleADS"];
-const LEFT_PARTNER_SLOT: i32 = 3;
+const RECOIL_STATS: [&str; 10] = [
+    "RecoilKickMin",
+    "RecoilKickMax",
+    "RecoilKickMinADS",
+    "RecoilKickMaxADS",
+    "RecoilAngle",
+    "RecoilAngleADS",
+    "RecoilCycleSize",
+    "RecoilCycleSizeADS",
+    "RecoilDriftRandomRangeMin",
+    "RecoilDriftRandomRangeMax",
+];
+/// Moderate flat-screen per-shot reticle spread bloom in VR while keeping attachment/mod spread modifiers clearly felt
+/// (base mechanical MOA & shotgun pellet spread stay at 1.0x).
+const VR_BLOOM_SCALE: f32 = 0.65;
+const SPREAD_BLOOM_STATS: [&str; 4] = ["SpreadChangePerShot", "SpreadAdsChangePerShot", "SpreadAdsMaxX", "SpreadAdsMaxY"];
+/// CP2077 2.5 `RecoilManager::GetTotalOffset(void* mgr, float* outVec3)` (single caller `sub_140369A40` @ `0x140369AB1`,
+/// which subtracts this offset directly from player camera angles). Hooking it prevents left-hand dual-wield weapons
+/// (whose `WeaponObject` attach skips wiring live stat observers and snapshots non-zero recoil stats) from kicking
+/// the VR camera, while leaving bullet spread, hitscan, animations, and VR hand recoil completely untouched.
+const RECOIL_CAM_OFFSET_RVA: usize = 0x2B76F70;
+const RECOIL_CAM_OFFSET_PROLOGUE: &str = "48 89 5C 24 08 57 48 83 EC 50 83 22 00 48 8D 59";
+static mut ORIGINAL_RECOIL_CAM_OFFSET: *mut core::ffi::c_void = core::ptr::null_mut();
+static RECOIL_CAM_HOOK_DONE: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn detour_recoil_cam_offset(mgr: *mut core::ffi::c_void, out_vec3: *mut f32) -> *mut f32 {
+    if CAMERA_KICK_SCALE == 0.0 && !out_vec3.is_null() {
+        // SAFETY: CP2077 2.5's `sub_142B76F70` writes 3 floats (`[rdx+0..+8]`) and returns `rdx`.
+        unsafe {
+            *out_vec3 = 0.0;
+            *out_vec3.add(1) = 0.0;
+            *out_vec3.add(2) = 0.0;
+        }
+        return out_vec3;
+    }
+    type OrigFn = unsafe extern "C" fn(*mut core::ffi::c_void, *mut f32) -> *mut f32;
+    let orig: OrigFn = unsafe { core::mem::transmute(ORIGINAL_RECOIL_CAM_OFFSET) };
+    unsafe { orig(mgr, out_vec3) }
+}
+
+fn ensure_recoil_cam_hook() {
+    if RECOIL_CAM_HOOK_DONE.swap(true, Ordering::AcqRel) || !cvr_engine::game_build::supported() {
+        return;
+    }
+    let detours = [cvr_engine::hooks::Detour {
+        name: "RecoilManager::GetTotalOffset",
+        target: RECOIL_CAM_OFFSET_RVA,
+        absolute: false,
+        detour: detour_recoil_cam_offset as *const core::ffi::c_void,
+        original: core::ptr::addr_of_mut!(ORIGINAL_RECOIL_CAM_OFFSET),
+        expect: Some(RECOIL_CAM_OFFSET_PROLOGUE),
+    }];
+    match unsafe { cvr_engine::hooks::install_chain("vr-cam-recoil", &detours) } {
+        Ok(()) => log!("[CyberpunkVRPort_Weapon] installed native camera-recoil suppression hook @rva:{RECOIL_CAM_OFFSET_RVA:#x}\n"),
+        Err(e) => log!("[CyberpunkVRPort_Weapon] native camera-recoil hook skipped ({e:?})\n"),
+    }
+}
+
+/// Pre-zero camera recoil stats on a newly spawned item before `GameplayEquipRequest` attaches it to `WeaponLeft`/`WeaponRight`.
+pub(super) fn pre_zero_camera_kick(p: &Handle, item: [u64; 2]) {
+    if p.is_null() {
+        return;
+    }
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = guard.get_or_insert_with(|| State { left_prep_clock: 0.5, left_checked_at: -10.0, guard_parry_until: -1.0, ..Default::default() });
+    let _ = zero_camera_kick_item(s, p, item, None, None);
+}
 const RESTORE_WATCH: f64 = 120.0;
 const RESTORE_SETTLE: f64 = 1.5;
 const REHAND_WAIT: f64 = 3.0;
 const CARRY_BACK_DIST_NOTE: f64 = 0.18; // the plugin answers the reach (xr_carry_radius); kept for the record
 const PLANE_WEAPON: u64 = 2;
-/// The game's peak camera kick per weapon family (TweakDB's max RecoilKickMax across the family).
-const RECOIL_KICK_BY_FAMILY: [(&str, f64); 48] = [
+/// The game's peak camera kick per weapon family (TweakDB's max RecoilKickMax across the family),
+/// plus all Phantom Liberty / iconic families so longest-match always wins over shorter substrings (e.g. `tamayura` over `nue`).
+const RECOIL_KICK_BY_FAMILY: &[(&str, f64)] = &[
     ("achilles", 2.0), ("ajax", 1.3), ("ashura", 1.0), ("buck", 8.0), ("burya", 9.0), ("carnage", 12.0), ("chao", 0.4),
-    ("copperhead", 0.9), ("cpo", 4.0), ("crusher", 5.6), ("defender", 0.466), ("dian", 0.24), ("grad", 8.0),
-    ("guillotine", 0.65), ("hmg", 0.8), ("igla", 8.0), ("kappa", 0.24), ("kenshin", 0.8), ("kolac", 3.8), ("kyubi", 1.4),
-    ("lexington", 1.0), ("liberty", 2.0), ("ma70", 0.6), ("masamune", 1.2), ("nekomata", 7.2), ("nova", 3.5),
-    ("nue", 3.2), ("omaha", 2.8), ("overture", 4.0), ("palica", 5.6), ("pozhar", 5.4), ("pulsar", 0.85), ("quasar", 1.2),
-    ("rocketlauncher", 15.0), ("saratoga", 0.6), ("satara", 9.6), ("senkoh", 0.8), ("shingen", 0.28),
-    ("sidewinder", 0.56), ("silverhand", 1.9), ("slaughtomatic", 1.3), ("sor22", 3.5), ("tactician", 11.0),
-    ("testera", 10.4), ("umbra", 1.05), ("unity", 2.25), ("yukimura", 0.7), ("zhuo", 2.8),
+    ("copperhead", 0.9), ("cpo", 4.0), ("crusher", 5.6), ("defender", 0.466), ("dian", 0.24), ("erebus", 0.9), ("grad", 8.0),
+    ("grit", 1.1), ("guillotine", 0.65), ("hercules", 1.1), ("hmg", 0.8), ("igla", 8.0), ("kappa", 0.24), ("kenshin", 0.8),
+    ("kolac", 3.8), ("kyubi", 1.4), ("lexington", 1.0), ("liberty", 2.0), ("ma70", 0.6), ("masamune", 1.2), ("metel", 4.5),
+    ("nekomata", 7.2), ("nova", 3.5), ("nowaki", 1.1), ("nue", 3.2), ("omaha", 2.8), ("osprey", 6.5), ("overture", 4.0), ("palica", 5.6),
+    ("pozhar", 5.4), ("pulsar", 0.85), ("quasar", 1.2), ("rasetsu", 7.0), ("rocketlauncher", 15.0), ("saratoga", 0.6),
+    ("satara", 9.6), ("senkoh", 0.8), ("shigure", 0.55), ("shingen", 0.28), ("sidewinder", 0.56), ("silverhand", 1.9), ("slaughtomatic", 1.3),
+    ("sor22", 3.5), ("tactician", 11.0), ("tamayura", 2.6), ("testera", 10.4), ("ticon", 0.70), ("umbra", 1.05), ("unity", 2.25),
+    ("warden", 0.75), ("yukimura", 0.7), ("zhuo", 2.8),
 ];
 /// Felt recoil where the game's number came back wrong in the headset.
 const RECOIL_KICK_OVERRIDE: [(&str, f64); 1] = [("unity", 0.87)];
-/// Hold names for weapons the kick table does not name (the two-hand hold is kept per name).
-const HOLD_NAMES: [&str; 29] = [
-    "ticon", "tamayura", "osprey", "rasetsu", "hercules", "warden", "katana", "machete", "kukri", "knife", "tanto",
+/// Hold names for weapons the kick table does not name (the two-hand hold & VR ballistics lookup use this name).
+const HOLD_NAMES: [&str; 31] = [
+    "ticon", "tamayura", "osprey", "rasetsu", "hercules", "warden", "grit", "erebus", "katana", "machete", "kukri", "knife", "tanto",
     "tomahawk", "chainsword", "axe", "baton", "sledgehammer", "hammer", "kanabo", "crowbar", "pipe_wrench", "iron_pipe",
     "tire_iron", "bat", "wrench", "pipe", "mantis", "monowire", "gorilla", "projectilelauncher",
 ];
@@ -104,6 +171,8 @@ struct State {
     /// record yet).
     smart_key: Option<u64>,
     smart_is: bool,
+    /// The camera zoom last sent (SetVRZoomLevel), None after the player went.
+    zoom_sent: Option<f32>,
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread, where the mechanics tick.
 unsafe impl Send for State {}
@@ -147,8 +216,9 @@ fn player() -> Handle {
     unsafe { crate::anim_lookup::get_player(&mut p) };
     p
 }
+/// The player's active weapon: the frame's one answer (mechanics.rs frame_active_weapon), null when it failed.
 fn active_weapon(p: &Handle) -> Handle {
-    static_handle("ScriptedPuppet", "GetActiveWeapon", &[Value::Handle(p)])
+    super::frame_active_weapon(p).unwrap_or_else(|_| Handle::null())
 }
 fn entity_hash(o: &Handle) -> Option<u64> {
     m::<u64>(o, "GetEntityID", &[]).ok()
@@ -199,11 +269,204 @@ pub(super) fn tdbid_name(id: u64) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 fn log_probe(line: &str) {
+    // Hitch audit #4: gate synchronous main-thread file open/write/close (60-235 ms Defender stall per draw!)
+    // behind opt-in `CVR_RECOIL_PROBE` env var cached once.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_RECOIL_PROBE").is_some()) {
+        return;
+    }
     use std::io::Write;
     let path = cvr_host::paths::file(cvr_host::paths::Folder::Lua, "CyberpunkVRPort_Weapon\\recoil_probe.txt");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{line}");
     }
+}
+
+/// Iconic & Phantom Liberty preset aliases whose TweakDB record IDs do not contain their base family name.
+/// Checked before generic substring matching so every iconic/sub-variant resolves to its true base weapon family
+/// for two-handed grips (`two_hand.rs`), weapon recoil (`weapon_recoil.rs`), and the shooting range catalog.
+const ICONIC_FAMILY_ALIASES: &[(&str, &str)] = &[
+    // Revolvers
+    ("preset_nue_arasaka_", "tamayura"),
+    ("rosco", "overture"),
+    ("archangel", "overture"),
+    ("amnesty", "overture"),
+    ("crash", "overture"),
+    ("overture_river", "overture"),
+    ("overture_kerry", "overture"),
+    ("overture_cassidy", "overture"),
+    ("mancinella", "nova"),
+    ("ol_reliable", "nova"),
+    ("doom_doom", "nova"),
+    ("bald_eagle", "metel"),
+    ("taigan", "metel"),
+    ("catahoula", "metel"),
+    ("laika", "burya"),
+    ("comrade", "burya"),
+    ("gris_gris", "quasar"),
+    // Pistols
+    ("her_majesty", "unity"),
+    ("cheetah", "unity"),
+    ("chingona", "nue"),
+    ("death_and_taxes", "nue"),
+    ("kongou", "liberty"),
+    ("plan_b", "liberty"),
+    ("pride", "liberty"),
+    ("seraph", "liberty"),
+    ("dying_night", "lexington"),
+    ("rook", "lexington"),
+    ("pariah", "ticon"),
+    ("scorch", "ticon"),
+    ("lizzie", "omaha"),
+    ("chaos", "kenshin"),
+    ("apparition", "kenshin"),
+    ("genjiroh", "yukimura"),
+    ("skippy", "yukimura"),
+    ("crimestopper", "kappa"),
+    ("ogou", "kappa"),
+    // SMGs
+    ("problem_solver", "saratoga"),
+    ("fenrir", "saratoga"),
+    ("buzzsaw", "pulsar"),
+    ("yinglong", "dian"),
+    ("pizdets", "warden"),
+    ("chesapeake", "warden"),
+    ("raiju", "senkoh"),
+    ("cheshire", "guillotine"),
+    ("borg4a", "erebus"),
+    ("hauntedgun", "erebus"),
+    ("midnight_borg", "erebus"),
+    // Assault / Precision / Sniper / LMG
+    ("moron_labe", "ajax"),
+    ("pit_bull", "ajax"),
+    ("psalm", "copperhead"),
+    ("divided_we_stand", "sidewinder"),
+    ("prejudice", "masamune"),
+    ("carmen", "umbra"),
+    ("hawk", "kyubi"),
+    ("chinook", "kyubi"),
+    ("widow_maker", "achilles"),
+    ("hypercritical", "kolac"),
+    ("grad_buck", "grad"),
+    ("overwatch", "grad"),
+    ("o_five", "grad"),
+    ("sparky", "grad"),
+    ("tech_sniper_rifle", "rasetsu"),
+    ("yasha", "ashura"),
+    ("breakthrough", "nekomata"),
+    ("fox_hound", "nekomata"),
+    ("wild_dog", "ma70"),
+    // Shotguns
+    ("headsman", "tactician"),
+    ("bloody_maria", "tactician"),
+    ("amstaff", "tactician"),
+    ("sovereign", "igla"),
+    ("dezerter", "testera"),
+    ("guts", "carnage"),
+    ("mox", "carnage"),
+    ("order", "satara"),
+    ("alabai", "pozhar"),
+    ("ba_xing_chong", "zhuo"),
+    // Melee iconics
+    ("satori", "katana"),
+    ("jinchu", "katana"),
+    ("byakko", "katana"),
+    ("scalpel", "katana"),
+    ("cocktail_stick", "katana"),
+    ("tsumeto", "katana"),
+    ("errata", "katana"),
+    ("gwynbleidd", "katana"),
+    ("black_unicorn", "katana"),
+    ("stinger", "knife"),
+    ("blue_fang", "knife"),
+    ("headhunter", "knife"),
+    ("fang", "knife"),
+    ("nehan", "tanto"),
+    ("agaou", "axe"),
+    ("caretaker", "shovel"),
+];
+
+/// True if `needle` appears in `haystack` bounded by non-alphanumeric separators (start/end, `_`, `.`, space, `/`, `\`),
+/// preventing short iconic names like `"order"` from falsely matching `"preorder"` or `"hawk"` matching `"tomahawk"`.
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    let is_sep = |b: u8| !b.is_ascii_alphanumeric();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let i = start + pos;
+        let left_ok = i == 0 || is_sep(hb[i - 1]);
+        let right_ok = i + nb.len() == hb.len() || is_sep(hb[i + nb.len()]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = i + 1;
+    }
+    false
+}
+
+/// Match a single metadata string against base families (longest token match), then iconic aliases, then hold names.
+fn match_family_str(s: &str) -> Option<&'static str> {
+    if s.is_empty() {
+        return None;
+    }
+    let low = s.to_lowercase();
+    if low.contains("preset_nue_arasaka_") {
+        return Some("tamayura");
+    }
+    if low.contains("grad_buck") {
+        return Some("grad");
+    }
+    let mut best = 0usize;
+    let mut fam: Option<&'static str> = None;
+    for &(f, _) in RECOIL_KICK_BY_FAMILY {
+        // Never let generic multiplayer prefix `cpo` shadow a real firearm family (e.g. `Items.CPO_Base_Nue`).
+        if f == "cpo" {
+            continue;
+        }
+        if f.len() > best && contains_token(&low, f) {
+            (fam, best) = (Some(f), f.len());
+        }
+    }
+    if fam.is_some() {
+        return fam;
+    }
+    for &(needle, alias_fam) in ICONIC_FAMILY_ALIASES {
+        if contains_token(&low, needle) {
+            return Some(alias_fam);
+        }
+    }
+    if contains_token(&low, "cpo") {
+        return Some("cpo");
+    }
+    for &(f, _) in RECOIL_KICK_BY_FAMILY {
+        if f.len() >= 4 && f.len() > best && low.contains(f) {
+            (fam, best) = (Some(f), f.len());
+        }
+    }
+    if fam.is_some() {
+        return fam;
+    }
+    let mut best2 = 0usize;
+    for w in HOLD_NAMES {
+        if w.len() > best2 && contains_token(&low, w) {
+            (fam, best2) = (Some(w), w.len());
+        }
+    }
+    fam
+}
+
+/// Resolve a weapon's canonical base family name in strict priority order:
+/// `key` (TweakDB record ID) -> `friendlyName` -> `appearanceResourceName` -> `audioName` (last resort only,
+/// so weapons that reuse another gun's sound bank like DA8 Umbra -> Copperhead audio are never misclassified!).
+pub(super) fn canonical_family(key: &str, friendly: &str, appearance: &str, audio: &str) -> Option<&'static str> {
+    match_family_str(key)
+        .or_else(|| match_family_str(friendly))
+        .or_else(|| match_family_str(appearance))
+        .or_else(|| match_family_str(audio))
 }
 
 /// The weapon's recoil profile off its record: the record key, the family, the kick and the class.
@@ -213,25 +476,12 @@ fn recoil_profile(wpn: &Handle) -> Profile {
     let item = m::<[u64; 2]>(wpn, "GetItemID", &[]).ok();
     let key = item.and_then(|i| tdbid_name(i[0]));
     let fname = key.as_ref().and_then(|k| flat_u64(&format!("{k}.friendlyName"))).map(|n| CName(n).text().to_string());
-    let low = key.as_ref().map(|k| format!("{k} {}", fname.as_deref().unwrap_or("nil")).to_lowercase());
-    let mut kick: Option<f64> = None;
-    let mut fam: Option<&'static str> = None;
-    if let Some(low) = &low {
-        let mut best = 0;
-        for &(f, v) in &RECOIL_KICK_BY_FAMILY {
-            if f.len() > best && low.contains(f) {
-                (kick, fam, best) = (Some(v), Some(f), f.len());
-            }
-        }
-        if fam.is_none() {
-            let mut best2 = 0;
-            for w in HOLD_NAMES {
-                if w.len() > best2 && low.contains(w) {
-                    (fam, best2) = (Some(w), w.len());
-                }
-            }
-        }
-    }
+    let app = key.as_ref().and_then(|k| flat_u64(&format!("{k}.appearanceResourceName"))).map(|n| CName(n).text().to_string());
+    let audio_s = key.as_ref().and_then(|k| flat_u64(&format!("{k}.audioName"))).map(|n| CName(n).text().to_string());
+    let fam = key.as_deref().and_then(|k| {
+        canonical_family(k, fname.as_deref().unwrap_or(""), app.as_deref().unwrap_or(""), audio_s.as_deref().unwrap_or(""))
+    });
+    let mut kick: Option<f64> = fam.and_then(|f| RECOIL_KICK_BY_FAMILY.iter().find(|&&(k, _)| k == f).map(|&(_, v)| v));
     if let Some(f) = fam {
         if let Some(&(_, v)) = RECOIL_KICK_OVERRIDE.iter().find(|e| e.0 == f) {
             kick = Some(v);
@@ -277,25 +527,13 @@ fn recoil_profile(wpn: &Handle) -> Profile {
     let kick = kick_profile.map_or(kick, |p| p.solo);
     (key, fam, kick, cls, it_name, kick_profile)
 }
-/// The supported accent blended in while a second hand holds the gun (GetVRTwoHandActive: the native side excludes
-/// dual wielding and owns the handedness), over the reference's hand-pose smoothing.
-fn update_support_accent(s: &mut State, dt: f64) {
-    let (Some(solo), Some(supported)) = (s.active_solo, s.active_supported) else { return };
-    let target = if native::<bool>("GetVRTwoHandActive", &[]) == Some(true) { 1.0 } else { 0.0 };
-    if target == s.support_blend {
-        return;
-    }
-    let time = if s.support_time > 0.0 { s.support_time } else { 0.03 };
-    let mut next = target + (s.support_blend - target) * (-dt.max(0.0) / time).exp();
-    if (next - target).abs() < 0.005 {
-        next = target;
-    }
-    s.support_blend = next;
-    native::<()>("SetVRWeaponKick", &[Value::Float((solo + (supported - solo) * next) as f32)]);
-}
-/// A smart gun (its record's evolution), asked once per drawn weapon entity.
-fn is_smart_weapon(s: &mut State, wpn: &Handle) -> bool {
-    let key = entity_hash(wpn);
+/// Two-hand recoil damping is handled directly by the ported VR `VR` physics solver
+/// (`OneHanded` -> `TwoHanded` -> `Stocked` profiles in `cvr_body::weapon_recoil`), so we keep `SetVRWeaponKick`
+/// steady for haptic scaling without double-attenuating.
+fn update_support_accent(_s: &mut State, _dt: f64) {}
+/// A smart gun (its record's evolution), asked once per drawn weapon entity: `key` the weapon's entity id, read once
+/// by weapon_frame.
+fn is_smart_weapon(s: &mut State, wpn: &Handle, key: Option<u64>) -> bool {
     if key.is_none() || key != s.smart_key {
         let record = h(wpn, "GetWeaponRecord", &[]);
         if record.is_null() {
@@ -327,6 +565,11 @@ fn zero_camera_kick_item(s: &mut State, p: &Handle, item: [u64; 2], fallback: Op
     };
     let ss = super::game_system("GetStatsSystem");
     let key = sid.map(|s| s[0]).or(wid).unwrap_or(target[0]);
+    // Hitch audit #6: skip redundant RemoveModifier/CreateStatModifier/AddModifier churn on holstered slots
+    // whose stats object already has our camera-kick modifiers installed (when called with `fallback.is_none()`).
+    if fallback.is_none() && wid.is_none() && s.kick_mods.contains_key(&key) {
+        return Ok(target);
+    }
     for old in s.kick_mods.remove(&key).unwrap_or_default() {
         let _ = m::<bool>(&ss, "RemoveModifier", &[Value::Ptr(target.as_ptr().cast()), Value::Handle(&old)]);
     }
@@ -340,6 +583,19 @@ fn zero_camera_kick_item(s: &mut State, p: &Handle, item: [u64; 2], fallback: Op
         }
         m::<bool>(&ss, "AddModifier", &[Value::Ptr(target.as_ptr().cast()), Value::Handle(&md)])?;
         mods.push(md);
+    }
+    let is_shotgun = super::lobby_rtti::call(&data, "GetItemType", &[])
+        .and_then(|v| super::lobby_rtti::Val::of(&v).num())
+        .and_then(|n| crate::script_call::enum_name("gamedataItemType", n as i64))
+        .is_some_and(|t| t.contains("Shotgun"));
+    if !is_shotgun {
+        for name in SPREAD_BLOOM_STATS {
+            let Some(st) = crate::script_call::enum_value("gamedataStatType", name) else { continue };
+            let md = static_handle("RPGManager", "CreateStatModifier", &[Value::U64(st as u64), Value::U64(mult), Value::Float(VR_BLOOM_SCALE)]);
+            if !md.is_null() && m::<bool>(&ss, "AddModifier", &[Value::Ptr(target.as_ptr().cast()), Value::Handle(&md)]).is_ok() {
+                mods.push(md);
+            }
+        }
     }
     s.kick_mods.insert(key, mods);
     Ok(target)
@@ -381,15 +637,16 @@ fn kill_camera_recoil(s: &mut State, p: &Handle, wpn: &Handle, wid: Option<u64>)
     s.support_time = kick_profile.map_or(0.0, |p| p.blend_time);
     s.support_blend = 0.0;
     let name = fam.map(str::to_string).or_else(|| key.as_ref().map(|k| k.to_lowercase())).unwrap_or_default();
-    if let Some(text) = std::ffi::CString::new(name).ok().and_then(|c| red4ext_abi::cstring::CString::new(&c)) {
+    let ballistics = cvr_body::weapon_recoil::lookup_ballistics(&name, cls);
+    if let Some(text) = std::ffi::CString::new(name.clone()).ok().and_then(|c| red4ext_abi::cstring::CString::new(&c)) {
         native::<()>("SetVRWeaponName", &[Value::Ptr((&text as *const red4ext_abi::cstring::CString).cast())]);
     }
     native::<()>("SetVRWeaponKick", &[Value::Float(kick as f32)]);
     native::<()>("SetVRWeaponClass", &[Value::Int32(cls)]);
     s.last_class = cls;
     let (key_s, it_s) = (key.as_deref().unwrap_or("nil").to_string(), it_name.as_deref().unwrap_or("nil").to_string());
-    log_probe(&format!("class={cls} type={it_s} key={key_s}"));
-    cvr_host::vlog!("[CyberpunkVRPort_Weapon] recoil: itemType={it_s} class={cls} (from Rust)\n");
+    log_probe(&format!("class={cls} type={it_s} key={key_s} ref={} mass={:.2} J={:.2} stock={}", ballistics.recoil_ref, ballistics.mass_kg, ballistics.impulse_ns, ballistics.has_stock));
+    cvr_host::vlog!("[CyberpunkVRPort_Weapon] recoil: itemType={it_s} class={cls} fam={name} ref='{}' mass={:.2}kg J={:.2}Ns stock={} (from Rust)\n", ballistics.recoil_ref, ballistics.mass_kg, ballistics.impulse_ns, ballistics.has_stock);
     cvr_host::vlog!(
         "[CyberpunkVRPort_Weapon] recoil: key={key_s} spring={kick} supported={} grip blend={}s manual tap scale={} reference={} (from Rust)\n",
         supported.map_or("nil".into(), |v| v.to_string()),
@@ -399,6 +656,7 @@ fn kill_camera_recoil(s: &mut State, p: &Handle, wpn: &Handle, wid: Option<u64>)
     );
     let wid_s = wid.map(|w| w.to_string()).unwrap_or_else(|| "nil".into());
     log_probe(&format!("key={key_s} kick={kick} wid={wid_s} cls={cls} type={it_s}"));
+    super::no_anims::publish_trigger_profile(wpn, None);
     let item = m::<[u64; 2]>(wpn, "GetItemID", &[]);
     match item.and_then(|i| zero_camera_kick_item(s, p, i, entity_hash(wpn), wid)) {
         Ok(target) => {
@@ -411,38 +669,46 @@ fn kill_camera_recoil(s: &mut State, p: &Handle, wpn: &Handle, wid: Option<u64>)
 }
 fn left_gun_frame(s: &mut State, p: &Handle, dt: f64, primary_wid: Option<u64>) -> R<()> {
     let ts = super::game_system("GetTransactionSystem");
-    let gun = h(&ts, "GetItemInSlot", &[Value::Handle(p), Value::U64(tdbid("AttachmentSlots.WeaponLeft"))]);
+    let gun_raw = h(&ts, "GetItemInSlot", &[Value::Handle(p), Value::U64(tdbid("AttachmentSlots.WeaponLeft"))]);
+    // Ignore non-weapon props in WeaponLeft (e.g. a cigarette held in the left hand while firing right-handed).
+    let gun = if super::menu_rt::is_a(&gun_raw, "WeaponObject") { gun_raw } else { Handle::null() };
     // The left gun's installed parts (attachment_recoil.rs): only a partner, never the primary seen through this slot.
     let gun_wid = if gun.is_null() { None } else { entity_hash(&gun) };
     let partner = (!gun.is_null() && gun_wid != primary_wid).then_some(&gun);
     super::attachment_recoil::update(0, p, partner, partner.and(gun_wid), dt);
-    if gun.is_null() {
-        if s.left_killed.take().is_some() {
-            native::<()>("SetVRLeftWeaponKick", &[Value::Float(0.0), Value::Int32(0)]);
-        }
-        s.left_prep_clock += dt;
-        if s.left_prep_clock >= 0.5 {
-            s.left_prep_clock = 0.0;
-            let data = static_handle("EquipmentSystem", "GetData", &[Value::Handle(p)]);
-            let area = enum_v("gamedataEquipmentArea", "Weapon");
-            let first = if native::<bool>("VRLeftHanded", &[]) == Some(true) { 0 } else { LEFT_PARTNER_SLOT };
-            let last = LEFT_PARTNER_SLOT.min(m::<i32>(&data, "GetNumberOfSlots", &[Value::U64(area), Value::Bool(true)])? - 1);
-            for slot in first..=last {
-                let id = super::holster::equip_slot_item(&data, area, slot).ok_or("GetItemInEquipSlot failed")?;
+    // Periodically pre-zero all 6 weapon slots (0..=5, including left partner slots 3..=5) even while dual-wielding
+    // so switching pairs never attaches an un-zeroed weapon to WeaponLeft.
+    s.left_prep_clock += dt;
+    if s.left_prep_clock >= 0.5 {
+        s.left_prep_clock = 0.0;
+        let data = static_handle("EquipmentSystem", "GetData", &[Value::Handle(p)]);
+        let area = enum_v("gamedataEquipmentArea", "Weapon");
+        let n_slots = m::<i32>(&data, "GetNumberOfSlots", &[Value::U64(area), Value::Bool(true)]).unwrap_or(0);
+        for slot in 0..n_slots {
+            if let Some(id) = super::holster::equip_slot_item(&data, area, slot) {
                 if stat_static::<bool>("ItemID", "IsValid", &[Value::Ptr(id.as_ptr().cast())]).unwrap_or(false) {
                     let _ = zero_camera_kick_item(s, p, id, None, None);
                 }
             }
         }
+    }
+    if gun.is_null() {
+        if s.left_killed.take().is_some() {
+            cvr_rig::vrik::recoil::set_weapon_family(0, "");
+            native::<()>("SetVRLeftWeaponKick", &[Value::Float(0.0), Value::Int32(0)]);
+            super::no_anims::publish_trigger_profile_hand(0, &Handle::null(), None);
+        }
         return Ok(());
     }
-    s.left_prep_clock = 0.5;
     let wid = entity_hash(&gun);
     if wid == s.left_killed {
         return Ok(());
     }
-    let (key, _, kick, cls, _, _) = recoil_profile(&gun);
+    let (key, fam, kick, cls, _, _) = recoil_profile(&gun);
+    let left_name = fam.map(str::to_string).or_else(|| key.as_ref().map(|k| k.to_lowercase())).unwrap_or_default();
+    cvr_rig::vrik::recoil::set_weapon_family(0, &left_name);
     native::<()>("SetVRLeftWeaponKick", &[Value::Float(kick as f32), Value::Int32(cls)]);
+    super::no_anims::publish_trigger_profile_hand(0, &gun, None);
     match m::<[u64; 2]>(&gun, "GetItemID", &[]).and_then(|i| zero_camera_kick_item(s, p, i, wid, wid)) {
         Ok(_) => s.left_killed = wid,
         Err(e) => log!("[CyberpunkVRPort_Weapon] recoil: left kill failed: {e}\n"),
@@ -450,8 +716,12 @@ fn left_gun_frame(s: &mut State, p: &Handle, dt: f64, primary_wid: Option<u64>) 
     log!("[CyberpunkVRPort_Weapon] recoil: left key={} kick={kick} class={cls} (from Rust)\n", key.as_deref().unwrap_or("nil"));
     Ok(())
 }
-/// The guard's two stat modifiers on the player, matching the wanted phase.
+/// The guard's two stat modifiers on the player, matching the wanted phase. Nothing wanted and nothing on (every frame
+/// outside a blade's guard) is nothing to do: returned before the stats system, the player's id and the enum are asked.
 fn guard_stats(s: &mut State, p: &Handle, parry: bool, block: bool) {
+    if !parry && !block && s.guard_parry.is_null() && s.guard_block.is_null() {
+        return;
+    }
     let ss = super::game_system("GetStatsSystem");
     let Some(id) = entity_hash(p) else { return };
     let target = [id, 0u64];
@@ -491,7 +761,7 @@ pub(super) fn muzzle_words_position(words: &[u32; 8]) -> [f32; 3] {
         [0, 1, 2].map(|i| words[i] as i32 as f32 / 131072.0)
     }
 }
-fn update_muzzle(s: &mut State, wpn: &Handle) {
+fn update_muzzle(s: &mut State, wpn: &Handle, id: Option<u64>) {
     // SAFETY: the weapon, held.
     let Some(f) = (unsafe { crate::script_call::find_function(wpn.instance, "GetMuzzleSlotWorldTransform", 0) }) else { return };
     let mut xf = WorldTransform([0; 8]);
@@ -503,7 +773,7 @@ fn update_muzzle(s: &mut State, wpn: &Handle) {
     native::<()>("SetVRMuzzleQuat", &[Value::Float(q[0]), Value::Float(q[1]), Value::Float(q[2]), Value::Float(q[3])]);
     // Smart guns lock targets in a cone around the targeting ray; the plugin points that ray down the barrel while this
     // reports a smart gun, refreshed every frame with the muzzle.
-    let smart = is_smart_weapon(s, wpn);
+    let smart = is_smart_weapon(s, wpn, id);
     native::<()>("SetVRSmartWeapon", &[Value::Bool(smart)]);
     let pos = muzzle_position(&xf);
     native::<()>("SetVRMuzzlePos", &[Value::Float(pos[0]), Value::Float(pos[1]), Value::Float(pos[2])]);
@@ -604,8 +874,9 @@ fn quat_from_basis(b: [[f32; 3]; 3]) -> [f32; 4] {
         [(m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s, (m[1][0] - m[0][1]) / s]
     }
 }
-fn cyber_kind(s: &mut State, _p: &Handle, wpn: &Handle) -> i32 {
-    let id = entity_hash(wpn);
+/// The arm implant in hand (melee::kind), asked once per weapon entity: `id` the weapon's entity id (None without a
+/// weapon), as the caller read it.
+fn cyber_kind(s: &mut State, _p: &Handle, wpn: &Handle, id: Option<u64>) -> i32 {
     if s.kind_for != id || id.is_none() {
         s.kind_for = id;
         s.kind = if wpn.is_null() { 0 } else { super::melee::kind(wpn) };
@@ -628,7 +899,7 @@ fn carry_tick(s: &mut State, p: &Handle) -> R<()> {
         return Ok(());
     }
     let wpn = active_weapon(p);
-    if cyber_kind(s, p, &wpn) != 0 {
+    if cyber_kind(s, p, &wpn, entity_hash(&wpn)) != 0 {
         return Ok(());
     }
     let ts = super::game_system("GetTransactionSystem");
@@ -797,12 +1068,28 @@ fn handedness_frame(s: &mut State, p: &Handle, dt: f64) {
 /// The mod's weaponFrame.
 fn weapon_frame(s: &mut State, p: &Handle, dt: f64) {
     let wpn = active_weapon(p);
-    if !wpn.is_null() {
-        update_muzzle(s, &wpn);
+    // the weapon's entity id, read once here for the muzzle's smart-gun check, the arm implant's and the rest (the
+    // frame's one read: mechanics.rs frame_entity_id)
+    let cur = if wpn.is_null() { None } else { super::frame_entity_id(&wpn) };
+    // the muzzle of a gun let go of (gun_flight.rs) aims nothing; a newly drawn sidearm while another gun flies aims normally.
+    if !wpn.is_null() && !super::gun_flight::active_is_loose(&wpn) {
+        update_muzzle(s, &wpn, cur);
     }
-    let cur = if wpn.is_null() { None } else { entity_hash(&wpn) };
     // the drawn weapon's own wrist turn (the overlay's "VR weapon grip")
     super::weapon_wrist::frame(p, &wpn, cur, dt);
+    // Hitch audit #4: check equip_id change BEFORE kill_camera_recoil so drawing a weapon runs kill_camera_recoil
+    // ONCE instead of twice across consecutive frames (halving stat-modifier churn on every draw).
+    if !s.equip_init {
+        s.equip_init = true;
+        s.equip_id = cur;
+    } else if cur != s.equip_id {
+        s.equip_id = cur;
+        s.recoil_killed = None;
+        super::crosshair::update();
+        if !wpn.is_null() {
+            super::melee::equip_sound(&wpn);
+        }
+    }
     if !wpn.is_null() {
         kill_camera_recoil(s, p, &wpn, cur);
         kick_watch(s, cur, dt);
@@ -820,23 +1107,15 @@ fn weapon_frame(s: &mut State, p: &Handle, dt: f64) {
         let _ = e;
     }
     handedness_frame(s, p, dt);
-    if !s.equip_init {
-        s.equip_init = true;
-        s.equip_id = cur;
-    } else if cur != s.equip_id {
-        s.equip_id = cur;
-        s.recoil_killed = None;
-        if !wpn.is_null() {
-            super::melee::equip_sound(&wpn);
-        }
-    }
     if let Ok(z) = m::<f32>(&h(p, "GetFPPCameraComponent", &[]), "GetZoom", &[]) {
-        if z > 0.0 {
-            native::<()>("SetVRZoomLevel", &[Value::Float(z)]);
+        // only a change sent: the native only stores it (shared [28], read by the diagnostics); a send that did not
+        // run is tried again next frame
+        if z > 0.0 && s.zoom_sent != Some(z) && native::<()>("SetVRZoomLevel", &[Value::Float(z)]).is_some() {
+            s.zoom_sent = Some(z);
         }
     }
     s.guard_clock += dt;
-    if cyber_kind(s, p, &wpn) != 0 {
+    if cyber_kind(s, p, &wpn, cur) != 0 {
         guard_stats(s, p, false, false);
         s.guard_was_on = false;
         return;
@@ -908,9 +1187,16 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         // The modifiers belonged to the session that ended.
         s.guard_parry = Handle::null();
         s.guard_block = Handle::null();
+        s.kick_mods.clear();
+        s.kick_target = None;
+        s.recoil_killed = None;
+        s.left_killed = None;
+        // the zoom sent again to the next session's shared block
+        s.zoom_sent = None;
         super::attachment_recoil::reset();
         return;
     }
+    ensure_recoil_cam_hook();
     if let Err(e) = carry_tick(s, &p) {
         let _ = e;
     }
@@ -926,6 +1212,34 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     weapon_frame(s, &p, dt);
 }
 
+/// PlayerPuppet.OnDetach: drop cached stat-modifier handles and per-session keys before the old world tears down.
+pub(in crate::mechanics) fn detach() {
+    super::attachment_recoil::reset();
+    let mut dropped = None;
+    {
+        let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = guard.as_mut() {
+            s.recoil_killed = None;
+            s.kick_target = None;
+            s.kick_back_seen.clear();
+            s.left_killed = None;
+            s.equip_init = false;
+            s.equip_id = None;
+            s.guard_was_on = false;
+            s.melee_for = None;
+            s.kind_for = None;
+            s.smart_key = None;
+            s.smart_is = false;
+            s.zoom_sent = None;
+            dropped = Some((
+                std::mem::take(&mut s.kick_mods),
+                std::mem::replace(&mut s.guard_block, Handle::null()),
+                std::mem::replace(&mut s.guard_parry, Handle::null()),
+            ));
+        }
+    }
+    drop(dropped);
+}
 /// The mod's onShutdown: the guard's modifiers never outlive the session.
 pub(in crate::mechanics) fn shutdown() {
     super::attachment_recoil::reset();

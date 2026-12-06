@@ -38,7 +38,7 @@ use std::process::ExitCode;
 type R<T> = Result<T, String>;
 
 const USAGE: &str = "usage: cargo xtask dist [--version X.Y.Z] [--build-dir DIR] [--zip] [--force]\n\
-                     \x20      cargo xtask build [--build-dir DIR] [--config Release] [--vs-instance PATH]\n\
+                     \x20      cargo xtask build [--build-dir DIR] [--config Release] [--vs-instance PATH] [--fast] [--plugin-only]\n\
                      \x20      cargo xtask release --version X.Y.Z [--build-dir DIR] [--vs-instance PATH] [--force]\n\
                      \x20      cargo xtask sdk DIR\n\
                      \x20      cargo xtask shaders [--check]";
@@ -258,7 +258,7 @@ const GIT: &str = "$(git -C $RepoRoot rev-parse --short HEAD 2>$null)";
 const DATE: &str = "$(Get-Date -Format \"yyyy-MM-dd\")";
 
 fn dist(args: &[String]) -> R<()> {
-    let mut version = "0.2.7".to_string();
+    let mut version = "0.2.8".to_string();
     let mut build_dir = release::DEFAULT_BUILD_DIR.to_string();
     let (mut zip, mut force) = (false, false);
     let mut it = args.iter();
@@ -405,8 +405,9 @@ fn dist(args: &[String]) -> R<()> {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_rt\\{name}"))?;
     }
-    for h in ["8a6c46c528ce5160", "c944329b340f33c2", "4145873fbf34bf87", "6ceb2ea336059978", "df2b39190d722b7b", "ed62935d4943036d"] {
-        p.add(&need(shaders.join("stereo_eye").join(format!("{h}.dxil")), &format!("engine-stereo eye twin {h}"))?, &format!("{plugin}\\shaders\\stereo_eye\\{h}.dxil"))?;
+    for f in counted("stereo_eye", 77, "engine-stereo eye twins")? {
+        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        p.add(&f, &format!("{plugin}\\shaders\\stereo_eye\\{name}"))?;
     }
     for (dir, h, what) in [
         ("stereo_bloom", "83848f96b80814d5", "stereo bloom prefilter"),
@@ -431,6 +432,8 @@ fn dist(args: &[String]) -> R<()> {
     }
     // ---- the baked prop grasps (cvr-rig grasp/baked.rs reads them from grips\, main's build_dist.ps1 packs them so)
     p.add(&need(config.join("CyberpunkVR_MeshGrasps.bin"), "baked prop grasps")?, &format!("{plugin}\\grips\\CyberpunkVR_MeshGrasps.bin"))?;
+    // ---- the weapon meshes' closed shapes (cvr-physhands part_shape.rs; made by tools/weapon_shapes)
+    p.add(&need(config.join("CyberpunkVR_WeaponShapes.bin"), "weapon shapes")?, &format!("{plugin}\\grips\\CyberpunkVR_WeaponShapes.bin"))?;
     // ---- the OpenVR shim
     p.add(&need(config.join("openvr_api.dll"), "openvr_api.dll")?, "bin\\x64\\openvr_api.dll")?;
     // ---- the data the plugin reads from its lua\ folder; the TweakDB records
@@ -592,7 +595,9 @@ fn dist(args: &[String]) -> R<()> {
 
 /// release: build, the package with its zip, the symbols.
 fn release_task(root: &Path, args: &[String]) -> R<()> {
-    let (o, rest) = release::BuildOpts::parse(root, args)?;
+    let (mut o, rest) = release::BuildOpts::parse(root, args)?;
+    o.fast = false;
+    o.plugin_only = false;
     let mut version = None;
     let mut force = false;
     let mut it = rest.iter();

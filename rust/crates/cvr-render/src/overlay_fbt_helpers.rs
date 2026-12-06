@@ -329,20 +329,22 @@ pub extern "C" fn cvr_overlay_fbt_helpers() {
     let step = (r.step)();
     let step_text = text(r, step);
     let refusal = text(r, -1); // a pull not taken: why, under the instruction
-    let mut tracker = [[0.0f32; 3]; 3];
+    let mut tracker = [[0.0f32; 3]; 8];
     let mut bone = [[0.0f32; 3]; 3];
-    let mut have = [false; 3];
-    for role in 0..3 {
+    let mut have = [false; 8];
+    for role in 0..8 {
         let mut p = [0.0f32; 3];
         have[role] = (r.device)(role as i32, &mut p);
         tracker[role] = to_world(p);
-        bone[role] = bone_world(reference[role]);
+        if role < 3 {
+            bone[role] = bone_world(reference[role]);
+        }
     }
     let mut hand = [[0.0f32; 3]; 2];
     let mut have_hand = [false; 2];
     for h in 0..2 {
         let mut p = [0.0f32; 3];
-        have_hand[h] = (r.device)(3 + h as i32, &mut p);
+        have_hand[h] = (r.device)(8 + h as i32, &mut p);
         hand[h] = to_world(p);
     }
     // Step 3's cross: STAGE points -> head-relative (the headset in STAGE, located with the devices) -> the world.
@@ -376,7 +378,7 @@ pub extern "C" fn cvr_overlay_fbt_helpers() {
             for role in (0..3).filter(|&role| have[role]) {
                 painter.line(eye, tracker[role], bone[role]);
             }
-            for role in (0..3).filter(|&role| have[role]) {
+            for role in (0..8).filter(|&role| have[role]) {
                 painter.ball(eye, tracker[role], LIGHT_GREEN, BALL_RADIUS_M);
             }
             for h in (0..2).filter(|&h| have_hand[h]) {
@@ -439,7 +441,7 @@ mod table {
         /// The game's typeface for the texts, or ImGui's own (src/Fbt/Game/Helpers.cpp).
         safe fn cvr_cpp_fbt_font() -> *mut c_void;
     }
-    const ROLES: i32 = 3;
+    const ROLES: i32 = 8;
 
     extern "C" fn calibrating() -> bool {
         calibration::cvr_cpp_fbt_calibrating()

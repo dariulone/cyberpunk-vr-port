@@ -174,6 +174,16 @@ pub(super) fn player() -> Handle {
     unsafe { crate::anim_lookup::get_player(&mut p) };
     p
 }
+/// The player for code that runs inside the belt's frame: the handle frame() fetched at its start, the live
+/// GetPlayer outside it. GetPlayer is a script call (an RTTI function lookup, the cpPlayerSystem lookup and an invoke,
+/// anim_lookup::get_player) and the frame asked it again in hips_model_frame_now, grenade::tick and update_props every
+/// frame, and in update_highlight, mark_reach, mark_set, reach_radius and belt_components on their own beats: three to
+/// seven answers a frame that cannot differ from the first, since the player entity does not change within one tick
+/// (frame() returns before any of them when it is null). tick() drops the handle after the frame, so the belt keeps no
+/// reference to the player between frames that it did not keep before.
+pub(super) fn frame_player(s: &Belt) -> Handle {
+    s.frame_pl.clone().unwrap_or_else(player)
+}
 pub(super) fn entity_hash(o: &Handle) -> Option<u64> {
     m::<u64>(o, "GetEntityID", &[]).ok()
 }
@@ -526,8 +536,24 @@ pub(super) struct Belt {
     frame: u64,
     hips_frame: u64,
     hips: Option<(V3, Q)>,
+    /// The player's model basis (position, world -> model rotation) hips_model_frame_now read for `hips` in the same
+    /// frame: mark_reach used to ask GetWorldPosition/GetWorldOrientation again a few calls later, on a player that has
+    /// not moved in between (nothing in the belt's frame moves it). Only read while `hips_frame` is this frame.
+    hips_basis: Option<(V3, Q)>,
     palm_frame: [u64; 2],
     palm: [Option<V3>; 2],
+    /// The player frame() fetched, for the rest of that one frame (see frame_player); None outside frame().
+    frame_pl: Option<Handle>,
+    /// What IsEnabled answered for each ucbelt* element when apply_elements last read it (4 Hz), so update_highlight's
+    /// 20 Hz target scan does not ask every markable element again. apply_elements is the only code that toggles
+    /// ucbelt* elements (belt_grenade, reload, props, menus and hands_only switch other components; hands_only's nudge
+    /// puts back what it found); an element it toggles is dropped from the map, so the scan reads that one live until
+    /// the next apply_elements reads the result. Cleared wherever s.comps is replaced or emptied (belt_components,
+    /// clear_garment_cache, drop_if_player_changed) and a miss falls back to the live call, so a freshly worn belt is
+    /// lit before its first apply_elements. With the default config that is up to 12 IsEnabled script calls per highlight
+    /// tick (ucbeltammo_shell1-3 and the 9 ucbeltgrenade elements: the hosts with a centre that markable lets through),
+    /// about 6 a frame at 35-40 fps, gone.
+    comp_on: HashMap<String, bool>,
     errors: HashSet<String>,
     reported: bool,
     late_at: Option<f64>,
@@ -619,8 +645,11 @@ impl Belt {
             frame: 0,
             hips_frame: u64::MAX,
             hips: None,
+            hips_basis: None,
             palm_frame: [u64::MAX; 2],
             palm: [None, None],
+            frame_pl: None,
+            comp_on: HashMap::new(),
             errors: HashSet::new(),
             reported: false,
             late_at: None,
@@ -703,7 +732,7 @@ fn lists_slot(rec: &str, slot: &str) -> bool {
 
 // ---------------------------------------------------------------- the belt's components
 fn belt_components(s: &mut Belt) -> bool {
-    let pl = player();
+    let pl = frame_player(s);
     let (slot, _) = s.slot();
     let obj = h(&transactions(), "GetItemInSlot", &[Value::Handle(&pl), Value::U64(slot)]);
     if pl.is_null() {
@@ -711,6 +740,7 @@ fn belt_components(s: &mut Belt) -> bool {
     }
     if obj.is_null() {
         (s.belt_hash, s.comps) = (None, HashMap::new());
+        s.comp_on.clear();
         s.belt_mirrored = false;
         return false;
     }
@@ -745,6 +775,7 @@ fn belt_components(s: &mut Belt) -> bool {
     (s.belt_parts, s.belt_parts_for, s.belt_parts_scan) = (Some(parts), who, t);
     s.piece_map_gen += 1;
     s.comps = found;
+    s.comp_on.clear();
     s.to_dress = true;
     if !s.comps.is_empty() && !s.dumped {
         s.dumped = true;
@@ -789,8 +820,13 @@ fn dress_elements(s: &mut Belt) {
             continue;
         }
         let path = mesh.replace("{g}", s.body_tag());
-        let ok_mesh = native::<bool>("VRComponentChangeResource", &[Value::Handle(&host), Value::Ptr(engine_str(&path).as_ptr()), Value::Bool(false)]);
-        let ok_app = app.filter(|a| !a.is_empty()).map(|a| change_appearance(&host, a, false));
+        let app_opt = app.filter(|a| !a.is_empty());
+        let (ok_mesh, ok_app) = if let Some(a) = app_opt {
+            let ok = crate::engine_objects::component_change_resource_and_appearance(&host, &path, CName::hashed(a).0, false);
+            (Some(ok), Some(ok))
+        } else {
+            (Some(crate::engine_objects::component_change_resource(&host, &path, false)), None)
+        };
         if ok_mesh == Some(true) {
             s.dressed.insert(hn.to_string(), name.to_string());
         }
@@ -840,7 +876,7 @@ fn force_belt_appearance(s: &mut Belt, pl: &Handle) {
     s.app_asked = Some(w.clone());
     let _ = m::<()>(&o, "ScheduleAppearanceChange", &[cn(&w)]);
     if debug_log() {
-        log!("[belt] belt appearance: было {now_app}, прошу {w}\n");
+        log!("[belt] belt appearance: was {now_app}, requesting {w}\n");
     }
 }
 fn belt_all_in_one(s: &mut Belt) -> bool {
@@ -962,7 +998,7 @@ fn ensure_equipped(s: &mut Belt, now_t: f64) {
         return;
     }
     s.last_equip_try = now_t;
-    let pl = player();
+    let pl = frame_player(s);
     if pl.is_null() {
         return;
     }
@@ -1109,7 +1145,7 @@ fn weapon_classes(id: &[u64; 2], mk: Option<&str>) -> HashSet<&'static str> {
 }
 fn read_state(s: &mut Belt) -> BeltState {
     let mut st_ = BeltState::default();
-    let pl = player();
+    let pl = frame_player(s);
     if pl.is_null() {
         return st_;
     }
@@ -1211,7 +1247,7 @@ pub(super) fn in_vehicle(s: &mut Belt) -> bool {
     if t - s.mounted_at >= 0.25 || t < s.mounted_at {
         s.mounted_at = t;
         static CACHE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let pl = player();
+        let pl = frame_player(s);
         s.mounted = !pl.is_null()
             && crate::script_call::global_by_short_name("GetMountedVehicle", &CACHE)
                 // SAFETY: a global script function (no context).
@@ -1222,6 +1258,9 @@ pub(super) fn in_vehicle(s: &mut Belt) -> bool {
 }
 fn scene_hides(s: &mut Belt) -> bool {
     if s.cfg.b("hide_in_vehicles") && in_vehicle(s) {
+        return true;
+    }
+    if super::holster::scripted_body_scene(&frame_player(s)) {
         return true;
     }
     if !s.cfg.b("hide_in_scenes") {
@@ -1258,8 +1297,19 @@ fn apply_elements(s: &mut Belt) {
             }
         }
         let is = enabled(&comp);
-        if (!twin || hide_all) && is.is_some_and(|v| v != want) {
-            toggle(&comp, want);
+        // What update_highlight reads until the next pass (comp_on): the answer just read, or none for an element
+        // toggled now or unreadable, which the highlight then asks live.
+        match is {
+            Some(v) if (!twin || hide_all) && v != want => {
+                toggle(&comp, want);
+                s.comp_on.remove(&name);
+            }
+            Some(v) => {
+                s.comp_on.insert(name.clone(), v);
+            }
+            None => {
+                s.comp_on.remove(&name);
+            }
         }
         if let Some(off) = s.offset_for(&name) {
             let sx = s.mirror_sign(&name);
@@ -1303,7 +1353,7 @@ fn slots_component(s: &mut Belt) -> Handle {
         return s.slots_comp.clone();
     }
     s.slots_at = Some(t);
-    s.slots_comp = h(&player(), "FindComponentByName", &[cn("slots")]);
+    s.slots_comp = h(&frame_player(s), "FindComponentByName", &[cn("slots")]);
     s.slots_comp.clone()
 }
 #[repr(C, align(16))]
@@ -1315,12 +1365,13 @@ pub(super) fn model_basis(pl: &Handle) -> Option<(V3, Q)> {
     Some((b, conj(q)))
 }
 fn hips_model_frame_now(s: &mut Belt) -> Option<(V3, Q)> {
-    let pl = player();
+    let pl = frame_player(s);
     let sc = slots_component(s);
     if pl.is_null() || sc.is_null() {
         return None;
     }
     let (b, c) = model_basis(&pl)?;
+    s.hips_basis = Some((b, c));
     let mut wt = WorldTransform([0; 8]);
     if m::<bool>(&sc, "GetSlotTransform", &[cn("hips"), Value::Out((&mut wt as *mut WorldTransform).cast())]) != Ok(true) {
         return None;
@@ -1333,6 +1384,7 @@ fn hips_model_frame_now(s: &mut Belt) -> Option<(V3, Q)> {
 fn hips_model_frame(s: &mut Belt) -> Option<(V3, Q)> {
     if s.hips_frame != s.frame {
         s.hips_frame = s.frame;
+        s.hips_basis = None;
         s.hips = hips_model_frame_now(s);
     }
     s.hips
@@ -1388,7 +1440,7 @@ fn markable(s: &Belt, host: &str) -> bool {
 }
 /// The element lit (its "_lit" appearance) or put back.
 fn mark_set(s: &mut Belt, host: &str, on: bool) -> bool {
-    let pl = player();
+    let pl = frame_player(s);
     if pl.is_null() {
         return false;
     }
@@ -1407,13 +1459,13 @@ fn mark_set(s: &mut Belt, host: &str, on: bool) -> bool {
             if let (Some(cur), Some(want)) = (cur, want) {
                 if cur != want {
                     s.lit_from.insert(mname.clone(), cur);
-                    if !change_appearance(&c, &want, true) {
+                    if !change_appearance(&c, &want, false) {
                         complete = false;
                     }
                 }
             }
         } else if let Some(back) = s.lit_from.get(&mname).cloned() {
-            if change_appearance(&c, &back, true) {
+            if change_appearance(&c, &back, false) {
                 s.lit_from.remove(&mname);
             } else {
                 complete = false;
@@ -1464,7 +1516,7 @@ fn reach_radius(s: &mut Belt) -> f64 {
     let t = now();
     if s.crouch_at.is_none_or(|a| t - a > 0.25) {
         s.crouch_at = Some(t);
-        s.crouched = m::<bool>(&h(&player(), "GetPuppetPS", &[]), "IsCrouch", &[]).unwrap_or(false);
+        s.crouched = m::<bool>(&h(&frame_player(s), "GetPuppetPS", &[]), "IsCrouch", &[]).unwrap_or(false);
     }
     if s.crouched {
         r *= s.cfg.f("crouch_reach_scale", 1.0);
@@ -1525,7 +1577,10 @@ fn mark_reach(s: &mut Belt) {
         return;
     }
     let Some((hp, hq)) = hips_model_frame(s) else { return };
-    let Some((b, c)) = model_basis(&player()) else { return };
+    // The basis hips_model_frame read for these hips this frame (it is Some whenever the hips are); the live read only
+    // if that ever is not so.
+    let basis = if s.hips_frame == s.frame { s.hips_basis } else { None };
+    let Some((b, c)) = basis.or_else(|| model_basis(&frame_player(s))) else { return };
     for side in 0..2usize {
         let (Some(a), true) = (s.ring_at[side], s.lit_hand[side].is_some()) else { continue };
         let mm = qrot(hq, a);
@@ -1562,7 +1617,7 @@ fn update_highlight(s: &mut Belt, dt: f64) {
     let enter = reach_radius(s);
     // A margin past the reach, not a factor (main's 58a9afab9: 1.35 times the crouched reach let go 34 cm away).
     let leave = enter + s.cfg.f("highlight_release_m", 0.03);
-    let pl = player();
+    let pl = frame_player(s);
     // A hand with a weapon still lights the garment; only a free hand can grab.
     let weapon_drawn = !pl.is_null() && player_plane(s, &pl, now()) == Some(2);
     let before = s.lit_hand.clone();
@@ -1580,7 +1635,10 @@ fn update_highlight(s: &mut Belt, dt: f64) {
             let mut t = Vec::new();
             for (host, comp) in hosts {
                 let Some(e) = element_centre(s, &host) else { continue };
-                if markable(s, &host) && enabled(&comp) == Some(true) {
+                // apply_elements' last reading (comp_on), the live IsEnabled when it has none for this element; asked
+                // only of a markable one, as before
+                let on = || s.comp_on.get(&host).map_or_else(|| enabled(&comp), |v| Some(*v));
+                if markable(s, &host) && on() == Some(true) {
                     let a = to_hips_frame(e);
                     let w = qrot(hq, a);
                     t.push((host, [hp[0] + w[0], hp[1] + w[1], hp[2] + w[2]], a));
@@ -1658,11 +1716,18 @@ fn update_highlight(s: &mut Belt, dt: f64) {
         }
         match (&best, best_d) {
             (Some(b), Some(d)) => {
+                let is_shell = is_shell_belt_host(b);
+                let b_enter = if is_shell {
+                    (enter * f64::from(SHELL_REACH_MUL)).max(f64::from(SHELL_REACH_MIN_M))
+                } else {
+                    enter
+                };
+                let b_leave = b_enter + s.cfg.f("highlight_release_m", 0.03);
                 if held.as_deref() == Some(b.as_str()) {
-                    if d > leave {
+                    if d > b_leave {
                         s.lit_hand[side] = None;
                     }
-                } else if d <= enter {
+                } else if d <= b_enter {
                     s.lit_hand[side] = Some(b.clone());
                 }
             }
@@ -1701,7 +1766,7 @@ fn active_gadget(pl: &Handle) -> Option<[u64; 2]> {
 }
 /// What the equipped grenade's prop is: its own record per type (data: Items.VRPortGrenade_<kind>).
 pub(super) fn prop_item_grenade(s: &mut Belt) -> Option<(String, String)> {
-    let pl = player();
+    let pl = frame_player(s);
     let id = active_gadget(&pl)?;
     let nm = record_name(id[0]).filter(|n| !n.is_empty())?;
     if !is_grenade(&id) {
@@ -1893,7 +1958,7 @@ fn prop_obj(s: &mut Belt, i: usize, p: &J, t: f64) -> Handle {
     if fresh && (!ps.obj.is_null() || (!on && ps.empty_slot.as_deref() == Some(slot.as_str()))) {
         return ps.obj.clone();
     }
-    let pl = player();
+    let pl = frame_player(s);
     if pl.is_null() {
         return Handle::null();
     }
@@ -1974,7 +2039,7 @@ pub(super) fn tdb_str(text: &str) -> ArgStr {
 }
 fn update_props(s: &mut Belt, t: f64) {
     let props = s.cfg.v("props").as_array().cloned().unwrap_or_default();
-    let pl = player();
+    let pl = frame_player(s);
     if pl.is_null() {
         return;
     }
@@ -1983,7 +2048,7 @@ fn update_props(s: &mut Belt, t: f64) {
     }
     for (i, p) in props.iter().enumerate() {
         let mut obj = prop_obj(s, i, p, t);
-        let on = p.get("on") == Some(&J::Bool(true));
+        let on = !s.scene && p.get("on") == Some(&J::Bool(true));
         if !on && obj.is_null() {
             continue;
         }
@@ -2025,7 +2090,9 @@ fn update_props(s: &mut Belt, t: f64) {
                     if s.props[i].fresh {
                         s.props[i].fresh = false;
                         prop_unmark(s, i, &obj);
-                        s.props[i].plane = None;
+                        if s.props[i].plane.is_none() {
+                            s.props[i].plane = plane;
+                        }
                     }
                     let g = |k: &str| p.get(k).and_then(J::as_f64).unwrap_or(0.0);
                     let key = format!("{:.4}/{:.4}/{:.4}/{:.2}/{:.2}/{:.2}", g("up"), g("back"), g("right"), g("rx"), g("ry"), g("rz"));
@@ -2205,6 +2272,7 @@ fn startup_step(s: &mut Belt, t: f64, pl: &Handle) -> R<Option<bool>> {
 // ---------------------------------------------------------------- the frame
 fn clear_garment_cache(s: &mut Belt) {
     (s.belt_hash, s.comps, s.dumped) = (None, HashMap::new(), false);
+    s.comp_on.clear();
     (s.belt_parts, s.belt_parts_for) = (None, None);
     s.piece_map_gen += 1;
     s.dressed.clear();
@@ -2220,6 +2288,11 @@ fn memo_drop(s: &mut Belt) {
     s.slots_comp = Handle::null();
     s.startup = Startup::default();
     s.comps_for = None;
+    s.attach_pending_at = None;
+    s.detached_at = None;
+    s.last_equip_try = 0.0;
+    s.app_asked = None;
+    s.app_said = None;
     clear_garment_cache(s);
 }
 fn drop_if_player_changed(s: &mut Belt, pl: &Handle, who: Option<u64>) {
@@ -2229,8 +2302,14 @@ fn drop_if_player_changed(s: &mut Belt, pl: &Handle, who: Option<u64>) {
     s.startup = Startup::default();
     s.comps_for = who;
     s.hold_off = Some(now() + 1.0);
+    s.attach_pending_at = None;
+    s.detached_at = None;
+    s.last_equip_try = 0.0;
+    s.app_asked = None;
+    s.app_said = None;
     grenade::release(s, pl);
     s.comps.clear();
+    s.comp_on.clear();
     s.dressed.clear();
     (s.belt_parts, s.belt_parts_for) = (None, None);
     s.piece_map_gen += 1;
@@ -2277,6 +2356,7 @@ fn frame(s: &mut Belt, dt: f64) -> R<()> {
         memo_drop(s);
         return Ok(());
     }
+    s.frame_pl = Some(pl.clone());
     if handler.as_ref().is_some_and(|r| m::<bool>(r, "IsGamePaused", &[]).unwrap_or(false)) {
         return Ok(());
     }
@@ -2308,6 +2388,8 @@ fn frame(s: &mut Belt, dt: f64) -> R<()> {
     let scene = scene_hides(s);
     if scene != s.scene {
         (s.scene, s.scene_flip, s.belt_parts) = (scene, true, None);
+        s.piece_on.clear();
+        s.comp_on.clear();
     }
     let worn = apply_belt_pieces(s, &pl, who);
     apply_belt_chunks(s, worn);
@@ -2346,6 +2428,13 @@ fn frame(s: &mut Belt, dt: f64) -> R<()> {
         let _ = st::<()>("ArchiveXL", "EnableGarmentOffsets", &[]);
     }
     s.state = read_state(s);
+    // Recover if a reload aborted/swapped weapons without clearing the belt's taken flags.
+    if s.mag_taken && !super::reload::any_belt_mag_held() {
+        mag_taken(s, false);
+    }
+    if s.shell_taken.is_some() && !super::reload::any_belt_shell_held() {
+        s.shell_taken = None;
+    }
     apply_elements(s);
     if !s.reported && !s.comps.is_empty() {
         s.reported = true;
@@ -2413,11 +2502,41 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     for a in actions {
         window_action(s, a);
     }
-    if let Err(e) = frame(s, f64::from(dt)) {
+    let res = frame(s, f64::from(dt));
+    // The frame's player handle is for that frame only (frame_player).
+    s.frame_pl = None;
+    if let Err(e) = res {
         if s.errors.insert(e.clone()) {
             log!("[belt] {e} (from Rust)\n");
         }
     }
+}
+/// PlayerPuppet.OnDetach: drop all cached garment, prop, grenade and blackboard handles before the old world tears down.
+pub(in crate::mechanics) fn detach() {
+    let mut dropped = None;
+    {
+        let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = guard.as_mut() {
+            let comps = std::mem::take(&mut s.comps);
+            let belt_parts = s.belt_parts.take();
+            let psm = std::mem::replace(&mut s.psm, Handle::null());
+            let slots_comp = std::mem::replace(&mut s.slots_comp, Handle::null());
+            let frame_pl = s.frame_pl.take();
+            let grab = std::mem::take(&mut s.grab);
+            let mut prop_handles = Vec::new();
+            for p in &mut s.props {
+                prop_handles.push(std::mem::replace(&mut p.obj, Handle::null()));
+                prop_handles.push(std::mem::replace(&mut p.mesh, Handle::null()));
+                prop_handles.push(std::mem::replace(&mut p.glow_comp, Handle::null()));
+                p.obj_at = None;
+                p.claim_at = None;
+                p.placed = None;
+            }
+            memo_drop(s);
+            dropped = Some((comps, belt_parts, psm, slots_comp, frame_pl, grab, prop_handles));
+        }
+    }
+    drop(dropped);
 }
 /// The mod's onShutdown: the grenade let go, the throw slot cleared.
 pub(in crate::mechanics) fn shutdown() {
@@ -2441,6 +2560,10 @@ pub(in crate::mechanics) fn set_shell_taken(on: bool, side: i32) {
 pub(in crate::mechanics) fn mag_key() -> i32 {
     PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).mag_key
 }
+pub(in crate::mechanics) fn mag_key_name() -> Option<&'static str> {
+    let k = mag_key();
+    (k >= 0).then(|| WEAPON_MAG.get(k as usize).copied()).flatten()
+}
 pub(in crate::mechanics) fn mag_dist(side: i32) -> f32 {
     PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).mag_d[side.clamp(0, 1) as usize]
 }
@@ -2449,6 +2572,15 @@ pub(in crate::mechanics) fn shell_dist(side: i32) -> f32 {
 }
 pub(in crate::mechanics) fn reach_radius_published() -> f32 {
     PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).radius
+}
+pub(in crate::mechanics) const SHELL_REACH_MUL: f32 = 2.60;
+pub(in crate::mechanics) const SHELL_REACH_MIN_M: f32 = 0.44;
+pub(in crate::mechanics) fn is_shell_belt_host(name: &str) -> bool {
+    name.starts_with("ucbeltammo_shell") || name == "ucbeltmag_satara" || name == "ucbeltmag_palica"
+}
+/// Generous reach radius for grabbing shotgun shells from the belt (2.6x standard, min 44 cm).
+pub(in crate::mechanics) fn shell_reach_radius() -> f32 {
+    (reach_radius_published() * SHELL_REACH_MUL).max(SHELL_REACH_MIN_M)
 }
 
 // ---------------------------------------------------------------- the CET overlay's window (dev_windows.rs)
@@ -2640,47 +2772,47 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
             s.grab.host.as_deref().unwrap_or("-"),
             s.grab.slot.as_deref().unwrap_or("-")
         ));
-        if w::header("как граната сидит в руке") {
+        if w::header("grenade hold pose") {
             let kind = s.grab.kind().map(str::to_string);
             let hold = per_kind(doc, kind.as_deref(), "grenade_hold_kind", "grenade_hold", &["x", "y", "z", "rx", "ry", "rz"]);
-            w::text(&format!("   правится: {}", kind.as_deref().unwrap_or("общая (ничего в руке)")));
-            if w::button("в правую руку") {
+            w::text(&format!("   editing: {}", kind.as_deref().unwrap_or("default (nothing in hand)")));
+            if w::button("right hand") {
                 win.actions.push(Action::Pin(1));
             }
             w::same_line();
-            if w::button("в левую") {
+            if w::button("left hand") {
                 win.actions.push(Action::Pin(0));
             }
             w::same_line();
-            if w::button("убрать") {
+            if w::button("unpin") {
                 win.actions.push(Action::Unpin);
             }
-            w::text(&format!("   закреплена: {}", if s.grab.is_pinned() { "да" } else { "нет" }));
-            jcheck(doc, "чека выдёргивается свободной рукой", "/grenade_pin");
-            jdrag(doc, "preview, м##pin", "/grenade_pin_preview_m", 0.15, 0.005, 0.05, 0.50, "%.3f");
-            jdrag(doc, "захват, м##pin", "/grenade_pin_grip_m", 0.08, 0.005, 0.02, 0.40, "%.3f");
-            jdrag(doc, "выход чеки, м##pin", "/grenade_pin_slide_m", 0.01, 0.001, 0.000, 0.05, "%.4f");
+            w::text(&format!("   pinned: {}", if s.grab.is_pinned() { "yes" } else { "no" }));
+            jcheck(doc, "pull pin with free hand", "/grenade_pin");
+            jdrag(doc, "preview, m##pin", "/grenade_pin_preview_m", 0.15, 0.005, 0.05, 0.50, "%.3f");
+            jdrag(doc, "grab, m##pin", "/grenade_pin_grip_m", 0.08, 0.005, 0.02, 0.40, "%.3f");
+            jdrag(doc, "pin slide, m##pin", "/grenade_pin_slide_m", 0.01, 0.001, 0.000, 0.05, "%.4f");
             let axis = per_kind(doc, kind.as_deref(), "grenade_pin_axis_kind", "grenade_pin_axis", &["x", "y", "z"]);
-            w::text(&format!("   направление выхода (куда едет чека) -- {}", kind.as_deref().unwrap_or("по умолчанию")));
+            w::text(&format!("   pin pull axis -- {}", kind.as_deref().unwrap_or("default")));
             for c in ["x", "y", "z"] {
-                jdrag(doc, &format!("выход {c}##pin"), &format!("{axis}/{c}"), 0.0, 0.01, -1.0, 1.0, "%.3f");
+                jdrag(doc, &format!("pull {c}##pin"), &format!("{axis}/{c}"), 0.0, 0.01, -1.0, 1.0, "%.3f");
             }
             w::separator();
-            jcheck(doc, "триггер прожимает рычаг", "/grenade_lever");
-            jcheck(doc, "не стрелять, пока граната в руке", "/grenade_trigger_block");
-            jdrag(doc, "скорость прожатия##lev", "/grenade_lever_speed", 8.0, 0.5, 1.0, 30.0, "%.1f");
-            jdrag(doc, "раскрытие рычага##lev", "/grenade_lever_open", -1.0, 0.05, -2.0, 0.0, "%.2f");
+            jcheck(doc, "trigger presses spoon lever", "/grenade_lever");
+            jcheck(doc, "block firing while holding grenade", "/grenade_trigger_block");
+            jdrag(doc, "lever press speed##lev", "/grenade_lever_speed", 8.0, 0.5, 1.0, 30.0, "%.1f");
+            jdrag(doc, "lever release angle##lev", "/grenade_lever_open", -1.0, 0.05, -2.0, 0.0, "%.2f");
             w::separator();
-            jcheck(doc, "бросок: отпустить грип с выдернутой чекой", "/grenade_throw");
-            w::text("   1.0 = ровно как кисть,  3.5 = как кидает игра (19-25 м/с)");
-            jdrag(doc, "сила броска##thr", "/grenade_throw_gain", 1.0, 0.05, 0.2, 5.0, "%.2f");
-            jdrag(doc, "мин, м/с##thr", "/grenade_throw_min", 0.0, 0.1, 0.0, 10.0, "%.1f");
-            jdrag(doc, "макс, м/с##thr", "/grenade_throw_max", 30.0, 0.5, 5.0, 60.0, "%.1f");
-            jdrag(doc, "окно пика, с##thr", "/grenade_throw_window", 0.2, 0.01, 0.05, 0.60, "%.2f");
-            jcheck(doc, "списывать гранату из инвентаря", "/grenade_throw_consume");
-            w::text(&format!("   гранат в инвентаре: {}", s.state.gcount.map_or("-".into(), |c| c.to_string())));
+            jcheck(doc, "throw: release grip with pin pulled", "/grenade_throw");
+            w::text("   1.0 = raw hand velocity,  3.5 = native throw speed (19-25 m/s)");
+            jdrag(doc, "throw gain##thr", "/grenade_throw_gain", 1.0, 0.05, 0.2, 5.0, "%.2f");
+            jdrag(doc, "min, m/s##thr", "/grenade_throw_min", 0.0, 0.1, 0.0, 10.0, "%.1f");
+            jdrag(doc, "max, m/s##thr", "/grenade_throw_max", 30.0, 0.5, 5.0, 60.0, "%.1f");
+            jdrag(doc, "peak window, s##thr", "/grenade_throw_window", 0.2, 0.01, 0.05, 0.60, "%.2f");
+            jcheck(doc, "consume grenade from inventory", "/grenade_throw_consume");
+            w::text(&format!("   grenades in inventory: {}", s.state.gcount.map_or("-".into(), |c| c.to_string())));
             w::separator();
-            jcheck(doc, "звуки гранаты", "/grenade_sound");
+            jcheck(doc, "grenade sounds", "/grenade_sound");
             for k in ["grab", "pin", "lever", "leverOff", "throw", "stow"] {
                 let key = format!("/grenade_snd_{k}");
                 let mut name = doc.pointer(&key).and_then(J::as_str).unwrap_or("").to_string();
@@ -2692,16 +2824,16 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
                     win.actions.push(Action::Play(name));
                 }
             }
-            jdrag(doc, "рывок сверх упора, м##pin", "/grenade_pin_pull_m", 0.05, 0.005, 0.01, 0.30, "%.3f");
-            jdrag(doc, "рывок, м/с##pin", "/grenade_pin_speed", 0.5, 0.05, 0.0, 6.0, "%.2f");
+            jdrag(doc, "pull past stop, m##pin", "/grenade_pin_pull_m", 0.05, 0.005, 0.01, 0.30, "%.3f");
+            jdrag(doc, "pull speed, m/s##pin", "/grenade_pin_speed", 0.5, 0.05, 0.0, 6.0, "%.2f");
             let off = per_kind(doc, kind.as_deref(), "grenade_pin_off_kind", "grenade_pin_off", &["x", "y", "z"]);
-            w::text(&format!("   точка хвата (где встаёт рука) -- {}", kind.as_deref().unwrap_or("по умолчанию")));
+            w::text(&format!("   pin grab point -- {}", kind.as_deref().unwrap_or("default")));
             for c in ["x", "y", "z"] {
-                jdrag(doc, &format!("хват {c}##pin"), &format!("{off}/{c}"), 0.0, 0.002, -0.10, 0.10, "%.4f");
+                jdrag(doc, &format!("grab {c}##pin"), &format!("{off}/{c}"), 0.0, 0.002, -0.10, 0.10, "%.4f");
             }
             let line = |doc: &J, name: &str, off: &str, axis: &str| {
                 format!(
-                    "pin {name}  хват {:.4} {:.4} {:.4}   выход {:.3} {:.3} {:.3}",
+                    "pin {name}  grab {:.4} {:.4} {:.4}   pull {:.3} {:.3} {:.3}",
                     jf(doc, &format!("{off}/x"), 0.0),
                     jf(doc, &format!("{off}/y"), 0.0),
                     jf(doc, &format!("{off}/z"), 0.0),
@@ -2710,11 +2842,11 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
                     jf(doc, &format!("{axis}/z"), 0.0)
                 )
             };
-            if w::small("в лог##pin") {
+            if w::small("log##pin") {
                 log!("[belt] {} (from Rust)\n", line(doc, kind.as_deref().unwrap_or("default"), &off, &axis));
             }
             w::same_line();
-            if w::small("все в лог##pin") {
+            if w::small("log all##pin") {
                 let kinds: Vec<String> = doc.get("grenade_pin_off_kind").and_then(J::as_object).map(|o| o.keys().cloned().collect()).unwrap_or_default();
                 for k in kinds {
                     let a = if doc.pointer(&format!("/grenade_pin_axis_kind/{k}")).is_some() { format!("/grenade_pin_axis_kind/{k}") } else { "/grenade_pin_axis".into() };
@@ -2737,7 +2869,7 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
                 }
             }
             w::same_line();
-            if w::button("в лог##gh") {
+            if w::button("log##gh") {
                 let g = |c: &str| jf(doc, &format!("{hold}/{c}"), 0.0);
                 log!("[belt] grenade_hold  {:.4} {:.4} {:.4}   {:.1} {:.1} {:.1} (from Rust)\n", g("x"), g("y"), g("z"), g("rx"), g("ry"), g("rz"));
             }
@@ -2752,10 +2884,10 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
         ));
         jdrag(doc, "radius##hl", "/highlight_radius_m", 0.17, 0.005, 0.03, 0.40, "%.3f");
         jdrag(doc, "x crouched##hl", "/crouch_reach_scale", 1.5, 0.05, 1.0, 3.0, "%.2f");
-        w::text("точка на руке: костяшка среднего пальца + смещение в осях ладони (м)");
-        jdrag(doc, "поперёк ладони##hoff", "/highlight_hand_off/x", 0.0, 0.002, -0.20, 0.20, "%.3f");
-        jdrag(doc, "вдоль пальцев##hoff", "/highlight_hand_off/y", 0.0, 0.002, -0.20, 0.20, "%.3f");
-        jdrag(doc, "из ладони##hoff", "/highlight_hand_off/z", 0.0, 0.002, -0.20, 0.20, "%.3f");
+        w::text("hand reference point: middle knuckle + palm-frame offset (m)");
+        jdrag(doc, "across palm##hoff", "/highlight_hand_off/x", 0.0, 0.002, -0.20, 0.20, "%.3f");
+        jdrag(doc, "along fingers##hoff", "/highlight_hand_off/y", 0.0, 0.002, -0.20, 0.20, "%.3f");
+        jdrag(doc, "out of palm##hoff", "/highlight_hand_off/z", 0.0, 0.002, -0.20, 0.20, "%.3f");
         if w::small("0##hoff") {
             for c in ["x", "y", "z"] {
                 *slot_at(doc, &format!("/highlight_hand_off/{c}")) = J::from(0.0);
@@ -2786,13 +2918,13 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
         }
         w::separator();
         let fem = s.body_tag == Some("wa");
-        w::text(if fem { "тело: женское (i1_016_wa_belt__police_eq)" } else { "тело: мужское (куски i1_016_ma_belt__police*)" });
+        w::text(if fem { "body: female (i1_016_wa_belt__police_eq)" } else { "body: male (pieces i1_016_ma_belt__police*)" });
         let aio_key = if fem { "/belt_all_in_one_female" } else { "/belt_all_in_one" };
         let mut aio = doc.pointer(aio_key) != Some(&J::Bool(false));
-        if w::checkbox("пояс целиком (с подсумками)", &mut aio) {
+        if w::checkbox("full belt (with pouches)", &mut aio) {
             *slot_at(doc, aio_key) = J::Bool(aio);
         }
-        w::text("отдельные куски (галка = показать)");
+        w::text("individual pieces (check = show)");
         let pieces = if fem { "/belt_pieces_female" } else { "/belt_pieces" };
         if !doc.pointer(pieces).is_some_and(J::is_object) {
             *slot_at(doc, pieces) = J::Object(serde_json::Map::new());
@@ -2809,8 +2941,8 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
             }
             shown += usize::from(on);
         }
-        w::text(&format!("   включено кусков: {shown}   компонентов найдено: {}", s.belt_parts.as_ref().map_or(0, HashMap::len)));
-        if w::small("голый ремень##piece") {
+        w::text(&format!("   pieces enabled: {shown}   components found: {}", s.belt_parts.as_ref().map_or(0, HashMap::len)));
+        if w::small("bare strap##piece") {
             for k in BELT_PIECES {
                 *slot_at(doc, &format!("{pieces}/{k}")) = J::Bool(false);
             }
@@ -2823,19 +2955,19 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
             }
         }
         w::same_line();
-        if w::small("вернуть как было##piece") {
+        if w::small("restore defaults##piece") {
             for k in BELT_PIECES {
                 *slot_at(doc, &format!("{pieces}/{k}")) = J::Bool(false);
             }
             *slot_at(doc, aio_key) = J::Bool(true);
         }
         w::same_line();
-        if w::small("в лог##piece") {
+        if w::small("log##piece") {
             let on: Vec<&str> = BELT_PIECES.iter().copied().filter(|k| doc.pointer(&format!("{pieces}/{k}")) == Some(&J::Bool(true))).collect();
-            log!("[belt] belt pieces: целиком={}, куски [{}] (from Rust)\n", doc.pointer("/belt_all_in_one") != Some(&J::Bool(false)), on.join(","));
+            log!("[belt] belt pieces: all_in_one={}, pieces [{}] (from Rust)\n", doc.pointer("/belt_all_in_one") != Some(&J::Bool(false)), on.join(","));
         }
         w::separator();
-        w::text("куски пояса (галка = спрятать)");
+        w::text("belt mesh chunks (check = hide)");
         let chunks = if fem { "/belt_chunk_off_female" } else { "/belt_chunk_off" };
         if !doc.pointer(chunks).is_some_and(J::is_array) {
             *slot_at(doc, chunks) = J::Array(Vec::new());
@@ -2854,15 +2986,15 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
             changed |= w::checkbox(&format!("{i}##chunk"), h);
         }
         let mask: u64 = (0..32).filter(|&i| !hidden[i]).map(|i| 1u64 << i).sum();
-        w::text(&format!("   маска: {mask}"));
-        if w::small("все видны##chunk") {
+        w::text(&format!("   mask: {mask}"));
+        if w::small("show all##chunk") {
             hidden = [false; 32];
             changed = true;
         }
         w::same_line();
-        if w::small("в лог##chunk") {
+        if w::small("log##chunk") {
             let hid: Vec<String> = (0..32).filter(|&i| hidden[i]).map(|i| i.to_string()).collect();
-            log!("[belt] belt chunks: маска {mask}, спрятаны [{}] (from Rust)\n", hid.join(","));
+            log!("[belt] belt chunks: mask {mask}, hidden [{}] (from Rust)\n", hid.join(","));
         }
         if changed {
             *slot_at(doc, chunks) = J::Array(hidden.iter().map(|&h| J::Bool(h)).collect());
@@ -2920,7 +3052,7 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
                 w::separator();
             }
             w::text(&format!("plane: player={}", s.plane_val.map_or("nil".into(), |v| v.to_string())));
-            if w::header("положение элементов пояса") {
+            if w::header("belt element offsets") {
                 let mut names: Vec<String> = s.comps.keys().filter(|nm| !nm.ends_with("_lit") && offset_group(nm).is_none()).cloned().collect();
                 names.sort();
                 // what is worn first (the belt's dressed hosts), then the rest
@@ -2930,14 +3062,14 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
                 let names = live;
                 let count = |p: &str| names.iter().filter(|x| x.starts_with(p)).count();
                 w::text(&format!(
-                    "в списке {}: гранат {}, магазинов {}, патронов {}, на теле {live_count}",
+                    "listed {}: grenades {}, mags {}, ammo {}, worn {live_count}",
                     names.len(),
                     count("ucbeltgrenade"),
                     count("ucbeltmag_"),
                     count("ucbeltammo_")
                 ));
-                w::input("фильтр##off", &mut win.filter, 64);
-                for (label, f) in [("всё##offfilter", "ucbelt"), ("на теле##offfilter", ""), ("маг##offfilter", "ucbeltmag_"), ("гран##offfilter", "ucbeltgrenade"), ("патр##offfilter", "ucbeltammo_")] {
+                w::input("filter##off", &mut win.filter, 64);
+                for (label, f) in [("all##offfilter", "ucbelt"), ("worn##offfilter", ""), ("mag##offfilter", "ucbeltmag_"), ("gren##offfilter", "ucbeltgrenade"), ("ammo##offfilter", "ucbeltammo_")] {
                     if f != "ucbelt" {
                         w::same_line();
                     }
@@ -2945,8 +3077,8 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
                         win.filter = f.to_string();
                     }
                 }
-                w::text(&format!("фильтр = [{}]", win.filter));
-                if w::small("в лог##offlist") {
+                w::text(&format!("filter = [{}]", win.filter));
+                if w::small("log##offlist") {
                     log!("[belt] offsets list: {} (from Rust)\n", names.join(", "));
                 }
                 let table = if fem && doc.get("offsets_female").is_some_and(J::is_object) { "/offsets_female" } else { "/offsets" };
@@ -2957,7 +3089,7 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
                     }
                     let o = format!("{table}/{nm}");
                     let tuned = ["x", "y", "z", "rx", "ry", "rz"].iter().map(|c| jf(doc, &format!("{o}/{c}"), 0.0).abs()).sum::<f64>() > 1e-6;
-                    w::text(&format!("{nm}{}{}", if i < live_count { "  <- на теле" } else { "" }, if tuned { "  *" } else { "" }));
+                    w::text(&format!("{nm}{}{}", if i < live_count { "  <- worn" } else { "" }, if tuned { "  *" } else { "" }));
                     for (c, label, speed, lo, hi, fmt) in [
                         ("x", "x", 0.002, -0.6, 0.6, "%.4f"),
                         ("y", "y", 0.002, -0.6, 0.6, "%.4f"),
@@ -2975,13 +3107,13 @@ pub(in crate::mechanics) fn dev_window(frame: [f32; 2]) {
                     }
                     w::separator();
                 }
-                if w::button("записать offsets.json") {
+                if w::button("save offsets.json") {
                     let n = write_offset_file("offsets.json", doc.get("offsets").unwrap_or(&J::Null));
                     let nf = write_offset_file("offsets_female.json", doc.get("offsets_female").unwrap_or(&J::Null));
                     log!("[belt] offsets written ({n} male, {nf} female) (from Rust)\n");
                 }
                 w::same_line();
-                if w::button("напечатать всё в лог") {
+                if w::button("print all to log") {
                     for nm in &names {
                         let g = |c: &str| jf(doc, &format!("/offsets/{nm}/{c}"), 0.0);
                         let q = euler_quat(g("rx"), g("ry"), g("rz"));

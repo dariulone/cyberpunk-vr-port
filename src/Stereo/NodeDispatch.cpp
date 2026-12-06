@@ -270,7 +270,7 @@ const uint32_t kRenderMaskCount =
 // where the head is standing and pointing, and grass is not in it.
 #if !CVR_RUST_VRIK   // defined in Rust: rust/crates/cvr-render/src/render_moved_exports.rs
 extern "C" __declspec(dllexport) uint32_t CyberpunkVR_RenderMaskGrant =
-    (1u << 0) | (1u << 1) | (1u << 11);
+    (1u << 0) | (1u << 1) | (1u << 11) | (1u << 20);
 #endif
 #if CVR_RUST_VRIK
 // Defined in Rust: rust/crates/cvr-render/src/render_moved_exports.rs.

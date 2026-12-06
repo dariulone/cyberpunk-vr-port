@@ -914,65 +914,77 @@ unsafe fn dump_shapes(sc: P, p: &[f32; 3], origin: &[f32; 3]) {
         }
         let user = user_of(a);
         let global = global_pose(a);
-        let mut list = [core::ptr::null_mut(); 16];
-        let n = px::shapes(a, &mut list);
-        for &sh in list.iter().take(n.min(16) as usize) {
-            if said > 160 {
+        // Paginate up to 8192 shapes so baked worldCookedCollisionNode actors aren't truncated at 16!
+        let mut start = 0u32;
+        while start < 8192 && said <= 160 {
+            let mut list = [core::ptr::null_mut(); 64];
+            let n = at::<unsafe extern "C" fn(P, *mut P, u32, u32) -> u32>(a, px::GET_SHAPES)(a, list.as_mut_ptr(), 64, start);
+            start += n;
+            for &sh in list.iter().take(n as usize) {
+                if said > 160 {
+                    break;
+                }
+                let mut local = PxTransform::default();
+                at::<unsafe extern "C" fn(P, *mut PxTransform)>(sh, px::SHAPE_GET_LOCAL_POSE)(sh, &mut local);
+                let lp = qrot(&global.q, &local.p);
+                let wp = [global.p[0] + lp[0] + origin[0], global.p[1] + lp[1] + origin[1], global.p[2] + lp[2] + origin[2]];
+                let off = ((wp[0] - origin[0] - p[0]).powi(2) + (wp[1] - origin[1] - p[1]).powi(2) + (wp[2] - origin[2] - p[2]).powi(2)).sqrt();
+                let geom = px::geometry_type(sh);
+                let mut g = [0.0f32; 4];
+                if geom == px::GEOM_BOX {
+                    if let Some(bx) = px::box_geometry(sh) {
+                        g[..3].copy_from_slice(&bx.half);
+                    }
+                }
+                if geom == px::GEOM_SPHERE {
+                    if let Some(sp) = px::sphere(sh) {
+                        g[0] = sp.radius;
+                    }
+                }
+                if geom == px::GEOM_CAPSULE {
+                    if let Some(c) = px::capsule(sh) {
+                        g[0] = c.radius;
+                        g[1] = c.half_height;
+                    }
+                }
+                let max_ext = g[0].max(g[1]).max(g[2]).max(0.5);
+                if off > 1.8 + max_ext && geom < 4 {
+                    continue;
+                }
+                let sflags = shape_flags(sh);
+                let w = px::sim_filter(sh);
+                said += 1;
+                cvr_host::log!(
+                    "[physhands] shape: actor {:p} {}{} {:.1} kg user {:016x}; geometry {} ({:.3} {:.3} {:.3}) at ({:.3} {:.3} {:.3}), {:.2} m off; flags {:02x} group {:08x}{:08x} mask {:08x}{:08x}\n",
+                    a,
+                    if kind == 0 {
+                        "static"
+                    } else if kinematic {
+                        "kinematic"
+                    } else {
+                        "dynamic"
+                    },
+                    if kind == 4 { " (articulation link)" } else { "" },
+                    mass,
+                    user,
+                    geom,
+                    g[0],
+                    g[1],
+                    g[2],
+                    wp[0],
+                    wp[1],
+                    wp[2],
+                    off,
+                    sflags,
+                    w[1],
+                    w[0],
+                    w[3],
+                    w[2]
+                );
+            }
+            if n < 64 {
                 break;
             }
-            let sflags = shape_flags(sh);
-            let w = px::sim_filter(sh);
-            let geom = px::geometry_type(sh);
-            let mut g = [0.0f32; 4];
-            if geom == px::GEOM_BOX {
-                if let Some(bx) = px::box_geometry(sh) {
-                    g[..3].copy_from_slice(&bx.half);
-                }
-            }
-            if geom == px::GEOM_SPHERE {
-                if let Some(sp) = px::sphere(sh) {
-                    g[0] = sp.radius;
-                }
-            }
-            if geom == px::GEOM_CAPSULE {
-                if let Some(c) = px::capsule(sh) {
-                    g[0] = c.radius;
-                    g[1] = c.half_height;
-                }
-            }
-            let mut local = PxTransform::default();
-            at::<unsafe extern "C" fn(P, *mut PxTransform)>(sh, px::SHAPE_GET_LOCAL_POSE)(sh, &mut local);
-            let lp = qrot(&global.q, &local.p);
-            let wp = [global.p[0] + lp[0] + origin[0], global.p[1] + lp[1] + origin[1], global.p[2] + lp[2] + origin[2]];
-            said += 1;
-            let off = ((wp[0] - origin[0] - p[0]).powi(2) + (wp[1] - origin[1] - p[1]).powi(2) + (wp[2] - origin[2] - p[2]).powi(2)).sqrt();
-            cvr_host::vlog!(
-                "[physhands] shape: actor {:p} {}{} {:.1} kg user {:016x}; geometry {} ({:.3} {:.3} {:.3}) at ({:.3} {:.3} {:.3}), {:.2} m off; flags {:02x} group {:08x}{:08x} mask {:08x}{:08x}\n",
-                a,
-                if kind == 0 {
-                    "static"
-                } else if kinematic {
-                    "kinematic"
-                } else {
-                    "dynamic"
-                },
-                if kind == 4 { " (articulation link)" } else { "" },
-                mass,
-                user,
-                geom,
-                g[0],
-                g[1],
-                g[2],
-                wp[0],
-                wp[1],
-                wp[2],
-                off,
-                sflags,
-                w[1],
-                w[0],
-                w[3],
-                w[2]
-            );
         }
     };
     let count = px::scene_actors(sc, 1 | 2, &mut listed, 0).min(MOST_LISTED as u32);
@@ -987,7 +999,19 @@ unsafe fn dump_shapes(sc: P, p: &[f32; 3], origin: &[f32; 3]) {
             one(member);
         }
     }
-    cvr_host::vlog!("[physhands] shapes round ({:.2} {:.2} {:.2}): {} listed (of {} actors, {} aggregates)\n", p[0] + origin[0], p[1] + origin[1], p[2] + origin[2], said, count, ag);
+    cvr_host::log!(
+        "[physhands] shapes round ({:.2} {:.2} {:.2}): {} listed (of {} actors, {} aggregates) | hand_filter mask={:08x}{:08x} static_mask={:08x}{:08x}\n",
+        p[0] + origin[0],
+        p[1] + origin[1],
+        p[2] + origin[2],
+        said,
+        count,
+        ag,
+        hand_filter[3],
+        hand_filter[2],
+        hand_filter_static[3],
+        hand_filter_static[2],
+    );
 }
 
 pub unsafe fn test_stack_step(sc: P, origin: &[f32; 3], dt: f32) {

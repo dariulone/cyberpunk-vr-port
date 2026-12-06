@@ -40,9 +40,27 @@ fn measure() -> Result<(f64, &'static str), String> {
     if player.is_null() || !prompt_visible()? {
         return Ok((0.0, "none"));
     }
-    let Some((o, f4)) = view::camera()? else { return Ok((0.0, "none")) };
-    let f = view::v3(f4);
-    // 1. The object the interaction system is looking at.
+    let Some((o, f_cam, up_cam)) = view::camera_axes()? else { return Ok((0.0, "none")) };
+    let (tangent_y, _) = cvr_xr::gaze::read();
+    let ty = f64::from(tangent_y);
+    let f = if ty.is_finite() && ty.abs() > 1e-6 {
+        view::norm([f_cam[0] + up_cam[0] * ty, f_cam[1] + up_cam[1] * ty, f_cam[2] + up_cam[2] * ty]).unwrap_or(f_cam)
+    } else {
+        f_cam
+    };
+    // 1. The first static surface straight ahead (prevents huge multi-meter bosses like Chimera whose root sits
+    // 6-7 m below their roof from pushing the interaction/finisher prompt underground, Issue #357).
+    let sq_held = super::game_system("GetSpatialQueriesSystem");
+    let sq = sq_held.instance;
+    let static_d = if !sq.is_null() {
+        let end: V3 = [o[0] + f[0] * MAX_RAY, o[1] + f[1] * MAX_RAY, o[2] + f[2] * MAX_RAY];
+        view::raycast(sq, "SyncRaycastByCollisionGroup", o, end, "Static", &[Value::Bool(false), Value::Bool(false)])?
+            .map(|p| view::depth(p, o, f))
+            .filter(|&d| d > 0.2)
+    } else {
+        None
+    };
+    // 2. The object the interaction system is looking at (clamped by static surface depth when nearer).
     let targeting_held = super::game_system("GetTargetingSystem");
     let targeting = targeting_held.instance;
     if !targeting.is_null() {
@@ -54,22 +72,16 @@ fn measure() -> Result<(f64, &'static str), String> {
             let p = unsafe { method::<[f32; 4]>(object.instance, "GetWorldPosition", &[]) }.ok_or("GetWorldPosition failed")?;
             let d = view::depth(view::v3(p), o, f);
             if d > 0.2 && d < 20.0 {
-                return Ok((d, "look-at object"));
+                let chosen = match static_d {
+                    Some(sd) if sd + 0.35 < d => sd,
+                    _ => d,
+                };
+                return Ok((chosen, "look-at object"));
             }
         }
     }
-    // 2. The first static surface straight ahead.
-    let sq_held = super::game_system("GetSpatialQueriesSystem");
-    let sq = sq_held.instance;
-    if sq.is_null() {
-        return Ok((0.0, "none"));
-    }
-    let end: V3 = [o[0] + f[0] * MAX_RAY, o[1] + f[1] * MAX_RAY, o[2] + f[2] * MAX_RAY];
-    if let Some(p) = view::raycast(sq, "SyncRaycastByCollisionGroup", o, end, "Static", &[Value::Bool(false), Value::Bool(false)])? {
-        let d = view::depth(p, o, f);
-        if d > 0.2 {
-            return Ok((d, "static surface"));
-        }
+    if let Some(d) = static_d {
+        return Ok((d, "static surface"));
     }
     Ok((0.0, "none"))
 }

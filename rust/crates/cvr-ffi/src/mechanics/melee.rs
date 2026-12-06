@@ -232,6 +232,11 @@ pub(super) struct Combat {
 // SAFETY: the handles are made, used and dropped on the game's main thread (the hooks, the mechanics' tick).
 unsafe impl Send for Combat {}
 static COMBAT: Mutex<Option<Combat>> = Mutex::new(None);
+/// PlayerPuppet.OnDetach: drop all cached melee weapon/attack handles before the old world tears down.
+pub(in crate::mechanics) fn detach() {
+    let old = COMBAT.lock().unwrap_or_else(|p| p.into_inner()).take();
+    drop(old);
+}
 /// The state of `pl` (made anew for another player), the lock released before `f`'s engine calls only when `f` takes
 /// care: the closures here read and write fields, the engine calls happen outside.
 pub(super) fn with<T>(pl: &Handle, f: impl FnOnce(&mut Combat) -> T) -> T {
@@ -1208,7 +1213,10 @@ pub(super) fn self_test(dt: f64) {
     thread_local! {
         static T: std::cell::Cell<(f64, u32, usize)> = const { std::cell::Cell::new((0.0, 0, 0)) };
     }
-    if std::env::var_os("CVR_MELEE_TEST").is_none() {
+    // the switch read once, at the first tick (it is inherited at launch: set it before the game starts); this runs
+    // every frame, and each read took the environment's lock and scanned its block for nothing
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_MELEE_TEST").is_some()) {
         return;
     }
     let pl = super::belt::player();
@@ -1275,4 +1283,335 @@ pub(super) fn self_test(dt: f64) {
         next = 3;
     }
     T.with(|c| c.set((t, next, first)));
+}
+
+// ---------------------------------------------------------------- firearm melee & thrown-firearm impacts (Items #13 & #14)
+
+/// Resolve a firearm's own `QuickMelee` attack record (`weapon.GetAttacks()` where `AttackType == QuickMelee`),
+/// falling back to TweakDB `Attacks.QuickMelee` so both equipped bash strikes and thrown weapons whose `WeaponObject`
+/// was unequipped mid-flight deal native QuickMelee damage.
+pub(super) fn quick_melee_record(weapon: &Handle) -> Handle {
+    if !weapon.is_null() && r::is_a(weapon, "WeaponObject") {
+        if let Some(all) = rt::call(weapon, "GetAttacks", &[]) {
+            for x in r::items(&Val::of(&all)) {
+                let h = x.handle();
+                if !h.is_null() && r::is_a(&h, "Attack_GameEffect") {
+                    let rec = r::o(&h, "GetRecord", &[]);
+                    let at = r::o(&rec, "AttackType", &[]);
+                    let name = rt::call(&at, "Name", &[])
+                        .map(|o| Val::of(&o).text())
+                        .unwrap_or_default();
+                    if name == "QuickMelee" {
+                        return rec;
+                    }
+                }
+            }
+        }
+    }
+    let tid = red4ext_abi::tweakdbid::from_name("Attacks.QuickMelee");
+    let rec = rt::static_obj("TweakDBInterface", "GetAttackRecord", &[A::Name(tid)]);
+    if !rec.is_null() {
+        return rec;
+    }
+    rt::static_obj("TweakDBInterface", "GetRecord", &[A::Name(tid)])
+}
+
+/// Map a world impact travel direction against an NPC's world forward vector to Cyberpunk's `AnimFeature_HitReactionsData`
+/// `hitDirection` integer convention (`1=Left, 2=Back, 3=Right, 4=Front`).
+pub(super) fn hit_direction_int(travel: V3, npc_fwd: V3) -> i32 {
+    let fl = (npc_fwd[0] * npc_fwd[0] + npc_fwd[1] * npc_fwd[1]).sqrt();
+    let (fx, fy) = if fl > 1e-5 { (npc_fwd[0] / fl, npc_fwd[1] / fl) } else { (0.0, 1.0) };
+    // Cyberpunk +X right, +Y fwd, +Z up -> right = (fy, -fx).
+    let (rx, ry) = (fy, -fx);
+    let df = travel[0] * fx + travel[1] * fy;
+    let dr = travel[0] * rx + travel[1] * ry;
+    if df.abs() >= dr.abs() {
+        if df <= 0.0 { 4 /* Front */ } else { 2 /* Back */ }
+    } else if dr >= 0.0 {
+        1 /* Left (hit flying toward NPC's right came from their left) */
+    } else {
+        3 /* Right (hit flying toward NPC's left came from their right) */
+    }
+}
+
+/// Classify a hit on an NPC into `(EAIHitBodyPart id 1..6, is_leg)` using `HitShapeUserDataBase.GetHitReactionZone`
+/// when available, with a live feet-height fallback (`z < hips +0.90m` -> leg, `>= 1.48m` -> head, else torso).
+pub(super) fn classify_hit_zone(hit_shape_ud: &Handle, hit_pos: V3, npc: &Handle) -> (i32, bool) {
+    if !hit_shape_ud.is_null() && r::is_a(hit_shape_ud, "HitShapeUserDataBase") {
+        let zone = rt::static_num("HitShapeUserDataBase", "GetHitReactionZone", &[A::H(hit_shape_ud)]).unwrap_or(-1.0) as i32;
+        match zone {
+            0 => return (1, false),          // Head
+            1 | 2 | 3 => return (2, false),  // ChestLeft / ArmLeft / HandLeft -> LeftTorso
+            4 | 5 | 6 => return (3, false),  // ChestRight / ArmRight / HandRight -> RightTorso
+            7 => return (4, false),          // Abdomen -> Belly
+            8 => return (5, true),           // LegLeft
+            9 => return (6, true),           // LegRight
+            _ => {}
+        }
+    }
+    let npc_z = world_pos(npc).map_or(hit_pos[2] - 1.1, |p| p[2]);
+    let rel_z = hit_pos[2] - npc_z;
+    if rel_z >= 1.48 {
+        (1, false)
+    } else if rel_z >= 0.90 {
+        (4, false)
+    } else {
+        (5, true)
+    }
+}
+
+/// Queue a native `ForcedHitReactionEvent` on `npc` so firearm melee strikes and upper-body thrown firearm hits
+/// reliably play directional Stagger reactions (bypassing vanilla `GetReactionType`'s QuickMelee cooldown quirk).
+pub(super) fn queue_forced_reaction(npc: &Handle, hit_type: i32, intensity: i32, hit_source: i32, body_part: i32, hit_dir: i32) {
+    if npc.is_null() || r::b(npc, "IsDead", &[]) {
+        return;
+    }
+    let ev = super::lobby_ink::new("ForcedHitReactionEvent");
+    if ev.is_null() {
+        return;
+    }
+    r::hset(&ev, "hitIntensity", f64::from(intensity));
+    r::hset(&ev, "hitSource", f64::from(hit_source));
+    r::hset(&ev, "hitType", f64::from(hit_type));
+    r::hset(&ev, "hitBodyPart", f64::from(body_part));
+    r::hset(&ev, "hitDirection", f64::from(hit_dir));
+    r::hset(&ev, "hitNpcMovementSpeed", -1.0);
+    r::hset(&ev, "hitNpcMovementDirection", -1.0);
+    rt::call(npc, "QueueEvent", &[A::H(&ev)]);
+}
+
+/// Check if an NPC is a valid living non-friendly target for firearm melee / thrown-weapon hits.
+fn eligible_npc(e: &Handle) -> bool {
+    !e.is_null()
+        && r::is_a(e, "NPCPuppet")
+        && r::b(e, "IsActive", &[])
+        && !r::b(e, "IsDead", &[])
+        && !r::b(e, "IsDefeated", &[])
+        && !rt::static_call("GameObject", "IsFriendlyTowardsPlayer", &[A::H(e)]).is_some_and(|o| Val::of(&o).bool())
+}
+
+/// Sweep segment `(prev_a..prev_b) -> (cur_a..cur_b)` against nearby living non-friendly `NPCPuppet` hitshapes
+/// (`gameHitRepresentationComponent` via `blade_natives::visit_sweep_contacts`, with a body-cylinder + `"Melee"`
+/// raycast fallback). Returns `(npc, npc_id, hit_pos, hit_normal, body_part_id, is_leg)`.
+pub(super) fn sweep_npc_hit(
+    pl: &Handle,
+    prev_a: V3,
+    prev_b: V3,
+    cur_a: V3,
+    cur_b: V3,
+    pad: f32,
+    max_player_dist: f64,
+    ignore_id: impl Fn(u64) -> bool,
+) -> Option<(Handle, u64, V3, V3, i32, bool)> {
+    let mid = mul(add(cur_a, cur_b), 0.5);
+    let half_seg = dist(cur_a, cur_b) * 0.5 + dist(prev_a, cur_a).max(dist(prev_b, cur_b)) + f64::from(pad) + 1.4;
+    let mut best: Option<(f64, Handle, u64, V3, V3, i32, bool)> = None;
+
+    let ends: [[f32; 3]; 4] = [
+        [prev_a[0] as f32, prev_a[1] as f32, prev_a[2] as f32],
+        [prev_b[0] as f32, prev_b[1] as f32, prev_b[2] as f32],
+        [cur_a[0] as f32, cur_a[1] as f32, cur_a[2] as f32],
+        [cur_b[0] as f32, cur_b[1] as f32, cur_b[2] as f32],
+    ];
+
+    for npc in npcs(pl, max_player_dist) {
+        if !eligible_npc(&npc) {
+            continue;
+        }
+        let id = entity_id(&npc);
+        if id == 0 || ignore_id(id) {
+            continue;
+        }
+        let Some(np) = world_pos(&npc) else { continue };
+        let npc_mid = add(np, [0.0, 0.0, 1.0]);
+        if dist(npc_mid, mid) > half_seg {
+            continue;
+        }
+        let comp = super::blade::hit_representation(&npc);
+        let mut hit_here = false;
+        if !comp.is_null() {
+            let mut local_best: Option<(f64, V3, V3, Handle)> = None;
+            crate::blade_natives::visit_sweep_contacts(
+                comp.instance.cast(),
+                &ends,
+                |obs| {
+                    if obs.hit.depth <= 0.0 {
+                        return;
+                    }
+                    let t = f64::from(obs.hit.time).clamp(0.0, 1.0);
+                    let u = f64::from(obs.hit.fraction).clamp(0.0, 1.0);
+                    let score = t - f64::from(obs.hit.depth) * 0.05;
+                    if local_best.as_ref().is_none_or(|b| score < b.0) {
+                        let p0 = add(prev_a, mul(sub(cur_a, prev_a), t));
+                        let p1 = add(prev_b, mul(sub(cur_b, prev_b), t));
+                        let hp = add(p0, mul(sub(p1, p0), u));
+                        let cen = [f64::from(obs.center[0]), f64::from(obs.center[1]), f64::from(obs.center[2])];
+                        let hn = norm(sub(hp, cen));
+                        let ud = obs.item.user_data_handle();
+                        local_best = Some((score, hp, hn, ud));
+                    }
+                },
+                None,
+                None,
+            );
+            if let Some((score, hp, hn, ud)) = local_best {
+                hit_here = true;
+                let (part, is_leg) = classify_hit_zone(&ud, hp, &npc);
+                let dist_key = dist(prev_a, hp) + score.max(0.0) * 0.01;
+                if best.as_ref().is_none_or(|b| dist_key < b.0) {
+                    best = Some((dist_key, npc.clone(), id, hp, hn, part, is_leg));
+                }
+            }
+        }
+        // Fallback cylinder sweep (legs 0.10..0.90, upper body 0.90..1.72, radius 0.24 + pad) if HitRepresentation had no shapes loaded yet.
+        if !hit_here {
+            let r = 0.24 + f64::from(pad);
+            let mut best_u = f64::MAX;
+            let mut best_hp = [0.0; 3];
+            for step in 0..=4 {
+                let s = f64::from(step) * 0.25;
+                let p0 = add(prev_a, mul(sub(cur_a, prev_a), s));
+                let p1 = add(prev_b, mul(sub(cur_b, prev_b), s));
+                for seg_step in 0..=3 {
+                    let u = f64::from(seg_step) / 3.0;
+                    let q = add(p0, mul(sub(p1, p0), u));
+                    if q[2] >= np[2] + 0.05 && q[2] <= np[2] + 1.75 {
+                        let dxy = ((q[0] - np[0]).powi(2) + (q[1] - np[1]).powi(2)).sqrt();
+                        if dxy <= r && s < best_u {
+                            best_u = s;
+                            best_hp = q;
+                        }
+                    }
+                }
+            }
+            if best_u < f64::MAX {
+                let n = norm([best_hp[0] - np[0], best_hp[1] - np[1], 0.0]);
+                let (part, is_leg) = classify_hit_zone(&Handle::null(), best_hp, &npc);
+                let dist_key = dist(prev_a, best_hp);
+                if best.as_ref().is_none_or(|b| dist_key < b.0) {
+                    best = Some((dist_key, npc.clone(), id, best_hp, n, part, is_leg));
+                }
+            }
+        }
+    }
+    best.map(|(_, npc, id, hp, hn, part, is_leg)| (npc, id, hp, hn, part, is_leg))
+}
+
+/// Dispatch a native QuickMelee `Attack_GameEffect` (dealing game QuickMelee damage, blood/impact FX, and melee stim)
+/// plus guaranteed directional `ForcedHitReactionEvent` Stagger when `stun` is true (always for Item #13 firearm bash,
+/// and for Item #14 thrown firearms hitting upper-body/head — NEVER for leg hits!).
+pub(super) fn firearm_impact_attack(
+    pl: &Handle,
+    weapon: &Handle,
+    npc: &Handle,
+    hit_pos: V3,
+    travel_dir: V3,
+    body_part: i32,
+    stun: bool,
+    is_throw: bool,
+    hit_hands: i32,
+) -> bool {
+    if pl.is_null() || npc.is_null() || r::b(npc, "IsDead", &[]) {
+        return false;
+    }
+    let rec = quick_melee_record(weapon);
+    if rec.is_null() {
+        return false;
+    }
+    let dir = {
+        let n = norm(travel_dir);
+        if len(n) > 0.5 {
+            n
+        } else {
+            super::belt::m::<[f32; 4]>(pl, "GetWorldForward", &[]).map(f3).unwrap_or([0.0, 1.0, 0.0])
+        }
+    };
+    let attack_weapon = if !weapon.is_null() && r::is_a(weapon, "WeaponObject") {
+        weapon.clone()
+    } else {
+        held_item(pl)
+    };
+    let Some(ctx) = r::new_struct("AttackInitContext") else { return false };
+    let cv = r::val(&ctx);
+    r::set_h(&cv, "record", &rec);
+    r::set_h(&cv, "instigator", pl);
+    r::set_h(&cv, "source", pl);
+    if !attack_weapon.is_null() {
+        r::set_h(&cv, "weapon", &attack_weapon);
+    }
+    let att = r::so("IAttack", "Create", &[A::P(r::ptr(&ctx))]);
+    if !r::is_a(&att, "Attack_GameEffect") {
+        return false;
+    }
+    let effect = rt::obj(&att, "PrepareAttack", &[A::H(pl)]);
+    if effect.is_null() {
+        return false;
+    }
+    let start = sub(hit_pos, mul(dir, 0.30));
+    let range = 0.65;
+    if let (Some(data), Some(defs)) = (rt::call(&effect, "GetSharedData", &[]), effect_defs()) {
+        let rtti = red4ext_abi::rtti::RttiSystem::get();
+        let attack_type = rtti
+            .and_then(|rt| rt.get_type(CName::hashed("handle:gameAttack_GameEffect")))
+            .or_else(|| rtti.and_then(|rt| rt.get_type(CName::hashed("handle:IAttack"))));
+        if let Some(ty) = attack_type {
+            if let Some(mut h) = Owned::of_type(ty) {
+                // SAFETY: handle value of its own type, assigned from `att`.
+                unsafe { ty.assign(h.as_mut_ptr().cast(), (&att as *const Handle).cast()) };
+                if let Some(var) = super::menu_rt::variant_of(&h) {
+                    set_effect(&data, &defs, "attack", "SetVariant", A::P(var.as_ptr().cast()));
+                }
+            }
+        }
+        let bx = v4([0.36, 0.36, 0.36], 0.0);
+        let pos = v4(start, 1.0);
+        let fwd = v4(dir, 0.0);
+        set_effect(&data, &defs, "box", "SetVector", A::P(bx.as_ptr().cast()));
+        set_effect(&data, &defs, "duration", "SetFloat", A::N(0.06));
+        set_effect(&data, &defs, "position", "SetVector", A::P(pos.as_ptr().cast()));
+        if let Some(q) = rt::static_call("Quaternion", "BuildFromDirectionVector", &[A::P(fwd.as_ptr().cast())]) {
+            set_effect(&data, &defs, "rotation", "SetQuat", A::P(q.as_ptr().cast()));
+        }
+        set_effect(&data, &defs, "forward", "SetVector", A::P(fwd.as_ptr().cast()));
+        set_effect(&data, &defs, "range", "SetFloat", A::N(range));
+        set_effect(&data, &defs, "meleeCleave", "SetBool", A::B(false));
+        if !attack_weapon.is_null() {
+            let fx = rt::call(&attack_weapon, "GetFxPackageQuickMelee", &[])
+                .or_else(|| rt::call(&attack_weapon, "GetFxPackage", &[]));
+            if let Some(var) = fx.as_ref().and_then(super::menu_rt::variant_of) {
+                set_effect(&data, &defs, "fxPackage", "SetVariant", A::P(var.as_ptr().cast()));
+            }
+        }
+        set_effect(&data, &defs, "playerOwnedWeapon", "SetBool", A::B(true));
+    }
+    let started = r::b(&att, "StartAttack", &[]);
+    // Native melee combat audio & haptics.
+    let sound_ev = if is_throw { "w_feedback_hit_npc" } else { "Quickmelee_guns" };
+    let sound_on = if !is_throw && !attack_weapon.is_null() { &attack_weapon } else { npc };
+    rt::static_call("GameObject", "PlaySound", &[A::H(sound_on), n(sound_ev)]);
+    if hit_hands != 0 {
+        native::<()>("VRHapticEvent", &[Value::Int32(14), Value::Int32(hit_hands)]);
+    }
+    // Guaranteed directional stagger/stun for firearm bash (always) & upper-body/head thrown gun hits (NEVER on legs!).
+    if stun {
+        let npc_fwd = super::belt::m::<[f32; 4]>(npc, "GetWorldForward", &[]).map(f3).unwrap_or([0.0, 1.0, 0.0]);
+        let hit_dir = hit_direction_int(dir, npc_fwd);
+        let hit_source = if is_throw { 0 /* EAIHitSource.Ranged: uses travel vector */ } else { 3 /* EAIHitSource.QuickMelee */ };
+        queue_forced_reaction(npc, 3 /* animHitReactionType.Stagger */, 2 /* Heavy */, hit_source, body_part, hit_dir);
+    }
+    started
+}
+
+#[cfg(test)]
+mod firearm_impact_tests {
+    use super::*;
+
+    #[test]
+    fn hit_direction_maps_front_back_left_right_cleanly() {
+        let npc_fwd = [0.0, 1.0, 0.0]; // facing +Y (right is +X)
+        assert_eq!(hit_direction_int([0.0, -1.0, 0.0], npc_fwd), 4, "into face = Front");
+        assert_eq!(hit_direction_int([0.0, 1.0, 0.0], npc_fwd), 2, "into back = Back");
+        assert_eq!(hit_direction_int([1.0, 0.0, 0.0], npc_fwd), 1, "moving +X = hit from NPC Left");
+        assert_eq!(hit_direction_int([-1.0, 0.0, 0.0], npc_fwd), 3, "moving -X = hit from NPC Right");
+    }
 }

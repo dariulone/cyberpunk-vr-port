@@ -449,19 +449,25 @@ struct Beam {
     s: Surface,
     pieces: Vec<Piece>,
     px: f64,
+    display_on: bool,
     ready: bool,
     shown: Option<bool>,
 }
 pub(super) struct Beams {
     beams: [Beam; 2],
     look: BeamLook,
+    max_len: f64,
 }
 impl Default for Beams {
     fn default() -> Beams {
-        Beams { beams: Default::default(), look: BeamLook { glow: [1.0; 3], glow_op: 0.2, core: [1.0; 3], core_op: 0.6 } }
+        Beams {
+            beams: Default::default(),
+            look: BeamLook { glow: [0.43, 0.86, 1.0], glow_op: 0.25, core: [0.94, 0.98, 1.0], core_op: 0.90 },
+            max_len: LEN,
+        }
     }
 }
-fn beam_resolve(h: &mut Beam, look: BeamLook) -> bool {
+fn beam_resolve(h: &mut Beam, look: BeamLook, max_len: f64) -> bool {
     if h.s.id.is_none() {
         return false;
     }
@@ -473,6 +479,24 @@ fn beam_resolve(h: &mut Beam, look: BeamLook) -> bool {
         if let Some(p) = unsafe { crate::script_call::property(h.s.comp.instance, "glitchValue") } {
             unsafe { *(p as *mut f32) = 0.0 };
         }
+        if max_len > LEN + 0.05 {
+            let disp = find_comp(&h.s.entity, "display");
+            if !disp.is_null() {
+                if let Some(p) = unsafe { crate::script_call::property(disp.instance, "visualScale") } {
+                    // SAFETY: visualScale is a Vector3; scale X (width) slightly for 2-3 m range readability and Y (length) to max_len.
+                    unsafe {
+                        let vs = &mut *(p as *mut [f32; 3]);
+                        let mul = (max_len / LEN) as f32;
+                        if vs[1] > 1e-4 {
+                            vs[0] *= 1.8;
+                            vs[1] *= mul;
+                        } else {
+                            *vs = [1.8, mul, 1.0];
+                        }
+                    }
+                }
+            }
+        }
         ink::remove_all(&h.s.root);
         (h.pieces, h.px) = (Vec::new(), -1.0);
         for k in 1..=STEPS + 1 {
@@ -480,18 +504,18 @@ fn beam_resolve(h: &mut Beam, look: BeamLook) -> bool {
             h.pieces.push(Piece { k, x: 0.0, w: BCW, rect: ink::rect(&h.s.root, 0.0, 0.0, BCW, 0.0, look.glow, look.glow_op * f) });
             h.pieces.push(Piece { k, x: (BCW - 6.0) / 2.0, w: 6.0, rect: ink::rect(&h.s.root, (BCW - 6.0) / 2.0, 0.0, 6.0, 0.0, look.core, look.core_op * f) });
         }
+        // Prewarm with root opacity 0.0 + display ON so moving the beam into view paints immediately without
+        // deadlocking underground on `painted()` and without flashing a black quad!
+        ink::opacity(&h.s.root, 0.0);
     }
-    if !h.ready {
-        if !h.s.painted() {
-            return false;
-        }
-        h.ready = h.s.display_on();
+    if !h.display_on {
+        h.display_on = h.s.display_on();
     }
-    h.ready
+    h.display_on
 }
-fn beam_lay(h: &mut Beam, length: f64) {
-    let per_m = BCH / LEN;
-    let px = length.clamp(0.0, LEN) * per_m;
+fn beam_lay(h: &mut Beam, length: f64, max_len: f64) {
+    let per_m = BCH / max_len.max(0.5);
+    let px = length.clamp(0.0, max_len) * per_m;
     if (px - h.px).abs() < 1.0 {
         return;
     }
@@ -506,6 +530,11 @@ fn beam_lay(h: &mut Beam, length: f64) {
 }
 impl Beams {
     pub(super) fn open(&mut self, at: V3, look: Option<BeamLook>) {
+        self.open_long(at, LEN, look);
+    }
+    /// Open beams with a custom maximum ray length (e.g. 3.8 m for the shooting range armory wall).
+    pub(super) fn open_long(&mut self, at: V3, max_len: f64, look: Option<BeamLook>) {
+        self.max_len = max_len.max(LEN);
         if let Some(l) = look {
             self.look = l;
         }
@@ -518,8 +547,9 @@ impl Beams {
     /// M.set: beam `i` (1, 2) from the origin to the hit, its strip turned to the eye; hidden when not shown.
     pub(super) fn set(&mut self, i: usize, show: bool, origin: Option<V3>, hit: Option<V3>, eye: Option<V3>) {
         let look = self.look;
+        let max_len = self.max_len;
         let Some(h) = self.beams.get_mut(i - 1) else { return };
-        if !beam_resolve(h, look) {
+        if !beam_resolve(h, look, max_len) {
             return;
         }
         let (true, Some(origin), Some(hit), Some(eye)) = (show, origin, hit, eye) else {
@@ -541,17 +571,101 @@ impl Beams {
             return;
         }
         let n = mul(n0, 1.0 / l);
-        set_world(&h.s.entity, add(origin, mul(dir, LEN / 2.0)), quad_pose(cross(n, dir), mul(dir, -1.0)));
-        beam_lay(h, length);
+        // Move into frustum FIRST so ink paints the DynamicTexture even if the beam spawned underground!
+        set_world(&h.s.entity, add(origin, mul(dir, max_len / 2.0)), quad_pose(cross(n, dir), mul(dir, -1.0)));
+        beam_lay(h, length, max_len);
         if h.shown != Some(true) {
             for p in &h.pieces {
                 ink::visible(&p.rect, true);
             }
             h.shown = Some(true);
         }
+        if !h.ready && h.s.painted() {
+            ink::opacity(&h.s.root, 1.0);
+            h.ready = true;
+        }
     }
     pub(super) fn close(&mut self) {
         clear(BEAM_TAG);
         self.beams = Default::default();
+    }
+}
+
+// ---------------------------------------------------------------- VR Menu pointer cursor (exact menu_main.rs look!)
+#[derive(Default)]
+pub(super) struct MenuCursor {
+    host: Handle,
+    inner: Vec<Handle>,
+    outer: Vec<Handle>,
+    dot: Handle,
+    color: Option<C3>,
+    fx_host: Handle,
+    fx_at: Option<f64>,
+    fx_x: f64,
+    fx_y: f64,
+}
+impl MenuCursor {
+    pub(super) fn new(parent: &Handle) -> Self {
+        use super::menu_ink as k;
+        let host = ink::canvas(parent, 0.0, 0.0, 64.0, 64.0);
+        ink::v2(&host, "SetRenderTransformPivot", 0.0, 0.0);
+        ink::opacity(&host, 0.0);
+        let inner = k::ring(&host, 32.0, 32.0, 17.0, 3.0, k::CYAN, 0.95, 28, None);
+        let outer = k::ring(&host, 32.0, 32.0, 26.0, 2.2, k::CYAN, 0.55, 32, Some(4));
+        let dot = k::image(&host, 28.0, 28.0, 8.0, 8.0, k::ATLAS_PHONE, "circle", Some(k::WHITE), 1.0);
+        let fx_host = ink::canvas(parent, 0.0, 0.0, 96.0, 96.0);
+        ink::v2(&fx_host, "SetRenderTransformPivot", 0.5, 0.5);
+        ink::opacity(&fx_host, 0.0);
+        k::ring(&fx_host, 48.0, 48.0, 22.0, 3.0, k::YELLOW, 0.95, 32, None);
+        k::ring(&fx_host, 48.0, 48.0, 32.0, 2.0, k::YELLOW, 0.65, 36, None);
+        k::ring(&fx_host, 48.0, 48.0, 42.0, 1.0, k::YELLOW, 0.3, 40, None);
+        Self { host, inner, outer, dot, color: None, fx_host, fx_at: None, fx_x: 0.0, fx_y: 0.0 }
+    }
+    pub(super) fn set(&mut self, x: f64, y: f64, size: f64, col: C3, op: f64) {
+        use super::menu_ink as k;
+        if self.host.is_null() {
+            return;
+        }
+        if op <= 0.0 {
+            ink::opacity(&self.host, 0.0);
+            return;
+        }
+        let span = 52f64.max(size * 1.5);
+        ink::move_to(&self.host, x - span / 2.0, y - span / 2.0);
+        ink::v2(&self.host, "SetScale", span / 64.0, span / 64.0);
+        if self.color != Some(col) {
+            k::tint(&self.inner, col, Some(0.95));
+            k::tint(&self.outer, col, Some(0.45));
+            ink::tint(&self.dot, col);
+            self.color = Some(col);
+        }
+        ink::opacity(&self.host, op);
+    }
+    pub(super) fn hide(&mut self) {
+        if !self.host.is_null() {
+            ink::opacity(&self.host, 0.0);
+        }
+    }
+    pub(super) fn pulse(&mut self, x: f64, y: f64, now: f64) {
+        self.fx_x = x;
+        self.fx_y = y;
+        self.fx_at = Some(now);
+    }
+    pub(super) fn tick_fx(&mut self, now: f64) {
+        let Some(at) = self.fx_at else { return };
+        if self.fx_host.is_null() {
+            self.fx_at = None;
+            return;
+        }
+        let u = (now - at) / 0.24;
+        if u >= 1.0 {
+            ink::opacity(&self.fx_host, 0.0);
+            self.fx_at = None;
+            return;
+        }
+        let s = 0.65 + 1.25 * (1.0 - (1.0 - u) * (1.0 - u));
+        ink::move_to(&self.fx_host, self.fx_x - 48.0, self.fx_y - 48.0);
+        ink::v2(&self.fx_host, "SetScale", s, s);
+        ink::opacity(&self.fx_host, (1.0 - u).max(0.0));
     }
 }

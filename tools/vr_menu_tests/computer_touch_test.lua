@@ -34,4 +34,19 @@ assert(C.activate({computer=context,widget=widget,kind='computer_link',control=l
 assert(page.lastClickedLinkAddress=='NETdir://test' and calls.callback=='OnLinkPressed' and calls.home==nil)
 assert(C.activate({computer=context,widget=widget,kind='computer_link',control=link,browser=browser}))
 assert(calls.home=='NETdir://test')
-print('PASS: computer wake ownership, blocked/asleep/off guards, native menu/document callbacks and browser links')
+local bannerRoot={IsInteractive=function()return false end}
+local bannerBtn={IsInteractive=function()return true end}
+local bannerCtrl={bannerButtonWidget=bannerBtn,IsA=function(_,n)return n=='ComputerBannerWidgetController' end,GetBannerData=function()return 'banner-data' end}
+layout.ShowFullBanner=function(_,gcArg,data)calls.banner={gc=gcArg,data=data} end
+local bButtons={}
+assert(C.collect(context,bannerRoot,bannerCtrl,'news/0',bButtons))
+assert(bButtons[1].widget==bannerBtn and C.usable(bButtons[1]) and C.activate(bButtons[1]))
+assert(calls.banner and calls.banner.data=='banner-data')
+local tabTarget={IsInteractive=function()return true end}
+local tabCtrl={targetWidget=tabTarget,IsA=function(_,n)return n=='ComputerMenuButtonController' end,GetMenuID=function()return 'devices' end}
+local tabWidget={IsVisible=function()return true end,GetOpacity=function()return 1 end,GetController=function()return tabCtrl end}
+layout.menuButtonList={IsA=function(_,n)return n=='inkCompoundWidget' end,GetNumChildren=function()return 1 end,GetWidgetByIndex=function(_,i)return i==0 and tabWidget or nil end}
+C.addMenuButtons(context,bButtons)
+C.addMenuButtons(context,bButtons) -- deduplicates
+assert(#bButtons==2 and bButtons[2].widget==tabTarget and C.activate(bButtons[2]) and calls.menu=='devices')
+print('PASS: computer wake ownership, blocked/asleep/off guards, native menu/document/banner callbacks, menuButtonList fallback and browser links')

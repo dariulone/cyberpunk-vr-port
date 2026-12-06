@@ -109,24 +109,25 @@ return {
         holdOffset   = { -0.02083, 0.07485, 0.07653 },
         holdRotBasis = { -0.08175, -0.24354, -0.10971, 0.96019 },
 
-        snapRadius     = 0.050,
-        seatSnapRadius = 0.075,
+        snapRadius     = 0.065,
+        seatSnapRadius = 0.105,
         armDist        = 0.070,
         snapGain       = 1.6,
         seatRadius     = 0.03,
         gravity        = 9.81,
         litterTime     = 3.0,
         holdWiden      = 2.2,
-        insertGain     = 6.0,
+        insertGain     = 3.5,
         dropPush       = 1.1,
 
-        -- UP AND FORWARD INTO A RAKED GRIP, 35 deg off vertical (metel_empty_b)
+        -- UP AND FORWARD INTO A RAKED GRIP, 35 deg off vertical (metel_empty_b):
+        -- Use full physical well retention (high catch across shaft so releasing partway in holds firm instead of
+        -- falling out) and honor an early 45% latch threshold (`earlySeat = true`) with smooth glide home.
         wellAxis   = { 0.0047, -0.5675, -0.8234 },
-        -- The takes let go 80 (empty_a) and 130 mm (empty_b) short -- a flourish; a hand in VR is let go at 60 mm and
-        -- the catch takes it the rest the way the take's does, in under a tenth of a second.
+        well       = { mu = 0.35, catch = 18.0, catchZone = 0.054 },
         insertRun  = 0.120,
-        seatAt     = 0.50,
-        selfSeat   = { time = 0.08 },
+        seatAt     = 0.45,
+        earlySeat  = true,
 
         poseStages = {
             { d = 0.120, off = { -0.02083, 0.07485, 0.07653 }, rot = { -0.08175, -0.24354, -0.10971, 0.96019 },

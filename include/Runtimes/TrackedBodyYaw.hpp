@@ -126,8 +126,8 @@ private:
         return true;
     }
     // A new reference for a new hand shape (a gesture, the hands lowered or raised): the torso has not turned, so the
-    // head's yaw against it is carried over, as at a mid-turn rebase. HANDS CHANGED, THEN A TURN (2026-11-07, user:
-    // "сбивается гибридный если опустить руки потом опять повернуться"): the lead was zeroed here, and the head had
+    // head's yaw against it is carried over, as at a mid-turn rebase. HANDS CHANGED, THEN A TURN
+    // (prevents heading drift after lowering hands and turning): the lead was zeroed here, and the head had
     // been 61 degrees off the torso when the hands changed -- the next turn of the torso toward the head was taken for
     // a turn against it and refused half way (simulator, random turns: 42 of 106 degrees, the body left at the neck limit).
     void Reshape(const Observation& value){
@@ -169,7 +169,7 @@ public:
         if(stamp && (frame.stampUs<=stamp || !Newer(frame.sequence,sequence)))return {output,0,true};
         const float dt=stamp?float(frame.stampUs-stamp)*1e-6f:0;
         if(dt>.20f){
-            // A FREEZE (2026-11-07, user: "симулируй фриз при поворотах тела"). No sample for longer than a frame ever
+            // A FREEZE (guards body rotation during frame stalls). No sample for longer than a frame ever
             // takes: the game hitched. Suspended, the reference was taken afresh where the player stood after it and any
             // turn made during the hitch was lost -- the body stayed behind the hands until the neck limit dragged it.
             // Both wrists turned by one yaw and both hands moved round the neck with them is the torso turned: carried.
@@ -196,8 +196,8 @@ public:
                 // a person turns is the player turned as one -- the simulator's mouse (its controllers ride on the head),
                 // or the tracking space turning under the player -- and the torso turned with them: carried. Suspended
                 // instead, the turn was lost: the reference came back where the body had been left (dragged at the neck
-                // limit), and looking down the body stayed 40-65 degrees off the head (user: "я повернулся развернулся и
-                // тело смотрит правее"). Devices jumping apart are a tracking fault, suspended as before; and one sample
+                // limit), and looking down the body stayed 40-65 degrees off the head after turning around.
+                // Devices jumping apart are a tracking fault, suspended as before; and one sample
                 // turned and the next back is an outlier: the first is held (the estimate unchanged, the reference and
                 // the filter kept from before it) and the turn carried only when the next sample is still turned.
                 const float tolerance=.10f+.15f*std::abs(headJump);

@@ -333,17 +333,36 @@ fn capture_source(view: usize, size: *const f32) -> SourceProjection {
     source
 }
 fn current_ui_source() -> SourceProjection {
-    let (view, size) = {
-        let last = LAST_SOURCE.lock().unwrap_or_else(|e| e.into_inner());
-        if now().wrapping_sub(last.stamp) > 100 || menu_mode() {
-            return NO_SOURCE;
-        }
-        (last.view, last.size)
-    };
-    if !reprojection_enabled() {
+    if menu_mode() || !reprojection_enabled() {
         return NO_SOURCE;
     }
-    read_ui_projection(view, size[0], size[1]).unwrap_or(NO_SOURCE)
+    let (view, size, age) = {
+        let last = LAST_SOURCE.lock().unwrap_or_else(|e| e.into_inner());
+        (last.view, last.size, now().wrapping_sub(last.stamp))
+    };
+    if view != 0 && age <= 10_000 {
+        if let Some(src) = read_ui_projection(view, size[0], size[1]) {
+            return src;
+        }
+    }
+    // Fallback to the main eye's live projection recorded by the render worker so VRWorldMarkerScreenPoint
+    // and VRWorldMarkerAnchor stay active (e.g. for Smart-Link lock-on markers) even when no mappin updated recently.
+    // SAFETY: plain exported eye-select flag.
+    let main_eye = if unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_MainIsRightEye) } != 0 {
+        1usize
+    } else {
+        0usize
+    };
+    let e = EYE_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    if e.sources[main_eye].valid() && now().wrapping_sub(e.stamps[main_eye]) <= 500 {
+        let mut src = e.sources[main_eye];
+        if size[0] > 1.0 && size[1] > 1.0 {
+            src.width = size[0];
+            src.height = size[1];
+        }
+        return src;
+    }
+    NO_SOURCE
 }
 
 /// The eyes' last cameras as the recording workers read them, for the update's "does each eye see this point".

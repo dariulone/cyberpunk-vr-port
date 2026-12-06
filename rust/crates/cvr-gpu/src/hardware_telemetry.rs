@@ -3,10 +3,10 @@
 //!
 //! A monitor thread samples once a second while the metrics are on and sleeps on a condition variable while they are
 //! off: total and per-core CPU load (GetSystemTimes, NtQuerySystemInformation's processor performance table), RAM and
-//! the process's working set and commit, the GPU's process budget (IDXGIAdapter3::QueryVideoMemoryInfo) and, on
-//! NVIDIA, its load, memory and temperature through NVML. NVML's device is the one at the adapter's PCI address
-//! (D3DKMT); when that lookup fails a unique NVIDIA device is still unambiguous, but an arbitrary one of several is
-//! never taken.
+//! the process's working set and commit, the GPU's process budget (IDXGIAdapter3::QueryVideoMemoryInfo) and its load,
+//! memory and temperature through NVML (NVIDIA) or ADL (AMD). The vendor device is matched at the adapter's PCI
+//! address (D3DKMT); when that lookup fails a unique vendor device is still unambiguous, but an arbitrary one of
+//! several is never taken.
 #![allow(unsafe_op_in_unsafe_fn)]
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -245,6 +245,258 @@ struct AdapterAddress {
 }
 /// KMTQAITYPE_ADAPTERADDRESS.
 const ADAPTER_ADDRESS: u32 = 6;
+/// Query an adapter's PCI bus/device/function from its DXGI LUID via D3DKMT.
+unsafe fn pci_address(luid: LUID) -> Option<AdapterAddress> {
+    let gdi = GetModuleHandleW(wide("gdi32.dll").as_ptr());
+    let open: Option<unsafe extern "system" fn(*mut OpenAdapterFromLuid) -> i32> =
+        symbol(gdi, c"D3DKMTOpenAdapterFromLuid");
+    let query: Option<unsafe extern "system" fn(*mut QueryAdapterInfo) -> i32> =
+        symbol(gdi, c"D3DKMTQueryAdapterInfo");
+    let close: Option<unsafe extern "system" fn(*mut u32) -> i32> =
+        symbol(gdi, c"D3DKMTCloseAdapter");
+    let (Some(open), Some(query), Some(close)) = (open, query, close) else {
+        return None;
+    };
+    let mut handle = OpenAdapterFromLuid { luid, adapter: 0 };
+    if open(&mut handle) < 0 {
+        return None;
+    }
+    let mut address = AdapterAddress::default();
+    let mut info = QueryAdapterInfo {
+        adapter: handle.adapter,
+        kind: ADAPTER_ADDRESS,
+        data: (&mut address as *mut AdapterAddress).cast(),
+        size: core::mem::size_of::<AdapterAddress>() as u32,
+    };
+    let result = query(&mut info);
+    let mut cleanup = handle.adapter;
+    close(&mut cleanup);
+    (result >= 0).then_some(address)
+}
+
+extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+}
+/// Standard ADL memory allocator callback (official ADL SDK uses CRT `malloc`).
+unsafe extern "system" fn adl_malloc(size: i32) -> *mut c_void {
+    if size <= 0 {
+        core::ptr::null_mut()
+    } else {
+        malloc(size as usize)
+    }
+}
+type AdlMalloc = unsafe extern "system" fn(i32) -> *mut c_void;
+type AdlContext = *mut c_void;
+const ADL_MAX_PATH: usize = 256;
+const ADL_PMLOG_MAX_SENSORS: usize = 256;
+const ADL_PMLOG_TEMPERATURE_EDGE: usize = 8;
+const ADL_PMLOG_INFO_ACTIVITY_GFX: usize = 19;
+const ADL_PMLOG_TEMPERATURE_HOTSPOT: usize = 27;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdlAdapterInfo {
+    size: i32,
+    adapter_index: i32,
+    udid: [u8; ADL_MAX_PATH],
+    bus: i32,
+    device: i32,
+    function: i32,
+    vendor_id: i32,
+    adapter_name: [u8; ADL_MAX_PATH],
+    display_name: [u8; ADL_MAX_PATH],
+    present: i32,
+    exist: i32,
+    driver_path: [u8; ADL_MAX_PATH],
+    driver_path_ext: [u8; ADL_MAX_PATH],
+    pnp_string: [u8; ADL_MAX_PATH],
+    os_display_index: i32,
+}
+const _: () = assert!(core::mem::size_of::<AdlAdapterInfo>() == 1572);
+impl Default for AdlAdapterInfo {
+    fn default() -> Self {
+        // SAFETY: plain integer/byte fields.
+        unsafe { core::mem::zeroed() }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AdlSingleSensorData {
+    supported: i32,
+    value: i32,
+}
+#[repr(C)]
+struct AdlPmLogDataOutput {
+    size: i32,
+    sensors: [AdlSingleSensorData; ADL_PMLOG_MAX_SENSORS],
+}
+const _: () = assert!(core::mem::size_of::<AdlPmLogDataOutput>() == 2052);
+impl Default for AdlPmLogDataOutput {
+    fn default() -> Self {
+        Self {
+            size: core::mem::size_of::<Self>() as i32,
+            sensors: [AdlSingleSensorData::default(); ADL_PMLOG_MAX_SENSORS],
+        }
+    }
+}
+
+struct Adl {
+    module: *mut c_void,
+    ctx: AdlContext,
+    destroy: Option<unsafe extern "system" fn(AdlContext) -> i32>,
+    num_adapters: Option<unsafe extern "system" fn(AdlContext, *mut i32) -> i32>,
+    adapter_info: Option<unsafe extern "system" fn(AdlContext, *mut AdlAdapterInfo, i32) -> i32>,
+    pmlog: Option<unsafe extern "system" fn(AdlContext, i32, *mut AdlPmLogDataOutput) -> i32>,
+    vram_usage: Option<unsafe extern "system" fn(AdlContext, i32, *mut i32) -> i32>,
+}
+impl Adl {
+    fn empty() -> Self {
+        Self {
+            module: core::ptr::null_mut(),
+            ctx: core::ptr::null_mut(),
+            destroy: None,
+            num_adapters: None,
+            adapter_info: None,
+            pmlog: None,
+            vram_usage: None,
+        }
+    }
+    unsafe fn load() -> Self {
+        let module = LoadLibraryExW(
+            wide("atiadlxx.dll").as_ptr(),
+            core::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        let mut a = Self::empty();
+        a.module = module;
+        if module.is_null() {
+            return a;
+        }
+        let create: Option<unsafe extern "system" fn(AdlMalloc, i32, *mut AdlContext) -> i32> =
+            symbol(module, c"ADL2_Main_Control_Create");
+        a.destroy = symbol(module, c"ADL2_Main_Control_Destroy");
+        a.num_adapters = symbol(module, c"ADL2_Adapter_NumberOfAdapters_Get");
+        a.adapter_info = symbol(module, c"ADL2_Adapter_AdapterInfo_Get");
+        a.pmlog = symbol(module, c"ADL2_New_QueryPMLogData_Get");
+        a.vram_usage = symbol(module, c"ADL2_Adapter_DedicatedVRAMUsage_Get");
+        if let Some(create) = create {
+            let mut ctx: AdlContext = core::ptr::null_mut();
+            // 0 = enumerate all adapters (including headless VR dGPUs with no display attached).
+            if create(adl_malloc, 0, &mut ctx) == 0 && !ctx.is_null() {
+                a.ctx = ctx;
+            }
+        }
+        a
+    }
+    unsafe fn select(&self, luid: LUID) -> i32 {
+        if self.ctx.is_null() {
+            return -1;
+        }
+        let (Some(num_adapters), Some(adapter_info)) = (self.num_adapters, self.adapter_info)
+        else {
+            return -1;
+        };
+        let mut count = 0i32;
+        if num_adapters(self.ctx, &mut count) != 0 || count <= 0 || count > 256 {
+            return -1;
+        }
+        let mut infos = vec![AdlAdapterInfo::default(); count as usize];
+        let bytes = (infos.len() * core::mem::size_of::<AdlAdapterInfo>()) as i32;
+        if adapter_info(self.ctx, infos.as_mut_ptr(), bytes) != 0 {
+            return -1;
+        }
+        let is_amd = |vid: i32| vid == 1002 || vid == 0x1002;
+        if let Some(addr) = pci_address(luid) {
+            let mut fallback = -1;
+            for info in &infos {
+                if is_amd(info.vendor_id)
+                    && info.bus == addr.bus as i32
+                    && info.device == addr.device as i32
+                    && info.function == addr.function as i32
+                {
+                    if info.present != 0 && info.exist != 0 {
+                        return info.adapter_index;
+                    }
+                    if fallback < 0 {
+                        fallback = info.adapter_index;
+                    }
+                }
+            }
+            return fallback;
+        }
+        // Only fall back to a unique AMD GPU when D3DKMT BDF lookup itself failed.
+        let mut unique_bdf: Option<(i32, i32, i32)> = None;
+        let mut selected = -1;
+        let mut selected_present = false;
+        for info in &infos {
+            if !is_amd(info.vendor_id) {
+                continue;
+            }
+            let bdf = (info.bus, info.device, info.function);
+            let active = info.present != 0 && info.exist != 0;
+            match unique_bdf {
+                None => {
+                    unique_bdf = Some(bdf);
+                    selected = info.adapter_index;
+                    selected_present = active;
+                }
+                Some(first) if first == bdf => {
+                    if active && !selected_present {
+                        selected = info.adapter_index;
+                        selected_present = true;
+                    }
+                }
+                Some(_) => return -1,
+            }
+        }
+        selected
+    }
+    unsafe fn sample(&self, adapter: i32, out: &mut HardwareStatistics) {
+        if self.ctx.is_null() || adapter < 0 {
+            return;
+        }
+        if let Some(pmlog) = self.pmlog {
+            let mut data = AdlPmLogDataOutput::default();
+            if pmlog(self.ctx, adapter, &mut data) == 0 {
+                let gfx = data.sensors[ADL_PMLOG_INFO_ACTIVITY_GFX];
+                if gfx.supported != 0 {
+                    out.gpu_usage = (gfx.value as f64).clamp(0.0, 100.0);
+                }
+                let edge = data.sensors[ADL_PMLOG_TEMPERATURE_EDGE];
+                let hot = data.sensors[ADL_PMLOG_TEMPERATURE_HOTSPOT];
+                if edge.supported != 0 {
+                    out.gpu_temperature = edge.value as f64;
+                } else if hot.supported != 0 {
+                    out.gpu_temperature = hot.value as f64;
+                }
+            }
+        }
+        if let Some(vram_usage) = self.vram_usage {
+            let mut vram_mb = 0i32;
+            if vram_usage(self.ctx, adapter, &mut vram_mb) == 0 && vram_mb >= 0 {
+                out.gpu_memory_valid = true;
+                out.gpu_memory_used = (vram_mb as u64).saturating_mul(1024 * 1024);
+            }
+        }
+    }
+}
+impl Drop for Adl {
+    fn drop(&mut self) {
+        // SAFETY: the ADL context and library this instance created.
+        unsafe {
+            if !self.ctx.is_null() {
+                if let Some(destroy) = self.destroy {
+                    destroy(self.ctx);
+                }
+                self.ctx = core::ptr::null_mut();
+            }
+            if !self.module.is_null() {
+                FreeLibrary(self.module);
+                self.module = core::ptr::null_mut();
+            }
+        }
+    }
+}
 impl Nvml {
     unsafe fn load() -> Nvml {
         let module = LoadLibraryExW(
@@ -281,38 +533,14 @@ impl Nvml {
         if !self.initialized {
             return core::ptr::null_mut();
         }
-        let gdi = GetModuleHandleW(wide("gdi32.dll").as_ptr());
-        let open: Option<unsafe extern "system" fn(*mut OpenAdapterFromLuid) -> i32> =
-            symbol(gdi, c"D3DKMTOpenAdapterFromLuid");
-        let query: Option<unsafe extern "system" fn(*mut QueryAdapterInfo) -> i32> =
-            symbol(gdi, c"D3DKMTQueryAdapterInfo");
-        let close: Option<unsafe extern "system" fn(*mut u32) -> i32> =
-            symbol(gdi, c"D3DKMTCloseAdapter");
-        if let (Some(open), Some(query), Some(close), Some(by_pci)) =
-            (open, query, close, self.by_pci)
-        {
-            let mut handle = OpenAdapterFromLuid { luid, adapter: 0 };
-            if open(&mut handle) >= 0 {
-                let mut address = AdapterAddress::default();
-                let mut info = QueryAdapterInfo {
-                    adapter: handle.adapter,
-                    kind: ADAPTER_ADDRESS,
-                    data: (&mut address as *mut AdapterAddress).cast(),
-                    size: core::mem::size_of::<AdapterAddress>() as u32,
-                };
-                let result = query(&mut info);
-                let mut cleanup = handle.adapter;
-                close(&mut cleanup);
-                if result >= 0 {
-                    let pci = format!(
-                        "00000000:{:02X}:{:02X}.{:X}\0",
-                        address.bus, address.device, address.function
-                    );
-                    let mut selected: NvDevice = core::ptr::null_mut();
-                    if by_pci(pci.as_ptr().cast(), &mut selected) == 0 {
-                        return selected;
-                    }
-                }
+        if let (Some(address), Some(by_pci)) = (pci_address(luid), self.by_pci) {
+            let pci = format!(
+                "00000000:{:02X}:{:02X}.{:X}\0",
+                address.bus, address.device, address.function
+            );
+            let mut selected: NvDevice = core::ptr::null_mut();
+            if by_pci(pci.as_ptr().cast(), &mut selected) == 0 {
+                return selected;
             }
         }
         // A unique NVIDIA device is unambiguous; never an arbitrary GPU of several.
@@ -346,6 +574,8 @@ impl Drop for Nvml {
 struct Sampler {
     nvml: Nvml,
     nv: NvDevice,
+    adl: Option<Adl>,
+    amd_adapter: i32,
     adapter: Option<IDXGIAdapter3>,
     luid: u64,
     last_idle: u64,
@@ -362,6 +592,8 @@ impl Sampler {
         let mut s = Sampler {
             nvml: Nvml::load(),
             nv: core::ptr::null_mut(),
+            adl: None,
+            amd_adapter: -1,
             adapter: None,
             luid: 0,
             last_idle: 0,
@@ -397,6 +629,7 @@ impl Sampler {
         if wanted != self.luid {
             self.adapter = None;
             self.nv = core::ptr::null_mut();
+            self.amd_adapter = -1;
             self.gpu_total = 0;
             self.gpu_name[0] = 0;
             self.luid = wanted;
@@ -413,6 +646,9 @@ impl Sampler {
                         utf8_into(desc.Description.as_ptr(), &mut self.gpu_name);
                         if desc.VendorId == 0x10de {
                             self.nv = self.nvml.select(desc.AdapterLuid);
+                        } else if desc.VendorId == 0x1002 {
+                            let adl = self.adl.get_or_insert_with(|| Adl::load());
+                            self.amd_adapter = adl.select(desc.AdapterLuid);
                         }
                     }
                     self.adapter = Some(adapter);
@@ -519,6 +755,10 @@ impl Sampler {
                 .is_some_and(|f| f(self.nv, 0, &mut temperature) == 0)
             {
                 out.gpu_temperature = temperature as f64;
+            }
+        } else if self.amd_adapter >= 0 {
+            if let Some(adl) = &self.adl {
+                adl.sample(self.amd_adapter, &mut out);
             }
         }
         out.sample_ms = now_ms() - start;
@@ -687,5 +927,53 @@ mod tests {
         assert!(first.app_working_set > 0);
         assert!(first.core_count > 0 && first.cpu_usage == -1.0);
         assert!(second.cpu_usage >= 0.0 && second.core_maximum >= 0.0);
+    }
+
+    #[test]
+    fn gpu_telemetry_reads_primary_adapter() {
+        // Test AMD ADL directly against the primary hardware DXGI adapter without mutating
+        // global REQUESTED_ADAPTER (safe under parallel cargo test).
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else {
+                return;
+            };
+            let Ok(adapter) = factory.EnumAdapters1(0) else {
+                return;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                return;
+            };
+            if desc.VendorId == 0x1002 {
+                let adl = Adl::load();
+                let idx = adl.select(desc.AdapterLuid);
+                if idx >= 0 {
+                    let mut stats = HardwareStatistics {
+                        gpu_memory_total: desc.DedicatedVideoMemory as u64,
+                        ..Default::default()
+                    };
+                    adl.sample(idx, &mut stats);
+                    assert!(
+                        (0.0..=100.0).contains(&stats.gpu_usage),
+                        "unexpected AMD gpu_usage: {}",
+                        stats.gpu_usage
+                    );
+                    if stats.gpu_temperature >= 0.0 {
+                        assert!(
+                            stats.gpu_temperature > 0.0 && stats.gpu_temperature < 130.0,
+                            "unexpected AMD gpu_temperature: {}",
+                            stats.gpu_temperature
+                        );
+                    }
+                    assert!(stats.gpu_memory_valid, "expected AMD gpu_memory_valid");
+                    assert!(
+                        stats.gpu_memory_used > 0
+                            && stats.gpu_memory_used <= stats.gpu_memory_total,
+                        "unexpected AMD VRAM: {} / {}",
+                        stats.gpu_memory_used,
+                        stats.gpu_memory_total
+                    );
+                }
+            }
+        }
     }
 }

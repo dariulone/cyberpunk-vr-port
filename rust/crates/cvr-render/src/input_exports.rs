@@ -65,7 +65,7 @@ pub static mut CyberpunkVR_DualWieldUntil: u64 = 0;
 #[no_mangle]
 pub static mut CyberpunkVR_DualWieldInput: i32 = 1;
 #[no_mangle]
-pub static mut CyberpunkVR_DualWieldPressDelayMs: i32 = 40;
+pub static mut CyberpunkVR_DualWieldPressDelayMs: i32 = 0;
 /// How long Y has to be held before it is the game's Y again while two guns are in hand; shorter is a tap,
 /// the left gun's magazine drop (see the end of the merge).
 #[no_mangle]

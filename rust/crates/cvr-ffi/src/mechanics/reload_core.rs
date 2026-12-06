@@ -8,18 +8,20 @@ use super::belt::{conj, f3, f4, has, m, native, player, qmul, qrot, st, tdb_str,
 use super::reload_data::{self as data, Lua, Pose};
 use crate::script_call::Value;
 use red4ext_abi::cname::CName;
-use red4ext_abi::handle::Handle;
+use red4ext_abi::handle::{Handle, WeakHandle};
 use serde_json::Value as J;
 use std::collections::HashMap;
 
 pub(super) const BUILD: &str = "2232-ammo-once";
 pub(super) const PULL_MS: f64 = 180.0;
+pub(super) const SLIDE_PULL_MS: f64 = 75.0;
 pub(super) const PULL_ZETA: f64 = 0.75;
-const SIDE_STEPS: usize = 12;
 pub(super) const PAD_WRIST: [i32; 2] = [23, 24];
 pub(super) const PAD_OFF: [V3; 2] = [[0.1194, -0.0112, -0.0421], [-0.1166, 0.0052, 0.0257]];
 const RAY_PRESETS: [&str; 3] = ["Sight Blocker", "Bullet", "Camera"];
 const SLOT_BIND: [f64; 7] = [0.0873, -0.0421, -0.0209, 0.5064, 0.5079, -0.5138, 0.4707];
+/// Right-hand (`WeaponRight`, bone 28 in `RightHand`, bone 24) rig bind from `tools/grasp_tests/rig.txt`.
+const SLOT_BIND_R: [f64; 7] = [-0.0873, 0.0421, 0.0209, -0.4707, 0.5138, 0.5079, 0.5064];
 
 /// The dropped magazine's body and contact model.
 pub(super) struct Drop {
@@ -72,6 +74,10 @@ pub(super) struct Fade {
     pub key: Option<String>,
     pub blend: f64,
     pub dir: i32,
+    pub prev: Option<Pose>,
+    pub target: Option<Pose>,
+    pub cross_t: f64,
+    pub cross_dur: f64,
 }
 #[derive(Default)]
 pub(super) struct Pull {
@@ -86,21 +92,30 @@ pub(super) struct Lead {
 }
 #[derive(Default)]
 pub(super) struct HoldS {
-    pub comp: [Handle; 2],
+    pub comp: [WeakHandle; 2],
     pub mesh: [Option<String>; 2],
     pub skin: [Option<String>; 2],
     pub on: [bool; 2],
+    pub pending: [bool; 2],
 }
 #[derive(Default)]
 pub(super) struct ItemS {
     pub name: [Option<String>; 2],
-    pub comps: [Option<Vec<Handle>>; 2],
+    pub comps: [Option<Vec<WeakHandle>>; 2],
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum PressKind {
+    #[default]
+    None,
+    SlideRelease,
+    MagRelease,
 }
 #[derive(Default)]
 pub(super) struct Press {
     pub t: f64,
     pub hand: Option<usize>,
     pub on: bool,
+    pub kind: PressKind,
 }
 pub(super) struct State {
     pub fade: Fade,
@@ -109,7 +124,7 @@ pub(super) struct State {
     pub hold: HoldS,
     pub item: ItemS,
     pub press: Press,
-    pub case_q: Vec<(f64, Handle, String)>,
+    pub case_q: Vec<(f64, WeakHandle, String)>,
     pub litter: Vec<u64>,
     pub yield_on: bool,
     pub trg_mode: Option<i32>,
@@ -123,6 +138,7 @@ pub(super) struct State {
     pub holder_seen: Option<usize>,
     pub holder_for: f64,
     pub holder_ok: Option<usize>,
+    pub was_flight_holder: bool,
     pub th_mask_on: Option<i32>,
     pub sg_slide_on: bool,
     pub sg_lt_on: bool,
@@ -159,7 +175,7 @@ impl State {
             lead: HashMap::new(),
             hold: HoldS::default(),
             item: ItemS::default(),
-            press: Press { t: -1.0, hand: None, on: false },
+            press: Press { t: -1.0, hand: None, on: false, kind: PressKind::None },
             case_q: Vec::new(),
             litter: Vec::new(),
             yield_on: false,
@@ -174,6 +190,7 @@ impl State {
             holder_seen: None,
             holder_for: 0.0,
             holder_ok: None,
+            was_flight_holder: false,
             th_mask_on: None,
             sg_slide_on: false,
             sg_lt_on: false,
@@ -256,19 +273,83 @@ pub(super) fn apply_grip(hand: usize, pose: &Pose, alpha0: f64) {
 pub(super) fn clear_grip(hand: usize) {
     native::<i32>("VRReloadFingerApply", &[Value::Int32(hand as i32), Value::Int32(0)]);
 }
+fn fade_displayed_pose(f: &Fade) -> Option<Pose> {
+    let tgt = f.target.as_ref()?;
+    if f.cross_dur > 1e-4 && f.cross_t < f.cross_dur {
+        if let Some(prev) = f.prev.as_ref() {
+            let u = (f.cross_t / f.cross_dur).clamp(0.0, 1.0);
+            let k = u * u * (3.0 - 2.0 * u);
+            return mix_pose(Some(prev), Some(tgt), k);
+        }
+    }
+    Some(tgt.clone())
+}
+fn fade_max_delta(a: &Pose, b: &Pose) -> f64 {
+    let mut best = 0.0f64;
+    for (n, qa) in a {
+        if let Some((_, qb)) = b.iter().find(|(k, _)| k == n) {
+            let d = (qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3]).abs().min(1.0);
+            let err = 1.0 - d;
+            if err > best {
+                best = err;
+            }
+        }
+    }
+    best
+}
+fn fade_key_family(key: &str) -> &str {
+    if key.starts_with("mag|") {
+        "mag"
+    } else if key.starts_with("dualmag|pull|") {
+        "dualmag|pull"
+    } else if key.starts_with("dualmag|ins|") {
+        "dualmag|ins"
+    } else if key.starts_with("dualmag|dock|") {
+        "dualmag|dock"
+    } else {
+        key
+    }
+}
+fn fade_switch_pose(s: &mut State, hand: usize, key: &str, curled: Pose) {
+    if let Some(fh) = s.fade.hand.filter(|h| *h != hand) {
+        clear_grip(fh);
+    }
+    let same_hand = s.fade.hand == Some(hand) && s.fade.blend > 0.05;
+    if !same_hand {
+        s.fade.blend = 0.0;
+        s.fade.prev = None;
+        s.fade.cross_t = 0.0;
+        s.fade.cross_dur = 0.0;
+        apply_grip(hand, &curled, 0.0);
+    } else {
+        let cur = fade_displayed_pose(&s.fade);
+        let prev_fam = s.fade.key.as_deref().map(fade_key_family);
+        let new_fam = fade_key_family(key);
+        let discrete = prev_fam != Some(new_fam) || cur.as_ref().is_some_and(|p| fade_max_delta(p, &curled) > 0.03);
+        if discrete && cur.is_some() {
+            s.fade.prev = cur;
+            s.fade.cross_t = 0.0;
+            s.fade.cross_dur = 0.08;
+            if let Some(prev) = s.fade.prev.as_ref() {
+                apply_grip(hand, prev, s.fade.blend);
+            }
+        } else {
+            s.fade.prev = None;
+            s.fade.cross_t = 0.0;
+            s.fade.cross_dur = 0.0;
+            apply_grip(hand, &curled, s.fade.blend);
+        }
+    }
+    s.fade.target = Some(curled);
+    (s.fade.hand, s.fade.key) = (Some(hand), Some(key.to_string()));
+}
 /// fadeIn: a grip's pose (by name) faded in on `hand`.
 pub(super) fn fade_in(s: &mut State, hand: usize, pose_name: Option<&str>) {
     let Some(name) = pose_name else { return };
     if s.fade.hand != Some(hand) || s.fade.key.as_deref() != Some(name) {
         let Some(pose) = data::pose(name) else { return };
-        if let Some(fh) = s.fade.hand.filter(|h| *h != hand) {
-            clear_grip(fh);
-        }
-        if s.fade.hand != Some(hand) {
-            s.fade.blend = 0.0;
-        }
-        apply_grip(hand, &curl_pose(s, &pose), s.fade.blend);
-        (s.fade.hand, s.fade.key) = (Some(hand), Some(name.to_string()));
+        let curled = curl_pose(s, &pose);
+        fade_switch_pose(s, hand, name, curled);
     }
     s.fade.dir = 1;
 }
@@ -276,14 +357,8 @@ pub(super) fn fade_in(s: &mut State, hand: usize, pose_name: Option<&str>) {
 pub(super) fn fade_in_table(s: &mut State, hand: usize, key: &str, pose: Option<&Pose>) {
     let Some(pose) = pose else { return };
     if s.fade.hand != Some(hand) || s.fade.key.as_deref() != Some(key) {
-        if let Some(fh) = s.fade.hand.filter(|h| *h != hand) {
-            clear_grip(fh);
-        }
-        if s.fade.hand != Some(hand) {
-            s.fade.blend = 0.0;
-        }
-        apply_grip(hand, &curl_pose(s, pose), s.fade.blend);
-        (s.fade.hand, s.fade.key) = (Some(hand), Some(key.to_string()));
+        let curled = curl_pose(s, pose);
+        fade_switch_pose(s, hand, key, curled);
     }
     s.fade.dir = 1;
 }
@@ -299,25 +374,41 @@ pub(super) fn fade_reset(s: &mut State) {
     s.fade = Fade::default();
 }
 pub(super) fn fade_tick(s: &mut State, dt: f64, t: Option<f64>) {
-    let Some(h) = s.fade.hand.filter(|_| s.fade.dir != 0) else { return };
-    s.fade.blend += f64::from(s.fade.dir) * (dt / t.unwrap_or(0.15));
-    if s.fade.blend >= 1.0 {
-        (s.fade.blend, s.fade.dir) = (1.0, 0);
-    } else if s.fade.blend <= 0.0 {
-        fade_reset(s);
-        return;
+    let Some(h) = s.fade.hand else { return };
+    if s.fade.dir != 0 {
+        s.fade.blend += f64::from(s.fade.dir) * (dt / t.unwrap_or(0.15));
+        if s.fade.blend >= 1.0 {
+            (s.fade.blend, s.fade.dir) = (1.0, 0);
+        } else if s.fade.blend <= 0.0 {
+            fade_reset(s);
+            return;
+        }
+        native::<i32>("VRReloadFingerBlend", &[Value::Int32(h as i32), Value::Float(s.fade.blend as f32)]);
     }
-    native::<i32>("VRReloadFingerBlend", &[Value::Int32(h as i32), Value::Float(s.fade.blend as f32)]);
+    if s.fade.cross_dur > 1e-4 && s.fade.prev.is_some() && s.fade.target.is_some() {
+        s.fade.cross_t += dt;
+        let u = (s.fade.cross_t / s.fade.cross_dur).clamp(0.0, 1.0);
+        let k = u * u * (3.0 - 2.0 * u);
+        if let Some(mixed) = mix_pose(s.fade.prev.as_ref(), s.fade.target.as_ref(), k) {
+            apply_grip(h, &mixed, s.fade.blend);
+        }
+        if u >= 1.0 {
+            s.fade.prev = None;
+            s.fade.cross_dur = 0.0;
+        }
+    }
 }
 pub(super) fn pull_in_reset(s: &mut State) {
     s.pull = Pull::default();
 }
-/// pullIn: a critically-damped spring from 0 to 1 over PULL_MS (the hand arriving).
+/// pullIn: a critically-damped spring from 0 to 1 over PULL_MS (or faster SLIDE_PULL_MS for slide grabs so
+/// the wrist seats before fingers close, avoiding finger pass-through on the slide).
 pub(super) fn pull_in(s: &mut State, key: &str, dt: f64) -> f64 {
     if s.pull.key.as_deref() != Some(key) {
         s.pull = Pull { key: Some(key.to_string()), x: 0.0, v: 0.0 };
     }
-    let wn = 6.283185307 / (PULL_MS / 1000.0);
+    let ms = if key == "slide" { SLIDE_PULL_MS } else { PULL_MS };
+    let wn = 6.283185307 / (ms / 1000.0);
     let d = dt.clamp(0.0, 0.1);
     let steps = ((d / 0.002).floor() as usize + 1).min(64);
     let sdt = d / steps as f64;
@@ -361,44 +452,17 @@ pub(super) fn hand_grip(g: &J, hand: usize, across: usize) -> J {
     }
     m
 }
-fn reflect_grip(g: &J, up: usize, across: usize, phi: f64) -> J {
-    let (p, q) = (across % 3 + 1, (across + 1) % 3 + 1);
-    let (c, sn) = (phi.cos(), phi.sin());
-    let mv = |v: &J| -> J {
-        let Some(a) = v.as_array() else { return v.clone() };
-        let mut o: Vec<f64> = a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
-        if o.len() < 3 {
-            return v.clone();
-        }
-        o[up - 1] = -o[up - 1];
-        let (a1, b1) = (o[p - 1], o[q - 1]);
-        o[p - 1] = c * a1 - sn * b1;
-        o[q - 1] = sn * a1 + c * b1;
-        J::from(o)
-    };
-    let mut m = g.clone();
-    if let Some(o) = m.as_object_mut() {
-        for k in ["off", "previewOff"] {
-            if let Some(v) = g.get(k) {
-                o.insert(k.into(), mv(v));
-            }
-        }
-        if let Some(r) = g.v4("rot") {
-            let mut hv = [0.0; 3];
-            hv[up - 1] = 1.0;
-            let r1 = qmul([hv[0], hv[1], hv[2], 0.0], r);
-            let mut t = [0.0; 3];
-            t[across - 1] = (phi * 0.5).sin();
-            let q2 = qmul([t[0], t[1], t[2], (phi * 0.5).cos()], r1);
-            o.insert("rot".into(), J::from(q2.to_vec()));
-        }
-    }
-    m
-}
-/// handGrips: the grips a hand may take a part by -- the recorded one, its mirror, or turned round the part.
+/// handGrips: the grips a hand may take a part by -- the recorded one, its baked right-hand counterpart (`gripR`),
+/// or its sagittal mirror (`hand_grip`). Never emits palm-inverting `reflect_grip` candidates on right-hand bolt grabs.
 pub(super) fn hand_grips(g: &J, hand: usize, weapon_basis: bool, side: Option<&str>) -> Vec<J> {
     if g.is_null() {
         return Vec::new();
+    }
+    if hand == 1 {
+        let gr = g.g("gripR");
+        if gr.present() {
+            return vec![gr.clone()];
+        }
     }
     let side = if hand != 1 {
         "recorded"
@@ -408,20 +472,12 @@ pub(super) fn hand_grips(g: &J, hand: usize, weapon_basis: bool, side: Option<&s
             _ => "mirror",
         }
     };
-    let (across, up) = if weapon_basis { (1, 3) } else { (3, 2) };
+    let across = if weapon_basis { 1 } else { 3 };
     match side {
         "recorded" => vec![g.clone()],
-        "mirror" => vec![hand_grip(g, hand, across)],
-        _ => {
-            let mut list = Vec::new();
-            if side == "both" {
-                list.push(hand_grip(g, hand, across));
-            }
-            for k in 0..SIDE_STEPS {
-                list.push(reflect_grip(g, up, across, k as f64 * 2.0 * std::f64::consts::PI / SIDE_STEPS as f64));
-            }
-            list
-        }
+        // Both unlabeled parts and handleSide parts without an explicit baked `gripR` fall back to the
+        // palm-preserving sagittal mirror (`hand_grip`, Rx(180)*r), never the palm-inverting `reflect_grip` (Rz(180)*r).
+        _ => vec![hand_grip(g, hand, across)],
     }
 }
 pub(super) fn hand_hold(hand: usize, o: Option<V3>) -> Option<V3> {
@@ -568,6 +624,10 @@ pub(super) fn qslerp(a: Q, b: Q, t: f64) -> Q {
 struct TraceResult([f32; 24]);
 /// rayHit: the first hit along the segment by the query presets (the last one that hit tried first): position, normal.
 pub(super) fn ray_hit(s: &mut State, a: V3, b: V3) -> Option<(V3, V3)> {
+    ray_hit_material(s, a, b).map(|(p, n, _)| (p, n))
+}
+/// rayHit with the physics material the hit surface is of (a CName hash; gun_sounds.rs picks the sound by it).
+pub(super) fn ray_hit_material(s: &mut State, a: V3, b: V3) -> Option<(V3, V3, u64)> {
     let sq = super::game_system("GetSpatialQueriesSystem");
     if sq.is_null() {
         return None;
@@ -588,7 +648,8 @@ pub(super) fn ray_hit(s: &mut State, a: V3, b: V3) -> Option<(V3, V3)> {
                 s.ray_log += 1;
                 cvr_host::vlog!("[MagDrop] hit via {} at z={:.3} n=({:.2},{:.2},{:.2}) (from Rust)\n", RAY_PRESETS[i], t[2], t[3], t[4], t[5]);
             }
-            return Some(([f64::from(t[0]), f64::from(t[1]), f64::from(t[2])], [f64::from(t[3]), f64::from(t[4]), f64::from(t[5])]));
+            let material = u64::from(t[6].to_bits()) | (u64::from(t[7].to_bits()) << 32);
+            return Some(([f64::from(t[0]), f64::from(t[1]), f64::from(t[2])], [f64::from(t[3]), f64::from(t[4]), f64::from(t[5])], material));
         }
     }
     None
@@ -621,15 +682,18 @@ pub(super) fn case_land(s: &mut State, weapon: &Handle, sc_case_snd: &mut Option
         *sc_case_snd = Some(n.to_string());
     }
     if let Some(n) = sc_case_snd {
-        s.case_q.push((super::belt::now() + 0.45, weapon.clone(), n.clone()));
+        s.case_q.push((super::belt::now() + 0.45, WeakHandle::from_handle(weapon), n.clone()));
     }
 }
 pub(super) fn case_tick(s: &mut State) {
     let t = super::belt::now();
-    let due: Vec<(Handle, String)> = s.case_q.iter().filter(|q| t >= q.0).map(|q| (q.1.clone(), q.2.clone())).collect();
+    let due: Vec<(WeakHandle, String)> = s.case_q.iter().filter(|q| t >= q.0).map(|q| (q.1.clone(), q.2.clone())).collect();
     s.case_q.retain(|q| t < q.0);
     for (w, n) in due {
-        play_snd(&w, Some(&n));
+        let w = w.lock();
+        if !w.is_null() {
+            play_snd(&w, Some(&n));
+        }
     }
 }
 fn handed(weapon: &Handle, name: &str) -> String {
@@ -756,6 +820,14 @@ pub(super) fn reserve_ammo(weapon: &Handle) -> i32 {
     let Some(q) = st::<[u64; 2]>("ItemID", "CreateQuery", &[Value::U64(id[0])]) else { return 0 };
     m::<i32>(&transactions(), "GetItemQuantity", &[Value::Handle(&player()), Value::Ptr(q.as_ptr().cast())]).unwrap_or(0)
 }
+/// Rounds taken back out of the reserve (a magazine's that were given to it to be chambered, and leave with it).
+pub(super) fn take_reserve(weapon: &Handle, n: i32) {
+    if weapon.is_null() || n <= 0 {
+        return;
+    }
+    let Some(id) = ammo_type(weapon) else { return };
+    let _ = m::<bool>(&transactions(), "RemoveItem", &[Value::Handle(&player()), Value::Ptr(id.as_ptr().cast()), Value::Int32(n)]);
+}
 pub(super) fn give_reserve(weapon: &Handle, n: i32) {
     if weapon.is_null() || n <= 0 {
         return;
@@ -868,8 +940,9 @@ pub(super) fn fresh_delta(b: V3) -> (V3, f64) {
 // ---------------------------------------------------------------- the magazine carriers
 /// holdComp: the player's carrier component for that hand (vrp_hold_left / right), on the weapon plane at LOD 0.
 pub(super) fn hold_comp(s: &mut State, side: usize) -> Handle {
-    if !s.hold.comp[side].is_null() {
-        return s.hold.comp[side].clone();
+    let cached = s.hold.comp[side].lock();
+    if !cached.is_null() {
+        return cached;
     }
     let want = if side == 0 { "vrp_hold_left" } else { "vrp_hold_right" };
     let Some(c) = super::belt::components(&player()).into_iter().find(|c| super::belt::comp_name(c).contains(want)) else { return Handle::null() };
@@ -883,7 +956,7 @@ pub(super) fn hold_comp(s: &mut State, side: usize) -> Handle {
     if let Some(p) = unsafe { crate::script_call::property(c.instance, "forceLODLevel") } {
         unsafe { *(p as *mut i8) = 0 };
     }
-    s.hold.comp[side] = c.clone();
+    s.hold.comp[side] = WeakHandle::from_handle(&c);
     c
 }
 pub(super) fn item_hold(s: &mut State, side: usize, item: &str, slot: &str) -> bool {
@@ -903,7 +976,11 @@ pub(super) fn item_hold(s: &mut State, side: usize, item: &str, slot: &str) -> b
 }
 pub(super) fn item_parts(s: &mut State, side: usize, slot: &str) -> Option<Vec<Handle>> {
     if let Some(c) = &s.item.comps[side] {
-        return Some(c.clone());
+        let live: Vec<Handle> = c.iter().map(WeakHandle::lock).collect();
+        if live.iter().all(|h| !h.is_null()) {
+            return Some(live);
+        }
+        s.item.comps[side] = None;
     }
     let e = super::belt::in_slot(&player(), slot);
     if e.is_null() {
@@ -920,7 +997,7 @@ pub(super) fn item_parts(s: &mut State, side: usize, slot: &str) -> Option<Vec<H
     if list.is_empty() {
         return None;
     }
-    s.item.comps[side] = Some(list.clone());
+    s.item.comps[side] = Some(list.iter().map(WeakHandle::from_handle).collect());
     Some(list)
 }
 pub(super) fn set_local(c: &Handle, p: V3, q: Q) -> bool {
@@ -949,39 +1026,68 @@ pub(super) fn hold_show(s: &mut State, side: usize, mesh: &str, appearance: Opti
     if c.is_null() {
         return false;
     }
+    let app = appearance.unwrap_or("default");
     if s.hold.mesh[side].as_deref() != Some(mesh) {
-        let p = super::belt::engine_str(mesh);
-        if native::<bool>("VRComponentChangeResource", &[Value::Handle(&c), Value::Ptr(p.as_ptr()), Value::Bool(true)]).is_none() {
+        // Keep the carrier hidden until the new magazine/shell mesh finishes loading so the authored
+        // placeholder mesh on vrp_hold_left/right can never flash in the player's hand on first grab.
+        super::belt::toggle(&c, false);
+        if !crate::engine_objects::component_change_resource_and_appearance(
+            &c,
+            mesh,
+            CName::hashed(app).0,
+            false,
+        ) {
+            s.hold.on[side] = false;
+            s.hold.pending[side] = false;
             return false;
         }
         s.hold.mesh[side] = Some(mesh.to_string());
-        s.hold.skin[side] = None;
-    }
-    let app = appearance.unwrap_or("default");
-    if s.hold.skin[side].as_deref() != Some(app) {
-        super::belt::change_appearance(&c, app, true);
+        s.hold.skin[side] = Some(app.to_string());
+        s.hold.on[side] = true;
+        if crate::engine_objects::component_reload_pending(&c) {
+            s.hold.pending[side] = true;
+            return true;
+        }
+        s.hold.pending[side] = false;
+        return super::belt::toggle(&c, true);
+    } else if s.hold.skin[side].as_deref() != Some(app) {
+        super::belt::change_appearance(&c, app, false);
         s.hold.skin[side] = Some(app.to_string());
     }
-    if !s.hold.on[side] {
+    if !s.hold.on[side] || s.hold.pending[side] {
+        s.hold.on[side] = true;
+        if crate::engine_objects::component_reload_pending(&c) {
+            s.hold.pending[side] = true;
+            return true;
+        }
+        s.hold.pending[side] = false;
         if !super::belt::toggle(&c, true) {
             return false;
         }
-        s.hold.on[side] = true;
     }
     true
 }
 pub(super) fn hold_place(s: &mut State, side: usize, p: V3, q: Q) -> bool {
     let c = hold_comp(s, side);
-    !c.is_null() && set_local(&c, p, q)
+    if c.is_null() {
+        return false;
+    }
+    let ok = set_local(&c, p, q);
+    if s.hold.on[side] && s.hold.pending[side] && !crate::engine_objects::component_reload_pending(&c) {
+        s.hold.pending[side] = false;
+        super::belt::toggle(&c, true);
+    }
+    ok
 }
 pub(super) fn hold_hide(s: &mut State, side: Option<usize>) {
     for k in 0..2usize {
-        if side.is_none_or(|sd| sd == k) && s.hold.on[k] {
+        if side.is_none_or(|sd| sd == k) && (s.hold.on[k] || s.hold.pending[k]) {
             let c = hold_comp(s, k);
             if !c.is_null() {
                 super::belt::toggle(&c, false);
             }
             s.hold.on[k] = false;
+            s.hold.pending[k] = false;
         }
     }
 }
@@ -1012,12 +1118,9 @@ pub(super) fn rig_write_clear() {
 pub(super) fn track_write(which: i32, track: i32, v: f64, mode: i32) {
     native::<()>("VRRigTrackWrite", &[Value::Int32(which), Value::Int32(track), Value::Float(v as f32), Value::Int32(mode)]);
 }
-/// M.slotBind: the left hand slot's bind (the rig's) when the measured one is off it by more than 25 mm / ~8 degrees.
+/// M.slotBind: the hand slot's rig bind (left or right) when the measured one is off it by more than 25 mm / ~8 degrees.
 pub(super) fn slot_bind(side: usize, r: V3, e: Q) -> Option<[f64; 7]> {
-    if side != 0 {
-        return None;
-    }
-    let b = SLOT_BIND;
+    let b = if side == 0 { SLOT_BIND } else { SLOT_BIND_R };
     let d = [r[0] - b[0], r[1] - b[1], r[2] - b[2]];
     let dot = (e[0] * b[3] + e[1] * b[4] + e[2] * b[5] + e[3] * b[6]).abs();
     if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 0.025 * 0.025 && dot > 0.99 {
@@ -1102,4 +1205,77 @@ pub(super) fn rig_write_off(which: i32, bone: i32) {
 }
 pub(super) fn rig_write_scale(which: i32, bone: i32, v: f64) {
     native::<()>("VRRigWriteScale", &[Value::Int32(which), Value::Int32(bone), Value::Float(v as f32)]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn right_hand_bolt_grips_are_palm_down_and_have_valid_poses() {
+        let mut checked = 0usize;
+        for cfg in data::configs() {
+            let sc = cfg.g("slide");
+            let Some(hs) = sc.s("handleSide") else { continue };
+            let wid = cfg.s("id").unwrap_or("?");
+            let grips = sc.g("grips").as_object().expect("handleSide weapon must have grips");
+            for (gname, rec) in grips {
+                let cands = hand_grips(rec, 1, true, Some(hs));
+                assert_eq!(cands.len(), 1, "{wid}/{gname}: expected 1 deterministic right-hand grip, got {}", cands.len());
+                let g = &cands[0];
+                let q = g.v4("rot").expect("right-hand bolt grip missing rot");
+                // In RightHand local space, +Z points out the palm; palm_z < 0 guarantees palm DOWN (never palm-UP).
+                let palm_w = qrot(q, [0.0, 0.0, 1.0]);
+                assert!(
+                    palm_w[2] < 0.0,
+                    "{wid}/{gname} (hs={hs}): right-hand bolt grip flipped palm-up! palm_z={:.3}",
+                    palm_w[2]
+                );
+                let pose_name = g.s("pose").expect("right-hand bolt grip missing pose");
+                assert!(
+                    data::pose(pose_name).is_some(),
+                    "{wid}/{gname}: pose '{pose_name}' missing from reload_data.json"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 20, "expected >=20 handleSide grips checked, got {checked}");
+    }
+
+    #[test]
+    fn detachable_mag_filter_matches_mag_weapons_only() {
+        let find = |id: &str| {
+            data::configs()
+                .iter()
+                .copied()
+                .find(|c| c.s("id") == Some(id))
+                .unwrap_or_else(|| panic!("missing weapon config {id}"))
+        };
+        for mag_w in [
+            "constitutional_unity",
+            "militech_ajax",
+            "arasaka_masamune",
+            "militech_achilles",
+            "tsunami_rasetsu",
+            "krausser_grit",
+            "kangtao_chao",
+            "militech_crusher",
+            "techtronika_pozhar",
+        ] {
+            assert!(super::super::reload_frame::has_detachable_mag(find(mag_w)), "{mag_w} should be detachable mag");
+        }
+        for non_mag_w in [
+            "budget_carnage",
+            "constitutional_tactician",
+            "rostovic_satara",
+            "rostovic_igla",
+            "malorian_overture",
+            "darra_nova",
+            "darra_quasar",
+            "techtronika_burya",
+            "techtronika_metel",
+        ] {
+            assert!(!super::super::reload_frame::has_detachable_mag(find(non_mag_w)), "{non_mag_w} must NOT be detachable mag");
+        }
+    }
 }

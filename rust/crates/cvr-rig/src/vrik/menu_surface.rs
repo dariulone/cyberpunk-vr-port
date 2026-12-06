@@ -32,6 +32,9 @@ fn stat(i: usize) -> &'static AtomicU64 {
     // SAFETY: the C++ half's exported counters.
     unsafe { &CyberpunkVR_MenuSurfaceStats[i] }
 }
+pub fn stats_snapshot() -> [u64; 8] {
+    core::array::from_fn(|i| stat(i).load(Ordering::Relaxed))
+}
 fn log(text: &str) {
     super::env::log(text);
 }
@@ -142,7 +145,10 @@ unsafe fn component_of(entry: usize) -> Handle {
         return component;
     }
     let name = at::<CName>(component.instance as usize + 0x40);
-    if (name != CName::hashed("vrp_menu_ui") && name != CName::hashed("vrp_lobby_ui"))
+    if (name != CName::hashed("vrp_menu_ui")
+        && name != CName::hashed("vrp_lobby_ui")
+        && name != CName::hashed("vrp_map_ui")
+        && name != CName::hashed("vrp_settings_ui"))
         || !object_class(component.instance).is_some_and(|c| c.is_a(CName::hashed("WorldWidgetComponent")))
     {
         return Handle::null();
@@ -161,6 +167,12 @@ unsafe fn size_of(component: usize) -> [u32; 2] {
     if path == resource_path("vrport\\ui\\vr_menu_beam.inkwidget") {
         return [16, 2048];
     }
+    // The embedded native 3D World Map and 1:1 Game Settings at native 4K (3840x2160, 1:1 with zero downscale blur).
+    if path == resource_path("base\\gameplay\\gui\\fullscreen\\world_map\\world_map.inkwidget")
+        || path == resource_path("base\\gameplay\\gui\\fullscreen\\settings\\settings_main.inkwidget")
+    {
+        return [3840, 2160];
+    }
     // The lobby terminal's screen: tools/vr_lobby_assets/make_lobby_assets.py CANVAS.
     if path == resource_path("vrport\\ui\\vr_lobby.inkwidget") {
         return [2580, 1980];
@@ -172,22 +184,30 @@ unsafe fn size_of(component: usize) -> [u32; 2] {
     [0, 0]
 }
 /// VirtualWindow::FitTexture assumes a square atlas slot (it shrinks a portrait canvas and reports an aspect crop to
-/// the mesh material); the texture already has the canvas's extent, so both transforms are identities here.
+/// the mesh material); the texture already has the canvas's extent, so both transforms are identities here (or the
+/// uniform 3840x2160 -> 2560x1440 ratio for the embedded world map).
 unsafe fn fit_window(entry: usize, component: usize) {
     let size = size_of(component);
     let window = at::<usize>(entry + ENTRY_WINDOW);
     if window == 0 || size[0] == 0 {
         return;
     }
-    let scale = [1.0f32, 1.0];
+    let path = at::<u64>(component + COMPONENT_WIDGET_RESOURCE);
+    let scale = if path == resource_path("base\\gameplay\\gui\\fullscreen\\world_map\\world_map.inkwidget")
+        || path == resource_path("base\\gameplay\\gui\\fullscreen\\settings\\settings_main.inkwidget")
+    {
+        [size[0] as f32 / 3840.0, size[1] as f32 / 2160.0]
+    } else {
+        [1.0f32, 1.0]
+    };
     let current = at::<[f32; 2]>(window + WIDGET_RENDER_SCALE);
-    if current[0] != 1.0 || current[1] != 1.0 {
+    if (current[0] - scale[0]).abs() > 1e-4 || (current[1] - scale[1]).abs() > 1e-4 {
         type SetScale = unsafe extern "C" fn(usize, *const [f32; 2]);
         core::mem::transmute::<usize, SetScale>(image_base() + SET_SCALE_RVA)(window, &scale);
     }
     let crop = at::<[f32; 2]>(window + WINDOW_CROP);
     if crop[0] != 1.0 || crop[1] != 1.0 {
-        set(window + WINDOW_CROP, scale);
+        set(window + WINDOW_CROP, [1.0f32, 1.0]);
         set(component + COMPONENT_DIRTY, at::<u8>(component + COMPONENT_DIRTY) | 1);
     }
 }

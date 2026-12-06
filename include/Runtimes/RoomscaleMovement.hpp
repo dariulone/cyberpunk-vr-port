@@ -43,7 +43,7 @@ inline float TrackingYaw(float entityYaw, float bodyRealign) {
 // Translation starts from rest at the free-zone boundary. The angular follower
 // intentionally keeps its shorter response; sharing its exponential fraction
 // made a 5.2cm lean produce a 2.7cm first CCT step in the live trace.
-// IT ENDS UNDER THE HEAD, AND THEN IT STANDS STILL (2026-11-06, user: "the legs twitch a hundred times"). A follow used
+// IT ENDS UNDER THE HEAD, AND THEN IT STANDS STILL. A follow used
 // to end only within half a millimetre of the headset, which is inside a headset's own position noise (0.3-0.5 mm and
 // a slow wander of about as much): it never ended, and every frame of tracking noise after a step was a capsule move --
 // 0.1-0.19 m/s pulses on a body standing still, each one a step of the walking animation. Now a follow ends once the
@@ -145,7 +145,7 @@ private:
 
 // THE WALK THE REST OF THE GAME SEES (strict mode, 2026-11-07). With the body strictly under the head every move of the
 // neck is a capsule move -- a lean, a sway, the headset's own noise -- and every reader of the player's velocity (the
-// locomotion animation first: user, "чтобы он не запускал анимацию 1000 раз") would see each of them as a start and a
+// locomotion animation first so it does not restart repeatedly) would see each of them as a start and a
 // stop. Those readers get the physical part of the velocity only as a WALK: smoothed over kTau, and only once the
 // smoothed speed has passed kWalkOn, until it has stayed under kWalkOff for kWalkOffHold. Standing, leaning, swaying
 // and stepping in place, they see nothing of it; walking, they see one steady speed. The capsule itself still moves

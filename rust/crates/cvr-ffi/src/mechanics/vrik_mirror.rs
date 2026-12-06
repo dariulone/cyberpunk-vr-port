@@ -191,8 +191,10 @@ fn unbind() {
     rt::global_call("VRMirrorDoubleClear", &[]);
 }
 
+/// The mirror double's frame. The workspot system (a ScriptGameInstance getter: a function lookup and a VM call) is
+/// fetched only where it is used -- past the unbound branch's 10 Hz gate, and in the bound branch once the double is
+/// known to be there -- instead of on every frame, where nine frames in ten dropped it unread.
 fn mirror_frame(s: &mut State, player: &Handle, dt: f64) {
-    let ws = workspots();
     let Some(m) = s.mirror.as_mut() else {
         s.timer += dt;
         s.seen_t += dt;
@@ -200,6 +202,7 @@ fn mirror_frame(s: &mut State, player: &Handle, dt: f64) {
             return;
         }
         s.timer = 0.0;
+        let ws = workspots();
         let hub = mirror_hub();
         if hub.is_some() {
             s.seen_t = 0.0;
@@ -245,6 +248,7 @@ fn mirror_frame(s: &mut State, player: &Handle, dt: f64) {
         s.timer = 0.0;
         bind(&double); // cheap for the same entity; rebinds a rebuilt rig
     }
+    let ws = workspots();
     // in the scene's workspot (at the start, or put back by a hub branch): let out once the mirror's hub is up
     if r::b(&ws, "IsActorInWorkspot", &[A::H(player)]) {
         m.freed = false;
@@ -466,18 +470,23 @@ fn cyberware_frame(s: &mut State, dt: f64) {
 
 /// A development check (CVR_VRIK_TEST=<kind>, inherited by the game from the probe session): 20 s into the world the
 /// change is asked for as the console would, and each status it passes through is logged.
+///
+/// The variable is read once, at the first frame with a player, and kept: it is inherited at launch and nothing in the
+/// process sets it, and reading it every frame was an environment lookup (the process lock, a UTF-16 key, a failed
+/// block scan) on every frame of normal play.
 fn self_test(dt: f64) {
     thread_local! {
         static T: std::cell::Cell<(f64, bool)> = const { std::cell::Cell::new((0.0, false)) };
         static LAST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     }
-    let Ok(kind) = std::env::var("CVR_VRIK_TEST") else { return };
+    static KIND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(kind) = KIND.get_or_init(|| std::env::var("CVR_VRIK_TEST").ok()).as_deref() else { return };
     let (t, asked) = T.with(|c| c.get());
     let t = t + dt;
     T.with(|c| c.set((t, asked)));
     if !asked && t > 20.0 {
         T.with(|c| c.set((t, true)));
-        let r = equip_cyberware(&kind);
+        let r = equip_cyberware(kind);
         log!("[mechanics] vrik: self-test EquipCyberware({kind}) -> {r:?} (from Rust)\n");
     }
     if asked {

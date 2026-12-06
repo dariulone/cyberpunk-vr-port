@@ -609,7 +609,7 @@ static void SeedLiveControls(LiveControlsValues& v, LiveControlsSubsystems& s) {
     v.xrMenuFollowDeg = 60.0f;
     v.xrHudPanel = 1;
     v.xrHudFollowDeg = 60.0f;
-    v.xrHudFov = 65.4f;
+    v.xrHudFov = 70.0f;
     v.xrHudDistance = 1.5f;
     v.xrInteractionPanel = 1;
     v.xrInteractionFollowDeg = 0.0f;
@@ -620,7 +620,7 @@ static void SeedLiveControls(LiveControlsValues& v, LiveControlsSubsystems& s) {
     v.xrHudStereoDepth = 1;
     v.xrHudBrightness = 1.0f;
     v.xrHudShadow = 1.0f;
-    v.xrHudGlow = 1.0f;
+    v.xrHudGlow = 0.0f;
     v.monoCascades = CyberpunkVR_MonoCascades.load(std::memory_order_relaxed);
     v.monoMode = CyberpunkVR_MonoMode;
     v.afw = CyberpunkVR_Afw==cvr::afw::kModeAfw;
@@ -766,7 +766,7 @@ static void SeedLiveControls(LiveControlsValues& v, LiveControlsSubsystems& s) {
     v.xrSnapTurnAngleDeg = g_liveControls.xrSnapTurnAngleDeg > 0.0f ? g_liveControls.xrSnapTurnAngleDeg : 30.0f;
     v.xrMovementSource = g_liveControls.xrMovementSource;
     v.xrMovementSpeedMode = 0;
-    v.xrSprintMode = 0;
+    v.xrSprintMode = 1;
     v.xrLeftStickDeadzone = .15f;
     v.xrRightStickDeadzone = .15f;
     v.xrMaxInputThreshold = .90f;
@@ -924,7 +924,7 @@ void PollLiveControls() {
     g_liveControls.xrHudStereoDepth=xrHudStereoDepth!=0;
     g_liveControls.xrHudBrightness=(xrHudBrightness>=0.25f && xrHudBrightness<=3) ? xrHudBrightness : 1;
     g_liveControls.xrHudShadow=(xrHudShadow>=0 && xrHudShadow<=2) ? xrHudShadow : 1;
-    g_liveControls.xrHudGlow=(xrHudGlow>=0 && xrHudGlow<=2) ? xrHudGlow : 1;
+    g_liveControls.xrHudGlow=(xrHudGlow>=0 && xrHudGlow<=2) ? xrHudGlow : 0.0f;
     cvr::hud::SetLayoutSettings(hudElements);
     g_liveControls.xrHudFollowDeg=(xrHudFollowDeg>=5 && xrHudFollowDeg<=90) ? xrHudFollowDeg : 60.0f;
     g_liveControls.xrInteractionPanel=xrInteractionPanel!=0;
@@ -932,7 +932,7 @@ void PollLiveControls() {
     g_liveControls.xrLootFollowDeg=(xrLootFollowDeg>=0 && xrLootFollowDeg<=90)?xrLootFollowDeg:0.0f;
     g_liveControls.xrInteractionDistance=(xrInteractionDistance>=.5f && xrInteractionDistance<=5)?xrInteractionDistance:2.0f;
     g_liveControls.xrInteractionFov=(xrInteractionFov>=30 && xrInteractionFov<=120)?xrInteractionFov:75.0f;
-    g_liveControls.xrHudFov=(xrHudFov>=30 && xrHudFov<=120) ? xrHudFov : 65.4f;
+    g_liveControls.xrHudFov=(xrHudFov>=30 && xrHudFov<=120) ? xrHudFov : 70.0f;
     g_liveControls.xrHudDistance=(xrHudDistance>=0.5f && xrHudDistance<=5) ? xrHudDistance : 1.5f;
     g_liveControls.xr3DofMovement = xr3DofMovement;
     g_liveControls.xrFirstLaunch = xrFirstLaunch != 0 ? 1 : 0;
@@ -1813,7 +1813,7 @@ extern "C" void SetLiveControlsUiState(const LiveControlsUiState* state, int per
     CyberpunkVR_InteractionAnchor=state->xrInteractionAnchor!=0;
     g_liveControls.xrHudBrightness=(state->xrHudBrightness>=0.25f && state->xrHudBrightness<=3) ? state->xrHudBrightness : 1;
     g_liveControls.xrHudShadow=(state->xrHudShadow>=0 && state->xrHudShadow<=2) ? state->xrHudShadow : 1;
-    g_liveControls.xrHudGlow=(state->xrHudGlow>=0 && state->xrHudGlow<=2) ? state->xrHudGlow : 1;
+    g_liveControls.xrHudGlow=(state->xrHudGlow>=0 && state->xrHudGlow<=2) ? state->xrHudGlow : 0.0f;
     cvr::hud::SetLayoutSettings(state->hudElements);
     g_liveControls.xrHudFollowDeg=(state->xrHudFollowDeg>=5 && state->xrHudFollowDeg<=90) ? state->xrHudFollowDeg : 60.0f;
     g_liveControls.xrInteractionPanel=state->xrInteractionPanel!=0;
@@ -1821,7 +1821,7 @@ extern "C" void SetLiveControlsUiState(const LiveControlsUiState* state, int per
     g_liveControls.xrLootFollowDeg=(state->xrLootFollowDeg>=0 && state->xrLootFollowDeg<=90)?state->xrLootFollowDeg:0.0f;
     g_liveControls.xrInteractionDistance=(state->xrInteractionDistance>=.5f && state->xrInteractionDistance<=5)?state->xrInteractionDistance:2.0f;
     g_liveControls.xrInteractionFov=(state->xrInteractionFov>=30 && state->xrInteractionFov<=120)?state->xrInteractionFov:75.0f;
-    g_liveControls.xrHudFov=(state->xrHudFov>=30 && state->xrHudFov<=120) ? state->xrHudFov : 65.4f;
+    g_liveControls.xrHudFov=(state->xrHudFov>=30 && state->xrHudFov<=120) ? state->xrHudFov : 70.0f;
     g_liveControls.xrHudDistance=(state->xrHudDistance>=0.5f && state->xrHudDistance<=5) ? state->xrHudDistance : 1.5f;
     g_liveControls.xrMenuRect = state->xrMenuRect != 0 ? 1 : 0;
     g_liveControls.xrMenuFov = state->xrMenuFov > 1.0f ? state->xrMenuFov : 65.0f;

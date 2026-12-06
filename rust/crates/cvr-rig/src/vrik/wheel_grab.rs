@@ -122,6 +122,11 @@ struct WheelHand {
     welded: bool,
     weld_pos: V3,
     weld_rot: Q,
+    /// Axial horn pad tracking (depth > 0 driver side, <= 0 pressed into hub).
+    horn_prev_depth: f32,
+    horn_prev_valid: bool,
+    horn_armed: bool,
+    horn_strike_until_ms: u64,
 }
 const HAND0: WheelHand = WheelHand {
     blend: 0.0,
@@ -147,6 +152,10 @@ const HAND0: WheelHand = WheelHand {
     welded: false,
     weld_pos: [0.0; 3],
     weld_rot: ID,
+    horn_prev_depth: 0.0,
+    horn_prev_valid: false,
+    horn_armed: false,
+    horn_strike_until_ms: 0,
 };
 /// [0] right, [1] left.
 static mut WHEEL: [WheelHand; 2] = [HAND0; 2];
@@ -541,9 +550,11 @@ pub unsafe extern "C" fn cvr_anim_wheel_update(dtSec: f32) {
         }
     }
     let mut radius = c.radius;
-    if !(radius > 0.05) || radius > 1.0 {
-        radius = 0.28;
+    if !(radius >= 0.05) || radius > 1.0 {
+        radius = 0.13;
     }
+    let rim_band = (radius * 0.46).clamp(0.04, RIM_BAND);
+    let rim_depth = (radius * 0.54).clamp(0.05, RIM_DEPTH);
     let mut dt = dtSec;
     if dt < 0.0 {
         dt = 0.0;
@@ -574,7 +585,7 @@ pub unsafe extern "C" fn cvr_anim_wheel_update(dtSec: f32) {
             if let Some(f) = &frame {
                 let (angle, radial, depth) = wheel_coords(f, &w.target);
                 rim_angle = angle;
-                w.at_wheel = (radial - SPAN * 0.5).abs() <= RIM_BAND && depth.abs() <= RIM_DEPTH;
+                w.at_wheel = (radial - SPAN * 0.5).abs() <= rim_band && depth.abs() <= rim_depth;
                 if grip && !w.grip_prev && !w.engaged {
                     cvr_host::vlog_to!(super::env::log,
                         "[wheel] {} grip {} the rim: {:.0} deg, {:.3} m from the hub (rim {:.3}), {:+.3} m off its face\n",
@@ -683,7 +694,7 @@ pub unsafe extern "C" fn cvr_anim_wheel_update(dtSec: f32) {
 
     publish_minimap_anchor();
 
-    // HORN: a hand at the hub, not grabbing, not the gun hand.
+    // HORN: must actively push into or slap/strike the wheel hub pad along its normal (never just hover nearby).
     let mut horn_mask = 0i32;
     {
         let horn_enabled = c.horn != 0;
@@ -691,19 +702,43 @@ pub unsafe extern "C" fn cvr_anim_wheel_update(dtSec: f32) {
         if !(horn_r >= HORN_RADIUS_MIN) || horn_r > HORN_RADIUS_MAX {
             horn_r = HORN_RADIUS_DEFAULT;
         }
-        let r_in = horn_r;
-        let r_out = horn_r + HORN_HYSTERESIS;
+        let horn_frame = if driving && CENTER_VALID && MOUNTED_CAR.load(Ordering::Relaxed) {
+            wheel_frame_now()
+        } else {
+            None
+        };
+        let r_cap = if SPAN > 0.15 { (SPAN * 0.5 - 0.03).max(0.05) } else { horn_r };
+        let r_lat = horn_r.min(r_cap);
+        let now_ms = tick_ms();
         for h in 0..2usize {
             let w = &mut WHEEL[h];
-            let mut at = false;
             let horn_blocked = h == gun_hand && weapon_out;
-            if horn_enabled && driving && !horn_blocked && CENTER_VALID && w.target_valid && !w.engaged {
-                let dx = w.target[0] - CENTER[0];
-                let dy = w.target[1] - CENTER[1];
-                let dz = w.target[2] - CENTER[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                let r = if w.at_hub { r_out } else { r_in };
-                at = d2 <= r * r;
+            let mut at = false;
+            if let (true, true, false, true, false, Some(f)) =
+                (horn_enabled, driving, horn_blocked, w.target_valid, w.engaged, horn_frame)
+            {
+                let (_, radial, depth) = wheel_coords(&f, &w.target);
+                let (honk, armed, strike_until) = horn_pad_step(
+                    radial,
+                    depth,
+                    w.horn_prev_depth,
+                    w.horn_prev_valid,
+                    dt,
+                    now_ms,
+                    r_lat,
+                    w.at_hub,
+                    w.horn_armed,
+                    w.horn_strike_until_ms,
+                );
+                w.horn_prev_depth = depth;
+                w.horn_prev_valid = true;
+                w.horn_armed = armed;
+                w.horn_strike_until_ms = strike_until;
+                at = honk;
+            } else {
+                w.horn_prev_valid = false;
+                w.horn_armed = false;
+                w.horn_strike_until_ms = 0;
             }
             w.at_hub = at;
             if at {
@@ -821,6 +856,14 @@ pub unsafe extern "C" fn cvr_anim_wheel_steer_input() -> f32 {
     if (state & 3) != 0 {
         let mut sample = WheelTrackingFrame::default();
         if tracking_frame(&mut sample) {
+            // Item #8(a): When PatchCamera subtracted `taken` (player turned physically in room before entering the
+            // vehicle without an OpenXR recenter), rotate tracking-space head orientation and position by `-taken`
+            // about OpenXR +Y so `TrackedWheelSteering` measures steering and bike lean in cabin coordinates instead
+            // of inverted/rotated room coordinates.
+            let player = super::roomscale_move::cvr_roomscale_player_identity();
+            if let Some(taken) = super::body_heading::resume_offset(player, sample.origin) {
+                sample.undo_room_yaw(taken);
+            }
             frame = sample;
         }
     }
@@ -1056,6 +1099,10 @@ pub unsafe extern "C" fn cvr_anim_wheel_reset() {
         w.target_frame = 0;
         w.ref_valid = false;
         w.on_rim = false;
+        w.horn_prev_depth = 0.0;
+        w.horn_prev_valid = false;
+        w.horn_armed = false;
+        w.horn_strike_until_ms = 0;
     }
     CENTER_VALID = false;
     MINIMAP_VEHICLE = 0;
@@ -1114,5 +1161,87 @@ pub unsafe extern "C" fn SetVRWheelGamepadProfile(_this: *mut core::ffi::c_void,
     let accepted = cvr_anim_wheel_set_gamepad_profile(inner, outer);
     if !out.is_null() {
         *out = accepted;
+    }
+}
+
+/// Pure horn-pad press/strike detector in the steering wheel's frame:
+/// - `radial`: distance in the wheel plane from the hub center (m)
+/// - `depth`: signed height along wheel face normal (+ toward driver, 0 at wheel face, < 0 pushed into hub)
+/// Hovering nearby (`depth > 0.005` with low speed) NEVER honks; the player must either push through the
+/// hub face from the driver side (`armed && depth <= 0.005`) or slap/strike inward (`depth <= 0.04 && v_in >= 0.38`).
+#[allow(clippy::too_many_arguments)]
+fn horn_pad_step(
+    radial: f32,
+    depth: f32,
+    prev_depth: f32,
+    prev_valid: bool,
+    dt: f32,
+    now_ms: u64,
+    r_lat: f32,
+    was_at_hub: bool,
+    was_armed: bool,
+    prev_strike_until_ms: u64,
+) -> (bool, bool, u64) {
+    let mut armed = was_armed;
+    let mut strike_until = prev_strike_until_ms;
+    if radial > r_lat + 0.06 {
+        armed = false;
+    } else if depth >= 0.025 {
+        armed = true;
+    }
+    let v_in = if prev_valid && dt > 1e-4 { (prev_depth - depth) / dt } else { 0.0 };
+    let r_lim = if was_at_hub { r_lat + HORN_HYSTERESIS } else { r_lat };
+    let over_pad = radial <= r_lim && depth >= -0.14;
+    if over_pad && depth <= 0.04 && v_in >= 0.38 {
+        strike_until = now_ms.saturating_add(180);
+    }
+    let pushed = over_pad && ((armed && depth <= 0.005) || (was_at_hub && depth <= 0.025));
+    let struck = over_pad && now_ms < strike_until;
+    (pushed || struck, armed, strike_until)
+}
+
+#[cfg(test)]
+mod horn_tests {
+    use super::horn_pad_step;
+
+    #[test]
+    fn hover_near_hub_does_not_honk() {
+        let mut armed = false;
+        let mut at = false;
+        let mut strike = 0u64;
+        let mut prev = 0.07f32;
+        for step in 0..10 {
+            let depth = 0.06 - step as f32 * 0.001; // slowly drifting around 5..6 cm in front of pad
+            let (h, a, s) = horn_pad_step(0.02, depth, prev, step > 0, 0.016, step * 16, 0.11, at, armed, strike);
+            assert!(!h, "hovering at depth={depth} must not trigger horn");
+            (at, armed, strike, prev) = (h, a, s, depth);
+        }
+    }
+
+    #[test]
+    fn push_through_pad_honks_and_releases_on_pullback() {
+        // Approach from driver side (arms at depth >= 0.025)
+        let (h1, a1, s1) = horn_pad_step(0.02, 0.05, 0.05, false, 0.016, 100, 0.11, false, false, 0);
+        assert!(!h1 && a1);
+        // Push into pad face (depth = 0.002 <= 0.005)
+        let (h2, a2, s2) = horn_pad_step(0.02, 0.002, 0.05, true, 0.2, 300, 0.11, h1, a1, s1);
+        assert!(h2, "pushing into hub must trigger horn");
+        // Hold slightly back within hysteresis (0.020 <= 0.025)
+        let (h3, a3, s3) = horn_pad_step(0.02, 0.020, 0.002, true, 0.016, 316, 0.11, h2, a2, s2);
+        assert!(h3);
+        // Pull away (> 0.025) releases horn
+        let (h4, _, _) = horn_pad_step(0.02, 0.040, 0.020, true, 0.016, 332, 0.11, h3, a3, s3);
+        assert!(!h4, "pulling away must release horn");
+    }
+
+    #[test]
+    fn slap_strike_honks_even_before_reaching_zero() {
+        // Fast inward slap: 0.05 -> 0.03 in 0.02s => v_in = 1.0 m/s >= 0.38
+        let (h, a, s) = horn_pad_step(0.01, 0.03, 0.05, true, 0.02, 500, 0.11, false, true, 0);
+        assert!(h, "slap toward hub must trigger horn");
+        assert!(s >= 680);
+        // After latch expires and hand stays at 0.035, horn stops
+        let (h2, _, _) = horn_pad_step(0.01, 0.035, 0.035, true, 0.02, 700, 0.11, h, a, s);
+        assert!(!h2);
     }
 }

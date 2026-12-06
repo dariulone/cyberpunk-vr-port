@@ -133,7 +133,10 @@ fn answer(ui: &Rc<RefCell<Ui>>, name: &str, args: &[Arg]) {
             Arg::Int(i) => Value::Int32(*i),
         })
         .collect();
-    let out = call(name, &values).unwrap_or_else(|| format!("{name}: NightCoop does not have it"));
+    let out = call(name, &values).unwrap_or_else(|| {
+        super::menu_locale::set(&super::lobby_ink::language());
+        format!("{name}: {}", super::menu_locale::tr("NightCoop не поддерживает это", "NightCoop does not have it"))
+    });
     let mut u = ui.borrow_mut();
     u.answer = out;
     u.status_at = 0.0;

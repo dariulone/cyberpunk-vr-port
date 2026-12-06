@@ -9,7 +9,7 @@ use super::lobby_ink as ink;
 use super::lobby_rtti::{self as rt, A};
 use super::menu_core::Menu;
 use super::menu_rt::*;
-use red4ext_abi::handle::Handle;
+use red4ext_abi::handle::{Handle, WeakHandle};
 
 #[derive(Default)]
 pub(super) struct Purchase {
@@ -120,13 +120,13 @@ pub(super) fn glamdoc_visit() -> Option<(Handle, Handle)> {
 /// The in-game menu's controller, process-wide as main's shared.menuController was (its OnInitialize hook and the
 /// menu's tick need not run on one thread: kept in the thread's own VShared, the tick's copy stayed null -- every game
 /// tooltip fell back to the menu's card, without the weapon's stats).
-struct SharedController(Handle);
-// SAFETY: a handle the game's threads share as the Lua's table did; read and replaced under the lock.
+struct SharedController(WeakHandle);
+// SAFETY: a weak handle shared across hooks and the menu tick; never extends the controller's lifetime past teardown.
 unsafe impl Send for SharedController {}
 static MENU_CONTROLLER: std::sync::Mutex<Option<SharedController>> = std::sync::Mutex::new(None);
 fn set_menu_controller(h: &Handle, from: i32) {
     let mut g = MENU_CONTROLLER.lock().unwrap_or_else(|p| p.into_inner());
-    let same = g.as_ref().is_some_and(|c| c.0.instance == h.instance);
+    let same = g.as_ref().is_some_and(|c| c.0.lock().instance == h.instance);
     if !same {
         cvr_host::log!(
             "[VRMenu] the in-game menu's controller from hook {from} on thread {:?} (null {}) (from Rust)\n",
@@ -134,10 +134,10 @@ fn set_menu_controller(h: &Handle, from: i32) {
             h.is_null()
         );
     }
-    *g = Some(SharedController(h.clone()));
+    *g = (!h.is_null()).then(|| SharedController(WeakHandle::from_handle(h)));
 }
 pub(super) fn menu_controller() -> Handle {
-    MENU_CONTROLLER.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map_or_else(Handle::null, |c| c.0.clone())
+    MENU_CONTROLLER.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map_or_else(Handle::null, |c| c.0.lock())
 }
 /// The ripperdoc visit, borrowed for `f` (no game call that can reach a hook may be made inside).
 pub(super) fn with_visit<R>(f: impl FnOnce(Option<&mut Visit>) -> R) -> R {
@@ -508,6 +508,14 @@ pub(super) fn cancel_all(_m: &mut Menu) {
         v.stash = None;
     });
 }
+/// Release vendor/stash visit handles without script calls on world teardown.
+pub(super) fn detach() {
+    if IN_VS.with(|c| c.get()) {
+        return;
+    }
+    let old = VS.lock().unwrap_or_else(|p| p.into_inner()).take();
+    drop(old);
+}
 pub(super) fn restore_presentation(_m: &mut Menu) {
     restore_presentation_vs();
 }
@@ -772,11 +780,17 @@ pub(in crate::mechanics) fn vendor_test(dt: f64) {
         static T: std::cell::Cell<(f64, u32, usize)> = const { std::cell::Cell::new((0.0, 0, 0)) };
     }
     trade_tick(dt);
-    if std::env::var_os("CVR_VENDOR_WALK").is_some() || WALK_ON.with(|c| c.get()) {
+    // CVR_VENDOR_WALK read once, at the first tick (inherited at launch, like CVR_VENDOR_TEST below: set it before the
+    // game starts); WALK_ON, the dev command's runtime switch, is still asked every frame
+    static WALK_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *WALK_ENV.get_or_init(|| std::env::var_os("CVR_VENDOR_WALK").is_some()) || WALK_ON.with(|c| c.get()) {
         vendor_walk(dt);
         return;
     }
-    if std::env::var_os("CVR_VENDOR_TEST").is_none() {
+    // the switch read once, at the first tick (it is inherited at launch: set it before the game starts); this runs
+    // every frame, and each read took the environment's lock and scanned its block for nothing
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_VENDOR_TEST").is_some()) {
         return;
     }
     let pl = player();

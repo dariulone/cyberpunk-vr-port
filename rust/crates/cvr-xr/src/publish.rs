@@ -1,17 +1,17 @@
 //! The hands published to the VRIK solve (formerly the filters and the seqlock packet of
 //! OpenXRManager::FlushHandsToShared): a hand coming back into tracking glides to where it is (cvr-body's Reacquire),
-//! the one hand filter in UEVR's form on the pose the arms actually read (delta-time lerp with the distance term,
-//! outside the head frame by default, off on the wheel, scaled under frame generation), and the packet written into the
-//! shared block under its seqlock: the hands (the right one with the weapon offset), the view anchor, the sample's
-//! stamp, the head's orientation and height, the neck pivot, the head's position.
+//! VR velocity-adaptive One-Euro pose filter (`cvr-body::hand_filter::OneEuroPoseFilter`, outside the head frame
+//! by default, off on the wheel), and the packet written into the shared block under its seqlock: the hands (the right
+//! one with the weapon offset), the view anchor, the sample's stamp, the head's orientation and height, the neck pivot,
+//! the head's position.
 //!
 //! Choosing the reference head, locating the hands for the frame and keeping what was published stay with
 //! OpenXRManager for now.
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 use cvr_body::cmath::{cos, sin};
+use cvr_body::hand_filter::{preset_from_setting, OneEuroPoseFilter};
 use cvr_body::reacquire::{HandPose as ReacquirePose, Reacquire};
-use cvr_body::tracking::exponential_follow;
-use cvr_body::xr::{conjugate_quat, multiply_quat, nlerp_quat, rotate_vector, Quat, Vec3};
+use cvr_body::xr::{conjugate_quat, multiply_quat, rotate_vector, Quat, Vec3};
 use std::sync::atomic::{fence, AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -80,18 +80,13 @@ fn tuning() -> Tuning {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Lerp {
-    pose: Pose,
-    init: bool,
-}
 /// The filters' state across publications.
 #[derive(Default)]
 pub struct Filters {
     reacquire: [Reacquire; 2],
     reacquire_origin: u64,
     reacquire_last_us: u64,
-    lerp: [Lerp; 2],
+    one_euro: [OneEuroPoseFilter; 2],
     lerp_origin: u64,
     lerp_last_us: u64,
     last_mode: [i32; 2],
@@ -126,13 +121,14 @@ impl Filters {
         }
     }
 
-    /// The hand filter in UEVR's form, after the source is chosen: lerp_speed = rate * dt; position by
-    /// min(1, lerp_speed * max(1, |error|)), rotation by lerp_speed * |dot| -- or, on the native frame path, the
-    /// same rates as an exponential time response. Outside the head frame unless CyberpunkVR_HandFilterInWorld is 0.
-    pub fn smooth(&mut self, hands: &mut [HandPose; 2], head: &Pose, origin: u64, frame_head: bool, framegen: bool, now_us: u64, t: &Tuning) {
+    /// VR velocity-adaptive One-Euro hand pose filter (`VR`), replacing the old
+    /// distance-clamped UEVR lerp: damps physiological micro-tremor at rest (3.5 Hz angular / 20 Hz linear default)
+    /// while opening cutoff proportionally on fast flicks across all weapon classes with zero sniper swim.
+    /// Outside the head frame unless CyberpunkVR_HandFilterInWorld is 0; off on the steering wheel.
+    pub fn smooth(&mut self, hands: &mut [HandPose; 2], head: &Pose, origin: u64, _frame_head: bool, framegen: bool, now_us: u64, t: &Tuning) {
         if self.lerp_origin != origin {
-            for l in &mut self.lerp {
-                l.init = false;
+            for f in &mut self.one_euro {
+                f.reset();
             }
             self.lerp_origin = origin;
         }
@@ -143,24 +139,23 @@ impl Filters {
         };
         self.lerp_last_us = now_us;
         let bypass = framegen && !(t.framegen_scale > 0.0);
-        let speed = if bypass { 0.0 } else { t.speed * if framegen { t.framegen_scale } else { 1.0 } };
+        let preset = if bypass { preset_from_setting(0.0) } else { preset_from_setting(t.speed) };
         for h in 0..2 {
-            // Bypassed under framegen (scale 0) its history is dropped, so switching back seeds from the pose.
-            if bypass || !hands[h].valid {
-                self.lerp[h].init = false;
+            // Bypassed under framegen (scale 0) or preset Off: drop history so switching back seeds cleanly.
+            if !preset.enabled || !hands[h].valid {
+                self.one_euro[h].reset();
                 continue;
             }
             // A hand on the wheel is not smoothed.
             if t.wheel_hold[h] > 0.01 && t.wheel_speed > 0.0 {
-                self.lerp[h].init = false;
+                self.one_euro[h].reset();
                 continue;
             }
-            let lerp_speed = speed * dt;
             // The state is a WORLD pose in one mode and a HEAD-LOCAL one in the other: a flip restarts it.
             let mode = if t.filter_world { 1 } else { 0 };
             if self.last_mode[h] != mode {
                 self.last_mode[h] = mode;
-                self.lerp[h].init = false;
+                self.one_euro[h].reset();
             }
             let src = &mut hands[h];
             let local = Pose {
@@ -176,49 +171,18 @@ impl Filters {
             } else {
                 local
             };
-            let st = &mut self.lerp[h];
-            if !st.init || lerp_speed <= 0.0 || speed <= 0.0 {
-                st.pose = cur;
-                st.init = true;
-            } else {
-                let dx = cur.position.x - st.pose.position.x;
-                let dy = cur.position.y - st.pose.position.y;
-                let dz = cur.position.z - st.pose.position.z;
-                let mut len = (dx * dx + dy * dy + dz * dz).sqrt();
-                if len < 1.0 {
-                    len = 1.0; // UEVR: max(1, length)
-                }
-                let mut tp = if frame_head { exponential_follow(speed * len, dt) } else { lerp_speed * len };
-                if tp > 1.0 {
-                    tp = 1.0;
-                }
-                st.pose.position.x += dx * tp;
-                st.pose.position.y += dy * tp;
-                st.pose.position.z += dz * tp;
-                let (a, b) = (st.pose.orientation, cur.orientation);
-                let mut d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-                if d < 0.0 {
-                    d = -d;
-                }
-                if d > 1.0 {
-                    d = 1.0;
-                }
-                let mut tr = if frame_head { exponential_follow(speed * d, dt) } else { lerp_speed * d };
-                if tr > 1.0 {
-                    tr = 1.0;
-                }
-                st.pose.orientation = nlerp_quat(st.pose.orientation, cur.orientation, tr);
-            }
+            let (filt_pos, filt_ori) = self.one_euro[h].step(cur.position, cur.orientation, dt, preset);
+            let filt_pose = Pose { orientation: filt_ori, position: filt_pos };
             let out = if t.filter_world {
                 let inv = conjugate_quat(head.orientation);
                 let d = Vec3 {
-                    x: st.pose.position.x - head.position.x,
-                    y: st.pose.position.y - head.position.y,
-                    z: st.pose.position.z - head.position.z,
+                    x: filt_pose.position.x - head.position.x,
+                    y: filt_pose.position.y - head.position.y,
+                    z: filt_pose.position.z - head.position.z,
                 };
-                Pose { orientation: multiply_quat(inv, st.pose.orientation), position: rotate_vector(inv, d) }
+                Pose { orientation: multiply_quat(inv, filt_pose.orientation), position: rotate_vector(inv, d) }
             } else {
-                st.pose
+                filt_pose
             };
             src.pos = [out.position.x, out.position.y, out.position.z];
             src.ori = [out.orientation.x, out.orientation.y, out.orientation.z, out.orientation.w];
@@ -407,22 +371,26 @@ mod tests {
         let mut f = Filters::new();
         let head = Pose { orientation: Quat::IDENTITY, position: Vec3 { x: 0.0, y: 1.7, z: 0.0 } };
         let mut hands = [hand(0.2), hand(-0.2)];
-        f.smooth(&mut hands, &head, 1, false, false, 1_000_000, &tuning(15.0));
+        f.smooth(&mut hands, &head, 1, false, false, 1_000_000, &tuning(25.0));
         assert_eq!(hands[0].pos[0], 0.2, "the first publication seeds");
         let mut hands = [hand(0.3), hand(-0.2)];
-        f.smooth(&mut hands, &head, 1, false, false, 1_010_000, &tuning(15.0));
-        // 15/s * 0.01 s * max(1, 0.1 m) = 0.15 of the way
-        assert!((hands[0].pos[0] - 0.215).abs() < 1e-5, "{:?}", hands[0].pos);
+        f.smooth(&mut hands, &head, 1, false, false, 1_010_000, &tuning(25.0));
+        // VR Default Low One-Euro: 0.1m in 0.01s = 10 m/s -> fc = 20 + 0.08*10 = 20.8 Hz -> alpha ~ 0.5665
+        assert!(hands[0].pos[0] > 0.25 && hands[0].pos[0] < 0.265, "{:?}", hands[0].pos);
         // a new origin starts over
         let mut hands = [hand(0.5), hand(-0.2)];
-        f.smooth(&mut hands, &head, 2, false, false, 1_020_000, &tuning(15.0));
+        f.smooth(&mut hands, &head, 2, false, false, 1_020_000, &tuning(25.0));
         assert!((hands[0].pos[0] - 0.5).abs() < 1e-6);
         // on the wheel: not smoothed
-        let mut t = tuning(15.0);
+        let mut t = tuning(25.0);
         t.wheel_hold = [1.0, 0.0];
         let mut hands = [hand(0.9), hand(-0.2)];
         f.smooth(&mut hands, &head, 2, false, false, 1_030_000, &t);
         assert_eq!(hands[0].pos[0], 0.9);
+        // speed 0 disables filtering cleanly
+        let mut hands = [hand(0.1), hand(-0.2)];
+        f.smooth(&mut hands, &head, 2, false, false, 1_040_000, &tuning(0.0));
+        assert_eq!(hands[0].pos[0], 0.1);
     }
     #[test]
     fn the_packet_is_framed_by_an_odd_then_even_sequence() {

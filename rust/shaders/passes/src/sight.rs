@@ -6,8 +6,8 @@
 //! (The HLSL's comments have the whole reasoning and the measured vertex data.)
 //!
 //! The engine's input layout (POSITION .. INSTANCE_SKINNING_DATA, SV_VertexID) and its pixel shader's input
-//! (SV_Position, TEXCOORD0..4, SV_ClipDistance0) are the builder's VERTEX_SIGNATURES; the skinning buffer is a typed
-//! Buffer<uint4> at t10 (the builder's TYPED_BUFFERS: naga has no texel buffers).
+//! (SV_Position, TEXCOORD0..4, SV_ClipDistance0) are the builder's VERTEX_SIGNATURES; the skinning buffer is a raw
+//! ByteAddressBuffer (SRVRaw) at t10, matching game 2.5's skinned sight VS (B99868EB53FB5975).
 //! Bindings (descriptor set 0): 7 MaterialModifiers (b7), 0 GlobalShaderConsts (b0), 1 CameraShaderConsts (b1),
 //! 5 FrequentVertex (b5), 10 the skinning matrices (t10).
 use crate::common::{cross3, dot3, dot4, fmax, length_of3, normalize3};

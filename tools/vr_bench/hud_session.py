@@ -13,6 +13,12 @@ command), `steps n name yaw pitch` (a burst whose head steps to that pose at its
 `get Export [n]`, `getf Export [n]` (floats), `until Export=value timeout` (how long it took), `log pattern` (the port's
 log lines since the session's start), `turn name seconds yaw0 yaw1 n` (n pictures while the head turns), `key name ms`
 (a key on the game's window), `hold key ms shot` (a picture while it is held), `layers` (what the runtime was handed).
+The simulator's controllers (L or R; head-relative metres x right, y up, -z ahead; yaw/pitch degrees): `hand R x y z yaw
+pitch [s]` (glides there), `grip R v`, `trigger R v`, `swing R n name s x y z yaw pitch [release]` (a burst of n frames
+while the hand glides there in s seconds, its grip opened at the end with `release`), `handrest` (both put back).
+`rec name [seconds]` records the simulator's preview window (both eyes as composed) to build/hud-session/<name>.mp4
+with ffmpeg's gdigrab (H.264, 60 fps, CRF 18; the ffmpeg binary from CVR_FFMPEG), `recstop` ends it early; a recording
+still running when the commands end is waited for.
 Pictures go to build/hud-session/<name>.png. vrport.ini, the simulator's preview and the dev marker go back on `stop`.
 """
 import argparse
@@ -163,12 +169,64 @@ def press(pid, key, ms, shot=None):
     u.keybd_event(vk, u.MapVirtualKeyW(vk, 0), 2, 0)
 
 
+class Hands:
+    """The simulator's two controllers through PadGate (tools/roomscale_tests/simulator_input.py), opened on first use."""
+    LAYOUT = 44
+
+    def __init__(self, pid):
+        sys.path[:0] = [str(ROOT / 'tools/roomscale_tests'), str(ROOT / 'tools/sim_harness')]
+        from simulator_input import PadGate
+        sim = Path(json.loads(Path(os.environ['LOCALAPPDATA'], 'openxr/1/active_runtime.json').read_text())['runtime']['library_path']) \
+            if Path(os.environ['LOCALAPPDATA'], 'openxr/1/active_runtime.json').exists() else vb.SIM_DLL
+        self.pad = PadGate(pid, vb.GAME, sim).__enter__()
+        self.saved = [self.pad.r.read(c_, self.LAYOUT) for c_ in self.pad.controllers]
+
+    def addr(self, side):
+        return self.pad.controllers[0 if side.upper().startswith('L') else 1]
+
+    def pose(self, side):
+        x, y, z, yaw, pitch = struct.unpack('<5f', self.pad.r.read(self.addr(side), 20))
+        return [x, y, z, math.degrees(yaw), math.degrees(pitch)]
+
+    def put(self, side, v):
+        self.pad.write(self.addr(side), struct.pack('<5f', v[0], v[1], v[2], math.radians(v[3]), math.radians(v[4])))
+
+    def glide(self, side, to, seconds):
+        start = self.pose(side)
+        n = max(1, int(seconds / 0.005))
+        t0 = time.perf_counter()
+        for i in range(1, n + 1):
+            u = i / n
+            u = u * u * (3 - 2 * u)
+            self.put(side, [a + (b - a) * u for a, b in zip(start, to)])
+            while time.perf_counter() < t0 + seconds * i / n:
+                pass
+
+    def value(self, side, which, v):
+        a = self.addr(side)
+        click, at = (21, 28) if which == 'trigger' else (22, 32)
+        self.pad.write(a + click, bytes([1 if v > 0.5 else 0]))
+        self.pad.write(a + at, struct.pack('<f', v))
+
+    def rest(self):
+        for c_, data in zip(self.pad.controllers, self.saved):
+            self.pad.write(c_, data)
+
+    def close(self):
+        try:
+            self.rest()
+        finally:
+            self.pad.__exit__(None, None, None)
+
+
 def run(args):
     s = load()
     pid = s['pid']
     if not vb.game_running():
         raise SystemExit('the game is not running any more')
     game = None
+    hands = None
+    recorder = None
     for raw in args.commands.split(';'):
         raw = raw.strip()
         if not raw:
@@ -219,6 +277,18 @@ def run(args):
             else:
                 n = int(a[1]) if len(a) > 1 else 1
                 print(name, struct.unpack(f'<{n}{"f" if cmd == "getf" else "q"}', game.read(address, n * (4 if cmd == "getf" else 8))), flush=True)
+        elif cmd == 'roll':
+            # a hand's roll about where it points, degrees (the port's CyberpunkVR_SimGripRollDeg: the simulator's pose has none)
+            game = game or vb.Game(pid, symbols=['CyberpunkVR_RuntimeDiagnostics'])
+            at = symbol(pid, 'CyberpunkVR_SimGripRollDeg') + (0 if a[0].upper().startswith('L') else 4)
+            to, seconds = float(a[1]), float(a[2]) if len(a) > 2 else 0.0
+            was = struct.unpack('<f', game.read(at, 4))[0]
+            n = max(1, int(seconds / 0.01))
+            for i in range(1, n + 1):
+                game.write(at, struct.pack('<f', was + (to - was) * i / n))
+                if n > 1:
+                    time.sleep(0.01)
+            print('roll', *a, flush=True)
         elif cmd == 'until':
             game = game or vb.Game(pid, symbols=['CyberpunkVR_RuntimeDiagnostics'])
             name, _, value = a[0].partition('=')
@@ -235,6 +305,53 @@ def run(args):
         elif cmd == 'hold':
             press(pid, a[0], float(a[1]), a[2])
             print('hold', a[0], a[2], flush=True)
+        elif cmd in ('hand', 'grip', 'trigger', 'swing', 'handrest'):
+            hands = hands or Hands(pid)
+            if cmd == 'hand':
+                hands.glide(a[0], [float(v) for v in a[1:6]], float(a[6]) if len(a) > 6 else 0.3)
+            elif cmd in ('grip', 'trigger'):
+                hands.value(a[0], cmd, float(a[1]))
+            elif cmd == 'handrest':
+                hands.rest()
+            else:
+                import threading
+                side, n, name, seconds = a[0], int(a[1]), a[2], float(a[3])
+                to = [float(v) for v in a[4:9]]
+                release = len(a) > 9 and a[9] == 'release'
+
+                def motion():
+                    time.sleep(0.15)
+                    hands.glide(side, to, seconds)
+                    if release:
+                        hands.value(side, 'grip', 0.0)
+                th = threading.Thread(target=motion)
+                th.start()
+                burst(n, name)
+                th.join()
+            print(cmd, ' '.join(a), flush=True)
+        elif cmd == 'rec':
+            OUT.mkdir(parents=True, exist_ok=True)
+            path = OUT / f'{a[0]}.mp4'
+            path.unlink(missing_ok=True)
+            hwnd = preview_window(pid)
+            ff = os.environ.get('CVR_FFMPEG')
+            if not ff or not hwnd:
+                raise SystemExit('rec: set CVR_FFMPEG to an ffmpeg.exe; the preview window: %s' % hwnd)
+            seconds = a[1] if len(a) > 1 else '60'
+            recorder = subprocess.Popen([ff, '-y', '-hide_banner', '-loglevel', 'error', '-f', 'gdigrab', '-framerate', '60',
+                                         '-i', f'hwnd={hwnd}', '-t', seconds, '-vf', 'crop=trunc(iw/2)*2:trunc(ih/2)*2',
+                                         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p',
+                                         '-movflags', '+faststart', str(path)], stdin=subprocess.PIPE)
+            time.sleep(0.5)
+            print('rec', path, flush=True)
+        elif cmd == 'recstop':
+            if recorder:
+                try:
+                    recorder.communicate(b'q', timeout=20)
+                except subprocess.TimeoutExpired:
+                    recorder.kill()
+                recorder = None
+            print('recstop', flush=True)
         elif cmd == 'layers':
             st = vb.sim_status()
             print(json.dumps({k: v for k, v in st.items() if 'layer' in k.lower() or 'quad' in k.lower()}, indent=1), flush=True)
@@ -242,6 +359,29 @@ def run(args):
             raise SystemExit(f'unknown command {raw!r}')
     if game:
         game.close()
+    if hands:
+        hands.pad.__exit__(None, None, None)
+    if recorder:
+        recorder.wait(timeout=120)
+
+
+def preview_window(pid):
+    """The simulator's preview window in the game's process (its class 'OpenXR Simulator')."""
+    from ctypes import wintypes as w
+    u = c.windll.user32
+    found = []
+
+    @c.WINFUNCTYPE(c.c_bool, w.HWND, w.LPARAM)
+    def each(h, _l):
+        owner = w.DWORD()
+        u.GetWindowThreadProcessId(h, c.byref(owner))
+        cls = c.create_unicode_buffer(64)
+        u.GetClassNameW(h, cls, 64)
+        if owner.value == pid and cls.value == 'OpenXR Simulator' and u.IsWindowVisible(h):
+            found.append(h)
+        return True
+    u.EnumWindows(each, 0)
+    return found[0] if found else None
 
 
 def stop(_args):

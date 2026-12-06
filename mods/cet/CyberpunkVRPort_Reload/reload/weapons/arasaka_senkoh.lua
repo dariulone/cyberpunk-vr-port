@@ -51,13 +51,13 @@ return {
         holdOffset   = { -0.06913, 0.08123, -0.06383 },
         holdRotBasis = { -0.58183, 0.50882, 0.51441, 0.37142 },
 
-        handPull       = true,
-        pullTrigger    = true,
-        -- THE SUPPORT HAND ON THE MAGAZINE, as on the Pozhar and the rifles (2026-10-26, for the SMGs whose magazine
-        -- sticks out): a second two-hand hold, CyberpunkVR_TwoHandGrip_senkoh@mag.ini
-        -- (build/maghold-20261026/mag_holds.py: this gun's fitted carry round the seated magazine) -- hold 1,
-        -- taken away with no magazine in the well.
-        holdAlt        = 1,
+        -- Pistol-style release & tactical dual-mag palming (matching Senkoh LX's native dual-mag reload; no @mag 2H hold).
+        dualMagShiftZ     = 0.006,
+        dualMagOutShiftZ  = -0.006,
+        dualMagPitchDeg   = 0.0,
+        dualMagDockPose   = 'senkoh_dual_mag_dock',
+        dualMagCradlePose = 'senkoh_dual_mag_cradle',
+        dualMagInsertPose = 'senkoh_dual_mag_insert',
 
         snapRadius     = 0.050,
         seatSnapRadius = 0.075,

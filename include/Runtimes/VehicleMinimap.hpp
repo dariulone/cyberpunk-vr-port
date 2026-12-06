@@ -14,9 +14,9 @@ struct VehicleMinimapAnchor {
 // WHERE THE PROJECTED MAP HANGS, from the middle of the hands on the wheel or the bars (game units ~ metres, model
 // forward/up), and its size. A car: like an automotive HUD's virtual image beyond the glass over the hood, about 1.4 m
 // out on the measured car, a little below eye level. A bike: over the middle of the bars, a hand above them, where a
-// bike's dash display sits, seen from half a metre. Sizes halved 2026-11-14 at the user's word (the car's was 0.40 x
+// bike's dash display sits, seen from half a metre. Sizes halved 2026-11-14 (the car's was 0.40 x
 // 0.24 m, the bike's 0.17 x 0.10): the map with the quest text under it, which scales with it. The bike's lowered
-// 4 cm the same day, also at the user's word (it was 0.12 m over the bars).
+// 4 cm the same day, also (it was 0.12 m over the bars).
 struct MinimapPlacement {float forward,up,width,height;};
 inline MinimapPlacement MinimapPlacementFor(bool bike) {
     return bike ? MinimapPlacement{.06f,.08f,.085f,.05f} : MinimapPlacement{.92f,.08f,.20f,.12f};

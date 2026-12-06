@@ -75,7 +75,8 @@ pub static mut g_VRCyberwareFamily: i32 = 0;
 /// physics hands' skin (cvr-physhands hand_skin) is a woman's or a man's.
 #[no_mangle]
 pub static g_VRBodyFemale: AtomicI32 = AtomicI32::new(-1);
-/// Bumped (release) each time the whole-rig FK snapshot (g_VRFKSnapPos/Rot) is written, for its readers on other threads.
+/// Even/odd seqlock bumped before (odd) and after (even) each write of the whole-rig FK snapshot
+/// (`g_VRFKSnapPos/Rot/Count` paired with `g_VRFKSnapEntityPos/Quat/Valid`), for readers on other threads.
 #[no_mangle]
 pub static g_VRFKSnapSeq: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 #[no_mangle]
@@ -88,6 +89,12 @@ pub static mut g_VRFKSnapPos: [[f32; 3]; 2048] = [[0.0; 3]; 2048];
 pub static mut g_VRFKSnapRot: [[f32; 4]; 2048] = [[0.0; 4]; 2048];
 #[no_mangle]
 pub static mut g_VRFKSnapCount: i32 = 0;
+#[no_mangle]
+pub static mut g_VRFKSnapEntityPos: [f32; 3] = [0.0; 3];
+#[no_mangle]
+pub static mut g_VRFKSnapEntityQuat: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+#[no_mangle]
+pub static mut g_VRFKSnapEntityValid: i32 = 0;
 #[no_mangle]
 pub static mut g_VRHandStopModel: [[f32; 3]; 2] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
 #[no_mangle]
@@ -306,7 +313,7 @@ pub static mut CyberpunkVR_SniperRiseMul: f32 = 2.00;
 #[no_mangle]
 pub static mut CyberpunkVR_SniperBackMul: f32 = 5.00;
 #[no_mangle]
-pub static mut CyberpunkVR_RecoilScale: f32 = 0.70;
+pub static mut CyberpunkVR_RecoilScale: f32 = 1.0;
 #[no_mangle]
 pub static mut CyberpunkVR_TwoHandBackMul: f32 = 0.60;
 #[no_mangle]
@@ -339,6 +346,8 @@ pub static mut CyberpunkVR_DebugRecoilAppliedDeg: f32 = 0.0;
 pub static mut CyberpunkVR_DebugRecoilPeakDeg: f32 = 0.0;
 #[no_mangle]
 pub static mut CyberpunkVR_DebugRecoilPeakDegLeft: f32 = 0.0;
+#[no_mangle]
+pub static mut CyberpunkVR_DebugRecoilMode: i32 = 0;
 #[no_mangle]
 pub static mut CyberpunkVR_DebugGrasp: [u64; 4] = [0; 4];
 #[no_mangle]

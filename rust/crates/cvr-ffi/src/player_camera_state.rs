@@ -86,8 +86,9 @@ fn cache() -> &'static Cache {
 }
 
 static MOUNTED_VEHICLE: AtomicUsize = AtomicUsize::new(0);
-/// The primary weapon last seen (main's previousWeapon), compared only.
+/// The primary and left weapons last seen, compared only.
 static PREVIOUS_WEAPON: AtomicUsize = AtomicUsize::new(0);
+static PREVIOUS_LEFT_WEAPON: AtomicUsize = AtomicUsize::new(0);
 /// CurrentMountedVehicleIdentity: the vehicle the player is mounted to, 0 for none.
 #[no_mangle]
 pub extern "C" fn cvr_mounted_vehicle_identity() -> usize {
@@ -175,29 +176,49 @@ pub extern "C" fn cvr_cpp_refresh_player_camera_state() {
         g_isDriving.store(driving, Relaxed);
         if let (false, Some(prop)) = (p.is_null(), c.is_aiming) {
             core::ptr::write_volatile(&raw mut g_isAiming, *prop.value_ptr::<bool>(p));
+        } else {
+            core::ptr::write_volatile(&raw mut g_isAiming, false);
         }
         let mut primary_weapon = 0usize;
         if let (false, Some(prop)) = (p.is_null(), c.right_weapon) {
-            let weapon = (*prop.value_ptr::<WeakHandle>(p)).instance as usize;
-            core::ptr::write_volatile(&raw mut g_hasRightWeaponEquipped, weapon != 0);
+            let weapon = (*prop.value_ptr::<WeakHandle>(p)).alive_instance() as usize;
+            // a gun let go of (gun_flight.rs) is equipped for the game, not in the hand for the port —
+            // scoped to the loose weapon's pointer so a newly drawn sidearm while a rifle flies is active immediately.
+            let loose = cvr_rig::vrik::xinput::WEAPON_LOOSE.load(Relaxed);
+            let loose_ptr = cvr_rig::vrik::xinput::LOOSE_WEAPON_PTR.load(Relaxed);
+            let active_loose = loose && (loose_ptr == 0 || weapon == loose_ptr);
+            core::ptr::write_volatile(&raw mut g_hasRightWeaponEquipped, weapon != 0 && !active_loose);
             primary_weapon = weapon;
+        } else {
+            core::ptr::write_volatile(&raw mut g_hasRightWeaponEquipped, false);
         }
+        let mut left_weapon = 0usize;
         if let (false, Some(prop)) = (p.is_null(), c.left_weapon) {
-            let weapon = (*prop.value_ptr::<WeakHandle>(p)).instance as usize;
-            core::ptr::write_volatile(&raw mut g_hasLeftWeaponEquipped, weapon != 0);
+            let weapon = (*prop.value_ptr::<WeakHandle>(p)).alive_instance() as usize;
+            let loose = cvr_rig::vrik::xinput::WEAPON_LOOSE.load(Relaxed);
+            let loose_ptr = cvr_rig::vrik::xinput::LOOSE_WEAPON_PTR.load(Relaxed);
+            let active_loose = loose && (loose_ptr == 0 || weapon == loose_ptr);
+            core::ptr::write_volatile(&raw mut g_hasLeftWeaponEquipped, weapon != 0 && !active_loose);
+            left_weapon = weapon;
             if primary_weapon == 0 {
                 primary_weapon = weapon;
             }
+        } else {
+            core::ptr::write_volatile(&raw mut g_hasLeftWeaponEquipped, false);
         }
-        // THE PRIMARY WEAPON'S REVISION (main's PrimaryWeaponRevision): a trigger held through an equip never presses for
-        // the new weapon. Compared only, under the refresh's lock.
+        // THE PRIMARY & LEFT WEAPON REVISIONS: a trigger held through an equip never presses for the new weapon.
         if !p.is_null() && primary_weapon != PREVIOUS_WEAPON.load(Relaxed) {
             PREVIOUS_WEAPON.store(primary_weapon, Relaxed);
             cvr_rig::vrik::xinput::PRIMARY_WEAPON_REVISION.fetch_add(1, Relaxed);
         }
+        if !p.is_null() && left_weapon != PREVIOUS_LEFT_WEAPON.load(Relaxed) {
+            PREVIOUS_LEFT_WEAPON.store(left_weapon, Relaxed);
+            cvr_rig::vrik::xinput::LEFT_WEAPON_REVISION.fetch_add(1, Relaxed);
+        }
         // A WEAPON IN HAND is the right hand's -- or, left-handed, the left hand's alone.
-        let weapon = core::ptr::read_volatile(&raw const g_hasRightWeaponEquipped)
-            || cvr_rig::vrik::weapon_arm::cvr_anim_weapon_in_left_hand();
+        let weapon = !p.is_null()
+            && (core::ptr::read_volatile(&raw const g_hasRightWeaponEquipped)
+                || cvr_rig::vrik::weapon_arm::cvr_anim_weapon_in_left_hand());
         core::ptr::write_volatile(&raw mut g_hasWeaponEquipped, weapon);
         // The weapon flag in [144]; the in-vehicle flag in [31] (the VRIK hook keeps the body chain off while seated).
         cvr_cpp_xr_set_shared_slot(144, if weapon { 1.0 } else { 0.0 });
@@ -218,6 +239,8 @@ pub extern "C" fn cvr_cpp_refresh_player_camera_state() {
                 core::ptr::read_unaligned(at as *const i32)
             };
             g_sceneTier.store(tier, Relaxed);
+        } else if p.is_null() {
+            g_sceneTier.store(0, Relaxed);
         }
     }
 }

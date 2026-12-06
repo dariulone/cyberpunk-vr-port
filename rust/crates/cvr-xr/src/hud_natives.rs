@@ -3,7 +3,7 @@
 //! open space) and the depth of the interaction prompt's object (SetVRInteractionDepth; 0 = no target). A value older
 //! than half a second reads as none: the module stopped. The panels' placement (cvr-render's hud_frame) reads them here.
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use red4ext_abi::stack::StackFrame;
 
 /// Published every ~33 ms; a gap this long means the module stopped.
@@ -51,6 +51,31 @@ static INTERACTION_DEPTH: Published = Published::new();
 /// interaction_depth module), as SetVRInteractionDepth publishes a script's.
 pub fn set_interaction_depth(value: f32) {
     INTERACTION_DEPTH.set(value);
+}
+
+/// Whether the user is currently on the Settings -> HUD tab in the VR Menu or F10 ImGui overlay, so the live 3D HUD
+/// un-fades and hand-clearance pushback pauses while adjusting HUD FOV / depth / glow.
+static MENU_HUD_PREVIEW: AtomicBool = AtomicBool::new(false);
+static OVERLAY_HUD_PREVIEW_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_hud_preview_menu(active: bool) {
+    MENU_HUD_PREVIEW.store(active, Ordering::Relaxed);
+}
+pub fn set_hud_preview_overlay(active: bool) {
+    // SAFETY: plain Win32 clock read.
+    let stamp = if active { unsafe { GetTickCount64() } } else { 0 };
+    OVERLAY_HUD_PREVIEW_MS.store(stamp, Ordering::Relaxed);
+}
+pub fn hud_preview_overlay() -> bool {
+    let stamp = OVERLAY_HUD_PREVIEW_MS.load(Ordering::Relaxed);
+    if stamp == 0 {
+        return false;
+    }
+    // SAFETY: plain Win32 clock read.
+    unsafe { GetTickCount64() }.wrapping_sub(stamp) < 250
+}
+pub fn hud_preview() -> bool {
+    MENU_HUD_PREVIEW.load(Ordering::Relaxed) || hud_preview_overlay()
 }
 
 /// clearance::Published: the nearest depth in metres, 99 for open space, 0 when none is current.

@@ -53,6 +53,7 @@ const SOURCE_CACHE_FORWARD: usize = 0x280;
 #[allow(non_upper_case_globals)]
 extern "C" {
     static CyberpunkVR_RuntimeDiagnostics: i32;
+    static CyberpunkVR_WeaponClassLeft: i32;
     static mut CyberpunkVR_DebugWaInstalled: i32;
     static mut CyberpunkVR_GazeTargetState: usize;
     static mut CyberpunkVR_GazeTargetUpdates: u64;
@@ -83,6 +84,7 @@ extern "C" {
     static CyberpunkVR_SightLineOffset: [f32; 3];
     static CyberpunkVR_SightLineTick: u64;
     static CyberpunkVR_HitscanFromSightLine: i32;
+    static CyberpunkVR_WeaponClass: i32;
     static g_lastLocateQuat: [f32; 4];
     static g_provMuzzleSeq: u32;
     static g_provRecoilSeqSeen: AtomicI32;
@@ -125,6 +127,13 @@ static EXE: AtomicUsize = AtomicUsize::new(0);
 static SETTER_MATCHES: AtomicI8 = AtomicI8::new(-1);
 static POSE_COPY_INSTALLED: AtomicBool = AtomicBool::new(false);
 static TARGETING_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// One-shot diagnostic latches so live VR tests confirm pitch sign and spread axis once per session.
+static LOGGED_PITCH_SIGN: AtomicBool = AtomicBool::new(false);
+static LOGGED_SPREAD_AXIS: AtomicBool = AtomicBool::new(false);
+/// Last barrel vector written by `aim_targeting_along` so >11.5 deg off-gaze aim does not self-invalidate as AIM_SCRIPTED_RAY.
+static LAST_SMART_BARREL: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+/// Last targeting default forward written by `Hooked_WaTargetingUpdate` (for spread-axis diagnostics).
+static LAST_TARGETING_FWD: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
 type Fn4 = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
 type EvalFn = unsafe extern "C" fn(usize, usize, *mut f32) -> i8;
 
@@ -207,10 +216,17 @@ pub unsafe extern "C" fn Hooked_WaTargetingUpdate(rcx: usize, rdx: usize, r8: us
                                 CyberpunkVR_SmartBarrelUpdates.fetch_add(1, Ordering::Relaxed);
                             }
                         }
+                    } else if let Ok(mut g) = LAST_SMART_BARREL.try_lock() {
+                        *g = None;
                     }
                     CyberpunkVR_SmartBarrelState.store(smart_state, Ordering::Relaxed);
                     if !centered {
                         centered = center_head_gaze(rcx, player, entity, cvr_cpp_gaze_tangent_y());
+                    }
+                    if let Some(cur_fwd) = read::<[f32; 4]>(rcx + TARGETING_DEFAULT_FORWARD) {
+                        if let Ok(mut g) = LAST_TARGETING_FWD.try_lock() {
+                            *g = [cur_fwd[0], cur_fwd[1], cur_fwd[2]];
+                        }
                     }
                     if diagnostics() {
                         CyberpunkVR_GazeTargetState = rcx;
@@ -276,11 +292,12 @@ unsafe fn center_head_gaze(state: usize, player: usize, entity: u64, tangent_y: 
         wr(state + TARGETING_DEFAULT_FORWARD, forward);
         wr(state + TARGETING_DEFAULT_ANGLES, angles);
         let source_cache: usize = rd(state + TARGETING_SOURCE_CACHE);
-        if source_cache != 0 {
+        if source_cache >= 0x10000 {
             let cached_at = source_cache + SOURCE_CACHE_FORWARD;
-            let cached: [f32; 4] = rd(cached_at);
-            if is_source_cache_forward(&cached, &f, old[3]) {
-                wr(cached_at, forward);
+            if let Some(cached) = cvr_engine::code::read::<[f32; 4]>(cached_at) {
+                if is_source_cache_forward(&cached, &f, old[3]) {
+                    let _ = cvr_engine::code::write(cached_at, forward);
+                }
             }
         }
         true
@@ -321,8 +338,19 @@ unsafe fn aim_targeting_along(state: usize, player: usize, entity: u64, barrel: 
         let inv = 1.0 / sqrt(n);
         let (x, y, z, w) = (pose[4] * inv, pose[5] * inv, pose[6] * inv, pose[7] * inv);
         let f = [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)];
-        // A non-camera ray (a scripted aiming override) is left alone, exactly as center_head_gaze does.
-        if old[0] * f[0] + old[1] * f[1] + old[2] * f[2] < 0.98 {
+        if old[2].abs() > 0.25 && !LOGGED_PITCH_SIGN.swap(true, Ordering::Relaxed) {
+            let orig_angles: [f32; 3] = rd(state + TARGETING_DEFAULT_ANGLES);
+            cvr_host::log!(
+                "[aim] TargetingDefaultAngles pitch check: orig_fwd=({:.3},{:.3},{:.3}) orig_angles=({:.2},{:.2},{:.2}) neg_atan2={:.2}\n",
+                old[0], old[1], old[2], orig_angles[0], orig_angles[1], orig_angles[2],
+                -atan2(old[2], hypot(old[0], old[1])) * DEGREES
+            );
+        }
+        // A non-camera ray (a scripted aiming override) is left alone, unless `old` is our own previous-frame
+        // smart-gun barrel vector (which differs from head forward whenever the gun is aimed >11.5 deg off gaze).
+        let prev_barrel = LAST_SMART_BARREL.lock().ok().and_then(|g| *g);
+        let matches_prev_barrel = prev_barrel.is_some_and(|pb| old[0] * pb[0] + old[1] * pb[1] + old[2] * pb[2] >= 0.98);
+        if old[0] * f[0] + old[1] * f[1] + old[2] * f[2] < 0.98 && !matches_prev_barrel {
             return AIM_SCRIPTED_RAY;
         }
         let b = [barrel[0] / length, barrel[1] / length, barrel[2] / length];
@@ -363,13 +391,19 @@ unsafe fn aim_targeting_along(state: usize, player: usize, entity: u64, barrel: 
         wr(state + TARGETING_DEFAULT_FORWARD, forward);
         wr(state + TARGETING_DEFAULT_ANGLES, angles);
         let source_cache: usize = rd(state + TARGETING_SOURCE_CACHE);
-        if source_cache != 0 {
+        if source_cache >= 0x10000 {
             let cached_at = source_cache + SOURCE_CACHE_FORWARD;
-            let cached: [f32; 4] = rd(cached_at);
-            // Validated against the camera ray it still holds; written with the barrel.
-            if is_source_cache_forward(&cached, &f, old[3]) {
-                wr(cached_at, forward);
+            if let Some(cached) = cvr_engine::code::read::<[f32; 4]>(cached_at) {
+                // Validated against either the camera ray or our own previously written barrel vector.
+                let valid = is_source_cache_forward(&cached, &f, old[3])
+                    || prev_barrel.is_some_and(|pb| is_source_cache_forward(&cached, &pb, old[3]));
+                if valid {
+                    let _ = cvr_engine::code::write(cached_at, forward);
+                }
             }
+        }
+        if let Ok(mut g) = LAST_SMART_BARREL.lock() {
+            *g = Some(b);
         }
         AIM_APPLIED
     }
@@ -441,6 +475,7 @@ unsafe fn muzzle() -> Option<([f32; 3], [f32; 3])> {
 #[derive(Clone, Copy)]
 struct Ray {
     mine: bool,
+    left_gun: bool,
     muzzle_seq: u32,
     context: usize,
     origin: [f32; 3],
@@ -452,6 +487,7 @@ thread_local! {
     static RAY: Cell<Ray> = const {
         Cell::new(Ray {
             mine: false,
+            left_gun: false,
             muzzle_seq: u32::MAX,
             context: 0,
             origin: [0.0; 3],
@@ -476,7 +512,7 @@ fn attack_data_type() -> usize {
     })
 }
 /// The shot's first ray, keyed by the muzzle sequence (the cone centre).
-static CONE: Mutex<(u32, [f32; 3])> = Mutex::new((u32::MAX, [0.0; 3]));
+static CONE: Mutex<[(u32, [f32; 3]); 2]> = Mutex::new([(u32::MAX, [0.0; 3]); 2]);
 
 /// Range and alignment only (ProvPlausiblePtr in src/Natives/OrientationProvider.cpp).
 fn plausible_ptr(p: usize) -> bool {
@@ -586,6 +622,12 @@ unsafe fn left_gun_fired(bb: usize) -> Option<([f32; 3], [f32; 3])> {
         let inv = 1.0 / sqrt(l2);
         Some((m, [f[0] * inv, f[1] * inv, f[2] * inv]))
     }
+}
+/// Safe public wrapper around [`sight_line_offset`] so consumers like the H10 shooting range
+/// apply the exact same bore-to-sight-line lift as `Hooked_WaPhysicalRayOrigin`.
+pub fn current_sight_line_offset(forward: &[f32; 3]) -> Option<[f32; 3]> {
+    // SAFETY: reads exported sight-line globals with staleness/finiteness guards.
+    unsafe { sight_line_offset(forward) }
 }
 /// Hooks/SightLine.hpp SightLineOffset: the bore-to-sight-line offset for a shot along `forward`.
 pub(crate) unsafe fn sight_line_offset(forward: &[f32; 3]) -> Option<[f32; 3]> {
@@ -775,6 +817,7 @@ pub unsafe extern "C" fn Hooked_WaPhysicalRayOrigin(rcx: usize, rdx: usize, out:
             count(&CyberpunkVR_DebugPhysicalRayLeftGun);
         }
         ray.mine = true;
+        ray.left_gun = left_gun;
         ray.muzzle_seq = volatile(&raw const g_provMuzzleSeq);
         // Both bases sampled HERE, on the same instant, and carried to the forward callsite.
         ray.muzzle_forward = forward;
@@ -822,9 +865,10 @@ pub unsafe extern "C" fn Hooked_WaPhysicalRayForward(rcx: usize, rdx: usize, out
     unsafe {
         let result = evaluate(rcx, rdx, out);
         let mut ray = RAY.with(Cell::get);
-        let (redirect, have_centre, centre, forward, shared_context, final_origin) =
-            (ray.mine, ray.have_centre, ray.cone_centre, ray.muzzle_forward, ray.context, ray.origin);
+        let (redirect, left_gun, have_centre, centre, forward, shared_context, final_origin) =
+            (ray.mine, ray.left_gun, ray.have_centre, ray.cone_centre, ray.muzzle_forward, ray.context, ray.origin);
         ray.mine = false;
+        ray.left_gun = false;
         ray.muzzle_seq = u32::MAX;
         ray.context = 0;
         ray.have_centre = false;
@@ -834,12 +878,31 @@ pub unsafe extern "C" fn Hooked_WaPhysicalRayForward(rcx: usize, rdx: usize, out
         }
         let raw = [*out, *out.add(1), *out.add(2)];
         CyberpunkVR_DebugPhysicalRayRawForward = [raw[0], raw[1], raw[2], *out.add(3)];
-        // THE CENTRE OF THE CONE IS THE SHOT'S FIRST RAY, not the camera (keyed by the muzzle sequence).
+        if have_centre && !LOGGED_SPREAD_AXIS.swap(true, Ordering::Relaxed) {
+            let tgt = LAST_TARGETING_FWD.lock().map(|g| *g).unwrap_or([0.0; 3]);
+            let dot_cam = raw[0] * centre[0] + raw[1] * centre[1] + raw[2] * centre[2];
+            let dot_tgt = raw[0] * tgt[0] + raw[1] * tgt[1] + raw[2] * tgt[2];
+            cvr_host::log!(
+                "[aim] hitscan spread axis check: dot_cam={:.5} dot_tgt={:.5} raw=({:.3},{:.3},{:.3}) cam=({:.3},{:.3},{:.3}) tgt=({:.3},{:.3},{:.3})\n",
+                dot_cam, dot_tgt, raw[0], raw[1], raw[2], centre[0], centre[1], centre[2], tgt[0], tgt[1], tgt[2]
+            );
+        }
+        // Single-ray firearms zero out vanilla bloom by latching the first ray; shotguns (class 3) emit a
+        // multi-pellet buckshot cone around the game camera forward, so centering shotguns on `camera_forward`
+        // prevents Pellet #0's random spread from shifting the entire buckshot cloud off the sights.
         let mut cone_centre = centre;
         let mut have_cone = have_centre;
-        if CyberpunkVR_ConeCentreFromCamera == 0 {
+        let active_class = if left_gun && CyberpunkVR_WeaponClassLeft > 0 {
+            CyberpunkVR_WeaponClassLeft
+        } else {
+            CyberpunkVR_WeaponClass
+        };
+        let use_camera_centre = CyberpunkVR_ConeCentreFromCamera != 0
+            || (active_class == 3 && have_centre);
+        if !use_camera_centre {
             let shot = volatile(&raw const g_provMuzzleSeq);
-            let mut cone = CONE.lock().unwrap_or_else(|p| p.into_inner());
+            let mut cones = CONE.lock().unwrap_or_else(|p| p.into_inner());
+            let cone = &mut cones[usize::from(left_gun)];
             if cone.0 != shot {
                 cone.0 = shot;
                 cone.1 = raw;

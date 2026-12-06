@@ -8,7 +8,7 @@ use super::census::player_pos;
 use super::fingers::{BENDS, FINGER_HANDS};
 use super::loose::{global_pose, palm_in_loose};
 use super::math::{axis_angle, compose, qmul, qnorm, qrot};
-use super::near::{near_lists, NEAR_FRONT};
+use super::near::{front_if_fresh, NEAR_MAX_AGE_MS};
 use super::pose::{step_forearm, step_shoulder, step_target, REACH_HELD};
 use super::px::{self, at, BoxGeometry, CapsuleGeometry, PxTransform, P};
 use super::seq::Seq;
@@ -114,15 +114,14 @@ pub unsafe fn unstick(side: usize, to: &PxTransform, origin: &[f32; 3], holding:
         false
     };
     // the world list asked must be the one round where the player is now
-    let front = NEAR_FRONT.load(Acquire);
-    if front < 0 {
-        return refuse("no world list yet");
-    }
+    let Some(l) = front_if_fresh(Some(origin), NEAR_MAX_AGE_MS) else {
+        return refuse("no fresh world list yet");
+    };
     {
         let p = player_pos();
         let mut c = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
         c[2] += 1.1;
-        let center = near_lists[front as usize].center;
+        let center = l.center;
         let d2: f32 = (0..3).map(|k| (c[k] - center[k]) * (c[k] - center[k])).sum();
         if d2 > 0.5 * 0.5 {
             return refuse("the world list is still the old place's");
@@ -306,7 +305,12 @@ unsafe fn pose_shapes_inner(side: usize, s: &Settings) {
         let h = g.half;
         keep(bytes(&g), &palm, (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt(), 0);
     }
-    let hand = if s.finger_shapes != 0 { FINGER_HANDS[side].read().filter(|h| now.wrapping_sub(h.at) < 200) } else { None };
+    let palm_only = super::body::palm_only_preview(side);
+    let hand = if !palm_only && s.finger_shapes != 0 {
+        FINGER_HANDS[side].read().filter(|h| now.wrapping_sub(h.at) < 200)
+    } else {
+        None
+    };
     let chains = hand.is_some();
     let h = hand.unwrap_or_default();
     let b = if chains { BENDS[side].read().filter(|b| b.on && now.wrapping_sub(b.at) < 250) } else { None };
@@ -349,7 +353,11 @@ unsafe fn pose_shapes_inner(side: usize, s: &Settings) {
                 half = between(&a, &e, &mut local);
                 radius = c.radius[j] - 0.0005;
             }
-            capsule_kept(sh, radius, half.max(0.003), &mut finger_half[side][f][j], &mut finger_radius[side][f][j], &local, 1);
+            if palm_only {
+                set_capsule(sh, radius, half.max(0.003), &mut finger_half[side][f][j], &mut finger_radius[side][f][j], &palm);
+            } else {
+                capsule_kept(sh, radius, half.max(0.003), &mut finger_half[side][f][j], &mut finger_radius[side][f][j], &local, 1);
+            }
         }
     }
     // THE GUN: its boxes where the script measured it in this hand; parked in the palm without one (or a stale one)

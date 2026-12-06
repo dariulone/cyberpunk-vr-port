@@ -18,7 +18,7 @@ use cvr_body::cmath::{atan2, cos, sin};
 use cvr_body::native_heading::NativeBodyHeading;
 use cvr_engine::code::{expect, read, Pattern};
 use cvr_engine::hooks::{install_chain, Detour};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 extern "C" {
@@ -29,6 +29,7 @@ extern "C" {
     static CyberpunkVR_DebugBodyHeadingSkip: i32;
     static mut CyberpunkVR_BodyYawRealignRad: f32;
     static mut CyberpunkVR_DebugBodyFollowOffsetDeg: f32;
+    static g_lookStickX: AtomicU32;
     fn cvr_cpp_xr_tracking_origin_serial() -> u64;
 }
 
@@ -43,6 +44,16 @@ static mut ORIG_APPLY: *mut c_void = core::ptr::null_mut();
 static mut ORIG_MOTION: *mut c_void = core::ptr::null_mut();
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static HEADING: Mutex<NativeBodyHeading> = Mutex::new(unsafe { core::mem::zeroed() });
+/// Consecutive accepted on-foot `cvr_body_heading_apply` commits since last reset (prevents PatchCamera from
+/// clearing `RESUME_VIEW`/`taken` before `apply` has stably committed).
+static COMMITTED_TICKS: AtomicU32 = AtomicU32::new(0);
+/// Steady QPC microsecond timestamp until which residual engine alignment turns on post-exit frames are suppressed
+/// so `h.view` stays locked to `RESUME_VIEW` throughout the exit-to-locomotion blend.
+static RESUME_SETTLE_UNTIL_US: AtomicU64 = AtomicU64::new(0);
+
+pub fn cvr_body_heading_committed_stable() -> bool {
+    COMMITTED_TICKS.load(Ordering::Relaxed) >= 3
+}
 
 fn heading() -> std::sync::MutexGuard<'static, NativeBodyHeading> {
     HEADING.lock().unwrap_or_else(|e| e.into_inner())
@@ -68,6 +79,10 @@ pub fn last_body_offset(owner: usize, origin: u64) -> Option<f32> {
 /// the body's yaw alone, the view turned by the head's own yaw at the scene's end (a player turned round in the room
 /// saw the world spin past behind V, 2026-11-30).
 static RESUME: Mutex<Option<(usize, u64, f32)>> = Mutex::new(None);
+/// The exact world base yaw last rendered while the game/scene/vehicle drove the camera (PatchCamera / LocateCamera),
+/// held until on-foot body heading takes back over. Resuming `h.view` from this yaw guarantees 0.00 deg camera jump
+/// even when the cutscene rotated the camera away from V's body, comfort-filtered it, or the player turned their head.
+static RESUME_VIEW: Mutex<Option<(usize, u64, f32)>> = Mutex::new(None);
 
 /// Held (Some) while the game's camera has the turn left out (a scene, a vehicle's seat), cleared (None) once the
 /// heading is back.
@@ -80,6 +95,25 @@ pub fn resume_offset(owner: usize, origin: u64) -> Option<f32> {
         Some((o, g, offset)) if owner != 0 && o == owner && g == origin => Some(offset),
         _ => None,
     }
+}
+/// Held (Some) with the exact rendered camera base yaw during cutscenes/workspots/vehicles, cleared once on-foot
+/// heading has resumed.
+pub fn hold_resume_view(resume: Option<(usize, u64, f32)>) {
+    *RESUME_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = match resume {
+        Some((o, g, yaw)) if o != 0 && yaw.is_finite() => Some((o, g, yaw)),
+        _ => None,
+    };
+}
+/// The exact rendered camera base yaw held across a cutscene/workspot/vehicle exit for this player and tracking origin.
+pub fn resume_view_yaw(owner: usize, origin: u64) -> Option<f32> {
+    match *RESUME_VIEW.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((o, g, yaw)) if owner != 0 && o == owner && g == origin && yaw.is_finite() => Some(yaw),
+        _ => None,
+    }
+}
+/// Active room-turn offset for scene cameras: held resume offset if latched, otherwise last on-foot body offset.
+pub fn active_taken_offset(owner: usize, origin: u64) -> f32 {
+    resume_offset(owner, origin).or_else(|| last_body_offset(owner, origin)).unwrap_or(0.0)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -129,25 +163,45 @@ pub unsafe extern "C" fn cvr_body_heading_motion(provider: *mut c_void, position
     let Some(before) = read::<[f32; 4]>(adapter + 0x30).and_then(|q| yaw_of(&q)) else { return };
     let r = [*rotation, *rotation.add(1), *rotation.add(2), *rotation.add(3)];
     let Some(native_turn) = yaw_of(&r) else { return };
+    let mut resumed_from_view = false;
     let offset = {
         let mut h = heading();
         let fresh = !h.matches(owner, origin);
         h.observe(owner, origin, before);
         if fresh {
-            if let Some(taken) = resume_offset(owner, origin) {
+            if let Some(view_yaw) = resume_view_yaw(owner, origin) {
+                h.resume_view(view_yaw);
+                resumed_from_view = true;
+            } else if let Some(taken) = resume_offset(owner, origin) {
                 h.resume_view(before - taken);
             }
         }
         h.offset()
     };
+    let now = super::roomscale_move::now_us();
+    if resumed_from_view {
+        RESUME_SETTLE_UNTIL_US.store(now.saturating_add(300_000), Ordering::Relaxed);
+    }
+    let settling = resumed_from_view || now < RESUME_SETTLE_UNTIL_US.load(Ordering::Relaxed);
     let step = if CyberpunkVR_DebugBodyHeadingSkip != 0 { 0.0 } else { cvr_body_yaw_follow_step(offset) };
     let (s, c) = (sin(step * 0.5), cos(step * 0.5));
     let delta = [c * r[0] - s * r[1], c * r[1] + s * r[0], c * r[2] + s * r[3], c * r[3] - s * r[2]];
     if step != 0.0 {
         core::ptr::copy_nonoverlapping(delta.as_ptr(), rotation, 4);
+    } else if settling && native_turn.abs() > 0.015 {
+        // Suppress oscillating engine exit-alignment turns (e.g. +-20 deg/frame for ~170 ms after vehicle exit)
+        // when the user is not turning with the stick, so V's torso/arms never thrash at VRIK reactivation.
+        let stick_x = f32::from_bits(g_lookStickX.load(Ordering::Relaxed)).abs();
+        if stick_x < 0.15 {
+            let identity = [0.0f32, 0.0, 0.0, 1.0];
+            core::ptr::copy_nonoverlapping(identity.as_ptr(), rotation, 4);
+        }
     }
     let rotation_now = [*rotation, *rotation.add(1), *rotation.add(2), *rotation.add(3)];
-    PENDING.with(|p| p.set(PendingTurn { adapter, owner, origin, native_turn, rotation: rotation_now, valid: true }));
+    // Across the post-exit settle window (~0.30 s after resuming from a cutscene/vehicle/workspot), suppress
+    // residual engine exit-alignment turns in `r` so the camera base stays locked to the exact last scene yaw.
+    let commit_turn = if settling { 0.0 } else { native_turn };
+    PENDING.with(|p| p.set(PendingTurn { adapter, owner, origin, native_turn: commit_turn, rotation: rotation_now, valid: true }));
     CyberpunkVR_BodyHeadingRequests += 1;
 }
 
@@ -174,6 +228,7 @@ pub unsafe extern "C" fn cvr_body_heading_apply(adapter: *mut c_void, position: 
             let mut h = heading();
             if h.matches(pending.owner, pending.origin) {
                 h.commit(after, pending.native_turn);
+                COMMITTED_TICKS.fetch_add(1, Ordering::Relaxed);
                 CyberpunkVR_BodyTrackingYawRad = h.view();
                 CyberpunkVR_BodyYawRealignRad = h.offset();
                 CyberpunkVR_DebugBodyFollowOffsetDeg = h.offset() * 57.295_779_5;
@@ -253,7 +308,15 @@ pub unsafe extern "C" fn cvr_body_tracking_yaw(fallback: f32) -> f32 {
     if cvr_body_read_tracking_yaw(&mut yaw) {
         yaw
     } else {
-        fallback
+        // Keep BODY_FRAME, LocateCamera, ladder placement, and vehicle hands aligned with PatchCamera whenever
+        // PatchCamera has subtracted `taken` (ladders, vehicles, cutscenes, workspots) after a room turn.
+        let owner = cvr_roomscale_player_identity();
+        let origin = cvr_cpp_xr_tracking_origin_serial();
+        if let Some(view_yaw) = resume_view_yaw(owner, origin) {
+            view_yaw
+        } else {
+            fallback - resume_offset(owner, origin).unwrap_or(0.0)
+        }
     }
 }
 #[no_mangle]
@@ -292,6 +355,8 @@ pub unsafe extern "C" fn cvr_body_heading_offset() -> f32 {
 #[no_mangle]
 pub unsafe extern "C" fn cvr_body_heading_reset() {
     heading().reset();
+    COMMITTED_TICKS.store(0, Ordering::Relaxed);
+    RESUME_SETTLE_UNTIL_US.store(0, Ordering::Relaxed);
     CyberpunkVR_BodyTrackingYawRad = 0.0;
     CyberpunkVR_BodyYawRealignRad = 0.0;
     CyberpunkVR_DebugBodyFollowOffsetDeg = 0.0;

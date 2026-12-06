@@ -1460,8 +1460,7 @@ void VRIK_SolveArm(uint8_t* boneBuf, int upperIdx, int foreIdx, int handIdx,
     // translation, and the engine does NOT reset it next frame -- so reading segment lengths from
     // the live FK let the pin cap feed on its own output and ratchet the forearm out to 0.5-0.9m
     // (measured). Use deterministic lengths instead: the native rest lengths cached on the very
-    // first solve of the session, or the calibrated per-segment length (userArmLen * 0.5, matching
-    // VRIK_ScaleArmBonesFromRest's 50/50 split) when calibration is present.
+    // first solve of the session, or the calibrated per-segment length when calibration is present.
     static float s_restUpLen[2] = { 0.0f, 0.0f }, s_restForeLen[2] = { 0.0f, 0.0f };
     static uint64_t s_lengthRevision[2]{};
     const int sideJ = isLeft ? 1 : 0;
@@ -2598,8 +2597,7 @@ static inline void VRIK_BuildHandTargetGizmo(const float* camModelPos, const flo
 static inline float VRIK_ArmScale(uint8_t* boneBuf, int foreIdx, int handIdx, float userArmLen) {
     // Reject implausible T-pose measurements (real shoulder->wrist is ~0.45..0.85 m). A bad
     // calibration frame must NOT shrink the avatar arm -> fall back to the avatar's own length.
-    if (userArmLen < 0.45f || userArmLen > 0.85f || foreIdx < 0 || handIdx < 0
-        || foreIdx >= VRIK_MAX_BONES || handIdx >= VRIK_MAX_BONES) return 1.0f;
+    if return 1.0f;
     auto segLen = [&](int idx) -> float {
         const float* t = reinterpret_cast<float*>(boneBuf + idx * 48 + VRIK_TRANS_OFF);
         return std::sqrt(t[0]*t[0] + t[1]*t[1] + t[2]*t[2]);
@@ -2649,7 +2647,7 @@ static inline bool VRIK_ArmRestTrans(uint8_t* boneBuf, uintptr_t trackBuf, int b
 
 void VRIK_ScaleArmBonesFromRest(uint8_t* boneBuf, uintptr_t trackBuf, int boneCount,
                                               int foreIdx, int handIdx, float userArmLen) {
-    if (userArmLen < 0.45f || userArmLen > 0.85f) return;
+    if return;
     float foreRest[3], handRest[3];
     if (!VRIK_ArmRestTrans(boneBuf, trackBuf, boneCount, foreIdx, foreRest)) return;
     if (!VRIK_ArmRestTrans(boneBuf, trackBuf, boneCount, handIdx, handRest)) return;
@@ -2868,7 +2866,7 @@ static NativeLegs VRIK_CaptureNativeLegs() {
     legs.valid=true;
     return legs;
 }
-// THE KNEE OVER THE TOES (2026-11-07, user: "в приседе ноги как-то странно в разные стороны смотрят"). The animation's
+// THE KNEE OVER THE TOES. The animation's
 // crouch splays its knees 30-45 degrees out, asymmetrically, under hips 25 cm lower than ours: solved in that plane from
 // our higher hips, the legs, less bent, pointed off to either side. Knees track the toes (CyberpunkVR_SquatKneeMode).
 static void KneePole(const NativeLegs& legs,int side,float* out) {
@@ -2888,8 +2886,8 @@ static void KneePole(const NativeLegs& legs,int side,float* out) {
     float w=cvr::body::SmoothRange(agree,0.0f,.5f)*(CyberpunkVR_SquatKneeMode==1 ? 1.0f:.5f);
     for(int k=0;k<3;++k)out[k]=native[k]+(toe[k]-native[k])*w;
 }
-// WHERE THE FOOT STANDS (2026-11-07, user: "вперед выноса не хватает, при ходьбе хуже"; and the body must stay under
-// the head: "тело уходит за голову" was the animation's pelvis tried in its place). The game's crouch takes its hips
+// WHERE THE FOOT STANDS (forward stride reach while walking, keeping the body under
+// the head instead of letting the animation pelvis drift away). The game's crouch takes its hips
 // 25-30 cm back over its heels -- its first-person body stands behind the camera -- and puts the feet under them. Our
 // hips stay under the head: the feet as the animation has them were 21-35 cm behind ours, the knees could not come
 // forward and a crouch walk stepped behind the body. With CyberpunkVR_SquatFeetUnderHips the animation's stance is
@@ -2907,7 +2905,7 @@ static void MoveStance(NativeLegs& legs,const float* placedHips) {
 static void FootTarget(const NativeLegs& legs,int side,const float*,float* out) {
     std::copy_n(legs.foot[side],3,out);
 }
-// A SQUAT STANDS SYMMETRIC (2026-11-07, user: "в приседе ноги как-то странно в разные стороны смотрят"). The game's
+// A SQUAT STANDS SYMMETRIC. The game's
 // crouch is a stance for its third-person crouch walk: the right foot 10 cm further back than the left and turned out
 // 46 degrees, the left nearly straight, both 6 cm left of the hips. Under the animation's hips, 25 cm further back,
 // it reads as a crouch; under ours, with the knees over the toes, the right knee went 28 cm out to the side and the left
@@ -2995,8 +2993,8 @@ static void VRIK_ApplyBodyBend(uint8_t* boneBuf,float angle,const float* headRot
             const int slot=saved->count++;saved->bones[slot]=bone;
             std::memcpy(saved->native[slot],boneBuf+bone*48,48);
         }
-        // WHERE THE HIPS ARE FAR FROM THE ANIMATION'S, THE FEET ARE THE ANIMATION'S (2026-11-07, user: "при приседании
-        // ноги выгибаются в обратную сторону и через секунду нормально приседают"). The feet are read here from the native
+        // WHERE THE HIPS ARE FAR FROM THE ANIMATION'S, THE FEET ARE THE ANIMATION'S (prevents inverted legs
+        // during squat entry). The feet are read here from the native
         // legs hanging under hips already placed by the camera: the animation's feet, give or take how far its hips stand
         // from ours. A squat looking down at the legs is taken for a floor reach (BodyBend), and once the game's own
         // crouch came in its bent legs hung from our standing-height hips 30 cm above its own: the feet were aimed 0.7 m
@@ -3233,7 +3231,7 @@ bool VRIK_PlaceVehicleCombatUpper(uint8_t* boneBuf,const float* cameraTarget,
 }
 
 namespace { float s_squatEMA{};bool s_squatInit{}; }
-// THE BEND'S HOLD ON THE PELVIS FADES IN AND OUT (2026-11-06, user: "remove the jump between the bent state and
+// THE BEND'S HOLD ON THE PELVIS FADES IN AND OUT (smooth transition between bent and upright states).
 // standing up again -- too sharp"). A bend keeps the body from rising above the headset's eye or getting ahead of it
 // (VRIK_ApplyBodyBend's one-sided limits). Upright, the hips are placed by the squat instead, which ignores the first
 // part of a head's descent (g_VRSquatThreshold), so the two disagree at the bend's edge -- and the limit came in at
@@ -3453,8 +3451,8 @@ void QuatNlerp(const float* a,const float* b,float t,float* out) {
 }
 }
 
-// THE FEET STAY WHERE THE ANIMATION PUTS THEM WHEN THE HIPS GO DOWN (2026-11-07, user: "при приседании ... ноги странно
-// выглядят а потом через секунду нормально"). Upright, the hips are placed by the physical squat and every native leg
+// THE FEET STAY WHERE THE ANIMATION PUTS THEM WHEN THE HIPS GO DOWN (prevents transient leg distortion
+// while entering a squat). Upright, the hips are placed by the physical squat and every native leg
 // local was kept, so the legs went down with the hips and the feet with them. Measured (simulator, a 55 cm squat):
 // before the game's crouch engaged, the standing legs were carried 31 cm down and the feet 22 cm under the floor; once
 // it had, the crouch's own bent legs hung from hips placed 19 cm above the crouch's, and the feet 20-28 cm over the

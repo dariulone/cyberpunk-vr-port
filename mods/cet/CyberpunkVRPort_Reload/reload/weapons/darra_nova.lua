@@ -70,6 +70,8 @@ return {
         dropPush       = 1.1,
 
         -- IN FROM THE LEFT: the last 40 mm of nova_empty_a, 15 points (worst residual 13.6 mm -- the swing-in).
+        -- Horizontal side-ejecting cylinder: skip vertical gravity well slide on drop so pressing B pops it clean.
+        well       = { off = true },
         wellAxis   = { -0.9721, 0.1103, -0.2068 },
         insertRun  = 0.080,
         seatAt     = 0.70,

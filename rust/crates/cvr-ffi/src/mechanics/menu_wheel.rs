@@ -13,7 +13,7 @@ use super::menu_ink as k;
 use super::menu_locale as loc;
 use super::menu_rt::*;
 use crate::script_call::Value;
-use red4ext_abi::handle::Handle;
+use red4ext_abi::handle::{Handle, WeakHandle};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -222,7 +222,7 @@ struct Wheel {
     present: f64,
     /// The hotkey cells' items: the scan under way, and the last one finished (None: stale).
     scan: Option<idt::HotkeyScan>,
-    hits: Option<Vec<(f64, Handle)>>,
+    hits: Option<Vec<(f64, WeakHandle)>>,
     allowed_at: f64,
     allowed: bool,
     hand: Option<usize>,
@@ -391,13 +391,17 @@ fn hotkey_kinds() -> Vec<f64> {
     }
     kinds
 }
-fn hotkey_entry(ctx: &mut idt::Ctx, e: &mut Entry, hotkey: &str, hits: &[(f64, Handle)]) {
+fn hotkey_entry(ctx: &mut idt::Ctx, e: &mut Entry, hotkey: &str, hits: &[(f64, WeakHandle)]) {
     e.hotkey = ev("EHotkey", hotkey);
     let mut seen = HashSet::new();
     // RadialWheelController.GetValidItemsForMiscSlot: the scope's types in order, each type's items in the inventory's
     for kind in scope(hotkey) {
-        for (_, d) in hits.iter().filter(|(ty, _)| *ty == kind) {
-            if let Some(it) = idt::hotkey_item(ctx, kind, d) {
+        for (_, w) in hits.iter().filter(|(ty, _)| *ty == kind) {
+            let d = w.lock();
+            if d.is_null() {
+                continue;
+            }
+            if let Some(it) = idt::hotkey_item(ctx, kind, &d) {
                 if seen.insert(it.key.clone()) {
                     e.choices.push(choice_of(it));
                 }
@@ -438,7 +442,7 @@ fn base_fists(ctx: &mut idt::Ctx, pl: &Handle) -> Option<Item> {
     let d = rt::call(&ctx.manager, "GetInventoryItemData", &[A::H(pl), A::H(&data), A::B(false), A::B(true)])?;
     idt::item_kept(ctx, d)
 }
-fn gather(ctx: &mut idt::Ctx, pl: &Handle, hits: &[(f64, Handle)]) -> Vec<Entry> {
+fn gather(ctx: &mut idt::Ctx, pl: &Handle, hits: &[(f64, WeakHandle)]) -> Vec<Entry> {
     let held = in_hand(pl);
     let blocked = weapons_blocked(pl);
     let mut out = Vec::new();
@@ -644,6 +648,9 @@ fn release(w: &mut Wheel) {
     if let Some(c) = w.ctx.take() {
         idt::close(c);
     }
+    w.hits = None;
+    w.scan = None;
+    w.slots.clear();
     w.fits.clear();
     w.frame = None;
     (w.open, w.hover, w.arc, w.anchor, w.yaw) = (false, None, None, None, None);
@@ -1304,14 +1311,25 @@ fn tick(w: &mut Wheel, menu_open: bool) {
             w.smoke_at = None;
         }
     }
-    let Some(b) = body() else { return };
+    // The body's pose (the player's GetWorldPosition and GetWorldOrientation, two script calls) only on a frame that can
+    // read it: the wheel open (its frame), opening (hold 2) or not yet prepared. A closed, prepared wheel -- every frame
+    // of normal play -- never reads it. On such a frame a failed body read no longer ends the tick early; nothing below
+    // that runs then (the resolve, the prewarm, the hotkey scan) reads the body.
+    let b = if w.open || hold == 2 || w.screen.id.is_none() {
+        let Some(b) = body() else { return };
+        Some(b)
+    } else {
+        None
+    };
     if w.open {
         follow_head(w);
     }
     // made ahead (the entities below the body, the inventory manager): kept for the session like the game's radial
     // wheel's widgets, so no Y press spawns them; a press before that makes them then
     if w.screen.id.is_none() && ((w.present > WARM_AFTER && !menu_open) || (hold >= 1 && allowed)) {
-        prepare(w, &b);
+        if let Some(b) = &b {
+            prepare(w, b);
+        }
     }
     if resolve(&mut w.screen, UI) {
         if w.frame.is_none() {
@@ -1326,7 +1344,9 @@ fn tick(w: &mut Wheel, menu_open: bool) {
         }
     }
     if hold == 2 && !w.open && allowed {
-        open(w, &pl, &b);
+        if let Some(b) = &b {
+            open(w, &pl, b);
+        }
     }
     if w.open && (!allowed || hold == 0) {
         let applied = hold == 0 && allowed && {
@@ -1361,7 +1381,7 @@ fn tick(w: &mut Wheel, menu_open: bool) {
         w.arc_shown = None;
     }
     fit_pictures(w);
-    let Some((c, r, u)) = frame_of(w, &b) else { return };
+    let Some((c, r, u)) = b.as_ref().and_then(|b| frame_of(w, b)) else { return };
     place(&w.screen, c, r, u);
     if !w.screen.gpu {
         return;
@@ -1428,9 +1448,11 @@ pub(super) fn update(dt: f64, menu_open: bool) {
         w.present = 0.0;
         (w.hits, w.scan) = (None, None);
         sp::native::<i32>("VRWeaponWheel", &[Value::Bool(false)]);
-        if w.screen.id.is_some() || w.ctx.is_some() {
+        if w.screen.id.is_some() || w.ctx.is_some() || !w.slots.is_empty() || !w.fits.is_empty() || w.frame.is_some() {
             (w.screen, w.beam, w.glass) = (Surf::default(), Surf::default(), Surf::default());
             w.choice_glass.clear();
+            w.slots.clear();
+            w.fits.clear();
             w.ctx = None;
             w.frame = None;
             (w.open, w.hover, w.arc) = (false, None, None);
@@ -1439,6 +1461,13 @@ pub(super) fn update(dt: f64, menu_open: bool) {
     }
     w.present += dt;
     tick(w, menu_open);
+}
+/// Release every cached game handle (`Ctx`, `Item`, `Surf`, `Frame`, `HotkeyScan`, `RADIAL`) before world teardown
+/// so no `gameItemData` destructor runs after `gameStatsSystem` has cleared.
+pub(in crate::mechanics) fn detach() {
+    let old = WHEEL.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let old_radial = RADIAL.lock().unwrap_or_else(|p| p.into_inner()).take();
+    drop((old, old_radial));
 }
 pub(super) fn release_all() {
     sp::native::<i32>("VRWeaponWheel", &[Value::Bool(false)]);

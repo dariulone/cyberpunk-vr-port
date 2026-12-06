@@ -1779,6 +1779,12 @@ def deploy(_args):
     if game_running():
         raise SystemExit('close the game first')
     deploy_dxc()
+    # the baked data the plugin reads from its grips folder
+    for source in sorted((ROOT / 'mods/config').glob('CyberpunkVR_*.bin')):
+        dest = DLL.parent / 'grips' / source.name
+        if not dest.exists() or sha(source) != sha(dest):
+            shutil.copy2(source, dest)
+            print(f'{source.name} -> {dest}')
     if sha(BUILT) == sha(DLL):
         print('installed DLL is the build already')
         return

@@ -470,14 +470,9 @@ pub unsafe extern "C" fn cvr_anim_apply_head_aim_weapon_orientation(boneBuf: *mu
 /// The engine's ANIMATED bones published (VRIK off), for authoring reload poses.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_anim_publish_animated_fk(boneBuf: *mut u8) {
-    VRIK_ComputeFK(boneBuf, VRIK_FKCount());
     let fk_n = VRIK_FKCount();
-    let lim = if fk_n < MAXB { fk_n } else { MAXB };
-    for i in 0..lim.max(0) as usize {
-        g_VRFKSnapPos[i] = g_fkPos[i];
-        g_VRFKSnapRot[i] = g_fkRot[i];
-    }
-    g_VRFKSnapCount = lim;
+    VRIK_ComputeFK(boneBuf, fk_n);
+    super::rig::publish_fk_snapshot(fk_n);
 }
 
 // ================================================================================================ ADS on the eye

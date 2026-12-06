@@ -3,8 +3,9 @@
 use crate::script_call::{call_global_handle, call_handle, method, method_owned, property_of_kind, Value};
 use core::ffi::c_void;
 use red4ext_abi::cname::CName;
-use red4ext_abi::handle::Handle;
+use red4ext_abi::handle::{Handle, WeakHandle};
 use red4ext_abi::rtti::{Class, IType, RttiKind};
+use std::sync::Mutex;
 
 /// GetAllBlackboardDefs().
 pub(super) fn defs() -> Result<Handle, String> {
@@ -48,6 +49,160 @@ pub(super) fn local_board(entity: u64, def: &Handle) -> Result<Handle, String> {
     // SAFETY: as above; the EntityID by value.
     unsafe { call_handle(system, "GetLocalInstanced", &[Value::U64(entity), Value::Handle(def)]) }
         .ok_or_else(|| "GetLocalInstanced failed".into())
+}
+
+/// The definitions' fields found once for the process: GetAllBlackboardDefs' object held strongly (so the definitions
+/// in it, and the BlackboardID_* structs in those, stay where they are), the definitions cloned out of it and the field
+/// ids as their addresses. The per-frame readers (reach's blocked_now, the swimming and ladder bridges, force_fpp's
+/// scene tier and phone) each did GetAllBlackboardDefs (a global lookup and a VM call) plus a definition and one to
+/// three field lookups by name every frame: about 3 VM calls and 8-11 RTTI lookups a frame that answer the same every
+/// time. no_anims keeps the PlayerStateMachine definition and its ids the same way, for the whole process, since 0.2.5.
+/// Only successes are kept: a failing step returns the same error as the uncached path and is tried again next call.
+struct Fields {
+    defs: Handle,
+    definitions: Vec<(&'static str, Handle)>,
+    ids: Vec<(&'static str, &'static str, usize)>,
+}
+// SAFETY: made, read and dropped on the game's main thread, where the mechanics tick.
+unsafe impl Send for Fields {}
+static FIELDS: Mutex<Option<Fields>> = Mutex::new(None);
+
+/// `defs.<name>` from the process cache (a clone, held by the caller for the calls after it).
+pub(super) fn cached_definition(name: &'static str) -> Result<Handle, String> {
+    {
+        let g = FIELDS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(f) = g.as_ref() {
+            if let Some((_, d)) = f.definitions.iter().find(|(n, _)| *n == name) {
+                return Ok(d.clone());
+            }
+        }
+    }
+    // GetAllBlackboardDefs outside the lock (a hook on the call must not find the cache taken)
+    let held = FIELDS.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|f| f.defs.clone());
+    let all = match held {
+        Some(all) => all,
+        None => defs()?,
+    };
+    let mut g = FIELDS.lock().unwrap_or_else(|p| p.into_inner());
+    let f = g.get_or_insert_with(|| Fields {
+        defs: all,
+        definitions: Vec::new(),
+        ids: Vec::new(),
+    });
+    let def = definition(&f.defs, name)?.clone();
+    f.definitions.push((name, def.clone()));
+    Ok(def)
+}
+
+/// `defs.<def>.<field>`'s id from the process cache: in place in the cached definition, which the cache holds.
+pub(super) fn cached_field(def: &'static str, name: &'static str) -> Result<*mut c_void, String> {
+    {
+        let g = FIELDS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(f) = g.as_ref() {
+            if let Some(&(_, _, id)) = f.ids.iter().find(|(d, n, _)| *d == def && *n == name) {
+                return Ok(id as *mut c_void);
+            }
+        }
+    }
+    let d = cached_definition(def)?;
+    let id = field(&d, name)?;
+    if let Some(f) = FIELDS.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        f.ids.push((def, name, id as usize));
+    }
+    Ok(id)
+}
+
+/// The player's boards, kept while the player is the same instance: its PlayerStateMachine board
+/// (GetPlayerStateMachineBlackboard) and the system's UI_ComDevice board. Keyed on the player's instance and checked
+/// through a weak reference to it, so a new player at a freed player's address is a new key -- never on its EntityID,
+/// which is the same in every save, so a load would keep reading the last session's boards. A null board is not kept
+/// (the next call asks again), and a null or different player drops both.
+struct Boards {
+    player: WeakHandle,
+    psm: Handle,
+    com_device: Handle,
+}
+// SAFETY: as Fields.
+unsafe impl Send for Boards {}
+static BOARDS: Mutex<Option<Boards>> = Mutex::new(None);
+/// PlayerPuppet.OnDetach: drop cached session blackboards before the old world tears down.
+pub(in crate::mechanics) fn detach() {
+    let old = BOARDS.lock().unwrap_or_else(|p| p.into_inner()).take();
+    drop(old);
+}
+
+/// The cached boards when `player` is the one they were read for; else the cache emptied and keyed on `player` (or
+/// dropped, for a null one).
+///
+/// The replaced boards are dropped after the lock is released: their last release (and the old player's weak
+/// reference's) may run engine destructors, which must not run with the cache taken.
+fn boards_for<T>(player: &Handle, read: impl FnOnce(&mut Boards) -> T) -> Option<T> {
+    let old;
+    let out = {
+        let mut g = BOARDS.lock().unwrap_or_else(|p| p.into_inner());
+        if player.is_null() {
+            old = g.take();
+            None
+        } else {
+            let same = g.as_ref().is_some_and(|b| b.player.alive_instance() == player.instance);
+            old = if same {
+                None
+            } else {
+                g.replace(Boards {
+                    player: WeakHandle::from_handle(player),
+                    psm: Handle::null(),
+                    com_device: Handle::null(),
+                })
+            };
+            g.as_mut().map(read)
+        }
+    };
+    drop(old);
+    out
+}
+
+/// player:GetPlayerStateMachineBlackboard(), read once per player instance; Err as the call's failure, null (not kept)
+/// when the player has none yet. A null player empties the cache and returns null.
+pub(super) fn psm_board(player: &Handle) -> Result<Handle, String> {
+    if let Some(board) = boards_for(player, |b| b.psm.clone()).filter(|b| !b.is_null()) {
+        return Ok(board);
+    }
+    if player.is_null() {
+        return Ok(Handle::null());
+    }
+    // SAFETY: the caller's player, held.
+    let board = unsafe { call_handle(player.instance, "GetPlayerStateMachineBlackboard", &[]) }.ok_or("GetPlayerStateMachineBlackboard failed")?;
+    if !board.is_null() {
+        boards_for(player, |b| b.psm = board.clone());
+    }
+    Ok(board)
+}
+
+/// Game.GetBlackboardSystem():Get(defs.UI_ComDevice), read once per player instance (the system's boards live as long
+/// as the session); null (not kept) without the system or the board. A null player empties the cache and reads it
+/// uncached, as before.
+///
+/// The miss path asks GetAllBlackboardDefs for the definition afresh rather than taking the process cache's: nothing
+/// shows that the definitions object is the same one after a load or a return to the main menu, and if Get keys on the
+/// definition instance, an old session's definition would fetch (or make) a board the game never writes, then kept for
+/// the whole player instance (ContactsActive false all session, the phone no longer a UI popup). Every other
+/// system_board caller passes a fresh definition too. The miss runs once per player instance, so the process cache
+/// saved nothing here; the ContactsActive field id stays cached, as no_anims keeps its PlayerStateMachine ids.
+pub(super) fn com_device_board(player: &Handle) -> Result<Handle, String> {
+    if player.is_null() {
+        boards_for(player, |_| ());
+        let defs = defs()?;
+        return system_board(definition(&defs, "UI_ComDevice")?);
+    }
+    if let Some(board) = boards_for(player, |b| b.com_device.clone()).filter(|b| !b.is_null()) {
+        return Ok(board);
+    }
+    let defs = defs()?;
+    let board = system_board(definition(&defs, "UI_ComDevice")?)?;
+    if !board.is_null() {
+        boards_for(player, |b| b.com_device = board.clone());
+    }
+    Ok(board)
 }
 
 /// `board:Get<kind>(id)` for a plain result (GetBool, GetInt, GetFloat, GetEntityID).

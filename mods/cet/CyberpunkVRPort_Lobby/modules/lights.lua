@@ -1,4 +1,4 @@
--- The lobby's light: the terminal's СВЕТ dial (scene_list.lua dials.light) dims and brightens every lamp of the
+-- The lobby's light: the terminal's LIGHT dial (scene_list.lua dials.light) dims and brightens every lamp of the
 -- place -- the scene's entLightComponents (make_lobby_scene.py lights_of: the rows along the amber lines, the lamps
 -- by the props), each set to LEVEL_MAX times its own intensity at the most, none at the least.
 --

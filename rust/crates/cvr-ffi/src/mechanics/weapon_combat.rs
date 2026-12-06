@@ -13,7 +13,7 @@
 //!   between the frames' geometry (VRCyberwareContacts; the Monowire also collides its wire, VRCyberwareCollideWire);
 //! - an ordinary melee weapon's swing from the grip's physical movement (VRMeleeInputFrame), the blade swept between
 //!   frames (VRMeleeSweepHit).
-use crate::script_call::{call_native, method, static_function, Value};
+use crate::script_call::{call_native, method, Value};
 use cvr_host::log;
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::Handle;
@@ -31,6 +31,7 @@ const WINDOW: f64 = 0.09;
 const MIN_SPAN: f64 = 0.04;
 const TELEPORT: f64 = 0.30;
 const EQUIP_MUTE: f64 = 0.8;
+const FIREARM_BASH_COOLDOWN: f64 = 0.70;
 
 type V3 = [f64; 3];
 type V4 = [f32; 4];
@@ -94,8 +95,10 @@ fn shared(i: i32) -> f32 {
 fn paused() -> bool {
     super::requests_handler().ok().filter(|r| !r.is_null()).is_some_and(|r| m::<bool>(&r, "IsGamePaused", &[]).unwrap_or(false))
 }
+/// A weapon's entity id: read once a frame per handle (mechanics.rs frame_entity_id; weapon::tick read the active
+/// weapon's already), None for a null handle.
 fn entity_hash(o: &Handle) -> Option<u64> {
-    m::<u64>(o, "GetEntityID", &[]).ok()
+    super::frame_entity_id(o)
 }
 fn is_of_type(id: &[u64; 2], ty: &str) -> bool {
     let Some(t) = crate::script_call::enum_value("gamedataItemType", ty) else { return false };
@@ -228,6 +231,22 @@ struct Throw {
     aims: Vec<ThrowAim>,
 }
 
+/// Firearm bash (Item #13: pistol whip / rifle buttstroke) state tracked per equipped ranged firearm.
+struct FirearmBash {
+    key: u64,
+    min_y: f64,
+    max_y: f64,
+    prev_a: V3,
+    prev_b: V3,
+    history: Vec<(f64, V3, V3)>,
+    mute_until: f64,
+    armed: bool,
+    quiet_since: Option<f64>,
+    last_dir: Option<V3>,
+    last_hit_npc: std::collections::HashMap<u64, f64>,
+    clock: f64,
+}
+
 struct State {
     cached_id: Option<Option<u64>>,
     cached_kind: i32,
@@ -237,6 +256,7 @@ struct State {
     real_clock: f64,
     ordinary: Option<Ordinary>,
     ordinary_clock: f64,
+    firearm_bash: Option<FirearmBash>,
     sample_ids: u64,
     throw: Option<Throw>,
     errors: Vec<String>,
@@ -888,14 +908,9 @@ fn combat_frame(s: &mut State, dt: f64) -> R<()> {
     let mut pl = Handle::null();
     // SAFETY: GetPlayer(GameInstance) into a handle of ours.
     unsafe { crate::anim_lookup::get_player(&mut pl) };
-    let wpn = if pl.is_null() {
-        Handle::null()
-    } else {
-        static_function("ScriptedPuppet", "GetActiveWeapon")
-            // SAFETY: a static function (no context).
-            .and_then(|f| unsafe { crate::script_call::invoke_handle(core::ptr::null_mut(), f, &[Value::Handle(&pl)]) })
-            .unwrap_or_else(Handle::null)
-    };
+    // the frame's one GetActiveWeapon (mechanics.rs frame_active_weapon: weapon::tick asked it already), the physical
+    // blade put in its place below
+    let wpn = if pl.is_null() { Handle::null() } else { super::frame_active_weapon(&pl).unwrap_or_else(|_| Handle::null()) };
     let mut wpn = wpn;
     if !pl.is_null() {
         let held = super::blade::physical_weapon(&pl);
@@ -914,12 +929,17 @@ fn combat_frame(s: &mut State, dt: f64) -> R<()> {
     if k != 0 {
         cyber_update(s, dt, &pl, &wpn, k)?;
     } else if input_kind(s) == 5 && !throwing {
+        s.firearm_bash = None;
         let pos = m::<V4>(&wpn, "GetWorldPosition", &[])?;
         let fwd = super::melee::direction(&wpn);
         let origin = v3(m::<V4>(&pl, "GetWorldPosition", &[])?);
         let tracking = ordinary_update(s, dt, &pl, &wpn, pos, fwd, origin)?;
         blade_frame = true;
         super::blade::pose_update(dt, &pl, &wpn, pos, fwd, tracking);
+    } else if s.classified && k == 0 && !wpn.is_null() && !throwing && !super::gun_flight::active_is_loose(&wpn) {
+        firearm_bash_update(s, dt, &pl, &wpn);
+    } else {
+        s.firearm_bash = None;
     }
     if !blade_frame {
         super::blade::pose_reset();
@@ -929,6 +949,139 @@ fn combat_frame(s: &mut State, dt: f64) -> R<()> {
         cvr_host::vlog!("[mechanics] weapon combat: from Rust (kind {k}, input kind {}, throwing {throwing})\n", input_kind(s));
     }
     Ok(())
+}
+
+/// Item #13 — Physical firearm melee strikes (pistol whip, revolver bash, rifle/shotgun buttstroke).
+/// Uses the firearm's actual buttstock-to-muzzle segment swept against living non-friendly NPC hitshapes
+/// (zero button emulation) and dispatches native `QuickMelee` `Attack_GameEffect` damage + guaranteed Stagger stun.
+fn firearm_bash_update(s: &mut State, dt: f64, pl: &Handle, wpn: &Handle) {
+    if dt <= 0.0 || dt > 0.1 || paused() || super::holster::holster_intent_active(0.35) {
+        return;
+    }
+    let Some(key) = entity_hash(wpn) else { return };
+    let Ok(wp4) = m::<V4>(wpn, "GetWorldPosition", &[]) else { return };
+    let Ok(wq4) = m::<V4>(wpn, "GetWorldOrientation", &[]) else { return };
+    let Ok(po4) = m::<V4>(pl, "GetWorldPosition", &[]) else { return };
+    let wp = v3(wp4);
+    let po = v3(po4);
+    let wq = super::belt::f4(wq4);
+    let need_init = s.firearm_bash.as_ref().is_none_or(|b| b.key != key);
+    if need_init {
+        let (min_y, max_y) = super::hand_collision::weapon_parts(wpn)
+            .map(|(parts, _)| {
+                let lo = parts.iter().map(|b| f64::from(b[2])).fold(f64::INFINITY, f64::min);
+                let hi = parts.iter().map(|b| f64::from(b[3])).fold(f64::NEG_INFINITY, f64::max);
+                if lo.is_finite() && hi.is_finite() && hi > lo {
+                    (lo.min(-0.06), hi.max(0.22))
+                } else {
+                    (-0.08, 0.25)
+                }
+            })
+            .unwrap_or((-0.08, 0.25));
+        let a = add3(wp, super::belt::qrot(wq, [0.0, min_y, 0.01]));
+        let b = add3(wp, super::belt::qrot(wq, [0.0, max_y, 0.02]));
+        s.firearm_bash = Some(FirearmBash {
+            key,
+            min_y,
+            max_y,
+            prev_a: a,
+            prev_b: b,
+            history: vec![(0.0, sub(a, po), sub(b, po))],
+            mute_until: 0.45,
+            armed: true,
+            quiet_since: None,
+            last_dir: None,
+            last_hit_npc: std::collections::HashMap::new(),
+            clock: 0.0,
+        });
+        return;
+    }
+    let Some(b) = s.firearm_bash.as_mut() else { return };
+    b.clock += dt;
+    let cur_a = add3(wp, super::belt::qrot(wq, [0.0, b.min_y, 0.01]));
+    let cur_b = add3(wp, super::belt::qrot(wq, [0.0, b.max_y, 0.02]));
+    let rel_a = sub(cur_a, po);
+    let rel_b = sub(cur_b, po);
+    // Teleport / respawn guard
+    if len(sub(cur_a, b.prev_a)) > 0.65 && len(sub(cur_b, b.prev_b)) > 0.65 {
+        b.prev_a = cur_a;
+        b.prev_b = cur_b;
+        b.history.clear();
+        b.history.push((b.clock, rel_a, rel_b));
+        return;
+    }
+    b.history.push((b.clock, rel_a, rel_b));
+    while b.history.len() > 2 && b.clock - b.history[0].0 > 0.09 {
+        b.history.remove(0);
+    }
+    let (mut speed, mut vel) = (0.0f64, [0.0; 3]);
+    for &(ot, oa, ob) in &b.history {
+        let span = b.clock - ot;
+        if span >= 0.012 && span <= 0.085 {
+            let da = sub(rel_a, oa);
+            let db = sub(rel_b, ob);
+            let la = len(da);
+            let lb = len(db);
+            let (best_d, best_l) = if lb >= la { (db, lb) } else { (da, la) };
+            let v = best_l / span;
+            if best_l >= 0.045 && v > speed {
+                speed = v;
+                vel = scaled(best_d, 1.0 / span);
+            }
+        }
+    }
+    const BASH_SPEED: f64 = 2.0;
+    const BASH_REARM: f64 = 0.85;
+    let clock = b.clock;
+    if speed < BASH_REARM {
+        let q = *b.quiet_since.get_or_insert(clock);
+        if clock - q >= 0.05 && clock >= b.mute_until {
+            b.armed = true;
+        }
+    } else {
+        b.quiet_since = None;
+        if clock >= b.mute_until {
+            if let Some(prev_dir) = b.last_dir {
+                if dot(vel, prev_dir) < -0.25 * len(vel) * len(prev_dir) {
+                    b.armed = true;
+                }
+            }
+        }
+    }
+    b.last_hit_npc.retain(|_, &mut t| clock - t < 1.5);
+    if clock >= b.mute_until && speed >= BASH_SPEED && b.armed {
+        let prev_a = b.prev_a;
+        let prev_b = b.prev_b;
+        let hit = super::melee::sweep_npc_hit(pl, prev_a, prev_b, cur_a, cur_b, 0.045, 2.6, |id| {
+            b.last_hit_npc.get(&id).is_some_and(|&t| clock - t < FIREARM_BASH_COOLDOWN)
+        });
+        if let Some((npc, npc_id, hit_pos, _hn, body_part, _is_leg)) = hit {
+            b.armed = false;
+            b.mute_until = clock + FIREARM_BASH_COOLDOWN;
+            b.last_dir = Some(vel);
+            b.last_hit_npc.insert(npc_id, clock);
+            let two_hand = native::<bool>("GetVRTwoHandActive", &[]) == Some(true);
+            let hit_hands = if two_hand {
+                3
+            // SAFETY: reads the active handedness flag.
+            } else if unsafe { cvr_rig::vrik::weapon_arm::cvr_anim_weapon_in_left_hand() } {
+                1
+            } else {
+                2
+            };
+            let ok = super::melee::firearm_impact_attack(pl, wpn, &npc, hit_pos, vel, body_part, true, false, hit_hands);
+            log!(
+                "[FirearmMelee] bash hit npc={npc_id} clock={clock:.3} mute_until={:.3} part={body_part} speed={speed:.2} m/s hands={hit_hands} started={ok}\n",
+                b.mute_until
+            );
+        }
+    }
+    b.prev_a = cur_a;
+    b.prev_b = cur_b;
+}
+
+fn add3(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 /// The mod's combatFrame after the weapon frame, every frame.
@@ -943,6 +1096,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         real_clock: 0.0,
         ordinary: None,
         ordinary_clock: 0.0,
+        firearm_bash: None,
         sample_ids: 0,
         throw: None,
         errors: Vec::new(),

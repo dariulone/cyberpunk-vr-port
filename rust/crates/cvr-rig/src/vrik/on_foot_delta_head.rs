@@ -2,15 +2,18 @@
 //! stick turning are injected. Only deliberate view turning enters here; the physical body's following is consumed
 //! separately by the movement adapter (body_heading.rs).
 use super::body_yaw_follow::cvr_body_yaw_follow_release;
-use super::env::{g_isInVehicle, log, GetTickCount64};
+use super::env::{g_VRLocomotionState, g_isInVehicle, log, GetTickCount64};
 use super::recoil::RecoilLastShotMs;
 use super::roomscale_move::cvr_roomscale_is_player_provider;
 use cvr_body::policy::native_owns_turn;
 use cvr_engine::code::find_pattern;
 use cvr_engine::trampoline::{allocate, patch_jump, Code};
 use core::ffi::c_void;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 extern "C" {
+    static g_bdActive: AtomicI32;
+    static g_sceneTier: AtomicI32;
     // Peak |heading delta| within 150 ms of a shot, degrees (src/Hooks/OnFootDeltaHead.cpp, both builds).
     static mut CyberpunkVR_DebugShotHeadingKickDeg: f32;
     // src/Hooks/HookServices.cpp
@@ -42,9 +45,13 @@ pub unsafe extern "C" fn OnOnFootDeltaHeadCallback(delta_head: *mut f32) {
     if delta_head.is_null() || !cvr_roomscale_is_player_provider((delta_head as *const u8).wrapping_sub(0x9C) as *const c_void) {
         return;
     }
-    if native_owns_turn(g_isInVehicle, cvr_cpp_pose_vehicle_state(), cvr_cpp_ladder_active()) {
+    if native_owns_turn(g_isInVehicle, cvr_cpp_pose_vehicle_state(), cvr_cpp_ladder_active())
+        || g_VRLocomotionState == 9
+        || g_bdActive.load(Ordering::Relaxed) != 0
+        || g_sceneTier.load(Ordering::Relaxed) >= 3
+    {
         cvr_cpp_take_pending_snap_yaw();
-        // Native vehicle/ladder heading must not inherit a pending on-foot snap or the follower's previous offset.
+        // Native vehicle/ladder/cutscene/workspot heading must not inherit a pending on-foot snap or stale follower offset.
         cvr_body_yaw_follow_release();
         return;
     }

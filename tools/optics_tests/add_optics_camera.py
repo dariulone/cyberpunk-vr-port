@@ -49,7 +49,7 @@ def camera(handle, comp_id):
         'env': no_resource(),
         'farPlaneOverride': 16000,
         'features': {'$type': 'entRenderToTextureFeatures', 'antiAliasing': 'RTFP_PC', 'contactShadows': 1,
-                     'localShadows': 1, 'reflections': 'RTFP_PC', 'renderDecals': 1, 'renderForwardNoTXAA': 0,
+                     'localShadows': 1, 'reflections': 'RTFP_PC', 'renderDecals': 1, 'renderForwardNoTXAA': 1,
                      'renderParticles': 1, 'SSAO': 'RTFP_PC'},
         'fov': 8,
         'id': comp_id,

@@ -2,12 +2,12 @@
 //! magazine (pulsing when the gun is empty, a steady ghost while the magazine is out), or the glow copy of the part the
 //! hand must pull (the bolt, the slide, the hammer) on that part's slot, drawn by the player's glow carrier for the
 //! holding hand (vrp_glow_left / right); a gun with no copy of its part has the reach marker blink on its slide slot.
-use super::belt::{conj, h, native, player, qmul, qrot, Q, V3};
+use super::belt::{conj, h, player, qmul, qrot, Q, V3};
 use super::reload_core::{slot_world, State};
 use super::reload_data::{self as data, Lua};
 use crate::script_call::Value;
 use red4ext_abi::cname::CName;
-use red4ext_abi::handle::Handle;
+use red4ext_abi::handle::{Handle, WeakHandle};
 
 const CARRIER: [&str; 2] = ["vrp_glow_left", "vrp_glow_right"];
 const SLOT: [&str; 2] = ["WeaponLeft", "WeaponRight"];
@@ -19,10 +19,11 @@ const RETRY: f64 = 2.0;
 
 #[derive(Default)]
 pub(super) struct Glow {
-    comp: [Handle; 2],
+    comp: [WeakHandle; 2],
     mesh: [Option<String>; 2],
     look: [Option<&'static str>; 2],
-    slots: Handle,
+    pending: [bool; 2],
+    slots: WeakHandle,
     time: f64,
     missed: [Option<f64>; 3],
     forced: Option<(Option<&'static str>, f64)>,
@@ -31,8 +32,9 @@ pub(super) struct Glow {
 unsafe impl Send for Glow {}
 
 fn carrier(g: &mut Glow, side: usize) -> Handle {
-    if !g.comp[side].is_null() {
-        return g.comp[side].clone();
+    let cached = g.comp[side].lock();
+    if !cached.is_null() {
+        return cached;
     }
     if g.time - g.missed[side].unwrap_or(-RETRY) < RETRY {
         return Handle::null();
@@ -52,19 +54,20 @@ fn carrier(g: &mut Glow, side: usize) -> Handle {
     if let Some(p) = unsafe { crate::script_call::property(found.instance, "forceLODLevel") } {
         unsafe { *(p as *mut i8) = 0 };
     }
-    g.comp[side] = found.clone();
+    g.comp[side] = WeakHandle::from_handle(&found);
     found
 }
 fn slot_comp(g: &mut Glow) -> Handle {
-    if !g.slots.is_null() {
-        return g.slots.clone();
+    let cached = g.slots.lock();
+    if !cached.is_null() {
+        return cached;
     }
     if g.time - g.missed[2].unwrap_or(-RETRY) < RETRY {
         return Handle::null();
     }
     g.missed[2] = Some(g.time);
     if let Some(c) = super::belt::components(&player()).into_iter().find(|c| super::belt::comp_name(c).contains("ItemAttachmentSlots")) {
-        g.slots = c.clone();
+        g.slots = WeakHandle::from_handle(&c);
         return c;
     }
     Handle::null()
@@ -75,27 +78,50 @@ fn show(g: &mut Glow, side: usize, glow_mesh: Option<&str>, look: Option<&'stati
         return false;
     }
     let Some(look) = look else {
-        if g.look[side].is_some() {
+        if g.look[side].is_some() || g.pending[side] {
             super::belt::toggle(&c, false);
         }
         g.look[side] = None;
+        g.pending[side] = false;
         return true;
     };
     let Some(mesh) = glow_mesh else { return false };
     if g.mesh[side].as_deref() != Some(mesh) {
-        let p = super::belt::engine_str(mesh);
-        if native::<bool>("VRComponentChangeResource", &[Value::Handle(&c), Value::Ptr(p.as_ptr()), Value::Bool(true)]).is_none() {
+        // Keep the glow carrier hidden while its mesh resource streams in so the authored placeholder
+        // mesh on vrp_glow_left/right can never flash visible during the async reload.
+        super::belt::toggle(&c, false);
+        if !crate::engine_objects::component_change_resource_and_appearance(
+            &c,
+            mesh,
+            CName::hashed(look).0,
+            false,
+        ) {
+            g.look[side] = None;
+            g.pending[side] = false;
             return false;
         }
-        (g.mesh[side], g.look[side]) = (Some(mesh.to_string()), None);
-        super::belt::toggle(&c, false);
-    }
-    if g.look[side] != Some(look) {
-        super::belt::change_appearance(&c, look, true);
-        if g.look[side].is_none() {
+        g.mesh[side] = Some(mesh.to_string());
+        g.look[side] = Some(look);
+        if crate::engine_objects::component_reload_pending(&c) {
+            g.pending[side] = true;
+            return true;
+        }
+        g.pending[side] = false;
+        super::belt::toggle(&c, true);
+    } else {
+        if g.look[side] != Some(look) {
+            super::belt::change_appearance(&c, look, false);
+        }
+        let need_enable = g.look[side].is_none() || g.pending[side];
+        g.look[side] = Some(look);
+        if need_enable {
+            if crate::engine_objects::component_reload_pending(&c) {
+                g.pending[side] = true;
+                return true;
+            }
+            g.pending[side] = false;
             super::belt::toggle(&c, true);
         }
-        g.look[side] = Some(look);
     }
     true
 }
@@ -107,7 +133,7 @@ fn carry(g: &mut Glow, side: usize, mp: V3, mq: Q) -> bool {
         return false;
     }
     let Some((sp, sq)) = slot_world(&sc, SLOT[side]) else {
-        g.slots = Handle::null();
+        g.slots = WeakHandle::null();
         return false;
     };
     let ci = conj(sq);
@@ -191,6 +217,11 @@ pub(super) fn frame(g: &mut Glow, s: &mut State, weapon: &Handle, holder: Option
 }
 pub(super) fn clear(g: &mut Glow) {
     off(g);
+    let t = g.time;
+    *g = Glow { time: t, ..Glow::default() };
+}
+/// PlayerPuppet.OnDetach: drop cached player component handles without calling into the detaching player.
+pub(super) fn detach(g: &mut Glow) {
     let t = g.time;
     *g = Glow { time: t, ..Glow::default() };
 }

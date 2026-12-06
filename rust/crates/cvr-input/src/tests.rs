@@ -141,24 +141,25 @@ fn keypad_cursor() {
 fn weapon_trigger() {
     let mut t = WeaponTrigger::default();
     assert!(!t.update(true, 0.0), "rest fired");
-    for v in [0.2f32, 0.5, 0.849] {
+    // SEMI_PISTOL: remap (0.08..0.94), break 0.72 (~0.699 raw), reset 0.48 (~0.493 raw).
+    for v in [0.2f32, 0.5, 0.69] {
         assert!(!t.update(true, v), "early break");
     }
-    assert!(t.update(true, 0.85), "break missed");
+    assert!(t.update(true, 0.72), "break missed");
     for _ in 0..100 {
         assert!(t.update(true, 1.0), "automatic hold interrupted");
     }
-    for v in [0.84f32, 0.5, 0.201, 0.9] {
+    for v in [0.70f32, 0.55, 0.50, 0.9] {
         assert!(t.update(true, v), "hold reset early");
     }
-    assert!(!t.update(true, 0.20), "reset missed");
+    assert!(!t.update(true, 0.48), "short reset missed");
     for _ in 0..100 {
-        assert!(t.update(true, 0.85), "rapid re-press missed");
-        assert!(!t.update(true, 0.2), "rapid reset missed");
+        assert!(t.update(true, 0.74), "rapid re-press missed");
+        assert!(!t.update(true, 0.46), "rapid reset missed");
     }
     assert!(!t.update(false, 1.0), "inactive fired");
-    assert!(!t.update(true, 1.0) && !t.update(true, 0.3), "reentry with held trigger fired");
-    assert!(!t.update(true, 0.2) && t.update(true, 0.85), "reentry did not rearm");
+    assert!(!t.update(true, 1.0) && !t.update(true, 0.55), "reentry with held trigger fired");
+    assert!(!t.update(true, 0.45) && t.update(true, 0.75), "reentry did not rearm");
     assert!(!t.update(true, NAN), "invalid input fired");
     assert!(!t.update(true, 1.0), "tracking recovery auto-fired");
 }
@@ -214,13 +215,13 @@ fn finger_pulls_press_once_per_pull() {
     };
     assert!(!poll(&mut finger, &mut button, 0.0, 1), "initial release");
     for _ in 0..12 {
-        assert!(poll(&mut finger, &mut button, 0.85, 1) && poll(&mut finger, &mut button, 0.3, 1), "break or hold lost");
-        assert!(!poll(&mut finger, &mut button, 0.2, 1), "reset lost");
+        assert!(poll(&mut finger, &mut button, 0.85, 1) && poll(&mut finger, &mut button, 0.55, 1), "break or hold lost");
+        assert!(!poll(&mut finger, &mut button, 0.45, 1), "short reset lost");
     }
     assert!(poll(&mut finger, &mut button, 1.0, 1), "press before asynchronous reset");
-    finger.sample(true, 0.2);
+    finger.sample(true, 0.40);
     finger.sample(true, 0.85);
-    assert!(!poll(&mut finger, &mut button, 0.5, 1) && poll(&mut finger, &mut button, 0.5, 1), "XR reset and re-press coalesced by game polls");
+    assert!(!poll(&mut finger, &mut button, 0.60, 1) && poll(&mut finger, &mut button, 0.60, 1), "XR reset and re-press coalesced by game polls");
     finger.sample(true, 0.0);
     finger.sample(true, 1.0);
     assert!(!poll(&mut finger, &mut button, 1.0, 1) && !poll(&mut finger, &mut button, 0.0, 1) && !poll(&mut finger, &mut button, 0.0, 1),
@@ -233,7 +234,7 @@ fn finger_pulls_press_once_per_pull() {
     assert!(!poll(&mut finger, &mut button, 1.0, 2) && !poll(&mut finger, &mut button, 1.0, 2), "resume while held");
     assert!(!poll(&mut finger, &mut button, 0.0, 2) && poll(&mut finger, &mut button, 1.0, 2), "new pull after resume");
     for _ in 0..100 {
-        assert!(poll(&mut finger, &mut button, 0.3, 2), "continuous hold interrupted");
+        assert!(poll(&mut finger, &mut button, 0.60, 2), "continuous hold interrupted");
     }
 
     let mut action = FingerAction::default();
@@ -243,6 +244,44 @@ fn finger_pulls_press_once_per_pull() {
     assert!(action.sample(6, true, 115) == 6 && action.sample(6, false, 116) == 0 && action.sample(6, true, 117) == 0,
         "reload gate repeated an interrupted action");
     assert!(action.sample(0, true, 118) == 0, "released action queued");
+}
+
+#[test]
+fn short_reset_double_tap_and_revolver_sa() {
+    use crate::trigger::{FingerAction, FingerPull, TriggerEvent, TriggerProfile};
+    let mut fp = FingerPull::default();
+    let mut act = FingerAction::default();
+    let prof = TriggerProfile::SEMI_PISTOL;
+    // Start with finger off trigger so first_grab_locked arms cleanly.
+    assert_eq!(fp.sample_with(true, 0.0, prof), (0, TriggerEvent::None));
+    // Double-tap with partial release to 0.44 (never returning to 0.20!) must produce 2 breaks + reset haptic event!
+    let (s1, e1) = fp.sample_with(true, 0.78, prof);
+    assert!(s1 == 1 && e1 == TriggerEvent::Break);
+    let (_, e_rst) = fp.sample_with(true, 0.44, prof);
+    assert_eq!(e_rst, TriggerEvent::Reset);
+    let (s2, e2) = fp.sample_with(true, 0.78, prof);
+    assert!(s2 == 2 && e2 == TriggerEvent::Break);
+    // Fast sub-frame tap released immediately must survive in the 90 ms buffer!
+    assert_eq!(act.sample_buffered(0, 1, true, 50), 0); // weapon 1 equipped with no prior break
+    fp.sample_with(true, 0.0, prof);
+    assert_eq!(fp.last_break_serial, 2);
+    assert_eq!(act.sample_buffered(fp.last_break_serial, 1, true, 100), 2);
+    assert_eq!(act.sample_buffered(fp.last_break_serial, 1, true, 185), 2);
+    assert_eq!(act.sample_buffered(fp.last_break_serial, 1, true, 195), 0);
+    // Pause/menu/weapon-swap cancels immediately and never fires stale serial on resume!
+    assert_eq!(act.sample_buffered(3, 1, true, 200), 3);
+    assert_eq!(act.sample_buffered(3, 1, false, 210), 0);
+    assert_eq!(act.sample_buffered(3, 1, true, 220), 0);
+    // Revolver SA hair-trigger breaks at 0.35 raw (remapped ~0.30 >= 0.28)!
+    let mut rev = FingerPull::default();
+    assert_eq!(rev.sample_with(true, 0.0, TriggerProfile::REVOLVER_SA).0, 0);
+    let (rs, re) = rev.sample_with(true, 0.35, TriggerProfile::REVOLVER_SA);
+    assert!(rs == 1 && re == TriggerEvent::Break);
+    // Revolver DA does NOT break at 0.35, requires ~0.82 remapped (~0.80 raw)
+    let mut rev_da = FingerPull::default();
+    assert_eq!(rev_da.sample_with(true, 0.0, TriggerProfile::REVOLVER_DA).0, 0);
+    assert_eq!(rev_da.sample_with(true, 0.35, TriggerProfile::REVOLVER_DA).0, 0);
+    assert_eq!(rev_da.sample_with(true, 0.88, TriggerProfile::REVOLVER_DA).0, 1);
 }
 
 #[test]

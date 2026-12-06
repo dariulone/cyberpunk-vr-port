@@ -70,11 +70,10 @@ inline AnchorVector ComposeViewTranslation(AnchorVector residual,const AnchorRec
 //    EyeFromNeck) and the view follows them through the tracked residual. The neck stays put, and the body turns
 //    about it. Turned about the eye instead, the lever was counted twice -- once by the tracking, once by the orbit
 //    -- and after a 180 deg turn on the spot the body stood a quarter of a metre off the head (258 mm, simulator,
-//    2026-11-06, user: "my head must stay right over the body ... big problems with physical body rotation");
+//    keeps the head aligned over the body ... big problems with physical body rotation");
 //  - a STICK turn turns the world about the eyes: the calibrated eye (modelOffset, composed at the fixed centreYaw)
 //    stays put, the tracking yaw turns, and with it the place of the neck behind the eyes. Turned about the neck as
-//    well, the body swung round the view by twice the lever on every stick turn (user, the same day: "now the stick
-//    turn does not turn about the body's orbit").
+//    well, the body swung round the view by twice the lever on every stick turn.
 // So the body's neck -- the calibrated eye less the lever kEyeAheadOfNeck along the model's forward -- is put at the
 // player's neck: the calibrated eye (turned by centreYaw) less the lever along the TRACKING forward (the view yaw,
 // which only stick turns move). The body turns about its own neck by whatever yaw it has: a physical turn is a turn
@@ -87,7 +86,7 @@ inline float BodyOrbitScale(const AnchorRecipe& recipe) {
 inline AnchorVector BodyOrbitLever(const AnchorRecipe& recipe) {
     return {0,kOrbitEyeAheadOfNeck*BodyOrbitScale(recipe),0};
 }
-// THE PLAYER'S NECK, NOT AN ASSUMED ONE (2026-11-07, user: "тело не по центру после быстрых поворотов"). The lever
+// THE PLAYER'S NECK, NOT AN ASSUMED ONE (keeps the body centered after fast turns). The lever
 // straight ahead is the neck only for a head that was level and straight ahead where roomscale began, and that never
 // moved without the capsule since. Otherwise the player's neck stood off the assumed one by a fixed vector in the room
 // -- 10-14 mm in the simulator -- and every physical turn swung the body round the wrong point: off the head by twice

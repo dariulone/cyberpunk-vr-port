@@ -603,7 +603,7 @@ fn sight_vertex_shader_alike() {
     }
     let bone_bytes = floats(&bones);
     let buffer = b.constants(&bone_bytes);
-    b.buffer_srv(0, &buffer, DXGI_FORMAT_R32_UINT, (bone_bytes.len() / 4) as u32);
+    b.raw_buffer_srv(0, &buffer, (bone_bytes.len() / 4) as u32);
     let captured = [
         Captured { semantic: c"SV_Position", index: 0, start: 0, count: 4 },
         Captured { semantic: c"TEXCOORD", index: 0, start: 0, count: 4 },

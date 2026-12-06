@@ -309,6 +309,8 @@ pub unsafe extern "C" fn cvr_optics_full_rate(
 struct Velocity {
     resource: Option<ID3D12Resource>,
     heap: Option<ID3D12DescriptorHeap>,
+    /// Previous heaps kept alive for the session so any in-flight LensVelocityPass RTV CPU handle never dangles.
+    retired_heaps: Vec<ID3D12DescriptorHeap>,
     rtv: usize,
     ready: bool,
 }
@@ -317,6 +319,7 @@ unsafe impl Send for Velocity {}
 static VELOCITY: Mutex<Velocity> = Mutex::new(Velocity {
     resource: None,
     heap: None,
+    retired_heaps: Vec::new(),
     rtv: 0,
     ready: false,
 });
@@ -324,7 +327,9 @@ fn velocity() -> MutexGuard<'static, Velocity> {
     VELOCITY.lock().unwrap_or_else(|e| e.into_inner())
 }
 static VELOCITY_FORMAT_LOGGED: AtomicBool = AtomicBool::new(false);
-/// MotionVectorsTagged: Streamline's MotionVectors tag (sl::BufferType 1) names the velocity target.
+/// MotionVectorsTagged: Streamline's MotionVectors tag (sl::BufferType 1) or AMD's native/FFX motion input names
+/// the velocity target. Validates the candidate before mutating state so an incompatible resource never clobbers
+/// an already-valid target.
 ///
 /// # Safety
 /// `resource` is null or live.
@@ -337,12 +342,6 @@ pub unsafe extern "C" fn cvr_optics_motion_vectors_tagged(resource: *mut c_void,
     if v.resource.as_ref().is_some_and(|x| x.as_raw() == resource) {
         return;
     }
-    *v = Velocity {
-        resource: None,
-        heap: None,
-        rtv: 0,
-        ready: false,
-    };
     let desc = r.GetDesc();
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || desc.Format != DXGI_FORMAT_R16G16_FLOAT
@@ -350,7 +349,7 @@ pub unsafe extern "C" fn cvr_optics_motion_vectors_tagged(resource: *mut c_void,
     {
         if !VELOCITY_FORMAT_LOGGED.swap(true, Ordering::Relaxed) {
             log(&format!(
-                "[optics] Velocity tag format {} flags {:X} unsupported; lens velocity off\n",
+                "[optics] Velocity tag format {} flags {:X} unsupported; ignoring candidate\n",
                 desc.Format.0 as u32, desc.Flags.0 as u32
             ));
         }
@@ -377,12 +376,13 @@ pub unsafe extern "C" fn cvr_optics_motion_vectors_tagged(resource: *mut c_void,
     };
     let rtv = heap.GetCPUDescriptorHandleForHeapStart();
     device.CreateRenderTargetView(r, Some(&view), rtv);
-    *v = Velocity {
-        resource: Some(r.clone()),
-        heap: Some(heap),
-        rtv: rtv.ptr,
-        ready: true,
-    };
+    if let Some(old_heap) = v.heap.take() {
+        v.retired_heaps.push(old_heap);
+    }
+    v.resource = Some(r.clone());
+    v.heap = Some(heap);
+    v.rtv = rtv.ptr;
+    v.ready = true;
     // Re-tagged every time the game recreates its motion vectors: a line for the debug log only.
     if verbose {
         log(&format!(
@@ -949,6 +949,65 @@ pub unsafe extern "C" fn cvr_optics_mask_set_tag(
     TAGGED[side].store(now(), Ordering::Relaxed);
     bump(&MASK_TAGS, side);
     result
+}
+
+// ---- FidelityFX (AMD): no Streamline to hand the mask to, so the upscaler hook merges it into the reactive mask
+// (cvr-render foveated_fsr.rs with cvr-gpu foveated_gpu::ReactiveMerge). Same life as the tag's: the mask made at the
+// velocity target's size, read on the upscaler's list right before its dispatch, cleared on that list after.
+
+/// An eye's mask taken for one FidelityFX dispatch (in RENDER_TARGET), handed back through `reactive_mask_done`.
+pub struct ReactiveScope {
+    pub mask: ID3D12Resource,
+    rtv: usize,
+    side: usize,
+}
+/// The eye's mask for the FidelityFX dispatch being recorded on `list` (a direct list), `velocity` the dispatch's motion
+/// vectors: made (or resized) at its size -- a new one cleared on `list` and not handed out -- and Some only when a
+/// glass or sight was redrawn into it since its last use. The caller reads it on `list` and returns it in
+/// RENDER_TARGET through `reactive_mask_done` on the same list. None leaves the list untouched unless a mask was made.
+/// `clear_original`: the list's unhooked ClearRenderTargetView (the port's observers never see the clear), or 0.
+///
+/// # Safety
+/// `list` is recording; `velocity` is live; `clear_original` is the list's original entry or 0.
+pub unsafe fn reactive_mask_take(
+    list: &ID3D12GraphicsCommandList,
+    side: usize,
+    velocity: &ID3D12Resource,
+    clear_original: usize,
+) -> Option<ReactiveScope> {
+    if !cvr_optics_mask_enabled() || side > 1 {
+        return None;
+    }
+    let mut m = masks();
+    let created = ensure(&mut m, side, velocity)?;
+    let (mask, rtv) = (m.sides[side].mask.clone()?, m.sides[side].rtv);
+    if created {
+        clear(list, rtv, clear_original);
+        return None;
+    }
+    drop(m);
+    if !DIRTY[side].swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    Some(ReactiveScope { mask, rtv, side })
+}
+/// The taken mask cleared on `list` after its read, so the next frame starts empty; `delivered`: it reached the
+/// upscaler (the lens source resolve then counts the scope image as clean, cvr_optics_mask_active).
+///
+/// # Safety
+/// `list` is the recording list the mask was taken on, the mask back in RENDER_TARGET; `clear_original` as for
+/// `reactive_mask_take`.
+pub unsafe fn reactive_mask_done(
+    list: &ID3D12GraphicsCommandList,
+    scope: ReactiveScope,
+    delivered: bool,
+    clear_original: usize,
+) {
+    clear(list, scope.rtv, clear_original);
+    if delivered {
+        TAGGED[scope.side].store(now(), Ordering::Relaxed);
+        bump(&MASK_TAGS, scope.side);
+    }
 }
 
 // ---- for the source and camera resolves

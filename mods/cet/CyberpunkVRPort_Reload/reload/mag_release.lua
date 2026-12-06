@@ -1,5 +1,5 @@
 -- A logical B edge can hand the seated prop directly to an available grip.
--- H3VR2 build 5b67417c: MagazineRelease.OnMagazineRemove calls GrabMagazine,
+-- VR build 5b67417c: MagazineRelease.OnMagazineRemove calls GrabMagazine,
 -- which hands the virtual item to InteractionHand.ForceGrab. CPVR owns the B binding.
 -- Item type is queried only on an eligible edge; other reloads keep their own rules.
 return function(weapon, edge, gripAvailable, inReach, busy)

@@ -350,6 +350,9 @@ struct State {
     output_retry_at: u64,
     output_missing_logged: bool,
     failed_frames: u32,
+    fallback_until_ms: [u64; 2],
+    fallback_backoff_ms: [u64; 2],
+    last_vram_warn_ms: u64,
     copies: [[EyeCopy; MAX_TAGS]; 2],
 }
 
@@ -419,6 +422,9 @@ fn lock() -> (Guard, &'static mut State) {
             output_retry_at: 0,
             output_missing_logged: false,
             failed_frames: 0,
+            fallback_until_ms: [0; 2],
+            fallback_backoff_ms: [5_000; 2],
+            last_vram_warn_ms: 0,
             copies: [[NO_COPY; MAX_TAGS]; 2],
         })
     });
@@ -1608,6 +1614,26 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
     }
     let found = find_viewport(inputs, count);
     let (_g, s) = lock();
+    let idx = usize::from(rr);
+    if s.fallback_until_ms[idx] != 0 {
+        let t = now();
+        if t < s.fallback_until_ms[idx] {
+            if rr {
+                debug_rr()[1] += 1;
+            } else {
+                debug()[1] += 1;
+            }
+            return false;
+        }
+        s.fallback_until_ms[idx] = 0;
+        s.failed_frames = 0;
+        s.eye_options = [None; 2];
+        s.eye_rr_options = [None; 2];
+        log!(
+            "[engine-stereo-dlss] retrying per-eye {} after transient fallback cooldown\n",
+            if rr { "Ray Reconstruction" } else { "DLSS" }
+        );
+    }
     let set_options: Option<SetOptionsFn> = fn_at(&SET_OPTIONS);
     let (Some((at, viewport)), Some(set_tag), Some(set_options)) = (
         found.filter(|&(_, v)| !own_viewport(v) && v != crate::scope_dlss::VIEWPORT),
@@ -2042,7 +2068,8 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             r = RESULT_ERROR_INVALID_PARAMETER;
         }
         res[3] = r;
-        if r == RESULT_OK && !after.is_empty() {
+        let ok = crate::streamline::is_ok(r);
+        if ok && !after.is_empty() {
             if let Some(l) = profile_list {
                 cvr_gpu::scene_profile::mark(l, 0xD15A0030 + eye as u32, 0, 0, 0);
             }
@@ -2071,7 +2098,13 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                 hw.height
             );
         }
-        if r != RESULT_OK {
+        if r == crate::streamline::RESULT_WARN_OUT_OF_VRAM {
+            let t = now();
+            if t.saturating_sub(s.last_vram_warn_ms) >= 10_000 {
+                s.last_vram_warn_ms = t;
+                log!("[engine-stereo-dlss] eye {} evaluate returned eWarnOutOfVRAM (39) — continuing per-eye evaluation (Issue #358)\n", eye);
+            }
+        } else if !ok {
             worst = r;
             let d = debug();
             if d[6] < 4 {
@@ -2085,27 +2118,45 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
     } else {
         debug()[0] += 1;
     }
-    // AN EYE WHOSE EVALUATE FAILS IS AN EYE LEFT UNDRAWN: three frames in a row and DLSS (or RR) goes back to the
-    // engine's one evaluate over both eyes for this session.
-    if worst != RESULT_OK {
+    // Issue #358: Only treat genuine fatal evaluate errors (NOT eWarnOutOfVRAM=39) as fallback triggers, free
+    // per-eye viewports & staging copies so VRAM actually drops instead of spiking 3x, and auto-retry after cooldown
+    // instead of permanently killing per-eye DLSS, FrameGen, and Foveated DLSS for the rest of the session!
+    let idx = usize::from(rr);
+    if !crate::streamline::is_ok(worst) {
         s.failed_frames += 1;
         if s.failed_frames >= 3 {
-            per_eye.store(0, Ordering::Relaxed);
+            if let Some(free) = fn_at::<FreeResourcesFn>(&FREE_RESOURCES) {
+                let vps = if rr { RR_EYE_VIEWPORT } else { EYE_VIEWPORT };
+                for vp in vps {
+                    let h = ViewportHandle::new(vp);
+                    // SAFETY: Streamline's slFreeResources on our own per-eye viewports.
+                    let _ = unsafe { free(feature, &h) };
+                }
+            }
+            s.copies = [[NO_COPY; MAX_TAGS]; 2];
+            s.eye_options = [None; 2];
+            s.eye_rr_options = [None; 2];
+            let backoff = s.fallback_backoff_ms[idx].clamp(5_000, 30_000);
+            s.fallback_until_ms[idx] = now().saturating_add(backoff);
+            s.fallback_backoff_ms[idx] = (backoff * 2).min(30_000);
+            s.failed_frames = 0;
             // SAFETY: an export of the C++ half.
             unsafe { (*(&raw mut CyberpunkVR_DebugEngineStereoDlssFallback))[1] = 1 };
             log!(
-                "[engine-stereo-dlss] the eyes' evaluates keep failing ({}): {} goes back to the engine's one evaluate over both eyes for this session\n",
+                "[engine-stereo-dlss] per-eye {} failed 3x ({}): freed per-eye resources and backing off {} ms before retry\n",
+                if rr { "Ray Reconstruction" } else { "DLSS" },
                 worst,
-                if rr { "Ray Reconstruction" } else { "DLSS" }
+                backoff
             );
         }
     } else {
         s.failed_frames = 0;
+        s.fallback_backoff_ms[idx] = 5_000;
     }
     if memory {
         report_copy_memory(s);
     }
-    if !rr && worst == RESULT_OK && viewport == 0 {
+    if !rr && crate::streamline::is_ok(worst) && viewport == 0 {
         s.original_context.split_succeeded();
     }
     // SAFETY: as the caller vouches.

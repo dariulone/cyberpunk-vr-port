@@ -174,7 +174,10 @@ pub(super) fn self_test(dt: f64) {
     thread_local! {
         static T: std::cell::Cell<(f64, u8, usize)> = const { std::cell::Cell::new((0.0, 0, 0)) };
     }
-    let Ok(mode) = std::env::var("CVR_HOLD_TEST") else { return };
+    // the switch read once, at the first tick (it is inherited at launch: set it before the game starts); this runs
+    // every frame, and each read took the environment's lock and scanned its block for nothing
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(mode) = MODE.get_or_init(|| std::env::var("CVR_HOLD_TEST").ok()).as_deref() else { return };
     let pl = r::player();
     let (t, step, first) = T.with(|c| c.get());
     if pl.is_null() || step >= 9 {

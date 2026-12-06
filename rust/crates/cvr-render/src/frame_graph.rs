@@ -903,6 +903,27 @@ const RTT_HOST_VTABLE_RVA: usize = 0x36116E8;
 const RESIZE_DYNTEX_RVA: usize = 0x2E8C310;
 const RENDERER_GLOBAL_RVA: usize = 0x3BBCAE8;
 
+static VR_MAP_RTT_CLAMP: AtomicBool = AtomicBool::new(false);
+static VR_MAP_RTT_COMP: AtomicUsize = AtomicUsize::new(0);
+static VR_MAP_RTT_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Clamp 3dmap_view.ent's world_map_texture.dtex (scaleToViewport=1 -> 3728x2016) down to 1600x900
+/// while embedded inside the VR menu so its deferred GBuffer/SSAO/reflections use ~5x less VRAM.
+pub fn set_vr_map_rtt_clamp(on: bool) {
+    VR_MAP_RTT_CLAMP.store(on, Release);
+    VR_MAP_RTT_LOGGED.store(false, Release);
+    if !on {
+        VR_MAP_RTT_COMP.store(0, Release);
+    }
+}
+/// Record the exact `entRenderToTextureCameraComponent*` pointer registered by 3dmap_view.ent
+/// (captured from `CameraSystem::RegisterRTTCamera`) so `cvr_fg_rtt_view_create` clamps it directly.
+pub fn set_vr_map_rtt_comp(comp: usize) {
+    VR_MAP_RTT_COMP.store(comp, Release);
+    VR_MAP_RTT_LOGGED.store(false, Release);
+}
+static WORLD_MAP_FEED: std::sync::LazyLock<u64> =
+    std::sync::LazyLock::new(|| red4ext_abi::cname::CName::hashed("mesh_to_screen_comp").0);
+
 thread_local! {
     /// Inside our own RTT preparer's call (the second view's or the scope's), on this thread.
     static RTT_PREPARE_OURS: Cell<bool> = const { Cell::new(false) };
@@ -1002,6 +1023,45 @@ pub unsafe extern "C" fn cvr_fg_rtt_view_create(a1: i64, a2: i64) -> i64 {
     let r = rt();
     let comp = a1 as usize;
     if comp != 0 {
+        // When our embedded VR Map is active, clamp 3dmap_view.ent's virtual_camera_comp
+        // from full stereo-window resolution (3728x2016) to crisp 1600x900 (exact 16:9).
+        // In sub_14048FAF4 (2.5): +0x258/0x25C = res W/H, +0x260/0x264 = override W/H,
+        // +0x268 = scale (f32), +0x26C = useOverride (u8), +0x270 = virtualCameraName (CName).
+        // Leaving dtex+0x48 (scaleToViewport=1) intact lets sub_140490148 call sub_1405E9E34
+        // to actually resize the GPU DynamicTexture and all FrameGraph targets to 1600x900.
+        let map_comp = VR_MAP_RTT_COMP.load(Acquire);
+        let is_vr_map = VR_MAP_RTT_CLAMP.load(Acquire)
+            && ((map_comp != 0 && comp == map_comp)
+                || (read::<usize>(comp) == Some(*r.exe_base + RTT_HOST_VTABLE_RVA)
+                    && read::<u64>(comp + 0x270) == Some(*WORLD_MAP_FEED)));
+        if is_vr_map {
+            const MAP_W: u32 = 2560;
+            const MAP_H: u32 = 1440;
+            let orig_w = read::<u32>(comp + 0x258).unwrap_or(0);
+            let orig_h = read::<u32>(comp + 0x25C).unwrap_or(0);
+            let dtex = read::<usize>(comp + 0x1E8).unwrap_or(0);
+            let (dw, dh, dscale) = if dtex != 0 {
+                (
+                    read::<u32>(dtex + 0x50).unwrap_or(0),
+                    read::<u32>(dtex + 0x54).unwrap_or(0),
+                    read::<u8>(dtex + 0x48).unwrap_or(0),
+                )
+            } else {
+                (0, 0, 0)
+            };
+            let _ = write(comp + 0x258, MAP_W);
+            let _ = write(comp + 0x25C, MAP_H);
+            let _ = write(comp + 0x260, MAP_W);
+            let _ = write(comp + 0x264, MAP_H);
+            let _ = write(comp + 0x268, 1.0f32);
+            let _ = write(comp + 0x26C, 1u8);
+            if !VR_MAP_RTT_LOGGED.swap(true, AcqRel) {
+                stereo_log(&format!(
+                    "[VRMap] clamped 3dmap RTT comp={comp:016X} ({orig_w}x{orig_h} -> {MAP_W}x{MAP_H}, dtex={dtex:016X} {dw}x{dh} scaleToViewport={dscale})"
+                ));
+            }
+            return rtt_call_orig(a1, a2);
+        }
         let _ = (|| -> Option<()> {
             if read::<usize>(comp)? != *r.exe_base + RTT_HOST_VTABLE_RVA {
                 return Some(());

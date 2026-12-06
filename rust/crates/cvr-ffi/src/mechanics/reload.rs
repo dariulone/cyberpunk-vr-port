@@ -4,12 +4,12 @@
 //! in, else the nearer tracked hand, latched), then the reload's frame (reload_frame.rs and its parts) unless the
 //! game's own reload has the gun, the glow on the gun, and the wrist the reload owns this frame published
 //! (SetVRReloadOwnedHand). The overlay's magazine tuner stays the Lua host's and reports to VRReloadTune.
-use super::belt::{native, player, st_handle};
+use super::belt::{native, player};
 use super::reload_core::State;
 use super::reload_data::{self as data, Lua};
 use crate::script_call::Value;
 use cvr_host::log;
-use red4ext_abi::handle::Handle;
+use red4ext_abi::handle::{Handle, WeakHandle};
 use std::sync::Mutex;
 
 const DEAD: f32 = 0.002;
@@ -22,10 +22,10 @@ struct Reload {
     dual: super::reload_dual::Dual,
     cap_on: bool,
     dead_set: bool,
-    last_w: Handle,
+    last_w: WeakHandle,
     /// The weapon is confirmed in a hand this frame (the active weapon, or one in a hand slot).
     held_confirmed: bool,
-    slot_comp: Handle,
+    slot_comp: WeakHandle,
     slot_ent: Option<u64>,
     holder_side: Option<usize>,
     holder_ent: Option<u64>,
@@ -52,9 +52,9 @@ fn new_reload() -> Reload {
         dual: Default::default(),
         cap_on: false,
         dead_set: false,
-        last_w: Handle::null(),
+        last_w: WeakHandle::null(),
         held_confirmed: false,
-        slot_comp: Handle::null(),
+        slot_comp: WeakHandle::null(),
         slot_ent: None,
         holder_side: None,
         holder_ent: None,
@@ -70,8 +70,14 @@ fn new_reload() -> Reload {
         held_objs: Vec::new(),
     }
 }
+/// The player's active weapon: the frame's one answer (mechanics.rs frame_active_weapon; held_weapon and
+/// holder_from_slot both ask, after weapon::tick), null when it failed.
 fn active_weapon(pl: &Handle) -> Handle {
-    st_handle("ScriptedPuppet", "GetActiveWeapon", &[Value::Handle(pl)])
+    super::frame_active_weapon(pl).unwrap_or_else(|_| Handle::null())
+}
+/// A weapon's entity id, read once a frame per handle (mechanics.rs frame_entity_id).
+fn weapon_id(w: &Handle) -> Option<u64> {
+    super::frame_entity_id(w)
 }
 /// heldWeapon: the active weapon, else the one the real hand slots hold, right first (main's 4b743a124: an entity can
 /// answer GetWorldPosition for a second after holstering, which is no evidence its reload highlight belongs in the
@@ -80,7 +86,7 @@ fn held_weapon(r: &mut Reload) -> Handle {
     r.held_confirmed = false;
     let pl = player();
     if pl.is_null() {
-        r.last_w = Handle::null();
+        r.last_w = WeakHandle::null();
         return Handle::null();
     }
     let mut w = active_weapon(&pl);
@@ -90,7 +96,7 @@ fn held_weapon(r: &mut Reload) -> Handle {
             w = super::belt::in_slot(&pl, "AttachmentSlots.WeaponLeft");
         }
     }
-    (r.last_w, r.held_confirmed) = (w.clone(), !w.is_null());
+    (r.last_w, r.held_confirmed) = (if w.is_null() { WeakHandle::null() } else { WeakHandle::from_handle(&w) }, !w.is_null());
     w
 }
 /// readWeapon: the held gun's slot component (the one carrying the first of its capsules' slots); 0 without a gun.
@@ -101,27 +107,30 @@ fn read_weapon(r: &mut Reload) -> usize {
     }
     let w = held_weapon(r);
     if w.is_null() {
-        (r.slot_comp, r.slot_ent) = (Handle::null(), None);
+        (r.slot_comp, r.slot_ent) = (WeakHandle::null(), None);
         return 0;
     }
     if super::reload_core::player_frame().is_none() {
         return 0;
     }
-    let key = super::belt::entity_hash(&w);
+    let key = weapon_id(&w);
     if key != r.slot_ent {
-        (r.slot_comp, r.slot_ent) = (Handle::null(), key);
+        (r.slot_comp, r.slot_ent) = (WeakHandle::null(), key);
     }
-    if r.slot_comp.is_null() {
+    let mut sc = r.slot_comp.lock();
+    if sc.is_null() {
         let first = caps[0].s("slot").unwrap_or("");
-        r.slot_comp = super::belt::components(&w)
+        sc = super::belt::components(&w)
             .into_iter()
             .find(|c| super::belt::class_name(c).contains("SlotComponent") && super::reload_core::slot_world(c, first).is_some())
             .unwrap_or_else(Handle::null);
-        if r.slot_comp.is_null() {
+        if sc.is_null() {
+            r.slot_comp = WeakHandle::null();
             return 0;
         }
+        r.slot_comp = WeakHandle::from_handle(&sc);
     }
-    usize::from(caps.iter().any(|c| c.s("slot").is_some_and(|sl| super::reload_core::slot_world(&r.slot_comp, sl).is_some())))
+    usize::from(caps.iter().any(|c| c.s("slot").is_some_and(|sl| super::reload_core::slot_world(&sc, sl).is_some())))
 }
 /// holderFromSlot: the hand slot the active weapon is in (right first), cached per weapon.
 fn holder_from_slot(r: &mut Reload) -> Option<usize> {
@@ -131,14 +140,14 @@ fn holder_from_slot(r: &mut Reload) -> Option<usize> {
         (r.slot_holder, r.slot_holder_for) = (None, None);
         return None;
     }
-    let wid = super::belt::entity_hash(&w)?;
+    let wid = weapon_id(&w)?;
     if r.slot_holder_for == Some(wid) {
         return r.slot_holder;
     }
     let mut found = None;
     for (side, slot) in [(1, "AttachmentSlots.WeaponRight"), (0, "AttachmentSlots.WeaponLeft")] {
         let it = super::belt::in_slot(&pl, slot);
-        if !it.is_null() && super::belt::entity_hash(&it) == Some(wid) {
+        if !it.is_null() && weapon_id(&it) == Some(wid) {
             found = Some(side);
             break;
         }
@@ -149,6 +158,12 @@ fn holder_from_slot(r: &mut Reload) -> Option<usize> {
     found
 }
 fn holder_of(r: &mut Reload, rl: Option<[f32; 4]>, rr: Option<[f32; 4]>) -> Option<usize> {
+    // a gun caught or carried by its grip (gun_flight.rs) is held by that hand, whatever slot the game keeps it in: the
+    // other hand is the free one, the one that racks its slide and pulls its magazine
+    if let Some(s) = super::gun_flight::grip_held_by() {
+        (r.holder_side, r.holder_ent) = (Some(s), r.slot_ent);
+        return Some(s);
+    }
     if let Some(s) = holder_from_slot(r) {
         (r.holder_side, r.holder_ent) = (Some(s), r.slot_ent);
         return Some(s);
@@ -205,7 +220,7 @@ fn update(r: &mut Reload, dt: f64) {
             holder = None;
         }
     }
-    let weapon = r.last_w.clone();
+    let weapon = r.last_w.lock();
     publish_held(r, have_gun, dt);
     if dual {
         if !r.dual_yielded {
@@ -218,13 +233,16 @@ fn update(r: &mut Reload, dt: f64) {
         if super::reload_frame::game_reload(&mut r.s, &weapon) {
             r.note = "game reload".into();
         } else {
-            let sc = r.slot_comp.clone();
+            let sc = r.slot_comp.lock();
             super::reload_frame::frame(&mut r.s, &weapon, &sc, holder, dt);
+            if holder.is_some() && !weapon.is_null() && !sc.is_null() {
+                super::reload_frame::note_slide_home(&mut r.s, &weapon, &sc);
+            }
             r.note = "-".into();
         }
     }
     let mine = r.held_confirmed && have_gun && !dual && r.note == "-";
-    let sc = r.slot_comp.clone();
+    let sc = r.slot_comp.lock();
     if mine {
         let hold = r.s.holder_ok.or(holder);
         super::reload_glow::frame(&mut r.glow, &mut r.s, &weapon, hold, &sc, dt);
@@ -251,7 +269,7 @@ fn update(r: &mut Reload, dt: f64) {
         log!(
             "[Reload] gun={} slots={} holder={:?} own={:?} {} (from Rust)\n",
             if have_gun { "yes" } else { "no" },
-            if r.slot_comp.is_null() { "no" } else { "yes" },
+            if r.slot_comp.alive_instance().is_null() { "no" } else { "yes" },
             holder,
             r.s.owned_hand,
             r.note
@@ -264,7 +282,7 @@ fn update(r: &mut Reload, dt: f64) {
 /// copies, the other guns, NPCs'): looked up again when the gun changes, then every 3 s (0.5 s while none is found).
 fn publish_held(r: &mut Reload, have_gun: bool, dt: f64) {
     r.held_t += dt;
-    let w = if have_gun && !r.last_w.is_null() { r.last_w.instance as usize } else { 0 };
+    let w = if have_gun { r.last_w.alive_instance() as usize } else { 0 };
     let due = w != r.held_for || r.held_t >= if r.held_objs.is_empty() { 0.5 } else { 3.0 };
     if !due {
         return;
@@ -272,8 +290,10 @@ fn publish_held(r: &mut Reload, have_gun: bool, dt: f64) {
     r.held_t = 0.0;
     r.held_for = w;
     let mut objs = Vec::new();
-    // CVR_RIG_HELD_FILTER=0: every copy of the gun read and written as before (an A/B switch)
-    if w != 0 && std::env::var("CVR_RIG_HELD_FILTER").as_deref() != Ok("0") {
+    // CVR_RIG_HELD_FILTER=0: every copy of the gun read and written as before (an A/B switch, read once: only ever
+    // inherited at launch)
+    static FILTER_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if w != 0 && !*FILTER_OFF.get_or_init(|| std::env::var("CVR_RIG_HELD_FILTER").as_deref() == Ok("0")) {
         let mut ents = vec![w];
         let pl = player();
         for slot in ["AttachmentSlots.WeaponLeft", "AttachmentSlots.WeaponRight"] {
@@ -298,24 +318,333 @@ fn publish_held(r: &mut Reload, have_gun: bool, dt: f64) {
     cvr_rig::vrik::weapon_rig::set_held_objects(&objs);
     r.held_objs = objs;
 }
+/// The recorded grip of the slide nearest the hand that caught the pistol by it (reload_frame.rs slide_grip).
+pub(in crate::mechanics) fn slide_grip(weapon: &Handle, side: usize, hand: ([f64; 3], [f64; 4]), span: (f64, f64)) -> Option<super::reload_frame::SlideGrip> {
+    slide_grip_at(weapon, side, hand, span, 0.0)
+}
+pub(in crate::mechanics) fn slide_grip_at(weapon: &Handle, side: usize, hand: ([f64; 3], [f64; 4]), span: (f64, f64), extra_rack: f64) -> Option<super::reload_frame::SlideGrip> {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    super::reload_frame::slide_grip_at(&mut guard.get_or_insert_with(new_reload).s, weapon, side, hand, span, extra_rack)
+}
+/// All of them (the development catch's forced style, `gun grips`).
+pub(in crate::mechanics) fn slide_grips(weapon: &Handle, side: usize, hand: ([f64; 3], [f64; 4]), span: (f64, f64)) -> Vec<super::reload_frame::SlideGrip> {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    super::reload_frame::slide_grips(&mut guard.get_or_insert_with(new_reload).s, weapon, side, hand, span).unwrap_or_default()
+}
+/// Pure read-only slide travel distance (m) for `weapon`, None without a slide.
+pub(in crate::mechanics) fn slide_travel(weapon: &Handle) -> Option<f64> {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    super::reload_frame::slide_travel(&mut guard.get_or_insert_with(new_reload).s, weapon)
+}
+/// Rearward lock-back distance (m) if `weapon`'s slide is currently locked open on its slide stop (0.0 otherwise).
+pub(in crate::mechanics) fn slide_lock_offset(weapon: &Handle) -> f64 {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    super::reload_frame::slide_lock_offset(&mut guard.get_or_insert_with(new_reload).s, weapon)
+}
+/// Unlatch the slide stop during a one-hand inertial rack so the recoil spring drives the slide forward to battery.
+pub(in crate::mechanics) fn one_hand_unlock_slide(weapon: &Handle) {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    super::reload_frame::one_hand_unlock_slide(&mut guard.get_or_insert_with(new_reload).s, weapon);
+}
+/// That grip's fingers on the hand (None: let go of, eased back to the tracked ones).
+pub(in crate::mechanics) fn slide_fingers(side: usize, pose: Option<&str>) {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    let s = &mut guard.get_or_insert_with(new_reload).s;
+    match pose {
+        Some(p) => super::reload_core::fade_in(s, side, Some(p)),
+        None => super::reload_core::fade_out(s),
+    }
+}
+/// The mesh (its depot path's hash) of the magazine that is out of `weapon` -- in a hand, in the well unlocked, dropped or
+/// on its way in -- for the gun's shape the free hand meets (hand_collision.rs); None while it is in.
+pub(in crate::mechanics) fn magazine_out(weapon: &Handle) -> Option<u64> {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    let r = guard.as_mut()?;
+    if r.last_w.instance != weapon.instance || r.s.frame.mag.seated_in_gun || !matches!(r.s.frame.mag.state, "hand" | "well" | "gone" | "glide") {
+        return None;
+    }
+    let cfg = super::reload_core::cfg_for(&mut r.s, weapon)?;
+    let mesh = cfg.g("mag").s("mesh")?;
+    Some(cvr_physhands::part_shape::depot_hash(&mesh.to_lowercase()))
+}
+/// `gun slidebone`: the slide bone's write as the pose pass last drew it (its local place and how many passes took it).
+pub(in crate::mechanics) fn slide_bone_report() -> String {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(r) = guard.as_mut() else { return "no reload".into() };
+    let w = r.last_w.lock();
+    let Some(cfg) = super::reload_core::cfg_for(&mut r.s, &w) else { return "no gun config".into() };
+    let sc = cfg.g("slide");
+    let (which, bone) = (sc.f("which", 0.0) as i32, sc.f("bone", 0.0) as i32);
+    match cvr_rig::vrik::pose_rig::write_status(which, bone) {
+        Some((n, t)) => format!("slide bone {which}/{bone} local [{:.4}, {:.4}, {:.4}] applied {n} rack {:.3}", t[0], t[1], t[2], r.s.frame.slide.rack),
+        None => format!("slide bone {which}/{bone}: no write (local [0, 0, 0]) rack {:.3}", r.s.frame.slide.rack),
+    }
+}
+/// Whether the free hand `side` has the slide of the gun in hand now: its grip previewed in reach, or held.
+pub(in crate::mechanics) fn slide_wants(side: usize) -> bool {
+    let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().is_some_and(|r| r.s.frame.slide.near_hand == Some(side) || (r.s.frame.slide.grabbed && r.s.frame.slide.hand == Some(side)))
+}
+/// Whether `side` is within reach of the weapon's bolt / charging handle (even before touching trigger).
+pub(in crate::mechanics) fn bolt_near(side: usize) -> bool {
+    let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().is_some_and(|r| r.s.frame.slide.bolt_near_hand == Some(side) || (r.s.frame.slide.grabbed && r.s.frame.slide.hand == Some(side)))
+}
+/// Whether `side` is hovering over a detachable seated/in-well magazine (`gun_flight` yields grip).
+pub(in crate::mechanics) fn mag_wants(side: usize) -> bool {
+    let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().is_some_and(|r| r.s.frame.mag.wants_hand == Some(side))
+}
+/// Whether `side` is hovering over a detachable-mag belt pouch (`gun_flight` & `holster` yield grip).
+pub(in crate::mechanics) fn belt_mag_wants(side: usize) -> bool {
+    let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().is_some_and(|r| r.s.frame.mag.belt_wants_hand == Some(side))
+}
+/// Whether `side` is currently holding a magazine (in hand or manipulating in well).
+pub(in crate::mechanics) fn mag_held_by(side: usize) -> bool {
+    let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().is_some_and(|r| {
+        let mg = &r.s.frame.mag;
+        (mg.state == "hand" && mg.hand == Some(side))
+            || (mg.state == "well" && mg.well.as_ref().is_some_and(|w| w.held_by == Some(side)))
+    })
+}
+/// True if reload currently holds any magazine from the belt (used by belt.rs to recover from missed release flags).
+pub(in crate::mechanics) fn any_belt_mag_held() -> bool {
+    let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().is_some_and(|r| {
+        let mg = &r.s.frame.mag;
+        (mg.state == "hand" || mg.state == "well") && mg.from_belt
+    })
+}
+/// True if reload currently holds any shotgun shell in hand (used by belt.rs to recover from missed release flags).
+pub(in crate::mechanics) fn any_belt_shell_held() -> bool {
+    let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().is_some_and(|r| super::reload_shotgun::holding_shell(&r.s))
+}
+/// Whether the hand `side` holds the slide of `weapon` now (the reload's own rack grab, the hand still squeezing).
+pub(in crate::mechanics) fn slide_held_by(weapon: &Handle, side: usize) -> bool {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(r) = guard.as_mut() else { return false };
+    if r.last_w.instance != weapon.instance {
+        return false;
+    }
+    let Some(cfg) = super::reload_core::cfg_for(&mut r.s, weapon) else { return false };
+    super::reload_frame::slide_held_by(&r.s, cfg, side)
+}
+/// True when `side` is currently pinching the weapon's slide via Trigger (rather than Grip).
+pub(in crate::mechanics) fn slide_held_by_trigger(weapon: &Handle, side: usize) -> bool {
+    let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(r) = guard.as_ref() else { return false };
+    r.last_w.instance == weapon.instance
+        && r.s.frame.slide.grabbed
+        && r.s.frame.slide.hand == Some(side)
+        && r.s.frame.slide.grab_with == Some("trigger")
+}
+/// THE SLIDE HANDED OVER (gun_flight.rs): the reload's grab of the slide by `side` ended as a hand-off to `Phase::Slide`.
+/// Returns `(pin, cur_back)` where `cur_back` is the slide's exact rearward displacement (m) at hand-off.
+pub(in crate::mechanics) fn slide_hand_over(weapon: &Handle, side: usize) -> (Option<([f64; 3], Option<[f64; 4]>)>, f64) {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(r) = guard.as_mut() else { return (None, 0.0) };
+    let Some(cfg) = super::reload_core::cfg_for(&mut r.s, weapon) else { return (None, 0.0) };
+    let (pin, cur_back) = super::reload_frame::slide_hand_over(&mut r.s, weapon, cfg, side);
+    // the wrist stays claimed (the one-hand hold claims it from here and lets it go): unclaimed for a moment, the physics
+    // hand and hand_collision.rs took it back for a step; published as this side, which the native already holds
+    if pin.is_some() {
+        r.last_owned = Some(side);
+    } else {
+        let owned = r.s.owned_hand;
+        publish_owned_hand(r, owned);
+    }
+    (pin, cur_back)
+}
+/// `magwell state` (dev_cmd.rs): the magazine's state as the last frame left it.
+pub(in crate::mechanics) fn dev_mag_state() -> String {
+    let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(r) = guard.as_ref() else { return "no reload yet".into() };
+    let mg = &r.s.frame.mag;
+    format!(
+        "{} hand {:?} armed {} seated {} palm {}({} tuck={:.2} dock={:.2} outer={} cfresh={}) in_well {} depth {:?} out {:?} off {:?} magnet {:?} well {:?} rounds {:?} carried {:?} pending {:?} loose rounds {:?} slide locked {} ch {} p1 {} se {} uc {} need {:.4?} dropped {} | slide grabbed {} by {:?} style {} rack {:.3} held {} near {:?} holder {:?}",
+        mg.state,
+        mg.hand,
+        mg.armed,
+        mg.seated_in_gun,
+        mg.palm.ent_id.is_some(),
+        mg.palm.rounds,
+        mg.palm.tuck,
+        mg.palm.dock_w,
+        mg.palm.active_in_outer,
+        mg.palm.companion_is_fresh,
+        mg.in_well,
+        mg.depth.map(|d| (d * 1000.0).round()),
+        mg.ins_d.map(|d| (d * 1000.0).round()),
+        mg.perp.map(|d| (d * 1000.0).round()),
+        mg.ins_w.map(|w| (w * 100.0).round() / 100.0),
+        mg.well.map(|w| ((w.d * 1000.0).round(), (w.v * 1000.0).round() / 100.0, w.ready, w.riding, w.held_by, (w.lat_off * 1000.0).round())),
+        super::reload_core::mag_ammo(&r.last_w.lock()),
+        mg.carried,
+        mg.pending,
+        mg.drop_rounds,
+        r.s.frame.slide.locked,
+        r.s.frame.slide.chambered,
+        r.s.frame.slide.chamber_plus_one,
+        r.s.frame.slide.shot_empty,
+        r.s.frame.slide.user_closed,
+        mg.need,
+        super::reload_mag::loose_state(),
+        r.s.frame.slide.grabbed,
+        r.s.frame.slide.hand,
+        r.s.frame.slide.style,
+        r.s.frame.slide.rack,
+        r.s.frame.slide.held.is_some(),
+        r.s.frame.slide.near_hand,
+        r.holder_side
+    )
+}
 /// The mod's onUpdate.
 pub(in crate::mechanics) fn tick(dt: f32) {
+    // a gun let go of is not reloaded in the air (gun_flight.rs); the reload resumes once it is caught. One the other hand
+    // has caught or carries by its grip is reloaded there, that hand its holder (holder_of): skipped, the free hand
+    // could neither rack its slide nor pull its magazine, and closing on the slide it took the gun by it instead
+    if super::gun_flight::active_is_loose(&active_weapon(&super::belt::player())) && super::gun_flight::grip_held_by().is_none() {
+        let flight_hand = super::gun_flight::held_by();
+        if let Some(r) = RELOAD.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            // Keep loose ejected rounds/cases and litter ticking while the gun is loose or held by its slide.
+            super::reload_frame::tick_loose_rounds(&mut r.s, f64::from(dt));
+            super::reload_frame::release_for_loose(&mut r.s, flight_hand);
+            if flight_hand.is_none() {
+                publish_owned_hand(r, None);
+            } else {
+                // gun_flight owns the hand during Phase::Slide; keep our cache synced so the next reload tick publishes cleanly
+                r.last_owned = None;
+            }
+            super::reload_core::fade_tick(&mut r.s, f64::from(dt), Some(0.10));
+            // THE HIGHLIGHT ON THE GUN where it is: lit by the glow carrier of the hand that holds it now (caught, carried
+            // by the other hand, hanging from the slide), none while it flies or goes home. The reload's frame waits
+            // meanwhile, and left to it the glow stayed at the drawing hand's slot where the gun had been.
+            let w = r.last_w.lock();
+            if flight_hand.is_some() && !w.is_null() {
+                publish_held(r, true, f64::from(dt));
+            }
+            match flight_hand.filter(|_| !w.is_null()) {
+                Some(side) => {
+                    let sc = r.slot_comp.lock();
+                    super::reload_glow::frame(&mut r.glow, &mut r.s, &w, Some(side), &sc, f64::from(dt));
+                }
+                None => super::reload_glow::hide(&mut r.glow),
+            }
+        }
+        // a magazine part way down its well rides with the gun (made the gun's slot's child); a dropped one falls on
+        let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(r) = guard.as_mut() {
+            let w = r.last_w.lock();
+            if !w.is_null() && r.s.frame.mag.drop_id.is_some() {
+                if let Some(cfg) = super::reload_core::cfg_for(&mut r.s, &w) {
+                    super::reload_mag::loose_tick(&mut r.s, &w, cfg.g("mag"), f64::from(dt));
+                }
+            }
+            if !w.is_null() && r.s.frame.mag.state == "well" {
+                if let Some(cfg) = super::reload_core::cfg_for(&mut r.s, &w) {
+                    let sc = r.slot_comp.lock();
+                    super::reload_mag::well_ride(&mut r.s, &sc, cfg.g("mag"));
+                }
+            }
+        }
+        return;
+    }
     let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
     let r = guard.get_or_insert_with(new_reload);
     update(r, f64::from(dt));
 }
+/// Read-only pump query (gun_flight.rs): returns `(travel_m, action_locked)` without mutating fore-end stroke.
+pub(in crate::mechanics) fn pump_info(weapon: &Handle) -> Option<(f64, bool)> {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    let r = guard.get_or_insert_with(new_reload);
+    let cfg = super::reload_core::cfg_for(&mut r.s, weapon)?;
+    super::reload_shotgun::pump_info(&mut r.s, weapon, cfg)
+}
+/// THE ONE-HAND PUMP (gun_flight.rs): the stroke of the pump gun `weapon` set to `frac` (0 shut .. 1 open) with its
+/// sounds, eject and chambering; its travel in metres, None for a gun that is not a pump.
+pub(in crate::mechanics) fn one_hand_pump(weapon: &Handle, frac: f64) -> Option<f64> {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    let r = guard.get_or_insert_with(new_reload);
+    let cfg = super::reload_core::cfg_for(&mut r.s, weapon)?;
+    super::reload_shotgun::one_hand_stroke(&mut r.s, weapon, cfg, frac)
+}
+/// THE ONE-HAND RACK (gun_flight.rs): the slide of the pistol `weapon` set to `frac` (0 home .. 1 back) with its sounds,
+/// ejection and chambering; its travel in metres, None for a gun without a slide.
+pub(in crate::mechanics) fn one_hand_rack(weapon: &Handle, frac: f64) -> Option<f64> {
+    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+    let r = guard.get_or_insert_with(new_reload);
+    let cfg = super::reload_core::cfg_for(&mut r.s, weapon)?;
+    if !cfg.g("slide").present() || cfg.g("shotgun").present() {
+        return None;
+    }
+    let key = super::belt::entity_hash(weapon);
+    let mut sc = if r.slot_ent == key { r.slot_comp.lock() } else { Handle::null() };
+    if sc.is_null() {
+        let sl = cfg.g("slide").s("slot").unwrap_or("");
+        sc = super::belt::components(weapon)
+            .into_iter()
+            .find(|c| super::belt::class_name(c).contains("SlotComponent") && (sl.is_empty() || super::reload_core::slot_world(c, sl).is_some()))
+            .unwrap_or_else(Handle::null);
+        r.slot_comp = if sc.is_null() { WeakHandle::null() } else { WeakHandle::from_handle(&sc) };
+        r.slot_ent = key;
+    }
+    let last = r.last_w.lock();
+    if last.is_null() || super::belt::entity_hash(&last) != key {
+        r.last_w = WeakHandle::from_handle(weapon);
+    }
+    super::reload_frame::one_hand_rack(&mut r.s, weapon, &sc, cfg, frac)
+}
+/// PlayerPuppet.OnDetach: drop all cached entity/component handles before the old world tears down.
+pub(in crate::mechanics) fn detach() {
+    {
+        let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(r) = guard.as_mut() {
+            r.last_w = WeakHandle::null();
+            r.held_confirmed = false;
+            r.slot_comp = WeakHandle::null();
+            r.slot_ent = None;
+            r.holder_side = None;
+            r.holder_ent = None;
+            r.slot_holder = None;
+            r.slot_holder_for = None;
+            r.held_for = 0;
+            r.held_objs.clear();
+            super::reload_glow::detach(&mut r.glow);
+            r.s.hold = Default::default();
+            r.s.item = Default::default();
+            r.s.case_q.clear();
+            r.s.frame.mag.slot_comp = WeakHandle::null();
+            super::reload_shotgun::detach(&mut r.s);
+        }
+    }
+    super::reload_mag::detach();
+    super::reload_recorder::detach();
+}
 /// The mod's onShutdown.
 pub(in crate::mechanics) fn shutdown() {
-    let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(r) = guard.as_mut() else { return };
-    super::reload_shotgun::clear_loose_rounds(&mut r.s);
-    publish_owned_hand(r, None);
-    for side in 0..2 {
-        super::reload_core::stop_model(side, false, [0.0; 3]);
-        super::reload_core::stop_rot(side, 0, [0.0, 0.0, 0.0, 1.0]);
+    {
+        let mut guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(r) = guard.as_mut() else { return };
+        super::reload_shotgun::clear_loose_rounds(&mut r.s);
+        publish_owned_hand(r, None);
+        for side in 0..2 {
+            super::reload_core::stop_model(side, false, [0.0; 3]);
+            super::reload_core::stop_rot(side, 0, [0.0, 0.0, 0.0, 1.0]);
+        }
+        super::reload_dual::release(&mut r.dual);
+        super::reload_glow::clear(&mut r.glow);
+        r.last_w = WeakHandle::null();
+        r.slot_comp = WeakHandle::null();
+        r.s.hold = Default::default();
+        r.s.item = Default::default();
+        r.s.case_q.clear();
+        r.s.frame.mag.slot_comp = WeakHandle::null();
+        super::reload_shotgun::detach(&mut r.s);
     }
-    super::reload_dual::release(&mut r.dual);
-    super::reload_glow::clear(&mut r.glow);
+    super::reload_mag::detach();
 }
 /// VRReloadTune: the overlay's magazine tuner (M.tune) as the Lua host's window has it.
 #[allow(clippy::too_many_arguments)]
@@ -431,7 +760,9 @@ pub(in crate::mechanics) fn ammo_test(dt: f64) {
     thread_local! {
         static T: std::cell::Cell<(f64, u32, usize, i32)> = const { std::cell::Cell::new((0.0, 0, 0, -1)) };
     }
-    if std::env::var_os("CVR_AMMO_TEST").is_none() {
+    // the switch read once (it ticks every frame; only ever inherited at launch)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_AMMO_TEST").is_some()) {
         return;
     }
     let pl = player();

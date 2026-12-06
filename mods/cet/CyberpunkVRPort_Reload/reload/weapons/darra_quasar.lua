@@ -69,6 +69,8 @@ return {
         dropPush       = 1.1,
 
         -- IN FROM THE LEFT: quasar_empty_b's last 60 mm, 27 points, worst residual 5.2 mm
+        -- Horizontal side-ejecting drum: skip vertical gravity well slide on drop so pressing B pops it clean.
+        well       = { off = true },
         wellAxis   = { -0.9996, 0.0192, -0.0230 },
         insertRun  = 0.080,
         seatAt     = 0.70,

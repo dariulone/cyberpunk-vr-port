@@ -126,10 +126,48 @@ pub unsafe fn shared_hand(i: usize) -> Option<f32> {
 pub unsafe fn weapon_equipped() -> bool {
     core::ptr::read_volatile(&raw const g_hasWeaponEquipped)
 }
+/// True whenever a weapon is held in either hand (normal equip OR loose-carried in `gun_flight`), keeping V's
+/// own torso capsules and `keep_drawn_out` off so carrying/shouldering a rifle never collides with V's chest.
+pub unsafe fn weapon_held_any() -> bool {
+    weapon_equipped() || super::super::xinput::WEAPON_HELD_LOOSE.load(Relaxed)
+}
+/// True while a two-handed grip is actively engaged on the equipped firearm.
+pub unsafe fn two_hand_active() -> bool {
+    core::ptr::read_volatile(&raw const CyberpunkVR_TwoHandActive) != 0
+}
 const RELOAD_OWNED_HAND: usize = 162;
 const DUAL_WIELD_ACTIVE: usize = 165;
 const LEFT_GRIP_PRESSED: usize = 155;
 const RIGHT_GRIP_PRESSED: usize = 49;
+
+/// Per-hand timed collision suppression deadline (`tick_ms()`): disables hand-vs-gun and hand-vs-hand
+/// collision on `side` during weapon toss release (~260 ms), active magwell magnet/insertion, and for
+/// ~220 ms after seating a magazine so neither a tossing hand nor a reloading hand clips or shoves the gun.
+static HAND_COLL_SUPPRESS_UNTIL: [core::sync::atomic::AtomicU64; 2] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+
+/// Suppress hand-vs-gun and hand-vs-hand collision on `side` (0 left, 1 right) for at least `duration_ms`.
+pub fn suppress_hand_collision(side: usize, duration_ms: u64) {
+    if side > 1 {
+        return;
+    }
+    let until = super::tick_ms().saturating_add(duration_ms);
+    let slot = &HAND_COLL_SUPPRESS_UNTIL[side];
+    let mut cur = slot.load(core::sync::atomic::Ordering::Relaxed);
+    while until > cur {
+        match slot.compare_exchange_weak(cur, until, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(v) => cur = v,
+        }
+    }
+}
+
+#[inline]
+pub fn hand_collision_suppressed(side: usize) -> bool {
+    side <= 1 && super::tick_ms() < HAND_COLL_SUPPRESS_UNTIL[side].load(core::sync::atomic::Ordering::Relaxed)
+}
 
 /// A HAND A SCRIPT IS PLACING: the wrist the reload, the holsters or the grenade claimed (shared slot 162, with their
 /// VRHandStopModel hold on it), the two-hand hold's support hand, or the free hand closing its grip with a gun out
@@ -139,6 +177,9 @@ const RIGHT_GRIP_PRESSED: usize = 49;
 pub unsafe fn scripted(side: usize) -> bool {
     if side > 1 {
         return false;
+    }
+    if hand_collision_suppressed(side) {
+        return true;
     }
     if let Some(owned) = shared_hand(RELOAD_OWNED_HAND) {
         if owned > -0.5 && (owned + 0.5) as i32 == side as i32 {
@@ -159,6 +200,25 @@ pub unsafe fn scripted(side: usize) -> bool {
         return true;
     }
     shared_hand(if side == 1 { RIGHT_GRIP_PRESSED } else { LEFT_GRIP_PRESSED }).is_some_and(|v| v > 0.5)
+}
+
+/// A hand a script places into the gun on purpose (held_shape.rs lets it through the gun): the reload's (shared slot
+/// 162, its VRHandStopModel hold) and the two-hand hold's support hand; and both while two guns are held. A free hand
+/// closing its grip (a magazine, the foregrip before the hold takes it) meets the gun as it is: the two-hand hold is
+/// found by the controller, not by the drawn hand.
+pub unsafe fn placed_by_script(side: usize) -> bool {
+    if hand_collision_suppressed(side) {
+        return true;
+    }
+    if let Some(owned) = shared_hand(RELOAD_OWNED_HAND) {
+        if owned > -0.5 && (owned + 0.5) as i32 == side as i32 {
+            return true;
+        }
+    }
+    if shared_hand(DUAL_WIELD_ACTIVE).is_some_and(|v| v > 0.5) {
+        return true;
+    }
+    core::ptr::read_volatile(&raw const CyberpunkVR_TwoHandActive) != 0
 }
 
 pub unsafe fn refilter(actor_to_filter: P) {
@@ -298,8 +358,34 @@ pub unsafe fn hand_filters(side: usize, loose: bool) -> ([u32; 4], [u32; 4], [u3
         mask_f |= own;
     }
     let palm = [group as u32, (group >> 32) as u32, mask as u32, (mask >> 32) as u32];
-    let fingers = [group as u32, (group >> 32) as u32, mask_f as u32, (mask_f >> 32) as u32];
+    let fingers = if palm_only_preview(side) {
+        [group as u32, (group >> 32) as u32, 0, 0]
+    } else {
+        [group as u32, (group >> 32) as u32, mask_f as u32, (mask_f >> 32) as u32]
+    };
     (palm, fingers, weapon, forearm)
+}
+
+static TWO_HAND_PREVIEW: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static SLIDE_PREVIEW: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+pub fn set_two_hand_preview(side: usize, on: bool) {
+    if side < 2 {
+        TWO_HAND_PREVIEW[side].store(on, Relaxed);
+    }
+}
+pub fn set_slide_preview(side: usize, on: bool) {
+    if side < 2 {
+        SLIDE_PREVIEW[side].store(on, Relaxed);
+    }
+}
+/// Palm-only collision mode while a free hand is in a 2H-grip or slide/bolt preview/blend pose:
+/// disables finger collision (PhysX finger capsules, held-weapon finger spheres, finger contact bend,
+/// and draw-time finger cutback) while keeping palm and forearm collision intact.
+pub unsafe fn palm_only_preview(side: usize) -> bool {
+    side < 2
+        && weapon_equipped()
+        && (TWO_HAND_PREVIEW[side].load(Relaxed) || SLIDE_PREVIEW[side].load(Relaxed))
 }
 
 /// SetMaterials: the hand's material on every shape of it -- the open hand's or the closed one's.

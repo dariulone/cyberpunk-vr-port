@@ -50,20 +50,21 @@ pub struct WarpParams {
     pub factor: f32,
 }
 
-const TAPS: [IVec2; 9] = [
-    IVec2::new(0, 0),
-    IVec2::new(1, 0),
-    IVec2::new(0, 1),
-    IVec2::new(0, -1),
-    IVec2::new(-1, 0),
-    IVec2::new(-1, 1),
-    IVec2::new(1, 1),
-    IVec2::new(-1, -1),
-    IVec2::new(1, -1),
-];
-
 fn on_screen(p: IVec2, w: u32, h: u32) -> bool {
     p.x >= 0 && p.y >= 0 && p.x < w as i32 && p.y < h as i32
+}
+
+/// One tap of dilate's 3x3 (main's kTaps[1..8]): taken when on screen and strictly nearer than the nearest so far.
+#[inline(always)]
+fn nearest_tap(depth: &Texture, p: IVec2, k: &DilateParams, inverted: bool, nearest: &mut f32, nearest_at: &mut IVec2) {
+    if on_screen(p, k.width, k.height) {
+        let d: Vec4 = depth.fetch(p);
+        let closer = if inverted { d.x > *nearest } else { d.x < *nearest };
+        if closer {
+            *nearest = d.x;
+            *nearest_at = p;
+        }
+    }
 }
 
 #[spirv(compute(threads(8, 8, 1)))]
@@ -109,19 +110,17 @@ pub fn dilate(
     let first: Vec4 = depth.fetch(pos);
     let mut nearest = first.x;
     let mut nearest_at = pos;
-    let mut i = 1;
-    while i < 9 {
-        let p = pos + TAPS[i];
-        if on_screen(p, k.width, k.height) {
-            let d: Vec4 = depth.fetch(p);
-            let closer = if k.inverted != 0 { d.x > nearest } else { d.x < nearest };
-            if closer {
-                nearest = d.x;
-                nearest_at = p;
-            }
-        }
-        i += 1;
-    }
+    // the 3x3, written out in kTaps' order (no runtime index into a constant array: rust-gpu bounds-checks those,
+    // and the array becomes a function-local copy); a strict comparison, so the earlier tap keeps a tie
+    let inverted = k.inverted != 0;
+    nearest_tap(depth, pos + IVec2::new(1, 0), k, inverted, &mut nearest, &mut nearest_at);
+    nearest_tap(depth, pos + IVec2::new(0, 1), k, inverted, &mut nearest, &mut nearest_at);
+    nearest_tap(depth, pos + IVec2::new(0, -1), k, inverted, &mut nearest, &mut nearest_at);
+    nearest_tap(depth, pos + IVec2::new(-1, 0), k, inverted, &mut nearest, &mut nearest_at);
+    nearest_tap(depth, pos + IVec2::new(-1, 1), k, inverted, &mut nearest, &mut nearest_at);
+    nearest_tap(depth, pos + IVec2::new(1, 1), k, inverted, &mut nearest, &mut nearest_at);
+    nearest_tap(depth, pos + IVec2::new(-1, -1), k, inverted, &mut nearest, &mut nearest_at);
+    nearest_tap(depth, pos + IVec2::new(1, -1), k, inverted, &mut nearest, &mut nearest_at);
     let m: Vec4 = motion.fetch(nearest_at);
     let mut mv = Vec2::new(m.x * k.mv_scale_x, m.y * k.mv_scale_y);
     let at = UVec2::new(id.x, id.y);
@@ -139,23 +138,27 @@ pub fn dilate(
     let reproj = (uv + mv) * size - 0.5;
     let base = IVec2::new(reproj.x.floor() as i32, reproj.y.floor() as i32);
     let frac = reproj - Vec2::new(base.x as f32, base.y as f32);
-    let weights = [(1.0 - frac.x) * (1.0 - frac.y), frac.x * (1.0 - frac.y), (1.0 - frac.x) * frac.y, frac.x * frac.y];
-    let offsets = [IVec2::new(0, 0), IVec2::new(1, 0), IVec2::new(0, 1), IVec2::new(1, 1)];
     let bits = nearest.to_bits();
-    let mut j = 0;
-    while j < 4 {
-        let p = base + offsets[j];
-        if weights[j] > 0.01 && on_screen(p, k.width, k.height) {
-            let at = UVec2::new(p.x as u32, p.y as u32);
-            // the atomics (ATOMIC_MAX_STORES, ATOMIC_MIN_STORES)
-            if k.inverted != 0 {
-                unsafe { scratch.write(at, bits) };
-            } else {
-                unsafe { scratch_min.write(at, bits) };
+    let inv = Vec2::ONE - frac;
+    // the four bilinear taps, written out (no runtime index into local arrays); a macro, not a function, so the
+    // stores stay in the entry point where the builder makes them atomics (ATOMIC_MAX_STORES, ATOMIC_MIN_STORES)
+    macro_rules! scatter {
+        ($dx:expr, $dy:expr, $weight:expr) => {{
+            let p = base + IVec2::new($dx, $dy);
+            if $weight > 0.01 && on_screen(p, k.width, k.height) {
+                let at = UVec2::new(p.x as u32, p.y as u32);
+                if inverted {
+                    unsafe { scratch.write(at, bits) };
+                } else {
+                    unsafe { scratch_min.write(at, bits) };
+                }
             }
-        }
-        j += 1;
+        }};
     }
+    scatter!(0, 0, inv.x * inv.y);
+    scatter!(1, 0, frac.x * inv.y);
+    scatter!(0, 1, inv.x * frac.y);
+    scatter!(1, 1, frac.x * frac.y);
 }
 
 /// The dilated motion at uv, point-sampled (the render size's pixel, held inside the texture).

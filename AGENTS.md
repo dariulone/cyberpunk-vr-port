@@ -1,3 +1,5 @@
+See `CONTRIBUTING.md` for repository layout, `cargo xtask` build entrypoints, and test/benchmark harnesses.
+
 # VR live validation
 
 - A normal `launch_game` call only opens the launcher or executable. It is not the save autostart path.
@@ -7,3 +9,4 @@
 - Capture the actual stereo result through `from simxr import Sim` and `Sim.shot(path, eyes='both', eye_size=0, fmt='jpg')`. `screenshot.bmp` and `capture_preview.py` are mirror or window diagnostics and are not the primary scope evidence.
 - A current shader validation album must never reuse pre-change eye captures. Store the current DLL/run identity with the images and leave a profile unverified when its weapon or attachment cannot be installed in the live fixture.
 - Restore simulator pose and controller bytes after every capture, release all inputs, and close the owned game before switching or deploying.
+

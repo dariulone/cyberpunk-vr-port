@@ -135,7 +135,7 @@ fn settings() -> place::Settings {
         interaction_anchor: read(&raw const CyberpunkVR_InteractionAnchor) != 0,
         clearance: read(&raw const CyberpunkVR_HudClearance) != 0,
         clearance_grow: read(&raw const CyberpunkVR_HudClearanceGrow),
-        clearance_hands: read(&raw const CyberpunkVR_HudClearanceHands) != 0,
+        clearance_hands: !cvr_xr::hud_natives::hud_preview() && read(&raw const CyberpunkVR_HudClearanceHands) != 0,
         clearance_hands_scale: read(&raw const CyberpunkVR_HudClearanceHandsScale),
     }
 }
@@ -570,13 +570,22 @@ static XR_QUADS: Mutex<Option<SpaceQuads>> = Mutex::new(None);
 struct XrHeld {
     frames: Vec<Arc<CanvasFrame>>,
     textures: Vec<ID3D12Resource>,
+    /// The submit fence value its list is done at.
+    value: u64,
 }
-static XR_HELD: Mutex<[XrHeld; SUBMIT_RING]> = Mutex::new([const { XrHeld { frames: Vec::new(), textures: Vec::new() } }; SUBMIT_RING]);
-/// A submit allocator taken for a cycle's list: the GPU is done with what its last one read.
-pub fn xr_cycle(index: u32) {
-    let held = &mut lock(&XR_HELD)[index as usize % SUBMIT_RING];
-    held.frames.clear();
-    held.textures.clear();
+static XR_HELD: Mutex<[XrHeld; SUBMIT_RING]> =
+    Mutex::new([const { XrHeld { frames: Vec::new(), textures: Vec::new(), value: 0 } }; SUBMIT_RING]);
+/// A submit allocator taken for a cycle's list: the GPU is done with what its last one read, and with what every list
+/// the submit fence's `completed` value has passed read (the capture's slots come free without waiting a whole ring).
+pub fn xr_cycle(index: u32, completed: u64) {
+    let mut held = lock(&XR_HELD);
+    for (i, h) in held.iter_mut().enumerate() {
+        if i == index as usize % SUBMIT_RING || (h.value != 0 && h.value <= completed) {
+            h.frames.clear();
+            h.textures.clear();
+            h.value = 0;
+        }
+    }
 }
 
 /// The HUD of one cycle's images: the panels against the head located for the display, the views the pictures are
@@ -590,8 +599,9 @@ pub struct XrPlan {
     size: [(i32, i32); 2],
 }
 impl XrPlan {
-    /// `finished`: the copies run on another queue than the game's. `index` the submit allocator.
-    pub fn new(head: &xr::Posef, finished: bool, device: *mut c_void, format: i32, size: [(i32, i32); 2], index: u32) -> XrPlan {
+    /// `finished`: the copies run on another queue than the game's. `index` the submit allocator, `value` the submit
+    /// fence value its list is done at.
+    pub fn new(head: &xr::Posef, finished: bool, device: *mut c_void, format: i32, size: [(i32, i32); 2], index: u32, value: u64) -> XrPlan {
         let plan = plan(head, finished);
         {
             let mut held = lock(&XR_HELD);
@@ -605,6 +615,7 @@ impl XrPlan {
             let h = &mut held[index as usize % SUBMIT_RING];
             h.frames = plan.shown.iter().map(|s| s.canvas.clone()).collect();
             h.textures = plan.shown.iter().filter_map(|s| s.canvas.canvas.clone()).collect();
+            h.value = value;
         }
         {
             // the engine's lists do not draw now: the last one is long queued
@@ -648,7 +659,7 @@ pub fn shutdown() {
     }
     lock(&HELD).1.clear();
     for index in 0..SUBMIT_RING as u32 {
-        xr_cycle(index);
+        xr_cycle(index, u64::MAX);
     }
     *lock(&XR_QUADS) = None;
     CyberpunkVR_VehicleMinimapProjected.store(0, Relaxed);

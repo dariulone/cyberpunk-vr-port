@@ -307,7 +307,7 @@ pub static mut CyberpunkVR_DebugPhysicalRayRawForward: [f32; 4] = [0.0; 4];
 #[no_mangle]
 pub static mut CyberpunkVR_DebugPhysicalRayOutForward: [f32; 4] = [0.0; 4];
 #[no_mangle]
-pub static mut CyberpunkVR_ConeCentreFromCamera: i32 = 0;
+pub static mut CyberpunkVR_ConeCentreFromCamera: i32 = 1;
 #[no_mangle]
 pub static mut CyberpunkVR_DebugConeFirstRay: u64 = 0;
 #[no_mangle]

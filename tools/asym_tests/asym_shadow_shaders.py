@@ -36,7 +36,7 @@ import dxil_container as dc
 import asym_ssr_shaders as ssr
 
 SHADERS = {
-    0x0f7d6dab2e706d58: 'RenderShadowmask sun and local shadows with contact shadows',
+    0x753b3bed8df87d53: 'RenderShadowmask sun and local shadows with contact shadows (2.5)',
 }
 SHADOW_TAG = 0x41734D50          # Render/SsrWideMerge.hpp kShadowTag (low 4 bits: mode)
 TOLERANCE = 0.03                 # the other eye's surface: projected w within 3 % + 1 cm
@@ -128,24 +128,25 @@ def radial_cascades(ir):
     e = ssr.Emit(q)
     r = e.un('r', 24, e('r2', 'call float @dx.op.dot3.f32(i32 55, float %s, float %s, float %s, float %s, float %s, float %s)'
                         % tuple(rel + rel)))
+    count = e.ex('cnt', e.cb('cn', b13, 27, 'i32'), 0, '%dx.types.CBufRet.i32')
     idx = '0'
+    pidx = '0'
     for k in range(4):
         s = e.ex('s%d' % k, e.cb('sr%d' % k, b13, 22 + k), 0)
-        idx = e.i('i%d' % k, 'add', idx, e('z%d' % k, 'zext i1 %s to i32' % e('g%d' % k, 'fcmp fast oge float %s, %s' % (r, s))))
-    count = e.ex('cnt', e.cb('cn', b13, 27, 'i32'), 0, '%dx.types.CBufRet.i32')
+        act = e('a%d' % k, 'icmp ult i32 %d, %s' % (k, count))
+        idx = e.i('i%d' % k, 'add', idx, e('z%d' % k, 'zext i1 %s to i32' % e.both('ga%d' % k, act, e('g%d' % k, 'fcmp fast oge float %s, %s' % (r, s)))))
+        pidx = e.i('pi%d' % k, 'add', pidx, e('pz%d' % k, 'zext i1 %s to i32' % e.both('pga%d' % k, act, e('pg%d' % k, 'fcmp fast oge float %s, %s' % (depth, s)))))
     beyond = e('by', 'icmp uge i32 %s, %s' % (idx, count))
-    base = e.i('rb', 'shl', e.sel('ic', beyond, '0', idx, 'i32'), '2')
-    col = [e('m%d' % k, 'call %%dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 %s)'
-             % (b13, e.i('mr%d' % k, 'add', base, str(6 + k)))) for k in range(4)]
-
-    def coord(n, c):
-        t = e.f('%sa' % n, 'fmul', e.ex('%s0' % n, col[0], c), world[0])
-        t = e.mad('%sb' % n, e.ex('%s1' % n, col[1], c), world[1], t)
-        t = e.mad('%sc' % n, e.ex('%s2' % n, col[2], c), world[2], t)
-        return e.f(n, 'fadd', t, e.ex('%s3' % n, col[3], c))
-    inx = e('inx', 'fcmp fast olt float %s, %s' % (e.un('ax', 6, coord('x', 0)), ssr.flt(INSIDE)))
-    iny = e('iny', 'fcmp fast olt float %s, %s' % (e.un('ay', 6, coord('y', 1)), ssr.flt(INSIDE)))
-    inside = e('in', 'or i1 %s, %s' % (e.both('inb', inx, iny), beyond))
+    # Restrict radial distance `r` to the LAST cascade -> distant-shadows handover (`beyond || pidx + 1 >= count`).
+    # Interior cascade splits (0 .. count-2) MUST stay on planar `depth` because REDengine clips each interior
+    # cascade's shadow-map draw to a tight GPU scissor rect fitted to its planar depth slice; promoting wide-FOV
+    # close-floor pixels (e.g. planar 3.51 m, radial 6.07 m) into Cascade 1 sampled unrasterized clear depth (1.0 = lit)
+    # outside Cascade 1's scissor, creating bright sunlit side triangles along both outer screen edges (Item #17A).
+    # Crucially, only active splits (`k < count`) may increment `idx`/`pidx`: when `count < 4` (e.g. `count == 2`,
+    # splits `[6.0, 20.0, 0.0, 0.0]`), unused `b13[22+k].x` entries are `0.0`, so ungated `val >= 0.0` added
+    # phantom increments that forced `beyond` and `plast` to `true` for every pixel.
+    plast = e('pl', 'icmp uge i32 %s, %s' % (e.i('p1', 'add', pidx, '1'), count))
+    inside = e('in', 'or i1 %s, %s' % (plast, beyond))
     r3 = e.cb('t3', b6, 3, 'i32')
     tagw = e.ex('tw', r3, 3, '%dx.types.CBufRet.i32')
     tag = e('tg', 'icmp eq i32 %s, %d' % (e.i('th', 'and', tagw, str(ssr.i32(0xFFFFFFF0))), ssr.i32(SHADOW_TAG)))
@@ -664,10 +665,101 @@ def stereo_cross(ir):
     return '\n'.join(lines), done
 
 
+def foliage_shadow_stability(ir):
+    """Eliminate foliage shadow temporal flicker & L/R eye divergence (Bug #3A, 2026-12-05).
+
+    For foliage pixels (`matType == 5`, `%is_fol = icmp eq i32 %mat, 5`):
+    1. Exclude foliage from the screen-space sun contact-shadow march (it already excludes `matType == 4`
+       and `26`; screen-space ray marching across thin alpha-cutout leaves disagrees sharply between eyes).
+    2. Replace the screen-space / frame-animated PCF Poisson-disk rotation angle (`%1227` SBS, `%2086` mono,
+       all 6 `* 2*pi` sites) with deterministic `0.5` on foliage so both eyes and consecutive frames use
+       identical shadow-map taps.
+    3. Replace the temporal blue-noise cascade-transition dither (`%1265` SBS, `%2124` mono) with
+       deterministic `0.5` on foliage so bushes on a cascade blend band never shimmer or differ per eye."""
+    m_mat = re.search(
+        r'(?m)^  (%\d+) = lshr i32 %\d+, 5\n'
+        r'  (%\d+) = and i32 %\d+, 31\n'
+        r'  (%\d+) = icmp eq i32 \1, 4\n'
+        r'  (%\d+) = icmp eq i32 \1, 5$',
+        ir,
+    )
+    if not m_mat:
+        raise ValueError('foliage_shadow_stability: matType == 4/5 compares not found')
+    mat_sub, is_skin, is_fol = m_mat.group(2), m_mat.group(3), m_mat.group(4)
+
+    # 1. Exclude foliage from the sun contact shadow march gate
+    pat_gate = re.compile(
+        r'(?m)(^  (%\d+) = icmp ne i32 ' + re.escape(mat_sub) + r', 26\n'
+        r'  (%\d+) = xor i1 ' + re.escape(is_skin) + r', true\n'
+        r'  (%\d+) = and i1 \2, \3\n'
+        r'  %\d+ = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle %\d+, i32 2\)[^\n]*\n'
+        r'  %\d+ = extractvalue %dx\.types\.CBufRet\.i32 %\d+, 0\n'
+        r'  %\d+ = icmp ne i32 %\d+, 0\n'
+        r'  (%\d+) = and i1 ' + re.escape(is_skin) + r', %\d+\n'
+        r'  (%\d+) = or i1 \4, \5\n'
+        r'  (%\d+) = fcmp fast ogt float %\d+, 0x3F1A36E2E0000000\n'
+        r'  (%\d+) = and i1 \7, \6\n)'
+        r'  br i1 \8, label (%\d+), label (%\d+)$'
+    )
+    mg = pat_gate.search(ir)
+    if not mg:
+        raise ValueError('foliage_shadow_stability: sun contact-shadow gate not found')
+    gate_v, lbl_t, lbl_f = mg.group(8), mg.group(9), mg.group(10)
+    gate_rep = (
+        mg.group(1)
+        + f'  %asym.fol.nf = xor i1 {is_fol}, true\n'
+        + f'  %asym.fol.ok = and i1 {gate_v}, %asym.fol.nf\n'
+        + f'  br i1 %asym.fol.ok, label {lbl_t}, label {lbl_f}'
+    )
+    ir = ir[:mg.start()] + gate_rep + ir[mg.end():]
+
+    # 2. Replace PCF rotation inputs (`* 0x401921FB60000000`) on foliage with 0.5
+    pcf_pat = re.compile(r'(?m)^  (%\d+) = fmul fast float (%\d+), 0x401921FB60000000$')
+    pcf_hits = list(pcf_pat.finditer(ir))
+    if len(pcf_hits) != 6:
+        raise ValueError('foliage_shadow_stability: expected 6 PCF 2*pi multiplies, found %d' % len(pcf_hits))
+    idx = 0
+    def _rep_pcf(m):
+        nonlocal idx
+        idx += 1
+        out_v, src_v = m.group(1), m.group(2)
+        sel_v = f'%asym.fol.r{idx}'
+        return (
+            f'  {sel_v} = select i1 {is_fol}, float 5.000000e-01, float {src_v}\n'
+            f'  {out_v} = fmul fast float {sel_v}, 0x401921FB60000000'
+        )
+    ir = pcf_pat.sub(_rep_pcf, ir)
+
+    # 3. Replace temporal blue-noise cascade dither (`Frc(bn + 0.625 * b1[51].z)`) on foliage with 0.5
+    dith_pat = re.compile(
+        r'(?m)(^  %\d+ = fmul fast float %\d+, 6\.250000e-01\n'
+        r'  %\d+ = fadd fast float %\d+, %\d+\n'
+        r'  (%\d+) = call float @dx\.op\.unary\.f32\(i32 22, float %\d+\)[^\n]*\n)'
+        r'  (%\d+) = fcmp fast ogt float (%\d+), \2$'
+    )
+    dith_hits = list(dith_pat.finditer(ir))
+    if len(dith_hits) != 2:
+        raise ValueError('foliage_shadow_stability: expected 2 cascade dithers, found %d' % len(dith_hits))
+    didx = 0
+    def _rep_dith(m):
+        nonlocal didx
+        didx += 1
+        prefix, frc_v, cmp_v, sat_v = m.group(1), m.group(2), m.group(3), m.group(4)
+        sel_v = f'%asym.fol.d{didx}'
+        return (
+            prefix
+            + f'  {sel_v} = select i1 {is_fol}, float 5.000000e-01, float {frc_v}\n'
+            + f'  {cmp_v} = fcmp fast ogt float {sat_v}, {sel_v}'
+        )
+    ir = dith_pat.sub(_rep_dith, ir)
+    return ir, 1
+
+
 def build(original):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         ir, _ = radial_cascades(ham.disassemble(original, work))
+        ir, _ = foliage_shadow_stability(ir)
         ir, merges = shadow_merge(ir)
         ir = cascade_bands(ir)
         ir, _ = stereo_cross(ir)

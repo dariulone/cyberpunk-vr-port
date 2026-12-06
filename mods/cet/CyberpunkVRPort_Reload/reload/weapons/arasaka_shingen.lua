@@ -98,15 +98,14 @@ return {
         litterTime     = 3.0,
         holdWiden      = 2.2,
         insertGain     = 6.0,
-        dropPush       = 1.1,
+        dropPush       = 1.35,
 
-        -- DOWN FROM ABOVE: the four vertical approaches of the Shingen and the Warden (same frame, same seat) over the
-        -- last 80 mm, averaged; two takes came in 40 deg from the right and are left out.
-        -- ...OR SLID FORWARD ALONG THE BORE from behind, the magazine lying the way it sits (`wellAxes`; along the bore
-        -- as well as from above, 2026-10-25): whichever line
-        -- the magazine is nearer catches it.
-        wellAxis   = { -0.0810, 0.1110, 0.9905 },
-        wellAxes   = { { 0.0, -1.0, 0.0 } },
+        -- REARWARD ALONG THE BORE (`-Y`) as primary well/eject axis so releasing the top-rear magazine
+        -- glides and kicks cleanly backward instead of launching upward; top-down insertion stays
+        -- accepted via `wellAxes`.
+        wellAxis   = { 0.0, -1.0, 0.0 },
+        wellAxes   = { { -0.0810, 0.1110, 0.9905 } },
+        well       = { push = 1.5, mu = 0.15 },
         insertRun  = 0.080,
         seatAt     = 0.70,
 

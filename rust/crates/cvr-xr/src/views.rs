@@ -215,15 +215,19 @@ pub unsafe extern "C" fn cvr_xr_log_runtime_fov(left: *const cvr_camera::project
 
 // ---- the cycle's view locate
 
-/// cvr::gaze::FromWindows: one binocular gaze ray through the vertical centre of the rendered views (the windows' up
-/// and down tangents), as its tangent and NDC height; none when the windows are degenerate.
+/// cvr::gaze::FromWindows: one binocular gaze ray midway between the vertical angular centre and rectilinear pixel
+/// centre of the rendered views (e.g. -9.3 deg / 47.2% from top on Quest 3 +44/-55 deg: lower than the -5.5 deg
+/// angular midpoint yet above the -13.0 deg rectilinear middle; 0.0 deg on symmetric headsets), as its tangent and NDC
+/// offset from the optical axis.
 pub fn gaze_from_windows(up0: f32, down0: f32, up1: f32, down1: f32) -> [f32; 2] {
+    let theta_mid = (up0.atan() + down0.atan() + up1.atan() + down1.atan()) * 0.25;
     let middle = (up0 + down0 + up1 + down1) * 0.25;
+    let tangent_y = 0.5 * (theta_mid.tan() + middle);
     let half = (up0 - down0 + up1 - down1) * 0.25;
-    if !middle.is_finite() || !half.is_finite() || half < 0.05 || middle.abs() > 1.0 {
+    if !tangent_y.is_finite() || !half.is_finite() || half < 0.05 || tangent_y.abs() > 1.0 {
         return [0.0; 2];
     }
-    [middle, middle / half]
+    [tangent_y, (tangent_y - middle) / half]
 }
 
 /// What one cycle's xrLocateViews gave: the views located, and with two or more the runtime's mean FOVs, its IPD and
@@ -464,9 +468,12 @@ mod tests {
     fn gaze_centre_from_the_windows() {
         // Symmetric windows: the centre is the middle.
         assert_eq!(gaze_from_windows(1.0, -1.0, 1.0, -1.0), [0.0, 0.0]);
-        // Shifted down by 0.2 in tangent with a half-height of 1: tangent -0.2, NDC -0.2.
+        // Asymmetric windows (up 0.8, down -1.2): midpoint between angular centre and rectilinear middle.
         let g = gaze_from_windows(0.8, -1.2, 0.8, -1.2);
-        assert!((g[0] + 0.2).abs() < 1e-6 && (g[1] + 0.2).abs() < 1e-6);
+        let middle = (0.8 - 1.2) * 0.5;
+        let expected_tan = 0.5 * (((0.8f32.atan() + (-1.2f32).atan()) * 0.5).tan() + middle);
+        let expected_ndc = (expected_tan - middle) / 1.0;
+        assert!((g[0] - expected_tan).abs() < 1e-6 && (g[1] - expected_ndc).abs() < 1e-6);
         // Degenerate windows publish no centre.
         assert_eq!(gaze_from_windows(0.01, 0.0, 0.01, 0.0), [0.0, 0.0]);
         assert_eq!(gaze_from_windows(f32::NAN, 0.0, 1.0, -1.0), [0.0, 0.0]);

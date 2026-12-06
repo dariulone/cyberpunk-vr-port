@@ -162,8 +162,10 @@ pub struct LiveControls {
     pub xrCarryLead: f32,
     pub xrContactMargin: f32,
     pub xrWheelAnywhere: i32,
+    /// a gun stays in the hand only while its grip is held (gun_flight.rs; 1, the default) or until put away (0)
+    pub xrWeaponGripHold: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControls>() == 440);
+const _: () = assert!(core::mem::size_of::<LiveControls>() == 444);
 
 impl LiveControls {
     /// `LiveControls{}`: the default member initializers of include/Core/LiveControls.hpp, zero elsewhere.
@@ -184,13 +186,13 @@ impl LiveControls {
             xrLootFollowDeg: 0.0,
             xrInteractionDistance: 2.0,
             xrInteractionFov: 75.0,
-            xrHudFov: 65.4,
+            xrHudFov: 70.0,
             xrHudDistance: 1.5,
             xrHudFollowMode: 0,
             xrHudStereoDepth: 1,
             xrHudBrightness: 1.0,
             xrHudShadow: 1.0,
-            xrHudGlow: 1.0,
+            xrHudGlow: 0.0,
             xr3DofMovement: 0,
             xrFirstLaunch: 0,
             xrMotionPredictMs: 0.0,
@@ -212,7 +214,7 @@ impl LiveControls {
             xrSnapTurnAngleDeg: 0.0,
             xrMovementSource: 0,
             xrMovementSpeedMode: 0,
-            xrSprintMode: 0,
+            xrSprintMode: 1,
             xrLeftStickDeadzone: 0.15,
             xrRightStickDeadzone: 0.15,
             xrMaxInputThreshold: 0.90,
@@ -278,6 +280,7 @@ impl LiveControls {
             xrCarryLead: 0.03,
             xrContactMargin: 0.01,
             xrWheelAnywhere: 1,
+            xrWeaponGripHold: 1,
     };
 }
 
@@ -328,17 +331,19 @@ mod default_tests {
     /// include/Core/LiveControls.hpp).
     #[test]
     fn default_is_the_cpp_value() {
-        const CPP: [&str; 10] = [
+        const CPP: [&str; 11] = [
             "000000000000000000000000000000000000000000000000000000000000000000000000010000000000704201000000",
-            "00000000000000000000004000009642cdcc82420000c03f00000000010000000000803f0000803f0000803f00000000",
+            "0000000000000000000000400000964200008c420000c03f00000000010000000000803f0000803f0000000000000000",
             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-            "0000000000000000000000000000000000000000000000000000000000000000000000009a99193e9a99193e6666663f",
+            "0000000000000000000000000000000000000000000000000000000000000000010000009a99193e9a99193e6666663f",
             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000041",
             "00000000000000000000000000000000000000000000000000000000010000000400000001000000010000006666e63e",
             "00002041cdcccc3d0000f0410000f0410000a0400300000001000000010000000000000002000000010000000000803f",
             "01000000010000000100000001000000010000000100000001000000000000000100000000000000010000008fc2f53c",
             "0ad7233c01000000",
+            // xrWeaponGripHold (Rust only, 2026-11-30)
+            "01000000",
         ];
         let expected: Vec<u8> = CPP
             .concat()

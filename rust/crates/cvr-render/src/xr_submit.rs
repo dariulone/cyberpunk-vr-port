@@ -597,7 +597,7 @@ pub unsafe extern "C" fn cvr_xr_cycle_submit(input: *const CycleSubmitIn) -> boo
     let s = &mut *guard;
     // SAFETY (whole body): the submit's live resources and the caller's objects.
     unsafe {
-        if c.mono_ready && c.view_count as usize == s.eyes.len() {
+        if c.should_render && c.mono_ready && c.view_count as usize == s.eyes.len() {
             if cycle_picture(c, s) {
                 return true;
             }
@@ -835,9 +835,20 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
             gameplay: c.gameplay && (hud == 0 || !current_fg),
             hud,
         };
+        // Issue #358: Do NOT call `cvr_xr_framegen_select` when we cannot submit this cycle (no free allocator /
+        // missing mono_source / missing views) — dispatching synthesis into a void would mutate Presenter history
+        // and then wipe it on refusal! Instead release acquired framegen inputs cleanly and skip this cycle.
+        let can_submit = !allocator.is_null() && !mono_source.is_null() && has_view[0] && has_view[1];
         cvr_xr::xr_trace::stage(cvr_xr::xr_trace::STAGE_SELECTION);
         let select_start = cvr_xr::tracking::now_ms();
-        let fg_selected = crate::framegen_presenter::cvr_xr_framegen_select(&captured, &mut picked);
+        let fg_selected = if can_submit {
+            crate::framegen_presenter::cvr_xr_framegen_select(&captured, &mut picked)
+        } else {
+            for eye in 0..2 {
+                crate::framegen_inputs::cvr_framegen_release_inputs(inputs[eye]);
+            }
+            false
+        };
         let select_ms = cvr_xr::tracking::now_ms() - select_start;
         // The image, its own pose, and its read reservation were taken together with MAIN above.
         if stereo_submit && view_count >= 2 {
@@ -850,7 +861,7 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
             }
         }
 
-        if !allocator.is_null() && !mono_source.is_null() && has_view[0] && has_view[1] {
+        if can_submit {
             // THE CYCLE'S COPIES AND ITS END (xr_cycle_end.rs); the views live here until the end has gone out.
             let n = view_count as usize;
             let mut views: Vec<xr::CompositionLayerProjectionView> = vec![core::mem::zeroed(); n];

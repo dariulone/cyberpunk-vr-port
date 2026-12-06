@@ -362,8 +362,8 @@ fn type_hold(type_name: &str, melee: bool, left: bool) -> Pose {
 // ---------------------------------------------------------------- shells.lua
 fn side_of(name: &str) -> Option<&'static str> {
     Some(match name {
-        "hip_r" | "underarm_r" | "chest_r" => "r",
-        "hip_l" | "underarm_l" | "chest_l" => "l",
+        "hip_r" | "thigh_r" | "underarm_r" | "chest_r" => "r",
+        "hip_l" | "thigh_l" | "underarm_l" | "chest_l" => "l",
         _ => return None,
     })
 }
@@ -428,7 +428,7 @@ fn shells_wanted(copies: &HashMap<u64, Copy>, body: char) -> HashMap<String, Wan
     for c in copies.values() {
         let name = c.place.name;
         let side = side_of(name);
-        if name == "hip_r" || name == "hip_l" {
+        if name == "hip_r" || name == "hip_l" || name == "thigh_r" || name == "thigh_l" {
             if c.kind == "pistol" {
                 let (Some(side), kind) = (side, leg_kind(&c.look, &c.type_name)) else { continue };
                 if let Some(spec) = LEG.iter().find(|e| e.0 == side && e.1 == kind && e.2.starts_with(body)) {
@@ -458,9 +458,12 @@ fn shells_wanted(copies: &HashMap<u64, Copy>, body: char) -> HashMap<String, Wan
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
     Place,
+    Drawing { until: f64 },
     Hand,
     Stow,
     Homing,
+    /// Detached copy flying independently through the air after the player threw it and drew another weapon.
+    Flight,
 }
 struct Copy {
     key: u64,
@@ -494,6 +497,8 @@ struct Copy {
     /// when its seat is measured again (seat_error), and whether the last measure found it away from its place
     check_at: f64,
     seat_off: bool,
+    /// rapid re-hide watch window after home()/draw so engine re-enables never resurrect a hidden copy
+    hide_watch_until: f64,
     /// a melee weapon's handle from its grip to the pommel (melee_handle), and whether it was measured on the copy
     handle: f64,
     handle_measured: bool,
@@ -509,6 +514,9 @@ struct Shell {
     root: Handle,
     root_of: usize,
     scene_hidden: Option<HashSet<u64>>,
+    /// 0: pending motion-vector fix, 1: toggled off for 1 frame to rebuild render proxy, 2: done
+    mv_fixed: u8,
+    check_at: f64,
 }
 struct Pull {
     key: u64,
@@ -526,7 +534,11 @@ struct Release {
 struct HiddenReal {
     id: Option<u64>,
     names: HashSet<u64>,
+    /// put away with no copy to take it in: not shown until then while it is still on its way out of the hand
+    leaving: Option<f64>,
 }
+/// A put-away has taken the weapon out of the hand by now, or was refused (it shows in the hand again).
+const LEAVING: f64 = 1.5;
 struct Prefs {
     slots: [Option<String>; 3],
     hidden: bool,
@@ -557,6 +569,9 @@ struct State {
     in_hand_at: HashMap<u64, f64>,
     hold_read: HashMap<u64, Option<Pose>>,
     grip_prev: [bool; 2],
+    /// true while a grip press that drew a weapon is still held without leaving the holster zone
+    drew_with_grip: [bool; 2],
+    last_draw_at: f64,
     looks: HashMap<u64, String>,
     hidden_real: HashMap<u64, HiddenReal>,
     scene: bool,
@@ -566,6 +581,7 @@ struct State {
     simple: Simple,
     error_at: f64,
     reported: bool,
+    player_ptr: usize,
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread, where the mechanics tick.
 unsafe impl Send for State {}
@@ -630,7 +646,7 @@ fn player() -> Handle {
 fn is_valid(id: &[u64; 2]) -> bool {
     st::<bool>("ItemID", "IsValid", &[Value::Ptr(id.as_ptr().cast())]).unwrap_or(false)
 }
-fn item_key(id: &[u64; 2]) -> u64 {
+pub(super) fn item_key(id: &[u64; 2]) -> u64 {
     st::<u64>("ItemID", "GetCombinedHash", &[Value::Ptr(id.as_ptr().cast())]).unwrap_or(id[0])
 }
 fn draw_left() -> bool {
@@ -843,24 +859,46 @@ fn player_data(pl: &Handle) -> Handle {
     h(&es, "GetPlayerData", &[Value::Handle(pl)])
 }
 /// The items the hands hold (their weapon objects), and the ones the equipment system is putting there.
-fn in_hands(pl: &Handle, pd: &Handle) -> (HashSet<u64>, HashMap<u64, Handle>) {
+fn in_hands(pl: &Handle, pd: &Handle, draw_grace: bool) -> (HashSet<u64>, HashMap<u64, Handle>) {
     let (mut out, mut real) = (HashSet::new(), HashMap::new());
     let ts = super::game_system("GetTransactionSystem");
     for slot in ["AttachmentSlots.WeaponRight", "AttachmentSlots.WeaponLeft"] {
         let obj = h(&ts, "GetItemInSlot", &[Value::Handle(pl), Value::U64(red4ext_abi::tweakdbid::from_name(slot))]);
+        if !super::menu_rt::is_a(&obj, "WeaponObject") {
+            continue;
+        }
         if let Ok(id) = m::<[u64; 2]>(&obj, "GetItemID", &[]) {
             let k = item_key(&id);
             out.insert(k);
             real.insert(k, obj);
         }
     }
-    for side in ["Right", "Left"] {
-        let Some(v) = crate::script_call::enum_value("EquipmentManipulationRequestSlot", side) else { continue };
-        if let Ok(id) = m::<[u64; 2]>(pd, "GetSlotActiveItem", &[Value::U64(v as u64)]) {
+    let aw = active_weapon(pl);
+    if !aw.is_null() {
+        if let Ok(id) = m::<[u64; 2]>(&aw, "GetItemID", &[]) {
             if is_valid(&id) {
-                out.insert(item_key(&id));
+                let k = item_key(&id);
+                out.insert(k);
+                real.entry(k).or_insert(aw);
             }
         }
+    }
+    // Only trust EquipmentSystemPlayerData::GetSlotActiveItem while an equip/draw is in flight or a real weapon
+    // is already attached in hand; after quick throws/switches, stale slot-active cache entries must not keep
+    // holstered copies permanently hidden when hands are empty.
+    let trust_slot_active = draw_grace || !real.is_empty() || m::<bool>(pd, "IsEquipPending", &[]).unwrap_or(false);
+    if trust_slot_active {
+        for side in ["Right", "Left"] {
+            let Some(v) = crate::script_call::enum_value("EquipmentManipulationRequestSlot", side) else { continue };
+            if let Ok(id) = m::<[u64; 2]>(pd, "GetSlotActiveItem", &[Value::U64(v as u64)]) {
+                if is_valid(&id) {
+                    out.insert(item_key(&id));
+                }
+            }
+        }
+    }
+    if let Some(k) = super::gun_flight::loose_item_key() {
+        out.insert(k);
     }
     (out, real)
 }
@@ -934,11 +972,75 @@ fn show_entity(e: &Handle, on: bool) -> usize {
     }
     n
 }
+/// Ensure every `entMeshComponent` writes dynamic object velocity into `GBufferVelocity_Solid`
+/// (`motionBlurScale = 1.0`, `objectTypeID = ROT_Weapon`), eliminating Frame Gen ghosting on
+/// holsters/shells while walking. Returns `(mesh_components_seen, any_property_modified)`.
+fn enable_motion_vectors(e: &Handle) -> (usize, bool) {
+    let rot_weapon = crate::script_call::enum_value("ERenderObjectType", "ROT_Weapon")
+        .or_else(|| crate::script_call::enum_value("ERenderObjectType", "ROT_Dynamic"));
+    let mut seen = 0usize;
+    let mut changed = false;
+    for c in components(e) {
+        if !is_a(&c, "entMeshComponent") {
+            continue;
+        }
+        seen += 1;
+        // SAFETY: live entMeshComponent handle; property sizes checked via RTTI before writing.
+        unsafe {
+            let Some(class) = red4ext_abi::rtti::object_class(c.instance) else { continue };
+            if let Some(p) = class.property_named("motionBlurScale") {
+                if p.ty.as_ref().is_some_and(|ty| ty.size() == 4) {
+                    let slot = p.value_ptr::<f32>(c.instance);
+                    if *slot < 0.5 {
+                        *slot = 1.0;
+                        changed = true;
+                    }
+                }
+            }
+            if let (Some(val), Some(p)) = (rot_weapon, class.property_named("objectTypeID")) {
+                if let Some(ty) = p.ty.as_ref() {
+                    let at = p.value_ptr::<u8>(c.instance);
+                    match ty.size() {
+                        1 => {
+                            if *at != val as u8 {
+                                *at = val as u8;
+                                changed = true;
+                            }
+                        }
+                        2 => {
+                            let s = at as *mut u16;
+                            if *s != val as u16 {
+                                *s = val as u16;
+                                changed = true;
+                            }
+                        }
+                        4 => {
+                            let s = at as *mut u32;
+                            if *s != val as u32 {
+                                *s = val as u32;
+                                changed = true;
+                            }
+                        }
+                        8 => {
+                            let s = at as *mut u64;
+                            if *s != val as u64 {
+                                *s = val as u64;
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    (seen, changed)
+}
 fn hide_real(s: &mut State, k: u64, obj: &Handle) {
     let id = entity_id(obj);
-    let rec = s.hidden_real.entry(k).or_insert_with(|| HiddenReal { id, names: HashSet::new() });
+    let rec = s.hidden_real.entry(k).or_insert_with(|| HiddenReal { id, names: HashSet::new(), leaving: None });
     if rec.id != id {
-        *rec = HiddenReal { id, names: HashSet::new() };
+        *rec = HiddenReal { id, names: HashSet::new(), leaving: None };
     }
     for c in components(obj) {
         if visual(&c) && m::<bool>(&c, "IsEnabled", &[]).unwrap_or(false) {
@@ -981,17 +1083,30 @@ fn show(c: &mut Copy, on: bool) {
     show_entity(&c.entity, on);
     c.shown = Some(on);
 }
-/// The entity's root, as the engine picks it: its placeholder, else its only placed component without a parent.
-fn root_of(e: &Handle) -> Handle {
+/// The entity's root, as the engine picks it: entEntity::transformComponent (the exact component VRAttachToSlot
+/// attaches), else its placeholder, else its only placed component without a parent.
+pub(super) fn root_of(e: &Handle) -> Handle {
+    if e.is_null() {
+        return Handle::null();
+    }
+    let rc = cvr_rig::vrik::entity_attach::root_component(e.instance);
+    if rc != 0 {
+        if let Some(c) = components(e).into_iter().find(|c| c.instance as usize == rc) {
+            return c;
+        }
+    }
     let r = h(e, "FindComponentByName", &[cn("entPlaceholderComponent")]);
     if !r.is_null() {
         return r;
     }
     let mut found = Handle::null();
     for c in components(e) {
-        // SAFETY: the component's handle property, read in place.
+        if !is_a(&c, "entIPlacedComponent") {
+            continue;
+        }
+        // SAFETY: the placed component's parentTransform handle property, read in place.
         let no_parent = unsafe { crate::script_call::property(c.instance, "parentTransform") }.is_none_or(|p| unsafe { (*(p as *const Handle)).is_null() });
-        if is_a(&c, "entIPlacedComponent") && no_parent {
+        if no_parent {
             if !found.is_null() {
                 return Handle::null();
             }
@@ -1183,19 +1298,75 @@ fn scan_shells(s: &mut State, body: char) {
     for (name, w) in want {
         if !s.shells.contains_key(&name) {
             let id = spawn_entity(w.ent, None);
-            s.shells.insert(name, Shell { ent: w.ent, comp: w.comp, slot: w.slot, pose: w.pose, id, entity: Handle::null(), attached: false, root: Handle::null(), root_of: 0, scene_hidden: None });
+            s.shells.insert(
+                name,
+                Shell { ent: w.ent, comp: w.comp, slot: w.slot, pose: w.pose, id, entity: Handle::null(), attached: false, root: Handle::null(), root_of: 0, scene_hidden: None, mv_fixed: 0, check_at: 0.0 },
+            );
         }
     }
 }
 fn settle_shells(s: &mut State) {
-    let scene = s.scene;
+    let (scene, t) = (s.scene, s.t);
     for sh in s.shells.values_mut() {
         if sh.entity.is_null() && sh.id.is_some() {
             sh.entity = find_entity(sh.id);
+            sh.check_at = t + SEAT_CHECK_EVERY;
+        }
+        // Recover if the engine unstreamed the spawned holster shell entity during combat/vehicle transitions.
+        if !sh.entity.is_null() && sh.id.is_some() && t >= sh.check_at {
+            sh.check_at = t + SEAT_CHECK_EVERY;
+            if find_entity(sh.id).is_null() {
+                sh.id = spawn_entity(sh.ent, None);
+                sh.entity = Handle::null();
+                sh.attached = false;
+                (sh.root, sh.root_of, sh.scene_hidden, sh.mv_fixed) = (Handle::null(), 0, None, 0);
+                continue;
+            }
+            if sh.attached && !scene && sh.mv_fixed >= 2 {
+                // Re-attach & re-show if vehicle/scene transitions hid or displaced the shell entity.
+                let e = sh.entity.clone();
+                if let Some((bp, bq)) = slot_world(&player(), sh.comp, sh.slot) {
+                    if let Ok(wp) = m::<[f32; 4]>(&e, "GetWorldPosition", &[]) {
+                        let target = add(bp, qrot(bq, sh.pose.p));
+                        if dist(f3(wp), target) > 0.10 {
+                            (sh.root, sh.root_of) = (Handle::null(), 0);
+                            let _ = attach_to(&e, sh.comp, sh.slot)
+                                && set_local_on(&e, &mut sh.root, &mut sh.root_of, sh.pose.p, sh.pose.q);
+                        }
+                    }
+                }
+            }
         }
         if !sh.entity.is_null() && !sh.attached {
             let e = sh.entity.clone();
             sh.attached = attach_to(&e, sh.comp, sh.slot) && set_local_on(&e, &mut sh.root, &mut sh.root_of, sh.pose.p, sh.pose.q);
+        }
+        if !sh.entity.is_null() && sh.attached {
+            // Enable dynamic motion vectors on shell mesh components and cycle Toggle(false)->Toggle(true)
+            // over 1 frame so REDengine recreates CRenderProxy_Mesh with velocity pass enabled.
+            match sh.mv_fixed {
+                0 => {
+                    let (seen, changed) = enable_motion_vectors(&sh.entity);
+                    if seen > 0 {
+                        if changed && !scene {
+                            show_entity(&sh.entity, false);
+                            sh.mv_fixed = 1;
+                            continue;
+                        } else {
+                            sh.mv_fixed = 2;
+                        }
+                    }
+                }
+                1 => {
+                    if !scene {
+                        show_entity(&sh.entity, true);
+                        sh.mv_fixed = 2;
+                    } else {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
         }
         if !sh.entity.is_null() {
             if scene && sh.scene_hidden.is_none() {
@@ -1248,7 +1419,7 @@ fn scan(s: &mut State, pl: &Handle, pd: &Handle, enabled: bool) {
     for k in keys {
         let Some(c) = s.copies.get(&k) else { continue };
         let pulling = s.pull.as_ref().is_some_and(|p| p.key == k);
-        let busy = matches!(c.mode, Some(Mode::Hand | Mode::Stow | Mode::Homing)) || pulling;
+        let busy = matches!(c.mode, Some(Mode::Drawing { .. } | Mode::Hand | Mode::Stow | Mode::Homing | Mode::Flight)) || pulling;
         let drop = match want.get(&k) {
             None => true,
             Some(w) => !busy && (w.look != c.look || w.place != c.place),
@@ -1296,6 +1467,7 @@ fn scan(s: &mut State, pl: &Handle, pd: &Handle, enabled: bool) {
                 pair_wait: false,
                 check_at: 0.0,
                 seat_off: false,
+                hide_watch_until: 0.0,
                 handle: type_handle(&w.type_name),
                 handle_measured: false,
             };
@@ -1370,16 +1542,35 @@ fn learn_holds(s: &mut State, pl: &Handle, real: &HashMap<u64, Handle>, draw_sid
         }
     }
 }
-fn home(c: &mut Copy) {
-    if attach(c) {
-        show(c, false);
+fn ensure_on_place(c: &mut Copy) -> bool {
+    if c.mode == Some(Mode::Place) && !c.root.is_null() && c.root_of == c.entity.instance as usize {
+        return true;
     }
+    (c.root, c.root_of) = (Handle::null(), 0);
+    attach_to(&c.entity, c.place.comp, c.place.slot)
+}
+fn home(c: &mut Copy, t: f64) {
+    (c.root, c.root_of) = (Handle::null(), 0);
+    // Always hide first and keep Mode::Place / attached = true: resetting attached = false on an
+    // occasional attach failure triggered a 1s BUILD_TIME rebuild that re-showed a duplicate in the holster.
+    show_entity(&c.entity, false);
+    c.shown = Some(false);
     c.mode = Some(Mode::Place);
+    c.hide_watch_until = t + 2.5;
+    c.check_at = t + 0.15;
+    if attach(c) {
+        c.seat_off = false;
+        show_entity(&c.entity, false);
+        c.shown = Some(false);
+    } else {
+        c.seat_off = true;
+    }
 }
 /// Put away: the copy takes the weapon's pose in the hand and goes home over the holster's mouth.
 fn stow(s: &mut State, pl: &Handle, k: u64, side: i32, weapon: Option<&Handle>) -> bool {
     let Some(c) = s.copies.get(&k) else { return false };
-    let (Some((hp, hq)), Some((bp, bq))) = (slot_world(pl, "ItemAttachmentSlots", hand_slot_name(side)), slot_world(pl, c.place.comp, c.place.slot)) else {
+    let weapon_pose = weapon.and_then(super::gun_flight::world_pose);
+    let (Some((hp, hq)), Some((bp, bq))) = (weapon_pose.or_else(|| slot_world(pl, "ItemAttachmentSlots", hand_slot_name(side))), slot_world(pl, c.place.comp, c.place.slot)) else {
         return false;
     };
     let iq = qconj(bq);
@@ -1390,11 +1581,14 @@ fn stow(s: &mut State, pl: &Handle, k: u64, side: i32, weapon: Option<&Handle>) 
     if let Some(ax) = c.place.pull_axis {
         mouth = add(mouth, scale(ax, over));
     }
-    let t = s.t;
+    let (t, scene) = (s.t, s.scene);
     if let Some(c) = s.copies.get_mut(&k) {
+        if !ensure_on_place(c) || !set_local(c, lp, lq) {
+            return false;
+        }
         (c.stow_from, c.stow_mouth, c.stow_at, c.mode) = (Pose { p: lp, q: lq }, mouth, t, Some(Mode::Stow));
-        set_local(c, lp, lq);
-        show(c, true);
+        c.shown = None;
+        show(c, !scene);
     }
     if let Some(w) = weapon {
         hide_real(s, k, w);
@@ -1406,12 +1600,23 @@ fn reveal_real(s: &mut State, real: &HashMap<u64, Handle>) {
     for k in keys {
         let c = s.copies.get(&k);
         let busy = c.is_some_and(|c| matches!(c.mode, Some(Mode::Stow | Mode::Homing | Mode::Hand)));
-        if let (Some(obj), false) = (real.get(&k), busy) {
-            if let Some(rec) = s.hidden_real.remove(&k) {
-                unhide_real(&rec, obj);
+        let t = s.t;
+        match real.get(&k) {
+            Some(obj) => {
+                let leaving = s.hidden_real.get(&k).and_then(|rec| rec.leaving).is_some_and(|until| t < until);
+                if !busy && !leaving {
+                    if let Some(rec) = s.hidden_real.remove(&k) {
+                        unhide_real(&rec, obj);
+                    }
+                }
             }
-        } else if c.is_none() && !real.contains_key(&k) {
-            s.hidden_real.remove(&k);
+            // out of the hand: the game keeps the entity and draws the same one again, so what is hidden on it stays
+            // written down until then, with a copy or without
+            None => {
+                if let Some(rec) = s.hidden_real.get_mut(&k) {
+                    rec.leaving = None;
+                }
+            }
         }
     }
 }
@@ -1441,11 +1646,32 @@ fn settle(s: &mut State, held: &HashSet<u64>, real: &HashMap<u64, Handle>) {
         let mut hide: Option<Handle> = None;
         {
             let Some(c) = s.copies.get_mut(&k) else { continue };
+            // Watchdog: recover a copy stranded in Mode::Flight after a cancelled/aborted flight.
+            if c.mode == Some(Mode::Flight) && super::gun_flight::loose_item_key() != Some(k) {
+                log!("[Holster] recovering stranded Mode::Flight copy ({})\n", c.look);
+                c.mode = Some(Mode::Place);
+                c.attached = false;
+                c.on_bone_at = None;
+                c.built_by = None;
+                c.shown = None;
+                (c.root, c.root_of) = (Handle::null(), 0);
+            }
             if c.entity.is_null() && c.id.is_some() {
                 c.entity = find_entity(c.id);
                 c.found_at = t;
             }
-            if !c.entity.is_null() && !c.attached {
+            // Watchdog: if the engine unstreamed/destroyed our exEntitySpawner copy (e.g. during vehicle chases or
+            // streaming transitions), respawn it cleanly so the holster never stays permanently invisible.
+            if !c.entity.is_null() && c.id.is_some() && c.mode != Some(Mode::Flight) && t >= c.check_at {
+                if find_entity(c.id).is_null() {
+                    log!("[Holster] copy {} unstreamed by engine -- respawning\n", c.look);
+                    (c.entity, c.id, c.attached, c.shown, c.mode) = (Handle::null(), None, false, None, None);
+                    (c.on_bone_at, c.built_by, c.root, c.root_of, c.seat_off) = (None, None, Handle::null(), 0, false);
+                    spawn_copy(c);
+                    continue;
+                }
+            }
+            if !c.entity.is_null() && !c.attached && c.mode != Some(Mode::Flight) {
                 let n = show_entity(&c.entity, false);
                 c.shown = Some(false);
                 match c.on_bone_at {
@@ -1467,16 +1693,34 @@ fn settle(s: &mut State, held: &HashSet<u64>, real: &HashMap<u64, Handle>) {
                                 c.handle = h;
                             }
                         }
-                        c.mode = Some(Mode::Place);
+                        // refresh the root after the appearance has settled so seat() moves the final transformComponent
+                        (c.root, c.root_of) = (Handle::null(), 0);
+                        enable_motion_vectors(&c.entity);
                         c.attached = seat(c, 0.0);
-                        // the entity's world position follows the seat a frame or more later
-                        (c.check_at, c.seat_off) = (t + SEAT_CHECK_EVERY, false);
+                        if c.attached {
+                            c.mode = Some(Mode::Place);
+                            c.shown = None;
+                            // the entity's world position follows the seat a frame or more later
+                            (c.check_at, c.seat_off) = (t + SEAT_CHECK_EVERY, false);
+                        }
                     }
                     _ => {}
                 }
             }
             if !c.entity.is_null() && c.attached {
                 match c.mode {
+                    Some(Mode::Drawing { until }) => {
+                        show(c, false);
+                        if t >= c.check_at {
+                            c.check_at = t + 0.15;
+                            rehide_if_on(c);
+                        }
+                        if in_hand(c, held, real) || t >= until {
+                            c.mode = Some(Mode::Place);
+                            c.hide_watch_until = t + 2.5;
+                            c.check_at = t + 0.15;
+                        }
+                    }
                     Some(Mode::Hand) => {
                         if let Some(obj) = real.get(&k) {
                             let real_at = *c.real_at.get_or_insert(t);
@@ -1487,13 +1731,13 @@ fn settle(s: &mut State, held: &HashSet<u64>, real: &HashMap<u64, Handle>) {
                                 _ => true,
                             };
                             if reached || t - real_at > HOLD_WAIT {
-                                home(c);
+                                home(c, t);
                             } else {
                                 hide = Some(obj.clone());
                             }
                         } else if t > c.until {
                             graspoff = Some(c.side);
-                            home(c);
+                            home(c, t);
                         }
                     }
                     Some(Mode::Stow) => {
@@ -1504,17 +1748,43 @@ fn settle(s: &mut State, held: &HashSet<u64>, real: &HashMap<u64, Handle>) {
                     Some(Mode::Homing) => {
                         show(c, !scene);
                         hide = real.get(&k).cloned();
+                        if !scene && t >= c.check_at {
+                            c.check_at = t + SEAT_CHECK_EVERY;
+                            reshow_if_off(c);
+                        }
                         if !(held.contains(&k) || in_hand(c, held, real)) || t - c.stow_at > IN_HAND_WAIT {
                             c.mode = Some(Mode::Place);
+                            c.check_at = t;
                         }
                     }
                     _ => {
                         let on = !scene && (pulling || (!in_hand(c, held, real) && !hidden));
+                        if on && c.seat_off && (c.shown != Some(true) || t >= c.check_at) {
+                            (c.root, c.root_of) = (Handle::null(), 0);
+                            if attach(c) {
+                                c.seat_off = false;
+                            }
+                        }
+                        if !on && c.shown != Some(false) {
+                            c.hide_watch_until = t + 2.5;
+                            c.check_at = t + 0.15;
+                        }
                         show(c, on);
-                        if !pulling && t >= c.check_at {
-                            c.check_at = t + SEAT_CHECK_EVERY;
-                            reseat_if_off(c);
-                            reshow_if_off(c);
+                        if !pulling {
+                            if on {
+                                if t >= c.check_at {
+                                    c.check_at = t + SEAT_CHECK_EVERY;
+                                    reseat_if_off(c);
+                                    reshow_if_off(c);
+                                }
+                            } else {
+                                // Never reseat a hidden copy (VRAttachToSlot can re-enable visual components);
+                                // instead actively re-hide any visual component the engine turned back on.
+                                if t >= c.check_at {
+                                    c.check_at = t + if t < c.hide_watch_until { 0.15 } else { SEAT_CHECK_EVERY };
+                                    rehide_if_on(c);
+                                }
+                            }
                         }
                     }
                 }
@@ -1569,7 +1839,7 @@ fn reshow_if_off(c: &mut Copy) {
     if c.shown != Some(true) {
         return;
     }
-    let off: Vec<Handle> = components(&c.entity).into_iter().filter(|x| visual(x) && !m::<bool>(x, "IsEnabled", &[]).unwrap_or(true)).collect();
+    let off: Vec<Handle> = components(&c.entity).into_iter().filter(|x| visual(x) && !m::<bool>(x, "IsEnabled", &[]).unwrap_or(false)).collect();
     if off.is_empty() {
         return;
     }
@@ -1578,6 +1848,27 @@ fn reshow_if_off(c: &mut Copy) {
         let _ = m::<()>(x, "Toggle", &[Value::Bool(true)]);
     }
     log!("[mechanics] holsters: {} at {} shown with {} visual component(s) off ({}): switched on\n", c.look, c.place.name, off.len(), names.join(", "));
+}
+
+/// Symmetric guard for hidden copies: if REDengine streaming, LOD, or attachment refresh re-enables a visual
+/// component while the weapon is in hand (c.shown == Some(false)), immediately turn it back off so no duplicate
+/// appears in the holster.
+fn rehide_if_on(c: &mut Copy) {
+    if c.shown != Some(false) {
+        return;
+    }
+    let on: Vec<Handle> = components(&c.entity)
+        .into_iter()
+        .filter(|x| visual(x) && m::<bool>(x, "IsEnabled", &[]).unwrap_or(true))
+        .collect();
+    if on.is_empty() {
+        return;
+    }
+    let names: Vec<String> = on.iter().map(|x| CName(comp_name(x)).text().to_string()).collect();
+    for x in &on {
+        let _ = m::<()>(x, "Toggle", &[Value::Bool(false)]);
+    }
+    log!("[mechanics] holsters: {} at {} hidden with {} visual component(s) back on ({}): switched off\n", c.look, c.place.name, on.len(), names.join(", "));
 }
 
 /// CVR_HOLSTER_TRACE=1: each seated copy once, 2 s after it went on its bone -- where it is against its slot, its
@@ -1664,12 +1955,47 @@ fn type_handle(type_name: &str) -> f64 {
 /// stock or the pommel over a shoulder), else a melee weapon's whole handle: a grip anywhere on it takes the weapon,
 /// the wrist then brought onto the weapon's hold (grab: magnet_to) and the draw pulled from there.
 fn grab_span(pl: &Handle, c: &Copy) -> Option<(V3, Option<V3>)> {
-    let o = f3(m::<[f32; 4]>(&c.entity, "GetWorldPosition", &[]).ok()?);
+    let o = if c.shown == Some(true) {
+        m::<[f32; 4]>(&c.entity, "GetWorldPosition", &[]).ok().map(f3).or_else(|| copy_world(pl, c, 0.0).map(|(p, _)| p))?
+    } else {
+        copy_world(pl, c, 0.0)?.0
+    };
     let grab = c.place.grab.or_else(|| c.place.melee.then_some(c.handle));
     let Some(g) = grab else { return Some((o, None)) };
     let Some((_, wq)) = copy_world(pl, c, 0.0) else { return Some((o, None)) };
     let d = qrot(wq, c.place.pull_local);
     Some((o, Some(add(o, scale(d, g)))))
+}
+/// Live target segment for returning a held weapon into its holster: from the seat to the holster mouth
+/// (or the grab/handle line when longer), computed from the live bone slot so hidden copies never lag.
+fn stow_span(pl: &Handle, c: &Copy) -> Option<(V3, Option<V3>)> {
+    let (seat_p, wq) = copy_world(pl, c, 0.0)?;
+    let ext = c
+        .place
+        .pull
+        .into_iter()
+        .chain(c.place.grab)
+        .chain(c.place.melee.then_some(c.handle))
+        .fold(0.10f64, f64::max);
+    let far = if let Some(ax) = c.place.pull_axis {
+        let (bp, bq) = slot_world(pl, c.place.comp, c.place.slot)?;
+        add(bp, qrot(bq, add(c.place.pos, scale(ax, ext))))
+    } else {
+        add(seat_p, scale(qrot(wq, c.place.pull_local), ext))
+    };
+    Some((seat_p, Some(far)))
+}
+fn stow_reach(c: &Copy) -> f64 {
+    (c.place.reach + 0.08).max(0.22)
+}
+fn stow_dist(pl: &Handle, c: &Copy, side: usize, weapon_pos: Option<V3>) -> Option<f64> {
+    let (a, b) = stow_span(pl, c)?;
+    let mut best: Option<f64> = None;
+    for p in [hand_pos(side == 0), wrist_world(side), weapon_pos].into_iter().flatten() {
+        let d = span_dist(p, a, b);
+        best = Some(best.map_or(d, |cur| cur.min(d)));
+    }
+    best
 }
 fn span_dist(p: V3, a: V3, b: Option<V3>) -> f64 {
     let Some(b) = b else { return dist(p, a) };
@@ -1699,19 +2025,68 @@ fn draw(pl: &Handle, c: &Copy) {
     let _ = m::<()>(&es, "QueueRequest", &[Value::Handle(&r)]);
     log!("[Holster] draw {} from {}{} (from Rust)\n", record_name(&item), c.place.name, if c.pair { " (the pair)" } else { "" });
 }
+/// The "holsters" development command: the copies on the body (no argument), or `draw <part of a record's name>`: that
+/// copy's weapon drawn as a grip at its holster draws it (DrawItemRequest).
+pub(super) fn dev(rest: &str) -> String {
+    let pl = super::belt::player();
+    let g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(s) = g.as_ref() else { return "no holster state".into() };
+    let mut a = rest.split_whitespace();
+    match a.next() {
+        Some("draw") => {
+            let want = a.next().unwrap_or("").to_ascii_lowercase();
+            let Some(c) = s.copies.values().find(|c| record_name(&c.item).to_ascii_lowercase().contains(&want)) else {
+                return format!("no copy of '{want}'");
+            };
+            draw(&pl, c);
+            format!("draw {} asked", record_name(&c.item))
+        }
+        _ => s
+            .copies
+            .values()
+            .map(|c| {
+                // how the right wrist must move to where a hand meets the copy (a test's hand led to a real draw), m
+                let to = wrist_world(1).zip(grab_span(&pl, c)).map(|(w, (o, _))| sub(o, w));
+                format!("{} at {} attached {} mode {:?} to {:.3?}", record_name(&c.item), c.place.name, c.attached, c.mode, to)
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    }
+}
+/// Development: the weapon in the hand as it is drawn -- its visual components enabled of all, and how far it is from the
+/// wrist of that hand (a gun hidden and a gun shown elsewhere look alike in a picture).
+pub(super) fn dev_drawn(side: usize) -> String {
+    let w = active_weapon(&super::belt::player());
+    if w.is_null() {
+        return "no weapon".into();
+    }
+    let vis: Vec<_> = components(&w).into_iter().filter(visual).collect();
+    let on = vis.iter().filter(|c| m::<bool>(c, "IsEnabled", &[]).unwrap_or(false)).count();
+    let off = f3(m::<[f32; 4]>(&w, "GetWorldPosition", &[]).unwrap_or([0.0; 4]));
+    let far = wrist_world(side).map(|p| (1000.0 * dist(p, off)).round());
+    format!("visual components on {on} of {}, {far:?} mm from the wrist", vis.len())
+}
+fn wrist_world(side: usize) -> Option<V3> {
+    cvr_rig::vrik::hand_shape::drawn(side).map(|h| h.bones.wrist.0)
+}
 fn active_weapon(pl: &Handle) -> Handle {
     st_handle("ScriptedPuppet", "GetActiveWeapon", &[Value::Handle(pl)])
 }
-/// The grip belongs elsewhere: a cigarette, a hand at the wheel, a lit belt grenade, a throw wound up.
+/// The grip belongs elsewhere: a cigarette/lighter in THIS hand (or gripping at lips to take a mouth cig),
+/// a hand at the wheel, a lit belt grenade, or a throw wound up.
 fn grip_owned_elsewhere(pl: &Handle, left: bool) -> bool {
-    if super::smoke::has_cig(pl) {
+    if super::smoke::hand_owns_grip(pl, left) {
         return true;
     }
     let wheel = shared(163);
     if ((f64::from(wheel) / if left { 2.0 } else { 1.0 }).floor() as i64) % 2 == 1 {
         return true;
     }
-    if BELT_REACH[usize::from(!left)].load(Ordering::Relaxed) {
+    let side = usize::from(!left);
+    if BELT_REACH[side].load(Ordering::Relaxed)
+        || super::reload::belt_mag_wants(side)
+        || super::reload::mag_held_by(side)
+    {
         return true;
     }
     let w = active_weapon(pl);
@@ -1754,6 +2129,7 @@ fn end_pull(s: &mut State, k: Option<u64>) {
     }
     magnet_off(s);
     let keys: Vec<u64> = s.copies.keys().copied().collect();
+    let t = s.t;
     for k in keys {
         let mut off = None;
         if let Some(o) = s.copies.get_mut(&k) {
@@ -1761,7 +2137,7 @@ fn end_pull(s: &mut State, k: Option<u64>) {
                 o.pair_wait = false;
                 if o.mode == Some(Mode::Hand) {
                     off = Some(o.side);
-                    home(o);
+                    home(o, t);
                 }
             }
         }
@@ -1809,8 +2185,14 @@ fn pull_tick(s: &mut State, pl: &Handle, grip: bool) {
             }
         }
         if let Some(c) = s.copies.get(&key) {
+            let draw_key = c.key;
+            handoff_flying_copy(s, draw_key);
+        }
+        if let Some(c) = s.copies.get(&key) {
             draw(pl, c);
         }
+        s.last_draw_at = t;
+        s.drew_with_grip[side as usize] = true;
         s.cooldown = COOLDOWN;
     }
 }
@@ -1821,10 +2203,15 @@ fn grab(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
     if grip_owned_elsewhere(pl, left) {
         return;
     }
+    // a gun held in a hand by gun_flight (Carried/Slide/Caught) or a grip that caught it owns this edge;
+    // when a thrown gun is in mid-air (Flying/Home), allow drawing ANY DIFFERENT holstered weapon (e.g. hip pistol after throwing a rifle!).
+    if super::gun_flight::held_by().is_some() || super::gun_flight::consumed(side as usize) {
+        return;
+    }
     let mut nearest: Option<(u64, f64)> = None;
     let trace = std::env::var("CVR_HOLSTER_TRACE").is_ok_and(|v| v == "1");
     for c in s.copies.values() {
-        if reachable(c) && side_of_copy(c, draw_side) == side {
+        if reachable(c) && side_of_copy(c, draw_side) == side && super::gun_flight::loose_item_key() != Some(c.key) {
             if let Some((a, b)) = grab_span(pl, c) {
                 let d = span_dist(hp, a, b);
                 if trace {
@@ -1885,6 +2272,7 @@ fn grab(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
         let rel = Some(hold_of(s, n, left));
         let melee = n.place.melee;
         s.pull = Some(Pull { key: nk, side, h0: hp, s: 0.0, rel });
+        s.drew_with_grip[side as usize] = true;
         grasp_on(s, side, melee, rel, hold_side(HOLD_EMPTY, left));
         if let (Some(c), Some(rel)) = (s.copies.get(&nk), rel) {
             if let Some((wp, wq)) = copy_world(pl, c, 0.0) {
@@ -1893,26 +2281,38 @@ fn grab(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
         }
         return;
     }
+    let t = s.t;
     if let Some(c) = s.copies.get_mut(&nk) {
+        c.mode = Some(Mode::Drawing { until: t + IN_HAND_WAIT });
+        c.hide_watch_until = t + 2.5;
+        c.check_at = t + 0.15;
         show(c, false);
+    }
+    if let Some(c) = s.copies.get(&nk) {
+        let draw_key = c.key;
+        handoff_flying_copy(s, draw_key);
     }
     if let Some(c) = s.copies.get(&nk) {
         draw(pl, c);
     }
+    s.last_draw_at = t;
+    s.drew_with_grip[side as usize] = true;
     s.cooldown = COOLDOWN;
 }
 fn hand(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Handle>, enabled: bool) {
     let draw_side = if draw_left() { 0 } else { 1 };
     let mut grips = [false; 2];
     let mut edges = [false; 2];
+    let mut releases = [false; 2];
     for side in 0..2usize {
         let g = shared(if side == 0 { 155 } else { 49 }) > 0.5;
-        (grips[side], edges[side]) = (g, g && !s.grip_prev[side]);
+        (grips[side], edges[side], releases[side]) = (g, g && !s.grip_prev[side], !g && s.grip_prev[side]);
         s.grip_prev[side] = g;
     }
     // SAMPLED EVEN WHILE SUSPENDED (main 0.2.4): neither a held press nor a missed release may be carried across a
     // scene, a mode switch or the player's detach.
     if !enabled {
+        s.drew_with_grip = [false; 2];
         if let Some(k) = s.pull.as_ref().map(|p| p.key) {
             end_pull(s, Some(k));
         }
@@ -1922,9 +2322,57 @@ fn hand(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
         let g = grips[p.side as usize];
         pull_tick(s, pl, g);
     }
+    // Once a hand that drew a weapon has moved away from its holster while still gripping, releasing grip
+    // upon returning to the holster is a deliberate stow gesture rather than relaxing after the draw.
+    if s.pull.is_none() {
+        for side in 0..2usize {
+            if s.drew_with_grip[side] && grips[side] {
+                let w = active_weapon(pl);
+                if let Ok(id) = m::<[u64; 2]>(&w, "GetItemID", &[]) {
+                    let k = item_key(&id);
+                    if let Some(c) = s.copies.get(&k) {
+                        if reachable(c) {
+                            let wpos = super::gun_flight::world_pose(&w).map(|(p, _)| p);
+                            if stow_dist(pl, c, side, wpos).is_some_and(|d| d > stow_reach(c) + 0.12) {
+                                s.drew_with_grip[side] = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for side in [draw_side, 1 - draw_side] {
         if edges[side as usize] && s.pull.as_ref().is_none_or(|p| p.side != side) {
             grab(s, pl, held, real, side, draw_side);
+        }
+    }
+    // Releasing grip near a weapon's holster stows it for melee weapons, toggle-grip mode (xrWeaponGripHold == 0),
+    // and dual-wielding (where gun_flight does not handle grip release).
+    for side in [draw_side, 1 - draw_side] {
+        if !releases[side as usize] {
+            continue;
+        }
+        if std::mem::take(&mut s.drew_with_grip[side as usize]) {
+            continue;
+        }
+        if s.pull.is_some() || super::gun_flight::loose().is_some() || grip_owned_elsewhere(pl, side == 0) {
+            continue;
+        }
+        let ts = super::game_system("GetTransactionSystem");
+        let slot_name = if side == 0 { "AttachmentSlots.WeaponLeft" } else { "AttachmentSlots.WeaponRight" };
+        let mut w = h(&ts, "GetItemInSlot", &[Value::Handle(pl), Value::U64(red4ext_abi::tweakdbid::from_name(slot_name))]);
+        if w.is_null() && side == draw_side {
+            w = active_weapon(pl);
+        }
+        if w.is_null() {
+            continue;
+        }
+        let is_melee = m::<bool>(&w, "IsMelee", &[]).unwrap_or(false);
+        let toggle_mode = cvr_settings::lc!(xrWeaponGripHold) == 0;
+        let dual = real.len() >= 2;
+        if is_melee || toggle_mode || dual {
+            release_into_inner(s, pl, side as usize, &w, real);
         }
     }
 }
@@ -1939,31 +2387,93 @@ fn in_vehicle(s: &mut State, pl: &Handle) -> bool {
     }
     s.mounted
 }
-/// Weapons may not be drawn here (the game's own DefaultTransition.IsNoCombatActionsForced: a NoCombat restriction,
-/// not fast-forwarding, or a vehicle scene; and the state machine's safe zone): the holsters and the belt's grenades
-/// are hidden and taken by no hand. Asked at most each quarter second.
-pub(in crate::mechanics) fn weapons_forbidden(pl: &Handle) -> bool {
+/// Cached body/weapon restriction flags sampled at most every 250 ms.
+/// `scripted`: V's body is overridden by a scripted crawl/workspot/cutscene/ladder/swim/takedown/vehicle-scene
+/// where BOTH holsters and the tactical belt would clip and must hide.
+/// `forbidden`: weapons cannot be drawn here (`NoCombat`/`NoWeapons`/`Safe`/`ForceEmptyHands` OR `scripted`);
+/// hides drawable holstered weapons and belt grenades, while leaving the tactical belt itself on V's waist
+/// during normal walking in camps/safe hubs (e.g. Aldecaldos camp in ManualSave-533).
+fn restriction_flags(pl: &Handle) -> (bool, bool) {
     use std::sync::atomic::AtomicU64;
     static AT: AtomicU64 = AtomicU64::new(0);
-    static ANSWER: AtomicBool = AtomicBool::new(false);
+    static ANSWER_FORBIDDEN: AtomicBool = AtomicBool::new(false);
+    static ANSWER_SCRIPTED: AtomicBool = AtomicBool::new(false);
     static SAID: AtomicU8 = AtomicU8::new(2);
     if pl.is_null() {
-        return false;
+        return (false, false);
+    }
+    if super::shooting_range::in_range() {
+        return (false, false);
     }
     // SAFETY: a plain OS call.
     let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
     if now.saturating_sub(AT.load(Ordering::Relaxed)) < 250 {
-        return ANSWER.load(Ordering::Relaxed);
+        return (ANSWER_FORBIDDEN.load(Ordering::Relaxed), ANSWER_SCRIPTED.load(Ordering::Relaxed));
     }
     AT.store(now, Ordering::Relaxed);
     let tag = |t: &str| super::blade::has_effect_tag(pl, t);
-    let safe = super::blade::psm_int(pl, "Zones") == Some(super::lobby_rtti::enum_value("gamePSMZones", "Safe"));
-    let forbidden = (tag("NoCombat") && !tag("FastForward")) || tag("VehicleScene") || safe;
-    ANSWER.store(forbidden, Ordering::Relaxed);
+    let is_enum = |val: f64, ty: &str, name: &str| {
+        crate::script_call::enum_value(ty, name).is_some_and(|e| val == e as f64)
+    };
+    let no_combat = tag("NoCombat") && !tag("FastForward");
+    let veh_scene = tag("VehicleScene");
+    let no_weapons = tag("NoWeapons");
+    let zones = super::blade::psm_int(pl, "Zones");
+    let safe = zones.is_some_and(|v| is_enum(v, "gamePSMZones", "Safe"));
+    let loco = super::blade::psm_int(pl, "Locomotion");
+    let loco_det = super::blade::psm_int(pl, "LocomotionDetailed");
+    let workspot_int = super::blade::psm_int(pl, "IsInWorkspot");
+    let lore = super::blade::psm_bool(pl, "IsInLoreAnimationScene");
+    let tier = super::blade::psm_int(pl, "SceneTier");
+    let swim = super::blade::psm_int(pl, "Swimming");
+    let hl = super::blade::psm_int(pl, "HighLevel");
+    let upper = super::blade::psm_int(pl, "UpperBody");
+    let td = super::blade::psm_int(pl, "Takedown");
+    let felled = super::blade::psm_bool(pl, "Felled")
+        || loco_det.is_some_and(|v| {
+            is_enum(v, "gamePSMDetailedLocomotionStates", "Felled")
+                || is_enum(v, "gamePSMDetailedLocomotionStates", "Knockdown")
+        });
+    let ladder = loco_det.is_some_and(|v| {
+        is_enum(v, "gamePSMDetailedLocomotionStates", "Ladder")
+            || is_enum(v, "gamePSMDetailedLocomotionStates", "LadderSprint")
+            || is_enum(v, "gamePSMDetailedLocomotionStates", "LadderSlide")
+            || is_enum(v, "gamePSMDetailedLocomotionStates", "LadderJump")
+    });
+    let swimming = swim.is_some_and(|v| v > 0.5)
+        || hl.is_some_and(|v| is_enum(v, "gamePSMHighLevel", "Swimming"));
+    let workspot = workspot_int.is_some_and(|v| v > 0.5)
+        || loco.is_some_and(|v| is_enum(v, "gamePSMLocomotionStates", "Workspot"));
+    let upper_empty = upper.is_some_and(|v| {
+        is_enum(v, "gamePSMUpperBodyStates", "ForceEmptyHands")
+            || is_enum(v, "gamePSMUpperBodyStates", "TemporaryUnequip")
+    });
+    let takedown = td.is_some_and(|v| v > 0.5);
+    let scene_tier = tier.is_some_and(|t| t >= 3.0);
+    let scripted = veh_scene || no_weapons || felled || workspot || lore || scene_tier || ladder || swimming || takedown;
+    let forbidden = no_combat || safe || upper_empty || scripted;
+    ANSWER_FORBIDDEN.store(forbidden, Ordering::Relaxed);
+    ANSWER_SCRIPTED.store(scripted, Ordering::Relaxed);
     if SAID.swap(u8::from(forbidden), Ordering::Relaxed) != u8::from(forbidden) {
-        log!("[Holster] weapons {} here: the holsters and grenades {} (from Rust)\n", if forbidden { "forbidden" } else { "allowed" }, if forbidden { "hidden" } else { "shown" });
+        log!(
+            "[Holster] weapons {} here: the holsters and grenades {} (from Rust) [noCombat={} vehScene={} noWeapons={} safe={} zones={:?} felled={} workspot={}({:?}) lore={} tier={:?} loco={:?} det={:?} ladder={} swim={}({:?}/{:?}) upper={}({:?}) td={:?} scripted={}]\n",
+            if forbidden { "forbidden" } else { "allowed" },
+            if forbidden { "hidden" } else { "shown" },
+            no_combat, veh_scene, no_weapons, safe, zones, felled, workspot, workspot_int, lore, tier, loco, loco_det, ladder, swimming, swim, hl, upper_empty, upper, td, scripted
+        );
     }
-    forbidden
+    (forbidden, scripted)
+}
+/// Weapons may not be drawn here (the game's own DefaultTransition.IsNoCombatActionsForced: a NoCombat restriction,
+/// not fast-forwarding, or a vehicle scene; and the state machine's safe zone): the holsters and the belt's grenades
+/// are hidden and taken by no hand. Asked at most each quarter second.
+pub(in crate::mechanics) fn weapons_forbidden(pl: &Handle) -> bool {
+    restriction_flags(pl).0
+}
+/// True only during scripted body-override postures (felled/crawl, workspot, lore scene, SceneTier >= 3, ladder,
+/// swimming, takedown, vehicle scene) where the tactical belt mesh itself must hide to avoid clipping.
+pub(in crate::mechanics) fn scripted_body_scene(pl: &Handle) -> bool {
+    restriction_flags(pl).1
 }
 /// H.update.
 fn update(s: &mut State, dt: f64, enabled: bool) -> R<()> {
@@ -1975,6 +2485,11 @@ fn update(s: &mut State, dt: f64, enabled: bool) -> R<()> {
         hand(s, &pl, &HashSet::new(), &HashMap::new(), false);
         return Ok(());
     }
+    let ptr = pl.instance as usize;
+    if s.player_ptr != 0 && s.player_ptr != ptr {
+        release(s);
+    }
+    s.player_ptr = ptr;
     let pd = player_data(&pl);
     if pd.is_null() {
         hand(s, &pl, &HashSet::new(), &HashMap::new(), false);
@@ -1985,8 +2500,9 @@ fn update(s: &mut State, dt: f64, enabled: bool) -> R<()> {
         return Ok(());
     }
     load_prefs(&mut s.prefs);
-    let (held, real) = in_hands(&pl, &pd);
-    s.scene = native::<bool>("VRSceneOwnsBody", &[]) == Some(true) || in_vehicle(s, &pl) || weapons_forbidden(&pl);
+    let draw_grace = s.t - s.last_draw_at < 0.60;
+    let (held, real) = in_hands(&pl, &pd, draw_grace);
+    s.scene = native::<bool>("VRSceneOwnsBody", &[]) == Some(true) || in_vehicle(s, &pl) || scripted_body_scene(&pl);
     if s.t - s.scan_at >= SCAN_EVERY {
         s.scan_at = s.t;
         scan(s, &pl, &pd, enabled);
@@ -1995,7 +2511,7 @@ fn update(s: &mut State, dt: f64, enabled: bool) -> R<()> {
     reveal_real(s, &real);
     learn_holds(s, &pl, &real, if draw_left() { 0 } else { 1 });
     settle_shells(s);
-    let enabled = enabled && !s.scene;
+    let enabled = enabled && !s.scene && !weapons_forbidden(&pl);
     hand(s, &pl, &held, &real, enabled);
     grasp_tick(s, dt);
     if !s.reported && s.copies.values().any(|c| c.attached) {
@@ -2004,6 +2520,166 @@ fn update(s: &mut State, dt: f64, enabled: bool) -> R<()> {
         cvr_host::vlog!("[mechanics] holsters: {} on the body from Rust ({}), {} shell(s)\n", s.copies.len(), on.join(", "), s.shells.len());
     }
     Ok(())
+}
+/// True when `side` is currently within reach of a holstered weapon OTHER than `exclude_key`
+/// (so `gun_flight` does not consume a hip-pistol draw grip while a thrown rifle is flying away).
+pub(super) fn near_other_holster(side: usize, exclude_key: Option<u64>) -> bool {
+    let Ok(g) = STATE.try_lock() else { return false };
+    let Some(s) = g.as_ref() else { return false };
+    let pl = player();
+    if pl.is_null() {
+        return false;
+    }
+    let Some(hp) = hand_pos(side == 0) else { return false };
+    let draw_side = if draw_left() { 0 } else { 1 };
+    for c in s.copies.values() {
+        if exclude_key == Some(c.key) || !reachable(c) || side_of_copy(c, draw_side) != side as i32 {
+            continue;
+        }
+        if let Some((a, b)) = grab_span(&pl, c) {
+            if span_dist(hp, a, b) < c.place.reach + 0.05 {
+                return true;
+            }
+        }
+    }
+    false
+}
+/// If another weapon is currently flying via `gun_flight` and the player is drawing `draw_key`, detach that flying
+/// weapon's independent holster copy into `Mode::Flight` at the flying pose so `DrawItemRequest` can safely swap
+/// `WeaponRight` to the new sidearm without despawning or blinking the flying weapon!
+fn handoff_flying_copy(s: &mut State, draw_key: u64) {
+    let Some(lk) = super::gun_flight::loose_item_key().filter(|&k| k != draw_key) else { return };
+    let scene = s.scene;
+    let Some(c) = s.copies.get_mut(&lk) else { return };
+    if c.entity.is_null() || c.mode == Some(Mode::Flight) {
+        return;
+    }
+    native::<bool>("VRDetachFromSlot", &[Value::Handle(&c.entity)]);
+    c.attached = false;
+    c.mode = Some(Mode::Flight);
+    c.shown = None;
+    show(c, !scene);
+    if let Some((p, q)) = super::gun_flight::loose_world_pose() {
+        let pv = v4(p, 1.0);
+        let qv = [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32];
+        let _ = m::<()>(&c.entity, "Teleport", &[Value::Ptr(pv.as_ptr().cast()), Value::Ptr(qv.as_ptr().cast())]);
+    }
+    let ent = c.entity.clone();
+    super::gun_flight::handoff_visual_copy(lk, ent);
+    log!("[Holster] handed off flying weapon copy ({}) for immediate sidearm draw\n", c.look);
+}
+/// Where the holster of the gun `item` takes it in, in the world: its mouth (the seat drawn out along the pull axis)
+/// and the seat's rotation -- a loose gun flies there (gun_flight.rs). None without a copy for it.
+pub(super) fn mouth_of(item: &[u64; 2], pl: &Handle) -> Option<(V3, Q)> {
+    let g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let s = g.as_ref()?;
+    let c = s.copies.get(&item_key(item)).filter(|c| !c.entity.is_null() && (c.attached || c.mode == Some(Mode::Flight)))?;
+    let (bp, bq) = slot_world(pl, c.place.comp, c.place.slot)?;
+    let mut mouth = c.place.pos;
+    if let Some(ax) = c.place.pull_axis {
+        mouth = add(mouth, scale(ax, c.place.pull.unwrap_or(0.10)));
+    }
+    Some((add(bp, qrot(bq, mouth)), qmul(bq, c.place.rot)))
+}
+/// Recover a copy handed off to `Mode::Flight` when `gun_flight` cancels/aborts without calling `arrive`.
+pub(super) fn abort_flight(item: &[u64; 2]) {
+    let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(s) = g.as_mut() else { return };
+    let k = item_key(item);
+    let t = s.t;
+    if let Some(c) = s.copies.get_mut(&k) {
+        if c.mode == Some(Mode::Flight) {
+            home(c, t);
+            c.attached = false;
+            c.on_bone_at = None;
+            c.built_by = None;
+            c.shown = None;
+            log!("[Holster] aborted flight handoff for {} -- restoring to holster\n", c.look);
+        }
+    }
+}
+/// A loose gun back at its holster (gun_flight.rs): when `snap` is true, teleports cleanly straight onto its seated
+/// holster pose with subtle audio + light haptic feedback; otherwise slides over the mouth from (p, q).
+pub(super) fn arrive(item: &[u64; 2], weapon: &Handle, pl: &Handle, p: V3, q: Q, snap: bool, back: impl FnOnce()) -> bool {
+    let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(s) = g.as_mut() else { return false };
+    let k = item_key(item);
+    let Some(c) = s.copies.get(&k).filter(|c| !c.entity.is_null() && (c.attached || c.mode == Some(Mode::Flight))) else { return false };
+    let Some((bp, bq)) = slot_world(pl, c.place.comp, c.place.slot) else { return false };
+    let iq = qconj(bq);
+    let (lp, lq) = (qrot(iq, sub(p, bp)), qmul(iq, q));
+    let mut mouth = c.place.pos;
+    if let Some(ax) = c.place.pull_axis {
+        mouth = add(mouth, scale(ax, c.place.pull.unwrap_or(0.10)));
+    }
+    let (t, scene) = (s.t, s.scene);
+    let was_flight = s.copies.get(&k).is_some_and(|c| c.mode == Some(Mode::Flight));
+    let mut haptic_mask = 3i32;
+    if let Some(c) = s.copies.get_mut(&k) {
+        if snap {
+            if !ensure_on_place(c) || !set_local(c, c.place.pos, c.place.rot) {
+                return false;
+            }
+            c.attached = true;
+            c.stow_at = t;
+            c.mode = Some(Mode::Homing);
+            c.seat_off = false;
+            c.check_at = t + SEAT_CHECK_EVERY;
+            c.shown = None;
+            show(c, !scene);
+            haptic_mask = match side_of(c.place.name) {
+                Some("l") => 1,
+                Some("r") => 2,
+                _ => 3,
+            };
+        } else {
+            if !ensure_on_place(c) || !set_local(c, lp, lq) {
+                return false;
+            }
+            c.attached = true;
+            (c.stow_from, c.stow_mouth, c.stow_at, c.mode) = (Pose { p: lp, q: lq }, mouth, t, Some(Mode::Stow));
+            c.shown = None;
+            show(c, !scene);
+        }
+    }
+    if !was_flight {
+        hide_real(s, k, weapon);
+        back();
+        holster_flown(pl, weapon);
+    }
+    if snap {
+        let _ = super::belt::st::<()>(
+            "GameObject",
+            "PlaySoundEvent",
+            &[Value::Handle(pl), Value::U64(CName::hashed("w_gun_pistol_power_unity_mag_in").0)],
+        );
+        native::<()>("VRHapticEvent", &[Value::Int32(1), Value::Int32(haptic_mask)]);
+    }
+    s.cooldown = COOLDOWN;
+    true
+}
+/// The gun that flew home put away -- it, not whatever is in the hand: another gun drawn while it was in the air stays.
+fn holster_flown(pl: &Handle, weapon: &Handle) {
+    let held = active_weapon(pl);
+    if held.is_null() || held.instance == weapon.instance {
+        holster_held(pl);
+    } else {
+        log!("[Holster] the gun that flew home is not the one in the hand: that one stays (from Rust)\n");
+    }
+}
+/// A loose gun put away with no copy to take it in: hidden first, so it does not show in the hand it is given back to
+/// (`back`) while the game puts it away, and shown when it is drawn again.
+pub(super) fn put_away_hidden(item: &[u64; 2], weapon: &Handle, pl: &Handle, back: impl FnOnce()) {
+    if let Some(s) = STATE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        let k = item_key(item);
+        hide_real(s, k, weapon);
+        let until = s.t + LEAVING;
+        if let Some(rec) = s.hidden_real.get_mut(&k) {
+            rec.leaving = Some(until);
+        }
+    }
+    back();
+    holster_flown(pl, weapon);
 }
 /// H.release: everything let go (the player detaching, the shutdown).
 fn release(s: &mut State) {
@@ -2014,7 +2690,7 @@ fn release(s: &mut State) {
     if !pl.is_null() {
         let pd = player_data(&pl);
         if !pd.is_null() {
-            let (_, real) = in_hands(&pl, &pd);
+            let (_, real) = in_hands(&pl, &pd, false);
             for (k, rec) in &s.hidden_real {
                 if let Some(obj) = real.get(k) {
                     unhide_real(rec, obj);
@@ -2039,6 +2715,8 @@ fn release(s: &mut State) {
     s.copies.clear();
     s.shells.clear();
     s.pull = None;
+    s.reported = false;
+    s.player_ptr = 0;
 }
 
 // ---------------------------------------------------------------- simple.lua
@@ -2073,11 +2751,15 @@ fn simple_rescan(s: &mut Simple, pl: &Handle) {
 fn simple_update(s: &mut Simple, dt: f64) {
     s.cooldown = (s.cooldown - dt).max(0.0);
     let pl = player();
-    if pl.is_null() || super::smoke::has_cig(&pl) {
+    if pl.is_null() {
         return;
     }
     let left = draw_left();
     let grip_slot = if left { 155 } else { 49 };
+    if super::smoke::hand_owns_grip(&pl, left) {
+        s.grip_prev = shared(grip_slot) > 0.5;
+        return;
+    }
     if ((f64::from(shared(163)) / if left { 2.0 } else { 1.0 }).floor() as i64) % 2 == 1 {
         s.grip_prev = shared(grip_slot) > 0.5;
         return;
@@ -2121,11 +2803,12 @@ fn simple_update(s: &mut Simple, dt: f64) {
     let ts = super::game_system("GetTransactionSystem");
     let slot = if left { "AttachmentSlots.WeaponLeft" } else { "AttachmentSlots.WeaponRight" };
     let right_item = h(&ts, "GetItemInSlot", &[Value::Handle(&pl), Value::U64(red4ext_abi::tweakdbid::from_name(slot))]);
-    let melee_in_hand = || m::<[u64; 2]>(&right_item, "GetItemID", &[]).ok().and_then(|id| simple_classify(&record_name(&id))) == Some("melee");
+    let has_weapon = !right_item.is_null() && super::menu_rt::is_a(&right_item, "WeaponObject");
+    let melee_in_hand = || has_weapon && m::<[u64; 2]>(&right_item, "GetItemID", &[]).ok().and_then(|id| simple_classify(&record_name(&id))) == Some("melee");
     let call = |name: &str| equip_helper(&pl, name);
     if shared(23) > 0.5 {
-        log!("[Holster] simple grip zone={zone} dR={dr:.2} dL={dl:.2} dB={db:.2} hasWpn={} (from Rust)\n", !right_item.is_null());
-        if !right_item.is_null() {
+        log!("[Holster] simple grip zone={zone} dR={dr:.2} dL={dl:.2} dB={db:.2} hasWpn={has_weapon} (from Rust)\n");
+        if has_weapon {
             call(if melee_in_hand() { "VRHolsterMelee" } else { "VRUnequipWeapon" });
             log!("[Holster] simple -> HOLSTER\n");
         } else {
@@ -2146,8 +2829,8 @@ fn simple_update(s: &mut Simple, dt: f64) {
         _ => s.cache_r,
     };
     let Some(cls) = cls else { return };
-    log!("[Holster] grip zone={zone} cls={cls} dR={dr:.2} dL={dl:.2} dB={db:.2} hasWpn={}\n", !right_item.is_null());
-    if !right_item.is_null() {
+    log!("[Holster] grip zone={zone} cls={cls} dR={dr:.2} dL={dl:.2} dB={db:.2} hasWpn={has_weapon}\n");
+    if has_weapon {
         call(if melee_in_hand() { "VRHolsterMelee" } else { "VRUnequipWeapon" });
     } else {
         call(match cls {
@@ -2176,6 +2859,8 @@ fn new_state() -> State {
         in_hand_at: HashMap::new(),
         hold_read: HashMap::new(),
         grip_prev: [false; 2],
+        drew_with_grip: [false; 2],
+        last_draw_at: -10.0,
         looks: HashMap::new(),
         hidden_real: HashMap::new(),
         scene: false,
@@ -2185,6 +2870,7 @@ fn new_state() -> State {
         simple: Simple::default(),
         error_at: -10.0,
         reported: false,
+        player_ptr: 0,
     }
 }
 
@@ -2207,9 +2893,24 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         simple_update(&mut s.simple, dt);
     }
 }
-/// VRHolsterRelease(): the player detaching -- the copies and shells let go.
+/// VRHolsterRelease(): the player detaching -- drop cached entity/root handles immediately before world teardown,
+/// and ask the next tick to finish resetting holster state.
 pub(in crate::mechanics) fn ask_release() {
     RELEASE_ASKED.store(1, Ordering::Relaxed);
+    let mut dropped = Vec::new();
+    if let Ok(mut guard) = STATE.try_lock() {
+        if let Some(s) = guard.as_mut() {
+            for c in s.copies.values_mut() {
+                dropped.push(std::mem::replace(&mut c.entity, Handle::null()));
+                dropped.push(std::mem::replace(&mut c.root, Handle::null()));
+            }
+            for sh in s.shells.values_mut() {
+                dropped.push(std::mem::replace(&mut sh.entity, Handle::null()));
+                dropped.push(std::mem::replace(&mut sh.root, Handle::null()));
+            }
+        }
+    }
+    drop(dropped);
 }
 /// VRBeltGrenadeReach(left, right): the belt's lit grenade holders.
 pub(in crate::mechanics) fn belt_reach(left: bool, right: bool) {
@@ -2229,7 +2930,7 @@ pub(in crate::mechanics) fn near(x: f32, y: f32, z: f32, side: i32) -> f32 {
     let p = [f64::from(x), f64::from(y), f64::from(z)];
     let mut best: Option<f64> = None;
     for c in s.copies.values() {
-        if reachable(c) && side_of_copy(c, draw_side) == side {
+        if reachable(c) && side_of_copy(c, draw_side) == side && super::gun_flight::loose_item_key() != Some(c.key) {
             let Some((a, b)) = grab_span(&pl, c) else { continue };
             let (Some(ma), mb) = (world_to_model(a), b.and_then(world_to_model)) else { continue };
             let d = span_dist(p, ma, mb);
@@ -2239,6 +2940,103 @@ pub(in crate::mechanics) fn near(x: f32, y: f32, z: f32, side: i32) -> f32 {
         }
     }
     best.map(|b| b as f32).unwrap_or(-1.0)
+}
+fn release_into_inner(s: &mut State, pl: &Handle, side: usize, weapon: &Handle, real: &HashMap<u64, Handle>) -> bool {
+    if pl.is_null() || weapon.is_null() || s.t - s.last_draw_at < 0.15 {
+        return false;
+    }
+    let Ok(id) = m::<[u64; 2]>(weapon, "GetItemID", &[]) else { return false };
+    if super::shooting_range::is_loaned(id) {
+        return false;
+    }
+    let k = item_key(&id);
+    let Some(c) = s.copies.get(&k) else { return false };
+    if !reachable(c) {
+        return false;
+    }
+    let wpos = super::gun_flight::world_pose(weapon).map(|(p, _)| p);
+    let Some(d) = stow_dist(pl, c, side, wpos) else { return false };
+    let reach = stow_reach(c);
+    if d >= reach {
+        return false;
+    }
+    let draw_side = if draw_left() { 0 } else { 1 };
+    let other = partner_of(s, c);
+    if !stow(s, pl, k, side as i32, Some(weapon)) {
+        return false;
+    }
+    if let Some(ok) = other {
+        if let Some(o) = s.copies.get(&ok) {
+            if reachable(o) && real.contains_key(&ok) {
+                let os = side_of_copy(o, draw_side);
+                stow(s, pl, ok, os, real.get(&ok));
+            }
+        }
+    }
+    holster_held(pl);
+    s.cooldown = COOLDOWN;
+    log!("[Holster] let go of {:.2} m from its holster (reach {:.2}): put away there\n", d, reach);
+    true
+}
+/// THE GUN LET GO OF AT ITS HOLSTER goes into it (gun_flight.rs, the grip-held mode): the hand that opens within reach
+/// of the held weapon's own holster span (seat to mouth) puts it away there, instead of letting it fly.
+pub(in crate::mechanics) fn release_into(side: usize, weapon: &Handle) -> bool {
+    let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(s) = guard.as_mut() else { return false };
+    let pl = player();
+    if pl.is_null() || weapon.is_null() {
+        return false;
+    }
+    if let Ok(id) = m::<[u64; 2]>(weapon, "GetItemID", &[]) {
+        if super::shooting_range::is_loaned(id) {
+            return false;
+        }
+    }
+    let pd = player_data(&pl);
+    let real = if pd.is_null() { HashMap::new() } else { in_hands(&pl, &pd, false).1 };
+    release_into_inner(s, &pl, side, weapon, &real)
+}
+/// A loose gun carried in an off-hand (`Phase::Carried`) or held by its slide (`Phase::Slide`) released near its
+/// holster: smoothly stows into its holster instead of dropping to the ground.
+pub(super) fn release_into_loose(side: usize, weapon: &Handle, item: &[u64; 2], p: V3, q: Q, back: impl FnOnce()) -> bool {
+    let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(s) = guard.as_mut() else { return false };
+    let pl = player();
+    if pl.is_null() || weapon.is_null() || s.t - s.last_draw_at < 0.15 || super::shooting_range::is_loaned(*item) {
+        return false;
+    }
+    let k = item_key(item);
+    let Some(c) = s.copies.get(&k) else { return false };
+    if !reachable(c) {
+        return false;
+    }
+    let Some(d) = stow_dist(&pl, c, side, Some(p)) else { return false };
+    let reach = stow_reach(c);
+    if d >= reach {
+        return false;
+    }
+    let Some((bp, bq)) = slot_world(&pl, c.place.comp, c.place.slot) else { return false };
+    let iq = qconj(bq);
+    let (lp, lq) = (qrot(iq, sub(p, bp)), qmul(iq, q));
+    let mut mouth = c.place.pos;
+    if let Some(ax) = c.place.pull_axis {
+        mouth = add(mouth, scale(ax, c.place.pull.unwrap_or(0.10)));
+    }
+    let (t, scene) = (s.t, s.scene);
+    if let Some(c) = s.copies.get_mut(&k) {
+        if !ensure_on_place(c) || !set_local(c, lp, lq) {
+            return false;
+        }
+        (c.stow_from, c.stow_mouth, c.stow_at, c.mode) = (Pose { p: lp, q: lq }, mouth, t, Some(Mode::Stow));
+        c.shown = None;
+        show(c, !scene);
+    }
+    hide_real(s, k, weapon);
+    back();
+    holster_flown(&pl, weapon);
+    s.cooldown = COOLDOWN;
+    log!("[Holster] loose gun let go of {:.2} m from its holster (reach {:.2}): put away there\n", d, reach);
+    true
 }
 /// The mod's onShutdown.
 pub(in crate::mechanics) fn shutdown() {
@@ -2316,7 +3114,11 @@ fn save_prefs(p: &Prefs) -> bool {
         slots.insert((i + 1).to_string(), serde_json::Value::String(p.slots[i].clone().unwrap_or_else(|| "auto".into())));
     }
     let v = serde_json::json!({ "slots": slots, "hidden": p.hidden });
-    std::fs::write(prefs_path(), v.to_string()).is_ok()
+    let path = prefs_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, v.to_string()).is_ok()
 }
 /// A slot's choice ("auto", "none" or a place of its kind's); the copies move at the next scan.
 pub(super) fn set_place(slot: i32, name: &str) -> bool {
@@ -2394,4 +3196,24 @@ pub(in crate::mechanics) fn equip_helper(pl: &Handle, name: &str) {
         }
     };
     equip_request(pl, action);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_of_maps_both_hip_and_thigh_holsters() {
+        assert_eq!(side_of("hip_r"), Some("r"));
+        assert_eq!(side_of("hip_l"), Some("l"));
+        assert_eq!(side_of("thigh_r"), Some("r"));
+        assert_eq!(side_of("thigh_l"), Some("l"));
+        assert_eq!(side_of("underarm_r"), Some("r"));
+        assert_eq!(side_of("back_l"), None);
+    }
+
+    #[test]
+    fn root_of_null_handle_is_null() {
+        assert!(root_of(&Handle::null()).is_null());
+    }
 }

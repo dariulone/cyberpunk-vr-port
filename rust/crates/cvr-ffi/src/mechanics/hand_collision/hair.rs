@@ -217,8 +217,12 @@ pub(super) fn hair(s: &mut State, dt: f32, f: &Frame) {
             _ => [0.0; 3],
         };
         h.at = at;
-        // the palm and each finger's middle joint and tip
-        if palm_only {
+        // the palm and each finger's middle joint and tip -- only with someone within NPC_RANGE (1.6 m): the probes are
+        // read only by the people's loop below, and with nobody listed the ten finger bones (VRBoneModelPos and Rot
+        // apiece: 40 natives a frame for both hands) went unread. The hand's own place and speed above are kept every
+        // frame (the next person's first frame and the forced hair's cleanup need them); a probe written again after
+        // a gap starts at no speed for one frame, as a fresh one always has.
+        if palm_only && s.people.n > 0 {
             if let Some(x) = at {
                 probe(&mut s.hair.probes[side][1], x, HAIR_W_PALM, hair_r, HAIR_BONE_R + HAIR_BONE_PALM, dt, gen);
                 for digit in 0..5 {
@@ -399,4 +403,8 @@ pub(super) fn release_all(s: &mut State) {
     for rec in std::mem::take(&mut s.hair.forced) {
         give_back(&rec);
     }
+}
+/// PlayerPuppet.OnDetach: take cached NPC refs without calling into the detaching world; caller drops outside lock.
+pub(super) fn take_handles(s: &mut State) -> Vec<NpcRef> {
+    std::mem::take(&mut s.hair.forced)
 }

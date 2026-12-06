@@ -8,9 +8,39 @@
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 use cvr_host::log;
 use openxr_sys as xr;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use xr::Handle as _;
+
+/// Active OpenXR interaction profile detected via `xrGetCurrentInteractionProfile` (VR Layer 1 platform id).
+/// 0 = Unknown, 1 = OculusTouch, 2 = ValveIndex, 3 = HtcVive, 4 = Wmr, 5 = Pico, 6 = SteamFrame, 7 = Simple.
+static ACTIVE_CONTROLLER_PROFILE: AtomicU32 = AtomicU32::new(0);
+
+#[no_mangle]
+pub extern "C" fn cvr_xr_controller_profile() -> u32 {
+    ACTIVE_CONTROLLER_PROFILE.load(Ordering::Relaxed)
+}
+
+fn classify_controller_profile(path: &str) -> u32 {
+    let p = path.to_ascii_lowercase();
+    if p.contains("oculus/touch") || p.contains("meta/touch") {
+        1
+    } else if p.contains("valve/index") {
+        2
+    } else if p.contains("htc/vive") {
+        3
+    } else if p.contains("microsoft/motion") || p.contains("hp/mixed_reality") {
+        4
+    } else if p.contains("bytedance/pico") || p.contains("pico") {
+        5
+    } else if p.contains("steam_frame") || p.contains("deckard") || p.contains("roy") {
+        6
+    } else if p.contains("khr/simple") {
+        7
+    } else {
+        0
+    }
+}
 
 /// The session's state, shared with OpenXRManager (its m_stopFrameThread, m_sessionRunning, m_sessionFocused and
 /// m_sessionState are references to these).
@@ -74,6 +104,47 @@ fn on_session_state(away: &mut bool, previous: xr::SessionState, current: xr::Se
     false
 }
 static AWAY: Mutex<bool> = Mutex::new(false);
+/// Active tracking reference space type (LOCAL or STAGE); 0 before space creation (accept any).
+static TRACKING_SPACE_TYPE: AtomicI32 = AtomicI32::new(0);
+/// Deferred `change_time` (XrTime ns) for a coalesced native `EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING` recenter.
+static PENDING_SPACE_CHANGE_NS: AtomicI64 = AtomicI64::new(0);
+/// Timestamp (ms) of the last native reference-space change event/application, to suppress duplicate AWAY recenters.
+static LAST_SPACE_CHANGE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Record which OpenXR reference space type (`LOCAL` or `STAGE`) the session tracks in.
+pub(crate) fn set_tracking_space_type(space_type: xr::ReferenceSpaceType) {
+    TRACKING_SPACE_TYPE.store(space_type.into_raw(), Ordering::Release);
+}
+
+/// True while a native reference-space change is pending or occurred within `window_ms`.
+pub fn reference_space_change_recent(window_ms: u64) -> bool {
+    if PENDING_SPACE_CHANGE_NS.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    let last = LAST_SPACE_CHANGE_MS.load(Ordering::Acquire);
+    if last == 0 {
+        return false;
+    }
+    let now = crate::tracking::now_ms() as u64;
+    now >= last && now - last <= window_ms
+}
+
+/// Apply a deferred native reference-space recenter once `display_time >= change_time` (coalesces bursts to 1 bump).
+pub fn apply_pending_reference_space_change(display_time: i64) {
+    let target = PENDING_SPACE_CHANGE_NS.load(Ordering::Acquire);
+    if target == 0 {
+        return;
+    }
+    if display_time <= 0 || display_time >= target {
+        if PENDING_SPACE_CHANGE_NS
+            .compare_exchange(target, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            LAST_SPACE_CHANGE_MS.store(crate::tracking::now_ms() as u64, Ordering::Release);
+            crate::tracking::cvr_xr_request_recenter();
+        }
+    }
+}
 
 /// OpenXRManager::BeginSession: false when there is no session or it already runs; once begun, a threaded submit
 /// wanted before the session started may begin (the submit thread woken).
@@ -152,10 +223,15 @@ unsafe fn log_interaction_profiles(instance: xr::Instance, session: xr::Session)
                     core::ffi::CStr::from_ptr(buffer.as_ptr()).to_string_lossy().into_owned()
                 };
             }
+            let prof_id = classify_controller_profile(&name);
+            if prof_id != 0 {
+                ACTIVE_CONTROLLER_PROFILE.store(prof_id, Ordering::Relaxed);
+            }
             log!(
-                "OpenXRManager[Input]: hand={} profile={} result={} actions={} xinput={} disable_mouse_y={}\n",
+                "OpenXRManager[Input]: hand={} profile={} id={} result={} actions={} xinput={} disable_mouse_y={}\n",
                 if hand == 0 { "left" } else { "right" },
                 name,
+                prof_id,
                 result.into_raw(),
                 GetInputActionsEnabled(),
                 cvr_settings::lc!(xrXInputHook),
@@ -202,7 +278,9 @@ pub unsafe extern "C" fn cvr_xr_poll_events(instance: u64, session: u64) {
                     on_session_state(&mut away, previous, current)
                 };
                 if back {
-                    if CyberpunkVR_AutoRecenter != 0 {
+                    if reference_space_change_recent(500) {
+                        log!("OpenXRManager: headset back on after recent native recenter -> skipping duplicate auto-recenter.\n");
+                    } else if CyberpunkVR_AutoRecenter != 0 {
                         crate::tracking::cvr_xr_request_recenter();
                         log!("OpenXRManager: headset back on after an absence -> automatic recenter.\n");
                     } else {
@@ -229,11 +307,34 @@ pub unsafe extern "C" fn cvr_xr_poll_events(instance: u64, session: u64) {
                 }
             } else if event.ty == xr::StructureType::EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING {
                 let changed = &*(&event as *const xr::EventDataBuffer as *const xr::EventDataReferenceSpaceChangePending);
-                log!(
-                    "OpenXRManager: Tracking space change pending (native recenter), refSpace={} -> local recenter.\n",
-                    changed.reference_space_type.into_raw()
-                );
-                crate::tracking::cvr_xr_request_recenter();
+                let active_type = TRACKING_SPACE_TYPE.load(Ordering::Acquire);
+                let event_type = changed.reference_space_type.into_raw();
+                if active_type != 0 && event_type != active_type {
+                    log!(
+                        "OpenXRManager: Ignoring reference space change for refSpace={} (tracking in {}).\n",
+                        event_type,
+                        active_type
+                    );
+                } else {
+                    let change_ns = changed.change_time.as_nanos();
+                    LAST_SPACE_CHANGE_MS.store(crate::tracking::now_ms() as u64, Ordering::Release);
+                    if change_ns > 0 {
+                        // Coalesce multiple pending events until display_time reaches change_time so we snapshot
+                        // the NEW space pose once instead of double-bumping against the old space.
+                        PENDING_SPACE_CHANGE_NS.store(change_ns, Ordering::Release);
+                        log!(
+                            "OpenXRManager: Tracking space change pending (native recenter), refSpace={} changeTime={} -> deferred local recenter.\n",
+                            event_type,
+                            change_ns
+                        );
+                    } else {
+                        log!(
+                            "OpenXRManager: Tracking space change pending (native recenter), refSpace={} -> local recenter.\n",
+                            event_type
+                        );
+                        crate::tracking::cvr_xr_request_recenter();
+                    }
+                }
             }
             event = core::mem::zeroed();
             event.ty = xr::StructureType::EVENT_DATA_BUFFER;

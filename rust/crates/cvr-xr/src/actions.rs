@@ -49,6 +49,8 @@ pub struct ActionSetup {
     pub steam_frame: [u64; 8],
     /// The Touch controllers' thumbrest touch (Quest 3: the D-pad's and the menu swipe's modifier).
     pub thumbrest_touch: u64,
+    /// CyberFinger extra boolean actions: cf_inventory, cf_weapon, cf_scanner, cf_heal, cf_settings.
+    pub cyberfinger: [u64; 5],
 }
 
 impl ActionSetup {
@@ -69,6 +71,7 @@ impl ActionSetup {
         haptic: 0,
         steam_frame: [0; 8],
         thumbrest_touch: 0,
+        cyberfinger: [0; 5],
     };
 }
 /// The gameplay actions as created, for the frame thread (cleared with the action set at teardown).
@@ -160,6 +163,14 @@ pub unsafe extern "C" fn cvr_xr_create_actions(instance: u64, input_actions: boo
                     make(b, "frame_bumper", "Frame Bumper", true),
                 ];
             }
+            let b = xr::ActionType::BOOLEAN_INPUT;
+            out.cyberfinger = [
+                make(b, "cf_inventory", "CyberFinger Inventory", false),
+                make(b, "cf_weapon", "CyberFinger Weapon Wheel", false),
+                make(b, "cf_scanner", "CyberFinger Scanner", false),
+                make(b, "cf_heal", "CyberFinger Right Black Hold", false),
+                make(b, "cf_settings", "CyberFinger VR Menu", false),
+            ];
         }
         cvr_cpp_xr_create_tracker_actions(instance.into_raw(), set.into_raw());
         log!(

@@ -3,9 +3,9 @@
 // Vanilla asks for ERenderingPlane.RPl_Weapon in exactly ONE line of the whole script dump
 // (cyberpunk/player/psm/equipment.swift:740), and that one line is why the port's belt props look
 // wrong with a weapon in hand: the props are attached into RPl_Scene, the drawn gun is in RPl_Weapon,
-// and the two are composited against each other instead of sharing a space. The user put it plainly:
+// and the two are composited against each other instead of sharing a space. In practice:
 //
-//     "при доставании оружия они остаются на scene и получается хреня"
+//     (drawing a weapon left them on the scene render plane)
 //
 // It is also why the engine's focus outline cannot reach a weapon: the outline -- and its fill --
 // reach nothing off the scene plane. With this in, the gun and the props are in one plane, they

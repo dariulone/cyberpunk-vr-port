@@ -272,6 +272,116 @@ pub mod keypad {
 }
 
 pub mod trigger {
+    /// Active VR FCG trigger profile + XR-rate break/reset counters shared lock-free across `cvr-xr`, `cvr-rig`, and `cvr-ffi`.
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static ACTIVE_PROFILE_BITS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static FINGER_BREAK_SERIAL: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static FINGER_RESET_COUNT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+    pub fn set_active_profile(profile: TriggerProfile) {
+        let bits = profile.pack();
+        ACTIVE_PROFILE_BITS[0].store(bits, Ordering::Relaxed);
+        ACTIVE_PROFILE_BITS[1].store(bits, Ordering::Relaxed);
+    }
+
+    pub fn set_active_profile_hand(hand: usize, profile: TriggerProfile) {
+        if let Some(slot) = ACTIVE_PROFILE_BITS.get(hand) {
+            slot.store(profile.pack(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn active_profile() -> TriggerProfile {
+        TriggerProfile::unpack(ACTIVE_PROFILE_BITS[1].load(Ordering::Relaxed))
+    }
+
+    pub fn active_profile_hand(hand: usize) -> TriggerProfile {
+        let bits = ACTIVE_PROFILE_BITS.get(hand).map_or(0, |s| s.load(Ordering::Relaxed));
+        TriggerProfile::unpack(bits)
+    }
+
+    pub fn record_break_serial(hand: usize, serial: u64) {
+        if let Some(a) = FINGER_BREAK_SERIAL.get(hand) {
+            a.store(serial, Ordering::Release);
+        }
+    }
+
+    pub fn break_serial(hand: usize) -> u64 {
+        FINGER_BREAK_SERIAL.get(hand).map_or(0, |a| a.load(Ordering::Acquire))
+    }
+
+    pub fn record_reset(hand: usize) {
+        if let Some(a) = FINGER_RESET_COUNT.get(hand) {
+            a.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn reset_count(hand: usize) -> u64 {
+        FINGER_RESET_COUNT.get(hand).map_or(0, |a| a.load(Ordering::Acquire))
+    }
+
+    /// Per-archetype VR FCG trigger profile: linear analog remap `[remap_lo, remap_hi] -> [0, 1]` followed by
+    /// short-reset break/reset thresholds matching VR `VR` / `FireControlGroup` / `Revolver`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct TriggerProfile {
+        pub remap_lo: f32,
+        pub remap_hi: f32,
+        pub break_pos: f32,
+        pub reset_pos: f32,
+    }
+
+    impl TriggerProfile {
+        /// Semi-auto striker/SA pistol (Unity, Liberty, Nue, Tamayura, Grit, Silverhand): crisp 24% short reset.
+        pub const SEMI_PISTOL: Self = Self { remap_lo: 0.08, remap_hi: 0.94, break_pos: 0.72, reset_pos: 0.48 };
+        /// Semi-auto rifle / DMR / shotgun: crisp 2-stage reset.
+        pub const SEMI_RIFLE: Self = Self { remap_lo: 0.08, remap_hi: 0.94, break_pos: 0.72, reset_pos: 0.45 };
+        /// Full-auto rifle / SMG / LMG: stops immediately at 0.45 for effortless 2-round bursts.
+        pub const FULL_AUTO: Self = Self { remap_lo: 0.08, remap_hi: 0.94, break_pos: 0.68, reset_pos: 0.45 };
+        /// Burst weapons (Kenshin, Ticon, Masamune, Shingen, Omaha).
+        pub const BURST: Self = Self { remap_lo: 0.08, remap_hi: 0.94, break_pos: 0.70, reset_pos: 0.46 };
+        /// Charge / Tech weapons (Satara, Nekomata, Burya, Senkoh, Rasetsu).
+        pub const CHARGE: Self = Self { remap_lo: 0.08, remap_hi: 0.94, break_pos: 0.65, reset_pos: 0.42 };
+        /// Revolver Double-Action (hammer uncocked).
+        pub const REVOLVER_DA: Self = Self { remap_lo: 0.10, remap_hi: 0.92, break_pos: 0.82, reset_pos: 0.35 };
+        /// Revolver Single-Action (thumb-cocked): exact VR `singleActionTriggerPullLength = 0.20` hair trigger!
+        pub const REVOLVER_SA: Self = Self { remap_lo: 0.10, remap_hi: 0.92, break_pos: 0.28, reset_pos: 0.15 };
+
+        #[inline]
+        pub fn remap(&self, raw: f32) -> f32 {
+            let span = (self.remap_hi - self.remap_lo).max(0.01);
+            ((raw - self.remap_lo) / span).clamp(0.0, 1.0)
+        }
+
+        pub fn pack(self) -> u64 {
+            let q = |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u64;
+            q(self.remap_lo) | (q(self.remap_hi) << 16) | (q(self.break_pos) << 32) | (q(self.reset_pos) << 48)
+        }
+
+        pub fn unpack(bits: u64) -> Self {
+            if bits == 0 {
+                return Self::SEMI_PISTOL;
+            }
+            let u = |shift: u32| ((bits >> shift) & 0xFFFF) as f32 / 65535.0;
+            Self { remap_lo: u(0), remap_hi: u(16), break_pos: u(32), reset_pos: u(48) }
+        }
+    }
+
+    impl Default for TriggerProfile {
+        fn default() -> Self {
+            Self::SEMI_PISTOL
+        }
+    }
+
+    /// Mechanical FCG edge events for VR tactile haptics (break wall & disconnector reset click).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum TriggerEvent {
+        #[default]
+        None,
+        Break,
+        Reset,
+    }
+
     /// Hysteresis shared by semi-auto, full-auto and charge weapons. A held value stays held; it is never turned
     /// into a repeating pulse train. Same layout as the C++ `cvr::input::WeaponTrigger`.
     #[repr(C)]
@@ -283,47 +393,64 @@ pub mod trigger {
     }
 
     impl WeaponTrigger {
-        pub const BREAK: f32 = 0.85;
-        pub const RESET: f32 = 0.20;
+        pub const BREAK: f32 = 0.72;
+        pub const RESET: f32 = 0.48;
 
         pub fn update(&mut self, enabled: bool, value: f32) -> bool {
+            self.update_with(enabled, value, TriggerProfile::SEMI_PISTOL).0
+        }
+
+        pub fn update_with(&mut self, enabled: bool, value: f32, profile: TriggerProfile) -> (bool, TriggerEvent) {
             if !enabled || !value.is_finite() {
                 *self = WeaponTrigger::default();
-                return false;
+                return (false, TriggerEvent::None);
             }
+            let pos = profile.remap(value);
             if !self.active {
                 self.active = true;
                 self.down = false;
-                self.ready = value <= Self::RESET;
+                // VR `triggerInputLockedFromFirstGrab`: if trigger is already past reset on grab, wait for release.
+                self.ready = pos <= profile.reset_pos;
             }
-            if value <= Self::RESET {
+            let mut ev = TriggerEvent::None;
+            if pos <= profile.reset_pos {
+                if self.down {
+                    ev = TriggerEvent::Reset;
+                }
                 self.down = false;
                 self.ready = true;
-            } else if self.ready && value >= Self::BREAK {
+            } else if self.ready && pos >= profile.break_pos {
                 self.down = true;
                 self.ready = false;
+                ev = TriggerEvent::Break;
             }
-            self.down
+            (self.down, ev)
         }
     }
 
-    /// The trigger's hysteresis sampled at the XR sync (main's FingerPull): 0 released; successive held pulls have
-    /// different identities even if the game polled neither the reset nor the break.
+    /// The trigger's hysteresis sampled at the XR sync (90-120 Hz): `serial` increments on every physical break,
+    /// `last_break_serial` persists across release so fast sub-frame double-taps are never dropped!
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct FingerPull {
         pub trigger: WeaponTrigger,
         pub serial: u64,
+        pub last_break_serial: u64,
     }
     impl FingerPull {
         pub fn sample(&mut self, enabled: bool, value: f32) -> u64 {
+            self.sample_with(enabled, value, TriggerProfile::SEMI_PISTOL).0
+        }
+        pub fn sample_with(&mut self, enabled: bool, value: f32, profile: TriggerProfile) -> (u64, TriggerEvent) {
             let held = self.trigger.down;
-            if !self.trigger.update(enabled, value) {
-                return 0;
+            let (down, ev) = self.trigger.update_with(enabled, value, profile);
+            if !down {
+                return (0, ev);
             }
             if !held {
-                self.serial += 1;
+                self.serial = self.serial.wrapping_add(1).max(1);
+                self.last_break_serial = self.serial;
             }
-            self.serial
+            (self.serial, ev)
         }
     }
 
@@ -355,27 +482,62 @@ pub mod trigger {
         }
     }
 
-    /// A menu or reload block may consume a pull without publishing it (main's FingerAction): reopening the route while
-    /// that same pull is held must never manufacture a new press. A pull is published for 100 ms from its start.
+    /// 1-deep rising-edge pull buffer for crisp VR semi-auto double-taps:
+    /// - A brand-new physical trigger break (`break_serial > seen`) while `allowed` is true latches `pending` for 90 ms,
+    ///   SURVIVING fast trigger release so rapid 30-60 ms double-taps are NEVER dropped while the slide is cycling.
+    /// - Menu, pause, reload, weapon-change, or `SetVRTriggerMode(1)` (`!allowed`) immediately cancels any pending pull
+    ///   and blocks any held pull until a brand-new break occurs.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct FingerAction {
         pub seen: u64,
+        pub pending: u64,
         pub began: u64,
         pub accepted: bool,
+        pub owner: u64,
     }
     impl FingerAction {
+        pub const BUFFER_TTL_MS: u64 = 90;
+
+        /// Legacy helper kept for existing unit tests (zeroes when `pull == 0`).
         pub fn sample(&mut self, pull: u64, allowed: bool, now: u64) -> u64 {
             if pull != self.seen {
                 self.seen = pull;
                 self.began = now;
-                self.accepted = allowed;
+                self.accepted = allowed && pull != 0;
+                self.pending = if self.accepted { pull } else { 0 };
             }
             if !allowed {
                 self.accepted = false;
+                self.pending = 0;
             }
-            if self.accepted && now.wrapping_sub(self.began) <= 100 {
-                pull
+            if self.accepted && self.pending != 0 && now.wrapping_sub(self.began) <= 100 {
+                self.pending
             } else {
+                0
+            }
+        }
+
+        /// VR 1-deep rising-edge buffer: `break_token` is a monotonic non-zero token updated on every XR break
+        /// (it does NOT reset to 0 when the finger releases). Fast taps survive release for `BUFFER_TTL_MS` (90 ms).
+        pub fn sample_buffered(&mut self, break_token: u64, owner: u64, allowed: bool, now: u64) -> u64 {
+            if !allowed || self.owner != owner {
+                self.owner = owner;
+                self.seen = break_token;
+                self.pending = 0;
+                self.accepted = false;
+                return 0;
+            }
+            if break_token != 0 && break_token != self.seen {
+                self.seen = break_token;
+                self.pending = break_token;
+                self.began = now;
+                self.accepted = true;
+            }
+            if self.accepted && self.pending != 0 && now.wrapping_sub(self.began) <= Self::BUFFER_TTL_MS {
+                self.pending
+            } else {
+                self.pending = 0;
+                self.accepted = false;
                 0
             }
         }

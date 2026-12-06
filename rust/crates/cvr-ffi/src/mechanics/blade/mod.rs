@@ -728,7 +728,7 @@ pub(in crate::mechanics) fn psm_int(pl: &Handle, field: &str) -> Option<f64> {
     }
     rt::num(&board, "GetInt", &[A::P(id)])
 }
-fn psm_bool(pl: &Handle, field: &str) -> bool {
+pub(in crate::mechanics) fn psm_bool(pl: &Handle, field: &str) -> bool {
     let Some((_, def)) = psm() else { return false };
     let board = psm_board(pl);
     let Ok(id) = super::boards::field(&def, field) else { return false };
@@ -1105,6 +1105,7 @@ pub(super) fn weapon_detached(w: &Handle) {
         release_contact(w, serial);
     }
     let id = eid(w);
+    pose::weapon_detached(id);
     store(|s| s.weapons.remove(&id));
 }
 pub(super) fn note_probe(w: &Handle, impact: &Sh<Impact>) {
@@ -1147,4 +1148,9 @@ pub(super) fn tick() {
 pub(super) fn last_sweep(w: &Handle) -> V4 {
     let _g = lock();
     weapon(w).borrow().sweep_sample
+}
+/// Drop cached weapon/attack/receipt handles before world teardown.
+pub(in crate::mechanics) fn detach() {
+    let old = store(std::mem::take);
+    drop(old);
 }

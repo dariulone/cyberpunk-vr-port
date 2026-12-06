@@ -14,9 +14,9 @@ use super::menu_locale as loc;
 use super::menu_rt::*;
 use crate::script_call::Value;
 use red4ext_abi::handle::Handle;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Mutex;
 
 /// Seconds: after the editor head comes off (it strips the double), and after the double is rebuilt.
 const STEP: f64 = 1.0;
@@ -89,11 +89,20 @@ struct Shared {
     reset_in: Option<f64>,
     last: Option<String>,
 }
-thread_local! {
-    static S: RefCell<Shared> = RefCell::new(Shared::default());
-}
+struct SharedWrap(Shared);
+// SAFETY: accessed only under the mutex.
+unsafe impl Send for SharedWrap {}
+static S: Mutex<SharedWrap> = Mutex::new(SharedWrap(Shared { session: None, reset_in: None, last: None }));
 fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
-    S.with(|s| f(&mut s.borrow_mut()))
+    let mut g = S.lock().unwrap_or_else(|p| p.into_inner());
+    f(&mut g.0)
+}
+pub(super) fn detach() {
+    let old = {
+        let mut g = S.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut g.0)
+    };
+    drop(old);
 }
 fn system() -> Handle {
     super::game_system("GetCharacterCustomizationSystem")

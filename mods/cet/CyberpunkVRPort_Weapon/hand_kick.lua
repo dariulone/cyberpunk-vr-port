@@ -5,11 +5,11 @@ local bold    = { .30, .60, .04, reference = 'G17Gen3' }
 local compact = { .15, .25, .04, reference = 'HPoint380' }
 local long    = { .20, .20, .06, reference = 'R1022Classic' } -- Shared with Tactical.
 
--- Footlong.Recoil's shared angular restoring strength is 17 one-handed, 34
+-- VR's shared angular restoring strength is 17 one-handed, 34
 -- two-handed (56 only when the game detects a stock). For the same input
 -- impulse, a spring's excursion scales with the inverse square root of its
 -- stiffness. Use that ratio as a CPVR presentation accent, not as an angle
--- or a measured H3VR peak. The native lever and the player's slider still apply.
+-- or a measured VR peak. The native lever and the player's slider still apply.
 local supportedExcursion = math.sqrt(17 / 34)
 
 -- Each row is {controller pose, CP presentation accent, legacy cycle fraction}.
@@ -21,7 +21,7 @@ local handgun = {
     wea_set_chao={compact,.78,.84}, wea_set_kappa={compact,.78,.90},
     wea_set_yukimura={compact,.90,.88}, wea_set_slaught={compact,1,.91},
     wea_set_lexington={classic,.90,.78}, wea_set_kenshin={classic,1,.82},
-    wea_set_ticon={classic,1.06,.75},
+    wea_set_ticon={compact,0.58,.75},
 }
 handgun.wea_set_unity_dex=handgun.wea_set_unity
 handgun.wea_set_liberty_dex=handgun.wea_set_liberty

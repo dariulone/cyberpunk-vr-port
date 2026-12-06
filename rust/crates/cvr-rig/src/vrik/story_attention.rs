@@ -128,6 +128,7 @@ extern "C" {
     fn cvr_cpp_menu_mode() -> i32;
     fn cvr_cpp_vrui_captures_input() -> bool;
     fn cvr_cpp_device_cam_active() -> bool;
+    fn cvr_cpp_gaze_tangent_y() -> f32;
     /// cvr::reach::AimPoint: the point the hand reaches for, while the script gives one (src/Natives/Reach.cpp).
     fn cvr_cpp_reach_aim_point(point: *mut f32) -> bool;
     /// src/Hooks/StoryAttentionThunk.asm.
@@ -144,9 +145,13 @@ fn now_ms() -> u64 {
     // SAFETY: the tests' clock, or GetTickCount64.
     unsafe { super::gestures::now_ms() }
 }
+fn gaze_active() -> bool {
+    // SAFETY: C++ services. Matches hud_natives.rs (includes recon drone / surveillance cameras).
+    unsafe { cvr_cpp_menu_mode() == 0 && !cvr_cpp_vrui_captures_input() && super::xr_calls::session_running() }
+}
 fn gameplay() -> bool {
     // SAFETY: C++ services.
-    unsafe { cvr_cpp_menu_mode() == 0 && !cvr_cpp_vrui_captures_input() && super::xr_calls::session_running() && !cvr_cpp_device_cam_active() }
+    unsafe { gaze_active() && !cvr_cpp_device_cam_active() }
 }
 
 static ATTENTION: Mutex<AttentionContext> = Mutex::new(AttentionContext {
@@ -251,45 +256,79 @@ fn turn_toward(transform: &mut [f32; 8], point: &[f32; 3]) -> bool {
     true
 }
 
+/// Tilt a look-at ray transform (`[pos.xyz, 1, q.xyzw]`) vertically in camera local space by `atan(tangent_y)`
+/// about local +X (`+Y` forward -> `norm(+Y + tangent_y * +Z)`), matching `weapon_aim::center_head_gaze` exactly.
+fn tilt_gaze_pitch(transform: &mut [f32; 8], tangent_y: f32) -> bool {
+    use cvr_body::cmath::sqrt;
+    if !tangent_y.is_finite() || tangent_y.abs() <= 1e-6 || tangent_y.abs() > 1.0 {
+        return false;
+    }
+    let (x, y, z, w) = (transform[4], transform[5], transform[6], transform[7]);
+    if !(x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite()) {
+        return false;
+    }
+    let n = x * x + y * y + z * z + w * w;
+    if !(0.5..=1.5).contains(&n) {
+        return false;
+    }
+    let inv = 1.0 / sqrt(n);
+    let (x, y, z, w) = (x * inv, y * inv, z * inv, w * inv);
+    let half = 0.5 * tangent_y.atan();
+    let (sx, cw) = (half.sin(), half.cos());
+    // Right-multiply q by q_x(atan(tangent_y)) = [sx, 0, 0, cw].
+    transform[4] = w * sx + x * cw;
+    transform[5] = y * cw + z * sx;
+    transform[6] = z * cw - y * sx;
+    transform[7] = w * cw - x * sx;
+    true
+}
+
 /// The thunk's call: rcx = rbx (the targeting user's state), rdx = the look-at ray [rbp-70h] (Vector4 + Quaternion).
 #[no_mangle]
 pub unsafe extern "C" fn CvrStoryAttentionAfter(user: usize, transform: *mut f32) {
-    if !gameplay() {
+    if !gaze_active() || transform.is_null() {
         return;
     }
     let sample = *ATTENTION.lock().unwrap_or_else(|p| p.into_inner());
     // SAFETY (whole body): the engine's targeting state through SEH reads, its ray, the plugin's counters.
     unsafe {
+        let on_foot_gameplay = !cvr_cpp_device_cam_active();
         let mut point = [0.0f32; 3];
-        let reaching = cvr_cpp_reach_aim_point(point.as_mut_ptr());
-        if sample.mode == NATIVE && !reaching {
-            return;
-        }
+        let reaching = on_foot_gameplay && cvr_cpp_reach_aim_point(point.as_mut_ptr());
         // The native locks the weak owner at user+10/+18 before QueueEvent; user+8 is its EntityID.
         let (Some(entity), Some(address), Some(reference)) = (read::<u64>(user + 8), read::<usize>(user + 0x10), read::<usize>(user + 0x18)) else {
             return;
         };
         let owner = ObjectKey { address, reference };
         let player = cvr_roomscale_player_identity();
-        if !sample.matches(owner, entity, player, now_ms()) {
-            if reaching && player != 0 && owner.address == player && read::<u64>(player + 0x48) == Some(entity) {
-                let t = &mut *(transform as *mut [f32; 8]);
-                if turn_toward(t, &point) {
-                    count(&CyberpunkVR_ReachTurns);
-                }
+        let is_local_player = player != 0 && owner.address == player && read::<u64>(player + 0x48) == Some(entity);
+        let t = &mut *(transform as *mut [f32; 8]);
+        if on_foot_gameplay && sample.matches(owner, entity, player, now_ms()) {
+            count(&CyberpunkVR_StoryAttentionCounters[0]);
+            let mut pose = MainAimPose::default();
+            if !cvr_pose_transport_read_main_aim(&mut pose) {
+                count(&CyberpunkVR_StoryAttentionCounters[3]);
+                return;
+            }
+            core::ptr::copy_nonoverlapping(pose.position.as_ptr(), transform, 3);
+            *transform.add(3) = 1.0;
+            core::ptr::copy_nonoverlapping(pose.rotation.as_ptr(), transform.add(4), 4);
+            count(&CyberpunkVR_StoryAttentionCounters[sample.mode as usize]);
+            tilt_gaze_pitch(t, cvr_cpp_gaze_tangent_y());
+            return;
+        }
+        if !is_local_player {
+            return;
+        }
+        if reaching {
+            if turn_toward(t, &point) {
+                count(&CyberpunkVR_ReachTurns);
             }
             return;
         }
-        count(&CyberpunkVR_StoryAttentionCounters[0]);
-        let mut pose = MainAimPose::default();
-        if !cvr_pose_transport_read_main_aim(&mut pose) {
-            count(&CyberpunkVR_StoryAttentionCounters[3]);
-            return;
-        }
-        core::ptr::copy_nonoverlapping(pose.position.as_ptr(), transform, 3);
-        *transform.add(3) = 1.0;
-        core::ptr::copy_nonoverlapping(pose.rotation.as_ptr(), transform.add(4), 4);
-        count(&CyberpunkVR_StoryAttentionCounters[sample.mode as usize]);
+        // Align REDengine's interaction/looting look-at ray (`TargetingUser_UpdateLookAtRay`) with the unified
+        // vertical gaze centre (-9.3 deg on Quest 3), matching scanner & targeting broadphase (`center_head_gaze`).
+        tilt_gaze_pitch(t, cvr_cpp_gaze_tangent_y());
     }
 }
 

@@ -77,11 +77,25 @@ pub fn prepare(
     let uv = vec2((id.x as f32 + 0.5) / k.input_w as f32, (id.y as f32 + 0.5) / k.input_h as f32);
     let pixel = vec2(k.rect_x, k.rect_y) + uv * vec2(k.rect_w, k.rect_h);
     let size: UVec2 = color.query_size_lod(0);
-    let c: Vec4 = color.sample_by_lod(
-        *linear,
-        vec2((k.color_base_x as f32 + pixel.x) / size.x as f32, (k.color_base_y as f32 + pixel.y) / size.y as f32),
-        0.0,
-    );
+    let scale = vec2(k.rect_w / k.input_w as f32, k.rect_h / k.input_h as f32);
+    let c: Vec4 = if scale.x > 1.5 || scale.y > 1.5 {
+        let delta = 0.25 * scale;
+        let inv = vec2(1.0 / size.x as f32, 1.0 / size.y as f32);
+        let lo = vec2(k.color_base_x as f32 + 0.5, k.color_base_y as f32 + 0.5);
+        let hi = vec2((k.color_base_x + k.render_w) as f32 - 0.5, (k.color_base_y + k.render_h) as f32 - 0.5);
+        let center = vec2(k.color_base_x as f32, k.color_base_y as f32) + pixel;
+        let tap = |dx: f32, dy: f32| -> Vec4 {
+            let p = (center + vec2(dx, dy)).max(lo).min(hi) * inv;
+            color.sample_by_lod(*linear, p, 0.0)
+        };
+        0.25 * (tap(-delta.x, -delta.y) + tap(delta.x, -delta.y) + tap(-delta.x, delta.y) + tap(delta.x, delta.y))
+    } else {
+        color.sample_by_lod(
+            *linear,
+            vec2((k.color_base_x as f32 + pixel.x) / size.x as f32, (k.color_base_y as f32 + pixel.y) / size.y as f32),
+            0.0,
+        )
+    };
     unsafe { color_out.write(at, c) };
     let last = IVec2::new(k.render_w as i32 - 1, k.render_h as i32 - 1);
     let base = IVec2::new(k.depth_base_x as i32, k.depth_base_y as i32);
@@ -96,7 +110,7 @@ pub fn prepare(
             let q = clamp2(corner + o, last);
             let s: Vec4 = depth_t.fetch(base + q);
             let d = s.x;
-            let nearer = if k.inverted_depth != 0 { d > depth } else { d < depth };
+            let nearer = if (k.inverted_depth & 1) != 0 { d > depth } else { d < depth };
             if nearer {
                 depth = d;
                 p = q;
@@ -138,7 +152,12 @@ pub fn composite(
         return;
     }
     let local = vec2(id.x as f32 + 0.5 - k.region_x as f32, id.y as f32 + 0.5 - k.region_y as f32);
-    let edge = local.min(vec2(k.region_w as f32, k.region_h as f32) - local);
+    let raw_edge = local.min(vec2(k.region_w as f32, k.region_h as f32) - local);
+    let left = if k.region_x == 0 { 1e9 } else { local.x };
+    let right = if k.region_x + k.region_w >= k.render_w { 1e9 } else { k.region_w as f32 - local.x };
+    let top = if k.region_y == 0 { 1e9 } else { local.y };
+    let bottom = if k.region_y + k.region_h >= k.render_h { 1e9 } else { k.region_h as f32 - local.y };
+    let edge = vec2(left.min(right), top.min(bottom));
     let blend = saturate(edge.x.min(edge.y) / (0.04 * k.region_w.min(k.region_h) as f32).max(1.0));
     // The centre's output covers exactly the region's output pixels: read, never resampled.
     let texel = clamp2(
@@ -150,16 +169,21 @@ pub fn composite(
         value = center.fetch(texel);
     } else {
         let uv = vec2((id.x as f32 + 0.5) / k.render_w as f32, (id.y as f32 + 0.5) / k.render_h as f32);
-        value = upscaled(peripheral_t, linear, uv);
+        let psize: UVec2 = peripheral_t.query_size_lod(0);
+        value = if k.render_w as f32 > 2.25 * psize.x as f32 || k.render_h as f32 > 2.25 * psize.y as f32 {
+            peripheral_t.sample_by_lod(*linear, uv, 0.0)
+        } else {
+            upscaled(peripheral_t, linear, uv)
+        };
         if blend > 0.0 {
             let c: Vec4 = center.fetch(texel);
             value = value + blend * (c - value);
         }
     }
-    if k.low_res_motion != 0 && edge.x >= 0.0 && edge.y >= 0.0 && edge.x.min(edge.y) < 3.0 {
+    if k.low_res_motion != 0 && raw_edge.x >= 0.0 && raw_edge.y >= 0.0 && raw_edge.x.min(raw_edge.y) < 3.0 {
         value = vec4(1.0, 0.0, 0.0, 1.0);
     }
-    unsafe { output.write(UVec2::new(id.x, id.y), value) };
+    unsafe { output.write(UVec2::new(id.x + k.color_base_x, id.y + k.color_base_y), value) };
 }
 
 /// The periphery at `uv` through Catmull-Rom (nine bilinear taps), clamped to the range of its four nearest texels.

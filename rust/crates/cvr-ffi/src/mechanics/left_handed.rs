@@ -786,8 +786,77 @@ pub(super) fn draw_restored(pl: &Handle) -> bool {
     restore_pending(pl) && redraw(pl)
 }
 
+/// AimingStateEvents.GetWeaponObject (Issue #356): vanilla hardcodes `AttachmentSlots.WeaponRight`,
+/// leaving `m_weapon` null in left-handed single-wield so Focus (`FocusedCoolPerkSE`) and Deadeye
+/// (`BaseStatusEffect.PlayerAiming`) never activate. Return the left active weapon instead.
+fn aiming_weapon(call: &mut Call) {
+    let si = call.arg_handle(0);
+    let pl = owner(&si);
+    if !in_hand(&pl) {
+        return;
+    }
+    let w = rt::static_obj("GameObject", "GetLeftActiveWeapon", &[A::H(&pl)]);
+    if !w.is_null() {
+        call.set_result_from((&w as *const Handle).cast());
+    }
+}
+/// AimingStateEvents.OnEnter (Issue #356): `OnAttach` only listens to `AttachmentSlots.WeaponRight`,
+/// so `m_itemChanged` stays false when equipping or switching weapons in `WeaponLeft`. Force refresh
+/// before `OnEnter` runs so `m_weapon` is always populated for Focus/Deadeye/IK/status checks.
+fn aiming_enter_before(call: &mut Call) {
+    let si = call.arg_handle(1);
+    if !in_hand(&owner(&si)) {
+        return;
+    }
+    let this = call.this();
+    if let Some(f) = rt::field(&this, "m_itemChanged") {
+        // SAFETY: `m_itemChanged` is a Bool field on AimingStateEvents.
+        unsafe { *(f.ptr as *mut bool) = true };
+    }
+}
+/// AimingStateDecisions.EnterCondition (Issue #356): vanilla only tracks `WeaponRight`, so holding
+/// a katana or other non-throwable melee weapon in `WeaponLeft` looks like empty hands and lets the
+/// mirrored aim/block trigger enter empty-hands `AimingState` (zooming the entire VR view while guarding).
+fn aiming_decisions_enter(call: &mut Call) {
+    let (sc, si) = (call.arg_handle(0), call.arg_handle(1));
+    let pl = owner(&si);
+    if !in_hand(&pl) {
+        return;
+    }
+    let w = rt::static_obj("GameObject", "GetLeftActiveWeapon", &[A::H(&pl)]);
+    if !w.is_null() && flag(&w, "IsMelee", &[]) {
+        let vision = flag(&call.this(), "IsInVisionModeActiveState", &[A::H(&sc), A::H(&si)]);
+        let throwable = flag(&w, "IsThrowable", &[]);
+        if !vision && !throwable {
+            call.set_result_bool(false);
+        }
+    }
+}
+/// AimingStateDecisions.ToSingleWield (Issue #356): when exiting ADS with a lone left-handed weapon,
+/// `m_hasRightHandItemEquipped` is false, so vanilla would reject `ToSingleWield` and drop to `EmptyHands`.
+fn aiming_to_single(call: &mut Call) {
+    let this = call.this();
+    let (sc, si) = (call.arg_handle(0), call.arg_handle(1));
+    if !in_hand(&owner(&si)) {
+        return;
+    }
+    let should_aim = rt::field(&this, "m_shouldAim").is_some_and(|v| v.bool());
+    let blocked = flag(&this, "IsAimingBlockedForTime", &[A::H(&sc), A::H(&si)]);
+    let blocking = rt::field(&this, "m_isWeaponBlockingAiming").is_some_and(|v| v.bool());
+    let held_for_time = flag(&this, "IsAimingHeldForTime", &[A::H(&sc), A::H(&si)]);
+    if !should_aim || blocked || (!held_for_time && blocking) {
+        call.set_result_bool(true);
+    }
+}
+/// AimingStateDecisions.ToEmptyHands (Issue #356): never drop straight to `EmptyHands` while a weapon is held in `WeaponLeft`.
+fn aiming_to_empty(call: &mut Call) {
+    if in_hand(&owner(&call.arg_handle(1))) {
+        call.set_result_bool(false);
+    }
+}
+
 /// The hooks, in reds_hooks' table.
-pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 29] = [
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 34] = [
     ("EquipmentSystemPlayerData", "HandleEquipWeapon", Kind::Override, handle_equip),
     ("EquipmentSystemPlayerData", "WeaponManipulation", Kind::Before, manipulation),
     ("EquipmentSystemPlayerData", "GetSlotActiveWeapon", Kind::After, active_weapon),
@@ -817,6 +886,11 @@ pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 29] = [
     ("MeleeTransition", "IsWeaponReady", Kind::Override, melee_ready),
     ("DefaultTransition", "IsInMeleeState", Kind::Override, in_melee_state),
     ("MeleeTransition", "SpawnMeleeWeaponProjectile", Kind::Override, melee_projectile),
+    ("AimingStateEvents", "GetWeaponObject", Kind::Override, aiming_weapon),
+    ("AimingStateEvents", "OnEnter", Kind::Before, aiming_enter_before),
+    ("AimingStateDecisions", "EnterCondition", Kind::Override, aiming_decisions_enter),
+    ("AimingStateDecisions", "ToSingleWield", Kind::Override, aiming_to_single),
+    ("AimingStateDecisions", "ToEmptyHands", Kind::Override, aiming_to_empty),
 ];
 
 /// A development check (CVR_LH_TEST, inherited by the game from the probe session, with xr_left_handed=1 in the ini):
@@ -826,7 +900,10 @@ pub(super) fn self_test(dt: f64) {
     thread_local! {
         static T: std::cell::Cell<(f64, u32, usize)> = const { std::cell::Cell::new((0.0, 0, 0)) };
     }
-    if std::env::var_os("CVR_LH_TEST").is_none() {
+    // the switch read once, at the first tick (it is inherited at launch: set it before the game starts); this runs
+    // every frame, and each read took the environment's lock and scanned its block for nothing
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_LH_TEST").is_some()) {
         return;
     }
     let pl = super::belt::player();

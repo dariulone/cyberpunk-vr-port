@@ -15,7 +15,18 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 static MENU: Mutex<Option<Menu>> = Mutex::new(None);
+thread_local! {
+    static IN_MENU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 pub(super) fn with<R>(f: impl FnOnce(&mut Menu) -> R) -> R {
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            IN_MENU.with(|c| c.set(false));
+        }
+    }
+    IN_MENU.with(|c| c.set(true));
+    let _held = Held;
     let mut g = MENU.lock().unwrap_or_else(|p| p.into_inner());
     let m = g.get_or_insert_with(|| Menu { glass_on: true, column_offset: COL_HOME, column_target: COL_HOME, ..Default::default() });
     f(m)
@@ -130,7 +141,7 @@ pub(super) fn group_of(key: Option<&str>) -> Option<&'static str> {
     Some(match key? {
         "inventory" | "character" | "cyberware" | "crafting" | "trade" | "stash" => "person",
         "journal" | "codex" | "shards" | "tarot" => "quests",
-        "load" => "game",
+        "load" | "save" | "game_settings" => "game",
         "contacts" => "contacts",
         "vehicles" => "vehicles",
         "radio" => "radio",
@@ -141,7 +152,7 @@ pub(super) fn group_of(key: Option<&str>) -> Option<&'static str> {
     })
 }
 fn icon_selected(section: Option<&str>, key: &str) -> bool {
-    section == Some(key) || group_of(section) == Some(key) && key != "game" || (key == "game" && section == Some("load"))
+    section == Some(key) || group_of(section) == Some(key) && key != "game" || (key == "game" && matches!(section, Some("load" | "save" | "game_settings")))
 }
 fn mark_icons(m: &Menu) {
     for b in &m.icons {
@@ -155,12 +166,21 @@ fn mark_icons(m: &Menu) {
 fn standalone(m: &Menu) -> bool {
     matches!(m.section.as_deref(), Some("appearance" | "glamdoc" | "frame" | "wardrobe"))
 }
+fn full_window(m: &Menu) -> bool {
+    matches!(m.section.as_deref(), Some("map" | "game_settings"))
+}
 pub(super) fn open_section(m: &mut Menu, key: Option<&str>, keep_open: bool) {
     if standalone(m) || !m.open || !m.menu.as_ref().is_some_and(|s| s.built) {
         return;
     }
     if m.section.as_deref() == Some("contacts") {
         super::menu_messages::leave(m);
+    }
+    if m.section.as_deref() == Some("map") && key != Some("map") {
+        super::menu_map::leave(m);
+    }
+    if m.section.as_deref() == Some("game_settings") && key != Some("game_settings") {
+        super::menu_gsettings::leave(m);
     }
     super::menu_gameplay::leave(m);
     if m.section.as_deref() == key && !keep_open {
@@ -295,9 +315,7 @@ fn build_column(m: &mut Menu) {
     let icons = vec![
         icon_button(m, "close", IconGlyph::Close, col_y("close"), act(close), Some(CLOSE_ICON), false),
         icon_button(m, "person", g("person"), col_y("person"), Rc::new(|m, _| open_group(m, "person")), None, false),
-        icon_button(m, "map", g("map"), col_y("map"), act(|m| {
-            open_map(m);
-        }), None, false),
+        icon_button(m, "map", g("map"), col_y("map"), Rc::new(|m, _| open_section(m, Some("map"), false)), None, false),
         icon_button(m, "quests", IconGlyph::Draw(quests), col_y("quests"), Rc::new(|m, _| open_group(m, "quests")), None, false),
         icon_button(m, "contacts", g("call"), col_y("contacts"), Rc::new(|m, _| open_section(m, Some("contacts"), false)), None, false),
         icon_button(m, "vehicles", g("car"), col_y("vehicles"), Rc::new(|m, _| open_section(m, Some("vehicles"), false)), None, false),
@@ -698,11 +716,11 @@ fn build_game(m: &mut Menu, p: &Handle) {
         confirm: Option<String>,
         go: Option<fn() -> bool>,
     }
-    let mut items = vec![It { key: "save", label: d::label("UI-ResourceExports-SaveGame", &m.tx("save")), event: Some("OnSwitchToSaveGame"), section: None, confirm: None, go: None }];
+    let mut items = vec![It { key: "save", label: d::label("UI-ResourceExports-SaveGame", &m.tx("save")), event: None, section: Some("save"), confirm: None, go: None }];
     if d::saves_count() > 0 {
         items.push(It { key: "load", label: d::label("UI-ScriptExports-LoadGame0", &m.tx("load")), event: None, section: Some("load"), confirm: None, go: None });
     }
-    items.push(It { key: "cog", label: d::label("UI-Labels-Settings", &m.tx("options")), event: Some("OnSwitchToSettings"), section: None, confirm: None, go: None });
+    items.push(It { key: "cog", label: d::label("UI-Labels-Settings", &m.tx("options")), event: None, section: Some("game_settings"), confirm: None, go: None });
     items.push(It { key: "credits", label: d::label("UI-Labels-Credits", &m.tx("credits")), event: Some("OnCreditsPicker"), section: None, confirm: None, go: None });
     items.push(It { key: "exit", label: d::label("UI-Labels-ExitToMenu", &m.tx("exit")), event: None, section: None, confirm: Some(m.tx("confirmExit")), go: Some(d::exit_to_main_menu) });
     items.push(It { key: "quit", label: d::label("UI-Labels-CloseGame", &m.tx("quit")), event: None, section: None, confirm: Some(m.tx("confirmQuit")), go: Some(d::exit_game) });
@@ -858,7 +876,20 @@ pub(super) fn build_panels(m: &mut Menu, anim1: bool, anim2: bool) {
         ink::move_to(&l, 0.0, 0.0);
     }
     let section = m.section.clone();
-    if section.as_deref() == Some("settings") {
+    let fw = full_window(m);
+    if !m.layer_col.is_null() {
+        ink::visible(&m.layer_col, !fw);
+    }
+    for b in &m.buttons {
+        if b.group == "col" {
+            b.visible.set(!fw);
+        }
+    }
+    if section.as_deref() == Some("map") {
+        super::menu_map::draw(m, &l, frame(m));
+    } else if section.as_deref() == Some("game_settings") {
+        super::menu_gsettings::draw(m, &l, frame(m));
+    } else if section.as_deref() == Some("settings") {
         let ps = ink::canvas(&l, P1X, P1Y, SW, CH - P1Y);
         super::menu_setview::build(m, &ps, P1X, P1Y, SW);
         if anim1 {
@@ -889,7 +920,7 @@ pub(super) fn build_panels(m: &mut Menu, anim1: bool, anim2: bool) {
                 let host = ink::canvas(&l, super::menu_wardrobe::WD_X, P1Y, super::menu_wardrobe::WD_W, CH - P1Y);
                 super::menu_wardrobe::draw(m, &host);
             }
-            Some("load" | "stash" | "trade" | "cyberware" | "crafting" | "inventory" | "character" | "journal" | "codex" | "shards" | "tarot" | "timeskip") => super::menu_gameplay::build(m, &p1, &p2),
+            Some("save" | "load" | "stash" | "trade" | "cyberware" | "crafting" | "inventory" | "character" | "journal" | "codex" | "shards" | "tarot" | "timeskip") => super::menu_gameplay::build(m, &p1, &p2),
             Some("contacts") => super::menu_messages::build(m, &p1, &p2),
             Some("vehicles") => {
                 build_vehicles(m, &p1);
@@ -1076,6 +1107,8 @@ pub(super) fn open(m: &mut Menu, cam: Option<Cam>, initial: Option<&str>) -> boo
     (m.panel_start, m.panel_interactive_at, m.open_anim_at) = (Some(m.time), m.time, None);
     m.panel_reveal_end = 0.0;
     super::menu_messages::leave(m);
+    super::menu_map::leave(m);
+    super::menu_gsettings::leave(m);
     super::menu_gameplay::leave(m);
     m.lang = m.lang_override.clone().unwrap_or_else(d::language);
     super::menu_locale::set(&m.lang);
@@ -1132,6 +1165,8 @@ pub(super) fn close(m: &mut Menu) {
     m.resource_rect = None;
     (m.section, m.vehicles, m.stations, m.vehicle) = (None, None, None, None);
     super::menu_messages::leave(m);
+    super::menu_map::leave(m);
+    super::menu_gsettings::leave(m);
     super::menu_gameplay::leave(m);
     super::menu_setview::leave(m);
     if let Some(mut s) = m.menu.take() {
@@ -1232,7 +1267,7 @@ fn click(m: &mut Menu, b: Option<BtnRef>, hand: usize, x: Option<f64>, y: Option
         }
     }
     let key = b.key();
-    if b.group == "col" && matches!(key.as_deref(), Some("close") | Some("map")) {
+    if b.group == "col" && matches!(key.as_deref(), Some("close")) {
         m.column_action = Some((b, m.time + 0.10));
     } else {
         invoke_click(m, &b, hand);
@@ -1317,21 +1352,24 @@ fn press(m: &mut Menu, b: Option<BtnRef>, hand: usize, x: f64, y: f64, by: &'sta
 fn move_(m: &mut Menu, hand: usize, x: f64, y: f64, by: &'static str, d: Option<f64>) {
     let (mut x, mut y) = (x, y);
     let mut tk = None;
-    if let (Some(t), Some(d)) = (m.hands[hand - 1].touch.as_mut().filter(|t| t.by == by), d) {
-        if !t.settled && d < t.dd {
-            let rx = x - t.kx * (d - t.d0) - t.x0;
-            let ry = y - t.ky * (d - t.d0) - t.y0;
-            if t.d0 - d < LINE_START || rx.abs().max(ry.abs()) < tap(by) * 0.75 {
-                (t.dd, t.xd, t.yd) = (d, x, y);
-                let (kx, ky) = push_slope(t);
-                (t.kx, t.ky) = (kx, ky);
+    let skip_slope = matches!(m.section.as_deref(), Some("map" | "game_settings"));
+    if !skip_slope {
+        if let (Some(t), Some(d)) = (m.hands[hand - 1].touch.as_mut().filter(|t| t.by == by), d) {
+            if !t.settled && d < t.dd {
+                let rx = x - t.kx * (d - t.d0) - t.x0;
+                let ry = y - t.ky * (d - t.d0) - t.y0;
+                if t.d0 - d < LINE_START || rx.abs().max(ry.abs()) < tap(by) * 0.75 {
+                    (t.dd, t.xd, t.yd) = (d, x, y);
+                    let (kx, ky) = push_slope(t);
+                    (t.kx, t.ky) = (kx, ky);
+                }
             }
+            (x, y) = (x - t.kx * (d - t.d0), y - t.ky * (d - t.d0));
+            if !t.settled && (x - t.x0).abs().max((y - t.y0).abs()) > tap(by) {
+                t.settled = true;
+            }
+            tk = Some((t.kx, t.ky));
         }
-        (x, y) = (x - t.kx * (d - t.d0), y - t.ky * (d - t.d0));
-        if !t.settled && (x - t.x0).abs().max((y - t.y0).abs()) > tap(by) {
-            t.settled = true;
-        }
-        tk = Some((t.kx, t.ky));
     }
     let _ = tk;
     if m.hands[hand - 1].drag_by == Some(by) {
@@ -1523,7 +1561,7 @@ fn pointers(m: &mut Menu, cam: &Cam, c: V3, r: V3, u: V3) {
             m.hands[hand - 1].trig = true;
             if let (true, Some(x), Some(y)) = (ray_on, ray_x, ray_y) {
                 press(m, rb.clone(), hand, x, y, "trigger", None);
-            } else if poking {
+            } else if poking && !busy_with(&m.hands[hand - 1], "finger") {
                 let pb = m.hands[hand - 1].poke.clone();
                 press(m, pb, hand, tip_x.unwrap_or(0.0), tip_y.unwrap_or(0.0), "trigger", None);
             }
@@ -1652,8 +1690,12 @@ fn tick(m: &mut Menu, dt: f64) {
     };
     stage("walk away");
     if !m.anchor.is_some_and(|a| a.vehicle) {
-        let col = add(add(c, mul(r, (COLX + m.column_offset - CW / 2.0) / PX)), mul(u, (CH / 2.0 - COLY) / PX));
-        let dv = sub(col, cam.p);
+        let ref_pt = if full_window(m) {
+            c
+        } else {
+            add(add(c, mul(r, (COLX + m.column_offset - CW / 2.0) / PX)), mul(u, (CH / 2.0 - COLY) / PX))
+        };
+        let dv = sub(ref_pt, cam.p);
         if (dv[0] * dv[0] + dv[1] * dv[1]).sqrt() > WALK_AWAY || dot(sub(cam.p, c), cross(r, u)) < 0.0 {
             close(m);
             return;
@@ -1742,11 +1784,13 @@ fn tick(m: &mut Menu, dt: f64) {
         }
     }
     match m.section.as_deref() {
+        Some("map") => super::menu_map::update(m, dt, c, r, u, vehicle),
+        Some("game_settings") => super::menu_gsettings::update(m, dt, c, r, u, vehicle),
         Some("settings") => super::menu_setview::update(m, dt),
         Some("contacts") => {
             super::menu_messages::update(m, dt);
         }
-        Some("load" | "stash" | "trade" | "cyberware" | "crafting" | "inventory" | "character" | "journal" | "codex" | "shards" | "tarot" | "timeskip") => super::menu_gameplay::update(m),
+        Some("save" | "load" | "stash" | "trade" | "cyberware" | "crafting" | "inventory" | "character" | "journal" | "codex" | "shards" | "tarot" | "timeskip") => super::menu_gameplay::update(m),
         _ => {}
     }
     trace("pointers");
@@ -1843,7 +1887,10 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
     }
     fbt(m);
     let placed = m.open && m.menu.as_ref().is_some_and(|s| s.placed);
-    m.hud.update(placed, dt);
+    let menu_hud_tab = placed && super::menu_setview::on_hud_page(m);
+    cvr_xr::hud_natives::set_hud_preview_menu(menu_hud_tab);
+    let preview_hud = menu_hud_tab || cvr_xr::hud_natives::hud_preview_overlay();
+    m.hud.update(placed && !preview_hud, dt);
     m.shared.vendor_clock = m.time;
     if super::menu_vendor::poll(m) {
         return;
@@ -1857,26 +1904,59 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
     }
     if super::belt::player().is_null() {
         if m.open {
-            cvr_host::log!("[VRMenu] no player: the menu dropped (from Rust)
-");
+            cvr_host::log!("[VRMenu] no player: the menu dropped (from Rust)\n");
         }
         m.hud.restore();
         super::menu_vendor::cancel_all(m);
         super::menu_gameplay::cancel_transition(m);
         if m.open {
+            super::menu_map::leave(m);
+            super::menu_gsettings::leave(m);
             super::menu_gameplay::leave(m);
             m.open = false;
             sp::native::<()>("VRMenuModOpen", &[Value::Bool(false)]);
             capture(false);
         }
+        super::menu_gameplay::detach(m);
+        super::menu_save::detach();
+        super::menu_map::detach();
+        super::menu_gsettings::detach();
         (m.menu, m.beams, m.anchor, m.glass) = (None, Default::default(), None, Vec::new());
+        m.buttons.clear();
+        m.views.clear();
+        m.hovered.clear();
+        m.anims.clear();
+        m.icons.clear();
+        m.phone_badge = None;
+        m.cursors.clear();
+        m.press_fx.clear();
+        m.layer_col = Handle::null();
+        m.layer_summary = Handle::null();
+        m.layer_panel = Handle::null();
+        m.toast_widget = Handle::null();
+        m.toast_bg = Handle::null();
+        m.surface_warmup = Handle::null();
+        m.money_widget = Handle::null();
+        m.weight_widget = Handle::null();
+        m.weight_icon = Handle::null();
+        m.resource_bg = Handle::null();
+        m.resource_edge.clear();
+        m.column_action = None;
+        m.pending = None;
+        m.pending_load = None;
+        m.pool = Default::default();
+        m.shared.menu_controller = Handle::null();
+        m.phone = Default::default();
+        m.setv = Default::default();
+        m.map = Default::default();
+        m.gsettings = Default::default();
         return;
     }
     tick(m, dt);
     report_unplaced(m);
     tour(m);
     if let Some(section) = DEV_OPEN.with(|c| c.borrow_mut().take()) {
-        if section == "off" {
+        if section == "off" || section == "close" {
             if m.open {
                 close(m);
             }
@@ -1986,13 +2066,61 @@ pub(super) fn open_centred(m: &mut Menu, initial: Option<&str>) -> bool {
 }
 /// The menu's and the wheel's frame (init.lua's onUpdate: Menu.update, then Wheel.update with the menu's state).
 pub(in crate::mechanics) fn tick_frame(dt: f32) {
-    let open = with(|m| {
+    let (open, pending_load) = with(|m| {
         update(m, f64::from(dt));
-        m.open
+        (m.open, m.pending_load.take())
     });
+    if let Some((index, handler)) = pending_load {
+        super::detach_session_handles();
+        rt::call(&handler, "LoadSavedGame", &[A::N(index as f64)]);
+        return;
+    }
     trace(if open { "menu end (open)" } else { "menu end" });
     super::menu_wheel::update(f64::from(dt), open);
     trace(if open { "wheel end (open)" } else { "wheel end" });
+}
+/// Release every VR menu and submodule game handle before world teardown (`Session/BeforeEnd`, `PlayerPuppet::OnDetach`,
+/// and right before `LoadSavedGame`) so no `gameItemData` / `UIInventoryItem` / `InventoryDataManagerV2` handle is dropped
+/// after `gameStatsSystem` has cleared.
+pub(in crate::mechanics) fn detach() {
+    super::menu_appearance::detach();
+    super::menu_frame::detach();
+    super::menu_wardrobe::detach();
+    super::menu_glamdoc::detach();
+    super::menu_vendor::detach();
+    super::menu_load::detach();
+    super::menu_save::detach();
+    super::menu_map::detach();
+    super::menu_gsettings::detach();
+    super::menu_crafting::detach();
+    if IN_MENU.with(|c| c.get()) {
+        return;
+    }
+    let old = {
+        let mut g = MENU.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = g.take() {
+            let lang_override = prev.lang_override.clone();
+            let volume = prev.volume;
+            let cap_on = prev.cap_on;
+            *g = Some(Menu {
+                glass_on: true,
+                column_offset: COL_HOME,
+                column_target: COL_HOME,
+                lang_override,
+                volume,
+                cap_on,
+                ..Default::default()
+            });
+            Some(prev)
+        } else {
+            None
+        }
+    };
+    if old.as_ref().is_some_and(|m| m.open) {
+        sp::native::<()>("VRMenuModOpen", &[Value::Bool(false)]);
+        capture(false);
+    }
+    drop(old);
 }
 /// The game is quitting (shutdown ran): what still holds the game's objects keeps them.
 static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

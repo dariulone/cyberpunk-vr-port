@@ -85,10 +85,18 @@ pub(crate) struct BuildOpts {
     pub build_dir: PathBuf,
     pub config: String,
     pub vs_instance: Option<String>,
+    pub fast: bool,
+    pub plugin_only: bool,
 }
 impl BuildOpts {
     pub(crate) fn parse(root: &Path, args: &[String]) -> R<(Self, Vec<String>)> {
-        let mut o = BuildOpts { build_dir: root.join(DEFAULT_BUILD_DIR), config: "Release".into(), vs_instance: std::env::var("CVR_VS_INSTANCE").ok() };
+        let mut o = BuildOpts {
+            build_dir: root.join(DEFAULT_BUILD_DIR),
+            config: "Release".into(),
+            vs_instance: std::env::var("CVR_VS_INSTANCE").ok(),
+            fast: false,
+            plugin_only: false,
+        };
         let mut rest = Vec::new();
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -96,6 +104,8 @@ impl BuildOpts {
                 "--build-dir" => o.build_dir = root.join(it.next().ok_or("--build-dir needs a value")?),
                 "--config" => o.config = it.next().ok_or("--config needs a value")?.clone(),
                 "--vs-instance" => o.vs_instance = Some(it.next().ok_or("--vs-instance needs a value")?.clone()),
+                "--fast" => o.fast = true,
+                "--plugin-only" => o.plugin_only = true,
                 _ => rest.push(a.clone()),
             }
         }
@@ -106,6 +116,7 @@ impl BuildOpts {
 /// The plugin built: the build tree configured first when it has no cache (the Rust build, the pinned SDK inside it),
 /// an existing tree's SDK checked against the pin.
 pub(crate) fn build(root: &Path, o: &BuildOpts) -> R<()> {
+    let want_profile = if o.fast { "release-fast" } else { "release" };
     let cache_file = o.build_dir.join("CMakeCache.txt");
     // a configure that stopped half way leaves a cache but no generated projects: done again
     let generated = o.build_dir.join("CMakeFiles\\generate.stamp").exists();
@@ -120,6 +131,12 @@ pub(crate) fn build(root: &Path, o: &BuildOpts) -> R<()> {
                 return Err(format!("the build tree's SDK ({sdk_dir}) is tree {}, not the pinned {SDK_TREE}", other.unwrap_or_else(|| "unknown".into())))
             }
         }
+        if cache_value(&cache, "CVR_RUST_PROFILE").as_deref() != Some(want_profile) {
+            println!("[build] switching CVR_RUST_PROFILE -> {want_profile}");
+            let mut cfg = Command::new("cmake");
+            cfg.arg("-S").arg(root).arg("-B").arg(&o.build_dir).arg(format!("-DCVR_RUST_PROFILE={want_profile}"));
+            run(&mut cfg, "cmake reconfigure profile")?;
+        }
     } else {
         // the SDK a half-made cache already names, else one inside the build tree
         let sdk_dir = fs::read_to_string(&cache_file)
@@ -128,7 +145,12 @@ pub(crate) fn build(root: &Path, o: &BuildOpts) -> R<()> {
             .map_or_else(|| o.build_dir.join("framework-src\\RED4ext.SDK"), PathBuf::from);
         sdk(root, &sdk_dir)?;
         let mut cfg = Command::new("cmake");
-        cfg.arg("-S").arg(root).arg("-B").arg(&o.build_dir).args(["-G", GENERATOR, "-A", "x64", "-DCVR_RUST_VRIK=ON"]);
+        cfg.arg("-S")
+            .arg(root)
+            .arg("-B")
+            .arg(&o.build_dir)
+            .args(["-G", GENERATOR, "-A", "x64", "-DCVR_RUST_VRIK=ON"])
+            .arg(format!("-DCVR_RUST_PROFILE={want_profile}"));
         cfg.arg(format!("-DCVR_RED4EXT_SDK_DIR={}", sdk_dir.display()));
         if let Some(vs) = &o.vs_instance {
             cfg.arg(format!("-DCMAKE_GENERATOR_INSTANCE={vs}"));
@@ -136,10 +158,13 @@ pub(crate) fn build(root: &Path, o: &BuildOpts) -> R<()> {
         println!("[build] configuring {}", o.build_dir.display());
         run(&mut cfg, "cmake configure")?;
     }
-    println!("[build] building cyberpunkvrport_stereo ({})", o.config);
+    println!("[build] building cyberpunkvrport_stereo ({}, rust={want_profile})", o.config);
     let mut b = Command::new("cmake");
     b.arg("--build").arg(&o.build_dir).args(["--config", &o.config, "--target", "cyberpunkvrport_stereo", "--", "/m", "/v:minimal"]);
     run(&mut b, "cmake build")?;
+    if o.plugin_only && o.build_dir.join(RELEASE_OUT).join(LOADER_DLL).exists() {
+        return Ok(());
+    }
     loader(root, o)
 }
 

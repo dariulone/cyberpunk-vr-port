@@ -15,7 +15,7 @@ use super::camera_math::cvr_camera_world_scale;
 use super::env::{g_VRBind, g_VRBoneCount, g_VRHeadBoneIdx, g_VRLocomotionState, g_isInVehicle, g_pSharedHands, log};
 use super::weapon_arm::cvr_anim_is_head_aim_weapon_active;
 use core::ffi::c_void;
-use cvr_body::cmath::{atan2, max};
+use cvr_body::cmath::{atan2, clamp, max, sqrt};
 use cvr_body::policy::{is_vrik_body_movement_allowed, is_vrik_pose_tier_allowed};
 use cvr_body::roomscale::{accepted_displacement, physical_velocity, LeadLimit, Movement, PhysicalWalkGate, Reason, Sample, Step};
 use cvr_body::vec2::{dot, finite, rotate, v2, Vec2};
@@ -95,6 +95,7 @@ extern "C" {
     fn cvr_cpp_pose_scene_tier() -> i32;
     fn cvr_cpp_pose_effective_cutscene_tier() -> i32;
     fn cvr_cpp_pose_heading_ready() -> bool;
+    fn cvr_cpp_pose_vehicle_state() -> i32;
 }
 
 /// The g_liveControls fields the roomscale and body-turn hooks read (src/Hooks/HookServices.cpp fills them).
@@ -162,6 +163,76 @@ struct State {
     head_led_body: cvr_body::dead_zones::BodyDeadZones,
     body_zones_origin: u64,
     body_zones_active: bool,
+    /// Post-cutscene/vehicle/workspot smooth recenter glide (Item #10A): absorbs accumulated physical head
+    /// displacement into `motion.consumed` over 0.35-0.55 s via cubic Hermite smoothstep on return to VRIK.
+    scene_or_vehicle_suspended: bool,
+    glide_active: bool,
+    glide_origin: u64,
+    glide_total: Vec2,
+    glide_elapsed: f32,
+    glide_duration: f32,
+    glide_last_us: u64,
+}
+impl State {
+    fn clear_glide(&mut self) {
+        self.glide_active = false;
+        self.glide_origin = 0;
+        self.glide_total = Vec2::default();
+        self.glide_elapsed = 0.0;
+        self.glide_duration = 0.0;
+        self.glide_last_us = 0;
+    }
+    #[allow(dead_code)]
+    fn arm_glide(&mut self, origin: u64, err: Vec2, scale: f32, now: u64) {
+        if origin == 0 || !finite(err) || !scale.is_finite() || scale <= 0.0 {
+            self.clear_glide();
+            return;
+        }
+        let dist_m = sqrt(dot(err, err)) * scale;
+        if dist_m <= 0.06 || dist_m >= 10.0 {
+            self.clear_glide();
+            return;
+        }
+        self.glide_active = true;
+        self.glide_origin = origin;
+        self.glide_total = err;
+        self.glide_elapsed = 0.0;
+        self.glide_duration = clamp(0.35 + 0.15 * dist_m, 0.35, 0.55);
+        self.glide_last_us = now;
+        log(&format!(
+            "[roomscale] post-scene recenter glide armed: err=({:.3},{:.3})m dist={:.3}m dur={:.2}s\n",
+            err.x * scale, err.y * scale, dist_m, self.glide_duration
+        ));
+    }
+    fn advance_glide(&mut self, origin: u64, now: u64) {
+        if !self.glide_active {
+            return;
+        }
+        if origin == 0 || origin != self.glide_origin || self.glide_duration <= 1e-4 {
+            self.clear_glide();
+            return;
+        }
+        if now <= self.glide_last_us {
+            return;
+        }
+        let dt = (((now - self.glide_last_us) as f64) * 1e-6).clamp(0.0, 0.05) as f32;
+        self.glide_last_us = now;
+        if dt <= 0.0 {
+            return;
+        }
+        let smoothstep = |u: f32| {
+            let u = clamp(u, 0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        let prev_s = smoothstep(self.glide_elapsed / self.glide_duration);
+        self.glide_elapsed = (self.glide_elapsed + dt).min(self.glide_duration);
+        let next_s = smoothstep(self.glide_elapsed / self.glide_duration);
+        let delta = self.glide_total * (next_s - prev_s);
+        self.motion.shift_consumed(origin, delta);
+        if self.glide_elapsed >= self.glide_duration {
+            self.clear_glide();
+        }
+    }
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     Mutex::new(State {
@@ -179,6 +250,13 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         head_led_body: cvr_body::dead_zones::BodyDeadZones::default(),
         body_zones_origin: 0,
         body_zones_active: false,
+        scene_or_vehicle_suspended: false,
+        glide_active: false,
+        glide_origin: 0,
+        glide_total: Vec2::default(),
+        glide_elapsed: 0.0,
+        glide_duration: 0.0,
+        glide_last_us: 0,
     })
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -336,7 +414,26 @@ pub unsafe extern "C" fn cvr_roomscale_move(backend: *mut c_void, displacement: 
             s.water_mode = water_mode;
         }
         let radius = controls().body_move_radius;
-        let step = s.motion.begin(&sample, now_us(), dt, cvr_camera_world_scale(), yaw, allowed, radius, strict);
+        let now = now_us();
+        let scale = cvr_camera_world_scale();
+        let step = s.motion.begin(&sample, now, dt, scale, yaw, allowed, radius, strict);
+        if step.reason == Reason::Suspended {
+            s.strict = false;
+            if is_scene_or_vehicle_suspend() {
+                s.scene_or_vehicle_suspended = true;
+                s.clear_glide();
+            }
+        } else if step.reason == Reason::Baseline {
+            // Do NOT shift `consumed` (`arm_glide`) on post-vehicle/cutscene resume: `Movement::begin`
+            // already resets `previous = sample.head` with `pending = 0`, so shifting `consumed` without
+            // moving the CCT capsule visibly drags the camera sideways on VRIK activation.
+            s.scene_or_vehicle_suspended = false;
+            s.clear_glide();
+        } else if step.reason == Reason::Applied || step.reason == Reason::Duplicate {
+            s.advance_glide(sample.origin, now);
+        } else if step.reason == Reason::Discontinuity {
+            s.clear_glide();
+        }
         // The bend tracker's walking mode: in strict mode a walk is the gate's walk, not every move of the head.
         let following = if strict { s.walk_gate.walking() } else { s.motion.following() };
         BODY_FOLLOWING.store(following, Ordering::Relaxed);
@@ -395,6 +492,7 @@ pub unsafe extern "C" fn cvr_roomscale_move(backend: *mut c_void, displacement: 
             step.world
         };
         s.motion.complete(&step, accepted, lead_limit);
+        s.advance_glide(sample.origin, now_us());
         completed_consumed = s.motion.consumed(sample.origin);
         // THE VISIBLE BODY'S DEAD ZONES (off by default): it stays in the world while the neck -- the capsule -- moves
         // under it, and is placed again only when the head leaves its zones. The neck's move is what the controller
@@ -663,6 +761,8 @@ pub unsafe extern "C" fn cvr_roomscale_set_player(player: usize) {
     MOVEMENT.store(0, Ordering::Release);
     let mut s = state();
     s.motion.reset();
+    s.scene_or_vehicle_suspended = false;
+    s.clear_glide();
     s.feedback = Vec2::default();
     s.feedback_z = 0.0;
     s.feedback_backend = 0;
@@ -709,8 +809,25 @@ pub unsafe extern "C" fn cvr_roomscale_gameplay_allowed() -> bool {
 unsafe fn on_foot_view_allowed() -> bool {
     (cvr_cpp_menu_mode() == 0 || cvr_cpp_lobby_world_shown()) && !cvr_cpp_device_cam_active() && !cvr_cpp_braindance_active()
 }
+unsafe fn is_scene_or_vehicle_suspend() -> bool {
+    let tier = cvr_cpp_pose_scene_tier();
+    let cut_tier = controls().cutscene_suspend_tier;
+    let veh_state = cvr_cpp_pose_vehicle_state();
+    g_isInVehicle
+        || veh_state == 4
+        || veh_state == 7
+        || (cut_tier > 0 && tier >= cut_tier)
+        || g_VRLocomotionState == 9
+        || cvr_cpp_ladder_active()
+        || cvr_cpp_braindance_active()
+        || cvr_cpp_device_cam_active()
+}
 unsafe fn physical_body_scope_enabled() -> bool {
+    let veh_state = cvr_cpp_pose_vehicle_state();
     !cvr_cpp_ladder_active()
+        && g_VRLocomotionState != 9
+        && veh_state != 4
+        && veh_state != 7
         && !g_pSharedHands.is_null()
         && !cvr_cpp_device_cam_active()
         && !cvr_cpp_braindance_active()
@@ -731,7 +848,12 @@ pub unsafe extern "C" fn cvr_roomscale_physical_body_allowed() -> bool {
 }
 #[no_mangle]
 pub unsafe extern "C" fn cvr_roomscale_pose_frame_allowed() -> bool {
-    on_foot_view_allowed() && !g_isInVehicle && is_vrik_pose_tier_allowed(cvr_cpp_pose_scene_tier(), cvr_cpp_pose_effective_cutscene_tier())
+    let veh_state = cvr_cpp_pose_vehicle_state();
+    on_foot_view_allowed()
+        && !g_isInVehicle
+        && veh_state != 4
+        && veh_state != 7
+        && is_vrik_pose_tier_allowed(cvr_cpp_pose_scene_tier(), cvr_cpp_pose_effective_cutscene_tier())
 }
 /// Keeps the offset when movement is disabled: dropping it would apply all distance already travelled a second time.
 #[no_mangle]
@@ -739,6 +861,13 @@ pub unsafe extern "C" fn cvr_roomscale_camera_consumed_at(origin: u64) -> Vec2 {
     let mut s = state();
     if !cvr_roomscale_gameplay_allowed() {
         s.motion.suspend();
+        s.strict = false;
+        if is_scene_or_vehicle_suspend() {
+            s.scene_or_vehicle_suspended = true;
+            s.clear_glide();
+        }
+    } else {
+        s.advance_glide(origin, now_us());
     }
     s.motion.consumed(origin)
 }
@@ -773,7 +902,7 @@ pub unsafe fn strict_tick_eye() -> Option<Vec2> {
     }
     let origin = cvr_cpp_xr_tracking_origin_serial();
     let s = state();
-    if !s.strict {
+    if !s.strict || !s.motion.is_active() {
         return None;
     }
     s.motion.tick_eye(origin)

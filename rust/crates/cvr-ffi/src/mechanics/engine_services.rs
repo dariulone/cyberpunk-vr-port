@@ -34,6 +34,7 @@ fn lobby_load(call: &mut Call) {
         }
     }
     rt::call(&callbacks, "RegisterCallback", &[n("Session/Ready"), A::H(&this), n("OnSessionReady")]);
+    rt::call(&callbacks, "RegisterCallback", &[n("Session/BeforeEnd"), A::H(&this), n("OnSessionBeforeEnd")]);
     call.skip();
 }
 /// OnAreaParameters / OnEnvironment: the loaded resource's exposure settings collected.
@@ -44,6 +45,11 @@ fn lobby_resource(call: &mut Call) {
 }
 fn lobby_session_ready(call: &mut Call) {
     native::<()>("VRLobbyExposureSet", &[Value::Float(0.0)]);
+    call.skip();
+}
+fn lobby_session_before_end(call: &mut Call) {
+    cvr_host::vlog!("[mechanics] Session/BeforeEnd: detaching cached session handles\n");
+    super::detach_session_handles();
     call.skip();
 }
 
@@ -72,6 +78,7 @@ pub(crate) const CLASSES: [ClassDef; 2] = [
             Method { name: "OnAreaParameters", sig: RESOURCE_EVENT, flags: CB, hook: lobby_resource },
             Method { name: "OnEnvironment", sig: RESOURCE_EVENT, flags: CB, hook: lobby_resource },
             Method { name: "OnSessionReady", sig: SESSION_EVENT, flags: CB, hook: lobby_session_ready },
+            Method { name: "OnSessionBeforeEnd", sig: SESSION_EVENT, flags: CB, hook: lobby_session_before_end },
         ],
     },
     ClassDef {
