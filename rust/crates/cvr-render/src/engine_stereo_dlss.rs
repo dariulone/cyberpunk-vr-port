@@ -647,6 +647,12 @@ unsafe extern "C" fn hooked_set_rr_options(
     let v = viewport_value(viewport as *const c_void);
     if !own_viewport(v) && v != crate::scope_dlss::VIEWPORT {
         copy_rr_options(s, options, v);
+        if !options.is_null() {
+            // SAFETY: non-null DlssdOptions passed by the engine.
+            if unsafe { (*options).mode } != 0 {
+                crate::foveated_rr::note_rr_active();
+            }
+        }
         debug_rr()[3] += 1;
     }
     let f: SetRrOptionsFn = fn_at(&SET_RR_OPTIONS).expect("hooked");
@@ -1614,6 +1620,9 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
 ) -> bool {
     // SAFETY: exports of the C++ half.
     let rr = feature == FEATURE_DLSS_RR;
+    if rr {
+        crate::foveated_rr::note_rr_active();
+    }
     let per_eye = unsafe {
         if rr {
             &CyberpunkVR_EngineStereoRrPerEye

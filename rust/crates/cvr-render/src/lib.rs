@@ -328,6 +328,8 @@ pub mod foveated_dlss;
 #[cfg(feature = "rust-build")]
 pub mod foveated_fsr;
 #[cfg(feature = "rust-build")]
+pub mod foveated_rr;
+#[cfg(feature = "rust-build")]
 pub mod swapchain;
 // The Rust hooks' registrations (formerly their CVR_HOOK lines).
 #[cfg(feature = "rust-build")]

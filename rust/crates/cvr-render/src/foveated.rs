@@ -33,6 +33,12 @@ pub fn peripheral_scale(mode: i32) -> f32 {
     const SCALES: [f32; 5] = [1.0, 1.0, 0.75, 0.5, 1.0 / 3.0];
     SCALES[mode.clamp(0, MAX_MODE) as usize]
 }
+/// Peripheral DLAA scale for DLSS Ray Reconstruction: RR's G-buffer denoiser scales with input pixels, so
+/// `scale=1.0` + centre crop would exceed native RR cost; Quality starts at 0.75 and Balanced at 0.60.
+pub fn rr_peripheral_scale(mode: i32) -> f32 {
+    const SCALES: [f32; 5] = [1.0, 0.75, 0.6, 0.5, 1.0 / 3.0];
+    SCALES[mode.clamp(0, MAX_MODE) as usize]
+}
 const DEFAULTS: Settings = Settings {
     mode: 0,
     width_percent: 70.0,
@@ -437,9 +443,11 @@ fn le_u32(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
 }
 
-/// Returns `true` when a PE image's `IMAGE_EXPORT_DIRECTORY.Name` is `"nvngx_dlss.dll"` (identifying DLSS Super
-/// Resolution across `nvngx_dlss.dll`, NGX OTA `.bin` modules, and custom overrides).
-pub fn pe_export_name_is_dlss_sr<'a>(mut read_at: impl FnMut(usize, usize) -> Option<&'a [u8]>) -> bool {
+/// Returns `true` when a PE image's `IMAGE_EXPORT_DIRECTORY.Name` equals `expected` (ASCII case-insensitive, NUL-terminated).
+pub fn pe_export_name_is<'a>(
+    mut read_at: impl FnMut(usize, usize) -> Option<&'a [u8]>,
+    expected: &[u8],
+) -> bool {
     let mut check = || -> Option<bool> {
         let dos = read_at(0, 64)?;
         if dos.len() < 64 || le_u16(dos, 0)? != 0x5A4D {
@@ -465,25 +473,85 @@ pub fn pe_export_name_is_dlss_sr<'a>(mut read_at: impl FnMut(usize, usize) -> Op
         }
         let name_rva = le_u32(exp, 12)? as usize;
         let image_size = size_of_image as usize;
-        if name_rva == 0 || name_rva >= image_size || (image_size - name_rva).min(64) < 15 {
+        let need = expected.len() + 1;
+        if name_rva == 0 || name_rva >= image_size || (image_size - name_rva).min(64) < need {
             return Some(false);
         }
-        let name = read_at(name_rva, 15)?;
-        Some(name.len() >= 15 && name[14] == 0 && name[..14].eq_ignore_ascii_case(b"nvngx_dlss.dll"))
+        let name = read_at(name_rva, need)?;
+        Some(name.len() >= need && name[expected.len()] == 0 && name[..expected.len()].eq_ignore_ascii_case(expected))
     };
     check().unwrap_or(false)
 }
 
-/// Returns `true` when `path` points to the game's shipped `\bin\x64\nvngx_dlss.dll`.
-pub fn is_shipped_game_dlss_path(path: &str) -> bool {
-    let suffix = b"\\bin\\x64\\nvngx_dlss.dll";
+/// Returns `true` when a PE image's `IMAGE_EXPORT_DIRECTORY.Name` is `"nvngx_dlss.dll"` (identifying DLSS Super
+/// Resolution across `nvngx_dlss.dll`, NGX OTA `.bin` modules, and custom overrides).
+pub fn pe_export_name_is_dlss_sr<'a>(read_at: impl FnMut(usize, usize) -> Option<&'a [u8]>) -> bool {
+    pe_export_name_is(read_at, b"nvngx_dlss.dll")
+}
+
+/// Returns `true` when a PE image's `IMAGE_EXPORT_DIRECTORY.Name` is `"nvngx_dlssd.dll"` (identifying DLSS Ray
+/// Reconstruction across `nvngx_dlssd.dll`, NGX OTA `.bin` modules, and custom overrides).
+pub fn pe_export_name_is_dlss_rr<'a>(read_at: impl FnMut(usize, usize) -> Option<&'a [u8]>) -> bool {
+    pe_export_name_is(read_at, b"nvngx_dlssd.dll")
+}
+
+fn path_ends_with_ci(path: &str, suffix: &[u8]) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= suffix.len()
         && bytes[bytes.len() - suffix.len()..].iter().zip(suffix).all(|(&a, &b)| {
-            (if a == b'/' { b'\\' } else { a }).eq_ignore_ascii_case(&b)
+            let a = if a == b'/' { b'\\' } else { a.to_ascii_lowercase() };
+            a == b
         })
 }
 
+/// Returns `true` when `path` points to the game's shipped `\bin\x64\nvngx_dlss.dll`.
+pub fn is_shipped_game_dlss_path(path: &str) -> bool {
+    path_ends_with_ci(path, b"\\bin\\x64\\nvngx_dlss.dll")
+}
+
+/// Returns `true` when `path` points to the game's shipped `\bin\x64\nvngx_dlssd.dll`.
+pub fn is_shipped_game_dlss_rr_path(path: &str) -> bool {
+    path_ends_with_ci(path, b"\\bin\\x64\\nvngx_dlssd.dll")
+}
+
+/// Adjusts a full-eye `ViewToClipMatrix` to match a cropped center sub-window `[source_x..source_x+input_w] x
+/// [source_y..source_y+input_h]` inside `render_w x render_h` so unprojecting cropped UV `[0,1]^2` produces the exact
+/// same view-space rays as the full eye. Detects row-vector (`clip = view * P`) vs column-vector (`clip = P * view`)
+/// automatically from the perspective divide entries `P[2][3]` and `P[3][2]`.
+pub fn crop_view_to_clip(orig: &[f32; 16], region: Region, render_w: u32, render_h: u32) -> [f32; 16] {
+    if render_w == 0 || render_h == 0 || region.input_w == 0 || region.input_h == 0 {
+        return *orig;
+    }
+    let rw = render_w as f64;
+    let rh = render_h as f64;
+    let cw = region.input_w as f64;
+    let ch = region.input_h as f64;
+    let cx = region.source_x as f64;
+    let cy = region.source_y as f64;
+    // Full-eye NDC (x_f, y_f) -> crop NDC (x_c, y_c):
+    //   u_f = (cx + u_c * cw) / rw, x_f = 2*u_f - 1  =>  x_c = x_f * (rw/cw) + (rw - 2*cx - cw) / cw
+    //   v_f = (cy + v_c * ch) / rh, y_f = 1 - 2*v_f  =>  y_c = y_f * (rh/ch) + (2*cy + ch - rh) / ch
+    let sx = (rw / cw) as f32;
+    let sy = (rh / ch) as f32;
+    let tx = ((rw - 2.0 * cx - cw) / cw) as f32;
+    let ty = ((2.0 * cy + ch - rh) / ch) as f32;
+    let mut out = *orig;
+    let col_vec = orig[3 * 4 + 2].abs() > 0.5 && orig[2 * 4 + 3].abs() < 0.5;
+    if col_vec {
+        // clip = S_crop * (P * view)
+        for c in 0..4 {
+            out[c] = orig[c] * sx + orig[3 * 4 + c] * tx;
+            out[4 + c] = orig[4 + c] * sy + orig[3 * 4 + c] * ty;
+        }
+    } else {
+        // clip = (view * P) * S_crop
+        for r in 0..4 {
+            out[r * 4] = orig[r * 4] * sx + orig[r * 4 + 3] * tx;
+            out[r * 4 + 1] = orig[r * 4 + 1] * sy + orig[r * 4 + 3] * ty;
+        }
+    }
+    out
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,6 +709,11 @@ mod tests {
         assert_eq!(peripheral_scale(2), 0.75);
         assert_eq!(peripheral_scale(1), 1.0);
         assert_eq!(peripheral_scale(0), 1.0);
+        assert!((rr_peripheral_scale(4) - (1.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(rr_peripheral_scale(3), 0.5);
+        assert_eq!(rr_peripheral_scale(2), 0.6);
+        assert_eq!(rr_peripheral_scale(1), 0.75);
+        assert_eq!(rr_peripheral_scale(0), 1.0);
 
         let mut high = DEFAULTS;
         high.mode = 9;
@@ -658,5 +731,76 @@ mod tests {
         }
         assert_eq!(parsed.mode, 4);
         assert!(settings_text(parsed).to_str().unwrap().contains("xr_foveated_dlss=4\n"));
+    }
+
+    #[test]
+    fn pe_export_name_and_shipped_path_identify_dlss_rr_overrides() {
+        let make_pe64 = |name: &[u8], exp_rva: u32, name_rva: u32| -> Vec<u8> {
+            let total = name_rva as usize + name.len();
+            let mut b = vec![0u8; total.max(0x280)];
+            b[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+            b[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            b[0x80..0x84].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+            b[0x80 + 20..0x80 + 22].copy_from_slice(&240u16.to_le_bytes());
+            b[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+            b[0x98 + 56..0x98 + 60].copy_from_slice(&(total as u32).to_le_bytes());
+            b[0x98 + 112..0x98 + 116].copy_from_slice(&exp_rva.to_le_bytes());
+            b[0x98 + 116..0x98 + 120].copy_from_slice(&40u32.to_le_bytes());
+            if (exp_rva as usize) + 16 <= b.len() {
+                b[exp_rva as usize + 12..exp_rva as usize + 16].copy_from_slice(&name_rva.to_le_bytes());
+            }
+            if (name_rva as usize) + name.len() <= b.len() {
+                b[name_rva as usize..name_rva as usize + name.len()].copy_from_slice(name);
+            }
+            b
+        };
+        let check_rr = |b: &[u8]| pe_export_name_is_dlss_rr(|off, len| b.get(off..off.checked_add(len)?));
+        assert!(check_rr(&make_pe64(b"nvngx_dlssd.dll\0", 0x200, 0x240)));
+        assert!(check_rr(&make_pe64(b"NVNGX_DLSSD.DLL\0", 0x200, 0x240)));
+        assert!(!check_rr(&make_pe64(b"nvngx_dlss.dll\0", 0x200, 0x240)));
+        assert!(is_shipped_game_dlss_rr_path(r"C:\Games\Cyberpunk 2077\bin\x64\nvngx_dlssd.dll"));
+        assert!(!is_shipped_game_dlss_rr_path(r"C:\ProgramData\NVIDIA\NGX\models\dlssd\versions\20318480\files\160_E658700.bin"));
+    }
+
+    #[test]
+    fn crop_view_to_clip_matches_full_eye_subfrustum_for_both_conventions() {
+        let (l, r, b, t, n) = (-1.439f32, 0.902f32, -1.390f32, 0.965f32, 0.02f32);
+        let p_row: [f32; 16] = [
+            2.0 / (r - l), 0.0, 0.0, 0.0,
+            0.0, 2.0 / (t - b), 0.0, 0.0,
+            -(r + l) / (r - l), -(t + b) / (t - b), 0.0, 1.0,
+            0.0, 0.0, n, 0.0,
+        ];
+        let mut p_col = [0.0f32; 16];
+        for i in 0..4 {
+            for j in 0..4 {
+                p_col[i * 4 + j] = p_row[j * 4 + i];
+            }
+        }
+        let region = Region { x: 1195, y: 664, width: 757, height: 783, source_x: 693, source_y: 385, input_w: 439, input_h: 454 };
+        let (rw, rh) = (1480u32, 1489u32);
+        let c_row = crop_view_to_clip(&p_row, region, rw, rh);
+        let c_col = crop_view_to_clip(&p_col, region, rw, rh);
+        for &(u_c, v_c) in &[(0.0f32, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.37, 0.61)] {
+            let u_f = (region.source_x as f32 + u_c * region.input_w as f32) / rw as f32;
+            let v_f = (region.source_y as f32 + v_c * region.input_h as f32) / rh as f32;
+            let ndc_fx = 2.0 * u_f - 1.0;
+            let ndc_fy = 1.0 - 2.0 * v_f;
+            let z = 5.0f32;
+            let vx = (ndc_fx * (r - l) * 0.5 + (r + l) * 0.5) * z;
+            let vy = (ndc_fy * (t - b) * 0.5 + (t + b) * 0.5) * z;
+            let cx_r = vx * c_row[0] + vy * c_row[4] + z * c_row[8] + c_row[12];
+            let cy_r = vx * c_row[1] + vy * c_row[5] + z * c_row[9] + c_row[13];
+            let cw_r = vx * c_row[3] + vy * c_row[7] + z * c_row[11] + c_row[15];
+            let exp_x = 2.0 * u_c - 1.0;
+            let exp_y = 1.0 - 2.0 * v_c;
+            assert!((cx_r / cw_r - exp_x).abs() < 1e-4, "row x: {} vs {}", cx_r / cw_r, exp_x);
+            assert!((cy_r / cw_r - exp_y).abs() < 1e-4, "row y: {} vs {}", cy_r / cw_r, exp_y);
+            let cx_c = c_col[0] * vx + c_col[1] * vy + c_col[2] * z + c_col[3];
+            let cy_c = c_col[4] * vx + c_col[5] * vy + c_col[6] * z + c_col[7];
+            let cw_c = c_col[12] * vx + c_col[13] * vy + c_col[14] * z + c_col[15];
+            assert!((cx_c / cw_c - exp_x).abs() < 1e-4, "col x: {} vs {}", cx_c / cw_c, exp_x);
+            assert!((cy_c / cw_c - exp_y).abs() < 1e-4, "col y: {} vs {}", cy_c / cw_c, exp_y);
+        }
     }
 }
