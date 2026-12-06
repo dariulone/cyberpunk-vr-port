@@ -6,7 +6,7 @@
 //! its four nearest texels (sharp without ringing), the two blended over a soft edge. The shader stays HLSL, compiled
 //! at first use as the C++ did.
 use core::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use cvr_host::log;
 use windows::core::{Interface, PCSTR};
@@ -323,10 +323,6 @@ fn texture(device: &ID3D12Device, w: u32, h: u32, format: DXGI_FORMAT) -> Option
     unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut r) }.ok()?;
     r
 }
-/// The HLSL the Rust shaders replaced, compiled by FXC (CVR_SHADER_HLSL).
-fn hlsl(entry: &core::ffi::CStr) -> Option<ID3DBlob> {
-    compile_source(SHADER, entry)
-}
 /// A compute entry of `source` compiled by FXC.
 fn compile_source(source: &str, entry: &core::ffi::CStr) -> Option<ID3DBlob> {
     let (mut code, mut error): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
@@ -359,14 +355,48 @@ fn compile_source(source: &str, entry: &core::ffi::CStr) -> Option<ID3DBlob> {
     }
     code
 }
-/// Both `Prepare` and `Composite` compile from the HLSL above until `foveated_*_cs.dxil` are regenerated
-/// (`cargo xtask shaders`) with reactive/transparency resampling, output-origin offset, and boundary-edge feathering.
+/// Cached FXC bytecode for `Prepare`, `Composite`, and `Merge` so toggling, resize, or re-init never re-runs `D3DCompile`.
+static PREPARE_DXBC: OnceLock<Vec<u8>> = OnceLock::new();
+static COMPOSITE_DXBC: OnceLock<Vec<u8>> = OnceLock::new();
+static MERGE_DXBC: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn cached_hlsl_bytecode(
+    cache: &'static OnceLock<Vec<u8>>,
+    source: &str,
+    entry: &core::ffi::CStr,
+) -> Option<&'static [u8]> {
+    if let Some(cached) = cache.get() {
+        return Some(cached.as_slice());
+    }
+    let blob = compile_source(source, entry)?;
+    // SAFETY: live ID3DBlob returned by D3DCompile.
+    let (ptr, len) = unsafe { (blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    // SAFETY: non-null, non-empty buffer owned by live ID3DBlob.
+    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let _ = cache.set(slice.to_vec());
+    cache.get().map(|v| v.as_slice())
+}
+
+/// Both `Prepare` and `Composite` compile once from the HLSL above (bytecode cached in `OnceLock`) until
+/// `foveated_*_cs.dxil` are regenerated (`cargo xtask shaders`) with reactive/transparency resampling, output-origin
+/// offset, and boundary-edge feathering.
 fn compile(device: &ID3D12Device, root: &ID3D12RootSignature, entry: &core::ffi::CStr) -> Option<ID3D12PipelineState> {
-    let code = crate::dxil::Code::Hlsl(hlsl(entry)?);
+    let cache = match entry.to_bytes() {
+        b"Prepare" => &PREPARE_DXBC,
+        b"Composite" => &COMPOSITE_DXBC,
+        _ => return None,
+    };
+    let bytes = cached_hlsl_bytecode(cache, SHADER, entry)?;
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: the same pointer without an AddRef; the field is ManuallyDrop.
         pRootSignature: unsafe { core::mem::transmute_copy(root) },
-        CS: code.bytecode(),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr() as *const c_void,
+            BytecodeLength: bytes.len(),
+        },
         ..Default::default()
     };
     // SAFETY: the live device and a description whose pointers outlive the call.
@@ -991,12 +1021,14 @@ impl MergeState {
                 .ok()
         };
         let Some(root) = root else { return false };
-        let Some(code) = compile_source(MERGE_SHADER, c"Merge") else { return false };
-        let code = crate::dxil::Code::Hlsl(code);
+        let Some(bytes) = cached_hlsl_bytecode(&MERGE_DXBC, MERGE_SHADER, c"Merge") else { return false };
         let pso = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             // SAFETY: the same pointer without an AddRef; the field is ManuallyDrop.
             pRootSignature: unsafe { core::mem::transmute_copy(&root) },
-            CS: code.bytecode(),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr() as *const c_void,
+                BytecodeLength: bytes.len(),
+            },
             ..Default::default()
         };
         // SAFETY: the live device and a description whose pointers outlive the call.

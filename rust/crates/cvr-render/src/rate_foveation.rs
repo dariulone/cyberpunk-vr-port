@@ -348,7 +348,36 @@ mod frame {
         image: usize,
     }
     static MARKS: Mutex<Option<FastMap<usize, Mark>>> = Mutex::new(None);
-    static MARKED: AtomicU32 = AtomicU32::new(0);
+    /// Lock-free fast-path for the currently marked VRS-image command list:
+    /// `0` = none, `list_ptr` = single active marked list, `usize::MAX` = 2+ marked lists.
+    static MARKED_LIST: AtomicUsize = AtomicUsize::new(0);
+
+    fn sync_marked_list(marks: &FastMap<usize, Mark>) {
+        let next = match marks.len() {
+            0 => 0,
+            1 => *marks.keys().next().unwrap_or(&0),
+            _ => usize::MAX,
+        };
+        MARKED_LIST.store(next, Release);
+    }
+
+    fn may_be_marked(list: *mut c_void) -> bool {
+        let ml = MARKED_LIST.load(Acquire);
+        ml != 0 && (ml == usize::MAX || ml == list as usize)
+    }
+
+    /// Clears any pending VRS-image mark on `list` when the list is `Reset()` (never on `ClearState()`).
+    pub fn clear_mark(list: *mut c_void) {
+        if list.is_null() || internal() || !may_be_marked(list) {
+            return;
+        }
+        let mut guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(marks) = guard.as_mut() {
+            if marks.remove(&(list as usize)).is_some() {
+                sync_marked_list(marks);
+            }
+        }
+    }
 
     /// UAV slots for the engine's images: one is rewritten only when a sixteenth new image arrives.
     const SLOTS: usize = 16;
@@ -423,7 +452,7 @@ mod frame {
             unsafe { log_image_barriers(list, count, barriers) };
         }
         let image = IMAGE.load(Relaxed);
-        if image == 0 || (!WANTED.load(Relaxed) && MARKED.load(Relaxed) == 0) {
+        if image == 0 || (!WANTED.load(Relaxed) && MARKED_LIST.load(Acquire) == 0) {
             return;
         }
         for i in 0..count as usize {
@@ -446,7 +475,7 @@ mod frame {
                 Some(mark) => mark.state = t.StateAfter,
                 None if WANTED.load(Relaxed) && !split && t.StateAfter == D3D12_RESOURCE_STATE_UNORDERED_ACCESS => {
                     marks.insert(list as usize, Mark { state: t.StateAfter, blocked: false, image });
-                    MARKED.fetch_add(1, Relaxed);
+                    sync_marked_list(marks);
                 }
                 None => {}
             }
@@ -492,7 +521,7 @@ mod frame {
     /// # Safety
     /// `groups` holds `count` groups.
     pub unsafe fn note_enhanced(list: *mut c_void, count: u32, groups: *const D3D12_BARRIER_GROUP) {
-        if MARKED.load(Relaxed) == 0 || groups.is_null() || internal() {
+        if !may_be_marked(list) || groups.is_null() || internal() {
             return;
         }
         let image = IMAGE.load(Relaxed);
@@ -525,7 +554,14 @@ mod frame {
 
     /// A draw on `list`: one recorded after the image's write on the list that wrote it reads the image unfoveated.
     pub fn note_draw(list: *mut c_void) {
-        if MARKED.load(Relaxed) == 0 || internal() {
+        let ml = MARKED_LIST.load(Acquire);
+        if ml == 0 || internal() {
+            return;
+        }
+        if ml != usize::MAX {
+            if ml == list as usize {
+                count(4);
+            }
             return;
         }
         let guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
@@ -536,15 +572,20 @@ mod frame {
 
     /// Before the list's Close: the pass at its end when its dispatch wrote the image.
     pub fn before_close(list: *mut c_void) {
-        if MARKED.load(Relaxed) == 0 || internal() {
+        if !may_be_marked(list) || internal() {
             return;
         }
         let mark = {
             let mut guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
-            guard.as_mut().and_then(|m| m.remove(&(list as usize)))
+            guard.as_mut().and_then(|marks| {
+                let removed = marks.remove(&(list as usize));
+                if removed.is_some() {
+                    sync_marked_list(marks);
+                }
+                removed
+            })
         };
         let Some(mark) = mark else { return };
-        MARKED.fetch_sub(1, Relaxed);
         if mark.blocked {
             count(1);
             return;

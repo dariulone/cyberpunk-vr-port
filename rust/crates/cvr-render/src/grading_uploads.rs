@@ -383,11 +383,7 @@ unsafe fn seq_copy(seq: &AtomicU32, dst: *mut u8, src: *const c_void, n: usize) 
     seq.fetch_add(1, SeqCst);
 }
 unsafe fn optics_shadow_snapshot(t: &Thread, size: u32, src: *const c_void) {
-    if CyberpunkVR_OpticsDataProbe.load(Relaxed) == 0
-        || src.is_null()
-        || size != 928
-        || t.work != t.base + PREPARE_SCENE_NODE_WORK_RVA
-    {
+    if t.work != t.base + PREPARE_SCENE_NODE_WORK_RVA {
         return;
     }
     let side = optics_side(t);
@@ -454,6 +450,9 @@ pub unsafe extern "C" fn cvr_grading_optics_grade_snapshot(src: *const c_void) {
 /// The shadow setup (928 bytes at PrepareSceneRendering) per side, with the data probe on.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_grading_optics_shadow_snapshot(size: u32, src: *const c_void) {
+    if CyberpunkVR_OpticsDataProbe.load(Relaxed) == 0 || src.is_null() || size != 928 {
+        return;
+    }
     optics_shadow_snapshot(&Thread::now(), size, src);
 }
 

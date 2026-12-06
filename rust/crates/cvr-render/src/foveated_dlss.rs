@@ -297,11 +297,24 @@ const PRESET_KEYS: [&CStr; 6] = [
 
 // ---- the objects a command list keeps alive (Owned) ----------------------------------------------------------------
 
+/// Reusable timestamp query heap + readback buffer so 6 Hz sampling never hits WDDM alloc/free.
+struct TimerSlot {
+    device_raw: usize,
+    device: ID3D12Device,
+    queries: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+    in_use: AtomicBool,
+}
+// SAFETY: free-threaded D3D12 objects; only one in-flight Timed owns a slot at a time via `in_use`.
+unsafe impl Send for TimerSlot {}
+unsafe impl Sync for TimerSlot {}
+
+const TIMER_POOL_SIZE: usize = 4;
+static TIMER_POOL: Mutex<Vec<std::sync::Arc<TimerSlot>>> = Mutex::new(Vec::new());
+
 /// GPU timestamps around a call: read back when the last reference goes (the list has run).
 struct Timed {
-    device: ID3D12Device,
-    queries: Option<ID3D12QueryHeap>,
-    readback: Option<ID3D12Resource>,
+    slot: std::sync::Arc<TimerSlot>,
     frequency: AtomicU64,
     count: AtomicU32,
     native: bool,
@@ -310,42 +323,39 @@ impl Drop for Timed {
     fn drop(&mut self) {
         let f = self.frequency.load(SeqCst);
         let count = self.count.load(SeqCst);
-        // SAFETY: our own device and readback buffer.
+        // SAFETY: our own device and readback buffer; GPU is done before Owned drops.
         unsafe {
-            if f == 0 || count == 0 || self.device.GetDeviceRemovedReason().is_err() {
-                return;
-            }
-            let Some(readback) = self.readback.as_ref() else {
-                return;
-            };
-            let mut data = core::ptr::null_mut();
-            let range = D3D12_RANGE {
-                Begin: 0,
-                End: count as usize * 8,
-            };
-            if readback.Map(0, Some(&range), Some(&mut data)).is_err() || data.is_null() {
-                return;
-            }
-            let ticks = core::slice::from_raw_parts(data as *const u64, count as usize);
-            let mut valid = true;
-            for i in 1..count as usize {
-                valid &= ticks[i] >= ticks[i - 1] && ticks[i] - ticks[i - 1] < f;
-            }
-            if valid {
-                let ms =
-                    |a: usize, b: usize| ((ticks[b] - ticks[a]) as f64 * 1000.0 / f as f64) as f32;
-                let mut s = stats();
-                if self.native {
-                    s.native_ms = ms(0, 1);
-                } else {
-                    s.peripheral_ms = ms(0, 1);
-                    s.foveated_ms = ms(1, 2);
-                    s.total_ms = ms(0, 3);
+            if f != 0 && count != 0 && self.slot.device.GetDeviceRemovedReason().is_ok() {
+                let mut data = core::ptr::null_mut();
+                let range = D3D12_RANGE {
+                    Begin: 0,
+                    End: count as usize * 8,
+                };
+                if self.slot.readback.Map(0, Some(&range), Some(&mut data)).is_ok() && !data.is_null() {
+                    let ticks = core::slice::from_raw_parts(data as *const u64, count as usize);
+                    let mut valid = true;
+                    for i in 1..count as usize {
+                        valid &= ticks[i] >= ticks[i - 1] && ticks[i] - ticks[i - 1] < f;
+                    }
+                    if valid {
+                        let ms = |a: usize, b: usize| {
+                            ((ticks[b] - ticks[a]) as f64 * 1000.0 / f as f64) as f32
+                        };
+                        let mut s = stats();
+                        if self.native {
+                            s.native_ms = ms(0, 1);
+                        } else {
+                            s.peripheral_ms = ms(0, 1);
+                            s.foveated_ms = ms(1, 2);
+                            s.total_ms = ms(0, 3);
+                        }
+                    }
+                    let none = D3D12_RANGE::default();
+                    self.slot.readback.Unmap(0, Some(&none));
                 }
             }
-            let none = D3D12_RANGE::default();
-            readback.Unmap(0, Some(&none));
         }
+        self.slot.in_use.store(false, Release);
     }
 }
 
@@ -387,10 +397,15 @@ impl Drop for State {
         let now_ms = tick();
         let present = PRESENT_SEQ.load(SeqCst);
         let mut retired = RETIRED.lock().unwrap_or_else(|p| p.into_inner());
+        let mut added = false;
         for &handle in &self.handles {
             if let (false, Some(release)) = (handle.is_null(), self.release) {
                 retired.push((release as usize, handle as usize, now_ms, present));
+                added = true;
             }
+        }
+        if added {
+            HAS_RETIRED.store(true, Release);
         }
     }
 }
@@ -597,7 +612,9 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 static NEXT_INSTALL: AtomicU64 = AtomicU64::new(0);
 static LAST_CALL: AtomicU64 = AtomicU64::new(0);
 static TIMINGS: Mutex<Option<FastMap<usize, Vec<Ref>>>> = Mutex::new(None);
+static HAS_TIMINGS: AtomicBool = AtomicBool::new(false);
 static RETIRED: Mutex<Vec<(usize, usize, u64, u64)>> = Mutex::new(Vec::new());
+static HAS_RETIRED: AtomicBool = AtomicBool::new(false);
 thread_local! {
     /// The port's own NGX calls pass straight through.
     static INTERNAL: Cell<bool> = const { Cell::new(false) };
@@ -623,86 +640,114 @@ fn node_pose() -> NodePose {
 
 // ---- the timings --------------------------------------------------------------------------------------------------
 
-/// One call in thirty gets timestamps; timing must not become a per-frame allocator load.
+/// One call in thirty gets timestamps from a tiny pre-allocated pool (zero per-sample WDDM allocations).
 unsafe fn timer(list: &ID3D12GraphicsCommandList, native: bool) -> Option<Ref> {
     if CALLS.load(SeqCst) % 30 != 0 || (native && ACTIVE.load(SeqCst) == 0) {
         return None;
     }
-    // SAFETY: the recording list and the objects made here.
+    // SAFETY: the recording list and the pooled D3D12 objects.
     unsafe {
         let mut device: Option<ID3D12Device> = None;
         list.GetDevice(&mut device).ok()?;
         let device = device?;
-        let query = D3D12_QUERY_HEAP_DESC {
-            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-            Count: 4,
-            NodeMask: 0,
+        let device_raw = device.as_raw() as usize;
+        let slot = {
+            let mut pool = TIMER_POOL.lock().unwrap_or_else(|p| p.into_inner());
+            if pool.first().is_some_and(|s| s.device_raw != device_raw) {
+                pool.clear();
+            }
+            if let Some(existing) = pool
+                .iter()
+                .find(|s| s.in_use.compare_exchange(false, true, AcqRel, Relaxed).is_ok())
+            {
+                existing.clone()
+            } else if pool.len() < TIMER_POOL_SIZE {
+                let query = D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: 4,
+                    NodeMask: 0,
+                };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 32,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_READBACK,
+                    ..Default::default()
+                };
+                let mut queries: Option<ID3D12QueryHeap> = None;
+                let mut readback: Option<ID3D12Resource> = None;
+                device.CreateQueryHeap(&query, &mut queries).ok()?;
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut readback,
+                    )
+                    .ok()?;
+                let s = std::sync::Arc::new(TimerSlot {
+                    device_raw,
+                    device,
+                    queries: queries?,
+                    readback: readback?,
+                    in_use: AtomicBool::new(true),
+                });
+                pool.push(s.clone());
+                s
+            } else {
+                return None;
+            }
         };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: 32,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_READBACK,
-            ..Default::default()
-        };
-        let mut queries: Option<ID3D12QueryHeap> = None;
-        let mut readback: Option<ID3D12Resource> = None;
-        let made = device.CreateQueryHeap(&query, &mut queries).is_ok()
-            && device
-                .CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    None,
-                    &mut readback,
-                )
-                .is_ok();
         let t = Ref::new(Payload::Timed(Timed {
-            device,
-            queries,
-            readback,
+            slot,
             frequency: AtomicU64::new(0),
             count: AtomicU32::new(0),
             native,
         }));
-        if !made || !keep(list, &t) {
+        if !keep(list, &t) {
             return None;
         }
-        list.EndQuery(t.timed().queries.as_ref()?, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        list.EndQuery(&t.timed().slot.queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
         Some(t)
     }
 }
 unsafe fn stamp(list: &ID3D12GraphicsCommandList, t: &Option<Ref>, index: u32) {
-    if let Some(q) = t.as_ref().and_then(|t| t.timed().queries.as_ref()) {
+    if let Some(t) = t.as_ref() {
         // SAFETY: the recording list.
-        unsafe { list.EndQuery(q, D3D12_QUERY_TYPE_TIMESTAMP, index) };
+        unsafe { list.EndQuery(&t.timed().slot.queries, D3D12_QUERY_TYPE_TIMESTAMP, index) };
     }
 }
 unsafe fn finish_timer(list: &ID3D12GraphicsCommandList, t: Option<Ref>, count: u32) {
     let Some(t) = t else { return };
     let timed = t.timed();
     timed.count.store(count, SeqCst);
-    if let (Some(q), Some(r)) = (timed.queries.as_ref(), timed.readback.as_ref()) {
-        // SAFETY: the recording list.
-        unsafe { list.ResolveQueryData(q, D3D12_QUERY_TYPE_TIMESTAMP, 0, count, r, 0) };
+    // SAFETY: the recording list.
+    unsafe {
+        list.ResolveQueryData(
+            &timed.slot.queries,
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            0,
+            count,
+            &timed.slot.readback,
+            0,
+        );
     }
     let mut timings = TIMINGS.lock().unwrap_or_else(|p| p.into_inner());
-    timings
-        .get_or_insert_with(cvr_host::fast::fast_map)
-        .entry(list.as_raw() as usize)
-        .or_default()
-        .push(t);
+    let map = timings.get_or_insert_with(cvr_host::fast::fast_map);
+    map.entry(list.as_raw() as usize).or_default().push(t);
+    HAS_TIMINGS.store(true, Release);
 }
 
 // ---- the evaluate ---------------------------------------------------------------------------------------------------
@@ -1895,58 +1940,67 @@ pub unsafe extern "C" fn cvr_foveated_dlss_status(out: *mut Status) {
 #[no_mangle]
 pub extern "C" fn cvr_foveated_dlss_tick() {
     foveated::cvr_foveated_update_settings();
+    let now_ms = tick();
     let slots_available = (0..MAX_MODULES)
         .any(|s| !SLOT_INSTALLED[s].load(SeqCst) && SLOT_ATTEMPT[s].load(SeqCst) < INSTALL_ATTEMPTS);
     if (!INSTALLED.load(SeqCst) || CALLS.load(SeqCst) == 0)
         && slots_available
-        && tick() >= NEXT_INSTALL.load(SeqCst)
+        && now_ms >= NEXT_INSTALL.load(SeqCst)
     {
-        NEXT_INSTALL.store(tick() + 2000, SeqCst);
+        NEXT_INSTALL.store(now_ms + 2000, SeqCst);
         install();
     }
-    let g = core();
-    let now_ms = tick();
     let present = PRESENT_SEQ.fetch_add(1, SeqCst) + 1;
-    let mut ready = Vec::new();
-    {
-        let mut retired = RETIRED.lock().unwrap_or_else(|p| p.into_inner());
-        let mut keep = Vec::new();
-        for entry in retired.drain(..) {
-            if now_ms.saturating_sub(entry.2) >= 1000 && present.saturating_sub(entry.3) >= 12 {
-                ready.push((entry.0, entry.1));
-            } else {
-                keep.push(entry);
+    if HAS_RETIRED.load(Acquire) {
+        let mut ready = Vec::new();
+        {
+            let mut retired = RETIRED.lock().unwrap_or_else(|p| p.into_inner());
+            let mut keep = Vec::new();
+            for entry in retired.drain(..) {
+                if now_ms.saturating_sub(entry.2) >= 1000 && present.saturating_sub(entry.3) >= 12 {
+                    ready.push((entry.0, entry.1));
+                } else {
+                    keep.push(entry);
+                }
             }
+            *retired = keep;
+            HAS_RETIRED.store(!retired.is_empty(), Release);
         }
-        *retired = keep;
-    }
-    if !ready.is_empty() {
-        let _recursion = Recursion::new();
-        let _ngx = NGX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        for (release, handle) in ready {
-            use windows_sys::Win32::System::LibraryLoader::{
-                GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            };
-            let mut module = core::ptr::null_mut();
-            // SAFETY: an address query; the release only while its module is still loaded.
-            unsafe {
-                if GetModuleHandleExW(
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                    release as *const u16,
-                    &mut module,
-                ) != 0
-                {
-                    core::mem::transmute::<usize, ReleaseFn>(release)(handle as *mut c_void);
+        if !ready.is_empty() {
+            let _recursion = Recursion::new();
+            let _ngx = NGX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            for (release, handle) in ready {
+                use windows_sys::Win32::System::LibraryLoader::{
+                    GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                };
+                let mut module = core::ptr::null_mut();
+                // SAFETY: an address query; the release only while its module is still loaded.
+                unsafe {
+                    if GetModuleHandleExW(
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                            | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                        release as *const u16,
+                        &mut module,
+                    ) != 0
+                    {
+                        core::mem::transmute::<usize, ReleaseFn>(release)(handle as *mut c_void);
+                    }
                 }
             }
         }
     }
     static NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
-    if tick() >= NEXT_REPORT.load(SeqCst) {
-        NEXT_REPORT.store(tick() + 500, SeqCst);
-        publish(&g);
+    if now_ms >= NEXT_REPORT.load(SeqCst) {
+        let guard = match CORE.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(g) = guard {
+            NEXT_REPORT.store(now_ms + 500, SeqCst);
+            publish(&g);
+        }
     }
 }
 
@@ -1960,16 +2014,18 @@ pub unsafe extern "C" fn cvr_foveated_dlss_before_submit(
     count: u32,
     lists: *const *mut c_void,
 ) {
-    if lists.is_null() {
+    if count == 0 || lists.is_null() || !HAS_TIMINGS.load(Acquire) {
         return;
     }
     let mut timings = TIMINGS.lock().unwrap_or_else(|p| p.into_inner());
     let Some(map) = timings.as_mut() else { return };
     let mut frequency = 0u64;
+    let mut removed = false;
     // SAFETY: the caller's array and queue.
     unsafe {
         for &list in core::slice::from_raw_parts(lists, count as usize) {
             if let Some(found) = map.remove(&(list as usize)) {
+                removed = true;
                 if frequency == 0 {
                     if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
                         frequency = q.GetTimestampFrequency().unwrap_or(0);
@@ -1981,19 +2037,34 @@ pub unsafe extern "C" fn cvr_foveated_dlss_before_submit(
             }
         }
     }
+    if removed {
+        HAS_TIMINGS.store(!map.is_empty(), Release);
+    }
 }
 
 /// ResetList: a list reset before it was submitted takes its timings with it.
 #[no_mangle]
 pub extern "C" fn cvr_foveated_dlss_reset_list(list: *mut c_void) {
+    if !HAS_TIMINGS.load(Acquire) {
+        return;
+    }
     let mut timings = TIMINGS.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(map) = timings.as_mut() {
-        map.remove(&(list as usize));
+        if map.remove(&(list as usize)).is_some() {
+            HAS_TIMINGS.store(!map.is_empty(), Release);
+        }
     }
 }
 
 #[no_mangle]
 pub extern "C" fn cvr_foveated_dlss_shutdown() {
-    let mut g = core();
-    g.views = [None, None];
+    {
+        let mut g = core();
+        g.views = [None, None];
+    }
+    if let Some(map) = TIMINGS.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        map.clear();
+    }
+    HAS_TIMINGS.store(false, Release);
+    TIMER_POOL.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }

@@ -239,6 +239,7 @@ pub unsafe extern "system" fn reset(list: List, allocator: *mut c_void, pso: *mu
             cvr_pair_probe_reset(list);
             cvr_lh_list_reset(4, list, allocator, pso, caller, false);
             cvr_vrs_reset(list, e.head[head::SHADING_RATE] != 0, pso);
+            crate::rate_foveation::clear_mark(list);
             cvr_optics_list_reset(list);
             cvr_optics_source_list_reset(list);
             cvr_optics_camera_list_reset(list);
