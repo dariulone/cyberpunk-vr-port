@@ -679,10 +679,47 @@ fn registered_source(handle: u32, size: u32) -> *mut c_void {
     resource as *mut c_void
 }
 
-/// True when `BufUpload` handle `handle` is a registered CBV whose GPU buffer holds at least `size` bytes.
+/// True when `BufUpload` handle `handle` is a registered D3D12 CBV whose 256-byte-aligned GPU slot holds at least `size` bytes.
 #[cfg(feature = "rust-build")]
 pub(crate) fn registered_cbv_fits(handle: u32, size: u32) -> bool {
-    !registered_source(handle, size).is_null()
+    use cvr_engine::stack::{read, read_value};
+    static IMAGE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut game = IMAGE_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    if game == 0 {
+        game = cvr_engine::code::image_base() as u64;
+        if game != 0 {
+            IMAGE_BASE.store(game, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if game == 0 || handle == 0 || handle > 0x100000 || size == 0 || size > 65536 {
+        return false;
+    }
+    let Some(registry) = read_value::<u64>(game.wrapping_add(0x3BCDCA8)) else {
+        return false;
+    };
+    let offset = (handle as u64 - 1) * 0xB0;
+    if registry == 0 || registry > u64::MAX - 0x5C0B18 - offset {
+        return false;
+    }
+    let mut record = [0u8; 32];
+    if !read(registry + offset + 0x5C0AF8, &mut record) {
+        return false;
+    }
+    let bytes = u32::from_le_bytes(record[0..4].try_into().unwrap());
+    let address = u64::from_le_bytes(record[8..16].try_into().unwrap());
+    let resource = u64::from_le_bytes(record[16..24].try_into().unwrap());
+    let aligned = bytes.div_ceil(256).saturating_mul(256);
+    if record[6] & 15 != 6 || bytes == 0 || size > aligned {
+        return false;
+    }
+    match record[6] >> 4 {
+        // Dynamic CBV (0x46): ring-allocated 256B-aligned per upload; no static resource/address in record.
+        4 => true,
+        // Dedicated static CBVs (0x06 / 0x36 / 0x56): GPU resource and CBV are 256B-aligned.
+        // Reject kind 1 (pooled) and kind 2 (unaligned CPU-mappable Map+memcpy).
+        0 | 3 | 5 => resource != 0 && address != 0,
+        _ => false,
+    }
 }
 
 fn read_owned_upload(address: u64, output: *mut c_void, bytes: usize, fixed_only: bool) -> bool {

@@ -121,6 +121,7 @@ pub unsafe extern "system" fn shading_rate(list: List, rate: i32, combiners: *co
         }
         cvr_vrs_shading_rate(list, rate, combiners);
         cvr_optics_shading_rate_set(list, rate, combiners);
+        crate::rate_foveation::note_shading_rate(list, rate, combiners);
     }
 }
 pub unsafe extern "system" fn shading_image(list: List, image: *mut c_void) {
@@ -136,6 +137,7 @@ pub unsafe extern "system" fn shading_image(list: List, image: *mut c_void) {
         cvr_vrs_shading_image(list, image);
         if !internal() {
             crate::rate_foveation::note_image(image);
+            crate::rate_foveation::note_shading_image(list, image);
         }
     }
 }
@@ -153,6 +155,9 @@ pub unsafe extern "system" fn clear_state(list: List, pso: *mut c_void) {
         original(list, pso);
         cvr_vrs_reset(list, rate_known, pso);
         cvr_optics_list_reset(list);
+        if rate_known {
+            crate::rate_foveation::note_list_reset(list);
+        }
     }
     pipeline_reset(pso);
     families_reset(list, pso);
@@ -171,6 +176,7 @@ pub unsafe extern "system" fn execute_bundle(list: List, bundle: List) {
         cvr_vrs_restore(list);
         original(list, bundle);
         cvr_vrs_invalidate(list);
+        crate::rate_foveation::note_list_invalidate(list);
     }
     pipeline_reset(null_mut());
     families_reset(list, null_mut());
@@ -202,6 +208,7 @@ pub unsafe extern "system" fn close(list: List) -> i32 {
         cvr_vrs_restore(list);
         // the engine's rate image foveated at the end of the list that wrote it (nothing of the engine's follows)
         crate::rate_foveation::before_close(list);
+        crate::rate_foveation::note_list_close(list);
         // the HUD's panels at the end of the list that drew the frame into the back buffer
         crate::hud_frame::before_close(list);
         cvr_mono_cascades_close(list);

@@ -201,6 +201,34 @@ pub fn tile_level(k: &Constants, tx: u32, ty: u32) -> Option<u32> {
     (level > 0).then_some(level)
 }
 
+/// RenderLightsIntegrate node RVA (game 2.5, src/Stereo/NodeNames.inc).
+pub const RENDER_LIGHTS_INTEGRATE_NODE: u32 = 0x34_01FC;
+
+/// Decides the per-draw shading rate and combiners for a fullscreen `RenderLightsIntegrate` draw.
+///
+/// - `mode == 0`: off.
+/// - `mode == 1`: `D3D12_SHADING_RATE_2X2` (`5`) + `[PASSTHROUGH (0), MIN (2)]` — keeps `1x1` inside the
+///   eye-tracked fovea while capping peripheral light integration at `2x2`.
+/// - `mode >= 2`: `D3D12_SHADING_RATE_1X1` (`0`) + `[PASSTHROUGH (0), OVERRIDE (1)]` — uses the full VRS image
+///   (up to `4x4` in the outer periphery).
+///
+/// Matches full-resolution single-eye (`(0 | eye.0, 0, eye.0, eye.1)`) or side-by-side (`(0, 0, 2*eye.0, eye.1)`)
+/// viewports and skips half-resolution auxiliary draws (e.g. `740 px`).
+pub fn lights_vrs_params(mode: u32, vp_x: u32, vp_y: u32, vp_w: u32, vp_h: u32, eye: (u32, u32)) -> Option<(i32, [i32; 2])> {
+    if mode == 0 || eye.0 == 0 || eye.1 == 0 || vp_y != 0 || vp_h != eye.1 {
+        return None;
+    }
+    let sbs = vp_x == 0 && vp_w == eye.0.saturating_mul(2);
+    let one_eye = vp_w == eye.0 && (vp_x == 0 || vp_x == eye.0);
+    if !sbs && !one_eye {
+        return None;
+    }
+    match mode {
+        1 => Some((5, [0, 2])),
+        _ => Some((0, [0, 1])),
+    }
+}
+
 // ---- the frame (the plugin's hooks call these)
 
 #[cfg(not(feature = "rust-build"))]
@@ -234,6 +262,12 @@ mod frame {
     /// Live switch: 0 leaves the engine's rate image as it is.
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveation: AtomicU32 = AtomicU32::new(1);
+    /// Live switch for RenderLightsIntegrate (0x3401FC) eye-tracked VRS: 0 = off, 1 = 2x2 cap (MIN), 2 = full VRS (OVERRIDE).
+    #[unsafe(no_mangle)]
+    pub static CyberpunkVR_RateFoveationLights: AtomicU32 = AtomicU32::new(0);
+    /// Full-res RenderLightsIntegrate draws wrapped with eye-tracked VRS.
+    #[unsafe(no_mangle)]
+    pub static CyberpunkVR_RateFoveationLightsDraws: AtomicU64 = AtomicU64::new(0);
     /// Passes recorded, frames left as the engine made them (an enhanced or split barrier on the image), failures, images,
     /// draws recorded after the image's dispatch on the list that wrote it (they read it before the pass at its end).
     #[unsafe(no_mangle)]
@@ -339,6 +373,263 @@ mod frame {
     static WANTED: AtomicBool = AtomicBool::new(false);
     /// The rate image the engine last bound (unowned; the pass holds its own reference).
     static IMAGE: AtomicUsize = AtomicUsize::new(0);
+    /// The last shading-rate image actually foveated by `record()`, with its eye dimensions.
+    struct FoveatedImage {
+        resource: ID3D12Resource,
+        eye: (u32, u32),
+    }
+    // SAFETY: free-threaded COM object, accessed under the mutex.
+    unsafe impl Send for FoveatedImage {}
+    static LAST_IMAGE: Mutex<Option<FoveatedImage>> = Mutex::new(None);
+    /// Per-list engine-side viewport & VRS state for restoring around `RenderLightsIntegrate` draws.
+    #[derive(Clone, Copy, Default)]
+    struct ListVrs {
+        rate: i32,
+        combiners: [i32; 2],
+        image: usize,
+        vp_x: u32,
+        vp_y: u32,
+        vp_w: u32,
+        vp_h: u32,
+        known: bool,
+        active: bool,
+    }
+    /// Registry of per-list VRS states (leaked like `fixed_vrs::STATES`, mutated only by the recording thread).
+    static LIST_VRS: Mutex<Option<FastMap<usize, usize>>> = Mutex::new(None);
+    static LIST_VRS_EVER: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static LIST_VRS_CACHED: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
+    }
+
+    fn find_list_vrs(list: *mut c_void, create: bool) -> Option<&'static mut ListVrs> {
+        let key = list as usize;
+        let (previous, cached) = LIST_VRS_CACHED.get();
+        if previous == key && (cached != 0 || !create) {
+            // SAFETY: leaked state for this command list, touched only by the single thread recording it.
+            return (cached != 0).then(|| unsafe { &mut *(cached as *mut ListVrs) });
+        }
+        let found = {
+            let mut guard = LIST_VRS.lock().unwrap_or_else(|p| p.into_inner());
+            let map = guard.get_or_insert_with(cvr_host::fast::fast_map);
+            match map.get(&key) {
+                Some(&ptr) => ptr,
+                None if create && map.len() < 4096 => {
+                    let ptr = Box::into_raw(Box::<ListVrs>::default()) as usize;
+                    map.insert(key, ptr);
+                    ptr
+                }
+                None => 0,
+            }
+        };
+        LIST_VRS_CACHED.set((key, found));
+        // SAFETY: as above.
+        (found != 0).then(|| unsafe { &mut *(found as *mut ListVrs) })
+    }
+
+    fn lights_tracking() -> bool {
+        CyberpunkVR_RateFoveationLights.load(Relaxed) != 0
+    }
+    pub fn note_list_reset(list: *mut c_void) {
+        if list.is_null() || internal() {
+            return;
+        }
+        if !lights_tracking() {
+            if LIST_VRS_EVER.load(Acquire) {
+                if let Some(s) = find_list_vrs(list, false) {
+                    s.active = false;
+                    s.known = false;
+                }
+            }
+            return;
+        }
+        // SAFETY: live command list being reset or cleared on this thread.
+        let direct = unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }
+            .is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT);
+        if !direct {
+            if LIST_VRS_EVER.load(Acquire) {
+                if let Some(s) = find_list_vrs(list, false) {
+                    s.active = false;
+                    s.known = false;
+                }
+            }
+            return;
+        }
+        if let Some(s) = find_list_vrs(list, true) {
+            *s = ListVrs { known: true, active: true, ..ListVrs::default() };
+            LIST_VRS_EVER.store(true, Release);
+        }
+    }
+    pub fn note_list_invalidate(list: *mut c_void) {
+        if list.is_null() || internal() || !LIST_VRS_EVER.load(Acquire) {
+            return;
+        }
+        if let Some(s) = find_list_vrs(list, false) {
+            s.known = false;
+        }
+    }
+    pub fn note_list_close(list: *mut c_void) {
+        if list.is_null() || internal() || !LIST_VRS_EVER.load(Acquire) {
+            return;
+        }
+        if let Some(s) = find_list_vrs(list, false) {
+            s.active = false;
+            s.known = false;
+        }
+    }
+    /// # Safety
+    /// `viewports` holds `count` viewports or is null.
+    pub unsafe fn note_viewport(list: *mut c_void, count: u32, viewports: *const D3D12_VIEWPORT) {
+        if list.is_null() || internal() || !lights_tracking() || !LIST_VRS_EVER.load(Acquire) {
+            return;
+        }
+        let Some(s) = find_list_vrs(list, false).filter(|s| s.active) else { return };
+        s.vp_x = 0;
+        s.vp_y = 0;
+        s.vp_w = 0;
+        s.vp_h = 0;
+        if count == 1 && !viewports.is_null() {
+            // SAFETY: caller's single viewport.
+            let v = unsafe { &*viewports };
+            if v.TopLeftX.is_finite()
+                && v.TopLeftY.is_finite()
+                && v.Width.is_finite()
+                && v.Height.is_finite()
+                && v.TopLeftX >= 0.0
+                && v.TopLeftY >= 0.0
+                && v.Width >= 64.0
+                && v.Height >= 64.0
+                && v.Width <= 16384.0
+                && v.Height <= 16384.0
+            {
+                s.vp_x = v.TopLeftX.round() as u32;
+                s.vp_y = v.TopLeftY.round() as u32;
+                s.vp_w = v.Width.round() as u32;
+                s.vp_h = v.Height.round() as u32;
+            }
+        }
+    }
+    /// # Safety
+    /// `combiners` is null or points to two `i32` combiners.
+    pub unsafe fn note_shading_rate(list: *mut c_void, rate: i32, combiners: *const i32) {
+        if list.is_null() || internal() || !lights_tracking() || !LIST_VRS_EVER.load(Acquire) {
+            return;
+        }
+        let Some(s) = find_list_vrs(list, false).filter(|s| s.active) else { return };
+        s.rate = rate;
+        s.combiners = if combiners.is_null() {
+            [0, 0]
+        } else {
+            // SAFETY: caller's two combiners.
+            unsafe { [*combiners, *combiners.add(1)] }
+        };
+    }
+    pub fn note_shading_image(list: *mut c_void, image: *mut c_void) {
+        if list.is_null() || internal() || !lights_tracking() || !LIST_VRS_EVER.load(Acquire) {
+            return;
+        }
+        if let Some(s) = find_list_vrs(list, false).filter(|s| s.active) {
+            s.image = image as usize;
+        }
+    }
+
+    type SetRateFn = unsafe extern "system" fn(*mut c_void, i32, *const i32);
+    type SetImageFn = unsafe extern "system" fn(*mut c_void, *mut c_void);
+
+    /// Scoped RAII guard that binds the eye-tracked shading-rate image for a single `RenderLightsIntegrate`
+    /// fullscreen draw and restores the list's exact engine-side shading rate and image on drop.
+    pub struct LightsVrsGuard {
+        list: *mut c_void,
+        set_rate: Option<SetRateFn>,
+        set_image: Option<SetImageFn>,
+        saved_rate: i32,
+        saved_combiners: [i32; 2],
+        saved_image: *mut c_void,
+    }
+    impl Drop for LightsVrsGuard {
+        fn drop(&mut self) {
+            if let (Some(set_rate), Some(set_image)) = (self.set_rate, self.set_image) {
+                // SAFETY: original command-list vtable pointers restoring the engine's exact state.
+                unsafe {
+                    set_image(self.list, self.saved_image);
+                    set_rate(self.list, self.saved_rate, self.saved_combiners.as_ptr());
+                }
+            }
+        }
+    }
+
+    /// Wraps a `RenderLightsIntegrate` (`0x3401FC`) fullscreen triangle draw with eye-tracked VRS.
+    ///
+    /// # Safety
+    /// `list` is a live graphics command list being recorded on this thread; `set_rate_addr` and `set_image_addr`
+    /// are its original `RSSetShadingRate` / `RSSetShadingRateImage` vtable addresses.
+    pub unsafe fn begin_lights_draw(
+        list: *mut c_void,
+        node: u32,
+        vertices: u32,
+        instances: u32,
+        set_rate_addr: usize,
+        set_image_addr: usize,
+    ) -> LightsVrsGuard {
+        let mut guard = LightsVrsGuard {
+            list,
+            set_rate: None,
+            set_image: None,
+            saved_rate: 0,
+            saved_combiners: [0, 0],
+            saved_image: core::ptr::null_mut(),
+        };
+        if node != RENDER_LIGHTS_INTEGRATE_NODE
+            || vertices != 3
+            || instances != 1
+            || list.is_null()
+            || set_rate_addr == 0
+            || set_image_addr == 0
+            || internal()
+        {
+            return guard;
+        }
+        let mode = CyberpunkVR_RateFoveationLights.load(Relaxed);
+        if mode == 0 || !WANTED.load(Relaxed) || PASS_STATE.load(Acquire) != 1 {
+            return guard;
+        }
+        let Some(st) = find_list_vrs(list, false).filter(|s| s.active && s.known).map(|s| *s) else {
+            return guard;
+        };
+        let Some((resource, eye)) = ({
+            let g = LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner());
+            g.as_ref().map(|f| (f.resource.clone(), f.eye))
+        }) else {
+            return guard;
+        };
+        let raw = resource.as_raw();
+        if raw as usize != IMAGE.load(Relaxed) || eye != crate::engine_stereo::eye_size() {
+            return guard;
+        }
+        let Some((rate, combiners)) = lights_vrs_params(mode, st.vp_x, st.vp_y, st.vp_w, st.vp_h, eye) else {
+            return guard;
+        };
+        // SAFETY: live command list; retain the foveated shading-rate image for GPU lifetime.
+        let kept = unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }
+            .is_some_and(|l| cvr_gpu::command_resources::keep(l, &[raw]));
+        if !kept {
+            return guard;
+        }
+        // SAFETY: validated non-zero original vtable pointers for this command list.
+        let set_rate: SetRateFn = unsafe { core::mem::transmute(set_rate_addr) };
+        let set_image: SetImageFn = unsafe { core::mem::transmute(set_image_addr) };
+        guard.set_rate = Some(set_rate);
+        guard.set_image = Some(set_image);
+        guard.saved_rate = st.rate;
+        guard.saved_combiners = st.combiners;
+        guard.saved_image = st.image as *mut c_void;
+        // SAFETY: original setters with retained shading-rate image and valid rate/combiners.
+        unsafe {
+            set_image(list, raw);
+            set_rate(list, rate, combiners.as_ptr());
+        }
+        CyberpunkVR_RateFoveationLightsDraws.fetch_add(1, Relaxed);
+        guard
+    }
     /// Lists that moved the image into UNORDERED_ACCESS (they write it) this recording, with its state since.
     #[derive(Clone, Copy)]
     struct Mark {
@@ -397,6 +688,10 @@ mod frame {
         let menu = unsafe { GetMenuMode() } != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown();
         let wanted = CyberpunkVR_RateFoveation.load(Relaxed) != 0 && crate::engine_stereo::enabled() && (vrs_mode != 0 || hidden) && !menu;
         WANTED.store(wanted, Relaxed);
+        if !wanted || !lights_tracking() {
+            let mut g = LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner());
+            *g = None;
+        }
         probe_tick();
     }
 
@@ -872,6 +1167,11 @@ mod frame {
                 transition(image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, state)
             }]);
         }
+        let cloned = lights_tracking().then(|| image.clone());
+        drop(guard);
+        if let Some(resource) = cloned {
+            *LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = Some(FoveatedImage { resource, eye });
+        }
         count(0);
         true
     }
@@ -1038,5 +1338,23 @@ mod tests {
         assert!((mid_y(k.centre[0]) - 0.496 * h).abs() < 1e-2);
         assert!((mid_x(k.centre[1]) - 0.588 * w).abs() < 1e-2);
         assert!((mid_y(k.centre[1]) - 0.316 * h).abs() < 1e-2);
+    }
+
+    #[test]
+    fn lights_vrs_params_matches_full_res_and_skips_half_res() {
+        let eye = (1480, 1489);
+        // Mode 0: off.
+        assert_eq!(lights_vrs_params(0, 0, 0, 1480, 1489, eye), None);
+        // Mode 1: 2x2 cap via MIN combiner on left eye, right eye, and full SBS.
+        assert_eq!(lights_vrs_params(1, 0, 0, 1480, 1489, eye), Some((5, [0, 2])));
+        assert_eq!(lights_vrs_params(1, 1480, 0, 1480, 1489, eye), Some((5, [0, 2])));
+        assert_eq!(lights_vrs_params(1, 0, 0, 2960, 1489, eye), Some((5, [0, 2])));
+        // Mode 2: full VRS image via OVERRIDE combiner.
+        assert_eq!(lights_vrs_params(2, 0, 0, 1480, 1489, eye), Some((0, [0, 1])));
+        // Half-res auxiliary draw (740px) or mismatched origin/height: skipped.
+        assert_eq!(lights_vrs_params(1, 0, 0, 740, 744, eye), None);
+        assert_eq!(lights_vrs_params(1, 740, 0, 740, 1489, eye), None);
+        assert_eq!(lights_vrs_params(1, 100, 0, 1480, 1489, eye), None);
+        assert_eq!(lights_vrs_params(1, 0, 16, 1480, 1489, eye), None);
     }
 }

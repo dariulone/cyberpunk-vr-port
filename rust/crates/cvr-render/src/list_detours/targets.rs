@@ -183,6 +183,7 @@ pub unsafe extern "system" fn viewports(list: List, count: u32, viewports: *cons
         draws::CyberpunkVR_GeometryCostTrackViewport(list, count, viewports);
         cvr_pair_probe_viewports(list, count, viewports);
         cvr_vrs_viewports(list, count, viewports);
+        crate::rate_foveation::note_viewport(list, count, viewports);
         if probe_state_on() {
             cvr_lh_probe(9, list, count as u64, viewports as u64, 0);
         }
@@ -239,6 +240,9 @@ pub unsafe extern "system" fn reset(list: List, allocator: *mut c_void, pso: *mu
             cvr_pair_probe_reset(list);
             cvr_lh_list_reset(4, list, allocator, pso, caller, false);
             cvr_vrs_reset(list, e.head[head::SHADING_RATE] != 0, pso);
+            if e.head[head::SHADING_RATE] != 0 {
+                crate::rate_foveation::note_list_reset(list);
+            }
             cvr_optics_list_reset(list);
             cvr_optics_source_list_reset(list);
             cvr_optics_camera_list_reset(list);
