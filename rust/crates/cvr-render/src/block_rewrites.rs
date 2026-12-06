@@ -28,6 +28,9 @@ pub const AO_STEREO_TAG: u32 = 0x4173_5331;
 pub const AO_BLOCK_BYTES: u32 = 240;
 pub const AO_FOVEATED_BYTES: u32 = 256;
 pub const AO_FOVEATED_TAG_HI24: u32 = 0x4641_4F00; // "FAO\0"
+pub const LIGHT_BUF_BLOCK_BYTES: u32 = 192;
+pub const LIGHT_BUF_FOVEATED_BYTES: u32 = 208;
+pub const LIGHT_BUF_FOVEATED_TAG_HI24: u32 = 0x464C_4200; // "FLB\0"
 pub const AO_BLOCK_MAX: u32 = 1024;
 pub const EXPO_CENTRE_TAG: u32 = 0x4173_4531;
 pub const EXPO_BLOCK_MAX: u32 = 256;
@@ -38,6 +41,13 @@ pub const EXPO_BLOCK_MAX: u32 = 256;
 pub static CyberpunkVR_FoveatedAoMode: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 pub static CyberpunkVR_DebugFoveatedAoUploads: AtomicU64 = AtomicU64::new(0);
+
+/// Live switch for foveated RenderLightBuffers (cb6[12]):
+/// 0 = off (1x1), 1 = 2x1 outside r_in, 2 = 2x1 mid / 2x2 outer, 3 = 2x2 outside r_in.
+#[no_mangle]
+pub static CyberpunkVR_FoveatedLightBuffersMode: AtomicU32 = AtomicU32::new(0);
+#[no_mangle]
+pub static CyberpunkVR_DebugFoveatedLightUploads: AtomicU64 = AtomicU64::new(0);
 
 /// The exports.
 #[repr(C)]
@@ -330,6 +340,103 @@ pub unsafe fn ao_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
         CyberpunkVR_DebugFoveatedAoUploads.fetch_add(1, Ordering::Relaxed);
     }
     ship
+}
+
+/// Writes RenderLightBuffers foveation parameters into cb6[12] (bytes 192..207) inside the same 256-byte D3D12 CBV page.
+#[allow(clippy::too_many_arguments)]
+pub fn light_buffers_foveation_pack_row12(
+    out: &mut [u8],
+    size: u32,
+    side: i32,
+    main_is_right: bool,
+    engine_stereo_on: bool,
+    engine_stereo_rendering: bool,
+    mode: u32,
+    left_uv: [f32; 2],
+    right_uv: [f32; 2],
+    radii: [f32; 2],
+) -> u32 {
+    if size != LIGHT_BUF_BLOCK_BYTES || out.len() < LIGHT_BUF_FOVEATED_BYTES as usize {
+        return size;
+    }
+    let row = 12 * 16;
+    let stereo_active = engine_stereo_on && engine_stereo_rendering;
+    let effective_mode = if (side != 0 && side != 1) || (engine_stereo_on && !engine_stereo_rendering) {
+        0
+    } else if stereo_active && side != 0 {
+        0
+    } else {
+        mode.min(3)
+    };
+    if effective_mode == 0 {
+        put_u32(out, row, 0);
+        put_u32(out, row + 4, 0);
+        put_u32(out, row + 8, 0);
+        put_u32(out, row + 12, LIGHT_BUF_FOVEATED_TAG_HI24);
+        return LIGHT_BUF_FOVEATED_BYTES;
+    }
+    let slot_x = if stereo_active {
+        left_uv
+    } else {
+        let phys_right = (side == 0) == main_is_right;
+        if phys_right { right_uv } else { left_uv }
+    };
+    put_u32(out, row, pack_unorm16_pair(slot_x[0], slot_x[1]));
+    put_u32(out, row + 4, pack_unorm16_pair(right_uv[0], right_uv[1]));
+    put_u32(out, row + 8, pack_unorm16_pair(radii[0], radii[1]));
+    put_u32(out, row + 12, LIGHT_BUF_FOVEATED_TAG_HI24 | effective_mode);
+    LIGHT_BUF_FOVEATED_BYTES
+}
+
+/// Copies a 192-byte RenderLightBuffers cb6 upload into `out` and extends it to 208 bytes with live gaze/radii/mode in cb6[12].
+///
+/// # Safety
+/// `src` points to `size` bytes; `out` has room for at least `LIGHT_BUF_FOVEATED_BYTES` (208) bytes.
+pub unsafe fn light_buffers_foveation_write(
+    size: u32,
+    src: *const u8,
+    out: *mut u8,
+    side: i32,
+) -> Option<u32> {
+    if size != LIGHT_BUF_BLOCK_BYTES || src.is_null() || out.is_null() {
+        return None;
+    }
+    // SAFETY: caller provides a 256-byte scratch buffer.
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, LIGHT_BUF_FOVEATED_BYTES as usize) };
+    if !code::read_bytes(src as usize, &mut buf[..LIGHT_BUF_BLOCK_BYTES as usize]) {
+        return None;
+    }
+    let mode = CyberpunkVR_FoveatedLightBuffersMode.load(Ordering::Relaxed).min(3);
+    let engine_stereo_on = engine_stereo::enabled();
+    let engine_stereo_rendering = engine_stereo::rendering();
+    let skip_gaze = mode == 0
+        || (side != 0 && side != 1)
+        || (engine_stereo_on && (!engine_stereo_rendering || side != 0));
+    let (left_uv, right_uv) = if skip_gaze {
+        ([0.5, 0.5], [0.5, 0.5])
+    } else {
+        let base = [crate::foveated::eye_axis(0), crate::foveated::eye_axis(1)];
+        let resolved = crate::eye_gaze::resolve_eye_centers(base, 20.0, 20.0, 0.0, 0.0);
+        (resolved[0].unwrap_or(base[0]), resolved[1].unwrap_or(base[1]))
+    };
+    let ship = light_buffers_foveation_pack_row12(
+        buf,
+        size,
+        side,
+        main_is_right_eye(),
+        engine_stereo_on,
+        engine_stereo_rendering,
+        mode,
+        left_uv,
+        right_uv,
+        [0.22, 0.34],
+    );
+    if ship == LIGHT_BUF_FOVEATED_BYTES {
+        CyberpunkVR_DebugFoveatedLightUploads.fetch_add(1, Ordering::Relaxed);
+        Some(ship)
+    } else {
+        None
+    }
 }
 
 /// expo_centre_write: true with the block to ship in `out` and its size in `ship`.
@@ -1022,6 +1129,69 @@ mod tests {
         assert_eq!(
             ao_foveation_pack_row15(&mut buf, 128, 0, true, false, 2, [0.5, 0.5], [0.5, 0.5], [0.22, 0.36]),
             128
+        );
+    }
+
+    #[test]
+    fn light_buffers_foveation_row12_packs_stereo_and_per_eye() {
+        let mut buf = vec![0x5Au8; LIGHT_BUF_FOVEATED_BYTES as usize];
+        let prefix = buf[..LIGHT_BUF_BLOCK_BYTES as usize].to_vec();
+        let r12 = |b: &[u8], off: usize| u32::from_ne_bytes(b[192 + off..196 + off].try_into().unwrap());
+
+        // Engine stereo active (MAIN side 0): cb6[12].x = left, cb6[12].y = right, mode clamped at 3.
+        let ship = light_buffers_foveation_pack_row12(
+            &mut buf, LIGHT_BUF_BLOCK_BYTES, 0, true, true, true, 99, [0.30, 0.45], [0.70, 0.55], [0.22, 0.34],
+        );
+        assert_eq!(ship, LIGHT_BUF_FOVEATED_BYTES);
+        assert_eq!(&buf[..LIGHT_BUF_BLOCK_BYTES as usize], &prefix[..]);
+        assert_eq!(r12(&buf, 0), pack_unorm16_pair(0.30, 0.45));
+        assert_eq!(r12(&buf, 4), pack_unorm16_pair(0.70, 0.55));
+        assert_eq!(r12(&buf, 8), pack_unorm16_pair(0.22, 0.34));
+        assert_eq!(r12(&buf, 12), LIGHT_BUF_FOVEATED_TAG_HI24 | 3);
+
+        // Engine stereo auxiliary view (side -1: scope/mirror) or mono frame (!rendering) forces mode 0.
+        let _ = light_buffers_foveation_pack_row12(
+            &mut buf, LIGHT_BUF_BLOCK_BYTES, -1, true, true, true, 3, [0.30, 0.45], [0.70, 0.55], [0.22, 0.34],
+        );
+        assert_eq!(r12(&buf, 0), 0);
+        assert_eq!(r12(&buf, 12), LIGHT_BUF_FOVEATED_TAG_HI24);
+        let _ = light_buffers_foveation_pack_row12(
+            &mut buf, LIGHT_BUF_BLOCK_BYTES, 0, true, true, false, 3, [0.30, 0.45], [0.70, 0.55], [0.22, 0.34],
+        );
+        assert_eq!(r12(&buf, 12), LIGHT_BUF_FOVEATED_TAG_HI24);
+
+        // Two-pass AER: test full MainIsRightEye truth table + mode 0 + side -1.
+        let _ = light_buffers_foveation_pack_row12(
+            &mut buf, LIGHT_BUF_BLOCK_BYTES, 0, true, false, false, 2, [0.25, 0.40], [0.75, 0.60], [0.22, 0.34],
+        );
+        assert_eq!(r12(&buf, 0), pack_unorm16_pair(0.75, 0.60));
+        assert_eq!(r12(&buf, 12), LIGHT_BUF_FOVEATED_TAG_HI24 | 2);
+
+        let _ = light_buffers_foveation_pack_row12(
+            &mut buf, LIGHT_BUF_BLOCK_BYTES, 1, true, false, false, 2, [0.25, 0.40], [0.75, 0.60], [0.22, 0.34],
+        );
+        assert_eq!(r12(&buf, 0), pack_unorm16_pair(0.25, 0.40));
+
+        let _ = light_buffers_foveation_pack_row12(
+            &mut buf, LIGHT_BUF_BLOCK_BYTES, 1, false, false, false, 2, [0.25, 0.40], [0.75, 0.60], [0.22, 0.34],
+        );
+        assert_eq!(r12(&buf, 0), pack_unorm16_pair(0.75, 0.60));
+
+        let _ = light_buffers_foveation_pack_row12(
+            &mut buf, LIGHT_BUF_BLOCK_BYTES, 0, true, false, false, 0, [0.25, 0.40], [0.75, 0.60], [0.22, 0.34],
+        );
+        assert_eq!(r12(&buf, 0), 0);
+        assert_eq!(r12(&buf, 12), LIGHT_BUF_FOVEATED_TAG_HI24);
+
+        let _ = light_buffers_foveation_pack_row12(
+            &mut buf, LIGHT_BUF_BLOCK_BYTES, -1, true, false, false, 2, [0.25, 0.40], [0.75, 0.60], [0.22, 0.34],
+        );
+        assert_eq!(r12(&buf, 12), LIGHT_BUF_FOVEATED_TAG_HI24);
+
+        // Wrong size: untouched.
+        assert_eq!(
+            light_buffers_foveation_pack_row12(&mut buf, 160, 0, true, true, true, 2, [0.5, 0.5], [0.5, 0.5], [0.22, 0.34]),
+            160
         );
     }
 }

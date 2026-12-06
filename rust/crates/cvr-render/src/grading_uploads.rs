@@ -114,6 +114,7 @@ extern "C" {
 
 /// The node-specific blocks: DrawConeAO, HistogramUpdate, SSR, planar SSR, PrepareSceneRendering, the shadow cascade.
 const CONE_AO_NODE_RVA: usize = 0x77_7514;
+const RENDER_LIGHT_BUFFERS_NODE_RVA: usize = 0x41_1B94;
 const HISTOGRAM_UPDATE_NODE_RVA: usize = 0x77_6B04;
 const SSR_NODE_RVA: usize = 0x77_A100;
 const SSPR_NODE_RVA: usize = 0x77_D450;
@@ -481,6 +482,23 @@ pub unsafe extern "C" fn cvr_grading_buf_upload(idx: u32, size: u32, src: *mut c
                 size
             };
             return forward(idx, ship, centred.0.as_mut_ptr().cast());
+        }
+    }
+    if t.at(RENDER_LIGHT_BUFFERS_NODE_RVA)
+        && size == crate::block_rewrites::LIGHT_BUF_BLOCK_BYTES
+        && crate::upload_registry::registered_cbv_fits(
+            idx,
+            crate::block_rewrites::LIGHT_BUF_FOVEATED_BYTES,
+        )
+    {
+        let mut extended = Aligned([0u8; 256]);
+        if let Some(ship) = crate::block_rewrites::light_buffers_foveation_write(
+            size,
+            src.cast(),
+            extended.0.as_mut_ptr(),
+            t.side,
+        ) {
+            return forward(idx, ship, extended.0.as_mut_ptr().cast());
         }
     }
     if t.at(HISTOGRAM_UPDATE_NODE_RVA) {
@@ -958,6 +976,17 @@ pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i
                 t.side,
             );
             return forward(ship, centred.0.as_mut_ptr().cast());
+        }
+    }
+    if t.at(RENDER_LIGHT_BUFFERS_NODE_RVA) && size == crate::block_rewrites::LIGHT_BUF_BLOCK_BYTES {
+        let mut extended = Aligned([0u8; 256]);
+        if let Some(ship) = crate::block_rewrites::light_buffers_foveation_write(
+            size,
+            src.cast(),
+            extended.0.as_mut_ptr(),
+            t.side,
+        ) {
+            return forward(ship, extended.0.as_mut_ptr().cast());
         }
     }
     if t.at(HISTOGRAM_UPDATE_NODE_RVA) {
