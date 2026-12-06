@@ -819,6 +819,11 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
         c"xr_interaction_anchor=%d\n",
         b(st.xrInteractionAnchor != 0),
     );
+    // From the switch because it is not in the snapshot -- written all the same: a key left out is a key deleted.
+    o.i(
+        c"xr_world_marker_face=%d\n",
+        b(crate::world_markers::face_eye()),
+    );
     o.i(c"xr_hud_clearance=%d\n", b(st.xrHudClearance != 0));
     o.f(c"xr_hud_clearance_grow=%.2f\n", st.xrHudClearanceGrow);
     o.i(

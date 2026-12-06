@@ -262,6 +262,36 @@ fn tls<R>(f: impl FnOnce(&Tls) -> R) -> R {
 
 static HOOKS_READY: AtomicBool = AtomicBool::new(false);
 
+/// xr_world_marker_face: a marker hung level from its point faces the eye (facing_axes) instead of lying in the
+/// picture plane, which turns it away from the eye towards the view's edge. Off by default; read from vrport.ini at
+/// install, switched live by the overlay and written back with the overlay's ini.
+static FACE_EYE: AtomicBool = AtomicBool::new(false);
+/// The facing placement ran once (logged once, to show it in a test run's log).
+static FACE_SEEN: AtomicBool = AtomicBool::new(false);
+pub fn face_eye() -> bool {
+    FACE_EYE.load(Ordering::Relaxed)
+}
+pub fn set_face_eye(on: bool) {
+    FACE_EYE.store(on, Ordering::Relaxed);
+}
+/// The ini's xr_world_marker_face (the last one wins): off unless it says a non-zero number.
+pub fn ini_face_eye(text: &[u8]) -> bool {
+    let mut on = false;
+    for line in crate::engine_stereo::text_lines(text) {
+        if let Some(v) = crate::engine_stereo::ini_int(&line, b"xr_world_marker_face") {
+            on = v != 0;
+        }
+    }
+    on
+}
+fn facing() -> bool {
+    let on = face_eye();
+    if on && !FACE_SEEN.swap(true, Ordering::Relaxed) {
+        log!("[world-markers] markers face the eye (xr_world_marker_face=1)\n");
+    }
+    on
+}
+
 fn enabled() -> bool {
     // SAFETY: exports of the C++ half.
     HOOKS_READY.load(Ordering::Acquire)
@@ -1798,6 +1828,9 @@ fn note_layer(
 fn lift_marker(marker: &MarkerOwner, x: f32, y: f32) -> Option<[f32; 3]> {
     // SAFETY: an export of the C++ half.
     if relaxed(unsafe { &CyberpunkVR_WorldMarkerLevel }) != 0 && marker.anchor.valid {
+        if facing() {
+            return canvas_to_world_facing(&marker.source, &marker.anchor, marker.depth, x, y);
+        }
         return canvas_to_world_level(&marker.source, &marker.anchor, marker.depth, x, y);
     }
     canvas_to_world(&marker.source, marker.depth, x, y)
@@ -2018,7 +2051,8 @@ pub unsafe extern "C" fn CvrWorldMarkerTextTag(geometry: usize) {
             if exact_valid && relaxed(&CyberpunkVR_WorldMarkerUnsnap) != 0 {
                 text_translation_exact(matrix, exact[0], exact[1]);
             }
-            if text_to_world(
+            let lift = if level && facing() { text_to_world_facing } else { text_to_world };
+            if lift(
                 matrix,
                 &text_source,
                 text_depth,
@@ -2478,8 +2512,17 @@ pub extern "C" fn cvr_world_markers_install() -> bool {
         }
         return false;
     }
+    let ini = std::fs::read(cvr_host::paths::file(
+        cvr_host::paths::Folder::Config,
+        "vrport.ini",
+    ))
+    .unwrap_or_default();
+    set_face_eye(ini_face_eye(&ini));
     HOOKS_READY.store(true, Ordering::Release);
-    log!("[world-markers] native projection ownership hooks installed\n");
+    log!(
+        "[world-markers] native projection ownership hooks installed (markers face the eye: {})\n",
+        face_eye() as i32
+    );
     true
 }
 
