@@ -214,6 +214,7 @@ pub(crate) mod fsr3_shaders;
 #[cfg(feature = "rust-build")]
 pub mod dlssg_native;
 pub mod eye_gaze;
+pub mod foveated_lighting;
 pub mod foveated;
 #[cfg(feature = "stereo")]
 pub mod game_thread_queues;

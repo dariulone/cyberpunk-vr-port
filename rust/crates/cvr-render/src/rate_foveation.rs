@@ -232,8 +232,18 @@ pub fn lights_vrs_params(mode: u32, vp_x: u32, vp_y: u32, vp_w: u32, vp_h: u32, 
 // ---- the frame (the plugin's hooks call these)
 
 #[cfg(not(feature = "rust-build"))]
+static STUB_LIGHTS_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(not(feature = "rust-build"))]
 pub fn ui_status() -> (u32, u32, bool) {
     (0, 0, false)
+}
+#[cfg(not(feature = "rust-build"))]
+pub fn set_lights_mode(mode: u32) {
+    STUB_LIGHTS_MODE.store(mode.min(2), core::sync::atomic::Ordering::Relaxed);
+}
+#[cfg(not(feature = "rust-build"))]
+pub fn lights_mode() -> u32 {
+    STUB_LIGHTS_MODE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(feature = "rust-build")]
@@ -265,6 +275,12 @@ mod frame {
     /// Live switch for RenderLightsIntegrate (0x3401FC) eye-tracked VRS: 0 = off, 1 = 2x2 cap (MIN), 2 = full VRS (OVERRIDE).
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveationLights: AtomicU32 = AtomicU32::new(0);
+    pub fn set_lights_mode(mode: u32) {
+        CyberpunkVR_RateFoveationLights.store(mode.min(2), Relaxed);
+    }
+    pub fn lights_mode() -> u32 {
+        CyberpunkVR_RateFoveationLights.load(Relaxed)
+    }
     /// Full-res RenderLightsIntegrate draws wrapped with eye-tracked VRS.
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveationLightsDraws: AtomicU64 = AtomicU64::new(0);

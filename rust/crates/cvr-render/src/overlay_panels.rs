@@ -2059,6 +2059,16 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
                 ],
             );
         }
+        let mut fl = crate::foveated_lighting::get_settings();
+        if ui::combo_z(
+            c"Foveated lighting",
+            &mut fl.preset,
+            b"Off\0Balanced\0Performance\0\0",
+        ) {
+            crate::foveated_lighting::set_settings(fl);
+            changed = true;
+        }
+        ui::tooltip(c"Eye-tracked peripheral coarsening for AO, SSR, and deferred lighting passes. Follows Region tracking.");
     }
     changed |= checkbox_int(c"Shared sun shadows", &mut st.monoCascades);
     ui::tooltip(c"Render sun cascades once for both eyes. Shadow quality and distance remain controlled by the game.");
