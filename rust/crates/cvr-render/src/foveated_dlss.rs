@@ -615,9 +615,40 @@ static TIMINGS: Mutex<Option<FastMap<usize, Vec<Ref>>>> = Mutex::new(None);
 static HAS_TIMINGS: AtomicBool = AtomicBool::new(false);
 static RETIRED: Mutex<Vec<(usize, usize, u64, u64)>> = Mutex::new(Vec::new());
 static HAS_RETIRED: AtomicBool = AtomicBool::new(false);
+static EYE1_READY: AtomicBool = AtomicBool::new(false);
+static ZERO_COPY_FAULTED: AtomicBool = AtomicBool::new(false);
 thread_local! {
     /// The port's own NGX calls pass straight through.
     static INTERNAL: Cell<bool> = const { Cell::new(false) };
+    /// Explicit TLS scope set by `engine_stereo_dlss` ONLY while Eye 1 is evaluating zero-copy on raw SBS resources.
+    static ZERO_COPY_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Set by `process()` when Eye 1 ran zero-copy and handled the call (prevents silent unhooked-NGX pass-through).
+    static ZERO_COPY_HANDLED: Cell<bool> = const { Cell::new(false) };
+    /// Set by `process()` when Eye 1 ran zero-copy and needs `engine_stereo_dlss` to retry with copies this frame.
+    static ZERO_COPY_RETRY: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn zero_copy_ready() -> bool {
+    INSTALLED.load(Ordering::Acquire)
+        && EYE1_READY.load(Ordering::Acquire)
+        && !ZERO_COPY_FAULTED.load(Ordering::Acquire)
+        && foveated::enabled(foveated::cvr_foveated_get_applied_settings())
+        && unsafe { GetMenuMode() } == 0
+}
+pub fn begin_zero_copy_eval() {
+    ZERO_COPY_ACTIVE.with(|c| c.set(true));
+    ZERO_COPY_HANDLED.with(|c| c.set(false));
+    ZERO_COPY_RETRY.with(|c| c.set(false));
+}
+pub fn end_zero_copy_eval() -> (bool, bool) {
+    ZERO_COPY_ACTIVE.with(|c| c.set(false));
+    let handled = ZERO_COPY_HANDLED.with(|c| c.replace(false));
+    let retry = ZERO_COPY_RETRY.with(|c| c.replace(false));
+    (handled, retry)
+}
+pub fn fault_zero_copy() {
+    EYE1_READY.store(false, Ordering::Release);
+    ZERO_COPY_FAULTED.store(true, Ordering::Release);
 }
 struct Recursion(bool);
 impl Recursion {
@@ -774,6 +805,7 @@ fn texture_bounds(resource: *mut c_void, x: u32, y: u32, w: u32, h: u32) -> bool
 unsafe fn read_source(
     p: *const Parameters,
     s: &mut Source,
+    output_origin: &mut [u32; 2],
     flags: &mut u32,
     quality: &mut u32,
 ) -> bool {
@@ -801,6 +833,26 @@ unsafe fn read_source(
         s.depth_y = integer(p, c"DLSS.Input.Depth.Subrect.Base.Y", 0);
         s.motion_x = integer(p, c"DLSS.Input.MV.Subrect.Base.X", 0);
         s.motion_y = integer(p, c"DLSS.Input.MV.Subrect.Base.Y", 0);
+        output_origin[0] = integer(p, c"DLSS.Output.Subrect.Base.X", 0);
+        output_origin[1] = integer(p, c"DLSS.Output.Subrect.Base.Y", 0);
+        if let Some(areas) = crate::engine_stereo_dlss::evaluating_areas() {
+            if output_origin[0] == 0 && output_origin[1] == 0 && (areas.output.left != 0 || areas.output.top != 0) {
+                output_origin[0] = areas.output.left;
+                output_origin[1] = areas.output.top;
+            }
+            if s.depth_x == 0 && s.depth_y == 0 && (areas.depth.left != 0 || areas.depth.top != 0) {
+                s.depth_x = areas.depth.left;
+                s.depth_y = areas.depth.top;
+            }
+            if s.color_x == 0 && s.color_y == 0 && (areas.color.left != 0 || areas.color.top != 0) {
+                s.color_x = areas.color.left;
+                s.color_y = areas.color.top;
+            }
+            if s.motion_x == 0 && s.motion_y == 0 && (areas.motion.left != 0 || areas.motion.top != 0) {
+                s.motion_x = areas.motion.left;
+                s.motion_y = areas.motion.top;
+            }
+        }
         *flags = integer(p, c"DLSS.Feature.Create.Flags", 0);
         *quality = integer(p, c"PerfQualityValue", 0);
         s.low_motion = *flags & 2 != 0;
@@ -815,8 +867,6 @@ unsafe fn read_source(
             && s.output_h >= s.render_h
             && s.motion_scale_x.is_finite()
             && s.motion_scale_y.is_finite()
-            && integer(p, c"DLSS.Output.Subrect.Base.X", 0) == 0
-            && integer(p, c"DLSS.Output.Subrect.Base.Y", 0) == 0
             && texture_bounds(s.color, s.color_x, s.color_y, s.render_w, s.render_h)
             && texture_bounds(s.depth, s.depth_x, s.depth_y, s.render_w, s.render_h)
             && texture_bounds(
@@ -826,7 +876,7 @@ unsafe fn read_source(
                 if s.low_motion { s.render_w } else { s.output_w },
                 if s.low_motion { s.render_h } else { s.output_h },
             )
-            && texture_bounds(s.output, 0, 0, s.output_w, s.output_h)
+            && texture_bounds(s.output, output_origin[0], output_origin[1], s.output_w, s.output_h)
             && ID3D12Resource::from_raw_borrowed(&s.output).is_some_and(|o| {
                 o.GetDesc()
                     .Flags
@@ -1039,12 +1089,24 @@ unsafe fn process(
     let evaluate: EvaluateFn = unsafe { core::mem::transmute(evaluate) };
     // SAFETY: the game's call, passed on as it came.
     let original = || unsafe { evaluate(list, handle, params, callback) };
-    if INTERNAL.with(Cell::get) || params.is_null() || handle.is_null() {
+    if INTERNAL.with(Cell::get) {
         return original();
+    }
+    let zero_copy_in_flight = ZERO_COPY_ACTIVE.with(Cell::get);
+    let abort_zero_copy = |fault: bool| -> Result {
+        EYE1_READY.store(false, Ordering::Release);
+        if fault {
+            ZERO_COPY_FAULTED.store(true, Ordering::Release);
+        }
+        ZERO_COPY_RETRY.with(|c| c.set(true));
+        0xBAD0_0001
+    };
+    if params.is_null() || handle.is_null() {
+        return if zero_copy_in_flight { abort_zero_copy(true) } else { original() };
     }
     // SAFETY: the game's recording list.
     let Some(l) = (unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }) else {
-        return original();
+        return if zero_copy_in_flight { abort_zero_copy(true) } else { original() };
     };
     let _recursion = Recursion::new();
     let pose = node_pose();
@@ -1054,7 +1116,7 @@ unsafe fn process(
         || pose.view > 2
         || unsafe { l.GetType() } != D3D12_COMMAND_LIST_TYPE_DIRECT
     {
-        return original();
+        return if zero_copy_in_flight { abort_zero_copy(false) } else { original() };
     }
     // SAFETY: null or the C++ half's static.
     if let Some(rt) = unsafe { RUNTIME.load(Acquire).as_ref() } {
@@ -1098,13 +1160,23 @@ unsafe fn process(
             result
         }
     };
+    let fallback_native = |g: &mut Core, fault: bool| -> Result {
+        if eye == 1 {
+            EYE1_READY.store(false, Ordering::Release);
+        }
+        if zero_copy_in_flight {
+            return abort_zero_copy(fault);
+        }
+        native(g)
+    };
     // Item #16 + PR #366: ONLY destroy our 4 private NGX DLSS instances when foveated DLSS is actually disabled!
     // Keep foveated DLSS active in the 3D VR lobby (`cvr_menu_lobby_world_shown()`), and during transient flat menus
     // or fast-travel loading screens keep `g.views[eye]` alive so fast travel never thrashes & crashes `nvngx_dlss.dll`.
     if !foveated::enabled(settings) {
         g.views[eye] = None;
-        return native(&mut g);
+        return fallback_native(&mut g, false);
     }
+    // One evaluate over both eyes side by side (per-eye DLSS off) has no single centre region to keep sharp.
     // SAFETY: the C++ half's function.
     if (unsafe { GetMenuMode() } != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown())
         || (crate::engine_stereo::enabled() && stereo_eye < 0)
@@ -1114,7 +1186,7 @@ unsafe fn process(
             unsafe { r.state().first = true };
         }
         g.native_reset[eye] = true;
-        return native(&mut g);
+        return fallback_native(&mut g, false);
     }
     let mut source = Source {
         color: core::ptr::null_mut(),
@@ -1136,11 +1208,12 @@ unsafe fn process(
         low_motion: false,
         inverted: false,
     };
+    let mut output_origin = [0u32; 2];
     let (mut flags, mut quality) = (0u32, 0u32);
     // SAFETY: the game's parameter object.
-    if !unsafe { read_source(params, &mut source, &mut flags, &mut quality) } {
+    if !unsafe { read_source(params, &mut source, &mut output_origin, &mut flags, &mut quality) } {
         message("Unsupported DLSS inputs; native rendering");
-        return native(&mut g);
+        return fallback_native(&mut g, true);
     }
     let mut config = FeatureConfig {
         output_w: source.output_w,
@@ -1157,7 +1230,7 @@ unsafe fn process(
             // Keep existing views alive across transient config gaps (e.g. fast-travel first frame before CreateFeature).
             g.native_reset[eye] = true;
             message("Waiting for game DLSS configuration; native rendering");
-            return native(&mut g);
+            return fallback_native(&mut g, false);
         }
         for (i, key) in PRESET_KEYS.iter().enumerate() {
             // SAFETY: the game's parameter object.
@@ -1260,7 +1333,7 @@ unsafe fn process(
     }
     let Some(state_ref) = g.views[eye].clone().filter(|s| keep(l, s)) else {
         message("Foveated resource initialization failed");
-        return native(&mut g);
+        return fallback_native(&mut g, true);
     };
     let _private_commands = cvr_host::probe::Internal::new();
     // SAFETY: under CORE's lock; the state's only user.
@@ -1298,7 +1371,7 @@ unsafe fn process(
             result = evaluate_region(l, p, &source, state, index, true, center_reset);
         }
         stamp(l, &timer, 2);
-        if success(result) && state.gpu.composite(l, &source, settings.show_boundary) {
+        if success(result) && state.gpu.composite_at(l, &source, output_origin, settings.show_boundary) {
             stamp(l, &timer, 3);
             finish_timer(l, timer, 4);
             state.first = false;
@@ -1307,6 +1380,12 @@ unsafe fn process(
             g.view_calls[eye] += 1;
             ACTIVE.fetch_add(1, SeqCst);
             g.native_reset[eye] = true;
+            if eye == 1 {
+                EYE1_READY.store(true, Ordering::Release);
+            }
+            if zero_copy_in_flight {
+                ZERO_COPY_HANDLED.with(|c| c.set(true));
+            }
             message("Active");
             return result;
         }
@@ -1318,7 +1397,7 @@ unsafe fn process(
         g.views[eye] = None;
         g.native_reset[eye] = true;
         message("Foveated evaluation failed; native rendering");
-        native(&mut g)
+        fallback_native(&mut g, true)
     }
 }
 unsafe extern "C" fn eval_hook<const R: usize>(
@@ -2061,6 +2140,7 @@ pub extern "C" fn cvr_foveated_dlss_reset_list(list: *mut c_void) {
 
 #[no_mangle]
 pub extern "C" fn cvr_foveated_dlss_shutdown() {
+    EYE1_READY.store(false, Ordering::Release);
     {
         let mut g = core();
         g.views = [None, None];

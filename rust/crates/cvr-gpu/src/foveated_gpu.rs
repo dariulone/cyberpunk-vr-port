@@ -157,6 +157,7 @@ float4 Upscaled(float2 uv) {
 }
 [numthreads(8,8,1)] void Composite(uint3 id : SV_DispatchThreadID) {
     if(any(id.xy >= dimensions.zw)) return;
+    const uint2 outPos = id.xy + motionBase;
     const float2 local = float2(id.xy) + 0.5 - float2(region.xy);
     const float2 rawEdge = min(local, float2(region.zw) - local);
     // Skip feathering on any edge that sits on the eye's output boundary (e.g. nasal edge on asymmetric FOV).
@@ -842,6 +843,17 @@ impl Gpu {
 
     /// Composite: the centre's output over the periphery's into the source's output (a red edge when `boundary`).
     pub fn composite(&self, list: &ID3D12GraphicsCommandList, src: &Source, boundary: bool) -> bool {
+        self.composite_at(list, src, [0, 0], boundary)
+    }
+
+    /// Composite at an explicit `[x, y]` output origin (e.g. Eye 1's right half in SBS without a staging copy).
+    pub fn composite_at(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        src: &Source,
+        output_origin: [u32; 2],
+        boundary: bool,
+    ) -> bool {
         let mut pre = Vec::with_capacity(2);
         self.push_output_transitions(
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -852,7 +864,7 @@ impl Gpu {
             // SAFETY: the recording list and borrowed live resources.
             unsafe { list.ResourceBarrier(&pre) };
         }
-        if !self.composite_dispatch(list, src, Masks::default(), [0, 0], boundary) {
+        if !self.composite_dispatch(list, src, Masks::default(), output_origin, boundary) {
             // PR #361 audit fix: restore center/periphery outputs back to UNORDERED_ACCESS if dispatch bailed
             // early (e.g. bind/keep failure) so subsequent frames never see stale NON_PIXEL_SHADER_RESOURCE state.
             let mut undo = Vec::with_capacity(2);
