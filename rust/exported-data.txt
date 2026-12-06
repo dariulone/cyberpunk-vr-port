@@ -2762,3 +2762,5 @@ CyberpunkVR_RateFoveationCounts
 CyberpunkVR_RateFoveationProbe
 CyberpunkVR_GazeOnDisplayCentre
 CyberpunkVR_HiddenAreaStereoDepth
+CyberpunkVR_EngineStereoDlssZeroCopy
+CyberpunkVR_FoveatedFastComposite

@@ -77,14 +77,14 @@ pub fn prepare(
     let uv = vec2((id.x as f32 + 0.5) / k.input_w as f32, (id.y as f32 + 0.5) / k.input_h as f32);
     let pixel = vec2(k.rect_x, k.rect_y) + uv * vec2(k.rect_w, k.rect_h);
     let scale = vec2(k.rect_w / k.input_w as f32, k.rect_h / k.input_h as f32);
-    let wide = scale.x > 2.01 || scale.y > 2.01;
+    let wide_x = scale.x > 2.01;
+    let wide_y = scale.y > 2.01;
     let size: UVec2 = color.query_size_lod(0);
     let c: Vec4 = if scale.x > 1.5 || scale.y > 1.5 {
-        let delta = if wide {
-            vec2(((scale.x - 1.0) / 3.0).max(0.0), ((scale.y - 1.0) / 3.0).max(0.0))
-        } else {
-            0.25 * scale
-        };
+        let delta = vec2(
+            if wide_x { ((scale.x - 1.0) / 3.0).max(0.0) } else { 0.25 * scale.x },
+            if wide_y { ((scale.y - 1.0) / 3.0).max(0.0) } else { 0.25 * scale.y },
+        );
         let inv = vec2(1.0 / size.x as f32, 1.0 / size.y as f32);
         let lo = vec2(k.color_base_x as f32 + 0.5, k.color_base_y as f32 + 0.5);
         let hi = vec2((k.color_base_x + k.render_w) as f32 - 0.5, (k.color_base_y + k.render_h) as f32 - 0.5);
@@ -110,8 +110,14 @@ pub fn prepare(
     // Downsampling selects a surface and its motion together at discontinuities: the 2x2 written out (a loop whose
     // result is read after it loses its last iteration in naga's HLSL).
     if scale.x > 1.0 || scale.y > 1.0 {
-        let d0 = if wide { pixel - scale * (1.0 / 3.0) } else { pixel - vec2(0.5, 0.5) };
-        let d_step = if wide { scale * (2.0 / 3.0) } else { vec2(1.0, 1.0) };
+        let d0 = vec2(
+            if wide_x { pixel.x - scale.x * (1.0 / 3.0) } else { pixel.x - 0.5 },
+            if wide_y { pixel.y - scale.y * (1.0 / 3.0) } else { pixel.y - 0.5 },
+        );
+        let d_step = vec2(
+            if wide_x { scale.x * (2.0 / 3.0) } else { 1.0 },
+            if wide_y { scale.y * (2.0 / 3.0) } else { 1.0 },
+        );
         let mut consider = |ox: f32, oy: f32| {
             let pos = d0 + vec2(ox * d_step.x, oy * d_step.y);
             let q = clamp2(IVec2::new(pos.x.floor() as i32, pos.y.floor() as i32), last);
@@ -165,7 +171,8 @@ pub fn composite(
     let top = if k.region_y == 0 { 1e9 } else { local.y };
     let bottom = if k.region_y + k.region_h >= k.render_h { 1e9 } else { k.region_h as f32 - local.y };
     let edge = vec2(left.min(right), top.min(bottom));
-    let blend = saturate(edge.x.min(edge.y) / (0.04 * k.region_w.min(k.region_h) as f32).max(1.0));
+    let min_edge = edge.x.min(edge.y);
+    let blend = saturate(min_edge / (0.04 * k.region_w.min(k.region_h) as f32).max(1.0));
     // The centre's output covers exactly the region's output pixels: read, never resampled.
     let texel = clamp2(
         IVec2::new(id.x as i32 - k.region_x as i32, id.y as i32 - k.region_y as i32),
@@ -177,11 +184,22 @@ pub fn composite(
     } else {
         let uv = vec2((id.x as f32 + 0.5) / k.render_w as f32, (id.y as f32 + 0.5) / k.render_h as f32);
         let psize: UVec2 = peripheral_t.query_size_lod(0);
-        value = if k.render_w as f32 > 2.25 * psize.x as f32 || k.render_h as f32 > 2.25 * psize.y as f32 {
-            peripheral_t.sample_by_lod(*linear, uv, 0.0)
+        let min_dim = k.render_w.min(k.render_h) as f32;
+        let far_margin = 0.15 * min_dim;
+        let far_band = 0.03 * min_dim;
+        // `inverted_depth` carries `flags.y` (fast-periphery 1-tap bilinear beyond 15% outside the foveal crop).
+        if (k.render_w as f32 > 2.25 * psize.x as f32 || k.render_h as f32 > 2.25 * psize.y as f32)
+            || (k.inverted_depth != 0 && min_edge < -(far_margin + far_band))
+        {
+            value = peripheral_t.sample_by_lod(*linear, uv, 0.0);
         } else {
-            upscaled(peripheral_t, linear, uv)
-        };
+            value = upscaled(peripheral_t, linear, uv);
+            if k.inverted_depth != 0 && min_edge < -far_margin {
+                let t = saturate((-min_edge - far_margin) / far_band.max(1.0));
+                let lin: Vec4 = peripheral_t.sample_by_lod(*linear, uv, 0.0);
+                value = value + t * (lin - value);
+            }
+        }
         if blend > 0.0 {
             let c: Vec4 = center.fetch(texel);
             value = value + blend * (c - value);

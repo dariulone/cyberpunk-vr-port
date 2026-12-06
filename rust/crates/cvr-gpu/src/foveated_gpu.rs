@@ -37,7 +37,7 @@ cbuffer Constants : register(b0) {
     uint4 bases; // Prepare: original color and depth origins; Composite: output base x/y in xy
     uint2 motionBase;
     float2 pixelScale;
-    uint4 flags; // low-res motion (or boundary in Composite), bit0 inverted depth / bit1 reactive / bit2 transparency, original output width/height
+    uint4 flags; // Prepare: low-res motion, bit0 inverted depth / bit1 reactive / bit2 transparency, orig output w/h; Composite: x=boundary, y=fast_periph
     uint4 region; // output x/y/width/height
     float2 cropShift;
 }
@@ -47,7 +47,7 @@ cbuffer Constants : register(b0) {
     const float2 pixel = sourceRect.xy + uv * sourceRect.zw;
     uint cw,ch; Color.GetDimensions(cw,ch);
     const float2 scale = sourceRect.zw / dimensions.xy;
-    const bool wide = any(scale > 2.01);
+    const bool2 wide = scale > 2.01;
     float4 color;
     if (any(scale > 1.5)) {
         // 4-tap box filter clamped to this eye's sub-rect (exact 2x2 at scale=2, exact 3x3 at scale=3).
@@ -157,7 +157,6 @@ float4 Upscaled(float2 uv) {
 }
 [numthreads(8,8,1)] void Composite(uint3 id : SV_DispatchThreadID) {
     if(any(id.xy >= dimensions.zw)) return;
-    const uint2 outPos = id.xy + motionBase;
     const float2 local = float2(id.xy) + 0.5 - float2(region.xy);
     const float2 rawEdge = min(local, float2(region.zw) - local);
     // Skip feathering on any edge that sits on the eye's output boundary (e.g. nasal edge on asymmetric FOV).
@@ -166,7 +165,8 @@ float4 Upscaled(float2 uv) {
     const float top = region.y == 0u ? 1e9 : local.y;
     const float bottom = (region.y + region.w >= dimensions.w) ? 1e9 : (float(region.w) - local.y);
     const float2 edge = float2(min(left, right), min(top, bottom));
-    const float blend = saturate(min(edge.x, edge.y) / max(1.0, 0.04 * min(region.z, region.w)));
+    const float minEdge = min(edge.x, edge.y);
+    const float blend = saturate(minEdge / max(1.0, 0.04 * min(region.z, region.w)));
     // The centre's output covers exactly the region's output pixels: read, never resampled.
     const int2 texel = clamp(int2(id.xy) - int2(region.xy), int2(0, 0), int2(region.zw) - 1);
     float4 value;
@@ -175,10 +175,19 @@ float4 Upscaled(float2 uv) {
     } else {
         const float2 uv = (float2(id.xy) + 0.5) / float2(dimensions.zw);
         uint pw, ph; Peripheral.GetDimensions(pw, ph);
-        // Use bilinear above 2.25x upscale (mode 3) to avoid Catmull-Rom stair-stepping.
-        value = any(float2(dimensions.zw) > 2.25 * float2(pw, ph))
-            ? Peripheral.SampleLevel(LinearClamp, uv, 0)
-            : Upscaled(uv);
+        const float minDim = float(min(dimensions.z, dimensions.w));
+        const float farMargin = 0.15 * minDim;
+        const float farBand = 0.03 * minDim;
+        // Use 1-tap bilinear above 2.25x upscale (mode 4) or in the far periphery (>15% outside fovea) when flags.y != 0.
+        if (any(float2(dimensions.zw) > 2.25 * float2(pw, ph)) || (flags.y != 0u && minEdge < -(farMargin + farBand))) {
+            value = Peripheral.SampleLevel(LinearClamp, uv, 0);
+        } else {
+            value = Upscaled(uv);
+            if (flags.y != 0u && minEdge < -farMargin) {
+                const float t = saturate((-minEdge - farMargin) / max(1.0, farBand));
+                value = lerp(value, Peripheral.SampleLevel(LinearClamp, uv, 0), t);
+            }
+        }
         if (blend > 0.0) value = lerp(value, Center.Load(int3(texel, 0)), blend);
     }
     if(flags.x && all(rawEdge>=0) && min(rawEdge.x,rawEdge.y)<3) value=float4(1,0,0,1);
@@ -222,6 +231,13 @@ pub struct Source {
     pub inverted: bool,
 }
 const _: () = assert!(core::mem::size_of::<Source>() == 88 && core::mem::size_of::<Region>() == 32);
+
+/// Per-call composite options: debug boundary and far-periphery 1-tap bilinear fast path.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct CompositeOpts {
+    pub boundary: bool,
+    pub fast_periph: bool,
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -781,6 +797,18 @@ impl Gpu {
         output_origin: [u32; 2],
         boundary: bool,
     ) -> bool {
+        self.composite_dispatch_ex(list, src, masks, output_origin, CompositeOpts { boundary, ..Default::default() })
+    }
+
+    /// Dispatches `Composite` into `src.output` at `output_origin` with optional far-periphery bilinear fast path.
+    pub fn composite_dispatch_ex(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        src: &Source,
+        masks: Masks,
+        output_origin: [u32; 2],
+        opts: CompositeOpts,
+    ) -> bool {
         let mut s = self.lock();
         let Some(index) = s.bind(src, masks) else { return false };
         let (Some(root), Some(composite)) = (s.root.clone(), s.composite.clone()) else {
@@ -802,7 +830,7 @@ impl Gpu {
         let data = Constants {
             dimensions: [src.render_w, src.render_h, src.output_w, src.output_h],
             bases: [output_origin[0], output_origin[1], 0, 0],
-            flags: [boundary as u32, 0, 0, 0],
+            flags: [opts.boundary as u32, opts.fast_periph as u32, 0, 0],
             rect: [c.source_x as f32, c.source_y as f32, c.input_w as f32, c.input_h as f32],
             region: [c.x, c.y, c.width, c.height],
             ..Default::default()
@@ -843,16 +871,16 @@ impl Gpu {
 
     /// Composite: the centre's output over the periphery's into the source's output (a red edge when `boundary`).
     pub fn composite(&self, list: &ID3D12GraphicsCommandList, src: &Source, boundary: bool) -> bool {
-        self.composite_at(list, src, [0, 0], boundary)
+        self.composite_at(list, src, [0, 0], CompositeOpts { boundary, ..Default::default() })
     }
 
-    /// Composite at an explicit `[x, y]` output origin (e.g. Eye 1's right half in SBS without a staging copy).
+    /// Composite at an explicit `[x, y]` output origin with optional far-periphery bilinear fast path.
     pub fn composite_at(
         &self,
         list: &ID3D12GraphicsCommandList,
         src: &Source,
         output_origin: [u32; 2],
-        boundary: bool,
+        opts: CompositeOpts,
     ) -> bool {
         let mut pre = Vec::with_capacity(2);
         self.push_output_transitions(
@@ -864,7 +892,7 @@ impl Gpu {
             // SAFETY: the recording list and borrowed live resources.
             unsafe { list.ResourceBarrier(&pre) };
         }
-        if !self.composite_dispatch(list, src, Masks::default(), output_origin, boundary) {
+        if !self.composite_dispatch_ex(list, src, Masks::default(), output_origin, opts) {
             // PR #361 audit fix: restore center/periphery outputs back to UNORDERED_ACCESS if dispatch bailed
             // early (e.g. bind/keep failure) so subsequent frames never see stale NON_PIXEL_SHADER_RESOURCE state.
             let mut undo = Vec::with_capacity(2);
@@ -2138,6 +2166,184 @@ mod tests {
                 m_out[1]
             );
             rb_motion.Unmap(0, None);
+        }
+    }
+
+    #[test]
+    fn composite_fast_periph_keeps_catmull_rom_near_fovea_and_uses_bilinear_far() {
+        const OUT: u32 = 128;
+        const PW: u32 = 64;
+        const PERIPH_PITCH: usize = PW as usize * 8; // 512 bytes/row
+        const OUT_PITCH: usize = OUT as usize * 8;   // 1024 bytes/row
+
+        // SAFETY (whole test): local WARP D3D12 resources created, executed, fenced, and unmapped here.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return };
+            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else { return };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else { return };
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+
+            let make_tex = |w: u32, h: u32, format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: w as u64,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut res: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut res).unwrap();
+                res.unwrap()
+            };
+            let make_buf = |heap_type: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: size,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+                let mut res: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut res).unwrap();
+                res.unwrap()
+            };
+            let copy_tex = |dst_res: &ID3D12Resource, src_res: &ID3D12Resource, w: u32, h: u32, pitch: u32, into_buf: bool| {
+                let tex_loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: core::mem::transmute_copy(r),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let buf_loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: core::mem::transmute_copy(r),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                Width: w,
+                                Height: h,
+                                Depth: 1,
+                                RowPitch: pitch,
+                            },
+                        },
+                    },
+                };
+                let (dst, src) = if into_buf { (buf_loc(dst_res), tex_loc(src_res)) } else { (tex_loc(dst_res), buf_loc(src_res)) };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            };
+
+            let center = Region { x: 48, y: 48, width: 32, height: 32, input_w: 32, input_h: 32, source_x: 0, source_y: 0 };
+            let periphery = Region { x: 0, y: 0, width: PW, height: PW, input_w: PW, input_h: PW, source_x: 0, source_y: 0 };
+            let gpu = Gpu::default();
+            assert!(gpu.initialize(&device, center, periphery));
+
+            let dummy_color = make_tex(OUT, OUT, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let dummy_depth = make_tex(OUT, OUT, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let dummy_motion = make_tex(OUT, OUT, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let out_slow = make_tex(OUT, OUT, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let out_fast = make_tex(OUT, OUT, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            // Fill periphery output with repeating [0, 0, 1, 1] columns (fp16 0x0000 / 0x3C00):
+            // at sub-texel f = 0.25 between 0 and 1, bilinear = 0.25 whereas Catmull-Rom = 0.203125.
+            let (_, [pc, pd, pm, po]) = gpu.prepared(false);
+            let periph_out = ID3D12Resource::from_raw(po);
+            drop((ID3D12Resource::from_raw(pc), ID3D12Resource::from_raw(pd), ID3D12Resource::from_raw(pm)));
+            let up = make_buf(D3D12_HEAP_TYPE_UPLOAD, (PERIPH_PITCH * PW as usize) as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut mapped: *mut c_void = core::ptr::null_mut();
+            up.Map(0, None, Some(&mut mapped)).unwrap();
+            let halfs = core::slice::from_raw_parts_mut(mapped.cast::<u16>(), (PERIPH_PITCH * PW as usize) / 2);
+            for y in 0..PW as usize {
+                for x in 0..PW as usize {
+                    let v: u16 = if (x % 4) >= 2 { 0x3C00 } else { 0x0000 };
+                    let idx = (y * PERIPH_PITCH) / 2 + x * 4;
+                    halfs[idx] = v;
+                    halfs[idx + 1] = v;
+                    halfs[idx + 2] = v;
+                    halfs[idx + 3] = 0x3C00;
+                }
+            }
+            up.Unmap(0, None);
+            barrier(&list, &periph_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            copy_tex(&periph_out, &up, PW, PW, PERIPH_PITCH as u32, false);
+            barrier(&list, &periph_out, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            let make_src = |out: &ID3D12Resource| Source {
+                color: dummy_color.as_raw(),
+                depth: dummy_depth.as_raw(),
+                motion: dummy_motion.as_raw(),
+                output: out.as_raw(),
+                render_w: OUT,
+                render_h: OUT,
+                output_w: OUT,
+                output_h: OUT,
+                color_x: 0, color_y: 0, depth_x: 0, depth_y: 0, motion_x: 0, motion_y: 0,
+                motion_scale_x: 1.0, motion_scale_y: 1.0,
+                low_motion: true, inverted: true,
+            };
+            assert!(gpu.composite_at(&list, &make_src(&out_slow), [0, 0], CompositeOpts { boundary: false, fast_periph: false }));
+            assert!(gpu.composite_at(&list, &make_src(&out_fast), [0, 0], CompositeOpts { boundary: false, fast_periph: true }));
+
+            let rb_slow = make_buf(D3D12_HEAP_TYPE_READBACK, (OUT_PITCH * OUT as usize) as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+            let rb_fast = make_buf(D3D12_HEAP_TYPE_READBACK, (OUT_PITCH * OUT as usize) as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+            barrier(&list, &out_slow, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(&list, &out_fast, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            copy_tex(&rb_slow, &out_slow, OUT, OUT, OUT_PITCH as u32, true);
+            copy_tex(&rb_fast, &out_fast, OUT, OUT, OUT_PITCH as u32, true);
+
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+
+            let f16_to_f32 = |h: u16| -> f32 {
+                let sign = ((h >> 15) as u32) << 31;
+                let exp = ((h >> 10) & 0x1F) as u32;
+                let mant = (h & 0x3FF) as u32;
+                if exp == 0 { f32::from_bits(sign) } else { f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13)) }
+            };
+            let read_r = |rb: &ID3D12Resource, x: usize, y: usize| -> f32 {
+                let mut ptr: *mut c_void = core::ptr::null_mut();
+                rb.Map(0, None, Some(&mut ptr)).unwrap();
+                let s = core::slice::from_raw_parts(ptr.cast::<u16>(), (OUT_PITCH * OUT as usize) / 2);
+                let v = f16_to_f32(s[(y * OUT_PITCH) / 2 + x * 4]);
+                rb.Unmap(0, None);
+                v
+            };
+
+            // Near fovea (x=35, minEdge=-12.5 > -19.2): both keep Catmull-Rom (~0.203125).
+            let near_slow = read_r(&rb_slow, 35, 64);
+            let near_fast = read_r(&rb_fast, 35, 64);
+            assert!((near_slow - 0.203125).abs() < 0.01, "expected Catmull-Rom near fovea, got {near_slow}");
+            assert!((near_fast - near_slow).abs() < 0.005, "fast_periph altered near-fovea pixel: {near_fast} vs {near_slow}");
+
+            // Far periphery (x=11, minEdge=-36.5 < -23.04): slow stays Catmull-Rom (~0.203), fast switches to bilinear (0.25).
+            let far_slow = read_r(&rb_slow, 11, 64);
+            let far_fast = read_r(&rb_fast, 11, 64);
+            assert!((far_slow - 0.203125).abs() < 0.01, "expected Catmull-Rom in far periphery when off, got {far_slow}");
+            assert!((far_fast - 0.25).abs() < 0.01, "expected 1-tap bilinear in far periphery when fast_periph=true, got {far_fast}");
         }
     }
 }

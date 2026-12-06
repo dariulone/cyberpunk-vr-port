@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
-use cvr_gpu::foveated_gpu::{Gpu, Region as GpuRegion, Source};
+use cvr_gpu::foveated_gpu::{CompositeOpts, Gpu, Region as GpuRegion, Source};
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -611,6 +611,9 @@ static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static NEXT_INSTALL: AtomicU64 = AtomicU64::new(0);
 static LAST_CALL: AtomicU64 = AtomicU64::new(0);
+/// Live switch: 1 = far-periphery 1-tap bilinear in Composite beyond 15% outside the foveal crop (default), 0 = full Catmull-Rom.
+#[no_mangle]
+pub static CyberpunkVR_FoveatedFastComposite: AtomicU32 = AtomicU32::new(1);
 static TIMINGS: Mutex<Option<FastMap<usize, Vec<Ref>>>> = Mutex::new(None);
 static HAS_TIMINGS: AtomicBool = AtomicBool::new(false);
 static RETIRED: Mutex<Vec<(usize, usize, u64, u64)>> = Mutex::new(Vec::new());
@@ -629,9 +632,9 @@ thread_local! {
 }
 
 pub fn zero_copy_ready() -> bool {
-    INSTALLED.load(Ordering::Acquire)
-        && EYE1_READY.load(Ordering::Acquire)
-        && !ZERO_COPY_FAULTED.load(Ordering::Acquire)
+    INSTALLED.load(Acquire)
+        && EYE1_READY.load(Acquire)
+        && !ZERO_COPY_FAULTED.load(Acquire)
         && foveated::enabled(foveated::cvr_foveated_get_applied_settings())
         && unsafe { GetMenuMode() } == 0
 }
@@ -647,8 +650,8 @@ pub fn end_zero_copy_eval() -> (bool, bool) {
     (handled, retry)
 }
 pub fn fault_zero_copy() {
-    EYE1_READY.store(false, Ordering::Release);
-    ZERO_COPY_FAULTED.store(true, Ordering::Release);
+    EYE1_READY.store(false, Release);
+    ZERO_COPY_FAULTED.store(true, Release);
 }
 struct Recursion(bool);
 impl Recursion {
@@ -836,22 +839,16 @@ unsafe fn read_source(
         output_origin[0] = integer(p, c"DLSS.Output.Subrect.Base.X", 0);
         output_origin[1] = integer(p, c"DLSS.Output.Subrect.Base.Y", 0);
         if let Some(areas) = crate::engine_stereo_dlss::evaluating_areas() {
-            if output_origin[0] == 0 && output_origin[1] == 0 && (areas.output.left != 0 || areas.output.top != 0) {
-                output_origin[0] = areas.output.left;
-                output_origin[1] = areas.output.top;
-            }
-            if s.depth_x == 0 && s.depth_y == 0 && (areas.depth.left != 0 || areas.depth.top != 0) {
-                s.depth_x = areas.depth.left;
-                s.depth_y = areas.depth.top;
-            }
-            if s.color_x == 0 && s.color_y == 0 && (areas.color.left != 0 || areas.color.top != 0) {
-                s.color_x = areas.color.left;
-                s.color_y = areas.color.top;
-            }
-            if s.motion_x == 0 && s.motion_y == 0 && (areas.motion.left != 0 || areas.motion.top != 0) {
-                s.motion_x = areas.motion.left;
-                s.motion_y = areas.motion.top;
-            }
+            let fill = |x: &mut u32, y: &mut u32, a: crate::neural_render::EyeArea| {
+                if *x == 0 && *y == 0 && (a.left != 0 || a.top != 0) {
+                    (*x, *y) = (a.left, a.top);
+                }
+            };
+            let [ox, oy] = output_origin;
+            fill(ox, oy, areas.output);
+            fill(&mut s.depth_x, &mut s.depth_y, areas.depth);
+            fill(&mut s.color_x, &mut s.color_y, areas.color);
+            fill(&mut s.motion_x, &mut s.motion_y, areas.motion);
         }
         *flags = integer(p, c"DLSS.Feature.Create.Flags", 0);
         *quality = integer(p, c"PerfQualityValue", 0);
@@ -1094,9 +1091,9 @@ unsafe fn process(
     }
     let zero_copy_in_flight = ZERO_COPY_ACTIVE.with(Cell::get);
     let abort_zero_copy = |fault: bool| -> Result {
-        EYE1_READY.store(false, Ordering::Release);
+        EYE1_READY.store(false, Release);
         if fault {
-            ZERO_COPY_FAULTED.store(true, Ordering::Release);
+            ZERO_COPY_FAULTED.store(true, Release);
         }
         ZERO_COPY_RETRY.with(|c| c.set(true));
         0xBAD0_0001
@@ -1162,7 +1159,7 @@ unsafe fn process(
     };
     let fallback_native = |g: &mut Core, fault: bool| -> Result {
         if eye == 1 {
-            EYE1_READY.store(false, Ordering::Release);
+            EYE1_READY.store(false, Release);
         }
         if zero_copy_in_flight {
             return abort_zero_copy(fault);
@@ -1371,7 +1368,11 @@ unsafe fn process(
             result = evaluate_region(l, p, &source, state, index, true, center_reset);
         }
         stamp(l, &timer, 2);
-        if success(result) && state.gpu.composite_at(l, &source, output_origin, settings.show_boundary) {
+        let comp_opts = CompositeOpts {
+            boundary: settings.show_boundary,
+            fast_periph: CyberpunkVR_FoveatedFastComposite.load(Relaxed) != 0,
+        };
+        if success(result) && state.gpu.composite_at(l, &source, output_origin, comp_opts) {
             stamp(l, &timer, 3);
             finish_timer(l, timer, 4);
             state.first = false;
@@ -1381,7 +1382,7 @@ unsafe fn process(
             ACTIVE.fetch_add(1, SeqCst);
             g.native_reset[eye] = true;
             if eye == 1 {
-                EYE1_READY.store(true, Ordering::Release);
+                EYE1_READY.store(true, Release);
             }
             if zero_copy_in_flight {
                 ZERO_COPY_HANDLED.with(|c| c.set(true));
@@ -2140,7 +2141,7 @@ pub extern "C" fn cvr_foveated_dlss_reset_list(list: *mut c_void) {
 
 #[no_mangle]
 pub extern "C" fn cvr_foveated_dlss_shutdown() {
-    EYE1_READY.store(false, Ordering::Release);
+    EYE1_READY.store(false, Release);
     {
         let mut g = core();
         g.views = [None, None];

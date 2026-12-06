@@ -1913,14 +1913,15 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
         for attempt in 0..2u32 {
             let use_zero_copy = eye == 1 && zero_copy_eye1 && attempt == 0;
             let mut eye_tags = s.tags.tag;
-            // Only the scaling output is the evaluate's to write (DLSS-G's HUD-less colour is output-sized but an input).
-            let mut before: Vec<CopyJob> = Vec::with_capacity(MAX_TAGS);
-            let mut after: Vec<CopyJob> = Vec::with_capacity(MAX_TAGS);
-            // The eye copies' tags must stay where the tag list points while Streamline reads it.
-            let mut own_tags: [Option<usize>; MAX_TAGS] = [None; MAX_TAGS];
             // SAFETY: an export of the C++ half.
             let copy_left =
                 rr && unsafe { CyberpunkVR_EngineStereoRrCopyLeft.load(Ordering::Relaxed) } != 0;
+            // Only the scaling output is the evaluate's to write (DLSS-G's HUD-less colour is output-sized but an input).
+            let cap = if !use_zero_copy && (eye == 1 || copy_left) { MAX_TAGS } else { 0 };
+            let mut before: Vec<CopyJob> = Vec::with_capacity(cap);
+            let mut after: Vec<CopyJob> = Vec::with_capacity(cap);
+            // The eye copies' tags must stay where the tag list points while Streamline reads it.
+            let mut own_tags: [Option<usize>; MAX_TAGS] = [None; MAX_TAGS];
             for i in 0..s.tags.count {
                 let tag = s.tags.tag[i];
                 let Some(a) = area(&tag) else { continue };
