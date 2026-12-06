@@ -77,6 +77,12 @@ pub(super) struct SetState {
     arrows: Vec<BtnRef>,
 }
 
+/// True while the VR Menu's Settings section is showing the HUD page (`PAGES[2] == "HUD"`), so the live 3D HUD
+/// fades back in for immediate preview of HUD FOV, glow, brightness, and distance adjustments.
+pub(super) fn on_hud_page(m: &Menu) -> bool {
+    m.section.as_deref() == Some("settings") && m.setv.panel && m.setv.page == 2
+}
+
 fn header_open(st: &SetState, f: &Item) -> bool {
     st.open.get(&f.id).copied().unwrap_or_else(|| has(f.flags, 8))
 }

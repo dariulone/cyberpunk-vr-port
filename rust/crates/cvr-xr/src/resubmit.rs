@@ -5,7 +5,11 @@
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 use cvr_host::log;
 use openxr_sys as xr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use xr::Handle as _;
+
+/// Tracking origin serial of `LastSubmission` (kept out-of-line so `sizeof(LastSubmission) == 752` ABI stays intact).
+static LAST_SUBMISSION_ORIGIN: AtomicU64 = AtomicU64::new(0);
 
 /// OpenXRManager::LastSubmission (include/Runtimes/OpenXRManager.hpp), field for field.
 #[repr(C)]
@@ -76,6 +80,12 @@ pub unsafe extern "C" fn cvr_xr_resubmit_last_frame(
     // next submission replaces them.
     unsafe {
         let Some(last) = last.as_mut() else { return false };
+        let current_origin = crate::tracking::origin_serial();
+        if current_origin != 0 && LAST_SUBMISSION_ORIGIN.load(Ordering::Acquire) != current_origin {
+            // Never resubmit projection poses captured in an older tracking origin after recenter.
+            last.valid = false;
+            return false;
+        }
         let n = eye_count as usize;
         let eyes: Vec<xr::Swapchain> = (0..n).map(|i| xr::Swapchain::from_raw(*eyes.add(i))).collect();
         let depths: Vec<xr::Swapchain> = (0..n).map(|i| xr::Swapchain::from_raw(*depths.add(i))).collect();
@@ -268,5 +278,8 @@ pub unsafe extern "C" fn cvr_xr_record_submission(
             last.extra_count += 1;
         }
         last.valid = n == view_count && n > 0;
+        if last.valid {
+            LAST_SUBMISSION_ORIGIN.store(crate::tracking::origin_serial(), Ordering::Release);
+        }
     }
 }

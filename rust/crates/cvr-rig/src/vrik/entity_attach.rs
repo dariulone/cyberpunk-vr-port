@@ -193,3 +193,12 @@ pub unsafe extern "C" fn VRDetachFromSlot(_this: *mut c_void, frame: *mut StackF
         *out = incoming(root) == 0;
     }
 }
+
+/// The component an entity is moved by (the engine's own root), 0 when it is not known.
+pub fn root_component(entity: *mut c_void) -> usize {
+    if entity.is_null() {
+        return 0;
+    }
+    // SAFETY: a live entity of the caller's; the layout is verified first.
+    unsafe { if verified() { root(entity) as usize } else { 0 } }
+}

@@ -65,6 +65,38 @@ pub static NEAR_CYCLES: AtomicU64 = AtomicU64::new(0);
 pub static NEAR_MOST_SHAPES: AtomicU64 = AtomicU64::new(0);
 /// round the player's chest: both hands' reach, and a cycle's walking
 pub const NEAR_RADIUS: f32 = 2.5;
+/// Maximum age of a published static near list before readers treat it as stale (normal refresh is 3000 ms).
+pub const NEAR_MAX_AGE_MS: u64 = 4500;
+
+/// Drop the active static near list without tearing down the scene (e.g. while both hands are parked during
+/// drone/camera/cutscene/menu takeover, or across a teleport/origin rebase, so streamed-out terrain/mesh pointers
+/// cannot survive until hands rearm).
+pub unsafe fn clear_near() {
+    if NEAR_FRONT.load(Acquire) >= 0 {
+        let _g = NEAR_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        NEAR_FRONT.store(-1, Release);
+    }
+    near_walk = NearWalk { phase: 0, next: 0, fill: 0, started_at: 0 };
+}
+
+/// The active static near list when present, non-empty, fresh, and (when provided) built in the caller's physics
+/// origin. Callers outside the physics thread must hold `NEAR_LOCK.read()`.
+pub unsafe fn front_if_fresh(origin: Option<&[f32; 3]>, max_age_ms: u64) -> Option<&'static NearList> {
+    let front = NEAR_FRONT.load(Acquire);
+    if !(0..=1).contains(&front) {
+        return None;
+    }
+    let l = &near_lists[front as usize];
+    if l.n == 0 || tick_ms().wrapping_sub(l.at) > max_age_ms {
+        return None;
+    }
+    if let Some(o) = origin {
+        if l.origin != *o {
+            return None;
+        }
+    }
+    Some(l)
+}
 
 /// PxGeometryQuery::getWorldBounds (PhysX3Common_x64.dll): a geometry's bounds at a pose.
 pub type BoundsFn = unsafe extern "C" fn(geometry: *const c_void, pose: *const PxTransform, inflation: f32) -> PxBounds;
@@ -186,8 +218,8 @@ pub unsafe fn near_slice(sc: P, origin: &[f32; 3]) {
                     }
                     let w = px::sim_filter(sh);
                     let group = u64::from(w[0]) | (u64::from(w[1]) << 32);
-                    let mask = u64::from(hand_filter[2]) | (u64::from(hand_filter[3]) << 32);
-                    if group == !0 || group & mask == 0 {
+                    let mask = (u64::from(hand_filter[2]) | (u64::from(hand_filter[3]) << 32)) & !super::census::BLOCKER_ONLY_BITS;
+                    if group == !0 || (group & !super::census::BLOCKER_ONLY_BITS) == 0 || group & mask == 0 {
                         continue; // what the hand's box does not meet, the fingers do not
                     }
                     let e = &mut l.s[l.n];
@@ -203,6 +235,9 @@ pub unsafe fn near_slice(sc: P, origin: &[f32; 3]) {
                     }
                     e.pose.q = qmul(&global.q, &local.q);
                     e.bounds = world_bounds(e.geometry_ptr(), &e.pose, 1.0);
+                    if !e.bounds.lo.iter().chain(e.bounds.hi.iter()).all(|v| v.is_finite()) {
+                        continue;
+                    }
                     if distance2_to_bounds(&l.center, &e.bounds) <= r2 {
                         l.n += 1;
                     }
@@ -236,4 +271,30 @@ pub unsafe fn reset_for_scene() {
         NEAR_FRONT.store(-1, Release);
     }
     near_walk = NearWalk { phase: 0, next: 0, fill: 0, started_at: 0 };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_near_and_front_if_fresh_reject_stale_and_rebased_lists() {
+        unsafe {
+            clear_near();
+            assert!(front_if_fresh(None, NEAR_MAX_AGE_MS).is_none());
+            let now = tick_ms();
+            near_lists[0].n = 3;
+            near_lists[0].origin = [10.0, 20.0, 30.0];
+            near_lists[0].at = now;
+            NEAR_FRONT.store(0, Release);
+            assert!(front_if_fresh(Some(&[10.0, 20.0, 30.0]), NEAR_MAX_AGE_MS).is_some());
+            assert!(front_if_fresh(Some(&[99.0, 20.0, 30.0]), NEAR_MAX_AGE_MS).is_none(), "origin mismatch must reject");
+            near_lists[0].at = now.wrapping_sub(NEAR_MAX_AGE_MS + 100);
+            assert!(front_if_fresh(Some(&[10.0, 20.0, 30.0]), NEAR_MAX_AGE_MS).is_none(), "stale list must reject");
+            near_lists[0].at = now;
+            clear_near();
+            assert_eq!(NEAR_FRONT.load(Acquire), -1);
+            assert!(front_if_fresh(Some(&[10.0, 20.0, 30.0]), NEAR_MAX_AGE_MS).is_none());
+        }
+    }
 }

@@ -422,7 +422,7 @@ fn seed(v: &mut LiveControlsValues) {
     v.xrMenuFollowDeg = 60.0;
     v.xrHudPanel = 1;
     v.xrHudFollowDeg = 60.0;
-    v.xrHudFov = 65.4;
+    v.xrHudFov = 70.0;
     v.xrHudDistance = 1.5;
     v.xrInteractionPanel = 1;
     v.xrInteractionFollowDeg = 0.0;
@@ -433,7 +433,7 @@ fn seed(v: &mut LiveControlsValues) {
     v.xrHudStereoDepth = 1;
     v.xrHudBrightness = 1.0;
     v.xrHudShadow = 1.0;
-    v.xrHudGlow = 1.0;
+    v.xrHudGlow = 0.0;
     // SAFETY: the C++ half's atomic.
     v.monoCascades = unsafe { CyberpunkVR_MonoCascades.load(Relaxed) };
     v.monoMode = g!(CyberpunkVR_MonoMode);
@@ -591,7 +591,7 @@ fn seed(v: &mut LiveControlsValues) {
     };
     v.xrMovementSource = lc!(xrMovementSource);
     v.xrMovementSpeedMode = 0;
-    v.xrSprintMode = 0;
+    v.xrSprintMode = 1;
     v.xrLeftStickDeadzone = 0.15;
     v.xrRightStickDeadzone = 0.15;
     v.xrMaxInputThreshold = 0.90;
@@ -659,13 +659,14 @@ fn seed(v: &mut LiveControlsValues) {
     v.xrCarryLead = lc!(xrCarryLead);
     v.xrContactMargin = lc!(xrContactMargin);
     v.xrWheelAnywhere = lc!(xrWheelAnywhere);
+    v.xrWeaponGripHold = lc!(xrWeaponGripHold);
     v.xrBikeBarLockDeg = bike_bar_lock_degrees(lc!(xrBikeBarLockDeg));
     v.xrBikeBodyLean = bike_body_lean_share(lc!(xrBikeBodyLean));
     v.savedPlaneAsScene = -1;
     v.xrWheelRadius = if lc!(xrWheelRadius) > 0.0 {
         lc!(xrWheelRadius)
     } else {
-        0.28
+        0.13
     };
     v.xrWheelSteerMaxDeg = wheel_full_lock_degrees(lc!(xrWheelSteerMaxDeg));
     v.xrWheelSteerDeadDeg = if lc!(xrWheelSteerDeadDeg) >= 0.0 {
@@ -730,6 +731,7 @@ fn hidden_area_set_settings(s: crate::hidden_area::Settings) {
 /// current settings.
 extern "C" fn subsystems_seed(p: *mut c_void) {
     crate::eye_gaze::seed_pending();
+    crate::foveated_fsr::seed_pending();
     let mut framegen = cvr_gpu::framegen_core::Settings::default();
     cvr_gpu::framegen_core::cvr_framegen_get_settings(&mut framegen);
     let mut overlay = cvr_body::vr_overlay::Settings::default();
@@ -760,6 +762,7 @@ extern "C" fn subsystems_apply(which: i32, p: *const c_void) {
             2 => {
                 crate::foveated::cvr_foveated_set_settings(s.foveated);
                 crate::eye_gaze::apply_pending();
+                crate::foveated_fsr::apply_pending();
             }
             3 => crate::fixed_vrs::cvr_vrs_set_settings(s.vrs),
             4 => hidden_area_set_settings(s.hidden_area),
@@ -772,6 +775,7 @@ extern "C" fn subsystems_apply(which: i32, p: *const c_void) {
 /// The value's destructor: its members are plain data.
 extern "C" fn subsystems_drop(_: *mut c_void) {
     crate::eye_gaze::clear_pending();
+    crate::foveated_fsr::clear_pending();
 }
 
 /// One settings line parsed into one subsystem's settings (indices as subsystems_apply's); false when it is not that
@@ -790,7 +794,7 @@ pub unsafe extern "C" fn cvr_cpp_settings_parse_subsystem(which: i32, line: *con
         match which {
             0 => cvr_settings::hud_layout::cvr_hud_layout_parse(line, s.hud_elements.as_mut_ptr()),
             1 => cvr_gpu::framegen_core::cvr_framegen_parse_setting(line, &mut s.framegen),
-            2 => crate::foveated::cvr_foveated_parse_setting(line, &mut s.foveated) || crate::eye_gaze::parse_setting(line),
+            2 => crate::foveated::cvr_foveated_parse_setting(line, &mut s.foveated) || crate::eye_gaze::parse_setting(line) || crate::foveated_fsr::parse_setting(line),
             3 => crate::vrs::cvr_vrs_parse_setting(line, &mut s.vrs),
             4 => crate::hidden_area::cvr_hidden_area_parse_setting(line, &mut s.hidden_area),
             5 => cvr_body::vr_overlay::cvr_vrui_parse_setting(line, &mut s.overlay),
@@ -990,7 +994,7 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
         if v.xrHudGlow >= 0.0 && v.xrHudGlow <= 2.0 {
             v.xrHudGlow
         } else {
-            1.0
+            0.0
         }
     );
     sub.apply(HUD);
@@ -1040,7 +1044,7 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
         if v.xrHudFov >= 30.0 && v.xrHudFov <= 120.0 {
             v.xrHudFov
         } else {
-            65.4
+            70.0
         }
     );
     lc_set!(
@@ -1297,12 +1301,12 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
     lc_set!(xrCarryLead, if v.xrCarryLead < 0.0 { 0.0 } else if v.xrCarryLead > 0.1 { 0.1 } else { v.xrCarryLead });
     lc_set!(xrContactMargin, if v.xrContactMargin < 0.0 { 0.0 } else if v.xrContactMargin > 0.05 { 0.05 } else { v.xrContactMargin });
     lc_set!(xrWheelAnywhere, b(v.xrWheelAnywhere != 0));
-    // Clamped, not trusted: below ~8 cm the grab is unreachable for a hand you cannot see; above 60 cm every grip in a
-    // car is a grab.
+    lc_set!(xrWeaponGripHold, b(v.xrWeaponGripHold != 0));
+    // Clamped, not trusted: below ~5 cm the grab is unreachable; above 60 cm every grip in a car is a grab.
     lc_set!(
         xrWheelRadius,
-        if v.xrWheelRadius < 0.08 {
-            0.08
+        if v.xrWheelRadius < 0.05 {
+            0.05
         } else if v.xrWheelRadius > 0.60 {
             0.60
         } else {

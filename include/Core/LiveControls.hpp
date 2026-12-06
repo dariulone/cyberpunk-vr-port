@@ -31,13 +31,13 @@ struct LiveControls {
     volatile float xrLootFollowDeg = 0.0f;
     volatile float xrInteractionDistance = 2.0f;
     volatile float xrInteractionFov = 75.0f;
-    volatile float xrHudFov = 65.4f;
+    volatile float xrHudFov = 70.0f;
     volatile float xrHudDistance = 1.5f;
     volatile int xrHudFollowMode = 0; // 0=head cone, 1=physical body
     volatile int xrHudStereoDepth = 1; // 0=same angular position for both eyes
     volatile float xrHudBrightness = 1.0f;
     volatile float xrHudShadow = 1.0f;
-    volatile float xrHudGlow = 1.0f;
+    volatile float xrHudGlow = 0.0f;
     volatile int xr3DofMovement;
     // 1 = this is still the first launch, i.e. the shipped UserSettings.json has not been
     // installed yet. ApplyFirstLaunchGameSettings CLEARS it to 0 once it has, so a player's own
@@ -62,9 +62,9 @@ struct LiveControls {
     volatile float xrSnapTurnAngleDeg; // degrees per snap pulse
     volatile int xrMovementSource;  // 0 = Game, 1 = HMD, 2 = LeftHand, 3 = RightHand
     volatile int xrMovementSpeedMode = 0; // 0=current fixed speed, 1=analog on foot
-    // xr_sprint_mode: 0 (default) the left stick held at the stop sprints, 1 a click of the left stick sprints until
+    // xr_sprint_mode: 0 the left stick held at the stop sprints, 1 (default) a click of the left stick sprints until
     // the stick is let go (Hooks/XInput.cpp, the sprint gesture)
-    volatile int xrSprintMode = 0;
+    volatile int xrSprintMode = 1;
     volatile float xrLeftStickDeadzone = .15f;
     volatile float xrRightStickDeadzone = .15f;
     volatile float xrMaxInputThreshold = .90f;

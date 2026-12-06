@@ -841,7 +841,7 @@ grenadeThrow = function(pl, side)
             if q ~= nil then sqi, sqj, sqk, sqr = q.i, q.j, q.k, q.r end
         end
     end)
-    trace("throw: prop at %s", sx and string.format("%.1f %.1f %.1f", sx, sy, sz) or "НЕТ")
+    trace("throw: prop at %s", sx and string.format("%.1f %.1f %.1f", sx, sy, sz) or "NONE")
 
     muteStow = true
     grenadeRelease(pl)

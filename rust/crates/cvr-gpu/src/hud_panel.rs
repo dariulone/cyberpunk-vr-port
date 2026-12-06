@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use windows::core::{w, Interface};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory4, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 pub const CHANNELS: usize = 6;
@@ -199,14 +200,63 @@ struct Render {
     /// When the channel last had something to show (GetTickCount64 ms; 0 never).
     last_content: u64,
 }
-/// A channel with nothing to show this long gives its slots' textures back.
+/// Auxiliary HUD channels (interaction, Basilisk, surveillance/scanner, hit marker) are only evicted on low-VRAM
+/// cards (< 10 GiB local budget). On 12 GB+ cards keeping all HUD slots resident avoids re-allocation into non-local
+/// system memory after native menus when the engine's streaming pool fills local VRAM (#335, #200).
+const KEEP_AUX_MIN_BUDGET_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const IDLE_RELEASE_MS: u64 = 20_000;
-/// ReleaseIdle: a channel empty for IDLE_RELEASE_MS gives back its slots' canvases, mip sources and blur targets -- three
-/// slots of ~90 MB each at the eye's size, held for the whole session once the channel had shown (the interaction
-/// window's, the scanner's, the hit marker's: ~0.8 GB of VRAM mostly idle; SteamVR leaves the game the least). They are
-/// made again off the Present thread when it shows again (a frame or two later). Slots still on the GPU or still held
-/// by the frame's drawer are left for a later call.
+
+static LOW_VRAM_ADAPTER: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Returns true when the adapter's local VRAM budget is below `KEEP_AUX_MIN_BUDGET_BYTES` (e.g. 8 GB cards).
+/// Cached once after the first successful DXGI query so `release_idle` costs a single atomic load per frame.
+fn is_low_vram_adapter(device: Option<&ID3D12Device>) -> bool {
+    match LOW_VRAM_ADAPTER.load(Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let Some(device) = device else { return false };
+    // SAFETY: standard DXGI/D3D12 queries against the live adapter LUID.
+    let low = unsafe {
+        let luid = device.GetAdapterLuid();
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return false };
+        let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter3>(luid) else { return false };
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        if adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).is_err() || info.Budget == 0 {
+            return false;
+        }
+        info.Budget < KEEP_AUX_MIN_BUDGET_BYTES
+    };
+    LOW_VRAM_ADAPTER.store(if low { 2 } else { 1 }, Relaxed);
+    low
+}
+
+/// Request HIGH residency priority on HUD panel render targets so WDDM VidMm keeps them in local VRAM rather than
+/// demoting them over PCIe during native menus or streaming pressure.
+fn set_hud_residency_high(device: &ID3D12Device, resources: &[&ID3D12Resource]) {
+    let Ok(dev1) = device.cast::<ID3D12Device1>() else { return };
+    let mut pageables: Vec<Option<ID3D12Pageable>> = Vec::with_capacity(resources.len());
+    for r in resources {
+        if let Ok(p) = (*r).cast::<ID3D12Pageable>() {
+            pageables.push(Some(p));
+        }
+    }
+    if pageables.is_empty() {
+        return;
+    }
+    let priorities = vec![D3D12_RESIDENCY_PRIORITY_HIGH; pageables.len()];
+    // SAFETY: valid device1, non-empty matching slices of live pageables and priorities.
+    let _ = unsafe { dev1.SetResidencyPriority(pageables.len() as u32, pageables.as_ptr(), priorities.as_ptr()) };
+}
+
+/// ReleaseIdle: keeps Main (ch 0) and VehicleMinimap (ch 5) permanently resident so returning from a native menu
+/// never re-allocates the active HUD into PCIe system memory (#335, #200). On 12 GB+ adapters auxiliary channels also
+/// stay resident; on < 10 GiB adapters empty auxiliary channels still release after IDLE_RELEASE_MS to preserve VRAM.
 fn release_idle(r: &mut Render, channel: u32) {
+    if channel == 0 || channel == VEHICLE_MINIMAP || !is_low_vram_adapter(r.device_owner.as_ref()) {
+        return;
+    }
     if r.last_content == 0 || now().wrapping_sub(r.last_content) < IDLE_RELEASE_MS {
         return;
     }
@@ -575,6 +625,7 @@ fn make_textures(device: &ID3D12Device, width: u32, height: u32) -> Option<Textu
         let blur = committed(device, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, Some(&clear))?;
         desc.MipLevels = 1;
         let blur_temp = committed(device, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, Some(&clear))?;
+        set_hud_residency_high(device, &[&canvas, &raw, &blur, &blur_temp]);
         cvr_host::hitch::end(span, 0.0, || format!("HUD panel slot textures made off the Present thread for {width}x{height}"));
         Some(Textures { canvas, raw, blur, blur_temp })
     }
@@ -1038,6 +1089,7 @@ pub extern "C" fn cvr_hud_panel_shutdown(channel: u32) {
             slot.raw = None;
             slot.blur = None;
             slot.blur_temp = None;
+            slot.pending = None;
             slot.frame_constants = None;
             slot.hud_constants = None;
             slot.exposure = None;

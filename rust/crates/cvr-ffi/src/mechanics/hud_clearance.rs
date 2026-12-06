@@ -98,8 +98,8 @@ fn measure(pick: &mut usize, seen: &mut Option<Seen>) -> Result<f64, String> {
     let camera = super::view::camera()?;
     let Some((o, f4)) = camera.filter(|_| !sq.is_null()) else { return Ok(0.0) };
     let f = v3(f4);
-    // Camera right (world up = +Z) and up.
-    let Some(r) = norm(cross(f, [0.0, 0.0, 1.0])) else { return Ok(0.0) };
+    // Camera right (world up = +Z) and up; fall back cleanly when looking nearly straight down/up (e.g. Chimera roof #357).
+    let Some(r) = norm(cross(f, [0.0, 0.0, 1.0])).or_else(|| norm(cross(f, [1.0, 0.0, 0.0]))) else { return Ok(0.0) };
     let u = cross(r, f);
     let mut nearest = 99.0;
     let mut hits = 0;

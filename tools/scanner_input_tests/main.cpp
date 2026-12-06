@@ -26,12 +26,15 @@ bool Adjust(int,float* p,float*) {++adjusted;p[0]=-5;return true;}
 void Check(bool value){if(!value)throw std::runtime_error("scanner input regression");}
 int main(){
     constexpr float pi=3.14159265358979323846f;
-    const float up=std::tan(44*pi/180),down=std::tan(-55*pi/180),half=(up-down)*.5f;
+    const float up=std::tan(44*pi/180),down=std::tan(-55*pi/180),half=(up-down)*.5f,midTan=(up+down)*.5f;
     const auto gaze=cvr::gaze::FromWindows(up,down,up,down);
-    Check(std::abs((gaze.tangentY-(up+down)*.5f)/half)<1.e-6f);
-    // Native-dot translation and the XR panel must land on the same pixel.
-    const float nativeY=(1+gaze.ndcY)*3088*.5f;
-    Check(std::abs(nativeY+cvr::gaze::CanvasOffset(gaze,3088,2856.f/3840)*(2856.f/3840)-1544)<.001f);
+    const float expectedTan=std::tan((-5.5f)*pi/180);
+    Check(std::abs(gaze.tangentY-expectedTan)<1.e-5f);
+    Check(std::abs(gaze.ndcY-expectedTan/half)<1.e-5f);
+    // Native-dot translation and the XR panel (3D ray at tangentY) must land on the exact same pixel.
+    const float panelY=(1-(gaze.tangentY-midTan)/half)*3088*.5f;
+    const float dotY=(1+midTan/half)*3088*.5f+cvr::gaze::CanvasOffset(gaze,3088,2856.f/3840)*(2856.f/3840);
+    Check(std::abs(panelY-dotY)<.001f);
     std::array<uint8_t,0x31240> cache{};
     // The 2.5 source cache is 0x2F0 bytes; the rest stands for the next heap block, which must stay untouched.
     std::array<uint8_t,0x400> source{};

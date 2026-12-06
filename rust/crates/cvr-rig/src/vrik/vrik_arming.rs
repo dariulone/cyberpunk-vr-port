@@ -70,6 +70,9 @@ extern "C" {
     fn cvr_cpp_pose_unlock();
     fn cvr_cpp_set_pose_heading_ready(ready: bool);
     fn cvr_cpp_cutscene_suspend_tier() -> i32;
+    fn cvr_cpp_face_preserve_mirror_bone(index: u32) -> bool;
+    fn cvr_cpp_face_bind_mirror(entity: *mut c_void);
+    fn cvr_cpp_face_clear_mirror();
 }
 
 // ---- the engine's rig, read under SEH -------------------------------------------------------------------------
@@ -735,6 +738,8 @@ fn qpc_ms(ticks: i64) -> f64 {
     ticks as f64 / per_ms
 }
 fn mirror_clear() {
+    // SAFETY: clears facial tracking mirror binding (src/Anim/FaceTracking.cpp).
+    unsafe { cvr_cpp_face_clear_mirror() };
     MIRROR_ACTIVE.store(0, Ordering::Release);
     let mut m = mirror();
     MIRROR_TRACK_A.store(0, Ordering::Relaxed);
@@ -808,7 +813,7 @@ pub unsafe extern "C" fn VRIK_MirrorDoublePass(bone_buf: *mut u8, track_buf: usi
         if bones > 0 && cached > 0 && slots >= bones {
             for i in 0..bones as usize {
                 let j = m.map.get(i).copied().unwrap_or(-1);
-                if j < 0 || j as u32 >= cached {
+                if j < 0 || j as u32 >= cached || cvr_cpp_face_preserve_mirror_bone(i as u32) {
                     continue;
                 }
                 let j = j as usize;
@@ -897,6 +902,7 @@ pub unsafe extern "C" fn VRMirrorDouble(_this: *mut c_void, frame: *mut StackFra
         fail();
         return;
     }
+    cvr_cpp_face_bind_mirror(instance);
     {
         let m = MIRROR.read().unwrap_or_else(|p| p.into_inner());
         if MIRROR_ACTIVE.load(Ordering::Acquire) != 0

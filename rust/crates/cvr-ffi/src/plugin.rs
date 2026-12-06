@@ -76,6 +76,25 @@ unsafe extern "C" fn nightcoop_update(app: *mut GameApplication) -> bool {
 }
 static STARTED: AtomicBool = AtomicBool::new(false);
 static DISABLED: AtomicBool = AtomicBool::new(false);
+static DESKTOP_SELECTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_disabled() -> bool {
+    DISABLED.load(Ordering::Acquire)
+}
+
+pub(crate) fn desktop_selected() -> bool {
+    DESKTOP_SELECTED.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "vrik")]
+fn retire_legacy_for_flat_launch() {
+    crate::input_config::retire_input_loader_copies();
+    if let Some(root) = paths::game_root() {
+        scripts::retire_legacy_scripts(&root, "CyberpunkVRPort_");
+    }
+    #[cfg(all(feature = "vrik", not(test)))]
+    crate::cet_migration::run();
+}
 
 const fn parse_u32(s: &str) -> u32 {
     let b = s.as_bytes();
@@ -160,9 +179,6 @@ unsafe fn load(handle: PluginHandle, sdk_ptr: *const Sdk) -> bool {
         return true;
     }
     install_panic_log();
-    // The exports' tables, before anything renders (formerly C++ static initialisers).
-    #[cfg(feature = "vrik")]
-    cvr_render::export_attach::attach();
     // TWO COPIES HOOK EVERYTHING TWICE, natives included: this copy stays out before it registers or hooks anything.
     if let Some(other) = paths::retire_old_name().or_else(paths::other_copy) {
         DISABLED.store(true, Ordering::Release);
@@ -176,15 +192,57 @@ unsafe fn load(handle: PluginHandle, sdk_ptr: *const Sdk) -> bool {
     // SAFETY (this and every cvr_cpp_* call below): the C++ half's seams, called once from the loader's thread as
     // Main.cpp called them.
     unsafe { cvr_cpp_init_runtime_paths() };
-    // The launcher: desktop or VR, before anything registers or hooks.
+    // The launcher: desktop or VR, build gate, and loader hooks before switching UserSettings.json to VR.
     #[cfg(feature = "vrik")]
-    if !cvr_render::vr_core_settings::choose_vr_launch() {
-        crate::input_config::retire_input_loader_copies();
+    let previous_vr_enabled = {
+        let choice = cvr_render::vr_core_settings::choose_vr_launch_detailed();
+        if !choice.vr {
+            DESKTOP_SELECTED.store(true, Ordering::Release);
+            crate::first_launch::apply_launch_settings_profile(false, choice.previous_vr_enabled);
+            retire_legacy_for_flat_launch();
+            DISABLED.store(true, Ordering::Release);
+            log!(
+                "[launcher] Desktop launch selected{}. Bypassing VR plugin initialization before any hooks or registrations.\n",
+                if choice.overridden { " (CLI/env override)" } else { "" }
+            );
+            cvr_host::log::flush();
+            return false;
+        }
+        choice.previous_vr_enabled
+    };
+    if !game_build::supported() {
+        #[cfg(feature = "vrik")]
+        {
+            crate::first_launch::apply_launch_settings_profile(false, previous_vr_enabled);
+            retire_legacy_for_flat_launch();
+        }
         DISABLED.store(true, Ordering::Release);
-        log!("[launcher] Desktop launch selected. Releasing the VR plugin before registration.\n");
+        let id = game_build::identity();
+        log!("[build] game {}, port made for {}: NOT the same build -- VR off, nothing installed.\n", id.running, id.expected);
+        unsupported_build_message();
+        // The one thing kept: it touches no engine address, only a resident capture layer. Without it a RenderDoc
+        // launch of a build we do not know loses NVAPI and with it ray tracing.
+        unsafe { cvr_cpp_renderdoc_allow_nvapi() };
+        cvr_host::log::flush();
+        return !crate::loader::is_attached();
+    }
+    if crate::loader::is_attached() && !unsafe { crate::loader::install_hooks() } {
+        #[cfg(feature = "vrik")]
+        {
+            crate::first_launch::apply_launch_settings_profile(false, previous_vr_enabled);
+            retire_legacy_for_flat_launch();
+        }
+        DISABLED.store(true, Ordering::Release);
         cvr_host::log::flush();
         return false;
     }
+    #[cfg(feature = "vrik")]
+    crate::first_launch::apply_launch_settings_profile(true, previous_vr_enabled);
+    // the guarded reads' faults taken before the engine's crash handler sees them (seh.rs)
+    cvr_engine::install_first_chance();
+    // The exports' tables, before anything renders (formerly C++ static initialisers).
+    #[cfg(feature = "vrik")]
+    cvr_render::export_attach::attach();
     log!("=== CyberpunkVRPort red4ext plugin loaded (no dxgi proxy) ===\n");
     log!("[rust] entry points, log, folders, build gate and script compiler in Rust (CyberpunkVRPort {}, cvr_rust {})\n",
         cvr_host::RELEASE, env!("CARGO_PKG_VERSION"));
@@ -213,18 +271,6 @@ unsafe fn load(handle: PluginHandle, sdk_ptr: *const Sdk) -> bool {
     };
     unsafe { cvr_cpp_vendor_route_watchdog_registered(watchdog) };
     log!("[vendor-route] main-thread watchdog registered={}\n", i32::from(watchdog));
-    // THE BUILD GATE.
-    if !game_build::supported() {
-        DISABLED.store(true, Ordering::Release);
-        let id = game_build::identity();
-        log!("[build] game {}, port made for {}: NOT the same build -- VR off, nothing installed.\n", id.running,
-            id.expected);
-        unsupported_build_message();
-        // The one thing kept: it touches no engine address, only a resident capture layer. Without it a RenderDoc
-        // launch of a build we do not know loses NVAPI and with it ray tracing.
-        unsafe { cvr_cpp_renderdoc_allow_nvapi() };
-        return true;
-    }
     let id = game_build::identity();
     if game_build::overridden() {
         log!("[build] game {}, port made for {}: CVR_ALLOW_UNKNOWN_BUILD=1 -- every old address trusted.\n",
@@ -232,6 +278,13 @@ unsafe fn load(handle: PluginHandle, sdk_ptr: *const Sdk) -> bool {
     } else {
         log!("[build] game {} matches the port's build.\n", id.running);
     }
+    // The game's process on the 3D V-Cache die (a 7950X3D-type CPU in a VR session, where Game Mode does not park the
+    // other die). Here and not at the loader's attach: past every return above where the port steps aside (another
+    // copy installed, Desktop chosen in the launcher, a game build it does not know -- the game then runs as it is,
+    // unpinned) and past migrate_legacy_layout/init_runtime_paths, so the ini it reads is the one this launch uses.
+    // Still synchronous inside WinMain, before the engine makes its job threads. One log line; never stops the load
+    // (vcache_affinity.rs).
+    crate::vcache_affinity::apply_at_load();
     unsafe {
         cvr_cpp_input_config_apply();
         cvr_cpp_tweak_records_install(handle, sdk_ptr);
@@ -302,6 +355,10 @@ unsafe fn load(handle: PluginHandle, sdk_ptr: *const Sdk) -> bool {
     unsafe {
         ApplyFirstLaunchGameSettings();
         ApplyLaunchWindowMode();
+    }
+    #[cfg(feature = "vrik")]
+    crate::first_launch::sync_vr_settings_profile_after_boot();
+    unsafe {
         CyberpunkVRPort_InitStereo();
         CyberpunkVRPort_PluginBootstrap();
         cvr_cpp_start_worker_thread();
@@ -329,13 +386,9 @@ unsafe fn unload() {
 
 #[no_mangle]
 pub unsafe extern "C" fn Main(handle: PluginHandle, reason: u8, sdk: *const Sdk) -> bool {
-    guard("Main", true, || {
+    guard("Main", reason != 0, || {
         match reason {
-            0 => {
-                // the guarded reads' faults taken before the engine's crash handler sees them (seh.rs)
-                cvr_engine::install_first_chance();
-                return unsafe { load(handle, sdk) };
-            }
+            0 => return unsafe { load(handle, sdk) },
             1 => unsafe { unload() },
             other => log!("[rust] Main with unknown reason {other}\n"),
         }

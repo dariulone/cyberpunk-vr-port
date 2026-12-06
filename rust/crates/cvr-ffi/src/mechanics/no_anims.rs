@@ -502,8 +502,76 @@ fn cadence_player(this: &Handle, sc: &Handle, si: &Handle) -> Handle {
         Handle::null()
     }
 }
-/// VRShotIntervalReady: the hand's 100 ms since its last shot (kept on the player: changing items or modes cannot
-/// reset a hand).
+/// Active semi-auto mechanical cycle floor per hand [left=0, right=1] in ms (updated per weapon archetype: 52 ms pistol,
+/// 72 ms rifle, 92 ms shotgun, 60 ms cocked SA / 82 ms DA revolver).
+static SEMI_CYCLE_MS: [std::sync::atomic::AtomicU32; 2] = [
+    std::sync::atomic::AtomicU32::new(52),
+    std::sync::atomic::AtomicU32::new(52),
+];
+
+fn classify_trigger_profile(weapon: &Handle, revolver_sa: Option<bool>) -> (cvr_input::trigger::TriggerProfile, u32) {
+    use cvr_input::trigger::TriggerProfile;
+    if weapon.is_null() {
+        return (TriggerProfile::SEMI_PISTOL, 52);
+    }
+    let data = rt::obj(weapon, "GetItemData", &[]);
+    let itype = rt::call(&data, "GetItemType", &[])
+        .and_then(|v| Val::of(&v).num())
+        .and_then(|n| crate::script_call::enum_name("gamedataItemType", n as i64))
+        .unwrap_or_default();
+    let mode_rec = rt::obj(weapon, "GetCurrentTriggerMode", &[]);
+    let tmode = rt::call(&mode_rec, "Type", &[])
+        .and_then(|v| Val::of(&v).num())
+        .and_then(|n| crate::script_call::enum_name("gamedataTriggerMode", n as i64))
+        .unwrap_or_default();
+
+    if let Some(sa) = revolver_sa {
+        if sa {
+            (TriggerProfile::REVOLVER_SA, 60u32)
+        } else {
+            (TriggerProfile::REVOLVER_DA, 82u32)
+        }
+    } else if itype.contains("Revolver") {
+        (TriggerProfile::REVOLVER_DA, 82u32)
+    } else if tmode == "FullAuto" {
+        (TriggerProfile::FULL_AUTO, 50u32)
+    } else if tmode == "Burst" {
+        (TriggerProfile::BURST, 50u32)
+    } else if tmode == "Charge" {
+        (TriggerProfile::CHARGE, 65u32)
+    } else if itype.contains("Shotgun") {
+        (TriggerProfile::SEMI_RIFLE, 92u32)
+    } else if itype.contains("Rifle") || itype.contains("Sniper") || itype.contains("Precision") {
+        (TriggerProfile::SEMI_RIFLE, 72u32)
+    } else {
+        (TriggerProfile::SEMI_PISTOL, 52u32)
+    }
+}
+
+/// Publish trigger profile & mechanical slide cycle floor for a specific hand (`0` = left, `1` = right).
+pub(super) fn publish_trigger_profile_hand(hand: usize, weapon: &Handle, revolver_sa: Option<bool>) {
+    let (prof, cycle_ms) = classify_trigger_profile(weapon, revolver_sa);
+    let idx = hand.min(1);
+    cvr_input::trigger::set_active_profile_hand(idx, prof);
+    SEMI_CYCLE_MS[idx].store(cycle_ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Publish trigger profile & mechanical slide cycle floor for the primary drawn weapon (updates both hands when not
+/// dual-wielding, or the primary hand only when a partner gun owns the left hand).
+pub(super) fn publish_trigger_profile(weapon: &Handle, revolver_sa: Option<bool>) {
+    let (prof, cycle_ms) = classify_trigger_profile(weapon, revolver_sa);
+    let (dual, _, _) = super::reds_hooks::dual_triggers();
+    if dual {
+        cvr_input::trigger::set_active_profile_hand(1, prof);
+        SEMI_CYCLE_MS[1].store(cycle_ms, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        cvr_input::trigger::set_active_profile(prof);
+        SEMI_CYCLE_MS[0].store(cycle_ms, std::sync::atomic::Ordering::Relaxed);
+        SEMI_CYCLE_MS[1].store(cycle_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// VRShotIntervalReady: per-archetype VR mechanical slide cycle floor (e.g. 52 ms pistol, 72 ms rifle).
 fn shot_interval_ready(this: &Handle, sc: &Handle, si: &Handle) -> bool {
     let player = cadence_player(this, sc, si);
     if player.is_null() {
@@ -538,12 +606,22 @@ fn finger_semi_auto(this: &Handle, sc: &Handle, si: &Handle) -> bool {
         && !flag(this, "IsInVisionModeActiveState", &[A::H(sc), A::H(si)])
         && !frenzy(this, si)
 }
-fn has_fresh_action(weapon: &Handle) -> bool {
-    let action = finger_action();
+fn finger_action_for(this: &Handle) -> u64 {
+    if super::reds_hooks::dual_triggers().0 {
+        cvr_rig::vrik::xinput::cvr_input_dual_finger_action(flag(this, "IsLeftWeaponLogic", &[]))
+    } else {
+        finger_action()
+    }
+}
+fn has_fresh_action_for(this: &Handle, weapon: &Handle) -> bool {
+    let action = finger_action_for(this);
     action != 0 && with_finger(weapon, |w| action != w.last_action).unwrap_or(false)
 }
-fn consume_finger_action(weapon: &Handle, awaiting_native_press: bool) {
-    let action = finger_action();
+fn consume_finger_action_for(this: &Handle, weapon: &Handle, awaiting_native_press: bool) {
+    let action = finger_action_for(this);
+    if action != 0 && super::reds_hooks::dual_triggers().0 {
+        cvr_rig::vrik::xinput::cvr_input_consume_dual_finger_action(flag(this, "IsLeftWeaponLogic", &[]), action);
+    }
     with_finger(weapon, |w| {
         w.last_action = action;
         w.await_press_count = action != 0 && awaiting_native_press;
@@ -555,10 +633,10 @@ fn rejected_press(w: &Finger, count: u32, keyboard: bool) -> bool {
 }
 /// VRDiscardEarlyPress: a press the game kept from before the interval is remembered as rejected (and, for a pull XR
 /// has not handed the game yet, the count that follows it too).
-fn discard_early_press(weapon: &Handle, si: &Handle, last_shot_press: (bool, f64)) {
+fn discard_early_press(this: &Handle, weapon: &Handle, si: &Handle, last_shot_press: (bool, f64)) {
     let held = ranged(si, "GetActionValue") > 0.0;
     let count = ranged(si, "GetActionPressCount") as u32;
-    let action = finger_action();
+    let action = finger_action_for(this);
     with_finger(weapon, |w| {
         let fresh = action != 0 && action != w.last_action;
         let known = rejected_press(w, count, false);
@@ -581,12 +659,13 @@ fn auto_release_blocks(weapon: &Handle, slot: i32, count: u32, travel: f32, fres
             w.auto_released = false;
         }
         // A delayed first FullAuto transition can outlast the fresh-press token: full travel still names the source.
-        if fresh || (w.auto_slot == 0 && travel >= 0.85) {
+        if fresh || (w.auto_slot == 0 && travel >= 0.68) {
             w.auto_slot = slot;
             w.auto_press_count = count;
             w.auto_released = false;
         }
-        if w.auto_slot == slot && travel <= 0.20 {
+        // VR crisp release: stop FullAuto immediately at 0.45 reset (zero unwanted burst run-on!).
+        if w.auto_slot == slot && travel <= 0.45 {
             w.auto_released = true;
         }
         w.auto_released
@@ -633,36 +712,35 @@ fn can_begin_charge(this: &Handle, sc: &Handle, si: &Handle) -> bool {
         return false;
     }
     if !shot_interval_ready(this, sc, si) {
-        discard_early_press(&weapon, si, last_charge_press(this, sc));
+        discard_early_press(this, &weapon, si, last_charge_press(this, sc));
         return false;
     }
-    if finger_action() != 0 {
-        return has_fresh_action(&weapon);
+    if finger_action_for(this) != 0 {
+        return has_fresh_action_for(this, &weapon);
     }
     let count = ranged(si, "GetActionPressCount") as u32;
     let kbm = last_used_kbm(si);
     ranged(si, "GetActionValue") > 0.0 && !with_finger(&weapon, |w| rejected_press(w, count, kbm)).unwrap_or(false)
 }
 
-/// WeaponTransition.CanPerformNextShotInSequence: CycleRound's exit and the semi-automatic's entry both ask it; the
-/// finger's route replaces the mouse and pad CycleTime with its accepted-shot interval.
+/// WeaponTransition.CanPerformNextShotInSequence:
+/// - For semi-auto firearms on the VR trigger route: uses VR fast mechanical slide cycle floor (`52-92 ms`)
+///   WITHOUT discarding early buffered double-tap pulls (so a buffered tap fires on the exact frame the slide closes!).
+/// - For FullAuto, Burst, and Charge weapons: runs CP2077's true native `CycleTime` unthrottled (900+ RPM SMGs!).
 fn next_shot(call: &mut Call) {
-    let (this, weapon, sc, si) = (call.this(), call.arg_handle(0), call.arg_handle(1), call.arg_handle(2));
-    let finger = finger_semi_auto(&this, &sc, &si);
-    let ready = shot_interval_ready(&this, &sc, &si);
-    if !ready && finger && flag(&this, "ShouldShoot", &[A::H(&si)]) {
-        discard_early_press(&weapon, &si, last_charge_press(&this, &sc));
-    }
-    let v = ready && (finger || {
+    let (this, _weapon, sc, si) = (call.this(), call.arg_handle(0), call.arg_handle(1), call.arg_handle(2));
+    if finger_semi_auto(&this, &sc, &si) {
+        call.set_result_bool(shot_interval_ready(&this, &sc, &si));
+    } else {
         call.original();
-        call.result_bool()
-    });
-    call.set_result_bool(v);
+    }
 }
 /// WeaponTransition.IsSemiAutoAction: a fresh physical pull, or (no pull published) the game's own press once.
 fn semi_auto_action(call: &mut Call) {
     let (this, weapon, sc, si) = (call.this(), call.arg_handle(0), call.arg_handle(1), call.arg_handle(2));
-    if dual_hand_released(&this, &sc, &si) {
+    let act = finger_action_for(&this);
+    let fresh = act != 0 && has_fresh_action_for(&this, &weapon);
+    if !fresh && dual_hand_released(&this, &sc, &si) {
         call.set_result_bool(false);
         return;
     }
@@ -670,9 +748,8 @@ fn semi_auto_action(call: &mut Call) {
         return; // the original
     }
     let should = flag(&this, "ShouldShoot", &[A::H(&si)]);
-    if finger_action() != 0 {
-        let v = should && has_fresh_action(&weapon);
-        call.set_result_bool(v);
+    if act != 0 {
+        call.set_result_bool(should && fresh);
         return;
     }
     if !should || ranged(&si, "GetActionValue") <= 0.0 {
@@ -737,7 +814,7 @@ fn semi_attach(call: &mut Call) {
         }
     }
     if player {
-        consume_finger_action(&rt::obj(&this, "GetWeaponObject", &[A::H(&si)]), false);
+        consume_finger_action_for(&this, &rt::obj(&this, "GetWeaponObject", &[A::H(&si)]), false);
         rt::call(&this, "EnableOnEnterCondition", &[A::B(true)]);
     }
 }
@@ -749,38 +826,38 @@ fn semi_keep_enabled(call: &mut Call) {
 }
 fn semi_enter(call: &mut Call) {
     let (this, sc, si) = (call.this(), call.arg_handle(0), call.arg_handle(1));
-    let input = rt::field(&this, "m_inputValue").or_else(|| rt::field(&this, "inputValue")).and_then(|v| v.num()).unwrap_or(0.0);
-    if listener(&this) && input <= 0.0 && finger_action() != 0 && finger_semi_auto(&this, &sc, &si) {
+    // Zero-lag VR semi-auto entry (both single-hand and dual-wield): whenever a fresh buffered XR break is live,
+    // admit immediately without waiting for XInput's RangedAttack m_inputValue to drop/rise on a separate frame!
+    if listener(&this) && finger_action_for(&this) != 0 && finger_semi_auto(&this, &sc, &si) {
         let weapon = rt::obj(&this, "GetWeaponObject", &[A::H(&si)]);
         let v = flag(&this, "ShouldShoot", &[A::H(&si)])
-            && has_fresh_action(&weapon)
+            && has_fresh_action_for(&this, &weapon)
             && flag(&this, "CanPerformNextSemiAutoShot", &[A::H(&weapon), A::H(&sc), A::H(&si)]);
         call.set_result_bool(v);
     }
 }
-/// ShootEvents.OnEnter: the hand's next shot 100 ms on, and the finger's pull consumed by the shot it made.
+/// ShootEvents.OnEnter: set per-hand mechanical slide cycle deadline (52-92 ms) and consume any buffered break token.
 fn shot_taken(call: &mut Call) {
     let (this, sc, si) = (call.this(), call.arg_handle(0), call.arg_handle(1));
+    let left = flag(&this, "IsLeftWeaponLogic", &[]);
+    let side = usize::from(!left);
     let player = cadence_player(&this, &sc, &si);
     if !player.is_null() {
-        let deadline = engine_time() + 0.10;
-        let left = flag(&this, "IsLeftWeaponLogic", &[]);
+        let cycle_s = f64::from(SEMI_CYCLE_MS[side].load(std::sync::atomic::Ordering::Relaxed)) * 0.001;
+        let deadline = engine_time() + cycle_s;
         let mut g = NEXT_SHOT.lock().unwrap_or_else(|p| p.into_inner());
         if g.0 != player.instance as usize {
             *g = (player.instance as usize, [0.0; 2]);
         }
-        g.1[usize::from(!left)] = deadline;
+        g.1[side] = deadline;
     }
-    if finger_semi_auto(&this, &sc, &si) {
-        consume_finger_action(&rt::obj(&this, "GetWeaponObject", &[A::H(&si)]), ranged(&si, "GetActionValue") <= 0.0);
-    }
+    // Always consume the hand's buffered break token (including full-auto dual-wield guns) so releasing a full-auto
+    // trigger never coasts on an unconsumed buffer token for 90 ms.
+    consume_finger_action_for(&this, &rt::obj(&this, "GetWeaponObject", &[A::H(&si)]), ranged(&si, "GetActionValue") <= 0.0);
 }
-/// BurstDecisions.ToShoot: each committed follow-up of a burst has its native timer and the hand's interval.
+/// BurstDecisions.ToShoot: each committed follow-up of a burst runs at CP2077's native burst cadence (no 100 ms cap!).
 fn burst_to_shoot(call: &mut Call) {
-    let (this, sc, si) = (call.this(), call.arg_handle(0), call.arg_handle(1));
     call.original();
-    let v = call.result_bool() && shot_interval_ready(&this, &sc, &si);
-    call.set_result_bool(v);
 }
 /// ChargeDecisions.EnterCondition and CycleTriggerModeDecisions.ToCharge: entry to a charge gated; once admitted the
 /// release, the perfect charge and fire-when-ready stay native.
@@ -861,7 +938,10 @@ pub(super) fn self_test(dt: f64) {
     thread_local! {
         static T: std::cell::Cell<(f64, u32, usize)> = const { std::cell::Cell::new((0.0, 0, 0)) };
     }
-    if std::env::var_os("CVR_NOANIMS_TEST").is_none() {
+    // the switch read once, at the first tick (it is inherited at launch: set it before the game starts); this runs
+    // every frame, and each read took the environment's lock and scanned its block for nothing
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_NOANIMS_TEST").is_some()) {
         return;
     }
     let pl = super::belt::player();

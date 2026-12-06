@@ -85,24 +85,38 @@ def port_log_count(start, needle):
 
 
 def dev(command, timeout=20.0):
-    """Runs one development command; returns its "[dev]" answer line (the port polls the file twice a second)."""
+    """Runs one development command; returns its "[dev]" answer line (the port polls the file twice a second).
+
+    The port deletes the file when it has read it: a command waits for the one before it to be taken (one written over
+    another before the port read it is lost), and its answer is the first "[dev] <its first word>" line after it -- a
+    late line of something else is not its answer -- or, without one 1.5 s after it was taken, the first "[dev]" line.
+    """
+    deadline = time.monotonic() + timeout
+    while DEV_FILE.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
     start = log_size()
     tmp = DEV_FILE.with_suffix('.tmp')
     tmp.write_text(command + '\n', encoding='ascii')
     tmp.replace(DEV_FILE)
     sent = qpc()
-    deadline = time.monotonic() + timeout
+    word = command.split()[0] if command.split() else ''
+    taken = None
     while time.monotonic() < deadline:
         time.sleep(0.05)
+        if taken is None and not DEV_FILE.exists():
+            taken = time.monotonic()
         try:
             with open(PORT_LOG, 'rb') as f:
                 f.seek(start)
                 text = f.read().decode('utf-8', errors='replace')
         except OSError:
             continue
-        for line in text.splitlines():
-            if '[dev]' in line:
-                return dict(command=command, answer=line.split('[dev]', 1)[1].strip(), sentQpc=sent, answerQpc=qpc())
+        answers = [line.split('[dev]', 1)[1].strip() for line in text.splitlines() if '[dev]' in line]
+        mine = [a for a in answers if word and a.startswith(word)]
+        if mine:
+            return dict(command=command, answer=mine[0], sentQpc=sent, answerQpc=qpc())
+        if answers and taken is not None and time.monotonic() - taken > 1.5:
+            return dict(command=command, answer=answers[0], sentQpc=sent, answerQpc=qpc())
     raise TimeoutError(f'no "[dev]" answer to {command!r} (is the marker {DEV_MARKER} in place?)')
 
 

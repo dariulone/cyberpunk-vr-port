@@ -847,6 +847,7 @@ unsafe fn place_head_anchored_body(boneBuf: *mut u8, camera_target: *const f32, 
 
 #[no_mangle]
 pub unsafe extern "C" fn VRIK_PlaceVehicleCombatUpper(boneBuf: *mut u8, cameraTarget: *const f32, headRotation: *const f32, headIdx: i32) -> bool {
+    arm_exit_posture_blend();
     place_head_anchored_body(boneBuf, cameraTarget, headRotation, headIdx, true)
 }
 
@@ -857,6 +858,7 @@ pub unsafe extern "C" fn VRIK_PlaceVehicleCombatUpper(boneBuf: *mut u8, cameraTa
 #[no_mangle]
 pub unsafe extern "C" fn VRIK_PlaceSeatedUpper(boneBuf: *mut u8, cameraTarget: *const f32, cameraBase: *const f32, headRotation: *const f32,
                                                headIdx: i32, keepRightHand: bool, keepLeftHand: bool) -> bool {
+    arm_exit_posture_blend();
     let hips = g_VRHipsIdx;
     if boneBuf.is_null() || cameraTarget.is_null() || cameraBase.is_null() || headRotation.is_null() || !s_eyeReferenceValid
         || !g_VRHeadReferenceValid || hips < 0 || hips >= g_VRBoneCount || headIdx < 0 || headIdx >= g_VRBoneCount
@@ -1350,7 +1352,7 @@ unsafe fn clip_body_weight(clip: *const NativeTorso, engaged: &mut bool) -> f32 
     s_clipBodyWeight
 }
 
-fn quat_nlerp(a: &Q, b: &Q, t: f32) -> Q {
+pub(super) fn quat_nlerp(a: &Q, b: &Q, t: f32) -> Q {
     let s = if (a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]) < 0.0 { -1.0f32 } else { 1.0 };
     let mut out = [0.0f32; 4];
     for k in 0..4 {
@@ -1422,13 +1424,31 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
     let cam_pos = a3(camModelPos);
     let cam_rot = a4(camModelRot);
     // the angle eased (kBendEaseTime), and the bend's limit on the pelvis faded (kBendLimitTime)
+    let now_us = match g_VRBendLimitClockUs {
+        Some(clock) => clock(),
+        None => steady_us(),
+    };
+    let vrik_w = if !s_vrikExitBlendArmed {
+        1.0f32
+    } else {
+        if s_vrikExitBlendStartUs == 0 {
+            s_vrikExitBlendStartUs = now_us;
+        }
+        let t = clamp((now_us - s_vrikExitBlendStartUs) as f32 / 350_000.0, 0.0, 1.0);
+        if t >= 1.0 {
+            s_vrikExitBlendArmed = false;
+            s_vrikExitBlendStartUs = 0;
+            1.0
+        } else {
+            t * t * (3.0 - 2.0 * t)
+        }
+    };
+    s_lastVrikExitW = vrik_w;
+    s_lastLowExitYield = false;
     let bend_angle;
     {
         let raw = if SharedPose(115) == 2.0 { SharedPose(114) } else { 0.0 };
-        let now = match g_VRBendLimitClockUs {
-            Some(clock) => clock(),
-            None => steady_us(),
-        };
+        let now = now_us;
         let dt = if s_bendLimitUs != 0 { clamp((now - s_bendLimitUs) as f32 * 1e-6, 0.0, 0.1) } else { 0.0 };
         s_bendLimitUs = now;
         if !raw.is_finite() {
@@ -1510,6 +1530,27 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         c += 1;
     }
     let clip = clip_torso(boneBuf, &torso[..torso_n]);
+    // Native torso snapshot before VRIK writes hips/spine/neck, used by the 0.35 s post-exit ease-in (`vrik_w < 1.0`).
+    // Prefer the pre-dampen raw native pose captured BEFORE `VRIK_DampenTorsoWeaponPose` ran (Bug #15-B).
+    let mut exit_native = [[0u8; 48]; 12];
+    if vrik_w < 1.0 {
+        for i in 0..torso_n {
+            let mut pre = None;
+            for k in 0..s_preDampenTorsoN {
+                if s_preDampenTorso[k].0 == torso[i] {
+                    pre = Some(s_preDampenTorso[k].1);
+                    break;
+                }
+            }
+            exit_native[i] = if let Some(raw) = pre {
+                raw
+            } else if !clip.is_null() && i < (*clip).count as usize {
+                (*clip).native[i]
+            } else {
+                *bone_bytes(boneBuf, torso[i])
+            };
+        }
+    }
     // Where the animation has the feet, before anything below moves the hips: under the animation's hips.
     let mut native_legs;
     if !clip.is_null() && hips >= 0 && (*clip).bones[0] == hips {
@@ -1526,6 +1567,45 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
     VRIK_ComputeFK(boneBuf, VRIK_FKCount());
     let mut clip_engaged = false;
     let clip_w = clip_body_weight(clip, &mut clip_engaged);
+    // While exiting a vehicle, workspot, or cutscene (`s_vrikExitBlendArmed`), the engine often clears
+    // `g_isInVehicle` / `SceneTier` while its exit animation still holds a seat/root-motion vertical offset
+    // (`cam_pos[2]` ~0.33 m, native `hips[2]` ~0.05 m). Yield the torso and legs to the native stand-up animation
+    // and hold the 0.35 s blend-in clock at 0 until the animation actually rises back to on-foot posture!
+    let native_hips_z = if native_legs.valid {
+        native_legs.hips[2]
+    } else if hips >= 0 && hips < VRIK_FKCount() {
+        g_fkPos[hips as usize][2]
+    } else {
+        s_referenceModelPos[hips.max(0) as usize][2]
+    };
+    let low_exit_pose = !cam_pos[2].is_finite() || cam_pos[2] < 0.85 || native_hips_z < 0.45 || (cam_pos[2] - native_hips_z) < 0.35;
+    let extreme_root_offset = clip_w <= 1e-4 && (!cam_pos[2].is_finite() || cam_pos[2] < 0.70 || native_hips_z < 0.40);
+    if (s_vrikExitBlendArmed && low_exit_pose) || extreme_root_offset {
+        s_vrikExitBlendArmed = true;
+        s_vrikExitBlendStartUs = 0;
+        s_lastLowExitYield = true;
+        s_lastVrikExitW = 0.0;
+        // Undo `VRIK_DampenTorsoWeaponPose` / `VRIK_PinGirdleTranslations` so the native stand-up animation is
+        // completely untouched while yielding.
+        for k in 0..s_preDampenTorsoN {
+            let (bone, ref saved) = s_preDampenTorso[k];
+            if bone >= 0 && bone < g_VRBoneCount {
+                *bone_bytes(boneBuf, bone) = *saved;
+            }
+        }
+        for k in 0..s_preDampenArmsN {
+            let (bone, ref saved) = s_preDampenArms[k];
+            if bone >= 0 && bone < g_VRBoneCount {
+                *bone_bytes(boneBuf, bone) = *saved;
+            }
+        }
+        if s_preDampenHead.0 == headIdx && headIdx >= 0 && headIdx < g_VRBoneCount {
+            *bone_bytes(boneBuf, headIdx) = s_preDampenHead.1;
+        }
+        VRIK_ComputeFK(boneBuf, VRIK_FKCount());
+        VRIK_PublishBodyBones();
+        return;
+    }
     let orbit = if !bodyOrbitModel.is_null() && (*bodyOrbitModel).is_finite() && (*bodyOrbitModel.add(1)).is_finite() {
         Some([*bodyOrbitModel, *bodyOrbitModel.add(1)])
     } else {
@@ -1535,15 +1615,18 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         let hu = hips as usize;
         let parent = g_VRBoneParent[hu] as i32;
         // Bent-leg contacts are captured at native standing height first; physical descent is applied in the IK.
+        // Clamp `cam_pos[2] - s_referenceCameraHeight` to physically plausible on-foot bounds so a 1-frame
+        // entity/camera desync during vehicle or cutscene transitions never drives pelvis below the floor.
+        let cam_dz = clamp(cam_pos[2] - s_referenceCameraHeight, -0.75, 0.25);
         let mut target = [
             s_referenceModelPos[hu][0],
             s_referenceModelPos[hu][1],
-            s_referenceModelPos[hu][2] + cam_pos[2] - s_referenceCameraHeight - (if bend_placed { 0.0 } else { squat_drop }),
+            s_referenceModelPos[hu][2] + cam_dz - (if bend_placed { 0.0 } else { squat_drop }),
         ];
-        // The avatar placed about the optical centre in model space.
+        // The avatar placed about the optical centre in model space, faded in over `vrik_w` on post-exit resume.
         if let Some(o) = orbit {
-            target[0] += o[0];
-            target[1] += o[1];
+            target[0] += o[0] * vrik_w;
+            target[1] += o[1] * vrik_w;
         }
         write_local_pos(boneBuf, hips, &parent_pos(parent), &parent_rot(parent), &target);
         write_local_rot(boneBuf, hips, &parent_rot(parent), &s_referenceModelRot[hu]);
@@ -1633,6 +1716,25 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         }
         VRIK_ComputeFK(boneBuf, VRIK_FKCount());
     }
+    // Smooth 0.30 s ease-in from native cutscene/workspot/vehicle-exit animation to VRIK standing posture
+    // (eliminates the 1-frame vertical pelvis/spine jump when exiting a car or cutscene).
+    let exit_native_w = 1.0 - vrik_w;
+    if exit_native_w > 1e-4 && torso_n > 0 {
+        for i in 0..torso_n {
+            let bone = torso[i];
+            let pos = bt(boneBuf, bone);
+            let rot = br(boneBuf, bone);
+            let n = &exit_native[i];
+            let native_pos = [f32_at(n, 0), f32_at(n, 1), f32_at(n, 2)];
+            let native_rot = [f32_at(n, 4), f32_at(n, 5), f32_at(n, 6), f32_at(n, 7)];
+            for k in 0..3 {
+                *pos.add(k) += (native_pos[k] - *pos.add(k)) * exit_native_w;
+            }
+            let q = quat_nlerp(&a4(rot), &native_rot, exit_native_w);
+            put4(rot, &q);
+        }
+        VRIK_ComputeFK(boneBuf, VRIK_FKCount());
+    }
     CyberpunkVR_DebugClipBody[0] = cam_pos[0];
     CyberpunkVR_DebugClipBody[1] = cam_pos[1];
     CyberpunkVR_DebugClipBody[2] = cam_pos[2];
@@ -1642,18 +1744,29 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
     }
     CyberpunkVR_DebugClipBody[9] = clip_w;
     CyberpunkVR_DebugClipBody[10] = g_VRLocomotionDetailed as f32;
-    // A camera's axes are not a skull bone's axes: preserve the reference basis.
+    // A camera's axes are not a skull bone's axes: preserve the reference basis, eased in with `vrik_w` on exit.
     let head_model_rot = quat_mul(&cam_rot, &g_VRHeadReferenceModelRot);
     let hp = g_VRBoneParent[headIdx as usize] as i32;
     write_local_rot(boneBuf, headIdx, &parent_rot(hp), &head_model_rot);
+    if vrik_w < 0.999 && s_preDampenHead.0 == headIdx {
+        let solved = a4(br(boneBuf, headIdx));
+        let native_q = [
+            f32_at(&s_preDampenHead.1, 4),
+            f32_at(&s_preDampenHead.1, 5),
+            f32_at(&s_preDampenHead.1, 6),
+            f32_at(&s_preDampenHead.1, 7),
+        ];
+        let blended = quat_nlerp(&native_q, &solved, vrik_w);
+        put4(br(boneBuf, headIdx), &blended);
+    }
     VRIK_ComputeFK(boneBuf, VRIK_FKCount());
 
-    // standing (and walking) the native legs stay exactly as animated
+    // standing (and walking) the native legs stay exactly as animated; fade leg IK in smoothly after cutscene/car exit
     if !bend_placed {
-        plant_feet(boneBuf, &native_legs, squat_drop, clip_w);
+        plant_feet(boneBuf, &native_legs, squat_drop, max(clip_w, exit_native_w));
     }
     let head_delta = if pairedHeadDeltaModel.is_null() { None } else { Some(a3(pairedHeadDeltaModel)) };
-    apply_body_bend(boneBuf, bend_angle, &cam_rot, squat_drop, head_delta.as_ref(), s_bendLimitW, Some(&native_legs));
+    apply_body_bend(boneBuf, bend_angle * vrik_w, &cam_rot, squat_drop * vrik_w, head_delta.as_ref(), s_bendLimitW * vrik_w, Some(&native_legs));
     VRIK_PublishBodyBones();
     if !clip.is_null() {
         let t = &mut *clip;
@@ -1728,4 +1841,160 @@ pub unsafe extern "C" fn VRIK_NoteShake(hand: i32, stage: i32, pos: *const f32) 
     if h.n < 2 {
         h.n += 1;
     }
+}
+
+/// Pre-dampen raw native torso & arm local transforms captured in `pose_hook` BEFORE `VRIK_DampenTorsoWeaponPose`
+/// and `VRIK_PinGirdleTranslations` run, so vehicle/cutscene exit ease-in (`vrik_w`) and `low_exit_pose` yield
+/// blend from the authentic exit animation rather than an already-flattened spine/girdle (Bug #15-B).
+static mut s_preDampenTorso: [(i32, [u8; 48]); 12] = [(-1, [0u8; 48]); 12];
+static mut s_preDampenTorsoN: usize = 0;
+static mut s_preDampenArms: [(i32, [u8; 48]); 16] = [(-1, [0u8; 48]); 16];
+static mut s_preDampenArmsN: usize = 0;
+static mut s_preDampenHead: (i32, [u8; 48]) = (-1, [0u8; 48]);
+static mut s_lastVrikExitW: f32 = 1.0;
+static mut s_lastLowExitYield: bool = false;
+
+pub(super) unsafe fn exit_blend_active() -> bool {
+    s_vrikExitBlendArmed
+}
+
+/// Current post-exit VRIK blend weight in `[0.0, 1.0]` (0 while yielding or before the first post-exit body solve,
+/// easing smoothly to 1 over 0.35 s, 1 during normal on-foot gameplay). Used by `camera_bone_freeze` so the 5
+/// `fppCamera` bones ease into `CAM_REST` instead of snapping in 1 frame on vehicle/cutscene exit.
+pub(super) unsafe fn current_exit_blend_w() -> f32 {
+    if !s_vrikExitBlendArmed {
+        1.0
+    } else if s_lastLowExitYield || s_vrikExitBlendStartUs == 0 {
+        0.0
+    } else {
+        s_lastVrikExitW
+    }
+}
+
+pub(super) unsafe fn capture_pre_dampen_exit_pose(bone_buf: *mut u8) {
+    s_preDampenTorsoN = 0;
+    s_preDampenArmsN = 0;
+    s_preDampenHead = (-1, [0u8; 48]);
+    if bone_buf.is_null() || g_VRBoneCount <= 0 {
+        return;
+    }
+    if g_VRHeadBoneIdx >= 0 && g_VRHeadBoneIdx < g_VRBoneCount {
+        s_preDampenHead = (g_VRHeadBoneIdx, *bone_bytes(bone_buf, g_VRHeadBoneIdx));
+    }
+    let push_torso = |idx: i32| {
+        if idx >= 0 && idx < g_VRBoneCount && s_preDampenTorsoN < s_preDampenTorso.len() {
+            s_preDampenTorso[s_preDampenTorsoN] = (idx, *bone_bytes(bone_buf, idx));
+            s_preDampenTorsoN += 1;
+        }
+    };
+    push_torso(g_VRHipsIdx);
+    let spine_count = g_VRSpineCount.clamp(0, 8);
+    for i in 0..spine_count {
+        push_torso(g_VRSpineIdx[i as usize]);
+    }
+    push_torso(g_VRNeckIdx);
+    push_torso(g_VRNeck1Idx);
+
+    let push_arm = |idx: i32| {
+        if idx >= 0 && idx < g_VRBoneCount && s_preDampenArmsN < s_preDampenArms.len() {
+            for k in 0..s_preDampenArmsN {
+                if s_preDampenArms[k].0 == idx {
+                    return;
+                }
+            }
+            s_preDampenArms[s_preDampenArmsN] = (idx, *bone_bytes(bone_buf, idx));
+            s_preDampenArmsN += 1;
+        }
+    };
+    let clavicle = |upper: i32| -> i32 {
+        if upper >= 0 && upper < g_VRBoneCount && (upper as usize) < g_VRBoneParent.len() {
+            g_VRBoneParent[upper as usize] as i32
+        } else {
+            -1
+        }
+    };
+    for &b in &[
+        clavicle(g_VRRightUpperArmIdx),
+        g_VRRightUpperArmIdx,
+        g_VRRightForeArmIdx,
+        g_VRRightBoneIdx,
+        clavicle(g_VRLeftUpperArmIdx),
+        g_VRLeftUpperArmIdx,
+        g_VRLeftForeArmIdx,
+        g_VRLeftBoneIdx,
+    ] {
+        push_arm(b);
+    }
+}
+
+pub(super) unsafe fn apply_arm_exit_blend(bone_buf: *mut u8) {
+    let n = s_preDampenArmsN;
+    let yield_all = s_lastLowExitYield;
+    let vrik_w = s_lastVrikExitW;
+    s_preDampenTorsoN = 0;
+    s_preDampenArmsN = 0;
+    if bone_buf.is_null() || n == 0 {
+        return;
+    }
+    let exit_native_w = if yield_all { 1.0 } else { 1.0 - vrik_w };
+    if exit_native_w <= 1e-4 {
+        return;
+    }
+    for i in 0..n {
+        let (bone, ref saved) = s_preDampenArms[i];
+        if bone < 0 || bone >= g_VRBoneCount {
+            continue;
+        }
+        if exit_native_w >= 0.999 {
+            *bone_bytes(bone_buf, bone) = *saved;
+        } else {
+            let pos = bt(bone_buf, bone);
+            let rot = br(bone_buf, bone);
+            let native_pos = [f32_at(saved, 0), f32_at(saved, 1), f32_at(saved, 2)];
+            let native_rot = [f32_at(saved, 4), f32_at(saved, 5), f32_at(saved, 6), f32_at(saved, 7)];
+            for k in 0..3 {
+                *pos.add(k) += (native_pos[k] - *pos.add(k)) * exit_native_w;
+            }
+            let q = quat_nlerp(&a4(rot), &native_rot, exit_native_w);
+            put4(rot, &q);
+        }
+    }
+    VRIK_ComputeFK(bone_buf, VRIK_FKCount());
+}
+
+/// Reset squat/bend/clip EMAs and arm the 0.30 s smooth posture blend-in while keeping `s_seatedRestore` alive
+/// during seated vehicle driving so multi-pass replays inside a car stay idempotent.
+unsafe fn arm_exit_posture_blend() {
+    s_squatEMA = 0.0;
+    s_squatInit = false;
+    s_vrSharedSquatDrop = 0.0;
+    s_bendLimitW = 0.0;
+    s_bendLimitUs = 0;
+    s_bendEased = 0.0;
+    s_clipBodyWeight = 0.0;
+    s_clipBodyAtUs = 0;
+    s_clipLatched = false;
+    s_clipOffset = [0.0, 0.195];
+    g_VRIKBodyBendAngle = 0.0;
+    g_VRIKBodyBendPelvis = [0.0; 3];
+    s_vrikExitBlendArmed = true;
+    s_vrikExitBlendStartUs = 0;
+    s_lastVrikExitW = 0.0;
+    s_lastLowExitYield = false;
+    s_preDampenTorsoN = 0;
+    s_preDampenArmsN = 0;
+    s_preDampenHead = (-1, [0u8; 48]);
+}
+
+/// Reset all cached posture/restore state while VRIK is suspended during cutscenes, workspots, vehicle transitions,
+/// or paired animations so resuming VRIK eases smoothly from the native pose with zero vertical jump.
+pub unsafe fn reset_cutscene_posture() {
+    arm_exit_posture_blend();
+    s_nativeTorso = [NativeTorso::ZERO; 4];
+    s_nativeTorsoNext = 0;
+    s_seatedRestore = [SeatedPoseRestore::ZERO; 8];
+    s_seatedRestoreCursor = 0;
+    s_bendLegRestore = [BendLegRestore::ZERO; 8];
+    s_bendRestoreCursor = 0;
+    s_localCacheSeated = false;
 }

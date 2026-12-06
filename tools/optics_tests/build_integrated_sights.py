@@ -30,6 +30,7 @@ SIGHTS = [
     ('yukimura', 'yukimura', 'w_rifle_precision__techtronika_pozhar__base1_03_indicator_front', (0,0,.07)),
     ('ajax', 'militech_ajax', 'w_rifle_precision__techtronika_pozhar__base1_03_indicator_front', (0,.0678,.06661)),
     ('burya', 'techtronika_burya', 'w_rifle_precision__techtronika_pozhar__base1_03_indicator_front', (0,-.00365,.0724)),
+    ('quasar', 'darra_quasar', 'w_rifle_precision__techtronika_pozhar__base1_03_indicator_front', (0,-.15209,.0570)),
     ('senkoh', 'senkoh', 'w_rifle_precision__techtronika_pozhar__base1_03_indicator_front', (0,-.0592,.05025)),
 ]
 CAMERAS = {'guillotine', 'hercules'}
@@ -40,6 +41,7 @@ BARREL_COMPONENTS = {
     'yukimura':'w_handgun__arasaka_yukimura__base1_01.mesh',
     'ajax':'w_rifle_assault__militech_ajax__base1_01.mesh',
     'burya':'w_revolver__techtronika_burya__base1_01.mesh',
+    'quasar':'w_revolver__darra_quasar__base1_01.mesh',
     # The LX scope mesh is absent on the Raiju appearance.
     'senkoh':'w_smg__senkoh_lx__base1_01_indicator_front.mesh',
 }
@@ -74,7 +76,7 @@ def surface(key, native, centre, material, mesh_dir):
             r['boundingBox']['Max'][axis]=origin+extent
     ink=copy.deepcopy(material)
     marker=-717.25 if key in CAMERAS else -718.25
-    style={'ticon':1,'hercules':1,'shingen':2,'yukimura':2,'senkoh':3}.get(key,0)
+    style={'ticon':1,'hercules':1,'quasar':1,'shingen':2,'yukimura':2,'senkoh':3}.get(key,0)
     ink['values']=[{'$type':'Float','ImageScale':marker},
                    {'$type':'Float','AlphaAsOne':int(key in CAMERAS)},
                    {'$type':'Float','EnableRaytracedEmissive':0},
@@ -129,6 +131,9 @@ def author(args):
                                  assets.path_of(c['mesh']).endswith('\\'+filename)),None)
                 if not centre and component_ending(stem+'.mesh') is None:continue
                 source=component_ending(BARREL_COMPONENTS.get(key,stem+'.mesh'))
+                if source is None and key=='burya':
+                    source=next((c for c in chunks if c.get('name',{}).get('$value') in (
+                        'w_revolver__techtronika_burya__base1_012152','w_revolver__techtronika_burya__base1_8120')),None)
                 if source is None:continue
                 name='vr_builtin_'+key
                 if any(c['name']['$value']==name for c in chunks):raise ValueError('Already authored '+name)

@@ -314,7 +314,11 @@ pub(super) fn finish() {
 }
 /// The game is quitting or the menu is torn down: nothing put on the frame any more.
 pub(super) fn release() {
-    let _ = with(|s| s.take());
+    let old = with(|s| s.take());
+    drop(old);
+}
+pub(super) fn detach() {
+    release();
 }
 
 // ---------------------------------------------------------------- the panel

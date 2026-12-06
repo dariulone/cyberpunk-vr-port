@@ -21,7 +21,9 @@
 // The HTCX reading follows purraricat's fork of the port (src/vr/openxr/openxr_vive_trackers.cpp, MIT).
 namespace cvr::trackers {
 
-enum Role { kWaist = 0, kLeftFoot = 1, kRightFoot = 2, kRoleCount = 3 };
+// Keep the original indices stable: the three-point calibration uses them.
+enum Role { kWaist = 0, kLeftFoot = 1, kRightFoot = 2, kChest, kLeftKnee, kRightKnee,
+            kLeftElbow, kRightElbow, kRoleCount };
 
 struct Pose {
     bool valid = false;

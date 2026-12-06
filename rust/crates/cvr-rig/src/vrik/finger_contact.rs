@@ -467,8 +467,10 @@ pub unsafe fn finger_contact(buf: *mut u8, busy: &[bool; 2]) {
         // a gun out takes the hand that holds it (both, wielding two), not the other: that one lies on the gun's boxes
         // and on the world as an empty hand does
         let dual = !g_pSharedHands.is_null() && *g_pSharedHands.add(SLOT_DUAL_WIELD_ACTIVE) > 0.5;
-        let gun_hand = g_hasWeaponEquipped && (dual || side == (if super::weapon_arm::cvr_anim_weapon_in_left_hand() { 0 } else { 1 }));
-        let free = on && !busy[sd] && !super::grasp::grasp_holding(sd) && !gun_hand && (holding & (1 << side)) == 0 && !super::rig::VRIK_UsesNativeCyberware();
+        let gun_side = if super::weapon_arm::cvr_anim_weapon_in_left_hand() { 0 } else { 1 };
+        let gun_hand = g_hasWeaponEquipped && (dual || side == gun_side);
+        let two_hand_support = g_hasWeaponEquipped && !dual && side != gun_side && (CyberpunkVR_TwoHandActive != 0 || super::shared_globals::CyberpunkVR_TwoHandBlend > 0.01);
+        let free = on && !busy[sd] && !super::grasp::grasp_holding(sd) && !gun_hand && !two_hand_support && (holding & (1 << side)) == 0 && !super::rig::VRIK_UsesNativeCyberware();
         // the chains always (the hand's body poses its finger capsules by them, a weapon's grip or not); the solve only
         // for a free hand
         let n = palm_normal(buf, side, hand);

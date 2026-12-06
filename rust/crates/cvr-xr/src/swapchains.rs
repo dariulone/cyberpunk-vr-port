@@ -27,7 +27,11 @@ const R8G8B8A8_UNORM_SRGB: i64 = 29;
 const B8G8R8A8_UNORM: i64 = 87;
 const B8G8R8A8_TYPELESS: i64 = 90;
 const B8G8R8A8_UNORM_SRGB: i64 = 91;
+const R16G16B16A16_TYPELESS: i64 = 9;
 const R16G16B16A16_FLOAT: i64 = 10;
+const R16G16B16A16_UNORM: i64 = 11;
+const R10G10B10A2_TYPELESS: i64 = 23;
+const R10G10B10A2_UNORM: i64 = 24;
 
 /// include/Runtimes/OpenXRInternal.hpp PickMonoSwapchainFormat: an 8-bit game format takes its bit-compatible
 /// _UNORM_SRGB companion (the bytes are display-encoded; a UNORM swapchain would encode them twice), else a format the
@@ -53,12 +57,25 @@ pub fn pick_mono_format(runtime: &[i64], game: i64, test_convert: bool) -> (i64,
     if has(game) {
         return (game, false);
     }
+    // a format of another family cannot be raw-copied (CopyResource), so the submit converts
     for preferred in [R8G8B8A8_UNORM, R8G8B8A8_UNORM_SRGB, B8G8R8A8_UNORM, B8G8R8A8_UNORM_SRGB, R16G16B16A16_FLOAT] {
         if has(preferred) {
-            return (preferred, false);
+            return (preferred, family(preferred) != family(game));
         }
     }
-    (runtime.first().copied().unwrap_or(game), false)
+    let first = runtime.first().copied().unwrap_or(game);
+    (first, family(first) != family(game))
+}
+
+/// The typeless/UNORM/SRGB/FLOAT variants of one memory layout share a family; any other format is its own.
+fn family(format: i64) -> i64 {
+    match format {
+        R8G8B8A8_TYPELESS | R8G8B8A8_UNORM | R8G8B8A8_UNORM_SRGB => R8G8B8A8_TYPELESS,
+        B8G8R8A8_TYPELESS | B8G8R8A8_UNORM | B8G8R8A8_UNORM_SRGB => B8G8R8A8_TYPELESS,
+        R16G16B16A16_TYPELESS | R16G16B16A16_FLOAT | R16G16B16A16_UNORM => R16G16B16A16_TYPELESS,
+        R10G10B10A2_TYPELESS | R10G10B10A2_UNORM => R10G10B10A2_TYPELESS,
+        other => other,
+    }
 }
 
 /// The pick for OpenXRManager (its runtime list as an array).
@@ -295,11 +312,19 @@ mod tests {
     }
     #[test]
     fn other_formats_keep_the_old_preference() {
-        let hdr = 24; // R10G10B10A2_UNORM
+        let hdr = R10G10B10A2_UNORM;
         assert_eq!(pick_mono_format(&[hdr, R8G8B8A8_UNORM], hdr, false), (hdr, false));
-        assert_eq!(pick_mono_format(&[B8G8R8A8_UNORM, R8G8B8A8_UNORM_SRGB], hdr, false), (R8G8B8A8_UNORM_SRGB, false));
-        assert_eq!(pick_mono_format(&[77], hdr, false), (77, false));
         assert_eq!(pick_mono_format(&[], hdr, false), (hdr, false));
+        // FLOAT and UNORM of one typeless layout: no conversion
+        assert_eq!(pick_mono_format(&[R16G16B16A16_FLOAT], R16G16B16A16_UNORM, false), (R16G16B16A16_FLOAT, false));
+    }
+    #[test]
+    fn a_format_of_another_family_is_converted() {
+        let hdr = R10G10B10A2_UNORM;
+        assert_eq!(pick_mono_format(&[B8G8R8A8_UNORM, R8G8B8A8_UNORM_SRGB], hdr, false), (R8G8B8A8_UNORM_SRGB, true));
+        assert_eq!(pick_mono_format(&[R8G8B8A8_UNORM], R16G16B16A16_FLOAT, false), (R8G8B8A8_UNORM, true));
+        // the runtime's first, offered nothing preferred
+        assert_eq!(pick_mono_format(&[77], hdr, false), (77, true));
     }
 }
 

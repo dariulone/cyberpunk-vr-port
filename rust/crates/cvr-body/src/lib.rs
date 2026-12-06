@@ -9,7 +9,9 @@
 //!               src/Overlay/VrOverlay.cpp, with include/Overlay/VrInteraction.hpp's pose policy)
 pub mod aim_dwell;
 pub mod optic_hinge;
+pub mod hand_filter;
 pub mod hand_kick;
+pub mod weapon_recoil;
 pub mod recoil_spring;
 pub mod bend;
 pub mod cmath;

@@ -552,6 +552,10 @@ pub(super) fn report() -> String {
 pub(super) fn status() -> String {
     Pl::now().map(|pl| with(&pl, |b| b.status())).unwrap_or_default()
 }
+pub(in crate::mechanics) fn detach() {
+    let old = BALL.lock().unwrap_or_else(|p| p.into_inner()).take();
+    drop(old);
+}
 
 /// A development check (CVR_BALL_TEST, inherited by the game from the probe session): 45 s into the loaded save (a
 /// player other than the first one seen -- the main menu's puppet -- with the lobby down), a 1.8 m drop test with the
@@ -562,7 +566,10 @@ fn self_test(dt: f64) {
         static T: std::cell::Cell<(f64, u32)> = const { std::cell::Cell::new((0.0, 0)) };
         static FIRST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
-    if std::env::var_os("CVR_BALL_TEST").is_none() {
+    // the switch read once, at the first tick (it is inherited at launch: set it before the game starts); this runs
+    // every frame, and each read took the environment's lock and scanned its block for nothing
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_BALL_TEST").is_some()) {
         return;
     }
     let p = super::belt::player().instance as usize;

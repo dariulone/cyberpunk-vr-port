@@ -551,6 +551,10 @@ def cmd_ent():
             c['meshAppearance'] = cname(look)
             c['chunkMask'] = '18446744073709551615' if chunks is None else str(sum(1 << k for k in chunks))
             c['visualScale'] = {'$type': 'Vector3', 'X': 1, 'Y': 1, 'Z': 1}
+            # Dynamic object velocity so holster shells write motion vectors into GBufferVelocity_Solid
+            # instead of inheriting static camera velocity (eliminates Frame Gen ghosting while walking).
+            c['motionBlurScale'] = 1
+            c['objectTypeID'] = 'ROT_Weapon'
             for k in ('castShadows', 'castLocalShadows', 'castRayTracedGlobalShadows', 'castRayTracedLocalShadows'):
                 c[k] = 'Always'
             comps.append(c)

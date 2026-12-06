@@ -117,8 +117,11 @@ unsafe fn cycle(h: &FrameHost, shared: &cvr_xr::events::SessionShared) {
         let (session, _, view_space) = cvr_xr::frame::session_handles();
         cvr_xr::calibration::cvr_xr_tick_auto_calibration(session, view_space);
 
+        let threaded_submit = crate::xr_manager_loop::cvr_cpp_xr_use_threaded_submit();
         if !shared.running.load(Relaxed) {
-            Sleep(10);
+            if threaded_submit {
+                Sleep(10);
+            }
             return;
         }
 
@@ -182,7 +185,9 @@ unsafe fn cycle(h: &FrameHost, shared: &cvr_xr::events::SessionShared) {
         let mut frame: cvr_xr::cycle::CycleFrame = core::mem::zeroed();
         if !cvr_xr::cycle::cvr_xr_wait_frame(&mut frame) {
             set_event(cvr_xr::submit_state::SUBMIT.frame_sync_event());
-            Sleep(10);
+            if threaded_submit {
+                Sleep(10);
+            }
             return;
         }
         cvr_xr::xr_trace::stage(cvr_xr::xr_trace::STAGE_WAITED);
@@ -208,6 +213,7 @@ unsafe fn cycle(h: &FrameHost, shared: &cvr_xr::events::SessionShared) {
         let hand_locate_time = locate_time;
 
         cvr_xr::simulator_recenter::cvr_xr_poll_simulator_recenter();
+        cvr_xr::events::apply_pending_reference_space_change(frame.display_time);
         let external_reset_serial = cvr_xr::published::RESET.gate.serial();
         let mut view_count = 0u32;
         let mono_enabled = submission.mono_submit_enabled.load(Relaxed);
@@ -238,7 +244,9 @@ unsafe fn cycle(h: &FrameHost, shared: &cvr_xr::events::SessionShared) {
             mono_enabled && crate::xr_submit::ensure_mono_submit() && crate::xr_submit::cvr_xr_submit_eye_count() != 0;
         let views_len = *(*cvr_xr::views::cvr_xr_views_shared()).count.get();
         let asym_active = read(&raw const CyberpunkVR_AsymProjection) == 1;
-        if mono_ready && views_len != 0 {
+        // Skip xrLocateViews while the compositor has shouldRender = XR_FALSE (e.g. controller recenter ring),
+        // unless we still need initial bootstrap view stats.
+        if (frame.should_render || runtime.ipd.load() <= 0.0) && mono_ready && views_len != 0 {
             let (guard, window_target) = crate::asym_projection::window_params(true);
             let located =
                 cvr_xr::views::cvr_xr_locate_views(locate_time, asym_active, guard, window_target);
@@ -246,7 +254,7 @@ unsafe fn cycle(h: &FrameHost, shared: &cvr_xr::events::SessionShared) {
             cvr_xr::xr_trace::stage(cvr_xr::xr_trace::STAGE_LOCATED);
             if located.stats {
                 runtime.store_view_stats(located.hfov_deg, located.vfov_deg, located.ipd);
-                cvr_xr::gaze::publish(located.gaze[0], located.gaze[1]);
+                cvr_xr::gaze::publish_from_windows(located.gaze, cvr_settings::lc!(xrHudPanel) != 0);
             }
         }
 

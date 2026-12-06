@@ -677,6 +677,166 @@ pub extern "C" fn cvr_draw_vr_hands_controls() {
         // The two-way sync above pulls the loaded values into the sliders next frame.
         (rt.load_calibration)();
     }
+
+    draw_weapon_grip_section();
+}
+
+#[cfg(not(test))]
+extern "C" {
+    fn cvr_weapon_grip_ui_get(
+        out_name: *mut core::ffi::c_char,
+        name_cap: usize,
+        out_weapon: *mut f32,
+        out_global: *mut f32,
+        out_live_err: *mut f32,
+        out_flags: *mut i32,
+    );
+    fn cvr_weapon_grip_ui_set_weapon(
+        gun_pitch: f32,
+        gun_yaw: f32,
+        gun_roll: f32,
+        side_mm: f32,
+        fwd_mm: f32,
+        up_mm: f32,
+    );
+    fn cvr_weapon_grip_ui_set_global(
+        pitch: f32,
+        yaw: f32,
+        roll: f32,
+        side_mm: f32,
+        fwd_mm: f32,
+        up_mm: f32,
+    );
+    fn cvr_weapon_grip_ui_action(action: i32);
+}
+
+#[cfg(test)]
+unsafe fn cvr_weapon_grip_ui_get(
+    _: *mut core::ffi::c_char,
+    _: usize,
+    _: *mut f32,
+    _: *mut f32,
+    _: *mut f32,
+    _: *mut i32,
+) {}
+#[cfg(test)]
+unsafe fn cvr_weapon_grip_ui_set_weapon(_: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+#[cfg(test)]
+unsafe fn cvr_weapon_grip_ui_set_global(_: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+#[cfg(test)]
+unsafe fn cvr_weapon_grip_ui_action(_: i32) {}
+
+fn controller_profile_label(id: i32) -> &'static core::ffi::CStr {
+    match id {
+        1 => c"Oculus / Meta Touch",
+        2 => c"Valve Index",
+        3 => c"HTC Vive",
+        4 => c"WMR Motion",
+        5 => c"Pico",
+        6 => c"Steam Frame",
+        7 => c"OpenXR Simple",
+        _ => c"Default / Simulator",
+    }
+}
+
+/// In-headset VR Weapon Grip Adjustment panel: per-weapon 6-DOF gun-local alignment
+/// (Gun Pitch/Yaw/Roll + 3D Grip Pivot Offset Side/Forward/Up mm), live hardware-independent barrel
+/// angle readout + one-click Auto-Align Barrel, and symmetric Global Firearm Grip Trim.
+fn draw_weapon_grip_section() {
+    ui::separator();
+    ui::text_unformatted(c"Weapon Grip Adjustment (Gun-local 6-DOF, per weapon & global)");
+
+    let mut name_buf = [0 as core::ffi::c_char; 96];
+    let mut w = [0.0f32; 6];
+    let mut g = [0.0f32; 6];
+    let mut err = [0.0f32; 3];
+    let mut flags = [0i32; 4];
+    // SAFETY: calls exported FFI snapshot function in cvr-ffi with valid stack buffers.
+    unsafe {
+        cvr_weapon_grip_ui_get(
+            name_buf.as_mut_ptr(),
+            name_buf.len(),
+            w.as_mut_ptr(),
+            g.as_mut_ptr(),
+            err.as_mut_ptr(),
+            flags.as_mut_ptr(),
+        );
+    }
+    let has_weapon = flags[0] != 0;
+    let has_both = (flags[1] & 2) != 0;
+    let editing_left = (flags[1] & 4) != 0;
+    let live_err_ok = flags[2] != 0;
+    let ctrl_id = flags[3];
+
+    ui::text(
+        c"Controller profile: %s",
+        &[Arg::S(controller_profile_label(ctrl_id).as_ptr())],
+    );
+
+    if has_weapon {
+        ui::text(c"Held weapon: %s", &[Arg::S(name_buf.as_ptr())]);
+        if has_both {
+            ui::same_line();
+            let switch_lbl = if editing_left { c"Right Hand##wg_hand" } else { c"Left Hand##wg_hand" };
+            if ui::button(switch_lbl) {
+                // SAFETY: switches dual-wield active hand in cvr-ffi.
+                unsafe { cvr_weapon_grip_ui_action(5) };
+            }
+        }
+        if live_err_ok {
+            ui::text(
+                c"Barrel vs bare hand: pitch %+.1f  yaw %+.1f  roll %+.1f deg",
+                &[Arg::F(err[0] as f64), Arg::F(err[1] as f64), Arg::F(err[2] as f64)],
+            );
+        }
+        let mut w_changed = false;
+        w_changed |= ui::slider_float(c"Gun Pitch (up/down)##wg_p", &mut w[0], -60.0, 60.0, c"%.1f deg");
+        w_changed |= ui::slider_float(c"Gun Yaw (left/right)##wg_y", &mut w[1], -60.0, 60.0, c"%.1f deg");
+        w_changed |= ui::slider_float(c"Gun Roll (cant)##wg_r", &mut w[2], -60.0, 60.0, c"%.1f deg");
+        w_changed |= ui::slider_float(c"Grip Side##wg_sx", &mut w[3], -80.0, 80.0, c"%.0f mm");
+        w_changed |= ui::slider_float(c"Grip Forward##wg_fy", &mut w[4], -80.0, 80.0, c"%.0f mm");
+        w_changed |= ui::slider_float(c"Grip Up##wg_uz", &mut w[5], -80.0, 80.0, c"%.0f mm");
+        if w_changed {
+            // SAFETY: updates mutex-guarded state in cvr-ffi.
+            unsafe { cvr_weapon_grip_ui_set_weapon(w[0], w[1], w[2], w[3], w[4], w[5]) };
+        }
+        if live_err_ok && ui::button(c"Auto-Align Barrel##wg_auto") {
+            // SAFETY: queues auto-align action in cvr-ffi.
+            unsafe { cvr_weapon_grip_ui_action(1) };
+        }
+        if live_err_ok {
+            ui::same_line();
+        }
+        if ui::button(c"Reset Weapon##wg_rst") {
+            // SAFETY: resets current weapon grip in cvr-ffi.
+            unsafe { cvr_weapon_grip_ui_action(2) };
+        }
+        ui::same_line();
+        if ui::button(c"Save Grip##wg_save") {
+            // SAFETY: flushes grip config to disk in cvr-ffi.
+            unsafe { cvr_weapon_grip_ui_action(4) };
+        }
+    } else {
+        ui::text_unformatted(c"Draw a weapon to tune its per-weapon 6-DOF grip alignment.");
+    }
+
+    ui::separator();
+    ui::text_unformatted(c"Global Firearm Grip Trim (all firearms, L/R symmetric, leaves bare hands intact)");
+    let mut g_changed = false;
+    g_changed |= ui::slider_float(c"Global Gun Pitch##gg_p", &mut g[0], -45.0, 45.0, c"%.1f deg");
+    g_changed |= ui::slider_float(c"Global Gun Yaw##gg_y", &mut g[1], -45.0, 45.0, c"%.1f deg");
+    g_changed |= ui::slider_float(c"Global Gun Roll##gg_r", &mut g[2], -45.0, 45.0, c"%.1f deg");
+    g_changed |= ui::slider_float(c"Global Grip Side##gg_sx", &mut g[3], -80.0, 80.0, c"%.0f mm");
+    g_changed |= ui::slider_float(c"Global Grip Forward##gg_fy", &mut g[4], -80.0, 80.0, c"%.0f mm");
+    g_changed |= ui::slider_float(c"Global Grip Up##gg_uz", &mut g[5], -80.0, 80.0, c"%.0f mm");
+    if g_changed {
+        // SAFETY: updates global firearm trim in cvr-ffi.
+        unsafe { cvr_weapon_grip_ui_set_global(g[0], g[1], g[2], g[3], g[4], g[5]) };
+    }
+    if ui::button(c"Reset Global Trim##gg_rst") {
+        // SAFETY: resets global firearm trim in cvr-ffi.
+        unsafe { cvr_weapon_grip_ui_action(3) };
+    }
 }
 
 // ---- the stereo panel ----------------------------------------------------------------------------------------------
@@ -1096,9 +1256,9 @@ pub unsafe extern "C" fn cvr_draw_driving_controls(state: *mut LiveControlsUiSta
         let mut r = if st.xrWheelRadius > 0.0 {
             st.xrWheelRadius
         } else {
-            0.28
+            0.13
         };
-        if ui::slider_float(c"Grab radius (m)", &mut r, 0.08, 0.60, c"%.2f") {
+        if ui::slider_float(c"Grab radius (m)", &mut r, 0.05, 0.60, c"%.2f") {
             st.xrWheelRadius = r;
             changed = true;
         }
@@ -1138,8 +1298,8 @@ pub unsafe extern "C" fn cvr_draw_driving_controls(state: *mut LiveControlsUiSta
                 c"%.1f",
             );
         }
-        changed |= checkbox_int(c"Horn -- hand on the wheel hub", &mut st.xrWheelHorn);
-        ui::tooltip(c"While DRIVING, put a hand on the MIDDLE of the wheel -- where you would\nslap a real horn -- and the car honks for as long as it stays there.\nNo grip needed; a hand that is GRABBING the wheel never honks.");
+        changed |= checkbox_int(c"Horn -- press or hit wheel hub", &mut st.xrWheelHorn);
+        ui::tooltip(c"While DRIVING, push your hand into the MIDDLE of the wheel or slap/hit\nthe horn pad to honk. Simply holding a hand near the wheel does not honk;\na hand that is GRABBING the wheel never honks.");
         let mut hr = if st.xrWheelHornRadius > 0.0 {
             st.xrWheelHornRadius
         } else {
@@ -1752,6 +1912,16 @@ const DEFAULT_OPEN: i32 = 1 << 5;
 /// ImGuiHoveredFlags_AllowWhenDisabled.
 const ALLOW_WHEN_DISABLED: i32 = 1 << 10;
 
+fn eye_gaze_status_text(state: crate::eye_gaze::TrackingState) -> &'static core::ffi::CStr {
+    match state {
+        crate::eye_gaze::TrackingState::Active => c"Eye gaze: Active (OpenXR)",
+        crate::eye_gaze::TrackingState::HoldingBlink => c"Eye gaze: Holding blink",
+        crate::eye_gaze::TrackingState::Unbound => c"Eye gaze: Unbound (check OpenXR bindings)",
+        crate::eye_gaze::TrackingState::Inactive => c"Eye gaze: Inactive",
+        crate::eye_gaze::TrackingState::Unavailable => c"Eye gaze: Unavailable",
+    }
+}
+
 /// DrawLiveControls' GENERAL section: CAS sharpening, fixed foveated rendering, shared sun shadows, the scope lens's
 /// stabilisation, variable rate shading, the hidden area mask, the game menus' quad, tracking and camera offsets, the
 /// debug gizmos, the verbose log.
@@ -1791,7 +1961,18 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             b"Off\0Quality\0Balanced\0Performance\0\0",
         );
         ui::tooltip(c"The center follows game DLSS/DLAA. Peripheral DLAA uses 100%% / 75%% / 50%% of the game's render resolution.");
-        ui::begin_disabled(foveated.mode == 0);
+        let mut fsr_mode = crate::foveated_fsr::mode();
+        if ui::combo_z(
+            c"FSR peripheral quality",
+            &mut fsr_mode,
+            b"Off\0Quality\0Balanced\0Performance\0\0",
+        ) {
+            crate::foveated_fsr::set_mode(fsr_mode);
+            changed = true;
+        }
+        ui::tooltip(c"For AMD FSR 3/4 (FidelityFX). The center uses full FSR quality; the periphery uses 100%% / 75%% / 50%% of the game's render resolution. Shares the region controls below. If started Off, toggle FSR in Video settings or restart to activate.");
+        let any_foveated = foveated.mode != 0 || fsr_mode != 0;
+        ui::begin_disabled(!any_foveated);
         let mut region_tracking = i32::from(crate::eye_gaze::get_settings().enabled != 0);
         if ui::combo_z(
             c"Region tracking",
@@ -1852,23 +2033,22 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         }
         changed |= ui::checkbox(c"Show region boundary", &mut foveated.show_boundary);
         ui::end_disabled();
+        let fsr_status = crate::foveated_fsr::status();
         // SAFETY: plain numbers and a C string, all written by the call.
         let mut status: crate::foveated_dlss::Status = unsafe { core::mem::zeroed() };
         // SAFETY: a status to fill.
         unsafe { crate::foveated_dlss::cvr_foveated_dlss_status(&mut status) };
-        ui::text_disabled(
-            c"%s",
-            &[Arg::S(status.text.as_ptr() as *const core::ffi::c_char)],
-        );
-        if foveated.mode != 0 && region_tracking != 0 {
-            let gaze_msg = match gaze_status.state {
-                crate::eye_gaze::TrackingState::Active => c"Eye gaze: Active (OpenXR)",
-                crate::eye_gaze::TrackingState::HoldingBlink => c"Eye gaze: Holding blink",
-                crate::eye_gaze::TrackingState::Unbound => c"Eye gaze: Unbound (check OpenXR bindings)",
-                crate::eye_gaze::TrackingState::Inactive => c"Eye gaze: Inactive",
-                crate::eye_gaze::TrackingState::Unavailable => c"Eye gaze: Unavailable",
-            };
-            ui::text_disabled(gaze_msg, &[]);
+        if foveated.mode != 0 || !fsr_status.engine_present {
+            ui::text_disabled(
+                c"%s",
+                &[Arg::S(status.text.as_ptr() as *const core::ffi::c_char)],
+            );
+        }
+        if fsr_mode != 0 || fsr_status.engine_present {
+            ui::text_disabled(c"%s", &[Arg::S(fsr_status.text.as_ptr())]);
+        }
+        if any_foveated && region_tracking != 0 {
+            ui::text_disabled(eye_gaze_status_text(gaze_status.state), &[]);
         }
         if foveated.mode != 0 && status.evaluations != 0 {
             ui::text(
@@ -1894,42 +2074,76 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             b"Off\0 2 x 2\0 4 x 4\0\0",
         );
         ui::tooltip(c"Opaque scene materials in both eyes. The center stays 1 x 1. Unsupported 4 x 4 falls back to 2 x 2.");
+        let stereo_vrs = crate::engine_stereo::enabled();
         ui::begin_disabled(v.mode == 0);
+        let region_tracking = if stereo_vrs {
+            let mut rt_val = i32::from(crate::eye_gaze::get_settings().enabled != 0);
+            if ui::combo_z(
+                c"Region tracking",
+                &mut rt_val,
+                b"Fixed\0Eye-tracked\0\0",
+            ) {
+                crate::eye_gaze::set_enabled(rt_val != 0);
+                changed = true;
+            }
+            ui::tooltip(c"Fixed uses Center offset X/Y. Eye-tracked follows your OpenXR gaze and falls back smoothly to Center offset X/Y when tracking is unavailable.");
+            rt_val
+        } else {
+            0
+        };
         changed |= ui::slider_float(c"Center width", &mut v.width, 20.0, 100.0, c"%.1f %%");
         changed |= ui::slider_float(c"Center height", &mut v.height, 20.0, 100.0, c"%.1f %%");
         *v = crate::vrs::cvr_vrs_normalize(*v);
         let x = (100.0 - v.width) * 0.5;
         let y = (100.0 - v.height) * 0.5;
-        ui::begin_disabled(x == 0.0);
+        let gaze_status = stereo_vrs.then(crate::eye_gaze::get_status);
+        let gaze_driving = stereo_vrs
+            && region_tracking != 0
+            && gaze_status.is_some_and(|gs| gs.state.is_driving());
+        ui::begin_disabled(x == 0.0 || gaze_driving);
         changed |= ui::slider_float(c"Center offset X", &mut v.offset_x, -x, x, c"%.1f %%");
         ui::end_disabled();
-        ui::begin_disabled(y == 0.0);
+        ui::begin_disabled(y == 0.0 || gaze_driving);
         changed |= ui::slider_float(c"Center offset Y", &mut v.offset_y, -y, y, c"%.1f %%");
         ui::end_disabled();
         ui::end_disabled();
-        // SAFETY: plain numbers and flags, written by the call.
-        let mut s: crate::fixed_vrs::Status = unsafe { core::mem::zeroed() };
-        // SAFETY: a status to fill.
-        unsafe { crate::fixed_vrs::cvr_vrs_get_status(&mut s) };
         if v.mode != 0 {
-            if s.failed {
-                ui::text_disabled(c"Unavailable: GPU resource error", &[]);
-            } else if s.checked && !s.supported {
-                ui::text_disabled(c"VRS Tier 2 unavailable", &[]);
-            } else if s.ready_maps == 0 {
-                ui::text_disabled(c"Preparing", &[]);
+            let (vrs_state, tile_size, additional_rates) = if stereo_vrs {
+                crate::rate_foveation::ui_status()
             } else {
-                ui::text_disabled(
+                // SAFETY: plain numbers and flags, written by the call.
+                let mut s: crate::fixed_vrs::Status = unsafe { core::mem::zeroed() };
+                // SAFETY: a status to fill.
+                unsafe { crate::fixed_vrs::cvr_vrs_get_status(&mut s) };
+                let state = if s.failed {
+                    3
+                } else if s.checked && !s.supported {
+                    2
+                } else if s.ready_maps == 0 {
+                    0
+                } else {
+                    1
+                };
+                (state, s.tile_size, s.additional_rates)
+            };
+            match vrs_state {
+                3 => ui::text_disabled(c"Unavailable: GPU resource error", &[]),
+                2 => ui::text_disabled(c"VRS Tier 2 unavailable", &[]),
+                1 => ui::text_disabled(
                     c"%s | %u px tiles",
                     &[
-                        Arg::S(if v.mode == 2 && s.additional_rates {
+                        Arg::S(if v.mode == 2 && additional_rates {
                             c"4 x 4".as_ptr()
                         } else {
                             c"2 x 2".as_ptr()
                         }),
-                        Arg::U(s.tile_size as u64),
+                        Arg::U(tile_size as u64),
                     ],
-                );
+                ),
+                _ => ui::text_disabled(c"Preparing", &[]),
+            }
+            if let Some(gs) = gaze_status.filter(|_| region_tracking != 0) {
+                ui::text_disabled(eye_gaze_status_text(gs.state), &[]);
             }
         }
         ui::pop_id();
@@ -2227,17 +2441,29 @@ pub unsafe extern "C" fn cvr_draw_live_controls_framegen(state: *mut LiveControl
         );
     } else if fg.backend == BACKEND_ANR && fg.enabled && active != BACKEND_ANR {
         ui::text_wrapped(c"ANR FG is not available here (%s); FidelityFX is used.", &[Arg::S((rt.dlssg_reason)(1))]);
-    } else if fg.backend == BACKEND_NVIDIA && fg.enabled && active == BACKEND_FIDELITYFX {
-        ui::text_wrapped(
-            c"NVIDIA optical flow is not available on this GPU; FidelityFX optical flow is used.",
-            &[],
-        );
-    } else if fg.backend == BACKEND_NVIDIA && fg.flow_scale != 0 {
-        changed |= ui::combo_z(
-            c"NVIDIA quality",
-            &mut fg.quality,
-            b"Fast (performance)\0Medium (balanced)\0Slow (best)\0\0",
-        );
+    } else if fg.backend == BACKEND_NVIDIA {
+        // xr_framegen_quality is only NVIDIA OFA's performance level: FidelityFX (backend 0, or backend 1 downgraded on
+        // AMD/Intel) has no such setting, so the combo is hidden there; Optical flow below stays as it is. -1: the
+        // generator has not checked this GPU yet (frame generation not run), 0: no NVIDIA optical flow, 1: available.
+        let ofa = crate::framegen_generator::nvidia_optical_flow_status();
+        // flow_scale 0 also runs FidelityFX (game vectors only), which is not a missing NVIDIA OFA
+        let downgraded = fg.enabled && fg.flow_scale != 0 && active == BACKEND_FIDELITYFX;
+        if ofa == 0 || downgraded {
+            ui::text_wrapped(
+                c"NVIDIA optical flow is not available on this GPU; FidelityFX optical flow is used (NVIDIA quality does not apply).",
+                &[],
+            );
+        } else if fg.flow_scale != 0 {
+            // PR #371 NVIDIA UX fix: keep NVIDIA quality configurable even before framegen has run once (`ofa < 0`).
+            changed |= ui::combo_z(
+                c"NVIDIA quality",
+                &mut fg.quality,
+                b"Fast (performance)\0Medium (balanced)\0Slow (best)\0\0",
+            );
+            if ui::is_item_hovered() {
+                ui::set_tooltip(c"NVIDIA optical flow's performance level. Does not affect FidelityFX.", &[]);
+            }
+        }
     }
     if fg.backend == BACKEND_FIDELITYFX || fg.backend == BACKEND_NVIDIA {
         let mut scale = match fg.flow_scale {
@@ -2474,9 +2700,9 @@ static CONTROLS_RT: ControlsRuntime = ControlsRuntime {
     set_weapon_aim_enable: xr::set_weapon_aim_enable,
 };
 /// The FULL-BODY TRACKING section (formerly cvr::fbt::game::DrawSettingsSection, Fbt/Game/Menu.cpp): the calibration's
-/// button for its step (in game only), and the three switches, each needing the one before.
+/// button for its step (in game only), and the switches, each needing the one before.
 fn fbt_settings(rt: &ControlsRuntime) {
-    use cvr_settings::fbt_settings::{enabled, set_enabled, ARMS, LEGS, SPINE};
+    use cvr_settings::fbt_settings::{enabled, set_enabled, ARMS, LEGS, SLIME_JOINTS, SPINE, STICK_STEPS};
     if !ui::collapsing_header(c"FULL-BODY TRACKING", DEFAULT_OPEN) {
         return;
     }
@@ -2512,12 +2738,22 @@ fn fbt_settings(rt: &ControlsRuntime) {
             ui::tooltip(c"Stand facing the cross; the dots turn green on their marks, then the countdown runs.");
         }
     }
+    let mut slime_joints = enabled(SLIME_JOINTS);
+    if ui::checkbox(c"SlimeVR chest, knees and elbows", &mut slime_joints) {
+        set_enabled(SLIME_JOINTS, slime_joints);
+    }
+    ui::tooltip(c"Use SlimeVR's anatomical joint trackers, assigned Chest, Left/Right Knee and Left/Right Elbow in SteamVR.\nCalibrate with the chest tracker active. Knees require legs; chest requires spine; elbows require arms.\nMissing optional trackers fall back to the normal IK. Physical Vive trackers need different joint offsets.");
     let mut legs = enabled(LEGS);
     if ui::checkbox(c"V's legs follow the trackers", &mut legs) {
         set_enabled(LEGS, legs);
     }
     ui::tooltip(c"V's hips and legs follow your waist and foot trackers (needs a calibration).\nThe spine, head and arms stay as before.");
     ui::begin_disabled(!legs);
+    let mut steps = enabled(STICK_STEPS);
+    if ui::checkbox(c"Animate feet during stick movement", &mut steps) {
+        set_enabled(STICK_STEPS, steps);
+    }
+    ui::tooltip(c"Adds steps at your in-game walking or running speed. Moving your real feet takes priority.");
     let mut spine = enabled(SPINE);
     if ui::checkbox(c"V's spine and head follow the headset", &mut spine) {
         set_enabled(SPINE, spine);
@@ -2531,6 +2767,101 @@ fn fbt_settings(rt: &ControlsRuntime) {
     ui::tooltip(c"V's arms reach your controllers with V's arm length set by the calibration (with the spine on).\nOff: the arms as before.");
     ui::end_disabled();
     ui::end_disabled();
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CvrFaceSettings {
+    enabled: u8,
+    mouth: u8,
+    blink: u8,
+    eyes: u8,
+    brows: u8,
+    port: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CvrFaceStatus {
+    listening: u8,
+    hooks: u8,
+    bound: u8,
+    _pad: u8,
+    socket_error: i32,
+    save_error: i32,
+    fresh: u32,
+    mapped: u32,
+    packets: u64,
+    malformed: u64,
+    owner_passes: u64,
+    facial_passes: u64,
+    writes: u64,
+    faults: u64,
+    rejected: u64,
+}
+
+extern "C" {
+    fn cvr_cpp_face_get_settings(out: *mut CvrFaceSettings);
+    fn cvr_cpp_face_set_settings(settings: *const CvrFaceSettings);
+    fn cvr_cpp_face_get_status(out: *mut CvrFaceStatus);
+}
+
+/// The FACE TRACKING section (src/Anim/FaceTracking.cpp): Quest Pro / Steam Link ALT OSC in interactive mirrors.
+fn face_tracking_settings() {
+    if !ui::collapsing_header(c"FACE TRACKING", 0) {
+        return;
+    }
+    let mut s = CvrFaceSettings::default();
+    // SAFETY: plain repr(C) struct filled by src/Anim/FaceTracking.cpp.
+    unsafe { cvr_cpp_face_get_settings(&mut s) };
+    let mut enabled = s.enabled != 0;
+    let mut mouth = s.mouth != 0;
+    let mut blink = s.blink != 0;
+    let mut eyes = s.eyes != 0;
+    let mut brows = s.brows != 0;
+    let mut changed = false;
+    changed |= ui::checkbox(c"Quest Pro face tracking in mirrors (experimental)", &mut enabled);
+    ui::text_wrapped(c"Steam Link ALT OSC. Applies to V in interactive mirrors; story scenes retain their animation.", &[]);
+    ui::begin_disabled(!enabled);
+    changed |= ui::checkbox(c"Smile and mouth", &mut mouth);
+    changed |= ui::checkbox(c"Blink", &mut blink);
+    changed |= ui::checkbox(c"Eye direction", &mut eyes);
+    changed |= ui::checkbox(c"Eyebrows", &mut brows);
+    ui::end_disabled();
+    ui::text(c"OSC port: %d (localhost)", &[Arg::I(s.port)]);
+    let mut st = CvrFaceStatus::default();
+    // SAFETY: plain repr(C) struct filled by src/Anim/FaceTracking.cpp.
+    unsafe { cvr_cpp_face_get_status(&mut st) };
+    if st.save_error != 0 {
+        ui::text_wrapped(c"Settings apply this session, but saving face_tracking.ini failed.", &[]);
+    }
+    if enabled {
+        if st.hooks == 0 {
+            ui::text_wrapped(c"Facial adapter unavailable for this game build.", &[]);
+        } else if st.socket_error == 10048 || st.socket_error == 10013 {
+            ui::text_wrapped(c"OSC port is busy or unavailable. Close the face diagnostic or another listener, or change port in face_tracking.ini.", &[]);
+        } else if st.socket_error != 0 {
+            ui::text(c"OSC socket error: %d", &[Arg::I(st.socket_error)]);
+        } else if st.fresh == 0 {
+            ui::text_wrapped(c"Waiting for face data. Enable Steam Link face sharing and ALT OSC output.", &[]);
+        } else {
+            ui::text(c"Live face channels: %u", &[Arg::U(u64::from(st.fresh))]);
+        }
+        if st.bound != 0 {
+            ui::text(c"V's mirror rig: %u mapped controls", &[Arg::U(u64::from(st.mapped))]);
+        } else {
+            ui::text_wrapped(c"Open an interactive mirror to connect V's face.", &[]);
+        }
+    }
+    if changed {
+        s.enabled = u8::from(enabled);
+        s.mouth = u8::from(mouth);
+        s.blink = u8::from(blink);
+        s.eyes = u8::from(eyes);
+        s.brows = u8::from(brows);
+        // SAFETY: plain repr(C) struct read by src/Anim/FaceTracking.cpp.
+        unsafe { cvr_cpp_face_set_settings(&s) };
+    }
 }
 /// The CONTROLS section's page: `static int page=0;` -- GENERAL, DRIVING, BINDINGS.
 static CONTROLS_PAGE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
@@ -2616,6 +2947,7 @@ Left stick turns: the buttons and the sticks mirrored.",
     }
 
     fbt_settings(rt); // formerly Fbt/Game/Menu.cpp
+    face_tracking_settings();
 
     // Weapon aim: bullets / projectiles fly down the weapon barrel (controller-pointed) instead of the camera
     // crosshair; the RED4ext plugin applies it.
@@ -2751,6 +3083,16 @@ Off = the game only sees a physical pad / nothing.",
       hip is pulled out along its handle); grip at its place to put it away.
 OFF - no weapons on the body, fixed slot per zone:
       over-shoulder = EquipmentSlot1, right hip = Slot2, left hip = Slot3.",
+    );
+
+    changed |= checkbox_int(c"Hold the gun by the grip", &mut st.xrWeaponGripHold);
+    ui::tooltip(
+        c"ON  - a gun stays in the hand only while you hold its grip. Let go and it
+      flies from the hand as you moved it -- spinning, falling, bouncing off
+      the world -- and goes back to its holster once it lies still or flies
+      too far. Squeeze a grip near it, in the air or on the ground, to catch it
+      with that hand.
+OFF - the gun stays in the hand until you put it away (the grip need not be held).",
     );
 
     ui::separator();
@@ -3089,6 +3431,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls(
                 ui::end_tab_item();
             }
         };
+        let mut hud_tab_open = false;
         if open(0, c"GENERAL") {
             // SAFETY: the caller's snapshot and flag.
             changed |= unsafe { cvr_draw_live_controls_general(state, foveated_editing) };
@@ -3100,10 +3443,12 @@ pub unsafe extern "C" fn cvr_draw_live_controls(
             close();
         }
         if open(2, c"HUD") {
+            hud_tab_open = true;
             // SAFETY: the caller's snapshot.
             changed |= unsafe { cvr_draw_live_controls_hud(state) };
             close();
         }
+        cvr_xr::hud_natives::set_hud_preview_overlay(hud_tab_open);
         if open(3, c"CONTROLS") {
             // SAFETY: the caller's snapshot.
             changed |= unsafe { cvr_draw_live_controls_controls(state) };

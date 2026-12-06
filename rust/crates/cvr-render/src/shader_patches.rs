@@ -16,7 +16,7 @@ use cvr_host::fast::{FastMap, FastSet};
 use core::ffi::c_void;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -517,6 +517,13 @@ pub struct Creator {
 // SAFETY: the C++ callable is used under the entry's mutex only, and freed once.
 unsafe impl Send for Creator {}
 impl Creator {
+    /// A creator from its parts (the same contract as cvr_shader_patches_register's).
+    ///
+    /// # Safety
+    /// `call` and `free` are valid for `ctx`; the creator owns `ctx` and frees it once, when dropped.
+    pub(crate) unsafe fn from_raw(ctx: *mut c_void, call: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void, free: unsafe extern "C" fn(*mut c_void)) -> Creator {
+        Creator { ctx, call, free }
+    }
     fn create(&self, code: &[u8]) -> *mut c_void {
         // SAFETY: the C++ callable with bytes that outlive the call.
         unsafe { (self.call)(self.ctx, code.as_ptr(), code.len()) }
@@ -544,6 +551,7 @@ struct Inner {
 struct Entry {
     vtbl: *const IUnknown_Vtbl,
     refs: AtomicU32,
+    original: usize,
     patch: &'static Patch,
     inner: Mutex<Inner>,
     generation: [AtomicU64; 2],
@@ -557,6 +565,165 @@ struct Entry {
 unsafe impl Sync for Entry {}
 unsafe impl Send for Entry {}
 
+// ---- lock-free hot-path caches for bind() (avoids COM GetPrivateData on every SetPipelineState)
+
+const BLOOM_WORDS: usize = 1024; // 8 KB (65,536 bits): ~0.06% false-positive rate at 830 registered pipelines.
+static REGISTERED_BLOOM: [AtomicU64; BLOOM_WORDS] = [const { AtomicU64::new(0) }; BLOOM_WORDS];
+
+#[inline]
+fn hash_addr(addr: usize) -> (u64, u64) {
+    let mut x = addr as u64;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    let y = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    (x, y ^ (y >> 33))
+}
+#[inline]
+fn bloom_insert(addr: usize) {
+    let (h1, h2) = hash_addr(addr);
+    let b1 = (h1 as usize) & (BLOOM_WORDS * 64 - 1);
+    let b2 = (h2 as usize) & (BLOOM_WORDS * 64 - 1);
+    REGISTERED_BLOOM[b1 >> 6].fetch_or(1u64 << (b1 & 63), Ordering::Release);
+    REGISTERED_BLOOM[b2 >> 6].fetch_or(1u64 << (b2 & 63), Ordering::Release);
+}
+#[inline]
+fn bloom_may_contain(addr: usize) -> bool {
+    let (h1, h2) = hash_addr(addr);
+    let b1 = (h1 as usize) & (BLOOM_WORDS * 64 - 1);
+    let b2 = (h2 as usize) & (BLOOM_WORDS * 64 - 1);
+    (REGISTERED_BLOOM[b1 >> 6].load(Ordering::Acquire) & (1u64 << (b1 & 63))) != 0
+        && (REGISTERED_BLOOM[b2 >> 6].load(Ordering::Acquire) & (1u64 << (b2 & 63))) != 0
+}
+
+const FAST_SLOTS: usize = 4096;
+const FAST_PROBES: usize = 4;
+
+struct FastSlot {
+    seq: AtomicU32, // even = stable, odd = writer active
+    pso: AtomicUsize,
+    twin: AtomicPtr<c_void>,
+    group: AtomicU8,
+}
+impl FastSlot {
+    const fn empty() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            pso: AtomicUsize::new(0),
+            twin: AtomicPtr::new(core::ptr::null_mut()),
+            group: AtomicU8::new(0),
+        }
+    }
+}
+
+struct FastFixedTable {
+    slots: [FastSlot; FAST_SLOTS],
+    write_lock: Mutex<()>,
+}
+impl FastFixedTable {
+    const fn new() -> Self {
+        Self {
+            slots: [const { FastSlot::empty() }; FAST_SLOTS],
+            write_lock: Mutex::new(()),
+        }
+    }
+    /// Wait-free read of a cached `(twin, group)` for `addr`, or `None` on miss/contention.
+    #[inline]
+    fn get(&self, addr: usize) -> Option<(*mut c_void, usize)> {
+        if addr == 0 {
+            return None;
+        }
+        let (h1, _) = hash_addr(addr);
+        let base = (h1 as usize) & (FAST_SLOTS - 1);
+        for probe in 0..FAST_PROBES {
+            let slot = &self.slots[(base + probe) & (FAST_SLOTS - 1)];
+            let s0 = slot.seq.load(Ordering::Acquire);
+            if (s0 & 1) != 0 {
+                continue;
+            }
+            let pso = slot.pso.load(Ordering::Relaxed);
+            if pso != addr {
+                continue;
+            }
+            let twin = slot.twin.load(Ordering::Relaxed);
+            let group = slot.group.load(Ordering::Relaxed) as usize;
+            std::sync::atomic::fence(Ordering::Acquire);
+            if slot.seq.load(Ordering::Relaxed) == s0 && !twin.is_null() {
+                return Some((twin, group));
+            }
+        }
+        None
+    }
+    fn insert(&self, addr: usize, twin: *mut c_void, group: usize) {
+        if addr == 0 || twin.is_null() || group > u8::MAX as usize {
+            return;
+        }
+        let _guard = lock(&self.write_lock);
+        let (h1, _) = hash_addr(addr);
+        let base = (h1 as usize) & (FAST_SLOTS - 1);
+        let mut free_idx = None;
+        for probe in 0..FAST_PROBES {
+            let idx = (base + probe) & (FAST_SLOTS - 1);
+            let cur = self.slots[idx].pso.load(Ordering::Relaxed);
+            if cur == addr {
+                free_idx = Some(idx);
+                break;
+            }
+            if cur == 0 && free_idx.is_none() {
+                free_idx = Some(idx);
+            }
+        }
+        let Some(idx) = free_idx else { return };
+        let slot = &self.slots[idx];
+        let s = slot.seq.load(Ordering::Relaxed);
+        slot.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        slot.pso.store(addr, Ordering::Relaxed);
+        slot.twin.store(twin, Ordering::Relaxed);
+        slot.group.store(group as u8, Ordering::Relaxed);
+        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+    fn remove(&self, addr: usize) {
+        if addr == 0 {
+            return;
+        }
+        let (h1, _) = hash_addr(addr);
+        let base = (h1 as usize) & (FAST_SLOTS - 1);
+        // Fast check without taking the write lock (the common case for unpatched pipeline_created calls).
+        let mut present = false;
+        for probe in 0..FAST_PROBES {
+            if self.slots[(base + probe) & (FAST_SLOTS - 1)].pso.load(Ordering::Acquire) == addr {
+                present = true;
+                break;
+            }
+        }
+        if !present {
+            return;
+        }
+        let _guard = lock(&self.write_lock);
+        for probe in 0..FAST_PROBES {
+            let slot = &self.slots[(base + probe) & (FAST_SLOTS - 1)];
+            if slot.pso.load(Ordering::Relaxed) == addr {
+                let s = slot.seq.load(Ordering::Relaxed);
+                slot.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+                std::sync::atomic::fence(Ordering::Release);
+                slot.pso.store(0, Ordering::Relaxed);
+                slot.twin.store(core::ptr::null_mut(), Ordering::Relaxed);
+                slot.seq.store(s.wrapping_add(2), Ordering::Release);
+            }
+        }
+    }
+}
+
+static FAST_FIXED: FastFixedTable = FastFixedTable::new();
+
+/// Clears any stale cached twin for `pso` (called on every hooked PSO creation path before returning the PSO).
+pub fn invalidate_address(pso: *mut c_void) {
+    if !pso.is_null() {
+        FAST_FIXED.remove(pso as usize);
+    }
+}
+
 /// Releases one owned pipeline reference.
 fn release(pipeline: *mut c_void) {
     if !pipeline.is_null() {
@@ -566,6 +733,7 @@ fn release(pipeline: *mut c_void) {
 }
 impl Drop for Entry {
     fn drop(&mut self) {
+        FAST_FIXED.remove(self.original);
         let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
         for &(_, twin) in &inner.built {
             release(twin);
@@ -612,10 +780,11 @@ static ENTRY_VTBL: IUnknown_Vtbl = IUnknown_Vtbl {
 /// One counted reference to an Entry.
 struct EntryRef(*mut Entry);
 impl EntryRef {
-    fn new(patch: &'static Patch, create: Creator) -> Self {
+    fn new(original: usize, patch: &'static Patch, create: Creator) -> Self {
         EntryRef(Box::into_raw(Box::new(Entry {
             vtbl: &ENTRY_VTBL,
             refs: AtomicU32::new(1),
+            original,
             patch,
             inner: Mutex::new(Inner {
                 built: Vec::new(),
@@ -685,6 +854,22 @@ fn build(e: &Entry, inner: &mut Inner, params: Params) -> *mut c_void {
     a32(if twin.is_null() { c.ham_failed } else { c.ham_built }).fetch_add(1, Ordering::Relaxed);
     twin
 }
+thread_local! {
+    /// The HRESULT of the twin creation this thread just ran (set by pso_twins::twin_made).
+    static TWIN_HR: core::cell::Cell<Option<i32>> = const { core::cell::Cell::new(None) };
+}
+pub(crate) fn note_twin_hr(hr: HRESULT) {
+    TWIN_HR.set(Some(hr.0));
+}
+/// Counts a group's twin as built or failed; a group's first failure is logged with its HRESULT.
+fn count_twin(group: usize, twin: *mut c_void) {
+    let g = &counters().groups[group];
+    let first = a32(if twin.is_null() { g.failed } else { g.built }).fetch_add(1, Ordering::Relaxed) == 0;
+    if twin.is_null() && first {
+        let hr = TWIN_HR.get().map_or("unknown".to_string(), |h| format!("0x{:08X}", h as u32));
+        cvr_host::log!("[shader-twins] group {} twin PSO creation failed hr={} -- original pipeline kept\n", FOLDERS[group].0, hr);
+    }
+}
 /// The one twin of a fixed patch (or a hidden-area patch's fallback), created once. Its creation is queued to a twin
 /// worker when the original pipeline is created (register); a bind before the worker is done waits for it under the
 /// entry's lock, or makes the twin itself if the worker has not started it. Under engine stereo the original pipeline
@@ -699,9 +884,9 @@ fn fixed_twin(e: &Entry, container: &[u8], group: usize) -> *mut c_void {
     if e.fixed_done.load(Ordering::Relaxed) != 0 {
         return e.fixed_twin.load(Ordering::Acquire);
     }
+    TWIN_HR.set(None);
     let twin = inner.create.as_ref().map_or(core::ptr::null_mut(), |c| c.create(container));
-    let g = &counters().groups[group];
-    a32(if twin.is_null() { g.failed } else { g.built }).fetch_add(1, Ordering::Relaxed);
+    count_twin(group, twin);
     e.fixed_twin.store(twin, Ordering::Release);
     e.fixed_done.store(1, Ordering::Release);
     twin
@@ -717,9 +902,9 @@ fn create_alternate(e: &Entry) -> *mut c_void {
     let inner = lock(&e.inner);
     if e.alternate_done.load(Ordering::Relaxed) == 0 {
         if let Some(create) = inner.create.as_ref() {
+            TWIN_HR.set(None);
             let twin = create.create(&e.patch.alternate);
-            let g = &counters().groups[group];
-            a32(if twin.is_null() { g.failed } else { g.built }).fetch_add(1, Ordering::Relaxed);
+            count_twin(group, twin);
             e.alternate_twin.store(twin, Ordering::Release);
         }
     }
@@ -734,6 +919,9 @@ fn bind_fixed(e: &Entry, container: &[u8], group: usize, pso: *mut c_void) -> *m
     let twin = fixed_twin(e, container, group);
     if twin.is_null() {
         return pso;
+    }
+    if e.patch.fixed && e.patch.alternate_group.is_none() {
+        FAST_FIXED.insert(pso as usize, twin, group);
     }
     a64(counters().groups[group].binds).fetch_add(1, Ordering::Relaxed);
     twin
@@ -771,9 +959,8 @@ unsafe impl Send for TwinJob {}
 static TWIN_JOBS: Mutex<VecDeque<TwinJob>> = Mutex::new(VecDeque::new());
 static TWIN_WAKE: Condvar = Condvar::new();
 static TWIN_WORKERS: OnceLock<()> = OnceLock::new();
-/// Two workers below normal priority: the driver's compiles stay off the engine's job threads, and the engine's jobs
-/// still come first.
-const TWIN_WORKER_COUNT: usize = 2;
+/// Four workers below normal priority: drains Radeon's ~830 twins faster on cold cache while keeping engine jobs first.
+const TWIN_WORKER_COUNT: usize = 4;
 
 fn queue_twin(job: TwinJob) {
     TWIN_WORKERS.get_or_init(|| {
@@ -783,6 +970,16 @@ fn queue_twin(job: TwinJob) {
     });
     lock(&TWIN_JOBS).push_back(job);
     TWIN_WAKE.notify_one();
+}
+/// A job whose pipeline is gone: the job holds the entry's only reference (the pipeline's private data held another
+/// until the pipeline was released; register's own is dropped before it returns), so no bind will ask for its twin
+/// and its compile is skipped. A loading screen's short-lived pipelines no longer hold up the twins wanted next.
+/// With two jobs on one entry neither is skipped (two references): a compile more, never one less.
+fn orphaned(job: &TwinJob) -> bool {
+    let entry = match job {
+        TwinJob::Fixed { entry, .. } | TwinJob::Alternate(entry) => entry,
+    };
+    entry.refs.load(Ordering::Acquire) == 1
 }
 fn twin_worker() {
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
@@ -798,6 +995,9 @@ fn twin_worker() {
                 jobs = TWIN_WAKE.wait(jobs).unwrap_or_else(|p| p.into_inner());
             }
         };
+        if orphaned(&job) {
+            continue; // dropping the job frees the entry and its description
+        }
         match job {
             TwinJob::Fixed { entry, container, group, drop_description } => {
                 fixed_twin(&entry, container, group);
@@ -817,6 +1017,13 @@ fn twin_worker() {
 
 pub fn has_patch(code: &[u8]) -> bool {
     patch_for(code).is_some()
+}
+/// A shader's patch, as the device hooks look it up: one FNV-1a pass over the stage's bytes serves both the question
+/// (has_patch) and the registration (register_patch), where has_patch then register hashed the stage twice.
+#[derive(Clone, Copy)]
+pub(crate) struct PatchRef(&'static Patch);
+pub(crate) fn patch_of(code: &[u8]) -> Option<PatchRef> {
+    patch_for(code).map(PatchRef)
 }
 /// LibraryTwin: the stereo_rt twin of a state object's DXIL library while that group is on.
 pub fn library_twin(code: &[u8]) -> Option<&'static [u8]> {
@@ -855,7 +1062,13 @@ pub fn fixed_vertex_twin(code: &[u8]) -> Option<&'static [u8]> {
 /// Register: `original` was created with `code`; `create` rebuilds its description around a twin's bytecode.
 pub fn register(original: &ID3D12PipelineState, code: &[u8], create: Creator) {
     let Some(patch) = patch_for(code) else { return };
-    let entry = EntryRef::new(patch, create);
+    register_patch(original, PatchRef(patch), create);
+}
+/// Register with the patch already looked up (patch_of).
+pub(crate) fn register_patch(original: &ID3D12PipelineState, patch: PatchRef, create: Creator) {
+    let patch = patch.0;
+    let addr = original.as_raw() as usize;
+    let entry = EntryRef::new(addr, patch, create);
     {
         let _guard = lock(&REGISTRATION);
         // A driver may return an existing immutable pipeline again: keep its current twins alive instead of replacing
@@ -870,6 +1083,7 @@ pub fn register(original: &ID3D12PipelineState, code: &[u8], create: Creator) {
         if unsafe { original.SetPrivateDataInterface(&ENTRY_KEY, unknown) }.is_err() {
             return;
         }
+        bloom_insert(addr);
         a32(counters().ham_registered).store(REGISTERED.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
     // the twins a bind would ask for now, made ahead on the twin workers
@@ -890,6 +1104,17 @@ pub fn bind(pso: &ID3D12PipelineState, side: i32) -> *mut c_void {
     let raw = pso.as_raw();
     if REGISTERED.load(Ordering::Relaxed) == 0 {
         return raw;
+    }
+    let addr = raw as usize;
+    if !bloom_may_contain(addr) {
+        return raw;
+    }
+    if let Some((twin, group)) = FAST_FIXED.get(addr) {
+        if !group_enabled(group) || (stereo_only(group) && !engine_stereo()) {
+            return raw;
+        }
+        a64(counters().groups[group].binds).fetch_add(1, Ordering::Relaxed);
+        return twin;
     }
     let owner = find(pso);
     let e = owner.as_deref();
@@ -959,9 +1184,13 @@ fn recording() -> bool {
     })
 }
 
-/// PipelineCreated: the shaders of a pipeline the engine created (kept only while the census records).
+/// PipelineCreated: clears any stale fast-cache entry for a reused PSO address and records shaders while census runs.
 pub fn pipeline_created(pso: *mut c_void, cs: &[u8], ps: &[u8], vs: &[u8]) {
-    if pso.is_null() || !recording() {
+    if pso.is_null() {
+        return;
+    }
+    FAST_FIXED.remove(pso as usize);
+    if !recording() {
         return;
     }
     let keep = |code: &[u8], vertex: bool| {
@@ -1178,7 +1407,8 @@ pub extern "C" fn cvr_shader_patches_command(node: u32, side: i32, pso: *mut c_v
 
 #[cfg(test)]
 mod tests {
-    use super::hex_key;
+    use super::*;
+
     #[test]
     fn keys_parse_like_wcstoull() {
         assert_eq!(hex_key("110db751682e69a1.dxil"), 0x110db751682e69a1);
@@ -1187,5 +1417,33 @@ mod tests {
         assert_eq!(hex_key("zz.dxil"), 0);
         assert_eq!(hex_key("11111111111111111.dxil"), u64::MAX);
         assert_eq!(hex_key("-1.dxil"), u64::MAX);
+    }
+
+    #[test]
+    fn bloom_and_fast_fixed_table_round_trip_and_invalidate() {
+        let table = FastFixedTable::new();
+        let pso_a = 0x0000_016C_6291_8F10usize;
+        let pso_b = 0x0000_016C_6291_9A20usize;
+        let twin_a = 0x0000_016C_7000_1110usize as *mut c_void;
+        let twin_b = 0x0000_016C_7000_2220usize as *mut c_void;
+
+        assert_eq!(table.get(pso_a), None);
+        table.insert(pso_a, twin_a, 8);
+        table.insert(pso_b, twin_b, 5);
+        assert_eq!(table.get(pso_a), Some((twin_a, 8)));
+        assert_eq!(table.get(pso_b), Some((twin_b, 5)));
+
+        // Overwriting the same address updates the twin cleanly.
+        table.insert(pso_a, twin_b, 9);
+        assert_eq!(table.get(pso_a), Some((twin_b, 9)));
+
+        // Removal clears the address (e.g. on Entry::drop or address reuse in pipeline_created).
+        table.remove(pso_a);
+        assert_eq!(table.get(pso_a), None);
+        assert_eq!(table.get(pso_b), Some((twin_b, 5)));
+
+        // Bloom filter never produces false negatives.
+        bloom_insert(pso_a);
+        assert!(bloom_may_contain(pso_a));
     }
 }

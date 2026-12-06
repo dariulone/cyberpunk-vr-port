@@ -1,11 +1,11 @@
 {
   "Header": {
-    "WolvenKitVersion": "1.0.0+6f6be2fb74f3c4786fc49c205af4104e32ae27c2",
+    "WolvenKitVersion": "8.19.0",
     "WKitJsonVersion": "0.0.9",
     "GameVersion": 2310,
-    "ExportedDateTime": "2026-08-05T17:04:44.7747340Z",
+    "ExportedDateTime": "2026-12-02T13:09:11.2487397Z",
     "DataType": "CR2W",
-    "ArchiveFileName": "C:\\Users\\dariulone\\AppData\\Local\\Temp\\claude\\C--Users-dariulone-Desktop-CyberpunkVRPort\\57b9c7bb-fec0-4a5e-92d9-80a81362f591\\scratchpad\\magent\\base\\weapons\\firearms\\handgun\\malorian_silverhand\\entities\\w_handgun__malorian_silverhand__mag_std_01.ent"
+    "ArchiveFileName": "C:\\Users\\dariulone\\.gemini\\antigravity\\brain\\33061d9c-afc5-4c80-92ed-7e3497eeee2a\\scratch\\all_pack_ents\\vrp_mag_malorian.ent"
   },
   "Data": {
     "Version": 195,
@@ -18,383 +18,21 @@
       "compiledData": {
         "BufferId": "0",
         "Flags": 4063232,
-        "Type": "WolvenKit.RED4.Archive.Buffer.RedPackage, WolvenKit.RED4, Version=8.18.0.0, Culture=neutral, PublicKeyToken=null",
+        "Type": "WolvenKit.RED4.Archive.Buffer.RedPackage, WolvenKit.RED4, Version=8.19.0.0, Culture=neutral, PublicKeyToken=null",
         "Data": {
           "Version": 4,
           "Sections": 7,
           "CruidIndex": 0,
           "CruidDict": {
             "0": "0",
-            "1": "1916972918617706496",
-            "2": "1916968160498585600",
-            "3": "1916972918617706500",
-            "4": "1916968160498585604",
-            "5": "2535843905216262144"
+            "1": "2535843905216262144",
+            "2": "2535843905216262201"
           },
           "Chunks": [
             {
               "$type": "entEntity",
               "customCameraTarget": "ECCTV_All",
               "renderSceneLayerMask": "Default"
-            },
-            {
-              "$type": "entExternalComponent",
-              "externalComponentName": {
-                "$type": "CName",
-                "$storage": "string",
-                "$value": "Barrel"
-              },
-              "id": "1916972918617706496",
-              "isReplicable": 0,
-              "name": {
-                "$type": "CName",
-                "$storage": "string",
-                "$value": "External8442"
-              }
-            },
-            {
-              "$type": "entExternalComponent",
-              "externalComponentName": {
-                "$type": "CName",
-                "$storage": "string",
-                "$value": "Magazine"
-              },
-              "id": "1916968160498585600",
-              "isReplicable": 0,
-              "name": {
-                "$type": "CName",
-                "$storage": "string",
-                "$value": "Component"
-              }
-            },
-            {
-              "$type": "entAnimatedComponent",
-              "animations": {
-                "$type": "animAnimSetup",
-                "cinematics": [],
-                "gameplay": [
-                  {
-                    "$type": "animAnimSetupEntry",
-                    "animSet": {
-                      "DepotPath": {
-                        "$type": "ResourcePath",
-                        "$storage": "string",
-                        "$value": "base\\animations\\weapon\\firearms\\handgun\\malorian_silverhand\\w_handgun__malorian_silverhand__mag_std.anims"
-                      },
-                      "Flags": "Default"
-                    },
-                    "priority": 128,
-                    "variableNames": []
-                  }
-                ],
-                "hash": "906532278348446744"
-              },
-              "animParameters": [
-                {
-                  "$type": "entAnimTrackParameter",
-                  "animTrackName": {
-                    "$type": "CName",
-                    "$storage": "string",
-                    "$value": "showMagazine"
-                  },
-                  "defaultValue": 1,
-                  "parameterName": {
-                    "$type": "CName",
-                    "$storage": "string",
-                    "$value": "showMagazine"
-                  }
-                }
-              ],
-              "animTags": {
-                "$type": "redTagList",
-                "tags": []
-              },
-              "audioAltName": {
-                "$type": "CName",
-                "$storage": "string",
-                "$value": "None"
-              },
-              "calculateAccelerationWs": 0,
-              "clientForcedLod": -1,
-              "clientForcedVisibility": 0,
-              "controlBinding": {
-                "HandleId": "0",
-                "Data": {
-                  "$type": "entAnimationControlBinding",
-                  "bindName": {
-                    "$type": "CName",
-                    "$storage": "string",
-                    "$value": "External8442"
-                  },
-                  "enabled": 1,
-                  "enableMask": {
-                    "$type": "entTagMask",
-                    "excludedTags": {
-                      "$type": "redTagList",
-                      "tags": [
-                        {
-                          "$type": "CName",
-                          "$storage": "string",
-                          "$value": "NoBinding"
-                        }
-                      ]
-                    },
-                    "hardTags": {
-                      "$type": "redTagList",
-                      "tags": []
-                    },
-                    "softTags": {
-                      "$type": "redTagList",
-                      "tags": []
-                    }
-                  }
-                }
-              },
-              "facialSetup": {
-                "DepotPath": {
-                  "$type": "ResourcePath",
-                  "$storage": "uint64",
-                  "$value": "0"
-                },
-                "Flags": "Soft"
-              },
-              "graph": {
-                "DepotPath": {
-                  "$type": "ResourcePath",
-                  "$storage": "string",
-                  "$value": "base\\gameplay\\anim_graphs\\weapon.animgraph"
-                },
-                "Flags": "Obligatory"
-              },
-              "id": "1916972918617706500",
-              "isReplicable": 0,
-              "localTransform": {
-                "$type": "WorldTransform",
-                "Orientation": {
-                  "$type": "Quaternion",
-                  "i": 0,
-                  "j": 0,
-                  "k": 0,
-                  "r": 1
-                },
-                "Position": {
-                  "$type": "WorldPosition",
-                  "x": {
-                    "$type": "FixedPoint",
-                    "Bits": 0
-                  },
-                  "y": {
-                    "$type": "FixedPoint",
-                    "Bits": 0
-                  },
-                  "z": {
-                    "$type": "FixedPoint",
-                    "Bits": 0
-                  }
-                }
-              },
-              "name": {
-                "$type": "CName",
-                "$storage": "string",
-                "$value": "Magazine"
-              },
-              "parentTransform": {
-                "HandleId": "1",
-                "Data": {
-                  "$type": "entHardTransformBinding",
-                  "bindName": {
-                    "$type": "CName",
-                    "$storage": "string",
-                    "$value": "External8442"
-                  },
-                  "enabled": 1,
-                  "enableMask": {
-                    "$type": "entTagMask",
-                    "excludedTags": {
-                      "$type": "redTagList",
-                      "tags": [
-                        {
-                          "$type": "CName",
-                          "$storage": "string",
-                          "$value": "NoBinding"
-                        }
-                      ]
-                    },
-                    "hardTags": {
-                      "$type": "redTagList",
-                      "tags": []
-                    },
-                    "softTags": {
-                      "$type": "redTagList",
-                      "tags": []
-                    }
-                  },
-                  "slotName": {
-                    "$type": "CName",
-                    "$storage": "string",
-                    "$value": "None"
-                  }
-                }
-              },
-              "rig": {
-                "DepotPath": {
-                  "$type": "ResourcePath",
-                  "$storage": "string",
-                  "$value": "base\\weapons\\firearms\\handgun\\malorian_silverhand\\rig\\w_handgun__malorian_silverhand__mag_std.rig"
-                },
-                "Flags": "Obligatory"
-              },
-              "serverForcedLod": -1,
-              "serverForcedVisibility": 0,
-              "useLongRangeVisibility": 0
-            },
-            {
-              "$type": "entSkinnedMeshComponent",
-              "acceptDismemberment": 1,
-              "autoHideDistance": 0,
-              "castLocalShadows": "Always",
-              "castShadows": "Always",
-              "chunkMask": "9223372036854775807",
-              "forcedLodDistance": "Default",
-              "forceLODLevel": -1,
-              "id": "1916968160498585604",
-              "isEnabled": 1,
-              "isReplicable": 0,
-              "localTransform": {
-                "$type": "WorldTransform",
-                "Orientation": {
-                  "$type": "Quaternion",
-                  "i": 0,
-                  "j": 0,
-                  "k": 0,
-                  "r": 1
-                },
-                "Position": {
-                  "$type": "WorldPosition",
-                  "x": {
-                    "$type": "FixedPoint",
-                    "Bits": 0
-                  },
-                  "y": {
-                    "$type": "FixedPoint",
-                    "Bits": 0
-                  },
-                  "z": {
-                    "$type": "FixedPoint",
-                    "Bits": 0
-                  }
-                }
-              },
-              "LODMode": "AlwaysVisible",
-              "mesh": {
-                "DepotPath": {
-                  "$type": "ResourcePath",
-                  "$storage": "string",
-                  "$value": "base\\weapons\\firearms\\handgun\\malorian_silverhand\\entities\\meshes\\w_handgun__malorian_silverhand__mag_std_01.mesh"
-                },
-                "Flags": "Default"
-              },
-              "meshAppearance": {
-                "$type": "CName",
-                "$storage": "string",
-                "$value": "default"
-              },
-              "name": {
-                "$type": "CName",
-                "$storage": "string",
-                "$value": "w_handgun__malorian_silverhand__mag_std_018243"
-              },
-              "navigationImpact": {
-                "$type": "NavGenNavigationSetting",
-                "navmeshImpact": "Ignored"
-              },
-              "order": 0,
-              "overrideMeshNavigationImpact": 1,
-              "parentTransform": {
-                "HandleId": "2",
-                "Data": {
-                  "$type": "entHardTransformBinding",
-                  "bindName": {
-                    "$type": "CName",
-                    "$storage": "string",
-                    "$value": "Component"
-                  },
-                  "enabled": 1,
-                  "enableMask": {
-                    "$type": "entTagMask",
-                    "excludedTags": {
-                      "$type": "redTagList",
-                      "tags": [
-                        {
-                          "$type": "CName",
-                          "$storage": "string",
-                          "$value": "NoBinding"
-                        }
-                      ]
-                    },
-                    "hardTags": {
-                      "$type": "redTagList",
-                      "tags": []
-                    },
-                    "softTags": {
-                      "$type": "redTagList",
-                      "tags": []
-                    }
-                  },
-                  "slotName": {
-                    "$type": "CName",
-                    "$storage": "string",
-                    "$value": "None"
-                  }
-                }
-              },
-              "renderingPlaneAnimationParam": {
-                "$type": "CName",
-                "$storage": "string",
-                "$value": "None"
-              },
-              "renderSceneLayerMask": "Default",
-              "skinning": {
-                "HandleId": "3",
-                "Data": {
-                  "$type": "entSkinningBinding",
-                  "bindName": {
-                    "$type": "CName",
-                    "$storage": "string",
-                    "$value": "Component"
-                  },
-                  "enabled": 1,
-                  "enableMask": {
-                    "$type": "entTagMask",
-                    "excludedTags": {
-                      "$type": "redTagList",
-                      "tags": [
-                        {
-                          "$type": "CName",
-                          "$storage": "string",
-                          "$value": "NoBinding"
-                        }
-                      ]
-                    },
-                    "hardTags": {
-                      "$type": "redTagList",
-                      "tags": []
-                    },
-                    "softTags": {
-                      "$type": "redTagList",
-                      "tags": []
-                    }
-                  }
-                }
-              },
-              "useProxyMeshAsShadowMesh": 0,
-              "useSkinningLOD": 0,
-              "version": 1,
-              "visibilityAnimationParam": {
-                "$type": "CName",
-                "$storage": "string",
-                "$value": "showMagazine"
-              }
             },
             {
               "$type": "entMeshComponent",
@@ -439,7 +77,7 @@
                 "DepotPath": {
                   "$type": "ResourcePath",
                   "$storage": "string",
-                  "$value": "base\\weapons\\firearms\\handgun\\malorian_silverhand\\entities\\meshes\\w_handgun__malorian_silverhand__mag_std_01_shadow.mesh"
+                  "$value": "base\\weapons\\firearms\\handgun\\malorian_silverhand\\entities\\meshes\\w_handgun__malorian_silverhand__mag_std_01.mesh"
                 },
                 "Flags": "Default"
               },
@@ -452,7 +90,7 @@
               "name": {
                 "$type": "CName",
                 "$storage": "string",
-                "$value": "Mesh3231"
+                "$value": "mag_mesh"
               },
               "navigationImpact": {
                 "$type": "NavGenNavigationSetting",
@@ -463,7 +101,7 @@
               "order": 0,
               "overrideMeshNavigationImpact": 1,
               "parentTransform": {
-                "HandleId": "4",
+                "HandleId": "0",
                 "Data": {
                   "$type": "entHardTransformBinding",
                   "bindName": {
@@ -500,7 +138,86 @@
                   }
                 }
               },
-              "renderingPlane": "RPl_Scene",
+              "renderingPlane": "RPl_Weapon",
+              "renderSceneLayerMask": "Default",
+              "version": 0,
+              "visualScale": {
+                "$type": "Vector3",
+                "X": 1,
+                "Y": 1,
+                "Z": 1
+              }
+            },
+            {
+              "$type": "entMeshComponent",
+              "autoHideDistance": 0,
+              "castLocalShadows": "Always",
+              "castRayTracedGlobalShadows": "Always",
+              "castRayTracedLocalShadows": "Default",
+              "castShadows": "Always",
+              "chunkMask": "9223372036854775807",
+              "forcedLodDistance": "Default",
+              "forceLODLevel": -1,
+              "id": "2535843905216262201",
+              "isEnabled": 0,
+              "isReplicable": 0,
+              "localTransform": {
+                "$type": "WorldTransform",
+                "Orientation": {
+                  "$type": "Quaternion",
+                  "i": 0,
+                  "j": 0,
+                  "k": 0,
+                  "r": 1
+                },
+                "Position": {
+                  "$type": "WorldPosition",
+                  "x": {
+                    "$type": "FixedPoint",
+                    "Bits": 0
+                  },
+                  "y": {
+                    "$type": "FixedPoint",
+                    "Bits": 0
+                  },
+                  "z": {
+                    "$type": "FixedPoint",
+                    "Bits": 0
+                  }
+                }
+              },
+              "LODMode": "AlwaysVisible",
+              "mesh": {
+                "DepotPath": {
+                  "$type": "ResourcePath",
+                  "$storage": "string",
+                  "$value": "vrport\\mag\\vrp_mag_malorian_empty.mesh"
+                },
+                "Flags": "Default"
+              },
+              "meshAppearance": {
+                "$type": "CName",
+                "$storage": "string",
+                "$value": "default"
+              },
+              "motionBlurScale": 1,
+              "name": {
+                "$type": "CName",
+                "$storage": "string",
+                "$value": "vrp_mag_empty"
+              },
+              "navigationImpact": {
+                "$type": "NavGenNavigationSetting",
+                "navmeshImpact": "Ignored"
+              },
+              "numInstances": 0,
+              "objectTypeID": "ROT_Static",
+              "order": 0,
+              "overrideMeshNavigationImpact": 1,
+              "parentTransform": {
+                "HandleRefId": "0"
+              },
+              "renderingPlane": "RPl_Weapon",
               "renderSceneLayerMask": "Default",
               "version": 0,
               "visualScale": {
@@ -583,7 +300,86 @@
           "order": 0,
           "overrideMeshNavigationImpact": 1,
           "parentTransform": {
-            "HandleRefId": "4"
+            "HandleRefId": "0"
+          },
+          "renderingPlane": "RPl_Weapon",
+          "renderSceneLayerMask": "Default",
+          "version": 0,
+          "visualScale": {
+            "$type": "Vector3",
+            "X": 1,
+            "Y": 1,
+            "Z": 1
+          }
+        },
+        {
+          "$type": "entMeshComponent",
+          "autoHideDistance": 0,
+          "castLocalShadows": "Always",
+          "castRayTracedGlobalShadows": "Always",
+          "castRayTracedLocalShadows": "Default",
+          "castShadows": "Always",
+          "chunkMask": "9223372036854775807",
+          "forcedLodDistance": "Default",
+          "forceLODLevel": -1,
+          "id": "2535843905216262201",
+          "isEnabled": 0,
+          "isReplicable": 0,
+          "localTransform": {
+            "$type": "WorldTransform",
+            "Orientation": {
+              "$type": "Quaternion",
+              "i": 0,
+              "j": 0,
+              "k": 0,
+              "r": 1
+            },
+            "Position": {
+              "$type": "WorldPosition",
+              "x": {
+                "$type": "FixedPoint",
+                "Bits": 0
+              },
+              "y": {
+                "$type": "FixedPoint",
+                "Bits": 0
+              },
+              "z": {
+                "$type": "FixedPoint",
+                "Bits": 0
+              }
+            }
+          },
+          "LODMode": "AlwaysVisible",
+          "mesh": {
+            "DepotPath": {
+              "$type": "ResourcePath",
+              "$storage": "string",
+              "$value": "vrport\\mag\\vrp_mag_malorian_empty.mesh"
+            },
+            "Flags": "Default"
+          },
+          "meshAppearance": {
+            "$type": "CName",
+            "$storage": "string",
+            "$value": "default"
+          },
+          "motionBlurScale": 1,
+          "name": {
+            "$type": "CName",
+            "$storage": "string",
+            "$value": "vrp_mag_empty"
+          },
+          "navigationImpact": {
+            "$type": "NavGenNavigationSetting",
+            "navmeshImpact": "Ignored"
+          },
+          "numInstances": 0,
+          "objectTypeID": "ROT_Static",
+          "order": 0,
+          "overrideMeshNavigationImpact": 1,
+          "parentTransform": {
+            "HandleRefId": "0"
           },
           "renderingPlane": "RPl_Weapon",
           "renderSceneLayerMask": "Default",
@@ -603,7 +399,7 @@
         "$value": "default"
       },
       "entity": {
-        "HandleId": "5",
+        "HandleId": "1",
         "Data": {
           "$type": "entEntity",
           "customCameraTarget": "ECCTV_All",
@@ -614,7 +410,16 @@
       "includes": [],
       "inplaceResources": [],
       "localData": null,
-      "resolvedDependencies": [],
+      "resolvedDependencies": [
+        {
+          "DepotPath": {
+            "$type": "ResourcePath",
+            "$storage": "string",
+            "$value": "vrport\\mag\\vrp_mag_malorian_empty.mesh"
+          },
+          "Flags": "Soft"
+        }
+      ],
       "visualTagsSchema": null
     },
     "EmbeddedFiles": []

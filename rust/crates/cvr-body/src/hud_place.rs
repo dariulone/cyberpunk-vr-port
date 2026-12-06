@@ -344,14 +344,16 @@ impl Placer {
         }
         let h = f.position;
         let (orientation, position) = if head_locked {
-            // A zero cone follows the complete head immediately.
-            let gaze_y = if channel == SURVEILLANCE { f.gaze_y } else { 0.0 };
+            // A zero cone follows the complete head immediately. Unify both SURVEILLANCE (scanner) and
+            // INTERACTION (looting / world prompts) on the angular-midpoint vertical gaze centre.
+            let gaze_y = if channel == SURVEILLANCE || channel == INTERACTION { f.gaze_y } else { 0.0 };
             let o = rotate_vector(f.orientation, Vec3 { x: 0.0, y: distance * gaze_y, z: -distance });
             (f.orientation, Vec3 { x: h.x + o.x, y: h.y + o.y, z: h.z + o.z })
         } else {
+            let gaze_y = if channel == INTERACTION { f.gaze_y } else { 0.0 };
             (
                 Quat { x: 0.0, y: sin(yaw * 0.5), z: 0.0, w: cos(yaw * 0.5) },
-                Vec3 { x: h.x - sin(yaw) * distance, y: h.y, z: h.z - cos(yaw) * distance },
+                Vec3 { x: h.x - sin(yaw) * distance, y: h.y + distance * gaze_y, z: h.z - cos(yaw) * distance },
             )
         };
         let mut hand_out = 1.0f32;

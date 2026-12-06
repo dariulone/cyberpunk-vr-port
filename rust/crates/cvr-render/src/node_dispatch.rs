@@ -28,7 +28,9 @@ use crate::capture_hooks::{tls_ptr, Tls};
 use crate::capture_output::cvr_capture_publish_output;
 use crate::capture_stable::{cvr_capture_final_frame_copy_now, cvr_capture_stable_inline_copy};
 use crate::hud::{cvr_hud_dump_capability_mask, cvr_hud_grant_capability};
-use crate::node_features::{cvr_nd_optics_hide_weapon_plane, cvr_nd_render_mask_grant};
+use crate::node_features::{
+    cvr_nd_optics_hide_weapon_plane, cvr_nd_render_mask_grant, cvr_nd_share_main_render_mask,
+};
 use crate::node_probes::{
     cvr_nd_cloud_sel_note, cvr_nd_node_census_add, cvr_nd_node_census_dump,
     cvr_nd_optics_render_probe, cvr_nd_sky_probe_note,
@@ -351,6 +353,9 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
             // view runs before the capability and the named render-mask categories are present.
             cvr_hud_grant_capability(ctx);
             cvr_nd_render_mask_grant(ctx, true);
+        } else if ctx != 0 && view_key == 0 && ctx == crate::frame_graph::cvr_fg_main_ctx() {
+            // Engine Stereo runs with VRCAM disabled, so MAIN must feed WORLD_MASK for vr_optics_feed.
+            cvr_nd_share_main_render_mask(ctx);
         }
         if ctx != 0 {
             let second = view_key == g_vrcam_ctx_key.load(SeqCst);

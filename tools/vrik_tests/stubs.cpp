@@ -369,6 +369,11 @@ bool cvr_cpp_vrmenu_finger_world(int, float*) { return false; }
 bool cvr_cpp_vrui_consume_menu_summon() { return false; }
 bool cvr_cpp_vrui_visible() { return false; }
 void cvr_cpp_vrui_toggle() {}
+void cvr_cpp_fbt_note_locomotion_stick(bool) {}
+uint16_t cvr_xr_cyberfinger_buttons() { return 0; }
+bool cvr_cpp_face_preserve_mirror_bone(uint32_t) { return false; }
+void cvr_cpp_face_bind_mirror(void*) {}
+void cvr_cpp_face_clear_mirror() {}
 void cvr_cpp_menu_controls(int32_t* gesture, int32_t* weaponWheel) { *gesture = *weaponWheel = 0; }
 bool cvr_cpp_xr_raw_controller_state(void*) { return false; }
 void cvr_cpp_uirec_request(int32_t) {}

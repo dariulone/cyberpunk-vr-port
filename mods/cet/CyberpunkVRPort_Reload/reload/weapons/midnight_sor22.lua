@@ -80,6 +80,8 @@ return {
     },
 
     mag = {
+        -- Sideways 61-deg well: eject cleanly on release instead of hanging suspended in well_physics.
+        well       = { off = true },
         enabled    = true,
         slot       = 'vrp_mag_slot',
         which      = 0,

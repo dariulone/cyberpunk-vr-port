@@ -425,7 +425,7 @@ unsafe extern "C" fn evaluate(
     }
     let pose = node_pose();
     if capture_inputs_enabled()
-        && result == sl::RESULT_OK
+        && sl::is_ok(result)
         && (feature == sl::FEATURE_DLSS || feature == sl::FEATURE_DLSS_RR)
         && pose.valid
         && pose.has_render_frame_id
@@ -1024,7 +1024,14 @@ pub unsafe extern "C" fn cvr_framegen_record_native_inputs(
     if tags.is_null() {
         return false;
     }
-    record_inputs(core::slice::from_raw_parts(tags, 2), list, true)
+    let slice = core::slice::from_raw_parts(tags, 2);
+    // Scope lenses write their velocity into this target on AMD too (Streamline slSetTag does not run here).
+    for tag in slice {
+        if tag.kind == 1 && !tag.resource.is_null() {
+            cvr_gpu::optics::cvr_optics_motion_vectors_tagged(tag.resource, cvr_cpp_framegen_verbose());
+        }
+    }
+    record_inputs(slice, list, true)
 }
 
 /// InstallInputHooks: slSetConstants and slEvaluateFeature, once sl.interposer.dll is loaded, then engine stereo's
@@ -1534,6 +1541,10 @@ unsafe fn capture(list: *mut c_void, from_library: bool) {
                 return;
             }
         }
+        // Scope lenses write their velocity into this target (AMD: TAA, FSR 2/3, XeSS). This, not
+        // cvr_framegen_record_native_inputs (C++ NativeInputs.cpp's caller, empty in the Rust build), is the live
+        // native path; the call is idempotent for the current target.
+        cvr_gpu::optics::cvr_optics_motion_vectors_tagged(tags[1].resource, cvr_cpp_framegen_verbose());
     }
     let recorded = {
         let _internal = cvr_host::probe::Internal::new();

@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12Device, ID3D12Device2, ID3D12Device4, ID3D12Device5, ID3D12Heap,
+    ID3D12Device, ID3D12Device1, ID3D12Device2, ID3D12Device4, ID3D12Device5, ID3D12Heap,
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_PROPERTIES,
     D3D12_RESOURCE_DESC,
@@ -618,6 +618,7 @@ static ORIGINAL_COMMITTED: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_COMMITTED1: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_PLACED: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ROOT_SIGNATURE: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_PIPELINE_LIBRARY: AtomicUsize = AtomicUsize::new(0);
 
 /// ID3D12Device::GetResourceAllocationInfo(0, 1, desc).SizeInBytes, or 0 without a description.
 fn allocation_bytes(device: *mut c_void, desc: *const D3D12_RESOURCE_DESC) -> u64 {
@@ -1092,10 +1093,36 @@ pub extern "C" fn cvr_patch_device_descriptor_slot(device: *mut c_void) {
             p(device as usize)
         ));
     }
-    // ID3D12Device2 slot 47 = CreatePipelineState, only where the device implements it: patching a slot that may not
-    // exist is how a hook corrupts the object next to it.
+    // ID3D12Device1 slot 44 = CreatePipelineLibrary, ID3D12Device2 slot 47 = CreatePipelineState, only where the device
+    // implements them: patching a slot that may not exist is how a hook corrupts the object next to it.
+    // PR #362 NVIDIA safety: only refuse CreatePipelineLibrary on AMD (0x1002) where GamePipelineLibrary.cache skips
+    // the creation hooks; NVIDIA already routes patched pipelines through the hooks and keeping its library avoids
+    // first-boot shader-compile stutter and extra pso_cache.pack RAM usage.
     // SAFETY: as above.
     if let Some(d) = unsafe { ID3D12Device::from_raw_borrowed(&device) } {
+        let vendor = unsafe {
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+            CreateDXGIFactory1::<IDXGIFactory4>()
+                .ok()
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(d.GetAdapterLuid()).ok())
+                .and_then(|a| a.GetDesc1().ok())
+                .map_or(0, |desc| desc.VendorId)
+        };
+        if vendor == crate::view_twin_gate::VENDOR_AMD {
+            if let Ok(device1) = d.cast::<ID3D12Device1>() {
+                if patch_slot(
+                    vtable(device1.as_raw()),
+                    44,
+                    crate::pso_twins::refuse_pipeline_library as *const c_void,
+                    &ORIGINAL_PIPELINE_LIBRARY,
+                ) {
+                    log(&format!(
+                        "[pso] ID3D12Device1::CreatePipelineLibrary refused on AMD dev={}",
+                        p(device as usize)
+                    ));
+                }
+            }
+        }
         if let Ok(device2) = d.cast::<ID3D12Device2>() {
             if patch_cpp_slot(vtable(device2.as_raw()), 47, &rt.create_pipeline_state) {
                 log(&format!(

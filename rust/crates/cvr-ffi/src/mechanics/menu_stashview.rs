@@ -79,7 +79,16 @@ fn category(t: &Thing) -> f64 {
 }
 fn item_list(owner: &Handle) -> Vec<Handle> {
     match rt::call_outs(&super::game_system("GetTransactionSystem"), "GetItemList", &[A::H(owner)], 1) {
-        Some((_, outs)) => outs.first().map(|a| items(&Val::of(a)).iter().map(|v| v.handle()).collect()).unwrap_or_default(),
+        Some((_, outs)) => outs
+            .first()
+            .map(|a| {
+                items(&Val::of(a))
+                    .iter()
+                    .map(|v| v.handle())
+                    .filter(|h| !super::shooting_range::is_loaned(id16(h, "GetID", &[]).0))
+                    .collect()
+            })
+            .unwrap_or_default(),
         None => Vec::new(),
     }
 }

@@ -345,8 +345,13 @@ fn hammer(s: &mut State, c: &Ctx, mc2: &J) {
     s.frame.ham.prev = clk;
     let ta = f64::from(super::belt::shared(if holder == 0 { 154 } else { 160 }));
     let crane_open = s.frame.hatch.p > 0.9;
-    let (sa, da, rel) = (mc2.f("saBreak", 0.85), mc2.f("daBreak", 0.85), mc2.f("release", 0.20));
+    let raw_sa = mc2.f("saBreak", 0.28);
+    let da = mc2.f("daBreak", 0.82);
+    // VR Revolver Single-Action hair trigger (~0.28): legacy configs had saBreak == 0.85 == daBreak.
+    let sa = if raw_sa >= da - 0.05 { 0.28 } else { raw_sa };
+    let rel = mc2.f("release", 0.20);
     let cocked = s.frame.ham.want > 0.5 || s.frame.ham.p > 0.9;
+    super::no_anims::publish_trigger_profile(&c.weapon, Some(cocked));
     let brk = if cocked { sa } else { da };
     if ta <= rel + 0.000001 {
         s.frame.ham.fired = false;
@@ -486,7 +491,10 @@ pub(super) fn wants(s: &mut State, weapon: &red4ext_abi::handle::Handle) -> Opti
     }
     let mesh = mc.s("mesh")?;
     let f = &s.frame;
-    let want = if f.mag.state != "in" {
+    let want = if f.mag.state == "well" {
+        // the magazine is there, part way down its well: no ghost of the seated one over it
+        None
+    } else if f.mag.state != "in" && !f.mag.seated_in_gun {
         Some("out")
     } else if f.mag.pending.is_some_and(|p| p > 0) || f.slide.fired {
         Some("rack")

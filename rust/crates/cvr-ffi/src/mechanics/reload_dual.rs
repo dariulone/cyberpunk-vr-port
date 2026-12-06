@@ -22,6 +22,7 @@ const SWING_ARM: f64 = 0.25;
 struct DHand {
     hidden: Option<Vec<Handle>>,
     out: bool,
+    chambered: bool,
     t: f64,
     key: Option<u64>,
     taps: Option<f32>,
@@ -34,6 +35,7 @@ struct Fall {
     mc: &'static J,
     ctr: V3,
     skin: Option<String>,
+    empty: bool,
     q: Q,
     c: V3,
     v: V3,
@@ -193,18 +195,21 @@ fn settle(f: &mut Fall, hp: V3, hn: V3) {
     (f.v, f.w) = ([0.0; 3], [0.0; 3]);
 }
 fn apply_skin(f: &mut Fall) {
-    let Some(skin) = f.skin.clone() else { return };
     let Ok(e) = super::find_entity(f.id) else { return };
     if e.is_null() {
         return;
     }
-    for c in super::belt::components(&e) {
-        if super::belt::comp_name(&c) == "mag_mesh" {
-            super::belt::set_cname_prop(&c, "meshAppearance", CName::hashed(&skin).0);
-            crate::engine_objects::component_refresh_appearance(&c);
+    if let Some(skin) = f.skin.clone() {
+        for c in super::belt::components(&e) {
+            let name = super::belt::comp_name(&c);
+            if super::reload_mag::is_mag_mesh_comp(&name) || name == "vrp_mag_empty" {
+                super::belt::set_cname_prop(&c, "meshAppearance", CName::hashed(&skin).0);
+                crate::engine_objects::component_refresh_appearance(&c);
+            }
         }
+        f.skin = None;
     }
-    f.skin = None;
+    super::reload_mag::sync_mag_empty(&e, f.empty);
 }
 /// One step of a dropped magazine; false once it is taken away.
 fn fall_step(s: &mut State, f: &mut Fall, dt: f64, floor_z: f64) -> bool {
@@ -309,7 +314,7 @@ fn fall_step(s: &mut State, f: &mut Fall, dt: f64, floor_z: f64) -> bool {
     }
     true
 }
-fn spawn_fall(d: &mut Dual, gun: &Handle, mc: &'static J) {
+fn spawn_fall(d: &mut Dual, gun: &Handle, mc: &'static J, empty: bool) {
     if !mc.g("entity").present() || mc.g("eject").present() {
         return;
     }
@@ -325,6 +330,7 @@ fn spawn_fall(d: &mut Dual, gun: &Handle, mc: &'static J) {
         mc,
         ctr,
         skin: mag_skin(gun),
+        empty,
         q: sq,
         c: [p[0] + cc[0], p[1] + cc[1], p[2] + cc[2]],
         v: k,
@@ -353,16 +359,19 @@ fn side_name(side: usize) -> &'static str {
 fn drop_mag(s: &mut State, d: &mut Dual, side: usize, gun: &Handle) {
     let cfg = cfg_for(s, gun);
     let n = mag_ammo(gun).unwrap_or(0);
-    if n > 0 {
-        set_mag_ammo(s, gun, 0);
+    let chamber = cfg.is_some_and(super::reload_frame::has_chamber) && n > 0;
+    let keep = i32::from(chamber);
+    if n > keep {
+        set_mag_ammo(s, gun, keep);
     }
     if let Some(mc) = cfg.map(|c| c.g("mag")).filter(|m| m.present()) {
-        spawn_fall(d, gun, mc);
+        spawn_fall(d, gun, mc, (n - keep) <= 0);
     }
     hide_mag(&mut d.hands[side], gun);
     sound(gun, cfg, "magOut");
-    (d.hands[side].out, d.hands[side].t) = (true, 0.0);
-    log!("[DualWield] {} magazine dropped ({n} rounds) (from Rust)\n", side_name(side));
+    super::reload_frame::trigger_press(s, side, PressKind::MagRelease);
+    (d.hands[side].out, d.hands[side].chambered, d.hands[side].t) = (true, chamber, 0.0);
+    log!("[DualWield] {} magazine dropped ({} rounds in mag, {keep} in chamber) (from Rust)\n", side_name(side), (n - keep).max(0));
 }
 fn return_mag(s: &mut State, d: &mut Dual, side: usize, gun: &Handle) -> bool {
     let n = mag_capacity(gun).min(reserve_ammo(gun));
@@ -370,11 +379,13 @@ fn return_mag(s: &mut State, d: &mut Dual, side: usize, gun: &Handle) -> bool {
         return false;
     }
     let cfg = cfg_for(s, gun);
-    set_mag_ammo(s, gun, n);
+    let extra = i32::from(d.hands[side].chambered && mag_ammo(gun).unwrap_or(0) >= 1);
+    take_reserve(gun, n);
+    set_mag_ammo(s, gun, n + extra);
     show_mag(&mut d.hands[side]);
     sound(gun, cfg, "magIn");
-    d.hands[side].out = false;
-    log!("[DualWield] {} magazine back ({n} rounds) (from Rust)\n", side_name(side));
+    (d.hands[side].out, d.hands[side].chambered, d.hands[side].t) = (false, false, 0.0);
+    log!("[DualWield] {} magazine back ({n}+{extra} rounds) (from Rust)\n", side_name(side));
     true
 }
 fn hand_vz(h: &mut DHand, side: usize, dt: f64) -> f64 {
@@ -412,7 +423,7 @@ fn hand_frame(s: &mut State, d: &mut Dual, side: usize, pl: &Handle, dual: bool,
     let h = &mut d.hands[side];
     if h.out && (gun.is_null() || key != h.key) {
         show_mag(h);
-        h.out = false;
+        (h.out, h.chambered, h.t) = (false, false, 0.0);
     }
     h.key = key;
     let edge = if side == 0 {
@@ -434,9 +445,10 @@ fn hand_frame(s: &mut State, d: &mut Dual, side: usize, pl: &Handle, dual: bool,
     if d.hands[side].out {
         d.hands[side].t += dt;
         let t = d.hands[side].t;
-        if reloading || (t > 0.3 && mag_ammo(&gun).unwrap_or(0) > 0) {
+        let keep = i32::from(d.hands[side].chambered);
+        if reloading || (t > 0.3 && mag_ammo(&gun).unwrap_or(0) > keep) {
             show_mag(&mut d.hands[side]);
-            d.hands[side].out = false;
+            (d.hands[side].out, d.hands[side].chambered, d.hands[side].t) = (false, false, 0.0);
             log!("[DualWield] {} magazine back with the game's reload (from Rust)\n", side_name(side));
         } else if t > SWING_ARM && vz < -SWING_SPEED {
             return_mag(s, d, side, &gun);
@@ -482,6 +494,9 @@ pub(super) fn frame(d: &mut Dual, s: &mut State, dt: f64) -> bool {
     let dual = !pl.is_null() && super::belt::st::<bool>("GameObject", "IsDualWielding", &[Value::Handle(&pl)]) == Some(true);
     native::<()>("SetVRDualWield", &[Value::Int32(i32::from(dual))]);
     d.active = dual;
+    if dual {
+        super::reload_frame::press_tick_dual(s, dt);
+    }
     let gun = if dual { gun_in(&pl, 0) } else { Handle::null() };
     if !gun.is_null() {
         publish_left_muzzle(&gun);
@@ -510,10 +525,15 @@ pub(super) fn frame(d: &mut Dual, s: &mut State, dt: f64) -> bool {
     dual
 }
 pub(super) fn release(d: &mut Dual) {
+    native::<()>("SetVRDualWield", &[Value::Int32(0)]);
+    native::<()>("SetVRLeftMuzzle", &[Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)]);
     native::<()>("SetVRDualWieldWeapons", &[Value::Handle(&Handle::null()), Value::Handle(&Handle::null())]);
+    native::<()>("SetVRDualWieldRecords", &[Value::Int32(0), Value::Int32(0)]);
+    d.active = false;
+    d.published = false;
     for h in d.hands.iter_mut() {
         show_mag(h);
-        h.out = false;
+        (h.out, h.chambered, h.t, h.key) = (false, false, 0.0, None);
     }
     let falls = std::mem::take(&mut d.falls);
     for f in falls {

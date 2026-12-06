@@ -169,15 +169,76 @@ pub unsafe extern "C" fn cvr_haptics_clear() {
 }
 
 unsafe fn shot_for_hand(hand: i32, kick: f32, support_hand_on_gun: bool) {
-    if HAPTIC_ROUTE.toolkit() || !(0..=1).contains(&hand) {
+    if HAPTIC_ROUTE.toolkit() || !(0..=1).contains(&hand) || CyberpunkVR_Haptics == 0 {
         return;
     }
     CyberpunkVR_HapticStats[6] += 1;
     let shot = legacy_shot(kick);
-    pulse(hand, shot.amplitude, shot.duration_ms);
-    if support_hand_on_gun {
-        pulse(1 - hand, shot.amplitude * 0.55, shot.duration_ms);
+    let sc = scale();
+    if sc <= 0.0 {
+        return;
     }
+    // VR crisp 2-segment shot crack (14..18 ms sharp peak + 10..14 ms fast mechanical tail = 24..32 ms total)
+    // so rapid 60 ms double-taps feel razor-sharp and distinct instead of smearing into a flat buzz.
+    let k = if !kick.is_finite() || kick <= 0.0 || kick > 16.0 { 1.0 } else { kick };
+    let r = k.sqrt();
+    let amp0 = clamp((shot.amplitude * 1.08) * sc, 0.0, 1.0);
+    let amp1 = clamp(amp0 * 0.26, 0.0, 1.0);
+    let ms0 = clamp(13.5 + 1.5 * r, 14.0, 18.0);
+    let ms1 = clamp(9.5 + 1.4 * r, 10.0, 14.0);
+    let queue_crack = |h_idx: usize, a0: f32, a1: f32| {
+        let now = clock_qpc();
+        let mut s = state();
+        let mut n = ENVELOPE0;
+        n.amp[0] = a0;
+        n.start[0] = now;
+        n.end[0] = now + ms_to_qpc(ms0);
+        n.amp[1] = a1;
+        n.start[1] = n.end[0];
+        n.end[1] = n.start[1] + ms_to_qpc(ms1);
+        n.next = 0;
+        n.priority = 2;
+        n.row = 0;
+        n.done = n.end[1];
+        s.hand[h_idx] = n;
+    };
+    queue_crack(hand as usize, amp0, amp1);
+    if support_hand_on_gun {
+        queue_crack((1 - hand) as usize, clamp(amp0 * 0.52, 0.0, 1.0), clamp(amp1 * 0.45, 0.0, 1.0));
+    }
+}
+
+/// VR disconnector reset click: crisp 10 ms tactile tick on the trigger hand as the finger lets forward past reset.
+/// Priority 1 ensures it never interrupts an active shot crack while giving clear muscle-memory feedback between double-taps.
+pub unsafe fn trigger_reset(hand: i32) {
+    if !(0..=1).contains(&hand) || CyberpunkVR_Haptics == 0 {
+        return;
+    }
+    let sc = scale();
+    if sc <= 0.0 {
+        return;
+    }
+    if HAPTIC_ROUTE.toolkit() {
+        if super::xr_calls::session_running() {
+            cvr_cpp_psvr2_pulse(hand, clamp(0.22 * sc, 0.0, 1.0), 10);
+        }
+        return;
+    }
+    let now = clock_qpc();
+    let mut s = state();
+    let e = &mut s.hand[hand as usize];
+    if now < e.done && e.priority > 1 {
+        return;
+    }
+    let mut n = ENVELOPE0;
+    n.amp[0] = clamp(0.22 * sc, 0.0, 1.0);
+    n.start[0] = now;
+    n.end[0] = now + ms_to_qpc(10.0);
+    n.next = 0;
+    n.priority = 1;
+    n.row = 12;
+    n.done = n.end[0];
+    *e = n;
 }
 
 /// One round left the barrel: weaponClass 1 handgun, 2 rifle/SMG/LMG, 3 shotgun, 4 sniper; `hand` the hand holding that

@@ -4,7 +4,7 @@
 use super::fingers::damped;
 use super::grab::{read_person_attachment, HOLD_LOADS, HOLD_POSES};
 use super::math::{qconj, qmul, qnorm, qrot};
-use super::near::{near_lists, NEAR_FRONT, NEAR_LOCK};
+use super::near::{front_if_fresh, NEAR_LOCK, NEAR_MAX_AGE_MS};
 use super::people::{PeopleNear, MOST_BODIES, PEOPLE_NEAR, SELF_OWNER};
 use super::pose::{pending_frame, pose_entity_now, set_applied_grip, DRAWN_HANDS};
 use super::loose::penetration;
@@ -15,7 +15,7 @@ use super::trace::{trace_frame, DRAWN_IN};
 use super::types::{DrawnHand, Offset, PoseFrame};
 use super::worker::OFFSETS;
 use super::px::PxTransform;
-use super::body::SELF_ON_SHOWN;
+use super::body::{two_hand_active, weapon_held_any, SELF_ON_SHOWN};
 use super::near::NearList;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 use cvr_physhands::handspace::{self, Motion, Rotation, Vector};
@@ -185,7 +185,7 @@ static KEEP_TOLD_AT: Mutex<[u64; 2]> = Mutex::new([0; 2]);
 unsafe fn keep_drawn_out(side: usize, o: &Offset, at: &mut [f32; 3], model_rot: Option<&mut [f32; 4]>) {
     let (_entity_position, entity_rotation) = pose_entity_now();
     DRAWN_IN[side].store(0, Relaxed);
-    let cut = !weapon_equipped();
+    let cut = !weapon_held_any();
     let Some(model_rot) = model_rot else { return };
     if !cut && o.trace == 0 {
         return;
@@ -213,13 +213,16 @@ unsafe fn keep_drawn_out(side: usize, o: &Offset, at: &mut [f32; 3], model_rot: 
         None => None,
     };
     let _shared = NEAR_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let front = NEAR_FRONT.load(Acquire);
-    let l: Option<&NearList> = (front >= 0).then(|| &near_lists[front as usize]);
+    let l: Option<&NearList> = front_if_fresh(Some(&o.origin), NEAR_MAX_AGE_MS);
     let grace = o.margin + 0.001;
     // the shapes deeper where drawn than at the body, and how deep each may be
     let mut bad: Vec<(usize, f32)> = Vec::new();
+    let palm_only = super::body::palm_only_preview(side);
     if cut && moved {
         for i in 0..bs.n.min(BODY_SHAPES) {
+            if palm_only && bs.s[i].part == 1 {
+                continue;
+            }
             let there = shape_depth(&bs.s[i], at, &wq, &o.origin, l, p, side);
             if !(there > grace) {
                 continue;
@@ -694,7 +697,13 @@ unsafe fn adjust_body(d: &mut Drawn, side: usize, model_pos: &mut [f32; 3], mode
             if !qnorm(&mut r) {
                 return true;
             }
-            let t = if weapon_equipped() { o.contact.clamp(0.0, 1.0) } else { 1.0 };
+            let t = if two_hand_active() {
+                0.0
+            } else if weapon_equipped() {
+                o.contact.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             let mut from = *mr;
             if from[0] * r[0] + from[1] * r[1] + from[2] * r[2] + from[3] * r[3] < 0.0 {
                 for c in &mut from {

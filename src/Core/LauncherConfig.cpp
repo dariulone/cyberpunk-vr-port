@@ -118,7 +118,7 @@ void InitRuntimePaths() {
     g_liveControls.xrXInputInstall = 1;
     g_liveControls.xrInputActions = 1;
     g_liveControls.xrMovementSpeedMode=0;
-    g_liveControls.xrSprintMode=0;
+    g_liveControls.xrSprintMode=1;
     g_liveControls.xrLeftStickDeadzone=.15f;
     g_liveControls.xrRightStickDeadzone=.15f;
     g_liveControls.xrMaxInputThreshold=.90f;
@@ -165,6 +165,8 @@ void EnsureLiveControlFileExists() {
     fprintf(file, "xr_menu_fov=65.0\n");
     fprintf(file, "xr_menu_follow_deg=60.0\n");
     fprintf(file, "xr_hud_stereo_depth=1\n");
+    fprintf(file, "xr_hud_fov=70.0\n");
+    fprintf(file, "xr_hud_glow=0.0\n");
     fprintf(file, "xr_3dof_movement=0\n");
     fprintf(file, "xr_roomscale_movement=1\n");
     fprintf(file, "xr_tracked_body_rotation=0\n");
@@ -217,7 +219,7 @@ void EnsureLiveControlFileExists() {
     fprintf(file, "xr_snap_turn=0\n");
     fprintf(file, "xr_snap_turn_angle_deg=30\n");
     fprintf(file, "xr_movement_source=0\n");
-    fprintf(file,"xr_sprint_mode=0\n");
+    fprintf(file,"xr_sprint_mode=1\n");
     fprintf(file,"xr_movement_speed_mode=0\nxr_left_stick_deadzone=0.15\nxr_right_stick_deadzone=0.15\nxr_max_input_threshold=0.90\n");
     // Default ON for the gameplay-input pipeline: both flags are required for the
     // VR controller to reach CP2077 as an XInput pad (otherwise the game detects no

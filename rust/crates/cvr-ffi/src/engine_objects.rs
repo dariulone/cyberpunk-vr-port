@@ -32,6 +32,9 @@ extern "C" {
     /// The component's resource loaded anew and its appearance rebuilt once it is in; with `wait`, once that is done
     /// (5 s at most).
     fn cvr_cpp_component_reload(component: *const Handle, wait: bool) -> bool;
+    /// True while an asynchronous `cvr_cpp_component_reload` job for `component` has not yet finished loading and
+    /// refreshing appearance (prevents toggling placeholder meshes visible mid-swap).
+    fn cvr_cpp_component_reload_pending(component: *const Handle) -> bool;
 }
 
 /// The world widget components' game controllers (those with a window) of an inkWorldLayer, as weak handles appended
@@ -418,6 +421,25 @@ pub(crate) fn component_change_resource(component: &Handle, path: &str, wait: bo
         None => false,
     }
 }
+/// Sets both the component's mesh resource path and meshAppearance before firing a single reload.
+pub(crate) fn component_change_resource_and_appearance(
+    component: &Handle,
+    path: &str,
+    appearance: u64,
+    wait: bool,
+) -> bool {
+    match fields_of(component.instance) {
+        Some((resource, current)) => {
+            // SAFETY: the component's resource path and appearance name.
+            unsafe {
+                *resource = resource_path(path);
+                *current = appearance;
+            }
+            reload(component, wait)
+        }
+        None => false,
+    }
+}
 /// component_change_resource by the resource path's hash (a mesh known only by its hash: a partner's carried prop).
 pub(crate) fn component_change_resource_hash(component: &Handle, hash: u64, wait: bool) -> bool {
     match fields_of(component.instance) {
@@ -473,6 +495,16 @@ fn refresh_appearance(component: *mut c_void) {
 /// ReloadCutMesh: the component reloaded without waiting (the blade mesh switched to its copy).
 pub(crate) fn reload_cut_mesh(component: &Handle) -> bool {
     reload(component, false)
+}
+/// Reloads a mesh component's resource and rebuilds its appearance once loaded (needed when enabling
+/// a component authored with `isEnabled = 0` whose appearance was never built at entity spawn).
+pub(crate) fn component_reload(component: &Handle, wait: bool) -> bool {
+    reload(component, wait)
+}
+/// True while an asynchronous mesh/appearance reload job for `component` is still in flight.
+pub(crate) fn component_reload_pending(component: &Handle) -> bool {
+    // SAFETY: reads the reload tracker atomic state for the live handle.
+    !component.is_null() && unsafe { cvr_cpp_component_reload_pending(component) }
 }
 fn reload(component: &Handle, wait: bool) -> bool {
     // SAFETY: the job queue's reload of a live component.

@@ -11,6 +11,7 @@ pub mod game_settings;
 pub mod hud_layout;
 pub mod json;
 pub mod desktop_window;
+pub mod launch_override;
 pub mod launcher;
 pub mod launcher_dialog;
 pub mod launcher_presets;
@@ -20,12 +21,20 @@ pub mod archive_manifest;
 pub mod live_controls;
 pub mod live_controls_block;
 pub mod live_controls_ui_state;
+pub mod settings_profile;
 pub mod haptic_route;
 pub mod wheel_range;
 pub mod updater;
 
 use core::ffi::{c_char, c_void};
+use core::sync::atomic::AtomicI32;
 pub use live_controls::LiveControlsValues;
+
+/// `xr_vcache_affinity` as the plugin's Load read it from vrport.ini (1 when the key or the file is missing; 0 turns
+/// the 3D V-Cache pin off, cvr-ffi's vcache_affinity.rs). Not a live control -- the pin is made once, at Load -- but
+/// vrport.ini is rewritten whole by the overlay's save (cvr-render live_controls_ui.rs), where a key left out is a key
+/// deleted: the save writes this value back so a player's `xr_vcache_affinity=0` survives the next overlay change.
+pub static VCACHE_AFFINITY: AtomicI32 = AtomicI32::new(1);
 
 /// The ini at `path` (the plugin's ANSI path) parsed into `v`, the subsystems' keys into `s` through their own C++
 /// parsers; false when the file cannot be opened, and then nothing is changed.

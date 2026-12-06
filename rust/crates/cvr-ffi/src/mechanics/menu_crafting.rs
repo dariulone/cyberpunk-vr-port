@@ -17,8 +17,8 @@ use super::menu_locale as loc;
 use super::menu_rt::*;
 use super::menu_trade as td;
 use red4ext_abi::handle::Handle;
-use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Mutex;
 
 const W: f64 = 1780.0;
 const H: f64 = 1305.0;
@@ -283,7 +283,10 @@ fn upgradable(ctx: &mut idt::Ctx) -> Vec<Entry> {
         for d in items(&Val::of(&arr)) {
             let Some(data) = idt::own(&d) else { continue };
             let game = so("InventoryItemData", "GetGameItemData", &[A::P(ptr(&data))]);
-            if game.is_null() || sb("RPGManager", "IsItemMaxTier", &[A::H(&game)]) {
+            if game.is_null()
+                || sb("RPGManager", "IsItemMaxTier", &[A::H(&game)])
+                || sn("RPGManager", "GetItemTierForUpgrades", &[A::H(&game)]) == ev("gamedataQuality", "LegendaryPlusPlus")
+            {
                 continue;
             }
             let Some(it) = idt::item(ctx, data) else { continue };
@@ -319,12 +322,135 @@ fn upgrade_quote(v: &Entry) -> Quote {
     let reason = (!can).then(|| if b(&cs, "EnoughIngredientsForUpgrading", &[A::H(&v.game)]) { "blocked".to_string() } else { "LocKey#42797".to_string() });
     Quote { can, max: 1.0, ingredients: ingredients(pf(&recipe, "ingredients")), reason }
 }
-/// D.upgrade: UpgradeItemRequest queued.
+/// Run `f` with `WasItemUpgraded` temporarily shifted by `delta`, then restore it.
+/// Both modifiers are constructed and verified non-null BEFORE `RemoveAllModifiers` so an RTTI failure
+/// can never wipe `WasItemUpgraded` back to 0 (Tier 1).
+fn with_upgrade_delta<R>(v: &Entry, delta: f64, f: impl FnOnce() -> Option<R>) -> Option<R> {
+    let stats = super::game_system("GetStatsSystem");
+    if stats.is_null() {
+        return None;
+    }
+    let stat_id = rt::call(&v.game, "GetStatsObjectID", &[])?;
+    let t = ev("gamedataStatType", "WasItemUpgraded");
+    let add = ev("gameStatModifierType", "Additive");
+    let old = n(&v.game, "GetStatValueByType", &[A::N(t)]);
+    let next_mod = so("RPGManager", "CreateStatModifier", &[A::N(t), A::N(add), A::N(old + delta)]);
+    let restore_mod = so("RPGManager", "CreateStatModifier", &[A::N(t), A::N(add), A::N(old)]);
+    if next_mod.is_null() || restore_mod.is_null() {
+        cvr_host::log!("[crafting] with_upgrade_delta aborted: CreateStatModifier returned null (tdbid={:#x})\n", v.tdbid);
+        return None;
+    }
+    rt::call(&stats, "RemoveAllModifiers", &[A::P(ptr(&stat_id)), A::N(t), A::B(true)]);
+    if !b(&stats, "AddSavedModifier", &[A::P(ptr(&stat_id)), A::H(&next_mod)]) {
+        cvr_host::log!("[crafting] with_upgrade_delta: AddSavedModifier(next) failed, restoring (tdbid={:#x})\n", v.tdbid);
+        let _ = b(&stats, "AddSavedModifier", &[A::P(ptr(&stat_id)), A::H(&restore_mod)]);
+        return None;
+    }
+    let result = f();
+    rt::call(&stats, "RemoveAllModifiers", &[A::P(ptr(&stat_id)), A::N(t), A::B(true)]);
+    if !b(&stats, "AddSavedModifier", &[A::P(ptr(&stat_id)), A::H(&restore_mod)]) {
+        cvr_host::log!("[crafting] with_upgrade_delta: AddSavedModifier(restore) failed (tdbid={:#x}, old={old})\n", v.tdbid);
+    }
+    result
+}
+/// D.withUpgrade: `f` run with the item one upgrade further, as the upgrade screen previews it (ApplyQualityModifier):
+/// the WasItemUpgraded stat raised by one for the call, then put back.
+fn with_upgrade<R>(v: &Entry, f: impl FnOnce() -> Option<R>) -> Option<R> {
+    with_upgrade_delta(v, 1.0, f)
+}
+/// Repair missing or desynchronized iconic upgrade curves (`iconic_upgrades_amount_to_plus` and
+/// `iconic_upgrades_amount_to_quality`) mirroring vanilla `PlayerPuppet.UnifyIconicWeaponsUpgradesCountWithEffectiveTier`
+/// so Tier-1 iconics cannot spend crafting components with zero tier/stat gain.
+fn repair_iconic_upgrade_curves(v: &Entry) {
+    if !sb("RPGManager", "IsItemIconic", &[A::H(&v.game)]) {
+        return;
+    }
+    let stats = super::game_system("GetStatsSystem");
+    let Some(stat_id) = rt::call(&v.game, "GetStatsObjectID", &[]) else { return };
+    let t_upg = ev("gamedataStatType", "WasItemUpgraded");
+    let t_eff = ev("gamedataStatType", "EffectiveTier");
+    let t_plus = ev("gamedataStatType", "IsItemPlus");
+    let t_qual = ev("gamedataStatType", "Quality");
+    let add = ev("gameStatModifierType", "Additive");
+
+    let eff = n(&v.game, "GetStatValueByType", &[A::N(t_eff)]);
+    let upg = n(&v.game, "GetStatValueByType", &[A::N(t_upg)]);
+    if upg < eff || upg > 10.0 {
+        let target_upg = eff.clamp(0.0, 10.0);
+        let upg_mod = so("RPGManager", "CreateStatModifier", &[A::N(t_upg), A::N(add), A::N(target_upg)]);
+        if !upg_mod.is_null() {
+            rt::call(&stats, "RemoveAllModifiers", &[A::P(ptr(&stat_id)), A::N(t_upg), A::B(true)]);
+            let _ = b(&stats, "AddSavedModifier", &[A::P(ptr(&stat_id)), A::H(&upg_mod)]);
+        }
+    }
+    // Check if IsItemPlus responds to +1 upgrade; if not, attach iconic_upgrades_amount_to_plus.
+    let cur_plus = n(&v.game, "GetStatValueByType", &[A::N(t_plus)]);
+    let next_plus = with_upgrade_delta(v, 1.0, || Some(n(&v.game, "GetStatValueByType", &[A::N(t_plus)]))).unwrap_or(cur_plus);
+    if (next_plus - cur_plus).abs() < 0.01 {
+        let plus_curve = so(
+            "RPGManager",
+            "CreateStatModifierUsingCurve",
+            &[A::N(t_plus), A::N(add), A::N(t_upg), A::Name(cname("quality_curves")), A::Name(cname("iconic_upgrades_amount_to_plus"))],
+        );
+        if !plus_curve.is_null() {
+            rt::call(&stats, "RemoveAllModifiers", &[A::P(ptr(&stat_id)), A::N(t_plus), A::B(true)]);
+            let _ = b(&stats, "AddSavedModifier", &[A::P(ptr(&stat_id)), A::H(&plus_curve)]);
+        }
+    }
+    // Check if Quality responds to +2 upgrades (when below Legendary); if not, attach iconic_upgrades_amount_to_quality.
+    let cur_qual = n(&v.game, "GetStatValueByType", &[A::N(t_qual)]);
+    if cur_qual < 4.0 {
+        let next_qual = with_upgrade_delta(v, 2.0, || Some(n(&v.game, "GetStatValueByType", &[A::N(t_qual)]))).unwrap_or(cur_qual);
+        if next_qual <= cur_qual + 0.01 {
+            let qual_curve = so(
+                "RPGManager",
+                "CreateStatModifierUsingCurve",
+                &[A::N(t_qual), A::N(add), A::N(t_upg), A::Name(cname("quality_curves")), A::Name(cname("iconic_upgrades_amount_to_quality"))],
+            );
+            if !qual_curve.is_null() {
+                rt::call(&stats, "RemoveAllModifiers", &[A::P(ptr(&stat_id)), A::N(t_qual), A::B(true)]);
+                let _ = b(&stats, "AddSavedModifier", &[A::P(ptr(&stat_id)), A::H(&qual_curve)]);
+            }
+        }
+    }
+    cvr_host::log!(
+        "[crafting] repaired iconic curves for tdbid={:#x}: upg={:.1}->{:.1} eff={:.1}->{:.1} qual={:.1} plus={:.1}\n",
+        v.tdbid,
+        upg,
+        n(&v.game, "GetStatValueByType", &[A::N(t_upg)]),
+        eff,
+        n(&v.game, "GetStatValueByType", &[A::N(t_eff)]),
+        n(&v.game, "GetStatValueByType", &[A::N(t_qual)]),
+        n(&v.game, "GetStatValueByType", &[A::N(t_plus)]),
+    );
+}
+/// D.upgrade: UpgradeItemRequest queued after verifying an upgrade actually increases EffectiveTier.
 fn upgrade(v: &Entry) -> bool {
     let cs = system();
     let Some(it) = &v.item else { return false };
     if !b(&cs, "CanItemBeUpgraded", &[A::H(&v.game)]) {
         return false;
+    }
+    let t_eff = ev("gamedataStatType", "EffectiveTier");
+    let cur_eff = n(&v.game, "GetStatValueByType", &[A::N(t_eff)]);
+    let mut next_eff = with_upgrade(v, || Some(n(&v.game, "GetStatValueByType", &[A::N(t_eff)]))).unwrap_or(cur_eff);
+    if next_eff <= cur_eff + 0.01 {
+        repair_iconic_upgrade_curves(v);
+        let cur_after = n(&v.game, "GetStatValueByType", &[A::N(t_eff)]);
+        next_eff = with_upgrade(v, || Some(n(&v.game, "GetStatValueByType", &[A::N(t_eff)]))).unwrap_or(cur_after);
+        if next_eff <= cur_after + 0.01 {
+            cvr_host::log!(
+                "[crafting] blocked no-op upgrade for tdbid={:#x} ({}): eff={:.2} next={:.2} upg={:.2} qual={:.2} plus={:.2}\n",
+                v.tdbid,
+                v.name,
+                cur_after,
+                next_eff,
+                n(&v.game, "GetStatValueByType", &[A::N(ev("gamedataStatType", "WasItemUpgraded"))]),
+                n(&v.game, "GetStatValueByType", &[A::N(ev("gamedataStatType", "Quality"))]),
+                n(&v.game, "GetStatValueByType", &[A::N(ev("gamedataStatType", "IsItemPlus"))]),
+            );
+            return false;
+        }
     }
     let request = ink::new("UpgradeItemRequest");
     if request.is_null() {
@@ -334,23 +460,6 @@ fn upgrade(v: &Entry) -> bool {
     idt::hset_id(&request, "itemID", &it.id);
     rt::call(&cs, "QueueRequest", &[A::H(&request)]);
     true
-}
-/// D.withUpgrade: `f` run with the item one upgrade further, as the upgrade screen previews it (ApplyQualityModifier):
-/// the WasItemUpgraded stat raised by one for the call, then put back.
-fn with_upgrade<R>(v: &Entry, f: impl FnOnce() -> Option<R>) -> Option<R> {
-    let stats = super::game_system("GetStatsSystem");
-    let stat_id = rt::call(&v.game, "GetStatsObjectID", &[])?;
-    let t = ev("gamedataStatType", "WasItemUpgraded");
-    let old = n(&v.game, "GetStatValueByType", &[A::N(t)]);
-    let set_to = |value: f64| {
-        rt::call(&stats, "RemoveAllModifiers", &[A::P(ptr(&stat_id)), A::N(t), A::B(true)]);
-        let modifier = so("RPGManager", "CreateStatModifier", &[A::N(t), A::N(ev("gameStatModifierType", "Additive")), A::N(value)]);
-        rt::call(&stats, "AddSavedModifier", &[A::P(ptr(&stat_id)), A::H(&modifier)]);
-    };
-    set_to(old + 1.0);
-    let result = f();
-    set_to(old);
-    result
 }
 /// D.signature: how many of each crafting component the player has -- what changes when anything is crafted or
 /// upgraded.
@@ -385,24 +494,24 @@ struct State {
     tips: Vec<Tip>,
     poll: f64,
     refresh_at: Option<f64>,
+    upgrading: bool,
     offset: Option<f64>,
     reset_list: bool,
 }
-thread_local! {
-    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-}
+struct SharedState(Option<State>);
+// SAFETY: accessed under the mutex; handles/Rcs are never shared across threads concurrently.
+unsafe impl Send for SharedState {}
+static STATE: Mutex<SharedState> = Mutex::new(SharedState(None));
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = s.get_or_insert_with(|| State {
-            tab: "craft".into(),
-            filters: ["AllItems".into(), "AllItems".into()],
-            quantity: 1.0,
-            ctx: Some(idt::open()),
-            ..Default::default()
-        });
-        f(st)
-    })
+    let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let st = g.0.get_or_insert_with(|| State {
+        tab: "craft".into(),
+        filters: ["AllItems".into(), "AllItems".into()],
+        quantity: 1.0,
+        ctx: Some(idt::open()),
+        ..Default::default()
+    });
+    f(st)
 }
 fn tab_index(tab: &str) -> usize {
     usize::from(tab != "craft")
@@ -630,13 +739,16 @@ fn upgrade_detail(m: &mut Menu, p: &Handle, v: &Entry) {
         rt::call(&stats, "GetWeaponBars", &[]);
         Some(d)
     };
+    let upgrading = with(|s| s.upgrading);
     if let Some(now) = snapshot(true) {
         if let Some(t) = iv::tip_spawn_data(m, &host, &now, DX + 8.0, 172.0, half - 12.0, 680.0) {
             with(|s| s.tips.push(t));
         }
-        if let Some(next) = with_upgrade(v, || snapshot(false)) {
-            if let Some(t) = iv::tip_spawn_data(m, &host, &next, DX + half + 12.0, 172.0, half - 12.0, 680.0) {
-                with(|s| s.tips.push(t));
+        if !upgrading {
+            if let Some(next) = with_upgrade(v, || snapshot(false)) {
+                if let Some(t) = iv::tip_spawn_data(m, &host, &next, DX + half + 12.0, 172.0, half - 12.0, 680.0) {
+                    with(|s| s.tips.push(t));
+                }
             }
         }
     }
@@ -648,12 +760,20 @@ fn upgrade_detail(m: &mut Menu, p: &Handle, v: &Entry) {
     let entry = v.clone();
     let label = k::upper(&loc_or("UI-Crafting-Upgrade", "Улучшить", "Upgrade"));
     let b = gp::hub_action(m, p, P1X, DX + (DW - 396.0) / 2.0, BTN_Y, 396.0, &label, Rc::new(move |m: &mut Menu, _| {
-        let msg = if upgrade(&entry) { format!("{}{}", tr("Улучшено: ", "Upgraded: "), entry.name) } else { m.tx("blocked") };
+        if with(|s| s.upgrading) {
+            return;
+        }
+        let ok = upgrade(&entry);
+        let msg = if ok { format!("{}{}", tr("Улучшено: ", "Upgraded: "), entry.name) } else { m.tx("blocked") };
         toast(m, &msg);
-        let at = m.time + 0.4;
-        with(|s| s.refresh_at = Some(at));
-        gp::redraw(m);
-    }), q.can, None, None);
+        if ok {
+            let at = m.time + 0.4;
+            with(|s| {
+                s.upgrading = true;
+                s.refresh_at = Some(at);
+            });
+        }
+    }), q.can && !upgrading, None, None);
     *b.key.borrow_mut() = Some("upgradeApply".into());
 }
 /// V.draw.
@@ -738,7 +858,7 @@ pub(super) fn draw(m: &mut Menu, p: &Handle, _p2: &Handle) {
 /// V.update: the tooltips laid out; after a craft or an upgrade, and whenever the components change, the lists read
 /// again.
 pub(super) fn update(m: &mut Menu) {
-    let started = STATE.with(|s| s.borrow().is_some());
+    let started = STATE.lock().unwrap_or_else(|p| p.into_inner()).0.is_some();
     if !started {
         return;
     }
@@ -754,6 +874,7 @@ pub(super) fn update(m: &mut Menu) {
     if due || changed {
         with(|s| {
             s.refresh_at = None;
+            s.upgrading = false;
             s.sig = Some(sig);
             s.recipes = None;
             s.upgrades = None;
@@ -767,7 +888,7 @@ pub(super) fn update(m: &mut Menu) {
 }
 /// The list's scroll kept through a redraw.
 pub(super) fn before_build(m: &mut Menu) {
-    if STATE.with(|s| s.borrow().is_none()) {
+    if STATE.lock().unwrap_or_else(|p| p.into_inner()).0.is_none() {
         return;
     }
     let offset = m.view("p1").map(|v| v.v.borrow().offset);
@@ -778,9 +899,15 @@ pub(super) fn before_build(m: &mut Menu) {
 }
 /// V.leave.
 pub(super) fn leave(_m: &mut Menu) {
-    if let Some(s) = STATE.with(|s| s.borrow_mut().take()) {
+    let old = STATE.lock().unwrap_or_else(|p| p.into_inner()).0.take();
+    if let Some(s) = old {
         if let Some(c) = s.ctx {
             idt::close(c);
         }
     }
+}
+/// Release crafting state (`Ctx`, `Item`, `gameItemData` handles) without script calls on world teardown.
+pub(super) fn detach() {
+    let old = STATE.lock().unwrap_or_else(|p| p.into_inner()).0.take();
+    drop(old);
 }

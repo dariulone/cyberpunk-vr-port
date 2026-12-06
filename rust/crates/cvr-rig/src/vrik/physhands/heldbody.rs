@@ -18,8 +18,12 @@
 //!
 //! A wrong picture is the most this can do: nothing here writes to the game's memory.
 use super::super::debug_view;
-use super::super::env::{g_VRFKSnapCount, g_VRFKSnapPos, g_VRFKSnapRot, g_VRLeftBoneIdx, g_VRRightBoneIdx};
+use super::super::env::{
+    g_VRFKSnapCount, g_VRFKSnapEntityPos, g_VRFKSnapEntityQuat, g_VRFKSnapEntityValid, g_VRFKSnapPos, g_VRFKSnapRot,
+    g_VRLeftBoneIdx, g_VRRightBoneIdx,
+};
 use super::super::grasp;
+use super::super::shared_globals::g_VRFKSnapSeq;
 use super::hold::{f_of, fbits, gcall};
 use super::math::{qmul, qrot};
 use super::px::{PxTransform, P};
@@ -28,6 +32,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::*};
 use cvr_engine::code::{image_base, peek, read, read_bytes};
 use cvr_host::log;
+use cvr_physhands::handspace::{self, Reference, Rotation, Vector};
 use cvr_physhands::mesh_profile::{profile_of, profile_points, PROFILE_POINTS};
 use cvr_settings::lc;
 use red4ext_abi::cname::CName;
@@ -125,6 +130,16 @@ struct Slot {
     spun: bool,
     rel_p: [f32; 3],
     rel_q: [f32; 4],
+    /// Locomotion riding for own_body actors (same tracking-frame ride as step.rs::prepare_rig_bodies)
+    /// and last PhysX-to-hand gap so picture() yields smoothly when a wall blocks the held body.
+    prev_ref: Reference,
+    prev_was_tracking: bool,
+    last_gap: f32,
+    /// Deduplicate update() + at_frame_submit() sends in the same frame so REDengine4's render proxy
+    /// never overwrites prevLocalToWorld with curLocalToWorld (which breaks Frame Gen motion vectors).
+    detour_sent_frame: bool,
+    detour_hand: Pose,
+    detour_weight: f32,
     // what was seen, for the log
     frames: u32,
     sends: u32,
@@ -184,6 +199,18 @@ impl Slot {
         spun: false,
         rel_p: [0.0; 3],
         rel_q: [0.0; 4],
+        prev_ref: Reference {
+            position: Vector { x: 0.0, y: 0.0, z: 0.0 },
+            rotation: Rotation { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            owner: 0,
+            origin: 0,
+            valid: false,
+        },
+        prev_was_tracking: false,
+        last_gap: 0.0,
+        detour_sent_frame: false,
+        detour_hand: Pose { p: [0.0; 3], q: [0.0; 4] },
+        detour_weight: 0.0,
         frames: 0,
         sends: 0,
         detours: 0,
@@ -252,6 +279,7 @@ const GET_SHAPES: usize = 26;
 const SHAPE_SET_SIM_FILTER: usize = 20;
 const SHAPE_GET_SIM_FILTER: usize = 21;
 const GET_GLOBAL_POSE: usize = 20;
+const SET_GLOBAL_POSE: usize = 21;
 const GET_CMASS_LOCAL_POSE: usize = 30;
 const GET_MASS: usize = 32;
 const GET_LINEAR_VELOCITY: usize = 37;
@@ -1038,30 +1066,57 @@ unsafe fn hand_pose(s: &Slot) -> Option<Pose> {
         let out = Pose { p: [wrist[0] + offset[0], wrist[1] + offset[1], wrist[2] + offset[2]], q: qmul(&rotation, &s.turn) };
         return (unit_like(&out.q) && (out.p[0] + out.p[1] + out.p[2]).is_finite()).then_some(out);
     }
-    // Legacy callers can attach a picture to a non-hand bone. Normal physical grips above never mix the diagnostic FK
-    // cache with a later entity pose.
-    if s.bone >= g_VRFKSnapCount {
-        return None;
+    // Legacy callers can attach a picture to a non-hand bone. Read under the g_VRFKSnapSeq seqlock so the bone pose
+    // and its entity transform always come from the same animation pass.
+    for _ in 0..6 {
+        let seq = g_VRFKSnapSeq.load(Acquire);
+        if seq & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let count = core::ptr::read_volatile(&raw const g_VRFKSnapCount);
+        if s.bone >= count {
+            return None;
+        }
+        let bone = core::ptr::read_volatile(&raw const g_VRFKSnapPos[s.bone as usize]);
+        let rot = core::ptr::read_volatile(&raw const g_VRFKSnapRot[s.bone as usize]);
+        let paired = core::ptr::read_volatile(&raw const g_VRFKSnapEntityValid) != 0;
+        let q = if paired {
+            core::ptr::read_volatile(&raw const g_VRFKSnapEntityQuat)
+        } else {
+            core::ptr::read_volatile(&raw const CyberpunkVR_PlayerEntityQuat)
+        };
+        let pos = if paired {
+            core::ptr::read_volatile(&raw const g_VRFKSnapEntityPos)
+        } else {
+            core::ptr::read_volatile(&raw const CyberpunkVR_PlayerEntityPos)
+        };
+        core::sync::atomic::fence(Acquire);
+        if g_VRFKSnapSeq.load(Acquire) != seq {
+            continue;
+        }
+        if !unit_like(&rot) || !unit_like(&q) {
+            return None;
+        }
+        let at = qrot(&q, &bone);
+        let world = qmul(&q, &rot);
+        let off = qrot(&world, &s.offset);
+        let mut out = Pose { p: [pos[0] + at[0] + off[0], pos[1] + at[1] + off[1], pos[2] + at[2] + off[2]], q: qmul(&world, &s.turn) };
+        let n = (out.q[0] * out.q[0] + out.q[1] * out.q[1] + out.q[2] * out.q[2] + out.q[3] * out.q[3]).sqrt();
+        if !n.is_finite() || n < 1e-4 {
+            return None;
+        }
+        for v in out.q.iter_mut() {
+            *v /= n;
+        }
+        return (out.p[0].is_finite() && out.p[1].is_finite() && out.p[2].is_finite()).then_some(out);
     }
-    let bone = g_VRFKSnapPos[s.bone as usize];
-    let rot = g_VRFKSnapRot[s.bone as usize];
-    let q = CyberpunkVR_PlayerEntityQuat;
-    if !unit_like(&rot) || !unit_like(&q) {
-        return None;
-    }
-    let at = qrot(&q, &bone);
-    let world = qmul(&q, &rot);
-    let off = qrot(&world, &s.offset);
-    let pos = CyberpunkVR_PlayerEntityPos;
-    let mut out = Pose { p: [pos[0] + at[0] + off[0], pos[1] + at[1] + off[1], pos[2] + at[2] + off[2]], q: qmul(&world, &s.turn) };
-    let n = (out.q[0] * out.q[0] + out.q[1] * out.q[1] + out.q[2] * out.q[2] + out.q[3] * out.q[3]).sqrt();
-    if !n.is_finite() || n < 1e-4 {
-        return None;
-    }
-    for v in out.q.iter_mut() {
-        *v /= n;
-    }
-    (out.p[0].is_finite() && out.p[1].is_finite() && out.p[2].is_finite()).then_some(out)
+    None
+}
+fn same_pose(a: &Pose, b: &Pose) -> bool {
+    let dp2 = (a.p[0] - b.p[0]).powi(2) + (a.p[1] - b.p[1]).powi(2) + (a.p[2] - b.p[2]).powi(2);
+    let qdot = (a.q[0] * b.q[0] + a.q[1] * b.q[1] + a.q[2] * b.q[2] + a.q[3] * b.q[3]).abs();
+    dp2 <= 5e-4 * 5e-4 && qdot >= 0.99998
 }
 fn system() -> usize {
     let b = base();
@@ -1109,9 +1164,21 @@ unsafe extern "C" fn update(instance: *mut u8, span_arg: *mut c_void, count: u32
                 if !changed {
                     core::ptr::copy_nonoverlapping((*span_arg.cast::<Span>()).begin, copy.as_mut_ptr(), bytes);
                 }
+                // Refresh s.hand from this frame's solved pose right here so the engine's own proxy update
+                // writes the exact same-frame hand pose (and at_frame_submit() doesn't double-submit and
+                // corrupt Frame Gen's prevLocalToWorld motion vectors).
+                if s.asked && !s.measure_only {
+                    if let Some(pose) = hand_pose(s) {
+                        s.hand = pose;
+                        s.posed = true;
+                    }
+                }
                 let at = s.body as usize * RECORD_SIZE;
                 if picture(s, &mut copy[at..at + RECORD_SIZE]) {
                     changed = true;
+                    s.detour_sent_frame = true;
+                    s.detour_hand = s.hand;
+                    s.detour_weight = s.weight;
                 }
                 s.detours += 1;
                 s.detour_thread = GetCurrentThreadId();
@@ -1249,6 +1316,10 @@ pub fn hold_body(proxy: u32, body: u32, bone: i32, offset: &[f32; 3], turn: &[f3
         s.scene = scene as usize;
         s.driving = false;
         s.origin = origin;
+        s.prev_ref.valid = false;
+        s.prev_was_tracking = false;
+        s.last_gap = 0.0;
+        s.detour_sent_frame = false;
         cvr_host::vlog!(
             "[heldbody] proxy {} body {}: held by its own body, actor {:#x} of scene {:#x}, origin ({:.2} {:.2} {:.2})\n",
             proxy,
@@ -1265,11 +1336,15 @@ pub fn hold_body(proxy: u32, body: u32, bone: i32, offset: &[f32; 3], turn: &[f3
     s.asked = true;
     s.asked_at = now;
     s.bone = bone;
-    s.blocked = false;
-    s.reach = 1000.0;
     s.let_go = false;
     s.rel_set = false;
-    s.measure_only = true;
+    // Enable the same-frame picture override for PhysX-steered street props too (when xrCarryPicture != 0),
+    // eliminating 0/1/2-step physics walk jitter while s.blocked / s.reach below still yield to walls.
+    s.measure_only = lc!(xrCarryPicture) == 0;
+    if !s.driving {
+        s.blocked = false;
+        s.reach = 1000.0;
+    }
     if !s.seated {
         s.offset = *offset;
         s.turn = *turn;
@@ -1613,6 +1688,52 @@ pub unsafe fn before_simulate(scene: P, dt: f32) {
             seat_for(st, i, dt);
             let s = &mut st.slots[i];
             let Some(pose) = hand_pose(s) else { continue };
+            let actor = s.actor as P;
+            // Ride the held street prop's dynamic PhysX actor with player locomotion (matching step.rs::prepare_rig_bodies)
+            // when unobstructed, so steer() only drives hand-relative motion instead of fighting walking velocity.
+            {
+                let tracking_ref = super::pose::step_pose_inputs.frame.tracking;
+                let tracking = tracking_ref.valid;
+                let current_ref = if tracking {
+                    tracking_ref
+                } else {
+                    let e = super::pose::step_pose_inputs.frame.entity;
+                    let ep = if e.valid { e.position } else { Vector::new(CyberpunkVR_PlayerEntityPos[0], CyberpunkVR_PlayerEntityPos[1], CyberpunkVR_PlayerEntityPos[2]) };
+                    handspace::make(ep, Rotation::default(), s.actor, super::step::cvr_cpp_xr_tracking_origin_serial())
+                };
+                if s.driving && s.last_gap <= 0.06 && tracking == s.prev_was_tracking {
+                    let motion = handspace::between(&s.prev_ref, &current_ref, 0.5);
+                    if motion.valid {
+                        let mut p = PxTransform::ZERO;
+                        if gcall(actor, GET_GLOBAL_POSE, mptr(&mut p), 0, 0).is_some() {
+                            let origin = Vector::new(s.origin[0], s.origin[1], s.origin[2]);
+                            let world_p = Vector::new(p.p[0], p.p[1], p.p[2]) + origin;
+                            let next_p = motion.point(world_p) - origin;
+                            let next_q = motion.orientation(Rotation::new(p.q[0], p.q[1], p.q[2], p.q[3]));
+                            let mut q = [next_q.x, next_q.y, next_q.z, next_q.w];
+                            let qn = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                            if qn > 1e-4 && next_p.x.is_finite() && next_p.y.is_finite() && next_p.z.is_finite() {
+                                for c in q.iter_mut() {
+                                    *c /= qn;
+                                }
+                                let moved = PxTransform { p: [next_p.x, next_p.y, next_p.z], q };
+                                let _ = gcall(actor, SET_GLOBAL_POSE, ptr(&moved), 1, 0);
+                                let (mut v, mut w) = ([0.0f32; 3], [0.0f32; 3]);
+                                if gcall(actor, GET_LINEAR_VELOCITY, mptr(&mut v), 0, 0).is_some()
+                                    && gcall(actor, GET_ANGULAR_VELOCITY, mptr(&mut w), 0, 0).is_some()
+                                {
+                                    let rv = motion.direction(Vector::new(v[0], v[1], v[2])).to_array();
+                                    let rw = motion.direction(Vector::new(w[0], w[1], w[2])).to_array();
+                                    let _ = set_v(actor, SET_LINEAR_VELOCITY, &rv);
+                                    let _ = set_v(actor, SET_ANGULAR_VELOCITY, &rw);
+                                }
+                            }
+                        }
+                    }
+                }
+                s.prev_ref = current_ref;
+                s.prev_was_tracking = tracking;
+            }
             let input = SteerIn {
                 target: [pose.p[0], pose.p[1], pose.p[2], pose.q[0], pose.q[1], pose.q[2], pose.q[3]],
                 origin: s.origin,
@@ -1620,7 +1741,6 @@ pub unsafe fn before_simulate(scene: P, dt: f32) {
                 dt,
                 first: !s.driving,
             };
-            let actor = s.actor as P;
             // taken off a stack: what stood on it comes down (before this step moves it)
             if input.first {
                 super::api::taken(actor);
@@ -1649,6 +1769,13 @@ pub unsafe fn before_simulate(scene: P, dt: f32) {
                             gap,
                             dt * 1000.0
                         );
+                    }
+                    s.last_gap = gap;
+                    // When a wall or surface stops the dynamic PhysX actor away from the hand, yield the visual
+                    // picture back to the real actor so carried street props never clip through walls.
+                    if s.driving {
+                        s.blocked = gap > 0.08;
+                        s.reach = if gap > 0.05 { 0.04 } else { 1000.0 };
                     }
                     s.driving = true;
                     s.targets += 1;
@@ -1794,7 +1921,14 @@ pub unsafe fn at_frame_submit() {
             s.detour_gaps += 1;
             s.last_submit = s.last_detour;
         }
-        if !picture(s, &mut copy[at..at + RECORD_SIZE]) {
+        let already_sent = core::mem::take(&mut s.detour_sent_frame);
+        let redundant = already_sent
+            && s.asked
+            && s.posed
+            && !s.measure_only
+            && (s.weight - s.detour_weight).abs() < 1e-3
+            && same_pose(&s.hand, &s.detour_hand);
+        if redundant || !picture(s, &mut copy[at..at + RECORD_SIZE]) {
             continue;
         }
         s.sends += 1;

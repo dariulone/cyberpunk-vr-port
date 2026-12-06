@@ -431,6 +431,24 @@ unsafe fn write_slot(which: i32, bone: i32) -> Option<usize> {
     Some(count)
 }
 /// WriteRigOffset: a translation offset onto the bone's rest; the slot, or -1.
+/// A queued write of one bone of one rig as the pose pass last drew it: how many passes applied it (it grows only while
+/// the weapon's own rig is posed with it -- a write no pass takes is not on the screen), and the translation it writes
+/// (absolute, or the game's base plus the offset). None when no slot writes that bone.
+pub fn write_status(which: i32, bone: i32) -> Option<(u32, [f32; 3])> {
+    let _guard = RigPoseStateGuard::new();
+    // SAFETY: the rig tables, under their lock.
+    unsafe {
+        let n = (g_RigWriteN.max(0) as usize).min(RIG_WRITES);
+        (0..n).find(|&k| g_RigWriteWhich[k] == which && g_RigWriteBone[k] == bone && g_RigWriteEnabled[k] != 0).map(|k| {
+            let t = if g_RigWriteAbs[k] != 0 {
+                g_RigWriteOff[k]
+            } else {
+                [0, 1, 2].map(|c| g_RigWriteBase[k][c] + g_RigWriteOff[k][c])
+            };
+            (g_RigWriteApplied[k], t)
+        })
+    }
+}
 pub fn write_rig_offset(which: i32, bone: i32, x: f32, y: f32, z: f32) -> i32 {
     if !finite3(x, y, z) {
         return -1;

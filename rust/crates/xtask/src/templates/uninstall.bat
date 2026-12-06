@@ -64,37 +64,61 @@ if !STUCK! GTR 0 (
 if defined AUTO exit /b !STUCK!
 
 rem ---- offer the player's own settings back ---------------------------------------------------
-rem The newest backup, because the plugin only ever writes one and only on a first launch, but a
-rem reinstall makes a second and the newest is the one from the install being removed.
+rem If the last session ran in desktop mode, UserSettings.json already has the latest desktop
+rem settings -- clean up the profile marker and any stale desktop snapshot instead of overwriting.
+rem Otherwise prefer the saved desktop profile, or fall back to the newest pre-VR backup.
 set "CFG=%LOCALAPPDATA%\CD Projekt Red\Cyberpunk 2077"
+if exist "%CFG%\UserSettings.vrport-profile.ini" (
+  "%SystemRoot%\System32\find.exe" /i "active=desktop" "%CFG%\UserSettings.vrport-profile.ini" >nul 2>nul
+  if not errorlevel 1 goto :alreadydesktop
+)
 set "BAK="
-for /f "delims=" %%F in ('dir /b /o-d "%CFG%\UserSettings.pre-vr-*.json" 2^>nul') do (
-  if not defined BAK set "BAK=%%F"
+set "BAK_DESC="
+if exist "%CFG%\UserSettings.desktop.json" (
+  set "BAK=UserSettings.desktop.json"
+  set "BAK_DESC=Your saved desktop-mode Cyberpunk settings:"
+) else (
+  for /f "delims=" %%F in ('dir /b /o-d "%CFG%\UserSettings.pre-vr-*.json" 2^>nul') do (
+    if not defined BAK set "BAK=%%F"
+  )
+  set "BAK_DESC=Your own Cyberpunk settings saved before the VR preset was applied:"
 )
 if not defined BAK goto :nobackup
 
 echo.
-echo   Your own Cyberpunk settings were saved before this mod applied its VR preset:
+echo   !BAK_DESC!
 echo     !BAK!
 set "GO2="
-set /p "GO2=  Put them back now? [y/N] "
+set /p "GO2=  Restore !BAK! to UserSettings.json now? [y/N] "
 if /i not "!GO2:~0,1!"=="y" (
-  echo   Left alone. It is still there whenever you want it.
+  echo   Left alone. Everything in !CFG! was left untouched.
   goto :done
 )
 copy /y "%CFG%\!BAK!" "%CFG%\UserSettings.json" >nul
 if errorlevel 1 (
-  echo   FAILED. Do it by hand: rename
-  echo       %CFG%\!BAK!
+  echo   FAILED. Do it by hand: copy
+  echo       !CFG!\!BAK!
   echo       over UserSettings.json
 ) else (
-  echo   Restored. Your graphics, comfort and language settings are yours again.
+  if exist "%CFG%\UserSettings.vrport-profile.ini" del /f /q "%CFG%\UserSettings.vrport-profile.ini" >nul 2>nul
+  if exist "%CFG%\UserSettings.desktop.json" del /f /q "%CFG%\UserSettings.desktop.json" >nul 2>nul
+  if exist "%CFG%\UserSettings.vr.json" del /f /q "%CFG%\UserSettings.vr.json" >nul 2>nul
+  echo   Restored !BAK! to UserSettings.json. Your graphics, comfort and language settings are yours again.
 )
+goto :done
+
+:alreadydesktop
+echo.
+echo   Your last session ran in desktop mode, so UserSettings.json already has
+echo   your latest desktop Cyberpunk settings.
+del /f /q "%CFG%\UserSettings.vrport-profile.ini" >nul 2>nul
+if exist "%CFG%\UserSettings.desktop.json" del /f /q "%CFG%\UserSettings.desktop.json" >nul 2>nul
+if exist "%CFG%\UserSettings.vr.json" del /f /q "%CFG%\UserSettings.vr.json" >nul 2>nul
 goto :done
 
 :nobackup
 echo.
-echo   No UserSettings.pre-vr-*.json found in
+echo   No UserSettings.desktop.json or UserSettings.pre-vr-*.json found in
 echo     %CFG%
 echo   So either the VR preset was never applied, or the backup has been moved.
 goto :done

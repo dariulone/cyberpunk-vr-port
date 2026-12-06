@@ -183,6 +183,23 @@ impl View {
         self.offset = clamp(offset, 0.0, self.max_offset());
         (self.target, self.vel) = (None, 0.0);
     }
+    /// Materializes every item row upfront (for bounded catalogs like the armory spawner) so scrolling to any
+    /// offset never reveals unbuilt blank rows.
+    pub(super) fn build_all(&mut self, build: &mut dyn FnMut(usize, &Handle, f64)) {
+        for i in 0..self.items.len() {
+            if self.items[i].canvas.is_null() {
+                let it_y = self.items[i].y;
+                let it_h = self.items[i].h;
+                let c = ink::canvas(&self.content, 0.0, it_y, self.w, it_h);
+                ink::visible(&c, false);
+                self.items[i].canvas = c.clone();
+                self.items[i].fade = -1.0;
+                build(i, &c, it_y);
+            }
+        }
+        self.placed = None;
+        self.update(0.0, 0, &mut |_, _, _| {});
+    }
     /// V:update: the offset's motion, the rows built near the view (`build(index, canvas, y)`), the fades and the bar.
     pub(super) fn update(&mut self, dt: f64, budget: usize, build: &mut dyn FnMut(usize, &Handle, f64)) -> bool {
         let mut moving = false;

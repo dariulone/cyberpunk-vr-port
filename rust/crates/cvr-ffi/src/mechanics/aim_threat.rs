@@ -73,8 +73,17 @@ fn is_weapon_aimed_at(npc: &Handle) -> bool {
     if npc.is_null() {
         return false;
     }
+    let now = sim_time();
     let lease = LEASES.lock().unwrap_or_else(|p| p.into_inner());
-    let live = lease.as_ref().and_then(|l| l.0.get(&(npc.instance as usize))).is_some_and(|l| l.active && sim_time() <= l.until);
+    let live = lease
+        .as_ref()
+        .and_then(|l| l.0.get(&(npc.instance as usize)))
+        .is_some_and(|l| {
+            l.active
+                && l.npc.alive_instance() == npc.instance
+                && now <= l.until
+                && now + 1.0 >= l.until
+        });
     live && flag(npc, "IsAttached", &[]) && flag(npc, "IsActive", &[])
 }
 /// NPCPuppet.VRPortSetWeaponAim: the lease taken (or refreshed) or given up; the stimulus only on a transition.
@@ -92,7 +101,13 @@ fn set_weapon_aim(npc: &Handle, active: bool) {
                 return;
             }
             let until = sim_time() + 0.60;
-            let lease = leases.entry(key).or_insert_with(|| Lease { npc: WeakHandle::from_handle(npc), active: false, until: 0.0 });
+            let lease = leases
+                .entry(key)
+                .or_insert_with(|| Lease { npc: WeakHandle::from_handle(npc), active: false, until: 0.0 });
+            if lease.npc.alive_instance() != npc.instance {
+                lease.npc = WeakHandle::from_handle(npc);
+                lease.active = false;
+            }
             lease.until = until;
             if lease.active {
                 return;
@@ -100,11 +115,14 @@ fn set_weapon_aim(npc: &Handle, active: bool) {
             lease.active = true;
         } else {
             match leases.get_mut(&key) {
-                Some(l) if l.active => {
+                Some(l) if l.active && l.npc.alive_instance() == npc.instance => {
                     l.active = false;
                     l.until = 0.0;
                 }
-                _ => return,
+                _ => {
+                    leases.remove(&key);
+                    return;
+                }
             }
             leases.remove(&key);
         }
@@ -128,14 +146,24 @@ fn set_weapon_aim(npc: &Handle, active: bool) {
         }
     }
 }
-/// The lease's expiry (the scripts' VRWeaponAimExpiryEvent): a lease not refreshed for 0.6 s of game time ends.
+/// Drop all leases immediately (on save load, PlayerPuppet::OnDetach, shutdown, or range entry).
+fn clear_leases() {
+    let mut g = LEASES.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(l) = g.as_mut() {
+        l.0.clear();
+    }
+}
+/// The lease's expiry (the scripts' VRWeaponAimExpiryEvent): a lease not refreshed for 0.6 s of game time ends,
+/// and any lease invalidated by despawn or a backward sim_time jump (loading an earlier save) is purged immediately.
 fn expire_leases() {
     let now = sim_time();
     let expired: Vec<WeakHandle> = {
         let mut g = LEASES.lock().unwrap_or_else(|p| p.into_inner());
         let Some(l) = g.as_mut() else { return };
-        // a despawned NPC's lease goes with it
-        l.0.retain(|_, lease| !lease.npc.lock().is_null());
+        l.0.retain(|&key, lease| {
+            let alive = lease.npc.alive_instance() as usize;
+            alive != 0 && alive == key && now + 1.0 >= lease.until
+        });
         l.0.values().filter(|lease| lease.active && now > lease.until).map(|lease| lease.npc.clone()).collect()
     };
     for npc in expired {
@@ -148,7 +176,7 @@ struct State {
     dwell: Dwell<Handle>,
     next_poll: f64,
     next_refresh: f64,
-    player_id: Option<u64>,
+    player: WeakHandle,
     traces: u64,
     hits: u64,
     error: Option<String>,
@@ -165,7 +193,44 @@ fn clear(s: &mut State) {
     }
     s.next_poll = 0.0;
     s.next_refresh = 0.0;
-    s.player_id = None;
+    s.player = WeakHandle::null();
+}
+/// Reset all tracked aim-dwell and lease state (save load, player detach, shooting range entry, shutdown).
+pub(super) fn reset() {
+    {
+        let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = g.as_mut() {
+            clear(s);
+        }
+    }
+    clear_leases();
+}
+/// Drop cached NPC aim-dwell handles without script calls before world teardown.
+pub(in crate::mechanics) fn detach() {
+    let old = STATE.lock().unwrap_or_else(|p| p.into_inner()).take();
+    drop(old);
+}
+/// True when VR tracked hand-aim owns ranged barrel direction (not head-aim fallback, not flat/unbound).
+fn vr_tracked_aim_active() -> bool {
+    // SAFETY: plain engine-thread / XR globals read identically to VRMeleeInputFrame / VRMeleeThrowEnabled.
+    unsafe { cvr_rig::vrik::env::g_VRBind == 4 && !cvr_rig::vrik::weapon_arm::cvr_anim_is_head_aim_weapon_active() }
+}
+/// True when the player is charging a melee weapon, left-hand cyberware, or combat gadget (vanilla non-ranged threats).
+fn non_ranged_charge_active(player: &Handle) -> bool {
+    if player.is_null() {
+        return false;
+    }
+    let psm = rt::obj(player, "GetPlayerStateMachineBlackboard", &[]);
+    if psm.is_null() {
+        return false;
+    }
+    let melee = psm_int(&psm, "MeleeWeapon");
+    let cw = psm_int(&psm, "LeftHandCyberware");
+    let gadget = psm_int(&psm, "CombatGadget");
+    melee == Some(ev("gamePSMMeleeWeapon", "ChargedHold") as i64)
+        || melee == Some(ev("gamePSMMeleeWeapon", "Targeting") as i64)
+        || cw == Some(ev("gamePSMLeftHandCyberware", "Charge") as i64)
+        || gadget == Some(ev("gamePSMCombatGadget", "Charging") as i64)
 }
 /// The player's state machine board while the gameplay goes on (no menu, no pause, no scene of tier 3 or more, no
 /// temporary unequip or forced empty hands); None otherwise.
@@ -185,27 +250,24 @@ fn gameplay_state(player: &Handle) -> Option<Handle> {
     if psm.is_null() {
         return None;
     }
-    if psm_int(&psm, "SceneTier") >= 3 {
+    if psm_int(&psm, "SceneTier")? >= 3 {
         return None;
     }
-    let upper = psm_int(&psm, "UpperBody");
+    let upper = psm_int(&psm, "UpperBody")?;
     if upper == 4 || upper == 5 {
         return None; // TemporaryUnequip / ForceEmptyHands
     }
     Some(psm)
 }
-fn psm_int(board: &Handle, field: &str) -> i64 {
-    let Ok(defs) = super::boards::defs() else { return 0 };
-    let Ok(def) = super::boards::definition(&defs, "PlayerStateMachine") else { return 0 };
-    let Ok(id) = super::boards::field(def, field) else { return 0 };
-    super::boards::get::<i32>(board, "GetInt", id).map_or(0, i64::from)
+fn psm_int(board: &Handle, field: &str) -> Option<i64> {
+    let defs = super::boards::defs().ok()?;
+    let def = super::boards::definition(&defs, "PlayerStateMachine").ok()?;
+    let id = super::boards::field(def, field).ok()?;
+    super::boards::get::<i32>(board, "GetInt", id).ok().map(i64::from)
 }
 fn item_of(o: &Owned) -> [u64; 2] {
     // SAFETY: an ItemID result.
     unsafe { *(o.as_ptr() as *const [u64; 2]) }
-}
-fn combined_hash(item: &[u64; 2]) -> f64 {
-    rt::static_num("ItemID", "GetCombinedHash", &[A::P(item.as_ptr().cast())]).unwrap_or(0.0)
 }
 fn valid_item(item: &[u64; 2]) -> bool {
     rt::static_call("ItemID", "IsValid", &[A::P(item.as_ptr().cast())]).is_some_and(|o| Val::of(&o).bool())
@@ -218,13 +280,14 @@ fn has_equipped_aim_weapon(player: &Handle, weapon: &Handle) -> bool {
         .filter_map(|f| rt::field(player, f))
         .any(|v| v.handle().instance == weapon.instance)
 }
-/// A drawn, equipped, ranged gun in this hand's equipment slot.
+/// A drawn, equipped, ranged gun in this hand's equipment slot (not dropped/loose in flight).
 fn drawn_gun(player: &Handle, psm: &Handle, weapon: &Handle, side: i32, slot_side: i32) -> bool {
     if weapon.is_null()
         || !super::menu_rt::is_a(weapon, "gameweaponObject")
         || !flag(weapon, "IsAttached", &[])
         || !has_equipped_aim_weapon(player, weapon)
         || !flag(weapon, "IsRanged", &[])
+        || super::gun_flight::active_is_loose(weapon)
     {
         return false;
     }
@@ -240,10 +303,10 @@ fn drawn_gun(player: &Handle, psm: &Handle, weapon: &Handle, side: i32, slot_sid
         left = false;
         active = slot(false);
     }
-    if psm_int(psm, if left { "EquipmentLeft" } else { "EquipmentRight" }) != 0 {
-        return false; // equipmentStates.Equipped
+    if psm_int(psm, if left { "EquipmentLeft" } else { "EquipmentRight" }) != Some(0) {
+        return false; // equipmentStates.Equipped (fail-closed when blackboard unavailable)
     }
-    if !valid_item(&active) || !valid_item(&item) || combined_hash(&active) != combined_hash(&item) {
+    if !valid_item(&active) || !valid_item(&item) || active != item {
         return false;
     }
     let kind = rt::static_num("WeaponObject", "GetWeaponType", &[A::P(item.as_ptr().cast())]).unwrap_or(-1.0);
@@ -252,7 +315,7 @@ fn drawn_gun(player: &Handle, psm: &Handle, weapon: &Handle, side: i32, slot_sid
             .is_some_and(|o| Val::of(&o).bool())
 }
 /// The barrel's hit: an attached, active NPC within 30 m along the muzzle.
-fn hit(s: &mut State, weapon: &Handle) -> Option<Hit<Handle>> {
+fn hit(s: &mut State, player: &Handle, weapon: &Handle) -> Option<Hit<Handle>> {
     #[repr(C)]
     struct WorldTransform([u32; 8]);
     // SAFETY: the weapon, held.
@@ -267,8 +330,19 @@ fn hit(s: &mut State, weapon: &Handle) -> Option<Hit<Handle>> {
         return None;
     }
     let p = super::weapon::muzzle_words_position(&xf.0);
-    if p.iter().any(|v| !v.is_finite()) {
+    if p.iter().any(|v| !v.is_finite()) || (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) < 1.0 {
         return None;
+    }
+    // Reject uninitialized/stale muzzle transforms far from the player right after save load or attach.
+    if let Some(po) = rt::call(player, "GetWorldPosition", &[]) {
+        let pv = Val::of(&po);
+        let (px, py, pz) = (super::menu_rt::fnum(&pv, "X") as f32, super::menu_rt::fnum(&pv, "Y") as f32, super::menu_rt::fnum(&pv, "Z") as f32);
+        let dx = p[0] - px;
+        let dy = p[1] - py;
+        let dz = p[2] - pz;
+        if dx * dx + dy * dy + dz * dz > 2.5 * 2.5 {
+            return None;
+        }
     }
     let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
     let f = [2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)];
@@ -305,7 +379,7 @@ fn observe(s: &mut State, obs: &mut [Option<Hit<Handle>>; 2], player: &Handle, p
     if !drawn_gun(player, psm, weapon, side, slot_side) {
         return false;
     }
-    if let Some(mut h) = hit(s, weapon) {
+    if let Some(mut h) = hit(s, player, weapon) {
         h.origin = hand_w;
         h.slot_side = slot_side;
         obs[side as usize] = Some(h);
@@ -325,11 +399,14 @@ fn update(s: &mut State, player: &Handle) {
         clear(s);
         return;
     };
-    let id = entity_hash(player);
-    if s.player_id.is_some() && s.player_id != id {
+    let prev_player = s.player.alive_instance();
+    if !prev_player.is_null() && prev_player != player.instance {
         clear(s);
+        clear_leases();
     }
-    s.player_id = id;
+    if prev_player != player.instance {
+        s.player = WeakHandle::from_handle(player);
+    }
     // The native frame rejects stale tracking and the head-aim fallback; its positions the support hand first, the
     // weapon hand second, each's w the tracking origin.
     let primary_left = super::belt::native::<bool>("VRWeaponInLeftHand", &[]) == Some(true);
@@ -378,12 +455,16 @@ fn update(s: &mut State, player: &Handle) {
 }
 
 pub(super) fn tick() {
+    if super::shooting_range::in_range() {
+        reset();
+        return;
+    }
     let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
     let s = g.get_or_insert_with(|| State {
         dwell: Dwell::default(),
         next_poll: 0.0,
         next_refresh: 0.0,
-        player_id: None,
+        player: WeakHandle::null(),
         traces: 0,
         hits: 0,
         error: None,
@@ -396,11 +477,14 @@ pub(super) fn tick() {
     expire_leases();
 }
 pub(super) fn shutdown() {
-    let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(s) = g.as_mut() {
-        clear(s);
-        let _ = (s.traces, s.hits, s.error.take());
+    {
+        let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = g.as_mut() {
+            clear(s);
+            let _ = (s.traces, s.hits, s.error.take());
+        }
     }
+    clear_leases();
 }
 
 // ---------------------------------------------------------------- the reactions
@@ -412,11 +496,43 @@ fn owner_npc(component: &Handle) -> Handle {
         Handle::null()
     }
 }
-/// ReactionManagerComponent.IsPlayerAiming: the leased NPC accepts the VR barrel; the ADS and visible-target rule
-/// otherwise.
+/// NPCPuppet.OnAimedAt: vanilla fires immediate 0s AimingAt whenever UpperBody == Aim && m_isLookedAt (head gaze),
+/// even when the VR weapon barrel points at the floor or away from the NPC. While VR tracked hand-aim owns barrel
+/// direction, suppress vanilla head-gaze AimingAt and let the tracked barrel dwell drive ranged threats exclusively.
+fn on_aimed_at(call: &mut Call) {
+    if !vr_tracked_aim_active() {
+        return; // head-aim fallback or non-VR: keep vanilla
+    }
+    let npc = call.this();
+    call.set_result_bool(false);
+    if npc.is_null() {
+        return;
+    }
+    if rt::field(&npc, "m_wasAimedAtLast").is_some_and(|v| v.bool()) {
+        set_num(&npc, "m_wasAimedAtLast", 0.0);
+        if !is_weapon_aimed_at(&npc) {
+            let player = super::belt::player();
+            if !player.is_null() {
+                let broadcaster = rt::obj(&player, "GetStimBroadcasterComponent", &[]);
+                if !broadcaster.is_null() {
+                    rt::call(&broadcaster, "SendDrirectStimuliToTarget", &[A::H(&npc), A::N(ev("gamedataStimType", "StopedAiming")), A::H(&npc)]);
+                }
+            }
+        }
+    }
+}
+/// ReactionManagerComponent.IsPlayerAiming: the leased NPC accepts the VR barrel; when VR tracked hand-aim is active,
+/// do not fall back to vanilla's head-gaze ranged ADS check (preserve melee/cyberware/gadget charge threats).
 fn is_player_aiming(call: &mut Call) {
     if is_weapon_aimed_at(&owner_npc(&call.this())) {
         call.set_result_bool(true);
+        return;
+    }
+    if vr_tracked_aim_active() {
+        let player = super::belt::player();
+        if !non_ranged_charge_active(&player) {
+            call.set_result_bool(false);
+        }
     }
 }
 /// A field written from an owned value of its own type.
@@ -439,7 +555,8 @@ fn play_fear_beg(owner: &Handle, context: &str) {
 }
 /// ReactionManagerComponent.OnCrowdReaction for a crowd member the VR barrel holds (the game's 2.5 function as main's
 /// vrport_crowd_aim.reds replaces it): the ADS / visible-target guard of an AimingAt stimulus is met by the lease, and
-/// everything after it runs as the game's own. Any other call runs the game's function.
+/// everything after it runs as the game's own. When VR tracked hand-aim is active without a lease (and without a melee,
+/// cyberware, or gadget charge), suppress vanilla head-gaze AimingAt panic. Any other call runs the game's function.
 fn crowd_reaction(call: &mut Call) {
     let this = call.this();
     let e = call.arg_handle(0);
@@ -450,8 +567,16 @@ fn crowd_reaction(call: &mut Call) {
     }
     let stim_type = num(&stim_event, "GetStimType", &[]);
     let vehicle_fear_phase = rt::field(&e, "vehicleFearPhase").and_then(|v| v.num()).unwrap_or(0.0) as i64;
-    if stim_type != ev("gamedataStimType", "AimingAt") || vehicle_fear_phase == 3 || !is_weapon_aimed_at(&owner) {
+    if stim_type != ev("gamedataStimType", "AimingAt") || vehicle_fear_phase == 3 {
         return; // the game's own
+    }
+    if !is_weapon_aimed_at(&owner) {
+        if vr_tracked_aim_active() && !non_ranged_charge_active(&super::belt::player()) {
+            rt::call(&this, "DeactiveLookAt", &[]);
+            set_num(&this, "m_desiredFearPhase", -1.0);
+            call.set_result_bool(false);
+        }
+        return;
     }
     call.set_result_bool(false);
     if !rt::static_call("ScriptedPuppet", "IsActive", &[A::H(&owner)]).is_some_and(|o| Val::of(&o).bool()) {
@@ -676,7 +801,8 @@ fn crowd_reaction(call: &mut Call) {
     set_num(&this, "m_desiredFearPhase", -1.0);
 }
 
-pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 2] = [
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 3] = [
+    ("NPCPuppet", "OnAimedAt", Kind::Override, on_aimed_at),
     ("ReactionManagerComponent", "IsPlayerAiming", Kind::Override, is_player_aiming),
     ("ReactionManagerComponent", "OnCrowdReaction", Kind::Override, crowd_reaction),
 ];

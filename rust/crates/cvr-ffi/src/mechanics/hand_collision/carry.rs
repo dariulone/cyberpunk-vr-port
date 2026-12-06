@@ -126,9 +126,12 @@ const HAND_TRAIL: f32 = 0.25;
 const HAND_LOST_AT: f32 = 0.45;
 const HAND_LOST_FOR: f32 = 0.6;
 /// A THROW IS THE PEAK OF THE SWING, over a short window
-const THROW_WINDOW: f64 = 0.15;
-const THROW_GAIN: f32 = 1.25;
+const THROW_WINDOW: f64 = 0.2;
+/// the grenade's gain (belt_grenade.rs, `grenade_throw_gain`) from THROW_GAIN_FULL m/s on, none under THROW_GAIN_FROM:
+/// a thing thrown goes as a grenade does, one set down or tossed to the other hand as the hand moved it
+const THROW_GAIN: f32 = 2.0;
 const THROW_GAIN_FROM: f32 = 1.0;
+const THROW_GAIN_FULL: f32 = 3.0;
 /// m over which the hand's limit worked on it: no thing leaves faster than that allows
 const THROW_ARM: f32 = 0.6;
 /// m/s from the wrist's turn, and rad/s kept
@@ -319,7 +322,7 @@ struct Ragdoll {
     kind: Option<String>,
 }
 /// A PERSON'S PART HELD (npc_grip): who, which part, where it stood from the controller when the grip closed.
-struct NpcGrip {
+pub(super) struct NpcGrip {
     npc: Handle,
     part: i32,
     o: V3,
@@ -1411,7 +1414,8 @@ fn release(s: &mut State, side: usize, keep_speed: bool) {
             }
         }
         speed = best.sqrt();
-        let mut gain = if speed > THROW_GAIN_FROM { THROW_GAIN } else { 1.0 };
+        let u = ((speed - THROW_GAIN_FROM) / (THROW_GAIN_FULL - THROW_GAIN_FROM)).clamp(0.0, 1.0);
+        let mut gain = 1.0 + (THROW_GAIN - 1.0) * u * u * (3.0 - 2.0 * u);
         let hands = if parted.is_some_and(|t| super::clock() - t < THROW_TOGETHER) { 2 } else { 1 };
         let most = (2.0 * carry_accel(mass, hands) * THROW_ARM).sqrt();
         if speed * gain > most {
@@ -2504,12 +2508,13 @@ pub(super) fn carry(s: &mut State, allowed: bool, holder: Option<i32>, dt: f32, 
     s.pf("before carrying");
     settle_tick(s, dt);
     s.pf("settle");
+    let two_hand = nat::<bool>("GetVRTwoHandActive", &[]) == Some(true);
     for side in 0..2 {
         hand_measure(s, side);
         let grip = shared(GRIP_SLOT[side]) > 0.5 && !vehicle_hand_busy(side);
         let edge = grip && !s.carry.grip_was[side];
         s.carry.grip_was[side] = grip;
-        let mine = allowed && holder != Some(side as i32) && !s.skip[side];
+        let mine = allowed && holder != Some(side as i32) && !s.skip[side] && !two_hand;
         if s.phys {
             // THE PHYSICS HANDS TAKE HOLD: what they hold is pulled by its bones
             npc_grab_follow(s, side, dt, f);
@@ -2600,4 +2605,26 @@ pub(super) fn suspend(s: &mut State) {
 /// carryFind's probe (probeOnly): whether this hand would find a body to grip, nothing taken.
 pub(super) fn probe(s: &mut State, side: usize, f: &Frame) -> bool {
     carry_find(s, side, f, None, true)
+}
+/// Release all cached body/NPC/stat-modifier handles on PlayerPuppet.OnDetach without calling into detaching entities;
+/// caller drops the returned values outside the mutex lock.
+pub(super) fn detach(s: &mut State) -> (HashMap<u64, RecRef>, [Option<Hold>; 2], Vec<RecRef>, Vec<(RecRef, f64)>, [Option<NpcGrip>; 2], Handle) {
+    let c = &mut s.carry;
+    c.ragdolls.clear();
+    c.dead_asked.clear();
+    c.dead_loose.clear();
+    c.forced = [None; 2];
+    c.corpse_grasped = [false; 2];
+    c.fast = [false; 2];
+    c.carry_want = false;
+    c.carry_set = false;
+    c.weight_at = None;
+    (
+        std::mem::take(&mut c.bodies),
+        std::mem::take(&mut c.hold),
+        std::mem::take(&mut c.woken),
+        std::mem::take(&mut c.query_back),
+        std::mem::take(&mut c.npc_grip),
+        std::mem::replace(&mut c.weight_mod, Handle::null()),
+    )
 }

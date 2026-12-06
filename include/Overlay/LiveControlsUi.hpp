@@ -29,7 +29,7 @@ struct LiveControlsUiState {
     float xrLootFollowDeg = 0.0f;
     float xrInteractionDistance = 2.0f;
     float xrInteractionFov = 75.0f;
-    float xrHudFov = 65.4f;
+    float xrHudFov = 70.0f;
     float xrHudDistance = 1.5f;
     int xrHudFollowMode = 0;
     int xrHudStereoDepth = 1;
@@ -40,7 +40,7 @@ struct LiveControlsUiState {
     int xrInteractionAnchor = 0;     // xr_interaction_anchor: the prompt at the depth of its object
     float xrHudBrightness = 1.0f;
     float xrHudShadow = 1.0f;
-    float xrHudGlow = 1.0f;
+    float xrHudGlow = 0.0f;
     int xrFingerBones = 0;           // xr_finger_bones: finger tracking, V's fingers follow the tracked ones (live)
     int xrGripFromFingers = 0;       // xr_grip_from_fingers: with it, the grip input from the fingers' position
     int xrFingerSpreadOn = 1;        // xr_finger_spread_enabled: the fingers also spread sideways (off: they only bend)
@@ -95,7 +95,7 @@ struct LiveControlsUiState {
     // latter and the proxy mirrors it back into the legacy field.
     int xrMovementSource;
     int xrMovementSpeedMode = 0;
-    int xrSprintMode = 0;
+    int xrSprintMode = 1;
     float xrLeftStickDeadzone = .15f;
     float xrRightStickDeadzone = .15f;
     float xrMaxInputThreshold = .90f;

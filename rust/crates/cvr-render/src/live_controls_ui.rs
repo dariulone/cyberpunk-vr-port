@@ -135,6 +135,7 @@ mod table {
                 2 => {
                     crate::foveated::cvr_foveated_write_settings(file, at(s.foveated.as_ptr()));
                     crate::eye_gaze::write_current_settings(file);
+                    crate::foveated_fsr::write_current_settings(file);
                 }
                 3 => crate::vrs::cvr_vrs_write_settings(file, at(s.vrs.as_ptr())),
                 4 => crate::hidden_area::cvr_hidden_area_write_settings(file, at(s.hiddenArea.as_ptr())),
@@ -516,6 +517,7 @@ pub unsafe extern "C" fn cvr_make_live_controls_ui_state(state: *mut LiveControl
     st.xrCarryLead = lc!(xrCarryLead);
     st.xrContactMargin = lc!(xrContactMargin);
     st.xrWheelAnywhere = lc!(xrWheelAnywhere);
+    st.xrWeaponGripHold = lc!(xrWeaponGripHold);
     st.xrBikeBarLockDeg = lc!(xrBikeBarLockDeg);
     st.xrBikeBodyLean = lc!(xrBikeBodyLean);
 }
@@ -703,6 +705,9 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
         b(g!(CyberpunkVR_ScopeGraphDag) != 0),
     );
     o.i(c"xr_scope_rr_full_resolution=%d\n", b(crate::scope_resolution::FULL_RESOLUTION.load(Relaxed)));
+    // Read once at the plugin's Load (the 3D V-Cache pin, cvr-ffi vcache_affinity.rs): written back as Load found it,
+    // so an `xr_vcache_affinity=0` is not deleted by this rewrite.
+    o.i(c"xr_vcache_affinity=%d\n", cvr_settings::VCACHE_AFFINITY.load(Relaxed));
     o.i(c"xr_submit_chain=%d\n", g!(CyberpunkVR_SubmitChainSetting));
     o.i(
         c"xr_defer_present=%d\n",
@@ -1100,12 +1105,13 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     o.f(c"xr_carry_lead=%.3f\n", st.xrCarryLead);
     o.f(c"xr_contact_margin=%.3f\n", st.xrContactMargin);
     o.i(c"xr_wheel_anywhere=%d\n", b(st.xrWheelAnywhere != 0));
+    o.i(c"xr_weapon_grip_hold=%d\n", b(st.xrWeaponGripHold != 0));
     o.f(
-        c"xr_wheel_radius=%.3f\n",
+        c"xr_wheel_radius2=%.3f\n",
         if st.xrWheelRadius > 0.0 {
             st.xrWheelRadius
         } else {
-            0.28
+            0.13
         },
     );
     o.f(
@@ -1280,7 +1286,7 @@ pub unsafe extern "C" fn SetLiveControlsUiState(
         if st.xrHudGlow >= 0.0 && st.xrHudGlow <= 2.0 {
             st.xrHudGlow
         } else {
-            1.0
+            0.0
         }
     );
     (r.subsystem_set)(HUD, st);
@@ -1330,7 +1336,7 @@ pub unsafe extern "C" fn SetLiveControlsUiState(
         if st.xrHudFov >= 30.0 && st.xrHudFov <= 120.0 {
             st.xrHudFov
         } else {
-            65.4
+            70.0
         }
     );
     lc_set!(
@@ -1613,13 +1619,14 @@ pub unsafe extern "C" fn SetLiveControlsUiState(
     lc_set!(xrCarryLead, if st.xrCarryLead < 0.0 { 0.0 } else if st.xrCarryLead > 0.1 { 0.1 } else { st.xrCarryLead });
     lc_set!(xrContactMargin, if st.xrContactMargin < 0.0 { 0.0 } else if st.xrContactMargin > 0.05 { 0.05 } else { st.xrContactMargin });
     lc_set!(xrWheelAnywhere, b(st.xrWheelAnywhere != 0));
+    lc_set!(xrWeaponGripHold, b(st.xrWeaponGripHold != 0));
     lc_set!(xrWheelHorn, b(st.xrWheelHorn != 0));
     lc_set!(xrVehicleGunTrigger, b(st.xrVehicleGunTrigger != 0));
     let rr = st.xrWheelRadius;
     lc_set!(
         xrWheelRadius,
-        if rr < 0.08 {
-            0.08
+        if rr < 0.05 {
+            0.05
         } else if rr > 0.60 {
             0.60
         } else {

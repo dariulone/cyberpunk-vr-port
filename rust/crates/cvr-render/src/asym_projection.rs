@@ -592,6 +592,35 @@ fn original(_rt: &Runtime, index: usize) -> *mut c_void {
     cvr_asym_originals[index].load(Ordering::Acquire)
 }
 
+/// Publish the MAIN world plane's live optical magnification (`CyberpunkVR_MainAdsZoomFactor`) on every frame,
+/// independent of DLSS / VRCAM (`xr_engine_stereo=1` and `xr_engine_stereo=0`). SurveillanceCamera, SniperNest,
+/// scanner, and ADS all write `zoom` at descriptor `+0x2C` and scale `projection[1][1]` at `+0x1A4`.
+fn publish_main_zoom(view: usize) {
+    let d0 = view + DESC;
+    let fov = read_f32(d0 + 0x20).unwrap_or(0.0);
+    let zoom_field = read_f32(d0 + 0x2C).unwrap_or(0.0);
+    let proj_yy = read_f32(d0 + 0x1A4).unwrap_or(0.0);
+    let z_proj = if fov.is_finite() && fov > 1.0 && fov < 179.0 && proj_yy.is_finite() && proj_yy > 0.01 {
+        proj_yy * tan(fov * 0.5 * DEG)
+    } else {
+        0.0
+    };
+    let z = if z_proj.is_finite() && z_proj > 0.25 && z_proj < 50.0 {
+        z_proj
+    } else if zoom_field.is_finite() && zoom_field > 0.25 && zoom_field < 50.0 {
+        zoom_field
+    } else {
+        1.0
+    };
+    #[cfg(any(feature = "rust-build", feature = "probe-exports"))]
+    // SAFETY: plain exported float read by SurveillanceBody, WorldMarkers, LocateCamera, and OverlayProjection.
+    unsafe {
+        core::ptr::write_volatile(&raw mut crate::declared_moved_exports::CyberpunkVR_MainAdsZoomFactor, z);
+    }
+    #[cfg(not(any(feature = "rust-build", feature = "probe-exports")))]
+    let _ = z;
+}
+
 /// Detour_ViewPrepare: the eye's window into the view's input block on the way in.
 ///
 /// # Safety
@@ -632,6 +661,7 @@ pub unsafe extern "C" fn cvr_asym_view_prepare(
     stop_preparing();
     if side == 0 {
         engine_stereo::note_main_prepared(view as usize);
+        publish_main_zoom(view as usize);
     }
     if side >= 0 && diagnostics(rt) {
         let _ = read_built(rt, view as usize, side as usize);

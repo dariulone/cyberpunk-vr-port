@@ -34,9 +34,31 @@ pub fn rewrite_flag(raw: &[u8], value: i32) -> Vec<u8> {
     out
 }
 
+/// True unless a `first_launch=0` / `first_launch = 0` line sets it to 0 (`PollLiveControls`'s default is 1).
+pub fn is_pending(raw: Option<&[u8]>) -> bool {
+    let Some(raw) = raw else { return true };
+    let slice = &raw[..raw.len().min(READ_LIMIT)];
+    let buf = &slice[..slice.iter().position(|&b| b == 0 || b == 0x1A).unwrap_or(slice.len())];
+    let (mut value, mut pos) = (1i32, 0usize);
+    while pos < buf.len() {
+        let rest = &buf[pos..];
+        let take = rest.iter().position(|&b| b == b'\n').filter(|&n| n < 127).map_or_else(|| rest.len().min(127), |n| n + 1);
+        let mut line = [0 as core::ffi::c_char; 128];
+        for (d, &s) in line.iter_mut().zip(&rest[..take]) { *d = s as core::ffi::c_char; }
+        pos += take;
+        let mut parsed = 0i32;
+        let out = [&raw mut parsed as *mut core::ffi::c_void];
+        // SAFETY: `line` is NUL-terminated within 128 bytes and `parsed` is a valid i32 out-pointer.
+        if unsafe { crate::crt::scan(line.as_ptr(), c"first_launch=%d", &out) == 1 || crate::crt::scan(line.as_ptr(), c"first_launch = %d", &out) == 1 } {
+            value = parsed;
+        }
+    }
+    value != 0
+}
+
 #[cfg(test)]
 mod tests {
-    use super::rewrite_flag;
+    use super::{is_pending, rewrite_flag};
 
     #[test]
     fn rewrites_the_key_at_a_line_start() {
@@ -60,5 +82,19 @@ mod tests {
             rewrite_flag(b"# first_launch\n", 0),
             b"# first_launch\nfirst_launch=0\n"
         );
+    }
+
+    #[test]
+    fn is_pending_matches_vrport_ini_rules() {
+        for raw in [None, Some(&b""[..]), Some(b"\xEF\xBB\xBFfirst_launch=0\n"), Some(b"first_launch=0\nfirst_launch = 1\n"), Some(b"# first_launch=1\n")] {
+            assert!(is_pending(raw));
+        }
+        for raw in [b"first_launch=0".as_slice(), b"first_launch = 0\r\n", b"first_launch=1\nfirst_launch=0\n", b"first_launch=0\n\x1Afirst_launch=1\n", b"first_launch=0\n\0first_launch=1\n"] {
+            assert!(!is_pending(Some(raw)));
+        }
+        let mut past_limit = b"first_launch=0\n".to_vec();
+        past_limit.extend(std::iter::repeat_n(b'x', super::READ_LIMIT));
+        past_limit.extend_from_slice(b"\nfirst_launch=1\n");
+        assert!(!is_pending(Some(&past_limit)));
     }
 }

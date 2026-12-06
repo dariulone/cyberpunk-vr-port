@@ -26,6 +26,7 @@ pub mod census;
 pub mod fingers;
 pub mod grab;
 pub mod heldbody;
+pub mod held_shape;
 pub mod hold;
 pub mod loose;
 pub mod near;
@@ -37,6 +38,16 @@ pub mod settings;
 pub mod shapes;
 pub mod stats;
 pub mod step;
+
+static IN_MOVING_ELEVATOR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Published from `vrik::push_locomotion`: disables PhysHands inside moving/active elevator cabs so vertical cab
+/// motion never pulls hands out of sync with the player's body (Item #18).
+pub fn set_in_moving_elevator(on: bool) {
+    IN_MOVING_ELEVATOR.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+pub fn in_moving_elevator() -> bool {
+    IN_MOVING_ELEVATOR.load(core::sync::atomic::Ordering::Relaxed)
+}
 pub mod touch;
 pub mod trace;
 pub mod types;
@@ -94,6 +105,7 @@ pub mod scene {
         use core::ptr::read_volatile as rv;
         let mounted = super::super::snapshot::SharedPose(31) > 0.5;
         should_suspend_vrik_in(cvr_cpp_pose_scene_tier(), mounted, cvr_cpp_pose_effective_cutscene_tier(), lc!(xrVehicleCutsceneSuspendTier))
+            || rv(&raw const g_VRLocomotionState) == 9
             || should_suspend_vrik_for_takedown(rv(&raw const g_VRTakedownState), rv(&raw const CyberpunkVR_VrikTakedownSuspend))
             || should_suspend_vrik_for_body_carry(rv(&raw const g_VRBodyCarryingState), rv(&raw const g_VRBodyDisposalState), rv(&raw const g_VRLocomotionState), rv(&raw const CyberpunkVR_VrikBodyCarryHandOff))
             || should_suspend_vrik_for_finisher(rv(&raw const g_VRFinisherActive), super::tick_ms().wrapping_sub(rv(&raw const g_VRFinisherSinceMs)), rv(&raw const CyberpunkVR_VrikFinisherSuspend))

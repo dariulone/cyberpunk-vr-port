@@ -510,6 +510,23 @@ pub unsafe extern "C" fn cvr_xr_locate_cycle_head(input: *const CycleHeadIn, out
         && location.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID);
     if !out.located {
         drop(guard);
+        // During a native recenter / reference-space change, runtimes can return POSITION_VALID=0 for 1-3 cycles:
+        // keep the last valid coherent_head across brief (<150 ms) glitches so VRIK/camera never drops frames.
+        static TRANSIENT_LOSS_START_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        if out.reset_stable && crate::events::reference_space_change_recent(300) {
+            let now = crate::tracking::now_ms() as u64;
+            let start = TRANSIENT_LOSS_START_MS.load(Ordering::Relaxed);
+            let start = if start == 0 {
+                TRANSIENT_LOSS_START_MS.store(now.max(1), Ordering::Relaxed);
+                now
+            } else {
+                start
+            };
+            if now >= start && now - start < 150 {
+                return;
+            }
+        }
+        TRANSIENT_LOSS_START_MS.store(0, Ordering::Relaxed);
         HEAD_FILTER.lock().unwrap_or_else(|p| p.into_inner()).initialized = false;
         crate::tracking::cvr_xr_head_lost(out.reset_stable);
         return;
@@ -530,13 +547,6 @@ pub unsafe extern "C" fn cvr_xr_locate_cycle_head(input: *const CycleHeadIn, out
         let mut filter = HEAD_FILTER.lock().unwrap_or_else(|p| p.into_inner());
         if base_reset {
             filter.initialized = false;
-            let hands = &crate::tracking::HANDS;
-            let g = hands.lock.lock();
-            for f in hands.aim_filter.get(&g).iter_mut() {
-                f.initialized = false;
-            }
-            drop(g);
-            crate::menu::reset_anchor();
         }
         let mut filtered = rel;
         cvr_xr_filter_head(
@@ -570,4 +580,14 @@ pub unsafe extern "C" fn cvr_xr_locate_cycle_head(input: *const CycleHeadIn, out
     }
     reset.gate.applied.store(inp.reset_serial, Ordering::Release);
     drop(guard);
+    // Reset hand aim filters and menu anchor AFTER releasing RESET.lock and HEAD_FILTER to prevent lock convoys.
+    if base_reset {
+        let hands = &crate::tracking::HANDS;
+        let g = hands.lock.lock();
+        for f in hands.aim_filter.get(&g).iter_mut() {
+            f.initialized = false;
+        }
+        drop(g);
+        crate::menu::reset_anchor();
+    }
 }

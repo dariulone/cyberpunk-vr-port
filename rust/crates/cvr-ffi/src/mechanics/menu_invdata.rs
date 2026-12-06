@@ -9,7 +9,7 @@ use super::menu_gpdata as gd;
 use super::menu_jobs::{Factory, Step};
 use super::menu_rt::*;
 use crate::script_call::Owned;
-use red4ext_abi::handle::Handle;
+use red4ext_abi::handle::{Handle, WeakHandle};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -201,22 +201,24 @@ pub(super) fn kept(ctx: &Ctx, id: &Id16) -> Option<Item> {
 /// items a step, each item's type asked of its own data, the matches kept with the radial's blacklist applied
 /// (IsItemBlacklisted with isRadialQuerying: preview copies, TppHead, HideInUI, currency, ammo).
 pub(super) struct HotkeyScan {
-    list: Vec<Handle>,
+    list: Vec<WeakHandle>,
     at: usize,
     kinds: Vec<f64>,
-    /// (type, the item's gameItemData) in the list's order.
-    pub hits: Vec<(f64, Handle)>,
+    /// (type, weak reference to the item's gameItemData) in the list's order.
+    pub hits: Vec<(f64, WeakHandle)>,
 }
 impl HotkeyScan {
     pub(super) fn start(kinds: Vec<f64>) -> HotkeyScan {
-        HotkeyScan { list: item_list(), at: 0, kinds, hits: Vec::new() }
+        let list = item_list().into_iter().map(|h| WeakHandle::from_handle(&h)).collect();
+        HotkeyScan { list, at: 0, kinds, hits: Vec::new() }
     }
     /// Walks on until `budget` has passed (None: to the end); true once the whole list is walked.
     pub(super) fn step(&mut self, budget: Option<std::time::Duration>) -> bool {
         let t = std::time::Instant::now();
         while self.at < self.list.len() {
-            let d = self.list[self.at].clone();
+            let w = self.list[self.at].clone();
             self.at += 1;
+            let d = w.lock();
             if d.is_null() {
                 continue;
             }
@@ -224,7 +226,7 @@ impl HotkeyScan {
                 let hidden = rt::call(&d, "GetID", &[]).map(|v| Id16::of(&Val::of(&v))).is_some_and(|id| preview_flag(&id))
                     || ["TppHead", "HideInUI", "Currency", "Ammo"].iter().any(|t| rt::call(&d, "HasTag", &[A::Name(cname(t))]).is_some_and(|v| Val::of(&v).bool()));
                 if !hidden {
-                    self.hits.push((ty, d));
+                    self.hits.push((ty, w));
                 }
             }
             if self.at % 16 == 0 && budget.is_some_and(|b| t.elapsed() >= b) {
@@ -549,14 +551,14 @@ fn item_list() -> Vec<Handle> {
     }
 }
 fn preview_flag(id: &Id16) -> bool {
-    sb("ItemID", "HasFlag", &[id.a(), A::N(ev("gameEItemIDFlag", "Preview"))])
+    super::shooting_range::is_loaned(id.0) || sb("ItemID", "HasFlag", &[id.a(), A::N(ev("gameEItemIDFlag", "Preview"))])
 }
 /// I.signatureJob: the loadout and the visible backpack (eighty items a step); a changed stamp redraws.
 pub(super) fn signature_job() -> Factory {
     Rc::new(|| {
-        let mut st: Option<(Vec<String>, Vec<Handle>, Vec<String>, usize, Handle)> = None;
+        let mut st: Option<(Vec<String>, Vec<WeakHandle>, Vec<String>, usize, WeakHandle)> = None;
         Box::new(move || {
-            let Some((values, list, visible, i, inv)) = st.as_mut() else {
+            let Some((values, list, visible, i, inv_w)) = st.as_mut() else {
                 let es = container_get("EquipmentSystem");
                 let pd = o(&es, "GetPlayerData", &[A::H(&player())]);
                 let mut values = Vec::new();
@@ -566,16 +568,25 @@ pub(super) fn signature_job() -> Factory {
                 for a in CLOTHES {
                     values.push(equip_key(&pd, a, 0));
                 }
-                st = Some((values, item_list(), Vec::new(), 0, ui_inventory()));
+                let list = item_list().into_iter().map(|h| WeakHandle::from_handle(&h)).collect();
+                let inv_w = WeakHandle::from_handle(&ui_inventory());
+                st = Some((values, list, Vec::new(), 0, inv_w));
                 return Step::More;
             };
+            let inv = inv_w.lock();
+            if inv.is_null() {
+                return Step::Done(Rc::new(false), None);
+            }
             let last = list.len().min(*i + 80);
             while *i < last {
-                let raw = &list[*i];
+                let raw = list[*i].lock();
                 *i += 1;
-                let id = id16(raw, "GetID", &[]);
+                if raw.is_null() {
+                    continue;
+                }
+                let id = id16(&raw, "GetID", &[]);
                 if !preview_flag(&id) && !super::menu_invdata::ui_item(&inv, &id).is_null() {
-                    visible.push(format!("{}:{}", key_of(&id), gd::fmt_g(n(raw, "GetQuantity", &[]))));
+                    visible.push(format!("{}:{}", key_of(&id), gd::fmt_g(n(&raw, "GetQuantity", &[]))));
                 }
             }
             if *i < list.len() {
@@ -663,19 +674,27 @@ impl Snapshot {
 /// B.snapshotJob: the backpack as the game's own screen lists it, sixty items a step.
 pub(super) fn snapshot_job() -> Factory {
     Rc::new(|| {
-        let mut st: Option<(Vec<Handle>, usize, Snapshot, Handle)> = None;
+        let mut st: Option<(Vec<WeakHandle>, usize, Snapshot, WeakHandle)> = None;
         Box::new(move || {
-            let Some((list, i, out, inv)) = st.as_mut() else {
+            let Some((list, i, out, inv_w)) = st.as_mut() else {
                 let inv = ui_inventory();
                 rt::call(&inv, "FlushTempData", &[]);
-                st = Some((item_list(), 0, Snapshot::default(), inv));
+                let list = item_list().into_iter().map(|h| WeakHandle::from_handle(&h)).collect();
+                st = Some((list, 0, Snapshot::default(), WeakHandle::from_handle(&inv)));
                 return Step::More;
             };
+            let inv = inv_w.lock();
+            if inv.is_null() {
+                return Step::Done(Rc::new(Snapshot::default()), Some("0".into()));
+            }
             let hidden = [cname("HideInBackpackUI"), cname("SoftwareShard")];
             let last = list.len().min(*i + 60);
             while *i < last {
-                let raw = list[*i].clone();
+                let raw = list[*i].lock();
                 *i += 1;
+                if raw.is_null() {
+                    continue;
+                }
                 let id = id16(&raw, "GetID", &[]);
                 if preview_flag(&id) || hidden.iter().any(|t| b(&raw, "HasTag", &[A::Name(*t)])) {
                     continue;

@@ -15,8 +15,9 @@ use super::menu_ink as k;
 use super::menu_locale as loc;
 use super::menu_rt::*;
 use red4ext_abi::handle::Handle;
-use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 const TAGS: [&str; 4] = ["ProjectileLauncher", "MantisBlades", "NanoWires", "StrongArms"];
 const TYPES: [&str; 4] = ["Cyb_Launcher", "Cyb_MantisBlades", "Cyb_NanoWires", "Cyb_StrongArms"];
@@ -97,22 +98,28 @@ struct Session {
     accepted: bool,
     gone: bool,
 }
-thread_local! {
-    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
-}
-/// The session lent out for `f` (no borrow held across the game's calls); dropped when `f` marks it gone.
+struct SharedSession(Option<Session>);
+// SAFETY: accessed only under the mutex (or lent to one caller at a time).
+unsafe impl Send for SharedSession {}
+static SESSION: Mutex<SharedSession> = Mutex::new(SharedSession(None));
+static DETACH_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// The session lent out for `f` (no lock held across the game's calls); dropped when `f` marks it gone or a teardown occurred.
 fn with_s<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
-    let mut s = SESSION.with(|c| c.borrow_mut().take())?;
+    let epoch = DETACH_EPOCH.load(Ordering::Acquire);
+    let mut s = SESSION.lock().unwrap_or_else(|p| p.into_inner()).0.take()?;
     let r = f(&mut s);
-    if !s.gone {
-        SESSION.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.is_none() {
-                *c = Some(s);
-            }
-        });
+    if !s.gone && DETACH_EPOCH.load(Ordering::Acquire) == epoch {
+        let mut g = SESSION.lock().unwrap_or_else(|p| p.into_inner());
+        if g.0.is_none() {
+            g.0 = Some(s);
+        }
     }
     Some(r)
+}
+pub(super) fn detach() {
+    DETACH_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let old = SESSION.lock().unwrap_or_else(|p| p.into_inner()).0.take();
+    drop(old);
 }
 fn identity(e: &Handle) -> u64 {
     rt::call(e, "GetEntityID", &[]).map_or(0, |o| unsafe { *(o.as_ptr() as *const u64) })
@@ -309,7 +316,8 @@ fn begin() -> bool {
         gone: false,
     };
     s.area = arm(&s).unwrap_or(1);
-    SESSION.with(|c| *c.borrow_mut() = Some(s));
+    let old = SESSION.lock().unwrap_or_else(|p| p.into_inner()).0.replace(s);
+    drop(old);
     true
 }
 fn style(s: &Session, raw: &Handle, vendor: bool) -> Option<Style> {
@@ -710,14 +718,15 @@ pub(super) fn draw(m: &mut Menu, p: &Handle) {
     if !begin() {
         return;
     }
-    let Some(mut s) = SESSION.with(|c| c.borrow_mut().take()) else { return };
+    let epoch = DETACH_EPOCH.load(Ordering::Acquire);
+    let Some(mut s) = SESSION.lock().unwrap_or_else(|p| p.into_inner()).0.take() else { return };
     draw_session(m, p, &mut s);
-    SESSION.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.is_none() {
-            *c = Some(s);
+    if !s.gone && DETACH_EPOCH.load(Ordering::Acquire) == epoch {
+        let mut g = SESSION.lock().unwrap_or_else(|p| p.into_inner());
+        if g.0.is_none() {
+            g.0 = Some(s);
         }
-    });
+    }
 }
 fn draw_session(m: &mut Menu, p: &Handle, s: &mut Session) {
     let tr = loc::tr;

@@ -179,6 +179,7 @@ pub unsafe extern "C" fn cvr_xr_create_spaces(
         }
         out.local = local.into_raw();
         out.local_is_stage = local_info.reference_space_type == xr::ReferenceSpaceType::STAGE;
+        crate::events::set_tracking_space_type(local_info.reference_space_type);
         log!("OpenXRManager: tracking space {}\n", if out.local_is_stage { "STAGE (SteamVR)" } else { "LOCAL" });
         let view_info = xr::ReferenceSpaceCreateInfo {
             ty: xr::StructureType::REFERENCE_SPACE_CREATE_INFO,

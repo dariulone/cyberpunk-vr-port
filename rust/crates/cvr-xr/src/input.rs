@@ -83,6 +83,21 @@ pub struct InputActions {
     pub steam_frame: [u64; 8],
     /// The Touch controllers' thumbrest touch.
     pub thumbrest_touch: u64,
+    /// CyberFinger extra boolean actions: cf_inventory, cf_weapon, cf_scanner, cf_heal, cf_settings.
+    pub cyberfinger: [u64; 5],
+}
+
+static CYBERFINGER_BUTTONS: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+static CYBERFINGER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn cvr_xr_cyberfinger_buttons() -> u16 {
+    CYBERFINGER_BUTTONS.load(Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub extern "C" fn cvr_xr_cyberfinger_active() -> bool {
+    CYBERFINGER_ACTIVE.load(Ordering::Relaxed)
 }
 
 /// This frame's facts.
@@ -154,6 +169,7 @@ pub unsafe extern "C" fn cvr_xr_controller_state(out: *mut ControllerState, raw:
 static FINGERS: Mutex<[cvr_input::trigger::FingerPull; 2]> = Mutex::new([cvr_input::trigger::FingerPull {
     trigger: cvr_input::trigger::WeaponTrigger { active: false, down: false, ready: false },
     serial: 0,
+    last_break_serial: 0,
 }; 2]);
 /// The session is not focused any more: the PSVR2 system button and the D-pad shift are released; a stopped or
 /// unfocused session may not publish another frame, so a held pull is released too.
@@ -626,48 +642,81 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
         chord.thumbrest_shift = f.gameplay_active && thumbrest && cvr_input::modifier::thumbrest_held(tick) && !captured;
         // The click's owner resolved before either chord sees L3.
         dpad_chord(ctrl, &mut chord, CyberpunkVR_DpadChordStick, scanner_claim, grenade_claim != 0);
-        // THE COMBAT GADGET (the pad's RB): the right grip held and the right stick pressed in for half a second, RB
-        // until either lets go; the click is withheld from the game from its press, and given back as a short R3 when
-        // it was let go before that (the slide's release with the grip held).
+        // Left-handed with traded sticks (xr_left_handed_bindings >= 2): weapon-hand stick is LEFT (slide release /
+        // combat gadget), off-hand stick is RIGHT (cyberware chord / deferred sprint). Prevents left-hand grip + stick
+        // click from tripping the cyberware chord and zeroing ctrl.left_grip (dropping the held firearm!).
+        let lh_sticks = cvr_settings::lc!(xrLeftHanded) != 0 && cvr_input::handedness::trades_sticks(cvr_settings::lc!(xrLeftHandedBindings));
+        // THE COMBAT GADGET (the pad's RB): the weapon hand's grip held and stick pressed in for half a second, RB
+        // until either lets go; the click is withheld from the game from its press, and given back as a short weapon
+        // stick click when it was let go before that (the slide's release with the grip held).
+        let mut gadget_claimed_left = false;
         {
+            let weapon_stick = if lh_sticks { chord.left_stick_clicked } else { right_clicked };
+            let other_stick = if lh_sticks { right_clicked } else { chord.left_stick_clicked };
+            let weapon_grip = if lh_sticks { ctrl.left_grip } else { ctrl.right_grip };
+            let weapon_bit = if lh_sticks { XB_LEFT_THUMB } else { XB_RIGHT_THUMB };
             let allowed = f.gameplay_active
                 && f.sync_ok
                 && focused
                 && !menu
                 && !captured
                 && !cvr_menu_lobby_world_shown()
-                && grenade_claim != 1
+                && grenade_claim != if lh_sticks { 0 } else { 1 }
                 // L3 + R3 (the overlay) and PSVR2's Triangle + R3 are their own chords
-                && !chord.left_stick_clicked
+                && !other_stick
                 && !chord.triangle_shift
                 && !core::ptr::read_volatile(&raw const g_isInVehicle);
             let mut gadget = GADGET.lock().unwrap_or_else(|p| p.into_inner());
-            let g = gadget.step(right_clicked, ctrl.right_grip, allowed, tick);
-            if g.claimed {
-                ctrl.buttons &= !XB_RIGHT_THUMB;
+            let g = gadget.step(weapon_stick, weapon_grip, allowed, tick);
+            if lh_sticks {
+                // In left-handed traded-sticks mode, left stick is the weapon stick (not deferred sprint),
+                // so emit XB_LEFT_THUMB directly when not claimed by gadget hold, or on short release tap.
+                if g.claimed {
+                    gadget_claimed_left = true;
+                    ctrl.buttons &= !XB_LEFT_THUMB;
+                } else if weapon_stick && !other_stick && !scanner_claim && grenade_claim != 0 {
+                    ctrl.buttons |= XB_LEFT_THUMB;
+                }
+            } else if g.claimed {
+                ctrl.buttons &= !weapon_bit;
             }
             if g.rb {
                 ctrl.buttons |= XB_RIGHT_SHOULDER;
             }
             if g.tap {
-                ctrl.buttons |= XB_RIGHT_THUMB;
+                ctrl.buttons |= weapon_bit;
             }
             if g.rb != GADGET_RB.swap(g.rb, Ordering::Relaxed) {
-                log!("[gadget] the combat gadget's chord (right grip + right stick held): RB {}\n", if g.rb { "held" } else { "released" });
+                log!("[gadget] the combat gadget's chord (weapon grip + stick held): RB {}\n", if g.rb { "held" } else { "released" });
             }
         }
-        let claim = cvr_cyberware_chord_update(chord.left_stick_clicked, ctrl.left_grip, right_clicked,
-            f.gameplay_active && !scanner_claim && grenade_claim < 0);
-        if claim {
-            ctrl.left_grip = 0.0;
-            ctrl.buttons &= !0x000f; // no D-pad from the same chord
-        }
+        let claim = if lh_sticks {
+            let c = cvr_cyberware_chord_update(right_clicked, ctrl.right_grip, chord.left_stick_clicked,
+                f.gameplay_active && !scanner_claim && grenade_claim < 0);
+            if c {
+                ctrl.right_grip = 0.0;
+                ctrl.buttons &= !(0x000f | XB_RIGHT_THUMB);
+            }
+            c
+        } else {
+            let c = cvr_cyberware_chord_update(chord.left_stick_clicked, ctrl.left_grip, right_clicked,
+                f.gameplay_active && !scanner_claim && grenade_claim < 0);
+            if c {
+                ctrl.left_grip = 0.0;
+                ctrl.buttons &= !0x000f; // no D-pad from the same chord
+            }
+            c
+        };
         // THE DEFERRED L3 (sprint): emitted on a release no other owner used.
         let overlay_chord = cvr_settings::lc!(xrVrInterface) != 0 && ui[0].stick_click && right_clicked;
-        let other_owner = grenade_claim == 0 || scanner_claim || claim || overlay_chord || chord.dpad_used || cvr_input::modifier::SWIPE_USED_CLICK.load(Ordering::Relaxed);
-        if owners.deferred.update(chord.left_stick_clicked, other_owner) {
-            ctrl.buttons |= XB_LEFT_THUMB;
-            CyberpunkVR_LeftStickClicks.fetch_add(1, Ordering::SeqCst);
+        if !lh_sticks {
+            let other_owner = grenade_claim == 0 || scanner_claim || claim || overlay_chord || chord.dpad_used || cvr_input::modifier::SWIPE_USED_CLICK.load(Ordering::Relaxed);
+            if owners.deferred.update(chord.left_stick_clicked, other_owner) {
+                ctrl.buttons |= XB_LEFT_THUMB;
+                CyberpunkVR_LeftStickClicks.fetch_add(1, Ordering::SeqCst);
+            }
+        } else {
+            let _ = gadget_claimed_left;
         }
         // seated, the click held on is the game's own L3 (the autodrive's hold)
         let driving = f.gameplay_active && f.sync_ok && focused && !menu && !captured && core::ptr::read_volatile(&raw const g_isInVehicle);
@@ -695,6 +744,23 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
                     ctrl.buttons |= bit;
                 }
             }
+            // CyberFinger named actions (merged after handedness in xinput.rs so Y never mirrors to B).
+            const CF_BITS: [u16; 5] = [0x0020, XB_Y, 0x0100, XB_DPAD_UP, 0x0400];
+            let mut cf_bits = 0u16;
+            let mut cf_active = false;
+            for (k, &bit) in CF_BITS.iter().enumerate() {
+                if a.cyberfinger[k] != 0 {
+                    let (pressed, active) = read_bool_active(session, a.cyberfinger[k], 0);
+                    cf_active |= active;
+                    if pressed {
+                        cf_bits |= bit;
+                    }
+                }
+            }
+            CYBERFINGER_ACTIVE.store(cf_active, Ordering::Relaxed);
+            CYBERFINGER_BUTTONS.store(if cvr_vrui_captures_input() { cf_bits & 0x0400 } else { cf_bits }, Ordering::Relaxed);
+        } else {
+            CYBERFINGER_BUTTONS.store(0, Ordering::Relaxed);
         }
         {
             let g = INPUT.lock.lock();
@@ -730,8 +796,16 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
             *published = *ctrl;
         }
         let mut fingers = FINGERS.lock().unwrap_or_else(|p| p.into_inner());
-        published.finger_pull[0] = fingers[0].sample(finger_input && trigger_active[0], ctrl.left_trigger);
-        published.finger_pull[1] = fingers[1].sample(finger_input && trigger_active[1], ctrl.right_trigger);
+        let vals = [ctrl.left_trigger, ctrl.right_trigger];
+        for hand in 0..2 {
+            let profile = cvr_input::trigger::active_profile_hand(hand);
+            let (pull, ev) = fingers[hand].sample_with(finger_input && trigger_active[hand], vals[hand], profile);
+            published.finger_pull[hand] = pull;
+            cvr_input::trigger::record_break_serial(hand, fingers[hand].last_break_serial);
+            if ev == cvr_input::trigger::TriggerEvent::Reset {
+                cvr_input::trigger::record_reset(hand);
+            }
+        }
     }
 }
 

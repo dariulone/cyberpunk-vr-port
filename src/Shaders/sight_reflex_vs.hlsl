@@ -34,7 +34,7 @@ cbuffer GlobalShaderConsts : register(b0, space0) { float4 _20_m0[33]; };
 cbuffer CameraShaderConsts : register(b1, space0) { float4 _25_m0[53]; };
 cbuffer FrequentVertex     : register(b5, space0) { float4 _30_m0[7];  };
 
-Buffer<uint4> _8 : register(t10, space0);          // skinning matrices, raw dwords
+ByteAddressBuffer _8 : register(t10, space0);     // skinning matrices, raw buffer (2.5: SRVRaw)
 
 struct VSIn {
     float3 POSITION                 : POSITION0;
@@ -60,14 +60,12 @@ struct VSOut {
     float  clip : SV_ClipDistance0;
 };
 
-// One 3x4 skinning matrix, read as raw dwords exactly the way the original does.
+// One 3x4 skinning matrix, read from the engine's raw ByteAddressBuffer at t10.
 void loadBone(uint bi, uint4 sk, out float4 r0, out float4 r1, out float4 r2) {
-    const uint b = (bi * sk.y) + sk.x;
-    const uint i0 = b >> 2u, i1 = (b + 16u) >> 2u, i2 = (b + 32u) >> 2u;
-    const uint4 a = uint4(_8.Load(i0).x, _8.Load(i0 + 1u).x, _8.Load(i0 + 2u).x, _8.Load(i0 + 3u).x);
-    const uint4 c = uint4(_8.Load(i1).x, _8.Load(i1 + 1u).x, _8.Load(i1 + 2u).x, _8.Load(i1 + 3u).x);
-    const uint4 d = uint4(_8.Load(i2).x, _8.Load(i2 + 1u).x, _8.Load(i2 + 2u).x, _8.Load(i2 + 3u).x);
-    r0 = asfloat(a); r1 = asfloat(c); r2 = asfloat(d);
+    const uint b = ((bi * sk.y) + sk.x) & ~3u;
+    r0 = asfloat(_8.Load4(b));
+    r1 = asfloat(_8.Load4(b + 16u));
+    r2 = asfloat(_8.Load4(b + 32u));
 }
 
 VSOut main(VSIn IN) {

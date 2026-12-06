@@ -13,7 +13,10 @@ use spirv_std::{spirv, Image, Sampler};
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Quad {
-    pub corner: [Vec4; 4],
+    pub c0: Vec4,
+    pub c1: Vec4,
+    pub c2: Vec4,
+    pub c3: Vec4,
     pub uv: Vec4,
     pub params: Vec4,
     pub colour: Vec4,
@@ -30,7 +33,12 @@ pub fn vs(
     #[spirv(position)] out_position: &mut Vec4,
     out_uv: &mut Vec2,
 ) {
-    *out_position = quad.corner[id as usize];
+    *out_position = match id {
+        0 => quad.c0,
+        1 => quad.c1,
+        2 => quad.c2,
+        _ => quad.c3,
+    };
     let t = vec2((id & 1) as f32, (id >> 1) as f32);
     let a = vec2(quad.uv.x, quad.uv.y);
     *out_uv = a + t * (vec2(quad.uv.z, quad.uv.w) - a);

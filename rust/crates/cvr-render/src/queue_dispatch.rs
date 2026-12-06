@@ -94,6 +94,39 @@ pub fn original_execute(queue: Queue) -> Option<Execute> {
         (original != 0).then(|| unsafe { core::mem::transmute::<usize, Execute>(original) })
     })
 }
+
+/// Whether `caller` (the hook's return address) lies in Nsight Graphics' capture interception. Its intercepted Present
+/// submits the tool's own command lists through the queue's patched vtable while it holds its queue lock. Taking the
+/// image submission lock and the registered queue order there deadlocks against one of our submissions that already
+/// holds them and waits inside the tool's ExecuteCommandLists for that same queue lock (the XR submit thread against
+/// the render thread's Present: the game hangs on the boot screen under an Nsight launch). The tool's lists are none
+/// of the game's, so they bypass the dispatch. The module is injected before the game starts, so its range is taken once.
+fn capture_tool_caller(caller: *mut c_void) -> bool {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static RANGE: OnceLock<(usize, usize)> = OnceLock::new();
+    let (start, end) = *RANGE.get_or_init(|| {
+        let name: Vec<u16> = "ngfx-capture-interception.dll\0".encode_utf16().collect();
+        // SAFETY: a NUL-terminated module name; no reference is taken.
+        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+        if module.is_null() {
+            return (0, 0);
+        }
+        // SAFETY: zero is a valid MODULEINFO.
+        let mut info: MODULEINFO = unsafe { core::mem::zeroed() };
+        // SAFETY: a module of this process and a buffer of MODULEINFO's size.
+        let ok = unsafe { GetModuleInformation(GetCurrentProcess(), module, &mut info, core::mem::size_of::<MODULEINFO>() as u32) };
+        if ok == 0 {
+            return (0, 0);
+        }
+        let base = info.lpBaseOfDll as usize;
+        (base, base + info.SizeOfImage as usize)
+    });
+    let at = caller as usize;
+    start != 0 && at >= start && at < end
+}
 /// patch_queue_vtable: the queue's ExecuteCommandLists slot pointed at the hook, its original kept.
 pub fn patch(queue: Queue) {
     let Some(r) = rt() else { return };
@@ -250,6 +283,13 @@ mod halves {
 
 /// Hook_ExecuteCommandLists' body (`caller` the hook's return address).
 pub fn execute(queue: Queue, n: u32, lists: Lists, caller: *mut c_void) {
+    if capture_tool_caller(caller) {
+        if let Some(original) = original_execute(queue) {
+            // SAFETY: the queue's original ExecuteCommandLists with the caller's own arguments.
+            unsafe { original(queue, n, lists) };
+        }
+        return;
+    }
     let Some(r) = rt() else { return };
     // SAFETY: the export.
     let timing = unsafe { &*r.timing };

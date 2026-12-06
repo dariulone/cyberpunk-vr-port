@@ -1178,6 +1178,32 @@ pub unsafe extern "C" fn VRIK_WriteHand(
     }
 }
 
+/// Publish `g_fkPos`/`g_fkRot` together with the matching player entity transform under the even/odd seqlock
+/// `g_VRFKSnapSeq`, so readers on other threads never mix a solved rig frame with a later locomotion step.
+pub unsafe fn publish_fk_snapshot(count: i32) {
+    let lim = count.clamp(0, MAXB);
+    let (ep, eq) = super::physhands::pose::pose_entity_now();
+    let e_ok = ep.iter().chain(eq.iter()).all(|v| v.is_finite())
+        && (eq[0] * eq[0] + eq[1] * eq[1] + eq[2] * eq[2] + eq[3] * eq[3]) > 0.5;
+    let prev = super::shared_globals::g_VRFKSnapSeq.load(core::sync::atomic::Ordering::Relaxed);
+    let odd = (prev.wrapping_add(1)) | 1;
+    super::shared_globals::g_VRFKSnapSeq.store(odd, core::sync::atomic::Ordering::Release);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    for i in 0..lim as usize {
+        g_VRFKSnapPos[i] = g_fkPos[i];
+        g_VRFKSnapRot[i] = g_fkRot[i];
+    }
+    g_VRFKSnapCount = lim;
+    if e_ok {
+        g_VRFKSnapEntityPos = ep;
+        g_VRFKSnapEntityQuat = eq;
+        g_VRFKSnapEntityValid = 1;
+    } else {
+        g_VRFKSnapEntityValid = 0;
+    }
+    super::shared_globals::g_VRFKSnapSeq.store(odd.wrapping_add(1), core::sync::atomic::Ordering::Release);
+}
+
 /// Read-only diagnostic of the downstream result of a native cyberware pass.
 #[no_mangle]
 pub unsafe extern "C" fn VRIK_PublishNativeCyberwarePose(buffer: *mut u8, graph: u64) {
@@ -1193,12 +1219,7 @@ pub unsafe extern "C" fn VRIK_PublishNativeCyberwarePose(buffer: *mut u8, graph:
     }
     let count = VRIK_FKCount();
     VRIK_ComputeFK(buffer, count);
-    for i in 0..count.max(0) as usize {
-        g_VRFKSnapPos[i] = g_fkPos[i];
-        g_VRFKSnapRot[i] = g_fkRot[i];
-    }
-    g_VRFKSnapCount = count;
-    super::shared_globals::g_VRFKSnapSeq.fetch_add(1, core::sync::atomic::Ordering::Release);
+    publish_fk_snapshot(count);
     super::frame_order::note(b'K');
 }
 

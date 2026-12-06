@@ -8,7 +8,7 @@ use super::belt::{conj, f3, f4, m, native, player, qmul, qrot, Q, V3};
 use super::reload_core::*;
 use super::reload_data::{self as data, Lua, Pose};
 use crate::script_call::Value;
-use red4ext_abi::handle::Handle;
+use red4ext_abi::handle::{Handle, WeakHandle};
 use serde_json::Value as J;
 
 const G: f64 = 9.81;
@@ -178,7 +178,7 @@ struct Held {
     world: bool,
     v: V3,
     px: Option<V3>,
-    parts: Option<[Handle; 2]>,
+    parts: Option<[WeakHandle; 2]>,
 }
 #[derive(Clone, Copy)]
 struct BMag {
@@ -211,7 +211,7 @@ struct Brk {
     hv: f64,
     lever: f64,
     q_prev: Option<Q>,
-    weapon: Handle,
+    weapon: WeakHandle,
     holder: Option<usize>,
     ammo_last: Option<i32>,
     r3_prev: bool,
@@ -243,7 +243,7 @@ struct Multi {
     line: Option<&'static J>,
     seat: Option<V3>,
     pin_t: Option<F>,
-    parts: Option<[Option<Handle>; 4]>,
+    parts: Option<[Option<WeakHandle>; 4]>,
 }
 impl Multi {
     fn new(side: usize, n: usize) -> Multi {
@@ -294,6 +294,9 @@ struct Pump {
     chambered: bool,
     spent_in: bool,
     ammo_last: Option<i32>,
+    /// Timestamp of our own `set_mag_ammo` live-shell ejection so async `SetAmmoCountEvent` lag cannot
+    /// bounce `am > last` on the next frame and cause a double shell spend!
+    own_spend_at: Option<f64>,
     our_add: bool,
     wrote: bool,
     shell: Option<Shell>,
@@ -322,6 +325,13 @@ struct Preview {
     hold: f64,
     phase: &'static str,
 }
+struct UnpinEase {
+    side: usize,
+    p: V3,
+    q: Q,
+    t: f64,
+    dur: f64,
+}
 #[derive(Default)]
 pub(super) struct Shotgun {
     key: Option<u64>,
@@ -332,6 +342,8 @@ pub(super) struct Shotgun {
     diag: String,
     flick_peak: f64,
     pin_side: Option<usize>,
+    pin_pose: Option<(V3, Q)>,
+    unpin_ease: Option<UnpinEase>,
     spring: (bool, f64, f64),
     fin: Fin,
     bodies: Vec<Body>,
@@ -350,15 +362,56 @@ fn sounds(cfg: &'static J) -> &'static J {
 
 // ---------------------------------------------------------------- the free wrist pinned onto a target
 fn unpin(g: &mut Shotgun) {
-    let Some(s) = g.pin_side.take() else { return };
-    stop_model(s, false, [0.0; 3]);
-    stop_rot(s, 0, ID);
+    let ease_side = g.unpin_ease.take().map(|u| u.side);
+    g.pin_pose = None;
+    let pin_side = g.pin_side.take();
+    for s in [pin_side, ease_side].into_iter().flatten() {
+        stop_model(s, false, [0.0; 3]);
+        stop_rot(s, 0, ID);
+    }
+}
+fn unpin_smooth(g: &mut Shotgun, side: usize, dur: f64) {
+    if let Some((p, q)) = g.pin_pose.take() {
+        g.pin_side = None;
+        g.unpin_ease = Some(UnpinEase { side, p, q, t: 0.0, dur: dur.max(0.02) });
+        stop_model(side, true, p);
+        stop_rot(side, 1, q);
+        g.owned = Some(side);
+    } else {
+        unpin(g);
+    }
+}
+fn tick_unpin_ease(g: &mut Shotgun, dt: f64) {
+    let Some(mut ue) = g.unpin_ease.take() else { return };
+    if g.pin_side.is_some() {
+        return;
+    }
+    ue.t += dt.clamp(1e-3, 0.05);
+    let u = (ue.t / ue.dur).clamp(0.0, 1.0);
+    if u >= 1.0 {
+        stop_model(ue.side, false, [0.0; 3]);
+        stop_rot(ue.side, 0, ID);
+        return;
+    }
+    let Some(wr) = wrist_raw(ue.side) else {
+        stop_model(ue.side, false, [0.0; 3]);
+        stop_rot(ue.side, 0, ID);
+        return;
+    };
+    let k = 1.0 - smooth(u);
+    let x = [0, 1, 2].map(|i| wr[i] + (ue.p[i] - wr[i]) * k);
+    let q = qnlerp(fq(&wr), ue.q, k);
+    stop_model(ue.side, true, x);
+    stop_rot(ue.side, 1, q);
+    g.owned = Some(ue.side);
+    g.unpin_ease = Some(ue);
 }
 fn pin(g: &mut Shotgun, side: usize, w: f64, wr: Option<&F>, t: Option<&F>) -> Option<usize> {
     let (Some(wr), Some(t), true) = (wr, t, w > 0.0) else {
         unpin(g);
         return None;
     };
+    g.unpin_ease = None;
     if g.pin_side.is_some_and(|p| p != side) {
         unpin(g);
     }
@@ -367,14 +420,15 @@ fn pin(g: &mut Shotgun, side: usize, w: f64, wr: Option<&F>, t: Option<&F>) -> O
     stop_model(side, true, x);
     stop_rot(side, 1, q);
     g.pin_side = Some(side);
+    g.pin_pose = Some((x, q));
     Some(side)
 }
-/// The pull onto the fore-end: a critically damped spring to 1 over ~180 ms.
+/// The pull onto the fore-end: a critically damped spring to 1 over ~90 ms.
 fn spring(g: &mut Shotgun, dt: f64) -> f64 {
     if !g.spring.0 {
         g.spring = (true, 0.0, 0.0);
     }
-    let wn = 6.283185307 / 0.180;
+    let wn = 6.283185307 / 0.090;
     let d = dt.clamp(0.0, 0.1);
     let n = ((d / 0.002).floor() as i32 + 1).min(64);
     let h = d / f64::from(n);
@@ -766,7 +820,10 @@ fn b_case_tick(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, 
         let c = &mut g.b.ch[k];
         (c.st, c.slide, c.sv) = ("empty", 0.0, 0.0);
         c.hide_next = true;
-        play_snd(&g.b.weapon, snd.s("caseOut"));
+        let w = g.b.weapon.lock();
+        if !w.is_null() {
+            play_snd(&w, snd.s("caseOut"));
+        }
     }
 }
 fn b_chamber_frames(sc: &'static J, ms: &F) -> Vec<F> {
@@ -811,7 +868,12 @@ fn b_chamber_look(g: &mut Shotgun, sc: &'static J) {
 /// The held shells' two meshes (shell_a, shell_b) on the item in the hand.
 fn b_held_parts(h: &mut Held) -> Option<[Handle; 2]> {
     if let Some(p) = &h.parts {
-        return Some(p.clone());
+        let a = p[0].lock();
+        let b = p[1].lock();
+        if !a.is_null() && !b.is_null() {
+            return Some([a, b]);
+        }
+        h.parts = None;
     }
     let e = super::belt::in_slot(&player(), hand_slot(h.side));
     if e.is_null() {
@@ -830,7 +892,7 @@ fn b_held_parts(h: &mut Held) -> Option<[Handle; 2]> {
     for c in &parts {
         lod0(c);
     }
-    h.parts = Some(parts.clone());
+    h.parts = Some([WeakHandle::from_handle(&parts[0]), WeakHandle::from_handle(&parts[1])]);
     Some(parts)
 }
 fn lod0(c: &Handle) {
@@ -874,7 +936,10 @@ fn b_take(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, side:
     };
     g.b.held = Some(Held { side, list, shown: [None; 2], pose, world: false, v: [0.0; 3], px: None, parts: None });
     belt_mag_taken(true);
-    play_snd(&g.b.weapon, snd.s("grab"));
+    let w = g.b.weapon.lock();
+    if !w.is_null() {
+        play_snd(&w, snd.s("grab"));
+    }
     true
 }
 /// The held shells drawn onto the nearest empty chamber's line; seated past seatAt.
@@ -885,8 +950,8 @@ fn b_magnet(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, sid
     };
     let mg = sc.g("magnet");
     let l = sc.f("shellLen", 0.08);
-    let (r, reach, gain) = (mg.f("radius", 0.045), mg.f("reach", 0.07), mg.f("gain", 3.0));
-    let cos_a = mg.f("angle", 55.0).to_radians().cos();
+    let (r, reach, gain) = (mg.f("radius", 0.070), mg.f("reach", 0.11), mg.f("gain", 4.8));
+    let cos_a = mg.f("angle", 72.0).to_radians().cos();
     let sl = fcomp(&wr, &rel);
     let prev = g.b.magnet;
     let mut best: Option<(BMag, f64)> = None;
@@ -962,21 +1027,22 @@ fn b_magnet(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, sid
     best.w = w;
     g.b.magnet = Some(best);
     g.owned = pin(g, side, w, Some(&wr), Some(&wt));
-    if best.d >= -l * (1.0 - mg.f("seatAt", 0.80)) && w > 0.5 {
+    if best.d >= -l * (1.0 - mg.f("seatAt", 0.72)) && w > 0.5 {
         g.b.ch[best.k].st = "live";
         let empty = {
             let h = g.b.held.as_mut().unwrap_or_else(|| unreachable!());
             h.list.remove(best.si);
             h.list.is_empty()
         };
-        let weapon = g.b.weapon.clone();
-        let n = mag_ammo(&weapon).unwrap_or(0) + 1;
-        set_mag_ammo(s, &weapon, n);
-        g.b.ammo_last = Some(n);
-        play_snd(&weapon, snd.s("shellIn"));
+        let weapon = g.b.weapon.lock();
+        if !weapon.is_null() {
+            let n = mag_ammo(&weapon).unwrap_or(0) + 1;
+            set_mag_ammo(s, &weapon, n);
+            g.b.ammo_last = Some(n);
+            play_snd(&weapon, snd.s("shellIn"));
+        }
         g.b.magnet = None;
-        unpin(g);
-        g.owned = None;
+        unpin_smooth(g, side, 0.08);
         if empty {
             if let Some(h) = g.b.held.take() {
                 item_drop(s, h.side, hand_slot(h.side));
@@ -994,7 +1060,7 @@ fn b_magnet(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, sid
 #[allow(clippy::too_many_arguments)]
 fn b_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weapon: &Handle, slot_comp: &Handle, holder: usize, dt: f64) -> &'static str {
     let free = if holder == 1 { 0 } else { 1 };
-    (g.b.weapon, g.b.holder) = (weapon.clone(), Some(holder));
+    (g.b.weapon, g.b.holder) = (WeakHandle::from_handle(weapon), Some(holder));
     g.owned = None;
     let (Some(pw), Some(ww)) = (world_of(&player()), world_of(weapon)) else { return "sg:noframe" };
     let wm = to_model(&pw, &ww);
@@ -1160,14 +1226,21 @@ fn b_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
     let need = g.b.ch.iter().filter(|c| c.st != "live").count();
     let wr = wrist_raw(free);
     let rel = wrist_to_slot(free);
-    if g.b.held.is_none() && (g.b.act == "open" || g.b.act == "opening") && need > 0 && grip_edge {
-        if let Some(wr) = wr {
-            let ok = match belt_mag_dist(free) {
-                Some(bd) => bd <= belt_mag_radius(),
-                None => g.b.cm.first().is_some_and(|c| len3v(wr[0] - c[0], wr[1] - c[1], wr[2] - c[2]) > 0.30),
-            };
-            if ok {
-                b_take(s, g, sc, snd, free, need.min(2));
+    let break_shell_r = f64::from(super::belt::shell_reach_radius());
+    if g.b.held.is_none() && (g.b.act == "open" || g.b.act == "opening") && need > 0 {
+        let bd = belt_mag_dist(free);
+        if bd.is_some_and(|d| d <= break_shell_r) {
+            s.frame.mag.belt_wants_hand = Some(free);
+        }
+        if grip_edge {
+            if let Some(wr) = wr {
+                let ok = match bd {
+                    Some(bd) => bd <= break_shell_r,
+                    None => g.b.cm.first().is_some_and(|c| len3v(wr[0] - c[0], wr[1] - c[1], wr[2] - c[2]) > 0.30),
+                };
+                if ok {
+                    b_take(s, g, sc, snd, free, need.min(2));
+                }
             }
         }
     }
@@ -1205,7 +1278,9 @@ fn b_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
             }
         }
     } else {
-        unpin(g);
+        if g.unpin_ease.is_none() {
+            unpin(g);
+        }
         if let Some(rt) = g.b.release_t {
             let rt = rt - dt;
             g.b.release_t = if rt <= 0.0 { None } else { Some(rt) };
@@ -1214,7 +1289,7 @@ fn b_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
             }
         }
     }
-    fin_tick(g, dt, 0.15);
+    fin_tick(g, dt, 0.09);
     let fw = ji(sc, "frameWhich", 1);
     if g.b.hinge > 0.0 || g.b.wrote {
         rig_write_rot(fw, ji(hc, "bone", 0), g.b.hinge * hc.f("sign", 1.0), hc.v3("axis").unwrap_or([1.0, 0.0, 0.0]));
@@ -1335,7 +1410,7 @@ fn b_reach(g: &Shotgun, sc: &'static J, free: usize, wr: Option<F>, rel: Option<
         hand_rot: Some(hq),
         axis,
         travel,
-        radius: belt_mag_radius(),
+        radius: f64::from(super::belt::shell_reach_radius()),
         angle_max: 180.0,
         grab_with: "grip",
         grabbed: g.b.held.is_some(),
@@ -1409,7 +1484,11 @@ fn m_fingers(g: &mut Shotgun, sc: &'static J, mt: &Multi, hand: usize) -> bool {
 const MULTI_PARTS: [&str; 4] = ["shell_a", "shell_b", "shell_c", "shell_d"];
 fn m_parts(mt: &mut Multi) -> Option<[Option<Handle>; 4]> {
     if let Some(p) = &mt.parts {
-        return Some(p.clone());
+        let live: [Option<Handle>; 4] = std::array::from_fn(|k| p[k].as_ref().map(WeakHandle::lock).filter(|h| !h.is_null()));
+        if (0..mt.n.min(4)).all(|k| live[k].is_some()) {
+            return Some(live);
+        }
+        mt.parts = None;
     }
     let e = super::belt::in_slot(&player(), hand_slot(mt.side));
     if e.is_null() {
@@ -1430,7 +1509,7 @@ fn m_parts(mt: &mut Multi) -> Option<[Option<Handle>; 4]> {
     for c in parts.iter().flatten() {
         lod0(c);
     }
-    mt.parts = Some(parts.clone());
+    mt.parts = Some(std::array::from_fn(|k| parts[k].as_ref().map(WeakHandle::from_handle)));
     Some(parts)
 }
 /// The hold of the i-th (1-based) shell left in the hand.
@@ -1661,14 +1740,19 @@ fn p_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
     }
     g.p.wpos = Some(fp(&ww));
     let am = mag_ammo(weapon).unwrap_or(0);
+    let now_s = super::belt::now();
+    let spend_settling = g.p.own_spend_at.is_some_and(|t0| now_s - t0 < 0.30);
     let last = *g.p.ammo_last.get_or_insert(am);
     if am < last && g.p.chambered {
         (g.p.chambered, g.p.spent_in) = (false, true);
-    } else if am > last && !g.p.our_add {
+        g.p.ammo_last = Some(am);
+    } else if am > last && !g.p.our_add && !spend_settling {
         (g.p.chambered, g.p.spent_in) = (true, false);
+        g.p.ammo_last = Some(am);
+    } else if !spend_settling {
+        g.p.ammo_last = Some(am);
     }
     g.p.our_add = false;
-    g.p.ammo_last = Some(am);
     let cap = mag_capacity(weapon);
     let grip = grip_of(free);
     let grip_edge = grip && !g.p.grip_prev;
@@ -1697,7 +1781,7 @@ fn p_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
         wa = c.or(wa);
     }
     let along = wa.map_or(0.0, |w| (w[0] - wm[0]) * bvec[0] + (w[1] - wm[1]) * bvec[1] + (w[2] - wm[2]) * bvec[2]);
-    let on_fore = (two_h && sup) || d_hand <= pc.f("grabRadius", 0.10);
+    let on_fore = (two_h && sup) || d_hand <= pc.f("grabRadius", 0.12);
     // CVR_RELOAD_REACH: the fore-end's grip for a test's hand (reload_reach.rs); worked with the grip and the trigger
     // held, a full stroke along the pump's direction
     if super::reload_reach::on() {
@@ -1711,7 +1795,7 @@ fn p_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
             hand_rot: hq,
             axis: [-bvec[0], -bvec[1], -bvec[2]],
             travel: pc.f("travel", 0.08),
-            radius: pc.f("grabRadius", 0.10),
+            radius: pc.f("grabRadius", 0.12),
             angle_max: 180.0,
             grab_with: "grip+trigger",
             grabbed: g.p.engaged,
@@ -1741,25 +1825,27 @@ fn p_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
     }
     let travel = pc.f("travel", 0.08);
     if let (true, Some(w)) = (g.p.engaged, wr) {
-        let sv = (g.p.s0 + (along - g.p.along0) * pc.f("gain", 1.0)).clamp(0.0, travel);
+        let sv = (g.p.s0 + (along - g.p.along0) * pc.f("gain", 1.25)).clamp(0.0, travel);
         let prev = g.p.s;
         g.p.s = sv;
-        if sv > 0.2 * travel && prev <= 0.2 * travel && !g.p.back {
+        if sv > 0.14 * travel && prev <= 0.14 * travel && !g.p.back {
             play_snd(weapon, snd.s("pumpOpen"));
         }
-        if sv >= 0.85 * travel && !g.p.back {
+        if sv >= 0.70 * travel && !g.p.back {
             g.p.back = true;
             if g.p.spent_in {
                 p_eject(s, g, sc, &ww, false);
                 g.p.spent_in = false;
-            } else if g.p.chambered {
+            } else if g.p.chambered && !spend_settling {
                 p_eject(s, g, sc, &ww, true);
                 g.p.chambered = false;
-                set_mag_ammo(s, weapon, (am - 1).max(0));
-                g.p.ammo_last = Some((am - 1).max(0));
+                let next_am = (am - 1).max(0);
+                set_mag_ammo(s, weapon, next_am);
+                g.p.ammo_last = Some(next_am);
+                g.p.own_spend_at = Some(now_s);
             }
         }
-        if g.p.back && sv <= 0.08 * travel {
+        if g.p.back && sv <= 0.18 * travel {
             g.p.back = false;
             if !g.p.chambered && g.p.ammo_last.unwrap_or(0) > 0 {
                 g.p.chambered = true;
@@ -1786,21 +1872,27 @@ fn p_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
     } else {
         two_hand_slide(s, [0.0; 3]);
     }
-    if g.p.shell.is_none() && !g.p.engaged && grip_edge {
-        if let Some(w) = wr {
-            let bd = super::belt::shell_dist(free as i32);
-            let ok = if bd >= 0.0 { f64::from(bd) <= f64::from(super::belt::reach_radius_published()) } else { len3v(w[0] - wm[0], w[1] - wm[1], w[2] - wm[2]) > 0.35 };
-            let mc = sc.g("multi");
-            let n = if mc.present() { (mc.f("count", 1.0) as i32).min(cap - am) } else { 1 };
-            let carry = hold_frame(sc.g("carry"));
-            if ok && am < cap && n >= 2 && mc.s("item").is_some_and(|it| item_hold(s, free, it, hand_slot(free))) {
-                g.p.shell = Some(Shell { side: free, hold: carry, multi: Some(Multi::new(free, n as usize)), sl: None, f: None, v: [0.0; 3], px: None, push: None });
-                super::belt::set_shell_taken(true, free as i32);
-                play_snd(weapon, snd.s("grab"));
-            } else if ok && am < cap && sc.s("shellMesh").is_some_and(|mesh| hold_show(s, free, mesh, None)) {
-                g.p.shell = Some(Shell { side: free, hold: carry, multi: None, sl: None, f: None, v: [0.0; 3], px: None, push: None });
-                super::belt::set_shell_taken(true, free as i32);
-                play_snd(weapon, snd.s("grab"));
+    if g.p.shell.is_none() && !g.p.engaged && am < cap {
+        let bd = super::belt::shell_dist(free as i32);
+        let shell_r = f64::from(super::belt::shell_reach_radius());
+        if bd >= 0.0 && f64::from(bd) <= shell_r {
+            s.frame.mag.belt_wants_hand = Some(free);
+        }
+        if grip_edge {
+            if let Some(w) = wr {
+                let ok = if bd >= 0.0 { f64::from(bd) <= shell_r } else { len3v(w[0] - wm[0], w[1] - wm[1], w[2] - wm[2]) > 0.35 };
+                let mc = sc.g("multi");
+                let n = if mc.present() { (mc.f("count", 1.0) as i32).min(cap - am) } else { 1 };
+                let carry = hold_frame(sc.g("carry"));
+                if ok && n >= 2 && mc.s("item").is_some_and(|it| item_hold(s, free, it, hand_slot(free))) {
+                    g.p.shell = Some(Shell { side: free, hold: carry, multi: Some(Multi::new(free, n as usize)), sl: None, f: None, v: [0.0; 3], px: None, push: None });
+                    super::belt::set_shell_taken(true, free as i32);
+                    play_snd(weapon, snd.s("grab"));
+                } else if ok && sc.s("shellMesh").is_some_and(|mesh| hold_show(s, free, mesh, None)) {
+                    g.p.shell = Some(Shell { side: free, hold: carry, multi: None, sl: None, f: None, v: [0.0; 3], px: None, push: None });
+                    super::belt::set_shell_taken(true, free as i32);
+                    play_snd(weapon, snd.s("grab"));
+                }
             }
         }
     }
@@ -1811,7 +1903,7 @@ fn p_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
             p_shell(s, g, sc, snd, weapon, &wm, wr, rel, free, grip, am, cap, travel, dt);
         }
     }
-    fin_tick(g, dt, 0.15);
+    fin_tick(g, dt, 0.09);
     p_gate(g, sc, dt);
     if g.p.engaged || g.p.s > 0.0005 || !g.p.chambered {
         p_write(g, sc);
@@ -1838,6 +1930,97 @@ fn p_frame(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
         g.bodies.len()
     );
     "sg:pump"
+}
+/// THE ONE-HAND PUMP (gun_flight.rs, item 4): a pump gun hanging from the hand on its fore-end is worked by a sharp
+/// Read-only pump query for `gun_flight.rs`: returns `Some((travel_m, action_locked))` for a pump shotgun,
+/// `None` for non-pump weapons. `action_locked` mirrors a real pump shotgun's action-bar lock (locked closed
+/// while a live unfired round is chambered; unlocked after firing when a spent hull or empty chamber is present).
+pub(super) fn pump_info(s: &mut State, weapon: &Handle, cfg: &'static J) -> Option<(f64, bool)> {
+    with(s, |_s, g| {
+        let sc = cfg.g("shotgun");
+        if !sc.present() || sc.s("kind") == Some("break") {
+            return None;
+        }
+        let travel = sc.g("pump").f("travel", 0.08);
+        let key = super::belt::entity_hash(weapon);
+        let same = key == g.key && g.cfg.is_some_and(|c| std::ptr::eq(c, cfg));
+        if !same {
+            return Some((travel, false));
+        }
+        let am = mag_ammo(weapon).unwrap_or(0);
+        let now_s = super::belt::now();
+        let spend_settling = g.p.own_spend_at.is_some_and(|t0| now_s - t0 < 0.30);
+        let fired = g.p.ammo_last.is_some_and(|last| am < last && !spend_settling);
+        let action_locked = g.p.chambered && !g.p.spent_in && !fired && g.p.s <= 0.003;
+        Some((travel, action_locked))
+    })
+}
+/// pull of that hand -- gun_flight drives the stroke `frac` (0 shut .. 1 open) and moves the receiver; here the fore-end
+/// is written at that stroke with the same sounds, the same eject at the back (a spent case, or a live round from the
+/// chamber) and the same chambering home as the hand's own stroke. None for a gun that is not a pump.
+pub(super) fn one_hand_stroke(s: &mut State, weapon: &Handle, cfg: &'static J, frac: f64) -> Option<f64> {
+    with(s, |s, g| {
+        let sc = cfg.g("shotgun");
+        if !sc.present() || sc.s("kind") == Some("break") {
+            return None;
+        }
+        let key = super::belt::entity_hash(weapon);
+        let same_cfg = g.cfg.is_some_and(|c| std::ptr::eq(c, cfg));
+        if key != g.key || !same_cfg {
+            if let Some(old) = g.cfg {
+                cleanup(s, g, old, None);
+            }
+            (g.key, g.cfg, g.kind) = (key, Some(cfg), Some("pump"));
+            p_reset_all(s, g, sc, Some(weapon));
+        }
+        let snd = sounds(cfg);
+        let pc = sc.g("pump");
+        let travel = pc.f("travel", 0.08);
+        let ww = world_of(weapon)?;
+        let am = mag_ammo(weapon).unwrap_or(0);
+        let now_s = super::belt::now();
+        let spend_settling = g.p.own_spend_at.is_some_and(|t0| now_s - t0 < 0.30);
+        let last = *g.p.ammo_last.get_or_insert(am);
+        if am < last && g.p.chambered {
+            (g.p.chambered, g.p.spent_in) = (false, true);
+            g.p.ammo_last = Some(am);
+        } else if am > last && !g.p.our_add && !spend_settling {
+            (g.p.chambered, g.p.spent_in) = (true, false);
+            g.p.ammo_last = Some(am);
+        } else if !spend_settling {
+            g.p.ammo_last = Some(am);
+        }
+        g.p.our_add = false;
+        let sv = frac.clamp(0.0, 1.0) * travel;
+        let prev = g.p.s;
+        g.p.s = sv;
+        if sv > 0.14 * travel && prev <= 0.14 * travel && !g.p.back {
+            play_snd(weapon, snd.s("pumpOpen"));
+        }
+        if sv >= 0.70 * travel && !g.p.back {
+            g.p.back = true;
+            if g.p.spent_in {
+                p_eject(s, g, sc, &ww, false);
+                g.p.spent_in = false;
+            } else if g.p.chambered && !spend_settling {
+                p_eject(s, g, sc, &ww, true);
+                g.p.chambered = false;
+                let next_am = (am - 1).max(0);
+                set_mag_ammo(s, weapon, next_am);
+                g.p.ammo_last = Some(next_am);
+                g.p.own_spend_at = Some(now_s);
+            }
+        }
+        if g.p.back && sv <= 0.18 * travel {
+            g.p.back = false;
+            if !g.p.chambered && g.p.ammo_last.unwrap_or(0) > 0 {
+                g.p.chambered = true;
+            }
+            play_snd(weapon, snd.s("pumpClose"));
+        }
+        p_write(g, sc);
+        Some(travel)
+    })
 }
 /// The shell (or handful) in the free hand: placed, its fingers, pushed home, rolled forward, magnetised to a line.
 #[allow(clippy::too_many_arguments)]
@@ -1897,87 +2080,102 @@ fn p_shell(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
         fin_off(g);
         dropped = true;
         sh = Shell { side: free, hold: [0.0; 7], multi: None, sl: None, f: None, v: [0.0; 3], px: None, push: None };
-    } else if sh.multi.as_ref().is_some_and(|mt| mt.state != "ready") {
-        let mc = sc.g("multi");
-        g.p.magnet = None;
-        let mt = sh.multi.as_mut().unwrap_or_else(|| unreachable!());
-        if mt.state == "wait" {
-            mt.t += dt;
-            let rl = mc.f("release", 0.12);
-            let w = if mt.pin_t.is_some() && mt.t < rl { 1.0 - smooth(mt.t / rl) } else { 0.0 };
-            if w > 0.0 {
-                let pt = mt.pin_t;
-                g.owned = pin(g, free, w, wr.as_ref(), pt.as_ref());
-            } else {
-                unpin(g);
-            }
-            let mut gone = 0.0;
-            if let (Some(seat), Some(w), Some(l)) = (mt.seat, wr, mt.line) {
-                let from = l.v3("from").unwrap_or([0.0; 3]);
-                let to = l.v3("to").unwrap_or(from);
-                let mut fv = qrot(fq(wm), [to[0] - from[0], to[1] - from[1], to[2] - from[2]]);
-                let fl = len3(fv);
-                if fl > 1e-5 {
-                    fv = fv.map(|v| v / fl);
-                }
-                let dv = [w[0] - seat[0], w[1] - seat[1], w[2] - seat[2]];
-                let a = dv[0] * fv[0] + dv[1] * fv[1] + dv[2] * fv[2];
-                gone = len3v(dv[0] - a * fv[0], dv[1] - a * fv[1], dv[2] - a * fv[2]) + (-a).max(0.0);
-            }
-            mt.gone = gone;
-            if gone >= mc.f("away", 0.05) {
-                (mt.state, mt.t) = ("roll", 0.0);
-                unpin(g);
-                play_snd(weapon, snd.s("roll"));
-            }
-        } else {
-            mt.t += dt;
-            let d = m_data(mc);
-            let t = if let Some(d) = d { mc.fo("moveTime").or(d.fo("moveTime")).unwrap_or(0.42) } else { mc.f("rollTime", 0.22) };
-            let u = (mt.t / t).clamp(0.0, 1.0);
-            (mt.off, mt.u) = (1.0 - smooth(u), u);
-            if u >= 1.0 {
-                (mt.state, mt.off, mt.t, mt.u) = ("ready", 0.0, 0.0, 1.0);
-            }
-        }
-    } else if let Some(fmv) = fm {
-        let mg = sc.g("magnet");
-        let (mut line, mut mode) = (sc.g("tube"), "tube");
-        if sc.g("port").present() && !g.p.chambered && g.p.s >= 0.85 * travel {
-            (line, mode) = (sc.g("port"), "port");
-        }
-        let pl = p_line(line, wm, &fmv);
-        let a = qrot(fq(&fmv), [0.0, 0.0, 1.0]);
-        let al = pl.map_or(-1.0, |(_, _, _, d)| a[0] * d[0] + a[1] * d[1] + a[2] * d[2]);
-        g.p.near = pl.map(|(u, perp, _, _)| PNear { u, perp, ang: al.clamp(-1.0, 1.0).acos().to_degrees(), mode });
-        let r = mg.f("radius", 0.05);
-        let keep = g.p.magnet.is_some();
-        let rr = if keep { r * mg.f("widen", 1.5) } else { r };
-        match pl {
-            Some((u, perp, tt, _)) if u > -mg.f("reach", 0.8) && u < 1.05 && perp < rr && al > mg.f("angle", 65.0).to_radians().cos() && (mode == "port" || am < cap) => {
-                let mut w = ((1.0 - perp / r) * mg.f("gain", 3.0)).clamp(0.0, 1.0);
-                if u < 0.0 {
-                    w *= (1.0 + u / mg.f("reach", 0.8)).clamp(0.0, 1.0);
-                }
-                let slt = fcomp(&tt, &finv(&sh.hold));
-                if let Some(rl) = rel {
-                    let wt = wrist_for(&slt, &rl);
-                    g.p.wt = Some(wt);
-                    g.owned = pin(g, free, w, wr.as_ref(), Some(&wt));
-                }
-                g.p.magnet = Some(PMag { u, perp, w, mode });
-                if mode == "tube" {
-                    g.p.gate_want = Some(((u - 0.25) / 0.5).clamp(0.0, 1.0));
-                }
-                if u >= mg.f("seatAt", 0.80) && w > 0.5 {
-                    play_snd(weapon, if mode == "port" { snd.s("shellInChamber").or(snd.s("shellIn")) } else { snd.s("shellIn") });
-                    let u1 = if mode == "port" { mg.f("pushPort", 1.0) } else { mg.f("pushTo", 1.25) };
-                    sh.push = Some(Push { t: 0.0, dur: mg.f("pushTime", 0.10), u0: u, u1: u1.max(u), line, mode });
-                }
-            }
-            _ => {
+    } else {
+        // Advance multi-shell transition first; allow early magnet acquisition during the tail of "roll" (u >= 0.75)
+        // so consecutive shell insertions feel snappy without dead pause.
+        let mut can_magnet = true;
+        if sh.multi.as_ref().is_some_and(|mt| mt.state != "ready") {
+            let mc = sc.g("multi");
+            let mt = sh.multi.as_mut().unwrap_or_else(|| unreachable!());
+            if mt.state == "wait" {
                 g.p.magnet = None;
-                unpin(g);
+                can_magnet = false;
+                mt.t += dt;
+                let rl = mc.f("release", 0.06);
+                let w = if mt.pin_t.is_some() && mt.t < rl { 1.0 - smooth(mt.t / rl) } else { 0.0 };
+                if w > 0.0 {
+                    let pt = mt.pin_t;
+                    g.owned = pin(g, free, w, wr.as_ref(), pt.as_ref());
+                } else {
+                    unpin(g);
+                }
+                let mut gone = 0.0;
+                if let (Some(seat), Some(w), Some(l)) = (mt.seat, wr, mt.line) {
+                    let from = l.v3("from").unwrap_or([0.0; 3]);
+                    let to = l.v3("to").unwrap_or(from);
+                    let mut fv = qrot(fq(wm), [to[0] - from[0], to[1] - from[1], to[2] - from[2]]);
+                    let fl = len3(fv);
+                    if fl > 1e-5 {
+                        fv = fv.map(|v| v / fl);
+                    }
+                    let dv = [w[0] - seat[0], w[1] - seat[1], w[2] - seat[2]];
+                    let a = dv[0] * fv[0] + dv[1] * fv[1] + dv[2] * fv[2];
+                    gone = len3v(dv[0] - a * fv[0], dv[1] - a * fv[1], dv[2] - a * fv[2]) + (-a).max(0.0);
+                }
+                mt.gone = gone;
+                if gone >= mc.f("away", 0.028) {
+                    (mt.state, mt.t) = ("roll", 0.0);
+                    unpin(g);
+                    play_snd(weapon, snd.s("roll"));
+                }
+            } else {
+                mt.t += dt;
+                let d = m_data(mc);
+                let t = if let Some(d) = d { mc.fo("moveTime").or(d.fo("moveTime")).unwrap_or(0.22) } else { mc.f("rollTime", 0.15) };
+                let u = (mt.t / t).clamp(0.0, 1.0);
+                (mt.off, mt.u) = (1.0 - smooth(u), u);
+                if u >= 1.0 {
+                    (mt.state, mt.off, mt.t, mt.u) = ("ready", 0.0, 0.0, 1.0);
+                } else if u < 0.75 {
+                    g.p.magnet = None;
+                    can_magnet = false;
+                }
+            }
+        }
+        if can_magnet {
+            if let Some(fmv) = fm {
+                let mg = sc.g("magnet");
+                let (mut line, mut mode) = (sc.g("tube"), "tube");
+                if sc.g("port").present() && !g.p.chambered && g.p.s >= 0.85 * travel {
+                    (line, mode) = (sc.g("port"), "port");
+                }
+                let pl = p_line(line, wm, &fmv);
+                let a = qrot(fq(&fmv), [0.0, 0.0, 1.0]);
+                let al = pl.map_or(-1.0, |(_, _, _, d)| a[0] * d[0] + a[1] * d[1] + a[2] * d[2]);
+                g.p.near = pl.map(|(u, perp, _, _)| PNear { u, perp, ang: al.clamp(-1.0, 1.0).acos().to_degrees(), mode });
+                let r = mg.f("radius", 0.05);
+                let keep = g.p.magnet.is_some();
+                let rr = if keep { r * mg.f("widen", 1.5) } else { r };
+                match pl {
+                    Some((u, perp, tt, _)) if u > -mg.f("reach", 0.8) && u < 1.05 && perp < rr && al > mg.f("angle", 65.0).to_radians().cos() && (mode == "port" || am < cap) => {
+                        let mut w = ((1.0 - perp / r) * mg.f("gain", 3.0)).clamp(0.0, 1.0);
+                        if u < 0.0 {
+                            w *= (1.0 + u / mg.f("reach", 0.8)).clamp(0.0, 1.0);
+                        }
+                        let slt = fcomp(&tt, &finv(&sh.hold));
+                        if let Some(rl) = rel {
+                            let wt = wrist_for(&slt, &rl);
+                            g.p.wt = Some(wt);
+                            g.owned = pin(g, free, w, wr.as_ref(), Some(&wt));
+                        }
+                        g.p.magnet = Some(PMag { u, perp, w, mode });
+                        if mode == "tube" {
+                            g.p.gate_want = Some(((u - 0.25) / 0.5).clamp(0.0, 1.0));
+                        }
+                        if u >= mg.f("seatAt", 0.70) && w > 0.5 {
+                            if let Some(mt) = sh.multi.as_mut() {
+                                (mt.state, mt.off, mt.t, mt.u) = ("ready", 0.0, 0.0, 1.0);
+                            }
+                            play_snd(weapon, if mode == "port" { snd.s("shellInChamber").or(snd.s("shellIn")) } else { snd.s("shellIn") });
+                            let u1 = if mode == "port" { mg.f("pushPort", 1.0) } else { mg.f("pushTo", 1.25) };
+                            sh.push = Some(Push { t: 0.0, dur: mg.f("pushTime", 0.055), u0: u, u1: u1.max(u), line, mode });
+                        }
+                    }
+                    _ => {
+                        g.p.magnet = None;
+                        unpin(g);
+                    }
+                }
             }
         }
     }
@@ -2014,8 +2212,7 @@ fn p_shell(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
             }
             super::belt::set_shell_taken(false, -1);
             g.p.magnet = None;
-            unpin(g);
-            g.owned = None;
+            unpin_smooth(g, free, 0.08);
             fin_off(g);
             return;
         }
@@ -2062,6 +2259,7 @@ pub(super) fn frame(s: &mut State, weapon: &Handle, slot_comp: &Handle, holder: 
         }
         let snd = sounds(cfg);
         let r = if g.kind == Some("break") { b_frame(s, g, sc, snd, weapon, slot_comp, holder, dt) } else { p_frame(s, g, sc, snd, weapon, holder, dt) };
+        tick_unpin_ease(g, dt);
         (r, g.owned)
     })
 }
@@ -2154,7 +2352,7 @@ fn preview_tick(s: &mut State, g: &mut Shotgun, dt: f64) {
     } else {
         fin_off(g);
     }
-    fin_tick(g, dt, 0.15);
+    fin_tick(g, dt, 0.09);
     g.pv = Some(pv);
 }
 /// M.tickBodies: the loose bodies, every frame whoever has the gun.
@@ -2165,14 +2363,27 @@ pub(super) fn tick_bodies(s: &mut State, dt: f64) {
 pub(super) fn tick_preview(s: &mut State, dt: f64) {
     with(s, |s, g| preview_tick(s, g, dt));
 }
+/// True when a shotgun shell (break-action or pump) is currently held in hand.
+pub(super) fn holding_shell(s: &State) -> bool {
+    let g = &s.sg;
+    g.b.held.is_some() || g.p.shell.is_some()
+}
 /// M.active: the shotgun's mechanism is ours.
 pub(super) fn active(s: &State) -> bool {
     let g = &s.sg;
-    match g.kind {
-        Some("break") => g.b.act != "closed" || g.b.held.is_some() || g.b.settle > 0.0,
-        Some("pump") => g.p.engaged || g.p.shell.is_some() || g.p.s > 0.0005,
-        _ => false,
-    }
+    g.unpin_ease.is_some()
+        || match g.kind {
+            Some("break") => g.b.act != "closed" || g.b.held.is_some() || g.b.settle > 0.0,
+            Some("pump") => g.p.engaged || g.p.shell.is_some() || g.p.s > 0.0005,
+            _ => false,
+        }
+}
+/// PlayerPuppet.OnDetach / shutdown: drop cached shotgun weapon and shell component weak handles.
+pub(super) fn detach(s: &mut State) {
+    let g = &mut s.sg;
+    g.b.weapon = WeakHandle::null();
+    g.b.held = None;
+    g.p.shell = None;
 }
 pub(super) fn diag(s: &State) -> String {
     let g = &s.sg;

@@ -13,7 +13,7 @@ namespace cvr::body {
 // about it (Camera/AnchorTranslation.hpp) and the bend tracker below follows it. The tracker had its own, 8 cm up and
 // 15 cm ahead: a head turned on the spot then moved its neck along an arc the roomscale neck did not move, the
 // difference was taken for a hinge and handed to roomscale -- after a few quick turns the capsule stood 13-18 mm off
-// the head and kept wandering (simulator, user: "сходит с орбиты своей после нескольких поворотов"). One model, as
+// the head and kept wandering across repeated turns. One model, as
 // Into the Radius 2 (its camera shifted back) and BONELAB (one skull-to-neck offset) have.
 inline constexpr float EyeAboveNeck=.10f,EyeAheadOfNeck=.09f;
 // How far a player's own eyes may sit off that model: neck travel a turn of the head explains within it is no hinge.
@@ -156,8 +156,8 @@ public:
         // every step, and near the top of the arc a 2 cm drop explains 16 cm of forward travel: the bob's descent was
         // taken out of the movement sample as a hinge and its rise gave it back, and the body's walk surged and sagged
         // with every step. A hinge grows while walking only past the bob.
-        // A HEIGHT THAT ONLY TREMBLES HANDS NOTHING TO THE HINGE (2026-11-07, user: "в конце тело дергалось вперед
-        // назад"). Near the top of the arc a fraction of a millimetre of drop explains centimetres of travel, so with the
+        // A HEIGHT THAT ONLY TREMBLES HANDS NOTHING TO THE HINGE (prevents fore-aft tremor at the top
+        // of the arc). Near the top of the arc a fraction of a millimetre of drop explains centimetres of travel, so with the
         // drop a hair above the accepted one the whole travel since the last acceptance was the hinge's, and a hair below
         // it was walking again: standing still after fast turns (the neck estimate a few mm off and a centimetre low),
         // the hinge's XY flipped by that travel at the frame rate -- 5 mm in game, up to 31 mm in the test -- and
@@ -209,7 +209,7 @@ public:
         // neck descent plus downward gaze supplies that cue; gaze alone cannot
         // bend the body, and a vertical crouch looking ahead remains a crouch.
         const float down=std::clamp(2*(y*z-w*x),-1.0f,1.0f);
-        // FROM THE LEAN INTO THE SQUAT (2026-11-07, user: "а возможен плавный переход с наклона в присед?"). Going
+        // FROM THE LEAN INTO THE SQUAT (smooth transition from forward lean into squat). Going
         // lower than a reach, the knees take over: the inferred hinge gives way as the drop nears the squat's depth and
         // is gone there. It used to stand at 55-70 degrees until the physical crouch came on and was then dropped in a
         // frame -- the torso stood up and the hips jumped from half a metre behind the head to under it. A function of

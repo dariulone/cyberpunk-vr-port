@@ -838,7 +838,11 @@ fn multi_sale(m: &mut Menu, p: &Handle, snap: &Rc<Snapshot>, visit: &(Handle, Ha
         "tradeMarkNone",
     );
     let total_text = gd::fmt_g(total);
-    let (ru, en) = if armed { (format!("ПОДТВЕРДИТЬ ПРОДАЖУ ({count})"), format!("CONFIRM SALE ({count})")) } else { (format!("ПРОДАТЬ ВЫБРАННОЕ  €$ {total_text}"), format!("SELL SELECTED  €$ {total_text}")) };
+    let label = if armed {
+        format!("{} ({count})", tr("ПОДТВЕРДИТЬ ПРОДАЖУ", "CONFIRM SALE"))
+    } else {
+        format!("{}  €$ {total_text}", tr("ПРОДАТЬ ВЫБРАННОЕ", "SELL SELECTED"))
+    };
     let v2 = visit.clone();
     action(
         m,
@@ -846,8 +850,8 @@ fn multi_sale(m: &mut Menu, p: &Handle, snap: &Rc<Snapshot>, visit: &(Handle, Ha
         900.0,
         1110.0,
         850.0,
-        &ru,
-        &en,
+        &label,
+        &label,
         Rc::new(move |m: &mut Menu, _| {
             if m.gp.trade.pending.is_some() {
                 return;

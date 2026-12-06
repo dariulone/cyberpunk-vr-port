@@ -27,6 +27,9 @@
 //!   god                       the player invulnerable and immortal (GodModeSystem)
 //!   wanted [0-5]              the police's heat at that many stars (3 by default; 0 calls them off)
 //!   activator <1|0>           the player's TriggerActivator on / off (off: no trigger object, the resize guard's case)
+//!   gun throw vx vy vz [wx wy wz] | gun catch [left|right] | gun mode 0|1 | gun
+//!                             the held gun thrown with that velocity and spin (gun_flight.rs), caught by that hand
+//!                             wherever it is, the grip-hold mode, the flight's state
 use crate::script_call::Value;
 use std::cell::Cell;
 
@@ -74,6 +77,26 @@ fn run(line: &str) {
     let (cmd, rest) = line.split_once(' ').map_or((line, ""), |(c, r)| (c, r.trim()));
     match cmd {
         "ping" => cvr_host::log!("[dev] pong\n"),
+        "gun" => {
+            let answer = super::gun_flight::dev(rest);
+            cvr_host::log!("[dev] gun: {answer}\n");
+        }
+        "holsters" => {
+            let answer = if rest.trim() == "drawn" { super::holster::dev_drawn(1) } else { super::holster::dev(rest) };
+            cvr_host::log!("[dev] holsters: {answer}\n");
+        }
+        "smoke" => {
+            let answer = super::smoke::dev(rest);
+            cvr_host::log!("[dev] smoke: {answer}\n");
+        }
+        "magwell" => {
+            let answer = if rest.trim() == "state" { super::reload::dev_mag_state() } else if rest.trim() == "base" { super::reload_mag::dev_base() } else if let Some(r) = rest.trim().strip_prefix("oldpush") {
+                let on = r.trim() == "on";
+                super::reload_mag::OLD_PUSH.store(on, std::sync::atomic::Ordering::Relaxed);
+                format!("the open hand's push at the base: {}", if on { "AS BEFORE (a 12 mm disc, 1 cm deep)" } else { "the magazine's footprint, 3 cm deep" })
+            } else if let Some(r) = rest.strip_prefix("drop") { super::reload_mag::dev_drop(r) } else { super::reload_mag::dev_well(rest) };
+            cvr_host::log!("[dev] magwell: {answer}\n");
+        }
         "vendor" => {
             super::menu_vendor::dev_vendor(rest);
             cvr_host::log!("[dev] vendor '{rest}': walking\n");
@@ -145,6 +168,24 @@ fn run(line: &str) {
             cvr_rig::vrik::reach_dev::set(on);
             cvr_host::log!("[dev] reach: {on}\n");
         }
+        "vrik" => {
+            let mode: i32 = rest.parse().unwrap_or(4);
+            let _ = super::belt::native::<()>("SetVRBindMode", &[Value::Int32(mode)]);
+            cvr_host::log!("[dev] vrik: mode={mode}\n");
+        }
+        "twohand" => {
+            if rest == "capture" {
+                let _ = super::belt::native::<()>("VRTwoHandCapture", &[]);
+                cvr_host::log!("[dev] twohand: capture requested\n");
+            } else {
+                let st = super::belt::native::<i32>("VRTwoHandStatus", &[]).unwrap_or(-1);
+                cvr_host::log!("[dev] twohand: status={st}\n");
+            }
+        }
+        "weaponshape" => {
+            let ans = super::loose_hands::dump_weapon_shape(rest);
+            cvr_host::log!("[dev] weaponshape: {ans}\n");
+        }
         "hand" => {
             // the controls' handedness switched as the settings switch it (VRSetLeftHanded)
             let left = rest == "left";
@@ -209,6 +250,24 @@ fn run(line: &str) {
             // the player's TriggerActivator toggled (off: its trigger object released, as before it is registered)
             cvr_host::log!("[dev] activator {rest}: {}\n", toggle_activator(rest != "0"));
         }
+        "save_dev" => {
+            cvr_host::log!("[dev] save_dev: {}\n", super::menu_save::dev_action(rest));
+        }
+        "map" => {
+            cvr_host::log!("[dev] map: {}\n", super::menu_map::dev(rest));
+        }
+        "gsettings" => {
+            cvr_host::log!("[dev] gsettings: {}\n", super::menu_gsettings::dev(rest));
+        }
+        "sprint" => {
+            cvr_host::log!("[dev] sprint: {}\n", cvr_rig::vrik::xinput::dev_sprint(rest));
+        }
+        "range" => {
+            cvr_host::log!("[dev] range: {}\n", super::shooting_range::dev(rest));
+        }
+        "range_probe" => {
+            cvr_host::log!("[dev] range_probe: {}\n", range_probe());
+        }
         "nr" => {
             // DLSS 5 neural rendering switched as the STEREO page's checkbox does; "nr" alone only reports
             if !rest.is_empty() {
@@ -218,6 +277,85 @@ fn run(line: &str) {
         }
         _ => cvr_host::log!("[dev] unknown command '{line}'\n"),
     }
+}
+
+/// Probe H10 Megabuilding 2nd Amendment Shooting Range world coordinates, facts, door, targets, and booth workspots.
+fn range_probe() -> String {
+    use super::lobby_rtti::{self as rt, Val, A};
+    let pl = super::belt::player();
+    if pl.is_null() {
+        return "no player".into();
+    }
+    let Some(entity) = rt::call(&pl, "GetEntityID", &[]) else { return "no eid".into() };
+    let qs = super::game_system("GetQuestsSystem");
+    let fact = |name: &str| {
+        rt::call(&qs, "GetFact", &[A::Name(red4ext_abi::cname::CName::hashed(name).0)])
+            .and_then(|v| Val::of(&v).num())
+            .map_or(-1, |x| x as i64)
+    };
+    let mut out = format!(
+        "facts(mq011_active={} mq011_done={} mq011_over={})",
+        fact("mq011_active"),
+        fact("mq011_done"),
+        fact("mq011_shooting_over")
+    );
+    let g = rt::game();
+    let names = [
+        "#q001_dvc_wilson_range_door",
+        "#mq011_target_000",
+        "#mq011_target_001",
+        "#mq011_target_002",
+        "#mq011_target_003",
+        "#mq011_target_004",
+        "#mq011_target_005",
+        "#mq011_dvc_lcd_screen_timer",
+        "#mq011_dvc_lcd_screen_timer_text",
+        "#wilson_range_ws_shooting_pos_000",
+        "#wilson_range_ws_shooting_pos_001",
+        "#mq011_tr_shooting_position",
+        "#mq011_tr_outside_quest_area",
+        "#mq011_tr_block_shooting_range_end",
+        "#mq011_tr_disable_shooting_range_crowd",
+        "#mq011_pr_wilson",
+        "#wilson",
+    ];
+    for name in names {
+        let h = super::wilson_range::node_ref(name.as_bytes());
+        let Some(ref_id) = rt::global_call("ResolveNodeRefWithEntityID", &[A::P((&h as *const u64).cast()), A::P(entity.as_ptr().cast())]) else {
+            continue;
+        };
+        if let Some((found, outs)) = rt::static_outs(
+            "GameInstance",
+            "GetNodeTransform",
+            &[A::P((&g as *const crate::script_call::GameInstance).cast()), A::P(ref_id.as_ptr().cast())],
+        ) {
+            if found.is_some_and(|f| Val::of(&f).bool()) {
+                if let Some(t) = outs.into_iter().next() {
+                    // SAFETY: Transform is [pos: Vector4, rot: Quaternion] (32 bytes).
+                    let raw = unsafe { *(t.as_ptr() as *const [f32; 8]) };
+                    out.push_str(&format!(
+                        " | {name}=({:.2},{:.2},{:.2}) q=({:.2},{:.2},{:.2},{:.2})",
+                        raw[0], raw[1], raw[2], raw[4], raw[5], raw[6], raw[7]
+                    ));
+                }
+            }
+        }
+        // Also inspect door entity & DoorControllerPS if resolved!
+        if name == "#q001_dvc_wilson_range_door" {
+            let eid_val = unsafe { *(ref_id.as_ptr() as *const u64) };
+            if let Ok(ent) = super::find_entity(eid_val) {
+                if !ent.is_null() {
+                    let ps = rt::obj(&ent, "GetDevicePS", &[]);
+                    let locked = rt::call(&ps, "IsLocked", &[]).map(|v| Val::of(&v).bool());
+                    let open = rt::call(&ps, "IsOpen", &[]).map(|v| Val::of(&v).bool());
+                    let sealed = rt::call(&ps, "IsSealed", &[]).map(|v| Val::of(&v).bool());
+                    let powered = rt::call(&ps, "IsPowered", &[]).map(|v| Val::of(&v).bool());
+                    out.push_str(&format!(" DOOR_PS(locked={locked:?} open={open:?} sealed={sealed:?} powered={powered:?})"));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// An additive CarryCapacity modifier of `kg` on the player (not saved: AddModifier, not AddSavedModifier), the weight

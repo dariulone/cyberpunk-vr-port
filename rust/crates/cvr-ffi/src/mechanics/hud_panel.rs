@@ -26,6 +26,7 @@ struct Phone {
     scanner: bool,
     window_origin: bool,
     interaction: bool,
+    left_pad: bool,
     was_active: Option<bool>,
 }
 struct Subtitle {
@@ -66,9 +67,11 @@ static FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 static FOUND_PENDING: Mutex<Option<String>> = Mutex::new(None);
 
 /// The HUD controllers whose roots get a crop of their own.
-const PHONE_CLASSES: [&str; 11] = [
+const PHONE_CLASSES: [&str; 13] = [
     "NewHudPhoneGameController",
     "HudPhoneGameController",
+    "HotkeysWidgetController",
+    "HotkeyConsumableWidgetController",
     "gameuiInteractionsHubGameController",
     "gameuiPanzerHUDGameController",
     "gameuiBriefingGameController",
@@ -181,10 +184,16 @@ fn hand_over(s: &State) -> R<bool> {
     let mut all = true;
     for root in &s.gaze {
         let parent = h(root, "GetParentWidget", &[])?;
+        if parent.is_null() {
+            continue;
+        }
         all = panel_root(root.clone(), parent, Handle::null(), 8, 0.0) && all;
     }
     for phone in &s.phones {
-        let flags = phone.scanner as i32 + 2 * phone.window_origin as i32 + 4 * phone.interaction as i32;
+        let flags = phone.scanner as i32
+            + 2 * phone.window_origin as i32
+            + 4 * phone.interaction as i32
+            + 16 * phone.left_pad as i32;
         all = panel_root(phone.root.clone(), phone.window.clone(), phone.info.clone(), flags, phone.padding as f32) && all;
     }
     for subtitle in &s.subtitles {
@@ -208,10 +217,10 @@ fn scan(s: &mut State, layer: &Handle) -> R<()> {
         let class = CName(m::<u64>(&controller, "GetClassName", &[])?);
         super::hud_hints::found(class, &controller);
         if class == CName::hashed("CrosshairGameControllerPersistentDot") || class == CName::hashed("BraindanceGameController") {
-            // Laid out about the screen's middle, as the dot is: both are moved onto the gaze (a missing root is no
-            // entry, as table.insert of nil).
+            // Laid out about the screen's middle, as the dot is: both are moved onto the gaze (a missing or detached
+            // root is skipped so an inactive Braindance/dot controller never aborts native hand_over).
             let root = h(&controller, "GetRootWidget", &[])?;
-            if !root.is_null() {
+            if !root.is_null() && !h(&root, "GetParentWidget", &[])?.is_null() {
                 s.gaze.push(root);
             }
         } else if class == CName::hashed("SubtitlesGameController") {
@@ -240,8 +249,17 @@ fn scan(s: &mut State, layer: &Handle) -> R<()> {
             }
             // Hit and kill markers: a 1x1 root centred with anchorPoint (0,0), the markers spawned around it.
             let hit_marker = name == "TargetHitIndicatorGameController";
+            // Vertical quick-slot / phone HUD groups: expand only the left edge of the separate-window crop so VR
+            // button hints drawn to the left of each element render unclipped while every icon stays at its exact position.
+            let left_pad = matches!(
+                name,
+                "NewHudPhoneGameController"
+                    | "HudPhoneGameController"
+                    | "HotkeysWidgetController"
+                    | "HotkeyConsumableWidgetController"
+            );
             if !root.is_null()
-                && (hit_marker || name_of(&root)? == CName::hashed("Root"))
+                && (hit_marker || left_pad || name_of(&root)? == CName::hashed("Root"))
                 && !window.is_null()
                 && is_a(&window, "inkVirtualWindow")?
                 && (name != "CustomAnimationsHudGameController" || identity_root(&root)?)
@@ -264,12 +282,15 @@ fn scan(s: &mut State, layer: &Handle) -> R<()> {
                         32.0
                     } else if hit_marker {
                         160.0
+                    } else if left_pad {
+                        180.0
                     } else {
                         0.0
                     },
                     scanner: name == "gameuiScannerGameController",
                     window_origin: name == "scannerDetailsGameController" || name == "hudSniperNestController" || hit_marker,
                     interaction: name == "gameuiInteractionsHubGameController",
+                    left_pad,
                     was_active: None,
                 });
             }
@@ -330,8 +351,11 @@ fn upkeep_phone(phone: &mut Phone) -> R<bool> {
     if size[0] > 0.0 && size[1] > 0.0 && size[0] <= 16384.0 && size[1] <= 16384.0 {
         let bounds = read_field(&phone.info, "size")?;
         let padding = phone.padding;
-        let (mut x, mut y) = (-padding, -padding);
-        let (mut width, mut height) = (size[0] + padding * 2.0, size[1] + padding * 2.0);
+        let (mut x, mut y, mut width, mut height) = if phone.left_pad {
+            (-padding, 0.0, size[0] + padding, size[1])
+        } else {
+            (-padding, -padding, size[0] + padding * 2.0, size[1] + padding * 2.0)
+        };
         if phone.window_origin {
             // The root's offset within its source window is part of the crop.
             let origin = child_position(&phone.window, &phone.root)?;
@@ -364,10 +388,20 @@ fn upkeep_phone(phone: &mut Phone) -> R<bool> {
                         && (origin[1] + a[1] + b[1]).abs() < 16384.0 =>
                 {
                     let (px, py) = (origin[0] + a[0] + b[0], origin[1] + a[1] + b[1]);
-                    x = origin[0].min((px - 32.0).floor());
-                    y = origin[1].min((py - 32.0).floor());
-                    width = (origin[0] + size[0]).max((px + sz[0] + 32.0).ceil()) - x;
-                    height = (origin[1] + size[1]).max((py + sz[1] + 32.0).ceil()) - y;
+                    let cx = (px + sz[0] * 0.5).floor();
+                    let cy = (py + sz[1] * 0.5).floor();
+                    let mut half_w = (sz[0] * 0.5 + 32.0).max(cx - origin[0]).max(origin[0] + size[0] - cx);
+                    let mut half_h = (sz[1] * 0.5 + 32.0).max(cy - origin[1]).max(origin[1] + size[1] - cy);
+                    if bounds[0] > 0.0 && bounds[1] > 0.0 && bounds[0] < 16384.0 && bounds[1] < 16384.0 {
+                        half_w = half_w.max(bounds[0] * 0.5);
+                        half_h = half_h.max(bounds[1] * 0.5);
+                    }
+                    half_w = half_w.ceil();
+                    half_h = half_h.ceil();
+                    x = cx - half_w;
+                    y = cy - half_h;
+                    width = 2.0 * half_w;
+                    height = 2.0 * half_h;
                 }
                 _ if bounds[0] > 0.0 && bounds[1] > 0.0 => {
                     [x, y] = read_field(&phone.info, "offset")?;
@@ -506,4 +540,13 @@ pub(in crate::mechanics) fn tick() {
 pub(in crate::mechanics) fn shutdown() {
     // SAFETY: a null window.
     unsafe { crate::hud_natives::panel_update(Handle::null(), false) };
+}
+/// Drop cached HUD panel widget handles without script calls before world teardown.
+pub(in crate::mechanics) fn detach() {
+    let old = {
+        let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        s.scan_second = -1;
+        (std::mem::take(&mut s.phones), std::mem::take(&mut s.subtitles), std::mem::take(&mut s.gaze))
+    };
+    drop(old);
 }

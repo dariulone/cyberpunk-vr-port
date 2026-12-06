@@ -236,7 +236,12 @@ fn first(out: *mut *mut c_void) -> *mut c_void {
     }
 }
 fn created(out: *mut *mut c_void) -> bool {
-    !first(out).is_null()
+    let pso = first(out);
+    if !pso.is_null() {
+        crate::shader_patches::invalidate_address(pso);
+        return true;
+    }
+    false
 }
 fn record(pso: *mut c_void, ps: &Bytecode, vs: &Bytecode) {
     // SAFETY: a created pipeline and its shaders.
@@ -700,15 +705,24 @@ unsafe extern "C" fn twin_free(ctx: *mut c_void) {
     // SAFETY: the box this module leaked, freed once.
     drop(unsafe { Box::from_raw(ctx.cast::<TwinFn>()) });
 }
-/// hidden_area::shaders::Register.
-fn register_twin(original: *mut c_void, code: &Bytecode, create: TwinFn) {
+/// hidden_area::shaders::Register, with the stage's patch already found (patch_of): the stage is hashed once.
+fn register_twin(original: *mut c_void, patch: PatchRef, create: TwinFn) {
     let ctx = Box::into_raw(Box::new(create)).cast::<c_void>();
-    // SAFETY: the created pipeline, the stage's bytes and a creator the registry owns until it frees it.
-    unsafe { crate::shader_patches::cvr_shader_patches_register(original, code.pShaderBytecode, code.BytecodeLength, ctx, twin_call, twin_free) };
+    // SAFETY: the box just leaked, freed once by twin_free when the creator drops (also when nothing is registered).
+    let creator = unsafe { crate::shader_patches::Creator::from_raw(ctx, twin_call, twin_free) };
+    // SAFETY: the created pipeline (or null).
+    if let Some(original) = unsafe { ID3D12PipelineState::from_raw_borrowed(&original) } {
+        crate::shader_patches::register_patch(original, patch, creator);
+    }
 }
-fn has_patch(code: &Bytecode) -> bool {
+use crate::shader_patches::PatchRef;
+/// The stage's patch (hidden_area::shaders::HasPatch, keeping what it found for the registration).
+fn patch_of(code: &Bytecode) -> Option<PatchRef> {
+    if code.pShaderBytecode.is_null() || code.BytecodeLength == 0 {
+        return None;
+    }
     // SAFETY: the shader's bytes.
-    unsafe { crate::shader_patches::cvr_shader_patches_has_patch(code.pShaderBytecode, code.BytecodeLength) }
+    crate::shader_patches::patch_of(unsafe { core::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) })
 }
 fn pipeline_created(pso: *mut c_void, cs: &Bytecode, ps: &Bytecode, vs: &Bytecode) {
     // SAFETY: the created pipeline and its shaders.
@@ -728,17 +742,16 @@ fn pipeline_created(pso: *mut c_void, cs: &Bytecode, ps: &Bytecode, vs: &Bytecod
 #[allow(clippy::too_many_arguments)]
 fn stream_twins(r: &'static Runtime, device: *mut c_void, desc: *const Desc, pso: *mut c_void, cs: &Bytecode, ps: &Bytecode, vs: &Bytecode, compute: bool) {
     pipeline_created(pso, cs, ps, vs);
-    let vertex_patch = !compute && !has_patch(ps) && has_patch(vs);
-    let patched = if compute {
-        cs
-    } else if vertex_patch {
-        vs
+    let (patch, vertex_patch) = if compute {
+        let Some(p) = patch_of(cs) else { return };
+        (p, false)
+    } else if let Some(p) = patch_of(ps) {
+        (p, false)
+    } else if let Some(p) = patch_of(vs) {
+        (p, true)
     } else {
-        ps
-    };
-    if !has_patch(patched) {
         return;
-    }
+    };
     // SAFETY: the caller's description, parsed into an owned copy.
     let Some(d) = (unsafe { desc.as_ref() }) else { return };
     // SAFETY: the description's stream.
@@ -753,30 +766,26 @@ fn stream_twins(r: &'static Runtime, device: *mut c_void, desc: *const Desc, pso
     if stage == usize::MAX {
         return;
     }
-    register_twin(pso, patched, crate::pso_twins::stream_creator(r.original_stream, device as usize, owned, stage, vertex_patch));
+    register_twin(pso, patch, crate::pso_twins::stream_creator(r.original_stream, device as usize, owned, stage, vertex_patch));
 }
 /// The graphics pipeline's twin: the patched pixel shader (with the fixed vertex twin) or the patched vertex shader.
 fn graphics_twins(r: &'static Runtime, device: *mut c_void, desc: *const Graphics, pso: *mut c_void) {
     // SAFETY: the caller's description.
     let Some(d) = (unsafe { desc.as_ref() }) else { return };
     pipeline_created(pso, &Bytecode::default(), &d.PS, &d.VS);
-    let pixel = has_patch(&d.PS);
-    if !pixel && !has_patch(&d.VS) {
-        return;
-    }
+    let pixel_patch = patch_of(&d.PS);
+    let pixel = pixel_patch.is_some();
+    let Some(patch) = pixel_patch.or_else(|| patch_of(&d.VS)) else { return };
     // SAFETY: the description copied with its parts.
     let owned = unsafe { crate::pipeline_stream::own_graphics(d) };
-    let patched = if pixel { d.PS } else { d.VS };
-    register_twin(pso, &patched, crate::pso_twins::graphics_creator(r.original_graphics, device as usize, pixel, owned));
+    register_twin(pso, patch, crate::pso_twins::graphics_creator(r.original_graphics, device as usize, pixel, owned));
 }
 /// The compute pipeline's twin: the patched compute shader in the caller's description, copied as it was.
 fn compute_twins(r: &'static Runtime, device: *mut c_void, desc: *const Compute, pso: *mut c_void) {
     // SAFETY: the caller's description.
     let Some(d) = (unsafe { desc.as_ref() }) else { return };
     pipeline_created(pso, &d.CS, &Bytecode::default(), &Bytecode::default());
-    if !has_patch(&d.CS) {
-        return;
-    }
+    let Some(patch) = patch_of(&d.CS) else { return };
     // SAFETY: a bitwise copy, as the .cpp's capture by value was.
     let base = unsafe { core::ptr::read(d) };
     // A reference of the twin's own on the root signature (the copy borrows it; the twin is created later, at a bind).
@@ -784,7 +793,7 @@ fn compute_twins(r: &'static Runtime, device: *mut c_void, desc: *const Compute,
     let device = device as usize;
     register_twin(
         pso,
-        &d.CS,
+        patch,
         Box::new(move |code: &[u8]| {
             let _root = &root; // held as long as the creator
             // SAFETY: a bitwise copy of the captured description.

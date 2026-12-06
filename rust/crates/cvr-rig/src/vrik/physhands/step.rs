@@ -210,6 +210,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
     TRACK_WAS = track_was;
     let holding = super::heldbody::holding_mask();
     let tick = tick_ms();
+    super::held_shape::begin_step();
     update_player_pace();
     loose_cap(&s);
     let step_dt = if dt > 1e-4 { dt } else { 1.0 / 60.0 };
@@ -224,6 +225,14 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
     // body it is already in, PhysX throws the hand out of it
     {
         let armed = weapon_equipped();
+        let armed_or_carried = weapon_held_any();
+        let two_hand = two_hand_active();
+        if two_hand
+            || super::body::hand_collision_suppressed(0)
+            || super::body::hand_collision_suppressed(1)
+        {
+            super::held_shape::clear_give_for_two_hand();
+        }
         for side in 0..2 {
             let now = scripted(side);
             if now != scripted_on[side] {
@@ -272,7 +281,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
             }
         }
         for side in 0..2 {
-            let want = self_bits_ready && s.self_ != 0 && !armed && !actor[side].is_null() && simulating[side];
+            let want = self_bits_ready && s.self_ != 0 && !armed_or_carried && !actor[side].is_null() && simulating[side];
             let was = self_on[side];
             if !want {
                 self_on[side] = false;
@@ -293,6 +302,8 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
         if LAST_ENTITY_VALID && d2 > TELEPORT_STEP * TELEPORT_STEP {
             PUT_UNTIL = tick + TELEPORT_PUT_MS;
             PUT_FROM = tick;
+            // Drop any static near-list pointers from the old sector immediately on teleport.
+            super::near::clear_near();
             cvr_host::vlog!(
                 "[physhands] the player moved {:.2} m in a step (a teleport): the hands are put where tracking is for {} ms or while it still jumps\n",
                 d2.sqrt(),
@@ -488,14 +499,15 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
             WORLD_OFF_AT[side] = tick;
         }
         WORLD_WAS[side] = on_world[side];
-        let press_fresh = grip && !grip_spent[side] && tick.wrapping_sub(GRIP_PRESS_AT[side]) < 600;
-        let caught = grip && !grip_spent[side] && !weapon_equipped() && on_world[side] && CATCHABLE[side] && tick - WORLD_FROM[side] < 150 && GRIP_PRESS_AT[side] + 150 < WORLD_FROM[side];
+        let two_hand = two_hand_active();
+        let press_fresh = !two_hand && grip && !grip_spent[side] && tick.wrapping_sub(GRIP_PRESS_AT[side]) < 600;
+        let caught = !two_hand && grip && !grip_spent[side] && !weapon_equipped() && on_world[side] && CATCHABLE[side] && tick - WORLD_FROM[side] < 150 && GRIP_PRESS_AT[side] + 150 < WORLD_FROM[side];
         let body_now = global_pose(actor[side]);
-        self::grab_step(side, &s, &origin, &mut to, &body_now, hold_grip, press_fresh, holding, dt, tick);
-        if !hold_grip && climb_on[side] {
+        self::grab_step(side, &s, &origin, &mut to, &body_now, hold_grip && !two_hand, press_fresh, holding, dt, tick);
+        if (!hold_grip || two_hand) && climb_on[side] {
             climb_on[side] = false;
             cvr_host::vlog!("[physhands] {} hand lets go (the grip opened 150 ms ago)\n", if side == 1 { "right" } else { "left" });
-        } else if !grab_on[side] && !climb_on[side] && (press_fresh || caught) && s.climb != 0 && holding & (1 << side) == 0 {
+        } else if !two_hand && !grab_on[side] && !climb_on[side] && (press_fresh || caught) && s.climb != 0 && holding & (1 << side) == 0 {
             let feature = hold_feature(side, &body_now, &origin);
             if feature != Feature::None {
                 for k in 0..3 {
@@ -568,7 +580,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
             sent_valid[side] = false;
             HAD_EDGE_DRIVE[side] = edge_drive;
         }
-        if s.arm_reach != 0 && !edge_drive && !climb_on[side] && !grab_on[side] {
+        if s.arm_reach != 0 && !two_hand && !edge_drive && !climb_on[side] && !grab_on[side] {
             arm_reach(side, &mut to, &origin, tick, &s);
         }
         if edge_drive {
@@ -578,6 +590,26 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
         // where the last step sent the body: a free body ended that step there, so its distance from it is what held it
         let prev_sent = [sent[side][4], sent[side][5], sent[side][6]];
         let had_sent = sent_valid[side];
+        // THE GUN IN THE OTHER HAND, AS IT IS (held_shape.rs): solved BEFORE other_hand_out so the gun's
+        // sweep sees the true un-clipped tracking trajectory (never decaying behind hand-vs-hand clipping
+        // or jumping into the gun when HANDS_THROUGH releases).
+        if !put && !climb_on[side] && !grab_on[side] && !super::body::placed_by_script(side) {
+            if let Some(gh) = super::held_shape::holder().filter(|g| *g != side) {
+                let mut gun_step = [player_pace[0] * step_dt, player_pace[1] * step_dt, player_pace[2] * step_dt];
+                if track_is_valid[gh] && TRACK_WAS_VALID[gh] {
+                    let m2: f32 = (0..3).map(|k| (track_is[gh][k] - TRACK_WAS[gh][k]) * (track_is[gh][k] - TRACK_WAS[gh][k])).sum();
+                    if m2 < 0.5 * 0.5 {
+                        for k in 0..3 {
+                            gun_step[k] = track_is[gh][k] - TRACK_WAS[gh][k];
+                        }
+                    }
+                }
+                super::held_shape::keep_off(side, &body_now, &mut to, &gun_step, step_dt);
+            }
+        }
+        // Target after held_shape's gun collision and before hand-vs-hand clipping: used by `by_other` so
+        // solid gun contact does not false-trigger HANDS_THROUGH while hand-vs-hand overlap still does.
+        let mut pre_other_p = to.p;
         // THE OTHER HAND THIS ONE PRESSES ON: tracking's way into it taken out of where the body is sent, as a wall's is
         // -- so a hand pushed at the other stops on it and the other, held still, is not shoved. AGAINST THE OTHER HAND'S
         // TRACKING, not the player's pace: a move both hands make together is no press; the pace stays the fallback.
@@ -609,6 +641,17 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
                             to.p[k] += w[k] * past;
                         }
                     }
+                }
+            }
+        }
+        // the gun this hand holds pushed by the other hand: the hand gives way with it (held_shape.rs); its target before
+        // that is where the gun is met
+        super::held_shape::note_target(side, &to);
+        if !put {
+            if let Some(push) = super::held_shape::holder_push(side, step_dt) {
+                for k in 0..3 {
+                    to.p[k] += push[k];
+                    pre_other_p[k] += push[k];
                 }
             }
         }
@@ -648,9 +691,9 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
             // one leant off the other, running or turning the head it jumped about (a palm over the other forearm: 70 mm
             // off tracking, 20 jumps of over 30 mm in 6 s; with the hands not meeting, 1 mm) (2026-11-29).
             let other = 1 - side;
-            // against tracking itself, not the target sent: the meeting already takes the other hand out of that one; and
-            // the world's own statics only (`held` and on_world count the met hand as world)
-            let raw_gap = if track_is_valid[side] { (0..3).map(|k| (track_is[side][k] - now.p[k]) * (track_is[side][k] - now.p[k])).sum::<f32>().sqrt() } else { 0.0 };
+            // against the target before hand-vs-hand clipping (with held_shape's gun collision kept, so pushing
+            // solidly against a held gun does not trigger HANDS_THROUGH); the world's own statics only
+            let raw_gap = if track_is_valid[side] { (0..3).map(|k| (pre_other_p[k] - now.p[k]) * (pre_other_p[k] - now.p[k])).sum::<f32>().sqrt() } else { 0.0 };
             let meets_other = hands_meet_on || gun_meet_on[other];
             let by_other = raw_gap.is_finite()
                 && raw_gap > 0.03
@@ -1157,9 +1200,17 @@ pub unsafe fn after_fetch(sc: P) {
     STEPS_SEEN.fetch_add(1, Relaxed);
     super::worker::signal_stepped();
     // One shared static slice, even if climbing is the only consumer (finger conformance off).
+    // When both hands are parked (drone/camera/cutscene/menu/ladder), drop the static list right away so raw
+    // PxHeightField/PxTriangleMesh pointers from streamed-out sectors never survive until hands rearm.
     let s = settings::current();
     if (s.fingers != 0 || s.climb != 0) && px::penetration().is_some() && (st.valid[0] || st.valid[1]) {
+        let front = super::near::NEAR_FRONT.load(Acquire);
+        if (0..=1).contains(&front) && super::near::near_lists[front as usize].origin != origin {
+            super::near::clear_near();
+        }
         super::near::near_slice(sc, &origin);
+    } else {
+        super::near::clear_near();
     }
     if st.valid[0] || st.valid[1] {
         super::loose::loose_slice(sc, &origin);

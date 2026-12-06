@@ -192,12 +192,16 @@ fn patch_fast_note(kind: i32) {
     // ...and not while a takeover's lens is still being looked for (the lens is reached through the entity, which any
     // component of it reaches) -- unless the camera is claimed, which needs no hunt.
     // SAFETY: the C++ half's global.
-    if remote_cam_on() && unsafe { g_lensComp.load(Relaxed) } == 0 && device().load(Relaxed) == 0 {
+    let lens = unsafe { g_lensComp.load(Relaxed) };
+    let dev = device().load(Relaxed);
+    if remote_cam_on() && lens == 0 && dev == 0 {
         return;
     }
     // SAFETY: as above.
     let (m, v) = unsafe { (g_camObjMain.load(Relaxed), g_camObjVrcam.load(Relaxed)) };
-    let d = device().load(Relaxed);
+    // Keep the bound takeover lens in the fast-path allowlist even before CAM_OBJ_DEVICE is latched, so PatchCamera
+    // never fast-rejects the recon drone's cameraComponent.
+    let d = if dev != 0 { dev } else if remote_cam_on() { lens } else { 0 };
     if m == 0 || (second_view && v == 0) {
         return;
     }
@@ -320,7 +324,12 @@ pub extern "C" fn cvr_classify_patch_camera_owner(owner: *mut c_void) -> i32 {
             cvr_patch_fast_disarm();
             diag(&CyberpunkVR_DebugVrcamCamRejects);
         }
-        if device_cam_follow() && obj == device().load(Relaxed) {
+        let dev = device().load(Relaxed);
+        let lens = g_lensComp.load(Relaxed);
+        if device_cam_follow() && ((dev != 0 && obj == dev) || (remote_cam_on() && lens != 0 && obj == lens)) {
+            if dev == 0 {
+                device().store(obj, Relaxed);
+            }
             diag(&CyberpunkVR_DebugPatchCamDevice);
             cvr_stamp_device_cam();
             return 3;

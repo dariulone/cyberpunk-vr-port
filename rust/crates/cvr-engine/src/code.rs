@@ -14,8 +14,8 @@ extern "C" {
     fn cvr_seh_call3(f: usize, a: *mut c_void, b: *mut c_void, c: *mut c_void, result: *mut u8) -> i32;
     fn cvr_seh_call4p(f: usize, a: *mut c_void, b: *mut c_void, c: *mut c_void, d: *mut c_void, result: *mut *mut c_void) -> i32;
     fn cvr_seh_call4x(f: usize, a: u64, b: u64, c: u64, d: u64, rax: *mut u64, xmm0: *mut u64) -> i32;
-    fn cvr_seh_call6p(f: usize, a: *mut c_void, b: *mut c_void, c: *mut c_void, d: *mut c_void, e: *mut c_void, g: *mut c_void, result: *mut *mut c_void) -> i32;
-    fn cvr_seh_call10x(f: usize, args: *const u64, rax: *mut u64, xmm0: *mut u64) -> i32;
+    fn cvr_seh_call6p_trap(f: usize, args: *const *mut c_void, result: *mut *mut c_void, trap: *mut crate::seh::CallTrap) -> i32;
+    fn cvr_seh_call10x_trap(f: usize, args: *const u64, rax: *mut u64, xmm0: *mut u64, trap: *mut crate::seh::CallTrap) -> i32;
     fn cvr_seh_cmpxchg32(target: *mut i32, exchange: i32, comparand: i32, found: *mut i32) -> i32;
     fn cvr_seh_add_ref(object: *mut c_void) -> i32;
 }
@@ -62,8 +62,10 @@ pub unsafe fn guarded_call10x(f: usize, args: [u64; 10]) -> Option<(u64, u64)> {
         return None;
     }
     let (mut rax, mut xmm0) = (0u64, 0u64);
-    // SAFETY: the caller vouches for the function and its arguments; the adapter catches a fault.
-    (unsafe { cvr_seh_call10x(f, args.as_ptr(), &mut rax, &mut xmm0) } != 0).then_some((rax, xmm0))
+    let mut trap = crate::seh::CallTrap::new();
+    let guard = unsafe { crate::seh::TrapGuard::new(&mut trap) };
+    // SAFETY: the caller vouches for the function and its arguments; the adapter + first-chance VEH trap catch a fault.
+    (unsafe { cvr_seh_call10x_trap(f, args.as_ptr(), &mut rax, &mut xmm0, guard.ptr()) } != 0).then_some((rax, xmm0))
 }
 
 /// `void *f(a, b, c, d, e, f)` at address `f`, called from inside a guarded range (seh.rs): its result (rax), or
@@ -78,8 +80,10 @@ pub unsafe fn guarded_call6(f: usize, args: [*mut c_void; 6]) -> Option<*mut c_v
     if f == 0 {
         return None;
     }
-    // SAFETY: the caller vouches for the function and its arguments; the adapter catches a fault.
-    (unsafe { cvr_seh_call6p(f, args[0], args[1], args[2], args[3], args[4], args[5], &mut result) } != 0).then_some(result)
+    let mut trap = crate::seh::CallTrap::new();
+    let guard = unsafe { crate::seh::TrapGuard::new(&mut trap) };
+    // SAFETY: the caller vouches for the function and its arguments; the adapter + first-chance VEH trap catch a fault.
+    (unsafe { cvr_seh_call6p_trap(f, args.as_ptr(), &mut result, guard.ptr()) } != 0).then_some(result)
 }
 
 /// `bool f(a, b, c)` at engine address `f`, called from inside a guarded range (seh.rs): its result, or `None`

@@ -145,6 +145,7 @@ pub(super) struct Gp {
     pub trade: super::menu_trade::TradeState,
     pub stash: super::menu_stashview::StashState,
     pub load: super::menu_load::LoadState,
+    pub save: super::menu_save::SaveState,
 }
 impl Default for Gp {
     fn default() -> Gp {
@@ -191,6 +192,7 @@ impl Default for Gp {
             trade: Default::default(),
             stash: Default::default(),
             load: Default::default(),
+            save: Default::default(),
         }
     }
 }
@@ -566,6 +568,7 @@ fn draw(m: &mut Menu, p: &Handle, p2: &Handle) {
         Some("trade") => super::menu_trade::draw(m, p, p2),
         Some("stash") => super::menu_stashview::draw(m, p, p2),
         Some("load") => super::menu_load::draw(m, p, p2),
+        Some("save") => super::menu_save::draw(m, p, p2),
         _ => {}
     }
 }
@@ -619,7 +622,24 @@ pub(super) fn leave(m: &mut Menu) {
     super::menu_trade::leave(m);
     super::menu_stashview::leave(m);
     super::menu_load::leave(m);
+    super::menu_save::leave(m);
     clear_state(m);
+}
+pub(super) fn detach(m: &mut Menu) {
+    super::menu_inventory::detach(m);
+    m.gp.cyber = Default::default();
+    m.gp.trade = Default::default();
+    m.gp.stash = Default::default();
+    m.gp.load = Default::default();
+    m.gp.save = Default::default();
+    m.gp.jobs.clear();
+    m.gp.images.clear();
+    m.gp.watch.clear();
+    m.gp.distance_widgets.clear();
+    m.gp.videos.clear();
+    m.gp.wait = None;
+    m.wait_transition = false;
+    super::menu_crafting::detach();
 }
 pub(super) fn before_build(m: &mut Menu) {
     stop_videos(m);
@@ -628,6 +648,7 @@ pub(super) fn before_build(m: &mut Menu) {
     super::menu_crafting::before_build(m);
     super::menu_stashview::before_build(m);
     super::menu_load::before_build(m);
+    super::menu_save::before_build(m);
 }
 fn hands_busy(m: &Menu) -> bool {
     m.hands.iter().any(|h| h.drag.is_some() || h.pend.is_some() || h.scroll.is_some()) || m.views.iter().any(|(_, v)| v.v.borrow().moving())
@@ -682,6 +703,7 @@ pub(super) fn update(m: &mut Menu) {
         Some("trade") => return super::menu_trade::update(m),
         Some("stash") => return super::menu_stashview::update(m),
         Some("load") => return super::menu_load::update(m),
+        Some("save") => return super::menu_save::update(m),
         _ => {}
     }
     update_rest(m);

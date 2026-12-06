@@ -246,6 +246,15 @@ pub(super) fn setting(en: &str) -> String {
                     if *kind == Kind::Str {
                         if let Some(x) = set.exact.get(&caps[k]) {
                             caps[k] = x.clone();
+                        } else {
+                            let sub_chars: Vec<char> = caps[k].chars().collect();
+                            for sf in &set.formats {
+                                let mut sub_caps = Vec::new();
+                                if matches(&sf.segs, &sub_chars, 0, &mut sub_caps) && sub_caps.len() == sf.kinds.len() {
+                                    caps[k] = fill(&sf.tr, &sub_caps);
+                                    break;
+                                }
+                            }
                         }
                     }
                 }

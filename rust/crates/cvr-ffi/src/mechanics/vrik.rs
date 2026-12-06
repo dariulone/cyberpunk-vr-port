@@ -6,15 +6,25 @@
 //! camera write (the desired world quaternion in shared [100..103], published with [151] under mode [84], made local
 //! to the player's orientation and written through the FPP camera's SetLocalOrientation, acknowledged with
 //! SetVRCamAck); the sprint animation's input zeroed; the FPP camera's pitch limits (0/0 with the mouse's Y off, else
-//! +-80); the FPP arms restored once; UpdateVRIKAnimInputs; the FPP camera's world pose (the engine's
-//! Matrix.GetTranslation/ToQuat of its local-to-world) with the player's yaw, position and orientation to
-//! SetVRPlayerYaw. The plugin's natives are called through the RTTI as the Lua called them (script_call::call_native).
+//! +-80); the FPP arms restored once; UpdateVRIKAnimInputs; the FPP camera's world pose (the translation row and the
+//! engine's Matrix.ToQuat of its local-to-world) with the player's yaw, position and orientation to SetVRPlayerYaw.
+//! The plugin's natives are called through the RTTI as the Lua called them (script_call::call_native), except the five
+//! state setters of the locomotion push, whose cvr-rig bodies are called directly (see push_locomotion).
+//!
+//! WHAT IS LOOKED UP ONCE: the pump runs every frame with a player, and it used to re-resolve the same metadata every
+//! time -- AnimationControllerComponent.SetInputFloat (a class-chain walk), Matrix.ToQuat (a class lookup and a walk of
+//! its functions), the FPP camera's pitchMax/pitchMin properties (two CClass::GetProperty calls) -- and to run
+//! Matrix.GetTranslation as a full VM call just to read the matrix's fourth row. The functions are kept on their first
+//! hit (registered for the process; a miss is asked again next frame, as before), the pitch properties per camera
+//! class (a camera of another class is looked up afresh), and the translation is read straight out of the matrix as
+//! force_fpp does. The writes and the calls themselves still happen every frame. Together with the direct setters
+//! that is some 5 lookup chains and 6 VM round trips a frame less, tens of microseconds by the reviewers' count.
 use crate::script_call::{call_handle, call_native, method, Value};
 use cvr_host::log;
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::Handle;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 struct State {
     /// The FPS lock's quarter-second clock and the value the settings last took (-1 none).
@@ -29,6 +39,9 @@ struct State {
     loco_warned: bool,
     cam_write_last_seq: f32,
     last_cam: Option<([f32; 4], [f32; 4])>,
+    /// The FPP camera's class and its pitchMax/pitchMin properties (all three as addresses): looked up for the first
+    /// camera class that has both, and used while the camera is of that class.
+    pitch_props: Option<(usize, usize, usize)>,
     reported: bool,
 }
 static STATE: Mutex<State> = Mutex::new(State {
@@ -43,6 +56,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     loco_warned: false,
     cam_write_last_seq: -1.0,
     last_cam: None,
+    pitch_props: None,
     reported: false,
 });
 /// The ToggleVRHands hotkey's state (VRIKTrackingEnabled): the diagnostic capture kept fresh while it is on.
@@ -75,13 +89,21 @@ fn request_recenter(s: &mut State) {
     }
 }
 /// The mod's pushLocomotion(): the world's time dilation and the state machine's states to the plugin.
+///
+/// The five setters (SetVRWorldTimeScale, SetVRLocomotionState, SetVRLocomotionDetailed, SetVRScannerState,
+/// SetVRPairedAnimationState) are called as their cvr-rig bodies, not through the script VM: the same values in the
+/// same order every frame, and no C++ under them, so nothing loses the VM call's SEH guard (UpdateVRIKAnimInputs and
+/// SetVRPlayerYaw, which do reach C++, stay VM calls). The natives stay registered for the startup check and the CET
+/// path. A VM-level failure of a setter used to end the push early; a direct call cannot fail, so only the blackboard
+/// reads can now.
 fn push_locomotion(player: &Handle) -> R<()> {
     use super::boards::{definition, field, get};
+    use cvr_rig::vrik::provider as rig;
     let ts = super::game_system("GetTimeSystem");
     if !ts.is_null() {
         // SAFETY: the time system, held.
         if let Some(scale) = unsafe { crate::script_call::call_float(ts.instance, "GetActiveTimeDilation") } {
-            native::<i32>("SetVRWorldTimeScale", &[Value::Float(scale)])?;
+            rig::set_world_time_scale(scale);
         }
     }
     let defs = super::boards::defs()?;
@@ -92,13 +114,14 @@ fn push_locomotion(player: &Handle) -> R<()> {
         return Ok(());
     }
     let int = |name: &str| -> R<i32> { get::<i32>(&bb, "GetInt", field(d, name)?) };
-    native::<i32>("SetVRLocomotionState", &[Value::Int32(int("Locomotion")?)])?;
-    native::<i32>("SetVRLocomotionDetailed", &[Value::Int32(int("LocomotionDetailed")?)])?;
-    native::<i32>("SetVRScannerState", &[Value::Int32(int("Vision")?)])?;
-    native::<i32>(
-        "SetVRPairedAnimationState",
-        &[Value::Int32(int("Takedown")?), Value::Int32(int("BodyCarrying")?), Value::Int32(int("BodyDisposalDetailed")?)],
-    )?;
+    let flag = |name: &str| -> bool { field(d, name).and_then(|f| get::<bool>(&bb, "GetBool", f)).unwrap_or(false) };
+    // Item #18: disable PhysHands inside elevator cabs so vertical cab travel never pulls hands away from the body.
+    cvr_rig::vrik::physhands::set_in_moving_elevator(flag("IsPlayerInsideMovingElevator") || flag("IsPlayerInsideElevator"));
+    rig::set_locomotion_state(int("Locomotion")?);
+    rig::set_locomotion_detailed(int("LocomotionDetailed")?);
+    rig::set_scanner_state(int("Vision")?);
+    let (takedown, carrying, disposal) = (int("Takedown")?, int("BodyCarrying")?, int("BodyDisposalDetailed")?);
+    rig::set_paired_animation_state(takedown, carrying, disposal);
     Ok(())
 }
 /// The mod's applyCamWrite(): local = conj(parent world) * desired world, through the camera's own setter.
@@ -136,17 +159,35 @@ fn apply_cam_write(s: &mut State, player: &Handle) -> R<()> {
     native::<()>("SetVRCamAck", &[Value::Float(s1)])?;
     Ok(())
 }
-/// The FPP camera's world pose: the engine's Matrix.GetTranslation and Matrix.ToQuat of its local-to-world.
-fn camera_world_pose(cam: &Handle) -> R<([f32; 4], [f32; 4])> {
-    let l2w = m::<[[f32; 4]; 4]>(cam, "GetLocalToWorld", &[])?;
-    let t = crate::script_call::native_class_function("Matrix", "GetTranslation").ok_or("no Matrix.GetTranslation")?;
-    let q = crate::script_call::native_class_function("Matrix", "ToQuat").ok_or("no Matrix.ToQuat")?;
-    // SAFETY: the statics with the matrix in place.
-    unsafe {
-        let pos = crate::script_call::invoke::<[f32; 4]>(core::ptr::null_mut(), t, &[Value::Ptr(l2w.as_ptr().cast())]).ok_or("GetTranslation failed")?;
-        let quat = crate::script_call::invoke::<[f32; 4]>(core::ptr::null_mut(), q, &[Value::Ptr(l2w.as_ptr().cast())]).ok_or("ToQuat failed")?;
-        Ok((pos, quat))
+/// A function kept on its first hit: `cache` holds its address once `find` returned one (a registered function lives
+/// for the process); a miss is asked again next time, as the uncached lookup was.
+fn kept_function(
+    cache: &OnceLock<usize>,
+    find: impl FnOnce() -> Option<&'static red4ext_abi::function::BaseFunction>,
+) -> Option<&'static red4ext_abi::function::BaseFunction> {
+    if let Some(&f) = cache.get() {
+        // SAFETY: a registered function, alive for the process.
+        return unsafe { (f as *const red4ext_abi::function::BaseFunction).as_ref() };
     }
+    let f = find()?;
+    let _ = cache.set(f as *const red4ext_abi::function::BaseFunction as usize);
+    Some(f)
+}
+/// The FPP camera's world pose: the translation row of its local-to-world and the engine's Matrix.ToQuat of it.
+///
+/// The position used to be the engine's Matrix.GetTranslation, a whole VM call returning the matrix's fourth row; it
+/// is read from the row directly now, as force_fpp, belt and world_touch read the same GetLocalToWorld matrix. Only its
+/// X, Y and Z are ever used (SetVRPlayerYaw, the first pump's log line, LogVRDiag). The rotation stays the engine's
+/// ToQuat, its function kept once found.
+fn camera_world_pose(cam: &Handle) -> R<([f32; 4], [f32; 4])> {
+    static TO_QUAT: OnceLock<usize> = OnceLock::new();
+    let l2w = m::<[[f32; 4]; 4]>(cam, "GetLocalToWorld", &[])?;
+    let q = kept_function(&TO_QUAT, || crate::script_call::native_class_function("Matrix", "ToQuat")).ok_or("no Matrix.ToQuat")?;
+    let pos = l2w[3];
+    // SAFETY: the static with the matrix in place.
+    let quat = unsafe { crate::script_call::invoke::<[f32; 4]>(core::ptr::null_mut(), q, &[Value::Ptr(l2w.as_ptr().cast())]) }
+        .ok_or("ToQuat failed")?;
+    Ok((pos, quat))
 }
 
 fn pump(s: &mut State, dt: f64) -> R<()> {
@@ -178,8 +219,11 @@ fn pump(s: &mut State, dt: f64) -> R<()> {
         log!("[VRIK] locomotion state unavailable -- sprint crouch gate off\n");
     }
     let _ = apply_cam_write(s, &player);
-    // The sprint animation's input zeroed every frame (the state machine re-asserts it on sprint entry).
-    if let Some(f) = crate::script_call::static_function("AnimationControllerComponent", "SetInputFloat") {
+    // The sprint animation's input zeroed every frame (the state machine re-asserts it on sprint entry). The static is
+    // first looked up here, past the player check, so the scripts are loaded and it is the static (not the class's
+    // private member of the same name) that is kept.
+    static SET_INPUT_FLOAT: OnceLock<usize> = OnceLock::new();
+    if let Some(f) = kept_function(&SET_INPUT_FLOAT, || crate::script_call::static_function("AnimationControllerComponent", "SetInputFloat")) {
         // SAFETY: the static with the player held.
         unsafe {
             crate::script_call::invoke::<()>(core::ptr::null_mut(), f, &[Value::Handle(&player), Value::U64(CName::hashed("sprint").0), Value::Float(0.0)])
@@ -188,14 +232,42 @@ fn pump(s: &mut State, dt: f64) -> R<()> {
     // SAFETY: the player, held.
     let cam = unsafe { call_handle(player.instance, "GetFPPCameraComponent", &[]) }.unwrap_or_else(Handle::null);
     if !cam.is_null() {
-        let (max, min) = if s.mouse_disable { (0.0f32, 0.0f32) } else { (80.0, -80.0) };
-        // SAFETY: the camera's Float properties.
-        unsafe {
-            if let Some(p) = crate::script_call::property(cam.instance, "pitchMax") {
-                *(p as *mut f32) = max;
+        extern "C" {
+            fn cvr_cpp_device_cam_active() -> bool;
+        }
+        // SAFETY: plain engine-state query exported by cvr-render/cpp_services.rs.
+        let dev_cam = unsafe { cvr_cpp_device_cam_active() };
+        let (max, min) = if s.mouse_disable && !dev_cam { (0.0f32, 0.0f32) } else { (80.0, -80.0) };
+        // SAFETY: the live camera, held.
+        let class = unsafe { red4ext_abi::rtti::object_class(cam.instance) }.map_or(0, |c| c as *const red4ext_abi::rtti::Class as usize);
+        match s.pitch_props {
+            Some((kept, pmax, pmin)) if kept == class && class != 0 => {
+                use red4ext_abi::function::Property;
+                // SAFETY: the two Float properties of this camera's class, kept from the lookup below, at the instance
+                // (CProperty::GetValuePtr, as script_call::property takes them).
+                unsafe {
+                    *(*(pmax as *const Property)).value_ptr::<f32>(cam.instance) = max;
+                    *(*(pmin as *const Property)).value_ptr::<f32>(cam.instance) = min;
+                }
             }
-            if let Some(p) = crate::script_call::property(cam.instance, "pitchMin") {
-                *(p as *mut f32) = min;
+            _ => {
+                // SAFETY: the camera's Float properties.
+                unsafe {
+                    if let Some(p) = crate::script_call::property(cam.instance, "pitchMax") {
+                        *(p as *mut f32) = max;
+                    }
+                    if let Some(p) = crate::script_call::property(cam.instance, "pitchMin") {
+                        *(p as *mut f32) = min;
+                    }
+                }
+                // Kept only when the class has both (a miss keeps taking the path above, its audit line included).
+                if class != 0 {
+                    // SAFETY: the class read above, registered for the process.
+                    let c = unsafe { &*(class as *const red4ext_abi::rtti::Class) };
+                    if let (Some(pmax), Some(pmin)) = (c.property_named("pitchMax"), c.property_named("pitchMin")) {
+                        s.pitch_props = Some((class, pmax as *const _ as usize, pmin as *const _ as usize));
+                    }
+                }
             }
         }
     }

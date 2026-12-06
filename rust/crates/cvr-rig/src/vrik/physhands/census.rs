@@ -278,7 +278,15 @@ pub unsafe fn sample(a: P, mut kind_of: i32) {
 /// of the player's groups has is never taken. A group whose kinematic capsules are mostly fat and tall is characters'
 /// controllers: a hand would stop a hand's width short of the body, so those are not met; the thin short ones are
 /// limbs, and a hand stops on a limb.
+/// Pure movement-blocker collision groups (PlayerBlocker, VehicleBlocker, TankBlocker, NPCBlocker):
+/// invisible walls that keep the character controller off counters/out of bounds (such as H10 shooting range booths)
+/// while bullets pass freely through. VR hands must pass through them and meet only real physical surfaces.
+pub const BLOCKER_ONLY_BITS: u64 = (1 << 14) | (1 << 15) | (1 << 16) | (1 << 18); // 0x05c000
+
 pub fn worth_meeting(g: &GroupSeen, statics: bool) -> bool {
+    if g.group & !BLOCKER_ONLY_BITS == 0 {
+        return false;
+    }
     // THE WORLD ALONE (a holding hand, the fingers, a held thing): a group of mostly static shapes.
     if statics {
         return g.n[KIND_STATIC] > 2 * (g.n[KIND_LIGHT] + g.n[KIND_KINEMATIC] + g.n[KIND_HEAVY]) && g.n[KIND_PLAYER] == 0;
@@ -290,7 +298,7 @@ pub fn worth_meeting(g: &GroupSeen, statics: bool) -> bool {
 pub unsafe fn choose_mask(statics: bool, group: u64) -> (u64, &'static str) {
     let seen = &census.seen[..census.groups as usize];
     let player = seen.iter().filter(|g| g.n[KIND_PLAYER] != 0).fold(0u64, |a, g| a | g.group);
-    let allowed = !(3u64 << 62) & !group & !player;
+    let allowed = !(3u64 << 62) & !group & !player & !BLOCKER_ONLY_BITS;
     let mut mask = 0u64;
     let mut missed = 0;
     for g in seen {

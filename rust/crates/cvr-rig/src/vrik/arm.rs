@@ -1033,6 +1033,35 @@ pub unsafe extern "C" fn VRIK_SolveArm(
     }
 }
 
+/// A STOP HELD IN THE OTHER HAND'S FRAME (the reload's slide grip): the free hand's stop as a place and a turn in the
+/// holding hand's controller frame (its raw target and turn, VRHandRawModel / VRHandRawRot), composed in this solve with
+/// that hand's target of this same frame -- the right hand is solved before the left. Sent as a point in the model from
+/// the script, the stop was built from the holding hand's last solved frame: a head turn moves the model under both
+/// hands (the body follows the head), and the hand on the slide stayed a frame or two behind the gun it held, by how the
+/// script's ticks fell between the frames -- it shook on the slide while the head turned.
+#[derive(Clone, Copy, Debug)]
+pub struct RelStop {
+    pub holder: usize,
+    pub at: [f32; 3],
+    pub turn: Option<[f32; 4]>,
+    /// when it was sent (a stop not sent again for REL_STOP_FRESH is no longer kept)
+    pub sent: std::time::Instant,
+}
+static REL_STOP: std::sync::Mutex<[Option<RelStop>; 2]> = std::sync::Mutex::new([None, None]);
+const REL_STOP_FRESH: std::time::Duration = std::time::Duration::from_millis(150);
+/// A/B (dev `gun relstop off`): the stop left at the script's model-space point; the diagnostic still measures it.
+pub static REL_STOP_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The free hand `side`'s stop held in the hand `holder`'s frame (sent every frame while held), or none.
+pub fn set_rel_stop(side: usize, stop: Option<(usize, [f32; 3], Option<[f32; 4]>)>) {
+    if let Ok(mut g) = REL_STOP.lock() {
+        g[side.min(1)] = stop.map(|(holder, at, turn)| RelStop { holder, at, turn, sent: std::time::Instant::now() });
+    }
+}
+/// Which hand's frame `side`'s active relative stop depends on (if fresh), so the pose hook can solve that hand first.
+pub fn rel_stop_holder(side: usize) -> Option<usize> {
+    REL_STOP.try_lock().ok().and_then(|g| g[side.min(1)]).filter(|r| r.sent.elapsed() < REL_STOP_FRESH).map(|r| r.holder.min(1))
+}
+
 /// HAND STOP: a hand position resolved by physics, pushed in from script (model space); index 0 LEFT, 1 RIGHT. The
 /// target before any stop is published first, and the wrist lock replaces the hand's rotation.
 #[no_mangle]
@@ -1052,8 +1081,42 @@ pub unsafe extern "C" fn VRIK_ApplyHandStop(side: i32, target: *mut f32, handRot
     g_VRHandRawModel[s] = a3(target);
     if !handRot.is_null() {
         g_VRHandRawRot[s] = a4(handRot);
-        // the reload grip's wrist lock: the solve gets the recorded orientation instead of the controller's
-        if (!slow_physics || (claimed && !scanner)) && g_VRHandRotLockOn[s] != 0 {
+        // THE STOP HELD IN A HAND'S FRAME, composed with that hand's target of THIS frame: the other hand's (a slide held
+        // while that hand holds the gun; it is solved first) or this hand's own (a pistol hanging from its slide in this
+        // hand, pinned in this controller's frame). The script's model-space point is the hand's last frame: while the
+        // head turns the model frame moves under it, and the hand drawn there lags and jerks.
+        let rel = REL_STOP.try_lock().ok().and_then(|g| g[s]).filter(|r| r.sent.elapsed() < REL_STOP_FRESH);
+        if let Some(r) = rel {
+            let h = r.holder.min(1);
+            if (h == s || g_VRHandRawValid[h] != 0) && g_VRHandStopValid[s] != 0 {
+                let hq = g_VRHandRawRot[h];
+                let o = quat_rotate_vec(&hq, &r.at);
+                let hp = g_VRHandRawModel[h];
+                let was = g_VRHandStopModel[s];
+                let now = [hp[0] + o[0], hp[1] + o[1], hp[2] + o[2]];
+                let off = REL_STOP_OFF.load(core::sync::atomic::Ordering::Relaxed);
+                if cvr_host::log::verbose() {
+                    // a diagnostic: how far the script's own point (the hand's last frame) was from it
+                    let d = sub3(&was, &now);
+                    cvr_host::vlog!("[vrik] stop in the {} hand's frame: the script's point {:.2} mm off\n", if h == s { "own" } else { "holding" }, 1000.0 * sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+                }
+                if !off {
+                    g_VRHandStopModel[s] = now;
+                }
+                if let Some(turn) = r.turn.filter(|_| !off) {
+                    let mut q = quat_mul(&hq, &turn);
+                    quat_norm(&mut q);
+                    g_VRHandRotLock[s] = q;
+                    g_VRHandRotLockOn[s] = 1;
+                }
+            }
+        }
+        // the reload grip's wrist lock: the solve gets the recorded orientation instead of the controller's.
+        // Never allow a stale wrist-rotation lock to survive after the hand stop & reload ownership are released.
+        if !claimed && g_VRHandStopValid[s] == 0 && g_VRHandRotLockOn[s] != 0 {
+            g_VRHandRotLockOn[s] = 0;
+        }
+        if (!slow_physics || (claimed && !scanner)) && g_VRHandRotLockOn[s] != 0 && (g_VRHandStopValid[s] != 0 || claimed) {
             put4(handRot, &g_VRHandRotLock[s]);
         }
     }
@@ -1083,10 +1146,13 @@ pub unsafe extern "C" fn VRIK_ApplyHandStop(side: i32, target: *mut f32, handRot
         let mut t = a3(target);
         let mut r = a4(handRot);
         super::physhands::pose::note_target(s, &t, &r);
-        let adjusted = !slow_physics && super::physhands::adjust::adjust(s, &mut t, Some(&mut r));
+        let skip_phys = slow_physics
+            || super::physhands::in_moving_elevator()
+            || (g_isInVehicle && super::wheel_grab::cvr_anim_wheel_blend(s as i32) > 0.0);
+        let adjusted = !skip_phys && super::physhands::adjust::adjust(s, &mut t, Some(&mut r));
         // The serial-bound point owns the final wrist even when the ordinary hand readout skips a frame. Raw tracking
         // above still drives PhysX.
-        let pinned = !slow_physics && !claimed && super::physhands::blade::apply_blade_attachment(side, &mut t, &r);
+        let pinned = !skip_phys && !claimed && super::physhands::blade::apply_blade_attachment(side, &mut t, &r);
         put3(target, &t);
         put4(handRot, &r);
         if adjusted || pinned {
@@ -1247,5 +1313,21 @@ pub unsafe extern "C" fn VRIK_RestoreArmRestTrans(
     let side = if isLeft { 1 } else { 0 };
     if (0..MAXB).contains(&upperIdx) && g_vrikUpArmRestCap[side] {
         put3(bt(boneBuf, upperIdx), &g_vrikUpArmRest[side]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rel_stop_holder_tracks_active_anchor_side() {
+        set_rel_stop(1, None);
+        assert_eq!(rel_stop_holder(1), None);
+        set_rel_stop(1, Some((0, [0.05, 0.0, -0.02], Some([0.0, 0.0, 0.0, 1.0]))));
+        assert_eq!(rel_stop_holder(1), Some(0));
+        set_rel_stop(1, None);
+        assert_eq!(rel_stop_holder(1), None);
+        assert_eq!(rel_stop_holder(2), None);
     }
 }

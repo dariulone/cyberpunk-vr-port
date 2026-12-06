@@ -336,6 +336,9 @@ pub unsafe extern "C" fn VRRemoteCamera(_this: *mut c_void, frame: *mut StackFra
     params!(frame, active, x, y, z);
     let s = state();
     if active == 0 {
+        // Item #15: disarm g_patchFast FIRST before releasing lens pointers so render/job threads never read a
+        // torn-down drone/device camera component on takeover exit.
+        cvr_cpp_patch_fast_disarm();
         (*s.remote_cam_on).store(0, Ordering::Relaxed);
         cvr_cpp_device_cam_restore_fov();
         drop_lens_flags();

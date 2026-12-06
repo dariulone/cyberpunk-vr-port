@@ -64,17 +64,32 @@ pub fn eye_hidden_radii(fov: &crate::hidden_area::Fov, rendered: &crate::hidden_
     })
 }
 
-/// The VRS centre of an eye `w` x `h` pixels: `width` x `height` percent of it about the lens axis `axis` (fractions)
-/// moved by the offsets (percent), kept inside the image; the ring 8 % of the image further out.
-pub fn eye_centre(s: &crate::vrs::Settings, axis: [f32; 2], w: f32, h: f32) -> ([f32; 4], [f32; 4]) {
-    let (cw, ch) = (w * s.width / 100.0, h * s.height / 100.0);
-    let cx = (axis[0] + s.offset_x / 100.0) * w;
-    let cy = (axis[1] + s.offset_y / 100.0) * h;
+/// Places a VRS centre of `width_percent` x `height_percent` of the eye image `w` x `h` centered at `center_uv`,
+/// kept inside `[0, w] x [0, h]`, with the 8 % transition ring further out.
+pub fn placed_centre(
+    width_percent: f32,
+    height_percent: f32,
+    center_uv: [f32; 2],
+    w: f32,
+    h: f32,
+) -> ([f32; 4], [f32; 4]) {
+    let wp = if width_percent.is_finite() { width_percent.clamp(20.0, 100.0) } else { 70.0 };
+    let hp = if height_percent.is_finite() { height_percent.clamp(20.0, 100.0) } else { 65.0 };
+    let ux = if center_uv[0].is_finite() { center_uv[0] } else { 0.5 };
+    let uy = if center_uv[1].is_finite() { center_uv[1] } else { 0.5 };
+    let (cw, ch) = (w * wp / 100.0, h * hp / 100.0);
+    let (cx, cy) = (ux * w, uy * h);
     let left = (cx - cw * 0.5).clamp(0.0, (w - cw).max(0.0));
     let top = (cy - ch * 0.5).clamp(0.0, (h - ch).max(0.0));
     let centre = [left, top, left + cw, top + ch];
     let (gx, gy) = (0.08 * w, 0.08 * h);
     (centre, [centre[0] - gx, centre[1] - gy, centre[2] + gx, centre[3] + gy])
+}
+
+/// The VRS centre of an eye `w` x `h` pixels: `width` x `height` percent of it about the lens axis `axis` (fractions)
+/// moved by the offsets (percent), kept inside the image; the ring 8 % of the image further out.
+pub fn eye_centre(s: &crate::vrs::Settings, axis: [f32; 2], w: f32, h: f32) -> ([f32; 4], [f32; 4]) {
+    placed_centre(s.width, s.height, [axis[0] + s.offset_x / 100.0, axis[1] + s.offset_y / 100.0], w, h)
 }
 
 /// The constants for an engine rate image of `tiles` (across, down) of `tile` pixels over two eyes `eye` (w, h) wide side
@@ -86,6 +101,21 @@ pub fn constants(
     vrs: &crate::vrs::Settings,
     additional: bool,
     axes: [[f32; 2]; 2],
+    hidden: [Option<EyeHidden>; 2],
+) -> Option<Constants> {
+    constants_with_gaze(tiles, tile, eye, vrs, additional, axes, [None, None], hidden)
+}
+
+/// The same as [`constants`], with optional per-eye resolved gaze centres (`eff_uv` from `eye_gaze::resolve_eye_center`,
+/// which already includes blended user offsets and clamping).
+pub fn constants_with_gaze(
+    tiles: (u32, u32),
+    tile: u32,
+    eye: (u32, u32),
+    vrs: &crate::vrs::Settings,
+    additional: bool,
+    axes: [[f32; 2]; 2],
+    gaze: [Option<[f32; 2]>; 2],
     hidden: [Option<EyeHidden>; 2],
 ) -> Option<Constants> {
     let (ew, eh) = eye;
@@ -107,7 +137,10 @@ pub fn constants(
     };
     let (w, h) = (ew as f32, eh as f32);
     for e in 0..2 {
-        let (centre, ring) = eye_centre(vrs, axes[e], w, h);
+        let (centre, ring) = match gaze[e] {
+            Some(eff_uv) => placed_centre(vrs.width, vrs.height, eff_uv, w, h),
+            None => eye_centre(vrs, axes[e], w, h),
+        };
         k.centre[e] = centre;
         k.ring[e] = ring;
         // an eye without a hidden area: its whole image visible
@@ -125,7 +158,55 @@ pub fn combine(engine: u8, level: u32) -> u8 {
     ((x.max(level) << 2) | y.max(level)) as u8
 }
 
+/// The shader's level for tile (`tx`, `ty`) of the image (Foveate, line for line): None for a tile it leaves alone (off
+/// the grid, over the eyes' seam, or level 0), else the log2 rate both axes are raised to.
+pub fn tile_level(k: &Constants, tx: u32, ty: u32) -> Option<u32> {
+    if tx >= k.grid[0] || ty >= k.grid[1] {
+        return None;
+    }
+    let tile = k.grid[2] as f32;
+    let (mut a, mut b) = ([tx as f32 * tile, ty as f32 * tile], [(tx + 1) as f32 * tile, (ty + 1) as f32 * tile]);
+    let mut eye = 0;
+    if k.grid[3] > 0 {
+        let seam = k.grid[3] as f32;
+        if a[0] < seam && b[0] > seam {
+            return None;
+        }
+        if a[0] >= seam {
+            eye = 1;
+            a[0] -= seam;
+            b[0] -= seam;
+        }
+    }
+    let outside = |r: [f32; 4]| b[0] <= r[0] || a[0] >= r[2] || b[1] <= r[1] || a[1] >= r[3];
+    let mut level = 0;
+    if k.mode[0] > 0 && outside(k.centre[eye]) {
+        level = if k.mode[0] == 2 && outside(k.ring[eye]) { 2 } else { 1 };
+    }
+    if k.mode[2] != 0 {
+        let mut hidden = outside(k.fov[eye]);
+        if !hidden {
+            let (ax, ay) = (k.axis[eye][0], k.axis[eye][1]);
+            let q = [ax.max(a[0]).min(b[0]) - ax, ay.max(a[1]).min(b[1]) - ay];
+            let r = k.radii[eye];
+            let rr = [if q[0] < 0.0 { r[0] } else { r[1] }, if q[1] < 0.0 { r[2] } else { r[3] }];
+            let n = [q[0] / rr[0].max(1e-3), q[1] / rr[1].max(1e-3)];
+            hidden = n[0] * n[0] + n[1] * n[1] > 1.0;
+        }
+        if hidden {
+            level = 2;
+        }
+    }
+    let level = level.min(k.mode[1]);
+    (level > 0).then_some(level)
+}
+
 // ---- the frame (the plugin's hooks call these)
+
+#[cfg(not(feature = "rust-build"))]
+pub fn ui_status() -> (u32, u32, bool) {
+    (0, 0, false)
+}
 
 #[cfg(feature = "rust-build")]
 pub use frame::*;
@@ -136,7 +217,10 @@ mod frame {
     unsafe extern "C" {
         fn GetMenuMode() -> i32;
     }
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{
+        AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    };
     use std::sync::Mutex;
 
     use cvr_host::fast::FastMap;
@@ -283,6 +367,21 @@ mod frame {
     unsafe impl Send for Pass {}
     /// None: not tried yet; Some(None): unsupported or failed for the process.
     static PASS: Mutex<Option<Option<Pass>>> = Mutex::new(None);
+    /// UI status for EngineStereo VRS: 0 = preparing, 1 = ready, 2 = unsupported, 3 = failed.
+    static PASS_STATE: AtomicU32 = AtomicU32::new(0);
+    /// Packed ready info: `tile_size | ((additional as u32) << 16)`.
+    static PASS_INFO: AtomicU32 = AtomicU32::new(0);
+
+    /// Current EngineStereo VRS status for UI display: `(state, tile_size, additional_rates)`.
+    pub fn ui_status() -> (u32, u32, bool) {
+        let state = PASS_STATE.load(Acquire);
+        if state == 1 {
+            let info = PASS_INFO.load(Acquire);
+            (state, info & 0xFFFF, (info >> 16) != 0)
+        } else {
+            (state, 0, false)
+        }
+    }
 
     fn count(i: usize) {
         CyberpunkVR_RateFoveationCounts[i].fetch_add(1, Relaxed);
@@ -295,7 +394,7 @@ mod frame {
     pub fn tick(vrs_mode: i32) {
         let hidden = crate::used_moved_exports_rest::CyberpunkVR_HiddenAreaEnabled.load(Relaxed) != 0;
         // SAFETY: a plain getter of the plugin.
-        let menu = unsafe { GetMenuMode() } != 0;
+        let menu = unsafe { GetMenuMode() } != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown();
         let wanted = CyberpunkVR_RateFoveation.load(Relaxed) != 0 && crate::engine_stereo::enabled() && (vrs_mode != 0 || hidden) && !menu;
         WANTED.store(wanted, Relaxed);
         probe_tick();
@@ -484,17 +583,7 @@ mod frame {
         })
     }
 
-    fn build(device: &ID3D12Device) -> Option<Pass> {
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
-        // SAFETY: the options struct and its size.
-        unsafe {
-            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &mut options as *mut _ as *mut c_void, core::mem::size_of_val(&options) as u32)
-        }
-        .ok()?;
-        if options.VariableShadingRateTier.0 < D3D12_VARIABLE_SHADING_RATE_TIER_2.0 || options.ShadingRateImageTileSize == 0 {
-            cvr_host::log!("[rate-foveation] no Tier 2 variable-rate shading: off\n");
-            return None;
-        }
+    fn build_resources(device: &ID3D12Device, options: &D3D12_FEATURE_DATA_D3D12_OPTIONS6) -> Option<Pass> {
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
             NumDescriptors: 1,
@@ -558,6 +647,36 @@ mod frame {
         }
     }
 
+    fn build(device: &ID3D12Device) -> Option<Pass> {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        // SAFETY: the options struct and its size.
+        if unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS6,
+                &mut options as *mut _ as *mut c_void,
+                core::mem::size_of_val(&options) as u32,
+            )
+        }
+        .is_err()
+        {
+            PASS_STATE.store(3, Release);
+            return None;
+        }
+        if options.VariableShadingRateTier.0 < D3D12_VARIABLE_SHADING_RATE_TIER_2.0 || options.ShadingRateImageTileSize == 0 {
+            cvr_host::log!("[rate-foveation] no Tier 2 variable-rate shading: off\n");
+            PASS_STATE.store(2, Release);
+            return None;
+        }
+        let Some(pass) = build_resources(device, &options) else {
+            PASS_STATE.store(3, Release);
+            return None;
+        };
+        let info = (pass.tile & 0xFFFF) | ((pass.additional as u32) << 16);
+        PASS_INFO.store(info, Release);
+        PASS_STATE.store(1, Release);
+        Some(pass)
+    }
+
     fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
         D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -617,7 +736,13 @@ mod frame {
         if guard.is_none() {
             let mut device: Option<ID3D12Device> = None;
             // SAFETY: the live list.
-            let built = unsafe { list.GetDevice(&mut device) }.ok().and(device).and_then(|d| build(&d));
+            let built = match unsafe { list.GetDevice(&mut device) }.ok().and(device) {
+                Some(d) => build(&d),
+                None => {
+                    PASS_STATE.store(3, Release);
+                    None
+                }
+            };
             *guard = Some(built);
         }
         let Some(Some(pass)) = guard.as_mut() else { return false };
@@ -633,7 +758,12 @@ mod frame {
         let vrs = crate::fixed_vrs::applied_settings();
         let eye = crate::engine_stereo::eye_size();
         let (axes, hidden) = eyes(eye);
-        let Some(k) = constants((d.Width as u32, d.Height), pass.tile, eye, &vrs, pass.additional, axes, hidden) else {
+        let gaze = if vrs.mode != 0 {
+            crate::eye_gaze::resolve_eye_centers(axes, vrs.width, vrs.height, vrs.offset_x, vrs.offset_y)
+        } else {
+            [None, None]
+        };
+        let Some(k) = constants_with_gaze((d.Width as u32, d.Height), pass.tile, eye, &vrs, pass.additional, axes, gaze, hidden) else {
             return true;
         };
         // SAFETY (whole block): the live device objects, the engine's image and its list being recorded.
@@ -795,5 +925,118 @@ mod tests {
         assert!(constants((136, 74), 16, (1081, 1169), &off, true, [[0.5, 0.5]; 2], [None, None]).is_none());
         // an image too small for the eyes is left alone
         assert!(constants((60, 74), 16, (1081, 1169), &vrs, true, [[0.5, 0.5]; 2], [None, None]).is_none());
+    }
+
+    /// RDNA 3 under engine stereo (8-pixel tiles, no additional rates, xr_vrs=0, xr_hidden_area=1): the hidden area's
+    /// only effect is 2x2 on tiles wholly hidden in their own eye, mirrored between mirrored eyes, none over the seam.
+    fn rdna3_hidden_tiles(frusta: [(Fov, Fov); 2]) -> u32 {
+        let (ew, eh, tile) = (1080u32, 1168u32, 8u32);
+        let hidden = [0, 1].map(|e| eye_hidden(&frusta[e].0, &frusta[e].1, 100.0, ew as f32, eh as f32));
+        let axes = [0, 1].map(|e| hidden[e].map_or([0.5, 0.5], |h| [h.axis[0] / ew as f32, h.axis[1] / eh as f32]));
+        let vrs = crate::vrs::Settings { mode: 0, width: 75.0, height: 70.0, offset_x: 0.0, offset_y: 0.0 };
+        let tiles = ((2 * ew).div_ceil(tile), eh.div_ceil(tile));
+        let k = constants(tiles, tile, (ew, eh), &vrs, false, axes, hidden).unwrap();
+        assert_eq!(k.mode, [0, 1, 1, 0], "no foveation, 2x2 at most, the hidden test on");
+        let per_eye = ew / tile;
+        let mut coarse = 0;
+        for ty in 0..tiles.1 {
+            for tx in 0..tiles.0 {
+                let level = tile_level(&k, tx, ty);
+                assert!(level.is_none_or(|l| l == 1), "({tx}, {ty}): {level:?}");
+                let eye = (tx >= per_eye) as usize;
+                let lx = tx - eye as u32 * per_eye;
+                if eye == 0 {
+                    assert_eq!(level, tile_level(&k, 2 * per_eye - 1 - tx, ty), "mirrored eyes, mirrored tiles ({tx}, {ty})");
+                }
+                let Some(_) = level else { continue };
+                coarse += 1;
+                // every pixel centre of a coarse tile is hidden in its own eye's frustum
+                let (f, r) = &frusta[eye];
+                for py in ty * tile..(ty + 1) * tile {
+                    for px in lx * tile..(lx + 1) * tile {
+                        let x = r.left + (px as f32 + 0.5) / ew as f32 * (r.right - r.left);
+                        let y = r.up - (py as f32 + 0.5) / eh as f32 * (r.up - r.down);
+                        assert!(crate::hidden_area::hidden(f, 100.0, x, y), "eye {eye} pixel ({px}, {py}) coarse but visible");
+                    }
+                }
+            }
+        }
+        // the hidden area off and no VRS: no pass at all
+        assert!(constants(tiles, tile, (ew, eh), &vrs, false, axes, [None, None]).is_none());
+        coarse
+    }
+    fn mirrored(f: Fov) -> Fov {
+        Fov { left: -f.right, right: -f.left, ..f }
+    }
+
+    #[test]
+    fn rdna3_hidden_tiles_stay_hidden() {
+        let (left, _) = quest3_left();
+        // the projection's window: rendered = the runtime FOV
+        assert!(rdna3_hidden_tiles([(left, left), (mirrored(left), mirrored(left))]) > 0, "the corners are hidden at radius 100");
+        // the game's symmetric window, wider than the asymmetric runtime FOV: the FOV rectangle's test fires too
+        let window = Fov { left: -1.45, right: 1.45, up: 1.25, down: -1.25 };
+        let wide = rdna3_hidden_tiles([(left, window), (mirrored(left), window)]);
+        assert!(wide > rdna3_hidden_tiles([(left, left), (mirrored(left), mirrored(left))]), "{wide}");
+    }
+
+    #[test]
+    fn constants_with_gaze_fixed_fallback_matches_constants() {
+        let vrs = crate::vrs::Settings { mode: 2, width: 60.0, height: 55.0, offset_x: 15.0, offset_y: -10.0 };
+        let axes = [[0.621, 0.41], [0.379, 0.41]];
+        let (fov, rendered) = quest3_left();
+        let hidden = [eye_hidden(&fov, &rendered, 90.0, 1081.0, 1169.0), None];
+        let fixed = constants((136, 74), 16, (1081, 1169), &vrs, true, axes, hidden).unwrap();
+        let fallback = constants_with_gaze((136, 74), 16, (1081, 1169), &vrs, true, axes, [None, None], hidden).unwrap();
+        assert_eq!(fixed, fallback);
+    }
+
+    #[test]
+    fn constants_with_gaze_places_per_eye_without_double_offset_and_clamps() {
+        let (ew, eh) = (1000u32, 800u32);
+        let (w, h) = (ew as f32, eh as f32);
+        let vrs = crate::vrs::Settings { mode: 2, width: 40.0, height: 50.0, offset_x: 15.0, offset_y: -10.0 };
+        let axes = [[0.62, 0.41], [0.38, 0.41]];
+        let left_uv = [0.30, 0.60];
+        let right_uv = [0.75, 0.25];
+        let k = constants_with_gaze((125, 50), 16, (ew, eh), &vrs, true, axes, [Some(left_uv), Some(right_uv)], [None, None]).unwrap();
+        let mid_x = |r: [f32; 4]| (r[0] + r[2]) * 0.5;
+        let mid_y = |r: [f32; 4]| (r[1] + r[3]) * 0.5;
+        assert!((mid_x(k.centre[0]) - left_uv[0] * w).abs() < 1e-3);
+        assert!((mid_y(k.centre[0]) - left_uv[1] * h).abs() < 1e-3);
+        assert!((mid_x(k.centre[1]) - right_uv[0] * w).abs() < 1e-3);
+        assert!((mid_y(k.centre[1]) - right_uv[1] * h).abs() < 1e-3);
+        let clamped = constants_with_gaze(
+            (125, 50),
+            16,
+            (ew, eh),
+            &vrs,
+            true,
+            axes,
+            [Some([0.02, 0.03]), Some([0.98, 0.97])],
+            [None, None],
+        )
+        .unwrap();
+        assert_eq!(clamped.centre[0], [0.0, 0.0, w * 0.4, h * 0.5]);
+        assert_eq!(clamped.centre[1], [w * 0.6, h * 0.5, w, h]);
+    }
+
+    #[test]
+    fn constants_with_gaze_integrates_partial_blink_decay_from_eye_gaze() {
+        let _guard = crate::eye_gaze::test_guard();
+        let (ew, eh) = (1000u32, 800u32);
+        let (w, h) = (ew as f32, eh as f32);
+        let vrs = crate::vrs::Settings { mode: 2, width: 40.0, height: 50.0, offset_x: 10.0, offset_y: -5.0 };
+        let axes = [[0.62, 0.41], [0.38, 0.41]];
+        crate::eye_gaze::set_test_gaze(true, true, crate::eye_gaze::TrackingState::Inactive, 0.4, [[0.30, 0.70], [0.75, 0.25]]);
+        let gaze = crate::eye_gaze::resolve_eye_centers(axes, vrs.width, vrs.height, vrs.offset_x, vrs.offset_y);
+        assert!(gaze[0].is_some() && gaze[1].is_some());
+        let k = constants_with_gaze((125, 50), 16, (ew, eh), &vrs, true, axes, gaze, [None, None]).unwrap();
+        let mid_x = |r: [f32; 4]| (r[0] + r[2]) * 0.5;
+        let mid_y = |r: [f32; 4]| (r[1] + r[3]) * 0.5;
+        assert!((mid_x(k.centre[0]) - 0.552 * w).abs() < 1e-2);
+        assert!((mid_y(k.centre[0]) - 0.496 * h).abs() < 1e-2);
+        assert!((mid_x(k.centre[1]) - 0.588 * w).abs() < 1e-2);
+        assert!((mid_y(k.centre[1]) - 0.316 * h).abs() < 1e-2);
     }
 }

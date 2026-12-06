@@ -12,18 +12,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use xr::Handle;
 
-const ROLES: usize = 3;
+const ROLES: usize = 8;
 const ROLE_PATH: [&CStr; ROLES] = [
     c"/user/vive_tracker_htcx/role/waist",
     c"/user/vive_tracker_htcx/role/left_foot",
     c"/user/vive_tracker_htcx/role/right_foot",
+    c"/user/vive_tracker_htcx/role/chest",
+    c"/user/vive_tracker_htcx/role/left_knee",
+    c"/user/vive_tracker_htcx/role/right_knee",
+    c"/user/vive_tracker_htcx/role/left_elbow",
+    c"/user/vive_tracker_htcx/role/right_elbow",
 ];
 const BINDING_PATH: [&CStr; ROLES] = [
     c"/user/vive_tracker_htcx/role/waist/input/grip/pose",
     c"/user/vive_tracker_htcx/role/left_foot/input/grip/pose",
     c"/user/vive_tracker_htcx/role/right_foot/input/grip/pose",
+    c"/user/vive_tracker_htcx/role/chest/input/grip/pose",
+    c"/user/vive_tracker_htcx/role/left_knee/input/grip/pose",
+    c"/user/vive_tracker_htcx/role/right_knee/input/grip/pose",
+    c"/user/vive_tracker_htcx/role/left_elbow/input/grip/pose",
+    c"/user/vive_tracker_htcx/role/right_elbow/input/grip/pose",
 ];
-const ROLE_NAME: [&str; ROLES] = ["waist", "left foot", "right foot"];
+const ROLE_NAME: [&str; ROLES] = ["waist", "left foot", "right foot", "chest", "left knee", "right knee", "left elbow", "right elbow"];
 const PROFILE: &CStr = c"/interaction_profiles/htc/vive_tracker_htcx";
 const EXTENSION: &CStr = c"XR_HTCX_vive_tracker_interaction";
 

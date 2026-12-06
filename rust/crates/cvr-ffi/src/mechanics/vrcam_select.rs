@@ -11,7 +11,7 @@
 use crate::script_call::{method, property_of_kind, Value};
 use cvr_host::log;
 use red4ext_abi::cname::CName;
-use red4ext_abi::handle::Handle;
+use red4ext_abi::handle::{Handle, WeakHandle};
 use red4ext_abi::rtti::RttiKind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -26,7 +26,7 @@ const BD_PREFIX: &str = "vrcam_braindance_";
 const NUDGE_TICKS: i32 = 2;
 
 struct Nudged {
-    component: Handle,
+    component: WeakHandle,
     position: [f32; 4],
     ticks: i32,
 }
@@ -40,7 +40,7 @@ struct State {
     ticks_to_retry: i32,
     enabled_count: i32,
     seen_count: i32,
-    prev_player: Handle,
+    prev_player: WeakHandle,
     prev_id: Option<u64>,
     on_bd_replacer: bool,
     loading_active: bool,
@@ -59,7 +59,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     ticks_to_retry: 0,
     enabled_count: 0,
     seen_count: 0,
-    prev_player: Handle::null(),
+    prev_player: WeakHandle::null(),
     prev_id: None,
     on_bd_replacer: false,
     loading_active: false,
@@ -222,7 +222,7 @@ fn nudge(s: &mut State, component: &Handle) {
     let moved = [position[0], position[1], position[2] + 0.0001, position[3]];
     // SAFETY: as above; the value lives for the call.
     if unsafe { method::<()>(component.instance, "SetLocalPosition", &[Value::Ptr(moved.as_ptr().cast())]) }.is_some() {
-        s.nudged = Some(Nudged { component: component.clone(), position, ticks: NUDGE_TICKS });
+        s.nudged = Some(Nudged { component: WeakHandle::from_handle(component), position, ticks: NUDGE_TICKS });
     }
 }
 fn nudge_back(s: &mut State) {
@@ -232,8 +232,12 @@ fn nudge_back(s: &mut State) {
         return;
     }
     let n = s.nudged.take().expect("checked above");
+    let comp = n.component.lock();
+    if comp.is_null() {
+        return;
+    }
     // SAFETY: the component, held; the value lives for the call.
-    unsafe { method::<()>(n.component.instance, "SetLocalPosition", &[Value::Ptr(n.position.as_ptr().cast())]) };
+    unsafe { method::<()>(comp.instance, "SetLocalPosition", &[Value::Ptr(n.position.as_ptr().cast())]) };
 }
 
 /// The mod's apply(): true when the entity was read (applied, or retrying would not change the outcome).
@@ -255,12 +259,12 @@ fn apply(s: &mut State, player: &Handle, wanted: Option<&str>, want_on: bool) ->
     let id = entity_id(player);
     if let (Some(id), Some(prev)) = (id, s.prev_id) {
         if id != prev {
-            let prev_player = std::mem::replace(&mut s.prev_player, Handle::null());
+            let prev_player = std::mem::replace(&mut s.prev_player, WeakHandle::null()).lock();
             let off = release_entity(&prev_player);
             log!("[Stereo.VRCAM] player changed ({prev} -> {id}): {off} component(s) released\n");
         }
     }
-    s.prev_player = player.clone();
+    s.prev_player = WeakHandle::from_handle(player);
     s.prev_id = id;
 
     let (mut seen, mut enabled, mut disabled, mut found, mut how) = (0, 0, 0, false, None);
@@ -360,7 +364,7 @@ fn loading_screen_active() -> Result<bool, String> {
 
 /// The mod's releaseForLoading().
 fn release_for_loading(s: &mut State) {
-    let prev = std::mem::replace(&mut s.prev_player, Handle::null());
+    let prev = std::mem::replace(&mut s.prev_player, WeakHandle::null()).lock();
     release_entity(&prev);
     s.prev_id = None;
     s.applied_name = None;

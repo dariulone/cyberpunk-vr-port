@@ -61,6 +61,7 @@ fn shutdown() {
     unsafe {
         cvr_haptics_clear();
         cvr_foveated_dlss_shutdown();
+        crate::foveated_fsr::shutdown();
         cvr_vrs_shutdown();
         cvr_xr_remove_simulator_recenter();
     }
@@ -72,6 +73,7 @@ fn shutdown() {
         cvr_framegen_set_depth_capture_enabled(false);
         cvr_framegen_presenter_reset();
         cvr_xr_depth_poll();
+        release_depth_renderer();
         cvr_xr_framegen_overlay_shutdown(overlay, true);
         cvr_vrui_panel_shutdown(panel);
         cvr_gpu_hw_telemetry_stop();
@@ -87,6 +89,23 @@ fn shutdown() {
         cvr_xr_manager_teardown();
     }
     crate::xr_capture::release_desktop_eye_heap();
+}
+
+/// THE STEREO DEPTH RENDERER FREED AT THE UNLOAD, WHILE THE GAME'S D3D12 DEVICE IS STILL ALIVE. It used to be freed only
+/// by xr_frame_objects.rs' atexit callback, at the DLL's detach -- after the game had destroyed its device: releasing
+/// its pipeline state and root signature then wrote into memory AMD's driver had already freed (amdxc64.dll,
+/// EXCEPTION_ACCESS_VIOLATION on a write), and every exit on a Radeon ended in the game's crash reporter (7 of 7 exits on
+/// an RX 7900 XTX, 0.2.7). Its in-flight records first: the manager is stopped, so their submit fences only have to
+/// pass (bounded wait, the GPU drains in milliseconds); the atexit free then finds nothing left.
+fn release_depth_renderer() {
+    for _ in 0..250 {
+        if crate::depth_layer::cvr_xr_depth_idle() {
+            break;
+        }
+        crate::depth_layer::cvr_xr_depth_poll();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    crate::depth_layer::cvr_xr_depth_shutdown();
 }
 
 /// The plugin's unload (formerly Main.cpp's): the overlay drops its device references, then the manager shuts down --

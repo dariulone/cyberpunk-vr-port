@@ -59,7 +59,10 @@ bool cvr_cpp_fbt_capture(const wrpuppets::fbt::RoomPose* head, const wrpuppets::
 }
 namespace cvr::fbt::game {
 bool Calibrating() { return cvr_cpp_fbt_calibrating(); }
-bool ReadCalibration(Calibration* out) { return cvr_fbt_read_calibration(out); }
+bool ReadCalibration(Calibration* out, ChestCalibration* chest) {
+    if (chest) *chest = {};
+    return cvr_fbt_read_calibration(out);
+}
 bool Rig(const wrpuppets::fbt::Skeleton** skeleton, const wrpuppets::fbt::Calibrator** calibrator) {
     static std::mutex m;
     std::lock_guard lock(m);

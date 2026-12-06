@@ -50,23 +50,18 @@ const ICON: f64 = 64.0;
 const PLUS_W: f64 = 30.0;
 const PLUS_SIZE: f64 = 40.0;
 /// The hints of the quick slots, the cyberware and the dialogue: this many times the game's icon.
-const HINT_SCALE: f64 = 1.1;
+const HINT_SCALE: f64 = 1.2;
 /// The scaled display's pivot, its height's part from the top: at its top, so it grows downwards, away from the slot's
 /// frame above it (the gap between them stays the game's).
 const HINT_PIVOT_Y: f64 = 0.0;
-/// A quick slot's prefix (the modifier and "+") at the game's size.
-const SLOT_PREFIX: f64 = ICON + PLUS_W;
 /// THE ROOM BETWEEN THE QUICK SLOTS. The slots are drawn into the HUD entry's own window, a texture of a fixed size:
 /// whatever is moved past its edge is cut off (the cyberware's slot, at the row's right end, was with more room). So
 /// the row keeps the game's 0.2.6 room -- the scaled hints still clear each other: between the consumable's glyph and
-/// the gadget's prefix 52 units at the game's size, 35 scaled; between the gadget's glyph and the cyberware's chord 68,
-/// 56 -- and only the left column moves further: the car's and the radio's slots stay under the phone's, which its
-/// hint (in its row) moves by the prefix's width and 4 -- the glyph boxes' own room moves all three alike -- and their
-/// own hints, drawn to the left of the glyphs, keep their place at the window's left edge.
+/// the gadget's prefix ~18 units at 1.2x; between the gadget's glyph and the cyberware's chord ~45 -- while the
+/// vertical left column (phone, car, radio, autopilot) keeps its native X position and builds hints outward from the
+/// element.
 const GADGET_ROOM: f64 = 62.0;
 const CYBER_ROOM: f64 = 24.0;
-const LEFT_ROOM: f64 = 98.0 + SLOT_PREFIX * (HINT_SCALE - 1.0);
-const ROW_ROOM: f64 = 98.0;
 
 /// A selector's row (the map's filter: its D-pad's glyphs lie over its ends) and the arrow left of its first glyph.
 const SELECTOR: &str = "option_subAdd";
@@ -167,9 +162,9 @@ struct Prefix {
     slots: bool,
     /// The display's root drawn HINT_SCALE times its size (the quick slots).
     scaled: bool,
-    /// The glyph's box drawn HINT_SCALE times its size in a row with more than it (the phone's slot), and its margins
-    /// as the game had them (room made for it to grow into).
-    grown: Option<(Handle, [f32; 4])>,
+    /// The glyph's box drawn HINT_SCALE times its size in a row with more than it (the phone/car/radio slots), its
+    /// margins as the game had them, and the extra horizontal room added on each side.
+    grown: Option<(Handle, [f32; 4], f64)>,
 }
 /// The display's root drawn `k` times its size about its middle (HINT_PIVOT_Y from its top): a render transform, the
 /// layout keeps its place.
@@ -177,16 +172,17 @@ fn scale_root(root: &Handle, k: f64) {
     ink::v2(root, "SetRenderTransformPivot", 0.5, HINT_PIVOT_Y);
     ink::v2(root, "SetScale", k, k);
 }
-/// A glyph's box drawn `k` times its size about its middle.
+/// A glyph's box drawn `k` times its size anchored to its right-centre edge so scaling grows purely leftward
+/// away from its adjacent HUD element icon without pushing the icon horizontally.
 fn scale_box(w: &Handle, k: f64) {
-    ink::v2(w, "SetRenderTransformPivot", 0.5, 0.5);
+    ink::v2(w, "SetRenderTransformPivot", 1.0, 0.5);
     ink::v2(w, "SetScale", k, k);
 }
 fn drop_prefix(p: &Prefix) {
     if p.scaled {
         scale_root(&p.root, 1.0);
     }
-    if let Some((w, m)) = &p.grown {
+    if let Some((w, m, _)) = &p.grown {
         scale_box(w, 1.0);
         ink::margin(w, f64::from(m[0]), f64::from(m[1]), f64::from(m[2]), f64::from(m[3]));
     }
@@ -274,27 +270,28 @@ impl Slots {
         }
     }
 }
-/// On foot (HotkeysWidgetController): the widgets moved and by how much -- the car's and the radio's slots stand at the
-/// canvas's left edge, where their hint would be cut off: moved in under the phone's (whose hint moves it by as much),
-/// and the row with them, spread for the gadget's hint and the cyberware's wider one.
+/// On foot (HotkeysWidgetController): only horizontal inter-slot spacing between adjacent bottom-row slots
+/// (`gadget`, `cyberware`). Vertical left-column elements (`vehicleSlot`, `radioSlot`, `inkHorizontalPanelWidget4`)
+/// stay at their exact authored positions while their VR hints extend leftward into the padded window crop.
 const FOOT: &[(&str, f64)] = &[
     ("gadget", GADGET_ROOM),
     ("cyberware", CYBER_ROOM),
-    ("vehicleSlot", LEFT_ROOM),
-    ("radioSlot", LEFT_ROOM),
-    ("inkHorizontalPanelWidget4", ROW_ROOM),
 ];
-/// In a vehicle (HotkeyConsumableWidgetController): the phone's and the radio's slots are moved by their hints; the
-/// autodrive's, the paint's (which has none) and the row with them.
-const CAR: &[(&str, f64)] = &[("autodriveSlot", LEFT_ROOM), ("vehCustomizationSlot", LEFT_ROOM), ("container", LEFT_ROOM)];
+/// In a vehicle (HotkeyConsumableWidgetController): vertical left-column elements (`radioSlot`, `autodriveSlot`,
+/// `vehCustomizationSlot`, `container`) stay at their exact authored positions; hints extend leftward from them.
+const CAR: &[(&str, f64)] = &[];
+/// The HUD's phone (NewHudPhoneGameController): phone slot and markers stay at their exact authored positions;
+/// hints extend leftward from the element into the padded window crop.
+const PHONE: &[(&str, f64)] = &[];
 
 #[derive(Default)]
 struct State {
     dialog: Handle,
     foot: Slots,
     car: Slots,
-    /// The HUD's phone (NewHudPhoneGameController): its slot's hint is scaled as the quick slots' are.
-    phone: Handle,
+    /// The HUD's phone (NewHudPhoneGameController): its slot's hint is scaled as the quick slots' are and its idle
+    /// markers are shifted by LEFT_ROOM while call/SMS markers stay untouched.
+    phone: Slots,
     dialog_hint: Option<(Chord, usize)>,
     prefixes: Vec<Prefix>,
     /// The icons replaced by the port's own (the grips in a menu): the controller and its refreshes' count then.
@@ -416,7 +413,7 @@ pub(super) fn found(class: CName, controller: &Handle) {
     } else if class == CName::hashed("HotkeyConsumableWidgetController") {
         s.car.found(controller);
     } else if class == CName::hashed("NewHudPhoneGameController") {
-        s.phone = controller.clone();
+        s.phone.found(controller);
     }
 }
 /// The scan starts over (no HUD layer this frame): the old controllers and their hints go -- what they moved put back
@@ -425,7 +422,7 @@ pub(super) fn reset() {
     let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(s) = g.as_mut() {
         s.dialog = Handle::null();
-        s.phone = Handle::null();
+        s.phone.restore();
         s.foot.restore();
         s.car.restore();
         if let Some((hint, _)) = s.dialog_hint.take() {
@@ -437,6 +434,11 @@ pub(super) fn reset() {
         s.replaced.clear();
         s.hidden.clear();
     }
+}
+/// Release cached HUD controller/widget handles without script calls before world teardown.
+pub(in crate::mechanics) fn detach() {
+    let old = STATE.lock().unwrap_or_else(|p| p.into_inner()).take();
+    drop(old);
 }
 
 // ---------------------------------------------------------------- the icons' prefixes
@@ -468,7 +470,7 @@ fn prefixes(s: &mut State) {
     s.prefix_incomplete = false;
     let hotkeys_root = h(&s.foot.controller, "GetRootWidget", &[]);
     let car_root = h(&s.car.controller, "GetRootWidget", &[]);
-    let phone_root = h(&s.phone, "GetRootWidget", &[]);
+    let phone_root = h(&s.phone.controller, "GetRootWidget", &[]);
     // the displays with a chord's icon now, with their roots: one whose root sits inside another's shows no modifier of
     // its own (a prompt's second icon -- ← →, ↑ ↓ -- stands after the first one's, one modifier for both)
     let mut live: Vec<(Handle, Handle, u8)> = Vec::with_capacity(displays.len());
@@ -586,7 +588,7 @@ fn prefixes(s: &mut State) {
             [w, _] if w > 8.0 => f64::from(w),
             _ => ICON,
         };
-        let quick = inside(&root, &hotkeys_root);
+        let quick = slots;
         // the glyph's box alone in its display's root (the quick slots): the root scaled, the hint in it with it; with
         // more in the row (the phone's slot): the box scaled, the hint made at the scaled size
         let alone = seat.row.as_ref().is_some_and(|(row, _)| row.instance == root.instance && children(row).len() == 1);
@@ -594,53 +596,62 @@ fn prefixes(s: &mut State) {
         let scale_part = slots && !alone && seat.row.is_some();
         let k = if scale_part { HINT_SCALE } else { 1.0 };
         let mut grown = None;
-        // the room on each side of the scaled box (into which it grows: its visual edge stays where the layout's was)
-        let mut side = 0.0;
+        // zero layout padding: scale_box anchors at right-center (1.0, 0.5) so the hint grows leftward without shifting the icon
+        let side = 0.0;
         let mut room = None;
         let mut arrow = None;
         let (c, how) = if let Some((row, child)) = &seat.row {
             // the game's glyph box, for the hint's height
             let height = f64::from(size_of(child)[1]).max(size);
             if scale_part {
-                // the box grows about its middle into room made on both sides of it
                 let was = margins(child);
-                side = (HINT_SCALE - 1.0) * f64::from(size_of(child)[0]) / 2.0;
-                ink::margin(child, f64::from(was[0]) + side, f64::from(was[1]), f64::from(was[2]) + side, f64::from(was[3]));
                 scale_box(child, HINT_SCALE);
-                grown = Some((child.clone(), was));
+                grown = Some((child.clone(), was, 0.0));
             }
-            let c = chord(row, &first, None, size * k, height * k, HUD_COLOUR);
-            // the glyph's place now: when the seats were taken the hint made for the last layout still stood in front
-            // of it (dropped above), and the new one put at that index went in after the glyph -- reversed in a row,
-            // laid over the glyph in the quick slots, whenever the modifier changed (the thumbrest first touched on a
-            // Quest, the controls turned left-handed)
-            m::<()>(row, "ReorderChild", &[Value::Handle(&c.canvas), Value::Int32(index_in(row, child))]);
-            if quick || fixed(row) {
-                // a row that keeps its size (and the quick slots): the hint drawn to the left of the glyph, no room taken
-                // -- in a selector, its left arrow moved out in front of the hint
-                let left = f64::from(margins(child)[0]) - side - c.width;
-                ink::margin(&c.canvas, left, 0.0, -(left + c.width), 0.0);
-                if name_of(row) == SELECTOR {
-                    let button = find(&h(row, "GetParentWidget", &[]), SELECTOR_ARROW, 1);
-                    if !button.is_null() {
-                        let was = margins(&button);
-                        ink::margin(&button, f64::from(was[0]) - c.width, f64::from(was[1]), f64::from(was[2]), f64::from(was[3]));
-                        arrow = Some((button, was));
-                    }
-                }
+            if scale_part && is_compound(child) {
+                // Parent the chord inside `child` (`container`, a fixed-size inkCanvasWidget) instead of inserting it
+                // as child [0] of `row` (`inputDisplayController`). Vanilla animations (`phone_device_slot`,
+                // `RadioPlaying`, `onUse_DPAD_RIGHT`) address `[0, 0]` (`container`) and `[0, 1, ...]` (`item_wrapper`)
+                // by hardcoded child index; keeping `row`'s indices intact lets `phone_device_slot` fade both
+                // `container` (with our chord inside it) and the phone hotkey frame cleanly during calls and SMS.
+                let c = chord(child, &first, None, size, height, HUD_COLOUR);
+                ink::margin(&c.canvas, -(c.width + 4.0 / HINT_SCALE), 0.0, 0.0, 0.0);
                 align(&c.canvas);
-                (c, "drawn to the left of the glyph")
+                (c, "inside the glyph box")
             } else {
-                ink::margin(&c.canvas, 0.0, 0.0, 4.0, 0.0);
-                align(&c.canvas);
-                (c, "in the row")
+                let c = chord(row, &first, None, size * k, height * k, HUD_COLOUR);
+                // the glyph's place now: when the seats were taken the hint made for the last layout still stood in front
+                // of it (dropped above), and the new one put at that index went in after the glyph -- reversed in a row,
+                // laid over the glyph in the quick slots, whenever the modifier changed (the thumbrest first touched on a
+                // Quest, the controls turned left-handed)
+                m::<()>(row, "ReorderChild", &[Value::Handle(&c.canvas), Value::Int32(index_in(row, child))]);
+                if quick || fixed(row) {
+                    // a row that keeps its size (and the quick slots): the hint drawn to the left of the glyph, no room taken
+                    // -- in a selector, its left arrow moved out in front of the hint
+                    let left = f64::from(margins(child)[0]) - side - c.width;
+                    ink::margin(&c.canvas, left, 0.0, -(left + c.width), 0.0);
+                    if name_of(row) == SELECTOR {
+                        let button = find(&h(row, "GetParentWidget", &[]), SELECTOR_ARROW, 1);
+                        if !button.is_null() {
+                            let was = margins(&button);
+                            ink::margin(&button, f64::from(was[0]) - c.width, f64::from(was[1]), f64::from(was[2]), f64::from(was[3]));
+                            arrow = Some((button, was));
+                        }
+                    }
+                    align(&c.canvas);
+                    (c, "drawn to the left of the glyph")
+                } else {
+                    ink::margin(&c.canvas, 0.0, 0.0, 4.0, 0.0);
+                    align(&c.canvas);
+                    (c, "in the row")
+                }
             }
         } else if is_compound(&root) {
-            // no row of its own (a hint's key): drawn to the left of it, room made in the row the display stands in
+            // no row of its own (a hint's key): drawn to the left of it; vertical HUD slot elements keep their exact position
             let c = chord(&root, &first, None, size, size, HUD_COLOUR);
             ink::margin(&c.canvas, -(c.width + 4.0), 0.0, 0.0, 0.0);
             align(&c.canvas);
-            if is_row(&parent) {
+            if !slots && is_row(&parent) {
                 let was = margins(&root);
                 ink::margin(&root, f64::from(was[0]) + c.width + 4.0, f64::from(was[1]), f64::from(was[2]), f64::from(was[3]));
                 room = Some(was);
@@ -685,7 +696,7 @@ fn tint_prefixes(s: &State) {
         if p.scaled {
             scale_root(&p.root, HINT_SCALE);
         }
-        if let Some((w, _)) = &p.grown {
+        if let Some((w, _, _)) = &p.grown {
             scale_box(w, HINT_SCALE);
         }
         let tint = m::<[f32; 4]>(&p.icon, "GetTintColor", &[]).unwrap_or([HUD_COLOUR[0] as f32, HUD_COLOUR[1] as f32, HUD_COLOUR[2] as f32, 1.0]);
@@ -695,13 +706,14 @@ fn tint_prefixes(s: &State) {
 }
 
 // ---------------------------------------------------------------- the quick slots
-/// A row of quick slots on the pad: moved apart for the hints, the cyberware's LB + RB shown as its own chord.
-fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str) {
+/// A row of quick slots on the pad: moved apart for the hints, and (when `has_cyber`) the cyberware's LB + RB shown as
+/// its own chord.
+fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str, has_cyber: bool) {
     let root = h(&s.controller, "GetRootWidget", &[]);
     if root.is_null() {
         return;
     }
-    if s.cyber.lbrb.is_null() {
+    if has_cyber && s.cyber.lbrb.is_null() {
         s.cyber.lbrb = find(&root, "LbRb", 8);
         let lb = find(&s.cyber.lbrb, "inputDisplayControllerLB", 1);
         s.cyber.lb_icon = find(&lb, "inputIcon", 4);
@@ -715,7 +727,7 @@ fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str) {
     let native = cvr_input::modifier::NATIVE_PAD.load(core::sync::atomic::Ordering::Relaxed);
     let pad = !native && !part.is_empty() && !part.starts_with("kb_") && !part.starts_with("mouse") && part != "None";
     // the row apart
-    if pad && s.spread.is_empty() {
+    if pad && s.spread.is_empty() && !rooms.is_empty() {
         for &(name, room) in rooms {
             let w = find(&root, name, 3);
             if w.is_null() {
@@ -747,18 +759,18 @@ fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str) {
             }
             let renewed = w.instance != sp.widget.instance;
             let cur = margins(&w);
-            let want = [sp.was[0] + sp.room as f32, sp.was[1], sp.was[2], sp.was[3]];
-            if !renewed && cur.iter().zip(want.iter()).all(|(a, b)| (a - b).abs() < 0.5) {
+            let want_left = sp.was[0] + sp.room as f32;
+            if !renewed && (cur[0] - want_left).abs() < 0.5 {
                 continue;
             }
             if s.said < 40 {
                 s.said += 1;
                 cvr_host::vlog!(
-                    "[hud-hints] {}: {} (margin {:?}, kept {:?}): moved apart again\n",
+                    "[hud-hints] {}: {} (margin {:?}, kept left {:.1}): moved apart again\n",
                     sp.name,
                     if renewed { "made anew" } else { "laid out again by the game" },
                     cur,
-                    want
+                    want_left
                 );
             }
             (sp.widget, sp.was) = (w.clone(), cur);
@@ -766,6 +778,9 @@ fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str) {
         }
     }
     // the cyberware's chord in place of LB + RB
+    if !has_cyber {
+        return;
+    }
     let lbrb = s.cyber.lbrb.clone();
     if lbrb.is_null() {
         return;
@@ -953,10 +968,11 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     }
     s.acc = 0.0;
     dialog(s);
-    quick_slots(&mut s.foot, FOOT, "consumable");
+    quick_slots(&mut s.foot, FOOT, "consumable", true);
+    quick_slots(&mut s.phone, PHONE, "phone_icon_slot", false);
     // SAFETY: the plugin's flag.
     if unsafe { core::ptr::read_volatile(&raw const cvr_rig::vrik::env::g_isInVehicle) } {
-        quick_slots(&mut s.car, CAR, "container");
+        quick_slots(&mut s.car, CAR, "container", true);
     }
     prefixes(s);
     drop(g);

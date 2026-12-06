@@ -34,6 +34,30 @@ struct TraceResult([f32; 24]);
 #[repr(C, align(16))]
 struct Transform([f32; 8]);
 
+/// Game.GetCameraSystem(): the active camera's position, forward axis, and up axis (derived from the transform's
+/// orientation quaternion); None without the camera system.
+pub(super) fn camera_axes() -> Result<Option<(V3, V3, V3)>, String> {
+    let cam_held = super::game_system("GetCameraSystem");
+    let cam = cam_held.instance;
+    if cam.is_null() {
+        return Ok(None);
+    }
+    let mut t = Transform([0.0; 8]);
+    // SAFETY: the camera system; the transform's storage outlives the call.
+    unsafe { method::<bool>(cam, "GetActiveCameraWorldTransform", &[Value::Out((&mut t as *mut Transform).cast())]) }
+        .ok_or("GetActiveCameraWorldTransform failed")?;
+    // SAFETY: as above.
+    let f = unsafe { method::<[f32; 4]>(cam, "GetActiveCameraForward", &[]) }.ok_or("GetActiveCameraForward failed")?;
+    let (qx, qy, qz, qw) = (t.0[4] as f64, t.0[5] as f64, t.0[6] as f64, t.0[7] as f64);
+    let up = [
+        2.0 * (qx * qz + qy * qw),
+        2.0 * (qy * qz - qx * qw),
+        1.0 - 2.0 * (qx * qx + qy * qy),
+    ];
+    let up = norm(up).unwrap_or([0.0, 0.0, 1.0]);
+    Ok(Some(([t.0[0] as f64, t.0[1] as f64, t.0[2] as f64], v3(f), up)))
+}
+
 /// Game.GetCameraSystem(): the active camera's position (GetActiveCameraWorldTransform's out transform) and forward
 /// axis (GetActiveCameraForward); None without the camera system.
 pub(super) fn camera() -> Result<Option<(V3, [f32; 4])>, String> {

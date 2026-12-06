@@ -61,6 +61,11 @@ impl Jobs {
     pub(super) fn drop_prefix(&mut self, prefix: &str) {
         self.results.retain(|k, _| !k.starts_with(prefix));
     }
+    pub(super) fn clear(&mut self) {
+        self.results.clear();
+        self.running.clear();
+        self.queue.clear();
+    }
     /// Replace a result in place (a local edit the next read would only confirm).
     pub(super) fn put<T: 'static>(&mut self, key: &str, value: T, stamp: Option<String>) {
         let seq = self.results.get(key).map_or(0, |r| r.seq) + 1;

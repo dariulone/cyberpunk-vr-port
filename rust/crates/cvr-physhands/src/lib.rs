@@ -12,6 +12,10 @@
 //!   blade_contact      include/Anim/BladeContactState.hpp: a blade's depth and angle in a capsule, the swept segment, the shape lookups
 //!   climb_support      include/Natives/ClimbSupport.hpp: a top or an edge the hand holds on to
 //!   hand_skin          include/Natives/HandSkin.hpp: the palm's box, the fingers' and the forearm's capsules fitted to V's skin
+//!   loose_body         a gun let go of: its flight, tumble (the inertia tensor of its shape), contacts and rest
+//!   part_shape         the exact shapes of the weapon meshes (tools/weapon_shapes): nearest surface, mass, extremes
+//!   hand_contact       a loose thing on the hands: the hand's spheres, the contacts, their solver
+//!   throw_velocity     what a held thing leaves the hand with: the peak of its last motion (VR Throwable)
 //!   mesh_profile       src/Natives/HeldBody.cpp's MeshProfile: the drawn radius profiles of round props (GraspProfiles.inc)
 pub mod blade;
 pub mod blade_contact;
@@ -23,5 +27,9 @@ pub mod handspace;
 pub mod held_body_mass;
 pub mod held_grip;
 pub mod held_grip_contact;
+pub mod loose_body;
+pub mod throw_velocity;
 pub mod mesh_profile;
+pub mod part_shape;
+pub mod hand_contact;
 pub mod person;

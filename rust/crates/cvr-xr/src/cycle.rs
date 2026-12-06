@@ -111,19 +111,6 @@ pub unsafe extern "C" fn cvr_xr_cycle_hands(input: *const CycleHandsIn) {
         let mut pose_valid = [false; 2];
         let mut scanner_hand = [0.0f32; 3];
         let hands = &crate::tracking::HANDS;
-        let guard = hands.lock.lock();
-        {
-            // The hand sample's stamp and head (the coherent view anchor's reference).
-            let ms = crate::tracking::now_ms();
-            crate::published::PUBLISHED.sample_ms.store((ms % 100000.0) as f32);
-            let d = crate::published::PUBLISHED.data.get(&guard);
-            let dof3 = Get3DofMovement() != 0;
-            let p = &crate::tracking::HEAD.pos;
-            let h = [p[0].load(), p[1].load(), p[2].load()];
-            d.sample_head_pos = if dof3 { [0.0; 3] } else { h };
-            d.sample_head_valid = true;
-            d.sample_origin = crate::tracking::origin_serial();
-        }
         // The head the hands are made relative to.
         let mut head = inp.hand_head;
         if core::ptr::read_volatile(core::ptr::addr_of!(CyberpunkVR_HandRelToFilteredHead)) != 0 {
@@ -131,9 +118,14 @@ pub unsafe extern "C" fn cvr_xr_cycle_hands(input: *const CycleHandsIn) {
             head.position = Vec3 { x: inp.base.position.x + fp.x, y: inp.base.position.y + fp.y, z: inp.base.position.z + fp.z };
             head.orientation = multiply_quat(inp.base.orientation, inp.filtered.orientation);
         }
-        // The Vive trackers (trackers.rs); the head as an XrPosef (orientation, then position).
+        // Perform all OpenXR runtime locate/action calls OUTSIDE HANDS.lock so a runtime stall during
+        // controller recenter never creates a cross-thread convoy with Present / game camera threads.
         crate::trackers::cvr_trackers_locate(local, view, inp.hand_time, &head as *const Pose as *const openxr_sys::Posef);
         let (grip_spaces, aim_spaces) = *crate::session::HAND_SPACES.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut local_hands, mut local_motion, mut local_aim_filter) = {
+            let guard = hands.lock.lock();
+            (*hands.hands.get(&guard), *hands.motion.get(&guard), *hands.aim_filter.get(&guard))
+        };
         let frame = crate::hands::HandsFrame {
             session,
             local_space: local,
@@ -152,11 +144,11 @@ pub unsafe extern "C" fn cvr_xr_cycle_hands(input: *const CycleHandsIn) {
         };
         let out = crate::hands::HandsOut {
             hands: {
-                let hp = hands.hands.get(&guard).as_mut_ptr();
+                let hp = local_hands.as_mut_ptr();
                 [hp.cast(), hp.add(1).cast()]
             },
-            motion: hands.motion.get(&guard).as_mut_ptr(),
-            aim_filter: hands.aim_filter.get(&guard).as_mut_ptr(),
+            motion: local_motion.as_mut_ptr(),
+            aim_filter: local_aim_filter.as_mut_ptr(),
             yaw_rel: hands.yaw_rel.as_ptr().cast(),
             yaw_valid: hands.yaw_valid.as_ptr(),
             ctrl: &mut ctrl,
@@ -180,6 +172,7 @@ pub unsafe extern "C" fn cvr_xr_cycle_hands(input: *const CycleHandsIn) {
             psvr2_triangle_touch: a.psvr2_triangle_touch,
             steam_frame: a.steam_frame,
             thumbrest_touch: a.thumbrest_touch,
+            cyberfinger: a.cyberfinger,
         };
         let input_frame = InputFrame {
             time: inp.display_time,
@@ -190,6 +183,23 @@ pub unsafe extern "C" fn cvr_xr_cycle_hands(input: *const CycleHandsIn) {
             scanner_hand,
         };
         crate::input::cvr_xr_sample_controllers(&actions, &input_frame, &mut ctrl, inp.ui_tracking, inp.ui_hands);
+        // Publish results back under a brief lock.
+        let guard = hands.lock.lock();
+        *hands.hands.get(&guard) = local_hands;
+        *hands.motion.get(&guard) = local_motion;
+        *hands.aim_filter.get(&guard) = local_aim_filter;
+        {
+            // The hand sample's stamp and head (the coherent view anchor's reference).
+            let ms = crate::tracking::now_ms();
+            crate::published::PUBLISHED.sample_ms.store((ms % 100000.0) as f32);
+            let d = crate::published::PUBLISHED.data.get(&guard);
+            let dof3 = Get3DofMovement() != 0;
+            let p = &crate::tracking::HEAD.pos;
+            let h = [p[0].load(), p[1].load(), p[2].load()];
+            d.sample_head_pos = if dof3 { [0.0; 3] } else { h };
+            d.sample_head_valid = true;
+            d.sample_origin = crate::tracking::origin_serial();
+        }
         drop(guard);
     }
 }

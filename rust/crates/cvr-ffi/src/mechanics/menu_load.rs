@@ -556,7 +556,8 @@ pub(super) fn update(m: &mut Menu) {
     let ready = with(|c| c.ready_load.take().map(|i| (i, c.handler.clone()))).flatten();
     if let Some((index, handler)) = ready {
         super::menu_main::close(m);
-        rt::call(&handler, "LoadSavedGame", &[A::N(index as f64)]);
+        // Deferred past `MENU` lock release in `menu_main::tick_frame` so `detach_session_handles()` runs cleanly before `LoadSavedGame`.
+        m.pending_load = Some((index, handler));
         return;
     }
     if with(|c| std::mem::replace(&mut c.error, false)).unwrap_or(false) {
@@ -600,4 +601,8 @@ pub(super) fn leave(m: &mut Menu) {
         close();
         m.gp.load = LoadState::default();
     }
+}
+pub(super) fn detach() {
+    let old = load().take();
+    drop(old);
 }

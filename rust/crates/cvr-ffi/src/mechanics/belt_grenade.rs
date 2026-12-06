@@ -1095,7 +1095,10 @@ fn attach_prop(pl: &Handle, item: &str, slot: &str, plane: i32) -> bool {
 fn ring_scale(s: &Belt, scale: f64) {
     let v = [scale as f32; 3];
     for c in s.grab.pin.iter().flatten() {
-        // SAFETY: the component, held; its visualScale a Vector3 written in place.
+        if !super::menu_rt::is_a(c, "entMeshComponent") {
+            continue;
+        }
+        // SAFETY: the mesh component, held; its visualScale a Vector3 written in place.
         if let Some(p) = unsafe { crate::script_call::property(c.instance, "visualScale") } {
             unsafe { *(p as *mut [f32; 3]) = v };
         }
@@ -1262,7 +1265,7 @@ fn update_prop_plane(s: &mut Belt, pl: &Handle, t: f64) {
 /// updateGrenadeGrab: every frame.
 pub(super) fn tick(s: &mut Belt, t: f64, dt: f64) {
     TRACE.store(s.cfg.b("grab_trace"), std::sync::atomic::Ordering::Relaxed);
-    let pl = player();
+    let pl = super::belt::frame_player(s);
     if pl.is_null() {
         return;
     }

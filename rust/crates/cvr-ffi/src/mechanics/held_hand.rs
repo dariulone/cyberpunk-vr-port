@@ -50,7 +50,11 @@ struct Ids {
     left: u64,
     right: u64,
     machinery: [usize; 3],
+    /// Aiming & zoom state-machine classes that never touch WeaponLeft directly: allow them to read the left-hand
+    /// weapon as WeaponRight so Focus (Cool_Left_Milestone_2), PlayerAiming, and ZoomTransition work left-handed (#356).
+    aiming_allow: [usize; 5],
     machine_listeners: [usize; 2],
+    default_cb: usize,
     player: usize,
     weapon: usize,
 }
@@ -62,7 +66,15 @@ fn ids() -> &'static Ids {
             left: red4ext_abi::tweakdbid::from_name("AttachmentSlots.WeaponLeft"),
             right: red4ext_abi::tweakdbid::from_name("AttachmentSlots.WeaponRight"),
             machinery: [class("DefaultTransition"), class("EquipmentSystemPlayerData"), class("EquipmentSystem")],
+            aiming_allow: [
+                class("AimingStateEvents"),
+                class("AimingStateDecisions"),
+                class("ZoomTransition"),
+                class("ZoomLevelAimDecisions"),
+                class("ZoomLevelAimEvents"),
+            ],
             machine_listeners: [class("DefaultTransitionAttachmentSlotsCallback"), class("PlayerPuppetAttachmentSlotsCallback")],
+            default_cb: class("DefaultTransitionAttachmentSlotsCallback"),
             player: class("PlayerPuppet"),
             weapon: class("WeaponObject"),
         }
@@ -107,7 +119,8 @@ pub(super) fn tick(dt: f64) {
     let ts = super::belt::transactions();
     let ids = ids();
     let in_slot = |slot: u64| rt::obj(&ts, "GetItemInSlot", &[A::H(&pl), A::Name(slot)]);
-    let right_empty = in_slot(ids.right).is_null();
+    let right = in_slot(ids.right);
+    let right_empty = right.is_null() || !super::menu_rt::is_a(&right, "WeaponObject");
     let was = ACTIVE.swap(right_empty, Relaxed);
     if was != right_empty {
         cvr_host::log!("[held] the left hand's weapon is the rules' held weapon: {right_empty} (from Rust)\n");
@@ -210,7 +223,10 @@ fn rules_caller(frame: &StackFrame) -> bool {
     for _ in 0..64 {
         // SAFETY: the VM's chain of live frames.
         let Some(fr) = (unsafe { f.as_ref() }) else { return true };
-        if native_origin(fr.func.cast()) || ids.machinery.iter().any(|&c| is_a(fr.context, c)) {
+        if native_origin(fr.func.cast()) {
+            return false;
+        }
+        if ids.machinery.iter().any(|&c| is_a(fr.context, c)) && !ids.aiming_allow.iter().any(|&c| is_a(fr.context, c)) {
             return false;
         }
         f = fr.parent;
@@ -295,13 +311,58 @@ unsafe fn event_slot(listener: *mut u8, item: *const Item, slot: u64) -> u64 {
         return slot;
     }
     let wants = unsafe { core::ptr::read_unaligned(cb.add(0x40) as *const u64) };
-    if !same_tdb(wants, ids.right) || ids.machine_listeners.iter().any(|&c| is_a(cb.cast(), c)) {
+    if !same_tdb(wants, ids.right) {
         return slot;
+    }
+    if ids.machine_listeners.iter().any(|&c| is_a(cb.cast(), c)) {
+        // Allow DefaultTransitionAttachmentSlotsCallback only when its m_transitionOwner is AimingState* (#356),
+        // keeping m_hasRightHandItemEquipped / m_itemChanged / m_hasThrowableMeleeWeapon accurate left-handed.
+        let mut allow_aim_cb = false;
+        if is_a(cb.cast(), ids.default_cb) {
+            if let Some(cls) = unsafe { object_class(cb.cast()) } {
+                let prop = cls
+                    .property(red4ext_abi::cname::CName::hashed("transitionOwner"))
+                    .or_else(|| cls.property(red4ext_abi::cname::CName::hashed("m_transitionOwner")));
+                if let Some(prop) = prop {
+                    // WeakHandle<DefaultTransition>: instance pointer at +0 (may live in scriptable value holder).
+                    let slot = unsafe { prop.value_ptr::<*const c_void>(cb.cast_mut().cast()) };
+                    if !slot.is_null() {
+                        let owner = unsafe { *slot };
+                        if is_a(owner, ids.aiming_allow[0]) || is_a(owner, ids.aiming_allow[1]) {
+                            allow_aim_cb = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !allow_aim_cb {
+            return slot;
+        }
     }
     // SAFETY: the event's item.
     let Some(id) = (unsafe { item.as_ref() }) else { return slot };
     if !player_weapon(id) {
-        return slot;
+        // Avoid dropping equip events for newly looted/drawn weapons that fire before the 0.5 s ITEMS refresh (#356).
+        let pl = super::belt::player();
+        let mut live_ok = false;
+        if !pl.is_null() {
+            let ts = super::belt::transactions();
+            let left_obj = rt::obj(&ts, "GetItemInSlot", &[A::H(&pl), A::Name(ids.left)]);
+            if !left_obj.is_null() && is_a(left_obj.instance, ids.weapon) {
+                if let Some(lid) = rt::call(&left_obj, "GetItemID", &[]).map(|o| unsafe { *(o.as_ptr() as *const Item) }) {
+                    if same_item(&lid, id) {
+                        live_ok = true;
+                        let mut items = ITEMS.lock().unwrap_or_else(|p| p.into_inner());
+                        if !items.iter().any(|i| same_item(i, id)) {
+                            items.push(*id);
+                        }
+                    }
+                }
+            }
+        }
+        if !live_ok {
+            return slot;
+        }
     }
     static SAID: AtomicU32 = AtomicU32::new(0);
     if SAID.fetch_add(1, Relaxed) < 12 {

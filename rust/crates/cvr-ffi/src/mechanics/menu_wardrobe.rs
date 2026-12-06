@@ -482,6 +482,14 @@ pub(super) fn finish() {
         cvr_host::log!("[VRMenu] wardrobe: closed (from Rust)\n");
     }
 }
+/// Release wardrobe session and scenario handles without script calls on world teardown.
+pub(super) fn detach() {
+    PENDING.store(false, Ordering::Relaxed);
+    HIDDEN.store(false, Ordering::Relaxed);
+    let old_s = with(|s| s.take());
+    let old_sc = SCENARIO.lock().unwrap_or_else(|p| p.into_inner()).take();
+    drop((old_s, old_sc));
+}
 
 // ---------------------------------------------------------------- the panels
 /// `host` is the wardrobe's canvas at (WD_X, P1Y) on the menu canvas.

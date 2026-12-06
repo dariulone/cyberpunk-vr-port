@@ -79,6 +79,8 @@ def pixel_eye(ir):
 def eye_lookups(ir):
     """Every `kind == 2` that picks the right half's frame offset -- select(kind == 2, W + x, x) -- compares the
     pixel's eye instead. 0 sites for a shader without such a lookup."""
+    if '!"cs"' not in ir:
+        return ir, 0
     b1, b0 = cbv_handle(ir, 1), cbv_handle(ir, 0)
     if not b1 or not b0:
         return ir, 0
@@ -469,11 +471,482 @@ def _built_from(ir, value, leaf, depth=6):
     return False
 
 
+def cloud_raymarch_seam(ir):
+    """Volumetric clouds raymarch (static cs 8a6c46c528ce5160, c944329b340f33c2): the two-halves eye split
+    compares half-res pixel x > W_half (fcmp fast ogt) instead of >= (oge), so the right eye's leftmost column
+    (x == W_half) falls into eye 1 at x_local = W_half (ndc_x > +1 with the left eye's matrix), painting a thin
+    vertical sliver along the right eye's left edge. Rewrite ogt -> oge on that eye-select comparison."""
+    m = re.search(
+        r'(?m)^  (%\d+) = fcmp fast ogt float (%\d+), (%\d+)\n'
+        r'  %\d+ = fsub fast float \2, \3\n'
+        r'  %\d+ = fptoui float %\d+ to i32\n'
+        r'  %\d+ = select i1 \1, i32 2, i32 1$',
+        ir,
+    )
+    if not m:
+        return ir, 0
+    cmp_v, x_v, half_v = m.group(1), m.group(2), m.group(3)
+    old = '  %s = fcmp fast ogt float %s, %s' % (cmp_v, x_v, half_v)
+    new = '  %s = fcmp fast oge float %s, %s' % (cmp_v, x_v, half_v)
+    ir, n = re.subn(r'(?m)^' + re.escape(old) + '$', new, ir, count=1)
+    if n != 1:
+        raise ValueError('cloud raymarch seam compare not rewritten')
+    return ir, 1
+
+
+EYE_RAY_ROWS = (89, 109)          # b12 SharedPixelConsts clip->ray (no translation): 89-92 left, 109-112 right
+
+
+def cloud_composite_eye(ir):
+    """Volumetric clouds bilateral composite (static ps 9f75f848c9637a00, 2026-12-04):
+    1. In two-halves stereo mode (b0[32].x != 0), the shader splits x into eye-local x < W/2 vs x >= W/2,
+       but unconditionally loads b12 rows 109-112 (right eye only) for BOTH eyes -- omitting left eye 89-92.
+       Under head roll, the ~28 deg horizontal offset of the right eye's off-axis frustum tilts the left eye's
+       reconstructed ray.z by ~sin(roll)*tan(28 deg). Near the horizon, wrong ray.z crosses zero in mid-sky so
+       |(cloud_min_z - cam.z) / ray.z| > scene_dist cuts a sharp dark band across the left eye's clouds
+       (ManualSave-534) and wipes clouds in front of distant mountains in the left eye (ManualSave-533).
+    2. In SBS mode the doubled eye-local x (x_local << 1) still adds +0.5 instead of +1.0 (0.25 px shift).
+    3. The 2x2 bilateral textureGather on the half-res cloud buffers crosses the x == W/2 stereo seam.
+
+    Fix: carry the shader's own `is_left = (x < W/2)` via phi into the SBS ray block, index b12 rows
+    89-92 (left) vs 109-112 (right), use exact pixel center (+1.0), and clamp the gather UV within the
+    pixel's own half-eye (0.75 cloud texel margin)."""
+    if '%struct.VolumetricCludsState' not in ir:
+        return ir, 0
+    b0, b6, b12 = cbv_handle(ir, 0), cbv_handle(ir, 6), cbv_handle(ir, 12)
+    if not b0 or not b6 or not b12:
+        return ir, 0
+    F = '%dx.types.CBufRet.f32'
+    # Match only shaders that load right-eye ray rows 109-112 WITHOUT loading left-eye row 89.
+    if re.search(r'cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b12) + r', i32 89\)', ir):
+        return ir, 0
+    r_loads = []
+    for k in range(4):
+        found = re.findall(
+            r'(?m)^  (%\d+) = call ' + re.escape(F) + r' @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, '
+            r'%dx\.types\.Handle ' + re.escape(b12) + r', i32 ' + str(EYE_RAY_ROWS[1] + k) + r'\)',
+            ir,
+        )
+        if len(found) != 1:
+            return ir, 0
+        r_loads.append(found[0])
+
+    # Locate the two-halves branch: br i1 %is_mono, label %merge, label %sbs_blk
+    m_mode = re.search(
+        r'(?m)^  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, '
+        r'%dx\.types\.Handle ' + re.escape(b0) + r', i32 ' + str(HALVES_ROW) + r'\).*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \1, 0\n'
+        r'  (%\d+) = icmp eq i32 \2, 0\n'
+        r'  br i1 \3, label (%\d+), label (%\d+)$',
+        ir,
+    )
+    if not m_mode:
+        raise ValueError('cloud composite: SBS mode branch not found')
+    is_mono, merge_lbl, sbs_lbl = m_mode.group(3), m_mode.group(4), m_mode.group(5)
+
+    # Locate `is_left = fcmp fast ult float %x, %half_w` and its shifted x_local inside sbs_lbl
+    m_split = re.search(
+        r'(?m)^  (%\d+) = fcmp fast ult float (%\d+), (%\d+)\n'
+        r'  %\d+ = fsub fast float \2, \3\n'
+        r'  (%\d+) = fptoui float %\d+ to i32\n'
+        r'  (%\d+) = select i1 \1, i32 %\d+, i32 \4\n'
+        r'  (%\d+) = shl i32 \5, 1\n'
+        r'  br label ' + re.escape(merge_lbl) + r'$',
+        ir,
+    )
+    if not m_split:
+        raise ValueError('cloud composite: left/right eye split not found')
+    is_left_v, shifted_v = m_split.group(1), m_split.group(6)
+
+    # Locate phi in merge_lbl that carries shifted_v from sbs_lbl and undef from entry (%0)
+    m_phi = re.search(
+        r'(?m)^  (%\d+) = phi i32 \[ ' + re.escape(shifted_v) + r', ' + re.escape(sbs_lbl) + r' \], \[ undef, (%\d+) \]$',
+        ir,
+    )
+    if not m_phi:
+        raise ValueError('cloud composite: shifted x phi not found')
+    phi_x, entry_lbl = m_phi.group(1), m_phi.group(2)
+
+    # Locate `uitofp phi_x` -> `fadd fast float %xf, 5.000000e-01`
+    m_xfloat = re.search(r'(?m)^  (%\d+) = uitofp i32 ' + re.escape(phi_x) + r' to float$', ir)
+    if not m_xfloat:
+        raise ValueError('cloud composite: uitofp of shifted x not found')
+    x_float_v = m_xfloat.group(1)
+
+    # Locate cloud texture inverse width (`1.0 / b6[9].x`) and gather UV.x
+    m_csize = re.search(
+        r'(?m)^  (%\d+) = call ' + re.escape(F) + r' @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, '
+        r'%dx\.types\.Handle ' + re.escape(b6) + r', i32 9\).*\n'
+        r'  (%\d+) = extractvalue ' + re.escape(F) + r' \1, 0\n'
+        r'  %\d+ = extractvalue ' + re.escape(F) + r' \1, 1\n'
+        r'  (%\d+) = fdiv fast float 1\.000000e\+00, \2$',
+        ir,
+    )
+    if not m_csize:
+        raise ValueError('cloud composite: cloud texture size not found')
+    inv_cloud_w = m_csize.group(3)
+
+    gathers = re.findall(
+        r'(?m)^  %\d+ = call %dx\.types\.ResRet\.f32 @dx\.op\.textureGather\.f32\(i32 73, '
+        r'%dx\.types\.Handle %\d+, %dx\.types\.Handle %\d+, float (%\d+), float (%\d+),',
+        ir,
+    )
+    if len(gathers) != 5 or len({u for u, _ in gathers}) != 1:
+        raise ValueError('cloud composite: unexpected textureGather count (%d)' % len(gathers))
+    gather_u = gathers[0][0]
+
+    q = '%cce.'
+    lines = ir.split('\n')
+
+    # 1. Insert `%cce.left = phi i1` right after `%phi_x = phi i32` in merge_lbl
+    at_phi = next(i for i, l in enumerate(lines) if l.startswith('  %s = phi i32 ' % phi_x))
+    lines.insert(at_phi + 1, '  %sleft = phi i1 [ %s, %s ], [ true, %s ]' % (q, is_left_v, sbs_lbl, entry_lbl))
+
+    # 2. Insert row selection right before the b12[109] load and rewrite rows 109..112
+    at_r0 = next(i for i, l in enumerate(lines) if l.startswith('  %s = ' % r_loads[0]))
+    row_code = [
+        '  %sr0 = select i1 %sleft, i32 %d, i32 %d' % (q, q, EYE_RAY_ROWS[0], EYE_RAY_ROWS[1]),
+        '  %sr1 = add i32 %sr0, 1' % (q, q),
+        '  %sr2 = add i32 %sr0, 2' % (q, q),
+        '  %sr3 = add i32 %sr0, 3' % (q, q),
+    ]
+    lines[at_r0:at_r0] = row_code
+    for k, ld in enumerate(r_loads):
+        at = next(i for i, l in enumerate(lines) if l.startswith('  %s = ' % ld))
+        lines[at], n = re.subn(r'i32 %d\)' % (EYE_RAY_ROWS[1] + k), 'i32 %sr%d)' % (q, k), lines[at], count=1)
+        if n != 1:
+            raise ValueError('cloud composite: row %d not rewritten' % (EYE_RAY_ROWS[1] + k))
+
+    # 3. Fix pixel-center offset for doubled eye-local x: +0.5 -> +1.0
+    fixed_center = False
+    for i, l in enumerate(lines):
+        if re.match(r'^  %\d+ = fadd fast float ' + re.escape(x_float_v) + r', 5\.000000e-01$', l):
+            lines[i] = l.replace('5.000000e-01', '1.000000e+00', 1)
+            fixed_center = True
+            break
+    if not fixed_center:
+        raise ValueError('cloud composite: eye-local pixel center add not found')
+
+    # 4. Clamp bilateral textureGather UV.x to the pixel's own stereo half (0.75 cloud texel margin)
+    first_gather = next(i for i, l in enumerate(lines) if '@dx.op.textureGather.f32(' in l)
+    clamp_code = [
+        '  %spad = fmul fast float %s, 7.500000e-01' % (q, inv_cloud_w),
+        '  %slmax = fsub fast float 5.000000e-01, %spad' % (q, q),
+        '  %srmin = fadd fast float 5.000000e-01, %spad' % (q, q),
+        '  %sul = call float @dx.op.binary.f32(i32 36, float %s, float %slmax)' % (q, gather_u, q),
+        '  %sur = call float @dx.op.binary.f32(i32 35, float %s, float %srmin)' % (q, gather_u, q),
+        '  %susbs = select i1 %sleft, float %sul, float %sur' % (q, q, q, q),
+        '  %su = select i1 %s, float %s, float %susbs' % (q, is_mono, gather_u, q),
+    ]
+    lines[first_gather:first_gather] = clamp_code
+    rewritten_gathers = 0
+    for i in range(first_gather + len(clamp_code), len(lines)):
+        if '@dx.op.textureGather.f32(' in lines[i]:
+            old_tok = ', float %s, ' % gather_u
+            if old_tok in lines[i]:
+                lines[i] = lines[i].replace(old_tok, ', float %su, ' % q, 1)
+                rewritten_gathers += 1
+    if rewritten_gathers != 5:
+        raise ValueError('cloud composite: expected 5 textureGathers rewritten, got %d' % rewritten_gathers)
+
+    return '\n'.join(lines), 1
+
+
+def cloud_tile_classifier_eye(ir):
+    """Volumetric clouds tile classifier (static cs 6c70d8fa88d7fd5a, f2a34ef4eb5ac98f, 2026-12-04):
+    Classifies each 16x16 (or 32x32) screen tile into the indirect dispatch & composite draw list by testing
+    `cam.z + tile_max_depth * ray_z >= cloud_min_z`. In two-halves stereo mode (b0[32].x != 0):
+    1. It evaluates ray_z with the UNION frame matrix b12[21..24].z and full-SBS ndc_x ([-1, 0] left, [0, +1]
+       right). At roll == 0, right.z == 0 hides the error; at roll != 0, right.z = -sin(roll)*tan_fov shifts
+       ray_z steeply negative for one eye, falsely culling cloud tiles over distant mountains (ManualSave-533).
+    2. It samples one unrolled offset (tile_x + tile/2, tile_y - tile), assuming screen -Y is world +Z.
+
+    Fix: in SBS mode, compute eye-local tile center NDC, select each eye's own ray matrix b12[89..92] (left)
+    or b12[109..112] (right), normalize ray_z per unit planar depth via scale-invariant `p.z / dot(p, fwd)`
+    (using b12[1..3].z forward), and add the exact roll-safe conservative tile bound
+    `(|row0.z| * dx_ndc + |row1.z| * dy_ndc) / |dot(p, fwd)|` with 1.5-tile padding in both X and Y."""
+    if '%struct.VolumetricCludsState' not in ir or '@dx.op.atomicBinOp.i32' not in ir:
+        return ir, 0
+    b0, b1, b6, b12 = cbv_handle(ir, 0), cbv_handle(ir, 1), cbv_handle(ir, 6), cbv_handle(ir, 12)
+    if not b0 or not b1 or not b6 or not b12:
+        return ir, 0
+    F = '%dx.types.CBufRet.f32'
+
+    # Match the mono union ray_z sequence: b12[21..24].z combined by FMad, then multiplied by max_depth
+    m_ray = re.search(
+        r'(?m)^  (%\d+) = call ' + re.escape(F) + r' @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b12) + r', i32 21\).*\n'
+        r'  (%\d+) = extractvalue ' + re.escape(F) + r' \1, 2\n'
+        r'  (%\d+) = call ' + re.escape(F) + r' @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b12) + r', i32 22\).*\n'
+        r'  (%\d+) = extractvalue ' + re.escape(F) + r' \3, 2\n'
+        r'  (%\d+) = call ' + re.escape(F) + r' @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b12) + r', i32 23\).*\n'
+        r'  (%\d+) = extractvalue ' + re.escape(F) + r' \5, 2\n'
+        r'  (%\d+) = call ' + re.escape(F) + r' @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b12) + r', i32 24\).*\n'
+        r'  (%\d+) = extractvalue ' + re.escape(F) + r' \7, 2\n'
+        r'  (%\d+) = fmul fast float \2, %\d+\n'
+        r'  (%\d+) = call float @dx\.op\.tertiary\.f32\(i32 46, float \4, float %\d+, float \9\).*\n'
+        r'  (%\d+) = call float @dx\.op\.tertiary\.f32\(i32 46, float \6, float 1\.000000e\+00, float \10\).*\n'
+        r'  (%\d+) = call float @dx\.op\.tertiary\.f32\(i32 46, float \8, float 1\.000000e\+00, float \11\).*$',
+        ir,
+    )
+    if not m_ray:
+        return ir, 0
+    mono_rz = m_ray.group(12)
+
+    # Find `%mul = fmul fast float %max_depth, %mono_rz`
+    m_mul = re.search(r'(?m)^  (%\d+) = fmul fast float (%\d+), ' + re.escape(mono_rz) + r'$', ir)
+    if not m_mul:
+        raise ValueError('cloud tile classifier: depth * ray_z multiply not found')
+    mul_v = m_mul.group(1)
+
+    # Locate tile_size (`mul i32 8|16, %scale`), full-res tile_x (`mul i32 %phi_half_x, %scale`),
+    # full-res tile_y (`mul i32 %tile_row, %tile_size`), and `is_sbs` (`b0[32].x != 0`) dominating label %185.
+    m_ts = re.search(
+        r'(?m)^  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b6) + r', i32 8\).*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \1, 3\n'
+        r'  (%\d+) = mul i32 (?:8|16), \2$',
+        ir,
+    )
+    if not m_ts:
+        raise ValueError('cloud tile classifier: tile_size not found')
+    tile_size_v = m_ts.group(3)
+
+    m_txy = re.search(
+        r'(?m)^  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b6) + r', i32 8\).*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \1, 3\n'
+        r'  (%\d+) = mul i32 %\d+, \2\n'
+        r'(?:  %\d+ = load i32.*\n)*'
+        r'  (%\d+) = mul i32 %\d+, ' + re.escape(tile_size_v) + r'\n'
+        r'(?:  %\d+ = load i32.*\n)*'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 ' + str(HALVES_ROW) + r'\).*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \5, 0\n'
+        r'  (%\d+) = icmp ne i32 \6, 0$',
+        ir,
+    )
+    if not m_txy:
+        raise ValueError('cloud tile classifier: tile_x / tile_y / is_sbs not found')
+    tile_x_v, tile_y_v, is_sbs_v = m_txy.group(3), m_txy.group(4), m_txy.group(7)
+
+    # Locate inv_H = b12[27].w
+    m_inv = re.search(
+        r'(?m)^  (%\d+) = call ' + re.escape(F) + r' @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b12) + r', i32 27\).*\n'
+        r'  %\d+ = extractvalue ' + re.escape(F) + r' \1, 2\n'
+        r'  (%\d+) = extractvalue ' + re.escape(F) + r' \1, 3$',
+        ir,
+    )
+    if not m_inv:
+        raise ValueError('cloud tile classifier: b12[27].w inv_H not found')
+    inv_h_v = m_inv.group(2)
+
+    q = '%ctc.'
+    eps_lit = ham.lit(1e-6)
+    code = [
+        '  %sdims = call %s @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 9)' % (q, F, b6),
+        '  %sfw = extractvalue %s %sdims, 2' % (q, F, q),
+        '  %shw = fmul fast float %sfw, 5.000000e-01' % (q, q),
+        '  %stx = uitofp i32 %s to float' % (q, tile_x_v),
+        '  %sty = uitofp i32 %s to float' % (q, tile_y_v),
+        '  %sts = uitofp i32 %s to float' % (q, tile_size_v),
+        '  %sright = fcmp fast oge float %stx, %shw' % (q, q, q),
+        '  %stx_r = fsub fast float %stx, %shw' % (q, q, q),
+        '  %slx = select i1 %sright, float %stx_r, float %stx' % (q, q, q, q),
+        '  %shts = fmul fast float %sts, 5.000000e-01' % (q, q),
+        '  %scx0 = fadd fast float %slx, %shts' % (q, q, q),
+        '  %scx = fadd fast float %scx0, 5.000000e-01' % (q, q),
+        '  %scy0 = fadd fast float %sty, %shts' % (q, q, q),
+        '  %scy = fadd fast float %scy0, 5.000000e-01' % (q, q),
+        '  %sux = fdiv fast float %scx, %shw' % (q, q, q),
+        '  %sux2 = fmul fast float %sux, 2.000000e+00' % (q, q),
+        '  %sndcx = fadd fast float %sux2, -1.000000e+00' % (q, q),
+        '  %suy = fmul fast float %scy, %s' % (q, q, inv_h_v),
+        '  %suy2 = fmul fast float %suy, 2.000000e+00' % (q, q),
+        '  %sndcny = fsub fast float 1.000000e+00, %suy2' % (q, q),
+        '  %spad = fmul fast float %sts, 1.500000e+00' % (q, q),
+        '  %sdx0 = fdiv fast float %spad, %shw' % (q, q, q),
+        '  %sdx = fmul fast float %sdx0, 2.000000e+00' % (q, q),
+        '  %sdy0 = fmul fast float %spad, %s' % (q, q, inv_h_v),
+        '  %sdy = fmul fast float %sdy0, 2.000000e+00' % (q, q),
+        '  %srow0 = select i1 %sright, i32 %d, i32 %d' % (q, q, EYE_RAY_ROWS[1], EYE_RAY_ROWS[0]),
+        '  %srow1 = add i32 %srow0, 1' % (q, q),
+        '  %srow2 = add i32 %srow0, 2' % (q, q),
+        '  %srow3 = add i32 %srow0, 3' % (q, q),
+    ]
+    for k in range(4):
+        code.append('  %sm%d = call %s @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 %srow%d)' % (q, k, F, b12, q, k))
+        for c, axis in enumerate('xyz'):
+            code.append('  %sm%d%s = extractvalue %s %sm%d, %d' % (q, k, axis, F, q, k, c))
+    for axis in 'xyz':
+        code += [
+            '  %sp0%s = fmul fast float %sm0%s, %sndcx' % (q, axis, q, axis, q),
+            '  %sp1%s = call float @dx.op.tertiary.f32(i32 46, float %sm1%s, float %sndcny, float %sp0%s)' % (q, axis, q, axis, q, q, axis),
+            '  %sp2%s = fadd fast float %sm2%s, %sm3%s' % (q, axis, q, axis, q, axis),
+            '  %sp%s = fadd fast float %sp1%s, %sp2%s' % (q, axis, q, axis, q, axis),
+        ]
+    # Frame forward = (b12[1].z, b12[2].z, b12[3].z)
+    for k, axis in enumerate('xyz', start=1):
+        code += [
+            '  %sf%d = call %s @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 %d)' % (q, k, F, b12, k),
+            '  %sf%s = extractvalue %s %sf%d, 2' % (q, axis, F, q, k),
+        ]
+    code += [
+        '  %sd0 = fmul fast float %spx, %sfx' % (q, q, q),
+        '  %sd1 = call float @dx.op.tertiary.f32(i32 46, float %spy, float %sfy, float %sd0)' % (q, q, q, q),
+        '  %sden = call float @dx.op.tertiary.f32(i32 46, float %spz, float %sfz, float %sd1)' % (q, q, q, q),
+        '  %snden = fsub fast float 0.000000e+00, %sden' % (q, q),
+        '  %saden0 = call float @dx.op.binary.f32(i32 35, float %sden, float %snden)' % (q, q, q),
+        '  %saden = call float @dx.op.binary.f32(i32 35, float %saden0, float %s)' % (q, q, eps_lit),
+        '  %sdneg = fcmp fast olt float %sden, 0.000000e+00' % (q, q),
+        '  %snsafe = fsub fast float 0.000000e+00, %saden' % (q, q),
+        '  %ssden = select i1 %sdneg, float %snsafe, float %saden' % (q, q, q, q),
+        '  %snr0z = fsub fast float 0.000000e+00, %sm0z' % (q, q),
+        '  %sar0z = call float @dx.op.binary.f32(i32 35, float %sm0z, float %snr0z)' % (q, q, q),
+        '  %snr1z = fsub fast float 0.000000e+00, %sm1z' % (q, q),
+        '  %sar1z = call float @dx.op.binary.f32(i32 35, float %sm1z, float %snr1z)' % (q, q, q),
+        '  %spz0 = fmul fast float %sar0z, %sdx' % (q, q, q),
+        '  %spz1 = call float @dx.op.tertiary.f32(i32 46, float %sar1z, float %sdy, float %spz0)' % (q, q, q, q),
+        '  %srzc = fdiv fast float %spz, %ssden' % (q, q, q),
+        '  %srzp = fdiv fast float %spz1, %saden' % (q, q, q),
+        '  %srzm = fadd fast float %srzc, %srzp' % (q, q, q),
+        '  %srz = select i1 %s, float %srzm, float %s' % (q, is_sbs_v, q, mono_rz),
+    ]
+
+    lines = ir.split('\n')
+    at_mul = next(i for i, l in enumerate(lines) if l.startswith('  %s = ' % mul_v))
+    lines[at_mul] = re.sub(re.escape(mono_rz) + r'\b', q + 'rz', lines[at_mul], count=1)
+    lines[at_mul:at_mul] = code
+    return '\n'.join(lines), 1
+
+
+def vision_decal_output_half(ir):
+    """2.5 engine stereo VisionMode output-res deferred decal split fix (Bug #2, 2026-12-05).
+
+    VisionMode / drone scanner road-highlight decals (e.g. e84ab15e358200b3 and 33 sibling permutations)
+    render at output resolution (b1[47].x = full output width, e.g. 5296) rather than render resolution
+    (b0[2].x = render width, e.g. 3072). In the two-halves stereo branch (b0[32].x != 0), the engine
+    incorrectly computes the eye split half-width as `uint(b0[2].x * 0.5)` instead of `uint(b1[47].x * 0.5)`.
+    Every right-eye pixel then subtracts 1536 instead of 2648, shifting its OBB test +1112 px off-target
+    so the highlight vanishes in the right eye. Rewrite that single `b0[2]` load to `b1[47]`."""
+    b0, b1, b12 = cbv_handle(ir, 0), cbv_handle(ir, 1), cbv_handle(ir, 12)
+    if not b0 or not b1 or not b12:
+        return ir, 0
+    # Require both b12[135] (output->render scale used by VisionMode decals) and b1[47] (output resolution)
+    if not re.search(r'cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b12) + r', i32 135\)', ir):
+        return ir, 0
+    if not re.search(r'cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b1) + r', i32 47\)', ir):
+        return ir, 0
+    if not re.search(r'cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 ' + str(HALVES_ROW) + r'\)', ir):
+        return ir, 0
+    pat = re.compile(
+        r'(?m)^  (%\d+) = call %dx\.types\.CBufRet\.f32 @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, '
+        r'%dx\.types\.Handle ' + re.escape(b0) + r', i32 2\)([^\n]*)\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.f32 \1, 0\n'
+        r'  (%\d+) = fmul fast float \3, 5\.000000e-01\n'
+        r'  (%\d+) = fptoui float \4 to i32\n'
+        r'  (%\d+) = icmp ult i32 %\d+, \5$'
+    )
+    matches = list(pat.finditer(ir))
+    if not matches:
+        return ir, 0
+    if len(matches) != 1:
+        raise ValueError('vision_decal_output_half: expected 1 split match, found %d' % len(matches))
+    m = matches[0]
+    old_load = '  %s = call %%dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 2)%s' % (
+        m.group(1), b0, m.group(2))
+    new_load = '  %s = call %%dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 47)%s' % (
+        m.group(1), b1, m.group(2))
+    patched_block = m.group(0).replace(old_load, new_load, 1)
+    return ir[:m.start()] + patched_block + ir[m.end():], 1
+
+
+def foliage_ign_stabilize(ir):
+    """SpeedTree foliage IGN alpha-cutout & shadow-map LOD stabilization (Bug #3B, 2026-12-05).
+
+    SpeedTree foliage pixel shaders (both depth-only shadow-map PS and GBuffer PS) apply screen-space
+    Interleaved Gradient Noise (IGN) with a frame-animated offset to the alpha-test threshold:
+        threshold = min((1.0 + IGN(SV_Pos.xy + frame_off)) * base_thresh, 0.9)
+    In VR stereo and across frames, different screen-space pixel coordinates and frame offsets discard
+    different foliage texels between left/right eyes and between frames, causing severe shimmering and
+    shadow-map flicker on bushes/trees.
+    Fix:
+    1. Replace the IGN `[0, 1)` term feeding `fadd fast float %ign, 1.000000e+00` -> `5.000000e-01`
+       (constant `1.5 * base_thresh`), ONLY when followed by the SpeedTree `fmin(..., 0.9)` + `discard`.
+    2. On depth-only shadow-map foliage PS (no `storeOutput`), also freeze the temporal LOD cross-fade
+       3D blue-noise slice (`b0[30].y & 63` -> `0`) so shadow-map foliage LOD dither stops flickering."""
+    ign_pat1 = re.compile(
+        r'(?m)(^  (%\d+) = call float @dx\.op\.dot2\.f32\(i32 54, float %\d+, float %\d+, '
+        r'float 0x3FB12E2860000000, float 0x3F77E8B200000000\)[^\n]*\n'
+        r'  (%\d+) = call float @dx\.op\.unary\.f32\(i32 22, float \2\)[^\n]*\n'
+        r'  (%\d+) = fmul fast float \3, 0x404A7DD040000000\n'
+        r'  (%\d+) = call float @dx\.op\.unary\.f32\(i32 22, float \4\)[^\n]*\n)'
+        r'  (%\d+) = fadd fast float \5, 1\.000000e\+00\n'
+        r'(  (%\d+) = fmul fast float \6, %\d+\n'
+        r'  %\d+ = call float @dx\.op\.binary\.f32\(i32 36, float \8, float 0x3FECCCCCC0000000\)[^\n]*\n)'
+    )
+    ign_pat2 = re.compile(
+        r'(?m)(^  (%\d+) = call float @dx\.op\.dot2\.f32\(i32 54, float %\d+, float %\d+, '
+        r'float 0x3FB12E2860000000, float 0x3F77E8B200000000\)[^\n]*\n'
+        r'  (%\d+) = call float @dx\.op\.unary\.f32\(i32 22, float \2\)[^\n]*\n'
+        r'  (%\d+) = fmul fast float \3, 0x404A7DD040000000\n'
+        r'  (%\d+) = call float @dx\.op\.unary\.f32\(i32 22, float \4\)[^\n]*\n)'
+        r'  (%\d+) = fsub fast float (%\d+), \5\n'
+        r'(  (%\d+) = fcmp fast olt float \6, 0\.000000e\+00\n'
+        r'  call void @dx\.op\.discard\(i32 82, i1 \9\))'
+    )
+    m1 = list(ign_pat1.finditer(ir))
+    m2 = list(ign_pat2.finditer(ir))
+    if not m1 and not m2:
+        return ir, 0
+    if len(m1) + len(m2) != 1:
+        raise ValueError('foliage_ign_stabilize: expected 1 IGN cutout match, found %d+%d' % (len(m1), len(m2)))
+    if m1:
+        m = m1[0]
+        tail = ir[m.end():m.end() + 900]
+        if '@dx.op.discard(' not in tail:
+            return ir, 0
+        add_v = m.group(6)
+        ir = (
+            ir[:m.start()]
+            + m.group(1)
+            + f'  {add_v} = fadd fast float 5.000000e-01, 1.000000e+00\n'
+            + m.group(7)
+            + ir[m.end():]
+        )
+    else:
+        m = m2[0]
+        sub_v, alpha_v = m.group(6), m.group(7)
+        ir = (
+            ir[:m.start()]
+            + m.group(1)
+            + f'  {sub_v} = fsub fast float {alpha_v}, 5.000000e-01\n'
+            + m.group(8)
+            + ir[m.end():]
+        )
+    sites = 1
+    # Depth-only shadow-map foliage PS: freeze temporal LOD blue-noise slice (b0[30].y & 63 -> 0)
+    if '@dx.op.storeOutput.' not in ir:
+        b0 = cbv_handle(ir, 0)
+        if b0:
+            lod_pat = re.compile(
+                r'(?m)(^  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, '
+                r'%dx\.types\.Handle ' + re.escape(b0) + r', i32 30\)[^\n]*\n'
+                r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \2, 1\n'
+                r'  (%\d+) = and i32 \3, 63\n)'
+                r'(  %\d+ = call %dx\.types\.ResRet\.f32 @dx\.op\.textureLoad\.f32\(i32 66, '
+                r'%dx\.types\.Handle %\d+, i32 0, i32 %\d+, i32 %\d+, )i32 \4(, )'
+            )
+            lm = lod_pat.search(ir)
+            if lm:
+                ir = ir[:lm.start()] + lm.group(1) + lm.group(5) + 'i32 0' + lm.group(6) + ir[lm.end():]
+                sites += 1
+    return ir, sites
+
+
 def build(original):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         ir = ham.disassemble(original, work)
         ir, sites = eye_lookups(ir)
+        ir, seam = cloud_raymarch_seam(ir)
+        sites += seam
         ir, world = frame_world(ir)
         if world:
             ir = underwater_clarity(ir)
@@ -482,6 +955,14 @@ def build(original):
         sites += wet
         ir, cells = cell_side(ir)
         sites += cells
+        ir, ccomp = cloud_composite_eye(ir)
+        sites += ccomp
+        ir, ctile = cloud_tile_classifier_eye(ir)
+        sites += ctile
+        ir, vdec = vision_decal_output_half(ir)
+        sites += vdec
+        ir, fign = foliage_ign_stabilize(ir)
+        sites += fign
         if not sites:
             return None, 0
         container = ham.assemble(ir, work)

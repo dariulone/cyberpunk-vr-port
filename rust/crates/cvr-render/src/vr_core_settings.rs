@@ -212,13 +212,43 @@ pub extern "C" fn SetLauncherModes(vr: i32, plane: i32) {
     save(get(g.width), get(g.height));
 }
 
-/// ChooseVRLaunch, at the plugin's Load before it registers or hooks anything: the launcher's file, then the dialog
-/// (when shown) over the few live keys it displays. False: the desktop game was chosen.
-pub fn choose_vr_launch() -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchChoice {
+    pub vr: bool,
+    /// Value of `vr_enabled` loaded from `vrport-launcher.ini` before any override or dialog.
+    pub previous_vr_enabled: bool,
+    /// True when chosen by a CLI flag or environment variable rather than the launcher/ini.
+    pub overridden: bool,
+}
+
+static DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// ChooseVRLaunch, at the plugin's Load before it registers or hooks anything: the launcher's file, optional CLI/env
+/// overrides, then the dialog (when shown) over the few live keys it displays.
+pub fn choose_vr_launch_detailed() -> LaunchChoice {
+    DIALOG_SHOWN.store(false, Release);
     crate::runtime_paths::cvr_init_runtime_paths();
     (rt().load_launcher_config)();
+    let previous_vr_enabled = launcher::VR_ENABLED.load(Relaxed) != 0;
+    if let Some((ovr, source)) = cvr_settings::launch_override::detect() {
+        let vr = ovr == cvr_settings::launch_override::LaunchOverride::ForceVr;
+        log(&format!(
+            "[launcher] Launch mode forced to {} by {} (saved vrport-launcher.ini preference unchanged).\n",
+            if vr { "VR" } else { "Desktop" },
+            source
+        ));
+        return LaunchChoice {
+            vr,
+            previous_vr_enabled,
+            overridden: true,
+        };
+    }
     if get(l().show) == 0 {
-        return launcher::VR_ENABLED.load(Relaxed) != 0;
+        return LaunchChoice {
+            vr: previous_vr_enabled,
+            previous_vr_enabled,
+            overridden: false,
+        };
     }
     // Read just the controls displayed by the dialog. The live poll also installs renderer patches, so it must wait
     // until VR has actually been selected.
@@ -253,8 +283,20 @@ pub fn choose_vr_launch() -> bool {
     }
     picks().preview = true;
     cvr_settings::launcher_dialog::cvr_launcher_show();
+    DIALOG_SHOWN.store(true, Release);
     picks().preview = false;
-    launcher::VR_ENABLED.load(Relaxed) != 0
+    let vr = launcher::VR_ENABLED.load(Relaxed) != 0;
+    LaunchChoice {
+        vr,
+        previous_vr_enabled,
+        overridden: false,
+    }
+}
+
+/// ChooseVRLaunch, at the plugin's Load before it registers or hooks anything: the launcher's file, then the dialog
+/// (when shown) over the few live keys it displays. False: the desktop game was chosen.
+pub fn choose_vr_launch() -> bool {
+    choose_vr_launch_detailed().vr
 }
 #[no_mangle]
 pub extern "C" fn ChooseVRLaunch() -> bool {
@@ -285,7 +327,7 @@ pub extern "C" fn PrepareStartupLiveControls() {
         picks().submitted = false;
     }
     let g = l();
-    if get(g.show) != 0 {
+    if DIALOG_SHOWN.load(Acquire) {
         return;
     }
     // A pick from a reshaped ladder names a VRCAM component that no longer exists, and an entry only engine stereo
@@ -305,6 +347,9 @@ pub extern "C" fn PrepareStartupLiveControls() {
             get(g.hmd_type)
         ));
         save(w, h);
+    }
+    if get(g.show) != 0 {
+        return;
     }
     log(&format!(
         "Launcher skipped (show_launcher=0): {}x{}, HMD type {}; startup wait {} ms\n",

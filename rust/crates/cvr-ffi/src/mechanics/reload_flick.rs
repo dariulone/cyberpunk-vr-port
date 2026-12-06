@@ -1,7 +1,7 @@
 //! main's reload/mag_flick.lua, reload/grip_arc.lua and reload/mag_release.lua: B owns a pistol magazine's release, and
 //! for its first 220 ms the controller can direct that same falling prop outward with a flick (the XR samples before
 //! the IK and the recoil, 26cdb7f83); the slide's grip tested at the nearest point of the cant-relief arc, not only at
-//! its two ends (9528baf08's arc); a B edge hands a seated pistol magazine straight to an available grip (H3VR2's
+//! its two ends (9528baf08's arc); a B edge hands a seated pistol magazine straight to an available grip (VR
 //! MagazineRelease.OnMagazineRemove -> GrabMagazine -> ForceGrab, 4a50f93cb).
 use super::belt::{native, V3};
 use crate::script_call::Value;

@@ -7,7 +7,7 @@
 //! window (dev_windows.rs) starts and stops a take; the sampling and the file are the main thread's tick.
 use super::belt::{components, conj, item_id, player, qmul, qrot, record_name, Q, V3};
 use crate::script_call::{call_native, method, Value};
-use red4ext_abi::handle::Handle;
+use red4ext_abi::handle::{Handle, WeakHandle};
 use std::sync::Mutex;
 
 /// Finger bones (player_bone_names.txt): 5 metacarpals, thumb 1-2, then index / middle / ring / pinky 1-2-3.
@@ -42,14 +42,14 @@ struct Rec {
     on: bool,
     t: f64,
     lines: Vec<String>,
-    slot_comp: Handle,
+    slot_comp: WeakHandle,
     last: Option<String>,
     /// Asked by the window, done by the tick: Some(true) start, Some(false) stop and save.
     ask: Option<bool>,
 }
 // SAFETY: the slot component is used on the game's main thread only (the window reads the counters).
 unsafe impl Send for Rec {}
-static REC: Mutex<Rec> = Mutex::new(Rec { on: false, t: 0.0, lines: Vec::new(), slot_comp: Handle::null(), last: None, ask: None });
+static REC: Mutex<Rec> = Mutex::new(Rec { on: false, t: 0.0, lines: Vec::new(), slot_comp: WeakHandle::null(), last: None, ask: None });
 
 fn native4(name: &str, idx: i32) -> [f32; 4] {
     // SAFETY: the plugin's own natives.
@@ -108,15 +108,17 @@ fn model_pos(frame: &(V3, Q), p: [f32; 4]) -> V3 {
 }
 /// The weapon's slot component (found once per take: the first SlotComponent that answers a slot).
 fn slot_comp(rec: &mut Rec, weapon: &Handle, name: &str) -> Handle {
-    if rec.slot_comp.is_null() {
-        for c in components(weapon) {
-            if super::belt::class_name(&c).contains("SlotComponent") && super::reload_core::slot_world(&c, name).is_some() {
-                rec.slot_comp = c;
-                break;
-            }
+    let cached = rec.slot_comp.lock();
+    if !cached.is_null() {
+        return cached;
+    }
+    for c in components(weapon) {
+        if super::belt::class_name(&c).contains("SlotComponent") && super::reload_core::slot_world(&c, name).is_some() {
+            rec.slot_comp = WeakHandle::from_handle(&c);
+            return c;
         }
     }
-    rec.slot_comp.clone()
+    Handle::null()
 }
 fn slot_any(rec: &mut Rec, weapon: &Handle, frame: &(V3, Q), names: &[&str]) -> Option<V3> {
     names.iter().find_map(|n| {
@@ -127,10 +129,11 @@ fn slot_any(rec: &mut Rec, weapon: &Handle, frame: &(V3, Q), names: &[&str]) -> 
     })
 }
 fn slot_rot_any(rec: &Rec, frame: &(V3, Q), names: &[&str]) -> Option<Q> {
-    if rec.slot_comp.is_null() {
+    let sc = rec.slot_comp.lock();
+    if sc.is_null() {
         return None;
     }
-    names.iter().find_map(|n| super::reload_core::slot_world(&rec.slot_comp, n).map(|(_, q)| qmul(frame.1, q)))
+    names.iter().find_map(|n| super::reload_core::slot_world(&sc, n).map(|(_, q)| qmul(frame.1, q)))
 }
 /// The item in a hand slot: model-space position and rotation, and its record.
 fn held(pl: &Handle, frame: &(V3, Q), slot: &str) -> (Option<[f64; 7]>, Option<String>) {
@@ -207,7 +210,7 @@ const HEADER: &str = "-- VR reload recording v2, MODEL space. l/r = wrist L/R, w
 
 fn start(rec: &mut Rec) {
     super::reload_frame::register_rigs();
-    (rec.on, rec.t, rec.slot_comp) = (true, 0.0, Handle::null());
+    (rec.on, rec.t, rec.slot_comp) = (true, 0.0, WeakHandle::null());
     rec.lines.clear();
     native_i("VRRecordFK", &[Value::Int32(1)]);
     cvr_host::log!("[Recorder] recording (from Rust)\n");
@@ -286,9 +289,16 @@ pub(super) fn dev_window(frame: [f32; 2]) {
         }
     });
 }
+/// PlayerPuppet.OnDetach: drop the cached slot component before the old world tears down.
+pub(super) fn detach() {
+    let mut rec = REC.lock().unwrap_or_else(|p| p.into_inner());
+    rec.slot_comp = WeakHandle::null();
+}
 /// The mod's onShutdown: the FK recording let go (a take in progress is not saved, as the mod's was not).
 pub(super) fn shutdown() {
-    if REC.lock().unwrap_or_else(|p| p.into_inner()).on {
+    let mut rec = REC.lock().unwrap_or_else(|p| p.into_inner());
+    rec.slot_comp = WeakHandle::null();
+    if rec.on {
         native_i("VRRecordFK", &[Value::Int32(0)]);
     }
 }
@@ -299,7 +309,10 @@ pub(super) fn self_test(dt: f64) {
     thread_local! {
         static T: std::cell::Cell<(f64, u32, usize)> = const { std::cell::Cell::new((0.0, 0, 0)) };
     }
-    if std::env::var_os("CVR_RECORDER_TEST").is_none() {
+    // the switch read once, at the first tick (it is inherited at launch: set it before the game starts); this runs
+    // every frame, and each read took the environment's lock and scanned its block for nothing
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_RECORDER_TEST").is_some()) {
         return;
     }
     let pl = player();

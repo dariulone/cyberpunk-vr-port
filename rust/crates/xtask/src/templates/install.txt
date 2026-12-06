@@ -8,7 +8,7 @@ WHAT THIS IS
     the VR port.
 
 BEFORE YOU INSTALL -- READ THIS ONE
-    The first time the plugin starts it MERGES the VR preset into your Cyberpunk settings:
+    The first time the plugin starts in VR it MERGES the VR preset into your Cyberpunk settings:
 
         %LOCALAPPDATA%\CD Projekt Red\Cyberpunk 2077\UserSettings.json
 
@@ -21,19 +21,21 @@ BEFORE YOU INSTALL -- READ THIS ONE
     are preserved. Groups and settings absent from the preset are retained too.
     Your original file is backed up as UserSettings.pre-vr-<date>-<time>-<id>.json in the same
     folder before atomic installation. Invalid JSON or a failed backup leaves it unchanged.
-    It happens exactly once:
-    afterwards the file is yours and nothing here looks at it again. Everything you change in the
-    game's own menus sticks.
+    The merge happens once (on your first VR launch): afterwards whatever you change in the
+    game's own menus sticks for that mode, and VR and desktop keep separate settings profiles
+    that swap automatically whenever you switch modes (see PLAYING ON DESKTOP below).
 
-    first_launch=1 in cyberpunkvrport\config\vrport.ini means "not installed yet"; the plugin
-    clears it to 0 once the merge has succeeded, and never looks again.
+    first_launch=1 in cyberpunkvrport\config\vrport.ini means "VR preset not merged yet"; the
+    plugin clears it to 0 once the merge has succeeded, and does not merge again. Launching in
+    desktop mode leaves first_launch=1 alone until your first VR launch.
 
-    To SKIP it entirely, including on the very first launch: create cyberpunkvrport\config\vrport.ini yourself,
-    containing the single line first_launch=0, before you start the game. Creating it afterwards
-    is too late -- the plugin writes that file and reads it in the same breath, so a fresh
-    install has already been offered the settings by the time you can edit it.
+    To SKIP the VR preset merge entirely, including on the very first VR launch: create
+    cyberpunkvrport\config\vrport.ini yourself, containing the single line first_launch=0, before
+    you start the game. Creating it afterwards is too late -- the plugin writes that file and
+    reads it in the same breath, so a fresh VR install has already been offered the settings by
+    the time you can edit it.
 
-    To ask for the settings later, set first_launch=1 and start the game once.
+    To ask for the VR preset merge again later, set first_launch=1 and start the game in VR.
 
 REQUIREMENTS
     Cyberpunk 2077 2.5 (this build's engine offsets are matched to it; 2.31 will not work)
@@ -78,6 +80,10 @@ INSTALL
     Extract the contents of this folder into your Cyberpunk 2077 game root -- the folder that
     contains bin\, r6\ and archive\. The paths inside already match.
 
+    Upgrading an existing install: extract over your game root so vrport.ini and
+    vrport-launcher.ini are kept. Do not delete cyberpunkvrport\ while VR settings are active in
+    UserSettings.json -- run UNINSTALL.bat first for a clean removal.
+
     Upgrading from 0.2.5 or older: the loader was bin\x64\powrprof.dll. Leave that file where
     it is -- do not rename or delete it. The port does not touch it and starts once, whichever loader
     comes first.
@@ -116,12 +122,23 @@ INSTALL
     other files under lua\ (your settings: *.cfg, *.json, *.ini, *.txt).
 
     Then start your OpenXR runtime, then the game. A small launcher window appears first: pick
-    your headset and per-eye render resolution there.
+    your headset and per-eye render resolution there, then click Start in VR (or Start Desktop
+    to play flat).
 
-    The port is on from the very first launch, no restart needed: it creates its own files
+    The port is on from the very first VR launch, no restart needed: it creates its own files
     (settings, config) and merges the VR settings before the game reads them. The merge needs the
     game's own UserSettings.json, which the game writes the first time it runs -- on a game never
     started on this PC, start it once without the port (to the main menu) before you install.
+
+PLAYING ON DESKTOP (FLAT / NO VR)
+    No need to uninstall or rename DLLs to play flat on a monitor:
+
+    - Launcher: click Start Desktop (click Start in VR whenever you want VR again).
+    - One-off override (or with show_launcher=0): pass --flat / --novr (or --vr for VR), or set
+      CVR_FLAT=1 (CVR_FLAT=0 for VR). Desktop mode exits at WinMain before any hooks or OpenXR.
+    - Separate settings: VR and desktop keep UserSettings.vr.json, UserSettings.desktop.json and
+      UserSettings.vrport-profile.ini beside UserSettings.json, swapping on mode switches so
+      graphics, display, frame generation, ray tracing and keybinds stay separate.
 
 GAME SETTINGS THAT MUST BE OFF IN VR
     The merge turns these off. If you skipped it or changed them later, turn them off in the game's

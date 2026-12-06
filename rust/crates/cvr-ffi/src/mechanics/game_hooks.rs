@@ -216,6 +216,43 @@ fn save_metadata(call: &mut Call) {
     super::menu_load::metadata_ready(&call.this(), &info);
     call.set_result_bool(true);
 }
+fn save_menu_names_ready(call: &mut Call) {
+    let this = call.this();
+    if !super::menu_save::is_our_listener(&this) {
+        return;
+    }
+    let names = call.arg_strings(0);
+    super::menu_save::names_ready(&this, names);
+    call.set_result_bool(true);
+}
+fn save_menu_metadata_ready(call: &mut Call) {
+    let this = call.this();
+    if !super::menu_save::is_our_listener(&this) {
+        return;
+    }
+    let info = call.arg_handle(0);
+    super::menu_save::metadata_ready(&this, &info);
+    call.set_result_bool(true);
+}
+fn save_menu_complete(call: &mut Call) {
+    let this = call.this();
+    if !super::menu_save::is_our_listener(&this) {
+        return;
+    }
+    let ok = call.arg_bool(0);
+    super::menu_save::saving_complete(&this, ok);
+    call.set_result_bool(true);
+}
+fn save_menu_deleted(call: &mut Call) {
+    let this = call.this();
+    if !super::menu_save::is_our_listener(&this) {
+        return;
+    }
+    let ok = call.arg_bool(0);
+    let idx = call.arg_number(1).unwrap_or(-1.0) as i32;
+    super::menu_save::save_deleted(&this, ok, idx);
+    call.set_result_bool(true);
+}
 fn game_attached(_call: &mut Call) {
     super::vrik::game_attached();
 }
@@ -257,11 +294,26 @@ fn crosshair_container(call: &mut Call) {
 fn crosshair_update(_call: &mut Call) {
     super::crosshair::update();
 }
-fn world_map_on(_call: &mut Call) {
+fn world_map_on(call: &mut Call) {
+    if super::menu_map::claim_on_init(&call.this()) {
+        return;
+    }
     super::world_map::CONTROLLER.store(true, Ordering::Relaxed);
 }
-fn world_map_off(_call: &mut Call) {
+fn world_map_off(call: &mut Call) {
+    if super::menu_map::release_on_uninit(&call.this()) {
+        return;
+    }
     super::world_map::CONTROLLER.store(false, Ordering::Relaxed);
+}
+fn world_map_attached(call: &mut Call) {
+    super::menu_map::on_entity_attached(&call.this());
+}
+fn settings_main_on(call: &mut Call) {
+    super::menu_gsettings::claim_on_init(&call.this());
+}
+fn settings_main_off(call: &mut Call) {
+    super::menu_gsettings::release_on_uninit(&call.this());
 }
 fn popup_init(call: &mut Call) {
     let this = call.this();
@@ -329,12 +381,17 @@ fn attached_after(_call: &mut Call) {
 fn part_changed(_call: &mut Call) {
     super::attachment_recoil::invalidate();
 }
-fn detach_before(_call: &mut Call) {
-    super::coop_props::forget();
+fn detach_before(call: &mut Call) {
+    if cvr_rig::vrik::nightcoop::loaded() {
+        let cur = crate::anim_lookup::player_entity();
+        if cur != 0 && cur != call.this().instance as usize {
+            return;
+        }
+    }
     super::arm_b::player_detach();
     super::force_fpp::attach(false);
     super::hands_only::detach();
-    super::holster::ask_release();
+    super::detach_session_handles();
 }
 
 /// Once, from the first frame of the Running state.
@@ -367,6 +424,10 @@ pub(super) fn install_all() {
         ("GalleryMenuGameController", "OnScreenshotsForLoadReady", Kind::Override, frame_shots),
         ("GalleryScreenshotItem", "OnScreenshotLoaded", Kind::Override, frame_shot_loaded),
         ("LoadGameMenuGameController", "OnSaveMetadataReady", Kind::Override, save_metadata),
+        ("SaveGameMenuGameController", "OnSavesForSaveReady", Kind::Override, save_menu_names_ready),
+        ("SaveGameMenuGameController", "OnSaveMetadataReady", Kind::Override, save_menu_metadata_ready),
+        ("SaveGameMenuGameController", "OnSavingComplete", Kind::Override, save_menu_complete),
+        ("SaveGameMenuGameController", "OnSaveDeleted", Kind::Override, save_menu_deleted),
         ("PlayerPuppet", "OnGameAttached", Kind::Before, game_attached),
         ("PlayerPuppet", "OnGameAttached", Kind::Before, attached_before),
         ("PlayerPuppet", "OnGameAttached", Kind::After, attached_after),
@@ -383,10 +444,13 @@ pub(super) fn install_all() {
         ("BraindanceGameController", "OnInitialize", Kind::Before, braindance_arm),
         ("BraindanceGameController", "OnUnInitialize", Kind::Before, braindance_disarm),
         ("gameuiCrosshairContainerController", "OnInitialize", Kind::Before, crosshair_container),
-        ("gameuiCrosshairBaseGameController", "OnCrosshairStateChange", Kind::Before, crosshair_update),
-        ("gameuiCrosshairBaseGameController", "UpdateCrosshairState", Kind::Before, crosshair_update),
+        ("gameuiCrosshairBaseGameController", "OnCrosshairStateChange", Kind::After, crosshair_update),
+        ("gameuiCrosshairBaseGameController", "UpdateCrosshairState", Kind::After, crosshair_update),
         ("WorldMapMenuGameController", "OnInitialize", Kind::After, world_map_on),
         ("WorldMapMenuGameController", "OnUninitialize", Kind::After, world_map_off),
+        ("WorldMapMenuGameController", "OnEntityAttached", Kind::After, world_map_attached),
+        ("SettingsMainGameController", "OnInitialize", Kind::After, settings_main_on),
+        ("SettingsMainGameController", "OnUninitialize", Kind::Before, settings_main_off),
         ("BaseModalListPopupGameController", "OnInitialize", Kind::After, popup_init),
         ("RadialWheelController", "OnInitialize", Kind::After, radial_init),
         ("RadialWheelController", "OnUninitialize", Kind::Before, radial_uninit),

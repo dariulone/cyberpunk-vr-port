@@ -23,7 +23,7 @@ pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 3] = [
 ];
 
 /// RED4ext's NodeRef hash: FNV-1a 64 over the path, '#' skipped and ';' runs dropped up to the next '/'.
-const fn node_ref(path: &[u8]) -> u64 {
+pub(super) const fn node_ref(path: &[u8]) -> u64 {
     const SEED: u64 = 0xCBF2_9CE4_8422_2325;
     let mut h = SEED;
     let mut i = 0;

@@ -427,9 +427,9 @@ impl Smoke {
         if let (Some(t), Some(l)) = (tip, world_pos(&lighter)) {
             self.last_light = super::belt::dist(t, l);
         }
-        // a grip at the lips, each by its own hand (rising edge): which fired decides where it goes out to
-        let fire_r = grip[0] && !self.grip_prev[0] && self.last_mouth < 0.22;
-        let fire_l = grip[1] && !self.grip_prev[1] && self.last_mouth_l < 0.22;
+        // a grip at the lips, each by its own hand (rising edge): when in hand, only the hand holding the cig can stick it
+        let fire_r = grip[0] && !self.grip_prev[0] && self.last_mouth < 0.22 && (self.mouth || self.cig_slot == 0);
+        let fire_l = grip[1] && !self.grip_prev[1] && self.last_mouth_l < 0.22 && (self.mouth || self.cig_slot == 2);
         if (fire_r || fire_l) && self.stick_cd <= 0.0 {
             let dest = if self.mouth && !fire_r { 2 } else { 0 };
             self.stick_toggle(pl, dest);
@@ -459,8 +459,9 @@ impl Smoke {
             }
         } else {
             self.igniting = false;
-            // hysteresis: held at the mouth to 0.30, entered under 0.22
-            let at_mouth = self.last_mouth < if self.was_mouth { 0.30 } else { 0.22 };
+            // hysteresis: held at the mouth to 0.30, entered under 0.22 (uses whichever hand holds the cigarette)
+            let cig_dist = if self.cig_slot == 2 { self.last_mouth_l } else { self.last_mouth };
+            let at_mouth = !self.mouth && cig_dist < if self.was_mouth { 0.30 } else { 0.22 };
             if at_mouth && !self.was_mouth {
                 self.inhale(pl);
             } else if !at_mouth && self.was_mouth {
@@ -481,11 +482,129 @@ impl Smoke {
 pub(super) fn has_cig(pl: &Handle) -> bool {
     !pl.is_null() && with(pl, |s| s.has)
 }
+/// True ONLY when smoking physically occupies THIS hand (`left`: true = Left hand, false = Right hand)
+/// or THIS hand is gripping at the lips (< 0.22 m) to pull a mouth-held cigarette out.
+/// - Cigarette in the SAME hand grabbing a holster -> `true` (blocked, cigarette is NOT moved).
+/// - Cigarette in the MOUTH (away from lips) or in the OTHER hand -> `false` (free hand can grab holsters!).
+pub(super) fn hand_owns_grip(pl: &Handle, left: bool) -> bool {
+    if pl.is_null() {
+        return false;
+    }
+    with(pl, |s| {
+        if !s.has {
+            return false;
+        }
+        // Cigarette is physically in THIS hand -> forbid holster grab with this hand (leave cig alone).
+        if !s.mouth && ((left && s.cig_slot == 2) || (!left && s.cig_slot == 0)) {
+            return true;
+        }
+        // Unlit lighter is physically in THIS hand -> this hand is occupied.
+        let lighter_in_this = left != s.left_handed;
+        if !s.lit && lighter_in_this && !s.lighter(pl).is_null() {
+            return true;
+        }
+        // Cigarette is in the mouth -> only claim grip right at the lips (< 0.22 m) when this hand is empty.
+        if s.mouth {
+            let live_dist = native::<f32>(if left { "VRSmokeMouthDistL" } else { "VRSmokeMouthDist" }, &[])
+                .map_or(999.0, f64::from);
+            let slot = if left { LEFT } else { RIGHT };
+            if live_dist < 0.22 && item_in(pl, slot).is_null() {
+                return true;
+            }
+        }
+        false
+    })
+}
 /// VRSmokeToggle: spawned, or put out.
 pub(super) fn toggle(pl: &Handle) {
     if !pl.is_null() {
         with(pl, |s| if s.has { s.extinguish(pl) } else { s.spawn(pl) });
     }
+}
+/// Development command (`smoke [toggle|mouth|left|right|light|off|state]`): drive and inspect smoke state live.
+pub(super) fn dev(rest: &str) -> String {
+    let pl = super::belt::player();
+    if pl.is_null() {
+        return "no player".into();
+    }
+    match rest.trim() {
+        "toggle" => toggle(&pl),
+        "on" => with(&pl, |s| {
+            if !s.has {
+                s.spawn(&pl);
+            }
+        }),
+        "off" => with(&pl, |s| {
+            if s.has {
+                s.extinguish(&pl);
+            }
+        }),
+        "light" => with(&pl, |s| {
+            if !s.has {
+                s.spawn(&pl);
+            }
+            if !s.lit {
+                s.light(&pl);
+            }
+        }),
+        "mouth" => with(&pl, |s| {
+            if !s.has {
+                s.spawn(&pl);
+            }
+            if !s.lit {
+                s.light(&pl);
+            }
+            if !s.mouth {
+                let src = if s.cig_slot == 2 { 2 } else { 0 };
+                s.stick_toggle(&pl, src);
+            }
+        }),
+        "left" => with(&pl, |s| {
+            if !s.has {
+                s.spawn(&pl);
+            }
+            if !s.lit {
+                s.light(&pl);
+            }
+            if !s.mouth && s.cig_slot != 2 {
+                s.stick_toggle(&pl, 0);
+            }
+            if s.mouth {
+                s.stick_toggle(&pl, 2);
+            }
+        }),
+        "right" => with(&pl, |s| {
+            if !s.has {
+                s.spawn(&pl);
+            }
+            if !s.lit {
+                s.light(&pl);
+            }
+            if !s.mouth && s.cig_slot != 0 {
+                s.stick_toggle(&pl, 2);
+            }
+            if s.mouth {
+                s.stick_toggle(&pl, 0);
+            }
+        }),
+        _ => {}
+    }
+    let owns_l = hand_owns_grip(&pl, true);
+    let owns_r = hand_owns_grip(&pl, false);
+    with(&pl, |s| {
+        format!(
+            "has={} lit={} mouth={} cig_slot={} owns_grip=(L:{},R:{}) slots=(R:{},L:{},M:{})",
+            s.has,
+            s.lit,
+            s.mouth,
+            s.cig_slot,
+            owns_l,
+            owns_r,
+            !item_in(&pl, RIGHT).is_null(),
+            !item_in(&pl, LEFT).is_null(),
+            !item_in(&pl, MOUTH).is_null()
+        )
+    })
 }
 /// The bridge's tick: (lit, the tip-to-lighter distance, the right and left hand-to-mouth distances) for its log.
 pub(super) fn tick(pl: &Handle, lt: f64, rtrig: f64, grip: [bool; 2], dt: f64) -> (bool, f64, f64, f64) {
@@ -509,7 +628,21 @@ fn weapon_request(call: &mut crate::script_hooks::Call) {
     if spares.iter().any(|a| action == rt::enum_value("EquipmentManipulationAction", a)) {
         return;
     }
-    with(&pl, |s| if s.mouth { s.free_hands(&pl) } else { s.extinguish(&pl) });
+    let draw_left = super::left_handed::left_handed();
+    with(&pl, |s| {
+        if s.mouth {
+            s.free_hands(&pl);
+        } else if (s.cig_slot == 2 && !draw_left) || (s.cig_slot == 0 && draw_left) {
+            // Cigarette is in the OTHER hand — keep smoking in that hand; only drop lighter if it occupied the drawing hand.
+            let draw_slot = if draw_left { LEFT } else { RIGHT };
+            if s.lighter_slot() == draw_slot {
+                remove(&pl, draw_slot, true);
+                s.release_lighter_hand();
+            }
+        } else {
+            s.extinguish(&pl);
+        }
+    });
 }
 pub(super) const HOOKS: [(&str, &str, crate::script_hooks::Kind, crate::script_hooks::HookFn); 1] =
     [("EquipmentSystemPlayerData", "OnEquipmentSystemWeaponManipulationRequest", crate::script_hooks::Kind::Before, weapon_request)];
@@ -522,7 +655,10 @@ pub(super) fn self_test(dt: f64) {
     thread_local! {
         static T: std::cell::Cell<(f64, u32, usize)> = const { std::cell::Cell::new((0.0, 0, 0)) };
     }
-    if std::env::var_os("CVR_SMOKE_TEST").is_none() {
+    // the switch read once, at the first tick (it is inherited at launch: set it before the game starts); this runs
+    // every frame, and each read took the environment's lock and scanned its block for nothing
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_SMOKE_TEST").is_some()) {
         return;
     }
     let pl = super::belt::player();

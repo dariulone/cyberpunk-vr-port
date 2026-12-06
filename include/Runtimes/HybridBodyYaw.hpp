@@ -33,8 +33,8 @@ struct HybridCommand { float targetYaw{},coneDegrees{};bool tracked=false;float 
 // Owns the head-cone phase and its transitions. The native follower applies the
 // resulting target as body motion; the independent camera reference is untouched.
 //
-// THE TWO SOURCES FADE INTO EACH OTHER (2026-11-07, user: "бывает моменты когда поворот считает что голова не опущена
-// или что-то подобное сбивается. Надо бы какое-то затухание"). Upright the body follows the head (a cone); looking down
+// THE TWO SOURCES FADE INTO EACH OTHER (smooth damping across head pitch transitions so heading never
+// glitches abruptly). Upright the body follows the head (a cone); looking down
 // or bent it follows the hands (TrackedBodyYaw), so a look at the belt does not turn it. The source used to switch in
 // one frame, and the hand source was aligned to wherever the body happened to be at that frame. A glance to the side
 // that lowered the head on the way (a look at the hip) had the cone drag the body after the head before the head was
@@ -50,8 +50,8 @@ struct HybridCommand { float targetYaw{},coneDegrees{};bool tracked=false;float 
 //     along. The pull is a rubber band, not a new alignment: it lets go as the head comes back or the hands catch up.
 //     (It was written into the alignment at first, and when the hands caught up with a fast turn they had lagged the
 //     pull counted twice: turned round and back looking down, the body stood 40 degrees right of the head -- user,
-//     2026-11-07: "я повернулся развернулся и тело смотрит правее".)
-//   - THE HEAD ALONE IS NO TORSO (2026-11-07, user: "сбивается гибридный если опустить руки потом опять повернуться").
+//     prevents accumulated heading drift after turning around.)
+//   - THE HEAD ALONE IS NO TORSO (prevents hybrid heading drift when lowering arms and turning again).
 //     The hands' estimate is relative, and the alignment that maps it onto the body was refitted whenever the head cone
 //     had settled -- but upright the cone follows the head, so a look round with the torso still (the hands where they
 //     were) was written into the hands' heading: looking down afterwards the body stood where the head had looked, not

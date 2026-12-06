@@ -79,7 +79,10 @@ pub(super) fn tick(dt: f64) {
     thread_local! {
         static T: std::cell::Cell<(f64, u32, usize)> = const { std::cell::Cell::new((0.0, 0, 0)) };
     }
-    if std::env::var_os("CVR_FIGHT_TEST").is_none() {
+    // the switch read once, at the first tick (it is inherited at launch: set it before the game starts); this runs
+    // every frame, and each read took the environment's lock and scanned its block for nothing
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("CVR_FIGHT_TEST").is_some()) {
         return;
     }
     let pl = super::belt::player();

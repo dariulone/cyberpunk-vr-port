@@ -326,7 +326,13 @@ fn step_job(l: &mut Lobby, dt: f64) {
     if ready && j.t >= st.min {
         (j.i, j.started) = (j.i + 1, false);
     } else if j.t > st.timeout {
-        l.creation.error = Some(format!("{} timed out on {}", st.name, screen(l).unwrap_or_else(|| "nil".into())));
+        super::menu_locale::set(&super::lobby_ink::language());
+        l.creation.error = Some(format!(
+            "{} {} {}",
+            st.name,
+            super::menu_locale::tr("— превышено время ожидания на", "timed out on"),
+            screen(l).unwrap_or_else(|| "nil".into())
+        ));
         if let Some(f) = j.fail.clone() {
             f(l);
         }
@@ -588,7 +594,8 @@ fn change(l: &mut Lobby, o: &Handle, index: i64) {
         return;
     }
     if rt::call(&system(), "ApplyChangeToOption", &[A::H(o), A::N(index as f64)]).is_none() {
-        l.creation.error = Some("ApplyChangeToOption failed".into());
+        super::menu_locale::set(&super::lobby_ink::language());
+        l.creation.error = Some(super::menu_locale::tr("Не удалось применить параметр", "ApplyChangeToOption failed"));
         return;
     }
     let time = l.creation.time;

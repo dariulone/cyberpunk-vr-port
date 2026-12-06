@@ -108,8 +108,8 @@ fn create(device: &ID3D12Device, images: &[ID3D12Resource]) -> Result<Storage, H
                 || d.SampleDesc.Quality != 0
                 || d.Width == 0
                 || d.Height == 0
-                || d.Width > 512
-                || d.Height > 512
+                || d.Width > 2048
+                || d.Height > 2048
                 || (d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE).0 != 0
             {
                 return Err(E_INVALIDARG);

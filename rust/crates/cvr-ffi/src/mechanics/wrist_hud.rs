@@ -780,3 +780,14 @@ pub(super) fn dev_window(frame: [f32; 2]) {
         }
     });
 }
+/// Release cached ink widget handles before world teardown (keeps loaded wrist.cfg).
+pub(in crate::mechanics) fn detach() {
+    let old = {
+        let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        g.as_mut().map(|s| {
+            s.built = false;
+            std::mem::take(&mut s.w)
+        })
+    };
+    drop(old);
+}

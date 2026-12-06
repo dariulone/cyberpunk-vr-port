@@ -352,6 +352,16 @@ mod ffx_api {
     unsafe fn dispatch() -> Dispatch {
         core::mem::transmute(ORIGINAL_DISPATCH)
     }
+    /// The library's own entry points, for the private contexts of foveated FSR.
+    #[cfg(feature = "rust-build")]
+    unsafe fn api() -> crate::foveated_fsr::Api {
+        crate::foveated_fsr::Api {
+            create: create(),
+            destroy: destroy(),
+            dispatch: dispatch(),
+            configure: configure(),
+        }
+    }
 
     pub unsafe extern "C" fn hook_create(
         context: *mut *mut c_void,
@@ -384,6 +394,8 @@ mod ffx_api {
             count(FFX_API, FAILED);
             log("[upscaler] FidelityFX API: second-eye upscale context failed, the second eye keeps the shared history\n");
         }
+        #[cfg(feature = "rust-build")]
+        crate::foveated_fsr::note_engine_create(&api(), description, allocation);
         result
     }
     pub unsafe extern "C" fn hook_destroy(
@@ -402,6 +414,8 @@ mod ffx_api {
                 }
                 SECOND = core::ptr::null_mut();
                 ENGINE.store(0, SeqCst);
+                #[cfg(feature = "rust-build")]
+                crate::foveated_fsr::note_engine_destroy();
             }
         }
         destroy()(context, allocation)
@@ -412,6 +426,8 @@ mod ffx_api {
     ) -> u32 {
         let result = configure()(context, description);
         if !context.is_null() && !(*context).is_null() && *context as usize == ENGINE.load(SeqCst) {
+            #[cfg(feature = "rust-build")]
+            crate::foveated_fsr::configure_periphery(&api(), description);
             let own = SECOND_SLOT.load(Acquire);
             if !own.is_null() {
                 configure()(own, description);
@@ -437,11 +453,31 @@ mod ffx_api {
             return dispatch()(context, description);
         }
         if kind == DISPATCH_UPSCALE {
+            #[cfg(feature = "rust-build")]
+            crate::foveated_fsr::note_motion_vectors(description);
             let list = first_member(description.cast(), 16); // after the {type, next} header
             if !list.is_null() {
                 cvr_framegen_capture_upscaler_inputs(list);
             }
         }
+        // Foveated FSR (xr_foveated_fsr): the centre and the periphery through private contexts of this eye.
+        #[cfg(feature = "rust-build")]
+        if kind == DISPATCH_UPSCALE
+            && crate::foveated_fsr::mode() != 0
+            && crate::foveated_fsr::dispatch(&api(), description, context, SECOND_SLOT.load(Acquire))
+        {
+            count(FFX_API, if second_eye() { SECOND_EYE } else { FIRST_EYE });
+            return 0;
+        }
+        // After private frames the engine's own history for this eye is behind: its dispatch restarts it once.
+        #[cfg(feature = "rust-build")]
+        let restart = if kind == DISPATCH_UPSCALE {
+            crate::foveated_fsr::native_prepare(description)
+        } else {
+            None
+        };
+        #[cfg(feature = "rust-build")]
+        let description = restart.as_ref().map_or(description, |c| c.as_ptr());
         if second_eye() {
             let own = SECOND_SLOT.load(Acquire);
             if !own.is_null() {

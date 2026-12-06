@@ -12,7 +12,7 @@ use super::env::*;
 use super::reload::grip_path;
 use super::reload_handoff::{clock_qpc, clock_qpc_frequency};
 use super::rig::{VRIK_ComputeFK, VRIK_FKCount};
-use super::recoil::{RecoilSample, RecoilTravelMix};
+use super::recoil::{sample_3d as recoil_sample_3d, update_posture as recoil_update_posture, weapon_frame as recoil_weapon_frame};
 use super::weapon_arm::{cvr_anim_mirror_finger_to_right, cvr_anim_mirror_held_hand, cvr_anim_two_guns_in_hand,
                         cvr_anim_weapon_in_left_hand};
 use super::*;
@@ -21,7 +21,9 @@ use crate::printf::format_g9;
 use crate::vrik::gestures::now_ms;
 use core::ffi::c_char;
 use cvr_body::cmath::{acos, atan2, cos, exp, sin, sqrt};
+use cvr_body::hand_filter::OneEuroQuatFilter;
 use cvr_body::policy::should_hand_left_arm_to_body_carry;
+use cvr_body::xr::Quat as XrQuat;
 
 extern "C" {
     static mut g_hasWeaponEquipped: bool;
@@ -80,11 +82,12 @@ extern "C" {
     static mut g_VRTwoHandSlideUntil: u64;
     static mut g_VRTwoHandCtrlL: [f32; 3];
     static mut g_VRTwoHandCtrlLValid: i32;
+    static mut g_VRSmokeCigIdx: i32;
 }
 
 /// Room for the primary, magazine and further fore-end / handle points, and the captured holds; a full table refuses
-/// out loud (main: 256).
-const MAX_HOLDS: usize = 256;
+/// out loud (raised from 256 to 512 so every weapon family has dedicated non-aliased holds + sub-holds).
+const MAX_HOLDS: usize = 512;
 /// A long gun's fore-end, 35 mm either side of it, its magazine and the receiver ahead of the trigger; a katana's handle
 /// every 25 mm down to the pommel: at four the last ones read were never offered (main: 12).
 const MAX_CAND: usize = 12;
@@ -164,6 +167,8 @@ static mut STEER_ANG: f32 = 0.0;
 static mut REF_E: V3 = [0.0; 3];
 static mut S_DL: V3 = [0.0; 3];
 static mut REF_HAVE: bool = false;
+/// VR Two-Hand "Steady Aim / Focus" rotational One-Euro filter (0.2 Hz / 0.02 / 1 Hz d-cutoff).
+static mut FOCUS_FILTER: OneEuroQuatFilter = OneEuroQuatFilter::new();
 // TwoHandRight's own clock and springs.
 static mut RIGHT_PREV_QPC: i64 = 0;
 static mut WEIGHT_X: f32 = 0.0;
@@ -174,6 +179,16 @@ static mut CARRY_ROT0: Q = ID;
 static mut CARRY_HAVE: bool = false;
 static mut CARRY_START_MS: f64 = 0.0;
 static mut CARRY_WAS: bool = false;
+/// The next carry starts with no blend from the two-hand hold's last turn (gun_flight.rs): a gun taken over by the hand
+/// on its slide, or caught, was not in the two-hand hold -- blended from that stale turn the wrist swung and came back
+/// over a fifth of a second, the gun with it.
+pub static CARRY_NO_BLEND: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// True while carrying a two-handed weapon by its foregrip in the left hand (`gun_flight::hand_over`):
+/// preserves the foregrip finger curl in `cvr_anim_two_hand_fingers` instead of letting the hand open flat.
+pub static CARRY_FOREGRIP_FINGERS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Armed by `gun_flight` when re-gripping a carried 2H rifle with the dominant hand while the support grip is still
+/// held continuously, so two-hand hold re-engages immediately without requiring a fresh grip squeeze.
+pub static REENGAGE_TWO_HAND: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 // The return into the right hand.
 static mut LEFT_DRAWN_POS: V3 = [0.0; 3];
 static mut LEFT_DRAWN_ROT: Q = ID;
@@ -248,7 +263,7 @@ unsafe fn weapon_key() -> &'static [u8] {
     }
 }
 
-unsafe fn find_hold(weapon: &[u8]) -> i32 {
+unsafe fn find_hold_exact(weapon: &[u8]) -> i32 {
     for i in 0..HOLD_COUNT {
         if strn_eq(&HOLDS[i].weapon, weapon, 63) {
             return i as i32;
@@ -257,8 +272,40 @@ unsafe fn find_hold(weapon: &[u8]) -> i32 {
     -1
 }
 
+unsafe fn find_hold(weapon: &[u8]) -> i32 {
+    let exact = find_hold_exact(weapon);
+    if exact >= 0 {
+        return exact;
+    }
+    // Substring fallback: if `weapon` is a raw record/variant name (e.g. `items_preset_ajax_moron`),
+    // pick the longest base hold name (without `@`) contained inside it.
+    let wlen = cstr_len(weapon);
+    if wlen > 2 {
+        let ws = &weapon[..wlen];
+        let mut best_i = -1i32;
+        let mut best_len = 0usize;
+        for i in 0..HOLD_COUNT {
+            let hlen = cstr_len(&HOLDS[i].weapon);
+            if hlen < 3 || hlen <= best_len || HOLDS[i].weapon[..hlen].contains(&b'@') {
+                continue;
+            }
+            let hs = &HOLDS[i].weapon[..hlen];
+            if hlen <= wlen && ws.windows(hlen).any(|win| win.eq_ignore_ascii_case(hs)) {
+                best_i = i as i32;
+                best_len = hlen;
+            }
+        }
+        if best_i >= 0 {
+            return best_i;
+        }
+    }
+    -1
+}
+
 unsafe fn add_hold(weapon: &[u8]) -> i32 {
-    let h = find_hold(weapon);
+    // MUST use exact match so sub-holds (`ajax@mag`, `ajax@z_forward`, `ajax@z_rear`, `ajax@trigger`) and
+    // longer names (`sledgehammer` vs `hammer`) NEVER collide into a base weapon's slot and corrupt its fingers!
+    let h = find_hold_exact(weapon);
     if h >= 0 {
         return h;
     }
@@ -300,14 +347,22 @@ unsafe fn select_hold() {
         CAND_N += 1;
     }
     {
-        // "<weapon>@..." rows, in name order.
-        let wl = cstr_len(w);
+        // "<weapon>@..." rows, in name order. Scan using the resolved hold's weapon key when an alias or
+        // borrowed hold matched (e.g. `umbra` -> `copperhead`), so aliased firearms also inherit `@mag` /
+        // `@trigger` / `@z_forward` / `@z_rear` sub-grips.
+        let mut base = [0u8; 64];
+        if CUR >= 0 {
+            strncpy(&mut base, &HOLDS[CUR as usize].weapon, 63);
+        } else {
+            strncpy(&mut base, w, 63);
+        }
+        let wl = cstr_len(&base);
         let mut alt = [0usize; MAX_CAND];
         let mut alt_n = 0usize;
         let mut i = 0usize;
         while i < HOLD_COUNT && alt_n < MAX_CAND {
             let nm = &HOLDS[i].weapon;
-            if strn_eq(nm, w, wl) && nm[wl] == b'@' && HOLDS[i].finger_count > 0 {
+            if strn_eq(nm, &base, wl) && nm[wl] == b'@' && HOLDS[i].finger_count > 0 {
                 alt[alt_n] = i;
                 alt_n += 1;
             }
@@ -377,6 +432,8 @@ fn parse_float(t: &[u8]) -> Option<f32> {
 }
 
 unsafe fn parse_into(h: usize, bytes: &[u8]) {
+    // Always reset existing finger entries before parsing so re-captures/reloads never splice two poses together!
+    HOLDS[h].finger_count = 0;
     for line in text_lines(bytes) {
         if line.is_empty() || line[0] == b'#' || line[0] == b'\n' || line[0] == b'\r' {
             continue;
@@ -445,6 +502,14 @@ unsafe fn left_grip_pressed() -> f32 {
         *g_pSharedHands.add(if support_hand() != 0 { 49 } else { 155 })
     }
 }
+/// Support hand analog trigger (shared[154] left, shared[160] right) for VR Two-Hand Focus aim stabilization.
+unsafe fn support_trigger_pressed() -> f32 {
+    if g_pSharedHands.is_null() {
+        0.0
+    } else {
+        *g_pSharedHands.add(if support_hand() != 0 { 160 } else { 154 })
+    }
+}
 /// The reload module has explicitly claimed the support wrist (shared[162]).
 unsafe fn reload_owns_support_hand() -> bool {
     if g_pSharedHands.is_null() {
@@ -453,10 +518,10 @@ unsafe fn reload_owns_support_hand() -> bool {
     let owner = *g_pSharedHands.add(SLOT_RELOAD_OWNED_HAND);
     owner > -0.5 && (owner + 0.5) as usize == support_hand()
 }
-/// ReloadPose's TwoHandOwnsReloadFinger (main's 87693549b): with the hold closed the reload's finger pose stays off a
-/// hand the reload has not claimed.
+/// ReloadPose's TwoHandOwnsReloadFinger (main's 87693549b): with the hold closed the reload's finger pose stays off
+/// the support hand unless the reload has claimed it; the weapon-holding hand always keeps its thumb press animations.
 pub(crate) unsafe fn two_hand_owns_reload_finger(hand: usize) -> bool {
-    if CyberpunkVR_TwoHandActive == 0 || g_pSharedHands.is_null() {
+    if CyberpunkVR_TwoHandActive == 0 || g_pSharedHands.is_null() || hand != support_hand() {
         return false;
     }
     let owner = *g_pSharedHands.add(SLOT_RELOAD_OWNED_HAND);
@@ -566,13 +631,26 @@ pub unsafe extern "C" fn cvr_anim_two_hand_capture(boneBuf: *mut u8) {
     CyberpunkVR_DebugTwoHandHave = 1;
     CyberpunkVR_DebugTwoHandRefused = 0;
     SAVE_REQ = true;
+    // Also log the EXACT live WeaponRight (bone 28 = g_VRSmokeCigIdx) relative to RightHand from the same boneBuf!
+    let wr_str = if (0..MAXB).contains(&g_VRSmokeCigIdx) {
+        let w = g_VRSmokeCigIdx as usize;
+        let pw = g_fkPos[w];
+        let qw = g_fkRot[w];
+        let wp = quat_rotate_vec(&q_rc, &[pw[0] - p_r[0], pw[1] - p_r[1], pw[2] - p_r[2]]);
+        let mut wq = quat_mul(&q_rc, &qw);
+        quat_norm(&mut wq);
+        format!(" WR=[{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}]", wp[0], wp[1], wp[2], wq[0], wq[1], wq[2], wq[3])
+    } else {
+        String::new()
+    };
     log(&format!(
-        "TwoHandCapture OK: weapon='{}' base={:.0} mm fingers={} holds={}/{}\n",
+        "TwoHandCapture OK: weapon='{}' base={:.0} mm fingers={} holds={}/{}{}\n",
         as_str(&weapon),
         CyberpunkVR_DebugTwoHandBaseMm as f64,
         HOLDS[hu].finger_count,
         HOLD_COUNT,
-        MAX_HOLDS
+        MAX_HOLDS,
+        wr_str
     ));
 }
 
@@ -596,11 +674,12 @@ unsafe fn steer_reset() {
     AIM_V = 0.0;
     STEER_ANG = 0.0;
     REF_HAVE = false;
+    FOCUS_FILTER.reset();
     CyberpunkVR_DebugTwoHandAimDeg = 0.0;
 }
 
 /// The seconds since `prev` on the hands' counter, 0.016 on the first call and outside (0, 0.25].
-unsafe fn pass_dt(prev: &mut i64) -> f32 {
+pub(crate) unsafe fn pass_dt(prev: &mut i64) -> f32 {
     let mut dt = 0.016f32;
     let f = clock_qpc_frequency();
     let now = clock_qpc();
@@ -625,6 +704,41 @@ fn spring(x: &mut f32, v: &mut f32, goal: f32, wn: f32, zeta: f32, dt: f32) {
         let a = -wn * wn * (*x - goal) - 2.0 * zeta * wn * *v;
         *v += a * sdt;
         *x += *v * sdt;
+    }
+}
+
+static SUPPORT_NEAR_DIST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(f32::to_bits(-1.0));
+static SUPPORT_NEAR_RADIUS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static SUPPORT_NEAR_CLASS: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+/// Latest `(distance_m, engage_radius_m, weapon_class)` from the support hand to the nearest available
+/// 2H grip candidate. Updated before reload finger-preview gating so pistol slide preview and 2H grip
+/// can cleanly arbitrate without deadlocking.
+pub fn support_near_grip() -> Option<(f32, f32, i32)> {
+    let d = f32::from_bits(SUPPORT_NEAR_DIST.load(core::sync::atomic::Ordering::Relaxed));
+    let r = f32::from_bits(SUPPORT_NEAR_RADIUS.load(core::sync::atomic::Ordering::Relaxed));
+    let cls = SUPPORT_NEAR_CLASS.load(core::sync::atomic::Ordering::Relaxed);
+    if d >= 0.0 && r > 0.0 {
+        Some((d, r, cls))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn store_support_near(dist: f32, radius: f32, weapon_class: i32) {
+    SUPPORT_NEAR_DIST.store(dist.to_bits(), core::sync::atomic::Ordering::Relaxed);
+    SUPPORT_NEAR_RADIUS.store(radius.to_bits(), core::sync::atomic::Ordering::Relaxed);
+    SUPPORT_NEAR_CLASS.store(weapon_class, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+unsafe fn class_engage_radius() -> f32 {
+    match CyberpunkVR_WeaponClass {
+        // Pistols/revolvers (1) and long guns (2..=4) both receive a generous 11 cm minimum capture
+        // radius so persisted `xr_two_hand_radius=0.060` never makes 2H gripping finicky.
+        1..=4 => CyberpunkVR_TwoHandRadius.max(0.11),
+        _ => CyberpunkVR_TwoHandRadius,
     }
 }
 
@@ -727,29 +841,122 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
         }
         GRIP_WAS = down;
     }
+    // Publish support-hand distance to the nearest available 2H candidate *before* the reload finger gate
+    // so `reload_frame::slide_free` can yield to 2H grip (e.g. Liberty slide vs 2H grip) without deadlocking.
+    let weapon_loose = super::xinput::WEAPON_LOOSE.load(core::sync::atomic::Ordering::Relaxed) && CyberpunkVR_CarryLeft == 0;
+    let two_hand_blocked = (CyberpunkVR_TwoHandSuppress & 1) != 0
+        || should_hand_left_arm_to_body_carry(g_VRBodyCarryingState, CyberpunkVR_VrikBodyCarryHandOff)
+        || weapon_loose
+        || CyberpunkVR_CarryLeft != 0
+        || dual
+        || CyberpunkVR_TwoHandGrip == 0
+        || !g_hasWeaponEquipped;
+    if two_hand_blocked || targetR.is_null() || hm.is_null() || leftCtrlModel.is_null() {
+        store_support_near(-1.0, 0.0, 0);
+    } else {
+        select_hold();
+        if CUR >= 0 && CAND_N > 0 {
+            let tr_p = a3(targetR);
+            let lc_p = a3(leftCtrlModel);
+            let hr_q = a4(hm);
+            let bone_q = if !wristR.is_null() {
+                let mut b = quat_mul(&hr_q, &a4(wristR));
+                quat_norm(&mut b);
+                b
+            } else {
+                hr_q
+            };
+            let mut best_d = 1e9f32;
+            for k in 0..CAND_N {
+                if ((CyberpunkVR_TwoHandSuppress >> (k + 1)) & 1) != 0 {
+                    continue;
+                }
+                let (ho, _) = hold_pose(CAND[k] as usize);
+                let o = quat_rotate_vec(&bone_q, &ho);
+                let (dx, dy, dz) = (lc_p[0] - (tr_p[0] + o[0]), lc_p[1] - (tr_p[1] + o[1]), lc_p[2] - (tr_p[2] + o[2]));
+                let d = sqrt(dx * dx + dy * dy + dz * dz);
+                if d < best_d {
+                    best_d = d;
+                }
+            }
+            if best_d < 1e8 {
+                store_support_near(best_d, class_engage_radius(), CyberpunkVR_WeaponClass);
+            } else {
+                store_support_near(-1.0, 0.0, 0);
+            }
+        } else {
+            store_support_near(-1.0, 0.0, 0);
+        }
+    }
     // THE RELOAD OWNS THIS HAND WHILE IT IS WORKING -- once it has explicitly claimed the wrist (shared[162]): a preview
     // overlapping the support point while dashing leaves the closed hold the owner through its fade; the carry too, a
     // carried body, the weapon in the left hand, a gun in each hand.
     if g_VRReloadFingerActive[support] != 0 && (CyberpunkVR_TwoHandActive == 0 || reload_owns_support_hand()) {
+        super::physhands::body::set_two_hand_preview(0, false);
+        super::physhands::body::set_two_hand_preview(1, false);
         end_hold();
         return None;
     }
     if (CyberpunkVR_TwoHandSuppress & 1) != 0
         || should_hand_left_arm_to_body_carry(g_VRBodyCarryingState, CyberpunkVR_VrikBodyCarryHandOff)
     {
+        super::physhands::body::set_two_hand_preview(0, false);
+        super::physhands::body::set_two_hand_preview(1, false);
         end_hold();
+        return None;
+    }
+    // When the weapon was just thrown/launched into flight (WEAPON_LOOSE && not carried in left hand),
+    // immediately clear the two-hand spring & previous support anchor so the support wrist is never
+    // pinned back to the launch spot right in the flying rifle's exit path.
+    // Exception: during a `from_two_hand` re-catch back into the dominant hand (`REENGAGE_TWO_HAND`),
+    // preserve the foregrip finger curl and support anchor so the left hand stays welded seamlessly.
+    if super::xinput::WEAPON_LOOSE.load(core::sync::atomic::Ordering::Relaxed) && CyberpunkVR_CarryLeft == 0 {
+        super::physhands::body::set_two_hand_preview(0, false);
+        super::physhands::body::set_two_hand_preview(1, false);
+        if REENGAGE_TWO_HAND.load(core::sync::atomic::Ordering::Relaxed) && grip_down {
+            CyberpunkVR_TwoHandActive = 0;
+            select_hold();
+            if CUR >= 0 {
+                CyberpunkVR_TwoHandBlend = 1.0;
+            }
+            steer_reset();
+            return None;
+        }
+        REENGAGE_TWO_HAND.store(false, core::sync::atomic::Ordering::Relaxed);
+        CARRY_FOREGRIP_FINGERS.store(false, core::sync::atomic::Ordering::Relaxed);
+        end_hold();
+        WEIGHT_X = 0.0;
+        WEIGHT_V = 0.0;
+        CyberpunkVR_TwoHandWeight = 0.0;
+        SUP_PREV_HAVE = false;
+        SUP_VALID = false;
+        GRIP_MISSING_MS = 0.0;
+        GRIP_FRESH = false;
         return None;
     }
     if CyberpunkVR_CarryLeft != 0 {
-        end_hold();
+        super::physhands::body::set_two_hand_preview(0, false);
+        super::physhands::body::set_two_hand_preview(1, false);
+        CyberpunkVR_TwoHandActive = 0;
+        if CARRY_FOREGRIP_FINGERS.load(core::sync::atomic::Ordering::Relaxed) {
+            select_hold();
+            CyberpunkVR_TwoHandBlend = if CUR >= 0 { 1.0 } else { 0.0 };
+        } else {
+            CyberpunkVR_TwoHandBlend = 0.0;
+        }
+        steer_reset();
         return None;
     }
     if dual {
+        super::physhands::body::set_two_hand_preview(0, false);
+        super::physhands::body::set_two_hand_preview(1, false);
         end_hold();
         return None;
     }
     select_hold();
     if CyberpunkVR_TwoHandGrip == 0 || CUR < 0 || !g_hasWeaponEquipped || targetR.is_null() || hm.is_null() {
+        super::physhands::body::set_two_hand_preview(0, false);
+        super::physhands::body::set_two_hand_preview(1, false);
         end_hold();
         return None;
     }
@@ -822,7 +1029,8 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
                 steer_reset();
                 return None;
             }
-            if cur_k < 0 || !avail(cur_k) || CyberpunkVR_TwoHandBlend <= 0.01 || best_d <= CyberpunkVR_TwoHandRadius {
+            let cand_r = class_engage_radius();
+            if cur_k < 0 || !avail(cur_k) || CyberpunkVR_TwoHandBlend <= 0.01 || best_d <= cand_r {
                 CUR = CAND[best as usize];
                 cur_k = best;
             }
@@ -854,15 +1062,23 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
     CyberpunkVR_DebugTwoHandDist = dist;
 
     // ENGAGE on a fresh squeeze inside the radius; HOLD until it is released.
-    let in_range = dist >= 0.0 && dist <= CyberpunkVR_TwoHandRadius;
+    // Pistols/revolvers and long guns both use a forgiving 11 cm capture radius floor.
+    let long_gun = (2..=4).contains(&CyberpunkVR_WeaponClass);
+    let engage_radius = class_engage_radius();
+    let in_range = dist >= 0.0 && dist <= engage_radius;
+    let reengage = REENGAGE_TWO_HAND.load(core::sync::atomic::Ordering::Relaxed);
+    if !pressed {
+        REENGAGE_TWO_HAND.store(false, core::sync::atomic::Ordering::Relaxed);
+    }
     let mut engaged_now = false;
     if CyberpunkVR_TwoHandActive != 0 {
         if !pressed && GRIP_MISSING_MS >= GRIP_SAMPLE_GRACE_MS {
             CyberpunkVR_TwoHandActive = 0;
         }
-    } else if pressed && in_range && GRIP_FRESH {
+    } else if pressed && ((in_range && GRIP_FRESH) || (reengage && dist >= 0.0 && dist <= engage_radius * 1.6)) {
         CyberpunkVR_TwoHandActive = 1;
         engaged_now = true;
+        REENGAGE_TWO_HAND.store(false, core::sync::atomic::Ordering::Relaxed);
     }
     // The finger ramp; a spent squeeze is offered nothing.
     let can_take = !pressed || GRIP_FRESH;
@@ -879,6 +1095,9 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
             CyberpunkVR_TwoHandBlend = want;
         }
     }
+    let preview_blend = CyberpunkVR_TwoHandActive == 0 && ((in_range && can_take) || CyberpunkVR_TwoHandBlend > 0.01);
+    super::physhands::body::set_two_hand_preview(support, preview_blend);
+    super::physhands::body::set_two_hand_preview(1 - support, false);
     // THE STANDARD PISTOL SUPPORT POINT IS A POSE, not a second orientation controller (main's 10eaa388c): the captured
     // fingers, the weld and the supported recoil stay; explicit absolute aiming remains, fore-end grips keep steering.
     let steer = CyberpunkVR_TwoHandAim != 0 && !(CyberpunkVR_WeaponClass == 1 && CyberpunkVR_TwoHandAim == 1);
@@ -957,17 +1176,37 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
                     let al = sqrt(axis_l[0] * axis_l[0] + axis_l[1] * axis_l[1] + axis_l[2] * axis_l[2]);
                     if al > 1e-6 && dot > -0.999 {
                         let mut ang = atan2(al, dot);
-                        // THE OFF HAND STEERS IN PROPORTION TO ITS LEVERAGE; deadzone and ceiling by the same.
-                        let mut lev = if CyberpunkVR_TwoHandLeverFull > 1e-3 { rl / CyberpunkVR_TwoHandLeverFull } else { 1.0 };
+                        // THE OFF HAND STEERS IN PROPORTION TO ITS LEVERAGE; long guns (rifles/SMGs/shotguns/snipers
+                        // with forend >= 16 cm) steer at full 1:1 tracking with a tight deadzone and generous ceiling
+                        // so the barrel never lags behind the support hand and breaks tracking when aiming or shouldering.
+                        let mut lev = if long_gun && rl >= 0.16 {
+                            1.0
+                        } else if CyberpunkVR_TwoHandLeverFull > 1e-3 {
+                            rl / CyberpunkVR_TwoHandLeverFull
+                        } else {
+                            1.0
+                        };
                         if lev > 1.0 {
                             lev = 1.0;
                         }
                         if lev < 0.0 {
                             lev = 0.0;
                         }
-                        let dead = CyberpunkVR_TwoHandAimDeadDeg * (1.0 - 0.75 * lev) * 0.017_453_292_52;
-                        let cap = CyberpunkVR_TwoHandAimMaxDeg * lev * 0.017_453_292_52;
-                        ang = if ang > dead { ang - dead } else { 0.0 };
+                        if long_gun {
+                            // VR smooth sub-0.5 deg quadratic taper instead of a sticky hard deadzone ledge.
+                            let r05 = 0.5 * 0.017_453_292_52;
+                            if ang < r05 {
+                                ang *= ang / r05;
+                            }
+                        } else {
+                            let dead = CyberpunkVR_TwoHandAimDeadDeg * (1.0 - 0.75 * lev) * 0.017_453_292_52;
+                            ang = if ang > dead { ang - dead } else { 0.0 };
+                        }
+                        let cap = if long_gun {
+                            CyberpunkVR_TwoHandAimMaxDeg.max(85.0) * 0.017_453_292_52
+                        } else {
+                            CyberpunkVR_TwoHandAimMaxDeg * lev * 0.017_453_292_52
+                        };
                         ang *= CyberpunkVR_TwoHandAimGain * lev;
                         if ang > cap {
                             ang = cap;
@@ -1014,6 +1253,28 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
             sup = [target_r[0] + off[0], target_r[1] + off[1], target_r[2] + off[2]];
         }
     }
+    // VR TWO-HAND FOCUS FILTER (`TwoHandedAimingFirearm::ApplyAiming`): holding the support hand's trigger while
+    // gripping the forend engages a tight 0.2 Hz derivative-filtered One-Euro stabilizer BEFORE visual recoil is added,
+    // decaying cleanly over 0.25 s on release so there is zero snap.
+    {
+        let focus_active = CyberpunkVR_TwoHandActive != 0 && support_trigger_pressed() > 0.5;
+        let q_out = FOCUS_FILTER.step(XrQuat { x: bone[0], y: bone[1], z: bone[2], w: bone[3] }, focus_active, dt);
+        if FOCUS_FILTER.is_active() {
+            bone = [q_out.x, q_out.y, q_out.z, q_out.w];
+            if !wristR.is_null() {
+                let w = a4(wristR);
+                let wc = [-w[0], -w[1], -w[2], w[3]];
+                let mut nh = quat_mul(&bone, &wc);
+                quat_norm(&mut nh);
+                hr = nh;
+            } else {
+                hr = bone;
+            }
+            put4(hm, &hr);
+            off = quat_rotate_vec(&bone, &hold_off);
+            sup = [target_r[0] + off[0], target_r[1] + off[1], target_r[2] + off[2]];
+        }
+    }
     // A HELD GRIP ENDS WHERE THE HAND DOES: past the break radius for BreakMs, against the steered support point before
     // the visual recoil.
     {
@@ -1033,31 +1294,41 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
     Some(Attachment { offset: hold_off, rotation: hold_rot, slide })
 }
 
-/// SolveWeaponHandPose: the support measured against the controllers, then the visual recoil on the weapon hand (the
-/// rise about the steered controller's own right axis, the back travel horizontal in the view's frame), then the
-/// attachment placed on that final pose -- the recoil stays out of the tracked grip input.
+/// SolveWeaponHandPose: the support measured against the controllers, then the full 3D VR visual recoil applied
+/// in the true weapon barrel frame (`gun_rot = bone * Q_BONE_TO_GUN`: +X right, +Y barrel fwd, +Z up),
+/// then the attachment placed on that final pose -- the recoil stays out of the tracked grip input.
 pub(crate) unsafe fn solve_weapon_hand_pose(target: *mut f32, controller_rot: *mut f32, wrist: *const f32, support_ctrl: *const f32,
-                                            view_rot: *const f32) {
+                                            view_pos_m: *const f32, view_rot: *const f32) {
     let attachment = update_support(target, controller_rot, wrist, support_ctrl);
-    let (mut back_m, mut rise_rad) = (0.0f32, 0.0f32);
-    RecoilSample(1, 1, &mut back_m, &mut rise_rad);
-    if rise_rad != 0.0 {
-        let half = 0.5 * rise_rad;
-        let local_rise = [sin(half), 0.0, 0.0, cos(half)];
-        let mut raised = quat_mul(&a4(controller_rot), &local_rise);
+    if CyberpunkVR_CarryLeft != 0 || super::xinput::HAND_EMPTY.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let left_hand = cvr_anim_weapon_in_left_hand();
+    let base_rot = a4(controller_rot);
+    let w_opt = (!wrist.is_null()).then(|| a4(wrist));
+    let gun_rot = recoil_weapon_frame(base_rot, w_opt, left_hand);
+    recoil_update_posture(a3(target), gun_rot, a3(view_pos_m), a4(view_rot), left_hand);
+    let (mut r_pos, mut r_rot) = ([0.0f32; 3], [0.0, 0.0, 0.0, 1.0f32]);
+    if recoil_sample_3d(1, 1, &mut r_pos, &mut r_rot) {
+        let disp = quat_rotate_vec(&gun_rot, &r_pos);
+        *target.add(0) += disp[0];
+        *target.add(1) += disp[1];
+        *target.add(2) += disp[2];
+        // Conjugate the weapon-local recoil quaternion into model space so pitch/yaw/roll act strictly
+        // about the barrel's true right/up/bore axes regardless of controller grip pitch.
+        let gun_rec = quat_mul(&gun_rot, &r_rot);
+        let gun_conj = quat_conj(&gun_rot);
+        let delta_model = quat_mul(&gun_rec, &gun_conj);
+        let mut raised = quat_mul(&delta_model, &base_rot);
         quat_norm(&mut raised);
         put4(controller_rot, &raised);
     }
-    if back_m != 0.0 {
-        let (mut back, mut down) = (1.0f32, 0.0f32);
-        RecoilTravelMix(&mut back, &mut down);
-        let vf = quat_rotate_vec(&a4(view_rot), &[0.0, 1.0, 0.0]);
-        let horizontal = sqrt(vf[0] * vf[0] + vf[1] * vf[1]);
-        if horizontal > 1e-5 {
-            *target.add(0) -= vf[0] / horizontal * back * back_m;
-            *target.add(1) -= vf[1] / horizontal * back * back_m;
-        }
-        *target.add(2) -= down * back_m;
+    // Holding-hand subtle palm press-in / inward roll during thumb slide-release & mag-release presses (RH & LH).
+    let holding_hand = if left_hand { 0 } else { 1 };
+    let (mut tp, mut rq) = (a3(target), a4(controller_rot));
+    if super::reload::apply_thumb_shift(holding_hand, &mut tp, &mut rq) {
+        put3(target, &tp);
+        put4(controller_rot, &rq);
     }
     let Some(attachment) = attachment else { return };
     DRAWN_ATTACHMENT = attachment;
@@ -1161,7 +1432,7 @@ pub unsafe extern "C" fn CarryLeftBlend(handRot: *mut f32) {
     let on = CyberpunkVR_CarryLeft != 0;
     if on && !CARRY_WAS {
         // The hold as it last stood -- the sticky copy, not the live one.
-        if SUP_PREV_HAVE {
+        if SUP_PREV_HAVE && !CARRY_NO_BLEND.swap(false, core::sync::atomic::Ordering::Relaxed) {
             CARRY_ROT0 = SUP_PREV_ROT;
             CARRY_HAVE = true;
             CARRY_START_MS = carry_now_ms();
@@ -1280,8 +1551,12 @@ pub unsafe extern "C" fn CarryReturnRight(target: *mut f32, hm: *mut f32, wristR
         RET_HAVE = false; // a new carry cancels a return still settling
         R_GRIP_FRESH = false; // and this carry has SPENT the squeeze that started it
     } else if !on && RETURN_WAS {
-        // ...and it has just ended: where the weapon IS, against the wrist it lands on
-        if CARRY_X_HAVE && LEFT_DRAWN_HAVE {
+        // ...and it has just ended: where the weapon IS, against the wrist it lands on. Not a gun the left hand let go of
+        // (cvr-ffi gun_flight.rs): it flies, or is eased into the right hand by itself -- the wrist was drawn where the
+        // gun was and sprung back
+        if super::xinput::WEAPON_LOOSE.load(core::sync::atomic::Ordering::Relaxed) {
+            RET_HAVE = false;
+        } else if CARRY_X_HAVE && LEFT_DRAWN_HAVE {
             let (wp, wq) = pose_mul(&LEFT_DRAWN_POS, &LEFT_DRAWN_ROT, &CARRY_X_POS, &CARRY_X_ROT);
             let (ri, rq) = pose_inv(&tgt, &bone);
             (RET_POS, RET_ROT) = pose_mul(&ri, &rq, &wp, &wq);
@@ -1310,7 +1585,7 @@ pub unsafe extern "C" fn CarryReturnRight(target: *mut f32, hm: *mut f32, wristR
             dist = sqrt(dx * dx + dy * dy + dz * dz);
         }
         CyberpunkVR_DebugCarryReach = dist;
-        let goal = if dist >= 0.0 && dist <= CyberpunkVR_CarryGripRadius && can_take { 1.0 } else { 0.0 };
+        let goal = if dist >= 0.0 && dist <= CyberpunkVR_CarryGripRadius && can_take && g_VRReloadFingerActive[1] == 0 { 1.0 } else { 0.0 };
         let span = if CyberpunkVR_CarryGripMs > 1.0 { CyberpunkVR_CarryGripMs } else { 1.0 };
         let mut gz = CyberpunkVR_CarryGripZeta;
         if gz < 0.05 {
@@ -1559,4 +1834,55 @@ pub unsafe extern "C" fn cvr_anim_two_hand_tick() {
         .map(|path| std::fs::write(path, text.replace('\n', "\r\n")).is_ok())
         .unwrap_or(false);
     CyberpunkVR_DebugTwoHandSaved = if saved { 1 } else { -1 };
+}
+
+#[cfg(test)]
+mod hold_resolution_tests {
+    use super::*;
+
+    #[test]
+    fn dedicated_weapon_holds_resolve_without_aliases_and_expand_subgrips() {
+        unsafe {
+            HOLD_COUNT = 0;
+            let um = add_hold(b"umbra\0") as usize;
+            HOLDS[um].finger_count = 1;
+            let um_mag = add_hold(b"umbra@mag\0") as usize;
+            HOLDS[um_mag].finger_count = 1;
+            let um_fwd = add_hold(b"umbra@z_forward\0") as usize;
+            HOLDS[um_fwd].finger_count = 1;
+            let sa = add_hold(b"satara\0") as usize;
+            HOLDS[sa].finger_count = 1;
+
+            assert_eq!(find_hold(b"umbra\0"), um as i32);
+            assert_eq!(find_hold(b"satara\0"), sa as i32);
+            // Unloaded weapon does NOT fall back to a hardcoded alias.
+            assert_eq!(find_hold(b"copperhead\0"), -1);
+
+            CUR_FOR = [0; 64];
+            let saved_name = CyberpunkVR_WeaponName;
+            let saved_cls = CyberpunkVR_WeaponClass;
+            let saved_rad = CyberpunkVR_TwoHandRadius;
+            CyberpunkVR_WeaponName = [0; 64];
+            for (dst, &b) in CyberpunkVR_WeaponName.iter_mut().zip(b"umbra".iter()) {
+                *dst = b as c_char;
+            }
+            select_hold();
+            assert_eq!(CUR, um as i32);
+            assert_eq!(CAND_N, 3);
+            assert_eq!(CAND[0], um as i32);
+            assert_eq!(CAND[1], um_mag as i32);
+            assert_eq!(CAND[2], um_fwd as i32);
+
+            // Pistol class (1) gets at least 0.11 m engage radius even when base radius is 0.06 m.
+            CyberpunkVR_TwoHandRadius = 0.06;
+            CyberpunkVR_WeaponClass = 1;
+            assert!((class_engage_radius() - 0.11).abs() < 1e-5);
+
+            HOLD_COUNT = 0;
+            CUR_FOR = [0; 64];
+            CyberpunkVR_WeaponName = saved_name;
+            CyberpunkVR_WeaponClass = saved_cls;
+            CyberpunkVR_TwoHandRadius = saved_rad;
+        }
+    }
 }

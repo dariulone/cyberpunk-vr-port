@@ -5,7 +5,7 @@
 //!
 //! Each row is (the controller pose, the CP presentation accent, the legacy cycle fraction); the fraction stays
 //! available to telemetry. A supported (two-handed) hold scales the accent by the excursion ratio of a spring twice as
-//! stiff: Footlong.Recoil's shared angular restoring strength is 17 one-handed and 34 two-handed, and for the same
+//! stiff: VR's shared angular restoring strength is 17 one-handed and 34 two-handed, and for the same
 //! impulse a spring's excursion scales with the inverse square root of its stiffness.
 
 /// A presentation reference: one-hand and two-hand pose contribution, hand-pose smoothing (s), the prefab's name.
@@ -29,13 +29,13 @@ const HANDGUN: &[(&str, Row)] = &[
     ("wea_set_grit", (COMPACT, 1.0, 0.160 / 0.200)),
     ("wea_set_omaha", (COMPACT, 1.0, 0.155 / 0.1777)),
     ("wea_set_silverhand", (BOLD, 1.42, 0.220 / 0.300)),
-    ("wea_set_chao", (COMPACT, 0.78, 0.84)),
-    ("wea_set_kappa", (COMPACT, 0.78, 0.90)),
-    ("wea_set_yukimura", (COMPACT, 0.90, 0.88)),
+    ("wea_set_chao", (COMPACT, 0.35, 0.84)),
+    ("wea_set_kappa", (COMPACT, 0.35, 0.90)),
+    ("wea_set_yukimura", (COMPACT, 0.40, 0.88)),
     ("wea_set_slaught", (COMPACT, 1.0, 0.91)),
     ("wea_set_lexington", (CLASSIC, 0.90, 0.78)),
     ("wea_set_kenshin", (CLASSIC, 1.0, 0.82)),
-    ("wea_set_ticon", (CLASSIC, 1.06, 0.75)),
+    ("wea_set_ticon", (COMPACT, 0.58, 0.75)),
     ("wea_set_toygun", (COMPACT, 0.45, 0.92)),
 ];
 /// The handgun sets that share another's row.

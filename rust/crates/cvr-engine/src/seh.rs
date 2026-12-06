@@ -177,44 +177,85 @@ core::arch::global_asm!(
     "    .long .Lseh_call4p_except@IMGREL",
     ".text",
     ".seh_endproc",
-    // ---- int cvr_seh_call6p(void *fn, void *a, void *b, void *c, void *d, void *e, void *f, void **result):
-    // void *fn(a, b, c, d, e, f) (PhysX's PxGeometryQuery::computePenetration, all six by address)
-    ".globl cvr_seh_call6p",
-    ".def cvr_seh_call6p",
+    // ---- int cvr_seh_call6p_trap(void *fn, void *const *args, void **result, CallTrap *trap):
+    // void *fn(args[0..6]) (PhysX's PxGeometryQuery::computePenetration, all six by address). When `trap` is non-null,
+    // captures non-volatile context and arms `trap->active = 1` across `call rax` so our first-chance VEH catches an AV
+    // inside a callee (e.g. a streamed-out PhysX heightfield/mesh) before REDengine's CrashReporter VEH terminates the process.
+    ".globl cvr_seh_call6p_trap",
+    ".def cvr_seh_call6p_trap",
     ".scl 2",
     ".type 32",
     ".endef",
-    "cvr_seh_call6p:",
-    ".seh_proc cvr_seh_call6p",
+    "cvr_seh_call6p_trap:",
+    ".seh_proc cvr_seh_call6p_trap",
     ".seh_handler __C_specific_handler, @unwind, @except",
     "    push rbx",
     ".seh_pushreg rbx",
-    "    sub rsp, 48",
-    ".seh_stackalloc 48",
+    "    push rsi",
+    ".seh_pushreg rsi",
+    "    sub rsp, 56",
+    ".seh_stackalloc 56",
     ".seh_endprologue",
-    // d, e, f and result at the entry's rsp + 40, 48, 56, 64: now rsp + 96, 104, 112, 120; e and f go to the callee's
-    // stack arguments at rsp + 32 and + 40
-    "    mov rbx, qword ptr [rsp + 120]",
-    "    mov rax, qword ptr [rsp + 104]",
-    "    mov qword ptr [rsp + 32], rax",
-    "    mov rax, qword ptr [rsp + 112]",
-    "    mov qword ptr [rsp + 40], rax",
+    "    mov rbx, r8",
+    "    mov rsi, r9",
+    "    test rsi, rsi",
+    "    jz .Lseh_call6p_no_save",
+    "    lea rax, [rip + .Lseh_call6p_except]",
+    "    mov qword ptr [rsi + 8], rax",
+    "    mov qword ptr [rsi + 16], rsp",
+    "    mov qword ptr [rsi + 24], rbx",
+    "    mov qword ptr [rsi + 32], rbp",
+    "    mov qword ptr [rsi + 40], rsi",
+    "    mov qword ptr [rsi + 48], rdi",
+    "    mov qword ptr [rsi + 56], r12",
+    "    mov qword ptr [rsi + 64], r13",
+    "    mov qword ptr [rsi + 72], r14",
+    "    mov qword ptr [rsi + 80], r15",
+    "    stmxcsr dword ptr [rsi + 4]",
+    "    movdqu xmmword ptr [rsi + 96], xmm6",
+    "    movdqu xmmword ptr [rsi + 112], xmm7",
+    "    movdqu xmmword ptr [rsi + 128], xmm8",
+    "    movdqu xmmword ptr [rsi + 144], xmm9",
+    "    movdqu xmmword ptr [rsi + 160], xmm10",
+    "    movdqu xmmword ptr [rsi + 176], xmm11",
+    "    movdqu xmmword ptr [rsi + 192], xmm12",
+    "    movdqu xmmword ptr [rsi + 208], xmm13",
+    "    movdqu xmmword ptr [rsi + 224], xmm14",
+    "    movdqu xmmword ptr [rsi + 240], xmm15",
+    ".Lseh_call6p_no_save:",
     "    mov rax, rcx",
-    "    mov rcx, rdx",
-    "    mov rdx, r8",
-    "    mov r8, r9",
-    "    mov r9, qword ptr [rsp + 96]",
+    "    mov r10, rdx",
+    "    mov rcx, qword ptr [r10 + 32]",
+    "    mov qword ptr [rsp + 32], rcx",
+    "    mov rcx, qword ptr [r10 + 40]",
+    "    mov qword ptr [rsp + 40], rcx",
+    "    mov rcx, qword ptr [r10]",
+    "    mov rdx, qword ptr [r10 + 8]",
+    "    mov r8, qword ptr [r10 + 16]",
+    "    mov r9, qword ptr [r10 + 24]",
+    "    test rsi, rsi",
+    "    jz .Lseh_call6p_begin",
+    "    mov dword ptr [rsi], 1",
     ".Lseh_call6p_begin:",
     "    call rax",
     "    nop",
     ".Lseh_call6p_end:",
+    "    test rsi, rsi",
+    "    jz .Lseh_call6p_disarmed",
+    "    mov dword ptr [rsi], 0",
+    ".Lseh_call6p_disarmed:",
     "    mov qword ptr [rbx], rax",
     "    mov eax, 1",
     ".Lseh_call6p_out:",
-    "    add rsp, 48",
+    "    add rsp, 56",
+    "    pop rsi",
     "    pop rbx",
     "    ret",
     ".Lseh_call6p_except:",
+    "    test rsi, rsi",
+    "    jz .Lseh_call6p_zero",
+    "    mov dword ptr [rsi], 0",
+    ".Lseh_call6p_zero:",
     "    xor eax, eax",
     "    jmp .Lseh_call6p_out",
     ".seh_handlerdata",
@@ -278,27 +319,55 @@ core::arch::global_asm!(
     "    .long .Lseh_call4x_except@IMGREL",
     ".text",
     ".seh_endproc",
-    // ---- int cvr_seh_call10x(void *fn, const u64 *args, u64 *rax, u64 *xmm0): fn(args[0..10]) with the first four in
-    // both their integer and their float registers and the other six on the stack (a float's bits in the low 32), both
-    // result registers kept (PhysX's PxGeometryQuery::sweep: a direction, a float distance, four by address, the hit,
-    // the flags by address, a float inflation)
-    ".globl cvr_seh_call10x",
-    ".def cvr_seh_call10x",
+    // ---- int cvr_seh_call10x_trap(void *fn, const u64 *args, u64 *rax, u64 *xmm0, CallTrap *trap): fn(args[0..10])
+    // with the first four in both their integer and their float registers and the other six on the stack, both result
+    // registers kept, and optional first-chance VEH trap across `call rax` (PhysX's PxGeometryQuery::sweep).
+    ".globl cvr_seh_call10x_trap",
+    ".def cvr_seh_call10x_trap",
     ".scl 2",
     ".type 32",
     ".endef",
-    "cvr_seh_call10x:",
-    ".seh_proc cvr_seh_call10x",
+    "cvr_seh_call10x_trap:",
+    ".seh_proc cvr_seh_call10x_trap",
     ".seh_handler __C_specific_handler, @unwind, @except",
     "    push rbx",
     ".seh_pushreg rbx",
     "    push rsi",
     ".seh_pushreg rsi",
-    "    sub rsp, 88",
-    ".seh_stackalloc 88",
+    "    push rdi",
+    ".seh_pushreg rdi",
+    "    sub rsp, 80",
+    ".seh_stackalloc 80",
     ".seh_endprologue",
+    // 5th arg `trap` at entry rsp + 40 -> now rsp + 80 + 24 + 40 = rsp + 144
     "    mov rbx, r8",
     "    mov rsi, r9",
+    "    mov rdi, qword ptr [rsp + 144]",
+    "    test rdi, rdi",
+    "    jz .Lseh_call10x_no_save",
+    "    lea rax, [rip + .Lseh_call10x_except]",
+    "    mov qword ptr [rdi + 8], rax",
+    "    mov qword ptr [rdi + 16], rsp",
+    "    mov qword ptr [rdi + 24], rbx",
+    "    mov qword ptr [rdi + 32], rbp",
+    "    mov qword ptr [rdi + 40], rsi",
+    "    mov qword ptr [rdi + 48], rdi",
+    "    mov qword ptr [rdi + 56], r12",
+    "    mov qword ptr [rdi + 64], r13",
+    "    mov qword ptr [rdi + 72], r14",
+    "    mov qword ptr [rdi + 80], r15",
+    "    stmxcsr dword ptr [rdi + 4]",
+    "    movdqu xmmword ptr [rdi + 96], xmm6",
+    "    movdqu xmmword ptr [rdi + 112], xmm7",
+    "    movdqu xmmword ptr [rdi + 128], xmm8",
+    "    movdqu xmmword ptr [rdi + 144], xmm9",
+    "    movdqu xmmword ptr [rdi + 160], xmm10",
+    "    movdqu xmmword ptr [rdi + 176], xmm11",
+    "    movdqu xmmword ptr [rdi + 192], xmm12",
+    "    movdqu xmmword ptr [rdi + 208], xmm13",
+    "    movdqu xmmword ptr [rdi + 224], xmm14",
+    "    movdqu xmmword ptr [rdi + 240], xmm15",
+    ".Lseh_call10x_no_save:",
     "    mov rax, rcx",
     "    mov r10, rdx",
     "    mov rcx, qword ptr [r10 + 32]",
@@ -321,19 +390,31 @@ core::arch::global_asm!(
     "    movq xmm1, rdx",
     "    movq xmm2, r8",
     "    movq xmm3, r9",
+    "    test rdi, rdi",
+    "    jz .Lseh_call10x_begin",
+    "    mov dword ptr [rdi], 1",
     ".Lseh_call10x_begin:",
     "    call rax",
     "    nop",
     ".Lseh_call10x_end:",
+    "    test rdi, rdi",
+    "    jz .Lseh_call10x_disarmed",
+    "    mov dword ptr [rdi], 0",
+    ".Lseh_call10x_disarmed:",
     "    mov qword ptr [rbx], rax",
     "    movq qword ptr [rsi], xmm0",
     "    mov eax, 1",
     ".Lseh_call10x_out:",
-    "    add rsp, 88",
+    "    add rsp, 80",
+    "    pop rdi",
     "    pop rsi",
     "    pop rbx",
     "    ret",
     ".Lseh_call10x_except:",
+    "    test rdi, rdi",
+    "    jz .Lseh_call10x_zero",
+    "    mov dword ptr [rdi], 0",
+    ".Lseh_call10x_zero:",
     "    xor eax, eax",
     "    jmp .Lseh_call10x_out",
     ".seh_handlerdata",
@@ -531,13 +612,124 @@ extern "C" {
     static cvr_seh_direct_ranges: [[usize; 3]; 3];
 }
 
+/// Non-volatile x64 context captured right before an indirect guarded call (`cvr_seh_call6p_trap` /
+/// `cvr_seh_call10x_trap`) so `first_chance` VEH can recover cleanly from an AV inside a pure-math callee (such as
+/// PhysX `PxGeometryQuery::computePenetration` / `sweep` hitting a streamed-out terrain/mesh pointer) before
+/// REDengine's CrashReporter VEH sees the fault and terminates the process.
+#[repr(C, align(16))]
+pub(crate) struct CallTrap {
+    pub active: u32,
+    pub mxcsr: u32,
+    pub rip: u64,
+    pub rsp: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub _pad: u64,
+    pub xmm: [[u64; 2]; 10],
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(CallTrap, active) == 0);
+    assert!(core::mem::offset_of!(CallTrap, mxcsr) == 4);
+    assert!(core::mem::offset_of!(CallTrap, rip) == 8);
+    assert!(core::mem::offset_of!(CallTrap, rsp) == 16);
+    assert!(core::mem::offset_of!(CallTrap, rbx) == 24);
+    assert!(core::mem::offset_of!(CallTrap, rbp) == 32);
+    assert!(core::mem::offset_of!(CallTrap, rsi) == 40);
+    assert!(core::mem::offset_of!(CallTrap, rdi) == 48);
+    assert!(core::mem::offset_of!(CallTrap, r12) == 56);
+    assert!(core::mem::offset_of!(CallTrap, r13) == 64);
+    assert!(core::mem::offset_of!(CallTrap, r14) == 72);
+    assert!(core::mem::offset_of!(CallTrap, r15) == 80);
+    assert!(core::mem::offset_of!(CallTrap, xmm) == 96);
+    assert!(core::mem::size_of::<CallTrap>() == 256);
+};
+
+impl CallTrap {
+    pub const fn new() -> Self {
+        Self { active: 0, mxcsr: 0, rip: 0, rsp: 0, rbx: 0, rbp: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0, _pad: 0, xmm: [[0; 2]; 10] }
+    }
+}
+
+static CALL_TRAP_TLS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(windows_sys::Win32::System::Threading::TLS_OUT_OF_INDEXES);
+
+fn call_trap_slot() -> u32 {
+    use core::sync::atomic::Ordering::{AcqRel, Acquire};
+    use windows_sys::Win32::System::Threading::{TlsAlloc, TlsFree, TLS_OUT_OF_INDEXES};
+    let s = CALL_TRAP_TLS.load(Acquire);
+    if s != TLS_OUT_OF_INDEXES {
+        return s;
+    }
+    // SAFETY: plain OS TLS slot allocation; if another thread won the race, free our spare slot.
+    let allocated = unsafe { TlsAlloc() };
+    if allocated == TLS_OUT_OF_INDEXES {
+        return TLS_OUT_OF_INDEXES;
+    }
+    match CALL_TRAP_TLS.compare_exchange(TLS_OUT_OF_INDEXES, allocated, AcqRel, Acquire) {
+        Ok(_) => allocated,
+        Err(existing) => {
+            unsafe { TlsFree(allocated) };
+            existing
+        }
+    }
+}
+
+/// Installs a stack-local `CallTrap` into this thread's TLS slot for the duration of one guarded indirect call and
+/// restores the previous TLS pointer on drop (even if the callee faulted and returned early).
+pub(crate) struct TrapGuard {
+    slot: u32,
+    prev: *mut core::ffi::c_void,
+    trap: *mut CallTrap,
+}
+
+impl TrapGuard {
+    pub unsafe fn new(trap: &mut CallTrap) -> Self {
+        use windows_sys::Win32::System::Threading::{TlsGetValue, TlsSetValue, TLS_OUT_OF_INDEXES};
+        let slot = call_trap_slot();
+        if slot == TLS_OUT_OF_INDEXES {
+            return Self { slot, prev: core::ptr::null_mut(), trap: core::ptr::null_mut() };
+        }
+        let ptr = trap as *mut CallTrap;
+        let prev = unsafe { TlsGetValue(slot) };
+        unsafe { TlsSetValue(slot, ptr.cast()) };
+        Self { slot, prev, trap: ptr }
+    }
+
+    pub fn ptr(&self) -> *mut CallTrap {
+        self.trap
+    }
+}
+
+impl Drop for TrapGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading::{TlsSetValue, TLS_OUT_OF_INDEXES};
+        if self.slot != TLS_OUT_OF_INDEXES {
+            if !self.trap.is_null() {
+                unsafe { (*self.trap).active = 0 };
+            }
+            unsafe { TlsSetValue(self.slot, self.prev) };
+        }
+    }
+}
+
 /// THE ENGINE'S VECTORED HANDLER SEES A FAULT FIRST: REDengine reports any access violation as a crash (CrashReporter,
 /// the game stops) before a frame's SEH handler is asked, so a guarded read of a stale or wrong address took the
 /// game down however well its __except caught it. This handler, put at the head of the vectored list, takes the
 /// faults of the guarded copies and the compare-exchange -- whose own instruction faults, with no callee frame
-/// between -- before the engine's: their context resumes at their except label, which returns 0 as the SEH path does.
+/// between -- and the active TLS-armed PhysX geometry calls (`cvr_seh_call6p_trap` / `cvr_seh_call10x_trap`) before
+/// the engine's: their context resumes at their except label, which returns 0 as the SEH path does.
 /// A fault anywhere else goes on to the next handler untouched.
 unsafe extern "system" fn first_chance(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    use windows_sys::Win32::System::Diagnostics::Debug::M128A;
+    use windows_sys::Win32::System::Threading::{TlsGetValue, TLS_OUT_OF_INDEXES};
     const EXCEPTION_ACCESS_VIOLATION: i32 = 0xC000_0005_u32 as i32;
     const CONTINUE_SEARCH: i32 = 0;
     const CONTINUE_EXECUTION: i32 = -1;
@@ -555,6 +747,44 @@ unsafe extern "system" fn first_chance(info: *mut windows_sys::Win32::System::Di
                 GUARDED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return CONTINUE_EXECUTION;
             }
+        }
+        let slot = CALL_TRAP_TLS.load(core::sync::atomic::Ordering::Acquire);
+        if slot != TLS_OUT_OF_INDEXES {
+            let last_err = GetLastError();
+            let trap_ptr = TlsGetValue(slot) as *mut CallTrap;
+            if let Some(trap) = trap_ptr.as_mut() {
+                if trap.active != 0 && ctx.Rsp <= trap.rsp {
+                    trap.active = 0;
+                    ctx.Rip = trap.rip;
+                    ctx.Rsp = trap.rsp;
+                    ctx.Rbx = trap.rbx;
+                    ctx.Rbp = trap.rbp;
+                    ctx.Rsi = trap.rsi;
+                    ctx.Rdi = trap.rdi;
+                    ctx.R12 = trap.r12;
+                    ctx.R13 = trap.r13;
+                    ctx.R14 = trap.r14;
+                    ctx.R15 = trap.r15;
+                    ctx.MxCsr = trap.mxcsr;
+                    ctx.Anonymous.FltSave.MxCsr = trap.mxcsr;
+                    ctx.EFlags &= !0x0400; // clear DF
+                    let m = |v: [u64; 2]| M128A { Low: v[0], High: v[1] as i64 };
+                    ctx.Anonymous.Anonymous.Xmm6 = m(trap.xmm[0]);
+                    ctx.Anonymous.Anonymous.Xmm7 = m(trap.xmm[1]);
+                    ctx.Anonymous.Anonymous.Xmm8 = m(trap.xmm[2]);
+                    ctx.Anonymous.Anonymous.Xmm9 = m(trap.xmm[3]);
+                    ctx.Anonymous.Anonymous.Xmm10 = m(trap.xmm[4]);
+                    ctx.Anonymous.Anonymous.Xmm11 = m(trap.xmm[5]);
+                    ctx.Anonymous.Anonymous.Xmm12 = m(trap.xmm[6]);
+                    ctx.Anonymous.Anonymous.Xmm13 = m(trap.xmm[7]);
+                    ctx.Anonymous.Anonymous.Xmm14 = m(trap.xmm[8]);
+                    ctx.Anonymous.Anonymous.Xmm15 = m(trap.xmm[9]);
+                    GUARDED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    SetLastError(last_err);
+                    return CONTINUE_EXECUTION;
+                }
+            }
+            SetLastError(last_err);
         }
     }
     CONTINUE_SEARCH
@@ -683,5 +913,55 @@ mod tests {
         }
         let value = 42u64;
         assert_eq!(crate::code::read::<u64>(&value as *const u64 as usize), Some(42));
+    }
+
+    /// Simulates PhysX `Gu::HeightFieldUtil::overlapAABBTriangles` clobbering non-volatile registers inside a deep
+    /// callee frame and then reading a freed pointer (`0x9D800040C`) while `first_chance` VEH is installed.
+    #[inline(never)]
+    extern "C" fn clobber_and_fault_6(
+        bad: *mut c_void,
+        _: *mut c_void,
+        _: *mut c_void,
+        _: *mut c_void,
+        _: *mut c_void,
+        _: *mut c_void,
+    ) -> *mut c_void {
+        unsafe {
+            let v: u64;
+            core::arch::asm!(
+                "push r12",
+                "push r13",
+                "mov r12, 0xdeadbeefcafebabe",
+                "mov r13, 0x1122334455667788",
+                "mov {out}, qword ptr [{addr}]",
+                "pop r13",
+                "pop r12",
+                addr = in(reg) bad,
+                out = out(reg) v,
+                options(nostack),
+            );
+            v as usize as *mut c_void
+        }
+    }
+
+    #[test]
+    fn first_chance_veh_catches_deep_callee_fault_in_guarded_call6_and_10x() {
+        super::install_first_chance();
+        let before = super::GUARDED_FAULTS.load(Relaxed);
+        let p = |v: usize| v as *mut c_void;
+        let bad = 0x0000_0009_D800_040Cusize as *mut c_void;
+        unsafe {
+            for _ in 0..1000 {
+                assert_eq!(guarded_call6(clobber_and_fault_6 as *const () as usize, [bad, null_mut(), null_mut(), null_mut(), null_mut(), null_mut()]), None);
+            }
+            assert!(super::GUARDED_FAULTS.load(Relaxed) >= before + 1000, "first_chance VEH must intercept callee faults before REDengine's VEH");
+            assert_eq!(guarded_call6(sum6 as *const () as usize, [p(1), p(2), p(3), p(4), p(5), p(6)]), Some(p(1 + 4 + 9 + 16 + 25 + 36)));
+            // Also test guarded_call10x with first_chance active.
+            let before10 = super::GUARDED_FAULTS.load(Relaxed);
+            for _ in 0..200 {
+                assert_eq!(guarded_call10x(clobber_and_fault_6 as *const () as usize, [bad as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+            }
+            assert!(super::GUARDED_FAULTS.load(Relaxed) >= before10 + 200);
+        }
     }
 }

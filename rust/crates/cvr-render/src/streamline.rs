@@ -78,10 +78,17 @@ pub type Feature = u32;
 pub const FEATURE_DLSS: Feature = 0;
 pub const FEATURE_DLSS_RR: Feature = 1001;
 
-/// sl::Result (an int enum).
+/// sl::Result (an int enum; see `externals/streamline/include/sl_result.h`).
 pub type SlResult = i32;
 pub const RESULT_OK: SlResult = 0;
-pub const RESULT_ERROR_INVALID_PARAMETER: SlResult = 7;
+pub const RESULT_ERROR_INVALID_PARAMETER: SlResult = 25;
+pub const RESULT_WARN_OUT_OF_VRAM: SlResult = 39;
+
+/// Non-fatal Streamline evaluate success: `eOk` (0) or `eWarnOutOfVRAM` (39), which still evaluates the eye (Issue #358).
+#[inline]
+pub const fn is_ok(r: SlResult) -> bool {
+    r == RESULT_OK || r == RESULT_WARN_OUT_OF_VRAM
+}
 
 /// sl::Extent.
 #[repr(C)]

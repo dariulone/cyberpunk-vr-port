@@ -8,7 +8,9 @@
 //! The long notes on every decision are at the C++ original's lines; this port keeps the decisions and their order,
 //! operation for operation. RefreshPlayerCameraState (the player's RTTI flags) stays C++ until the engine's scripting
 //! is in Rust (src/Camera/PlayerCameraState.cpp).
-use super::body_heading::{cvr_body_centre_yaw, cvr_body_read_tracking_yaw, cvr_body_tracking_yaw, resume_offset};
+use super::body_heading::{
+    active_taken_offset, cvr_body_centre_yaw, cvr_body_read_tracking_yaw, cvr_body_tracking_yaw, hold_resume_view, resume_offset, resume_view_yaw,
+};
 use super::camera_link::{
     cvr_camera_anchor_recipe_publish, cvr_camera_body_anchor_yaw, cvr_camera_cam_write_quat_publish, cvr_camera_cam_write_quat_read,
     cvr_camera_cam_write_record_push, cvr_camera_located_frame_publish, cvr_camera_main_eye_centre_read, cvr_camera_view_frame_publish, HeadPose,
@@ -122,6 +124,7 @@ extern "C" {
     static CyberpunkVR_DevCamOffsetX: f32;
     static CyberpunkVR_DevCamOffsetY: f32;
     static CyberpunkVR_DevCamOffsetZ: f32;
+    static CyberpunkVR_DeviceCamOrient: i32;
     static mut CyberpunkVR_DebugBdIpdLocate: u64;
     static mut CyberpunkVR_DebugTakeoverPush: u64;
     static CyberpunkVR_BdPushTransform: i32;
@@ -193,6 +196,60 @@ fn normalize_quat(q: &mut [f32; 4]) {
     for v in q.iter_mut() {
         *v *= inv;
     }
+}
+fn forward_yaw_of_quat(q: &[f32; 4]) -> Option<f32> {
+    if !plausible_q(q) {
+        return None;
+    }
+    let fx = 2.0 * (q[0] * q[1] - q[2] * q[3]);
+    let fy = 1.0 - 2.0 * (q[0] * q[0] + q[2] * q[2]);
+    if fx * fx + fy * fy > 1.0e-6 {
+        Some(atan2(-fx, fy))
+    } else {
+        None
+    }
+}
+/// Smooth 0.30 s crossfade between vehicle camera offset (`veh_off`) and on-foot baked camera offset
+/// (`cam_bake` + `eye_bake`) so entering or exiting a car never produces a 1-frame vertical or horizontal camera pop.
+struct VehCamBlend {
+    weight: f32,
+    last_veh_off: [f32; 3],
+    last_taken: f32,
+    qpc: i64,
+    initialized: bool,
+}
+static VEH_CAM_BLEND: Mutex<VehCamBlend> = Mutex::new(VehCamBlend { weight: 0.0, last_veh_off: [0.0; 3], last_taken: 0.0, qpc: 0, initialized: false });
+fn veh_cam_blend_step(in_vehicle: bool, veh_transition: bool, current_veh_off: [f32; 3], current_taken: Option<f32>) -> (f32, [f32; 3], f32) {
+    let mut b = VEH_CAM_BLEND.lock().unwrap_or_else(|e| e.into_inner());
+    let (now, freq) = super::env::qpc();
+    let dt = if b.qpc != 0 && freq > 0 { ((now - b.qpc) as f64 / freq as f64).clamp(0.0, 0.1) as f32 } else { 0.0 };
+    b.qpc = now;
+    let want_veh = in_vehicle || veh_transition;
+    if !b.initialized {
+        b.weight = if want_veh { 1.0 } else { 0.0 };
+        if in_vehicle {
+            b.last_veh_off = current_veh_off;
+            b.last_taken = current_taken.unwrap_or(0.0);
+        }
+        b.initialized = true;
+    } else if want_veh {
+        if in_vehicle {
+            b.last_veh_off = current_veh_off;
+            if let Some(t) = current_taken {
+                b.last_taken = t;
+            }
+        }
+        b.weight = (b.weight + dt / 0.25).min(1.0);
+    } else {
+        b.weight = (b.weight - dt / 0.30).max(0.0);
+        if b.weight <= 1e-4 {
+            b.last_taken = 0.0;
+        }
+    }
+    let w = b.weight * b.weight * (3.0 - 2.0 * b.weight);
+    let active_veh = if in_vehicle { current_veh_off } else { b.last_veh_off };
+    let active_taken = if in_vehicle { current_taken.unwrap_or(b.last_taken) } else { b.last_taken };
+    (w, [active_veh[0] * w, active_veh[1] * w, active_veh[2] * w], active_taken)
 }
 fn tick_ms() -> u64 {
     // SAFETY: a function pointer the tests set, or GetTickCount64.
@@ -616,8 +673,14 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
         } else if !g_isInVehicle
             && !use_native_main_heading(false, g_sceneTier.load(Ordering::Relaxed), cvr_cpp_device_cam_active(), g_bdActive.load(Ordering::Relaxed) != 0)
         {
-            // BETWEEN A SCENE'S END AND THE HEADING'S RETURN the turn PatchCamera left out of the scene stays out.
-            if let Some(taken) = resume_offset(cvr_roomscale_player_identity(), cvr_cpp_xr_tracking_origin_serial()) {
+            // BETWEEN A SCENE'S END AND THE HEADING'S RETURN keep the exact base yaw PatchCamera last rendered
+            // (falling back to `body_fwd - taken` if no scene view yaw was recorded).
+            let owner = cvr_roomscale_player_identity();
+            let origin = cvr_cpp_xr_tracking_origin_serial();
+            if let Some(view_yaw) = resume_view_yaw(owner, origin) {
+                body_fwd_x = -sin(view_yaw);
+                body_fwd_y = cos(view_yaw);
+            } else if let Some(taken) = resume_offset(owner, origin) {
                 let yaw = atan2(-body_fwd_x, body_fwd_y) - taken;
                 body_fwd_x = -sin(yaw);
                 body_fwd_y = cos(yaw);
@@ -637,6 +700,10 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
         let mut takeover_pose = HeadPose::default();
         let mut takeover_pose_id = 0u64;
         let mut takeover_label_known = false;
+        let mut direct_takeover_yaw: Option<f32> = None;
+        let lens_comp = g_lensComp.load(Ordering::Acquire);
+        let serialized_comp = cvr_pose_transport_serialized_component();
+        let serialized_is_lens = lens_comp != 0 && serialized_comp == lens_comp;
         let mut scene_pose = HeadPose::default();
         let mut scene_pose_id = 0u64;
         let mut scene_label_known = false;
@@ -717,9 +784,17 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             // frame (the view packet) -- without it a player who turned round in the room before getting in had the
             // hands turned round the head. The heading published above stays the seat's: PatchCamera takes the turn
             // out of it itself.
-            let (head_sy, head_cy) = match resume_offset(cvr_roomscale_player_identity(), xr_pose.origin_serial) {
-                Some(taken) if g_isInVehicle => (sin((game_yaw - taken) * 0.5), cos((game_yaw - taken) * 0.5)),
-                _ => (sy, cy),
+            let owner = cvr_roomscale_player_identity();
+            let (head_sy, head_cy) = if g_isInVehicle {
+                if let Some(view_yaw) = resume_view_yaw(owner, xr_pose.origin_serial) {
+                    (sin(view_yaw * 0.5), cos(view_yaw * 0.5))
+                } else if let Some(taken) = resume_offset(owner, xr_pose.origin_serial) {
+                    (sin((game_yaw - taken) * 0.5), cos((game_yaw - taken) * 0.5))
+                } else {
+                    (sy, cy)
+                }
+            } else {
+                (sy, cy)
             };
             let mut head = mul_quat([0.0, 0.0, head_sy, head_cy], [ps, 0.0, 0.0, pc]);
             // IN A BRAINDANCE THE BASE IS THE SCENE'S OWN CAMERA, NOT THE HEADING.
@@ -756,6 +831,13 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                 }
                 // THE SCENE CAMERA'S OWN TURNING, HELD BACK (xr_scene_cam_comfort_deg).
                 scene_comfort_filter(&mut head, &entry_pos);
+                let taken = active_taken_offset(owner, xr_pose.origin_serial);
+                if taken.abs() > 1e-4 {
+                    head = mul_quat([0.0, 0.0, sin(-taken * 0.5), cos(-taken * 0.5)], head);
+                }
+                if let Some(scene_yaw) = forward_yaw_of_quat(&head) {
+                    hold_resume_view(Some((owner, xr_pose.origin_serial, scene_yaw)));
+                }
             } else {
                 scene_comfort_stop();
             }
@@ -798,12 +880,47 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             }
             let bd_now = g_bdActive.load(Ordering::Relaxed) != 0 && g_bdScenePoseValid.load(Ordering::Acquire) != 0;
             let takeover_now = cvr_locate_owns_takeover();
+            // For non-driven takeovers (Recon Drone, AV turrets where SurveillanceBody does NOT inject HMD into the
+            // motor), `bd_entry_quat` is the drone's exact current-frame engine rotation synchronized with `pos_fp`.
+            // Composing directly here eliminates the 1-frame PatchCamera race AND keeps `takeover_label_known` pinned
+            // to `camera_pose_sequence` so framegen / XR reprojection never drop cadence or jerk the world.
+            let direct_takeover = takeover_now
+                && !bd_now
+                && serialized_is_lens
+                && CyberpunkVR_DeviceCamOrient != 0
+                && !super::surveillance_body::is_driven_lens(lens_comp)
+                && plausible_q(&bd_entry_quat);
             // AND WHAT GOES IN IS WHAT THE WRITE SITE COMPOSED: one sample, one label, both eyes.
             let mut bd_written = [0.0f32; 4];
-            let bd_use_write_site = (if bd_now { CyberpunkVR_BdQuatFromWriteSite != 0 } else { takeover_now })
+            let bd_use_write_site = !direct_takeover
+                && (if bd_now { CyberpunkVR_BdQuatFromWriteSite != 0 } else { takeover_now })
                 && cvr_camera_cam_write_quat_read(&mut bd_written, &mut takeover_pose, core::ptr::null_mut(), core::ptr::null_mut(), &mut takeover_pose_id)
                 && (bd_written[0] * bd_written[0] + bd_written[1] * bd_written[1] + bd_written[2] * bd_written[2] + bd_written[3] * bd_written[3]) > 0.9;
-            if bd_use_write_site {
+            if direct_takeover {
+                let fallback_yaw = if g_devCamAimValid.load(Ordering::Acquire) != 0 { g_devCamAimYaw } else { 0.0 };
+                let (drone_yaw, drone_pitch) = super::patch_camera::device_cam_angles_from_quat(&bd_entry_quat, fallback_yaw);
+                direct_takeover_yaw = Some(drone_yaw);
+                let eff_hmd = super::surveillance_body::scale_direct_takeover_hmd(lens_comp, xr_pose.origin_serial, xr_game);
+                camera_q = super::patch_camera::compose_device_cam_quat(drone_yaw, drone_pitch, eff_hmd);
+                g_headQuatComposed = camera_q;
+                core::ptr::write_volatile(&raw mut g_headQuatValid, if skip_hmd_orientation { 0 } else { 1 });
+                if !skip_hmd_orientation {
+                    let pose_consumed = if CyberpunkVR_OneSamplePerFrame != 0 { xr_consumed } else { consumed_at(xr_pose.origin_serial) };
+                    cvr_camera_cam_write_quat_publish(
+                        camera_q[0],
+                        camera_q[1],
+                        camera_q[2],
+                        camera_q[3],
+                        &xr_pose,
+                        &pose_consumed,
+                        if CyberpunkVR_OneSamplePerFrame != 0 { camera_pose_sequence } else { 0 },
+                    );
+                    cvr_camera_cam_write_record_push(&camera_q, &xr_pose);
+                    cvr_cpp_xr_push_render_head_pose(&xr_pose);
+                }
+                takeover_pose = xr_pose;
+                takeover_pose_id = camera_pose_sequence;
+            } else if bd_use_write_site {
                 camera_q = bd_written;
                 g_headQuatComposed = camera_q;
                 diag!(CyberpunkVR_DebugBdQuatFromWriteSite += 1);
@@ -812,13 +929,16 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                 for (i, v) in camera_q.iter().enumerate() {
                     *quat.add(i) = *v;
                 }
-                takeover_label_known = takeover_now
-                    && bd_use_write_site
-                    && takeover_pose.valid
-                    && takeover_pose_id != 0
-                    && takeover_pose_id == camera_pose_sequence
-                    && takeover_pose.origin_serial == xr_pose.origin_serial
-                    && cvr_pose_transport_serialized_component() == g_lensComp.load(Ordering::Acquire);
+                takeover_label_known = if direct_takeover {
+                    camera_pose_sequence != 0 && xr_pose.valid
+                } else {
+                    takeover_now
+                        && bd_use_write_site
+                        && takeover_pose.valid
+                        && takeover_pose_id != 0
+                        && takeover_pose.origin_serial == xr_pose.origin_serial
+                        && serialized_is_lens
+                };
                 if bd_now && !takeover_now {
                     if bd_use_write_site {
                         scene_pose = takeover_pose;
@@ -839,25 +959,29 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
         // In a menu, also skip the HMD POSITION injection: the map/menu must be a flat, static 2D panel.
         if has_xr && !menu_open {
             let pos_scale = 1.0 * cvr_camera_world_scale();
-            let mut cam_bake = [0.0f32; 3];
-            if !g_isInVehicle {
-                cvr_cpp_xr_camera_offset(cam_bake.as_mut_ptr());
-            }
+            let mut raw_cam_bake = [0.0f32; 3];
+            cvr_cpp_xr_camera_offset(raw_cam_bake.as_mut_ptr());
             let mut offsets = [0.0f32; 6]; // head x y z, vehicle head x y z
             super::live_reads::camera_offsets(offsets.as_mut_ptr());
-            let mut veh_off = [0.0f32; 3];
-            if g_isInVehicle {
+            let veh_state = cvr_cpp_pose_vehicle_state();
+            let raw_veh_off = if g_isInVehicle {
                 let active = active_vehicle_camera_offset(
                     av(offsets[3], offsets[4], offsets[5]),
-                    is_passenger_window_combat(cvr_cpp_pose_vehicle_state()),
+                    is_passenger_window_combat(veh_state),
                     super::wheel_grab::cvr_anim_wheel_mounted_bike(),
                 );
-                veh_off = [active.x, active.y, active.z];
-            }
+                [active.x, active.y, active.z]
+            } else {
+                [0.0f32; 3]
+            };
+            let current_taken = resume_offset(cvr_roomscale_player_identity(), xr_pose.origin_serial);
+            let (veh_w, veh_off, veh_taken) = veh_cam_blend_step(g_isInVehicle, veh_state == 4 || veh_state == 7, raw_veh_off, current_taken);
+            let on_foot_w = 1.0 - veh_w;
+            let cam_bake = [raw_cam_bake[0] * on_foot_w, raw_cam_bake[1] * on_foot_w, raw_cam_bake[2] * on_foot_w];
             let mut eye_bake = [0.0f32; 3];
             if !sh.is_null() {
-                if !g_isInVehicle && *sh.add(119) == 1.0 {
-                    eye_bake = [*sh.add(116), *sh.add(117), *sh.add(118)];
+                if *sh.add(119) == 1.0 {
+                    eye_bake = [*sh.add(116) * on_foot_w, *sh.add(117) * on_foot_w, *sh.add(118) * on_foot_w];
                 }
                 for i in 0..3 {
                     *sh.add(120 + i) = offsets[i] + cam_bake[i] + eye_bake[i] + veh_off[i];
@@ -883,8 +1007,16 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             if g_isInVehicle && CyberpunkVR_VehicleAnchorFromViewYaw != 0 && core::ptr::read_volatile(&raw const g_viewYawUsedValid) != 0 {
                 flat_yaw = core::ptr::read_volatile(&raw const g_viewYawUsedRad);
             }
+            // Smoothly blend `manual` (`offsets`) between `tracking_offset` (rotated by `veh_taken`, weight `veh_w`)
+            // and `model_offset` (weight `1 - veh_w`) across vehicle exit so `g_isInVehicle: true -> false` never
+            // flips the anchor frame of `manual` or drops `veh_taken` rotation on `veh_off` (Bug #15-E).
+            let manual_for_recipe = if g_isInVehicle {
+                av(offsets[0], offsets[1], offsets[2])
+            } else {
+                av(offsets[0] * on_foot_w, offsets[1] * on_foot_w, offsets[2] * on_foot_w)
+            };
             let mut anchor = make_anchor_recipe(
-                av(offsets[0], offsets[1], offsets[2]),
+                manual_for_recipe,
                 av(veh_off[0], veh_off[1], veh_off[2]),
                 av(cam_bake[0] + eye_bake[0], cam_bake[1] + eye_bake[1], cam_bake[2] + eye_bake[2]),
                 g_isInVehicle,
@@ -898,9 +1030,19 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             // the player turned round in the room before getting in) the recenter axes stand that much off the seat,
             // so the offsets are turned back onto it -- the head stays ahead of the neck, not behind it.
             if g_isInVehicle {
-                if let Some(taken) = resume_offset(cvr_roomscale_player_identity(), xr_pose.origin_serial) {
-                    anchor.tracking_offset = rotate_anchor_yaw(anchor.tracking_offset, taken);
+                if veh_taken.abs() > 1e-6 {
+                    anchor.tracking_offset = rotate_anchor_yaw(anchor.tracking_offset, veh_taken);
                 }
+            } else if veh_w > 1e-4 {
+                let veh_part = av(
+                    offsets[0] * veh_w + veh_off[0],
+                    offsets[1] * veh_w + veh_off[1],
+                    offsets[2] * veh_w + veh_off[2],
+                );
+                let veh_part = if veh_taken.abs() > 1e-6 { rotate_anchor_yaw(veh_part, veh_taken) } else { veh_part };
+                anchor.tracking_offset.x += veh_part.x;
+                anchor.tracking_offset.y += veh_part.y;
+                anchor.tracking_offset.z += veh_part.z;
             }
             cvr_camera_anchor_recipe_publish(&anchor);
             let consumed = if CyberpunkVR_OneSamplePerFrame != 0 { xr_consumed } else { consumed_at(xr_pose.origin_serial) };
@@ -1002,11 +1144,23 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             }
             diag!(CyberpunkVR_DebugBdMainPos += 1);
         }
-        // THE VIEWPOINT SLIDER FOR A TAKEN-OVER CAMERA, applied to the buffer itself (yaw only, about the lens).
-        if cvr_locate_owns_takeover() {
+        // Identify the takeover lens BEFORE applying any viewpoint offset, preferring exact serialized component
+        // identity over the 1 m distance fallback (so fast drone flight never loses `located_is_lens`).
+        let mut located_is_lens = serialized_is_lens;
+        if !located_is_lens && g_devCamPosValid.load(Ordering::Acquire) != 0 {
+            let k = 1.0f32 / 131072.0;
+            let mut d2 = 0.0f32;
+            for i in 0..3 {
+                let d = ((*pos_fp.add(i)).wrapping_sub(g_devCamPosFP[i].load(Ordering::Relaxed))) as f32 * k;
+                d2 += d * d;
+            }
+            located_is_lens = d2 <= 1.0;
+        }
+        // THE VIEWPOINT SLIDER FOR A TAKEN-OVER CAMERA, applied to the lens buffer itself (yaw only, about the lens).
+        if cvr_locate_owns_takeover() && located_is_lens {
             let (ox, oy, oz) = (CyberpunkVR_DevCamOffsetX, CyberpunkVR_DevCamOffsetY, CyberpunkVR_DevCamOffsetZ);
             if ox != 0.0 || oy != 0.0 || oz != 0.0 {
-                let yaw = if g_devCamAimValid.load(Ordering::Acquire) != 0 { g_devCamAimYaw } else { 0.0 };
+                let yaw = direct_takeover_yaw.unwrap_or_else(|| if g_devCamAimValid.load(Ordering::Acquire) != 0 { g_devCamAimYaw } else { 0.0 });
                 let (sy, cy) = (sin(yaw), cos(yaw));
                 *pos_fp = (*pos_fp).wrapping_add(((ox * cy - oy * sy) * 131072.0) as i32);
                 *pos_fp.add(1) = (*pos_fp.add(1)).wrapping_add(((ox * sy + oy * cy) * 131072.0) as i32);
@@ -1020,17 +1174,6 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                 *pos_fp.add(i) = (*pos_fp.add(i)).wrapping_add(bd_ipd_shift_fp[i]);
             }
             diag!(CyberpunkVR_DebugBdIpdLocate += 1);
-        }
-        // ...AND ONLY FOR THE CAMERA THE TAKEOVER RENDERS THROUGH: the lens position identifies it, within a metre.
-        let mut located_is_lens = false;
-        if g_devCamPosValid.load(Ordering::Acquire) != 0 {
-            let k = 1.0f32 / 131072.0;
-            let mut d2 = 0.0f32;
-            for i in 0..3 {
-                let d = (rendered_pos_fp[i].wrapping_sub(g_devCamPosFP[i].load(Ordering::Relaxed))) as f32 * k;
-                d2 += d * d;
-            }
-            located_is_lens = d2 <= 1.0;
         }
         if cvr_locate_owns_takeover() && core::ptr::read_volatile(&raw const g_headQuatValid) != 0 && located_is_lens {
             let mut tq = core::ptr::read_volatile(&raw const g_headQuatComposed);

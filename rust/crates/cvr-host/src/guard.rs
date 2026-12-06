@@ -1,7 +1,7 @@
 //! Nothing unwinds into the engine. Every function the game or RED4ext calls runs its body under `guard`, which turns
 //! a Rust panic into a log line and the caller's fallback value. (A Windows SEH fault in engine memory is a different
 //! thing: `catch_unwind` does not see it, and the port's guarded reads keep their native adapter until a Rust path is
-//! proven -- docs/rust-migration-plan.md, "Хуки и ошибки доступа".)
+//! proven -- docs/rust-migration-plan.md, hooks and access faults.)
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Once;
 

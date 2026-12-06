@@ -30,7 +30,8 @@ function C.collect(context,w,controller,path,buttons)
         local kind=controller:GetDocumentType()==EDocumentType.MAIL and 'computer_mail_close' or 'computer_file_close'
         b=entry(context,ref(controller.closeButtonWidget),kind,nil,path..'/close')
     elseif controller:IsA('ComputerBannerWidgetController') then
-        b=entry(context,w,'computer_banner',controller,path)
+        local target=ref(controller.bannerButtonWidget) or w
+        b=entry(context,target,'computer_banner',controller,path)
     elseif controller:IsA('LinkController') then
         local browser=context.layout:GetInternetController()
         if browser then
@@ -52,6 +53,26 @@ function C.addWindowClose(context,buttons)
     if not context then return end
     local b=entry(context,context.layout:GetWindowCloseButton(),'computer_window_close')
     if b then buttons[#buttons+1]=b end
+end
+function C.addMenuButtons(context,buttons)
+    if not context then return end
+    local list=ref(context.layout.menuButtonList)
+    if not list or not list:IsA('inkCompoundWidget') then return end
+    for i=0,list:GetNumChildren()-1 do
+        local child=list:GetWidgetByIndex(i)
+        if child and child:IsVisible() and child:GetOpacity()>.01 then
+            local ctrl=child:GetController()
+            if ctrl and ctrl:IsA('ComputerMenuButtonController') then
+                local target=ctrl.targetWidget or child
+                local dup=false
+                for _,ex in ipairs(buttons) do if ex.widget==target then dup=true;break end end
+                if not dup then
+                    local b=entry(context,target,'computer_menu',ctrl,'computer_menu/'..i)
+                    if b then buttons[#buttons+1]=b end
+                end
+            end
+        end
+    end
 end
 function C.usable(b)
     local context=b.computer
