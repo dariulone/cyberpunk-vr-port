@@ -16,7 +16,7 @@
 //! alone.
 //!
 //! The switches and counters are the C++ half's exports, attached here.
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use cvr_engine::code;
 
@@ -25,9 +25,19 @@ use crate::{asym_projection, engine_stereo, menu_lobby};
 pub const AO_CENTRE_ROW: usize = 12;
 pub const AO_CENTRE_TAG: u32 = 0x4173_4331;
 pub const AO_STEREO_TAG: u32 = 0x4173_5331;
+pub const AO_BLOCK_BYTES: u32 = 240;
+pub const AO_FOVEATED_BYTES: u32 = 256;
+pub const AO_FOVEATED_TAG_HI24: u32 = 0x4641_4F00; // "FAO\0"
 pub const AO_BLOCK_MAX: u32 = 1024;
 pub const EXPO_CENTRE_TAG: u32 = 0x4173_4531;
 pub const EXPO_BLOCK_MAX: u32 = 256;
+
+/// Live switch for foveated DrawConeAO (cb3[15]):
+/// 0 = off (10 cones everywhere, no sky skip), 1 = sky skip only, 2 = sky + 10/5/3, 3 = sky + 10/4/2.
+#[no_mangle]
+pub static CyberpunkVR_FoveatedAoMode: AtomicU32 = AtomicU32::new(0);
+#[no_mangle]
+pub static CyberpunkVR_DebugFoveatedAoUploads: AtomicU64 = AtomicU64::new(0);
 
 /// The exports.
 #[repr(C)]
@@ -212,6 +222,114 @@ pub unsafe extern "C" fn cvr_ao_centre_write(
         bump(rt.engine_stereo_ao, if halves { 0 } else { 1 });
     }
     true
+}
+
+#[cfg(feature = "rust-build")]
+unsafe extern "C" {
+    static CyberpunkVR_MainIsRightEye: i32;
+}
+
+#[cfg(feature = "rust-build")]
+fn main_is_right_eye() -> bool {
+    // SAFETY: exported i32 switch owned by the plugin for the lifetime of the process.
+    unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_MainIsRightEye) != 0 }
+}
+
+#[cfg(not(feature = "rust-build"))]
+fn main_is_right_eye() -> bool {
+    true
+}
+
+fn pack_unorm16_pair(a: f32, b: f32) -> u32 {
+    let qa = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.5 };
+    let qb = if b.is_finite() { b.clamp(0.0, 1.0) } else { 0.5 };
+    let lo = (qa * 65535.0).round() as u32;
+    let hi = (qb * 65535.0).round() as u32;
+    (lo & 0xFFFF) | ((hi & 0xFFFF) << 16)
+}
+
+/// Writes DrawConeAO foveation parameters into cb3[15] (bytes 240..255) inside the same 256-byte D3D12 CBV slot.
+#[allow(clippy::too_many_arguments)]
+pub fn ao_foveation_pack_row15(
+    out: &mut [u8],
+    size: u32,
+    side: i32,
+    main_is_right: bool,
+    engine_stereo_on: bool,
+    mode: u32,
+    left_uv: [f32; 2],
+    right_uv: [f32; 2],
+    radii: [f32; 2],
+) -> u32 {
+    if size != AO_BLOCK_BYTES || out.len() < AO_FOVEATED_BYTES as usize {
+        return size;
+    }
+    let row = 15 * 16;
+    let tag12 = u32::from_ne_bytes(
+        out[AO_CENTRE_ROW * 16 + 12..AO_CENTRE_ROW * 16 + 16]
+            .try_into()
+            .unwrap_or([0; 4]),
+    );
+    let stereo_halves = tag12 == AO_STEREO_TAG;
+    let effective_mode = if !stereo_halves && (engine_stereo_on || (side != 0 && side != 1)) {
+        0
+    } else {
+        mode.min(3)
+    };
+    if effective_mode == 0 {
+        put_u32(out, row, 0);
+        put_u32(out, row + 4, 0);
+        put_u32(out, row + 8, 0);
+        put_u32(out, row + 12, AO_FOVEATED_TAG_HI24);
+        return AO_FOVEATED_BYTES;
+    }
+    let slot_x = if stereo_halves {
+        left_uv
+    } else {
+        let phys_right = (side == 0) == main_is_right;
+        if phys_right { right_uv } else { left_uv }
+    };
+    put_u32(out, row, pack_unorm16_pair(slot_x[0], slot_x[1]));
+    put_u32(out, row + 4, pack_unorm16_pair(right_uv[0], right_uv[1]));
+    put_u32(out, row + 8, pack_unorm16_pair(radii[0], radii[1]));
+    put_u32(out, row + 12, AO_FOVEATED_TAG_HI24 | effective_mode);
+    AO_FOVEATED_BYTES
+}
+
+/// Extends a 240-byte DrawConeAO constant block (verified >= 256B capacity) to 256 bytes with live gaze/radii/mode in cb3[15].
+///
+/// # Safety
+/// `out` has room for at least `AO_BLOCK_MAX` (>= 256) bytes, with `out[..size]` already populated.
+pub unsafe fn ao_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
+    if size != AO_BLOCK_BYTES || out.is_null() || AO_BLOCK_MAX < AO_FOVEATED_BYTES {
+        return size;
+    }
+    let mode = CyberpunkVR_FoveatedAoMode.load(Ordering::Relaxed).min(3);
+    // SAFETY: caller provides an `AO_BLOCK_MAX`-byte aligned buffer.
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, AO_FOVEATED_BYTES as usize) };
+    let engine_stereo_on = engine_stereo::enabled();
+    let (left_uv, right_uv) = if mode == 0 {
+        ([0.5, 0.5], [0.5, 0.5])
+    } else {
+        let base = [crate::foveated::eye_axis(0), crate::foveated::eye_axis(1)];
+        let resolved = crate::eye_gaze::resolve_eye_centers(base, 20.0, 20.0, 0.0, 0.0);
+        (resolved[0].unwrap_or(base[0]), resolved[1].unwrap_or(base[1]))
+    };
+    let ship = ao_foveation_pack_row15(
+        buf,
+        size,
+        side,
+        main_is_right_eye(),
+        engine_stereo_on,
+        mode,
+        left_uv,
+        right_uv,
+        [0.22, 0.36],
+    );
+    if ship == AO_FOVEATED_BYTES {
+        CyberpunkVR_DebugFoveatedAoUploads.fetch_add(1, Ordering::Relaxed);
+    }
+    ship
 }
 
 /// expo_centre_write: true with the block to ship in `out` and its size in `ship`.
@@ -847,5 +965,63 @@ mod tests {
         // Not a rotation: refused.
         assert!(camera_basis([0; 3], [0.0, 0.0, 0.0, 0.5]).is_none());
         assert!(camera_basis([0; 3], [f32::NAN, 0.0, 0.0, 1.0]).is_none());
+    }
+
+    #[test]
+    fn ao_foveation_row15_packs_per_eye_and_stereo_halves() {
+        let mut buf = vec![0xA5u8; AO_FOVEATED_BYTES as usize];
+        put_u32(&mut buf, AO_CENTRE_ROW * 16 + 12, AO_CENTRE_TAG);
+        let prefix = buf[..AO_BLOCK_BYTES as usize].to_vec();
+        let r15 = |b: &[u8], off: usize| u32::from_ne_bytes(b[240 + off..244 + off].try_into().unwrap());
+
+        // Per-eye AER with default main_is_right = true: side 0 (MAIN) -> right_uv, side 1 (VRCAM) -> left_uv.
+        let ship = ao_foveation_pack_row15(
+            &mut buf, AO_BLOCK_BYTES, 0, true, false, 2, [0.25, 0.40], [0.75, 0.60], [0.22, 0.36],
+        );
+        assert_eq!(ship, AO_FOVEATED_BYTES);
+        assert_eq!(&buf[..AO_BLOCK_BYTES as usize], &prefix[..]);
+        assert_eq!(r15(&buf, 0), pack_unorm16_pair(0.75, 0.60));
+        assert_eq!(r15(&buf, 4), pack_unorm16_pair(0.75, 0.60));
+        assert_eq!(r15(&buf, 8), pack_unorm16_pair(0.22, 0.36));
+        assert_eq!(r15(&buf, 12), AO_FOVEATED_TAG_HI24 | 2);
+
+        let ship = ao_foveation_pack_row15(
+            &mut buf, AO_BLOCK_BYTES, 1, true, false, 2, [0.25, 0.40], [0.75, 0.60], [0.22, 0.36],
+        );
+        assert_eq!(ship, AO_FOVEATED_BYTES);
+        assert_eq!(r15(&buf, 0), pack_unorm16_pair(0.25, 0.40));
+
+        // main_is_right = false flips the mapping: side 1 -> right_uv.
+        let _ = ao_foveation_pack_row15(
+            &mut buf, AO_BLOCK_BYTES, 1, false, false, 2, [0.25, 0.40], [0.75, 0.60], [0.22, 0.36],
+        );
+        assert_eq!(r15(&buf, 0), pack_unorm16_pair(0.75, 0.60));
+
+        // Non-eye view (side == -1) or engine_stereo without stereo_halves forces mode = 0.
+        let _ = ao_foveation_pack_row15(
+            &mut buf, AO_BLOCK_BYTES, -1, true, false, 3, [0.25, 0.40], [0.75, 0.60], [0.22, 0.36],
+        );
+        assert_eq!(r15(&buf, 12), AO_FOVEATED_TAG_HI24);
+        assert_eq!(r15(&buf, 0), 0);
+        let _ = ao_foveation_pack_row15(
+            &mut buf, AO_BLOCK_BYTES, 0, true, true, 3, [0.25, 0.40], [0.75, 0.60], [0.22, 0.36],
+        );
+        assert_eq!(r15(&buf, 12), AO_FOVEATED_TAG_HI24);
+
+        // Two-halves stereo: cb3[15].x = left, cb3[15].y = right; mode clamped at 3; NaN -> 0.5.
+        put_u32(&mut buf, AO_CENTRE_ROW * 16 + 12, AO_STEREO_TAG);
+        let ship = ao_foveation_pack_row15(
+            &mut buf, AO_BLOCK_BYTES, 0, true, true, 99, [0.30, f32::NAN], [0.70, 0.50], [0.22, 0.36],
+        );
+        assert_eq!(ship, AO_FOVEATED_BYTES);
+        assert_eq!(r15(&buf, 0), pack_unorm16_pair(0.30, 0.50));
+        assert_eq!(r15(&buf, 4), pack_unorm16_pair(0.70, 0.50));
+        assert_eq!(r15(&buf, 12), AO_FOVEATED_TAG_HI24 | 3);
+
+        // Non-240-byte upload: left untouched.
+        assert_eq!(
+            ao_foveation_pack_row15(&mut buf, 128, 0, true, false, 2, [0.5, 0.5], [0.5, 0.5], [0.22, 0.36]),
+            128
+        );
     }
 }

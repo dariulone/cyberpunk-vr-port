@@ -472,7 +472,15 @@ pub unsafe extern "C" fn cvr_grading_buf_upload(idx: u32, size: u32, src: *mut c
         let mut centred = Aligned([0u8; AO_BLOCK_MAX]);
         if cvr_ao_centre_write(size, src.cast(), centred.0.as_mut_ptr(), t.side) {
             cvr_ssr_merge_prepare_cone_ao(t.side, centred.0.as_mut_ptr(), size); // the eyes' AO as one wide display
-            return forward(idx, size, centred.0.as_mut_ptr().cast());
+            let ship = if crate::upload_registry::registered_cbv_fits(
+                idx,
+                crate::block_rewrites::AO_FOVEATED_BYTES,
+            ) {
+                crate::block_rewrites::ao_foveation_extend(centred.0.as_mut_ptr(), size, t.side)
+            } else {
+                size
+            };
+            return forward(idx, ship, centred.0.as_mut_ptr().cast());
         }
     }
     if t.at(HISTOGRAM_UPDATE_NODE_RVA) {
@@ -944,7 +952,12 @@ pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i
         let mut centred = Aligned([0u8; AO_BLOCK_MAX]);
         if cvr_ao_centre_write(size, src.cast(), centred.0.as_mut_ptr(), t.side) {
             cvr_ssr_merge_prepare_cone_ao(t.side, centred.0.as_mut_ptr(), size);
-            return forward(size, centred.0.as_mut_ptr().cast());
+            let ship = crate::block_rewrites::ao_foveation_extend(
+                centred.0.as_mut_ptr(),
+                size,
+                t.side,
+            );
+            return forward(ship, centred.0.as_mut_ptr().cast());
         }
     }
     if t.at(HISTOGRAM_UPDATE_NODE_RVA) {

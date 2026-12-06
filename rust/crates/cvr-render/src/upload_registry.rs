@@ -679,6 +679,12 @@ fn registered_source(handle: u32, size: u32) -> *mut c_void {
     resource as *mut c_void
 }
 
+/// True when `BufUpload` handle `handle` is a registered CBV whose GPU buffer holds at least `size` bytes.
+#[cfg(feature = "rust-build")]
+pub(crate) fn registered_cbv_fits(handle: u32, size: u32) -> bool {
+    !registered_source(handle, size).is_null()
+}
+
 fn read_owned_upload(address: u64, output: *mut c_void, bytes: usize, fixed_only: bool) -> bool {
     let Some(t) = attach() else { return false };
     if address == 0 || output.is_null() || bytes == 0 || bytes > 65536 {
