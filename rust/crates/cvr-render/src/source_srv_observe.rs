@@ -10,7 +10,7 @@
 //! (include/Render/NativeSourceSrvBinding.hpp) forwards.
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -243,8 +243,28 @@ struct Candidates {
 static CANDIDATES: Mutex<Candidates> = Mutex::new(Candidates { map: BTreeMap::new(), next_serial: 0 });
 static LOST: AtomicBool = AtomicBool::new(false);
 static EPOCH: AtomicU64 = AtomicU64::new(1);
-fn candidates() -> std::sync::MutexGuard<'static, Candidates> {
-    CANDIDATES.lock().unwrap_or_else(|e| e.into_inner())
+/// The candidates held, kept under CANDIDATES' lock: a list's reset with none skips the lock.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+/// The locked map; its size is published when the lock is let go.
+struct Held(std::sync::MutexGuard<'static, Candidates>);
+impl core::ops::Deref for Held {
+    type Target = Candidates;
+    fn deref(&self) -> &Candidates {
+        &self.0
+    }
+}
+impl core::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Candidates {
+        &mut self.0
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.store(self.0.map.len(), Release);
+    }
+}
+fn candidates() -> Held {
+    Held(CANDIDATES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 thread_local! {
     static LAST: Cell<u32> = const { Cell::new(0) };
@@ -256,6 +276,9 @@ fn enabled() -> bool {
     CyberpunkVR_SourceSrvBindingEnable.load(Relaxed) != 0
 }
 fn reset_list(list: u64) {
+    if HELD.load(Acquire) == 0 {
+        return;
+    }
     let mut c = candidates();
     c.map.retain(|k, _| k.0 != list);
 }

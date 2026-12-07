@@ -287,7 +287,7 @@ fn tracking() -> bool {
     ENABLED.load(Ordering::Relaxed) || census_on()
 }
 fn edit(list: *mut c_void, f: impl FnOnce(&mut State)) {
-    if internal() || !tracking() {
+    if !tracking() || internal() {
         return;
     }
     if let Some(s) = find_state(list, false) {
@@ -484,7 +484,7 @@ pub fn reset(list: *mut c_void, known: bool, pso: *mut c_void) {
     if census_on() {
         EVER_ENABLED.store(true, Ordering::Relaxed);
     }
-    if internal() || !EVER_ENABLED.load(Ordering::Relaxed) {
+    if !EVER_ENABLED.load(Ordering::Relaxed) || internal() {
         return;
     }
     // SAFETY: the engine's live list (or null).
@@ -503,7 +503,7 @@ pub fn reset(list: *mut c_void, known: bool, pso: *mut c_void) {
 }
 /// Invalidate: the list's state is unknown from here (a bundle ran).
 pub fn invalidate(list: *mut c_void) {
-    if internal() || !EVER_ENABLED.load(Ordering::Relaxed) {
+    if !EVER_ENABLED.load(Ordering::Relaxed) || internal() {
         return;
     }
     if let Some(s) = find_state(list, false) {
@@ -550,7 +550,7 @@ pub fn shading_image(list: *mut c_void, image: *mut c_void) {
 /// # Safety
 /// `list` is the engine's live list being recorded on this thread; the setters are its own.
 pub unsafe fn prepare_draw(list: *mut c_void, node: u32, eye: i32, set_rate: Option<RateFn>, set_image: Option<ImageFn>) {
-    if internal() || !EVER_ENABLED.load(Ordering::Relaxed) {
+    if !EVER_ENABLED.load(Ordering::Relaxed) || internal() {
         return;
     }
     let Some(s) = find_state(list, false) else { return };
@@ -641,7 +641,7 @@ pub unsafe fn prepare_draw(list: *mut c_void, node: u32, eye: i32, set_rate: Opt
 /// # Safety
 /// `list` is the engine's live list being recorded on this thread.
 pub unsafe fn restore(list: *mut c_void) {
-    if internal() || !EVER_ENABLED.load(Ordering::Relaxed) {
+    if !EVER_ENABLED.load(Ordering::Relaxed) || internal() {
         return;
     }
     if let Some(s) = find_state(list, false) {

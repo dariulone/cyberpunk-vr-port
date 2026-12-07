@@ -119,6 +119,17 @@ fn held_pass() -> bool {
     }
 }
 
+/// An object update of something other than the published held weapons: any match would be dropped by held_pass(),
+/// so the pass is skipped before the lock (uncounted in HELD_STATS[1]).
+fn other_object_pass() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !HELD_ON.load(Relaxed) {
+        return false;
+    }
+    let (object, _) = super::anim_pose_hook::object_scope();
+    object != 0 && !HELD.iter().any(|h| h.load(Relaxed) == object)
+}
+
 #[inline(always)]
 unsafe fn rd<T: Copy>(p: *const u8, off: usize) -> T {
     (p.add(off) as *const T).read()
@@ -201,6 +212,12 @@ pub unsafe extern "C" fn cvr_anim_weapon_rig_identify_and_write(a1: *mut *mut u8
         // SAFETY: the pose pass's own buffers, as the hook vouches.
         unsafe { identify_and_write_locked(a.a1, a.a2, a.a4, a.pose_desc, a.bone_buf, a.track_buf) };
         0
+    }
+    // No signature registered, or another object's update: nothing would be written, so the animation workers skip
+    // the rig lock. A registration racing this read costs one pass.
+    // SAFETY: an aligned i32, read without the lock.
+    if unsafe { core::ptr::read_volatile(&raw const g_RigSigN) } <= 0 || other_object_pass() {
+        return;
     }
     let mut args = Args { a1, a2, a4, pose_desc, bone_buf, track_buf };
     super::pose_rig::lock_rig_pose_state();
