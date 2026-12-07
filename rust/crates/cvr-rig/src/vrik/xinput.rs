@@ -1718,12 +1718,15 @@ pub extern "C" fn cvr_xinput_sprint_input_active() -> bool {
 // ---- the hook: every loaded module's XInputGetState import slot
 
 type GetStateFn = unsafe extern "system" fn(u32, *mut XState) -> u32;
-static mut REAL_GET_STATE: Option<GetStateFn> = None;
+/// The chained XInputGetState; published (Release) before any import slot points at the hook.
+static REAL_GET_STATE: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "system" fn hooked_get_state(user: u32, state: *mut XState) -> u32 {
-    let r = match REAL_GET_STATE {
-        Some(real) => real(user, state),
-        None => ERROR_DEVICE_NOT_CONNECTED,
+    let real = REAL_GET_STATE.load(Ordering::Acquire);
+    let r = if real != 0 {
+        core::mem::transmute::<usize, GetStateFn>(real)(user, state)
+    } else {
+        ERROR_DEVICE_NOT_CONNECTED
     };
     cvr_xinput_merge(user, state, r)
 }
@@ -1732,11 +1735,25 @@ unsafe extern "system" fn hooked_get_state(user: u32, state: *mut XState) -> u32
 extern "system" {
     fn GetModuleHandleA(name: *const u8) -> *mut c_void;
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
+    fn FreeLibrary(module: *mut c_void) -> i32;
     fn LoadLibraryA(name: *const u8) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn VirtualProtect(address: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
     fn K32EnumProcessModules(process: *mut c_void, modules: *mut *mut c_void, bytes: u32, needed: *mut u32) -> i32;
+}
+
+const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+
+/// A module reference taken by GetModuleHandleExW, released on drop.
+struct ModulePin(*mut c_void);
+
+impl Drop for ModulePin {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from GetModuleHandleExW without the UNCHANGED_REFCOUNT flag.
+        unsafe { FreeLibrary(self.0) };
+    }
 }
 
 /// The module's XInputGetState import slots (by name, any xinput*.dll) pointed at the hook; the first one found
@@ -1746,36 +1763,58 @@ unsafe fn patch_iat(module: *mut c_void, hook: usize, original: &mut usize) -> i
     if base == 0 || *(base as *const u16) != 0x5A4D {
         return 0;
     }
-    let nt = base + *((base + 0x3C) as *const u32) as usize;
+    let e_lfanew = *((base + 0x3C) as *const u32) as usize;
+    // Headers are committed for the 0x1000 page at least; keep NT + optional header (through DataDirectory[1]) there.
+    if e_lfanew == 0 || e_lfanew + 24 + 112 + 16 > 0x1000 {
+        return 0;
+    }
+    let nt = base + e_lfanew;
     if *(nt as *const u32) != 0x0000_4550 {
         return 0;
     }
-    // IMAGE_NT_HEADERS64: OptionalHeader at +24, DataDirectory at +112 of it, the import entry is [1].
-    let dir = nt + 24 + 112 + 8;
-    let (va, size) = (*(dir as *const u32), *((dir + 4) as *const u32));
-    if va == 0 || size == 0 {
+    // IMAGE_NT_HEADERS64: OptionalHeader at +24 (Magic 0x20B, SizeOfImage at +56, NumberOfRvaAndSizes at +108),
+    // DataDirectory at +112 of it, the import entry is [1].
+    let opt = nt + 24;
+    if *(opt as *const u16) != 0x20B || *((opt + 108) as *const u32) < 2 {
         return 0;
     }
+    let image = *((opt + 56) as *const u32) as usize;
+    let dir = opt + 112 + 8;
+    let (va, size) = (*(dir as *const u32) as usize, *((dir + 4) as *const u32) as usize);
+    if va == 0 || size == 0 || va + size > image {
+        return 0;
+    }
+    let inside = |rva: usize, len: usize| rva != 0 && rva + len <= image;
     let mut patched = 0;
     let mut imp = base + va as usize;
     loop {
         // IMAGE_IMPORT_DESCRIPTOR: OriginalFirstThunk, TimeDateStamp, ForwarderChain, Name, FirstThunk
-        let name = *((imp + 12) as *const u32);
-        if name == 0 {
+        if imp + 20 > base + image {
             break;
         }
-        let dll = core::ffi::CStr::from_ptr((base + name as usize) as *const core::ffi::c_char).to_bytes();
-        let original_first = *(imp as *const u32);
-        let first = *((imp + 16) as *const u32);
-        if dll.len() >= 6 && dll[..6].eq_ignore_ascii_case(b"xinput") && original_first != 0 && first != 0 {
+        let name = *((imp + 12) as *const u32) as usize;
+        if name == 0 || !inside(name, 1) {
+            break;
+        }
+        let dll = core::ffi::CStr::from_ptr((base + name) as *const core::ffi::c_char).to_bytes();
+        let original_first = *(imp as *const u32) as usize;
+        let first = *((imp + 16) as *const u32) as usize;
+        if dll.len() >= 6
+            && dll[..6].eq_ignore_ascii_case(b"xinput")
+            && inside(original_first, 8)
+            && inside(first, 8)
+        {
             let mut name_thunk = base + original_first as usize;
             let mut iat_thunk = base + first as usize;
             loop {
+                if name_thunk + 8 > base + image || iat_thunk + 8 > base + image {
+                    break;
+                }
                 let data = *(name_thunk as *const u64);
                 if data == 0 {
                     break;
                 }
-                if data & 0x8000_0000_0000_0000 == 0 {
+                if data & 0x8000_0000_0000_0000 == 0 && inside(data as usize, 3) {
                     let ibn = core::ffi::CStr::from_ptr((base + data as usize + 2) as *const core::ffi::c_char);
                     if ibn.to_bytes() == b"XInputGetState" {
                         let slot = iat_thunk as *mut usize;
@@ -1784,6 +1823,7 @@ unsafe fn patch_iat(module: *mut c_void, hook: usize, original: &mut usize) -> i
                             if VirtualProtect(slot as *mut c_void, 8, 0x04, &mut old) != 0 {
                                 if *original == 0 {
                                     *original = *slot; // chain whatever was there
+                                    REAL_GET_STATE.store(*original, Ordering::Release);
                                 }
                                 *slot = hook;
                                 VirtualProtect(slot as *mut c_void, 8, old, &mut old);
@@ -1826,19 +1866,27 @@ pub unsafe extern "C" fn cvr_hook_xinput_install() -> bool {
     if K32EnumProcessModules(GetCurrentProcess(), modules.as_mut_ptr(), (modules.len() * 8) as u32, &mut needed) != 0 {
         let n = ((needed / 8) as usize).min(512);
         for &module in &modules[..n] {
-            patched += patch_iat(module, hook, &mut original);
+            if module.is_null() || module == exe {
+                continue;
+            }
+            // Pin the module so it cannot unload while its headers are walked.
+            let mut pinned = core::ptr::null_mut();
+            if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, module as *const u16, &mut pinned) == 0 || pinned.is_null() {
+                continue;
+            }
+            let _pin = ModulePin(pinned);
+            patched += patch_iat(pinned, hook, &mut original);
         }
     }
     if patched > 0 && original != 0 {
-        REAL_GET_STATE = Some(core::mem::transmute::<usize, GetStateFn>(original));
         log(&format!("XInput: IAT hook installed ({} slot(s) patched, real={:016X})\n", patched, original));
         return true;
     }
     // No import slot (resolved dynamically or by ordinal): keep a real pointer, fail soft.
-    if !xi.is_null() && REAL_GET_STATE.is_none() {
+    if !xi.is_null() && REAL_GET_STATE.load(Ordering::Acquire) == 0 {
         let f = GetProcAddress(xi, c"XInputGetState".as_ptr() as *const u8);
         if !f.is_null() {
-            REAL_GET_STATE = Some(core::mem::transmute::<*mut c_void, GetStateFn>(f));
+            REAL_GET_STATE.store(f as usize, Ordering::Release);
         }
     }
     log(&format!("XInput: no XInputGetState import slot found (patched={}) -- controller input unavailable\n", patched));

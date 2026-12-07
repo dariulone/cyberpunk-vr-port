@@ -882,7 +882,6 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
         VRIK_PinGirdleTranslations(bone_buf);
     } else if vrik_window_combat || pose_ladder {
         VRIK_PinGirdleTranslations(bone_buf);
-        VRIK_ComputeFK(bone_buf, VRIK_FKCount());
     }
     // IK-style arm-length calibration; an arm handed to the animation keeps the rig's own lengths.
     {

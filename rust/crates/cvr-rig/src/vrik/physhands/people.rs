@@ -104,6 +104,8 @@ pub static PEOPLE_NEAR: Seq<PeopleNear> = Seq::new(PEOPLE_NEAR0);
 static mut SHOWN: SelfShown = SHOWN0;
 static mut SNAP: PeopleNear = PEOPLE_NEAR0;
 static MADE_SAID: AtomicI32 = AtomicI32::new(0);
+/// A person or self capsule may be live: the parked steps after the first are no-ops.
+static mut ANY_LIVE: bool = false;
 
 unsafe fn park_person(i: usize) {
     if !person_actor[i].is_null() && person_live[i] {
@@ -113,8 +115,29 @@ unsafe fn park_person(i: usize) {
 }
 
 /// PeopleStep: each person's capsule and V's own body's posed this step (made the first time), the rest parked; the
-/// snapshot for the worker.
-pub unsafe fn people_step(origin: &[f32; 3], s: &Settings) {
+/// snapshot for the worker. With neither hand wanted (or hand physics off) everything is parked once, and the
+/// snapshots emptied.
+pub unsafe fn people_step(origin: &[f32; 3], s: &Settings, hands_wanted: bool) {
+    if !hands_wanted || s.enabled == 0 {
+        if ANY_LIVE {
+            for i in 0..MOST_BODIES {
+                park_person(i);
+            }
+            person_near_n = 0;
+            let now = tick_ms();
+            let shown = &mut SHOWN;
+            shown.n = 0;
+            shown.at = now;
+            SELF_SHOWN.write(shown);
+            let snap = &mut SNAP;
+            snap.n = 0;
+            snap.at = now;
+            PEOPLE_NEAR.write(snap);
+            ANY_LIVE = false;
+        }
+        return;
+    }
+    ANY_LIVE = true;
     let enabled = lc!(xrHandPhysics) != 0 && lc!(xrHandCollision) != 0;
     let p = if enabled && s.people != 0 && filter_ready && !material.is_null() && !scene.is_null() {
         PEOPLE.read().filter(|p| tick_ms().wrapping_sub(p.at) < 300)

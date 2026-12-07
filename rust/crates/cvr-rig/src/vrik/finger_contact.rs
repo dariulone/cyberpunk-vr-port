@@ -463,6 +463,16 @@ pub unsafe fn finger_contact(buf: *mut u8, busy: &[bool; 2]) {
             continue;
         }
         let on = super::physhands::on(sd);
+        // no hand body and nothing eased in: the chains and their publication are not needed (readers drop stale ones)
+        if !on && WEIGHT[sd] <= 0.0 && SPENT_W[sd] <= 0.0 {
+            if new_batch {
+                HOLD_SINCE[sd] = 0.0;
+                FROZEN[sd] = false;
+                LATCHED_ON[sd] = false;
+            }
+            DRAWN_TURN[sd] = [[0.0; 3]; 5];
+            continue;
+        }
         let mut h = FingerHand { at: super::physhands::tick_ms(), ..Default::default() };
         // a gun out takes the hand that holds it (both, wielding two), not the other: that one lies on the gun's boxes
         // and on the world as an empty hand does

@@ -255,8 +255,8 @@ extern "system" {
     ) -> xr::Result;
 }
 
-/// FrameThreadMain's view locate: every view at the cycle's instant in LOCAL space, into the views kept here (under
-/// the view lock); then the runtime's mean FOVs and IPD, the gaze centre and the FOV line. `asym_*` is
+/// FrameThreadMain's view locate: every view at the cycle's instant in LOCAL space, located into a local array and
+/// copied into the views kept here under a brief view lock; then the runtime's mean FOVs and IPD, the gaze centre and the FOV line. `asym_*` is
 /// cvr::projection's state (Active, and Windows' guard and target).
 #[cfg(not(test))]
 #[no_mangle]
@@ -266,10 +266,14 @@ pub extern "C" fn cvr_xr_locate_views(display_time: i64, asym_active: bool, asym
     let mut out = LocatedViews { count: 0, stats: false, hfov_deg: 0.0, vfov_deg: 0.0, ipd: 0.0, gaze: [0.0; 2] };
     let session = crate::frame::SESSION.load(Ordering::Acquire);
     let local = crate::frame::LOCAL_SPACE.load(Ordering::Acquire);
-    let _g = VIEWS.lock.lock();
-    // SAFETY: under the view lock; the session's handles; the views array holds MAX_VIEWS.
+    let capacity = {
+        let _g = VIEWS.lock.lock();
+        // SAFETY: under the view lock.
+        unsafe { *VIEWS.count.get() }
+    }
+    .min(MAX_VIEWS as u32);
+    // SAFETY: the session's handles; the local array holds MAX_VIEWS.
     unsafe {
-        let capacity = *VIEWS.count.get();
         let info = xr::ViewLocateInfo {
             ty: xr::StructureType::VIEW_LOCATE_INFO,
             next: core::ptr::null(),
@@ -279,12 +283,18 @@ pub extern "C" fn cvr_xr_locate_views(display_time: i64, asym_active: bool, asym
         };
         let mut state: xr::ViewState = core::mem::zeroed();
         state.ty = xr::StructureType::VIEW_STATE;
-        let views = &mut *VIEWS.views.get();
+        let mut views = [NO_VIEW; MAX_VIEWS];
         let res = xrLocateViews(xr::Session::from_raw(session), &info, &mut state, capacity, &mut out.count, views.as_mut_ptr());
         if res.into_raw() < 0 {
             cvr_host::log!("OpenXRManager: xrLocateViews failed (res={})\n", res.into_raw());
             out.count = 0;
             return out;
+        }
+        {
+            let _g = VIEWS.lock.lock();
+            // SAFETY: under the view lock; the list may have been resized since, so only its current count is copied.
+            let n = (out.count as usize).min(*VIEWS.count.get() as usize).min(MAX_VIEWS);
+            (&mut *VIEWS.views.get())[..n].copy_from_slice(&views[..n]);
         }
         if out.count < 2 {
             return out;

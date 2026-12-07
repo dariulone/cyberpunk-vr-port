@@ -86,11 +86,15 @@ pub unsafe extern "C" fn cvr_xr_resubmit_last_frame(
             last.valid = false;
             return false;
         }
-        let n = eye_count as usize;
-        let eyes: Vec<xr::Swapchain> = (0..n).map(|i| xr::Swapchain::from_raw(*eyes.add(i))).collect();
-        let depths: Vec<xr::Swapchain> = (0..n).map(|i| xr::Swapchain::from_raw(*depths.add(i))).collect();
+        let n = (eye_count as usize).min(2);
+        let mut eye_handles = [xr::Swapchain::NULL; 2];
+        let mut depth_handles = [xr::Swapchain::NULL; 2];
+        for i in 0..n {
+            eye_handles[i] = xr::Swapchain::from_raw(*eyes.add(i));
+            depth_handles[i] = xr::Swapchain::from_raw(*depths.add(i));
+        }
         let local = xr::Space::from_raw(local_space);
-        if !usable(last, local, &eyes, &depths, display_time) {
+        if !usable(last, local, &eye_handles[..n], &depth_handles[..n], display_time) {
             return false;
         }
         let mut projection = xr::CompositionLayerProjection {

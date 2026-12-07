@@ -186,6 +186,8 @@ static mut HELD_ON: [bool; 2] = [false; 2];
 static mut LOOSE_HELD_FROM: [u64; 2] = [0; 2];
 static mut LOOSE_TOLD_AT: [u64; 2] = [0; 2];
 static mut PULL_TOLD_AT: u64 = 0;
+/// Hand physics was off for a whole step, which parked every body: the steps after skip the hands' work.
+static mut OFF_PARKED: bool = false;
 
 /// BeforeSimulate: PhysX step hook, before PxScene::simulate, on the thread that steps (the scene is not simulating).
 pub unsafe fn before_simulate(sc: P, dt: f32) {
@@ -200,10 +202,22 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
     let Some(origin) = super::scene_origin_of(sc) else { return }; // the hands live in the world scene only
     step_pose_inputs = reader_pose();
     super::hold::hold_steps(sc, &origin, dt);
+    let s = settings::current();
+    let hands_off = s.enabled == 0 && lc!(xrHandPhysics) == 0;
+    if hands_off && OFF_PARKED {
+        update_player_pace();
+        loose_cap(&s);
+        let step_dt = if dt > 1e-4 { dt } else { 1.0 / 60.0 };
+        apart_step(sc, step_dt);
+        drop_step(sc, step_dt);
+        test_stack_step(sc, &origin, step_dt);
+        super::blade::step_blade_joint(sc, &origin, dt, false, super::heldbody::holding_mask());
+        charge(&BEFORE_US, &BEFORE_MOST_US, t0);
+        return;
+    }
     let fresh_w = WANTED.read().filter(|w| tick_ms().wrapping_sub(w.at) < 300);
     let fresh = fresh_w.is_some();
     let w = fresh_w.unwrap_or(Wanted::default());
-    let s = settings::current();
     let mut track_was = TRACK_WAS;
     let track_was_valid = TRACK_WAS_VALID;
     prepare_rig_bodies(&origin, &s, &mut track_was, &track_was_valid);
@@ -217,8 +231,10 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
     apart_step(sc, step_dt);
     drop_step(sc, step_dt);
     test_stack_step(sc, &origin, step_dt);
-    people_step(&origin, &s);
-    super::cabin::cabin_step(sc, &origin, w.on[0] || w.on[1]);
+    // off: a still-fresh WANTED must not keep cabin or person bodies live through the one full off step
+    let wanted = !hands_off && (w.on[0] || w.on[1]);
+    people_step(&origin, &s, wanted);
+    super::cabin::cabin_step(sc, &origin, wanted);
     // V'S OWN BODY AND THE OTHER HAND: the other hand met while nothing is held (a bottle passed from one to the other)
     // and both hands have bodies, with a gun out too: the free hand stops on the gun's boxes and lies on them; V's own
     // body while no gun is out (a reload reaches to the chest and the belt). Taken up only while out of them -- given a
@@ -860,6 +876,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
     }
     let allowed = fresh && !scanner_reset && tick >= PUT_UNTIL && weapon_equipped() && !core::ptr::read_volatile(&raw const g_isInVehicle) && super::census::menu_mode() == 0 && cvr_input::scanner::SCANNER_HAND_PHYSICS.accepts(scanner_epoch);
     super::blade::step_blade_joint(sc, &origin, dt, allowed, holding);
+    OFF_PARKED = hands_off;
     charge(&BEFORE_US, &BEFORE_MOST_US, t0);
 }
 
@@ -1067,6 +1084,7 @@ unsafe fn grab_step(side: usize, s: &Settings, origin: &[f32; 3], to: &mut PxTra
 }
 
 static mut ASKED_AT: u64 = 0;
+static mut AFTER_OFF_DONE: bool = false;
 static mut SERIAL: u64 = 0;
 /// AfterFetch: PhysX step hook, after PxScene::fetchResults handed over this step's results -- the world scene found
 /// (again every so often: a load can bring another), the census, the step's poses published for the worker, the slices
@@ -1121,6 +1139,12 @@ pub unsafe fn after_fetch(sc: P) {
     }
     let Some(origin) = super::scene_origin_of(sc) else { return };
     super::hold::publish_held_wrists(now, &origin, &contact);
+    // Hand physics off: after one full pass (which clears the near list) the census, steps and slices wait.
+    let hands_off = settings::current().enabled == 0 && lc!(xrHandPhysics) == 0;
+    if hands_off && AFTER_OFF_DONE {
+        charge(&AFTER_US, &AFTER_MOST_US, t0);
+        return;
+    }
     {
         use super::census::*;
         if census.phase == 3 && census.statics < THIN_CENSUS && player_valid() {
@@ -1215,5 +1239,6 @@ pub unsafe fn after_fetch(sc: P) {
     if st.valid[0] || st.valid[1] {
         super::loose::loose_slice(sc, &origin);
     }
+    AFTER_OFF_DONE = hands_off;
     charge(&AFTER_US, &AFTER_MOST_US, t0);
 }
