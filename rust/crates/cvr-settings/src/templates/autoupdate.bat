@@ -48,11 +48,14 @@ if exist "%GAME%\cyberpunkvrport\legacy\" (
 )
 
 echo   [3/5] Removing the installed version ...
-if exist "%GAME%\UNINSTALL.bat" (
-  rem /auto: no questions, nothing paused; the "y" answers an older uninstaller's question
-  echo y>"%HERE%answer.txt"
-  cmd /c ""%GAME%\UNINSTALL.bat" /auto" <"%HERE%answer.txt" >"%HERE%uninstall.log" 2>&1
-)
+rem Not a ( ) block: the ""...""-quoted cmd /c line leaves %GAME% outside quotes, and the ")" of a game root under
+rem "C:\Program Files (x86)\..." (Steam's default library) would close the block -- a parse error that ends this
+rem script after [3/5] with nothing installed, and the launcher offers the update again.
+if not exist "%GAME%\UNINSTALL.bat" goto :uninstalled
+rem /auto: no questions, nothing paused; the "y" answers an older uninstaller's question
+echo y>"%HERE%answer.txt"
+cmd /c ""%GAME%\UNINSTALL.bat" /auto" <"%HERE%answer.txt" >"%HERE%uninstall.log" 2>&1
+:uninstalled
 
 echo   [4/5] Installing %TAG% ...
 set "UNPACKED="
