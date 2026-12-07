@@ -351,7 +351,7 @@ fn dist(args: &[String]) -> R<()> {
         (
             "asym_ssr",
             "asym_ssr",
-            &["842ab722bfe403cd", "b86f8871454997e6", "c827b32cf54f25fb", "8661cc86756e2ecc", "07c867b70fba5da4", "acaedc11005a92d0", "5e01aaacc7c617d2", "e5741046a837b9cc"],
+            &["842ab722bfe403cd", "b86f8871454997e6", "c827b32cf54f25fb", "8661cc86756e2ecc", "07c867b70fba5da4", "acaedc11005a92d0", "5e01aaacc7c617d2", "e5741046a837b9cc", "9c9679515ec51bd3"],
         ),
         ("asym_shadow", "asym_shadow", &["753b3bed8df87d53"]),
     ];

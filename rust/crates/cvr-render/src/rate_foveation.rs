@@ -413,37 +413,39 @@ mod frame {
     /// Registry of per-list VRS states (leaked like `fixed_vrs::STATES`, mutated only by the recording thread).
     static LIST_VRS: Mutex<Option<FastMap<usize, usize>>> = Mutex::new(None);
     static LIST_VRS_EVER: AtomicBool = AtomicBool::new(false);
+    static LIST_VRS_INSERT_GEN: AtomicU32 = AtomicU32::new(0);
     thread_local! {
-        static LIST_VRS_CACHED: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
+        static LIST_VRS_CACHED: core::cell::Cell<(usize, usize, u32)> = const { core::cell::Cell::new((0, 0, 0)) };
     }
 
     fn find_list_vrs(list: *mut c_void, create: bool) -> Option<&'static mut ListVrs> {
         let key = list as usize;
-        let (previous, cached) = LIST_VRS_CACHED.get();
-        if previous == key && (cached != 0 || !create) {
+        let gen = LIST_VRS_INSERT_GEN.load(Acquire);
+        let (previous, cached, cached_gen) = LIST_VRS_CACHED.get();
+        if previous == key && (cached != 0 || (!create && cached_gen == gen)) {
             // SAFETY: leaked state for this command list, touched only by the single thread recording it.
             return (cached != 0).then(|| unsafe { &mut *(cached as *mut ListVrs) });
         }
-        let found = {
+        let (found, next_gen) = {
             let mut guard = LIST_VRS.lock().unwrap_or_else(|p| p.into_inner());
             let map = guard.get_or_insert_with(cvr_host::fast::fast_map);
             match map.get(&key) {
-                Some(&ptr) => ptr,
+                Some(&ptr) => (ptr, LIST_VRS_INSERT_GEN.load(Relaxed)),
                 None if create && map.len() < 4096 => {
                     let ptr = Box::into_raw(Box::<ListVrs>::default()) as usize;
                     map.insert(key, ptr);
-                    ptr
+                    (ptr, LIST_VRS_INSERT_GEN.fetch_add(1, Release).wrapping_add(1))
                 }
-                None => 0,
+                None => (0, LIST_VRS_INSERT_GEN.load(Relaxed)),
             }
         };
-        LIST_VRS_CACHED.set((key, found));
+        LIST_VRS_CACHED.set((key, found, next_gen));
         // SAFETY: as above.
         (found != 0).then(|| unsafe { &mut *(found as *mut ListVrs) })
     }
 
     fn lights_tracking() -> bool {
-        CyberpunkVR_RateFoveationLights.load(Relaxed) != 0
+        CyberpunkVR_RateFoveationLights.load(Relaxed) != 0 && WANTED.load(Relaxed)
     }
     pub fn note_list_reset(list: *mut c_void) {
         if list.is_null() || internal() {

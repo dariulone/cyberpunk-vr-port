@@ -9,7 +9,8 @@ use core::ffi::{c_char, c_void};
 use core::sync::atomic::Ordering;
 use std::sync::Mutex;
 
-use cvr_crt::{format, ptr, scan, Arg};
+use core::fmt::Write as _;
+use cvr_crt::{ptr, scan};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -176,20 +177,17 @@ pub fn apply_pending() {
 
 pub fn settings_text(s: Settings) -> std::ffi::CString {
     let s = normalize(s);
-    let mut out = format(c"xr_foveated_lighting=%d\n", &[Arg::I(s.preset)])
-        .into_string()
-        .unwrap_or_default();
-    if let Some(v) = s.ao_override {
-        out.push_str(&format(c"xr_foveated_ao=%d\n", &[Arg::I(v)]).into_string().unwrap_or_default());
-    }
-    if let Some(v) = s.ssr_override {
-        out.push_str(&format(c"xr_foveated_ssr=%d\n", &[Arg::I(v)]).into_string().unwrap_or_default());
-    }
-    if let Some(v) = s.lights_vrs_override {
-        out.push_str(&format(c"xr_foveated_lights_vrs=%d\n", &[Arg::I(v)]).into_string().unwrap_or_default());
-    }
-    if let Some(v) = s.light_buffers_override {
-        out.push_str(&format(c"xr_foveated_light_buffers=%d\n", &[Arg::I(v)]).into_string().unwrap_or_default());
+    let mut out = String::with_capacity(128);
+    let _ = writeln!(out, "xr_foveated_lighting={}", s.preset);
+    for (key, val) in [
+        ("xr_foveated_ao", s.ao_override),
+        ("xr_foveated_ssr", s.ssr_override),
+        ("xr_foveated_lights_vrs", s.lights_vrs_override),
+        ("xr_foveated_light_buffers", s.light_buffers_override),
+    ] {
+        if let Some(v) = val {
+            let _ = writeln!(out, "{key}={v}");
+        }
     }
     std::ffi::CString::new(out).unwrap_or_default()
 }

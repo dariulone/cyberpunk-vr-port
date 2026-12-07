@@ -269,6 +269,58 @@ fn pack_unorm16_pair(a: f32, b: f32) -> u32 {
     (lo & 0xFFFF) | ((hi & 0xFFFF) << 16)
 }
 
+fn resolve_foveation_uvs(skip: bool) -> ([f32; 2], [f32; 2]) {
+    if skip {
+        return ([0.5, 0.5], [0.5, 0.5]);
+    }
+    let base = [crate::foveated::eye_axis(0), crate::foveated::eye_axis(1)];
+    let resolved = crate::eye_gaze::resolve_eye_centers(base, 20.0, 20.0, 0.0, 0.0);
+    (resolved[0].unwrap_or(base[0]), resolved[1].unwrap_or(base[1]))
+}
+
+fn stereo_or_aer_mode(side: i32, engine_stereo_on: bool, engine_stereo_rendering: bool, mode: u32) -> (bool, u32) {
+    let stereo_active = engine_stereo_on && engine_stereo_rendering;
+    let effective = if (side != 0 && side != 1) || (engine_stereo_on && (!engine_stereo_rendering || side != 0)) {
+        0
+    } else {
+        mode.min(3)
+    };
+    (stereo_active, effective)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_foveation_row(
+    out: &mut [u8],
+    row: usize,
+    tag_hi24: u32,
+    stereo_active: bool,
+    side: i32,
+    main_is_right: bool,
+    effective_mode: u32,
+    left_uv: [f32; 2],
+    right_uv: [f32; 2],
+    radii: [f32; 2],
+) {
+    if effective_mode == 0 {
+        put_u32(out, row, 0);
+        put_u32(out, row + 4, 0);
+        put_u32(out, row + 8, 0);
+        put_u32(out, row + 12, tag_hi24);
+        return;
+    }
+    let slot_x = if stereo_active {
+        left_uv
+    } else if (side == 0) == main_is_right {
+        right_uv
+    } else {
+        left_uv
+    };
+    put_u32(out, row, pack_unorm16_pair(slot_x[0], slot_x[1]));
+    put_u32(out, row + 4, pack_unorm16_pair(right_uv[0], right_uv[1]));
+    put_u32(out, row + 8, pack_unorm16_pair(radii[0], radii[1]));
+    put_u32(out, row + 12, tag_hi24 | effective_mode);
+}
+
 /// Writes DrawConeAO foveation parameters into cb3[15] (bytes 240..255) inside the same 256-byte D3D12 CBV slot.
 #[allow(clippy::too_many_arguments)]
 pub fn ao_foveation_pack_row15(
@@ -285,7 +337,6 @@ pub fn ao_foveation_pack_row15(
     if size != AO_BLOCK_BYTES || out.len() < AO_FOVEATED_BYTES as usize {
         return size;
     }
-    let row = 15 * 16;
     let tag12 = u32::from_ne_bytes(
         out[AO_CENTRE_ROW * 16 + 12..AO_CENTRE_ROW * 16 + 16]
             .try_into()
@@ -297,23 +348,18 @@ pub fn ao_foveation_pack_row15(
     } else {
         mode.min(3)
     };
-    if effective_mode == 0 {
-        put_u32(out, row, 0);
-        put_u32(out, row + 4, 0);
-        put_u32(out, row + 8, 0);
-        put_u32(out, row + 12, AO_FOVEATED_TAG_HI24);
-        return AO_FOVEATED_BYTES;
-    }
-    let slot_x = if stereo_halves {
-        left_uv
-    } else {
-        let phys_right = (side == 0) == main_is_right;
-        if phys_right { right_uv } else { left_uv }
-    };
-    put_u32(out, row, pack_unorm16_pair(slot_x[0], slot_x[1]));
-    put_u32(out, row + 4, pack_unorm16_pair(right_uv[0], right_uv[1]));
-    put_u32(out, row + 8, pack_unorm16_pair(radii[0], radii[1]));
-    put_u32(out, row + 12, AO_FOVEATED_TAG_HI24 | effective_mode);
+    pack_foveation_row(
+        out,
+        15 * 16,
+        AO_FOVEATED_TAG_HI24,
+        stereo_halves,
+        side,
+        main_is_right,
+        effective_mode,
+        left_uv,
+        right_uv,
+        radii,
+    );
     AO_FOVEATED_BYTES
 }
 
@@ -328,20 +374,13 @@ pub unsafe fn ao_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
     let mode = CyberpunkVR_FoveatedAoMode.load(Ordering::Relaxed).min(3);
     // SAFETY: caller provides an `AO_BLOCK_MAX`-byte aligned buffer.
     let buf = unsafe { core::slice::from_raw_parts_mut(out, AO_FOVEATED_BYTES as usize) };
-    let engine_stereo_on = engine_stereo::enabled();
-    let (left_uv, right_uv) = if mode == 0 {
-        ([0.5, 0.5], [0.5, 0.5])
-    } else {
-        let base = [crate::foveated::eye_axis(0), crate::foveated::eye_axis(1)];
-        let resolved = crate::eye_gaze::resolve_eye_centers(base, 20.0, 20.0, 0.0, 0.0);
-        (resolved[0].unwrap_or(base[0]), resolved[1].unwrap_or(base[1]))
-    };
+    let (left_uv, right_uv) = resolve_foveation_uvs(mode == 0);
     let ship = ao_foveation_pack_row15(
         buf,
         size,
         side,
         main_is_right_eye(),
-        engine_stereo_on,
+        engine_stereo::enabled(),
         mode,
         left_uv,
         right_uv,
@@ -370,32 +409,19 @@ pub fn light_buffers_foveation_pack_row12(
     if size != LIGHT_BUF_BLOCK_BYTES || out.len() < LIGHT_BUF_FOVEATED_BYTES as usize {
         return size;
     }
-    let row = 12 * 16;
-    let stereo_active = engine_stereo_on && engine_stereo_rendering;
-    let effective_mode = if (side != 0 && side != 1) || (engine_stereo_on && !engine_stereo_rendering) {
-        0
-    } else if stereo_active && side != 0 {
-        0
-    } else {
-        mode.min(3)
-    };
-    if effective_mode == 0 {
-        put_u32(out, row, 0);
-        put_u32(out, row + 4, 0);
-        put_u32(out, row + 8, 0);
-        put_u32(out, row + 12, LIGHT_BUF_FOVEATED_TAG_HI24);
-        return LIGHT_BUF_FOVEATED_BYTES;
-    }
-    let slot_x = if stereo_active {
-        left_uv
-    } else {
-        let phys_right = (side == 0) == main_is_right;
-        if phys_right { right_uv } else { left_uv }
-    };
-    put_u32(out, row, pack_unorm16_pair(slot_x[0], slot_x[1]));
-    put_u32(out, row + 4, pack_unorm16_pair(right_uv[0], right_uv[1]));
-    put_u32(out, row + 8, pack_unorm16_pair(radii[0], radii[1]));
-    put_u32(out, row + 12, LIGHT_BUF_FOVEATED_TAG_HI24 | effective_mode);
+    let (stereo_active, effective_mode) = stereo_or_aer_mode(side, engine_stereo_on, engine_stereo_rendering, mode);
+    pack_foveation_row(
+        out,
+        12 * 16,
+        LIGHT_BUF_FOVEATED_TAG_HI24,
+        stereo_active,
+        side,
+        main_is_right,
+        effective_mode,
+        left_uv,
+        right_uv,
+        radii,
+    );
     LIGHT_BUF_FOVEATED_BYTES
 }
 
@@ -420,16 +446,8 @@ pub unsafe fn light_buffers_foveation_write(
     let mode = CyberpunkVR_FoveatedLightBuffersMode.load(Ordering::Relaxed).min(3);
     let engine_stereo_on = engine_stereo::enabled();
     let engine_stereo_rendering = engine_stereo::rendering();
-    let skip_gaze = mode == 0
-        || (side != 0 && side != 1)
-        || (engine_stereo_on && (!engine_stereo_rendering || side != 0));
-    let (left_uv, right_uv) = if skip_gaze {
-        ([0.5, 0.5], [0.5, 0.5])
-    } else {
-        let base = [crate::foveated::eye_axis(0), crate::foveated::eye_axis(1)];
-        let resolved = crate::eye_gaze::resolve_eye_centers(base, 20.0, 20.0, 0.0, 0.0);
-        (resolved[0].unwrap_or(base[0]), resolved[1].unwrap_or(base[1]))
-    };
+    let (_, effective) = stereo_or_aer_mode(side, engine_stereo_on, engine_stereo_rendering, mode);
+    let (left_uv, right_uv) = resolve_foveation_uvs(effective == 0);
     let ship = light_buffers_foveation_pack_row12(
         buf,
         size,
@@ -471,32 +489,19 @@ pub fn ssr_foveation_pack_row44(
         // Zero ssr_merge rows 41..43 so wide_merge's tag (row 41.w) stays 0 when ssr_merge did not run.
         out[SSR_BLOCK_BYTES as usize..SSR_MERGE_BYTES as usize].fill(0);
     }
-    let row = 44 * 16;
-    let stereo_active = engine_stereo_on && engine_stereo_rendering;
-    let effective_mode = if (side != 0 && side != 1) || (engine_stereo_on && !engine_stereo_rendering) {
-        0
-    } else if stereo_active && side != 0 {
-        0
-    } else {
-        mode.min(3)
-    };
-    if effective_mode == 0 {
-        put_u32(out, row, 0);
-        put_u32(out, row + 4, 0);
-        put_u32(out, row + 8, 0);
-        put_u32(out, row + 12, SSR_FOVEATED_TAG_HI24);
-        return SSR_FOVEATED_BYTES;
-    }
-    let slot_x = if stereo_active {
-        left_uv
-    } else {
-        let phys_right = (side == 0) == main_is_right;
-        if phys_right { right_uv } else { left_uv }
-    };
-    put_u32(out, row, pack_unorm16_pair(slot_x[0], slot_x[1]));
-    put_u32(out, row + 4, pack_unorm16_pair(right_uv[0], right_uv[1]));
-    put_u32(out, row + 8, pack_unorm16_pair(radii[0], radii[1]));
-    put_u32(out, row + 12, SSR_FOVEATED_TAG_HI24 | effective_mode);
+    let (stereo_active, effective_mode) = stereo_or_aer_mode(side, engine_stereo_on, engine_stereo_rendering, mode);
+    pack_foveation_row(
+        out,
+        44 * 16,
+        SSR_FOVEATED_TAG_HI24,
+        stereo_active,
+        side,
+        main_is_right,
+        effective_mode,
+        left_uv,
+        right_uv,
+        radii,
+    );
     SSR_FOVEATED_BYTES
 }
 
@@ -513,16 +518,8 @@ pub unsafe fn ssr_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
     let mode = CyberpunkVR_FoveatedSsrMode.load(Ordering::Relaxed).min(3);
     let engine_stereo_on = engine_stereo::enabled();
     let engine_stereo_rendering = engine_stereo::rendering();
-    let skip_gaze = mode == 0
-        || (side != 0 && side != 1)
-        || (engine_stereo_on && (!engine_stereo_rendering || side != 0));
-    let (left_uv, right_uv) = if skip_gaze {
-        ([0.5, 0.5], [0.5, 0.5])
-    } else {
-        let base = [crate::foveated::eye_axis(0), crate::foveated::eye_axis(1)];
-        let resolved = crate::eye_gaze::resolve_eye_centers(base, 20.0, 20.0, 0.0, 0.0);
-        (resolved[0].unwrap_or(base[0]), resolved[1].unwrap_or(base[1]))
-    };
+    let (_, effective) = stereo_or_aer_mode(side, engine_stereo_on, engine_stereo_rendering, mode);
+    let (left_uv, right_uv) = resolve_foveation_uvs(effective == 0);
     let ship = ssr_foveation_pack_row44(
         buf,
         size,

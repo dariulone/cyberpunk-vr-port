@@ -650,38 +650,8 @@ fn touch_upload(desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC) {
     }
 }
 
-/// RegisteredSource: the resource of the record the native BufUpload(handle, size, data) is about to access (not a
-/// historical GPU-address entry; low type 6 is a CBV). An opaque identity only: no resource method is called and
-/// nothing is retained until CopyBufferRegion supplies the actual live destination.
-fn registered_source(handle: u32, size: u32) -> *mut c_void {
-    use cvr_engine::stack::{read, read_value};
-    let game = cvr_engine::code::image_base() as u64;
-    if handle == 0 || handle > 0x100000 || size == 0 || size > 65536 {
-        return core::ptr::null_mut();
-    }
-    let Some(registry) = read_value::<u64>(game.wrapping_add(0x3BCDCA8)) else {
-        return core::ptr::null_mut();
-    };
-    let offset = (handle as u64 - 1) * 0xB0;
-    if registry == 0 || registry > u64::MAX - 0x5C0B18 - offset {
-        return core::ptr::null_mut();
-    }
-    let mut record = [0u8; 32];
-    if !read(registry + offset + 0x5C0AF8, &mut record) {
-        return core::ptr::null_mut();
-    }
-    let bytes = u32::from_le_bytes(record[0..4].try_into().unwrap());
-    let address = u64::from_le_bytes(record[8..16].try_into().unwrap());
-    let resource = u64::from_le_bytes(record[16..24].try_into().unwrap());
-    if record[6] & 15 != 6 || size > bytes || resource == 0 || address == 0 {
-        return core::ptr::null_mut();
-    }
-    resource as *mut c_void
-}
-
-/// True when `BufUpload` handle `handle` is a registered D3D12 CBV whose 256-byte-aligned GPU slot holds at least `size` bytes.
-#[cfg(feature = "rust-build")]
-pub(crate) fn registered_cbv_fits(handle: u32, size: u32) -> bool {
+/// Reads the 32-byte engine CBV registry record for `BufUpload` handle `handle`, checking low type 6 (CBV).
+fn read_cbv_record(handle: u32, size: u32) -> Option<(u32, u8, u64, u64)> {
     use cvr_engine::stack::{read, read_value};
     static IMAGE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut game = IMAGE_BASE.load(std::sync::atomic::Ordering::Relaxed);
@@ -692,27 +662,47 @@ pub(crate) fn registered_cbv_fits(handle: u32, size: u32) -> bool {
         }
     }
     if game == 0 || handle == 0 || handle > 0x100000 || size == 0 || size > 65536 {
-        return false;
+        return None;
     }
-    let Some(registry) = read_value::<u64>(game.wrapping_add(0x3BCDCA8)) else {
-        return false;
-    };
+    let registry = read_value::<u64>(game.wrapping_add(0x3BCDCA8))?;
     let offset = (handle as u64 - 1) * 0xB0;
     if registry == 0 || registry > u64::MAX - 0x5C0B18 - offset {
-        return false;
+        return None;
     }
     let mut record = [0u8; 32];
-    if !read(registry + offset + 0x5C0AF8, &mut record) {
-        return false;
+    if !read(registry + offset + 0x5C0AF8, &mut record) || record[6] & 15 != 6 {
+        return None;
     }
     let bytes = u32::from_le_bytes(record[0..4].try_into().unwrap());
     let address = u64::from_le_bytes(record[8..16].try_into().unwrap());
     let resource = u64::from_le_bytes(record[16..24].try_into().unwrap());
+    Some((bytes, record[6] >> 4, address, resource))
+}
+
+/// RegisteredSource: the resource of the record the native BufUpload(handle, size, data) is about to access (not a
+/// historical GPU-address entry; low type 6 is a CBV). An opaque identity only: no resource method is called and
+/// nothing is retained until CopyBufferRegion supplies the actual live destination.
+fn registered_source(handle: u32, size: u32) -> *mut c_void {
+    let Some((bytes, _, address, resource)) = read_cbv_record(handle, size) else {
+        return core::ptr::null_mut();
+    };
+    if size > bytes || resource == 0 || address == 0 {
+        return core::ptr::null_mut();
+    }
+    resource as *mut c_void
+}
+
+/// True when `BufUpload` handle `handle` is a registered D3D12 CBV whose 256-byte-aligned GPU slot holds at least `size` bytes.
+#[cfg(feature = "rust-build")]
+pub(crate) fn registered_cbv_fits(handle: u32, size: u32) -> bool {
+    let Some((bytes, kind, address, resource)) = read_cbv_record(handle, size) else {
+        return false;
+    };
     let aligned = bytes.div_ceil(256).saturating_mul(256);
-    if record[6] & 15 != 6 || bytes == 0 || size > aligned {
+    if bytes == 0 || size > aligned {
         return false;
     }
-    match record[6] >> 4 {
+    match kind {
         // Dynamic CBV (0x46): ring-allocated 256B-aligned per upload; no static resource/address in record.
         4 => true,
         // Dedicated static CBVs (0x06 / 0x36 / 0x56): GPU resource and CBV are 256B-aligned.

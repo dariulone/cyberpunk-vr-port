@@ -1971,7 +1971,9 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             changed = true;
         }
         ui::tooltip(c"For AMD FSR 3/4 (FidelityFX). The center uses full FSR quality; the periphery uses 100%% / 75%% / 50%% of the game's render resolution. Shares the region controls below. If started Off, toggle FSR in Video settings or restart to activate.");
-        let any_foveated = foveated.mode != 0 || fsr_mode != 0;
+        let mut fl = crate::foveated_lighting::get_settings();
+        let fl_active = crate::foveated_lighting::resolve(fl) != Default::default();
+        let any_foveated = foveated.mode != 0 || fsr_mode != 0 || fl_active;
         ui::begin_disabled(!any_foveated);
         let mut region_tracking = i32::from(crate::eye_gaze::get_settings().enabled != 0);
         if ui::combo_z(
@@ -2059,13 +2061,15 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
                 ],
             );
         }
-        let mut fl = crate::foveated_lighting::get_settings();
         if ui::combo_z(
             c"Foveated lighting",
             &mut fl.preset,
             b"Off\0Balanced\0Performance\0\0",
         ) {
-            crate::foveated_lighting::set_settings(fl);
+            crate::foveated_lighting::set_settings(crate::foveated_lighting::Settings {
+                preset: fl.preset,
+                ..Default::default()
+            });
             changed = true;
         }
         ui::tooltip(c"Eye-tracked peripheral coarsening for AO, SSR, and deferred lighting passes. Follows Region tracking.");
