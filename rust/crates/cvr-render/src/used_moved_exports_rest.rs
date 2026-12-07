@@ -269,7 +269,7 @@ pub static mut CyberpunkVR_HudInBraindance: i32 = 0;
 // ---- src/Overlay/ImGuiOverlay.cpp
 
 #[no_mangle]
-pub static mut CyberpunkVR_OverlaySkipEmpty: i32 = 0;
+pub static mut CyberpunkVR_OverlaySkipEmpty: i32 = 1;
 #[no_mangle]
 pub static mut CyberpunkVR_VrShellTab: i32 = -1;
 

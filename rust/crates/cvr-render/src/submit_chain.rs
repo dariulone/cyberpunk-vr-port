@@ -2,9 +2,9 @@
 //! switches and counters and the three detours' registration). Each render submission point (sub_1422EF830) is run
 //! through a builder of the port's own whose first stage waits for the previous point's last stage (and the caller's),
 //! so the points submit in order without the render thread waiting on each; a job of the port's marks each point
-//! submitted. The presenting view's Present node (sub_140BF60F0), once the presenting output has been steady for 600
-//! frames and nothing else presents, is deferred: the Present runs as an engine job after the chain's tail, the node
-//! returning at once. Whatever must not overtake them waits: the next point, the next Present node, the next view job
+//! submitted. The presenting view's Present node (sub_140BF60F0), once the presenting output has been steady for 60
+//! frames in the world (the second view's graph ran, or engine stereo draws both eyes), is deferred: the Present runs
+//! as an engine job after the chain's tail, the node returning at once. Whatever must not overtake them waits: the next point, the next Present node, the next view job
 //! builder (sub_140B603D8), and the packet code (CyberpunkVR_WaitDeferredPresentForPackets).
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::stereo_profiler::cvr_stereo_prof_now as prof_now;
@@ -24,6 +24,7 @@ extern "C" {
     static CyberpunkVR_DeferredPresentGate: [AtomicU64; 4];
     static CyberpunkVR_DeferredPresentPacketWaits: [AtomicU64; 2];
     fn cvr_cpp_stereo_log(text: *const core::ffi::c_char);
+    fn GetMenuMode() -> i32;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -61,7 +62,7 @@ const BUILDER_PRIO: usize = 40;
 const BUILDER_PRIO2: usize = 41;
 const COUNTER_PENDING: usize = 24;
 /// Frames the presenting output must have been the same before its Present is deferred.
-const STEADY_FRAMES: u64 = 600;
+const STEADY_FRAMES: u64 = 60;
 
 /// The engine's job record (what the schedule copies).
 #[repr(C)]
@@ -406,6 +407,17 @@ static STEADY: Mutex<Steady> = Mutex::new(Steady {
 static PRESENTING: AtomicU64 = AtomicU64::new(0);
 static SECONDARY: AtomicU64 = AtomicU64::new(0);
 
+/// Engine stereo has no second graph to mark the world: both eyes drawn this frame, no loading screen or menu.
+fn engine_stereo_in_world() -> bool {
+    use crate::engine_stereo as es;
+    // SAFETY: a plain getter of the plugin.
+    let menu = unsafe { GetMenuMode() } != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown();
+    es::enabled() && es::rendering() && es::world_drawn() && !es::loading_shown() && !menu
+}
+fn in_world(frame: u64, secondary: u64, engine_stereo: impl FnOnce() -> bool) -> bool {
+    frame.wrapping_sub(secondary) <= 2 || engine_stereo()
+}
+
 /// The Present node sub_140BF60F0's detour.
 ///
 /// # Safety
@@ -432,7 +444,7 @@ pub unsafe extern "C" fn cvr_present_node(node: *mut c_void, context: *mut u8, j
             gate[1].store(frame.wrapping_sub(SECONDARY.load(Relaxed)), Relaxed);
             let steady = s.steady;
             drop(s);
-            if steady >= STEADY_FRAMES && frame.wrapping_sub(SECONDARY.load(Relaxed)) <= 2 {
+            if steady >= STEADY_FRAMES && in_world(frame, SECONDARY.load(Relaxed), engine_stereo_in_world) {
                 defer_present(output, handle);
                 return;
             }
@@ -499,4 +511,19 @@ pub extern "C" fn CyberpunkVR_WaitDeferredPresentForPackets() {
 pub extern "C" fn CyberpunkVR_SubmitChainConfigure(mode: i32) {
     // SAFETY: the C++ switch.
     unsafe { CyberpunkVR_SubmitChain.store(mode.clamp(0, 2) as u32, Relaxed) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_from_the_second_graph_or_engine_stereo() {
+        assert!(in_world(100, 99, || false));
+        assert!(in_world(100, 98, || false));
+        assert!(!in_world(100, 97, || false));
+        assert!(!in_world(9847, 0, || false));
+        assert!(in_world(9847, 0, || true));
+        assert!(in_world(1, 0, || panic!("not asked when the second graph ran")));
+    }
 }

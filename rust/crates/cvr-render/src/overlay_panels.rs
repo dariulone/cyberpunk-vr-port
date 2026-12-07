@@ -3276,7 +3276,7 @@ fn draw_live_controls_stereo(st: &mut LiveControlsUiState) -> bool {
         ui::tooltip(
             c"Keep the previous-overlay fence pacing even when no overlay is drawn.
 May improve headset delivery when mounting or holstering. Adds a small
-empty command submission. Uncheck for upstream behavior; resets ON at launch.",
+empty command submission. Off by default and resets OFF at launch.",
         );
 
         let mut reflex = st.nvidiaReflex + 1;

@@ -190,6 +190,11 @@ const SCOPE_SCREEN_SPACE_BITS: u64 = (1 << 15) | (1 << 21) | (1 << 22);
 const SCOPE_STEREO_BITS_F1: u64 = (1 << (98 - 64)) | (1 << (99 - 64));
 /// Graph feature 84, the shading-rate image.
 const SHADING_RATE_IMAGE_FLAG_F1: u64 = 1 << 20;
+/// Feature 87, tested per work (sub_14033E358 on view + 0x25B0, which +424531 copies from FlagCompute's result):
+/// PrepareShadingRateImage (0x557C28) returns at once without it, ComputeShadingRateImage (0x55831C) skips its
+/// dispatch, and eight other sites test it. FlagCompute sets it only when VRS is in use (+27F6E5) while 84 stays set
+/// (+27F860): 84 on and 87 off is the engine's own no-VRS state.
+const SHADING_RATE_USE_FLAG_F1: u64 = 1 << (87 - 64);
 /// 2.5's MAIN flags until the real MAIN view is known.
 const BOOTSTRAP_MAIN_FLAGS: [u64; 2] = [0x7800_017F_AD75_FF51, 0x0000_0000_A0BF_8010];
 /// Group 70 (DLSS); the upscaler groups 70/72/73/74/76/78 (2.31: 69/71/72/73).
@@ -282,6 +287,29 @@ fn supported_hardware_flags(flags: u64) -> u64 {
         }
     }
     filtered
+}
+/// MAIN's f1 under engine stereo: feature 87 dropped while the port asks for no VRS (fixed VRS and adaptive cutoff
+/// off), the engine's own no-VRS state; dropping 84 leaves both nodes dispatching. Not pixel-identical in motion: at
+/// cutoff 0 the engine's node still coarsens some moving tiles (measured 2026-12-02: 4-32 % while yawing). Only
+/// cleared, so the engine's next FlagCompute restores it once one is back on. The hidden area alone does not keep it:
+/// on RDNA 3 ComputeShadingRateImage cost 0.265 ms for ~0.08 ms of coarse hidden tiles, and the side-by-side shader
+/// patches skip those pixels without it.
+fn main_f1_without_unused_rate_image(f1: u64, engine_stereo: bool, vrs_mode: i32, adaptive_cutoff: f32) -> u64 {
+    if engine_stereo && !crate::rate_foveation::rate_image_used(vrs_mode, adaptive_cutoff) {
+        f1 & !SHADING_RATE_USE_FLAG_F1
+    } else {
+        f1
+    }
+}
+/// The live inputs of main_f1_without_unused_rate_image.
+fn skip_main_rate_image(f1: u64) -> u64 {
+    let vrs_mode = crate::fixed_vrs::get_settings().mode | crate::fixed_vrs::applied_settings().mode;
+    main_f1_without_unused_rate_image(
+        f1,
+        crate::engine_stereo::enabled(),
+        vrs_mode,
+        crate::engine_vrs::cutoff(),
+    )
 }
 fn qword_is_pointer(q: u64) -> bool {
     (0x100_0000_0000..0x7FFF_FFFF_FFFF).contains(&q)
@@ -669,6 +697,15 @@ pub unsafe extern "C" fn cvr_fg_flag_compute(a1: *mut c_void, a2: i64, a3: i64, 
         a4,
         &mut parity_ready,
     );
+    if res != 0 && ctx != 0 && ctx == MAIN_CTX.load(Acquire) && read::<u64>(ctx + 0x28) == Some(0) {
+        let out = res as usize;
+        if let Some(f1) = read::<u64>(out + 8) {
+            let nf1 = skip_main_rate_image(f1);
+            if nf1 != f1 {
+                write(out + 8, nf1);
+            }
+        }
+    }
     if res != 0 {
         observe_main_features(ctx, res as usize);
     }
@@ -1160,4 +1197,26 @@ pub unsafe extern "C" fn cvr_fg_rtt_view_create(a1: i64, a2: i64) -> i64 {
         })();
     }
     rtt_call_orig(a1, a2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_rate_image_dropped_only_when_nothing_reads_it() {
+        let f1 = BOOTSTRAP_MAIN_FLAGS[1] | SHADING_RATE_IMAGE_FLAG_F1 | SHADING_RATE_USE_FLAG_F1;
+        let without = f1 & !SHADING_RATE_USE_FLAG_F1;
+        assert_ne!(without & SHADING_RATE_IMAGE_FLAG_F1, 0, "84 stays as the engine set it");
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.0), without);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 1, 0.0), f1);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.1), f1);
+        assert_eq!(main_f1_without_unused_rate_image(f1, false, 0, 0.0), f1);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, f32::NAN), without);
+        assert_eq!(main_f1_without_unused_rate_image(without, true, 1, 0.0), without);
+        // An engine-stereo MAIN f1 from a live log: only bit 87 (f1 bit 23) goes.
+        let live = 0x0000_000C_A0BF_8210u64;
+        assert_ne!(live & SHADING_RATE_USE_FLAG_F1, 0);
+        assert_eq!(main_f1_without_unused_rate_image(live, true, 0, 0.0), 0x0000_000C_A03F_8210);
+    }
 }

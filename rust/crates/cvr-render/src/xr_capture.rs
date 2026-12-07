@@ -720,7 +720,7 @@ impl Drop for CasFuseScope {
     }
 }
 /// The destination-sized region of `src` at column `x` (in COPY_SOURCE) copied and CAS-filtered onto `dst` (in
-/// COPY_DEST, left there), as the submission would have filtered `dst` after a plain copy (`halves`: its split). `size`:
+/// COPY_DEST, left there), as the submission would have filtered `dst` after a plain copy. `size`:
 /// the region the plain copy took, which must be the whole of `dst`. False records nothing: CAS off for this capture,
 /// or an image the pass cannot take.
 ///
@@ -733,7 +733,6 @@ unsafe fn copy_sharpened(
     x: u32,
     dst: &ID3D12Resource,
     size: (u32, u32),
-    halves: bool,
 ) -> bool {
     let plan = CAS_FUSE.with(|f| f.get());
     if !(plan.amount > 0.0) {
@@ -750,8 +749,8 @@ unsafe fn copy_sharpened(
         if !cvr_gpu::sharpen_pass::cvr_gpu_sharpen_pass_ensure(pass, device, desc.Format.0, desc.Width as u32, desc.Height) {
             return false;
         }
-        let split = if halves { (desc.Width / 2) as u32 } else { 0 };
-        p.record_from(list, src, x, dst, D3D12_RESOURCE_STATE_COPY_DEST, plan.sharpness, plan.amount, split)
+        // One eye per image (eye_desc wide under engine stereo): no seam inside it.
+        p.record_from(list, src, x, dst, D3D12_RESOURCE_STATE_COPY_DEST, plan.sharpness, plan.amount, 0)
     }
 }
 /// Notes an image `copy_sharpened` filtered, for the submission to skip.
@@ -921,7 +920,7 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
                 (0, (d.Width as u32, d.Height))
             };
             // SAFETY: a recording list and live resources, the capture's device.
-            if unsafe { copy_sharpened(list, s.device, bb, x, snapshot, size, c.split) }
+            if unsafe { copy_sharpened(list, s.device, bb, x, snapshot, size) }
             {
                 note_sharpened(true, c.snapshot);
             } else if c.engine_stereo {
@@ -931,18 +930,21 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
                 unsafe { list.CopyResource(snapshot, bb) };
             }
         }
-        let after = [
-            transition(
-                snapshot,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            ),
-            transition(
+        // Engine stereo's second half is copied next with nothing drawn in between (the notice needs a loading
+        // window): the backbuffer stays in COPY_SOURCE for it and that branch returns it to PRESENT.
+        let bb_held = !out.loading_window && c.split;
+        let mut after = vec![transition(
+            snapshot,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        if !bb_held {
+            after.push(transition(
                 bb,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_PRESENT,
-            ),
-        ];
+            ));
+        }
         // SAFETY: a recording list.
         unsafe { list.ResourceBarrier(&after) };
     }
@@ -1098,26 +1100,15 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
             let slot_raw = (s.take_slot)(ctx);
             // SAFETY: the pool's slot, borrowed.
             let Some(slot) = (unsafe { ID3D12Resource::from_raw_borrowed(&slot_raw) }) else {
+                barrier(list, bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
                 out.status = SECOND_EYE_NO_SLOT;
                 return;
             };
             let _scope = Scope::new(s.profile, STAGE_CAPTURE_SECOND);
-            let there = [
-                transition(
-                    bb,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                ),
-                transition(
-                    slot,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                ),
-            ];
-            // SAFETY: a recording list.
-            unsafe { list.ResourceBarrier(&there) };
+            // The backbuffer is still in COPY_SOURCE from MAIN's copy.
+            barrier(list, slot, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
             // SAFETY: a recording list and live resources, the capture's device.
-            if unsafe { copy_sharpened(list, s.device, bb, half_x(main ^ 1), slot, (eye_w, eye_h), false) } {
+            if unsafe { copy_sharpened(list, s.device, bb, half_x(main ^ 1), slot, (eye_w, eye_h)) } {
                 note_sharpened(false, slot_raw);
             } else {
                 copy_eye_half(list, slot, bb, half_x(main ^ 1), eye_w, eye_h);
@@ -1137,6 +1128,8 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
             // SAFETY: a recording list.
             unsafe { list.ResourceBarrier(&back) };
             captured = true;
+        } else {
+            barrier(list, bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
         }
     } else if c.afw_eye >= 0 && !c.menu_open && c.stereo_submit && sized {
         // AFW (Render/Afw.hpp): MAIN drew one eye; PureDark's frame warp makes the other one, for the same moment, out
@@ -1418,8 +1411,7 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
                     continue;
                 };
                 let desc = resource.GetDesc();
-                // Engine stereo's snapshot holds both eyes side by side: the filter keeps to each half.
-                let halves = if c.split && color == c.snapshot { (desc.Width / 2) as u32 } else { 0 };
+                // Each image is one eye (the snapshot is eye_desc wide under engine stereo): no seam to keep to.
                 if cvr_gpu::sharpen_pass::cvr_gpu_sharpen_pass_ensure(
                     pass,
                     c.device,
@@ -1434,7 +1426,7 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
                         color,
                         c.sharpness,
                         c.cas_amount,
-                        halves,
+                        0,
                     );
                 }
             }

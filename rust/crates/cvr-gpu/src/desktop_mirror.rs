@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFrom
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, GetGUIThreadInfo, GetMenu, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE,
+    AdjustWindowRectEx, GetGUIThreadInfo, GetMenu, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GUITHREADINFO, GUI_INMOVESIZE, GWL_EXSTYLE,
     GWL_STYLE, SWP_NOACTIVATE, SWP_NOZORDER, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
@@ -539,6 +539,11 @@ pub fn render(swap_chain: &IDXGISwapChain, hwnd: HWND) {
         return;
     }
     update_window_for_current_monitor(hwnd);
+    // Nothing on the desktop to crop for: the backbuffer goes to Present untouched.
+    // SAFETY: plain Win32 queries on the caller's window.
+    if unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() } {
+        return;
+    }
     let Some((client, _)) = physical_client_rect(hwnd) else { return };
     let destination_width = (client.right - client.left).max(0) as u32;
     let destination_height = (client.bottom - client.top).max(0) as u32;

@@ -153,6 +153,16 @@ pub fn constants_with_gaze(
 }
 
 /// The engine's rate state per tile as the shader combines it: each axis' log2 the coarser of the two.
+/// Whether MAIN's rate image is computed under engine stereo (frame_graph.rs keeps feature 87 for it): for fixed VRS
+/// or the adaptive cutoff. The hidden area alone does not keep it -- ComputeShadingRateImage cost more on RDNA 3 than
+/// the coarse hidden tiles saved, and the side-by-side shader patches skip those pixels without it.
+pub fn rate_image_used(vrs_mode: i32, adaptive_cutoff: f32) -> bool {
+    vrs_mode != 0 || adaptive_cutoff > 0.0
+}
+/// Whether this pass writes into the image: the image is computed, and there is something to coarsen.
+pub fn pass_wanted(vrs_mode: i32, adaptive_cutoff: f32, hidden: bool) -> bool {
+    rate_image_used(vrs_mode, adaptive_cutoff) && (vrs_mode != 0 || hidden)
+}
 pub fn combine(engine: u8, level: u32) -> u8 {
     let (x, y) = ((engine >> 2) as u32, (engine & 3) as u32);
     ((x.max(level) << 2) | y.max(level)) as u8
@@ -395,7 +405,10 @@ mod frame {
         let hidden = crate::used_moved_exports_rest::CyberpunkVR_HiddenAreaEnabled.load(Relaxed) != 0;
         // SAFETY: a plain getter of the plugin.
         let menu = unsafe { GetMenuMode() } != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown();
-        let wanted = CyberpunkVR_RateFoveation.load(Relaxed) != 0 && crate::engine_stereo::enabled() && (vrs_mode != 0 || hidden) && !menu;
+        let wanted = CyberpunkVR_RateFoveation.load(Relaxed) != 0
+            && crate::engine_stereo::enabled()
+            && pass_wanted(vrs_mode, crate::engine_vrs::cutoff(), hidden)
+            && !menu;
         WANTED.store(wanted, Relaxed);
         probe_tick();
     }
@@ -882,6 +895,17 @@ mod tests {
     use super::*;
     use crate::hidden_area::Fov;
 
+    #[test]
+    fn the_hidden_area_alone_keeps_no_rate_image() {
+        // xr_vrs=0, no adaptive cutoff: no image and no pass, whatever xr_hidden_area says
+        assert!(!rate_image_used(0, 0.0) && !rate_image_used(0, f32::NAN) && !rate_image_used(0, -1.0));
+        assert!(!pass_wanted(0, 0.0, true) && !pass_wanted(0, 0.0, false));
+        // fixed VRS: the image and the pass, hidden tiles included
+        assert!(rate_image_used(1, 0.0) && pass_wanted(1, 0.0, true) && pass_wanted(2, 0.0, false));
+        // the adaptive cutoff computes the image anyway: the hidden tiles go into it, nothing else
+        assert!(rate_image_used(0, 0.1) && pass_wanted(0, 0.1, true) && !pass_wanted(0, 0.1, false));
+    }
+
     fn quest3_left() -> (Fov, Fov) {
         let fov = Fov { left: (-0.942f32).tan(), right: 0.698f32.tan(), up: 0.778f32.tan(), down: (-0.954f32).tan() };
         (fov, fov)
@@ -927,8 +951,9 @@ mod tests {
         assert!(constants((60, 74), 16, (1081, 1169), &vrs, true, [[0.5, 0.5]; 2], [None, None]).is_none());
     }
 
-    /// RDNA 3 under engine stereo (8-pixel tiles, no additional rates, xr_vrs=0, xr_hidden_area=1): the hidden area's
-    /// only effect is 2x2 on tiles wholly hidden in their own eye, mirrored between mirrored eyes, none over the seam.
+    /// RDNA 3 under engine stereo (8-pixel tiles, no additional rates, foveation mode 0 with the hidden area on; live
+    /// only with the adaptive cutoff since pass_wanted): 2x2 on tiles wholly hidden in their own eye, mirrored between
+    /// mirrored eyes, none over the seam.
     fn rdna3_hidden_tiles(frusta: [(Fov, Fov); 2]) -> u32 {
         let (ew, eh, tile) = (1080u32, 1168u32, 8u32);
         let hidden = [0, 1].map(|e| eye_hidden(&frusta[e].0, &frusta[e].1, 100.0, ew as f32, eh as f32));
