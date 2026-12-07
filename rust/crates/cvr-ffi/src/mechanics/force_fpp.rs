@@ -57,6 +57,8 @@ struct State {
     stand_shown: bool,
     /// Seconds since the player attached: the stand-in waits until the load has settled.
     stand_settle: f64,
+    /// Seconds the engine-stereo loading panel has held the stand-in back without a break.
+    stand_hold: f64,
     dev_obj: usize,
     dev_cam: Handle,
     dev_fov0: Option<f32>,
@@ -680,6 +682,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         stand_tone: None,
         stand_shown: false,
         stand_settle: 0.0,
+        stand_hold: 0.0,
         dev_obj: 0,
         dev_cam: Handle::null(),
         dev_fov0: None,
@@ -692,6 +695,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         1 => {
             s.cleaned = None;
             (s.stand_on, s.stand_tone, s.stand_shown, s.stand_settle) = (true, None, false, 0.0);
+            s.stand_hold = 0.0;
         }
         0 => (s.stand_on, s.stand_tone, s.stand_shown) = (false, None, false),
         _ => {}
@@ -704,7 +708,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     // PR #364 audit fix: clamp dt so a single >2s post-load hitch cannot satisfy the 2.0s settle in one frame.
     s.stand_settle += dt.min(0.1);
     if s.cleanup_time >= 0.5 {
-        s.cleanup_time = 0.0;
+        let elapsed = std::mem::take(&mut s.cleanup_time);
         if p.is_null() {
             // The session ended: what was kept belongs to it.
             s.cleaned = None;
@@ -715,9 +719,15 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             // A save loaded from inside a running game attaches the new player while the load is still "Waiting for
             // systems": toggling its components then faults inside the game and crashes it a moment later. Wait for
             // the loading screen to be gone and two seconds more.
-            if super::vrcam_select::loading_screen() {
-                s.stand_settle = 0.0;
-            }
+            // The loading layer's controllers are absent for in-game loads, so the engine-stereo panel is the signal.
+            let panel = cvr_render::engine_stereo::loading_shown();
+            (s.stand_settle, s.stand_hold) = stand_hold(
+                s.stand_settle,
+                s.stand_hold,
+                super::vrcam_select::loading_screen(),
+                panel,
+                elapsed,
+            );
             if s.stand_on && s.stand_settle >= 2.0 && !pre_game() {
                 if let Err(e) = stand_in_update(s, &p) {
                     log!("[ForceFPP] body stand-in failed: {e} (from Rust)\n");
@@ -824,9 +834,19 @@ pub(in crate::mechanics) fn detach() {
     drop(old);
 }
 
+/// Longest the panel signal may hold the stand-in back, in case the loading layer keeps ticking outside a load.
+const STAND_HOLD_MAX: f64 = 60.0;
+
+/// The settle timer and the panel hold after one check: either loading signal resets the settle, the panel for a bounded time.
+fn stand_hold(settle: f64, hold: f64, screen: bool, panel: bool, step: f64) -> (f64, f64) {
+    let held = panel && hold < STAND_HOLD_MAX;
+    let settle = if screen || held { 0.0 } else { settle };
+    (settle, if panel { hold + if held { step } else { 0.0 } } else { 0.0 })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::cover_scale;
+    use super::{cover_scale, stand_hold, STAND_HOLD_MAX};
     #[test]
     fn backdrop_covers_a_tall_eye_window() {
         let [sx, sy] = cover_scale([2648.0, 2864.0], [3840.0, 2160.0]).unwrap();
@@ -835,5 +855,13 @@ mod tests {
         let [sx, sy] = cover_scale([3840.0, 2160.0], [3840.0, 2160.0]).unwrap();
         assert!((sx - 1.03).abs() < 1e-4 && (sy - 1.03).abs() < 1e-4);
         assert!(cover_scale([0.0, 1.0], [1.0, 1.0]).is_none());
+    }
+    #[test]
+    fn panel_holds_the_settle_for_a_bounded_time() {
+        assert_eq!(stand_hold(1.9, 0.0, false, true, 0.5), (0.0, 0.5));
+        assert_eq!(stand_hold(1.9, 3.0, true, false, 0.5), (0.0, 0.0));
+        assert_eq!(stand_hold(1.9, 3.0, false, false, 0.5), (1.9, 0.0));
+        // Stuck panel: after the bound the settle runs on.
+        assert_eq!(stand_hold(1.9, STAND_HOLD_MAX, false, true, 0.5), (1.9, STAND_HOLD_MAX));
     }
 }
