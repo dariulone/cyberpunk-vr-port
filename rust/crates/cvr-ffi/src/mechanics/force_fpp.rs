@@ -726,7 +726,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
                 s.stand_hold,
                 super::vrcam_select::loading_screen(),
                 panel,
-                elapsed,
+                elapsed.min(1.0),
             );
             if s.stand_on && s.stand_settle >= 2.0 && !pre_game() {
                 if let Err(e) = stand_in_update(s, &p) {
@@ -835,7 +835,7 @@ pub(in crate::mechanics) fn detach() {
 }
 
 /// Longest the panel signal may hold the stand-in back, in case the loading layer keeps ticking outside a load.
-const STAND_HOLD_MAX: f64 = 60.0;
+const STAND_HOLD_MAX: f64 = 300.0;
 
 /// The settle timer and the panel hold after one check: either loading signal resets the settle, the panel for a bounded time.
 fn stand_hold(settle: f64, hold: f64, screen: bool, panel: bool, step: f64) -> (f64, f64) {
@@ -863,5 +863,8 @@ mod tests {
         assert_eq!(stand_hold(1.9, 3.0, false, false, 0.5), (1.9, 0.0));
         // Stuck panel: after the bound the settle runs on.
         assert_eq!(stand_hold(1.9, STAND_HOLD_MAX, false, true, 0.5), (1.9, STAND_HOLD_MAX));
+        // The panel dropping re-arms the hold.
+        let (settle, hold) = stand_hold(1.9, STAND_HOLD_MAX, false, false, 0.5);
+        assert_eq!(stand_hold(settle, hold, false, true, 0.5), (0.0, 0.5));
     }
 }
