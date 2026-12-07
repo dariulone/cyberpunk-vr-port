@@ -122,6 +122,9 @@ pub(super) struct RangeState {
     door_check_t: f64,
     npc_scan_t: f64,
     sweep_t: f64,
+    /// Last real position probe: when (`t`) and where.
+    probe_t: f64,
+    probe_p: V3,
     door_unsealed: bool,
     pub occupied: [bool; 4],
     pub active_booth: usize,
@@ -152,6 +155,8 @@ impl Default for RangeState {
             door_check_t: -9.0,
             npc_scan_t: -9.0,
             sweep_t: -9.0,
+            probe_t: -9.0,
+            probe_p: [0.0; 3],
             door_unsealed: false,
             occupied: [false; 4],
             active_booth: 0,
@@ -397,6 +402,14 @@ fn is_shotgun_weapon(gun: &Handle) -> bool {
 
 fn inside_box(p: V3) -> bool {
     p[0] >= BOX_X.0 && p[0] <= BOX_X.1 && p[1] >= BOX_Y.0 && p[1] <= BOX_Y.1 && p[2] >= BOX_Z.0 && p[2] <= BOX_Z.1
+}
+
+/// Beyond this from the door the player cannot reach the box or the door's approach within `PROBE_SKIP_SECS`.
+const FAR_FROM_RANGE: f64 = 200.0;
+const PROBE_SKIP_SECS: f64 = 1.0;
+/// The position probe (two script calls) may be skipped: the last one was far away and recent.
+fn probe_skippable(last: V3, elapsed: f64) -> bool {
+    (0.0..PROBE_SKIP_SECS).contains(&elapsed) && dist3(last, DOOR_POS) > FAR_FROM_RANGE
 }
 
 fn dist3(a: V3, b: V3) -> f64 {
@@ -1082,9 +1095,23 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         IN_RANGE.store(false, Relaxed);
         return;
     }
-    let Ok(raw_p) = m::<[f32; 4]>(&pl, "GetWorldPosition", &[]) else { return };
-    let p = f3(raw_p);
-    let dead = mr::b(&pl, "IsDead", &[]);
+    // far from the range (and not in it) the position is re-read once a second, not every frame
+    let cached = with_state(|s| {
+        let elapsed = s.t + f64::from(dt).clamp(0.0, 0.1) - s.probe_t;
+        (s.player_ptr == pl.instance as usize && !IN_RANGE.load(Relaxed) && probe_skippable(s.probe_p, elapsed)).then_some(s.probe_p)
+    });
+    let (p, dead) = if let Some(p) = cached {
+        (p, false)
+    } else {
+        let Ok(raw_p) = m::<[f32; 4]>(&pl, "GetWorldPosition", &[]) else { return };
+        let p = f3(raw_p);
+        let dead = mr::b(&pl, "IsDead", &[]);
+        with_state(|s| {
+            s.probe_t = s.t + f64::from(dt).clamp(0.0, 0.1);
+            s.probe_p = p;
+        });
+        (p, dead)
+    };
     let near_range = inside_box(p) || dist3(p, DOOR_POS) <= DOOR_APPROACH_DIST + 4.0;
     let quest = if near_range { check_quest_owns_range(&pl) } else { false };
     QUEST_OWNS.store(quest, Relaxed);
@@ -1380,5 +1407,29 @@ pub(in crate::mechanics) fn dev(rest: &str) -> String {
             format!("mq011_active_owns={owns_during_quest} restored_owns={owns_restored} orig=({orig_act},{orig_done})")
         }
         _ => "usage: range status|spawn <rec>|attach <rec> [slot]|detach [slot]|clear|mode <bullseye|steel|moving|ar>|dist <up|down>|reset|family <name>|tab <WEAPONS|ATTACH>|inventory_check|quest_check".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_skipped_only_when_far_and_recent() {
+        let far = [DOOR_POS[0] + 300.0, DOOR_POS[1], DOOR_POS[2]];
+        let near = [DOOR_POS[0] + 50.0, DOOR_POS[1], DOOR_POS[2]];
+        assert!(probe_skippable(far, 0.0));
+        assert!(probe_skippable(far, 0.99));
+        assert!(!probe_skippable(far, 1.0));
+        assert!(!probe_skippable(far, -1.0));
+        assert!(!probe_skippable(near, 0.1));
+        assert!(!probe_skippable(DOOR_POS, 0.1));
+        assert!(!probe_skippable(far, -9.0 - 5.0));
+    }
+
+    #[test]
+    fn skip_distance_outruns_the_fastest_player() {
+        // 1 s at 70 m/s plus the box and approach radius stays inside the skip distance
+        assert!(FAR_FROM_RANGE > 70.0 * PROBE_SKIP_SECS + DOOR_APPROACH_DIST + 4.0 + 40.0);
     }
 }
