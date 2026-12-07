@@ -26,6 +26,7 @@ bool loaded{},networkStarted{};
 SOCKET socketHandle=INVALID_SOCKET;
 int activePort{};
 uint64_t retryAt{};
+uint64_t idleUntil{}; // disabled and already cleaned up and published: skip ticks until then
 std::string Path(){return paths::FileA(paths::Folder::Config,"face_tracking.ini");}
 void Load() {
     if(loaded)return;
@@ -84,6 +85,7 @@ Status GetStatus() {
     return result;
 }
 void Tick() {
+    if(idleUntil && GetTickCount64()<idleUntil && !GetSettings().enabled)return;
     // Publish after the socket mutex is released, including early exits.
     struct Report { ~Report(){Publish();} } report;
     const auto config=GetSettings();
@@ -92,7 +94,8 @@ void Tick() {
     std::lock_guard lock(mutex);
     const auto now=GetTickCount64();
     if(!settings.enabled || (activePort && activePort!=settings.port))Close();
-    if(!settings.enabled){status.socketError=0;return;}
+    if(!settings.enabled){status.socketError=0;idleUntil=now+250;return;}
+    idleUntil=0;
     if(socketHandle==INVALID_SOCKET && now>=retryAt) {
         retryAt=now+2000;
         WSADATA data{};
