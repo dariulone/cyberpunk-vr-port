@@ -122,8 +122,8 @@ pub(super) struct RangeState {
     door_check_t: f64,
     npc_scan_t: f64,
     sweep_t: f64,
-    /// Last real position probe: when (`t`) and where.
-    probe_t: f64,
+    /// Last real position probe: when (wall clock) and where.
+    probe_at: Option<std::time::Instant>,
     probe_p: V3,
     door_unsealed: bool,
     pub occupied: [bool; 4],
@@ -155,7 +155,7 @@ impl Default for RangeState {
             door_check_t: -9.0,
             npc_scan_t: -9.0,
             sweep_t: -9.0,
-            probe_t: -9.0,
+            probe_at: None,
             probe_p: [0.0; 3],
             door_unsealed: false,
             occupied: [false; 4],
@@ -1097,7 +1097,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     }
     // far from the range (and not in it) the position is re-read once a second, not every frame
     let cached = with_state(|s| {
-        let elapsed = s.t + f64::from(dt).clamp(0.0, 0.1) - s.probe_t;
+        let elapsed = s.probe_at.map_or(f64::INFINITY, |at| at.elapsed().as_secs_f64());
         (s.player_ptr == pl.instance as usize && !IN_RANGE.load(Relaxed) && probe_skippable(s.probe_p, elapsed)).then_some(s.probe_p)
     });
     let (p, dead) = if let Some(p) = cached {
@@ -1107,7 +1107,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         let p = f3(raw_p);
         let dead = mr::b(&pl, "IsDead", &[]);
         with_state(|s| {
-            s.probe_t = s.t + f64::from(dt).clamp(0.0, 0.1);
+            s.probe_at = Some(std::time::Instant::now());
             s.probe_p = p;
         });
         (p, dead)
@@ -1226,6 +1226,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
 pub(in crate::mechanics) fn shutdown() {
     IN_RANGE.store(false, Relaxed);
     with_state(|s| {
+        s.probe_at = None;
         s.beams.close();
         s.spawner.despawn_all();
         s.targets.despawn_all();
@@ -1424,12 +1425,17 @@ mod tests {
         assert!(!probe_skippable(far, -1.0));
         assert!(!probe_skippable(near, 0.1));
         assert!(!probe_skippable(DOOR_POS, 0.1));
-        assert!(!probe_skippable(far, -9.0 - 5.0));
+        assert!(!probe_skippable(far, f64::INFINITY));
     }
 
     #[test]
     fn skip_distance_outruns_the_fastest_player() {
-        // 1 s at 70 m/s plus the box and approach radius stays inside the skip distance
-        assert!(FAR_FROM_RANGE > 70.0 * PROBE_SKIP_SECS + DOOR_APPROACH_DIST + 4.0 + 40.0);
+        // 1 s at 70 m/s plus the farthest box corner or the approach radius stays inside the skip distance
+        let mut reach = DOOR_APPROACH_DIST + 4.0;
+        for c in 0..8 {
+            let corner = [[BOX_X.0, BOX_X.1][c & 1], [BOX_Y.0, BOX_Y.1][(c >> 1) & 1], [BOX_Z.0, BOX_Z.1][c >> 2]];
+            reach = reach.max(dist3(corner, DOOR_POS));
+        }
+        assert!(FAR_FROM_RANGE > 70.0 * PROBE_SKIP_SECS + reach);
     }
 }
