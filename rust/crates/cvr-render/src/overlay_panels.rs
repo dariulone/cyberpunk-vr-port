@@ -1965,12 +1965,12 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         if ui::combo_z(
             c"FSR peripheral quality",
             &mut fsr_mode,
-            b"Off\0Quality\0Balanced\0Performance\0\0",
+            b"Off\0Quality\0Balanced\0Performance\0Direct\0\0",
         ) {
             crate::foveated_fsr::set_mode(fsr_mode);
             changed = true;
         }
-        ui::tooltip(c"For AMD FSR 3/4 (FidelityFX). The center uses full FSR quality; the periphery uses 100%% / 75%% / 50%% of the game's render resolution. Shares the region controls below. If started Off, toggle FSR in Video settings or restart to activate.");
+        ui::tooltip(c"For AMD FSR 3/4 (FidelityFX). The center uses full FSR quality; the periphery uses 100%% / 75%% / 50%% of the game's render resolution, or Direct: the game's own frame, no second upscale. Shares the region controls below. If started Off or Direct, toggle FSR in Video settings or restart before choosing 1-3.");
         let any_foveated = foveated.mode != 0 || fsr_mode != 0;
         ui::begin_disabled(!any_foveated);
         let mut region_tracking = i32::from(crate::eye_gaze::get_settings().enabled != 0);

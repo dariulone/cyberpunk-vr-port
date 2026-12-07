@@ -3,8 +3,11 @@
 //! and motion chosen together at discontinuities when downsampling, motion rescaled to the region's pixels -- and
 //! Composite writes the eye image: the centre's DLSS output copied pixel for pixel (its crop is aligned to the output's
 //! pixels, crate foveated::center_region of cvr-render), the periphery's upscaled with a Catmull-Rom filter clamped to
-//! its four nearest texels (sharp without ringing), the two blended over a soft edge. The shader stays HLSL, compiled
-//! at first use as the C++ did.
+//! its four nearest texels (sharp without ringing), the two blended over a soft edge. Without a periphery pass
+//! (initialize_with, composite_dispatch_direct) the periphery is the engine's colour itself, read within its own half
+//! of a side-by-side frame at the frame's jitter. The private textures may take the engine's own formats
+//! (matched_formats). The shader stays HLSL, compiled at first use as the C++ did: the DXIL from rust/shaders lacks the
+//! masks, the output origin and the direct periphery.
 use core::ffi::c_void;
 use std::sync::Mutex;
 
@@ -60,6 +63,9 @@ cbuffer Constants : register(b0) {
             Color.SampleLevel(LinearClamp, clamp(center + float2( delta.x, -delta.y), lo, hi) * inv, 0) +
             Color.SampleLevel(LinearClamp, clamp(center + float2(-delta.x,  delta.y), lo, hi) * inv, 0) +
             Color.SampleLevel(LinearClamp, clamp(center + float2( delta.x,  delta.y), lo, hi) * inv, 0));
+    } else if (all(sourceRect.zw == float2(dimensions.xy))) {
+        // 1:1 crop: every sample sits on a texel centre, so one Load equals the bilinear tap.
+        color = Color.Load(int3(int2(bases.xy) + clamp(int2(floor(pixel)), int2(0, 0), int2(dimensions.zw) - 1), 0));
     } else {
         color = Color.SampleLevel(LinearClamp,(bases.xy+pixel)/float2(cw,ch),0);
     }
@@ -120,11 +126,10 @@ cbuffer Constants : register(b0) {
         TransparencyOut[id.xy] = t;
     }
 }
-// The periphery at `uv` through Catmull-Rom (nine bilinear taps), clamped to the range of the four nearest texels.
-float4 Upscaled(float2 uv) {
-    uint pw, ph; Peripheral.GetDimensions(pw, ph);
-    const float2 size = float2(pw, ph);
-    const float2 position = uv * size;
+// Catmull-Rom at `position` (texels of `tex`, whose inverse size is `inv`) in five bilinear taps -- the 4x4 kernel
+// without its corners, renormalised -- each kept within [lo, hi] and the result clamped to the four nearest texels
+// (within [qlo, qhi]) against ringing.
+float4 CatmullRom5(Texture2D<float4> tex, float2 position, float2 inv, float2 lo, float2 hi, int2 qlo, int2 qhi) {
     const float2 p1 = floor(position - 0.5) + 0.5;
     const float2 f = position - p1;
     const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
@@ -132,25 +137,46 @@ float4 Upscaled(float2 uv) {
     const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
     const float2 w3 = f * f * (-0.5 + 0.5 * f);
     const float2 w12 = w1 + w2;
-    const float2 t0 = (p1 - 1.0) / size;
-    const float2 t12 = (p1 + w2 / w12) / size;
-    const float2 t3 = (p1 + 2.0) / size;
-    float4 c = Peripheral.SampleLevel(LinearClamp, float2(t0.x, t0.y), 0) * (w0.x * w0.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t12.x, t0.y), 0) * (w12.x * w0.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t3.x, t0.y), 0) * (w3.x * w0.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t0.x, t12.y), 0) * (w0.x * w12.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t12.x, t12.y), 0) * (w12.x * w12.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t3.x, t12.y), 0) * (w3.x * w12.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t0.x, t3.y), 0) * (w0.x * w3.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t12.x, t3.y), 0) * (w12.x * w3.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t3.x, t3.y), 0) * (w3.x * w3.y);
+    const float2 t0 = clamp(p1 - 1.0, lo, hi) * inv;
+    const float2 t12 = clamp(p1 + w2 / w12, lo, hi) * inv;
+    const float2 t3 = clamp(p1 + 2.0, lo, hi) * inv;
+    const float k0 = w12.x * w0.y, k1 = w0.x * w12.y, k2 = w12.x * w12.y, k3 = w3.x * w12.y, k4 = w12.x * w3.y;
+    float4 c = tex.SampleLevel(LinearClamp, float2(t12.x, t0.y), 0) * k0;
+    c += tex.SampleLevel(LinearClamp, float2(t0.x, t12.y), 0) * k1;
+    c += tex.SampleLevel(LinearClamp, float2(t12.x, t12.y), 0) * k2;
+    c += tex.SampleLevel(LinearClamp, float2(t3.x, t12.y), 0) * k3;
+    c += tex.SampleLevel(LinearClamp, float2(t12.x, t3.y), 0) * k4;
+    c /= k0 + k1 + k2 + k3 + k4;
     const int2 q = int2(p1 - 0.5);
-    const int2 last = int2(pw, ph) - 1;
-    const float4 a = Peripheral.Load(int3(clamp(q, int2(0, 0), last), 0));
-    const float4 b = Peripheral.Load(int3(clamp(q + int2(1, 0), int2(0, 0), last), 0));
-    const float4 d = Peripheral.Load(int3(clamp(q + int2(0, 1), int2(0, 0), last), 0));
-    const float4 e = Peripheral.Load(int3(clamp(q + int2(1, 1), int2(0, 0), last), 0));
+    const float4 a = tex.Load(int3(clamp(q, qlo, qhi), 0));
+    const float4 b = tex.Load(int3(clamp(q + int2(1, 0), qlo, qhi), 0));
+    const float4 d = tex.Load(int3(clamp(q + int2(0, 1), qlo, qhi), 0));
+    const float4 e = tex.Load(int3(clamp(q + int2(1, 1), qlo, qhi), 0));
     return clamp(c, min(min(a, b), min(d, e)), max(max(a, b), max(d, e)));
+}
+// The periphery at output `uv`: its own upscaled output, or (flags.y bit 0, direct) the engine's colour itself -- this
+// half of it (base motionBase, size dimensions.xy) at the frame's jitter (pixelScale, render pixels: texel centre c holds
+// the scene at c - jitter, so the scene at P is read at P + jitter).
+float4 PeripheryAt(float2 uv) {
+    [branch] if ((flags.y & 1u) != 0u) {
+        uint cw, ch; Color.GetDimensions(cw, ch);
+        const float2 base = float2(motionBase);
+        const float2 inv = 1.0 / float2(cw, ch);
+        const float2 lo = base + 0.5;
+        const float2 hi = base + float2(dimensions.xy) - 0.5;
+        const float2 position = base + uv * float2(dimensions.xy) + pixelScale;
+        [branch] if (any(float2(dimensions.zw) > 2.25 * float2(dimensions.xy))) {
+            return Color.SampleLevel(LinearClamp, clamp(position, lo, hi) * inv, 0);
+        }
+        return CatmullRom5(Color, position, inv, lo, hi, int2(motionBase), int2(motionBase) + int2(dimensions.xy) - 1);
+    }
+    uint pw, ph; Peripheral.GetDimensions(pw, ph);
+    const float2 size = float2(pw, ph);
+    // Bilinear above 2.25x upscale (mode 3) to avoid Catmull-Rom stair-stepping.
+    [branch] if (any(float2(dimensions.zw) > 2.25 * size)) {
+        return Peripheral.SampleLevel(LinearClamp, uv, 0);
+    }
+    return CatmullRom5(Peripheral, uv * size, 1.0 / size, 0.5, size - 0.5, int2(0, 0), int2(pw, ph) - 1);
 }
 [numthreads(8,8,1)] void Composite(uint3 id : SV_DispatchThreadID) {
     if(any(id.xy >= dimensions.zw)) return;
@@ -166,15 +192,10 @@ float4 Upscaled(float2 uv) {
     // The centre's output covers exactly the region's output pixels: read, never resampled.
     const int2 texel = clamp(int2(id.xy) - int2(region.xy), int2(0, 0), int2(region.zw) - 1);
     float4 value;
-    if (blend >= 1.0) {
+    [branch] if (blend >= 1.0) {
         value = Center.Load(int3(texel, 0));
     } else {
-        const float2 uv = (float2(id.xy) + 0.5) / float2(dimensions.zw);
-        uint pw, ph; Peripheral.GetDimensions(pw, ph);
-        // Use bilinear above 2.25x upscale (mode 3) to avoid Catmull-Rom stair-stepping.
-        value = any(float2(dimensions.zw) > 2.25 * float2(pw, ph))
-            ? Peripheral.SampleLevel(LinearClamp, uv, 0)
-            : Upscaled(uv);
+        value = PeripheryAt((float2(id.xy) + 0.5) / float2(dimensions.zw));
         if (blend > 0.0) value = lerp(value, Center.Load(int3(texel, 0)), blend);
     }
     if(flags.x && all(rawEdge>=0) && min(rawEdge.x,rawEdge.y)<3) value=float4(1,0,0,1);
@@ -246,6 +267,53 @@ fn view_format(f: DXGI_FORMAT) -> DXGI_FORMAT {
         DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
         other => other,
     }
+}
+/// The private textures' formats: colour (prepared input), motion (prepared input) and output (the upscaler's).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Formats {
+    pub color: DXGI_FORMAT,
+    pub motion: DXGI_FORMAT,
+    pub output: DXGI_FORMAT,
+}
+impl Default for Formats {
+    fn default() -> Self {
+        Self { color: DXGI_FORMAT_R16G16B16A16_FLOAT, motion: DXGI_FORMAT_R32G32_FLOAT, output: DXGI_FORMAT_R16G16B16A16_FLOAT }
+    }
+}
+/// A source's format, if it is one the private texture may take.
+fn colour_format(f: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    matches!(f, DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R11G11B10_FLOAT).then_some(f)
+}
+fn motion_format(f: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    matches!(f, DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R32G32_FLOAT).then_some(f)
+}
+fn resource_format(r: *mut c_void) -> DXGI_FORMAT {
+    // SAFETY: the caller's live resource or null.
+    borrowed(&r).map_or(DXGI_FORMAT_UNKNOWN, |t| view_format(unsafe { t.GetDesc() }.Format))
+}
+/// The formats of the engine's colour, motion and output where the private textures can take them (else the defaults):
+/// the upscaler then reads and writes what it reads and writes unfoveated.
+pub fn matched_formats(color: *mut c_void, motion: *mut c_void, output: *mut c_void) -> Formats {
+    let d = Formats::default();
+    Formats {
+        color: colour_format(resource_format(color)).unwrap_or(d.color),
+        motion: motion_format(resource_format(motion)).unwrap_or(d.motion),
+        output: colour_format(resource_format(output)).unwrap_or(d.output),
+    }
+}
+/// The device writes `format` from a compute shader (typed UAV store).
+fn typed_store(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    // SAFETY: the live device and a correctly sized query on the stack.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            &mut support as *mut _ as *mut c_void,
+            core::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+        )
+    }
+    .is_ok();
+    ok && support.Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
 }
 /// Optional engine reactive and transparency masks (null when unused, e.g. DLSS).
 #[derive(Clone, Copy)]
@@ -399,6 +467,10 @@ struct State {
     center: Prepared,
     periphery: Prepared,
     center_shift: [f32; 2],
+    /// The periphery pass has its own textures (none when the composite reads the engine's colour directly).
+    periphery_pass: bool,
+    /// The formats the private textures were made in.
+    formats: Formats,
 }
 // SAFETY: free-threaded D3D12 objects under the mutex.
 unsafe impl Send for State {}
@@ -421,7 +493,8 @@ fn raw(r: &Option<ID3D12Resource>) -> *mut c_void {
 impl State {
     fn ensure_transparency(&mut self) -> bool {
         let Some(device) = self.device.clone() else { return false };
-        for pass in [&mut self.center, &mut self.periphery] {
+        let passes = if self.periphery_pass { 2 } else { 1 };
+        for pass in [&mut self.center, &mut self.periphery].into_iter().take(passes) {
             if pass.transparency.is_none() {
                 let r = pass.region;
                 pass.transparency = texture(&device, r.input_w, r.input_h, DXGI_FORMAT_R8_UNORM);
@@ -473,10 +546,14 @@ impl State {
                 reactive_src,
                 transparency_src,
             ];
-            for t in srvs {
-                let texture = borrowed(&t)?;
+            for (i, t) in srvs.into_iter().enumerate() {
+                // Only the periphery's output may be missing (no periphery pass): a null view, never read.
+                let texture = borrowed(&t);
+                if texture.is_none() && i != 4 {
+                    return None;
+                }
                 let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: view_format(texture.GetDesc().Format),
+                    Format: texture.map_or(DXGI_FORMAT_R16G16B16A16_FLOAT, |t| view_format(t.GetDesc().Format)),
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -489,23 +566,27 @@ impl State {
                 device.CreateShaderResourceView(texture, Some(&srv), cpu);
                 cpu.ptr += self.stride as usize;
             }
-            for pass in [&self.center, &self.periphery] {
+            for (central, pass) in [(true, &self.center), (false, &self.periphery)] {
                 let trans_uav = if pass.transparency.is_some() {
                     raw(&pass.transparency)
                 } else {
                     raw(&pass.reactive)
                 };
-                for t in [
-                    raw(&pass.color),
-                    raw(&pass.depth),
-                    raw(&pass.motion),
-                    s.output,
-                    raw(&pass.reactive),
-                    trans_uav,
+                for (t, null_format) in [
+                    (raw(&pass.color), DXGI_FORMAT_R16G16B16A16_FLOAT),
+                    (raw(&pass.depth), DXGI_FORMAT_R32_FLOAT),
+                    (raw(&pass.motion), DXGI_FORMAT_R32G32_FLOAT),
+                    (s.output, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                    (raw(&pass.reactive), DXGI_FORMAT_R8_UNORM),
+                    (trans_uav, DXGI_FORMAT_R8_UNORM),
                 ] {
-                    let texture = borrowed(&t)?;
+                    // A periphery without a pass: null views, never written.
+                    let texture = borrowed(&t);
+                    if texture.is_none() && (central || self.periphery_pass) {
+                        return None;
+                    }
                     let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                        Format: view_format(texture.GetDesc().Format),
+                        Format: texture.map_or(null_format, |t| view_format(t.GetDesc().Format)),
                         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                         ..Default::default()
                     };
@@ -531,17 +612,33 @@ impl Gpu {
     }
     /// Initialize: the passes for `center` and `periphery` on `device` (the textures made so far stay on failure).
     pub fn initialize(&self, device: &ID3D12Device, center: Region, periphery: Region) -> bool {
+        self.initialize_with(device, center, periphery, Formats::default(), true)
+    }
+    /// Initialize with the private textures in `formats` (each one the device cannot store from a compute shader falls
+    /// back to the default), and without the periphery's textures unless `periphery_pass` (the composite then reads the
+    /// engine's colour: composite_dispatch_direct).
+    pub fn initialize_with(&self, device: &ID3D12Device, center: Region, periphery: Region, formats: Formats, periphery_pass: bool) -> bool {
+        let d = Formats::default();
+        let pick = |f: DXGI_FORMAT, fallback: DXGI_FORMAT| if f == fallback || typed_store(device, f) { f } else { fallback };
+        let formats = Formats {
+            color: pick(formats.color, d.color),
+            motion: pick(formats.motion, d.motion),
+            output: pick(formats.output, d.output),
+        };
         let mut s = self.lock();
         s.device = Some(device.clone());
         s.center.region = center;
-        s.periphery.region = periphery;
+        s.periphery = Prepared { region: if periphery_pass { periphery } else { Region::default() }, ..Default::default() };
+        s.periphery_pass = periphery_pass;
+        s.formats = formats;
         s.center_shift = [0.0; 2];
         // SAFETY: the live device.
         s.stride = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-        for central in [true, false] {
+        let passes: &[bool] = if periphery_pass { &[true, false] } else { &[true] };
+        for &central in passes {
             let pass = if central { &mut s.center } else { &mut s.periphery };
             let r = pass.region;
-            pass.color = texture(device, r.input_w, r.input_h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            pass.color = texture(device, r.input_w, r.input_h, formats.color);
             if pass.color.is_none() {
                 return false;
             }
@@ -549,11 +646,11 @@ impl Gpu {
             if pass.depth.is_none() {
                 return false;
             }
-            pass.motion = texture(device, r.input_w, r.input_h, DXGI_FORMAT_R32G32_FLOAT);
+            pass.motion = texture(device, r.input_w, r.input_h, formats.motion);
             if pass.motion.is_none() {
                 return false;
             }
-            pass.output = texture(device, r.width, r.height, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            pass.output = texture(device, r.width, r.height, formats.output);
             if pass.output.is_none() {
                 return false;
             }
@@ -639,6 +736,9 @@ impl Gpu {
     /// Dispatches `Prepare` without emitting barriers so callers can batch transitions across regions and eyes.
     pub fn prepare_dispatch(&self, list: &ID3D12GraphicsCommandList, src: &Source, masks: Masks, central: bool) -> bool {
         let mut s = self.lock();
+        if !central && !s.periphery_pass {
+            return false;
+        }
         let Some(index) = s.bind(src, masks) else {
             log!("[foveated] prepare(central={central}): bind failed\n");
             return false;
@@ -668,10 +768,9 @@ impl Gpu {
             raw(&pass.reactive),
         ]);
         for opt in [masks.reactive, masks.transparency, raw(&pass.transparency)] {
-            if !opt.is_null() {
-                keep.push(opt);
-            }
+            keep.push(opt);
         }
+        keep.retain(|p| !p.is_null());
         if !crate::command_resources::keep(list, &keep) {
             log!("[foveated] prepare(central={central}): command_resources::keep failed\n");
             return false;
@@ -747,28 +846,60 @@ impl Gpu {
         output_origin: [u32; 2],
         boundary: bool,
     ) -> bool {
+        self.composite_impl(list, src, masks, output_origin, boundary, None)
+    }
+    /// `composite_dispatch` with the periphery read from the engine's colour itself (`src.color` at its colour base,
+    /// readable in compute) at the frame's `jitter` (render pixels), in place of a periphery pass.
+    pub fn composite_dispatch_direct(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        src: &Source,
+        masks: Masks,
+        output_origin: [u32; 2],
+        boundary: bool,
+        jitter: [f32; 2],
+    ) -> bool {
+        self.composite_impl(list, src, masks, output_origin, boundary, Some(jitter))
+    }
+    fn composite_impl(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        src: &Source,
+        masks: Masks,
+        output_origin: [u32; 2],
+        boundary: bool,
+        direct: Option<[f32; 2]>,
+    ) -> bool {
         let mut s = self.lock();
+        if direct.is_none() && !s.periphery_pass {
+            return false;
+        }
         let Some(index) = s.bind(src, masks) else { return false };
         let (Some(root), Some(composite)) = (s.root.clone(), s.composite.clone()) else {
             return false;
         };
         let heap = s.bindings[index].heap.clone();
-        let keep = [
+        let mut keep = vec![
             heap.as_raw(),
             src.output,
+            src.color,
             root.as_raw(),
             composite.as_raw(),
             raw(&s.center.output),
             raw(&s.periphery.output),
         ];
+        keep.retain(|p| !p.is_null());
         if !crate::command_resources::keep(list, &keep) {
             return false;
         }
         let c = s.center.region;
+        // Composite's spare fields: motionBase the colour's base, pixelScale the jitter, flags.y bit 0 direct.
         let data = Constants {
             dimensions: [src.render_w, src.render_h, src.output_w, src.output_h],
             bases: [output_origin[0], output_origin[1], 0, 0],
-            flags: [boundary as u32, 0, 0, 0],
+            motion_base: if direct.is_some() { [src.color_x, src.color_y] } else { [0; 2] },
+            pixel_scale: direct.unwrap_or([0.0; 2]),
+            flags: [boundary as u32, direct.is_some() as u32, 0, 0],
             rect: [c.source_x as f32, c.source_y as f32, c.input_w as f32, c.input_h as f32],
             region: [c.x, c.y, c.width, c.height],
             ..Default::default()
@@ -855,6 +986,11 @@ impl Gpu {
         // SAFETY: the recording list and borrowed live resources.
         unsafe { list.ResourceBarrier(&post) };
         true
+    }
+
+    /// The formats the private textures were made in (the requested ones, or the defaults the device fell back to).
+    pub fn formats(&self) -> Formats {
+        self.lock().formats
     }
 
     /// Updates the central crop's origin and render-pixel motion shift (`cropShift`) without reallocating resources.
@@ -1702,6 +1838,189 @@ mod tests {
             assert_eq!(px(EYE_OUT_W as usize, 0), [half_one, 0, 0, half_one], "boundary edge must not feather to periphery");
             assert_eq!(px(EYE_OUT_W as usize + 28, 28), [0, half_one, 0, half_one], "outside region must sample periphery");
             rb_out.Unmap(0, None);
+        }
+    }
+
+    #[test]
+    fn direct_periphery_reads_only_its_own_half_and_needs_no_periphery_pass() {
+        const W: u32 = 32; // one eye's render width; the colour is 2W wide (side by side)
+        const H: u32 = 32;
+        const OUT: u32 = 48; // 1.5x: the Catmull-Rom path
+        const PITCH_SRC: u32 = 2 * W * 8;
+        const PITCH_OUT: u32 = 2 * OUT * 8;
+        const PITCH_C: u32 = 256;
+
+        // SAFETY (whole test): local WARP D3D12 resources created, executed, fenced, and unmapped here.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return };
+            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else { return };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else { return };
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let make_tex = |w: u32, h: u32, format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: w as u64,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let make_buf = |kind: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let tex_loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: core::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let buf_loc = |r: &ID3D12Resource, fmt: DXGI_FORMAT, w: u32, h: u32, pitch: u32| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: core::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: fmt, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            let one: u16 = 0x3C00;
+
+            // The side-by-side colour: the left eye's half red, the right eye's green.
+            let src_color = make_tex(2 * W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let src_depth = make_tex(2 * W, H, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let src_motion = make_tex(2 * W, H, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let wide_output = make_tex(2 * OUT, OUT, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let up = make_buf(D3D12_HEAP_TYPE_UPLOAD, (PITCH_SRC * H) as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut mapped: *mut c_void = core::ptr::null_mut();
+            up.Map(0, None, Some(&mut mapped)).unwrap();
+            let px = core::slice::from_raw_parts_mut(mapped.cast::<u16>(), (PITCH_SRC * H) as usize / 2);
+            for y in 0..H as usize {
+                for x in 0..(2 * W) as usize {
+                    let o = y * (PITCH_SRC as usize / 2) + x * 4;
+                    px[o..o + 4].copy_from_slice(&if x < W as usize { [one, 0, 0, one] } else { [0, one, 0, one] });
+                }
+            }
+            up.Unmap(0, None);
+            list.CopyTextureRegion(&tex_loc(&src_color), 0, 0, 0, &buf_loc(&up, DXGI_FORMAT_R16G16B16A16_FLOAT, 2 * W, H, PITCH_SRC), None);
+            barrier(&list, &src_color, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+            // The right eye: a centre in the middle, no periphery pass, the engine's motion format matched.
+            let center = Region { x: 16, y: 16, width: 16, height: 16, input_w: 11, input_h: 11, source_x: 11, source_y: 11 };
+            let formats = matched_formats(src_color.as_raw(), src_motion.as_raw(), wide_output.as_raw());
+            assert_eq!(formats.motion, DXGI_FORMAT_R16G16_FLOAT);
+            let gpu = Gpu::default();
+            assert!(gpu.initialize_with(&device, center, Region::default(), formats, false));
+            assert_eq!(gpu.formats(), formats);
+            let (_, [pc, pd, pm, po]) = gpu.prepared(false);
+            assert!([pc, pd, pm, po].iter().all(|p| p.is_null()), "no periphery textures without its pass");
+            let (_, [cc, cd, cm, co]) = gpu.prepared(true);
+            let c_motion = ID3D12Resource::from_raw(cm);
+            assert_eq!(c_motion.GetDesc().Format, DXGI_FORMAT_R16G16_FLOAT);
+            for p in [cc, cd] {
+                drop(ID3D12Resource::from_raw(p));
+            }
+            let c_out = ID3D12Resource::from_raw(co);
+
+            let src = Source {
+                color: src_color.as_raw(),
+                depth: src_depth.as_raw(),
+                motion: src_motion.as_raw(),
+                output: wide_output.as_raw(),
+                render_w: W,
+                render_h: H,
+                output_w: OUT,
+                output_h: OUT,
+                color_x: W,
+                color_y: 0,
+                depth_x: W,
+                depth_y: 0,
+                motion_x: W,
+                motion_y: 0,
+                motion_scale_x: 1.0,
+                motion_scale_y: 1.0,
+                low_motion: true,
+                inverted: false,
+            };
+            assert!(gpu.prepare_dispatch(&list, &src, Masks::default(), true));
+            assert!(!gpu.prepare_dispatch(&list, &src, Masks::default(), false), "no periphery prepare");
+            assert!(!gpu.composite_dispatch(&list, &src, Masks::default(), [OUT, 0], false), "no periphery to composite");
+
+            // The centre's output blue.
+            let up_c = make_buf(D3D12_HEAP_TYPE_UPLOAD, (PITCH_C * 16) as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+            up_c.Map(0, None, Some(&mut mapped)).unwrap();
+            let c16 = core::slice::from_raw_parts_mut(mapped.cast::<u16>(), (PITCH_C * 16) as usize / 2);
+            for y in 0..16usize {
+                for x in 0..16usize {
+                    let o = y * (PITCH_C as usize / 2) + x * 4;
+                    c16[o..o + 4].copy_from_slice(&[0, 0, one, one]);
+                }
+            }
+            up_c.Unmap(0, None);
+            barrier(&list, &c_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            list.CopyTextureRegion(&tex_loc(&c_out), 0, 0, 0, &buf_loc(&up_c, DXGI_FORMAT_R16G16B16A16_FLOAT, 16, 16, PITCH_C), None);
+            barrier(&list, &c_out, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            // A jitter pulling the taps toward the seam.
+            assert!(gpu.composite_dispatch_direct(&list, &src, Masks::default(), [OUT, 0], false, [-0.45, 0.3]));
+            list.ResourceBarrier(&[
+                uav_barrier(wide_output.as_raw()),
+                transition_barrier(&wide_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            let rb = make_buf(D3D12_HEAP_TYPE_READBACK, (PITCH_OUT * OUT) as u64, D3D12_RESOURCE_STATE_COPY_DEST);
+            list.CopyTextureRegion(&buf_loc(&rb, DXGI_FORMAT_R16G16B16A16_FLOAT, 2 * OUT, OUT, PITCH_OUT), 0, 0, 0, &tex_loc(&wide_output), None);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+            rb.Map(0, None, Some(&mut mapped)).unwrap();
+            let ro = core::slice::from_raw_parts(mapped.cast::<u16>(), (PITCH_OUT * OUT) as usize / 2);
+            let at = |x: usize, y: usize| {
+                let o = y * (PITCH_OUT as usize / 2) + x * 4;
+                [ro[o], ro[o + 1], ro[o + 2], ro[o + 3]]
+            };
+            let o = OUT as usize;
+            for y in 0..o {
+                assert_eq!(at(0, y), [0, 0, 0, 0], "the left eye's half untouched");
+                // The right eye's border next to the seam: its own green, never the left half's red.
+                for x in 0..4 {
+                    assert_eq!(at(o + x, y), [0, one, 0, one], "seam bleed at ({x},{y})");
+                }
+                assert_eq!(at(2 * o - 1, y), [0, one, 0, one], "outer edge at y {y}");
+            }
+            assert_eq!(at(o + 24, 24), [0, 0, one, one], "the centre's own output");
+            rb.Unmap(0, None);
         }
     }
 
