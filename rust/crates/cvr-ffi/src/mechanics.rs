@@ -643,6 +643,10 @@ pub(in crate::mechanics) fn detach_session_handles() {
     menu_main::detach();
     ladder::clear_captured();
     driving::modal_list(None);
+    physical_crouch::detach();
+    basketball::detach();
+    arm_b::player_detach();
+    reload_recorder::detach();
 }
 
 /// Once, from the first frame with a player: every class static, scripted static, game system getter and plugin
@@ -1485,6 +1489,16 @@ mod physical_crouch {
         warned: bool,
     }
     static STATE: Mutex<State> = Mutex::new(State { owner: None, owner_id: None, graph_ready: false, elapsed: 0.0, warned: false });
+    /// The session ends: the owner forgotten (dropped once the lock is released), the graph asked again.
+    pub(super) fn detach() {
+        let old = {
+            let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
+            s.owner_id = None;
+            s.graph_ready = false;
+            s.owner.take()
+        };
+        drop(old);
+    }
 
     fn effect() -> u64 {
         red4ext_abi::tweakdbid::from_name("VRPort.PhysicalCrouch")
@@ -2694,6 +2708,16 @@ mod basketball {
         log_acc: 0.0,
         reported: false,
     });
+    /// The session ends: the capsules forgotten (dropped once the lock is released) and found again.
+    pub(super) fn detach() {
+        let old = {
+            let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
+            s.caps_at = None;
+            s.scan_at = None;
+            s.caps.take()
+        };
+        drop(old);
+    }
     fn since(at: Option<Instant>, now: Instant) -> f32 {
         at.map_or(f32::INFINITY, |at| now.duration_since(at).as_secs_f32())
     }

@@ -41,24 +41,19 @@ fn fact(quests: *mut core::ffi::c_void, name: &core::ffi::CStr) -> Result<i32, S
 
 /// The mod's context(): None when there is nothing to attend (the VR menu open, no player, a menu up, no state machine).
 fn context(player: &Handle) -> Result<Option<Context>, String> {
-    use super::boards::{definition, field, get, hub_choices, in_menu, local_board};
+    use super::boards::{cached_field, get, hub_choices_cached, in_menu_cached, psm_board};
     if super::hud_clearance::OVERLAY_ACTIVE.load(Ordering::Relaxed) || player.is_null() {
         return Ok(None);
     }
-    let defs = super::boards::defs()?;
-    if in_menu(&defs)? != Some(false) {
+    if in_menu_cached(player)? != Some(false) {
         return Ok(None);
     }
-    // SAFETY: the player, held by the caller.
-    let id = unsafe { method::<u64>(player.instance, "GetEntityID", &[]) }.ok_or("GetEntityID failed")?;
-    let psm_def = definition(&defs, "PlayerStateMachine")?;
-    let psm = local_board(id, psm_def)?;
+    let psm = psm_board(player)?;
     if psm.is_null() {
         return Ok(None);
     }
-    let locomotion = get::<i32>(&psm, "GetInt", field(psm_def, "Locomotion")?)?;
-    let tier = get::<i32>(&psm, "GetInt", field(psm_def, "SceneTier")?)?;
-    let vehicle = get::<i32>(&psm, "GetInt", field(psm_def, "Vehicle")?)?;
+    let int = |name: &'static str| -> Result<i32, String> { get::<i32>(&psm, "GetInt", cached_field("PlayerStateMachine", name)?) };
+    let (locomotion, tier, vehicle) = (int("Locomotion")?, int("SceneTier")?, int("Vehicle")?);
     let mut workspot = false;
     if locomotion == 9 {
         let system_held = super::game_system("GetWorkspotSystem");
@@ -71,7 +66,7 @@ fn context(player: &Handle) -> Result<Option<Context>, String> {
     let mut choices = false;
     if matches!(vehicle, 3 | 4 | 7) {
         // Missing passenger-hub data is not permission to replace its ray.
-        choices = match hub_choices(&defs)? {
+        choices = match hub_choices_cached(player)? {
             Err(()) => true,
             Ok(n) => n.is_some_and(|n| n > 0),
         };

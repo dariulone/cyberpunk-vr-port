@@ -66,6 +66,11 @@ struct State {
     last_entity: Option<u64>,
     latched: bool,
     scene_cam_lost: f64,
+    /// The last VRInBraindance, VRBraindance/VRSceneCamera and VRRemoteCamera states sent (None: send again). The
+    /// "off" calls are sent on the change only; the "on" ones carry a pose or a lease and go every frame.
+    last_bd: Option<bool>,
+    last_scene_on: Option<bool>,
+    last_remote_on: Option<bool>,
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread, where the mechanics tick.
 unsafe impl Send for State {}
@@ -364,15 +369,20 @@ fn scene_camera_position(si: &Handle) -> Option<[f32; 3]> {
     let v = fixed.map(|b| b as f32 / 131072.0);
     (v[0].abs() + v[1].abs() + v[2].abs() > 1.0).then_some(v)
 }
-fn publish_braindance(s: &mut State, p: &Handle, dt: f64) {
+fn publish_braindance(s: &mut State, p: &Handle, controlled: &Handle, dt: f64) {
     let bd = m::<bool>(&scriptable_system("BraindanceSystem"), "GetIsInBraindance", &[]).unwrap_or(false);
-    native("VRInBraindance", &[Value::Int32(i32::from(bd))]);
+    // A braindance is a 500 ms lease, renewed every frame; its end is sent once.
+    if bd || s.last_bd != Some(false) {
+        native("VRInBraindance", &[Value::Int32(i32::from(bd))]);
+        s.last_bd = Some(bd);
+    }
     let mut on = bd;
     let tier = if p.is_null() { -1 } else { scene_tier(p) };
-    let active_fov = m::<f32>(&super::game_system("GetCameraSystem"), "GetActiveCameraFOV", &[]).unwrap_or(0.0);
-    let comp_fov = m::<f32>(&h(p, "GetFPPCameraComponent", &[]), "GetFOV", &[]).unwrap_or(0.0);
+    let takeover = !controlled.is_null();
+    // The fovs only where they are used: the scene latch (tier 2+), a takeover's fov, the braindance's.
+    let active_fov = if tier >= 2 || takeover || bd { m::<f32>(&super::game_system("GetCameraSystem"), "GetActiveCameraFOV", &[]).unwrap_or(0.0) } else { 0.0 };
+    let comp_fov = if tier >= 2 { m::<f32>(&h(p, "GetFPPCameraComponent", &[]), "GetFOV", &[]).unwrap_or(0.0) } else { 0.0 };
     let mismatch = active_fov > 1.0 && comp_fov > 1.0 && (active_fov - comp_fov).abs() > 2.0;
-    let takeover = !h(&scriptable_system("TakeOverControlSystem"), "GetControlledObject", &[]).is_null();
     let blocked = takeover && !SCENE_IN_TAKEOVER.load(Ordering::Relaxed);
     let scene_cam = tier >= 2 && scene_camera_position(&scene_interface()).is_some();
     if scene_cam {
@@ -397,11 +407,20 @@ fn publish_braindance(s: &mut State, p: &Handle, dt: f64) {
         native("VRBdSceneFov", &[Value::Float(active_fov)]);
     }
     let no_scene = [Value::Int32(0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(1.0)];
+    // The braindance path can latch a lens of its own: VRRemoteCamera(0)'s release runs every frame while it is on
+    // and once after it ends, as before; only steady gameplay sends it once.
+    if bd || s.last_scene_on != Some(false) {
+        s.last_remote_on = None;
+    }
     if !on {
-        native("VRBraindance", &[Value::Int32(0), Value::Float(0.0)]);
-        native("VRSceneCamera", &no_scene);
+        if s.last_scene_on != Some(false) {
+            native("VRBraindance", &[Value::Int32(0), Value::Float(0.0)]);
+            native("VRSceneCamera", &no_scene);
+            s.last_scene_on = Some(false);
+        }
         return;
     }
+    s.last_scene_on = Some(true);
     // The live player's camera (the replacer carries one named `camera` too).
     match m::<[[f32; 4]; 4]>(&h(p, "FindComponentByName", &[Value::U64(CName::hashed("camera").0)]), "GetLocalToWorld", &[]) {
         Ok(l2w) => native("VRPlayerCamera", &[Value::Int32(1), Value::Float(l2w[3][0]), Value::Float(l2w[3][1]), Value::Float(l2w[3][2])]),
@@ -507,8 +526,7 @@ fn hold_lens_fov(s: &mut State, p: &Handle) {
         unsafe { *f = want };
     }
 }
-fn publish_remote_camera(s: &mut State, p: &Handle) {
-    let obj = h(&scriptable_system("TakeOverControlSystem"), "GetControlledObject", &[]);
+fn publish_remote_camera(s: &mut State, p: &Handle, obj: &Handle) {
     if obj.is_null() {
         if s.ctx_av {
             devcam_apply(s, false);
@@ -516,7 +534,10 @@ fn publish_remote_camera(s: &mut State, p: &Handle) {
         // Item #15 (Riders on the Storm drone return UAF): disarm g_patchFast and release lens/takeover globals
         // BEFORE dropping `s.dev_cam` so no render/camera thread can dereference the freed drone component!
         CONTEXT.store(0, Ordering::Relaxed);
-        native("VRRemoteCamera", &[Value::Int32(0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)]);
+        if s.last_remote_on != Some(false) {
+            native("VRRemoteCamera", &[Value::Int32(0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)]);
+            s.last_remote_on = Some(false);
+        }
         if s.last_entity.take().is_some() {
             set_takeover_entity(0);
         }
@@ -525,8 +546,9 @@ fn publish_remote_camera(s: &mut State, p: &Handle) {
         s.dev_cam = Handle::null();
         return;
     }
+    s.last_remote_on = Some(true);
     // The framing belongs to the mount: a class with "AV" in it (vehicleAVBaseObject) is the AV turret.
-    let av = class_name(&obj).contains("AV");
+    let av = class_name(obj).contains("AV");
     if av != s.ctx_av {
         devcam_apply(s, av);
     }
@@ -537,7 +559,7 @@ fn publish_remote_camera(s: &mut State, p: &Handle) {
         s.dev_cam = Handle::null();
         // The lens by name first (a SurveillanceCamera carries a virtualcamera and a cameraComponent), then by class.
         let mut any = Handle::null();
-        for c in crate::engine_objects::entity_components(&obj) {
+        for c in crate::engine_objects::entity_components(obj) {
             if !class_name(&c).contains("CameraComponent") {
                 continue;
             }
@@ -555,14 +577,14 @@ fn publish_remote_camera(s: &mut State, p: &Handle) {
     }
     let lens = m::<[[f32; 4]; 4]>(&s.dev_cam, "GetLocalToWorld", &[]).ok().map(|l2w| [l2w[3][0], l2w[3][1], l2w[3][2]]);
     // The identity, not the place: the entity id, when it changes.
-    if let Ok(id) = m::<u64>(&obj, "GetEntityID", &[]) {
+    if let Ok(id) = m::<u64>(obj, "GetEntityID", &[]) {
         if s.last_entity != Some(id) {
             set_takeover_entity(id);
             s.last_entity = Some(id);
         }
     }
     hold_lens_fov(s, p);
-    let at = lens.or_else(|| m::<[f32; 4]>(&obj, "GetWorldPosition", &[]).ok().map(|v| [v[0], v[1], v[2]]));
+    let at = lens.or_else(|| m::<[f32; 4]>(obj, "GetWorldPosition", &[]).ok().map(|v| [v[0], v[1], v[2]]));
     match at {
         Some(v) => native("VRRemoteCamera", &[Value::Int32(1), Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2])]),
         None => native("VRRemoteCamera", &[Value::Int32(0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)]),
@@ -690,6 +712,9 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         last_entity: None,
         latched: false,
         scene_cam_lost: 0.0,
+        last_bd: None,
+        last_scene_on: None,
+        last_remote_on: None,
     });
     match ATTACHED.swap(-1, Ordering::Relaxed) {
         1 => {
@@ -702,8 +727,10 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     }
     let p = player();
     publish_ui_popup(s, &p, dt);
-    publish_braindance(s, &p, dt);
-    publish_remote_camera(s, &p);
+    let controlled = h(&scriptable_system("TakeOverControlSystem"), "GetControlledObject", &[]);
+    publish_braindance(s, &p, &controlled, dt);
+    publish_remote_camera(s, &p, &controlled);
+    drop(controlled);
     s.cleanup_time += dt;
     // PR #364 audit fix: clamp dt so a single >2s post-load hitch cannot satisfy the 2.0s settle in one frame.
     s.stand_settle += dt.min(0.1);
@@ -824,6 +851,7 @@ pub(in crate::mechanics) fn detach() {
     let old = {
         let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
         g.as_mut().map(|s| {
+            (s.last_bd, s.last_scene_on, s.last_remote_on) = (None, None, None);
             (
                 std::mem::replace(&mut s.notif, Handle::null()),
                 std::mem::replace(&mut s.notif_window, Handle::null()),

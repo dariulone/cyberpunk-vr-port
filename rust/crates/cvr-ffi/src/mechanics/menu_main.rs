@@ -1803,7 +1803,8 @@ fn tick(m: &mut Menu, dt: f64) {
     }
 }
 fn fbt(m: &mut Menu) {
-    let on = sp::native::<i32>("VRFbtCalibrating", &[]) == Some(1);
+    // VRFbtCalibrating's own answer, without the script call.
+    let on = cvr_render::fbt_calibration::cvr_cpp_fbt_calibrating();
     if on && m.open {
         close(m);
     }

@@ -14,6 +14,7 @@ use crate::script_hooks::{Call, Sig};
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::Handle;
 use std::sync::Mutex;
+use std::time::Instant;
 
 fn shared(i: i32) -> f32 {
     super::belt::shared(i)
@@ -70,7 +71,15 @@ struct State {
     launcher_pending: f64,
     /// The guard listening to the player's input, and the player it listens to.
     guard: Option<(Handle, Handle)>,
+    /// Whether B can draw an arm cyberware, as last read from the equipment, and when.
+    cache: Option<Cache>,
 }
+struct Cache {
+    eligible: bool,
+    at: Instant,
+}
+/// How long the equipment's answer is trusted while B is not pressed; the player's detach drops it at once.
+const CACHE_SECS: f64 = 0.75;
 // SAFETY: the game thread's alone (the mechanics' frame and the player's detach hook).
 unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -92,19 +101,27 @@ fn set_input_guard(s: &mut State, pl: &Handle, enabled: bool) {
     }
 }
 fn detach(s: &mut State) {
-    if let Some((guard, pl)) = s.guard.take() {
+    unregister(s.guard.take());
+}
+fn unregister(guard: Option<(Handle, Handle)>) {
+    if let Some((guard, pl)) = guard {
         if !pl.is_null() {
             rt::call(&pl, "UnregisterInputListener", &[A::H(&guard)]);
         }
     }
     *CAPTURED.lock().unwrap_or_else(|p| p.into_inner()) = [false; 2];
 }
-/// PlayerPuppet.OnDetach (game_hooks.rs): the guard goes with the player.
+/// PlayerPuppet.OnDetach (game_hooks.rs) and the session's end: the guard goes with the player, unregistered and
+/// dropped once the lock is released.
 pub(in crate::mechanics) fn player_detach() {
-    let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(s) = g.as_mut() {
-        detach(s);
-    }
+    let guard = {
+        let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        g.as_mut().and_then(|s| {
+            s.cache = None;
+            s.guard.take()
+        })
+    };
+    unregister(guard);
 }
 /// PlayerPuppet.VRArmBLauncherAllowed: no status effect forbidding weapons, arms or combat, the RB hotkey free.
 pub(in crate::mechanics) fn launcher_allowed(pl: &Handle) -> bool {
@@ -128,6 +145,15 @@ fn same(a: &[u64; 2], b: &[u64; 2]) -> bool {
 
 fn update(s: &mut State, dt: f64) {
     s.cooldown = (s.cooldown - dt).max(0.0);
+    let down = shared(157) > 0.5;
+    // No press and no launcher request running: the cached answer stands, no script call made.
+    if s.launcher_pending == 0.0 && !(down && !s.previous_down) {
+        if let Some(c) = s.cache.as_ref().filter(|c| c.at.elapsed().as_secs_f64() < CACHE_SECS) {
+            s.previous_down = !c.eligible || shared(31) != 0.0 || shared(164) != 0.0 || down;
+            return;
+        }
+    }
+    s.cache = None;
     let pl = super::belt::player();
     if pl.is_null() {
         s.previous_down = true;
@@ -144,6 +170,7 @@ fn update(s: &mut State, dt: f64) {
     let guard_off = |s: &mut State| {
         set_input_guard(s, &pl, false);
         s.previous_down = true;
+        s.cache = Some(Cache { eligible: false, at: Instant::now() });
     };
     if data.is_null() {
         guard_off(s);
@@ -161,11 +188,11 @@ fn update(s: &mut State, dt: f64) {
         return;
     }
     set_input_guard(s, &pl, true);
+    s.cache = Some(Cache { eligible: true, at: Instant::now() });
     if shared(31) != 0.0 || shared(164) != 0.0 {
         s.previous_down = true;
         return;
     }
-    let down = shared(157) > 0.5;
     let pressed = down && !s.previous_down;
     s.previous_down = down;
     if !pressed || s.cooldown > 0.0 {
@@ -210,7 +237,7 @@ fn update(s: &mut State, dt: f64) {
 
 pub(super) fn tick(dt: f32) {
     let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    let s = g.get_or_insert_with(|| State { previous_down: true, cooldown: 0.0, launcher_pending: 0.0, guard: None });
+    let s = g.get_or_insert_with(|| State { previous_down: true, cooldown: 0.0, launcher_pending: 0.0, guard: None, cache: None });
     update(s, f64::from(dt));
 }
 pub(super) fn shutdown() {
