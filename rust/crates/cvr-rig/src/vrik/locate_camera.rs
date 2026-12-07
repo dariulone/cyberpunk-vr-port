@@ -977,6 +977,8 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             let current_taken = resume_offset(cvr_roomscale_player_identity(), xr_pose.origin_serial);
             let (veh_w, veh_off, veh_taken) = veh_cam_blend_step(g_isInVehicle, veh_state == 4 || veh_state == 7, raw_veh_off, current_taken);
             let on_foot_w = 1.0 - veh_w;
+            // The on-foot head offset fades out in a seat (the vehicle's own offsets take over there).
+            let manual = [offsets[0] * on_foot_w, offsets[1] * on_foot_w, offsets[2] * on_foot_w];
             let cam_bake = [raw_cam_bake[0] * on_foot_w, raw_cam_bake[1] * on_foot_w, raw_cam_bake[2] * on_foot_w];
             let mut eye_bake = [0.0f32; 3];
             if !sh.is_null() {
@@ -984,13 +986,13 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                     eye_bake = [*sh.add(116) * on_foot_w, *sh.add(117) * on_foot_w, *sh.add(118) * on_foot_w];
                 }
                 for i in 0..3 {
-                    *sh.add(120 + i) = offsets[i] + cam_bake[i] + eye_bake[i] + veh_off[i];
+                    *sh.add(120 + i) = manual[i] + cam_bake[i] + eye_bake[i] + veh_off[i];
                 }
                 *sh.add(123) = 1.0;
             }
-            let mut local_right = xr_pose.pos[0] * pos_scale + (offsets[0] + cam_bake[0] + eye_bake[0] + veh_off[0]);
-            let mut local_forward = -xr_pose.pos[2] * pos_scale + (offsets[1] + cam_bake[1] + eye_bake[1] + veh_off[1]);
-            let local_up = xr_pose.pos[1] * pos_scale + (offsets[2] + cam_bake[2] + eye_bake[2] + veh_off[2]);
+            let mut local_right = xr_pose.pos[0] * pos_scale + (manual[0] + cam_bake[0] + eye_bake[0] + veh_off[0]);
+            let mut local_forward = -xr_pose.pos[2] * pos_scale + (manual[1] + cam_bake[1] + eye_bake[1] + veh_off[1]);
+            let local_up = xr_pose.pos[1] * pos_scale + (manual[2] + cam_bake[2] + eye_bake[2] + veh_off[2]);
             // THE HEAD IS ROTATED BY THE VIEW'S HEADING, NOT THE BODY'S.
             let mut flat_yaw = atan2(-body_fwd_x, body_fwd_y);
             if CyberpunkVR_ViewYawFromEngine != 0 && CyberpunkVR_EngineBodyYawValid != 0 && !g_isInVehicle {
@@ -1007,16 +1009,10 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             if g_isInVehicle && CyberpunkVR_VehicleAnchorFromViewYaw != 0 && core::ptr::read_volatile(&raw const g_viewYawUsedValid) != 0 {
                 flat_yaw = core::ptr::read_volatile(&raw const g_viewYawUsedRad);
             }
-            // Smoothly blend `manual` (`offsets`) between `tracking_offset` (rotated by `veh_taken`, weight `veh_w`)
-            // and `model_offset` (weight `1 - veh_w`) across vehicle exit so `g_isInVehicle: true -> false` never
-            // flips the anchor frame of `manual` or drops `veh_taken` rotation on `veh_off` (Bug #15-E).
-            let manual_for_recipe = if g_isInVehicle {
-                av(offsets[0], offsets[1], offsets[2])
-            } else {
-                av(offsets[0] * on_foot_w, offsets[1] * on_foot_w, offsets[2] * on_foot_w)
-            };
+            // `manual` already fades with `on_foot_w`; across vehicle exit `veh_off` keeps its `veh_taken` rotation
+            // in `tracking_offset` until `veh_w` reaches 0 (Bug #15-E).
             let mut anchor = make_anchor_recipe(
-                manual_for_recipe,
+                av(manual[0], manual[1], manual[2]),
                 av(veh_off[0], veh_off[1], veh_off[2]),
                 av(cam_bake[0] + eye_bake[0], cam_bake[1] + eye_bake[1], cam_bake[2] + eye_bake[2]),
                 g_isInVehicle,
@@ -1034,11 +1030,7 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                     anchor.tracking_offset = rotate_anchor_yaw(anchor.tracking_offset, veh_taken);
                 }
             } else if veh_w > 1e-4 {
-                let veh_part = av(
-                    offsets[0] * veh_w + veh_off[0],
-                    offsets[1] * veh_w + veh_off[1],
-                    offsets[2] * veh_w + veh_off[2],
-                );
+                let veh_part = av(veh_off[0], veh_off[1], veh_off[2]);
                 let veh_part = if veh_taken.abs() > 1e-6 { rotate_anchor_yaw(veh_part, veh_taken) } else { veh_part };
                 anchor.tracking_offset.x += veh_part.x;
                 anchor.tracking_offset.y += veh_part.y;

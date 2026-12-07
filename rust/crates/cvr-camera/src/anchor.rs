@@ -42,7 +42,7 @@ pub fn neck_camera_offset(neutral_neck: AnchorVector, eye_height: f32, reference
     av(
         neutral_neck.x - reference_camera.x,
         neutral_neck.y + (if female { NECK_CAMERA_AHEAD_FEMALE } else { NECK_CAMERA_AHEAD_MALE }) - reference_camera.y,
-        eye_height + 0.10 - reference_camera.z,
+        eye_height - reference_camera.z,
     )
 }
 pub fn neck_camera_eye_offset(neutral_neck: AnchorVector, neutral_eyes: AnchorVector, female: bool) -> AnchorVector {

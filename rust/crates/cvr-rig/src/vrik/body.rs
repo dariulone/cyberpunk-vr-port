@@ -1463,6 +1463,8 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         if squat_drop > 0.7 {
             squat_drop = 0.7;
         }
+        // OpenXR metres to the game's
+        squat_drop *= super::camera_math::cvr_camera_world_scale();
     }
     // Squat deadzone (2 cm) + EMA (alpha 0.25), shared with the arm anchor through s_vrSharedSquatDrop.
     {

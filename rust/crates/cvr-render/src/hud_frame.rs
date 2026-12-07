@@ -155,6 +155,17 @@ fn canvas_size(f: &CanvasFrame) -> (u32, u32) {
     })
 }
 
+/// A game-metre depth in tracking metres: the eyes' separation is scaled by the world, IPD and stereo scales, so
+/// a surface's stereo depth is its game depth over them. 0 (none) and the far sentinel pass through.
+fn to_tracking_depth(depth: f32) -> f32 {
+    if !(depth > 0.0 && depth < 99.0) {
+        return depth;
+    }
+    let positive = |s: f32| if s > 0.0 { s } else { 1.0 };
+    let scale = cvr_camera::world_scale::world_scale(lc!(xrWorldScale)) * positive(lc!(xrIpdScale)) * positive(lc!(xrStereoScale));
+    depth / scale.clamp(0.25, 4.0)
+}
+
 /// The frame's panels placed against `head` (the pose the picture is drawn for, or seen at), and each channel's game
 /// slots told whether the panel carries it. `finished`: only canvases the game's queue is done with (a reader on
 /// another queue).
@@ -174,8 +185,8 @@ fn plan(head: &xr::Posef, finished: bool) -> Plan {
         time_ns: (cvr_xr::tracking::now_ms() * 1.0e6) as i64,
         body_yaw,
         gaze_y: cvr_xr::gaze::read().0,
-        interaction_depth: cvr_xr::hud_natives::interaction_target_depth(tick),
-        clearance: cvr_xr::hud_natives::clearance_published(tick),
+        interaction_depth: to_tracking_depth(cvr_xr::hud_natives::interaction_target_depth(tick)),
+        clearance: to_tracking_depth(cvr_xr::hud_natives::clearance_published(tick)),
         hands: core::array::from_fn(|h| {
             let mut hand = cvr_xr::tracking::HeadPose::EMPTY;
             // SAFETY: a local pose.

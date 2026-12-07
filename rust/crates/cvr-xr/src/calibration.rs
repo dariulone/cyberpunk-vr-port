@@ -192,7 +192,7 @@ static SAMPLING: Mutex<Sampling> = Mutex::new(Sampling {
 pub extern "C" fn cvr_xr_ensure_calib_defaults() {
     let c = &SHARED.calib;
     if c[0].load() == 0.0 && c[1].load() == 0.0 && c[9].load() == 0.0 {
-        let defaults = [1.05, 1.06, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+        let defaults = [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
         for (i, v) in defaults.into_iter().enumerate() {
             c[i].store(v);
         }
@@ -462,6 +462,9 @@ pub extern "C" fn cvr_xr_apply_user_height(meters: f32) {
     let height = clamp(meters, body::MIN_HEIGHT, body::MAX_HEIGHT);
     let b = body::from_height(height);
     cvr_xr_ensure_calib_defaults();
+    // The reach scale stays neutral: the bones follow the arm length below.
+    let c = &SHARED.calib;
+    set_hand_calib(core::array::from_fn(|i| if i < 2 { 1.0 } else { c[i].load() }));
     // Which way is right: what the last T-pose found (swapped controllers), else the runtime's +X.
     let right = if SHARED.calib_ext[0].load() < 0.0 { -1.0 } else { 1.0 };
     let half = clamp(b.shoulder_half_width, 0.10, 0.20);
@@ -636,10 +639,10 @@ fn migrate(l: &mut Loaded, version: i32, camera_version: i32, wrist: &[f32; 6], 
     }
     if version < 3 {
         if l.calib[0] < 0.90 || l.calib[0] > 1.25 {
-            l.calib[0] = 1.05;
+            l.calib[0] = 1.0;
         }
         if l.calib[1] < 0.90 || l.calib[1] > 1.25 {
-            l.calib[1] = 1.06;
+            l.calib[1] = 1.0;
         }
         let mut shoulder_y = if l.ext[1] > l.ext[4] { l.ext[1] } else { l.ext[4] };
         if shoulder_y > -0.12 {
@@ -711,7 +714,7 @@ mod tests {
     fn an_old_file_is_migrated() {
         let mut l = Loaded { calib: [2.0, 0.5, 0.3, 0.3, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], ext: [0.1, -0.05, 0.0, -0.1, -0.4, 0.0], camera: [0.2, 0.2, 0.2] };
         migrate(&mut l, 1, 0, &[10.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[true, false, false, false, false, false]);
-        assert_eq!(&l.calib[..4], &[1.05, 1.06, 0.0, 0.0]);
+        assert_eq!(&l.calib[..4], &[1.0, 1.0, 0.0, 0.0]);
         assert_eq!(l.calib[8], 10.0, "absolute before version 4");
         assert_eq!((l.ext[1], l.ext[4]), (-0.12, -0.12));
         assert_eq!(l.camera, [0.0; 3]);
@@ -749,8 +752,8 @@ pub extern "C" fn cvr_xr_frame_loop_startup() {
     log!("OpenXRManager: Inline frame pump started.\n");
     if !cvr_xr_load_calibration() {
         let c = &SHARED.calib;
-        c[0].store(1.05);
-        c[1].store(1.06);
+        c[0].store(1.0);
+        c[1].store(1.0);
         c[4].store(1.0);
         c[5].store(1.0);
         for (i, v) in WRIST_BASE.into_iter().enumerate() {

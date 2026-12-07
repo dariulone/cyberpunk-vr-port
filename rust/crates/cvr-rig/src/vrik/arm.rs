@@ -255,7 +255,7 @@ pub unsafe extern "C" fn VRIK_SolveArm(
     }
     {
         let ual = if isLeft { g_VRUserArmLenL } else { g_VRUserArmLenR };
-        let calib_half = if ual >= 0.45 { ual * 0.5 } else { 0.0 };
+        let calib_half = if ual >= 0.45 { ual * 0.5 * super::camera_math::cvr_camera_world_scale() } else { 0.0 };
         up_len = if calib_half > 0.0 { calib_half } else { arm.rest_up_len[side_j] };
         fore_len = if calib_half > 0.0 { calib_half } else { arm.rest_fore_len[side_j] };
     }
@@ -1254,8 +1254,8 @@ pub unsafe extern "C" fn VRIK_ScaleArmBonesFromRest(
     handIdx: i32,
     userArmLen: f32,
 ) {
-    // (two comparisons, as the C++: a NaN passes them)
-    if userArmLen < 0.45 || userArmLen > 0.85 {
+    // Already world-scaled; the raw arm is range-checked by the caller.
+    if !(0.30..=1.20).contains(&userArmLen) {
         return;
     }
     let (mut fore_rest, mut hand_rest) = (ZERO3, ZERO3);
