@@ -1051,8 +1051,10 @@ impl Blit {
             list.SetPipelineState(&pso);
             list.SetGraphicsRoot32BitConstants(0, 8, k.as_ptr() as *const c_void, 0);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            let key = format!("color_blit.dot format {}", st.color_format.0);
-            st.take(list, &key, |r| r.dot.clone(), &pso, rtv_cpu);
+            if crate::shader_ab::enabled() {
+                let key = format!("color_blit.dot format {}", st.color_format.0);
+                st.take(list, &key, |r| r.dot.clone(), &pso, rtv_cpu);
+            }
             list.DrawInstanced(4, 1, 0, 0);
         }
         true
@@ -1075,8 +1077,10 @@ impl Blit {
             list.SetGraphicsRootDescriptorTable(0, srv_gpu);
             list.SetGraphicsRoot32BitConstants(1, 4, uv.as_ptr() as *const c_void, 0);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            let (key, pso) = (format!("color_blit.blit format {}", st.color_format.0), st.pso.clone());
-            st.take(list, &key, |r| Some(r.pso.clone()), &pso, rtv_cpu);
+            if crate::shader_ab::enabled() {
+                let (key, pso) = (format!("color_blit.blit format {}", st.color_format.0), st.pso.clone());
+                st.take(list, &key, |r| Some(r.pso.clone()), &pso, rtv_cpu);
+            }
             list.DrawInstanced(4, 1, 0, 0);
         }
         true
@@ -1150,8 +1154,10 @@ impl Blit {
             list.SetGraphicsRootConstantBufferView(3, hud_cb.GetGPUVirtualAddress());
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             st.hud_calls = st.hud_calls.wrapping_add(1);
-            let key = format!("color_blit.hud call parity {} format {}", st.hud_calls % 2, st.color_format.0);
-            st.take(list, &key, |r| r.hud.clone(), &pso, rtv_cpu);
+            if crate::shader_ab::enabled() {
+                let key = format!("color_blit.hud call parity {} format {}", st.hud_calls % 2, st.color_format.0);
+                st.take(list, &key, |r| r.hud.clone(), &pso, rtv_cpu);
+            }
             list.DrawInstanced(4, 1, 0, 0);
         }
         true
@@ -1245,17 +1251,19 @@ impl Blit {
             ];
             list.SetGraphicsRoot32BitConstants(2, 4, filter.as_ptr() as *const c_void, 0);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            let key = format!("color_blit.overlay mode {mode} blur {blur_axis} format {}", st.color_format.0);
-            let pick_ref = move |r: &Reference| match mode {
-                1 => Some(r.pso.clone()),
-                4 => r.overlay_copy.clone(),
-                2 if r.overlay_add.is_some() => r.overlay_add.clone(),
-                3 if r.overlay_straight.is_some() => r.overlay_straight.clone(),
-                _ => r.overlay.clone(),
-            };
-            if st.take(list, &key, pick_ref, &pso, rtv_cpu) {
-                list.RSSetViewports(&[vp]);
-                list.RSSetScissorRects(&[scissor]);
+            if crate::shader_ab::enabled() {
+                let key = format!("color_blit.overlay mode {mode} blur {blur_axis} format {}", st.color_format.0);
+                let pick_ref = move |r: &Reference| match mode {
+                    1 => Some(r.pso.clone()),
+                    4 => r.overlay_copy.clone(),
+                    2 if r.overlay_add.is_some() => r.overlay_add.clone(),
+                    3 if r.overlay_straight.is_some() => r.overlay_straight.clone(),
+                    _ => r.overlay.clone(),
+                };
+                if st.take(list, &key, pick_ref, &pso, rtv_cpu) {
+                    list.RSSetViewports(&[vp]);
+                    list.RSSetScissorRects(&[scissor]);
+                }
             }
             list.DrawInstanced(4, 1, 0, 0);
         }

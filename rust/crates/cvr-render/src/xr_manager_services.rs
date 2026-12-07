@@ -10,6 +10,8 @@ unsafe extern "C" {
     fn cvr_optics_probe_capture(device: *mut c_void, queue: *mut c_void);
     /// A HUD channel's capture with its brightness, shadow and glow (cvr-gpu's hud_panel.rs).
     fn cvr_hud_panel_capture(device: *mut c_void, queue: *mut c_void, channel: u32, style: *const [f32; 3]);
+    /// A HUD channel's slots released once the GPU passed them (cvr-gpu's hud_panel.rs).
+    fn cvr_hud_panel_shutdown(channel: u32);
 }
 
 /// The camera offset the locate camera and the present apply: the neutral neck mount plus the stored trim.
@@ -29,22 +31,41 @@ pub extern "C" fn cvr_cpp_xr_bake_camera_offset() {
 }
 
 /// The HUD channels' capture for the present (Main first, with the optics probe's capture before it; then Interaction,
-/// Basilisk, Surveillance, HitMarker and VehicleMinimap), each with the live brightness, shadow and glow.
+/// Basilisk, Surveillance, HitMarker and VehicleMinimap), each with the live brightness, shadow and glow. With the HUD
+/// panel off only the optics probe captures: the channels are shut down a few frames later (their last captures
+/// retired by then), to be made again when the panel comes back.
 ///
 /// # Safety
 /// The game's device and queue.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_cpp_xr_hud_capture(device: *mut c_void, queue: *mut c_void) {
-    for channel in 0..6u32 {
-        // SAFETY: the game's device and queue; the live controls block, alive for the process.
-        unsafe {
-            if channel == 0 {
-                cvr_optics_probe_capture(device, queue);
-            }
-            let controls = &*cvr_settings::live_controls_block::block();
-            let style = [controls.xrHudBrightness, controls.xrHudShadow, controls.xrHudGlow];
-            cvr_hud_panel_capture(device, queue, channel, &style);
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    /// Frames after the panel went off before the channels are shut down.
+    const GRACE: u32 = 8;
+    static OFF_FRAMES: AtomicU32 = AtomicU32::new(0);
+    // SAFETY: the game's device and queue.
+    unsafe { cvr_optics_probe_capture(device, queue) };
+    // SAFETY: the live controls block, alive for the process.
+    let controls = unsafe { &*cvr_settings::live_controls_block::block() };
+    if controls.xrHudPanel == 0 {
+        let off = OFF_FRAMES.load(Relaxed);
+        if off <= GRACE {
+            OFF_FRAMES.store(off + 1, Relaxed);
         }
+        if off == GRACE {
+            for channel in 0..6u32 {
+                // SAFETY: a channel's shutdown, which keeps whatever the GPU has not passed.
+                unsafe { cvr_hud_panel_shutdown(channel) };
+            }
+        }
+        return;
+    } else {
+        OFF_FRAMES.store(0, Relaxed);
+    }
+    let style = [controls.xrHudBrightness, controls.xrHudShadow, controls.xrHudGlow];
+    for channel in 0..6u32 {
+        // SAFETY: the game's device and queue.
+        unsafe { cvr_hud_panel_capture(device, queue, channel, &style) };
     }
 }
 

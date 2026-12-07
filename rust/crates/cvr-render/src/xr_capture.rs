@@ -814,7 +814,7 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
     let mut window: *mut c_void = core::ptr::null_mut();
     {
         let _scope = Scope::new(s.profile, STAGE_CAPTURE_MAIN);
-        let barriers = vec![
+        let barriers = [
             transition(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
             transition(snapshot, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
         ];

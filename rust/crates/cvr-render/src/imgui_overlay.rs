@@ -224,7 +224,13 @@ struct Overlay {
     eye_rtv_slot: u32,
     frames: Vec<FrameContext>,
     draw_data_submitted: bool,
+    /// The backend's upload ring (one slot per RenderDrawData, `ring_len` of them; 0 when untracked): the overlay fence
+    /// value that covers each slot's last use (the next own submission's for a draw recorded into another list).
+    ring_fences: [u64; RING_MAX],
+    ring_len: usize,
+    ring_calls: usize,
 }
+const RING_MAX: usize = 64;
 static OVERLAY: Mutex<Overlay> = Mutex::new(Overlay {
     device: None,
     queue: None,
@@ -246,6 +252,9 @@ static OVERLAY: Mutex<Overlay> = Mutex::new(Overlay {
     eye_rtv_slot: 0,
     frames: Vec::new(),
     draw_data_submitted: false,
+    ring_fences: [0; RING_MAX],
+    ring_len: 0,
+    ring_calls: 0,
 });
 fn overlay() -> MutexGuard<'static, Overlay> {
     OVERLAY.lock().unwrap_or_else(|e| e.into_inner())
@@ -705,6 +714,17 @@ impl Overlay {
     fn event(&self) -> HANDLE {
         HANDLE(self.fence_event as *mut c_void)
     }
+    /// A RenderDrawData about to take the backend's next ring slot, covered by the next own submission's value.
+    fn ring_note(&mut self) {
+        if self.ring_len != 0 {
+            self.ring_fences[self.ring_calls % self.ring_len] = self.fence_value + 1;
+            self.ring_calls += 1;
+        }
+    }
+    /// The value covering the last use of the ring slot the next RenderDrawData takes (never past the last signal).
+    fn ring_owner(&self) -> u64 {
+        self.ring_fences[self.ring_calls % self.ring_len].min(self.fence_value)
+    }
     /// A bounded wait on an already-signalled value: on the Present thread a lost fence must degrade into a dropped
     /// overlay frame, not a hung game.
     fn wait_for_fence(&self, target: u64, timeout_ms: u32, reason: &CStr) -> bool {
@@ -809,6 +829,7 @@ impl Overlay {
             IMGUI_INITIALIZED.store(false, Release);
         }
         self.srv_heap = None;
+        self.ring_len = 0;
         self.eye_rtv_heap = None;
         self.eye_rtv_stride = 0;
         self.eye_rtv_slot = 0;
@@ -964,6 +985,9 @@ impl Overlay {
                     self.shutdown();
                     return false;
                 }
+                self.ring_fences = [0; RING_MAX];
+                self.ring_len = if frames as usize <= RING_MAX { frames as usize } else { 0 };
+                self.ring_calls = 0;
                 match device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) {
                     Ok(f) => self.fence = Some(f),
                     Err(_) => {
@@ -1290,10 +1314,15 @@ pub unsafe extern "C" fn cvr_overlay_render(swap_chain: *mut c_void) {
         }
 
         // The DX12 backend writes its upload ring in RenderDrawData: wait before that, and before resetting the
-        // allocator, only when there is work to submit.
-        let owned = o.frames[frame_index]
-            .fence_value
-            .max(o.previous_overlay_fence_value);
+        // allocator, only when there is work to submit. Into the backbuffer, the slot's own allocator and the ring
+        // slot this draw takes are enough; the canvas and Stable pacing wait for the previous submission.
+        let owned = if vr_canvas.is_none() && g!(CyberpunkVR_OverlaySkipEmpty) != 0 && o.ring_len != 0 {
+            o.frames[frame_index].fence_value.max(o.ring_owner())
+        } else {
+            o.frames[frame_index]
+                .fence_value
+                .max(o.previous_overlay_fence_value)
+        };
         if !o.wait_for_fence(owned, 100, c"overlay frame ownership") {
             return;
         }
@@ -1325,6 +1354,7 @@ pub unsafe extern "C" fn cvr_overlay_render(swap_chain: *mut c_void) {
         }
         cmd_list.OMSetRenderTargets(1, Some(&draw_rtv), false, None);
         cmd_list.SetDescriptorHeaps(&[o.srv_heap.clone()]);
+        o.ring_note();
         imgui::dx12_render(draw, cmd_list.as_raw());
         cmd_list.ResourceBarrier(&[transition(
             &resource,
@@ -1444,6 +1474,7 @@ pub unsafe extern "C" fn cvr_overlay_render_desktop(_swap_chain: *mut c_void) {
                 placement.y += c.source_y as f32;
             }
         }
+        o.ring_note();
         with_desktop_draw(draw, w, h, placement, || {
             imgui::dx12_render(draw, cmd_list.as_raw())
         });
@@ -1622,6 +1653,7 @@ pub unsafe extern "C" fn cvr_overlay_record_into_target(
         if anything {
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[o.srv_heap.clone()]);
+            o.ring_note();
             imgui::dx12_render(draw, list.as_raw());
         }
         if let Some(i) = bg_index {

@@ -4,12 +4,16 @@
 //! floor that Reserve raises to the descriptor slots the engine's heaps hold; past it the least recently used entry
 //! whose resource is not pinned (the swapchain's buffers, which the engine never re-creates) is evicted.
 //!
+//! Reads share the lock and only stamp the entry's atomic use tick; the eviction order is filed by stores and
+//! re-filed lazily when an evicted candidate turns out to have been read since.
+//!
 //! The checks are tools/descriptor_cache_tests' (all but image_identity, which pairs it with the C++ pose ledger),
 //! run as this file's tests.
 #![allow(unsafe_op_in_unsafe_fn)]
 use cvr_host::fast::{FastMap, FastSet};
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,44 +22,48 @@ pub struct DescriptorTarget {
     pub width: u32,
     pub height: u32,
 }
+struct Entry {
+    target: DescriptorTarget,
+    /// The last use, written by reads under the shared lock.
+    used: AtomicU64,
+    /// The stamp `recent` files this entry under.
+    filed: u64,
+}
 struct Inner {
-    /// handle -> (target, recency stamp)
-    entries: FastMap<usize, (DescriptorTarget, u64)>,
-    /// recency stamp -> handle, oldest first
-    recent: BTreeMap<u64, usize>,
+    entries: FastMap<usize, Entry>,
+    /// (stamp, handle), oldest first; a stamp can be older than the entry's last use.
+    recent: BTreeSet<(u64, usize)>,
     pinned: FastSet<usize>,
     capacity: usize,
-    clock: u64,
-}
-impl Inner {
-    fn touch(&mut self, handle: usize) {
-        self.clock += 1;
-        let clock = self.clock;
-        if let Some(entry) = self.entries.get_mut(&handle) {
-            self.recent.remove(&entry.1);
-            entry.1 = clock;
-            self.recent.insert(clock, handle);
-        }
-    }
 }
 pub struct DescriptorCache {
-    inner: Mutex<Inner>,
+    inner: RwLock<Inner>,
+    /// Advanced by stores (under the write lock); reads stamp with its current value.
+    clock: AtomicU64,
 }
 impl DescriptorCache {
     pub fn new(capacity: usize) -> DescriptorCache {
         assert!(capacity > 0);
         DescriptorCache {
-            inner: Mutex::new(Inner {
+            inner: RwLock::new(Inner {
                 entries: cvr_host::fast::fast_map(),
-                recent: BTreeMap::new(),
+                recent: BTreeSet::new(),
                 pinned: cvr_host::fast::fast_set(),
                 capacity,
-                clock: 0,
             }),
+            clock: AtomicU64::new(0),
         }
     }
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn read_lock(&self) -> RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn lock(&self) -> RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+    fn tick(&self) -> u64 {
+        let clock = self.clock.load(Relaxed) + 1;
+        self.clock.store(clock, Relaxed);
+        clock
     }
     /// Raise the capacity to `slots` (never lower it).
     pub fn reserve(&self, slots: usize) {
@@ -65,12 +73,41 @@ impl DescriptorCache {
         }
     }
     pub fn limit(&self) -> usize {
-        self.lock().capacity
+        self.read_lock().capacity
     }
     /// The resources that are never evicted (replacing the previous set: a resized swapchain unpins its old buffers).
     pub fn pin_resources(&self, resources: &[usize]) {
         let mut i = self.lock();
         i.pinned = resources.iter().copied().filter(|&p| p != 0).collect();
+    }
+    /// The least recently used unpinned entry, removed. Entries read since they were filed are re-filed first.
+    fn evict(i: &mut Inner) -> bool {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut after: Option<(u64, usize)> = None;
+        loop {
+            let next = match after {
+                Some(k) => i.recent.range((Excluded(k), Unbounded)).next(),
+                None => i.recent.iter().next(),
+            };
+            let Some(&(stamp, h)) = next else {
+                return false;
+            };
+            let e = &i.entries[&h];
+            let used = e.used.load(Relaxed);
+            if used > stamp {
+                i.recent.remove(&(stamp, h));
+                i.recent.insert((used, h));
+                i.entries.get_mut(&h).expect("filed").filed = used;
+                continue;
+            }
+            if i.pinned.contains(&e.target.resource) {
+                after = Some((stamp, h));
+                continue;
+            }
+            i.recent.remove(&(stamp, h));
+            i.entries.remove(&h);
+            return true;
+        }
     }
     /// Publish `target` for `handle` (a null resource erases it). False when nothing evictable is left; `evicted`
     /// says whether an entry was evicted to make room.
@@ -79,46 +116,45 @@ impl DescriptorCache {
         if handle == 0 {
             return false;
         }
-        let mut i = self.lock();
+        let mut guard = self.lock();
+        let i = &mut *guard;
         if target.resource == 0 {
-            if let Some((_, stamp)) = i.entries.remove(&handle) {
-                i.recent.remove(&stamp);
+            if let Some(e) = i.entries.remove(&handle) {
+                i.recent.remove(&(e.filed, handle));
             }
             return true;
         }
-        if let Some(entry) = i.entries.get_mut(&handle) {
-            entry.0 = target;
-            i.touch(handle);
+        let clock = self.tick();
+        if let Some(e) = i.entries.get_mut(&handle) {
+            i.recent.remove(&(e.filed, handle));
+            e.target = target;
+            e.used.store(clock, Relaxed);
+            e.filed = clock;
+            i.recent.insert((clock, handle));
             return true;
         }
         if i.entries.len() >= i.capacity {
-            let victim = i
-                .recent
-                .iter()
-                .find(|(_, h)| !i.pinned.contains(&i.entries[*h].0.resource))
-                .map(|(&stamp, &h)| (stamp, h));
-            let Some((stamp, h)) = victim else {
+            if !Self::evict(i) {
                 return false;
-            };
-            i.recent.remove(&stamp);
-            i.entries.remove(&h);
+            }
             *evicted = true;
         }
-        i.clock += 1;
-        let clock = i.clock;
-        i.entries.insert(handle, (target, clock));
-        i.recent.insert(clock, handle);
+        i.entries.insert(handle, Entry { target, used: AtomicU64::new(clock), filed: clock });
+        i.recent.insert((clock, handle));
         true
     }
     /// The target `handle` names, marked as just used.
     pub fn read(&self, handle: usize) -> Option<DescriptorTarget> {
-        let mut i = self.lock();
-        let target = i.entries.get(&handle)?.0;
-        i.touch(handle);
-        Some(target)
+        let i = self.read_lock();
+        let e = i.entries.get(&handle)?;
+        let clock = self.clock.load(Relaxed);
+        if e.used.load(Relaxed) < clock {
+            e.used.store(clock, Relaxed);
+        }
+        Some(e.target)
     }
     pub fn size(&self) -> usize {
-        self.lock().entries.len()
+        self.read_lock().entries.len()
     }
 }
 
@@ -126,6 +162,11 @@ impl DescriptorCache {
 #[cfg(feature = "rust-build")]
 static RTV: std::sync::LazyLock<DescriptorCache> =
     std::sync::LazyLock::new(|| DescriptorCache::new(8192));
+/// The RTV metadata for `handle`, marked as just used.
+#[cfg(feature = "rust-build")]
+pub fn rtv_read(handle: usize) -> Option<DescriptorTarget> {
+    RTV.read(handle)
+}
 #[cfg(feature = "rust-build")]
 #[no_mangle]
 pub extern "C" fn cvr_rtv_cache_reserve(slots: usize) {
@@ -274,7 +315,7 @@ pub unsafe extern "C-unwind" fn cvr_dcache_read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+    use std::sync::atomic::{AtomicBool, AtomicU32};
     use std::sync::Arc;
 
     fn t(resource: usize, width: u32, height: u32) -> DescriptorTarget {

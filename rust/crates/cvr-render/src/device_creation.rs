@@ -641,7 +641,6 @@ unsafe extern "system" fn create_descriptor_heap(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    let ret_abs = return_address();
     cvr_count_creation(4, 0, core::ptr::null());
     let rt = rt();
     let mutation = (rt.mutation_enter)();
@@ -658,6 +657,7 @@ unsafe extern "system" fn create_descriptor_heap(
             && shader_visible
             && d.NumDescriptors >= 0x40000
         {
+            let ret_abs = return_address();
             let rva = ret_abs.wrapping_sub(exe_base());
             // SAFETY: exports of the C++ half.
             unsafe {
@@ -725,14 +725,18 @@ unsafe extern "system" fn create_committed_resource(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    let caller = return_address();
-    let start = clock();
+    // The caller's stack frame and the creation clock only for the diagnostics' counters and the census.
+    let timed = diagnostics();
+    let caller = if timed || crate::resource_census::enabled() { return_address() } else { 0 };
+    let start = if timed { clock() } else { 0 };
     // SAFETY: the original, saved before the slot was replaced.
     let hr = unsafe {
         let original: CreateCommittedFn = core::mem::transmute(ORIGINAL_COMMITTED.load(Acquire));
         original(this, hp, hf, d, st, cv, riid, out)
     };
-    count_time(12, start);
+    if timed {
+        count_time(12, start);
+    }
     // SAFETY: the caller's out pointer.
     if hr.is_ok() && !out.is_null() && unsafe { !(*out).is_null() } {
         let bytes = allocation_bytes(this, d);
@@ -764,14 +768,18 @@ unsafe extern "system" fn create_committed_resource1(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    let caller = return_address();
-    let start = clock();
+    // The caller's stack frame and the creation clock only for the diagnostics' counters and the census.
+    let timed = diagnostics();
+    let caller = if timed || crate::resource_census::enabled() { return_address() } else { 0 };
+    let start = if timed { clock() } else { 0 };
     // SAFETY: as above.
     let result = unsafe {
         let original: CreateCommitted1Fn = core::mem::transmute(ORIGINAL_COMMITTED1.load(Acquire));
         original(this, heap, flags, desc, state, clear, session, iid, out)
     };
-    count_time(12, start);
+    if timed {
+        count_time(12, start);
+    }
     // SAFETY: the caller's out pointer.
     if result.is_ok() && !out.is_null() && unsafe { !(*out).is_null() } {
         let bytes = allocation_bytes(this, desc);
@@ -802,14 +810,18 @@ unsafe extern "system" fn create_placed_resource(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    let caller = return_address();
-    let start = clock();
+    // The caller's stack frame and the creation clock only for the diagnostics' counters and the census.
+    let timed = diagnostics();
+    let caller = if timed || crate::resource_census::enabled() { return_address() } else { 0 };
+    let start = if timed { clock() } else { 0 };
     // SAFETY: as above.
     let hr = unsafe {
         let original: CreatePlacedFn = core::mem::transmute(ORIGINAL_PLACED.load(Acquire));
         original(this, heap, offset, d, st, cv, riid, out)
     };
-    count_time(13, start);
+    if timed {
+        count_time(13, start);
+    }
     // SAFETY: the caller's out pointer.
     if hr.is_ok() && !out.is_null() && unsafe { !(*out).is_null() } {
         let bytes = allocation_bytes(this, d);

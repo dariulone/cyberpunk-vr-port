@@ -454,6 +454,9 @@ pub unsafe extern "C" fn cvr_grading_optics_grade_snapshot(src: *const c_void) {
 /// The shadow setup (928 bytes at PrepareSceneRendering) per side, with the data probe on.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_grading_optics_shadow_snapshot(size: u32, src: *const c_void) {
+    if CyberpunkVR_OpticsDataProbe.load(Relaxed) == 0 || size != 928 {
+        return;
+    }
     optics_shadow_snapshot(&Thread::now(), size, src);
 }
 

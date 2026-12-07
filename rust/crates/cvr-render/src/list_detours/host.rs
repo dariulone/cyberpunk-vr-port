@@ -150,10 +150,22 @@ pub(crate) unsafe fn cvr_lh_query(op: u32, a: u64, b: u64) -> u64 {
         match op {
             0 => cvr_menu_surface_waiting() as u64,
             1 => {
+                // Cached per device (never 0: no device answers 0 and is asked again).
+                static DEVICE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+                static STEP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
                 let device = s::g_game_device;
-                windows::Win32::Graphics::Direct3D12::ID3D12Device::from_raw_borrowed(&device).map_or(0, |d| {
+                let step = STEP.load(Relaxed);
+                if step != 0 && DEVICE.load(Relaxed) == device as usize {
+                    return step;
+                }
+                let step = windows::Win32::Graphics::Direct3D12::ID3D12Device::from_raw_borrowed(&device).map_or(0, |d| {
                     d.GetDescriptorHandleIncrementSize(windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as u64
-                })
+                });
+                if step != 0 {
+                    DEVICE.store(device as usize, Relaxed);
+                    STEP.store(step, Relaxed);
+                }
+                step
             }
             2 => crate::moved_globals::g_vrcam_ctx_key.load(Relaxed),
             3 => cvr_optics_probe_stage_requested() as u64,
@@ -227,7 +239,13 @@ pub(crate) unsafe fn cvr_lh_constant_buffers(dst: *mut c_void, dst_off: u64, src
             unsafe { core::ptr::write_volatile(&raw mut CyberpunkVR_DebugFrameCb, dst as u64) };
         }
     }
-    if !dst.is_null() && !src.is_null() && (272..=4096).contains(&num_bytes) && !crate::moved_globals::g_hud_cb_from_ring.load(Acquire) {
+    // A copy into the buffer already captured changes nothing: no snapshot lock, no content check.
+    if !dst.is_null()
+        && !src.is_null()
+        && (272..=4096).contains(&num_bytes)
+        && !crate::moved_globals::g_hud_cb_from_ring.load(Acquire)
+        && s::g_hud_cb.load(Acquire) != dst
+    {
         let (w, h) = {
             let _held = s::g_hud_snap_mtx.lock();
             // SAFETY: under its lock.

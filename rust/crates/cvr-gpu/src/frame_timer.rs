@@ -8,7 +8,7 @@
 //! marker still open gets the fence signalled and the timer is dropped once the GPU passed it.
 #![allow(unsafe_op_in_unsafe_fn)]
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::cell::Cell;
 use std::sync::Mutex;
 use windows::core::Interface;
@@ -172,6 +172,7 @@ impl Timer {
         self.queue
             .ExecuteCommandLists(&[Some(slot.begin.cast().expect("a command list"))]);
         self.opened = true;
+        OPENED_QUEUE.store(self.queue.as_raw() as usize, Relaxed);
     }
     unsafe fn end(&mut self, on_frame: OnGpuFrame) {
         if !self.opened {
@@ -208,6 +209,7 @@ impl Timer {
         slot.value = self.value;
         slot.pending = true;
         self.opened = false;
+        OPENED_QUEUE.store(0, Relaxed);
         self.cursor = (cursor + 1) % SLOTS;
         self.poll(on_frame);
     }
@@ -221,6 +223,7 @@ impl Timer {
             self.value += 1;
             let _ = self.queue.Signal(&self.fence, self.value);
             self.opened = false;
+            OPENED_QUEUE.store(0, Relaxed);
         }
     }
 }
@@ -230,6 +233,8 @@ thread_local! {
 }
 static TIMER: Mutex<Option<Timer>> = Mutex::new(None);
 static TIMER_EXISTS: AtomicBool = AtomicBool::new(false);
+/// The queue whose begin marker is out (the timer's `opened`), 0 when none: a repeated begin on it is a no-op.
+static OPENED_QUEUE: AtomicUsize = AtomicUsize::new(0);
 
 /// The begin marker, before the game's commands of a frame on `queue`.
 ///
@@ -241,7 +246,7 @@ pub unsafe extern "C" fn cvr_gpu_frame_timer_before(
     metrics: MetricsEnabled,
     on_frame: OnGpuFrame,
 ) {
-    if INSIDE.get() || !metrics() {
+    if INSIDE.get() || !metrics() || (!queue.is_null() && OPENED_QUEUE.load(Relaxed) == queue as usize) {
         return;
     }
     let mut timer = TIMER.lock().unwrap_or_else(|p| p.into_inner());
@@ -259,6 +264,7 @@ pub unsafe extern "C" fn cvr_gpu_frame_timer_before(
                 return;
             }
             *timer = None;
+            OPENED_QUEUE.store(0, Relaxed);
             TIMER_EXISTS.store(false, Relaxed);
         }
     }
@@ -305,6 +311,7 @@ pub unsafe extern "C" fn cvr_gpu_frame_timer_finish(
     }
     if t.stopped && t.fence.GetCompletedValue() >= t.value {
         *timer = None;
+        OPENED_QUEUE.store(0, Relaxed);
         TIMER_EXISTS.store(false, Relaxed);
     }
     INSIDE.set(false);

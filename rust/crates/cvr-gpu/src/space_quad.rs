@@ -579,8 +579,12 @@ impl SpaceQuads {
         self.ab.poll();
         // CVR_SHADER_AB: this draw again, by the HLSL reference and by the DXIL, into the take's targets
         // an eye is its rectangle in the target (the capture's targets are a ring: their resources change each frame)
-        let key = format!("space_quad.{kind} rect {},{} format {}", target.rect.left, target.rect.top, format as u32);
-        if self.ab.wants(&key) {
+        let key = if crate::shader_ab::enabled() {
+            format!("space_quad.{kind} rect {},{} format {}", target.rect.left, target.rect.top, format as u32)
+        } else {
+            String::new()
+        };
+        if crate::shader_ab::enabled() && self.ab.wants(&key) {
             if let (Some(device), Some((_, reference)), Some((rtv, rect))) = (self.device.clone(), &self.reference, self.bound) {
                 if let (Some(r), Some(p)) = (reference.get(&format), self.pipelines.get(&format)) {
                     let (r, p) = (pick(r).clone(), pick(p).clone());

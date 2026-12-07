@@ -579,8 +579,16 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
         } else {
             cvr_vrmenu_blink_closure()
         };
-        let mut acquired_eyes = vec![false; view_count];
-        let mut acquired_depth = vec![false; view_count];
+        // On the stack for up to four views; the heap only past that.
+        let (mut eyes_stack, mut depth_stack) = ([false; 4], [false; 4]);
+        let (mut eyes_heap, mut depth_heap) = (Vec::new(), Vec::new());
+        let (acquired_eyes, acquired_depth): (&mut [bool], &mut [bool]) = if view_count <= 4 {
+            (&mut eyes_stack[..view_count], &mut depth_stack[..view_count])
+        } else {
+            eyes_heap.resize(view_count, false);
+            depth_heap.resize(view_count, false);
+            (&mut eyes_heap, &mut depth_heap)
+        };
         for v in views.iter_mut() {
             *v = core::mem::zeroed();
             v.ty = xr::StructureType::COMPOSITION_LAYER_PROJECTION_VIEW;
@@ -709,7 +717,7 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
             last_copy,
             views,
             &mut depth_infos,
-            &mut acquired_depth,
+            acquired_depth,
             &mut depth,
         );
         if !use_depth_layer {

@@ -864,19 +864,28 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
         if can_submit {
             // THE CYCLE'S COPIES AND ITS END (xr_cycle_end.rs); the views live here until the end has gone out.
             let n = view_count as usize;
-            let mut views: Vec<xr::CompositionLayerProjectionView> = vec![core::mem::zeroed(); n];
-            let swaps: Vec<EyeSwap> = s.eyes[..n]
-                .iter()
-                .map(|e| EyeSwap {
-                    handle: e.handle,
-                    images: e.images.as_ptr(),
-                    image_count: e.images.len() as u32,
-                    rtvs: e.rtvs.as_ptr(),
-                    rtv_count: e.rtvs.len() as u32,
-                    width: e.width,
-                    height: e.height,
-                })
-                .collect();
+            let swap = |e: &Eye| EyeSwap {
+                handle: e.handle,
+                images: e.images.as_ptr(),
+                image_count: e.images.len() as u32,
+                rtvs: e.rtvs.as_ptr(),
+                rtv_count: e.rtvs.len() as u32,
+                width: e.width,
+                height: e.height,
+            };
+            // On the stack for up to four views (stereo, quad views); the heap only past that.
+            let mut views_stack: [xr::CompositionLayerProjectionView; 4] = core::mem::zeroed();
+            let mut views_heap: Vec<xr::CompositionLayerProjectionView> = Vec::new();
+            let views: &mut [xr::CompositionLayerProjectionView] = if n <= 4 {
+                &mut views_stack[..n]
+            } else {
+                views_heap.resize(n, core::mem::zeroed());
+                &mut views_heap
+            };
+            let swaps_stack: [EyeSwap; 4] =
+                core::array::from_fn(|i| if i < n { swap(&s.eyes[i]) } else { core::mem::zeroed() });
+            let swaps_heap: Vec<EyeSwap> = if n <= 4 { Vec::new() } else { s.eyes[..n].iter().map(swap).collect() };
+            let swaps: &[EyeSwap] = if n <= 4 { &swaps_stack[..n] } else { &swaps_heap };
             let mut color = [0u64; 2];
             for eye in 0..2 {
                 if eye < n {

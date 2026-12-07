@@ -174,6 +174,11 @@ fn set_copy_source(source: &CopySource, previous: &mut CopySource) {
     *previous = CopySource { view: old.view, node: old.node, side: old.side };
 }
 
+/// The MAIN context last proven (by its view object) to be MAIN, as its address XOR MAIN's view object; 0 for none.
+static MAIN_SIDE_PROVEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Fast MAIN side answers the view-object call contradicted (diagnostics only).
+#[no_mangle]
+pub static CyberpunkVR_DebugMainSideFastMismatch: AtomicU64 = AtomicU64::new(0);
 /// The node dispatcher's trampoline (written by engine_hooks.rs's install).
 #[no_mangle]
 pub static cvr_node_dispatch_original: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -264,27 +269,6 @@ unsafe fn sl_view_obj(work_context: *mut u8) -> Option<usize> {
     .map(|v| v as usize)
 }
 
-/// The second view's RenderFinal2D node (the CopyToTexture the mirror copies from).
-unsafe fn is_vrcam_copy_to_texture(node: *mut usize, work_context: *mut u8, base: usize) -> bool {
-    if node.is_null() || work_context.is_null() {
-        return false;
-    }
-    let hit = (|| -> Option<bool> {
-        let ctx = code::read::<usize>(work_context as usize + 0x18)?;
-        if ctx == 0 || code::read::<u64>(ctx + 0x28)? != g_vrcam_ctx_key.load(SeqCst) {
-            return Some(false);
-        }
-        let vtable = code::read::<usize>(node as usize)?;
-        let work = code::read::<usize>(vtable + 8)?;
-        Some(work == base.wrapping_add(RENDER_FINAL2D_WORK_RVA))
-    })()
-    .unwrap_or(false);
-    if hit {
-        diag(&CyberpunkVR_DebugMirrorCopyNodeHits);
-    }
-    hit
-}
-
 /// preparation::InvokeGraphContext: the original work under the node's graph context (preparation_trace.rs) and its
 /// scene-child scope (definition tracking), both left in reverse order when the work returns.
 fn invoke_graph_context(original: usize, node: *mut usize, wc: *mut u8, args: *mut c_void) -> u8 {
@@ -327,6 +311,8 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
     let mut view_key = 0u64; // ctx+0x28: 0 = MAIN, g_vrcam_ctx_key = the second eye, else another camera
     let mut view_key_known = false; // false when the node carries no view ctx at all
     let mut pose_ctx = 0usize;
+    let mut node_work = 0usize; // the work function as read, kept when a later read faults
+    let vrcam_key = g_vrcam_ctx_key.load(Relaxed);
     let attributed = (|| -> Option<()> {
         let vtable = if node.is_null() {
             0
@@ -338,6 +324,7 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
         } else {
             0
         };
+        node_work = prof_work;
         if wc.is_null() {
             return Some(());
         }
@@ -347,7 +334,7 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
             pose_ctx = ctx;
             view_key_known = true;
         }
-        if ctx != 0 && code::read::<u64>(ctx + 0x28)? == g_vrcam_ctx_key.load(SeqCst) {
+        if ctx != 0 && view_key == vrcam_key {
             vrcam_node = true;
             // Re-asserted per node (fg_observe grants at build time, for the builder path it sees): no node of this
             // view runs before the capability and the named render-mask categories are present.
@@ -358,7 +345,7 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
             cvr_nd_share_main_render_mask(ctx);
         }
         if ctx != 0 {
-            let second = view_key == g_vrcam_ctx_key.load(SeqCst);
+            let second = view_key == vrcam_key;
             cvr_nd_sky_probe_note(ctx, second);
             cvr_nd_cloud_sel_note(ctx, second);
         }
@@ -426,7 +413,7 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
         if view_key == 0 {
             cvr_nd_node_census_add(work_rva, false);
             cvr_nd_node_census_dump();
-        } else if view_key == g_vrcam_ctx_key.load(SeqCst) {
+        } else if view_key == vrcam_key {
             cvr_nd_node_census_add(work_rva, true);
         }
     }
@@ -441,7 +428,10 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
         return CyberpunkVR_NodeCutRetVal.load(Relaxed) as u8;
     }
     // The mirror: the second view's CopyToTexture node arms the per-node capture state.
-    let mirror_copy_node = is_vrcam_copy_to_texture(node, wc, base);
+    let mirror_copy_node = vrcam_node && node_work != 0 && node_work == base.wrapping_add(RENDER_FINAL2D_WORK_RVA);
+    if mirror_copy_node {
+        diag(&CyberpunkVR_DebugMirrorCopyNodeHits);
+    }
     let p_mirror_active = tls_ptr::<bool>(Tls::MirrorCopyNodeActive);
     let p_mirror_rtv = tls_ptr::<*mut c_void>(Tls::MirrorCopyRtv);
     let p_mirror_format = tls_ptr::<DXGI_FORMAT>(Tls::MirrorCopyRtvFormat);
@@ -543,21 +533,38 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
     // anything else neither -- never MAIN.
     let p_side = tls_ptr::<i32>(Tls::ViewSide);
     let previous_view_side = *p_side;
-    *p_side = if view_key_known && view_key == g_vrcam_ctx_key.load(SeqCst) {
+    *p_side = if view_key_known && view_key == vrcam_key {
         1
     } else if view_key_known && view_key != 0 {
         -1
     } else {
         let main_obj = (*r.main_view_obj).load(Acquire);
-        let obj = if wc.is_null() {
+        // MAIN's frame-graph context already proven to carry MAIN's view object: no view-object call. Checked against
+        // the call with the diagnostics on (CyberpunkVR_DebugMainSideFastMismatch).
+        let keyed = view_key_known && main_obj != 0 && pose_ctx != 0;
+        let fast = keyed
+            && pose_ctx == crate::frame_graph::cvr_fg_main_ctx()
+            && MAIN_SIDE_PROVEN.load(Relaxed) == pose_ctx ^ main_obj;
+        if fast && !diagnostics() {
             0
         } else {
-            sl_view_obj(wc).unwrap_or(0)
-        };
-        if main_obj != 0 && obj == main_obj {
-            0
-        } else {
-            -1
+            let obj = if wc.is_null() {
+                0
+            } else {
+                sl_view_obj(wc).unwrap_or(0)
+            };
+            let side = if main_obj != 0 && obj == main_obj { 0 } else { -1 };
+            if keyed {
+                if side == 0 {
+                    MAIN_SIDE_PROVEN.store(pose_ctx ^ main_obj, Relaxed);
+                } else if MAIN_SIDE_PROVEN.load(Relaxed) == pose_ctx ^ main_obj {
+                    MAIN_SIDE_PROVEN.store(0, Relaxed);
+                }
+            }
+            if fast && side != 0 {
+                CyberpunkVR_DebugMainSideFastMismatch.fetch_add(1, Relaxed);
+            }
+            side
         }
     };
     if *p_side >= 0 {
