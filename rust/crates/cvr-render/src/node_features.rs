@@ -169,6 +169,12 @@ fn featbit_report() {
         }
     ));
 }
+/// Whether the feature test is detoured: only the probe reads it (feature 87 and the direct callers of the RVA get
+/// the same answers without it). The probe needs CVR_FEATBIT_PROBE at launch, or the export set before the install.
+pub(crate) extern "C" fn feature_bit_wanted() -> bool {
+    // SAFETY: an export.
+    std::env::var_os("CVR_FEATBIT_PROBE").is_some() || unsafe { CyberpunkVR_FeatBitProbe.load(Relaxed) } != 0
+}
 /// The per-bit feature test (sub_14033E358(work, bit)), answered by the original; with the probe on, the answers
 /// inside CyberpunkVR_FeatBitNode counted per view.
 #[no_mangle]

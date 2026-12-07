@@ -163,6 +163,19 @@ pub fn patch(queue: Queue) {
     (r.log)(text.as_ptr());
 }
 
+/// The section timers (EclTiming[3..6]) only run with the runtime diagnostics on.
+#[cfg(not(test))]
+fn timed() -> bool {
+    extern "C" {
+        static CyberpunkVR_RuntimeDiagnostics: i32;
+    }
+    // SAFETY: an export.
+    unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_RuntimeDiagnostics) != 0 }
+}
+#[cfg(test)]
+fn timed() -> bool {
+    false
+}
 fn ticks() -> u64 {
     let mut t = 0i64;
     // SAFETY: one output.
@@ -204,9 +217,11 @@ impl Drop for Order {
         }
     }
 }
-/// A slot on the dispatch's stack for one of the .cpp's move-only objects (no heap per submission).
+/// A slot on the dispatch's stack for one of the .cpp's move-only objects (no heap per submission); prepare and
+/// geometry construct into it before after consumes it, so it is left uninitialised.
 #[repr(C, align(16))]
 struct Slot([u8; SLOT_BYTES]);
+type RawSlot = core::mem::MaybeUninit<Slot>;
 pub const SLOT_BYTES: usize = 256;
 fn offset(lists: Lists, by: u32) -> Lists {
     if lists.is_null() {
@@ -293,7 +308,8 @@ pub fn execute(queue: Queue, n: u32, lists: Lists, caller: *mut c_void) {
     let Some(r) = rt() else { return };
     // SAFETY: the export.
     let timing = unsafe { &*r.timing };
-    let start = ticks();
+    let timed = timed();
+    let start = if timed { ticks() } else { 0 };
     timing[0].fetch_add(1, Relaxed);
     timing[1].fetch_add(n.into(), Relaxed);
     let Some(original) = original_execute(queue) else { return };
@@ -306,10 +322,10 @@ pub fn execute(queue: Queue, n: u32, lists: Lists, caller: *mut c_void) {
         let _image = ImageLock::new(r);
         (r.before)(queue, n, lists);
         halves::before(queue, n, lists);
-        let mut slots = [Slot([0; SLOT_BYTES]), Slot([0; SLOT_BYTES]), Slot([0; SLOT_BYTES])];
+        let mut slots = [RawSlot::uninit(), RawSlot::uninit(), RawSlot::uninit()];
         let [resources, profile, geometry] = &mut slots;
-        let mut handles = [(resources as *mut Slot).cast::<c_void>(), (profile as *mut Slot).cast::<c_void>()];
-        let geometry = (geometry as *mut Slot).cast::<c_void>();
+        let mut handles = [resources.as_mut_ptr().cast::<c_void>(), profile.as_mut_ptr().cast::<c_void>()];
+        let geometry = geometry.as_mut_ptr().cast::<c_void>();
         (r.prepare)(n, lists, &mut handles);
         halves::before_reads(queue, n, lists, caller);
         (r.before_reads)(queue, n, lists, caller);
@@ -350,20 +366,22 @@ pub fn execute(queue: Queue, n: u32, lists: Lists, caller: *mut c_void) {
                         (r.submit_prefix)(queue, n - boundary, offset(lists, boundary), order.owns);
                     }
                 }
-            } else {
+            } else if timed {
                 let driver_start = ticks();
                 timing[3].fetch_add(driver_start - start, Relaxed);
                 (r.camera_execute)(queue, n, lists, original);
                 let driver_end = ticks();
                 timing[4].fetch_add(driver_end - driver_start, Relaxed);
                 timing[5].fetch_sub(driver_end, Relaxed);
+            } else {
+                (r.camera_execute)(queue, n, lists, original);
             }
             halves::submitted_reads(queue, n - boundary, offset(lists, boundary));
             (r.submitted_reads)(queue, n - boundary, offset(lists, boundary));
         }
         (r.after)(queue, n, lists, boundary, handles[0], handles[1], geometry);
         halves::after(queue, n, lists);
-        if !serialize {
+        if timed && !serialize {
             timing[5].fetch_add(ticks(), Relaxed);
         }
     }

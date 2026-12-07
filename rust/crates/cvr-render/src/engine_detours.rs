@@ -291,7 +291,7 @@ pub extern "C" fn cvr_engine_detours_attach() {
     detour("[lighting] rect-compute sub_14206EF20", 0x206_EF20, fg::cvr_fg_rect_compute as *const (), graph[2].as_ptr().cast(), None);
     detour("[rtt] view-create sub_14048FAF4", 0x48_FAF4, fg::cvr_fg_rtt_view_create as *const (), fg::cvr_fg_rtt_view_create_original.as_ptr().cast(), None);
     let node = &crate::node_features::cvr_nd_originals;
-    detour("[featbit] per-bit feature test sub_14033E358", 0x33_E358, crate::node_features::cvr_nd_feature_bit as *const (), node[0].as_ptr().cast(), None);
+    detour("[featbit] per-bit feature test sub_14033E358", 0x33_E358, crate::node_features::cvr_nd_feature_bit as *const (), node[0].as_ptr().cast(), Some(crate::node_features::feature_bit_wanted));
     detour("[optics] render-element pass driver sub_14033DDA4", 0x33_DDA4, crate::node_features::cvr_nd_pass_driver as *const (), node[1].as_ptr().cast(), None);
     detour("[stereo] velocity stage identities", 0x10_808DC, crate::scene_velocity::cvr_scene_velocity_stage_ctor as *const (),
            crate::scene_velocity::cvr_scene_velocity_stage_original.as_ptr().cast(), None);
