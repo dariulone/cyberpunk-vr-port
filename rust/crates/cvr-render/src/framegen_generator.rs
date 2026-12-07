@@ -953,12 +953,10 @@ impl Eye {
                     READ,
                 );
         }
-        // DLAA does not need full-display-resolution depth/MV preparation for interpolation. Keep real color untouched
-        // and bound only FI's inputs.
-        if inputs.width == width && inputs.height == height {
-            self.render_width = self.render_width.min(width.div_ceil(2));
-            self.render_height = self.render_height.min(height.div_ceil(2));
-        }
+        // FI's depth and motion need no more than half the display (any upscaler, DLAA too); larger inputs go through
+        // prepare_inputs, which keeps the nearest depth of each 2x2 and its motion. The colour stays at display size.
+        self.render_width = self.render_width.min(width.div_ceil(2));
+        self.render_height = self.render_height.min(height.div_ceil(2));
         self.prepare_inputs = self.render_width != inputs.width
             || self.render_height != inputs.height
             || self.render_width != inputs.motion_width
@@ -1379,6 +1377,8 @@ struct Impl {
     consumer_fence: Option<ID3D12Fence>,
     value: u64,
     consumer_value: u64,
+    /// An eye's output was handed out since the consumer's last fence: only a submit that reads it may hold it.
+    output_read: AtomicBool,
     frequency: u64,
     root: Option<ID3D12RootSignature>,
     pipelines: [Option<ID3D12PipelineState>; 4],
@@ -2107,107 +2107,130 @@ impl Impl {
         };
         self.exec_queue.Signal(fence, self.value).is_ok()
     }
+    /// The chosen eyes' depth and motion at FI's render size: one barrier batch in, the dispatches back to back (no
+    /// shared targets), one batch out.
     unsafe fn prepare_inputs(
         &mut self,
         w: usize,
         list: &ID3D12GraphicsCommandList,
-        eye: usize,
-        inputs: &Inputs,
+        which: [bool; 2],
+        inputs: [&Inputs; 2],
     ) {
-        let Some(e) = self.eyes[eye].as_mut() else {
-            return;
+        let chosen = |eyes: &[Option<Box<Eye>>; 2], i: usize| {
+            which[i] && eyes[i].as_ref().is_some_and(|e| e.prepare_inputs)
         };
-        if !e.prepare_inputs {
+        if !chosen(&self.eyes, 0) && !chosen(&self.eyes, 1) {
             return;
         }
+        let Some(heap) = self.work[w].heap.clone() else {
+            return;
+        };
         {
-            let mut b = Vec::with_capacity(2);
-            e.prepared_depth.push_transition(&mut b, UAV);
-            e.prepared_motion.push_transition(&mut b, UAV);
+            let mut b = Vec::with_capacity(4);
+            for i in 0..2 {
+                if chosen(&self.eyes, i) {
+                    if let Some(e) = self.eyes[i].as_mut() {
+                        e.prepared_depth.push_transition(&mut b, UAV);
+                        e.prepared_motion.push_transition(&mut b, UAV);
+                    }
+                }
+            }
             if !b.is_empty() {
                 list.ResourceBarrier(&b);
             }
         }
         let device = &self.device;
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        let slot = &mut self.work[w];
-        let Some(heap) = slot.heap.clone() else {
-            return;
-        };
-        let mut cpu = heap.GetCPUDescriptorHandleForHeapStart();
-        cpu.ptr += slot.descriptors as usize * step as usize;
-        let mut gpu = heap.GetGPUDescriptorHandleForHeapStart();
-        gpu.ptr += slot.descriptors as u64 * step as u64;
-        slot.descriptors += 6;
-        let sources = [
-            raw(inputs.depth.as_ref()),
-            raw(inputs.motion.as_ref()),
-            core::ptr::null_mut(),
-        ];
-        for i in 0..3 {
-            let source = ID3D12Resource::from_raw_borrowed(&sources[i]);
-            let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: source.map_or(DXGI_FORMAT_R32_FLOAT, |r| r.GetDesc().Format),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV {
-                        MipLevels: 1,
-                        ..Default::default()
-                    },
-                },
-            };
-            device.CreateShaderResourceView(
-                source,
-                Some(&d),
-                D3D12_CPU_DESCRIPTOR_HANDLE {
-                    ptr: cpu.ptr + i * step as usize,
-                },
-            );
-        }
-        let targets = [Some(&e.prepared_depth), Some(&e.prepared_motion), None];
-        for (i, t) in targets.iter().enumerate() {
-            let target = t.map_or(core::ptr::null_mut(), |t| t.raw());
-            let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: t.map_or(DXGI_FORMAT_R32_UINT, |t| t.format),
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            device.CreateUnorderedAccessView(
-                ID3D12Resource::from_raw_borrowed(&target),
-                None::<&ID3D12Resource>,
-                Some(&d),
-                D3D12_CPU_DESCRIPTOR_HANDLE {
-                    ptr: cpu.ptr + (i + 3) * step as usize,
-                },
-            );
-        }
         list.SetDescriptorHeaps(&[Some(heap.clone())]);
         if let Some(root) = &self.root {
             list.SetComputeRootSignature(root);
         }
         list.SetPipelineState(self.pipelines[3].as_ref());
-        list.SetComputeRootDescriptorTable(0, gpu);
-        list.SetComputeRootDescriptorTable(
-            1,
-            D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: gpu.ptr + 3 * step as u64,
-            },
-        );
-        let params = [
-            inputs.width,
-            inputs.height,
-            e.render_width,
-            e.render_height,
-            inputs.camera.inverted as u32,
-            0,
-        ];
-        list.SetComputeRoot32BitConstants(2, 6, params.as_ptr() as *const c_void, 0);
-        list.Dispatch(e.render_width.div_ceil(8), e.render_height.div_ceil(8), 1);
+        for i in 0..2 {
+            if !chosen(&self.eyes, i) {
+                continue;
+            }
+            let Some(e) = self.eyes[i].as_ref() else {
+                continue;
+            };
+            let input = inputs[i];
+            let slot = &mut self.work[w];
+            let mut cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            cpu.ptr += slot.descriptors as usize * step as usize;
+            let mut gpu = heap.GetGPUDescriptorHandleForHeapStart();
+            gpu.ptr += slot.descriptors as u64 * step as u64;
+            slot.descriptors += 6;
+            let sources = [
+                raw(input.depth.as_ref()),
+                raw(input.motion.as_ref()),
+                core::ptr::null_mut(),
+            ];
+            for (n, source) in sources.iter().enumerate() {
+                let source = ID3D12Resource::from_raw_borrowed(source);
+                let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: source.map_or(DXGI_FORMAT_R32_FLOAT, |r| r.GetDesc().Format),
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MipLevels: 1,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(
+                    source,
+                    Some(&d),
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: cpu.ptr + n * step as usize,
+                    },
+                );
+            }
+            let targets = [Some(&e.prepared_depth), Some(&e.prepared_motion), None];
+            for (n, t) in targets.iter().enumerate() {
+                let target = t.map_or(core::ptr::null_mut(), |t| t.raw());
+                let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: t.map_or(DXGI_FORMAT_R32_UINT, |t| t.format),
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
+                device.CreateUnorderedAccessView(
+                    ID3D12Resource::from_raw_borrowed(&target),
+                    None::<&ID3D12Resource>,
+                    Some(&d),
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: cpu.ptr + (n + 3) * step as usize,
+                    },
+                );
+            }
+            list.SetComputeRootDescriptorTable(0, gpu);
+            list.SetComputeRootDescriptorTable(
+                1,
+                D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: gpu.ptr + 3 * step as u64,
+                },
+            );
+            let params = [
+                input.width,
+                input.height,
+                e.render_width,
+                e.render_height,
+                input.camera.inverted as u32,
+                0,
+            ];
+            list.SetComputeRoot32BitConstants(2, 6, params.as_ptr() as *const c_void, 0);
+            list.Dispatch(e.render_width.div_ceil(8), e.render_height.div_ceil(8), 1);
+        }
         {
-            let mut b = Vec::with_capacity(2);
-            e.prepared_depth.push_transition(&mut b, READ);
-            e.prepared_motion.push_transition(&mut b, READ);
+            let mut b = Vec::with_capacity(4);
+            for i in 0..2 {
+                if chosen(&self.eyes, i) {
+                    if let Some(e) = self.eyes[i].as_mut() {
+                        e.prepared_depth.push_transition(&mut b, READ);
+                        e.prepared_motion.push_transition(&mut b, READ);
+                    }
+                }
+            }
             if !b.is_empty() {
                 list.ResourceBarrier(&b);
             }
@@ -2554,8 +2577,8 @@ impl Impl {
                     list.ResourceBarrier(&b);
                 }
             }
+            self.prepare_inputs(cursor, &list, [true, true], input);
             for i in 0..2 {
-                self.prepare_inputs(cursor, &list, i, input[i]);
                 let Some(eye) = self.eyes[i].as_mut() else {
                     restore_colors(&list);
                     let _ = list.Close();
@@ -2775,7 +2798,7 @@ impl Impl {
                     eye.packed[previous].to(&list, D3D12_RESOURCE_STATE_COMMON);
                 }
             }
-            self.prepare_inputs(cursor, &list, i, input[i]);
+            self.prepare_inputs(cursor, &list, [i == 0, i == 1], input);
             let Some(eye) = self.eyes[i].as_mut() else {
                 return false;
             };
@@ -2899,6 +2922,8 @@ unsafe fn nvidia_optical_flow(device: &ID3D12Device) -> bool {
 #[derive(Default)]
 pub struct Generator {
     state: Option<Box<Impl>>,
+    /// A recreation is waiting for the GPU (logged once).
+    recreate_waiting: bool,
 }
 impl Generator {
     fn idle(&self) -> bool {
@@ -2909,6 +2934,7 @@ impl Generator {
             return false;
         }
         self.state = None;
+        self.recreate_waiting = false;
         true
     }
     fn bytes(&mut self) -> u64 {
@@ -2978,9 +3004,13 @@ pub unsafe extern "C" fn cvr_framegen_generator_output(
     if eye >= 2 {
         return core::ptr::null_mut();
     }
-    s.eyes[eye as usize]
+    let output = s.eyes[eye as usize]
         .as_ref()
-        .map_or(core::ptr::null_mut(), |e| e.output.raw())
+        .map_or(core::ptr::null_mut(), |e| e.output.raw());
+    if !output.is_null() {
+        s.output_read.store(true, Relaxed);
+    }
+    output
 }
 #[no_mangle]
 pub unsafe extern "C" fn cvr_framegen_generator_consumer_fence(
@@ -2992,8 +3022,12 @@ pub unsafe extern "C" fn cvr_framegen_generator_consumer_fence(
         return;
     }
     if let Some(s) = generator.as_mut().and_then(|g| g.state.as_mut()) {
-        s.consumer_fence = ID3D12Fence::from_raw_borrowed(&fence).cloned();
-        s.consumer_value = value;
+        // A submit that did not read the output must not move the fence: re-armed on every frame, the generator
+        // never became idle and a settings change could not recreate it.
+        if s.output_read.swap(false, Relaxed) {
+            s.consumer_fence = ID3D12Fence::from_raw_borrowed(&fence).cloned();
+            s.consumer_value = value;
+        }
     }
 }
 /// When the generator runs on its own async compute queue, `queue` waits on the GPU for the last
@@ -3128,13 +3162,24 @@ unsafe fn generate_inner(
             || s.queue.as_raw() != queue.as_raw()
             || !s.compatible(colors, input, &effective)
     });
+    if !changed {
+        g.recreate_waiting = false;
+    }
     if changed {
-        if let Some(s) = g.state.as_ref() {
-            log(&format!("[framegen] the generator recreated: {}\n", s.change_reason(device, queue, colors, input, &effective)));
-        }
+        let reason = g
+            .state
+            .as_ref()
+            .map(|s| s.change_reason(device, queue, colors, input, &effective))
+            .unwrap_or_default();
         if !g.reset() {
+            if !g.recreate_waiting {
+                g.recreate_waiting = true;
+                log(&format!("[framegen] the generator waits for the GPU to recreate: {reason}\n"));
+            }
             return false;
         }
+        g.recreate_waiting = false;
+        log(&format!("[framegen] the generator recreated: {reason}\n"));
         reset = true;
     }
     if let Some(s) = g.state.as_mut() {
@@ -3159,6 +3204,7 @@ unsafe fn generate_inner(
             consumer_fence: None,
             value: 0,
             consumer_value: 0,
+            output_read: AtomicBool::new(false),
             frequency: 0,
             root: None,
             pipelines: Default::default(),

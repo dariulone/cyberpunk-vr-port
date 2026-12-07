@@ -667,7 +667,8 @@ impl State {
 
     /// FSR3-upscaler's "reconstruct dilated velocity and previous depth" for one eye (clear, dilate with the scatter,
     /// resolve), its outputs (re)made when the render size changed. The depth and motion rest readable; the outputs
-    /// are left in UNORDERED_ACCESS.
+    /// are left in UNORDERED_ACCESS. `motion_only` (EXTRAPOLATION, whose warp reads the dilated motion alone): the
+    /// dilated depth, the scatter and the previous depth go to null views and the clear and the resolve are skipped.
     #[allow(clippy::too_many_arguments)]
     unsafe fn dilate(
         &mut self,
@@ -677,6 +678,7 @@ impl State {
         eye: usize,
         i: &Inputs,
         scale: [f32; 2],
+        motion_only: bool,
     ) -> bool {
         let (Some(depth), Some(motion)) = (i.depth.as_ref(), i.motion.as_ref()) else { return false };
         let Some(p) = self.passes.as_mut() else { return false };
@@ -707,12 +709,18 @@ impl State {
         // R16G16 or R32G32 float, or RGBA16F (.xy)
         srv(device, Some(motion), motion.GetDesc().Format, at(1));
         let e = &p.eyes[eye];
-        uav(device, e.depth.as_ref(), DXGI_FORMAT_R32_FLOAT, at(2));
+        // null views drop the writes and the scatter's atomics
+        let (depth_out, scratch, previous) = if motion_only {
+            (None, None, None)
+        } else {
+            (e.depth.as_ref(), e.scratch.as_ref(), e.previous.as_ref())
+        };
+        uav(device, depth_out, DXGI_FORMAT_R32_FLOAT, at(2));
         uav(device, e.motion.as_ref(), DXGI_FORMAT_R16G16_FLOAT, at(3));
-        uav(device, e.scratch.as_ref(), DXGI_FORMAT_R32_UINT, at(4));
-        uav(device, e.previous.as_ref(), DXGI_FORMAT_R32_FLOAT, at(5));
+        uav(device, scratch, DXGI_FORMAT_R32_UINT, at(4));
+        uav(device, previous, DXGI_FORMAT_R32_FLOAT, at(5));
         // the scratch again at u4: the scatter's InterlockedMin for a depth that is not inverted
-        uav(device, e.scratch.as_ref(), DXGI_FORMAT_R32_UINT, at(6));
+        uav(device, scratch, DXGI_FORMAT_R32_UINT, at(6));
         // b0: RenderSize, MvScale, InvertedDepth, ClearValue ("infinitely far")
         let inverted = i.camera.inverted;
         let k = [w, h, scale[0].to_bits(), scale[1].to_bits(), u32::from(inverted), if inverted { 0.0f32 } else { 1.0 }.to_bits()];
@@ -721,6 +729,11 @@ impl State {
         list.SetComputeRoot32BitConstants(0, 6, k.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, gpu);
         let (gx, gy) = (w.div_ceil(8), h.div_ceil(8));
+        if motion_only {
+            list.SetPipelineState(&p.dilate);
+            list.Dispatch(gx, gy, 1);
+            return true;
+        }
         list.SetPipelineState(&p.clear);
         list.Dispatch(gx, gy, 1);
         // the clear lands before the scatter's interlocked maximum, the scatter before the resolve
@@ -1022,7 +1035,7 @@ impl State {
             resets[eye] = reset;
             // The engine's vectors are UV offsets to the previous frame once its own scale is applied.
             let scale = i.camera.motion_scale.map(|s| if s != 0.0 { s } else { 1.0 });
-            if !self.dilate(device, &list, index * TABLES_PER_LIST + eye * 2, eye, i, scale) {
+            if !self.dilate(device, &list, index * TABLES_PER_LIST + eye * 2, eye, i, scale, false) {
                 ok = false;
                 break;
             }
@@ -1206,7 +1219,7 @@ impl State {
             };
             outputs[eye] = Some(output);
             let scale = i.camera.motion_scale.map(|s| if s != 0.0 { s } else { 1.0 });
-            if !self.dilate(device, &list, index * TABLES_PER_LIST + eye * 2, eye, i, scale) {
+            if !self.dilate(device, &list, index * TABLES_PER_LIST + eye * 2, eye, i, scale, true) {
                 ok = false;
                 break;
             }
