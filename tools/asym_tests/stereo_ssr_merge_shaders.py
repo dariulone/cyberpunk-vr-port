@@ -318,23 +318,33 @@ def merge(ir):
         '  %sm.sx = fadd fast float %sm.exc, %sm.off',
         '  %sm.tx = fptoui float %sm.sx to i32',
         '  %sm.ty = fptoui float %sm.eyc to i32',
-        load('dl', t0),
-        '  %sm.dq = extractvalue %dx.types.ResRet.f32 %sm.dl, 0',
+        # each test before the loads it saves: off the other eye's picture nothing is read, the other eye's
+        # confidence first, its depth only where it found more, its colour only on the same surface
+        '  br i1 %sm.inside, label %sm.cf, label %sm.join',
+        '',
+        'sm.cf:                                            ; preds = %sm.body',
         load('cl', t9),
         '  %sm.cq = extractvalue %dx.types.ResRet.f32 %sm.cl, 0',
-        load('ql', t8),
-        '  %sm.q0 = extractvalue %dx.types.ResRet.f32 %sm.ql, 0',
-        '  %sm.q1 = extractvalue %dx.types.ResRet.f32 %sm.ql, 1',
-        '  %sm.q2 = extractvalue %dx.types.ResRet.f32 %sm.ql, 2',
+        '  %sm.more = fcmp fast ogt float %sm.cq, ' + conf,
+        '  br i1 %sm.more, label %sm.dz, label %sm.join',
+        '',
+        'sm.dz:                                            ; preds = %sm.cf',
+        load('dl', t0),
+        '  %sm.dq = extractvalue %dx.types.ResRet.f32 %sm.dl, 0',
         '  %sm.dd = fsub fast float %sm.dq, %sm.nz',
         '  %sm.ad = call float @dx.op.unary.f32(i32 6, float %sm.dd)',
         '  %%sm.lim = fmul fast float %%sm.nz, %s' % lit(TOLERANCE),
         '  %sm.same = fcmp fast olt float %sm.ad, %sm.lim',
-        '  %sm.ok = and i1 %sm.inside, %sm.same',
+        '  br i1 %sm.same, label %sm.mix, label %sm.join',
+        '',
+        'sm.mix:                                           ; preds = %sm.dz',
+        load('ql', t8),
+        '  %sm.q0 = extractvalue %dx.types.ResRet.f32 %sm.ql, 0',
+        '  %sm.q1 = extractvalue %dx.types.ResRet.f32 %sm.ql, 1',
+        '  %sm.q2 = extractvalue %dx.types.ResRet.f32 %sm.ql, 2',
         '  %sm.gain = fsub fast float %sm.cq, ' + conf,
         '  %%sm.ws = fmul fast float %%sm.gain, %s' % lit(STRENGTH),
-        '  %sm.wsat = call float @dx.op.unary.f32(i32 7, float %sm.ws)',
-        '  %sm.wt = select i1 %sm.ok, float %sm.wsat, float 0.000000e+00',
+        '  %sm.wt = call float @dx.op.unary.f32(i32 7, float %sm.ws)',
         '  %sm.has = fcmp fast ogt float %sm.wt, 0.000000e+00',
         '  %sm.fc = call float @dx.op.tertiary.f32(i32 46, float %sm.wt, float %sm.gain, float ' + conf + ')',
         '  %sm.keep = fsub fast float 1.000000e+00, %sm.wt',
@@ -349,13 +359,15 @@ def merge(ir):
             '  %%sm.u%s = fmul fast float %%sm.s%s, %%sm.ic' % (name, name),
             '  %%sm.m%s = select i1 %%sm.has, float %%sm.u%s, float %s' % (name, name, own[comp]),
         ]
+    # the pixel keeps its own result on every edge but the mix
+    keep = lambda value: '[ %s, %%%s ], [ %s, %%sm.body ], [ %s, %%sm.cf ], [ %s, %%sm.dz ]' % ((value, join) + (value,) * 3)
     body += [
         '  %sm.mc = select i1 %sm.has, float %sm.fc, float ' + conf,
         '  br label %sm.join',
         '',
-        'sm.join:                                          ; preds = %sm.body, %' + join,
-        '  %%sm.c = phi float [ %s, %%%s ], [ %%sm.mc, %%sm.body ]' % (conf, join),
-    ] + ['  %%sm.%s = phi float [ %s, %%%s ], [ %%sm.m%s, %%sm.body ]' % (name, own[comp], join, name)
+        'sm.join:                                          ; preds = %sm.mix, %sm.dz, %sm.cf, %sm.body, %' + join,
+        '  %%sm.c = phi float %s, [ %%sm.mc, %%sm.mix ]' % keep(conf),
+    ] + ['  %%sm.%s = phi float %s, [ %%sm.m%s, %%sm.mix ]' % (name, keep(own[comp]), name)
          for comp, name in enumerate('rgb')]
     return ir[:cut] + '\n'.join(body) + '\n' + tail
 

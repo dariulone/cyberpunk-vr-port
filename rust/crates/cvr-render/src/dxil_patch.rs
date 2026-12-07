@@ -190,6 +190,128 @@ pub fn write_float(container: &mut [u8], bit: usize, value: f32) -> bool {
     true
 }
 
+/// Hidden-area trailer magics: one view's ellipse (4 placeholders), or each eye's side by side (8).
+pub const HAM1: &[u8; 4] = b"HAM1";
+pub const HAM2: &[u8; 4] = b"HAM2";
+
+/// A hidden-area file: the signed container, then `magic`, a u32 count and the bit offset of each placeholder. The
+/// container's size and the offsets, when the layout holds and every offset lies in the container.
+pub fn ham_trailer(file: &[u8], magic: &[u8; 4], count: usize) -> Option<(usize, Vec<u32>)> {
+    if file.len() < 32 || &file[..4] != b"DXBC" {
+        return None;
+    }
+    let size = word(file, 24) as usize;
+    if size.checked_add(8 + 4 * count)? != file.len() || &file[size..size + 4] != magic || word(file, size + 4) as usize != count {
+        return None;
+    }
+    let offsets: Vec<u32> = (0..count).map(|i| word(file, size + 8 + i * 4)).collect();
+    offsets.iter().all(|&o| (o as usize + PATTERN_BITS).div_ceil(8) <= size).then_some((size, offsets))
+}
+
+/// Each placeholder rewritten with its value (each in [1, 2)) and the container signed again.
+pub fn patch_placeholders(container: &mut [u8], offsets: &[u32], values: &[f32]) -> bool {
+    offsets.len() == values.len() && offsets.iter().zip(values).all(|(&o, &v)| write_float(container, o as usize, v)) && sign(container)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A DXBC container with one DXIL part whose bitcode is `bitcode`.
+    fn container(bitcode: &[u8]) -> Vec<u8> {
+        let mut c = Vec::new();
+        c.extend_from_slice(b"DXBC");
+        c.extend_from_slice(&[0; 16]);
+        c.extend_from_slice(&1u32.to_le_bytes());
+        let total = 68 + bitcode.len();
+        c.extend_from_slice(&(total as u32).to_le_bytes());
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&36u32.to_le_bytes());
+        c.extend_from_slice(b"DXIL");
+        c.extend_from_slice(&((24 + bitcode.len()) as u32).to_le_bytes());
+        c.extend_from_slice(&0x60006u32.to_le_bytes());
+        c.extend_from_slice(&0u32.to_le_bytes());
+        c.extend_from_slice(b"DXIL");
+        c.extend_from_slice(&0x106u32.to_le_bytes());
+        c.extend_from_slice(&16u32.to_le_bytes());
+        c.extend_from_slice(&(bitcode.len() as u32).to_le_bytes());
+        c.extend_from_slice(bitcode);
+        assert_eq!(c.len(), total);
+        c
+    }
+
+    const PLACEHOLDERS: [f32; 8] = [1.1123457, 1.2234571, 1.3345712, 1.4456123, 1.5567234, 1.6678345, 1.7789456, 1.8891567];
+
+    /// A container holding the eight HAM2 placeholders at odd bit offsets, with its HAM2 trailer.
+    fn ham2_file() -> (Vec<u8>, Vec<u32>) {
+        let mut c = container(&[0u8; 96]);
+        let (start, _) = bitcode_range(&c).unwrap();
+        let offsets: Vec<u32> = (0..8).map(|i| (start * 8 + 3 + i * 83) as u32).collect();
+        for (&o, &v) in offsets.iter().zip(&PLACEHOLDERS) {
+            assert!(write_float(&mut c, o as usize, v));
+        }
+        assert!(sign(&mut c));
+        let size = c.len() as u32;
+        let mut file = c;
+        file.extend_from_slice(HAM2);
+        file.extend_from_slice(&8u32.to_le_bytes());
+        for &o in &offsets {
+            file.extend_from_slice(&o.to_le_bytes());
+        }
+        assert_eq!(word(&file, 24), size);
+        (file, offsets)
+    }
+
+    #[test]
+    fn ham2_trailer_parses_and_its_placeholders_are_found_once() {
+        let (file, offsets) = ham2_file();
+        let (size, parsed) = ham_trailer(&file, HAM2, 8).unwrap();
+        assert_eq!(parsed, offsets);
+        let c = &file[..size];
+        assert_eq!(container_hash(c)[..], c[4..20]);
+        for (&o, &v) in offsets.iter().zip(&PLACEHOLDERS) {
+            assert_eq!(find_float(c, v), vec![o as usize]);
+        }
+    }
+
+    #[test]
+    fn a_wrong_trailer_is_refused() {
+        let (file, _) = ham2_file();
+        assert!(ham_trailer(&file, HAM1, 4).is_none(), "HAM2 is not HAM1");
+        assert!(ham_trailer(&file, HAM2, 4).is_none(), "the count is the layout's");
+        assert!(ham_trailer(&file[..file.len() - 1], HAM2, 8).is_none(), "truncated");
+        let mut bad = file.clone();
+        let size = word(&file, 24) as usize;
+        bad[size + 8..size + 12].copy_from_slice(&(size as u32 * 8).to_le_bytes());
+        assert!(ham_trailer(&bad, HAM2, 8).is_none(), "an offset past the container");
+        let mut extra = file;
+        extra.push(0);
+        assert!(ham_trailer(&extra, HAM2, 8).is_none());
+    }
+
+    #[test]
+    fn patching_writes_each_eye_and_signs() {
+        let (file, offsets) = ham2_file();
+        let (size, _) = ham_trailer(&file, HAM2, 8).unwrap();
+        let mut c = file[..size].to_vec();
+        let values = [1.5f32, 1.25, 1.75, 1.125, 1.0, 1.999, 1.0625, 1.3];
+        assert!(patch_placeholders(&mut c, &offsets, &values));
+        assert_eq!(container_hash(&c)[..], c[4..20]);
+        for (&o, &v) in offsets.iter().zip(&values) {
+            assert!(find_float(&c, v).contains(&(o as usize)), "{v} at {o}");
+        }
+        for &p in &PLACEHOLDERS {
+            assert!(find_float(&c, p).is_empty(), "{p} left behind");
+        }
+        // the bits around the placeholders are untouched: patching back restores the original container
+        assert!(patch_placeholders(&mut c, &offsets, &PLACEHOLDERS));
+        assert_eq!(c, file[..size]);
+        // out of range values and mismatched lengths are refused
+        assert!(!patch_placeholders(&mut c, &offsets, &[2.5; 8]));
+        assert!(!patch_placeholders(&mut c, &offsets[..4], &values));
+    }
+}
+
 // ---- the C ABI (include/Render/DxilPatch.hpp)
 
 /// # Safety

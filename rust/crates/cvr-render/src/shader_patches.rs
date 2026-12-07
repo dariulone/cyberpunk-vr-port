@@ -2,7 +2,9 @@
 //!
 //! Patched shaders live beside the plugin, named by the FNV-1a of the original: `hidden_area\` holds signed containers
 //! followed by 'HAM1', a count and the bit offsets of four placeholder constants (the visible ellipse), and every other
-//! group's folder (`asym\`, `view_dir\`, `stereo_merge\`, ...) holds a signed container used as it is. A pipeline the
+//! group's folder (`asym\`, `view_dir\`, `stereo_merge\`, ...) holds a signed container used as it is. Under engine
+//! stereo, `hidden_area_es\<set>\` holds side-by-side hidden-area patches built on the twin of that set: 'HAM2' and
+//! eight placeholders (each eye's ellipse), bound in place of that twin while the mask is on. A pipeline the
 //! engine creates with such a shader is registered with a creator that rebuilds its description around other bytecode;
 //! its twins hang off the pipeline itself (private data), so a reused address never inherits another pipeline's twins,
 //! and Bind hands out the twin while its group (or the mask) is on.
@@ -261,6 +263,9 @@ fn is_alternate(group: usize) -> bool {
 fn alternate_wanted(group: usize) -> bool {
     group_enabled(group) && engine_stereo() && (group != AMBIENT_EYE || !ssr_running())
 }
+/// Engine-stereo twins of fixed groups, loaded as those groups' alternates: the twin without the wide merge, which
+/// engine stereo never turns on (ssr_merge.rs). Folder, group.
+const ES_FOLDERS: [(&str, usize); 2] = [("asym_ssr_es", 1), ("asym_ao_es", 2)];
 
 // ---- whether the SSR pass runs
 
@@ -303,6 +308,41 @@ mod ssr_tests {
         assert!(is_alternate(AMBIENT_EYE) && is_alternate(LIGHT_MERGE) && !is_alternate(8));
         assert_eq!(FOLDERS[AMBIENT_EYE].0, "stereo_ambient_eye");
     }
+
+    #[test]
+    fn the_stereo_ellipses_publish_once_they_hold() {
+        let scales = [1.5f32, 2.0, 1.25, 1.75, 2.0, 1.5, 1.25, 1.75];
+        let gen0 = ES_GENERATION.load(Ordering::Acquire);
+        for _ in 0..STABLE_FRAMES {
+            publish_stereo(&scales);
+            assert_eq!(ES_GENERATION.load(Ordering::Acquire), gen0, "not before it held");
+        }
+        publish_stereo(&scales);
+        let gen1 = ES_GENERATION.load(Ordering::Acquire);
+        assert_ne!(gen1, gen0);
+        let published = lock(&ES_PUBLISH).published;
+        for (i, &s) in scales.iter().enumerate() {
+            assert_eq!(published[i], (1.0f32 + s / 8.0).to_bits());
+            assert!(dxil_patch::placeholder_value(f32::from_bits(published[i])));
+        }
+        // the same ellipses again: no new generation (no new twins)
+        for _ in 0..2 * STABLE_FRAMES {
+            publish_stereo(&scales);
+        }
+        assert_eq!(ES_GENERATION.load(Ordering::Acquire), gen1);
+        // out of range scales become the largest ellipse, still a placeholder value
+        assert_eq!(placeholder(f32::NAN), placeholder(7.99));
+        assert_eq!(placeholder(100.0), placeholder(7.99));
+        assert!(dxil_patch::placeholder_value(f32::from_bits(placeholder(7.99))));
+    }
+
+    #[test]
+    fn es_twins_belong_to_their_groups() {
+        for (folder, group) in ES_FOLDERS {
+            assert_eq!(format!("{}_es", FOLDERS[group].0), folder);
+            assert!(!is_alternate(group) && !stereo_only(group));
+        }
+    }
 }
 /// Groups 10..=14 only make sense under engine stereo.
 fn stereo_only(group: usize) -> bool {
@@ -320,7 +360,19 @@ struct Patch {
     fallback_group: Option<usize>,
     alternate: Vec<u8>,
     alternate_group: Option<usize>,
+    /// The set the alternate came from.
+    alternate_folder: &'static str,
+    /// Side-by-side hidden-area patches of the fixed twin (ES_ON_FIXED) and of the alternate (ES_ON_ALTERNATE).
+    es_ham: [Option<EsHam>; 2],
 }
+/// A side-by-side hidden-area patch: the twin it was built on, each eye's ellipse in eight placeholders.
+struct EsHam {
+    container: Vec<u8>,
+    offsets: [u32; 8],
+}
+const ES_ON_FIXED: usize = 0;
+const ES_ON_ALTERNATE: usize = 1;
+const ES_HAM_FOLDER: &str = "hidden_area_es";
 impl Patch {
     fn new(container: Vec<u8>) -> Self {
         Patch {
@@ -332,7 +384,12 @@ impl Patch {
             fallback_group: None,
             alternate: Vec::new(),
             alternate_group: None,
+            alternate_folder: "",
+            es_ham: [None, None],
         }
+    }
+    fn has_es_ham(&self) -> bool {
+        self.es_ham.iter().any(Option::is_some)
     }
 }
 
@@ -394,14 +451,8 @@ fn library() -> &'static FastMap<u64, Patch> {
         let root = paths::dir(Folder::Shaders);
         let mut l: FastMap<u64, Patch> = cvr_host::fast::fast_map();
         for (name, mut bytes) in dxil_files(&root.join("hidden_area")) {
-            if bytes.len() < 32 || &bytes[..4] != b"DXBC" {
-                continue;
-            }
-            let size = word(&bytes, 24) as usize;
-            if size + 8 + 16 != bytes.len() || &bytes[size..size + 4] != b"HAM1" || word(&bytes, size + 4) != 4 {
-                continue;
-            }
-            let offsets = core::array::from_fn(|i| word(&bytes, size + 8 + i * 4));
+            let Some((size, found)) = dxil_patch::ham_trailer(&bytes, dxil_patch::HAM1, 4) else { continue };
+            let offsets = core::array::from_fn(|i| found[i]);
             bytes.truncate(size);
             if !signed(&bytes) {
                 continue;
@@ -423,6 +474,7 @@ fn library() -> &'static FastMap<u64, Patch> {
                     if alternate && p.fixed && p.alternate.is_empty() {
                         p.alternate = bytes;
                         p.alternate_group = Some(group);
+                        p.alternate_folder = folder;
                         count += 1;
                     } else if !alternate && !p.fixed && p.fallback.is_empty() {
                         p.fallback = bytes;
@@ -443,6 +495,41 @@ fn library() -> &'static FastMap<u64, Patch> {
             }
             a32(c.groups[group].loaded).store(count, Ordering::Relaxed);
         }
+        // An ES twin attaches only to its own group's fixed twin; a shader with a hidden-area patch keeps its fallback.
+        for (folder, group) in ES_FOLDERS {
+            for (name, bytes) in dxil_files(&root.join(folder)) {
+                if bytes.len() < 32 || &bytes[..4] != b"DXBC" || word(&bytes, 24) as usize != bytes.len() || !signed(&bytes) {
+                    continue;
+                }
+                if let Some(p) = l.get_mut(&hex_key(&name)).filter(|p| p.fixed && p.group == group && p.alternate.is_empty()) {
+                    p.alternate = bytes;
+                    p.alternate_group = Some(group);
+                    p.alternate_folder = folder;
+                }
+            }
+        }
+        // Side-by-side hidden-area patches, each kept only beside the twin it was built on.
+        let mut es = 0u32;
+        let sets = FOLDERS.iter().map(|f| f.0).chain(ES_FOLDERS.iter().map(|f| f.0));
+        for set in sets {
+            for (name, mut bytes) in dxil_files(&root.join(ES_HAM_FOLDER).join(set)) {
+                let Some((size, found)) = dxil_patch::ham_trailer(&bytes, dxil_patch::HAM2, 8) else { continue };
+                bytes.truncate(size);
+                let Some(p) = l.get_mut(&hex_key(&name)).filter(|p| p.fixed) else { continue };
+                let on = if FOLDERS[p.group].0 == set {
+                    ES_ON_FIXED
+                } else if !p.alternate.is_empty() && p.alternate_folder == set {
+                    ES_ON_ALTERNATE
+                } else {
+                    continue;
+                };
+                if p.es_ham[on].is_none() && signed(&bytes) {
+                    p.es_ham[on] = Some(EsHam { container: bytes, offsets: core::array::from_fn(|i| found[i]) });
+                    es += 1;
+                }
+            }
+        }
+        a32(c.ham_loaded).fetch_add(es, Ordering::Relaxed);
         l
     })
 }
@@ -487,10 +574,7 @@ pub fn publish(side: i32, scales: &[f32; 4]) {
         return;
     }
     let side = side as usize;
-    let params: Params = core::array::from_fn(|i| {
-        let s = if scales[i] >= 0.0 && scales[i] < 7.99 { scales[i] } else { 7.99 }; // a larger ellipse skips less
-        (1.0f32 + s / 8.0).to_bits()
-    });
+    let params: Params = core::array::from_fn(|i| placeholder(scales[i]));
     let mut p = lock(&PUBLISH);
     if params != p.pending[side] {
         p.pending[side] = params;
@@ -503,6 +587,39 @@ pub fn publish(side: i32, scales: &[f32; 4]) {
     }
     p.published[side] = params;
     PUBLISHED_GENERATION[side].store(GENERATIONS.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Release);
+}
+/// A scale as its placeholder value 1 + scale/8, in [1, 2); out of range, the largest ellipse (it skips less).
+fn placeholder(scale: f32) -> u32 {
+    let s = if scale >= 0.0 && scale < 7.99 { scale } else { 7.99 };
+    (1.0f32 + s / 8.0).to_bits()
+}
+
+/// Engine stereo: both eyes' ellipses side by side (left eye's four scales, then the right's).
+type EsParams = [u32; 8];
+struct EsPublishState {
+    pending: EsParams,
+    published: EsParams,
+    stable: u32,
+}
+static ES_PUBLISH: Mutex<EsPublishState> = Mutex::new(EsPublishState { pending: [0; 8], published: [0; 8], stable: 0 });
+static ES_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// PublishStereo: each eye's visible ellipse in its own half's NDC (y down), the left eye first; held for
+/// STABLE_FRAMES like a view's.
+pub fn publish_stereo(scales: &[f32; 8]) {
+    let params: EsParams = core::array::from_fn(|i| placeholder(scales[i]));
+    let mut p = lock(&ES_PUBLISH);
+    if params != p.pending {
+        p.pending = params;
+        p.stable = 0;
+        return;
+    }
+    p.stable = p.stable.wrapping_add(1);
+    if p.stable < STABLE_FRAMES || (ES_GENERATION.load(Ordering::Relaxed) != 0 && p.published == params) {
+        return;
+    }
+    p.published = params;
+    ES_GENERATION.store(GENERATIONS.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Release);
 }
 
 // ---- the creator a registration carries
@@ -545,6 +662,8 @@ const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_00000000004
 struct Inner {
     /// Twins built per ellipse (null: creation failed).
     built: Vec<(Params, *mut c_void)>,
+    /// Side-by-side twins built per pair of ellipses, by the twin they replace.
+    built_es: Vec<(usize, EsParams, *mut c_void)>,
     create: Option<Creator>,
 }
 #[repr(C)]
@@ -560,6 +679,10 @@ struct Entry {
     fixed_twin: AtomicPtr<c_void>,
     alternate_done: AtomicU32,
     alternate_twin: AtomicPtr<c_void>,
+    /// Per ES_ON_*: the stereo generation the side-by-side twin is for, the twin, and the generation last queued.
+    es_generation: [AtomicU64; 2],
+    es_twin: [AtomicPtr<c_void>; 2],
+    es_queued: [AtomicU64; 2],
 }
 // SAFETY: the raw twins are owned references to free-threaded pipelines; the rest is atomics and a mutex.
 unsafe impl Sync for Entry {}
@@ -738,6 +861,9 @@ impl Drop for Entry {
         for &(_, twin) in &inner.built {
             release(twin);
         }
+        for &(_, _, twin) in &inner.built_es {
+            release(twin);
+        }
         release(*self.fixed_twin.get_mut());
         release(*self.alternate_twin.get_mut());
     }
@@ -788,6 +914,7 @@ impl EntryRef {
             patch,
             inner: Mutex::new(Inner {
                 built: Vec::new(),
+                built_es: Vec::new(),
                 create: Some(create),
             }),
             generation: [AtomicU64::new(0), AtomicU64::new(0)],
@@ -796,6 +923,9 @@ impl EntryRef {
             fixed_twin: AtomicPtr::new(core::ptr::null_mut()),
             alternate_done: AtomicU32::new(0),
             alternate_twin: AtomicPtr::new(core::ptr::null_mut()),
+            es_generation: [AtomicU64::new(0), AtomicU64::new(0)],
+            es_twin: [AtomicPtr::new(core::ptr::null_mut()), AtomicPtr::new(core::ptr::null_mut())],
+            es_queued: [AtomicU64::new(0), AtomicU64::new(0)],
         })))
     }
 }
@@ -891,7 +1021,7 @@ fn fixed_twin(e: &Entry, container: &[u8], group: usize) -> *mut c_void {
     e.fixed_done.store(1, Ordering::Release);
     twin
 }
-/// The alternate twin (groups 16 and 17), created once: queued to a twin worker with the original pipeline while its
+/// The alternate twin (groups 16 and 17, the ES twins), created once: queued to a twin worker with the original pipeline while its
 /// switch is on (register), else made at its first bind (a bind before the worker is done waits for it).
 fn create_alternate(e: &Entry) -> *mut c_void {
     let twin = e.alternate_twin.load(Ordering::Acquire);
@@ -920,7 +1050,8 @@ fn bind_fixed(e: &Entry, container: &[u8], group: usize, pso: *mut c_void) -> *m
     if twin.is_null() {
         return pso;
     }
-    if e.patch.fixed && e.patch.alternate_group.is_none() {
+    // (the fast path would hide a side-by-side hidden-area twin)
+    if e.patch.fixed && e.patch.alternate_group.is_none() && !e.patch.has_es_ham() {
         FAST_FIXED.insert(pso as usize, twin, group);
     }
     a64(counters().groups[group].binds).fetch_add(1, Ordering::Relaxed);
@@ -938,6 +1069,62 @@ fn bind_alternate(e: &Entry) -> Option<*mut c_void> {
     a64(counters().groups[group].binds).fetch_add(1, Ordering::Relaxed);
     Some(twin)
 }
+/// The side-by-side hidden-area twin in place of the twin `on` (ES_ON_*) about to be bound, for the published pair of
+/// ellipses: made on a twin worker, the twin it replaces is bound until it is there.
+fn bind_es_ham(e: &Entry, on: usize) -> Option<*mut c_void> {
+    e.patch.es_ham[on].as_ref()?;
+    let c = counters();
+    if !engine_stereo() || a32(c.ham_patch).load(Ordering::Relaxed) == 0 || a32(c.hidden_area_enabled).load(Ordering::Relaxed) == 0 || menu_mode() != 0 {
+        return None;
+    }
+    let generation = ES_GENERATION.load(Ordering::Acquire);
+    if generation == 0 {
+        return None;
+    }
+    if e.es_generation[on].load(Ordering::Acquire) != generation {
+        if e.es_queued[on].swap(generation, Ordering::AcqRel) != generation {
+            queue_twin(TwinJob::EsHam { entry: e.new_ref(), on });
+        }
+        return None;
+    }
+    let twin = e.es_twin[on].load(Ordering::Acquire);
+    if twin.is_null() {
+        return None;
+    }
+    a64(c.ham_binds).fetch_add(1, Ordering::Relaxed);
+    Some(twin)
+}
+/// The side-by-side twin for the pair of ellipses published now (twin worker), at most 16 per pipeline and base.
+fn make_es_ham(e: &Entry, on: usize) {
+    let Some(ham) = e.patch.es_ham[on].as_ref() else { return };
+    let (params, generation) = {
+        let p = lock(&ES_PUBLISH);
+        (p.published, ES_GENERATION.load(Ordering::Acquire))
+    };
+    if generation == 0 {
+        return;
+    }
+    let mut inner = lock(&e.inner);
+    let twin = if let Some(&(_, _, twin)) = inner.built_es.iter().find(|(o, p, _)| *o == on && *p == params) {
+        twin
+    } else if inner.built_es.iter().filter(|(o, _, _)| *o == on).count() >= MAX_TWINS_PER_PIPELINE {
+        core::ptr::null_mut()
+    } else {
+        let mut bytes = ham.container.clone();
+        let ok = dxil_patch::patch_placeholders(&mut bytes, &ham.offsets, &params.map(f32::from_bits));
+        TWIN_HR.set(None);
+        let twin = match (&inner.create, ok) {
+            (Some(create), true) => create.create(&bytes),
+            _ => core::ptr::null_mut(),
+        };
+        inner.built_es.push((on, params, twin));
+        let c = counters();
+        a32(if twin.is_null() { c.ham_failed } else { c.ham_built }).fetch_add(1, Ordering::Relaxed);
+        twin
+    };
+    e.es_twin[on].store(twin, Ordering::Release);
+    e.es_generation[on].store(generation, Ordering::Release);
+}
 fn fallback(e: Option<&Entry>, pso: *mut c_void) -> *mut c_void {
     match (e, e.and_then(|e| e.patch.fallback_group)) {
         (Some(e), Some(group)) if !e.patch.fallback.is_empty() => bind_fixed(e, &e.patch.fallback, group, pso),
@@ -953,6 +1140,7 @@ fn fallback(e: Option<&Entry>, pso: *mut c_void) -> *mut c_void {
 enum TwinJob {
     Fixed { entry: EntryRef, container: &'static [u8], group: usize, drop_description: bool },
     Alternate(EntryRef),
+    EsHam { entry: EntryRef, on: usize },
 }
 // SAFETY: an EntryRef counts a reference to an entry that is Send and Sync.
 unsafe impl Send for TwinJob {}
@@ -977,7 +1165,7 @@ fn queue_twin(job: TwinJob) {
 /// With two jobs on one entry neither is skipped (two references): a compile more, never one less.
 fn orphaned(job: &TwinJob) -> bool {
     let entry = match job {
-        TwinJob::Fixed { entry, .. } | TwinJob::Alternate(entry) => entry,
+        TwinJob::Fixed { entry, .. } | TwinJob::Alternate(entry) | TwinJob::EsHam { entry, .. } => entry,
     };
     entry.refs.load(Ordering::Acquire) == 1
 }
@@ -1002,13 +1190,17 @@ fn twin_worker() {
             TwinJob::Fixed { entry, container, group, drop_description } => {
                 fixed_twin(&entry, container, group);
                 // (an alternate still to be made needs the description)
-                if drop_description && (entry.patch.alternate_group.is_none() || entry.alternate_done.load(Ordering::Acquire) != 0) {
+                if drop_description
+                    && !entry.patch.has_es_ham()
+                    && (entry.patch.alternate_group.is_none() || entry.alternate_done.load(Ordering::Acquire) != 0)
+                {
                     lock(&entry.inner).create = None; // done for good: drop the owned description
                 }
             }
             TwinJob::Alternate(entry) => {
                 create_alternate(&entry);
             }
+            TwinJob::EsHam { entry, on } => make_es_ham(&entry, on),
         }
     }
 }
@@ -1048,7 +1240,8 @@ pub fn bound_code(code: &[u8]) -> Option<&'static [u8]> {
         }
         return on(Some(p.group)).then_some(&p.container[..]);
     }
-    // A mask-parameterised twin is never bound under engine stereo: its fallback is.
+    // A mask-parameterised twin is never bound under engine stereo: its fallback is. (A side-by-side hidden-area
+    // twin replaces the one answered here only at its bind; its bytecode varies with the ellipses.)
     if engine_stereo() && !p.fallback.is_empty() && on(p.fallback_group) {
         return Some(&p.fallback);
     }
@@ -1120,9 +1313,13 @@ pub fn bind(pso: &ID3D12PipelineState, side: i32) -> *mut c_void {
     let e = owner.as_deref();
     if let Some(e) = e.filter(|e| e.patch.fixed) {
         if let Some(alternate) = bind_alternate(e) {
-            return alternate;
+            return bind_es_ham(e, ES_ON_ALTERNATE).unwrap_or(alternate);
         }
-        return bind_fixed(e, &e.patch.container, e.patch.group, raw);
+        let twin = bind_fixed(e, &e.patch.container, e.patch.group, raw);
+        if twin != raw {
+            return bind_es_ham(e, ES_ON_FIXED).unwrap_or(twin);
+        }
+        return twin;
     }
     let c = counters();
     if a32(c.ham_patch).load(Ordering::Relaxed) == 0 {

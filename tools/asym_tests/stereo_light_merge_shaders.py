@@ -148,14 +148,17 @@ def eye_origin(ir, b0, b1, b12, x):
         '  %ev.stereo = and i1 %ev.two, %ev.eye',
         '  %%ev.w = load i32, i32 addrspace(3)* %s, align 4' % LEFT_WIDTH,
         '  %%ev.l = icmp ult i32 %s, %%ev.w' % x,
-        '  %%ev.row = select i1 %%ev.l, i32 %d, i32 %d' % (DEPTH_COLUMN[1], DEPTH_COLUMN[2]),
-        '  %%ev.m = call %s @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 %%ev.row)' % (F, b12),
-        '  %%ev.mw = extractvalue %s %%ev.m, 3' % F,
-        '  %ev.iw = fdiv fast float 1.000000e+00, %ev.mw',
     ]
+    # both eyes' rows at constant indices, then a per-pixel pick: an index that varies per thread is not a scalar load
+    rows = {1: 'ma', 2: 'mb'}
+    insert += ['  %%ev.%s = call %s @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 %d)' % (n, F, b12, DEPTH_COLUMN[e])
+               for e, n in rows.items()]
+    for c in range(4):
+        insert += ['  %%ev.%s%d = extractvalue %s %%ev.%s, %d' % (n, c, F, n, c) for n in rows.values()]
+        insert += ['  %%ev.m%s = select i1 %%ev.l, float %%ev.ma%d, float %%ev.mb%d' % ('w' if c == 3 else c, c, c)]
+    insert += ['  %ev.iw = fdiv fast float 1.000000e+00, %ev.mw']
     for c, value in enumerate(origin):
-        insert += ['  %%ev.m%d = extractvalue %s %%ev.m, %d' % (c, F, c),
-                   '  %%ev.p%d = fmul fast float %%ev.m%d, %%ev.iw' % (c, c),
+        insert += ['  %%ev.p%d = fmul fast float %%ev.m%d, %%ev.iw' % (c, c),
                    '  %%ev.o%d = select i1 %%ev.stereo, float %%ev.p%d, float %s' % (c, c, value)]
     head, tail = ir[:last.end()], ir[last.end():]
     uses = 0

@@ -33,7 +33,7 @@ const SHADER_MARGIN: f32 = 0.02;
 /// Under engine stereo the depth mask stays off. The near plane keeps the G-buffer from ever being written in the
 /// hidden cells, so they keep whatever the aliased transient memory held before. Per view, the patched shaders
 /// (ConeAO writing AO = 1, the fog overlay discarding) kept that memory from reaching the visible pixels. Under engine
-/// stereo those patches are off (shader_patches returns the original pipeline, publish_shader_ellipse is skipped), so
+/// stereo those per-view patches are off (one ellipse about the view's centre does not fit two eyes side by side), so
 /// ConeAO, SSS and the other passes that do not test depth for sky read the stale G-buffer. On RDNA 3 that memory can hold
 /// NaN bit patterns (the likely reading of the capture, not yet proven by a readback), and blurs, bloom and FSR history carry them into the visible image: the cyan/white blow-up in the
 /// left eye's bottom-left corner (build/amd-deep-audit/live-bike/bike_uncapped_ham1.jpg). The rectangle clears also
@@ -41,7 +41,9 @@ const SHADER_MARGIN: f32 = 0.02;
 /// against -0.27 RenderLightBuffers; 22.70 vs 21.85 ms in all, one profile each). A far-plane-only reset is no way out:
 /// it still pays a rectangle clear at every exit from DEPTH_WRITE, and geometry would write stencil in cells that read as
 /// sky by depth, so a pass classifying by stencil would rebuild positions at depth 0. Under engine stereo the hidden area acts
-/// only through rate_foveation's coarse hidden tiles, which change no data the later passes read.
+/// through the side-by-side shader patches instead (publish_stereo_shader_ellipse): the G-buffer stays whole, the patched
+/// passes write their own "nothing here" value for the pixels outside each eye's ellipse, and no rate image is needed
+/// (frame_graph.rs).
 #[no_mangle]
 pub static CyberpunkVR_HiddenAreaStereoDepth: AtomicU32 = AtomicU32::new(0);
 /// Whether the scene depth is masked: always per view, under engine stereo only with the A/B switch.
@@ -215,11 +217,19 @@ struct StereoCache {
     frusta: [(Fov, Fov); 2],
     rects: Arc<Vec<Rect>>,
 }
+/// Engine stereo's shader ellipses, both eyes, kept until their inputs change.
+struct StereoEllipse {
+    radius: f32,
+    outlines: u64,
+    frusta: [(Fov, Fov); 2],
+    scales: Option<[f32; 8]>,
+}
 #[derive(Default)]
 struct Rects {
     cache: [Option<Cache>; 2],
     stereo: Option<StereoCache>,
     ellipse: [EllipseCache; 2],
+    stereo_ellipse: Option<StereoEllipse>,
 }
 static RECTS: Mutex<Option<Rects>> = Mutex::new(None);
 static LOG: Mutex<()> = Mutex::new(());
@@ -566,6 +576,59 @@ fn publish_shader_ellipse(r: &Runtime, side: usize) {
     // SAFETY: four floats.
     unsafe { crate::shader_patches::cvr_shader_patches_publish(side as i32, &scales) };
 }
+/// One eye's shader ellipse in its own NDC (scales left, right, up, down; y down in the shader) holding everything
+/// `visible` shows of the window `rendered`, grown by SHADER_MARGIN; none when the window's centre is hidden.
+pub fn eye_shader_scales(fov: &Fov, rendered: &Fov, visible: hidden_area::Visible) -> Option<[f32; 4]> {
+    let grow = (1.0 + SHADER_MARGIN) * (1.0 + SHADER_MARGIN);
+    let fit = match visible {
+        hidden_area::Visible::Ellipse(radius) if rendered.left == -rendered.right && rendered.down == -rendered.up => {
+            // the per-view closed form (publish_shader_ellipse)
+            let r = radius / 100.0;
+            let (tan_x, tan_y) = (rendered.right, rendered.up);
+            let s = [tan_x / -fov.left, tan_x / fov.right, tan_y / fov.up, tan_y / -fov.down];
+            if s.iter().any(|v| !(*v > 0.0)) || !(r > 0.0) {
+                return None;
+            }
+            s.map(|v| (v / r) * (v / r))
+        }
+        v => hidden_area::shader_ellipse_scales_in(fov, v, rendered)?,
+    };
+    Some(fit.map(|s| s / grow))
+}
+/// Both eyes' shader ellipses side by side: the left eye's scales, then the right's.
+pub fn stereo_shader_scales(frusta: &[(Fov, Fov); 2], visible: [hidden_area::Visible; 2]) -> Option<[f32; 8]> {
+    let mut out = [0.0f32; 8];
+    for (e, (fov, rendered)) in frusta.iter().enumerate() {
+        out[e * 4..e * 4 + 4].copy_from_slice(&eye_shader_scales(fov, rendered, visible[e])?);
+    }
+    Some(out)
+}
+/// Engine stereo: each eye's ellipse for the side-by-side shader patches (shader_patches::publish_stereo), from its
+/// own frustum and the radius or its lens outline, as the depth cells would be built.
+fn publish_stereo_shader_ellipse(r: &Runtime) {
+    let (Some(left), Some(right)) = (frustum_eye(r, 0), frustum_eye(r, 1)) else { return };
+    let frusta = [left, right];
+    let (radius, outlines) = shape_key(r);
+    let scales = {
+        let mut guard = lock(&RECTS);
+        let rects = guard.get_or_insert_with(Rects::default);
+        let stale = rects.stereo_ellipse.as_ref().is_none_or(|c| {
+            c.radius != radius
+                || c.outlines != outlines
+                || (0..2).any(|e| !same_fov(&c.frusta[e].0, &frusta[e].0) || !same_fov(&c.frusta[e].1, &frusta[e].1))
+        });
+        if stale {
+            let lenses = [outline(r, 0), outline(r, 1)];
+            let visible = |e: usize| lenses[e].as_deref().map_or(hidden_area::Visible::Ellipse(radius), |p| hidden_area::Visible::Outline(p));
+            let scales = stereo_shader_scales(&frusta, [visible(0), visible(1)]);
+            rects.stereo_ellipse = Some(StereoEllipse { radius, outlines, frusta, scales });
+        }
+        rects.stereo_ellipse.as_ref().and_then(|c| c.scales)
+    };
+    if let Some(scales) = scales {
+        crate::shader_patches::publish_stereo(&scales);
+    }
+}
 /// The hidden cells of `resource` to `depth`, only while the resource is in DEPTH_WRITE: before the barrier that ends
 /// its depth writes, or after the one that starts them.
 unsafe fn clear_hidden(
@@ -764,7 +827,7 @@ pub unsafe extern "C" fn cvr_hidden_area_after_depth_clear(
     // Engine stereo's scene depth is both eyes side by side: twice the eye's aspect.
     let aspect = if (r.engine_stereo)() { 2.0 * (r.aspect)() } else { (r.aspect)() };
     let only = load(r.node);
-    let mut masked = on
+    let scene = on
         && (0..=1).contains(&side)
         && rects == 0
         && depth == 0.0
@@ -773,8 +836,12 @@ pub unsafe extern "C" fn cvr_hidden_area_after_depth_clear(
         && t.height >= 256
         && (t.width as f32 / t.height as f32 - aspect).abs() <= 0.02 * aspect
         && (only == 0 || only == node)
-        && depth_mask(r)
         && !(r.menu_mode)();
+    // Engine stereo publishes both eyes' ellipses at every scene-depth clear, whether or not the depth is masked.
+    if scene && (r.engine_stereo)() {
+        publish_stereo_shader_ellipse(r);
+    }
+    let mut masked = scene && depth_mask(r);
     if masked {
         let cover = rects_for(r, side as usize, t.width, t.height).filter(|c| !c.is_empty());
         masked = cover.is_some();
@@ -1167,5 +1234,101 @@ mod frustum_tests {
         assert_eq!(g.right, 0.7f32.tan(), "a guard not finite is none");
         let (h, _) = eye_frustum(Some(own), Some(window), 7.0, Some(other), 0.0, 0.0).unwrap();
         assert_eq!(h.right, 0.7f32.tan().max(0.9f32.tan()), "the guard clamped to 1");
+    }
+}
+
+#[cfg(test)]
+mod stereo_shader_tests {
+    use super::{eye_shader_scales, stereo_shader_scales, Fov};
+    use crate::hidden_area::{hidden_in, Visible};
+
+    /// The patched shader's test for eye-local NDC (y down) with the placeholders as the plugin writes them.
+    fn shader_visible(scales: &[f32; 4], nx: f32, ny: f32) -> bool {
+        let q = |s: f32| {
+            let p = 1.0f32 + if (0.0..7.99).contains(&s) { s } else { 7.99 } / 8.0;
+            (p - 1.0) * 8.0
+        };
+        let a = q(if nx < 0.0 { scales[0] } else { scales[1] });
+        let b = q(if ny < 0.0 { scales[2] } else { scales[3] });
+        a * nx * nx + b * ny * ny <= 1.0
+    }
+
+    /// Every pixel of a w x h eye the mask shows passes the shader's test; returns how many it skips.
+    fn contains(fov: &Fov, rendered: &Fov, v: Visible, scales: &[f32; 4], w: u32, h: u32) -> u32 {
+        let mut skipped = 0;
+        for py in 0..h {
+            for px in 0..w {
+                let nx = (px as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+                let ny = (py as f32 + 0.5) / h as f32 * 2.0 - 1.0;
+                let tx = rendered.left + (nx + 1.0) * 0.5 * (rendered.right - rendered.left);
+                let ty = rendered.up - (ny + 1.0) * 0.5 * (rendered.up - rendered.down);
+                let shown = !hidden_in(fov, v, tx, ty);
+                let kept = shader_visible(scales, nx, ny);
+                assert!(!shown || kept, "a visible pixel ({px}, {py}) skipped: ndc ({nx}, {ny})");
+                skipped += !kept as u32;
+            }
+        }
+        skipped
+    }
+
+    fn quest() -> [(Fov, Fov); 2] {
+        let left = Fov { left: (-0.942f32).tan(), right: 0.698f32.tan(), up: 0.778f32.tan(), down: (-0.954f32).tan() };
+        let right = Fov { left: -left.right, right: -left.left, ..left };
+        // engine stereo renders each eye through a symmetric window holding its FOV
+        let sym = |f: &Fov| {
+            let (x, y) = ((-f.left).max(f.right), f.up.max(-f.down));
+            Fov { left: -x, right: x, up: y, down: -y }
+        };
+        [(left, sym(&left)), (right, sym(&right))]
+    }
+
+    #[test]
+    fn no_visible_pixel_is_skipped_and_the_corners_are() {
+        let (w, h) = (540u32, 584u32);
+        for radius in [100.0f32, 85.0, 70.0] {
+            let frusta = quest();
+            let s = stereo_shader_scales(&frusta, [Visible::Ellipse(radius); 2]).unwrap();
+            for e in 0..2 {
+                let (fov, rendered) = &frusta[e];
+                let scales: [f32; 4] = s[e * 4..e * 4 + 4].try_into().unwrap();
+                let skipped = contains(fov, rendered, Visible::Ellipse(radius), &scales, w, h);
+                assert!(skipped > w * h / 20, "radius {radius} eye {e}: only {skipped} skipped");
+            }
+            // mirrored eyes, mirrored ellipses
+            assert_eq!((s[0], s[1], s[2], s[3]), (s[5], s[4], s[6], s[7]));
+        }
+    }
+
+    #[test]
+    fn an_off_centre_window_and_a_lens_outline_hold_too() {
+        let (w, h) = (400u32, 432u32);
+        let [(fov, _), _] = quest();
+        // the eye's own frustum as the window: off centre
+        let rendered = fov;
+        let s = eye_shader_scales(&fov, &rendered, Visible::Ellipse(90.0)).unwrap();
+        assert!(contains(&fov, &rendered, Visible::Ellipse(90.0), &s, w, h) > 0);
+        // a lens outline (an octagon inside the FOV, tangents)
+        let k = 0.8f32;
+        let outline: Vec<[f32; 2]> = (0..8)
+            .map(|i| {
+                let a = i as f32 * core::f32::consts::FRAC_PI_4 + 0.3;
+                let (x, y) = (a.cos(), a.sin());
+                [k * if x < 0.0 { -fov.left } else { fov.right } * x, k * if y < 0.0 { -fov.down } else { fov.up } * y]
+            })
+            .collect();
+        let sym = quest()[0].1;
+        for window in [sym, rendered] {
+            let s = eye_shader_scales(&fov, &window, Visible::Outline(&outline)).unwrap();
+            assert!(contains(&fov, &window, Visible::Outline(&outline), &s, w, h) > 0);
+        }
+    }
+
+    #[test]
+    fn a_hidden_centre_publishes_nothing() {
+        let fov = Fov { left: 0.2, right: 1.0, up: 1.0, down: -1.0 };
+        let rendered = Fov { left: -1.0, right: 1.0, up: 1.0, down: -1.0 };
+        assert!(eye_shader_scales(&fov, &rendered, Visible::Ellipse(100.0)).is_none());
+        let [a, _] = quest();
+        assert!(stereo_shader_scales(&[a, (fov, rendered)], [Visible::Ellipse(100.0); 2]).is_none());
     }
 }

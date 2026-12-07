@@ -23,7 +23,12 @@ leaves even that out, so the twin is also the more exact inverse at rest.
 Output: <FNV-1a of the original>.dxil, a signed container with nothing appended, loaded from `asym_ssr\\`
 beside the plugin like the fog twins from `asym\\` (Render/HiddenAreaShaders.cpp, CyberpunkVR_AsymSsrPatch).
 
-  py -3.13 -B asym_ssr_shaders.py --shaders DIR_WITH_ORIGINAL_DXIL --out OUT_DIR
+--es-out DIR also writes the traces (TRACES, PLANAR) without the wide merge for `asym_ssr_es\\`: engine stereo never
+tags the block for it (ssr_merge.rs Prepare), so the store, header ring and lookup are dead there. shader_patches.rs
+binds them in place of the `asym_ssr\\` twin under engine stereo. FILL is the merge alone (cheap with its switch off)
+and the rest have no merge: no ES twin.
+
+  py -3.13 -B asym_ssr_shaders.py --shaders DIR_WITH_ORIGINAL_DXIL --out OUT_DIR [--es-out DIR]
 """
 import argparse
 import re
@@ -1368,7 +1373,7 @@ def stereo_cross(ir):
     return '\n'.join(lines), 1
 
 
-def build(original, key=None):
+def build(original, key=None, merge=True):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         ir = ham.disassemble(original, work)
@@ -1378,11 +1383,13 @@ def build(original, key=None):
         else:
             ir, count = shift_reconstruction(ir)
             if key in TRACES:
-                ir, merges = wide_merge(ir)
+                if merge:
+                    ir, merges = wide_merge(ir)
                 ir, crossed = stereo_cross(ir)
                 fades += crossed
             elif key == PLANAR:
-                ir, merges = planar_merge(ir)
+                if merge:
+                    ir, merges = planar_merge(ir)
                 ir, halves = eye_half_exit(ir)
             else:
                 ir, fades = shared_view_fade(ir)
@@ -1396,6 +1403,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--shaders', type=Path, required=True, help='original shaders named <fnv1a>.dxil')
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--es-out', type=Path, help='also write the traces without the wide merge (engine stereo)')
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     failed = 0
@@ -1414,6 +1422,14 @@ def main():
         print('OK %016x %s: %d reconstruction site(s) shifted, %d shared-view fade(s), %d wide merge(s), '
               '%d eye-half exit(s), %d -> %d bytes'
               % (key, name, count, fades, merges, halves, len(original), len(patched)))
+        if args.es_out and (key in TRACES or key == PLANAR):
+            args.es_out.mkdir(parents=True, exist_ok=True)
+            try:
+                clean = build(original, key, merge=False)[0]
+            except Exception as error:
+                print('FAILED %016x %s (engine stereo): %s' % (key, name, error)); failed += 1; continue
+            (args.es_out / ('%016x.dxil' % key)).write_bytes(clean)
+            print('OK %016x engine stereo, no wide merge: %d bytes' % (key, len(clean)))
     return 1 if failed else 0
 
 
