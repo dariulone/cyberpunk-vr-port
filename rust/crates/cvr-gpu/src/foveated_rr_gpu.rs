@@ -4,7 +4,7 @@
 //! SssGuide, RefractionGuide, ColorAfterParticles), and `CompositeRr` blends the centre's 1:1 RR output over the
 //! Catmull-Rom upscaled peripheral RR output into the eye target. Compiled via FXC `cs_5_1` (>8 UAVs in one dispatch).
 use core::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use cvr_host::log;
 use windows::core::{Interface, PCSTR};
@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-pub use crate::foveated_gpu::Region;
+pub use crate::foveated_gpu::{CompositeOpts, Region};
 
 const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
 pub const RR_INPUT_COUNT: usize = 12;
@@ -176,15 +176,18 @@ float4 Upscaled(float2 uv) {
     const float2 t0 = (p1 - 1.0) / size;
     const float2 t12 = (p1 + w2 / w12) / size;
     const float2 t3 = (p1 + 2.0) / size;
-    float4 c = Peripheral.SampleLevel(LinearClamp, float2(t0.x, t0.y), 0) * (w0.x * w0.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t12.x, t0.y), 0) * (w12.x * w0.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t3.x, t0.y), 0) * (w3.x * w0.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t0.x, t12.y), 0) * (w0.x * w12.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t12.x, t12.y), 0) * (w12.x * w12.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t3.x, t12.y), 0) * (w3.x * w12.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t0.x, t3.y), 0) * (w0.x * w3.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t12.x, t3.y), 0) * (w12.x * w3.y);
-    c += Peripheral.SampleLevel(LinearClamp, float2(t3.x, t3.y), 0) * (w3.x * w3.y);
+    // 5-tap cross Catmull-Rom (omits the 4 tiny corner taps, normalized for exact unity DC gain).
+    const float k0 = w12.x * w0.y;
+    const float k1 = w0.x * w12.y;
+    const float k2 = w12.x * w12.y;
+    const float k3 = w3.x * w12.y;
+    const float k4 = w12.x * w3.y;
+    float4 c = Peripheral.SampleLevel(LinearClamp, float2(t12.x, t0.y), 0) * k0;
+    c += Peripheral.SampleLevel(LinearClamp, float2(t0.x, t12.y), 0) * k1;
+    c += Peripheral.SampleLevel(LinearClamp, float2(t12.x, t12.y), 0) * k2;
+    c += Peripheral.SampleLevel(LinearClamp, float2(t3.x, t12.y), 0) * k3;
+    c += Peripheral.SampleLevel(LinearClamp, float2(t12.x, t3.y), 0) * k4;
+    c /= (k0 + k1 + k2 + k3 + k4);
     const int2 q = int2(p1 - 0.5);
     const int2 last = int2(pw, ph) - 1;
     const float4 a = Peripheral.Load(int3(clamp(q, int2(0, 0), last), 0));
@@ -198,18 +201,36 @@ float4 Upscaled(float2 uv) {
 void CompositeRr(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= dimensions.zw)) return;
     const float2 local = float2(id.xy) + 0.5 - float2(region.xy);
-    const float2 edge = min(local, float2(region.zw) - local);
-    const float blend = saturate(min(edge.x, edge.y) / max(1.0, 0.04 * min(region.z, region.w)));
+    const float2 rawEdge = min(local, float2(region.zw) - local);
+    // Skip feathering on any edge that sits on the eye's output boundary (e.g. nasal edge on asymmetric FOV).
+    const float left = region.x == 0u ? 1e9 : local.x;
+    const float right = (region.x + region.z >= dimensions.z) ? 1e9 : (float(region.z) - local.x);
+    const float top = region.y == 0u ? 1e9 : local.y;
+    const float bottom = (region.y + region.w >= dimensions.w) ? 1e9 : (float(region.w) - local.y);
+    const float minEdge = min(min(left, right), min(top, bottom));
+    const float blend = saturate(minEdge / max(1.0, 0.04 * min(region.z, region.w)));
     const int2 texel = clamp(int2(id.xy) - int2(region.xy), int2(0, 0), int2(region.zw) - 1);
     float4 value;
-    if (blend >= 1.0) {
+    [branch] if (blend >= 1.0) {
         value = Center.Load(int3(texel, 0));
     } else {
-        value = Upscaled((float2(id.xy) + 0.5) / float2(dimensions.zw));
+        const float2 uv = (float2(id.xy) + 0.5) / float2(dimensions.zw);
+        const float minDim = float(min(dimensions.z, dimensions.w));
+        const float farMargin = 0.15 * minDim;
+        const float farBand = 0.03 * minDim;
+        [branch] if (flags.y != 0u && minEdge < -(farMargin + farBand)) {
+            value = Peripheral.SampleLevel(LinearClamp, uv, 0);
+        } else {
+            value = Upscaled(uv);
+            if (flags.y != 0u && minEdge < -farMargin) {
+                const float t = saturate((-minEdge - farMargin) / max(1.0, farBand));
+                value = lerp(value, Peripheral.SampleLevel(LinearClamp, uv, 0), t);
+            }
+        }
         if (blend > 0.0) value = lerp(value, Center.Load(int3(texel, 0)), blend);
     }
-    if (flags.x && all(edge >= 0) && min(edge.x, edge.y) < 3) value = float4(1, 0, 0, 1);
-    Output[id.xy] = value;
+    if (flags.x && all(rawEdge >= 0) && min(rawEdge.x, rawEdge.y) < 3) value = float4(1, 0, 0, 1);
+    Output[id.xy + bases0.xy] = value;
 }
 "#;
 
@@ -305,8 +326,8 @@ const DEFAULT_FORMATS: [DXGI_FORMAT; RR_INPUT_COUNT] = [
     DXGI_FORMAT_R16G16B16A16_FLOAT,   // 11: ColorAfterParticles
 ];
 
-fn barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
-    let b = D3D12_RESOURCE_BARRIER {
+fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -318,7 +339,12 @@ fn barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, before: 
                 StateAfter: after,
             }),
         },
-    };
+    }
+}
+
+#[cfg(test)]
+fn barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
+    let b = transition(resource, before, after);
     // SAFETY: live recording list.
     unsafe { list.ResourceBarrier(&[b]) };
 }
@@ -376,14 +402,33 @@ fn hlsl(entry: &core::ffi::CStr) -> Option<ID3DBlob> {
     code
 }
 
-fn compile(device: &ID3D12Device, root: &ID3D12RootSignature, entry: &core::ffi::CStr) -> Option<ID3D12PipelineState> {
+fn hlsl_bytes(entry: &core::ffi::CStr) -> Option<Vec<u8>> {
     let blob = hlsl(entry)?;
+    // SAFETY: valid D3DCompile output blob.
+    Some(unsafe { core::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }.to_vec())
+}
+
+fn cached_bytecode(entry: &core::ffi::CStr) -> Option<&'static [u8]> {
+    static PREPARE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    static COMPOSITE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let slot = if entry == c"PrepareRr" {
+        &PREPARE
+    } else if entry == c"CompositeRr" {
+        &COMPOSITE
+    } else {
+        return None;
+    };
+    slot.get_or_init(|| hlsl_bytes(entry)).as_deref()
+}
+
+fn compile(device: &ID3D12Device, root: &ID3D12RootSignature, entry: &core::ffi::CStr) -> Option<ID3D12PipelineState> {
+    let bytes = cached_bytecode(entry)?;
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: same pointer without AddRef; ManuallyDrop field.
         pRootSignature: unsafe { core::mem::transmute_copy(root) },
         CS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: unsafe { blob.GetBufferPointer() },
-            BytecodeLength: unsafe { blob.GetBufferSize() },
+            pShaderBytecode: bytes.as_ptr() as *const c_void,
+            BytecodeLength: bytes.len(),
         },
         ..Default::default()
     };
@@ -680,25 +725,30 @@ impl RrGpu {
         let heap = s.bindings[index].heap.clone();
         let pass = if central { &s.center } else { &s.periphery };
         let r = pass.region;
-        let mut keep: Vec<*mut c_void> = Vec::with_capacity(34);
-        keep.push(heap.as_raw());
-        keep.push(root.as_raw());
-        keep.push(prepare.as_raw());
-        keep.push(src.output);
-        keep.push(raw(&s.dummy_rgba));
-        keep.push(raw(&s.dummy_r32));
-        keep.push(raw(&s.dummy_uav_rgba));
-        keep.push(raw(&s.dummy_uav_r32));
-        for &p in &src.inputs {
-            if !p.is_null() {
-                keep.push(p);
+        let mut keep = [core::ptr::null_mut(); 34];
+        let mut n = 0usize;
+        let mut push_keep = |ptr: *mut c_void| {
+            if !ptr.is_null() {
+                keep[n] = ptr;
+                n += 1;
             }
+        };
+        push_keep(heap.as_raw());
+        push_keep(root.as_raw());
+        push_keep(prepare.as_raw());
+        push_keep(src.output);
+        push_keep(raw(&s.dummy_rgba));
+        push_keep(raw(&s.dummy_r32));
+        push_keep(raw(&s.dummy_uav_rgba));
+        push_keep(raw(&s.dummy_uav_r32));
+        for &p in &src.inputs {
+            push_keep(p);
         }
         for t in pass.inputs.iter().flatten() {
-            keep.push(t.as_raw());
+            push_keep(t.as_raw());
         }
-        keep.push(raw(&pass.output));
-        if !crate::command_resources::keep(list, &keep) {
+        push_keep(raw(&pass.output));
+        if !crate::command_resources::keep(list, &keep[..n]) {
             return false;
         }
 
@@ -742,13 +792,28 @@ impl RrGpu {
             list.Dispatch(r.input_w.div_ceil(8), r.input_h.div_ceil(8), 1);
         }
         let pass = if central { &s.center } else { &s.periphery };
+        let mut barriers = Vec::with_capacity(RR_INPUT_COUNT);
         for t in pass.inputs.iter().flatten() {
-            barrier(list, t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            barriers.push(transition(t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        }
+        if !barriers.is_empty() {
+            // SAFETY: live recording list and retained private pass inputs.
+            unsafe { list.ResourceBarrier(&barriers) };
         }
         true
     }
 
     pub fn composite(&self, list: &ID3D12GraphicsCommandList, src: &RrSource, boundary: bool) -> bool {
+        self.composite_at(list, src, [0, 0], CompositeOpts { boundary, ..Default::default() })
+    }
+
+    pub fn composite_at(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        src: &RrSource,
+        output_origin: [u32; 2],
+        opts: CompositeOpts,
+    ) -> bool {
         let mut s = self.lock();
         let Some(index) = s.bind(src) else { return false };
         let (Some(root), Some(composite)) = (s.root.clone(), s.composite.clone()) else {
@@ -766,13 +831,19 @@ impl RrGpu {
         if !crate::command_resources::keep(list, &keep) {
             return false;
         }
+        let mut pre = Vec::with_capacity(2);
         for t in [&s.center.output, &s.periphery.output].into_iter().flatten() {
-            barrier(list, t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            pre.push(transition(t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        }
+        if !pre.is_empty() {
+            // SAFETY: live recording list and retained private outputs.
+            unsafe { list.ResourceBarrier(&pre) };
         }
         let c = s.center.region;
         let data = Constants {
             dimensions: [src.render_w, src.render_h, src.output_w, src.output_h],
-            flags: [boundary as u32, 0, 0, 0],
+            bases0: [output_origin[0], output_origin[1], 0, 0],
+            flags: [opts.boundary as u32, opts.fast_periph as u32, 0, 0],
             rect: [c.source_x as f32, c.source_y as f32, c.input_w as f32, c.input_h as f32],
             region: [c.x, c.y, c.width, c.height],
             ..Default::default()
@@ -787,25 +858,28 @@ impl RrGpu {
             list.SetComputeRootDescriptorTable(1, gpu);
             list.SetComputeRoot32BitConstants(2, (core::mem::size_of::<Constants>() / 4) as u32, &data as *const Constants as *const c_void, 0);
             list.Dispatch(src.output_w.div_ceil(8), src.output_h.div_ceil(8), 1);
-            let uav = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: core::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: core::mem::transmute_copy(&src.output),
-                    }),
-                },
-            };
-            list.ResourceBarrier(&[uav]);
         }
+        let mut post = Vec::with_capacity(2 * RR_INPUT_COUNT + 3);
+        post.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                // SAFETY: borrowed game output kept alive by `keep`.
+                UAV: core::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: unsafe { core::mem::transmute_copy(&src.output) },
+                }),
+            },
+        });
         for pass in [&s.center, &s.periphery] {
             if let Some(o) = &pass.output {
-                barrier(list, o, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                post.push(transition(o, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             }
             for t in pass.inputs.iter().flatten() {
-                barrier(list, t, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                post.push(transition(t, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             }
         }
+        // SAFETY: live recording list and retained private/game resources.
+        unsafe { list.ResourceBarrier(&post) };
         true
     }
 
@@ -1035,5 +1109,102 @@ mod tests {
         assert!((p_mv[pi * 4] - 2.0).abs() < 1e-4);
         assert!((p_mv[pi * 4 + 1] - 1.0).abs() < 1e-4);
         assert_eq!(p_bias[pi], 255);
+    }
+
+    #[test]
+    fn composite_rr_at_right_eye_origin_leaves_left_half_untouched_on_warp() {
+        let mut b = Bench::warp();
+        let (rw, rh) = (16u32, 16u32);
+        let (ow, oh) = (16u32, 16u32);
+        // Side-by-side 32x16 inputs & output: left eye sentinel = (7, 8, 9, 1), right eye = (1, 2, 3, 1).
+        let mut sbs_color = vec![[1.0f32, 2.0, 3.0, 1.0]; (2 * rw * rh) as usize];
+        let mut sbs_out_init = vec![[0.0f32; 4]; (2 * ow * oh) as usize];
+        for y in 0..rh {
+            for x in 0..rw {
+                sbs_color[(y * 2 * rw + x) as usize] = [7.0, 8.0, 9.0, 1.0];
+                sbs_out_init[(y * 2 * ow + x) as usize] = [7.0, 8.0, 9.0, 1.0];
+            }
+        }
+        let sbs_depth = vec![0.5f32; (2 * rw * rh) as usize];
+        let sbs_motion = vec![[0.0f32; 4]; (2 * rw * rh) as usize];
+        let t_color = upload_rgba32f(&mut b, 2 * rw, rh, &sbs_color);
+        let t_depth = upload_r32(&mut b, 2 * rw, rh, &sbs_depth);
+        let t_motion = upload_rgba32f(&mut b, 2 * rw, rh, &sbs_motion);
+        let t_out = b.texture(DXGI_FORMAT_R32G32B32A32_FLOAT, 2 * ow, oh, true);
+        let t_seed = upload_rgba32f(&mut b, 2 * ow, oh, &sbs_out_init);
+        b.run(|list| {
+            barrier(list, &t_seed.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(list, &t_out.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            unsafe { list.CopyResource(&t_out.resource, &t_seed.resource) };
+            barrier(list, &t_out.resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        });
+
+        let center = Region { x: 4, y: 4, width: 8, height: 8, input_w: 8, input_h: 8, source_x: 4, source_y: 4 };
+        let periphery = Region { x: 0, y: 0, width: 8, height: 8, input_w: 8, input_h: 8, source_x: 0, source_y: 0 };
+        let mut fmts = [DXGI_FORMAT(0); RR_INPUT_COUNT];
+        fmts[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        fmts[1] = DXGI_FORMAT_R32_FLOAT;
+        fmts[2] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let gpu = RrGpu::default();
+        assert!(gpu.initialize(&b.device, center, periphery, fmts, DXGI_FORMAT_R32G32B32A32_FLOAT));
+
+        // Seed private center (0.25, 0.5, 0.75, 1) and periphery (0.1, 0.2, 0.3, 1) outputs directly.
+        let c_seed = upload_rgba32f(&mut b, 8, 8, &vec![[0.25f32, 0.5, 0.75, 1.0]; 64]);
+        let p_seed = upload_rgba32f(&mut b, 8, 8, &vec![[0.1f32, 0.2, 0.3, 1.0]; 64]);
+        let (c_out, p_out) = {
+            let s = gpu.lock();
+            (s.center.output.clone().unwrap(), s.periphery.output.clone().unwrap())
+        };
+        let mut sub_xy = [[0u32; 2]; RR_INPUT_COUNT];
+        sub_xy[0] = [rw, 0];
+        sub_xy[1] = [rw, 0];
+        sub_xy[2] = [rw, 0];
+        let mut inputs = [core::ptr::null_mut(); RR_INPUT_COUNT];
+        inputs[0] = t_color.resource.as_raw();
+        inputs[1] = t_depth.resource.as_raw();
+        inputs[2] = t_motion.resource.as_raw();
+        let src = RrSource {
+            inputs,
+            sub_xy,
+            output: t_out.resource.as_raw(),
+            render_w: rw,
+            render_h: rh,
+            output_w: ow,
+            output_h: oh,
+            motion_scale_x: 1.0,
+            motion_scale_y: 1.0,
+            low_motion: true,
+            inverted: true,
+        };
+        b.run(|list| {
+            barrier(list, &c_seed.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(list, &p_seed.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(list, &c_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            barrier(list, &p_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            unsafe {
+                list.CopyResource(&c_out, &c_seed.resource);
+                list.CopyResource(&p_out, &p_seed.resource);
+            }
+            barrier(list, &c_out, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            barrier(list, &p_out, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            assert!(gpu.prepare(list, &src, true));
+            assert!(gpu.prepare(list, &src, false));
+            assert!(gpu.composite_at(list, &src, [ow, 0], CompositeOpts { boundary: false, fast_periph: true }));
+        });
+
+        let out = to_f32s(&b.read(&t_out));
+        // Left eye [0..ow) must remain untouched (7, 8, 9, 1).
+        for y in 0..oh {
+            for x in 0..ow {
+                let idx = ((y * 2 * ow + x) * 4) as usize;
+                assert_eq!(&out[idx..idx + 4], &[7.0, 8.0, 9.0, 1.0], "left eye corrupted at ({x},{y})");
+            }
+        }
+        // Right eye center (ow + 8, 8) must match center seed (0.25, 0.5, 0.75, 1.0).
+        let rc = ((8 * 2 * ow + (ow + 8)) * 4) as usize;
+        assert!((out[rc] - 0.25).abs() < 1e-4 && (out[rc + 1] - 0.5).abs() < 1e-4 && (out[rc + 2] - 0.75).abs() < 1e-4);
+        // Right eye far corner (ow, 0) must match periphery seed (0.1, 0.2, 0.3, 1.0).
+        let rp = ((ow) * 4) as usize;
+        assert!((out[rp] - 0.1).abs() < 1e-4 && (out[rp + 1] - 0.2).abs() < 1e-4 && (out[rp + 2] - 0.3).abs() < 1e-4);
     }
 }

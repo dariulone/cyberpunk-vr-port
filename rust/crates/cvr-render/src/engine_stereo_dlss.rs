@@ -1875,9 +1875,13 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             c.used = false;
         }
     }
-    let zero_copy_eye1 = !rr
-        && CyberpunkVR_EngineStereoDlssZeroCopy.load(Ordering::Relaxed) != 0
-        && crate::foveated_dlss::zero_copy_ready();
+    let zero_copy_allowed =
+        mode & (2 | 16 | 32) == 0 && CyberpunkVR_EngineStereoDlssZeroCopy.load(Ordering::Relaxed) != 0;
+    let zero_copy_sr_eye1 = !rr && zero_copy_allowed && crate::foveated_dlss::zero_copy_ready();
+    let zero_copy_rr = [
+        rr && zero_copy_allowed && crate::foveated_rr::zero_copy_ready(0),
+        rr && zero_copy_allowed && crate::foveated_rr::zero_copy_ready(1),
+    ];
     for step in 0..2usize {
         let eye = if mode & 1 != 0 { 1 - step } else { step };
         if eye == 1 && mode & 4 != 0 {
@@ -1955,7 +1959,7 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
         res[2] = unsafe { set_constants(&values, frame, &handle) };
         let mut r = RESULT_OK;
         for attempt in 0..2u32 {
-            let use_zero_copy = eye == 1 && zero_copy_eye1 && attempt == 0;
+            let use_zero_copy = attempt == 0 && if rr { zero_copy_rr[eye] } else { eye == 1 && zero_copy_sr_eye1 };
             let mut eye_tags = s.tags.tag;
             // SAFETY: an export of the C++ half.
             let copy_left =
@@ -1984,7 +1988,7 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                     eye_tags[i].extent = half(&a, if mode & 2 != 0 { 0 } else { eye });
                 }
                 // The left eye reads in place (DLSS), or copies of its inputs (RR); its output is written in place.
-                // Under Foveated DLSS SR zero-copy, Eye 1's Prepare/Composite shaders also read & write in place.
+                // Under Foveated DLSS SR/RR zero-copy, Prepare/Composite read & write the raw SBS textures in place.
                 if (eye != 1 && !(copy_left && is_input))
                     || use_zero_copy
                     || (!is_input && !is_output)
@@ -2130,7 +2134,11 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             EVALUATING_AREAS.with(|e| e.set(areas));
             EVALUATING_EYE.with(|e| e.set(eye as i32));
             if use_zero_copy {
-                crate::foveated_dlss::begin_zero_copy_eval();
+                if rr {
+                    crate::foveated_rr::begin_zero_copy_eval();
+                } else {
+                    crate::foveated_dlss::begin_zero_copy_eval();
+                }
             }
             // SAFETY: Streamline's evaluate (the original).
             r = unsafe {
@@ -2144,10 +2152,18 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             };
             EVALUATING_EYE.with(|e| e.set(-1));
             if use_zero_copy {
-                let (handled, retry) = crate::foveated_dlss::end_zero_copy_eval();
+                let (handled, retry) = if rr {
+                    crate::foveated_rr::end_zero_copy_eval()
+                } else {
+                    crate::foveated_dlss::end_zero_copy_eval()
+                };
                 if retry || !crate::streamline::is_ok(r) || !handled {
                     if !retry {
-                        crate::foveated_dlss::fault_zero_copy();
+                        if rr {
+                            crate::foveated_rr::fault_zero_copy(eye);
+                        } else {
+                            crate::foveated_dlss::fault_zero_copy();
+                        }
                     }
                     if let Some(l) = profile_list {
                         cvr_gpu::scene_profile::end_range(l);

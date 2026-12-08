@@ -8,7 +8,7 @@ use core::ffi::{c_char, c_void, CStr};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::*};
 use std::sync::{Mutex, MutexGuard};
 
-use cvr_gpu::foveated_rr_gpu::{Region as GpuRegion, RrGpu, RrSource, RR_INPUT_COUNT};
+use cvr_gpu::foveated_rr_gpu::{CompositeOpts, Region as GpuRegion, RrGpu, RrSource, RR_INPUT_COUNT};
 use cvr_host::fast::FastMap;
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -401,6 +401,8 @@ static RETIRED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static HAS_RETIRED: AtomicBool = AtomicBool::new(false);
 static HAS_VIEWS: AtomicBool = AtomicBool::new(false);
 static RR_ACTIVE_SEEN: AtomicBool = AtomicBool::new(false);
+static EYE_READY: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static ZERO_COPY_FAULTED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
 pub fn note_rr_active() {
     RR_ACTIVE_SEEN.store(true, Ordering::Release);
@@ -670,6 +672,43 @@ static ROUTES: [[AtomicUsize; 4]; MAX_MODULES * 2] = [const { [const { AtomicUsi
 
 thread_local! {
     static INTERNAL: Cell<bool> = const { Cell::new(false) };
+    /// Explicit TLS scope set by `engine_stereo_dlss` ONLY while an eye evaluates zero-copy on raw SBS resources.
+    static ZERO_COPY_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Set by `process()` when zero-copy handled the call (prevents silent pass-through on unhooked NGX).
+    static ZERO_COPY_HANDLED: Cell<bool> = const { Cell::new(false) };
+    /// Set by `process()` when zero-copy needs `engine_stereo_dlss` to retry with copies this frame.
+    static ZERO_COPY_RETRY: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn zero_copy_ready(eye: usize) -> bool {
+    eye < 2
+        && INSTALLED.load(Acquire)
+        && EYE_READY[eye].load(Acquire)
+        && !ZERO_COPY_FAULTED[eye].load(Acquire)
+        && CyberpunkVR_FoveatedRrEnable.load(Relaxed) != 0
+        && foveated::enabled(foveated::cvr_foveated_get_applied_settings())
+        && unsafe { GetMenuMode() } == 0
+}
+pub fn begin_zero_copy_eval() {
+    ZERO_COPY_ACTIVE.with(|c| c.set(true));
+    ZERO_COPY_HANDLED.with(|c| c.set(false));
+    ZERO_COPY_RETRY.with(|c| c.set(false));
+}
+pub fn end_zero_copy_eval() -> (bool, bool) {
+    ZERO_COPY_ACTIVE.with(|c| c.set(false));
+    let handled = ZERO_COPY_HANDLED.with(|c| c.replace(false));
+    let retry = ZERO_COPY_RETRY.with(|c| c.replace(false));
+    (handled, retry)
+}
+pub fn fault_zero_copy(eye: usize) {
+    if eye < 2 {
+        EYE_READY[eye].store(false, Release);
+        if !ZERO_COPY_FAULTED[eye].swap(true, AcqRel) {
+            log(&format!(
+                "[foveated-rr] eye {eye} zero-copy faulted; falling back to per-eye copies\n"
+            ));
+        }
+    }
 }
 struct Recursion;
 impl Recursion {
@@ -740,6 +779,7 @@ unsafe fn texture_bounds(p: *mut c_void, x: u32, y: u32, w: u32, h: u32) -> Opti
 unsafe fn read_rr_source(
     p: *const Parameters,
     out: &mut RrSource,
+    output_origin: &mut [u32; 2],
     in_fmts: &mut [DXGI_FORMAT; RR_INPUT_COUNT],
     out_fmt: &mut DXGI_FORMAT,
     cfg: &mut RrFeatureConfig,
@@ -791,6 +831,29 @@ unsafe fn read_rr_source(
         let inverted = flags & 8 != 0;
         let mv_sx = read_f32(p, c"MV.Scale.X", 1.0);
         let mv_sy = read_f32(p, c"MV.Scale.Y", 1.0);
+        output_origin[0] = integer(p, c"DLSS.Output.Subrect.Base.X", 0);
+        output_origin[1] = integer(p, c"DLSS.Output.Subrect.Base.Y", 0);
+        if let Some(areas) = crate::engine_stereo_dlss::evaluating_areas() {
+            let fill = |xy: &mut [u32; 2], a: crate::neural_render::EyeArea| {
+                if *xy == [0, 0] && (a.left != 0 || a.top != 0) {
+                    *xy = [a.left, a.top];
+                }
+            };
+            fill(output_origin, areas.output);
+            fill(&mut sub_xy[0], areas.color);
+            fill(&mut sub_xy[1], areas.depth);
+            fill(&mut sub_xy[2], areas.motion);
+            if areas.color.left != 0 || areas.color.top != 0 {
+                for i in 3..RR_INPUT_COUNT {
+                    if !inputs[i].is_null()
+                        && sub_xy[i] == [0, 0]
+                        && texture_bounds(inputs[i], areas.color.left, areas.color.top, render_w, render_h).is_some()
+                    {
+                        sub_xy[i] = [areas.color.left, areas.color.top];
+                    }
+                }
+            }
+        }
 
         if render_w < 64
             || render_h < 64
@@ -802,12 +865,10 @@ unsafe fn read_rr_source(
             || output_h > 16384
             || !mv_sx.is_finite()
             || !mv_sy.is_finite()
-            || integer(p, c"DLSS.Output.Subrect.Base.X", 0) != 0
-            || integer(p, c"DLSS.Output.Subrect.Base.Y", 0) != 0
         {
             return false;
         }
-        let Some(ofmt) = texture_bounds(output, 0, 0, output_w, output_h) else {
+        let Some(ofmt) = texture_bounds(output, output_origin[0], output_origin[1], output_w, output_h) else {
             return false;
         };
         let out_uav = ID3D12Resource::from_raw_borrowed(&output)
@@ -815,7 +876,7 @@ unsafe fn read_rr_source(
         if !out_uav {
             return false;
         }
-        *out_fmt = ofmt;
+        *out_fmt = cvr_gpu::foveated_rr_gpu::uav_format(ofmt, ofmt);
 
         for i in 0..RR_INPUT_COUNT {
             if inputs[i].is_null() {
@@ -833,7 +894,7 @@ unsafe fn read_rr_source(
             let Some(fmt) = texture_bounds(inputs[i], sub_xy[i][0], sub_xy[i][1], ew, eh) else {
                 return false;
             };
-            in_fmts[i] = fmt;
+            in_fmts[i] = cvr_gpu::foveated_rr_gpu::uav_format(fmt, fmt);
         }
 
         *out = RrSource {
@@ -1058,11 +1119,32 @@ unsafe fn process(
     }
     let evaluate: EvaluateFn = unsafe { core::mem::transmute(evaluate) };
     let original = || unsafe { evaluate(list, handle, params, callback) };
-    if INTERNAL.with(Cell::get) || params.is_null() || handle.is_null() {
+    if INTERNAL.with(Cell::get) {
         return original();
     }
+    let zero_copy_in_flight = ZERO_COPY_ACTIVE.with(Cell::get);
+    let abort_zero_copy = |eye_opt: Option<usize>, fault: bool| -> Result {
+        if let Some(e) = eye_opt.filter(|&e| e < 2) {
+            EYE_READY[e].store(false, Release);
+            if fault {
+                fault_zero_copy(e);
+            }
+        } else {
+            EYE_READY[0].store(false, Release);
+            EYE_READY[1].store(false, Release);
+            if fault {
+                fault_zero_copy(0);
+                fault_zero_copy(1);
+            }
+        }
+        ZERO_COPY_RETRY.with(|c| c.set(true));
+        0xBAD0_0001
+    };
+    if params.is_null() || handle.is_null() {
+        return if zero_copy_in_flight { abort_zero_copy(None, true) } else { original() };
+    }
     let Some(l) = (unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }) else {
-        return original();
+        return if zero_copy_in_flight { abort_zero_copy(None, true) } else { original() };
     };
     let _recursion = Recursion::new();
     let pose = node_pose();
@@ -1071,7 +1153,7 @@ unsafe fn process(
         || pose.view > 2
         || unsafe { l.GetType() } != D3D12_COMMAND_LIST_TYPE_DIRECT
     {
-        return original();
+        return if zero_copy_in_flight { abort_zero_copy(None, false) } else { original() };
     }
     let stereo_eye = if crate::engine_stereo::enabled() {
         crate::engine_stereo_dlss::cvr_engine_stereo_dlss_evaluating_eye()
@@ -1102,6 +1184,15 @@ unsafe fn process(
         finish_timer(l, timer, 2);
         res
     };
+    let fallback_native = |g: &mut Core, fault: bool| -> Result {
+        if eye < 2 {
+            EYE_READY[eye].store(false, Release);
+        }
+        if zero_copy_in_flight {
+            return abort_zero_copy(Some(eye), fault);
+        }
+        native(g)
+    };
 
     if !rr_on
         || !foveated::enabled(settings)
@@ -1110,7 +1201,7 @@ unsafe fn process(
     {
         g.views[eye] = None;
         set_message(if !foveated::enabled(settings) || !rr_on { "Off" } else { "Native RR" });
-        return native(g);
+        return fallback_native(g, false);
     }
 
     let mut source = RrSource {
@@ -1126,19 +1217,20 @@ unsafe fn process(
         low_motion: false,
         inverted: false,
     };
+    let mut output_origin = [0u32; 2];
     let mut in_fmts = [DXGI_FORMAT(0); RR_INPUT_COUNT];
     let mut out_fmt = DXGI_FORMAT(0);
     let mut config = RrFeatureConfig::default();
-    if !unsafe { read_rr_source(params, &mut source, &mut in_fmts, &mut out_fmt, &mut config) } {
+    if !unsafe { read_rr_source(params, &mut source, &mut output_origin, &mut in_fmts, &mut out_fmt, &mut config) } {
         g.views[eye] = None;
         set_message("Unsupported RR inputs; native rendering");
-        return native(g);
+        return fallback_native(g, true);
     }
     if !g.game_features.find(handle as usize, params as usize, pose.view, &mut config) {
         if g.game_features.has_matching_config(&config) {
             g.views[eye] = None;
             set_message("Waiting for game RR configuration; native rendering");
-            return native(g);
+            return fallback_native(g, false);
         }
         for (i, key) in RR_PRESETS.iter().enumerate() {
             config.presets[i] = unsafe { integer(params, key, 0) };
@@ -1178,8 +1270,7 @@ unsafe fn process(
         None => true,
         Some(r) => {
             let s = unsafe { r.state() };
-            s.original != handle as usize
-                || s.render_w != source.render_w
+            let dims_or_cfg_changed = s.render_w != source.render_w
                 || s.render_h != source.render_h
                 || s.output_w != source.output_w
                 || s.output_h != source.output_h
@@ -1191,7 +1282,12 @@ unsafe fn process(
                 || s.center_region.width != wanted.width
                 || s.center_region.height != wanted.height
                 || s.center_region.input_w != wanted.input_w
-                || s.center_region.input_h != wanted.input_h
+                || s.center_region.input_h != wanted.input_h;
+            if !dims_or_cfg_changed && s.original != handle as usize {
+                s.original = handle as usize;
+                s.first = true;
+            }
+            dims_or_cfg_changed
         }
     };
     if stale {
@@ -1220,7 +1316,7 @@ unsafe fn process(
     }
     let Some(state_ref) = g.views[eye].clone().filter(|s| keep(l, s)) else {
         set_message("Foveated RR resource init failed");
-        return native(g);
+        return fallback_native(g, true);
     };
     let _private_commands = cvr_host::probe::Internal::new();
     let state = unsafe { state_ref.state() };
@@ -1243,7 +1339,11 @@ unsafe fn process(
             result = evaluate_region(l, params, &source, state, index, true, center_reset);
         }
         stamp(l, &timer, 2);
-        if success(result) && state.gpu.composite(l, &source, settings.show_boundary) {
+        let comp_opts = CompositeOpts {
+            boundary: settings.show_boundary,
+            fast_periph: crate::foveated_dlss::CyberpunkVR_FoveatedFastComposite.load(Relaxed) != 0,
+        };
+        if success(result) && state.gpu.composite_at(l, &source, output_origin, comp_opts) {
             stamp(l, &timer, 3);
             finish_timer(l, timer, 4);
             state.first = false;
@@ -1252,6 +1352,12 @@ unsafe fn process(
             g.view_calls[eye] += 1;
             ACTIVE.fetch_add(1, SeqCst);
             g.native_reset[eye] = true;
+            if eye < 2 {
+                EYE_READY[eye].store(true, Release);
+            }
+            if zero_copy_in_flight {
+                ZERO_COPY_HANDLED.with(|c| c.set(true));
+            }
             set_message("Active");
             return result;
         }
@@ -1263,7 +1369,7 @@ unsafe fn process(
         g.views[eye] = None;
         g.native_reset[eye] = true;
         set_message("Foveated RR failed; native rendering");
-        native(g)
+        fallback_native(g, true)
     }
 }
 
@@ -1692,6 +1798,8 @@ pub fn recent_snapshot(enabled: bool, sr_last_call: u64) -> Option<ReportSnapsho
 }
 
 pub fn drop_views() {
+    EYE_READY[0].store(false, Release);
+    EYE_READY[1].store(false, Release);
     if !HAS_VIEWS.load(Ordering::Acquire) {
         return;
     }
@@ -1775,6 +1883,8 @@ pub fn reset_list(list: *mut c_void) {
 }
 
 pub fn shutdown() {
+    EYE_READY[0].store(false, Release);
+    EYE_READY[1].store(false, Release);
     let mut guard = core_lock();
     if let Some(g) = guard.as_mut() {
         g.views = [None, None];
