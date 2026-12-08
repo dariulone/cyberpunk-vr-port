@@ -81,6 +81,66 @@ pub const FEATURE_DLSS_RR: Feature = 1001;
 /// sl::Result (an int enum; see `externals/streamline/include/sl_result.h`).
 pub type SlResult = i32;
 pub const RESULT_OK: SlResult = 0;
+pub(crate) const VRAM_WARNING: SlResult = 39;
+
+#[derive(Default)]
+pub(crate) struct EyeResults {
+    error: Option<SlResult>,
+    warning: bool,
+}
+
+impl EyeResults {
+    pub(crate) fn record(&mut self, result: SlResult, completed: bool) {
+        if !completed {
+            self.error.get_or_insert(result);
+        } else {
+            self.warning |= result == VRAM_WARNING;
+        }
+    }
+
+    pub(crate) fn error(&self) -> Option<SlResult> {
+        self.error
+    }
+
+    pub(crate) fn result(&self) -> SlResult {
+        self.error.unwrap_or(if self.warning { VRAM_WARNING } else { RESULT_OK })
+    }
+}
+
+#[cfg(test)]
+mod eye_result_tests {
+    use super::*;
+
+    #[test]
+    fn verified_warning_keeps_a_complete_pair_and_preserves_the_warning() {
+        let mut pair = EyeResults::default();
+        pair.record(VRAM_WARNING, true);
+        pair.record(RESULT_OK, true);
+        assert_eq!(pair.error(), None);
+        assert_eq!(pair.result(), VRAM_WARNING);
+    }
+
+    #[test]
+    fn a_real_error_wins_over_the_warning_in_either_eye() {
+        for calls in [[(VRAM_WARNING, true), (15, false)], [(15, false), (VRAM_WARNING, true)]] {
+            let mut pair = EyeResults::default();
+            for (result, completed) in calls {
+                pair.record(result, completed);
+            }
+            assert_eq!(pair.error(), Some(15));
+            assert_eq!(pair.result(), 15);
+        }
+    }
+
+    #[test]
+    fn unverified_warning_cannot_publish_a_complete_pair() {
+        let mut pair = EyeResults::default();
+        pair.record(VRAM_WARNING, false);
+        pair.record(RESULT_OK, true);
+        assert_eq!(pair.error(), Some(VRAM_WARNING));
+    }
+}
+
 pub const RESULT_ERROR_INVALID_PARAMETER: SlResult = 25;
 pub const RESULT_WARN_OUT_OF_VRAM: SlResult = 39;
 

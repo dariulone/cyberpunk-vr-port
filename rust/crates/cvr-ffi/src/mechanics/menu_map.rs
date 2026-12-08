@@ -108,13 +108,17 @@ fn qrot_f32(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+fn live_map_camera() -> Option<usize> {
+    let comp = MAP_RTT_COMP.load(Ordering::Acquire);
+    cvr_render::map_rtt::is_world_map_camera(comp, cvr_engine::code::image_base()).then_some(comp)
+}
+
 /// Snapshot 3dmap_view.ent's live virtual_camera_comp into `MAP_CAM_DATA` (exact engine math from sub_140D29AA8/sub_1402A39C4).
 unsafe fn snapshot_map_camera() -> bool {
-    let comp = MAP_RTT_COMP.load(Ordering::Acquire);
-    if comp == 0 {
+    let Some(comp) = live_map_camera() else {
         return false;
-    }
-    let Some(vt) = cvr_engine::code::read::<usize>(comp).filter(|&v| v != 0) else {
+    };
+    let Some(vt) = cvr_engine::code::peek::<usize>(comp).filter(|&v| v != 0) else {
         return false;
     };
     let Some(fp) = cvr_engine::code::read::<[i32; 3]>(comp + 0xE0) else {
@@ -345,23 +349,19 @@ static MAP_CAM_VTABLE: MapCamVTable = MapCamVTable([
 static MAP_CAM_PROVIDER: MapCamProvider = MapCamProvider { vtable: &MAP_CAM_VTABLE };
 
 unsafe extern "C" fn detour_register_rtt_cam(sys: *mut core::ffi::c_void, comp: *mut core::ffi::c_void, mode: i32) {
-    let eff = if mode == 2 && EMBED_WANTED.load(Ordering::Acquire) {
-        let comp_ptr = if !comp.is_null() {
-            // SAFETY: `comp` is a `Handle<entRenderToTextureCameraComponent>*`; slot 0 is the raw component pointer.
-            unsafe { *(comp as *const usize) }
-        } else {
-            0
-        };
-        if comp_ptr != 0 {
-            MAP_RTT_COMP.store(comp_ptr, Ordering::Release);
-            MAP_CAM_LOGGED.store(false, Ordering::Release);
-            cvr_render::frame_graph::set_vr_map_rtt_comp(comp_ptr);
+    let mut eff = mode;
+    if mode == 2 && EMBED_WANTED.load(Ordering::Acquire) {
+        // The native handle's first slot contains the component pointer.
+        let comp_ptr = cvr_engine::code::peek::<usize>(comp as usize).unwrap_or(0);
+        if cvr_render::map_rtt::is_world_map_camera(comp_ptr, cvr_engine::code::image_base()) {
+            if MAP_RTT_COMP.swap(comp_ptr, Ordering::AcqRel) != comp_ptr {
+                MAP_CAM_DATA[14].store(0, Ordering::Release);
+                MAP_CAM_LOGGED.store(false, Ordering::Release);
+            }
+            cvr_host::log!("[VRMap] CameraSystem::RegisterRTTCamera mode 2 -> 1 comp={comp_ptr:016X} (keeping VR eyes on player)\n");
+            eff = 1;
         }
-        cvr_host::log!("[VRMap] CameraSystem::RegisterRTTCamera mode 2 -> 1 comp={comp_ptr:016X} (keeping VR eyes on player)\n");
-        1
-    } else {
-        mode
-    };
+    }
     // SAFETY: trampoline initialized before the detour was armed.
     unsafe { core::mem::transmute::<*mut core::ffi::c_void, RegRttCamFn>(ORIGINAL_REG_RTT_CAM)(sys, comp, eff) };
 }
@@ -578,6 +578,8 @@ pub(crate) fn release_on_uninit(ctrl: &Handle) -> bool {
         return false;
     }
     EMBED_CTRL_PTR.store(0, Ordering::Release);
+    MAP_RTT_COMP.store(0, Ordering::Release);
+    MAP_CAM_DATA[14].store(0, Ordering::Release);
     if let Some(st) = shared_lock().as_mut() {
         st.ctrl = Handle::null();
         st.entity_attached = false;
@@ -710,16 +712,24 @@ fn preview_rotate_yaw(ctrl: &Handle, strength: f32) {
     rt::call(&pv, "RotateYaw", &[A::N(f64::from(strength))]);
 }
 
-fn toggle_camera_mode(ctrl: &Handle) {
-    let pv = entity_preview(ctrl);
-    if pv.is_null() {
-        return;
+fn toggle_camera_mode(ctrl: &Handle) -> Option<()> {
+    use cvr_engine::code::peek;
+    if !is_embedded(ctrl) || !b(ctrl, "IsEntityAttachedAndSetup", &[]) {
+        return None;
     }
-    let cur = n(&pv, "GetCameraMode", &[]);
-    let top_down = ev("gameuiEWorldMapCameraMode", "TopDown");
-    let zoom_levels = ev("gameuiEWorldMapCameraMode", "ZoomLevels");
-    let next = if (cur - top_down).abs() < 0.5 { zoom_levels } else { top_down };
-    rt::call(&pv, "SetCameraMode", &[A::N(next)]);
+    let comp = live_map_camera()?;
+    let texture = peek::<usize>(comp + 0x1E8).filter(|&ptr| ptr != 0)?;
+    // ViewCreate binds the color backing from this slot. A component alone can exist before the backing.
+    peek::<usize>(texture + 0x78).filter(|&backing| backing != 0)?;
+
+    const CAMERA_MODE: &str = "gameuiEWorldMapCameraMode";
+    let pv = entity_preview(ctrl);
+    let current = rt::num(&pv, "GetCameraMode", &[])?;
+    let top = crate::script_call::enum_value(CAMERA_MODE, "TopDown")? as f64;
+    let zoom = crate::script_call::enum_value(CAMERA_MODE, "ZoomLevels")? as f64;
+    let next = [(top, zoom), (zoom, top)].into_iter().find_map(|(from, to)| (from != to && current == from).then_some(to))?;
+    rt::call_typed(&pv, "SetCameraMode", &[CAMERA_MODE], &[A::N(next)])?;
+    Some(())
 }
 
 fn cycle_filter(ctrl: &Handle, next: bool) {
@@ -909,6 +919,7 @@ pub(super) struct MapState {
     grip_pinch_dist: Option<f64>,
     grip_pinch_active: bool,
     prev_btns: u16,
+    toggle_camera_requested: bool,
     last_hit_at: f64,
     last_hovered_ptr: usize,
 }
@@ -939,6 +950,7 @@ pub(super) fn enter(m: &mut Menu, c: V3, r: V3, u: V3) {
     if m.map.active {
         return;
     }
+    cvr_render::streaming_cleanup::opened(cvr_render::streaming_cleanup::Entrance::VrMap);
     ensure_map_hooks();
     m.map.active = true;
     m.map.prev_btns = current_btn_mask();
@@ -949,7 +961,8 @@ pub(super) fn enter(m: &mut Menu, c: V3, r: V3, u: V3) {
     }
     MAP_CAM_DATA[14].store(0, Ordering::Release);
     MAP_CAM_LOGGED.store(false, Ordering::Release);
-    cvr_render::frame_graph::set_vr_map_rtt_clamp(true);
+    let resolution = cvr_settings::map_resolution::selected();
+    cvr_render::frame_graph::set_vr_map_rtt_resolution(Some(resolution));
     let prev_cursor = read_ink_cursor();
     {
         let mut g = shared_lock();
@@ -966,7 +979,7 @@ pub(super) fn enter(m: &mut Menu, c: V3, r: V3, u: V3) {
     let n_dir = cross(r, u);
     let (p, q) = pose(add(c, mul(n_dir, -BACK_DEPTH)), r, u);
     m.map.surf = spawn(m, MAP_ENT, p, q);
-    cvr_host::log!("[VRMap] spawned embedded {MAP_ENT} id={:?}\n", m.map.surf.id);
+    cvr_host::log!("[VRMap] spawned embedded {MAP_ENT} id={:?} ({resolution:?})\n", m.map.surf.id);
 }
 
 /// Leave embedded VR Map mode: despawn `vr_world_map.ent`, restore time, release sticks/grips, restore Ink cursor.
@@ -975,13 +988,14 @@ pub(super) fn leave(m: &mut Menu) {
     if !was_active {
         return;
     }
+    cvr_render::streaming_cleanup::closed(cvr_render::streaming_cleanup::Entrance::VrMap);
     EMBED_WANTED.store(false, Ordering::Release);
     MAP_RTT_COMP.store(0, Ordering::Release);
     for s in &GPS_LAST_SEGS {
         s.store(0, Ordering::Release);
     }
     MAP_CAM_DATA[14].store(0, Ordering::Release);
-    cvr_render::frame_graph::set_vr_map_rtt_clamp(false);
+    cvr_render::frame_graph::set_vr_map_rtt_resolution(None);
     cvr_rig::vrik::vr_menu::set_map_stick_capture(false);
     let mut surf = std::mem::take(&mut m.map.surf);
     despawn(m, &mut surf);
@@ -1316,7 +1330,7 @@ pub(super) fn draw(m: &mut Menu, layer: &Handle, frame_pose: Option<(V3, V3, V3)
         "2D / 3D",
         "mapCamMode",
         k::CYAN,
-        Rc::new(|_, _| toggle_camera_mode(&embedded_ctrl())),
+        Rc::new(|m, _| m.map.toggle_camera_requested = true),
     );
     bar_btn(
         m,
@@ -1426,8 +1440,8 @@ pub(super) fn update(m: &mut Menu, _dt: f64, c: V3, r: V3, u: V3, moving: bool) 
         super::menu_main::open_section(m, Some("journal"), true);
         return;
     }
-    if pressed & BTN_X != 0 {
-        toggle_camera_mode(&ctrl);
+    let toggle_camera_requested = std::mem::take(&mut m.map.toggle_camera_requested);
+    if (toggle_camera_requested || pressed & BTN_X != 0) && m.map.surf.placed && toggle_camera_mode(&ctrl).is_some() {
         play(m, "click");
     }
     if pressed & BTN_A != 0 {
@@ -1590,8 +1604,11 @@ pub(super) fn dev(arg: &str) -> String {
             "player ok".into()
         }
         "cam_3d" => {
-            toggle_camera_mode(&ctrl);
-            "cam_3d toggled".into()
+            if toggle_camera_mode(&ctrl).is_some() {
+                "cam_3d toggled".into()
+            } else {
+                "map camera unavailable".into()
+            }
         }
         "gps_diag" => {
             if ctrl.is_null() {
@@ -1795,6 +1812,7 @@ pub(super) fn detach() {
     EMBED_CTRL_PTR.store(0, Ordering::Release);
     MAP_RTT_COMP.store(0, Ordering::Release);
     GPS_SYS_PTR.store(0, Ordering::Release);
+    cvr_render::frame_graph::set_vr_map_rtt_resolution(None);
     MAP_CAM_DATA[14].store(0, Ordering::Release);
     let old = shared_lock().take();
     drop(old);

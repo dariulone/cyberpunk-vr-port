@@ -24,10 +24,13 @@ pub mod live_controls_ui_state;
 pub mod settings_profile;
 pub mod haptic_route;
 pub mod wheel_range;
+pub mod streaming_placement;
 pub mod updater;
+pub mod map_resolution;
+pub mod hud_resolution;
 
 use core::ffi::{c_char, c_void};
-use core::sync::atomic::AtomicI32;
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 pub use live_controls::LiveControlsValues;
 
 /// `xr_vcache_affinity` as the plugin's Load read it from vrport.ini (1 when the key or the file is missing; 0 turns
@@ -35,6 +38,22 @@ pub use live_controls::LiveControlsValues;
 /// vrport.ini is rewritten whole by the overlay's save (cvr-render live_controls_ui.rs), where a key left out is a key
 /// deleted: the save writes this value back so a player's `xr_vcache_affinity=0` survives the next overlay change.
 pub static VCACHE_AFFINITY: AtomicI32 = AtomicI32::new(1);
+
+static STREAMING_CLEANUP: AtomicBool = AtomicBool::new(false);
+
+pub fn streaming_cleanup_enabled() -> bool {
+    STREAMING_CLEANUP.load(Ordering::Acquire)
+}
+
+pub fn set_streaming_cleanup(enabled: bool) {
+    STREAMING_CLEANUP.store(enabled, Ordering::Release);
+}
+
+fn parse_streaming_cleanup(line: &[u8]) -> Option<bool> {
+    let line = std::str::from_utf8(line).ok()?.trim_start_matches('\u{feff}');
+    let (key, value) = line.split_once('=')?;
+    (key.trim() == "xr_streaming_cleanup_on_menu").then(|| value.split([';', '#']).next().unwrap_or("").trim() == "1")
+}
 
 /// The ini at `path` (the plugin's ANSI path) parsed into `v`, the subsystems' keys into `s` through their own C++
 /// parsers; false when the file cannot be opened, and then nothing is changed.
@@ -51,9 +70,28 @@ pub unsafe extern "C" fn cvr_settings_parse_live_controls(path: *const c_char, v
     unsafe {
         let Some(mut file) = crt::File::open_shared(path) else { return false };
         let mut line = [0 as c_char; 128];
+        let mut resolution = map_resolution::MapResolution::default();
+        let mut main_hud_scale = hud_resolution::MainHudScale::default();
+        let mut aux_hud_scale = hud_resolution::AuxHudScale::default();
+        let mut streaming_cleanup = false;
         while file.gets(&mut line) {
-            live_controls::parse_line(line.as_ptr(), &mut *v, s);
+            let text = core::ffi::CStr::from_ptr(line.as_ptr()).to_bytes();
+            if let Some(value) = map_resolution::parse(text) {
+                resolution = value;
+            } else if let Some(value) = hud_resolution::parse_main(text) {
+                main_hud_scale = value;
+            } else if let Some(value) = hud_resolution::parse_aux(text) {
+                aux_hud_scale = value;
+            } else if let Some(value) = parse_streaming_cleanup(text) {
+                streaming_cleanup = value;
+            } else {
+                live_controls::parse_line(line.as_ptr(), &mut *v, s);
+            }
         }
+        map_resolution::select(resolution);
+        hud_resolution::select_main(main_hud_scale);
+        hud_resolution::select_aux(aux_hud_scale);
+        set_streaming_cleanup(streaming_cleanup);
     }
     true
 }

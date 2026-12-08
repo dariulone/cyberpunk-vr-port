@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Direct3D12::{
 /// One recording's objects.
 pub struct Batch {
     resources: Vec<IUnknown>,
+    leases: Vec<Arc<()>>,
 }
 // SAFETY: the objects are free-threaded D3D12/COM objects, only AddRef'd and Released here.
 unsafe impl Send for Batch {}
@@ -136,13 +137,29 @@ fn collect(s: &mut State) {
 /// KeepCommandResources: `objects` live at least as long as every submission of `list`'s current recording. False
 /// when an object is null, the list cannot carry the owner, or after a failed fence.
 pub fn keep(list: &ID3D12GraphicsCommandList, objects: &[*mut c_void]) -> bool {
+    keep_recording(list, objects, None)
+}
+
+/// Keep a descriptor slot's lease for the lifetime of the recording and all its submissions.
+pub fn keep_with_lease(list: &ID3D12GraphicsCommandList, objects: &[*mut c_void], lease: &Arc<()>) -> bool {
+    keep_recording(list, objects, Some(lease))
+}
+
+fn keep_recording(list: &ID3D12GraphicsCommandList, objects: &[*mut c_void], lease: Option<&Arc<()>>) -> bool {
     if FAILED.load(Ordering::Relaxed) {
         return false;
     }
     with_state(|s| {
         prune(s);
         let key = list.as_raw() as usize;
-        let mut resources: Vec<IUnknown> = s.recordings.get(&key).and_then(Weak::upgrade).map(|r| r.batch.resources.clone()).unwrap_or_default();
+        let current = s.recordings.get(&key).and_then(Weak::upgrade);
+        let mut resources = current.as_ref().map(|r| r.batch.resources.clone()).unwrap_or_default();
+        let mut leases = current.as_ref().map(|r| r.batch.leases.clone()).unwrap_or_default();
+        if let Some(lease) = lease {
+            if !leases.iter().any(|kept| Arc::ptr_eq(kept, lease)) {
+                leases.push(lease.clone());
+            }
+        }
         for &object in objects {
             // SAFETY: the caller's live COM object (or null).
             let Some(o) = (unsafe { IUnknown::from_raw_borrowed(&object) }) else { return false };
@@ -153,7 +170,7 @@ pub fn keep(list: &ID3D12GraphicsCommandList, objects: &[*mut c_void]) -> bool {
         if resources.is_empty() {
             return false;
         }
-        let recording = Arc::new(Recording { batch: Arc::new(Batch { resources }) });
+        let recording = Arc::new(Recording { batch: Arc::new(Batch { resources, leases }) });
         let owner = owner(recording.clone());
         let previous = s.recordings.insert(key, Arc::downgrade(&recording));
         // SAFETY: the list's private data takes its own reference to the owner.

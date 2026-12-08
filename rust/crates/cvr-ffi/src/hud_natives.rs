@@ -1497,6 +1497,29 @@ struct Snapshot {
     empty_content: bool,
     sprites: Vec<Sprite>,
 }
+/// Applies any configured HUD offscreen scale to `snapshot` and its sprites, skipping `VEHICLE_MINIMAP`.
+fn scale_snapshot_for_channel(snapshot: &mut Snapshot, channel: u32) {
+    if channel == VEHICLE_MINIMAP || snapshot.width == 0 || snapshot.height == 0 {
+        return;
+    }
+    let scale = cvr_settings::hud_resolution::scale_for_channel(channel);
+    let (scaled_w, scaled_h) =
+        cvr_settings::hud_resolution::scaled_extent(snapshot.width, snapshot.height, scale);
+    if scaled_w == snapshot.width && scaled_h == snapshot.height {
+        return;
+    }
+    let sx = scaled_w as f32 / snapshot.width as f32;
+    let sy = scaled_h as f32 / snapshot.height as f32;
+    for sprite in &mut snapshot.sprites {
+        sprite.x *= sx;
+        sprite.y *= sy;
+        sprite.width *= sx;
+        sprite.height *= sy;
+    }
+    snapshot.width = scaled_w;
+    snapshot.height = scaled_h;
+}
+
 /// The snapshot handed to the HUD panel's capture, its leases with it.
 fn publish(snapshot: &mut Snapshot, channel: u32) {
     let views: Vec<SpriteView> = snapshot
@@ -1948,6 +1971,7 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
             }
             snapshot.empty_content =
                 complete[i] && snapshot.sprites.is_empty() && !slots[i].is_empty();
+            scale_snapshot_for_channel(snapshot, i as u32);
             total += snapshot.sprites.len() as i32;
             if !snapshot.sprites.is_empty() && !snapshot.masked {
                 all_masked = false;
@@ -1999,8 +2023,8 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
                     snapshots[1].sprites.len(),
                     snapshots[0].masked as i32,
                     snapshots[1].masked as i32,
-                    width,
-                    height
+                    snapshots[0].width,
+                    snapshots[0].height
                 );
             }
         }
@@ -2223,5 +2247,69 @@ pub unsafe extern "C" fn VRPhysicalOpticsProbe(
     let source = handle_at(c, RTT_CAMERA_SOURCE);
     if !source.is_null() && !out.is_null() {
         *(out as *mut bool) = request(source.instance as usize);
+    }
+}
+
+#[cfg(test)]
+mod hud_scale_tests {
+    use super::*;
+    use cvr_settings::hud_resolution::{select_aux, select_main, AuxHudScale, MainHudScale};
+
+    #[test]
+    fn scale_snapshot_scales_sprites_proportionally_and_skips_vehicle_minimap() {
+        select_main(MainHudScale::Scale08);
+        select_aux(AuxHudScale::Scale05);
+
+        let mut main = Snapshot {
+            width: 3072,
+            height: 3264,
+            sprites: vec![Sprite {
+                x: 307.2,
+                y: 652.8,
+                width: 614.4,
+                height: 326.4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        scale_snapshot_for_channel(&mut main, 0);
+        assert_eq!((main.width, main.height), (2458, 2612));
+        assert!((main.sprites[0].x / main.width as f32 - 0.1).abs() < 1e-3);
+        assert!((main.sprites[0].y / main.height as f32 - 0.2).abs() < 1e-3);
+
+        let mut aux = Snapshot {
+            width: 3072,
+            height: 3264,
+            sprites: vec![Sprite {
+                x: 600.0,
+                y: 800.0,
+                width: 400.0,
+                height: 200.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        scale_snapshot_for_channel(&mut aux, INTERACTION);
+        assert_eq!((aux.width, aux.height), (1536, 1632));
+        assert_eq!((aux.sprites[0].x, aux.sprites[0].y), (300.0, 400.0));
+        assert_eq!((aux.sprites[0].width, aux.sprites[0].height), (200.0, 100.0));
+
+        let mut minimap = Snapshot {
+            width: 512,
+            height: 768,
+            sprites: vec![Sprite {
+                x: 0.0,
+                y: 0.0,
+                width: 512.0,
+                height: 512.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        scale_snapshot_for_channel(&mut minimap, VEHICLE_MINIMAP);
+        assert_eq!((minimap.width, minimap.height), (512, 768));
+
+        select_main(MainHudScale::Full);
+        select_aux(AuxHudScale::Full);
     }
 }

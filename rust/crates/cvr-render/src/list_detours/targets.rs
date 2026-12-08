@@ -234,6 +234,7 @@ pub unsafe extern "system" fn reset(list: List, allocator: *mut c_void, pso: *mu
                 cvr_lh_list_reset(3, list, allocator, pso, caller, e.shading_state_known);
             }
             cvr_gpu_reset_command_resources(list);
+            crate::rate_foveation::reset(list);
             cvr_mono_cascades_reset(list);
             cvr_scene_profile_reset(list);
             cvr_pair_probe_reset(list);

@@ -741,6 +741,101 @@ fn proc(module: windows::Win32::Foundation::HMODULE, name: &'static [u8]) -> usi
     // SAFETY: a NUL-terminated name.
     unsafe { GetProcAddress(module, PCSTR(name.as_ptr())) }.map_or(0, |f| f as usize)
 }
+fn image(base: usize) -> Option<(u32, u32)> {
+    if code::peek::<u16>(base)? != 0x5a4d {
+        return None;
+    }
+    let pe = code::peek::<u32>(base + 0x3c)? as usize;
+    if !(64..=4096).contains(&pe)
+        || code::peek::<u32>(base + pe)? != 0x4550
+        || code::peek::<u16>(base + pe + 24)? != 0x20b
+    {
+        return None;
+    }
+    Some((code::peek(base + pe + 8)?, code::peek(base + pe + 24 + 56)?))
+}
+
+fn image_containing(address: usize) -> usize {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+    let mut module = core::ptr::null_mut();
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        );
+    }
+    module as usize
+}
+
+fn matches_code<const N: usize>(base: usize, offset: usize, expected: u64) -> bool {
+    code::peek::<[u8; N]>(base + offset).is_some_and(|bytes| {
+        bytes.iter().fold(0xcbf29ce484222325u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        }) == expected
+    })
+}
+
+// These Streamline builds issue the warning from Common after a successful SR evaluation.
+// Verify the dispatch and the loaded feature targets because the interposer can load cached DLLs.
+fn verify_vram_warning() -> bool {
+    let Some(interposer) = interposer() else { return false };
+    let base = interposer.0 as usize;
+    if image(base) != Some((0x6a9afd22, 0xa2000))
+        || !matches_code::<0x6d>(base, 0x7bf9, 0x87d00eeb6096d1ae)
+    {
+        return false;
+    }
+    let options = feature_function(interposer, FEATURE_DLSS, b"slDLSSSetOptions\0");
+    let dlss = image_containing(options);
+    if !matches!(image(dlss), Some((0x6a8db8c3 | 0x6a9afd66 | 0x6ac513f2, 0x69000))) {
+        return false;
+    }
+    let get = proc(interposer, b"slGetFeatureFunction\0");
+    if get == 0 { return false; }
+    let get: GetFeatureFunctionFn = unsafe { core::mem::transmute(get) };
+    let mut unexpected = core::ptr::null_mut();
+    let result = unsafe { get(FEATURE_DLSS, c"slEvaluateFeature".as_ptr().cast(), &mut unexpected) };
+    if result != 28 || !unexpected.is_null() {
+        return false;
+    }
+    let evaluate = feature_function(interposer, 0xffff_ffff, b"slEvaluateFeature\0");
+    let common = image_containing(evaluate);
+    matches!(image(common), Some((0x6a8db8a1 | 0x6a9afd45 | 0x6ac513d2, 0xe2000)))
+        && evaluate == common + 0x3a0c0
+        && matches_code::<0x11>(common, 0x3a354, 0xb582e936b2d911ac)
+        && matches_code::<0x3e>(common, 0x486b9, 0x9f5805512722f949)
+        && matches_code::<0x56>(common, 0x489b2, 0x87c0b15a4d7459e8)
+        && matches_code::<7>(common, 0x48a72, 0xd6c26ba095d6d84e)
+        && matches_code::<0x37>(common, 0x48bef, 0x1ca5486fe971129c)
+        && matches_code::<0x47>(common, 0x4d920, 0xd805d8a3f06a26a6)
+}
+
+pub(crate) fn evaluation_completed(feature: Feature, result: SlResult, list: *mut c_void) -> bool {
+    if result != VRAM_WARNING || feature != FEATURE_DLSS {
+        return result == RESULT_OK;
+    }
+    static VERIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let verified = *VERIFIED.get_or_init(|| {
+        let verified = verify_vram_warning();
+        log!("[engine-stereo-dlss] Streamline 39: {}\n",
+            if verified { "completed DLSS output kept" } else { "unverified evaluate path" });
+        verified
+    });
+    if let Some(list) = list_of(list) {
+        let mut device = None;
+        if unsafe { list.GetDevice::<ID3D12Device>(&mut device) }.is_ok() {
+            if let Some(device) = device {
+                crate::vram_admission::pressure(&device);
+            }
+        }
+    }
+    verified
+}
+
 fn feature_function(
     module: windows::Win32::Foundation::HMODULE,
     feature: Feature,
@@ -1000,60 +1095,21 @@ fn own_copy(
     {
         return Some(slot);
     }
-    release(c.resource.take());
-    release(c.staging.take());
-    c.cache_bytes = 0;
-    c.release_after_evaluate = true;
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: the engine's live resource.
     unsafe { resource_of(source)?.GetDevice(&mut device) }.ok()?;
     let device = device?;
     let source_format = d.Format;
-    let mut staging: Option<ID3D12Resource> = None;
-    let mut staging_bytes = 0u64;
-    // SAFETY: a plain query of the device.
-    let allocation = |desc: &D3D12_RESOURCE_DESC| match unsafe { device.GetResourceAllocationInfo(0, &[*desc]) }.SizeInBytes {
-        u64::MAX => 0,
-        n => n,
+    let mut whole = d;
+    whole.Flags = D3D12_RESOURCE_FLAG_NONE;
+    whole.Alignment = 0;
+    let staging = if depth {
+        Some(crate::vram_admission::texture(&device, None, &whole, D3D12_RESOURCE_STATE_COPY_DEST).ok()?)
+    } else {
+        None
     };
-    if depth {
-        let mut whole = d;
-        whole.Flags = D3D12_RESOURCE_FLAG_NONE;
-        whole.Alignment = 0;
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        // SAFETY: the device's own call.
-        let hr = unsafe {
-            device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &whole,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut staging,
-            )
-        };
-        cvr_host::vlog!(
-            "[engine-stereo-dlss] {} eye tag {}: whole-depth staging {}x{} format {}: 0x{:08X}\n",
-            name,
-            ty,
-            whole.Width,
-            whole.Height,
-            whole.Format.0,
-            hr.as_ref().err().map_or(0, |e: &windows::core::Error| e.code().0) as u32
-        );
-        if hr.is_err() || staging.is_none() {
-            return None;
-        }
-        staging_bytes = allocation(&whole);
-        // SAFETY: our resource.
-        let _ = unsafe {
-            staging.as_ref().unwrap().SetName(windows::core::w!(
-                "CyberpunkVR right eye DLSS depth staging"
-            ))
-        };
+    if let Some(staging) = &staging {
+        let _ = unsafe { staging.SetName(windows::core::w!("CyberpunkVR right eye DLSS depth staging")) };
     }
     d.Width = width;
     d.Height = height;
@@ -1071,34 +1127,22 @@ fn own_copy(
     } else {
         D3D12_RESOURCE_FLAG_NONE
     };
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
     let state = if output {
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS
     } else {
         READABLE
     };
-    let mut resource: Option<ID3D12Resource> = None;
-    // SAFETY: the device's own call.
-    let hr = unsafe {
-        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut resource)
-    };
+    let resource = crate::vram_admission::texture(&device, None, &d, state).ok()?;
     cvr_host::vlog!(
-        "[engine-stereo-dlss] {} eye {} tag {}: {}x{} format {} (source format {}): 0x{:08X}\n",
+        "[engine-stereo-dlss] {} eye {} tag {}: {}x{} format {} (source format {})\n",
         name,
         if output { "output" } else { "input" },
         ty,
         width,
         height,
         format.0,
-        source_format.0,
-        hr.as_ref().err().map_or(0, |e: &windows::core::Error| e.code().0) as u32
+        source_format.0
     );
-    let (Ok(()), Some(resource)) = (hr, resource) else {
-        return None;
-    };
     // SAFETY: our resource.
     let _ = unsafe {
         resource.SetName(if output {
@@ -1107,7 +1151,11 @@ fn own_copy(
             windows::core::w!("CyberpunkVR right eye DLSS input")
         })
     };
-    let resource_bytes = allocation(&d);
+    let resource_bytes = crate::vram_admission::texture_bytes(&device, &d);
+    let staging_bytes = if depth { crate::vram_admission::texture_bytes(&device, &whole) } else { 0 };
+    release(c.resource.take());
+    release(c.staging.take());
+    c.release_after_evaluate = true;
     let raw = resource.into_raw();
     c.resource = Some(raw);
     c.staging = staging.map(|s| s.into_raw());
@@ -1723,6 +1771,39 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             return false;
         }
     }
+    let copy_left =
+        rr && unsafe { CyberpunkVR_EngineStereoRrCopyLeft.load(Ordering::Relaxed) } != 0;
+    let denials = crate::vram_admission::denials();
+    let mut prepared = [[None; MAX_TAGS]; 2];
+    for eye in usize::from(!copy_left)..2 {
+        for i in 0..s.tags.count {
+            let tag = s.tags.tag[i];
+            let Some(a) = area(&tag) else { continue };
+            let is_output = tag.ty == BUFFER_SCALING_OUTPUT_COLOR
+                && a.width == out.width && a.height == out.height;
+            let is_input = !is_output && a.width == input.width && a.height == input.height;
+            if (eye == 0 && !is_input)
+                || (!is_input && !is_output)
+                || (is_output && mode & 18 != 0)
+                || (is_input && mode & 32 != 0)
+                || (is_output && fail_test(1))
+            {
+                continue;
+            }
+            let native = native_of(&tag);
+            if !native.is_null()
+                && !(0..s.tags.count).any(|j| {
+                    j != i && !s.tags.tag[j].resource.is_null() && native_of(&s.tags.tag[j]) == native
+                })
+            {
+                let h = half(&a, if is_output && mode & 2 != 0 { 0 } else { eye });
+                prepared[eye][i] = own_copy(s, eye, tag.ty, native, h.width as u64, h.height, is_output);
+                if crate::vram_admission::denials() != denials {
+                    return false;
+                }
+            }
+        }
+    }
     let recorded = s.engine_options.is_some_and(|(_, v)| v == viewport);
     let base = match s.engine_options {
         Some((o, v)) if v == viewport => o,
@@ -1820,7 +1901,7 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             jitter_y,
         ];
     }
-    let mut worst = RESULT_OK;
+    let mut outcome = EyeResults::default();
     let memory = memory_diagnostic();
     if memory {
         for c in s.copies.iter_mut().flatten() {
@@ -1908,9 +1989,6 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
         let mut after: Vec<CopyJob> = Vec::with_capacity(MAX_TAGS);
         // The eye copies' tags must stay where the tag list points while Streamline reads it.
         let mut own_tags: [Option<usize>; MAX_TAGS] = [None; MAX_TAGS];
-        // SAFETY: an export of the C++ half.
-        let copy_left =
-            rr && unsafe { CyberpunkVR_EngineStereoRrCopyLeft.load(Ordering::Relaxed) } != 0;
         for i in 0..s.tags.count {
             let tag = s.tags.tag[i];
             let Some(a) = area(&tag) else { continue };
@@ -1934,16 +2012,7 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             }
             let native = native_of(&tag);
             let h = eye_tags[i].extent;
-            // One resource under two tags: copied once, offset kept.
-            let shared = (0..s.tags.count).any(|j| {
-                j != i && !s.tags.tag[j].resource.is_null() && native_of(&s.tags.tag[j]) == native
-            });
-            let own = if !native.is_null() && !shared && !(is_output && fail_test(1)) {
-                own_copy(s, eye, tag.ty, native, h.width as u64, h.height, is_output)
-            } else {
-                None
-            };
-            let Some(slot) = own else { continue };
+            let Some(slot) = prepared[eye][i] else { continue };
             if !keep_copy(list, &s.copies[eye][slot]) {
                 // Do not record references whose lifetime we cannot protect.
                 static WARNED: AtomicBool = AtomicBool::new(false);
@@ -2068,8 +2137,9 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             r = RESULT_ERROR_INVALID_PARAMETER;
         }
         res[3] = r;
-        let ok = crate::streamline::is_ok(r);
-        if ok && !after.is_empty() {
+        let completed = evaluation_completed(feature, r, list);
+        outcome.record(r, completed);
+        if completed && !after.is_empty() {
             if let Some(l) = profile_list {
                 cvr_gpu::scene_profile::mark(l, 0xD15A0030 + eye as u32, 0, 0, 0);
             }
@@ -2098,14 +2168,13 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                 hw.height
             );
         }
-        if r == crate::streamline::RESULT_WARN_OUT_OF_VRAM {
+        if completed && r == crate::streamline::RESULT_WARN_OUT_OF_VRAM {
             let t = now();
             if t.saturating_sub(s.last_vram_warn_ms) >= 10_000 {
                 s.last_vram_warn_ms = t;
                 log!("[engine-stereo-dlss] eye {} evaluate returned eWarnOutOfVRAM (39) — continuing per-eye evaluation (Issue #358)\n", eye);
             }
-        } else if !ok {
-            worst = r;
+        } else if !completed {
             let d = debug();
             if d[6] < 4 {
                 log!("[engine-stereo-dlss] eye {} evaluate failed ({})\n", eye, r);
@@ -2118,11 +2187,9 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
     } else {
         debug()[0] += 1;
     }
-    // Issue #358: Only treat genuine fatal evaluate errors (NOT eWarnOutOfVRAM=39) as fallback triggers, free
-    // per-eye viewports & staging copies so VRAM actually drops instead of spiking 3x, and auto-retry after cooldown
-    // instead of permanently killing per-eye DLSS, FrameGen, and Foveated DLSS for the rest of the session!
     let idx = usize::from(rr);
-    if !crate::streamline::is_ok(worst) {
+    // An unverified warning does not prove that the eye was rendered.
+    if let Some(error) = outcome.error() {
         s.failed_frames += 1;
         if s.failed_frames >= 3 {
             if let Some(free) = fn_at::<FreeResourcesFn>(&FREE_RESOURCES) {
@@ -2145,7 +2212,7 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             log!(
                 "[engine-stereo-dlss] per-eye {} failed 3x ({}): freed per-eye resources and backing off {} ms before retry\n",
                 if rr { "Ray Reconstruction" } else { "DLSS" },
-                worst,
+                error,
                 backoff
             );
         }
@@ -2156,11 +2223,11 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
     if memory {
         report_copy_memory(s);
     }
-    if !rr && crate::streamline::is_ok(worst) && viewport == 0 {
+    if !rr && outcome.error().is_none() && viewport == 0 {
         s.original_context.split_succeeded();
     }
     // SAFETY: as the caller vouches.
-    unsafe { *result = worst };
+    unsafe { *result = outcome.result() };
     true
 }
 

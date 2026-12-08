@@ -1951,6 +1951,9 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         ui::set_tooltip(c"Contrast-adaptive sharpening for both eyes. 0 = off, 1 = full strength. Disabled automatically with game DLAA.", &[]);
     }
     ui::end_disabled();
+    if ui::collapsing_header(c"VRAM", 0) {
+        changed |= draw_live_controls_vram();
+    }
     if ui::collapsing_header(c"FOVEATED RENDERING", DEFAULT_OPEN) {
         // SAFETY: the snapshot's foveated member is a cvr::foveated::Settings (28 bytes, 4-aligned).
         let foveated =
@@ -2050,7 +2053,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         if any_foveated && region_tracking != 0 {
             ui::text_disabled(eye_gaze_status_text(gaze_status.state), &[]);
         }
-        if foveated.mode != 0 && status.evaluations != 0 {
+        if crate::foveated_dlss::profiling() && (status.native_ms > 0.0 || status.total_ms > 0.0) {
             ui::text(
                 c"DLSS GPU: native %.2f ms / foveated %.2f ms",
                 &[
@@ -3246,6 +3249,132 @@ fn restart_pending() -> bool {
     ((crate::engine_stereo::cvr_engine_stereo_requested() && mono == 0)
         != crate::engine_stereo::cvr_engine_stereo_enabled())
         || (crate::engine_stereo::cvr_engine_stereo_mono_launch() && mono == 0)
+}
+
+// Marker files remain the source of truth for the existing opt-in hooks.
+fn vram_marker_option(
+    label: &core::ffi::CStr,
+    description: &core::ffi::CStr,
+    marker: &str,
+    installed: Option<bool>,
+) {
+    use cvr_host::paths::{self, Folder};
+
+    let path = paths::file(Folder::Config, marker);
+    let saved = path.is_file();
+    let mut requested = saved;
+    let edited = ui::checkbox(label, &mut requested);
+    ui::tooltip(description);
+    if edited {
+        let result = if requested {
+            std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path).map(drop)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(error) = result {
+            requested = saved;
+            if requested || error.kind() != std::io::ErrorKind::NotFound {
+                cvr_host::log!("[VRAM] could not save {marker}: {error}\n");
+                ui::text_wrapped(c"Could not save this option.", &[]);
+            }
+        }
+    }
+    if installed.is_some_and(|active| active != requested) {
+        ui::text_disabled(c"Saved choice differs from the active hook. Restart on a supported game build.", &[]);
+    }
+}
+
+fn draw_live_controls_vram() -> bool {
+    use cvr_settings::hud_resolution::{self, AuxHudScale, MainHudScale};
+    use cvr_settings::{map_resolution, streaming_placement};
+
+    let mut changed = false;
+    let mut main = hud_resolution::selected_main() as i32;
+    if ui::combo_z(
+        c"Main HUD resolution",
+        &mut main,
+        b"100%\090%\080%\070%\060%\050%\0\0",
+    ) {
+        hud_resolution::select_main(MainHudScale::from_index(main));
+        changed = true;
+    }
+    ui::tooltip(c"Scales the main HUD textures on both axes. At 3072 x 3264, 80%% saves about 138 MiB and 50%% about 287 MiB. Lower settings soften HUD text.");
+
+    let mut aux = hud_resolution::selected_aux() as i32;
+    if ui::combo_z(
+        c"Secondary HUD resolution",
+        &mut aux,
+        b"100%\075%\050%\0\0",
+    ) {
+        hud_resolution::select_aux(AuxHudScale::from_index(aux));
+        changed = true;
+    }
+    ui::tooltip(c"Scales secondary panels such as interactions and the scanner. At 3072 x 3264, saves about 168 MiB at 75%% or 287 MiB at 50%% per active channel. The vehicle minimap keeps its own resolution.");
+
+    let mut resolution = map_resolution::selected() as i32;
+    if ui::combo_z(
+        c"World map texture resolution",
+        &mut resolution,
+        b"High (2560 x 1440)\0Medium (1920 x 1080)\0\0",
+    ) {
+        map_resolution::select(map_resolution::MapResolution::from_setting(resolution));
+        changed = true;
+    }
+    ui::tooltip(c"Medium uses about 44%% less memory for the capped map surface than High at the same format. The VR map takes the preset on its next opening. The native map can also use the capped world map texture.");
+
+    let (startup, saved) = streaming_placement::choices();
+    let mut streaming = i32::from(saved);
+    let edited = ui::combo_z(c"Streaming allocations", &mut streaming, b"Game defaults\0Mod thresholds\0\0");
+    ui::tooltip(c"Game defaults restore the engine's original GPU heap pooling thresholds. This can reduce retained streaming memory in some scenes. Savings vary. Requires a restart.");
+    if edited && !streaming_placement::save(streaming != 0) {
+        streaming = i32::from(saved);
+        ui::text_wrapped(c"Could not save the choice in vrport-vram.ini.", &[]);
+    }
+    if (streaming != 0) != startup {
+        ui::text_disabled(c"Streaming allocation change pending restart.", &[]);
+    }
+
+    ui::separator();
+    ui::text_unformatted(c"Experimental VRAM options");
+    vram_marker_option(
+        c"Limit oversized viewport targets",
+        c"Reduces matching 8192 x 4096 backings to 4096 x 2048. A 128 MiB target becomes 32 MiB at the same format. The logical viewport keeps its size. Requires a restart.",
+        crate::map_rtt::VIEWPORT_POOL_CONFIG,
+        Some(crate::map_rtt::viewport_pool_limit_active()),
+    );
+    vram_marker_option(
+        c"Limit native map UI cache (experimental)",
+        c"Caps matching oversized UI backing textures at the selected map preset while preserving their 2:1 aspect ratio. VRAM savings are unverified. Requires a restart.",
+        crate::map_rtt::UI_CACHE_CONFIG,
+        Some(crate::map_rtt::ui_cache_limit_active()),
+    );
+
+    let mut cleanup = cvr_settings::streaming_cleanup_enabled();
+    if ui::checkbox(c"Streaming cleanup on menu open (experimental)", &mut cleanup) {
+        cvr_settings::set_streaming_cleanup(cleanup);
+        if !cleanup {
+            crate::streaming_cleanup::cancel_all();
+        }
+        changed = true;
+    }
+    ui::tooltip(c"Requests one streaming cleanup pass when opening the game menu or map. Any reclaimed memory depends on what the engine can release.");
+
+    vram_marker_option(
+        c"Protect native menu transitions",
+        c"Waits for the present queue, pauses world time and suspends frame generation through the transition. Aims to reduce stalls around VRAM spikes. Frame generation buffers stay allocated. Applies to the next transition.",
+        crate::menu_drain::CONFIG_FILE,
+        None,
+    );
+
+    ui::separator();
+    ui::text_unformatted(c"Diagnostics");
+    let mut profiling = crate::foveated_dlss::profiling();
+    if ui::checkbox(c"Profile DLSS GPU timings", &mut profiling) {
+        crate::foveated_dlss::set_profiling(profiling);
+    }
+    ui::tooltip(c"Session-only diagnostic that adds GPU query and readback allocations. Keep it off to avoid those allocations. Timings appear under Foveated Rendering.");
+
+    changed
 }
 
 /// DrawLiveControls' STEREO section: performance -- the empty-overlay pacing, NVIDIA Reflex, the FPS cap; the stereo

@@ -85,7 +85,7 @@ fn r<T>(p: *const T) -> &'static T {
 extern "C" {
     static CyberpunkVR_CreationCounts: [AtomicU64; 15];
     static CyberpunkVR_VideoMemoryMB: [AtomicU64; 2];
-    static CyberpunkVR_StreamingPlaced: i32;
+    static mut CyberpunkVR_StreamingPlaced: i32;
     static mut CyberpunkVR_StreamingPlacedState: u32;
     static CyberpunkVR_CreationStacks: i32;
     static mut CyberpunkVR_DebugDescHeapResized: u32;
@@ -466,10 +466,18 @@ fn apply_streaming_placed(on: bool) {
         }
     }
     for s in &SITES {
-        write_code_u32(
-            exe + s.rva + s.opcode.len(),
-            if on { s.raised } else { s.original },
-        );
+        let immediate = exe + s.rva + s.opcode.len();
+        let wanted = if on { s.raised } else { s.original };
+        // Verified above. Game defaults leave the original instructions untouched on a fresh launch.
+        if unsafe { core::ptr::read_unaligned(immediate as *const u32) } != wanted
+            && !write_code_u32(immediate, wanted)
+        {
+            unsafe {
+                core::ptr::write_volatile(&raw mut CyberpunkVR_StreamingPlacedState, 0xFFFF_FFFF);
+            }
+            log(&format!("[creation] streaming-placed: could not write exe+{:X}", s.rva));
+            return;
+        }
     }
     // SAFETY: as above.
     unsafe {
@@ -496,7 +504,7 @@ fn apply_streaming_placed(on: bool) {
 /// PollStreamingPlaced, from the queue's ExecuteCommandLists: applied when the key changes.
 #[no_mangle]
 pub extern "C" fn cvr_poll_streaming_placed() {
-    static APPLIED: AtomicI32 = AtomicI32::new(0);
+    static APPLIED: AtomicI32 = AtomicI32::new(-1);
     // SAFETY: an export of the C++ half.
     let wanted =
         (unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_StreamingPlaced) } != 0) as i32;
@@ -967,6 +975,11 @@ fn vtable(object: *mut c_void) -> *mut *const c_void {
 /// patch_device_descriptor_slot: the device's vtable, once.
 #[no_mangle]
 pub extern "C" fn cvr_patch_device_descriptor_slot(device: *mut c_void) {
+    let (streaming_placed, _) = cvr_settings::streaming_placement::choices();
+    // Initialize the flag before the command queue first applies the thresholds.
+    unsafe {
+        core::ptr::write_volatile(&raw mut CyberpunkVR_StreamingPlaced, i32::from(streaming_placed));
+    }
     if device.is_null() {
         return;
     }

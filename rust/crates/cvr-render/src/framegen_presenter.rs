@@ -596,6 +596,7 @@ impl Presenter {
         // SAFETY (whole body): the presenter's generator and the caller's live objects.
         unsafe { crate::framegen_generator::cvr_framegen_generator_poll(self.generator) };
         self.poll_retirement();
+        crate::vram_admission::poll_residency();
         crate::fsr3::poll();
         let mut settings = Settings::default();
         core_fg::cvr_framegen_get_settings(&mut settings);

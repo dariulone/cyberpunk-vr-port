@@ -201,6 +201,43 @@ pub fn tile_level(k: &Constants, tx: u32, ty: u32) -> Option<u32> {
     (level > 0).then_some(level)
 }
 
+#[cfg(any(feature = "rust-build", test))]
+mod descriptors {
+    use std::sync::Arc;
+
+    pub(super) const SLOTS: usize = 16;
+
+    pub(super) struct Slot<R> {
+        pub(super) image: R,
+        // A recording and its queue submissions share this lease with the cache.
+        pub(super) lease: Arc<()>,
+    }
+
+    pub(super) fn select<R>(slots: &[Option<Slot<R>>; SLOTS], next: usize, matches: impl Fn(&R) -> bool) -> Option<usize> {
+        slots.iter().position(|slot| slot.as_ref().is_some_and(|slot| matches(&slot.image)))
+            .or_else(|| {
+                (0..SLOTS).map(|offset| (next + offset) % SLOTS).find(|&index| {
+                    slots[index].as_ref().is_none_or(|slot| Arc::strong_count(&slot.lease) == 1)
+                })
+            })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_new_image_cannot_replace_a_live_descriptor() {
+        let slots = core::array::from_fn(|image| Some(Slot { image, lease: Arc::new(()) }));
+        let mut recordings = slots.each_ref().map(|slot| slot.as_ref().unwrap().lease.clone());
+        let inflight = recordings[4].clone();
+        assert_eq!(select(&slots, 4, |image| *image == 4), Some(4));
+        let new_image = |image: &usize| *image == SLOTS;
+        assert_eq!(select(&slots, 4, new_image), None);
+        recordings[4] = Arc::new(());
+        assert_eq!(select(&slots, 4, new_image), None);
+        drop(inflight);
+        assert_eq!(select(&slots, 4, new_image), Some(4));
+    }
+}
+
 // ---- the frame (the plugin's hooks call these)
 
 #[cfg(not(feature = "rust-build"))]
@@ -213,6 +250,7 @@ pub use frame::*;
 #[cfg(feature = "rust-build")]
 mod frame {
     use super::*;
+    use super::descriptors::{self, Slot, SLOTS};
     use core::ffi::c_void;
     unsafe extern "C" {
         fn GetMenuMode() -> i32;
@@ -221,7 +259,7 @@ mod frame {
         AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release},
     };
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use cvr_host::fast::FastMap;
     use windows::core::{Interface, PCSTR};
@@ -234,7 +272,7 @@ mod frame {
     /// Live switch: 0 leaves the engine's rate image as it is.
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveation: AtomicU32 = AtomicU32::new(1);
-    /// Passes recorded, frames left as the engine made them (an enhanced or split barrier on the image), failures, images,
+    /// Passes recorded, frames left as the engine made them (ambiguous state or no free descriptor), failures, images,
     /// draws recorded after the image's dispatch on the list that wrote it (they read it before the pass at its end).
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveationCounts: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -337,27 +375,24 @@ mod frame {
 
     /// The pass is wanted this frame (tick): engine stereo, the switch on, VRS or the hidden area on, no menu.
     static WANTED: AtomicBool = AtomicBool::new(false);
-    /// The rate image the engine last bound (unowned; the pass holds its own reference).
+    /// Latest image bound by the engine, used only to discover a writer. Accesses that change it hold MARKS.
     static IMAGE: AtomicUsize = AtomicUsize::new(0);
-    /// Lists that moved the image into UNORDERED_ACCESS (they write it) this recording, with its state since.
-    #[derive(Clone, Copy)]
+    /// Each recording follows its own image even when a different list binds a new one.
     struct Mark {
         state: D3D12_RESOURCE_STATES,
         blocked: bool,
-        /// The image the list moved into UNORDERED_ACCESS (the engine may make a new one at a resolution change).
-        image: usize,
+        image: ID3D12Resource,
     }
+    // SAFETY: D3D12 resources are free-threaded; marks are used under the mutex.
+    unsafe impl Send for Mark {}
     static MARKS: Mutex<Option<FastMap<usize, Mark>>> = Mutex::new(None);
     static MARKED: AtomicU32 = AtomicU32::new(0);
 
-    /// UAV slots for the engine's images: one is rewritten only when a sixteenth new image arrives.
-    const SLOTS: usize = 16;
     struct Pass {
         root: ID3D12RootSignature,
         pso: ID3D12PipelineState,
         heap: ID3D12DescriptorHeap,
-        /// The images given a UAV (slot i of the heap), oldest replaced first.
-        images: [Option<ID3D12Resource>; SLOTS],
+        slots: [Option<Slot<ID3D12Resource>>; SLOTS],
         next: usize,
         stride: u32,
         tile: u32,
@@ -396,14 +431,27 @@ mod frame {
         // SAFETY: a plain getter of the plugin.
         let menu = unsafe { GetMenuMode() } != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown();
         let wanted = CyberpunkVR_RateFoveation.load(Relaxed) != 0 && crate::engine_stereo::enabled() && (vrs_mode != 0 || hidden) && !menu;
-        WANTED.store(wanted, Relaxed);
+        if wanted != WANTED.load(Relaxed) {
+            let mut guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
+            if wanted != WANTED.load(Relaxed) {
+                IMAGE.store(0, Relaxed);
+                if let Some(marks) = guard.as_mut() {
+                    marks.clear();
+                }
+                MARKED.store(0, Relaxed);
+                WANTED.store(wanted, Relaxed);
+            }
+        }
         probe_tick();
     }
 
     /// The engine bound a rate image (RSSetShadingRateImage).
     pub fn note_image(image: *mut c_void) {
-        if !image.is_null() && WANTED.load(Relaxed) && IMAGE.load(Relaxed) != image as usize {
-            IMAGE.store(image as usize, Relaxed);
+        if image.is_null() || !WANTED.load(Relaxed) || IMAGE.load(Relaxed) == image as usize {
+            return;
+        }
+        let _guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
+        if WANTED.load(Relaxed) && IMAGE.swap(image as usize, Relaxed) != image as usize {
             count(3);
         }
     }
@@ -422,36 +470,66 @@ mod frame {
             // SAFETY: the caller's barriers.
             unsafe { log_image_barriers(list, count, barriers) };
         }
-        let image = IMAGE.load(Relaxed);
-        if image == 0 || (!WANTED.load(Relaxed) && MARKED.load(Relaxed) == 0) {
+        let candidate = IMAGE.load(Relaxed);
+        if candidate == 0 && MARKED.load(Relaxed) == 0 {
             return;
         }
-        for i in 0..count as usize {
-            // SAFETY: the caller's barriers.
-            let b = unsafe { &*barriers.add(i) };
-            if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
-                continue;
-            }
-            // SAFETY: a transition's union member and its pointer's bits.
-            let t = unsafe { &b.Anonymous.Transition };
-            let resource: usize = unsafe { core::mem::transmute_copy(&t.pResource) };
-            if resource != image {
-                continue;
-            }
-            let split = b.Flags.0 & (D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY.0) != 0;
-            let mut guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
-            let marks = guard.get_or_insert_with(cvr_host::fast::fast_map);
-            match marks.get_mut(&(list as usize)) {
-                Some(mark) if split => mark.blocked = true,
-                Some(mark) => mark.state = t.StateAfter,
-                None if WANTED.load(Relaxed) && !split && t.StateAfter == D3D12_RESOURCE_STATE_UNORDERED_ACCESS => {
-                    marks.insert(list as usize, Mark { state: t.StateAfter, blocked: false, image });
-                    MARKED.fetch_add(1, Relaxed);
+        // SAFETY: the caller's barriers.
+        let barriers = unsafe { core::slice::from_raw_parts(barriers, count as usize) };
+        if MARKED.load(Relaxed) == 0
+            && !barriers.iter().any(|b| transition_resource(b) == Some(candidate))
+        {
+            return;
+        }
+        let mut guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
+        if !WANTED.load(Relaxed) || unsafe { GetMenuMode() != 0 } {
+            return;
+        }
+        let candidate = IMAGE.load(Relaxed);
+        let marks = guard.get_or_insert_with(cvr_host::fast::fast_map);
+        for b in barriers {
+            let current = marks.get_mut(&(list as usize));
+            if b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING {
+                if let Some(mark) = current {
+                    // SAFETY: this is an aliasing barrier; a null resource is a wildcard.
+                    let alias = unsafe { &b.Anonymous.Aliasing };
+                    let before: usize = unsafe { core::mem::transmute_copy(&alias.pResourceBefore) };
+                    let after: usize = unsafe { core::mem::transmute_copy(&alias.pResourceAfter) };
+                    let image = mark.image.as_raw() as usize;
+                    mark.blocked |= before == 0 || before == image || after == 0 || after == image;
                 }
-                None => {}
+                continue;
+            }
+            let Some(resource) = transition_resource(b) else { continue };
+            // SAFETY: transition_resource checked the barrier kind.
+            let t = unsafe { &b.Anonymous.Transition };
+            let split = b.Flags.0 & (D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY.0) != 0;
+            match current {
+                Some(mark) if mark.image.as_raw() as usize == resource => {
+                    mark.blocked |= split || mark.state != t.StateBefore;
+                    mark.state = t.StateAfter;
+                }
+                None if resource != 0 && resource == candidate && !split && t.StateAfter == D3D12_RESOURCE_STATE_UNORDERED_ACCESS => {
+                    let ptr = resource as *mut c_void;
+                    // SAFETY: this resource is live in the engine's barrier. Hold it until Close or Reset.
+                    if let Some(image) = unsafe { ID3D12Resource::from_raw_borrowed(&ptr) } {
+                        marks.insert(list as usize, Mark { state: t.StateAfter, blocked: false, image: image.clone() });
+                        MARKED.fetch_add(1, Relaxed);
+                    }
+                }
+                _ => {}
             }
         }
     }
+
+    fn transition_resource(barrier: &D3D12_RESOURCE_BARRIER) -> Option<usize> {
+        if barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+            return None;
+        }
+        // SAFETY: read the bits of the transition's borrowed resource pointer.
+        Some(unsafe { core::mem::transmute_copy(&barrier.Anonymous.Transition.pResource) })
+    }
+
     /// Diagnostic (probe 3): every distinct transition of the image (node, before, after, the list's mark), logged.
     static LOGGED: Mutex<Vec<(u32, i32, i32, bool)>> = Mutex::new(Vec::new());
     unsafe fn log_image_barriers(list: *mut c_void, count: u32, barriers: *const D3D12_RESOURCE_BARRIER) {
@@ -495,8 +573,9 @@ mod frame {
         if MARKED.load(Relaxed) == 0 || groups.is_null() || internal() {
             return;
         }
-        let image = IMAGE.load(Relaxed);
-        let mut touches = false;
+        let mut guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(mark) = guard.as_mut().and_then(|marks| marks.get_mut(&(list as usize))) else { return };
+        let image = mark.image.as_raw() as usize;
         for g in 0..count as usize {
             // SAFETY: the caller's groups.
             let group = unsafe { &*groups.add(g) };
@@ -512,13 +591,10 @@ mod frame {
             for b in unsafe { core::slice::from_raw_parts(barriers, group.NumBarriers as usize) } {
                 // SAFETY: the pointer's bits.
                 let resource: usize = unsafe { core::mem::transmute_copy(&b.pResource) };
-                touches |= resource == image;
-            }
-        }
-        if touches {
-            let mut guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(mark) = guard.as_mut().and_then(|m| m.get_mut(&(list as usize))) {
-                mark.blocked = true;
+                if resource == image {
+                    mark.blocked = true;
+                    return;
+                }
             }
         }
     }
@@ -534,24 +610,32 @@ mod frame {
         }
     }
 
+    fn take_mark(list: *mut c_void) -> Option<Mark> {
+        if MARKED.load(Relaxed) == 0 || internal() {
+            return None;
+        }
+        let mut guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
+        let mark = guard.as_mut()?.remove(&(list as usize))?;
+        MARKED.fetch_sub(1, Relaxed);
+        Some(mark)
+    }
+
+    /// A reused command list starts a new recording.
+    pub fn reset(list: *mut c_void) {
+        take_mark(list);
+    }
+
     /// Before the list's Close: the pass at its end when its dispatch wrote the image.
     pub fn before_close(list: *mut c_void) {
-        if MARKED.load(Relaxed) == 0 || internal() {
-            return;
-        }
-        let mark = {
-            let mut guard = MARKS.lock().unwrap_or_else(|p| p.into_inner());
-            guard.as_mut().and_then(|m| m.remove(&(list as usize)))
-        };
-        let Some(mark) = mark else { return };
-        MARKED.fetch_sub(1, Relaxed);
-        if mark.blocked {
+        let Some(mark) = take_mark(list) else { return };
+        // SAFETY: the menu getter is also checked here because the Present tick may still be one frame behind.
+        if mark.blocked || !WANTED.load(Relaxed) || unsafe { GetMenuMode() != 0 } {
             count(1);
             return;
         }
         // SAFETY: the engine's live list, being recorded on this thread.
         let Some(l) = (unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }) else { return };
-        if !record(l, mark.state, mark.image) {
+        if !record(l, mark.state, &mark.image) {
             count(2);
         }
     }
@@ -638,7 +722,7 @@ mod frame {
                 root,
                 pso,
                 heap,
-                images: Default::default(),
+                slots: Default::default(),
                 next: 0,
                 stride: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 tile: options.ShadingRateImageTileSize,
@@ -727,10 +811,8 @@ mod frame {
         (axes, hidden)
     }
 
-    fn record(list: &ID3D12GraphicsCommandList, state: D3D12_RESOURCE_STATES, image: usize) -> bool {
-        let image_raw = image as *mut c_void;
-        // SAFETY: the engine's image, alive while it binds it (the pass takes its own reference below).
-        let Some(image) = (unsafe { ID3D12Resource::from_raw_borrowed(&image_raw) }) else { return false };
+    fn record(list: &ID3D12GraphicsCommandList, state: D3D12_RESOURCE_STATES, image: &ID3D12Resource) -> bool {
+        let image_raw = image.as_raw();
         let _internal = cvr_host::probe::Internal::new();
         let mut guard = PASS.lock().unwrap_or_else(|p| p.into_inner());
         if guard.is_none() {
@@ -751,6 +833,9 @@ mod frame {
         if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
             || d.Format != DXGI_FORMAT_R8_UINT
             || !d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            || d.DepthOrArraySize != 1
+            || d.MipLevels != 1
+            || d.SampleDesc.Count != 1
             || d.Width > u32::MAX as u64
         {
             return false;
@@ -768,39 +853,40 @@ mod frame {
         };
         // SAFETY (whole block): the live device objects, the engine's image and its list being recorded.
         unsafe {
-            let slot = match pass.images.iter().position(|i| i.as_ref().map(Interface::as_raw) == Some(image_raw)) {
-                Some(slot) => slot,
-                None => {
-                    let slot = pass.next;
-                    pass.next = (pass.next + 1) % SLOTS;
-                    pass.images[slot] = None;
-                    slot
+            let Some(slot) = descriptors::select(&pass.slots, pass.next, |cached| cached.as_raw() == image_raw) else {
+                count(1);
+                return true;
+            };
+            let keep = [pass.heap.as_raw(), pass.root.as_raw(), pass.pso.as_raw(), image_raw];
+            if let Some(entry) = pass.slots[slot].as_ref().filter(|entry| entry.image.as_raw() == image_raw) {
+                if !cvr_gpu::command_resources::keep_with_lease(list, &keep, &entry.lease) {
+                    return false;
                 }
-            };
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.heap.GetCPUDescriptorHandleForHeapStart().ptr + slot * pass.stride as usize,
-            };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.heap.GetGPUDescriptorHandleForHeapStart().ptr + (slot * pass.stride as usize) as u64,
-            };
-            if pass.images[slot].is_none() {
+            } else {
                 let mut device: Option<ID3D12Device> = None;
                 if list.GetDevice(&mut device).is_err() {
                     return false;
                 }
                 let Some(device) = device else { return false };
+                let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: pass.heap.GetCPUDescriptorHandleForHeapStart().ptr + slot * pass.stride as usize,
+                };
                 let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                     Format: DXGI_FORMAT_R8_UINT,
                     ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                     ..Default::default()
                 };
+                let lease = Arc::new(());
+                if !cvr_gpu::command_resources::keep_with_lease(list, &keep, &lease) {
+                    return false;
+                }
                 device.CreateUnorderedAccessView(image, None, Some(&view), cpu);
-                pass.images[slot] = Some(image.clone());
+                pass.slots[slot] = Some(Slot { image: image.clone(), lease });
+                pass.next = (slot + 1) % SLOTS;
             }
-            let keep = [pass.heap.as_raw(), pass.root.as_raw(), pass.pso.as_raw(), image_raw];
-            if !cvr_gpu::command_resources::keep(list, &keep) {
-                return false;
-            }
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: pass.heap.GetGPUDescriptorHandleForHeapStart().ptr + (slot * pass.stride as usize) as u64,
+            };
             list.ResourceBarrier(&[if state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
                 uav_barrier(image)
             } else {

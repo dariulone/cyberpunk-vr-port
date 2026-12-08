@@ -11,8 +11,6 @@
 //!   the default part through VRPromptPart onto the input image (inkImageRef.SetTexturePart).
 //! - CyberpunkVRPort_Finisher: PlayerPuppet.OnWorkspotStartedEvent / OnWorkspotFinishedEvent --
 //!   SetVRFinisherActive(GetIsInWorkspotFinisher()).
-//! - CyberpunkVRPort_WorldMap: WorldMapMenuGameController.OnInitialize / OnUninitialize -- SetVRMenuOpen(1 / 0) and the
-//!   module's FTLog line.
 //! - CyberpunkVRPort_WeaponUp: DefaultTransition.ShouldEnterSafe -- false while a melee weapon is in the held hand's
 //!   slot (VRLeftHandedWeapon.HeldSlot); MeleePublicSafeEvents.OnTick does nothing (its @replaceMethod).
 //! - CyberpunkVRPort_EngineSettings (the ChangeValue wrapper split off CyberpunkVRPort_Engine, whose native
@@ -162,22 +160,6 @@ fn workspot_changed(call: &mut Call) {
     let finisher = rt::call(&call.this(), "GetIsInWorkspotFinisher", &[]).is_some_and(|o| Val::of(&o).bool());
     rt::global_call("SetVRFinisherActive", &[A::B(finisher)]);
 }
-// ---- WorldMap
-fn map_open(call: &mut Call) {
-    if super::menu_map::is_embedded(&call.this()) {
-        return;
-    }
-    rt::global_call("SetVRMenuOpen", &[A::N(1.0)]);
-    ft_log("[VRPortMap] world map OPEN -> head-lock on");
-}
-fn map_close(call: &mut Call) {
-    if super::menu_map::is_embedded(&call.this()) {
-        return;
-    }
-    rt::global_call("SetVRMenuOpen", &[A::N(0.0)]);
-    ft_log("[VRPortMap] world map CLOSE -> head-lock off");
-}
-
 // ---- WeaponUp
 /// VRWeaponUpHasMelee: a melee weapon in the held hand's slot of the state machine's owner.
 fn has_melee(interface: &red4ext_abi::handle::Handle) -> bool {
@@ -590,8 +572,6 @@ pub(super) fn install_all() {
         ("InteractionsInputView", "ResetInputButton", Kind::After, input_button_reset),
         ("PlayerPuppet", "OnWorkspotStartedEvent", Kind::After, workspot_changed),
         ("PlayerPuppet", "OnWorkspotFinishedEvent", Kind::After, workspot_changed),
-        ("WorldMapMenuGameController", "OnInitialize", Kind::After, map_open),
-        ("WorldMapMenuGameController", "OnUninitialize", Kind::After, map_close),
         ("DefaultTransition", "ShouldEnterSafe", Kind::Override, should_enter_safe),
         ("MeleePublicSafeEvents", "OnTick", Kind::Override, melee_safe_tick),
         ("DefaultTransition", "IsDisplayingInputHintBlocked", Kind::Override, hint_blocked),

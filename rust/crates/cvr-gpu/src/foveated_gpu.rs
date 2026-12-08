@@ -302,8 +302,8 @@ fn barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, before: 
     // SAFETY: the recording list.
     unsafe { list.ResourceBarrier(&[b]) };
 }
-fn texture(device: &ID3D12Device, w: u32, h: u32, format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    let d = D3D12_RESOURCE_DESC {
+fn texture_desc(w: u32, h: u32, format: DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: w as u64,
         Height: h,
@@ -313,14 +313,16 @@ fn texture(device: &ID3D12Device, w: u32, h: u32, format: DXGI_FORMAT) -> Option
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         ..Default::default()
-    };
+    }
+}
+fn texture(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
     let mut r: Option<ID3D12Resource> = None;
     // SAFETY: the live device; descriptions on the stack.
-    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut r) }.ok()?;
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut r) }.ok()?;
     r
 }
 /// The HLSL the Rust shaders replaced, compiled by FXC (CVR_SHADER_HLSL).
@@ -424,7 +426,7 @@ impl State {
         for pass in [&mut self.center, &mut self.periphery] {
             if pass.transparency.is_none() {
                 let r = pass.region;
-                pass.transparency = texture(&device, r.input_w, r.input_h, DXGI_FORMAT_R8_UNORM);
+                pass.transparency = texture(&device, &texture_desc(r.input_w, r.input_h, DXGI_FORMAT_R8_UNORM));
                 if pass.transparency.is_none() {
                     return false;
                 }
@@ -529,8 +531,24 @@ impl Gpu {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
-    /// Initialize: the passes for `center` and `periphery` on `device` (the textures made so far stay on failure).
+    /// Release cached bindings to the game's source textures. Recorded lists own the
+    /// descriptors and textures they use until completion.
+    pub fn clear_source_bindings(&self) {
+        self.lock().bindings.clear();
+    }
+
+    /// Initialize: the passes for center and periphery on device (the textures made so far stay on failure).
     pub fn initialize(&self, device: &ID3D12Device, center: Region, periphery: Region) -> bool {
+        self.initialize_with(device, center, periphery, texture)
+    }
+
+    pub fn initialize_with(
+        &self,
+        device: &ID3D12Device,
+        center: Region,
+        periphery: Region,
+        mut allocate: impl FnMut(&ID3D12Device, &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource>,
+    ) -> bool {
         let mut s = self.lock();
         s.device = Some(device.clone());
         s.center.region = center;
@@ -541,23 +559,23 @@ impl Gpu {
         for central in [true, false] {
             let pass = if central { &mut s.center } else { &mut s.periphery };
             let r = pass.region;
-            pass.color = texture(device, r.input_w, r.input_h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            pass.color = allocate(device, &texture_desc(r.input_w, r.input_h, DXGI_FORMAT_R16G16B16A16_FLOAT));
             if pass.color.is_none() {
                 return false;
             }
-            pass.depth = texture(device, r.input_w, r.input_h, DXGI_FORMAT_R32_FLOAT);
+            pass.depth = allocate(device, &texture_desc(r.input_w, r.input_h, DXGI_FORMAT_R32_FLOAT));
             if pass.depth.is_none() {
                 return false;
             }
-            pass.motion = texture(device, r.input_w, r.input_h, DXGI_FORMAT_R32G32_FLOAT);
+            pass.motion = allocate(device, &texture_desc(r.input_w, r.input_h, DXGI_FORMAT_R32G32_FLOAT));
             if pass.motion.is_none() {
                 return false;
             }
-            pass.output = texture(device, r.width, r.height, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            pass.output = allocate(device, &texture_desc(r.width, r.height, DXGI_FORMAT_R16G16B16A16_FLOAT));
             if pass.output.is_none() {
                 return false;
             }
-            pass.reactive = texture(device, r.input_w, r.input_h, DXGI_FORMAT_R8_UNORM);
+            pass.reactive = allocate(device, &texture_desc(r.input_w, r.input_h, DXGI_FORMAT_R8_UNORM));
             if pass.reactive.is_none() {
                 return false;
             }
@@ -723,6 +741,26 @@ impl Gpu {
         for t in [&pass.color, &pass.depth, &pass.motion, &pass.reactive, &pass.transparency].into_iter().flatten() {
             out.push(transition_barrier(t, before, after));
         }
+    }
+
+    /// Reverses only the preparations that recorded transitions, including the optional masks.
+    pub fn restore_inputs_after_failure(&self, list: &ID3D12GraphicsCommandList, center: bool, periphery: bool) {
+        if !center && !periphery {
+            return;
+        }
+        let mut barriers = Vec::with_capacity(10);
+        for (central, prepared) in [(true, center), (false, periphery)] {
+            if prepared {
+                self.push_prepared_transitions(
+                    central,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    &mut barriers,
+                );
+            }
+        }
+        // SAFETY: prepare kept the inputs alive for this recording.
+        unsafe { list.ResourceBarrier(&barriers) };
     }
 
     /// Appends transitions for both passes' upscaler outputs (`center.output`, `periphery.output`).
@@ -1272,13 +1310,18 @@ mod tests {
 
         // SAFETY (whole test): local WARP D3D12 resources created, executed, fenced, and unmapped here.
         unsafe {
-            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return };
-            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else { return };
-            let mut device: Option<ID3D12Device> = None;
-            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
-                return;
+            // The debug layer is process-wide. The verification command opts in and runs this test alone.
+            let validate_barriers = std::env::var_os("CVR_FOVEATED_TEST_D3D12_DEBUG").is_some();
+            if validate_barriers {
+                let mut debug: Option<ID3D12Debug> = None;
+                D3D12GetDebugInterface(&mut debug).unwrap();
+                debug.unwrap().EnableDebugLayer();
             }
-            let Some(device) = device else { return };
+            let factory = CreateDXGIFactory1::<IDXGIFactory4>().unwrap();
+            let adapter = factory.EnumWarpAdapter::<IDXGIAdapter>().unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+            let device = device.unwrap();
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -1409,8 +1452,32 @@ mod tests {
                 low_motion: true,
                 inverted: false,
             };
+            let debug_list = validate_barriers.then(|| list.cast::<ID3D12DebugCommandList>().unwrap());
+            let assert_inputs = |expected: D3D12_RESOURCE_STATES| {
+                if let Some(debug) = &debug_list {
+                    let s = gpu.lock();
+                    for pass in [&s.center, &s.periphery] {
+                        for resource in [&pass.color, &pass.depth, &pass.motion, &pass.reactive, &pass.transparency].into_iter().flatten() {
+                            assert!(debug.AssertResourceState(resource, 0, expected.0 as u32).as_bool());
+                        }
+                    }
+                }
+            };
+            // Simulate falling back before a preparation, after periphery, and after both.
+            for (center, periphery) in [(false, false), (false, true), (true, true)] {
+                if periphery {
+                    assert!(gpu.prepare(&list, &src, false));
+                }
+                if center {
+                    assert!(gpu.prepare(&list, &src, true));
+                }
+                gpu.restore_inputs_after_failure(&list, center, periphery);
+                assert_inputs(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            // Reuse the same resources and verify the resulting motion pixels below.
             assert!(gpu.prepare(&list, &src, true));
             assert!(gpu.prepare(&list, &src, false));
+            assert_inputs(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
             let take_motion = |central: bool| {
                 let (_, [c, d, m, o]) = gpu.prepared(central);

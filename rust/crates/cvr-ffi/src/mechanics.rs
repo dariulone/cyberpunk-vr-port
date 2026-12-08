@@ -580,6 +580,8 @@ fn update_frame() -> bool {
         dev_cmd::tick(f64::from(dt));
         reload_recorder::tick(f64::from(dt));
         world_map::tick();
+        cvr_render::streaming_cleanup::tick();
+        game_hooks::poll_menu_drain_warmup();
         physical_crouch::tick(dt);
         swimming::tick();
         ladder::tick(dt);
@@ -643,6 +645,7 @@ pub(in crate::mechanics) fn detach_session_handles() {
     menu_main::detach();
     ladder::clear_captured();
     driving::modal_list(None);
+    cvr_render::menu_drain::reset();
 }
 
 /// Once, from the first frame with a player: every class static, scripted static, game system getter and plugin
@@ -725,6 +728,7 @@ fn check_lookups() {
 pub unsafe extern "C" fn exit(_app: *mut GameApplication) -> bool {
     each! {
         world_map::shutdown();
+        cvr_render::streaming_cleanup::cancel_all();
         physical_crouch::shutdown();
         swimming::shutdown();
         ladder::shutdown();
@@ -1461,7 +1465,7 @@ pub unsafe extern "C" fn VRWorldMapController(_this: *mut c_void, frame: *mut St
             frame.finish_params();
         }
     }
-    world_map::CONTROLLER.store(alive, std::sync::atomic::Ordering::Relaxed);
+    world_map::legacy_controller(alive);
 }
 
 /// mods/cet/CyberpunkVRPort_PhysicalCrouch (the crouch bridge): every 50 ms, the player's physical crouch effect
@@ -2594,7 +2598,49 @@ mod world_map {
     use red4ext_abi::handle::Handle;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    pub(super) static CONTROLLER: AtomicBool = AtomicBool::new(false);
+    use std::sync::atomic::AtomicUsize;
+
+    static NATIVE_CONTROLLER: AtomicUsize = AtomicUsize::new(0);
+    static LEGACY_CONTROLLER: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn open_native(controller: usize) {
+        if NATIVE_CONTROLLER.swap(controller, Ordering::AcqRel) == controller {
+            return;
+        }
+        cvr_render::map_rtt::native_map_opened();
+        cvr_render::streaming_cleanup::opened(cvr_render::streaming_cleanup::Entrance::NativeMap);
+        cvr_rig::vrik::pose_rig::set_vr_menu_open(true);
+    }
+
+    fn release_native(owner: &AtomicUsize, controller: usize) -> bool {
+        controller != 0 && owner.compare_exchange(controller, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub(super) fn close_native(controller: usize) {
+        if release_native(&NATIVE_CONTROLLER, controller) {
+            cvr_render::streaming_cleanup::closed(cvr_render::streaming_cleanup::Entrance::NativeMap);
+            cvr_render::map_rtt::native_map_closed();
+            cvr_rig::vrik::pose_rig::set_vr_menu_open(false);
+        }
+    }
+
+    pub(super) fn legacy_controller(alive: bool) {
+        LEGACY_CONTROLLER.store(alive, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_the_native_controller_can_release_the_native_map() {
+        let owner = AtomicUsize::new(100);
+        assert!(!release_native(&owner, 101));
+        assert_eq!(owner.load(Ordering::Acquire), 100);
+        assert!(release_native(&owner, 100));
+        assert!(!release_native(&owner, 100));
+        owner.store(200, Ordering::Release);
+        assert!(!release_native(&owner, 100));
+        assert_eq!(owner.load(Ordering::Acquire), 200);
+    }
+
     static REPORTED: AtomicBool = AtomicBool::new(false);
 
     /// Game.GetBlackboardSystem():Get(defs.UI_System):GetBool(defs.UI_System.IsInMenu); None when any step fails.
@@ -2624,7 +2670,7 @@ mod world_map {
     }
 
     pub(super) fn tick() {
-        let alive = CONTROLLER.load(Ordering::Relaxed);
+        let alive = NATIVE_CONTROLLER.load(Ordering::Acquire) != 0 || LEGACY_CONTROLLER.load(Ordering::Relaxed);
         // The first tick in gameplay reads the blackboard once whatever the map does, so the chain is proven in any
         // session.
         let probe = !REPORTED.load(Ordering::Relaxed)
@@ -2642,6 +2688,8 @@ mod world_map {
         cvr_rig::vrik::pose_rig::set_vr_menu_open(alive && in_menu == Some(true));
     }
     pub(super) fn shutdown() {
+        NATIVE_CONTROLLER.store(0, Ordering::Release);
+        LEGACY_CONTROLLER.store(false, Ordering::Relaxed);
         cvr_rig::vrik::pose_rig::set_vr_menu_open(false);
     }
 }

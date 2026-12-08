@@ -2,8 +2,7 @@
 //! foveation is on, becomes two private evaluates -- the centre at the game's quality, the periphery at a lower input
 //! size through DLAA -- composited into the game's output (cvr_gpu::foveated_gpu); the settings and the centre region
 //! are crate::foveated's. Everything else (off, a menu, inputs it cannot take, a failure) is the game's own evaluate.
-//! The status, the GPU timings sampled one call in thirty, and a JSON report every 500 ms for the tools
-//! (CyberpunkVR_FoveatedReport, written as jsoncpp wrote it).
+//! The menu can enable GPU timings and the JSON report for tools (CyberpunkVR_FoveatedReport) for this session.
 use cvr_host::fast::FastMap;
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::{c_char, c_void, CStr};
@@ -64,6 +63,9 @@ fn log(text: &str) {
 // ---- NGX's parameter object (FoveatedNgx.hpp) ---------------------------------------------------------------------
 
 type Result = u32;
+const NGX_PLATFORM_ERROR: Result = 0xBAD0_0002;
+const NGX_INVALID_PARAMETER: Result = 0xBAD0_0005;
+
 fn success(r: Result) -> bool {
     r & 0xFFF0_0000 != 0xBAD0_0000
 }
@@ -305,9 +307,13 @@ struct Timed {
     frequency: AtomicU64,
     count: AtomicU32,
     native: bool,
+    session: u64,
 }
 impl Drop for Timed {
     fn drop(&mut self) {
+        if self.session != PROFILER_SESSION.load(Acquire) {
+            return;
+        }
         let f = self.frequency.load(SeqCst);
         let count = self.count.load(SeqCst);
         // SAFETY: our own device and readback buffer.
@@ -335,12 +341,14 @@ impl Drop for Timed {
                 let ms =
                     |a: usize, b: usize| ((ticks[b] - ticks[a]) as f64 * 1000.0 / f as f64) as f32;
                 let mut s = stats();
-                if self.native {
-                    s.native_ms = ms(0, 1);
-                } else {
-                    s.peripheral_ms = ms(0, 1);
-                    s.foveated_ms = ms(1, 2);
-                    s.total_ms = ms(0, 3);
+                if self.session == PROFILER_SESSION.load(Acquire) {
+                    if self.native {
+                        s.native_ms = ms(0, 1);
+                    } else {
+                        s.peripheral_ms = ms(0, 1);
+                        s.foveated_ms = ms(1, 2);
+                        s.total_ms = ms(0, 3);
+                    }
                 }
             }
             let none = D3D12_RANGE::default();
@@ -356,7 +364,8 @@ struct State {
     periphery: Prepared,
     handles: [*mut c_void; 2],
     release: Option<ReleaseFn>,
-    original: usize,
+    source_feature: (usize, usize),
+    device: ID3D12Device,
     render_w: u32,
     render_h: u32,
     output_w: u32,
@@ -370,7 +379,9 @@ struct State {
     effective_offset: [f32; 2],
     evaluations: u64,
     resets: u64,
-    first: bool,
+    reset_pending: bool,
+    source_bindings_used: bool,
+    waiting_for_budget: bool,
 }
 #[derive(Default)]
 struct Prepared {
@@ -379,6 +390,34 @@ struct Prepared {
     depth: Option<ID3D12Resource>,
     motion: Option<ID3D12Resource>,
     output: Option<ID3D12Resource>,
+}
+impl State {
+    fn pause(&mut self) {
+        self.reset_pending = true;
+        if core::mem::take(&mut self.source_bindings_used) {
+            self.gpu.clear_source_bindings();
+        }
+    }
+
+    fn update_source(&mut self, list: &ID3D12GraphicsCommandList, source_feature: (usize, usize)) -> bool {
+        if self.source_feature == source_feature {
+            return true;
+        }
+        // The regional features own their handles. A new game handle on the same
+        // device can use them after a temporal reset, with new source bindings.
+        if self.source_feature.0 != source_feature.0 {
+            return false;
+        }
+        let mut device: Option<ID3D12Device> = None;
+        if unsafe { list.GetDevice(&mut device) }.is_err()
+            || !device.is_some_and(|device| device.as_raw() == self.device.as_raw())
+        {
+            return false;
+        }
+        self.source_feature = source_feature;
+        self.pause();
+        true
+    }
 }
 impl Drop for State {
     fn drop(&mut self) {
@@ -565,6 +604,19 @@ struct Core {
     native_reset: [bool; 2],
     view_calls: [u64; 2],
 }
+impl Core {
+    fn pause_view(&mut self, eye: usize) {
+        if let Some(view) = &self.views[eye] {
+            // SAFETY: callers hold CORE's lock.
+            unsafe { view.state() }.pause();
+        }
+    }
+
+    fn pause_views(&mut self) {
+        self.pause_view(0);
+        self.pause_view(1);
+    }
+}
 static CORE: Mutex<Core> = Mutex::new(Core {
     game_features: Registry {
         entries: Vec::new(),
@@ -573,6 +625,7 @@ static CORE: Mutex<Core> = Mutex::new(Core {
     native_reset: [false; 2],
     view_calls: [0; 2],
 });
+
 fn core() -> MutexGuard<'static, Core> {
     CORE.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -623,9 +676,35 @@ fn node_pose() -> NodePose {
 
 // ---- the timings --------------------------------------------------------------------------------------------------
 
-/// One call in thirty gets timestamps; timing must not become a per-frame allocator load.
+// Odd values enable profiling. Each toggle invalidates samples from earlier sessions.
+static PROFILER_SESSION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn profiling() -> bool {
+    PROFILER_SESSION.load(Acquire) & 1 != 0
+}
+
+pub(crate) fn set_profiling(enabled: bool) {
+    let mut timings = TIMINGS.lock().unwrap_or_else(|p| p.into_inner());
+    let session = PROFILER_SESSION.load(Acquire);
+    if (session & 1 != 0) == enabled {
+        return;
+    }
+    {
+        let mut s = stats();
+        s.native_ms = 0.0;
+        s.foveated_ms = 0.0;
+        s.peripheral_ms = 0.0;
+        s.total_ms = 0.0;
+        PROFILER_SESSION.store(session.wrapping_add(1), Release);
+    }
+    // Command resources still own any queries referenced by recorded GPU work.
+    *timings = None;
+}
+
+/// Sample one call in thirty while profiling is enabled.
 unsafe fn timer(list: &ID3D12GraphicsCommandList, native: bool) -> Option<Ref> {
-    if CALLS.load(SeqCst) % 30 != 0 || (native && ACTIVE.load(SeqCst) == 0) {
+    let session = PROFILER_SESSION.load(Acquire);
+    if session & 1 == 0 || CALLS.load(SeqCst) % 30 != 0 {
         return None;
     }
     // SAFETY: the recording list and the objects made here.
@@ -675,6 +754,7 @@ unsafe fn timer(list: &ID3D12GraphicsCommandList, native: bool) -> Option<Ref> {
             frequency: AtomicU64::new(0),
             count: AtomicU32::new(0),
             native,
+            session,
         }));
         if !made || !keep(list, &t) {
             return None;
@@ -698,6 +778,9 @@ unsafe fn finish_timer(list: &ID3D12GraphicsCommandList, t: Option<Ref>, count: 
         unsafe { list.ResolveQueryData(q, D3D12_QUERY_TYPE_TIMESTAMP, 0, count, r, 0) };
     }
     let mut timings = TIMINGS.lock().unwrap_or_else(|p| p.into_inner());
+    if timed.session != PROFILER_SESSION.load(Acquire) {
+        return;
+    }
     timings
         .get_or_insert_with(cvr_host::fast::fast_map)
         .entry(list.as_raw() as usize)
@@ -816,7 +899,7 @@ unsafe fn create_state(
     settings: Settings,
     center_region: foveated::Region,
     effective_offset: [f32; 2],
-    original: usize,
+    source_feature: (usize, usize),
     config: &FeatureConfig,
     release: Option<ReleaseFn>,
 ) -> Option<Ref> {
@@ -832,7 +915,9 @@ unsafe fn create_state(
     peripheral.height = dimension(s.render_h as f32 * scales[settings.mode as usize]);
     peripheral.input_h = peripheral.height;
     let gpu = Gpu::default();
-    let ok = gpu.initialize(&device, center, peripheral);
+    let ok = gpu.initialize_with(&device, center, peripheral, |device, desc| {
+        crate::vram_admission::texture(device, None, desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).ok()
+    });
     let prepared = |central: bool| {
         let (region, r) = gpu.prepared(central);
         Prepared {
@@ -865,7 +950,8 @@ unsafe fn create_state(
         periphery: p,
         handles: [core::ptr::null_mut(); 2],
         release,
-        original,
+        source_feature,
+        device,
         render_w: s.render_w,
         render_h: s.render_h,
         output_w: s.output_w,
@@ -878,7 +964,9 @@ unsafe fn create_state(
         effective_offset,
         evaluations: 0,
         resets: 0,
-        first: true,
+        reset_pending: true,
+        source_bindings_used: false,
+        waiting_for_budget: false,
     }))))
 }
 fn raw(r: &Option<ID3D12Resource>) -> *mut c_void {
@@ -893,9 +981,11 @@ unsafe fn evaluate_region(
     route: usize,
     central: bool,
     reset: bool,
-) -> Result {
+) -> Option<Result> {
+    // A successful preparation must be balanced even if NGX fails.
+    state.source_bindings_used = true;
     if !state.gpu.prepare(list, source, central) {
-        return 0xBAD0_0005;
+        return None;
     }
     let pass = if central {
         &state.center
@@ -966,12 +1056,15 @@ unsafe fn evaluate_region(
                 result,
                 *slot as usize
             ));
-            if !success(result) || slot.is_null() {
-                return 0xBAD0_0005;
+            if !success(result) {
+                return Some(result);
+            }
+            if slot.is_null() {
+                return Some(NGX_INVALID_PARAMETER);
             }
         }
         let evaluate: EvaluateFn = core::mem::transmute(route[0].load(SeqCst));
-        evaluate(list.as_raw(), *slot, p, core::ptr::null_mut())
+        Some(evaluate(list.as_raw(), *slot, p, core::ptr::null_mut()))
     }
 }
 
@@ -990,8 +1083,15 @@ unsafe fn process(
     // SAFETY: the trampoline MinHook made.
     let evaluate: EvaluateFn = unsafe { core::mem::transmute(evaluate) };
     // SAFETY: the game's call, passed on as it came.
-    let original = || unsafe { evaluate(list, handle, params, callback) };
-    if INTERNAL.with(Cell::get) || params.is_null() || handle.is_null() {
+    let internal = INTERNAL.with(Cell::get);
+    let original = || {
+        if internal {
+            unsafe { evaluate(list, handle, params, callback) }
+        } else {
+            unsafe { evaluate(list, handle, params, callback) }
+        }
+    };
+    if internal || params.is_null() || handle.is_null() {
         return original();
     }
     // SAFETY: the game's recording list.
@@ -1022,12 +1122,12 @@ unsafe fn process(
     } else {
         -1
     };
-    let mut g = core();
     let eye = if stereo_eye >= 0 {
         stereo_eye as usize
     } else {
         pose.view as usize - 1
     };
+    let mut g = core();
     let settings = foveated::cvr_foveated_get_applied_settings();
     CALLS.fetch_add(1, SeqCst);
     LAST_CALL.store(tick(), SeqCst);
@@ -1050,22 +1150,20 @@ unsafe fn process(
             result
         }
     };
-    // Item #16 + PR #366: ONLY destroy our 4 private NGX DLSS instances when foveated DLSS is actually disabled!
-    // Keep foveated DLSS active in the 3D VR lobby (`cvr_menu_lobby_world_shown()`), and during transient flat menus
-    // or fast-travel loading screens keep `g.views[eye]` alive so fast travel never thrashes & crashes `nvngx_dlss.dll`.
     if !foveated::enabled(settings) {
-        g.views[eye] = None;
+        g.views = [None, None];
         return native(&mut g);
     }
     // SAFETY: the C++ half's function.
-    if (unsafe { GetMenuMode() } != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown())
-        || (crate::engine_stereo::enabled() && stereo_eye < 0)
-    {
-        if let Some(ref r) = g.views[eye] {
-            // SAFETY: under CORE's lock.
-            unsafe { r.state().first = true };
-        }
-        g.native_reset[eye] = true;
+    if unsafe { GetMenuMode() } != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown() {
+        g.pause_views();
+        message("Paused in menus; using game DLSS");
+        return native(&mut g);
+    }
+    // One side-by-side evaluate has no single centre region. Keep the private
+    // contexts ready in case split evaluation becomes available again.
+    if crate::engine_stereo::enabled() && stereo_eye < 0 {
+        g.pause_view(eye);
         return native(&mut g);
     }
     let mut source = Source {
@@ -1091,6 +1189,7 @@ unsafe fn process(
     let (mut flags, mut quality) = (0u32, 0u32);
     // SAFETY: the game's parameter object.
     if !unsafe { read_source(params, &mut source, &mut flags, &mut quality) } {
+        g.pause_view(eye);
         message("Unsupported DLSS inputs; native rendering");
         return native(&mut g);
     }
@@ -1107,7 +1206,7 @@ unsafe fn process(
     {
         if g.game_features.has_matching_config(&config) {
             // Keep existing views alive across transient config gaps (e.g. fast-travel first frame before CreateFeature).
-            g.native_reset[eye] = true;
+            g.pause_view(eye);
             message("Waiting for game DLSS configuration; native rendering");
             return native(&mut g);
         }
@@ -1164,12 +1263,13 @@ unsafe fn process(
             base_axis,
         ),
     };
+    let source_feature = (index, handle as usize);
     let stale = match &g.views[eye] {
         None => true,
         Some(r) => {
             // SAFETY: under CORE's lock.
             let s = unsafe { r.state() };
-            let dims_or_cfg_changed = s.render_w != source.render_w
+            s.render_w != source.render_w
                 || s.render_h != source.render_h
                 || s.output_w != source.output_w
                 || s.output_h != source.output_h
@@ -1180,14 +1280,8 @@ unsafe fn process(
                 || s.center.region.width != wanted.width
                 || s.center.region.height != wanted.height
                 || s.center.region.input_w != wanted.input_w
-                || s.center.region.input_h != wanted.input_h;
-            // Item #16: if fast travel recreated the game's DLSS handle with identical dimensions/quality/presets,
-            // our 4 private NGX features remain 100% valid — just re-associate `s.original` and trigger a temporal reset!
-            if !dims_or_cfg_changed && s.original != handle as usize {
-                s.original = handle as usize;
-                s.first = true;
-            }
-            dims_or_cfg_changed
+                || s.center.region.input_h != wanted.input_h
+                || !s.update_source(l, source_feature)
         }
     };
     if stale {
@@ -1197,18 +1291,18 @@ unsafe fn process(
             f => Some(unsafe { core::mem::transmute::<usize, ReleaseFn>(f) }),
         };
         // SAFETY: the recording list.
-        g.views[eye] = unsafe {
-            create_state(
-                l,
-                &source,
-                settings,
-                wanted,
-                [eff_ox, eff_oy],
-                handle as usize,
-                &config,
-                release,
-            )
+        // The old state is incompatible. Unpublish it before requesting new
+        // allocations, while recorded work retains it until GPU completion.
+        g.views[eye] = None;
+        let denials = crate::vram_admission::denials();
+        let replacement = unsafe {
+            create_state(l, &source, settings, wanted, [eff_ox, eff_oy], source_feature, &config, release)
         };
+        if replacement.is_none() && crate::vram_admission::denials() != denials {
+            message("Foveated allocation deferred; native rendering");
+            return native(&mut g);
+        }
+        g.views[eye] = replacement;
     }
     let Some(state_ref) = g.views[eye].clone().filter(|s| keep(l, s)) else {
         message("Foveated resource initialization failed");
@@ -1220,7 +1314,27 @@ unsafe fn process(
     state.settings = settings;
     state.effective_offset = [eff_ox, eff_oy];
     // SAFETY: the game's parameter object.
-    let reset = state.first || unsafe { integer(params, c"Reset", 0) } != 0;
+    let reset = state.reset_pending || unsafe { integer(params, c"Reset", 0) } != 0;
+    let _sdk_reservation = if state.waiting_for_budget || state.handles.iter().any(|handle| handle.is_null()) {
+        let mut device: Option<ID3D12Device> = None;
+        let reservation = unsafe { l.GetDevice(&mut device) }.ok().and_then(|_| {
+            let device = device.as_ref()?;
+            let costs = [state.center.region, state.periphery.region];
+            let bytes = state.handles.iter().zip(costs).filter(|(handle, _)| handle.is_null())
+                .map(|(_, r)| crate::vram_admission::sdk_bytes(r.width as u64, r.height, 32, 64))
+                .fold(0, u64::saturating_add);
+            crate::vram_admission::reserve(device, bytes)
+        });
+        if reservation.is_none() {
+            state.reset_pending = true;
+            message("Foveated feature creation deferred; native rendering");
+            return native(&mut g);
+        }
+        state.waiting_for_budget = false;
+        reservation
+    } else {
+        None
+    };
     let prev_region = foveated::Region {
         x: state.center.region.x,
         y: state.center.region.y,
@@ -1244,16 +1358,21 @@ unsafe fn process(
     // SAFETY: the recording list, the game's parameters and NGX's entry points.
     unsafe {
         let timer = timer(l, false);
-        let mut result = evaluate_region(l, p, &source, state, index, false, reset);
+        let periphery = evaluate_region(l, p, &source, state, index, false, reset);
         stamp(l, &timer, 1);
-        if success(result) {
-            result = evaluate_region(l, p, &source, state, index, true, center_reset);
-        }
+        let mut result = periphery.unwrap_or(NGX_INVALID_PARAMETER);
+        let center = if success(result) {
+            let evaluation = evaluate_region(l, p, &source, state, index, true, center_reset);
+            result = evaluation.unwrap_or(NGX_INVALID_PARAMETER);
+            evaluation
+        } else {
+            None
+        };
         stamp(l, &timer, 2);
         if success(result) && state.gpu.composite(l, &source, settings.show_boundary) {
             stamp(l, &timer, 3);
             finish_timer(l, timer, 4);
-            state.first = false;
+            state.reset_pending = false;
             state.evaluations += 1;
             state.resets += (reset || saccade_reset) as u64;
             g.view_calls[eye] += 1;
@@ -1261,6 +1380,17 @@ unsafe fn process(
             g.native_reset[eye] = true;
             message("Active");
             return result;
+        }
+        if state.device.GetDeviceRemovedReason().is_err() {
+            return if success(result) { NGX_PLATFORM_ERROR } else { result };
+        }
+        state.gpu.restore_inputs_after_failure(l, center.is_some(), periphery.is_some());
+        if crate::vram_admission::record_ngx_oom(l.as_raw(), result) {
+            state.waiting_for_budget = true;
+            state.reset_pending = true;
+            g.native_reset[eye] = true;
+            message("Foveated allocation deferred; native rendering");
+            return native(&mut g);
         }
         FAILED.fetch_add(1, SeqCst);
         log(&format!(
@@ -1759,6 +1889,23 @@ impl Json {
     }
 }
 
+fn status_snapshot(enabled: bool) -> Status {
+    let mut s = *stats();
+    let installed = INSTALLED.load(SeqCst);
+    s.loaded = installed;
+    s.ready = installed;
+    s.evaluations = CALLS.load(SeqCst);
+    s.processed = ACTIVE.load(SeqCst);
+    let since = tick().wrapping_sub(LAST_CALL.load(SeqCst));
+    s.active = enabled && since < 2000 && s.text() == "Active";
+    if !enabled {
+        s.set_text("Off");
+    } else if since > 2000 {
+        s.set_text("Waiting for DLSS SR");
+    }
+    s
+}
+
 fn publish(g: &Core) {
     let settings = foveated::cvr_foveated_get_applied_settings();
     let requested = foveated::cvr_foveated_get_settings();
@@ -1774,23 +1921,7 @@ fn publish(g: &Core) {
     root.insert("eye_gaze_state", Json::S(gaze.state.as_str().into()));
     root.insert("eye_gaze_blend", Json::F(f64::from(gaze.blend)));
     root.insert("eye_gaze_valid_samples", Json::U(gaze.valid_samples));
-    let current = {
-        let mut s = stats();
-        let installed = INSTALLED.load(SeqCst);
-        s.loaded = installed;
-        s.ready = installed;
-        s.evaluations = CALLS.load(SeqCst);
-        s.processed = ACTIVE.load(SeqCst);
-        s.views = g.views[0].is_some() as u32 + g.views[1].is_some() as u32;
-        let since = tick().wrapping_sub(LAST_CALL.load(SeqCst));
-        s.active = enabled && since < 2000 && s.text() == "Active";
-        if !enabled {
-            s.set_text("Off");
-        } else if tick().wrapping_sub(LAST_CALL.load(SeqCst)) > 2000 {
-            s.set_text("Waiting for DLSS SR");
-        }
-        *s
-    };
+    let current = status_snapshot(enabled);
     let mut api = BTreeMap::new();
     api.insert("state", Json::S(current.text().into()));
     api.insert("evaluations", Json::U(CALLS.load(SeqCst)));
@@ -1864,12 +1995,16 @@ fn publish(g: &Core) {
     root.insert("view_details", Json::A(details));
     let mut text = String::new();
     Json::O(root).write(&mut text);
-    // SAFETY: the C++ half's export, written by this thread only.
+    write_report(text.as_bytes());
+}
+
+fn write_report(text: &[u8]) {
+    // SAFETY: the C++ half's export, written by the presenter under CORE.
     unsafe {
         CyberpunkVR_FoveatedReportSeq.fetch_add(1, AcqRel);
         let report = &mut *(&raw mut CyberpunkVR_FoveatedReport);
         let n = text.len().min(report.len() - 1);
-        report[..n].copy_from_slice(&text.as_bytes()[..n]);
+        report[..n].copy_from_slice(&text[..n]);
         report[n] = 0;
         CyberpunkVR_FoveatedReportSeq.fetch_add(1, Release);
     }
@@ -1883,15 +2018,19 @@ fn publish(g: &Core) {
 /// `out` is writable.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_foveated_dlss_status(out: *mut Status) {
-    let s = *stats();
     // SAFETY: the caller's slot.
     if let Some(out) = unsafe { out.as_mut() } {
-        *out = s;
+        let enabled = foveated::enabled(foveated::cvr_foveated_get_applied_settings());
+        let mut status = status_snapshot(enabled);
+        if let Ok(g) = CORE.try_lock() {
+            status.views = g.views.iter().filter(|view| view.is_some()).count() as u32;
+        }
+        *out = status;
     }
 }
 
 /// Tick: once per game Present, outside the image-submission lock -- the settings, the hooks' install (every 2 s until
-/// they are in), the private NGX features released since, and the report every 500 ms.
+/// they are in), the private NGX features released since, and the optional report every 500 ms.
 #[no_mangle]
 pub extern "C" fn cvr_foveated_dlss_tick() {
     foveated::cvr_foveated_update_settings();
@@ -1904,7 +2043,15 @@ pub extern "C" fn cvr_foveated_dlss_tick() {
         NEXT_INSTALL.store(tick() + 2000, SeqCst);
         install();
     }
-    let g = core();
+    let mut g = core();
+    if g.views.iter().any(Option::is_some) {
+        if !foveated::enabled(foveated::cvr_foveated_get_applied_settings()) {
+            g.views = [None, None];
+        } else if unsafe { GetMenuMode() } != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown() {
+            // Some menu frames evaluate no DLSS at all.
+            g.pause_views();
+        }
+    }
     let now_ms = tick();
     let present = PRESENT_SEQ.fetch_add(1, SeqCst) + 1;
     let mut ready = Vec::new();
@@ -1944,9 +2091,16 @@ pub extern "C" fn cvr_foveated_dlss_tick() {
         }
     }
     static NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
-    if tick() >= NEXT_REPORT.load(SeqCst) {
-        NEXT_REPORT.store(tick() + 500, SeqCst);
-        publish(&g);
+    let next_report = NEXT_REPORT.load(Acquire);
+    if profiling() {
+        let now = tick();
+        if now >= next_report {
+            NEXT_REPORT.store(now + 500, Release);
+            publish(&g);
+        }
+    } else if next_report != 0 {
+        NEXT_REPORT.store(0, Release);
+        write_report(b"");
     }
 }
 
@@ -1960,7 +2114,7 @@ pub unsafe extern "C" fn cvr_foveated_dlss_before_submit(
     count: u32,
     lists: *const *mut c_void,
 ) {
-    if lists.is_null() {
+    if !profiling() || lists.is_null() {
         return;
     }
     let mut timings = TIMINGS.lock().unwrap_or_else(|p| p.into_inner());
@@ -1986,6 +2140,9 @@ pub unsafe extern "C" fn cvr_foveated_dlss_before_submit(
 /// ResetList: a list reset before it was submitted takes its timings with it.
 #[no_mangle]
 pub extern "C" fn cvr_foveated_dlss_reset_list(list: *mut c_void) {
+    if !profiling() {
+        return;
+    }
     let mut timings = TIMINGS.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(map) = timings.as_mut() {
         map.remove(&(list as usize));

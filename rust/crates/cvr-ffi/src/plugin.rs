@@ -242,7 +242,11 @@ unsafe fn load(handle: PluginHandle, sdk_ptr: *const Sdk) -> bool {
     cvr_engine::install_first_chance();
     // The exports' tables, before anything renders (formerly C++ static initialisers).
     #[cfg(feature = "vrik")]
-    cvr_render::export_attach::attach();
+    {
+        cvr_render::export_attach::attach();
+        cvr_render::map_rtt::install_texture_hooks();
+        cvr_render::streaming_cleanup::install();
+    }
     log!("=== CyberpunkVRPort red4ext plugin loaded (no dxgi proxy) ===\n");
     log!("[rust] entry points, log, folders, build gate and script compiler in Rust (CyberpunkVRPort {}, cvr_rust {})\n",
         cvr_host::RELEASE, env!("CARGO_PKG_VERSION"));
@@ -379,6 +383,11 @@ unsafe fn unload() {
         cvr_rig::vrik::nightcoop::cvr_nightcoop_shutdown();
         CyberpunkVR_CloseOwnedExecution();
         cvr_cpp_shutdown_overlay_and_xr();
+    }
+    #[cfg(feature = "vrik")]
+    {
+        cvr_render::streaming_cleanup::uninstall();
+        cvr_render::map_rtt::uninstall_texture_hooks();
     }
     log!("=== CyberpunkVRPort red4ext plugin unloaded ===\n");
     cvr_host::log::flush();

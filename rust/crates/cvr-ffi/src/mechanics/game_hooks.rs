@@ -45,9 +45,75 @@ fn glitch(call: &mut Call) {
 fn in_game_menu_init(call: &mut Call) {
     menu(14, call, &none(), 0);
 }
+fn pause_time_for_menu_drain(on: bool) -> bool {
+    use super::lobby_rtti::{self as rt, A};
+    use super::menu_rt::{cname, ev, player};
+    let ts = super::game_system("GetTimeSystem");
+    let god = super::game_system("GetGodModeSystem");
+    let pl = player();
+    let eid = if !pl.is_null() { rt::call(&pl, "GetEntityID", &[]) } else { None };
+    let invuln = ev("gameGodModeType", "Invulnerable");
+    if on {
+        let mut paused = false;
+        if !ts.is_null() {
+            rt::call(&ts, "SetTimeDilation", &[A::Name(cname("VRMenuDrain")), A::N(0.0)]);
+            paused = true;
+        }
+        if !god.is_null() {
+            if let Some(id) = eid.as_ref() {
+                rt::call(
+                    &god,
+                    "AddGodMode",
+                    &[A::P(id.as_ptr().cast()), A::N(invuln), A::Name(cname("VRMenuDrain"))],
+                );
+            }
+        }
+        paused
+    } else {
+        if !ts.is_null() {
+            rt::call(&ts, "UnsetTimeDilation", &[A::Name(cname("VRMenuDrain"))]);
+        }
+        if !god.is_null() {
+            if let Some(id) = eid.as_ref() {
+                rt::call(
+                    &god,
+                    "RemoveGodMode",
+                    &[A::P(id.as_ptr().cast()), A::N(invuln), A::Name(cname("VRMenuDrain"))],
+                );
+            }
+        }
+        false
+    }
+}
+
+pub(super) fn poll_menu_drain_warmup() {
+    if let Some(outcome) = cvr_render::menu_drain::poll_warmup_done() {
+        if outcome.unset_pause {
+            let _ = pause_time_for_menu_drain(false);
+        }
+        cvr_host::log!(
+            "[MenuDrain] warmup complete ({}ms, {}f, timed_out={}); resumed gameplay\n",
+            outcome.elapsed_ms,
+            outcome.frames,
+            outcome.timed_out
+        );
+    }
+}
+
 fn idle_leave(call: &mut Call) {
     let next = call.arg_u64(0);
+    if next == CName::hashed("MenuScenario_HubMenu").0 || next == CName::hashed("MenuScenario_PauseMenu").0 {
+        cvr_render::streaming_cleanup::opened(cvr_render::streaming_cleanup::Entrance::NativeMenu);
+        if cvr_render::menu_drain::enabled() {
+            let paused = pause_time_for_menu_drain(true);
+            cvr_render::menu_drain::on_menu_open(paused);
+        }
+    }
     menu(1, call, &none(), next);
+}
+fn native_menu_return_to_game(_call: &mut Call) {
+    cvr_render::streaming_cleanup::closed(cvr_render::streaming_cleanup::Entrance::NativeMenu);
+    cvr_render::menu_drain::on_menu_close();
 }
 fn vendor_enter_before(call: &mut Call) {
     let data = call.arg_handle(1);
@@ -295,16 +361,16 @@ fn crosshair_update(_call: &mut Call) {
     super::crosshair::update();
 }
 fn world_map_on(call: &mut Call) {
-    if super::menu_map::claim_on_init(&call.this()) {
-        return;
+    let ctrl = call.this();
+    if !ctrl.is_null() && !super::menu_map::claim_on_init(&ctrl) {
+        super::world_map::open_native(ctrl.instance as usize);
     }
-    super::world_map::CONTROLLER.store(true, Ordering::Relaxed);
 }
 fn world_map_off(call: &mut Call) {
-    if super::menu_map::release_on_uninit(&call.this()) {
-        return;
+    let ctrl = call.this();
+    if !ctrl.is_null() && !super::menu_map::release_on_uninit(&ctrl) {
+        super::world_map::close_native(ctrl.instance as usize);
     }
-    super::world_map::CONTROLLER.store(false, Ordering::Relaxed);
 }
 fn world_map_attached(call: &mut Call) {
     super::menu_map::on_entity_attached(&call.this());
@@ -403,6 +469,7 @@ pub(super) fn install_all() {
         ("IWorldWidgetComponent", "StartGlitching", Kind::Override, glitch),
         ("gameuiInGameMenuGameController", "OnInitialize", Kind::After, in_game_menu_init),
         ("MenuScenario_Idle", "OnLeaveScenario", Kind::Before, idle_leave),
+        ("MenuScenario_Idle", "OnEnterScenario", Kind::Before, native_menu_return_to_game),
         ("MenuScenario_Vendor", "OnEnterScenario", Kind::Before, vendor_enter_before),
         ("MenuScenario_Vendor", "OnEnterScenario", Kind::After, vendor_enter_after),
         ("MenuScenario_Vendor", "OnLeaveScenario", Kind::Before, vendor_leave),

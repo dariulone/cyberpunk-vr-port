@@ -273,6 +273,9 @@ pub mod view_reuse;
 pub mod view_twin_gate;
 #[cfg(feature = "rust-build")]
 pub mod frame_graph;
+pub mod map_rtt;
+pub mod streaming_cleanup;
+pub mod menu_drain;
 pub mod fog_history;
 pub mod descriptor_cache;
 #[cfg(feature = "rust-build")]
@@ -797,6 +800,7 @@ pub mod readback_buffers;
 pub mod early_depth_run;
 pub mod audit_heaps;
 pub mod residency_lease;
+mod vram_admission;
 pub mod structured_view_overlay;
 pub mod structured_view_owner;
 pub mod geometry_snapshot;

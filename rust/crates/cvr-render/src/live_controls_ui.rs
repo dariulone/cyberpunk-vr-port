@@ -629,6 +629,14 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
             Arg::F(st.xrHudGlow as f64),
         ],
     );
+    o.f(
+        c"xr_hud_main_scale=%.2f\n",
+        cvr_settings::hud_resolution::selected_main().factor(),
+    );
+    o.f(
+        c"xr_hud_aux_scale=%.2f\n",
+        cvr_settings::hud_resolution::selected_aux().factor(),
+    );
     sub(&mut o, HUD);
     o.i(c"xr_3dof_movement=%d\n", b(st.xr3DofMovement != 0));
     // Not a control, but it MUST be written back: left out, the next launch would read the default 1 and re-install
@@ -708,6 +716,8 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     // Read once at the plugin's Load (the 3D V-Cache pin, cvr-ffi vcache_affinity.rs): written back as Load found it,
     // so an `xr_vcache_affinity=0` is not deleted by this rewrite.
     o.i(c"xr_vcache_affinity=%d\n", cvr_settings::VCACHE_AFFINITY.load(Relaxed));
+    o.i(c"xr_map_resolution=%d\n", cvr_settings::map_resolution::selected() as i32);
+    o.i(c"xr_streaming_cleanup_on_menu=%d\n", i32::from(cvr_settings::streaming_cleanup_enabled()));
     o.i(c"xr_submit_chain=%d\n", g!(CyberpunkVR_SubmitChainSetting));
     o.i(
         c"xr_defer_present=%d\n",

@@ -341,7 +341,7 @@ unsafe fn cycle(h: &FrameHost, shared: &cvr_xr::events::SessionShared) {
             should_render: frame.should_render,
             menu_rect_active,
             head_located: head.located,
-            gameplay: !menu_rect_active && shared.running.load(Relaxed),
+            gameplay: !menu_rect_active && shared.running.load(Relaxed) && !crate::menu_drain::hold_framegen(),
             asym_active,
         };
         if crate::xr_submit::cvr_xr_cycle_submit(&submit) {
