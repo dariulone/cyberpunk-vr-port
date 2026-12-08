@@ -1580,6 +1580,10 @@ unsafe fn hook_ngx(
 fn install() {
     use windows::core::{s, w};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    // Not an NVIDIA adapter: DLSS never loads, so no module walk under the loader lock every 2 s.
+    if crate::single_pass::game_vendor().is_some_and(|v| v != 0x10DE) {
+        return;
+    }
     // SAFETY: module queries and MinHook on NGX's exports; `module` pins the target DLL across install().
     unsafe {
         let Some((module, slot, module_label)) = find_unhooked_dlss_sr_module() else {

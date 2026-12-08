@@ -1635,6 +1635,43 @@ unsafe extern "system" fn index_buffer(this: L, view: *const D3D12_INDEX_BUFFER_
 
 // ---- the C++ names' targets
 
+/// The game device's PCI vendor, cached once the device exists; None before.
+pub(crate) fn game_vendor() -> Option<u32> {
+    static VENDOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(&vendor) = VENDOR.get() {
+        return Some(vendor);
+    }
+    if crate::device_creation::game_objects::game_device().is_null() {
+        return None;
+    }
+    let vendor = adapter_vendor(core::ptr::null_mut())?;
+    Some(*VENDOR.get_or_init(|| vendor))
+}
+fn adapter_vendor(list: *mut c_void) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+    let game = crate::device_creation::game_objects::game_device();
+    // SAFETY: the game's live device, else the caller's live list.
+    let device: ID3D12Device = unsafe {
+        match ID3D12Device::from_raw_borrowed(&game) {
+            Some(d) => d.clone(),
+            None => {
+                let mut d: Option<ID3D12Device> = None;
+                ID3D12GraphicsCommandList::from_raw_borrowed(&list)?.GetDevice(&mut d).ok()?;
+                d?
+            }
+        }
+    };
+    // SAFETY: plain DXGI queries.
+    let desc = unsafe {
+        CreateDXGIFactory1::<IDXGIFactory4>()
+            .ok()?
+            .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+            .ok()?
+            .GetDesc1()
+            .ok()?
+    };
+    Some(desc.VendorId)
+}
 /// Install: chains the detours over slots 9..last_slot of a command-list vtable (Stereo/DeviceHooks.cpp, after its own
 /// slots are written and while they are writable).
 #[no_mangle]

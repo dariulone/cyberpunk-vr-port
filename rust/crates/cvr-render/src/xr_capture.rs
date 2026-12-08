@@ -365,7 +365,8 @@ pub unsafe extern "C" fn cvr_xr_capture_second_eye(
     }
     // No barrier on the source: a transition asserts the resource's current state, and this one is not ours to assert
     // about -- that lie is exactly what hung the device. Resting in COMMON it is promoted to the read state implicitly
-    // and decays back afterwards; sync_stereo creates it with ALLOW_SIMULTANEOUS_ACCESS so the overlap is defined.
+    // and decays back afterwards. capture_stable.rs creates it with no flags (not ALLOW_SIMULTANEOUS_ACCESS): its
+    // write and this read are ordered only by sharing the game's DIRECT queue.
     // ROTATE FIRST, then write: the slot taken here is the one the submit looks up by serial, so the producer never
     // touches an image a consumer is still copying out of.
     let slot_raw = (c.take_slot)(c.ctx);

@@ -28,7 +28,7 @@ use cvr_crt::{format, Arg};
 use cvr_engine::code;
 use cvr_gpu::frame_capture::CameraData;
 use cvr_gpu::framegen_core;
-use cvr_gpu::input_copy::{cvr_gpu_framegen_copy_input, InputSlots, InputTag};
+use cvr_gpu::input_copy::{copy_input, DepthCopy, InputSlots, InputTag};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use windows::core::{s, w, Interface};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -775,6 +775,7 @@ unsafe fn record_side(
     tags: &[InputTag],
     list: &ID3D12GraphicsCommandList,
     native: bool,
+    depth: &mut DepthCopy,
 ) -> (MutexGuard<'static, State>, bool) {
     let s = &mut *guard;
     let mut record: Option<Arc<Record>> = None;
@@ -859,7 +860,7 @@ unsafe fn record_side(
             has_motion: &mut copy.has_motion,
             bytes: &mut copy.bytes,
         };
-        if cvr_gpu_framegen_copy_input(list.as_raw(), tag, &slots) {
+        if copy_input(list.as_raw(), tag, &slots, depth) {
             stage(6);
             copied |= if tag.kind == 0 { 1 } else { 2 };
         }
@@ -907,7 +908,9 @@ unsafe fn record_side(
     (guard, complete)
 }
 
-unsafe fn record_inputs(tags: &[InputTag], command_list: *mut c_void, native: bool) -> bool {
+/// `compute`: the list's bindings are the caller's to lose (an upscaler library rebinds), so depth may be copied by a
+/// shader reading it in place.
+unsafe fn record_inputs(tags: &[InputTag], command_list: *mut c_void, native: bool, compute: bool) -> bool {
     if !capture_inputs_enabled() || command_list.is_null() || tags.len() > 32 {
         return false;
     }
@@ -941,6 +944,7 @@ unsafe fn record_inputs(tags: &[InputTag], command_list: *mut c_void, native: bo
         return false;
     }
     stage(4);
+    let mut depth = DepthCopy::new(compute);
     if !split_eyes(&pose) {
         return record_side(
             guard,
@@ -950,6 +954,7 @@ unsafe fn record_inputs(tags: &[InputTag], command_list: *mut c_void, native: bo
             tags,
             list,
             native,
+            &mut depth,
         )
         .1;
     }
@@ -965,6 +970,7 @@ unsafe fn record_inputs(tags: &[InputTag], command_list: *mut c_void, native: bo
             &halves,
             list,
             native,
+            &mut depth,
         );
         guard = g;
         complete = ok && complete;
@@ -1010,7 +1016,7 @@ pub unsafe extern "C" fn cvr_framegen_record_tags(
                 .unwrap_or_else(empty_tag)
         })
         .collect();
-    record_inputs(&decoded, command_list, false);
+    record_inputs(&decoded, command_list, false, false);
 }
 /// RecordNativeInputs: a native consumer's depth and motion (two tags).
 ///
@@ -1031,7 +1037,7 @@ pub unsafe extern "C" fn cvr_framegen_record_native_inputs(
             cvr_gpu::optics::cvr_optics_motion_vectors_tagged(tag.resource, cvr_cpp_framegen_verbose());
         }
     }
-    record_inputs(slice, list, true)
+    record_inputs(slice, list, true, false)
 }
 
 /// InstallInputHooks: slSetConstants and slEvaluateFeature, once sl.interposer.dll is loaded, then engine stereo's
@@ -1548,7 +1554,7 @@ unsafe fn capture(list: *mut c_void, from_library: bool) {
     }
     let recorded = {
         let _internal = cvr_host::probe::Internal::new();
-        record_inputs(&tags, list, true)
+        record_inputs(&tags, list, true, from_library)
     };
     if !recorded {
         native_stage(2);
