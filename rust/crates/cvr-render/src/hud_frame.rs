@@ -256,7 +256,7 @@ fn map_panel(out: &mut Plan, frame: &place::Frame, canvas: Arc<CanvasFrame>, mai
         return false;
     }
     let panel = if projected {
-        Some(place::projected_map(anchor.orientation, anchor.position, anchor.bike, canvas.windshield_split))
+        Some(place::projected_map(anchor.orientation, anchor.position, anchor.bike, canvas.windshield_split, anchor.world_scale))
     } else {
         main.map(|m| m.part(canvas.hud_rect))
     };

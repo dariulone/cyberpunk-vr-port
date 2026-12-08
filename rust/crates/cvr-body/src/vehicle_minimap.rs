@@ -17,10 +17,12 @@ pub struct VehicleMinimapAnchor {
     pub origin: u64,
     pub vehicle: usize,
     pub bike: bool,
+    /// The world scale the pose was built at; the panel's size follows it.
+    pub world_scale: f32,
 }
 impl Default for VehicleMinimapAnchor {
     fn default() -> Self {
-        Self { orientation: Quat::IDENTITY, position: Vec3::default(), stamp: 0, origin: 0, vehicle: 0, bike: false }
+        Self { orientation: Quat::IDENTITY, position: Vec3::default(), stamp: 0, origin: 0, vehicle: 0, bike: false, world_scale: 1.0 }
     }
 }
 

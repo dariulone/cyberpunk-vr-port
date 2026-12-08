@@ -1729,7 +1729,6 @@ extern "C" {
     static CyberpunkVR_StereoSubmit: i32;
     static CyberpunkVR_MonoMenu: i32;
     static CyberpunkVR_BindPoseToImage: i32;
-    static CyberpunkVR_AsymProjection: i32;
 }
 
 impl CaptureFrameIn {
@@ -1780,7 +1779,7 @@ impl CaptureFrameIn {
                 mono_menu: read(&raw const CyberpunkVR_MonoMenu) != 0,
                 bind,
                 keep_inputs: cvr_gpu::framegen_core::cvr_framegen_capture_inputs_enabled(),
-                asym_active: read(&raw const CyberpunkVR_AsymProjection) == 1,
+                asym_active: crate::eye_windows::projection_active(),
                 ensure_resources: h.ensure_resources,
                 loading_end: h.loading_end,
                 loading_begin: h.loading_begin,

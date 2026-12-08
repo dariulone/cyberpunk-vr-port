@@ -136,7 +136,7 @@ pub(crate) mod xr {
             crate::live_controls_ui::SetLiveControlsUiState(&controls, 1);
         }
         cvr_xr_save_calibration();
-        let line = "Camera mount reset: neutral neck + 12cm forward (a woman's body 10cm), reference eyes + 10cm up.\n";
+        let line = "Camera mount reset: neutral neck + 12cm forward (a woman's body 10cm), reference eye height.\n";
         // SAFETY: the text and its length.
         unsafe { cvr_log_write(line.as_ptr().cast(), line.len()) };
     }
@@ -257,8 +257,8 @@ struct Hands {
 }
 static HANDS: Mutex<Hands> = Mutex::new(Hands {
     tracking: true, // default ON -- the backend's hand tracking mode also starts at 4
-    scale_r: 1.05,
-    scale_l: 1.06,
+    scale_r: 1.0,
+    scale_l: 1.0,
     height_r: 0.0,
     height_l: 0.0,
     swing_r: 1.0,
@@ -608,11 +608,11 @@ pub extern "C" fn cvr_draw_vr_hands_controls() {
     {
         let mut cb = [0.0f32; 3];
         (rt.get_camera_offset)(cb.as_mut_ptr());
-        ui::text_unformatted(c"Camera: neck + 12/10 cm forward, eyes + 10 cm up");
+        ui::text_unformatted(c"Camera: neck + 12/10 cm forward, reference eye height");
         if ui::button_sized(c"Reset camera to neck", 180.0, 0.0) {
             (rt.bake_camera_offset)();
         }
-        ui::tooltip(c"Uses the neutral neck, 12 cm forward (10 for a woman's body) and 10 cm above reference eyes.\nResets camera trims; no stance, head direction or Bake measurement is needed.");
+        ui::tooltip(c"Uses the neutral neck, 12 cm forward (10 for a woman's body), at reference eye height.\nResets camera trims; no stance, head direction or Bake measurement is needed.");
         ui::same_line();
         if ui::button_sized(c"Clear trim##cambake", 90.0, 0.0) {
             (rt.clear_camera_offset)();
@@ -636,7 +636,7 @@ pub extern "C" fn cvr_draw_vr_hands_controls() {
     let load = ui::button(c"Load");
     ui::same_line();
     if ui::button(c"Reset Defaults") {
-        (h.scale_r, h.scale_l, h.height_r, h.height_l) = (1.05, 1.06, 0.0, 0.0);
+        (h.scale_r, h.scale_l, h.height_r, h.height_l) = (1.0, 1.0, 0.0, 0.0);
         (h.swing_r, h.swing_l, h.pole_r, h.pole_l) = (1.0, 1.0, 0.0, 0.0);
         (h.w_rp, h.w_ry, h.w_rr, h.w_lp, h.w_ly, h.w_lr) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         (rt.set_shoulder_anatomical)(0.14, -0.17, 0.05, -0.14, -0.17, 0.05);

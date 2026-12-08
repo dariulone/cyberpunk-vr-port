@@ -164,16 +164,17 @@ pub unsafe fn update_posture(
     }
 
     // Horizontal view basis (+Y fwd, +X right, +Z up) anchored at real HMD eye origin `view_pos_m`.
-    // Clavicle / cheek-weld shoulder pocket sits ~15 cm lateral, ~4 cm behind eyes, ~14 cm below eye line.
+    // Clavicle / cheek-weld shoulder pocket sits ~15 cm lateral, ~4 cm behind eyes, ~14 cm below eye line (body-scaled).
+    let ws = super::camera_math::cvr_camera_world_scale();
     let fh_len = sqrt(view_fwd[0] * view_fwd[0] + view_fwd[1] * view_fwd[1]);
     let (fx, fy) = if fh_len > 1e-5 { (view_fwd[0] / fh_len, view_fwd[1] / fh_len) } else { (0.0, 1.0) };
     let (rx, ry) = (fy, -fx);
     let side_sign = if left_hand { -1.0f32 } else { 1.0f32 };
     let wpn_up = quat_rot(&gun_rot, [0.0, 0.0, 1.0]);
     let pocket = [
-        view_pos_m[0] + rx * (side_sign * 0.15) - fx * 0.04,
-        view_pos_m[1] + ry * (side_sign * 0.15) - fy * 0.04,
-        view_pos_m[2] - 0.14,
+        view_pos_m[0] + (rx * (side_sign * 0.15) - fx * 0.04) * ws,
+        view_pos_m[1] + (ry * (side_sign * 0.15) - fy * 0.04) * ws,
+        view_pos_m[2] - 0.14 * ws,
     ];
     let butt = [
         target[0] - wpn_fwd[0] * wpn.stock_len_m - wpn_up[0] * 0.03,
@@ -188,9 +189,9 @@ pub unsafe fn update_posture(
 
     let was = STOCKED.load(Ordering::Relaxed);
     let now_stocked = if was {
-        dist < 0.32 && fwd_gap < 0.26 && dz.abs() < 0.24
+        dist < 0.32 * ws && fwd_gap < 0.26 * ws && dz.abs() < 0.24 * ws
     } else {
-        dist < 0.26 && fwd_gap < 0.20 && dz.abs() < 0.19
+        dist < 0.26 * ws && fwd_gap < 0.20 * ws && dz.abs() < 0.19 * ws
     };
     STOCKED.store(now_stocked, Ordering::Relaxed);
 }

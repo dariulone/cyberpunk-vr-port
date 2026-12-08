@@ -789,15 +789,6 @@ unsafe fn view_hand_basis(vp_view: &V3, native_hand_frame: bool, native_entity_r
     (vq, vp_m, rv_m, m2w)
 }
 
-/// The measured arm (OpenXR metres) in game metres; 0 (rejected) outside the plausible range.
-fn scaled_arm_len(len: f32, ws: f32) -> f32 {
-    if (0.45..=0.85).contains(&len) {
-        len * ws
-    } else {
-        0.0
-    }
-}
-
 /// The base-frame fallback (no view pose): the controller in the recenter base, mapped and rotated by the hand frame.
 #[allow(clippy::too_many_arguments)]
 fn base_frame_hand(hmd_rel: &Q, vr_pos: &V3, vr_quat: &Q, hmd_pos_base: &V3, scale: f32, cam_model_hand_rot: &Q,
@@ -903,14 +894,14 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
                                      g_VRRightBoneIdx, false);
         } else {
             VRIK_ScaleArmBonesFromRest(bone_buf, track_buf, g_VRBoneCount, g_VRRightForeArmIdx, g_VRRightBoneIdx,
-                                       scaled_arm_len(g_VRUserArmLenR, ws));
+                                       super::arm::scaled_arm_len(g_VRUserArmLenR, ws));
         }
         if arm_to_anim_l {
             VRIK_RestoreArmRestTrans(bone_buf, track_buf, g_VRBoneCount, g_VRLeftUpperArmIdx, g_VRLeftForeArmIdx,
                                      g_VRLeftBoneIdx, true);
         } else {
             VRIK_ScaleArmBonesFromRest(bone_buf, track_buf, g_VRBoneCount, g_VRLeftForeArmIdx, g_VRLeftBoneIdx,
-                                       scaled_arm_len(g_VRUserArmLenL, ws));
+                                       super::arm::scaled_arm_len(g_VRUserArmLenL, ws));
         }
         VRIK_ComputeFK(bone_buf, VRIK_FKCount());
     }

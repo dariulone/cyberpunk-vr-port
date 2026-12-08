@@ -623,7 +623,8 @@ fn load_line(line: *const c_char, l: &mut Loaded, version: &mut i32, camera_vers
     }
 }
 /// The migrations after the lines: feet-based camera bakes dropped, version 1 heights zeroed, the wrists from offsets
-/// (version 4) or absolute angles, version 2's scales and shoulder heights brought into range.
+/// (version 4) or absolute angles, version 2's scales and shoulder heights brought into range, the old default
+/// hand scales (1.05, 1.06) reset to 1.
 fn migrate(l: &mut Loaded, version: i32, camera_version: i32, wrist: &[f32; 6], seen: &[bool; 6]) {
     if camera_version < 1 {
         l.camera = [0.0; 3];
@@ -653,6 +654,10 @@ fn migrate(l: &mut Loaded, version: i32, camera_version: i32, wrist: &[f32; 6], 
         }
         l.ext[1] = shoulder_y;
         l.ext[4] = shoulder_y;
+    }
+    if (l.calib[0] - 1.05).abs() < 1e-4 && (l.calib[1] - 1.06).abs() < 1e-4 {
+        l.calib[0] = 1.0;
+        l.calib[1] = 1.0;
     }
 }
 fn current() -> Loaded {
@@ -691,12 +696,12 @@ mod tests {
     use super::*;
     #[test]
     fn the_file_round_trips_through_its_lines() {
-        set_hand_calib([1.05, 1.06, 0.0, 0.0, 1.0, 1.0, 0.1, -0.2, 3.0, -90.0, -21.0, -180.0, -95.5, -15.0]);
+        set_hand_calib([1.03, 0.97, 0.0, 0.0, 1.0, 1.0, 0.1, -0.2, 3.0, -90.0, -21.0, -180.0, -95.5, -15.0]);
         set_shoulders([0.15, -0.2, 0.05, -0.15, -0.2, 0.05]);
         set_camera_offset([0.01, 0.0, -0.02]);
         let text: Vec<u8> = calibration_lines().iter().flat_map(|l| l.to_bytes().to_vec()).collect();
         let text = String::from_utf8(text).unwrap();
-        assert!(text.starts_with("# CyberpunkVRPort VRIK auto-calibration\nversion=4\nscaleR=1.0500\nscaleL=1.0600\n"), "{text}");
+        assert!(text.starts_with("# CyberpunkVRPort VRIK auto-calibration\nversion=4\nscaleR=1.0300\nscaleL=0.9700\n"), "{text}");
         assert!(text.contains("wRp=3.0000\nwRy=0.0000\nwRr=0.0000\nwLp=0.0000\nwLy=-5.5000\nwLr=0.0000\n"), "{text}");
         let mut l = Loaded { calib: [0.0; 14], ext: [0.0; 6], camera: [0.0; 3] };
         let (mut version, mut camera_version, mut wrist, mut seen) = (0, 0, [0.0f32; 6], [false; 6]);
@@ -706,9 +711,19 @@ mod tests {
         }
         migrate(&mut l, version, camera_version, &wrist, &seen);
         assert_eq!((version, camera_version), (4, 1));
-        assert_eq!(l.calib, [1.05, 1.06, 0.0, 0.0, 1.0, 1.0, 0.1, -0.2, 3.0, -90.0, -21.0, -180.0, -95.5, -15.0]);
+        assert_eq!(l.calib, [1.03, 0.97, 0.0, 0.0, 1.0, 1.0, 0.1, -0.2, 3.0, -90.0, -21.0, -180.0, -95.5, -15.0]);
         assert_eq!(l.ext, [0.15, -0.2, 0.05, -0.15, -0.2, 0.05]);
         assert_eq!(l.camera, [0.01, 0.0, -0.02]);
+    }
+    #[test]
+    fn the_old_default_hand_scales_reset_to_one() {
+        let mut l = Loaded { calib: [1.05, 1.06, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], ext: [0.0; 6], camera: [0.0; 3] };
+        migrate(&mut l, 4, 1, &[0.0; 6], &[false; 6]);
+        assert_eq!((l.calib[0], l.calib[1]), (1.0, 1.0));
+        l.calib[0] = 1.05;
+        l.calib[1] = 1.04;
+        migrate(&mut l, 4, 1, &[0.0; 6], &[false; 6]);
+        assert_eq!((l.calib[0], l.calib[1]), (1.05, 1.04), "a user's own scales are kept");
     }
     #[test]
     fn an_old_file_is_migrated() {

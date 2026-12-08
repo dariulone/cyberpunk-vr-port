@@ -579,6 +579,11 @@ pub fn publish_eyes(eyes: &[EyeProjection; 2], valid: bool) {
     EYES_VALID.store(valid, Ordering::Release);
 }
 
+/// Whether the published eyes are current.
+pub fn eyes_valid() -> bool {
+    EYES_VALID.load(Ordering::Acquire)
+}
+
 /// EyeWindow: one eye's aspect and shift, while the eyes have their own windows.
 pub fn eye_window(eye: i32) -> Option<EyeProjection> {
     let rt = runtime()?;

@@ -75,7 +75,7 @@ pub unsafe extern "C" fn OnNormalFovHookCallback(camera_state: usize, original_f
     let aspect = if lw > 1 && lh > 1 { lw as f32 / lh as f32 } else { 1.0 };
     // ASYMMETRIC PROJECTION: the vertical is the main eye's window span; each eye's aspect and shift on top of it.
     let mut windows = [EyeWindow::default(); 2];
-    if CyberpunkVR_AsymProjection == 1 && !(forced > 1.0 && forced < 170.0) && cvr_cpp_xr_asym_eye_windows(&mut windows) {
+    if cvr_camera::projection::asym_active(CyberpunkVR_AsymProjection, forced) && cvr_cpp_xr_asym_eye_windows(&mut windows) {
         let main = if CyberpunkVR_MainIsRightEye != 0 { 1 } else { 0 };
         let mut p = EngineProjection::default();
         cvr_projection_to_engine(&windows[main], &mut p);
@@ -87,7 +87,7 @@ pub unsafe extern "C" fn OnNormalFovHookCallback(camera_state: usize, original_f
         }
     }
     let mut target_h = 0.0f32;
-    if forced > 1.0 && forced < 170.0 {
+    if cvr_camera::projection::forced_fov_active(forced) {
         target_h = forced; // xr_force_fov has always meant the horizontal
     } else {
         let (mut lf, mut rf) = (Fov::default(), Fov::default());

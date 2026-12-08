@@ -38,8 +38,10 @@ pub struct Runtime {
     pub paired_camera: extern "C" fn(*const Record),
     pub trace_state: *const AtomicU32,
     pub twin_upload: *const AtomicU32,
-    /// CyberpunkVR_AsymProjection (projection::Active is 1).
+    /// CyberpunkVR_AsymProjection (projection::Active is 1 with no forced FOV).
     pub asym_projection: *const AtomicI32,
+    /// GetForcedFov.
+    pub forced_fov: extern "C" fn() -> f32,
 }
 // SAFETY: immutable; its pointers name process-lifetime exports and functions.
 unsafe impl Sync for Runtime {}
@@ -90,6 +92,7 @@ mod plugin {
         trace_state: &crate::declared_moved_exports::CyberpunkVR_SinglePassTraceState,
         twin_upload: &crate::declared_moved_exports::CyberpunkVR_SinglePassTwinUpload,
         asym_projection: (&raw const crate::declared_moved_exports::CyberpunkVR_AsymProjection).cast(),
+        forced_fov: crate::vr_core_settings::GetForcedFov,
     };
 }
 #[cfg(feature = "rust-build")]
@@ -212,7 +215,11 @@ pub fn predict(row: &mut Record) {
     let rebuild: crate::camera_input::RebuildCameraInput = unsafe { core::mem::transmute((base + 0x296EA0) as usize) };
     let mut local = Guarded { before: [0xA5; 32], camera: [0; 912], after: [0xA5; 32] };
     let (mut aspect, mut shift) = ([0u8; 4], [0u8; 8]);
-    let asym = r.asym_projection.is_null() || unsafe { (*r.asym_projection).load(Relaxed) } == 1;
+    let asym = r.asym_projection.is_null()
+        || cvr_camera::projection::asym_active(
+            unsafe { (*r.asym_projection).load(Relaxed) },
+            (r.forced_fov)(),
+        );
     let own = !r.asym_projection.is_null() && asym && read(peer + 0x2C78, &mut aspect) && read(peer + 0x2C80, &mut shift);
     let projection = crate::camera_input::PeerProjection { aspect: f32::from_le_bytes(aspect), shift_x: f32::from_le_bytes(shift[..4].try_into().unwrap()), shift_y: f32::from_le_bytes(shift[4..].try_into().unwrap()) };
     let camera: &mut [u8; CAMERA_BYTES] = (&mut local.camera[..CAMERA_BYTES]).try_into().unwrap();
@@ -349,6 +356,9 @@ mod tests {
             0
         }
         extern "C" fn none(_: *mut Record) {}
+        extern "C" fn unforced() -> f32 {
+            0.0
+        }
         extern "C" fn none_const(_: *const Record) {}
         static RT: Runtime = Runtime {
             exe_base: zero,
@@ -361,6 +371,7 @@ mod tests {
             trace_state: core::ptr::null(),
             twin_upload: core::ptr::null(),
             asym_projection: core::ptr::null(),
+            forced_fov: unforced,
         };
         unsafe { cvr_pcam_attach(&RT) };
         // The render thread's state: the second view, no node.

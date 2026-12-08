@@ -7,7 +7,7 @@ namespace cvr::camera {
 inline AnchorVector NeckCameraOffset(AnchorVector neutralNeck,float eyeHeight,
                                      AnchorVector referenceCamera,bool female=false) {
     return {neutralNeck.x-referenceCamera.x,
-            neutralNeck.y+(female ? .10f:.15f)-referenceCamera.y,eyeHeight+.10f-referenceCamera.z};
+            neutralNeck.y+(female ? .10f:.12f)-referenceCamera.y,eyeHeight-referenceCamera.z};
 }
 inline AnchorVector NeckCameraEyeOffset(AnchorVector neutralNeck,AnchorVector neutralEyes,bool female=false) {
     return NeckCameraOffset(neutralNeck,neutralEyes.z,neutralEyes,female);

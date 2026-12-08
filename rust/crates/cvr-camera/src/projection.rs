@@ -211,6 +211,15 @@ pub fn eye_yaws_against_head(a: Quat, b: Quat) -> [f32; 2] {
     yaw
 }
 
+/// xr_force_fov (or the headset's default) in effect: one symmetric FOV for the world, the planes and the submit.
+pub fn forced_fov_active(forced: f32) -> bool {
+    forced > 1.0 && forced < 170.0
+}
+/// cvr::projection::Active: the asymmetric setting on and no forced FOV overriding it.
+pub fn asym_active(setting: i32, forced: f32) -> bool {
+    setting == 1 && !forced_fov_active(forced)
+}
+
 /// Windows (with its guard and target already chosen): both eyes' windows, or None for frusta that are not.
 pub fn windows(fov: &[Fov; 2], eye_orientation: Option<&[Quat; 2]>, guard: f32, target: f32) -> Option<[EyeWindow; 2]> {
     let yaw = eye_orientation.map_or([0.0; 2], |o| eye_yaws_against_head(o[0], o[1]));
@@ -283,6 +292,16 @@ pub fn map_ndc_y(n: f32, from: &EyeWindow, to: &EyeWindow) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_forced_fov_turns_the_asymmetric_windows_off() {
+        assert!(asym_active(1, 0.0));
+        assert!(!asym_active(0, 0.0));
+        assert!(!asym_active(1, 104.0));
+        assert!(!asym_active(2, 0.0));
+        assert!(asym_active(1, 1.0), "1 and below is no forced FOV");
+        assert!(asym_active(1, 170.0), "170 and above is no forced FOV");
+        assert!(forced_fov_active(104.0) && !forced_fov_active(0.0));
+    }
     /// tools/motion_latency_tests/prediction.cpp, case for case.
     #[test]
     fn the_prediction_cases() {

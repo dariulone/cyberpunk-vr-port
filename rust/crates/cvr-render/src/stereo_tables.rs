@@ -103,6 +103,7 @@ pub static ASYM: asym_projection::Runtime = asym_projection::Runtime {
     vrcam_key: &raw const crate::moved_globals::g_vrcam_ctx_key,
     eye_windows,
     is_main_view,
+    forced_fov: crate::vr_core_settings::GetForcedFov,
 };
 
 // ---- engine stereo

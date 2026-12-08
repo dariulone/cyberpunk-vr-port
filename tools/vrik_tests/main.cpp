@@ -1506,13 +1506,13 @@ void NeckMount() {
     cvr::camera::AnchorVector mount{};
     Check(cvr::camera::ReadNeckCameraMount(&mount),"neutral neck camera mount unavailable");
     SolveBody(pose);
-    Near(mount.y,g_fkPos[19][1]+.15f,1e-5f,"camera is not fifteen centimetres forward of neutral neck");
-    Near(1.6f+mount.z,.5f*(g_fkPos[264][2]+g_fkPos[265][2])+.10f,1e-5f,"camera height is not ten centimetres above neutral eyes");
+    Near(mount.y,g_fkPos[19][1]+.12f,1e-5f,"camera is not twelve centimetres forward of neutral neck");
+    Near(1.6f+mount.z,.5f*(g_fkPos[264][2]+g_fkPos[265][2]),1e-5f,"camera height is not at neutral eye height");
     cvr::camera::AnchorVector eyeOffset{};
     Check(cvr::camera::ReadNeckCameraEyeOffset(&eyeOffset),"neutral camera/eye offset unavailable");
-    Near(eyeOffset.y,g_fkPos[19][1]+.15f-.5f*(g_fkPos[264][1]+g_fkPos[265][1]),1e-5f,
+    Near(eyeOffset.y,g_fkPos[19][1]+.12f-.5f*(g_fkPos[264][1]+g_fkPos[265][1]),1e-5f,
          "passenger mount differs from standing neutral neck forward offset");
-    Near(eyeOffset.z,.10f,1e-5f,"passenger mount lost ten centimetres above the eyes");
+    Near(eyeOffset.z,0.0f,1e-5f,"passenger mount left neutral eye height");
     const float tilted[4]={std::sin(.4f),0,0,std::cos(.4f)};
     for(int i=0;i<100;++i) {
         pose=Read<Bone>("player_local.bin");pose[11].p[0]+=.15f;pose[12].p[1]-=.2f;
@@ -1536,17 +1536,17 @@ void FemaleNeckMount() {
         VRIK_ConfigureRigPolicy(ptrs.data(),g_VRBoneCount,reinterpret_cast<const uint8_t*>(reference.data()),static_cast<int>(reference.size()),female);
         cvr::camera::AnchorVector mount{},eyes{};
         Check(cvr::camera::ReadNeckCameraMount(&mount) && cvr::camera::ReadNeckCameraEyeOffset(&eyes),"body rebind lost neutral neck mount");
-        Near(mount.y,male.y-(female ? .05f:0),.00001f,"female body did not switch from15cm to10cm forward");
-        Near(eyes.y,maleEyes.y-(female ? .05f:0),.00001f,"camera and VRIK eye anchors disagree on female forward offset");
+        Near(mount.y,male.y-(female ? .02f:0),.00001f,"female body did not switch from 12cm to 10cm forward");
+        Near(eyes.y,maleEyes.y-(female ? .02f:0),.00001f,"camera and VRIK eye anchors disagree on female forward offset");
         Near(mount.x,male.x,.00001f,"body selection changed lateral mount");
         Near(mount.z,male.z,.00001f,"body selection changed camera height");
-        Near(eyes.z,.10f,.00001f,"body selection lost10cm eye height");
+        Near(eyes.z,0.0f,.00001f,"body selection left neutral eye height");
         auto pose=Read<Bone>("player_local.bin");auto* buf=reinterpret_cast<uint8_t*>(pose.data());
         const float camera[3]={.1f,.3f,1.5f},head[4]={0,0,0,1};
         Check(VRIK_PlaceSwimmingBody(buf,camera,head,g_VRHeadBoneIdx),"body fit failed after gender switch");
         Near(g_VRIKBodyEyeSolved[1],camera[1]-eyes.y,.00002f,"female water/upper-body eye anchor kept the old offset");
     }
-    std::cout<<"female_forward_m=0.10 male_forward_m=0.15 up_m=0.10 rebind_restores_body_offset=true\n";
+    std::cout<<"female_forward_m=0.10 male_forward_m=0.12 up_m=0 rebind_restores_body_offset=true\n";
 }
 int ComputePoseWithBounds(uint8_t* buffer,uint32_t slots,bool guarded) {
     __try {
