@@ -442,44 +442,52 @@ impl Drop for State {
     }
 }
 
-struct Timed {
+/// Reusable timestamp query heap + readback buffer so 3 Hz sampling never hits WDDM alloc/free.
+struct TimerSlot {
+    device_raw: usize,
+    device: ID3D12Device,
     heap: ID3D12QueryHeap,
     readback: ID3D12Resource,
+    in_use: AtomicBool,
+}
+// SAFETY: free-threaded D3D12 objects; only one in-flight Timed owns a slot at a time via `in_use`.
+unsafe impl Send for TimerSlot {}
+unsafe impl Sync for TimerSlot {}
+
+const TIMER_POOL_SIZE: usize = 4;
+static TIMER_POOL: Mutex<Vec<std::sync::Arc<TimerSlot>>> = Mutex::new(Vec::new());
+
+struct Timed {
+    slot: std::sync::Arc<TimerSlot>,
     native: bool,
     frequency: AtomicU64,
 }
 impl Drop for Timed {
     fn drop(&mut self) {
         let frequency = self.frequency.load(SeqCst);
-        if frequency == 0 {
-            return;
-        }
-        let mut device: Option<ID3D12Device> = None;
-        if unsafe { self.readback.GetDevice(&mut device) }.is_err()
-            || device.as_ref().is_none_or(|d| unsafe { d.GetDeviceRemovedReason() }.is_err())
-        {
-            return;
-        }
-        let mut p = core::ptr::null_mut();
-        if unsafe { self.readback.Map(0, None, Some(&mut p)) }.is_err() || p.is_null() {
-            return;
-        }
-        let t = unsafe { core::slice::from_raw_parts(p as *const u64, 4) };
-        let ms = |a: u64, b: u64| -> Option<f32> {
-            (b >= a && b - a < frequency).then(|| ((b - a) as f64 * 1000.0 / frequency as f64) as f32)
-        };
-        if self.native {
-            if let Some(n) = ms(t[0], t[1]) {
-                STATS.lock().unwrap_or_else(|p| p.into_inner()).native_ms = n;
+        if frequency != 0 && unsafe { self.slot.device.GetDeviceRemovedReason() }.is_ok() {
+            let mut p = core::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: 32 };
+            if unsafe { self.slot.readback.Map(0, Some(&range), Some(&mut p)) }.is_ok() && !p.is_null() {
+                let t = unsafe { core::slice::from_raw_parts(p as *const u64, 4) };
+                let ms = |a: u64, b: u64| -> Option<f32> {
+                    (b >= a && b - a < frequency).then(|| ((b - a) as f64 * 1000.0 / frequency as f64) as f32)
+                };
+                if self.native {
+                    if let Some(n) = ms(t[0], t[1]) {
+                        STATS.lock().unwrap_or_else(|p| p.into_inner()).native_ms = n;
+                    }
+                } else if let (Some(periph), Some(center), Some(total)) = (ms(t[0], t[1]), ms(t[1], t[2]), ms(t[0], t[3])) {
+                    let mut s = STATS.lock().unwrap_or_else(|p| p.into_inner());
+                    s.peripheral_ms = periph;
+                    s.foveated_ms = center;
+                    s.total_ms = total;
+                }
+                let none = D3D12_RANGE::default();
+                unsafe { self.slot.readback.Unmap(0, Some(&none)) };
             }
-        } else if let (Some(periph), Some(center), Some(total)) = (ms(t[0], t[1]), ms(t[1], t[2]), ms(t[0], t[3])) {
-            let mut s = STATS.lock().unwrap_or_else(|p| p.into_inner());
-            s.peripheral_ms = periph;
-            s.foveated_ms = center;
-            s.total_ms = total;
         }
-        let none = D3D12_RANGE::default();
-        unsafe { self.readback.Unmap(0, Some(&none)) };
+        self.slot.in_use.store(false, Release);
     }
 }
 
@@ -573,56 +581,79 @@ fn start_timer(list: &ID3D12GraphicsCommandList, native: bool) -> Option<Ref> {
     let mut device: Option<ID3D12Device> = None;
     unsafe { list.GetDevice(&mut device) }.ok()?;
     let device = device?;
-    let mut heap: Option<ID3D12QueryHeap> = None;
-    let desc = D3D12_QUERY_HEAP_DESC {
-        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-        Count: 4,
-        NodeMask: 0,
+    let device_raw = device.as_raw() as usize;
+    let slot = {
+        let mut pool = TIMER_POOL.lock().unwrap_or_else(|p| p.into_inner());
+        if pool.first().is_some_and(|s| s.device_raw != device_raw) {
+            pool.clear();
+        }
+        if let Some(existing) = pool
+            .iter()
+            .find(|s| s.in_use.compare_exchange(false, true, Ordering::AcqRel, Relaxed).is_ok())
+        {
+            existing.clone()
+        } else if pool.len() < TIMER_POOL_SIZE {
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            let desc = D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                Count: 4,
+                NodeMask: 0,
+            };
+            unsafe { device.CreateQueryHeap(&desc, &mut heap) }.ok()?;
+            let heap = heap?;
+            let mut readback: Option<ID3D12Resource> = None;
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let buf = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 32,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            unsafe {
+                device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &buf, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback)
+            }
+            .ok()?;
+            let s = std::sync::Arc::new(TimerSlot {
+                device_raw,
+                device,
+                heap,
+                readback: readback?,
+                in_use: AtomicBool::new(true),
+            });
+            pool.push(s.clone());
+            s
+        } else {
+            return None;
+        }
     };
-    unsafe { device.CreateQueryHeap(&desc, &mut heap) }.ok()?;
-    let heap = heap?;
-    let mut readback: Option<ID3D12Resource> = None;
-    let props = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_READBACK,
-        ..Default::default()
-    };
-    let buf = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: 32,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
-    unsafe {
-        device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &buf, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback)
-    }
-    .ok()?;
-    let readback = readback?;
     let r = Ref::new(Payload::Timed(Timed {
-        heap,
-        readback,
+        slot,
         native,
         frequency: AtomicU64::new(0),
     }));
     if !keep(list, &r) {
         return None;
     }
-    unsafe { list.EndQuery(&r.timed().heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
+    unsafe { list.EndQuery(&r.timed().slot.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
     Some(r)
 }
 fn stamp(list: &ID3D12GraphicsCommandList, t: &Option<Ref>, index: u32) {
     if let Some(t) = t {
-        unsafe { list.EndQuery(&t.timed().heap, D3D12_QUERY_TYPE_TIMESTAMP, index) };
+        unsafe { list.EndQuery(&t.timed().slot.heap, D3D12_QUERY_TYPE_TIMESTAMP, index) };
     }
 }
 fn finish_timer(list: &ID3D12GraphicsCommandList, t: Option<Ref>, count: u32) {
     let Some(t) = t else { return };
     let timed = t.timed();
     unsafe {
-        list.ResolveQueryData(&timed.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count, &timed.readback, 0);
+        list.ResolveQueryData(&timed.slot.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count, &timed.slot.readback, 0);
     }
     let mut map = TIMINGS.lock().unwrap_or_else(|p| p.into_inner());
     let m = map.get_or_insert_with(Default::default);
@@ -1000,14 +1031,15 @@ unsafe fn evaluate_region(
     route_idx: usize,
     central: bool,
     reset: bool,
+    already_prepared: bool,
 ) -> Result {
-    if !state.gpu.prepare(list, source, central) {
+    if !already_prepared && !state.gpu.prepare(list, source, central) {
         return 0xBAD0_0005;
     }
     let (r, prepared_inputs, prepared_output) = state.gpu.prepared_raw(central);
     unsafe {
         // Declared before `change` so `Override::drop` restores `ViewToClipMatrix` before `crop_proj` leaves scope.
-        let mut crop_proj = [0.0f32; 16];
+        let mut crop_proj;
         let mut change = Override::new(p);
         for i in 0..RR_INPUT_COUNT {
             if !source.inputs[i].is_null() {
@@ -1194,13 +1226,18 @@ unsafe fn process(
         native(g)
     };
 
-    if !rr_on
-        || !foveated::enabled(settings)
-        || unsafe { GetMenuMode() } != 0
-        || (crate::engine_stereo::enabled() && stereo_eye < 0)
-    {
+    if !rr_on || !foveated::enabled(settings) {
         g.views[eye] = None;
-        set_message(if !foveated::enabled(settings) || !rr_on { "Off" } else { "Native RR" });
+        set_message("Off");
+        return fallback_native(g, false);
+    }
+    if unsafe { GetMenuMode() } != 0 || (crate::engine_stereo::enabled() && stereo_eye < 0) {
+        // Keep private RR textures & NGX contexts resident across menu open/close (matching foveated_dlss.rs)
+        // and only mark `first = true` so temporal history resets cleanly on return.
+        if let Some(v) = &g.views[eye] {
+            unsafe { v.state() }.first = true;
+        }
+        set_message("Native RR");
         return fallback_native(g, false);
     }
 
@@ -1333,10 +1370,14 @@ unsafe fn process(
     }
     unsafe {
         let timer = start_timer(l, false);
-        let mut result = evaluate_region(l, params, &source, state, index, false, reset);
+        let mut result = if state.gpu.prepare_both(l, &source) {
+            evaluate_region(l, params, &source, state, index, false, reset, true)
+        } else {
+            0xBAD0_0005
+        };
         stamp(l, &timer, 1);
         if success(result) {
-            result = evaluate_region(l, params, &source, state, index, true, center_reset);
+            result = evaluate_region(l, params, &source, state, index, true, center_reset, true);
         }
         stamp(l, &timer, 2);
         let comp_opts = CompositeOpts {
@@ -1890,4 +1931,5 @@ pub fn shutdown() {
         g.views = [None, None];
     }
     HAS_VIEWS.store(false, Ordering::Release);
+    TIMER_POOL.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }

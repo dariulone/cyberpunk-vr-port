@@ -354,6 +354,7 @@ struct State {
     fallback_backoff_ms: [u64; 2],
     last_vram_warn_ms: u64,
     copies: [[EyeCopy; MAX_TAGS]; 2],
+    zero_copy_streak: [u32; 2],
 }
 
 /// The C++ file's recursive mutex: a critical section (Streamline may call back into the hooked lifecycle functions
@@ -426,6 +427,7 @@ fn lock() -> (Guard, &'static mut State) {
             fallback_backoff_ms: [5_000; 2],
             last_vram_warn_ms: 0,
             copies: [[NO_COPY; MAX_TAGS]; 2],
+            zero_copy_streak: [0; 2],
         })
     });
     (Guard, state)
@@ -959,6 +961,19 @@ fn release(p: Option<*mut c_void>) {
         // SAFETY: our own reference, taken at creation.
         drop(unsafe { ID3D12Resource::from_raw(p) });
     }
+}
+
+fn release_eye_copies(s: &mut State, eye: usize) -> u64 {
+    let mut freed = 0u64;
+    for c in &mut s.copies[eye] {
+        if c.resource.is_some() || c.staging.is_some() {
+            freed = freed.saturating_add(c.cache_bytes);
+            release(c.resource.take());
+            release(c.staging.take());
+            *c = NO_COPY;
+        }
+    }
+    freed
 }
 
 /// The eye's copy for a tag of this type: the source's format at the eye's size, made or remade as needed.
@@ -1751,9 +1766,19 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
     }
     // SAFETY: exports of the C++ half.
     let mode = unsafe { CyberpunkVR_EngineStereoDlssMode.load(Ordering::Relaxed) };
+    let zero_copy_allowed =
+        mode & (2 | 16 | 32) == 0 && CyberpunkVR_EngineStereoDlssZeroCopy.load(Ordering::Relaxed) != 0;
+    let zero_copy_sr_eye1 = !rr && zero_copy_allowed && crate::foveated_dlss::zero_copy_ready();
+    let zero_copy_rr = [
+        rr && zero_copy_allowed && crate::foveated_rr::zero_copy_ready(0),
+        rr && zero_copy_allowed && crate::foveated_rr::zero_copy_ready(1),
+    ];
+    let eye1_zero_copy = if rr { zero_copy_rr[1] } else { zero_copy_sr_eye1 };
+    let mut ran_right_output_ready = false;
     // THE RIGHT EYE'S OUTPUT TARGET BEFORE ANY EYE IS EVALUATED: without one the frame goes to the engine's one
-    // evaluate over both eyes, and the target is tried again 10 s later.
-    if mode & (2 | 4 | 16) == 0 {
+    // evaluate over both eyes, and the target is tried again 10 s later. Skipped once Eye 1 runs zero-copy so the
+    // idle 25 MiB output copy is not pinned every frame.
+    if mode & (2 | 4 | 16) == 0 && !eye1_zero_copy {
         let t = now();
         if t < s.output_retry_at {
             debug()[1] += 1;
@@ -1770,6 +1795,7 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             debug()[1] += 1;
             return false;
         }
+        ran_right_output_ready = true;
     }
     let recorded = s.engine_options.is_some_and(|(_, v)| v == viewport);
     let base = match s.engine_options {
@@ -1875,13 +1901,6 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             c.used = false;
         }
     }
-    let zero_copy_allowed =
-        mode & (2 | 16 | 32) == 0 && CyberpunkVR_EngineStereoDlssZeroCopy.load(Ordering::Relaxed) != 0;
-    let zero_copy_sr_eye1 = !rr && zero_copy_allowed && crate::foveated_dlss::zero_copy_ready();
-    let zero_copy_rr = [
-        rr && zero_copy_allowed && crate::foveated_rr::zero_copy_ready(0),
-        rr && zero_copy_allowed && crate::foveated_rr::zero_copy_ready(1),
-    ];
     for step in 0..2usize {
         let eye = if mode & 1 != 0 { 1 - step } else { step };
         if eye == 1 && mode & 4 != 0 {
@@ -1958,6 +1977,7 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
         // SAFETY: Streamline's slSetConstants.
         res[2] = unsafe { set_constants(&values, frame, &handle) };
         let mut r = RESULT_OK;
+        let mut eye_copies_used = eye == 1 && ran_right_output_ready;
         for attempt in 0..2u32 {
             let use_zero_copy = attempt == 0 && if rr { zero_copy_rr[eye] } else { eye == 1 && zero_copy_sr_eye1 };
             let mut eye_tags = s.tags.tag;
@@ -2176,6 +2196,9 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             }
             res[3] = r;
             let ok = crate::streamline::is_ok(r);
+            if !before.is_empty() || !after.is_empty() {
+                eye_copies_used = true;
+            }
             if ok && !after.is_empty() {
                 if let Some(l) = profile_list {
                     cvr_gpu::scene_profile::mark(l, 0xD15A0030 + eye as u32, 0, 0, 0);
@@ -2186,6 +2209,21 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                 cvr_gpu::scene_profile::end_range(l);
             }
             break;
+        }
+        if crate::streamline::is_ok(r) && !eye_copies_used {
+            s.zero_copy_streak[eye] = s.zero_copy_streak[eye].saturating_add(1);
+            if s.zero_copy_streak[eye] >= 8 {
+                let freed = release_eye_copies(s, eye);
+                if freed != 0 {
+                    log!(
+                        "[engine-stereo-dlss] eye {} steady zero-copy: released {:.1} MiB of idle staging copies\n",
+                        eye,
+                        freed as f64 / (1024.0 * 1024.0)
+                    );
+                }
+            }
+        } else {
+            s.zero_copy_streak[eye] = 0;
         }
         if log_now {
             let hi = half(&input, eye);
@@ -2242,7 +2280,9 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                     let _ = unsafe { free(feature, &h) };
                 }
             }
-            s.copies = [[NO_COPY; MAX_TAGS]; 2];
+            release_eye_copies(s, 0);
+            release_eye_copies(s, 1);
+            s.zero_copy_streak = [0; 2];
             s.eye_options = [None; 2];
             s.eye_rr_options = [None; 2];
             let backoff = s.fallback_backoff_ms[idx].clamp(5_000, 30_000);
