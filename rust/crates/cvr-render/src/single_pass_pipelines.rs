@@ -23,7 +23,7 @@ use crate::view_twin_ir::{TWIN_RECIPE, TWIN_SPACE};
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::*};
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, LazyLock, Mutex, Once, OnceLock, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Once, OnceLock, RwLock, Weak};
 use std::time::Instant;
 use windows::core::{w, IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -558,12 +558,22 @@ impl Pipeline {
         }
     }
 }
-/// The record as a COM object on the PSO (SetPrivateDataInterface): released with it.
+/// Fast lookup table mapping registered D3D12 PSO raw pointer -> `PipelineCom` pointer, replacing per-bind COM
+/// `GetPrivateData` + `Release` on render workers. Maintained synchronously by `register` and `pipeline_release`.
+static PIPELINES: LazyLock<RwLock<FastMap<usize, usize>>> =
+    LazyLock::new(|| RwLock::new(cvr_host::fast::fast_map()));
+/// Bumped on every `PIPELINES` insert or removal so per-thread PSO caches stay ABA-safe across PSO create/destroy.
+static PIPELINE_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// The record as a COM object on the PSO (SetPrivateDataInterface): released synchronously with the PSO.
+/// Holding `p` inside an `Arc<Pipeline>` decouples PSO sentinel teardown from background twin-compile jobs,
+/// guaranteeing `refs` hits 0 inside `ID3D12PipelineState::Release()` before the PSO address can be reused.
 #[repr(C)]
 struct PipelineCom {
     vtbl: *const IUnknown_Vtbl,
     refs: AtomicU32,
-    p: Pipeline,
+    pso: usize,
+    p: Arc<Pipeline>,
 }
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
 unsafe extern "system" fn pipeline_query(
@@ -588,6 +598,14 @@ unsafe extern "system" fn pipeline_add_ref(this: *mut c_void) -> u32 {
 unsafe extern "system" fn pipeline_release(this: *mut c_void) -> u32 {
     let n = (*(this as *const PipelineCom)).refs.fetch_sub(1, AcqRel) - 1;
     if n == 0 {
+        let pso_key = (*(this as *const PipelineCom)).pso;
+        if pso_key != 0 {
+            let mut map = PIPELINES.write().unwrap_or_else(|e| e.into_inner());
+            if map.get(&pso_key).copied() == Some(this as usize) {
+                map.remove(&pso_key);
+                PIPELINE_GEN.fetch_add(1, Release);
+            }
+        }
         drop(Box::from_raw(this as *mut PipelineCom));
     }
     n
@@ -601,31 +619,10 @@ static PIPELINE_VTBL: IUnknown_Vtbl = IUnknown_Vtbl {
 unsafe impl Sync for PipelineCom {}
 unsafe impl Send for PipelineCom {}
 
-/// A reference to a record (AddRef on clone, Release on drop).
-struct Held(*mut PipelineCom);
-// SAFETY: the record is free-threaded (see PipelineCom).
-unsafe impl Send for Held {}
-impl Held {
-    unsafe fn new(p: *mut PipelineCom) -> Held {
-        pipeline_add_ref(p as *mut c_void);
-        Held(p)
-    }
-    fn get(&self) -> &Pipeline {
-        // SAFETY: a held reference keeps the record alive.
-        unsafe { &(*self.0).p }
-    }
-}
-impl Drop for Held {
-    fn drop(&mut self) {
-        // SAFETY: the reference this object holds.
-        unsafe { pipeline_release(self.0 as *mut c_void) };
-    }
-}
-
 // ---- the workers
 
 struct Job {
-    pipeline: Held,
+    pipeline: Arc<Pipeline>,
     variant: usize,
 }
 static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
@@ -1011,15 +1008,15 @@ fn worker() {
             }
         };
         if !ready {
-            job.pipeline.get().state[job.variant].store(3, Release);
+            job.pipeline.state[job.variant].store(3, Release);
             count(4).fetch_add(1, Relaxed);
             continue;
         }
-        // SAFETY: the held record.
-        unsafe { build_pipeline(&compiler, job.pipeline.get(), job.variant) };
+        // SAFETY: the held Arc<Pipeline>.
+        unsafe { build_pipeline(&compiler, &job.pipeline, job.variant) };
     }
 }
-unsafe fn queue(p: *mut PipelineCom, variant: usize) {
+fn queue(p: &Arc<Pipeline>, variant: usize) {
     // Three builders, below normal priority.
     WORKERS.call_once(|| {
         for _ in 0..3 {
@@ -1030,7 +1027,7 @@ unsafe fn queue(p: *mut PipelineCom, variant: usize) {
     JOBS.lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back(Job {
-            pipeline: Held::new(p),
+            pipeline: Arc::clone(p),
             variant,
         });
     JOB_SIGNAL.notify_one();
@@ -1071,15 +1068,31 @@ unsafe fn shared(code: &D3D12_SHADER_BYTECODE) -> Option<Arc<Vec<u8>>> {
 }
 unsafe fn register(pso: &ID3D12PipelineState, p: Pipeline) {
     let bytes = (p.stream.stream.len() + p.converted.len()) as u64;
+    let pso_key = pso.as_raw() as usize;
+    // A deduplicated PSO pointer already registered must keep its live PipelineCom intact.
+    if PIPELINES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&pso_key)
+    {
+        return;
+    }
     let raw = Box::into_raw(Box::new(PipelineCom {
         vtbl: &PIPELINE_VTBL,
         refs: AtomicU32::new(1),
-        p,
+        pso: pso_key,
+        p: Arc::new(p),
     }));
     // One reference, released at the end of this function: the PSO keeps its own.
     let record = IUnknown::from_raw(raw as *mut c_void);
     if pso.SetPrivateDataInterface(&PIPELINE_KEY, &record).is_err() {
+        (*raw).pso = 0;
         return;
+    }
+    {
+        let mut map = PIPELINES.write().unwrap_or_else(|e| e.into_inner());
+        map.insert(pso_key, raw as usize);
+        PIPELINE_GEN.fetch_add(1, Release);
     }
     count(1).fetch_add(1, Relaxed);
     count(9).fetch_add(bytes, Relaxed);
@@ -1255,32 +1268,35 @@ pub unsafe extern "C" fn cvr_single_pass_stream_created(
 
 // ---- the draws' side
 
+// Direct-mapped 16-entry per-thread PSO cache `(pso, record_or_0, generation)` so repeated binds avoid both COM
+// `GetPrivateData` and `PIPELINES.read()` lock traffic during steady-state rendering.
+thread_local! {
+    static PSO_FIND_CACHE: [core::cell::Cell<(usize, usize, u64)>; 16] =
+        const { [const { core::cell::Cell::new((0, 0, 0)) }; 16] };
+}
+
 /// Find: a material pipeline's record (it lives as long as the PSO), else null.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_single_pass_find(pso: *mut c_void) -> *mut c_void {
-    let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&pso) else {
-        return core::ptr::null_mut();
-    };
-    if ROOT_COUNT.load(Relaxed) == 0 {
+    if pso.is_null() || ROOT_COUNT.load(Acquire) == 0 {
         return core::ptr::null_mut();
     }
-    let mut p: *mut c_void = core::ptr::null_mut();
-    let mut size = core::mem::size_of::<*mut c_void>() as u32;
-    if pso
-        .GetPrivateData(
-            &PIPELINE_KEY,
-            &mut size,
-            Some(&mut p as *mut _ as *mut c_void),
+    let key = pso as usize;
+    let gen = PIPELINE_GEN.load(Acquire);
+    let slot = ((key >> 6) ^ (key >> 14)) & 15;
+    let cached = PSO_FIND_CACHE.with(|c| c[slot].get());
+    if cached.0 == key && cached.2 == gen {
+        return cached.1 as *mut c_void;
+    }
+    let (found, gen_now) = {
+        let map = PIPELINES.read().unwrap_or_else(|e| e.into_inner());
+        (
+            map.get(&key).copied().unwrap_or(0),
+            PIPELINE_GEN.load(Acquire),
         )
-        .is_err()
-        || size as usize != core::mem::size_of::<*mut c_void>()
-        || p.is_null()
-    {
-        return core::ptr::null_mut();
-    }
-    // GetPrivateData added a reference; the PSO keeps the record alive.
-    pipeline_release(p);
-    p
+    };
+    PSO_FIND_CACHE.with(|c| c[slot].set((key, found, gen_now)));
+    found as *mut c_void
 }
 #[no_mangle]
 pub unsafe extern "C" fn cvr_single_pass_root_of(p: *const c_void) -> *mut c_void {
@@ -1314,7 +1330,7 @@ pub unsafe extern "C" fn cvr_single_pass_twin(
     if TWINS_ALLOWED.load(Relaxed) == 0 {
         return core::ptr::null_mut();
     }
-    let p = &record.p;
+    let p = &*record.p;
     let mut variant = 0usize;
     if bound != engine {
         // Bound with a replacement: only a hidden-area twin is known here (a sight twin is not).
@@ -1344,7 +1360,7 @@ pub unsafe extern "C" fn cvr_single_pass_twin(
             .compare_exchange(0, 1, AcqRel, Acquire)
             .is_ok()
     {
-        queue(raw, variant);
+        queue(&record.p, variant);
     }
     core::ptr::null_mut()
 }

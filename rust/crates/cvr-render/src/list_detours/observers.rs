@@ -277,7 +277,11 @@ pub unsafe extern "system" fn resolve_query(list: List, heap: *mut c_void, kind:
     unsafe { original(list, heap, kind, first, count, destination, offset) };
 }
 pub unsafe extern "system" fn immediate_write(list: List, count: u32, parameters: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, modes: *const c_void) {
-    let caller = return_address();
+    let caller = if count != 0 && crate::target_access_observer::events::immediate_wanted() {
+        return_address()
+    } else {
+        0
+    };
     let Some(e) = entry(list) else { return };
     let Some(original) = original!(e.tail[tail::WRITE_IMMEDIATE], fn(List, u32, *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, *const c_void)) else { return };
     // SAFETY: the engine's arguments.

@@ -792,8 +792,11 @@ pub unsafe extern "C-unwind" fn cvr_scbo_writer_enter(handle: u32, bytes: u32, s
             w.invalidate();
         }
     });
+    if !active() {
+        return;
+    }
     let entered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if !active() || !compatible() {
+        if !compatible() {
             return;
         }
         let context = current();

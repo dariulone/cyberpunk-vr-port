@@ -118,7 +118,7 @@ fn counters() -> &'static Counters {
     // SAFETY: the trace's counters live for the process; their plain fields are read under the lock.
     unsafe { &*cvr_sa_counters() }
 }
-fn active() -> bool {
+pub(crate) fn active() -> bool {
     counters().active.load(Acquire)
 }
 /// One write: the sequence odd while it lasts, the stats row published before it turns even.

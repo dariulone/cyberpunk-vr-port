@@ -984,6 +984,8 @@ mod occ {
             ..Default::default()
         })
     });
+    /// Fast-path gate: avoids locking `STATE` on every `CommandList::Close()`/`Reset()` when occlusion culling has never run.
+    static HAS_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
     /// The query heap and the buffer the results are resolved into and predicated from (kept in PREDICATION between
     /// resolves). Made once, never released.
@@ -1081,6 +1083,7 @@ mod occ {
                 send(list, e, kind, a);
                 return;
             }
+            HAS_ACTIVE.store(true, Release);
             let now = CyberpunkVR_PresentTiming[0].load(Relaxed);
             if now != s.frame {
                 s.frame = now;
@@ -1200,6 +1203,9 @@ mod occ {
     /// At Close: this list's queries resolved into the predication buffer (outside any render pass), in runs of
     /// consecutive slots; the next frame's draws predicate on them.
     pub(super) unsafe fn close(list: L) {
+        if !HAS_ACTIVE.load(Acquire) {
+            return;
+        }
         let (mut mine, heap, results) = {
             let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
             let Some(used) = s.used.get_mut(&(list as usize)) else {
@@ -1270,6 +1276,9 @@ mod occ {
         stat(4).fetch_add(1, Relaxed);
     }
     pub(super) fn reset(list: L) {
+        if !HAS_ACTIVE.load(Acquire) {
+            return;
+        }
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(used) = s.used.get_mut(&(list as usize)) {
             if !used.is_empty() {

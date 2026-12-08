@@ -76,8 +76,41 @@ pub const C_NO_CAMERA: usize = 13;
 pub const C_REVALIDATE: usize = 14;
 pub const C_RESTORED: usize = 15;
 
+thread_local! {
+    static DRAW_COUNT_BATCH: core::cell::Cell<(u32, u32)> = const { core::cell::Cell::new((0, 0)) };
+}
+
 pub fn count(i: usize) {
+    if i == C_TWIN || i == C_TWICE {
+        let (mut twin, mut twice) = DRAW_COUNT_BATCH.get();
+        if i == C_TWIN {
+            twin += 1;
+            if twin >= 64 {
+                CyberpunkVR_EngineSinglePassCounts[C_TWIN].fetch_add(twin as u64, Relaxed);
+                twin = 0;
+            }
+        } else {
+            twice += 1;
+            if twice >= 64 {
+                CyberpunkVR_EngineSinglePassCounts[C_TWICE].fetch_add(twice as u64, Relaxed);
+                twice = 0;
+            }
+        }
+        DRAW_COUNT_BATCH.set((twin, twice));
+        return;
+    }
     CyberpunkVR_EngineSinglePassCounts[i].fetch_add(1, Relaxed);
+}
+
+/// Flushes this thread's batched broadcast draw counts into the exported counters (called at chunk end).
+pub fn flush_counts() {
+    let (twin, twice) = DRAW_COUNT_BATCH.replace((0, 0));
+    if twin != 0 {
+        CyberpunkVR_EngineSinglePassCounts[C_TWIN].fetch_add(twin as u64, Relaxed);
+    }
+    if twice != 0 {
+        CyberpunkVR_EngineSinglePassCounts[C_TWICE].fetch_add(twice as u64, Relaxed);
+    }
 }
 
 // ---- the stages
@@ -231,5 +264,31 @@ mod tests {
         assert!(!eligible(stage, 18));
         assert!(eligible(stage, 19));
         CyberpunkVR_EngineSinglePassRevalidate.store(0, Relaxed);
+    }
+    #[test]
+    fn draw_count_batching_flushes_at_64_and_on_flush_counts() {
+        flush_counts();
+        let twin0 = CyberpunkVR_EngineSinglePassCounts[C_TWIN].load(Relaxed);
+        let twice0 = CyberpunkVR_EngineSinglePassCounts[C_TWICE].load(Relaxed);
+        for _ in 0..63 {
+            count(C_TWIN);
+        }
+        assert_eq!(CyberpunkVR_EngineSinglePassCounts[C_TWIN].load(Relaxed), twin0);
+        count(C_TWIN);
+        assert_eq!(CyberpunkVR_EngineSinglePassCounts[C_TWIN].load(Relaxed), twin0 + 64);
+        for _ in 0..7 {
+            count(C_TWIN);
+        }
+        for _ in 0..5 {
+            count(C_TWICE);
+        }
+        assert_eq!(CyberpunkVR_EngineSinglePassCounts[C_TWIN].load(Relaxed), twin0 + 64);
+        assert_eq!(CyberpunkVR_EngineSinglePassCounts[C_TWICE].load(Relaxed), twice0);
+        flush_counts();
+        assert_eq!(CyberpunkVR_EngineSinglePassCounts[C_TWIN].load(Relaxed), twin0 + 71);
+        assert_eq!(CyberpunkVR_EngineSinglePassCounts[C_TWICE].load(Relaxed), twice0 + 5);
+        flush_counts();
+        assert_eq!(CyberpunkVR_EngineSinglePassCounts[C_TWIN].load(Relaxed), twin0 + 71);
+        assert_eq!(CyberpunkVR_EngineSinglePassCounts[C_TWICE].load(Relaxed), twice0 + 5);
     }
 }
