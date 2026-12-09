@@ -9,8 +9,8 @@
 //! "compose once per interval" needs it to mean once. The long notes on every decision below are at the C++
 //! original's lines; this port keeps the decisions and their order, operation for operation.
 use super::body_heading::{
-    cvr_body_centre_yaw, cvr_body_heading_offset, cvr_body_read_tracking_yaw, hold_resume, hold_resume_view, last_body_offset, resume_offset,
-    resume_view_yaw,
+    clear_last_offset, cvr_body_centre_yaw, cvr_body_heading_offset, cvr_body_read_tracking_yaw, hold_resume, hold_resume_view, last_body_offset,
+    resume_offset, resume_view_yaw, set_abnormal_dismount,
 };
 use super::body_yaw_follow::cvr_body_native_pair_invalidate;
 use super::env::g_VRLocomotionState;
@@ -25,6 +25,7 @@ use super::pose_identity::{cvr_pose_invalidate, cvr_pose_publish_setup};
 use super::roomscale_move::{cvr_roomscale_camera_consumed_at, cvr_roomscale_physical_body_heading_owned, cvr_roomscale_player_identity};
 use core::ffi::c_void;
 use cvr_body::cmath::{atan2, cos, sin, sqrt};
+use cvr_body::native_heading::{plausible_taken, MountEdges};
 use cvr_camera::anchor::{av, compose_view_translation, AnchorRecipe};
 use cvr_camera::frames::use_native_main_heading;
 use cvr_camera::scene_comfort::{SceneCameraComfort, SceneComfortSettings};
@@ -229,6 +230,14 @@ fn forward_yaw_of_quat(q: &[f32; 4]) -> Option<f32> {
         None
     }
 }
+/// The head's yaw relative to the recenter base, for a pose of this tracking origin.
+fn head_yaw_of(pose: &HeadPose, origin: u64) -> Option<f32> {
+    if !pose.valid || pose.origin_serial != origin {
+        return None;
+    }
+    let [x, y, z, w] = pose.ori;
+    cvr_body::roomscale::head_yaw(x, y, z, w)
+}
 /// The test clock when one is set (VRIK_ClockQpc, 1 MHz), QueryPerformanceCounter otherwise.
 fn qpc() -> (i64, i64) {
     super::env::qpc()
@@ -334,6 +343,8 @@ struct Compose {
     /// Last rendered native base yaw during a vehicle exit transition, to absorb single-frame exit-end entity snaps.
     veh_exit_yaw: Option<(usize, u64, f32)>,
     veh_exit_until_qpc: i64,
+    /// Debounced vehicle mount/dismount edges.
+    mount: MountEdges,
 }
 static COMPOSE: Mutex<Option<Compose>> = Mutex::new(None);
 /// Last MAIN camera quaternion/position written by PatchCamera vs the last clean native engine values, used to detect
@@ -444,6 +455,7 @@ impl Compose {
             taken: None,
             veh_exit_yaw: None,
             veh_exit_until_qpc: 0,
+            mount: MountEdges::default(),
         }
     }
     /// A CAMERA THE GAME TAKES (a scene, an interaction, a vehicle's seat) STARTS FROM THE BODY'S YAW, and the head-led
@@ -452,8 +464,10 @@ impl Compose {
     /// turned round in the room and back with the stick watched the scene behind V, and sat in a car facing its back
     /// (2026-11-30). Latched when the game takes the camera, kept until the on-foot heading is back (which starts from
     /// it); none once the runtime recentres the head.
-    fn taken_camera_offset(&mut self, player: usize, origin: u64) -> f32 {
-        let (offset, from) = *self.taken.get_or_insert_with(|| (last_body_offset(player, origin).unwrap_or(0.0), origin));
+    /// `head_yaw` (relative to the recenter base) checks a fresh latch: see `plausible_taken`.
+    fn taken_camera_offset(&mut self, player: usize, origin: u64, head_yaw: Option<f32>) -> f32 {
+        let (offset, from) =
+            *self.taken.get_or_insert_with(|| (plausible_taken(last_body_offset(player, origin).unwrap_or(0.0), head_yaw), origin));
         let offset = if from == origin { offset } else { 0.0 };
         hold_resume(Some((player, origin, offset)));
         offset
@@ -466,7 +480,27 @@ impl Compose {
             }
             return None;
         }
-        self.taken.map(|_| self.taken_camera_offset(player, origin))
+        self.taken.map(|_| self.taken_camera_offset(player, origin, None))
+    }
+    /// Vehicle mount/dismount edges: a fresh seat latches a fresh turn; a seat lost without an exit state (a crash or
+    /// fall) drops the held turn and view, which the tumble made meaningless.
+    fn track_mount(&mut self, in_vehicle: bool, veh_state: i32, now_s: f64) {
+        let step = self.mount.step(in_vehicle, veh_state == 4 || veh_state == 7, now_s);
+        if step.mounted {
+            self.taken = None;
+            self.veh_exit_yaw = None;
+        }
+        if let Some(abnormal) = step.dismounted {
+            clear_last_offset();
+            if abnormal {
+                self.taken = None;
+                self.veh_exit_yaw = None;
+                self.veh_exit_until_qpc = 0;
+                hold_resume(None);
+                hold_resume_view(None);
+            }
+        }
+        set_abnormal_dismount(self.mount.abnormal_pending());
     }
     fn absorb_into_taken(&mut self, player: usize, origin: u64, delta: f32) {
         if !delta.is_finite() || delta.abs() <= 1e-5 {
@@ -676,6 +710,9 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
         // Native MAIN publication and shared composition use the same lock.
         let mut guard = COMPOSE.lock().unwrap_or_else(|p| p.into_inner());
         let c = guard.get_or_insert_with(Compose::new);
+        let (now_m, freq_m) = qpc();
+        let now_s = if freq_m > 0 { now_m as f64 / freq_m as f64 } else { 0.0 };
+        c.track_mount(g_isInVehicle, cvr_cpp_pose_vehicle_state(), now_s);
         let mut body_tracking_yaw = 0.0f32;
         let have_body_tracking_yaw = cvr_body_read_tracking_yaw(&mut body_tracking_yaw);
         let current_player = cvr_roomscale_player_identity();
@@ -761,7 +798,8 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         c.fpp_comfort_stop(current_player, frame_origin);
                     }
                     let scene_yaw = c.scene_stick_yaw_rad(current_player, frame_origin);
-                    let taken = c.taken_camera_offset(current_player, frame_origin);
+                    let head_yaw = if selected { head_yaw_of(&selected_pose, frame_origin) } else { None };
+                    let taken = c.taken_camera_offset(current_player, frame_origin, head_yaw);
                     native_stick_yaw = scene_yaw - taken;
                     let entity = if have_camera_owner && camera_owner_before.owner == current_player { Some(&camera_owner_before.rotation) } else { None };
                     let hs = core::ptr::read_volatile(&raw const g_headingSy);
@@ -876,16 +914,19 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         let veh_state_patch = cvr_cpp_pose_vehicle_state();
                         if have_body_tracking_yaw {
                             // Release `taken` and `RESUME_VIEW` only once genuinely back on foot AND `body_heading`
-                            // has stably committed >= 3 consecutive `apply` ticks (never on an uncommitted observe).
+                            // has stably committed >= 3 consecutive `apply` ticks (never on an uncommitted observe),
+                            // or once the post-dismount timeout has run out.
                             if !g_isInVehicle
                                 && veh_state_patch != 4
                                 && veh_state_patch != 7
                                 && !on_ladder_or_workspot
                                 && g_bdActive.load(Ordering::Relaxed) == 0
-                                && super::body_heading::cvr_body_heading_committed_stable()
+                                && (super::body_heading::cvr_body_heading_committed_stable() || c.mount.release_due(now_s))
                             {
                                 c.taken_until_heading(current_player, p.origin_serial, true);
                                 hold_resume_view(None);
+                                c.mount.released();
+                                set_abnormal_dismount(false);
                             }
                             let yaw = body_tracking_yaw + c.scene_stick_yaw_rad(current_player, p.origin_serial);
                             g_viewYawUsedRad = yaw;
@@ -954,7 +995,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                             // exiting a cutscene/vehicle/workspot before `body_heading` commits, hold `RESUME_VIEW`
                             // directly so the camera never snaps to `EngineBodyYaw`.
                             if on_ladder_or_workspot {
-                                yaw = yaw + stick_yaw - c.taken_camera_offset(current_player, p.origin_serial);
+                                yaw = yaw + stick_yaw - c.taken_camera_offset(current_player, p.origin_serial, head_yaw_of(&p, p.origin_serial));
                                 hold_resume_view(Some((current_player, p.origin_serial, yaw)));
                             } else if g_bdActive.load(Ordering::Relaxed) == 0 {
                                 if let Some(saved) = resume_view_yaw(current_player, p.origin_serial) {
@@ -979,7 +1020,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         // is the base, with any room-turn `taken` offset applied in world Z (left-multiplied so pitch
                         // stays level) and published to `RESUME_VIEW` so exiting never snaps yaw.
                         if CyberpunkVR_BdSceneBaseInPatch != 0 && g_bdActive.load(Ordering::Relaxed) != 0 && g_bdScenePoseValid.load(Ordering::Acquire) != 0 {
-                            let taken = c.taken_camera_offset(current_player, p.origin_serial);
+                            let taken = c.taken_camera_offset(current_player, p.origin_serial, head_yaw_of(&p, p.origin_serial));
                             let mut scene_base = [0.0f32; 4];
                             cvr_cpp_scene_comfort_apply(g_bdSceneQuat.as_ptr(), scene_base.as_mut_ptr());
                             head = if taken.abs() > 1e-4 {
