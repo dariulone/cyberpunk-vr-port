@@ -201,6 +201,9 @@ unsafe extern "C" fn on_enter<const K: usize>(this: *mut c_void, app: *mut GameA
         // the scripts are loaded and every native registered: the RTTI's functions are all there from here on
         crate::script_call::mark_rtti_complete();
     }
+    if K == GameStateType::Shutdown as usize {
+        cvr_render::submit_chain::CyberpunkVR_SubmitChainShutdown();
+    }
     // SAFETY: the game's call, passed on.
     let result = unsafe { original(K, 0, this, app) };
     run(K, 0, app);
@@ -226,6 +229,9 @@ unsafe extern "C" fn on_update<const K: usize>(this: *mut c_void, app: *mut Game
     result
 }
 unsafe extern "C" fn on_exit<const K: usize>(this: *mut c_void, app: *mut GameApplication) -> bool {
+    if K == GameStateType::Running as usize {
+        cvr_render::submit_chain::CyberpunkVR_SubmitChainShutdown();
+    }
     run(K, 2, app);
     // SAFETY: as above.
     unsafe { original(K, 2, this, app) }
@@ -297,6 +303,7 @@ unsafe extern "C" fn add_state(app: *mut GameApplication, state: *mut c_void) ->
 unsafe extern "C" fn quick_exit(code: i32) {
     if !UNLOADED.swap(true, AcqRel) {
         log!("[loader] quick_exit({code}): the port unloads\n");
+        cvr_render::submit_chain::CyberpunkVR_SubmitChainShutdown();
         // SAFETY: the plugin's entry with Unload, once.
         unsafe { crate::plugin::Main(MODULE.load(Acquire) as PluginHandle, MainReason::Unload as u8, &SDK.0) };
     }

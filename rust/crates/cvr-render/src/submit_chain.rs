@@ -86,6 +86,10 @@ static LOCK: Mutex<Tail> = Mutex::new(Tail(0));
 static ISSUED: AtomicU64 = AtomicU64::new(0);
 static SUBMITTED: AtomicU64 = AtomicU64::new(0);
 static TIMEOUT_LOGGED: AtomicBool = AtomicBool::new(false);
+/// The game is exiting: no new deferred Present, and a queued one skips its Present.
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_LOGGED: AtomicBool = AtomicBool::new(false);
+static PRESENT_FAULT_LOGGED: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -308,9 +312,13 @@ unsafe fn presents(context: *mut u8) -> bool {
     }
 }
 /// What the engine's Present node does for the output: the device's frame end, the XeFG present id, the swapchain's
-/// present and the window repainted.
-unsafe fn run_present(output: *mut u8, handle: u64) {
+/// present and the window repainted (under SEH).
+unsafe extern "C" fn run_present_raw(output: *mut u8, handle: *mut c_void, _unused: *mut c_void) -> bool {
+    let handle = handle as usize as u64;
     let device = core::ptr::read_volatile((base() + RENDER_DEVICE_RVA) as *const usize);
+    if device == 0 {
+        return true;
+    }
     let table = *(device as *const *const usize);
     type DeviceOutput = unsafe extern "C" fn(usize, u64);
     for slot in [56 / 8, 0x80 / 8, 0xA8 / 8] {
@@ -322,8 +330,29 @@ unsafe fn run_present(output: *mut u8, handle: u64) {
     if *output.add(0x17C) == 0 {
         let present: unsafe extern "C" fn(*const u32, usize, u32) -> usize = engine(SWAPCHAIN_PRESENT_RVA);
         present(output.add(56) as *const u32, 0, *(output.add(0x78) as *const u32));
-        let window = *((*(output.add(48) as *const usize) + 8) as *const *mut c_void);
-        InvalidateRect(window, core::ptr::null(), 1);
+        // the window wrapper is cleared during the engine's exit
+        let wrapper = *(output.add(48) as *const usize);
+        if wrapper != 0 {
+            let window = *((wrapper + 8) as *const *mut c_void);
+            if !window.is_null() {
+                InvalidateRect(window, core::ptr::null(), 1);
+            }
+        }
+    }
+    true
+}
+unsafe fn run_present(output: *mut u8, handle: u64) {
+    if output.is_null() || SHUTTING_DOWN.load(Acquire) {
+        return;
+    }
+    let ran = cvr_engine::code::guarded_call3(
+        run_present_raw as *const () as usize,
+        output as *mut c_void,
+        handle as usize as *mut c_void,
+        core::ptr::null_mut(),
+    );
+    if ran.is_none() && !PRESENT_FAULT_LOGGED.swap(true, SeqCst) {
+        log("[submit-chain] deferred present faulted (shutdown?)".to_string());
     }
 }
 /// The deferred Present's job.
@@ -413,7 +442,11 @@ static SECONDARY: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 pub unsafe extern "C" fn cvr_present_node(node: *mut c_void, context: *mut u8, job: *mut c_void) {
     let presenting_node = !context.is_null() && *context.add(48) & 2 != 0;
-    if presenting_node && CyberpunkVR_SubmitChain.load(Relaxed) != 0 && CyberpunkVR_SubmitChainDeferPresent.load(Relaxed) != 0 {
+    if presenting_node
+        && CyberpunkVR_SubmitChain.load(Relaxed) != 0
+        && CyberpunkVR_SubmitChainDeferPresent.load(Relaxed) != 0
+        && !SHUTTING_DOWN.load(Relaxed)
+    {
         let (mut output, mut handle) = (core::ptr::null_mut(), 0u64);
         if present_target(context, &mut output, &mut handle) {
             let gate = &*(&raw const CyberpunkVR_DeferredPresentGate);
@@ -492,6 +525,25 @@ pub extern "C" fn CyberpunkVR_WaitDeferredPresentForPackets() {
         }
         CyberpunkVR_DeferredPresentPacketWaits[0].fetch_add(1, Relaxed);
         CyberpunkVR_DeferredPresentPacketWaits[1].fetch_add(ticks as u64, Relaxed);
+    }
+}
+/// The game is exiting: Present nodes stop deferring, a queued Present is skipped, and the queued work is drained.
+/// Safe to call more than once.
+#[no_mangle]
+pub extern "C" fn CyberpunkVR_SubmitChainShutdown() {
+    SHUTTING_DOWN.store(true, SeqCst);
+    // SAFETY: the module's own waits.
+    let (presented, submitted) = unsafe { (wait_presented(), wait_submitted()) };
+    if !SHUTDOWN_LOGGED.swap(true, SeqCst) {
+        log(format!(
+            "[submit-chain] shutdown drain: presents issued {} done {}, points issued {} submitted {} (waited {} + {} ticks)",
+            PRESENT_ISSUED.load(SeqCst),
+            PRESENT_DONE.load(SeqCst),
+            ISSUED.load(SeqCst),
+            SUBMITTED.load(SeqCst),
+            presented,
+            submitted
+        ));
     }
 }
 /// xr_submit_chain: 0 off, 1 the chain with the view builder's wait, 2 without it.

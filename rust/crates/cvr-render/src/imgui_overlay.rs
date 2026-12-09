@@ -1683,6 +1683,9 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_CLOSE || msg == WM_DESTROY {
+        crate::submit_chain::CyberpunkVR_SubmitChainShutdown();
+    }
     // The launcher's windowed outputs (cvr_settings::desktop_window): the window's setup, Alt+Enter and remembering
     // where it is, before anything else.
     // SAFETY: this window's own procedure.
