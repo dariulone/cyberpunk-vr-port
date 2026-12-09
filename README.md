@@ -276,8 +276,9 @@ People:
 - **[Louspirit](https://github.com/Louspirit)** — B toggles the equipped arm cyberware from empty hands.
 - **[ElvioRibeiro](https://github.com/ElvioRibeiro)** — the VRIK hands no longer freeze with low Windows memory
   allocations.
-- **[Atroxit](https://github.com/Atroxit)** — AMD Radeon fixes, FidelityFX frame generation and GPU telemetry,
-  foveated FSR, X3D V-Cache affinity and the PSO cache.
+- **[Atroxit](https://github.com/Atroxit)** — AMD Radeon fixes (including PiP scopes and D3D12/depth-copy paths),
+  FidelityFX frame generation and GPU telemetry, foveated FSR, Engine Stereo and CPU/D3D12 optimizations,
+  VR scale and eye-height fixes, X3D V-Cache affinity and the PSO cache.
 - **[Kenney](https://kenney.nl/assets/input-prompts)** — the controller and keyboard glyphs in *Controls* (Input
   Prompts, CC0); the VR gesture icons are drawn to match (`tools/controls_icons/make_icons.py`).
 - **[Apex Neural Rendering](https://github.com/apex-compute/ANR)** — the ANR FG frame generation model, shipped
