@@ -351,8 +351,18 @@ fn upkeep_phone(phone: &mut Phone) -> R<bool> {
     if size[0] > 0.0 && size[1] > 0.0 && size[0] <= 16384.0 && size[1] <= 16384.0 {
         let bounds = read_field(&phone.info, "size")?;
         let padding = phone.padding;
-        let (mut x, mut y, mut width, mut height) = if phone.left_pad {
-            (-padding, 0.0, size[0] + padding, size[1])
+        let left_pad = if phone.left_pad {
+            let f = |v: [f64; 2]| [v[0] as f32, v[1] as f32];
+            let offset = read_field(&phone.info, "offset")?;
+            let known = crate::hud_natives::known_game_crop(&phone.info);
+            let content = crate::hud_natives::content_right(&phone.info);
+            Some(crate::hud_natives::left_pad_crop(f(offset), f(bounds), f(size), padding as f32, known, content))
+        } else {
+            None
+        };
+        let (mut x, mut y, mut width, mut height) = if let Some(p) = left_pad {
+            let c = p.crop.map(f64::from);
+            (c[0], c[1], c[2], c[3])
         } else {
             (-padding, -padding, size[0] + padding * 2.0, size[1] + padding * 2.0)
         };
@@ -409,6 +419,10 @@ fn upkeep_phone(phone: &mut Phone) -> R<bool> {
                 }
                 _ => {}
             }
+        }
+        if let Some(p) = left_pad {
+            crate::hud_natives::note_left_pad(&phone.info, [size[0] as f32, size[1] as f32], &p);
+            crate::hud_natives::note_crop_growth(&phone.root, &phone.info, p.authored, p.from_game);
         }
         if bounds[0] != width || bounds[1] != height {
             write_field(&phone.info, "size", [width, height])?;

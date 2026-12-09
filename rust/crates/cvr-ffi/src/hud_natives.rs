@@ -1039,6 +1039,201 @@ fn note_fit(name: u64, r: Rect, texture_width: f32, texture_height: f32) {
         texture_width / texture_height
     );
 }
+/// A HUD entry crop the port grew (the left-padded quick-slot / phone roots): the widget holding its info, the info,
+/// the crop the game authored [x, y, w, h]. The entry stays registered until the HUD root changes.
+struct CropGrowth {
+    holder: Handle,
+    info: Handle,
+    authored: [f32; 4],
+    /// The entry's root widget once matched (the holder or one of its parents), and the frames spent looking.
+    entry_root: usize,
+    tries: u32,
+}
+// SAFETY: the handles are made, used and dropped on the game's main thread.
+unsafe impl Send for CropGrowth {}
+static CROP_GROWTH: Mutex<Vec<CropGrowth>> = Mutex::new(Vec::new());
+static CROP_GROWTH_ROOT: AtomicUsize = AtomicUsize::new(0);
+/// The game's crop by info, kept across the root-change clear (the info is padded by then).
+static GAME_CROP: Mutex<Vec<(usize, [f32; 4])>> = Mutex::new(Vec::new());
+/// This entry's crop was grown: its sprite rect follows the texture (grown_rect). A crop read from the game
+/// (`from_game`) replaces the one kept; an estimate only fills a new entry.
+pub(crate) fn note_crop_growth(holder: &Handle, info: &Handle, mut authored: [f32; 4], from_game: bool) {
+    if holder.is_null() || info.is_null() || !(authored[2] > 0.0 && authored[3] > 0.0) {
+        return;
+    }
+    {
+        let key = info.instance as usize;
+        let mut known = GAME_CROP.lock().unwrap_or_else(|e| e.into_inner());
+        let found = known.iter().position(|k| k.0 == key);
+        if from_game {
+            match found {
+                Some(i) => known[i].1 = authored,
+                None => {
+                    if known.len() >= 16 {
+                        known.remove(0);
+                    }
+                    known.push((key, authored));
+                }
+            }
+        } else if let Some(i) = found {
+            authored = known[i].1;
+        }
+    }
+    let mut g = CROP_GROWTH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = g.iter_mut().find(|c| c.holder.instance == holder.instance) {
+        if c.info.instance != info.instance {
+            c.info = info.clone();
+        }
+        if from_game {
+            c.authored = authored;
+        }
+        return;
+    }
+    if g.len() < 16 {
+        g.push(CropGrowth { holder: holder.clone(), info: info.clone(), authored, entry_root: 0, tries: 0 });
+    }
+}
+/// The game's crop kept for this info, if any.
+pub(crate) fn known_game_crop(info: &Handle) -> Option<[f32; 4]> {
+    let key = info.instance as usize;
+    GAME_CROP.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|k| k.0 == key).map(|k| k.1)
+}
+/// The right edge of content the port adds past a root (the quick slots' cyberware chord), by info; 0 for none.
+static CONTENT_RIGHT: Mutex<Vec<(usize, f32)>> = Mutex::new(Vec::new());
+pub(crate) fn note_content_right(info: &Handle, right: f32) {
+    let key = info.instance as usize;
+    let mut v = CONTENT_RIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    match v.iter_mut().find(|k| k.0 == key) {
+        Some(k) => k.1 = right,
+        None if right > 0.0 => {
+            if v.len() >= 16 {
+                v.remove(0);
+            }
+            v.push((key, right));
+        }
+        None => {}
+    }
+}
+pub(crate) fn content_right(info: &Handle) -> f32 {
+    let key = info.instance as usize;
+    CONTENT_RIGHT.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|k| k.0 == key).map_or(0.0, |k| k.1)
+}
+/// A left-padded root's crop [x, y, w, h], the crop the game authored and whether the info still held the game's own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LeftPad {
+    pub crop: [f32; 4],
+    pub authored: [f32; 4],
+    pub from_game: bool,
+}
+/// The crop for a root left-padded by `padding`: the game's crop (or the root when unknown) with the pad on its left,
+/// never cutting what the game's crop held to the right of or below the root, nor content reaching `content_right`.
+pub(crate) fn left_pad_crop(
+    offset: [f32; 2],
+    size: [f32; 2],
+    root: [f32; 2],
+    padding: f32,
+    known: Option<[f32; 4]>,
+    content_right: f32,
+) -> LeftPad {
+    let place = |a: [f32; 4]| [a[0].min(0.0) - padding, a[1].min(0.0)];
+    let estimate = known.unwrap_or([0.0, 0.0, root[0], root[1]]);
+    let ours = place(estimate);
+    let from_game = (offset[0] != ours[0] || offset[1] != ours[1]) && size[0] > 0.0 && size[1] > 0.0;
+    let authored = if from_game { [offset[0], offset[1], size[0], size[1]] } else { estimate };
+    let [x, y] = place(authored);
+    let content = if content_right.is_finite() && content_right < 16384.0 { content_right } else { 0.0 };
+    let right = root[0].max(authored[0] + authored[2]).max(content);
+    let bottom = root[1].max(authored[1] + authored[3]);
+    LeftPad { crop: [x, y, right - x, bottom - y], authored, from_game }
+}
+/// Once per info: a left-padded root's sizes, for reports of a cut or squeezed entry.
+pub(crate) fn note_left_pad(info: &Handle, root: [f32; 2], p: &LeftPad) {
+    static SEEN: Mutex<Vec<(usize, [i32; 4])>> = Mutex::new(Vec::new());
+    let key = (info.instance as usize, [root[0] as i32, root[1] as i32, p.crop[2] as i32, p.crop[3] as i32]);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&key) || seen.len() >= 64 {
+        return;
+    }
+    seen.push(key);
+    log!(
+        "[hud-panel] left-padded root {:.0} x {:.0}: the game's crop {:.0} x {:.0} at ({:.0}, {:.0}), ours {:.0} x {:.0} at ({:.0}, {:.0})\n",
+        root[0],
+        root[1],
+        p.authored[2],
+        p.authored[3],
+        p.authored[0],
+        p.authored[1],
+        p.crop[2],
+        p.crop[3],
+        p.crop[0],
+        p.crop[1]
+    );
+}
+/// The registered growth of the entry rooted at `entry_root`: the holder matched once by its parent chain.
+unsafe fn crop_growth_of(g: &mut [CropGrowth], entry_root: usize, name: u64) -> Option<&CropGrowth> {
+    if entry_root == 0 {
+        return None;
+    }
+    let i = match g.iter().position(|c| c.entry_root == entry_root) {
+        Some(i) => i,
+        None => {
+            let i = g.iter_mut().position(|c| {
+                if c.entry_root != 0 || c.tries > 600 {
+                    return false;
+                }
+                let mut w = c.holder.clone();
+                for _ in 0..6 {
+                    if w.is_null() {
+                        break;
+                    }
+                    if w.instance as usize == entry_root {
+                        return true;
+                    }
+                    w = lock_weak(w.instance as usize, WIDGET_PARENT);
+                }
+                false
+            })?;
+            g[i].entry_root = entry_root;
+            let a = g[i].authored;
+            log!(
+                "[hud-panel] entry {} ({name:#x}): its crop grown from {:.0} x {:.0} at ({:.0}, {:.0}), its sprite follows the texture\n",
+                CName(name).text(),
+                a[2],
+                a[3],
+                a[0],
+                a[1]
+            );
+            i
+        }
+    };
+    Some(&g[i])
+}
+/// The slot's rect (laid out for the authored crop) stretched to the texture's real extent at the slot's own scale, so
+/// a grown crop is drawn 1:1 instead of squeezed into the authored slot. Unchanged when the texture is the crop's size.
+fn grown_rect(r: Rect, authored: [f32; 4], offset: [f32; 2], texture_width: f32, texture_height: f32, design_scale: f32) -> Rect {
+    let ok = |v: f32| v.is_finite() && v > 0.0;
+    if !(ok(design_scale) && ok(authored[2]) && ok(authored[3]) && ok(texture_width) && ok(texture_height) && ok(r.width) && ok(r.height)) {
+        return r;
+    }
+    // the slot already follows the texture (fit_aspect's 2 %): nothing to stretch
+    if ((r.width / r.height) / (texture_width / texture_height) - 1.0).abs() <= 0.02 {
+        return r;
+    }
+    let kx = r.width / authored[2];
+    let ky = r.height / authored[3];
+    let width = texture_width / design_scale * kx;
+    let height = texture_height / design_scale * ky;
+    // a texture far from the authored crop is not ours to follow
+    if !(0.5..=3.0).contains(&(width / r.width)) || !(0.5..=3.0).contains(&(height / r.height)) {
+        return r;
+    }
+    Rect {
+        x: r.x + (offset[0] - authored[0]) * kx,
+        y: r.y + (offset[1] - authored[1]) * ky,
+        width,
+        height,
+    }
+}
 /// THE ENGINE'S STEREO LAYS THE HUD OUT TWO EYES WIDE: the panel is built on the one-eye root instead. The HUD's
 /// windows hang from its 3840 x 2160 design area, which the layer centres in either root, so the move is one scale about
 /// the roots' centres.
@@ -1261,8 +1456,11 @@ fn upkeep_roots(s: &mut State, hud: usize, g: &GameState) -> bool {
             )
         };
         let padding = r.padding;
-        let (mut x, mut y, mut width, mut height) = if r.flags & ROOT_LEFT_PAD != 0 {
-            (-padding, 0.0, size[0] + padding, size[1])
+        let left_pad = (r.flags & ROOT_LEFT_PAD != 0).then(|| {
+            left_pad_crop(offset, bounds, size, padding, known_game_crop(&r.info), content_right(&r.info))
+        });
+        let (mut x, mut y, mut width, mut height) = if let Some(p) = left_pad {
+            (p.crop[0], p.crop[1], p.crop[2], p.crop[3])
         } else {
             (
                 -padding,
@@ -1369,6 +1567,10 @@ fn upkeep_roots(s: &mut State, hud: usize, g: &GameState) -> bool {
             y = crop.y;
             width = crop.width;
             height = crop.height;
+        }
+        if let Some(p) = left_pad {
+            note_left_pad(&r.info, size, &p);
+            note_crop_growth(&r.root, &r.info, p.authored, p.from_game);
         }
         if bounds[0] != width || bounds[1] != height {
             // SAFETY: the live inkHudEntryInfo.
@@ -1692,6 +1894,9 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
             return 0;
         }
         if r != s.last_root {
+            if CROP_GROWTH_ROOT.swap(r, Relaxed) != r {
+                CROP_GROWTH.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
             restore(s);
             s.layout_cache.clear();
             s.last_root = r;
@@ -1736,6 +1941,14 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
         let (mut map_rect, mut quest_rect) = (Rect::default(), Rect::default());
         let mut quest_sprite: Option<usize> = None;
         {
+            let mut growth = CROP_GROWTH.lock().unwrap_or_else(|e| e.into_inner());
+            let design_scale = hud_design_scale();
+            for c in growth.iter_mut().filter(|c| c.entry_root == 0) {
+                c.tries += 1;
+                if c.tries == 601 {
+                    log!("[hud-panel] a grown crop's holder is under no HUD entry's root: its sprite is not followed\n");
+                }
+            }
             let _lock = SharedLock::new(hud + HUD_LAYER_LOCK);
             for e in entries(hud) {
                 let slot_widget: usize = at(e, ENTRY_SLOT_WIDGET);
@@ -1786,6 +1999,15 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
                     },
                     dirty,
                 );
+                let tw = at::<u32>(slot_texture, TEXTURE_WIDTH) as f32;
+                let th = at::<u32>(slot_texture, TEXTURE_HEIGHT) as f32;
+                // A grown crop: the sprite follows the grown texture instead of squeezing it into the slot.
+                if !growth.is_empty() {
+                    if let Some(c) = crop_growth_of(&mut growth, at(e, ENTRY_ROOT_WIDGET), name) {
+                        let offset = at::<[f32; 2]>(c.info.instance as usize, INFO_OFFSET);
+                        rect = grown_rect(rect, c.authored, offset, tw, th, design_scale);
+                    }
+                }
                 if name == entry_hash(b"level up notifications") {
                     rect = level_up_place(rect, root_width as f32, height as f32);
                 }
@@ -1802,8 +2024,6 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
                 // 1864-wide canvas) while their window renders the crop (1900 x 300 design units: a 922 x 145
                 // texture) -- drawn into the slot, every line was stretched to twice its width. A slot wider or taller
                 // than its texture keeps the texture's aspect, centred in it.
-                let tw = at::<u32>(slot_texture, TEXTURE_WIDTH) as f32;
-                let th = at::<u32>(slot_texture, TEXTURE_HEIGHT) as f32;
                 let fitted = fit_aspect(rect, tw, th);
                 if fitted.width != rect.width || fitted.height != rect.height {
                     note_fit(name, rect, tw, th);
@@ -2223,5 +2443,75 @@ pub unsafe extern "C" fn VRPhysicalOpticsProbe(
     let source = handle_at(c, RTT_CAMERA_SOURCE);
     if !source.is_null() && !out.is_null() {
         *(out as *mut bool) = request(source.instance as usize);
+    }
+}
+
+#[cfg(test)]
+mod crop_growth_tests {
+    use super::{grown_rect, left_pad_crop, Rect};
+    #[test]
+    fn grown_texture_keeps_the_slot_scale() {
+        let slot = Rect { x: 100.0, y: 50.0, width: 350.0, height: 285.0 };
+        let a = [0.0, 0.0, 700.0, 570.0];
+        let ds = 0.5;
+        // the texture the authored crop's size: unchanged
+        let same = grown_rect(slot, a, [0.0, 0.0], 350.0, 285.0, ds);
+        assert!((same.width - 350.0).abs() < 1e-3 && (same.x - 100.0).abs() < 1e-3);
+        // 807 units wide: drawn 807 units wide at the slot's 0.5 px per unit, the height kept
+        let grown = grown_rect(slot, a, [0.0, 0.0], 403.5, 285.0, ds);
+        assert!((grown.width - 403.5).abs() < 1e-3 && (grown.height - 285.0).abs() < 1e-3);
+        assert!((grown.x - 100.0).abs() < 1e-3);
+        // an offset moved left by 20 units moves the sprite by 10 px
+        assert!((grown_rect(slot, a, [-20.0, 0.0], 403.5, 285.0, ds).x - 90.0).abs() < 1e-3);
+        // a slot laid out at the texture's size already: untouched
+        let fitted = Rect { width: 403.5, ..slot };
+        assert!((grown_rect(fitted, a, [0.0, 0.0], 403.5, 285.0, ds).width - 403.5).abs() < 1e-3);
+        // no design scale: untouched
+        assert!((grown_rect(slot, a, [0.0, 0.0], 403.5, 285.0, 0.0).width - 350.0).abs() < 1e-3);
+    }
+    #[test]
+    fn crop_growth_left_pad_keeps_the_games_crop() {
+        // the game's own crop: kept as authored, the pad on its left
+        let p = left_pad_crop([0.0, 0.0], [700.0, 570.0], [700.0, 570.0], 180.0, None, 0.0);
+        assert_eq!((p.authored, p.from_game, p.crop), ([0.0, 0.0, 700.0, 570.0], true, [-180.0, 0.0, 880.0, 570.0]));
+        // already padded: the crop kept, a root grown later widens it
+        let known = Some([0.0, 0.0, 700.0, 570.0]);
+        let p = left_pad_crop([-180.0, 0.0], [880.0, 570.0], [800.0, 570.0], 180.0, known, 0.0);
+        assert_eq!((p.authored, p.from_game, p.crop), ([0.0, 0.0, 700.0, 570.0], false, [-180.0, 0.0, 980.0, 570.0]));
+        // nothing known: the root stands for the game's crop
+        let p = left_pad_crop([-180.0, 0.0], [880.0, 570.0], [700.0, 570.0], 180.0, None, 0.0);
+        assert_eq!((p.authored, p.from_game), ([0.0, 0.0, 700.0, 570.0], false));
+        // the 180-unit pad drawn 1:1 to the left of the slot
+        let slot = Rect { x: 100.0, y: 50.0, width: 350.0, height: 285.0 };
+        let r = grown_rect(slot, [0.0, 0.0, 700.0, 570.0], [-180.0, 0.0], 440.0, 285.0, 0.5);
+        assert!((r.x - 10.0).abs() < 1e-3 && (r.width - 440.0).abs() < 1e-3 && (r.height - 285.0).abs() < 1e-3);
+    }
+    #[test]
+    fn crop_growth_left_pad_keeps_the_games_right_and_bottom() {
+        // a root smaller than the game's crop: the right and bottom the game drew past the root stay in the crop
+        let p = left_pad_crop([0.0, 0.0], [700.0, 570.0], [560.0, 400.0], 180.0, None, 0.0);
+        assert_eq!(p.crop, [-180.0, 0.0, 880.0, 570.0]);
+        // and on later frames, from the crop kept for the info
+        let p = left_pad_crop([-180.0, 0.0], [880.0, 570.0], [560.0, 400.0], 180.0, Some(p.authored), 0.0);
+        assert_eq!((p.from_game, p.crop), (false, [-180.0, 0.0, 880.0, 570.0]));
+        // drawn at the slot's scale: the full 880 x 570 at 0.5 px per unit, nothing squeezed
+        let slot = Rect { x: 100.0, y: 50.0, width: 350.0, height: 285.0 };
+        let r = grown_rect(slot, p.authored, [p.crop[0], p.crop[1]], p.crop[2] * 0.5, p.crop[3] * 0.5, 0.5);
+        assert!((r.x - 10.0).abs() < 1e-3 && (r.width - 440.0).abs() < 1e-3 && (r.height - 285.0).abs() < 1e-3);
+    }
+    #[test]
+    fn crop_growth_left_pad_keeps_the_chord_past_the_right_edge() {
+        let known = Some([0.0, 0.0, 700.0, 570.0]);
+        // a chord reaching 760: the crop grows 60 to the right, the game's crop kept as the slot's basis
+        let p = left_pad_crop([-180.0, 0.0], [880.0, 570.0], [700.0, 570.0], 180.0, known, 760.0);
+        assert_eq!((p.authored, p.crop), ([0.0, 0.0, 700.0, 570.0], [-180.0, 0.0, 940.0, 570.0]));
+        // inside the crop already, or a bad value: unchanged
+        for edge in [650.0, f32::NAN, 1e9] {
+            assert_eq!(left_pad_crop([-180.0, 0.0], [880.0, 570.0], [700.0, 570.0], 180.0, known, edge).crop, [-180.0, 0.0, 880.0, 570.0]);
+        }
+        // drawn 1:1: 940 units at 0.5 px per unit, starting 90 px left of the slot
+        let slot = Rect { x: 100.0, y: 50.0, width: 350.0, height: 285.0 };
+        let r = grown_rect(slot, p.authored, [p.crop[0], p.crop[1]], p.crop[2] * 0.5, p.crop[3] * 0.5, 0.5);
+        assert!((r.x - 10.0).abs() < 1e-3 && (r.width - 470.0).abs() < 1e-3 && (r.height - 285.0).abs() < 1e-3);
     }
 }

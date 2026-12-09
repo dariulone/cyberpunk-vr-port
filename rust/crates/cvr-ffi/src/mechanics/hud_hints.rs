@@ -231,9 +231,11 @@ struct Cyber {
     probe: Handle,
     chord: Option<Chord>,
 }
-/// A widget of the row moved apart: by its name, the margin the game gave it and the room added to its left.
+/// A widget of the row moved apart: by its name (and optional child index inside that container),
+/// the margin the game gave it and the room added to its left.
 struct Spread {
     name: &'static str,
+    child_index: Option<usize>,
     widget: Handle,
     was: [f32; 4],
     room: f64,
@@ -247,6 +249,8 @@ struct Slots {
     cyber: Cyber,
     check: u32,
     said: u32,
+    /// The cyberware chord's right edge last handed to the crop.
+    chord_edge: f64,
 }
 impl Slots {
     /// What was moved put back as the game had it, and the row forgotten: its controller was replaced (the HUD's quick
@@ -273,16 +277,22 @@ impl Slots {
 /// On foot (HotkeysWidgetController): only horizontal inter-slot spacing between adjacent bottom-row slots
 /// (`gadget`, `cyberware`). Vertical left-column elements (`vehicleSlot`, `radioSlot`, `inkHorizontalPanelWidget4`)
 /// stay at their exact authored positions while their VR hints extend leftward into the padded window crop.
-const FOOT: &[(&str, f64)] = &[
-    ("gadget", GADGET_ROOM),
-    ("cyberware", CYBER_ROOM),
+const FOOT: &[(&str, Option<usize>, f64)] = &[
+    ("gadget", None, GADGET_ROOM),
+    ("cyberware", None, CYBER_ROOM),
 ];
 /// In a vehicle (HotkeyConsumableWidgetController): vertical left-column elements (`radioSlot`, `autodriveSlot`,
-/// `vehCustomizationSlot`, `container`) stay at their exact authored positions; hints extend leftward from them.
-const CAR: &[(&str, f64)] = &[];
+/// `vehCustomizationSlot`, `container`) stay at their exact authored positions while their hints extend leftward.
+/// Inside `container`, all three bottom-row slots share the name `HotkeyMainFlex` (0 = consumable, 1 = gadget,
+/// 2 = cyberware), so children 1 and 2 get the same inter-slot spacing as on foot to stop their VR chord hints
+/// from overlapping.
+const CAR: &[(&str, Option<usize>, f64)] = &[
+    ("container", Some(1), GADGET_ROOM),
+    ("container", Some(2), GADGET_ROOM),
+];
 /// The HUD's phone (NewHudPhoneGameController): phone slot and markers stay at their exact authored positions;
 /// hints extend leftward from the element into the padded window crop.
-const PHONE: &[(&str, f64)] = &[];
+const PHONE: &[(&str, Option<usize>, f64)] = &[];
 
 #[derive(Default)]
 struct State {
@@ -400,6 +410,67 @@ fn inside(w: &Handle, ancestor: &Handle) -> bool {
         at = h(&at, "GetParentWidget", &[]);
     }
     false
+}
+
+/// `w`'s right edge in `ancestor`'s layout (design units), at least `min_width` wide; None when no walk reaches it.
+fn right_edge_in(w: &Handle, ancestor: &Handle, min_width: f64) -> Option<f64> {
+    let mut c = w.clone();
+    let mut x = 0.0;
+    let mut width = None;
+    for _ in 0..12 {
+        let p = h(&c, "GetParentWidget", &[]);
+        if p.is_null() {
+            return None;
+        }
+        let pos = m::<[f32; 2]>(&p, "GetChildPosition", &[Value::Handle(&c)])?;
+        if width.is_none() {
+            let size = m::<[f32; 2]>(&p, "GetChildSize", &[Value::Handle(&c)])?;
+            width = Some(f64::from(size[0]).max(min_width));
+        }
+        x += f64::from(pos[0]);
+        if p.instance == ancestor.instance {
+            let right = x + width.unwrap_or(min_width);
+            return right.is_finite().then_some(right);
+        }
+        c = p;
+    }
+    None
+}
+/// Room kept right of the cyberware chord's measured edge.
+const CHORD_MARGIN: f64 = 8.0;
+/// The cyberware chord's right edge handed to the HUD entry's crop (hud_natives keeps it inside the crop); 0 when the
+/// chord is hidden.
+fn report_chord_edge(s: &mut Slots, root: &Handle) {
+    let info = h(root, "GetUserData", &[Value::U64(CName::hashed("inkHudEntryInfo").0)]);
+    if info.is_null() {
+        return;
+    }
+    let edge = match &s.cyber.chord {
+        Some(c) if m::<bool>(&c.canvas, "IsVisible", &[]).unwrap_or(false) => {
+            right_edge_in(&c.canvas, root, c.width).map(|e| (e + CHORD_MARGIN).ceil())
+        }
+        _ => None,
+    };
+    let edge = edge.unwrap_or(0.0);
+    let spread_room: f64 = s.spread.iter().map(|sp| sp.room).sum();
+    let spread_right = if spread_room > 0.0 {
+        (f64::from(size_of(root)[0]) + spread_room + CHORD_MARGIN).ceil()
+    } else {
+        0.0
+    };
+    let edge = edge.max(spread_right);
+    if (edge - s.chord_edge).abs() >= 0.5 {
+        s.chord_edge = edge;
+        if s.said < 40 {
+            s.said += 1;
+            cvr_host::log!(
+                "[hud-hints] the cyberware chord's right edge {:.0} in a root {:.0} wide\n",
+                edge,
+                size_of(root)[0]
+            );
+        }
+    }
+    crate::hud_natives::note_content_right(&info, edge as f32);
 }
 
 /// The HUD panels' scan found a controller (hud_panel.rs, once a second).
@@ -706,9 +777,17 @@ fn tint_prefixes(s: &State) {
 }
 
 // ---------------------------------------------------------------- the quick slots
+fn resolve_slot(root: &Handle, name: &str, child_index: Option<usize>) -> Handle {
+    let base = find(root, name, 4);
+    match child_index {
+        Some(i) => children(&base).into_iter().nth(i).unwrap_or_else(Handle::null),
+        None => base,
+    }
+}
+
 /// A row of quick slots on the pad: moved apart for the hints, and (when `has_cyber`) the cyberware's LB + RB shown as
 /// its own chord.
-fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str, has_cyber: bool) {
+fn quick_slots(s: &mut Slots, rooms: &[(&'static str, Option<usize>, f64)], probe: &str, has_cyber: bool) {
     let root = h(&s.controller, "GetRootWidget", &[]);
     if root.is_null() {
         return;
@@ -728,14 +807,14 @@ fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str, has_cy
     let pad = !native && !part.is_empty() && !part.starts_with("kb_") && !part.starts_with("mouse") && part != "None";
     // the row apart
     if pad && s.spread.is_empty() && !rooms.is_empty() {
-        for &(name, room) in rooms {
-            let w = find(&root, name, 3);
+        for &(name, child_index, room) in rooms {
+            let w = resolve_slot(&root, name, child_index);
             if w.is_null() {
                 continue;
             }
             let was = margins(&w);
             ink::margin(&w, f64::from(was[0]) + room, f64::from(was[1]), f64::from(was[2]), f64::from(was[3]));
-            s.spread.push(Spread { name, widget: w, was, room });
+            s.spread.push(Spread { name, child_index, widget: w, was, room });
         }
         s.check = 0;
         cvr_host::vlog!("[hud-hints] the quick slots' row drawn apart for the chords' hints ({} slots)\n", s.spread.len());
@@ -753,7 +832,7 @@ fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str, has_cy
     if pad && s.check >= 10 {
         s.check = 0;
         for sp in s.spread.iter_mut() {
-            let w = find(&root, sp.name, 3);
+            let w = resolve_slot(&root, sp.name, sp.child_index);
             if w.is_null() {
                 continue;
             }
@@ -780,6 +859,9 @@ fn quick_slots(s: &mut Slots, rooms: &[(&'static str, f64)], probe: &str, has_cy
     // the cyberware's chord in place of LB + RB
     if !has_cyber {
         return;
+    }
+    if s.check == 0 || (!pad && s.chord_edge != 0.0) {
+        report_chord_edge(s, &root);
     }
     let lbrb = s.cyber.lbrb.clone();
     if lbrb.is_null() {
