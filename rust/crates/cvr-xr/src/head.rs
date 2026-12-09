@@ -8,6 +8,7 @@
 use cvr_body::cmath::{acos, atan2, cos, exp, sin, sqrt};
 use cvr_body::xr::{nlerp_quat, rotate_vector, Quat, Vec3};
 use cvr_host::log;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::hands::{adaptive_follow, Pose};
@@ -37,7 +38,6 @@ extern "system" {
 #[cfg(not(test))]
 pub fn head_at(time: i64) -> Option<openxr_sys::Posef> {
     use openxr_sys as xr;
-    use std::sync::atomic::Ordering;
     use xr::Handle as _;
     let (view, local) = (crate::frame::VIEW_SPACE.load(Ordering::Acquire), crate::frame::LOCAL_SPACE.load(Ordering::Acquire));
     // SAFETY: the session's live spaces; a zeroed location with its type.
@@ -354,6 +354,20 @@ mod tests {
         Quat { x: 0.0, y: (yaw * 0.5).sin(), z: 0.0, w: (yaw * 0.5).cos() }
     }
     #[test]
+    fn every_recenter_gets_its_own_grace_window() {
+        let start = &TRANSIENT_LOSS_START_MS;
+        start.store(0, Ordering::Relaxed);
+        assert!(hold_through_loss(start, 1_000));
+        assert!(hold_through_loss(start, 1_000 + TRANSIENT_LOSS_GRACE_MS - 1));
+        assert!(!hold_through_loss(start, 1_000 + TRANSIENT_LOSS_GRACE_MS), "lost past the window");
+        // located again (the locate path clears it): a later recenter starts afresh
+        start.store(0, Ordering::Relaxed);
+        assert!(hold_through_loss(start, 60_000));
+        assert!(!hold_through_loss(start, 60_000 + TRANSIENT_LOSS_GRACE_MS));
+        start.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
     fn the_base_keeps_the_heading_and_drops_the_tilt() {
         // turned 0.7 rad and pitched down 0.4: the base is the 0.7 turn alone
         let yaw = yaw_quat(0.7);
@@ -404,6 +418,21 @@ mod tests {
 
 /// OpenXRManager's m_headFilterState: the adaptive head filter, XR frame thread only.
 static HEAD_FILTER: Mutex<PoseFilter> = Mutex::new(PoseFilter::NEW);
+/// When the head's current brief loss began (ms), 0 while located.
+static TRANSIENT_LOSS_START_MS: AtomicU64 = AtomicU64::new(0);
+/// How long a head lost through a native recenter keeps its last pose.
+const TRANSIENT_LOSS_GRACE_MS: u64 = 150;
+/// Whether a loss at `now` (ms) is still inside the grace window `start` began (starting it on the first loss).
+fn hold_through_loss(start: &AtomicU64, now: u64) -> bool {
+    let began = match start.load(Ordering::Relaxed) {
+        0 => {
+            start.store(now.max(1), Ordering::Relaxed);
+            now
+        }
+        began => began,
+    };
+    now >= began && now - began < TRANSIENT_LOSS_GRACE_MS
+}
 
 /// What FrameThreadMain hands the cycle's head locate.
 #[repr(C)]
@@ -457,7 +486,6 @@ extern "system" {
 #[cfg(not(test))]
 #[no_mangle]
 pub unsafe extern "C" fn cvr_xr_locate_cycle_head(input: *const CycleHeadIn, out: *mut CycleHead) {
-    use core::sync::atomic::Ordering;
     use openxr_sys as xr;
     use xr::Handle;
     // SAFETY: the caller's input and output.
@@ -512,25 +540,19 @@ pub unsafe extern "C" fn cvr_xr_locate_cycle_head(input: *const CycleHeadIn, out
         drop(guard);
         // During a native recenter / reference-space change, runtimes can return POSITION_VALID=0 for 1-3 cycles:
         // keep the last valid coherent_head across brief (<150 ms) glitches so VRIK/camera never drops frames.
-        static TRANSIENT_LOSS_START_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-        if out.reset_stable && crate::events::reference_space_change_recent(300) {
-            let now = crate::tracking::now_ms() as u64;
-            let start = TRANSIENT_LOSS_START_MS.load(Ordering::Relaxed);
-            let start = if start == 0 {
-                TRANSIENT_LOSS_START_MS.store(now.max(1), Ordering::Relaxed);
-                now
-            } else {
-                start
-            };
-            if now >= start && now - start < 150 {
-                return;
-            }
+        if out.reset_stable
+            && crate::events::reference_space_change_recent(300)
+            && hold_through_loss(&TRANSIENT_LOSS_START_MS, crate::tracking::now_ms() as u64)
+        {
+            return;
         }
         TRANSIENT_LOSS_START_MS.store(0, Ordering::Relaxed);
         HEAD_FILTER.lock().unwrap_or_else(|p| p.into_inner()).initialized = false;
         crate::tracking::cvr_xr_head_lost(out.reset_stable);
         return;
     }
+    // Located again: the next recenter gets its own grace window.
+    TRANSIENT_LOSS_START_MS.store(0, Ordering::Relaxed);
     let mut base = Pose::default();
     // SAFETY: plain poses.
     let base_reset = unsafe { crate::tracking::cvr_xr_take_base(&out.location, reset.gate.pending(), &mut base) };

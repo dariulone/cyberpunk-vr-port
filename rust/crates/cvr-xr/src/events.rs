@@ -129,13 +129,26 @@ pub fn reference_space_change_recent(window_ms: u64) -> bool {
     now >= last && now - last <= window_ms
 }
 
+/// A pending space change applies by this long after its event, whatever clock its `change_time` is on.
+const SPACE_CHANGE_TIMEOUT_MS: u64 = 500;
+
+/// Whether the space change pending for `target` applies now: `display_time` reached it, or the timeout since its
+/// event (`event_ms`) ran out.
+fn space_change_due(target: i64, display_time: i64, event_ms: u64, now_ms: u64) -> bool {
+    target != 0
+        && (display_time <= 0
+            || display_time >= target
+            || (event_ms != 0 && now_ms.saturating_sub(event_ms) >= SPACE_CHANGE_TIMEOUT_MS))
+}
+
 /// Apply a deferred native reference-space recenter once `display_time >= change_time` (coalesces bursts to 1 bump).
 pub fn apply_pending_reference_space_change(display_time: i64) {
     let target = PENDING_SPACE_CHANGE_NS.load(Ordering::Acquire);
     if target == 0 {
         return;
     }
-    if display_time <= 0 || display_time >= target {
+    let event_ms = LAST_SPACE_CHANGE_MS.load(Ordering::Acquire);
+    if space_change_due(target, display_time, event_ms, crate::tracking::now_ms() as u64) {
         if PENDING_SPACE_CHANGE_NS
             .compare_exchange(target, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -349,6 +362,21 @@ mod tests {
         let mut away = false;
         states.windows(2).filter(|w| on_session_state(&mut away, w[0], w[1])).count()
     }
+    #[test]
+    fn a_pending_space_change_applies_at_its_time_or_the_timeout() {
+        let (target, event) = (5_000_000_000i64, 10_000u64);
+        assert!(!space_change_due(0, 9_000_000_000, event, event + 10_000), "nothing pending");
+        assert!(!space_change_due(target, 4_000_000_000, event, event + 100));
+        assert!(space_change_due(target, target, event, event));
+        assert!(space_change_due(target, 0, event, event), "no display time yet");
+        // a change_time on another clock never reached: the timeout applies it
+        let far = i64::MAX - 1;
+        assert!(!space_change_due(far, target, event, event + SPACE_CHANGE_TIMEOUT_MS - 1));
+        assert!(space_change_due(far, target, event, event + SPACE_CHANGE_TIMEOUT_MS));
+        assert!(!space_change_due(far, target, 0, u64::MAX), "no event time: no timeout");
+        assert!(!space_change_due(far, target, event, event - 1), "a clock behind the event");
+    }
+
     #[test]
     fn presence_recenters_as_the_header_asserts() {
         use xr::SessionState as S;
