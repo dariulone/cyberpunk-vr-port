@@ -33,7 +33,12 @@ fn classify_controller_profile(path: &str) -> u32 {
         4
     } else if p.contains("bytedance/pico") || p.contains("pico") {
         5
-    } else if p.contains("steam_frame") || p.contains("deckard") || p.contains("roy") {
+    } else if p.contains("valve/frame_controller")
+        || p.contains("frame_controller_valve")
+        || p.contains("steam_frame")
+        || p.contains("deckard")
+        || p.contains("roy")
+    {
         6
     } else if p.contains("khr/simple") {
         7
@@ -356,5 +361,17 @@ mod tests {
         assert_eq!(count(&[S::FOCUSED, S::VISIBLE, S::FOCUSED]), 0, "dashboard");
         assert_eq!(count(&[S::FOCUSED, S::VISIBLE, S::SYNCHRONIZED, S::VISIBLE, S::FOCUSED]), 1, "off and on");
         assert_eq!(count(&[S::FOCUSED, S::SYNCHRONIZED, S::FOCUSED, S::SYNCHRONIZED, S::FOCUSED]), 2, "twice");
+    }
+
+    #[test]
+    fn classifies_steam_frame_and_standard_profiles() {
+        assert_eq!(classify_controller_profile("/interaction_profiles/oculus/touch_controller"), 1);
+        assert_eq!(classify_controller_profile("/interaction_profiles/valve/index_controller"), 2);
+        assert_eq!(classify_controller_profile("/interaction_profiles/htc/vive_controller"), 3);
+        assert_eq!(classify_controller_profile("/interaction_profiles/microsoft/motion_controller"), 4);
+        assert_eq!(classify_controller_profile("/interaction_profiles/bytedance/pico4_controller"), 5);
+        assert_eq!(classify_controller_profile("/interaction_profiles/valve/frame_controller_valve"), 6);
+        assert_eq!(classify_controller_profile("/interaction_profiles/khr/simple_controller"), 7);
+        assert_eq!(classify_controller_profile("unbound"), 0);
     }
 }
