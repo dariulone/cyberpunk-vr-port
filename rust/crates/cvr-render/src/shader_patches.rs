@@ -304,6 +304,9 @@ mod ssr_tests {
         assert_eq!(FOLDERS[AMBIENT_EYE].0, "stereo_ambient_eye");
     }
 }
+/// Serialises the tests that move ES_GENERATION or attach a counters table.
+#[cfg(test)]
+static TEST_GLOBALS: Mutex<()> = Mutex::new(());
 /// Groups 10..=14 only make sense under engine stereo.
 fn stereo_only(group: usize) -> bool {
     (10..=14).contains(&group)
@@ -1099,10 +1102,11 @@ pub(crate) fn register_patch(original: &ID3D12PipelineState, patch: PatchRef, cr
         queue_twin(TwinJob::Fixed { entry: entry.new_ref(), container: &patch.fallback, group, drop_description: false });
     }
 }
-/// Bind: the pipeline to bind for `pso` in view `side`.
+/// Bind: the pipeline to bind for `pso` in view `side`. Neither eye (the scope's `vr_optics_feed`) keeps the original:
+/// every twin assumes an eye's projection or the side-by-side frame.
 pub fn bind(pso: &ID3D12PipelineState, side: i32) -> *mut c_void {
     let raw = pso.as_raw();
-    if REGISTERED.load(Ordering::Relaxed) == 0 {
+    if side < 0 || REGISTERED.load(Ordering::Relaxed) == 0 {
         return raw;
     }
     let addr = raw as usize;
@@ -1445,5 +1449,68 @@ mod tests {
         // Bloom filter never produces false negatives.
         bloom_insert(pso_a);
         assert!(bloom_may_contain(pso_a));
+    }
+
+    #[test]
+    fn neither_eye_never_binds_a_twin() {
+        static ON: AtomicU32 = AtomicU32::new(1);
+        static SINK32: AtomicU32 = AtomicU32::new(0);
+        static SINK64: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn stereo_on() -> bool {
+            true
+        }
+        extern "C" fn no_menu() -> i32 {
+            0
+        }
+        struct Table(Counters);
+        // SAFETY: the pointers name the statics above.
+        unsafe impl Sync for Table {}
+        static TABLE: Table = Table(Counters {
+            hidden_area_enabled: &ON,
+            census: &SINK32,
+            census_recording: &SINK32,
+            census_pipelines: &SINK64,
+            census_log: core::ptr::null_mut(),
+            census_log_len: 0,
+            ham_patch: &ON,
+            ham_loaded: &SINK32,
+            ham_registered: &SINK32,
+            ham_built: &SINK32,
+            ham_failed: &SINK32,
+            ham_binds: &SINK64,
+            groups: [GroupCounters { enabled: &ON, loaded: &SINK32, built: &SINK32, failed: &SINK32, binds: &SINK64 }; GROUPS],
+        });
+        let _g = lock(&TEST_GLOBALS);
+        // Back to the detached table and an empty fast table, even when an assertion fails.
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for n in 1..=4 {
+                    FAST_FIXED.remove(0x0000_7FF0_0000_0000usize + n * 0x1000);
+                }
+                // SAFETY: detaching.
+                unsafe { cvr_shader_patches_attach(core::ptr::null(), None, None) };
+            }
+        }
+        let _restore = Restore;
+        // SAFETY: a table alive for the process.
+        unsafe { cvr_shader_patches_attach(&TABLE.0, Some(stereo_on), Some(no_menu)) };
+        REGISTERED.fetch_add(1, Ordering::Relaxed);
+        let at = |n: usize| (0x0000_7FF0_0000_0000usize + n * 0x1000) as *mut c_void;
+        let bind_at = |pso: *mut c_void, side: i32| {
+            // SAFETY: never dereferenced: every path here is answered from the fast table.
+            let p = unsafe { ID3D12PipelineState::from_raw_borrowed(&pso) }.unwrap();
+            bind(p, side)
+        };
+
+        // fixed twins cached in the fast table: a stereo-only group, stereo_merge, stereo_rt and asym
+        for (n, group) in [(1, 12), (2, 8), (3, STEREO_RT), (4, 0)] {
+            let (pso, twin) = (at(n), at(n + 0x100));
+            bloom_insert(pso as usize);
+            FAST_FIXED.insert(pso as usize, twin, group);
+            assert_eq!(bind_at(pso, 0), twin, "group {group} eye 0");
+            assert_eq!(bind_at(pso, 1), twin, "group {group} eye 1");
+            assert_eq!(bind_at(pso, -1), pso, "group {group} neither eye");
+        }
     }
 }

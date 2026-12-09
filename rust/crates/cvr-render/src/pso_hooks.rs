@@ -402,7 +402,7 @@ pub unsafe fn create_stream(device: *mut c_void, desc: *const Desc, riid: *const
         if let (Some(ps), Some(vs)) = (s.at(s.offsets.ps), s.at(s.offsets.vs)) {
             if sight_target(&ps, &vs) {
                 let (sight_ps, sight_vs) = (blob(0).map(bytecode).unwrap_or_default(), blob(1).map(bytecode).unwrap_or_default());
-                let substituted = Stream { bytes: s.with(&[(s.offsets.ps, sight_ps), (s.offsets.vs, sight_vs)], false), offsets: PipelineStreamOffsets { ..s.offsets } };
+                let substituted = Stream { bytes: s.with(&[(s.offsets.ps, sight_ps), (s.offsets.vs, sight_vs)], true), offsets: PipelineStreamOffsets { ..s.offsets } };
                 let mut copy = substituted.bytes.clone();
                 let hr = call(&local(&mut copy), out);
                 cvr_gpu::dxil::witness(sight_ps.pShaderBytecode, hr.is_ok());
@@ -580,6 +580,7 @@ pub unsafe fn create_graphics(device: *mut c_void, desc: *const Graphics, riid: 
             let mut sight = copy_graphics(d);
             sight.PS = blob(0).map(bytecode).unwrap_or_default();
             sight.VS = blob(1).map(bytecode).unwrap_or_default();
+            sight.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
             let hr = call(&*sight, out);
             if hr.is_ok() {
                 bump!(CyberpunkVR_DebugSightSwaps);

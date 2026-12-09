@@ -792,14 +792,12 @@ pub unsafe extern "C" fn cvr_optics_camera_barriers(
     }
     for i in 0..count as usize {
         let b = &*barriers.add(i);
-        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
-            || b.Flags.0 & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 != 0
-        {
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
             continue;
         }
         let t = &b.Anonymous.Transition;
         let resource: usize = core::mem::transmute_copy(&t.pResource);
-        let after = t.StateAfter.0 as u32;
+        let after = barrier_after(b.Flags.0 as u32, t.StateAfter.0 as u32);
         if in_node {
             NODE.with(|n| {
                 let mut n = n.borrow_mut();
@@ -837,6 +835,14 @@ pub unsafe extern "C" fn cvr_optics_camera_barriers(
                 matched as i32
             );
         }
+    }
+}
+/// The state a transition leaves: unknown while a split barrier is in flight (BEGIN_ONLY until its END_ONLY).
+fn barrier_after(flags: u32, after: u32) -> u32 {
+    if flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 as u32 != 0 {
+        UNKNOWN
+    } else {
+        after
     }
 }
 #[no_mangle]
@@ -898,5 +904,19 @@ pub unsafe extern "C" fn cvr_optics_camera_execute(
             lists.add(start as usize),
             execute,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_split_barrier_leaves_the_state_unknown_until_it_ends() {
+        let rt = D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32;
+        let srv = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32;
+        assert_eq!(barrier_after(D3D12_RESOURCE_BARRIER_FLAG_NONE.0 as u32, rt), rt);
+        assert_eq!(barrier_after(D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 as u32, srv), UNKNOWN);
+        assert_eq!(barrier_after(D3D12_RESOURCE_BARRIER_FLAG_END_ONLY.0 as u32, srv), srv);
     }
 }
