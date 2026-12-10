@@ -35,6 +35,14 @@ pub const SSR_BLOCK_BYTES: u32 = 656;
 pub const SSR_MERGE_BYTES: u32 = 704;
 pub const SSR_FOVEATED_BYTES: u32 = 720;
 pub const SSR_FOVEATED_TAG_HI24: u32 = 0x4653_5200; // "FSR\0"
+pub const NRD_RELAX_PREPASS_BYTES: u32 = 704;
+pub const NRD_RELAX_ATROUS_BYTES: u32 = 712;
+pub const NRD_RELAX_FOVEATED_BYTES: u32 = 736;
+/// C++ sizeof(RaytracingCommonConstants) uploaded via CbUpload (0xCF0 = 3312 B, 16B-aligned from 3300 B DXIL layout).
+pub const RT_COMMON_BYTES: u32 = 3312;
+pub const RT_COMMON_LEGACY_BYTES: u32 = 3300;
+pub const RT_COMMON_FOVEATED_BYTES: u32 = 3328;
+pub const RT_FOVEATED_TAG_HI24: u32 = 0x4652_5400; // "FRT\0"
 pub const AO_BLOCK_MAX: u32 = 1024;
 pub const EXPO_CENTRE_TAG: u32 = 0x4173_4531;
 pub const EXPO_BLOCK_MAX: u32 = 256;
@@ -59,6 +67,26 @@ pub static CyberpunkVR_DebugFoveatedLightUploads: AtomicU64 = AtomicU64::new(0);
 pub static CyberpunkVR_FoveatedSsrMode: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 pub static CyberpunkVR_DebugFoveatedSsrUploads: AtomicU64 = AtomicU64::new(0);
+
+/// Live switch for foveated NRD ReLAX RT denoiser passes in RayTracingFilterOutput (cb6[45]):
+/// 0 = off, 1 = balanced (outer PrePass skip + outer A-Trous step>=4 skip + mid 4-tap cardinal),
+/// 2 = high (mid+outer PrePass skip + outer all A-Trous skip + mid step>=4 skip).
+#[no_mangle]
+pub static CyberpunkVR_FoveatedRtFilterMode: AtomicU32 = AtomicU32::new(0);
+#[no_mangle]
+pub static CyberpunkVR_DebugFoveatedRtFilterUploads: AtomicU64 = AtomicU64::new(0);
+
+/// Live switch for foveated DXR RayGens & FilterRayTracedLocalShadow via gCommonConstants[207]:
+/// 0 = off (bit-exact native), 1 = balanced, 2 = high.
+#[no_mangle]
+pub static CyberpunkVR_FoveatedRtTraceMode: AtomicU32 = AtomicU32::new(0);
+/// Live switch: 1 = align RT/ReLAX foveation `[r_in, r_out]` to the circumscribed radius of the active
+/// Foveated DLSS/FSR sharp box so 100% of the sharp box (including all 4 corners) stays native 1x1 (default);
+/// 0 = fixed `[0.22, 0.36]`.
+#[no_mangle]
+pub static CyberpunkVR_FoveatedRtTighten: AtomicU32 = AtomicU32::new(1);
+#[no_mangle]
+pub static CyberpunkVR_DebugFoveatedRtTraceUploads: AtomicU64 = AtomicU64::new(0);
 
 /// The exports.
 #[repr(C)]
@@ -324,6 +352,8 @@ fn pack_foveation_row(
 static AO_FOVEATION_EVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static LIGHT_BUF_FOVEATION_EVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static SSR_FOVEATION_EVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static RT_FILTER_FOVEATION_EVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static RT_TRACE_FOVEATION_EVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// True once foveated AO has been enabled in this process (avoids lock + CB growth while default-off, while still
 /// clearing stale magic tags if toggled back to 0 live).
@@ -349,6 +379,22 @@ pub fn ssr_foveation_active() -> bool {
         true
     } else {
         SSR_FOVEATION_EVER.load(Ordering::Relaxed)
+    }
+}
+pub fn rt_filter_foveation_active() -> bool {
+    if CyberpunkVR_FoveatedRtFilterMode.load(Ordering::Relaxed) != 0 {
+        RT_FILTER_FOVEATION_EVER.store(true, Ordering::Relaxed);
+        true
+    } else {
+        RT_FILTER_FOVEATION_EVER.load(Ordering::Relaxed)
+    }
+}
+pub fn rt_trace_foveation_active() -> bool {
+    if CyberpunkVR_FoveatedRtTraceMode.load(Ordering::Relaxed) != 0 {
+        RT_TRACE_FOVEATION_EVER.store(true, Ordering::Relaxed);
+        true
+    } else {
+        RT_TRACE_FOVEATION_EVER.load(Ordering::Relaxed)
     }
 }
 
@@ -589,6 +635,364 @@ pub unsafe fn ssr_foveation_write(
     }
     let ship = unsafe { ssr_foveation_extend(out, size, side) };
     (ship == SSR_FOVEATED_BYTES).then_some(ship)
+}
+
+#[cfg(feature = "rust-build")]
+fn rt_eye_asym_sums() -> Option<[f32; 2]> {
+    let w = crate::eye_windows::eye_windows(true)?;
+    Some([w[0].l + w[0].r, w[1].l + w[1].r])
+}
+#[cfg(not(feature = "rust-build"))]
+fn rt_eye_asym_sums() -> Option<[f32; 2]> {
+    None
+}
+
+fn read_f32_le(buf: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4]))
+}
+
+/// Pure packer for foveated NRD ReLAX (`RayTracingFilterOutput`) cb6[45] (bytes 720..735).
+///
+/// Accepts `size == 704` (PrePass) or `size == 712` (A-Trous), zeroes bytes `size..720`, and packs:
+///   cb6[45].x = pack_unorm16(gaze_u, gaze_v) for this eye
+///   cb6[45].y = pack_unorm16(r_in, r_out)
+///   cb6[45].z = RT_FOVEATED_TAG_HI24 | effective_mode
+///   cb6[45].w = 0
+///
+/// Under `engine_stereo`, NRD dispatches Eye 0 and Eye 1 sequentially under `side == 0`; we identify
+/// which eye a block belongs to directly from `dot(cb6[19].xyz, cb6[17].xyz)` (`dot(gFrustumForward, gFrustumRight)`),
+/// whose sign equals `sign(l + r)` for asymmetric VR projections.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rt_filter_foveation_pack_row45(
+    out: &mut [u8],
+    size: u32,
+    side: i32,
+    main_is_right: bool,
+    engine_stereo_on: bool,
+    engine_stereo_rendering: bool,
+    eye_asym_sums: Option<[f32; 2]>,
+    mode: u32,
+    left_uv: [f32; 2],
+    right_uv: [f32; 2],
+    radii: [f32; 2],
+) -> u32 {
+    if (size != NRD_RELAX_PREPASS_BYTES && size != NRD_RELAX_ATROUS_BYTES)
+        || out.len() < NRD_RELAX_FOVEATED_BYTES as usize
+    {
+        return size;
+    }
+    let row = 45 * 16; // byte 720
+    out[size as usize..row].fill(0);
+    let effective_mode = if side != 0 && side != 1 {
+        0
+    } else if engine_stereo_on && (!engine_stereo_rendering || side != 0) {
+        0
+    } else {
+        mode.min(2)
+    };
+    if effective_mode == 0 {
+        put_u32(out, row, 0);
+        put_u32(out, row + 4, 0);
+        put_u32(out, row + 8, RT_FOVEATED_TAG_HI24);
+        put_u32(out, row + 12, 0);
+        return NRD_RELAX_FOVEATED_BYTES;
+    }
+    let gaze_uv = if engine_stereo_on {
+        // cb6[17].xyz = gFrustumRight (bytes 272..283), cb6[19].xyz = gFrustumForward (bytes 304..315).
+        let rx = read_f32_le(out, 17 * 16);
+        let ry = read_f32_le(out, 17 * 16 + 4);
+        let rz = read_f32_le(out, 17 * 16 + 8);
+        let fx = read_f32_le(out, 19 * 16);
+        let fy = read_f32_le(out, 19 * 16 + 4);
+        let fz = read_f32_le(out, 19 * 16 + 8);
+        let asym = fx * rx + fy * ry + fz * rz;
+        if let Some([l_sum, r_sum]) = eye_asym_sums {
+            if l_sum * r_sum < -1e-6 && asym.is_finite() && asym.abs() > 1e-4 {
+                if (asym < 0.0) == (l_sum < 0.0) { left_uv } else { right_uv }
+            } else {
+                [(left_uv[0] + right_uv[0]) * 0.5, (left_uv[1] + right_uv[1]) * 0.5]
+            }
+        } else if asym.is_finite() && asym.abs() > 1e-4 {
+            // Default Quest/OpenXR asymmetric convention: left eye wider temporally -> l+r < 0 -> dot < 0.
+            if asym < 0.0 { left_uv } else { right_uv }
+        } else {
+            [(left_uv[0] + right_uv[0]) * 0.5, (left_uv[1] + right_uv[1]) * 0.5]
+        }
+    } else if (side == 0) == main_is_right {
+        right_uv
+    } else {
+        left_uv
+    };
+    put_u32(out, row, pack_unorm16_pair(gaze_uv[0], gaze_uv[1]));
+    put_u32(out, row + 4, pack_unorm16_pair(radii[0], radii[1]));
+    put_u32(out, row + 8, RT_FOVEATED_TAG_HI24 | effective_mode);
+    put_u32(out, row + 12, 0);
+    NRD_RELAX_FOVEATED_BYTES
+}
+
+/// Selects the active Foveated DLSS or Foveated FSR sharp region (DLSS takes priority when active).
+fn rt_select_foveation_region(
+    dlss: crate::foveated::Settings,
+    shared: crate::foveated::Settings,
+    fsr_active: bool,
+) -> Option<crate::foveated::Settings> {
+    if crate::foveated::enabled(dlss) {
+        Some(dlss)
+    } else if fsr_active {
+        Some(shared)
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "rust-build")]
+fn rt_foveated_fsr_active() -> bool {
+    crate::foveated_fsr::mode() != 0
+}
+#[cfg(not(feature = "rust-build"))]
+fn rt_foveated_fsr_active() -> bool {
+    false
+}
+
+fn rt_active_foveation_region() -> Option<crate::foveated::Settings> {
+    rt_select_foveation_region(
+        crate::foveated::cvr_foveated_get_applied_settings(),
+        crate::foveated::cvr_foveated_get_settings(),
+        rt_foveated_fsr_active(),
+    )
+}
+
+fn rt_fixed_region_center(axis: [f32; 2], s: crate::foveated::Settings) -> [f32; 2] {
+    let s = crate::foveated::normalize(s);
+    let half_w = (s.width_percent * 0.005).min(0.5);
+    let half_h = (s.height_percent * 0.005).min(0.5);
+    [
+        (axis[0] + s.offset_x_percent * 0.01).clamp(half_w, 1.0 - half_w),
+        (axis[1] + s.offset_y_percent * 0.01).clamp(half_h, 1.0 - half_h),
+    ]
+}
+
+fn resolve_rt_foveation_uvs(skip: bool) -> ([f32; 2], [f32; 2]) {
+    if skip {
+        return ([0.5, 0.5], [0.5, 0.5]);
+    }
+    let base = [crate::foveated::eye_axis(0), crate::foveated::eye_axis(1)];
+    if let Some(region) = rt_active_foveation_region() {
+        let s = crate::foveated::normalize(region);
+        let resolved = crate::eye_gaze::resolve_eye_centers(
+            base,
+            s.width_percent,
+            s.height_percent,
+            s.offset_x_percent,
+            s.offset_y_percent,
+        );
+        (
+            resolved[0].unwrap_or_else(|| rt_fixed_region_center(base[0], s)),
+            resolved[1].unwrap_or_else(|| rt_fixed_region_center(base[1], s)),
+        )
+    } else {
+        let resolved = crate::eye_gaze::resolve_eye_centers(base, 20.0, 20.0, 0.0, 0.0);
+        (resolved[0].unwrap_or(base[0]), resolved[1].unwrap_or(base[1]))
+    }
+}
+
+/// Computes Euclidean `[r_in, r_out]` UV radii for foveated RT shaders (`cb6[45]` ReLAX & `cb6[207]` DXR).
+/// When `tighten` is enabled and a Foveated DLSS/FSR sharp region is active, `r_in` matches the circumscribed
+/// half-diagonal `0.005 * hypot(W, H)` of the sharp box so 100% of the sharp box (including all 4 corners) stays
+/// native 1x1, preserving the fallback transition ring width `fallback[1] - fallback[0]` outside the box.
+pub fn rt_foveation_radii(
+    tighten: bool,
+    region: Option<crate::foveated::Settings>,
+    fallback: [f32; 2],
+) -> [f32; 2] {
+    let Some(s) = region.filter(|_| tighten) else {
+        return fallback;
+    };
+    let s = crate::foveated::normalize(s);
+    let half_diag = 0.005 * s.width_percent.hypot(s.height_percent);
+    let span = (fallback[1] - fallback[0]).max(0.08);
+    let r_in = half_diag.clamp(0.16, 0.75);
+    let r_out = (r_in + span).min(0.95);
+    [r_in, r_out]
+}
+
+/// Copies a 704- or 712-byte NRD ReLAX cb6 upload into `out` and extends it to 736 bytes with live gaze/radii/mode in cb6[45].
+///
+/// # Safety
+/// `src` points to `size` bytes; `out` has room for at least `NRD_RELAX_FOVEATED_BYTES` (736) bytes.
+pub unsafe fn rt_filter_foveation_write(
+    size: u32,
+    src: *const u8,
+    out: *mut u8,
+    side: i32,
+) -> Option<u32> {
+    if (size != NRD_RELAX_PREPASS_BYTES && size != NRD_RELAX_ATROUS_BYTES)
+        || src.is_null()
+        || out.is_null()
+    {
+        return None;
+    }
+    // SAFETY: caller provides a 736-byte aligned buffer.
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, NRD_RELAX_FOVEATED_BYTES as usize) };
+    if !code::read_bytes(src as usize, &mut buf[..size as usize]) {
+        return None;
+    }
+    let mode = CyberpunkVR_FoveatedRtFilterMode.load(Ordering::Relaxed).min(2);
+    let engine_stereo_on = engine_stereo::enabled();
+    let engine_stereo_rendering = engine_stereo::rendering();
+    let skip_gaze = mode == 0
+        || (side != 0 && side != 1)
+        || (engine_stereo_on && (!engine_stereo_rendering || side != 0));
+    let (left_uv, right_uv) = resolve_rt_foveation_uvs(skip_gaze);
+    let radii = if skip_gaze {
+        [0.22, 0.36]
+    } else {
+        rt_foveation_radii(
+            CyberpunkVR_FoveatedRtTighten.load(Ordering::Relaxed) != 0,
+            rt_active_foveation_region(),
+            [0.22, 0.36],
+        )
+    };
+    let eye_asym = if !skip_gaze && engine_stereo_on {
+        rt_eye_asym_sums()
+    } else {
+        None
+    };
+    let ship = rt_filter_foveation_pack_row45(
+        buf,
+        size,
+        side,
+        main_is_right_eye(),
+        engine_stereo_on,
+        engine_stereo_rendering,
+        eye_asym,
+        mode,
+        left_uv,
+        right_uv,
+        radii,
+    );
+    if ship == NRD_RELAX_FOVEATED_BYTES {
+        CyberpunkVR_DebugFoveatedRtFilterUploads.fetch_add(1, Ordering::Relaxed);
+        Some(ship)
+    } else {
+        None
+    }
+}
+
+/// Pure packer for foveated DXR RayGens & FilterRayTracedLocalShadow via gCommonConstants[207] (bytes 3312..3327).
+///
+/// Accepts `size == 3312` (the engine's 0xCF0-byte CbUpload size) or `3300` (DXIL layout size), preserves bytes
+/// `0..size` (including `cb6[206].x` at `3296..3299`), zeroes any gap `size..3312`, and packs:
+///   cb6[207].x = pack_unorm16(gaze_u, gaze_v) for this eye (`cb6[204].w == 1` left, `2` right under engine_stereo)
+///   cb6[207].y = pack_unorm16(r_in, r_out)
+///   cb6[207].z = RT_FOVEATED_TAG_HI24 | effective_mode
+///   cb6[207].w = 0 (reserved)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rt_trace_foveation_pack_row207(
+    out: &mut [u8],
+    size: u32,
+    side: i32,
+    main_is_right: bool,
+    engine_stereo_on: bool,
+    engine_stereo_rendering: bool,
+    mode: u32,
+    left_uv: [f32; 2],
+    right_uv: [f32; 2],
+    radii: [f32; 2],
+) -> u32 {
+    if (size != RT_COMMON_BYTES && size != RT_COMMON_LEGACY_BYTES)
+        || out.len() < RT_COMMON_FOVEATED_BYTES as usize
+    {
+        return size;
+    }
+    let row = 207 * 16; // byte 3312
+    out[size as usize..row].fill(0);
+    let effective_mode = if side != 0 && side != 1 {
+        0
+    } else if engine_stereo_on && (!engine_stereo_rendering || side != 0) {
+        0
+    } else {
+        mode.min(2)
+    };
+    if effective_mode == 0 {
+        put_u32(out, row, 0);
+        put_u32(out, row + 4, 0);
+        put_u32(out, row + 8, RT_FOVEATED_TAG_HI24);
+        put_u32(out, row + 12, 0);
+        return RT_COMMON_FOVEATED_BYTES;
+    }
+    let gaze_uv = if engine_stereo_on {
+        // gCommonConstants row 204.w (bytes 3276..3279): 1 = left eye, 2 = right eye.
+        let eye_id = u32::from_le_bytes(out[204 * 16 + 12..204 * 16 + 16].try_into().unwrap_or([0; 4]));
+        match eye_id {
+            1 => left_uv,
+            2 => right_uv,
+            _ => [(left_uv[0] + right_uv[0]) * 0.5, (left_uv[1] + right_uv[1]) * 0.5],
+        }
+    } else if (side == 0) == main_is_right {
+        right_uv
+    } else {
+        left_uv
+    };
+    put_u32(out, row, pack_unorm16_pair(gaze_uv[0], gaze_uv[1]));
+    put_u32(out, row + 4, pack_unorm16_pair(radii[0], radii[1]));
+    put_u32(out, row + 8, RT_FOVEATED_TAG_HI24 | effective_mode);
+    put_u32(out, row + 12, 0);
+    RT_COMMON_FOVEATED_BYTES
+}
+
+/// Copies a 3312-byte (or 3300-byte) gCommonConstants cb6 upload into `out` and extends it to 3328 bytes with live gaze/radii/mode in cb6[207].
+///
+/// # Safety
+/// `src` points to `size` bytes; `out` has room for at least `RT_COMMON_FOVEATED_BYTES` (3328) bytes.
+pub unsafe fn rt_trace_foveation_write(
+    size: u32,
+    src: *const u8,
+    out: *mut u8,
+    side: i32,
+) -> Option<u32> {
+    if (size != RT_COMMON_BYTES && size != RT_COMMON_LEGACY_BYTES) || src.is_null() || out.is_null() {
+        return None;
+    }
+    // SAFETY: caller provides a 3328-byte aligned buffer.
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, RT_COMMON_FOVEATED_BYTES as usize) };
+    if !code::read_bytes(src as usize, &mut buf[..size as usize]) {
+        return None;
+    }
+    let mode = CyberpunkVR_FoveatedRtTraceMode.load(Ordering::Relaxed).min(2);
+    let engine_stereo_on = engine_stereo::enabled();
+    let engine_stereo_rendering = engine_stereo::rendering();
+    let skip_gaze = mode == 0
+        || (side != 0 && side != 1)
+        || (engine_stereo_on && (!engine_stereo_rendering || side != 0));
+    let (left_uv, right_uv) = resolve_rt_foveation_uvs(skip_gaze);
+    let radii = if skip_gaze {
+        [0.22, 0.36]
+    } else {
+        rt_foveation_radii(
+            CyberpunkVR_FoveatedRtTighten.load(Ordering::Relaxed) != 0,
+            rt_active_foveation_region(),
+            [0.22, 0.36],
+        )
+    };
+    let ship = rt_trace_foveation_pack_row207(
+        buf,
+        size,
+        side,
+        main_is_right_eye(),
+        engine_stereo_on,
+        engine_stereo_rendering,
+        mode,
+        left_uv,
+        right_uv,
+        radii,
+    );
+    if ship == RT_COMMON_FOVEATED_BYTES {
+        CyberpunkVR_DebugFoveatedRtTraceUploads.fetch_add(1, Ordering::Relaxed);
+        Some(ship)
+    } else {
+        None
+    }
 }
 
 /// expo_centre_write: true with the block to ship in `out` and its size in `ship`.
@@ -1547,5 +1951,153 @@ mod tests {
             ssr_foveation_pack_row44(&mut buf, 512, 0, true, true, true, 2, [0.5, 0.5], [0.5, 0.5], [0.22, 0.36]),
             512
         );
+    }
+
+    #[test]
+    fn rt_filter_foveation_row45_detects_eye_from_frustum_and_packs_modes() {
+        let mut buf = vec![0u8; NRD_RELAX_FOVEATED_BYTES as usize];
+        let set_vec3 = |b: &mut [u8], row: usize, v: [f32; 3]| {
+            for (i, f) in v.into_iter().enumerate() {
+                b[row * 16 + i * 4..row * 16 + i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+            }
+        };
+        let r45 = |b: &[u8], off: usize| u32::from_ne_bytes(b[720 + off..724 + off].try_into().unwrap());
+
+        // Asymmetric Quest-like frustum: left eye l+r < 0 => dot(fwd, right) < 0.
+        set_vec3(&mut buf, 17, [1.0, 0.0, 0.0]);
+        set_vec3(&mut buf, 19, [-0.15, 0.0, 1.0]);
+        buf[704..720].fill(0xEE);
+        let ship = rt_filter_foveation_pack_row45(
+            &mut buf, NRD_RELAX_PREPASS_BYTES, 0, true, true, true, Some([-0.3, 0.3]), 99,
+            [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+        );
+        assert_eq!(ship, NRD_RELAX_FOVEATED_BYTES);
+        assert!(buf[704..720].iter().all(|&b| b == 0));
+        assert_eq!(r45(&buf, 0), pack_unorm16_pair(0.62, 0.41));
+        assert_eq!(r45(&buf, 4), pack_unorm16_pair(0.22, 0.36));
+        assert_eq!(r45(&buf, 8), RT_FOVEATED_TAG_HI24 | 2);
+        assert_eq!(r45(&buf, 12), 0);
+
+        // Right eye (712B A-Trous): dot(fwd, right) > 0, bytes 704..711 preserved, 712..719 zeroed.
+        set_vec3(&mut buf, 19, [0.15, 0.0, 1.0]);
+        buf[704..712].fill(0x55);
+        buf[712..720].fill(0xEE);
+        let ship = rt_filter_foveation_pack_row45(
+            &mut buf, NRD_RELAX_ATROUS_BYTES, 0, true, true, true, Some([-0.3, 0.3]), 1,
+            [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+        );
+        assert_eq!(ship, NRD_RELAX_FOVEATED_BYTES);
+        assert!(buf[704..712].iter().all(|&b| b == 0x55));
+        assert!(buf[712..720].iter().all(|&b| b == 0));
+        assert_eq!(r45(&buf, 0), pack_unorm16_pair(0.38, 0.41));
+        assert_eq!(r45(&buf, 8), RT_FOVEATED_TAG_HI24 | 1);
+
+        // Symmetric projection (dot == 0): averages left and right gaze UV.
+        set_vec3(&mut buf, 19, [0.0, 0.0, 1.0]);
+        let _ = rt_filter_foveation_pack_row45(
+            &mut buf, NRD_RELAX_PREPASS_BYTES, 0, true, true, true, Some([0.0, 0.0]), 2,
+            [0.40, 0.42], [0.60, 0.58], [0.22, 0.36],
+        );
+        assert_eq!(r45(&buf, 0), pack_unorm16_pair(0.50, 0.50));
+
+        // Scope/mirror (side == -1) or mode 0 forces effective_mode = 0.
+        let _ = rt_filter_foveation_pack_row45(
+            &mut buf, NRD_RELAX_PREPASS_BYTES, -1, true, true, true, Some([-0.3, 0.3]), 2,
+            [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+        );
+        assert_eq!(r45(&buf, 0), 0);
+        assert_eq!(r45(&buf, 8), RT_FOVEATED_TAG_HI24);
+
+        // Wrong size: untouched.
+        assert_eq!(
+            rt_filter_foveation_pack_row45(
+                &mut buf, 516, 0, true, true, true, None, 2, [0.5, 0.5], [0.5, 0.5], [0.22, 0.36]
+            ),
+            516
+        );
+    }
+
+    #[test]
+    fn rt_trace_foveation_row207_selects_eye_and_preserves_row206x() {
+        let mut buf = vec![0u8; RT_COMMON_FOVEATED_BYTES as usize];
+        let r207 = |b: &[u8], off: usize| u32::from_le_bytes(b[3312 + off..3316 + off].try_into().unwrap());
+        buf[3296..3300].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        buf[3300..3312].fill(0xEE);
+        buf[204 * 16 + 12..204 * 16 + 16].copy_from_slice(&1u32.to_le_bytes());
+        let ship = rt_trace_foveation_pack_row207(
+            &mut buf, RT_COMMON_LEGACY_BYTES, 0, true, true, true, 99, [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+        );
+        assert_eq!(ship, RT_COMMON_FOVEATED_BYTES);
+        assert_eq!(u32::from_le_bytes(buf[3296..3300].try_into().unwrap()), 0x1234_5678);
+        assert!(buf[3300..3312].iter().all(|&b| b == 0));
+        assert_eq!(r207(&buf, 0), pack_unorm16_pair(0.62, 0.41));
+        assert_eq!(r207(&buf, 4), pack_unorm16_pair(0.22, 0.36));
+        assert_eq!(r207(&buf, 8), RT_FOVEATED_TAG_HI24 | 2);
+        assert_eq!(r207(&buf, 12), 0);
+
+        buf[3300..3312].fill(0xAB);
+        buf[204 * 16 + 12..204 * 16 + 16].copy_from_slice(&2u32.to_le_bytes());
+        let ship = rt_trace_foveation_pack_row207(
+            &mut buf, RT_COMMON_BYTES, 0, true, true, true, 1, [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+        );
+        assert_eq!(ship, RT_COMMON_FOVEATED_BYTES);
+        assert!(buf[3300..3312].iter().all(|&b| b == 0xAB));
+        assert_eq!(r207(&buf, 0), pack_unorm16_pair(0.38, 0.41));
+        assert_eq!(r207(&buf, 8), RT_FOVEATED_TAG_HI24 | 1);
+        assert_eq!(r207(&buf, 12), 0);
+
+        buf[204 * 16 + 12..204 * 16 + 16].copy_from_slice(&0u32.to_le_bytes());
+        let _ = rt_trace_foveation_pack_row207(
+            &mut buf, RT_COMMON_BYTES, 0, true, true, true, 2, [0.40, 0.40], [0.60, 0.60], [0.22, 0.36],
+        );
+        assert_eq!(r207(&buf, 0), pack_unorm16_pair(0.50, 0.50));
+
+        let _ = rt_trace_foveation_pack_row207(
+            &mut buf, RT_COMMON_BYTES, -1, true, true, true, 2, [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+        );
+        assert_eq!(r207(&buf, 0), 0);
+        assert_eq!(r207(&buf, 8), RT_FOVEATED_TAG_HI24);
+        assert_eq!(r207(&buf, 12), 0);
+
+        assert_eq!(
+            rt_trace_foveation_pack_row207(
+                &mut buf, 3000, 0, true, true, true, 2, [0.5, 0.5], [0.5, 0.5], [0.22, 0.36]
+            ),
+            3000
+        );
+    }
+
+    #[test]
+    fn rt_foveation_radii_circumscribes_sharp_box_and_supports_fsr_and_offsets() {
+        assert_eq!(rt_foveation_radii(true, None, [0.22, 0.36]), [0.22, 0.36]);
+        let mk = |w: f32, h: f32| {
+            let mut s = crate::foveated::Settings::default();
+            s.mode = 3;
+            s.width_percent = w;
+            s.height_percent = h;
+            s
+        };
+        assert_eq!(rt_foveation_radii(false, Some(mk(40.0, 40.0)), [0.22, 0.36]), [0.22, 0.36]);
+        for (w, h) in [(30.0, 30.0), (35.0, 35.0), (40.0, 40.0), (50.0, 50.0), (70.0, 65.0), (100.0, 100.0)] {
+            let r = rt_foveation_radii(true, Some(mk(w, h)), [0.22, 0.36]);
+            let corner = 0.005 * w.hypot(h);
+            assert!(r[0] >= corner - 1e-5, "box {w}x{h} corner {corner} exceeded r_in {}", r[0]);
+            assert!(r[1] > r[0] && r[1] <= 0.95);
+            if corner >= 0.22 {
+                assert!(r[1] >= 0.36 - 1e-5, "box {w}x{h} shrank r_out {} below fallback 0.36", r[1]);
+            }
+        }
+        let mut shifted = mk(40.0, 40.0);
+        shifted.offset_x_percent = 10.0;
+        shifted.offset_y_percent = -10.0;
+        let c = rt_fixed_region_center([0.5, 0.5], shifted);
+        assert!((c[0] - 0.6).abs() < 1e-5 && (c[1] - 0.4).abs() < 1e-5);
+
+        let off = crate::foveated::Settings::default();
+        let mut fsr_shared = mk(45.0, 45.0);
+        fsr_shared.mode = 0;
+        assert!(rt_select_foveation_region(off, fsr_shared, false).is_none());
+        let picked = rt_select_foveation_region(off, fsr_shared, true).expect("fsr active");
+        assert!((picked.width_percent - 45.0).abs() < 1e-5 && (picked.height_percent - 45.0).abs() < 1e-5);
     }
 }

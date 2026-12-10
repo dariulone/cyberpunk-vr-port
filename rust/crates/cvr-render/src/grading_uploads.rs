@@ -259,6 +259,7 @@ const CONE_AO_NODE_RVA: usize = 0x347_3A80;
 const RENDER_LIGHT_BUFFERS_NODE_RVA: usize = 0x357_2360;
 const HISTOGRAM_UPDATE_NODE_RVA: usize = 0x359_21A0;
 const SSR_NODE_RVA: usize = 0x341_D690;
+const RAY_TRACING_FILTER_OUTPUT_NODE_RVA: usize = 0x356_8FA0;
 const SSPR_NODE_RVA: usize = 0x342_0270;
 const PREPARE_SCENE_NODE_WORK_RVA: usize = 0x354_D2B0;
 const CASCADE_NODE_RVA: usize = 0x355_4200;
@@ -690,6 +691,44 @@ unsafe fn process_buf_upload<F: FnOnce(u32, u32, *mut c_void) -> i64>(
     {
         let mut extended = Aligned([0u8; SSR_BLOCK]);
         if let Some(ship) = crate::block_rewrites::ssr_foveation_write(
+            size,
+            src.cast(),
+            extended.0.as_mut_ptr(),
+            t.side,
+        ) {
+            return forward(idx, ship, extended.0.as_mut_ptr().cast());
+        }
+    }
+    if t.at(RAY_TRACING_FILTER_OUTPUT_NODE_RVA)
+        && (size == crate::block_rewrites::NRD_RELAX_PREPASS_BYTES
+            || size == crate::block_rewrites::NRD_RELAX_ATROUS_BYTES)
+        && crate::block_rewrites::rt_filter_foveation_active()
+        && crate::upload_registry::registered_cbv_fits(
+            idx,
+            crate::block_rewrites::NRD_RELAX_FOVEATED_BYTES,
+        )
+    {
+        let mut extended = Aligned([0u8; crate::block_rewrites::NRD_RELAX_FOVEATED_BYTES as usize]);
+        if let Some(ship) = crate::block_rewrites::rt_filter_foveation_write(
+            size,
+            src.cast(),
+            extended.0.as_mut_ptr(),
+            t.side,
+        ) {
+            return forward(idx, ship, extended.0.as_mut_ptr().cast());
+        }
+    }
+    if (size == crate::block_rewrites::RT_COMMON_BYTES
+        || size == crate::block_rewrites::RT_COMMON_LEGACY_BYTES)
+        && crate::block_rewrites::rt_trace_foveation_active()
+        && crate::shader_patches::stereo_rt_loaded()
+        && crate::upload_registry::registered_cbv_fits(
+            idx,
+            crate::block_rewrites::RT_COMMON_FOVEATED_BYTES,
+        )
+    {
+        let mut extended = Aligned([0u8; crate::block_rewrites::RT_COMMON_FOVEATED_BYTES as usize]);
+        if let Some(ship) = crate::block_rewrites::rt_trace_foveation_write(
             size,
             src.cast(),
             extended.0.as_mut_ptr(),
@@ -1215,6 +1254,36 @@ pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i
     {
         let mut extended = Aligned([0u8; 256]);
         if let Some(ship) = crate::block_rewrites::light_buffers_foveation_write(
+            size,
+            src.cast(),
+            extended.0.as_mut_ptr(),
+            t.side,
+        ) {
+            return forward(ship, extended.0.as_mut_ptr().cast());
+        }
+    }
+    if t.at(RAY_TRACING_FILTER_OUTPUT_NODE_RVA)
+        && (size == crate::block_rewrites::NRD_RELAX_PREPASS_BYTES
+            || size == crate::block_rewrites::NRD_RELAX_ATROUS_BYTES)
+        && crate::block_rewrites::rt_filter_foveation_active()
+    {
+        let mut extended = Aligned([0u8; crate::block_rewrites::NRD_RELAX_FOVEATED_BYTES as usize]);
+        if let Some(ship) = crate::block_rewrites::rt_filter_foveation_write(
+            size,
+            src.cast(),
+            extended.0.as_mut_ptr(),
+            t.side,
+        ) {
+            return forward(ship, extended.0.as_mut_ptr().cast());
+        }
+    }
+    if (size == crate::block_rewrites::RT_COMMON_BYTES
+        || size == crate::block_rewrites::RT_COMMON_LEGACY_BYTES)
+        && crate::block_rewrites::rt_trace_foveation_active()
+        && crate::shader_patches::stereo_rt_loaded()
+    {
+        let mut extended = Aligned([0u8; crate::block_rewrites::RT_COMMON_FOVEATED_BYTES as usize]);
+        if let Some(ship) = crate::block_rewrites::rt_trace_foveation_write(
             size,
             src.cast(),
             extended.0.as_mut_ptr(),

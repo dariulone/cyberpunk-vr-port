@@ -51,7 +51,7 @@ GENERATORS = {
     'stereo_merge': 'tools/asym_tests/stereo_ssr_merge_shaders.py',
     'stereo_particle_lighting': 'tools/asym_tests/stereo_particle_lighting_shaders.py',
     'stereo_probe_cull': 'tools/asym_tests/stereo_probe_cull_shaders.py',
-    'stereo_rt': 'tools/asym_tests/stereo_rt_shaders.py',
+    'stereo_rt': 'tools/asym_tests/stereo_rt_shaders.py, foveated_rt_trace_shaders.py, foveated_rt_filter_shaders.py',
     'scope_glass': 'src/Shaders/scope_glass_<hash>.dxil (PhysicalOpticsShaders)',
 }
 

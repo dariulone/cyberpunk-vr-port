@@ -194,7 +194,7 @@ foreach ($twin in $mergeTwins) {
 # (DXIL libraries) take the view direction from each eye, swapped when the state object is created
 # (Stereo/DeviceHooks.cpp CreateStateObject). 16a3f056d8ec9845 is the transparent raygen as ReFRACT 1.5.1 rewrites it.
 $rtTwins = @(Get-ChildItem -LiteralPath (Need (Join-Path $RepoRoot "src\Shaders\stereo_rt") "ray-traced reflection twins") -Filter *.dxil)
-if ($rtTwins.Count -lt 38) { throw "ray-traced reflection twins: $($rtTwins.Count) of 38 in src\Shaders\stereo_rt" }
+if ($rtTwins.Count -lt 45) { throw "ray-traced reflection and foveated RT twins: $($rtTwins.Count) of 45 in src\Shaders\stereo_rt" }
 foreach ($twin in $rtTwins) {
     Add-File $twin.FullName "red4ext\plugins\cyberpunkvrport\shaders\stereo_rt\$($twin.Name)"
 }

@@ -5,6 +5,8 @@
 //!       `xr_foveated_ssr=0..3`           -> `CyberpunkVR_FoveatedSsrMode`
 //!       `xr_foveated_lights_vrs=0..2`    -> `CyberpunkVR_RateFoveationLights` (active when engine VRS is on, i.e. `xr_vrs > 0` or `xr_hidden_area > 0`)
 //!       `xr_foveated_light_buffers=0..3` -> `CyberpunkVR_FoveatedLightBuffersMode`
+//!       `xr_foveated_rt_filter=0..2`     -> `CyberpunkVR_FoveatedRtFilterMode` (NRD ReLAX denoiser passes in `RayTracingFilterOutput`)
+//!       `xr_foveated_rt_trace=0..2`      -> `CyberpunkVR_FoveatedRtTraceMode` (DXR RayGens + `FilterRayTracedLocalShadow` via `gCommonConstants[207]`)
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::Ordering;
 use std::sync::Mutex;
@@ -20,6 +22,8 @@ pub struct Settings {
     pub ssr_override: Option<i32>,
     pub lights_vrs_override: Option<i32>,
     pub light_buffers_override: Option<i32>,
+    pub rt_filter_override: Option<i32>,
+    pub rt_trace_override: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,6 +32,8 @@ pub struct Resolved {
     pub ssr_mode: u32,
     pub lights_vrs_mode: u32,
     pub light_buffers_mode: u32,
+    pub rt_filter_mode: u32,
+    pub rt_trace_mode: u32,
 }
 
 pub fn normalize(s: Settings) -> Settings {
@@ -37,24 +43,28 @@ pub fn normalize(s: Settings) -> Settings {
         ssr_override: s.ssr_override.map(|v| v.clamp(0, 3)),
         lights_vrs_override: s.lights_vrs_override.map(|v| v.clamp(0, 2)),
         light_buffers_override: s.light_buffers_override.map(|v| v.clamp(0, 3)),
+        rt_filter_override: s.rt_filter_override.map(|v| v.clamp(0, 2)),
+        rt_trace_override: s.rt_trace_override.map(|v| v.clamp(0, 2)),
     }
 }
 
 /// Resolves preset defaults and applies any explicit per-pass overrides (order-independent).
 pub fn resolve(s: Settings) -> Resolved {
     let s = normalize(s);
-    let (base_ao, base_ssr, base_lights_vrs, base_light_buf) = match s.preset {
-        // Balanced: AO 10/5/3 + sky, SSR conservative (2/1 rays), LightsIntegrate 2x2 MIN VRS, LightBuffers 2x1 mid / 2x2 outer.
-        1 => (2u32, 1u32, 1u32, 2u32),
-        // Performance: AO 10/4/2 + sky, SSR balanced (1/1 rays, 16/12 steps), LightsIntegrate 2x2 MIN VRS, LightBuffers 2x2 mid+outer.
-        2 => (3u32, 2u32, 1u32, 3u32),
-        _ => (0u32, 0u32, 0u32, 0u32),
+    let (base_ao, base_ssr, base_lights_vrs, base_light_buf, base_rt_filter, base_rt_trace) = match s.preset {
+        // Balanced: AO 10/5/3 + sky, SSR conservative (2/1 rays), LightsIntegrate 2x2 MIN VRS, LightBuffers 2x1/2x2, NRD ReLAX Balanced, RT Trace Balanced.
+        1 => (2u32, 1u32, 1u32, 2u32, 1u32, 1u32),
+        // Performance: AO 10/4/2 + sky, SSR balanced (1/1 rays, 16/12 steps), LightsIntegrate 2x2 MIN VRS, LightBuffers 2x2, NRD ReLAX High, RT Trace High.
+        2 => (3u32, 2u32, 1u32, 3u32, 2u32, 2u32),
+        _ => (0u32, 0u32, 0u32, 0u32, 0u32, 0u32),
     };
     Resolved {
         ao_mode: s.ao_override.map_or(base_ao, |v| v as u32),
         ssr_mode: s.ssr_override.map_or(base_ssr, |v| v as u32),
         lights_vrs_mode: s.lights_vrs_override.map_or(base_lights_vrs, |v| v as u32),
         light_buffers_mode: s.light_buffers_override.map_or(base_light_buf, |v| v as u32),
+        rt_filter_mode: s.rt_filter_override.map_or(base_rt_filter, |v| v as u32),
+        rt_trace_mode: s.rt_trace_override.map_or(base_rt_trace, |v| v as u32),
     }
 }
 
@@ -71,6 +81,8 @@ static STATE: Mutex<State> = Mutex::new(State {
         ssr_override: None,
         lights_vrs_override: None,
         light_buffers_override: None,
+        rt_filter_override: None,
+        rt_trace_override: None,
     },
     pending: None,
     applied_once: false,
@@ -99,22 +111,28 @@ pub fn set_settings(s: Settings) {
             crate::block_rewrites::CyberpunkVR_FoveatedSsrMode.store(resolved.ssr_mode, Ordering::Relaxed);
             crate::rate_foveation::set_lights_mode(resolved.lights_vrs_mode);
             crate::block_rewrites::CyberpunkVR_FoveatedLightBuffersMode.store(resolved.light_buffers_mode, Ordering::Relaxed);
+            crate::block_rewrites::CyberpunkVR_FoveatedRtFilterMode.store(resolved.rt_filter_mode, Ordering::Relaxed);
+            crate::block_rewrites::CyberpunkVR_FoveatedRtTraceMode.store(resolved.rt_trace_mode, Ordering::Relaxed);
         }
         let active = resolved.ao_mode != 0
             || resolved.ssr_mode != 0
             || resolved.lights_vrs_mode != 0
-            || resolved.light_buffers_mode != 0;
+            || resolved.light_buffers_mode != 0
+            || resolved.rt_filter_mode != 0
+            || resolved.rt_trace_mode != 0;
         changed && (!first || active || s.preset != 0)
     };
     if should_log {
         #[cfg(feature = "rust-build")]
         cvr_host::log!(
-            "[foveated-lighting] preset={} -> ao={} ssr={} lights_vrs={} light_buffers={}\n",
+            "[foveated-lighting] preset={} -> ao={} ssr={} lights_vrs={} light_buffers={} rt_filter={} rt_trace={}\n",
             s.preset,
             resolved.ao_mode,
             resolved.ssr_mode,
             resolved.lights_vrs_mode,
-            resolved.light_buffers_mode
+            resolved.light_buffers_mode,
+            resolved.rt_filter_mode,
+            resolved.rt_trace_mode
         );
     }
 }
@@ -157,6 +175,12 @@ pub unsafe fn parse_setting(line: *const c_char) -> bool {
         } else if scan(line, c"xr_foveated_light_buffers = %d", &[ptr(&mut number)]) == 1 {
             s.light_buffers_override = Some(number);
             true
+        } else if scan(line, c"xr_foveated_rt_filter = %d", &[ptr(&mut number)]) == 1 {
+            s.rt_filter_override = Some(number);
+            true
+        } else if scan(line, c"xr_foveated_rt_trace = %d", &[ptr(&mut number)]) == 1 {
+            s.rt_trace_override = Some(number);
+            true
         } else {
             false
         }
@@ -184,6 +208,8 @@ pub fn settings_text(s: Settings) -> std::ffi::CString {
         ("xr_foveated_ssr", s.ssr_override),
         ("xr_foveated_lights_vrs", s.lights_vrs_override),
         ("xr_foveated_light_buffers", s.light_buffers_override),
+        ("xr_foveated_rt_filter", s.rt_filter_override),
+        ("xr_foveated_rt_trace", s.rt_trace_override),
     ] {
         if let Some(v) = val {
             let _ = writeln!(out, "{key}={v}");
@@ -216,15 +242,15 @@ mod tests {
     fn presets_and_overrides_resolve_independently_of_order() {
         assert_eq!(
             resolve(Settings { preset: 0, ..Default::default() }),
-            Resolved { ao_mode: 0, ssr_mode: 0, lights_vrs_mode: 0, light_buffers_mode: 0 }
+            Resolved { ao_mode: 0, ssr_mode: 0, lights_vrs_mode: 0, light_buffers_mode: 0, rt_filter_mode: 0, rt_trace_mode: 0 }
         );
         assert_eq!(
             resolve(Settings { preset: 1, ..Default::default() }),
-            Resolved { ao_mode: 2, ssr_mode: 1, lights_vrs_mode: 1, light_buffers_mode: 2 }
+            Resolved { ao_mode: 2, ssr_mode: 1, lights_vrs_mode: 1, light_buffers_mode: 2, rt_filter_mode: 1, rt_trace_mode: 1 }
         );
         assert_eq!(
             resolve(Settings { preset: 2, ..Default::default() }),
-            Resolved { ao_mode: 3, ssr_mode: 2, lights_vrs_mode: 1, light_buffers_mode: 3 }
+            Resolved { ao_mode: 3, ssr_mode: 2, lights_vrs_mode: 1, light_buffers_mode: 3, rt_filter_mode: 2, rt_trace_mode: 2 }
         );
         // Out-of-range values clamp cleanly; explicit overrides win over preset defaults.
         assert_eq!(
@@ -234,8 +260,10 @@ mod tests {
                 ssr_override: Some(7),
                 lights_vrs_override: Some(9),
                 light_buffers_override: Some(-5),
+                rt_filter_override: Some(9),
+                rt_trace_override: Some(1),
             }),
-            Resolved { ao_mode: 1, ssr_mode: 3, lights_vrs_mode: 2, light_buffers_mode: 0 }
+            Resolved { ao_mode: 1, ssr_mode: 3, lights_vrs_mode: 2, light_buffers_mode: 0, rt_filter_mode: 2, rt_trace_mode: 1 }
         );
     }
 
@@ -251,6 +279,8 @@ mod tests {
             assert!(parse_setting(c"xr_foveated_lighting = 2".as_ptr()));
             assert!(parse_setting(c"xr_foveated_lights_vrs=2".as_ptr()));
             assert!(parse_setting(c"xr_foveated_light_buffers=1".as_ptr()));
+            assert!(parse_setting(c"xr_foveated_rt_filter=1".as_ptr()));
+            assert!(parse_setting(c"xr_foveated_rt_trace=2".as_ptr()));
             assert!(!parse_setting(c"xr_vrs = 2".as_ptr()));
         }
         apply_pending();
@@ -260,6 +290,8 @@ mod tests {
         assert_eq!(cur.ssr_override, Some(3));
         assert_eq!(cur.lights_vrs_override, Some(2));
         assert_eq!(cur.light_buffers_override, Some(1));
+        assert_eq!(cur.rt_filter_override, Some(1));
+        assert_eq!(cur.rt_trace_override, Some(2));
         assert_eq!(
             crate::block_rewrites::CyberpunkVR_FoveatedAoMode.load(Ordering::Relaxed),
             2
@@ -273,10 +305,18 @@ mod tests {
             crate::block_rewrites::CyberpunkVR_FoveatedLightBuffersMode.load(Ordering::Relaxed),
             1
         );
+        assert_eq!(
+            crate::block_rewrites::CyberpunkVR_FoveatedRtFilterMode.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            crate::block_rewrites::CyberpunkVR_FoveatedRtTraceMode.load(Ordering::Relaxed),
+            2
+        );
         let text = settings_text(cur).into_string().unwrap();
         assert_eq!(
             text,
-            "xr_foveated_lighting=2\nxr_foveated_ao=2\nxr_foveated_ssr=3\nxr_foveated_lights_vrs=2\nxr_foveated_light_buffers=1\n"
+            "xr_foveated_lighting=2\nxr_foveated_ao=2\nxr_foveated_ssr=3\nxr_foveated_lights_vrs=2\nxr_foveated_light_buffers=1\nxr_foveated_rt_filter=1\nxr_foveated_rt_trace=2\n"
         );
 
         // Aborted poll (clear_pending) must leave current settings and live atomics untouched.
@@ -346,6 +386,14 @@ mod tests {
         assert_eq!(crate::rate_foveation::lights_mode(), 0);
         assert_eq!(
             crate::block_rewrites::CyberpunkVR_FoveatedLightBuffersMode.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            crate::block_rewrites::CyberpunkVR_FoveatedRtFilterMode.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            crate::block_rewrites::CyberpunkVR_FoveatedRtTraceMode.load(Ordering::Relaxed),
             0
         );
         assert_eq!(settings_text(get_settings()).into_string().unwrap(), "xr_foveated_lighting=0\n");

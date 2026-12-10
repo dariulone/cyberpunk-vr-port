@@ -18,7 +18,7 @@ use cvr_host::fast::{FastMap, FastSet};
 use core::ffi::c_void;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -1238,13 +1238,26 @@ pub(crate) fn patch_of(code: &[u8]) -> Option<PatchRef> {
     patch_for(code).map(PatchRef)
 }
 /// LibraryTwin: the stereo_rt twin of a state object's DXIL library while that group is on.
+static STEREO_RT_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// True once at least one `stereo_rt` DXR library or compute twin has been matched/built in this session.
+pub fn stereo_rt_loaded() -> bool {
+    STEREO_RT_LOADED.load(Ordering::Acquire)
+}
+
 pub fn library_twin(code: &[u8]) -> Option<&'static [u8]> {
     let p = patch_for(code)?;
-    (p.fixed && p.group == STEREO_RT && group_enabled(STEREO_RT)).then_some(&p.container[..])
+    if p.fixed && p.group == STEREO_RT && group_enabled(STEREO_RT) {
+        STEREO_RT_LOADED.store(true, Ordering::Release);
+        Some(&p.container[..])
+    } else {
+        None
+    }
 }
 pub fn library_twin_created(ok: bool, libraries: u32) {
     let g = &counters().groups[STEREO_RT];
     if ok {
+        STEREO_RT_LOADED.store(true, Ordering::Release);
         a64(g.binds).fetch_add(1, Ordering::Relaxed);
     }
     a32(if ok { g.built } else { g.failed }).fetch_add(libraries, Ordering::Relaxed);
@@ -1302,6 +1315,9 @@ pub(crate) fn register_patch(original: &ID3D12PipelineState, patch: PatchRef, cr
             return;
         }
         bloom_insert(addr);
+        if patch.group == STEREO_RT {
+            STEREO_RT_LOADED.store(true, Ordering::Release);
+        }
         a32(counters().ham_registered).store(REGISTERED.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
     // the twins a bind would ask for now, made ahead on the twin workers
