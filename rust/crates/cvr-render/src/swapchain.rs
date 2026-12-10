@@ -386,6 +386,7 @@ unsafe extern "system" fn hooked_present(
 
     section(0);
     crate::engine_stereo::cvr_engine_stereo_note_present();
+    crate::block_rewrites::note_fog_present();
     crate::menu_lobby::cvr_menu_lobby_tick();
     // SAFETY: a plain tick.
     unsafe { cvr_sound_tick() };

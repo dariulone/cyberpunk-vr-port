@@ -2075,7 +2075,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             });
             changed = true;
         }
-        ui::tooltip(c"Eye-tracked peripheral coarsening for AO, SSR, and deferred lighting passes. Follows Region tracking.");
+        ui::tooltip(c"Eye-tracked peripheral coarsening for AO, SSR, volumetric fog, and deferred lighting passes. Follows Region tracking.");
     }
     changed |= checkbox_int(c"Shared sun shadows", &mut st.monoCascades);
     ui::tooltip(c"Render sun cascades once for both eyes. Shadow quality and distance remain controlled by the game.");

@@ -35,12 +35,18 @@ pub const SSR_BLOCK_BYTES: u32 = 656;
 pub const SSR_MERGE_BYTES: u32 = 704;
 pub const SSR_FOVEATED_BYTES: u32 = 720;
 pub const SSR_FOVEATED_TAG_HI24: u32 = 0x4653_5200; // "FSR\0"
+pub const FOG_BLOCK_BYTES: u32 = 800;
+/// Unused 4th row of left-eye invProj in SVolFogConstants (bytes 512..527), unread by all 800B fog shaders.
+pub const FOG_FOVEATED_ROW: usize = 32;
+pub const FOG_FOVEATED_TAG_HI24: u32 = 0x4656_4700; // "FVG\0"
 pub const AO_BLOCK_MAX: u32 = 1024;
 pub const EXPO_CENTRE_TAG: u32 = 0x4173_4531;
 pub const EXPO_BLOCK_MAX: u32 = 256;
 
 /// Live switch for foveated DrawConeAO (cb3[15]):
-/// 0 = off (10 cones everywhere, no sky skip), 1 = sky skip only, 2 = sky + 10/5/3, 3 = sky + 10/4/2.
+/// 0 = off (original cones everywhere, no sky skip), 1 = sky skip only,
+/// 2 = sky + balanced cones (High 15->7/4, Med 10->5/3, Low 5->3/2),
+/// 3 = sky + aggressive cones (High 15->5/3, Med 10->4/2, Low 5->2/2).
 #[no_mangle]
 pub static CyberpunkVR_FoveatedAoMode: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
@@ -59,6 +65,18 @@ pub static CyberpunkVR_DebugFoveatedLightUploads: AtomicU64 = AtomicU64::new(0);
 pub static CyberpunkVR_FoveatedSsrMode: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 pub static CyberpunkVR_DebugFoveatedSsrUploads: AtomicU64 = AtomicU64::new(0);
+
+/// Live switch for foveated VolumetricFog scattering (cb6[32]):
+/// 0 = off (1x1), 1 = balanced (2x1 outer), 2 = performance (2x1 mid, 2x2 outer).
+#[no_mangle]
+pub static CyberpunkVR_FoveatedFogMode: AtomicU32 = AtomicU32::new(0);
+#[no_mangle]
+pub static CyberpunkVR_DebugFoveatedFogUploads: AtomicU64 = AtomicU64::new(0);
+/// Live switch: 1 = align Raster AO/SSR/LightBuffers/Fog `[r_in, r_out]` to the circumscribed radius of the
+/// active Foveated DLSS/FSR box so 100% of the sharp box (including corners) stays native 1x1 (default);
+/// 0 = fixed `[0.22, 0.36]` (`[0.22, 0.34]` for LightBuffers).
+#[no_mangle]
+pub static CyberpunkVR_FoveatedRasterTighten: AtomicU32 = AtomicU32::new(1);
 
 /// The exports.
 #[repr(C)]
@@ -269,13 +287,70 @@ fn pack_unorm16_pair(a: f32, b: f32) -> u32 {
     (lo & 0xFFFF) | ((hi & 0xFFFF) << 16)
 }
 
+#[cfg(feature = "rust-build")]
+fn foveated_fsr_active() -> bool {
+    crate::foveated_fsr::mode() != 0
+}
+
+#[cfg(not(feature = "rust-build"))]
+fn foveated_fsr_active() -> bool {
+    false
+}
+
+fn select_foveation_region(
+    applied: crate::foveated::Settings,
+    shared: crate::foveated::Settings,
+    fsr_active: bool,
+) -> Option<crate::foveated::Settings> {
+    if crate::foveated::enabled(applied) {
+        return Some(crate::foveated::normalize(applied));
+    }
+    if fsr_active {
+        return Some(crate::foveated::normalize(shared));
+    }
+    None
+}
+
+fn active_foveation_region() -> Option<crate::foveated::Settings> {
+    select_foveation_region(
+        crate::foveated::cvr_foveated_get_applied_settings(),
+        crate::foveated::cvr_foveated_get_settings(),
+        foveated_fsr_active(),
+    )
+}
+
+fn fixed_region_center(base: [f32; 2], s: crate::foveated::Settings) -> [f32; 2] {
+    let half_w = (s.width_percent * 0.005).min(0.5);
+    let half_h = (s.height_percent * 0.005).min(0.5);
+    let bx = if base[0].is_finite() { base[0].clamp(0.0, 1.0) } else { 0.5 };
+    let by = if base[1].is_finite() { base[1].clamp(0.0, 1.0) } else { 0.5 };
+    [
+        (bx + s.offset_x_percent * 0.01).clamp(half_w, 1.0 - half_w),
+        (by + s.offset_y_percent * 0.01).clamp(half_h, 1.0 - half_h),
+    ]
+}
+
 fn resolve_foveation_uvs(skip: bool) -> ([f32; 2], [f32; 2]) {
     if skip {
         return ([0.5, 0.5], [0.5, 0.5]);
     }
     let base = [crate::foveated::eye_axis(0), crate::foveated::eye_axis(1)];
-    let resolved = crate::eye_gaze::resolve_eye_centers(base, 20.0, 20.0, 0.0, 0.0);
-    (resolved[0].unwrap_or(base[0]), resolved[1].unwrap_or(base[1]))
+    if let Some(s) = active_foveation_region() {
+        let resolved = crate::eye_gaze::resolve_eye_centers(
+            base,
+            s.width_percent,
+            s.height_percent,
+            s.offset_x_percent,
+            s.offset_y_percent,
+        );
+        (
+            resolved[0].unwrap_or_else(|| fixed_region_center(base[0], s)),
+            resolved[1].unwrap_or_else(|| fixed_region_center(base[1], s)),
+        )
+    } else {
+        let resolved = crate::eye_gaze::resolve_eye_centers(base, 20.0, 20.0, 0.0, 0.0);
+        (resolved[0].unwrap_or(base[0]), resolved[1].unwrap_or(base[1]))
+    }
 }
 
 fn stereo_or_aer_mode(side: i32, engine_stereo_on: bool, engine_stereo_rendering: bool, mode: u32) -> (bool, u32) {
@@ -324,6 +399,14 @@ fn pack_foveation_row(
 static AO_FOVEATION_EVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static LIGHT_BUF_FOVEATION_EVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static SSR_FOVEATION_EVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static FOG_FOVEATION_EVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Per-Present frame counter for VolumetricFog checkerboard phase alternation (cancels unidirectional temporal-blur drift).
+static FOG_FRAME_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Advances the VolumetricFog temporal phase counter once per Present.
+pub fn note_fog_present() {
+    FOG_FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+}
 
 /// True once foveated AO has been enabled in this process (avoids lock + CB growth while default-off, while still
 /// clearing stale magic tags if toggled back to 0 live).
@@ -349,6 +432,14 @@ pub fn ssr_foveation_active() -> bool {
         true
     } else {
         SSR_FOVEATION_EVER.load(Ordering::Relaxed)
+    }
+}
+pub fn fog_foveation_active() -> bool {
+    if CyberpunkVR_FoveatedFogMode.load(Ordering::Relaxed) != 0 {
+        FOG_FOVEATION_EVER.store(true, Ordering::Relaxed);
+        true
+    } else {
+        FOG_FOVEATION_EVER.load(Ordering::Relaxed)
     }
 }
 
@@ -406,6 +497,11 @@ pub unsafe fn ao_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
     // SAFETY: caller provides an `AO_BLOCK_MAX`-byte aligned buffer.
     let buf = unsafe { core::slice::from_raw_parts_mut(out, AO_FOVEATED_BYTES as usize) };
     let (left_uv, right_uv) = resolve_foveation_uvs(mode == 0);
+    let radii = raster_foveation_radii(
+        CyberpunkVR_FoveatedRasterTighten.load(Ordering::Relaxed) != 0,
+        active_foveation_region(),
+        [0.22, 0.36],
+    );
     let ship = ao_foveation_pack_row15(
         buf,
         size,
@@ -415,7 +511,7 @@ pub unsafe fn ao_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
         mode,
         left_uv,
         right_uv,
-        [0.22, 0.36],
+        radii,
     );
     if ship == AO_FOVEATED_BYTES {
         CyberpunkVR_DebugFoveatedAoUploads.fetch_add(1, Ordering::Relaxed);
@@ -479,6 +575,11 @@ pub unsafe fn light_buffers_foveation_write(
     let engine_stereo_rendering = engine_stereo::rendering();
     let (_, effective) = stereo_or_aer_mode(side, engine_stereo_on, engine_stereo_rendering, mode);
     let (left_uv, right_uv) = resolve_foveation_uvs(effective == 0);
+    let radii = raster_foveation_radii(
+        CyberpunkVR_FoveatedRasterTighten.load(Ordering::Relaxed) != 0,
+        active_foveation_region(),
+        [0.22, 0.34],
+    );
     let ship = light_buffers_foveation_pack_row12(
         buf,
         size,
@@ -489,7 +590,7 @@ pub unsafe fn light_buffers_foveation_write(
         mode,
         left_uv,
         right_uv,
-        [0.22, 0.34],
+        radii,
     );
     if ship == LIGHT_BUF_FOVEATED_BYTES {
         CyberpunkVR_DebugFoveatedLightUploads.fetch_add(1, Ordering::Relaxed);
@@ -551,6 +652,11 @@ pub unsafe fn ssr_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
     let engine_stereo_rendering = engine_stereo::rendering();
     let (_, effective) = stereo_or_aer_mode(side, engine_stereo_on, engine_stereo_rendering, mode);
     let (left_uv, right_uv) = resolve_foveation_uvs(effective == 0);
+    let radii = raster_foveation_radii(
+        CyberpunkVR_FoveatedRasterTighten.load(Ordering::Relaxed) != 0,
+        active_foveation_region(),
+        [0.22, 0.36],
+    );
     let ship = ssr_foveation_pack_row44(
         buf,
         size,
@@ -561,7 +667,7 @@ pub unsafe fn ssr_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
         mode,
         left_uv,
         right_uv,
-        [0.22, 0.36],
+        radii,
     );
     if ship == SSR_FOVEATED_BYTES {
         CyberpunkVR_DebugFoveatedSsrUploads.fetch_add(1, Ordering::Relaxed);
@@ -589,6 +695,124 @@ pub unsafe fn ssr_foveation_write(
     }
     let ship = unsafe { ssr_foveation_extend(out, size, side) };
     (ship == SSR_FOVEATED_BYTES).then_some(ship)
+}
+
+/// Computes radial `[r_in, r_out]` UV thresholds for Raster AO / SSR / LightBuffers / VolumetricFog.
+/// When `tighten` is enabled and a Foveated DLSS/FSR sharp region is active, `r_in` matches the circumscribed
+/// half-diagonal `0.005 * hypot(W, H)` of the sharp box so 100% of the sharp box (including all 4 corners) stays
+/// native 1x1, preserving the fallback transition ring width `fallback[1] - fallback[0]` outside the box.
+pub fn raster_foveation_radii(
+    tighten: bool,
+    region: Option<crate::foveated::Settings>,
+    fallback: [f32; 2],
+) -> [f32; 2] {
+    let Some(s) = region.filter(|_| tighten) else {
+        return fallback;
+    };
+    let s = crate::foveated::normalize(s);
+    let half_diag = 0.005 * s.width_percent.hypot(s.height_percent);
+    let span = (fallback[1] - fallback[0]).max(0.08);
+    let r_in = half_diag.clamp(0.16, 0.75);
+    let r_out = (r_in + span).min(0.95);
+    [r_in, r_out]
+}
+
+/// Writes VolumetricFog foveation parameters in-place into unused cb6[32] (bytes 512..527) of the 800B SVolFogConstants block.
+/// When `effective_mode == 0`, writes `FOG_FOVEATED_TAG_HI24 | 0` so toggling off or rendering scope/mirror views
+/// deterministically clears any stale tag on a reused CBV slot.
+/// When active, packs 2 temporal-phase bits (`px` in bit 4, `py` in bit 5) derived from `frame_seq` (visiting all 4
+/// 2x2 corners `(0,0),(1,1),(0,1),(1,0)` with `px` flipping every frame per eye in both EngineStereo and AER) so
+/// Cyberpunk's temporal fog reprojection + spatial blur never advects light unidirectionally across coarse froxels.
+#[allow(clippy::too_many_arguments)]
+pub fn fog_foveation_pack_row32(
+    out: &mut [u8],
+    size: u32,
+    side: i32,
+    main_is_right: bool,
+    engine_stereo_on: bool,
+    engine_stereo_rendering: bool,
+    mode: u32,
+    frame_seq: u32,
+    left_uv: [f32; 2],
+    right_uv: [f32; 2],
+    radii: [f32; 2],
+) -> bool {
+    if size != FOG_BLOCK_BYTES || out.len() < FOG_BLOCK_BYTES as usize {
+        return false;
+    }
+    let (stereo_active, effective_mode) =
+        stereo_or_aer_mode(side, engine_stereo_on, engine_stereo_rendering, mode.min(2));
+    // Under AER each eye renders on alternating Presents, so shift by 1 so each eye alternates phase on consecutive
+    // eye frames; under EngineStereo both eyes share the Present, so step every Present.
+    const PHASE_SEQ: [u32; 4] = [0b00, 0b11, 0b10, 0b01];
+    let phase_idx = if stereo_active { frame_seq } else { frame_seq >> 1 } & 3;
+    let phase_ctl = if effective_mode != 0 {
+        (PHASE_SEQ[phase_idx as usize] << 4) | effective_mode
+    } else {
+        0
+    };
+    pack_foveation_row(
+        out,
+        FOG_FOVEATED_ROW * 16,
+        FOG_FOVEATED_TAG_HI24,
+        stereo_active,
+        side,
+        main_is_right,
+        phase_ctl,
+        left_uv,
+        right_uv,
+        radii,
+    );
+    true
+}
+
+/// Copies an 800-byte VolumetricFog cb6 upload into `out` and writes live gaze/radii/mode into unused cb6[32].
+/// Caller gates on `fog_foveation_active()` so untouched blocks ship with zero overhead while default-off.
+///
+/// # Safety
+/// `src` points to `size` bytes; `out` has room for at least `FOG_BLOCK_BYTES` (800) bytes.
+pub unsafe fn fog_foveation_write(
+    size: u32,
+    src: *const u8,
+    out: *mut u8,
+    side: i32,
+) -> Option<u32> {
+    if size != FOG_BLOCK_BYTES || src.is_null() || out.is_null() {
+        return None;
+    }
+    // SAFETY: caller provides an 800-byte aligned buffer.
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, FOG_BLOCK_BYTES as usize) };
+    if !code::read_bytes(src as usize, buf) {
+        return None;
+    }
+    let mode = CyberpunkVR_FoveatedFogMode.load(Ordering::Relaxed).min(2);
+    let engine_stereo_on = engine_stereo::enabled();
+    let engine_stereo_rendering = engine_stereo::rendering();
+    let (left_uv, right_uv) = resolve_foveation_uvs(mode == 0);
+    let radii = raster_foveation_radii(
+        CyberpunkVR_FoveatedRasterTighten.load(Ordering::Relaxed) != 0,
+        active_foveation_region(),
+        [0.22, 0.36],
+    );
+    let frame_seq = FOG_FRAME_SEQ.load(Ordering::Relaxed);
+    if fog_foveation_pack_row32(
+        buf,
+        size,
+        side,
+        main_is_right_eye(),
+        engine_stereo_on,
+        engine_stereo_rendering,
+        mode,
+        frame_seq,
+        left_uv,
+        right_uv,
+        radii,
+    ) {
+        CyberpunkVR_DebugFoveatedFogUploads.fetch_add(1, Ordering::Relaxed);
+        Some(FOG_BLOCK_BYTES)
+    } else {
+        None
+    }
 }
 
 /// expo_centre_write: true with the block to ship in `out` and its size in `ship`.
@@ -1547,5 +1771,94 @@ mod tests {
             ssr_foveation_pack_row44(&mut buf, 512, 0, true, true, true, 2, [0.5, 0.5], [0.5, 0.5], [0.22, 0.36]),
             512
         );
+    }
+
+    #[test]
+    fn fog_foveation_row32_and_raster_radii_pack_cleanly() {
+        let mut buf = vec![0x5Au8; FOG_BLOCK_BYTES as usize];
+        let r32 = |b: &[u8], off: usize| u32::from_ne_bytes(b[512 + off..516 + off].try_into().unwrap());
+        assert!(fog_foveation_pack_row32(
+            &mut buf, FOG_BLOCK_BYTES, 0, true, true, true, 9, 0, [0.35, 0.45], [0.65, 0.55], [0.28, 0.42],
+        ));
+        assert_eq!(r32(&buf, 0), pack_unorm16_pair(0.35, 0.45));
+        assert_eq!(r32(&buf, 4), pack_unorm16_pair(0.65, 0.55));
+        assert_eq!(r32(&buf, 8), pack_unorm16_pair(0.28, 0.42));
+        assert_eq!(r32(&buf, 12), FOG_FOVEATED_TAG_HI24 | 2);
+
+        // EngineStereo cycles through all 4 (px, py) phases with px alternating every frame.
+        let mut phases = Vec::new();
+        for seq in 0..4u32 {
+            assert!(fog_foveation_pack_row32(
+                &mut buf, FOG_BLOCK_BYTES, 0, true, true, true, 2, seq, [0.35, 0.45], [0.65, 0.55], [0.28, 0.42],
+            ));
+            let ctl = r32(&buf, 12);
+            assert_eq!(ctl & !0xFF, FOG_FOVEATED_TAG_HI24);
+            assert_eq!(ctl & 0x0F, 2);
+            phases.push((ctl >> 4) & 3);
+        }
+        assert_eq!(phases, vec![0b00, 0b11, 0b10, 0b01]);
+
+        // AER shifts frame_seq by 1 so each alternating eye visits all 4 phases on consecutive eye frames.
+        let mut aer_left_phases = Vec::new();
+        for eye_frame in 0..4u32 {
+            assert!(fog_foveation_pack_row32(
+                &mut buf, FOG_BLOCK_BYTES, 0, false, false, false, 1, eye_frame * 2, [0.35, 0.45], [0.65, 0.55], [0.28, 0.42],
+            ));
+            aer_left_phases.push((r32(&buf, 12) >> 4) & 3);
+        }
+        assert_eq!(aer_left_phases, vec![0b00, 0b11, 0b10, 0b01]);
+
+        // Scope/mirror (side == -1) and mode == 0 deterministically clear cb6[32] to tagged mode 0 (phase bits cleared).
+        assert!(fog_foveation_pack_row32(
+            &mut buf, FOG_BLOCK_BYTES, -1, true, true, true, 2, 1, [0.35, 0.45], [0.65, 0.55], [0.28, 0.42],
+        ));
+        assert_eq!(r32(&buf, 0), 0);
+        assert_eq!(r32(&buf, 12), FOG_FOVEATED_TAG_HI24);
+
+        // No active sharp region (or tighten == false) returns fixed fallback verbatim.
+        assert_eq!(raster_foveation_radii(true, None, [0.22, 0.34]), [0.22, 0.34]);
+        let mk = |w: f32, h: f32| {
+            let mut s = crate::foveated::Settings::default();
+            s.mode = 3;
+            s.width_percent = w;
+            s.height_percent = h;
+            s
+        };
+        assert_eq!(raster_foveation_radii(false, Some(mk(40.0, 40.0)), [0.22, 0.36]), [0.22, 0.36]);
+
+        // Circumscribed half-diagonal guarantees 100% of every sharp box (including corners) stays native 1x1,
+        // monotonically expanding with box size and never shrinking r_out below fallback on large/default boxes.
+        for (w, h, fb) in [
+            (30.0, 30.0, [0.22, 0.36]),
+            (35.0, 35.0, [0.22, 0.36]),
+            (40.0, 40.0, [0.22, 0.36]),
+            (40.0, 40.0, [0.22, 0.34]),
+            (50.0, 50.0, [0.22, 0.36]),
+            (60.0, 40.0, [0.22, 0.36]),
+            (70.0, 65.0, [0.22, 0.36]),
+            (100.0, 100.0, [0.22, 0.36]),
+        ] {
+            let r = raster_foveation_radii(true, Some(mk(w, h)), fb);
+            let corner = 0.005 * w.hypot(h);
+            assert!(r[0] >= corner - 1e-5, "box {w}x{h} corner {corner} exceeded r_in {}", r[0]);
+            assert!(r[1] > r[0] && r[1] <= 0.95);
+            if corner >= fb[0] {
+                assert!(r[1] >= fb[1] - 1e-5, "box {w}x{h} shrank r_out {} below fallback {}", r[1], fb[1]);
+            }
+        }
+        // Center offset shifts the fixed foveation center UV cleanly within clamped box bounds.
+        let mut shifted = mk(40.0, 40.0);
+        shifted.offset_x_percent = 10.0;
+        shifted.offset_y_percent = -10.0;
+        let c = fixed_region_center([0.5, 0.5], shifted);
+        assert!((c[0] - 0.6).abs() < 1e-5 && (c[1] - 0.4).abs() < 1e-5);
+
+        // FSR-only selection falls back to the shared region when Foveated DLSS is disabled.
+        let off = crate::foveated::Settings::default();
+        let mut fsr_shared = mk(45.0, 45.0);
+        fsr_shared.mode = 0;
+        assert!(select_foveation_region(off, fsr_shared, false).is_none());
+        let picked = select_foveation_region(off, fsr_shared, true).expect("fsr active");
+        assert!((picked.width_percent - 45.0).abs() < 1e-5 && (picked.height_percent - 45.0).abs() < 1e-5);
     }
 }

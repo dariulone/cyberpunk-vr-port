@@ -1,4 +1,4 @@
-"""Layer eye-tracked 16x16-tile-uniform 2x1 / 2x2 coarsening onto RenderLightBuffers (d00d3355390a0877).
+"""Layer eye-tracked 16x16-tile-uniform 2x1 / 2x2 coarsening onto RenderLightBuffers twins.
 
 Each 16x16 tile is dispatched as 4 (8x8) threadgroups: (even/odd groupId.x) x (groupId.y = 0/1).
 Evaluating radial foveation at the 16x16 tile center makes every branch 100% threadgroup-uniform:
@@ -22,6 +22,7 @@ untouched by the shader which only reads cb6[0]):
 Without the 0x464C4200 tag in cb6[12].w, mode defaults to 0 (identical to shipped stereo_light_merge).
 """
 import argparse
+import re
 import struct
 import sys
 import tempfile
@@ -52,30 +53,59 @@ def replace_exact(text: str, old: str, new: str, count: int = 1) -> str:
 
 
 def patch_ir(ir: str) -> str:
+    if '%fov.r12' in ir:
+        raise ValueError('IR already has foveated LightBuffers patch')
+
+    # Auto-detect cb6/cb0 handles, thread/group IDs, tile origins, pixel coords, u0/u1 stores, and ret label.
+    m_cb6 = re.search(r'(?m)^  (%\d+) = call %dx\.types\.Handle @dx\.op\.createHandle\(i32 57, i8 2, i32 \d+, i32 6, i1 false\)', ir)
+    m_cb0 = re.search(r'(?m)^  (%\d+) = call %dx\.types\.Handle @dx\.op\.createHandle\(i32 57, i8 2, i32 \d+, i32 0, i1 false\)', ir)
+    m_gx = re.search(r'(?m)^  (%\d+) = call i32 @dx\.op\.groupId\.i32\(i32 94, i32 0\)', ir)
+    m_ty = re.search(r'(?m)^  (%\d+) = call i32 @dx\.op\.threadId\.i32\(i32 93, i32 1\)', ir)
+    m_flat = re.search(r'(?m)^  (%\d+) = call i32 @dx\.op\.flattenedThreadIdInGroup\.i32\(i32 96\)', ir)
+    m_ret = re.search(r'(?m)^; <label>:(\d+)[^\n]*\n  ret void\n\}$', ir)
+    if not (m_cb6 and m_cb0 and m_gx and m_ty and m_flat and m_ret):
+        raise ValueError('Missing expected handles / thread IDs / tail ret void')
+    cb6_h, cb0_h, gx_reg, ty_reg, flat_reg, ret_lbl = (
+        m_cb6.group(1), m_cb0.group(1), m_gx.group(1), m_ty.group(1), m_flat.group(1), m_ret.group(1)
+    )
+
+    m_coord = re.search(
+        r'(?m)^  (%\d+) = or i32 (%\d+), (%\d+)\n'
+        rf'  (%\d+) = add (?:nuw )?(?:nsw )?i32 (%\d+), {re.escape(ty_reg)}\n',
+        ir,
+    )
+    if not m_coord:
+        raise ValueError('Missing expected lm.go pixel coord pair (or tile_x, lx / add tile_y, ty)')
+    px_reg, tile_x, lx_reg, py_reg, tile_y = m_coord.groups()
+
+    # Locate the two u0/u1 textureStore.f32 calls at pixel (px_reg, py_reg)
+    store_pat = re.compile(
+        rf'(?m)^  call void @dx\.op\.textureStore\.f32\(i32 67, %dx\.types\.Handle (%\d+), i32 {re.escape(px_reg)}, i32 {re.escape(py_reg)}, i32 undef, (float [^\n]+)\)\n'
+    )
+    stores = list(store_pat.finditer(ir))
+    if len(stores) != 2:
+        raise ValueError(f'Expected 2 textureStore.f32 calls at ({px_reg}, {py_reg}), found {len(stores)}')
+    u0_h, u0_vals = stores[0].group(1), stores[0].group(2)
+    u1_h, u1_vals = stores[1].group(1), stores[1].group(2)
+
     # 1. Grow cb6 (%COM) metadata size 192 -> 208 so row 12 (bytes 192..207) is in-bounds for DXIL validator.
     ir = replace_exact(
         ir,
         '%COM = type { i32, float, i32, i32, %struct.SContactShadowSettings, [8 x %struct.SKernelDualSpecular] }',
         '%COM = type { i32, float, i32, i32, %struct.SContactShadowSettings, [8 x %struct.SKernelDualSpecular], <4 x i32> }',
     )
-    ir = replace_exact(
-        ir,
-        '!{i32 4, %COM* undef, !"", i32 0, i32 6, i32 1, i32 192, null}',
-        '!{i32 4, %COM* undef, !"", i32 0, i32 6, i32 1, i32 208, null}',
-    )
+    m_cb6_meta = re.search(r'(?m)^(!\d+ = !\{i32 \d+, %COM\* undef, !"", i32 0, i32 6, i32 1, i32 )192(, null\})$', ir)
+    if not m_cb6_meta:
+        raise ValueError('Could not locate cb6 (%COM) 192B metadata entry')
+    ir = replace_exact(ir, m_cb6_meta.group(0), m_cb6_meta.group(1) + '208' + m_cb6_meta.group(2))
 
-    # 2. Split lm.go at `%61 = or i32 %58, %60` / `%62 = add i32 %59, %28`:
-    #    evaluate radial foveation at the 16x16 tile center (%58 + 8, %59 + 8), exit redundant whole
-    #    threadgroups straight to %1574 (50% for 2x1, 75% for 2x2), and remap surviving full-wave lanes.
-    coord_old = (
-        '  %61 = or i32 %58, %60\n'
-        '  %62 = add i32 %59, %28\n'
-    )
+    # 2. Split lm.go at pixel coord pair: evaluate radial foveation at the 16x16 tile center, exit redundant whole
+    #    threadgroups straight to %{ret_lbl} (50% for 2x1, 75% for 2x2), and remap surviving full-wave lanes.
     inv_u16 = flt(1.0 / 65535.0)
     coord_new = '\n'.join([
-        '  %fov.orig_x = or i32 %58, %60',
-        '  %fov.orig_y = add i32 %59, %28',
-        '  %fov.r12 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %21, i32 12)',
+        f'  %fov.orig_x = or i32 {tile_x}, {lx_reg}',
+        f'  %fov.orig_y = add i32 {tile_y}, {ty_reg}',
+        f'  %fov.r12 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle {cb6_h}, i32 12)',
         '  %fov.gL = extractvalue %dx.types.CBufRet.i32 %fov.r12, 0',
         '  %fov.gR = extractvalue %dx.types.CBufRet.i32 %fov.r12, 1',
         '  %fov.rad = extractvalue %dx.types.CBufRet.i32 %fov.r12, 2',
@@ -87,12 +117,12 @@ def patch_ir(ir: str) -> str:
         '  %fov.is_st = icmp ne i32 %lm.dv, 0',
         '  %fov.lw = load i32, i32 addrspace(3)* @"\\01?leftWidth@@3HA", align 4',
         '  %fov.rw = load i32, i32 addrspace(3)* @"\\01?rightWidth@@3IA", align 4',
-        '  %fov.cb0 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %25, i32 2)',
+        f'  %fov.cb0 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle {cb0_h}, i32 2)',
         '  %fov.fw = extractvalue %dx.types.CBufRet.f32 %fov.cb0, 0',
         '  %fov.fh = extractvalue %dx.types.CBufRet.f32 %fov.cb0, 1',
-        '  %fov.tx_end = add i32 %58, 16',
+        f'  %fov.tx_end = add i32 {tile_x}, 16',
         '  %fov.in_l = icmp ule i32 %fov.tx_end, %fov.lw',
-        '  %fov.in_r = icmp uge i32 %58, %fov.lw',
+        f'  %fov.in_r = icmp uge i32 {tile_x}, %fov.lw',
         '  %fov.no_seam = or i1 %fov.in_l, %fov.in_r',
         '  %fov.seam_ok = select i1 %fov.is_st, i1 %fov.no_seam, i1 true',
         '  %fov.use_r = and i1 %fov.is_st, %fov.in_r',
@@ -102,10 +132,10 @@ def patch_ir(ir: str) -> str:
         '  %fov.ew0 = select i1 %fov.is_st, float %fov.ew_st, float %fov.fw',
         '  %fov.ew = call float @dx.op.binary.f32(i32 35, float %fov.ew0, float 1.000000e+00)  ; FMax(a,b)',
         '  %fov.eh = call float @dx.op.binary.f32(i32 35, float %fov.fh, float 1.000000e+00)  ; FMax(a,b)',
-        '  %fov.rx_sub = sub i32 %58, %fov.lw',
-        '  %fov.ex_i = select i1 %fov.use_r, i32 %fov.rx_sub, i32 %58',
+        f'  %fov.rx_sub = sub i32 {tile_x}, %fov.lw',
+        f'  %fov.ex_i = select i1 %fov.use_r, i32 %fov.rx_sub, i32 {tile_x}',
         '  %fov.ex_f0 = uitofp i32 %fov.ex_i to float',
-        '  %fov.ey_f0 = uitofp i32 %59 to float',
+        f'  %fov.ey_f0 = uitofp i32 {tile_y} to float',
         '  %fov.ex_f = fadd fast float %fov.ex_f0, 8.000000e+00',
         '  %fov.ey_f = fadd fast float %fov.ey_f0, 8.000000e+00',
         '  %fov.u = fdiv fast float %fov.ex_f, %fov.ew',
@@ -146,53 +176,50 @@ def patch_ir(ir: str) -> str:
         '  %fov.t0 = icmp eq i32 %fov.tier, 0',
         '  %fov.t1 = icmp eq i32 %fov.tier, 1',
         '  %fov.t2 = icmp eq i32 %fov.tier, 2',
-        '  %fov.gx1 = and i32 %26, 1',
+        f'  %fov.gx1 = and i32 {gx_reg}, 1',
         '  %fov.odd_gx = icmp ne i32 %fov.gx1, 0',
-        '  %fov.gy1 = and i32 %28, 8',
+        f'  %fov.gy1 = and i32 {ty_reg}, 8',
         '  %fov.odd_gy = icmp ne i32 %fov.gy1, 0',
         '  %fov.kill1 = and i1 %fov.t1, %fov.odd_gx',
         '  %fov.not_tl = or i1 %fov.odd_gx, %fov.odd_gy',
         '  %fov.kill2 = and i1 %fov.t2, %fov.not_tl',
         '  %fov.kill = or i1 %fov.kill1, %fov.kill2',
-        '  br i1 %fov.kill, label %1574, label %fov.run',
+        f'  br i1 %fov.kill, label %{ret_lbl}, label %fov.run',
         '',
         'fov.run:                                          ; preds = %lm.go',
-        '  %fov.lx = and i32 %29, 7',
-        '  %fov.ly = lshr i32 %29, 3',
+        f'  %fov.lx = and i32 {flat_reg}, 7',
+        f'  %fov.ly = lshr i32 {flat_reg}, 3',
         '  %fov.rx = shl nuw nsw i32 %fov.lx, 1',
         '  %fov.ry2 = shl nuw nsw i32 %fov.ly, 1',
-        '  %fov.px_c = add i32 %58, %fov.rx',
-        '  %fov.py_c2 = add i32 %59, %fov.ry2',
-        '  %61 = select i1 %fov.t0, i32 %fov.orig_x, i32 %fov.px_c',
-        '  %62 = select i1 %fov.t2, i32 %fov.py_c2, i32 %fov.orig_y',
+        f'  %fov.px_c = add i32 {tile_x}, %fov.rx',
+        f'  %fov.py_c2 = add i32 {tile_y}, %fov.ry2',
+        f'  {px_reg} = select i1 %fov.t0, i32 %fov.orig_x, i32 %fov.px_c',
+        f'  {py_reg} = select i1 %fov.t2, i32 %fov.py_c2, i32 %fov.orig_y',
     ]) + '\n'
-    ir = replace_exact(ir, coord_old, coord_new)
+    ir = replace_exact(ir, m_coord.group(0), coord_new)
 
     # 3. Update any downstream phi nodes whose incoming predecessor was %lm.go -> %fov.run.
-    ir = replace_exact(ir, ', %lm.go ]', ', %fov.run ]', count=3)
+    ir = ir.replace(', %lm.go ]', ', %fov.run ]')
 
-    # 4. At %1529 exit, replicate u0 (%2) and u1 (%1) to 2x1 (tier >= 1) and 2x2 (tier == 2).
-    store_tail_old = (
-        '  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %1, i32 %61, i32 %62, i32 undef, float %1571, float %1572, float %1573, float 1.000000e+00, i8 15)  ; TextureStore(srv,coord0,coord1,coord2,value0,value1,value2,value3,mask)\n'
-        '  br label %1574\n'
-    )
+    # 4. At the second store -> `br label %{ret_lbl}`, replicate u0 and u1 to 2x1 (tier >= 1) and 2x2 (tier == 2).
+    store_tail_old = stores[1].group(0) + f'  br label %{ret_lbl}\n'
     store_tail_new = '\n'.join([
-        '  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %1, i32 %61, i32 %62, i32 undef, float %1571, float %1572, float %1573, float 1.000000e+00, i8 15)  ; TextureStore(srv,coord0,coord1,coord2,value0,value1,value2,value3,mask)',
-        '  br i1 %fov.t0, label %1574, label %fov.rep1',
+        stores[1].group(0).rstrip('\n'),
+        f'  br i1 %fov.t0, label %{ret_lbl}, label %fov.rep1',
         '',
-        'fov.rep1:                                         ; preds = %1529',
-        '  %fov.x1 = add i32 %61, 1',
-        '  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %2, i32 %fov.x1, i32 %62, i32 undef, float %1552, float %1553, float %1554, float 1.000000e+00, i8 15)  ; TextureStore(srv,coord0,coord1,coord2,value0,value1,value2,value3,mask)',
-        '  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %1, i32 %fov.x1, i32 %62, i32 undef, float %1571, float %1572, float %1573, float 1.000000e+00, i8 15)  ; TextureStore(srv,coord0,coord1,coord2,value0,value1,value2,value3,mask)',
-        '  br i1 %fov.t2, label %fov.rep2, label %1574',
+        'fov.rep1:',
+        f'  %fov.x1 = add i32 {px_reg}, 1',
+        f'  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle {u0_h}, i32 %fov.x1, i32 {py_reg}, i32 undef, {u0_vals})',
+        f'  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle {u1_h}, i32 %fov.x1, i32 {py_reg}, i32 undef, {u1_vals})',
+        f'  br i1 %fov.t2, label %fov.rep2, label %{ret_lbl}',
         '',
-        'fov.rep2:                                         ; preds = %fov.rep1',
-        '  %fov.y1 = add i32 %62, 1',
-        '  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %2, i32 %61, i32 %fov.y1, i32 undef, float %1552, float %1553, float %1554, float 1.000000e+00, i8 15)  ; TextureStore(srv,coord0,coord1,coord2,value0,value1,value2,value3,mask)',
-        '  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %1, i32 %61, i32 %fov.y1, i32 undef, float %1571, float %1572, float %1573, float 1.000000e+00, i8 15)  ; TextureStore(srv,coord0,coord1,coord2,value0,value1,value2,value3,mask)',
-        '  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %2, i32 %fov.x1, i32 %fov.y1, i32 undef, float %1552, float %1553, float %1554, float 1.000000e+00, i8 15)  ; TextureStore(srv,coord0,coord1,coord2,value0,value1,value2,value3,mask)',
-        '  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %1, i32 %fov.x1, i32 %fov.y1, i32 undef, float %1571, float %1572, float %1573, float 1.000000e+00, i8 15)  ; TextureStore(srv,coord0,coord1,coord2,value0,value1,value2,value3,mask)',
-        '  br label %1574',
+        'fov.rep2:',
+        f'  %fov.y1 = add i32 {py_reg}, 1',
+        f'  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle {u0_h}, i32 {px_reg}, i32 %fov.y1, i32 undef, {u0_vals})',
+        f'  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle {u1_h}, i32 {px_reg}, i32 %fov.y1, i32 undef, {u1_vals})',
+        f'  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle {u0_h}, i32 %fov.x1, i32 %fov.y1, i32 undef, {u0_vals})',
+        f'  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle {u1_h}, i32 %fov.x1, i32 %fov.y1, i32 undef, {u1_vals})',
+        f'  br label %{ret_lbl}',
     ]) + '\n'
     ir = replace_exact(ir, store_tail_old, store_tail_new)
     return ir
@@ -211,9 +238,29 @@ def build_dxil(source: bytes) -> bytes:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--in', dest='src', type=Path, required=True, help='Shipped stereo_light_merge d00d3355390a0877.dxil')
-    p.add_argument('--out', type=Path, required=True, help='Output signed DXIL path')
+    p.add_argument('--in', dest='src', type=Path, help='Single input stereo_light_merge .dxil')
+    p.add_argument('--out', type=Path, help='Output signed DXIL path (with --in)')
+    p.add_argument('--dir', type=Path, help='Batch-patch all unpatched *.dxil in stereo_light_merge/ in place')
     args = p.parse_args()
+    if args.dir:
+        patched = skipped = failed = 0
+        for path in sorted(args.dir.glob('*.dxil')):
+            orig = path.read_bytes()
+            try:
+                out_bytes = build_dxil(orig)
+            except ValueError as exc:
+                if 'already has foveated' in str(exc):
+                    skipped += 1
+                    continue
+                print(f'FAIL {path.name}: {exc}')
+                failed += 1
+                continue
+            path.write_bytes(out_bytes)
+            patched += 1
+        print(f'Batch done: patched={patched} already_patched={skipped} failed={failed}')
+        return 1 if failed else 0
+    if not (args.src and args.out):
+        p.error('Specify either --dir or both --in and --out')
     original = args.src.read_bytes()
     out_bytes = build_dxil(original)
     args.out.parent.mkdir(parents=True, exist_ok=True)

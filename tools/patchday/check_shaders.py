@@ -29,8 +29,8 @@ CACHES = ('shader_final.cache', 'staticshader_final.cache')
 REPO_SHADERS = os.path.join(REPO, 'src', 'Shaders')
 # Folder -> what rebuilds it from a shader cache (tools/asym_tests unless stated).
 GENERATORS = {
-    'asym': 'tools/asym_tests/asym_fog_shaders.py',
-    'asym_fog': 'tools/asym_tests/asym_fog_shaders.py',
+    'asym': 'tools/asym_tests/asym_fog_shaders.py + foveated_fog_shader.py',
+    'asym_fog': 'tools/asym_tests/asym_fog_shaders.py + foveated_fog_shader.py',
     'asym_ssr': 'tools/asym_tests/asym_ssr_shaders.py + foveated_ssr_shader.py',
     'asym_ssr_es': 'tools/asym_tests/asym_ssr_shaders.py (--es-out) + foveated_ssr_shader.py',
     'asym_ao': 'tools/asym_tests/asym_ao_shaders.py + foveated_ao_shader.py',
