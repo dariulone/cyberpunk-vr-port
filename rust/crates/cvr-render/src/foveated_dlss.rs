@@ -611,6 +611,14 @@ static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static NEXT_INSTALL: AtomicU64 = AtomicU64::new(0);
 static LAST_CALL: AtomicU64 = AtomicU64::new(0);
+static LAST_ACTIVE_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// True while Foveated DLSS SR has actively composited within the last 2 seconds.
+/// Returns `false` when disabled, in native fallback, or idle under DLSS-RR / FSR / XeSS / TAA.
+pub fn is_foveating() -> bool {
+    let last = LAST_ACTIVE_TICK.load(Relaxed);
+    last != 0 && tick().wrapping_sub(last) < 2000
+}
 /// Live switch: 1 = far-periphery 1-tap bilinear in Composite beyond 15% outside the foveal crop (default), 0 = full Catmull-Rom.
 #[no_mangle]
 pub static CyberpunkVR_FoveatedFastComposite: AtomicU32 = AtomicU32::new(1);
@@ -1158,6 +1166,7 @@ unsafe fn process(
         }
     };
     let fallback_native = |g: &mut Core, fault: bool| -> Result {
+        LAST_ACTIVE_TICK.store(0, Relaxed);
         if eye == 1 {
             EYE1_READY.store(false, Release);
         }
@@ -1380,6 +1389,7 @@ unsafe fn process(
             state.resets += (reset || saccade_reset) as u64;
             g.view_calls[eye] += 1;
             ACTIVE.fetch_add(1, SeqCst);
+            LAST_ACTIVE_TICK.store(tick(), Relaxed);
             g.native_reset[eye] = true;
             if eye == 1 {
                 EYE1_READY.store(true, Release);
@@ -2145,6 +2155,7 @@ pub extern "C" fn cvr_foveated_dlss_reset_list(list: *mut c_void) {
 
 #[no_mangle]
 pub extern "C" fn cvr_foveated_dlss_shutdown() {
+    LAST_ACTIVE_TICK.store(0, Relaxed);
     EYE1_READY.store(false, Release);
     {
         let mut g = core();

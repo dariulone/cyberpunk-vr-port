@@ -14,7 +14,8 @@ We extend cb6 to 736 B and read live per-eye foveation parameters from cb6[45] (
               mode 1 = Balanced:
                 - PrePass: outer ring skips 8-tap Poisson blur (built-in center copy after checkerboard)
                 - A-Trous: outer ring skips gStepSize >= 4 passes (center copy u0 = t1);
-                           mid ring (and outer step < 4) runs 4 cardinal taps (skips 4 diagonal corners)
+                           mid ring (and outer step < 4) runs 4 cardinal taps (skips all 4 diagonal
+                           corner weight computations, t2/t3 geometry fetches, and t1 radiance loads)
               mode 2 = High:
                 - PrePass: mid + outer rings skip 8-tap Poisson blur
                 - A-Trous: outer ring skips all 4 non-smem A-Trous passes (center copy u0 = t1);
@@ -59,6 +60,17 @@ def replace_exact(text: str, old: str, new: str, count: int = 1) -> str:
     if found != count:
         raise ValueError(f'Expected {count} occurrence(s), found {found} for: {old!r}')
     return text.replace(old, new)
+
+
+def verify_source_dxbc(raw: bytes, expected_hash: str, origin: str) -> None:
+    if len(raw) < 32 or raw[:4] != b'DXBC':
+        raise ValueError(f'{origin}: slice for {expected_hash} is not a DXBC container ({len(raw)} B)')
+    actual = f'{ham.fnv1a(raw):016x}'
+    if actual != expected_hash:
+        raise ValueError(
+            f'{origin}: FNV-1a mismatch for {expected_hash} (got {actual}, {len(raw)} B) '
+            '— cache offsets or source file do not match Patch 2.51'
+        )
 
 
 def grow_cb6_metadata(ir: str, orig_bytes: int) -> str:
@@ -135,11 +147,22 @@ def emit_foveation_eval(cb_handle: str, tile_origin_x: str, tile_origin_y: str, 
     ])
 
 
-def patch_prepass(ir: str, blur_cmp: str, blur_lbl: str, copy_lbl: str) -> str:
+def patch_prepass(
+    ir: str,
+    *,
+    cb_handle: str,
+    tile_x: str,
+    tile_y: str,
+    rect_w: str,
+    rect_h: str,
+    blur_cmp: str,
+    blur_lbl: str,
+    copy_lbl: str,
+) -> str:
     """Patch RELAX_Diffuse_PrePass (7fec4fb5) or RELAX_Specular_PrePass (968cd949)."""
     ir = grow_cb6_metadata(ir, 704)
     old_br = f'  br i1 {blur_cmp}, label {blur_lbl}, label {copy_lbl}\n'
-    fov_block = emit_foveation_eval('%7', '%21', '%24', '%13', '%14')
+    fov_block = emit_foveation_eval(cb_handle, tile_x, tile_y, rect_w, rect_h)
     new_br = '\n'.join([
         fov_block,
         '  %fov.m1 = icmp eq i32 %fov.mode, 1',
@@ -154,11 +177,149 @@ def patch_prepass(ir: str, blur_cmp: str, blur_lbl: str, copy_lbl: str) -> str:
     return replace_exact(ir, old_br, new_br)
 
 
+def hoist_and_gate_diag_blocks(ir: str, diag_specs: list[tuple[str, str, str, str]]) -> str:
+    """Split each diagonal corner block (gate_lbl -> take_lbl -> skip_lbl) so all diagonal-only
+    texture loads (t2/t3 normal/viewZ) and bilateral weight ALU sit behind `br i1 %fov.keep_diag`.
+
+    Only the small transitive closure of pure-ALU defs referenced by later cardinal taps remains
+    in `gate_lbl`; `skip_lbl` PHIs gain an incoming edge from `fov.diag{idx}` carrying the exact
+    same pre-tap accumulator value.
+    """
+    lines = ir.splitlines()
+    blocks: list[list] = []
+    cur_lbl, cur_start = '__prologue__', 0
+    for i, l in enumerate(lines):
+        m = re.match(r'^; <label>:(\d+)\b', l)
+        if m:
+            blocks.append([cur_lbl, cur_start, i, lines[cur_start:i]])
+            cur_lbl, cur_start = m.group(1), i
+        elif re.match(r'^(fov\.\w+):', l):
+            blocks.append([cur_lbl, cur_start, i, lines[cur_start:i]])
+            cur_lbl, cur_start = re.match(r'^(fov\.\w+):', l).group(1), i
+    blocks.append([cur_lbl, cur_start, len(lines), lines[cur_start:]])
+    bmap = {b[0]: b for b in blocks}
+
+    for idx, (gate_lbl, cond, take_lbl, skip_lbl) in enumerate(diag_specs):
+        gb = bmap[gate_lbl]
+        sb = bmap[skip_lbl]
+        header = gb[3][0]
+        raw_body = [l for l in gb[3][1:] if l.strip()]
+
+        expected_term = f'  br i1 {cond}, label %{take_lbl}, label %{skip_lbl}'
+        if raw_body[-1] != expected_term:
+            raise ValueError(f'Diag[{idx}] block %{gate_lbl} terminator mismatch: {raw_body[-1]!r}')
+
+        def_map: dict[str, str] = {}
+        for l in raw_body[:-1]:
+            m = re.match(r'^\s*(%\d+)\s*=\s*(.*)', l)
+            if m:
+                def_map[m.group(1)] = l
+
+        # All IR outside gate_lbl and take_lbl determines which defs escape to later taps.
+        other_text = '\n'.join(
+            l for b in blocks if b[0] not in (gate_lbl, take_lbl) for l in b[3]
+        )
+        keep: set[str] = set()
+        for reg, l in def_map.items():
+            if '= phi ' in l or re.search(rf'{re.escape(reg)}\b', other_text):
+                keep.add(reg)
+
+        # Transitive dependency closure inside gate_lbl.
+        changed = True
+        while changed:
+            changed = False
+            for reg in list(keep):
+                rhs = def_map[reg].split('=', 1)[1]
+                for dep in re.findall(r'%\d+', rhs):
+                    if dep in def_map and dep not in keep:
+                        keep.add(dep)
+                        changed = True
+
+        kept_lines = [l for l in raw_body[:-1] if (m := re.match(r'^\s*(%\d+)\s*=', l)) and m.group(1) in keep]
+        diag_lines = [l for l in raw_body if l not in kept_lines]
+
+        if any('textureLoad' in l for l in kept_lines):
+            raise RuntimeError(f'Diag[{idx}] block %{gate_lbl} unexpectedly kept a textureLoad in escape closure')
+        if sum(1 for l in diag_lines if 'textureLoad' in l) < 2:
+            raise RuntimeError(f'Diag[{idx}] block %{gate_lbl} expected >=2 gated textureLoads')
+
+        diag_lbl = f'fov.diag{idx}'
+        gb[3] = [
+            header,
+            *kept_lines,
+            f'  br i1 %fov.keep_diag, label %{diag_lbl}, label %{skip_lbl}',
+            '',
+            f'{diag_lbl}:                                        ; preds = %{gate_lbl}',
+            *diag_lines,
+            '',
+        ]
+
+        # Update skip_lbl PHIs: duplicate the [ val, %gate_lbl ] incoming edge for %fov.diag{idx}.
+        new_skip: list[str] = []
+        phi_updated = 0
+        phi_edge_re = re.compile(rf'(\[\s*[^,\]]+,\s*%{re.escape(gate_lbl)}\s*\])')
+        for l in sb[3]:
+            if '= phi ' in l and f'%{gate_lbl}' in l:
+                m = phi_edge_re.search(l)
+                if not m:
+                    raise ValueError(f'Could not parse PHI edge for %{gate_lbl} in %{skip_lbl}: {l}')
+                dup = m.group(1).replace(f'%{gate_lbl}', f'%{diag_lbl}')
+                l = l + ', ' + dup
+                phi_updated += 1
+            new_skip.append(l)
+        if phi_updated == 0:
+            raise ValueError(f'Expected PHI updates in %{skip_lbl} for %{gate_lbl}')
+        sb[3] = new_skip
+
+    rebuilt = '\n'.join(l for b in blocks for l in b[3]) + '\n'
+    return renumber_unnamed_ssa(rebuilt)
+
+
+def renumber_unnamed_ssa(ir: str) -> str:
+    """Renumber all unnamed basic-block labels and SSA values inside the function body sequentially
+    (preserving %0 for the implicit entry block) so LLVM 3.7 assembly stays strictly monotonic."""
+    m_start = re.search(r'^define [^\n]+\{\n', ir, re.MULTILINE)
+    if not m_start:
+        raise ValueError('Could not locate function start for SSA renumbering')
+    m_end = re.search(r'^\}\n', ir[m_start.end():], re.MULTILINE)
+    if not m_end:
+        raise ValueError('Could not locate function end for SSA renumbering')
+    head = ir[:m_start.end()]
+    body = ir[m_start.end():m_start.end() + m_end.start()]
+    tail = ir[m_start.end() + m_end.start():]
+
+    mapping: dict[str, str] = {'0': '0'}
+    nxt = 1
+    for line in body.splitlines():
+        ml = re.match(r'^; <label>:(\d+)\b', line)
+        if ml:
+            mapping[ml.group(1)] = str(nxt)
+            nxt += 1
+            continue
+        md = re.match(r'^\s*%(\d+)\s*=', line)
+        if md:
+            mapping[md.group(1)] = str(nxt)
+            nxt += 1
+
+    body = re.sub(
+        r'(; <label>:)(\d+)\b',
+        lambda m: m.group(1) + mapping.get(m.group(2), m.group(2)),
+        body,
+    )
+    body = re.sub(
+        r'(?<!\w)%(\d+)\b',
+        lambda m: '%' + mapping.get(m.group(1), m.group(1)),
+        body,
+    )
+    return head + body + tail
+
+
 def patch_atrous(
     ir: str,
     *,
     cb_handle: str,
     t1_handle: str,
+    u0_handle: str,
     tx: str,
     ty: str,
     tile_x: str,
@@ -167,7 +328,7 @@ def patch_atrous(
     rect_h: str,
     entry_lbl: str,
     exit_lbl: str,
-    diag_gates: list[tuple[str, str, str]],
+    diag_specs: list[tuple[str, str, str, str]],
 ) -> str:
     """Patch RELAX_Specular_Atrous (7344229b) or RELAX_Diffuse_Atrous (52f40e2d).
 
@@ -176,8 +337,9 @@ def patch_atrous(
        Skip entire pass via verbatim center copy (u0[xy] = t1[xy]) when:
          mode == 1: outer && stepSize >= 4
          mode >= 2: outer || (mid && stepSize >= 4)
-    2. For non-skipped mid-ring passes, gate the 4 diagonal corner t1 accumulation branches
-       (diag_gates) with %fov.keep_diag so only the 4 cardinal cross taps accumulate.
+    2. For non-skipped mid-ring passes, split each of the 4 diagonal corner blocks behind
+       `br i1 %fov.keep_diag` so all diagonal t2/t3 geometry loads, bilateral weight ALU, and
+       t1 radiance loads are skipped (only the 4 cardinal cross taps execute).
     """
     ir = grow_cb6_metadata(ir, 712)
 
@@ -213,38 +375,43 @@ def patch_atrous(
         '  %fov.c1 = extractvalue %dx.types.ResRet.f32 %fov.c, 1',
         '  %fov.c2 = extractvalue %dx.types.ResRet.f32 %fov.c, 2',
         '  %fov.c3 = extractvalue %dx.types.ResRet.f32 %fov.c, 3',
-        f'  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %1, i32 {tx}, i32 {ty}, i32 undef, float %fov.c0, float %fov.c1, float %fov.c2, float %fov.c3, i8 15)  ; TextureStore(srv,coord0,coord1,coord2,value0,value1,value2,value3,mask)',
+        f'  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle {u0_handle}, i32 {tx}, i32 {ty}, i32 undef, float %fov.c0, float %fov.c1, float %fov.c2, float %fov.c3, i8 15)  ; TextureStore(srv,coord0,coord1,coord2,value0,value1,value2,value3,mask)',
         f'  br label %{exit_lbl}',
         '',
         f'fov.work:                                         ; preds = %{entry_lbl}',
     ]) + '\n'
     ir = replace_exact(ir, m.group(1), preamble)
 
-    # Fix any PHI inside the shader that referenced the original entry_lbl as predecessor (now %fov.work).
-    ir = ir.replace(f', %{entry_lbl} ]', ', %fov.work ]')
+    # Update PHI nodes referencing entry_lbl as predecessor (now %fov.work).
+    ir = re.sub(
+        rf'(^\s*%\d+\s*=\s*phi\b[^\n]*),\s*%{re.escape(entry_lbl)}\s*\]',
+        r'\1, %fov.work ]',
+        ir,
+        flags=re.MULTILINE,
+    )
 
-    # Gate the 4 diagonal corner t1-accumulation branches with %fov.keep_diag.
-    for idx, (cond, take_lbl, skip_lbl) in enumerate(diag_gates):
-        old_br = f'  br i1 {cond}, label {take_lbl}, label {skip_lbl}\n'
-        new_br = (
-            f'  %fov.dg{idx} = and i1 {cond}, %fov.keep_diag\n'
-            f'  br i1 %fov.dg{idx}, label {take_lbl}, label {skip_lbl}\n'
-        )
-        ir = replace_exact(ir, old_br, new_br)
-
-    return ir
+    return hoist_and_gate_diag_blocks(ir, diag_specs)
 
 
 def patch_by_hash(h: str, ir: str) -> str:
     if h == '7fec4fb5202dad49':
-        return patch_prepass(ir, '%262', '%263', '%1743')
+        return patch_prepass(
+            ir,
+            cb_handle='%7', tile_x='%21', tile_y='%24', rect_w='%13', rect_h='%14',
+            blur_cmp='%262', blur_lbl='%263', copy_lbl='%1743',
+        )
     if h == '968cd949979bd459':
-        return patch_prepass(ir, '%316', '%317', '%2122')
+        return patch_prepass(
+            ir,
+            cb_handle='%7', tile_x='%21', tile_y='%24', rect_w='%13', rect_h='%14',
+            blur_cmp='%316', blur_lbl='%317', copy_lbl='%2122',
+        )
     if h == '7344229b9c3a5606':
         return patch_atrous(
             ir,
             cb_handle='%9',
             t1_handle='%7',
+            u0_handle='%1',
             tx='%10',
             ty='%11',
             tile_x='%12',
@@ -253,11 +420,11 @@ def patch_by_hash(h: str, ir: str) -> str:
             rect_h='%21',
             entry_lbl='34',
             exit_lbl='1650',
-            diag_gates=[
-                ('%476', '%477', '%503'),
-                ('%813', '%814', '%840'),
-                ('%1300', '%1301', '%1327'),
-                ('%1612', '%1613', '%1639'),
+            diag_specs=[
+                ('314', '%476', '477', '503'),
+                ('671', '%813', '814', '840'),
+                ('1161', '%1300', '1301', '1327'),
+                ('1483', '%1612', '1613', '1639'),
             ],
         )
     if h == '52f40e2d2f20236d':
@@ -265,6 +432,7 @@ def patch_by_hash(h: str, ir: str) -> str:
             ir,
             cb_handle='%8',
             t1_handle='%6',
+            u0_handle='%1',
             tx='%9',
             ty='%10',
             tile_x='%11',
@@ -273,11 +441,11 @@ def patch_by_hash(h: str, ir: str) -> str:
             rect_h='%20',
             entry_lbl='33',
             exit_lbl='1269',
-            diag_gates=[
-                ('%376', '%377', '%402'),
-                ('%633', '%634', '%659'),
-                ('%1000', '%1001', '%1026'),
-                ('%1232', '%1233', '%1258'),
+            diag_specs=[
+                ('261', '%376', '377', '402'),
+                ('530', '%633', '634', '659'),
+                ('900', '%1000', '1001', '1026'),
+                ('1142', '%1232', '1233', '1258'),
             ],
         )
     raise ValueError(f'Unknown hash {h}')
@@ -326,9 +494,13 @@ def main():
                 if not src_path.exists():
                     raise FileNotFoundError(f'Missing source shader: {src_path}')
                 raw = src_path.read_bytes()
+                verify_source_dxbc(raw, h, str(src_path))
             else:
                 off, sz = CACHE_SHADERS[h]
                 raw = cache_bytes[off:off + sz]
+                if len(raw) != sz:
+                    raise ValueError(f'{args.cache}: truncated slice for {h} ({len(raw)} != {sz})')
+                verify_source_dxbc(raw, h, f'{args.cache}@{off}')
             ir = ham.disassemble(raw, tmp_dir)
             patched_ir = patch_by_hash(h, ir)
             signed = ham.assemble(patched_ir, tmp_dir)

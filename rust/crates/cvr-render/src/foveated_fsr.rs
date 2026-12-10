@@ -25,6 +25,16 @@ extern "C" {
 
 static MODE: AtomicI32 = AtomicI32::new(0);
 static PENDING: AtomicI32 = AtomicI32::new(-1);
+static LAST_ACTIVE_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// True while Foveated FSR is enabled, initialized, and has actively dispatched within the last 2 seconds.
+pub fn is_foveating() -> bool {
+    if mode() == 0 || !HAS_EYES.load(Relaxed) {
+        return false;
+    }
+    let last = LAST_ACTIVE_TICK.load(Relaxed);
+    last != 0 && tick().wrapping_sub(last) < 2000
+}
 /// The highest mode: the direct periphery.
 pub const MODE_DIRECT: i32 = 4;
 fn has_periphery_pass(mode: i32) -> bool {
@@ -36,6 +46,9 @@ pub fn mode() -> i32 {
 }
 pub fn set_mode(value: i32) {
     let clamped = value.clamp(0, MODE_DIRECT);
+    if clamped == 0 {
+        LAST_ACTIVE_TICK.store(0, Relaxed);
+    }
     if MODE.swap(clamped, SeqCst) != clamped {
         log(&format!("[foveated-fsr] mode {clamped}\n"));
     }
@@ -76,6 +89,7 @@ pub fn shutdown() {
     let (eyes, contexts) = {
         let mut s = state();
         HAS_EYES.store(false, SeqCst);
+        LAST_ACTIVE_TICK.store(0, Relaxed);
         (core::mem::take(&mut s.eyes), s.periphery_contexts.each_mut().map(Option::take))
     };
     // Command resources hold an eye until the GPU has run its lists; wait (bounded) for ours to be the last reference.
@@ -110,6 +124,9 @@ pub unsafe fn parse_setting(line: *const c_char) -> bool {
 pub fn apply_pending() {
     let p = PENDING.swap(-1, SeqCst);
     if p >= 0 {
+        if p == 0 {
+            LAST_ACTIVE_TICK.store(0, Relaxed);
+        }
         if MODE.swap(p, SeqCst) != p {
             log(&format!("[foveated-fsr] mode {p}\n"));
         }
@@ -441,6 +458,7 @@ pub fn note_engine_destroy() {
     let mut s = state();
     s.eyes = [None, None];
     HAS_EYES.store(false, SeqCst);
+    LAST_ACTIVE_TICK.store(0, Relaxed);
     s.create_flags = None;
     for c in s.periphery_contexts.iter_mut() {
         if let Some(c) = c.take() {
@@ -919,6 +937,7 @@ unsafe fn run_units_batched(
         let Some(eye_ref) = eye_state(s, api, list, &src, flags, index, wide, mode, settings, wanted) else {
             log("[foveated-fsr] the unit's state could not be made; turned off until the engine recreates its context\n");
             s.broken = true;
+            LAST_ACTIVE_TICK.store(0, Relaxed);
             return false;
         };
         if !cvr_gpu::command_resources::keep(list, &[eye_ref.raw()]) {
@@ -971,6 +990,7 @@ unsafe fn run_units_batched(
             log(&format!("[foveated-fsr] unit {}: the centre's prepare failed\n", u.index));
             s.eyes[u.index] = None;
             s.broken = true;
+            LAST_ACTIVE_TICK.store(0, Relaxed);
             s.fallback += 1;
             return false;
         }
@@ -978,6 +998,7 @@ unsafe fn run_units_batched(
             log(&format!("[foveated-fsr] unit {}: the periphery's prepare failed\n", u.index));
             s.eyes[u.index] = None;
             s.broken = true;
+            LAST_ACTIVE_TICK.store(0, Relaxed);
             s.fallback += 1;
             return false;
         }
@@ -1308,6 +1329,7 @@ pub unsafe fn dispatch(api: &Api, description: *const u64, engine: *mut *mut c_v
         let Some(r) = eye_state(&mut s, api, list, src, flags, *index, wide, m, settings, wanted) else {
             log("[foveated-fsr] the unit's state could not be made; turned off until the engine recreates its context\n");
             s.broken = true;
+            LAST_ACTIVE_TICK.store(0, Relaxed);
             return false;
         };
         waiting |= tick() < unsafe { r.eye() }.ready_at;
@@ -1320,6 +1342,7 @@ pub unsafe fn dispatch(api: &Api, description: *const u64, engine: *mut *mut c_v
     if ok {
         s.engine_behind[if wide { 0 } else { side.max(0) as usize }] = true;
         s.active += 1;
+        LAST_ACTIVE_TICK.store(tick(), Relaxed);
         let n = s.active;
         if n == 1 || n % 4000 == 0 {
             log(&format!("[foveated-fsr] {n} private frames, {} fell back\n", s.fallback));

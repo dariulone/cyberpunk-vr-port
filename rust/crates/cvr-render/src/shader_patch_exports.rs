@@ -260,10 +260,9 @@ pub static CyberpunkVR_StereoProbeCullPatchBuilt: AtomicU32 = AtomicU32::new(0);
 pub static CyberpunkVR_StereoProbeCullPatchFailed: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 pub static CyberpunkVR_StereoProbeCullPatchBinds: AtomicU64 = AtomicU64::new(0);
-/// Group 15 (stereo_rt\, tools/asym_tests/stereo_rt_shaders.py): the ray-traced reflection raygens (DXIL
-/// libraries) take the view direction from the eye instead of the stereo centre their world inverse is relative
-/// to. Swapped when the state object is created (Stereo/DeviceHooks.cpp), so the switch takes effect at the next
-/// creation, not live; Binds counts the state objects created with a twin.
+/// Group 15 (stereo_rt\, tools/asym_tests/stereo_rt_shaders.py + foveated_rt_trace_shaders.py +
+/// foveated_rt_filter_shaders.py): stereo ray-traced reflection/PT DXIL libraries (swapped at CreateStateObject)
+/// and foveated NRD ReLAX / FilterRayTracedLocalShadow compute twins (swapped at SetPipelineState).
 #[no_mangle]
 pub static CyberpunkVR_StereoRtPatch: AtomicU32 = AtomicU32::new(1);
 #[no_mangle]

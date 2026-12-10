@@ -367,6 +367,11 @@ pub extern "C" fn cvr_foveated_get_settings() -> Settings {
 pub extern "C" fn cvr_foveated_get_applied_settings() -> Settings {
     delay().applied
 }
+/// Returns `(applied, requested)` under a single `DELAY` lock (avoids double-locking / torn reads).
+pub fn get_settings_pair() -> (Settings, Settings) {
+    let d = delay();
+    (d.applied, d.requested)
+}
 #[no_mangle]
 pub extern "C" fn cvr_foveated_set_settings(v: Settings) {
     delay().request(v, tick_ms());

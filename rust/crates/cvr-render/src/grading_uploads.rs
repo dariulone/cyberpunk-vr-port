@@ -703,6 +703,7 @@ unsafe fn process_buf_upload<F: FnOnce(u32, u32, *mut c_void) -> i64>(
         && (size == crate::block_rewrites::NRD_RELAX_PREPASS_BYTES
             || size == crate::block_rewrites::NRD_RELAX_ATROUS_BYTES)
         && crate::block_rewrites::rt_filter_foveation_active()
+        && crate::shader_patches::stereo_rt_filter_active()
         && crate::upload_registry::registered_cbv_fits(
             idx,
             crate::block_rewrites::NRD_RELAX_FOVEATED_BYTES,
@@ -721,7 +722,7 @@ unsafe fn process_buf_upload<F: FnOnce(u32, u32, *mut c_void) -> i64>(
     if (size == crate::block_rewrites::RT_COMMON_BYTES
         || size == crate::block_rewrites::RT_COMMON_LEGACY_BYTES)
         && crate::block_rewrites::rt_trace_foveation_active()
-        && crate::shader_patches::stereo_rt_loaded()
+        && crate::shader_patches::stereo_rt_trace_active()
         && crate::upload_registry::registered_cbv_fits(
             idx,
             crate::block_rewrites::RT_COMMON_FOVEATED_BYTES,
@@ -1266,6 +1267,7 @@ pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i
         && (size == crate::block_rewrites::NRD_RELAX_PREPASS_BYTES
             || size == crate::block_rewrites::NRD_RELAX_ATROUS_BYTES)
         && crate::block_rewrites::rt_filter_foveation_active()
+        && crate::shader_patches::stereo_rt_filter_active()
     {
         let mut extended = Aligned([0u8; crate::block_rewrites::NRD_RELAX_FOVEATED_BYTES as usize]);
         if let Some(ship) = crate::block_rewrites::rt_filter_foveation_write(
@@ -1280,7 +1282,7 @@ pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i
     if (size == crate::block_rewrites::RT_COMMON_BYTES
         || size == crate::block_rewrites::RT_COMMON_LEGACY_BYTES)
         && crate::block_rewrites::rt_trace_foveation_active()
-        && crate::shader_patches::stereo_rt_loaded()
+        && crate::shader_patches::stereo_rt_trace_active()
     {
         let mut extended = Aligned([0u8; crate::block_rewrites::RT_COMMON_FOVEATED_BYTES as usize]);
         if let Some(ship) = crate::block_rewrites::rt_trace_foveation_write(

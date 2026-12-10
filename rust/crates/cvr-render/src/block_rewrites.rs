@@ -81,7 +81,7 @@ pub static CyberpunkVR_DebugFoveatedRtFilterUploads: AtomicU64 = AtomicU64::new(
 #[no_mangle]
 pub static CyberpunkVR_FoveatedRtTraceMode: AtomicU32 = AtomicU32::new(0);
 /// Live switch: 1 = align RT/ReLAX foveation `[r_in, r_out]` to the circumscribed radius of the active
-/// Foveated DLSS/FSR sharp box so 100% of the sharp box (including all 4 corners) stays native 1x1 (default);
+/// Foveated DLSS/FSR sharp box (`r_in = 0.005 * hypot(W, H)`) so the sharp box's block centers stay inside `r_in` (default);
 /// 0 = fixed `[0.22, 0.36]`.
 #[no_mangle]
 pub static CyberpunkVR_FoveatedRtTighten: AtomicU32 = AtomicU32::new(1);
@@ -637,14 +637,27 @@ pub unsafe fn ssr_foveation_write(
     (ship == SSR_FOVEATED_BYTES).then_some(ship)
 }
 
+/// Reads both eyes' lens axes and (when needed) asymmetric frustum sums under a single `VIEWS` lock.
 #[cfg(feature = "rust-build")]
-fn rt_eye_asym_sums() -> Option<[f32; 2]> {
-    let w = crate::eye_windows::eye_windows(true)?;
-    Some([w[0].l + w[0].r, w[1].l + w[1].r])
+fn rt_eye_geometry(need_asym: bool) -> ([[f32; 2]; 2], Option<[f32; 2]>) {
+    if !crate::eye_windows::projection_active() {
+        return ([[0.5, 0.5], [0.5, 0.5]], None);
+    }
+    match crate::eye_windows::eye_windows(true) {
+        Some(w) => {
+            let axes = [
+                crate::foveated::axis_of(w[0].l, w[0].r, w[0].d, w[0].u),
+                crate::foveated::axis_of(w[1].l, w[1].r, w[1].d, w[1].u),
+            ];
+            let asym = need_asym.then_some([w[0].l + w[0].r, w[1].l + w[1].r]);
+            (axes, asym)
+        }
+        None => ([[0.5, 0.5], [0.5, 0.5]], None),
+    }
 }
 #[cfg(not(feature = "rust-build"))]
-fn rt_eye_asym_sums() -> Option<[f32; 2]> {
-    None
+fn rt_eye_geometry(_need_asym: bool) -> ([[f32; 2]; 2], Option<[f32; 2]>) {
+    ([[0.5, 0.5], [0.5, 0.5]], None)
 }
 
 fn read_f32_le(buf: &[u8], off: usize) -> f32 {
@@ -730,13 +743,15 @@ pub(crate) fn rt_filter_foveation_pack_row45(
     NRD_RELAX_FOVEATED_BYTES
 }
 
-/// Selects the active Foveated DLSS or Foveated FSR sharp region (DLSS takes priority when active).
+/// Selects the active Foveated DLSS or Foveated FSR sharp region based on actual runtime foveation activity
+/// (not just user settings, so idle Foveated DLSS under DLSS-RR / FSR / XeSS / TAA never inflates RT radii).
 fn rt_select_foveation_region(
     dlss: crate::foveated::Settings,
     shared: crate::foveated::Settings,
+    dlss_active: bool,
     fsr_active: bool,
 ) -> Option<crate::foveated::Settings> {
-    if crate::foveated::enabled(dlss) {
+    if dlss_active && crate::foveated::enabled(dlss) {
         Some(dlss)
     } else if fsr_active {
         Some(shared)
@@ -746,8 +761,17 @@ fn rt_select_foveation_region(
 }
 
 #[cfg(feature = "rust-build")]
+fn rt_foveated_dlss_active() -> bool {
+    crate::foveated_dlss::is_foveating()
+}
+#[cfg(not(feature = "rust-build"))]
+fn rt_foveated_dlss_active() -> bool {
+    false
+}
+
+#[cfg(feature = "rust-build")]
 fn rt_foveated_fsr_active() -> bool {
-    crate::foveated_fsr::mode() != 0
+    crate::foveated_fsr::is_foveating()
 }
 #[cfg(not(feature = "rust-build"))]
 fn rt_foveated_fsr_active() -> bool {
@@ -755,11 +779,13 @@ fn rt_foveated_fsr_active() -> bool {
 }
 
 fn rt_active_foveation_region() -> Option<crate::foveated::Settings> {
-    rt_select_foveation_region(
-        crate::foveated::cvr_foveated_get_applied_settings(),
-        crate::foveated::cvr_foveated_get_settings(),
-        rt_foveated_fsr_active(),
-    )
+    let dlss_active = rt_foveated_dlss_active();
+    let fsr_active = !dlss_active && rt_foveated_fsr_active();
+    if !dlss_active && !fsr_active {
+        return None;
+    }
+    let (applied, requested) = crate::foveated::get_settings_pair();
+    rt_select_foveation_region(applied, requested, dlss_active, fsr_active)
 }
 
 fn rt_fixed_region_center(axis: [f32; 2], s: crate::foveated::Settings) -> [f32; 2] {
@@ -772,12 +798,11 @@ fn rt_fixed_region_center(axis: [f32; 2], s: crate::foveated::Settings) -> [f32;
     ]
 }
 
-fn resolve_rt_foveation_uvs(skip: bool) -> ([f32; 2], [f32; 2]) {
-    if skip {
-        return ([0.5, 0.5], [0.5, 0.5]);
-    }
-    let base = [crate::foveated::eye_axis(0), crate::foveated::eye_axis(1)];
-    if let Some(region) = rt_active_foveation_region() {
+fn resolve_rt_foveation_uvs(
+    base: [[f32; 2]; 2],
+    coupled_region: Option<crate::foveated::Settings>,
+) -> ([f32; 2], [f32; 2]) {
+    if let Some(region) = coupled_region {
         let s = crate::foveated::normalize(region);
         let resolved = crate::eye_gaze::resolve_eye_centers(
             base,
@@ -797,9 +822,9 @@ fn resolve_rt_foveation_uvs(skip: bool) -> ([f32; 2], [f32; 2]) {
 }
 
 /// Computes Euclidean `[r_in, r_out]` UV radii for foveated RT shaders (`cb6[45]` ReLAX & `cb6[207]` DXR).
-/// When `tighten` is enabled and a Foveated DLSS/FSR sharp region is active, `r_in` matches the circumscribed
-/// half-diagonal `0.005 * hypot(W, H)` of the sharp box so 100% of the sharp box (including all 4 corners) stays
-/// native 1x1, preserving the fallback transition ring width `fallback[1] - fallback[0]` outside the box.
+/// When `tighten` is enabled and a Foveated DLSS/FSR sharp region is actively running, `r_in` matches the
+/// circumscribed half-diagonal `0.005 * hypot(W, H)` of the sharp box, preserving the fallback transition
+/// ring width `fallback[1] - fallback[0]` outside the box.
 pub fn rt_foveation_radii(
     tighten: bool,
     region: Option<crate::foveated::Settings>,
@@ -843,20 +868,15 @@ pub unsafe fn rt_filter_foveation_write(
     let skip_gaze = mode == 0
         || (side != 0 && side != 1)
         || (engine_stereo_on && (!engine_stereo_rendering || side != 0));
-    let (left_uv, right_uv) = resolve_rt_foveation_uvs(skip_gaze);
-    let radii = if skip_gaze {
-        [0.22, 0.36]
+    let (left_uv, right_uv, radii, eye_asym) = if skip_gaze {
+        ([0.5, 0.5], [0.5, 0.5], [0.22, 0.36], None)
     } else {
-        rt_foveation_radii(
-            CyberpunkVR_FoveatedRtTighten.load(Ordering::Relaxed) != 0,
-            rt_active_foveation_region(),
-            [0.22, 0.36],
-        )
-    };
-    let eye_asym = if !skip_gaze && engine_stereo_on {
-        rt_eye_asym_sums()
-    } else {
-        None
+        let tighten = CyberpunkVR_FoveatedRtTighten.load(Ordering::Relaxed) != 0;
+        let region = tighten.then(rt_active_foveation_region).flatten();
+        let (axes, asym) = rt_eye_geometry(engine_stereo_on);
+        let (l, r) = resolve_rt_foveation_uvs(axes, region);
+        let rad = rt_foveation_radii(tighten, region, [0.22, 0.36]);
+        (l, r, rad, asym)
     };
     let ship = rt_filter_foveation_pack_row45(
         buf,
@@ -965,15 +985,15 @@ pub unsafe fn rt_trace_foveation_write(
     let skip_gaze = mode == 0
         || (side != 0 && side != 1)
         || (engine_stereo_on && (!engine_stereo_rendering || side != 0));
-    let (left_uv, right_uv) = resolve_rt_foveation_uvs(skip_gaze);
-    let radii = if skip_gaze {
-        [0.22, 0.36]
+    let (left_uv, right_uv, radii) = if skip_gaze {
+        ([0.5, 0.5], [0.5, 0.5], [0.22, 0.36])
     } else {
-        rt_foveation_radii(
-            CyberpunkVR_FoveatedRtTighten.load(Ordering::Relaxed) != 0,
-            rt_active_foveation_region(),
-            [0.22, 0.36],
-        )
+        let tighten = CyberpunkVR_FoveatedRtTighten.load(Ordering::Relaxed) != 0;
+        let region = tighten.then(rt_active_foveation_region).flatten();
+        let (axes, _) = rt_eye_geometry(false);
+        let (l, r) = resolve_rt_foveation_uvs(axes, region);
+        let rad = rt_foveation_radii(tighten, region, [0.22, 0.36]);
+        (l, r, rad)
     };
     let ship = rt_trace_foveation_pack_row207(
         buf,
@@ -1961,7 +1981,7 @@ mod tests {
                 b[row * 16 + i * 4..row * 16 + i * 4 + 4].copy_from_slice(&f.to_le_bytes());
             }
         };
-        let r45 = |b: &[u8], off: usize| u32::from_ne_bytes(b[720 + off..724 + off].try_into().unwrap());
+        let r45 = |b: &[u8], off: usize| u32::from_le_bytes(b[720 + off..724 + off].try_into().unwrap());
 
         // Asymmetric Quest-like frustum: left eye l+r < 0 => dot(fwd, right) < 0.
         set_vec3(&mut buf, 17, [1.0, 0.0, 0.0]);
@@ -2006,6 +2026,33 @@ mod tests {
             [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
         );
         assert_eq!(r45(&buf, 0), 0);
+        assert_eq!(r45(&buf, 8), RT_FOVEATED_TAG_HI24);
+
+        // Non-engine-stereo (AER): side 0/1 selects physical eye via main_is_right.
+        let _ = rt_filter_foveation_pack_row45(
+            &mut buf, NRD_RELAX_PREPASS_BYTES, 0, true, false, false, None, 2,
+            [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+        );
+        assert_eq!(r45(&buf, 0), pack_unorm16_pair(0.38, 0.41));
+        let _ = rt_filter_foveation_pack_row45(
+            &mut buf, NRD_RELAX_PREPASS_BYTES, 1, true, false, false, None, 2,
+            [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+        );
+        assert_eq!(r45(&buf, 0), pack_unorm16_pair(0.62, 0.41));
+
+        // eye_asym_sums = None fallback under engine_stereo uses default OpenXR sign (asym < 0 -> left).
+        set_vec3(&mut buf, 19, [-0.15, 0.0, 1.0]);
+        let _ = rt_filter_foveation_pack_row45(
+            &mut buf, NRD_RELAX_PREPASS_BYTES, 0, true, true, true, None, 2,
+            [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+        );
+        assert_eq!(r45(&buf, 0), pack_unorm16_pair(0.62, 0.41));
+
+        // engine_stereo_rendering = false forces effective_mode = 0.
+        let _ = rt_filter_foveation_pack_row45(
+            &mut buf, NRD_RELAX_PREPASS_BYTES, 0, true, true, false, Some([-0.3, 0.3]), 2,
+            [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+        );
         assert_eq!(r45(&buf, 8), RT_FOVEATED_TAG_HI24);
 
         // Wrong size: untouched.
@@ -2096,8 +2143,20 @@ mod tests {
         let off = crate::foveated::Settings::default();
         let mut fsr_shared = mk(45.0, 45.0);
         fsr_shared.mode = 0;
-        assert!(rt_select_foveation_region(off, fsr_shared, false).is_none());
-        let picked = rt_select_foveation_region(off, fsr_shared, true).expect("fsr active");
-        assert!((picked.width_percent - 45.0).abs() < 1e-5 && (picked.height_percent - 45.0).abs() < 1e-5);
+        // Idle Foveated DLSS (e.g. under DLSS-RR) must NOT hijack RT radii even when dlss.mode != 0.
+        assert!(rt_select_foveation_region(mk(70.0, 65.0), fsr_shared, false, false).is_none());
+        // Active FSR wins when DLSS is idle even if stale dlss.mode != 0.
+        let picked_fsr = rt_select_foveation_region(mk(70.0, 65.0), fsr_shared, false, true).expect("fsr active");
+        assert!((picked_fsr.width_percent - 45.0).abs() < 1e-5 && (picked_fsr.height_percent - 45.0).abs() < 1e-5);
+        // Active DLSS takes priority when actually running.
+        let picked_dlss = rt_select_foveation_region(mk(40.0, 40.0), fsr_shared, true, false).expect("dlss active");
+        assert!((picked_dlss.width_percent - 40.0).abs() < 1e-5);
+        // Lower clamp on very small boxes (20x20 -> half_diag 0.1414 -> clamped to 0.16, r_out 0.30).
+        let small = rt_foveation_radii(true, Some(mk(20.0, 20.0)), [0.22, 0.36]);
+        assert!((small[0] - 0.16).abs() < 1e-5 && (small[1] - 0.30).abs() < 1e-5);
+        // Uncoupled (tighten = false -> None) keeps unshifted axes without applying DLSS fixed offsets.
+        let (l, r) = resolve_rt_foveation_uvs([[0.62, 0.41], [0.38, 0.41]], None);
+        assert!((l[0] - 0.62).abs() < 1e-5 && (r[0] - 0.38).abs() < 1e-5);
+        assert!(rt_select_foveation_region(off, fsr_shared, false, false).is_none());
     }
 }

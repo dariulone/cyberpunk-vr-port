@@ -52,10 +52,6 @@ CACHE_SHADERS = {
     '3ed0bd4a1957e0cc': (546613, 3652),
     '652db2d6618650db': (8070606, 5960),
 }
-COMPUTE_SHADERS = (
-    '3ed0bd4a1957e0cc',
-    '652db2d6618650db',
-)
 
 
 def flt(v: float) -> str:
@@ -74,8 +70,50 @@ def replace_exact(text: str, old: str, new: str, count: int = 1) -> str:
     return text.replace(old, new)
 
 
+def verify_source_dxbc(raw: bytes, expected_hash: str, origin: str) -> None:
+    if len(raw) < 32 or raw[:4] != b'DXBC':
+        raise ValueError(f'{origin}: slice for {expected_hash} is not a DXBC container ({len(raw)} B)')
+    actual = f'{ham.fnv1a(raw):016x}'
+    if actual != expected_hash:
+        raise ValueError(
+            f'{origin}: FNV-1a mismatch for {expected_hash} (got {actual}, {len(raw)} B) '
+            '— cache offsets or source file do not match Patch 2.51'
+        )
+
+
+def ensure_decl(ir: str, needle: str, decl: str) -> str:
+    if needle in ir:
+        return ir
+    m = re.search(r'^declare ', ir, re.MULTILINE)
+    if not m:
+        raise ValueError(f'Could not find declare section while inserting {needle}')
+    return ir[:m.start()] + decl + '\n\n' + ir[m.start():]
+
+
+def ensure_cbuf_i32_decl(ir: str) -> str:
+    if '%dx.types.CBufRet.i32 = type' not in ir:
+        m = re.search(r'^%dx\.types\.CBufRet\.f32 = type [^\n]+\n', ir, re.MULTILINE)
+        if not m:
+            raise ValueError('Could not find %dx.types.CBufRet.f32 type declaration')
+        ir = ir[:m.end()] + '%dx.types.CBufRet.i32 = type { i32, i32, i32, i32 }\n' + ir[m.end():]
+    return ensure_decl(
+        ir,
+        '@dx.op.cbufferLoadLegacy.i32',
+        '; Function Attrs: nounwind readonly\ndeclare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32) #1',
+    )
+
+
+def ensure_binary_f32_decl(ir: str) -> str:
+    return ensure_decl(
+        ir,
+        '@dx.op.binary.f32',
+        '; Function Attrs: nounwind readnone\ndeclare float @dx.op.binary.f32(i32, float, float) #0',
+    )
+
+
 def grow_cb6_3300_to_3328(ir: str, wrapper_name: str) -> str:
     """Grow cb6 (%gCommonConstants or %SHARED) from 3300 -> 3328 B so row 207 (bytes 3312..3327) is valid."""
+    ir = ensure_cbuf_i32_decl(ir)
     ir = replace_exact(
         ir,
         f'%{wrapper_name} = type {{ %struct.RaytracingCommonConstants }}\n',
@@ -93,9 +131,10 @@ def emit_cb207_eval(
     inv_h: str,
     block_shift: int = 3,
 ) -> str:
-    """Emit block-uniform (8x8 for DXR, 16x16 for CS) evaluation of (%fov.mode, %fov.mid, %fov.out) from cb6[207]."""
+    """Emit warp-coherent block-center evaluation of (%fov.mode, %fov.m1, %fov.m2, %fov.mid, %fov.out)
+    from cb6[207]. Uses block_shift=3 (8x8) for DXR RayGens and block_shift=4 (16x16) for 16x16 CS."""
     inv_u16 = flt(1.0 / 65535.0)
-    mask = -(1 << block_shift)
+    mask = s32(-(1 << block_shift))
     half = 1 << (block_shift - 1)
     return '\n'.join([
         f'  %fov.r207 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle {cb_handle}, i32 207)',
@@ -106,14 +145,16 @@ def emit_cb207_eval(
         f'  %fov.tag_ok = icmp eq i32 %fov.tag, {s32(TAG_HI24)}',
         '  %fov.raw_mode = and i32 %fov.ctl, 255',
         '  %fov.mode = select i1 %fov.tag_ok, i32 %fov.raw_mode, i32 0',
-        f'  %fov.bx = and i32 {px}, {mask}',
-        f'  %fov.by = and i32 {py}, {mask}',
-        f'  %fov.cx = add i32 %fov.bx, {half}',
-        f'  %fov.cy = add i32 %fov.by, {half}',
-        '  %fov.cxf = sitofp i32 %fov.cx to float',
-        '  %fov.cyf = sitofp i32 %fov.cy to float',
-        f'  %fov.u = fmul fast float %fov.cxf, {inv_w}',
-        f'  %fov.v = fmul fast float %fov.cyf, {inv_h}',
+        '  %fov.m1 = icmp eq i32 %fov.mode, 1',
+        '  %fov.m2 = icmp uge i32 %fov.mode, 2',
+        f'  %fov.bx0 = and i32 {px}, {mask}',
+        f'  %fov.by0 = and i32 {py}, {mask}',
+        f'  %fov.bx = add i32 %fov.bx0, {half}',
+        f'  %fov.by = add i32 %fov.by0, {half}',
+        '  %fov.bxf = uitofp i32 %fov.bx to float',
+        '  %fov.byf = uitofp i32 %fov.by to float',
+        f'  %fov.u = fmul fast float %fov.bxf, {inv_w}',
+        f'  %fov.v = fmul fast float %fov.byf, {inv_h}',
         '  %fov.gxi = and i32 %fov.gp, 65535',
         '  %fov.gyi = lshr i32 %fov.gp, 16',
         '  %fov.gxf = uitofp i32 %fov.gxi to float',
@@ -135,8 +176,6 @@ def emit_cb207_eval(
         '  %fov.d2 = fadd fast float %fov.du2, %fov.dv2',
         '  %fov.mid = fcmp fast ogt float %fov.d2, %fov.rin2',
         '  %fov.out = fcmp fast ogt float %fov.d2, %fov.rout2',
-        '  %fov.m1 = icmp eq i32 %fov.mode, 1',
-        '  %fov.m2 = icmp uge i32 %fov.mode, 2',
     ])
 
 
@@ -155,11 +194,15 @@ def patch_reflection_lib(
     ll_old: str,
     ll_new: str,
 ) -> str:
-    """Shared patcher for RT reflection libraries: stereo_rt eye_origin+fog_origin + foveated TMax & local-light loop.
-    Note: secondary sun-shadow TraceRay #3 is intentionally kept active — forcing sun visibility to 1.0
+    """Apply upstream stereo_rt (eye_origin + fog_origin), then layer cb6[207] foveated primary
+    reflection TMax scaling (clamped >= TMin=1e-6) and peripheral local-light-loop skip.
+
+    Note: Secondary sun-visibility shadow TraceRay inside reflections is intentionally NOT skipped —
+    skipping it causes the reflection shader to assume every hit point sees the sun unoccluded, which
     makes shaded surrounding buildings reflect as sunlit in daytime canyon scenes (ManualSave-5)."""
     ir, _ = srt.fog_origin(srt.eye_origin(ir, 1.0, biased))
     ir = grow_cb6_3300_to_3328(ir, 'gCommonConstants')
+    ir = ensure_binary_f32_decl(ir)
 
     fov_eval = emit_cb207_eval(cb_h, px, py, inv_w, inv_h, block_shift=3)
     fov_flags = '\n'.join([
@@ -183,8 +226,8 @@ def patch_reflection_lib(
     return ir
 
 
-def patch_577c(ir: str) -> str:
-    """rgs_reflection_opaque_main: stereo_rt eye_origin+fog_origin + foveated TMax & local-light loop."""
+def patch_rgs_reflection_opaque_a(ir: str) -> str:
+    """7109222edec1f60a: rgs_reflection_opaque_main + stereo_rt + foveated TMax & local-light loop."""
     return patch_reflection_lib(
         ir,
         biased=True,
@@ -197,7 +240,8 @@ def patch_577c(ir: str) -> str:
         ),
         tr1_new=(
             '  %573 = extractvalue %dx.types.CBufRet.f32 %572, 1\n'
-            '  %fov.tmax1 = fmul fast float %573, %fov.tmax_s\n'
+            '  %fov.tmax1_raw = fmul fast float %573, %fov.tmax_s\n'
+            '  %fov.tmax1 = call float @dx.op.binary.f32(i32 35, float %fov.tmax1_raw, float 0x3EB0C6F7A0000000)  ; FMax(a,b)\n'
             '  %574 = call %dx.types.Handle @dx.op.createHandleForLib.struct.RaytracingAccelerationStructure(i32 160, %struct.RaytracingAccelerationStructure %14)  ; CreateHandleForLib(Resource)\n'
             '  call void @dx.op.traceRay.struct.Payload(i32 157, %dx.types.Handle %574, i32 16, i32 129, i32 1, i32 1, i32 0, float %315, float %316, float %317, float 0x3EB0C6F7A0000000, float %519, float %520, float %521, float %fov.tmax1, %struct.Payload* nonnull %32)'
         ),
@@ -206,8 +250,8 @@ def patch_577c(ir: str) -> str:
     )
 
 
-def patch_d657(ir: str) -> str:
-    """rgs_reflection_opaque_main permutation #2: stereo_rt eye_origin+fog_origin + foveated TMax & local-light loop."""
+def patch_rgs_reflection_opaque_b(ir: str) -> str:
+    """8c19771b034a6916: rgs_reflection_opaque_main permutation #2 + stereo_rt + foveated TMax & local-light loop."""
     return patch_reflection_lib(
         ir,
         biased=True,
@@ -220,7 +264,8 @@ def patch_d657(ir: str) -> str:
         ),
         tr1_new=(
             '  %604 = extractvalue %dx.types.CBufRet.f32 %603, 1\n'
-            '  %fov.tmax1 = fmul fast float %604, %fov.tmax_s\n'
+            '  %fov.tmax1_raw = fmul fast float %604, %fov.tmax_s\n'
+            '  %fov.tmax1 = call float @dx.op.binary.f32(i32 35, float %fov.tmax1_raw, float 0x3EB0C6F7A0000000)  ; FMax(a,b)\n'
             '  %605 = call %dx.types.Handle @dx.op.createHandleForLib.struct.RaytracingAccelerationStructure(i32 160, %struct.RaytracingAccelerationStructure %11)  ; CreateHandleForLib(Resource)\n'
             '  call void @dx.op.traceRay.struct.Payload(i32 157, %dx.types.Handle %605, i32 16, i32 129, i32 1, i32 1, i32 0, float %345, float %346, float %347, float 0x3EB0C6F7A0000000, float %550, float %551, float %552, float %fov.tmax1, %struct.Payload* nonnull %28)'
         ),
@@ -229,12 +274,14 @@ def patch_d657(ir: str) -> str:
     )
 
 
-def patch_7c98(ir: str) -> str:
-    """rgs_reflection_transparent_main: stereo_rt eye_origin+fog_origin + foveated TMax & local-light loop."""
+def patch_rgs_reflection_transparent(ir: str) -> str:
+    """64a1074be946ecf9: rgs_reflection_transparent_main + stereo_rt + foveated TMax & local-light loop.
+    Foveation evaluation is inserted inside ; <label>:74 (after transparent-depth early-out) so opaque pixels
+    never pay cb6[207] load / radial ALU."""
     return patch_reflection_lib(
         ir,
         biased=False,
-        inv_anchor='  %43 = extractvalue %dx.types.CBufRet.f32 %41, 3\n',
+        inv_anchor='; <label>:74                                      ; preds = %0\n',
         cb_h='%30', px='%35', py='%36', inv_w='%42', inv_h='%43',
         tr1_old=(
             '  %157 = extractvalue %dx.types.CBufRet.f32 %156, 1\n'
@@ -243,7 +290,8 @@ def patch_7c98(ir: str) -> str:
         ),
         tr1_new=(
             '  %157 = extractvalue %dx.types.CBufRet.f32 %156, 1\n'
-            '  %fov.tmax1 = fmul fast float %157, %fov.tmax_s\n'
+            '  %fov.tmax1_raw = fmul fast float %157, %fov.tmax_s\n'
+            '  %fov.tmax1 = call float @dx.op.binary.f32(i32 35, float %fov.tmax1_raw, float 0x3EB0C6F7A0000000)  ; FMax(a,b)\n'
             '  %158 = call %dx.types.Handle @dx.op.createHandleForLib.struct.RaytracingAccelerationStructure(i32 160, %struct.RaytracingAccelerationStructure %12)  ; CreateHandleForLib(Resource)\n'
             '  call void @dx.op.traceRay.struct.Payload(i32 157, %dx.types.Handle %158, i32 16, i32 129, i32 1, i32 1, i32 0, float %141, float %142, float %143, float 0x3EB0C6F7A0000000, float %149, float %150, float %151, float %fov.tmax1, %struct.Payload* nonnull %28)'
         ),
@@ -252,23 +300,26 @@ def patch_7c98(ir: str) -> str:
     )
 
 
-def patch_b761(ir: str) -> str:
-    """rgs_diffuse_main (RenderRayTracedAmbientOcclusion / Diffuse GI): unbiased 1-spp cap in mid/outer rings.
+def patch_rgs_diffuse(ir: str) -> str:
+    """2a1c588e63d2a5d2: rgs_diffuse_main (RenderRayTracedAmbientOcclusion / Diffuse GI): unbiased 1-spp cap
+    in mid/outer rings when engine requests > 1 spp. Evaluated after bounds & sky early-outs (inside %59).
     Note: TMax is intentionally NOT shortened — shortening diffuse sky-occlusion TMax causes rays under
     tall buildings or overpasses to miss early and leak bright sky radiance into shaded matte surfaces."""
     ir = grow_cb6_3300_to_3328(ir, 'gCommonConstants')
 
-    # Insert foveation eval right after %45 = cb6[58].y (extract invW/invH from %43).
-    anchor = '  %45 = extractvalue %dx.types.CBufRet.f32 %43, 1\n'
+    # Insert right after %251 = cb6[75].x (engine spp) inside %59 (after bounds & sky early-outs; dominates loop & norm).
+    anchor = '  %251 = extractvalue %dx.types.CBufRet.f32 %250, 0\n'
     fov_eval = emit_cb207_eval('%10', '%40', '%41', '%fov.iw', '%fov.ih', block_shift=3)
     fov_block = '\n'.join([
         '  %fov.iw = extractvalue %dx.types.CBufRet.f32 %43, 2',
         '  %fov.ih = extractvalue %dx.types.CBufRet.f32 %43, 3',
         fov_eval,
-        # Cap sample count to 1 spp in outer (mode 1) or mid+outer (mode 2) when engine requests > 1 spp.
+        # Cap sample count to 1 spp in outer (mode 1) or mid+outer (mode 2) ONLY when engine requests > 1 spp.
         '  %fov.c1 = and i1 %fov.m1, %fov.out',
         '  %fov.c2 = and i1 %fov.m2, %fov.mid',
-        '  %fov.cap1 = or i1 %fov.c1, %fov.c2',
+        '  %fov.want_cap = or i1 %fov.c1, %fov.c2',
+        '  %fov.gt1 = fcmp fast ogt float %251, 1.000000e+00',
+        '  %fov.cap1 = and i1 %fov.want_cap, %fov.gt1',
     ]) + '\n'
     ir = replace_exact(ir, anchor, anchor + fov_block)
 
@@ -303,12 +354,13 @@ def patch_b761(ir: str) -> str:
     return ir
 
 
-def patch_3ed0(ir: str) -> str:
-    """FilterRayTracedLocalShadow Pass 1: skip 3x3 bilateral loop & emit blockerDist=0.0 (auto-bypasses Pass 2!)."""
+def patch_local_shadow_pass1(ir: str) -> str:
+    """3ed0bd4a1957e0cc: FilterRayTracedLocalShadow Pass 1: skip 3x3 bilateral loop outside fovea while
+    preserving center distance-based shadow fade ((lightFlags & 0x8000) == 0) and emitting blockerDist=0.0
+    (auto-bypasses Pass 2). Evaluated inside %25 (after sky & numLights==0 early-outs, outside light loop)."""
     ir = grow_cb6_3300_to_3328(ir, 'SHARED')
 
-    # Ensure CBufRet.i32 + cbufferLoadLegacy.i32 are declared if absent (3ed0 already loads cb6[81] as i32, verify!).
-    anchor = '  %7 = call i32 @dx.op.threadId.i32(i32 93, i32 1)  ; ThreadId(component)\n'
+    anchor = '; <label>:25                                      ; preds = %11\n'
     fov_eval = emit_cb207_eval('%5', '%6', '%7', '%fov.iw', '%fov.ih', block_shift=4)
     fov_block = '\n'.join([
         '  %fov.r58 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %5, i32 58)',
@@ -333,59 +385,92 @@ def patch_3ed0(ir: str) -> str:
         '  br i1 %fov.run3x3, label %45, label %fov.skip3',
         '',
         'fov.skip3:                                        ; preds = %32',
-        '  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %1, i32 %6, i32 %7, i32 %27, float %43, float 0.000000e+00, float %43, float %43, i8 15)  ; TextureStore(srv,coord0,coord1,coord2,value0,value1,value2,value3,mask)',
+        '  %fov.fd0 = fmul fast float %29, %41',
+        '  %fov.fd1 = call float @dx.op.unary.f32(i32 7, float %fov.fd0)  ; Saturate(value)',
+        '  %fov.fd2 = fmul fast float %fov.fd1, %fov.fd1',
+        '  %fov.fd3 = select i1 %42, float %fov.fd2, float 1.000000e+00',
+        '  %fov.sh = select i1 %38, float %fov.fd3, float %43',
+        '  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %1, i32 %6, i32 %7, i32 %27, float %fov.sh, float 0.000000e+00, float %fov.sh, float %fov.sh, i8 15)  ; TextureStore(srv,coord0,coord1,coord2,value0,value1,value2,value3,mask)',
         '  br label %107',
     ]) + '\n'
     ir = replace_exact(ir, old_br, new_br)
     return ir
 
 
-def patch_652d(ir: str) -> str:
-    """FilterRayTracedLocalShadow Pass 2: halve 8-tap Poisson loop to 4 taps in mid ring (outer already auto-bypassed by Pass 1)."""
+def patch_local_shadow_pass2(ir: str) -> str:
+    """652db2d6618650db: FilterRayTracedLocalShadow Pass 2: in Balanced (mode 1) mid-ring, stride the 8-tap
+    Poisson loop by 2 ({0, 2, 4, 6} spanning all 4 quadrants) instead of truncating 0..3 (which sits in a
+    single half-plane and causes frame-to-frame shadow swimming). Mode 1 outer and Mode 2 mid+outer are
+    already auto-bypassed by Pass 1's blockerDist=0.0. Evaluated inside %141 (after numLights & blockerDist)."""
     ir = grow_cb6_3300_to_3328(ir, 'SHARED')
 
-    anchor = '  %19 = extractvalue %dx.types.CBufRet.f32 %17, 3\n'
+    anchor = '; <label>:141                                     ; preds = %134\n'
     fov_eval = emit_cb207_eval('%6', '%7', '%8', '%18', '%19', block_shift=4)
     fov_block = '\n'.join([
         fov_eval,
-        '  %fov.on = icmp ne i32 %fov.mode, 0',
-        '  %fov.half = and i1 %fov.on, %fov.mid',
-        '  %fov.taps = select i1 %fov.half, i32 4, i32 8',
+        '  %fov.half = and i1 %fov.m1, %fov.mid',
+        '  %fov.stride = select i1 %fov.half, i32 2, i32 1',
     ]) + '\n'
     ir = replace_exact(ir, anchor, anchor + fov_block)
 
     ir = replace_exact(
         ir,
-        '  %394 = icmp eq i32 %393, 8\n',
-        '  %394 = icmp eq i32 %393, %fov.taps\n',
+        '  %393 = add nuw nsw i32 %290, 1\n',
+        '  %393 = add nuw nsw i32 %290, %fov.stride\n',
     )
     return ir
 
 
+def load_raw(h: str, args: argparse.Namespace, cache_bytes: bytes | None) -> bytes:
+    if args.source is not None:
+        src_path = args.source / f'{h}.dxil'
+        if not src_path.exists():
+            raise FileNotFoundError(f'Missing source shader: {src_path}')
+        raw = src_path.read_bytes()
+        verify_source_dxbc(raw, h, str(src_path))
+        return raw
+    off, sz = CACHE_SHADERS[h]
+    raw = cache_bytes[off:off + sz]
+    if len(raw) != sz:
+        raise ValueError(f'{args.cache}: truncated slice for {h} ({len(raw)} != {sz})')
+    verify_source_dxbc(raw, h, f'{args.cache}@{off}')
+    return raw
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--cache', type=Path, default=DEFAULT_CACHE, help='Cyberpunk 2077 staticshader_final.cache')
+    p.add_argument(
+        '--cache',
+        type=Path,
+        default=DEFAULT_CACHE,
+        help='Cyberpunk 2077 staticshader_final.cache (used when --source is not set)',
+    )
+    p.add_argument(
+        '--source',
+        type=Path,
+        default=None,
+        help='Optional directory containing original unpatched .dxil files',
+    )
     p.add_argument('--out', type=Path, default=ROOT / 'src/Shaders/stereo_rt', help='Output stereo_rt directory')
     args = p.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
-    cache_bytes = args.cache.read_bytes()
+    cache_bytes = None if args.source is not None else args.cache.read_bytes()
     dxr_patchers = {
-        '7109222edec1f60a': patch_577c,
-        '8c19771b034a6916': patch_d657,
-        '64a1074be946ecf9': patch_7c98,
-        '2a1c588e63d2a5d2': patch_b761,
+        '7109222edec1f60a': patch_rgs_reflection_opaque_a,
+        '8c19771b034a6916': patch_rgs_reflection_opaque_b,
+        '64a1074be946ecf9': patch_rgs_reflection_transparent,
+        '2a1c588e63d2a5d2': patch_rgs_diffuse,
     }
     cs_patchers = {
-        '3ed0bd4a1957e0cc': patch_3ed0,
-        '652db2d6618650db': patch_652d,
+        '3ed0bd4a1957e0cc': patch_local_shadow_pass1,
+        '652db2d6618650db': patch_local_shadow_pass2,
     }
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         for h, fn in dxr_patchers.items():
-            off, sz = CACHE_SHADERS[h]
-            raw = cache_bytes[off:off + sz]
+            raw = load_raw(h, args, cache_bytes)
             ir = ham.disassemble(raw, work)
             patched = fn(ir)
             rebuilt = ham.assemble(patched, work)
@@ -397,8 +482,7 @@ def main() -> int:
             print(f'OK DXR {h}: {len(raw)} -> {len(signed)} B (RDAT preserved, validated & signed) -> {out_path}')
 
         for h, fn in cs_patchers.items():
-            off, sz = CACHE_SHADERS[h]
-            raw = cache_bytes[off:off + sz]
+            raw = load_raw(h, args, cache_bytes)
             ir = ham.disassemble(raw, work)
             patched = fn(ir)
             signed = ham.assemble(patched, work)

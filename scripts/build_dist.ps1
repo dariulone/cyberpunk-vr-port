@@ -190,11 +190,11 @@ if ($mergeTwins.Count -lt 332) { throw "engine-stereo merge twins: $($mergeTwins
 foreach ($twin in $mergeTwins) {
     Add-File $twin.FullName "red4ext\plugins\cyberpunkvrport\shaders\stereo_merge\$($twin.Name)"
 }
-# The ray-traced reflection twins (tools/asym_tests/stereo_rt_shaders.py): the reflection and path-tracing raygens
-# (DXIL libraries) take the view direction from each eye, swapped when the state object is created
-# (Stereo/DeviceHooks.cpp CreateStateObject). 16a3f056d8ec9845 is the transparent raygen as ReFRACT 1.5.1 rewrites it.
-$rtTwins = @(Get-ChildItem -LiteralPath (Need (Join-Path $RepoRoot "src\Shaders\stereo_rt") "ray-traced reflection twins") -Filter *.dxil)
-if ($rtTwins.Count -lt 45) { throw "ray-traced reflection and foveated RT twins: $($rtTwins.Count) of 45 in src\Shaders\stereo_rt" }
+# Ray-traced stereo reflection/PT DXIL libraries (CreateStateObject) and foveated RT compute twins
+# (tools/asym_tests/stereo_rt_shaders.py + foveated_rt_trace_shaders.py + foveated_rt_filter_shaders.py).
+# 16a3f056d8ec9845 is the transparent raygen as ReFRACT 1.5.1 rewrites it.
+$rtTwins = @(Get-ChildItem -LiteralPath (Need (Join-Path $RepoRoot "src\Shaders\stereo_rt") "ray-traced stereo and foveated RT twins") -Filter *.dxil)
+if ($rtTwins.Count -lt 45) { throw "ray-traced stereo and foveated RT twins: $($rtTwins.Count) of 45 in src\Shaders\stereo_rt" }
 foreach ($twin in $rtTwins) {
     Add-File $twin.FullName "red4ext\plugins\cyberpunkvrport\shaders\stereo_rt\$($twin.Name)"
 }

@@ -715,6 +715,14 @@
     "stereo_merge"
    ]
   },
+  "2a1c588e63d2a5d2": {
+   "cache": "staticshader_final.cache",
+   "size": 12104,
+   "digest": "73831602dd92e26119c33ed01621d862",
+   "folders": [
+    "stereo_rt"
+   ]
+  },
   "2a5c51762aaa0eb1": {
    "cache": "shader_final.cache",
    "size": 34742,
@@ -1118,6 +1126,14 @@
     "asym_particles"
    ]
   },
+  "3ed0bd4a1957e0cc": {
+   "cache": "staticshader_final.cache",
+   "size": 3652,
+   "digest": "fb26d98503c5f133ad975678d7c422a9",
+   "folders": [
+    "stereo_rt"
+   ]
+  },
   "3f10801f9e10a7be": {
    "cache": "staticshader_final.cache",
    "size": 8044,
@@ -1506,6 +1522,14 @@
     "hidden_area_es/stereo_light_merge",
     "stereo_light_merge",
     "stereo_merge"
+   ]
+  },
+  "52f40e2d2f20236d": {
+   "cache": "staticshader_final.cache",
+   "size": 10120,
+   "digest": "eff305e2a5fdba59c678d729d9c76adf",
+   "folders": [
+    "stereo_rt"
    ]
   },
   "5333f2d71d60535b": {
@@ -1934,6 +1958,14 @@
     "stereo_merge"
    ]
   },
+  "652db2d6618650db": {
+   "cache": "staticshader_final.cache",
+   "size": 5960,
+   "digest": "01b9d8dfa82e421322070feb6163ab1d",
+   "folders": [
+    "stereo_rt"
+   ]
+  },
   "65607f2f2027b008": {
    "cache": "shader_final.cache",
    "size": 29915,
@@ -2150,6 +2182,14 @@
    "digest": "2ba7c74429749cf751c3be3cbc73fc5b",
    "folders": [
     "stereo_merge"
+   ]
+  },
+  "7344229b9c3a5606": {
+   "cache": "staticshader_final.cache",
+   "size": 12780,
+   "digest": "07b429221e512585ff13688e353348a8",
+   "folders": [
+    "stereo_rt"
    ]
   },
   "734b64c10492a098": {
@@ -2449,6 +2489,14 @@
     "asym_ssr",
     "asym_ssr_es",
     "hidden_area_es/asym_ssr_es"
+   ]
+  },
+  "7fec4fb5202dad49": {
+   "cache": "staticshader_final.cache",
+   "size": 13044,
+   "digest": "45916cdb9106d8cbee1b6986bbd52fb5",
+   "folders": [
+    "stereo_rt"
    ]
   },
   "809a52785376c8aa": {
@@ -2904,6 +2952,14 @@
    "digest": "413ae4d80871037801077ac68b6cd2d0",
    "folders": [
     "stereo_merge"
+   ]
+  },
+  "968cd949979bd459": {
+   "cache": "staticshader_final.cache",
+   "size": 15364,
+   "digest": "5d8d02d9294a6ea333bde5d41bb0d1a2",
+   "folders": [
+    "stereo_rt"
    ]
   },
   "9760ec9fe687d415": {
