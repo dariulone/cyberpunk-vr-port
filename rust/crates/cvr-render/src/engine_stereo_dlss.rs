@@ -1994,6 +1994,7 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             // tags reuse the same own_copy slot and emit only one CopyJob / barrier per direction,
             // while uncopied aliases (e.g. HUDLESS_COLOR sharing SCALING_OUTPUT_COLOR) never block copying.
             let mut copied_tags: Vec<(*mut c_void, bool, Extent, usize)> = Vec::with_capacity(cap);
+            let mut output_copy_failed = false;
             for i in 0..s.tags.count {
                 let tag = s.tags.tag[i];
                 let Some(a) = area(&tag) else { continue };
@@ -2019,8 +2020,15 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                 }
                 let native = native_of(&tag);
                 let h = eye_tags[i].extent;
+                let need_eye1_output = is_output && eye == 1 && !use_zero_copy && mode & 18 == 0;
                 match plan_tag_copy(&copied_tags, native, is_output, h) {
-                    CopyPlan::Skip => continue,
+                    CopyPlan::Skip => {
+                        if need_eye1_output {
+                            output_copy_failed = true;
+                            break;
+                        }
+                        continue;
+                    }
                     CopyPlan::Reuse(slot) => {
                         own_tags[i] = Some(slot);
                         if memory {
@@ -2041,7 +2049,13 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                 } else {
                     None
                 };
-                let Some(slot) = own else { continue };
+                let Some(slot) = own else {
+                    if need_eye1_output {
+                        output_copy_failed = true;
+                        break;
+                    }
+                    continue;
+                };
                 if !keep_copy(list, &s.copies[eye][slot]) {
                     // Do not record references whose lifetime we cannot protect.
                     static WARNED: AtomicBool = AtomicBool::new(false);
@@ -2049,6 +2063,10 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                         log!("[engine-stereo-dlss-memory] lifetime registration failed; right-eye copy skipped\n");
                     }
                     WARNED.store(true, Ordering::Relaxed);
+                    if need_eye1_output {
+                        output_copy_failed = true;
+                        break;
+                    }
                     continue;
                 }
                 // SAFETY: the set's own resource copy.
@@ -2075,6 +2093,16 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                     width: h.width,
                     height: h.height,
                 };
+            }
+            if output_copy_failed {
+                // Never evaluate Eye 1 against an uncopied raw SBS output target after a zero-copy retry:
+                // doing so would corrupt Eye 0 or blank Eye 1. Trigger backoff/fallback instead.
+                if !ran_right_output_ready {
+                    s.output_retry_at = now() + 10_000;
+                }
+                r = RESULT_ERROR_INVALID_PARAMETER;
+                res[3] = r;
+                break;
             }
             for i in 0..s.tags.count {
                 if let Some(slot) = own_tags[i] {

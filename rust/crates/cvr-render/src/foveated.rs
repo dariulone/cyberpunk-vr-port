@@ -552,6 +552,91 @@ pub fn crop_view_to_clip(orig: &[f32; 16], region: Region, render_w: u32, render
     }
     out
 }
+
+/// Captured NGX Ray Reconstruction feature creation parameters (shared with `foveated_rr.rs`).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct RrFeatureConfig {
+    pub output_w: u32,
+    pub output_h: u32,
+    pub flags: u32,
+    pub quality: u32,
+    pub denoise_mode: i32,
+    pub roughness_mode: i32,
+    pub use_hw_depth: i32,
+    pub presets: [u32; 6],
+}
+impl RrFeatureConfig {
+    pub fn matches(&self, o: &RrFeatureConfig) -> bool {
+        self.output_w == o.output_w
+            && self.output_h == o.output_h
+            && self.flags == o.flags
+            && self.quality == o.quality
+    }
+}
+
+/// Ranked game RR feature registry mirroring `foveated_dlss::Registry`. Allows duplicate entries that share identical
+/// `RrFeatureConfig` (such as EngineStereo Eye 0 + Eye 1 viewports) without falsely treating them as ambiguous.
+#[derive(Default)]
+pub struct RrFeatureRegistry {
+    entries: Vec<(usize, usize, u32, RrFeatureConfig)>,
+}
+impl RrFeatureRegistry {
+    pub fn remember(&mut self, handle: usize, parameters: usize, view: u32, config: RrFeatureConfig) {
+        if self.entries.len() >= 128 {
+            self.entries.remove(0);
+        }
+        if let Some(e) = self.entries.iter_mut().find(|e| {
+            (handle != 0 && e.0 == handle)
+                || (handle == 0 && parameters != 0 && e.1 == parameters && e.2 == view)
+        }) {
+            *e = (handle, parameters, view, config);
+        } else {
+            self.entries.push((handle, parameters, view, config));
+        }
+    }
+    pub fn has_matching_config(&self, want: &RrFeatureConfig) -> bool {
+        self.entries.iter().any(|e| e.3.matches(want))
+    }
+    pub fn find(&self, handle: usize, parameters: usize, view: u32, config: &mut RrFeatureConfig) -> bool {
+        let mut best: Option<&(usize, usize, u32, RrFeatureConfig)> = None;
+        let mut best_rank = 0u32;
+        let mut ambiguous = false;
+        for e in self.entries.iter().rev() {
+            if !e.3.matches(config) {
+                continue;
+            }
+            let rank = if handle != 0 && e.0 == handle {
+                3
+            } else if parameters != 0 && e.1 == parameters {
+                2
+            } else if view != 0 && e.2 == view {
+                1
+            } else {
+                0
+            };
+            match best {
+                Some(b) if rank < best_rank => {}
+                Some(b) if rank == best_rank => {
+                    if rank <= 1 && e.3 != b.3 {
+                        ambiguous = true;
+                    }
+                }
+                _ => {
+                    best = Some(e);
+                    best_rank = rank;
+                    ambiguous = false;
+                }
+            }
+        }
+        match best {
+            Some(b) if !ambiguous => {
+                *config = b.3;
+                true
+            }
+            _ => false,
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,5 +887,44 @@ mod tests {
             assert!((cx_c / cw_c - exp_x).abs() < 1e-4, "col x: {} vs {}", cx_c / cw_c, exp_x);
             assert!((cy_c / cw_c - exp_y).abs() < 1e-4, "col y: {} vs {}", cy_c / cw_c, exp_y);
         }
+    }
+
+    #[test]
+    fn rr_registry_allows_identical_stereo_eyes_and_rejects_disagreeing_fallback() {
+        let mut reg = RrFeatureRegistry::default();
+        let eye_cfg = RrFeatureConfig {
+            output_w: 3064,
+            output_h: 3080,
+            flags: 11,
+            quality: 0,
+            denoise_mode: 1,
+            roughness_mode: 1,
+            use_hw_depth: 1,
+            presets: [0, 0, 0, 4, 0, 0],
+        };
+        // EngineStereo creates Eye 0 and Eye 1 under the same pose.view == 1 with identical config.
+        reg.remember(0x1000, 0x2000, 1, eye_cfg);
+        reg.remember(0x1001, 0x2001, 1, eye_cfg);
+
+        // Handle/param substitution (new handle & param bag, same view == 1) must still resolve cleanly.
+        let mut query = RrFeatureConfig { output_w: 3064, output_h: 3080, flags: 11, quality: 0, ..Default::default() };
+        assert!(reg.find(0x9999, 0x8888, 1, &mut query));
+        assert_eq!(query, eye_cfg);
+
+        // Fallback (view == 0) with identical stereo configs also resolves cleanly.
+        let mut query0 = RrFeatureConfig { output_w: 3064, output_h: 3080, flags: 11, quality: 0, ..Default::default() };
+        assert!(reg.find(0x9999, 0x8888, 0, &mut query0));
+        assert_eq!(query0, eye_cfg);
+
+        // Adding a disagreeing preset under the same matching key makes rank-0/1 fallback ambiguous,
+        // while exact handle match (rank 3) still succeeds deterministically.
+        let mut alt = eye_cfg;
+        alt.presets[3] = 5;
+        reg.remember(0x1002, 0x2002, 1, alt);
+        let mut amb = RrFeatureConfig { output_w: 3064, output_h: 3080, flags: 11, quality: 0, ..Default::default() };
+        assert!(!reg.find(0x9999, 0x8888, 1, &mut amb));
+        let mut exact = RrFeatureConfig { output_w: 3064, output_h: 3080, flags: 11, quality: 0, ..Default::default() };
+        assert!(reg.find(0x1002, 0x8888, 1, &mut exact));
+        assert_eq!(exact.presets[3], 5);
     }
 }

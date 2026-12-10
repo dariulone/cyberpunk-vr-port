@@ -618,6 +618,8 @@ static TIMINGS: Mutex<Option<FastMap<usize, Vec<Ref>>>> = Mutex::new(None);
 static HAS_TIMINGS: AtomicBool = AtomicBool::new(false);
 static RETIRED: Mutex<Vec<(usize, usize, u64, u64)>> = Mutex::new(Vec::new());
 static HAS_RETIRED: AtomicBool = AtomicBool::new(false);
+static HAS_VIEWS: AtomicBool = AtomicBool::new(false);
+static SHOWING_RR_STATS: AtomicBool = AtomicBool::new(false);
 static EYE1_READY: AtomicBool = AtomicBool::new(false);
 static ZERO_COPY_FAULTED: AtomicBool = AtomicBool::new(false);
 thread_local! {
@@ -1329,6 +1331,9 @@ unsafe fn process(
                 release,
             )
         };
+        if g.views[eye].is_some() {
+            HAS_VIEWS.store(true, Release);
+        }
     }
     let Some(state_ref) = g.views[eye].clone().filter(|s| keep(l, s)) else {
         message("Foveated resource initialization failed");
@@ -1913,6 +1918,7 @@ fn publish(g: &Core) {
     let current = {
         let mut s = stats();
         if let Some(ref rr) = rr_snap {
+            SHOWING_RR_STATS.store(true, Relaxed);
             s.loaded = true;
             s.ready = true;
             s.evaluations = rr.evaluations;
@@ -1925,6 +1931,13 @@ fn publish(g: &Core) {
             s.active = enabled && rr.state == "Active";
             s.set_text(&rr.state);
         } else {
+            if SHOWING_RR_STATS.swap(false, Relaxed) {
+                s.native_ms = 0.0;
+                s.foveated_ms = 0.0;
+                s.peripheral_ms = 0.0;
+                s.total_ms = 0.0;
+                s.set_text(if enabled { "Waiting for DLSS SR/RR" } else { "Off" });
+            }
             let installed = INSTALLED.load(SeqCst);
             s.loaded = installed;
             s.ready = installed;
@@ -2152,8 +2165,12 @@ pub extern "C" fn cvr_foveated_dlss_tick() {
 
 pub fn drop_views() {
     EYE1_READY.store(false, Release);
+    if !HAS_VIEWS.load(Acquire) {
+        return;
+    }
     if let Ok(mut g) = CORE.try_lock() {
         g.views = [None, None];
+        HAS_VIEWS.store(false, Release);
     }
 }
 
@@ -2218,6 +2235,7 @@ pub extern "C" fn cvr_foveated_dlss_shutdown() {
     {
         let mut g = core();
         g.views = [None, None];
+        HAS_VIEWS.store(false, Release);
     }
     {
         let mut timings = TIMINGS.lock().unwrap_or_else(|p| p.into_inner());

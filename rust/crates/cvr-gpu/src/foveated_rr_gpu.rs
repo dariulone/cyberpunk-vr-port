@@ -288,21 +288,49 @@ fn srv_format(f: DXGI_FORMAT) -> DXGI_FORMAT {
         DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT => DXGI_FORMAT_R32_FLOAT,
         DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
         DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
-        DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_FLOAT,
-        DXGI_FORMAT_D16_UNORM => DXGI_FORMAT_R16_UNORM,
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM => DXGI_FORMAT_R16_UNORM,
         DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
         DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
         DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
         DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
         DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
         DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
         DXGI_FORMAT_R8G8_TYPELESS => DXGI_FORMAT_R8G8_UNORM,
         DXGI_FORMAT_R8_TYPELESS => DXGI_FORMAT_R8_UNORM,
         other => other,
     }
 }
 
-/// Maps any RR input/output DXGI format to a typed UAV-capable format preserving bit layout when supported.
+/// Resolves a D3D12 resource format to a valid typed UAV view format, rejecting `_SRGB` and non-UAV-writable formats.
+pub fn uav_view_format(f: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    if matches!(f, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        return None;
+    }
+    let v = srv_format(f);
+    matches!(
+        v,
+        DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_R10G10B10A2_UNORM
+            | DXGI_FORMAT_R8_UNORM
+            | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R8G8_UNORM
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R8G8B8A8_SNORM
+            | DXGI_FORMAT_R16G16B16A16_SNORM
+    )
+    .then_some(v)
+}
+
+/// Maps any RR input/output DXGI format to a typed UAV-capable format for private textures, preserving bit layout when supported.
 pub fn uav_format(f: DXGI_FORMAT, fallback: DXGI_FORMAT) -> DXGI_FORMAT {
     match srv_format(f) {
         DXGI_FORMAT_R11G11B10_FLOAT
@@ -315,10 +343,40 @@ pub fn uav_format(f: DXGI_FORMAT, fallback: DXGI_FORMAT) -> DXGI_FORMAT {
         | DXGI_FORMAT_R8G8B8A8_UNORM
         | DXGI_FORMAT_R10G10B10A2_UNORM
         | DXGI_FORMAT_R8_UNORM
-        | DXGI_FORMAT_R16_UNORM => srv_format(f),
+        | DXGI_FORMAT_R16_UNORM
+        | DXGI_FORMAT_R8G8_UNORM
+        | DXGI_FORMAT_R16G16_UNORM
+        | DXGI_FORMAT_R8G8B8A8_SNORM
+        | DXGI_FORMAT_R16G16B16A16_SNORM => srv_format(f),
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_R16G16B16A16_FLOAT,
         DXGI_FORMAT_B8G8R8A8_UNORM => DXGI_FORMAT_R8G8B8A8_UNORM,
         _ => fallback,
+    }
+}
+
+/// True when `device` supports typed UAV stores from a compute shader for `format`.
+fn typed_store(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    // SAFETY: live device and stack query struct.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            &mut support as *mut _ as *mut c_void,
+            core::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+        )
+    }
+    .is_ok();
+    ok && support.Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
+}
+
+fn pick_uav_format(device: &ID3D12Device, f: DXGI_FORMAT, default: DXGI_FORMAT) -> DXGI_FORMAT {
+    let chosen = uav_format(f, default);
+    if typed_store(device, chosen) {
+        chosen
+    } else if typed_store(device, default) {
+        default
+    } else {
+        DXGI_FORMAT_R16G16B16A16_FLOAT
     }
 }
 
@@ -419,17 +477,32 @@ fn hlsl_bytes(entry: &core::ffi::CStr) -> Option<Vec<u8>> {
     Some(unsafe { core::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }.to_vec())
 }
 
+/// Serializes FXC (`d3dcompiler_47.dll`) invocations and caches bytecode only on success so transient failures retry.
+static COMPILE_LOCK: Mutex<()> = Mutex::new(());
+static PREPARE_DXBC: OnceLock<Vec<u8>> = OnceLock::new();
+static COMPOSITE_DXBC: OnceLock<Vec<u8>> = OnceLock::new();
+
 fn cached_bytecode(entry: &core::ffi::CStr) -> Option<&'static [u8]> {
-    static PREPARE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    static COMPOSITE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     let slot = if entry == c"PrepareRr" {
-        &PREPARE
+        &PREPARE_DXBC
     } else if entry == c"CompositeRr" {
-        &COMPOSITE
+        &COMPOSITE_DXBC
     } else {
         return None;
     };
-    slot.get_or_init(|| hlsl_bytes(entry)).as_deref()
+    if let Some(cached) = slot.get() {
+        return Some(cached.as_slice());
+    }
+    let _guard = COMPILE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(cached) = slot.get() {
+        return Some(cached.as_slice());
+    }
+    let bytes = hlsl_bytes(entry)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let _ = slot.set(bytes);
+    slot.get().map(Vec::as_slice)
 }
 
 fn compile(device: &ID3D12Device, root: &ID3D12RootSignature, entry: &core::ffi::CStr) -> Option<ID3D12PipelineState> {
@@ -553,6 +626,10 @@ impl State {
             cpu.ptr += self.stride as usize;
 
             let game_out = borrowed(&s.output)?;
+            let game_out_uav_fmt = uav_view_format(game_out.GetDesc().Format)?;
+            if !typed_store(&device, game_out_uav_fmt) {
+                return None;
+            }
             for pass in [&self.center, &self.periphery] {
                 for i in 0..RR_INPUT_COUNT {
                     let tex = match &pass.inputs[i] {
@@ -567,7 +644,7 @@ impl State {
                         None => return None,
                     };
                     let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                        Format: srv_format(tex.GetDesc().Format),
+                        Format: uav_view_format(tex.GetDesc().Format)?,
                         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                         ..Default::default()
                     };
@@ -575,7 +652,7 @@ impl State {
                     cpu.ptr += self.stride as usize;
                 }
                 let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: srv_format(game_out.GetDesc().Format),
+                    Format: game_out_uav_fmt,
                     ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                     ..Default::default()
                 };
@@ -618,10 +695,10 @@ impl RrGpu {
             s.input_formats[i] = if i >= 3 && input_formats[i] == DXGI_FORMAT(0) {
                 DXGI_FORMAT(0)
             } else {
-                uav_format(input_formats[i], DEFAULT_FORMATS[i])
+                pick_uav_format(device, input_formats[i], DEFAULT_FORMATS[i])
             };
         }
-        s.output_format = uav_format(output_format, DXGI_FORMAT_R11G11B10_FLOAT);
+        s.output_format = pick_uav_format(device, output_format, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
         s.dummy_rgba = texture(device, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         s.dummy_r32 = texture(device, 1, 1, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -825,7 +902,7 @@ impl RrGpu {
             return false;
         };
         let heap = s.bindings[index].heap.clone();
-        let mut keep = [core::ptr::null_mut(); 48];
+        let mut keep = [core::ptr::null_mut(); 52];
         let mut n = 0usize;
         let mut push_keep = |ptr: *mut c_void| {
             if !ptr.is_null() {
@@ -840,6 +917,9 @@ impl RrGpu {
         push_keep(raw(&s.dummy_r32));
         push_keep(raw(&s.dummy_uav_rgba));
         push_keep(raw(&s.dummy_uav_r32));
+        push_keep(src.output);
+        push_keep(raw(&s.center.output));
+        push_keep(raw(&s.periphery.output));
         for &p in &src.inputs {
             push_keep(p);
         }
@@ -1325,5 +1405,38 @@ mod tests {
         // Right eye far corner (ow, 0) must match periphery seed (0.1, 0.2, 0.3, 1.0).
         let rp = ((ow) * 4) as usize;
         assert!((out[rp] - 0.1).abs() < 1e-4 && (out[rp + 1] - 0.2).abs() < 1e-4 && (out[rp + 2] - 0.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn srv_and_uav_format_mapping_is_d3d12_safe() {
+        // Typeless mappings match foveated_gpu.rs (including BGRA typeless and R16_TYPELESS -> R16_UNORM).
+        assert_eq!(srv_format(DXGI_FORMAT_B8G8R8A8_TYPELESS), DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert_eq!(srv_format(DXGI_FORMAT_R16_TYPELESS), DXGI_FORMAT_R16_UNORM);
+        assert_eq!(srv_format(DXGI_FORMAT_D16_UNORM), DXGI_FORMAT_R16_UNORM);
+
+        // uav_view_format rejects typed _SRGB and depth-stencil formats (invalid for D3D12 UAVs).
+        assert_eq!(uav_view_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), None);
+        assert_eq!(uav_view_format(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB), None);
+        assert_eq!(uav_view_format(DXGI_FORMAT_D32_FLOAT_S8X24_UINT), None);
+        assert_eq!(uav_view_format(DXGI_FORMAT_B8G8R8A8_TYPELESS), Some(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert_eq!(uav_view_format(DXGI_FORMAT_R16_TYPELESS), Some(DXGI_FORMAT_R16_UNORM));
+
+        // Private texture format mapping preserves common RR guide formats and upgrades sRGB to FP16.
+        for f in [
+            DXGI_FORMAT_R8G8_UNORM,
+            DXGI_FORMAT_R16G16_UNORM,
+            DXGI_FORMAT_R8G8B8A8_SNORM,
+            DXGI_FORMAT_R16G16B16A16_SNORM,
+        ] {
+            assert_eq!(uav_format(f, DXGI_FORMAT_R16G16B16A16_FLOAT), f);
+        }
+        assert_eq!(
+            uav_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R11G11B10_FLOAT),
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        );
+        assert_eq!(
+            uav_format(DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_R11G11B10_FLOAT),
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        );
     }
 }

@@ -14,7 +14,7 @@ use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-use crate::foveated::{self, Region, Settings};
+use crate::foveated::{self, Region, RrFeatureConfig, RrFeatureRegistry, Settings};
 use crate::framegen_inputs::NodePose;
 
 /// Live switch: 1 = enable foveated DLSS Ray Reconstruction when `xr_foveated_dlss > 0` (default), 0 = native RR.
@@ -237,85 +237,6 @@ impl Drop for Override {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct RrFeatureConfig {
-    output_w: u32,
-    output_h: u32,
-    flags: u32,
-    quality: u32,
-    denoise_mode: i32,
-    roughness_mode: i32,
-    use_hw_depth: i32,
-    presets: [u32; 6],
-}
-impl RrFeatureConfig {
-    fn matches(&self, o: &RrFeatureConfig) -> bool {
-        self.output_w == o.output_w
-            && self.output_h == o.output_h
-            && self.flags == o.flags
-            && self.quality == o.quality
-    }
-}
-#[derive(Default)]
-struct Registry {
-    entries: Vec<(usize, usize, u32, RrFeatureConfig)>,
-}
-impl Registry {
-    fn remember(&mut self, handle: usize, parameters: usize, view: u32, config: RrFeatureConfig) {
-        if self.entries.len() >= 128 {
-            self.entries.remove(0);
-        }
-        if let Some(e) = self.entries.iter_mut().find(|e| {
-            (handle != 0 && e.0 == handle)
-                || (handle == 0 && parameters != 0 && e.1 == parameters && e.2 == view)
-        }) {
-            *e = (handle, parameters, view, config);
-        } else {
-            self.entries.push((handle, parameters, view, config));
-        }
-    }
-    fn has_matching_config(&self, want: &RrFeatureConfig) -> bool {
-        self.entries.iter().any(|e| e.3.matches(want))
-    }
-    fn find(&self, handle: usize, parameters: usize, view: u32, out: &mut RrFeatureConfig) -> bool {
-        if handle != 0 {
-            if let Some(e) = self.entries.iter().rev().find(|e| e.0 == handle && e.3.matches(out)) {
-                *out = e.3;
-                return true;
-            }
-        }
-        if parameters != 0 {
-            if let Some(e) = self.entries.iter().rev().find(|e| e.1 == parameters && e.3.matches(out)) {
-                *out = e.3;
-                return true;
-            }
-        }
-        let mut by_view = None;
-        for e in self.entries.iter().rev().filter(|e| e.2 == view && e.3.matches(out)) {
-            if by_view.is_some() {
-                return false;
-            }
-            by_view = Some(e.3);
-        }
-        if let Some(c) = by_view {
-            *out = c;
-            return true;
-        }
-        let mut by_cfg = None;
-        for e in self.entries.iter().rev().filter(|e| e.3.matches(out)) {
-            if by_cfg.is_some() {
-                return false;
-            }
-            by_cfg = Some(e.3);
-        }
-        if let Some(c) = by_cfg {
-            *out = c;
-            return true;
-        }
-        false
-    }
-}
-
 type CreateFn = unsafe extern "system" fn(*mut c_void, u32, *mut Parameters, *mut *mut c_void) -> Result;
 type EvaluateFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut Parameters, *mut c_void) -> Result;
 type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> Result;
@@ -397,12 +318,18 @@ const RR_UNHANDLED_INPUTS: [(&str, &CStr); 36] = [
 
 // ---- COM lifetime & GPU timestamp queries (identical pattern to foveated_dlss.rs) -------------------------------
 
-static RETIRED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// Serializes all `NVSDK_NGX_D3D12_{Create,Evaluate,Release}Feature` calls across render & Present threads so
+/// `nvngx_dlssd.dll` never suffers concurrent heap/handle corruption during fast travel or settings rebuilds.
+/// Lock order is strictly `CORE -> NGX_LOCK` (never acquire `CORE` while holding `NGX_LOCK`).
+static NGX_LOCK: Mutex<()> = Mutex::new(());
+static PRESENT_SEQ: AtomicU64 = AtomicU64::new(0);
+static RETIRED: Mutex<Vec<(usize, usize, u64, u64)>> = Mutex::new(Vec::new());
 static HAS_RETIRED: AtomicBool = AtomicBool::new(false);
 static HAS_VIEWS: AtomicBool = AtomicBool::new(false);
 static RR_ACTIVE_SEEN: AtomicBool = AtomicBool::new(false);
 static EYE_READY: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
-static ZERO_COPY_FAULTED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+const ZERO_COPY_FAULT_LIMIT: u32 = 3;
+static ZERO_COPY_FAULTS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 pub fn note_rr_active() {
     RR_ACTIVE_SEEN.store(true, Ordering::Release);
@@ -410,7 +337,8 @@ pub fn note_rr_active() {
 
 struct State {
     gpu: RrGpu,
-    handles: [(*mut c_void,); 2],
+    device_raw: usize,
+    handles: [*mut c_void; 2],
     release: Option<ReleaseFn>,
     original: usize,
     render_w: u32,
@@ -430,13 +358,21 @@ struct State {
 }
 impl Drop for State {
     fn drop(&mut self) {
+        // Defer NGX releases for >= 1000 ms AND >= 12 Present frames (mirroring foveated_dlss.rs) so the GPU has
+        // finished every in-flight command list before ReleaseFeature runs under NGX_LOCK.
         if let Some(release) = self.release {
+            let now = now_ms();
+            let present = PRESENT_SEQ.load(SeqCst);
             let mut r = RETIRED.lock().unwrap_or_else(|p| p.into_inner());
-            for (h,) in self.handles {
+            let mut added = false;
+            for h in self.handles {
                 if !h.is_null() {
-                    r.push((release as usize, h as usize));
-                    HAS_RETIRED.store(true, Ordering::Release);
+                    r.push((release as usize, h as usize, now, present));
+                    added = true;
                 }
+            }
+            if added {
+                HAS_RETIRED.store(true, Ordering::Release);
             }
         }
     }
@@ -477,7 +413,9 @@ impl Drop for Timed {
                     if let Some(n) = ms(t[0], t[1]) {
                         STATS.lock().unwrap_or_else(|p| p.into_inner()).native_ms = n;
                     }
-                } else if let (Some(periph), Some(center), Some(total)) = (ms(t[0], t[1]), ms(t[1], t[2]), ms(t[0], t[3])) {
+                } else if let (Some(periph), Some(center), Some(_comp), Some(total)) =
+                    (ms(t[0], t[1]), ms(t[1], t[2]), ms(t[2], t[3]), ms(t[0], t[3]))
+                {
                     let mut s = STATS.lock().unwrap_or_else(|p| p.into_inner());
                     s.peripheral_ms = periph;
                     s.foveated_ms = center;
@@ -665,7 +603,7 @@ fn finish_timer(list: &ID3D12GraphicsCommandList, t: Option<Ref>, count: u32) {
 
 #[derive(Default)]
 struct Core {
-    game_features: Registry,
+    game_features: RrFeatureRegistry,
     views: [Option<Ref>; 2],
     native_reset: [bool; 2],
     view_calls: [u64; 2],
@@ -698,6 +636,7 @@ static SLOT_MODULE: [AtomicUsize; MAX_MODULES] = [const { AtomicUsize::new(0) };
 static SLOT_ATTEMPT: [AtomicU32; MAX_MODULES] = [const { AtomicU32::new(0) }; MAX_MODULES];
 static SLOT_INSTALLED: [AtomicBool; MAX_MODULES] = [const { AtomicBool::new(false) }; MAX_MODULES];
 static ORIGINAL_CREATE: [AtomicUsize; MAX_MODULES] = [const { AtomicUsize::new(0) }; MAX_MODULES];
+static ORIGINAL_RELEASE: [AtomicUsize; MAX_MODULES] = [const { AtomicUsize::new(0) }; MAX_MODULES];
 /// Per route: [original_evaluate, original_create, release_fn, target_addr].
 static ROUTES: [[AtomicUsize; 4]; MAX_MODULES * 2] = [const { [const { AtomicUsize::new(0) }; 4] }; MAX_MODULES * 2];
 
@@ -711,14 +650,18 @@ thread_local! {
     static ZERO_COPY_RETRY: Cell<bool> = const { Cell::new(false) };
 }
 
+fn in_flat_menu() -> bool {
+    unsafe { GetMenuMode() != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown() }
+}
+
 pub fn zero_copy_ready(eye: usize) -> bool {
     eye < 2
         && INSTALLED.load(Acquire)
         && EYE_READY[eye].load(Acquire)
-        && !ZERO_COPY_FAULTED[eye].load(Acquire)
+        && ZERO_COPY_FAULTS[eye].load(Acquire) < ZERO_COPY_FAULT_LIMIT
         && CyberpunkVR_FoveatedRrEnable.load(Relaxed) != 0
         && foveated::enabled(foveated::cvr_foveated_get_applied_settings())
-        && unsafe { GetMenuMode() } == 0
+        && !in_flat_menu()
 }
 pub fn begin_zero_copy_eval() {
     ZERO_COPY_ACTIVE.with(|c| c.set(true));
@@ -734,23 +677,24 @@ pub fn end_zero_copy_eval() -> (bool, bool) {
 pub fn fault_zero_copy(eye: usize) {
     if eye < 2 {
         EYE_READY[eye].store(false, Release);
-        if !ZERO_COPY_FAULTED[eye].swap(true, AcqRel) {
+        let faults = ZERO_COPY_FAULTS[eye].fetch_add(1, AcqRel).saturating_add(1);
+        if faults == ZERO_COPY_FAULT_LIMIT {
             log(&format!(
-                "[foveated-rr] eye {eye} zero-copy faulted; falling back to per-eye copies\n"
+                "[foveated-rr] eye {eye} zero-copy faulted {faults}x consecutively; falling back to per-eye copies until rebuild\n"
             ));
         }
     }
 }
-struct Recursion;
+struct Recursion(bool);
 impl Recursion {
     fn new() -> Self {
-        INTERNAL.with(|c| c.set(true));
-        Recursion
+        let prev = INTERNAL.with(|c| c.replace(true));
+        Recursion(prev)
     }
 }
 impl Drop for Recursion {
     fn drop(&mut self) {
-        INTERNAL.with(|c| c.set(false));
+        INTERNAL.with(|c| c.set(self.0));
     }
 }
 
@@ -904,7 +848,7 @@ unsafe fn read_rr_source(
         };
         let out_uav = ID3D12Resource::from_raw_borrowed(&output)
             .is_some_and(|o| o.GetDesc().Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-        if !out_uav {
+        if !out_uav || cvr_gpu::foveated_rr_gpu::uav_view_format(ofmt).is_none() {
             return false;
         }
         *out_fmt = cvr_gpu::foveated_rr_gpu::uav_format(ofmt, ofmt);
@@ -969,6 +913,7 @@ unsafe fn create_state(
     let mut device: Option<ID3D12Device> = None;
     unsafe { list.GetDevice(&mut device) }.ok()?;
     let device = device?;
+    let device_raw = device.as_raw() as usize;
     let center = gpu_region(center_region);
     let scale = foveated::rr_peripheral_scale(settings.mode);
     let mut peripheral = GpuRegion::default();
@@ -1002,7 +947,8 @@ unsafe fn create_state(
     ));
     Some(Ref::new(Payload::State(UnsafeCell::new(State {
         gpu,
-        handles: [(core::ptr::null_mut(),); 2],
+        device_raw,
+        handles: [core::ptr::null_mut(); 2],
         release,
         original,
         render_w: src.render_w,
@@ -1031,11 +977,7 @@ unsafe fn evaluate_region(
     route_idx: usize,
     central: bool,
     reset: bool,
-    already_prepared: bool,
 ) -> Result {
-    if !already_prepared && !state.gpu.prepare(list, source, central) {
-        return 0xBAD0_0005;
-    }
     let (r, prepared_inputs, prepared_output) = state.gpu.prepared_raw(central);
     unsafe {
         // Declared before `change` so `Override::drop` restores `ViewToClipMatrix` before `crop_proj` leaves scope.
@@ -1051,14 +993,16 @@ unsafe fn evaluate_region(
         change.set_resource(c"Output", prepared_output);
         change.set_u32(c"DLSS.Output.Subrect.Base.X", 0, Some(0));
         change.set_u32(c"DLSS.Output.Subrect.Base.Y", 0, Some(0));
-        change.set_i32(c"DLSS.Enable.Output.Subrects", 0, None);
+        change.set_i32(c"DLSS.Enable.Output.Subrects", 0, Some(0));
 
-        change.set_u32(c"Width", r.input_w, None);
-        change.set_u32(c"Height", r.input_h, None);
-        change.set_u32(c"OutWidth", r.width, None);
-        change.set_u32(c"OutHeight", r.height, None);
-        change.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", r.input_w, None);
-        change.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", r.input_h, None);
+        // Always restore absent dimension keys to the caller's render/output dimensions so reused parameter bags
+        // never inherit periphery dimensions on the next frame.
+        change.set_u32(c"Width", r.input_w, Some(source.render_w));
+        change.set_u32(c"Height", r.input_h, Some(source.render_h));
+        change.set_u32(c"OutWidth", r.width, Some(source.output_w));
+        change.set_u32(c"OutHeight", r.height, Some(source.output_h));
+        change.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", r.input_w, Some(source.render_w));
+        change.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", r.input_h, Some(source.render_h));
 
         let pq = if central || state.periph_upscale {
             state.config.quality as i32
@@ -1066,17 +1010,29 @@ unsafe fn evaluate_region(
             5 // NVSDK_NGX_PerfQuality_Value_DLAA (1:1)
         };
         let route = &ROUTES[route_idx];
-        let slot = &mut state.handles[if central { 0 } else { 1 }].0;
+        let slot = &mut state.handles[if central { 0 } else { 1 }];
+        let _ngx = NGX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         if slot.is_null() {
-            // Creation-only parameters: avoid writing absent keys back as 0 on Drop.
-            change.set_i32(c"PerfQualityValue", pq, None);
-            change.set_i32(c"DLSS.Feature.Create.Flags", (state.config.flags | 2) as i32, None);
-            change.set_i32(c"DLSS.Denoise.Mode", state.config.denoise_mode, None);
-            change.set_u32(c"DLSS.Roughness.Mode", state.config.roughness_mode as u32, None);
-            change.set_u32(c"DLSS.Use.HW.Depth", state.config.use_hw_depth as u32, None);
+            change.set_i32(c"PerfQualityValue", pq, Some(state.config.quality as i32));
+            change.set_i32(
+                c"DLSS.Feature.Create.Flags",
+                (state.config.flags | 2) as i32,
+                Some(state.config.flags as i32),
+            );
+            change.set_i32(c"DLSS.Denoise.Mode", state.config.denoise_mode, Some(state.config.denoise_mode));
+            change.set_u32(
+                c"DLSS.Roughness.Mode",
+                state.config.roughness_mode as u32,
+                Some(state.config.roughness_mode as u32),
+            );
+            change.set_u32(
+                c"DLSS.Use.HW.Depth",
+                state.config.use_hw_depth as u32,
+                Some(state.config.use_hw_depth as u32),
+            );
             for (i, key) in RR_PRESETS.iter().enumerate() {
                 if state.config.presets[i] != 0 {
-                    change.set_u32(key, state.config.presets[i], None);
+                    change.set_u32(key, state.config.presets[i], Some(state.config.presets[i]));
                 }
             }
             let create: CreateFn = core::mem::transmute(route[1].load(SeqCst));
@@ -1211,7 +1167,10 @@ unsafe fn process(
             g.native_reset[eye] = false;
         }
         let timer = start_timer(l, true);
-        let res = original();
+        let res = {
+            let _ngx = NGX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            original()
+        };
         stamp(l, &timer, 1);
         finish_timer(l, timer, 2);
         res
@@ -1231,12 +1190,13 @@ unsafe fn process(
         set_message("Off");
         return fallback_native(g, false);
     }
-    if unsafe { GetMenuMode() } != 0 || (crate::engine_stereo::enabled() && stereo_eye < 0) {
+    if in_flat_menu() || (crate::engine_stereo::enabled() && stereo_eye < 0) {
         // Keep private RR textures & NGX contexts resident across menu open/close (matching foveated_dlss.rs)
         // and only mark `first = true` so temporal history resets cleanly on return.
         if let Some(v) = &g.views[eye] {
             unsafe { v.state() }.first = true;
         }
+        g.native_reset[eye] = true;
         set_message("Native RR");
         return fallback_native(g, false);
     }
@@ -1259,13 +1219,17 @@ unsafe fn process(
     let mut out_fmt = DXGI_FORMAT(0);
     let mut config = RrFeatureConfig::default();
     if !unsafe { read_rr_source(params, &mut source, &mut output_origin, &mut in_fmts, &mut out_fmt, &mut config) } {
-        g.views[eye] = None;
+        if let Some(v) = &g.views[eye] {
+            unsafe { v.state() }.first = true;
+        }
         set_message("Unsupported RR inputs; native rendering");
         return fallback_native(g, true);
     }
     if !g.game_features.find(handle as usize, params as usize, pose.view, &mut config) {
         if g.game_features.has_matching_config(&config) {
-            g.views[eye] = None;
+            if let Some(v) = &g.views[eye] {
+                unsafe { v.state() }.first = true;
+            }
             set_message("Waiting for game RR configuration; native rendering");
             return fallback_native(g, false);
         }
@@ -1302,12 +1266,19 @@ unsafe fn process(
         }
         None => foveated::center_region(settings, source.render_w, source.render_h, source.output_w, source.output_h, base_axis),
     };
+    let mut list_device: Option<ID3D12Device> = None;
+    let device_raw = if unsafe { l.GetDevice(&mut list_device) }.is_ok() {
+        list_device.as_ref().map_or(0, |d| d.as_raw() as usize)
+    } else {
+        0
+    };
     let periph_upscale = CyberpunkVR_FoveatedRrPeriphUpscale.load(Relaxed) != 0;
     let stale = match &g.views[eye] {
         None => true,
         Some(r) => {
             let s = unsafe { r.state() };
-            let dims_or_cfg_changed = s.render_w != source.render_w
+            let dims_or_cfg_changed = (device_raw != 0 && s.device_raw != device_raw)
+                || s.render_w != source.render_w
                 || s.render_h != source.render_h
                 || s.output_w != source.output_w
                 || s.output_h != source.output_h
@@ -1328,6 +1299,9 @@ unsafe fn process(
         }
     };
     if stale {
+        if eye < 2 {
+            ZERO_COPY_FAULTS[eye].store(0, Release);
+        }
         let release = match route[2].load(SeqCst) {
             0 => None,
             f => Some(unsafe { core::mem::transmute::<usize, ReleaseFn>(f) }),
@@ -1371,13 +1345,13 @@ unsafe fn process(
     unsafe {
         let timer = start_timer(l, false);
         let mut result = if state.gpu.prepare_both(l, &source) {
-            evaluate_region(l, params, &source, state, index, false, reset, true)
+            evaluate_region(l, params, &source, state, index, false, reset)
         } else {
             0xBAD0_0005
         };
         stamp(l, &timer, 1);
         if success(result) {
-            result = evaluate_region(l, params, &source, state, index, true, center_reset, true);
+            result = evaluate_region(l, params, &source, state, index, true, center_reset);
         }
         stamp(l, &timer, 2);
         let comp_opts = CompositeOpts {
@@ -1394,6 +1368,7 @@ unsafe fn process(
             ACTIVE.fetch_add(1, SeqCst);
             g.native_reset[eye] = true;
             if eye < 2 {
+                ZERO_COPY_FAULTS[eye].store(0, Release);
                 EYE_READY[eye].store(true, Release);
             }
             if zero_copy_in_flight {
@@ -1443,10 +1418,13 @@ unsafe extern "system" fn create_hook<const S: usize>(
         for (i, key) in RR_PRESETS.iter().enumerate() {
             cfg.presets[i] = integer(parameters, key, 0);
         }
-        let r = original(list, feature, parameters, out_handle);
+        let pose = node_pose();
+        let r = {
+            let _ngx = NGX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            original(list, feature, parameters, out_handle)
+        };
         if success(r) && !out_handle.is_null() && !(*out_handle).is_null() {
             let h = *out_handle as usize;
-            let pose = node_pose();
             let view = if pose.valid { pose.view } else { 0 };
             let mut guard = core_lock();
             guard
@@ -1456,6 +1434,20 @@ unsafe extern "system" fn create_hook<const S: usize>(
         }
         r
     }
+}
+
+unsafe extern "system" fn release_hook<const S: usize>(handle: *mut c_void) -> Result {
+    let orig = ORIGINAL_RELEASE[S].load(SeqCst);
+    if orig == 0 {
+        return 0xBAD0_0007;
+    }
+    let original: ReleaseFn = unsafe { core::mem::transmute(orig) };
+    if INTERNAL.with(Cell::get) {
+        return unsafe { original(handle) };
+    }
+    let _recursion = Recursion::new();
+    let _ngx = NGX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    unsafe { original(handle) }
 }
 
 unsafe extern "system" fn eval_hook<const R: usize>(
@@ -1679,6 +1671,10 @@ unsafe fn hook_ngx(
 fn install() {
     use windows::core::{s, w};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    // Not an NVIDIA adapter: DLSS-RR never loads, so avoid any module walk under the loader lock.
+    if crate::single_pass::game_vendor().is_some_and(|v| v != 0x10DE) {
+        return;
+    }
     unsafe {
         let Some((module, slot, module_label)) = find_unhooked_dlss_rr_module() else {
             return;
@@ -1712,7 +1708,22 @@ fn install() {
                 return;
             }
         }
+        if ORIGINAL_RELEASE[slot].load(SeqCst) == 0 {
+            let release_detour = match slot {
+                0 => release_hook::<0> as *mut c_void,
+                _ => release_hook::<1> as *mut c_void,
+            };
+            let _ = hook_ngx(
+                release as *mut c_void,
+                release_detour,
+                ORIGINAL_RELEASE[slot].as_ptr() as *mut *mut c_void,
+                "ReleaseFeature hook",
+                attempt,
+            );
+        }
         let orig_create = ORIGINAL_CREATE[slot].load(SeqCst);
+        let orig_release = ORIGINAL_RELEASE[slot].load(SeqCst);
+        let release_fn = if orig_release != 0 { orig_release } else { release };
         let names = [
             c"NVSDK_NGX_D3D12_EvaluateFeature",
             c"NVSDK_NGX_D3D12_EvaluateFeature_C",
@@ -1734,7 +1745,7 @@ fn install() {
                 continue;
             }
             ROUTES[r][1].store(orig_create, SeqCst);
-            ROUTES[r][2].store(release, SeqCst);
+            ROUTES[r][2].store(release_fn, SeqCst);
             ROUTES[r][3].store(target, SeqCst);
             if hook_ngx(
                 target as *mut c_void,
@@ -1853,35 +1864,59 @@ pub fn drop_views() {
 }
 
 pub fn tick() {
-    // Only scan loaded modules for nvngx_dlssd.dll once DLSS-RR has actually been seen (or under legacy non-engine-stereo).
-    // This avoids 2-second EnumProcessModules (PEB Loader Lock) stalls on Present during pure Raster gameplay.
-    if RR_ACTIVE_SEEN.load(Ordering::Acquire) || !crate::engine_stereo::enabled() {
+    let now = now_ms();
+    // Only scan loaded modules for nvngx_dlssd.dll once DLSS-RR has actually been seen, or under legacy
+    // non-engine-stereo once `nvngx_dlssd.dll` is actually loaded (avoiding EnumProcessModules stalls in Raster).
+    let rr_seen = RR_ACTIVE_SEEN.load(Ordering::Acquire);
+    let legacy_loaded = !rr_seen
+        && !crate::engine_stereo::enabled()
+        && unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("nvngx_dlssd.dll")) }
+            .is_ok();
+    if rr_seen || legacy_loaded {
         let slots_available = (0..MAX_MODULES)
             .any(|s| !SLOT_INSTALLED[s].load(SeqCst) && SLOT_ATTEMPT[s].load(SeqCst) < INSTALL_ATTEMPTS);
         if (!INSTALLED.load(SeqCst) || CALLS.load(SeqCst) == 0)
             && slots_available
-            && now_ms() >= NEXT_INSTALL.load(SeqCst)
+            && now >= NEXT_INSTALL.load(SeqCst)
         {
-            NEXT_INSTALL.store(now_ms() + 2000, SeqCst);
+            NEXT_INSTALL.store(now + 2000, SeqCst);
             install();
         }
     }
-    if HAS_RETIRED.load(Ordering::Acquire) && HAS_RETIRED.swap(false, Ordering::AcqRel) {
-        let retired = core::mem::take(&mut *RETIRED.lock().unwrap_or_else(|p| p.into_inner()));
-        for (release, handle) in retired {
-            use windows_sys::Win32::System::LibraryLoader::{
-                GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            };
-            let mut module = core::ptr::null_mut();
-            unsafe {
-                if GetModuleHandleExW(
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                    release as *const u16,
-                    &mut module,
-                ) != 0
-                {
-                    core::mem::transmute::<usize, ReleaseFn>(release)(handle as *mut c_void);
+    let present = PRESENT_SEQ.fetch_add(1, SeqCst) + 1;
+    if HAS_RETIRED.load(Ordering::Acquire) {
+        let mut ready = Vec::new();
+        {
+            let mut retired = RETIRED.lock().unwrap_or_else(|p| p.into_inner());
+            let mut keep = Vec::new();
+            for entry in retired.drain(..) {
+                if now.saturating_sub(entry.2) >= 1000 && present.saturating_sub(entry.3) >= 12 {
+                    ready.push((entry.0, entry.1));
+                } else {
+                    keep.push(entry);
+                }
+            }
+            *retired = keep;
+            HAS_RETIRED.store(!retired.is_empty(), Ordering::Release);
+        }
+        if !ready.is_empty() {
+            let _recursion = Recursion::new();
+            let _ngx = NGX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            for (release, handle) in ready {
+                use windows_sys::Win32::System::LibraryLoader::{
+                    GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                };
+                let mut module = core::ptr::null_mut();
+                unsafe {
+                    if GetModuleHandleExW(
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                        release as *const u16,
+                        &mut module,
+                    ) != 0
+                    {
+                        core::mem::transmute::<usize, ReleaseFn>(release)(handle as *mut c_void);
+                    }
                 }
             }
         }
@@ -1889,7 +1924,7 @@ pub fn tick() {
 }
 
 pub unsafe fn before_submit(queue: *mut c_void, count: u32, lists: *const *mut c_void) {
-    if lists.is_null() || HAS_TIMINGS.load(Ordering::Acquire) == 0 {
+    if count == 0 || lists.is_null() || HAS_TIMINGS.load(Ordering::Acquire) == 0 {
         return;
     }
     let mut timings = TIMINGS.lock().unwrap_or_else(|p| p.into_inner());
@@ -1926,10 +1961,21 @@ pub fn reset_list(list: *mut c_void) {
 pub fn shutdown() {
     EYE_READY[0].store(false, Release);
     EYE_READY[1].store(false, Release);
-    let mut guard = core_lock();
-    if let Some(g) = guard.as_mut() {
-        g.views = [None, None];
+    ZERO_COPY_FAULTS[0].store(0, Release);
+    ZERO_COPY_FAULTS[1].store(0, Release);
+    {
+        let mut guard = core_lock();
+        if let Some(g) = guard.as_mut() {
+            g.views = [None, None];
+        }
+        HAS_VIEWS.store(false, Ordering::Release);
     }
-    HAS_VIEWS.store(false, Ordering::Release);
+    {
+        let mut timings = TIMINGS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(map) = timings.as_mut() {
+            map.clear();
+        }
+        HAS_TIMINGS.store(0, Ordering::Release);
+    }
     TIMER_POOL.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
