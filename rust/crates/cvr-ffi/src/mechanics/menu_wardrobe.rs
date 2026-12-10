@@ -291,10 +291,10 @@ fn begin_request(what: &str) -> bool {
 // +0x48 (2.5). Both switch the UI to inkInGameMenuState first -- the game's menus are shown -- and only then hand the
 // request on to the menu scenarios, whose first script call (Idle's leave) came a frame later: the game's menu flashed
 // before the VR one. Taken over here, as a vendor's request is at UISystem.RequestVendorMenu, the game shows nothing.
-//  - RVA 0x27B3558: a switch to a scenario by name (MenuScenario_Wardrobe among the names it takes) -- the apartments'
+//  - RVA 0xC7DEF0: a switch to a scenario by name (MenuScenario_Wardrobe among the names it takes) -- the apartments'
 //    closet comes this way from native code (x64dbg: the stack under MenuScenario_Wardrobe.OnEnterScenario), no script
 //    function on its way.
-//  - RVA 0xC71888: a menu event (the names it knows are sorted by RVA 0x20A7360), OnOpenWardrobeMenu among them -- a
+//  - RVA 0xC7CD30: a menu event (the names it knows are sorted by RVA 0x20A7360), OnOpenWardrobeMenu among them -- a
 //    closet device's OnOpenWardrobeUI spawns it.
 struct NativeRequest {
     what: &'static str,
@@ -311,11 +311,11 @@ static ORIGINAL_MENU_EVENT: AtomicUsize = AtomicUsize::new(0);
 const NATIVE_REQUESTS: [NativeRequest; 2] = [
     NativeRequest {
         what: "scenario switch",
-        rva: 0x27B3558,
-        // mov [rsp+8],rbx / mov [rsp+10h],rsi / push rbp, rdi, r14 / mov rbp,rsp / sub rsp,60h / mov rsi,rdx
+        rva: 0xC7DEF0,
+        // 2.51: mov [rsp+18h],rbx / mov [rsp+20h],rsi / push rbp,rdi,r12,r14,r15 / lea rbp,[rsp-37h] / sub rsp,0B0h
         prologue: &[
-            0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x55, 0x57, 0x41, 0x56, 0x48, 0x8B, 0xEC, 0x48, 0x83,
-            0xEC, 0x60, 0x48, 0x8B, 0xF2,
+            0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xC9,
+            0x48,
         ],
         name: "MenuScenario_Wardrobe",
         detour: scenario_request_detour,
@@ -323,11 +323,11 @@ const NATIVE_REQUESTS: [NativeRequest; 2] = [
     },
     NativeRequest {
         what: "menu event",
-        rva: 0xC71888,
-        // mov [rsp+8],rbx / mov [rsp+10h],rsi / mov [rsp+18h],rdi / push rbp, r14, r15 / mov rbp,rsp
+        rva: 0xC7CD30,
+        // 2.51: push rbp,r14,r15 / lea rbp,[rsp-210h] / sub rsp,310h / test byte ptr [rcx+15Ch],4
         prologue: &[
-            0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x55, 0x41, 0x56, 0x41,
-            0x57, 0x48, 0x8B, 0xEC,
+            0x40, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0xF0, 0xFD, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x10, 0x03, 0x00, 0x00, 0xF6, 0x81,
+            0x5C,
         ],
         name: "OnOpenWardrobeMenu",
         detour: menu_event_detour,
@@ -352,16 +352,20 @@ unsafe fn native_request(index: usize, this: usize, request: usize) -> u64 {
     if name == CName::hashed(n.name).0 && begin_request(n.what) {
         return 0;
     }
+    let ft_name = if index == 0 { "MenuScenario_FastTravel" } else { "OnOpenFastTravel" };
+    if name == CName::hashed(ft_name).0 && super::menu_map::begin_fast_travel_request(n.what) {
+        return 0;
+    }
     let original = n.original.load(Ordering::Acquire);
     // SAFETY: MinHook's trampoline to the engine's function, with the engine's own arguments.
     unsafe { core::mem::transmute::<usize, RequestFn>(original)(this, request) }
 }
 unsafe extern "C" fn scenario_request_detour(this: usize, request: usize) -> u64 {
-    // SAFETY: the engine's call of RVA 0x27B3558.
+    // SAFETY: the engine's call of RVA 0xC7DEF0.
     unsafe { native_request(0, this, request) }
 }
 unsafe extern "C" fn menu_event_detour(this: usize, request: usize) -> u64 {
-    // SAFETY: the engine's call of RVA 0xC71888.
+    // SAFETY: the engine's call of RVA 0xC7CD30.
     unsafe { native_request(1, this, request) }
 }
 
@@ -376,7 +380,7 @@ pub(super) fn install_request_hook() {
             let target = base + n.rva;
             let mut got = vec![0u8; n.prologue.len()];
             if !supported || !cvr_engine::code::read_bytes(target, &mut got) || got != n.prologue {
-                cvr_host::log!("[VRMenu] wardrobe: the in-game menu's {} is not where 2.5 has it; not taken over\n", n.what);
+                cvr_host::log!("[VRMenu] wardrobe: the in-game menu's {} is not where 2.51 has it; not taken over\n", n.what);
                 continue;
             }
             let mut original: *mut c_void = core::ptr::null_mut();

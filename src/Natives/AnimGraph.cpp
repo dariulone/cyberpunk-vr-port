@@ -1041,45 +1041,37 @@ void ForceHideVRFppArms(RED4ext::IScriptable* aContext, RED4ext::CStackFrame* aF
 // The C++ build's qword helpers, scan and memory dump; the Rust build's are anim_lookup.rs and anim_dumps.rs.
 
 
-// WINE PUTS THE HEAP SOMEWHERE ELSE, and that one fact stopped VRIK from ever arming on Linux
-// (issue #14, diagnosed by wundervrc; verified against this tree before applying).
-//
-// Wine exports wine_get_version from ntdll and real Windows does not. Cached, because this is asked
-// from a filter that runs over candidate qwords.
-static bool IsRunningUnderWine() {
-    static const bool s_wine = []() -> bool {
-        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
-        return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+static bool IsInGameImage(uint64_t addr) {
+    struct Range { uint64_t base; uint64_t end; };
+    static const Range s_range = []() -> Range {
+        HMODULE mod = GetModuleHandleW(nullptr);
+        if (!mod) return {0, 0};
+        const auto base = reinterpret_cast<uint64_t>(mod);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(mod);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return {base, base};
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(mod) + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return {base, base};
+        return {base, base + nt->OptionalHeader.SizeOfImage};
     }();
-    return s_wine;
+    return s_range.base != 0 && addr >= s_range.base && addr < s_range.end;
 }
 
-// WHAT KIND OF THING A QWORD LOOKS LIKE, by address range. Several callers use this as a FILTER before
-// handing a pointer to SafeGetObjectType -- i.e. before making a virtual call on it -- which is why the
-// ranges are narrow rather than generous.
-//
-// THE HEAP FLOOR IS PER PLATFORM. 0x10000000000 is 1 TiB, which is where Windows' high-entropy ASLR
-// puts the heap; Wine's allocator answers two orders of magnitude lower. Measured under Proton by the
-// reporter: 0x19ad1a538 (~7 GiB), 0x59157fa80 (~24 GiB), 0x15a77d9ce0 (~87 GiB) -- every one of them
-// below the floor, so EVERY pointer classified as "" and the animation-system lookup had nothing to
-// return. IsValidAnimationSystemPtr gates on "HEAP", TryKnownAnimationSystemChain goes through it, and
-// FindWorldAnimationSystemFromScene uses both, so VRIK_DoArmPlayer aborted at its first check: hands
-// that never move, with correct controller poses and poseApply=0.0/s in the [vrik] line.
-//
-// Widened ONLY under Wine, so Windows behaviour is bit-for-bit what it was. That is deliberate: on
-// Windows the narrow floor is what keeps the memory-scan paths from calling SafeGetObjectType on
-// arbitrary qwords, and this project has measured that __try/__except does NOT save you from a bad
-// access in this game -- REDEngine's vectored handler takes the exception first. The original crash in
-// issue #14 was exactly that scan; with the chain resolving on the first hop it is never reached.
-//
-// The CODE/VTBL bound was also two digits short -- 0x00008000000000 is 512 GiB, BELOW its own lower
-// bound of 127 TiB, so the interval was empty and module pointers came back as "". No caller's
-// behaviour changes (they all test for "HEAP"), but the diagnostic dumps now name them correctly.
+static bool PeekU64(uint64_t addr, uint64_t* out) {
+    if (!out || addr < 0x10000ull || addr > 0x00007FFFFFFFFFF7ull) return false;
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), out, sizeof(*out), &copied)
+        && copied == sizeof(*out);
+}
+
+// Classify a qword by address range ("HEAP", "CODE/VTBL" or "").
+// Accepts any 8-byte-aligned user-space address >= 64 KiB outside module/code space so Windows
+// with Bottom-Up / High-Entropy ASLR disabled (issues #301, #365) and Wine/Proton (#14) work
+// identically to default Windows. Memory-scan paths use ReadProcessMemory + game-image vtable
+// verification before calling GetType() so invalid candidates never trigger REDEngine's VEH.
 const char* ClassifyQword(uint64_t v) {
-    const uint64_t heapFloor = IsRunningUnderWine() ? 0x0000000100000000ull    // 4 GiB
-                                                    : 0x0000010000000000ull;  // 1 TiB
-    if (v >= heapFloor && v < 0x0000700000000000ull)             return "HEAP";
-    if (v >= 0x00007F0000000000ull && v < 0x0000800000000000ull) return "CODE/VTBL";
+    if (v < 0x10000ull || v >= 0x0000800000000000ull)            return "";
+    if (IsInGameImage(v) || v >= 0x00007F0000000000ull)          return "CODE/VTBL";
+    if ((v & 7ull) == 0)                                         return "HEAP";
     return "";
 }
 
@@ -1100,6 +1092,17 @@ uint32_t SafeReadU32(uint8_t* base, size_t off) {
 
 RED4ext::CClass* SafeGetObjectType(void* aPtr)
 {
+    const auto addr = reinterpret_cast<uint64_t>(aPtr);
+    if (addr < 0x10000ull || addr >= 0x00007FFFFFFFFFFFull || (addr & 7ull) != 0)
+        return nullptr;
+    uint64_t vtable = 0, dtor = 0, getType = 0;
+    if (!PeekU64(addr, &vtable) || (vtable & 7ull) != 0 || !IsInGameImage(vtable))
+        return nullptr;
+    if (!PeekU64(vtable, &dtor) || !PeekU64(vtable + 8, &getType))
+        return nullptr;
+    if (!IsInGameImage(dtor) || !IsInGameImage(getType))
+        return nullptr;
+
     __try
     {
         auto* obj = reinterpret_cast<RED4ext::ISerializable*>(aPtr);
@@ -1116,9 +1119,12 @@ RED4ext::world::AnimationSystem* ScanForAnimationSystemInBlock(uint8_t* aBase, s
     if (!aBase)
         return nullptr;
 
+    const auto baseAddr = reinterpret_cast<uint64_t>(aBase);
     for (size_t off = 0; off + 8 <= aSize; off += 8)
     {
-        uint64_t p = SafeReadQword(aBase, off);
+        uint64_t p = 0;
+        if (!PeekU64(baseAddr + off, &p))
+            break;
         if (std::strcmp(ClassifyQword(p), "HEAP") != 0)
             continue;
 
@@ -1139,10 +1145,11 @@ RED4ext::world::AnimationSystem* ScanForAnimationSystemInBlock(uint8_t* aBase, s
                 return iface->animationSystem;
         }
 
-        uint8_t* nested = reinterpret_cast<uint8_t*>(p);
         for (size_t inner = 0; inner + 8 <= 0x200; inner += 8)
         {
-            uint64_t q = SafeReadQword(nested, inner);
+            uint64_t q = 0;
+            if (!PeekU64(p + inner, &q))
+                break;
             if (std::strcmp(ClassifyQword(q), "HEAP") != 0)
                 continue;
 

@@ -571,5 +571,9 @@ pub(super) fn exit_to_main_menu() -> bool {
     super::requests_handler().ok().is_some_and(|rh| rt::call(&rh, "GotoMainMenu", &[]).is_some())
 }
 pub(super) fn exit_game() -> bool {
-    super::requests_handler().ok().is_some_and(|rh| rt::call(&rh, "ExitGame", &[]).is_some())
+    super::requests_handler().ok().is_some_and(|rh| {
+        // no deferred Present may outlive the engine's output
+        cvr_render::submit_chain::CyberpunkVR_SubmitChainShutdown();
+        rt::call(&rh, "ExitGame", &[]).is_some()
+    })
 }

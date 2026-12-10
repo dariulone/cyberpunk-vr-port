@@ -27,8 +27,8 @@ inline constexpr Site kTails[] = {
     {"plane override", 0x422C90, kPlaneBytes, sizeof(kPlaneBytes)-1},
     {"SetFov", 0x206F789, kSetFovBytes, sizeof(kSetFovBytes)-1},
 };
-inline constexpr uintptr_t kScaleRva = 0x37B9E48;
-inline constexpr uintptr_t kFloorRva = 0x37B9D30;
+inline constexpr uintptr_t kScaleRva = 0x49FF5D4;
+inline constexpr uintptr_t kFloorRva = 0x49FF494;
 inline constexpr float kScale = 1.6984007f;
 
 inline bool Matches(const uint8_t* image, size_t size, const Site& site) {

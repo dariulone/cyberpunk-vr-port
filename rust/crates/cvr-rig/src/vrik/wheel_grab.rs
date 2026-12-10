@@ -182,8 +182,8 @@ static RIM_ANGLE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
 // ---- the map over the hood: the anchor, published each solve, read by the HUD
 static MINIMAP: Mutex<(VehicleMinimapAnchor, VehicleMinimapAnchor)> =
-    Mutex::new((VehicleMinimapAnchor { orientation: XQuat::IDENTITY, position: XVec3 { x: 0.0, y: 0.0, z: 0.0 }, stamp: 0, origin: 0, vehicle: 0, bike: false },
-                VehicleMinimapAnchor { orientation: XQuat::IDENTITY, position: XVec3 { x: 0.0, y: 0.0, z: 0.0 }, stamp: 0, origin: 0, vehicle: 0, bike: false }));
+    Mutex::new((VehicleMinimapAnchor { orientation: XQuat::IDENTITY, position: XVec3 { x: 0.0, y: 0.0, z: 0.0 }, stamp: 0, origin: 0, vehicle: 0, bike: false, world_scale: 1.0 },
+                VehicleMinimapAnchor { orientation: XQuat::IDENTITY, position: XVec3 { x: 0.0, y: 0.0, z: 0.0 }, stamp: 0, origin: 0, vehicle: 0, bike: false, world_scale: 1.0 }));
 static mut MINIMAP_VEHICLE: usize = 0;
 
 // ---- the cabin wheel itself (SetVRWheelCabin): model space, and when script last said it
@@ -375,7 +375,7 @@ unsafe fn publish_minimap_anchor() {
                 world_scale,
                 bike,
             ) {
-                value = VehicleMinimapAnchor { orientation: q, position: p, stamp: tick_ms(), origin: head.origin_serial, vehicle, bike };
+                value = VehicleMinimapAnchor { orientation: q, position: p, stamp: tick_ms(), origin: head.origin_serial, vehicle, bike, world_scale };
                 note_minimap_why(0);
             } else {
                 note_minimap_why(8);

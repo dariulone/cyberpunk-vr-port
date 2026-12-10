@@ -10,6 +10,7 @@ use crate::material::{self, Snapshot};
 use crate::material_read::Lease;
 use crate::texture_lease::UploadContext;
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, Release}};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use windows::core::Interface;
@@ -79,9 +80,19 @@ struct State {
     next_serial: u64,
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// The observations held, kept under STATE's lock: a list's reset with none skips the lock.
+static HELD: AtomicUsize = AtomicUsize::new(0);
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    f(g.get_or_insert_with(|| State { observations: HashMap::new(), next_serial: 0 }))
+    let s = g.get_or_insert_with(|| State { observations: HashMap::new(), next_serial: 0 });
+    struct SyncHeld<'a>(&'a mut State);
+    impl Drop for SyncHeld<'_> {
+        fn drop(&mut self) {
+            HELD.store(self.0.observations.len(), Release);
+        }
+    }
+    let guard = SyncHeld(s);
+    f(guard.0)
 }
 
 fn zero_cbv() -> CbvBinding {
@@ -156,6 +167,9 @@ pub fn compatible(game: u64) -> bool {
 }
 /// material_binding::Reset: the list's observation dropped (its buffer released outside the lock).
 pub fn reset(list: *mut c_void) {
+    if HELD.load(Acquire) == 0 {
+        return;
+    }
     let retired = with(|s| s.observations.remove(&(list as usize)));
     drop(retired);
 }

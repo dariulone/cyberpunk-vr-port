@@ -10,7 +10,7 @@
 
 namespace cvr::stereo::resource_uses {
 using ReadMemory=bool(*)(void*,uint64_t,void*,size_t);
-// 2.5 (sub_140334A34, sub_1403E0330, sub_1403EB51C; 2.31 sub_1401F0F80, sub_1401EDA84, sub_14024CAC8): a slot
+// 2.5 (sub_140334A34, sub_1435ABFA0, sub_1435AB1F0; 2.31 sub_1401F0F80, sub_1401EDA84, sub_14024CAC8): a slot
 // grew from 0x5E00 to 0x70C0 bytes (600 declarations instead of 500), the tables behind the 220 slots moved with it.
 inline constexpr uint64_t SlotStride=0x70c0,Declarations=0x48,DeclarationCount=0x70c8;
 inline constexpr uint64_t UseCount=0x60e540,UseIds=0x60e548,AuxCount=0x616548,AuxKeys=0x61654c;

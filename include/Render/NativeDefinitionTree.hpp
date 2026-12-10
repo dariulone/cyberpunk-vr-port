@@ -17,10 +17,10 @@ using ReadMemory=bool(*)(uint64_t,void*,size_t);
 inline constexpr uint32_t MaxNodes=4096,MaxHandles=8192,MaxRoots=8192,MaxDepth=64;
 inline constexpr uint32_t MaxArrayCapacity=8192,NoIndex=UINT32_MAX;
 inline constexpr uint64_t MaxOwnedBytes=16ull*1024*1024;
-inline constexpr uint32_t SceneDriverDestructorRva=0x8E913C,RenderElementsDestructorRva=0x8EA4E0;
-inline constexpr uint32_t DescriptionOwnerDestructorRva=0x8EAB98,CStringDestructorRva=0x8EA51C;
-inline constexpr uint32_t ObjectAllocatorRva=0x391C2B0,ControlAllocatorRva=0x3913850;
-inline constexpr uint32_t StringAllocatorRva=0x39138C8,StringFreeAdapterRva=0x275070;
+inline constexpr uint32_t SceneDriverDestructorRva=0x3516910,RenderElementsDestructorRva=0x3446770;
+inline constexpr uint32_t DescriptionOwnerDestructorRva=0x34467C0,CStringDestructorRva=0x33F20E0;
+inline constexpr uint32_t ObjectAllocatorRva=0x4D6BC60,ControlAllocatorRva=0x4CDB150;
+inline constexpr uint32_t StringAllocatorRva=0x4CDB1C8,StringFreeAdapterRva=0x29AA40;
 
 struct NativeVector16 {
     uint64_t data{};

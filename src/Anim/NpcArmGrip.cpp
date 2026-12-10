@@ -878,7 +878,7 @@ void NpcArmGripPoseCompleted(void* descriptor,bool beforeModelConversion){
 }
 void NpcArmGripObjectUpdated(void* object){
     if(!anyOn&&!anyRetired.load(std::memory_order_acquire))return;
-    // CP2077 2.5 AnimatedObject update (exe+0x1B3E00) runs its linked graph
+    // CP2077 2.5 AnimatedObject update (exe+0x38A6360) runs its linked graph
     // controllers before returning. Each controller's pose-copy call is only
     // an intermediate result. The instance owns the completed descriptor here.
     void* descriptor=nullptr;

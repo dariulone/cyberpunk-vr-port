@@ -24,11 +24,11 @@ extern "system" {
     fn GetForegroundWindow() -> *mut c_void;
 }
 
-/// cmp byte [rcx+flag],0 / mov rdi,rdx / mov rbx,rcx / jne / call [GetForegroundWindow] / cmp rax,[rbx+window] / jne
-const PATTERN: &[u8] = b"\x80\xB9\x00\x00\x00\x00\x00\x48\x8B\xFA\x48\x8B\xD9\x75\x00\xFF\x15\x00\x00\x00\x00\x48\x3B\x83\x00\x00\x00\x00\x75\x00";
-const MASK: &[u8] = b"xx??xxxxxxxxxx?xx????xxx??xxx?";
-/// The call (6), the compare (7) and its jne (2).
-const REPLACE: usize = 15;
+/// 2.51 (0xA7FB00): cmp [rcx+17A8h],r14b / jnz rel32 / call [GetForegroundWindow] / cmp rax,[rsi+window] / jnz rel32
+const PATTERN: &[u8] = b"\x44\x38\xB1\xA8\x17\x00\x00\x0F\x85\x00\x00\x00\x00\xFF\x15\x00\x00\x00\x00\x48\x3B\x86\x00\x00\x00\x00\x0F\x85\x00\x00\x00\x00";
+const MASK: &[u8] = b"xxxxxxxxx????xx????xxx????xx????";
+/// The call (6), the compare (7) and its jne rel32 (6).
+const REPLACE: usize = 19;
 
 /// The window the game compares with its own: its own while the headset is focused.
 #[no_mangle]
@@ -42,13 +42,13 @@ pub unsafe extern "C" fn cvr_pad_foreground_window(input_window: *mut c_void) ->
     }
 }
 
-/// The stub at `at`: rcx = [rbx+window], the call, then the game's own compare and both of its jumps.
+/// The stub at `at`: rcx = [rsi+window], the call, then the game's own compare and both of its jumps.
 pub fn stub(at: usize, window: i32, skip: usize, drain: usize, callback: u64) -> Code {
     let mut c = Code::new(at);
-    c.bytes(&[0x48, 0x8B, 0x8B]).bytes(&window.to_le_bytes()); // mov rcx,[rbx+window]
+    c.bytes(&[0x48, 0x8B, 0x8E]).bytes(&window.to_le_bytes()); // mov rcx,[rsi+window]
     // at the original call's stack: aligned, the shadow space reserved
     c.mov_rax(callback).bytes(&[0xFF, 0xD0]);
-    c.bytes(&[0x48, 0x3B, 0x83]).bytes(&window.to_le_bytes()); // cmp rax,[rbx+window]
+    c.bytes(&[0x48, 0x3B, 0x86]).bytes(&window.to_le_bytes()); // cmp rax,[rsi+window]
     let rel = (skip as i64 - (c.here() as i64 + 6)) as i32;
     c.bytes(&[0x0F, 0x85]).bytes(&rel.to_le_bytes()); // jne skip
     c.jmp(drain);
@@ -59,13 +59,13 @@ pub fn stub(at: usize, window: i32, skip: usize, drain: usize, callback: u64) ->
 #[no_mangle]
 pub unsafe extern "C" fn cvr_hook_background_pad_install() -> bool {
     let Some(found) = find_pattern("Cyberpunk2077.exe", PATTERN, MASK) else { return false };
-    let site = found + 15;
-    let (Some(window), Some(jne)) = (read::<i32>(found + 24), read::<i8>(found + 29)) else { return false };
-    let drain = found + 30; // after the jne: the events are handed on
+    let site = found + 13;
+    let (Some(window), Some(jne)) = (read::<i32>(found + 22), read::<i32>(found + 28)) else { return false };
+    let drain = found + 32; // after the jne: the events are handed on
     let skip = (drain as i64 + jne as i64) as usize;
     let Some(tramp) = allocate(site, 64) else { return false };
     let code = stub(tramp, window, skip, drain, cvr_pad_foreground_window as *const () as u64);
-    // SAFETY: fresh arena memory, then a site whose 15 bytes the stub reproduces.
+    // SAFETY: fresh arena memory, then a site whose 19 bytes the stub reproduces.
     unsafe {
         code.commit();
         patch_jump(site, REPLACE, tramp);

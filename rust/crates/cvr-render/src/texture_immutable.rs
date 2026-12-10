@@ -685,7 +685,7 @@ fn register_immutable_use(
         let _internal = cvr_host::probe::Internal::new();
         // SAFETY: the engine's read registration, fingerprinted by compatible().
         unsafe {
-            core::mem::transmute::<usize, Register>(base as usize + 0x337264)(
+            core::mem::transmute::<usize, Register>(base as usize + 0x3902590)(
                 context.context as *mut c_void,
                 handle,
                 SHADER_READS,

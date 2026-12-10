@@ -113,7 +113,7 @@ pub fn read_fixed_handle(mem: Mem, base: u64, wanted: &NativeTexture) -> Option<
     {
         return None;
     }
-    let registry = field::<u64>(mem, base, 0x3BCDCA8)?;
+    let registry = field::<u64>(mem, base, 0x4FD3DB8)?;
     if registry != wanted.registry || registry > u64::MAX - 0xCEBF30 - 0x1650 {
         return None;
     }
@@ -349,34 +349,34 @@ fn fixed_pin_compatible() -> bool {
     static RESULT: OnceLock<(bool, u64, u64, u64)> = OnceLock::new();
     let &(accepted, rva, expected, actual) = RESULT.get_or_init(|| {
         const EXPECTED: [(u64, usize, u64); 30] = [
-            (0x5D99F4, 100, 0x416099FA1DEC4511),
-            (0x347EEC, 133, 0xDFEDCE894319584E),
-            (0x2FA5EE0, 135, 0x38FCAFE70967B57A),
-            (0x34C3C0, 806, 0x9667FCCC34D1C033),
+            (0x33F1A10, 100, 0x63E957F5796C6561),
+            (0x38F9880, 133, 0xDFEDCE894319584E),
+            (0x38F9770, 135, 0x38FCAFE70967B57A),
+            (0x38F55A0, 806, 0x9667FCCC34D1C033),
             (0x34C39C, 36, 0x41112018CADE440D),
             (0x34C33C, 94, 0x56F46708A50F91CD),
             (0x22EE570, 0x72, 0x997908A535F51556),
             (0x34C320, 27, 0x23EB44C7C2F87CDE),
-            (0x8EC794, 410, 0x17CC8F1F467EDA14),
-            (0x5A914C, 182, 0xA08B256E1A287BAC),
+            (0x38DC060, 410, 0x17CC8F1F467EDA14),
+            (0x38E4280, 182, 0xA08B256E1A287BAC),
             (0x5D9A58, 73, 0x6A803BDA1A688053),
-            (0x34C7A0, 97, 0xB4D21C2B77A7C288),
-            (0x688788, 1302, 0x55625DB1357B5061),
-            (0x22CA300, 0x117, 0xF6E2B8EDCE8E3545),
-            (0x3E3248, 145, 0x61B5A10A99C316E9),
-            (0x22CA420, 0x118, 0xDCAECFC3F6C5E70D),
+            (0x38F94D0, 97, 0xB4D21C2B77A7C288),
+            (0x3900940, 1302, 0x55625DB1357B5061),
+            (0x379B980, 0x117, 0xF6E2B8EDCE8E3545),
+            (0x38FA6A0, 145, 0x61B5A10A99C316E9),
+            (0x379B840, 0x118, 0xDCAECFC3F6C5E70D),
             (0xBF4624, 175, 0xFAA8CC8CC5084187),
             (0x5B1938, 195, 0x773420FC3024FE47),
-            (0x2FAAF80, 13, 0x4B71F66010D54C4D),
-            (0x348220, 33, 0xEFE63006A4D426CB),
-            (0x348244, 195, 0x8DFB4CD8294CBA43),
-            (0x3483A4, 33, 0x16D17AF39F50AAA4),
-            (0x18F3FB4, 105, 0x8550A7D22883C599),
-            (0x18F3F48, 52, 0x95650F6E1318A268),
-            (0x2FAC534, 57, 0x2BA6EF10E4DE61C9),
-            (0x349CFC, 224, 0x44B98676710DAFF2),
-            (0x34A688, 1018, 0x48C1DFD837BDA037),
-            (0x348548, 532, 0x8DA5EE9F82249354),
+            (0xA9E2D0, 13, 0x4B71F66010D54C4D),
+            (0x39167D0, 33, 0xEFE63006A4D426CB),
+            (0x3916800, 195, 0x8DFB4CD8294CBA43),
+            (0x2E32060, 33, 0x24C9BE019FB7F971),
+            (0x3916B80, 105, 0x8550A7D22883C599),
+            (0x3916B30, 52, 0x95650F6E1318A268),
+            (0x3916790, 57, 0x2BA6EF10E4DE61C9),
+            (0x3917CE0, 224, 0x44B98676710DAFF2),
+            (0x39150D0, 1018, 0x48C1DFD837BDA037),
+            (0x3916200, 532, 0x8DA5EE9F82249354),
             (0x2458C6A, 96, 0xAD6AE86DE1275D37),
             (0x68AF98, 278, 0xE36CFE953900198E),
         ];
@@ -412,14 +412,14 @@ fn fixed_pin_compatible() -> bool {
     let mut rejected = 0u32;
     if !chain(base, cet, false, &mut rejected) {
         set_details(|d| {
-            d[0] = 0x68813C; // target_lifetime::detail::ResizeRva
+            d[0] = 0x3900F80; // target_lifetime::detail::ResizeRva
             d[7] = rejected as u64;
         });
         return false;
     }
     if !chain(base, cet, true, &mut rejected) {
         set_details(|d| {
-            d[0] = 0x115CE4C; // target_lifetime::detail::ShutdownRva
+            d[0] = 0x38DCDC0; // target_lifetime::detail::ShutdownRva
             d[7] = rejected as u64;
         });
         return false;
@@ -531,7 +531,7 @@ unsafe extern "C-unwind" fn retain_fixed_owner(
         if held.is_some() || address == 0 {
             return false;
         }
-        let add_ref: NativeAddRef = core::mem::transmute(packet.base as usize + 0x2FAAF80);
+        let add_ref: NativeAddRef = core::mem::transmute(packet.base as usize + 0xA9E2D0);
         let count = add_ref(address as *mut c_void);
         // Even a refused post-increment count remains owned until AFTER unlock.
         *held = Some(IUnknown::from_raw(address as *mut c_void));
@@ -542,7 +542,7 @@ unsafe extern "C-unwind" fn release_fixed_handle(opaque: *mut c_void, handle: u3
     // SAFETY: the bootstrap's packet; the engine's handle release (fingerprinted).
     unsafe {
         let packet = &*(opaque as *const Packet);
-        let release: NativeReleaseHandle = core::mem::transmute(packet.base as usize + 0x3E3248);
+        let release: NativeReleaseHandle = core::mem::transmute(packet.base as usize + 0x38FA6A0);
         let mut handle = handle;
         release(&mut handle);
     }

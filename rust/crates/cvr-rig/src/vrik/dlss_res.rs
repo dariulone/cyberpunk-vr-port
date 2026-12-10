@@ -1,7 +1,7 @@
 //! DlssRes (formerly src/Hooks/DlssRes.cpp): the DLSS render and target sizes as the engine decides them, logged.
 //! Read-only: the override it once applied is gone, so this reports what the engine chose and nothing else.
 //!
-//! 2.5's render-res writer (sub_140425054) clamps every size to at least 16 and leaves through several stores, so there
+//! 2.5's render-res writer (sub_143463A80) clamps every size to at least 16 and leaves through several stores, so there
 //! is no single tail to patch: the stereo render-res detour (src/Stereo/Dlss.cpp) sees the same struct and calls
 //! OnDLSSResCallback after the engine has written it. Each state is logged the first time it is seen (with a second
 //! view the hook alternates between two), and then every 600th call when its sizes changed.

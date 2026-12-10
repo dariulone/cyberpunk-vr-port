@@ -790,8 +790,8 @@ pub extern "C" fn cvr_apply_settings_resolution_override(settings: usize) {
     if map_flag != 0 {
         return;
     }
-    let _ = cvr_engine::code::write::<u32>(settings + 0xB0, w);
-    let _ = cvr_engine::code::write::<u32>(settings + 0xB4, h);
+    let _ = cvr_engine::code::write::<u32>(settings + 0x8C, w);
+    let _ = cvr_engine::code::write::<u32>(settings + 0x90, h);
 }
 /// ApplyKnownResolutionOverrides: the last settings object seen, again (the worker thread, every pass).
 #[no_mangle]

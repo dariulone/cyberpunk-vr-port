@@ -72,13 +72,64 @@ impl<const RELEASE: usize> Drop for Lease<RELEASE> {
         }
     }
 }
-const STRONG_RELEASE: usize = 0x198368;
-const WEAK_RELEASE: usize = 0x409774;
-const PROVIDER_RELEASE: usize = 0x1c075c;
+const STRONG_RELEASE: usize = 0x288de0;
+const WEAK_FREE: usize = 0x28da70;
+const PROVIDER_RELEASE: usize = 0x1da46e0;
+const TEX_ALLOC: usize = 0x595b80;
+const TEX_CTOR: usize = 0x629190;
+const TEX_WRAP_HANDLE: usize = 0x2a0700;
+const SET_RECT: usize = 0xb292f0;
+const WINDOW_UPDATE_RECT: usize = 0xb29400;
+const WINDOW_MARK_DIRTY: usize = 0xb2b6c0;
+const WINDOW_INVALIDATE: usize = 0xb0ad80;
+
+/// Weak reference released inlined (2.51 inlined sub_140409774): decrement weak count at control+4, free via sub_14028DA70 if 1->0.
+#[derive(Default)]
+struct WeakLease {
+    handle: NativeHandle,
+}
+impl Drop for WeakLease {
+    fn drop(&mut self) {
+        let ctrl = self.handle.control;
+        if ctrl != 0 {
+            // SAFETY: live control block; weak count is at +4.
+            unsafe {
+                if AtomicI32::from_ptr((ctrl + 4) as *mut i32).fetch_sub(1, SeqCst) == 1 {
+                    let free: unsafe extern "system" fn(usize) = core::mem::transmute(base() + WEAK_FREE);
+                    free(ctrl);
+                }
+            }
+        }
+    }
+}
+
+/// Inline WeakHandle::lock (2.51 inlined sub_140189688 and provider lock in PUBLISH): CAS strong count at control+0 while > 0.
+unsafe fn weak_lock<const RELEASE: usize>(weak_addr: usize) -> Lease<RELEASE> {
+    let mut out = Lease::<RELEASE>::default();
+    let ctrl = unsafe { at::<usize>(weak_addr, 8) };
+    if ctrl == 0 {
+        return out;
+    }
+    let strong = unsafe { AtomicI32::from_ptr(ctrl as *mut i32) };
+    let mut cur = strong.load(SeqCst);
+    while cur != 0 {
+        match strong.compare_exchange_weak(cur, cur + 1, SeqCst, SeqCst) {
+            Ok(_) => {
+                out.handle = NativeHandle {
+                    object: unsafe { at::<usize>(weak_addr, 0) },
+                    control: ctrl,
+                };
+                break;
+            }
+            Err(next) => cur = next,
+        }
+    }
+    out
+}
 
 struct Surface {
     // Dropped in this order: the weak owner, then the texture.
-    owner: Lease<WEAK_RELEASE>,
+    owner: WeakLease,
     texture: Lease<STRONG_RELEASE>,
     width: u32,
     height: u32,
@@ -93,7 +144,7 @@ impl Drop for Surface {
 struct Binding {
     surface: Arc<Surface>,
     /// The weak component: never prolongs its game lifetime.
-    owner: Lease<WEAK_RELEASE>,
+    owner: WeakLease,
 }
 #[derive(Default)]
 struct Surfaces {
@@ -180,7 +231,7 @@ unsafe extern "system" fn set_texture(component: usize, texture: usize) -> usize
                         let handle: NativeHandle = at(component, 8);
                         let binding = Binding {
                             surface: next,
-                            owner: Lease { handle },
+                            owner: WeakLease { handle },
                         };
                         if handle.control != 0 {
                             weak_add(handle.control);
@@ -208,26 +259,18 @@ unsafe fn optics_size(renderer: usize) -> Option<(u32, u32, usize, usize)> {
     stage[0].fetch_add(1, Relaxed);
     // SAFETY (whole function): the engine's renderer and the native functions checked at install.
     unsafe {
-        if at::<usize>(renderer, 0) != base + 0x3111dc8 {
+        if at::<usize>(renderer, 0) != base + 0x4541f08 {
             return None;
         }
         stage[1].fetch_add(1, Relaxed);
-        let mut provider = Lease::<PROVIDER_RELEASE>::default();
-        let lock: unsafe extern "system" fn(*mut NativeHandle, *const c_void) =
-            core::mem::transmute(base + 0x27c10c);
-        lock(&mut provider.handle, (renderer + 400) as *const c_void);
-        if provider.handle.object == 0 || at::<usize>(provider.handle.object, 0) != base + 0x30636e8
+        // 2.51 inlined LOCK_PROVIDER into PUBLISH (sub_140D3C060): weak handle at renderer+400.
+        let provider = weak_lock::<PROVIDER_RELEASE>(renderer + 400);
+        if provider.handle.object == 0 || at::<usize>(provider.handle.object, 0) != base + 0x46d15c8
         {
             return None;
         }
         stage[2].fetch_add(1, Relaxed);
-        let mut component = Lease::<STRONG_RELEASE>::default();
-        let get: unsafe extern "system" fn(*const c_void, *mut NativeHandle) =
-            core::mem::transmute(base + 0x189688);
-        get(
-            (provider.handle.object + 8) as *const c_void,
-            &mut component.handle,
-        );
+        let component = weak_lock::<STRONG_RELEASE>(provider.handle.object + 8);
         let object = component.handle.object;
         if object == 0 {
             return None;
@@ -275,7 +318,7 @@ unsafe fn get_surface(renderer: usize, owner: usize) -> Option<Arc<Surface>> {
         }
     }
     let mut next = Surface {
-        owner: Lease { handle: identity },
+        owner: WeakLease { handle: identity },
         texture: Lease::default(),
         width: 0,
         height: 0,
@@ -304,11 +347,17 @@ unsafe fn get_surface(renderer: usize, owner: usize) -> Option<Arc<Surface>> {
         reserved: 0,
         backing: 0,
     };
-    // SAFETY: the native factory checked at install.
+    // SAFETY: the native factory (2.51 inlined sub_1405EA8A4 into alloc + ctor + handle wrap), checked at install.
     unsafe {
-        let create: unsafe extern "system" fn(*mut NativeHandle, *const Desc) -> *mut NativeHandle =
-            core::mem::transmute(base() + 0x5ea8a4);
-        create(&mut next.texture.handle, &desc);
+        let alloc_tex: unsafe extern "system" fn(usize) -> usize = core::mem::transmute(base() + TEX_ALLOC);
+        let ctor_tex: unsafe extern "system" fn(usize, *const Desc) -> usize = core::mem::transmute(base() + TEX_CTOR);
+        let wrap_handle: unsafe extern "system" fn(*mut NativeHandle, usize) -> *mut NativeHandle =
+            core::mem::transmute(base() + TEX_WRAP_HANDLE);
+        let tex = alloc_tex(0xA8);
+        if tex != 0 {
+            ctor_tex(tex, &desc);
+            wrap_handle(&mut next.texture.handle, tex);
+        }
     }
     if next.texture.handle.object == 0 || next.texture.handle.control == 0 {
         return None;
@@ -339,13 +388,22 @@ unsafe fn bind_window(window: usize, texture: usize, uv: &[f32; 4]) {
         let rect_changed = at::<[u32; 4]>(window, 0x500) != uv.map(f32::to_bits);
         if rect_changed {
             let set_rect: unsafe extern "system" fn(usize, *const f32) =
-                core::mem::transmute(base() + 0x30fc34);
+                core::mem::transmute(base() + SET_RECT);
             set_rect(window, uv.as_ptr());
         }
         if texture_changed || rect_changed {
-            let set: unsafe extern "system" fn(usize, usize, u8) =
-                core::mem::transmute(base() + 0x30fd04);
-            set(window, texture, 1);
+            // 2.51 inlined set_window_texture (0x30FD04): write +0x4E8, update pixel rect & size, mark dirty, invalidate.
+            put(window, 0x4E8, texture);
+            if texture != 0 {
+                let update_rect: unsafe extern "system" fn(usize) = core::mem::transmute(base() + WINDOW_UPDATE_RECT);
+                update_rect(window);
+                put(window, 0x520, (at::<i32>(window, 0x4F8) - at::<i32>(window, 0x4F0)) as f32);
+                put(window, 0x524, (at::<i32>(window, 0x4FC) - at::<i32>(window, 0x4F4)) as f32);
+            }
+            let mark_dirty: unsafe extern "system" fn(usize) = core::mem::transmute(base() + WINDOW_MARK_DIRTY);
+            let invalidate: unsafe extern "system" fn(usize) = core::mem::transmute(base() + WINDOW_INVALIDATE);
+            mark_dirty(window);
+            invalidate(window);
         }
     }
 }
@@ -398,25 +456,24 @@ unsafe extern "system" fn destroy(renderer: usize, flags: u8) -> usize {
     result
 }
 
-const PUBLISH: usize = 0x606660;
-const PUBLISH_BYTES: &str = "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 48 8B EC";
-const DESTROY: usize = 0xdd98a4;
-const DESTROY_BYTES: &str = "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 8B DA";
-const SET_TEXTURE: usize = 0x6069f0;
-const SET_TEXTURE_BYTES: &str = "40 53 48 83 EC 40 48 8B 81 30 02 00 00";
-/// The native functions the detours call.
-const CALLED: [(usize, &str); 8] = [
-    (0x5ea8a4, "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30"),
-    (0x30fc34, "48 83 EC 28 F3 0F 10 42 0C 0F 2F 42 04"),
-    (
-        0x30fd04,
-        "48 89 5C 24 08 57 48 83 EC 20 48 89 91 E8 04 00 00",
-    ),
-    (0x27c10c, "48 8B 42 08 4C 8B C2 4C 8B C9"),
-    (0x189688, "48 83 22 00 4C 8B C2 48 83 62 08 00"),
-    (PROVIDER_RELEASE, "48 89 5C 24 08 57 48 83 EC 30 48 8B F9"),
-    (STRONG_RELEASE, "40 53 48 83 EC 20 48 8B D9 48 8B 49 08"),
-    (WEAK_RELEASE, "40 53 48 83 EC 30 48 8B D9 48 8B 49 08"),
+const PUBLISH: usize = 0xd3c060;
+const PUBLISH_BYTES: &str = "48 89 7C 24 20 55 41 56 41 57 48 8D 6C 24 B9";
+const DESTROY: usize = 0xd3bff0;
+const DESTROY_BYTES: &str = "48 89 5C 24 08 57 48 83 EC 20 48 8B D9 8B FA";
+const SET_TEXTURE: usize = 0x1a2d1c0;
+const SET_TEXTURE_BYTES: &str = "48 83 EC 48 48 8B 81 30 02 00 00";
+/// The native functions the detours call (2.51 prologues).
+const CALLED: [(usize, &str); 10] = [
+    (TEX_ALLOC, "48 89 5C 24 08 57 48 83 EC 50 8B F9"),
+    (TEX_CTOR, "45 33 C0 48 8D 05 F6 58 DE 03 48 89"),
+    (TEX_WRAP_HANDLE, "40 53 56 41 56 48 83 EC 50 45 33 F6"),
+    (SET_RECT, "4C 8B DC 48 83 EC 28 F3 0F 10 42 0C"),
+    (WINDOW_UPDATE_RECT, "40 53 48 83 EC 30 48 8B D9 48 8B 89"),
+    (WINDOW_MARK_DIRTY, "40 53 48 83 EC 20 33 C0 48 8B D9 48"),
+    (WINDOW_INVALIDATE, "48 89 5C 24 10 48 89 7C 24 18 55 48"),
+    (PROVIDER_RELEASE, "40 57 48 83 EC 30 48 8B F9"),
+    (STRONG_RELEASE, "40 53 48 83 EC 30 48 8B 51 08 48 8B D9"),
+    (WEAK_FREE, "48 83 EC 38 4C 8B C9 48 89 4C 24 20"),
 ];
 
 /// Installed from src/Render/PhysicalOpticsSurface.cpp's registration (Boot, 83): the renderer's publish and

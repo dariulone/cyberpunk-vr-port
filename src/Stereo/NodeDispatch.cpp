@@ -81,7 +81,7 @@ constexpr uintptr_t OFF_S_348     = 0x348;  // dword (CALLER1-only scalar)
 #endif
 
 // Renderer global + view-state (render_camera_RE/STATE.md, verified addresses).
-// renderer = *(qword_143BBCAE8); shared view-state = renderer + 0x4658.
+// renderer = *(qword_144FC2BE0); shared view-state = renderer + 0x4658.
 // RVA_RENDERER_GLOBAL moved to Stereo/StereoInternal.hpp.
 #if !CVR_RUST_VRIK
 constexpr size_t VIEW_STATE_SNAPSHOT_OFFSET = 0x20;
@@ -173,7 +173,7 @@ std::atomic<uint32_t> g_prof_ord_vrcam{0};
 // sub_14021BE28(wc, desc) is neither a private HUD gate nor an opaque "capability": every
 // descriptor it is ever handed is a NAMED render-mask entry, registered at startup by a
 // one-line function. The registrar for the one that matters here is
-//     sub_1400F76B0:  "Rendering/RenderMask/DistantLights"  ->  word_143C1CDF0
+//     sub_1400F76B0:  "Rendering/RenderMask/DistantLights"  ->  word_1454A51B0
 // and the test passes when the view's 32-qword mask at view+0x18A0 is a superset of the
 // descriptor's words. NOTE THE +8: it compares mask[i] against desc[i+1], so the required
 // words begin at descriptor+8. Reading them from descriptor+0 -- which the first grant did --
@@ -197,19 +197,19 @@ std::atomic<uint32_t> g_prof_ord_vrcam{0};
 // struct RenderMaskEntry now lives in Stereo/StereoInternal.hpp: FrameGraph.cpp reads this table.
 #if !CVR_RUST_VRIK   // the Rust build's table is rust/crates/cvr-render/src/render_mask_report.rs
 const RenderMaskEntry kRenderMasks[] = {
-    { "DistantLights",       0x3C1CDF0 },   // bit 0 -- the unlit lamps           [on by default]
-    { "AutoGrass",           0x3C1D120 },   // bit 1 -- terrain scatter + its cascade
-    { "Foliage",             0x3C1D010 },   // bit 2
-    { "Decals",              0x3C1CBD0 },   // bit 3
-    { "Terrain",             0x3C1CF00 },   // bit 4
-    { "EnvProbes",           0x3C1D230 },   // bit 5
-    { "Emissive",            0x3C1D340 },   // bit 6
-    { "LightChannels",       0x3C1D450 },   // bit 7
-    { "Fog",                 0x3C1D560 },   // bit 8
-    { "Lights",              0x3C1CCE0 },   // bit 9
-    { "ClearLighting",       0x3C1D780 },   // bit 10
-    { "GameplayPostProcess", 0x3C1C9B0 },   // bit 11 -- scanner/focus tint etc  [on by default]
-    { "HUD",                 0x3C1C8A0 },   // bit 12 -- we composite the HUD ourselves: leave off
+    { "DistantLights",       0x54A51B0 },   // bit 0 -- the unlit lamps           [on by default]
+    { "AutoGrass",           0x54A54E0 },   // bit 1 -- terrain scatter + its cascade
+    { "Foliage",             0x54A53D0 },   // bit 2
+    { "Decals",              0x54A4F90 },   // bit 3
+    { "Terrain",             0x54A52C0 },   // bit 4
+    { "EnvProbes",           0x54A55F0 },   // bit 5
+    { "Emissive",            0x54A5700 },   // bit 6
+    { "LightChannels",       0x54A5810 },   // bit 7
+    { "Fog",                 0x54A5920 },   // bit 8
+    { "Lights",              0x54A50A0 },   // bit 9
+    { "ClearLighting",       0x54A5B40 },   // bit 10
+    { "GameplayPostProcess", 0x54A4D70 },   // bit 11 -- scanner/focus tint etc  [on by default]
+    { "HUD",                 0x54A4C00 },   // bit 12 -- we composite the HUD ourselves: leave off
     // THE OTHER FOURTEEN. The engine registers 27 of these and this table knew half, which is a
     // blind spot rather than a choice: a category nobody listed cannot be reported as missing, and
     // "granting the capability changed nothing" has been said in this project about a name that was
@@ -219,20 +219,20 @@ const RenderMaskEntry kRenderMasks[] = {
     //
     // Added 2026-08-17 while chasing cloth flags that do not wave in the second eye and do in MAIN.
     // A flag is skinned cloth, so GeometrySkinned is the first one to look at.
-    { "GeometrySkinned",     0x3C1BBE0 },   // bit 13 -- skinned meshes: characters, and cloth
-    { "GeometryStatic",      0x3C1BAD0 },   // bit 14
-    { "GeometryProxies",     0x3C1BCF0 },   // bit 15
-    { "DepthPrepass",        0x3C1BE00 },   // bit 16
-    { "GBuffer",             0x3C1BF10 },   // bit 17
-    { "GBufferLate",         0x3C1C020 },   // bit 18
-    { "Forward",             0x3C1C240 },   // bit 19
-    { "ForwardNoTXAA",       0x3C1C350 },   // bit 20
-    { "Particles",           0x3C1CAC0 },   // bit 21
-    { "Unlit",               0x3C1C680 },   // bit 22
-    { "WeaponPlane",         0x3C1C130 },   // bit 23 -- the first-person weapon plane
-    { "TopDownCarProxy",     0x3C1C790 },   // bit 24
-    { "DebugDraw",           0x3C1C570 },   // bit 25
-    { "Discarded",           0x3C1C460 },   // bit 26
+    { "GeometrySkinned",     0x54A3CE0 },   // bit 13 -- skinned meshes: characters, and cloth
+    { "GeometryStatic",      0x54A3BD0 },   // bit 14
+    { "GeometryProxies",     0x54A3DF0 },   // bit 15
+    { "DepthPrepass",        0x54A3F00 },   // bit 16
+    { "GBuffer",             0x54A4010 },   // bit 17
+    { "GBufferLate",         0x54A4120 },   // bit 18
+    { "Forward",             0x54A4340 },   // bit 19
+    { "ForwardNoTXAA",       0x54A4450 },   // bit 20
+    { "Particles",           0x54A4E80 },   // bit 21
+    { "Unlit",               0x54A47A0 },   // bit 22
+    { "WeaponPlane",         0x54A4230 },   // bit 23 -- the first-person weapon plane
+    { "TopDownCarProxy",     0x54A48B0 },   // bit 24
+    { "DebugDraw",           0x54A4670 },   // bit 25
+    { "Discarded",           0x54A4560 },   // bit 26
 };
 const uint32_t kRenderMaskCount =
     static_cast<uint32_t>(sizeof(kRenderMasks) / sizeof(kRenderMasks[0]));
@@ -241,7 +241,7 @@ const uint32_t kRenderMaskCount =
 // THE VIEW BITSET IS NOT ONE CONTIGUOUS BITSET -- corrected 2026-07-31 by static reverse.
 // The live diff named one clean MAIN-set/VRCAM-zero run in the graph context, 1870-1873{1},
 // and the old note here read that as feature bit (0x1870-0x17D0)/8*64 = 1280. It is not.
-// Every one of the 993 call sites of the feature test sub_14033E358 passes a bit in 0..91 --
+// Every one of the 993 call sites of the feature test sub_1433E75A0 passes a bit in 0..91 --
 // nothing reads 1280, and granting it did nothing on screen, as it could not. So 0x17D0 holds
 // f0/f1 and the region up to the mask at 0x18A0 is other per-view state, not more bits.
 // view+0x1870 remains an unexplained MAIN-only dword; identify its reader before writing it.
@@ -251,8 +251,8 @@ const uint32_t kRenderMaskCount =
 //
 // bit 0  DistantLights       -- local lamps cast no light in the second eye without it.
 // bit 11 GameplayPostProcess -- the scanner's green screen tint, and Sandevistan / Kerenzikov /
-//        focus mode / cyberspace with it. CRenderNode_GameplayPostFX (0x414DFC) is nothing but
-//        this gate: `if (sub_14021BE28(wc, word_143C1C9B0)) do_the_work();`. The node audit had
+//        focus mode / cyberspace with it. CRenderNode_GameplayPostFX (0x33F8C40) is nothing but
+//        this gate: `if (sub_14021BE28(wc, word_1454A4D70)) do_the_work();`. The node audit had
 //        already measured the shape of it -- MAIN 0.0134 ms vs VRCAM 0.0005 ms, i.e. dispatched
 //        and instantly bailed, the same signature ScreenSpaceRain had before the wetness fix.
 //
@@ -498,7 +498,7 @@ static void optics_hide_weapon_plane(uintptr_t ctx) {
 #endif
 
 // Capability-refusal census. sub_14021BE28 is not the HUD's private gate: ClusteredLightsCull
-// runs its whole body only `if (... || sub_14021BE28(a2, &word_143C1CDF0) != 0)`, and other
+// runs its whole body only `if (... || sub_14021BE28(a2, &word_1454A51B0) != 0)`, and other
 // nodes use it with their own descriptors. DrawHUD's refusal was found by hand and cost a
 // session; enumerating every (node, descriptor) the engine denies the second view is the same
 // work done once, for all of them.
@@ -629,7 +629,7 @@ static bool cap_grant_required(uintptr_t work_context, uintptr_t required) {
 //
 // THIS PROBE ALSO COST A RUN BY BEING ATTACHED TO THE WRONG FUNCTION, which is why the two are now named
 // apart in EngineRvas.hpp: sub_14021BE28 answers about a render-mask DESCRIPTOR (that is the HUD/AutoGrass
-// gate), sub_14033E358 answers about a BIT INDEX (that is what the nodes ask). A silent probe is not a
+// gate), sub_1433E75A0 answers about a BIT INDEX (that is what the nodes ask). A silent probe is not a
 // negative result, and the yes/no counters are printed so an empty answer can be told from an unreached one.
 #if CVR_RUST_VRIK
 // Defined in Rust: rust/crates/cvr-render/src/render_moved_exports.rs.
@@ -687,7 +687,7 @@ void featbit_report() {
 
 // The per-bit test itself. Hooked separately from Detour_ViewFeatureCheck because they are different
 // engine functions: that one is sub_14021BE28 and answers about a render-mask DESCRIPTOR, this one is
-// sub_14033E358 and answers about a BIT INDEX. The shadow-mask pass asks this one, which is why the first
+// sub_1433E75A0 and answers about a BIT INDEX. The shadow-mask pass asks this one, which is why the first
 // version of this probe -- attached to the other -- printed nothing at all.
 #if !CVR_RUST_VRIK
 using FeatureBitFn = uint8_t (__fastcall*)(uintptr_t, uintptr_t);
@@ -716,10 +716,10 @@ static uint8_t __fastcall Detour_FeatureBit(uintptr_t work_context, uintptr_t bi
 }
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/node_features.rs
-CVR_DETOUR("[featbit] per-bit feature test sub_14033E358", FEATURE_BIT_TEST_RVA, Detour_FeatureBit, g_orig_feature_bit)
+CVR_DETOUR("[featbit] per-bit feature test sub_1433E75A0", FEATURE_BIT_TEST_RVA, Detour_FeatureBit, g_orig_feature_bit)
 #endif
 
-// The scope view's first-person pass. The render-element pass driver (sub_14033DDA4) draws a pass
+// The scope view's first-person pass. The render-element pass driver (sub_1433F76D0) draws a pass
 // flagged 0x20 -- the weapon plane -- only if THIS test passes for RenderMask/WeaponPlane.
 // Clearing the bit in the view mask at each node was not enough: the view context outlives the
 // frame and the engine rewrites its mask from another thread, so the bit was back by the time
@@ -781,7 +781,7 @@ uint8_t __fastcall Detour_ViewFeatureCheck(uintptr_t work_context, uintptr_t req
         return r;
     }
     CVR_DIAGNOSTIC(InterlockedIncrement64(reinterpret_cast<volatile LONG64*>(&CyberpunkVR_DebugHudGateDenied)));
-    // DrawHUD asks twice (word_143C1C8A0 in the prologue, word_143C1C9B0 further in), so this
+    // DrawHUD asks twice (word_1454A4C00 in the prologue, word_1454A4D70 further in), so this
     // deliberately does not discriminate by descriptor -- inside the HUD node, on the second
     // eye, every capability refusal is the same refusal.
     CVR_DIAGNOSTIC(InterlockedIncrement64(reinterpret_cast<volatile LONG64*>(&CyberpunkVR_DebugHudGateForced)));
@@ -796,7 +796,7 @@ uint8_t __fastcall Detour_ViewFeatureCheck(uintptr_t work_context, uintptr_t req
 #endif
 
 // A REFUSED WEAPON PLANE IS TAKEN OUT OF THE PASS LIST, NOT SKIPPED. The render-element pass driver
-// sub_14033DDA4 (2.31: sub_14023A938; the node's work function, its return ignored) remembers each
+// sub_1433F76D0 (2.31: sub_14023A938; the node's work function, its return ignored) remembers each
 // pass's flags BEFORE it asks whether a weapon-plane pass (flag 0x20) may draw. A refused one is
 // skipped, and the next pass with the same flags takes the "same as the last pass" shortcut straight
 // to the draw -- through the draw functor the skipped pass never built. With no pass before them that
@@ -886,7 +886,7 @@ static void __fastcall Detour_PassDriver(uintptr_t node, uintptr_t work, uintptr
 }
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/node_features.rs
-CVR_DETOUR("[optics] render-element pass driver sub_14033DDA4", 0x33DDA4, Detour_PassDriver, g_orig_pass_driver)
+CVR_DETOUR("[optics] render-element pass driver sub_1433F76D0", 0x33F76D0, Detour_PassDriver, g_orig_pass_driver)
 #endif
 
 // Defined with the cloud block further down; called from here because the node dispatch is the
@@ -975,7 +975,7 @@ static void node_census_dump() {
 // ---- the sky pass, as reversed -----------------------------------------------------------
 //
 // CRenderNode_RenderSkyScattering (sub_1407F86CC) only checks feature 35 and forwards to
-// sub_1407F8714, and THAT is where the decision is:
+// sub_143408E90, and THAT is where the decision is:
 //
 //     v3 = *(QWORD*)(*(QWORD*)(a2+32) + 96);          // the sky manager
 //     v4 = *(DWORD*)(sub_14033C248(a2) + 3988);       // viewData+0xF94, the AA/upscaler mode
@@ -1016,7 +1016,7 @@ extern "C" __declspec(dllexport) uint32_t CyberpunkVR_DebugVrcamAaMode;
 
 // ---- the cloud lighting shader selector -----------------------------------------------------
 //
-// sub_1407F36D8 RenderVolumetricCloudsLighting, decompiled:
+// sub_143579540 RenderVolumetricCloudsLighting, decompiled:
 //     v5  = *(int**)(ctx + 7592);        // ctx+0x1DA8, the per-view cloud state
 //     v20 = v5[8] == 1;                  // an int at cloudState+32
 //     if (v20) { shader -661749514 } else { shader -298149306 }
@@ -1228,7 +1228,7 @@ static void optics_render_probe(uintptr_t ctx,void* work,uint64_t key,uint32_t r
     if(!CyberpunkVR_OpticsRenderProbe || !ctx || !work)return;
     const int side=key==0?0:key==g_vrcam_ctx_key?1:key==cvr::cname_hash("vr_optics_feed")?2:-1;
     if(side<0)return;
-    constexpr uint32_t nodes[]={0x557204,0xf60474,0x3fe078,0xdac960,0x411b94,0x3e1b20,0x7f3c20};
+    constexpr uint32_t nodes[]={0x33ec690,0x3580b40,0x357fd40,0x33f7450,0x3572360,0x3596ba0,0x3574cc0};
     uint32_t bit=0;
     for(uint32_t i=0;i<std::size(nodes);++i)if(rva==nodes[i])bit=1u<<i;
     if(!bit)return;
@@ -1499,7 +1499,7 @@ uint8_t __fastcall Detour_NodeDispatch(
     const bool fogNode=work_rva==VOLUMETRIC_FOG_NODE_RVA;
     const auto previousFogContext=fogNode ? cvr::stereo::SetFogWorkContext(reinterpret_cast<uintptr_t>(work_context)):0;
 
-    // Profile EVERY depth, not just the outermost. SceneDrv (+0x332D5C) drives ~37 scene
+    // Profile EVERY depth, not just the outermost. SceneDrv (+0x35160B0) drives ~37 scene
     // passes back through this same hook, so a depth==0 guard gives those child nodes ZERO
     // rows and buries their cost inside the parent -- which is why RenderElements & co were
     // invisible in the profiler and only showed up in the (now dead) array harness.
@@ -1520,9 +1520,9 @@ uint8_t __fastcall Detour_NodeDispatch(
         prof_t0 = prof_now();
     }
     // DrawHUD reads viewData+0x168 too (measured); EngineRvas has no name for it, so one here.
-    constexpr uint32_t DRAWHUD_NODE_RVA_168 = 0x33E388;
+    constexpr uint32_t DRAWHUD_NODE_RVA_168 = 0x3598050;
     // The composition state, for the measured readers of viewData+0x168. NOT for
-    // DrawComposition (0x33D0AC): it walks a list of composition elements built for another view
+    // DrawComposition (0x3596330): it walks a list of composition elements built for another view
     // and crashes on it -- see the note by CyberpunkVR_CompLendScoped.
     uint64_t comp_saved[2] = {0, 0};
     uintptr_t comp_lent_vd = 0;
@@ -1543,7 +1543,7 @@ uint8_t __fastcall Detour_NodeDispatch(
     // Diagnostic only: hold the existing external camera image while the
     // camera, UI and both eye renderers continue normally. Toggling the camera
     // off clears its dynamic texture and cannot isolate sampling artefacts.
-    const bool opticalCopy=view_key_known && view_key==cvr::cname_hash("vr_optics_feed") && work_rva==0x3FE078;
+    const bool opticalCopy=view_key_known && view_key==cvr::cname_hash("vr_optics_feed") && work_rva==0x357FD40;
     const bool freezeOpticalImage=CyberpunkVR_OpticsFreezeCopy && opticalCopy;
     // The camera image the scope displays is written here; the port accumulates it right after
     // this node's list runs (optics::camera).
@@ -1551,7 +1551,7 @@ uint8_t __fastcall Detour_NodeDispatch(
     const uint8_t result = freezeOpticalImage ? 1 :
         cvr::stereo::preparation::InvokeGraphContext(g_node_dispatch_orig,node,work_context,args);
     if(opticalCopy && !freezeOpticalImage)cvr::optics::camera::CopyNodeEnd();
-    if(view_key_known && cvr::optics::probe::StageView(view_key,g_vrcam_ctx_key) && work_rva==0x416600)
+    if(view_key_known && cvr::optics::probe::StageView(view_key,g_vrcam_ctx_key) && work_rva==0x3583490)
         cvr::optics::probe::StageEnd(g_game_device);
     if (comp_lent_vd) comp_lend_restore(comp_lent_vd, comp_saved);
     // Give the slot back before anything else can run on this view.

@@ -50,7 +50,7 @@ bool Compatible(uintptr_t game){
         return cvr_binding_code(2,game);
 #else
         struct Code{uint32_t rva,bytes;uint64_t hash;};
-        constexpr Code expected[]{{0x336B54,0x1E7,0x664356FF35FEE308ull},
+        constexpr Code expected[]{{0x38E8E40,0x1E7,0x664356FF35FEE308ull},
             {0x336D3C,0xF1,0x6B6B9044CD5F18EAull},
             {0x337230,0x33,0x96D1A06A9C2CBA7Full}};
         std::array<uint8_t,512> bytes{};

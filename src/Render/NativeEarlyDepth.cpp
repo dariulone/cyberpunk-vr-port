@@ -751,7 +751,7 @@ void FrameBoundary(){
 }
 void Camera(const trace::Record& row){
     pendingCamera={};
-    if(!NeedsCamera() || row.node!=0x33DDA4 || !row.inputValid || row.index==UINT32_MAX || row.side<0 || row.side>1)return;
+    if(!NeedsCamera() || row.node!=0x33F76D0 || !row.inputValid || row.index==UINT32_MAX || row.side<0 || row.side>1)return;
     const auto view=CyberpunkVR_PreparationPairData[row.side?3:4];
     if(row.view!=view || (row.side==0 && (row.reserved!=12 || !row.shaderPredictionValid)))return;
     boundCamera={}; // A fresh upload must be followed by its matching native VS bind.
@@ -763,7 +763,7 @@ void BoundCamera(uint32_t binding,uint32_t handle,uint32_t stages){
 }
 Group Begin(uint32_t node,int side,const void* renderer,const void* arguments,const void* span){
     const auto previous=group;group={};
-    if(node!=0x33DDA4 || side<0 || side>1 || !NeedsCamera())return previous;
+    if(node!=0x33F76D0 || side<0 || side>1 || !NeedsCamera())return previous;
     uint32_t stage{};if(!Read(reinterpret_cast<uintptr_t>(arguments)+16,&stage,4) || stage!=3)return previous;
     std::lock_guard lock(mutex);group={++nextGroup,CyberpunkVR_PreparationPairMerged.load(),side};
     const bool running=RunTracking();

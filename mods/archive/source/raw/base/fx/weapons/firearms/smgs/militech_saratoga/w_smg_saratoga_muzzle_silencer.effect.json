@@ -377,7 +377,7 @@
             "ruid": "1751668253148315648",
             "scale": 20,
             "timeBegin": 0,
-            "timeDuration": 0.0900000036
+            "timeDuration": 0.036
           }
         }
       ],
@@ -1212,7 +1212,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -1776,7 +1776,7 @@
                         "initializerSetMask": "553779232",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -2752,7 +2752,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -3214,7 +3214,7 @@
                         "initializerSetMask": "553779280",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [

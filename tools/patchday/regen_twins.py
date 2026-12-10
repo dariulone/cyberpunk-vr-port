@@ -35,10 +35,11 @@ KEYED = {
     'fog': (os.path.join(ASYM, 'asym_fog_shaders.py'), 'asym', ('SHADERS',), []),
     'ham': (os.path.join(HAM, 'ham_shaders.py'), 'hidden_area', ('RECIPES',), []),
     'ao': (os.path.join(ASYM, 'asym_ao_shaders.py'), 'asym_ao', ('SHADERS', 'AO_TRACES'),
-           ['--ham-out', os.path.join('{out}', 'hidden_area')]),
+           ['--ham-out', os.path.join('{out}', 'hidden_area'), '--es-out', os.path.join('{out}', 'asym_ao_es')]),
     'expo': (os.path.join(ASYM, 'asym_expo_shaders.py'), 'asym_expo', ('LUMINANCE', 'ADAPTATION'), []),
     'shadow': (os.path.join(ASYM, 'asym_shadow_shaders.py'), 'asym_shadow', ('SHADERS',), []),
-    'ssr': (os.path.join(ASYM, 'asym_ssr_shaders.py'), 'asym_ssr', ('SHADERS', 'TRACES', 'FILL', 'PLANAR'), []),
+    'ssr': (os.path.join(ASYM, 'asym_ssr_shaders.py'), 'asym_ssr', ('SHADERS', 'TRACES', 'FILL', 'PLANAR'),
+            ['--es-out', os.path.join('{out}', 'asym_ssr_es')]),
 }
 # The new build's constant-buffer layout where it moved a slot a generator uses (module constant -> value),
 # measured on the game. 2.5: the cone AO block grew 208 -> 240 bytes and its shaders read 12.y, so the merge's
@@ -95,8 +96,9 @@ def run_main(module, argv):
 
 # twins folder -> where the repository keeps that set (src/Shaders, which scripts/deploy_stereo.ps1 and
 # scripts/build_dist.ps1 install from); hidden_area\ is not shipped
-REPO_SETS = {'asym': 'asym_fog', 'asym_ao': 'asym_ao', 'asym_expo': 'asym_expo', 'asym_shadow': 'asym_shadow',
-             'asym_ssr': 'asym_ssr', 'asym_particles': 'asym_particles', 'view_dir': 'view_dir', 'screen_fx': 'screen_fx'}
+REPO_SETS = {'asym': 'asym_fog', 'asym_ao': 'asym_ao', 'asym_ao_es': 'asym_ao_es', 'asym_expo': 'asym_expo',
+             'asym_shadow': 'asym_shadow', 'asym_ssr': 'asym_ssr', 'asym_ssr_es': 'asym_ssr_es',
+             'asym_particles': 'asym_particles', 'view_dir': 'view_dir', 'screen_fx': 'screen_fx'}
 
 
 def promote(out):

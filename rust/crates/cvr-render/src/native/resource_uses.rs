@@ -1,5 +1,5 @@
 //! A bounded snapshot of the native resource-use pool a render graph's compiler reads (include/Render/
-//! NativeResourceUses.hpp). 2.5 (sub_140334A34, sub_1403E0330, sub_1403EB51C): 220 slots of 0x70C0 bytes, each up to
+//! NativeResourceUses.hpp). 2.5 (sub_140334A34, sub_1435ABFA0, sub_1435AB1F0): 220 slots of 0x70C0 bytes, each up to
 //! 600 declarations of 48 bytes, then the use ids (slot << 16 | index, key in the high half), the auxiliary keys and
 //! the boundary ids. Taken at native 1EDA84 (mode 2) entry before the original compiler, while the pool's mode byte is
 //! 1 and the declaration jobs completed; `source` is the caller-owned exact graph those jobs used. No native pointer in

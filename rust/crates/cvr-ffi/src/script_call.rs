@@ -1140,15 +1140,27 @@ fn enum_ptr(name: &str) -> Option<*const u8> {
     }
 }
 pub fn enum_value(name: &str, member: &str) -> Option<i64> {
+    // Found values kept once the RTTI is complete (enums are not added or changed after it).
+    static KEPT: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<(u64, u64), i64>>> = std::sync::LazyLock::new(Default::default);
+    let (key, wanted) = ((CName::hashed(name).0, CName::hashed(member).0), CName::hashed(member));
+    let complete = rtti_complete();
+    if complete {
+        if let Some(&v) = KEPT.read().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return Some(v);
+        }
+    }
     let e = enum_ptr(name)?;
     // SAFETY: CEnum's arrays (hashList +0x28, valueList +0x38).
-    unsafe {
+    let v = unsafe {
         let names = &*(e.add(0x28) as *const red4ext_abi::dynarray::DynArray<CName>);
         let values = &*(e.add(0x38) as *const red4ext_abi::dynarray::DynArray<i64>);
-        let wanted = CName::hashed(member);
         let i = names.as_slice().iter().position(|n| *n == wanted)?;
         values.as_slice().get(i).copied()
+    }?;
+    if complete {
+        KEPT.write().unwrap_or_else(|p| p.into_inner()).insert(key, v);
     }
+    Some(v)
 }
 
 /// The name of `value` in the enum `name` (CET's Enum value name); None when the enum or the value is unknown.

@@ -76,9 +76,10 @@ pub unsafe extern "C" fn OnMenuModeHookCallback(menu_state: usize, new_mode: i32
     }
 }
 
-/// xor ecx,ecx / mov edx,r8d / mov eax,r8d / xchg [rbx+128h],eax
-const PATTERN: &[u8] = b"\x33\xC9\x41\x8B\xD0\x41\x8B\xC0\x87\x83\x28\x01\x00\x00";
-const MASK: &[u8] = b"xxxxxxxxxxxxxx";
+/// 2.51 (0x1A49674): mov eax,edx / xchg [rbx+128h],eax / test eax,eax / mov eax,edx / setnz r15b
+const PATTERN: &[u8] = b"\x8B\xC2\x87\x83\x28\x01\x00\x00\x85\xC0\x8B\xC2\x41\x0F\x95\xC7";
+const MASK: &[u8] = b"xxxxxxxxxxxxxxxx";
+const REPLACE: usize = 8;
 
 /// Installed from src/Hooks/MenuMode.cpp's registration (Boot, 70).
 #[no_mangle]
@@ -86,13 +87,13 @@ pub unsafe extern "C" fn cvr_hook_menu_mode_install() -> bool {
     let Some(found) = find_pattern("Cyberpunk2077.exe", PATTERN, MASK) else { return false };
     let Some(tramp) = allocate(found, 384) else { return false };
     let mut c = Code::new(tramp);
-    c.volatile_call(4, &[0x48, 0x89, 0xD9, 0x44, 0x89, 0xC2], OnMenuModeHookCallback as *const () as u64) // mov rcx,rbx / mov edx,r8d
-        .bytes(PATTERN)
-        .jmp(found + PATTERN.len());
-    // SAFETY: fresh arena memory, then a site whose 14 bytes the stub reproduces.
+    c.volatile_call(4, &[0x48, 0x89, 0xD9], OnMenuModeHookCallback as *const () as u64) // mov rcx,rbx (edx already has new_mode)
+        .bytes(&PATTERN[..REPLACE])
+        .jmp(found + REPLACE);
+    // SAFETY: fresh arena memory, then a site whose 8 bytes the stub reproduces.
     unsafe {
         c.commit();
-        patch_jump(found, PATTERN.len(), tramp);
+        patch_jump(found, REPLACE, tramp);
     }
     true
 }

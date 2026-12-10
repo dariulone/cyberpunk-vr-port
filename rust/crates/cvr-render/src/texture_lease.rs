@@ -136,7 +136,7 @@ pub fn identity(n: &NativeTexture) -> bool {
         && n.resource != 0
         && n.handle != 0
         && n.handle <= 32768
-        && read_value::<u64>(game() + 0x3bcdca8) == Some(n.registry)
+        && read_value::<u64>(game() + 0x4fd3db8) == Some(n.registry)
         && n.registry <= u64::MAX - 0x2f1e0 - (n.handle as u64 - 1) * STRIDE
         && read_value::<u64>(n.registry + TABLE + (n.handle as u64 - 1) * STRIDE)
             == Some(n.resource)
@@ -144,7 +144,7 @@ pub fn identity(n: &NativeTexture) -> bool {
 /// ResolveNative: the resource's native record -- from its private data when that still holds, else by a scan of the
 /// registry's texture table (the one record naming it), then remembered.
 pub(crate) fn resolve_native(r: &ID3D12Resource) -> Option<NativeTexture> {
-    let registry = read_value::<u64>(game() + 0x3bcdca8).filter(|&v| v != 0)?;
+    let registry = read_value::<u64>(game() + 0x4fd3db8).filter(|&v| v != 0)?;
     let mut native = NativeTexture::default();
     let mut bytes = 24u32;
     // SAFETY: at most 24 bytes written into the record.
@@ -236,15 +236,15 @@ fn fnv(bytes: &[u8]) -> u64 {
         (h ^ b as u64).wrapping_mul(1099511628211)
     })
 }
-/// Compatible: the engine's read registration and its flush are the audited ones.
+/// Compatible: the engine's read registration, state transition and TLS init are the audited 2.51 ones
+/// (GetCurrentRenderContext and Flush were inlined in 2.51).
 pub fn compatible() -> bool {
     static COMPATIBLE: OnceLock<bool> = OnceLock::new();
     *COMPATIBLE.get_or_init(|| {
-        const EXPECTED: [(u64, usize, u64); 4] = [
-            (0x337230, 0x33, 0x96d1a06a9c2cba7f),
-            (0x337264, 0x11a, 0xbbe79ba5988d6982),
-            (0x337380, 0x506, 0x1ca82dd09817c1a3),
-            (0x3e3bb4, 0x36, 0xf999b875f95ad550),
+        const EXPECTED: [(u64, usize, u64); 3] = [
+            (0x3ac2628, 0x0e, 0x9adc3b160e3d1ca7),
+            (0x3902590, 0xcc, 0xed50d00fbe8d43e4),
+            (0x3923ef0, 0x3c9, 0x8bb73661c578ae58),
         ];
         let base = game();
         let mut bytes = [0u8; 1536];
@@ -517,8 +517,8 @@ fn copy_subresource(
         if !cvr_gpu::command_resources::keep(l, &[source.resource, buffer]) {
             return false;
         }
-        let register: Register = core::mem::transmute(base as usize + 0x337264);
-        let flush: Flush = core::mem::transmute(base as usize + 0x3e3bb4);
+        let register: Register = core::mem::transmute(base as usize + 0x3902590);
+        let flush = crate::render_tls::flush_barriers;
         let _internal = cvr_host::probe::Internal::new();
         let native_context = context.context as *mut c_void;
         let current = || current_context(base) == context && identity(&source.native);

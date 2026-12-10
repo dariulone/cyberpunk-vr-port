@@ -1,5 +1,5 @@
 //! The paired geometry probe's checks (src/Render/NativePairedGeometry.cpp, `NativeQueue`, `SameGeometry` and `Poll`'s
-//! readback comparison): the game's native direct queue (the registry the image holds at 0x3BCDCA8, the lease's, and its
+//! readback comparison): the game's native direct queue (the registry the image holds at 0x4FD3DB8, the lease's, and its
 //! queue at +0x14104D0); the second eye's draw being the first's geometry (pipeline, root, counts, first index, base
 //! vertex, input slots, index view, the 48 inline instance bytes, every bound vertex view but slot 7, viewport and
 //! scissor); and each captured plane's texels compared between the native target, the paired array and the target
@@ -27,8 +27,8 @@ pub fn native_queue(read: &impl Fn(u64, &mut [u8]) -> bool, base: u64, registry:
     base != 0
         && queue != 0
         && registry != 0
-        && base <= u64::MAX - 0x3BCDCB0
-        && at(base + 0x3BCDCA8) == Some(registry)
+        && base <= u64::MAX - 0x4FD3DC0
+        && at(base + 0x4FD3DB8) == Some(registry)
         && registry <= u64::MAX - 0x14104D8
         && at(registry + 0x14104D0) == Some(queue)
 }
@@ -442,7 +442,7 @@ mod tests {
     fn queues() {
         let mut words = BTreeMap::new();
         let (base, registry, queue) = (0x1000_0000u64, 0x2000_0000u64, 0x77u64);
-        words.insert(base + 0x3BCDCA8, registry);
+        words.insert(base + 0x4FD3DB8, registry);
         words.insert(registry + 0x14104D0, queue);
         let read = |address: u64, out: &mut [u8]| match words.get(&address) {
             Some(v) if out.len() == 8 => {

@@ -207,7 +207,21 @@ pub unsafe extern "C" fn cvr_xr_create_actions(instance: u64, input_actions: boo
                 suggested_bindings: v.as_ptr(),
             };
             let r = xrSuggestInteractionProfileBindings(instance, &sb);
-            cvr_host::vlog!("OpenXRManager[Input]: suggest bindings {} -> {} (count={})\n", profile.to_str().unwrap_or(""), r.into_raw(), v.len());
+            if r.into_raw() < 0 && r != xr::Result::ERROR_PATH_UNSUPPORTED {
+                log!(
+                    "OpenXRManager[Input]: suggest bindings FAILED {} -> {} (count={})\n",
+                    profile.to_str().unwrap_or(""),
+                    r.into_raw(),
+                    v.len()
+                );
+            } else {
+                cvr_host::vlog!(
+                    "OpenXRManager[Input]: suggest bindings {} -> {} (count={})\n",
+                    profile.to_str().unwrap_or(""),
+                    r.into_raw(),
+                    v.len()
+                );
+            }
         };
 
         let pose = out.hand_pose;

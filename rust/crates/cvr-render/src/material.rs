@@ -100,7 +100,7 @@ pub fn read_snapshot_once(
     handle: u32,
 ) -> Option<Snapshot> {
     if game == 0
-        || game > u64::MAX - 0x3BCDCB0
+        || game > u64::MAX - 0x4FD3DC0
         || context.context == 0
         || context.state == 0
         || context.list == 0
@@ -121,7 +121,7 @@ pub fn read_snapshot_once(
         || !read_into(reader, user, context.context + 0x60, &mut state)
         || list != context.list
         || state != context.state
-        || !read_into(reader, user, game + 0x3BCDCA8, &mut next.registry)
+        || !read_into(reader, user, game + 0x4FD3DB8, &mut next.registry)
         || next.registry == 0
     {
         return None;
@@ -353,7 +353,7 @@ pub fn submission_record_once(
     let r = &saved.record;
     if reader.is_none()
         || game == 0
-        || game > u64::MAX - 0x3BCDCB0
+        || game > u64::MAX - 0x4FD3DC0
         || saved.registry == 0
         || saved.handle == 0
         || saved.handle > 0x100000
@@ -370,7 +370,7 @@ pub fn submission_record_once(
         return false;
     }
     let mut registry = [0u8; 8];
-    if !read_raw(reader, user, game + 0x3BCDCA8, &mut registry)
+    if !read_raw(reader, user, game + 0x4FD3DB8, &mut registry)
         || u64::from_le_bytes(registry) != saved.registry
     {
         return false;

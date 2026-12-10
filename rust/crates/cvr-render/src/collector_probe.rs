@@ -193,7 +193,7 @@ struct QueryWork {
     main_view: u64,
     epoch: u64,
     /// The peer's stand-in view. 2.5's query initializer also tests feature bit 98 (stereo) through context+0x18, i.e.
-    /// view+0x25B0+8 (sub_14033E358): the zeroed block reaches past it, so that test reads 0.
+    /// view+0x25B0+8 (sub_1433E75A0): the zeroed block reaches past it, so that test reads 0.
     query_view: Aligned<0x25C0>,
     peer: Option<Box<QueryWork>>,
     scene: SceneVisibility,
@@ -280,7 +280,7 @@ static PRESENT_EPOCH: AtomicU64 = AtomicU64::new(0);
 fn api() -> Api {
     Api {
         create: Some(engine(0x928D28)),
-        destroy: Some(engine(0x11F3160)),
+        destroy: Some(engine(0x347AA30)),
         initialize: collector_original(),
     }
 }
@@ -414,7 +414,7 @@ fn start_query(work: &mut QueryWork, source_job: u64) -> bool {
     let (begin, end) = (qword(&job.0, 0x10), qword(&job.0, 0x18));
     // SAFETY: the job's groups.
     let retained = unsafe { work.jobs.capture(begin as *mut c_void, end as *mut c_void) };
-    unsafe { engine::<unsafe extern "C" fn(*mut c_void)>(0x272DB8)(job_ptr) };
+    unsafe { engine::<unsafe extern "C" fn(*mut c_void)>(0x380C520)(job_ptr) };
     retained
 }
 fn create_peer(work: &mut QueryWork, api: Api, input: &Input, context: u64) -> bool {
@@ -429,7 +429,7 @@ fn create_peer(work: &mut QueryWork, api: Api, input: &Input, context: u64) -> b
     // MAIN's own window under the asymmetric projection (its input block, as the view producer left it).
     let own = if (r.projection_active)() { main_projection(&read, main) } else { None };
     let projection = own.map(|p| crate::camera_input::PeerProjection { aspect: p[0], shift_x: p[1], shift_y: p[2] });
-    let rebuild: crate::camera_input::RebuildCameraInput = engine(0x296EA0);
+    let rebuild: crate::camera_input::RebuildCameraInput = engine(0x5E3A90);
     let camera: &mut [u8; CAMERA_BYTES] = (&mut predicted.0[0x20..0x20 + CAMERA_BYTES]).try_into().unwrap();
     // SAFETY: the source camera's 904 bytes, the pose's 32 and the engine's rebuild.
     let prepared = unsafe { crate::camera_input::prepare_camera_at_pose(input.0[0x20..].as_ptr(), pose.as_ptr(), &Default::default(), size[0], size[1], Some(rebuild), camera, projection.as_ref()) };
@@ -437,7 +437,7 @@ fn create_peer(work: &mut QueryWork, api: Api, input: &Input, context: u64) -> b
         return false;
     }
     // SAFETY: the engine's context copy into the peer's 0x50 bytes.
-    unsafe { engine::<unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void>(0x333374)(peer.context_ptr(), context as *const c_void) };
+    unsafe { engine::<unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void>(0x33F1F70)(peer.context_ptr(), context as *const c_void) };
     peer.query_view.0[0x34..0x38].copy_from_slice(&size[0].to_le_bytes());
     peer.query_view.0[0x38..0x3C].copy_from_slice(&size[1].to_le_bytes());
     // The verified query initializer reads only width/height through context+18; it independently removes jitter
@@ -555,7 +555,7 @@ pub fn query(storage: u64, context: u64, source_job: u64, caller: u64) -> usize 
     }
     export!(CyberpunkVR_CpuCollectorResult)[4] = 1;
     // SAFETY: the engine's context copy into the work's 0x50 bytes.
-    unsafe { engine::<unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void>(0x333374)(work.context_ptr(), context as *const c_void) };
+    unsafe { engine::<unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void>(0x33F1F70)(work.context_ptr(), context as *const c_void) };
     let target = work.collector.storage() as u64;
     set_u64(&mut work.context.0, 0x48, target);
     if request == 5 {
@@ -701,7 +701,7 @@ pub unsafe fn capture_scene(manager: *mut c_void, context: *mut c_void, output: 
                 let mut eye = 0;
                 while valid && eye < 2 {
                     let target = read_u64(storages[eye].wrapping_add(0xDF2F0)).filter(|&t| t != 0);
-                    let coarse: NativeCoarseCull = engine(0x29CEE4);
+                    let coarse: NativeCoarseCull = engine(0x3607550);
                     // SAFETY: the engine's tests over our owned buckets.
                     valid = target.is_some_and(|t| unsafe { w.scene.evaluate(Some(coarse), fine_materialize(), t as *mut c_void, &mut w.early_ids[eye], &mut visible) });
                     stats[6 + eye] = w.early_ids[eye].len() as u32;
@@ -790,7 +790,7 @@ fn compare_eye(work: &QueryWork, query_stats: &mut [u32; 8], fine_stats: &mut [u
         stats[10] = work.scene.bytes_owned;
         scene_valid = valid && work.scene_valid && stats[0] != 0 && stats[9] != 0;
         if scene_valid {
-            let coarse: NativeCoarseCull = engine(0x29CEE4);
+            let coarse: NativeCoarseCull = engine(0x3607550);
             let (mut ids, mut reference, mut source_ids) = (Vec::new(), Vec::new(), Vec::new());
             // SAFETY: the engine's tests over our owned buckets, on the clone's and the source's queries.
             scene_valid = unsafe { work.scene.evaluate(Some(coarse), fine, clone_query as *mut c_void, &mut ids, &mut stats[5]) };

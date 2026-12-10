@@ -89,7 +89,7 @@ bool Install() {
     const uint8_t before[]={0x4d,0x8b,0xc6,0x49,0x8b,0xca};
     int32_t oldOffset{};std::memcpy(&oldOffset,site+1,4);
     if(std::memcmp(reinterpret_cast<void*>(base+0x2B34ED1),componentRegister,3)||
-       std::memcmp(site-6,before,6)||site[0]!=0xe8||base+0x2B34F53+oldOffset!=base+0x648844)return false;
+       std::memcmp(site-6,before,6)||site[0]!=0xe8||base+0x2B34F53+oldOffset!=base+0x25429c0)return false;
     auto* finish=reinterpret_cast<uint8_t*>(base+0x2B351B2);
     const uint8_t finishBytes[]={0xf3,0x0f,0x10,0x44,0x24,0x44}; // movss xmm0,[rsp+44]
     if(std::memcmp(finish,finishBytes,sizeof(finishBytes)))return false;
@@ -106,7 +106,7 @@ bool Install() {
         const auto offset=static_cast<int32_t>(distance);std::memcpy(patch.bytes+1,&offset,4);
         std::memcpy(patch.original,patch.site,patch.size);
     }
-    CvrSurveillanceInputOriginal=reinterpret_cast<void*>(base+0x648844);
+    CvrSurveillanceInputOriginal=reinterpret_cast<void*>(base+0x25429c0);
     // Both sites share one code page. Protect/restore the span once, otherwise
     // the second site's saved protection would already be PAGE_EXECUTE_READWRITE.
     const auto span=static_cast<size_t>(finish+sizeof(finishBytes)-site);

@@ -93,7 +93,7 @@ pub unsafe extern "C-unwind" fn cvr_wm_is_ink_camera(data: *const u8, bytes: usi
 /// InkCameraEye.
 ///
 /// # Safety
-/// `data` holds at least 852 bytes.
+/// `data` holds at least 856 bytes.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn cvr_wm_ink_camera_eye(data: *const u8) -> i32 {
     unsafe { wm::ink_camera_eye(core::slice::from_raw_parts(data, wm::INK_CAMERA_EYE + 4)) }

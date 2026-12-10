@@ -78,10 +78,10 @@ void ObserveMenuMethods(){
 bool ReadMenuSource(const void* p,void* out,size_t size){SIZE_T copied{};return p && ReadProcessMemory(GetCurrentProcess(),p,out,size,&copied) && copied==size;}
 bool MenuSourceEnabled(){
     if(!GetEnvironmentVariableW(L"CVR_STARTUP_DIAGNOSTICS",nullptr,0))return false;
-    // 2.5 sub_1404C259C, all 0xBF bytes (2.31 sub_14029D10C: 0xA6 bytes, 0x05536A812E9DFB49). Same handle getter
+    // 2.5 sub_140D2E900, all 0xBF bytes (2.31 sub_14029D10C: 0xA6 bytes, 0x05536A812E9DFB49). Same handle getter
     // ([object+0x1E8/0x1F0]), reordered; the caller's return site 0x4C32E8 is unchanged code.
     const auto base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));std::array<uint8_t,0xBF> code{};
-    if(!ReadMenuSource(reinterpret_cast<void*>(base+0x4C259C),code.data(),code.size()))return false;
+    if(!ReadMenuSource(reinterpret_cast<void*>(base+0xD2E900),code.data(),code.size()))return false;
     uint64_t hash=14695981039346656037ull;for(auto b:code)hash=(hash^b)*1099511628211ull;return hash==0x2F88BC5D4F5787EBull;
 }
 void* ObserveMenuSource(void* system,void* output){
@@ -97,12 +97,12 @@ void* ObserveMenuSource(void* system,void* output){
     std::lock_guard lock(sourceMutex);ObserveMenuMethods();CyberpunkVR_MenuSourceSeq.fetch_add(1);
     CyberpunkVR_MenuSource=row;CyberpunkVR_MenuSourceSeq.fetch_add(1);return result;
 }
-CVR_DETOUR_IF("[startup] native menu source observation",0x4C259C,ObserveMenuSource,originalMenuSource,MenuSourceEnabled)
+CVR_DETOUR_IF("[startup] native menu source observation",0xD2E900,ObserveMenuSource,originalMenuSource,MenuSourceEnabled)
 bool MenuModeGetterEnabled(){
     if(!GetEnvironmentVariableW(L"CVR_STARTUP_DIAGNOSTICS",nullptr,0))return false;
-    // 2.5 sub_1404C278C (2.31 sub_14029D098 0xFFB684F78627FEAC): the same code, only its rip-relative operands moved.
+    // 2.5 sub_140C17D20 (2.31 sub_14029D098 0xFFB684F78627FEAC): the same code, only its rip-relative operands moved.
     const auto base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));std::array<uint8_t,0x71> code{};
-    if(!ReadMenuSource(reinterpret_cast<void*>(base+0x4C278C),code.data(),code.size()))return false;
+    if(!ReadMenuSource(reinterpret_cast<void*>(base+0xC17D20),code.data(),code.size()))return false;
     uint64_t hash=14695981039346656037ull;for(auto b:code)hash=(hash^b)*1099511628211ull;return hash==0x9B2A220D3C65DC17ull;
 }
 int32_t ObserveMenuModeGet(void* source){
@@ -119,7 +119,7 @@ int32_t ObserveMenuModeGet(void* source){
     }
     return result;
 }
-CVR_DETOUR_IF("[startup] native menu source mode",0x4C278C,ObserveMenuModeGet,originalMenuModeGet,MenuModeGetterEnabled)
+CVR_DETOUR_IF("[startup] native menu source mode",0xC17D20,ObserveMenuModeGet,originalMenuModeGet,MenuModeGetterEnabled)
 }
 #endif
 

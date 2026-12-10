@@ -166,11 +166,11 @@ fn now_us() -> u64 {
 }
 static OPTICS_FEED: LazyLock<u64> =
     LazyLock::new(|| crate::vrcam_config::cname_hash(b"vr_optics_feed"));
-const RENDERER_GLOBAL_RVA: usize = 0x3BBCAE8;
-const VOLUMETRIC_FOG_NODE_RVA: usize = 0xDDB6B8;
-const PREPARE_SCENE_NODE_WORK_RVA: usize = 0x5A764C;
+const RENDERER_GLOBAL_RVA: usize = 0x4FC2BE0;
+const VOLUMETRIC_FOG_NODE_RVA: usize = 0x33F72A0;
+const PREPARE_SCENE_NODE_WORK_RVA: usize = 0x354D2B0;
 /// The verified native call of the graph-cache lookup.
-const GRAPH_CACHE_CALLER_RVA: usize = 0x40A1D1;
+const GRAPH_CACHE_CALLER_RVA: usize = 0x343F3EF;
 
 #[derive(Clone, Copy, Default)]
 struct Prepared {
@@ -280,7 +280,7 @@ fn allocation(handle: u32) -> Option<FogAllocation> {
     if handle == 0 || handle > 0x7fff_ffff {
         return None;
     }
-    let pool: usize = read(base() + 0x3BC_DCA8)?;
+    let pool: usize = read(base() + 0x4FD_3DB8)?;
     if pool == 0 {
         return None;
     }
@@ -607,7 +607,9 @@ pub unsafe extern "C" fn cvr_rp_observe_fog_constants(size: u32, source: *const 
     let work = crate::render_tls::current_node_work();
     let base = base();
     if size != 1584
-        && !(size == 848 && FOG_WORK_CONTEXT.get() != 0 && work == base + VOLUMETRIC_FOG_NODE_RVA)
+        && !(matches!(size, 848 | 856 | 864)
+            && FOG_WORK_CONTEXT.get() != 0
+            && work == base + VOLUMETRIC_FOG_NODE_RVA)
     {
         return;
     }
@@ -639,7 +641,7 @@ pub unsafe extern "C" fn cvr_rp_observe_fog_constants(size: u32, source: *const 
             valid: grid.is_some(),
         };
         count(&CyberpunkVR_FogReprojectionCounters[if grid.is_some() { 6 } else { 7 }]);
-    } else if size == 848 && FOG_WORK_CONTEXT.get() != 0 {
+    } else if matches!(size, 848 | 856 | 864) && FOG_WORK_CONTEXT.get() != 0 {
         let pose = node_pose();
         FOG_WORK.with(|w| {
             let mut w = w.borrow_mut();
@@ -696,11 +698,11 @@ pub unsafe extern "C" fn cvr_rp_synchronize_fog_history(
     {
         return;
     }
-    if caller == base + 0x77C609 {
+    if caller == base + 0x33E2B67 {
         FOG_WORK.with(|w| w.borrow_mut().scattering_output = *handle);
         return;
     }
-    if caller != base + 0x77D01F {
+    if caller != base + 0x33E335D {
         return;
     }
     // Identified by the exact node AND the native return address: the resolved logical key is not the
@@ -849,8 +851,7 @@ unsafe fn bind_fog_camera(camera: &FogCamera) -> bool {
             DESCRIPTOR.set(descriptor);
         }
     }
-    let current: unsafe extern "C" fn() -> usize = core::mem::transmute(base + 0x337230);
-    let current = current();
+    let current = crate::render_tls::current_render_context(base);
     let state: usize = if current != 0 {
         read(current + 0x60).unwrap_or(0)
     } else {
@@ -860,15 +861,13 @@ unsafe fn bind_fog_camera(camera: &FogCamera) -> bool {
         return false;
     }
     let upload: unsafe extern "C" fn(u32, *const c_void, usize) =
-        core::mem::transmute(base + 0x333B88);
+        core::mem::transmute(base + 0x3901AF0);
     upload(
         core::mem::size_of::<FogCamera>() as u32,
         camera.as_ptr().cast(),
         descriptor,
     );
-    let bind: unsafe extern "C" fn(usize, u8, u32, u32, *const usize, bool) =
-        core::mem::transmute(base + 0x336D3C);
-    bind(state, 2, 2, 1, &descriptor, true);
+    crate::render_tls::bind_descriptor(state, 2, 2, 1, &descriptor, true);
     true
 }
 /// The fog history bind's trampoline (registered from engine_detours.rs).
@@ -892,7 +891,7 @@ pub unsafe extern "C" fn cvr_rp_fog_history_hook(slot: u32, handle: *mut u32, un
     // SAFETY: as documented.
     unsafe { cvr_rp_bind_fog_history(slot, handle, unused, mip, stage, caller) }
 }
-/// The history SRV bind (sub_1403E05F8): at the scattering shader's t1 (+61CB63's call, return 0x77C6A6) for the
+/// The history SRV bind (sub_1438F5A30): at the scattering shader's t1 (+61CB63's call, return 0x77C6A6) for the
 /// second view only, MAIN's history handle is bound instead, with the camera's previous-VP replaced by MAIN's
 /// projection -- when the owner, frame, pose, allocation, grid and frustum all agree.
 #[no_mangle]
@@ -910,7 +909,7 @@ pub unsafe extern "C" fn cvr_rp_bind_fog_history(
     let fog_context = FOG_WORK_CONTEXT.get();
     let work = FOG_WORK.with(|w| *w.borrow());
     if CyberpunkVR_FogHistorySync.load(Relaxed) == 0
-        || caller != base + 0x77C6A6
+        || caller != base + 0x33E2C16
         || slot != 1
         || mip != 0
         || stage != 2

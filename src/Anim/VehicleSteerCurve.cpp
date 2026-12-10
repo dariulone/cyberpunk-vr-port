@@ -69,7 +69,7 @@ constexpr uintptr_t kBase = 0xC60, kMid = 0xC64, kTop = 0xC68, kMidMul = 0xC70, 
 constexpr uintptr_t kStateSpeed = 0xC8, kStateSpeedTenth = 0xCC;
 // curve set: entries at +0x40, count at +0x4C, 0x40 bytes each, CName key first
 constexpr uintptr_t kSetEntries = 0x40, kSetCount = 0x4C, kEntryStride = 0x40;
-constexpr uint32_t kCurveEvalRva = 0x61FB14, kCurveValueRva = 0x62008C;
+constexpr uint32_t kCurveEvalRva = 0x61FB14, kCurveValueRva = 0xE17710;
 
 struct Site { uint32_t rva; const char* bytes; };
 // The instructions that read each offset above, in the turn update and its helpers (2.5).

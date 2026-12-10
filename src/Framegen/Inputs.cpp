@@ -203,7 +203,7 @@ bool NativeCamera(void* state,unsigned view,CameraData* result) {
         cvr::projection::ViewWindow window{};
         if(cvr::projection::ViewWindowOf(int(view)-1,&window)){c.shift[0]=window.shiftX;c.shift[1]=window.shiftY;}
         c.inverted=p[0x1F1]!=0;c.cameraMotion=p[0x1F3]!=0;c.reset=p[0x1F0]==0;c.infinite=std::isinf(c.farPlane);
-        c.motion3d=*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))+0x3914B80)!=0;
+        c.motion3d=*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))+0x4CE0F18)!=0;
         if(!ValidCamera(c))return false;*result=c;return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
 }
@@ -227,10 +227,10 @@ bool ViewCamera(const void* view,CameraData* result) {
         c.verticalFov=degrees*(3.14159265f/180.0f);                           // what FSR 3 is given too
         std::memcpy(&c.jitter[0],d+0x370,4);c.jitter[1]=-jitterY;
         const auto base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-        std::memcpy(&c.motionScale[0],reinterpret_cast<const void*>(base+0x3BFA1E0),4);
-        std::memcpy(&c.motionScale[1],reinterpret_cast<const void*>(base+0x3BFA230),4);
+        std::memcpy(&c.motionScale[0],reinterpret_cast<const void*>(base+0x4CE3630),4);
+        std::memcpy(&c.motionScale[1],reinterpret_cast<const void*>(base+0x4CE36B0),4);
         c.reset=v[cvr::view_layout::kHistory]==0;c.inverted=true;c.cameraMotion=true;c.infinite=std::isinf(c.farPlane);
-        c.motion3d=*reinterpret_cast<const uint8_t*>(base+0x3914B80)!=0;
+        c.motion3d=*reinterpret_cast<const uint8_t*>(base+0x4CE0F18)!=0;
         if(!ValidCamera(c))return false;*result=c;return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
 }

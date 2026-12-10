@@ -1,6 +1,6 @@
 //! The upload ring allocator's successful-CAS receipts (the logic of include/Render/NativeUploadReservation.hpp).
 //!
-//! 2.5: sub_140419DF4 inlines the full-ring wait 2.31 kept out of line (sub_141EF5D8A), so the guarded body is the
+//! 2.5: sub_1438D7F90 inlines the full-ring wait 2.31 kept out of line (sub_141EF5D8A), so the guarded body is the
 //! whole function (312 bytes). The successful-CAS JNE sits at +0x10C and retries backwards to 0x419EEB (2.31: +0x76,
 //! forward to 0x7745F4); the five success-only bytes after it are unchanged. A CALL there (patched by an external
 //! debugger from an immutable, checksummed plan and accepted from its receipt) reports each successful reservation;

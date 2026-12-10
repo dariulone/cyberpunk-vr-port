@@ -95,7 +95,7 @@ bool NativeCompatible(uintptr_t base){
 #else
     static const bool compatible=[&]{
         struct Code {uint32_t rva,bytes;uint64_t hash;};
-        constexpr Code expected[]{{0x333B88,0xAD,0x76EEBB3582ED71F9ull},{0x336D3C,0xF1,0x6B6B9044CD5F18EAull},{0x337230,0x33,0x96D1A06A9C2CBA7Full}};
+        constexpr Code expected[]{{0x3901AF0,0xAD,0x76EEBB3582ED71F9ull},{0x336D3C,0xF1,0x6B6B9044CD5F18EAull},{0x337230,0x33,0x96D1A06A9C2CBA7Full}};
         std::array<uint8_t,256> bytes{};
         for(const auto& c:expected){if(!Read(base+c.rva,bytes.data(),c.bytes))return false;
             uint64_t hash=14695981039346656037ull;for(UINT i=0;i<c.bytes;++i)hash=(hash^bytes[i])*1099511628211ull;
@@ -130,7 +130,7 @@ bool AllocateNative(uintptr_t base,Context context,const ShaderCamera& main,cons
     std::memcpy(bytes.data(),main.data(),main.size());std::memcpy(bytes.data()+1024,peer.data(),peer.size());
     Result result;result.cpuDescriptor=heap->GetCPUDescriptorHandleForHeapStart().ptr;
     using Upload=void(*)(uint32_t,const void*,D3D12_CPU_DESCRIPTOR_HANDLE);
-    {ResultCapture capture(result);reinterpret_cast<Upload>(base+0x333B88)(UINT(bytes.size()),bytes.data(),{result.cpuDescriptor});}
+    {ResultCapture capture(result);reinterpret_cast<Upload>(base+0x3901AF0)(UINT(bytes.size()),bytes.data(),{result.cpuDescriptor});}
 #if CVR_RUST_VRIK
     static_assert(sizeof(bytes)==2048,"the pair cvr_ncu_uploaded checks");
     if(!cvr_ncu_uploaded(result.bytes,result.gpuAddress))return false;
@@ -216,7 +216,7 @@ bool EndNativeStages(uintptr_t base,BindingScope& scope){
     const auto restore=[](void* user,Context expected,uint32_t handle,uint32_t stages){
         const auto base=reinterpret_cast<uintptr_t>(user);if(Current(base)!=expected || !handle)return false;
         using Bind=__int64(__fastcall*)(uint32_t,uint32_t,uint32_t);
-        reinterpret_cast<Bind>(base+0x337968)(1,handle,stages);return Current(base)==expected;
+        reinterpret_cast<Bind>(base+0x38E8C80)(1,handle,stages);return Current(base)==expected;
     };
     return RestoreScope(Read,Current(base),scope,restore,reinterpret_cast<void*>(base));
 }
@@ -236,7 +236,7 @@ bool FlushCompatible(uintptr_t base){
 #else
     static const bool compatible=[&]{
         struct Code {uint32_t rva,bytes;uint64_t hash;};
-        constexpr Code expected[]{{0x335C3C,0x4DC,0x20371793713C127Full},{0x2457F84,0xD3,0xFDEFCB6798D5CC8Bull}};
+        constexpr Code expected[]{{0x3921A70,0x4DC,0x20371793713C127Full},{0x2457F84,0xD3,0xFDEFCB6798D5CC8Bull}};
         std::array<uint8_t,0x500> bytes{};
         for(const auto& code:expected){if(base>UINT64_MAX-code.rva || !Read(base+code.rva,bytes.data(),code.bytes))return false;
             uint64_t hash=14695981039346656037ull;
@@ -276,7 +276,7 @@ bool Flush(uintptr_t base,const flush_state::Snapshot& update,FlushReceipt& rece
     using Materialize=void(__fastcall*)(void*,void*,uint8_t);
     // The original indexed draw uses this exact call before its D3D draw. The
     // no-rollover receipt reserves both new tables and forbids heap replacement.
-    reinterpret_cast<Materialize>(base+0x335C3C)(reinterpret_cast<void*>(update.context.state),reinterpret_cast<void*>(update.context.context),0);
+    reinterpret_cast<Materialize>(base+0x3921A70)(reinterpret_cast<void*>(update.context.state),reinterpret_cast<void*>(update.context.context),0);
     return Current(base)==update.context && flush_state::Read(Read,update.context,receipt.stages,after) &&
         flush_state::Flushed(update,after) && after.cpuValid && after.gpuValid && HeapCache(after,receipt.resourceHeap.Get()) &&
         SameBindings(receipt.bindings,reinterpret_cast<ID3D12GraphicsCommandList*>(update.context.list));
@@ -348,7 +348,7 @@ bool BeginNative(uintptr_t base,const ShaderCamera& main,const ShaderCamera& pee
 }
 void EndNative(uintptr_t base,uint32_t handle){
     if(base && handle){using Bind=__int64(__fastcall*)(uint32_t,uint32_t,uint32_t);
-        reinterpret_cast<Bind>(base+0x337968)(1,handle,1);}
+        reinterpret_cast<Bind>(base+0x38E8C80)(1,handle,1);}
 }
 Result Prepare(uintptr_t base,uint32_t nativeHandle,const ShaderCamera& first,const ShaderCamera& second) {
     pending={};
@@ -374,7 +374,7 @@ Result Prepare(uintptr_t base,uint32_t nativeHandle,const ShaderCamera& first,co
     std::memcpy(data.data(),first.data(),first.size());std::memcpy(data.data()+1024,second.data(),second.size());
     Result result;result.cpuDescriptor=descriptors->GetCPUDescriptorHandleForHeapStart().ptr+next++*stride;
     using Upload=void(*)(uint32_t,const void*,D3D12_CPU_DESCRIPTOR_HANDLE);
-    const auto upload=reinterpret_cast<Upload>(base+0x333B88);
+    const auto upload=reinterpret_cast<Upload>(base+0x3901AF0);
     {ResultCapture capture(result);upload(UINT(data.size()),data.data(),{result.cpuDescriptor});}
 #if CVR_RUST_VRIK
     static_assert(sizeof(data)==2048,"the pair cvr_ncu_uploaded checks");

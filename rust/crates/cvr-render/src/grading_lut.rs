@@ -2,7 +2,7 @@
 //!
 //!   compose  sub_140C944A4's composed 40-byte grading block and its arguments per view, the differing dwords every
 //!            4 s ([grade]; the scanner tint, parked)
-//!   LUT      sub_140F60474: the LUT source's freshness for the lend (census_draws), the optics view's viewData
+//!   LUT      sub_143580B40: the LUT source's freshness for the lend (census_draws), the optics view's viewData
 //!            snapshot, the grading-CB capture around the build -- every CBV Capture.cpp's CreateCBV hook sees while
 //!            this thread builds, per view, diffed every 5 s ([gradecb]) -- and the source lend: MAIN remembers where
 //!            it grades from (viewData+0x640) and the second view builds from it, written into its slot for the call
@@ -182,8 +182,6 @@ pub unsafe extern "C" fn cvr_grading_compose(
 
 // ---- GenerateTonemappingLUT ------------------------------------------------------------------------------------
 
-/// The viewData accessor (sub_14033C248).
-const VIEWDATA_GET_RVA: usize = 0x33_C248;
 static MAIN_GRADING_SRC: AtomicUsize = AtomicUsize::new(0);
 /// 0 MAIN, 1 the second view, -1 another or unknown (the work context's view key).
 unsafe fn tonemap_view_kind(a2: *mut c_void) -> i32 {
@@ -200,18 +198,10 @@ unsafe fn tonemap_view_kind(a2: *mut c_void) -> i32 {
     }
 }
 unsafe fn viewdata(a2: *mut c_void) -> usize {
-    let base = *rt().exe_base;
-    if base == 0 {
+    if a2.is_null() {
         return 0;
     }
-    code::guarded_call4(
-        base + VIEWDATA_GET_RVA,
-        a2,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    )
-    .map_or(0, |v| v as usize)
+    crate::node_dispatch::sl_view_obj(a2.cast()).unwrap_or(0)
 }
 /// Detour_TonemapLut.
 #[no_mangle]

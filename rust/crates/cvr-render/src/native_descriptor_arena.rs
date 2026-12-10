@@ -3,7 +3,7 @@
 //! native camera context's flush state read twice, the bound tables checked against the source's bindings, tables
 //! reused from earlier sources of the same recording (the per-eye cache), the fresh ones either placed after the
 //! camera heap's cursor (advanced with a guarded compare-exchange) or reserved from the engine's descriptor ring
-//! (its reserve function at 0x419DF4), the flush state and recording checked again, the descriptors copied, a COM
+//! (its reserve function at 0x38D7F90), the flush state and recording checked again, the descriptors copied, a COM
 //! owner kept by the list -- then Bind (the tables set on the list after the source's bindings and recording are
 //! checked again) and ValidateSubmission (the owner, recording and rings still alive at the queue). The pure rules
 //! are descriptor_arena.rs's.
@@ -315,7 +315,7 @@ fn reserve_ring(base: u64, recording: &Recording, heap: &ID3D12DescriptorHeap, c
     }
     type Reserve = unsafe extern "system" fn(*mut c_void, u64, u64, *mut c_void) -> u64;
     // SAFETY: the engine's reserve function (code table 4 verified it), the ring its object.
-    let reserve: Reserve = unsafe { core::mem::transmute::<usize, Reserve>((base + 0x419DF4) as usize) };
+    let reserve: Reserve = unsafe { core::mem::transmute::<usize, Reserve>((base + 0x38D7F90) as usize) };
     // SAFETY: as above.
     let first = unsafe { reserve(before.address as *mut c_void, u64::from(count), 1, null_mut()) };
     if first == before.capacity {

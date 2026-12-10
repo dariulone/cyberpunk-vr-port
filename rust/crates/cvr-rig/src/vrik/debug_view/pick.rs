@@ -264,15 +264,17 @@ pub fn nearest_body_of(proxy: u32, world: &Vec3, radius: f32) -> Option<NearestB
     }
 }
 
-const SYSTEM_RVA: usize = 0x3BF_CDD0;
-const LOOKUP_RVA: usize = 0x27_D430;
-const RELEASE_RVA: usize = 0x27_D374;
-const LOOKUP_PROLOGUE: [u8; 14] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x20, 0x55, 0x57, 0x41, 0x56];
+const SYSTEM_RVA: usize = 0x520_5488;
+const LOOKUP_RVA: usize = 0x6A_3B20;
+/// 2.51 inlined SharedPtr<PhysicsProxy>::~SharedPtr into DecRef (0x2A20E0) + virtual dtor + free (0x65B150).
+const DECREF_RVA: usize = 0x2A_20E0;
+const FREE_PROXY_RVA: usize = 0x65_B150;
+const LOOKUP_PROLOGUE: [u8; 13] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83];
 /// The proxy's record through the game's lookup (its handle held across `read`): what `read` makes of it, None when
 /// the lookup is not where it was read or there is no system.
-unsafe fn with_proxy<T>(proxy: u32, read_it: impl FnOnce(usize) -> T) -> Option<T> {
+pub(super) unsafe fn with_proxy<T>(proxy: u32, read_it: impl FnOnce(usize) -> T) -> Option<T> {
     let exe = image_base();
-    let mut head = [0u8; 14];
+    let mut head = [0u8; 13];
     if !read_bytes(exe + LOOKUP_RVA, &mut head) || head != LOOKUP_PROLOGUE {
         return None;
     }
@@ -281,7 +283,16 @@ unsafe fn with_proxy<T>(proxy: u32, read_it: impl FnOnce(usize) -> T) -> Option<
     guarded_call4(exe + LOOKUP_RVA, system as P, handle.as_mut_ptr().cast(), proxy as usize as P, core::ptr::null_mut())?;
     // live while the handle holds it; no VirtualQuery (7-12 ms here)
     let out = read_it(handle[0]);
-    guarded_call4(exe + RELEASE_RVA, handle.as_mut_ptr().cast(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+    if let Some(last) = guarded_call4(exe + DECREF_RVA, handle.as_mut_ptr().cast(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()) {
+        if (last as u8) != 0 && handle[0] != 0 {
+            if let Some(vt) = read::<usize>(handle[0]) {
+                if let Some(dtor) = read::<usize>(vt) {
+                    guarded_call4(dtor, handle[0] as P, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+                }
+            }
+            guarded_call4(exe + FREE_PROXY_RVA, handle[0] as P, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+        }
+    }
     Some(out)
 }
 /// physics::ProxyType of a proxy (the record's byte +0x34), 0 if there is none.

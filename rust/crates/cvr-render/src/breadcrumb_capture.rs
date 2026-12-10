@@ -20,22 +20,22 @@ use crate::texture_immutable::Creation;
 
 /// detail::Contract: the breadcrumb paths' code at their RVAs (FNV-1a of their bytes).
 const CONTRACT: [Code; 16] = [
-    Code { rva: 0x3E47E8, bytes: 382, hash: 0xD8695C867CC19844 },
-    Code { rva: 0x3E5174, bytes: 349, hash: 0x260466FD7E09BA99 },
+    Code { rva: 0x38EEC10, bytes: 382, hash: 0xD8695C867CC19844 },
+    Code { rva: 0x39190F0, bytes: 349, hash: 0x260466FD7E09BA99 },
     Code { rva: 0x246A0B6, bytes: 138, hash: 0x1471986E0476A136 },
-    Code { rva: 0x3E59DC, bytes: 156, hash: 0x7261A9D40E98E5FD },
-    Code { rva: 0x246A1E6, bytes: 87, hash: 0x9F25F05CFB672FC7 },
+    Code { rva: 0x39193C0, bytes: 156, hash: 0x7261A9D40E98E5FD },
+    Code { rva: 0x3919455, bytes: 87, hash: 0x9F25F05CFB672FC7 },
     Code { rva: 0x688D5C, bytes: 260, hash: 0x2EB88470C17A84D9 },
-    Code { rva: 0x68A1D0, bytes: 978, hash: 0x0E75B87A8C6851B5 },
-    Code { rva: 0x51FDD8, bytes: 439, hash: 0x15A56074B6B4CFBE },
+    Code { rva: 0x39195D0, bytes: 978, hash: 0x0E75B87A8C6851B5 },
+    Code { rva: 0x3918D70, bytes: 439, hash: 0x15A56074B6B4CFBE },
     Code { rva: 0x51FF90, bytes: 338, hash: 0xDE807FDE92738233 },
     Code { rva: 0x520284, bytes: 123, hash: 0x77AA09F4EE843A10 },
     Code { rva: 0x51FD40, bytes: 149, hash: 0x12D9E1DA51EB8090 },
     Code { rva: 0x520228, bytes: 58, hash: 0x5FC34FAD173BDCE7 },
     Code { rva: 0x1919E98, bytes: 93, hash: 0x187A5BC1963CF585 },
-    Code { rva: 0x14F4AD0, bytes: 35, hash: 0x104BC2F46DA77B2F },
-    Code { rva: 0x2FAEE24, bytes: 41, hash: 0x18A456DC7BE471B1 },
-    Code { rva: 0x2427F00, bytes: 12, hash: 0xA453EAFC10D16B8C },
+    Code { rva: 0x3917EF0, bytes: 35, hash: 0xA59A055A188AD393 },
+    Code { rva: 0x3917F20, bytes: 41, hash: 0x18A456DC7BE471B1 },
+    Code { rva: 0x4246E50, bytes: 12, hash: 0xA453EAFC10D16B8C },
 ];
 /// Provenance.
 const OBSERVED_CREATION: u32 = 1;

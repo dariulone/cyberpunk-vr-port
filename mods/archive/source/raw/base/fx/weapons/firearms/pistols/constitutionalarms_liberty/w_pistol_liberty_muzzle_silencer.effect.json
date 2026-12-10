@@ -377,7 +377,7 @@
             "ruid": "2082538325010399232",
             "scale": 20,
             "timeBegin": 0,
-            "timeDuration": 0.0900000036
+            "timeDuration": 0.036
           }
         }
       ],
@@ -1277,7 +1277,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -1406,7 +1406,7 @@
                     "emitterDelaySettings": {
                       "$type": "EmitterDelaySettings",
                       "emitterDelay": 0,
-                      "emitterDelayLow": 0.100000001,
+                      "emitterDelayLow": 0,
                       "useEmitterDelayOnce": 0,
                       "useEmitterDelayRange": 0
                     },
@@ -1925,7 +1925,7 @@
                         "initializerSetMask": "554827872",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -1947,7 +1947,7 @@
                             "emitterDelaySettings": {
                               "$type": "rendEmitterDelaySettings",
                               "emitterDelay": 0,
-                              "emitterDelayLow": 0.100000001,
+                              "emitterDelayLow": 0,
                               "useEmitterDelayOnce": 0,
                               "useEmitterDelayRange": 0
                             },
@@ -2081,7 +2081,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -2246,8 +2246,8 @@
                         "HandleId": "85",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.100000001,
-                          "min": 0.0500000007
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -2544,7 +2544,7 @@
                         "initializerSetMask": "537002592",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -2641,7 +2641,7 @@
                       "data": {
                         "BufferId": "8",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAM3MTD3NzMw9AgAcAAAAAAAAAAAACtejOwAAAAAAAAAACtejOwAAAAACAAwAAAAAAAAAgD8CABQAAAAAAAAAAACQwvU8kML1PAEQAEQAFt59P7xQfT8Bm3o/r511PzJTbj/2tWQ/a8BYP/xsSj8Otjk/GJYmP4IHET9vCfI+TBC9PnMYgz5zLQg+AAAAABAAhAC2Ez0/thM9PwsFVD8LBVQ/TE9qP0xPaj+JV34/iVd+P846iD/OOog/rYCQP62AkD9LKZg/SymYP5Ngnz+TYJ8/b1KmP29Spj/MKq0/zCqtP5IVtD+SFbQ/rj67P64+uz8K0sI/CtLCP4/7yj+P+8o/KufTPyrn0z/CwN0/wsDdPwIADAAAAAAAAAAAAAAzM7M+AAAAAAAAgD9mZiY/"
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAcAAAAAAAAAAAACtejOwAAAAAAAAAACtejOwAAAAACAAwAAAAAAAAAgD8CABQAAAAAAAAAAACQwvU8kML1PAEQAEQAFt59P7xQfT8Bm3o/r511PzJTbj/2tWQ/a8BYP/xsSj8Otjk/GJYmP4IHET9vCfI+TBC9PnMYgz5zLQg+AAAAABAAhAC2Ez0/thM9PwsFVD8LBVQ/TE9qP0xPaj+JV34/iVd+P846iD/OOog/rYCQP62AkD9LKZg/SymYP5Ngnz+TYJ8/b1KmP29Spj/MKq0/zCqtP5IVtD+SFbQ/rj67P64+uz8K0sI/CtLCP4/7yj+P+8o/KufTPyrn0z/CwN0/wsDdPwIADAAAAAAAAAAAAAAzM7M+AAAAAAAAgD9mZiY/"
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -3518,7 +3518,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -3980,7 +3980,7 @@
                         "initializerSetMask": "553779280",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [

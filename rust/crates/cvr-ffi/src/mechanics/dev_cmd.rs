@@ -268,6 +268,18 @@ fn run(line: &str) {
         "range_probe" => {
             cvr_host::log!("[dev] range_probe: {}\n", range_probe());
         }
+        "smartlock" => {
+            cvr_host::log!("[dev] smartlock: {}\n", super::world_markers::dev_smartlock_status());
+        }
+        "ricochet" => {
+            cvr_host::log!("[dev] ricochet: {}\n", cvr_rig::vrik::weapon_aim::ricochet_preview_status());
+        }
+        "melee_leap" => {
+            cvr_host::log!("[dev] melee_leap: {}\n", super::melee::dev_leap_status());
+        }
+        "body_height" => {
+            cvr_host::log!("[dev] body_height: {}\n", body_height_probe());
+        }
         "nr" => {
             // DLSS 5 neural rendering switched as the STEREO page's checkbox does; "nr" alone only reports
             if !rest.is_empty() {
@@ -394,6 +406,35 @@ fn add_experience(kind: &str, amount: f64) -> String {
     rt::call(&req, "Set", &[A::H(&player), A::N(amount), A::N(ty), A::B(false)]);
     if rt::call(&pds, "QueueRequest", &[A::H(&req)]).is_some() { "queued".into() } else { "not queued".into() }
 }
+/// Live diagnostic for proportional body-height shortening: neutral rig math, live FK bone Z heights,
+/// active engine camera Z, and resolved VR view Z above the player entity floor.
+fn body_height_probe() -> String {
+    let diag = cvr_rig::vrik::rig::body_height_diag();
+    let pl = super::belt::player();
+    let pl_z = if pl.is_null() {
+        f32::NAN
+    } else {
+        super::belt::m::<[f32; 4]>(&pl, "GetWorldPosition", &[]).map(|v| v[2]).unwrap_or(f32::NAN)
+    };
+    let cam_z = super::view::camera().ok().flatten().map_or(f32::NAN, |(p, _)| p[2] as f32);
+    let mut vr_view = [f32::NAN; 3];
+    let vr_ok = unsafe { cvr_rig::vrik::snapshot::VRIK_ResolveViewPos(vr_view.as_mut_ptr()) };
+    let fk = match cvr_rig::vrik::rig::live_body_height_fk() {
+        Some((z, ez)) => format!(
+            "fkZ(hips={:.4} lFoot={:.4} rFoot={:.4} spine3={:.4} neck={:.4} head={:.4}) entZ={:.4}",
+            z[0], z[1], z[2], z[3], z[4], z[5], ez
+        ),
+        None => "fkZ=none".into(),
+    };
+    format!(
+        "{diag} | {fk} | plZ={:.4} engCamRelZ={:.4} vrViewRelZ={}({:.4})",
+        pl_z,
+        cam_z - pl_z,
+        vr_ok,
+        vr_view[2] - pl_z,
+    )
+}
+
 /// The "npc" development command (a person to test against: the blade's block and deflect, a hostile shooter).
 fn dev_npc(arg: &str) -> String {
     use super::lobby_rtti::{self as rt, A};
@@ -420,18 +461,21 @@ fn dev_npc(arg: &str) -> String {
             "hostile".into()
         }
         record if !record.is_empty() => {
+            let mut parts = record.split_whitespace();
+            let rec = parts.next().unwrap_or(record);
+            let dist = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(6.0).clamp(0.5, 40.0);
             let p = super::belt::m::<[f32; 4]>(&pl, "GetWorldPosition", &[]).unwrap_or([0.0; 4]);
             let f = super::belt::m::<[f32; 4]>(&pl, "GetWorldForward", &[]).unwrap_or([0.0, 1.0, 0.0, 0.0]);
             let (fx, fy) = (f64::from(f[0]), f64::from(f[1]));
             let len = (fx * fx + fy * fy).sqrt().max(1e-6);
             let (fx, fy) = (fx / len, fy / len);
-            let pos = [f64::from(p[0]) + fx * 6.0, f64::from(p[1]) + fy * 6.0, f64::from(p[2])];
+            let pos = [f64::from(p[0]) + fx * dist, f64::from(p[1]) + fy * dist, f64::from(p[2])];
             // facing the player: the yaw whose forward (-sin, cos) is -f
             let yaw = (fx).atan2(-fy);
             let q = [0.0, 0.0, (yaw * 0.5).sin(), (yaw * 0.5).cos()];
-            let id = super::lobby_spawn::spawn_record(record, pos, q, "cvr_dev_npc");
+            let id = super::lobby_spawn::spawn_record(rec, pos, q, "cvr_dev_npc");
             *LAST.lock().unwrap_or_else(|p| p.into_inner()) = id;
-            format!("spawned {id:?} at {:.1} {:.1} {:.1}", pos[0], pos[1], pos[2])
+            format!("spawned {id:?} at {:.2} {:.2} {:.2} (dist={dist:.2})", pos[0], pos[1], pos[2])
         }
         _ => "npc <record> | hostile | clear".into(),
     }

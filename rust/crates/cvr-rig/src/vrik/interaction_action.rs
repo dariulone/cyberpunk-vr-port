@@ -11,8 +11,8 @@ use red4ext_abi::cname::CName;
 use red4ext_abi::engine::system_named;
 use red4ext_abi::stack::StackFrame;
 
-/// The visualizers' input listener's vtable.
-const LISTENER_VTABLE: usize = 0x309F198;
+/// The visualizers' input listener's vtable (2.51).
+const LISTENER_VTABLE: usize = 0x472D1F0;
 /// context + 0x40: the listener; the input event's action name; the result's consumed flag.
 const LISTENER: usize = 0x40;
 const EVENT_ACTION: usize = 0x40;

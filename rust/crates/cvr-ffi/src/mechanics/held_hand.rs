@@ -283,10 +283,17 @@ fn said_read(frame: &StackFrame) {
 
 // ---- events ----------------------------------------------------------------------------------------------------------
 /// AttachmentSlotsScriptListener's event methods (listener, &item, slot): each hands the script callback (+0x40) the
-/// event through the callback's slot filter (`sub rsp,38h; movups xmm0,[rdx]; mov rcx,[rcx+40h]; ...; call`).
-const EVENT_THUNK: [u8; 29] = [
+/// event through the callback's slot filter.
+/// 2.5: thunk calling a shared helper (`sub rsp,38h; movups xmm0,[rdx]; mov rcx,[rcx+40h]; ...; call`).
+const EVENT_THUNK_25: [u8; 29] = [
     0x48, 0x83, 0xEC, 0x38, 0x0F, 0x10, 0x02, 0x48, 0x8B, 0x49, 0x40, 0x49, 0x8B, 0xC0, 0x4C, 0x8D, 0x44, 0x24, 0x20, 0x48, 0x8B, 0xD0, 0xF3, 0x0F,
     0x7F, 0x44, 0x24, 0x20, 0xE8,
+];
+/// 2.51: PGO inlined the filter into all 13 event methods (`push rbx; sub rsp,40h; mov rbx,[rcx+40h]; movups xmm0,[rdx];
+/// mov [rsp+58h],r8; mov ecx,[rbx+40h]; movaps [rsp+30h],xmm0; test ecx,ecx`).
+const EVENT_THUNK_251: [u8; 28] = [
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0x59, 0x40, 0x0F, 0x10, 0x02, 0x4C, 0x89, 0x44, 0x24, 0x58, 0x8B, 0x4B, 0x40, 0x0F, 0x29, 0x44,
+    0x24, 0x30, 0x85, 0xC9,
 ];
 type EventFn = unsafe extern "C" fn(*mut u8, *const Item, u64);
 static EVENT_ORIGINAL: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
@@ -465,7 +472,9 @@ fn install_events() {
     let mut n = 0;
     for i in 0..48 {
         let Some(target) = cvr_engine::code::peek::<usize>(vtable as usize + i * 8).filter(|&t| inside(t)) else { break };
-        if cvr_engine::code::peek::<[u8; 29]>(target) != Some(EVENT_THUNK) {
+        if cvr_engine::code::peek::<[u8; 28]>(target) != Some(EVENT_THUNK_251)
+            && cvr_engine::code::peek::<[u8; 29]>(target) != Some(EVENT_THUNK_25)
+        {
             continue;
         }
         if n == WRAPPERS.len() {

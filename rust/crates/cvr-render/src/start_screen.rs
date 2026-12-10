@@ -3,8 +3,8 @@
 //! key; in the headset the game starts in the lobby, with its own intro. Verified against game 2.5 with IDA headless
 //! (2026-10-28).
 //!
-//! The pre-game session state decides on entering (sub_14018D6F4, its vtable slot 45) between the two: the skip flag
-//! (byte_143C2B4E0) is set when skipStartScreen is among the launch arguments or the state's own parameters, cleared
+//! The pre-game session state decides on entering (sub_1436EF450, its vtable slot 45) between the two: the skip flag
+//! (byte_1455A47DC) is set when skipStartScreen is among the launch arguments or the state's own parameters, cleared
 //! when forceStartScreen is, and then the state goes on to the main menu or listens for any key behind the
 //! engagement screen. Coming back from a game the state is given skipStartScreen itself, so the flag is how the game
 //! asks the question every time. It is set before the state looks at it; forceStartScreen still wins.
@@ -15,8 +15,8 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use cvr_engine::code;
 
-pub const PRE_GAME_ENTER_RVA: usize = 0x18D6F4;
-const SKIP_START_SCREEN: usize = 0x3C2B4E0;
+pub const PRE_GAME_ENTER_RVA: usize = 0x36EF450;
+const SKIP_START_SCREEN: usize = 0x55A47DC;
 
 /// The trampoline slot (filled by the install pass; registered from engine_detours.rs).
 #[no_mangle]

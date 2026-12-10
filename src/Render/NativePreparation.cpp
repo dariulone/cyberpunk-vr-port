@@ -243,8 +243,8 @@ void PublishGraphParentSource(const graph_snapshot::Snapshot& source,uint64_t ba
 void PrepareGraphParentCodeGuards(uint64_t base){
     std::lock_guard lock(parentCodeMutex);if(parentCode.Attempted())return;
     constexpr graph_parent::Code functions[]{
-        {0x40B10C,0x82,0x177EF1EE2846E667ull},{0x333374,0x98,0x6B7C1293E9814833ull},
-        {0x40AEF8,0xD8,0x4232C2AC8E043AADull},{0xB3FCFC,0xAF,0x91259D624E26FF57ull}};
+        {0x40B10C,0x82,0x177EF1EE2846E667ull},{0x33F1F70,0x98,0x6B7C1293E9814833ull},
+        {0x40AEF8,0xD8,0x4232C2AC8E043AADull},{0x3516700,0xAF,0x91259D624E26FF57ull}};
     parentCode.Capture(base,Read,functions);
 }
 bool DescribeGraphParent(uint64_t context,int side,uint32_t expectedFrame,uint64_t expectedEpoch,GraphParentRecord& row){
@@ -293,7 +293,7 @@ void Output(Kind kind,const void* output) {
     Change([&]{if(currentEpoch!=epoch || !current.scope)return;auto row=current;row.output=reinterpret_cast<uintptr_t>(output);Append(row,kind,true);});
 }
 void Consume(UINT node,int side,const void* context,const void* span) {
-    if(node!=0x33DDA4 || side<0 || side>1)return;
+    if(node!=0x33F76D0 || side<0 || side>1)return;
     if(RunActive()){
         Record row;row.side=side;
         if(Arguments(row,context) && row.stage==3){
@@ -470,7 +470,7 @@ void EyeCopyRecorded(const void* list,const void* source,const void* destination
 CopySource SetCopySource(CopySource value){const auto previous=copySource;copySource=value;return previous;}
 DrawScope::DrawScope(uint32_t node,int side,const void* arguments):previous(drawScope){
     drawScope=this;
-    if(node!=0x33DDA4 || side<0 || side>1)return;
+    if(node!=0x33F76D0 || side<0 || side>1)return;
     Change([&]{source.side=side;if(Arguments(source,arguments) && (source.stage==3 || CyberpunkVR_PreparationAllStages.load())){
         captureEpoch=epoch;source.scope=++nextScope;source.frame=frame;valid=true;
         if(CyberpunkVR_PreparationAllStages.load() && graphParents.size()<RecordCapacity){
@@ -544,7 +544,7 @@ bool PairPrepareCompatible() {
         return cvr_binding_code(0,base);
 #else
         struct Region {uint32_t rva,bytes;uint64_t hash;};
-        // 2.5: GraphContextPrepare (sub_140423180) absorbed its 2.31 cold chunk (0x1EF9E44) and was rewritten
+        // 2.5: GraphContextPrepare (sub_143464F60) absorbed its 2.31 cold chunk (0x40BBA74) and was rewritten
         // (921 -> 1901 bytes); the pairing contract is not re-audited, so its row never matches.
         const Region regions[]{{0x4231A0,0x74D,0x0000000000000000ull},{0x4230A0,0xDF,0x8660E0F8609D6EE7ull},
             {0x516264,0x20,0x0AC550E5218DAFA1ull}};

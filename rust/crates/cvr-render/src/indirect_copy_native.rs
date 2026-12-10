@@ -2,7 +2,7 @@
 //! actual native source callback scopes, the engine reads behind one ExecuteIndirect argument buffer (its upload
 //! context, its physical allocation -- own or aliased -- and the allocator that owns it, its residency and the
 //! context's transition capacity), the receipt that keeps the allocation and allocator alive with the command list, the
-//! native combined-read registration (0x337DA0, then the flush 0x3E3BB4) and the proof the copy validates now and at
+//! native combined-read registration (0x3902660, then the flush 0x3E3BB4) and the proof the copy validates now and at
 //! submission. The rules each step applies are indirect_copy.rs'.
 //!
 //! The C++ API (include/Render/NativeIndirectCopy.hpp) forwards here; the graph parent's revalidation (still C++,
@@ -46,8 +46,8 @@ mod failure {
 }
 const RECEIPT_TYPE: GUID = GUID::from_values(0x45f6d18a, 0x394f, 0x45c1, [0xb2, 0x23, 0x2a, 0x68, 0x17, 0x5c, 0x04, 0x7e]);
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
-const ALLOCATION_VTABLE: u64 = 0x30466A8;
-const ALLOCATOR_VTABLE: u64 = 0x306ED78;
+const ALLOCATION_VTABLE: u64 = 0x49EB820;
+const ALLOCATOR_VTABLE: u64 = 0x49EB848;
 const COPY_SOURCE: u32 = 0x800;
 const INT32_MAX: u32 = i32::MAX as u32;
 
@@ -631,7 +631,7 @@ fn prepare(list: *mut c_void, binding: &Binding, parent: &GraphParentRecord, pos
         let _internal = cvr_host::probe::Internal::new();
         // SAFETY: the engine's audited registration and flush (Compatible checked their code) on the binding's context.
         unsafe {
-            let register: unsafe extern "C" fn(*mut c_void, u32, u32) = core::mem::transmute((base + 0x337DA0) as usize);
+            let register: unsafe extern "C" fn(*mut c_void, u32, u32) = core::mem::transmute((base + 0x3902660) as usize);
             let flush: unsafe extern "C" fn(*mut c_void) = core::mem::transmute((base + 0x3E3BB4) as usize);
             register(binding.context.context as *mut c_void, binding.arguments.native.handle, required);
             flush(binding.context.context as *mut c_void);

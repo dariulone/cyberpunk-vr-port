@@ -80,9 +80,9 @@ fn put_u32(b: &mut [u8], i: usize, v: u32) {
     b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-const PREPARE_SCENE_NODE_WORK_RVA: usize = 0x5A_764C;
-const VOLUMETRIC_FOG_NODE_RVA: usize = 0xDD_B6B8;
-const CASCADE_NODE_RVA: usize = 0x4E_DFE0;
+const PREPARE_SCENE_NODE_WORK_RVA: usize = 0x354_D2B0;
+const VOLUMETRIC_FOG_NODE_RVA: usize = 0x33F_72A0;
+const CASCADE_NODE_RVA: usize = 0x355_4200;
 fn node_is(work: usize, base: usize, rva: usize) -> bool {
     base != 0 && work > base && (work - base) as u32 == rva as u32
 }
@@ -611,7 +611,7 @@ pub extern "C" fn cvr_grading_cascr_block_here(
 ) -> bool {
     // SAFETY: an export of the C++ half.
     if unsafe { CyberpunkVR_CascRenderLend.load(Relaxed) } == 0
-        || size as usize != CAM_BLOCK
+        || !matches!(size, 848 | 856 | 864)
         || src.is_null()
         || base == 0
     {

@@ -11,14 +11,14 @@ struct Code {uint32_t rva{},bytes{};uint64_t fnv{};};
 // and constants); the stamp pair takes the registry spinlock (+0x13BA9C0 -> +0x140E9D0) through a guard object
 // and reads the 24-byte slot records at +0x1408950 (2.31 +0x13B4940), version at +0x10. Whole functions.
 inline constexpr std::array<Code,8> NativeCode{{
-    {0x80D5A0,0x162,0xE8E01449FD6BCC96ull},
-    {0x80D704,0x7D,0xF852EC5B6174D66Eull},
-    {0x337144,0xDB,0x5AE0D2CD64C9FC88ull},
-    {0x939ACC,0x51,0x4251259E7ABD2CB6ull},
-    {0x4F3498,0x64,0xCBEF2DC8DE9C716Full},
-    {0x4F34FC,0xDC,0x5DD2A8E324AC5BFAull},
+    {0x34EDC50,0x162,0xE8E01449FD6BCC96ull},
+    {0x34EB830,0x7D,0xF852EC5B6174D66Eull},
+    {0x34EB920,0xDB,0x5AE0D2CD64C9FC88ull},
+    {0x34EB8C0,0x51,0x4251259E7ABD2CB6ull},
+    {0x34EE470,0x64,0xCBEF2DC8DE9C716Full},
+    {0x34EBA30,0xDC,0x5DD2A8E324AC5BFAull},
     {0x3E6A48,0x77,0xFB1205A8FC3A5C47ull},
-    {0x3E6504,0xA9,0x351642C3D6C0138Cull}
+    {0x38D7E50,0xA9,0x351642C3D6C0138Cull}
 }};
 inline constexpr uint32_t NormalWriterReturn=0x335991,SkinWriterReturn=0x333CDF;
 

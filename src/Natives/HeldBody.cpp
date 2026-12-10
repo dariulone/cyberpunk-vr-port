@@ -6,10 +6,10 @@
 //
 // HOW THE PICTURE GETS THERE, read in the 2.5 exe. Loose props are worldInstancedDestructibleMeshNodeInstance. Each has a listener at +0x100, registered with the physics system
 // (at 0x143BFCDD0) in the table at +0x222018, by the low 16 bits of the proxy id; its pose records are at +0x1A2018, {records, count}, 64 bytes each: position as a 32-bit
-// fixed point number at +0, quaternion at +0x10. sub_1405C3454(instance, span of records, count) turns those into one transform per instance and sends them to the render proxy.
+// fixed point number at +0, quaternion at +0x10. sub_1417FC450(instance, span of records, count) turns those into one transform per instance and sends them to the render proxy.
 // It keeps nothing of them and reads the span only, so what is in the span is what is drawn, and nobody else sees it.
 //   1. A detour on that function gives it a copy of the span with the carried instance changed, so the engine's own message never undoes the picture.
-//   2. It may run before the hand is animated, and does not run for a body at rest. So once more at the frame submit (sub_1403D6D84, game thread, before the proxy flush), with
+//   2. It may run before the hand is animated, and does not run for a body at rest. So once more at the frame submit (sub_1434B03C0, game thread, before the proxy flush), with
 //      the hand as animated for this frame.
 // A wrong picture is the most this can do: nothing here writes to the game's memory.
 //
@@ -48,7 +48,7 @@ extern "C" {
 
 namespace cvr::heldbody {
 namespace {
-constexpr uintptr_t kUpdateRva=0x5C3454,kListenerEntryRva=0x5C3010,kSystemRva=0x3BFCDD0,kListeners=0x222018,kRecords=0x1A2018,kProxyId=0x160,kListenerAt=0x100;
+constexpr uintptr_t kUpdateRva=0x17FC450,kListenerEntryRva=0x17FC420,kSystemRva=0x5205488,kListeners=0x222018,kRecords=0x1A2018,kProxyId=0x160,kListenerAt=0x100;
 constexpr uint32_t kRecordSize=64,kMostInstances=256;      // the instance's alive mask has 4 words
 constexpr double kFixed=131072.0;
 constexpr float kBlendIn=.08f,kBlendOut=.1f;              // s
@@ -1069,7 +1069,7 @@ bool ActorStill(const void* actor,uint32_t proxy,uint32_t body) {
            *reinterpret_cast<const uint16_t*>(a+0x14)==uint16_t(body);
 }
 // Hidden from the game's queries: a shape is hit only where words 2 and 3 of its query filter data meet the query's
-// (the game's pre-filter, exe+0x21BD88), so those are cleared, each shape's own kept in `w`; or put back from it. Not
+// (the game's pre-filter, exe+0x6F3080), so those are cleared, each shape's own kept in `w`; or put back from it. Not
 // PxShapeFlag::eSCENE_QUERY_SHAPE: PhysX 3.4 keeps the shape in its query tree whatever that flag says, and rays went on
 // hitting it. A plain write of the shape's data: nothing is put into or taken out of the tree. False if not read.
 bool SetQueries(QueryWant& w,bool on) {
@@ -1376,7 +1376,7 @@ void VRHeldPictureLetGo(RED4ext::IScriptable*,RED4ext::CStackFrame* stack,bool* 
     if(out)*out=true;
 }
 
-// THE GAME'S OWN OUTLINE ON A THING WITHOUT AN ENTITY. entRenderHighlightEvent ends in sub_14079FE8C(render object, params) and that in a command of the render scene: slot 0x2D8 (sub_1407A0190), arguments &object+8, &object+0x10,
+// THE GAME'S OWN OUTLINE ON A THING WITHOUT AN ENTITY. entRenderHighlightEvent ends in sub_14079FE8C(render object, params) and that in a command of the render scene: slot 0x2D8 (sub_1434B2BD0), arguments &object+8, &object+0x10,
 // on, mask, opacity, 0. Read in the exe, all callers (sub_14079FE8C, sub_140402428, sub_1403DA0F4) alike. Mask: 1 an outline, 2 a fill, the index <<2, 0x40 through walls. The render side (sub_14067AAB4) calls slot 0xD0 of what +0x10 holds
 // and goes on only for what that answers with a type (+0x7D >>3) of 1, 5 or 7. A prop's object is at instance+0xC8 and is of the same make: sub_14020A038 reads it the same way, +8 a thing with a vtable, +0x10 the handle. The first try passed
 // +0x10 first and null second, read as fill and outline: a crash on the render thread at sub_14067AAFF. The whole object lights up: a node's instances together.
@@ -1448,13 +1448,13 @@ void VRThingHighlight(RED4ext::IScriptable*,RED4ext::CStackFrame* stack,bool* ou
         }
     }
     if(type!=1 && type!=5 && type!=7)return;
-    void* renderer=*reinterpret_cast<void**>(base+0x3BBCAE8);
+    void* renderer=*reinterpret_cast<void**>(base+0x4FC2BE0);
     if(!renderer)return;
     using GetScene=void*(*)(void*);
     void* scene=reinterpret_cast<GetScene>((*reinterpret_cast<void***>(renderer))[0x4D0/8])(renderer);
     if(!scene)return;
     void* entry=(*reinterpret_cast<void***>(scene))[0x2D8/8];
-    if(reinterpret_cast<uintptr_t>(entry)!=base+0x7A0190) {
+    if(reinterpret_cast<uintptr_t>(entry)!=base+0x34B2BD0) {
         static bool said=false;
         if(!said) {said=true;Log("[heldbody] the scene's highlight is not where it was read: no highlight\n");}
         return;

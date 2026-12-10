@@ -335,7 +335,7 @@ pub unsafe extern "C" fn cvr_nd_optics_render_probe(ctx: usize, work: usize, key
         return;
     };
     const NODES: [u32; 7] = [
-        0x557204, 0xf60474, 0x3fe078, 0xdac960, 0x411b94, 0x3e1b20, 0x7f3c20,
+        0x33ec690, 0x3580b40, 0x357fd40, 0x33f7450, 0x3572360, 0x3596ba0, 0x3574cc0,
     ];
     let Some(i) = NODES.iter().position(|&n| n == rva) else {
         return;

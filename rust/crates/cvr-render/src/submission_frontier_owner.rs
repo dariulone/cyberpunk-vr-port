@@ -24,7 +24,7 @@ use std::sync::{Mutex, MutexGuard};
 
 pub const HOOK_RVA: u64 = 0x22701F0;
 pub const MAX_RANGES: u32 = 64;
-const PUBLISHER_WORK: u64 = 0x332D5C;
+const PUBLISHER_WORK: u64 = 0x35160B0;
 /// detail::Failure past the rules' (theirs end at Context).
 pub const CODE: u32 = 11;
 pub const INSTALL: u32 = 12;

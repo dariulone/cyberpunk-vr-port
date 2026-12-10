@@ -27,22 +27,22 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use crate::engine_stereo;
 
 /// worlduiRuntimeSystemUI.
-const RUNTIME_UI_VTABLE: usize = 0x361FC10;
+const RUNTIME_UI_VTABLE: usize = 0x46D4AE0;
 /// gameuiGameSystemUI -> the world's worlduiRuntimeSystemUI.
 const RUNTIME_UI: usize = 0x48;
 /// Written by SetRenderGameInBackground (sub_142E06DC0).
 const RENDER_BEHIND_MENUS: usize = 0x264;
 /// The frame graph's resource table: physical handle -> ID3D12Resource.
-const RESOURCE_POOL: usize = 0x3BCDCA8;
+const RESOURCE_POOL: usize = 0x4FD3DB8;
 const POOL_RESOURCES: usize = 0x2F1D8;
 const POOL_STRIDE: usize = 0xB0;
 /// inkWorldLayer's vtable, inkLayer::active and inkLayer::isInteractive.
-const WORLD_LAYER_VTABLE: usize = 0x3165E28;
+const WORLD_LAYER_VTABLE: usize = 0x44FE268;
 const LAYER_ACTIVE: usize = 0xB0;
 const LAYER_INTERACTIVE: usize = 0xB7;
 /// The local player's input: gameIPlayerManager's local player (its virtual at +0x200) holds it at +0x10. Its
 /// virtuals: +0xD0 gameplay input on, +0xD8 switch it, +0x98 the UI input context on top, +0xE8 replace that context.
-const PLAYER_INPUT_VTABLE: usize = 0x3077280;
+const PLAYER_INPUT_VTABLE: usize = 0x49EF398;
 const LOCAL_PLAYER: usize = 0x200;
 const PLAYER_INPUT: usize = 0x10;
 const GAME_INPUT_ON: usize = 0xD0;
@@ -450,7 +450,7 @@ fn release_menu_music(rt: &Runtime, why: &str) {
 /// Detour_MenuMusic: the main menu's music start held while the lobby can be the main menu.
 ///
 /// # Safety
-/// Called by the engine in place of sub_14155D3F8.
+/// Called by the engine in place of sub_1409FAD60.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_menu_lobby_menu_music(music: *mut c_void) {
     let Some(rt) = runtime() else { return };
@@ -468,7 +468,7 @@ pub unsafe extern "C" fn cvr_menu_lobby_menu_music(music: *mut c_void) {
 /// lobby's per-frame holds.
 ///
 /// # Safety
-/// Called by the engine in place of sub_140607414.
+/// Called by the engine in place of sub_140AB8780.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_menu_lobby_world_layer_tick(
     layer: *mut c_void,
@@ -703,11 +703,12 @@ pub fn tick() {
 
 // ---- the composition block
 
-/// The composition node (sub_14033E388): it builds the block in its own stack frame and uploads 0x1B0 bytes from
-/// there. Rows 22-26 are written only with render feature 30, never in the main menu: whatever the stack held (IDA
-/// 2.5, 2026-11-09). The test used to call them a repeat of rows 4-8 -- true by the stack's chance alone, and the Rust
-/// build's frames left other words there. So the block is the composition's when it is uploaded under that node.
-pub const COMPOSITION_NODE: usize = 0x33E388;
+/// The composition node (sub_143598050, CRenderNode_DrawHUD): it builds the block in its own stack frame and uploads
+/// 0x1B0 (2.50) / 0x210 (2.51, 528 bytes) from there, with the first 432 bytes (108 floats) unchanged. Rows 22-26 are
+/// written only with render feature 30, never in the main menu: whatever the stack held (IDA 2.5, 2026-11-09). The test
+/// used to call them a repeat of rows 4-8 -- true by the stack's chance alone, and the Rust build's frames left other
+/// words there. So the block is the composition's when it is uploaded under that node.
+pub const COMPOSITION_NODE: usize = 0x3598050;
 
 /// fxCompositionShaderParams (432 bytes): 0 when the block is the main menu's composition, else what it failed
 /// (2 weights, 3 target size, 4 not uploaded under the composition node, 5 grading values). Every word read must be

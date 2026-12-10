@@ -75,9 +75,9 @@ extern "C" {
     static g_vrcam_ctx_key: AtomicU64;
 }
 
-/// The cascade pass's work function (sub_1404EDFE0, RenderShadowCascade) and the tonemap node's.
-const CASCADE_NODE_RVA: u32 = 0x4E_DFE0;
-const TONEMAP_WORK_RVA: usize = 0x55_7204;
+/// The cascade pass's work function (sub_143554200, RenderShadowCascade) and the tonemap node's.
+const CASCADE_NODE_RVA: u32 = 0x355_4200;
+const TONEMAP_WORK_RVA: usize = 0x33E_C690;
 
 /// The recording thread's render state the hooks read and write (SyncStereo.cpp's thread_locals), by index into the
 /// C++ adapter that hands back this thread's variable.
@@ -211,7 +211,7 @@ pub(crate) fn exe_base() -> usize {
     // SAFETY: the C++ half's global, attached at its static initialisation.
     unsafe { *rt().exe_base }
 }
-/// The tonemap node's work function (sub_140557204).
+/// The tonemap node's work function (sub_1433EC690).
 pub(crate) const TONEMAP_WORK: usize = TONEMAP_WORK_RVA;
 fn rtv_increment() -> usize {
     // SAFETY: the game's device, or null.
@@ -308,8 +308,25 @@ pub unsafe extern "C" fn cvr_capture_om_substitute(
         let (mut w, mut h) = (0u32, 0u32);
         let known = code::read::<usize>(handles as usize)
             .is_some_and(|hd| cvr_capture_rtv_dim_lookup(hd, &mut w, &mut h));
-        *tls::<u32>(Tls::CurRtW) = if known { w } else { 0 };
-        *tls::<u32>(Tls::CurRtH) = if known { h } else { 0 };
+        let first = known.then_some(crate::descriptor_cache::DescriptorTarget { resource: 0, width: w, height: h });
+        return om_substitute(count, handles, contiguous, sub, first);
+    }
+    om_substitute(count, handles, contiguous, sub, None)
+}
+/// `cvr_capture_om_substitute` with the first target already looked up (`first`: its cache entry, None when unknown).
+///
+/// # Safety
+/// As `cvr_capture_om_substitute`.
+pub(crate) unsafe fn om_substitute(
+    count: u32,
+    handles: *const usize,
+    contiguous: i32,
+    sub: *mut usize,
+    first: Option<crate::descriptor_cache::DescriptorTarget>,
+) -> bool {
+    if !handles.is_null() && count >= 1 {
+        *tls::<u32>(Tls::CurRtW) = first.map_or(0, |t| t.width);
+        *tls::<u32>(Tls::CurRtH) = first.map_or(0, |t| t.height);
     }
     if CyberpunkVR_VrcamOwnTarget.load(Relaxed) == 0
         || !*tls::<bool>(Tls::MirrorCopyNodeActive)
@@ -530,6 +547,10 @@ fn diagnostics() -> bool {
     // SAFETY: an export of the C++ half.
     unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_RuntimeDiagnostics) != 0 }
 }
+/// Whether the barrier hook counts and times the engine's barriers (only with the runtime diagnostics on).
+pub(crate) fn barrier_counters_on() -> bool {
+    diagnostics()
+}
 /// A C++ std::mutex held for a scope, through its adapter.
 struct Held(extern "C" fn(bool));
 impl Held {
@@ -544,7 +565,7 @@ impl Drop for Held {
     }
 }
 
-/// The engine's barriers by kind (vr_bench ab --counters): [0] calls, [1] transitions, [2] aliasing, [3] UAV, [4]
+/// The engine's barriers by kind (vr_bench ab --counters, with CyberpunkVR_RuntimeDiagnostics=1): [0] calls, [1] transitions, [2] aliasing, [3] UAV, [4]
 /// split begins, [5] split ends, [6] all-subresource transitions. The port's own barriers are not counted (the caller
 /// skips them).
 #[no_mangle]

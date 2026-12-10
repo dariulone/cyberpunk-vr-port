@@ -213,7 +213,7 @@ static __int64 __fastcall Detour_SlConstants(void* a1, void* a2, void* a3) {
     }
 
     // DLSS-for-vrcam: mark this camera-writer call as vrcam so the constants driver
-    // (sub_1407EEA54, called INSIDE g_orig) flips to vrcam's own SL viewport.
+    // (sub_1434A6EE0, called INSIDE g_orig) flips to vrcam's own SL viewport.
     const bool prev_sl_active = t_vrcam_sl_active;
     if (CyberpunkVR_VrcamDlss && a2) {
         __try {
@@ -226,7 +226,7 @@ static __int64 __fastcall Detour_SlConstants(void* a1, void* a2, void* a3) {
     return sl_ret;
 }
 
-// DLSS constants driver (sub_1407EEA54 -> slSetConstants). Flip to vrcam's SL
+// DLSS constants driver (sub_1434A6EE0 -> slSetConstants). Flip to vrcam's SL
 // viewport while the camera writer is processing the vrcam view.
 static __int64 __fastcall Detour_DlssConst(void* a1, unsigned int a2) {
     bool flipped = false; int32_t saved = 0;
@@ -256,7 +256,7 @@ static __int64 __fastcall Detour_DlssConst(void* a1, unsigned int a2) {
     return r;
 }
 
-// DLSS tag+eval driver (sub_14228F210). a2 = view spec; key at *(*(a2+0x18)+0x28).
+// DLSS tag+eval driver (sub_1434A79E0). a2 = view spec; key at *(*(a2+0x18)+0x28).
 // Flip to vrcam's own SL viewport around the whole call (covers its internal
 // slSetTag x N + slEvaluateFeature) so vrcam gets a distinct DLSS feature/history.
 static void __fastcall Detour_DlssEval(void* a1, void* a2, int a3, int a4, int a5,
@@ -308,7 +308,7 @@ static bool g_main_dlss_flag = false;
 
 // ApplyDLSS node work-fn: mirror main's DLSS onto vrcam. For main (key 0) we OBSERVE flag
 // 0x45; for vrcam we SET it (only if main has it) so vrcam takes the full eval path AND all
-// POST-DLSS nodes (tonemap/bloom sub_140416600 read flags 0x45/0x47/0x48/0x49 to pick the
+// POST-DLSS nodes (tonemap/bloom sub_143583490 read flags 0x45/0x47/0x48/0x49 to pick the
 // DLSS-output source+dims). CRITICAL: main keeps 0x45 set the WHOLE frame; the tonemap is a
 // SEPARATE node that runs after ApplyDLSS. Restoring 0x45 right after ApplyDLSS left vrcam's
 // tonemap seeing 0x45=0 -> it read the wrong (pre-DLSS, since-aliased placed) source -> the
@@ -348,7 +348,7 @@ static __int64 __fastcall Detour_ApplyDlss(void* a1, void* a2) {
 
 // ===== VRCAM DLSS render-res downscale: make vrcam UPSCALE instead of DLAA =====
 // Root cause of vrcam-DLAA (found via HW-write BP on the vrcam view's render-res field):
-// sub_140425054 computes each view's DLSS render resolution. Its a1 == &view[0x34] (the
+// sub_143463A80 computes each view's DLSS render resolution. Its a1 == &view[0x34] (the
 // render-res sub-struct): renderW@+0, renderH@+4, prevW/H@+8/12, dupW@+16/+20, dupH@+24/+28,
 // targetW@+32, targetH@+36, accum@+48. For the MAIN view the engine scales target x DLSS-scale
 // (~0.58 Balanced, via renderer vtable+1080) because its DLSS flag (bit 0x20 @ view+0x17D8) is
@@ -381,7 +381,7 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugVrcamResScaleHits = 0
 extern "C" __declspec(dllexport) uint32_t CyberpunkVR_DebugVrcamRenderW      = 0;  // last vrcam render width (diag)
 extern "C" __declspec(dllexport) uint32_t CyberpunkVR_DebugVrcamRenderH      = 0;  // last vrcam render height (diag)
 // COMPUTE-RESOLVE ROUTING (plan B, live-tunable): the vrcam-only crop = raster tonemap
-// sub_140557204, gated by GROUP 20 = bit20 of view+0x17D0 (sub_14033E358(ctx,20)). LIVE-CONFIRMED:
+// sub_1433EC690, gated by GROUP 20 = bit20 of view+0x17D0 (sub_1433E75A0(ctx,20)). LIVE-CONFIRMED:
 // main bit20=0 (SKIPS the raster tonemap body -> composites via COMPUTE, res-agnostic, full output),
 // vrcam bit20=1 (runs raster tonemap @ render-res 1418 viewport on the 2444 DLSS output -> CROP).
 // The ONLY two view+0x17D0 bits that differ main-vs-vrcam are bit20 (main0/vrcam1) & bit25 (main1/vrcam0).
@@ -594,7 +594,7 @@ static __int64 __fastcall Detour_RenderRes(void* a1, void* a2, void* a3) {
 
 // ---- registered here, in the file that defines them --------------------------------------------
 #if !CVR_RUST_VRIK  // the Rust build registers it from Rust (rust/crates/cvr-render/src/engine_detours.rs)
-CVR_DETOUR("[flagforce] flag-compute sub_14227E5D0", FLAG_COMPUTE_RVA, Detour_FlagCompute, g_orig_flag_compute)
+CVR_DETOUR("[flagforce] flag-compute sub_14342A4B0", FLAG_COMPUTE_RVA, Detour_FlagCompute, g_orig_flag_compute)
 #endif
 #if CVR_RUST_VRIK
 #if !CVR_RUST_VRIK || CVR_RUST_TEST_FACADES   // the plugin does not use it; the Rust test variants do
@@ -612,11 +612,11 @@ namespace detail {
 // The five detours and their originals register from Rust (rust/crates/cvr-render/src/engine_detours.rs).
 #endif
 #else
-CVR_DETOUR("[dlss] ApplyDLSS work sub_14077E4C8", APPLYDLSS_WORK_RVA, Detour_ApplyDlss, g_orig_applydlss)
-CVR_DETOUR("[dlss] constants driver sub_1407EEA54", DLSS_CONST_RVA, Detour_DlssConst, g_orig_dlss_const)
-CVR_DETOUR("[dlss] tag/eval driver sub_14228F210", DLSS_EVAL_RVA, Detour_DlssEval, g_orig_dlss_eval)
-CVR_DETOUR("[dlss] render-res scaler sub_140425054", RENDER_RES_RVA, Detour_RenderRes, g_orig_render_res)
-CVR_DETOUR("[sl] SetStreamlineConstants sub_1407EE0BC", SL_CONSTANTS_RVA, Detour_SlConstants, g_orig_sl_const)
+CVR_DETOUR("[dlss] ApplyDLSS work sub_1433EE3E0", APPLYDLSS_WORK_RVA, Detour_ApplyDlss, g_orig_applydlss)
+CVR_DETOUR("[dlss] constants driver sub_1434A6EE0", DLSS_CONST_RVA, Detour_DlssConst, g_orig_dlss_const)
+CVR_DETOUR("[dlss] tag/eval driver sub_1434A79E0", DLSS_EVAL_RVA, Detour_DlssEval, g_orig_dlss_eval)
+CVR_DETOUR("[dlss] render-res scaler sub_143463A80", RENDER_RES_RVA, Detour_RenderRes, g_orig_render_res)
+CVR_DETOUR("[sl] SetStreamlineConstants sub_1433ED590", SL_CONSTANTS_RVA, Detour_SlConstants, g_orig_sl_const)
 #endif
 
 // ================================================================================================
@@ -630,8 +630,8 @@ CVR_DETOUR("[sl] SetStreamlineConstants sub_1407EE0BC", SL_CONSTANTS_RVA, Detour
 // ---- DLSS-for-VRCAM: give vrcam its OWN Streamline viewport ----------------
 // The engine's DLSS drivers key off ONE global DLSS-state object (arg a1); the
 // Streamline ViewportHandle is at a1+0x478 with the viewport id at a1+0x498 (=0
-// for main). Both the constants driver (sub_1407EEA54 -> slSetConstants) and the
-// tag+eval driver (sub_14228F210 -> slSetTag x N + slEvaluateFeature) submit to
+// for main). Both the constants driver (sub_1434A6EE0 -> slSetConstants) and the
+// tag+eval driver (sub_1434A79E0 -> slSetTag x N + slEvaluateFeature) submit to
 // that single viewport, so vrcam (which already reaches the eval driver with its
 // OWN ctx + resources -- verified live: eval a2 key == VRCAM) collides on main's
 // viewport 0 and produces no distinct DLSS. Fix: when the current view is vrcam,
@@ -651,7 +651,7 @@ DlssEvalFn  g_orig_dlss_eval  = nullptr;
 DlssConstFn g_orig_dlss_const = nullptr;
 #endif
 // PATH-A graph-level EXPERIMENT (doc 19): the DLSS-gated frame-graph node
-// sub_142E9E3EC (vtable 0x14312CDA8 +0x28) inserts an extra type-4 WRITE declare of
+// sub_143530090 (vtable 0x14312CDA8 +0x28) inserts an extra type-4 WRITE declare of
 // post-color at salt70 and does a GPU->CPU readback. It perturbs the salt70 post-color
 // generation timeline so Final2D's fixed read flaps between the correct (dark) and DLSS
 // (bright) versions. This flag skips the node FOR THE VRCAM VIEW ONLY, to test whether
@@ -712,7 +712,7 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugVrcamDlssConstHits = 
 thread_local bool t_vrcam_sl_active = false;
 #endif
 
-// ApplyDLSS node work-fn (sub_14077E4C8). vrcam takes a NO-EVAL path because it lacks
+// ApplyDLSS node work-fn (sub_1433EE3E0). vrcam takes a NO-EVAL path because it lacks
 // feature flag 0x45 ("DLSS eval enable"): the flag bitset is at *(ctx+0x18)+0x17D0, so
 // flag 0x45 = bit (0x45&0x3F=5) of the qword at +0x17D0+(0x45>>6)*8 = +0x17D8. main has
 // it set, vrcam does not (VrcamFlagMode only mirrors the FG f0/f1 word, a different set).
@@ -758,7 +758,7 @@ extern "C" __declspec(dllexport) uint32_t CyberpunkVR_VrcamForceCaseC   = 0;  //
 extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugForceCaseCHits = 0;
 #endif
 
-// The eval driver's "feature changed?" check (in sub_14228F210) compares the CURRENT view
+// The eval driver's "feature changed?" check (in sub_1434A79E0) compares the CURRENT view
 // dims/ids against a cache stored in the single global DLSS-state a1 at a1+0x3C8..+0x3E7.
 // With one shared state, the cache alternates between main's render res (e.g. 1114x627) and
 // vrcam's (2444x2444) every frame -> "changed" always trips -> the per-viewport DLSS feature

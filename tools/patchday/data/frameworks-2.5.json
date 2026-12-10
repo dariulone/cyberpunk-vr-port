@@ -1,0 +1,271 @@
+{
+ "game": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Cyberpunk 2077",
+ "taken": "2026-12-08T17:48:21",
+ "frameworks": {
+  "red4ext": {
+   "repo": "wopss/RED4ext",
+   "version": "1.31.1",
+   "release": null,
+   "files": {
+    "red4ext/RED4ext.dll": {
+     "size": 1243648,
+     "sha256": "988f26cc714e795c5f4dbe93c381c8bf748551f4fd022d529a0d56e863d65d38"
+    }
+   }
+  },
+  "cet": {
+   "repo": "maximegmd/CyberEngineTweaks",
+   "version": "v1.38.1 [HEAD]",
+   "release": null,
+   "files": {
+    "bin/x64/plugins/cyber_engine_tweaks.asi": {
+     "size": 7665152,
+     "sha256": "f0acdad154bd0033583e0f6e675ea18b4bdb60cda28133d792a4674e6d7f228a"
+    },
+    "bin/x64/version.dll": {
+     "size": 905216,
+     "sha256": "67565dd7f899c0e4ee3903b1cc8078ff20ca80b8100497c6ac813392e431d443"
+    },
+    "bin/x64/winmm.dll": {
+     "size": 213504,
+     "sha256": "531efcb3d50dbbd03abd385963cf6cea97a24cdbed4a45cbb1997733b8feaf47"
+    }
+   }
+  },
+  "redscript": {
+   "repo": "jac3km4/redscript",
+   "version": null,
+   "release": null,
+   "files": {
+    "engine/tools/scc.exe": {
+     "size": 430080,
+     "sha256": "f7bf0a5a0986aec61d360ae79a3e957b8e21c0781309193a2a056c7bde0e90bc"
+    },
+    "engine/tools/scc_lib.dll": {
+     "size": 1930752,
+     "sha256": "114851d192ec815119bbfa2272da572bf026fea8e5c0a910a4c8ad84b877dc09"
+    }
+   }
+  },
+  "archivexl": {
+   "repo": "psiberx/cp2077-archive-xl",
+   "version": "1.28.6",
+   "release": null,
+   "files": {
+    "red4ext/plugins/ArchiveXL/ArchiveXL.dll": {
+     "size": 1954816,
+     "sha256": "97692f23b03fdb87354a3e1a4aaabba7dd604a9b8a16839afb8bcccd2bfe7674"
+    },
+    "red4ext/plugins/ArchiveXL/ArchiveXL.yaml": {
+     "size": 26,
+     "sha256": "89c39c2d5dea5f591a351069d3020d19de8faeb5867d619897f93cc2ae39f942"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/ArchiveXL.archive": {
+     "size": 389120,
+     "sha256": "8efa034dca39d563326eda65b63be87e66953b28f67145c81b2211e00d1c27d9"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/Migration.xl": {
+     "size": 5926,
+     "sha256": "830883ea3d5e50746ea698429dc51f5971e079a588c48e8fe097e90c6c25ca68"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PhotoModeScope.xl": {
+     "size": 4848,
+     "sha256": "77c10d76a8ae8ca696b63e3930fd1d4b3b14fa410ce90e4f95ab665826a82264"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerBaseScope.xl": {
+     "size": 1352,
+     "sha256": "fac81f0618a074b06472b5574aeefa4dde16bc935abe0416ac23121ec7a3ee2f"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationBeardFix.xl": {
+     "size": 21963,
+     "sha256": "e666e6f1a9fafd03561c4a07df8dc773fdba2414370b04fa51b97035e1ec0036"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationBeardScope.xl": {
+     "size": 7845,
+     "sha256": "e65cfcdc09ce84768fc59a0646b6f90df5cb2b07637903bb57b834159494e94e"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationBrowsFix.xl": {
+     "size": 5621,
+     "sha256": "458fc4337ff99efe58d3bd69ab5fd0aed7a35006b8ff65bff97c948cba11c856"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationBrowsPatch.xl": {
+     "size": 1900,
+     "sha256": "482a99c243bc49196e356615f3eb9bcc4f29458496940e600891e03f75337595"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationBrowsScope.xl": {
+     "size": 9628,
+     "sha256": "afd084003d5bfcf147026cfc6f115d41153be7d982642372859ce19cd951d2c5"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationEyesFix.xl": {
+     "size": 4797,
+     "sha256": "f2fc3657f8620f81fe58049bc2dbca13534c8a8a6da299bda70914b070854c39"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationEyesPatch.xl": {
+     "size": 1209,
+     "sha256": "2b1e3736764b4de5aea6d55120703fcf5bc0249441851fc8dbee489df013c527"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationEyesScope.xl": {
+     "size": 1427,
+     "sha256": "58d06e94151cb49de1004bee265f3dbf7e189a3a15de495a01129740bc06dbd6"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationHairFix.xl": {
+     "size": 1074964,
+     "sha256": "9f008981d01a28e9b4ddeab85bd97cb952e99c8b11d72a805139334231d0b480"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationHairPatch.xl": {
+     "size": 177,
+     "sha256": "fd7807f3f244be977aac3d4296108619743e04ef80652da75702810e5a7377b9"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationHairScope.xl": {
+     "size": 50310,
+     "sha256": "888b881d88135408cb62c80796ef607ffc18f30c56125eab23ef7abdd43df4bb"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationLashesFix.xl": {
+     "size": 3272,
+     "sha256": "6d2b14f747e1f99544ae9de68dcb16424ae046399a71fc810a2725891cab7e70"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationLashesPatch.xl": {
+     "size": 594,
+     "sha256": "f762902023eebbb44005525ae6d290d6a28af92f784192c04dad97c373bbb79b"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationLashesScope.xl": {
+     "size": 1228,
+     "sha256": "c299cc8843fb8adefd471e202c53452c3f6e9087f521f27c7f9153c66928e990"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/PlayerCustomizationScope.xl": {
+     "size": 0,
+     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/QuestBaseScope.xl": {
+     "size": 255,
+     "sha256": "f56ceacafdf303062913e5cff589d27098a67cdf0c874d11269da4887ae23789"
+    },
+    "red4ext/plugins/ArchiveXL/Bundle/VisualTags.xl": {
+     "size": 3576,
+     "sha256": "8f1d9628212514a5080b3f42c068a1092942346bf20416d51472f068e5b75020"
+    },
+    "red4ext/plugins/ArchiveXL/LICENSE": {
+     "size": 1090,
+     "sha256": "dcd5cfc3e620a938b674b5b74a18bba24ac1d8c1353271dac8599b0620238629"
+    },
+    "red4ext/plugins/ArchiveXL/Scripts/ArchiveXL.DynamicAppearance.reds": {
+     "size": 1926,
+     "sha256": "bdb9ad85e5d4e956932f829ff5dae6ab66dd155244c9a09f0f6177ed48b0ee56"
+    },
+    "red4ext/plugins/ArchiveXL/Scripts/ArchiveXL.Global.reds": {
+     "size": 369,
+     "sha256": "118d95b378439f14b954e2287d667f779d005fff40fb2972e303bc255f3535a7"
+    },
+    "red4ext/plugins/ArchiveXL/Scripts/ArchiveXL.reds": {
+     "size": 39,
+     "sha256": "8d933d4ba814fe8bc85a065f0c449e13b3bfe61159928a10879ffe7340443e60"
+    },
+    "red4ext/plugins/ArchiveXL/THIRD_PARTY_LICENSES": {
+     "size": 13077,
+     "sha256": "ed196638202f571f23e55df2a51b160273f10235fe5ac2573920a1f234c6a2cf"
+    }
+   }
+  },
+  "tweakxl": {
+   "repo": "psiberx/cp2077-tweak-xl",
+   "version": "1.12.0",
+   "release": null,
+   "files": {
+    "red4ext/plugins/TweakXL/Data/ExtraFlats.dat": {
+     "size": 22637,
+     "sha256": "7143fe962beb17c84851f6cb64e29fdc52323a41925465005a8bab22bff8a198"
+    },
+    "red4ext/plugins/TweakXL/Data/InheritanceMap.dat": {
+     "size": 627816,
+     "sha256": "dfc376014bfb3accc72e757f35bd3c78ed2052d8b876fcbd730127746f114c18"
+    },
+    "red4ext/plugins/TweakXL/LICENSE": {
+     "size": 1090,
+     "sha256": "dcd5cfc3e620a938b674b5b74a18bba24ac1d8c1353271dac8599b0620238629"
+    },
+    "red4ext/plugins/TweakXL/Scripts/TweakXL.Global.reds": {
+     "size": 5242,
+     "sha256": "0d91d4c690fd3d6f72863e0caea746964ed8023a8d62d10311de3cf6e927fc47"
+    },
+    "red4ext/plugins/TweakXL/Scripts/TweakXL.reds": {
+     "size": 35,
+     "sha256": "d3366f0bbe95373164ef1382e8567ca5bc108455440cc645c792ba3e6215b266"
+    },
+    "red4ext/plugins/TweakXL/THIRD_PARTY_LICENSES": {
+     "size": 14482,
+     "sha256": "0b7ec160e8f8882c384023d879a3f76f5b197f22c496473bfba96d09e9b0a3e3"
+    },
+    "red4ext/plugins/TweakXL/TweakXL.dll": {
+     "size": 1466368,
+     "sha256": "2765cc55833945422b333fd2db1ee67078b70558edef0f9bd453e00d55614951"
+    }
+   }
+  },
+  "codeware": {
+   "repo": "psiberx/cp2077-codeware",
+   "version": "1.21.2",
+   "release": null,
+   "files": {
+    "red4ext/plugins/Codeware/Codeware.dll": {
+     "size": 1969664,
+     "sha256": "f03bb6664b04912dd00145309071631125f50bd32e36ea31a29133730252bfe8"
+    },
+    "red4ext/plugins/Codeware/Data/KnownHashes.txt": {
+     "size": 12263138,
+     "sha256": "392e48a8b26154f8d34aa3c1268506d84a2b0bcd3db1b374dfb9c212383a1c20"
+    },
+    "red4ext/plugins/Codeware/LICENSE": {
+     "size": 1090,
+     "sha256": "dcd5cfc3e620a938b674b5b74a18bba24ac1d8c1353271dac8599b0620238629"
+    },
+    "red4ext/plugins/Codeware/Scripts/Codeware.Global.reds": {
+     "size": 1596549,
+     "sha256": "0dc8604a5503062bfae5fcf724cbfba87752ace42ab55b32f5387808e7ada6be"
+    },
+    "red4ext/plugins/Codeware/Scripts/Codeware.Localization.reds": {
+     "size": 19187,
+     "sha256": "c97655f1f5bd245cf92bd1f56a47a4edbb242c25d13a982ddc4e911f2c737823"
+    },
+    "red4ext/plugins/Codeware/Scripts/Codeware.UI.TextInput.reds": {
+     "size": 28317,
+     "sha256": "1ba165221fc4e2e12466b1a34141e8d1856b50a305918397b57907846bc8c346"
+    },
+    "red4ext/plugins/Codeware/Scripts/Codeware.UI.reds": {
+     "size": 138827,
+     "sha256": "897b6cb61f39ff936d34b425f10d8b250fa55ba6bc385d8acd411293c55b7f45"
+    },
+    "red4ext/plugins/Codeware/Scripts/Codeware.reds": {
+     "size": 37,
+     "sha256": "498f73e3baf6090f612681d4cb9ef3c8b8312e42899200992a6f786d05ccb5bb"
+    },
+    "red4ext/plugins/Codeware/THIRD_PARTY_LICENSES": {
+     "size": 11950,
+     "sha256": "56e48489d42ce6ebbc4eba4228ebfb422d82d57c79d8fec84763c3889026020e"
+    }
+   }
+  },
+  "inputloader": {
+   "repo": "jackhumbert/cyberpunk2077-input-loader",
+   "version": "2.30",
+   "release": "v0.2.3",
+   "files": {
+    "red4ext/plugins/input_loader/inputUserMappings.xml": {
+     "size": 74062,
+     "sha256": "a57bd58879f3846f300ec9c30fc8111890b9d3aeb6b82842dc4070930e0ff48e"
+    },
+    "red4ext/plugins/input_loader/input_loader.dll": {
+     "size": 1485824,
+     "sha256": "33a57a4bacfe8a677de98b8fe338e0d9ddb184b851b6bd48587641d3423c9394"
+    },
+    "red4ext/plugins/input_loader/license.md": {
+     "size": 1072,
+     "sha256": "9284f10a3ebe703a61c9c8ab0c1c889fddf8276405d2ac33c7377537d1cde448"
+    },
+    "red4ext/plugins/input_loader/readme.md": {
+     "size": 3003,
+     "sha256": "f7861e5f41342d90f3ab8fe365c45d5644500ceb0e9ec0643f575f0a3ed2475b"
+    }
+   }
+  }
+ }
+}

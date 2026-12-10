@@ -1,6 +1,6 @@
 //! LeftHandedAnimation (formerly the detours of src/Hooks/LeftHandedAnimation.cpp): while the weapon is alone in the
 //! LEFT hand, the names reaching the player's animation controller are mirrored at its two doors -- ApplyFeature
-//! (0x53DC14) and PushEvent (0x824614) -- so the left weapon drives the single-wield branch and the empty right hand
+//! (0x18AEF80) and PushEvent (0x18AE810) -- so the left weapon drives the single-wield branch and the empty right hand
 //! the other. The script native that turns it on (VRLeftHandedAnimations: the trade's empty handlings, the single
 //! wield's graph) stays C++ with the engine's RTTI, calling the original ApplyFeature through
 //! `cvr_left_handed_apply_feature`.
@@ -9,8 +9,8 @@ use cvr_engine::code::{image_base, read_bytes};
 use cvr_engine::hooks::{install_chain, Detour};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-const APPLY_FEATURE: usize = 0x53DC14;
-const PUSH_EVENT: usize = 0x824614;
+const APPLY_FEATURE: usize = 0x18AEF80;
+const PUSH_EVENT: usize = 0x18AE810;
 
 /// CName: FNV-1a, 64 bits.
 const fn name_hash(s: &str) -> u64 {
@@ -131,7 +131,11 @@ fn matches(at: usize, hex: &str) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn cvr_hook_left_handed_animation_install() -> bool {
     let base = image_base();
-    if base == 0 || !matches(base + APPLY_FEATURE, "488bc4488958084889681048897018") || !matches(base + PUSH_EVENT, "48895c24084889742410574883ec70") {
+    let apply_ok = matches(base + APPLY_FEATURE, "48895c240848896c2410488974241848897c242041564883ec60")
+        || matches(base + APPLY_FEATURE, "488bc4488958084889681048897018");
+    let push_ok = matches(base + PUSH_EVENT, "48895c240848896c2410488974241848897c242041564883ec70")
+        || matches(base + PUSH_EVENT, "48895c24084889742410574883ec70");
+    if base == 0 || !apply_ok || !push_ok {
         log("LeftHandedAnimation: native ABI mismatch; hooks not installed.\n");
         return false;
     }
@@ -177,10 +181,10 @@ pub unsafe extern "C" fn cvr_item_handling_bits(feature: *const c_void) -> u32 {
     }
 }
 
-/// The graph slot natives (2.5 0xD61900 attach, 0xD617E8 detach): controller, slot, graph handle, source.
+/// The graph slot natives (2.5 0x18AF200 attach, 0x18AF2E0 detach): controller, slot, graph handle, source.
 type SlotGraphFn = unsafe extern "C" fn(usize, red4ext_abi::cname::CName, *mut red4ext_abi::handle::Handle, red4ext_abi::cname::CName) -> u64;
-const ATTACH_GRAPH: usize = 0xD61900;
-const DETACH_GRAPH: usize = 0xD617E8;
+const ATTACH_GRAPH: usize = 0x18AF200;
+const DETACH_GRAPH: usize = 0x18AF2E0;
 extern "C" {
     static CyberpunkVR_LeftHandedGraphsAttached: AtomicU32;
 }
@@ -188,7 +192,11 @@ fn graph_slots() -> Option<(SlotGraphFn, SlotGraphFn)> {
     static RESOLVED: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
     let r = *RESOLVED.get_or_init(|| {
         let base = image_base();
-        if base != 0 && matches(base + ATTACH_GRAPH, "488bc448895808488968104889701848") && matches(base + DETACH_GRAPH, "488bc448895808488968104889701848") {
+        let ok = |rva: usize| {
+            matches(base + rva, "48895c240848896c2410488974241857")
+                || matches(base + rva, "488bc448895808488968104889701848")
+        };
+        if base != 0 && ok(ATTACH_GRAPH) && ok(DETACH_GRAPH) {
             Some((base + ATTACH_GRAPH, base + DETACH_GRAPH))
         } else {
             log("LeftHandedAnimation: graph slot natives mismatch; the left hand's single wield cannot attach its graph.\n");

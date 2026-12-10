@@ -69,12 +69,12 @@ pub unsafe extern "C-unwind" fn cvr_nsfr_owned(address: u64, sequence: u32, out:
 
 /// SyncFrame (src/Render/NativeSubmissionFrontier.cpp): strictly up the stack (the TIB's limits, no leaf frames) to the
 /// first frame in the image, which must be the submission caller's return (`caller_return`) inside its function
-/// (0x655FAC): its RSI (the context) and RDI (the definition); None for any other frame or a walk that ends.
+/// (0x33F2130): its RSI (the context) and RDI (the definition); None for any other frame or a walk that ends.
 pub fn sync_frame(base: u64, caller_return: u64) -> Option<(u64, u64)> {
     // MaxUnwoundFrames, from four frames lower than the .cpp's walk.
     cvr_engine::stack::walk_strict(64 + 4, |c, _, _, function| {
         let f = function?;
-        (f.image == base).then(|| (c.Rip == base + caller_return && f.begin == 0x655FAC && u64::from(f.end) > caller_return).then_some((c.Rsi, c.Rdi)))
+        (f.image == base).then(|| (c.Rip == base + caller_return && f.begin == 0x33F2130 && u64::from(f.end) > caller_return).then_some((c.Rsi, c.Rdi)))
     })
     .ok()
     .flatten()

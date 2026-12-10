@@ -44,8 +44,269 @@ pub fn resolve(hash: u32) -> Option<usize> {
         }
     }
     let table = library();
-    let i = table.binary_search_by_key(&hash, |e| e.0).ok()?;
-    Some(image_base() + table[i].1 as usize)
+    if let Ok(i) = table.binary_search_by_key(&hash, |e| e.0) {
+        return Some(image_base() + table[i].1 as usize);
+    }
+    fallback_251(hash)
+}
+
+/// True only when the running executable is Cyberpunk 2077 2.51 (`TimeDateStamp=0x6B0DCF48`, `SizeOfImage=0x06BBF000`).
+fn is_build_251() -> bool {
+    static MATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MATCH.get_or_init(|| {
+        let base = image_base();
+        if base == 0 {
+            return false;
+        }
+        // SAFETY: the process's own PE header.
+        unsafe {
+            if core::ptr::read_unaligned(base as *const u16) != 0x5A4D {
+                return false;
+            }
+            let pe = core::ptr::read_unaligned((base + 0x3C) as *const u32) as usize;
+            if pe == 0 || pe > 0x10000 || core::ptr::read_unaligned((base + pe) as *const u32) != 0x4550 {
+                return false;
+            }
+            let stamp = core::ptr::read_unaligned((base + pe + 8) as *const u32);
+            let image_size = core::ptr::read_unaligned((base + pe + 24 + 56) as *const u32);
+            stamp == 0x6B0DCF48 && image_size == 0x06BBF000
+        }
+    })
+}
+
+/// Verified 2.51 shims and direct addresses for address-library hashes that 2.51 PGO-inlined or renamed.
+fn fallback_251(hash: u32) -> Option<usize> {
+    use core::ffi::c_void;
+    use core::sync::atomic::AtomicI32;
+
+    if !is_build_251() {
+        return None;
+    }
+
+    unsafe extern "C" fn shim_tweakdb_get_251() -> *mut c_void {
+        let base = image_base();
+        let slot = (base + 0x523A528) as *const *mut c_void;
+        let mut p = unsafe { core::ptr::read_volatile(slot) };
+        if p.is_null() {
+            let init: unsafe extern "C" fn() = unsafe { core::mem::transmute(base + 0x157E910) };
+            unsafe { init() };
+            p = unsafe { core::ptr::read_volatile(slot) };
+        }
+        p
+    }
+
+    unsafe extern "C" fn shim_global_func_ctor_251(this: *mut u8, full: u64, short: u64, native: usize) -> *mut u8 {
+        let base = image_base();
+        let base_ctor: unsafe extern "C" fn(*mut u8, u64, u64, u32) -> *mut u8 = unsafe { core::mem::transmute(base + 0x30BE20) };
+        unsafe {
+            base_ctor(this, full, short, 3);
+            *(this as *mut usize) = base + 0x4416F90;
+            let counter = (base + 0x4F41BC4) as *mut u32;
+            let prev = core::ptr::read_volatile(counter);
+            core::ptr::write_volatile(counter, prev + 1);
+            let idx = prev + 0xFF;
+            *((base + 0x4F41E30) as *mut usize).add(idx as usize) = native;
+            *(this.add(0xF0) as *mut u32) = idx;
+        }
+        this
+    }
+
+    unsafe extern "C" fn shim_handle_dec_weak_251(pair: *mut [usize; 2]) {
+        if pair.is_null() {
+            return;
+        }
+        unsafe {
+            let rc = (*pair)[1] as *mut AtomicI32;
+            if rc.is_null() {
+                return;
+            }
+            if (*rc.add(1)).fetch_sub(1, Ordering::AcqRel) == 1 {
+                let free_rc: unsafe extern "C" fn(*mut c_void) = core::mem::transmute(image_base() + 0x28DA70);
+                free_rc(rc.cast());
+                (*pair)[1] = 0;
+            }
+        }
+    }
+
+    unsafe extern "C" fn shim_vault_free_251(storage: *mut c_void, alloc: *mut usize) {
+        if storage.is_null() || alloc.is_null() {
+            return;
+        }
+        unsafe {
+            let ptr = *alloc;
+            if ptr == 0 {
+                return;
+            }
+            let base = image_base();
+            let v = storage as *const usize;
+            if ptr.wrapping_sub(*v.add(6432)) < (*v.add(6433)).wrapping_sub(*v.add(6432)) {
+                let f: unsafe extern "C" fn(*mut c_void, *mut usize) = core::mem::transmute(base + 0x28EA00);
+                f(storage, alloc);
+            } else if ptr.wrapping_sub(*v.add(6581)) < (*v.add(6582)).wrapping_sub(*v.add(6581)) {
+                let f: unsafe extern "C" fn(*mut c_void, *mut usize) = core::mem::transmute(base + 0x28EE60);
+                f((storage as *mut u8).add(52608).cast(), alloc);
+            } else {
+                let f: unsafe extern "C" fn(*mut c_void, *mut usize) = core::mem::transmute(base + 0x28F300);
+                f((storage as *mut u8).add(52800).cast(), alloc);
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct ResourceRequest {
+        path: u64,
+        unk08: u64,
+        unk10: u64,
+        flags: u16,
+        pad1a: [u8; 6],
+        unk20: i32,
+        unk24: i32,
+        unk28: u64,
+    }
+    unsafe extern "C" fn shim_load_by_path_251(loader: *mut u8, out: *mut [usize; 2], path: u64) -> *mut [usize; 2] {
+        let req = ResourceRequest { path, unk08: 0, unk10: 0, flags: 0x0100, pad1a: [0; 6], unk20: -1, unk24: 0, unk28: 0 };
+        let issue: unsafe extern "C" fn(*mut u8, *mut [usize; 2], *const ResourceRequest) -> *mut [usize; 2] =
+            unsafe { core::mem::transmute(image_base() + 0x356500) };
+        unsafe { issue(loader, out, &req) }
+    }
+
+    unsafe extern "C" fn shim_token_cancel_unk38_251(unk38: *mut u8) {
+        if unk38.is_null() {
+            return;
+        }
+        unsafe {
+            let flags = core::ptr::read_volatile((image_base() + 0x4FD3CE8) as *const u32);
+            if (flags & 8) != 0 {
+                return;
+            }
+            if *(unk38.add(136) as *const i64) != -1 && *unk38.add(150) == 0 {
+                let obj = *(unk38.add(56) as *const *mut u8);
+                *unk38.add(150) = 1;
+                if !obj.is_null() {
+                    let vt = *(obj as *const *const usize);
+                    let f: unsafe extern "C" fn(*mut u8) = core::mem::transmute(*vt.add(2));
+                    f(obj);
+                }
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct NoopJob {
+        f: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        data: *mut c_void,
+        name: *const u8,
+        misc: u64,
+    }
+    unsafe extern "C" fn noop_job(_: *mut c_void, _: *mut c_void) {}
+
+    unsafe extern "C" fn shim_job_join_251(dst_handle: *mut usize, src_handle: *const usize) {
+        if dst_handle.is_null() || src_handle.is_null() {
+            return;
+        }
+        unsafe {
+            let src = *src_handle;
+            let dst = *dst_handle;
+            if src == 0 || dst == 0 || *((src + 0x18) as *const u32) == 0 {
+                return;
+            }
+            let base = image_base();
+            let dispatcher = core::ptr::read_volatile((base + 0x4FD3CF8) as *const usize);
+            if dispatcher == 0 {
+                return;
+            }
+            let job = NoopJob { f: noop_job, data: core::ptr::null_mut(), name: core::ptr::null(), misc: 1u64 << 32 };
+            let dispatch: unsafe extern "C" fn(usize, *const NoopJob, u8, usize, usize) -> i32 =
+                core::mem::transmute(base + 0x3810050);
+            dispatch(dispatcher, &job, 3, src, dst);
+        }
+    }
+
+    unsafe extern "C" fn shim_job_internal_acquire_251(_unused: *mut c_void, tag: usize) -> usize {
+        let mut out = 0usize;
+        let acquire: unsafe extern "C" fn(*mut usize, usize) -> *mut usize =
+            unsafe { core::mem::transmute(image_base() + 0x380BF40) };
+        unsafe { acquire(&mut out, tag) };
+        out
+    }
+
+    unsafe extern "C" fn shim_job_queue_sync_wait_251(queue: *mut u8) {
+        if queue.is_null() {
+            return;
+        }
+        let base = image_base();
+        unsafe {
+            let step: unsafe extern "C" fn(*mut u8) = core::mem::transmute(base + 0x380C2A0);
+            step(queue);
+            let counter = *(queue.add(0x10) as *const usize);
+            let dispatcher = core::ptr::read_volatile((base + 0x4FD3CF8) as *const usize);
+            if counter != 0 && dispatcher != 0 {
+                let wait: unsafe extern "C" fn(usize, usize, u32, i32, bool) -> bool =
+                    core::mem::transmute(base + 0x3810460);
+                let flag = *((dispatcher + 1420) as *const u32) < 3;
+                wait(dispatcher, counter, 1, -1, flag);
+            }
+        }
+    }
+
+    unsafe extern "C" fn shim_stack_frame_dtor_251(frame: *mut u8) {
+        if frame.is_null() {
+            return;
+        }
+        let dtor: unsafe extern "C" fn(*mut u8) = unsafe { core::mem::transmute(image_base() + 0x306430) };
+        unsafe { dtor(frame.add(0x68)) };
+    }
+
+    unsafe extern "C" fn shim_weather_state_251(system: *mut u8, out: *mut [usize; 2]) -> *mut [usize; 2] {
+        unsafe {
+            let idx = if *system.add(0x84) != 0 {
+                *(system.add(0x88) as *const u32)
+            } else {
+                *(system.add(0x90) as *const u32)
+            };
+            let get_state: unsafe extern "C" fn(*mut u8, *mut [usize; 2], u32) -> *mut [usize; 2] =
+                core::mem::transmute(image_base() + 0x1757350);
+            get_state(system, out, idx)
+        }
+    }
+
+    unsafe extern "C" fn shim_visual_dissolve_251(component: *mut u8, hidden: bool, reason: u8, mode: u8) -> u8 {
+        if component.is_null() {
+            return 0;
+        }
+        unsafe {
+            let prev = *component.add(300);
+            let mask = 1u8.wrapping_shl(reason as u32);
+            let next = if hidden { prev | mask } else { prev & !mask };
+            *component.add(300) = next;
+            if (*component.add(136) & 2) != 0 {
+                let changed = (prev != 0) != (next != 0);
+                if (changed || mode != 0) && *component.add(308) == 0 {
+                    let vt = *(component as *const *const usize);
+                    let f: unsafe extern "C" fn(*mut u8, bool, u8) -> u8 = core::mem::transmute(*vt.add(624 / 8));
+                    return f(component, hidden, mode);
+                }
+            }
+            (next != 0) as u8
+        }
+    }
+
+    match hash {
+        crate::hashes::JobHandle_dtor => Some(image_base() + 0x380C020),
+        crate::hashes::JobHandle_Join => Some(shim_job_join_251 as *const () as usize),
+        crate::hashes::JobInternalHandle_Acquire => Some(shim_job_internal_acquire_251 as *const () as usize),
+        crate::hashes::JobQueue_SyncWait => Some(shim_job_queue_sync_wait_251 as *const () as usize),
+        crate::hashes::TweakDB_Get => Some(shim_tweakdb_get_251 as *const () as usize),
+        crate::hashes::CGlobalFunction_ctor => Some(shim_global_func_ctor_251 as *const () as usize),
+        crate::hashes::Handle_DecWeakRef | 1073024731 => Some(shim_handle_dec_weak_251 as *const () as usize),
+        crate::hashes::Memory_Vault_Free => Some(shim_vault_free_251 as *const () as usize),
+        crate::hashes::ResourceLoader_IssueLoadingRequestByPath => Some(shim_load_by_path_251 as *const () as usize),
+        crate::hashes::ResourceToken_CancelUnk38 => Some(shim_token_cancel_unk38_251 as *const () as usize),
+        crate::hashes::CStackFrame_dtor => Some(shim_stack_frame_dtor_251 as *const () as usize),
+        2679119876 => Some(shim_weather_state_251 as *const () as usize),
+        3960219843 => Some(shim_visual_dissolve_251 as *const () as usize),
+        _ => None,
+    }
 }
 
 /// The C++ half's resolver (include/Core/PortAddressResolver.hpp): 0 for an unknown hash.

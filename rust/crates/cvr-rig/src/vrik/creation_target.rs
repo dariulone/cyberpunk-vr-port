@@ -1,6 +1,6 @@
 //! VRCreationTarget(entity) -> Bool (formerly src/Lobby/CreationTarget.cpp): the game's character customization dresses
 //! `entity` -- the lobby's figure, an NPC of the player's TPP template -- instead of its own preview puppet; a null entity
-//! gives the game its puppet back. gameuiCharacterCustomizationSystem (2.5, vtable RVA 0x36B6280) applies every option to
+//! gives the game its puppet back. gameuiCharacterCustomizationSystem (2.5, vtable RVA 0x494EAB0) applies every option to
 //! the one puppet it holds as a weak handle at +0x108. Main's mirror editor adds VRMirrorAppearanceOptions (the option
 //! resources loaded from the mirror's double) and VRCustomizationReset (the reset that leaves the double dressed).
 use core::ffi::c_void;
@@ -9,7 +9,7 @@ use red4ext_abi::handle::{Handle, WeakHandle};
 use red4ext_abi::stack::StackFrame;
 use std::sync::Mutex;
 
-const SYSTEM_VTABLE: usize = 0x36B6280;
+const SYSTEM_VTABLE: usize = 0x494EAB0;
 /// WeakHandle: the puppet the options go onto.
 const TARGET: usize = 0x108;
 /// SetCustomizationOptionsResource's native implementation (vtable +0x238; 2.5: 22345D0, 2D8BFB4, 2D8BE88, 2D8BDB0).

@@ -102,7 +102,7 @@ const MAX_INSTANCE_ROWS: usize = MAX_DRAWS as usize * 4;
 const MAX_INSTANCE_BYTES: usize = 8 * 1024 * 1024;
 /// material_binding::LogicalBytes.
 const LOGICAL_BYTES: usize = 292;
-const NODE: u32 = 0x33DDA4;
+const NODE: u32 = 0x33F76D0;
 const CAMERA_BYTES: usize = 848;
 
 // ---- the exports this module defines (formerly the .cpp's)

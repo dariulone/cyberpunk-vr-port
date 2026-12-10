@@ -3,7 +3,7 @@
 //!   1. chained command-list hooks, installed at runtime over whatever already occupies the slots (the plugin's own
 //!      hooks or the driver); they mirror each list's graphics state (the shadows) and, inside a consumer scope,
 //!      append the call to the scope's stream;
-//!   2. the consumer scope, entered from the 0x334CC0 hook (src/Stereo/Grading.cpp): census counting, source
+//!   2. the consumer scope, entered from the 0x34EF0C0 hook (src/Stereo/Grading.cpp): census counting, source
 //!      capture, target skip, target replay (the source's partitions re-issued into the target's list, camera tables
 //!      rebuilt from the engine's shader-visible ring with the target's view descriptors, the target's state restored);
 //!   3. the poll, once per Present: the census window, hook installation;
@@ -1483,7 +1483,7 @@ fn ring_reserve(heap: &HeapInfo, count: u32) -> Option<u32> {
         return None;
     }
     // SAFETY: the engine's ring reservation (non-waiting).
-    let reserve: unsafe extern "C" fn(*mut c_void, u64, u64, *mut c_void) -> u64 = unsafe { core::mem::transmute((base + 0x419DF4) as usize) };
+    let reserve: unsafe extern "C" fn(*mut c_void, u64, u64, *mut c_void) -> u64 = unsafe { core::mem::transmute((base + 0x38D7F90) as usize) };
     let r = unsafe { reserve(ring as *mut c_void, count.into(), 1, core::ptr::null_mut()) };
     if !crate::stage_replay_ring::cvr_srg_ring_reserved(r, count, capacity) {
         add(camera_diag(10), 1);
@@ -2048,7 +2048,7 @@ fn enter(t: &mut Ticket, side: i32, node: u32, arguments: u64, span: u64) -> boo
     if arguments != 0 && read_safe(arguments, &mut args) {
         stage = u64::from_le_bytes(args[16..24].try_into().unwrap()) as u32;
     }
-    if node != 0x33DDA4 || !(0..=1).contains(&side) {
+    if node != 0x33F76D0 || !(0..=1).contains(&side) {
         return false;
     }
     let stage64 = stage.min(63);
@@ -2331,7 +2331,7 @@ fn leave(t: &mut Ticket) {
     log_event(t.frame, t.side as u32, t.stage, t.ordinal, t.kind, t.start, end, t.span_begin, t.span_end);
 }
 pub type ConsumerFn = unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void) -> i64;
-/// Consume: one call of the packet consumer 0x334CC0 counted, captured, skipped or replayed.
+/// Consume: one call of the packet consumer 0x34EF0C0 counted, captured, skipped or replayed.
 ///
 /// # Safety
 /// `forward` is the consumer with the engine's own arguments.
@@ -2345,16 +2345,22 @@ pub unsafe fn consume(side: i32, node: u32, renderer: *mut c_void, arguments: *c
     leave(&mut t);
     result
 }
-/// InstallVrcamPartitions: the 15 bytes at 0x2277A46 (the 2.5 scene builder's worker count, `cmp [rsi+0FA4h], ebx;
-/// mov edi, cs:dword_143C14B50; cmovz edi, ebx`) jump to a check that keeps the worker count when the view's AA mode
-/// is 1 only if the graph is VRCAM's or the scope's (the subview's camera name at [r12-2588h]).
+/// InstallVrcamPartitions: the 16 bytes at 0x343135B (the 2.51 scene builder's worker count,
+/// `cmp dword ptr [rsi+0FA4h], 1; jnz +7; mov ebx, 1; jmp +0Eh`) jump to a check that keeps the full worker
+/// count (at 0x343136B) when the view's AA mode is 1 if the graph is VRCAM's or the scope's
+/// (the subview's camera name at [r12-2588h]).
 pub fn install_vrcam_partitions() -> bool {
     let module = base();
-    let site = module + 0x2277A46;
-    const EXPECTED: [u8; 15] = [0x39, 0x9E, 0xA4, 0x0F, 0x00, 0x00, 0x8B, 0x3D, 0xFE, 0xD0, 0x99, 0x01, 0x0F, 0x44, 0xFB];
-    let mut code_now = [0u8; 15];
+    let site = module + 0x343135B;
+    const EXPECTED: [u8; 16] = [
+        0x83, 0xBE, 0xA4, 0x0F, 0x00, 0x00, 0x01, // cmp dword ptr [rsi+0FA4h], 1
+        0x75, 0x07, // jnz short +7 (0x343136B: full worker count)
+        0xBB, 0x01, 0x00, 0x00, 0x00, // mov ebx, 1
+        0xEB, 0x0E, // jmp short +0Eh (0x3431379: after worker count)
+    ];
+    let mut code_now = [0u8; 16];
     // SAFETY: the executable's own code.
-    unsafe { core::ptr::copy_nonoverlapping(site as *const u8, code_now.as_mut_ptr(), 15) };
+    unsafe { core::ptr::copy_nonoverlapping(site as *const u8, code_now.as_mut_ptr(), 16) };
     if code_now != EXPECTED {
         x::CyberpunkVR_VrcamGbufferPartitionsState.store(2, SeqCst);
         return false;
@@ -2363,20 +2369,20 @@ pub fn install_vrcam_partitions() -> bool {
         x::CyberpunkVR_VrcamGbufferPartitionsState.store(2, SeqCst);
         return false;
     };
-    let workers = (site + 12).wrapping_add(i32::from_le_bytes(code_now[8..12].try_into().unwrap()) as i64 as u64);
     let mut b: Vec<u8> = Vec::with_capacity(128);
     let mov_rax = |b: &mut Vec<u8>, value: u64| {
         b.extend_from_slice(&[0x48, 0xB8]);
         b.extend_from_slice(&value.to_le_bytes());
     };
-    mov_rax(&mut b, workers);
-    b.extend_from_slice(&[0x8B, 0x38]); // mov edi, [rax]
-    b.extend_from_slice(&[0x39, 0x9E, 0xA4, 0x0F, 0x00, 0x00]); // cmp [rsi+0FA4h], ebx
-    b.push(0x75); // jnz done
-    let to_done1 = b.len();
+    b.extend_from_slice(&[0x83, 0xBE, 0xA4, 0x0F, 0x00, 0x00, 0x01]); // cmp dword ptr [rsi+0FA4h], 1
+    b.push(0x75); // jnz full_workers
+    let to_full_non_aa1 = b.len();
     b.push(0);
-    let keys = [core::ptr::addr_of!(x::CyberpunkVR_VrcamGbufferPartitionsKey) as u64, core::ptr::addr_of!(x::CyberpunkVR_OpticsGbufferPartitionsKey) as u64];
-    let mut to_done = [0usize; 2];
+    let keys = [
+        core::ptr::addr_of!(x::CyberpunkVR_VrcamGbufferPartitionsKey) as u64,
+        core::ptr::addr_of!(x::CyberpunkVR_OpticsGbufferPartitionsKey) as u64,
+    ];
+    let mut to_full_key = [0usize; 2];
     for (k, key) in keys.iter().enumerate() {
         mov_rax(&mut b, *key);
         b.extend_from_slice(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
@@ -2385,23 +2391,29 @@ pub fn install_vrcam_partitions() -> bool {
         let to_next = b.len();
         b.push(0);
         b.extend_from_slice(&[0x49, 0x3B, 0x84, 0x24, 0x78, 0xDA, 0xFF, 0xFF]); // cmp rax, [r12-2588h]
-        b.push(0x74); // jz done
-        to_done[k] = b.len();
+        b.push(0x74); // jz full_workers
+        to_full_key[k] = b.len();
         b.push(0);
         b[to_next] = (b.len() - (to_next + 1)) as u8;
     }
-    b.extend_from_slice(&[0x89, 0xDF]); // one: mov edi, ebx
-    b[to_done1] = (b.len() - (to_done1 + 1)) as u8;
-    for at in to_done {
-        b[at] = (b.len() - (at + 1)) as u8;
+    // Not VRCAM/optics with AA mode 1: single worker (ebx = 1) -> jmp 0x3431379 (site + 30).
+    b.extend_from_slice(&[0xBB, 0x01, 0x00, 0x00, 0x00]); // mov ebx, 1
+    b.push(0xE9);
+    let rel_one = (site + 30) as i64 - (code as i64 + b.len() as i64 + 4);
+    b.extend_from_slice(&(rel_one as i32).to_le_bytes());
+    // full_workers: jmp 0x343136B (site + 16).
+    let full_offset = b.len();
+    b[to_full_non_aa1] = (full_offset - (to_full_non_aa1 + 1)) as u8;
+    for at in to_full_key {
+        b[at] = (full_offset - (at + 1)) as u8;
     }
-    b.push(0xE9); // done: jmp past the site
-    let rel = (site + 15) as i64 - (code as i64 + b.len() as i64 + 4);
-    b.extend_from_slice(&(rel as i32).to_le_bytes());
+    b.push(0xE9);
+    let rel_full = (site + 16) as i64 - (code as i64 + b.len() as i64 + 4);
+    b.extend_from_slice(&(rel_full as i32).to_le_bytes());
     // SAFETY: fresh arena memory; then the verified site, which no thread executes during boot.
     unsafe {
         cvr_engine::trampoline::write_code(code, &b);
-        cvr_engine::trampoline::patch_jump(site as usize, 15, code);
+        cvr_engine::trampoline::patch_jump(site as usize, 16, code);
     }
     true
 }

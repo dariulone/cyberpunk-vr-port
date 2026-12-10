@@ -9,7 +9,7 @@
 // write of the VR muzzle into the crosshair targeting cache. The bullet was found -- it is the
 // PhysicalRay evaluator below, and the projectile launch slot in Natives/OrientationProvider.cpp --
 // and the rest stayed installed at boot as instrumentation, or as levers behind switches nobody set.
-// Not harmless: the targeting cache (+0x350 of the cache at this+0x30CC8 of the update at 0x19C75C)
+// Not harmless: the targeting cache (+0x350 of the cache at this+0x30CC8 of the update at 0x24F79A0)
 // is read by every look-at query, not only by the shot, so its origin moved to the muzzle made
 // interaction prompts disappear -- q303's suit duffle had no Take/Equip, Jackie's ofrenda items
 // neither (found by a tester, 2026-10-17). The muzzle no longer writes that cache.
@@ -18,9 +18,9 @@
 //
 //   PhysicalRay   gameEffectObjectProvider_PhysicalRay::Execute's origin and forward: bullets from the
 //                 muzzle, along the barrel, and the hitscan hand recoil. The shot path itself.
-//   0x21297C      a transform copy the camera pose bookkeeping (Camera/PoseIdentity) follows across;
+//   0x5E3530      a transform copy the camera pose bookkeeping (Camera/PoseIdentity) follows across;
 //                 installed here because this family owned the address first.
-//   0x19C75C      the targeting update, for one thing only: re-aiming the targeting at the device
+//   0x24F79A0      the targeting update, for one thing only: re-aiming the targeting at the device
 //                 camera the player looks through, after the engine's own update (Camera/TakeoverTargeting).
 //
 // The ABI is Anim/WeaponAimState.hpp; what anything outside calls is declared in Anim/WeaponAim.hpp.
@@ -96,7 +96,7 @@ extern "C" bool cvr_cpp_xr_session_running();
 // ------------------------------------------------------------------------------------------------
 
 // ============================================================================
-// TARGETING UPDATE @0x19C75C, per frame (this = rcx). The original refreshes the
+// TARGETING UPDATE @0x24F79A0, per frame (this = rcx). The original refreshes the
 // cache first. Device takeover and the head-gaze direction are applied afterward.
 // ============================================================================
 typedef void* (*WaTargetingUpdateFn)(void*, void*, void*, void*);
@@ -124,7 +124,7 @@ extern "C" void* Hooked_WaTargetingUpdate(void* rcx, void* rdx, void* r8, void* 
 }
 
 // ============================================================================
-// POSE COPY @0x21297C (dest = rcx, source = rdx). The camera pose bookkeeping follows a pose it
+// POSE COPY @0x5E3530 (dest = rcx, source = rdx). The camera pose bookkeeping follows a pose it
 // knows from the source address to the destination.
 // ============================================================================
 typedef void* (*WaPoseCopyFn)(void*, void*, void*, void*);
@@ -238,7 +238,7 @@ extern "C" volatile float g_lastLocateQuat[4];
 // forward and range in the same table (registrar sub_140824108, entry 148, type Bool). Our two
 // patched callsites are handed that container in rdx.
 //
-// The container, read out of blackboard vtable +0x108 (RVA 0x276368) and verified live:
+// The container, read out of blackboard vtable +0x108 (RVA 0x19F0990) and verified live:
 //     keys  = *(uint64_t**)(bb + 0x48)     CName array, searched linearly
 //     count = *(uint32_t*)(bb + 0x54)
 //     vals  = *(uint8_t**)(bb + 0x58)      24 bytes per entry
@@ -274,11 +274,11 @@ extern "C" volatile float g_lastLocateQuat[4];
 // absent field, a torn count -- falls out as "not ours", which leaves the shot vanilla.
 static constexpr uint64_t kWaPlayerOwnedWeaponCName = 0x8CB4C0891BD255EDull;  // FNV1a64
 static constexpr uint64_t kWaWeaponItemRecordCName  = 0x8DBDD9257C33612Full;  // FNV1a64
-// The blackboard's typed Vector4 setter, sub_140475078 (blackboard, &key, &value, flag): the one the
+// The blackboard's typed Vector4 setter, sub_141A04580 (blackboard, &key, &value, flag): the one the
 // PhysicalRay family itself calls (sub_14084CFC8) to publish "position" and "forward", the keys the
 // impact consumers read back through sub_1401208D8 (sub_14084CD94, sub_140D17100). Refused if a game
 // update moved it.
-static constexpr uintptr_t kWaSharedVector4SetRva   = 0x475078;
+static constexpr uintptr_t kWaSharedVector4SetRva   = 0x1A04580;
 static constexpr uint8_t kWaSharedVector4SetBytes[] = {0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x08};
 // The shot's "position" and "forward" (EffectSharedData), plain name hashes like the two keys above.
 // NOT the entries sub_14084CFC8 publishes: the key table it uses at 0x143472650/+8 resolves live to

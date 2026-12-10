@@ -105,7 +105,7 @@ foreach ($n in @("tweakdbstr.kark", "usedhashes.kark", "LICENSE.txt")) {
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\sight_reflex_ps.dxil") "sight PS") "red4ext\plugins\cyberpunkvrport\shaders\CyberpunkVR_SightPs.dxil"
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\sight_reflex_vs.dxil") "sight VS") "red4ext\plugins\cyberpunkvrport\shaders\CyberpunkVR_SightVs.dxil"
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\sight_reflex_ps_scope.dxil") "sight PS scope variant") "red4ext\plugins\cyberpunkvrport\shaders\CyberpunkVR_SightPsScope.dxil"
-foreach ($variant in @('649567EB5A039A01', '372EEC30C414B67A')) {
+foreach ($variant in @('B4D6A890CEFEB6E6', 'D9444136EBDC3DD1')) {
     Add-File (Need (Join-Path $RepoRoot "src\Shaders\scope_glass_$variant.dxil") "scope glass PS $variant") "red4ext\plugins\cyberpunkvrport\shaders\CyberpunkVR_ScopeGlass_$variant.dxil"
 }
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\lens_velocity_ps.dxil") "lens velocity PS") "red4ext\plugins\cyberpunkvrport\shaders\CyberpunkVR_LensVelocityPs.dxil"
@@ -119,24 +119,40 @@ Add-File (Need (Join-Path $RepoRoot "src\Shaders\camera_source_resolve_cs.dxil")
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\vision_highlight_cs.dxil") "outline CS") "red4ext\plugins\cyberpunkvrport\shaders\CyberpunkVR_VisionCs.dxil"
 # The volumetric-fog twins for the asymmetric projection, by engine shader hash. Missing ones leave the
 # fog ignoring the projection's shift -- shafts in the wrong place, blocky haze -- so all three are required.
-foreach ($hash in @('3bec9b299e5c0610', '601954c7c7c00b49', 'b098a198a7565e1d', 'f60d19af775ca034')) {
+foreach ($hash in @('22bbb7b4da6f81fa', '3d42f3c938ca8f68', '87e898b12dbb807a', 'de8a5b4e964470a2')) {
     Add-File (Need (Join-Path $RepoRoot "src\Shaders\asym_fog\$hash.dxil") "volumetric fog shift twin $hash") "red4ext\plugins\cyberpunkvrport\shaders\asym\$hash.dxil"
 }
 # The screen-space and planar reflection twins, same reason: without them reflections are traced from the
 # wrong points. One per SSR quality's trace (tools/asym_tests/asym_ssr_shaders.py); the traces and the clear of
 # the tiles without coarse hits (c36da...) also merge the two eyes' reflections (Render/SsrWideMerge.cpp).
-foreach ($hash in @('842ab722bfe403cd', 'b86f8871454997e6', 'c827b32cf54f25fb', '8661cc86756e2ecc', '07c867b70fba5da4', 'acaedc11005a92d0', '5e01aaacc7c617d2', 'e5741046a837b9cc')) {
+foreach ($hash in @('295be0a35f1c0e1e', '4a9d608e972b9bcc', '506cb7760c1bbf74', '5d31858a190266e7', '6400b9e5d8660cec', '7fd5afac782514d0', 'c754b6136a31c3cf', 'cb4bd9bfac1b636f', 'cd8a499553e5dc2c', 'e634d60535043aa0')) {
     Add-File (Need (Join-Path $RepoRoot "src\Shaders\asym_ssr\$hash.dxil") "SSR shift twin $hash") "red4ext\plugins\cyberpunkvrport\shaders\asym_ssr\$hash.dxil"
 }
 # The shadow-mask twin: merges the two eyes' sun contact shadows as one wide display (Render/SsrWideMerge.cpp).
-Add-File (Need (Join-Path $RepoRoot "src\Shaders\asym_shadow\753b3bed8df87d53.dxil") "shadow-mask wide-merge twin") "red4ext\plugins\cyberpunkvrport\shaders\asym_shadow\753b3bed8df87d53.dxil"
+Add-File (Need (Join-Path $RepoRoot "src\Shaders\asym_shadow\7d99fd84941ff6af.dxil") "shadow-mask wide-merge twin") "red4ext\plugins\cyberpunkvrport\shaders\asym_shadow\7d99fd84941ff6af.dxil"
 # The material view-direction twins (tools/asym_tests/view_dir_shaders.py): screens and holograms whose parallax
 # layers and facing terms used the camera's forward axis take the pixel's own view ray (Render/HiddenAreaShaders.cpp).
 Get-ChildItem (Join-Path $RepoRoot "src\Shaders\view_dir") -Filter *.dxil | ForEach-Object { Add-File $_.FullName "red4ext\plugins\cyberpunkvrport\shaders\view_dir\$($_.Name)" }
 # The cone-AO twins: without them the occlusion in corners differs between the eyes; the traces also merge the
 # two eyes' AO at their inner edges (Render/SsrWideMerge.cpp, kConeAo).
-foreach ($hash in @('33f28d9a0e7a8352', '1cbc87916ec8e03c', '1381eb9e608485d7', '059246fd5e64ea98')) {
+foreach ($hash in @('3f10801f9e10a7be', '518f4a6989d69d48', '5db38c7dc720cd09', 'bd244a4f6c553a6d')) {
     Add-File (Need (Join-Path $RepoRoot "src\Shaders\asym_ao\$hash.dxil") "cone-AO shift twin $hash") "red4ext\plugins\cyberpunkvrport\shaders\asym_ao\$hash.dxil"
+}
+# Engine-stereo SSR / cone-AO twins without the wide merge (bound in place of asym_ssr / asym_ao under engine stereo).
+foreach ($set in @(@('asym_ssr_es', 7), @('asym_ao_es', 3))) {
+    $dir = $set[0]; $min = $set[1]
+    $twins = @(Get-ChildItem -LiteralPath (Need (Join-Path $RepoRoot "src\Shaders\$dir") "engine-stereo $dir twins") -Filter *.dxil)
+    if ($twins.Count -lt $min) { throw "engine-stereo $dir twins: $($twins.Count) of $min in src\Shaders\$dir" }
+    foreach ($twin in $twins) {
+        Add-File $twin.FullName "red4ext\plugins\cyberpunkvrport\shaders\$dir\$($twin.Name)"
+    }
+}
+# Engine-stereo side-by-side hidden-area twins (HAM2, tools/hidden_area_tests/ham_es_shaders.py).
+$hamEsDir = Need (Join-Path $RepoRoot "src\Shaders\hidden_area_es") "engine-stereo hidden-area twins"
+$hamEsTwins = @(Get-ChildItem -LiteralPath $hamEsDir -Recurse -File -Filter *.dxil)
+if ($hamEsTwins.Count -lt 116) { throw "engine-stereo hidden-area twins: $($hamEsTwins.Count) of 116 in src\Shaders\hidden_area_es" }
+foreach ($twin in $hamEsTwins) {
+    Add-File $twin.FullName ("red4ext\plugins\cyberpunkvrport\shaders\hidden_area_es\" + $twin.FullName.Substring($hamEsDir.Length + 1))
 }
 # The particle-facing vertex twins, one per particle vertex shader in the game's cache that lays sprites out
 # along the camera's axes (tools/asym_tests/particle_facing_shaders.py): without them smoke and steam turn
@@ -148,12 +164,12 @@ foreach ($twin in $particleTwins) {
 }
 # The auto-exposure twins (tools/asym_tests/asym_expo_shaders.py): the luminance image metered around the view
 # centre, and the slower adaptation.
-foreach ($name in @("1a6a7c32da1959d6.dxil", "d1b593e255bfcb11.dxil")) {
+foreach ($name in @("1a6a7c32da1959d6.dxil", "b04c1690978f7704.dxil")) {
     Add-File (Need (Join-Path $RepoRoot "src\Shaders\asym_expo\$name") "auto-exposure twin $name") "red4ext\plugins\cyberpunkvrport\shaders\asym_expo\$name"
 }
 # The screen-effect twin (tools/asym_tests/screen_fx_shaders.py): the Sandevistan's look without its radial smear
 # and block tearing around each eye's screen middle.
-Add-File (Need (Join-Path $RepoRoot "src\Shaders\screen_fx\6924aa01ad878186.dxil") "Sandevistan screen-effect twin") "red4ext\plugins\cyberpunkvrport\shaders\screen_fx\6924aa01ad878186.dxil"
+Add-File (Need (Join-Path $RepoRoot "src\Shaders\screen_fx\87bbe44c4efac94e.dxil") "Sandevistan screen-effect twin") "red4ext\plugins\cyberpunkvrport\shaders\screen_fx\87bbe44c4efac94e.dxil"
 # The merged tiled-light twins (tools/asym_tests/stereo_light_merge_shaders.py): both eyes' tiles lit in the left
 # eye's dispatch (CyberpunkVR_StereoLightMergePatch).
 Get-ChildItem -LiteralPath (Need (Join-Path $RepoRoot "src\Shaders\stereo_light_merge") "merged tiled-light twins") -Filter *.dxil |
@@ -185,17 +201,19 @@ foreach ($twin in $rtTwins) {
 # The engine-stereo eye twins (tools/asym_tests/stereo_eye_shaders.py): the volumetric clouds (both qualities of the
 # march) look up the fog in front of a cloud in the pixel's own eye, not the dispatch camera's; the underwater volume
 # (4145873fbf34bf87, one draw over both eyes) rebuilds its world position with the pixel's eye, not the frame camera.
-foreach ($hash in @('8a6c46c528ce5160', 'c944329b340f33c2', '4145873fbf34bf87')) {
-    Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_eye\$hash.dxil") "engine-stereo eye twin $hash") "red4ext\plugins\cyberpunkvrport\shaders\stereo_eye\$hash.dxil"
+$eyeTwins = @(Get-ChildItem -LiteralPath (Need (Join-Path $RepoRoot "src\Shaders\stereo_eye") "engine-stereo eye twins") -Filter *.dxil)
+if ($eyeTwins.Count -lt 75) { throw "engine-stereo eye twins: $($eyeTwins.Count) of 75 in src\Shaders\stereo_eye" }
+foreach ($twin in $eyeTwins) {
+    Add-File $twin.FullName "red4ext\plugins\cyberpunkvrport\shaders\stereo_eye\$($twin.Name)"
 }
 # First stereo bloom downsample; enabled separately from the other stereo patches.
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_bloom\83848f96b80814d5.dxil") "stereo bloom prefilter") "red4ext\plugins\cyberpunkvrport\shaders\stereo_bloom\83848f96b80814d5.dxil"
 # Shared particle-lighting allocation: visibility in either eye is sufficient.
-Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_particle_lighting\e4c84ae0e5616f91.dxil") "stereo particle-lighting allocator") "red4ext\plugins\cyberpunkvrport\shaders\stereo_particle_lighting\e4c84ae0e5616f91.dxil"
+Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_particle_lighting\106f7eabf46d2ee7.dxil") "stereo particle-lighting allocator") "red4ext\plugins\cyberpunkvrport\shaders\stereo_particle_lighting\106f7eabf46d2ee7.dxil"
 # Clustered-light bounds agree with the per-eye projection used by their planes.
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_light_cull\37851ec24d58e673.dxil") "stereo light-culling twin") "red4ext\plugins\cyberpunkvrport\shaders\stereo_light_cull\37851ec24d58e673.dxil"
 # Distant lights query each eye's HiZ rectangle with its own projection.
-Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_distant_light\6a1544708bf0067e.dxil") "stereo distant-light culler") "red4ext\plugins\cyberpunkvrport\shaders\stereo_distant_light\6a1544708bf0067e.dxil"
+Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_distant_light\b1b3bbb47d9d5778.dxil") "stereo distant-light culler") "red4ext\plugins\cyberpunkvrport\shaders\stereo_distant_light\b1b3bbb47d9d5778.dxil"
 # Clustered probe/decal bounds and the ambient pass's tile probe mask, per-eye like the lights.
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_probe_cull\355ba40185eeae65.dxil") "stereo probe-culling twin") "red4ext\plugins\cyberpunkvrport\shaders\stereo_probe_cull\355ba40185eeae65.dxil"
 

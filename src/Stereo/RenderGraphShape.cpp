@@ -1,7 +1,7 @@
 // RenderGraphShape -- research probe: the shape of each render graph the engine runs.
 //
-// sub_1403E8F58(owner, graph, _, args, done) runs a view's compiled render graph: one RunRenderJob per
-// node (sub_14032D60C), each job's prerequisites wired from the graph's edges (sub_1408EA1C8). A node
+// sub_14343E5A0(owner, graph, _, args, done) runs a view's compiled render graph: one RunRenderJob per
+// node (sub_14343E2E0), each job's prerequisites wired from the graph's edges (sub_14343E0F0). A node
 // record is 48 bytes at graph+24 (listed through the DWORD indices at graph+40, count graph+16): +0 its
 // job index, +16 the node. An edge record is 24 bytes at graph+72 (indices graph+88, count graph+64):
 // +4 nonzero = not a dependency, +8 / +12 the records of the node before and the node after.
@@ -54,7 +54,7 @@ namespace {
 
 using GraphRunFn = int64_t (*)(int64_t*, uint8_t*, int64_t, int64_t, int64_t);
 GraphRunFn g_orig_graph_run = nullptr;
-constexpr uintptr_t GRAPH_RUN_RVA = 0x3E8F58;
+constexpr uintptr_t GRAPH_RUN_RVA = 0x343E5A0;
 SRWLOCK g_lock = SRWLOCK_INIT;
 
 bool Wanted() { return GetEnvironmentVariableW(L"CVR_GRAPH_SHAPE", nullptr, 0) != 0; }
@@ -145,7 +145,7 @@ int64_t Detour_GraphRun(int64_t* owner, uint8_t* graph, int64_t a3, int64_t args
 
 }  // namespace
 
-CVR_DETOUR_IF("[graph-shape] render graph run sub_1403E8F58", GRAPH_RUN_RVA, Detour_GraphRun, g_orig_graph_run, Wanted)
+CVR_DETOUR_IF("[graph-shape] render graph run sub_14343E5A0", GRAPH_RUN_RVA, Detour_GraphRun, g_orig_graph_run, Wanted)
 
 }  // namespace detail
 }  // namespace cvr

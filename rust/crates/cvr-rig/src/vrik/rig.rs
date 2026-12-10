@@ -10,10 +10,153 @@ use crate::ladder;
 use crate::math::{cross3, dot3, norm3, quat_conj, quat_from_to, quat_mul, quat_norm, quat_rotate_vec};
 use crate::skeleton::{equal_bone_name, forearm_twist_slot, is_primary_spine, is_rig_control, spine_flex, starts_bone_name};
 use crate::skeleton::{CHEST_RETRACTION, NECK_FLEX, UPPER_NECK_FLEX};
-use cvr_body::cmath::{cos, sin, sqrt};
+use cvr_body::cmath::{clamp, cos, sin, sqrt};
 use cvr_camera::anchor::{av, neck_camera_eye_offset, neck_camera_offset, AnchorVector};
 use core::ffi::{c_char, CStr};
 use std::fmt::Write as _;
+
+/// Vertical height shortening (metres) applied proportionally across the legs and primary spine so V's
+/// shortened avatar keeps the exact +10 cm camera-above-eyes clearance in `cvr_camera::anchor::neck_camera_offset`
+/// while lowering VR eye height by 5 cm to better align with standing NPCs.
+pub const BODY_HEIGHT_COMPENSATION_M: f32 = 0.05;
+
+/// Diagnostic snapshot of the active proportional body-height shortening and resulting neutral camera/eye heights.
+pub fn body_height_diag() -> String {
+    unsafe {
+        let _lock = NECK_MOUNT_LOCK.lock();
+        let vr_cam_z = if s_referenceCameraValid && s_neckMountValid {
+            s_referenceCameraHeight + s_neckMount.z
+        } else {
+            f32::NAN
+        };
+        format!(
+            "valid={} scale={:.4} hips_drop={:.4} helpers={} refCamZ={:.4} neutralEyeZ={:.4} mount=({:.4},{:.4},{:.4}) vrCamZ={:.4} active={} applied={:.4}",
+            s_bodyHeightValid,
+            s_bodyHeightScale,
+            s_bodyHipsDrop,
+            s_legHeightHelperCount,
+            s_referenceCameraHeight,
+            s_neutralEyeModel[2],
+            s_neckMount.x,
+            s_neckMount.y,
+            s_neckMount.z,
+            vr_cam_z,
+            s_heightLegsActive,
+            s_heightLegScaleApplied,
+        )
+    }
+}
+
+/// Evaluate the rig's neutral posture into `s_neutralPos`/`s_neutralRot`, optionally shortening the leg and
+/// primary-spine segment translations by `body_scale` and lowering `Hips` by `hips_drop`.
+unsafe fn eval_neutral_posture(reference_count: i32, head: i32, body_scale: f32, hips_drop: f32) {
+    s_neutralPos = [[0.0; 3]; MAX_BONES];
+    s_neutralRot = [[0.0; 4]; MAX_BONES];
+    let (np, nr) = (&mut s_neutralPos, &mut s_neutralRot);
+    let scale_on = (1.0 - body_scale).abs() > 1e-5;
+    for i in 0..reference_count {
+        let iu = i as usize;
+        if !s_referenceValid[iu] {
+            continue;
+        }
+        let parent = g_VRBoneParent[iu] as i32;
+        let mut local_p = s_referenceLocalPos[iu];
+        if scale_on {
+            if i == g_VRLeftLegIdx || i == g_VRRightLegIdx || i == g_VRLeftFootIdx || i == g_VRRightFootIdx {
+                for k in 0..3 {
+                    local_p[k] *= body_scale;
+                }
+            } else {
+                let mut c = 0;
+                while c < g_VRSpineCount && c < 8 {
+                    if g_VRSpineIdx[c as usize] == i {
+                        for k in 0..3 {
+                            local_p[k] *= body_scale;
+                        }
+                        break;
+                    }
+                    c += 1;
+                }
+            }
+        }
+        if parent >= 0 {
+            let pu = parent as usize;
+            np[iu] = quat_rotate_vec(&nr[pu], &local_p);
+            for k in 0..3 {
+                np[iu][k] += np[pu][k];
+            }
+            nr[iu] = quat_mul(&nr[pu], &s_referenceLocalRot[iu]);
+        } else {
+            np[iu] = local_p;
+            nr[iu] = s_referenceLocalRot[iu];
+        }
+        if i == g_VRHipsIdx && hips_drop != 0.0 {
+            np[iu][2] -= hips_drop;
+        }
+        let mut flex = 0.0f32;
+        let mut over = false;
+        let mut c = 0;
+        while c < g_VRSpineCount && c < 8 {
+            if g_VRSpineIdx[c as usize] == i {
+                flex = spine_flex(c, g_VRSpineCount);
+                over = true;
+                if c == g_VRSpineCount - 1 {
+                    np[iu][1] -= CHEST_RETRACTION;
+                }
+            }
+            c += 1;
+        }
+        if i == g_VRNeckIdx {
+            flex = NECK_FLEX;
+            over = true;
+        }
+        if i == g_VRNeck1Idx {
+            flex = UPPER_NECK_FLEX;
+            over = true;
+        }
+        if i == head {
+            flex = 0.0;
+            over = true;
+        }
+        if over {
+            let bend = [sin(flex * 0.5), 0.0, 0.0, cos(flex * 0.5)];
+            nr[iu] = quat_mul(&bend, &s_referenceModelRot[iu]);
+        }
+    }
+}
+
+/// Snapshot of live player FK bone model-space heights (`Hips`, `LeftFoot`, `RightFoot`, `Spine3`, `Neck1`, `Head`)
+/// read consistently under `g_VRFKSnapSeq`, plus the player entity world Z.
+pub fn live_body_height_fk() -> Option<([f32; 6], f32)> {
+    unsafe {
+        let count = g_VRFKSnapCount;
+        if count <= 0 {
+            return None;
+        }
+        let chest = if g_VRSpineCount > 0 { g_VRSpineIdx[(g_VRSpineCount - 1).min(7) as usize] } else { -1 };
+        let neck = if g_VRNeck1Idx >= 0 { g_VRNeck1Idx } else { g_VRNeckIdx };
+        let idxs = [g_VRHipsIdx, g_VRLeftFootIdx, g_VRRightFootIdx, chest, neck, g_VRHeadBoneIdx];
+        for _ in 0..8 {
+            let s1 = super::shared_globals::g_VRFKSnapSeq.load(core::sync::atomic::Ordering::Acquire);
+            if s1 & 1 != 0 {
+                continue;
+            }
+            let mut zs = [f32::NAN; 6];
+            for (slot, &b) in idxs.iter().enumerate() {
+                if b >= 0 && b < count && b < MAXB {
+                    zs[slot] = g_VRFKSnapPos[b as usize][2];
+                }
+            }
+            let ez = if g_VRFKSnapEntityValid != 0 { g_VRFKSnapEntityPos[2] } else { f32::NAN };
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            let s2 = super::shared_globals::g_VRFKSnapSeq.load(core::sync::atomic::Ordering::Acquire);
+            if s1 == s2 {
+                return Some((zs, ez));
+            }
+        }
+        None
+    }
+}
 
 // ---- the helpers, by name, for the C++ half (Anim/VrikHook.hpp, Anim/CharacterRig.hpp). Pointer for pointer as the
 // ---- C++ wrote them: an output that is also an input is read and written in the same order.
@@ -737,6 +880,14 @@ pub unsafe extern "C" fn VRIK_ConfigureRigPolicy(
     g_VRShadowSource = [-1; MAX_BONES];
     s_bendLegShadowSource = [-1; MAX_BONES];
     s_bendLegOwned = [false; MAX_BONES];
+    s_bodyHeightScale = 1.0;
+    s_bodyHipsDrop = 0.0;
+    s_bodyHeightValid = false;
+    s_heightLegsActive = false;
+    s_heightLegScaleApplied = 1.0;
+    s_legHeightHelperCount = 0;
+    s_heightLegRestore = [HeightLegRestore::ZERO; 8];
+    s_heightLegRestoreCursor = 0;
     s_referenceValid = [false; MAX_BONES];
     g_VRHeadReferenceValid = false;
     g_solveCacheN = 0;
@@ -850,56 +1001,69 @@ pub unsafe extern "C" fn VRIK_ConfigureRigPolicy(
             }
         }
     }
-    s_neutralPos = [[0.0; 3]; MAX_BONES];
-    s_neutralRot = [[0.0; 4]; MAX_BONES];
-    let (np, nr) = (&mut s_neutralPos, &mut s_neutralRot);
-    for i in 0..reference_count {
-        let iu = i as usize;
-        if !s_referenceValid[iu] {
-            continue;
-        }
-        let parent = g_VRBoneParent[iu] as i32;
-        if parent >= 0 {
-            let pu = parent as usize;
-            np[iu] = quat_rotate_vec(&nr[pu], &s_referenceLocalPos[iu]);
-            for k in 0..3 {
-                np[iu][k] += np[pu][k];
-            }
-            nr[iu] = quat_mul(&nr[pu], &s_referenceLocalRot[iu]);
-        } else {
-            np[iu] = s_referenceLocalPos[iu];
-            nr[iu] = s_referenceLocalRot[iu];
-        }
-        let mut flex = 0.0f32;
-        let mut over = false;
-        let mut c = 0;
-        while c < g_VRSpineCount && c < 8 {
-            if g_VRSpineIdx[c as usize] == i {
-                flex = spine_flex(c, g_VRSpineCount);
-                over = true;
-                if c == g_VRSpineCount - 1 {
-                    np[iu][1] -= CHEST_RETRACTION;
+    // Pass 1: unscaled neutral posture to measure the exact vertical leg and spine spans of this rig.
+    eval_neutral_posture(reference_count, head, 1.0, 0.0);
+    let hips_b = g_VRHipsIdx;
+    let last_spine = if g_VRSpineCount > 0 { g_VRSpineIdx[(g_VRSpineCount - 1).min(7) as usize] } else { -1 };
+    let valid_b = |b: i32| b >= 0 && b < reference_count && s_referenceValid[b as usize];
+    if BODY_HEIGHT_COMPENSATION_M > 1e-4
+        && valid_b(hips_b)
+        && valid_b(last_spine)
+        && valid_b(g_VRLeftUpLegIdx)
+        && valid_b(g_VRRightUpLegIdx)
+        && valid_b(g_VRLeftLegIdx)
+        && valid_b(g_VRRightLegIdx)
+        && valid_b(g_VRLeftFootIdx)
+        && valid_b(g_VRRightFootIdx)
+    {
+        let np = &s_neutralPos;
+        let leg_span = 0.5
+            * ((np[g_VRLeftUpLegIdx as usize][2] - np[g_VRLeftFootIdx as usize][2])
+                + (np[g_VRRightUpLegIdx as usize][2] - np[g_VRRightFootIdx as usize][2]));
+        let spine_span = np[last_spine as usize][2] - np[hips_b as usize][2];
+        let total_span = leg_span + spine_span;
+        if leg_span > 0.3 && spine_span > 0.15 && total_span > BODY_HEIGHT_COMPENSATION_M + 0.3 {
+            let scale = clamp((total_span - BODY_HEIGHT_COMPENSATION_M) / total_span, 0.85, 1.0);
+            s_bodyHeightScale = scale;
+            s_bodyHipsDrop = leg_span * (1.0 - scale);
+            s_bodyHeightValid = true;
+            // Collect axial thigh/calf skin helper bones (twists and muscles) so their radial thickness stays intact
+            // while their axial position tracks the shortened thigh/shin length.
+            let segments = [
+                (g_VRLeftUpLegIdx, g_VRLeftLegIdx),
+                (g_VRRightUpLegIdx, g_VRRightLegIdx),
+                (g_VRLeftLegIdx, g_VRLeftFootIdx),
+                (g_VRRightLegIdx, g_VRRightFootIdx),
+            ];
+            for (seg_parent, seg_child) in segments {
+                let mut axis = s_referenceLocalPos[seg_child as usize];
+                let seg_len = norm3(&mut axis);
+                if !(seg_len > 0.05) {
+                    continue;
+                }
+                for i in 0..reference_count {
+                    if i == seg_child || !s_referenceValid[i as usize] || g_VRBoneParent[i as usize] as i32 != seg_parent {
+                        continue;
+                    }
+                    if let Some(nm) = name(names, i) {
+                        if is_rig_control(nm) || starts_bone_name(nm, b"shadow_") {
+                            continue;
+                        }
+                    }
+                    let along = dot3(&s_referenceLocalPos[i as usize], &axis);
+                    if along > 0.02 && along < seg_len + 0.05 && s_legHeightHelperCount < s_legHeightHelpers.len() {
+                        s_legHeightHelpers[s_legHeightHelperCount] = LegHeightHelper { bone: i, axis, along };
+                        s_legHeightHelperCount += 1;
+                    }
                 }
             }
-            c += 1;
-        }
-        if i == g_VRNeckIdx {
-            flex = NECK_FLEX;
-            over = true;
-        }
-        if i == g_VRNeck1Idx {
-            flex = UPPER_NECK_FLEX;
-            over = true;
-        }
-        if i == head {
-            flex = 0.0;
-            over = true;
-        }
-        if over {
-            let bend = [sin(flex * 0.5), 0.0, 0.0, cos(flex * 0.5)];
-            nr[iu] = quat_mul(&bend, &s_referenceModelRot[iu]);
+            // Pass 2: shortened neutral posture so s_neutralEyeModel and s_neckMount reflect the -5 cm body while
+            // s_referenceLocalPos / s_referenceModelPos / s_fbtReference remain pure reference geometry.
+            eval_neutral_posture(reference_count, head, s_bodyHeightScale, s_bodyHipsDrop);
         }
     }
+    let np = &s_neutralPos;
+    let nr = &s_neutralRot;
     let neck = if g_VRNeck1Idx >= 0 { g_VRNeck1Idx } else { g_VRNeckIdx };
     s_referenceCameraValid = camera >= 0 && camera < reference_count && s_referenceValid[camera as usize];
     s_referenceCameraHeight = if s_referenceCameraValid { s_referenceModelPos[camera as usize][2] } else { 0.0 };

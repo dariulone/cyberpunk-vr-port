@@ -56,7 +56,7 @@ __declspec(dllexport) std::atomic<float> CyberpunkVR_HiddenAreaRadius{115.0f};
 #if CVR_RUST_VRIK
 // Defined in Rust: rust/crates/cvr-render/src/used_moved_exports_rest.rs.
 #else
-__declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_HiddenAreaNode{0xA00830};
+__declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_HiddenAreaNode{0x3532750};
 // 1 = record every distinct native depth clear into CyberpunkVR_HiddenAreaClearLog.
 __declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_HiddenAreaLog{0};
 #endif
@@ -178,7 +178,7 @@ int SceneSide(const ID3D12Resource* resource,int side) {
 // G-buffer nodes that take the scene depth back into DEPTH_WRITE: SetRenderTargetsGBuffer and
 // SetRenderTargetsGBufferWithVelocityBuffer. Forward and sky phases keep the far plane, so the sky
 // still fills the hidden cells and no stale colour stays there for bloom to spread.
-bool GBufferNode(uint32_t node){return node==0xA00830 || node==0xB2A87C;}
+bool GBufferNode(uint32_t node){return node==0x3532750 || node==0x3532E30;}
 DXGI_FORMAT DsvFormat(DXGI_FORMAT f) {
     switch(f) {
     case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;

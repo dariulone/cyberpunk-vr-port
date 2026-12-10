@@ -35,7 +35,7 @@ bool OriginCompatible(){
     uint64_t hash=14695981039346656037ull;for(auto byte:bytes)hash=(hash^byte)*1099511628211ull;
     valid=valid && hash==0xCF41106E47A35853ull;
     std::array<uint8_t,0x168> caller{};copied=0;
-    valid=valid && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(base+0x3353D8),caller.data(),caller.size(),&copied) && copied==caller.size();
+    valid=valid && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(base+0x34EF9E0),caller.data(),caller.size(),&copied) && copied==caller.size();
     hash=14695981039346656037ull;for(auto byte:caller)hash=(hash^byte)*1099511628211ull;
     valid=valid && hash==0xB1E1FF97629AB0DAull;CvrNativeDrawExpectedCaller=valid?base+0x335496:0;
 #endif

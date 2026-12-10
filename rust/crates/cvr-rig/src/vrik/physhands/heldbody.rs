@@ -8,13 +8,13 @@
 //! HOW THE PICTURE GETS THERE, read in the 2.5 exe. Loose props are worldInstancedDestructibleMeshNodeInstance. Each has a
 //! listener at +0x100, registered with the physics system (at 0x143BFCDD0) in the table at +0x222018, by the low 16 bits
 //! of the proxy id; its pose records are at +0x1A2018, {records, count}, 64 bytes each: position as a 32-bit fixed point
-//! number at +0, quaternion at +0x10. sub_1405C3454(instance, span of records, count) turns those into one transform per
+//! number at +0, quaternion at +0x10. sub_1417FC450(instance, span of records, count) turns those into one transform per
 //! instance and sends them to the render proxy. It keeps nothing of them and reads the span only, so what is in the span
 //! is what is drawn, and nobody else sees it.
 //!   1. A detour on that function gives it a copy of the span with the carried instance changed, so the engine's own
 //!      message never undoes the picture.
 //!   2. It may run before the hand is animated, and does not run for a body at rest. So once more at the frame submit
-//!      (sub_1403D6D84, game thread, before the proxy flush), with the hand as animated for this frame.
+//!      (sub_1434B03C0, game thread, before the proxy flush), with the hand as animated for this frame.
 //!
 //! A wrong picture is the most this can do: nothing here writes to the game's memory.
 use super::super::debug_view;
@@ -49,9 +49,9 @@ unsafe extern "C" {
     static CyberpunkVR_PlayerEntityValid: i32;
 }
 
-const UPDATE_RVA: usize = 0x5C3454;
-const LISTENER_ENTRY_RVA: usize = 0x5C3010;
-const SYSTEM_RVA: usize = 0x3BF_CDD0;
+const UPDATE_RVA: usize = 0x17FC450;
+const LISTENER_ENTRY_RVA: usize = 0x17FC420;
+const SYSTEM_RVA: usize = 0x520_5488;
 const LISTENERS: usize = 0x222018;
 const RECORDS: usize = 0x1A2018;
 const PROXY_ID: usize = 0x160;
@@ -1541,7 +1541,7 @@ impl QueryWant {
 static QUERY_LOCK: Mutex<[QueryWant; QUERY_WANTS]> = Mutex::new([QueryWant::NONE; QUERY_WANTS]);
 static ANY_QUERY: AtomicBool = AtomicBool::new(false);
 /// Hidden from the game's queries: a shape is hit only where words 2 and 3 of its query filter data meet the query's
-/// (the game's pre-filter, exe+0x21BD88), so those are cleared, each shape's own kept in `w`; or put back from it. Not
+/// (the game's pre-filter, exe+0x6F3080), so those are cleared, each shape's own kept in `w`; or put back from it. Not
 /// PxShapeFlag::eSCENE_QUERY_SHAPE: PhysX 3.4 keeps the shape in its query tree whatever that flag says, and rays went on
 /// hitting it. A plain write of the shape's data: nothing is put into or taken out of the tree. False if not read.
 unsafe fn set_queries(w: &mut QueryWant, on: bool) -> bool {
@@ -2036,7 +2036,7 @@ unsafe extern "system" {
     fn MH_EnableHook(target: *mut c_void) -> i32;
     fn MH_RemoveHook(target: *mut c_void) -> i32;
 }
-const UPDATE_PROLOGUE: [u8; 16] = [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x18, 0x48, 0x89, 0x50, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54];
+const UPDATE_PROLOGUE: [u8; 16] = [0x44, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54];
 const LISTENER_PROLOGUE: [u8; 15] = [0x48, 0x83, 0xec, 0x38, 0x4c, 0x8b, 0x42, 0x08, 0x48, 0x81, 0xc1, 0x00, 0xff, 0xff, 0xff];
 /// HeldBody's hook (boot, 84): the instances' pose records' send, and the baked grasps read on a thread of their own.
 #[no_mangle]
@@ -2067,7 +2067,7 @@ pub unsafe extern "C" fn cvr_hook_held_body_install() -> bool {
 }
 
 // THE GAME'S OWN OUTLINE ON A THING WITHOUT AN ENTITY. entRenderHighlightEvent ends in sub_14079FE8C(render object,
-// params) and that in a command of the render scene: slot 0x2D8 (sub_1407A0190), arguments &object+8, &object+0x10, on,
+// params) and that in a command of the render scene: slot 0x2D8 (sub_1434B2BD0), arguments &object+8, &object+0x10, on,
 // mask, opacity, 0. Read in the exe, all callers (sub_14079FE8C, sub_140402428, sub_1403DA0F4) alike. Mask: 1 an
 // outline, 2 a fill, the index <<2, 0x40 through walls. The render side (sub_14067AAB4) calls slot 0xD0 of what +0x10
 // holds and goes on only for what that answers with a type (+0x7D >>3) of 1, 5 or 7. A prop's object is at
@@ -2195,14 +2195,14 @@ pub unsafe extern "C" fn VRThingHighlight(_this: *mut c_void, frame: *mut Frame,
     if kind != 1 && kind != 5 && kind != 7 {
         return;
     }
-    let Some(renderer) = read::<usize>(b + 0x3BB_CAE8).filter(|r| *r != 0) else { return };
+    let Some(renderer) = read::<usize>(b + 0x4FC_2BE0).filter(|r| *r != 0) else { return };
     let get_scene: unsafe extern "C" fn(*mut c_void) -> *mut c_void = core::mem::transmute(*(*(renderer as *const *const usize)).add(0x4D0 / 8));
     let scene = get_scene(renderer as *mut c_void);
     if scene.is_null() {
         return;
     }
     let entry = *(*(scene as *const *const usize)).add(0x2D8 / 8);
-    if entry != b + 0x7A_0190 {
+    if entry != b + 0x34B_2BD0 {
         if !SAID_NOT_THERE.swap(true, Relaxed) {
             log!("[heldbody] the scene's highlight is not where it was read: no highlight\n");
         }

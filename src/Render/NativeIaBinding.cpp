@@ -152,8 +152,8 @@ bool DescribeIndirectResource(ID3D12GraphicsCommandList* list,const IndirectNati
 }
 }
 bool NativeIaCompatible() {
-    static const bool result=Hash(0x339150,0x24D,0x16AF288F10E7FCCFull) &&
-        Hash(0x342554,0x52D,0x0E7580FE6E751E01ull) && Hash(0x339DB0,0xDC,0xB9D1AE5DAB6AFEA5ull);
+    static const bool result=Hash(0x38E8110,0x24D,0x16AF288F10E7FCCFull) &&
+        Hash(0x3546100,0x52D,0x0E7580FE6E751E01ull) && Hash(0x38E83F0,0xDC,0xB9D1AE5DAB6AFEA5ull);
     return result;
 }
 void BufferCreated(ID3D12Resource* resource,D3D12_RESOURCE_STATES state) {
@@ -174,9 +174,9 @@ ReadState ReadStateAtDraw(ID3D12GraphicsCommandList* list,const BufferLease& sou
     if(!list || !source.resource)return {0,3,source.native.kind};
     if(source.heapType==D3D12_HEAP_TYPE_UPLOAD)return {D3D12_RESOURCE_STATE_GENERIC_READ,1,source.native.kind};
     if(source.heapType!=D3D12_HEAP_TYPE_DEFAULT)return {0,6,source.native.kind};
-    static const bool compatible=NativeIaCompatible() && Hash(0x337DA0,0x180,0xB36B2D868965D718ull) &&
-        Hash(0x338390,0xDF,0x262EAAB2CEC6F5E0ull) && Hash(0x1EAF30,0x136,0xE80917A196B71137ull) &&
-        Hash(0x3445AC,0x5A2,0x612F7F49D216A154ull);
+    static const bool compatible=NativeIaCompatible() && Hash(0x3902660,0x180,0xB36B2D868965D718ull) &&
+        Hash(0x39242C0,0xDF,0x262EAAB2CEC6F5E0ull) && Hash(0x3924EE0,0x136,0xE80917A196B71137ull) &&
+        Hash(0x38E7720,0x5A2,0x612F7F49D216A154ull);
     if(!compatible)return {0,7,source.native.kind};
     auto state=ReadNativeState(source.native,reinterpret_cast<uintptr_t>(list),Read,nullptr);
     // Native class 1 bypasses both state-map update paths. Direct construction
@@ -189,7 +189,7 @@ ReadState ReadStateAtDraw(ID3D12GraphicsCommandList* list,const BufferLease& sou
         if(SUCCEEDED(receipt)) {
             if(bytes==sizeof(initial) && (initial==D3D12_RESOURCE_STATE_COMMON || initial==D3D12_RESOURCE_STATE_GENERIC_READ))return {D3D12_RESOURCE_STATE_GENERIC_READ,8,1};
         } else if(receipt==DXGI_ERROR_NOT_FOUND) {
-            static const bool pools=Hash(0x342F48,0x483,0x232E9A0D5DBE1C20ull) && Hash(0x22F2D00,0x384,0x09BF1A44FA19923Full);
+            static const bool pools=Hash(0x390D3A0,0x483,0x232E9A0D5DBE1C20ull) && Hash(0x390CDF0,0x384,0x09BF1A44FA19923Full);
             if(pools)return {D3D12_RESOURCE_STATE_GENERIC_READ,9,1};
         }
     }

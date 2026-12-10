@@ -4,8 +4,7 @@
 //! engine's Streamline critical section (GetState is not thread safe). No sampling thread, no waits.
 use crate::reflex::{known_options, normalize_mode, override_options, Options, TimingState, DEFAULT_MODE};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use cvr_engine::hooks::{install_chain, Detour};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
@@ -27,7 +26,11 @@ static REPORT: Mutex<Option<String>> = Mutex::new(None);
 const NOT_REQUESTED: &str = "{\"pending\":false,\"status\":\"not_requested\"}";
 
 type SetOptionsFn = unsafe extern "C" fn(*const Options) -> i32;
-static mut ORIG_SET_OPTIONS: *mut c_void = core::ptr::null_mut();
+static ORIG_SET_OPTIONS: AtomicUsize = AtomicUsize::new(0);
+static SLOT_VERIFIED: AtomicBool = AtomicBool::new(false);
+/// 2.51 inlined slReflexSetOptions (0x22904F0) into sub_1434A6EE0; it resolves and calls global slot exe+0x56D3D30.
+const REFLEX_SLOT_RVA: usize = 0x56D_3D30;
+const REFLEX_LOAD_RVA: usize = 0x34A_7328;
 
 fn diagnostics() -> bool {
     // SAFETY: the C++ half's switch.
@@ -117,7 +120,7 @@ unsafe extern "C" fn set_options(options: *const Options) -> i32 {
     let known = source.is_some_and(known_options);
     let adjusted = source.filter(|_| known).and_then(|s| override_options(s, mode, super::xr_calls::session_running()));
     let submitted: *const Options = adjusted.as_ref().map_or(options, |a| a as *const Options);
-    let original: SetOptionsFn = core::mem::transmute(ORIG_SET_OPTIONS);
+    let original: SetOptionsFn = core::mem::transmute(ORIG_SET_OPTIONS.load(Ordering::Acquire));
     let result = original(submitted);
     if known && result == 0 {
         APPLIED_MODE.store((*submitted).mode, Ordering::Relaxed);
@@ -130,19 +133,35 @@ unsafe extern "C" fn set_options(options: *const Options) -> i32 {
     result
 }
 
-/// Installed from src/Hooks/Reflex.cpp's registration (Boot, 89): the native slReflexSetOptions wrapper, refused on
-/// any other code.
+/// Installed from src/Hooks/Reflex.cpp's registration (Boot, 89): verifies the 2.51 inlined slReflexSetOptions load
+/// site (`exe+0x34A7328` -> global slot `exe+0x56D3D30`) so `cvr_reflex_ensure_slot_hooked` can intercept it once
+/// Streamline populates the slot.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_hook_reflex_install() -> bool {
-    let detours = [Detour {
-        name: "slReflexSetOptions wrapper",
-        target: 0x22904f0,
-        absolute: false,
-        detour: set_options as *const c_void,
-        original: core::ptr::addr_of_mut!(ORIG_SET_OPTIONS),
-        expect: Some("40 53 48 83 EC 20 48 8B 05 63 42 0A 02 48 8B D9"),
-    }];
-    install_chain("nvidia-reflex", &detours).is_ok()
+    const EXPECTED: [u8; 7] = [0x48, 0x8B, 0x05, 0x01, 0xCA, 0x22, 0x02];
+    let exe = cvr_engine::code::image_base();
+    let mut bytes = [0u8; 7];
+    let ok = exe != 0 && cvr_engine::code::read_bytes(exe + REFLEX_LOAD_RVA, &mut bytes) && bytes == EXPECTED;
+    SLOT_VERIFIED.store(ok, Ordering::Release);
+    if ok {
+        cvr_reflex_ensure_slot_hooked(exe);
+    }
+    ok
+}
+
+/// Hook the 2.51 global `slReflexSetOptions` function-pointer slot (`exe+0x56D3D30`) once the engine resolves it.
+#[no_mangle]
+pub unsafe extern "C" fn cvr_reflex_ensure_slot_hooked(exe: usize) {
+    if exe == 0 || !SLOT_VERIFIED.load(Ordering::Acquire) {
+        return;
+    }
+    let slot = &*((exe + REFLEX_SLOT_RVA) as *const AtomicUsize);
+    let cur = slot.load(Ordering::Acquire);
+    let hook = set_options as *const () as usize;
+    if cur != 0 && cur != hook {
+        ORIG_SET_OPTIONS.store(cur, Ordering::Release);
+        let _ = slot.compare_exchange(cur, hook, Ordering::AcqRel, Ordering::Acquire);
+    }
 }
 
 #[no_mangle]

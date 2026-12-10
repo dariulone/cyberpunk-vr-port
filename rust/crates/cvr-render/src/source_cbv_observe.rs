@@ -8,7 +8,7 @@
 //! The C++ API (include/Render/NativeSourceCbvBinding.hpp) forwards here.
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -484,8 +484,28 @@ struct Observations {
     next_serial: u64,
 }
 static OBSERVATIONS: Mutex<Observations> = Mutex::new(Observations { map: BTreeMap::new(), next_serial: 0 });
-fn observations() -> std::sync::MutexGuard<'static, Observations> {
-    OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner())
+/// The observations held, kept under OBSERVATIONS' lock: a list's reset with none skips the lock.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+/// The locked map; its size is published when the lock is let go.
+struct Held(std::sync::MutexGuard<'static, Observations>);
+impl core::ops::Deref for Held {
+    type Target = Observations;
+    fn deref(&self) -> &Observations {
+        &self.0
+    }
+}
+impl core::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Observations {
+        &mut self.0
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.store(self.0.map.len(), Release);
+    }
+}
+fn observations() -> Held {
+    Held(OBSERVATIONS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 struct AddressHint {
@@ -1026,7 +1046,9 @@ pub unsafe extern "C-unwind" fn cvr_scbo_created(device: *mut c_void, view: *con
 /// Reset: the list's observations dropped (released after the lock), this thread's hint for it too.
 #[no_mangle]
 pub extern "C-unwind" fn cvr_scbo_reset(list: u64) {
-    let retired: Vec<Observation> = {
+    let retired: Vec<Observation> = if HELD.load(Acquire) == 0 {
+        Vec::new()
+    } else {
         let mut o = observations();
         let keys: Vec<Key> = o.map.keys().filter(|k| k.0 == list).copied().collect();
         keys.iter().filter_map(|k| o.map.remove(k)).collect()

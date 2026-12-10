@@ -47,7 +47,7 @@ fn owned_snapshot(graph: &OwnedGraph) -> Snapshot {
 /// NativeReferenceSort.
 fn native_reference_sort(graph: *mut u8) -> bool {
     // SAFETY: the engine's sort over our constructed graph header; a fault is caught.
-    unsafe { cvr_engine::code::guarded_call4((base() + 0x8E9B28) as usize, graph.cast(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()) }.is_some()
+    unsafe { cvr_engine::code::guarded_call4((base() + 0x35153A0) as usize, graph.cast(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()) }.is_some()
 }
 /// CompareGraphSlot: the slot's value exchanged under SEH.
 fn compare_graph_slot(slot: u64, expected: u64, desired: u64) -> Option<u64> {
@@ -63,7 +63,7 @@ fn compare_graph_slot(slot: u64, expected: u64, desired: u64) -> Option<u64> {
 fn top_vector_matches(owner: &gd::Owner) -> bool {
     let base = base();
     let native = owner.plan.saved_header();
-    if owner.plan.empty_header().data != base + 0x30947E8 || read_u64(base + 0x3094808) != Some(base + 0x120F6F0) {
+    if owner.plan.empty_header().data != base + 0x4469530 || read_u64(base + 0x3094808) != Some(base + 0x56B6A0) {
         return false;
     }
     if native.capacity != 0 {
@@ -550,7 +550,7 @@ fn prepare_scene_expansion(s: &mut State, consumer: &mut Consumer, admission: &c
     consumer.coupled_graph = consumer.execution_graph.clone();
     let discard_name = pf::name("GBuffer_Discard");
     let capture = |coupled: &Snapshot, tree: &Tree, side: u32, source: &mut SceneSections, views: &mut BorrowedSections| -> bool {
-        let Some(found) = coupled.nodes.iter().find(|node| field_u32(&node.bytes, 24) == side && node.work == base + 0x332D5C && field_u64(&node.definition, 24) == discard_name) else { return false };
+        let Some(found) = coupled.nodes.iter().find(|node| field_u32(&node.bytes, 24) == side && node.work == base + 0x35160B0 && field_u64(&node.definition, 24) == discard_name) else { return false };
         source.capture(found, tree, &mut reader()) && views.prepare(source)
     };
     if mode == 2 {
@@ -1729,7 +1729,7 @@ pub(super) fn register_detours(none: *mut bool, execute_compatible: extern "C" f
     register("[single-pass] pre-queue definition owners", 0xC0F98C, detour(cvr_ndt_construct_hook as *const () as usize), cvr_ndt_construct_original.as_ptr().cast(), Some(construct_wanted), none);
     register("[single-pass] owned reference execution publication", 0xB52BF0, detour(queue_execution_hook as *const () as usize), addr_of_mut!(QUEUE_EXECUTION).cast(), Some(code_compatible), none);
     register("[single-pass] owned compiler dispatch identity", 0xB66B00, detour(compiler_dispatch_hook as *const () as usize), addr_of_mut!(COMPILER_DISPATCH).cast(), Some(code_compatible), none);
-    register("[single-pass] native root terminal completion", 0xB79044, detour(execute_hook as *const () as usize), addr_of_mut!(EXECUTE).cast(), Some(execute_compatible), none);
+    register("[single-pass] native root terminal completion", 0x3447130, detour(execute_hook as *const () as usize), addr_of_mut!(EXECUTE).cast(), Some(execute_compatible), none);
 }
 
 // ---- the public calls

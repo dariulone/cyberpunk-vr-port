@@ -13,7 +13,7 @@
 //  - the player standing in that world gets the game's own input: gameplay input on, the main menu's UI input
 //    context set aside, so the pad walks and turns the puppet through the game's locomotion;
 //  - the world layer every in-world screen is drawn through is switched on -- the main menu leaves it inactive
-//    (sub_140607414) -- so the port's world-space UI works there.
+//    (sub_140AB8780) -- so the port's world-space UI works there.
 namespace cvr::lobby {
 // xr_lobby, default on.
 bool Enabled();

@@ -108,7 +108,7 @@ fn a(p: *const AtomicU32) -> &'static AtomicU32 {
 }
 
 /// The camera builder's inputs, read from its live frame on this thread: the current EXE's builder keeps
-/// context/camera/width/height in nonvolatile registers. 2.5: the builder body is sub_14228C9A0 (sub_140297904 only adds
+/// context/camera/width/height in nonvolatile registers. 2.5: the builder body is sub_143487D30 (sub_140297904 only adds
 /// an eighth argument and calls it), with context in R15, camera in RBX, width in R14D, height in ESI, none rewritten
 /// before the epilogue; the fifth argument (the clip pointer) sits at RBP+0x8F0 (2.31: RSI, RDI, R15D, R14D,
 /// RBP+0x8A0). The 2.5 camera is read up to +0x399, past the 904 bytes copied here. `input_valid` only when all of it
@@ -117,7 +117,7 @@ pub fn native_inputs(row: &mut Record) {
     use cvr_engine::stack::{read, read_value, walk};
     let game = cvr_engine::code::image_base() as u64;
     walk(24, |c, low, high| {
-        if c.Rip < game.wrapping_add(0x228C9A0) || c.Rip >= game.wrapping_add(0x228D5E4) {
+        if c.Rip < game.wrapping_add(0x3487D30) || c.Rip >= game.wrapping_add(0x228D5E4) {
             return None;
         }
         row.context = c.R15;
@@ -222,7 +222,7 @@ fn append(
 }
 
 /// FrameBoundary: the next traced frame, or the start of a requested trace (4 frames at most, 8 for the node filter
-/// 0x33DDA4).
+/// 0x33F76D0).
 pub fn frame_boundary() {
     let Some(t) = attach() else { return };
     if a(t.state).load(Ordering::Relaxed) != RECORDING && a(t.request).load(Ordering::Relaxed) == 0
@@ -245,7 +245,7 @@ pub fn frame_boundary() {
     a(t.seq).fetch_add(1, Ordering::AcqRel);
     a(t.count).store(0, Ordering::Relaxed);
     f.frame = 1;
-    f.limit = request.min(if a(t.node_filter).load(Ordering::SeqCst) == 0x33DDA4 {
+    f.limit = request.min(if a(t.node_filter).load(Ordering::SeqCst) == 0x33F76D0 {
         8
     } else {
         4

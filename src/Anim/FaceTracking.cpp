@@ -26,6 +26,9 @@ bool loaded{},networkStarted{};
 SOCKET socketHandle=INVALID_SOCKET;
 int activePort{};
 uint64_t retryAt{};
+// settings.enabled, readable without the mutex; and a disabled pass has cleaned up and published since the last change.
+std::atomic<bool> g_enabled{false};
+std::atomic<bool> g_idlePublished{false};
 std::string Path(){return paths::FileA(paths::Folder::Config,"face_tracking.ini");}
 void Load() {
     if(loaded)return;
@@ -43,6 +46,7 @@ void Load() {
         else if(name=="port" && value>=1024 && value<=65535)settings.port=value;
     }
     fclose(file);
+    g_enabled.store(settings.enabled,std::memory_order_release);
 }
 void Close() {
     if(socketHandle!=INVALID_SOCKET){closesocket(socketHandle);socketHandle=INVALID_SOCKET;}
@@ -63,6 +67,7 @@ Settings GetSettings(){std::lock_guard lock(mutex);Load();return settings;}
 void SetSettings(Settings value) {
     value.port=std::clamp(value.port,1024,65535);
     std::lock_guard lock(mutex);Load();settings=value;retryAt=0;status.saveError=0;
+    g_enabled.store(value.enabled,std::memory_order_release);g_idlePublished.store(false,std::memory_order_release);
     FILE* file=nullptr;
     const auto error=fopen_s(&file,Path().c_str(),"w");
     if(!error && file) {
@@ -84,6 +89,8 @@ Status GetStatus() {
     return result;
 }
 void Tick() {
+    // Disabled and already cleaned up and published: nothing changes until the settings do.
+    if(!g_enabled.load(std::memory_order_acquire) && g_idlePublished.load(std::memory_order_acquire))return;
     // Publish after the socket mutex is released, including early exits.
     struct Report { ~Report(){Publish();} } report;
     const auto config=GetSettings();
@@ -92,7 +99,7 @@ void Tick() {
     std::lock_guard lock(mutex);
     const auto now=GetTickCount64();
     if(!settings.enabled || (activePort && activePort!=settings.port))Close();
-    if(!settings.enabled){status.socketError=0;return;}
+    if(!settings.enabled){status.socketError=0;g_idlePublished.store(true,std::memory_order_release);return;}
     if(socketHandle==INVALID_SOCKET && now>=retryAt) {
         retryAt=now+2000;
         WSADATA data{};
@@ -129,6 +136,8 @@ void Tick() {
 void Shutdown() {
     ClearMirror();
     std::lock_guard lock(mutex);settings.enabled=false;Close();
+    g_enabled.store(false,std::memory_order_release);
+    g_idlePublished.store(false,std::memory_order_release);
 }
 }
 

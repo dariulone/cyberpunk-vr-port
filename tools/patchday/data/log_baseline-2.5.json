@@ -1,0 +1,18 @@
+{
+ "hooks": {},
+ "detours": {},
+ "plugins": [
+  "AppearanceRuntimePlugin 1.10.0",
+  "ArchiveXL 1.28.6",
+  "Codeware 1.21.2",
+  "Input Loader 0.1.1",
+  "Mod Settings 0.2.37",
+  "NotSoGoodDrawDistance 1.1.0",
+  "RedHotTools 1.3.0",
+  "TweakXL 1.12.0"
+ ],
+ "known_problems": [
+  "[warning ] [  3424] [RED4ext] BlurBegoneNative (version: 2.4.0) is incompatible with the current patch. The requested runtime of the plugin is 3.0.80.51928"
+ ],
+ "sdk_layout": []
+}

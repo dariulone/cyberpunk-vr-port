@@ -332,19 +332,19 @@ pub unsafe extern "C" fn CvrStoryAttentionAfter(user: usize, transform: *mut f32
     }
 }
 
-/// 2.5 TargetingUser_UpdateLookAtRay (2F2430), after the source's +228 virtual call: the whole call and both
-/// displaced instructions are checked before only those 8 bytes are replaced.
-const SITE_CHECK: usize = 0x2F2620;
-const SITE: usize = 0x2F262D;
-const EXPECTED: [u8; 21] = [
-    0x4c, 0x8b, 0xc0, 0x48, 0x8d, 0x55, 0x90, 0x49, 0x8b, 0xca, 0x41, 0xff, 0xd1, 0x48, 0x8b, 0x45, 0x90, 0x48, 0x8d, 0x55, 0xf0,
+/// 2.51 TargetingUser_UpdateLookAtRay (24FC6D0), after the source's +228 virtual call: the whole call and both
+/// displaced instructions (`movaps xmm4, [rbp-60h]; lea rcx, [rsp+50h]`, 9 bytes) are checked before patching.
+const SITE_CHECK: usize = 0x24FC904;
+const SITE: usize = 0x24FC911;
+const EXPECTED: [u8; 22] = [
+    0x49, 0x8b, 0xc9, 0x48, 0x8d, 0x55, 0x90, 0xff, 0x90, 0x28, 0x02, 0x00, 0x00, 0x0f, 0x28, 0x65, 0xa0, 0x48, 0x8d, 0x4c, 0x24, 0x50,
 ];
 
 /// Installed from src/Hooks/StoryAttention.cpp's registration (Boot, 89).
 #[no_mangle]
 pub unsafe extern "C" fn cvr_hook_story_attention_install() -> bool {
     let base = image_base();
-    let mut got = [0u8; 21];
+    let mut got = [0u8; 22];
     if base == 0 || !read_bytes(base + SITE_CHECK, &mut got) || got != EXPECTED {
         return false;
     }
@@ -356,7 +356,7 @@ pub unsafe extern "C" fn cvr_hook_story_attention_install() -> bool {
     }
     let mut jump = [0xFFu8, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     jump[6..].copy_from_slice(&(CvrStoryAttentionDetour as *const c_void as u64).to_le_bytes());
-    let mut patch = [0xE8u8, 0, 0, 0, 0, 0x90, 0x90, 0x90];
+    let mut patch = [0xE8u8, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90];
     patch[1..5].copy_from_slice(&(distance as i32).to_le_bytes());
     // SAFETY: fresh arena memory, then the checked call site.
     let ok = unsafe {

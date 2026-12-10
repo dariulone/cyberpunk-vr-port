@@ -12,7 +12,7 @@
 // character customization does not fit -- a bald stranger without her arms. And a man's new game wrote no gender,
 // so with the flag back his saves read as a woman.
 //
-// The player's spawn (sub_1409CE8FC) takes a gender from its request (+72): "Default" in the main menu, where no
+// The player's spawn (sub_1433BB2C0) takes a gender from its request (+72): "Default" in the main menu, where no
 // character exists and the character customization system has no state; nothing on a load, which reads the
 // persistent state. A gender in the request is what the game does for a new character: it goes through the same
 // write and picks that entity. So:
@@ -47,7 +47,7 @@ RED4ext::ent::Entity* FindPlayerEntity();  // Natives/NativeHelpers.hpp
 extern void Log(const char*, ...);
 
 namespace {
-constexpr uintptr_t kPlayerSpawnRva = 0x9CE8FC;
+constexpr uintptr_t kPlayerSpawnRva = 0x33BB2C0;
 constexpr uintptr_t kResolvedGenderRva = 0x5EEC80;  // sub_1405EEC80: the persistent state's, or `initial`'s
 constexpr uintptr_t kSetGenderRva = 0x15B4DCC;      // sub_1415B4DCC: gamePuppetPS's, as the game writes it
 constexpr size_t kRequestGender = 72;
@@ -130,6 +130,6 @@ void VRLobbyResolveAs(RED4ext::IScriptable*, RED4ext::CStackFrame* frame, void*,
     reinterpret_cast<SetGenderFn>(Base() + kSetGenderRva)(state, male ? kMale : kFemale);
 }
 
-CVR_DETOUR("[body] player spawn sub_1409CE8FC", kPlayerSpawnRva, Detour_PlayerSpawn, g_origPlayerSpawn)
+CVR_DETOUR("[body] player spawn sub_1433BB2C0", kPlayerSpawnRva, Detour_PlayerSpawn, g_origPlayerSpawn)
 #endif
 #endif

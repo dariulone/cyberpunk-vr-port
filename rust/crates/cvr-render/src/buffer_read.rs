@@ -348,7 +348,7 @@ pub fn read_pool_range_with(
 ) -> Option<Pool> {
     *reason = 1;
     if game == 0
-        || game > u64::MAX - 0x3BCDCB0
+        || game > u64::MAX - 0x4FD3DC0
         || source.registry == 0
         || source.resource == 0
         || source.kind != 1
@@ -359,12 +359,12 @@ pub fn read_pool_range_with(
         return None;
     }
     *reason = 2;
-    let registry = word(read, game + 0x3BCDCA8)?;
+    let registry = word(read, game + 0x4FD3DB8)?;
     if registry != source.registry {
         return None;
     }
     let mut unit = [0u8; 4];
-    if !bounded(read, game + 0x36F44C8, &mut unit)
+    if !bounded(read, game + 0x49E9EE8, &mut unit)
         || u32::from_le_bytes(unit) != 512
         || registry > u64::MAX - 0x14105C1
     {
@@ -953,26 +953,26 @@ fn compatible() -> bool {
     *COMPATIBLE.get_or_init(|| {
         let game = game();
         const EXPECTED: [(u64, usize, u64); 20] = [
-            (0x688F14, 0x2F1, 0xD50BD7002FEF17E1),
-            (0x3DF71C, 0x6B, 0xF224A3F5039E06C6),
-            (0x3445AC, 0x5A2, 0x612F7F49D216A154),
-            (0x344B8C, 0xC4, 0xE3617AB0F86D80D7),
+            (0x38E9ED0, 0x2F1, 0xD50BD7002FEF17E1),
+            (0x38E9E20, 0x6B, 0xF224A3F5039E06C6),
+            (0x38E7720, 0x5A2, 0x612F7F49D216A154),
+            (0x38E7650, 0xC4, 0xE3617AB0F86D80D7),
             (0x3490F4, 0x62, 0xAF5DD974E8F5ED23),
-            (0x349254, 0x282, 0x172367073F0F6C1C),
-            (0x3495D8, 0x226, 0xCA9BB65B64144A83),
-            (0x34A688, 0x3EB, 0xF2AA1E0EF7125B55),
+            (0x3914BB0, 0x282, 0x172367073F0F6C1C),
+            (0x39176B0, 0x226, 0xCA9BB65B64144A83),
+            (0x39150D0, 0x3EB, 0xF2AA1E0EF7125B55),
             // 2.5 rewrite of 2.31 sub_14021E238, not re-audited.
-            (0x22F2D00, 0x384, 0x09BF1A44FA19923F),
-            (0x3E5D54, 1695, 0x0FB56D2DE5F3E34A),
+            (0x390CDF0, 0x384, 0x09BF1A44FA19923F),
+            (0x38ED460, 1695, 0x0FB56D2DE5F3E34A),
             (0x3E8A9C, 48, 0x356A8175F9F055FA),
-            (0x3E7B90, 183, 0x64042E928C7E9B3C),
-            (0x5B3DA8, 640, 0xE030F844D980B8EE),
+            (0x390DA20, 183, 0x64042E928C7E9B3C),
+            (0x38EF7C0, 640, 0xE030F844D980B8EE),
             (0x5B4110, 77, 0xFA1D4E49FE87F2EE),
-            (0x22EF830, 1493, 0x9117D2376320C0B7),
-            (0x3E1020, 682, 0x898F20179715110F),
-            (0x3E47E8, 382, 0xD8695C867CC19844),
-            (0x3E12CC, 148, 0xA99EAC2C327A1A01),
-            (0x337DA0, 0x180, 0xB36B2D868965D718),
+            (0x38F0310, 1493, 0x9117D2376320C0B7),
+            (0x38EBC20, 682, 0x898F20179715110F),
+            (0x38EEC10, 382, 0xD8695C867CC19844),
+            (0x38EB760, 148, 0xA99EAC2C327A1A01),
+            (0x3902660, 0x180, 0xB36B2D868965D718),
             (0x3E3BB4, 0x34, 0x1A0F0B6F177A422C),
         ];
         let mut bytes = [0u8; 2048];
@@ -988,7 +988,7 @@ fn queue_address(registry: u64, upload: bool) -> Option<u64> {
     let offset = if upload { 0x1410630 } else { 0x14104D0 };
     if registry == 0
         || registry > u64::MAX - offset - 8
-        || read_value::<u64>(game() + 0x3BCDCA8)? != registry
+        || read_value::<u64>(game() + 0x4FD3DB8)? != registry
     {
         return None;
     }
@@ -1020,7 +1020,7 @@ fn uploader(list: *mut c_void) -> (bool, u64, u64) {
         return (false, registry, queue);
     }
     let ok = (|| {
-        registry = read_value::<u64>(game() + 0x3BCDCA8)?;
+        registry = read_value::<u64>(game() + 0x4FD3DB8)?;
         if registry == 0 || registry > u64::MAX - 0x1410630 {
             return None;
         }
@@ -1691,7 +1691,7 @@ fn capture_range(
         type Register = unsafe extern "C" fn(*mut c_void, u32, u32);
         // SAFETY: the engine's read registration (fingerprinted by compatible()), on its current upload context.
         unsafe {
-            let register: Register = core::mem::transmute(game as usize + 0x337DA0);
+            let register: Register = core::mem::transmute(game as usize + 0x3902660);
             register(
                 context.context as *mut c_void,
                 source.native.handle,

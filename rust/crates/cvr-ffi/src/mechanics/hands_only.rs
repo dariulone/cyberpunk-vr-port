@@ -18,6 +18,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 const SCAN_EVERY: f64 = 0.25;
+/// Seconds without a load after the attach before the walk runs.
+const SETTLE: f64 = 2.0;
+/// Longest the loading panel holds the walk back, in case it keeps ticking outside a load.
+const PANEL_HOLD_MAX: f64 = 300.0;
 const KEEP_PREFIX: [&str; 4] = ["vrp_", "ucbelt", "a0_004__weapon_grip", "g1_"];
 /// Never kept, whatever the tables say: the personal link's cable and plug hang from the forearm.
 const NEVER: [&str; 1] = ["personal_link"];
@@ -89,6 +93,12 @@ struct State {
     revealing: i32,
     revealed_at: f64,
     fading: HashSet<String>,
+    /// Seconds since the player attached with no load up; the walk waits for 2 s of it, as force_fpp's stand-in.
+    settle: f64,
+    /// Seconds the engine-stereo loading panel has been up without a break (bounded as force_fpp's).
+    panel_hold: f64,
+    /// The player instance the settle runs for.
+    player: usize,
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread, where the mechanics tick.
 unsafe impl Send for State {}
@@ -386,31 +396,66 @@ fn fresh() -> State {
         revealing: 0,
         revealed_at: -1.0,
         fading: HashSet::new(),
+        settle: 0.0,
+        panel_hold: 0.0,
+        player: 0,
     }
 }
 /// The mod's onUpdate: the mode's state every frame, the passes every 0.25 s, none while a fade is to finish.
 pub(in crate::mechanics) fn tick(dt: f32) {
     let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
     let s = guard.get_or_insert_with(fresh);
+    let dt_clamped = f64::from(dt).min(0.1);
     s.t += f64::from(dt);
-    run_pending(s, false);
+    let panel_shown = cvr_render::engine_stereo::loading_shown();
+    s.panel_hold = if panel_shown { s.panel_hold + dt_clamped } else { 0.0 };
+    let panel = panel_shown && s.panel_hold < PANEL_HOLD_MAX;
+    if panel {
+        s.settle = 0.0;
+        return;
+    }
     let want = setting(s) && !scene_owns_body(s);
     let switch = want != s.on;
-    if !switch && (s.t - s.at < SCAN_EVERY || !s.pending.is_empty()) {
+    // During post-load settle (when switch is true because detach() reset s.on = false), keep scan cadence at
+    // SCAN_EVERY so we do not walk inkLoadingLayer at 90 FPS every frame.
+    let settling = s.settle < SETTLE;
+    if (!switch || settling) && (s.t - s.at < SCAN_EVERY || (!settling && !s.pending.is_empty())) {
+        if !settling {
+            run_pending(s, false);
+        } else if s.player != 0 {
+            s.settle += dt_clamped;
+        }
         return;
     }
     s.at = s.t;
     if !want && !s.on {
+        if !settling {
+            run_pending(s, false);
+        }
         return;
     }
     let mut pl = Handle::null();
     // SAFETY: GetPlayer(GameInstance) into a handle of ours.
     unsafe { crate::anim_lookup::get_player(&mut pl) };
     if pl.is_null() {
+        s.player = 0;
+        s.settle = 0.0;
         return;
     }
-    if switch {
-        run_pending(s, true);
+    // An in-game load attaches the new player during "Waiting for systems": its components are not touched until the
+    // load is gone and has settled (the panel first, the loading layer's VM walk only after it).
+    if pl.instance as usize != s.player || super::vrcam_select::loading_screen() {
+        s.player = pl.instance as usize;
+        s.settle = 0.0;
+        return;
+    }
+    s.settle += dt_clamped;
+    if s.settle < SETTLE {
+        return;
+    }
+    run_pending(s, switch);
+    if !switch && !s.pending.is_empty() {
+        return;
     }
     walk(s, &pl, want, switch);
     if switch {
@@ -429,6 +474,9 @@ pub(in crate::mechanics) fn detach() {
         s.pending.clear();
         s.fading.clear();
         s.revealing = 0;
+        s.settle = 0.0;
+        s.panel_hold = 0.0;
+        s.player = 0;
     }
 }
 /// The console's force(v) / scene(v) (-1: follow the setting / the game).

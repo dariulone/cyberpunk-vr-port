@@ -78,6 +78,103 @@ pub unsafe extern "C" fn VRIK_BeginBodySolve(boneBuf: *mut u8) {
             break;
         }
     }
+    // Undo any proportional height-shortening leg translations after s_bendLegRestore (which may restore scaled
+    // native poses saved during a squat/bend pass) so capture_native_legs sees the exact unscaled animation legs.
+    restore_height_legs(boneBuf);
+    s_heightLegsActive = false;
+    s_heightLegScaleApplied = 1.0;
+}
+
+/// Restore the 4 leg joints and their axial thigh/calf helpers from `s_heightLegRestore` when `boneBuf` still
+/// holds the exact shortened translations written by our last pass.
+unsafe fn restore_height_legs(boneBuf: *mut u8) {
+    if boneBuf.is_null() {
+        return;
+    }
+    for saved in s_heightLegRestore.iter() {
+        if saved.buffer == boneBuf && saved.revision == s_rigRevision && saved.count > 0 {
+            let count = (saved.count as usize).min(saved.bones.len());
+            for i in 0..count {
+                let bone = saved.bones[i];
+                if bone < 0 || bone >= g_VRBoneCount {
+                    continue;
+                }
+                let cur = a3(bt(boneBuf, bone));
+                let exp = saved.solved_pos[i];
+                if cur[0].is_finite()
+                    && cur[1].is_finite()
+                    && cur[2].is_finite()
+                    && (cur[0] - exp[0]).abs() <= 1e-5
+                    && (cur[1] - exp[1]).abs() <= 1e-5
+                    && (cur[2] - exp[2]).abs() <= 1e-5
+                {
+                    put3(bt(boneBuf, bone), &saved.native_pos[i]);
+                }
+            }
+            break;
+        }
+    }
+}
+
+/// Proportionally shorten the 4 leg joints (`LeftLeg`, `RightLeg`, `LeftFoot`, `RightFoot`) and axially shift
+/// thigh/calf skin helpers along each limb shaft while leaving rotations, scale, and radial thickness untouched.
+pub(super) unsafe fn apply_height_leg_scale(boneBuf: *mut u8, scale: f32) {
+    if boneBuf.is_null() || !scale.is_finite() || (1.0 - scale).abs() <= 1e-5 {
+        return;
+    }
+    restore_height_legs(boneBuf);
+    let mut slot: Option<usize> = None;
+    for i in 0..s_heightLegRestore.len() {
+        if s_heightLegRestore[i].buffer == boneBuf && s_heightLegRestore[i].revision == s_rigRevision {
+            slot = Some(i);
+            break;
+        }
+    }
+    let idx = match slot {
+        Some(i) => i,
+        None => {
+            let i = (s_heightLegRestoreCursor as usize) % s_heightLegRestore.len();
+            s_heightLegRestoreCursor = s_heightLegRestoreCursor.wrapping_add(1);
+            i
+        }
+    };
+    let saved = &mut s_heightLegRestore[idx];
+    saved.buffer = boneBuf;
+    saved.revision = s_rigRevision;
+    saved.count = 0;
+
+    let mut record_and_write = |bone: i32, target: [f32; 3]| {
+        if bone < 0 || bone >= g_VRBoneCount || !s_referenceValid[bone as usize] {
+            return;
+        }
+        let n = saved.count as usize;
+        if n < saved.bones.len() {
+            saved.bones[n] = bone;
+            saved.native_pos[n] = a3(bt(boneBuf, bone));
+            saved.solved_pos[n] = target;
+            saved.count += 1;
+        }
+        put3(bt(boneBuf, bone), &target);
+    };
+
+    for bone in [g_VRLeftLegIdx, g_VRRightLegIdx, g_VRLeftFootIdx, g_VRRightFootIdx] {
+        if bone >= 0 && bone < g_VRBoneCount && s_referenceValid[bone as usize] {
+            let rp = s_referenceLocalPos[bone as usize];
+            record_and_write(bone, [rp[0] * scale, rp[1] * scale, rp[2] * scale]);
+        }
+    }
+    let helper_count = s_legHeightHelperCount.min(s_legHeightHelpers.len());
+    for i in 0..helper_count {
+        let h = s_legHeightHelpers[i];
+        if h.bone >= 0 && h.bone < g_VRBoneCount && s_referenceValid[h.bone as usize] {
+            let rp = s_referenceLocalPos[h.bone as usize];
+            let delta = h.along * (scale - 1.0);
+            record_and_write(
+                h.bone,
+                [rp[0] + h.axis[0] * delta, rp[1] + h.axis[1] * delta, rp[2] + h.axis[2] * delta],
+            );
+        }
+    }
 }
 
 /// Generic 2-bone limb IK (hip -> knee -> foot), rotation-only; the knee bends toward poleDir.
@@ -422,6 +519,7 @@ unsafe fn apply_body_bend(
     mut angle: f32,
     head_rotation: &Q,
     squat_drop: f32,
+    hips_drop: f32,
     head_delta_model: Option<&V3>,
     mut limit_weight: f32,
     native: Option<&NativeLegs>,
@@ -502,7 +600,8 @@ unsafe fn apply_body_bend(
     if head_bound {
         let hd = head_delta_model.unwrap();
         for k in 0..3 {
-            eye_target[k] = s_neutralEyeModel[k] + hd[k] + initial_pelvis[k] - s_referenceModelPos[hu][k];
+            let ref_hips_k = s_referenceModelPos[hu][k] - if k == 2 { hips_drop } else { 0.0 };
+            eye_target[k] = s_neutralEyeModel[k] + hd[k] + initial_pelvis[k] - ref_hips_k;
         }
     }
     let reach_of = |side: usize| {
@@ -1460,6 +1559,8 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         if drop > 0.0 {
             squat_drop = drop;
         }
+        // OpenXR metres to the game's, then clamp in game metres so high world_scale cannot push hips underground.
+        squat_drop *= super::camera_math::cvr_camera_world_scale();
         if squat_drop > 0.7 {
             squat_drop = 0.7;
         }
@@ -1526,6 +1627,21 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
     VRIK_ComputeFK(boneBuf, VRIK_FKCount());
     let mut clip_engaged = false;
     let clip_w = clip_body_weight(clip, &mut clip_engaged);
+    let height_w = if s_bodyHeightValid && !cvr_cpp_vrik_fbt_body_active() {
+        1.0 - clamp(if clip_w.is_finite() { clip_w } else { 0.0 }, 0.0, 1.0)
+    } else {
+        0.0
+    };
+    let body_scale = 1.0 + (s_bodyHeightScale - 1.0) * height_w;
+    let hips_drop = s_bodyHipsDrop * height_w;
+    if hips_drop > 0.0 && native_legs.valid {
+        native_legs.hips[2] -= hips_drop;
+    }
+    if height_w > 1e-4 && (1.0 - body_scale).abs() > 1e-5 {
+        apply_height_leg_scale(boneBuf, body_scale);
+        s_heightLegsActive = true;
+        s_heightLegScaleApplied = body_scale;
+    }
     let orbit = if !bodyOrbitModel.is_null() && (*bodyOrbitModel).is_finite() && (*bodyOrbitModel.add(1)).is_finite() {
         Some([*bodyOrbitModel, *bodyOrbitModel.add(1)])
     } else {
@@ -1538,7 +1654,8 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         let mut target = [
             s_referenceModelPos[hu][0],
             s_referenceModelPos[hu][1],
-            s_referenceModelPos[hu][2] + (cam_pos[2] - s_referenceCameraHeight) - (if bend_placed { 0.0 } else { squat_drop }),
+            s_referenceModelPos[hu][2] - hips_drop + (cam_pos[2] - s_referenceCameraHeight)
+                - (if bend_placed { 0.0 } else { squat_drop }),
         ];
         // The avatar placed about the optical centre in model space.
         if let Some(o) = orbit {
@@ -1558,7 +1675,13 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
             if bone < 0 || bone >= g_VRBoneCount || !s_referenceValid[bone as usize] {
                 continue;
             }
-            put3(bt(boneBuf, bone), &s_referenceLocalPos[bone as usize]);
+            let mut local_p = s_referenceLocalPos[bone as usize];
+            if (c as i32) < spine_count && (1.0 - body_scale).abs() > 1e-5 {
+                for k in 0..3 {
+                    local_p[k] *= body_scale;
+                }
+            }
+            put3(bt(boneBuf, bone), &local_p);
         }
         VRIK_ComputeFK(boneBuf, VRIK_FKCount());
         for c in 0..chain_n {
@@ -1653,7 +1776,7 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         plant_feet(boneBuf, &native_legs, squat_drop, clip_w);
     }
     let head_delta = if pairedHeadDeltaModel.is_null() { None } else { Some(a3(pairedHeadDeltaModel)) };
-    apply_body_bend(boneBuf, bend_angle, &cam_rot, squat_drop, head_delta.as_ref(), s_bendLimitW, Some(&native_legs));
+    apply_body_bend(boneBuf, bend_angle, &cam_rot, squat_drop, hips_drop, head_delta.as_ref(), s_bendLimitW, Some(&native_legs));
     VRIK_PublishBodyBones();
     if !clip.is_null() {
         let t = &mut *clip;
@@ -1751,5 +1874,9 @@ pub unsafe fn reset_cutscene_posture() {
     s_seatedRestoreCursor = 0;
     s_bendLegRestore = [BendLegRestore::ZERO; 8];
     s_bendRestoreCursor = 0;
+    s_heightLegsActive = false;
+    s_heightLegScaleApplied = 1.0;
+    s_heightLegRestore = [HeightLegRestore::ZERO; 8];
+    s_heightLegRestoreCursor = 0;
     s_localCacheSeated = false;
 }

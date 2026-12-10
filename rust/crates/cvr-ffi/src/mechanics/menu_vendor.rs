@@ -680,6 +680,9 @@ pub(crate) fn hook(kind: i32, a: &Handle, b: &Handle, name: u64) -> bool {
             if interface_enabled() && is("MenuScenario_Wardrobe") {
                 super::menu_wardrobe::hide_ahead();
             }
+            if interface_enabled() && is("MenuScenario_FastTravel") {
+                super::menu_map::hide_ahead();
+            }
             false
         }
         2 => {

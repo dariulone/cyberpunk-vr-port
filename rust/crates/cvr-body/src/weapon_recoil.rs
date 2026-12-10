@@ -171,8 +171,9 @@ pub const WEAPON_TABLE: &[WeaponBallistics] = &[
     wpn!("tamayura",      "Walther PPK / PM + Hudson H9 (9mm)",    0.96,  3.6, 0.055, 0.055, [0.0042, 0.0013, 0.0042], false, 0.00, 0.13, 0.24, ActionType::Slide),
     // Tsunami Nue: IWI Jericho 941 / CZ 75 / .45-10mm heavy steel slide
     wpn!("nue",           "IWI Jericho 941 / CZ 75 / Deagle",      1.35,  6.2, 0.052, 0.052, [0.0056, 0.0017, 0.0056], false, 0.00, 0.15, 0.30, ActionType::Slide),
-    // Militech M-10AF Lexington: Glock 18 / Steyr TMP / Maxim 9 (snappy auto 9mm)
-    wpn!("lexington",     "Glock 18 / Steyr TMP / Maxim 9 (9mm)",  0.94,  3.2, 0.050, 0.050, [0.0042, 0.0013, 0.0042], false, 0.00, 0.16, 0.24, ActionType::Slide),
+    // Militech M-10AF Lexington: weighted front-shroud compensated full-auto 9mm machine pistol (Beretta 93R / Steyr TMP)
+    // Low inline bore axis and damped slide kick keep 480-650 RPM full-auto flat, crisp, and sight-trackable.
+    wpn!("lexington",     "Beretta 93R / Steyr TMP / B&T MP9 (9mm Auto)", 1.12, 2.05, 0.032, 0.032, [0.0049, 0.0016, 0.0049], false, 0.00, 0.09, 0.13, ActionType::Slide),
     // Malorian Arms 3516: Wildey .475 Magnum / AMT AutoMag / Desert Eagle hand cannon
     wpn!("silverhand",    "Wildey Hunter / AMT AutoMag / Deagle",  1.95, 11.8, 0.064, 0.064, [0.0086, 0.0024, 0.0086], false, 0.00, 0.17, 0.38, ActionType::Slide),
     // Arasaka JKE-12 Kenshin: HK VP70 / Tech Burst
@@ -1031,5 +1032,77 @@ mod tests {
             );
             assert!(sim.pitch_deg().abs() < 0.05 && sim.is_asleep(), "Ticon {mode:?} did not settle");
         }
+    }
+
+    #[test]
+    fn lexington_full_auto_stays_controllable() {
+        let lex = lookup_ballistics("lexington", 1);
+        let unity = lookup_ballistics("unity", 1);
+        let ticon = lookup_ballistics("ticon", 1);
+        let chao = lookup_ballistics("chao", 1);
+        assert_eq!(lookup_ballistics("Items.Preset_Lexington_Wilson", 1).family, "lexington");
+        assert_eq!(lookup_ballistics("Items.Preset_Lexington_Shooting_Competition", 1).family, "lexington");
+
+        // Single-shot: crisp flat machine-pistol snap with solid linear palm kick,
+        // clearly heavier than smart gyrojet pistols yet far flatter than semi-auto Unity.
+        let (l1_b, l1_r, l1_end, l1_t) = peak_single_shot_at(&lex, HoldMode::OneHanded, 1.0, 90);
+        let (l2_b, l2_r, l2_end, l2_t) = peak_single_shot_at(&lex, HoldMode::TwoHanded, 1.0, 90);
+        let (_, u2_r, _) = peak_single_shot(&unity, HoldMode::TwoHanded);
+        let (_, t2_r, _) = peak_single_shot(&ticon, HoldMode::TwoHanded);
+        let (c2_b, c2_r, _) = peak_single_shot(&chao, HoldMode::TwoHanded);
+
+        assert!((4.0..=6.0).contains(&l1_r), "Lexington 1H single-shot pitch out of range: {l1_r:.2} deg");
+        assert!((2.5..=4.0).contains(&l2_r), "Lexington 2H single-shot pitch out of range: {l2_r:.2} deg");
+        assert!(l1_t <= 48.0 && l2_t <= 45.0, "Lexington snap too sluggish: 1H={l1_t:.1}ms 2H={l2_t:.1}ms");
+        assert!(l2_b > 0.50 && l2_b < 1.05, "Lexington 2H palm kick out of range: {l2_b:.2} cm");
+        assert!(l1_b > 0.75 && l1_b < 1.40, "Lexington 1H palm kick out of range: {l1_b:.2} cm");
+        assert!(l2_r > c2_r * 1.5 && l2_b > c2_b * 1.5, "Lexington must kick harder than smart pistol Chao");
+        assert!(l2_r < t2_r * 0.70 && l2_r < u2_r * 0.40, "Lexington 2H must stay much flatter than Ticon/Unity");
+        assert!(l1_end < 0.05 && l2_end < 0.05);
+
+        // Sustained 21-round full-auto bursts at base 480 RPM (125 ms) and Dying Night ~630 RPM (95 ms).
+        let dt = 1.0 / 90.0;
+        let run_burst = |mode: HoldMode, rounds: usize, cadence_ms: f32| {
+            let mut sim = WeaponRecoilSim::new();
+            let step_frames = ((cadence_ms * 0.001) / dt).round().max(1.0) as usize;
+            let mut max_pitch = 0.0f32;
+            let mut max_yaw = 0.0f32;
+            let mut max_roll = 0.0f32;
+            let mut max_back = 0.0f32;
+            let total_fire_frames = rounds * step_frames;
+            for f in 0..(total_fire_frames + 240) {
+                if f < total_fire_frames && f % step_frames == 0 {
+                    sim.add_shot(&lex, mode, 1.0);
+                }
+                sim.step(dt, &lex, mode, 1.0);
+                let (_, e) = sim.sample_euler();
+                max_pitch = max_pitch.max(e[0].to_degrees());
+                max_roll = max_roll.max(e[1].to_degrees().abs());
+                max_yaw = max_yaw.max(e[2].to_degrees().abs());
+                max_back = max_back.max(sim.back_m() * 100.0);
+            }
+            (max_pitch, max_yaw, max_roll, max_back, sim.pitch_deg().abs(), sim.is_asleep())
+        };
+
+        let (p1_base, y1_base, r1_base, b1_base, end1, sleep1) = run_burst(HoldMode::OneHanded, 21, 125.0);
+        let (p2_base, y2_base, r2_base, b2_base, end2, sleep2) = run_burst(HoldMode::TwoHanded, 21, 125.0);
+        let (p1_fast, _, _, _, _, sleep1f) = run_burst(HoldMode::OneHanded, 21, 95.0);
+        let (p2_fast, y2_fast, r2_fast, _, _, sleep2f) = run_burst(HoldMode::TwoHanded, 21, 95.0);
+
+        assert!((5.5..=9.0).contains(&p1_base), "Lexington 1H 480RPM peak out of range: {p1_base:.2} deg");
+        assert!((3.0..=5.5).contains(&p2_base), "Lexington 2H 480RPM peak out of range: {p2_base:.2} deg");
+        assert!((6.0..=10.5).contains(&p1_fast), "Lexington 1H 630RPM peak out of range: {p1_fast:.2} deg");
+        assert!((3.2..=6.0).contains(&p2_fast), "Lexington 2H 630RPM peak out of range: {p2_fast:.2} deg");
+        assert!(y1_base < 1.2 && r1_base < 2.0, "Lexington 1H twist too wild: yaw={y1_base:.2} roll={r1_base:.2}");
+        assert!(y2_base < 0.7 && r2_base < 1.2, "Lexington 2H twist too wild: yaw={y2_base:.2} roll={r2_base:.2}");
+        assert!(y2_fast < 0.8 && r2_fast < 1.3, "Lexington 2H 630RPM twist too wild: yaw={y2_fast:.2} roll={r2_fast:.2}");
+        assert!(b1_base > 1.0 && b2_base > 0.75, "Lexington full-auto must retain crisp palm kick: 1H={b1_base:.2}cm 2H={b2_base:.2}cm");
+        assert!(end1 < 0.05 && end2 < 0.05 && sleep1 && sleep2 && sleep1f && sleep2f, "Lexington burst did not settle");
+
+        // 60 / 90 / 120 Hz FPS invariance on Lexington.
+        let (_, r60, _, _) = peak_single_shot_at(&lex, HoldMode::TwoHanded, 1.0, 60);
+        let (_, r120, _, _) = peak_single_shot_at(&lex, HoldMode::TwoHanded, 1.0, 120);
+        assert!(((r60 - l2_r).abs() / l2_r) < 0.05, "Lexington 60Hz drift: {r60:.2} vs {l2_r:.2}");
+        assert!(((r120 - l2_r).abs() / l2_r) < 0.05, "Lexington 120Hz drift: {r120:.2} vs {l2_r:.2}");
     }
 }

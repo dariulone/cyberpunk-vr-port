@@ -212,9 +212,24 @@ fn throw_enter(call: &mut Call) {
     }
 }
 fn targeting_exit(call: &mut Call) {
-    let si = call.arg_handle(1);
-    if r::is_a(&owner(&si), "PlayerPuppet") && enabled() && pending(&machine_weapon(&si)) {
+    let (sc, si) = (call.arg_handle(0), call.arg_handle(1));
+    let (pl, weapon) = (owner(&si), machine_weapon(&si));
+    if !r::is_a(&pl, "PlayerPuppet") || !enabled() {
+        return;
+    }
+    if pending(&weapon) {
         call.set_result_bool(true);
+        return;
+    }
+    // RT now reaches the melee PSM for Flash & Thunderclap; never let an RT press cancel throw-aim for throwables.
+    if throwable(&weapon) && rt::static_call("MeleeTransition", "MeleeAttackPressed", &[A::H(&si)]).is_some_and(|o| Val::of(&o).bool()) {
+        if r::b(&super::game_system("GetPhotoModeSystem"), "IsPhotoModeActive", &[]) {
+            call.set_result_bool(false);
+            return;
+        }
+        let this = call.this();
+        let exit = r::b(&this, "ShouldInterruptHoldStates", &[A::H(&sc), A::H(&si)]) || !r::b(&this, "EnterCondition", &[A::H(&sc), A::H(&si)]);
+        call.set_result_bool(exit);
     }
 }
 fn no_aim_assist(call: &mut Call) {

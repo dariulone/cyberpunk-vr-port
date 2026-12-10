@@ -35,7 +35,12 @@ writes that recipe applied on top of this one: the hidden_area\\ file to use bes
 Output: <FNV-1a of the original>.dxil, a signed container with nothing appended, loaded from `asym_ao\\`
 beside the plugin (Render/HiddenAreaShaders.cpp, CyberpunkVR_AsymAoPatch).
 
-  py -3.13 -B asym_ao_shaders.py --shaders DIR_WITH_ORIGINAL_DXIL --out OUT_DIR [--ham-out DIR] [--centre const:X,Y]
+--es-out DIR also writes the cone traces without the wide merge (ao_merge) for `asym_ao_es\\`: engine stereo never
+tags the block for the merge (ssr_merge.rs PrepareConeAo), so there its lost-sample count, stores and lookup are dead.
+shader_patches.rs binds them in place of the `asym_ao\\` twin under engine stereo. The temporal pass has no merge and
+gets no ES twin.
+
+  py -3.13 -B asym_ao_shaders.py --shaders DIR_WITH_ORIGINAL_DXIL --out OUT_DIR [--ham-out DIR] [--es-out DIR] [--centre const:X,Y]
 """
 import argparse
 import re
@@ -208,8 +213,12 @@ def cross_steps(ir, defs, b3, s):
     zp_line = re.search(r'(?m)^  (%\d+) = extractvalue %dx\.types\.ResRet\.f32 ' + re.escape(pix.group(1)) + r', 0\n', ir)
     zp = zp_line.group(1)
     q = '%asym.ao.'
+    # a crossed step's eye-local u in the other eye: ub = ua + 0.5 (cbx - cx - kab), the same for every step
     kab = (f'  {q}kd = fmul fast float {s["tanx"]}, {zp}\n'
-           f'  {q}kab = fdiv fast float {s["sep"]}, {q}kd\n')
+           f'  {q}kab = fdiv fast float {s["sep"]}, {q}kd\n'
+           f'  {q}kc = fsub fast float {s["cbx"]}, {s["cx"]}\n'
+           f'  {q}kk = fsub fast float {q}kc, {q}kab\n'
+           f'  {q}kh = fmul fast float {q}kk, 5.000000e-01\n')
     ir = ir[:zp_line.end()] + kab + ir[zp_line.end():]
     gathers = re.findall(r'(?m)^  (%\d+) = call %dx\.types\.ResRet\.f32 @dx\.op\.textureGather\.f32\(i32 73, %dx\.types\.Handle '
                          + re.escape(t0) + r', %dx\.types\.Handle %\d+, float (%\d+), float (%\d+), ', ir)
@@ -235,13 +244,7 @@ def cross_steps(ir, defs, b3, s):
             f'  {p}hi = fcmp fast ogt float {p}ua, 1.000000e+00',
             f'  {p}ob = or i1 {p}lo, {p}hi',
             f'  {p}x = and i1 {p}ob, {s["on"]}',
-            f'  {p}n2 = fmul fast float {p}ua, 2.000000e+00',
-            f'  {p}na = fadd fast float {p}n2, -1.000000e+00',
-            f'  {p}t1 = fsub fast float {p}na, {s["cx"]}',
-            f'  {p}t2 = fsub fast float {p}t1, {q}kab',
-            f'  {p}nb = fadd fast float {p}t2, {s["cbx"]}',
-            f'  {p}h = fmul fast float {p}nb, 5.000000e-01',
-            f'  {p}ub = fadd fast float {p}h, 5.000000e-01',
+            f'  {p}ub = fadd fast float {p}ua, {q}kh',
             f'  {p}uh = fmul fast float {p}ub, 5.000000e-01',
             f'  {p}uf = fadd fast float {p}uh, {s["offb"]}',
             f'  {p}u = select i1 {p}x, float {p}uf, float {u}',
@@ -728,6 +731,7 @@ def main():
     parser.add_argument('--shaders', type=Path, required=True, help='original shaders named <fnv1a>.dxil')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--ham-out', type=Path, help='also write the hidden-area recipe on top, where one exists')
+    parser.add_argument('--es-out', type=Path, help='also write the cone traces without the wide merge (engine stereo)')
     parser.add_argument('--centre', default='row', help='row (the plugin-written centre, default) or const:X,Y')
     args = parser.parse_args()
     kind, _, value = args.centre.partition(':')
@@ -751,6 +755,11 @@ def main():
                 combined, _, _ = build(original, centre, ham.RECIPES[key][1], merge=merge)
                 (args.ham_out / ('%016x.dxil' % key)).write_bytes(combined)
                 print('OK %016x hidden-area recipe on top: %d bytes' % (key, len(combined)))
+            if args.es_out and merge:
+                args.es_out.mkdir(parents=True, exist_ok=True)
+                clean, _, _ = build(original, centre)
+                (args.es_out / ('%016x.dxil' % key)).write_bytes(clean)
+                print('OK %016x engine stereo, no wide merge: %d bytes' % (key, len(clean)))
         except Exception as error:
             print('FAILED %016x %s: %s' % (key, name, error)); failed += 1
     return 1 if failed else 0

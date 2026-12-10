@@ -416,7 +416,7 @@ namespace cvr::detail {
 // amd_fidelityfx_dx12) and hooked there. 2.5 links amd_fidelityfx_loader_dx12 statically and has no such
 // function: Install() above hooks the loaded module's exports instead.
 
-// sub_142287A20 asks the FidelityFX API for its upscaler providers (ffxQuery GET_VERSIONS) and keeps
+// sub_143469770 asks the FidelityFX API for its upscaler providers (ffxQuery GET_VERSIONS) and keeps
 // one version id per family in the manager: +0x90 "2.x", +0x98 "3.x", +0xA0 "4.x", -1 when absent.
 // The game offers FSR 4 only when +0xA0 is set (sub_141D40FF0), which needs an RDNA 4 driver; the
 // ResolutionScaling "FSR4" path then creates its context with that version as an override
@@ -440,7 +440,7 @@ static __int64 __fastcall Detour_FfxApiProviders(int64_t* manager) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return result;
 }
-CVR_DETOUR("[upscaler] FidelityFX API providers sub_142287A20", FFX_API_PROVIDERS_RVA, Detour_FfxApiProviders, g_orig_ffx_api_providers)
+CVR_DETOUR("[upscaler] FidelityFX API providers sub_143469770", FFX_API_PROVIDERS_RVA, Detour_FfxApiProviders, g_orig_ffx_api_providers)
 }  // namespace cvr::detail
 #endif
 #endif

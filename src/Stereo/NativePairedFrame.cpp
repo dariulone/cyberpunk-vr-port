@@ -173,7 +173,7 @@ bool Compatible(){
     CyberpunkVR_PreparationRootCompatible=valid?1:2;return valid;
 #else
     const auto base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));std::array<uint8_t,0xA00> code{};SIZE_T copied{};
-    bool valid=ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(base+0x409DD4),code.data(),code.size(),&copied) && copied==code.size();
+    bool valid=ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(base+0x343EEE0),code.data(),code.size(),&copied) && copied==code.size();
     uint64_t hash=14695981039346656037ull;for(auto byte:code)hash=(hash^byte)*1099511628211ull;
     valid=valid && hash==0xDED3369EB748ED88ull;CyberpunkVR_PreparationRootCompatible=valid?1:2;return valid;
 #endif
@@ -202,14 +202,14 @@ uintptr_t Hook(void* renderer,void* context){
     if(data)cvr::stereo::preparation::RootCompleted(data,generation);
     return result;
 }
-CVR_DETOUR_IF("[single-pass] bounded paired-frame root",0x409DD4,Hook,original,Compatible)
+CVR_DETOUR_IF("[single-pass] bounded paired-frame root",0x343EEE0,Hook,original,Compatible)
 bool GraphCompatible(){
     if(!GetEnvironmentVariableW(L"CVR_STEREO_PAIRED_ROOT",nullptr,0))return false;
 #if CVR_RUST_VRIK
     return cvr_npf_code(1,reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
 #else
     const auto base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));std::array<uint8_t,0x5F> bytes{};
-    if(!Read(base+0x547CF4,bytes.data(),bytes.size()))return false;
+    if(!Read(base+0x3515690,bytes.data(),bytes.size()))return false;
     uint64_t hash=14695981039346656037ull;for(auto byte:bytes)hash=(hash^byte)*1099511628211ull;
     return hash==0xB21BDD71777C2FE4ull;
 #endif
@@ -220,7 +220,7 @@ bool NativeSortCompatible(){
 #else
     static const bool valid=[] {
         constexpr struct Code {UINT rva,bytes;uint64_t hash;} code[]{
-            {0x8E9B28,0x1A2,0xBBD50CE198B2DC60ull},{0x8E9FEC,0xDE,0x7EDD805AFDD84978ull}};
+            {0x35153A0,0x1A2,0xBBD50CE198B2DC60ull},{0x35152B0,0xDE,0x7EDD805AFDD84978ull}};
         const auto base=reinterpret_cast<uintptr_t>(g_exe_base);std::array<uint8_t,0x200> bytes{};
         for(const auto& row:code){if(!Read(base+row.rva,bytes.data(),row.bytes))return false;
             uint64_t hash=14695981039346656037ull;for(UINT i=0;i<row.bytes;++i)hash=(hash^bytes[i])*1099511628211ull;
@@ -230,7 +230,7 @@ bool NativeSortCompatible(){
 #endif
 }
 bool NativeSort(void* graph){
-    __try{reinterpret_cast<void(*)(void*)>(reinterpret_cast<uintptr_t>(g_exe_base)+0x8E9B28)(graph);return true;}
+    __try{reinterpret_cast<void(*)(void*)>(reinterpret_cast<uintptr_t>(g_exe_base)+0x35153A0)(graph);return true;}
     __except(EXCEPTION_EXECUTE_HANDLER){return false;}
 }
 void CompareOwnedGraph(){
@@ -370,7 +370,7 @@ uintptr_t GraphHook(void* graph,void* context,void* job){
     }
     return declare();
 }
-CVR_DETOUR_IF("[single-pass] owned paired graph snapshot",0x547CF4,GraphHook,originalDeclare,GraphCompatible)
+CVR_DETOUR_IF("[single-pass] owned paired graph snapshot",0x3515690,GraphHook,originalDeclare,GraphCompatible)
 
 using QueueGraphNodes=uintptr_t(*)(void*,void*,void*);
 QueueGraphNodes originalQueueGraph{};
@@ -392,10 +392,10 @@ bool GraphJobsCompatible(){
     if(!cvr_npf_graph_jobs(base,diagnostic+3))return false;
 #else
     constexpr struct Code {UINT rva,bytes;uint64_t hash;} code[]{
-        {0x32D60C,0x12C,0x9C49D739DEEFCCACull},{0x2744CC,0x4A,0xBF52C1744ED0577Cull},
-        {0x272B40,0x183,0xFDFF35624D704435ull},{0x2746D8,0x156,0xA28DBE6ABEB41274ull},
-        {0x272DB8,0xCA,0x68358540D95CCC78ull},{0x32DE14,0x15,0xE9AA994824C7FD8Bull},
-        {0x333374,0x98,0x6B7C1293E9814833ull}};
+        {0x343E2E0,0x12C,0x9C49D739DEEFCCACull},{0x2744CC,0x4A,0xBF52C1744ED0577Cull},
+        {0x3810050,0x183,0xFDFF35624D704435ull},{0x2746D8,0x156,0xA28DBE6ABEB41274ull},
+        {0x380C520,0xCA,0x68358540D95CCC78ull},{0x32DE14,0x15,0xE9AA994824C7FD8Bull},
+        {0x33F1F70,0x98,0x6B7C1293E9814833ull}};
     // Queue/destructor bodies are also audited in the existing collector path.
     std::array<uint8_t,0x200> bytes{};const auto base=reinterpret_cast<uintptr_t>(g_exe_base);
     diagnostic[1]=base;
@@ -452,7 +452,7 @@ uintptr_t QueueGraphNodesHook(void* owner,void* graph,void* groups){
     }
     return result;
 }
-CVR_DETOUR_IF("[single-pass] retain complete native graph jobs",0x32D60C,QueueGraphNodesHook,originalQueueGraph,GraphJobsCompatible)
+CVR_DETOUR_IF("[single-pass] retain complete native graph jobs",0x343E2E0,QueueGraphNodesHook,originalQueueGraph,GraphJobsCompatible)
 
 using CompileResourcePool=uintptr_t(*)(void*,uint8_t,void*);
 CompileResourcePool originalCompilePool{};
@@ -464,13 +464,13 @@ bool ResourceUsesCompatible(){
     const bool valid=cvr_npf_code(4,base);
 #else
     std::array<uint8_t,0x1FF> bytes{};const auto base=reinterpret_cast<uintptr_t>(g_exe_base);
-    if(!Read(base+0x3E0330,bytes.data(),bytes.size()))return false;
+    if(!Read(base+0x35ABFA0,bytes.data(),bytes.size()))return false;
     uint64_t hash=14695981039346656037ull;for(const auto byte:bytes)hash=(hash^byte)*1099511628211ull;
     if(hash!=0xEBAB3552ECE2A243ull)return false;
     constexpr struct Code {UINT rva,bytes;uint64_t hash;} markers[]{
-        {0x332D5C,0x234,0x9A47DEBAE35DF58Bull},{0xB29460,0x2A,0x152DF25F77AF9491ull},
-        {0x655FAC,0xF2,0x2FCB059521D7B173ull},{0x338C04,0xAE,0xF3B76F14B0B8A294ull},
-        {0x3EB51C,0xA0E,0xBBDE080A046F1FEFull}};  // 2.5 inlines 2.31's cold chunk 0x1E43FD8 into sub_1403EB51C
+        {0x35160B0,0x234,0x9A47DEBAE35DF58Bull},{0xB29460,0x2A,0x152DF25F77AF9491ull},
+        {0x33F2130,0xF2,0x2FCB059521D7B173ull},{0x338C04,0xAE,0xF3B76F14B0B8A294ull},
+        {0x35AB1F0,0xA0E,0xBBDE080A046F1FEFull}};  // 2.5 inlines 2.31's cold chunk 0x40056A8 into sub_1435AB1F0
     std::array<uint8_t,0xB00> body{};bool valid=true;
     for(const auto& row:markers){if(!Read(base+row.rva,body.data(),row.bytes)){valid=false;break;}
         uint64_t actual=14695981039346656037ull;for(UINT i=0;i<row.bytes;++i)actual=(actual^body[i])*1099511628211ull;
@@ -520,7 +520,7 @@ uintptr_t CompilePoolHook(void* pool,uint8_t mode,void* job){
         }}
     return result;
 }
-CVR_DETOUR_IF("[single-pass] exact pre-compiler resource uses",0x3E0330,CompilePoolHook,originalCompilePool,ResourceUsesCompatible)
+CVR_DETOUR_IF("[single-pass] exact pre-compiler resource uses",0x35ABFA0,CompilePoolHook,originalCompilePool,ResourceUsesCompatible)
 
 using ProxyGather=uintptr_t(*)(void*,void*);
 ProxyGather originalProxyGather{};
@@ -530,7 +530,7 @@ bool ProxyGatherCompatible(){
     return cvr_npf_code(5,reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
 #else
     std::array<uint8_t,0x108> bytes{};
-    if(!Read(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))+0x33020C,bytes.data(),bytes.size()))return false;
+    if(!Read(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))+0x34FEC70,bytes.data(),bytes.size()))return false;
     uint64_t hash=14695981039346656037ull;for(auto byte:bytes)hash=(hash^byte)*1099511628211ull;
     return hash==0xDED60A539B29A3F2ull;
 #endif
@@ -547,7 +547,7 @@ uintptr_t ProxyGatherHook(void* context,void* range){
     const auto result=originalProxyGather(context,range);
     cvr::stereo::preparation::EndProxyGather(ticket);return result;
 }
-CVR_DETOUR_IF("[single-pass] native proxy preparation inputs",0x33020C,ProxyGatherHook,originalProxyGather,ProxyGatherCompatible)
+CVR_DETOUR_IF("[single-pass] native proxy preparation inputs",0x34FEC70,ProxyGatherHook,originalProxyGather,ProxyGatherCompatible)
 
 using CreateDependencies=uintptr_t(*)(void*,void*,void*);
 CreateDependencies originalDependencies{};
@@ -565,8 +565,8 @@ bool ScheduleCompatible(){
     const bool matched=cvr_npf_code(6,reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
 #else
     struct Region {uintptr_t offset;size_t size;uint64_t hash;};
-    constexpr Region regions[]{{0x8EA1C8,0x132,0xC35ED8EB6A3F9C5Dull},{0x32D60C,0x12C,0x9C49D739DEEFCCACull},
-        {0x3E8F58,0x199,0x80DA43519D13BA70ull},{0x40B10C,0x82,0x177EF1EE2846E667ull}};
+    constexpr Region regions[]{{0x343E0F0,0x132,0xC35ED8EB6A3F9C5Dull},{0x343E2E0,0x12C,0x9C49D739DEEFCCACull},
+        {0x343E5A0,0x199,0x80DA43519D13BA70ull},{0x40B10C,0x82,0x177EF1EE2846E667ull}};
     const auto base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));bool matched=true;
     for(const auto& region:regions){std::array<uint8_t,0x200> bytes{};matched=matched && Read(base+region.offset,bytes.data(),region.size);
         uint64_t hash=14695981039346656037ull;for(size_t i=0;i<region.size;++i)hash=(hash^bytes[i])*1099511628211ull;
@@ -629,7 +629,7 @@ uintptr_t DependenciesHook(void* graph,void* groups,void* parent){
     if(apply)ScheduleTime(2,ScheduleNow()-nativeBegin);
     return result;
 }
-CVR_DETOUR_IF("[single-pass] bounded CPU preparation schedule",0x8EA1C8,DependenciesHook,originalDependencies,ScheduleCompatible)
+CVR_DETOUR_IF("[single-pass] bounded CPU preparation schedule",0x343E0F0,DependenciesHook,originalDependencies,ScheduleCompatible)
 }
 }
 namespace cvr::stereo::preparation {

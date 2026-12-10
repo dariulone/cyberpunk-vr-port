@@ -2,12 +2,12 @@
 // in Stereo/EngineStereo.hpp; why, and the measurements, in docs/engine-stereo-plan.md. This file holds the
 // switch and the three numbers the engine asks the Odyssey 3D SDK wrapper for.
 //
-// WHERE THE EYES COME FROM (IDA, 2.5). The view producer sub_1404240DC, when render feature 98 is on, asks the
+// WHERE THE EYES COME FROM (IDA, 2.5). The view producer sub_1434642E0, when render feature 98 is on, asks the
 // platform for eye separation (vfunc +1088 -> sub_142284990, wrapper float +0x570), the first-person plane's
 // separation (+1096 -> sub_1422849D0, +0x57C) and convergence (+1104 -> sub_142284950, +0x56C); the first-person
-// plane's convergence is the cvar float dword_143D31790. The camera build sub_14206EC30 clones each plane's
+// plane's convergence is the cvar float dword_144CE3A80. The camera build sub_14206EC30 clones each plane's
 // descriptor into a left (kind 1, +0x3D0) and a right (kind 2, +0x3D8) camera at centre -/+ 0.5 * sep * right
-// (camera+0x250), in metres, and the matrix builder sub_140296EA0 takes their projection as the centre's
+// (camera+0x250), in metres, and the matrix builder sub_1405E3A90 takes their projection as the centre's
 // symmetric one with the off-axis terms P20/P21 of a frustum converged at `conv`: P20 = zoom * (+-sep/2) /
 // (2 * tan(fov/2) * conv). The camera's own NDC shift (+0x30/+0x34) is applied after that, so the port's
 // asymmetric window still reaches both eyes through the clones.
@@ -231,8 +231,8 @@ namespace {
 constexpr uintptr_t SEPARATION_RVA = 0x2284990;
 constexpr uintptr_t WEAPON_SEPARATION_RVA = 0x22849D0;
 constexpr uintptr_t CONVERGENCE_RVA = 0x2284950;
-constexpr uintptr_t WEAPON_CONVERGENCE_RVA = 0x3D31790;   // .data float, read only by sub_1404240DC
-// The view's render feature bits (sub_1404240DC stores them at view+0x25B0); 98 is the stereo frame.
+constexpr uintptr_t WEAPON_CONVERGENCE_RVA = 0x4CE3A80;   // .data float, read only by sub_1434642E0
+// The view's render feature bits (sub_1434642E0 stores them at view+0x25B0); 98 is the stereo frame.
 constexpr size_t kViewFeatures = 0x25B0;
 constexpr int kStereoFeature = 98;
 // Far enough that the off-axis term is noise (P20 ~ 1e-8): both eyes look straight ahead, as a headset's do.
@@ -278,7 +278,7 @@ float __fastcall Detour_Convergence(void*) {
 // right for every plane, the first-person one with its own fov included, and the same on every rebuild (jitter,
 // history), so writing them each time is idempotent. The vertical fov stays the clone's, MAIN's: the eyes share
 // one vertical span (Runtimes/AsymmetricProjection.hpp Windows()), which is what MAIN was given.
-constexpr uintptr_t CAMERA_BUILD_RVA = 0x296EA0;
+constexpr uintptr_t CAMERA_BUILD_RVA = 0x5E3A90;
 constexpr size_t kAspect = 0x28, kShiftX = 0x30, kShiftY = 0x34;
 constexpr size_t kEyeKind = 0x398;    // 1 left, 2 right (sub_14206EC10)
 constexpr size_t kEyeFlags = 0x399;   // bit 1: an eye camera, built off-axis
@@ -337,8 +337,8 @@ __int64 __fastcall Detour_CameraBuild(uint8_t* camera) {
 }
 
 // THE FIRST-PERSON PLANE'S EYES WERE MOVED BACK TO ITS CENTRE. A plane with its own projection (plane 2, the
-// override the producer hands to sub_140422D2C; Stereo/AsymProjection.cpp) is rebuilt from it after the eyes were
-// cloned (sub_14042579C -> sub_14206EC30, centre -/+ sep/2 along the right vector), and the rebuild
+// override the producer hands to sub_1405E26E0; Stereo/AsymProjection.cpp) is rebuilt from it after the eyes were
+// cloned (sub_1405E2CD0 -> sub_14206EC30, centre -/+ sep/2 along the right vector), and the rebuild
 // (sub_140422AA4) writes the CENTRE descriptor's position into both clones before building them. The arms and the
 // gun were drawn from one point for both eyes, with only the convergence's off-axis term between them: a flat
 // picture at the convergence distance -- the monitor's design (0.5 m), at infinity with parallel convergence
@@ -350,7 +350,7 @@ constexpr size_t kLeftEye = 0x3D0, kRightEye = 0x3D8;
 constexpr size_t kPosition = 0x0;               // int x, y, z in 1/131072 m
 constexpr size_t kWorldPosition = 0x280;        // the same as float x, y, z, 1
 
-// THE UI IS LAID OUT FOR ONE EYE. Ink sizes every layer to the window (inkLayer::Resize, sub_14132654C, the one
+// THE UI IS LAID OUT FOR ONE EYE. Ink sizes every layer to the window (inkLayer::Resize, sub_140C8C8F0, the one
 // slot every layer class shares: the layer's size +0x30, its virtual window's, and the HUD entries' scale
 // min(w / 3840, h / 2160)). Two eyes wide, the HUD's design came out 1.326 pixels per unit, bound by the height,
 // where one eye's window fits it by the width at 0.690: every element, marker, subtitle and damage number 1.92x
@@ -363,9 +363,9 @@ constexpr size_t kWorldPosition = 0x280;        // the same as float x, y, z, 1
 // (Runtimes/OpenXRCapture.cpp) -- keep the window; laid out in one eye's they filled its left half, a tall picture
 // with the menu across its middle and nothing above or below (2026-10-24).
 // A layer drawn into a target of its own (the HUD, menus, notifications) is sized with it instead, by the slot
-// after (sub_140399094: the size, the target, the virtual window's size) -- the same rule there.
-constexpr uintptr_t LAYER_RESIZE_RVA = 0x132654C;
-constexpr uintptr_t LAYER_TARGET_RVA = 0x399094;
+// after (sub_140CE1B20: the size, the target, the virtual window's size) -- the same rule there.
+constexpr uintptr_t LAYER_RESIZE_RVA = 0xC8C8F0;
+constexpr uintptr_t LAYER_TARGET_RVA = 0xCE1B20;
 using LayerResizeFn = __int64(__fastcall*)(void*, int, int);
 using LayerTargetFn = __int64(__fastcall*)(void*, int, int, void*);
 LayerResizeFn g_orig_layer_resize = nullptr;
@@ -409,23 +409,23 @@ __int64 __fastcall Detour_LayerTarget(void* layer, int width, int height, void* 
     return g_orig_layer_target(layer, LayerWidth(layer, width, height), height, target);
 }
 
-// AND ITS CONTROLLERS ARE TICKED WITH IT. A layer's tick (sub_14060787C, inkLayer::ActiveTick) hands every
+// AND ITS CONTROLLERS ARE TICKED WITH IT. A layer's tick (sub_140C8CD60, inkLayer::ActiveTick) hands every
 // controller of the layer the screen it places things in -- projections (sub_1402A4774), mappins -- as the tick's
 // size (+16): the render window's, two eyes wide, not the layer's. A projected widget then landed at its point
 // in a screen twice the canvas's width. The layer's own size (+0x30) is the screen its canvas is.
 //
 // AND THE CAMERA THEY PLACE WORLD POINTS WITH IS ONE EYE'S. The tick's view (+8; sub_1409D63FC builds it, 16 bytes:
-// the vtable 0x3620AA8 and the gameCameraSystem) is that camera for every controller: projections (sub_1402A4B18)
-// and mappins (sub_14054A890) go through its world-to-screen (slot 13, sub_14054AD18 -> the camera system's +720),
-// its other projection (slot 16, sub_142144370 -> +712) and back (slot 14, sub_1429F403C -> +728). The camera is
+// the vtable 0x46D82F8 and the gameCameraSystem) is that camera for every controller: projections (sub_141A40A50)
+// and mappins (sub_14054A890) go through its world-to-screen (slot 13, sub_141A6B380 -> the camera system's +720),
+// its other projection (slot 16, sub_141A6B430 -> +712) and back (slot 14, sub_141A6B3E0 -> +728). The camera is
 // the game's, its frustum the window's: 100.3 degrees high, aspect 1.849, tan 2.2155 to each side -- two eye
 // windows across one eye's canvas. Everything placed off the canvas's centre came out at half its angle in the eye
 // and a marker clamped to the screen's edge sat towards the middle of the eye (2026-10-24: the car's marker,
 // turned away from it). The layer gets a view of its own on the same camera system, narrowed to the layer: NDC
 // across times the window's width over the layer's (2), the canvas's pixels as square in the eye as on it.
-constexpr uintptr_t LAYER_TICK_RVA = 0x60787C;
-constexpr uintptr_t UI_VIEW_VTABLE_RVA = 0x3620AA8;
-constexpr uintptr_t VIEW_PROJECT_RVA = 0x54AD18, VIEW_PROJECT_OTHER_RVA = 0x2144370, VIEW_UNPROJECT_RVA = 0x29F403C;
+constexpr uintptr_t LAYER_TICK_RVA = 0xC8CD60;
+constexpr uintptr_t UI_VIEW_VTABLE_RVA = 0x46D82F8;
+constexpr uintptr_t VIEW_PROJECT_RVA = 0x1A6B380, VIEW_PROJECT_OTHER_RVA = 0x1A6B430, VIEW_UNPROJECT_RVA = 0x1A6B3E0;
 constexpr size_t kLayerSize = 0x30;
 struct LayerTick { void* time; void* view; float size[2]; uint8_t flag; uint8_t pad[7]; };
 static_assert(offsetof(LayerTick, view) == 8 && offsetof(LayerTick, size) == 16 && offsetof(LayerTick, flag) == 24);
@@ -685,19 +685,19 @@ void NoteMainPrepared(const uint8_t* view) {
     }
 }
 
-CVR_DETOUR_IF("[engine-stereo] eye windows sub_140296EA0", CAMERA_BUILD_RVA, Detour_CameraBuild, g_orig_camera_build,
+CVR_DETOUR_IF("[engine-stereo] eye windows sub_1405E3A90", CAMERA_BUILD_RVA, Detour_CameraBuild, g_orig_camera_build,
               &Enabled)
-CVR_DETOUR_IF("[engine-stereo] one-eye UI inkLayer::Resize sub_14132654C", LAYER_RESIZE_RVA, Detour_LayerResize,
+CVR_DETOUR_IF("[engine-stereo] one-eye UI inkLayer::Resize sub_140C8C8F0", LAYER_RESIZE_RVA, Detour_LayerResize,
               g_orig_layer_resize, &Enabled)
-CVR_DETOUR_IF("[engine-stereo] one-eye UI layer target sub_140399094", LAYER_TARGET_RVA, Detour_LayerTarget,
+CVR_DETOUR_IF("[engine-stereo] one-eye UI layer target sub_140CE1B20", LAYER_TARGET_RVA, Detour_LayerTarget,
               g_orig_layer_target, &Enabled)
-CVR_DETOUR_IF("[engine-stereo] one-eye UI layer tick sub_14060787C", LAYER_TICK_RVA, Detour_LayerTick,
+CVR_DETOUR_IF("[engine-stereo] one-eye UI layer tick sub_140C8CD60", LAYER_TICK_RVA, Detour_LayerTick,
               g_orig_layer_tick, &Enabled)
-CVR_DETOUR_IF("[engine-stereo] one-eye UI view projection sub_14054AD18", VIEW_PROJECT_RVA, Detour_ViewProject,
+CVR_DETOUR_IF("[engine-stereo] one-eye UI view projection sub_141A6B380", VIEW_PROJECT_RVA, Detour_ViewProject,
               g_orig_view_project, &Enabled)
-CVR_DETOUR_IF("[engine-stereo] one-eye UI view projection sub_142144370", VIEW_PROJECT_OTHER_RVA,
+CVR_DETOUR_IF("[engine-stereo] one-eye UI view projection sub_141A6B430", VIEW_PROJECT_OTHER_RVA,
               Detour_ViewProjectOther, g_orig_view_project_other, &Enabled)
-CVR_DETOUR_IF("[engine-stereo] one-eye UI view unprojection sub_1429F403C", VIEW_UNPROJECT_RVA, Detour_ViewUnproject,
+CVR_DETOUR_IF("[engine-stereo] one-eye UI view unprojection sub_141A6B3E0", VIEW_UNPROJECT_RVA, Detour_ViewUnproject,
               g_orig_view_unproject, &Enabled)
 CVR_DETOUR_IF("[engine-stereo] convergence sub_142284950", CONVERGENCE_RVA, Detour_Convergence, g_orig_convergence,
               &Enabled)

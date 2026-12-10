@@ -4,7 +4,7 @@ A full 6DoF **VR mod for Cyberpunk 2077**. Both eyes are rendered by the engine 
 through OpenXR, and the motion controllers drive a full-body avatar with physics hands: you aim the real gun, pull
 the magazine out by hand, swing the blade, grab the steering wheel and pick things up.
 
-**Requires:** Cyberpunk 2077 **2.5** (PC) and an OpenXR runtime (SteamVR, Virtual Desktop, Meta Quest Link, Pico
+**Requires:** Cyberpunk 2077 **2.51** (PC) and an OpenXR runtime (SteamVR, Virtual Desktop, Meta Quest Link, Pico
 Connect, VDXR, ...). The package is self-contained: no other mods are needed.
 
 Repository: <https://github.com/dariulone/cyberpunk-vr-port>
@@ -276,6 +276,8 @@ People:
 - **[Louspirit](https://github.com/Louspirit)** — B toggles the equipped arm cyberware from empty hands.
 - **[ElvioRibeiro](https://github.com/ElvioRibeiro)** — the VRIK hands no longer freeze with low Windows memory
   allocations.
+- **[Atroxit](https://github.com/Atroxit)** — AMD Radeon fixes, FidelityFX frame generation and GPU telemetry,
+  foveated FSR, X3D V-Cache affinity and the PSO cache.
 - **[Kenney](https://kenney.nl/assets/input-prompts)** — the controller and keyboard glyphs in *Controls* (Input
   Prompts, CC0); the VR gesture icons are drawn to match (`tools/controls_icons/make_icons.py`).
 - **[Apex Neural Rendering](https://github.com/apex-compute/ANR)** — the ANR FG frame generation model, shipped

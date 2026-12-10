@@ -87,7 +87,7 @@ bool InstallProjStageHook() {
     if (!exe)
         return false;
 
-    uint8_t* found = reinterpret_cast<uint8_t*>(exe) + 0x5FBD37; // 2.31: 0x127970
+    uint8_t* found = reinterpret_cast<uint8_t*>(exe) + 0x5FBD37; // 2.31: 0x425A160
     const uint8_t expected[] = {
         0xF3, 0x0F, 0x10, 0xA2, 0x80, 0x00, 0x00, 0x00,
         0xF3, 0x0F, 0x10, 0xAA, 0x84, 0x00, 0x00, 0x00,

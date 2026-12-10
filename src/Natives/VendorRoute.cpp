@@ -77,12 +77,12 @@ bool Install() {
         return false;
     }
     const auto base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    auto* site=reinterpret_cast<uint8_t*>(base+0xB22F18);
+    auto* site=reinterpret_cast<uint8_t*>(base+0x1A47380);
     // Shared ink queue: GameSystemUI::QueueEvent (B22EF8) AND the quest UI
     // command (2C60920) call this. The quest command bypasses GameSystemUI.
     const uint8_t prefix[]={0x48,0x8b,0xc4,0x48,0x89,0x58,0x10,0x48,0x89,0x70,0x18,0x57,0x48,0x83,0xec,0x30};
     if(std::memcmp(site,prefix,sizeof(prefix)) ||
-       *reinterpret_cast<const uintptr_t*>(base+0x30BD9C0)!=base+0xB22EF8) {
+       *reinterpret_cast<const uintptr_t*>(base+0x49705F0)!=base+0xB22EF8) {
         Log("[vendor-route] UI queue byte guard mismatch\n");return false;
     }
     const auto created=MH_CreateHook(site,reinterpret_cast<void*>(&Queue),reinterpret_cast<void**>(&originalQueue));

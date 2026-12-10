@@ -256,7 +256,7 @@ pub fn decode_once(
         _ => return None,
     };
     if game == 0
-        || game > u64::MAX - 0x3BCDCB0
+        || game > u64::MAX - 0x4FD3DC0
         || !context_valid(current)
         || current.context != context
         || current.list != call.list
@@ -281,7 +281,7 @@ pub fn decode_once(
     let (mut actual_list, mut actual_state, mut submitted, mut signature) =
         (0u64, 0u64, 0u64, 0u64);
     let (mut context_kind, mut barriers, mut offset) = (0u32, 0u32, 0u32);
-    if !read_into(reader, user, game + 0x3BCDCA8, &mut native.registry)
+    if !read_into(reader, user, game + 0x4FD3DB8, &mut native.registry)
         || native.registry == 0
         || (frame.rva == 0x342B11 && frame.rdi != native.registry)
         || !read_into(reader, user, context + 0x30, &mut actual_list)
@@ -636,7 +636,7 @@ const OWN_FRAMES: u32 = 4;
 /// NativeIaCompatible: the three IA binding sites as this executable has them.
 pub fn native_ia_compatible() -> bool {
     static RESULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *RESULT.get_or_init(|| code(0x339150, 0x24D, 0x16AF_288F_10E7_FCCF) && code(0x342554, 0x52D, 0x0E75_80FE_6E75_1E01) && code(0x339DB0, 0xDC, 0xB9D1_AE5D_AB6A_FEA5))
+    *RESULT.get_or_init(|| code(0x38E8110, 0x24D, 0x16AF_288F_10E7_FCCF) && code(0x3546100, 0x52D, 0x0E75_80FE_6E75_1E01) && code(0x38E83F0, 0xDC, 0xB9D1_AE5D_AB6A_FEA5))
 }
 /// Native: the buffers the engine binds at its IA call up this stack -- the first frame in the image (its RVA within 32
 /// bits) whose registers decode (DecodeIa).
@@ -729,10 +729,10 @@ pub fn read_state_at_draw(list: u64, source: &OwnedLease) -> ReadState {
     static COMPATIBLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let compatible = *COMPATIBLE.get_or_init(|| {
         native_ia_compatible()
-            && code(0x337DA0, 0x180, 0xB36B_2D86_8965_D718)
-            && code(0x338390, 0xDF, 0x262E_AAB2_CEC6_F5E0)
-            && code(0x1EAF30, 0x136, 0xE809_17A1_96B7_1137)
-            && code(0x3445AC, 0x5A2, 0x612F_7F49_D216_A154)
+            && code(0x3902660, 0x180, 0xB36B_2D86_8965_D718)
+            && code(0x39242C0, 0xDF, 0x262E_AAB2_CEC6_F5E0)
+            && code(0x3924EE0, 0x136, 0x0A59_C888_9D6C_1BB4)
+            && code(0x38E7720, 0x5A2, 0x612F_7F49_D216_A154)
     });
     if !compatible {
         return ReadState { value: 0, status: 7, kind };
@@ -752,7 +752,7 @@ pub fn read_state_at_draw(list: u64, source: &OwnedLease) -> ReadState {
             }
             Some(Err(e)) if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND => {
                 static POOLS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *POOLS.get_or_init(|| code(0x342F48, 0x483, 0x232E_9A0D_5DBE_1C20) && code(0x22F2D00, 0x384, 0x09BF_1A44_FA19_923F)) {
+                if *POOLS.get_or_init(|| code(0x390D3A0, 0x483, 0x232E_9A0D_5DBE_1C20) && code(0x390CDF0, 0x384, 0x09BF_1A44_FA19_923F)) {
                     return ReadState { value: generic, status: 9, kind: 1 };
                 }
             }
@@ -908,17 +908,17 @@ const _: () = assert!(
 const CONTRACT: [(u64, u64, u64); 13] = [
     (0x341DE8, 111, 0x14D3_1448_25DB_188C),
     (0x342AA8, 116, 0x2E6C_6DB7_32EB_83BA),
-    (0xD5434C, 122, 0x5CD6_6A35_C9D8_CF94),
+    (0x38FD2E0, 122, 0x5CD6_6A35_C9D8_CF94),
     (0x413A74, 114, 0x6FAE_48C9_5AD7_9B1E),
-    (0x3424D4, 125, 0xB3E4_B97D_B74F_9914),
+    (0x38E8640, 125, 0xB3E4_B97D_B74F_9914),
     (0x342B1C, 41, 0xB4B1_D081_7B58_E382),
     (0x337230, 51, 0x0396_F3E2_9AEB_7926),
-    (0x3E3A0C, 423, 0x0EC5_161B_BFFB_F98F),
+    (0x38FC920, 423, 0x0EC5_161B_BFFB_F98F),
     (0x3E3BB4, 52, 0x1A0F_0B6F_177A_422C),
-    (0x337DA0, 384, 0xB36B_2D86_8965_D718),
-    (0x338390, 223, 0x262E_AAB2_CEC6_F5E0),
+    (0x3902660, 384, 0xB36B_2D86_8965_D718),
+    (0x39242C0, 223, 0x262E_AAB2_CEC6_F5E0),
     (0x15A3530, 341, 0xFB53_7E7D_4DF0_82B8),
-    (0x341E58, 1657, 0x2916_4AE9_FAF2_EB68),
+    (0x36051F0, 1657, 0x2916_4AE9_FAF2_EB68),
 ];
 /// NativeIndirectCompatible.
 pub fn native_indirect_compatible() -> bool {

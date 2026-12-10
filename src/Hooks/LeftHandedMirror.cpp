@@ -5,11 +5,11 @@
 // own: the single-wield branch by the features RightWeaponData, rightHandItemHandling, RightReloadData,
 // WeaponEquipType and the events RightShoot, RightReload ..., the branch of a pair's second gun by their Left*
 // twins. The engine names them after the slot the weapon hangs on (Cyberpunk2077.exe 2.5, RVA 0x218AD00:
-// LeftWeaponData / RightWeaponData, 0x218AC60: LeftReload / RightReload ...), so a weapon held alone on WeaponLeft
+// LeftWeaponData / RightWeaponData, 0x2206A90: LeftReload / RightReload ...), so a weapon held alone on WeaponLeft
 // drove the pair's branch: a hold made for the second of two guns, no recoil on its rounds.
 //
 // While the weapon is alone in the left hand, the names reaching the player's animation controller are mirrored at
-// its two doors -- ApplyFeature (0x53DC14) and PushEvent (0x824614), which the scripts' features and events and
+// its two doors -- ApplyFeature (0x18AEF80) and PushEvent (0x18AE810), which the scripts' features and events and
 // the engine's own pass through alike: the left weapon drives the single-wield branch, the empty right hand the
 // other. The single-wield animations that branch plays are then the right hand's own mirrored onto the left
 // (tools/lefthanded_anims, active under the anim wrapper vr_left_handed): the hold, each round's squeeze, the draw,
@@ -140,8 +140,8 @@ bool Matches(uintptr_t base, uintptr_t rva, const char* hex) {
     return true;
 }
 
-constexpr uintptr_t kApplyFeature = 0x53DC14;
-constexpr uintptr_t kPushEvent = 0x824614;
+constexpr uintptr_t kApplyFeature = 0x18AEF80;
+constexpr uintptr_t kPushEvent = 0x18AE810;
 
 bool Install() {
     const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));

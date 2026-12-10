@@ -152,3 +152,141 @@ pub fn field(which: u32) -> *mut c_void {
         }
     }
 }
+
+/// 2.51 inlined `GetCurrentRenderContext` (formerly 2.5 `0x337230`): reads `TLS[0]+0x198`, invoking
+/// `__dyn_tls_on_demand_init` (`0x3AC2628`) if `*(u8*)(TLS[0]+0x14) == 0`. Verified in `0x38E8C80`, `0x38F5A30`, `0x3901BB0`.
+///
+/// # Safety
+/// `base` must be the loaded `Cyberpunk2077.exe` 2.51 image base.
+pub unsafe fn current_render_context(base: usize) -> usize {
+    if base == 0 {
+        return 0;
+    }
+    let tls_array: *const usize;
+    unsafe {
+        core::arch::asm!(
+            "mov {}, gs:[0x58]",
+            out(reg) tls_array,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    if tls_array.is_null() {
+        return 0;
+    }
+    let tls0 = unsafe { *tls_array };
+    if tls0 == 0 {
+        return 0;
+    }
+    if unsafe { *((tls0 + 0x14) as *const u8) } == 0 {
+        let init: unsafe extern "C" fn() = unsafe { core::mem::transmute(base + 0x3AC_2628) };
+        unsafe { init() };
+    }
+    unsafe { *((tls0 + 0x198) as *const usize) }
+}
+
+unsafe extern "C" fn current_render_context_seh(base: *mut c_void) -> *mut c_void {
+    unsafe { current_render_context(base as usize) as *mut c_void }
+}
+
+/// SEH-guarded wrapper around `current_render_context`.
+pub fn current_render_context_guarded(base: usize) -> Option<usize> {
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: guarded_call4 runs current_render_context_seh inside SEH.
+    unsafe {
+        cvr_engine::code::guarded_call4(
+            current_render_context_seh as *const () as usize,
+            base as *mut c_void,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    }
+    .map(|p| p as usize)
+}
+
+/// 2.51 inlined descriptor table binder (formerly 2.5 `0x336D3C`): writes a CPU descriptor handle into
+/// `state`'s descriptor table for `(stage, kind, slot)` and marks its root range dirty.
+/// Verified against `0x38E86E0` (kind 0 SRV: `+1219 + 256*stage + 2*slot`),
+/// `0x38F60B0` (kind 1 UAV: `+2243 + 38*stage + 2*slot`),
+/// and `0x38E8C80` (kind 2 CBV: `+1107 + 28*stage + 2*slot`).
+///
+/// # Safety
+/// `state` must be a live engine binding state (`*(render_context + 0x60)`) and `descriptor_ptr` readable.
+pub unsafe fn bind_descriptor(
+    state: usize,
+    stage: u8,
+    kind: u32,
+    slot: u32,
+    descriptor_ptr: *const usize,
+    _force: bool,
+) {
+    if state == 0 || descriptor_ptr.is_null() {
+        return;
+    }
+    let descriptor = unsafe { *descriptor_ptr } as u64;
+    let st = state as *mut u64;
+    let layout = unsafe { *st.add(13) } as usize;
+    if layout == 0 {
+        return;
+    }
+    let offset = match kind {
+        0 => 1219usize + 256 * stage as usize + 2 * slot as usize,
+        1 => 2243usize + 38 * stage as usize + 2 * slot as usize,
+        2 => 1107usize + 28 * stage as usize + 2 * slot as usize,
+        _ => return,
+    };
+    let range = unsafe { *((layout + offset) as *const u8) };
+    if range == 0xFF {
+        return;
+    }
+    let entry = layout + 56 + 16 * range as usize;
+    let base_idx = unsafe { *((entry + 4) as *const u32) };
+    let start_reg = unsafe { *((entry + 8) as *const u16) } as u32;
+    let idx = slot.wrapping_add(base_idx).wrapping_sub(start_reg) as usize;
+    let mask = 1u64 << (range as u32);
+    unsafe { *st.add(15) &= !mask };
+    let slot_flag = (state + 128 + 4 * range as usize) as *mut i32;
+    let handles = unsafe { *st.add(5) } as *mut u64;
+    if handles.is_null() {
+        return;
+    }
+    let dirty = if unsafe { *slot_flag } >= 0 {
+        unsafe { *slot_flag = -1 };
+        true
+    } else {
+        unsafe { *handles.add(idx) != descriptor }
+    };
+    if dirty {
+        if descriptor != 0 {
+            unsafe { *handles.add(idx) = descriptor };
+        }
+        unsafe { *st.add(14) |= mask };
+    }
+}
+
+/// 2.51 inlined pending-barrier flush (formerly 2.5 `0x3E3BB4`): submits queued D3D12 resource barriers on
+/// `*(ctx + 0x30)` (count at `+0x534`, array at `+0x528`) via `ResourceBarrier` (slot 26) and clears the count.
+/// Verified in `0x38FC920` and `0x38FCC20`.
+///
+/// # Safety
+/// `native_context` must be the thread's live engine command context.
+pub unsafe fn flush_barriers(native_context: *mut c_void) {
+    let ctx = native_context as usize;
+    if ctx == 0 {
+        return;
+    }
+    let count = unsafe { core::ptr::read_volatile((ctx + 0x534) as *const u32) };
+    if count != 0 {
+        let list = unsafe { core::ptr::read_volatile((ctx + 0x30) as *const usize) };
+        let barriers = unsafe { core::ptr::read_volatile((ctx + 0x528) as *const usize) };
+        if list != 0 && barriers != 0 {
+            let vt = unsafe { *(list as *const *const usize) };
+            let resource_barrier: unsafe extern "system" fn(usize, u32, usize) =
+                unsafe { core::mem::transmute(*vt.add(26)) };
+            unsafe { resource_barrier(list, count, barriers) };
+        }
+        unsafe { core::ptr::write_volatile((ctx + 0x534) as *mut u32, 0) };
+    }
+}

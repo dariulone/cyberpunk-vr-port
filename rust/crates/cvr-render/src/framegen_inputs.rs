@@ -28,7 +28,7 @@ use cvr_crt::{format, Arg};
 use cvr_engine::code;
 use cvr_gpu::frame_capture::CameraData;
 use cvr_gpu::framegen_core;
-use cvr_gpu::input_copy::{cvr_gpu_framegen_copy_input, InputSlots, InputTag};
+use cvr_gpu::input_copy::{copy_input, DepthCopy, InputSlots, InputTag};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use windows::core::{s, w, Interface};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -571,7 +571,7 @@ fn native_camera(state: usize, view: u32) -> Option<CameraData> {
     c.camera_motion = p[0x1F3] != 0;
     c.reset = p[0x1F0] == 0;
     c.infinite = c.far_plane.is_infinite();
-    c.motion3d = code::read::<u8>(code::image_base() + 0x3914B80)? != 0;
+    c.motion3d = code::read::<u8>(code::image_base() + 0x4CE0F18)? != 0;
     valid_camera(&c).then_some(c)
 }
 
@@ -614,14 +614,14 @@ fn view_camera(view: usize) -> Option<CameraData> {
     c.jitter = [f(0x370), -jitter_y];
     let base = code::image_base();
     c.motion_scale = [
-        code::read::<f32>(base + 0x3BFA1E0)?,
-        code::read::<f32>(base + 0x3BFA230)?,
+        code::read::<f32>(base + 0x4CE3630)?,
+        code::read::<f32>(base + 0x4CE36B0)?,
     ];
     c.reset = code::read::<u8>(view + VIEW_HISTORY)? == 0;
     c.inverted = true;
     c.camera_motion = true;
     c.infinite = c.far_plane.is_infinite();
-    c.motion3d = code::read::<u8>(base + 0x3914B80)? != 0;
+    c.motion3d = code::read::<u8>(base + 0x4CE0F18)? != 0;
     valid_camera(&c).then_some(c)
 }
 /// std::max's choice: the second only when the first is less.
@@ -775,6 +775,7 @@ unsafe fn record_side(
     tags: &[InputTag],
     list: &ID3D12GraphicsCommandList,
     native: bool,
+    depth: &mut DepthCopy,
 ) -> (MutexGuard<'static, State>, bool) {
     let s = &mut *guard;
     let mut record: Option<Arc<Record>> = None;
@@ -859,7 +860,7 @@ unsafe fn record_side(
             has_motion: &mut copy.has_motion,
             bytes: &mut copy.bytes,
         };
-        if cvr_gpu_framegen_copy_input(list.as_raw(), tag, &slots) {
+        if copy_input(list.as_raw(), tag, &slots, depth) {
             stage(6);
             copied |= if tag.kind == 0 { 1 } else { 2 };
         }
@@ -907,7 +908,9 @@ unsafe fn record_side(
     (guard, complete)
 }
 
-unsafe fn record_inputs(tags: &[InputTag], command_list: *mut c_void, native: bool) -> bool {
+/// `compute`: the list's bindings are the caller's to lose (an upscaler library rebinds), so depth may be copied by a
+/// shader reading it in place.
+unsafe fn record_inputs(tags: &[InputTag], command_list: *mut c_void, native: bool, compute: bool) -> bool {
     if !capture_inputs_enabled() || command_list.is_null() || tags.len() > 32 {
         return false;
     }
@@ -941,6 +944,7 @@ unsafe fn record_inputs(tags: &[InputTag], command_list: *mut c_void, native: bo
         return false;
     }
     stage(4);
+    let mut depth = DepthCopy::new(compute);
     if !split_eyes(&pose) {
         return record_side(
             guard,
@@ -950,6 +954,7 @@ unsafe fn record_inputs(tags: &[InputTag], command_list: *mut c_void, native: bo
             tags,
             list,
             native,
+            &mut depth,
         )
         .1;
     }
@@ -965,6 +970,7 @@ unsafe fn record_inputs(tags: &[InputTag], command_list: *mut c_void, native: bo
             &halves,
             list,
             native,
+            &mut depth,
         );
         guard = g;
         complete = ok && complete;
@@ -1010,7 +1016,7 @@ pub unsafe extern "C" fn cvr_framegen_record_tags(
                 .unwrap_or_else(empty_tag)
         })
         .collect();
-    record_inputs(&decoded, command_list, false);
+    record_inputs(&decoded, command_list, false, false);
 }
 /// RecordNativeInputs: a native consumer's depth and motion (two tags).
 ///
@@ -1031,7 +1037,7 @@ pub unsafe extern "C" fn cvr_framegen_record_native_inputs(
             cvr_gpu::optics::cvr_optics_motion_vectors_tagged(tag.resource, cvr_cpp_framegen_verbose());
         }
     }
-    record_inputs(slice, list, true)
+    record_inputs(slice, list, true, false)
 }
 
 /// InstallInputHooks: slSetConstants and slEvaluateFeature, once sl.interposer.dll is loaded, then engine stereo's
@@ -1285,12 +1291,12 @@ fn current_consumer() -> Consumer {
     }
     // SAFETY: the C++ adapter.
     match crate::render_tls::current_node_work().wrapping_sub(base) {
-        0x557204 => Consumer::Taa,  // CRenderNode_ApplyTXAA
-        0x41CE60 => Consumer::Fsr2, // CRenderNode_ApplyFSR2
-        // CRenderNode_ApplyFSR3_0 (2.31: 0x1D4E8B0, ffx_fsr3_x64.dll) is gone in 2.5 with the ffx_* DLLs; FSR 3.x now
+        0x33EC690 => Consumer::Taa,  // CRenderNode_ApplyTXAA
+        0x346CD40 => Consumer::Fsr2, // CRenderNode_ApplyFSR2
+        // CRenderNode_ApplyFSR3_0 (2.31: 0x3F81EA0, ffx_fsr3_x64.dll) is gone in 2.5 with the ffx_* DLLs; FSR 3.x now
         // runs through ApplyFSR3 and amd_fidelityfx_loader_dx12.dll.
-        0x22873B0 => Consumer::FfxApi, // CRenderNode_ApplyFSR3, amd_fidelityfx_dx12.dll
-        0xD6C0C0 => Consumer::Xess,    // CRenderNode_ApplyXESS
+        0x346B360 => Consumer::FfxApi, // CRenderNode_ApplyFSR3, amd_fidelityfx_dx12.dll
+        0x33EFCD0 => Consumer::Xess,    // CRenderNode_ApplyXESS
         _ => Consumer::None,
     }
 }
@@ -1370,18 +1376,9 @@ fn describe(pool: usize, handle: u32, kind: u32, state: u32) -> Option<InputTag>
 fn read_handle(handle: u32, kind: u32, unused: u32) -> Option<InputTag> {
     native_debug(kind, 0, handle as u64);
     let base = code::image_base();
-    // SAFETY: the engine's current command context, called through the SEH adapter (no arguments).
-    let context = unsafe {
-        code::guarded_call4(
-            base + 0x337230,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        )
-    }? as usize;
+    let context = crate::render_tls::current_render_context_guarded(base)?;
     native_debug(kind, 1, context as u64);
-    let pool = code::read::<usize>(base + 0x3BCDCA8)?;
+    let pool = code::read::<usize>(base + 0x4FD3DB8)?;
     if context == 0 || pool == 0 || handle == 0 || handle > 0x100000 {
         return None;
     }
@@ -1548,7 +1545,7 @@ unsafe fn capture(list: *mut c_void, from_library: bool) {
     }
     let recorded = {
         let _internal = cvr_host::probe::Internal::new();
-        record_inputs(&tags, list, true)
+        record_inputs(&tags, list, true, from_library)
     };
     if !recorded {
         native_stage(2);

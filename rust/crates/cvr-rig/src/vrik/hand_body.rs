@@ -581,9 +581,9 @@ pub unsafe extern "C" fn VRHandMotion(_this: *mut c_void, frame: *mut Frame, out
     let scale = if spin {
         1.0
     } else if right != 0 {
-        g_VRScaleR
+        g_VRScaleR * super::camera_math::cvr_camera_world_scale()
     } else {
-        g_VRScaleL
+        g_VRScaleL * super::camera_math::cvr_camera_world_scale()
     };
     let game = [v[0] * scale, -v[2] * scale, v[1] * scale];
     let m = rotate(&g_VRCamModelRot, &game);

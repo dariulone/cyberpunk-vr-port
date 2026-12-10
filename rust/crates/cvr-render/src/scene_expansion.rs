@@ -1,5 +1,5 @@
 //! The scene graph expansion (`include/Render/SceneGraphExpansion.hpp`, `scene_expansion::Plan`): exact graph topology
-//! expansion only -- the selected GBuffer_Discard scene driver node (vtable 0x3094850, work 0x332D5C, view 0 or 1, a
+//! expansion only -- the selected GBuffer_Discard scene driver node (vtable 0x49AFFD0, work 0x35160B0, view 0 or 1, a
 //! 56-byte object) becomes its prefix section and a new tail node (the lowest free id) carrying the second section's
 //! definition, the tail taking over the selected node's outgoing edges after one new edge from the prefix; the source's
 //! edges and adjacency chains read exactly, the source compiling to its own ranks, both section definitions (8-aligned,
@@ -17,8 +17,8 @@ use crate::native::graph_snapshot::{field_u32, field_u64, Edge, Node};
 use crate::owned_native_graph::OwnedGraph;
 use crate::paired_frontier::{name, Edges};
 
-pub const SCENE_DRIVER_VTABLE: u64 = 0x3094850;
-pub const SCENE_DRIVER_WORK: u64 = 0x332D5C;
+pub const SCENE_DRIVER_VTABLE: u64 = 0x49AFFD0;
+pub const SCENE_DRIVER_WORK: u64 = 0x35160B0;
 
 /// scene_expansion::Definition.
 #[repr(C)]

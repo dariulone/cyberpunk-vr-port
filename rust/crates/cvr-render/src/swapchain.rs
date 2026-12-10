@@ -357,11 +357,17 @@ unsafe extern "system" fn hooked_present(
         // SAFETY: the game's window.
         unsafe { cvr_os_input_update_cursor_capture(hwnd) };
     }
-    // DLSS is loaded lazily after the renderer first evaluates a frame: the NGX hook is tried on every Present until it
-    // goes in.
+    // DLSS is loaded lazily after the renderer first evaluates a frame (or never, on non-NVIDIA without Streamline):
+    // probe every Present on NVIDIA (or before device vendor is known) so lazy Streamline/DLSS hooks install with
+    // zero latency, and throttle probes to every 120th Present on non-NVIDIA GPUs.
     static NGX_HOOK_TRIED: AtomicBool = AtomicBool::new(false);
-    if !NGX_HOOK_TRIED.load(Acquire) && crate::ngx::cvr_ngx_install() {
-        NGX_HOOK_TRIED.store(true, Release);
+    static NGX_PROBES: AtomicU32 = AtomicU32::new(0);
+    if !NGX_HOOK_TRIED.load(Acquire) {
+        let throttle = crate::single_pass::game_vendor().is_some_and(|v| v != 0x10DE);
+        let due = !throttle || NGX_PROBES.fetch_add(1, Relaxed) % 120 == 0;
+        if due && crate::ngx::cvr_ngx_install() {
+            NGX_HOOK_TRIED.store(true, Release);
+        }
     }
     // The stereo profiler's frame ends here (unconditional: it normalises what it accumulated), then the node-cut rule
     // and the stage replay's census.
@@ -372,7 +378,7 @@ unsafe extern "system" fn hooked_present(
         CyberpunkVR_StageReplayPoll();
     }
     // The presented size for the scene-depth picker, the choice reopened for the next frame.
-    let (w, h, known) = match desc_of(swapchain) {
+    let (w, h, known) = match desc {
         Some(d) => (d.BufferDesc.Width, d.BufferDesc.Height, true),
         None => (0, 0, false),
     };

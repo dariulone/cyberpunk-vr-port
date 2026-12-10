@@ -21,7 +21,7 @@ use red4ext_abi::cname::CName;
 use red4ext_abi::handle::Handle;
 use red4ext_abi::tweakdbid::from_name as tdbid;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const GUARD_THRUST_DOT: f64 = 0.50;
@@ -43,45 +43,37 @@ const RECOIL_STATS: [&str; 10] = [
 /// (base mechanical MOA & shotgun pellet spread stay at 1.0x).
 const VR_BLOOM_SCALE: f32 = 0.65;
 const SPREAD_BLOOM_STATS: [&str; 4] = ["SpreadChangePerShot", "SpreadAdsChangePerShot", "SpreadAdsMaxX", "SpreadAdsMaxY"];
-/// CP2077 2.5 `RecoilManager::GetTotalOffset(void* mgr, float* outVec3)` (single caller `sub_140369A40` @ `0x140369AB1`,
-/// which subtracts this offset directly from player camera angles). Hooking it prevents left-hand dual-wield weapons
-/// (whose `WeaponObject` attach skips wiring live stat observers and snapshots non-zero recoil stats) from kicking
-/// the VR camera, while leaving bullet spread, hitscan, animations, and VR hand recoil completely untouched.
-const RECOIL_CAM_OFFSET_RVA: usize = 0x2B76F70;
-const RECOIL_CAM_OFFSET_PROLOGUE: &str = "48 89 5C 24 08 57 48 83 EC 50 83 22 00 48 8D 59";
-static mut ORIGINAL_RECOIL_CAM_OFFSET: *mut core::ffi::c_void = core::ptr::null_mut();
+/// CP2077 2.51 inlined `RecoilManager::GetTotalOffset` into `sub_14245EA60` at `exe+0x245EB12`:
+/// `subss xmm3, xmm1; subss xmm5, xmm2` (`F3 0F 5C D9 F3 0F 5C EA`, 8 bytes), which subtracts the recoil offset
+/// directly from player camera angles. NOPing those 8 bytes when `CAMERA_KICK_SCALE == 0.0` prevents left-hand
+/// dual-wield weapons from kicking the VR camera while leaving bullet spread, hitscan, animations, and VR hand recoil
+/// untouched.
+const RECOIL_CAM_OFFSET_PATCH_RVA: usize = 0x245_EB12;
+const RECOIL_CAM_OFFSET_ORIG: [u8; 8] = [0xF3, 0x0F, 0x5C, 0xD9, 0xF3, 0x0F, 0x5C, 0xEA];
 static RECOIL_CAM_HOOK_DONE: AtomicBool = AtomicBool::new(false);
 
-unsafe extern "C" fn detour_recoil_cam_offset(mgr: *mut core::ffi::c_void, out_vec3: *mut f32) -> *mut f32 {
-    if CAMERA_KICK_SCALE == 0.0 && !out_vec3.is_null() {
-        // SAFETY: CP2077 2.5's `sub_142B76F70` writes 3 floats (`[rdx+0..+8]`) and returns `rdx`.
-        unsafe {
-            *out_vec3 = 0.0;
-            *out_vec3.add(1) = 0.0;
-            *out_vec3.add(2) = 0.0;
-        }
-        return out_vec3;
-    }
-    type OrigFn = unsafe extern "C" fn(*mut core::ffi::c_void, *mut f32) -> *mut f32;
-    let orig: OrigFn = unsafe { core::mem::transmute(ORIGINAL_RECOIL_CAM_OFFSET) };
-    unsafe { orig(mgr, out_vec3) }
-}
-
 fn ensure_recoil_cam_hook() {
-    if RECOIL_CAM_HOOK_DONE.swap(true, Ordering::AcqRel) || !cvr_engine::game_build::supported() {
+    if CAMERA_KICK_SCALE != 0.0
+        || RECOIL_CAM_HOOK_DONE.swap(true, Ordering::AcqRel)
+        || !cvr_engine::game_build::supported()
+    {
         return;
     }
-    let detours = [cvr_engine::hooks::Detour {
-        name: "RecoilManager::GetTotalOffset",
-        target: RECOIL_CAM_OFFSET_RVA,
-        absolute: false,
-        detour: detour_recoil_cam_offset as *const core::ffi::c_void,
-        original: core::ptr::addr_of_mut!(ORIGINAL_RECOIL_CAM_OFFSET),
-        expect: Some(RECOIL_CAM_OFFSET_PROLOGUE),
-    }];
-    match unsafe { cvr_engine::hooks::install_chain("vr-cam-recoil", &detours) } {
-        Ok(()) => log!("[CyberpunkVRPort_Weapon] installed native camera-recoil suppression hook @rva:{RECOIL_CAM_OFFSET_RVA:#x}\n"),
-        Err(e) => log!("[CyberpunkVRPort_Weapon] native camera-recoil hook skipped ({e:?})\n"),
+    let exe = cvr_engine::code::image_base();
+    if exe == 0 {
+        return;
+    }
+    let site = exe + RECOIL_CAM_OFFSET_PATCH_RVA;
+    let mut got = [0u8; 8];
+    if !cvr_engine::code::read_bytes(site, &mut got) || got != RECOIL_CAM_OFFSET_ORIG {
+        log!("[CyberpunkVRPort_Weapon] native camera-recoil patch skipped (signature mismatch @rva:{RECOIL_CAM_OFFSET_PATCH_RVA:#x})\n");
+        return;
+    }
+    // SAFETY: verified 8-byte `subss xmm3, xmm1; subss xmm5, xmm2` in sub_14245EA60.
+    if unsafe { cvr_engine::trampoline::patch_bytes(site, &[0x90; 8]) } {
+        log!("[CyberpunkVRPort_Weapon] installed native camera-recoil suppression patch @rva:{RECOIL_CAM_OFFSET_PATCH_RVA:#x}\n");
+    } else {
+        log!("[CyberpunkVRPort_Weapon] native camera-recoil patch failed @rva:{RECOIL_CAM_OFFSET_PATCH_RVA:#x}\n");
     }
 }
 
@@ -105,7 +97,7 @@ const RECOIL_KICK_BY_FAMILY: &[(&str, f64)] = &[
     ("achilles", 2.0), ("ajax", 1.3), ("ashura", 1.0), ("buck", 8.0), ("burya", 9.0), ("carnage", 12.0), ("chao", 0.4),
     ("copperhead", 0.9), ("cpo", 4.0), ("crusher", 5.6), ("defender", 0.466), ("dian", 0.24), ("erebus", 0.9), ("grad", 8.0),
     ("grit", 1.1), ("guillotine", 0.65), ("hercules", 1.1), ("hmg", 0.8), ("igla", 8.0), ("kappa", 0.24), ("kenshin", 0.8),
-    ("kolac", 3.8), ("kyubi", 1.4), ("lexington", 1.0), ("liberty", 2.0), ("ma70", 0.6), ("masamune", 1.2), ("metel", 4.5),
+    ("kolac", 3.8), ("kyubi", 1.4), ("lexington", 0.56), ("liberty", 2.0), ("ma70", 0.6), ("masamune", 1.2), ("metel", 4.5),
     ("nekomata", 7.2), ("nova", 3.5), ("nowaki", 1.1), ("nue", 3.2), ("omaha", 2.8), ("osprey", 6.5), ("overture", 4.0), ("palica", 5.6),
     ("pozhar", 5.4), ("pulsar", 0.85), ("quasar", 1.2), ("rasetsu", 7.0), ("rocketlauncher", 15.0), ("saratoga", 0.6),
     ("satara", 9.6), ("senkoh", 0.8), ("shigure", 0.55), ("shingen", 0.28), ("sidewinder", 0.56), ("silverhand", 1.9), ("slaughtomatic", 1.3),
@@ -761,21 +753,74 @@ pub(super) fn muzzle_words_position(words: &[u32; 8]) -> [f32; 3] {
         [0, 1, 2].map(|i| words[i] as i32 as f32 / 131072.0)
     }
 }
-fn update_muzzle(s: &mut State, wpn: &Handle, id: Option<u64>) {
-    // SAFETY: the weapon, held.
-    let Some(f) = (unsafe { crate::script_call::find_function(wpn.instance, "GetMuzzleSlotWorldTransform", 0) }) else { return };
-    let mut xf = WorldTransform([0; 8]);
-    // SAFETY: the weapon, held; the transform is a plain value written into our storage.
-    if !unsafe { crate::script_call::invoke_into(wpn.instance, f, &[], (&mut xf as *mut WorldTransform).cast()) } {
-        return;
+/// Normalize a quaternion and return its `+Y` (barrel forward) axis.
+fn quat_forward_y(q: [f32; 4]) -> Option<[f32; 3]> {
+    let n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if !n2.is_finite() || !(0.5..=1.5).contains(&n2) {
+        return None;
     }
-    let q = [f32::from_bits(xf.0[4]), f32::from_bits(xf.0[5]), f32::from_bits(xf.0[6]), f32::from_bits(xf.0[7])];
+    let inv = 1.0 / n2.sqrt();
+    let (x, y, z, w) = (q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv);
+    Some([2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)])
+}
+
+/// If a weapon's rigged `muzzle` slot quaternion (`mq`) has its `+Y` axis rotated away from the weapon
+/// entity's canonical `+Y` barrel axis (`wq`) by more than ~25 deg (`dot < 0.90` — e.g. Kang Tao L-69 Zhuo
+/// and Ba Xing Chong, whose `muzzle` slot `+Y` points straight up along weapon `+Z`), return `wq` instead so
+/// projectiles, Smart-Link lock-on cones, hitscan, and aim rays always follow the real barrel.
+pub(super) fn canonical_muzzle_quat(mq: [f32; 4], wq: Option<[f32; 4]>) -> ([f32; 4], Option<f32>) {
+    let Some(mf) = quat_forward_y(mq) else {
+        return (wq.unwrap_or(mq), None);
+    };
+    let Some(wq) = wq else {
+        return (mq, None);
+    };
+    let Some(wf) = quat_forward_y(wq) else {
+        return (mq, None);
+    };
+    let dot = mf[0] * wf[0] + mf[1] * wf[1] + mf[2] * wf[2];
+    if dot < 0.90 {
+        (wq, Some(dot))
+    } else {
+        (mq, None)
+    }
+}
+
+/// Read a weapon's live muzzle world position and barrel-aligned world orientation (`+Y` = barrel forward).
+pub(super) fn muzzle_world_pose(wpn: &Handle) -> Option<([f32; 3], [f32; 4])> {
+    if wpn.is_null() {
+        return None;
+    }
+    // SAFETY: live WeaponObject handle on main thread.
+    let f = unsafe { crate::script_call::find_function(wpn.instance, "GetMuzzleSlotWorldTransform", 0) }?;
+    let mut xf = WorldTransform([0; 8]);
+    // SAFETY: plain WorldTransform storage.
+    if !unsafe { crate::script_call::invoke_into(wpn.instance, f, &[], (&mut xf as *mut WorldTransform).cast()) } {
+        return None;
+    }
+    let pos = muzzle_position(&xf);
+    let mq = [f32::from_bits(xf.0[4]), f32::from_bits(xf.0[5]), f32::from_bits(xf.0[6]), f32::from_bits(xf.0[7])];
+    let wq = m::<[f32; 4]>(wpn, "GetWorldOrientation", &[]).ok();
+    let (q, corrected_dot) = canonical_muzzle_quat(mq, wq);
+    if let Some(dot) = corrected_dot {
+        static LAST_ROTATED_MUZZLE: AtomicU64 = AtomicU64::new(0);
+        let key = entity_hash(wpn).unwrap_or(1);
+        if LAST_ROTATED_MUZZLE.swap(key, Ordering::Relaxed) != key {
+            log!(
+                "[CyberpunkVRPort_Weapon] rotated muzzle slot detected (dot={dot:.3}); using weapon root barrel orientation\n"
+            );
+        }
+    }
+    Some((pos, q))
+}
+
+fn update_muzzle(s: &mut State, wpn: &Handle, id: Option<u64>) {
+    let Some((pos, q)) = muzzle_world_pose(wpn) else { return };
     native::<()>("SetVRMuzzleQuat", &[Value::Float(q[0]), Value::Float(q[1]), Value::Float(q[2]), Value::Float(q[3])]);
     // Smart guns lock targets in a cone around the targeting ray; the plugin points that ray down the barrel while this
     // reports a smart gun, refreshed every frame with the muzzle.
     let smart = is_smart_weapon(s, wpn, id);
     native::<()>("SetVRSmartWeapon", &[Value::Bool(smart)]);
-    let pos = muzzle_position(&xf);
     native::<()>("SetVRMuzzlePos", &[Value::Float(pos[0]), Value::Float(pos[1]), Value::Float(pos[2])]);
     if !s.reported_muzzle {
         s.reported_muzzle = true;
@@ -1249,5 +1294,59 @@ pub(in crate::mechanics) fn shutdown() {
         if !p.is_null() {
             guard_stats(s, &p, false, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn qmul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+        [
+            a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+            a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+            a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+            a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+        ]
+    }
+
+    #[test]
+    fn canonical_muzzle_quat_replaces_90deg_rotated_slot() {
+        // Weapon root oriented horizontally; muzzle slot pitched +90 deg around local X
+        // (mapping +Y -> +Z, matching Kang Tao L-69 Zhuo / Ba Xing Chong).
+        let wq = [0.0, 0.0, 0.70710677, 0.70710677]; // +90 deg yaw around Z -> +Y points -X
+        let pitch_90 = [0.70710677, 0.0, 0.0, 0.70710677];
+        let mq = qmul(wq, pitch_90);
+        let (out, dot) = canonical_muzzle_quat(mq, Some(wq));
+        assert_eq!(out, wq);
+        let d = dot.expect("rotated muzzle slot must report alignment dot");
+        assert!(d.abs() < 1e-4, "expected ~0 dot, got {d}");
+    }
+
+    #[test]
+    fn canonical_muzzle_quat_preserves_aligned_and_small_offset_slots() {
+        let wq = [0.0, 0.0, 0.0, 1.0];
+        let (out_same, dot_same) = canonical_muzzle_quat(wq, Some(wq));
+        assert_eq!(out_same, wq);
+        assert!(dot_same.is_none());
+
+        // 10 deg pitch offset (cos 10 deg ≈ 0.985 >= 0.90) stays intact.
+        let half = 5.0_f32.to_radians();
+        let small = [half.sin(), 0.0, 0.0, half.cos()];
+        let (out_small, dot_small) = canonical_muzzle_quat(small, Some(wq));
+        assert_eq!(out_small, small);
+        assert!(dot_small.is_none());
+    }
+
+    #[test]
+    fn canonical_muzzle_quat_handles_missing_or_invalid_inputs() {
+        let wq = [0.0, 0.0, 0.0, 1.0];
+        let (out_zero, dot_zero) = canonical_muzzle_quat([0.0; 4], Some(wq));
+        assert_eq!(out_zero, wq);
+        assert!(dot_zero.is_none());
+
+        let (out_no_wq, dot_no_wq) = canonical_muzzle_quat(wq, None);
+        assert_eq!(out_no_wq, wq);
+        assert!(dot_no_wq.is_none());
     }
 }

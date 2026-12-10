@@ -17,7 +17,7 @@
 //! The OpenXRManager's state stays the C++ half's for now: the slot pool, its leases and the lobby's intro overlay come
 //! in through callbacks.
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use cvr_camera::projection::{map_ndc_x, EyeWindow};
 use cvr_crt::{format, Arg};
@@ -365,7 +365,8 @@ pub unsafe extern "C" fn cvr_xr_capture_second_eye(
     }
     // No barrier on the source: a transition asserts the resource's current state, and this one is not ours to assert
     // about -- that lie is exactly what hung the device. Resting in COMMON it is promoted to the read state implicitly
-    // and decays back afterwards; sync_stereo creates it with ALLOW_SIMULTANEOUS_ACCESS so the overlap is defined.
+    // and decays back afterwards. capture_stable.rs creates it with no flags (not ALLOW_SIMULTANEOUS_ACCESS): its
+    // write and this read are ordered only by sharing the game's DIRECT queue.
     // ROTATE FIRST, then write: the slot taken here is the one the submit looks up by serial, so the producer never
     // touches an image a consumer is still copying out of.
     let slot_raw = (c.take_slot)(c.ctx);
@@ -720,7 +721,7 @@ impl Drop for CasFuseScope {
     }
 }
 /// The destination-sized region of `src` at column `x` (in COPY_SOURCE) copied and CAS-filtered onto `dst` (in
-/// COPY_DEST, left there), as the submission would have filtered `dst` after a plain copy (`halves`: its split). `size`:
+/// COPY_DEST, left there), as the submission would have filtered `dst` after a plain copy. `size`:
 /// the region the plain copy took, which must be the whole of `dst`. False records nothing: CAS off for this capture,
 /// or an image the pass cannot take.
 ///
@@ -733,7 +734,6 @@ unsafe fn copy_sharpened(
     x: u32,
     dst: &ID3D12Resource,
     size: (u32, u32),
-    halves: bool,
 ) -> bool {
     let plan = CAS_FUSE.with(|f| f.get());
     if !(plan.amount > 0.0) {
@@ -750,8 +750,8 @@ unsafe fn copy_sharpened(
         if !cvr_gpu::sharpen_pass::cvr_gpu_sharpen_pass_ensure(pass, device, desc.Format.0, desc.Width as u32, desc.Height) {
             return false;
         }
-        let split = if halves { (desc.Width / 2) as u32 } else { 0 };
-        p.record_from(list, src, x, dst, D3D12_RESOURCE_STATE_COPY_DEST, plan.sharpness, plan.amount, split)
+        // One eye per image (eye_desc wide under engine stereo): no seam inside it.
+        p.record_from(list, src, x, dst, D3D12_RESOURCE_STATE_COPY_DEST, plan.sharpness, plan.amount, 0)
     }
 }
 /// Notes an image `copy_sharpened` filtered, for the submission to skip.
@@ -814,14 +814,16 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
     let mut window: *mut c_void = core::ptr::null_mut();
     {
         let _scope = Scope::new(s.profile, STAGE_CAPTURE_MAIN);
-        let barriers = vec![
+        let barriers = [
             transition(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
             transition(snapshot, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
         ];
         // SAFETY: a recording list.
         unsafe { list.ResourceBarrier(&barriers) };
         let mut squeezed = false;
+        static MENU_WINDOW_IDLE_FRAMES: AtomicU32 = AtomicU32::new(0);
         if c.squeeze || c.loading_in_space {
+            MENU_WINDOW_IDLE_FRAMES.store(0, Relaxed);
             // The whole window for a menu under engine stereo, and the blit that squeezes it into one eye's snapshot.
             let mut blit: *const c_void = core::ptr::null();
             // SAFETY: the capture's device, borrowed.
@@ -909,6 +911,8 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
                 // SAFETY: a recording list.
                 unsafe { list.ResourceBarrier(&back) };
             }
+        } else if MENU_WINDOW_IDLE_FRAMES.fetch_add(1, Relaxed) >= 60 {
+            crate::xr_capture_state::release_menu_window_if_idle();
         }
         if !squeezed {
             // A whole-backbuffer copy is CopyResource's: the same size, or no fused CAS either.
@@ -921,7 +925,7 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
                 (0, (d.Width as u32, d.Height))
             };
             // SAFETY: a recording list and live resources, the capture's device.
-            if unsafe { copy_sharpened(list, s.device, bb, x, snapshot, size, c.split) }
+            if unsafe { copy_sharpened(list, s.device, bb, x, snapshot, size) }
             {
                 note_sharpened(true, c.snapshot);
             } else if c.engine_stereo {
@@ -931,6 +935,9 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
                 unsafe { list.CopyResource(snapshot, bb) };
             }
         }
+        // Engine stereo's second half is copied next with nothing drawn in between (the notice needs a loading
+        // window): the backbuffer stays in COPY_SOURCE for it and that branch returns it to PRESENT.
+        let bb_held = !out.loading_window && c.split;
         let after = [
             transition(
                 snapshot,
@@ -944,7 +951,7 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
             ),
         ];
         // SAFETY: a recording list.
-        unsafe { list.ResourceBarrier(&after) };
+        unsafe { list.ResourceBarrier(if bb_held { &after[..1] } else { &after[..] }) };
     }
 
     // ---- THE MONITOR SHOWS THE NOTICE AS THE EYES DO (Lobby/Intro.hpp): once the eyes have theirs, the window itself
@@ -1098,26 +1105,15 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
             let slot_raw = (s.take_slot)(ctx);
             // SAFETY: the pool's slot, borrowed.
             let Some(slot) = (unsafe { ID3D12Resource::from_raw_borrowed(&slot_raw) }) else {
+                barrier(list, bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
                 out.status = SECOND_EYE_NO_SLOT;
                 return;
             };
             let _scope = Scope::new(s.profile, STAGE_CAPTURE_SECOND);
-            let there = [
-                transition(
-                    bb,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                ),
-                transition(
-                    slot,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                ),
-            ];
-            // SAFETY: a recording list.
-            unsafe { list.ResourceBarrier(&there) };
+            // The backbuffer is still in COPY_SOURCE from MAIN's copy.
+            barrier(list, slot, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
             // SAFETY: a recording list and live resources, the capture's device.
-            if unsafe { copy_sharpened(list, s.device, bb, half_x(main ^ 1), slot, (eye_w, eye_h), false) } {
+            if unsafe { copy_sharpened(list, s.device, bb, half_x(main ^ 1), slot, (eye_w, eye_h)) } {
                 note_sharpened(false, slot_raw);
             } else {
                 copy_eye_half(list, slot, bb, half_x(main ^ 1), eye_w, eye_h);
@@ -1137,6 +1133,8 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
             // SAFETY: a recording list.
             unsafe { list.ResourceBarrier(&back) };
             captured = true;
+        } else {
+            barrier(list, bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
         }
     } else if c.afw_eye >= 0 && !c.menu_open && c.stereo_submit && sized {
         // AFW (Render/Afw.hpp): MAIN drew one eye; PureDark's frame warp makes the other one, for the same moment, out
@@ -1418,8 +1416,7 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
                     continue;
                 };
                 let desc = resource.GetDesc();
-                // Engine stereo's snapshot holds both eyes side by side: the filter keeps to each half.
-                let halves = if c.split && color == c.snapshot { (desc.Width / 2) as u32 } else { 0 };
+                // Each image is one eye (the snapshot is eye_desc wide under engine stereo): no seam to keep to.
                 if cvr_gpu::sharpen_pass::cvr_gpu_sharpen_pass_ensure(
                     pass,
                     c.device,
@@ -1434,7 +1431,7 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
                         color,
                         c.sharpness,
                         c.cas_amount,
-                        halves,
+                        0,
                     );
                 }
             }
@@ -1729,7 +1726,6 @@ extern "C" {
     static CyberpunkVR_StereoSubmit: i32;
     static CyberpunkVR_MonoMenu: i32;
     static CyberpunkVR_BindPoseToImage: i32;
-    static CyberpunkVR_AsymProjection: i32;
 }
 
 impl CaptureFrameIn {
@@ -1780,7 +1776,7 @@ impl CaptureFrameIn {
                 mono_menu: read(&raw const CyberpunkVR_MonoMenu) != 0,
                 bind,
                 keep_inputs: cvr_gpu::framegen_core::cvr_framegen_capture_inputs_enabled(),
-                asym_active: read(&raw const CyberpunkVR_AsymProjection) == 1,
+                asym_active: crate::eye_windows::projection_active(),
                 ensure_resources: h.ensure_resources,
                 loading_end: h.loading_end,
                 loading_begin: h.loading_begin,

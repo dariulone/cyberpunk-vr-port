@@ -324,8 +324,14 @@ fn is_in_game_module(addr: usize) -> bool {
 }
 fn is_readable_address_range(addr: usize, size: usize) -> bool {
     use windows_sys::Win32::System::Memory::*;
-    if addr == 0 || size == 0 || addr < 0x100_0000_0000 {
-        return false; // small or tagged values like 0x0000000100000000
+    if addr < 0x10000 || size == 0 || addr > 0x7FFF_FFFF_FFFF {
+        return false;
+    }
+    let Some(req_end) = addr.checked_add(size) else {
+        return false;
+    };
+    if req_end > 0x7FFF_FFFF_FFFF {
+        return false;
     }
     // SAFETY: a query about our own address space.
     let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
@@ -352,8 +358,8 @@ fn is_readable_address_range(addr: usize, size: usize) -> bool {
     if mbi.Protect & readable == 0 {
         return false;
     }
-    let end = mbi.BaseAddress as usize + mbi.RegionSize;
-    end >= addr && addr + size <= end
+    let end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+    end >= addr && req_end <= end
 }
 fn log_null(label: &CStr) {
     logf(c"  %s: null\n", &[label_arg(label)]);
@@ -538,7 +544,7 @@ struct Previous {
 }
 
 /// WorkerThread: eight seconds after the plugin loads, the live controls, the stereo module's node dispatcher (FIRST:
-/// both want RVA 0x332F90 and MinHook allows one hook per address), the PostStereo and Boot hook stages; then the loop.
+/// both want RVA 0x33F1C30 and MinHook allows one hook per address), the PostStereo and Boot hook stages; then the loop.
 #[no_mangle]
 pub extern "C" fn cvr_worker_thread_main() -> u32 {
     let r = rt();

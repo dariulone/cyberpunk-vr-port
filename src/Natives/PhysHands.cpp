@@ -8,7 +8,7 @@
 // Before the first call every slot used is checked against the address of its function in this very DLL; any other DLL
 // leaves the hands as they were.
 //
-// THE FILTER. The game's shader (Cyberpunk2077.exe+0x320794, every scene's) lets two shapes meet when the group of
+// THE FILTER. The game's shader (Cyberpunk2077.exe+0x6a4ec0, every scene's) lets two shapes meet when the group of
 // either (filter words 0-1) has a bit in the other's mask (words 2-3), and sends a pair to the game's own callback when
 // either mask has bit 62 or 63. So a hand's group is a bit no mask around it has (nothing reaches for it), and its mask
 // is what it may touch, chosen group by group (ChooseMask): the world, light loose bodies and kinematic ones (people,
@@ -743,7 +743,7 @@ void Sample(void* a, int type) {
 // player's groups has is never taken. The 2026-11-08 census at H10 had the world in 5c004, props in 1000 and 1c008
 // (with kinematic bodies in both), the player in 0 and 1. With kinematic groups left out the hands went through people.
 // Pairs to the game's filter callback are fine: it and the contact report look the actor up by the id in its userData,
-// and the hands' -1 finds nothing (Cyberpunk2077.exe 2.5: pairFound 0xC0EDC0, lookup 0x27D430, onContact 0x93FF10).
+// and the hands' -1 finds nothing (Cyberpunk2077.exe 2.5: pairFound 0x6F34C0, lookup 0x6A3B20, onContact 0x6F2A80).
 // A group whose kinematic capsules are mostly fat and tall is characters' controllers (an NPC's is a 0.4 m column round
 // it, the player's is group 1): a hand would stop a hand's width short of the body, so those are not met; the thin
 // short ones are limbs, and a hand stops on a limb.
@@ -7038,12 +7038,12 @@ struct RetailD6 {
     RetailD6() {
         const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base+reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
-        if (nt->FileHeader.TimeDateStamp != 0x6AD55DAF || nt->OptionalHeader.SizeOfImage != 0x0581B000) return;
-        const auto* slots = reinterpret_cast<const uintptr_t*>(base+0x3423198);
-        if (slots[0]!=base+0x1a15c20 || slots[6]!=base+0x1a14040 || slots[12]!=base+0x1a16040 || slots[16]!=base+0x1a142e0 ||
-            slots[28]!=base+0x1a15160 || slots[29]!=base+0x1a11a50 || slots[30]!=base+0x1a11a30) return;
+        if (nt->FileHeader.TimeDateStamp != 0x6B0DCF48 || nt->OptionalHeader.SizeOfImage != 0x06BBF000) return;
+        const auto* slots = reinterpret_cast<const uintptr_t*>(base+0x42c4b58);
+        if (slots[0]!=base+0x3bd6590 || slots[6]!=base+0x3bd49b0 || slots[12]!=base+0x3bd69b0 || slots[16]!=base+0x3bd4c50 ||
+            slots[28]!=base+0x3bd5ad0 || slots[29]!=base+0x3bd23c0 || slots[30]!=base+0x3bd23a0) return;
         const uint8_t createCall[]{0xff,0x90,0xf0,0,0,0,0x48,0x89,0x43,0x60};
-        if (std::memcmp(reinterpret_cast<const void*>(base+0x1a1138c),createCall,sizeof(createCall))==0) exe=base;
+        if (std::memcmp(reinterpret_cast<const void*>(base+0x3bd1cfc),createCall,sizeof(createCall))==0) exe=base;
     }
 };
 void* FindBladeBody(void* sc, const BladeRequest& request) {
@@ -7123,7 +7123,7 @@ void* CreateBladeRail(void* hand, const PxTransform& handFrame, void* target, co
     static const RetailD6 factory;
     if(!factory.exe) return nullptr;
     using Create=void*(*)(void*,void*,const PxTransform&,void*,const PxTransform&);
-    void* joint=reinterpret_cast<Create>(factory.exe+0x1a112b0)(physics,hand,handFrame,target,targetFrame);
+    void* joint=reinterpret_cast<Create>(factory.exe+0x3bd1c20)(physics,hand,handFrame,target,targetFrame);
     if(joint) {
         // Tracking loss, withdrawal and verified separation release this joint.
         // A hit-reaction impulse can otherwise break it during the first solver step.

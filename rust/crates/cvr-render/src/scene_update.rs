@@ -129,7 +129,7 @@ mod plugin {
     pub static CyberpunkVR_SceneUpdateMutationBytes: u32 = core::mem::size_of::<MutationEntry>() as u32;
     /// The eight detours are installed.
     extern "C" fn hooks_ready() -> bool {
-        [0x272B40, 0x3D74F8, 0xD33AB4, 0xB67920, 0x3D7A54, 0xC296F4, 0x67A92C, 0x4EFF98].iter().all(|&rva| cvr_detours_installed_at(rva))
+        [0x3810050, 0x34AEF70, 0x34CE4F0, 0x34CE3A0, 0x34CE430, 0x34CE320, 0x67A92C, 0x34AE250].iter().all(|&rva| cvr_detours_installed_at(rva))
     }
     // SAFETY: process-lifetime exports and plain functions.
     unsafe impl Sync for Runtime {}
@@ -422,7 +422,7 @@ fn active(scopes: &Scopes, producer: bool) -> Option<usize> {
 /// SourceQueue: the four known queueing callers and their callbacks (general, pre, membership, post).
 fn source_queue(caller: u64) -> Option<(u32, u64)> {
     const CALLERS: [u64; 4] = [0xCA653C, 0x3D7878, 0x3D7956, 0x3D6864];
-    const CALLBACKS: [u64; 4] = [0xD33AB4, 0xB67920, 0x3D7A54, 0xC296F4];
+    const CALLBACKS: [u64; 4] = [0x34CE4F0, 0x34CE3A0, 0x34CE430, 0x34CE320];
     CALLERS.iter().position(|&c| c == caller).map(|i| (i as u32, IMAGE_BASE.load(Relaxed) + CALLBACKS[i]))
 }
 fn before_queue(rt: &Runtime, store: &mut Store, scopes: &mut Scopes, frame: &ThunkFrame) -> u64 {

@@ -267,22 +267,22 @@ fn prefix_role(node: &Node, base: u64) -> u32 {
     };
     let word = field32(&node.definition, 24);
     match work {
-        0xC0F204 => 1,
-        0xBF436C => match word {
+        0x33F94B0 => 1,
+        0x33F5940 => match word {
             17 => 17,
             2 => 18,
             4 => 19,
             _ => 0,
         },
-        0xD5BAC4 if word < 4 && field32(&node.definition, 28) == 4 => 32 + word,
-        0x77596C => 40,
-        0x655FAC => match word {
+        0x357DEF0 if word < 4 && field32(&node.definition, 28) == 4 => 32 + word,
+        0x33F27D0 => 40,
+        0x33F2130 => match word {
             1 => 43,
             2 => 49,
             _ => 0,
         },
-        0xCB1E88 => 47,
-        0x332D5C => {
+        0x33F74F0 => 47,
+        0x35160B0 => {
             let pass = field64(&node.definition, 24);
             if pass == name("RenderPrep") {
                 41
@@ -343,7 +343,7 @@ impl Plan {
             || source_nodes.len() > 255
             || source_edges.len() > 65536
             || image_base == 0
-            || image_base > u64::MAX - 0xD5BAC4
+            || image_base > u64::MAX - 0x357DEF0
             || (boundary != SOLID && boundary != DISCARD)
         {
             return;
@@ -412,11 +412,11 @@ impl Plan {
             } else {
                 0
             };
-            if work == 0xC0F204 {
+            if work == 0x33F94B0 {
                 roles.collector = id;
                 counts[view][0] += 1;
             }
-            if work != 0x332D5C {
+            if work != 0x35160B0 {
                 continue;
             }
             let pass = field64(&node.definition, 24);
@@ -448,7 +448,7 @@ impl Plan {
                 return;
             }
             let node = nodes[&ready];
-            if node.work != image_base + 0x655FAC
+            if node.work != image_base + 0x33F2130
                 || field32(&node.bytes, 24) != eye as u32
                 || field32(&node.definition, 24) != 2
             {

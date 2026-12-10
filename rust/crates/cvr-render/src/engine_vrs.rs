@@ -1,6 +1,6 @@
 //! The engine's own adaptive shading rate under the port: its luminance cutoff.
 //!
-//! ComputeShadingRateImage (0x55831C) builds the rate image every G-buffer draw is shaded with (OVERRIDE combiner,
+//! ComputeShadingRateImage (0x33E8DE0) builds the rate image every G-buffer draw is shaded with (OVERRIDE combiner,
 //! rate_foveation.rs) from the luminance variance of each 16-pixel tile, coarsening a tile (up to 2x2) whose variance
 //! stays below Rendering/VariableRateShading/VarianceCutoff -- 0.025 by default, a desktop tuning. Read every frame by
 //! that node (with MotionFactor and ScreenEdgeFactor). In VR, at 1081x1169 per eye on the night street of AutoSave-4,
@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use cvr_engine::code;
 
 /// Rendering/VariableRateShading/VarianceCutoff: a ConfigVar<float> in .data (game 2.5, sub_1401608F0 builds it).
-const VARIANCE_CUTOFF_RVA: usize = 0x3C1_2490;
+const VARIANCE_CUTOFF_RVA: usize = 0x4D3_5A50;
 const NAME: &[u8] = b"VarianceCutoff\0";
 const CATEGORY: &[u8] = b"Rendering/VariableRateShading\0";
 const VALUE: usize = 0x30;

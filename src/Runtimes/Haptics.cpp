@@ -22,6 +22,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <cstdint>
+#include <atomic>
 #include <mutex>
 
 extern "C" {
@@ -57,6 +58,8 @@ struct Envelope {
 
 std::mutex g_lock;
 Envelope   g_hand[2];            // 0 left, 1 right
+// An envelope may still be playing (written under g_lock): Tick returns without the lock when not.
+std::atomic<bool> g_active{false};
 
 int64_t Qpc() {
     if (g_VRIKClockQpc) return g_VRIKClockQpc();
@@ -103,6 +106,7 @@ void Queue(int row, int handMask, float mul) {
         n.priority = pri;
         n.done = t;
         e = n;
+        g_active.store(true, std::memory_order_relaxed);
     }
     ++CyberpunkVR_HapticStats[0];
     CyberpunkVR_HapticStats[4] = row;
@@ -148,6 +152,7 @@ void Play(int event, int handMask) {
 }
 
 void Tick() {
+    if (!g_active.load(std::memory_order_relaxed)) return;
     struct Due { float amp; float sec; };
     Due due[2] = {};
     {
@@ -161,6 +166,8 @@ void Tick() {
             const double left = static_cast<double>(e.end[started] - now) / static_cast<double>(QpcFreq());
             if (left > 0.003) due[h] = { e.amp[started], static_cast<float>(left) };
         }
+        // Every segment started: nothing more to send until the next Queue.
+        if (g_hand[0].next >= kSegs && g_hand[1].next >= kSegs) g_active.store(false, std::memory_order_relaxed);
     }
     // The device call (src/Runtimes/HapticsDevice.cpp): OpenXR, or the PSVR2 bridge's own channel.
     for (int h = 0; h < 2; ++h) {

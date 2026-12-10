@@ -1,16 +1,16 @@
 //! ENGINE SINGLE PASS: under engine stereo the engine records a stereo chunk ONCE for both eyes.
 //!
-//! The 2.5 scene pass driver (sub_14033DDA4) sends every chunk of a scene pass twice: the eye switch (sub_142093FB0
+//! The 2.5 scene pass driver (sub_1433F76D0) sends every chunk of a scene pass twice: the eye switch (sub_142093FB0
 //! with 1) -- the left eye's camera constants uploaded and bound into the camera slot of the binding tables
-//! (sub_14228C9A0 -> binder sub_140337968), the left half's viewport (sub_140333A44) --, the record (sub_14229D450, or
-//! sub_140334CC0 for a chunk split over jobs), then the same with 2 and the same record again. The two records differ
+//! (sub_143487D30 -> binder sub_1438E8C80), the left half's viewport (sub_143900590) --, the record (sub_1434EEE80, or
+//! sub_1434EF0C0 for a chunk split over jobs), then the same with 2 and the same record again. The two records differ
 //! in the camera tables (root parameters 0 and 18 of the material root) and the viewport, nothing else, for every
 //! stage whose draws pair up (single_pass.rs pairs them at the D3D level and draws each pair as one view-instanced
 //! draw -- but the engine still prepared the right eye's draws: ~11 ms of render-worker CPU a frame).
 //!
 //! HERE THE SECOND RECORD IS NOT MADE. At the left eye's switch the right eye's switch runs first (its camera's
 //! binding and its viewport captured on their way through), then the left's; the record runs once while the D3D side
-//! broadcasts it (single_pass.rs): each time the engine's table materializer (sub_140335C3C) binds a binding table
+//! broadcasts it (single_pass.rs): each time the engine's table materializer (sub_143921A70) binds a binding table
 //! holding the left eye's camera, it is made a second time by the materializer itself with the right eye's camera in
 //! that slot -- the engine's own descriptor allocator and copy, the table it would have bound for the right eye -- and
 //! handed to the D3D side instead of the list; every draw then goes to both eyes: one draw of the view-instanced twin
@@ -33,12 +33,10 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 pub static CyberpunkVR_EngineSinglePass: AtomicU32 = AtomicU32::new(1);
 pub use crate::engine_single_pass_rules::*;
 
-pub const EYE_SWITCH_RVA: usize = 0x209_3FB0;
-pub const MATERIALIZE_RVA: usize = 0x33_5C3C;
-/// sub_140337230: the thread's render context (its binding state at +96).
-const RENDER_CONTEXT_RVA: usize = 0x33_7230;
-/// sub_1408F864C(binding): every table of the layout dirty again (the root signature changed).
-const ALL_DIRTY_RVA: usize = 0x8F_864C;
+pub const EYE_SWITCH_RVA: usize = 0x33F_7E00;
+pub const MATERIALIZE_RVA: usize = 0x392_1A70;
+/// sub_1439217C0(binding): every table of the layout dirty again (the root signature changed).
+const ALL_DIRTY_RVA: usize = 0x392_17C0;
 
 /// The trampolines MinHook writes: the eye switch, the materializer.
 #[allow(non_upper_case_globals)]
@@ -429,7 +427,7 @@ pub unsafe extern "C" fn eye_switch(switch: *mut c_void, context: *mut c_void, e
     }
 }
 
-/// The binder (sub_140337968: slot, resource, stage mask) bound a constant buffer: during a captured switch, the
+/// The binder (sub_1438E8C80: slot, resource, stage mask) bound a constant buffer: during a captured switch, the
 /// descriptor now in each stage's slot is that eye's.
 ///
 /// # Safety
@@ -472,7 +470,7 @@ pub unsafe fn after_bind(slot: u32, stages: u32) {
         count(C_CAPTURED);
     }
 }
-/// The viewport setter (sub_140333A44) ran with this rectangle's x: during a captured switch, that eye's.
+/// The viewport setter (sub_143900590) ran with this rectangle's x: during a captured switch, that eye's.
 pub fn viewport_set(x: i32) {
     with(|t| {
         if t.capture != NONE {
@@ -489,8 +487,7 @@ unsafe fn binding_state() -> Option<*mut u64> {
     if base == 0 {
         return None;
     }
-    let get: unsafe extern "C" fn() -> usize = core::mem::transmute(base + RENDER_CONTEXT_RVA);
-    let context = get();
+    let context = crate::render_tls::current_render_context(base);
     if context == 0 {
         return None;
     }
@@ -498,7 +495,7 @@ unsafe fn binding_state() -> Option<*mut u64> {
     (!binding.is_null()).then_some(binding)
 }
 
-// ---- the record: sub_14229D450 and sub_140334CC0 (debug_draw_stereo.rs, single_pass_probes.rs)
+// ---- the record: sub_1434EEE80 and sub_1434EF0C0 (debug_draw_stereo.rs, single_pass_probes.rs)
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Record {
@@ -612,7 +609,7 @@ pub fn record_end(r: Record) {
     }
 }
 
-// ---- the materializer: sub_140335C3C(binding, render context, flag)
+// ---- the materializer: sub_143921A70(binding, render context, flag)
 
 type MaterializeFn = unsafe extern "C" fn(*mut u64, *mut c_void, u64) -> u8;
 

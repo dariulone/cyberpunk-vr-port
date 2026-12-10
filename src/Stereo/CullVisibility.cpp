@@ -73,18 +73,18 @@ void* __fastcall Detour_GatherCtxInit(void* ctx, uintptr_t view, void* cull_quer
 #endif
 
 // ---- occlusion gate force ---------------------------------------------------------------
-// sub_1405AC174 is visQuerySingleFrustum's vfn+0x20 (per-view visibility prepare). It gates
+// sub_143606F40 is visQuerySingleFrustum's vfn+0x20 (per-view visibility prepare). It gates
 // the whole CPU software-occlusion pipeline on ONE byte:
 //     if (*(BYTE*)(this + 0x19E)) { ... sub_14079F518(this + 0x240, ...); }
 // and sub_14079F518 writes both this+0x240 (occ-ctx) and this+0x240+546 == this+0x462 (flag),
-// which are exactly the two fields the coarse (sub_14029CEE4) and fine (sub_14029D110) tests
+// which are exactly the two fields the coarse (sub_143607550) and fine (sub_143607790) tests
 // check before doing an occlusion query. Measured live: MAIN has 0x19E==1, VRCAM has 0.
 // Forcing it to 1 makes the engine build VRCAM its OWN rasterized depth buffer from VRCAM's
 // OWN frustum -> correct occlusion, no cross-eye parallax error. The occluder list itself is
 // scene-wide (this+8 -> +0x80, 604 entries observed for every caller) and sub_14079F518
 // already early-outs when that list is empty, so this stays safe for views without occluders.
 #if !CVR_RUST_VRIK
-constexpr uintptr_t VIS_QUERY_PREPARE_RVA = 0x5AC174;
+constexpr uintptr_t VIS_QUERY_PREPARE_RVA = 0x3606F40;
 constexpr uintptr_t TESTER_OCC_GATE_OFF = 0x19E;
 #endif
 #if !CVR_RUST_VRIK
@@ -897,13 +897,13 @@ void __fastcall Detour_PrepareSortFinal(
 
 // --- VRCAM localCtx test in multifrustum worker ---------------------------
 // Live RE proved query+0x350 (global occlusion ctx) is ALREADY shared between MAIN and
-// VRCAM. The only stable difference at worker sub_14029C158 is query+0x348:
+// VRCAM. The only stable difference at worker sub_14360E0A0 is query+0x348:
 //   MAIN  -> [query+0x348] == 0
 //   VRCAM -> [query+0x348] != 0
 // One-shot live nulling of VRCAM's +0x348 kept the scene intact, but FPS did not move in a
 // single-frame poke. Mode 4 repeats that null EVERY invocation for a real measurement.
 #if !CVR_RUST_VRIK
-constexpr uintptr_t QUERYWORK_RVA = 0x29C158;   // sub_14029C158 multifrustum worker
+constexpr uintptr_t QUERYWORK_RVA = 0x360E0A0;   // sub_14360E0A0 multifrustum worker
 #endif
 #if !CVR_RUST_VRIK
 using QueryWorkFn = __int64(__fastcall*)(void*, void*);
@@ -933,7 +933,7 @@ __int64 __fastcall Detour_QueryWork(void* query, void* a2) {
 // capture are not installed in engine stereo (Stereo/EngineStereo.hpp SecondViewWanted). The LOD threshold,
 // the occlusion gate and the graph context stay: they act on MAIN and the scope camera's view as well.
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR_IF("[cull] FineMaterialize sub_14029D110", FINE_MATERIALIZE_RVA, Detour_FineMaterialize, g_orig_fine_materialize, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[cull] FineMaterialize sub_143607790", FINE_MATERIALIZE_RVA, Detour_FineMaterialize, g_orig_fine_materialize, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
 CVR_DETOUR("[cull] GatherCtxInit sub_140623FD8 (LOD-thresh sweep)", MAIN_CULL_CTX_INIT_RVA, Detour_GatherCtxInit, g_orig_gather_ctx_init)
@@ -945,40 +945,40 @@ CVR_DETOUR_IF("[cull] MainCullPrepare sub_140C65218", MAIN_CULL_PREP_RVA, Detour
 CVR_DETOUR_IF("[cull] MainCullTest sub_140C651C4", MAIN_CULL_TEST_RVA, Detour_MainCullTest, g_orig_main_cull_test, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR_IF("[prep] filter sub_14229D240", PREPARE_FILTER_RVA, Detour_PrepareFilter, g_orig_prepare_filter, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[prep] filter sub_1434EE6D0", PREPARE_FILTER_RVA, Detour_PrepareFilter, g_orig_prepare_filter, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR_IF("[prep] finalize sub_140426AE4", PREPARE_FINALIZE_RVA, Detour_PrepareFinalize, g_orig_prepare_finalize, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[prep] finalize sub_1434EE830", PREPARE_FINALIZE_RVA, Detour_PrepareFinalize, g_orig_prepare_finalize, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
 CVR_DETOUR_IF("[prep] gather sub_1404EE6BC", PREPARE_GATHER_RVA, Detour_PrepareGather, g_orig_prepare_gather, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR_IF("[prep] sortA sub_140427AC8", PREPARE_SORT_A_RVA, Detour_PrepareSortA, g_orig_prepare_sort_a, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[prep] sortA sub_1434F0050", PREPARE_SORT_A_RVA, Detour_PrepareSortA, g_orig_prepare_sort_a, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR_IF("[prep] sortB sub_140427F00", PREPARE_SORT_B_RVA, Detour_PrepareSortB, g_orig_prepare_sort_b, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[prep] sortB sub_1434F0050", PREPARE_SORT_B_RVA, Detour_PrepareSortB, g_orig_prepare_sort_b, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR_IF("[prep] sortC sub_140428330", PREPARE_SORT_C_RVA, Detour_PrepareSortC, g_orig_prepare_sort_c, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[prep] sortC sub_1434F0050", PREPARE_SORT_C_RVA, Detour_PrepareSortC, g_orig_prepare_sort_c, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR_IF("[prep] finalSort sub_140695F80", PREPARE_SORT_FINAL_RVA, Detour_PrepareSortFinal, g_orig_prepare_sort_final, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[prep] finalSort sub_1434F0270", PREPARE_SORT_FINAL_RVA, Detour_PrepareSortFinal, g_orig_prepare_sort_final, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR_IF("[prep] stage sub_14229D3E0", PREPARE_STAGE_RVA, Detour_PrepareStage, g_orig_prepare_stage, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[prep] stage sub_1434EEF50", PREPARE_STAGE_RVA, Detour_PrepareStage, g_orig_prepare_stage, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR_IF("[cull] QueryWork sub_14029C158", QUERYWORK_RVA, Detour_QueryWork, g_orig_querywork, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[cull] QueryWork sub_14360E0A0", QUERYWORK_RVA, Detour_QueryWork, g_orig_querywork, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR_IF("[cull] VisibleAppend sub_14019B75C", VISIBLE_APPEND_RVA, Detour_VisibleAppend, g_orig_visible_append, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[cull] VisibleAppend sub_140306270", VISIBLE_APPEND_RVA, Detour_VisibleAppend, g_orig_visible_append, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR_IF("[cull] VisibilityCollector sub_1404ED29C", VIS_COLLECTOR_RVA, Detour_VisibilityCollector, g_orig_visibility_collector, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[cull] VisibilityCollector sub_1434FE480", VIS_COLLECTOR_RVA, Detour_VisibilityCollector, g_orig_visibility_collector, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR("[cull] VisQueryPrepare sub_1405AC174 (occlusion gate)", VIS_QUERY_PREPARE_RVA, Detour_VisQueryPrepare, g_orig_visquery_prepare)
+CVR_DETOUR("[cull] VisQueryPrepare sub_143606F40 (occlusion gate)", VIS_QUERY_PREPARE_RVA, Detour_VisQueryPrepare, g_orig_visquery_prepare)
 #endif
 
 // ================================================================================================
@@ -1008,7 +1008,7 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugBlockReuseHits = 0;
 // mode6: GraphContextPrepare reuses pool addresses sequentially. At entry its active list
 // still names the PREVIOUS subgraph. Live order proved old=VRCAM -> GraphContextPrepare ->
 // DoCulling MAIN. During that transition, preserve the entire VRCAM graph container by
-// skipping sub_1404ECEA0 (which otherwise clears both visibility buckets and payload
+// skipping sub_143539C50 (which otherwise clears both visibility buckets and payload
 // metadata), then skip MAIN's duplicate cull. MAIN draw consumes VRCAM's current-frame
 // output. The next MAIN->VRCAM transition performs the normal reset, so nothing accumulates.
 extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugContainerRedirectHits = 0;
@@ -1195,9 +1195,9 @@ static char __fastcall Detour_DoCulling(void* a1, void* a2, void* a3) {
 #endif
 
 // --- mode7: replay compact VRCAM visibility into fresh MAIN output ---------
-// sub_14029CCEC classifies global candidate records via AABB/frustum + optional HZB and
+// sub_1434FE260 classifies global candidate records via AABB/frustum + optional HZB and
 // emits batches of up to 32 tagged pointers: candidate_record | {1=intersect, 2=inside}.
-// sub_1404ED29C copies those tags into an owned worker task and materializes against the
+// sub_1434FE480 copies those tags into an owned worker task and materializes against the
 // CURRENT view context. Cache VRCAM's tags, then let MAIN run normal DoCulling + 62463C
 // (fresh frame-local payload/setup) while replacing only 624694's tester-loop with replay.
 static_assert(offsetof(ReplayVisibilityBatch, count) == 0x100);
@@ -1475,12 +1475,12 @@ void lod_thresh_report() {
 // Its table is built in Rust (cull_visibility.rs, from stereo_shared.rs's and moved_globals.rs's objects).
 // DoCulling and GraphContextPrepare register from Rust (rust/crates/cvr-render/src/engine_detours.rs).
 #else
-CVR_DETOUR_IF("[cull] DoCulling sub_140BF436C", DOCULLING_RVA, Detour_DoCulling, g_orig_doculling, cvr::engine_stereo::SecondViewWanted)
-CVR_DETOUR("[cull] GraphContextPrepare sub_140423180", GRAPH_CONTEXT_PREPARE_RVA, Detour_GraphContextPrepare, g_orig_graph_context_prepare)
-CVR_DETOUR_IF("[cull] GraphContextReset sub_1404ECEA0", GRAPH_CONTEXT_RESET_RVA, Detour_GraphContextReset, g_orig_graph_context_reset, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[cull] DoCulling sub_1433F5940", DOCULLING_RVA, Detour_DoCulling, g_orig_doculling, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR("[cull] GraphContextPrepare sub_143464F60", GRAPH_CONTEXT_PREPARE_RVA, Detour_GraphContextPrepare, g_orig_graph_context_prepare)
+CVR_DETOUR_IF("[cull] GraphContextReset sub_143539C50", GRAPH_CONTEXT_RESET_RVA, Detour_GraphContextReset, g_orig_graph_context_reset, cvr::engine_stereo::SecondViewWanted)
 #endif
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/cull_visibility.rs
-CVR_DETOUR_IF("[cull] MaterializeWorker sub_1404ED62C", MATERIALIZE_WORKER_RVA, Detour_MaterializeWorker, g_orig_materialize_worker, cvr::engine_stereo::SecondViewWanted)
+CVR_DETOUR_IF("[cull] MaterializeWorker sub_1434FFB10", MATERIALIZE_WORKER_RVA, Detour_MaterializeWorker, g_orig_materialize_worker, cvr::engine_stereo::SecondViewWanted)
 #endif
 
 #if CVR_RUST_VRIK

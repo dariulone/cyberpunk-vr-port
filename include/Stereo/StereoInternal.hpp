@@ -43,8 +43,8 @@ using CloudsNodeFn = char(__fastcall*)(void*, void*);
 using NodeDispatchFn = uint8_t (__fastcall *)(uintptr_t* node, uint8_t* work_context, void* args);
 using WaitOnAddressFn = BOOL (WINAPI *)(volatile VOID*, PVOID, SIZE_T, DWORD);
 using WakeByAddressAllFn = VOID (WINAPI *)(PVOID);
-constexpr uint32_t MAIN_PRESENT_WORK_RVA     = 0xBF60F0;
-constexpr uint32_t MAIN_STARTRENDER_WORK_RVA = 0x5D798C;
+constexpr uint32_t MAIN_PRESENT_WORK_RVA     = 0x33F26A0;
+constexpr uint32_t MAIN_STARTRENDER_WORK_RVA = 0x33F2390;
 using DoCullingFn = char(__fastcall*)(void*, void*, void*);
 using DrawCompFn = char(__fastcall*)(void*, void*);
 
@@ -54,7 +54,7 @@ struct RenderMaskEntry { const char* name; uint32_t desc_rva; };
 using HandleAssignFn = void*(__fastcall*)(void* dst, void* src);
 using ResizeDynTexFn = char (__fastcall*)(void*, void**, uint32_t, uint32_t, int);
 using RttViewCreateFn = char (__fastcall*)(__int64, __int64);
-constexpr uintptr_t RVA_RENDERER_GLOBAL = 0x3BBCAE8;
+constexpr uintptr_t RVA_RENDERER_GLOBAL = 0x4FC2BE0;
 using HudViewDataFn = void* (__fastcall*)(void*);
 using ViewFeatureCheckFn = uint8_t (__fastcall*)(uintptr_t work_context, uintptr_t required);
 struct ProfNode {
@@ -95,8 +95,8 @@ uint32_t rtv_descriptor_limit();
 // std::array<LightDst, 24> below needs it complete -- a definition appended after its use is how the
 // resolver looped five times adding the same line.
 struct LightDst { void* res; uint64_t size; uint32_t hits[2]; uint32_t last_bytes; };
-constexpr uint32_t CLUSTERED_LIGHTS_CULL_RVA = 0x410F1C;
-constexpr uint32_t RENDER_LIGHT_BUFFERS_RVA  = 0x411B94;
+constexpr uint32_t CLUSTERED_LIGHTS_CULL_RVA = 0x33F7230;
+constexpr uint32_t RENDER_LIGHT_BUFFERS_RVA  = 0x3572360;
 using GiNodeFn = char(__fastcall*)(void*, void*);
 using SkyWorkFn = void(__fastcall*)(void*, void*);
 using CbUploadFn = __int64(__fastcall*)(unsigned int, void*);

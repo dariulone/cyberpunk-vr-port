@@ -136,6 +136,11 @@ unsafe extern "system" fn create_command_signature(
     }
     result
 }
+/// The audit ignores the copy (its IGNORE mode): no borrowed range pinned, bindings not observed.
+fn audit_idle() -> bool {
+    crate::descriptor_audit::tracking().is_none_or(|t| t.pins.load(core::sync::atomic::Ordering::Acquire) == 0)
+        && !crate::descriptor_audit::enabled()
+}
 /// The copies' consumers: the cascades and the hidden area for DSV copies, then the audit and the stage replay.
 unsafe fn copies(device: *mut c_void, n: u32, dest: *const Handle, sizes: *const u32, m: u32, source: *const Handle, counts: *const u32, kind: D3D12_DESCRIPTOR_HEAP_TYPE) {
     // SAFETY: the caller's descriptor ranges.
@@ -144,7 +149,9 @@ unsafe fn copies(device: *mut c_void, n: u32, dest: *const Handle, sizes: *const
             cvr_mono_cascades_copy_descriptors(device, n, dest, sizes, m, source, counts, kind.0);
             cvr_hidden_area_copy_descriptors(device, n, dest, sizes, m, source, counts, kind.0);
         }
-        cvr_sda_audit_copy(device, n, dest, sizes, m, source, counts, kind.0);
+        if !audit_idle() {
+            cvr_sda_audit_copy(device, n, dest, sizes, m, source, counts, kind.0);
+        }
         cvr_srt_copy(n, dest, sizes, m, source, counts, kind.0);
     }
 }

@@ -522,7 +522,7 @@
                     "burstList": [
                       {
                         "$type": "ParticleBurst",
-                        "burstTime": 0.0299999993,
+                        "burstTime": 0,
                         "repeatTime": 0,
                         "spawnCount": 1,
                         "spawnTimeRange": 0
@@ -1149,7 +1149,7 @@
                             "burstList": [
                               {
                                 "$type": "rendParticleBurst",
-                                "burstTime": 0.0299999993,
+                                "burstTime": 0,
                                 "repeatTime": 0,
                                 "spawnCount": 1,
                                 "spawnTimeRange": 0
@@ -1294,7 +1294,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -1459,8 +1459,8 @@
                         "HandleId": "55",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.100000001,
-                          "min": 0.0799999982
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -1716,7 +1716,7 @@
                         "initializerSetMask": "553779296",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -1813,7 +1813,7 @@
                       "data": {
                         "BufferId": "5",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAArXoz3NzMw9AgAcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACABQAmpkZPetROD3C9Sg9j8J1PQACABwAAAAAAJqZGT4AAAAAAAAAAJqZmT4AAAAAAAIAHAAAAIA/AACAPwAAgD8AAAAAAAAAAAAAAAACABQAzcwMPwAAoEAAAABAAAAwQQIADAAAAAAAAAAAAAA="
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACABQAmpkZPetROD3C9Sg9j8J1PQACABwAAAAAAJqZGT4AAAAAAAAAAJqZmT4AAAAAAAIAHAAAAIA/AACAPwAAgD8AAAAAAAAAAAAAAAACABQAzcwMPwAAoEAAAABAAAAwQQIADAAAAAAAAAAAAAA="
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -1868,7 +1868,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -2033,7 +2033,7 @@
                         "HandleId": "74",
                         "Data": {
                           "$type": "CEvaluatorFloatConst",
-                          "value": 0.100000001
+                          "value": 0.028
                         }
                       },
                       "seed": 0
@@ -2289,7 +2289,7 @@
                         "initializerSetMask": "553779280",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -2386,7 +2386,7 @@
                       "data": {
                         "BufferId": "8",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAM3MzD3NzMw9AgAcAAAAAADNzEy9AAAAAAAAAADNzEy9AAAAAAAAAAACABQAJQYBPSUGAT0xCCw9MQgsPQECABwAAAAAAM3MzD0AAAAAAAAAAM3MTD4AAAAAAAIAHAAAAIA/AACAPwAAgD8AAAAAAAAAAAAAAAACABQAzczMPgAAoEAAAMA/AACgQQIADAAAAAAAAAAAAAA="
+                        "Bytes": "AgAMAEJg5TxCYOU8AgAcAAAAAADNzEy9AAAAAAAAAADNzEy9AAAAAAAAAAACABQAJQYBPSUGAT0xCCw9MQgsPQECABwAAAAAAM3MzD0AAAAAAAAAAM3MTD4AAAAAAAIAHAAAAIA/AACAPwAAgD8AAAAAAAAAAAAAAAACABQAzczMPgAAoEAAAMA/AACgQQIADAAAAAAAAAAAAAA="
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -2441,7 +2441,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -2557,7 +2557,7 @@
                     "burstList": [
                       {
                         "$type": "ParticleBurst",
-                        "burstTime": 0.0350000001,
+                        "burstTime": 0,
                         "repeatTime": 0,
                         "spawnCount": 2,
                         "spawnTimeRange": 0
@@ -2606,8 +2606,8 @@
                         "HandleId": "93",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.0900000036,
-                          "min": 0.0659999996
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -3025,7 +3025,7 @@
                         "initializerSetMask": "553779872",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -3035,7 +3035,7 @@
                             "burstList": [
                               {
                                 "$type": "rendParticleBurst",
-                                "burstTime": 0.0350000001,
+                                "burstTime": 0,
                                 "repeatTime": 0,
                                 "spawnCount": 2,
                                 "spawnTimeRange": 0
@@ -3123,7 +3123,7 @@
                       "data": {
                         "BufferId": "11",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAAIrhz3sUbg9AgAcAAAAAADD9ag+AAAAAAAAAAAAAAA/AAAAAAAAAAACAAwAAAAAAAAAgD8CABQAmpkZPpqZGT4AAIA+AACAPgECABwAmpkZvpqZmUCamRm+mpkZPjQz00CamRk+ABAAxAAAAIA/fHt/P3x7fz8AAIA/75h/P++Yfz8AAIA/YrZ/P2K2fz8AAIA/1NN/P9TTfz8AAIA/R/F/P0fxfz9ktXQ/Vop1P1aKdT8qIF4/AJ9gPwCfYD/yikc/rLNLP6yzSz+49TA/Vsg2P1bINj9+YBo/AN0hPwDdIT9FywM/q/EMP6vxDD+kjtQ+IenkPiHp5D4lGJ8+e1CrPntQqz5IQ1M+qG9jPqhvYz6PrNA9uHzgPbh84D2IgwQ7iIMEO4iDBDsQAIQAHC/tPhwv7T4rH+4+Kx/uPhpb7T4aW+0+LTfrPi036z6pB+g+qQfoPtcg5D7XIOQ+99bfPvfW3z5Sfts+Un7bPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T4CAAwAAACgQQAAoEEA"
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAcAAAAAADD9ag+AAAAAAAAAAAAAAA/AAAAAAAAAAACAAwAAAAAAAAAgD8CABQAmpkZPpqZGT4AAIA+AACAPgECABwAmpkZvpqZmUCamRm+mpkZPjQz00CamRk+ABAAxAAAAIA/fHt/P3x7fz8AAIA/75h/P++Yfz8AAIA/YrZ/P2K2fz8AAIA/1NN/P9TTfz8AAIA/R/F/P0fxfz9ktXQ/Vop1P1aKdT8qIF4/AJ9gPwCfYD/yikc/rLNLP6yzSz+49TA/Vsg2P1bINj9+YBo/AN0hPwDdIT9FywM/q/EMP6vxDD+kjtQ+IenkPiHp5D4lGJ8+e1CrPntQqz5IQ1M+qG9jPqhvYz6PrNA9uHzgPbh84D2IgwQ7iIMEO4iDBDsQAIQAHC/tPhwv7T4rH+4+Kx/uPhpb7T4aW+0+LTfrPi036z6pB+g+qQfoPtcg5D7XIOQ+99bfPvfW3z5Sfts+Un7bPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T4CAAwAAACgQQAAoEEA"
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -3178,7 +3178,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -3329,8 +3329,8 @@
                         "HandleId": "116",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.100000001,
-                          "min": 0.0799999982
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -3559,7 +3559,7 @@
                         "initializerSetMask": "553779232",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -3655,7 +3655,7 @@
                       "data": {
                         "BufferId": "14",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAArXoz3NzMw9AgAUAKabxDy9dBM9bxIDPaabRD0AAgAcAAAAAACamRk+AAAAAAAAAACamZk+AAAAAAACABwAAACAPwAAgD8AAIA/AAAAAAAAAAAAAAAAAgAUAM3MzD4AAKBAAAAAQAAAkEECAAwAAAAAAAAAAAAA"
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAUAKabxDy9dBM9bxIDPaabRD0AAgAcAAAAAACamRk+AAAAAAAAAACamZk+AAAAAAACABwAAACAPwAAgD8AAIA/AAAAAAAAAAAAAAAAAgAUAM3MzD4AAKBAAAAAQAAAkEECAAwAAAAAAAAAAAAA"
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -4650,7 +4650,7 @@
                     "burstList": [
                       {
                         "$type": "ParticleBurst",
-                        "burstTime": 0.0250000004,
+                        "burstTime": 0,
                         "repeatTime": 0,
                         "spawnCount": 1,
                         "spawnTimeRange": 0
@@ -5279,7 +5279,7 @@
                             "burstList": [
                               {
                                 "$type": "rendParticleBurst",
-                                "burstTime": 0.0250000004,
+                                "burstTime": 0,
                                 "repeatTime": 0,
                                 "spawnCount": 1,
                                 "spawnTimeRange": 0

@@ -416,11 +416,11 @@ pub static mut CyberpunkVR_OpticsMaterialProbe: i32 = 0;
 /// improved -- but they are still displaced. So the lend reaches what RASTERISES the atlas and not what
 /// SAMPLES it. The rasteriser's matrices come from the cascade record; the sampler's come from somewhere else,
 /// and only two functions in the whole exe address that record by its offset (the pass itself and
-/// sub_140E9BBC4, which is the bit-44 variant of the shadow-mask pass and is measured NOT to run -- bit 44
+/// sub_143560250, which is the bit-44 variant of the shadow-mask pass and is measured NOT to run -- bit 44
 /// answers no for both views). So the sampler reads it through a register, and the way to find that is to
 /// diff what the lighting node uploads rather than to keep reading disassembly.
 ///
-/// BindLightingGlobalConstants (0xC45C70) is the named node that carries the lighting globals, which is where
+/// BindLightingGlobalConstants (0x33F6C70) is the named node that carries the lighting globals, which is where
 /// cascade sampling matrices belong. Pointed there, the size census says what it uploads per view and the
 /// field diff says which of it differs.
 /// DEFAULT 0 AND LIVE, like every other measurement here: `xr_block_diff`, with
@@ -897,11 +897,10 @@ pub static mut CyberpunkVR_PsoProbe: i32 = 1;
 pub static mut CyberpunkVR_SightSkipPs: u64 = 0;
 /// CONFIRMED by removal, 2026-07-29: dropping this pixel shader's draw removes the reticle, and
 /// dropping the other 6-index quad in the same node (FA07D39A5AFDFBA5) changes nothing visible.
-/// Game 2.5 recompiled it (same code, wider constant buffer declarations): EE25C03C35C017BD, the
-/// material parallaxscreen_transparent_ui's pixel shader, paired with 2.31's 66394C5F4B95AB9A through
-/// the shader cache's technique records (build/optics-20261026/sight_pairs.py).
+/// Game 2.51 recompiled it (same code, CameraShaderConsts 852 -> 856): F683143F29ACC3D1 (2.5: EE25C03C35C017BD,
+/// 2.31: 66394C5F4B95AB9A), the material parallaxscreen_transparent_ui's pixel shader.
 #[no_mangle]
-pub static mut CyberpunkVR_SightPsHash: u64 = 17160333319997495229;
+pub static mut CyberpunkVR_SightPsHash: u64 = 17763063616794051537;
 /// One-shot: write the original bytecode out, so the replacement can be built against the real
 /// container -- shader model, input signature and whether this is DXBC or a DXIL blob decide
 /// whether it is fxc or dxc that has to compile it. Guessing that would waste a build.
@@ -926,7 +925,7 @@ pub static mut CyberpunkVR_VisionCsOrd: i32 = 2;
 #[no_mangle]
 pub static mut CyberpunkVR_VisionCsDim: i32 = 384;
 /// The node whose square dispatch draws the outline, measured by [viscs] rather than remembered: the
-/// historical 0x4262CC moved to 0x777514 with a game update. Kept separate from CyberpunkVR_VisionNode,
+/// historical 0x35958F0 moved to 0x3473A80 with a game update. Kept separate from CyberpunkVR_VisionNode,
 /// which also picks the surface the second eye copies -- one number, one meaning.
 /// 0xFFFFFFFF = do not filter by node at all, which is the shipping value: see the note at the
 /// selection itself. A concrete RVA is still accepted, for narrowing a measurement by hand.
@@ -1365,11 +1364,11 @@ pub static mut CyberpunkVR_SightPsSwap: i32 = 1;
 pub static mut CyberpunkVR_DebugSightSwaps: u64 = 0;
 /// Measured: this pixel shader is used by TWO pipelines and only one of them draws the reticle.
 /// Keying the swap on the PAIR (pixel AND vertex hash) picks that one exactly, instead of relying
-/// on the other pipeline failing to build. Game 2.5: B99868EB53FB5975 (2.31: 9228439BF72D91DB), the
-/// vertex shader of the same two technique records as the pixel shader (sight_reflex_vs.hlsl says
-/// what changed in it).
+/// on the other pipeline failing to build. Game 2.51: 1165F0EF2F8E8BE5 (2.5: B99868EB53FB5975,
+/// 2.31: 9228439BF72D91DB), the vertex shader of the same two technique records as the pixel shader
+/// (sight_reflex_vs.hlsl says what changed in it).
 #[no_mangle]
-pub static mut CyberpunkVR_SightVsHash: u64 = 13373554453412272501;
+pub static mut CyberpunkVR_SightVsHash: u64 = 1253672981378272229;
 /// MAGNIFIED SCOPES KEEP THE RETICLE ON THE GLASS. The collimator build sizes its reticle by angle
 /// (SIGHT_RETICLE_RELIEF), which is right for a reflex window and wrong for a scope: a scope's
 /// reticle is authored to fill its eyepiece, and at the angular size it shrank to a third at 5 cm.

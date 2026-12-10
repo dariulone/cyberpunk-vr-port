@@ -139,7 +139,7 @@ pub extern "C" fn cvr_cull_lod_thresh_report() {
     };
     (rt().stereo_log)(line.as_ptr());
 }
-/// The shared gather context's build (sub_142286CC0(ctx, view, cull query, flag)): ctx + 0x28 is the detail threshold.
+/// The shared gather context's build (sub_143467B10(ctx, view, cull query, flag)): ctx + 0x28 is the detail threshold.
 /// Observed per view, and overwritten for the views in CyberpunkVR_LodThreshApplyMask (b0 MAIN, b1 the second view,
 /// b2 any other).
 #[no_mangle]
@@ -184,7 +184,7 @@ pub unsafe extern "C" fn cvr_cull_gather_ctx_init(
     }
     result
 }
-/// visQuerySingleFrustum's per-view prepare (sub_1405AC174): the whole CPU software-occlusion pipeline is gated on
+/// visQuerySingleFrustum's per-view prepare (sub_143606F40): the whole CPU software-occlusion pipeline is gated on
 /// tester + 0x19E (MAIN has it, the second view not); forced on, each view rasterises its own occluder depth from its
 /// own frustum.
 #[no_mangle]
@@ -219,7 +219,7 @@ thread_local! {
     static PRESERVE_CONTAINER: Cell<usize> = const { Cell::new(0) };
 }
 
-/// The frame-graph context's preparation (sub_140423180): NativePreparation's paired preparation around the original,
+/// The frame-graph context's preparation (sub_143464F60): NativePreparation's paired preparation around the original,
 /// the prepared view noted for the graph-cache key; under mode 6 the second view's container is preserved when MAIN
 /// rebuilds the manager after it.
 #[no_mangle]
@@ -284,13 +284,13 @@ pub unsafe extern "C" fn cvr_cull_graph_context_prepare(
     PRESERVE_CONTAINER.set(previous_container);
     result
 }
-/// The graph container's reset (sub_1404ECEA0), entered with its caller's return address in rdx.
+/// The graph container's reset (sub_143539C50), entered with its caller's return address in rdx.
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn cvr_cull_graph_context_reset(container: *mut c_void) -> i64 {
     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {body}", body = sym graph_context_reset);
 }
-/// Mode 6: the reset skipped at the second view's EndRender (sub_14079A804's call, return 0x8EB20A) and for the
+/// Mode 6: the reset skipped at the second view's EndRender (2.51 return 0x33F2548) and for the
 /// container MAIN's preparation preserves; MAIN's own EndRender afterwards performs the normal cleanup.
 unsafe extern "C" fn graph_context_reset(container: *mut c_void, return_address: usize) -> i64 {
     let base = *rt().exe_base;
@@ -301,7 +301,7 @@ unsafe extern "C" fn graph_context_reset(container: *mut c_void, return_address:
     };
     let phase = REUSE_PHASE.load(Acquire);
     let mode6 = cull_reuse_mode() == 6;
-    let preserve_end_render = mode6 && return_rva == 0x8EB20A && phase == VIS_REUSE_VRCAM_ACTIVE;
+    let preserve_end_render = mode6 && return_rva == 0x33F2548 && phase == VIS_REUSE_VRCAM_ACTIVE;
     let preserve_main_prepare =
         mode6 && PRESERVE_VRCAM_GRAPH.get() && container as usize == PRESERVE_CONTAINER.get();
     if preserve_end_render || preserve_main_prepare {
@@ -319,7 +319,7 @@ unsafe extern "C" fn graph_context_reset(container: *mut c_void, return_address:
         }
         return 0;
     }
-    if mode6 && return_rva == 0x8EB20A && phase == VIS_REUSE_MAIN {
+    if mode6 && return_rva == 0x33F2548 && phase == VIS_REUSE_MAIN {
         MAIN_REUSE_ARMED.store(false, Release);
         REUSE_PHASE.store(VIS_REUSE_IDLE, Release);
     }
@@ -364,7 +364,7 @@ fn work_side(work: usize) -> i32 {
     })()
     .unwrap_or(-1)
 }
-/// CRenderNode_DoCulling (sub_140BF436C): NativePreparation's cull around the original while it is active; mode 6
+/// CRenderNode_DoCulling (sub_1433F5940): NativePreparation's cull around the original while it is active; mode 6
 /// lets MAIN consume the second view's preserved output; modes 1/5 and 2 skip a view's cull.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_cull_doculling(
@@ -414,7 +414,7 @@ pub unsafe extern "C" fn cvr_cull_doculling(
     }
     original(a1, a2, a3)
 }
-/// The multifrustum worker (sub_14029C158): mode 4 runs it with the second view's local occlusion context
+/// The multifrustum worker (sub_14360E0A0): mode 4 runs it with the second view's local occlusion context
 /// (query + 0x348, the one stable difference from MAIN) nulled, every invocation.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_cull_querywork(query: *mut c_void, a2: *mut c_void) -> i64 {
@@ -554,8 +554,8 @@ extern "C" {
 const KIND_GATHER: u32 = 2;
 const KIND_FILTER: u32 = 3;
 const KIND_FINALIZE: u32 = 4;
-/// sub_142286CC0, the gather context's build.
-const MAIN_CULL_CTX_INIT_RVA: usize = 0x2286CC0;
+/// sub_143467B10, the gather context's build.
+const MAIN_CULL_CTX_INIT_RVA: usize = 0x3467B10;
 
 thread_local! {
     /// 1 the second view, 2 MAIN's gameplay view.
@@ -737,7 +737,7 @@ static CACHE_AUDIT: LazyLock<Mutex<FastMap<usize, CacheAuditEntry>>> =
     LazyLock::new(|| Mutex::new(cvr_host::fast::fast_map()));
 
 type PrepareStageFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, u32, u32);
-/// The PrepareRenderElements stage (sub_14229D3E0): the eager depth first (render.rs's NativeDepthPreparation), then
+/// The PrepareRenderElements stage (sub_1434EEF50): the eager depth first (render.rs's NativeDepthPreparation), then
 /// NativePreparation's stage ticket and the profiler's view kind, bucket key, stage and mode for the stage's calls.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_cull_prepare_stage(
@@ -1164,7 +1164,7 @@ pub unsafe extern "C" fn cvr_cull_prepare_sort_final(
 
 // ---- the cull callbacks' profile, and the second view's visibility captured and replayed for MAIN (modes 7-9)
 
-/// sub_14029CCEC's batch: up to 32 tagged candidate pointers (record | {1 intersect, 2 inside}), count at 0x100.
+/// sub_1434FE260's batch: up to 32 tagged candidate pointers (record | {1 intersect, 2 inside}), count at 0x100.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ReplayVisibilityBatch {
@@ -1347,7 +1347,7 @@ pub unsafe extern "C" fn cvr_cull_visible_append(
         core::mem::transmute(cvr_cull_originals[15].load(Acquire));
     original(output, drawable_id)
 }
-/// The fine materialize (sub_14029D110): NativeCpuCollector's capture first; the materialize profile's range hashes;
+/// The fine materialize (sub_143607790): NativeCpuCollector's capture first; the materialize profile's range hashes;
 /// mode 9 captures the second view's drawable IDs per candidate range and replays them for MAIN.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_cull_fine_materialize(
@@ -1467,7 +1467,7 @@ pub unsafe extern "C" fn cvr_cull_fine_materialize(
         _ => original(tester, range, partial, output),
     }
 }
-/// The visibility collector (sub_1404ED29C): the second view's batches captured while its cull test runs.
+/// The visibility collector (sub_1434FE480): the second view's batches captured while its cull test runs.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_cull_visibility_collector(
     context: *mut c_void,
@@ -1582,7 +1582,7 @@ pub unsafe extern "C" fn cvr_cull_main_cull_test(
     }
     original(manager, job, output, tester, query)
 }
-/// The materialize worker (sub_1404ED62C): NativePreparation's materialize ticket while it is active; else the
+/// The materialize worker (sub_1434FFB10): NativePreparation's materialize ticket while it is active; else the
 /// materialize profile's view kind and output key for the worker's calls.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_cull_materialize_worker(

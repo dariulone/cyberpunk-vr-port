@@ -672,6 +672,14 @@ extern "C" {
 /// wait fires later and leaves the auto-reset event signalled, so a single wait can return at once for the OLD value
 /// while the allocator is still executing -- on the submit side the cause of skips in one display cycle of seven on the
 /// simulator, on the capture side exactly the fault the per-allocator values exist to prevent.
+/// `GetCompletedValue` as (reached `busy`, device removed). A removed device reports `u64::MAX`, which is not done.
+#[cfg(not(test))]
+unsafe fn fence_state(f: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, busy: u64) -> (bool, bool) {
+    // SAFETY: the caller's fence.
+    let v = unsafe { f.GetCompletedValue() };
+    (v != u64::MAX && v >= busy, v == u64::MAX)
+}
+
 #[cfg(not(test))]
 unsafe fn wait_fence(f: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, event: *mut c_void, busy: u64, budget_ms: f64) -> bool {
     use windows::Win32::Foundation::HANDLE;
@@ -683,15 +691,19 @@ unsafe fn wait_fence(f: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, even
         }
         // SAFETY: the caller's fence and event.
         unsafe {
-            let _ = f.SetEventOnCompletion(busy, HANDLE(event));
+            if f.SetEventOnCompletion(busy, HANDLE(event)).is_err() {
+                return false;
+            }
             windows_sys::Win32::System::Threading::WaitForSingleObject(event, left as u32 + 1);
-            if f.GetCompletedValue() >= busy {
-                return true;
+            match fence_state(f, busy) {
+                (true, _) => return true,
+                (_, true) => return false,
+                _ => {}
             }
         }
     }
     // SAFETY: the caller's fence.
-    unsafe { f.GetCompletedValue() >= busy }
+    unsafe { fence_state(f, busy).0 }
 }
 
 /// THE SUBMIT RING'S NEXT ALLOCATOR, once the GPU is done with the last submission recorded from it. Its fence value is
@@ -718,7 +730,11 @@ pub unsafe extern "C" fn cvr_xr_next_allocator(fence: *mut c_void, event: *mut c
         let Some(f) = ID3D12Fence::from_raw_borrowed(&fence) else { return false };
         let next = (*index + 1) % cvr_gpu::SUBMIT_RING as u32;
         let busy = *allocator_fence.add(next as usize);
-        let mut free = busy == 0 || f.GetCompletedValue() >= busy;
+        let (reached, removed) = fence_state(f, busy);
+        if removed {
+            return false;
+        }
+        let mut free = busy == 0 || reached;
         if !free {
             free = wait_fence(f, event, busy, 3.0);
             if !free {
@@ -765,7 +781,11 @@ pub unsafe extern "C" fn cvr_xr_next_capture_allocator(
         let Some(f) = ID3D12Fence::from_raw_borrowed(&fence) else { return false };
         let next = (*index + 1) % 3;
         let busy = *allocator_fence.add(next as usize);
-        if busy != 0 && f.GetCompletedValue() < busy {
+        let (reached, removed) = fence_state(f, busy);
+        if removed {
+            return false;
+        }
+        if busy != 0 && !reached {
             let diagnostics = core::ptr::read_volatile(core::ptr::addr_of!(CyberpunkVR_RuntimeDiagnostics)) != 0;
             let enter = if diagnostics { crate::tracking::now_ms() } else { 0.0 };
             let free = wait_fence(f, event, busy, 100.0);

@@ -56,7 +56,7 @@ __declspec(dllexport) std::atomic<uint64_t> CyberpunkVR_AsymFogPatchBinds{0};
 // projection (rows 0-3, which carries the shift), so under the shift the march starts ~116 px from its pixel
 // (Quest 3, 960 px eye) and runs the wrong way, mirrored in the two eyes. tools/asym_tests/asym_ssr_shaders.py
 // builds twins that take the projection's own centre off the NDC first; they load from `asym_ssr\`.
-// The planar reflections' trace (node 0x77D450) has the same block and the same bug and is among them.
+// The planar reflections' trace (node 0x3420270) has the same block and the same bug and is among them.
 __declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_AsymSsrPatch{1};
 __declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_AsymSsrPatchLoaded{0};
 __declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_AsymSsrPatchBuilt{0};

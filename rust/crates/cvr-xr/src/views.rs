@@ -255,8 +255,8 @@ extern "system" {
     ) -> xr::Result;
 }
 
-/// FrameThreadMain's view locate: every view at the cycle's instant in LOCAL space, into the views kept here (under
-/// the view lock); then the runtime's mean FOVs and IPD, the gaze centre and the FOV line. `asym_*` is
+/// FrameThreadMain's view locate: every view at the cycle's instant in LOCAL space, located into a local array and
+/// copied into the views kept here under a brief view lock; then the runtime's mean FOVs and IPD, the gaze centre and the FOV line. `asym_*` is
 /// cvr::projection's state (Active, and Windows' guard and target).
 #[cfg(not(test))]
 #[no_mangle]
@@ -266,10 +266,14 @@ pub extern "C" fn cvr_xr_locate_views(display_time: i64, asym_active: bool, asym
     let mut out = LocatedViews { count: 0, stats: false, hfov_deg: 0.0, vfov_deg: 0.0, ipd: 0.0, gaze: [0.0; 2] };
     let session = crate::frame::SESSION.load(Ordering::Acquire);
     let local = crate::frame::LOCAL_SPACE.load(Ordering::Acquire);
-    let _g = VIEWS.lock.lock();
-    // SAFETY: under the view lock; the session's handles; the views array holds MAX_VIEWS.
+    let capacity = {
+        let _g = VIEWS.lock.lock();
+        // SAFETY: under the view lock.
+        unsafe { *VIEWS.count.get() }
+    }
+    .min(MAX_VIEWS as u32);
+    // SAFETY: the session's handles; the local array holds MAX_VIEWS.
     unsafe {
-        let capacity = *VIEWS.count.get();
         let info = xr::ViewLocateInfo {
             ty: xr::StructureType::VIEW_LOCATE_INFO,
             next: core::ptr::null(),
@@ -279,12 +283,26 @@ pub extern "C" fn cvr_xr_locate_views(display_time: i64, asym_active: bool, asym
         };
         let mut state: xr::ViewState = core::mem::zeroed();
         state.ty = xr::StructureType::VIEW_STATE;
-        let views = &mut *VIEWS.views.get();
+        let mut views = [NO_VIEW; MAX_VIEWS];
         let res = xrLocateViews(xr::Session::from_raw(session), &info, &mut state, capacity, &mut out.count, views.as_mut_ptr());
         if res.into_raw() < 0 {
             cvr_host::log!("OpenXRManager: xrLocateViews failed (res={})\n", res.into_raw());
             out.count = 0;
             return out;
+        }
+        let located = (out.count as usize).min(MAX_VIEWS);
+        // Success with untracked or zeroed views (e.g. during a native recenter): keep the last valid views and stats,
+        // and report the kept view count rather than a degenerate count from the invalid locate.
+        if !views_valid(state.view_state_flags, &views[..located]) {
+            let _g = VIEWS.lock.lock();
+            out.count = (*VIEWS.count.get()).min(MAX_VIEWS as u32);
+            return out;
+        }
+        {
+            let _g = VIEWS.lock.lock();
+            // SAFETY: under the view lock; the list may have been resized since, so only its current count is copied.
+            let n = located.min(*VIEWS.count.get() as usize).min(MAX_VIEWS);
+            (&mut *VIEWS.views.get())[..n].copy_from_slice(&views[..n]);
         }
         if out.count < 2 {
             return out;
@@ -314,6 +332,19 @@ pub extern "C" fn cvr_xr_locate_views(display_time: i64, asym_active: bool, asym
         crate::visibility_mask::refresh(session, [angles(&v0.fov), angles(&v1.fov)]);
     }
     out
+}
+
+/// Whether located views can replace the kept ones: orientation and position tracked, every FOV a finite, non-empty
+/// span.
+pub fn views_valid(flags: xr::ViewStateFlags, views: &[xr::View]) -> bool {
+    let tracked = flags.contains(xr::ViewStateFlags::ORIENTATION_VALID | xr::ViewStateFlags::POSITION_VALID);
+    let span = |v: &xr::View| {
+        let f = &v.fov;
+        [f.angle_left, f.angle_right, f.angle_up, f.angle_down].iter().all(|a| a.is_finite())
+            && f.angle_right > f.angle_left
+            && f.angle_up > f.angle_down
+    };
+    tracked && !views.is_empty() && views.iter().all(span)
 }
 
 // ---- the projection layer's views
@@ -462,6 +493,28 @@ mod tests {
         assert_eq!(unsafe { (*VIEWS.views.get())[0].pose.position.x }, 0.0);
         // SAFETY: as above.
         unsafe { *VIEWS.count.get() = 0 };
+    }
+
+    #[test]
+    fn only_tracked_views_with_a_field_of_view_are_kept() {
+        let both = xr::ViewStateFlags::ORIENTATION_VALID | xr::ViewStateFlags::POSITION_VALID;
+        let mut view = NO_VIEW;
+        view.fov = xr::Fovf { angle_left: -0.9, angle_right: 0.8, angle_up: 0.85, angle_down: -0.95 };
+        let pair = [view, view];
+        assert!(views_valid(both, &pair));
+        assert!(!views_valid(xr::ViewStateFlags::ORIENTATION_VALID, &pair), "position lost");
+        assert!(!views_valid(xr::ViewStateFlags::POSITION_VALID, &pair), "orientation lost");
+        assert!(!views_valid(xr::ViewStateFlags::EMPTY, &pair));
+        assert!(!views_valid(both, &[]));
+        // Zeroed during a recenter: flags set, no field of view.
+        assert!(!views_valid(both, &[NO_VIEW, NO_VIEW]));
+        assert!(!views_valid(both, &[view, NO_VIEW]));
+        let mut nan = view;
+        nan.fov.angle_up = f32::NAN;
+        assert!(!views_valid(both, &[view, nan]));
+        let mut flipped = view;
+        flipped.fov.angle_left = 0.9;
+        assert!(!views_valid(both, &[flipped, view]));
     }
 
     #[test]

@@ -17,9 +17,9 @@ extern "C" {
     fn cvr_xr_hand_yaw_rel_to_body(side: i32) -> f32;
 }
 
-/// movss [rsi+94h],xmm0 / addss xmm1,xmm2
-const PATTERN: &[u8] = b"\xF3\x0F\x11\x86\x94\x00\x00\x00\xF3\x0F\x58\xCA";
-const MASK: &[u8] = b"xxxxxxxxxxxx";
+/// 2.51 (0x36A01F0): movss [rdi+94h],xmm0 / movaps xmm0,xmm0 / movss xmm4,[rdi+90h]
+const PATTERN: &[u8] = b"\xF3\x0F\x11\x87\x94\x00\x00\x00\x0F\x28\xC0\xF3\x0F\x10\xA7\x90\x00\x00\x00";
+const MASK: &[u8] = b"xxxxxxxxxxxxxxxxxxx";
 const REPLACE: usize = 8;
 
 #[no_mangle]
@@ -51,12 +51,12 @@ pub unsafe extern "C" fn OnOnFootMoveXYCallback(move_struct: *mut c_void) {
     *p.add(1) = x * s + y * c;
 }
 
-/// The original store first (the struct then has the new Y scalar), the callback with rcx = rsi and flags, GPRs and
-/// xmm0-5 saved (the game's next addss xmm1,xmm2 and its registers survive), back past the site.
+/// The original store first (the struct then has the new Y scalar), the callback with rcx = rdi and flags, GPRs and
+/// xmm0-5 saved, back past the site.
 pub fn stub(at: usize, site: usize, callback: u64) -> Code {
     let mut c = Code::new(at);
-    c.bytes(&[0xF3, 0x0F, 0x11, 0x86, 0x94, 0x00, 0x00, 0x00])
-        .volatile_call(6, &[0x48, 0x89, 0xF1], callback) // rcx = rsi
+    c.bytes(&[0xF3, 0x0F, 0x11, 0x87, 0x94, 0x00, 0x00, 0x00])
+        .volatile_call(6, &[0x48, 0x89, 0xF9], callback) // rcx = rdi
         .jmp(site + REPLACE);
     c
 }

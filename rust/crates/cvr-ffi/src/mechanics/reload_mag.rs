@@ -224,10 +224,11 @@ fn mag_skin(weapon: &Handle) -> Option<String> {
     }
     None
 }
-/// Multi-part magazine entities (Quasar `mag_mesh` + `mag_mesh_01..17` where `mag_mesh_16` is the disc body,
-/// Defender/MA70/Masamune/Overture) name their plain static meshes `mag_mesh` and `mag_mesh_NN`.
+/// Multi-part magazine entities name their plain static meshes `mag_mesh` and `mag_mesh_NN`
+/// (Quasar `mag_mesh` + `mag_mesh_01..17` where `mag_mesh_16` is the disc body, Masamune, Overture),
+/// and LMG drum boxes (Defender, MA70) additionally carry the box body and its decals under `drum_box_00..02`.
 pub(super) fn is_mag_mesh_comp(name: &str) -> bool {
-    name == "mag_mesh" || name.starts_with("mag_mesh_")
+    name == "mag_mesh" || name.starts_with("mag_mesh_") || name.starts_with("drum_box_")
 }
 fn apply_skin(s: &mut State) {
     let Some(skin) = s.frame.mag.skin_want.clone() else { return };
@@ -4203,8 +4204,12 @@ mod tests {
         assert!(is_mag_mesh_comp("mag_mesh"));
         assert!(is_mag_mesh_comp("mag_mesh_01"));
         assert!(is_mag_mesh_comp("mag_mesh_16"));
+        assert!(is_mag_mesh_comp("drum_box_00"));
+        assert!(is_mag_mesh_comp("drum_box_01"));
+        assert!(is_mag_mesh_comp("drum_box_02"));
         assert!(!is_mag_mesh_comp("vrp_mag_empty"));
         assert!(!is_mag_mesh_comp("shadow_mesh"));
+        assert!(!is_mag_mesh_comp("Mesh8404"));
 
         let root = data::data();
         let ws = root.g("weapons");

@@ -3,7 +3,7 @@
 //! poll calls, forward here).
 //!
 //! * xr_weapon_plane_as_scene (CyberpunkVR_WeaponPlaneAsScene, the launcher's scene-plane choice; on by default since
-//!   main's d7239a782 / b3736fdaf): the first-person plane's routing branch in sub_14033DDA4 (PLANE_ROUTE_BRANCH_RVA,
+//!   main's d7239a782 / b3736fdaf): the first-person plane's routing branch in sub_1433F76D0 (PLANE_ROUTE_BRANCH_RVA,
 //!   `jz short +2Bh`) becomes `jmp short`, so the first-person draw passes take the scene's view parameters; on 2.5 that
 //!   gives the equipped model world occlusion. The separate draw-list bucket does not establish that depth.
 //! * xr_highlight_any_plane (CyberpunkVR_HighlightAnyPlane): the highlight gather's per-object plane filter
@@ -42,29 +42,29 @@ extern "system" {
 }
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
-/// `jz short` in sub_14033DDA4: the scene branch above the one multiply by the parameter block's stride (0x3A0).
-const PLANE_ROUTE_BRANCH_RVA: usize = 0x33E0B8;
-/// `jnz rel32` in the highlight gather: objects whose plane byte does not match the plane gathered are dropped.
-const PLANE_FILTER_JNZ_RVA: usize = 0x94EC57;
-/// `mov sil, [rsi+9Dh]`: the proxy's plane loaded as the draw list's index.
-const PLANE_BUCKET_LOAD_RVA: usize = 0x4A0983;
+/// `jz short` in sub_1433F76D0: the scene branch above the one multiply by the parameter block's stride (0x3A0).
+const PLANE_ROUTE_BRANCH_RVA: usize = 0x33F7A54;
+/// `jz short +1E` in the highlight gather (sub_141E3C5C0): skips early exit to gather path when plane matches.
+const PLANE_FILTER_JNZ_RVA: usize = 0x1E3C6B6;
+/// `movzx r15d, byte ptr [r9+9Dh]`: the proxy's plane loaded as the draw list's index.
+const PLANE_BUCKET_LOAD_RVA: usize = 0x35CF748;
 
 const ORIG_JZ: u8 = 0x74;
 /// jmp short: same operand, same length.
 const FORCED: u8 = 0xEB;
-/// The displacement to the scene branch, checked as a guard (2.31: 0x1E).
-const REL8: u8 = 0x2B;
-/// `0F 85 rel32` as shipped; `66 0F 1F 44 00 00` the canonical six-byte nop.
-const FILTER_ORIG: [u8; 6] = [0x0F, 0x85, 0xE5, 0x00, 0x00, 0x00];
-const FILTER_NOP: [u8; 6] = [0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00];
-/// `mov sil, [rsi+9Dh]`; `mov sil, 0` (flags untouched, like the load) padded with nops to the same seven bytes.
-const BUCKET_ORIG: [u8; 7] = [0x40, 0x8A, 0xB6, 0x9D, 0x00, 0x00, 0x00];
-const BUCKET_ZERO: [u8; 7] = [0x40, 0xB6, 0x00, 0x90, 0x90, 0x90, 0x90];
+/// The displacement to the scene branch, checked as a guard (2.51: 0x1E).
+const REL8: u8 = 0x1E;
+/// 2.51: `jz short +1E` (`74 1E`) -> `jmp short +1E` (`EB 1E`) so every plane takes the gather path.
+const FILTER_ORIG: [u8; 2] = [0x74, 0x1E];
+const FILTER_NOP: [u8; 2] = [0xEB, 0x1E];
+/// `movzx r15d, byte ptr [r9+9Dh]` (8 B); `mov r15d, 0` (flags untouched, like the load) padded with 2-byte nop.
+const BUCKET_ORIG: [u8; 8] = [0x45, 0x0F, 0xB6, 0xB9, 0x9D, 0x00, 0x00, 0x00];
+const BUCKET_ZERO: [u8; 8] = [0x41, 0xBF, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90];
 
-/// The selector the weapon-only bucket jumps to: the original load, then `pushfq; cmp sil, 2; jne +3; mov sil, 0; popfq;
-/// jmp back`.
+/// The selector the weapon-only bucket jumps to: the original load, then `pushfq; cmp r15b, 2; jne +6; mov r15d, 0;
+/// popfq; jmp back`.
 static SELECT: AtomicUsize = AtomicUsize::new(0);
-const CHOOSE: [u8; 12] = [0x9c, 0x40, 0x80, 0xfe, 2, 0x75, 3, 0x40, 0xb6, 0, 0x9d, 0xe9];
+const CHOOSE: [u8; 15] = [0x9c, 0x41, 0x80, 0xff, 2, 0x75, 6, 0x41, 0xbf, 0, 0, 0, 0, 0x9d, 0xe9];
 
 /// What this module has actually written, not what was asked for (published to the render workers after the write).
 static APPLIED: AtomicI32 = AtomicI32::new(0);
@@ -147,8 +147,8 @@ unsafe fn write_block(site: *mut u8, expect: &[u8], want: &[u8]) -> bool {
     true
 }
 
-/// The weapon-only bucket's seven bytes at `site`: a rel32 jump to the selector (made once, near the site) and two nops.
-unsafe fn weapon_bucket_instruction(site: *mut u8) -> Option<[u8; 7]> {
+/// The weapon-only bucket's eight bytes at `site`: a rel32 jump to the selector (made once, near the site) and three nops.
+unsafe fn weapon_bucket_instruction(site: *mut u8) -> Option<[u8; 8]> {
     let mut select = SELECT.load(Relaxed);
     if select == 0 {
         let code = cvr_engine_allocate_trampoline(site.cast(), 32) as *mut u8;
@@ -172,7 +172,7 @@ unsafe fn weapon_bucket_instruction(site: *mut u8) -> Option<[u8; 7]> {
         SELECT.store(select, Relaxed);
     }
     let offset = (select as isize - (site as isize + 5)) as i32;
-    let mut instruction = [0xe9, 0, 0, 0, 0, 0x90, 0x90];
+    let mut instruction = [0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90];
     instruction[1..5].copy_from_slice(&offset.to_le_bytes());
     Some(instruction)
 }
@@ -202,14 +202,14 @@ pub unsafe extern "C" fn cvr_plane_bucket_scene_sync() {
         return;
     }
     let site = (base + PLANE_BUCKET_LOAD_RVA) as *mut u8;
-    let mut selective = [0u8; 7];
+    let mut selective = [0u8; 8];
     if want == 2 || applied == 2 {
         match weapon_bucket_instruction(site) {
             Some(i) => selective = i,
             None => return,
         }
     }
-    let bytes = |mode: i32| -> [u8; 7] {
+    let bytes = |mode: i32| -> [u8; 8] {
         match mode {
             2 => selective,
             1 => BUCKET_ZERO,

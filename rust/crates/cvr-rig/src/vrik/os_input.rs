@@ -7,12 +7,13 @@
 //! the swapchain hooks call.
 use core::ffi::{c_char, c_void, CStr};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{FreeLibrary, HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoA, IntersectRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleHandleA, GetModuleHandleExA, GetProcAddress, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleHandleA, GetModuleHandleExA, GetProcAddress, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
-use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
+use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, CURSORINFO, GA_ROOT, SM_CXFULLSCREEN, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
@@ -148,6 +149,11 @@ unsafe fn hook_iat(module: usize, dll: &str, function: &str, detour: usize, orig
             dll_found = true;
             let mut thunk = read32(descriptor + 16) as usize;
             let mut orig_thunk = read32(descriptor) as usize;
+            // Bound imports without a name table cannot be matched by name.
+            if orig_thunk == 0 || thunk == 0 {
+                descriptor += 20;
+                continue;
+            }
             while read64(orig_thunk) != 0 {
                 let data = read64(orig_thunk);
                 if data & (1u64 << 63) == 0 {
@@ -164,7 +170,10 @@ unsafe fn hook_iat(module: usize, dll: &str, function: &str, detour: usize, orig
                             return true;
                         }
                         let mut old = 0u32;
-                        VirtualProtect(slot as *const c_void, 8, PAGE_EXECUTE_READWRITE, &mut old);
+                        if VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) == 0 {
+                            log(&format!("HookIAT: VirtualProtect failed for '{dll}!{function}' in module {}\n", p(base as *const c_void)));
+                            return false;
+                        }
                         original.store(*slot, Ordering::Release);
                         *slot = detour;
                         VirtualProtect(slot as *const c_void, 8, old, &mut old);
@@ -599,7 +608,22 @@ pub unsafe extern "C" fn cvr_os_input_install() {
         }
     }
     // CET's Win32 ImGui backend gets the same virtual client and cursor as the game.
-    let cet = GetModuleHandleA(c"cyber_engine_tweaks.asi".as_ptr() as *const u8) as usize;
+    // Pinned (a counted reference, released on scope exit) so it cannot unload while its IAT is walked.
+    let mut cet_handle: *mut c_void = core::ptr::null_mut();
+    if GetModuleHandleExA(0, c"cyber_engine_tweaks.asi".as_ptr() as *const u8, &mut cet_handle) == 0 {
+        cet_handle = core::ptr::null_mut();
+    }
+    struct Pin(*mut c_void);
+    impl Drop for Pin {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: a reference taken by GetModuleHandleExA without UNCHANGED_REFCOUNT.
+                unsafe { FreeLibrary(self.0) };
+            }
+        }
+    }
+    let _pin = Pin(cet_handle);
+    let cet = cet_handle as usize;
     if cet != 0 {
         for (name, detour, slot) in [hooks[4], hooks[0], hooks[1]] {
             hook_iat(cet, "user32.dll", name, detour, slot);

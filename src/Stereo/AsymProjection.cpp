@@ -8,14 +8,14 @@
 // 94x99 deg panel, a third of every rendered pixel never shown and the centre that much softer.
 //
 // REDengine 4 can draw the off-centre frustum itself; nothing has to be faked. Its camera matrix
-// builder (sub_140296EA0) takes, besides the vertical fov, aspect and zoom, an NDC shift of the
+// builder (sub_1405E3A90) takes, besides the vertical fov, aspect and zoom, an NDC shift of the
 // projection centre at camera+0x30/+0x34 and post-multiplies the projection by that translation
 // (row 3 = (x, y, 0, 1), so P20/P21 carry it) -- the same multiply it uses for the TAA jitter, but a
 // separate field: the history camera is rebuilt with the jitter zeroed and the shift kept
 // (sub_140297904 -> sub_140787D84), so motion vectors and DLSS see an unjittered camera that is
 // simply off-centre.
 //
-// Where the shift goes in. Every eye view is prepared by sub_1404240DC(ctx, spec, view): it builds
+// Where the shift goes in. Every eye view is prepared by sub_1434642E0(ctx, spec, view): it builds
 // the view's four camera descriptors (view+0xE0 + i*0x3E0, one per rendering plane; Render/ViewCameraLayout.hpp)
 // from the view's camera INPUT block at view+0x2C50 -- the same layout as a descriptor: fov +0x2C70, aspect
 // +0x2C78, zoom +0x2C7C, shift +0x2C80/+0x2C84, near/far +0x2C90/+0x2C94 -- then adds the jitter and rebuilds.
@@ -126,21 +126,21 @@ __declspec(dllexport) float CyberpunkVR_DebugAsymCascadeWindow[8] = {};
 namespace cvr::detail {
 namespace {
 
-constexpr uintptr_t VIEW_PREPARE_RVA = 0x4240DC;
+constexpr uintptr_t VIEW_PREPARE_RVA = 0x34642E0;
 constexpr size_t kInputFov = 0x2C70;   // fov, ?, aspect, zoom, shift x, shift y, ?, ?, near, far
 constexpr size_t kFovScale = 0x25D4;
 constexpr size_t kFovAdd   = 0x2B70;
 // THE FIRST-PERSON PLANE HAS ITS OWN PROJECTION, AND ITS OWN SHIFT. After building the descriptors the
 // producer hands each one whose plane carries an override (the pointer at view+0x1688 + i*0x10) to
-// sub_140422D2C, which rebuilds that descriptor from the override: fov [0], zoom [1], NDC shift
-// [2]/[3], near/far [6]/[7]. The weapon pass draws with descriptor 2 (sub_14033DDA4) and plane 2 carries
+// sub_1405E26E0, which rebuilds that descriptor from the override: fov [0], zoom [1], NDC shift
+// [2]/[3], near/far [6]/[7]. The weapon pass draws with descriptor 2 (sub_1433F76D0) and plane 2 carries
 // the override (fov = the scene's, far 4000). Measured with the override left alone: the world moved
 // and the arms and the gun stayed put. The shift is a ratio of the frustum's own span, so the same
 // number is right at the plane's own fov.
 //
 // WRITTEN WHERE IT IS APPLIED, NOT ON THE WAY IN. MAIN's override exists when the producer is entered;
 // VRCAM's is attached DURING the producer (measured: null at entry, set at exit), so a write at entry
-// left the second eye's gun unshifted -- 116 px off its hand at a Quest 3 shift. sub_140422D2C has one
+// left the second eye's gun unshifted -- 116 px off its hand at a Quest 3 shift. sub_1405E26E0 has one
 // caller, this producer, so a detour on it told which eye is being prepared covers both.
 constexpr size_t kPlaneOverrides = 0x2470;
 constexpr int kPlanes = 4;
@@ -148,7 +148,7 @@ constexpr size_t kDesc = cvr::view_layout::kCamera, kDescStride = cvr::view_layo
 
 using ViewPrepareFn = __int64(__fastcall*)(void*, void*, uint8_t*);
 ViewPrepareFn g_orig_view_prepare = nullptr;
-constexpr uintptr_t PLANE_OVERRIDE_RVA = 0x422D2C;
+constexpr uintptr_t PLANE_OVERRIDE_RVA = 0x5E26E0;
 using PlaneOverrideFn = __int64(__fastcall*)(float*, void*);
 PlaneOverrideFn g_orig_plane_override = nullptr;
 
@@ -359,7 +359,7 @@ __int64 __fastcall Detour_ViewPrepare(void* ctx, void* spec, uint8_t* view) {
 
 // ONE SET OF SUN CASCADES HAS TO COVER BOTH EYES.
 //
-// The cascade fit (sub_1402A23AC, called by the cascade-setup node sub_140C0F204 with the view's scene
+// The cascade fit (sub_1435B24A0, called by the cascade-setup node sub_1433F94B0 with the view's scene
 // descriptor at ctx+0xE0, 2.31: +0x70) takes the eight corners of each depth slice by unprojecting NDC (+-1, +-1, z)
 // through the descriptor's own projection (sub_1404E6384 -> sub_1404E6474), and that projection carries the
 // NDC shift (camera+0x30/+0x34, the same field the view producer is given). So every view fits its
@@ -376,7 +376,7 @@ __int64 __fastcall Detour_ViewPrepare(void* ctx, void* spec, uint8_t* view) {
 // projection), and the lends above are exact again. Only the fit sees the union: the descriptor itself,
 // and everything else that reads it, keeps the eye's own window. The union is scaled to the descriptor's
 // own vertical span, so a zoom or a fov the engine changed on top stays applied.
-constexpr uintptr_t CASCADE_FIT_RVA = 0x2A23AC;
+constexpr uintptr_t CASCADE_FIT_RVA = 0x35B24A0;
 using CascadeFitFn = __int64(__fastcall*)(void*, void*, void*, uint8_t*, void*);
 CascadeFitFn g_orig_cascade_fit = nullptr;
 
@@ -405,8 +405,8 @@ bool CascadeUnion(const uint8_t* camera, int side, float out[4]) {
     return true;
 }
 
-// Game 2.5's caller (sub_140C0F204) hands the fit a copy of the scene descriptor on its own stack (copied by
-// sub_1402130D0, converted by sub_14206EAD0 when the descriptor's extra projection mode is on) and the view's
+// Game 2.5's caller (sub_1433F94B0) hands the fit a copy of the scene descriptor on its own stack (copied by
+// sub_1405E2FE0, converted by sub_14206EAD0 when the descriptor's extra projection mode is on) and the view's
 // +0x2390 as the fifth argument, so the view is found from that one. 2.31 passed view+0x70 itself.
 constexpr size_t kCascadeFitViewArg = 0x2390;
 
@@ -438,9 +438,9 @@ __int64 __fastcall Detour_CascadeFit(void* records, void* a2, void* a3, uint8_t*
 
 }  // namespace
 
-CVR_DETOUR("[asym] view prepare sub_1404240DC", VIEW_PREPARE_RVA, Detour_ViewPrepare, g_orig_view_prepare)
-CVR_DETOUR("[asym] plane override sub_140422D2C", PLANE_OVERRIDE_RVA, Detour_PlaneOverride, g_orig_plane_override)
-CVR_DETOUR("[asym] cascade fit sub_1402A23AC", CASCADE_FIT_RVA, Detour_CascadeFit, g_orig_cascade_fit)
+CVR_DETOUR("[asym] view prepare sub_1434642E0", VIEW_PREPARE_RVA, Detour_ViewPrepare, g_orig_view_prepare)
+CVR_DETOUR("[asym] plane override sub_1405E26E0", PLANE_OVERRIDE_RVA, Detour_PlaneOverride, g_orig_plane_override)
+CVR_DETOUR("[asym] cascade fit sub_1435B24A0", CASCADE_FIT_RVA, Detour_CascadeFit, g_orig_cascade_fit)
 
 }  // namespace cvr::detail
 

@@ -343,7 +343,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -463,7 +463,7 @@
                     "burstList": [
                       {
                         "$type": "ParticleBurst",
-                        "burstTime": 0.0199999996,
+                        "burstTime": 0,
                         "repeatTime": 0,
                         "spawnCount": 1,
                         "spawnTimeRange": 0
@@ -512,8 +512,8 @@
                         "HandleId": "17",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.0700000003,
-                          "min": 0.0399999991
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -931,7 +931,7 @@
                         "initializerSetMask": "553779872",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -941,7 +941,7 @@
                             "burstList": [
                               {
                                 "$type": "rendParticleBurst",
-                                "burstTime": 0.0199999996,
+                                "burstTime": 0,
                                 "repeatTime": 0,
                                 "spawnCount": 1,
                                 "spawnTimeRange": 0
@@ -1029,7 +1029,7 @@
                       "data": {
                         "BufferId": "2",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAArXIz0pXI89AgAcAAAAAADNzEw+AAAAAAAAAADNzMw+AAAAAAAAAAACAAwAAAAAAAAAgD8CABQAC9cjPgvXIz6QwnU+kMJ1PgECABwAzczMvpqZmUDNzMy+zczMPs3MDEHNzMw+ABAAxAAAAIA/fHt/P3x7fz8AAIA/75h/P++Yfz8AAIA/YrZ/P2K2fz8AAIA/1NN/P9TTfz8AAIA/R/F/P0fxfz8bin0/G4p9PxuKfT9Rnng/UZ54P1GeeD+IsnM/iLJzP4iycz++xm4/vsZuP77Gbj/12mk/9dppP/XaaT8r72Q/K+9kPyvvZD8L/Ek/C/xJPwv8ST8mEBc/JhAXPyYQFz+ESMg+hEjIPoRIyD534UQ+d+FEPnfhRD6IgwQ7iIMEO4iDBDsQAIQAHC/tPhwv7T4rH+4+Kx/uPhpb7T4aW+0+LTfrPi036z6pB+g+qQfoPtcg5D7XIOQ+99bfPvfW3z5Sfts+Un7bPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T4CAAwAAACgQQAAoEEA"
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAcAAAAAADNzEw+AAAAAAAAAADNzMw+AAAAAAAAAAACAAwAAAAAAAAAgD8CABQAC9cjPgvXIz6QwnU+kMJ1PgECABwAzczMvpqZmUDNzMy+zczMPs3MDEHNzMw+ABAAxAAAAIA/fHt/P3x7fz8AAIA/75h/P++Yfz8AAIA/YrZ/P2K2fz8AAIA/1NN/P9TTfz8AAIA/R/F/P0fxfz8bin0/G4p9PxuKfT9Rnng/UZ54P1GeeD+IsnM/iLJzP4iycz++xm4/vsZuP77Gbj/12mk/9dppP/XaaT8r72Q/K+9kPyvvZD8L/Ek/C/xJPwv8ST8mEBc/JhAXPyYQFz+ESMg+hEjIPoRIyD534UQ+d+FEPnfhRD6IgwQ7iIMEO4iDBDsQAIQAHC/tPhwv7T4rH+4+Kx/uPhpb7T4aW+0+LTfrPi036z6pB+g+qQfoPtcg5D7XIOQ+99bfPvfW3z5Sfts+Un7bPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T4CAAwAAACgQQAAoEEA"
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -1084,7 +1084,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -1235,8 +1235,8 @@
                         "HandleId": "40",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.100000001,
-                          "min": 0.0799999982
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -1465,7 +1465,7 @@
                         "initializerSetMask": "553779232",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -1561,7 +1561,7 @@
                       "data": {
                         "BufferId": "5",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAArXoz3NzMw9AgAUAArXIz3sUTg9zcxMPY/CdT0AAgAcAAAAAACamRk+AAAAAAAAAACamZk+AAAAAAACABwAAACAPwAAgD8AAIA/AAAAAAAAAAAAAAAAAgAUAM3MzD4AAKBAAADAPwAAQEECAAwAAAAAAAAAAAAA"
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAUAArXIz3sUTg9zcxMPY/CdT0AAgAcAAAAAACamRk+AAAAAAAAAACamZk+AAAAAAACABwAAACAPwAAgD8AAIA/AAAAAAAAAAAAAAAAAgAUAM3MzD4AAKBAAADAPwAAQEECAAwAAAAAAAAAAAAA"
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -1616,7 +1616,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -1757,8 +1757,8 @@
                         "HandleId": "57",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.0799999982,
-                          "min": 0.0500000007
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -2168,7 +2168,7 @@
                         "initializerSetMask": "553779744",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -2265,7 +2265,7 @@
                       "data": {
                         "BufferId": "8",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAM3MTD0K16M9AgAMAAAAAAAAAIA/AgAUAL10kz29dJM97FG4PexRuD0BAgAcAAAAAL8AAAAAAAAAvwAAAD8AAAA/AAAAPwAQAMQA8iSBP/IkgT/yJIE/Hb1CPx29Qj8dvUI/TY7wPk2O8D5NjvA+YIdPPmCHTz5gh08+4sokO+LKJDviyiQ78rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu6EABEABbefT8RKn0/W357P0y6eD9ggnQ/E3tuP+ZIZj9UkFs/1vVNP+4dPT8YrSg/0EcQPyQl5z68Y6Q+sygvPgAAAAAQAMQAAACAP3x7fz98e38/AACAP++Yfz/vmH8/AACAP2K2fz9itn8/AACAP9TTfz/U038/AACAP0fxfz9H8X8/kshzP5LIcz+SyHM/tVlbP7VZWz+1WVs/2epCP9nqQj/Z6kI//HsqP/x7Kj/8eyo/Hw0SPx8NEj8fDRI/hzzzPoc88z6HPPM+zl7CPs5ewj7OXsI+FIGRPhSBkT4UgZE+tUZBPrVGQT61RkE+jRa/PY0Wvz2NFr89iIMEO4iDBDuIgwQ7EACEAOF9/T7hff0+ctwaP3LcGj8bDTc/Gw03P45uTj+Obk4/JUJhPyVCYT8+yW8/PslvPzZFej82RXo/tHuAP7R7gD+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/AgAMAAAAoEEAAKBBAA=="
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAMAAAAAAAAAIA/AgAUAL10kz29dJM97FG4PexRuD0BAgAcAAAAAL8AAAAAAAAAvwAAAD8AAAA/AAAAPwAQAMQA8iSBP/IkgT/yJIE/Hb1CPx29Qj8dvUI/TY7wPk2O8D5NjvA+YIdPPmCHTz5gh08+4sokO+LKJDviyiQ78rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu6EABEABbefT8RKn0/W357P0y6eD9ggnQ/E3tuP+ZIZj9UkFs/1vVNP+4dPT8YrSg/0EcQPyQl5z68Y6Q+sygvPgAAAAAQAMQAAACAP3x7fz98e38/AACAP++Yfz/vmH8/AACAP2K2fz9itn8/AACAP9TTfz/U038/AACAP0fxfz9H8X8/kshzP5LIcz+SyHM/tVlbP7VZWz+1WVs/2epCP9nqQj/Z6kI//HsqP/x7Kj/8eyo/Hw0SPx8NEj8fDRI/hzzzPoc88z6HPPM+zl7CPs5ewj7OXsI+FIGRPhSBkT4UgZE+tUZBPrVGQT61RkE+jRa/PY0Wvz2NFr89iIMEO4iDBDuIgwQ7EACEAOF9/T7hff0+ctwaP3LcGj8bDTc/Gw03P45uTj+Obk4/JUJhPyVCYT8+yW8/PslvPzZFej82RXo/tHuAP7R7gD+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/AgAMAAAAoEEAAKBBAA=="
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -2320,7 +2320,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -2485,8 +2485,8 @@
                         "HandleId": "80",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.0900000036,
-                          "min": 0.0599999987
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -2782,7 +2782,7 @@
                         "initializerSetMask": "553779296",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -2879,7 +2879,7 @@
                       "data": {
                         "BufferId": "11",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAI/CdT3sUbg9AgAcAArXo7wAAAAAAAAAAArXo7wAAAAAAAAAAAAAAAACABQAKVyPPT4K1z0+Ctc9KVwPPgACABwAAAAAAArXIzwAAAAAAAAAAArXozwAAAAAABAARACJ7gk+RVVpP+BrZj9MjUk/ua4sPybQDz8m4+U+ACasPrXRZD6PrRg+mXb+PRSSyz2PrZg9E5JLPROSyzwAAAAAAgAcAAAAgD8AAIA/AACAPwAAgD/U0lI/AACAPwIAFAAAAAA/AAAAQAAAAD8AAMBAAgAMAAAAAAAAAAAAAA=="
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAcAArXo7wAAAAAAAAAAArXo7wAAAAAAAAAAAAAAAACABQAKVyPPT4K1z0+Ctc9KVwPPgACABwAAAAAAArXIzwAAAAAAAAAAArXozwAAAAAABAARACJ7gk+RVVpP+BrZj9MjUk/ua4sPybQDz8m4+U+ACasPrXRZD6PrRg+mXb+PRSSyz2PrZg9E5JLPROSyzwAAAAAAgAcAAAAgD8AAIA/AACAPwAAgD/U0lI/AACAPwIAFAAAAAA/AAAAQAAAAD8AAMBAAgAMAAAAAAAAAAAAAA=="
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -4009,7 +4009,7 @@
                     "burstList": [
                       {
                         "$type": "ParticleBurst",
-                        "burstTime": 0.0199999996,
+                        "burstTime": 0,
                         "repeatTime": 0,
                         "spawnCount": 1,
                         "spawnTimeRange": 0
@@ -4719,7 +4719,7 @@
                             "burstList": [
                               {
                                 "$type": "rendParticleBurst",
-                                "burstTime": 0.0199999996,
+                                "burstTime": 0,
                                 "repeatTime": 0,
                                 "spawnCount": 1,
                                 "spawnTimeRange": 0
@@ -5023,7 +5023,7 @@
                     "burstList": [
                       {
                         "$type": "ParticleBurst",
-                        "burstTime": 0.0199999996,
+                        "burstTime": 0,
                         "repeatTime": 0,
                         "spawnCount": 2,
                         "spawnTimeRange": 0
@@ -5652,7 +5652,7 @@
                             "burstList": [
                               {
                                 "$type": "rendParticleBurst",
-                                "burstTime": 0.0199999996,
+                                "burstTime": 0,
                                 "repeatTime": 0,
                                 "spawnCount": 2,
                                 "spawnTimeRange": 0
@@ -5795,7 +5795,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -5887,7 +5887,7 @@
                     "burstList": [
                       {
                         "$type": "ParticleBurst",
-                        "burstTime": 0.0149999997,
+                        "burstTime": 0,
                         "repeatTime": 0,
                         "spawnCount": 5,
                         "spawnTimeRange": 0
@@ -5936,8 +5936,8 @@
                         "HandleId": "201",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.119999997,
-                          "min": 0.0700000003
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -6374,7 +6374,7 @@
                         "initializerSetMask": "553779808",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -6384,7 +6384,7 @@
                             "burstList": [
                               {
                                 "$type": "rendParticleBurst",
-                                "burstTime": 0.0149999997,
+                                "burstTime": 0,
                                 "repeatTime": 0,
                                 "spawnCount": 5,
                                 "spawnTimeRange": 0
@@ -6472,7 +6472,7 @@
                       "data": {
                         "BufferId": "23",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAClcjz2PwvU9AgAcAAAAAADNzMw9AAAAAAAAAADNzMw9AAAAAAAAAAACAAwAAAAAAAAAgD8CABQAPQpXPj0KVz5nZoY+Z2aGPgECABwAAAAAvwAAAAAAAAC/AAAAPwAAAD8AAAA/ABAAxADyJIE/8iSBP/IkgT8dvUI/Hb1CPx29Qj9NjvA+TY7wPk2O8D5gh08+YIdPPmCHTz7iyiQ74sokO+LKJDvysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7oQAEQAFt59P7AkfT+HYHs/nHR4PzsKdD+uym0/Rl9lP0pxWj8Cqkw/wLI7P840Jz922Q4/BpTkPoRfoj7wzyw+AAAAABAAxAAAAIA/fHt/P3x7fz8AAIA/75h/P++Yfz8AAIA/YrZ/P2K2fz8AAIA/1NN/P9TTfz8AAIA/R/F/P0fxfz+SyHM/kshzP5LIcz+1WVs/tVlbP7VZWz/Z6kI/2epCP9nqQj/8eyo//HsqP/x7Kj8fDRI/Hw0SPx8NEj+HPPM+hzzzPoc88z7OXsI+zl7CPs5ewj4UgZE+FIGRPhSBkT61RkE+tUZBPrVGQT6NFr89jRa/PY0Wvz2IgwQ7iIMEO4iDBDsQAIQA4X39PuF9/T5rpQ0/a6UNP+BLHz/gSx8/cAAxP3AAMT85kEI/OZBCP1bIUz9WyFM/63VkP+t1ZD8OZnQ/DmZ0P/KygT/ysoE/RKGIP0ShiD+N5I4/jeSOP1tjlD9bY5Q/PgSZPz4EmT/ErZw/xK2cP35Gnz9+Rp8/+rSgP/q0oD8CAAwAAACgQQAAoEEA"
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAcAAAAAADNzMw9AAAAAAAAAADNzMw9AAAAAAAAAAACAAwAAAAAAAAAgD8CABQAPQpXPj0KVz5nZoY+Z2aGPgECABwAAAAAvwAAAAAAAAC/AAAAPwAAAD8AAAA/ABAAxADyJIE/8iSBP/IkgT8dvUI/Hb1CPx29Qj9NjvA+TY7wPk2O8D5gh08+YIdPPmCHTz7iyiQ74sokO+LKJDvysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7oQAEQAFt59P7AkfT+HYHs/nHR4PzsKdD+uym0/Rl9lP0pxWj8Cqkw/wLI7P840Jz922Q4/BpTkPoRfoj7wzyw+AAAAABAAxAAAAIA/fHt/P3x7fz8AAIA/75h/P++Yfz8AAIA/YrZ/P2K2fz8AAIA/1NN/P9TTfz8AAIA/R/F/P0fxfz+SyHM/kshzP5LIcz+1WVs/tVlbP7VZWz/Z6kI/2epCP9nqQj/8eyo//HsqP/x7Kj8fDRI/Hw0SPx8NEj+HPPM+hzzzPoc88z7OXsI+zl7CPs5ewj4UgZE+FIGRPhSBkT61RkE+tUZBPrVGQT6NFr89jRa/PY0Wvz2IgwQ7iIMEO4iDBDsQAIQA4X39PuF9/T5rpQ0/a6UNP+BLHz/gSx8/cAAxP3AAMT85kEI/OZBCP1bIUz9WyFM/63VkP+t1ZD8OZnQ/DmZ0P/KygT/ysoE/RKGIP0ShiD+N5I4/jeSOP1tjlD9bY5Q/PgSZPz4EmT/ErZw/xK2cP35Gnz9+Rp8/+rSgP/q0oD8CAAwAAACgQQAAoEEA"
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -7468,7 +7468,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -7609,8 +7609,8 @@
                         "HandleId": "256",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.100000001,
-                          "min": 0.0500000007
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -8047,7 +8047,7 @@
                         "initializerSetMask": "553779744",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -8144,7 +8144,7 @@
                       "data": {
                         "BufferId": "29",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAM3MTD3NzMw9AgAMAAAAAAAAAIA/AgAUAHa+Hz52vh8+Fa5HPhWuRz4BAgAcAAAAAL8AAAAAAAAAvwAAAD8AAAA/AAAAPwAQAMQA8iSBP/IkgT/yJIE/Hb1CPx29Qj8dvUI/TY7wPk2O8D5NjvA+YIdPPmCHTz5gh08+4sokO+LKJDviyiQ78rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu6EABEABbefT/ORH4/fy9/P8/jfz9+s38/RfB9P+zreT8o+HI/tGZoP1aJWT/GsUU/wjEsPwlbDD+v/so+pcFbPgAAAAAQAMQAAACAP3x7fz98e38/AACAP++Yfz/vmH8/AACAP2K2fz9itn8/AACAP9TTfz/U038/AACAP0fxfz9H8X8/kshzP5LIcz+SyHM/tVlbP7VZWz+1WVs/2epCP9nqQj/Z6kI//HsqP/x7Kj/8eyo/Hw0SPx8NEj8fDRI/hzzzPoc88z6HPPM+zl7CPs5ewj7OXsI+FIGRPhSBkT4UgZE+tUZBPrVGQT61RkE+jRa/PY0Wvz2NFr89iIMEO4iDBDuIgwQ7EACEAI/CJT+PwiU/XsNDP17DQz/V11k/1ddZPzlfaT85X2k/17hzP9e4cz/6Q3o/+kN6P+pffj/qX34/+bWAP/m1gD+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/AgAMAAAAoEEAAKBBAA=="
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAMAAAAAAAAAIA/AgAUAHa+Hz52vh8+Fa5HPhWuRz4BAgAcAAAAAL8AAAAAAAAAvwAAAD8AAAA/AAAAPwAQAMQA8iSBP/IkgT/yJIE/Hb1CPx29Qj8dvUI/TY7wPk2O8D5NjvA+YIdPPmCHTz5gh08+4sokO+LKJDviyiQ78rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu6EABEABbefT/ORH4/fy9/P8/jfz9+s38/RfB9P+zreT8o+HI/tGZoP1aJWT/GsUU/wjEsPwlbDD+v/so+pcFbPgAAAAAQAMQAAACAP3x7fz98e38/AACAP++Yfz/vmH8/AACAP2K2fz9itn8/AACAP9TTfz/U038/AACAP0fxfz9H8X8/kshzP5LIcz+SyHM/tVlbP7VZWz+1WVs/2epCP9nqQj/Z6kI//HsqP/x7Kj/8eyo/Hw0SPx8NEj8fDRI/hzzzPoc88z6HPPM+zl7CPs5ewj7OXsI+FIGRPhSBkT4UgZE+tUZBPrVGQT61RkE+jRa/PY0Wvz2NFr89iIMEO4iDBDuIgwQ7EACEAI/CJT+PwiU/XsNDP17DQz/V11k/1ddZPzlfaT85X2k/17hzP9e4cz/6Q3o/+kN6P+pffj/qX34/+bWAP/m1gD+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/lGiBP5RogT+UaIE/AgAMAAAAoEEAAKBBAA=="
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -8199,7 +8199,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -8350,8 +8350,8 @@
                         "HandleId": "281",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.100000001,
-                          "min": 0.0799999982
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -8580,7 +8580,7 @@
                         "initializerSetMask": "553779232",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -8676,7 +8676,7 @@
                       "data": {
                         "BufferId": "32",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAArXoz3NzMw9AgAUAOxROD3sUTg9j8J1PY/CdT0BAgAcAAAAAACamRk+AAAAAAAAAACamZk+AAAAAAACABwAAACAPwAAgD8AAIA/AAAAAAAAAAAAAAAAAgAUAM3MzD4AAKBAAADAPwAAoEECAAwAAAAAAAAAAAAA"
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAUAOxROD3sUTg9j8J1PY/CdT0BAgAcAAAAAACamRk+AAAAAAAAAACamZk+AAAAAAACABwAAACAPwAAgD8AAIA/AAAAAAAAAAAAAAAAAgAUAM3MzD4AAKBAAADAPwAAoEECAAwAAAAAAAAAAAAA"
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -8731,7 +8731,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -8855,7 +8855,7 @@
                     "burstList": [
                       {
                         "$type": "ParticleBurst",
-                        "burstTime": 0.0350000001,
+                        "burstTime": 0,
                         "repeatTime": 0,
                         "spawnCount": 2,
                         "spawnTimeRange": 0
@@ -8904,8 +8904,8 @@
                         "HandleId": "298",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.133000001,
-                          "min": 0.109999999
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -9323,7 +9323,7 @@
                         "initializerSetMask": "553779872",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -9333,7 +9333,7 @@
                             "burstList": [
                               {
                                 "$type": "rendParticleBurst",
-                                "burstTime": 0.0350000001,
+                                "burstTime": 0,
                                 "repeatTime": 0,
                                 "spawnCount": 2,
                                 "spawnTimeRange": 0
@@ -9421,7 +9421,7 @@
                       "data": {
                         "BufferId": "35",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAK5H4T0nMQg+AgAcAAAAAADD9ag+AAAAAAAAAAAAAAA/AAAAAAAAAAACAAwAAAAAAAAAgD8CABQAmpmZPpqZmT4AAAA/AAAAPwECABwAzczMvs3MDEHNzMy+zczMPjMz00HNzMw+ABAAxAAAAIA/fHt/P3x7fz8AAIA/75h/P++Yfz8AAIA/YrZ/P2K2fz8AAIA/1NN/P9TTfz8AAIA/R/F/P0fxfz9ktXQ/Vop1P1aKdT8qIF4/AJ9gPwCfYD/yikc/rLNLP6yzSz+49TA/Vsg2P1bINj9+YBo/AN0hPwDdIT9FywM/q/EMP6vxDD+kjtQ+IenkPiHp5D4lGJ8+e1CrPntQqz5IQ1M+qG9jPqhvYz6PrNA9uHzgPbh84D2IgwQ7iIMEO4iDBDsQAIQAHC/tPhwv7T4rH+4+Kx/uPhpb7T4aW+0+LTfrPi036z6pB+g+qQfoPtcg5D7XIOQ+99bfPvfW3z5Sfts+Un7bPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T4CAAwAAACgQQAAoEEA"
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAcAAAAAADD9ag+AAAAAAAAAAAAAAA/AAAAAAAAAAACAAwAAAAAAAAAgD8CABQAmpmZPpqZmT4AAAA/AAAAPwECABwAzczMvs3MDEHNzMy+zczMPjMz00HNzMw+ABAAxAAAAIA/fHt/P3x7fz8AAIA/75h/P++Yfz8AAIA/YrZ/P2K2fz8AAIA/1NN/P9TTfz8AAIA/R/F/P0fxfz9ktXQ/Vop1P1aKdT8qIF4/AJ9gPwCfYD/yikc/rLNLP6yzSz+49TA/Vsg2P1bINj9+YBo/AN0hPwDdIT9FywM/q/EMP6vxDD+kjtQ+IenkPiHp5D4lGJ8+e1CrPntQqz5IQ1M+qG9jPqhvYz6PrNA9uHzgPbh84D2IgwQ7iIMEO4iDBDsQAIQAHC/tPhwv7T4rH+4+Kx/uPhpb7T4aW+0+LTfrPi036z6pB+g+qQfoPtcg5D7XIOQ+99bfPvfW3z5Sfts+Un7bPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T6amdk+mpnZPpqZ2T4CAAwAAACgQQAAoEEA"
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {

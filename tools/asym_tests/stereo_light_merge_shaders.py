@@ -32,8 +32,9 @@ import dxil_container as dc
 import stereo_ssr_merge_shaders as sm
 
 EYE_ROW = 53
-INVERSE_ROWS = {1: (77, 78, 79, 80), 2: (97, 98, 99, 100)}   # b12 pixel->world, by eye: x, y, depth, constant
-DEPTH_COLUMN = {1: 79, 2: 99}
+EYE_LANE = 1
+INVERSE_ROWS = {1: (81, 82, 83, 84), 2: (101, 102, 103, 104)}   # b12 pixel->world (2.51, +4 from 2.5), by eye: x, y, depth, constant
+DEPTH_COLUMN = {1: 83, 2: 103}
 LEFT_WIDTH = '@"\\01?leftWidth@@3HA"'
 F, I = sm.F, sm.I
 
@@ -93,7 +94,7 @@ def eye_of_pixel(ir, b1, x):
     if len(loads) < 2:
         raise ValueError('b1 row %d is read %d times (expected the early-out and the inverse choice)' % (EYE_ROW, len(loads)))
     for k, load in enumerate(loads):
-        value = sm.extract(ir, load, 0, I)
+        value = sm.extract(ir, load, EYE_LANE, I)
         line = re.search(r'(?m)^  ' + re.escape(value) + r' = extractvalue .*$', ir)
         if ir.index(x + ' = ') > line.start():
             raise ValueError('the pixel column is defined after the eye is read')
@@ -118,7 +119,7 @@ def right_dispatch_returns(ir, b1, ret):
     # Successors of the split block now come from lm.go: their phis' incoming label changes.
     tail = re.sub(r', %' + block + r' \]', ', %lm.go ]', tail)
     insert = ['  %%lm.d = call %s @dx.op.cbufferLoadLegacy.i32(i32 59, %%dx.types.Handle %s, i32 %d)' % (I, b1, EYE_ROW),
-              '  %%lm.dv = extractvalue %s %%lm.d, 0' % I,
+              '  %%lm.dv = extractvalue %s %%lm.d, %d' % (I, EYE_LANE),
               '  %lm.right = icmp eq i32 %lm.dv, 2',
               '  br i1 %%lm.right, label %%%s, label %%lm.go' % ret,
               '',
@@ -142,20 +143,23 @@ def eye_origin(ir, b0, b1, b12, x):
         '  %%ev.flag = call %s @dx.op.cbufferLoadLegacy.i32(i32 59, %%dx.types.Handle %s, i32 32)' % (I, b0),
         '  %%ev.flagx = extractvalue %s %%ev.flag, 0' % I,
         '  %%ev.kind = call %s @dx.op.cbufferLoadLegacy.i32(i32 59, %%dx.types.Handle %s, i32 %d)' % (I, b1, EYE_ROW),
-        '  %%ev.kindx = extractvalue %s %%ev.kind, 0' % I,
+        '  %%ev.kindx = extractvalue %s %%ev.kind, %d' % (I, EYE_LANE),
         '  %ev.two = icmp ne i32 %ev.flagx, 0',
         '  %ev.eye = icmp ne i32 %ev.kindx, 0',
         '  %ev.stereo = and i1 %ev.two, %ev.eye',
         '  %%ev.w = load i32, i32 addrspace(3)* %s, align 4' % LEFT_WIDTH,
         '  %%ev.l = icmp ult i32 %s, %%ev.w' % x,
-        '  %%ev.row = select i1 %%ev.l, i32 %d, i32 %d' % (DEPTH_COLUMN[1], DEPTH_COLUMN[2]),
-        '  %%ev.m = call %s @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 %%ev.row)' % (F, b12),
-        '  %%ev.mw = extractvalue %s %%ev.m, 3' % F,
-        '  %ev.iw = fdiv fast float 1.000000e+00, %ev.mw',
     ]
+    # both eyes' rows at constant indices, then a per-pixel pick: an index that varies per thread is not a scalar load
+    rows = {1: 'ma', 2: 'mb'}
+    insert += ['  %%ev.%s = call %s @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 %d)' % (n, F, b12, DEPTH_COLUMN[e])
+               for e, n in rows.items()]
+    for c in range(4):
+        insert += ['  %%ev.%s%d = extractvalue %s %%ev.%s, %d' % (n, c, F, n, c) for n in rows.values()]
+        insert += ['  %%ev.m%s = select i1 %%ev.l, float %%ev.ma%d, float %%ev.mb%d' % ('w' if c == 3 else c, c, c)]
+    insert += ['  %ev.iw = fdiv fast float 1.000000e+00, %ev.mw']
     for c, value in enumerate(origin):
-        insert += ['  %%ev.m%d = extractvalue %s %%ev.m, %d' % (c, F, c),
-                   '  %%ev.p%d = fmul fast float %%ev.m%d, %%ev.iw' % (c, c),
+        insert += ['  %%ev.p%d = fmul fast float %%ev.m%d, %%ev.iw' % (c, c),
                    '  %%ev.o%d = select i1 %%ev.stereo, float %%ev.p%d, float %s' % (c, c, value)]
     head, tail = ir[:last.end()], ir[last.end():]
     uses = 0

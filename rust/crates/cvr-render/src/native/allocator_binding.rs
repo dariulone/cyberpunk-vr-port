@@ -16,15 +16,15 @@ pub type Read<'a> = &'a mut dyn FnMut(u64, &mut [u8]) -> bool;
 /// The caller's allocator gate's lifecycle sample.
 pub type Observe<'a> = &'a mut dyn FnMut(&mut Lifecycle) -> bool;
 
-pub const COMMON_RVA: u64 = 0x3BCDD80;
-pub const LIVE_POOL_VTABLE_RVA: u64 = 0x3572028;
+pub const COMMON_RVA: u64 = 0x4FD4200;
+pub const LIVE_POOL_VTABLE_RVA: u64 = 0x440DB68;
 pub const POOL_OFFSET: u64 = 0xC928;
 pub const SMALL_BEGIN_OFFSET: u64 = 0xC900;
 pub const SMALL_END_OFFSET: u64 = 0xC908;
 pub const MIDDLE_BEGIN_OFFSET: u64 = 0xCDA8;
 pub const MIDDLE_END_OFFSET: u64 = 0xCDB0;
-pub const VECTOR_ALLOCATOR_RVA: u64 = 0x30947E8;
-pub const VECTOR_FREE_RVA: u64 = 0x120F6F0;
+pub const VECTOR_ALLOCATOR_RVA: u64 = 0x4469530;
+pub const VECTOR_FREE_RVA: u64 = 0x56B6A0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

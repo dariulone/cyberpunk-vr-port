@@ -6,18 +6,21 @@
 //! of `world::AnimationSystem`), and every read of them goes through the SEH adapter as the C++ read them under
 //! __try.
 //!
-//! WINE PUTS THE HEAP SOMEWHERE ELSE, and that one fact stopped VRIK from ever arming on Linux (issue #14). Wine
-//! exports wine_get_version from ntdll and real Windows does not; under Wine the heap floor of `classify_qword` is
-//! 4 GiB instead of 1 TiB, so Windows behaviour is bit-for-bit what it was -- there the narrow floor is what keeps the
-//! memory-scan paths from calling GetType on arbitrary qwords (REDEngine's vectored handler takes an access violation
-//! before any __try does).
+//! HEAP ADDRESS FLOOR (Bottom-Up ASLR OFF, High-Entropy ASLR OFF, Wine/Proton — issues #14, #301, #365):
+//! Windows puts process heaps far below 1 TiB (down to ~16-80 MiB, below even 4 GiB) whenever Bottom-Up ASLR or
+//! High-Entropy ASLR is turned off, and Wine/Proton likewise allocates well below 1 TiB. Rejecting sub-1 TiB heap
+//! addresses stopped `VRIK_DoArmPlayer` from reading `meta_rig`, leaving hands frozen and `poseApply = 0.0/s`.
+//! `classify_qword` therefore accepts any 8-byte-aligned user-space address outside module/code space, while
+//! `safe_object_type` and `scan_for_animation_system` probe candidates via `peek` (`ReadProcessMemory`) and verify
+//! that `vtable`, `vtable[0]`, and `vtable[1]` live inside the game image before invoking `GetType()` — preventing
+//! access violations from reaching REDEngine's vectored exception handler (VEH).
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use cvr_engine::code::{guarded_call4, read};
+use cvr_engine::code::{guarded_call4, in_image, peek, read};
 use red4ext_abi::cname::CName;
 use red4ext_abi::fnv::fnv1a64;
 use red4ext_abi::handle::Handle;
@@ -70,29 +73,17 @@ fn name(text: &str) -> CName {
 
 // ---- qwords
 
-fn running_under_wine() -> bool {
-    static WINE: OnceLock<bool> = OnceLock::new();
-    *WINE.get_or_init(|| {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        // SAFETY: ntdll is always loaded; a lookup of an export by name.
-        unsafe {
-            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-        }
-    })
-}
-
 /// ClassifyQword: what kind of thing a qword looks like, by address range ("HEAP", "CODE/VTBL" or "").
+/// Accepts all 8-byte-aligned user-space heap addresses (>= 64 KiB, < 0x7F00_0000_0000, outside the game image)
+/// so Windows with Bottom-Up / High-Entropy ASLR disabled and Wine/Proton work identically to default Windows.
 pub(crate) fn classify_qword(v: u64) -> &'static str {
-    let heap_floor = if running_under_wine() {
-        0x0000_0001_0000_0000
-    } else {
-        0x0000_0100_0000_0000
-    };
-    if v >= heap_floor && v < 0x0000_7000_0000_0000 {
-        "HEAP"
-    } else if (0x0000_7F00_0000_0000..0x0000_8000_0000_0000).contains(&v) {
+    if v < 0x10000 || v >= 0x0000_8000_0000_0000 {
+        return "";
+    }
+    if in_image(v as usize) || v >= 0x0000_7F00_0000_0000 {
         "CODE/VTBL"
+    } else if v & 7 == 0 {
+        "HEAP"
     } else {
         ""
     }
@@ -106,11 +97,22 @@ pub(crate) fn safe<T: Copy + Default>(address: usize) -> T {
     read::<T>(address).unwrap_or_default()
 }
 
-/// SafeGetObjectType: `GetType()` of what may be no object at all, under the SEH adapter.
+/// SafeGetObjectType: `GetType()` of what may be no object at all, VEH-safe (`peek` before dereferencing and
+/// game-image validation of `vtable`, `vtable[0]`, and `vtable[1]` before invoking the virtual call).
 pub(crate) fn safe_object_type(object: usize) -> Option<&'static Class> {
-    let vtable = read::<usize>(object)?;
-    let get_type = read::<usize>(vtable.checked_add(8)?)?;
-    // SAFETY: a virtual call on a candidate object, caught by the adapter when it is none.
+    if object < 0x10000 || object >= 0x0000_7FFF_FFFF_FFFF || object & 7 != 0 {
+        return None;
+    }
+    let vtable = peek::<usize>(object)?;
+    if vtable & 7 != 0 || !in_image(vtable) {
+        return None;
+    }
+    let dtor = peek::<usize>(vtable)?;
+    let get_type = peek::<usize>(vtable.checked_add(8)?)?;
+    if !in_image(dtor) || !in_image(get_type) {
+        return None;
+    }
+    // SAFETY: a verified game-image vtable slot on a readable candidate object, guarded by SEH.
     let class = unsafe {
         guarded_call4(
             get_type,
@@ -164,7 +166,9 @@ pub(crate) fn scan_for_animation_system(
     };
     let mut off = 0;
     while off + 8 <= size {
-        let p: u64 = safe(base + off);
+        let Some(p) = peek::<u64>(base + off) else {
+            break;
+        };
         if is_heap(p) {
             if let Some(found) = check(p, &mut log, &|t| {
                 format!("direct off=0x{off:x} ptr=0x{p:x} type={t}\n")
@@ -173,7 +177,9 @@ pub(crate) fn scan_for_animation_system(
             }
             let mut inner = 0;
             while inner + 8 <= 0x200 {
-                let q: u64 = safe(p as usize + inner);
+                let Some(q) = peek::<u64>(p as usize + inner) else {
+                    break;
+                };
                 if is_heap(q) {
                     let describe = |t: &str| {
                         format!("nested parentOff=0x{off:x} innerOff=0x{inner:x} ptr=0x{q:x} type={t}\n")
@@ -712,4 +718,34 @@ pub(crate) fn animated_objects_for_entity(entity: usize) -> Vec<usize> {
         true
     });
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_qword_accepts_low_aslr_heaps_and_rejects_invalid() {
+        // Real addresses measured with Windows Bottom-Up ASLR disabled (< 1 TiB and < 4 GiB).
+        assert_eq!(classify_qword(0x0000_0000_0509_89D0), "HEAP");
+        assert_eq!(classify_qword(0x0000_0000_7F5E_45E0), "HEAP");
+        assert_eq!(classify_qword(0x0000_0005_9C0B_0070), "HEAP");
+        // Standard high-entropy ASLR Windows heap.
+        assert_eq!(classify_qword(0x0000_021A_4400_1280), "HEAP");
+        // Live heap allocation in this test process.
+        let live = Box::new(0u64);
+        assert!(is_heap((&*live as *const u64) as u64));
+
+        // Reject null, null-page, unaligned, and non-canonical addresses.
+        assert_eq!(classify_qword(0), "");
+        assert_eq!(classify_qword(0xFFF8), "");
+        assert_eq!(classify_qword(0x0000_0005_9C0B_0074), "");
+        assert_eq!(classify_qword(0xFFFF_FFFF_FFFF_FFFF), "");
+
+        // Classify module/code addresses as CODE/VTBL, never HEAP.
+        assert_eq!(classify_qword(0x0000_7FF6_1234_5678), "CODE/VTBL");
+        let (base, _) = cvr_engine::code::image_range();
+        assert_eq!(classify_qword(base as u64), "CODE/VTBL");
+        assert!(!is_heap(base as u64));
+    }
 }

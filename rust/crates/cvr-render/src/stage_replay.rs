@@ -1,6 +1,6 @@
 //! The stage replay's pure rules (`include/Render/StageReplay.hpp`, `stage_replay`): the recorded operations' classes
 //! (replayable graphics state and work, ignored markers / descriptor copies / compute state, blocking work), the
-//! consumer hook's action for one (side, stage) call of RenderElements 0x33DDA4 (census captures; skip skips the target;
+//! consumer hook's action for one (side, stage) call of RenderElements 0x33F76D0 (census captures; skip skips the target;
 //! replay replays into the target what the source captured), the same-frame pairing, the camera and view descriptor
 //! substitutions in a replayed table's sources (-1 when the target lacks a counterpart), the operation categories a
 //! stream touched, and a payload's bounds inside its stream.
@@ -113,7 +113,7 @@ pub fn stage_selected(mask: u64, stage: u32) -> bool {
 }
 /// Decide: the consumer hook's action for one (side, stage) call.
 pub fn decide(settings: &Settings, side: i32, node: u32, stage: u32) -> u8 {
-    if node != 0x33DDA4 || !(0..=1).contains(&side) || !stage_selected(settings.stages, stage) {
+    if node != 0x33F76D0 || !(0..=1).contains(&side) || !stage_selected(settings.stages, stage) {
         return action::FORWARD;
     }
     let target = side as u32 != settings.source;

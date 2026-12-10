@@ -459,19 +459,10 @@ fn hand_frame(s: &mut State, d: &mut Dual, side: usize, pl: &Handle, dual: bool,
 }
 fn publish_left_muzzle(gun: &Handle) {
     let zero = || native::<()>("SetVRLeftMuzzle", &[Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)]);
-    // SAFETY: the gun, held.
-    let Some(f) = (unsafe { crate::script_call::find_function(gun.instance, "GetMuzzleSlotWorldTransform", 0) }) else {
+    let Some((p, q)) = super::weapon::muzzle_world_pose(gun) else {
         zero();
         return;
     };
-    let mut xf = WorldTransform([0; 8]);
-    // SAFETY: the gun, held; the transform is a plain value written into our storage.
-    if !unsafe { crate::script_call::invoke_into(gun.instance, f, &[], (&mut xf as *mut WorldTransform).cast()) } {
-        zero();
-        return;
-    }
-    let p = super::weapon::muzzle_words_position(&xf.0);
-    let q = [4, 5, 6, 7].map(|i| f32::from_bits(xf.0[i]));
     native::<()>(
         "SetVRLeftMuzzle",
         &[Value::Float(p[0]), Value::Float(p[1]), Value::Float(p[2]), Value::Float(q[0]), Value::Float(q[1]), Value::Float(q[2]), Value::Float(q[3])],

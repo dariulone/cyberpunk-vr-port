@@ -59,7 +59,7 @@ camera_upload::Context Current(){
     return {context,state,list};
 }
 bool Registry(uint64_t& registry){
-    registry=0;const auto base=Base();return base && base<=UINT64_MAX-0x3BCDCB0 && Read(nullptr,base+0x3BCDCA8,&registry,8) && registry;
+    registry=0;const auto base=Base();return base && base<=UINT64_MAX-0x4FD3DC0 && Read(nullptr,base+0x4FD3DB8,&registry,8) && registry;
 }
 bool SameRecording(const native_recording::Lease& a,const native_recording::Lease& b){
     return a.token && a.token==b.token && a.list==b.list && a.context==b.context && a.registry==b.registry && a.generation==b.generation;
@@ -153,7 +153,7 @@ Status Capture(ID3D12GraphicsCommandList* list,uint64_t root,UINT parameter,UINT
     if(heap.Type!=D3D12_HEAP_TYPE_DEFAULT || !detail::ViewRange(next.native,next.gpu,next.backingBytes,held.view,next.sourceOffset,next.viewBytes,offset))
         return Status::InvalidBinding;
     next.lowType=next.rawRecord[6]&15;next.stage=StageIndex;next.shaderRegister=offset;
-    next.route=uint32_t(candidate.input.route);next.setterRva=candidate.input.route==Route::Individual?0x338FC0:0x338ED4;next.serial=candidate.serial;
+    next.route=uint32_t(candidate.input.route);next.setterRva=candidate.input.route==Route::Individual?0x38E86E0:0x338ED4;next.serial=candidate.serial;
     next.state=geometry::ReadNativeState(next.native,context.list,Read,nullptr);
     ObserveMa(next);
     Slot slotAgain;std::array<uint8_t,0xB0> rawAgain{};geometry::NativeBuffer nativeAgain;uint64_t recordAgain{},registryAgain{};

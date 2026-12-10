@@ -27,7 +27,7 @@ impl Default for QueryComparison {
     }
 }
 /// The game's fine-materialize entry, from the image base.
-pub const FINE_MATERIALIZE_RVA: u64 = 0x29D110;
+pub const FINE_MATERIALIZE_RVA: u64 = 0x3607790;
 const COMPARED_FLAGS: [usize; 13] = [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 
 fn u64_at(read: &impl Fn(u64, &mut [u8]) -> bool, address: u64) -> Option<u64> {

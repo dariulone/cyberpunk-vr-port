@@ -24,7 +24,7 @@ pub const PIPELINE_CAPACITY: usize = 8;
 pub const DRAW_CAPACITY: usize = 4096;
 pub const TARGET_RECORD_BYTES: usize = 464;
 /// The node of the native scene's draws.
-const SCENE_NODE: u32 = 0x33DDA4;
+const SCENE_NODE: u32 = 0x33F76D0;
 
 /// preparation::DrawTag.
 #[repr(C)]

@@ -377,7 +377,7 @@
             "ruid": "1924443171780149248",
             "scale": 40,
             "timeBegin": 0,
-            "timeDuration": 0.0886160135
+            "timeDuration": 0.036
           }
         },
         {
@@ -2169,7 +2169,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -2631,7 +2631,7 @@
                         "initializerSetMask": "553779280",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [

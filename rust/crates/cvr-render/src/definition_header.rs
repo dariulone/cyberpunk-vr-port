@@ -1,7 +1,7 @@
 //! The native definition tracking's certified header (src/Stereo/NativeDefinitionTracking.cpp, `NativeHeaderRead` and
 //! `NonemptyCertifiedHeader`): a native definition vector header (data, capacity, count: 16 bytes) is read twice alike;
 //! a non-empty certified one holds 1..capacity roots in at most 8192 slots, ends with the definition allocator
-//! (image+0x30947E8) after its capacity, whose free callback (+0x20) is image+0x120F6F0, and has a non-null root; the
+//! (image+0x4469530) after its capacity, whose free callback (+0x20) is image+0x56B6A0, and has a non-null root; the
 //! roots then go to the .cpp's tree capture.
 //!
 //! In the Rust build (`CVR_RUST_VRIK`) these forward to `cvr_ndt_header_read` and `cvr_ndt_header_roots`; the unit tests
@@ -9,8 +9,8 @@
 
 use crate::instance_layout::{read, read_u64};
 
-pub const ALLOCATOR_RVA: u64 = 0x30947E8;
-pub const CALLBACK_RVA: u64 = 0x120F6F0;
+pub const ALLOCATOR_RVA: u64 = 0x4469530;
+pub const CALLBACK_RVA: u64 = 0x56B6A0;
 pub const MAX_ROOTS: u32 = 8192;
 
 /// retirement_deferral::NativeHeader.

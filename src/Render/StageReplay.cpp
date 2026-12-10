@@ -4,7 +4,7 @@
 //   1. Chained command-list hooks, installed at runtime over whatever already occupies the slots
 //      (the plugin's own hooks or the driver). They mirror each list's graphics state (Shadow) and,
 //      inside a consumer scope, append the call to the scope's stream.
-//   2. The consumer scope, entered from the 0x334CC0 hook (Stereo/Grading.cpp): census counting,
+//   2. The consumer scope, entered from the 0x34EF0C0 hook (Stereo/Grading.cpp): census counting,
 //      source capture, target skip, target replay.
 //   3. Poll, once per Present: census window, hook installation.
 // All of it is inert until CyberpunkVR_StageReplayMode or a census request is set.
@@ -170,7 +170,7 @@ uint32_t EngineFrame() {
 #else
     const uintptr_t base = Base(); if (!base) return 0;
     uint64_t renderer = 0; uint32_t frame = 0;
-    if (!ReadSafe(base + 0x3BBCAE8, &renderer, 8) || !renderer || !ReadSafe(renderer + 0x4CC8, &frame, 4)) return 0;
+    if (!ReadSafe(base + 0x4FC2BE0, &renderer, 8) || !renderer || !ReadSafe(renderer + 0x4CC8, &frame, 4)) return 0;
     return frame;
 #endif
 }
@@ -919,7 +919,7 @@ bool RingReserve(const HeapInfo& heap, uint32_t count, uint32_t& first) {
         return cvr_srg_ring_code(base);
 #else
         std::array<uint8_t, 177> bytes{};
-        if (!base || !ReadSafe(base + 0x419DF4, bytes.data(), bytes.size())) return false;
+        if (!base || !ReadSafe(base + 0x38D7F90, bytes.data(), bytes.size())) return false;
         uint64_t h = 14695981039346656037ull;
         for (const auto b : bytes) h = (h ^ b) * 1099511628211ull;
         return h == 0xBF311A1C73348164ull;
@@ -933,14 +933,14 @@ bool RingReserve(const HeapInfo& heap, uint32_t count, uint32_t& first) {
     }
 #else
     uint64_t registry = 0, ringHeap = 0, capacity = 0; uint32_t heaps = 0;
-    if (!ReadSafe(base + 0x3BCDCA8, &registry, 8) || !registry || registry > UINT64_MAX - 0x14F1E40 - 72) { Add(diag[9], 1); return false; }
+    if (!ReadSafe(base + 0x4FD3DB8, &registry, 8) || !registry || registry > UINT64_MAX - 0x14F1E40 - 72) { Add(diag[9], 1); return false; }
     const uint64_t ring = registry + 0x14F1E40;
     if (!ReadSafe(ring + 64, &heaps, 4) || heaps != 1 || !ReadSafe(ring + 56, &ringHeap, 8) || !ReadSafe(ring + 16, &capacity, 8) ||
         ringHeap != reinterpret_cast<uint64_t>(heap.heap) || !capacity || capacity > heap.count) { Add(diag[9], 1); return false; }
     if (!count || count > capacity) { Add(diag[10], 1); return false; }
 #endif
     using Reserve = uint64_t(__fastcall*)(void*, uint64_t, uint64_t, void*);
-    const uint64_t r = reinterpret_cast<Reserve>(base + 0x419DF4)(reinterpret_cast<void*>(ring), count, 1, nullptr);
+    const uint64_t r = reinterpret_cast<Reserve>(base + 0x38D7F90)(reinterpret_cast<void*>(ring), count, 1, nullptr);
 #if CVR_RUST_VRIK
     if (!cvr_srg_ring_reserved(r, count, capacity)) { Add(diag[10], 1); return false; }
 #else
@@ -1475,7 +1475,7 @@ bool Enter(Ticket& t, int32_t side, uint32_t node, const void* arguments, const 
     uint32_t stage = 0xFF;
     uint64_t args[4]{};
     if (arguments && ReadSafe(reinterpret_cast<uintptr_t>(arguments), args, sizeof(args))) stage = uint32_t(args[2]);
-    if (node != 0x33DDA4u || side < 0 || side > 1) return false;
+    if (node != 0x33F76D0u || side < 0 || side > 1) return false;
     const uint32_t stage64 = stage < 63 ? stage : 63;
     t.rowIndex = uint32_t(side) * 64 + stage64; t.side = side; t.stage = stage;
     const bool census = g_census.load(std::memory_order_relaxed);
@@ -1652,7 +1652,7 @@ void Leave(Ticket& t) {
     LogEvent(t.frame, uint32_t(t.side), t.stage, t.ordinal, t.kind, t.start, end, t.spanBegin, t.spanEnd);
 }
 
-// VRCAM GBuffer_Solid partitions. The 15 bytes at 0x2277A46 (2.5 scene builder sub_142276E60; 2.31 0x1D43B2B)
+// VRCAM GBuffer_Solid partitions. The 15 bytes at 0x2277A46 (2.5 scene builder sub_1434306D0; 2.31 0x3F7711B)
 //     cmp [rsi+0FA4h], ebx ; mov edi, cs:dword_143C14B50 ; cmovz edi, ebx
 // jump to a check that keeps the worker count when the view's AA mode is 1 only if the graph is
 // VRCAM's or the scope's. r12 is the builder's fourth argument for the whole function (set once at 0x2276E8D):

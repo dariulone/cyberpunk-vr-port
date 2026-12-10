@@ -1,7 +1,7 @@
 //! A thing carried by a slot of another entity, the way the game carries a weapon in a hand (formerly
 //! src/Natives/EntityAttach.cpp, where the engine's attachment path is written up): the entity's root component is
-//! made a child of the owner's slot component in the transform graph (sub_14044764C) and taken out again
-//! (sub_1404476A8), both keeping the world transform. The calls and the reads of the attachment list go through the
+//! made a child of the owner's slot component in the transform graph (sub_1417A7960) and taken out again
+//! (sub_1417A8680), both keeping the world transform. The calls and the reads of the attachment list go through the
 //! SEH adapter, as the C++ ran them under __try. The counters stay exported by src/Natives/EntityAttach.cpp.
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -18,13 +18,13 @@ extern "C" {
     static CyberpunkVR_DebugEntityAttach: [AtomicU64; 4];
 }
 
-const ATTACH_RVA: usize = 0x44764C;
-const DETACH_RVA: usize = 0x4476A8;
+const ATTACH_RVA: usize = 0x17A7960;
+const DETACH_RVA: usize = 0x17A8680;
 const ATTACH_PROLOGUE: [u8; 22] = [
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x89, 0xB0, 0x00, 0x00, 0x00,
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x4C, 0x8B, 0x91, 0xB0, 0x00, 0x00, 0x00,
 ];
 const DETACH_PROLOGUE: [u8; 20] = [
-    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x70, 0x10, 0x48, 0x89, 0x78, 0x18, 0x55, 0x48, 0x8D, 0x68, 0xE8,
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x55, 0x48, 0x8D, 0x6C, 0x24,
 ];
 /// entEntity::transformComponent.
 const ENTITY_ROOT: usize = 0xB0;

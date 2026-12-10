@@ -2,9 +2,9 @@
 // THE ODYSSEY 3D SDK, IN THE PLUGIN -- engine stereo without Samsung's SDK, its registry key or a cvar ini.
 //
 // 2.5 renders the two-eye frame (render feature 98) only through its Samsung Odyssey 3D wrapper (platform+0x4680,
-// built by sub_142282E60 for every launch): the wrapper loads Odyssey3DSDK.dll from the path under
+// built by sub_14345D0B0 for every launch): the wrapper loads Odyssey3DSDK.dll from the path under
 // HKCU\SOFTWARE\Samsung\Odyssey3DHub, makes the SDK's factory and, from it, the interface the frame gate asks every
-// frame (sub_14227E5D0: [Odyssey3D] cvar && wrapper && interface Available()). The port used to need a stand-in DLL
+// frame (sub_14342A4B0: [Odyssey3D] cvar && wrapper && interface Available()). The port used to need a stand-in DLL
 // with that key (tools/odyssey3d_fake_sdk) and an engine/config ini setting the cvars. Here the wrapper's constructor
 // is followed and, in engine stereo, handed the plugin's own factory and interface -- the contract the stand-in
 // implements (tools/odyssey3d_fake_sdk/Odyssey3DSDK.cpp) -- and the three cvars are set in memory.
@@ -59,13 +59,13 @@ __declspec(dllexport) std::atomic<int32_t> CyberpunkVR_EngineStereoMainMenus{0};
 namespace cvr::engine_stereo {
 namespace {
 
-constexpr uintptr_t WRAPPER_CTOR_RVA = 0x2282E60;
+constexpr uintptr_t WRAPPER_CTOR_RVA = 0x345D0B0;
 // The [Odyssey3D] cvars' values (ConfigVar<bool>, value byte at +0x30 of each 0x38-byte var in .data). Read by the
-// frame gate, the camera pose builder sub_1402A59B8, the startup window path and sub_142083400.
-constexpr uintptr_t OVERRIDE_ENABLED_RVA = 0x3929C98;   // use StereoEnabled instead of the user setting
-constexpr uintptr_t STEREO_ENABLED_RVA = 0x3929CD0;
-constexpr uintptr_t SBS_DEBUG_RVA = 0x3929D08;          // MapStereo3D (sub_142284580) keeps the raw side-by-side
-// The wrapper (sub_142282E60): +0 loaded, +8 factory, +24 create_odyssey3d_factory_instance,
+// frame gate, the camera pose builder sub_1423E8640, the startup window path and sub_142083400.
+constexpr uintptr_t OVERRIDE_ENABLED_RVA = 0x4CE1418;   // use StereoEnabled instead of the user setting
+constexpr uintptr_t STEREO_ENABLED_RVA = 0x4CE1498;
+constexpr uintptr_t SBS_DEBUG_RVA = 0x4CE1518;          // MapStereo3D (sub_142284580) keeps the raw side-by-side
+// The wrapper (sub_14345D0B0): +0 loaded, +8 factory, +24 create_odyssey3d_factory_instance,
 // +32 destroy_odyssey3d_factory_instance; sub_142284C50 then makes the interface (+16) from the factory.
 constexpr size_t kLoaded = 0, kFactory = 8, kCreate = 24, kDestroy = 32;
 
@@ -233,7 +233,7 @@ bool MainMenuUp() { return CyberpunkVR_EngineStereoMainMenus.load(std::memory_or
 
 int MainMenusUp() { return CyberpunkVR_EngineStereoMainMenus.load(std::memory_order_relaxed); }
 
-CVR_DETOUR_IF("[engine-stereo] Odyssey 3D SDK in process sub_142282E60", WRAPPER_CTOR_RVA, Detour_WrapperCtor,
+CVR_DETOUR_IF("[engine-stereo] Odyssey 3D SDK in process sub_14345D0B0", WRAPPER_CTOR_RVA, Detour_WrapperCtor,
               g_orig_wrapper_ctor, Enabled)
 
 }  // namespace cvr::engine_stereo

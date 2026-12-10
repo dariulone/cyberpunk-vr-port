@@ -40,7 +40,7 @@ extern "C" {
     static mut g_RigWritePin: [i32; WRITES];
     static mut g_RigPose: [[[f32; 7]; 20]; RIG_N];
     static mut g_RigPoseHave: [i32; RIG_N];
-    static mut g_RigSigN: i32;
+    static g_RigSigN: core::sync::atomic::AtomicI32;
     static mut g_RigSigWhich: [i32; SIG_MAX];
     static mut g_RigSigBones: [u32; SIG_MAX];
     static mut g_RigSigIdx: [[i32; SIG_NAMES]; SIG_MAX];
@@ -117,6 +117,17 @@ fn held_pass() -> bool {
         HELD_STATS[1].fetch_add(1, Relaxed);
         false
     }
+}
+
+/// An object update of something other than the published held weapons: any match would be dropped by held_pass(),
+/// so the pass is skipped before the lock (uncounted in HELD_STATS[1]).
+fn other_object_pass() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !HELD_ON.load(Relaxed) {
+        return false;
+    }
+    let (object, _) = super::anim_pose_hook::object_scope();
+    object != 0 && !HELD.iter().any(|h| h.load(Relaxed) == object)
 }
 
 #[inline(always)]
@@ -202,6 +213,12 @@ pub unsafe extern "C" fn cvr_anim_weapon_rig_identify_and_write(a1: *mut *mut u8
         unsafe { identify_and_write_locked(a.a1, a.a2, a.a4, a.pose_desc, a.bone_buf, a.track_buf) };
         0
     }
+    // No signature registered, or another object's update: nothing would be written, so the animation workers skip
+    // the rig lock. A registration racing this read costs one pass.
+    // SAFETY: an aligned i32, read without the lock.
+    if g_RigSigN.load(core::sync::atomic::Ordering::Relaxed) <= 0 || other_object_pass() {
+        return;
+    }
     let mut args = Args { a1, a2, a4, pose_desc, bone_buf, track_buf };
     super::pose_rig::lock_rig_pose_state();
     let _ = cvr_engine::code::guarded_call4(
@@ -224,7 +241,7 @@ unsafe fn identify_and_write_locked(a1: *mut *mut u8, a2: *mut *mut u8, a4: u32,
         let n = rd::<u32>(rig, 0x58);
         let names = rd::<*const u64>(rig, 0x50);
         if !names.is_null() && n > 0 {
-            let sn = g_RigSigN;
+            let sn = g_RigSigN.load(core::sync::atomic::Ordering::Relaxed);
             let mut s = 0i32;
             while s < sn && (s as usize) < SIG_MAX && which < 0 {
                 let su = s as usize;

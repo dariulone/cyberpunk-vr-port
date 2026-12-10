@@ -1,6 +1,6 @@
 //! The scene section snapshot's rules (`include/Render/NativeSceneSections.hpp`): one GBuffer_Discard scene driver's
 //! exact 11 ordered child handles -- the source-bound section plan, not a native clone or execution receipt. The graph
-//! node's shape (handle, order, view flag, the scene driver vtable 0x3094850 / work 0x332D5C, its definition naming
+//! node's shape (handle, order, view flag, the scene driver vtable 0x49AFFD0 / work 0x35160B0, its definition naming
 //! GBuffer_Discard, a 56-byte object), the unique tree root of its object (a scene driver with the graph's vtable and
 //! work and the exact destructor), its handle array (16-byte stride, 11 handles, inside the tree's handles); then the
 //! driver's 56-byte header and the 11 handles read twice and equal, each handle naming its captured tree node with the
@@ -22,8 +22,8 @@ use crate::native::graph_snapshot::{field_u32, field_u64, Node};
 use crate::native::stage_definition::{Header as StageHeader, Stage};
 use crate::paired_frontier::name;
 
-pub const VTABLE_RVA: u64 = 0x3094850;
-pub const WORK_RVA: u64 = 0x332D5C;
+pub const VTABLE_RVA: u64 = 0x49AFFD0;
+pub const WORK_RVA: u64 = 0x35160B0;
 pub const CHILD_COUNT: usize = 11;
 pub const PREFIX_CHILDREN: u32 = 6;
 pub const TAIL_CHILDREN: u32 = 5;
@@ -76,44 +76,44 @@ struct Profile {
 // Constructors 9852F4/9844DC/1505BC0/984540/985354 explicitly allocate
 // 32/32/24/32/32 bytes. No guessed fourth QWORD is read from the 24-byte child.
 const SETUP: Profile = Profile {
-    vtable: 0x36D1CD8,
-    work: 0x33BD84,
-    destructor: 0x8E7E38,
+    vtable: 0x49A88D8,
+    work: 0x33F64A0,
+    destructor: 0x34226F0,
     bytes: 32,
     parameter: 7,
 };
 const BIND: Profile = Profile {
-    vtable: 0x36D1858,
-    work: 0xA00830,
-    destructor: 0x8E7E38,
+    vtable: 0x49A8458,
+    work: 0x3532750,
+    destructor: 0x34226F0,
     bytes: 32,
     parameter: 0x200010,
 };
 const RENDER: Profile = Profile {
-    vtable: 0x30947B8,
-    work: 0x33DDA4,
-    destructor: 0x8EA4E0,
+    vtable: 0x49A6A58,
+    work: 0x33F76D0,
+    destructor: 0x3446770,
     bytes: 32,
     parameter: u32::MAX,
 };
 const SPECIAL: Profile = Profile {
-    vtable: 0x36D1708,
-    work: 0x7F6A60,
-    destructor: 0x8EA620,
+    vtable: 0x49A8338,
+    work: 0x358B530,
+    destructor: 0x33E8140,
     bytes: 24,
     parameter: u32::MAX,
 };
 const UNBIND: Profile = Profile {
-    vtable: 0x36D1888,
-    work: 0x41ADE8,
-    destructor: 0x8E7E38,
+    vtable: 0x49A8488,
+    work: 0x3533630,
+    destructor: 0x34226F0,
     bytes: 32,
     parameter: 0x200010,
 };
 const END: Profile = Profile {
-    vtable: 0x36D1C78,
-    work: 0x33D510,
-    destructor: 0x8E7E38,
+    vtable: 0x49A8968,
+    work: 0x33F6AE0,
+    destructor: 0x34226F0,
     bytes: 32,
     parameter: 7,
 };
@@ -259,7 +259,7 @@ pub fn capture(
         return Err(Failure::Arguments);
     };
     let base = tree.image_base();
-    if !tree.ready() || base == 0 || base > u64::MAX - 0x3BCDCA8 {
+    if !tree.ready() || base == 0 || base > u64::MAX - 0x4FD3DB8 {
         return Err(Failure::Arguments);
     }
     let object = field_u64(&graph.bytes, 16);
@@ -345,9 +345,9 @@ pub fn render_matches(
     if !ready || stages.len() != if late { 4 } else { 2 } {
         return false;
     }
-    // 2.5: the stage callbacks are sub_1422749E0 / sub_142274AE0 (2.31 0x1134C40 / 0x1D41BE0); the stage object
+    // 2.5: the stage callbacks are sub_1434306A0 / sub_14342EF50 (2.31 0x1134C40 / 0x3F751D0); the stage object
     // they are allocated with grew from 0x40 to 0x48 bytes, so the header checks below are 2.31's until re-audited.
-    if field_u64(header, 0x18) != base + if late { 0x22749E0 } else { 0x2274AE0 }
+    if field_u64(header, 0x18) != base + if late { 0x34306A0 } else { 0x342EF50 }
         || field_u64(header, 0x20) != 0
         || field_u64(header, 0x28) != 0
     {

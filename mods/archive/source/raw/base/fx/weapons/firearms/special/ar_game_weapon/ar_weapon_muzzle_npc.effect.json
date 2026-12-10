@@ -314,7 +314,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -468,8 +468,8 @@
                         "HandleId": "18",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.100000001,
-                          "min": 0.0500000007
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -686,7 +686,7 @@
                         "initializerSetMask": "1114656",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -782,7 +782,7 @@
                       "data": {
                         "BufferId": "2",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAM3MTD3NzMw9AgAMAAAAAAAAAPRCAgAUAClcDz0pXA89KVwPPSlcDz0CABwACtcjPArXIzwK1yM8CtcjPArXIzwK1yM8AQAQAIQAAAAAAAAAAAC+9iA/vvYgP1P+Lj9T/i4/6gU9P+oFPT+ADUs/gA1LPxYVWT8WFVk/qxxnP6scZz9AJHU/QCR1P+uVgT/rlYE/tpmIP7aZiD+BnY8/gZ2PP0yhlj9MoZY/FqWdPxalnT/iqKQ/4qikP62sqz+trKs/RIuyP0SLsj8="
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAMAAAAAAAAAPRCAgAUAClcDz0pXA89KVwPPSlcDz0CABwACtcjPArXIzwK1yM8CtcjPArXIzwK1yM8AQAQAIQAAAAAAAAAAAC+9iA/vvYgP1P+Lj9T/i4/6gU9P+oFPT+ADUs/gA1LPxYVWT8WFVk/qxxnP6scZz9AJHU/QCR1P+uVgT/rlYE/tpmIP7aZiD+BnY8/gZ2PP0yhlj9MoZY/FqWdPxalnT/iqKQ/4qikP62sqz+trKs/RIuyP0SLsj8="
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {

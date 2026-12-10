@@ -99,21 +99,20 @@ extern "C" {
     fn cvr_optics_camera_copy_node_end();
 }
 
-const RENDER_FINAL2D_WORK_RVA: usize = 0x41_72C8;
-const MAIN_PRESENT_WORK_RVA: u32 = 0xBF_60F0;
-const MAIN_STARTRENDER_WORK_RVA: u32 = 0x5D_798C;
-const DRAWHUD_WORK_RVA: u32 = 0x33_E388;
-const SCENE_DRIVER_WORK_RVA: u32 = 0x33_2D5C;
-const VOLUMETRIC_FOG_NODE_RVA: u32 = 0xDD_B6B8;
-const COMPOSITION_WORK_RVA: u32 = 0x3E_1B20;
-const RT_DECLARE_WORK_RVA: u32 = 0xCE_A010;
-const GATE_READER_770268_RVA: u32 = 0x77_3580;
-/// The HUD's viewData accessor (sub_14033C248) and the draw-block list's slot in what it returns.
-const HUD_VIEWDATA_GET_RVA: usize = 0x33_C248;
+const RENDER_FINAL2D_WORK_RVA: usize = 0x33F_97F0;
+const MAIN_PRESENT_WORK_RVA: u32 = 0x33F_26A0;
+const MAIN_STARTRENDER_WORK_RVA: u32 = 0x33F_2390;
+const DRAWHUD_WORK_RVA: u32 = 0x359_8050;
+const SCENE_DRIVER_WORK_RVA: u32 = 0x351_60B0;
+const VOLUMETRIC_FOG_NODE_RVA: u32 = 0x33F_72A0;
+const COMPOSITION_WORK_RVA: u32 = 0x359_6BA0;
+const RT_DECLARE_WORK_RVA: u32 = 0x345_5CC0;
+const GATE_READER_770268_RVA: u32 = 0x341_A910;
+/// The draw-block list's slot in viewData (2.51 inlined `GetViewData` into `(*wc)->vt[4]()`, see `sl_view_obj`).
 const HUD_BLOCK_SLOT: usize = 0x168;
 /// The optics camera's copy node and the optics probe's stage node.
-const OPTICS_COPY_NODE_RVA: u32 = 0x3F_E078;
-const OPTICS_STAGE_NODE_RVA: u32 = 0x41_6600;
+const OPTICS_COPY_NODE_RVA: u32 = 0x357_FD40;
+const OPTICS_STAGE_NODE_RVA: u32 = 0x358_3490;
 
 /// The node's camera pose and the one it displaced (formerly the .cpp's NdPoseScope).
 struct PoseScope {
@@ -174,6 +173,11 @@ fn set_copy_source(source: &CopySource, previous: &mut CopySource) {
     *previous = CopySource { view: old.view, node: old.node, side: old.side };
 }
 
+/// The MAIN context last proven (by its view object) to be MAIN, as its address XOR MAIN's view object; 0 for none.
+static MAIN_SIDE_PROVEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Fast MAIN side answers the view-object call contradicted (diagnostics only).
+#[no_mangle]
+pub static CyberpunkVR_DebugMainSideFastMismatch: AtomicU64 = AtomicU64::new(0);
 /// The node dispatcher's trampoline (written by engine_hooks.rs's install).
 #[no_mangle]
 pub static cvr_node_dispatch_original: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -247,7 +251,7 @@ fn qpc() -> i64 {
 }
 
 /// The view-state object a work context's view wrapper hands back (its vtable slot 4), guarded.
-unsafe fn sl_view_obj(work_context: *mut u8) -> Option<usize> {
+pub(crate) unsafe fn sl_view_obj(work_context: *mut u8) -> Option<usize> {
     let x = code::read::<usize>(work_context as usize)?;
     if x == 0 {
         return Some(0);
@@ -262,27 +266,6 @@ unsafe fn sl_view_obj(work_context: *mut u8) -> Option<usize> {
         null_mut(),
     )
     .map(|v| v as usize)
-}
-
-/// The second view's RenderFinal2D node (the CopyToTexture the mirror copies from).
-unsafe fn is_vrcam_copy_to_texture(node: *mut usize, work_context: *mut u8, base: usize) -> bool {
-    if node.is_null() || work_context.is_null() {
-        return false;
-    }
-    let hit = (|| -> Option<bool> {
-        let ctx = code::read::<usize>(work_context as usize + 0x18)?;
-        if ctx == 0 || code::read::<u64>(ctx + 0x28)? != g_vrcam_ctx_key.load(SeqCst) {
-            return Some(false);
-        }
-        let vtable = code::read::<usize>(node as usize)?;
-        let work = code::read::<usize>(vtable + 8)?;
-        Some(work == base.wrapping_add(RENDER_FINAL2D_WORK_RVA))
-    })()
-    .unwrap_or(false);
-    if hit {
-        diag(&CyberpunkVR_DebugMirrorCopyNodeHits);
-    }
-    hit
 }
 
 /// preparation::InvokeGraphContext: the original work under the node's graph context (preparation_trace.rs) and its
@@ -327,6 +310,8 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
     let mut view_key = 0u64; // ctx+0x28: 0 = MAIN, g_vrcam_ctx_key = the second eye, else another camera
     let mut view_key_known = false; // false when the node carries no view ctx at all
     let mut pose_ctx = 0usize;
+    let mut node_work = 0usize; // the work function as read, kept when a later read faults
+    let vrcam_key = g_vrcam_ctx_key.load(Relaxed);
     let attributed = (|| -> Option<()> {
         let vtable = if node.is_null() {
             0
@@ -338,6 +323,7 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
         } else {
             0
         };
+        node_work = prof_work;
         if wc.is_null() {
             return Some(());
         }
@@ -347,7 +333,7 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
             pose_ctx = ctx;
             view_key_known = true;
         }
-        if ctx != 0 && code::read::<u64>(ctx + 0x28)? == g_vrcam_ctx_key.load(SeqCst) {
+        if ctx != 0 && view_key == vrcam_key {
             vrcam_node = true;
             // Re-asserted per node (fg_observe grants at build time, for the builder path it sees): no node of this
             // view runs before the capability and the named render-mask categories are present.
@@ -358,7 +344,7 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
             cvr_nd_share_main_render_mask(ctx);
         }
         if ctx != 0 {
-            let second = view_key == g_vrcam_ctx_key.load(SeqCst);
+            let second = view_key == vrcam_key;
             cvr_nd_sky_probe_note(ctx, second);
             cvr_nd_cloud_sel_note(ctx, second);
         }
@@ -426,7 +412,7 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
         if view_key == 0 {
             cvr_nd_node_census_add(work_rva, false);
             cvr_nd_node_census_dump();
-        } else if view_key == g_vrcam_ctx_key.load(SeqCst) {
+        } else if view_key == vrcam_key {
             cvr_nd_node_census_add(work_rva, true);
         }
     }
@@ -441,7 +427,10 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
         return CyberpunkVR_NodeCutRetVal.load(Relaxed) as u8;
     }
     // The mirror: the second view's CopyToTexture node arms the per-node capture state.
-    let mirror_copy_node = is_vrcam_copy_to_texture(node, wc, base);
+    let mirror_copy_node = vrcam_node && node_work != 0 && node_work == base.wrapping_add(RENDER_FINAL2D_WORK_RVA);
+    if mirror_copy_node {
+        diag(&CyberpunkVR_DebugMirrorCopyNodeHits);
+    }
     let p_mirror_active = tls_ptr::<bool>(Tls::MirrorCopyNodeActive);
     let p_mirror_rtv = tls_ptr::<*mut c_void>(Tls::MirrorCopyRtv);
     let p_mirror_format = tls_ptr::<DXGI_FORMAT>(Tls::MirrorCopyRtvFormat);
@@ -492,47 +481,40 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
     let mut hud_block_slot = 0usize;
     let mut hud_block_saved = 0usize;
     if work_rva == DRAWHUD_WORK_RVA && !wc.is_null() {
-        if *r.hud_viewdata_get == 0 && base != 0 {
-            *r.hud_viewdata_get = base + HUD_VIEWDATA_GET_RVA;
-        }
-        let get = *r.hud_viewdata_get;
-        if get != 0 {
-            let lent = (|| -> Option<()> {
-                let vd = code::guarded_call4(get, wc.cast(), null_mut(), null_mut(), null_mut())?
-                    as usize;
-                if vd == 0 {
-                    return Some(());
-                }
-                let slot = vd + HUD_BLOCK_SLOT;
-                let cur = code::read::<usize>(slot)?;
-                if !vrcam_node {
-                    // MAIN's own HUD node, same frame: the most honest source for the list the second eye misses.
-                    if cur != 0 {
-                        *r.hud_block_main = cur as *mut c_void;
-                    }
-                } else if cur == 0 {
-                    diag(&CyberpunkVR_DebugHudBlockNull);
-                    let main = *r.hud_block_main;
-                    if CyberpunkVR_HudInVrcam.load(Relaxed) != 0
-                        && CyberpunkVR_HudBorrowBlocks.load(Relaxed) != 0
-                        && !main.is_null()
-                    {
-                        hud_block_slot = slot;
-                        hud_block_saved = cur;
-                        if !code::write::<usize>(slot, main as usize) {
-                            return None;
-                        }
-                        diag(&CyberpunkVR_DebugHudBlockLent);
-                    }
-                } else {
-                    // Not empty: this is not where the node stops, and the borrow would be the wrong fix.
-                    diag(&CyberpunkVR_DebugHudBlockOk);
-                }
-                Some(())
-            })();
-            if lent.is_none() {
-                hud_block_slot = 0;
+        let lent = (|| -> Option<()> {
+            let vd = sl_view_obj(wc)?;
+            if vd == 0 {
+                return Some(());
             }
+            let slot = vd + HUD_BLOCK_SLOT;
+            let cur = code::read::<usize>(slot)?;
+            if !vrcam_node {
+                // MAIN's own HUD node, same frame: the most honest source for the list the second eye misses.
+                if cur != 0 {
+                    *r.hud_block_main = cur as *mut c_void;
+                }
+            } else if cur == 0 {
+                diag(&CyberpunkVR_DebugHudBlockNull);
+                let main = *r.hud_block_main;
+                if CyberpunkVR_HudInVrcam.load(Relaxed) != 0
+                    && CyberpunkVR_HudBorrowBlocks.load(Relaxed) != 0
+                    && !main.is_null()
+                {
+                    hud_block_slot = slot;
+                    hud_block_saved = cur;
+                    if !code::write::<usize>(slot, main as usize) {
+                        return None;
+                    }
+                    diag(&CyberpunkVR_DebugHudBlockLent);
+                }
+            } else {
+                // Not empty: this is not where the node stops, and the borrow would be the wrong fix.
+                diag(&CyberpunkVR_DebugHudBlockOk);
+            }
+            Some(())
+        })();
+        if lent.is_none() {
+            hud_block_slot = 0;
         }
     }
     let p_vrcam = tls_ptr::<bool>(Tls::VrcamNodeActive);
@@ -543,21 +525,39 @@ pub unsafe extern "C" fn cvr_nd_dispatch(
     // anything else neither -- never MAIN.
     let p_side = tls_ptr::<i32>(Tls::ViewSide);
     let previous_view_side = *p_side;
-    *p_side = if view_key_known && view_key == g_vrcam_ctx_key.load(SeqCst) {
+    *p_side = if view_key_known && view_key == vrcam_key {
         1
     } else if view_key_known && view_key != 0 {
         -1
     } else {
         let main_obj = (*r.main_view_obj).load(Acquire);
-        let obj = if wc.is_null() {
+        // MAIN's frame-graph context already proven to carry MAIN's view object: no view-object call. Checked against
+        // the call with the diagnostics on (CyberpunkVR_DebugMainSideFastMismatch).
+        let proof = pose_ctx ^ main_obj;
+        let keyed = view_key_known && main_obj != 0 && pose_ctx != 0 && proof != 0;
+        let fast = keyed
+            && pose_ctx == crate::frame_graph::cvr_fg_main_ctx()
+            && MAIN_SIDE_PROVEN.load(Relaxed) == proof;
+        if fast && !diagnostics() {
             0
         } else {
-            sl_view_obj(wc).unwrap_or(0)
-        };
-        if main_obj != 0 && obj == main_obj {
-            0
-        } else {
-            -1
+            let obj = if wc.is_null() {
+                0
+            } else {
+                sl_view_obj(wc).unwrap_or(0)
+            };
+            let side = if main_obj != 0 && obj == main_obj { 0 } else { -1 };
+            if keyed {
+                if side == 0 {
+                    MAIN_SIDE_PROVEN.store(proof, Relaxed);
+                } else if MAIN_SIDE_PROVEN.load(Relaxed) == proof {
+                    MAIN_SIDE_PROVEN.store(0, Relaxed);
+                }
+            }
+            if fast && side != 0 {
+                CyberpunkVR_DebugMainSideFastMismatch.fetch_add(1, Relaxed);
+            }
+            side
         }
     };
     if *p_side >= 0 {

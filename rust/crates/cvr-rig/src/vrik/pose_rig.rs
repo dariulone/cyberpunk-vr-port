@@ -63,7 +63,7 @@ extern "C" {
     static mut g_RigPassSlots: [i32; 4];
     static mut g_RigPassBufLo: [i32; 4];
     static mut g_RigPassMap0: [i32; 8];
-    static mut g_RigSigN: i32;
+    static g_RigSigN: core::sync::atomic::AtomicI32;
     static mut g_RigSigWhich: [i32; SIG_MAX];
     static mut g_RigSigBones: [u32; SIG_MAX];
     static mut g_RigSigIdx: [[i32; SIG_NAMES]; SIG_MAX];
@@ -774,7 +774,7 @@ pub unsafe extern "C" fn VRReloadFingerBlend(_this: *mut c_void, frame: *mut Fra
 pub unsafe extern "C" fn VRRigReset(_this: *mut c_void, frame: *mut Frame, out: *mut bool, _unused: i64) {
     params!(frame);
     let _guard = RigPoseStateGuard::new();
-    g_RigSigN = 0;
+    g_RigSigN.store(0, core::sync::atomic::Ordering::Relaxed);
     for w in 0..RIG_N {
         g_RigPoseHave[w] = 0;
         g_RigPose[w] = [[0.0; 7]; 20];
@@ -857,7 +857,7 @@ pub unsafe extern "C" fn VRRigSignature(_this: *mut c_void, frame: *mut Frame, o
             whash[k] = name_hash(s);
         }
     }
-    let n = g_RigSigN;
+    let n = g_RigSigN.load(core::sync::atomic::Ordering::Relaxed);
     let mut slot = None;
     for k in 0..n.clamp(0, SIG_MAX as i32) as usize {
         if g_RigSigWhich[k] != which || g_RigSigBones[k] != bones as u32 {
@@ -881,8 +881,8 @@ pub unsafe extern "C" fn VRRigSignature(_this: *mut c_void, frame: *mut Frame, o
     g_RigSigHash[slot] = whash;
     g_RigSigWhich[slot] = which;
     g_RigSigBones[slot] = bones as u32;
-    if slot as i32 >= g_RigSigN {
-        g_RigSigN = slot as i32 + 1;
+    if slot as i32 >= g_RigSigN.load(core::sync::atomic::Ordering::Relaxed) {
+        g_RigSigN.store(slot as i32 + 1, core::sync::atomic::Ordering::Relaxed);
     }
     put(out, slot as i32);
 }

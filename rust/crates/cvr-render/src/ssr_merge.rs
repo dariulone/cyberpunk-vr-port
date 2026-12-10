@@ -56,9 +56,6 @@ pub const EXPOSURE_CELLS: u32 = 60;
 const DESCRIPTOR_PAIRS: u32 = 8;
 /// Render/ViewCameraLayout.hpp: the view's scene camera descriptor.
 const VIEW_CAMERA: usize = 0xE0;
-/// The engine's command context of the node being recorded (sub_140337230) and its binder (sub_140336D3C).
-const CURRENT_CONTEXT_RVA: usize = 0x337230;
-const BIND_RVA: usize = 0x336D3C;
 const STORE_NAMES: [[&str; 2]; CHANNELS] = [
     [
         "CyberpunkVR SSR store MAIN",
@@ -346,16 +343,7 @@ fn ensure(rt: &Runtime, channel: usize, capacity: u32) -> Option<Arc<StoreSet>> 
 /// The command context the node records on: its binding table (+0x60) and its list (+0x30).
 fn current_context() -> Option<(usize, usize)> {
     let base = code::image_base();
-    // SAFETY: the engine's own accessor, inside the SEH adapter.
-    let context = unsafe {
-        code::guarded_call4(
-            base + CURRENT_CONTEXT_RVA,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        )
-    }? as usize;
+    let context = crate::render_tls::current_render_context_guarded(base)?;
     if context == 0 {
         return None;
     }
@@ -425,12 +413,10 @@ fn bind_stores(
     };
     let own = stores.uav[side];
     let other = stores.uav[side ^ 1];
-    // SAFETY: the engine's binder on its own table.
+    // SAFETY: 2.51 inlined binder writing into the engine's own binding table.
     unsafe {
-        let bind: unsafe extern "C" fn(usize, u8, u32, u32, *const usize, bool) =
-            core::mem::transmute(code::image_base() + BIND_RVA);
-        bind(table, stage, 1, OWN_SLOT, &own, true);
-        bind(table, stage, 1, OTHER_SLOT, &other, true);
+        crate::render_tls::bind_descriptor(table, stage, 1, OWN_SLOT, &own, true);
+        crate::render_tls::bind_descriptor(table, stage, 1, OTHER_SLOT, &other, true);
     }
     // A slot the binder did not take would leave the twins' slots pointing at whatever the table held before; they
     // must then not see the tag.

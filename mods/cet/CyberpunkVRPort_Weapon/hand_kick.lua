@@ -20,7 +20,7 @@ local handgun = {
     wea_set_omaha={compact,1,.155/.1777}, wea_set_silverhand={bold,1.42,.220/.300},
     wea_set_chao={compact,.78,.84}, wea_set_kappa={compact,.78,.90},
     wea_set_yukimura={compact,.90,.88}, wea_set_slaught={compact,1,.91},
-    wea_set_lexington={classic,.90,.78}, wea_set_kenshin={classic,1,.82},
+    wea_set_lexington={compact,0.56,.78}, wea_set_kenshin={classic,1,.82},
     wea_set_ticon={compact,0.58,.75},
 }
 handgun.wea_set_unity_dex=handgun.wea_set_unity

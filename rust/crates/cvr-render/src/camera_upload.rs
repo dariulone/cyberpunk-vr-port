@@ -1,9 +1,9 @@
 //! The native stereo camera upload (formerly src/Render/NativeStereoCameraUpload.cpp;
 //! include/Render/NativeStereoCameraUpload.hpp declares it): the [MAIN, PEER] camera pair (2048 bytes) uploaded through
-//! the engine's own allocator (0x333B88, its CBV captured as it is created) into an owned CPU descriptor; bound in place
+//! the engine's own allocator (0x3901AF0, its CBV captured as it is created) into an owned CPU descriptor; bound in place
 //! of the camera table's slot for the requested stages (0x336D3C) only when each stage already reads the exact MAIN
 //! camera (or the caller's freshly uploaded handle), the slots re-resolved after; restored through the camera binder
-//! (0x337968); the delayed paired reference also materializes a fresh GPU table (0x335C3C) and checks the actual bound
+//! (0x38E8C80); the delayed paired reference also materializes a fresh GPU table (0x3921A70) and checks the actual bound
 //! 2048-byte CBV; the one-shot twin comparison upload and its bind after the native one.
 //!
 //! The descriptor audit's lookups, the constant upload registry and the native probe's state stay C++, lent through
@@ -178,8 +178,8 @@ pub fn current(base: u64) -> Context {
     if !native_compatible(base) {
         return Context::default();
     }
-    // SAFETY: the guarded getter.
-    let context = unsafe { engine::<GetContext>(base, 0x337230)() } as u64;
+    // SAFETY: 2.51 inlined TLS render context getter.
+    let context = unsafe { crate::render_tls::current_render_context(base as usize) } as u64;
     match checks::context_fields(&crate::geometry_packets::read, context) {
         Some((list, state)) => Context { context, state, list },
         None => Context::default(),
@@ -276,7 +276,7 @@ unsafe fn allocate_native(base: u64, context: Context, main: &Camera, peer: &Cam
     let mut result = Upload { cpu_descriptor: unsafe { owned.GetCPUDescriptorHandleForHeapStart() }.ptr as u64, ..Upload::default() };
     // SAFETY: the guarded uploader with its 2048 bytes and our descriptor.
     let cpu = result.cpu_descriptor;
-    capture_upload(&mut result, || unsafe { engine::<UploadCbv>(base, 0x333B88)(2048, bytes.0.as_ptr().cast(), cpu) });
+    capture_upload(&mut result, || unsafe { engine::<UploadCbv>(base, 0x3901AF0)(2048, bytes.0.as_ptr().cast(), cpu) });
     if !checks::uploaded(result.bytes, result.gpu_address) {
         return false;
     }
@@ -293,11 +293,11 @@ pub fn observe_native_bind(base: u64, binding: u32, handle: u32, stages: u32) {
         });
     }
 }
-fn bind_stages(base: u64, state: u64, stages: u32, slot: u32, descriptor: *const u64) {
+fn bind_stages(_base: u64, state: u64, stages: u32, slot: u32, descriptor: *const u64) {
     for stage in 0..2u32 {
         if stages & (1 << stage) != 0 {
-            // SAFETY: the guarded binder with the engine's state.
-            unsafe { engine::<Bind>(base, 0x336D3C)(state as *mut c_void, stage as u8, 2, slot, descriptor, true) };
+            // SAFETY: 2.51 inlined binder with the engine's state.
+            unsafe { crate::render_tls::bind_descriptor(state as usize, stage as u8, 2, slot, descriptor as *const usize, true) };
         }
     }
 }
@@ -385,7 +385,7 @@ unsafe extern "C-unwind" fn restore_binding(user: *mut c_void, expected: Context
         return false;
     }
     // SAFETY: the guarded camera binder.
-    unsafe { engine::<BindCamera>(base, 0x337968)(1, handle, stages) };
+    unsafe { engine::<BindCamera>(base, 0x38E8C80)(1, handle, stages) };
     current(base) == expected
 }
 pub fn end_native_stages(base: u64, scope: &mut BindingScope) -> bool {
@@ -445,7 +445,7 @@ fn flush_tables(base: u64, update: &Snapshot, heap: Option<&ID3D12DescriptorHeap
         return None;
     }
     // SAFETY: the guarded materialization with the engine's state and context.
-    unsafe { engine::<Materialize>(base, 0x335C3C)(update.context.state as *mut c_void, update.context.context as *mut c_void, 0) };
+    unsafe { engine::<Materialize>(base, 0x3921A70)(update.context.state as *mut c_void, update.context.context as *mut c_void, 0) };
     if current(base) != update.context {
         return None;
     }
@@ -619,7 +619,7 @@ pub unsafe fn begin_native(base: u64, main: &Camera, peer: &Camera, heap: *mut *
 pub fn end_native(base: u64, handle: u32) {
     if base != 0 && handle != 0 {
         // SAFETY: the guarded camera binder.
-        unsafe { engine::<BindCamera>(base, 0x337968)(1, handle, 1) };
+        unsafe { engine::<BindCamera>(base, 0x38E8C80)(1, handle, 1) };
     }
 }
 /// Prepare: the one-shot comparison path -- the engine's current upload allocator and an owned CPU-only descriptor
@@ -672,7 +672,7 @@ pub fn prepare(base: u64, native_handle: u32, first: &Camera, second: &Camera) -
     h.next += 1;
     // SAFETY: the guarded uploader with its 2048 bytes and our descriptor.
     let cpu = result.cpu_descriptor;
-    capture_upload(&mut result, || unsafe { engine::<UploadCbv>(base, 0x333B88)(2048, data.0.as_ptr().cast(), cpu) });
+    capture_upload(&mut result, || unsafe { engine::<UploadCbv>(base, 0x3901AF0)(2048, data.0.as_ptr().cast(), cpu) });
     if !checks::uploaded(result.bytes, result.gpu_address) {
         bump(|r| r.twin_failures);
         return Upload::default();
@@ -706,8 +706,8 @@ pub fn after_native_bind(base: u64, binding: u32, native_handle: u32, stages: u3
     if base == 0 || !scene_vrcam || stages == 0 || stages > 3 || trace_state() != 1 || twin_upload() == 0 {
         return;
     }
-    // SAFETY: the guarded getter.
-    let current = unsafe { engine::<GetContext>(base, 0x337230)() } as u64;
+    // SAFETY: 2.51 inlined TLS render context getter.
+    let current = unsafe { crate::render_tls::current_render_context(base as usize) } as u64;
     let Some(state) = read_u64(current.wrapping_add(0x60)).filter(|&s| s != 0) else {
         bump(|r| r.twin_failures);
         return;

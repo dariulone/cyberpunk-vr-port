@@ -239,7 +239,7 @@ fn barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, sub: u32
     // SAFETY: the recording list.
     unsafe { list.ResourceBarrier(&[b]) };
 }
-/// A scene-profile range of the port's own copies (node 0x4EDFE0).
+/// A scene-profile range of the port's own copies (node 0x3554200).
 struct ProfileRange<'a> {
     list: &'a ID3D12GraphicsCommandList,
     active: bool,
@@ -248,7 +248,7 @@ impl<'a> ProfileRange<'a> {
     fn new(list: &'a ID3D12GraphicsCommandList, side: i32, detail: u32) -> Self {
         let active = crate::scene_profile::ACTIVE.load(Ordering::Relaxed);
         if active {
-            crate::scene_profile::mark(list, 0x4EDFE0, side, 0, detail);
+            crate::scene_profile::mark(list, 0x3554200, side, 0, detail);
         }
         ProfileRange { list, active }
     }

@@ -280,8 +280,10 @@ pub fn patch(list: *mut c_void) {
             }
         }
     }
-    // SAFETY: the writable range; single pass installs over the hooks.
-    unsafe { crate::single_pass::cvr_single_pass_install(vtable, last) };
+    if crate::single_pass::chain_wanted(list) {
+        // SAFETY: the writable range; single pass installs over the hooks.
+        unsafe { crate::single_pass::cvr_single_pass_install(vtable, last) };
+    }
     let mut ignored = 0u32;
     unsafe { VirtualProtect(vtable.add(FIRST_SLOT).cast(), bytes, old, &mut ignored) };
     if cvr_host::log::verbose() {

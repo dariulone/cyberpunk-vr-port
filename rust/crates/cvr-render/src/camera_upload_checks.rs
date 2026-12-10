@@ -15,10 +15,11 @@ use crate::instance_layout::read;
 const fn code(rva: u32, bytes: u32, hash: u64) -> Code {
     Code { rva, bytes, hash }
 }
-/// NativeCompatible's contract.
-pub const NATIVE: [Code; 3] = [code(0x333B88, 0xAD, 0x76EEBB3582ED71F9), code(0x336D3C, 0xF1, 0x6B6B9044CD5F18EA), code(0x337230, 0x33, 0x96D1A06A9C2CBA7F)];
+/// NativeCompatible's contract (2.51: UploadCbv `0x3901AF0` and `__dyn_tls_on_demand_init` `0x3AC2628`;
+/// `GetCurrentRenderContext` and `Bind` were inlined in 2.51).
+pub const NATIVE: [Code; 2] = [code(0x3901AF0, 0xB2, 0x8859A0B0F7BE03E9), code(0x3AC2628, 0x0E, 0x9ADC3B160E3D1CA7)];
 /// FlushCompatible's contract.
-pub const FLUSH: [Code; 2] = [code(0x335C3C, 0x4DC, 0x20371793713C127F), code(0x2457F84, 0xD3, 0xFDEFCB6798D5CC8B)];
+pub const FLUSH: [Code; 2] = [code(0x3921A70, 0x61D, 0xE4EE6D125B5653E4), code(0x2457F84, 0xD3, 0xFDEFCB6798D5CC8B)];
 /// StereoShaderCamera.hpp's ShaderCamera bytes.
 pub const CAMERA_BYTES: usize = 848;
 /// The uploaded pair's bytes.

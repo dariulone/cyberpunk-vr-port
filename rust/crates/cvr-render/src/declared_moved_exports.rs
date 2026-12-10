@@ -17,8 +17,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 /// 140AC3183  lock cmpxchg [rdi+8E0h], ecx   ; rdi = comp+0x120, so the flag is comp+0xA00
 /// 140AC3192  test    eax, eax               ; eax = the value that was there
 /// 140AC3194  jz      loc_140AC31A8          ; it was 0 -> SKIP the build
-/// 140AC31A3  call    sub_140D29AA8          ; builds the view from comp+0xE0 and comp+0xF0
-/// 140AC31BD  jmp     sub_14048FAF4          ; the view is CREATED either way
+/// 140AC31A3  call    sub_14179C720          ; builds the view from comp+0xE0 and comp+0xF0
+/// 140AC31BD  jmp     sub_14179E140          ; the view is CREATED either way
 ///
 /// So the transform we write into the component is consumed only on ticks where something has marked
 /// the camera dirty. The creation runs regardless, which is exactly the symptom seen: animation and
@@ -27,7 +27,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 ///
 /// In ordinary play, and in a braindance that swaps the player for the replacer, the eye's parent moves
 /// and the engine marks it dirty on its own. In a braindance that does NOT swap the player, the body
-/// stands still for the whole replay and the flag is never raised: measured, sub_140D29AA8 was reached
+/// stands still for the whole replay and the flag is never raised: measured, sub_14179C720 was reached
 /// 9.1 times a second in a braindance that looks right and ZERO times in the one that does not, with a
 /// hardware breakpoint on the same address in the same session. Neither this port nor upstream has ever
 /// set that flag, which is why the defect is in 0.1.5, in this branch and in upstream alike.
@@ -1044,33 +1044,33 @@ pub static mut CyberpunkVR_GradeUpProbe: i32 = 1;
 /// which is the yellow full-screen face the menu showed. The signature was validated against one
 /// gameplay capture ("exactly one such resource in the capture"); menus simply have another one.
 ///
-/// So name it the way the outline and the sight were named: by WHO DRAWS INTO IT. rva 0x33E388 is
+/// So name it the way the outline and the sight were named: by WHO DRAWS INTO IT. rva 0x3598050 is
 /// CRenderNode_DrawHUD, the node the RenderMask/HUD descriptor gates, and the render target bound
 /// while it is on the stack is the HUD surface by construction. Once the node has spoken, the
 /// descriptor path stops adopting entirely, so no menu resource can take the surface over.
 ///
 /// If that node never binds one -- a graph we have not seen -- nothing is named, the flag stays
 /// false and today's behaviour continues unchanged. This cannot be worse than what it replaces.
-/// MEASURED, after 0x33E388 turned out to bind nothing at all. The [hudnode] table, live:
+/// MEASURED, after 0x3598050 turned out to bind nothing at all. The [hudnode] table, live:
 ///
 /// 20A264 : 2560x2560 m5 f29  (M675/V0)     CRenderNode_DrawComposition
 /// 1F8928 : 2560x2560 m5 f29  (M2696/V0)    CRenderNode_CompositionPostProcess
 ///
 /// Those two, and only those two, ever bind a HUD-shaped target -- the same surface each time,
 /// 2560x2560 with 5 mips in sRGB, exactly the one the capture shows the 2D HUD geometry drawn
-/// into. 0x33E388 is where the RenderMask/HUD capability is TESTED, which is not the node body
+/// into. 0x3598050 is where the RenderMask/HUD capability is TESTED, which is not the node body
 /// that binds; mistaking one for the other is what made the first attempt a silent no-op.
 ///
 /// Note what is ABSENT from that table: the inventory's portrait. It is created as an RTV -- which
 /// is why the descriptor test saw it -- but never bound through this path, so keying on the node
 /// excludes it by construction rather than by another shape rule.
 #[no_mangle]
-pub static mut CyberpunkVR_HudNodeRva: u32 = 4070176;
+pub static mut CyberpunkVR_HudNodeRva: u32 = 0x3596BA0;
 #[no_mangle]
-pub static mut CyberpunkVR_HudNodeRva2: u32 = 3395756;
+pub static mut CyberpunkVR_HudNodeRva2: u32 = 0x3596330;
 #[no_mangle]
 pub static mut CyberpunkVR_HudByNode: i32 = 1;
-/// The node named in the render-mask table (0x33E388) never bound a target through this hook --
+/// The node named in the render-mask table (0x3598050) never bound a target through this hook --
 /// zero [hud] surface named by DrawHUD lines in a whole session -- so that rva is the function
 /// that TESTS the HUD capability, not the node body that binds. Rather than try another guess,
 /// record which node binds each HUD-shaped target and read the answer off the log.
@@ -1322,7 +1322,7 @@ pub static mut CyberpunkVR_GiReuseMode: u32 = 1;
 /// every dispatch of our view and left in place. It ran the stage, and it crashed twice in one
 /// afternoon, both times inside DrawComposition and never inside CompositionPostProcess:
 ///
-/// exe+0x2AC150   *(a1 + 0x70) with a1 == 0 -- the null is *(record + 0x28) of a type-3
+/// exe+0x5AFE10   *(a1 + 0x70) with a1 == 0 -- the null is *(record + 0x28) of a type-3
 /// composition element, loaded at exe+0x1ECE2A and passed down three frames untested
 /// exe+0xA75052   mov eax,[rcx+0x18] with rcx = 0x34E0304032662E56 -- garbage read out of a
 /// 56-byte-stride array of composition elements
@@ -1336,7 +1336,7 @@ pub static mut CyberpunkVR_GiReuseMode: u32 = 1;
 /// removed on return, so nothing outside the wrapped dispatch ever sees the field set. By NODE: one
 /// bit per node, because which nodes actually need it is NOT settled --
 ///
-/// bit 0   CompositionPostProcess (0x3E1B20)          the target, try this alone first
+/// bit 0   CompositionPostProcess (0x3596BA0)          the target, try this alone first
 /// bit 1   DeclareCommonResourceAllocs_FinalOnly      only if bit 0 alone is not enough
 ///
 /// DrawComposition is not offered a bit at all. It is the one that crashes, and no amount of scoping
@@ -1355,7 +1355,7 @@ pub static mut CyberpunkVR_GiReuseMode: u32 = 1;
 /// The source is the half of the previous attempt that was right, and every clause of it is a
 /// measurement. The pair is read FRESH from the set on every use, because the set object is stable
 /// while the pair inside it is swapped per frame -- {1B50C817D90,1B50411F9C0} then
-/// {1B508752630,1B528DB7240} in consecutive frames. The engine's own assign sub_140545714 is never
+/// {1B508752630,1B528DB7240} in consecutive frames. The engine's own assign sub_140D34C90 is never
 /// called: it does InterlockedExchange(set+8, 0), a one-shot per frame, and a second caller pushes
 /// MAIN onto the other branch on alternate frames -- that was MAIN's judder and the flickering HUD.
 /// viewData+0xF88 is never written: CRenderNode_Present reads the same field and would enlist this
@@ -1385,16 +1385,16 @@ pub static mut CyberpunkVR_GiReuseMode: u32 = 1;
 /// So the readers were measured instead of assumed: of the 68 functions that call the viewData
 /// accessor sub_14033C248, exactly five touch +0x168.
 ///
-/// 0x3E1B20  CompositionPostProcess    bit 0   the target
-/// 0xCEA010  render-target declarations bit 1  names RT_viewDepthTexture[%d] and
+/// 0x3596BA0  CompositionPostProcess    bit 0   the target
+/// 0x3455CC0  render-target declarations bit 1  names RT_viewDepthTexture[%d] and
 /// RT_localShadowTexture[%d] -- the likely creator
 /// of what the composition node then looks up
-/// 0x33E388  DrawHUD                   bit 2
-/// 0x773580  unnamed, vtable-only      bit 3
-/// 0x33D0AC  DrawComposition           NO BIT -- this is the one that crashes, twice measured,
+/// 0x3598050  DrawHUD                   bit 2
+/// 0x341A910  unnamed, vtable-only      bit 3
+/// 0x3596330  DrawComposition           NO BIT -- this is the one that crashes, twice measured,
 /// because it walks an element list built for another view
 ///
-/// And DeclareCommonResourceAllocs_FinalOnly (0x3E0070) is NOT a reader at all, so the bit I gave
+/// And DeclareCommonResourceAllocs_FinalOnly (0x33F50D0) is NOT a reader at all, so the bit I gave
 /// it in the first attempt could never have done anything. That is what came of taking a note as a
 /// measurement.
 ///

@@ -3,8 +3,8 @@
 //
 // The game thread waits for its frame's job counters through sub_1405D3CFC -> FlushCounter
 // sub_14014AB30(dispatcher, counter, 1, -1, ...). While the counter is pending it takes jobs itself,
-// through the dequeue sub_14026DE10 (FlushCounter's only use of it), which tries dispatcher queues 3, 2
-// and 1 in that order. Render node jobs (RunRenderJob 0x276830) are queued on 1, the world tick's jobs on
+// through the dequeue sub_143811B10 (FlushCounter's only use of it), which tries dispatcher queues 3, 2
+// and 1 in that order. Render node jobs (RunRenderJob 0x3446860) are queued on 1, the world tick's jobs on
 // 2. Stack samples of the game thread in the city, with the deferred present on (Stereo/SubmitChain.cpp):
 // 6.8 % of its time inside render nodes, ~0.9 ms a frame, taken while it waited for the world tick. A
 // render node picked up just before the world tick's last job finishes holds the world tick open until
@@ -44,7 +44,7 @@ __declspec(dllexport) std::atomic<uint64_t> CyberpunkVR_GameThreadQueueStats[4]{
 #if !CVR_RUST_VRIK
 }
 #endif
-// THE WAIT FOR THE WORLD TICK RUNS THE LUA HOST'S COLLECTOR. The world tick (sub_14069C788) hands its jobs to the
+// THE WAIT FOR THE WORLD TICK RUNS THE LUA HOST'S COLLECTOR. The world tick (sub_1436E1710) hands its jobs to the
 // dispatcher and waits for them in sub_1405D3CFC, the game thread taking jobs too; ~9-12 ms of a frame in the city,
 // most of it with nothing to take. Inside that wait (and only there: the same dequeue serves every counter wait,
 // some of them inside a mod's call into the game), an empty dequeue lends the time to the host's collector, one
@@ -73,9 +73,9 @@ DequeueFn g_orig_dequeue = nullptr;
 using WorldTickWaitFn = char (*)(int64_t*);
 WorldTickWaitFn g_orig_world_tick_wait = nullptr;
 
-constexpr uintptr_t GT_DEQUEUE_RVA = 0x26DE10;
+constexpr uintptr_t GT_DEQUEUE_RVA = 0x3811B10;
 // sub_1405D3CFC(counter): the game thread's wait for a counter, and the return address of its call in the world
-// tick sub_14069C788 (0x14069C8C7, 5 bytes).
+// tick sub_1436E1710 (0x14069C8C7, 5 bytes).
 constexpr uintptr_t WORLD_TICK_WAIT_RVA = 0x5D3CFC;
 constexpr uintptr_t WORLD_TICK_WAIT_RETURN_RVA = 0x69C8CC;
 thread_local bool t_world_tick_wait = false;
@@ -90,7 +90,7 @@ char Detour_WorldTickWait(int64_t* counter) {
     return result;
 }
 
-// The dispatcher's job queues as sub_14026DE10 reads them (relative to dispatcher+64): +1152 the count
+// The dispatcher's job queues as sub_143811B10 reads them (relative to dispatcher+64): +1152 the count
 // of queued jobs, +1160 the workers' semaphore; queue n's ring at 128 + 256*n: +32 entries (40 bytes),
 // +40 capacity (a power of two), +64 read index, +128 write index.
 constexpr size_t AVAILABLE = 1152, SEMAPHORE = 1160, RING_ENTRIES = 32, RING_CAPACITY = 40, RING_READ = 64, RING_WRITE = 128;
@@ -147,7 +147,7 @@ char Dequeue(uint8_t* q, void* out, uint8_t* queue) {
 
 }  // namespace
 
-CVR_DETOUR("[gt-queues] game thread dequeue sub_14026DE10", GT_DEQUEUE_RVA, Detour_GameThreadDequeue, g_orig_dequeue)
+CVR_DETOUR("[gt-queues] game thread dequeue sub_143811B10", GT_DEQUEUE_RVA, Detour_GameThreadDequeue, g_orig_dequeue)
 CVR_DETOUR("[gt-queues] game thread counter wait sub_1405D3CFC", WORLD_TICK_WAIT_RVA, Detour_WorldTickWait, g_orig_world_tick_wait)
 
 }  // namespace detail

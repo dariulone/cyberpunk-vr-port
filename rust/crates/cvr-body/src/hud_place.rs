@@ -195,16 +195,19 @@ impl Panel {
     }
 }
 /// The projected vehicle map: the map at its placement's size, the quest text under it -- the image grows downward and
-/// the map stays where it was. `split` the map's share of the canvas height.
-pub fn projected_map(orientation: Quat, position: Vec3, bike: bool, split: f32) -> Panel {
+/// the map stays where it was. `split` the map's share of the canvas height; `world_scale` the anchor's, so the map
+/// keeps its size against the vehicle as its placement does.
+pub fn projected_map(orientation: Quat, position: Vec3, bike: bool, split: f32, world_scale: f32) -> Panel {
     let place = crate::vehicle_minimap::minimap_placement_for(bike);
+    let ws = if world_scale.is_finite() && world_scale > 0.0 { world_scale } else { 1.0 };
     let split = if split > 0.05 && split <= 1.0 { split } else { 1.0 };
-    let height = place.height / split;
-    let down = rotate_vector(orientation, Vec3 { x: 0.0, y: -(height - place.height) * 0.5, z: 0.0 });
+    let map_height = place.height / ws;
+    let height = map_height / split;
+    let down = rotate_vector(orientation, Vec3 { x: 0.0, y: -(height - map_height) * 0.5, z: 0.0 });
     Panel {
         orientation,
         position: Vec3 { x: position.x + down.x, y: position.y + down.y, z: position.z + down.z },
-        width: place.width,
+        width: place.width / ws,
         height,
         infinity: false,
     }
@@ -495,10 +498,15 @@ mod tests {
         let tile = main.part([0.75, 0.0, 0.25, 0.5]);
         assert!(near(tile.position.x, 0.75) && near(tile.position.y, 1.95) && near(tile.width, 0.5) && near(tile.height, 0.5) && tile.infinity);
         // the projected map keeps its place, the quest text's band grows under it
-        let whole = projected_map(Quat::IDENTITY, Vec3::default(), false, 1.0);
-        let split = projected_map(Quat::IDENTITY, Vec3::default(), false, 0.65);
+        let whole = projected_map(Quat::IDENTITY, Vec3::default(), false, 1.0, 1.0);
+        let split = projected_map(Quat::IDENTITY, Vec3::default(), false, 0.65, 1.0);
         assert!(near(whole.height, 0.12) && near(split.height * 0.65, 0.12));
         assert!(near(split.position.y + split.height * 0.5, whole.height * 0.5), "the top edge stays");
+        // a doubled world scale shows the vehicle at half size, and the map with it
+        let half = projected_map(Quat::IDENTITY, Vec3::default(), false, 0.65, 2.0);
+        assert!(near(half.width, 0.10) && near(half.height, split.height * 0.5));
+        assert!(near(half.position.y + half.height * 0.5, 0.03), "the top edge stays at the scaled map's");
+        assert_eq!(projected_map(Quat::IDENTITY, Vec3::default(), false, 1.0, 0.0), whole);
         assert!(whole.drawable() && !Panel { width: f32::NAN, ..whole }.drawable());
     }
     #[test]

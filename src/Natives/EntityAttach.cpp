@@ -6,7 +6,7 @@
 // each frame. Its entity's root component (entEntity::transformComponent, +0xB0) is made a CHILD of the owner's slot
 // component in the components' transform graph:
 //
-//     sub_14044764C  (RVA 0x44764C)  entity, parent component handle, { slot name, flag }, keep world transform
+//     sub_1417A7960  (RVA 0x17A7960)  entity, parent component handle, { slot name, flag }, keep world transform
 //       sub_1404478D8                 parent IPlacedComponent vf70 (+0x230) makes the attachment -- entSlotComponent
 //                                     an entSlotAttachment for a named slot (sub_140201114), any other component an
 //                                     entHardAttachment -- and both components register it (sub_1403253F4)
@@ -18,7 +18,7 @@
 // another's root; sub_1407E250C). Keeping the world transform makes the child's local transform the slot's inverse
 // times where the child is, so a thing taken stays where the hand closed on it.
 //
-//     sub_1404476A8  (RVA 0x4476A8)  entity, keep world transform, component (null: the root)
+//     sub_1417A8680  (RVA 0x17A8680)  entity, keep world transform, component (null: the root)
 //
 // is the reverse: the root's incoming transform attachment taken out of both components; keeping the world transform
 // writes the root's stored world pose (+0xE0 fixed-point position, +0xF0 orientation) as its local one. For a root a
@@ -62,8 +62,8 @@ __declspec(dllexport) std::atomic<uint64_t> CyberpunkVR_DebugEntityAttach[4]{};
 #if !CVR_RUST_VRIK
 namespace {
 const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-constexpr uintptr_t kAttachRva = 0x44764C;
-constexpr uintptr_t kDetachRva = 0x4476A8;
+constexpr uintptr_t kAttachRva = 0x17A7960;
+constexpr uintptr_t kDetachRva = 0x17A8680;
 // IPlacedComponent: the attachment list (+0x70, handles of entIAttachment, its size at +0x7C) keeps the incoming
 // ones first, their number at +0x80. Not every incoming attachment carries the transform: an animated component is
 // also the destination of its animation controller's entAnimationControlAttachment. A weapon appearance with a single

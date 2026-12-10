@@ -15,7 +15,7 @@ pub const CALLERS: [Code; 5] = [
     Code { rva: 0x333C80, bytes: 0xD6, fnv: 0x625C_D726_0627_37B4 },
     Code { rva: 0x335900, bytes: 0xED, fnv: 0xF528_EEF7_7337_A62D },
     Code { rva: 0x939970, bytes: 0x10E, fnv: 0x41C7_7E4F_7FA5_3C26 },
-    Code { rva: 0x2E9528C, bytes: 0xCD, fnv: 0x73EB_63DD_3808_9156 },
+    Code { rva: 0x34EBF60, bytes: 0xCD, fnv: 0x73EB_63DD_3808_9156 },
     Code { rva: 0x2457F1C, bytes: 0x68, fnv: 0xFAC4_991B_2FFF_FD49 },
 ];
 

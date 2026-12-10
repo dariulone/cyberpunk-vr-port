@@ -196,9 +196,9 @@ static __int64 __fastcall Detour_RTTViewCreate(__int64 a1, __int64 a2) {
 }
 #endif
 
-// --- DIAGNOSTIC (phase 1): where does the eye go in sub_140409DD4's per-view loop? ---
+// --- DIAGNOSTIC (phase 1): where does the eye go in sub_14343EEE0's per-view loop? ---
 // FULL build  = sub_141D43040(v3, v50, v50+112, ctx+6096, v5)  -> a4 = ctx+6096
-// incremental = sub_14227BD10(v3, v50, v50+112, ctx+6096, v5)  -> a4 = ctx+6096
+// incremental = sub_14343BD00(v3, v50, v50+112, ctx+6096, v5)  -> a4 = ctx+6096
 // FinalOnly (LABEL_80) = sub_1428E6700(...)  (ctx not in args -> can't tag the eye)
 // If FullEye stays 0 while FullTotal climbs => the eye is diverted BEFORE the full
 // build (FinalOnly/skip) => it needs the natural view path, not forcing.
@@ -256,7 +256,7 @@ extern "C" __declspec(dllexport) int32_t CyberpunkVR_OpticsSceneLinear=1;
 #if !CVR_RUST_VRIK
 static const uint64_t SHADOW_CASCADE_REUSE_BIT = (1ULL << 51);  // SET = skip cascade regen (2.31: bit 50)
 #endif
-// Distant shadows: work-fn sub_1405A93E8 renders them only if flags bit 11
+// Distant shadows: work-fn sub_143583C40 renders them only if flags bit 11
 // (0x800) is set. VRCAM naturally lacks it; forcing flags=main gave it bit11 ->
 // VRCAM regenerated distant shadows into the shared distant-shadow buffer ->
 // out-the-window flicker on main. CLEAR it so VRCAM reuses main's distant shadows.
@@ -274,17 +274,17 @@ static const uint64_t LIGHTING_COMPUTE_BIT_F1 = (1ULL << 29);    // CLEAR in f1 
 // BISECTION: main-has / vrcam-naturally-lacks f0 bits are the suspects that make
 // vrcam rebuild view-dependent global lighting structures. Clearing this group
 // from the forced flags tests whether the out-the-window light/shadow collision
-// lives in the HIGH half {26,31,32,33,34,58}. bits: 26=0x47C3E60 31=0x80000000
+// lives in the HIGH half {26,31,32,33,34,58}. bits: 26=0x5B6E880 31=0x80000000
 // 32=0x1_00000000 33=0x2_00000000 34=0x4_00000000 58=0x400_00000000_0000.
 // bit 31 = Global Illumination. Confirmed: CRenderNode_GlobalIllumination::work
-// (sub_1407F4130) does `if (sub_14033E358(a2, 31)) { update GI (sub_14077F758) }`.
+// (sub_1433F72E0) does `if (sub_1433E75A0(a2, 31)) { update GI (sub_14077F758) }`.
 // main has it (builds GI); VRCAM forcing it -> rebuilds the shared GI buffer from
 // its frustum -> main GI (ambient light/shadows) flicker out-the-window. CLEARED
 // for VRCAM -> its GI node skips the update and reuses main's GI.
 #if !CVR_RUST_VRIK
 static const uint64_t GI_FEATURE_BIT = (1ULL << 31);
 #endif
-// THE SCOPE VIEW'S SCREEN-SPACE PASSES, off whatever MAIN has. FlagCompute sub_14227E5D0 sets bit 15 from the
+// THE SCOPE VIEW'S SCREEN-SPACE PASSES, off whatever MAIN has. FlagCompute sub_14342A4B0 sets bit 15 from the
 // ambient occlusion setting (Developer/FeatureToggles/SSAO and the graphics menu's AO) and bit 21 from SSR
 // (Developer/FeatureToggles/ScreenSpaceReflection); bit 22, planar SSR, requires 21. The scope view takes MAIN's
 // flags, so both ran on a narrow image that the lens then magnifies, noise and all.
@@ -299,12 +299,12 @@ extern "C" __declspec(dllexport) int32_t CyberpunkVR_OpticsNoScreenSpace = 1;
 #endif
 // THE SCOPE VIEW IS ONE EYE. Under engine stereo MAIN carries render feature 98 (both eyes in one frame) and
 // 99, which FlagCompute derives from it; f1 bits 34/35. Taken over with MAIN's f1 they made the engine draw the
-// scope view's passes per eye (sub_14033DDA4: `if (feature 98)` eye 1, eye 2), with the eye functor of a view
+// scope view's passes per eye (sub_1433F76D0: `if (feature 98)` eye 1, eye 2), with the eye functor of a view
 // that never built eyes -- a call through null at +0x2093FC2, the moment a camera scope came up.
 #if !CVR_RUST_VRIK
 static const uint64_t SCOPE_STEREO_BITS_F1 = (1ULL << (98 - 64)) | (1ULL << (99 - 64));
 #endif
-// 2.5 numbering: 2.31's main flags {0x3C00017FAD75FF51, 0x517F008} with every group renumbered
+// 2.5 numbering: 2.31's main flags {0x3C00017FAD75FF51, 0x65734F8} with every group renumbered
 // (FlagCompute 2.31 vs 2.5: groups 0-43 kept, 44-74 +1, 76-86 +3, 87-90 +5; 2.5 adds 44, 76, 78, 90, 91, 96+).
 #if !CVR_RUST_VRIK
 static constexpr cvr::stereo::FrameGraphFlags kBootstrapMainFlags{0x7800017FAD75FF51ULL,0x00000000A0BF8010ULL};
@@ -353,7 +353,7 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugFgRttF1 = 0;
 // for vrcam, at flag-compute AND right before the full builder. Gated on VrcamDlss
 // ONLY (not VrcamDlssScale): group69 must be set even for DLAA else the builder thinks
 // there's no temporal upscaler. Only forced when MAIN itself selected DLSS.
-// 2.5: the builder (sub_142276E60) tests 70/72/73/74 and the two new upscaler groups 76/78 (2.31: 69/71/72/73).
+// 2.5: the builder (sub_1434306D0) tests 70/72/73/74 and the two new upscaler groups 76/78 (2.31: 69/71/72/73).
 #if !CVR_RUST_VRIK
 constexpr uint64_t FG_DLSS_BIT_F1      = 1ull << (70 - 64);   // 0x040 (group 70 / DLSS)
 #endif
@@ -425,7 +425,7 @@ extern "C" __declspec(dllexport) uint32_t CyberpunkVR_VrcamDlssScale;
 #else
 extern "C" __declspec(dllexport) uint32_t CyberpunkVR_VrcamFlagMode = 1;
 // VRCAM final-color EXTRACTION fix: the full scene builder gates ExtractionSceneColor
-// (sub_1428E5748) and ExtractionFinalColor (sub_1408EAFCC) on build-bit 64
+// (sub_1428E5748) and ExtractionFinalColor (sub_143440E30) on build-bit 64
 // (sub_1407305B0(a4,64) == f1 bit 0). CopyToTexture (unconditional) READS the final-
 // color 0x3D7E6258 -> for main it's written by a separate final builder, but VRCAM
 // only runs the scene builder where bit 64 is 0 -> extraction skipped -> VRCAM copies
@@ -436,7 +436,7 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugVrcamExtractionHits =
 // VRCAM final-color GROUP: the scene builder only adds ExtractionFinalColor (bit 64),
 // NOT ClearFinalColorTarget / DeclareCommonResourceAllocs_FinalOnly (those live only in
 // the separate blank/final builder that VRCAM never runs). Hook the Extraction ADDER
-// (sub_1408EAFCC) and, when it is called from the SCENE builder (== VRCAM, since only
+// (sub_143440E30) and, when it is called from the SCENE builder (== VRCAM, since only
 // VRCAM has bit 64 set there), inject the Declare + Clear adders FIRST so the graph gets
 // Declare -> Clear -> Extraction, matching the engine's blank-builder order. Return-addr
 // range-gated to the full/incremental scene builders so MAIN's blank builder (which
@@ -447,7 +447,7 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugVrcamFinalGroupHits =
 #endif
 // VRCAM composition GROUP: DrawComposition / CompositionPostProcess / FullscreenVideo
 // live in SCENE_FULL under build-bit 82 and in the final builder sub_140982C7C; VRCAM
-// runs SCENE_INCR (sub_14227BD10) which has NEITHER -> missing. RenderFinal2D is added
+// runs SCENE_INCR (sub_14343BD00) which has NEITHER -> missing. RenderFinal2D is added
 // by name. Inject all of them via the same Extraction-adder hook (fires for VRCAM with
 // the builder ctx). NOTE: CopyToTexture copies final-color 0x3D7E6258 (pre-composition);
 // composition writes 0x31CF52F9 -> adding it does NOT change what the mirror copies. It
@@ -489,7 +489,7 @@ static uint64_t SupportedHardwareFlags(uint64_t flags) {
     // this native tile size. The seeded NVIDIA flags must not enable it on a
     // device whose tile size is zero (issue #93, RX 5700 XT dump).
     __try {
-        const auto* pool=*reinterpret_cast<const uint8_t* const*>(g_exe_base+0x3BCDCA8);
+        const auto* pool=*reinterpret_cast<const uint8_t* const*>(g_exe_base+0x4FD3DB8);
         if(pool) {
             const auto filtered=cvr::stereo::SupportedShadingRateFlags(flags,pool[0xB]);
             if(filtered!=flags) {
@@ -570,7 +570,7 @@ static void fg_observe(__int64 a4, const char* which) {
                     (unsigned long long)f0, (unsigned long long)f1);
             } else if (which[0] == 'i' && !g_fg_vrcam_incr_logged) {
                 g_fg_vrcam_incr_logged = true;
-                log("[fgflags] VRCAM built via INCR (sub_14227BD10) f0=%016llX f1=%016llX",
+                log("[fgflags] VRCAM built via INCR (sub_14343BD00) f0=%016llX f1=%016llX",
                     (unsigned long long)f0, (unsigned long long)f1);
             }
         }
@@ -1002,6 +1002,29 @@ static const uint32_t kWaterOff = 0x25E0;
 // over a pointer this view still owns is the same crash from the other direction. The block
 // measured as floats only, so the guard should never fire -- a DebugWaterPtrSkips that climbs
 // means the layout moved and the range above is wrong.
+static bool water_low_heap_process() {
+    static const bool s_low = []() -> bool {
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        if (ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr) return true;
+        DWORD flags = 0;
+        if (GetProcessMitigationPolicy(GetCurrentProcess(), ProcessASLRPolicy, &flags, sizeof(flags)) && (flags & 0x5u) != 0x5u)
+            return true;
+        auto* probe = new uint64_t(0);
+        const auto addr = reinterpret_cast<uint64_t>(probe);
+        delete probe;
+        return addr < 0x10000000000ull;
+    }();
+    return s_low;
+}
+
+static bool water_qword_is_pointer(uint64_t q) {
+    if (q >= 0x10000000000ull && q < 0x7FFFFFFFFFFFull) return true;
+    if (!water_low_heap_process() || q < 0x100000ull || q >= 0x10000000000ull || (q & 7ull) != 0) return false;
+    uint8_t byte = 0;
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(q), &byte, 1, &copied) && copied == 1;
+}
+
 static void water_mirror_apply(uintptr_t view) {
     const uint32_t wm = CyberpunkVR_WaterMirror;
     if (!wm || !view || !g_main_ctx || view == g_main_ctx) return;
@@ -1013,15 +1036,13 @@ static void water_mirror_apply(uintptr_t view) {
             for (uint32_t i = 0; i + 8 <= len; i += 8) {
                 const uint64_t sv = *reinterpret_cast<uint64_t*>(g_main_ctx + off + i);
                 const uint64_t dv = *reinterpret_cast<uint64_t*>(view + off + i);
-                if ((sv >= 0x10000000000ull && sv < 0x7FFFFFFFFFFFull) ||
-                    (dv >= 0x10000000000ull && dv < 0x7FFFFFFFFFFFull)) {
+                if (sv == dv) continue;
+                if (water_qword_is_pointer(sv) || water_qword_is_pointer(dv)) {
                     CVR_DIAGNOSTIC(++CyberpunkVR_DebugWaterPtrSkips);
                     continue;
                 }
-                if (sv != dv) {
-                    *reinterpret_cast<uint64_t*>(view + off + i) = sv;
-                    CVR_DIAGNOSTIC(++CyberpunkVR_DebugWaterMirrors);
-                }
+                *reinterpret_cast<uint64_t*>(view + off + i) = sv;
+                CVR_DIAGNOSTIC(++CyberpunkVR_DebugWaterMirrors);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -1029,7 +1050,7 @@ static void water_mirror_apply(uintptr_t view) {
 #endif
 
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/frame_graph.rs
-// Resolve the render texture-manager: texMgr = *(*(exe+0x3BBCAE8)+0x70).
+// Resolve the render texture-manager: texMgr = *(*(exe+0x4FC2BE0)+0x70).
 static void* resolve_texmgr() {
     __try {
         uintptr_t renderer = *reinterpret_cast<uintptr_t*>(g_exe_base + RVA_RENDERER_GLOBAL);
@@ -1314,12 +1335,12 @@ __int64 __fastcall Detour_FlagCompute(void* a1, __int64 a2, __int64 a3, __int64 
                 // RIGOROUS reuse mechanism (verified via RE of each work-fn):
                 //   bit 50 SET   -> cascade reuse (builder sub_141D43040 references the
                 //                   EXISTING cascade atlas instead of building; TRUE reuse).
-                //   bit 31 CLEAR -> GI reuse (work sub_1407F4130 gates ONLY the update
-                //                   sub_14077F758; the apply sub_1407F4230 + global GI data
+                //   bit 31 CLEAR -> GI reuse (work sub_1433F72E0 gates ONLY the update
+                //                   sub_14077F758; the apply sub_143498CF0 + global GI data
                 //                   at renderer+184 run/persist regardless -> reuse main's GI).
                 //   bit 11 KEPT SET -> distant shadows ENABLED for vrcam (its lighting
                 //                   samples the distant map). bit 11 gates the WHOLE distant
-                //                   node sub_1405A93E8 (render + shared distant-manager state
+                //                   node sub_143583C40 (render + shared distant-manager state
                 //                   advance) with no reuse-only sub-gate, so we instead keep
                 //                   the bit set and SKIP vrcam's distant node via a dedicated
                 //                   hook (Detour_DistantWork) -> vrcam neither advances the
@@ -1527,11 +1548,11 @@ extern "C" {
 #else
 CVR_DETOUR("[water] state-assign sub_14067B380", WATER_ASSIGN_RVA, Detour_WaterAssign, g_orig_water_assign)
 CVR_DETOUR("[build] full-build sub_141D43040",      FULL_BUILD_RVA,   Detour_FullBuild,   g_orig_full_build)
-CVR_DETOUR("[build] incr-build sub_14227BD10",      INCR_BUILD_RVA,   Detour_IncrBuild,   g_orig_incr_build)
-CVR_DETOUR("[lighting] rect-compute sub_14206EF20",  RECT_COMPUTE_RVA, Detour_RectCompute, g_orig_rect_compute)
+CVR_DETOUR("[build] incr-build sub_14343BD00",      INCR_BUILD_RVA,   Detour_IncrBuild,   g_orig_incr_build)
+CVR_DETOUR("[lighting] rect-compute sub_1405E2550",  RECT_COMPUTE_RVA, Detour_RectCompute, g_orig_rect_compute)
 #endif
 #if !CVR_RUST_VRIK   // the Rust build's registers from rust/crates/cvr-render/src/engine_detours.rs
-CVR_DETOUR("[rtt] view-create sub_14048FAF4", RTT_VIEWCREATE_RVA, Detour_RTTViewCreate, g_orig_rtt_viewcreate)
+CVR_DETOUR("[rtt] view-create sub_14179E140", RTT_VIEWCREATE_RVA, Detour_RTTViewCreate, g_orig_rtt_viewcreate)
 #endif
 
 }  // namespace detail

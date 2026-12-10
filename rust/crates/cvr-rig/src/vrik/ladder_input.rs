@@ -285,9 +285,10 @@ pub unsafe extern "C" fn cvr_ladder_update_input(controllers: *const super::xinp
             y: entity_pos[1],
             z: entity_pos[2],
         };
+        let ws = super::camera_math::cvr_camera_world_scale();
         for side in 0..2 {
             let h = hands[side];
-            let scale = if side == 1 { g_VRScaleR } else { g_VRScaleL };
+            let scale = if side == 1 { g_VRScaleR } else { g_VRScaleL } * ws;
             let local = rotate_vector(
                 view_rotation,
                 Vec3 {

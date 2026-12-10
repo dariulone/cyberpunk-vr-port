@@ -1,7 +1,7 @@
 //! The native execution context order (`include/Render/NativeContextOrder.hpp`): each graph node classified by its
-//! exact native profile -- an empty join, a type-2 context publisher (scene driver vtable 0x3094850, work 0x332D5C,
-//! its type leaf 0x1941AC0 returning 2), a synchronizer (vtable 0x36CED58, work 0x655FAC, mode <= 2, its leaf
-//! 0x1942080 returning 3) or one of the audited zero-type nodes (their leaf 0xADF4E0 returning 0) -- and, over an
+//! exact native profile -- an empty join, a type-2 context publisher (scene driver vtable 0x49AFFD0, work 0x35160B0,
+//! its type leaf 0x3853C0 returning 2), a synchronizer (vtable 0x49A2F28, work 0x33F2130, mode <= 2, its leaf
+//! 0x472160 returning 3) or one of the audited zero-type nodes (their leaf 0x2927B0 returning 0) -- and, over an
 //! acyclic CPU phase with ranks rising along every edge, whether every publisher and synchronizer reaches on the CPU
 //! each later-ranked synchronizer that consumes and clears its slot. 1EC404 publishes type-2 contexts only in execution
 //! mode; 58DC98 consumes and clears EVERY slot through its phase-1 rank, even an as-yet unpublished slot, so a phase-1
@@ -66,19 +66,19 @@ pub struct Analysis {
 
 /// The audited zero-type nodes: (vtable, work).
 const ZERO: [(u64, u64); 13] = [
-    (0x30946F8, 0xCB1E88),
-    (0x3094758, 0xBF436C),
-    (0x36D10F0, 0xBFDD24),
-    (0x36D10C0, 0xBF60F0),
-    (0x36D05B0, 0xC28A18),
-    (0x36D05E0, 0x1FF2B0),
-    (0x36D0580, 0x4F4708),
-    (0x36D0970, 0xC7A5C8),
-    (0x36D0940, 0x5AEEC8),
-    (0x36D0790, 0x425AA0),
-    (0x36D1738, 0xD5BAC4),
-    (0x36D13A8, 0xC0F204),
-    (0x36D1D98, 0x77596C),
+    (0x49A6A28, 0x33F74F0),
+    (0x49A8428, 0x33F5940),
+    (0x49A7B68, 0x357E0C0),
+    (0x49A7148, 0x33F26A0),
+    (0x49A6ED8, 0x33F71D0),
+    (0x49A6F08, 0x28C3F0),
+    (0x49A71A8, 0x4F4708),
+    (0x49A7298, 0x3588DF0),
+    (0x49A7268, 0x3583BA0),
+    (0x49A7688, 0x35762A0),
+    (0x49A7E88, 0x357DEF0),
+    (0x49A7F18, 0x33F94B0),
+    (0x49A8A58, 0x33F27D0),
 ];
 
 /// context_order::Classify: `out` gets the handle, and the kind and type leaf as far as the rules got.
@@ -116,11 +116,11 @@ pub fn classify(
     let vtable = node.vtable - base;
     out.method_rva = (method - base) as u32;
     let mut bytes = [0u8; 6];
-    if vtable == 0x3094850 && node.work == base + 0x332D5C && out.method_rva == 0x1941AC0 {
+    if vtable == 0x49AFFD0 && node.work == base + 0x35160B0 && out.method_rva == 0x3853C0 {
         out.kind = 2;
         return read(method, &mut bytes) && bytes == [0xB8, 2, 0, 0, 0, 0xC3];
     }
-    if vtable == 0x36CED58 && node.work == base + 0x655FAC && out.method_rva == 0x1942080 {
+    if vtable == 0x49A2F28 && node.work == base + 0x33F2130 && out.method_rva == 0x472160 {
         out.kind = 3;
         return field_u32(&node.definition, 24) <= 2
             && read(method, &mut bytes)
@@ -130,7 +130,7 @@ pub fn classify(
         .iter()
         .any(|&(v, w)| vtable == v && node.work == base + w);
     known
-        && out.method_rva == 0xADF4E0
+        && out.method_rva == 0x2927B0
         && read(method, &mut bytes[..3])
         && bytes[..3] == [0x33, 0xC0, 0xC3]
 }
@@ -150,7 +150,7 @@ pub fn analyze(
         || nodes_in.len() > 220
         || edges_in.len() > 65536
         || base == 0
-        || base > u64::MAX - 0x36D1CD8
+        || base > u64::MAX - 0x49A88D8
     {
         return result;
     }

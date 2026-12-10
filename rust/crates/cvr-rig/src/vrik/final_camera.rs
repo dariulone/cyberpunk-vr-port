@@ -227,10 +227,11 @@ pub unsafe extern "C" fn OnFinalCameraCallback(rsi: *mut f32) {
     }
 }
 
-/// divss xmm9,[rsi+40h] / add r8,1090h (2.5 sub_14229B520+EF; 2.31 sub_1407854C0+B8 had 0F20h)
-const PATTERN: &[u8] = b"\xF3\x44\x0F\x5E\x4E\x40\x49\x81\xC0\x90\x10\x00\x00";
-const MASK: &[u8] = b"xxxxxxxxxxxxx";
-const REPLACE: usize = 13;
+/// 2.51 (sub_1434E7E00 @ 0x34E7E99): movss xmm0,[rdi+44h] / movd xmm2,[rdi] / movd xmm3,[rdi+8] / movss xmm15,[rdi+40h]
+/// Hooked BEFORE movd xmm2,[rdi] so mono IPD shift into [rdi] is visible to the matrix bake.
+const PATTERN: &[u8] = b"\xF3\x0F\x10\x47\x44\x66\x0F\x6E\x17\x66\x0F\x6E\x5F\x08\xF3\x44\x0F\x10\x7F\x40";
+const MASK: &[u8] = b"xxxxxxxxxxxxxxxxxxxx";
+const REPLACE: usize = 14;
 
 /// Installed from src/Hooks/FinalCamera.cpp's registration (Boot, 14).
 #[no_mangle]
@@ -240,10 +241,10 @@ pub unsafe extern "C" fn cvr_hook_final_camera_install() -> bool {
     let Some(found) = find_pattern("Cyberpunk2077.exe", PATTERN, MASK) else { return false };
     let Some(tramp) = allocate(found, 512) else { return false };
     let mut c = Code::new(tramp);
-    c.volatile_call(4, &[0x48, 0x89, 0xF1], OnFinalCameraCallback as *const () as u64) // rcx = rsi
-        .bytes(&PATTERN[..REPLACE]) // the original divss and add
+    c.volatile_call(4, &[0x48, 0x89, 0xF9], OnFinalCameraCallback as *const () as u64) // rcx = rdi
+        .bytes(&PATTERN[..REPLACE]) // the original movss and movd loads
         .jmp(found + REPLACE);
-    // SAFETY: fresh arena memory, then a site whose 13 bytes the stub reproduces.
+    // SAFETY: fresh arena memory, then a site whose 14 bytes the stub reproduces.
     unsafe {
         c.commit();
         patch_jump(found, REPLACE, tramp);

@@ -1,14 +1,12 @@
 //! CyberwareChord (formerly src/Hooks/CyberwareChord.cpp): the arm cyberware's chord, L3 with the grip held half a
 //! second, claimed from the raw XR buttons before the deferred L3/D-pad and grip consumers see them.
 //!
-//! DELIVERY. The game's input poll dispatches a fired chord as one F18 press -- Input Loader appends F18 to
-//! IconicCyberware_Button with no UI override, so the game's own context and cooldown still decide whether the
-//! ability activates; unlike E it survives a keyboard rebinding, unlike LB+RB it cannot leak the shoulders'
-//! scheme-specific actions. With the game window behind (the headset has the focus, BackgroundPad keeps the sticks
-//! working) a key would land in the other app: the weapon mod's frame takes the chord instead, through
-//! VRCyberwareChordTake, and runs PlayerPuppet.ActivateIconicCyberware itself.
-use super::xinput::{InputControls, KeyInput};
-use core::ffi::c_void;
+//! DELIVERY. A fired chord on foot (or in a passenger seat / scanner) is handed directly to the game's main-thread
+//! mechanic via VRCyberwareChordTake -> PlayerPuppet.ActivateIconicCyberware, regardless of window foreground focus.
+//! Synthesizing a zero-length VK_F18 tap via SendInput was dropped by Cyberpunk's RawInput / `<hold timeout="0.2"/>`
+//! pipeline and flipped the HUD to keyboard prompts; calling ActivateIconicCyberware directly keeps all native item,
+//! cooldown, phone-call, focus-mode (Overclock) and vehicle-mask checks without relying on OS keyboard injection.
+use super::xinput::InputControls;
 use cvr_input::cyberware_hold::CyberwareHold;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -16,14 +14,14 @@ use std::sync::Mutex;
 extern "C" {
     static CyberpunkVR_RuntimeDiagnostics: i32;
     static CyberpunkVR_CyberwareChordSent: AtomicU64;
+    static CyberpunkVR_TwoHandActive: i32;
+    static CyberpunkVR_CarryLeft: i32;
     fn cvr_cpp_menu_mode() -> i32;
     fn cvr_cpp_vrui_captures_input() -> bool;
     fn cvr_cpp_keypad_input_active() -> bool;
     fn cvr_cpp_device_cam_active() -> bool;
     fn cvr_cpp_braindance_active() -> bool;
     fn cvr_cpp_pose_scene_tier() -> i32;
-    fn cvr_cpp_foreground_in_process() -> bool;
-    fn cvr_cpp_send_input(count: u32, inputs: *const c_void, size: i32) -> u32;
     fn cvr_cpp_is_driving() -> bool;
 }
 
@@ -54,11 +52,21 @@ fn allowed() -> bool {
     }
 }
 
+fn offhand_holding_weapon() -> bool {
+    // SAFETY: plain i32 globals updated by two_hand.rs / provider.rs.
+    unsafe {
+        core::ptr::read_volatile(&raw const CyberpunkVR_TwoHandActive) != 0
+            || core::ptr::read_volatile(&raw const CyberpunkVR_CarryLeft) != 0
+    }
+}
+
 /// Called with the raw XR buttons; true while the chord claims L3 and the grip from their other consumers.
 #[no_mangle]
 pub extern "C" fn cvr_cyberware_chord_update(l3: bool, grip: f32, r3: bool, input_active: bool) -> bool {
     let mut chord = CHORD.lock().unwrap_or_else(|p| p.into_inner());
-    let allowed = input_active && allowed();
+    // While the off-hand is actively holding a two-handed foregrip or carrying a weapon in the left hand,
+    // clicking the stick (e.g. D-pad emulation or sprint) must never claim the chord or zero the grip.
+    let allowed = input_active && allowed() && !offhand_holding_weapon();
     let now = now_ms();
     let result = chord.step(l3, grip, r3, allowed, now);
     if !allowed || r3 {
@@ -69,15 +77,14 @@ pub extern "C" fn cvr_cyberware_chord_update(l3: bool, grip: f32, r3: bool, inpu
     result.claimed
 }
 
-/// Called by the game's input poll: delivers a fired chord as one direct key while this process owns the
-/// foreground; never types into another app.
+/// Called by the game's input poll: arms the main-thread script/native pickup (or the driver-seat autopilot).
 #[no_mangle]
 pub extern "C" fn cvr_cyberware_chord_dispatch() {
     let until = PENDING_UNTIL.swap(0, Ordering::AcqRel);
     if until == 0 || now_ms() >= until || !allowed() {
         return;
     }
-    // SAFETY: C++ services; the inputs outlive the call.
+    // SAFETY: C++ services and diagnostics counters.
     unsafe {
         // IN THE DRIVER SEAT THE CHORD IS THE AUTOPILOT. The game's own autodrive is L3 held for half a second, which the
         // port never produces (its L3 is a one-frame press on release); the driving mechanic queues the autopilot
@@ -86,30 +93,17 @@ pub extern "C" fn cvr_cyberware_chord_dispatch() {
             AUTOPILOT_UNTIL.store(now_ms() + 500, Ordering::Release);
             return;
         }
-        if !cvr_cpp_foreground_in_process() {
-            SCRIPT_UNTIL.store(now_ms() + 500, Ordering::Release);
-            return;
-        }
-        const INPUT_KEYBOARD: u32 = 1;
-        const KEYEVENTF_KEYUP: u32 = 0x2;
-        const VK_F18: u16 = 0x81;
-        let down = KeyInput { ty: INPUT_KEYBOARD, _pad: 0, vk: VK_F18, scan: 0, flags: 0, time: 0, extra: 0, _union_rest: [0; 8] };
-        let up = KeyInput { flags: KEYEVENTF_KEYUP, ..down };
-        let keys = [down, up];
-        let size = core::mem::size_of::<KeyInput>() as i32;
-        let sent = cvr_cpp_send_input(2, keys.as_ptr() as *const c_void, size);
-        if sent == 1 {
-            // release after a partial OS insertion
-            cvr_cpp_send_input(1, keys.as_ptr().add(1) as *const c_void, size);
-        }
-        if sent == 2 && CyberpunkVR_RuntimeDiagnostics != 0 {
+        // Always deliver via VRCyberwareChordTake -> PlayerPuppet.ActivateIconicCyberware so activation does not
+        // depend on SendInput(VK_F18), Input Loader bindings, RawInput scancodes, or foreground focus.
+        SCRIPT_UNTIL.store(now_ms() + 500, Ordering::Release);
+        if CyberpunkVR_RuntimeDiagnostics != 0 {
             CyberpunkVR_CyberwareChordSent.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-/// True once for a chord that fired while the game window was not in front (VRCyberwareChordTake). Half a second:
-/// a chord the script side did not take by then (a load, a pause) is not run later.
+/// True once for a fired cyberware chord (VRCyberwareChordTake). Half a second: a chord the script side did not
+/// take by then (a load, a pause) is not run later.
 #[no_mangle]
 pub extern "C" fn cvr_cyberware_chord_take() -> bool {
     let until = SCRIPT_UNTIL.swap(0, Ordering::AcqRel);

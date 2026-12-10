@@ -15,6 +15,7 @@ use cvr_host::log;
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::{Handle, WeakHandle};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 fn n(s: &str) -> A<'static> {
@@ -67,6 +68,8 @@ struct Leases(HashMap<usize, Lease>);
 // SAFETY: the game thread's alone (the mechanics' frame and the reactions' script hooks).
 unsafe impl Send for Leases {}
 static LEASES: Mutex<Option<Leases>> = Mutex::new(None);
+/// Whether LEASES may hold any (written under its lock): expire_leases returns at once when not.
+static HAS_LEASES: AtomicBool = AtomicBool::new(false);
 
 /// NPCPuppet.VRPortIsWeaponAimedAt: a live lease, the NPC attached and active.
 fn is_weapon_aimed_at(npc: &Handle) -> bool {
@@ -104,6 +107,7 @@ fn set_weapon_aim(npc: &Handle, active: bool) {
             let lease = leases
                 .entry(key)
                 .or_insert_with(|| Lease { npc: WeakHandle::from_handle(npc), active: false, until: 0.0 });
+            HAS_LEASES.store(true, Ordering::Relaxed);
             if lease.npc.alive_instance() != npc.instance {
                 lease.npc = WeakHandle::from_handle(npc);
                 lease.active = false;
@@ -152,10 +156,14 @@ fn clear_leases() {
     if let Some(l) = g.as_mut() {
         l.0.clear();
     }
+    HAS_LEASES.store(false, Ordering::Relaxed);
 }
 /// The lease's expiry (the scripts' VRWeaponAimExpiryEvent): a lease not refreshed for 0.6 s of game time ends,
 /// and any lease invalidated by despawn or a backward sim_time jump (loading an earlier save) is purged immediately.
 fn expire_leases() {
+    if !HAS_LEASES.load(Ordering::Relaxed) {
+        return;
+    }
     let now = sim_time();
     let expired: Vec<WeakHandle> = {
         let mut g = LEASES.lock().unwrap_or_else(|p| p.into_inner());
@@ -164,6 +172,7 @@ fn expire_leases() {
             let alive = lease.npc.alive_instance() as usize;
             alive != 0 && alive == key && now + 1.0 >= lease.until
         });
+        HAS_LEASES.store(!l.0.is_empty(), Ordering::Relaxed);
         l.0.values().filter(|lease| lease.active && now > lease.until).map(|lease| lease.npc.clone()).collect()
     };
     for npc in expired {
@@ -316,20 +325,10 @@ fn drawn_gun(player: &Handle, psm: &Handle, weapon: &Handle, side: i32, slot_sid
 }
 /// The barrel's hit: an attached, active NPC within 30 m along the muzzle.
 fn hit(s: &mut State, player: &Handle, weapon: &Handle) -> Option<Hit<Handle>> {
-    #[repr(C)]
-    struct WorldTransform([u32; 8]);
-    // SAFETY: the weapon, held.
-    let f = unsafe { crate::script_call::find_function(weapon.instance, "GetMuzzleSlotWorldTransform", 0) }?;
-    let mut xf = WorldTransform([0; 8]);
-    // SAFETY: the transform is a plain value written into our storage.
-    if !unsafe { crate::script_call::invoke_into(weapon.instance, f, &[], (&mut xf as *mut WorldTransform).cast()) } {
-        return None;
-    }
-    let q = [4, 5, 6, 7].map(|i| f32::from_bits(xf.0[i]));
+    let (p, q) = super::weapon::muzzle_world_pose(weapon)?;
     if q.iter().any(|v| !v.is_finite()) || (q.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() > 0.01 {
         return None;
     }
-    let p = super::weapon::muzzle_words_position(&xf.0);
     if p.iter().any(|v| !v.is_finite()) || (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) < 1.0 {
         return None;
     }

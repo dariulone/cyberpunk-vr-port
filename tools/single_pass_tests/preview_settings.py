@@ -12,6 +12,9 @@ class PreviewSettings:
     def start(self):
         if self.original is not None:
             raise RuntimeError('Preview settings already owned')
+        if not self.path.exists():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(self.TEST_WINDOW, indent=2) + '\n', encoding='utf-8')
         raw = self.path.read_bytes()
         original = json.loads(raw)
         if not isinstance(original, dict) or any(type(original.get(key)) is not int for key in self.TEST_WINDOW):

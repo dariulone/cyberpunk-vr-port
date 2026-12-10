@@ -75,7 +75,7 @@ pub unsafe extern "C" fn OnNormalFovHookCallback(camera_state: usize, original_f
     let aspect = if lw > 1 && lh > 1 { lw as f32 / lh as f32 } else { 1.0 };
     // ASYMMETRIC PROJECTION: the vertical is the main eye's window span; each eye's aspect and shift on top of it.
     let mut windows = [EyeWindow::default(); 2];
-    if CyberpunkVR_AsymProjection == 1 && !(forced > 1.0 && forced < 170.0) && cvr_cpp_xr_asym_eye_windows(&mut windows) {
+    if cvr_camera::projection::asym_active(CyberpunkVR_AsymProjection, forced) && cvr_cpp_xr_asym_eye_windows(&mut windows) {
         let main = if CyberpunkVR_MainIsRightEye != 0 { 1 } else { 0 };
         let mut p = EngineProjection::default();
         cvr_projection_to_engine(&windows[main], &mut p);
@@ -87,7 +87,7 @@ pub unsafe extern "C" fn OnNormalFovHookCallback(camera_state: usize, original_f
         }
     }
     let mut target_h = 0.0f32;
-    if forced > 1.0 && forced < 170.0 {
+    if cvr_camera::projection::forced_fov_active(forced) {
         target_h = forced; // xr_force_fov has always meant the horizontal
     } else {
         let (mut lf, mut rf) = (Fov::default(), Fov::default());
@@ -146,8 +146,8 @@ pub unsafe extern "C" fn OnNormalFovHookCallback(camera_state: usize, original_f
     }
 }
 
-/// movss [rcx+410h],xmm3 / mov rdx,[rcx+360h]: the store of the camera's fov.
-const PATTERN: &[u8] = b"\xF3\x0F\x11\x99\x10\x04\x00\x00\x48\x8B\x91\x60\x03\x00\x00";
+/// 2.51 (sub_1420EEFC0 @ 0x20EF33A, rbx = camera_state + 0x120): movss [rbx+2F0h],xmm4 / mov rcx,[rbx+240h]
+const PATTERN: &[u8] = b"\xF3\x0F\x11\xA3\xF0\x02\x00\x00\x48\x8B\x8B\x40\x02\x00\x00";
 const MASK: &[u8] = b"xxxxxxxxxxxxxxx";
 const REPLACE: usize = 15;
 
@@ -159,11 +159,16 @@ pub unsafe extern "C" fn cvr_hook_camera_fov_install() -> bool {
     };
     let Some(tramp) = allocate(found, 512) else { return false };
     let mut c = Code::new(tramp);
-    c.volatile_call(4, &[0x48, 0x89, 0xC9, 0x0F, 0x28, 0xCB], OnNormalFovHookCallback as *const () as u64) // mov rcx,rcx / movaps xmm1,xmm3
-        .mov_rax(&raw const g_normalFovOverrideValue as u64)
-        .bytes(&[0xF3, 0x0F, 0x10, 0x18]) // movss xmm3,[rax]
-        .bytes(PATTERN)
-        .jmp(found + REPLACE);
+    c.volatile_call(
+        5,
+        &[0x48, 0x8D, 0x8B, 0xE0, 0xFE, 0xFF, 0xFF, 0x0F, 0x28, 0xCC], // lea rcx,[rbx-120h] / movaps xmm1,xmm4
+        OnNormalFovHookCallback as *const () as u64,
+    )
+    .bytes(&[0x50]) // push rax
+    .mov_rax(&raw const g_normalFovOverrideValue as u64)
+    .bytes(&[0xF3, 0x0F, 0x10, 0x20, 0x58]) // movss xmm4,[rax] / pop rax
+    .bytes(PATTERN)
+    .jmp(found + REPLACE);
     c.commit();
     patch_jump(found, REPLACE, tramp);
     true

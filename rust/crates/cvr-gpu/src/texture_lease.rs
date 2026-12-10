@@ -22,14 +22,14 @@ use windows::Win32::Graphics::Dxgi::Common::{
 const TEXTURE_BACKING: usize = 0x70;
 const TEXTURE_WIDTH: usize = 0x40;
 const TEXTURE_HEIGHT: usize = 0x44;
-const BACKING_VTABLE: usize = 0x30646a8;
+const BACKING_VTABLE: usize = 0x49b07b0;
 const BACKING_HANDLE: usize = 0x18;
-const TEXTURE_POOL: usize = 0x3bcdca8;
+const TEXTURE_POOL: usize = 0x4fd3db8;
 const ENTRY_SIZE: usize = 0xb0;
 const ENTRY_REFS: usize = 0x2f1d0;
 const ENTRY_RESOURCE: usize = 0x2f1d8;
 const ENTRY_STATE: usize = 0x2f220;
-const RELEASE: usize = 0x3e3248;
+const RELEASE: usize = 0x38fa6a0;
 const MAX_HANDLE: u32 = 131072;
 /// D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE.
 const SHADER_READ: u32 = 0xc0;

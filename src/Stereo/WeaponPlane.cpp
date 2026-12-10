@@ -4,7 +4,7 @@
 // The first-person plane (ERenderingPlane::RPl_Weapon) is not a property the renderer reads off a
 // mesh -- it is a per-item bit that selects which of the view's parameter blocks the item is drawn
 // with. Measured by disassembly 2026-09-02: the multiply by the block stride 0x3A0 occurs exactly
-// ONCE in the whole executable, in sub_14033DDA4, and the branch above it is the entire mechanism
+// ONCE in the whole executable, in sub_1433F76D0, and the branch above it is the entire mechanism
 // (see PLANE_ROUTE_BRANCH_RVA in EngineRvas.hpp for the four instructions).
 //
 // WHY THE WEAPON PLANE EXISTS, so the trade is made with open eyes:

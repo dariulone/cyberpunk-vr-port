@@ -388,18 +388,21 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
         }
         let rel: Vec<V3> = points.iter().map(|p| sub(v3(*p), origin)).collect();
         let (control, rotation) = (data[tracking + side], data[tracking + 2 + side]);
-        let mut teleport = h.origin.is_some_and(|o| len(sub(origin, o)) > 0.6);
+        let leap_move = super::melee::is_leap_movement(player);
+        let origin_jump = h.origin.is_some_and(|o| len(sub(origin, o)) > 0.6);
+        let mut bad_track = false;
         if h.track_origin.is_some_and(|t| t != control[3]) {
-            teleport = true;
+            bad_track = true;
         }
         if h.time.is_some_and(|t| now - t > 0.1) {
-            teleport = true;
+            bad_track = true;
         }
         if let (Some(c), Some(t)) = (h.control, h.time) {
             if len(sub(v3(control), v3(c))) > TELEPORT.max((now - t) * 20.0) {
-                teleport = true;
+                bad_track = true;
             }
         }
+        let mut teleport = origin_jump || bad_track;
         let (mut instant, mut fastest) = (0.0f64, [0.0; 3]);
         if let (Some(prev), Some(t)) = (&h.rel, h.time) {
             if prev.len() == count {
@@ -407,6 +410,7 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
                     let mv = sub(rel[i], prev[i]);
                     let d = len(mv);
                     if kind != 3 && d > 0.65f64.max((now - t) * 25.0) {
+                        bad_track = true;
                         teleport = true;
                     }
                     let speed = d / (now - t).max(0.001);
@@ -418,6 +422,10 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
         }
         if teleport {
             h = fresh(now);
+            if leap_move && origin_jump && !bad_track {
+                h.mute = now;
+                h.armed = true;
+            }
         }
         let wire_motion = instant;
         let lever = match kind {
@@ -485,7 +493,7 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
             h.quiet_since = None;
         }
         if h.armed && speed >= threshold && now >= h.mute && now - h.last_begin >= 0.12 {
-            h.strong = shared(if side == 0 { 154 } else { 160 }) > 0.5;
+            h.strong = shared(if side == 0 { 154 } else { 160 }) > 0.5 || super::melee::post_leap_strong(player);
             (h.episode, h.began_on_hit, h.peak) = (true, false, speed);
             h.last_begin = now;
             if kind == 3 && h.episode {
@@ -583,7 +591,7 @@ fn o_sweep(o: &mut Ordinary, player: &Handle, weapon: &Handle, sample: &OSample,
     let edge = m::<V4>(weapon, "GetWorldForward", &[]).ok().map(v3);
     let short = allow_short && super::blade::kind(weapon) > 0 && o.history.first().is_some_and(|first| contact_motion(sample, first, forward, edge, reach));
     let probe = travel > 0.001 && (active || short);
-    let strong = probe && ((active && o.strong) || (!active && weapon_trigger()));
+    let strong = probe && ((active && o.strong) || (!active && (weapon_trigger() || super::melee::post_leap_strong(player))));
     let speed = if active { o.peak } else { travel / dt.max(1e-6) };
     let hit = super::melee::sweep_hit(player, weapon, sample.position, sample.tip, old.position, old.tip, 0.08, !probe, motion, !(active && o.began_on_hit), strong, speed);
     if trace() && (probe || hit != 0) {
@@ -630,6 +638,7 @@ fn ordinary_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, pos
     }
     let tracking = Some(input[2]);
     let mut previous = s.ordinary.as_ref().map(|o| o.sample.clone());
+    let leap_move = super::melee::is_leap_movement(player);
     let repeated = previous.as_ref().is_some_and(|p| p.epoch == sample.epoch);
     let mut span = previous.as_ref().map(|p| age(sample.stamp, p.stamp)).unwrap_or(0.0);
     if repeated {
@@ -637,7 +646,16 @@ fn ordinary_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, pos
         let o = s.ordinary.as_mut().ok_or("no ordinary state")?;
         o.repeat_age += dt;
         if len(sub(origin, o.geometry.origin)) > 0.6 {
-            s.ordinary = None;
+            if leap_move {
+                o.geometry = sample.clone();
+                o.sample = sample.clone();
+                o.history = vec![sample];
+                o.armed = true;
+                o.sound_armed = true;
+                o.mute = o.mute.min(s.ordinary_clock);
+            } else {
+                s.ordinary = None;
+            }
             return Ok(tracking);
         }
         if o.repeat_age > 0.06 {
@@ -651,12 +669,14 @@ fn ordinary_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, pos
     s.ordinary_clock += span.min(0.25);
     let clock = s.ordinary_clock;
     sample.time = clock;
+    let mut leap_reset = false;
     if let Some(p) = &previous {
-        if span > 0.1
+        let origin_jump = len(sub(origin, p.origin)) > 0.6;
+        let bad_track = span > 0.1
             || p.control[3] != sample.control[3]
-            || len(sub(v3(sample.control), v3(p.control))) > TELEPORT.max(span * 15.0)
-            || len(sub(origin, p.origin)) > 0.6
-        {
+            || len(sub(v3(sample.control), v3(p.control))) > TELEPORT.max(span * 15.0);
+        if bad_track || origin_jump {
+            leap_reset = leap_move && origin_jump && !bad_track;
             s.ordinary = None;
             previous = None;
         }
@@ -666,9 +686,9 @@ fn ordinary_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, pos
             sample: sample.clone(),
             geometry: sample.clone(),
             history: vec![sample],
-            mute: clock + EQUIP_MUTE,
-            armed: false,
-            sound_armed: false,
+            mute: if leap_reset { clock } else { clock + EQUIP_MUTE },
+            armed: leap_reset,
+            sound_armed: leap_reset,
             last_begin: -10.0,
             last_sound: -10.0,
             quiet: None,
@@ -731,7 +751,7 @@ fn ordinary_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, pos
         }
     }
     if clock >= o.mute && speed >= SWING_SPEED && o.armed && clock - o.last_begin >= 0.12 {
-        o.strong = weapon_trigger();
+        o.strong = weapon_trigger() || super::melee::post_leap_strong(player);
         (o.episode, o.began_on_hit, o.peak) = (true, false, speed);
         (o.armed, o.last_begin, o.direction) = (false, clock, Some(velocity));
     }
@@ -918,7 +938,10 @@ fn combat_frame(s: &mut State, dt: f64) -> R<()> {
             wpn = held;
         }
     }
-    if native::<bool>("VRCyberwareChordTake", &[]) == Some(true) {
+    if !pl.is_null() {
+        super::melee::tick_post_leap(&pl);
+    }
+    if !pl.is_null() && !paused() && native::<bool>("VRCyberwareChordTake", &[]) == Some(true) {
         super::cyberware::activate_iconic(&pl);
     }
     let k = kind(s, &wpn, &pl);

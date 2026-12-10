@@ -150,17 +150,7 @@ fn aimed_downrange(pl: &Handle) -> bool {
 }
 /// The muzzle slot's world position and forward.
 fn muzzle(gun: &Handle) -> Option<([f32; 3], [f32; 3])> {
-    #[repr(C)]
-    struct WorldTransform([u32; 8]);
-    // SAFETY: the gun, held.
-    let f = unsafe { crate::script_call::find_function(gun.instance, "GetMuzzleSlotWorldTransform", 0) }?;
-    let mut xf = WorldTransform([0; 8]);
-    // SAFETY: the transform is a plain value written into our storage.
-    if !unsafe { crate::script_call::invoke_into(gun.instance, f, &[], (&mut xf as *mut WorldTransform).cast::<c_void>()) } {
-        return None;
-    }
-    let p = super::weapon::muzzle_words_position(&xf.0);
-    let [x, y, z, w] = [4, 5, 6, 7].map(|i| f32::from_bits(xf.0[i]));
+    let (p, [x, y, z, w]) = super::weapon::muzzle_world_pose(gun)?;
     Some((p, [2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)]))
 }
 /// The poll: while the objective is active, the aim fed every 0.1 s; otherwise let go.

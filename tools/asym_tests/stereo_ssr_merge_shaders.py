@@ -160,9 +160,10 @@ LIGHT_PASS = {
 }
 TOLERANCE = 0.03       # reverse-Z depth, relative: the same surface
 STRENGTH = 4.0         # all the way to the other eye at a quarter more confidence
-FORWARD_ROWS = (93, 113)   # b12 world->clip: left eye, right eye (rows k..k+3 = clip x, y, z, w)
-INVERSE_ROWS = (81, 101)   # b12 pixel->world the shader picks by eye (the twin only checks they are read)
-EYE_ROW = 53           # b1: x = 1 for the left eye's draw
+FORWARD_ROWS = (97, 117)   # b12 world->clip (2.51, +4 from 2.5): left eye, right eye (rows k..k+3 = clip x, y, z, w)
+INVERSE_ROWS = (85, 105)   # b12 pixel->world the shader picks by eye (the twin only checks they are read)
+EYE_ROW = 53           # b1: 2.51 moved eye_kind to y (lane 1, offset +852)
+EYE_LANE = 1
 
 HANDLE = r'(?m)^  (%\d+) = call %dx\.types\.Handle @dx\.op\.createHandle\(i32 57, i8 {cls}, i32 \d+, i32 {reg}, i1 false\)'
 F = '%dx.types.CBufRet.f32'
@@ -284,7 +285,7 @@ def merge(ir):
         '  %%sm.h = extractvalue %s %%sm.dims, 1' % F,
         '  %sm.hw = fmul fast float %sm.w, 5.000000e-01',
         '  %%sm.eyerow = call %s @dx.op.cbufferLoadLegacy.i32(i32 59, %%dx.types.Handle %s, i32 %d)' % (I, b1, EYE_ROW),
-        '  %%sm.eyeval = extractvalue %s %%sm.eyerow, 0' % I,
+        '  %%sm.eyeval = extractvalue %s %%sm.eyerow, %d' % (I, EYE_LANE),
         '  %sm.left = icmp eq i32 %sm.eyeval, 1',
         # the OTHER eye's world->clip
         '  %%sm.base = select i1 %%sm.left, i32 %d, i32 %d' % (FORWARD_ROWS[1], FORWARD_ROWS[0]),
@@ -318,23 +319,33 @@ def merge(ir):
         '  %sm.sx = fadd fast float %sm.exc, %sm.off',
         '  %sm.tx = fptoui float %sm.sx to i32',
         '  %sm.ty = fptoui float %sm.eyc to i32',
-        load('dl', t0),
-        '  %sm.dq = extractvalue %dx.types.ResRet.f32 %sm.dl, 0',
+        # each test before the loads it saves: off the other eye's picture nothing is read, the other eye's
+        # confidence first, its depth only where it found more, its colour only on the same surface
+        '  br i1 %sm.inside, label %sm.cf, label %sm.join',
+        '',
+        'sm.cf:                                            ; preds = %sm.body',
         load('cl', t9),
         '  %sm.cq = extractvalue %dx.types.ResRet.f32 %sm.cl, 0',
-        load('ql', t8),
-        '  %sm.q0 = extractvalue %dx.types.ResRet.f32 %sm.ql, 0',
-        '  %sm.q1 = extractvalue %dx.types.ResRet.f32 %sm.ql, 1',
-        '  %sm.q2 = extractvalue %dx.types.ResRet.f32 %sm.ql, 2',
+        '  %sm.more = fcmp fast ogt float %sm.cq, ' + conf,
+        '  br i1 %sm.more, label %sm.dz, label %sm.join',
+        '',
+        'sm.dz:                                            ; preds = %sm.cf',
+        load('dl', t0),
+        '  %sm.dq = extractvalue %dx.types.ResRet.f32 %sm.dl, 0',
         '  %sm.dd = fsub fast float %sm.dq, %sm.nz',
         '  %sm.ad = call float @dx.op.unary.f32(i32 6, float %sm.dd)',
         '  %%sm.lim = fmul fast float %%sm.nz, %s' % lit(TOLERANCE),
         '  %sm.same = fcmp fast olt float %sm.ad, %sm.lim',
-        '  %sm.ok = and i1 %sm.inside, %sm.same',
+        '  br i1 %sm.same, label %sm.mix, label %sm.join',
+        '',
+        'sm.mix:                                           ; preds = %sm.dz',
+        load('ql', t8),
+        '  %sm.q0 = extractvalue %dx.types.ResRet.f32 %sm.ql, 0',
+        '  %sm.q1 = extractvalue %dx.types.ResRet.f32 %sm.ql, 1',
+        '  %sm.q2 = extractvalue %dx.types.ResRet.f32 %sm.ql, 2',
         '  %sm.gain = fsub fast float %sm.cq, ' + conf,
         '  %%sm.ws = fmul fast float %%sm.gain, %s' % lit(STRENGTH),
-        '  %sm.wsat = call float @dx.op.unary.f32(i32 7, float %sm.ws)',
-        '  %sm.wt = select i1 %sm.ok, float %sm.wsat, float 0.000000e+00',
+        '  %sm.wt = call float @dx.op.unary.f32(i32 7, float %sm.ws)',
         '  %sm.has = fcmp fast ogt float %sm.wt, 0.000000e+00',
         '  %sm.fc = call float @dx.op.tertiary.f32(i32 46, float %sm.wt, float %sm.gain, float ' + conf + ')',
         '  %sm.keep = fsub fast float 1.000000e+00, %sm.wt',
@@ -349,13 +360,15 @@ def merge(ir):
             '  %%sm.u%s = fmul fast float %%sm.s%s, %%sm.ic' % (name, name),
             '  %%sm.m%s = select i1 %%sm.has, float %%sm.u%s, float %s' % (name, name, own[comp]),
         ]
+    # the pixel keeps its own result on every edge but the mix
+    keep = lambda value: '[ %s, %%%s ], [ %s, %%sm.body ], [ %s, %%sm.cf ], [ %s, %%sm.dz ]' % ((value, join) + (value,) * 3)
     body += [
         '  %sm.mc = select i1 %sm.has, float %sm.fc, float ' + conf,
         '  br label %sm.join',
         '',
-        'sm.join:                                          ; preds = %sm.body, %' + join,
-        '  %%sm.c = phi float [ %s, %%%s ], [ %%sm.mc, %%sm.body ]' % (conf, join),
-    ] + ['  %%sm.%s = phi float [ %s, %%%s ], [ %%sm.m%s, %%sm.body ]' % (name, own[comp], join, name)
+        'sm.join:                                          ; preds = %sm.mix, %sm.dz, %sm.cf, %sm.body, %' + join,
+        '  %%sm.c = phi float %s, [ %%sm.mc, %%sm.mix ]' % keep(conf),
+    ] + ['  %%sm.%s = phi float %s, [ %%sm.m%s, %%sm.mix ]' % (name, keep(own[comp]), name)
          for comp, name in enumerate('rgb')]
     return ir[:cut] + '\n'.join(body) + '\n' + tail
 
@@ -400,7 +413,7 @@ def eye_view(ir, per_eye_dispatch=False):
             '  %%ev.flag = call %s @dx.op.cbufferLoadLegacy.i32(i32 59, %%dx.types.Handle %s, i32 32)' % (I, b0),
             '  %%ev.flagx = extractvalue %s %%ev.flag, 0' % I,
             '  %%ev.kind = call %s @dx.op.cbufferLoadLegacy.i32(i32 59, %%dx.types.Handle %s, i32 %d)' % (I, b1, EYE_ROW),
-            '  %%ev.kindx = extractvalue %s %%ev.kind, 0' % I,
+            '  %%ev.kindx = extractvalue %s %%ev.kind, %d' % (I, EYE_LANE),
             '  %ev.two = icmp ne i32 %ev.flagx, 0',
             '  %ev.eye = icmp ne i32 %ev.kindx, 0',
             '  %ev.stereo = and i1 %ev.two, %ev.eye',

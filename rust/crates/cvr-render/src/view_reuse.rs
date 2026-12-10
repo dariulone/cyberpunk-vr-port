@@ -115,11 +115,9 @@ fn diagnostics() -> bool {
     unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_RuntimeDiagnostics) != 0 }
 }
 
-const RENDERER_GLOBAL_RVA: usize = 0x3BBCAE8;
-/// sub_14033AA6C(ctx + 0x14): the GI node's early-out.
-const GI_EARLYCHK_RVA: usize = 0x33AA6C;
-/// sub_1407F4230(applyMgr, a2): the GI apply.
-const GI_APPLY_RVA: usize = 0x7F4230;
+const RENDERER_GLOBAL_RVA: usize = 0x4FC2BE0;
+/// sub_143498CF0(applyMgr, a2): the GI apply.
+const GI_APPLY_RVA: usize = 0x3498CF0;
 
 /// The trampolines MinHook writes, registered from engine_detours.rs (in this order): the composition's state assign,
 /// element draw keys and element rect, RenderLightBuffers, the cloud CB, sky scattering, the distant prepare and
@@ -187,7 +185,7 @@ fn node_view_shared(a2: *mut c_void) -> bool {
     .unwrap_or(false)
 }
 
-/// The sky work (sub_1407F8714): MAIN owns the shared sky build; the second view's duplicate producer is skipped
+/// The sky work (sub_143408E90): MAIN owns the shared sky build; the second view's duplicate producer is skipped
 /// (CyberpunkVR_SkyReuseMode 1).
 #[no_mangle]
 pub unsafe extern "C" fn cvr_reuse_sky_work(a1: *mut c_void, a2: *mut c_void) {
@@ -246,7 +244,7 @@ pub unsafe extern "C" fn cvr_reuse_distant_prepare(
     original(a1, a2, a3);
 }
 
-/// The reflection-probe atlas (sub_140DAC960). MEASURED HARMFUL AT 1 and kept at 0: the second view is the one that
+/// The reflection-probe atlas (sub_1433F7450). MEASURED HARMFUL AT 1 and kept at 0: the second view is the one that
 /// fills the shared atlas. One line the first time through (entries at zero: the detour is not on the path; entries
 /// with match=0: the view context is not at *(a2+0x18)), and every 5 s while the switch is armed.
 #[no_mangle]
@@ -299,7 +297,7 @@ pub unsafe extern "C" fn cvr_reuse_reflection_probes(a1: *mut c_void, a2: *mut c
     original(a1, a2)
 }
 
-/// The local shadow maps (sub_140B7CF7C): an experimental skip for the shared views (mode 1; 0 native).
+/// The local shadow maps (sub_1435549A0): an experimental skip for the shared views (mode 1; 0 native).
 #[no_mangle]
 pub unsafe extern "C" fn cvr_reuse_local_shadow(a1: *mut c_void, a2: *mut c_void) -> i64 {
     if CyberpunkVR_LocalShadowReuseMode.load(Relaxed) == 1 && node_view_shared(a2) {
@@ -313,7 +311,7 @@ pub unsafe extern "C" fn cvr_reuse_local_shadow(a1: *mut c_void, a2: *mut c_void
     original(a1, a2)
 }
 
-/// The GI node (sub_1407F4130): for the shared views (mode 1) the engine's early-out, then the apply alone on the
+/// The GI node (sub_1433F72E0): for the shared views (mode 1) the engine's early-out, then the apply alone on the
 /// renderer's apply manager -- the update is MAIN's. A fault skips GI for that view this frame.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_reuse_gi_node(a1: *mut c_void, a2: *mut c_void) -> u8 {
@@ -326,15 +324,10 @@ pub unsafe extern "C" fn cvr_reuse_gi_node(a1: *mut c_void, a2: *mut c_void) -> 
     (|| -> Option<u8> {
         let ctx: usize = read(a2 as usize + 0x18)?;
         let null = core::ptr::null_mut();
-        let early = guarded_call4(
-            base + GI_EARLYCHK_RVA,
-            (ctx + 0x14) as *mut c_void,
-            null,
-            null,
-            null,
-        )? as usize as u8;
-        if early != 0 {
-            return Some(early);
+        // 2.51 inlined sub_14033AA6C(ctx + 0x14) into sub_1433F72E0: skip when rect is empty (left >= right || top >= bottom).
+        let rect: [i32; 4] = read(ctx + 0x14)?;
+        if rect[0] >= rect[2] || rect[1] >= rect[3] {
+            return Some(1);
         }
         let renderer: usize = read(base + RENDERER_GLOBAL_RVA)?;
         if renderer != 0 {
@@ -374,7 +367,7 @@ unsafe fn wind_object(a2: usize, field: usize) -> Option<(usize, u32)> {
     }
     Some((object, read(renderer + 0x4CC8)?))
 }
-/// THE WIND IMPULSE VOLUME (sub_1407F2BF0): one shared volume, claimed once per frame by whichever view's node runs
+/// THE WIND IMPULSE VOLUME (sub_14358D310): one shared volume, claimed once per frame by whichever view's node runs
 /// first on the CPU -- but MAIN's draws reach the GPU before the second view's dispatch, so MAIN read it a frame old.
 /// The claim goes to MAIN: the second view finds the frame claimed, MAIN finds it rewound by one
 /// (CyberpunkVR_FoliageWindMode 1; 0 the engine's own behaviour).
@@ -474,16 +467,16 @@ pub unsafe extern "C" fn cvr_reuse_speedtree_wind(a1: *mut c_void, a2: *mut c_vo
 
 // ---- the view parameters: the active environment overrides, run for our own view's source
 
-/// sub_1404928E4: applies ONE override entry.
-const VIEW_PARAMS_ENTRY_RVA: usize = 0x4928E4;
+/// sub_140F98150: applies ONE override entry.
+const VIEW_PARAMS_ENTRY_RVA: usize = 0xF98150;
 /// The environment override stack MAIN's own apply was last called with (a persistent heap object).
 static VIEW_PARAMS: AtomicUsize = AtomicUsize::new(0);
-/// sub_140492838(stack, source): the engine's apply of the active environment overrides onto one view. MAIN's call
-/// is passed on; its stack pointer is kept.
+/// sub_140EA6A50(owner, source): 2.51 inlined the override-stack apply (`0x492838`) into `0xEA6A50` where
+/// the stack lives at `owner + 0x48` (buckets at +128, CS at +136).
 #[no_mangle]
 pub unsafe extern "C" fn cvr_reuse_view_params_apply(a1: usize, a2: i64) {
     if a1 > 0x10000 {
-        VIEW_PARAMS.store(a1, Release);
+        VIEW_PARAMS.store(a1 + 0x48, Release);
         if diagnostics() {
             CyberpunkVR_DebugViewParamsSeen.fetch_add(1, SeqCst);
         }
@@ -581,7 +574,7 @@ unsafe fn run_params_for_source(src: i64) {
         let null = core::ptr::null_mut();
         if guarded_call4(
             original,
-            params as *mut c_void,
+            (params - 0x48) as *mut c_void,
             src as *mut c_void,
             null,
             null,
@@ -646,8 +639,6 @@ const CASC_EXTENT_OFF: usize = 0x40;
 const CASC_CENTRE_OFF: usize = 0x80;
 /// viewData + 2664 + 16 * cascade index: the cascade bias.
 const CASC_BIAS_OFFSET: usize = 2664;
-/// sub_14033C248: a work context's view data.
-const CASC_VIEWDATA_RVA: usize = 0x33C248;
 
 #[derive(Clone, Copy, Default)]
 struct CascFit {
@@ -1024,7 +1015,7 @@ fn cmdlist_hunt(obj: usize, what: &str, bytes: usize) {
     ));
 }
 
-/// The cascade clear node (sub_1422A3F80): the native clear and its transitions kept; the optics feed's counted.
+/// The cascade clear node (sub_143553FE0): the native clear and its transitions kept; the optics feed's counted.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_reuse_cascade_clear(a1: *mut c_void, a2: *mut c_void) -> i64 {
     let original: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i64 =
@@ -1039,7 +1030,7 @@ pub unsafe extern "C" fn cvr_reuse_cascade_clear(a1: *mut c_void, a2: *mut c_voi
     }
     original(a1, a2)
 }
-/// THE SHADOW-CASCADE NODE (sub_1404EDFE0). The cascade index (a1 + 24) published in t_cascade_idx for the census
+/// THE SHADOW-CASCADE NODE (sub_143554200). The cascade index (a1 + 24) published in t_cascade_idx for the census
 /// and the cascade camera lend; the placement lent from the view that runs first to the one that runs second (both
 /// eyes rasterise on one texel grid); the probes (dispatch count, fit separation, bias lend); the mono cascades' node
 /// skip and scope. The optics feed keeps its own frustum and is only counted.
@@ -1133,8 +1124,7 @@ pub unsafe extern "C" fn cvr_reuse_cascade_node(a1: *mut c_void, a2: *mut c_void
     }
     if CyberpunkVR_CascadeBiasLend.load(Relaxed) != 0 && valid && *r.exe_base != 0 {
         let _ = (|| -> Option<()> {
-            let null = core::ptr::null_mut();
-            let vd = guarded_call4(*r.exe_base + CASC_VIEWDATA_RVA, a2, null, null, null)? as usize;
+            let vd = crate::node_dispatch::sl_view_obj(a2.cast())?;
             let (_, vrcam) = view(b)?;
             if vd == 0 {
                 return Some(());
@@ -1299,7 +1289,7 @@ fn float(b: &[u8], at: usize) -> f32 {
 }
 /// A user-space address: MAIN's pointer in the second view's slot is a dereference waiting to happen.
 fn qword_is_pointer(q: u64) -> bool {
-    (0x100_0000_0000..0x7FFF_FFFF_FFFF).contains(&q)
+    cvr_engine::code::qword_is_pointer(q)
 }
 fn looks_like_pointer(p: &[u8]) -> bool {
     p.len() >= 8
@@ -1715,11 +1705,11 @@ unsafe fn viewdata_fill_holes(vd: usize, environment_only: bool, verify: bool) -
                 let mut any = false;
                 for q in (0..len).step_by(8) {
                     let (sq, dq) = (qword(estage, q), qword(dstage, q));
-                    if qword_is_pointer(sq) || qword_is_pointer(dq) {
-                        diag(&CyberpunkVR_DebugEnvMirrorPtrSkips);
+                    if sq == dq {
                         continue;
                     }
-                    if sq == dq {
+                    if qword_is_pointer(sq) || qword_is_pointer(dq) {
+                        diag(&CyberpunkVR_DebugEnvMirrorPtrSkips);
                         continue;
                     }
                     if verify {
@@ -1802,7 +1792,7 @@ pub unsafe extern "C" fn cvr_reuse_viewdata_fill_from_wc(wc: *mut c_void, enviro
         viewdata_fill_holes(vd, environment_only, false);
     }
 }
-/// The cloud constant fill (sub_1407F825C): MAIN's buffer captured, the second view's and the optics feed's given the
+/// The cloud constant fill (sub_1433E7990): MAIN's buffer captured, the second view's and the optics feed's given the
 /// noise-layer offsets (mode 3); and MAIN's view block and graph context captured here, where viewData is a4 - 0x440,
 /// for the fill and for the diffs (CyberpunkVR_ViewDataDiff).
 #[no_mangle]
@@ -1860,8 +1850,8 @@ pub unsafe extern "C" fn cvr_reuse_cloud_cb_fill(
 
 // ---- the sky-scattering node's probes: its three gates per view, and the resource slots the atmosphere mirror skips
 
-/// sub_14033E358(work, bit): the frame graph's feature-bit test.
-const FEATURE_BIT_TEST_RVA: usize = 0x33E358;
+/// sub_1433E75A0(work, bit): the frame graph's feature-bit test.
+const FEATURE_BIT_TEST_RVA: usize = 0x33E75A0;
 /// The viewData resource slots (0x6E0, 0xF58, 0xF88, 0xFB8 as the diff named them, read sixteen bytes on).
 const ENV_PTR_OFF: [usize; 4] = [0x6F0, 0xF68, 0xF98, 0xFC8];
 
@@ -1952,7 +1942,7 @@ fn envptr_report(s: &SkyProbes) {
 }
 /// RenderSkyScattering's node work (sub_1407F86CC), probed and passed on: the three gates exactly as the engine
 /// evaluates them (feature bit 35 through the engine's own test, the empty-rect test on ctx + 0x14, the global at
-/// *(qword_143BBCAE8 + 200)) per view, and the four viewData resource slots side by side. Read only.
+/// *(qword_144FC2BE0 + 200)) per view, and the four viewData resource slots side by side. Read only.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_reuse_sky_scattering(a1: *mut c_void, a2: *mut c_void) -> i64 {
     let r = rt();
@@ -1990,8 +1980,7 @@ pub unsafe extern "C" fn cvr_reuse_sky_scattering(a1: *mut c_void, a2: *mut c_vo
     if CyberpunkVR_EnvPtrProbe.load(Relaxed) != 0 && !a2.is_null() && base != 0 {
         let mut s = sky_probes();
         let _ = (|| -> Option<()> {
-            let null = core::ptr::null_mut();
-            let vd = guarded_call4(base + CASC_VIEWDATA_RVA, a2, null, null, null)? as usize;
+            let vd = crate::node_dispatch::sl_view_obj(a2.cast())?;
             let ctx: usize = read(a2 as usize + 0x18)?;
             if vd != 0 && ctx != 0 {
                 let side = (read::<u64>(ctx + 0x28)? == g_vrcam_ctx_key.load(SeqCst)) as usize;
@@ -2011,14 +2000,14 @@ pub unsafe extern "C" fn cvr_reuse_sky_scattering(a1: *mut c_void, a2: *mut c_vo
 
 // ---- the light-volume pass's block-list lend, and the composition lend
 
-/// sub_140B7CB18: the engine's copy of a refcounted {object, count} handle.
-const HANDLE_COPY_RVA: usize = 0xB7CB18;
-/// The composition-state assign's return addresses: in the game frame sub_1405D48F0 after the frame submit (menus and
+/// sub_140D39EF0: the engine's copy of a refcounted {object, count} handle.
+const HANDLE_COPY_RVA: usize = 0xD39EF0;
+/// The composition-state assign's return addresses: in the game frame sub_143730C50 after the frame submit (menus and
 /// loading), and in the view fill sub_14029CDD8 (in the world).
-const COMP_ASSIGN_FRAME_RET_RVA: usize = 0x5D317F;
-const COMP_ASSIGN_VIEW_RET_RVA: usize = 0x4C3255;
+const COMP_ASSIGN_FRAME_RET_RVA: usize = 0x3730B2F;
+const COMP_ASSIGN_VIEW_RET_RVA: usize = 0x1A47212;
 
-/// RenderLightBuffers (sub_140411B94): MAIN's draw-block list lent at viewData+0x168 for one call, only where the
+/// RenderLightBuffers (sub_143572360): MAIN's draw-block list lent at viewData+0x168 for one call, only where the
 /// second view has none (CyberpunkVR_LightBlockLend, default 0: it crashed; and its source, g_main_block_v5, is no
 /// longer written by anything).
 #[no_mangle]
@@ -2037,8 +2026,7 @@ pub unsafe extern "C" fn cvr_reuse_light_buffers(a1: *mut c_void, a2: *mut c_voi
         return original(a1, a2);
     }
     let slot = (|| -> Option<(usize, usize)> {
-        let null = core::ptr::null_mut();
-        let vd = guarded_call4(base + CASC_VIEWDATA_RVA, a2, null, null, null)? as usize;
+        let vd = crate::node_dispatch::sl_view_obj(a2.cast())?;
         if vd == 0 {
             return None;
         }
@@ -2098,7 +2086,7 @@ unsafe fn comp_hold_frame(packet: usize) {
     }
     CyberpunkVR_CompLendFrameStats[0].fetch_add(1, SeqCst);
 }
-/// The composition-state assign (sub_140545714), entered with its caller's return address in r8.
+/// The composition-state assign (sub_140D34C90), entered with its caller's return address in r8.
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn cvr_reuse_comp_assign(set: i64, src: i64) -> i64 {
@@ -2229,11 +2217,9 @@ pub unsafe extern "C" fn cvr_reuse_comp_lend_install(
     if CyberpunkVR_CompLendScoped.load(Relaxed) == 0 || work_context.is_null() || base == 0 {
         return 0;
     }
-    let null = core::ptr::null_mut();
-    let Some(vd) = guarded_call4(base + CASC_VIEWDATA_RVA, work_context, null, null, null) else {
+    let Some(vd) = crate::node_dispatch::sl_view_obj(work_context.cast()) else {
         return 0;
     };
-    let vd = vd as usize;
     if vd == 0 {
         return 0;
     }
@@ -2260,7 +2246,7 @@ pub unsafe extern "C" fn cvr_reuse_comp_lend_restore(vd: usize, saved: *const u6
         write(vd + 0x168, [*saved, *saved.add(1)]);
     }
 }
-/// sub_1402ABA18, the element's draw keys: an element with no owner in this view contributes none (its caller
+/// sub_1434AA8D0, the element's draw keys: an element with no owner in this view contributes none (its caller
 /// discards the result), the filter at the subtree's entry under the composition lend.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_reuse_comp_elem_keys(
@@ -2278,7 +2264,7 @@ pub unsafe extern "C" fn cvr_reuse_comp_elem_keys(
         core::mem::transmute(cvr_reuse_originals[1].load(Acquire));
     original(a1, a2, a3, a4, a5)
 }
-/// sub_1402AC150, the element's scissor rect: a1 == 0 given the answer the function gives a null *(a1 + 0x70) -- the
+/// sub_1405AFE10, the element's scissor rect: a1 == 0 given the answer the function gives a null *(a1 + 0x70) -- the
 /// twenty output bytes zeroed and a2 returned.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_reuse_comp_elem_rect(a1: i64, a2: i64, a3: *mut u16) -> i64 {

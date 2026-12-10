@@ -173,7 +173,7 @@ static bool BdViewMatches(const uint8_t* p, float* qOut) {
 // BdWriteRotation IS GONE, and the reason is worth keeping. It wrote the composed orientation into
 // this descriptor's quaternion at +0x10 and hand-patched the basis rows at +0x50 -- but the engine
 // derives BOTH basis matrices and BOTH translation rows from +0x10 and +0x00 inside
-// sub_140296EA0, which the builder calls at exe+0x4E4264: ONE INSTRUCTION BEFORE the site this
+// sub_1405E3A90, which the builder calls at exe+0x4E4264: ONE INSTRUCTION BEFORE the site this
 // callback is hooked to (read in IDA: `add rcx,10h` -> `call sub_1401DA684` quaternion-to-matrix,
 // then the shufps transpose, then cvtdq2ps of the int32 position). So the write always landed after
 // the derivation, leaving the second matrix and both translations built from the previous
@@ -299,7 +299,7 @@ extern "C" float __fastcall OnFixLoDCallback(float* rbxPtr, float originalVal) {
     // conditional breakpoint at the site, 2026-08-28.
     //
     // WHAT THE SITE COMPUTES. In 2.5, exe+0x425A44 is the FOV read near the tail of
-    // sub_14042579C, the main descriptor builder (2.31: exe+0x4E4269):
+    // sub_1405E2CD0, the main descriptor builder (2.31: exe+0x4E4269):
     //
     //     movss xmm0,[rbx+0x20]        the fov, IN DEGREES
     //     mulss xmm0, 0.008726646      = pi/360, degrees -> HALF-angle in radians

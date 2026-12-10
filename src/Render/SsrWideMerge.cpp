@@ -1,7 +1,7 @@
 #if !CVR_RUST_VRIK   // the Rust build compiles nothing of this file: what it defined is Rust's
 // SsrWideMerge -- screen-space reflections of the two eyes computed as ONE wide display.
 //
-// The SSR trace (node ScreenSpaceReflections, 0x77A100) can only reflect what its own picture shows. Under
+// The SSR trace (node ScreenSpaceReflections, 0x341D690) can only reflect what its own picture shows. Under
 // the asymmetric projection each eye's lens window reaches 14 degrees further outwards than the other's, so
 // the two eyes reflect different things near their edges, and a small head turn moves those edges through
 // the reflections -- a slight head turn and the reflections are different. The shared-view fade before this
@@ -25,7 +25,7 @@
 // blocks jumping on the tower glass even in a still frame. So the clear is twinned too (it merges instead of
 // clearing), and an entry is accepted up to 3 passes old, through the camera of the pass that wrote it.
 //
-// The planar reflections (node ScreenSpacePlanarReflections, 0x77D450) trace with the same block, built by
+// The planar reflections (node ScreenSpacePlanarReflections, 0x3420270) trace with the same block, built by
 // the same sub_140789724 and uploaded the same way, and have the same edges: their trace twin
 // (asym_ssr_shaders.py, planar_merge) merges the ray's own hit before the shader's inline history blend, on
 // a store pair of its own (channel kPlanar).

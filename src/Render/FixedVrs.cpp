@@ -185,7 +185,7 @@ void ShadingImage(ID3D12GraphicsCommandList* list,ID3D12Resource* image){Edit(li
 void PrepareDraw(ID3D12GraphicsCommandList* base,uint32_t node,int eye,RateFn setRate,ImageFn setImage) {
     if(stereo::probe::internalCommands || !everEnabled.load(std::memory_order_relaxed))return;
     auto* state=FindState(base);if(!state || !state->known)return;auto& s=*state;
-    if(!enabled.load(std::memory_order_relaxed) || s.recordingEpoch!=recordingEpoch.load(std::memory_order_acquire) || node!=0x33DDA4 || eye<0 || eye>1 || !setRate || !setImage){RestoreState(base,s);return;}
+    if(!enabled.load(std::memory_order_relaxed) || s.recordingEpoch!=recordingEpoch.load(std::memory_order_acquire) || node!=0x33F76D0 || eye<0 || eye>1 || !setRate || !setImage){RestoreState(base,s);return;}
     sceneDraws[eye].fetch_add(1,std::memory_order_relaxed);
     if(!s.eligible || !s.depth || s.targets!=s.expectedTargets || !s.width || !s.height){RestoreState(base,s);return;}
     eligibleDraws[eye].fetch_add(1,std::memory_order_relaxed);

@@ -58,24 +58,23 @@ const STATE_SPEED_TENTH: usize = 0xCC;
 const SET_ENTRIES: usize = 0x40;
 const SET_COUNT: usize = 0x4C;
 const ENTRY_STRIDE: usize = 0x40;
-const CURVE_EVAL_RVA: usize = 0x61FB14;
-const CURVE_VALUE_RVA: usize = 0x62008C;
+const CURVE_KEYS_RVA: usize = 0x4D70C48;
+const CURVE_VALUE_RVA: usize = 0xE17710;
 
-/// The instructions that read each offset above, in the turn update and its helpers (2.5).
-const SITES: [(usize, &str); 13] = [
-    (0x61F5A1, "488b9308010000"),
-    (0x61F5AF, "488bbaf0050000"),
-    (0x61F5E5, "f3440f59a278020000"),
-    (0x61F5F6, "f3440f109fcc000000"),
-    (0x61F709, "488b4360"),
-    (0x61F70D, "80b8410a000000"),
-    (0x61F71E, "80bb5c0c000000"),
-    (0x61F72B, "f3440f109fc8000000"),
-    (0x61F965, "f30f10a3500c0000"),
-    (0x61FAAB, "f30f1193f4000000"),
-    (CURVE_EVAL_RVA, "4883ec28418bd0488d05"),
-    (CURVE_VALUE_RVA, "4055488bec4883ec500fb65138"),
-    (0x6E3964, "488b91e0020000"),
+/// The instructions that read each offset above, in the turn update and its helpers (2.51).
+const SITES: [(usize, &str); 12] = [
+    (0x26C63F6, "488b8708010000"),
+    (0x26C641C, "488bb0f0050000"),
+    (0x26C6484, "f3440f59a078020000"),
+    (0x26C6495, "f3440f1096cc000000"),
+    (0x26C6657, "488b4760"),
+    (0x26C665B, "80b8410a000000"),
+    (0x26C6676, "80bf5c0c000000"),
+    (0x26C6690, "f30f10bec8000000"),
+    (0x26C6B47, "f30f10af500c0000"),
+    (0x26C6AD0, "f30f1187f4000000"),
+    (CURVE_VALUE_RVA, "40574883ec500fb6513885d20f84"),
+    (0x262304F, "488b99e0020000"),
 ];
 
 type CurveValueFn = unsafe extern "system" fn(usize, f32) -> f32;
@@ -102,12 +101,10 @@ fn sites_match() -> Option<Game> {
             return None;
         }
     }
-    // lea rax,[rip+rel32] at +7: the table of the four curve names the turn update looks up
-    let rel = code::read::<i32>(exe + CURVE_EVAL_RVA + 10)?;
     Some(Game {
         // SAFETY: the curve function whose first bytes were just matched.
         curve_value: unsafe { core::mem::transmute::<usize, CurveValueFn>(exe + CURVE_VALUE_RVA) },
-        curve_keys: (exe + CURVE_EVAL_RVA + 14).wrapping_add_signed(rel as isize),
+        curve_keys: exe + CURVE_KEYS_RVA,
     })
 }
 fn game() -> Option<&'static Game> {

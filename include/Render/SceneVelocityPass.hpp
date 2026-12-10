@@ -5,7 +5,7 @@
 #include <cstdint>
 
 namespace cvr::scene_velocity {
-// 2.5 render-stage descriptor (sub_1410808DC). Keep opaque/padding bytes from
+// 2.5 render-stage descriptor (sub_143427590). Keep opaque/padding bytes from
 // the engine's entry. The bucket at +20 selects geometry independently of
 // the flags at +8 that select the view parameters.
 struct Pass {

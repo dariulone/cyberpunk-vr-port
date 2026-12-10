@@ -184,14 +184,14 @@ extern "C" void __fastcall OnFinalCameraCallback(float* rsiPtr) {
 
     // ---- MONO: THE PER-VIEW WRITE SITE -------------------------------------------------------
     //
-    // This callback sits inside CRenderNode_PrepareSceneRendering (sub_1405A764C ->
+    // This callback sits inside CRenderNode_PrepareSceneRendering (sub_14354D2B0 ->
     // sub_1407854C0), the third node of the FIRST pipeline stage, and it runs ONCE PER VIEW.
     // Measured live: consecutive hits alternate between exactly two camera objects, A -> B -> A,
     // sharing one vtable, positions 23 micrometres apart (i.e. the same viewpoint -- there is no
     // eye separation in these objects at all, so writing here owns both eyes outright).
     //
     // And it is the same object the view-matrix bake reads: a breakpoint on
-    // `mov rsi,[r14+18h]` inside sub_1407EE0BC (CRenderNode_SetStreamlineConstants, stage 8)
+    // `mov rsi,[r14+18h]` inside sub_1433ED590 (CRenderNode_SetStreamlineConstants, stage 8)
     // returned one of those two pointers. So a write here is seen by the matrix bake AND by
     // everything between -- which is why frame-open is the right place and stage 8 is not.
     //

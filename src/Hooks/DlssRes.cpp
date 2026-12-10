@@ -81,7 +81,7 @@ extern "C" void __fastcall OnDLSSResCallback(void* dlssPtr) {
 }
 
 // 2.31 patched the tail of the render-res writer (mov [rbx+30],r14 / mov [rbx+4],eax / [rbx+18] / [rbx+1C]).
-// 2.5's writer (sub_140425054) clamps every size to at least 16 and leaves through several stores, so there
+// 2.5's writer (sub_143463A80) clamps every size to at least 16 and leaves through several stores, so there
 // is no single tail left to patch. The stereo render-res detour (Stereo/Dlss.cpp, Detour_RenderRes) sees the
 // same struct (view+0x34) and calls OnDLSSResCallback after the engine has written it.
 bool InstallDLSSResHook() {

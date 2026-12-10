@@ -233,7 +233,7 @@ pub fn read_placed_offset(
     let getter = getter?;
     if reader.is_none()
         || base == 0
-        || image_bytes <= 0x306EC50
+        || image_bytes <= 0x49EB948
         || image_bytes > u64::MAX - base
         || expected.allocation == 0
         || expected.allocation > u64::MAX - 0x68
@@ -248,7 +248,7 @@ pub fn read_placed_offset(
         return None;
     }
     let valid = |raw: &[u8; 0x68]| {
-        u64_at(raw, 0) == base + 0x30466A8
+        u64_at(raw, 0) == base + 0x49EB820
             && u32_at(raw, 8) != 0
             && u32_at(raw, 8) < i32::MAX as u32
             && u32_at(raw, 0x60) & 3 == 1
@@ -335,7 +335,7 @@ pub fn read_geometry_pool(
     low_type: u8,
 ) -> Option<GeometryPool> {
     if base == 0
-        || base > u64::MAX - 0x3BCDCB0
+        || base > u64::MAX - 0x4FD3DC0
         || native.registry == 0
         || native.registry > u64::MAX - 0x1AE2C6A
         || native.context == 0
@@ -362,7 +362,7 @@ pub fn read_geometry_pool(
         let mut pool = GeometryPool::default();
         let mut raw = [0u8; 0xB0];
         let mut units = [0u8; 20];
-        if read_value::<u64>(reader, user, base + 0x3BCDCA8) != Some(native.registry)
+        if read_value::<u64>(reader, user, base + 0x4FD3DB8) != Some(native.registry)
             || read_value::<u8>(reader, user, native.registry + 0x14105C0).is_none_or(|v| v == 0)
         {
             return None;
@@ -374,7 +374,7 @@ pub fn read_geometry_pool(
             || u32_at(&raw, 0) as u64 != native.bytes
             || u64_at(&raw, 8) != native.gpu
             || u64_at(&raw, 16) != native.resource
-            || !read(reader, user, base + 0x36F44C8, &mut units)
+            || !read(reader, user, base + 0x49E9EE8, &mut units)
         {
             return None;
         }

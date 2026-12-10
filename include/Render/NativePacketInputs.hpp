@@ -25,8 +25,8 @@ bool ResolveLive(uint64_t renderer,std::span<const Packet>,std::vector<Inputs>&,
 bool CurrentDrawGeometry(uint64_t renderer,uint32_t instances,uint32_t stride,std::array<uint8_t,64>&);
 constexpr size_t MaxInputBlobBytes=32*1024*1024;
 using ReadInputs=bool(*)(void*,uint64_t,void*,size_t);
-// Layout comes from the current EXE's packet consumer (0x334CC0),
-// transform gather (0x335544) and direct draw path (0x3335D8).
+// Layout comes from the current EXE's packet consumer (0x34EF0C0),
+// transform gather (0x34ECCF0) and direct draw path (0x34ED6E0).
 // These are owned snapshots, not reusable native buffer handles. Nonempty
 // command programs and multi-instance packets need additional resolution.
 // 2.5 moved the shader table (0x2581D0 -> 0x2541D0) and the object table (0x274248 -> 0x270248) and shrank the

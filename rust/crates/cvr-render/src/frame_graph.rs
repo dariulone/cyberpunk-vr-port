@@ -190,6 +190,11 @@ const SCOPE_SCREEN_SPACE_BITS: u64 = (1 << 15) | (1 << 21) | (1 << 22);
 const SCOPE_STEREO_BITS_F1: u64 = (1 << (98 - 64)) | (1 << (99 - 64));
 /// Graph feature 84, the shading-rate image.
 const SHADING_RATE_IMAGE_FLAG_F1: u64 = 1 << 20;
+/// Feature 87, tested per work (sub_1433E75A0 on view + 0x25B0, which +424531 copies from FlagCompute's result):
+/// PrepareShadingRateImage (0x33E8A30) returns at once without it, ComputeShadingRateImage (0x33E8DE0) skips its
+/// dispatch, and eight other sites test it. FlagCompute sets it only when VRS is in use (+27F6E5) while 84 stays set
+/// (+27F860): 84 on and 87 off is the engine's own no-VRS state.
+const SHADING_RATE_USE_FLAG_F1: u64 = 1 << (87 - 64);
 /// 2.5's MAIN flags until the real MAIN view is known.
 const BOOTSTRAP_MAIN_FLAGS: [u64; 2] = [0x7800_017F_AD75_FF51, 0x0000_0000_A0BF_8010];
 /// Group 70 (DLSS); the upscaler groups 70/72/73/74/76/78 (2.31: 69/71/72/73).
@@ -261,7 +266,7 @@ unsafe fn observe_main_features(context: usize, computed: usize) {
 /// by it).
 fn supported_hardware_flags(flags: u64) -> u64 {
     let base = unsafe { *rt().exe_base };
-    let Some(pool) = read::<usize>(base + 0x3BC_DCA8) else {
+    let Some(pool) = read::<usize>(base + 0x4FD_3DB8) else {
         return flags;
     };
     if pool == 0 {
@@ -283,8 +288,34 @@ fn supported_hardware_flags(flags: u64) -> u64 {
     }
     filtered
 }
+/// MAIN's f1 under engine stereo: feature 87 dropped while the port asks for no VRS (fixed VRS and adaptive cutoff
+/// off), the engine's own no-VRS state; dropping 84 leaves both nodes dispatching. Not pixel-identical in motion: at
+/// cutoff 0 the engine's node still coarsens some moving tiles (measured 2026-12-02: 4-32 % while yawing). Only
+/// cleared, so the engine's next FlagCompute restores it once one is back on. The hidden area alone does not keep it:
+/// on RDNA 3 ComputeShadingRateImage cost 0.265 ms for ~0.08 ms of coarse hidden tiles, and the side-by-side shader
+/// patches skip those pixels without it.
+fn main_f1_without_unused_rate_image(f1: u64, engine_stereo: bool, vrs_mode: i32, adaptive_cutoff: f32, hidden: bool, lights_mode: u32) -> u64 {
+    if engine_stereo && !crate::rate_foveation::rate_image_used(vrs_mode, adaptive_cutoff, hidden, lights_mode) {
+        f1 & !SHADING_RATE_USE_FLAG_F1
+    } else {
+        f1
+    }
+}
+/// The live inputs of main_f1_without_unused_rate_image.
+fn skip_main_rate_image(f1: u64) -> u64 {
+    let vrs_mode = crate::fixed_vrs::get_settings().mode | crate::fixed_vrs::applied_settings().mode;
+    let hidden = crate::used_moved_exports_rest::CyberpunkVR_HiddenAreaEnabled.load(Relaxed) != 0;
+    main_f1_without_unused_rate_image(
+        f1,
+        crate::engine_stereo::enabled(),
+        vrs_mode,
+        crate::engine_vrs::cutoff(),
+        hidden,
+        crate::rate_foveation::lights_mode(),
+    )
+}
 fn qword_is_pointer(q: u64) -> bool {
-    (0x100_0000_0000..0x7FFF_FFFF_FFFF).contains(&q)
+    cvr_engine::code::qword_is_pointer(q)
 }
 
 /// fg_observe's own state: the keys logged, the last full-build key and its re-arm debounce.
@@ -304,7 +335,10 @@ fn observe_state() -> std::sync::MutexGuard<'static, Observe> {
 static VRCAM_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
 static VRCAM_INCR_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// a4 = ctx + 6096, the two feature words the builder reads. Every view's flags logged once; the HUD re-armed on
+/// 2.51: render-feature flag words sit at `ctx + 0x25B0` (2.31: `ctx + 6096`).
+const VIEW_FEATURES_OFFSET: usize = 0x25B0;
+
+/// a4 = ctx + 0x25B0, the two feature words the builder reads. Every view's flags logged once; the HUD re-armed on
 /// every change of the full builder's key (debounced 250 ms); the second view's and the scope's flags forced to
 /// MAIN's right before the builder reads them, with the upscaler selector's guarantee; MAIN's DLSS latched.
 unsafe fn fg_observe(a4: usize, full: bool) {
@@ -314,7 +348,7 @@ unsafe fn fg_observe(a4: usize, full: bool) {
     let r = rt();
     let which = if full { "full" } else { "incr" };
     let _ = (|| -> Option<()> {
-        let ctx = a4 - 6096;
+        let ctx = a4 - VIEW_FEATURES_OFFSET;
         let key: u64 = read(ctx + 0x28)?;
         let w: u32 = read(ctx + 0x44)?;
         let h: u32 = read(ctx + 0x48)?;
@@ -359,7 +393,7 @@ unsafe fn fg_observe(a4: usize, full: bool) {
                 }
             } else if !VRCAM_INCR_LOGGED.swap(true, Relaxed) {
                 stereo_log(&format!(
-                    "[fgflags] VRCAM built via INCR (sub_14227BD10) f0={f0:016X} f1={f1:016X}"
+                    "[fgflags] VRCAM built via INCR (sub_14343BD00) f0={f0:016X} f1={f1:016X}"
                 ));
             }
             // The earliest point the second view's ctx is in hand: its HUD capability, before anything reads it.
@@ -434,7 +468,7 @@ unsafe fn fg_observe(a4: usize, full: bool) {
 }
 /// A graph build's duration to MAIN or the second view (by the view key), for the profiler and the node timeline.
 unsafe fn prof_add_build(a4: usize, t0: i64, t1: i64) {
-    let vrcam = a4 != 0 && read::<u64>(a4 - 6096 + 0x28).is_some_and(|key| key == vrcam_key());
+    let vrcam = a4 != 0 && read::<u64>(a4 - VIEW_FEATURES_OFFSET + 0x28).is_some_and(|key| key == vrcam_key());
     if CyberpunkVR_NodeTimeline.load(Relaxed) != 0 {
         timeline_add(t0, t1, 0, if vrcam { 5 } else { 4 }, 0);
     }
@@ -461,13 +495,13 @@ unsafe fn build(original: usize, a: [i64; 5], full: bool) -> i64 {
     }
     original(a[0], a[1], a[2], a[3], a[4])
 }
-/// The full builder (sub_141D43040(v3, v50, v50 + 112, ctx + 6096, v5)).
+/// The full builder (sub_1434306D0(v3, v50, v50 + 112, ctx + 0x25B0, v5)).
 #[no_mangle]
 pub unsafe extern "C" fn cvr_fg_full_build(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
     diag(&CyberpunkVR_DebugFullTotal);
     build(cvr_fg_originals[0].load(Acquire), [a1, a2, a3, a4, a5], true)
 }
-/// The incremental builder (sub_14227BD10, same arguments).
+/// The incremental builder (sub_14343BD00, same arguments).
 #[no_mangle]
 pub unsafe extern "C" fn cvr_fg_incr_build(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
     diag(&CyberpunkVR_DebugIncrTotal);
@@ -489,14 +523,15 @@ unsafe fn water_mirror_apply(view: usize) {
             for i in (0..len).step_by(8) {
                 let sv: u64 = read(main + off + i)?;
                 let dv: u64 = read(view + off + i)?;
+                if sv == dv {
+                    continue;
+                }
                 if qword_is_pointer(sv) || qword_is_pointer(dv) {
                     diag(&CyberpunkVR_DebugWaterPtrSkips);
                     continue;
                 }
-                if sv != dv {
-                    write(view + off + i, sv).then_some(())?;
-                    diag(&CyberpunkVR_DebugWaterMirrors);
-                }
+                write(view + off + i, sv).then_some(())?;
+                diag(&CyberpunkVR_DebugWaterMirrors);
             }
         }
         Some(())
@@ -516,9 +551,9 @@ const NO_PENDING: Pending = Pending {
     width: 0,
     height: 0,
 };
-/// 2.5: +4247AC copies the rect computer's output into view + 0x14 (2.31: +4E4FCC); the earlier +4244E2 call only
+/// 2.51: +3464AD9 copies the rect computer's output into view + 0x14 (2.5: +4247AC); the earlier call only
 /// computes dimensions and must not consume the override.
-const COMMIT_CALLER_RVA: usize = 0x4247AC;
+const COMMIT_CALLER_RVA: usize = 0x3464AD9;
 const INPUT_OFFSET: usize = 0x3030;
 thread_local! {
     static VIEWPORT: Cell<Pending> = const { Cell::new(NO_PENDING) };
@@ -575,7 +610,7 @@ unsafe fn assign_environment(
     Some(())
 }
 
-/// THE PER-FRAME FEATURE-FLAG WRITER (sub_14227E5D0: a1 renderer, a2 the output flags, a3 the view context, a4 the
+/// THE PER-FRAME FEATURE-FLAG WRITER (sub_14342A4B0: a1 renderer, a2 the output flags, a3 the view context, a4 the
 /// view state; returns the output). The second view's and the scope's rect, environment and water before it; MAIN's
 /// AA around it (RenderParity); after it, their flags given MAIN's with the reuse policy, the extraction bits and
 /// MAIN's upscaler.
@@ -669,6 +704,15 @@ pub unsafe extern "C" fn cvr_fg_flag_compute(a1: *mut c_void, a2: i64, a3: i64, 
         a4,
         &mut parity_ready,
     );
+    if res != 0 && ctx != 0 && ctx == MAIN_CTX.load(Acquire) && read::<u64>(ctx + 0x28) == Some(0) {
+        let out = res as usize;
+        if let Some(f1) = read::<u64>(out + 8) {
+            let nf1 = skip_main_rate_image(f1);
+            if nf1 != f1 {
+                write(out + 8, nf1);
+            }
+        }
+    }
     if res != 0 {
         observe_main_features(ctx, res as usize);
     }
@@ -777,7 +821,7 @@ pub unsafe extern "C" fn cvr_fg_flag_compute(a1: *mut c_void, a2: i64, a3: i64, 
     res
 }
 
-/// The viewport-rect computer (sub_14206EF20), entered with its caller's return address in r9.
+/// The viewport-rect computer (sub_1405E2550), entered with its caller's return address in r9.
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn cvr_fg_rect_compute(
@@ -898,28 +942,33 @@ pub extern "C" fn cvr_cpp_set_physical_optics_path(path: i32) {
 // ---- the RTT component's view-create: the component the second eye renders into, bound and kept
 
 /// entRenderToTextureCameraComponent's render-host vtable.
-const RTT_HOST_VTABLE_RVA: usize = 0x36116E8;
-/// sub_142E8C310, the texture manager's thread-marshaled ResizeDynamicTexture(texMgr, &dtex, w, h, flag).
-const RESIZE_DYNTEX_RVA: usize = 0x2E8C310;
-const RENDERER_GLOBAL_RVA: usize = 0x3BBCAE8;
+const RTT_HOST_VTABLE_RVA: usize = 0x46996C8;
+/// sub_1434B6030, the texture manager's thread-marshaled ResizeDynamicTexture(texMgr, &dtex, w, h, flag).
+const RESIZE_DYNTEX_RVA: usize = 0x34B6030;
+const RENDERER_GLOBAL_RVA: usize = 0x4FC2BE0;
 
 static VR_MAP_RTT_CLAMP: AtomicBool = AtomicBool::new(false);
 static VR_MAP_RTT_COMP: AtomicUsize = AtomicUsize::new(0);
-static VR_MAP_RTT_LOGGED: AtomicBool = AtomicBool::new(false);
-/// Clamp 3dmap_view.ent's world_map_texture.dtex (scaleToViewport=1 -> 3728x2016) down to 1600x900
-/// while embedded inside the VR menu so its deferred GBuffer/SSAO/reflections use ~5x less VRAM.
+static VR_MAP_RTT_LAST_LOGGED: AtomicUsize = AtomicUsize::new(0);
+/// Clamp 3dmap_view.ent's world_map_texture.dtex (scaleToViewport=1 -> up to 7054x3968 / 10340x5816
+/// in wide stereo) down to 2560x1440 (exact 16:9) for both the native World Map and the embedded VR Map
+/// so its deferred GBuffer/SSAO/reflections never blow VRAM past the WDDM budget.
 pub fn set_vr_map_rtt_clamp(on: bool) {
     VR_MAP_RTT_CLAMP.store(on, Release);
-    VR_MAP_RTT_LOGGED.store(false, Release);
+    VR_MAP_RTT_LAST_LOGGED.store(0, Release);
     if !on {
         VR_MAP_RTT_COMP.store(0, Release);
     }
+}
+/// Whether the embedded VR Map RTT clamp is currently active.
+pub fn vr_map_rtt_clamp_active() -> bool {
+    VR_MAP_RTT_CLAMP.load(Acquire)
 }
 /// Record the exact `entRenderToTextureCameraComponent*` pointer registered by 3dmap_view.ent
 /// (captured from `CameraSystem::RegisterRTTCamera`) so `cvr_fg_rtt_view_create` clamps it directly.
 pub fn set_vr_map_rtt_comp(comp: usize) {
     VR_MAP_RTT_COMP.store(comp, Release);
-    VR_MAP_RTT_LOGGED.store(false, Release);
+    VR_MAP_RTT_LAST_LOGGED.store(0, Release);
 }
 static WORLD_MAP_FEED: std::sync::LazyLock<u64> =
     std::sync::LazyLock::new(|| red4ext_abi::cname::CName::hashed("mesh_to_screen_comp").0);
@@ -1014,7 +1063,7 @@ unsafe fn maybe_resize_rtt(comp: usize) {
         Some(())
     })();
 }
-/// sub_14048FAF4(component, a2), the RTT view-create. For our render host's components: bind ONE component -- the
+/// sub_14179E140(component, a2), the RTT view-create. For our render host's components: bind ONE component -- the
 /// one at the selected resolution -- and keep it (re-bound when the same resolution comes back as a new object),
 /// its authored fov captured before anything of ours writes it; in a braindance mark the camera dirty with this
 /// frame's composed pose; the output texture resized to target (off by default); the size override (off).
@@ -1023,18 +1072,19 @@ pub unsafe extern "C" fn cvr_fg_rtt_view_create(a1: i64, a2: i64) -> i64 {
     let r = rt();
     let comp = a1 as usize;
     if comp != 0 {
-        // When our embedded VR Map is active, clamp 3dmap_view.ent's virtual_camera_comp
-        // from full stereo-window resolution (3728x2016) to crisp 1600x900 (exact 16:9).
-        // In sub_14048FAF4 (2.5): +0x258/0x25C = res W/H, +0x260/0x264 = override W/H,
+        // Clamp 3dmap_view.ent's virtual_camera_comp (both native World Map and embedded VR Map)
+        // from full stereo-window resolution (e.g. 7054x3968 or 10340x5816) down to 2560x1440 (16:9).
+        // In sub_14179E140 (2.51): +0x258/0x25C = res W/H, +0x260/0x264 = override W/H,
         // +0x268 = scale (f32), +0x26C = useOverride (u8), +0x270 = virtualCameraName (CName).
-        // Leaving dtex+0x48 (scaleToViewport=1) intact lets sub_140490148 call sub_1405E9E34
-        // to actually resize the GPU DynamicTexture and all FrameGraph targets to 1600x900.
+        // Setting +0x26C = 1 selects +0x260/0x264 directly and leaves dtex+0x48 (scaleToViewport=1)
+        // intact so sub_14179E140 calls sub_140629610(dtex, 2560, 1440) and builds all FrameGraph
+        // targets at 2560x1440.
+        let vr_embed = VR_MAP_RTT_CLAMP.load(Acquire);
         let map_comp = VR_MAP_RTT_COMP.load(Acquire);
-        let is_vr_map = VR_MAP_RTT_CLAMP.load(Acquire)
-            && ((map_comp != 0 && comp == map_comp)
-                || (read::<usize>(comp) == Some(*r.exe_base + RTT_HOST_VTABLE_RVA)
-                    && read::<u64>(comp + 0x270) == Some(*WORLD_MAP_FEED)));
-        if is_vr_map {
+        let is_world_map = (vr_embed && map_comp != 0 && comp == map_comp)
+            || (read::<usize>(comp) == Some(*r.exe_base + RTT_HOST_VTABLE_RVA)
+                && read::<u64>(comp + 0x270) == Some(*WORLD_MAP_FEED));
+        if is_world_map {
             const MAP_W: u32 = 2560;
             const MAP_H: u32 = 1440;
             let orig_w = read::<u32>(comp + 0x258).unwrap_or(0);
@@ -1049,16 +1099,23 @@ pub unsafe extern "C" fn cvr_fg_rtt_view_create(a1: i64, a2: i64) -> i64 {
             } else {
                 (0, 0, 0)
             };
-            let _ = write(comp + 0x258, MAP_W);
-            let _ = write(comp + 0x25C, MAP_H);
-            let _ = write(comp + 0x260, MAP_W);
-            let _ = write(comp + 0x264, MAP_H);
-            let _ = write(comp + 0x268, 1.0f32);
-            let _ = write(comp + 0x26C, 1u8);
-            if !VR_MAP_RTT_LOGGED.swap(true, AcqRel) {
-                stereo_log(&format!(
-                    "[VRMap] clamped 3dmap RTT comp={comp:016X} ({orig_w}x{orig_h} -> {MAP_W}x{MAP_H}, dtex={dtex:016X} {dw}x{dh} scaleToViewport={dscale})"
-                ));
+            let (eff_w, eff_h) = if dscale != 0 && dw != 0 && dh != 0 {
+                (dw, dh)
+            } else {
+                (orig_w, orig_h)
+            };
+            if vr_embed || eff_w > MAP_W || eff_h > MAP_H {
+                let _ = write(comp + 0x258, MAP_W);
+                let _ = write(comp + 0x25C, MAP_H);
+                let _ = write(comp + 0x260, MAP_W);
+                let _ = write(comp + 0x264, MAP_H);
+                let _ = write(comp + 0x268, 1.0f32);
+                let _ = write(comp + 0x26C, 1u8);
+                if VR_MAP_RTT_LAST_LOGGED.swap(comp, AcqRel) != comp {
+                    stereo_log(&format!(
+                        "[VRMap] clamped 3dmap RTT comp={comp:016X} embed={vr_embed} ({orig_w}x{orig_h} eff={eff_w}x{eff_h} -> {MAP_W}x{MAP_H}, dtex={dtex:016X} {dw}x{dh} scaleToViewport={dscale})"
+                    ));
+                }
             }
             return rtt_call_orig(a1, a2);
         }
@@ -1160,4 +1217,29 @@ pub unsafe extern "C" fn cvr_fg_rtt_view_create(a1: i64, a2: i64) -> i64 {
         })();
     }
     rtt_call_orig(a1, a2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_rate_image_dropped_only_when_nothing_reads_it() {
+        let f1 = BOOTSTRAP_MAIN_FLAGS[1] | SHADING_RATE_IMAGE_FLAG_F1 | SHADING_RATE_USE_FLAG_F1;
+        let without = f1 & !SHADING_RATE_USE_FLAG_F1;
+        assert_ne!(without & SHADING_RATE_IMAGE_FLAG_F1, 0, "84 stays as the engine set it");
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.0, true, 0), without);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 1, 0.0, false, 0), f1);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.1, false, 0), f1);
+        assert_eq!(main_f1_without_unused_rate_image(f1, false, 0, 0.0, true, 0), f1);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, f32::NAN, true, 0), without);
+        assert_eq!(main_f1_without_unused_rate_image(without, true, 1, 0.0, false, 0), without);
+        // Foveated lighting VRS keeps feature 87 when hidden area is on, drops it when neither VRS nor hidden area is on.
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.0, true, 1), f1);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.0, false, 1), without);
+        // An engine-stereo MAIN f1 from a live log: only bit 87 (f1 bit 23) goes.
+        let live = 0x0000_000C_A0BF_8210u64;
+        assert_ne!(live & SHADING_RATE_USE_FLAG_F1, 0);
+        assert_eq!(main_f1_without_unused_rate_image(live, true, 0, 0.0, true, 0), 0x0000_000C_A03F_8210);
+    }
 }

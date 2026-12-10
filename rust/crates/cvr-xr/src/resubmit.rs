@@ -5,11 +5,7 @@
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 use cvr_host::log;
 use openxr_sys as xr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use xr::Handle as _;
-
-/// Tracking origin serial of `LastSubmission` (kept out-of-line so `sizeof(LastSubmission) == 752` ABI stays intact).
-static LAST_SUBMISSION_ORIGIN: AtomicU64 = AtomicU64::new(0);
 
 /// OpenXRManager::LastSubmission (include/Runtimes/OpenXRManager.hpp), field for field.
 #[repr(C)]
@@ -45,11 +41,18 @@ pub fn usable(last: &mut LastSubmission, local: xr::Space, eyes: &[xr::Swapchain
     if display_time - last.submitted_at.as_nanos() > MAX_HOLD_NS {
         return false;
     }
-    for eye in 0..last.view_count as usize {
+    let count = last.view_count as usize;
+    for eye in 0..count {
         if last.color[eye] != eyes[eye] {
             return false;
         }
-        let keep_depth = last.depth[eye] != xr::Swapchain::NULL && last.depth[eye] == depths[eye];
+    }
+    // Depth attachment is all-or-nothing across stereo eyes: attaching depth to only one eye lets
+    // the runtime run positional depth-reprojection on one eye and 3DOF-only on the other.
+    let keep_depth = count > 0
+        && count <= depths.len()
+        && (0..count).all(|eye| last.depth[eye] != xr::Swapchain::NULL && last.depth[eye] == depths[eye]);
+    for eye in 0..count {
         last.views[eye].next =
             if keep_depth { (&last.depth_info[eye] as *const xr::CompositionLayerDepthInfoKHR).cast() } else { core::ptr::null() };
     }
@@ -79,18 +82,19 @@ pub unsafe extern "C" fn cvr_xr_resubmit_last_frame(
     // SAFETY (whole body): the caller's record and handle arrays; the layers it names are its own, alive until the
     // next submission replaces them.
     unsafe {
+        // Keep the held frame across recenter transitions rather than dropping to empty (black) submissions:
+        // for a plugin-local recenter the views remain in the same LOCAL space; for a native space change,
+        // 1-2 frames of stale-yaw reprojection is preferable to black flashes or stuck empty submissions (#437).
         let Some(last) = last.as_mut() else { return false };
-        let current_origin = crate::tracking::origin_serial();
-        if current_origin != 0 && LAST_SUBMISSION_ORIGIN.load(Ordering::Acquire) != current_origin {
-            // Never resubmit projection poses captured in an older tracking origin after recenter.
-            last.valid = false;
-            return false;
+        let n = (eye_count as usize).min(2);
+        let mut eye_handles = [xr::Swapchain::NULL; 2];
+        let mut depth_handles = [xr::Swapchain::NULL; 2];
+        for i in 0..n {
+            eye_handles[i] = xr::Swapchain::from_raw(*eyes.add(i));
+            depth_handles[i] = xr::Swapchain::from_raw(*depths.add(i));
         }
-        let n = eye_count as usize;
-        let eyes: Vec<xr::Swapchain> = (0..n).map(|i| xr::Swapchain::from_raw(*eyes.add(i))).collect();
-        let depths: Vec<xr::Swapchain> = (0..n).map(|i| xr::Swapchain::from_raw(*depths.add(i))).collect();
         let local = xr::Space::from_raw(local_space);
-        if !usable(last, local, &eyes, &depths, display_time) {
+        if !usable(last, local, &eye_handles[..n], &depth_handles[..n], display_time) {
             return false;
         }
         let mut projection = xr::CompositionLayerProjection {
@@ -154,9 +158,10 @@ mod tests {
     fn the_last_frame_is_sent_while_it_names_what_exists() {
         let eyes = [xr::Swapchain::from_raw(11), xr::Swapchain::from_raw(12)];
         let mut last = record();
+        assert!(usable(&mut last, xr::Space::from_raw(7), &eyes, &[xr::Swapchain::from_raw(21), xr::Swapchain::from_raw(22)], 2_000));
+        assert!(!last.views[0].next.is_null() && !last.views[1].next.is_null(), "matching depth stays attached on both eyes");
         assert!(usable(&mut last, xr::Space::from_raw(7), &eyes, &[xr::Swapchain::from_raw(21), xr::Swapchain::from_raw(99)], 2_000));
-        assert!(!last.views[0].next.is_null(), "its depth still exists");
-        assert!(last.views[1].next.is_null(), "a recreated depth swapchain is dropped from the layer");
+        assert!(last.views[0].next.is_null() && last.views[1].next.is_null(), "a single recreated depth swapchain drops depth on both eyes symmetrically");
         assert!(!usable(&mut record(), xr::Space::from_raw(8), &eyes, &eyes, 2_000), "another space");
         assert!(!usable(&mut record(), xr::Space::from_raw(7), &[eyes[0], xr::Swapchain::from_raw(13)], &eyes, 2_000), "a new swapchain");
         assert!(usable(&mut record(), xr::Space::from_raw(7), &eyes, &eyes, 1_000 + 3_000_000_000), "a 3 s stall is held");
@@ -278,8 +283,5 @@ pub unsafe extern "C" fn cvr_xr_record_submission(
             last.extra_count += 1;
         }
         last.valid = n == view_count && n > 0;
-        if last.valid {
-            LAST_SUBMISSION_ORIGIN.store(crate::tracking::origin_serial(), Ordering::Release);
-        }
     }
 }

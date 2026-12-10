@@ -24,7 +24,7 @@ pub fn material_uses(uses: &[ResourceUse]) -> bool {
             return false;
         }
         match (u.shader_register, u.bytes) {
-            (1, 848) => camera = true,
+            (1, 848 | 856 | 864) => camera = true,
             (5, 112) => material = true,
             _ => return false,
         }

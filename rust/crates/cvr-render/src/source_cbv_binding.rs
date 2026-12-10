@@ -1,7 +1,7 @@
 //! The source CBV binding's rules (`include/Render/NativeSourceCbvBinding.hpp`, `source_cbv::detail`): the tracked stage
 //! masks; a stage's register slot read from the native pipeline state (layout +0x68, table +0x28, the stage/register
 //! group byte at layout +0x453, the 16-byte range entry at layout +0x38, the CPU descriptor in the table); a CBV
-//! descriptor's view inside its heap; the 2.5 creator frames (the standalone uploader 0x333C1A, the direct VS b5 creator
+//! descriptor's view inside its heap; the 2.5 creator frames (the standalone uploader 0x3901B87, the direct VS b5 creator
 //! 0x3362A0 and its completed memcpy 0x33626F, the pooled writer 0x3346B1 with the registry's resource at +0x14F2240
 //! and the record's key and handle); the slot selection, view and origin identities; the upload writer's exact native
 //! return chain (0x3346B1 / 0x334469 / 0x33434B) and its per-thread ledger of nested writer scopes (8 deep, each
@@ -17,7 +17,7 @@ use crate::buffer_read::NativeBuffer;
 
 pub const DIRECT_CREATOR_RVA: u32 = 0x3362A0;
 pub const DIRECT_MEMCPY_RETURN_RVA: u32 = 0x33626F;
-pub const STANDALONE_CREATOR_RVA: u32 = 0x333C1A;
+pub const STANDALONE_CREATOR_RVA: u32 = 0x3901B87;
 pub const POOLED_CREATOR_RVA: u32 = 0x3346B1;
 pub const UPLOAD_WRITER_RVA: u32 = 0x334328;
 pub const UPLOAD_WRITER_MEMCPY_RETURN_RVA: u32 = 0x33435E;
@@ -542,7 +542,7 @@ pub unsafe extern "C-unwind" fn cvr_scb_ledger(
 // ---- the creation frames (src/Render/NativeSourceCbvBinding.cpp, Frame and OriginalUploadWriterPath)
 
 /// The image's span the creation sites lie in.
-const CREATION_IMAGE: u64 = 0x2FF3000;
+const CREATION_IMAGE: u64 = 0x425F000;
 /// Frame: the first frame up the stack inside the image's span -- one of the three creation sites (the direct caller
 /// itself when the call came from the image) -- and its registers.
 pub fn creation_frame(game: u64, caller: u64) -> Option<CreationFrame> {
@@ -552,7 +552,7 @@ pub fn creation_frame(game: u64, caller: u64) -> Option<CreationFrame> {
             return None;
         }
         let rva = c.Rip - game;
-        if !matches!(rva, 0x333C1A | 0x3346B1 | 0x3362A0) || (caller >= game && caller - game < CREATION_IMAGE && caller != c.Rip) {
+        if !matches!(rva, 0x3901B87 | 0x3346B1 | 0x3362A0) || (caller >= game && caller - game < CREATION_IMAGE && caller != c.Rip) {
             return Some(None);
         }
         Some(Some(CreationFrame { rva, rsp: c.Rsp, rbx: c.Rbx, rbp: c.Rbp, rdi: c.Rdi, rsi: c.Rsi, r12: c.R12, r13: c.R13, r14: c.R14, r15: c.R15 }))

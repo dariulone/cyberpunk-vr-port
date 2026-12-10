@@ -247,12 +247,12 @@ pub unsafe extern "C-unwind" fn cvr_nsp_assets(status: *const AtomicU32, static_
 }
 
 /// NativeInstanceResource (src/Render/NativeStereoProbe.cpp): up the stack to the fresh native IA binding
-/// (0x339DB0..0x339E8F), whose RBX is the buffer record's offset (a multiple of 0xB0 below 0x20000000) and RBP the
+/// (0x38E83F0..0x339E8F), whose RBX is the buffer record's offset (a multiple of 0xB0 below 0x20000000) and RBP the
 /// renderer: the record's resource ([RBP+RBX+0x5C0B08], the engine retained it before the call); 0 otherwise.
 pub fn instance_resource(game: u64) -> u64 {
     // From four frames lower than the .cpp's 24.
     cvr_engine::stack::walk(24 + 4, |c, _, _| {
-        (c.Rip >= game.wrapping_add(0x339DB0) && c.Rip < game.wrapping_add(0x339E8F)).then(|| {
+        (c.Rip >= game.wrapping_add(0x38E83F0) && c.Rip < game.wrapping_add(0x339E8F)).then(|| {
             if c.Rbx % 0xB0 != 0 || c.Rbx > 0x2000_0000 {
                 return 0;
             }

@@ -1,11 +1,11 @@
 //! The native preparation schedule (`include/Render/NativePreparationSchedule.hpp`): over a graph with exactly one
-//! prepare collector (work 0xC0F204), one scene cull (0xBF436C, flags 17) among three culls and four particle nodes
-//! (0xD5BAC4) per view, the peer view's early set -- its collector, the single synthetic bridge from it and its scene
+//! prepare collector (work 0x33F94B0), one scene cull (0x33F5940, flags 17) among three culls and four particle nodes
+//! (0x357DEF0) per view, the peer view's early set -- its collector, the single synthetic bridge from it and its scene
 //! cull -- whose only CPU predecessors are the collector's; the frontier the early set feeds, the late barriers (CPU
 //! predecessors of the peer collector reachable from the main collector) moved after the peer scene cull and before
 //! every frontier target, the main view's collector, culls and particles all made CPU prerequisites of the peer
 //! collector; the result acyclic, every other CPU edge kept and every barrier reaching every frontier target. Plus the
-//! partial native job-graph shadow 0x8EA1C8 consumes (nodes, CPU edges, edge order and the 0x70-byte header naming
+//! partial native job-graph shadow 0x343E0F0 consumes (nodes, CPU edges, edge order and the 0x70-byte header naming
 //! them) and the independence of the two graph containers (0xE0500 bytes) and view extents (0x3130).
 //!
 //! In the Rust build (`CVR_RUST_VRIK`) `Plan::Build` / `Reach`, `JobGraph::Build` and `Independent` forward to
@@ -87,18 +87,18 @@ impl Plan {
             nodes.insert(id, n);
             let view = view as usize;
             let work = if n.work >= base { n.work - base } else { 0 };
-            if work == 0xC0F204 {
+            if work == 0x33F94B0 {
                 prepare[view] = id;
                 prepares[view] += 1;
             }
-            if work == 0xBF436C {
+            if work == 0x33F5940 {
                 culls[view] += 1;
                 if field_u32(&n.definition, 24) == 17 {
                     scene[view] = id;
                     scenes[view] += 1;
                 }
             }
-            if work == 0xD5BAC4 {
+            if work == 0x357DEF0 {
                 particles[view] += 1;
             }
         }
@@ -166,7 +166,7 @@ impl Plan {
                 continue;
             }
             let work = if n.work >= base { n.work - base } else { 0 };
-            if work == 0xBF436C || work == 0xD5BAC4 {
+            if work == 0x33F5940 || work == 0x357DEF0 {
                 if !reach(&self.cpu, prepare[0], id) {
                     return;
                 }
@@ -231,7 +231,7 @@ impl Plan {
 
 /// preparation_schedule::Independent: the two graph containers (0xE0500) and view extents (0x3130) disjoint.
 pub fn independent(ranges: &[u64; 4]) -> bool {
-    // 2.5: graph container 0xE0500 (sub_140423180 add r8,0E0500h), view extent 0x3130 (2.31: 0xC5C40 / 0x22C0).
+    // 2.5: graph container 0xE0500 (sub_143464F60 add r8,0E0500h), view extent 0x3130 (2.31: 0xC5C40 / 0x22C0).
     const SIZES: [u64; 4] = [0xE0500, 0x3130, 0xE0500, 0x3130];
     for i in 0..4 {
         if ranges[i] == 0 || ranges[i] > u64::MAX - SIZES[i] {

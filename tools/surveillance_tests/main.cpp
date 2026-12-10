@@ -72,6 +72,18 @@ int main()try {
     sniper.Reset();
     Near(sniper.Step(7,8,9,1000,{.4f,-.2f},.7f,.1f,0,false,true,.6f,0).yaw,0,"sniper acquired while menu had input");
     Near(sniper.Step(7,8,9,1010,{.4f,-.2f},.7f,.1f,0,true,true,.6f,0).pitch,-.8f,"sniper lost alignment while awaiting input");
-    std::cout<<"PASS 30-144 FPS, slow/fast HMD, moving owner, native motor limit, mouse input, repeated samples, pause, reset, switch, wrap, tracking loss\n";
+    // Moving car turret (q104): native DeviceCameraControlComponent gyro-stabilizes by subtracting owner yaw delta.
+    SurveillanceFollow carTurret;float carYaw=0,turretLocal=0;
+    const auto carInit=carTurret.Step(10,11,12,100,{.15f,0},0,0,0,true,true,0,0);
+    turretLocal=SurveillanceWrap(turretLocal+carInit.yaw);
+    for(int i=1;i<=60;++i) {
+        const float prevCar=carYaw;carYaw=SurveillanceWrap(carYaw+SurveillancePi*.5f/60.f);
+        const auto d=carTurret.Step(10,11,12,100+uint64_t(i)*16,{.15f,0},SurveillanceWrap(carYaw+turretLocal),carYaw,0,true,true,0,0);
+        turretLocal=SurveillanceWrap(turretLocal+d.yaw-SurveillanceWrap(carYaw-prevCar));
+        Check(carTurret.View(10,11,12,100+uint64_t(i)*16,carYaw,view),"car turret view unavailable");
+        Near(carYaw+turretLocal,view+.15f,"car turret drifted behind vehicle turn");
+    }
+    Near(turretLocal,.15f,"car turret rotated relative to vehicle");
+    std::cout<<"PASS 30-144 FPS, slow/fast HMD, moving owner, moving car turret, native motor limit, mouse input, repeated samples, pause, reset, switch, wrap, tracking loss\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

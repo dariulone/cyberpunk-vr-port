@@ -1824,7 +1824,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -2388,7 +2388,7 @@
                         "initializerSetMask": "553779232",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -5012,7 +5012,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -5600,7 +5600,7 @@
                         "initializerSetMask": "553779856",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -5753,7 +5753,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -5967,7 +5967,7 @@
                         "HandleId": "205",
                         "Data": {
                           "$type": "CEvaluatorFloatConst",
-                          "value": 0.0599999987
+                          "value": 0.028
                         }
                       },
                       "seed": 0
@@ -6181,7 +6181,7 @@
                         "initializerSetMask": "545390672",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -6278,7 +6278,7 @@
                       "data": {
                         "BufferId": "23",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAI/CdT2PwnU9AgAcAAAAAAAAAAAACtejvAAAAAAAAAAACtejvAAAAAACABQAKVwPPexROD3NzEw9uB6FPQYCABwAAAAAAAAAAAAL1yO8AAAAAAAAAAAL1yO8AAIAFAAAAIA/AACAPwAAwD8AAEBAAgAMAAAAAAAAAAAAAA=="
+                        "Bytes": "AgAMAEJg5TxCYOU8AgAcAAAAAAAAAAAACtejvAAAAAAAAAAACtejvAAAAAACABQAKVwPPexROD3NzEw9uB6FPQYCABwAAAAAAAAAAAAL1yO8AAAAAAAAAAAL1yO8AAIAFAAAAIA/AACAPwAAwD8AAEBAAgAMAAAAAAAAAAAAAA=="
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -6370,7 +6370,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -6824,7 +6824,7 @@
                         "initializerSetMask": "19005544",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -6969,7 +6969,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -7404,7 +7404,7 @@
                         "initializerSetMask": "553779216",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -7555,7 +7555,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -8169,7 +8169,7 @@
                         "initializerSetMask": "553779856",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -9371,7 +9371,7 @@
                     "burstList": [
                       {
                         "$type": "ParticleBurst",
-                        "burstTime": 0.0274999999,
+                        "burstTime": 0,
                         "repeatTime": 0,
                         "spawnCount": 1,
                         "spawnTimeRange": 0
@@ -9964,7 +9964,7 @@
                             "burstList": [
                               {
                                 "$type": "rendParticleBurst",
-                                "burstTime": 0.0274999999,
+                                "burstTime": 0,
                                 "repeatTime": 0,
                                 "spawnCount": 1,
                                 "spawnTimeRange": 0
@@ -11216,7 +11216,7 @@
                     ],
                     "emitterDelaySettings": {
                       "$type": "EmitterDelaySettings",
-                      "emitterDelay": 0.100000001,
+                      "emitterDelay": 0,
                       "emitterDelayLow": 0,
                       "useEmitterDelayOnce": 0,
                       "useEmitterDelayRange": 0
@@ -11851,7 +11851,7 @@
                             ],
                             "emitterDelaySettings": {
                               "$type": "rendEmitterDelaySettings",
-                              "emitterDelay": 0.100000001,
+                              "emitterDelay": 0,
                               "emitterDelayLow": 0,
                               "useEmitterDelayOnce": 0,
                               "useEmitterDelayRange": 0

@@ -893,7 +893,7 @@ extern "C" void __fastcall OnLocateCameraCallback(float* rbxPtr, float xmm0_val)
         // that no component write can reach.
         //
         // The previous attempt wrote the orientation far downstream, into the render descriptor built
-        // by exe+0x42579C -- and one instruction too late, after sub_140296EA0 had already derived
+        // by exe+0x5E2CD0 -- and one instruction too late, after sub_1405E3A90 had already derived
         // both of that descriptor's basis matrices and both translation rows from the OLD quaternion.
         // That is what shook and shimmered. This buffer is upstream of all of it.
         //

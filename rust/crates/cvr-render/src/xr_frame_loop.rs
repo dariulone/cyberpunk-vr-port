@@ -70,7 +70,6 @@ extern "C" {
     fn GetMenuRectMode() -> i32;
     fn GetMenuMode() -> i32;
     static CyberpunkVR_XrPaceByRuntime: i32;
-    static CyberpunkVR_AsymProjection: i32;
 }
 fn read<T: Copy>(v: *const T) -> T {
     // SAFETY: a live export or member, read as it changes.
@@ -243,7 +242,7 @@ unsafe fn cycle(h: &FrameHost, shared: &cvr_xr::events::SessionShared) {
         let mono_ready =
             mono_enabled && crate::xr_submit::ensure_mono_submit() && crate::xr_submit::cvr_xr_submit_eye_count() != 0;
         let views_len = *(*cvr_xr::views::cvr_xr_views_shared()).count.get();
-        let asym_active = read(&raw const CyberpunkVR_AsymProjection) == 1;
+        let asym_active = crate::eye_windows::projection_active();
         // Skip xrLocateViews while the compositor has shouldRender = XR_FALSE (e.g. controller recenter ring),
         // unless we still need initial bootstrap view stats.
         if (frame.should_render || runtime.ipd.load() <= 0.0) && mono_ready && views_len != 0 {

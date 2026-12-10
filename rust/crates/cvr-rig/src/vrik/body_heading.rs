@@ -18,7 +18,7 @@ use cvr_body::cmath::{atan2, cos, sin};
 use cvr_body::native_heading::NativeBodyHeading;
 use cvr_engine::code::{expect, read, Pattern};
 use cvr_engine::hooks::{install_chain, Detour};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 extern "C" {
@@ -33,10 +33,10 @@ extern "C" {
     fn cvr_cpp_xr_tracking_origin_serial() -> u64;
 }
 
-const APPLY: usize = 0xA99838;
-const APPLY_BYTES: &str = "48 89 5C 24 08 48 89 7C 24 10 55 48 8B EC 48 83 EC 70";
-const MOTION: usize = 0xE3C3A0;
-const MOTION_BYTES: &str = "40 53 48 83 EC 30 0F 28 05 F3 F3 97 02 49 8B D8 0F 11 02 F3 0F 10 89 A4 00 00 00";
+const APPLY: usize = 0x2111820;
+const APPLY_BYTES: &str = "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 55 48 8D";
+const MOTION: usize = 0x2113790;
+const MOTION_BYTES: &str = "40 53 48 83 EC 30 0F 28 05 D3 DB 8E 02 49 8B D8 0F 11 02 F3 0F 10 89 A4 00 00 00";
 
 type ApplyFn = unsafe extern "system" fn(*mut c_void, *const f32, *const f32, u8) -> bool;
 type MotionFn = unsafe extern "system" fn(*mut c_void, *mut f32, *mut f32);
@@ -111,6 +111,25 @@ pub fn resume_view_yaw(owner: usize, origin: u64) -> Option<f32> {
         _ => None,
     }
 }
+/// Clears the last on-foot offset (abnormal vehicle dismount edge: prevents stale crash tumble offsets from leaking).
+pub fn clear_last_offset() {
+    *LAST_OFFSET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+/// Set while off a vehicle that was left without an exit state (a crash or fall): the held view is the tumbling
+/// vehicle's, so the heading must not resume from it.
+static ABNORMAL_DISMOUNT: AtomicBool = AtomicBool::new(false);
+pub fn set_abnormal_dismount(abnormal: bool) {
+    ABNORMAL_DISMOUNT.store(abnormal, Ordering::Relaxed);
+}
+/// The live head yaw relative to the recenter base, for this tracking origin.
+unsafe fn head_yaw_for(origin: u64) -> Option<f32> {
+    let mut hp = super::camera_link::HeadPose::default();
+    if !super::xr_calls::acquire_frame_head(&mut hp) || !hp.valid || hp.origin_serial != origin {
+        return None;
+    }
+    let [x, y, z, w] = hp.ori;
+    cvr_body::roomscale::head_yaw(x, y, z, w)
+}
 /// Active room-turn offset for scene cameras: held resume offset if latched, otherwise last on-foot body offset.
 pub fn active_taken_offset(owner: usize, origin: u64) -> f32 {
     resume_offset(owner, origin).or_else(|| last_body_offset(owner, origin)).unwrap_or(0.0)
@@ -164,12 +183,21 @@ pub unsafe extern "C" fn cvr_body_heading_motion(provider: *mut c_void, position
     let r = [*rotation, *rotation.add(1), *rotation.add(2), *rotation.add(3)];
     let Some(native_turn) = yaw_of(&r) else { return };
     let mut resumed_from_view = false;
+    let abnormal = ABNORMAL_DISMOUNT.load(Ordering::Relaxed);
+    let abnormal_head = if abnormal { head_yaw_for(origin) } else { None };
     let offset = {
         let mut h = heading();
         let fresh = !h.matches(owner, origin);
         h.observe(owner, origin, before);
         if fresh {
-            if let Some(view_yaw) = resume_view_yaw(owner, origin) {
+            if abnormal {
+                // After a crash the body faces where the player's head does, not where the vehicle tumbled.
+                if let Some(head) = abnormal_head {
+                    h.resume_view(before - head);
+                } else if let Some(taken) = resume_offset(owner, origin) {
+                    h.resume_view(before - taken);
+                }
+            } else if let Some(view_yaw) = resume_view_yaw(owner, origin) {
                 h.resume_view(view_yaw);
                 resumed_from_view = true;
             } else if let Some(taken) = resume_offset(owner, origin) {

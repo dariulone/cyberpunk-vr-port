@@ -116,12 +116,32 @@ fn parse(text: &str) -> i32 {
 /// The first NVIDIA GPU's architecture (NvAPI_GPU_GetArchInfo), once; None without NVAPI.
 pub fn architecture() -> Option<u32> {
     static ARCH: OnceLock<Option<u32>> = OnceLock::new();
-    *ARCH.get_or_init(query_architecture)
+    if let Some(&arch) = ARCH.get() {
+        return arch;
+    }
+    match nvidia() {
+        Some(true) => *ARCH.get_or_init(query_architecture),
+        Some(false) => *ARCH.get_or_init(|| None),
+        // no device yet: asked again later, nothing latched
+        None => None,
+    }
+}
+/// Whether the game's adapter is NVIDIA's; an adapter whose vendor query fails counts as NVIDIA.
+#[cfg(all(feature = "rust-build", not(test)))]
+fn nvidia() -> Option<bool> {
+    if crate::device_creation::game_objects::game_device().is_null() {
+        return None;
+    }
+    Some(crate::single_pass::game_vendor().is_none_or(|v| v == 0x10DE))
+}
+#[cfg(not(all(feature = "rust-build", not(test))))]
+fn nvidia() -> Option<bool> {
+    Some(true)
 }
 
 #[cfg(not(test))]
 fn query_architecture() -> Option<u32> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExA, LOAD_LIBRARY_SEARCH_SYSTEM32};
     type QueryInterface = unsafe extern "C" fn(u32) -> *mut c_void;
     type Initialize = unsafe extern "C" fn() -> i32;
     type EnumGpus = unsafe extern "C" fn(*mut [*mut c_void; 64], *mut u32) -> i32;
@@ -139,7 +159,12 @@ fn query_architecture() -> Option<u32> {
     const GET_ARCH_INFO: u32 = 0xD826_5D24;
     // SAFETY: NVAPI's documented entry points, called with their own structures.
     unsafe {
-        let module = LoadLibraryA(c"nvapi64.dll".as_ptr() as *const u8);
+        // System32 only: a wrapper nvapi64.dll beside the game (fakenvapi, OptiScaler) is never taken.
+        let module = LoadLibraryExA(
+            c"nvapi64.dll".as_ptr() as *const u8,
+            core::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
         if module.is_null() {
             return None;
         }

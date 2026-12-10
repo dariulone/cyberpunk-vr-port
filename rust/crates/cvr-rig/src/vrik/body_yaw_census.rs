@@ -27,11 +27,11 @@ extern "C" {
     static mut CyberpunkVR_DebugYawWritesPlayer: u64;
 }
 
-/// movups [r15+1D0h],xmm0 / movss [r15+1E0h],xmm6
-const PATTERN: &[u8] = b"\x41\x0F\x11\x87\xD0\x01\x00\x00\xF3\x41\x0F\x11\xB7\xE0\x01\x00\x00";
-const MASK: &[u8] = b"xxxxxxxxxxxxxxxxx";
+/// 2.51 (0x223A975): movups [rsi+1D0h],xmm0 / movss [rsi+1E4h],xmm11
+const PATTERN: &[u8] = b"\x0F\x11\x86\xD0\x01\x00\x00\xF3\x44\x0F\x11\x9E\xE4\x01\x00\x00";
+const MASK: &[u8] = b"xxxxxxxxxxxxxxxx";
 /// Just the movups: the jmp is 5 and the rest is NOPs.
-const REPLACE: usize = 8;
+const REPLACE: usize = 7;
 
 static FREQ: AtomicI64 = AtomicI64::new(0);
 fn now_ms() -> f64 {
@@ -82,11 +82,11 @@ pub unsafe extern "C" fn OnBodyYawWriteCallback(state: *mut c_void) {
     cvr_body_yaw_follow_tick(z, w, pos.as_ptr());
 }
 
-/// The stub at `at`: the original movups, the register save, the call with rcx = r15, the restore, back past the site.
+/// The stub at `at`: the original movups, the register save, the call with rcx = rsi, the restore, back past the site.
 pub fn stub(at: usize, site: usize, callback: u64) -> Code {
     let mut c = Code::new(at);
-    c.bytes(&[0x41, 0x0F, 0x11, 0x87, 0xD0, 0x01, 0x00, 0x00]) // movups [r15+1D0h],xmm0
-        .volatile_call(4, &[0x4C, 0x89, 0xF9], callback) // rcx = r15
+    c.bytes(&[0x0F, 0x11, 0x86, 0xD0, 0x01, 0x00, 0x00]) // movups [rsi+1D0h],xmm0
+        .volatile_call(4, &[0x48, 0x89, 0xF1], callback) // rcx = rsi
         .jmp(site + REPLACE);
     c
 }

@@ -158,7 +158,7 @@ thread_local! {
 /// The engine's pool still holds the request's resource under its handle, in the shader-read state.
 fn native_source_still_readable(texture: &Texture) -> bool {
     let base = cvr_engine::code::image_base();
-    let Some(pool) = cvr_engine::code::read::<usize>(base + 0x3bcdca8) else {
+    let Some(pool) = cvr_engine::code::read::<usize>(base + 0x4fd3db8) else {
         return false;
     };
     if pool == 0 || texture.handle == 0 || texture.handle > 131072 {

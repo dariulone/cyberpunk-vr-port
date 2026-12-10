@@ -1,16 +1,17 @@
 //! NATIVE DYNAMIC TEXTURE CONSTRUCTION ORIGINS (formerly main's src/Natives/DynamicTextureOrigins.cpp, 730f5d78a):
 //! an optional diagnostic, off by default. The D3D creation counters and the resource census (resource_census.rs) see
 //! the lazy GPU allocation, whose stack reaches a generic VirtualWindow draw job; this observer records the earlier
-//! native factory call (game 2.5 RVA 0x5EA8A4: RCX the 16-byte output Handle, object and control; RDX the 24-byte
-//! descriptor -- width, height, mips, samples, format, flags, padding, backing; the output Handle returned) to name
-//! the caller that actually constructs a texture.
+//! native DynamicTexture constructor call (game 2.51 RVA 0x629190, where 2.5's 0x5EA8A4 factory was inlined into
+//! alloc 0x595B80 + ctor 0x629190 + handle wrap 0x2A0700: RCX the allocated DynamicTexture*, RDX the 24-byte
+//! descriptor -- width, height, mips, samples, format, flags, padding, backing; the constructed object returned) to
+//! name the caller that actually constructs a texture.
 //!
-//! The original runs first, before the publication lock; the observer copies the Handle's object and control and the
-//! object's ISerializable serial (+0x28) while the caller still owns it -- no AddRef, Release, native lifetime call or
-//! GPU allocation. Off, the detour forwards directly. Rows go to a ring of 1024 fixed 344-byte records the tools read
-//! across processes (tools/resource_census/dynamic_origins.py): writers serialize only the copy, an even sequence
-//! before and after it for readers. Installed at Boot 84, after MenuSurface and PhysicalOpticsSurface (83) validated
-//! the factory's own prologue; a failure sets this observer's status only.
+//! The original runs first, before the publication lock; the observer copies the constructed object pointer and its
+//! ISerializable serial (+0x28, written by the constructor) while the caller still owns it -- no AddRef, Release,
+//! native lifetime call or GPU allocation. Off, the detour forwards directly. Rows go to a ring of 1024 fixed 344-byte
+//! records the tools read across processes (tools/resource_census/dynamic_origins.py): writers serialize only the copy,
+//! an even sequence before and after it for readers. Installed at Boot 84, after MenuSurface and PhysicalOpticsSurface
+//! (83) validated the constructor's own prologue; a failure sets this observer's status only.
 #![allow(non_upper_case_globals, unsafe_op_in_unsafe_fn)]
 use core::cell::Cell;
 use core::ffi::c_void;
@@ -157,9 +158,10 @@ static WRITER: Writer<'static> = Writer::new(
     &CyberpunkVR_DynamicTextureOriginsOverwritten,
 );
 
-const FACTORY: usize = 0x5E_A8A4;
-const FACTORY_BYTES: &str = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48";
-type CreateFn = unsafe extern "C" fn(*mut Handle, *const Descriptor) -> *mut Handle;
+/// Game 2.51 DynamicTexture constructor (2.5's 0x5EA8A4 factory was inlined into alloc + ctor 0x629190 + handle wrap).
+const CTOR: usize = 0x62_9190;
+const CTOR_BYTES: &str = "45 33 C0 48 8D 05 F6 58 DE 03 48 89 01 B8 01 00";
+type CreateFn = unsafe extern "C" fn(*mut c_void, *const Descriptor) -> *mut c_void;
 static mut ORIGINAL: *mut c_void = core::ptr::null_mut();
 
 thread_local! {
@@ -167,7 +169,7 @@ thread_local! {
 }
 
 #[inline(never)]
-unsafe fn observe(output: *mut Handle, descriptor: *const Descriptor, caller: u64) -> *mut Handle {
+unsafe fn observe(object: *mut c_void, descriptor: *const Descriptor, caller: u64) -> *mut c_void {
     CyberpunkVR_DynamicTextureOriginsInFlight.fetch_add(1, Relaxed);
     struct Flight;
     impl Drop for Flight {
@@ -183,7 +185,7 @@ unsafe fn observe(output: *mut Handle, descriptor: *const Descriptor, caller: u6
     // SAFETY: the trampoline MinHook wrote before the detour was enabled; the caller's arguments.
     let result = unsafe {
         let original: CreateFn = core::mem::transmute(core::ptr::read_volatile(&raw const ORIGINAL));
-        original(output, descriptor)
+        original(object, descriptor)
     };
     CyberpunkVR_DynamicTextureOriginsObserved.fetch_add(1, Relaxed);
     if RECORDING.with(Cell::get) {
@@ -199,17 +201,16 @@ unsafe fn observe(output: *mut Handle, descriptor: *const Descriptor, caller: u6
     if !descriptor.is_null() {
         row.flags |= 1;
     }
-    // SAFETY: the caller's output Handle, filled by the factory.
-    if let Some(h) = unsafe { output.as_ref() } {
-        row.object = h.object as u64;
-        row.control = h.control as u64;
+    if !object.is_null() {
+        row.object = object as u64;
+        row.control = 0;
         row.flags |= 2;
     }
-    if result == output {
+    if result == object {
         row.flags |= 4;
     }
     if row.object != 0 {
-        // ISerializable's process-unique serial; the returned Handle still the caller's, no AddRef needed
+        // ISerializable's process-unique serial, written by the constructor at +0x28; no AddRef needed.
         if let Some(serial) = cvr_engine::code::read::<u64>(row.object as usize + 0x28) {
             row.object_serial = serial;
             row.flags |= 8;
@@ -244,16 +245,16 @@ fn return_address() -> u64 {
     }
 }
 
-unsafe extern "C" fn create(output: *mut Handle, descriptor: *const Descriptor) -> *mut Handle {
+unsafe extern "C" fn create(object: *mut c_void, descriptor: *const Descriptor) -> *mut c_void {
     if CyberpunkVR_DynamicTextureOriginsEnable.load(Relaxed) == 0 {
         let original: CreateFn = core::mem::transmute(core::ptr::read_volatile(&raw const ORIGINAL));
-        return original(output, descriptor);
+        return original(object, descriptor);
     }
     let caller = return_address();
-    observe(output, descriptor, caller)
+    observe(object, descriptor, caller)
 }
 
-/// Installed from the hook table (Boot, 84): the supported build without a forced override, the factory's verified
+/// Installed from the hook table (Boot, 84): the supported build without a forced override, the constructor's verified
 /// prologue, then the detour. Its failures set its own status only.
 #[no_mangle]
 pub extern "C" fn cvr_hook_dynamic_texture_origins_install() -> bool {
@@ -264,7 +265,7 @@ pub extern "C" fn cvr_hook_dynamic_texture_origins_install() -> bool {
         return false;
     }
     let base = image_base();
-    if base == 0 || !Pattern::parse(FACTORY_BYTES).is_some_and(|p| expect(base + FACTORY, &p)) {
+    if base == 0 || !Pattern::parse(CTOR_BYTES).is_some_and(|p| expect(base + CTOR, &p)) {
         status.store(3, Relaxed);
         return false;
     }
@@ -274,14 +275,14 @@ pub extern "C" fn cvr_hook_dynamic_texture_origins_install() -> bool {
     // SAFETY: written before the detour is enabled, read only by the tools.
     unsafe { core::ptr::write_volatile(&raw mut CyberpunkVR_DynamicTextureOriginsQpcFrequency, frequency as u64) };
     let detour = cvr_engine::hooks::Detour {
-        name: "DynamicTextureFactory",
-        target: FACTORY,
+        name: "DynamicTextureCtor",
+        target: CTOR,
         absolute: false,
         detour: create as *const c_void,
         original: &raw mut ORIGINAL,
-        expect: Some(FACTORY_BYTES),
+        expect: Some(CTOR_BYTES),
     };
-    // SAFETY: the detour has the factory's signature and reads its trampoline from ORIGINAL.
+    // SAFETY: the detour has the constructor's signature and reads its trampoline from ORIGINAL.
     match unsafe { cvr_engine::hooks::install_chain("dynamic-texture-origins", &[detour]) } {
         Ok(()) => {
             status.store(1, Relaxed);

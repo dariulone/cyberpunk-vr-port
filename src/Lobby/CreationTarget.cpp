@@ -9,7 +9,7 @@
 // puppet the system holds as a weak handle at +0x108 (sub_142D89F94 locks it, then puts the option's appearance
 // parts on that entity through the appearance system). The preview puppet the new game's screens spawn
 // (gameuiCharacterCreationPuppetPreviewGameController) sits there, out of the world's sight. Checked live: the
-// system's vtable at RVA 0x36B6280, the preview NPCPuppet at +0x108.
+// system's vtable at RVA 0x494EAB0, the preview NPCPuppet at +0x108.
 #include "Natives/NativeFunctions.hpp"
 #include <RED4ext/RED4ext.hpp>
 #include <RED4ext/Scripting/Utils.hpp>
@@ -20,7 +20,7 @@
 extern void Log(const char*, ...);
 
 namespace {
-constexpr uintptr_t kSystemVtable = 0x36B6280;  // gameuiCharacterCustomizationSystem
+constexpr uintptr_t kSystemVtable = 0x494EAB0;  // gameuiCharacterCustomizationSystem
 constexpr size_t kTarget = 0x108;               // WeakHandle: the puppet the options go onto
 
 RED4ext::WeakHandle<RED4ext::ISerializable> g_gameTarget;

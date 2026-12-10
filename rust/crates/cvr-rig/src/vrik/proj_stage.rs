@@ -18,11 +18,11 @@ extern "C" {
     static mut g_projStagePatched: bool;
 }
 
-const SITE_RVA: usize = 0x5FBD37; // 2.31: 0x127970
-const EXPECTED: [u8; 24] = [
-    0xF3, 0x0F, 0x10, 0xA2, 0x80, 0x00, 0x00, 0x00, // movss xmm4,[rdx+80h]
-    0xF3, 0x0F, 0x10, 0xAA, 0x84, 0x00, 0x00, 0x00, // movss xmm5,[rdx+84h]
-    0xF3, 0x0F, 0x10, 0xB2, 0x88, 0x00, 0x00, 0x00, // movss xmm6,[rdx+88h]
+const SITE_RVA: usize = 0x23E9410; // 2.5: 0x5FBD37, 2.31: 0x425A160
+const EXPECTED: [u8; 15] = [
+    0xF3, 0x0F, 0x10, 0x6B, 0x2C, // movss xmm5,[rbx+2Ch]  (src+80h; rbx = src + 0x54)
+    0xF3, 0x0F, 0x10, 0x73, 0x30, // movss xmm6,[rbx+30h]  (src+84h)
+    0xF3, 0x0F, 0x10, 0x7B, 0x34, // movss xmm7,[rbx+34h]  (src+88h)
 ];
 
 #[no_mangle]
@@ -58,25 +58,17 @@ pub unsafe extern "C" fn OnProjStageCallback(src: *const c_void) {
 
 fn stub(at: usize, back: usize, callback: u64) -> Code {
     let mut c = Code::new(at);
-    c.bytes(&[0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, 0x55]);
-    c.bytes(&[
-        0x48, 0x83, 0xEC, 0x40, 0x0F, 0x11, 0x04, 0x24, 0x0F, 0x11, 0x4C, 0x24, 0x10, 0x0F, 0x11, 0x54, 0x24, 0x20, 0x0F, 0x11, 0x5C, 0x24, 0x30,
-    ]);
-    c.bytes(&[0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x20]);
-    c.bytes(&[0x48, 0x89, 0xD1]); // mov rcx,rdx (the source struct)
-    c.mov_rax(callback).bytes(&[0xFF, 0xD0]);
-    c.bytes(&[0x48, 0x89, 0xEC]);
-    c.bytes(&[
-        0x0F, 0x10, 0x04, 0x24, 0x0F, 0x10, 0x4C, 0x24, 0x10, 0x0F, 0x10, 0x54, 0x24, 0x20, 0x0F, 0x10, 0x5C, 0x24, 0x30, 0x48, 0x83, 0xC4, 0x40,
-    ]);
-    c.bytes(&[0x5D, 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
-    c.bytes(&EXPECTED); // the original loads
-                        // xmm4 and xmm5 from the globals (xmm6 stays the source's +88h)
-                        // The addresses of the C++ half's globals, for the stub to read.
+    // Save xmm0..xmm4 (xmm4 is live across 0x23E9410 in 2.51); rcx = rbx - 0x54 (the source struct).
+    c.volatile_call(5, &[0x48, 0x8D, 0x4B, 0xAC], callback);
+    c.bytes(&EXPECTED); // the original loads into xmm5, xmm6, xmm7
+    // xmm5 and xmm6 from the globals (xmm7 stays the source's +88h), preserving rax.
     let (fov, aspect) = (core::ptr::addr_of!(g_projStageFov) as u64, core::ptr::addr_of!(g_projStageAspect) as u64);
-    c.mov_rax(fov).bytes(&[0xF3, 0x0F, 0x10, 0x20]); // movss xmm4,[rax]
-    c.mov_rax(aspect).bytes(&[0xF3, 0x0F, 0x10, 0x28]); // movss xmm5,[rax]
-    c.jmp(back);
+    c.bytes(&[0x50]) // push rax
+        .mov_rax(fov)
+        .bytes(&[0xF3, 0x0F, 0x10, 0x28]) // movss xmm5,[rax]
+        .mov_rax(aspect)
+        .bytes(&[0xF3, 0x0F, 0x10, 0x30, 0x58]) // movss xmm6,[rax] / pop rax
+        .jmp(back);
     c
 }
 
@@ -84,13 +76,13 @@ fn stub(at: usize, back: usize, callback: u64) -> Code {
 #[no_mangle]
 pub unsafe extern "C" fn cvr_hook_proj_stage_install() -> bool {
     let found = rva(SITE_RVA);
-    let mut bytes = [0u8; 24];
+    let mut bytes = [0u8; 15];
     if !read_bytes(found, &mut bytes) || bytes != EXPECTED {
         return false;
     }
     let Some(tramp) = allocate(found, 512) else { return false };
     let code = stub(tramp, found + EXPECTED.len(), OnProjStageCallback as *const () as u64);
-    // SAFETY: fresh arena memory, then a site whose 24 bytes the stub reproduces.
+    // SAFETY: fresh arena memory, then a site whose 15 bytes the stub reproduces.
     code.commit();
     patch_jump(found, EXPECTED.len(), tramp);
     true

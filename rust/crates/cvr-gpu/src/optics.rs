@@ -72,12 +72,12 @@ fn load(file: &str) -> Vec<u8> {
 }
 static GLASS_SHADERS: [ShaderFile; 2] = [
     ShaderFile::new(
-        0x6495_67EB_5A03_9A01,
-        "CyberpunkVR_ScopeGlass_649567EB5A039A01.dxil",
+        0xB4D6_A890_CEFE_B6E6,
+        "CyberpunkVR_ScopeGlass_B4D6A890CEFEB6E6.dxil",
     ),
     ShaderFile::new(
-        0x372E_EC30_C414_B67A,
-        "CyberpunkVR_ScopeGlass_372EEC30C414B67A.dxil",
+        0xD944_4136_EBDC_3DD1,
+        "CyberpunkVR_ScopeGlass_D9444136EBDC3DD1.dxil",
     ),
 ];
 /// The auxiliary shaders as files, by `cvr_optics_shader`'s kind: the DXIL DXC made from src/Shaders/*.hlsl, read

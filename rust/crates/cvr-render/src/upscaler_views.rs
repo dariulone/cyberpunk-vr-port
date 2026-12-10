@@ -757,7 +757,7 @@ unsafe extern "C" fn note_providers(manager: *mut c_void, _: *mut c_void, _: *mu
     true
 }
 
-/// sub_142287A20's detour: the FidelityFX API's upscaler providers (+0x90 "2.x", +0x98 "3.x", +0xA0 "4.x", -1 when
+/// sub_143469770's detour: the FidelityFX API's upscaler providers (+0x90 "2.x", +0x98 "3.x", +0xA0 "4.x", -1 when
 /// absent) logged, and with cvr_simulate_fsr4.txt (TEST ONLY) the 3.x provider put in the 4.x slot, so any GPU runs
 /// the FSR 4 path with FSR 3.1 shaders.
 ///

@@ -1026,7 +1026,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -1163,7 +1163,7 @@
                         "HandleId": "44",
                         "Data": {
                           "$type": "CEvaluatorFloatConst",
-                          "value": 0.100000001
+                          "value": 0.028
                         }
                       },
                       "seed": 0
@@ -1408,7 +1408,7 @@
                         "initializerSetMask": "545390672",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -1505,7 +1505,7 @@
                       "data": {
                         "BufferId": "5",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAM3MzD3NzMw9AgAcAAAAAADNzMy9AAAAAAAAAADNzMy9AAAAAAAAAAACABQAPgrXPSlcDz4pXA8+MzMzPgACABwAAAAAAM3MTD4AAAAAAAAAAM3MTD4AAAAAAAIAHAAAAIA/AACAPwAAgD8AAAAAAAAAAAAAAAACABQAzczMPgAAoEAAAMA/AACgQQIADAAAAAAAAAAAAAA="
+                        "Bytes": "AgAMAEJg5TxCYOU8AgAcAAAAAADNzMy9AAAAAAAAAADNzMy9AAAAAAAAAAACABQAPgrXPSlcDz4pXA8+MzMzPgACABwAAAAAAM3MTD4AAAAAAAAAAM3MTD4AAAAAAAIAHAAAAIA/AACAPwAAgD8AAAAAAAAAAAAAAAACABQAzczMPgAAoEAAAMA/AACgQQIADAAAAAAAAAAAAAA="
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -1560,7 +1560,7 @@
                 "initialParticleCount": 0,
                 "internalPriority": 0,
                 "isEnabled": 1,
-                "keepSimulationLocal": 1,
+                "keepSimulationLocal": 0,
                 "killOnCollision": 0,
                 "lightingMipBias": 0,
                 "localMaterialInstance": {
@@ -1701,8 +1701,8 @@
                         "HandleId": "63",
                         "Data": {
                           "$type": "CEvaluatorFloatRandomUniform",
-                          "max": 0.100000001,
-                          "min": 0.0500000007
+                          "max": 0.03,
+                          "min": 0.022
                         }
                       },
                       "seed": 0
@@ -2150,7 +2150,7 @@
                         "initializerSetMask": "553779744",
                         "initialParticleCount": 0,
                         "internalPriority": 0,
-                        "keepSimulationLocal": 1,
+                        "keepSimulationLocal": 0,
                         "killOnCollision": 0,
                         "lightingMipBias": 0,
                         "lods": [
@@ -2247,7 +2247,7 @@
                       "data": {
                         "BufferId": "8",
                         "Flags": 4063232,
-                        "Bytes": "AgAMAM3MTD3NzMw9AgAMAAAAAAAAAIA/AgAUABovXT4aL10+cT2KPnE9ij4BAgAcAAAAAL8AALBAAAAAvwAAAD8AAARCAAAAPwAQAMQA8iSBP/IkgT/yJIE/Hb1CPx29Qj8dvUI/TY7wPk2O8D5NjvA+YIdPPmCHTz5gh08+4sokO+LKJDviyiQ78rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu6EABEABbefT+cGXw/95Z1P2/vaj8Lu1w/zZFLP8ELOD/pwCI/R0kMP8p56j6UZ7w+74uPPtAtSj414vg9LAdhPQAAAAAQAMQAAACAP3x7fz98e38/AACAP++Yfz/vmH8/AACAP2K2fz9itn8/AACAP9TTfz/U038/AACAP0fxfz9H8X8/kshzP5LIcz+SyHM/tVlbP7VZWz+1WVs/2epCP9nqQj/Z6kI//HsqP/x7Kj/8eyo/Hw0SPx8NEj8fDRI/hzzzPoc88z6HPPM+zl7CPs5ewj7OXsI+FIGRPhSBkT4UgZE+tUZBPrVGQT61RkE+jRa/PY0Wvz2NFr89iIMEO4iDBDuIgwQ7EACEAOF9/T7hff0+oSQbP6EkGz/xJDg/8SQ4P5l3UD+Zd1A/mPVjP5j1Yz/yd3I/8ndyP6jXez+o13s/ue1/P7ntfz8AAIA/AACAPwAAgD8AAIA/AACAPwAAgD8AAIA/AACAPwAAgD8AAIA/AACAPwAAgD8AAIA/AACAPwAAgD8AAIA/AgAMAAAAoEEAAKBBAA=="
+                        "Bytes": "AgAMAFg5tDyPwvU8AgAMAAAAAAAAAIA/AgAUABovXT4aL10+cT2KPnE9ij4BAgAcAAAAAL8AALBAAAAAvwAAAD8AAARCAAAAPwAQAMQA8iSBP/IkgT/yJIE/Hb1CPx29Qj8dvUI/TY7wPk2O8D5NjvA+YIdPPmCHTz5gh08+4sokO+LKJDviyiQ78rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu68rG7uvKxu7rysbu6EABEABbefT+cGXw/95Z1P2/vaj8Lu1w/zZFLP8ELOD/pwCI/R0kMP8p56j6UZ7w+74uPPtAtSj414vg9LAdhPQAAAAAQAMQAAACAP3x7fz98e38/AACAP++Yfz/vmH8/AACAP2K2fz9itn8/AACAP9TTfz/U038/AACAP0fxfz9H8X8/kshzP5LIcz+SyHM/tVlbP7VZWz+1WVs/2epCP9nqQj/Z6kI//HsqP/x7Kj/8eyo/Hw0SPx8NEj8fDRI/hzzzPoc88z6HPPM+zl7CPs5ewj7OXsI+FIGRPhSBkT4UgZE+tUZBPrVGQT61RkE+jRa/PY0Wvz2NFr89iIMEO4iDBDuIgwQ7EACEAOF9/T7hff0+oSQbP6EkGz/xJDg/8SQ4P5l3UD+Zd1A/mPVjP5j1Yz/yd3I/8ndyP6jXez+o13s/ue1/P7ntfz8AAIA/AACAPwAAgD8AAIA/AACAPwAAgD8AAIA/AACAPwAAgD8AAIA/AACAPwAAgD8AAIA/AACAPwAAgD8AAIA/AgAMAAAAoEEAAKBBAA=="
                       },
                       "eventFrequency": 1,
                       "eventGenerate": {
@@ -3342,7 +3342,7 @@
                     ],
                     "emitterDelaySettings": {
                       "$type": "EmitterDelaySettings",
-                      "emitterDelay": 0.100000001,
+                      "emitterDelay": 0,
                       "emitterDelayLow": 0,
                       "useEmitterDelayOnce": 0,
                       "useEmitterDelayRange": 0
@@ -3977,7 +3977,7 @@
                             ],
                             "emitterDelaySettings": {
                               "$type": "rendEmitterDelaySettings",
-                              "emitterDelay": 0.100000001,
+                              "emitterDelay": 0,
                               "emitterDelayLow": 0,
                               "useEmitterDelayOnce": 0,
                               "useEmitterDelayRange": 0
@@ -4248,7 +4248,7 @@
                     ],
                     "emitterDelaySettings": {
                       "$type": "EmitterDelaySettings",
-                      "emitterDelay": 0.100000001,
+                      "emitterDelay": 0,
                       "emitterDelayLow": 0,
                       "useEmitterDelayOnce": 0,
                       "useEmitterDelayRange": 0
@@ -4883,7 +4883,7 @@
                             ],
                             "emitterDelaySettings": {
                               "$type": "rendEmitterDelaySettings",
-                              "emitterDelay": 0.100000001,
+                              "emitterDelay": 0,
                               "emitterDelayLow": 0,
                               "useEmitterDelayOnce": 0,
                               "useEmitterDelayRange": 0
@@ -5154,7 +5154,7 @@
                     ],
                     "emitterDelaySettings": {
                       "$type": "EmitterDelaySettings",
-                      "emitterDelay": 0.100000001,
+                      "emitterDelay": 0,
                       "emitterDelayLow": 0,
                       "useEmitterDelayOnce": 0,
                       "useEmitterDelayRange": 0
@@ -5821,7 +5821,7 @@
                             ],
                             "emitterDelaySettings": {
                               "$type": "rendEmitterDelaySettings",
-                              "emitterDelay": 0.100000001,
+                              "emitterDelay": 0,
                               "emitterDelayLow": 0,
                               "useEmitterDelayOnce": 0,
                               "useEmitterDelayRange": 0
@@ -6085,7 +6085,7 @@
                     "burstList": [],
                     "emitterDelaySettings": {
                       "$type": "EmitterDelaySettings",
-                      "emitterDelay": 0.100000001,
+                      "emitterDelay": 0,
                       "emitterDelayLow": 0,
                       "useEmitterDelayOnce": 0,
                       "useEmitterDelayRange": 0
@@ -6717,7 +6717,7 @@
                             "burstList": [],
                             "emitterDelaySettings": {
                               "$type": "rendEmitterDelaySettings",
-                              "emitterDelay": 0.100000001,
+                              "emitterDelay": 0,
                               "emitterDelayLow": 0,
                               "useEmitterDelayOnce": 0,
                               "useEmitterDelayRange": 0

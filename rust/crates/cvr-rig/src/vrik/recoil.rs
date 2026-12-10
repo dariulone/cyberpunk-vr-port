@@ -164,16 +164,17 @@ pub unsafe fn update_posture(
     }
 
     // Horizontal view basis (+Y fwd, +X right, +Z up) anchored at real HMD eye origin `view_pos_m`.
-    // Clavicle / cheek-weld shoulder pocket sits ~15 cm lateral, ~4 cm behind eyes, ~14 cm below eye line.
+    // Clavicle / cheek-weld shoulder pocket sits ~15 cm lateral, ~4 cm behind eyes, ~14 cm below eye line (body-scaled).
+    let ws = super::camera_math::cvr_camera_world_scale();
     let fh_len = sqrt(view_fwd[0] * view_fwd[0] + view_fwd[1] * view_fwd[1]);
     let (fx, fy) = if fh_len > 1e-5 { (view_fwd[0] / fh_len, view_fwd[1] / fh_len) } else { (0.0, 1.0) };
     let (rx, ry) = (fy, -fx);
     let side_sign = if left_hand { -1.0f32 } else { 1.0f32 };
     let wpn_up = quat_rot(&gun_rot, [0.0, 0.0, 1.0]);
     let pocket = [
-        view_pos_m[0] + rx * (side_sign * 0.15) - fx * 0.04,
-        view_pos_m[1] + ry * (side_sign * 0.15) - fy * 0.04,
-        view_pos_m[2] - 0.14,
+        view_pos_m[0] + (rx * (side_sign * 0.15) - fx * 0.04) * ws,
+        view_pos_m[1] + (ry * (side_sign * 0.15) - fy * 0.04) * ws,
+        view_pos_m[2] - 0.14 * ws,
     ];
     let butt = [
         target[0] - wpn_fwd[0] * wpn.stock_len_m - wpn_up[0] * 0.03,
@@ -188,9 +189,9 @@ pub unsafe fn update_posture(
 
     let was = STOCKED.load(Ordering::Relaxed);
     let now_stocked = if was {
-        dist < 0.32 && fwd_gap < 0.26 && dz.abs() < 0.24
+        dist < 0.32 * ws && fwd_gap < 0.26 * ws && dz.abs() < 0.24 * ws
     } else {
-        dist < 0.26 && fwd_gap < 0.20 && dz.abs() < 0.19
+        dist < 0.26 * ws && fwd_gap < 0.20 * ws && dz.abs() < 0.19 * ws
     };
     STOCKED.store(now_stocked, Ordering::Relaxed);
 }
@@ -333,6 +334,11 @@ pub unsafe extern "C" fn RecoilTick() {
         }
         let att_scale = f32::from_bits(ATTACHMENT_SCALE[side].load(Ordering::Relaxed));
         let scale = user_scale * att_scale;
+        // Advance prior recoil across the elapsed frame interval before injecting newly arrived shots:
+        // `dt` elapsed before the new shot fired, so stepping after `add_shot` pitches the barrel up
+        // by a full frame on the shot/tracer frame itself. Stepping first keeps the barrel level with
+        // the outgoing tracer on the shot frame, then kicks upward on the immediately following frame.
+        SIM[side].step(dt, &wpn, mode, if side == 1 { posture } else { 1.0 });
         let shots = PENDING_SHOTS[side];
         if shots != 0 {
             for _ in 0..shots.min(4) {
@@ -340,7 +346,6 @@ pub unsafe extern "C" fn RecoilTick() {
             }
             PENDING_SHOTS[side] = 0;
         }
-        SIM[side].step(dt, &wpn, mode, if side == 1 { posture } else { 1.0 });
     }
 
     CyberpunkVR_DebugRecoilClimbDeg = SIM[1].pitch_deg();

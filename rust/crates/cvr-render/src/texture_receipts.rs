@@ -284,26 +284,26 @@ pub fn fixed_compatible() -> bool {
     static COMPATIBLE: OnceLock<bool> = OnceLock::new();
     *COMPATIBLE.get_or_init(|| {
         const EXPECTED: [(u64, usize, u64); 20] = [
-            (0x346f24, 771, 0x51ba1810b87b452e),
-            (0x5ea284, 196, 0x511481cf9505a352),
-            (0x625a58, 834, 0x3e4654fab947d49f),
-            (0x347f74, 687, 0x0eaa63353e6cd86c),
+            (0x38f4fd0, 771, 0x51ba1810b87b452e),
+            (0x352ef80, 196, 0x511481cf9505a352),
+            (0x354a9e0, 834, 0x3e4654fab947d49f),
+            (0x38f3040, 687, 0x0eaa63353e6cd86c),
             (0x3490f4, 98, 0xaf5dd974e8f5ed23),
-            (0x346374, 1076, 0x36978fd0f3168dce),
-            (0x342f48, 1188, 0xadfee15f3177a181),
-            (0x3e5d54, 1789, 0x63d0eefeac6254d8),
+            (0x38f38b0, 1076, 0x36978fd0f3168dce),
+            (0x390d3a0, 1188, 0xadfee15f3177a181),
+            (0x38ed460, 1789, 0x63d0eefeac6254d8),
             (0x3e8a9c, 55, 0xc10a06ab43ea88f1),
-            (0x3e7b90, 180, 0x22067cf1c84d3113),
-            (0x5b3da8, 641, 0x5e94d16a5dbeca40),
+            (0x390da20, 180, 0x22067cf1c84d3113),
+            (0x38ef7c0, 641, 0x5e94d16a5dbeca40),
             (0x5b4110, 77, 0x9e7d6243f6f033c4),
-            (0x22ef830, 1470, 0x3541631d8d75a2e6),
-            (0x3e1020, 682, 0x898f20179715110f),
-            (0x3e47e8, 371, 0x936d5b6c41cb0a2e),
-            (0x3e12cc, 148, 0xa99eac2c327a1a01),
+            (0x38f0310, 1470, 0x3541631d8d75a2e6),
+            (0x38ebc20, 682, 0x898f20179715110f),
+            (0x38eec10, 371, 0x936d5b6c41cb0a2e),
+            (0x38eb760, 148, 0xa99eac2c327a1a01),
             (0x3e1abc, 97, 0xf0a1f30d3afc8031),
             // 2.5 rewrite of 2.31 sub_14021EB24 (8 call sites agree), not re-audited.
-            (0x22F09C0, 0x3F, 0x0000000000000000),
-            (0x34b588, 346, 0x6e1062b700b72556),
+            (0x38F8060, 0x3F, 0x0000000000000000),
+            (0x38f5410, 346, 0x6e1062b700b72556),
             (0x34c16c, 438, 0xf20d07f3c00d184f),
         ];
         let base = game();
@@ -325,7 +325,7 @@ pub fn native_queue(registry: u64, queue: Option<&ID3D12CommandQueue>, upload: b
     let Some(queue) = queue else { return false };
     registry != 0
         && registry <= u64::MAX - offset - 8
-        && read_value::<u64>(game() + 0x3bcdca8) == Some(registry)
+        && read_value::<u64>(game() + 0x4fd3db8) == Some(registry)
         && read_value::<u64>(registry + offset) == Some(queue.as_raw() as u64)
         && queue_type(queue)
             == if upload {
@@ -343,7 +343,7 @@ fn initial_uploader(list: *mut c_void) -> Option<(u64, ID3D12CommandQueue)> {
     if list_type(list) != Some(D3D12_COMMAND_LIST_TYPE_COPY) || !fixed_compatible() {
         return None;
     }
-    let registry = read_value::<u64>(game() + 0x3bcdca8)?;
+    let registry = read_value::<u64>(game() + 0x4fd3db8)?;
     if registry == 0 || registry > u64::MAX - 0x1410638 {
         return None;
     }

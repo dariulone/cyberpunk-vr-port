@@ -800,7 +800,7 @@ pub extern "C" fn cvr_grading_grid_note(src: *const c_void, vrcam: bool) {
 const WIDE_HEAD: usize = 64;
 /// The temporal detector's window: the first 128 floats of each block.
 const T_FIELDS: usize = 128;
-const RENDERER_GLOBAL_RVA: usize = 0x3BB_CAE8;
+const RENDERER_GLOBAL_RVA: usize = 0x4FC_2BE0;
 struct WideRow {
     node: u32,
     size: u32,

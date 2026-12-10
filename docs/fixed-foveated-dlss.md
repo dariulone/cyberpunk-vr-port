@@ -53,7 +53,7 @@ covers the full frame; select Off to bypass all private processing overhead.
 
 Settings in `vrport.ini`:
 
-- `xr_foveated_dlss=0`: Off/Quality/Balanced/Performance = 0/1/2/3.
+- `xr_foveated_dlss=0`: Off/Quality/Balanced/Performance/Ultra Performance = 0/1/2/3/4.
 - `xr_foveated_width=70.00`: central width percentage.
 - `xr_foveated_height=65.00`: central height percentage.
 - `xr_foveated_boundary=0`: diagnostic border.

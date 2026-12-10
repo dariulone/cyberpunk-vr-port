@@ -73,7 +73,7 @@ extern "C" {
     fn cvr_pose_node_current(out: *mut c_void);
     fn cvr_capture_rtv_resource_lookup(handle: usize) -> *mut c_void;
     static CyberpunkVR_InteractionAnchor: i32;
-    static CyberpunkVR_HudClearance: i32;
+    static CyberpunkVR_HudClearance: core::sync::atomic::AtomicI32;
     static CyberpunkVR_HudClearanceGrow: f32;
     static CyberpunkVR_HudClearanceHands: i32;
     static CyberpunkVR_HudClearanceHandsScale: f32;
@@ -133,7 +133,7 @@ fn settings() -> place::Settings {
         fov: lc!(xrHudFov),
         distance: lc!(xrHudDistance),
         interaction_anchor: read(&raw const CyberpunkVR_InteractionAnchor) != 0,
-        clearance: read(&raw const CyberpunkVR_HudClearance) != 0,
+        clearance: unsafe { CyberpunkVR_HudClearance.load(core::sync::atomic::Ordering::Relaxed) } != 0,
         clearance_grow: read(&raw const CyberpunkVR_HudClearanceGrow),
         clearance_hands: !cvr_xr::hud_natives::hud_preview() && read(&raw const CyberpunkVR_HudClearanceHands) != 0,
         clearance_hands_scale: read(&raw const CyberpunkVR_HudClearanceHandsScale),
@@ -155,6 +155,17 @@ fn canvas_size(f: &CanvasFrame) -> (u32, u32) {
     })
 }
 
+/// A game-metre depth in tracking metres: the eyes' separation is scaled by the world, IPD and stereo scales, so
+/// a surface's stereo depth is its game depth over them. 0 (none) and the far sentinel pass through.
+fn to_tracking_depth(depth: f32) -> f32 {
+    if !(depth > 0.0 && depth < 99.0) {
+        return depth;
+    }
+    let positive = |s: f32| if s > 0.0 { s } else { 1.0 };
+    let scale = cvr_camera::world_scale::world_scale(lc!(xrWorldScale)) * positive(lc!(xrIpdScale)) * positive(lc!(xrStereoScale));
+    depth / scale.clamp(0.25, 4.0)
+}
+
 /// The frame's panels placed against `head` (the pose the picture is drawn for, or seen at), and each channel's game
 /// slots told whether the panel carries it. `finished`: only canvases the game's queue is done with (a reader on
 /// another queue).
@@ -174,8 +185,8 @@ fn plan(head: &xr::Posef, finished: bool) -> Plan {
         time_ns: (cvr_xr::tracking::now_ms() * 1.0e6) as i64,
         body_yaw,
         gaze_y: cvr_xr::gaze::read().0,
-        interaction_depth: cvr_xr::hud_natives::interaction_target_depth(tick),
-        clearance: cvr_xr::hud_natives::clearance_published(tick),
+        interaction_depth: to_tracking_depth(cvr_xr::hud_natives::interaction_target_depth(tick)),
+        clearance: to_tracking_depth(cvr_xr::hud_natives::clearance_published(tick)),
         hands: core::array::from_fn(|h| {
             let mut hand = cvr_xr::tracking::HeadPose::EMPTY;
             // SAFETY: a local pose.
@@ -245,7 +256,7 @@ fn map_panel(out: &mut Plan, frame: &place::Frame, canvas: Arc<CanvasFrame>, mai
         return false;
     }
     let panel = if projected {
-        Some(place::projected_map(anchor.orientation, anchor.position, anchor.bike, canvas.windshield_split))
+        Some(place::projected_map(anchor.orientation, anchor.position, anchor.bike, canvas.windshield_split, anchor.world_scale))
     } else {
         main.map(|m| m.part(canvas.hud_rect))
     };
@@ -380,7 +391,7 @@ fn note_site(site: i32) {
 // ---- the engine's list
 
 /// The frame's last render node, which draws the composed frame into the back buffer.
-const FINAL_2D_NODE: u32 = 0x41_72C8;
+const FINAL_2D_NODE: u32 = 0x33F_97F0;
 const BUFFERS: usize = 4;
 /// The swapchain's buffers as the last Present knew them, and what the frame in each was given (HANDLED | MAIN_SHOWN).
 static BACK: [AtomicUsize; BUFFERS] = [const { AtomicUsize::new(0) }; BUFFERS];

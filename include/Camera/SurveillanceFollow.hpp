@@ -54,9 +54,10 @@ public:
         if(!source||!entity||!origin||!std::isfinite(head.yaw+head.pitch+nativeYaw+ownerYaw+manualYaw+nativePitch+manualPitch)) {
             Reset();return {};
         }
-        if(!valid_||source_!=source||entity_!=entity||origin_!=origin||now<stamp_||now-stamp_>500) {
+        const bool fresh=!valid_||source_!=source||entity_!=entity||origin_!=origin||now<stamp_||now-stamp_>500;
+        if(fresh) {
             source_=source;entity_=entity;origin_=origin;
-            localYaw_=SurveillanceWrap(nativeYaw-ownerYaw);valid_=true;headReady_=false;
+            localYaw_=SurveillanceWrap(nativeYaw-ownerYaw);lastOwnerYaw_=ownerYaw;valid_=true;headReady_=false;
             alignmentPending_=alignView;
         }
         // Manual input remains native. It adjusts the view base independently
@@ -64,15 +65,28 @@ public:
         if(enabled)localYaw_=SurveillanceWrap(localYaw_+manualYaw);
         SurveillanceAngles delta{};
         if(enabled && alignmentPending_) {
-            // The sniper fires along its physical barrel. Match the rendered
+            // The sniper/turret fires along its physical barrel. Match the rendered
             // base+HMD on acquisition before continuing with ordinary deltas.
             delta={SurveillanceWrap(ownerYaw+localYaw_+head.yaw-nativeYaw-manualYaw),
                    head.pitch-nativePitch-manualPitch};
+            lastOwnerYaw_=ownerYaw;
             alignmentPending_=false;
         } else if(enabled && headReady_ && now>=stamp_ && now-stamp_<=250) {
             delta={SurveillanceWrap(head.yaw-last_.yaw),head.pitch-last_.pitch};
             // A tracking discontinuity must not slam the motor through a turn.
             if(std::abs(delta.yaw)>SurveillancePi*.5f || std::abs(delta.pitch)>SurveillancePi*.5f)delta={};
+            const float ownerDelta=SurveillanceWrap(ownerYaw-lastOwnerYaw_);
+            if(std::abs(ownerDelta)<=SurveillancePi*.5f)delta.yaw+=ownerDelta;
+            lastOwnerYaw_=ownerYaw;
+        } else if(enabled) {
+            if(!fresh) {
+                const float ownerDelta=SurveillanceWrap(ownerYaw-lastOwnerYaw_);
+                if(std::abs(ownerDelta)>1e-6f) {
+                    if(std::abs(ownerDelta)<=SurveillancePi*.5f)delta.yaw+=ownerDelta;
+                    else if(alignView)delta.yaw=SurveillanceWrap(ownerYaw+localYaw_+head.yaw-nativeYaw-manualYaw);
+                }
+            }
+            lastOwnerYaw_=ownerYaw;
         }
         last_=head;stamp_=now;headReady_=enabled;
         return delta;
@@ -87,6 +101,7 @@ private:
     uintptr_t source_{};
     uint64_t entity_{},origin_{},stamp_{};
     SurveillanceAngles last_{};
+    float lastOwnerYaw_{};
     float localYaw_{};
     bool valid_{},headReady_{},alignmentPending_{};
 };

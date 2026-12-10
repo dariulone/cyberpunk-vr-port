@@ -6,11 +6,11 @@
 //! runtime pairs the guarded native before/after callbacks with this exact per-thread stack: a reset outside the
 //! matching ready invocation cannot certify it, and any mismatch poisons every open invocation.
 
-pub const READY_RVA: u64 = 0xB82990;
+pub const READY_RVA: u64 = 0x390C730;
 pub const READY_BYTES: usize = 249;
 pub const RESET_RVA: u64 = 0xB82A8C;
 pub const RESET_BYTES: usize = 143;
-pub const DESTROY_RVA: u64 = 0x5B30DC;
+pub const DESTROY_RVA: u64 = 0x390C6D0;
 pub const DESTROY_BYTES: usize = 88;
 pub const READY_FNV: u64 = 0xFF20_A4D4_F912_F92B;
 pub const RESET_FNV: u64 = 0x81DB_72CA_CEBD_5681;
@@ -282,10 +282,10 @@ mod tests {
 
     #[test]
     fn arena_fields() {
-        assert!(READY_RVA == 0xB82990 && READY_BYTES == 249 && READY_FNV == 0xFF20_A4D4_F912_F92B);
+        assert!(READY_RVA == 0x390C730 && READY_BYTES == 249 && READY_FNV == 0xFF20_A4D4_F912_F92B);
         assert!(RESET_RVA == 0xB82A8C && RESET_BYTES == 143 && RESET_FNV == 0x81DB_72CA_CEBD_5681);
         assert!(
-            DESTROY_RVA == 0x5B30DC && DESTROY_BYTES == 88 && DESTROY_FNV == 0x17A1_6E7B_EE7A_FB4C
+            DESTROY_RVA == 0x390C6D0 && DESTROY_BYTES == 88 && DESTROY_FNV == 0x17A1_6E7B_EE7A_FB4C
         );
         let mut memory = Memory::ready();
         let fields = memory.read(BASE).expect("the exact original arena fields");

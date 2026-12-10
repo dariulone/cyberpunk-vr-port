@@ -73,20 +73,20 @@ fn retail_d6() -> usize {
         if read::<u32>(nt + 8) != Some(0x6AD5_5DAF) || read::<u32>(nt + 24 + 56) != Some(0x0581_B000) {
             return 0;
         }
-        let slots = base + 0x342_3198;
+        let slots = base + 0x42c_4b58;
         let slot = |i: usize| read::<usize>(slots + 8 * i);
-        if slot(0) != Some(base + 0x1a1_5c20)
-            || slot(6) != Some(base + 0x1a1_4040)
-            || slot(12) != Some(base + 0x1a1_6040)
-            || slot(16) != Some(base + 0x1a1_42e0)
-            || slot(28) != Some(base + 0x1a1_5160)
-            || slot(29) != Some(base + 0x1a1_1a50)
-            || slot(30) != Some(base + 0x1a1_1a30)
+        if slot(0) != Some(base + 0x3bd_6590)
+            || slot(6) != Some(base + 0x3bd_49b0)
+            || slot(12) != Some(base + 0x3bd_69b0)
+            || slot(16) != Some(base + 0x3bd_4c50)
+            || slot(28) != Some(base + 0x3bd_5ad0)
+            || slot(29) != Some(base + 0x3bd_23c0)
+            || slot(30) != Some(base + 0x3bd_23a0)
         {
             return 0;
         }
         let mut create_call = [0u8; 10];
-        if !cvr_engine::code::read_bytes(base + 0x1a1_138c, &mut create_call) || create_call != [0xff, 0x90, 0xf0, 0, 0, 0, 0x48, 0x89, 0x43, 0x60] {
+        if !cvr_engine::code::read_bytes(base + 0x3bd_1cfc, &mut create_call) || create_call != [0xff, 0x90, 0xf0, 0, 0, 0, 0x48, 0x89, 0x43, 0x60] {
             return 0;
         }
         base
@@ -229,7 +229,7 @@ unsafe fn create_blade_rail(hand: P, hand_frame: &PxTransform, target: P, target
         return core::ptr::null_mut();
     }
     type Create = unsafe extern "C" fn(P, P, *const PxTransform, P, *const PxTransform) -> P;
-    let create: Create = core::mem::transmute(factory + 0x1a1_12b0);
+    let create: Create = core::mem::transmute(factory + 0x3bd_1c20);
     let joint = create(px::physics(), hand, hand_frame, target, target_frame);
     if !joint.is_null() {
         // Tracking loss, withdrawal and verified separation release this joint. A hit-reaction impulse can otherwise

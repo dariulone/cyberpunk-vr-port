@@ -58,7 +58,7 @@ uint32_t CurrentCaptureType() {
     uint32_t type{};
     // The renderer owns the capture manager. Read it afresh so a saved pointer
     // cannot outlive an engine/session reset. The descriptor starts at +190.
-    if (!ReadPtrSafe(gameBase + 0x3BBFB38, &renderer) || !renderer ||
+    if (!ReadPtrSafe(gameBase + 0x4FC5C20, &renderer) || !renderer ||
         !ReadPtrSafe(renderer + 0x320, &capture) || !capture ||
         !ReadU32Safe(capture + 0x1C4, &type)) return 0;
     return type;

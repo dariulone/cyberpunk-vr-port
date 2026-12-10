@@ -4,8 +4,8 @@
 //!   PhysicalRay   gameEffectObjectProvider_PhysicalRay::Execute's origin and forward: bullets from the muzzle, along
 //!                 the barrel, the sight line with the eye on a sight, the left gun of two, the hitscan hand recoil, and
 //!                 the cast ray published back into the shot's shared data. The shot path itself.
-//!   0x21297C      a transform copy the camera pose bookkeeping (Camera/PoseIdentity) follows across.
-//!   0x19C75C      the targeting update: re-aimed at the device camera the player looks through, and the head gaze
+//!   0x5E3530      a transform copy the camera pose bookkeeping (Camera/PoseIdentity) follows across.
+//!   0x24F79A0      the targeting update: re-aimed at the device camera the player looks through, and the head gaze
 //!                 centred on the binocular view, after the engine's own update.
 //!
 //! The long notes on every decision (whose ray it is, the check order that once cost 50 fps near turrets, the cone
@@ -17,24 +17,53 @@ use core::ffi::c_void;
 use cvr_body::cmath::{atan2, hypot, sqrt};
 use cvr_engine::code::{image_base, read, read_bytes};
 use cvr_engine::hooks::{install_chain, Detour};
-use cvr_engine::trampoline::{allocate, patch_call, write_code};
+use cvr_engine::trampoline::{allocate, patch_bytes, write_code};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-const TARGETING_UPDATE: usize = 0x19C75C;
-const POSE_COPY: usize = 0x21297C;
-const PHYSICAL_RAY_EVAL: usize = 0x474BCC;
-const PHYSICAL_RAY_ORIGIN_CALLSITE: usize = 0x9507B7;
-const PHYSICAL_RAY_FORWARD_CALLSITE: usize = 0x9507EC;
+const TARGETING_UPDATE: usize = 0x24F79A0;
+const POSE_COPY: usize = 0x5E3530;
+/// 2.51 SmartGunHandler::Update(this, dt) and SmartGunHandler::UpdateLockTimers(this, targets, dt).
+const SMART_GUN_UPDATE: usize = 0x254B270;
+const SMART_GUN_UPDATE_EXPECT: &str = "48 89 4C 24 08 55 53 41 54 41 55";
+const SMART_GUN_UPDATE_LOCK_TIMERS: usize = 0x254D8E0;
+const SMART_GUN_UPDATE_LOCK_TIMERS_EXPECT: &str = "48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 50";
+/// SmartGunHandler EulerAngles (roll=0, pitch=+4, yaw=+8) for Hip/ADS Targetable & Locking rectangles (degrees).
+const SMART_ANGLE_OFFSETS: [usize; 8] = [
+    68,  // Hip Targetable Pitch (+0x44)
+    72,  // Hip Targetable Yaw   (+0x48)
+    80,  // Hip Locking Pitch    (+0x50)
+    84,  // Hip Locking Yaw      (+0x54)
+    124, // ADS Targetable Pitch (+0x7C)
+    128, // ADS Targetable Yaw   (+0x80)
+    136, // ADS Locking Pitch    (+0x88)
+    140, // ADS Locking Yaw      (+0x8C)
+];
+const SMART_ANGLE_MAX_DEG: f32 = 35.0;
+const SMART_TARGET_STRIDE: usize = 80;
+const SMART_STATE_VISIBLE: u32 = 1;
+const SMART_STATE_TARGETABLE: u32 = 2;
+const SMART_STATE_LOCKING: u32 = 4;
+/// 2.51 `gameAttack_GameEffect::SetPreviewActive` / `Update` per-frame preview aim callback (`sub_1420C5D40`).
+/// Vanilla queries `TargetingSystem` (headset crosshair ray) and writes `"position"` + `"forward"` to the preview
+/// `EffectInstance` blackboard; hooking it redirects ricochet, tech-pierce, and stealth-damage previews to the VR gun.
+const PREVIEW_AIM_UPDATE: usize = 0x20C5D40;
+const PREVIEW_AIM_UPDATE_EXPECT: &str = "4C 89 74 24 20 55 48 8D 6C 24 A9 48 81 EC 00 01 00 00";
+/// 2.51 inlined PhysicalRay evaluator wrapper into sub_141E33050 as virtual calls `call qword ptr [rax+0D8h]`.
+const PHYSICAL_RAY_ORIGIN_CALLSITE: usize = 0x1E330C8;
+const PHYSICAL_RAY_FORWARD_CALLSITE: usize = 0x1E33161;
 const PLAYER_OWNED_WEAPON: u64 = 0x8CB4_C089_1BD2_55ED; // FNV1a64
 const WEAPON_ITEM_RECORD: u64 = 0x8DBD_D925_7C33_612F; // FNV1a64
-/// The blackboard's typed Vector4 setter, sub_140475078 (blackboard, &key, &value, flag); refused if a game update
+const RICOCHETED: u64 = 0x0379_0556_130F_7635; // FNV1a64("ricocheted")
+/// The blackboard's typed Vector4 setter, sub_141A04580 (blackboard, &key, &value, flag); refused if a game update
 /// moved it.
-const SHARED_VECTOR4_SET: usize = 0x475078;
-const SHARED_VECTOR4_SET_BYTES: [u8; 7] = [0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x08];
+const SHARED_VECTOR4_SET: usize = 0x1A04580;
+const SHARED_VECTOR4_SET_BYTES: [u8; 7] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89];
 const POSITION: u64 = 0x4CBF_3A26_FCA1_D74A; // FNV1a64("position")
 const FORWARD: u64 = 0x1E65_942E_132F_4F7A; // FNV1a64("forward")
+const MUZZLE_POSITION: u64 = 0x7500_7048_3EDC_488F; // FNV1a64("muzzlePosition")
+const MUZZLE_POSITION_ORIGINAL: u64 = 0x453B_367B_F93B_BE64; // FNV1a64("muzzlePositionOriginal")
 // Utils/SharedSlots.hpp
 const K_DUAL_WIELD_ACTIVE: usize = 165;
 const K_DUAL_WIELD_LEFT_FIRES: i32 = 2;
@@ -121,12 +150,17 @@ fn volatile<T: Copy>(p: *const T) -> T {
 // ---- the original functions (MinHook trampolines and the evaluator), and the image the setter is checked in ----
 static mut TARGETING_ORIG: *mut c_void = core::ptr::null_mut();
 static mut POSE_COPY_ORIG: *mut c_void = core::ptr::null_mut();
+static mut SMART_GUN_UPDATE_ORIG: *mut c_void = core::ptr::null_mut();
+static mut SMART_GUN_LOCK_TIMERS_ORIG: *mut c_void = core::ptr::null_mut();
+static mut PREVIEW_AIM_UPDATE_ORIG: *mut c_void = core::ptr::null_mut();
 static EVAL: AtomicUsize = AtomicUsize::new(0);
 static EXE: AtomicUsize = AtomicUsize::new(0);
 /// -1 unknown, 0 no, 1 yes: the setter's prologue, checked on its first use.
 static SETTER_MATCHES: AtomicI8 = AtomicI8::new(-1);
 static POSE_COPY_INSTALLED: AtomicBool = AtomicBool::new(false);
 static TARGETING_INSTALLED: AtomicBool = AtomicBool::new(false);
+static SMART_GUN_ASSIST_INSTALLED: AtomicBool = AtomicBool::new(false);
+static PREVIEW_AIM_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// One-shot diagnostic latches so live VR tests confirm pitch sign and spread axis once per session.
 static LOGGED_PITCH_SIGN: AtomicBool = AtomicBool::new(false);
 static LOGGED_SPREAD_AXIS: AtomicBool = AtomicBool::new(false);
@@ -134,8 +168,30 @@ static LOGGED_SPREAD_AXIS: AtomicBool = AtomicBool::new(false);
 static LAST_SMART_BARREL: Mutex<Option<[f32; 3]>> = Mutex::new(None);
 /// Last targeting default forward written by `Hooked_WaTargetingUpdate` (for spread-axis diagnostics).
 static LAST_TARGETING_FWD: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
+#[derive(Clone, Copy, Default)]
+struct PreviewAimDiag {
+    orig_pos: [f32; 3],
+    orig_fwd: [f32; 3],
+    vr_origin: [f32; 3],
+    vr_fwd: [f32; 3],
+    vr_muzzle: [f32; 3],
+    left_gun: bool,
+    wrote_muzzle: bool,
+}
+static LAST_PREVIEW_DIAG: Mutex<PreviewAimDiag> = Mutex::new(PreviewAimDiag {
+    orig_pos: [0.0; 3],
+    orig_fwd: [0.0; 3],
+    vr_origin: [0.0; 3],
+    vr_fwd: [0.0; 3],
+    vr_muzzle: [0.0; 3],
+    left_gun: false,
+    wrote_muzzle: false,
+});
 type Fn4 = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
 type EvalFn = unsafe extern "C" fn(usize, usize, *mut f32) -> i8;
+type SmartUpdateFn = unsafe extern "C" fn(usize, f32);
+type SmartLockTimersFn = unsafe extern "C" fn(usize, usize, f32) -> usize;
+type PreviewAimUpdateFn = unsafe extern "C" fn(usize, usize);
 
 /// For tools/vrik_tests: the evaluator, the image the setter lives in, and the two originals the detours call.
 #[no_mangle]
@@ -153,8 +209,204 @@ pub unsafe extern "C" fn cvr_weapon_aim_bind(eval: usize, exe: usize, pose_copy:
 /// Smart guns lock along the barrel while drawn (0 = along the head gaze, as before main's 2026-11-16).
 #[no_mangle]
 pub static CyberpunkVR_SmartLockBarrel: AtomicI32 = AtomicI32::new(1);
+/// VR Smart Gun cone scale in percent (140 = 1.4x vanilla yaw/pitch cone, 100 = vanilla; 0 never grants lock without Smart Link).
+#[no_mangle]
+pub static CyberpunkVR_SmartConeScalePct: AtomicI32 = AtomicI32::new(140);
+/// VR Smart Gun `Locking` jitter grace buffer in milliseconds (450 ms pauses lock progress instead of resetting on brief wrist shake; 0 = vanilla).
+#[no_mangle]
+pub static CyberpunkVR_SmartLockGraceMs: AtomicI32 = AtomicI32::new(450);
 #[no_mangle]
 pub static CyberpunkVR_SmartBarrelUpdates: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+pub static CyberpunkVR_SmartConeUpdates: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+pub static CyberpunkVR_SmartLockGraceHolds: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+pub static CyberpunkVR_RicochetPreviewCalls: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+pub static CyberpunkVR_RicochetPreviewRedirected: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+pub static CyberpunkVR_RicochetBounceRaysSkipped: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostic summary for `dev_cmd ricochet`.
+pub fn ricochet_preview_status() -> String {
+    let installed = PREVIEW_AIM_INSTALLED.load(Ordering::Relaxed);
+    let calls = CyberpunkVR_RicochetPreviewCalls.load(Ordering::Relaxed);
+    let redirected = CyberpunkVR_RicochetPreviewRedirected.load(Ordering::Relaxed);
+    let bounces_skipped = CyberpunkVR_RicochetBounceRaysSkipped.load(Ordering::Relaxed);
+    let d = LAST_PREVIEW_DIAG.lock().map(|g| *g).unwrap_or_default();
+    let dot = d.orig_fwd[0] * d.vr_fwd[0] + d.orig_fwd[1] * d.vr_fwd[1] + d.orig_fwd[2] * d.vr_fwd[2];
+    format!(
+        "installed={installed} calls={calls} redirected={redirected} bounces_skipped={bounces_skipped} \
+         left={} wrote_muzzle={} dot={dot:.4} \
+         cam_pos=({:.3},{:.3},{:.3}) cam_fwd=({:.3},{:.3},{:.3}) \
+         vr_pos=({:.3},{:.3},{:.3}) vr_fwd=({:.3},{:.3},{:.3}) vr_muzzle=({:.3},{:.3},{:.3})",
+        d.left_gun,
+        d.wrote_muzzle,
+        d.orig_pos[0],
+        d.orig_pos[1],
+        d.orig_pos[2],
+        d.orig_fwd[0],
+        d.orig_fwd[1],
+        d.orig_fwd[2],
+        d.vr_origin[0],
+        d.vr_origin[1],
+        d.vr_origin[2],
+        d.vr_fwd[0],
+        d.vr_fwd[1],
+        d.vr_fwd[2],
+        d.vr_muzzle[0],
+        d.vr_muzzle[1],
+        d.vr_muzzle[2],
+    )
+}
+
+/// Snapshot for `dev_cmd smartlock`: (installed, cone_pct, grace_ms, cone_updates, grace_holds).
+pub fn smart_gun_assist_stats() -> (bool, i32, i32, u64, u64) {
+    (
+        SMART_GUN_ASSIST_INSTALLED.load(Ordering::Relaxed),
+        CyberpunkVR_SmartConeScalePct.load(Ordering::Relaxed),
+        CyberpunkVR_SmartLockGraceMs.load(Ordering::Relaxed),
+        CyberpunkVR_SmartConeUpdates.load(Ordering::Relaxed),
+        CyberpunkVR_SmartLockGraceHolds.load(Ordering::Relaxed),
+    )
+}
+
+fn scale_smart_angle(angle: f32, scale: f32) -> f32 {
+    if !angle.is_finite() || angle <= 0.0 || !scale.is_finite() || scale <= 1.0 {
+        return angle;
+    }
+    angle.max((angle * scale).min(SMART_ANGLE_MAX_DEG))
+}
+
+/// Keeps an in-progress `Locking (4)` target from immediately dropping to `Visible (1)` when free-hand VR aim
+/// briefly shakes outside the cone. Never promotes `Locking` to `Locked (16)` or `Unlocking (8)` (no early homing).
+fn apply_locking_grace_entry(
+    state: &mut u32,
+    prev_state: u32,
+    time_locking: f32,
+    time_unlocking: &mut f32,
+    has_los: u8,
+    dt: f32,
+    grace_secs: f32,
+) -> bool {
+    if !grace_secs.is_finite() || grace_secs <= 0.0 {
+        return false;
+    }
+    match *state {
+        SMART_STATE_LOCKING => {
+            *time_unlocking = 0.0;
+            false
+        }
+        SMART_STATE_VISIBLE | SMART_STATE_TARGETABLE
+            if prev_state == SMART_STATE_LOCKING && time_locking.is_finite() && time_locking > 0.0 && has_los != 0 =>
+        {
+            let step = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 };
+            let prev_grace = if time_unlocking.is_finite() && *time_unlocking > 0.0 { *time_unlocking } else { 0.0 };
+            let next_grace = prev_grace + step;
+            if next_grace < grace_secs {
+                *time_unlocking = next_grace;
+                *state = SMART_STATE_LOCKING;
+                true
+            } else {
+                *time_unlocking = 0.0;
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+unsafe fn smart_handler_is_player(handler: usize) -> bool {
+    if handler == 0 || !super::xr_calls::session_running() {
+        return false;
+    }
+    let player = cvr_roomscale_player_identity();
+    player != 0 && read::<usize>(handler) == Some(player)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Hooked_SmartGunUpdate(handler: usize, dt: f32) {
+    // SAFETY: `SMART_GUN_UPDATE_ORIG` is populated by `install_chain` before the hook is enabled.
+    unsafe {
+        let original: SmartUpdateFn = core::mem::transmute::<*mut c_void, SmartUpdateFn>(SMART_GUN_UPDATE_ORIG);
+        let pct = CyberpunkVR_SmartConeScalePct.load(Ordering::Relaxed);
+        if pct > 100 && smart_handler_is_player(handler) {
+            let scale = (pct as f32 * 0.01).min(3.0);
+            let mut saved = [0.0f32; SMART_ANGLE_OFFSETS.len()];
+            let mut any_scaled = false;
+            for (i, &off) in SMART_ANGLE_OFFSETS.iter().enumerate() {
+                let orig_val: f32 = rd(handler + off);
+                saved[i] = orig_val;
+                let widened = scale_smart_angle(orig_val, scale);
+                if widened != orig_val {
+                    wr(handler + off, widened);
+                    any_scaled = true;
+                }
+            }
+            if any_scaled {
+                CyberpunkVR_SmartConeUpdates.fetch_add(1, Ordering::Relaxed);
+            }
+            original(handler, dt);
+            for (i, &off) in SMART_ANGLE_OFFSETS.iter().enumerate() {
+                wr(handler + off, saved[i]);
+            }
+        } else {
+            original(handler, dt);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Hooked_SmartGunUpdateLockTimers(handler: usize, targets: usize, dt: f32) -> usize {
+    // SAFETY: `SMART_GUN_LOCK_TIMERS_ORIG` is populated by `install_chain` before the hook is enabled;
+    // `targets` is a valid `DynArray<SmartGunTarget>` (80-byte elements) owned by `SmartGunHandler::Update`.
+    unsafe {
+        let original: SmartLockTimersFn =
+            core::mem::transmute::<*mut c_void, SmartLockTimersFn>(SMART_GUN_LOCK_TIMERS_ORIG);
+        let res = original(handler, targets, dt);
+        let grace_ms = CyberpunkVR_SmartLockGraceMs.load(Ordering::Relaxed);
+        if grace_ms > 0 && targets != 0 && smart_handler_is_player(handler) {
+            let grace_secs = (grace_ms as f32 * 0.001).min(2.0);
+            let data: usize = rd(targets);
+            let count: u32 = rd(targets + 12);
+            if data >= 0x10000 && count > 0 && count <= 128 {
+                let mut holds = 0u64;
+                for i in 0..count as usize {
+                    let entry = data + i * SMART_TARGET_STRIDE;
+                    let mut state: u32 = rd(entry + 32);
+                    let prev_state: u32 = rd(entry + 36);
+                    let time_locking: f32 = rd(entry + 56);
+                    let mut time_unlocking: f32 = rd(entry + 60);
+                    let has_los: u8 = rd(entry + 72);
+                    let orig_state = state;
+                    let orig_unlocking = time_unlocking;
+                    if apply_locking_grace_entry(
+                        &mut state,
+                        prev_state,
+                        time_locking,
+                        &mut time_unlocking,
+                        has_los,
+                        dt,
+                        grace_secs,
+                    ) {
+                        holds += 1;
+                    }
+                    if state != orig_state {
+                        wr(entry + 32, state);
+                    }
+                    if time_unlocking.to_bits() != orig_unlocking.to_bits() {
+                        wr(entry + 60, time_unlocking);
+                    }
+                }
+                if holds > 0 {
+                    CyberpunkVR_SmartLockGraceHolds.fetch_add(holds, Ordering::Relaxed);
+                }
+            }
+        }
+        res
+    }
+}
 /// Last frame's outcome: -20 the gate closed (a menu, the VR UI's input, no session), -21 no player, 0 no smart gun
 /// drawn, 2 a bad muzzle quaternion, otherwise AimAlong.
 #[no_mangle]
@@ -170,7 +422,7 @@ const AIM_SCRIPTED_RAY: i32 = -4;
 const AIM_OPPOSITE: i32 = -5;
 const AIM_BAD_FRUSTUM: i32 = -6;
 
-// ---- TARGETING UPDATE @0x19C75C, per frame (this = rcx) ----
+// ---- TARGETING UPDATE @0x24F79A0, per frame (this = rcx) ----
 #[no_mangle]
 pub unsafe extern "C" fn Hooked_WaTargetingUpdate(rcx: usize, rdx: usize, r8: usize, r9: usize) -> usize {
     // SAFETY (whole body): the engine's original, the targeting state it just refreshed, C++ services.
@@ -438,7 +690,7 @@ unsafe fn refresh_takeover_targeting(state: usize, player: usize, entity: u64) -
     }
 }
 
-// ---- POSE COPY @0x21297C (dest = rcx, source = rdx) ----
+// ---- POSE COPY @0x5E3530 (dest = rcx, source = rdx) ----
 #[no_mangle]
 pub unsafe extern "C" fn Hooked_WaPoseCopy(rcx: usize, rdx: usize, r8: usize, r9: usize) -> usize {
     let mut source = PoseReceipt::default();
@@ -479,6 +731,7 @@ struct Ray {
     muzzle_seq: u32,
     context: usize,
     origin: [f32; 3],
+    physical_muzzle: [f32; 3],
     muzzle_forward: [f32; 3],
     cone_centre: [f32; 3],
     have_centre: bool,
@@ -491,6 +744,7 @@ thread_local! {
             muzzle_seq: u32::MAX,
             context: 0,
             origin: [0.0; 3],
+            physical_muzzle: [0.0; 3],
             muzzle_forward: [0.0; 3],
             cone_centre: [0.0; 3],
             have_centre: false,
@@ -550,6 +804,166 @@ fn player_owned_weapon(bb: usize) -> bool {
         }
     }
     from_weapon && player_owned
+}
+/// True when the effect's blackboard marks a secondary/tertiary ricochet bounce (`ricocheted == true`).
+/// Bounced rays originate on the impact surface along the reflected/snapped vector; hijacking them back to the
+/// muzzle whenever the wall is within 3 m would break close-range ricochets.
+fn is_ricocheted(bb: usize) -> bool {
+    if bb == 0 || !plausible_ptr(bb) {
+        return false;
+    }
+    let Some((keys, count, vals)) = container(bb) else { return false };
+    if keys == 0 || vals == 0 || count == 0 || count > 256 || !plausible_ptr(keys) || !plausible_ptr(vals) {
+        return false;
+    }
+    for i in 0..count as usize {
+        let Some(key) = read::<u64>(keys + i * 8) else { return false };
+        if key != RICOCHETED {
+            continue;
+        }
+        let entry = vals + i * 24;
+        let Some(tagged) = read::<u64>(entry) else { return false };
+        if tagged & !1 == 0 {
+            return false;
+        }
+        let data = if tagged & 1 != 0 {
+            entry + 8
+        } else {
+            let Some(p) = read::<usize>(entry + 8) else { return false };
+            if !plausible_ptr(p) {
+                return false;
+            }
+            p
+        };
+        return read::<u8>(data).is_some_and(|v| v != 0);
+    }
+    false
+}
+/// Read a finite `Vector4` entry from an `EffectSharedData` blackboard without mutating it.
+fn read_shared_vector4(bb: usize, want_key: u64) -> Option<[f32; 4]> {
+    if bb == 0 || !plausible_ptr(bb) {
+        return None;
+    }
+    let (keys, count, vals) = container(bb)?;
+    if keys == 0 || vals == 0 || count == 0 || count > 256 || !plausible_ptr(keys) || !plausible_ptr(vals) {
+        return None;
+    }
+    for i in 0..count as usize {
+        if read::<u64>(keys + i * 8)? != want_key {
+            continue;
+        }
+        let entry = vals + i * 24;
+        let tagged = read::<u64>(entry)?;
+        if tagged & !1 == 0 {
+            return None;
+        }
+        let data = if tagged & 1 != 0 { entry + 8 } else { read::<usize>(entry + 8)? };
+        if !plausible_ptr(data) {
+            return None;
+        }
+        let v = read::<[f32; 4]>(data)?;
+        return v.iter().all(|c| c.is_finite()).then_some(v);
+    }
+    None
+}
+/// Resolve the active VR gun muzzle and unit barrel forward for a preview effect callback.
+unsafe fn preview_muzzle(weak_weapon: usize) -> Option<([f32; 3], [f32; 3], bool)> {
+    // SAFETY: reads exported shared hands block and compares the weak handle's raw weapon pointer without dereferencing it.
+    unsafe {
+        let sh = g_pSharedHands;
+        if !sh.is_null() && *sh.add(K_DUAL_WIELD_ACTIVE) >= 0.5 && *sh.add(K_LEFT_MUZZLE_VALID) >= 0.5 {
+            if let Some(weapon_ptr) = read::<usize>(weak_weapon) {
+                if super::provider::shot_weapon_side(weapon_ptr) == Some(true) {
+                    let m = [*sh.add(K_LEFT_MUZZLE_POS), *sh.add(K_LEFT_MUZZLE_POS + 1), *sh.add(K_LEFT_MUZZLE_POS + 2)];
+                    let f = [*sh.add(K_LEFT_MUZZLE_FWD), *sh.add(K_LEFT_MUZZLE_FWD + 1), *sh.add(K_LEFT_MUZZLE_FWD + 2)];
+                    let l2 = f[0] * f[0] + f[1] * f[1] + f[2] * f[2];
+                    if l2 > 0.25 && m.iter().all(|v| v.is_finite()) && f.iter().all(|v| v.is_finite()) {
+                        let inv = 1.0 / sqrt(l2);
+                        return Some((m, [f[0] * inv, f[1] * inv, f[2] * inv], true));
+                    }
+                }
+            }
+        }
+        let (m, f) = muzzle()?;
+        if !m.iter().all(|v| v.is_finite()) || !f.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some((m, f, false))
+    }
+}
+/// Validate a candidate VR preview muzzle against the engine's camera-crosshair origin and apply any sight-line lift.
+fn compute_preview_origin(orig_pos: &[f32; 3], physical_muzzle: &[f32; 3], lift: Option<[f32; 3]>) -> Option<[f32; 3]> {
+    let dx = orig_pos[0] - physical_muzzle[0];
+    let dy = orig_pos[1] - physical_muzzle[1];
+    let dz = orig_pos[2] - physical_muzzle[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() || dist_sq > 3.0 * 3.0 {
+        return None;
+    }
+    let l = lift.unwrap_or([0.0; 3]);
+    let out = [physical_muzzle[0] + l[0], physical_muzzle[1] + l[1], physical_muzzle[2] + l[2]];
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+/// Per-frame preview aim updater (`sub_1420C5D40`, attached by `SetPreviewActive` and `Update`):
+/// after vanilla populates `"position"`/`"forward"` from the headset crosshair ray, overwrite them with the VR gun
+/// muzzle and barrel forward (plus sight-line lift) so ricochet/pierce/damage previews track the held weapon and match
+/// where fired hitscan bullets actually land.
+#[no_mangle]
+pub unsafe extern "C" fn Hooked_PreviewAimUpdate(weak_weapon: usize, effect_ctx: usize) {
+    // SAFETY: `PREVIEW_AIM_UPDATE_ORIG` is initialized by `install_chain` before the hook is active.
+    unsafe {
+        let original: PreviewAimUpdateFn = core::mem::transmute::<*mut c_void, PreviewAimUpdateFn>(PREVIEW_AIM_UPDATE_ORIG);
+        original(weak_weapon, effect_ctx);
+        CyberpunkVR_RicochetPreviewCalls.fetch_add(1, Ordering::Relaxed);
+        if CyberpunkVR_HitscanFromMuzzle == 0 || !super::xr_calls::session_running() {
+            return;
+        }
+        if weak_weapon == 0 || effect_ctx == 0 || !plausible_ptr(weak_weapon) || !plausible_ptr(effect_ctx) {
+            return;
+        }
+        let player = cvr_roomscale_player_identity();
+        if player == 0 || read::<usize>(effect_ctx + 0x08) != Some(player) {
+            return;
+        }
+        let Some(shared_data) = read::<usize>(effect_ctx + 0x48) else { return };
+        if !plausible_ptr(shared_data) {
+            return;
+        }
+        let Some((physical_muzzle, forward, left_gun)) = preview_muzzle(weak_weapon) else { return };
+        let Some(orig_pos4) = read_shared_vector4(shared_data, POSITION) else { return };
+        let orig_fwd4 = read_shared_vector4(shared_data, FORWARD).unwrap_or([0.0; 4]);
+        let lift = if !left_gun { sight_line_offset(&forward) } else { None };
+        let Some(final_origin) = compute_preview_origin(&[orig_pos4[0], orig_pos4[1], orig_pos4[2]], &physical_muzzle, lift) else {
+            return;
+        };
+        let keys = shared_ray_keys_impl(shared_data, false);
+        if !keys.has_pos_fwd {
+            return;
+        }
+        if write_shared_vector4(shared_data, POSITION, &final_origin, 1.0)
+            && write_shared_vector4(shared_data, FORWARD, &forward, 0.0)
+        {
+            let mut wrote_muzzle = false;
+            if keys.has_muzzle {
+                wrote_muzzle |= write_shared_vector4(shared_data, MUZZLE_POSITION, &physical_muzzle, 1.0);
+            }
+            if keys.has_muzzle_orig {
+                wrote_muzzle |= write_shared_vector4(shared_data, MUZZLE_POSITION_ORIGINAL, &physical_muzzle, 1.0);
+            }
+            CyberpunkVR_RicochetPreviewRedirected.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut d) = LAST_PREVIEW_DIAG.try_lock() {
+                *d = PreviewAimDiag {
+                    orig_pos: [orig_pos4[0], orig_pos4[1], orig_pos4[2]],
+                    orig_fwd: [orig_fwd4[0], orig_fwd4[1], orig_fwd4[2]],
+                    vr_origin: final_origin,
+                    vr_fwd: forward,
+                    vr_muzzle: physical_muzzle,
+                    left_gun,
+                    wrote_muzzle,
+                };
+            }
+        }
+    }
 }
 /// WHICH GUN FIRED, WITH TWO IN HAND (main's 66872b5a7): the shot's AttackData weapon against the two published guns,
 /// then its weaponItemRecord against the two records (two guns of one model have the same record); unknown is the right
@@ -721,18 +1135,28 @@ fn rotate_vector(q: &[f32; 4], v: &[f32; 3]) -> [f32; 3] {
     let tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
     [v[0] + q[3] * tx + (q[1] * tz - q[2] * ty), v[1] + q[3] * ty + (q[2] * tx - q[0] * tz), v[2] + q[3] * tz + (q[0] * ty - q[1] * tx)]
 }
-/// Whether the shot's container already holds both keys (nothing is ever ADDED to it).
-unsafe fn shared_has_position_forward(bb: usize) -> bool {
-    let Some((keys, count, _)) = container(bb) else { return false };
+#[derive(Clone, Copy, Default)]
+struct SharedRayKeys {
+    has_pos_fwd: bool,
+    has_muzzle: bool,
+    has_muzzle_orig: bool,
+}
+/// Inspect which ray keys the shot's container already holds (nothing is ever ADDED to it).
+unsafe fn shared_ray_keys(bb: usize) -> SharedRayKeys {
+    // SAFETY: delegated to `shared_ray_keys_impl`.
+    unsafe { shared_ray_keys_impl(bb, true) }
+}
+unsafe fn shared_ray_keys_impl(bb: usize, record_diag: bool) -> SharedRayKeys {
+    let Some((keys, count, _)) = container(bb) else { return SharedRayKeys::default() };
     if keys == 0 || count == 0 || count > 256 || !plausible_ptr(keys) {
-        return false;
+        return SharedRayKeys::default();
     }
     let mut list = [0u64; 256];
     for (i, k) in list.iter_mut().take(count as usize).enumerate() {
-        let Some(v) = read::<u64>(keys + i * 8) else { return false };
+        let Some(v) = read::<u64>(keys + i * 8) else { return SharedRayKeys::default() };
         *k = v;
     }
-    if diagnostics() {
+    if record_diag && diagnostics() {
         let n = count.min(63) as usize;
         // SAFETY: the exported key census.
         unsafe {
@@ -743,7 +1167,11 @@ unsafe fn shared_has_position_forward(bb: usize) -> bool {
         }
     }
     let list = &list[..count as usize];
-    list.contains(&POSITION) && list.contains(&FORWARD)
+    SharedRayKeys {
+        has_pos_fwd: list.contains(&POSITION) && list.contains(&FORWARD),
+        has_muzzle: list.contains(&MUZZLE_POSITION),
+        has_muzzle_orig: list.contains(&MUZZLE_POSITION_ORIGINAL),
+    }
 }
 #[repr(C, align(16))]
 struct Vector4([f32; 4]);
@@ -771,11 +1199,19 @@ unsafe fn write_shared_vector4(bb: usize, key: u64, value: &[f32; 3], w: f32) ->
 }
 unsafe fn evaluate(rcx: usize, rdx: usize, out: *mut f32) -> i8 {
     let eval = EVAL.load(Ordering::Relaxed);
-    if eval == 0 {
+    if eval != 0 {
+        // SAFETY: explicit evaluator bound by tests.
+        return unsafe { core::mem::transmute::<usize, EvalFn>(eval)(rcx, rdx, out) };
+    }
+    if rcx == 0 {
         return 0;
     }
-    // SAFETY: the engine's evaluator with its own arguments.
-    unsafe { core::mem::transmute::<usize, EvalFn>(eval)(rcx, rdx, out) }
+    // SAFETY: 2.51 inlined the wrapper into `call qword ptr [rax+0D8h]` where rax = *(usize*)rcx.
+    unsafe {
+        let vt = *(rcx as *const *const usize);
+        let f = *vt.add(0xD8 / 8);
+        core::mem::transmute::<usize, EvalFn>(f)(rcx, rdx, out)
+    }
 }
 
 /// The origin evaluator's callsite: the camera-space origin becomes the muzzle (or the sight line).
@@ -809,6 +1245,12 @@ pub unsafe extern "C" fn Hooked_WaPhysicalRayOrigin(rcx: usize, rdx: usize, out:
             count(&CyberpunkVR_DebugPhysicalRayForeign);
             return result;
         }
+        // Secondary/tertiary ricochet bounces copy `playerOwnedWeapon` from the parent shot, but already originate at
+        // the bounce impact surface along the reflected/snapped vector. Never hijack them back to the gun muzzle.
+        if is_ricocheted(rdx) {
+            CyberpunkVR_RicochetBounceRaysSkipped.fetch_add(1, Ordering::Relaxed);
+            return result;
+        }
         let left = left_gun_fired(rdx);
         let left_gun = left.is_some();
         if let Some((m, f)) = left {
@@ -837,6 +1279,7 @@ pub unsafe extern "C" fn Hooked_WaPhysicalRayOrigin(rcx: usize, rdx: usize, out:
         *out.add(3) = 1.0;
         ray.context = rdx;
         ray.origin = [*out, *out.add(1), *out.add(2)];
+        ray.physical_muzzle = muzzle;
         RAY.with(|r| r.set(ray));
         count(&CyberpunkVR_DebugPhysicalRayOriginWrites);
         let recoil_seq = ray.muzzle_seq as i32;
@@ -865,8 +1308,8 @@ pub unsafe extern "C" fn Hooked_WaPhysicalRayForward(rcx: usize, rdx: usize, out
     unsafe {
         let result = evaluate(rcx, rdx, out);
         let mut ray = RAY.with(Cell::get);
-        let (redirect, left_gun, have_centre, centre, forward, shared_context, final_origin) =
-            (ray.mine, ray.left_gun, ray.have_centre, ray.cone_centre, ray.muzzle_forward, ray.context, ray.origin);
+        let (redirect, left_gun, have_centre, centre, forward, shared_context, final_origin, physical_muzzle) =
+            (ray.mine, ray.left_gun, ray.have_centre, ray.cone_centre, ray.muzzle_forward, ray.context, ray.origin, ray.physical_muzzle);
         ray.mine = false;
         ray.left_gun = false;
         ray.muzzle_seq = u32::MAX;
@@ -932,13 +1375,20 @@ pub unsafe extern "C" fn Hooked_WaPhysicalRayForward(rcx: usize, rdx: usize, out
         *out.add(3) = 0.0;
         CyberpunkVR_DebugPhysicalRayOutForward = [*out, *out.add(1), *out.add(2), *out.add(3)];
         count(&CyberpunkVR_DebugPhysicalRayForwardWrites);
-        // The same effect, the same ray: what the impact consumers read is what was cast.
+        // The same effect, the same ray: what the impact and tracer consumers read is what was cast.
         if CyberpunkVR_HitscanSharedRay != 0 && shared_context != 0 && shared_context == rdx {
-            if !shared_has_position_forward(shared_context) {
+            let keys = shared_ray_keys(shared_context);
+            if !keys.has_pos_fwd {
                 count(&CyberpunkVR_DebugPhysicalRaySharedMissing);
             } else if write_shared_vector4(shared_context, POSITION, &final_origin, 1.0)
                 && write_shared_vector4(shared_context, FORWARD, &[*out, *out.add(1), *out.add(2)], 0.0)
             {
+                if keys.has_muzzle {
+                    let _ = write_shared_vector4(shared_context, MUZZLE_POSITION, &physical_muzzle, 1.0);
+                }
+                if keys.has_muzzle_orig {
+                    let _ = write_shared_vector4(shared_context, MUZZLE_POSITION_ORIGINAL, &physical_muzzle, 1.0);
+                }
                 count(&CyberpunkVR_DebugPhysicalRayShared);
             }
         }
@@ -947,16 +1397,13 @@ pub unsafe extern "C" fn Hooked_WaPhysicalRayForward(rcx: usize, rdx: usize, out
 }
 
 // ---- installation ----
-/// The evaluator's callsite redirected to `hook` through a relay (mov rax, hook / jmp rax) in the trampoline arena,
-/// only while the call there is still the evaluator's.
+/// 2.51: the virtual evaluator callsite `call qword ptr [rax+0D8h]` (`FF 90 D8 00 00 00`, 6 bytes) redirected to
+/// `hook` through a relay (`mov rax, hook; jmp rax`) in the trampoline arena (`E8 rel32 90`).
 unsafe fn patch_physical_ray_at(exe: usize, site_rva: usize, hook: usize) -> bool {
+    const EXPECTED: [u8; 6] = [0xFF, 0x90, 0xD8, 0x00, 0x00, 0x00];
     let callsite = exe + site_rva;
-    let mut call = [0u8; 5];
-    if !read_bytes(callsite, &mut call) || call[0] != 0xE8 {
-        return false;
-    }
-    let rel = i32::from_le_bytes([call[1], call[2], call[3], call[4]]);
-    if (callsite as i64 + 5 + rel as i64) as usize != exe + PHYSICAL_RAY_EVAL {
+    let mut call = [0u8; 6];
+    if !read_bytes(callsite, &mut call) || call != EXPECTED {
         return false;
     }
     let Some(relay) = allocate(callsite, 16) else { return false };
@@ -966,10 +1413,12 @@ unsafe fn patch_physical_ray_at(exe: usize, site_rva: usize, hook: usize) -> boo
     }
     let mut stub = [0x48u8, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0];
     stub[2..10].copy_from_slice(&(hook as u64).to_le_bytes());
-    // SAFETY: fresh arena memory, then the evaluator's own call instruction.
+    let mut patch = [0xE8u8, 0, 0, 0, 0, 0x90];
+    patch[1..5].copy_from_slice(&(delta as i32).to_le_bytes());
+    // SAFETY: fresh arena memory, then the verified 6-byte virtual call instruction.
     unsafe {
         write_code(relay, &stub);
-        patch_call(callsite, relay)
+        patch_bytes(callsite, &patch)
     }
 }
 unsafe fn install_physical_ray(exe: usize) -> bool {
@@ -978,7 +1427,7 @@ unsafe fn install_physical_ray(exe: usize) -> bool {
         if CyberpunkVR_DebugPhysicalRayPatched == 1 {
             return true;
         }
-        EVAL.store(exe + PHYSICAL_RAY_EVAL, Ordering::Relaxed);
+        EVAL.store(0, Ordering::Relaxed);
         if !patch_physical_ray_at(exe, PHYSICAL_RAY_ORIGIN_CALLSITE, Hooked_WaPhysicalRayOrigin as *const () as usize) {
             CyberpunkVR_DebugPhysicalRayPatched = -1;
             return false;
@@ -1036,7 +1485,171 @@ pub unsafe extern "C" fn cvr_weapon_aim_install() -> bool {
             };
             TARGETING_INSTALLED.store(install_chain("WeaponAimTargeting", &[detour]).is_ok(), Ordering::Release);
         }
+        if !SMART_GUN_ASSIST_INSTALLED.load(Ordering::Acquire) {
+            let detours = [
+                Detour {
+                    name: "SmartGunUpdate",
+                    target: SMART_GUN_UPDATE,
+                    absolute: false,
+                    detour: Hooked_SmartGunUpdate as *const c_void,
+                    original: &raw mut SMART_GUN_UPDATE_ORIG,
+                    expect: Some(SMART_GUN_UPDATE_EXPECT),
+                },
+                Detour {
+                    name: "SmartGunUpdateLockTimers",
+                    target: SMART_GUN_UPDATE_LOCK_TIMERS,
+                    absolute: false,
+                    detour: Hooked_SmartGunUpdateLockTimers as *const c_void,
+                    original: &raw mut SMART_GUN_LOCK_TIMERS_ORIG,
+                    expect: Some(SMART_GUN_UPDATE_LOCK_TIMERS_EXPECT),
+                },
+            ];
+            SMART_GUN_ASSIST_INSTALLED.store(install_chain("SmartGunAssist", &detours).is_ok(), Ordering::Release);
+        }
+        if !PREVIEW_AIM_INSTALLED.load(Ordering::Acquire) {
+            let detour = Detour {
+                name: "PreviewAimUpdate",
+                target: PREVIEW_AIM_UPDATE,
+                absolute: false,
+                detour: Hooked_PreviewAimUpdate as *const c_void,
+                original: &raw mut PREVIEW_AIM_UPDATE_ORIG,
+                expect: Some(PREVIEW_AIM_UPDATE_EXPECT),
+            };
+            PREVIEW_AIM_INSTALLED.store(install_chain("PreviewAimUpdate", &[detour]).is_ok(), Ordering::Release);
+        }
         CyberpunkVR_DebugWaInstalled = ok as i32;
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use red4ext_abi::fnv::fnv1a64;
+
+    #[test]
+    fn shared_ray_blackboard_hashes_match_engine() {
+        assert_eq!(POSITION, fnv1a64(b"position"));
+        assert_eq!(FORWARD, fnv1a64(b"forward"));
+        assert_eq!(MUZZLE_POSITION, fnv1a64(b"muzzlePosition"));
+        assert_eq!(MUZZLE_POSITION_ORIGINAL, fnv1a64(b"muzzlePositionOriginal"));
+        assert_eq!(RICOCHETED, fnv1a64(b"ricocheted"));
+    }
+
+    #[test]
+    fn ricocheted_and_shared_vector4_read_inline_and_heap_variants() {
+        #[repr(C, align(8))]
+        struct FakeBb {
+            _pad0: [u8; 0x48],
+            keys: usize,
+            _pad1: u32,
+            count: u32,
+            vals: usize,
+        }
+        #[repr(C, align(8))]
+        struct FakeVariant {
+            tagged: u64,
+            data: [u8; 16],
+        }
+        let heap_vec: [f32; 4] = [1.25, -2.5, 3.75, 1.0];
+        let heap_bool: u8 = 1;
+        let inline_vec: [f32; 4] = [0.0, 1.0, 0.0, 0.0];
+        let mut inline_vec_bytes = [0u8; 16];
+        for (i, f) in inline_vec.iter().enumerate() {
+            inline_vec_bytes[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        let mut heap_vec_bytes = [0u8; 16];
+        heap_vec_bytes[..8].copy_from_slice(&(&heap_vec as *const [f32; 4] as usize).to_le_bytes());
+        let mut heap_bool_bytes = [0u8; 16];
+        heap_bool_bytes[..8].copy_from_slice(&(&heap_bool as *const u8 as usize).to_le_bytes());
+
+        let keys = [POSITION, FORWARD, RICOCHETED];
+        let mut vals = [
+            FakeVariant { tagged: 0x1000, data: heap_vec_bytes },           // out-of-line Vector4
+            FakeVariant { tagged: 0x1001, data: inline_vec_bytes },         // inline Vector4
+            FakeVariant { tagged: 0x2001, data: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, // inline Bool(true)
+        ];
+        let bb = FakeBb {
+            _pad0: [0; 0x48],
+            keys: keys.as_ptr() as usize,
+            _pad1: 0,
+            count: keys.len() as u32,
+            vals: vals.as_ptr() as usize,
+        };
+        let bb_ptr = &bb as *const FakeBb as usize;
+        assert_eq!(read_shared_vector4(bb_ptr, POSITION), Some(heap_vec));
+        assert_eq!(read_shared_vector4(bb_ptr, FORWARD), Some(inline_vec));
+        assert_eq!(read_shared_vector4(bb_ptr, MUZZLE_POSITION), None);
+        assert!(is_ricocheted(bb_ptr));
+
+        // Flip inline Bool -> false.
+        vals[2].data[0] = 0;
+        assert!(!is_ricocheted(bb_ptr));
+
+        // Out-of-line Bool(true).
+        vals[2] = FakeVariant { tagged: 0x2000, data: heap_bool_bytes };
+        let _ = core::hint::black_box(&vals);
+        assert!(is_ricocheted(bb_ptr));
+    }
+
+    #[test]
+    fn compute_preview_origin_enforces_staleness_and_applies_lift() {
+        let cam = [10.0, 20.0, 1.7];
+        let muzzle = [10.3, 20.4, 1.4];
+        assert_eq!(compute_preview_origin(&cam, &muzzle, None), Some(muzzle));
+        let lifted = compute_preview_origin(&cam, &muzzle, Some([0.0, 0.0, 0.04])).unwrap();
+        assert!((lifted[2] - 1.44).abs() < 1e-6);
+
+        // Stale muzzle > 3 m from camera origin is rejected.
+        let far_muzzle = [14.0, 20.0, 1.4];
+        assert_eq!(compute_preview_origin(&cam, &far_muzzle, None), None);
+    }
+
+    #[test]
+    fn smart_cone_scaling_respects_zero_and_cap() {
+        assert_eq!(scale_smart_angle(0.0, 1.4), 0.0);
+        assert!((scale_smart_angle(7.0, 1.4) - 9.8).abs() < 1e-4);
+        assert_eq!(scale_smart_angle(30.0, 1.4), SMART_ANGLE_MAX_DEG);
+        assert_eq!(scale_smart_angle(45.0, 1.4), 45.0);
+        assert_eq!(scale_smart_angle(7.0, 1.0), 7.0);
+    }
+
+    #[test]
+    fn locking_grace_holds_brief_drift_and_expires_cleanly() {
+        let grace = 0.45;
+        let mut state = SMART_STATE_VISIBLE;
+        let mut unlocking = 0.0;
+
+        // Drift outside cone while Locking (time_locking=0.6s): held in Locking(4) for < 0.45s.
+        assert!(apply_locking_grace_entry(&mut state, SMART_STATE_LOCKING, 0.6, &mut unlocking, 1, 0.20, grace));
+        assert_eq!(state, SMART_STATE_LOCKING);
+        assert!((unlocking - 0.20).abs() < 1e-5);
+
+        // Second drift frame: still within 0.45s grace.
+        state = SMART_STATE_VISIBLE;
+        assert!(apply_locking_grace_entry(&mut state, SMART_STATE_LOCKING, 0.6, &mut unlocking, 1, 0.20, grace));
+        assert_eq!(state, SMART_STATE_LOCKING);
+        assert!((unlocking - 0.40).abs() < 1e-5);
+
+        // Return inside cone: resets grace timer.
+        assert!(!apply_locking_grace_entry(&mut state, SMART_STATE_LOCKING, 0.65, &mut unlocking, 1, 0.016, grace));
+        assert_eq!(state, SMART_STATE_LOCKING);
+        assert_eq!(unlocking, 0.0);
+
+        // Drift past grace window: drops cleanly to Visible(1).
+        state = SMART_STATE_VISIBLE;
+        assert!(apply_locking_grace_entry(&mut state, SMART_STATE_LOCKING, 0.65, &mut unlocking, 1, 0.25, grace));
+        state = SMART_STATE_VISIBLE;
+        assert!(!apply_locking_grace_entry(&mut state, SMART_STATE_LOCKING, 0.65, &mut unlocking, 1, 0.25, grace));
+        assert_eq!(state, SMART_STATE_VISIBLE);
+        assert_eq!(unlocking, 0.0);
+
+        // Never rescues targets without LOS or without prior Locking progress.
+        state = SMART_STATE_VISIBLE;
+        unlocking = 0.0;
+        assert!(!apply_locking_grace_entry(&mut state, SMART_STATE_LOCKING, 0.0, &mut unlocking, 1, 0.1, grace));
+        assert_eq!(state, SMART_STATE_VISIBLE);
+        assert!(!apply_locking_grace_entry(&mut state, SMART_STATE_LOCKING, 0.6, &mut unlocking, 0, 0.1, grace));
+        assert_eq!(state, SMART_STATE_VISIBLE);
     }
 }

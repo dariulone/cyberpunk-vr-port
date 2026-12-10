@@ -431,13 +431,13 @@ fn apply_streaming_placed(on: bool) {
     }
     const SITES: [Site; 2] = [
         Site {
-            rva: 0x3480EC,
+            rva: 0x38F3175,
             opcode: &[0x81, 0xF9],
             original: 0x0001_0000,
             raised: 0x0100_0000,
         },
         Site {
-            rva: 0x3448E3,
+            rva: 0x38E7ADA,
             opcode: &[0x3D],
             original: 0x0003_FFFF,
             raised: 0x01FF_FFFF,
@@ -510,9 +510,9 @@ pub extern "C" fn cvr_poll_streaming_placed() {
     }
 }
 
-/// The shader-visible heap's base constant (mov eax, 0xDC240), raised so two full views fit -- OFF: the runtime
+/// The shader-visible heap's base constant (2.51: mov ecx, 0xDC240), raised so two full views fit -- OFF: the runtime
 /// refuses a shader-visible heap past 1,000,000 descriptors.
-const DESC_HEAP_SIZE_MOV_RVA: usize = 0x8EB88A;
+const DESC_HEAP_SIZE_MOV_RVA: usize = 0x391CB8E;
 const DESC_HEAP_SIZE_ORIG: u32 = 0x000D_C240;
 const DESC_HEAP_SIZE_NEW: u32 = 0x001D_C240;
 #[no_mangle]
@@ -539,7 +539,7 @@ pub extern "C" fn cvr_patch_descriptor_heap_size() {
         };
         return;
     };
-    if op != 0xB8 || imm != DESC_HEAP_SIZE_ORIG {
+    if op != 0xB9 || imm != DESC_HEAP_SIZE_ORIG {
         // SAFETY: as above.
         unsafe {
             core::ptr::write_volatile(&raw mut CyberpunkVR_DebugDescHeapResized, 0xFFFF_FFFF)
@@ -641,7 +641,6 @@ unsafe extern "system" fn create_descriptor_heap(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    let ret_abs = return_address();
     cvr_count_creation(4, 0, core::ptr::null());
     let rt = rt();
     let mutation = (rt.mutation_enter)();
@@ -658,6 +657,7 @@ unsafe extern "system" fn create_descriptor_heap(
             && shader_visible
             && d.NumDescriptors >= 0x40000
         {
+            let ret_abs = return_address();
             let rva = ret_abs.wrapping_sub(exe_base());
             // SAFETY: exports of the C++ half.
             unsafe {
@@ -725,14 +725,18 @@ unsafe extern "system" fn create_committed_resource(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    let caller = return_address();
-    let start = clock();
+    // The caller's stack frame and the creation clock only for the diagnostics' counters and the census.
+    let timed = diagnostics();
+    let caller = if timed || crate::resource_census::enabled() { return_address() } else { 0 };
+    let start = if timed { clock() } else { 0 };
     // SAFETY: the original, saved before the slot was replaced.
     let hr = unsafe {
         let original: CreateCommittedFn = core::mem::transmute(ORIGINAL_COMMITTED.load(Acquire));
         original(this, hp, hf, d, st, cv, riid, out)
     };
-    count_time(12, start);
+    if timed {
+        count_time(12, start);
+    }
     // SAFETY: the caller's out pointer.
     if hr.is_ok() && !out.is_null() && unsafe { !(*out).is_null() } {
         let bytes = allocation_bytes(this, d);
@@ -764,14 +768,18 @@ unsafe extern "system" fn create_committed_resource1(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    let caller = return_address();
-    let start = clock();
+    // The caller's stack frame and the creation clock only for the diagnostics' counters and the census.
+    let timed = diagnostics();
+    let caller = if timed || crate::resource_census::enabled() { return_address() } else { 0 };
+    let start = if timed { clock() } else { 0 };
     // SAFETY: as above.
     let result = unsafe {
         let original: CreateCommitted1Fn = core::mem::transmute(ORIGINAL_COMMITTED1.load(Acquire));
         original(this, heap, flags, desc, state, clear, session, iid, out)
     };
-    count_time(12, start);
+    if timed {
+        count_time(12, start);
+    }
     // SAFETY: the caller's out pointer.
     if result.is_ok() && !out.is_null() && unsafe { !(*out).is_null() } {
         let bytes = allocation_bytes(this, desc);
@@ -802,14 +810,18 @@ unsafe extern "system" fn create_placed_resource(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    let caller = return_address();
-    let start = clock();
+    // The caller's stack frame and the creation clock only for the diagnostics' counters and the census.
+    let timed = diagnostics();
+    let caller = if timed || crate::resource_census::enabled() { return_address() } else { 0 };
+    let start = if timed { clock() } else { 0 };
     // SAFETY: as above.
     let hr = unsafe {
         let original: CreatePlacedFn = core::mem::transmute(ORIGINAL_PLACED.load(Acquire));
         original(this, heap, offset, d, st, cv, riid, out)
     };
-    count_time(13, start);
+    if timed {
+        count_time(13, start);
+    }
     // SAFETY: the caller's out pointer.
     if hr.is_ok() && !out.is_null() && unsafe { !(*out).is_null() } {
         let bytes = allocation_bytes(this, d);

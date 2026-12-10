@@ -174,7 +174,7 @@ mod abi {
         }
     }
 
-    /// The resolver's original (sub_140334810), written by the install pass (engine_detours.rs registers the hook).
+    /// The resolver's original (sub_1435AC4A0), written by the install pass (engine_detours.rs registers the hook).
     #[no_mangle]
     pub static cvr_resolve3d20_original: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     /// Post-colour ids: (salt << 24) ^ 0x3D7E6258, the salt only in the top byte.

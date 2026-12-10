@@ -103,7 +103,7 @@
     "0xaa90": "CET RVA"
   },
   "rva": {
-    "0x559144": "certified node work (table)",
+    "0x24994a0": "certified node work (table)",
     "0x982ca0": "definition range",
     "0x982ee6": "definition range",
     "0x982f25": "definition range",
@@ -122,9 +122,9 @@
     "0x2e762d7": "definition range",
     "0x9507b7": "physical ray origin callsite",
     "0x9507ec": "physical ray forward callsite",
-    "0x36f44cc": "bound of the 4-byte read at RVA 0x314AB00"
+    "0x49e9eec": "bound of the 4-byte read at RVA 0x314AB00"
   },
   "text_end": [
-    "0x2ff3000"
+    "0x425f000"
   ]
 }

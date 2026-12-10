@@ -238,7 +238,7 @@ static inline void ProvRotVec(const float* q, const float* v, float* o) {
 // projectile gets aimed down the player's barrel.
 //
 // The chain to the shooter, measured live and confirmed against the original slot-33 implementation
-// (RVA 0x7619FC, which does exactly `src = *(this+0x78); src->vtable[0x10](src, outQuat)`):
+// (RVA 0x1723AA0, which does exactly `src = *(this+0x78); src->vtable[0x10](src, outQuat)`):
 //
 //     provider + 0x78  ->  orientation source
 //     source   + 0x10  ->  gameAttack_Projectile        (class name read from its live CClass)
@@ -261,7 +261,7 @@ static inline void ProvRotVec(const float* q, const float* v, float* o) {
 // attack at all.
 //
 // Static analysis says why, and turns the measurement into structure. gameIAttack's base destructor
-// (RVA 0x5FC4B4) releases exactly four WeakHandles, through the same weak-handle destructor:
+// (RVA 0x20C4FB0) releases exactly four WeakHandles, through the same weak-handle destructor:
 //
 //     sub_140409774(this + 21)   // +0xA8
 //     sub_140409774(this + 23)   // +0xB8
@@ -272,7 +272,7 @@ static inline void ProvRotVec(const float* q, const float* v, float* o) {
 // both held the player and SHARED one refcount block (two handles to one object -- instigator and
 // source are the same entity when the player shoots), +0xB8 held a different object, +0xA8 was null.
 // These are the attack's participants, named the way gameAttackInitContext names them: its RTTI
-// registration (RVA 0xF2CDA8) declares record at +0, instigator at +0x10, source at +0x20 and weapon
+// registration (RVA 0x20C1300) declares record at +0, instigator at +0x10, source at +0x20 and weapon
 // at +0x30. There is no TARGET among them, which is precisely why 156 NPC attacks mentioned the
 // player nowhere.
 //
@@ -362,7 +362,7 @@ static bool ProvIsPlayersAttack(int aClass, uintptr_t aProvider) {
 // a projectile down the barrel, but where it starts is asked of entFuncPositionProvider, and that
 // still answered with the camera: the round left the player's eyes along the barrel's direction.
 //
-// Slot 33 of its vtable (RVA 0x761A80 on 2.31) is GetWorldPosition(this, Vector3* out) -> out: the
+// Slot 33 of its vtable (RVA 0x17200D0 on 2.31) is GetWorldPosition(this, Vector3* out) -> out: the
 // source's position plus the offset at +0x40, the source at +0x88. The source is laid out like the
 // orientation provider's (+0x78 there): the attack at source+0x10, its participant handles at the
 // same four offsets, so the owner test is the same one on a different first hop.

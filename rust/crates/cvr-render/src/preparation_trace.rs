@@ -649,7 +649,7 @@ pub fn output(k: u32, output: u64) {
     });
 }
 pub fn consume(node: u32, side: i32, context: u64, span: u64) {
-    if node != 0x33DDA4 || !(0..=1).contains(&side) {
+    if node != 0x33F76D0 || !(0..=1).contains(&side) {
         return;
     }
     if run_active() {
@@ -1057,7 +1057,7 @@ pub fn set_copy_source(value: CopySource) -> CopySource {
 /// `scope` is the .cpp's live DrawScope.
 pub unsafe fn draw_scope_enter(scope: *mut DrawScope, node: u32, side: i32, args: u64) {
     unsafe { (*scope).previous = DRAW_SCOPE.with(|d| d.replace(scope)) };
-    if node != 0x33DDA4 || !(0..=1).contains(&side) {
+    if node != 0x33F76D0 || !(0..=1).contains(&side) {
         return;
     }
     change(|s| {
@@ -1261,9 +1261,9 @@ pub fn publish_graph_parent_source(nodes: &[crate::native::graph_snapshot::Node]
 pub fn prepare_graph_parent_code_guards(base: u64) {
     const FUNCTIONS: [crate::native::graph_parent::Code; 4] = [
         crate::native::graph_parent::Code { rva: 0x40B10C, bytes: 0x82, hash: 0x177E_F1EE_2846_E667 },
-        crate::native::graph_parent::Code { rva: 0x333374, bytes: 0x98, hash: 0x6B7C_1293_E981_4833 },
+        crate::native::graph_parent::Code { rva: 0x33F1F70, bytes: 0x98, hash: 0x6B7C_1293_E981_4833 },
         crate::native::graph_parent::Code { rva: 0x40AEF8, bytes: 0xD8, hash: 0x4232_C2AC_8E04_3AAD },
-        crate::native::graph_parent::Code { rva: 0xB3FCFC, bytes: 0xAF, hash: 0x9125_9D62_4E26_FF57 },
+        crate::native::graph_parent::Code { rva: 0x3516700, bytes: 0xAF, hash: 0x9125_9D62_4E26_FF57 },
     ];
     let mut code = PARENT_CODE.lock().unwrap_or_else(|e| e.into_inner());
     let receipt = code.get_or_insert_with(Default::default);
@@ -1636,13 +1636,13 @@ mod tests {
         assert!(rows[0].kind == kind::STAGE_BEGIN && rows[0].storage == 0x5151 && rows[0].stage == 3 && rows[0].mode == 7);
         assert!(rows[1].kind == kind::STAGE_END && rows[1].count == 2 && rows[1].offset == 0, "the output's packets");
         let span = [packets.as_ptr() as u64, packets.as_ptr() as u64 + 32];
-        consume(0x33DDA4, 1, args.as_ptr() as u64, span.as_ptr() as u64);
+        consume(0x33F76D0, 1, args.as_ptr() as u64, span.as_ptr() as u64);
         consume(0x1234, 1, args.as_ptr() as u64, span.as_ptr() as u64);
         let s = lock();
         assert!(s.records.len() == 3 && s.records[2].count == 2 && s.records[2].offset == 2 && s.data[3].second == 4, "another node is not traced");
         drop(s);
         let mut scope = DrawScope { previous: core::ptr::null_mut(), source: Record::default(), capture_epoch: 0, lists: [0; 64], draws: [0; 64], count: 0, valid: false };
-        unsafe { draw_scope_enter(&mut scope, 0x33DDA4, 0, args.as_ptr() as u64) };
+        unsafe { draw_scope_enter(&mut scope, 0x33F76D0, 0, args.as_ptr() as u64) };
         assert!(scope.valid && current_draw_tag().stage == 3);
         draw_recorded(0x4000);
         draw_recorded(0x4000);

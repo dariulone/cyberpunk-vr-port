@@ -1,7 +1,7 @@
 //! The IA snapshot's game-code checks (src/Render/NativeIaSnapshot.cpp, `GeometryPoolCompatible`,
 //! `PlacementCompatible`, `ImageBytes` and `AllocationOffset`'s guard): each code contract's bytes at its image RVA
 //! hash (FNV-1a 64) to the recorded value; the game image's size from its PE headers (an AMD64 PE32+ image larger than
-//! 0x306EC50 bytes, else 0); and the placed allocation's offset getter -- reached through the allocation's block
+//! 0x49EB948 bytes, else 0); and the placed allocation's offset getter -- reached through the allocation's block
 //! (+0x48), its metadata (+0x40), the metadata's table and the table's method (+0x30) -- lies in committed, executable,
 //! unguarded memory of the game image.
 //!
@@ -24,9 +24,9 @@ const fn code(rva: u32, bytes: u32, hash: u64) -> Code {
 }
 /// GeometryPoolCompatible's contract.
 pub const GEOMETRY_POOL: [Code; 4] = [
-    code(0x3DF71C, 0x6B, 0x323015FE897D094A),
-    code(0x688F14, 0x312, 0x5A2C9974DB89880F),
-    code(0x3445AC, 0x5A4, 0x5C372BC97D5DEB01),
+    code(0x38E9E20, 0x6B, 0x323015FE897D094A),
+    code(0x38E9ED0, 0x312, 0x5A2C9974DB89880F),
+    code(0x38E7720, 0x5A4, 0x5C372BC97D5DEB01),
     code(0x3490F4, 0x62, 0xAF5DD974E8F5ED23),
 ];
 /// PlacementCompatible's contract.
@@ -61,7 +61,7 @@ pub fn image_bytes(read: &impl Fn(u64, &mut [u8]) -> bool, base: u64) -> u64 {
         return 0;
     }
     let size = u64::from(u32::from_le_bytes(nt[80..84].try_into().unwrap()));
-    if size <= 0x306EC50 || size > u64::MAX - base {
+    if size <= 0x49EB948 || size > u64::MAX - base {
         return 0;
     }
     size
@@ -168,21 +168,21 @@ mod tests {
     #[test]
     fn images() {
         let base = 0x10000u64;
-        assert_eq!(image_bytes(&memory(base, image(0x100, 0x8664, 0x20B, 0x4000000)), base), 0x4000000);
-        assert_eq!(image_bytes(&memory(base, image(0x100, 0x8664, 0x20B, 0x306EC50)), base), 0);
-        assert_eq!(image_bytes(&memory(base, image(0x100, 0x8664, 0x20B, 0x306EC51)), base), 0x306EC51);
-        assert_eq!(image_bytes(&memory(base, image(0x100, 0x14C, 0x20B, 0x4000000)), base), 0);
-        assert_eq!(image_bytes(&memory(base, image(0x100, 0x8664, 0x10B, 0x4000000)), base), 0);
-        assert_eq!(image_bytes(&memory(base, image(0, 0x8664, 0x20B, 0x4000000)), base), 0);
-        assert_eq!(image_bytes(&memory(base, image(0x100001, 0x8664, 0x20B, 0x4000000)), base), 0);
-        let mut b = image(0x100, 0x8664, 0x20B, 0x4000000);
+        assert_eq!(image_bytes(&memory(base, image(0x100, 0x8664, 0x20B, 0x5000000)), base), 0x5000000);
+        assert_eq!(image_bytes(&memory(base, image(0x100, 0x8664, 0x20B, 0x49EB948)), base), 0);
+        assert_eq!(image_bytes(&memory(base, image(0x100, 0x8664, 0x20B, 0x49EB949)), base), 0x49EB949);
+        assert_eq!(image_bytes(&memory(base, image(0x100, 0x14C, 0x20B, 0x5000000)), base), 0);
+        assert_eq!(image_bytes(&memory(base, image(0x100, 0x8664, 0x10B, 0x5000000)), base), 0);
+        assert_eq!(image_bytes(&memory(base, image(0, 0x8664, 0x20B, 0x5000000)), base), 0);
+        assert_eq!(image_bytes(&memory(base, image(0x100001, 0x8664, 0x20B, 0x5000000)), base), 0);
+        let mut b = image(0x100, 0x8664, 0x20B, 0x5000000);
         b[0] = b'N';
         assert_eq!(image_bytes(&memory(base, b), base), 0);
-        let mut b = image(0x100, 0x8664, 0x20B, 0x4000000);
+        let mut b = image(0x100, 0x8664, 0x20B, 0x5000000);
         b[0x100] = 0;
         assert_eq!(image_bytes(&memory(base, b), base), 0);
         // The NT headers must be readable whole.
-        let mut b = image(0x100, 0x8664, 0x20B, 0x4000000);
+        let mut b = image(0x100, 0x8664, 0x20B, 0x5000000);
         b.truncate(0x100 + NT_BYTES - 1);
         assert_eq!(image_bytes(&memory(base, b), base), 0);
     }

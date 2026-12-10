@@ -78,7 +78,7 @@ unsafe fn device_widgets(controller: *mut c_void) -> Result<Vec<Handle>, String>
 
 /// The mod's resolve(): the visible keypad's root widget, null when there is none.
 fn resolve() -> Result<Handle, String> {
-    use super::boards::{definition, field, get, local_board, system_board};
+    use super::boards::{cached_field, get, in_menu_cached, psm_board};
     let none = Handle::null();
     if super::hud_clearance::OVERLAY_ACTIVE.load(Ordering::Relaxed) {
         return Ok(none);
@@ -89,20 +89,15 @@ fn resolve() -> Result<Handle, String> {
     if player.is_null() {
         return Ok(none);
     }
-    let defs = super::boards::defs()?;
-    let ui = definition(&defs, "UI_System")?;
-    let menu = system_board(ui)?;
-    if !menu.is_null() && get::<bool>(&menu, "GetBool", field(ui, "IsInMenu")?)? {
+    // No board is no menu here.
+    if in_menu_cached(&player)? == Some(true) {
         return Ok(none);
     }
-    // SAFETY: the player, held.
-    let id = unsafe { method::<u64>(player.instance, "GetEntityID", &[]) }.ok_or("GetEntityID failed")?;
-    let psm_def = definition(&defs, "PlayerStateMachine")?;
-    let psm = local_board(id, psm_def)?;
-    if psm.is_null() || !get::<bool>(&psm, "GetBool", field(psm_def, "IsUIZoomDevice")?)? {
+    let psm = psm_board(&player)?;
+    if psm.is_null() || !get::<bool>(&psm, "GetBool", cached_field("PlayerStateMachine", "IsUIZoomDevice")?)? {
         return Ok(none);
     }
-    let device = get::<u64>(&psm, "GetEntityID", field(psm_def, "UIZoomDeviceID")?)?;
+    let device = get::<u64>(&psm, "GetEntityID", cached_field("PlayerStateMachine", "UIZoomDeviceID")?)?;
     let find = native_class_function("ScriptGameInstance", "FindEntityByID").ok_or("no FindEntityByID")?;
     let game = crate::script_call::game_instance();
     // SAFETY: the game instance's static; each object held by its handle for the calls after it.

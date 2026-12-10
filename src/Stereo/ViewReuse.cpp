@@ -121,13 +121,13 @@ static void __fastcall Detour_DistantPrepare(void* a1, void* a2, void* a3) {
 
 // --- Volumetric clouds: hand VRCAM MAIN's cloud constants ----------------------------
 // MEASURED live in both views (x64dbg, breakpoint inside CRenderNode_RenderVolumetricClouds
-// sub_1407F23B4 right after it resolves its view object): the cloud parameter block at
+// sub_143579D60 right after it resolves its view object): the cloud parameter block at
 // viewData+0x550 is byte-identical between MAIN and VRCAM for its first 0x9C bytes, and then
 // differs in EXACTLY six floats at +0x9C..+0xB3 -- the wind-scroll offsets of the three
 // cloud-noise octaves. MAIN carried the offsets accumulated over the session,
 //     (-29.50, -255.00)   (-39.29, -412.05)   (-49.58, -433.98)
 // while VRCAM's were ZERO and stayed zero: the engine only ever advances the primary view's.
-// sub_1407F825C multiplies those six by 0.1 into the cloud constant buffer as the UV offsets
+// sub_1433E7990 multiplies those six by 0.1 into the cloud constant buffer as the UV offsets
 // of the three noise layers, so the two eyes sample the cloud field in completely different
 // places -- different shapes, a cloud present in one eye and absent in the other, and no
 // convergence while standing still (which is what ruled temporal accumulation out).
@@ -139,13 +139,13 @@ static void __fastcall Detour_DistantPrepare(void* a1, void* a2, void* a3) {
 // ONLY those six values are mirrored. Copying the whole buffer was tried first and is WRONG:
 // it makes VRCAM's clouds disappear entirely (tested live, both variants). The buffer also
 // carries fields that are genuinely per-view -- +140/+160/+164 come out of the frame's
-// resource resolve (sub_140334810), i.e. descriptor indices for TRANSIENT targets, so MAIN's
+// resource resolve (sub_1435AC4A0), i.e. descriptor indices for TRANSIENT targets, so MAIN's
 // point at memory that has been aliased to something else by the time VRCAM's pass runs.
 // +168/+172 are that view's jitter and +144/+148 its resolved cloud-target size.
 //
-// Blast radius is clouds and nothing else: sub_1407F825C's only caller in the 169-node graph
+// Blast radius is clouds and nothing else: sub_1433E7990's only caller in the 169-node graph
 // is the volumetric-clouds node, and viewData+0x430/+0x550 are read by no other node either.
-// Size is exact, not assumed -- the caller follows the fill with sub_14041A780(0xC0, Src).
+// Size is exact, not assumed -- the caller follows the fill with sub_143901BB0(0xC0, Src).
 #if !CVR_RUST_VRIK
 constexpr size_t    CLOUD_CB_BYTES    = 192;        // 0xC0, per the upload right after it
 #endif
@@ -465,7 +465,7 @@ static void ctx_diff_vrcam(__int64 ctx) {
         memcpy(ref, g_ctx_main, CTX_BYTES);
     }
     block_diff_log("graphCtx", ref, cur, CTX_BYTES);
-    // ALL the frame-graph feature words, not just f0/f1. sub_14033E358 indexes them as
+    // ALL the frame-graph feature words, not just f0/f1. sub_1433E75A0 indexes them as
     //     *(ctx + 8*(bit >> 6) + 6096)
     // so the bitset runs well past the two words this project has always logged and forced. A
     // bit MAIN has and VRCAM lacks in word 2 or beyond would gate a node exactly like bit 25
@@ -504,6 +504,8 @@ static void viewdata_capture_main(__int64 vd) {
     g_vd_have.store(true, std::memory_order_release);
 }
 
+static inline bool viewdata_qword_is_pointer(uint64_t q);
+
 // Logged on a timer, not once, so the scene can be changed (step into the rain, walk up to the
 // stalls) and a fresh answer read out without a restart.
 static void viewdata_diff_vrcam(__int64 vd) {
@@ -524,10 +526,10 @@ static void viewdata_diff_vrcam(__int64 vd) {
     }
     s_last = now;
     block_diff_log("viewData", ref, cur, n);
-    // THE FOG-OVERLAY INPUTS, BY NAME. sub_1407F3C20 (RenderFogOverlay) reads a float block at
+    // THE FOG-OVERLAY INPUTS, BY NAME. sub_143574CC0 (RenderFogOverlay) reads a float block at
     // viewData+0x8C0 and gates the whole distant-fog path on viewData+0x920 > 0.0:
     //     if ((f0 & 0x7E7EA0) == 0 && !sub_14033AA6C(ctx+20) || *(float*)(vd+2336) <= 0.0) v6 = 0;
-    //     if ((f0 & 0x1082850) || (f0 & 0x47C3E60) || v6) { ...fog... }
+    //     if ((f0 & 0x1082850) || (f0 & 0x5B6E880) || v6) { ...fog... }
     //     v19 = (float*)(vd + 2240);  v21 = *(vd+2332) * *(float*)(vd+2328);
     // These are not holes -- both views have values there -- so the hole report above cannot see
     // them. A fog that is too strong hides the far city AND washes the stars out of the sky,
@@ -563,7 +565,7 @@ static void viewdata_diff_vrcam(__int64 vd) {
         if (used < static_cast<int>(sizeof(vals)) - 80)
             used += snprintf(vals + used, sizeof(vals) - used,
                              "b%zu@%X{%.4g,%.4g%s} ", i, h.off, f0, f1,
-                             (h.len >= 8 && q >= 0x10000000000ull && q < 0x7FFFFFFFFFFFull)
+                             (h.len >= 8 && viewdata_qword_is_pointer(q))
                                  ? ",PTR" : "");
     }
     log("[vdiff] MAIN's values in the holes: %s", vals);
@@ -585,7 +587,7 @@ static void viewdata_diff_vrcam(__int64 vd) {
 //         weight = *(float*)(entry + 4)              // its blend phase
 //         if it has faded out          -> THE ENTRY IS ERASED FROM THE LIST
 //         if weight == 1.0             -> state 1 -> 0, fully blended in
-//         else apply it to `source`    (sub_1404928E4, which also reads source+0xF88)
+//         else apply it to `source`    (sub_140F98150, which also reads source+0xF88)
 //     LeaveCriticalSection
 //
 // That is where the game puts focus_mode.envparam, which is why running it for our source is what
@@ -601,7 +603,7 @@ static void viewdata_diff_vrcam(__int64 vd) {
 // THE HAZARD, stated because it is specific and not hypothetical: this MUTATES SHARED STATE. It
 // erases faded entries from a list held under a critical section, and we call it a second time per
 // frame from another thread. Evicting an entry before MAIN's own call reaches it is the same class of
-// fault as the one-shot flag in the composition assign sub_140545714, which is what made MAIN judder
+// fault as the one-shot flag in the composition assign sub_140D34C90, which is what made MAIN judder
 // and the HUD flicker. Its params pointer is a persistent heap object (measured identical across
 // frames), captured here from MAIN's own call.
 //
@@ -684,7 +686,7 @@ CVR_DETOUR("[viewparams] per-view parameter apply sub_140492838", VIEW_PARAMS_AP
 // MODE 2: THE SAME APPLY, WITHOUT THE ERASE.
 //
 // The destructive half is separable, which is the whole point. sub_140492838 is a loop that calls
-// sub_1404928E4 per entry and ERASES the entry when it answers 1; the apply itself is the callee. So
+// sub_140F98150 per entry and ERASES the entry when it answers 1; the apply itself is the callee. So
 // the list is walked here instead, the callee is called, and nothing is ever removed.
 //
 // The structure, read off the outer loop: `stack` holds a bucket count at +128 and a CRITICAL_SECTION
@@ -694,7 +696,7 @@ CVR_DETOUR("[viewparams] per-view parameter apply sub_140492838", VIEW_PARAMS_AP
 //
 // Two things make this safe where the whole pass was not:
 //
-//   * nothing is erased. sub_1404928E4 still mutates the ENTRY -- state 2 -> 0 on a faded override,
+//   * nothing is erased. sub_140F98150 still mutates the ENTRY -- state 2 -> 0 on a faded override,
 //     1 -> 0 on one that has finished blending in -- but both are idempotent transitions MAIN's own
 //     call makes anyway. Removing a list element from a second thread is not.
 //   * an entry the engine WOULD erase is skipped rather than applied. Applying it would zero its
@@ -833,8 +835,27 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugViewDataFixes = 0;
 // One qword, not a range. The env mirror below copies eight bytes at a time so that a range which
 // merely STRADDLES a pointer still delivers its floats instead of being refused whole -- degrade,
 // never refuse, which is the rule for anything on the path that makes the VR picture.
+static bool viewdata_low_heap_process() {
+    static const bool s_low = []() -> bool {
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        if (ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr) return true;
+        DWORD flags = 0;
+        if (GetProcessMitigationPolicy(GetCurrentProcess(), ProcessASLRPolicy, &flags, sizeof(flags)) && (flags & 0x5u) != 0x5u)
+            return true;
+        auto* probe = new uint64_t(0);
+        const auto addr = reinterpret_cast<uint64_t>(probe);
+        delete probe;
+        return addr < 0x10000000000ull;
+    }();
+    return s_low;
+}
+
 static inline bool viewdata_qword_is_pointer(uint64_t q) {
-    return q >= 0x10000000000ull && q < 0x7FFFFFFFFFFFull;
+    if (q >= 0x10000000000ull && q < 0x7FFFFFFFFFFFull) return true;
+    if (!viewdata_low_heap_process() || q < 0x100000ull || q >= 0x10000000000ull || (q & 7ull) != 0) return false;
+    uint8_t byte = 0;
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(q), &byte, 1, &copied) && copied == 1;
 }
 
 static bool viewdata_looks_like_pointer(const uint8_t* p, size_t len) {
@@ -842,7 +863,7 @@ static bool viewdata_looks_like_pointer(const uint8_t* p, size_t len) {
     for (size_t i = 0; i + 8 <= len; i += 8) {
         uint64_t q;
         memcpy(&q, p + i, 8);
-        if (q >= 0x10000000000ull && q < 0x7FFFFFFFFFFFull) return true;
+        if (viewdata_qword_is_pointer(q)) return true;
     }
     return false;
 }
@@ -856,10 +877,10 @@ static bool viewdata_looks_like_pointer(const uint8_t* p, size_t len) {
 //     0x8C0 {M 1.5 | V 3}   0x8C8 {M 0.75 | V 0.5}   0x8CC {M 1 | V 4}
 //     0x918 {M 0.5 | V 1}   0x920 {M 0    | V 0.00025}
 //
-// 0x920 is not a parameter, it is THE SWITCH. From sub_1407F3C20 (RenderFogOverlay):
+// 0x920 is not a parameter, it is THE SWITCH. From sub_143574CC0 (RenderFogOverlay):
 //     if ((f0 & 0x7E7EA0) == 0 && !sub_14033AA6C(ctx+20)
 //         || (v6 = 1, *(float*)(vd + 0x920) <= 0.0))   v6 = 0;
-//     if ((f0 & 0x1082850) || (f0 & 0x47C3E60) || v6) { ... if (v6) <the distant-fog branch> }
+//     if ((f0 & 0x1082850) || (f0 & 0x5B6E880) || v6) { ... if (v6) <the distant-fog branch> }
 // v6 can only survive as 1 when vd+0x920 is strictly positive. MAIN holds exactly 0 there and so
 // never enters that branch; VRCAM holds 0.00025 and always does. The second eye runs a
 // distant-fog path the first eye does not have, with the parameters beside it 2x to 4x MAIN's.
@@ -888,7 +909,7 @@ extern "C" __declspec(dllexport) uint32_t CyberpunkVR_FogMirrorMask = 7;
 extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugFogMirrors = 0;
 #endif
 // WIDENED after the first attempt left the night still wrong. Six floats was not the block:
-// MAIN's own branch in sub_1407F3C20 does `sub_140201A58(v19 + 35, ...)` with
+// MAIN's own branch in sub_143574CC0 does `sub_140201A58(v19 + 35, ...)` with
 // v19 = (float*)(viewData + 0x8C0), so the parameter array is 36 floats -- 0x8C0 .. 0x94F --
 // and 0x910/0x914 are read by the other branch beside 0x918/0x91C/0x920. Bit 2 now covers all
 // of it, which makes bits 0 and 1 subsets kept only for bisecting.
@@ -1165,7 +1186,7 @@ static const FogRange kEnvMirror[] = {
     //      and the fog then adds +0.049 to BOTH
     //   3. of the sixteen textures that action reads, fifteen agree at that pixel and ONE does not:
     //      ResourceId::32983, R8_UNORM 2560x2560, VRCAM 1.0000 against MAIN 0.0157
-    //   4. that mask is written by ScreenSpaceReflections (RVA 0x77A100), three dispatches in EACH view --
+    //   4. that mask is written by ScreenSpaceReflections (RVA 0x341D690), three dispatches in EACH view --
     //      so the second view does run the pass; it just gets a different answer
     //   5. its 372-byte constant block differs in two fields: [22].y = 4000 against 1, and
     //      [22].z = 5000 against 8. The 4000/1 pair is exactly viewData+0x720, which bit 11 now mirrors.
@@ -1496,7 +1517,7 @@ static __int64 __fastcall Detour_CloudCbFill(__int64 a1, __int64 a2, __int64 a3,
 // Matching atlas slots does not establish freshness for a moving light. Exact
 // stale-frame timing is still unmeasured; retain reuse only as an opt-in experiment.
 // See docs/local-shadow-motion-20260923.md for the live evidence and tradeoff.
-// CRenderNode_RenderLocalShadowMaps sub_140B7CF7C renders per-light local shadow maps
+// CRenderNode_RenderLocalShadowMaps sub_1435549A0 renders per-light local shadow maps
 // into the SHARED committed VSM atlas (Resource_26424/26425, 512x512x10 R16G16) indexed
 // by a SHARED slot table: mgr = *(ctx+0x1E10), slots @ mgr+801280, count @ mgr+801292.
 // VERIFIED live IDENTICAL for vrcam & main (mgr 0x179157472C0 / slots 0x175279EAD20)
@@ -1634,16 +1655,16 @@ void envptr_report() {
 // IDA named it, headless, on the existing database (tools/ida_sky_probe.py):
 //
 //     sub_1407F86CC  RenderSkyScattering node work
-//         if ( sub_14033E358(a2, 35) )                     // feature bit 35
+//         if ( sub_1433E75A0(a2, 35) )                     // feature bit 35
 //             if ( !sub_14033AA6C(*(a2+24) + 20) )         // 24 = 0x18 = the view ctx, then +0x14
-//                 if ( *(qword_143BBCAE8 + 200) ) sub_1407F8714(...)   // the actual work
+//                 if ( *(qword_144FC2BE0 + 200) ) sub_143408E90(...)   // the actual work
 //
 //     bool sub_14033AA6C(_DWORD *a1) { return *a1 >= a1[2] || a1[1] >= a1[3]; }
 //
 // That is an EMPTY-RECTANGLE test on four dwords at ctx+0x14: x0>=x1 || y0>=y1. Sky scattering runs only
 // while that rect is NON-empty. The same predicate gates the distant-fog branch -- see the fog mirror note
-// above, which had already reverse-engineered `!sub_14033AA6C(ctx+20)` inside sub_1407F3C20 -- and it gates
-// RenderRainMap too: two of its 67 call sites, 0x3726F2 and 0x3727EB, are inside node 0x5AA54C.
+// above, which had already reverse-engineered `!sub_14033AA6C(ctx+20)` inside sub_143574CC0 -- and it gates
+// RenderRainMap too: two of its 67 call sites, 0x3726F2 and 0x3727EB, are inside node 0x3588FE0.
 //
 // So ONE pair of fields decides whether a view gets sky scattering, the rain map and the distant fog. That is
 // the shape of the reported symptom: interior lighting wrong in every way at once -- glasses lit blue like the
@@ -1671,9 +1692,9 @@ namespace {
 // passes that gate. The remaining two are the feature-bit test and a global, and guessing which is the third
 // guess in a row this file would have paid for. So the probe now evaluates exactly what the engine evaluates:
 //
-//     sub_14033E358(a2, 35)             the feature bit, called through the engine's own test
+//     sub_1433E75A0(a2, 35)             the feature bit, called through the engine's own test
 //     !sub_14033AA6C(ctx + 0x14)        the empty-rect test (already innocent)
-//     *(qword_143BBCAE8 + 200)          a global, expected view-independent
+//     *(qword_144FC2BE0 + 200)          a global, expected view-independent
 struct ViewRect { int32_t x0, y0, x1, y1; int bit35, glob; bool have; };
 ViewRect g_viewrect[2] = {};      // [0] = MAIN, [1] = second view
 
@@ -1723,12 +1744,12 @@ static __int64 __fastcall Detour_SkyScattering(void* a1, void* a2) {
                         reinterpret_cast<uint8_t*>(g_exe_base) + FEATURE_BIT_TEST_RVA);
                     slot.bit35 = fb(a2, 35) ? 1 : 0;
                 }
-                // The global the node checks last: *(qword_143BBCAE8 + 200). View-independent by nature, so
+                // The global the node checks last: *(qword_144FC2BE0 + 200). View-independent by nature, so
                 // if it reads 0 the pass is off for BOTH views and the asymmetry is elsewhere entirely.
                 slot.glob = -1;
                 if (g_exe_base) {
                     const uintptr_t pp = *reinterpret_cast<uintptr_t*>(
-                        reinterpret_cast<uint8_t*>(g_exe_base) + 0x3BBCAE8);
+                        reinterpret_cast<uint8_t*>(g_exe_base) + 0x4FC2BE0);
                     slot.glob = (pp && *reinterpret_cast<uintptr_t*>(pp + 200)) ? 1 : 0;
                 }
                 slot.have = true;
@@ -1917,7 +1938,7 @@ static char __fastcall Detour_GiNode(void* a1, void* a2) {
 // switch the SECOND view off and MAIN is correct. So MAIN was never short of data -- it was affected
 // by the mere existence of the other view.
 //
-// THE PASS. CRenderNode_WindImpulseVolumeUpdate (sub_1407F2BF0) is the only thing that injects the
+// THE PASS. CRenderNode_WindImpulseVolumeUpdate (sub_14358D310) is the only thing that injects the
 // repellers -- actors standing in vegetation, gathered by the game-side tick group the exe names
 // "RepellerComponents/FoliageRepeller" -- into the volume the foliage shaders read. It decides
 // whether to do anything from two gates:
@@ -2167,7 +2188,7 @@ static int64_t __fastcall Detour_SpeedTreeWind(void* a1, void* a2) {
 // stack at the upload (engine frames 1E37E3 153A6C 1EC46D ... -- 153A6C is inside this very node, so the
 // constants are built here rather than by a separate setup):
 //
-//     sub_1402130D0(v51, v13 + 801616);     // v51 = local cascade constants, from the SHARED record
+//     sub_1405E2FE0(v51, v13 + 801616);     // v51 = local cascade constants, from the SHARED record
 //     v20 = *(float *)(v14 + 2664);         // v14 = viewData + 16 * cascade_idx  -> PER VIEW
 //     v52 = v52 - v20;                      // two fields of the constants, adjusted by it
 //     v53 = v53 - v20;
@@ -2640,7 +2661,7 @@ static int64_t __fastcall Detour_CascadeClear(void* a1, void* a2) {
     if (casc_skip_for_main(a2)) return 1;      // 1 = the port's standing "node handled" return, see NodeCut
     return g_orig_cascade_clear(a1, a2);
 }
-CVR_DETOUR("[cascade] clear sub_1422A3F80", CASCADE_CLEAR_NODE_RVA, Detour_CascadeClear, g_orig_cascade_clear)
+CVR_DETOUR("[cascade] clear sub_143553FE0", CASCADE_CLEAR_NODE_RVA, Detour_CascadeClear, g_orig_cascade_clear)
 
 static int64_t __fastcall Detour_CascadeNode(void* a1, void* a2) {
     // This camera has its own frustum and shadow sampling transforms. Keep it
@@ -2770,15 +2791,15 @@ static int64_t __fastcall Detour_CascadeNode(void* a1, void* a2) {
 
 // ---- registered where they are defined ---------------------------------------------------------
 #if !CVR_RUST_VRIK
-CVR_DETOUR("[cascade] shadow-cascade node sub_1404EDFE0", CASCADE_NODE_RVA, Detour_CascadeNode, g_orig_cascade_node)
+CVR_DETOUR("[cascade] shadow-cascade node sub_143554200", CASCADE_NODE_RVA, Detour_CascadeNode, g_orig_cascade_node)
 CVR_DETOUR("[foliage] speedtree wind sub_140D60084", SPEEDTREE_WIND_RVA, Detour_SpeedTreeWind, g_orig_st_wind)
-CVR_DETOUR("[foliage] wind-impulse node sub_1407F2BF0", WIND_IMPULSE_NODE_RVA, Detour_WindImpulseNode, g_orig_wind_node)
-CVR_DETOUR("[clouds] cloud-CB sub_1407F825C", CLOUD_CB_FILL_RVA, Detour_CloudCbFill, g_orig_cloud_cb)
-CVR_DETOUR("[distant] distant-prepare sub_1405AEEC8", DISTANT_PREPARE_RVA, Detour_DistantPrepare, g_orig_distant_prepare)
-CVR_DETOUR("[distant] distant-render sub_1405A93E8", DISTANT_RENDER_RVA, Detour_DistantRender, g_orig_distant_render)
-CVR_DETOUR("[gi] GI-node sub_1407F4130", GI_NODE_RVA, Detour_GiNode, g_orig_gi_node)
-CVR_DETOUR("[localshadow] local-shadow sub_140B7CF7C", LOCAL_SHADOW_RVA, Detour_LocalShadowMaps, g_orig_local_shadow)
-CVR_DETOUR("[probes] reflection-probe atlas sub_140DAC960", REFLECTION_PROBES_RVA, Detour_ReflectionProbes, g_orig_reflection_probes)
+CVR_DETOUR("[foliage] wind-impulse node sub_14358D310", WIND_IMPULSE_NODE_RVA, Detour_WindImpulseNode, g_orig_wind_node)
+CVR_DETOUR("[clouds] cloud-CB sub_1433E7990", CLOUD_CB_FILL_RVA, Detour_CloudCbFill, g_orig_cloud_cb)
+CVR_DETOUR("[distant] distant-prepare sub_143583BA0", DISTANT_PREPARE_RVA, Detour_DistantPrepare, g_orig_distant_prepare)
+CVR_DETOUR("[distant] distant-render sub_143583C40", DISTANT_RENDER_RVA, Detour_DistantRender, g_orig_distant_render)
+CVR_DETOUR("[gi] GI-node sub_1433F72E0", GI_NODE_RVA, Detour_GiNode, g_orig_gi_node)
+CVR_DETOUR("[localshadow] local-shadow sub_1435549A0", LOCAL_SHADOW_RVA, Detour_LocalShadowMaps, g_orig_local_shadow)
+CVR_DETOUR("[probes] reflection-probe atlas sub_1433F7450", REFLECTION_PROBES_RVA, Detour_ReflectionProbes, g_orig_reflection_probes)
 CVR_DETOUR("[viewrect] sky-scattering node sub_1407F86CC", SKY_SCATTERING_RVA, Detour_SkyScattering, g_orig_sky_scatter)
 #endif
 
@@ -2794,7 +2815,7 @@ CVR_DETOUR("[viewrect] sky-scattering node sub_1407F86CC", SKY_SCATTERING_RVA, D
 
 // ---- the amortised sky, and the second view fighting MAIN for it ---------------------------
 //
-// PROVEN, not inferred. sub_1407F8714 (the body of CRenderNode_RenderSkyScattering) builds the
+// PROVEN, not inferred. sub_143408E90 (the body of CRenderNode_RenderSkyScattering) builds the
 // sky in SIX INSTALMENTS into a 32-byte record picked by `32 * *(BYTE*)(view + 0x16E0)`:
 //
 //     v15 = *(BYTE*)(rec + 80);                  // the shared slot cursor
@@ -2850,8 +2871,8 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugSkyMainHits = 0;
 // Sky, clouds and shadow reuse moved to src/Stereo/ViewReuse.cpp.
 
 // --- Reflection-probe reuse for VRCAM ------------------------------------
-// CRenderNode_ReflectionProbes sub_140DAC960 updates the SHARED reflection-probe manager
-// v4 = *(qword_143BBCAE8 + 200) (renderer is a GLOBAL singleton, NOT per-view ctx) via
+// CRenderNode_ReflectionProbes sub_1433F7450 updates the SHARED reflection-probe manager
+// v4 = *(qword_144FC2BE0 + 200) (renderer is a GLOBAL singleton, NOT per-view ctx) via
 // sub_14077E030 + sub_14077FCDC. Manager is structurally view-INDEPENDENT => reuse-safe by
 // construction. Probes are world-space env captures; BINDING is a separate node
 // (CRenderNode_BindEnvProbes, runs for vrcam) so skipping the UPDATE for vrcam => vrcam binds
@@ -2859,18 +2880,18 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugSkyMainHits = 0;
 // Same ABI: a2=rdx, ctx = *(a2+0x18), key @ ctx+0x28.
 
 // --- GI (diffuse indirect) reuse for VRCAM -------------------------------
-// CRenderNode_GlobalIllumination sub_1407F4130 flow (from live disasm):
+// CRenderNode_GlobalIllumination sub_1433F72E0 flow (from live disasm):
 //   result = sub_14033AA6C(*(a2+0x18)+0x14);            // early-out check
 //   if (result) return result;                          // (jnz end)
-//   renderer = *qword_143BBCAE8; mgr = *(renderer+0xB8);
+//   renderer = *qword_144FC2BE0; mgr = *(renderer+0xB8);
 //   if (mgr) { dirty-refresh; if (bit31) sub_14077F758(mgr,a2,&camVec,..); }  // UPDATE builds
 //                                                                             // SHARED 122
-//   applyMgr = *(renderer+0xC0); if (applyMgr) return sub_1407F4230(applyMgr, a2); // APPLY
+//   applyMgr = *(renderer+0xC0); if (applyMgr) return sub_143498CF0(applyMgr, a2); // APPLY
 // Both views build the SHARED committed GI cache Resource_122 (10243 R11G11B10) -> redundant.
 // Goal: vrcam should REUSE main's 122 (skip its build) but STILL apply, AND keep GIVolumes.
 // Two dead ends: (1) hooking update fn sub_14077F758 -> CRASH (apply got garbage a2, minidump:
-// sub_1407F4230+0x24). (2) clearing bit31 (VrcamFlagMode=3) skipped update cleanly BUT bit31
-// also gates RenderGIVolumes (sub_140410C64 = interior light) -> interior went dark.
+// sub_143498CF0+0x24). (2) clearing bit31 (VrcamFlagMode=3) skipped update cleanly BUT bit31
+// also gates RenderGIVolumes (sub_143578EC0 = interior light) -> interior went dark.
 // SOLUTION: hook the GI NODE and, for vrcam, REPLICATE its flow minus the update+dirty-refresh
 // (both write the shared mgr/122; main maintains them). Full control of a2 (no corruption),
 // ctx bit31 untouched (GIVolumes, a SEPARATE node, still runs), apply reuses main's 122.
@@ -2926,10 +2947,10 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugGiSkipHits = 0;
 // GI reuse moved to src/Stereo/ViewReuse.cpp.
 
 // --- Shared culling for VRCAM (reuse main's visibility) -------------------
-// CRenderNode_DoCulling (sub_140BF436C, gate owner-bit a2+0x30&2) snapshots a 0x48-byte
-// per-view frustum descriptor (sub_140333374) and submits cull JOBS -- "DoCull_MainScene"
+// CRenderNode_DoCulling (sub_1433F5940, gate owner-bit a2+0x30&2) snapshots a 0x48-byte
+// per-view frustum descriptor (sub_1433F1F70) and submits cull JOBS -- "DoCull_MainScene"
 // (node bit1 -> sub_1406246E8) and "DoCull_Cascades" (bit50 -> sub_140C43954) -- to the
-// global multi-frustum visibility system (qword_143BCDBF8, worker-pool + semaphore). The
+// global multi-frustum visibility system (qword_144FD3CF8, worker-pool + semaphore). The
 // cull work writes visibility into the SCENE MANAGER at *(view_ctx+0x1E10), which is
 // VERIFIED shared (identical ptr) between vrcam & main; occluders are gathered WORLD-SPACE.
 // STEP 1 (this): skip vrcam's DoCulling entirely. If the shared manager makes vrcam's render
@@ -2945,7 +2966,7 @@ DoCullingFn g_orig_doculling = nullptr;
 #endif
 
 // ---- lend MAIN's draw-block list to the light-volume pass -----------------------------------
-// The indirect census settles what was missing: RenderLightBuffers (0x411B94) issues an indirect
+// The indirect census settles what was missing: RenderLightBuffers (0x3572360) issues an indirect
 // DRAW with the signature that AutoSpawnOnTerrain and RenderShadowCascade also use, and VRCAM
 // issues it ZERO times -- in any node. It is not the capability gate (granted, census unchanged).
 // The common cause is the one this project already recorded while chasing the HUD: the RTT view
@@ -3016,7 +3037,7 @@ static __int64 __fastcall Detour_LightBuffers(void* a1, void* a2) {
 // every dispatch of our view and left in place. It ran the stage, and it crashed twice in one
 // afternoon, both times inside DrawComposition and never inside CompositionPostProcess:
 //
-//   exe+0x2AC150   *(a1 + 0x70) with a1 == 0 -- the null is *(record + 0x28) of a type-3
+//   exe+0x5AFE10   *(a1 + 0x70) with a1 == 0 -- the null is *(record + 0x28) of a type-3
 //                  composition element, loaded at exe+0x1ECE2A and passed down three frames untested
 //   exe+0xA75052   mov eax,[rcx+0x18] with rcx = 0x34E0304032662E56 -- garbage read out of a
 //                  56-byte-stride array of composition elements
@@ -3030,7 +3051,7 @@ static __int64 __fastcall Detour_LightBuffers(void* a1, void* a2) {
 // removed on return, so nothing outside the wrapped dispatch ever sees the field set. By NODE: one
 // bit per node, because which nodes actually need it is NOT settled --
 //
-//     bit 0   CompositionPostProcess (0x3E1B20)          the target, try this alone first
+//     bit 0   CompositionPostProcess (0x3596BA0)          the target, try this alone first
 //     bit 1   DeclareCommonResourceAllocs_FinalOnly      only if bit 0 alone is not enough
 //
 // DrawComposition is not offered a bit at all. It is the one that crashes, and no amount of scoping
@@ -3049,7 +3070,7 @@ static __int64 __fastcall Detour_LightBuffers(void* a1, void* a2) {
 // The source is the half of the previous attempt that was right, and every clause of it is a
 // measurement. The pair is read FRESH from the set on every use, because the set object is stable
 // while the pair inside it is swapped per frame -- {1B50C817D90,1B50411F9C0} then
-// {1B508752630,1B528DB7240} in consecutive frames. The engine's own assign sub_140545714 is never
+// {1B508752630,1B528DB7240} in consecutive frames. The engine's own assign sub_140D34C90 is never
 // called: it does InterlockedExchange(set+8, 0), a one-shot per frame, and a second caller pushes
 // MAIN onto the other branch on alternate frames -- that was MAIN's judder and the flickering HUD.
 // viewData+0xF88 is never written: CRenderNode_Present reads the same field and would enlist this
@@ -3079,16 +3100,16 @@ static __int64 __fastcall Detour_LightBuffers(void* a1, void* a2) {
 // So the readers were measured instead of assumed: of the 68 functions that call the viewData
 // accessor sub_14033C248, exactly five touch +0x168.
 //
-//     0x3E1B20  CompositionPostProcess    bit 0   the target
-//     0xCEA010  render-target declarations bit 1  names RT_viewDepthTexture[%d] and
+//     0x3596BA0  CompositionPostProcess    bit 0   the target
+//     0x3455CC0  render-target declarations bit 1  names RT_viewDepthTexture[%d] and
 //                                                 RT_localShadowTexture[%d] -- the likely creator
 //                                                 of what the composition node then looks up
-//     0x33E388  DrawHUD                   bit 2
-//     0x773580  unnamed, vtable-only      bit 3
-//     0x33D0AC  DrawComposition           NO BIT -- this is the one that crashes, twice measured,
+//     0x3598050  DrawHUD                   bit 2
+//     0x341A910  unnamed, vtable-only      bit 3
+//     0x3596330  DrawComposition           NO BIT -- this is the one that crashes, twice measured,
 //                                         because it walks an element list built for another view
 //
-// And DeclareCommonResourceAllocs_FinalOnly (0x3E0070) is NOT a reader at all, so the bit I gave
+// And DeclareCommonResourceAllocs_FinalOnly (0x33F50D0) is NOT a reader at all, so the bit I gave
 // it in the first attempt could never have done anything. That is what came of taking a note as a
 // measurement.
 //
@@ -3127,9 +3148,9 @@ static std::atomic<uintptr_t> g_comp_set{0};
 // lend off, every async compute pass on the graphics queue passed 25 pauses; with it, the third crashed.
 //
 // Now the handle MAIN receives from the same set is copied, with a count (the engine's own handle copy
-// sub_140B7CB18), into two slots, this assign's and the previous one's, so an object stays alive for
+// sub_140D39EF0), into two slots, this assign's and the previous one's, so an object stays alive for
 // two more assigns after the second view last read it. MAIN is assigned in two places: the game frame
-// sub_1405D48F0 after the frame submit (menus and loading, return 0x5D317F) and the view fill
+// sub_143730C50 after the frame submit (menus and loading, return 0x5D317F) and the view fill
 // sub_14029CDD8 (in the world, return 0x4C3255); holding only the first left the world lending a menu
 // object (one eye's HUD layer a black rectangle). The second view lends the held object instead of the
 // set's. 0 = read the set as before.
@@ -3215,7 +3236,7 @@ static __int64 __fastcall Detour_CompAssign(__int64 setObj, __int64 src) {
 }
 // The composition lend serves VRCAM's HUD layers alone: not installed in engine stereo, where it held MAIN's
 // composition object every frame for no consumer (Stereo/EngineStereo.hpp SecondViewWanted).
-CVR_DETOUR_IF("[complend] composition state assign sub_140545714", COMP_ASSIGN_RVA,
+CVR_DETOUR_IF("[complend] composition state assign sub_140D34C90", COMP_ASSIGN_RVA,
            Detour_CompAssign, g_orig_comp_assign, cvr::engine_stereo::SecondViewWanted)
 #endif
 
@@ -3238,7 +3259,7 @@ CVR_DETOUR_IF("[complend] composition state assign sub_140545714", COMP_ASSIGN_R
 // DOES work -- the stage's UAV passes went from V=0 to V=3264 -- but it wrecked MAIN, and all three
 // reasons were then read out of the engine's own code instead of guessed:
 //
-//  1. The provider ends in sub_140545714, which does `InterlockedExchange(set+8, 0)` and takes the
+//  1. The provider ends in sub_140D34C90, which does `InterlockedExchange(set+8, 0)` and takes the
 //     handle at *(set+176) only while that flag is up, *(set+184) otherwise. The flag is ONE-SHOT per
 //     frame, so calling it a second time for our view left MAIN on the other branch on alternate
 //     frames -- exactly the "MAIN juddering as if the IPD moved" and the flickering HUD.
@@ -3421,15 +3442,15 @@ void comp_lend_restore(uintptr_t vd, const uint64_t saved[2]) {
 // kind, does:
 //
 //     1401ECE2A  mov  r9, [rbx+28h]     ; the element's own owner field -- null for this view
-//     1401ECE8E  call sub_1402ABA18     ; r9 arrives as the 4th parameter
+//     1401ECE8E  call sub_1434AA8D0     ; r9 arrives as the 4th parameter
 //     1401ECE93  jmp  loc_1401ECD03     ; ...and the caller NEVER READS THE RESULT
 //
 // From there it reaches the leaves untested, and both faults measured with the lend armed are that:
 //
-//     exe+0x2AC150   read at 0x70   `v3 = *(a1 + 0x70)`, a1 == 0
+//     exe+0x5AFE10   read at 0x70   `v3 = *(a1 + 0x70)`, a1 == 0
 //     exe+0x2F098B   read at 0x68   a byte spin-lock acquired on *(null + 0x68)
 //
-// sub_1403C6EF8 makes the link explicit -- it calls sub_1402AC150(a3, ...) with a3 being this
+// sub_1403C6EF8 makes the link explicit -- it calls sub_1405AFE10(a3, ...) with a3 being this
 // function's 4th parameter -- so guarding here covers the subtree instead of answering leaf by leaf,
 // which is what the second fault showed to be a losing game.
 //
@@ -3461,7 +3482,7 @@ static __int64 __fastcall Detour_CompElemKeys(__int64 a1, void* a2, unsigned int
     }
     return g_orig_comp_elem_keys(a1, a2, a3, a4, a5);
 }
-CVR_DETOUR_IF("[complend] composition element draw keys sub_1402ABA18", COMP_ELEM_KEYS_RVA,
+CVR_DETOUR_IF("[complend] composition element draw keys sub_1434AA8D0", COMP_ELEM_KEYS_RVA,
            Detour_CompElemKeys, g_orig_comp_elem_keys, cvr::engine_stereo::SecondViewWanted)
 #endif
 
@@ -3471,7 +3492,7 @@ CVR_DETOUR_IF("[complend] composition element draw keys sub_1402ABA18", COMP_ELE
 // element list assembled for MAIN, and one element in it has no owner for this view. Measured twice,
 // a year apart in this branch's own record and again today with the finished-frame copy working:
 //
-//     0xC0000005  read at 0x70,  FAULT exe+0x2AC150,  Rcx = 0
+//     0xC0000005  read at 0x70,  FAULT exe+0x5AFE10,  Rcx = 0
 //     stack: exe+0x2AB8CB, exe+0x1ED03C   (the element walk, sub_1401ECFDC -> sub_1401ECBE0)
 //
 // The null is loaded at exe+0x1ECE2A -- `mov r9, [rbx+28h]`, the element record's own field -- and
@@ -3517,7 +3538,7 @@ static __int64 __fastcall Detour_CompElemRect(__int64 a1, __int64 a2, unsigned s
     }
     return g_orig_comp_elem_rect(a1, a2, a3);
 }
-CVR_DETOUR_IF("[complend] composition element rect sub_1402AC150", COMP_ELEM_RECT_RVA,
+CVR_DETOUR_IF("[complend] composition element rect sub_1405AFE10", COMP_ELEM_RECT_RVA,
            Detour_CompElemRect, g_orig_comp_elem_rect, cvr::engine_stereo::SecondViewWanted)
 #endif
 
@@ -3543,7 +3564,7 @@ void complend_report() {
 
 
 #if !CVR_RUST_VRIK  // the Rust build's is rust/crates/cvr-render/src/view_reuse.rs
-CVR_DETOUR_IF("[light] RenderLightBuffers sub_140411B94 (block-list lend)", LIGHTBUFFERS_RVA, Detour_LightBuffers, g_orig_lightbuffers,
+CVR_DETOUR_IF("[light] RenderLightBuffers sub_143572360 (block-list lend)", LIGHTBUFFERS_RVA, Detour_LightBuffers, g_orig_lightbuffers,
               cvr::engine_stereo::SecondViewWanted)
 #endif
 

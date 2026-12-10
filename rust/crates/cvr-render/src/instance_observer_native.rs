@@ -1,5 +1,5 @@
 //! The native instance observer (formerly src/Render/NativeInstanceObserver.cpp): it watches the engine's per-instance
-//! upload rings through the genuine writer (0x337144) and stamp-publication (0x4F34FC) detours and the successful-CAS
+//! upload rings through the genuine writer (0x34EB920) and stamp-publication (0x34EBA30) detours and the successful-CAS
 //! reservation witness (CvrNativeInstanceReservationObserve, called by the witness thunk), pins each ring's backing (the
 //! upload buffer, its pooled allocation and allocator, the native record, the API creation receipt), keeps the instance
 //! ledger (native::instance_ring) of the writers' sampled CPU bytes and their publications, and answers the retained
@@ -139,8 +139,8 @@ pub unsafe extern "C" fn cvr_nio2_attach(host: *const Host) {
 // ---- the genuine writer's and stamp publication's detours (formerly DetourRegistry.cpp's ObserveInstanceWriter and
 // ObserveInstancePublish), registered with the engine detours when the .cpp attaches (its static initialization)
 
-const WRITER_RVA: usize = 0x337144;
-const PUBLISH_RVA: usize = 0x4F34FC;
+const WRITER_RVA: usize = 0x34EB920;
+const PUBLISH_RVA: usize = 0x34EBA30;
 /// The trampolines to the originals (MinHook writes them at install).
 static mut ORIGINAL_WRITER: usize = 0;
 static mut ORIGINAL_PUBLISH: usize = 0;
@@ -364,7 +364,7 @@ fn capture_scope(occurrence: u64) -> Option<(Scope, Recording)> {
     if !context.valid() {
         return None;
     }
-    let registry = layout::read_u64(base().wrapping_add(0x3BCDCA8)).filter(|&r| r != 0)?;
+    let registry = layout::read_u64(base().wrapping_add(0x4FD3DB8)).filter(|&r| r != 0)?;
     let mut raw = RawRecording { token: null_mut(), generation: 0, context: 0, list: 0, registry: 0 };
     // SAFETY: the context's list; a writable lease.
     let captured = unsafe { crate::native_recording::cvr_native_recording_capture(context.list as *mut c_void, &context, &mut raw) };

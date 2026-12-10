@@ -82,7 +82,7 @@ pub unsafe extern "C" fn VRIK_SyncShadowUpper(boneBuf: *mut u8, preserveLowerBod
         let leg = s_bendLegShadowSource[bu];
         let source = if g_VRShadowSource[bu] >= 0 {
             g_VRShadowSource[bu]
-        } else if leg >= 0 && s_bendLegOwned[leg as usize] {
+        } else if leg >= 0 && (s_bendLegOwned[leg as usize] || s_heightLegsActive) {
             leg
         } else {
             -1
@@ -257,6 +257,14 @@ pub unsafe extern "C" fn VRIK_RestoreMissingCamera(boneBuf: *mut u8, status: i32
 pub unsafe extern "C" fn VRIK_ReplayModelCache(boneBuf: *mut u8) {
     let count = VRIK_FKCount().min(MAXB);
     let vehicle_lower = if g_VRIKVehicleUpperActive { save_vehicle_lower(boneBuf) } else { core::ptr::null_mut() };
+    let replay_height_legs = s_heightLegsActive
+        && (1.0 - s_heightLegScaleApplied).abs() > 1e-5
+        && g_VRHipsIdx >= 0
+        && g_VRHipsIdx < count
+        && s_modelCacheOwned[g_VRHipsIdx as usize];
+    if replay_height_legs {
+        super::body::apply_height_leg_scale(boneBuf, s_heightLegScaleApplied);
+    }
     for bone in 0..count {
         let bu = bone as usize;
         let parent = g_VRBoneParent[bu] as i32;
@@ -269,16 +277,25 @@ pub unsafe extern "C" fn VRIK_ReplayModelCache(boneBuf: *mut u8) {
             g_fkPos[bu] = s_modelCachePos[bu];
             g_fkRot[bu] = s_modelCacheRot[bu];
         } else {
-            let p = a3(bt(boneBuf, bone));
-            let q = a4(br(boneBuf, bone));
-            let mut r = quat_mul(&prot, &q);
-            quat_norm(&mut r);
-            g_fkRot[bu] = r;
-            let mut t = quat_rotate_vec(&prot, &p);
-            for k in 0..3 {
-                t[k] += ppos[k];
+            let leg = s_bendLegShadowSource[bu];
+            if replay_height_legs && leg >= 0 && leg < bone {
+                let lu = leg as usize;
+                write_local_pos(boneBuf, bone, &ppos, &prot, &g_fkPos[lu]);
+                write_local_rot(boneBuf, bone, &prot, &g_fkRot[lu]);
+                g_fkPos[bu] = g_fkPos[lu];
+                g_fkRot[bu] = g_fkRot[lu];
+            } else {
+                let p = a3(bt(boneBuf, bone));
+                let q = a4(br(boneBuf, bone));
+                let mut r = quat_mul(&prot, &q);
+                quat_norm(&mut r);
+                g_fkRot[bu] = r;
+                let mut t = quat_rotate_vec(&prot, &p);
+                for k in 0..3 {
+                    t[k] += ppos[k];
+                }
+                g_fkPos[bu] = t;
             }
-            g_fkPos[bu] = t;
         }
     }
     if !vehicle_lower.is_null() {

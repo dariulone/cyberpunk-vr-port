@@ -160,7 +160,7 @@ int InstallEngineDetours() {
         cvr::stereo::instance_observer::InstallWitness(reinterpret_cast<uintptr_t>(g_exe_base));
     if(instanceWitnessInstalled && cvr::stereo::instance_observer::WitnessInstalled())instanceMask|=2;
     log("[instance] successful CAS witness %s",instanceWitnessInstalled?"ok":"FAILED");
-    for(auto* d=Head();d;d=d->next){if(d->rva==0x338FC0)individual=d->installed;if(d->rva==0x338ED4)cached=d->installed;
+    for(auto* d=Head();d;d=d->next){if(d->rva==0x38E86E0)individual=d->installed;if(d->rva==0x338ED4)cached=d->installed;
         if(d->installed && d->rva==WriterRva)instanceMask|=1;
         if(d->installed && d->rva==PublishRva)instanceMask|=4;}
     cvr::stereo::instance_observer::SetInstalled(instanceMask);

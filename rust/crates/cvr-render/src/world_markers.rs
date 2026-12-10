@@ -16,7 +16,7 @@
 use cvr_host::fast::FastMap;
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use cvr_engine::code;
@@ -285,11 +285,11 @@ fn menu_mode() -> bool {
 /// 2.5 ink projection view -> gameCameraSystem; its WorldToScreen projects through the native camera at system+0x60
 /// (sub_14054AD6C). Every read guarded.
 fn read_ui_projection(view: usize, width: f32, height: f32) -> Option<SourceProjection> {
-    if view == 0 || code::read::<usize>(view)? != base() + 0x3620AA8 {
+    if view == 0 || code::read::<usize>(view)? != base() + 0x46D82F8 {
         return None;
     }
     let system = code::read::<usize>(view + 8)?;
-    if system == 0 || code::read::<usize>(system)? != base() + 0x30BB4A8 {
+    if system == 0 || code::read::<usize>(system)? != base() + 0x47FCB18 {
         return None;
     }
     let mut camera = [0u8; 0x1D0];
@@ -1013,9 +1013,8 @@ const QUAD: usize = 5;
 const TRIANGLES: usize = 6;
 const TEXT: usize = 7;
 const COMPOSITE: usize = 8;
-const SNAP: usize = 9;
-const SHOULD_CLAMP: usize = 10;
-static ORIGINALS: [AtomicPtr<c_void>; 11] = [const { AtomicPtr::new(core::ptr::null_mut()) }; 11];
+const SHOULD_CLAMP: usize = 9;
+static ORIGINALS: [AtomicPtr<c_void>; 10] = [const { AtomicPtr::new(core::ptr::null_mut()) }; 10];
 fn original<F: Copy>(i: usize) -> F {
     const { assert!(core::mem::size_of::<F>() == 8) };
     let p = ORIGINALS[i].load(Ordering::Acquire);
@@ -1249,16 +1248,20 @@ fn exact_margin(controller: usize, screen: *const f32) {
         }
         let w = widget.instance as usize;
         let mut exact = [*screen, *screen.add(1)];
+        let [w_w, w_h] = vec2(w, WIDGET_SIZE);
+        type UiScaleFn = unsafe extern "C" fn() -> f32;
+        let ui_scale = core::mem::transmute::<usize, UiScaleFn>(base() + 0xCE0810)() - 1.0;
         if presentation {
             let mut adjust = [0.0f32; 2];
-            type AdjustFn = unsafe extern "C" fn(usize, *mut f32, *const f32) -> *mut f32;
-            core::mem::transmute::<usize, AdjustFn>(base() + 0x2232480)(
-                controller,
-                adjust.as_mut_ptr(),
-                (w + WIDGET_SIZE) as *const f32,
-            );
+            if ui_scale > 0.0 {
+                adjust[0] = (w_w * 0.5 + at::<f32>(controller, 0x168)) * ui_scale;
+                adjust[1] = (w_h * 0.5 + at::<f32>(controller, 0x16C)) * ui_scale - ui_scale * 32.0;
+            }
             exact[0] += at::<f32>(controller, 0x168) + adjust[0];
             exact[1] += at::<f32>(controller, 0x16C) + adjust[1];
+        } else {
+            exact[0] += (w_w * 0.5) * ui_scale;
+            exact[1] += (w_h * 0.5) * ui_scale;
         }
         let margin: [f32; 4] = at(w, WIDGET_MARGIN);
         if !exact[0].is_finite()
@@ -1274,7 +1277,7 @@ fn exact_margin(controller: usize, screen: *const f32) {
             return;
         }
         let value = [exact[0], exact[1], 0.0, 0.0];
-        core::mem::transmute::<usize, unsafe extern "C" fn(usize, *const f32)>(base() + 0x54B3A4)(
+        core::mem::transmute::<usize, unsafe extern "C" fn(usize, *const f32)>(base() + 0xB0F820)(
             w,
             value.as_ptr(),
         );
@@ -1352,10 +1355,10 @@ extern "C" fn projection(projection: usize, view: usize, size: usize, world_scal
             return;
         }
         diag!(bump(&CyberpunkVR_WorldMarkerProjectionStages[3]));
-        // The projection update's own world point (2.5 sub_142142700: projection, out, view, worldScale).
+        // The projection update's own world point (2.5 sub_141A408A0: projection, out, view, worldScale).
         let mut world = [0.0f32; 3];
         type WorldFn = unsafe extern "C" fn(usize, *mut f32, usize, f32) -> *mut f32;
-        core::mem::transmute::<usize, WorldFn>(base() + 0x2142700)(
+        core::mem::transmute::<usize, WorldFn>(base() + 0x1A408A0)(
             projection,
             world.as_mut_ptr(),
             view,
@@ -1804,6 +1807,41 @@ fn lift_marker(marker: &MarkerOwner, x: f32, y: f32) -> Option<[f32; 3]> {
 }
 type EmitFn = unsafe extern "C" fn(usize, usize, *mut VertexStream);
 
+/// Last emitted canvas bounds + anchor + source projection for a watched marker root (used by `dev_cmd smartlock`).
+#[derive(Clone, Copy, Default)]
+pub struct WidgetEmitDiag {
+    pub widget: usize,
+    pub v_min: [f32; 2],
+    pub v_max: [f32; 2],
+    pub anchor_canvas: [f32; 2],
+    pub source_size: [f32; 2],
+    pub source_proj: [f32; 4],
+    pub depth: f32,
+    pub lifted: bool,
+    pub count: u32,
+}
+static WATCH_EMIT_WIDGET: AtomicUsize = AtomicUsize::new(0);
+static LAST_WATCH_EMIT: Mutex<WidgetEmitDiag> = Mutex::new(WidgetEmitDiag {
+    widget: 0,
+    v_min: [0.0; 2],
+    v_max: [0.0; 2],
+    anchor_canvas: [0.0; 2],
+    source_size: [0.0; 2],
+    source_proj: [0.0; 4],
+    depth: 0.0,
+    lifted: false,
+    count: 0,
+});
+
+pub fn watch_widget_emit(widget: usize) {
+    WATCH_EMIT_WIDGET.store(widget, Ordering::Relaxed);
+}
+
+pub fn last_widget_emit(widget: usize) -> Option<WidgetEmitDiag> {
+    let g = LAST_WATCH_EMIT.lock().unwrap_or_else(|e| e.into_inner());
+    (g.widget == widget && g.count > 0).then_some(*g)
+}
+
 fn emit(which: usize, context: usize, record: usize, stream: *mut VertexStream) {
     // SAFETY: the emitter's own stream; exports of the C++ half.
     unsafe {
@@ -1811,12 +1849,24 @@ fn emit(which: usize, context: usize, record: usize, stream: *mut VertexStream) 
         let before = stream.count;
         let marker = primitive_marker(record);
         let encoded = encode_depth(marker.depth);
-        // Pixel-snapped geometry, once lifted into the world, steps against it while the head moves (quad_snap).
+        // Pixel-snapped geometry, once lifted into the world, steps against it while the head moves.
+        // 2.51 inlined sub_14028A6D0 into sub_140AF5F80 (quad), reading snap directly from [rdx+0x11C].
         let unsnap = encoded != 0.0
             && can_lift(&marker.source)
             && relaxed(&CyberpunkVR_WorldMarkerUnsnap) != 0;
         let previous_unsnap = tls(|t| t.unsnap_vertices.replace(unsnap));
+        let mut restore_snap = None;
+        if which == QUAD && unsnap && record != 0 {
+            let cur = at::<u8>(record, 0x11C);
+            if cur != 0 {
+                *at_mut::<u8>(record, 0x11C) = 0;
+                restore_snap = Some(cur);
+            }
+        }
         original::<EmitFn>(which)(context, record, stream);
+        if let Some(prev) = restore_snap {
+            *at_mut::<u8>(record, 0x11C) = prev;
+        }
         tls(|t| t.unsnap_vertices.set(previous_unsnap));
         if encoded == 0.0
             || stream.vertices.is_null()
@@ -1826,6 +1876,37 @@ fn emit(which: usize, context: usize, record: usize, stream: *mut VertexStream) 
             return;
         }
         let offscreen = tls(|t| t.offscreen_pass.get()) != 0;
+        let watched = WATCH_EMIT_WIDGET.load(Ordering::Relaxed);
+        if watched != 0 && marker.root == watched && !offscreen && before < stream.count {
+            let first = stream.vertices.add(before as usize * VERTEX) as *const f32;
+            let (mut x0, mut x1) = (*first, *first);
+            let (mut y0, mut y1) = (*first.add(1), *first.add(1));
+            for n in before as usize + 1..stream.count as usize {
+                let v = stream.vertices.add(n * VERTEX) as *const f32;
+                x0 = cvr_body::cmath::min(x0, *v);
+                y0 = cvr_body::cmath::min(y0, *v.add(1));
+                x1 = cvr_body::cmath::max(x1, *v);
+                y1 = cvr_body::cmath::max(y1, *v.add(1));
+            }
+            if let Ok(mut g) = LAST_WATCH_EMIT.try_lock() {
+                *g = WidgetEmitDiag {
+                    widget: watched,
+                    v_min: [x0, y0],
+                    v_max: [x1, y1],
+                    anchor_canvas: marker.anchor.canvas,
+                    source_size: [marker.source.width, marker.source.height],
+                    source_proj: [
+                        marker.source.p00,
+                        marker.source.p11,
+                        marker.source.p20,
+                        marker.source.p21,
+                    ],
+                    depth: marker.depth,
+                    lifted: can_lift(&marker.source),
+                    count: stream.count - before,
+                };
+            }
+        }
         if relaxed(&CyberpunkVR_WorldMarkerProbe) != 0 && !offscreen && before < stream.count {
             let _lock = TRACE.lock().unwrap_or_else(|e| e.into_inner());
             CyberpunkVR_WorldMarkerTraceSequence.fetch_add(1, Ordering::AcqRel);
@@ -1952,27 +2033,7 @@ extern "C" fn text(record: usize, context: usize, batch_data: usize) {
         t.text_anchor.set(saved.2);
     });
 }
-/// The quad emitter's vertex transform (sub_14028A6D0) rounds each vertex to the canvas pixel when the batch snaps:
-/// not for a marker lifted into the world.
-extern "C" fn quad_snap(
-    context: usize,
-    begin: *mut f32,
-    end: *mut f32,
-    matrix: *mut f32,
-    snap: i8,
-) {
-    let snap = if tls(|t| t.unsnap_vertices.get()) {
-        0
-    } else {
-        snap
-    };
-    // SAFETY: the original.
-    unsafe {
-        original::<unsafe extern "C" fn(usize, *mut f32, *mut f32, *mut f32, i8)>(SNAP)(
-            context, begin, end, matrix, snap,
-        )
-    };
-}
+/// Quad pixel-snapping is suppressed inline in `emit()` for 2.51 (sub_14028A6D0 inlined into sub_140AF5F80).
 
 /// Called by the text thunk before the native geometry publication, while its writer still owns it.
 ///
@@ -2321,34 +2382,36 @@ pub unsafe extern "C" fn cvr_world_markers_rewrite_constants(
 
 // ---- the install
 
-/// The text record's geometry publication (2.5 Text, sub_1422F63D0): `movups [rbx+10],xmm7`, then the call that
-/// publishes rbx. The call's own target is redirected: the thunk tags the geometry and tail-jumps to the publication.
+/// The text record's geometry publication (2.51 Text, sub_143929050): `movups [rsi+10],xmm2`, then inlined
+/// `mov rax, [rcx+40h]; call qword ptr [rax]` with `rsi = geometry`, `rcx = rsi + 0x200`. Those 6 bytes are replaced
+/// with `call relay; nop`; the thunk tags `rsi`, restores registers, and tail-jumps to `[[rcx+40h]]`.
 fn install_text_call() -> bool {
-    let site = base() + 0x22F66C3;
-    let expected = [0x0fu8, 0x11, 0x7b, 0x10, 0xe8, 0x58, 0x74, 0x98, 0xfe];
+    let site = base() + 0x39295EE;
+    let expected = [0x0fu8, 0x11, 0x56, 0x10, 0x48, 0x8b, 0x41, 0x40, 0xff, 0x10];
     // SAFETY: the game's code, read in place.
     if unsafe { core::slice::from_raw_parts(site as *const u8, expected.len()) } != expected {
         return false;
     }
     let call = site + 4;
-    // SAFETY: the call's rel32.
-    let relative: i32 = unsafe { core::ptr::read_unaligned((call + 1) as *const i32) };
-    // SAFETY: the thunk's jump target, read by the thunk only after the patch below.
-    unsafe {
-        *(&raw mut CvrWorldMarkerTextPublishTarget) = (call as i64 + 5 + relative as i64) as usize
-    };
     let Some(relay) = cvr_engine::trampoline::allocate(call, 14) else {
         return false;
     };
+    let delta = relay as i64 - (call as i64 + 5);
+    if delta < i32::MIN as i64 || delta > i32::MAX as i64 {
+        return false;
+    }
     let mut jump = [0u8; 14];
     jump[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
     jump[6..].copy_from_slice(
         &(CvrWorldMarkerTextPublishDetour as *const () as usize as u64).to_le_bytes(),
     );
-    // SAFETY: the arena's executable scratch, ours.
-    unsafe { cvr_engine::trampoline::write_code(relay, &jump) };
-    // SAFETY: the call instruction found above; the relay stands in for its callee with the same signature.
-    unsafe { cvr_engine::trampoline::patch_call(call, relay) }
+    let mut patch = [0xe8u8, 0, 0, 0, 0, 0x90];
+    patch[1..5].copy_from_slice(&(delta as i32).to_le_bytes());
+    // SAFETY: the arena's executable scratch, ours; the 6-byte site checked above.
+    unsafe {
+        cvr_engine::trampoline::write_code(relay, &jump);
+        cvr_engine::trampoline::patch_bytes(call, &patch)
+    }
 }
 
 struct HookSite {
@@ -2363,58 +2426,53 @@ struct HookSite {
 pub extern "C" fn cvr_world_markers_install() -> bool {
     let hooks = [
         HookSite {
-            rva: 0x548FC4,
-            bytes: b"\x48\x8b\xc4\x48\x89\x58\x08\x55\x56\x57\x41\x54\x41\x55\x41\x56",
+            rva: 0x309E590,
+            bytes: b"\x40\x55\x57\x41\x57\x48\x8d\xac\x24\x60\xfe\xff\xff\x48\x81\xec",
             detour: mappin_update as *const () as usize,
         },
         HookSite {
-            rva: 0x54A0F8,
-            bytes: b"\x48\x89\x5c\x24\x10\x48\x89\x7c\x24\x20\x55\x48\x8b\xec",
+            rva: 0x309CCB0,
+            bytes: b"\x48\x89\x5c\x24\x10\x56\x48\x83\xec\x60\x80\xb9\xe3\x00\x00\x00",
             detour: mappin_position as *const () as usize,
         },
         HookSite {
-            rva: 0x2A4B18,
-            bytes: b"\x48\x8b\xc4\x48\x89\x58\x10\x48\x89\x70\x18\x57\x48\x83\xec",
+            rva: 0x1A40A50,
+            bytes: b"\x48\x8b\xc4\x48\x89\x58\x10\x48\x89\x70\x18\x55\x57\x41\x56\x48",
             detour: projection as *const () as usize,
         },
         HookSite {
-            rva: 0x27F26C,
-            bytes: b"\x48\x8b\xc4\x48\x89\x58\x08\x48\x89\x70\x10\x48\x89\x78\x18",
+            rva: 0xB0A280,
+            bytes: b"\x40\x55\x53\x56\x41\x57\x48\x8d\x6c\x24\xa8\x48\x81\xec\x58\x01",
             detour: paint as *const () as usize,
         },
         HookSite {
-            rva: 0x28894C,
-            bytes: b"\x48\x8b\xc4\x48\x89\x58\x10\x48\x89\x68\x18\x48\x89\x70\x20",
+            rva: 0xA617C0,
+            bytes: b"\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xec\x30\x48",
             detour: allocate as *const () as usize,
         },
         HookSite {
-            rva: 0x28A064,
-            bytes: b"\x48\x8b\xc4\x48\x89\x58\x08\x4c\x89\x40\x18\x48\x89\x50\x10",
+            rva: 0xAF5F80,
+            bytes: b"\x48\x8b\xc4\x4c\x89\x40\x18\x55\x53\x56\x41\x56\x41\x57\x48\x8d",
             detour: quad as *const () as usize,
         },
         HookSite {
-            rva: 0x28A774,
-            bytes: b"\x48\x8b\xc4\x48\x89\x58\x18\x48\x89\x48\x08\x55\x56\x57",
+            rva: 0xAF6A60,
+            bytes: b"\x48\x8b\xc4\x48\x89\x50\x10\x48\x89\x48\x08\x53\x55\x41\x55\x48",
             detour: triangles as *const () as usize,
         },
         HookSite {
-            rva: 0x22F63D0,
-            bytes: b"\x48\x8b\xc4\x53\x55\x56\x48\x81\xec\xd0\x00\x00\x00",
+            rva: 0x3929050,
+            bytes: b"\x48\x8b\xc4\x4c\x89\x40\x18\x48\x89\x50\x10\x48\x89\x48\x08\x55",
             detour: text as *const () as usize,
         },
         HookSite {
-            rva: 0x1F4490,
-            bytes: b"\x48\x8b\xc4\x48\x89\x58\x08\x48\x89\x70\x10\x48\x89\x78\x20",
+            rva: 0xAF76C0,
+            bytes: b"\x48\x8b\xc4\x4c\x89\x40\x18\x48\x89\x50\x10\x48\x89\x48\x08\x55",
             detour: composite as *const () as usize,
         },
         HookSite {
-            rva: 0x28A6D0,
-            bytes: b"\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xec\x30",
-            detour: quad_snap as *const () as usize,
-        },
-        HookSite {
-            rva: 0x54A0B4,
-            bytes: b"\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x20\x48\x8b\xf9",
+            rva: 0x309D240,
+            bytes: b"\x40\x53\x48\x83\xec\x20\x48\x8b\xd9\xe8\x32\x00\x00\x00\x84\xc0",
             detour: should_clamp as *const () as usize,
         },
     ];

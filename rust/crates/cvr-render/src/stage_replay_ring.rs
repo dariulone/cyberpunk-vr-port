@@ -1,7 +1,7 @@
 //! The stage replay's engine reads and packings (src/Render/StageReplay.cpp, `EngineFrame`, `RingReserve`, `LogEvent`
-//! and `ReadCamera`): the native renderer's frame clock (renderer+0x4CC8 of the renderer at image+0x3BBCAE8; 0 when
-//! unreadable); the shader-visible descriptor ring's reservation -- its 2.5 code (177 bytes at 0x419DF4, FNV
-//! 0xBF311A1C73348164), the ring (registry at image+0x3BCDCA8, +0x14F1E40) on exactly one heap that is the replay heap
+//! and `ReadCamera`): the native renderer's frame clock (renderer+0x4CC8 of the renderer at image+0x4FC2BE0; 0 when
+//! unreadable); the shader-visible descriptor ring's reservation -- its 2.5 code (177 bytes at 0x38D7F90, FNV
+//! 0xBF311A1C73348164), the ring (registry at image+0x4FD3DB8, +0x14F1E40) on exactly one heap that is the replay heap
 //! with a capacity inside it (else diagnostic 9), a count inside the capacity (else 10), and a reserved range inside the
 //! capacity (else 10); a census event's key (frame, then side, stage, ordinal and kind bytes from bit 32); and the
 //! camera slots' packing (each stage's parameter | index << 16, 0xFFFF when unresolved, the PS in the high half).
@@ -13,10 +13,10 @@
 use crate::instance_layout::{read, read_u32, read_u64};
 use crate::native_recording::fingerprint;
 
-pub const RENDERER_RVA: u64 = 0x3BBCAE8;
-pub const REGISTRY_RVA: u64 = 0x3BCDCA8;
+pub const RENDERER_RVA: u64 = 0x4FC2BE0;
+pub const REGISTRY_RVA: u64 = 0x4FD3DB8;
 pub const RING_OFFSET: u64 = 0x14F1E40;
-pub const RESERVE_RVA: u64 = 0x419DF4;
+pub const RESERVE_RVA: u64 = 0x38D7F90;
 pub const RESERVE_BYTES: usize = 177;
 pub const RESERVE_FNV: u64 = 0xBF31_1A1C_7334_8164;
 

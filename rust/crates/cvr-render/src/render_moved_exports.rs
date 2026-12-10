@@ -852,8 +852,8 @@ pub static mut CyberpunkVR_DebugCascadeDrawsSideX: u64 = 0;
 // ---- src/Stereo/DeviceHooks.cpp
 
 /// STREAMED RESOURCES INTO THE ALLOCATOR'S HEAPS. The engine allocates through D3D12MA and asks for a dedicated
-/// (committed) resource for every texture over 256 x 256 texels (sub_140347F74: w*h*d <= 0x10000) and every buffer
-/// over 256 KB (sub_1403445AC: size-1 <= 0x3FFFF). Streaming creates them as the head turns: ~7 a frame in fast yaw,
+/// (committed) resource for every texture over 256 x 256 texels (sub_1438F3040: w*h*d <= 0x10000) and every buffer
+/// over 256 KB (sub_1438E7720: size-1 <= 0x3FFFF). Streaming creates them as the head turns: ~7 a frame in fast yaw,
 /// ~3 ms of runtime/driver time EACH (CyberpunkVR_CreationCounts[12]), against ~0.13 ms for a placed one.
 /// CyberpunkVR_StreamingPlaced=1 (default; 0 restores the engine's limits) raises both limits (16 M texels, 32 MB) so
 /// they are placed into D3D12MA's blocks. Measured (docs/vr-render-optimization-20261104.md, "Resource creation"):
@@ -899,7 +899,7 @@ pub static mut CyberpunkVR_DebugVrcamRenderW: u32 = 0;
 #[no_mangle]
 pub static mut CyberpunkVR_DebugVrcamRenderH: u32 = 0;
 /// COMPUTE-RESOLVE ROUTING (plan B, live-tunable): the vrcam-only crop = raster tonemap
-/// sub_140557204, gated by GROUP 20 = bit20 of view+0x17D0 (sub_14033E358(ctx,20)). LIVE-CONFIRMED:
+/// sub_1433EC690, gated by GROUP 20 = bit20 of view+0x17D0 (sub_1433E75A0(ctx,20)). LIVE-CONFIRMED:
 /// main bit20=0 (SKIPS the raster tonemap body -> composites via COMPUTE, res-agnostic, full output),
 /// vrcam bit20=1 (runs raster tonemap @ render-res 1418 viewport on the 2444 DLSS output -> CROP).
 /// The ONLY two view+0x17D0 bits that differ main-vs-vrcam are bit20 (main0/vrcam1) & bit25 (main1/vrcam0).
@@ -1091,7 +1091,7 @@ pub static mut CyberpunkVR_DebugUpscalerForceHits: u64 = 0;
 #[no_mangle]
 pub static mut CyberpunkVR_VrcamFlagMode: u32 = 1;
 /// VRCAM final-color EXTRACTION fix: the full scene builder gates ExtractionSceneColor
-/// (sub_1428E5748) and ExtractionFinalColor (sub_1408EAFCC) on build-bit 64
+/// (sub_1428E5748) and ExtractionFinalColor (sub_143440E30) on build-bit 64
 /// (sub_1407305B0(a4,64) == f1 bit 0). CopyToTexture (unconditional) READS the final-
 /// color 0x3D7E6258 -> for main it's written by a separate final builder, but VRCAM
 /// only runs the scene builder where bit 64 is 0 -> extraction skipped -> VRCAM copies
@@ -1105,7 +1105,7 @@ pub static mut CyberpunkVR_DebugVrcamExtractionHits: u64 = 0;
 /// VRCAM final-color GROUP: the scene builder only adds ExtractionFinalColor (bit 64),
 /// NOT ClearFinalColorTarget / DeclareCommonResourceAllocs_FinalOnly (those live only in
 /// the separate blank/final builder that VRCAM never runs). Hook the Extraction ADDER
-/// (sub_1408EAFCC) and, when it is called from the SCENE builder (== VRCAM, since only
+/// (sub_143440E30) and, when it is called from the SCENE builder (== VRCAM, since only
 /// VRCAM has bit 64 set there), inject the Declare + Clear adders FIRST so the graph gets
 /// Declare -> Clear -> Extraction, matching the engine's blank-builder order. Return-addr
 /// range-gated to the full/incremental scene builders so MAIN's blank builder (which
@@ -1861,12 +1861,12 @@ pub static mut CyberpunkVR_DebugCapGrants: u64 = 0;
 ///
 /// THIS PROBE ALSO COST A RUN BY BEING ATTACHED TO THE WRONG FUNCTION, which is why the two are now named
 /// apart in EngineRvas.hpp: sub_14021BE28 answers about a render-mask DESCRIPTOR (that is the HUD/AutoGrass
-/// gate), sub_14033E358 answers about a BIT INDEX (that is what the nodes ask). A silent probe is not a
+/// gate), sub_1433E75A0 answers about a BIT INDEX (that is what the nodes ask). A silent probe is not a
 /// negative result, and the yes/no counters are printed so an empty answer can be told from an unreached one.
 #[no_mangle]
 pub static mut CyberpunkVR_FeatBitProbe: i32 = 0;
 #[no_mangle]
-pub static mut CyberpunkVR_FeatBitNode: u32 = 7830796;
+pub static mut CyberpunkVR_FeatBitNode: u32 = 0x3554D80;
 #[no_mangle]
 pub static CyberpunkVR_AutoGrassReadiness: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 #[no_mangle]
@@ -1907,7 +1907,7 @@ pub static CyberpunkVR_ScopeGraphDagState: AtomicU32 = AtomicU32::new(0);
 pub static CyberpunkVR_SinglePass: AtomicU32 = AtomicU32::new(1);
 /// RenderElements; 0 = every node
 #[no_mangle]
-pub static CyberpunkVR_SinglePassNode: AtomicU32 = AtomicU32::new(3399076);
+pub static CyberpunkVR_SinglePassNode: AtomicU32 = AtomicU32::new(0x33F76D0);
 #[no_mangle]
 pub static CyberpunkVR_SinglePassCounts: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 /// 1: while left draws are kept, the engine's state calls are not sent on: the next draw (or command that reads them)
@@ -1949,7 +1949,7 @@ pub static CyberpunkVR_PairProbeRequest: AtomicU32 = AtomicU32::new(0);
 pub static CyberpunkVR_PairProbeState: AtomicU32 = AtomicU32::new(0);
 /// RenderElements; 0 = every node
 #[no_mangle]
-pub static CyberpunkVR_PairProbeNode: AtomicU32 = AtomicU32::new(3399076);
+pub static CyberpunkVR_PairProbeNode: AtomicU32 = AtomicU32::new(0x33F76D0);
 #[no_mangle]
 pub static CyberpunkVR_PairProbeCount: AtomicU32 = AtomicU32::new(0);
 /// Single-pass feasibility (StereoPairProbe.hpp): root parameters (bit n = parameter n) whose tables a right-eye draw
@@ -1989,7 +1989,7 @@ pub static CyberpunkVR_DeferredPresentStats: [AtomicU64; 8] = [const { AtomicU64
 /// graph last ran the node without presenting, [2] output changes, [3] output handle changes.
 #[no_mangle]
 pub static CyberpunkVR_DeferredPresentGate: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Render-packet runs (sub_140334CC0) that waited for a deferred present: [0] count, [1] QPC ticks.
+/// Render-packet runs (sub_1434EF0C0) that waited for a deferred present: [0] count, [1] QPC ticks.
 #[no_mangle]
 pub static CyberpunkVR_DeferredPresentPacketWaits: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -2008,7 +2008,7 @@ pub static CyberpunkVR_UpscalerPerEyeStats: [[AtomicU64; 4]; 3] = [const { [cons
 /// One node's block, both views, in full. Live-settable so the next candidate costs no rebuild.
 /// LightChannelVolumes
 #[no_mangle]
-pub static mut CyberpunkVR_CbvDumpNode: u32 = 4258924;
+pub static mut CyberpunkVR_CbvDumpNode: u32 = 0x3578550;
 #[no_mangle]
 pub static mut CyberpunkVR_CamPairMaxMs: u32 = 40;
 #[no_mangle]
@@ -2111,7 +2111,7 @@ pub static mut CyberpunkVR_DebugProbeNodeEntries: u64 = 0;
 /// switch the SECOND view off and MAIN is correct. So MAIN was never short of data -- it was affected
 /// by the mere existence of the other view.
 ///
-/// THE PASS. CRenderNode_WindImpulseVolumeUpdate (sub_1407F2BF0) is the only thing that injects the
+/// THE PASS. CRenderNode_WindImpulseVolumeUpdate (sub_14358D310) is the only thing that injects the
 /// repellers -- actors standing in vegetation, gathered by the game-side tick group the exe names
 /// "RepellerComponents/FoliageRepeller" -- into the volume the foliage shaders read. It decides
 /// whether to do anything from two gates:
@@ -2270,7 +2270,7 @@ pub static mut CyberpunkVR_DebugStWindExtraVrcam: u64 = 0;
 /// stack at the upload (engine frames 1E37E3 153A6C 1EC46D ... -- 153A6C is inside this very node, so the
 /// constants are built here rather than by a separate setup):
 ///
-/// sub_1402130D0(v51, v13 + 801616);     // v51 = local cascade constants, from the SHARED record
+/// sub_1405E2FE0(v51, v13 + 801616);     // v51 = local cascade constants, from the SHARED record
 /// v20 = *(float *)(v14 + 2664);         // v14 = viewData + 16 * cascade_idx  -> PER VIEW
 /// v52 = v52 - v20;                      // two fields of the constants, adjusted by it
 /// v53 = v53 - v20;
@@ -2439,15 +2439,15 @@ pub static mut CyberpunkVR_DebugCompLendSkips: u64 = 0;
 /// kind, does:
 ///
 /// 1401ECE2A  mov  r9, [rbx+28h]     ; the element's own owner field -- null for this view
-/// 1401ECE8E  call sub_1402ABA18     ; r9 arrives as the 4th parameter
+/// 1401ECE8E  call sub_1434AA8D0     ; r9 arrives as the 4th parameter
 /// 1401ECE93  jmp  loc_1401ECD03     ; ...and the caller NEVER READS THE RESULT
 ///
 /// From there it reaches the leaves untested, and both faults measured with the lend armed are that:
 ///
-/// exe+0x2AC150   read at 0x70   `v3 = *(a1 + 0x70)`, a1 == 0
+/// exe+0x5AFE10   read at 0x70   `v3 = *(a1 + 0x70)`, a1 == 0
 /// exe+0x2F098B   read at 0x68   a byte spin-lock acquired on *(null + 0x68)
 ///
-/// sub_1403C6EF8 makes the link explicit -- it calls sub_1402AC150(a3, ...) with a3 being this
+/// sub_1403C6EF8 makes the link explicit -- it calls sub_1405AFE10(a3, ...) with a3 being this
 /// function's 4th parameter -- so guarding here covers the subtree instead of answering leaf by leaf,
 /// which is what the second fault showed to be a losing game.
 ///
@@ -2464,7 +2464,7 @@ pub static mut CyberpunkVR_DebugCompElemSkips: u64 = 0;
 /// element list assembled for MAIN, and one element in it has no owner for this view. Measured twice,
 /// a year apart in this branch's own record and again today with the finished-frame copy working:
 ///
-/// 0xC0000005  read at 0x70,  FAULT exe+0x2AC150,  Rcx = 0
+/// 0xC0000005  read at 0x70,  FAULT exe+0x5AFE10,  Rcx = 0
 /// stack: exe+0x2AB8CB, exe+0x1ED03C   (the element walk, sub_1401ECFDC -> sub_1401ECBE0)
 ///
 /// The null is loaded at exe+0x1ECE2A -- `mov r9, [rbx+28h]`, the element record's own field -- and
@@ -2490,7 +2490,7 @@ pub static mut CyberpunkVR_DebugCompElemNulls: u64 = 0;
 
 /// The outline layer's writer, CRenderNode_RenderVisionElements, selected by node.
 #[no_mangle]
-pub static mut CyberpunkVR_VisionNode: u32 = 4350668;
+pub static mut CyberpunkVR_VisionNode: u32 = 0x35958F0;
 /// Ordinal of the full-size match inside that node. 0 -- measured, not assumed.
 #[no_mangle]
 pub static mut CyberpunkVR_VisionPick: i32 = 0;

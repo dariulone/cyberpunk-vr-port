@@ -24,6 +24,8 @@ const NAME_PREFIX: &str = "vrcam_";
 /// The braindance replacer's own set: same virtualCameraName, same texture.
 const BD_PREFIX: &str = "vrcam_braindance_";
 const NUDGE_TICKS: i32 = 2;
+/// Longest the engine-stereo loading panel counts as a load (as force_fpp's STAND_HOLD_MAX).
+const PANEL_HOLD_MAX: f64 = 300.0;
 
 struct Nudged {
     component: WeakHandle,
@@ -46,6 +48,8 @@ struct State {
     loading_active: bool,
     nudged: Option<Nudged>,
     loaded: bool,
+    /// When the engine-stereo loading panel came up.
+    panel_since: Option<std::time::Instant>,
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread, where the mechanics tick.
 unsafe impl Send for State {}
@@ -65,6 +69,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     loading_active: false,
     nudged: None,
     loaded: false,
+    panel_since: None,
 });
 /// The menu or no session (Game.GetSystemRequestsHandler():IsPreGame()), for the Lua host's GC pacing
 /// (VRStereoPreGame), and whether this tick has run yet.
@@ -362,6 +367,15 @@ fn loading_screen_active() -> Result<bool, String> {
     Ok(false)
 }
 
+/// The engine-stereo loading panel is up, for at most PANEL_HOLD_MAX at a stretch.
+fn panel_loading(s: &mut State) -> bool {
+    if !cvr_render::engine_stereo::loading_shown() {
+        s.panel_since = None;
+        return false;
+    }
+    s.panel_since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64() < PANEL_HOLD_MAX
+}
+
 /// The mod's releaseForLoading().
 fn release_for_loading(s: &mut State) {
     let prev = std::mem::replace(&mut s.prev_player, WeakHandle::null()).lock();
@@ -398,15 +412,18 @@ pub(in crate::mechanics) fn tick() {
             return;
         }
     }
+    // In-game loads have no loading-layer controllers: the engine-stereo panel says so instead, so the new player's
+    // components are not toggled during "Waiting for systems".
+    let panel = panel_loading(&mut s);
     let session = pre_game_active();
-    let pre_game = session.as_ref().is_ok_and(|p| *p);
-    PRE_GAME.store(pre_game, Ordering::Relaxed);
+    PRE_GAME.store(session.as_ref().is_ok_and(|p| *p), Ordering::Relaxed);
     // The loading layer only when the menu does not already say so.
     let mut loading = Ok(false);
-    if session.is_ok() && !pre_game {
+    if session.as_ref().is_ok_and(|p| !*p) {
         loading = loading_screen_active();
     }
-    let loading = loading.unwrap_or(s.loading_active);
+    let pre_game = session.as_ref().is_ok_and(|p| *p);
+    let loading = loading.unwrap_or(s.loading_active) || panel;
     if session.is_err() || pre_game || loading {
         if !s.loading_active {
             // A player can exist throughout a save's replacement, and the new one may reuse its EntityID: the previous

@@ -230,7 +230,8 @@ fn update(l: &mut Lobby, dt: f64) {
             holo::close(l);
         }
     }
-    let active = native::<bool>("VRLobbyActive", &[]) == Some(true);
+    // VRLobbyActive's own answer, without the script call.
+    let active = cvr_render::menu_lobby::active();
     l.sound.update(dt);
     if !active {
         super::lobby_intro::stop(l);

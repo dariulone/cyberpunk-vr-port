@@ -624,7 +624,7 @@ pub fn camera(row: &crate::single_pass_trace::Record) {
     BOUND.with(|b| *b.borrow_mut() = CameraData::default());
     // SAFETY: the exported row, read only.
     let expected_view = unsafe { (*(&raw const CyberpunkVR_PreparationPairData))[if row.side != 0 { 3 } else { 4 }] };
-    if row.side < 0 || row.side > 1 || row.node != 0x33DDA4 || row.input_valid == 0 || row.index == u32::MAX || row.index == 0 || row.view != expected_view {
+    if row.side < 0 || row.side > 1 || row.node != 0x33F76D0 || row.input_valid == 0 || row.index == u32::MAX || row.index == 0 || row.view != expected_view {
         return;
     }
     PENDING.with(|p| {

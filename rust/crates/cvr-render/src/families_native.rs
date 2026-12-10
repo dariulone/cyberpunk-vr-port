@@ -946,7 +946,7 @@ pub fn bound(list: *mut c_void) -> Option<Arc<Family>> {
     let list = object::<ID3D12GraphicsCommandList>(list)?;
     bound_family(&list).and_then(|(f, ok)| ok.then_some(f))
 }
-/// ObserveDraw: a VRCAM draw (node 0x33DDA4) counted on its bound family's record.
+/// ObserveDraw: a VRCAM draw (node 0x33F76D0) counted on its bound family's record.
 ///
 /// # Safety
 /// `list` is live.
@@ -955,7 +955,7 @@ pub unsafe extern "C-unwind" fn cvr_nsf2_observe_draw(list: *mut c_void, node: u
     if CyberpunkVR_StereoFamilyObserve.load(Relaxed) == 0
         || CyberpunkVR_StereoFamilyBindingFailures.load(Relaxed) != 0
         || cvr_host::probe::internal()
-        || node != 0x33DDA4
+        || node != 0x33F76D0
         || !(0..=1).contains(&side)
         || !enabled()
     {

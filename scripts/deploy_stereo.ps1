@@ -61,7 +61,7 @@ Write-Host "[+] Installed $ModName.dll to $PlugDir  (sha $sha)"
 Copy-Item (Join-Path $Shaders "sight_reflex_ps.dxil") (Join-Path $PlugDir "CyberpunkVR_SightPs.dxil") -Force
 Copy-Item (Join-Path $Shaders "sight_reflex_vs.dxil") (Join-Path $PlugDir "CyberpunkVR_SightVs.dxil") -Force
 Copy-Item (Join-Path $Shaders "sight_reflex_ps_scope.dxil") (Join-Path $PlugDir "CyberpunkVR_SightPsScope.dxil") -Force
-foreach ($variant in @('649567EB5A039A01', '372EEC30C414B67A')) {
+foreach ($variant in @('B4D6A890CEFEB6E6', 'D9444136EBDC3DD1')) {
     Copy-Item -LiteralPath (Join-Path $Shaders "scope_glass_$variant.dxil") -Destination (Join-Path $PlugDir "CyberpunkVR_ScopeGlass_$variant.dxil") -Force
 }
 Copy-Item -LiteralPath (Join-Path $Shaders "lens_velocity_ps.dxil") -Destination (Join-Path $PlugDir "CyberpunkVR_LensVelocityPs.dxil") -Force
@@ -90,6 +90,17 @@ New-Item -ItemType Directory -Path (Join-Path $PlugDir "asym_ao") -Force | Out-N
 Get-ChildItem -LiteralPath (Join-Path $PlugDir "asym_ao") -Filter *.dxil | Remove-Item -Force
 Copy-Item -Path (Join-Path $Shaders "asym_ao\*.dxil") -Destination (Join-Path $PlugDir "asym_ao") -Force
 Write-Host "[+] Installed the cone-AO shift twins (asym_ao\*.dxil)"
+# Engine-stereo SSR / cone-AO twins without wide merge, plus side-by-side hidden-area (HAM2) twins.
+foreach ($esDir in @("asym_ssr_es", "asym_ao_es", "stereo_light_merge", "stereo_ambient_eye")) {
+    New-Item -ItemType Directory -Path (Join-Path $PlugDir $esDir) -Force | Out-Null
+    Get-ChildItem -LiteralPath (Join-Path $PlugDir $esDir) -Filter *.dxil | Remove-Item -Force
+    Copy-Item -Path (Join-Path $Shaders "$esDir\*.dxil") -Destination (Join-Path $PlugDir $esDir) -Force
+    Write-Host "[+] Installed $esDir\*.dxil"
+}
+$hamEsDst = Join-Path $PlugDir "hidden_area_es"
+if (Test-Path -LiteralPath $hamEsDst) { Remove-Item -LiteralPath $hamEsDst -Recurse -Force }
+Copy-Item -LiteralPath (Join-Path $Shaders "hidden_area_es") -Destination $hamEsDst -Recurse -Force
+Write-Host "[+] Installed engine-stereo hidden-area twins (hidden_area_es\...)"
 # Shadow-mask twin (tools/asym_tests/asym_shadow_shaders.py): the two eyes' sun contact shadows as one wide display.
 New-Item -ItemType Directory -Path (Join-Path $PlugDir "asym_shadow") -Force | Out-Null
 Get-ChildItem -LiteralPath (Join-Path $PlugDir "asym_shadow") -Filter *.dxil | Remove-Item -Force
@@ -136,16 +147,18 @@ Copy-Item -LiteralPath (Join-Path $Shaders "stereo_bloom\83848f96b80814d5.dxil")
 Write-Host "[+] Installed the stereo bloom prefilter (stereo_bloom\83848f96b80814d5.dxil)"
 # Shared particle lighting must retain particles visible to either eye.
 New-Item -ItemType Directory -Path (Join-Path $PlugDir "stereo_particle_lighting") -Force | Out-Null
-Copy-Item -LiteralPath (Join-Path $Shaders "stereo_particle_lighting\e4c84ae0e5616f91.dxil") -Destination (Join-Path $PlugDir "stereo_particle_lighting") -Force
-Write-Host "[+] Installed the stereo particle-lighting allocator (stereo_particle_lighting\e4c84ae0e5616f91.dxil)"
+Get-ChildItem -LiteralPath (Join-Path $PlugDir "stereo_particle_lighting") -Filter *.dxil | Remove-Item -Force
+Copy-Item -LiteralPath (Join-Path $Shaders "stereo_particle_lighting\106f7eabf46d2ee7.dxil") -Destination (Join-Path $PlugDir "stereo_particle_lighting") -Force
+Write-Host "[+] Installed the stereo particle-lighting allocator (stereo_particle_lighting\106f7eabf46d2ee7.dxil)"
 # Clustered-light bounds use each eye's scale, matching its asymmetric projection.
 New-Item -ItemType Directory -Path (Join-Path $PlugDir "stereo_light_cull") -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $Shaders "stereo_light_cull\37851ec24d58e673.dxil") -Destination (Join-Path $PlugDir "stereo_light_cull") -Force
 Write-Host "[+] Installed the stereo light-culling twin (stereo_light_cull\37851ec24d58e673.dxil)"
 # Distant lights use eye-local HiZ coordinates and visibility in either eye.
 New-Item -ItemType Directory -Path (Join-Path $PlugDir "stereo_distant_light") -Force | Out-Null
-Copy-Item -LiteralPath (Join-Path $Shaders "stereo_distant_light\6a1544708bf0067e.dxil") -Destination (Join-Path $PlugDir "stereo_distant_light") -Force
-Write-Host "[+] Installed the stereo distant-light culler (stereo_distant_light\6a1544708bf0067e.dxil)"
+Get-ChildItem -LiteralPath (Join-Path $PlugDir "stereo_distant_light") -Filter *.dxil | Remove-Item -Force
+Copy-Item -LiteralPath (Join-Path $Shaders "stereo_distant_light\b1b3bbb47d9d5778.dxil") -Destination (Join-Path $PlugDir "stereo_distant_light") -Force
+Write-Host "[+] Installed the stereo distant-light culler (stereo_distant_light\b1b3bbb47d9d5778.dxil)"
 Write-Host "[+] Installed the sight shaders (CyberpunkVR_SightPs.dxil / _SightVs.dxil / _SightPsScope.dxil)"
 Write-Host "[+] Installed the outline shader (CyberpunkVR_VisionCs.dxil)"
 

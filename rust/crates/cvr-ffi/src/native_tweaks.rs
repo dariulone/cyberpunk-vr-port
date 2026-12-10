@@ -245,9 +245,9 @@ pub extern "C" fn cvr_tweak_capsule_radius() -> f32 {
 /// in "I've Seen That Face Before" (2026-12-01; the event's extents 0.25 / 0.25 / 0.9, the new puppet the one the
 /// log had just named). The object made later takes the component's own extents; the resize skipped
 /// was only for an object that did not exist yet.
-const ACTIVATOR_RESIZE_RVA: usize = 0x18C_7068;
+const ACTIVATOR_RESIZE_RVA: usize = 0x16F_5200;
 const ACTIVATOR_RESIZE_BYTES: &str =
-    "48 83 EC 38 F3 0F 10 52 48 F2 0F 10 5A 40 48 8D 54 24 20 F3 0F 10 0D ?? ?? ?? ?? 48 8B 89 40 01 00 00";
+    "F3 0F 10 42 40 F3 0F 10 4A 48 48 8B 89 40 01 00 00 F3 0F 10 15 ?? ?? ?? ?? F3 0F 59 C2 F3 0F 59 CA";
 /// The component's trigger object.
 const ACTIVATOR_TRIGGER_OBJECT: usize = 0x140;
 

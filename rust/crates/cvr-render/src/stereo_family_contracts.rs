@@ -91,7 +91,7 @@ pub fn stage_cameras(uses: &[ResourceUse]) -> Option<u32> {
     let mut expected = 0u32;
     for u in uses.iter().filter(|u| u.kind == CBV as u32 && u.space == 0 && u.shader_register == 1) {
         let bit = if u.visibility == VERTEX as u32 { 1 } else { 2 };
-        if u.count != 1 || u.bytes != 848 || expected & bit != 0 {
+        if u.count != 1 || !matches!(u.bytes, 848 | 856 | 864) || expected & bit != 0 {
             return None;
         }
         expected |= bit;

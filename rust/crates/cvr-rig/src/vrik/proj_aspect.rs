@@ -1,5 +1,5 @@
 //! ProjAspectCopy and ProjAspectCall (formerly src/Hooks/ProjAspectCopy.cpp and ProjAspectCall.cpp): the projection
-//! block copy (exe+0x2129F8) and the three call sites that pass fov and aspect by offset (0x59D66A, 0x59D97E, 0x59D8EC).
+//! block copy (exe+0x5E35B1) and the three call sites that pass fov and aspect by offset (0x59D66A, 0x59D97E, 0x59D8EC).
 //! A 16:9 main-camera projection gets aspect 1 and, when its fov is the 16:9 horizontal, the matching square vertical.
 //!
 //! REGISTERED, BUT NOT INSTALLED: these write the engine's projection fov and aspect, and the last time that was got
@@ -151,11 +151,11 @@ fn verify(rva: usize, expected: &[u8], what: &str) -> Option<usize> {
     Some(found)
 }
 
-/// The block copy at 0x2129F8 (Boot, 50): the original copy, then the callback with its registers.
+/// The block copy at 0x5E35B1 (Boot, 50): the original copy, then the callback with its registers.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_hook_proj_aspect_copy_install() -> bool {
     const EXPECTED: [u8; 14] = [0x0F, 0x10, 0x8A, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x11, 0x89, 0x80, 0x00, 0x00, 0x00];
-    let Some(found) = verify(0x2129F8, &EXPECTED, "ProjAspect hook") else {
+    let Some(found) = verify(0x5E35B1, &EXPECTED, "ProjAspect hook") else {
         return false;
     };
     let Some(tramp) = allocate(found, 512) else { return false };
@@ -173,7 +173,7 @@ unsafe fn install_call_site(rva: usize, expected: &[u8], fov_off: u32, aspect_of
         return false;
     };
     let Some(tramp) = allocate(found, 512) else { return false };
-    let mut arg = vec![0x48, 0x89, 0xD1]; // mov rcx, rdx
+    let mut arg = vec![0x48, 0x89, 0xC1]; // mov rcx, rax (2.51)
     arg.push(0xBA); // mov edx, imm32
     arg.extend_from_slice(&fov_off.to_le_bytes());
     arg.extend_from_slice(&[0x41, 0xB8]); // mov r8d, imm32
@@ -191,10 +191,10 @@ unsafe fn install_call_site(rva: usize, expected: &[u8], fov_off: u32, aspect_of
 /// The three call sites (Boot, 51).
 #[no_mangle]
 pub unsafe extern "C" fn cvr_hook_proj_aspect_call_install() -> bool {
-    const A: [u8; 16] = [0xF3, 0x0F, 0x10, 0x92, 0x84, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x10, 0x8A, 0x80, 0x00, 0x00, 0x00];
-    const B: [u8; 10] = [0xF3, 0x0F, 0x10, 0x52, 0x7C, 0xF3, 0x0F, 0x10, 0x4A, 0x78];
-    let mut ok = install_call_site(0x59D66A, &A, 0x80, 0x84, 1);
-    ok |= install_call_site(0x59D97E, &A, 0x80, 0x84, 2);
-    ok |= install_call_site(0x59D8EC, &B, 0x78, 0x7C, 3);
+    const A: [u8; 16] = [0xF3, 0x0F, 0x10, 0x80, 0x84, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x10, 0x88, 0x80, 0x00, 0x00, 0x00];
+    const B: [u8; 10] = [0xF3, 0x0F, 0x10, 0x40, 0x7C, 0xF3, 0x0F, 0x10, 0x48, 0x78];
+    let mut ok = install_call_site(0x26F7F40, &A, 0x80, 0x84, 1);
+    ok |= install_call_site(0x26F838E, &A, 0x80, 0x84, 2);
+    ok |= install_call_site(0x26F7668, &B, 0x78, 0x7C, 3);
     ok
 }

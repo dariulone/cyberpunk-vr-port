@@ -88,7 +88,7 @@ pub static mut CyberpunkVR_DebugFgMainF1: u64 = 0x0000_0000_A0BF_8010;
 // ---- src/Stereo/Grading.cpp
 /// EngineRvas.hpp's VOLUMETRIC_FOG_NODE_RVA.
 #[no_mangle]
-pub static mut CyberpunkVR_BlockDiffNode: u32 = 0xDDB6B8;
+pub static mut CyberpunkVR_BlockDiffNode: u32 = 0x33F72A0;
 /// SsrWideMerge.hpp's kAoBlockBytes.
 #[no_mangle]
 pub static mut CyberpunkVR_AsymAoBlockSize: u32 = AO_BLOCK_BYTES as u32;

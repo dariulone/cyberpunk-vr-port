@@ -13,8 +13,8 @@
 //! The player's tank is recognised by RTTI (vehicleTankBaseObject), which stays C++ (cvr_cpp_is_tank) until the
 //! engine's type system is reached from Rust.
 use super::camera_sites::{
-    site_matches, PANZER_AIM_CALL, PANZER_AIM_UPDATE, PANZER_WEAPON_AIM, PANZER_WEAPON_POSITION_CALL, PANZER_WEAPON_ROTATION_CALL,
-    VEHICLE_CAMERA_POSITION, VEHICLE_CAMERA_ROTATION, VEHICLE_WEAPON_LAUNCH, VEHICLE_WEAPON_TARGETED_LAUNCH_CALL,
+    site_matches, PANZER_AIM_CALL, PANZER_AIM_UPDATE, PANZER_WEAPON_AIM, PANZER_WEAPON_POSITION_CALL, PANZER_WEAPON_ROTATION_INLINE_CALL,
+    VEHICLE_CAMERA_POSITION, VEHICLE_WEAPON_LAUNCH, VEHICLE_WEAPON_TARGETED_LAUNCH_CALL,
 };
 use super::pose_transport::{cvr_pose_transport_read_external_direction, cvr_pose_transport_read_main_aim, MainAimPose};
 use core::ffi::c_void;
@@ -351,14 +351,32 @@ pub unsafe extern "C" fn CvrPanzerPositionAt(manager: usize, out: *mut f32, ret:
         result
     }
 }
-/// The camera rotation getter, `ret` the address it returns to.
+/// 2.51 inlined VehicleCameraRotation inside PanzerWeaponAim (`sub_142631920`); we intercept the `call sub_140288DE0`
+/// right after `GetWorldOrientation` writes `[rsp+30h]` (`out`), release the handle, and replace `out` with the main aim rotation.
 #[no_mangle]
-pub unsafe extern "C" fn CvrPanzerRotationAt(manager: usize, out: *mut f32, ret: usize) -> *mut f32 {
+pub unsafe extern "C" fn CvrPanzerRotationInline(handle: usize, out: *mut f32) -> usize {
+    type ReleaseFn = unsafe extern "C" fn(usize) -> usize;
+    let release = EXE.load(Ordering::Relaxed) + 0x288DE0;
+    let result = unsafe { core::mem::transmute::<usize, ReleaseFn>(release)(handle) };
+    let scope = SCOPE.with(Cell::get);
+    if !scope.is_null() && !out.is_null() {
+        let frame = unsafe { &mut *scope };
+        if diagnostics() {
+            unsafe { core::ptr::copy_nonoverlapping(out, frame.debug.native_rotation.as_mut_ptr(), 4) };
+        }
+        unsafe { core::ptr::copy_nonoverlapping(frame.pose.rotation.as_ptr(), out, 4) };
+        frame.rotation_written = true;
+    }
+    result
+}
+/// Legacy test entry point (kept exported for tools/vrik_tests).
+#[no_mangle]
+pub unsafe extern "C" fn CvrPanzerRotationAt(manager: usize, out: *mut f32, _ret: usize) -> *mut f32 {
     // SAFETY: as CvrPanzerPositionAt.
     unsafe {
         let result = core::mem::transmute::<*mut c_void, GetFn>(ROTATION_ORIG)(manager, out);
         let scope = SCOPE.with(Cell::get);
-        if !scope.is_null() && result == out && !out.is_null() && ret == EXE.load(Ordering::Relaxed) + PANZER_WEAPON_ROTATION_CALL.rva + 5 {
+        if !scope.is_null() && result == out && !out.is_null() {
             let frame = &mut *scope;
             if diagnostics() {
                 core::ptr::copy_nonoverlapping(out, frame.debug.native_rotation.as_mut_ptr(), 4);
@@ -423,8 +441,8 @@ unsafe extern "C" fn position_entry() {
     core::arch::naked_asm!("mov r8, [rsp]", "jmp {body}", body = sym CvrPanzerPositionAt);
 }
 #[unsafe(naked)]
-unsafe extern "C" fn rotation_entry() {
-    core::arch::naked_asm!("mov r8, [rsp]", "jmp {body}", body = sym CvrPanzerRotationAt);
+unsafe extern "C" fn rotation_inline_entry() {
+    core::arch::naked_asm!("lea rdx, [rsp + 0x38]", "jmp {body}", body = sym CvrPanzerRotationInline);
 }
 // The launch has seven arguments, so the return address goes eighth on a frame of its own: the entry copies the
 // three stack arguments down, adds the return address after them and calls the body. The frame has unwind data
@@ -489,9 +507,8 @@ pub unsafe extern "C" fn cvr_hook_panzer_weapon_aim_install() -> bool {
     let verified = [
         &PANZER_WEAPON_AIM,
         &VEHICLE_CAMERA_POSITION,
-        &VEHICLE_CAMERA_ROTATION,
         &PANZER_WEAPON_POSITION_CALL,
-        &PANZER_WEAPON_ROTATION_CALL,
+        &PANZER_WEAPON_ROTATION_INLINE_CALL,
         &VEHICLE_WEAPON_LAUNCH,
         &VEHICLE_WEAPON_TARGETED_LAUNCH_CALL,
     ];
@@ -504,12 +521,27 @@ pub unsafe extern "C" fn cvr_hook_panzer_weapon_aim_install() -> bool {
     let d = |name, target: usize, detour: *const c_void, original: *mut *mut c_void| Detour { name, target, absolute: false, detour, original, expect: None };
     let detours = [
         d("VehicleCameraPosition", VEHICLE_CAMERA_POSITION.rva, position_entry as *const c_void, &raw mut POSITION_ORIG),
-        d("VehicleCameraRotation", VEHICLE_CAMERA_ROTATION.rva, rotation_entry as *const c_void, &raw mut ROTATION_ORIG),
         d("PanzerWeaponAim", PANZER_WEAPON_AIM.rva, CvrPanzerAimUpdate as *const c_void, &raw mut UPDATE_ORIG),
         d("VehicleWeaponLaunch", VEHICLE_WEAPON_LAUNCH.rva, cvr_panzer_launch_entry as *const c_void, &raw mut LAUNCH_ORIG),
     ];
     // SAFETY: each detour has its target's signature (the entries pass the return address on and jump).
-    let ok = unsafe { install_chain("PanzerWeaponAim", &detours) }.is_ok();
+    if unsafe { install_chain("PanzerWeaponAim", &detours) }.is_err() {
+        return false;
+    }
+    let rot_call = exe + PANZER_WEAPON_ROTATION_INLINE_CALL.rva;
+    let Some(relay) = cvr_engine::trampoline::allocate(rot_call, 14) else {
+        cvr_engine::hooks::uninstall_chain("PanzerWeaponAim");
+        return false;
+    };
+    let mut jump = [0xFFu8, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    jump[6..].copy_from_slice(&(rotation_inline_entry as *const () as u64).to_le_bytes());
+    let ok = unsafe {
+        cvr_engine::trampoline::write_code(relay, &jump);
+        cvr_engine::trampoline::patch_call(rot_call, relay)
+    };
+    if !ok {
+        cvr_engine::hooks::uninstall_chain("PanzerWeaponAim");
+    }
     HOOKS_READY.store(ok, Ordering::Release);
     ok
 }

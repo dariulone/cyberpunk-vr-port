@@ -44,7 +44,7 @@ __declspec(dllexport) uint32_t CyberpunkVR_PairProbeRecordBytes=sizeof(Record);
 // Defined in Rust: rust/crates/cvr-render/src/render_moved_exports.rs.
 #else
 __declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_PairProbeRequest{0},CyberpunkVR_PairProbeState{0};
-__declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_PairProbeNode{0x33DDA4};   // RenderElements; 0 = every node
+__declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_PairProbeNode{0x33F76D0};   // RenderElements; 0 = every node
 __declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_PairProbeCount{0};
 #endif
 #if !CVR_RUST_VRIK   // defined in Rust: rust/crates/cvr-render/src/render_moved_exports.rs

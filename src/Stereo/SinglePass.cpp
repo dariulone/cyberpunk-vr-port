@@ -26,7 +26,7 @@ extern "C" {
 // Defined in Rust: rust/crates/cvr-render/src/render_moved_exports.rs.
 #else
 __declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_SinglePass{1};   // on (measured: docs/vr-render-optimization-20261104.md)
-__declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_SinglePassNode{0x33DDA4};   // RenderElements; 0 = every node
+__declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_SinglePassNode{0x33F76D0};   // RenderElements; 0 = every node
 __declspec(dllexport) std::atomic<uint64_t> CyberpunkVR_SinglePassCounts[10]{};
 // 1: while left draws are kept, the engine's state calls are not sent on: the next draw (or command that reads them)
 // gets the difference to what the list has. The kept left batch's own state calls then never reach the driver.

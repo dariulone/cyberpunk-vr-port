@@ -38,8 +38,10 @@ pub struct Runtime {
     pub paired_camera: extern "C" fn(*const Record),
     pub trace_state: *const AtomicU32,
     pub twin_upload: *const AtomicU32,
-    /// CyberpunkVR_AsymProjection (projection::Active is 1).
+    /// CyberpunkVR_AsymProjection (projection::Active is 1 with no forced FOV).
     pub asym_projection: *const AtomicI32,
+    /// GetForcedFov.
+    pub forced_fov: extern "C" fn() -> f32,
 }
 // SAFETY: immutable; its pointers name process-lifetime exports and functions.
 unsafe impl Sync for Runtime {}
@@ -90,6 +92,7 @@ mod plugin {
         trace_state: &crate::declared_moved_exports::CyberpunkVR_SinglePassTraceState,
         twin_upload: &crate::declared_moved_exports::CyberpunkVR_SinglePassTwinUpload,
         asym_projection: (&raw const crate::declared_moved_exports::CyberpunkVR_AsymProjection).cast(),
+        forced_fov: crate::vr_core_settings::GetForcedFov,
     };
 }
 #[cfg(feature = "rust-build")]
@@ -121,7 +124,7 @@ pub fn peek_r2_jitter(counter: u32, width: u32, height: u32) -> crate::camera_in
 }
 fn inverse(base: u64) -> crate::shader_camera::InvertShaderMatrix {
     // SAFETY: the engine's matrix inverse at its RVA.
-    unsafe { core::mem::transmute((base + 0x297A1C) as usize) }
+    unsafe { core::mem::transmute((base + 0x37D09B0) as usize) }
 }
 fn exclude(words: &mut [u64; 4], word: u32) {
     if word < 212 {
@@ -137,7 +140,7 @@ struct Guarded {
 /// PredictPeerCameraInput.
 pub fn predict(row: &mut Record) {
     let Some(r) = rt() else { return };
-    if row.node != 0x33DDA4 || row.input_valid == 0 {
+    if row.node != 0x33F76D0 || row.input_valid == 0 {
         return;
     }
     let paired = (crate::preparation_trace::camera_trace() != 0 || (r.early_needs_camera)()) && crate::preparation_trace::pairing() && crate::preparation_trace::pair_state() == 2;
@@ -190,9 +193,9 @@ pub fn predict(row: &mut Record) {
         || !read(peer + 0x34, &mut size)
         || !read(peer + 0x2450, &mut counter)
         || !read(peer + 0x2C50, &mut row.peer_source_pose)
-        || !read(base + 0x392C5E8, &mut halton[0])
-        || !read(base + 0x392C620, &mut halton[1])
-        || !read(base + 0x392C658, &mut halton[2])
+        || !read(base + 0x4D06178, &mut halton[0])
+        || !read(base + 0x4D061F8, &mut halton[1])
+        || !read(base + 0x4D06278, &mut halton[2])
     {
         row.reserved = 2;
         return;
@@ -209,10 +212,14 @@ pub fn predict(row: &mut Record) {
     }
     let jitter = peek_r2_jitter(counter, width, height);
     // SAFETY: the engine's camera rebuild at its RVA.
-    let rebuild: crate::camera_input::RebuildCameraInput = unsafe { core::mem::transmute((base + 0x296EA0) as usize) };
+    let rebuild: crate::camera_input::RebuildCameraInput = unsafe { core::mem::transmute((base + 0x5E3A90) as usize) };
     let mut local = Guarded { before: [0xA5; 32], camera: [0; 912], after: [0xA5; 32] };
     let (mut aspect, mut shift) = ([0u8; 4], [0u8; 8]);
-    let asym = r.asym_projection.is_null() || unsafe { (*r.asym_projection).load(Relaxed) } == 1;
+    let asym = r.asym_projection.is_null()
+        || cvr_camera::projection::asym_active(
+            unsafe { (*r.asym_projection).load(Relaxed) },
+            (r.forced_fov)(),
+        );
     let own = !r.asym_projection.is_null() && asym && read(peer + 0x2C78, &mut aspect) && read(peer + 0x2C80, &mut shift);
     let projection = crate::camera_input::PeerProjection { aspect: f32::from_le_bytes(aspect), shift_x: f32::from_le_bytes(shift[..4].try_into().unwrap()), shift_y: f32::from_le_bytes(shift[4..].try_into().unwrap()) };
     let camera: &mut [u8; CAMERA_BYTES] = (&mut local.camera[..CAMERA_BYTES]).try_into().unwrap();
@@ -275,7 +282,7 @@ fn row_of(node: u32, side: i32, index: u32, bytes: &[u8; SHADER_CAMERA_BYTES]) -
 /// `src` holds `size` readable bytes.
 pub unsafe fn trace_camera_upload(index: u32, size: u32, src: *const c_void) {
     let Some(r) = rt() else { return };
-    if size != 848 || src.is_null() {
+    if !matches!(size, 848 | 856 | 864) || src.is_null() {
         return;
     }
     let early = (r.early_needs_camera)();
@@ -349,6 +356,9 @@ mod tests {
             0
         }
         extern "C" fn none(_: *mut Record) {}
+        extern "C" fn unforced() -> f32 {
+            0.0
+        }
         extern "C" fn none_const(_: *const Record) {}
         static RT: Runtime = Runtime {
             exe_base: zero,
@@ -361,6 +371,7 @@ mod tests {
             trace_state: core::ptr::null(),
             twin_upload: core::ptr::null(),
             asym_projection: core::ptr::null(),
+            forced_fov: unforced,
         };
         unsafe { cvr_pcam_attach(&RT) };
         // The render thread's state: the second view, no node.
@@ -373,7 +384,7 @@ mod tests {
         (row.node, row.input_valid, row.side) = (0x1234, 1, 1);
         predict(&mut row);
         assert_eq!((row.reserved, row.prediction_peer_side), (0, 0), "another node: untouched");
-        row.node = 0x33DDA4;
+        row.node = 0x33F76D0;
         row.side = 0;
         predict(&mut row);
         assert_eq!(row.reserved, 0, "unpaired: only the second view predicts");

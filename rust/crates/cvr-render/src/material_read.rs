@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// material_binding::LogicalBytes.
 const LOGICAL_BYTES: u64 = 292;
 /// The native recording's read registration and its flush (the game's code).
-const REGISTER_READ: u64 = 0x337DA0;
+const REGISTER_READ: u64 = 0x3902660;
 const FLUSH: u64 = 0x3E3BB4;
 
 /// material_binding::Lease.

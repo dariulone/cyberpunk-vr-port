@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 #[cfg(feature = "rust-build")]
 use cvr_engine::code::{read, read_bytes};
 
-/// 2.5's render-stage descriptor (sub_1410808DC). The opaque and padding bytes are the engine's entry's; the bucket at
+/// 2.5's render-stage descriptor (sub_143427590). The opaque and padding bytes are the engine's entry's; the bucket at
 /// +20 selects the geometry independently of the flags at +8 that select the view parameters.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -72,7 +72,7 @@ pub static CyberpunkVR_SceneObjectVelocity: AtomicU32 = AtomicU32::new(1);
 #[no_mangle]
 pub static CyberpunkVR_SceneVelocityPasses: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// The stage descriptor constructor sub_1410808DC(dst, flags, name, bucket, sortMode).
+/// The stage descriptor constructor sub_143427590(dst, flags, name, bucket, sortMode).
 ///
 /// # Safety
 /// The engine's call, its own arguments.
@@ -118,7 +118,7 @@ pub unsafe fn draw(node: usize, work: usize, args: usize, base: usize, original:
         return false;
     }
     let Some(predicate) = read::<usize>(node + 24) else { return false };
-    if predicate != base + 0x22_749F0 && predicate != base + 0x22_74AE0 {
+    if predicate != base + 0x342_EF40 && predicate != base + 0x342_EF50 {
         return false;
     }
     let Some(entry) = read::<usize>(node + 48).filter(|e| *e != 0) else { return false };

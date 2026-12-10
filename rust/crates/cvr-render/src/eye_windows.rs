@@ -21,9 +21,9 @@ fn read<T: Copy>(v: *const T) -> T {
     unsafe { core::ptr::read_volatile(v) }
 }
 
-/// cvr::projection::Active.
+/// cvr::projection::Active: off under a forced FOV, so the world, the planes and the submit share one symmetric FOV.
 pub fn projection_active() -> bool {
-    read(&raw const CyberpunkVR_AsymProjection) == 1
+    cvr_camera::projection::asym_active(read(&raw const CyberpunkVR_AsymProjection), crate::vr_core_settings::GetForcedFov())
 }
 
 macro_rules! fov {

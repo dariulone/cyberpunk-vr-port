@@ -5,7 +5,7 @@
 // The initial loading's screen (inkInitialLoadingScreenLogicController, vtable 0x1430D9AE8) waits for the player
 // once its world is ready: when the load is done (+0x2BD) and its animation is ready for it (+0x2BE) it shows its
 // skip panel and listens for skip_loading (sub_140CCFE84); the button sets +0x2BF (sub_140CCF6D4). The supervisor
-// asks the controller each frame whether it can finish (sub_140190004: +0x1A1 or +0x2BF; vtable slot 45, and the
+// asks the controller each frame whether it can finish (sub_14326B5A0: +0x1A1 or +0x2BF; vtable slot 45, and the
 // thunk sub_14018FFF8 of the controller's listener interface) and closes the screen once it can. +0x1A1 is how the
 // game loads what nobody has to confirm (a fast travel: set from the loading's own state, sub_140D6DCAC).
 //
@@ -42,7 +42,7 @@ __declspec(dllexport) std::atomic<uint64_t> CyberpunkVR_DebugSeamlessLoads{0};
 // The Rust build registers these detours from Rust (rust/crates/cvr-render/src/engine_detours.rs).
 #else
 namespace {
-constexpr uintptr_t CAN_FINISH_RVA = 0x190004;
+constexpr uintptr_t CAN_FINISH_RVA = 0x326B5A0;
 constexpr size_t kNoConfirm = 0x1A1;
 constexpr size_t kWorldLoaded = 0x2BD;
 
@@ -66,6 +66,6 @@ bool __fastcall Detour_CanFinish(void* controller) {
 }
 }  // namespace
 
-CVR_DETOUR("[loading] initial loading can finish sub_140190004", CAN_FINISH_RVA, Detour_CanFinish, g_origCanFinish)
+CVR_DETOUR("[loading] initial loading can finish sub_14326B5A0", CAN_FINISH_RVA, Detour_CanFinish, g_origCanFinish)
 #endif
 #endif

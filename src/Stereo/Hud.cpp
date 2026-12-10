@@ -112,21 +112,21 @@ bool g_hud_batch_listed = false;
 // which is the yellow full-screen face the menu showed. The signature was validated against one
 // gameplay capture ("exactly one such resource in the capture"); menus simply have another one.
 //
-// So name it the way the outline and the sight were named: by WHO DRAWS INTO IT. rva 0x33E388 is
+// So name it the way the outline and the sight were named: by WHO DRAWS INTO IT. rva 0x3598050 is
 // CRenderNode_DrawHUD, the node the RenderMask/HUD descriptor gates, and the render target bound
 // while it is on the stack is the HUD surface by construction. Once the node has spoken, the
 // descriptor path stops adopting entirely, so no menu resource can take the surface over.
 //
 // If that node never binds one -- a graph we have not seen -- nothing is named, the flag stays
 // false and today's behaviour continues unchanged. This cannot be worse than what it replaces.
-// MEASURED, after 0x33E388 turned out to bind nothing at all. The [hudnode] table, live:
+// MEASURED, after 0x3598050 turned out to bind nothing at all. The [hudnode] table, live:
 //
 //   20A264 : 2560x2560 m5 f29  (M675/V0)     CRenderNode_DrawComposition
 //   1F8928 : 2560x2560 m5 f29  (M2696/V0)    CRenderNode_CompositionPostProcess
 //
 // Those two, and only those two, ever bind a HUD-shaped target -- the same surface each time,
 // 2560x2560 with 5 mips in sRGB, exactly the one the capture shows the 2D HUD geometry drawn
-// into. 0x33E388 is where the RenderMask/HUD capability is TESTED, which is not the node body
+// into. 0x3598050 is where the RenderMask/HUD capability is TESTED, which is not the node body
 // that binds; mistaking one for the other is what made the first attempt a silent no-op.
 //
 // Note what is ABSENT from that table: the inventory's portrait. It is created as an RTV -- which
@@ -135,8 +135,8 @@ bool g_hud_batch_listed = false;
 #if CVR_RUST_VRIK
 // Defined in Rust: rust/crates/cvr-render/src/declared_moved_exports.rs.
 #else
-extern "C" __declspec(dllexport) uint32_t CyberpunkVR_HudNodeRva  = 0x3E1B20;
-extern "C" __declspec(dllexport) uint32_t CyberpunkVR_HudNodeRva2 = 0x33D0AC;
+extern "C" __declspec(dllexport) uint32_t CyberpunkVR_HudNodeRva  = 0x3596BA0;
+extern "C" __declspec(dllexport) uint32_t CyberpunkVR_HudNodeRva2 = 0x3596330;
 extern "C" __declspec(dllexport) int32_t  CyberpunkVR_HudByNode = 1;
 #endif
 #if CVR_RUST_VRIK
@@ -219,7 +219,7 @@ extern "C" __declspec(dllexport) int CyberpunkVR_HudRearmOnGraphChange = 0;
 }
 #endif
 
-// The node named in the render-mask table (0x33E388) never bound a target through this hook --
+// The node named in the render-mask table (0x3598050) never bound a target through this hook --
 // zero [hud] surface named by DrawHUD lines in a whole session -- so that rva is the function
 // that TESTS the HUD capability, not the node body that binds. Rather than try another guess,
 // record which node binds each HUD-shaped target and read the answer off the log.

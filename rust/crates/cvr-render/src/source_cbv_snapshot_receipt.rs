@@ -4,7 +4,7 @@
 //! the allocation behind it -- direct, aliased or a pool's); up to 28 such sources copied at the actual call into a
 //! private arena (one default-heap buffer per list generation, finalized to GENERIC_READ); the receipt that pins each
 //! source's allocation; the pool sources' ranges registered through buffer_read.rs; the tracked sources' native
-//! combined-read registration (0x337DA0, then the flush 0x3E3BB4) with its recovery; and the proofs the copies validate
+//! combined-read registration (0x3902660, then the flush 0x3E3BB4) with its recovery; and the proofs the copies validate
 //! at the call, for a recorded private CBV and at submission. The rules are source_cbv_snapshot.rs' and
 //! source_cbv_details.rs'; the source is read again through source_cbv_observe.rs.
 //!
@@ -408,7 +408,7 @@ const GENERIC_READ: u32 = D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32;
 const COPY_SOURCE: u32 = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
 const RECEIPT_TYPE: GUID = GUID::from_values(0xe1992d61, 0x199b, 0x47d3, [0x82, 0x9c, 0x41, 0x8b, 0x79, 0x30, 0x01, 0xb2]);
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
-const REGISTER_RVA: u64 = 0x337DA0;
+const REGISTER_RVA: u64 = 0x3902660;
 const FLUSH_RVA: u64 = 0x3E3BB4;
 
 thread_local! {
@@ -440,11 +440,11 @@ pub extern "C-unwind" fn cvr_scsn_prepare_upload_code_guards(base: u64) {
     code.0 = true;
     code.2 = base;
     const CONTRACT: [(u64, usize, u64); 5] = [
-        (0x3E9860, 185, 0x0990890D546C54BD),
-        (0x3E96EC, 82, 0x792C0A460B932B2E),
-        (0x3E7D34, 106, 0x0A0DB7DBCE20E1CD),
+        (0x38ED270, 185, 0x0990890D546C54BD),
+        (0x38D8100, 82, 0x792C0A460B932B2E),
+        (0x38D8220, 106, 0x0A0DB7DBCE20E1CD),
         (0x3E6CD4, 38, 0xB56EF3B145CCE822),
-        (0x5B4028, 229, 0x4BC3EFD38EC58363),
+        (0x38ED180, 229, 0x4BC3EFD38EC58363),
     ];
     let mut body = [0u8; 256];
     let mut valid = base != 0 && base == image();

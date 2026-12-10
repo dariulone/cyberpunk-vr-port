@@ -1083,6 +1083,9 @@ pub(super) fn open(m: &mut Menu, cam: Option<Cam>, initial: Option<&str>) -> boo
     if initial != Some("wardrobe") {
         super::menu_wardrobe::finish();
     }
+    if initial != Some("map") {
+        super::menu_map::finish_fast_travel();
+    }
     if super::menu_glamdoc::open_session() && initial != Some("glamdoc") {
         return false;
     }
@@ -1676,7 +1679,7 @@ fn tick(m: &mut Menu, dt: f64) {
         m.slow = 0.0;
         let vehicle = m.anchor.is_some_and(|a| a.vehicle);
         // a visit's menu stays in a scene: the drinks ordered at a bar's stool come from its workspot scene
-        let held = standalone(m) || super::menu_vendor::visit_open();
+        let held = standalone(m) || super::menu_vendor::visit_open() || super::menu_map::fast_travel_active();
         if (!held && (armed() || scene_tier() >= 3)) || vehicle != !d::mounted().is_null() {
             cvr_host::log!("[VRMenu] closed: armed {}, scene tier {}, vehicle anchor {vehicle} (from Rust)\n", armed(), scene_tier());
             close(m);
@@ -1803,7 +1806,8 @@ fn tick(m: &mut Menu, dt: f64) {
     }
 }
 fn fbt(m: &mut Menu) {
-    let on = sp::native::<i32>("VRFbtCalibrating", &[]) == Some(1);
+    // VRFbtCalibrating's own answer, without the script call.
+    let on = cvr_render::fbt_calibration::cvr_cpp_fbt_calibrating();
     if on && m.open {
         close(m);
     }
@@ -1883,6 +1887,16 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
             super::menu_wardrobe::tick(m);
         } else {
             close(m);
+        }
+    }
+    // fast travel dataterms and subway gates (menu_map.rs): embedded VR Map directly in Fast Travel mode
+    if super::menu_map::poll_fast_travel(m) {
+        if m.open {
+            close(m);
+        }
+        super::menu_map::arm_fast_travel_session();
+        if !open_centred(m, Some("map")) {
+            super::menu_map::finish_fast_travel();
         }
     }
     fbt(m);
@@ -2053,6 +2067,7 @@ pub(super) fn release(m: &mut Menu) {
     super::menu_appearance::release();
     super::menu_frame::release();
     super::menu_wardrobe::finish();
+    super::menu_map::finish_fast_travel();
     super::menu_glamdoc::finish(false);
     sp::native::<()>("VRMenuVendorPoll", &[Value::Bool(false)]);
     m.hud.restore();

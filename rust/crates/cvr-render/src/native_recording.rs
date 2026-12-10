@@ -39,37 +39,37 @@ pub struct Code {
 /// registry + 0x14104D0).
 pub const CONTRACT: [Code; 11] = [
     Code {
-        rva: 0x3E5D54,
+        rva: 0x38ED460,
         bytes: 1695,
         hash: 0x0FB56D2DE5F3E34A,
     },
     Code {
-        rva: 0x3E79C8,
+        rva: 0x38EFB70,
         bytes: 239,
         hash: 0x6B24682AECE56AD1,
     },
     Code {
-        rva: 0x22EF830,
+        rva: 0x38F0310,
         bytes: 1493,
         hash: 0x9117D2376320C0B7,
     },
     Code {
-        rva: 0x22EF630,
+        rva: 0x38F0FA0,
         bytes: 0x1E6,
         hash: 0x8693CD8B6182484A,
     },
     Code {
-        rva: 0x3E0B28,
+        rva: 0x38EF2A0,
         bytes: 1269,
         hash: 0xC8443F2F3CE39882,
     },
     Code {
-        rva: 0x5B3DA8,
+        rva: 0x38EF7C0,
         bytes: 640,
         hash: 0xE030F844D980B8EE,
     },
     Code {
-        rva: 0x3E1020,
+        rva: 0x38EBC20,
         bytes: 682,
         hash: 0x898F20179715110F,
     },
@@ -79,12 +79,12 @@ pub const CONTRACT: [Code; 11] = [
         hash: 0x2C1F0022E230A82C,
     },
     Code {
-        rva: 0x3E1360,
+        rva: 0x38EEDF0,
         bytes: 403,
         hash: 0x9C8B7DC7F6242F45,
     },
     Code {
-        rva: 0x3E14F4,
+        rva: 0x38F1400,
         bytes: 167,
         hash: 0x13230B2BADF1035B,
     },
@@ -531,10 +531,10 @@ fn unwound_execute_origin(base: u64, caller_address: usize) -> bool {
 }
 fn registry() -> u64 {
     let base = base();
-    if base == 0 || base > u64::MAX - 0x3BCDCB0 {
+    if base == 0 || base > u64::MAX - 0x4FD3DC0 {
         return 0;
     }
-    read_u64(base + 0x3BCDCA8).unwrap_or(0)
+    read_u64(base + 0x4FD3DB8).unwrap_or(0)
 }
 fn same_lease(token: &Token, s: &TokenState, lease: &Lease) -> bool {
     token.active.load(Acquire)

@@ -415,7 +415,7 @@ def shadow_merge(ir):
     return ssr.add_declarations(ir), 1
 
 
-OTHER_EYE_ROWS = ((113, 93), (129, 125))   # b12 x row of the other eye: (world, first person) x (left, right pixel)
+OTHER_EYE_ROWS = ((117, 97), (133, 129))   # b12 x row of the other eye (2.51, +4 from 2.5): (world, first person) x (left, right pixel)
 
 
 def stereo_cross(ir):

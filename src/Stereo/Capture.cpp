@@ -951,7 +951,7 @@ void STDMETHODCALLTYPE hk_OMSetRenderTargets(
 #endif
     if(handles && count && t_active_view_known && (t_active_view_key!=0 || t_view_side==0) &&
        cvr::optics::probe::StageView(t_active_view_key,g_vrcam_ctx_key) &&
-       t_current_node_work==reinterpret_cast<uintptr_t>(g_exe_base)+0x416600 && cvr::optics::probe::StageRequested()) {
+       t_current_node_work==reinterpret_cast<uintptr_t>(g_exe_base)+0x3583490 && cvr::optics::probe::StageRequested()) {
         cvr::optics::probe::StageTarget(self,rtv_resource_lookup(handles[0].ptr));
     }
 #if CVR_RUST_VRIK
@@ -1062,7 +1062,7 @@ void STDMETHODCALLTYPE hk_OMSetRenderTargets(
                 t_in_vrcam_2rt = true;
                 t_2rt_cb_armed = true;
             }
-            // Tonemap RT0 capture keyed on WORK-RVA 0x557204 (STABLE across frames),
+            // Tonemap RT0 capture keyed on WORK-RVA 0x33EC690 (STABLE across frames),
             // NOT the per-frame descriptor handle h0 (which stopped matching after ~16
             // frames and froze the snapshot). RT0 = the tonemapped color OUTPUT (proven
             // by the full reverse: DLSS writes raw linear to post-color at an early gen;
@@ -1520,7 +1520,7 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugFinalArms = 0;
 
 // CompositionPostProcess: the one node the finished frame is acquired, written and released inside.
 #if !CVR_RUST_VRIK
-static constexpr uint32_t COMPOSITION_NODE_RVA = 0x3E1B20;
+static constexpr uint32_t COMPOSITION_NODE_RVA = 0x3596BA0;
 #endif
 
 // The second view's finished-frame target, learned from the engine's own acquire barrier in that node

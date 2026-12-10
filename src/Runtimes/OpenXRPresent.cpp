@@ -355,7 +355,7 @@ void OpenXRManager::OnPresent(IDXGISwapChain* swapChain) {
                 static_cast<double>(ru - s_prevReuse) / dt);
             // HOW OFTEN THE ENGINE RE-ESTABLISHES WORLD TRANSFORMS FROM THEIR BINDINGS.
             //
-            // sub_140329460 is that loop, and it is upstream of everything the camera inherits --
+            // sub_14189FC70 is that loop, and it is upstream of everything the camera inherits --
             // it feeds SetWorldTransform, which lands in the very function our camera write
             // detours. perPresent is the number that matters: 1 means the skeleton is placed once
             // per rendered frame, and 2 means it is placed TWICE inside one image, from two

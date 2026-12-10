@@ -124,7 +124,7 @@ bool Allocation(uint32_t handle,FogAllocation& out) {
     // Compare identities only. Never AddRef/dereference a remembered game pointer.
     if(!handle || handle>0x7fffffff)return false;
     FogAllocation value{};
-    if(!ReadPtrSafe(reinterpret_cast<uintptr_t>(g_exe_base)+0x3BCDCA8,&value.pool) || !value.pool)return false;
+    if(!ReadPtrSafe(reinterpret_cast<uintptr_t>(g_exe_base)+0x4FD3DB8,&value.pool) || !value.pool)return false;
     const auto record=value.pool+0x2F200+uintptr_t(handle-1)*0xB0;
     if(!ReadPtrSafe(record-0x28,&value.resource) || !ReadPtrSafe(record+0x18,&value.object) ||
        !ReadPtrSafe(record+8,&value.srv) || !value)return false;
@@ -205,7 +205,7 @@ bool BindFogCamera(const FogCamera& camera) {
     const auto current=reinterpret_cast<Current>(base+0x337230)();
     uintptr_t state{};
     if(!current || !ReadPtrSafe(current+0x60,&state) || !state)return false;
-    reinterpret_cast<Upload>(base+0x333B88)(sizeof(camera),camera.data(),descriptor);
+    reinterpret_cast<Upload>(base+0x3901AF0)(sizeof(camera),camera.data(),descriptor);
     reinterpret_cast<Bind>(base+0x336D3C)(state,2,2,1,&descriptor,true);
     return true;
 }
@@ -265,7 +265,7 @@ int64_t __fastcall BindFogHistory(uint32_t slot,uint32_t* handle,uintptr_t unuse
 #endif
 // VRCAM's fog history only (t_view_side 1), on a bind every node makes: not installed in engine stereo.
 #if !CVR_RUST_VRIK
-CVR_DETOUR_IF("[render-parity] reproject MAIN fog history",0x3E05F8,BindFogHistory,originalFogSrv,cvr::engine_stereo::SecondViewWanted);
+CVR_DETOUR_IF("[render-parity] reproject MAIN fog history",0x38F5A30,BindFogHistory,originalFogSrv,cvr::engine_stereo::SecondViewWanted);
 #endif
 }
 #if CVR_RUST_VRIK

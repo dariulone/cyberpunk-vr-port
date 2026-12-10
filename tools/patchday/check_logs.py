@@ -22,7 +22,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GAME = r'C:\Program Files (x86)\Steam\steamapps\common\Cyberpunk 2077'
-BASELINE = os.path.join(HERE, 'data', 'log_baseline-2.31.json')
+BASELINE = os.path.join(HERE, 'data', 'log_baseline-2.5.json')
 HOOK = re.compile(r'\[hooks\]\s+(\S+)\s+(.+?)\s+(ok|FAILED|skipped \(disabled\))\s*$')
 DETOUR = re.compile(r'\[detour\]\s+(.+?)\s+(ok|FAILED|skipped \([^)]*\))(?:\s+@\S+)?\s*$')
 SUSPECT = re.compile(r'mismatch|incompatib|REFUSING|not carried|FAILED|unexpected bytes|guard (?:failed|refused)|'
@@ -61,7 +61,17 @@ def read(path):
 
 
 def port_log(game):
-    text = read(os.path.join(game, 'bin', 'x64', 'cyberpunkvrport.log'))
+    candidates = (
+        os.path.join(game, 'cyberpunkvrport', 'log', 'cyberpunkvrport.log'),
+        os.path.join(game, 'red4ext', 'plugins', 'cyberpunkvrport', 'log', 'cyberpunkvrport.log'),
+        os.path.join(game, 'bin', 'x64', 'cyberpunkvrport.log'),
+    )
+    text = ''
+    for p in candidates:
+        if os.path.exists(p):
+            text = read(p)
+            if text:
+                break
     hooks, detours, build, suspect, sdk = {}, {}, [], [], []
     for line in text.splitlines():
         if '[sdk-layout]' in line:

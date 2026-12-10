@@ -105,7 +105,7 @@ bool UnwoundExecuteOrigin(uint64_t base,uintptr_t caller){
     for(USHORT i=0;i<count;++i)frames[i]=reinterpret_cast<uintptr_t>(addresses[i]);
     return detail::ExecuteOrigin(base,bytes,caller,{frames.data(),count});
 }
-uint64_t Registry(){uint64_t value{};const auto base=Base();return base && base<=UINT64_MAX-0x3BCDCB0 && Read(base+0x3BCDCA8,&value,8)?value:0;}
+uint64_t Registry(){uint64_t value{};const auto base=Base();return base && base<=UINT64_MAX-0x4FD3DC0 && Read(base+0x4FD3DB8,&value,8)?value:0;}
 ComPtr<Owner> Recording(ID3D12CommandList* list){
     ComPtr<IUnknown> unknown;ComPtr<Owner> owner;UINT bytes=sizeof(IUnknown*);
     if(list && SUCCEEDED(list->GetPrivateData(ownerKey,&bytes,unknown.GetAddressOf())) && bytes==sizeof(IUnknown*) && unknown)

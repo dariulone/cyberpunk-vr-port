@@ -295,28 +295,17 @@ pub(super) fn ids_of(a: P) -> (u32, u32) {
     (read::<u32>(a as usize + 0x10).unwrap_or(0), u32::from(read::<u16>(a as usize + 0x14).unwrap_or(0)))
 }
 
-/// ProxyOwner: the owner kind of a physics proxy (the game's proxy system, Cyberpunk2077.exe 2.5: the system at
-/// 0x3BFCDD0, its lookup 0x27D430 and the handle's release 0x27D374, the lookup's prologue checked first); 0 when there is
-/// none or a call faults.
+/// ProxyOwner: the owner kind of a physics proxy (delegates to pick::with_proxy, ported to 2.51);
+/// 0 when there is none or a call faults.
 pub(super) unsafe fn proxy_owner(proxy: u32) -> u32 {
-    const SYSTEM_RVA: usize = 0x3BF_CDD0;
-    const LOOKUP_RVA: usize = 0x27_D430;
-    const RELEASE_RVA: usize = 0x27_D374;
-    const PROLOGUE: [u8; 14] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x20, 0x55, 0x57, 0x41, 0x56];
-    let exe = cvr_engine::code::image_base();
-    let mut head = [0u8; 14];
-    if !read_bytes(exe + LOOKUP_RVA, &mut head) || head != PROLOGUE {
-        return 0;
-    }
-    let Some(system) = read::<usize>(exe + SYSTEM_RVA).filter(|s| *s != 0) else { return 0 };
-    let mut handle = [0usize; 2];
-    if guarded_call4(exe + LOOKUP_RVA, system as P, handle.as_mut_ptr().cast(), proxy as usize as P, core::ptr::null_mut()).is_none() {
-        return 0;
-    }
-    // a live object: the handle holds it (no VirtualQuery, see actor_is)
-    let owner = if handle[0] != 0 { read::<u8>(handle[0] + 0x35).map_or(0, u32::from) } else { 0 };
-    guarded_call4(exe + RELEASE_RVA, handle.as_mut_ptr().cast(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
-    owner
+    pick::with_proxy(proxy, |object| {
+        if object != 0 {
+            read::<u8>(object + 0x35).map_or(0, u32::from)
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
 }
 
 /// BODIES OF BROKEN THINGS. A plate, a bowl, a box of an InstancedDestructibleNode breaks, and the game releases its PhysX

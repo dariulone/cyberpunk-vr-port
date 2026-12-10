@@ -23,32 +23,32 @@ pub struct Code {
 }
 pub const NATIVE_CODE: [Code; 8] = [
     Code {
-        rva: 0x80D5A0,
+        rva: 0x34EDC50,
         bytes: 0x162,
         fnv: 0xE8E0_1449_FD6B_CC96,
     },
     Code {
-        rva: 0x80D704,
+        rva: 0x34EB830,
         bytes: 0x7D,
         fnv: 0xF852_EC5B_6174_D66E,
     },
     Code {
-        rva: 0x337144,
+        rva: 0x34EB920,
         bytes: 0xDB,
         fnv: 0x5AE0_D2CD_64C9_FC88,
     },
     Code {
-        rva: 0x939ACC,
+        rva: 0x34EB8C0,
         bytes: 0x51,
         fnv: 0x4251_259E_7ABD_2CB6,
     },
     Code {
-        rva: 0x4F3498,
+        rva: 0x34EE470,
         bytes: 0x64,
         fnv: 0xCBEF_2DC8_DE9C_716F,
     },
     Code {
-        rva: 0x4F34FC,
+        rva: 0x34EBA30,
         bytes: 0xDC,
         fnv: 0x5DD2_A8E3_24AC_5BFA,
     },
@@ -58,7 +58,7 @@ pub const NATIVE_CODE: [Code; 8] = [
         fnv: 0xFB12_05A8_FC3A_5C47,
     },
     Code {
-        rva: 0x3E6504,
+        rva: 0x38D7E50,
         bytes: 0xA9,
         fnv: 0x3516_42C3_D6C0_138C,
     },
@@ -1048,7 +1048,7 @@ mod tests {
         assert!(
             NATIVE_CODE[2]
                 == Code {
-                    rva: 0x337144,
+                    rva: 0x34EB920,
                     bytes: 0xDB,
                     fnv: 0x5AE0_D2CD_64C9_FC88
                 }

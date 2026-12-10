@@ -143,8 +143,8 @@ void patch_descriptor_heap_size() {
 #endif
 
 // STREAMED RESOURCES INTO THE ALLOCATOR'S HEAPS. The engine allocates through D3D12MA and asks for a dedicated
-// (committed) resource for every texture over 256 x 256 texels (sub_140347F74: w*h*d <= 0x10000) and every buffer
-// over 256 KB (sub_1403445AC: size-1 <= 0x3FFFF). Streaming creates them as the head turns: ~7 a frame in fast yaw,
+// (committed) resource for every texture over 256 x 256 texels (sub_1438F3040: w*h*d <= 0x10000) and every buffer
+// over 256 KB (sub_1438E7720: size-1 <= 0x3FFFF). Streaming creates them as the head turns: ~7 a frame in fast yaw,
 // ~3 ms of runtime/driver time EACH (CyberpunkVR_CreationCounts[12]), against ~0.13 ms for a placed one.
 // CyberpunkVR_StreamingPlaced=1 (default; 0 restores the engine's limits) raises both limits (16 M texels, 32 MB) so
 // they are placed into D3D12MA's blocks. Measured (docs/vr-render-optimization-20261104.md, "Resource creation"):
@@ -604,7 +604,7 @@ thread_local UINT t_cur_rt_w = 0;   // primary bound RT width  on THIS thread
 #if !CVR_RUST_VRIK   // render_tls.rs
 thread_local UINT t_cur_rt_h = 0;   // primary bound RT height on THIS thread
 #endif
-// Set while the vrcam CopyToTexture (sub_1403FE078) node is recording on THIS thread: the crop
+// Set while the vrcam CopyToTexture (sub_14357FD40) node is recording on THIS thread: the crop
 // pass whose viewport comes from a render-res SOURCE resource (not VP+0x34), so the VP-swap alone
 // can't move it. While set, hk_RSSetViewports/Scissor upscale the render-res (1418) viewport to
 // output (2444) -> the copy fills the whole 2444 target. Scoped to just this one node + vrcam.
@@ -612,7 +612,7 @@ thread_local UINT t_cur_rt_h = 0;   // primary bound RT height on THIS thread
 thread_local bool t_copytotex = false;
 #endif
 // (removed: investigation-only viewport/blit diagnostics -- crop root FOUND = raster tonemap
-//  sub_140557204 gated by group 20; fixed natively in Detour_RenderRes via view+0x17D0 match-main.
+//  sub_1433EC690 gated by group 20; fixed natively in Detour_RenderRes via view+0x17D0 match-main.
 //  The stack-capture + band-aid are no longer needed, and the per-viewport RtlCaptureStackBackTrace
 //  was pure overhead.)
 // Broad RTV -> dims map (ANY format/size, unlike the RGBA8-only mirror candidate list) so the
@@ -1611,10 +1611,10 @@ extern "C" __declspec(dllexport) int32_t  CyberpunkVR_SightPsSwap = 1;
 extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugSightSwaps = 0;
 // Measured: this pixel shader is used by TWO pipelines and only one of them draws the reticle.
 // Keying the swap on the PAIR (pixel AND vertex hash) picks that one exactly, instead of relying
-// on the other pipeline failing to build. Game 2.5: B99868EB53FB5975 (2.31: 9228439BF72D91DB), the
-// vertex shader of the same two technique records as the pixel shader (sight_reflex_vs.hlsl says
-// what changed in it).
-extern "C" __declspec(dllexport) uint64_t CyberpunkVR_SightVsHash = 0xB99868EB53FB5975ull;
+// on the other pipeline failing to build. Game 2.51: 1165F0EF2F8E8BE5 (2.5: B99868EB53FB5975,
+// 2.31: 9228439BF72D91DB), the vertex shader of the same two technique records as the pixel shader
+// (sight_reflex_vs.hlsl says what changed in it).
+extern "C" __declspec(dllexport) uint64_t CyberpunkVR_SightVsHash = 0x1165F0EF2F8E8BE5ull;
 #endif
 #if CVR_RUST_VRIK
 // The replacement shaders are read and held by Rust (rust/crates/cvr-render/src/shader_blobs.rs): 0 the sight's pixel

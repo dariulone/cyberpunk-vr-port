@@ -6,7 +6,7 @@
 #include <type_traits>
 
 namespace cvr::stereo::upload_reservation {
-// 2.5: sub_140419DF4 inlines the full-ring wait 2.31 kept out of line (sub_141EF5D8A), so the guarded body is the
+// 2.5: sub_1438D7F90 inlines the full-ring wait 2.31 kept out of line (sub_141EF5D8A), so the guarded body is the
 // whole function (312 bytes). The successful-CAS JNE sits at +0x10C and retries BACKWARDS to 0x419EEB (2.31: +0x76,
 // forward to 0x7745F4); the five success-only bytes after it are unchanged.
 inline constexpr uint32_t AllocatorRva=0x419DF4,AllocatorBytes=312,WitnessRva=0x419F00,RetryRva=0x419EEB;

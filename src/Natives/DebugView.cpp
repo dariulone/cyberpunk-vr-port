@@ -400,8 +400,8 @@ bool Readable(uintptr_t at,size_t size) {
     return at+size<=end;
 }
 void ProbeProxy(int32_t proxy) {
-    // sub_14027D430(system at 0x143BFCDD0, out handle, proxy id), and sub_14027D374(handle) to let it go, in game 2.5. Byte +0x34 of what it hands back is the kind.
-    constexpr uintptr_t kSystemRva=0x3BFCDD0,kLookupRva=0x27D430,kReleaseRva=0x27D374;
+    // sub_1406A3B20(system at 0x143BFCDD0, out handle, proxy id), and sub_14027D374(handle) to let it go, in game 2.5. Byte +0x34 of what it hands back is the kind.
+    constexpr uintptr_t kSystemRva=0x5205488,kLookupRva=0x6A3B20,kReleaseRva=0x27D374;
     static const uint8_t kPrologue[]={0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x20,0x55,0x57,0x41,0x56};
     const uintptr_t exe=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     if(std::memcmp(reinterpret_cast<const void*>(exe+kLookupRva),kPrologue,sizeof(kPrologue))!=0){Log("[proxy] the lookup is not where it was: another game version\n");return;}
@@ -1120,7 +1120,7 @@ bool ActorWorldInner(uint32_t proxy,uint32_t body,float* xyz) {
 }
 
 int ProxyKindInner(uint32_t proxy) {
-    constexpr uintptr_t kSystemRva=0x3BFCDD0,kLookupRva=0x27D430,kReleaseRva=0x27D374;
+    constexpr uintptr_t kSystemRva=0x5205488,kLookupRva=0x6A3B20,kReleaseRva=0x27D374;
     static const uint8_t kPrologue[]={0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x20,0x55,0x57,0x41,0x56};
     const uintptr_t exe=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     if(std::memcmp(reinterpret_cast<const void*>(exe+kLookupRva),kPrologue,sizeof(kPrologue))!=0)return 0;
@@ -1335,7 +1335,7 @@ bool ActorIs(const void* actor,uint32_t proxy,uint32_t body) {
            *reinterpret_cast<const uint16_t*>(a+0x14)==uint16_t(body);
 }
 unsigned ProxyOwnerInner(uint32_t proxy) {
-    constexpr uintptr_t kSystemRva=0x3BFCDD0,kLookupRva=0x27D430,kReleaseRva=0x27D374;
+    constexpr uintptr_t kSystemRva=0x5205488,kLookupRva=0x6A3B20,kReleaseRva=0x27D374;
     static const uint8_t kPrologue[]={0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x20,0x55,0x57,0x41,0x56};
     const uintptr_t exe=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     if(std::memcmp(reinterpret_cast<const void*>(exe+kLookupRva),kPrologue,sizeof(kPrologue))!=0)return 0;

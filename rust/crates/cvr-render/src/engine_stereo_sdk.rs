@@ -3,9 +3,9 @@
 //! `NoteMainMenu` / `Armed` / ... forward here).
 //!
 //! 2.5 renders the two-eye frame (render feature 98) only through its Samsung Odyssey 3D wrapper (platform+0x4680,
-//! built by sub_142282E60 for every launch): the wrapper loads Odyssey3DSDK.dll from the path under
+//! built by sub_14345D0B0 for every launch): the wrapper loads Odyssey3DSDK.dll from the path under
 //! HKCU\SOFTWARE\Samsung\Odyssey3DHub, makes the SDK's factory and, from it, the interface the frame gate asks every
-//! frame (sub_14227E5D0: [Odyssey3D] cvar && wrapper && interface Available()). Here the wrapper's constructor is
+//! frame (sub_14342A4B0: [Odyssey3D] cvar && wrapper && interface Available()). Here the wrapper's constructor is
 //! followed and, in engine stereo, handed the plugin's own factory and interface -- the contract the old stand-in DLL
 //! implemented (tools/odyssey3d_fake_sdk/Odyssey3DSDK.cpp) -- and the three cvars are set in memory.
 //!
@@ -38,16 +38,25 @@ extern "system" {
 pub static mut cvr_engine_stereo_wrapper_ctor_original: usize = 0;
 
 /// The [Odyssey3D] cvars' values (ConfigVar<bool>, value byte at +0x30 of each 0x38-byte var in .data), read by the
-/// frame gate, the camera pose builder sub_1402A59B8, the startup window path and sub_142083400.
-const OVERRIDE_ENABLED_RVA: usize = 0x3929C98; // use StereoEnabled instead of the user setting
-const STEREO_ENABLED_RVA: usize = 0x3929CD0;
-const SBS_DEBUG_RVA: usize = 0x3929D08; // MapStereo3D (sub_142284580) keeps the raw side-by-side
+/// frame gate, the camera pose builder sub_1423E8640, the startup window path and sub_142083400.
+const OVERRIDE_ENABLED_RVA: usize = 0x4CE1418; // use StereoEnabled instead of the user setting
+const STEREO_ENABLED_RVA: usize = 0x4CE1498;
+const SBS_DEBUG_RVA: usize = 0x4CE1518; // MapStereo3D (sub_142284580) keeps the raw side-by-side
 /// The wrapper: +0 loaded, +8 factory, +24 create_odyssey3d_factory_instance, +32 destroy_odyssey3d_factory_instance;
-/// sub_142284C50 then makes the interface (+16) from the factory.
+/// sub_14345D670 then makes the interface (+16) from the factory.
+/// 2.51 added an 80x72 depth-grid std::vector<float> at +0x13A0 (+5024) with dimensions at +0x13C0/+0x13C4 (+5056/+5060),
+/// initialized by sub_14345D0B0 only after Odyssey3DSDK.dll loads; sub_14345FB70 allocates a transient GPU buffer of
+/// width * height elements, so leaving them 0 crashes in sub_143902970 on the first stereo frame.
 const LOADED: usize = 0;
 const FACTORY: usize = 8;
 const CREATE: usize = 24;
 const DESTROY: usize = 32;
+const DEPTH_GRID_VEC: usize = 0x13A0;
+const DEPTH_GRID_WIDTH: usize = 0x13C0;
+const DEPTH_GRID_HEIGHT: usize = 0x13C4;
+const DEPTH_GRID_ASSIGN_RVA: usize = 0x346_0780;
+const DEPTH_GRID_W: u32 = 80;
+const DEPTH_GRID_H: u32 = 72;
 const SLOTS: usize = 16;
 
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -240,7 +249,7 @@ unsafe extern "C" fn destroy_factory(factory: *mut c_void) {
     }
 }
 
-/// The wrapper's constructor sub_142282E60's detour: the wrapper handed the plugin's SDK.
+/// The wrapper's constructor sub_14345D0B0's detour: the wrapper handed the plugin's SDK.
 ///
 /// # Safety
 /// Called by the engine in place of the constructor, with its argument.
@@ -274,6 +283,23 @@ pub unsafe extern "C" fn cvr_engine_stereo_wrapper_ctor(wrapper: *mut u8) -> *mu
     );
     core::ptr::write_unaligned(wrapper.add(FACTORY) as *mut *mut c_void, create_factory());
     *wrapper.add(LOADED) = 1;
+    let w = core::ptr::read_unaligned(wrapper.add(DEPTH_GRID_WIDTH) as *const u32);
+    let h = core::ptr::read_unaligned(wrapper.add(DEPTH_GRID_HEIGHT) as *const u32);
+    if w == 0 || h == 0 {
+        let base = exe_base();
+        core::ptr::write_unaligned(wrapper.add(DEPTH_GRID_WIDTH) as *mut u32, DEPTH_GRID_W);
+        core::ptr::write_unaligned(wrapper.add(DEPTH_GRID_HEIGHT) as *mut u32, DEPTH_GRID_H);
+        if base != 0 {
+            let fill: u32 = f32::MAX.to_bits();
+            let assign: unsafe extern "C" fn(*mut c_void, usize, *const u32) -> usize =
+                core::mem::transmute(base + DEPTH_GRID_ASSIGN_RVA);
+            assign(
+                wrapper.add(DEPTH_GRID_VEC).cast(),
+                (DEPTH_GRID_W * DEPTH_GRID_H) as usize,
+                &fill,
+            );
+        }
+    }
     write_cvars(ARMED.load(Relaxed));
     log(&format!(
         "[engine-stereo-sdk] Odyssey 3D wrapper {:016X} given the plugin's SDK; stereo from the main menu on\n",

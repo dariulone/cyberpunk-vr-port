@@ -396,7 +396,7 @@ void PublishRetirementReceipt(){
 }
 bool OwnedWriterCoverageReady();
 bool NativeReferenceSort(void* graph){
-    __try{reinterpret_cast<void(*)(void*)>(reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base)+0x8E9B28)(graph);return true;}
+    __try{reinterpret_cast<void(*)(void*)>(reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base)+0x35153A0)(graph);return true;}
     __except(EXCEPTION_EXECUTE_HANDLER){return false;}
 }
 bool CompareGraphSlot(uint64_t slot,uint64_t expected,uint64_t desired,uint64_t& observed){
@@ -417,7 +417,7 @@ uint64_t EarlyExecutionGroup(uint64_t graphSlot){
 bool TopVectorMatches(const graph_definition::Owner& owner){
     const auto& native=owner.move.SavedHeader();const auto base=reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base);
     uint64_t allocator{},callback{},again{};
-    if(owner.move.EmptyHeader().data!=base+0x30947E8 || !Read(base+0x3094808,&callback,8) || callback!=base+0x120F6F0)return false;
+    if(owner.move.EmptyHeader().data!=base+0x4469530 || !Read(base+0x3094808,&callback,8) || callback!=base+0x56B6A0)return false;
     if(native.capacity && (!Read(owner.move.TrailerAddress(),&allocator,8) || !Read(owner.move.TrailerAddress(),&again,8) ||
         allocator!=owner.move.EmptyHeader().data || allocator!=again))return false;
     return owner.move.MatchesBefore(Read);
@@ -639,7 +639,7 @@ bool PrepareSceneExpansion(Consumer& consumer,const RootAdmission& admission,uin
     consumer.coupledGraph=consumer.executionGraph;
     const auto capture=[&](uint32_t side,auto& source,auto& views){
         const auto found=std::find_if(consumer.coupledGraph.nodes.begin(),consumer.coupledGraph.nodes.end(),[&](const auto& node){
-            return graph_snapshot::Field<uint32_t>(node.bytes,24)==side && node.work==base+0x332D5C &&
+            return graph_snapshot::Field<uint32_t>(node.bytes,24)==side && node.work==base+0x35160B0 &&
                 graph_snapshot::Field<uint64_t>(node.definition,24)==paired_frontier::Name("GBuffer_Discard");
         });
         return found!=consumer.coupledGraph.nodes.end() && source.Capture(*found,consumer.originalTree,Read) && views.Prepare(source);
@@ -775,7 +775,7 @@ bool SceneCodeCompatible(){
         return cvr_ndt_scene_code(reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base));
 #else
         const auto base=reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base);
-        if(!base || base>UINT64_MAX-0x3BCDCA8)return false;
+        if(!base || base>UINT64_MAX-0x4FD3DB8)return false;
         std::array<uint8_t,1024> bytes{};
         for(const auto& code:borrowed_scene_sections::Contract){
             if(!code.bytes || code.bytes>bytes.size() || !Read(base+code.rva,bytes.data(),code.bytes))return false;
@@ -804,93 +804,93 @@ bool CodeCompatible(){
             reinterpret_cast<uintptr_t>(GetProcAddress(kernel,"FlsSetValue")));
 #else
         constexpr struct Code {uint32_t rva,size;uint64_t hash;} code[]{
-            {0x8E7AE0,0x1C7,0xC66CF9E2F355BECDull},
-            {0x8E7D7C,0xBB,0xE5F14D5605358CD4ull},{0x8E7704,0x31,0xF51D36CBBCC64B9Bull},
+            {0x354CDE0,0x1C7,0xC66CF9E2F355BECDull},
+            {0x3516960,0xBB,0xE5F14D5605358CD4ull},{0x3517780,0x31,0xF51D36CBBCC64B9Bull},
             {0x8E90DC,0x5F,0x316F5AF69D0D4A4Aull},{0xC0F98C,0x2D,0x3E08167273A02564ull},
             {0x32DE14,0x15,0xE9AA994824C7FD8Bull},{0x2744CC,0x4A,0xBF52C1744ED0577Cull},
-            {0x2745FC,0x1A,0xBEF62AF2C0EEB027ull},{0x273008,0x17C,0x7ED17F4BA04AA282ull},
-            {0xB79044,0xC5,0xC6D75E25462ED0F9ull},{0x26E094,0xE1,0x281186279EB4B7FAull},
-            {0x26D7F8,0x19A,0x4BC3F855F84B2572ull},{0x2746D8,0x156,0xA28DBE6ABEB41274ull},
-            {0x272DB8,0xCA,0x68358540D95CCC78ull},{0x27449C,0x2F,0xD7B2499E3E077C63ull},
-            {0x3E8F58,0x199,0x80DA43519D13BA70ull},{0xB52C98,0xAA,0x705826663C44C2A3ull},
-            {0x2732D0,0x577,0x91777795D38E54D9ull},
-            {0x542ED4,0x48,0x97804F443A91066Bull},{0x1413030,0x18,0x1C1460B6CC2AE388ull},
-            {0x8E913C,0x39,0x495214B7D32F8F66ull},{0x8E9178,0x31,0x5864AB71555AAE4Bull},
-            {0x8E9840,0x36,0xC96F84703458F656ull},{0x8E9878,0x41,0xCC224639CD9345DDull},
-            {0x275084,0x29,0x86F34059C9A7E048ull},{0x2750B0,0x55,0xA9D2097373E5F0CBull},
-            {0x8EA4E0,0x39,0xA420FB0E561C9116ull},{0x205C18,0x1D,0x569C7BC9FA13A841ull},
-            {0xB60324,0xB4,0xF6FFB5E0F783252Cull},{0xB603D8,0x46,0x449A16CD5B7F6441ull},
-            {0x27316C,0x15A,0x998B02126473A17Eull},{0x547CF4,0x5F,0x0FDF96C1A140AC78ull},
+            {0x380BF40,0x1A,0xBEF62AF2C0EEB027ull},{0x273008,0x17C,0x7ED17F4BA04AA282ull},
+            {0x3447130,0xC5,0xC6D75E25462ED0F9ull},{0x380FB40,0xE1,0x281186279EB4B7FAull},
+            {0x380FD20,0x19A,0x4BC3F855F84B2572ull},{0x2746D8,0x156,0xA28DBE6ABEB41274ull},
+            {0x380C520,0xCA,0x68358540D95CCC78ull},{0x380BFB0,0x2F,0xD7B2499E3E077C63ull},
+            {0x343E5A0,0x199,0x80DA43519D13BA70ull},{0xB52C98,0xAA,0x705826663C44C2A3ull},
+            {0x3812C90,0x577,0x91777795D38E54D9ull},
+            {0x288C90,0x48,0x97804F443A91066Bull},{0x3515EA0,0x18,0x1C1460B6CC2AE388ull},
+            {0x3516910,0x39,0x495214B7D32F8F66ull},{0x3517910,0x31,0x5864AB71555AAE4Bull},
+            {0x3517980,0x36,0xC96F84703458F656ull},{0x8E9878,0x41,0xCC224639CD9345DDull},
+            {0x2A20E0,0x29,0x86F34059C9A7E048ull},{0x2750B0,0x55,0xA9D2097373E5F0CBull},
+            {0x3446770,0x39,0xA420FB0E561C9116ull},{0x6D7B80,0x1D,0x569C7BC9FA13A841ull},
+            {0x34CDA50,0xB4,0xF6FFB5E0F783252Cull},{0xB603D8,0x46,0x449A16CD5B7F6441ull},
+            {0x27316C,0x15A,0x998B02126473A17Eull},{0x3515690,0x5F,0x0FDF96C1A140AC78ull},
             {0x547C04,0xED,0x61E22607F965F35Aull},{0x547B60,0xA1,0x4471C53FEB87889Full},
-            {0xB01090,0x8E,0xE6112646279C40C3ull},{0x40AEF8,0xD8,0x4232C2AC8E043AADull},
+            {0x3515C70,0x8E,0xE6112646279C40C3ull},{0x40AEF8,0xD8,0x4232C2AC8E043AADull},
             {0x2276760,0x2F,0x2406186747AA1395ull},{0x2276880,0xE5,0x0000000000000000ull},  // 2.5 sub_142276880 rewritten, not re-audited
            
-            {0xCAF31C,0x5D,0x33F87F5B0F18B0BFull},{0x2729F4,0x149,0x096160741CC834B1ull},
-            {0x2E0400,0xB8,0x70476F8900F18FCDull},{0x244370E,0x2C,0xD5B8A94D943B3AA8ull},
-            {0x2E03C8,0x36,0x4CFE823BE4F752E8ull},{0x332F90,0x1C8,0x8DDE20AE171C4940ull},
-            {0x4B69A0,0x9,0xF791111819550B2Aull},{0x1FF2B0,0x3,0x69BC481C23DE2D4Dull},
-            {0x272E1C,0x140,0x7F8F1FE12076C7A3ull},{0x274208,0x2EA,0xF90676684D4EAB45ull},
-            {0x8EAB98,0x39,0xA397D5C4B64F4E46ull},{0x8EA51C,0x4B,0xA882CE39EADA1FDFull},
-            {0x274CC8,0xAC,0x74C634BA05E90A46ull},{0x274D74,0xA4,0x65BA19E4C49D8107ull},
-            {0x274F88,0xE7,0xCB8C134C37BF713Dull},{0x275070,0x13,0xB9D076EB5B876C5Full},
-            {0x26E178,0x6B,0x1770213777AEC7A5ull},{0x120F6F0,0x8,0x8D765EB2DD462759ull},
-            {0x27681C,0x13,0x8FA116E54FC78A66ull},
-            {0x8E7E38,0x25,0x861B7D1E9FFB23D7ull},{0x8EA620,0x25,0x328683A09747DEF2ull},
-            {0x190F138,0x25,0x3B0D173FB18707B6ull},{0x19159E0,0x25,0x479FCFB5F12EF838ull},
-            {0x2276DC0,0x2B,0x1C07AC7C89884EA9ull},{0x2276DF0,0x2B,0x9C03F28CDCCF5FB1ull},
-            {0x275124,0x1F2,0x1D6977D9CF9AD7B9ull},{0x270174,0x1CA,0xF4E50AAD8CCFCE5Cull},
-            {0x8E9094,0x48,0x69BAD7F99D97F30Aull},{0x8EA438,0xA7,0xC27FABA70A5009FAull},
-            {0x8E9B28,0x1A2,0xBBD50CE198B2DC60ull},{0x8E9FEC,0xDE,0x7EDD805AFDD84978ull},
-            {0xB52BF0,0xA6,0xCD3930C62B9C9FABull},{0x8EAF50,0x23,0x1B0B2543D5BF1DD4ull},
-            {0x8E7CA8,0x93,0xF4FACEFF6D212123ull},{0x8E9420,0xDD,0x525372CC64407FB8ull},
-            {0x8E9500,0xED,0x0818FBCD227A6630ull},{0x8E9718,0xC6,0x60FCF49C6A0D55C1ull},
+            {0x1761380,0x5D,0x33F87F5B0F18B0BFull},{0x38101C0,0x149,0x096160741CC834B1ull},
+            {0x3810380,0xB8,0x70476F8900F18FCDull},{0x244370E,0x2C,0xD5B8A94D943B3AA8ull},
+            {0x3810330,0x36,0x4CFE823BE4F752E8ull},{0x33F1C30,0x1C8,0x8DDE20AE171C4940ull},
+            {0x4B69A0,0x9,0xF791111819550B2Aull},{0x28C3F0,0x3,0x69BC481C23DE2D4Dull},
+            {0x272E1C,0x140,0x7F8F1FE12076C7A3ull},{0x3810760,0x2EA,0xF90676684D4EAB45ull},
+            {0x34467C0,0x39,0xA397D5C4B64F4E46ull},{0x33F20E0,0x4B,0xA882CE39EADA1FDFull},
+            {0x298DF0,0xAC,0x74C634BA05E90A46ull},{0x298640,0xA4,0x65BA19E4C49D8107ull},
+            {0x298480,0xE7,0xCB8C134C37BF713Dull},{0x29AA40,0x13,0xB9D076EB5B876C5Full},
+            {0x26E178,0x6B,0x1770213777AEC7A5ull},{0x56B6A0,0x8,0x17491D4DB62AF218ull},
+            {0x5731D0,0x13,0x8FA116E54FC78A66ull},
+            {0x34226F0,0x25,0x861B7D1E9FFB23D7ull},{0x33E8140,0x25,0x328683A09747DEF2ull},
+            {0x3472080,0x25,0x3B0D173FB18707B6ull},{0x33EE3B0,0x25,0x479FCFB5F12EF838ull},
+            {0x33E8140,0x2B,0xA35081EB3AE5BDA6ull},{0x34226F0,0x2B,0x3734B0B0977A7E17ull},
+            {0x275124,0x1F2,0x1D6977D9CF9AD7B9ull},{0x29A500,0x1CA,0xF4E50AAD8CCFCE5Cull},
+            {0x35179F0,0x48,0x69BAD7F99D97F30Aull},{0x3517840,0xA7,0xC27FABA70A5009FAull},
+            {0x35153A0,0x1A2,0xBBD50CE198B2DC60ull},{0x35152B0,0xDE,0x7EDD805AFDD84978ull},
+            {0xB52BF0,0xA6,0xCD3930C62B9C9FABull},{0x3516A50,0x23,0x1B0B2543D5BF1DD4ull},
+            {0x8E7CA8,0x93,0xF4FACEFF6D212123ull},{0x3516F80,0xDD,0x525372CC64407FB8ull},
+            {0x35170A0,0xED,0x0818FBCD227A6630ull},{0x3516B00,0xC6,0x60FCF49C6A0D55C1ull},
             {0x8E99F4,0x54,0x79651A47FB2FCAA8ull},
             {0xB66B00,0x2E,0x8434F6F362914F9Eull},{0xB66B30,0xF8,0xF70F853269F95E88ull},
-            {0xBB6860,0x92,0x7E637A5AAE0DD739ull},{0x3E0330,0x1FF,0xEBAB3552ECE2A243ull},
-            {0x3EB51C,0xA0E,0xBBDE080A046F1FEFull},
+            {0x3447060,0x92,0x7E637A5AAE0DD739ull},{0x35ABFA0,0x1FF,0xEBAB3552ECE2A243ull},
+            {0x35AB1F0,0xA0E,0xBBDE080A046F1FEFull},
             {0x334A34,0x288,0x9FF86B9ABBC51087ull},{0x338C04,0xAE,0xF3B76F14B0B8A294ull},
-            {0x333D58,0x8B,0xBB19031A66329502ull},{0xCE7CC8,0x11D,0x893FF043112658D8ull},
-            {0x3EC090,0x24B,0x29724E512136D3FFull},{0x3DF238,0x113,0xFB6C489C9F68B68Full},
-            {0x3DED6C,0x4C9,0xC733E768CC279CF2ull},{0xD49950,0x89,0x50E19AEFA0939B05ull},
-            {0x14F3884,0xA3,0x8EAB21BC33BCD6D4ull},{0x689500,0x90,0x49A71BC0B9C92D19ull},
-            {0x689590,0x1D3,0x3B4E4CA60342C413ull},{0x3445AC,0x5A4,0x5C372BC97D5DEB01ull},
-            {0x689348,0x7D,0xD65D0217E7D2AA30ull},{0xE7615C,0xA6,0x90688181210FA3D0ull},
-            {0x3DF434,0xE2,0x97E3E68E2846D216ull},{0x80E3E0,0x167,0x2D9ADF77C91A7BB9ull},
-            {0x2606B44,0x2D,0x5491D0399D962D90ull},{0x6893C8,0x138,0x85D391ACD843346Full},
-            {0x14F37EC,0x9A,0x1DBD26F06DABFCA7ull},{0x11447A8,0x6C,0xD41625E67CEC1B7Eull},
-            {0x25EC768,0x26,0x0C6DD5F173AFB5C6ull},{0x34B190,0x19C,0xAA482F73BCA5DE0Cull},
-            {0x34AF64,0x137,0xAF2EE82E684BC10Aull},{0x346F24,0x303,0x51BA1810B87B452Eull},
+            {0x34E00A0,0x8B,0xBB19031A66329502ull},{0x35AFD20,0x11D,0x893FF043112658D8ull},
+            {0x35A9470,0x24B,0x29724E512136D3FFull},{0x35A9260,0x113,0xFB6C489C9F68B68Full},
+            {0x35AA910,0x4C9,0xC733E768CC279CF2ull},{0xD49950,0x89,0x50E19AEFA0939B05ull},
+            {0x14F3884,0xA3,0x8EAB21BC33BCD6D4ull},{0x35A9A50,0x90,0x49A71BC0B9C92D19ull},
+            {0x38E7E10,0x1D3,0x3B4E4CA60342C413ull},{0x38E7720,0x5A4,0x5C372BC97D5DEB01ull},
+            {0x35AA870,0x7D,0xD65D0217E7D2AA30ull},{0x35AA620,0xA6,0x90688181210FA3D0ull},
+            {0x3DF434,0xE2,0x97E3E68E2846D216ull},{0x34DFD50,0x167,0x2D9ADF77C91A7BB9ull},
+            {0x2606B44,0x2D,0x5491D0399D962D90ull},{0x35A9890,0x138,0x85D391ACD843346Full},
+            {0x14F37EC,0x9A,0x1DBD26F06DABFCA7ull},{0x38F5380,0x6C,0xD41625E67CEC1B7Eull},
+            {0x25EC768,0x26,0x0C6DD5F173AFB5C6ull},{0x38F2EA0,0x19C,0xAA482F73BCA5DE0Cull},
+            {0x38F2C90,0x137,0xAF2EE82E684BC10Aull},{0x38F4FD0,0x303,0x51BA1810B87B452Eull},
             {0x7F1F38,0x82,0x732F322681824F95ull},{0x1DC4F4,0x68,0x80B206C7C5A53CA0ull},
             {0x3EC2DC,0x88,0x3202F6CAB594AD7Aull},
             {0x246AC0A,0x12,0xE0FDB846056F060Cull},
             {0x24580E2,0x4D,0x3063AD84F0065AD0ull},{0x40B10C,0x82,0x177EF1EE2846E667ull},
-            {0x333374,0x98,0x6B7C1293E9814833ull},
-            {0x2768AC,0x146,0x32BE79519B601E82ull},{0x276830,0x79,0xF0E0CCA45E45A368ull},
-            {0x96A298,0xD1,0x334D9A0D8103271Eull},{0x40AFD0,0x10E,0x9F61D4C82C297FEFull},
-            {0xC28A18,0x4A,0x6C05F5B0EABED305ull},{0x2606C80,0x8,0x3A6796D30743903Eull},
-            {0xAF0D28,0x10C,0x7E67B9D439474325ull},{0xB3C208,0x85,0x005F3EE65FC09DF2ull},
-            {0xB62718,0x106,0xB95285537B0A67B1ull},{0xB293DC,0x84,0xB433C4F5ECBBD66Full},
-            {0xB538C4,0xA8,0xC3AB8200354AE83Aull},{0xB3FC80,0x7A,0xFC489A11F1BDB31Full},
-            {0x75D30,0x19,0xB066981CB0AA87F5ull},{0x23999B0,0x146,0x9777EFB39A46503Aull},
-            {0x260E2B4,0xA3,0x438D53C7B5448D9Eull},{0x260E630,0x170,0xDBE41953B109AE7Full},
+            {0x33F1F70,0x98,0x6B7C1293E9814833ull},
+            {0x343DEE0,0x146,0x32BE79519B601E82ull},{0x3446860,0x79,0xF0E0CCA45E45A368ull},
+            {0x96A298,0xD1,0x334D9A0D8103271Eull},{0x352FF00,0x10E,0x9F61D4C82C297FEFull},
+            {0x33F71D0,0x4A,0x6C05F5B0EABED305ull},{0x2606C80,0x8,0x3A6796D30743903Eull},
+            {0xAF0D28,0x10C,0x7E67B9D439474325ull},{0x34007F0,0x85,0x005F3EE65FC09DF2ull},
+            {0xB62718,0x106,0xB95285537B0A67B1ull},{0x3517B00,0x84,0xB433C4F5ECBBD66Full},
+            {0xB538C4,0xA8,0xC3AB8200354AE83Aull},{0x3517BF0,0x7A,0xFC489A11F1BDB31Full},
+            {0xD850,0x19,0xB066981CB0AA87F5ull},{0x23999B0,0x146,0x9777EFB39A46503Aull},
+            {0x260E2B4,0xA3,0x438D53C7B5448D9Eull},{0x28E130,0x170,0xDBE41953B109AE7Full},
             {0x260E358,0x81,0x0CD2D4FCF7DB04C2ull},{0x260E3DC,0x32,0x1C93CB3C403DF5BEull},
-            {0x260E410,0x34,0xFB9487EEDBC98D19ull},{0x68CBA4,0xD0,0x312493EDB12A1E73ull},
-            {0x68CA94,0x37,0x429627E310828B9Aull},{0x68CACC,0xD7,0x1F1D5E67DE62EA8Aull},
-            {0x260E9DC,0x4C,0x4327F9790B8B14F3ull},{0x260EAEC,0x1A0,0x55FA4FF938CE497Cull},
-            {0x6A49C8,0x54,0x51228871BDBF4503ull},{0x6A4A1C,0x5D,0x10B5C92E678B2D4Full},
+            {0x28EC00,0x34,0xFB9487EEDBC98D19ull},{0x292040,0xD0,0x312493EDB12A1E73ull},
+            {0x68CA94,0x37,0x429627E310828B9Aull},{0x2964D0,0xD7,0x1F1D5E67DE62EA8Aull},
+            {0x260E9DC,0x4C,0x4327F9790B8B14F3ull},{0x28EF00,0x1A0,0x55FA4FF938CE497Cull},
+            {0x291FD0,0x54,0x51228871BDBF4503ull},{0x28EB10,0x5D,0x10B5C92E678B2D4Full},
             {0x6A4AA0,0x74,0xACC3AA1B90C71BEAull},{0xAE356C,0x27,0x9E4EEEC5620A9F42ull},
-            {0xAE3594,0x5E,0xFCDB2CD96C5A8904ull},{0x6A4D00,0x13B,0x8C2748DFCA9BBF0Full},
+            {0x28EAA0,0x5E,0xFCDB2CD96C5A8904ull},{0x291C20,0x13B,0x8C2748DFCA9BBF0Full},
             {0x24ADF34,0x17,0x4D8AFCC29A024D27ull},{0x6A4EEC,0x7E,0x23A3CF7416B73CD1ull},
-            {0x2757B0,0x5F,0xF995D3B0B9F53A11ull},{0x6A5088,0x51,0x135AA3347C1DE1C9ull}};
+            {0x2757B0,0x5F,0xF995D3B0B9F53A11ull},{0x28DFA0,0x51,0x135AA3347C1DE1C9ull}};
         std::array<uint8_t,0xB00> bytes{};const auto base=reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base);
         for(const auto& row:code){if(!Read(base+row.rva,bytes.data(),row.size))return false;
             uint64_t hash=14695981039346656037ull;for(uint32_t i=0;i<row.size;++i)hash=(hash^bytes[i])*1099511628211ull;
             if(hash!=row.hash)return false;}
         uint64_t initializer{},poolFree{},poolDelete{},flsAlloc{},flsSet{};
         const auto kernel=GetModuleHandleW(L"kernel32.dll");
-        if(!kernel || !Read(base+0x2FF4810,&initializer,8) || initializer!=base+0x75D30 ||
-            !Read(base+0x3572030,&poolFree,8) || poolFree!=base+0x6A5088 ||
-            !Read(base+0x3572038,&poolDelete,8) || poolDelete!=base+0x260E410 ||
+        if(!kernel || !Read(base+0x42607D0,&initializer,8) || initializer!=base+0xD850 ||
+            !Read(base+0x440DB70,&poolFree,8) || poolFree!=base+0x28DFA0 ||
+            !Read(base+0x440DB78,&poolDelete,8) || poolDelete!=base+0x28EC00 ||
             !Read(base+0x2FF3650,&flsAlloc,8) || flsAlloc!=reinterpret_cast<uintptr_t>(GetProcAddress(kernel,"FlsAlloc")) ||
             !Read(base+0x2FF3658,&flsSet,8) || flsSet!=reinterpret_cast<uintptr_t>(GetProcAddress(kernel,"FlsSetValue")))return false;
         return true;
@@ -1007,9 +1007,9 @@ bool WriterCallsitesCompatible(){
         static_assert(sizeof(BuilderSite)==8);
         return cvr_ndt_writer_callsites(reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base),&builderSites[0].begin,std::size(builderSites));
 #else
-        for(const auto& site:builderSites)if(!RelativeCall(site.begin,0x8E7D7C) || !RelativeCall(site.end,0x8EAF50))return false;
-        for(const auto returned:{0x8E9484u,0x8E957Au,0x8E9779u})if(!RelativeCall(returned,0x8EA438))return false;
-        for(const auto returned:{0x8E7C6Du,0x8E767Bu,0x24E88ADu})if(!RelativeCall(returned,0x8E7704))return false;
+        for(const auto& site:builderSites)if(!RelativeCall(site.begin,0x3516960) || !RelativeCall(site.end,0x3516A50))return false;
+        for(const auto returned:{0x8E9484u,0x8E957Au,0x8E9779u})if(!RelativeCall(returned,0x3517840))return false;
+        for(const auto returned:{0x8E7C6Du,0x8E767Bu,0x24E88ADu})if(!RelativeCall(returned,0x3517780))return false;
         return RelativeCall(0x8E7C1C,0x8E7CA8);
 #endif
     }();return valid;
@@ -1030,8 +1030,8 @@ bool NonemptyCertifiedHeader(uint64_t header,definition_tree::Snapshot& tree){
     const auto base=reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base);retirement_deferral::NativeHeader native{};uint64_t allocator{},callback{};
     if(!NativeHeaderRead(header,native) || !native.capacity || !native.count || native.count>native.capacity ||
         native.capacity>definition_tree::MaxRoots || native.data>UINT64_MAX-uint64_t(native.capacity)*8-8 ||
-        !Read(native.data+uint64_t(native.capacity)*8,&allocator,8) || allocator!=base+0x30947E8 ||
-        !Read(allocator+0x20,&callback,8) || callback!=base+0x120F6F0)return false;
+        !Read(native.data+uint64_t(native.capacity)*8,&allocator,8) || allocator!=base+0x4469530 ||
+        !Read(allocator+0x20,&callback,8) || callback!=base+0x56B6A0)return false;
     std::vector<uint64_t> roots(native.count);if(!Read(native.data,roots.data(),roots.size()*8) ||
         std::none_of(roots.begin(),roots.end(),[](uint64_t value){return value!=0;}))return false;
 #endif
@@ -1051,7 +1051,7 @@ bool TreesDisjoint(const definition_tree::Snapshot& first,const definition_tree:
 #endif
 }
 bool InvokeSavedDestroy(void* header){
-    __try{reinterpret_cast<void(*)(void*)>(reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base)+0x8E7704)(header);return true;}
+    __try{reinterpret_cast<void(*)(void*)>(reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base)+0x3517780)(header);return true;}
     __except(EXCEPTION_EXECUTE_HANDLER){return false;}
 }
 bool WriteEmptyNativeHeader(uint64_t header,uint64_t allocator){
@@ -1219,7 +1219,7 @@ void* ResetHook(void* builder,void* graph,void* header){
     ServiceReadyRetirements(h,supported,token,uint32_t(caller-base));
     auto* result=originalReset(builder,graph,header);return result;
 }
-CVR_DETOUR_IF("[single-pass] native definition generation reset",0x8E7D7C,ResetHook,originalReset,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] native definition generation reset",0x3516960,ResetHook,originalReset,CodeCompatible)
 using Destroy=void(*)(void*);
 Destroy originalDestroy{};
 void DestroyHook(void* header){
@@ -1237,7 +1237,7 @@ void DestroyHook(void* header){
     originalDestroy(header);EndMutation(reinterpret_cast<uintptr_t>(header),token);
     {std::lock_guard lock(mutex);const auto found=mutations.find(h);if(found!=mutations.end()){found->second.storageAlive=false;found->second.builderClosed=false;}}
 }
-CVR_DETOUR_IF("[single-pass] native definition generation destroy",0x8E7704,DestroyHook,originalDestroy,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] native definition generation destroy",0x3517780,DestroyHook,originalDestroy,CodeCompatible)
 using Birth=void*(*)(void*);
 Birth originalBirth{};
 void* BirthHook(void* output){
@@ -1248,7 +1248,7 @@ void* BirthHook(void* output){
         const auto header=graph+0x70;retirement_deferral::NativeHeader native{};
         const auto collision=mutations.find(header);
         if(collision!=mutations.end() && collision->second.serviceOwner){FatalProtectedIntent(*collision->second.serviceOwner,5);FailFastProtectedIntent();return result;}
-        if(!NativeHeaderRead(header,native) || native!=retirement_deferral::NativeHeader{base+0x30947E8,0,0}){writerCoverageLost=true;return result;}
+        if(!NativeHeaderRead(header,native) || native!=retirement_deferral::NativeHeader{base+0x4469530,0,0}){writerCoverageLost=true;return result;}
         auto found=mutations.find(header);uint32_t slot{};
         if(found==mutations.end()){if(storageSlots>=MaxTrackedOwners){writerCoverageLost=true;return result;}slot=uint32_t(storageSlots++);}
         else{slot=found->second.slot;if(found->second.builders || found->second.operations || found->second.inFlight){writerCoverageLost=true;return result;}}
@@ -1274,7 +1274,7 @@ void EndBuilderHook(void* builder){
             found->second.epoch!=reservation.epoch || !found->second.builders || !found->second.inFlight)writerCoverageLost=true;
         else{auto& stamp=found->second;--stamp.builders;--stamp.inFlight;stamp.builderClosed=!stamp.builders && !stamp.operations;builders[stamp.slot]={};}}
 }
-CVR_DETOUR_IF("[single-pass] full native definition builder end",0x8EAF50,EndBuilderHook,originalEndBuilder,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] full native definition builder end",0x3516A50,EndBuilderHook,originalEndBuilder,CodeCompatible)
 using Append=void(*)(void*,void*);
 Append originalAppend{};
 void AppendHook(void* header,void* unique){
@@ -1294,7 +1294,7 @@ void AppendHook(void* header,void* unique){
     if(tracked){std::lock_guard lock(mutex);const auto found=mutations.find(h);
         if(found==mutations.end() || !found->second.operations)writerCoverageLost=true;else --found->second.operations;}
 }
-CVR_DETOUR_IF("[single-pass] scoped native definition owner append",0x8EA438,AppendHook,originalAppend,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] scoped native definition owner append",0x3517840,AppendHook,originalAppend,CodeCompatible)
 bool AllocatorBoundary(uint32_t entry,bool reset){
     try{std::lock_guard lock(mutex);OwnedTelemetryWrite write;allocatorDomain.lastEntry=entry;++allocatorDomain.closeResetEvents;
         if(allocatorDomain.servicesActive){for(const auto& owner:retainedOwners)if(owner && owner->destroyInFlight){FatalProtectedIntent(*owner,20);break;}
@@ -1320,9 +1320,9 @@ using AllocatorNoArg=uintptr_t(*)();AllocatorNoArg originalAllocatorConstruct{};
 uintptr_t AllocatorConstructHook(){if(!AllocatorBoundary(0x260E2B4,true))return 0;const auto result=originalAllocatorConstruct();AllocatorResetReturned();return result;}
 CVR_DETOUR_IF("[single-pass] common allocator construction boundary",0x260E2B4,AllocatorConstructHook,originalAllocatorConstruct,CodeCompatible)
 using AllocatorTwo=uintptr_t(*)(void*,void*);AllocatorTwo originalAllocatorSetup{};
-uintptr_t AllocatorSetupHook(void* unused,void* config){if(!AllocatorBoundary(0x260E630,true))return 0;
+uintptr_t AllocatorSetupHook(void* unused,void* config){if(!AllocatorBoundary(0x28E130,true))return 0;
     const auto result=originalAllocatorSetup(unused,config);AllocatorResetReturned();return result;}
-CVR_DETOUR_IF("[single-pass] common allocator backing boundary",0x260E630,AllocatorSetupHook,originalAllocatorSetup,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] common allocator backing boundary",0x28E130,AllocatorSetupHook,originalAllocatorSetup,CodeCompatible)
 using AllocatorOne=uintptr_t(*)(void*);AllocatorOne originalSmallConstruct{};
 uintptr_t SmallConstructHook(void* pool){const bool tracked=CommonComponent(pool,0xC928);if(tracked && !AllocatorBoundary(0x260E358,true))return 0;
     const auto result=originalSmallConstruct(pool);if(tracked)AllocatorResetReturned();return result;}
@@ -1331,25 +1331,25 @@ using AllocatorDestroy=void(*)(void*);AllocatorDestroy originalSmallDestroy{};
 void SmallDestroyHook(void* pool){if(!CommonComponent(pool,0xC928) || AllocatorBoundary(0x260E3DC,false))originalSmallDestroy(pool);}
 CVR_DETOUR_IF("[single-pass] common small pool close",0x260E3DC,SmallDestroyHook,originalSmallDestroy,CodeCompatible)
 using AllocatorScalar=uintptr_t(*)(void*,uint32_t);AllocatorScalar originalSmallScalar{};
-uintptr_t SmallScalarHook(void* pool,uint32_t flags){if(CommonComponent(pool,0xC928) && !AllocatorBoundary(0x260E410,false))return 0;return originalSmallScalar(pool,flags);}
-CVR_DETOUR_IF("[single-pass] common small pool scalar close",0x260E410,SmallScalarHook,originalSmallScalar,CodeCompatible)
+uintptr_t SmallScalarHook(void* pool,uint32_t flags){if(CommonComponent(pool,0xC928) && !AllocatorBoundary(0x28EC00,false))return 0;return originalSmallScalar(pool,flags);}
+CVR_DETOUR_IF("[single-pass] common small pool scalar close",0x28EC00,SmallScalarHook,originalSmallScalar,CodeCompatible)
 AllocatorTwo originalMiddleConstruct{},originalMiddleSetup{},originalMiddleRanges{},originalFallbackSetup{};
-uintptr_t MiddleConstructHook(void* arena,void* config){const bool tracked=CommonComponent(arena,0xCD80);if(tracked && !AllocatorBoundary(0x68CBA4,true))return 0;
+uintptr_t MiddleConstructHook(void* arena,void* config){const bool tracked=CommonComponent(arena,0xCD80);if(tracked && !AllocatorBoundary(0x292040,true))return 0;
     const auto result=originalMiddleConstruct(arena,config);if(tracked)AllocatorResetReturned();return result;}
-CVR_DETOUR_IF("[single-pass] common middle arena construction",0x68CBA4,MiddleConstructHook,originalMiddleConstruct,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] common middle arena construction",0x292040,MiddleConstructHook,originalMiddleConstruct,CodeCompatible)
 uintptr_t MiddleSetupHook(void* arena,void* range){const bool tracked=CommonComponent(arena,0xCD80);if(tracked && !AllocatorBoundary(0x68CA94,true))return 0;
     const auto result=originalMiddleSetup(arena,range);if(tracked)AllocatorResetReturned();return result;}
 CVR_DETOUR_IF("[single-pass] common middle arena setup",0x68CA94,MiddleSetupHook,originalMiddleSetup,CodeCompatible)
-uintptr_t MiddleRangesHook(void* arena,void* range){const bool tracked=CommonComponent(arena,0xCD80);if(tracked && !AllocatorBoundary(0x68CACC,true))return 0;
+uintptr_t MiddleRangesHook(void* arena,void* range){const bool tracked=CommonComponent(arena,0xCD80);if(tracked && !AllocatorBoundary(0x2964D0,true))return 0;
     const auto result=originalMiddleRanges(arena,range);if(tracked)AllocatorResetReturned();return result;}
-CVR_DETOUR_IF("[single-pass] common middle arena range writer",0x68CACC,MiddleRangesHook,originalMiddleRanges,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] common middle arena range writer",0x2964D0,MiddleRangesHook,originalMiddleRanges,CodeCompatible)
 AllocatorOne originalFallbackConstruct{};
 uintptr_t FallbackConstructHook(void* arena){const bool tracked=CommonComponent(arena,0xCE40);if(tracked && !AllocatorBoundary(0x260E9DC,true))return 0;
     const auto result=originalFallbackConstruct(arena);if(tracked)AllocatorResetReturned();return result;}
 CVR_DETOUR_IF("[single-pass] common fallback construction boundary",0x260E9DC,FallbackConstructHook,originalFallbackConstruct,CodeCompatible)
-uintptr_t FallbackSetupHook(void* arena,void* config){const bool tracked=CommonComponent(arena,0xCE40);if(tracked && !AllocatorBoundary(0x260EAEC,true))return 0;
+uintptr_t FallbackSetupHook(void* arena,void* config){const bool tracked=CommonComponent(arena,0xCE40);if(tracked && !AllocatorBoundary(0x28EF00,true))return 0;
     const auto result=originalFallbackSetup(arena,config);if(tracked)AllocatorResetReturned();return result;}
-CVR_DETOUR_IF("[single-pass] common fallback setup boundary",0x260EAEC,FallbackSetupHook,originalFallbackSetup,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] common fallback setup boundary",0x28EF00,FallbackSetupHook,originalFallbackSetup,CodeCompatible)
 bool AllocatorCoverageReady(){
     return CodeCompatible() && g_cvrDetourReg_AllocatorCloseHook.installed && g_cvrDetourReg_AllocatorConstructHook.installed &&
         g_cvrDetourReg_AllocatorSetupHook.installed && g_cvrDetourReg_SmallConstructHook.installed && g_cvrDetourReg_SmallDestroyHook.installed &&
@@ -1909,7 +1909,7 @@ void ExecuteHook(void* payload,void* worker){
         }else{consumer->ownedState->RecordOriginalReturned(owned_graph_execution::Path::Execution,
             consumer->ownedState->FrozenIdentity(),consumer->completion->Group());CyberpunkVR_OwnedExecutionStats[19]=1;}}
 }
-CVR_DETOUR_IF("[single-pass] native root terminal completion",0xB79044,ExecuteHook,originalExecute,ExecuteCompatible)
+CVR_DETOUR_IF("[single-pass] native root terminal completion",0x3447130,ExecuteHook,originalExecute,ExecuteCompatible)
 bool CaptureCompatible(){
     return CodeCompatible() && g_cvrDetourReg_ResetHook.installed && g_cvrDetourReg_DestroyHook.installed && g_cvrDetourReg_ExecuteHook.installed;
 }
@@ -2057,7 +2057,7 @@ uint64_t BeginResourceQueue(uint64_t context,uint64_t graph) noexcept{
             CyberpunkVR_OwnedResourceReplayRegistration[1]=1;
             if(!consumer->resourceWrapper || !consumer->resourcePool){
                 uint64_t renderer{},wrapper{},pool{};
-                if(!Read(reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base)+0x3BBCAE8,&renderer,8) || renderer!=consumer->renderer ||
+                if(!Read(reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base)+0x4FC2BE0,&renderer,8) || renderer!=consumer->renderer ||
                     !Read(renderer+0x98,&wrapper,8) || !wrapper || !Read(wrapper,&pool,8) || !pool){ReplayFailed(*consumer,123);return 0;}
                 consumer->resourceWrapper=wrapper;consumer->resourcePool=pool;
             }
@@ -2087,7 +2087,7 @@ uint64_t BeforeResourceReset(uint64_t pool,uint8_t mode,uint64_t caller) noexcep
         auto& value=*scope.consumer;OwnedTelemetryWrite write;
         const auto& node=value.executionGraph.nodes[scope.node.ordinal];
         const auto base=reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base);
-        bool valid=caller==base+0xC28A38 && node.work==base+0xC28A18 && node.vtable==base+0x36D05B0 &&
+        bool valid=caller==base+0xC28A38 && node.work==base+0x33F71D0 && node.vtable==base+0x49A6ED8 &&
             value.resourceReplay && value.resourceReplay->Complete() && value.resourceReplayCompilerChecked && ReplayGrammarUnchanged(value);
         valid=valid && CyberpunkVR_OwnedResourceReplayAsync[0]==scope.identity.consumerId &&
             CyberpunkVR_OwnedResourceReplayAsync[1]==CyberpunkVR_OwnedResourceReplayAsync[2] &&
@@ -2148,7 +2148,7 @@ void ObserveResourceContext(void* destination,const void* inputContext,uint64_t 
             ++CyberpunkVR_OwnedResourceReplayAsync[1];CyberpunkVR_OwnedResourceReplayAsync[3]=asyncReplayPayloads.size();}
     }
 }
-CVR_DETOUR_IF("[single-pass] source-bound asynchronous resource context",0x333374,CvrResourceContextDetour,CvrResourceContextOriginal,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] source-bound asynchronous resource context",0x33F1F70,CvrResourceContextDetour,CvrResourceContextOriginal,CodeCompatible)
 using ResourceWorker=void(*)(void*,void*);
 ResourceWorker originalPassEnd{},originalDefinitionWorker{},originalRangeWorker{};
 void ResourceWorkerRun(void* payload,void* worker,uint32_t kind,ResourceWorker original){
@@ -2185,9 +2185,9 @@ void ResourceWorkerRun(void* payload,void* worker,uint32_t kind,ResourceWorker o
 void ResourcePassEnd(void* payload,void* worker){ResourceWorkerRun(payload,worker,1,originalPassEnd);}
 void ResourceDefinitionWorker(void* payload,void* worker){ResourceWorkerRun(payload,worker,2,originalDefinitionWorker);}
 void ResourceRangeWorker(void* payload,void* worker){ResourceWorkerRun(payload,worker,3,originalRangeWorker);}
-CVR_DETOUR_IF("[single-pass] asynchronous pass-end resource scope",0xB293DC,ResourcePassEnd,originalPassEnd,CodeCompatible)
-CVR_DETOUR_IF("[single-pass] asynchronous definition resource scope",0xB3C208,ResourceDefinitionWorker,originalDefinitionWorker,CodeCompatible)
-CVR_DETOUR_IF("[single-pass] asynchronous range resource scope",0xB3FC80,ResourceRangeWorker,originalRangeWorker,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] asynchronous pass-end resource scope",0x3517B00,ResourcePassEnd,originalPassEnd,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] asynchronous definition resource scope",0x34007F0,ResourceDefinitionWorker,originalDefinitionWorker,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] asynchronous range resource scope",0x3517BF0,ResourceRangeWorker,originalRangeWorker,CodeCompatible)
 using BuildResourcePayload=uintptr_t(*)(void*,void*,void*);
 BuildResourcePayload originalResourcePayload{};
 uintptr_t ResourcePayloadHook(void* holder,void* unused,void* input){
@@ -2207,7 +2207,7 @@ uintptr_t ResourcePayloadHook(void* holder,void* unused,void* input){
     const auto result=originalResourcePayload(holder,unused,input);
     if(receipt.node.consumer){std::lock_guard lock(mutex);std::array<uint64_t,2> a{},b{};std::array<uint8_t,40> bytes{};
         if(!Read(reinterpret_cast<uintptr_t>(holder),a.data(),16) || !Read(reinterpret_cast<uintptr_t>(holder),b.data(),16) || a!=b ||
-            a[0]!=reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base)+0x276830 || !Read(a[1],bytes.data(),32) || !Read(a[1]+0x21,bytes.data()+0x21,1) || bytes!=receipt.bytes ||
+            a[0]!=reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base)+0x3446860 || !Read(a[1],bytes.data(),32) || !Read(a[1]+0x21,bytes.data()+0x21,1) || bytes!=receipt.bytes ||
             replayPayloads.size()>=512 || replayPayloads.contains(a[1]))ReplayFailed(*consumer,121);
         else{replayPayloads.emplace(a[1],std::move(receipt));OwnedTelemetryWrite write;
             ++CyberpunkVR_OwnedResourceReplayRegistration[3];CyberpunkVR_OwnedResourceReplayRegistration[5]=replayPayloads.size();}
@@ -2229,7 +2229,7 @@ void ResourceNodeHook(void* payload,void* worker){
                 reinterpret_cast<uintptr_t>(_ReturnAddress())!=reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base)+0x276867 ||
                 !Read(reinterpret_cast<uintptr_t>(payload),a.data(),32) || !Read(reinterpret_cast<uintptr_t>(payload)+0x21,a.data()+0x21,1) ||
                 !Read(reinterpret_cast<uintptr_t>(payload),b.data(),32) || !Read(reinterpret_cast<uintptr_t>(payload)+0x21,b.data()+0x21,1) || a!=receipt.bytes || b!=a ||
-                !Read(reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base)+0x3BBCAE8,&renderer,8) || renderer!=value.renderer ||
+                !Read(reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base)+0x4FC2BE0,&renderer,8) || renderer!=value.renderer ||
                 !Read(renderer+0x98,&wrapper,8) || wrapper!=value.resourceWrapper || !Read(wrapper,&pool,8) || pool!=value.resourcePool ||
                 !Read(pool+2,&mode,1) || mode!=2 || replayNodeDepth==replayNodes.size())ReplayFailed(value,122);
             else{scope=++replayNodeDepth;replayNodes[scope-1]=std::move(receipt.node);++value.resourceReplayRows[replayNodes[scope-1].node.ordinal][6];
@@ -2238,7 +2238,7 @@ void ResourceNodeHook(void* payload,void* worker){
     }
     originalResourceNode(payload,worker);EndResourceNode(scope);
 }
-CVR_DETOUR_IF("[single-pass] source-bound execution resource node",0x2768AC,ResourceNodeHook,originalResourceNode,CodeCompatible)
+CVR_DETOUR_IF("[single-pass] source-bound execution resource node",0x343DEE0,ResourceNodeHook,originalResourceNode,CodeCompatible)
 }
 uint64_t BeforeOwnedResourceCompile(uint64_t pool,uint8_t mode,uint64_t job,uint64_t caller) noexcept{try{
     if(CyberpunkVR_OwnedExecutionClosing.load() || mode!=2 || caller!=reinterpret_cast<uintptr_t>(cvr::detail::g_exe_base)+0xBB68B5)return 0;

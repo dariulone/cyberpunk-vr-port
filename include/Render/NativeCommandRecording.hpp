@@ -29,14 +29,14 @@ struct Code {uint32_t rva,bytes;uint64_t hash;};
 // context return and queue selection. Recursive submits use disjoint halves.
 // 2.5 (audited 2026-10-23): context layout unchanged (+0x28 allocator, +0x30 list, +0x60, +0x68 kind,
 // +0x638 serial), Reset and ExecuteCommandLists return sites as above, queue at registry+0x14104D0. Changes:
-// locks through guard objects, the context allocation and slot-index pool outlined, sub_1422EF630 (2.31
+// locks through guard objects, the context allocation and slot-index pool outlined, sub_1438F0FA0 (2.31
 // sub_1401FAD8C) submits the direct list then the copy list on fixed queues instead of picking them by mode.
 inline constexpr std::array<Code,11> Contract{{
-    {0x3E5D54,1695,0x0FB56D2DE5F3E34Aull},{0x3E79C8,239,0x6B24682AECE56AD1ull},
-    {0x22EF830,1493,0x9117D2376320C0B7ull},{0x22EF630,0x1E6,0x8693CD8B6182484Aull},
-    {0x3E0B28,1269,0xC8443F2F3CE39882ull},{0x5B3DA8,640,0xE030F844D980B8EEull},
-    {0x3E1020,682,0x898F20179715110Full},{0x2469DCE,206,0x2C1F0022E230A82Cull},
-    {0x3E1360,403,0x9C8B7DC7F6242F45ull},{0x3E14F4,167,0x13230B2BADF1035Bull},
+    {0x38ED460,1695,0x0FB56D2DE5F3E34Aull},{0x38EFB70,239,0x6B24682AECE56AD1ull},
+    {0x38F0310,1493,0x9117D2376320C0B7ull},{0x38F0FA0,0x1E6,0x8693CD8B6182484Aull},
+    {0x38EF2A0,1269,0xC8443F2F3CE39882ull},{0x38EF7C0,640,0xE030F844D980B8EEull},
+    {0x38EBC20,682,0x898F20179715110Full},{0x2469DCE,206,0x2C1F0022E230A82Cull},
+    {0x38EEDF0,403,0x9C8B7DC7F6242F45ull},{0x38F1400,167,0x13230B2BADF1035Bull},
     {0x5B4110,77,0xFA1D4E49FE87F2EEull}
 }};
 #if CVR_RUST_VRIK

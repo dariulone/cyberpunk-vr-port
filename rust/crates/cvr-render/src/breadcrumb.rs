@@ -200,7 +200,7 @@ pub fn observe(
         list: actual_list,
         ..Default::default()
     };
-    let Some(layout) = (base != 0 && base <= u64::MAX - 0x3C29078 && actual_list != 0)
+    let Some(layout) = (base != 0 && base <= u64::MAX - 0x559D500 && actual_list != 0)
         .then(|| layout(base, frame))
         .flatten()
         .filter(|l| parameters(l.mode, 1, dest, parameter_value, mode))
@@ -218,11 +218,11 @@ pub fn observe(
         return (value, 9);
     }
     let mut stopped = 0u8;
-    if !field(reader, user, base, 0x3BCDCA8, &mut value.registry)
+    if !field(reader, user, base, 0x4FD3DB8, &mut value.registry)
         || value.registry == 0
         || !field(reader, user, value.registry, 1, &mut stopped)
         || stopped != 0
-        || !field(reader, user, base, 0x3C28E30, &mut value.device)
+        || !field(reader, user, base, 0x54A49B8, &mut value.device)
         || value.device == 0
         || !field(reader, user, frame.holder, 0, &mut value.marker)
         || value.marker == 0
@@ -243,7 +243,7 @@ pub fn observe(
     {
         return (value, 3);
     }
-    value.entry = base + 0x3C28E38 + value.kind as u64 * 0x70;
+    value.entry = base + 0x54A49C0 + value.kind as u64 * 0x70;
     let expected_slots = match value.kind {
         1 => 1024,
         4 => 64,
@@ -490,7 +490,7 @@ pub unsafe extern "C" fn cvr_bc_observed_creation_matches(
 
 /// NativeFrame: strictly up the stack (the TIB's limits, no leaf frames) to the first frame in the image -- a marker-in
 /// or marker-out return (the direct caller itself when the call came from the image), inside its function's unwind data
-/// (0x3E5174 marker-in, 0x3E59DC marker-out) -- and the frame its registers describe. `details[1]` the reason refused
+/// (0x39190F0 marker-in, 0x39193C0 marker-out) -- and the frame its registers describe. `details[1]` the reason refused
 /// (101 no image size, 102 a direct caller of no marker, 103 off the stack, 104 not a marker frame, 105 not its
 /// function, 106 no frame from its registers, 107 no unwind data, 108 no progress, 109 a fault, 110 too deep; 0 found),
 /// `details[2]` the caller or the frame's return and `details[3]` its argument holder.
@@ -516,7 +516,7 @@ pub fn native_frame(base: u64, caller: u64, details: &mut [u64; 12]) -> Option<F
         if mode == 0 || (direct && c.Rip != caller) {
             return Some(Err(104));
         }
-        let begin = if mode == 1 { 0x3E5174 } else { 0x3E59DC };
+        let begin = if mode == 1 { 0x39190F0 } else { 0x39193C0 };
         if !function.is_some_and(|f| f.image == base && f.begin == begin && u64::from(f.end) > c.Rip - base) {
             return Some(Err(105));
         }

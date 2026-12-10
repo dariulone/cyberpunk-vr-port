@@ -1,6 +1,6 @@
 //! A native geometry packet's inputs (`include/Render/NativePacketInputs.hpp`): owned snapshots of what one packet's
-//! draw reads, by the 2.5 layout of the packet consumer (0x334CC0), the transform gather (0x335544) and the direct draw
-//! path (0x3335D8) -- the 64-byte draw record (pool + 0x50), the six-byte shader entry (0x2541D0), the 32-byte state
+//! draw reads, by the 2.5 layout of the packet consumer (0x34EF0C0), the transform gather (0x34ECCF0) and the direct draw
+//! path (0x34ED6E0) -- the 64-byte draw record (pool + 0x50), the six-byte shader entry (0x2541D0), the 32-byte state
 //! record (0x240110: the command program pointer at +0x08, its bytes at +0x10), the 24-byte object (0x270248), the
 //! first 48-byte transform (0x570280) and the skin metadata (the object's +8 pointer, +0x14); then every instance (a
 //! CPU stream, the preuploaded instance buffer, or skinned matrices with the skin metadata appended) and a nonempty

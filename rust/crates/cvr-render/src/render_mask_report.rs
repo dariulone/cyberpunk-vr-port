@@ -60,33 +60,33 @@ pub(crate) mod abi {
         RenderMaskEntry { name: name.as_ptr(), desc_rva }
     }
     static MASKS: Masks = Masks([
-        e(c"DistantLights", 0x3C1CDF0),       // bit 0 -- the unlit lamps (granted by default)
-        e(c"AutoGrass", 0x3C1D120),           // bit 1 -- terrain scatter and its cascade (granted by default)
-        e(c"Foliage", 0x3C1D010),             // bit 2
-        e(c"Decals", 0x3C1CBD0),              // bit 3
-        e(c"Terrain", 0x3C1CF00),             // bit 4
-        e(c"EnvProbes", 0x3C1D230),           // bit 5
-        e(c"Emissive", 0x3C1D340),            // bit 6
-        e(c"LightChannels", 0x3C1D450),       // bit 7
-        e(c"Fog", 0x3C1D560),                 // bit 8
-        e(c"Lights", 0x3C1CCE0),              // bit 9
-        e(c"ClearLighting", 0x3C1D780),       // bit 10
-        e(c"GameplayPostProcess", 0x3C1C9B0), // bit 11 -- scanner/focus tint (granted by default)
-        e(c"HUD", 0x3C1C8A0),                 // bit 12 -- the HUD is composited by the port: left off
-        e(c"GeometrySkinned", 0x3C1BBE0),     // bit 13 -- skinned meshes: characters, and cloth
-        e(c"GeometryStatic", 0x3C1BAD0),      // bit 14
-        e(c"GeometryProxies", 0x3C1BCF0),     // bit 15
-        e(c"DepthPrepass", 0x3C1BE00),        // bit 16
-        e(c"GBuffer", 0x3C1BF10),             // bit 17
-        e(c"GBufferLate", 0x3C1C020),         // bit 18
-        e(c"Forward", 0x3C1C240),             // bit 19
-        e(c"ForwardNoTXAA", 0x3C1C350),       // bit 20
-        e(c"Particles", 0x3C1CAC0),           // bit 21
-        e(c"Unlit", 0x3C1C680),               // bit 22
-        e(c"WeaponPlane", 0x3C1C130),         // bit 23 -- the first-person weapon plane
-        e(c"TopDownCarProxy", 0x3C1C790),     // bit 24
-        e(c"DebugDraw", 0x3C1C570),           // bit 25
-        e(c"Discarded", 0x3C1C460),           // bit 26
+        e(c"DistantLights", 0x54A51B0),       // bit 0 -- the unlit lamps (granted by default)
+        e(c"AutoGrass", 0x54A54E0),           // bit 1 -- terrain scatter and its cascade (granted by default)
+        e(c"Foliage", 0x54A53D0),             // bit 2
+        e(c"Decals", 0x54A4F90),              // bit 3
+        e(c"Terrain", 0x54A52C0),             // bit 4
+        e(c"EnvProbes", 0x54A55F0),           // bit 5
+        e(c"Emissive", 0x54A5700),            // bit 6
+        e(c"LightChannels", 0x54A5810),       // bit 7
+        e(c"Fog", 0x54A5920),                 // bit 8
+        e(c"Lights", 0x54A50A0),              // bit 9
+        e(c"ClearLighting", 0x54A5B40),       // bit 10
+        e(c"GameplayPostProcess", 0x54A4D70), // bit 11 -- scanner/focus tint (granted by default)
+        e(c"HUD", 0x54A4C00),                 // bit 12 -- the HUD is composited by the port: left off
+        e(c"GeometrySkinned", 0x54A3CE0),     // bit 13 -- skinned meshes: characters, and cloth
+        e(c"GeometryStatic", 0x54A3BD0),      // bit 14
+        e(c"GeometryProxies", 0x54A3DF0),     // bit 15
+        e(c"DepthPrepass", 0x54A3F00),        // bit 16
+        e(c"GBuffer", 0x54A4010),             // bit 17
+        e(c"GBufferLate", 0x54A4120),         // bit 18
+        e(c"Forward", 0x54A4340),             // bit 19
+        e(c"ForwardNoTXAA", 0x54A4450),       // bit 20
+        e(c"Particles", 0x54A4E80),           // bit 21
+        e(c"Unlit", 0x54A47A0),               // bit 22
+        e(c"WeaponPlane", 0x54A4230),         // bit 23 -- the first-person weapon plane
+        e(c"TopDownCarProxy", 0x54A48B0),     // bit 24
+        e(c"DebugDraw", 0x54A4670),           // bit 25
+        e(c"Discarded", 0x54A4560),           // bit 26
     ]);
     /// render_mask_report: VRCAM's context as the render mask last saw it, the image base and the categories.
     pub extern "C" fn cvr_cpp_render_mask_report() {

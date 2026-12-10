@@ -228,6 +228,13 @@ pub(super) struct Combat {
     chain_time: f64,
     chain_weapon: Item,
     pub chain_finals: i32,
+    leap_active: bool,
+    leap_started: f64,
+    leap_ended: f64,
+    post_leap_active: bool,
+    post_leap_until: f64,
+    last_leaped_distance: f64,
+    leap_count: i32,
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread (the hooks, the mechanics' tick).
 unsafe impl Send for Combat {}
@@ -884,10 +891,10 @@ fn confirm_enhanced(pl: &Handle, hit: &Handle, damage: f64) {
         return;
     }
     let follow = super::blade::attack_is_follow(&view.attack);
-    with(pl, |c| {
+    let consumed_leap = with(pl, |c| {
         c.hit_ticket.remove(&key);
         let disabled = c.enhanced_disabled;
-        let Some(t) = c.enhanced.iter_mut().find(|t| t.serial == view.serial && !t.confirmed) else { return };
+        let Some(t) = c.enhanced.iter_mut().find(|t| t.serial == view.serial && !t.confirmed) else { return false };
         t.confirmed = true;
         let (target, combo) = (t.target, t.combo);
         c.confirmed_hits += 1;
@@ -897,7 +904,17 @@ fn confirm_enhanced(pl: &Handle, hit: &Handle, damage: f64) {
             c.combo_count = combo;
             c.combo_last = now;
         }
+        if c.post_leap_active {
+            c.post_leap_active = false;
+            c.post_leap_until = 0.0;
+            true
+        } else {
+            false
+        }
     });
+    if consumed_leap {
+        clear_perk_leaped_distance();
+    }
 }
 /// gameHitEvent.vrMeleeEnhancedTicket as the blade reads it.
 pub(super) struct TicketView {
@@ -1180,14 +1197,209 @@ pub(super) fn equip_sound(weapon: &Handle) {
 }
 
 // ---------------------------------------------------------------- the machine's guards
+const POST_LEAP_WINDOW: f64 = 1.50;
+const LEAP_MOVE_TAIL: f64 = 0.45;
+
+fn si_owner(si: &Handle) -> Handle {
+    rt::field(si, "executionOwner").map(|v| v.handle()).unwrap_or_else(Handle::null)
+}
+fn is_player_physical_melee(si: &Handle) -> bool {
+    r::is_a(&si_owner(si), "PlayerPuppet") && native::<bool>("VRPhysicalMelee", &[]) == Some(true)
+}
+fn psm_board(pl: &Handle) -> Option<(Handle, Handle)> {
+    let defs = super::boards::defs().ok()?;
+    let def = super::boards::definition(&defs, "PlayerStateMachine").ok()?.clone();
+    let board = super::boards::local_board(entity_id(pl), &def).ok()?;
+    if board.is_null() {
+        return None;
+    }
+    Some((def, board))
+}
+fn psm_bool(pl: &Handle, field: &str) -> bool {
+    let Some((def, board)) = psm_board(pl) else { return false };
+    let Ok(id) = super::boards::field(&def, field) else { return false };
+    rt::call(&board, "GetBool", &[A::P(id)]).is_some_and(|o| Val::of(&o).bool())
+}
+fn psm_entity(pl: &Handle, field: &str) -> u64 {
+    let Some((def, board)) = psm_board(pl) else { return 0 };
+    let Ok(id) = super::boards::field(&def, field) else { return 0 };
+    // SAFETY: an EntityID result (8 bytes).
+    rt::call(&board, "GetEntityID", &[A::P(id)]).map_or(0, |o| unsafe { *(o.as_ptr() as *const u64) })
+}
+fn psm_int(pl: &Handle, field: &str) -> i32 {
+    let Some((def, board)) = psm_board(pl) else { return -1 };
+    let Ok(id) = super::boards::field(&def, field) else { return -1 };
+    rt::num(&board, "GetInt", &[A::P(id)]).map_or(-1, |x| x as i32)
+}
+fn perk_leaped_distance() -> f64 {
+    let Ok(defs) = super::boards::defs() else { return 0.0 };
+    let Ok(def) = super::boards::definition(&defs, "PlayerPerkData") else { return 0.0 };
+    let Ok(board) = super::boards::system_board(def) else { return 0.0 };
+    if board.is_null() {
+        return 0.0;
+    }
+    let Ok(id) = super::boards::field(def, "LeapedDistance") else { return 0.0 };
+    rt::num(&board, "GetFloat", &[A::P(id)]).unwrap_or(0.0)
+}
+fn clear_perk_leaped_distance() {
+    let Ok(defs) = super::boards::defs() else { return };
+    let Ok(def) = super::boards::definition(&defs, "PlayerPerkData") else { return };
+    let Ok(board) = super::boards::system_board(def) else { return };
+    if board.is_null() {
+        return;
+    }
+    let Ok(id) = super::boards::field(def, "LeapedDistance") else { return };
+    rt::call(&board, "SetFloat", &[A::P(id), A::N(0.0), A::B(true)]);
+}
+/// True while Flash and Thunderclap / Mantis Blades MeleeLeap (or its short deceleration tail) is moving the player,
+/// so weapon_combat resets swept geometry without imposing the 0.8 s EQUIP_MUTE.
+pub(super) fn is_leap_movement(pl: &Handle) -> bool {
+    if pl.is_null() {
+        return false;
+    }
+    let now = real_time();
+    with(pl, |c| c.leap_active || (c.leap_ended > 0.0 && now >= c.leap_ended && now - c.leap_ended <= LEAP_MOVE_TAIL))
+}
+/// True during the post-leap VR swing window so the player's physical swing after releasing RT dispatches
+/// `MeleeStrongAttack0` and receives `ModifyDamageWithLeapedDistance`.
+pub(super) fn post_leap_strong(pl: &Handle) -> bool {
+    if pl.is_null() {
+        return false;
+    }
+    let now = real_time();
+    with(pl, |c| c.post_leap_active && now < c.post_leap_until)
+}
+/// Expire the post-leap strong-swing window and clear `PlayerPerkData.LeapedDistance` if no hit consumed it.
+pub(super) fn tick_post_leap(pl: &Handle) {
+    if pl.is_null() {
+        return;
+    }
+    let now = real_time();
+    let expired = with(pl, |c| {
+        if c.post_leap_active && now >= c.post_leap_until {
+            c.post_leap_active = false;
+            c.post_leap_until = 0.0;
+            true
+        } else {
+            false
+        }
+    });
+    if expired {
+        clear_perk_leaped_distance();
+    }
+}
+/// Diagnostic snapshot for the `melee_leap` dev command.
+pub(super) fn dev_leap_status() -> String {
+    let pl = super::belt::player();
+    if pl.is_null() {
+        return "no player".into();
+    }
+    let mw = psm_int(&pl, "MeleeWeapon");
+    let ml = psm_bool(&pl, "MeleeLeap");
+    let fin = psm_entity(&pl, "FinisherTarget");
+    let can_leap = stat(entity_id(&pl), "CanMeleeLeap");
+    let can_air = stat(entity_id(&pl), "CanMeleeLeapInAir");
+    let bb_dist = perk_leaped_distance();
+    let pos = world_pos(&pl).unwrap_or([0.0; 3]);
+    let (leaps, active, post, last_d, hits, base, dealt) = with(&pl, |c| {
+        (c.leap_count, c.leap_active, c.post_leap_active, c.last_leaped_distance, c.confirmed_hits, c.last_base, c.last_dealt)
+    });
+    format!(
+        "mw={mw} meleeLeap={ml} canLeap={can_leap:.0} canAir={can_air:.0} bbDist={bb_dist:.2} leaps={leaps} active={active} post={post} lastDist={last_d:.2} fin={fin} hits={hits} base={base:.1} dealt={dealt:.1} pos=({:.2},{:.2},{:.2})",
+        pos[0], pos[1], pos[2]
+    )
+}
+
 /// MeleeTransition::WantsToLightAttack / WantsToStrongAttack (scripted statics): refused for the player while physical
 /// melee is on (the swing is the attack).
 fn wants_attack(call: &mut Call) {
     let si = call.arg_handle(1);
-    let owner = rt::field(&si, "executionOwner").map(|v| v.handle()).unwrap_or_else(Handle::null);
-    if r::is_a(&owner, "PlayerPuppet") && native::<bool>("VRPhysicalMelee", &[]) == Some(true) {
+    if is_player_physical_melee(&si) {
         call.set_result_bool(false);
     }
+}
+/// MeleeTransition::AnyMeleeAttackPressed (scripted static, 1 arg): refused for the player while physical melee is on
+/// so RT never triggers MeleeBlockAttack, MeleeDash->SprintAttack, or drops MeleeBlock/MeleeDeflect.
+fn any_melee_attack_pressed(call: &mut Call) {
+    let si = call.arg_handle(0);
+    if is_player_physical_melee(&si) {
+        call.set_result_bool(false);
+    }
+}
+/// MeleeEquippingDecisions.ToMeleeEquipAttack / MeleeChargedHoldDecisions.ToMeleeStrongAttack: refused while physical
+/// melee is on so holding/releasing RT enters MeleeLeap when a target is in range, or returns to MeleeIdle with no
+/// flat-screen attack.
+fn block_melee_transition(call: &mut Call) {
+    let si = call.arg_handle(1);
+    if is_player_physical_melee(&si) {
+        call.set_result_bool(false);
+    }
+}
+/// MeleeLeapDecisions.ToMeleeStrongAttack: after Flash & Thunderclap / Relic leap arrives, exit cleanly to MeleeIdle
+/// instead of firing a flat-screen MeleeStrongAttack — unless a finisher (`FinisherTarget` / `bossFinisherAttack`) owns
+/// the leap.
+fn leap_to_strong_attack(call: &mut Call) {
+    let (sc, si) = (call.arg_handle(0), call.arg_handle(1));
+    if !is_player_physical_melee(&si) {
+        return;
+    }
+    let owner = si_owner(&si);
+    let is_finisher = psm_entity(&owner, "FinisherTarget") != 0 || r::b(&sc, "GetBoolParameter", &[n("bossFinisherAttack"), A::B(true)]);
+    if !is_finisher {
+        call.set_result_bool(false);
+    }
+}
+/// MeleeLeapEvents.OnEnter (after): record active leap movement and arm the strong-swing window when LeapToTarget
+/// succeeded so the player's physical swing is never muted by EQUIP_MUTE and gets Flash & Thunderclap's bonus damage.
+fn melee_leap_enter(call: &mut Call) {
+    let si = call.arg_handle(1);
+    if !is_player_physical_melee(&si) {
+        return;
+    }
+    let owner = si_owner(&si);
+    if !psm_bool(&owner, "MeleeLeap") {
+        return;
+    }
+    let dist = perk_leaped_distance();
+    let now = real_time();
+    with(&owner, |c| {
+        c.leap_active = true;
+        c.leap_started = now;
+        c.leap_count += 1;
+        if dist > 0.0 {
+            c.post_leap_active = true;
+            c.post_leap_until = now + 2.0;
+            c.last_leaped_distance = dist;
+        }
+    });
+    cvr_host::vlog!("[melee] leap entered: dist={dist:.2} m\n");
+}
+/// MeleeLeapEvents.OnExit / OnForcedExit (after): clear `IsInMeleeLeapState` (which vanilla only clears in
+/// `MeleeAttackGenericEvents.OnExit`, otherwise healing stays blocked) and keep the post-leap strong-swing window live.
+fn melee_leap_exit(call: &mut Call) {
+    let (sc, si) = (call.arg_handle(0), call.arg_handle(1));
+    if !is_player_physical_melee(&si) {
+        return;
+    }
+    let this = call.this();
+    let to_strong = rt::field(&this, "m_exitingToMeleeStrongAttack").is_some_and(|v| v.bool());
+    if to_strong {
+        return;
+    }
+    rt::call(&sc, "SetPermanentBoolParameter", &[n("IsInMeleeLeapState"), A::B(false), A::B(true)]);
+    let owner = si_owner(&si);
+    let dist = perk_leaped_distance();
+    let now = real_time();
+    with(&owner, |c| {
+        c.leap_active = false;
+        c.leap_ended = now;
+        if dist > 0.0 {
+            c.post_leap_active = true;
+            c.post_leap_until = now + POST_LEAP_WINDOW;
+            c.last_leaped_distance = dist;
+        }
+    });
+    cvr_host::vlog!("[melee] leap exited to idle: dist={dist:.2} m\n");
 }
 /// MeleePublicSafeEvents.OnTick (before): no idle auto-unequip of a melee weapon.
 fn no_idle_unequip(call: &mut Call) {
@@ -1195,16 +1407,25 @@ fn no_idle_unequip(call: &mut Call) {
 }
 
 /// The hooks on members, in reds_hooks' table.
-pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 5] = [
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 11] = [
     ("DamageSystem", "CalculateDamageVariants", Kind::Before, calculate_damage),
     ("DamageSystem", "SendDamageEvents", Kind::Before, send_damage),
     ("DamageSystem", "ModifyHitData", Kind::After, deflect_tutorial),
     ("ScriptedPuppet", "OnDamageReceived", Kind::After, damage_received),
     ("MeleePublicSafeEvents", "OnTick", Kind::Before, no_idle_unequip),
+    ("MeleeEquippingDecisions", "ToMeleeEquipAttack", Kind::Override, block_melee_transition),
+    ("MeleeChargedHoldDecisions", "ToMeleeStrongAttack", Kind::Override, block_melee_transition),
+    ("MeleeLeapDecisions", "ToMeleeStrongAttack", Kind::Override, leap_to_strong_attack),
+    ("MeleeLeapEvents", "OnEnter", Kind::After, melee_leap_enter),
+    ("MeleeLeapEvents", "OnExit", Kind::After, melee_leap_exit),
+    ("MeleeLeapEvents", "OnForcedExit", Kind::After, melee_leap_exit),
 ];
 /// The hooks on scripted statics.
-pub(super) const STATIC_HOOKS: [(&str, &str, Kind, HookFn); 2] =
-    [("MeleeTransition", "WantsToLightAttack", Kind::Override, wants_attack), ("MeleeTransition", "WantsToStrongAttack", Kind::Override, wants_attack)];
+pub(super) const STATIC_HOOKS: [(&str, &str, Kind, HookFn); 3] = [
+    ("MeleeTransition", "WantsToLightAttack", Kind::Override, wants_attack),
+    ("MeleeTransition", "WantsToStrongAttack", Kind::Override, wants_attack),
+    ("MeleeTransition", "AnyMeleeAttackPressed", Kind::Override, any_melee_attack_pressed),
+];
 
 /// A development check (CVR_MELEE_TEST, inherited by the game from the probe session): 45 s into the loaded save the
 /// first melee weapon is drawn; at 52 s the weapon's kind, reach and blade, a stroke begun and the blade swept across

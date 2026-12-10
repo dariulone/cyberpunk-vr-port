@@ -73,7 +73,7 @@ fn annotate(which: u32, reg: u32, handle: u32, stages: u32) {
     }
 }
 
-/// The bounded camera binding (0x337968): after the engine's bind, the source CBVs, early depth, paired geometry and
+/// The bounded camera binding (0x38E8C80): after the engine's bind, the source CBVs, early depth, paired geometry and
 /// the camera upload's native bind.
 unsafe extern "system" fn bind_camera_probe(binding: u32, handle: u32, stages: u32) -> i64 {
     // SAFETY: the original the install pass wrote.
@@ -103,7 +103,7 @@ unsafe extern "system" fn bind_camera_probe(binding: u32, handle: u32, stages: u
             binding,
             handle,
             stages,
-            t.view_side == 1 && t.current_node_work == b + 0x33DDA4,
+            t.view_side == 1 && t.current_node_work == b + 0x33F76D0,
         );
     }
     result
@@ -120,7 +120,7 @@ extern "C" fn want_camera_binding() -> bool {
     probes || crate::engine_stereo::cvr_engine_stereo_enabled()
 }
 
-/// The native material binding (0x336B54): after the engine's bind, the material binding and the source CBVs.
+/// The native material binding (0x38E8E40): after the engine's bind, the material binding and the source CBVs.
 unsafe extern "system" fn bind_material_probe(binding: u32, handle: u32, stage: u8) -> i64 {
     // SAFETY: the original the install pass wrote.
     let original: BindMaterial = unsafe { core::mem::transmute(BIND_MATERIAL_ORIGINAL) };
@@ -146,9 +146,16 @@ extern "C" fn want_native_source_srv() -> bool {
         && crate::source_srv_observe::cvr_ssrvo_configure_xstate()
 }
 
-/// The bounded native geometry packets (0x334CC0): the deferred present waited, then the stage replay's consumer (which
+/// The bounded native geometry packets (0x34EF0C0): the deferred present waited, then the stage replay's consumer (which
 /// may skip a replayed stage with its probes) or the probes around the engine's consumer.
 unsafe extern "system" fn render_packets_probe(renderer: *mut c_void, arguments: *const c_void, span: *const c_void) -> i64 {
+    // 2.51 inlined draw_list inside CRenderNode_RenderDebugFragments, calling sub_1434EF0C0 directly.
+    // SAFETY: the engine's arguments; only splits when DebugDraw's node is active on this thread.
+    if let Some(r) = unsafe {
+        crate::debug_draw_stereo::draw_span_if_active(|| render_packets_recorded(renderer, arguments, span))
+    } {
+        return r;
+    }
     // A scene pass driver's record of a chunk split over jobs (engine_single_pass.rs): once for both eyes, skipped,
     // or as the engine sends it.
     use crate::engine_single_pass as esp;
@@ -208,7 +215,7 @@ unsafe extern "C" fn render_packets_inner(renderer: *mut c_void, arguments: *con
     if group {
         let mut plane = u32::MAX;
         let mut read = 0usize;
-        if !arguments.is_null() && node == 0x33DDA4 {
+        if !arguments.is_null() && node == 0x33F76D0 {
             // SAFETY: a read the process may refuse.
             unsafe {
                 windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
@@ -252,21 +259,21 @@ extern "C" fn want_native_packets_probe() -> bool {
 pub(crate) fn register(detour: fn(&'static str, usize, *const (), *mut c_void, Option<cvr_engine::detours::WantedFn>)) {
     detour(
         "[single-pass] bounded camera binding probe",
-        0x337968,
+        0x38E8C80,
         bind_camera_probe as *const (),
         (&raw mut BIND_CAMERA_ORIGINAL).cast(),
         Some(want_camera_binding),
     );
     detour(
         "[single-pass] native material binding",
-        0x336B54,
+        0x38E8E40,
         bind_material_probe as *const (),
         (&raw mut BIND_MATERIAL_ORIGINAL).cast(),
         Some(want_native_material_probe),
     );
     detour(
         "[single-pass] current buffer SRV",
-        0x338FC0,
+        0x38E86E0,
         CvrSourceSrvIndividualDetour as *const (),
         (&raw mut CvrSourceSrvIndividualOriginal).cast(),
         Some(want_native_source_srv),
@@ -280,7 +287,7 @@ pub(crate) fn register(detour: fn(&'static str, usize, *const (), *mut c_void, O
     );
     detour(
         "[single-pass] bounded native geometry packets",
-        0x334CC0,
+        0x34EF0C0,
         render_packets_probe as *const (),
         (&raw mut RENDER_PACKETS_ORIGINAL).cast(),
         Some(want_native_packets_probe),

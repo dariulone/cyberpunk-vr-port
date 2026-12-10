@@ -6,7 +6,7 @@
 //!   * the render graph's CPU: every top-level node's time (node_dispatch.rs) since the previous Present, summed over
 //!     the render workers -- the CPU the frame's rendering cost -- and its span, from the first of those nodes to the
 //!     Present -- how long the render frame took on the CPU, its critical path;
-//!   * the game thread's last finished frame (sub_1405D48F0, view_chain_timeline.rs);
+//!   * the game thread's last finished frame (sub_143730C50, view_chain_timeline.rs);
 //!   * the GPU frame timer's last frame (first list to last, gaps included: framegen's metrics, frame_timer.rs);
 //!   * engine single pass: the chunks recorded once and twice since the previous Present.
 //! The GPU's busy time per frame (gaps excluded) is the GPU queue timeline's (queue_timeline.rs), taken per bench window.

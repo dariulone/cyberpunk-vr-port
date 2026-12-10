@@ -29,7 +29,7 @@ use crate::texture_lease::{game, read};
 pub const MAX_LISTS: u32 = 256;
 pub const MAX_SET_OBJECTS: usize = 1048576;
 pub const MANAGER_OFFSET: u64 = 0x1AE3780;
-pub const REGISTRY_RVA: u64 = 0x3BCDCA8;
+pub const REGISTRY_RVA: u64 = 0x4FD3DB8;
 /// RTL_CRITICAL_SECTION's RecursionCount and OwningThread (x64).
 const RECURSION_COUNT: u64 = 12;
 const OWNING_THREAD: u64 = 16;
@@ -831,19 +831,19 @@ fn compatible() -> bool {
     static COMPATIBLE: OnceLock<bool> = OnceLock::new();
     *COMPATIBLE.get_or_init(|| {
         const CONTRACT: [(u64, usize, u64); 16] = [
-            (0x337264, 282, 0xAEBEF7FE0B6EC646),
-            (0x3E12CC, 148, 0xA99EAC2C327A1A01),
-            (0x3E68E4, 159, 0x36A662C5ADF39CDA),
+            (0x3902590, 282, 0xAEBEF7FE0B6EC646),
+            (0x38EB760, 148, 0xA99EAC2C327A1A01),
+            (0x38EB920, 159, 0x36A662C5ADF39CDA),
             (0x3E69FC, 35, 0xFC87893BAD1DB49B),
-            (0x3E7B44, 24, 0xD3ECE8804151AE74),
+            (0x38E6720, 24, 0x1A7A6BFF419E7FB5),
             (0xB78604, 308, 0xABCE987D2A4F1C35),
             (0xB676F0, 149, 0x5EC771CE4585B4E5),
             (0x25303CE, 70, 0x71CCEFA5FD74E26B),
-            (0xA75834, 111, 0xB9B26CE5992548F2),
+            (0x38EBAB0, 111, 0xB9B26CE5992548F2),
             (0xA758A4, 268, 0xD752C8B19FDAE7F9),
-            (0x3E95FC, 178, 0x4F51AC4AA4337B33),
+            (0x38ECAB0, 178, 0x4F51AC4AA4337B33),
             (0x3E96B0, 34, 0xF45D2BD186398013),
-            (0x3E9320, 729, 0x3184C655DC3D5392),
+            (0x38EC220, 729, 0x3184C655DC3D5392),
             (0x246A4FE, 846, 0xED7A4FE1D6329A86),
             (0x2FA5ABC, 151, 0xBAFB466EAECF93A5),
             (0x2FA5B54, 319, 0x6F012939DC1AA09A),
@@ -930,7 +930,7 @@ fn unwind(base: u64) -> Option<Frame> {
             // SAFETY: the OS's function table entry, or null.
             let ok = !entry.is_null()
                 && native_base == base
-                && unsafe { (*entry).BeginAddress } == 0x3E1020
+                && unsafe { (*entry).BeginAddress } == 0x38EBC20
                 && unsafe { (*entry).EndAddress } > EXECUTE_RETURN;
             if !ok {
                 detail_failure(105);

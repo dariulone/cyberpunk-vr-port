@@ -35,7 +35,7 @@ bool cvr_gj_leases_state(const RustLeaseSet*,size_t*);
 }
 #endif
 
-// Only after the original 0x32D60C returns, while its caller still owns the
+// Only after the original 0x343E2E0 returns, while its caller still owns the
 // 24-byte group array. This receipt identifies native groups, not a lifetime
 // lease by itself. Worker/context refcount +8 is NOT the job-group refcount.
 class CapturePlan {

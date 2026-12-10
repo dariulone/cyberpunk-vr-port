@@ -164,9 +164,9 @@ bool ReadUiProjection(void* view,float width,float height,SourceProjection& sour
     // 2.5 ink projection view -> gameCameraSystem. Its WorldToScreen implementation
     // projects through the native camera at system+0x60 (sub_14054AD6C).
     __try {
-        if(!view || At<uintptr_t>(view,0)!=base+0x3620AA8)return false;
+        if(!view || At<uintptr_t>(view,0)!=base+0x46D82F8)return false;
         auto* system=At<uint8_t*>(view,8);
-        if(!system || At<uintptr_t>(system,0)!=base+0x30BB4A8)return false;
+        if(!system || At<uintptr_t>(system,0)!=base+0x47FCB18)return false;
         if(!ReadProjection(system+0x60,width,height,source))return false;
         // A one-eye layer's view places through one eye's window (Stereo/EngineStereo.hpp UiViewNarrowing).
         const float narrow=cvr::engine_stereo::UiViewNarrowing(view);
@@ -470,7 +470,7 @@ void ReleaseCachedRoot(const Handle<ink::Widget>& root) {
     if(restoreScale)SetWidgetScale(root,scale);
 }
 
-// A MARKER OFF THE SCREEN IS NOT HELD AT ITS EDGE. On a monitor a mappin that should clamp (sub_14054A0B4, the
+// A MARKER OFF THE SCREEN IS NOT HELD AT ITS EDGE. On a monitor a mappin that should clamp (sub_14309D240, the
 // controllers' slot +352: tracked, an off-screen arrow, a quest) sits at the screen's edge while its point is off
 // it. In the headset that edge is one eye's canvas about the head's forward, which the lens windows put 12% inside
 // the outer eye and past the inner one: the marker at the edge of one eye only (2026-10-24, turned away from
@@ -573,11 +573,11 @@ void CollectMappin(void* controller,const void* position) {
     CVR_DIAGNOSTIC(CyberpunkVR_WorldMarkerMappinStages[5].fetch_add(1,std::memory_order_relaxed));
     if(valid) CVR_DIAGNOSTIC(CyberpunkVR_WorldMarkerMappinStages[6].fetch_add(1,std::memory_order_relaxed));
 }
-// THE MARKER'S MARGIN UNROUNDED. The screen-position setter (sub_14054A0F8) rounds the margin to whole design
+// THE MARKER'S MARGIN UNROUNDED. The screen-position setter (sub_14309CCB0) rounds the margin to whole design
 // units -- 1.326 canvas pixels on the 2.5 HUD -- for the live root (screen, plus a size term only under the larger
 // marker option) and the cached picture (screen + cache offset + sub_142232480's adjustment). Lifted into the world
 // from that, every marker stepped against the world by up to 0.66 px while the head moved. The exact margin goes
-// back through the same setter (sub_14054B3A4), and only where it rounds to what the game wrote.
+// back through the same setter (sub_140B0F820), and only where it rounds to what the game wrote.
 void ExactMargin(void* controller,const float* screen) {
     if(!screen || !At<uint8_t>(controller,0xE3) || !CyberpunkVR_WorldMarkerExactMargin.load(std::memory_order_relaxed) ||
        !WorldMappinController(static_cast<IScriptable*>(controller)))return;
@@ -596,7 +596,7 @@ void ExactMargin(void* controller,const float* screen) {
        std::abs(margin.left-exact[0])>.5001f || std::abs(margin.top-exact[1])>.5001f)return;
     if(margin.left==exact[0] && margin.top==exact[1])return;
     const float value[4]={exact[0],exact[1],0,0};
-    reinterpret_cast<void (*)(ink::Widget*,const float*)>(base+0x54B3A4)(widget.GetPtr(),value);
+    reinterpret_cast<void (*)(ink::Widget*,const float*)>(base+0xB0F820)(widget.GetPtr(),value);
     CVR_DIAGNOSTIC(CyberpunkVR_WorldMarkerExactMargins.fetch_add(1,std::memory_order_relaxed));
 }
 uintptr_t MappinPosition(void* controller,void* position) {
@@ -636,7 +636,7 @@ void Projection(void* projection,void* view,void* size,float worldScale) {
     // and the port repeated it; 2.5 moved it into this function (projection, out, view, worldScale),
     // which also refreshes +104 with the distance the update just stored.
     using WorldFn=float* (*)(void*,float*,void*,float);
-    reinterpret_cast<WorldFn>(base+0x2142700)(projection,world,view,worldScale);
+    reinterpret_cast<WorldFn>(base+0x1A408A0)(projection,world,view,worldScale);
     ProbeView(1,root.GetPtr(),view,world,static_cast<const float*>(size),&At<float>(projection,272));
     const auto source=CaptureSource(view,static_cast<const float*>(size));
     Remember(root,world,true,false,false,false,&source);
@@ -934,7 +934,7 @@ void Text(void* record,void* context,void* batchData) {
     textAnchor=previousAnchor;
 }
 
-// The quad emitter's vertex transform (sub_14028A6D0, from sub_14028A064 only) rounds each vertex to the canvas
+// The quad emitter's vertex transform (sub_14028A6D0, from sub_140AF5F80 only) rounds each vertex to the canvas
 // pixel when the batch snaps. Not for a marker that is lifted into the world: there the pixel is no grid.
 using SnapFn=void (*)(void*,float*,float*,float*,char);
 SnapFn originalSnap{};
@@ -1022,7 +1022,7 @@ float EngineEyeParallax(int eye,const cvr::projection::ViewWindow& window) {
 
 bool InstallTextCall() {
     // The text record's geometry publication: movups [rbx+10],xmm7 (its colour), then the call that
-    // publishes rbx (2.5 Text, sub_1422F63D0). 2.31 published through `lea rcx,[rbx+1F8]` + call, and
+    // publishes rbx (2.5 Text, sub_143929050). 2.31 published through `lea rcx,[rbx+1F8]` + call, and
     // the port replaced that LEA; 2.5 passes the geometry itself (mov rcx,rbx), so there is no 7-byte
     // instruction left to take. The call's own target is redirected instead: the thunk tags the
     // geometry and tail-jumps to the publication, which sees the native return address it always had.
@@ -1054,19 +1054,19 @@ bool InstallTextCall() {
 bool Install() {
     struct Hook { uintptr_t rva; const char* bytes; size_t size; void* detour; void** original; };
     const Hook hooks[]={
-        {0x548FC4,"\x48\x8b\xc4\x48\x89\x58\x08\x55\x56\x57\x41\x54\x41\x55\x41\x56",16,reinterpret_cast<void*>(&MappinUpdate),reinterpret_cast<void**>(&originalMappinUpdate)},
-        {0x54A0F8,"\x48\x89\x5c\x24\x10\x48\x89\x7c\x24\x20\x55\x48\x8b\xec",14,reinterpret_cast<void*>(&MappinPosition),reinterpret_cast<void**>(&originalMappinPosition)},
-        {0x2A4B18,"\x48\x8b\xc4\x48\x89\x58\x10\x48\x89\x70\x18\x57\x48\x83\xec",15,reinterpret_cast<void*>(&Projection),reinterpret_cast<void**>(&originalProjection)},
-        {0x27F26C,"\x48\x8b\xc4\x48\x89\x58\x08\x48\x89\x70\x10\x48\x89\x78\x18",15,reinterpret_cast<void*>(&Paint),reinterpret_cast<void**>(&originalPaint)},
-        {0x28894C,"\x48\x8b\xc4\x48\x89\x58\x10\x48\x89\x68\x18\x48\x89\x70\x20",15,reinterpret_cast<void*>(&Allocate),reinterpret_cast<void**>(&originalAllocate)},
-        {0x28A064,"\x48\x8b\xc4\x48\x89\x58\x08\x4c\x89\x40\x18\x48\x89\x50\x10",15,reinterpret_cast<void*>(&Quad),reinterpret_cast<void**>(&originalQuad)},
-        {0x28A774,"\x48\x8b\xc4\x48\x89\x58\x18\x48\x89\x48\x08\x55\x56\x57",14,reinterpret_cast<void*>(&Triangles),reinterpret_cast<void**>(&originalTriangles)},
-        {0x22F63D0,"\x48\x8b\xc4\x53\x55\x56\x48\x81\xec\xd0\x00\x00\x00",13,reinterpret_cast<void*>(&Text),reinterpret_cast<void**>(&originalText)},
-        {0x1F4490,"\x48\x8b\xc4\x48\x89\x58\x08\x48\x89\x70\x10\x48\x89\x78\x20",15,reinterpret_cast<void*>(&Composite),reinterpret_cast<void**>(&originalComposite)},
+        {0x309E590,"\x48\x8b\xc4\x48\x89\x58\x08\x55\x56\x57\x41\x54\x41\x55\x41\x56",16,reinterpret_cast<void*>(&MappinUpdate),reinterpret_cast<void**>(&originalMappinUpdate)},
+        {0x309CCB0,"\x48\x89\x5c\x24\x10\x48\x89\x7c\x24\x20\x55\x48\x8b\xec",14,reinterpret_cast<void*>(&MappinPosition),reinterpret_cast<void**>(&originalMappinPosition)},
+        {0x1A40A50,"\x48\x8b\xc4\x48\x89\x58\x10\x48\x89\x70\x18\x57\x48\x83\xec",15,reinterpret_cast<void*>(&Projection),reinterpret_cast<void**>(&originalProjection)},
+        {0xB0A280,"\x48\x8b\xc4\x48\x89\x58\x08\x48\x89\x70\x10\x48\x89\x78\x18",15,reinterpret_cast<void*>(&Paint),reinterpret_cast<void**>(&originalPaint)},
+        {0xA617C0,"\x48\x8b\xc4\x48\x89\x58\x10\x48\x89\x68\x18\x48\x89\x70\x20",15,reinterpret_cast<void*>(&Allocate),reinterpret_cast<void**>(&originalAllocate)},
+        {0xAF5F80,"\x48\x8b\xc4\x48\x89\x58\x08\x4c\x89\x40\x18\x48\x89\x50\x10",15,reinterpret_cast<void*>(&Quad),reinterpret_cast<void**>(&originalQuad)},
+        {0xAF6A60,"\x48\x8b\xc4\x48\x89\x58\x18\x48\x89\x48\x08\x55\x56\x57",14,reinterpret_cast<void*>(&Triangles),reinterpret_cast<void**>(&originalTriangles)},
+        {0x3929050,"\x48\x8b\xc4\x53\x55\x56\x48\x81\xec\xd0\x00\x00\x00",13,reinterpret_cast<void*>(&Text),reinterpret_cast<void**>(&originalText)},
+        {0xAF76C0,"\x48\x8b\xc4\x48\x89\x58\x08\x48\x89\x70\x10\x48\x89\x78\x20",15,reinterpret_cast<void*>(&Composite),reinterpret_cast<void**>(&originalComposite)},
         {0x28A6D0,"\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xec\x30",15,reinterpret_cast<void*>(&QuadSnap),reinterpret_cast<void**>(&originalSnap)},
-        {0x54A0B4,"\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x20\x48\x8b\xf9",13,reinterpret_cast<void*>(&ShouldClamp),reinterpret_cast<void**>(&originalShouldClamp)},
+        {0x309D240,"\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x20\x48\x8b\xf9",13,reinterpret_cast<void*>(&ShouldClamp),reinterpret_cast<void**>(&originalShouldClamp)},
     };
-    // A function another module already detoured (RedHotTools hooks the ink paint, 0x27F26C) starts with its
+    // A function another module already detoured (RedHotTools hooks the ink paint, 0xB0A280) starts with its
     // 5-byte jmp and keeps the rest of the prologue; MinHook relocates that jmp into the trampoline, so the
     // port chains in front of it instead of leaving the markers native.
     for(const auto& h:hooks) {

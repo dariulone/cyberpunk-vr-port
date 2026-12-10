@@ -40,12 +40,12 @@ use crate::declared_moved_exports as declared;
 use crate::used_moved_exports as used;
 
 /// RenderShadowCascade's work (include/Stereo/EngineRvas.hpp).
-const CASCADE_NODE_RVA: u32 = 0x4E_DFE0;
+const CASCADE_NODE_RVA: u32 = 0x355_4200;
 /// ClearShadowCascades' work.
-const CASCADE_CLEAR_NODE_RVA: u32 = 0x22A_3F80;
+const CASCADE_CLEAR_NODE_RVA: u32 = 0x355_3FE0;
 /// include/Stereo/StereoInternal.hpp.
-const CLUSTERED_LIGHTS_CULL_RVA: u32 = 0x41_0F1C;
-const RENDER_LIGHT_BUFFERS_RVA: u32 = 0x41_1B94;
+const CLUSTERED_LIGHTS_CULL_RVA: u32 = 0x33F_7230;
+const RENDER_LIGHT_BUFFERS_RVA: u32 = 0x357_2360;
 const LIGHT_SNAP_MAX: u64 = 64 * 1024;
 /// hidden_area::shaders::Kind.
 const KIND_DISPATCH: u32 = 1;
@@ -251,7 +251,7 @@ const COST_SIDE1: u32 = 0x20;
 const COST_LEFT_HALF: u32 = 0x40;
 const COST_RIGHT_HALF: u32 = 0x80;
 const COST_KNOWN: u32 = COST_ACTION_MASK | COST_SIDE0 | COST_SIDE1 | COST_LEFT_HALF | COST_RIGHT_HALF;
-const RENDER_ELEMENTS_NODE: u32 = 0x33_DDA4;
+const RENDER_ELEMENTS_NODE: u32 = 0x33F_76D0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CostAction {
     Forward,
@@ -548,6 +548,14 @@ pub unsafe extern "system" fn draw_instanced(list: List, vertices: u32, instance
         let single = [vertices, instances, start_vertex, start_instance, 0];
         if action != CostAction::Skip && !cvr_lh_single_pass(2, list, node as u64, 1, single.as_ptr().cast()) {
             let _cost = CostScissor::new(list, e, action);
+            let _lights_vrs = crate::rate_foveation::begin_lights_draw(
+                list,
+                node,
+                vertices,
+                instances,
+                e.head[head::SHADING_RATE],
+                e.head[head::SHADING_IMAGE],
+            );
             cvr_scene_profile_draw_begin(list);
             original(list, vertices, instances, start_vertex, start_instance);
             cvr_scene_profile_draw_end(list);

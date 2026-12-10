@@ -124,6 +124,8 @@ struct State {
     /// the fingers on the handle's grasp: how far (0 tracking .. 1 the grasp) and where they are going
     grasp: [f64; 2],
     grasp_want: [f64; 2],
+    /// clear() has run and no frame since: it is not run again (its natives each frame on foot in a menu or a car).
+    was_cleared: bool,
 }
 /// THE FINGERS CLOSE ON THE HANDLE while the hand is held on it: the grasp solver's box (as the holsters' grip) across
 /// the palm -- a door handle's bar, 2 cm deep, 2.4 cm high, 11 cm long -- eased in over 0.1 s and out over 0.18 s.
@@ -168,10 +170,23 @@ fn paused(pl: &Handle) -> bool {
     if rh.is_null() || r::b(&rh, "IsPreGame", &[]) || r::b(&rh, "IsGamePaused", &[]) || shared(81) > 0.5 {
         return true;
     }
-    if super::blade::psm_int(pl, "SceneTier").is_none_or(|t| t >= 3.0) {
+    if scene_tier(pl).is_none_or(|t| t >= 3) {
         return true;
     }
     false
+}
+/// The PlayerStateMachine's SceneTier from the player's cached board; None when it cannot be read.
+fn scene_tier(pl: &Handle) -> Option<i32> {
+    let board = super::boards::psm_board(pl).ok().filter(|b| !b.is_null())?;
+    super::boards::get::<i32>(&board, "GetInt", super::boards::cached_field("PlayerStateMachine", "SceneTier").ok()?).ok()
+}
+/// Mounted to a vehicle: the plugin's flag first, the game asked only when it says no.
+fn mounted(pl: &Handle) -> bool {
+    // SAFETY: a read of the plugin's flag.
+    if unsafe { core::ptr::read_volatile(&raw const cvr_rig::vrik::env::g_isInVehicle) } {
+        return true;
+    }
+    super::lobby_rtti::static_call("VehicleComponent", "IsMountedToVehicle", &[A::P((&rt::game() as *const crate::script_call::GameInstance).cast()), A::H(pl)]).is_some_and(|o| Val::of(&o).bool())
 }
 /// A hand that may take a panel: tracked, fists or nothing (or Gorilla Arms) in its weapon slot, carrying no body.
 fn free(pl: &Handle, side: usize) -> bool {
@@ -781,10 +796,11 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
     let s = g.get_or_insert_with(State::default);
     let pl = super::belt::player();
-    if paused(&pl) || r::b(&pl, "IsDead", &[]) || super::lobby_rtti::static_call("VehicleComponent", "IsMountedToVehicle", &[A::P((&rt::game() as *const crate::script_call::GameInstance).cast()), A::H(&pl)]).is_some_and(|o| Val::of(&o).bool()) {
+    if paused(&pl) || r::b(&pl, "IsDead", &[]) || mounted(&pl) {
         clear(s);
         return;
     }
+    s.was_cleared = false;
     frame(s, &pl, dt.clamp(0.0, 0.1));
     let summary: Vec<(i32, f32, f32, bool, bool)> = s
         .panels
@@ -795,6 +811,9 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     self_test(&pl, &summary);
 }
 fn clear(s: &mut State) {
+    if std::mem::replace(&mut s.was_cleared, true) {
+        return;
+    }
     for side in 0..2 {
         s.hands[side] = Hand::default();
         s.next_scan[side] = 0.0;

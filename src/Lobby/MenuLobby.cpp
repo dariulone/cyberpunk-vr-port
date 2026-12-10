@@ -78,19 +78,19 @@ __declspec(dllexport) std::atomic<uint32_t> CyberpunkVR_LobbyInputCount{0};
 // The C++ build's lobby; the Rust build's is rust/crates/cvr-render/src/menu_lobby.rs.
 namespace cvr::lobby {
 namespace {
-constexpr uintptr_t kRuntimeUiVtable = 0x361FC10;  // worlduiRuntimeSystemUI
+constexpr uintptr_t kRuntimeUiVtable = 0x46D4AE0;  // worlduiRuntimeSystemUI
 constexpr size_t kRuntimeUi = 0x48;                // gameuiGameSystemUI -> the world's worlduiRuntimeSystemUI
 constexpr size_t kRenderBehindMenus = 0x264;       // written by SetRenderGameInBackground (sub_142E06DC0)
 // The frame graph's resource table (Framegen/NativeInputs.cpp Describe): physical handle -> ID3D12Resource.
-constexpr uintptr_t kResourcePool = 0x3BCDCA8;
+constexpr uintptr_t kResourcePool = 0x4FD3DB8;
 constexpr size_t kPoolResources = 0x2F1D8, kPoolStride = 0xB0;
 // inkWorldLayer (its vtable) and inkLayer::active (the flag Stereo/EngineStereo.cpp reads on the loading layer).
-constexpr uintptr_t kWorldLayerVtable = 0x3165E28;
+constexpr uintptr_t kWorldLayerVtable = 0x44FE268;
 constexpr size_t kLayerActive = 0xB0;
 // The local player's input (sub_140732BE4): gameIPlayerManager's local player (its virtual at +0x200) holds it at
 // +0x10. Its virtuals, each taking the object's own lock: +0xD0 gameplay input on, +0xD8 switch it, +0x98 the UI
 // input context on top (a CName, written to the out argument), +0xE8 replace that context.
-constexpr uintptr_t kPlayerInputVtable = 0x3077280;
+constexpr uintptr_t kPlayerInputVtable = 0x49EF398;
 constexpr size_t kLocalPlayer = 0x200, kPlayerInput = 0x10;
 constexpr size_t kGameInputOn = 0xD0, kSetGameInputOn = 0xD8, kUiContext = 0x98, kSetUiContext = 0xE8;
 // r6\config\inputContexts.xml: the main menu's UI context, and the empty one the pre-game menu leaves behind when it
@@ -161,7 +161,7 @@ bool Suspended() { return g_suspended.load(std::memory_order_relaxed); }
 
 namespace {
 // THE WORLD'S SCREENS IN THE MAIN MENU. Every in-world screen -- the VR lobby's among them -- is a WorldWidgetComponent
-// the world layer spawns and draws (sub_140607414 ticks it). The main menu leaves that layer inactive: it ticks, its
+// the world layer spawns and draws (sub_140AB8780 ticks it). The main menu leaves that layer inactive: it ticks, its
 // components are registered and asked to spawn, and none ever gets its widget (2026-10-27, live: the lobby screen's
 // root stayed null until +0xB0 was set, then it spawned within a frame and drew). While the lobby is up the layer is
 // switched on. Handed back only while the main menu is still up (the lobby switched off); leaving the main menu for
@@ -293,7 +293,7 @@ void HoldMenuLayer(bool active) {
 }
 
 // THE LOBBY HAS ITS OWN SOUND, NOT THE MAIN MENU'S. Entering the main menu the game starts its music and its
-// ambience at once, from its menu music object (sub_14155D3F8, once per menu, the flag +0x91:
+// ambience at once, from its menu music object (sub_1409FAD60, once per menu, the flag +0x91:
 // mus_game_menus_00_title_screen_START, mus_game_menus_01_main_menu, ui_main_menu_loop_start on its "default"
 // emitter) -- while the headset is still dark, then under the intro's legal notice, as if the loading screen had a
 // sound (2026-10-30: the game's audio session silent through the boot's loading screen, at -25 dB peak from the main
@@ -345,8 +345,8 @@ int64_t __fastcall Detour_WorldLayerTick(void* layer, void* tick, void* jobs) {
     return g_origWorldLayerTick(layer, tick, jobs);
 }
 }  // namespace
-CVR_DETOUR("[lobby] world layer tick sub_140607414", 0x607414, Detour_WorldLayerTick, g_origWorldLayerTick)
-CVR_DETOUR("[lobby] main menu music sub_14155D3F8", 0x155D3F8, Detour_MenuMusic, g_origMenuMusic)
+CVR_DETOUR("[lobby] world layer tick sub_140AB8780", 0xAB8780, Detour_WorldLayerTick, g_origWorldLayerTick)
+CVR_DETOUR("[lobby] main menu music sub_1409FAD60", 0x9FAD60, Detour_MenuMusic, g_origMenuMusic)
 
 bool HoldsRender(const void* runtimeUi) {
     return g_forced && runtimeUi && Active() && runtimeUi == RuntimeUi();
@@ -454,9 +454,9 @@ void Tick() {
 //   row 1 = uiFactor, uiPassthroughFactor, mainRenderFactor, blurredRenderFactor; row 2.x = backgroundTextureFactor;
 //   rows 4-8 = the grading the HUD composite also carries (Stereo/Grading.cpp); rows 10, 15, 17 and 21 hold
 //   integers; row 16.zw = the target's width and height.
-// THE BLOCK IS THE COMPOSITION NODE'S LOCALS (IDA 2.5, 2026-11-09). sub_14033E388 builds it in its own stack frame --
+// THE BLOCK IS THE COMPOSITION NODE'S LOCALS (IDA 2.5, 2026-11-09). sub_143598050 builds it in its own stack frame --
 // rows 0-9 by sub_1422AE510/sub_140B52AB0, rows 10-21 field by field -- and uploads 0x1B0 bytes from there
-// (sub_14041A780). Rows 22-26 are written only with render feature 30 (lights for the UI), never in the main menu: they
+// (sub_143901BB0). Rows 22-26 are written only with render feature 30 (lights for the UI), never in the main menu: they
 // are whatever the stack held. The test used to call them a repeat of rows 4-8, and they were, by the stack's chance
 // alone: the Rust build's frames left other words there and every main-menu block was turned away (the backdrop stayed,
 // the world never shown). So the block is the composition's when it is uploaded under that node.
@@ -466,7 +466,7 @@ void Tick() {
 // block holds: real weights, a whole-pixel target, the composition node and real grading.
 // 0 = a composition block, else what it failed: 2 weights, 3 target size, 4 not the composition node, 5 grading values
 // (CyberpunkVR_LobbyComposeStats indices).
-constexpr uintptr_t kCompositionNode = 0x33E388;  // sub_14033E388
+constexpr uintptr_t kCompositionNode = 0x3598050;  // sub_143598050
 static int CompositionBlock(const float* b) {
     const auto weight = [](float v) { return v == 0.0f || (v >= 1e-3f && v <= 1.0f); };
     for (const int i : {1 * 4 + 0, 1 * 4 + 1, 1 * 4 + 2, 1 * 4 + 3, 2 * 4 + 0})

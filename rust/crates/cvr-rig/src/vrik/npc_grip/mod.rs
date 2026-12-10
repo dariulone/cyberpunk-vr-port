@@ -1605,7 +1605,7 @@ pub fn pose_completed(descriptor: usize, before_model_conversion: bool) {
     }
     apply(descriptor);
 }
-/// NpcArmGripObjectUpdated: CP2077 2.5's AnimatedObject update (exe+0x1B3E00) runs its linked graph controllers before
+/// NpcArmGripObjectUpdated: CP2077 2.5's AnimatedObject update (exe+0x38A6360) runs its linked graph controllers before
 /// returning. Each controller's pose-copy call is only an intermediate result. The instance owns the completed
 /// descriptor here.
 pub fn object_updated(object: usize) {

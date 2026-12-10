@@ -260,27 +260,27 @@ void prof_node_add(uintptr_t work, int64_t dt, int64_t self, bool vrcam) {
     }
 }
 #endif
-// SceneDrv (sub_140332D5C) is the SINGLE work-fn behind ALL scene-geometry passes; the pass
+// SceneDrv (sub_1435160B0) is the SINGLE work-fn behind ALL scene-geometry passes; the pass
 // id is the rtId byte at exec-ctx+0x38. CAUTION: rtId is NOT a stable pass identity -- the
 // graph builder hands out the NEXT SEQUENTIAL index per top-level pass scope
-// (sub_1408E926C opens, sub_141321968 closes), so one pass added or skipped earlier
+// (sub_143516CC0 opens, sub_141321968 closes), so one pass added or skipped earlier
 // RENUMBERS the whole tail. MAIN and VRCAM therefore disagree on numbering (a constant
 // shift of 3 in the tail was observed), and comparing views by rtId NUMBER produces phantom
 // "view-only passes". Passes must be matched by CONTENT instead -- hence the pair table below.
 #if !CVR_RUST_VRIK
-const uint32_t SCENE_DRIVER_WORK_RVA = 0x332D5C;
+const uint32_t SCENE_DRIVER_WORK_RVA = 0x35160B0;
 #endif
 
 // ---- HUD IN THE SECOND EYE ------------------------------------------------------------------
 //
-// CRenderNode_DrawHUD (work sub_14033E388) opens with a per-view capability test, not with
+// CRenderNode_DrawHUD (work sub_143598050) opens with a per-view capability test, not with
 // anything HUD-specific:
 //
 //     cmp  [rdx+18h], rsi        ; no view ctx at all ->
 //     jz   draw                  ;   draw unconditionally
 //     cmp  [rdx+20h], rsi
 //     jz   draw
-//     lea  rdx, word_143C1C8A0   ; the feature descriptor this node requires
+//     lea  rdx, word_1454A4C00   ; the feature descriptor this node requires
 //     call sub_14021BE28         ; does THIS view have those bits?
 //     test al, al
 //     jz   epilogue              ; <- no: return without drawing
@@ -307,8 +307,8 @@ const uint32_t SCENE_DRIVER_WORK_RVA = 0x332D5C;
 // So the composite that would put a HUD surface on screen is present; only the node that DRAWS
 // the HUD is being refused.
 #if !CVR_RUST_VRIK
-const uint32_t DRAWHUD_WORK_RVA        = 0x33E388;   // CRenderNode_DrawHUD
-const uintptr_t VIEW_FEATURE_CHECK_RVA = 0x5D8D48;   // sub_1405D8D48 (2.31 sub_14021BE28): mask at ctx+0x2688 (2.31: +0x18A0)
+const uint32_t DRAWHUD_WORK_RVA        = 0x3598050;   // CRenderNode_DrawHUD
+const uintptr_t VIEW_FEATURE_CHECK_RVA = 0x34008A0;   // sub_1434008A0 (2.31 sub_14021BE28): mask at ctx+0x2688 (2.31: +0x18A0)
 #endif
 
 // OFF -- forcing the gate CRASHES, and that is the useful result.
@@ -396,7 +396,7 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugHudBlockLent    = 0;
 // The capability test compares a 32-qword requirement descriptor against the view's own 32-qword
 // bitmask, and refuses when the view does not contain every required bit:
 //
-//     required = word_143C1C8A0 + 8      (the descriptor's payload starts one qword in)
+//     required = word_1454A4C00 + 8      (the descriptor's payload starts one qword in)
 //     viewBits = ctx + 6304              (= view + 0x18A0)
 //     for i in 0..31: if ((required[i] & viewBits[i]) != required[i]) -> refuse
 //
@@ -409,7 +409,7 @@ extern "C" __declspec(dllexport) uint64_t CyberpunkVR_DebugHudBlockLent    = 0;
 // created -- early enough that the engine allocates the HUD state itself, which is the whole
 // difference between this and the override that crashed.
 #if !CVR_RUST_VRIK
-const uintptr_t HUD_REQUIRED_MASK_RVA = 0x3C1C8A0;   // word_143C1C8A0
+const uintptr_t HUD_REQUIRED_MASK_RVA = 0x54A4C00;   // word_1454A4C00
 #endif
 #if CVR_RUST_VRIK
 #else
@@ -465,9 +465,9 @@ ProfPass g_prof_scenepass[256];   // full 0..255: 0xFF is a legitimate rtId valu
 // (rtId, work-fn) pair table: which NAMED nodes ran under which pass, per view. This is what
 // makes the pass list comparable across views without knowing a pass name at all -- a pass is
 // identified by the multiset of nodes inside it.
-// ctx+0x38 is safe as the key: both ctx ctors (sub_1401ECBA0/sub_14040AFD0) init it to 0xFF,
+// ctx+0x38 is safe as the key: both ctx ctors (sub_1401ECBA0/sub_14352FF00) init it to 0xFF,
 // sub_14040B10C sets it from the node descriptor right before the runner dispatches, the
-// copy-ctor sub_140333374 propagates it, and the driver never writes any ctx field -- so it is
+// copy-ctor sub_1433F1F70 propagates it, and the driver never writes any ctx field -- so it is
 // constant for a whole pass and inherited by children. Keying on it beats a thread-local
 // "enclosing pass" stack, because job-batched children can run on a worker thread at depth 0
 // while still carrying the correct inherited rtId.
@@ -537,10 +537,10 @@ void prof_pair_add(uint8_t rtid, uint32_t rva, int64_t self, bool vrcam,
 #endif
 // Work-fn RVA -> CRenderNode name, generated from the project's own RE census
 // (engine_re/dumps/nodes/nodes_index.md, 163 nodes). This REPLACES the old hand-written
-// switch, several entries of which were wrong guesses: +0x5AA54C was labelled
-// "ShadowCascades?" but is RenderRainMap, +0x425AA0 "ShadowFamily?" is
-// PrepareScreenSpaceWaterDepth, +0xB50EC8 "AsyncRenderJob" is FlushTextureGrabs, and
-// +0x557204 "RasterTonemap" is ApplyTXAA. Table is sorted by RVA -> binary search.
+// switch, several entries of which were wrong guesses: +0x3588FE0 was labelled
+// "ShadowCascades?" but is RenderRainMap, +0x35762A0 "ShadowFamily?" is
+// PrepareScreenSpaceWaterDepth, +0x33F7050 "AsyncRenderJob" is FlushTextureGrabs, and
+// +0x33EC690 "RasterTonemap" is ApplyTXAA. Table is sorted by RVA -> binary search.
 #if CVR_RUST_VRIK
 #else
 #include "NodeNames.inc"

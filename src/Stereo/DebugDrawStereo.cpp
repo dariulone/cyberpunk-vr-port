@@ -1,16 +1,16 @@
 // DebugDrawStereo -- the engine's debug fragments (Debug Draw's shapes, externals/cp2077_debug_draw) drawn per eye.
 //
 // THE NODE IS NOT STEREO-AWARE. Debug Draw adds CRenderNode_RenderDebugFragments to the main render graph (after
-// ApplyFXAA, at render resolution; its "kind 0"). The node's work (sub_142EA16B4) sets one viewport over the whole
-// target (sub_1403DECAC -> sub_140333A44), binds one camera (sub_140297904(ctx, camera copy, w, h, 0, 1, 3)) and
-// draws its fragment lists (sub_14229D450). Under engine stereo the target holds both eyes side by side, so a shape
+// ApplyFXAA, at render resolution; its "kind 0"). The node's work (sub_14354EB90) sets one viewport over the whole
+// target (sub_1403DECAC -> sub_143900590), binds one camera (sub_140297904(ctx, camera copy, w, h, 0, 1, 3)) and
+// draws its fragment lists (sub_1434EEE80). Under engine stereo the target holds both eyes side by side, so a shape
 // came out once across the pair, cut at the seam, seen from the centre camera.
 //
 // WHAT A STEREO-AWARE NODE DOES INSTEAD (sub_1422A1050, DecoupledParticleLighting, eye 1 then 2 under feature 98):
 // it binds the eye's camera -- sub_14206EE80(camera, eye): with camera+921 bit 0 set, the eye cameras at camera+976
 // (left) and +984 (right) -- through the same sub_140297904, with the full frame size. Those eye cameras carry the
 // port's own per-eye projection (Stereo/AsymProjection.cpp writes the eye views' input blocks they are built from).
-// The node's camera is a stack copy (sub_1402130D0), and that copy clones both eye cameras, so they are there.
+// The node's camera is a stack copy (sub_1405E2FE0), and that copy clones both eye cameras, so they are there.
 //
 // SO EACH LIST IS DRAWN TWICE. While this node runs (thread-local, the node's own thread), the viewport and the camera
 // it sets are recorded on their way through; at each list draw the left eye gets the left half of that viewport and
@@ -41,11 +41,11 @@ __declspec(dllexport) uint32_t CyberpunkVR_DebugDrawStereoLists = 0;
 namespace cvr::detail {
 namespace {
 
-constexpr uintptr_t DEBUG_FRAGMENTS_WORK_RVA = 0x2EA16B4;  // CRenderNode_RenderDebugFragments work (vtable slot 2)
-constexpr uintptr_t SET_VIEWPORT_RVA = 0x333A44;           // sub_140333A44(viewport): viewport and scissor
+constexpr uintptr_t DEBUG_FRAGMENTS_WORK_RVA = 0x354EB90;  // CRenderNode_RenderDebugFragments work (vtable slot 2)
+constexpr uintptr_t SET_VIEWPORT_RVA = 0x3900590;           // sub_143900590(viewport): viewport and scissor
 constexpr uintptr_t BIND_CAMERA_RVA = 0x297904;            // sub_140297904(ctx, camera, w, h, block, a6, slot)
-constexpr uintptr_t DRAW_FRAGMENT_LIST_RVA = 0x229D450;    // sub_14229D450(drawer, draw ctx, list, a4, a5)
-constexpr uintptr_t FEATURE_BIT_RVA = 0x33E358;            // sub_14033E358(ctx, bit); 98 = engine stereo this frame
+constexpr uintptr_t DRAW_FRAGMENT_LIST_RVA = 0x34EEE80;    // sub_1434EEE80(drawer, draw ctx, list, a4, a5)
+constexpr uintptr_t FEATURE_BIT_RVA = 0x33E75A0;            // sub_1433E75A0(ctx, bit); 98 = engine stereo this frame
 constexpr int kStereoFeature = 98;
 constexpr size_t kCameraStereoFlags = 921;   // bit 0: the camera has eye cameras
 constexpr size_t kCameraLeft = 976, kCameraRight = 984;
@@ -145,11 +145,11 @@ __int64 __fastcall Detour_DrawFragmentList(void* drawer, void* drawCtx, uint64_t
 
 }  // namespace
 
-CVR_DETOUR("[debugdraw-stereo] debug fragments work sub_142EA16B4", DEBUG_FRAGMENTS_WORK_RVA, Detour_DebugFragmentsWork,
+CVR_DETOUR("[debugdraw-stereo] debug fragments work sub_14354EB90", DEBUG_FRAGMENTS_WORK_RVA, Detour_DebugFragmentsWork,
            g_orig_work)
-CVR_DETOUR("[debugdraw-stereo] set viewport sub_140333A44", SET_VIEWPORT_RVA, Detour_SetViewport, g_orig_set_viewport)
+CVR_DETOUR("[debugdraw-stereo] set viewport sub_143900590", SET_VIEWPORT_RVA, Detour_SetViewport, g_orig_set_viewport)
 CVR_DETOUR("[debugdraw-stereo] bind camera sub_140297904", BIND_CAMERA_RVA, Detour_BindCamera, g_orig_bind_camera)
-CVR_DETOUR("[debugdraw-stereo] draw fragment list sub_14229D450", DRAW_FRAGMENT_LIST_RVA, Detour_DrawFragmentList,
+CVR_DETOUR("[debugdraw-stereo] draw fragment list sub_1434EEE80", DRAW_FRAGMENT_LIST_RVA, Detour_DrawFragmentList,
            g_orig_draw_list)
 
 }  // namespace cvr::detail

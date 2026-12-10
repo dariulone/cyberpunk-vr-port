@@ -35,6 +35,7 @@ core::arch::global_asm!(
     "    movdqu [rsp+0x90], xmm3",
     "    movdqu [rsp+0x0A0], xmm4",
     "    movdqu [rsp+0x0B0], xmm5",
+    "    mov rcx, rsi",
     "    call CvrWorldMarkerTextTag",
     "    movdqu xmm0, [rsp+0x60]",
     "    movdqu xmm1, [rsp+0x70]",
@@ -53,6 +54,7 @@ core::arch::global_asm!(
     "    mov r11, [rsp+0x50]",
     "    lea rsp, [rbp+0x0C0]",
     "    pop rbp",
-    "    jmp qword ptr [rip + CvrWorldMarkerTextPublishTarget]",
+    "    mov rax, [rcx+0x40]",
+    "    jmp qword ptr [rax]",
     ".seh_endproc",
 );

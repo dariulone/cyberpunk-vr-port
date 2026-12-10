@@ -32,7 +32,6 @@ extern "C" fn heartbeat(_: *mut c_void) {
 }
 /// OpenXRManager::FrameThreadMain: one cycle with the manager's objects.
 pub fn frame_thread_main() -> u32 {
-    cvr_host::name_this_thread("CVR XR frame loop");
     let mut host = FrameHost {
         ctx: core::ptr::null_mut(),
         verbose: &raw const g_verboseLog,

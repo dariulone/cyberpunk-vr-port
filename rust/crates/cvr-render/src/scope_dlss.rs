@@ -33,9 +33,9 @@ const TOKEN: usize = 0x4A8;
 const FG_AVAILABLE: usize = 0x43B;
 const REFLEX_AVAILABLE: usize = 0x43C;
 
-const DLSS_EVAL_RVA: usize = 0x228_F210;
-const RENDER_RES_RVA: usize = 0x42_5054;
-const RENDERER_GLOBAL_RVA: usize = 0x3BB_CAE8;
+const DLSS_EVAL_RVA: usize = 0x34A_79E0;
+const RENDER_RES_RVA: usize = 0x346_3a80;
+const RENDERER_GLOBAL_RVA: usize = 0x4FC_2BE0;
 const OFF_VIEWSTATE: usize = 0x4658;
 /// The scope RTT view's frame field.
 const VIEW_FRAME: usize = 0x1A0;
@@ -115,7 +115,8 @@ fn native_lock() -> *mut CRITICAL_SECTION {
         return cached as *mut CRITICAL_SECTION;
     }
     let found = (|| -> Option<usize> {
-        let site = exe_base() + DLSS_EVAL_RVA + 0x21;
+        // 2.51: lea rcx, stru_145279F20 is at +0x23 (2.5: +0x21), call EnterCriticalSection at site + 13.
+        let site = exe_base() + DLSS_EVAL_RVA + 0x23;
         let call = site + 13;
         // lea rcx, [rip+disp32] ; ... ; call [rip+disp32] -- guarded reads of the game's code
         let (b0, b1, b2): (u8, u8, u8) = (read(site)?, read(site + 1)?, read(site + 2)?);
@@ -482,21 +483,44 @@ pub unsafe extern "C" fn cvr_scope_rr_options(viewport: *const ViewportHandle, o
         result
     }
 }
-/// RrOptionsSiteMatches: the CP2.5 native wrapper of slDLSSDSetOptions (its feature-1001 import verified).
+/// 2.51 inlined slDLSSDSetOptions (0x22902D0) into sub_1434A79E0; it resolves and calls global slot exe+0x56D3D40.
+const RR_OPTIONS_SLOT_RVA: usize = 0x56D_3D40;
+const RR_OPTIONS_LOAD_RVA: usize = 0x34A_80E2;
+
+/// RrOptionsSiteMatches: verifies sub_1434A79E0 loads the slDLSSDSetOptions pointer from exe+0x56D3D40.
 pub extern "C" fn rr_options_site_matches() -> bool {
-    const EXPECTED: [u8; 10] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20];
-    let mut bytes = [0u8; 10];
-    // a guarded read of the game's code
-    cvr_engine::code::read_bytes(exe_base() + 0x229_02D0, &mut bytes) && bytes == EXPECTED
+    const EXPECTED: [u8; 7] = [0x48, 0x8B, 0x05, 0x57, 0xBC, 0x22, 0x02];
+    let mut bytes = [0u8; 7];
+    cvr_engine::code::read_bytes(exe_base() + RR_OPTIONS_LOAD_RVA, &mut bytes) && bytes == EXPECTED
 }
-/// The RR options detour is live.
+
+/// Ensure the 2.51 global slDLSSDSetOptions function-pointer slot (exe+0x56D3D40) routes through `cvr_scope_rr_options`
+/// once the engine resolves it from Streamline.
+///
+/// # Safety
+/// `exe` is the process image base; called on the DLSS eval thread under the engine's Streamline lock.
+pub unsafe fn ensure_rr_slot_hooked(exe: usize) {
+    if exe == 0 || !rr_options_site_matches() {
+        return;
+    }
+    // SAFETY: RR_OPTIONS_SLOT_RVA is the 2.51 static pointer slot for slDLSSDSetOptions.
+    let slot = unsafe { &*((exe + RR_OPTIONS_SLOT_RVA) as *const AtomicUsize) };
+    let cur = slot.load(Acquire);
+    let hook = cvr_scope_rr_options as *const () as usize;
+    if cur != 0 && cur != hook {
+        cvr_scope_rr_options_original.store(cur, Release);
+        let _ = slot.compare_exchange(cur, hook, AcqRel, Acquire);
+    }
+}
+
+/// The RR options hook is live.
 pub fn rr_options_hooked() -> bool {
     cvr_scope_rr_options_original.load(Acquire) != 0
 }
 
 // ---- the scope's full resolution (ScopeFullResolutionReady / RenderScopeFullResolution)
 
-/// The installed CP2.5 scaler: the upscaler tests followed by the native unscaled size writes, verified beyond the
+/// The installed CP2.51 scaler: the upscaler tests followed by the native unscaled size writes, verified beyond the
 /// detoured entry (which MinHook has already patched).
 fn resolution_site_matches() -> bool {
     static MATCHES: AtomicU32 = AtomicU32::new(2);
@@ -504,17 +528,15 @@ fn resolution_site_matches() -> bool {
     if known != 2 {
         return known == 1;
     }
-    const EXPECTED: [u8; 98] = [
-        0x49, 0x8b, 0x86, 0xb8, 0x25, 0x00, 0x00, 0xa8, 0x40, 0x75, 0x57, 0x84, 0xc0, 0x78, 0x53, 0x48, 0x0f, 0xba,
-        0xe0, 0x09, 0x72, 0x4c, 0x48, 0x0f, 0xba, 0xe0, 0x08, 0x72, 0x45, 0x48, 0x0f, 0xba, 0xe0, 0x0d, 0x72, 0x3e,
-        0x48, 0x0f, 0xba, 0xe0, 0x0c, 0x72, 0x37, 0x48, 0x0f, 0xba, 0xe0, 0x0a, 0x72, 0x30, 0x48, 0x0f, 0xba, 0xe0,
-        0x0e, 0x72, 0x29, 0x48, 0x0f, 0xba, 0xe0, 0x1b, 0x72, 0x22, 0x44, 0x8b, 0x5b, 0x24, 0x45, 0x8b, 0xc3, 0x44,
-        0x8b, 0x4b, 0x20, 0x41, 0x8b, 0xf3, 0x44, 0x89, 0x5b, 0x1c, 0x41, 0x8b, 0xfb, 0x44, 0x89, 0x5b, 0x18, 0x4c,
-        0x89, 0x63, 0x30, 0xe9, 0xdc, 0x00, 0x00, 0x00,
+    const EXPECTED: [u8; 61] = [
+        0x8b, 0x83, 0xb8, 0x25, 0x00, 0x00, 0x48, 0xa9, 0xc0, 0x77, 0x00, 0x08, 0x75, 0x2f, 0x8b, 0x77, 0x20, 0x8b,
+        0xd6, 0x44, 0x8b, 0x4f, 0x24, 0x44, 0x8b, 0xfe, 0x4c, 0x89, 0x77, 0x30, 0x45, 0x8b, 0xc1, 0x89, 0x77, 0x14,
+        0x45, 0x8b, 0xd1, 0x89, 0x77, 0x10, 0x44, 0x8b, 0xf6, 0x44, 0x89, 0x4f, 0x1c, 0x45, 0x8b, 0xd9, 0x44, 0x89,
+        0x4f, 0x18, 0xe9, 0xfd, 0x00, 0x00, 0x00,
     ];
-    let mut bytes = [0u8; 98];
+    let mut bytes = [0u8; 61];
     // a guarded read of the game's code
-    let ok = cvr_engine::code::read_bytes(exe_base() + RENDER_RES_RVA + 0x569, &mut bytes) && bytes == EXPECTED;
+    let ok = cvr_engine::code::read_bytes(exe_base() + RENDER_RES_RVA + 0x69E, &mut bytes) && bytes == EXPECTED;
     if !ok {
         log!("[scope-resolution] native scaler signature mismatch; full resolution disabled\n");
     }

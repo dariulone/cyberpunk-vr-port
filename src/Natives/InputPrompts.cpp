@@ -68,14 +68,14 @@ std::string PromptPart(std::string_view part, const PromptLayout& layout) {
 namespace {
 
 // THE ICON OF A KEY, for every inkInputDisplayController (the HUD's and the menus' button hints) and the hold
-// indicators: 2.5 sub_1407885C4(mapping, {EInputKey, hold}, out, device) looks the key up in the device's table of
+// indicators: 2.5 sub_140C9F820(mapping, {EInputKey, hold}, out, device) looks the key up in the device's table of
 // engine\ink\input\input_key_icon_dictionary.json and writes the atlas part's name at out+24. The part is mapped
 // after the lookup, the way a dialogue line's is (VRPromptPart), so the key the game binds stays the key it binds
 // and only its picture is the physical button's. A device of 0 is the mapping's current one (+504); 1 is the
 // keyboard, whose keys are no hand's.
 using IconLookup = char(__fastcall*)(void* mapping, void* key, uint8_t* out, int device);
 IconLookup originalIconLookup = nullptr;
-constexpr uintptr_t kIconLookupRva = 0x7885C4;
+constexpr uintptr_t kIconLookupRva = 0xC9F820;
 
 char __fastcall IconLookup_(void* mapping, void* key, uint8_t* out, int device) {
     const char found = originalIconLookup(mapping, key, out, device);
@@ -120,11 +120,11 @@ CVR_HOOK("PromptIcons", ::cvr::hooks::Stage::Boot, 84, InstallIconLookup);
 }  // namespace
 
 // What gameuiMenuGameController.RefreshInputIcons does (2.5 sub_142DD2F98): the icon mapping's listeners told the
-// device changed (sub_140798A10, the engine's +528 being the mapping), so every icon widget looks its key up again.
+// device changed (sub_140CA0B80, the engine's +528 being the mapping), so every icon widget looks its key up again.
 // It calls them on the spot, so the caller is the main thread.
 bool RefreshPromptIcons() {
     const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    constexpr uintptr_t kNotifyRva = 0x798A10, kEngineRva = 0x3C2B390;
+    constexpr uintptr_t kNotifyRva = 0xCA0B80, kEngineRva = 0x55A4648;
     if (!cvr::game_build::Supported() || !originalIconLookup) return false;
     if (std::memcmp(reinterpret_cast<void*>(base + kNotifyRva), "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x55\x57", 12))
         return false;

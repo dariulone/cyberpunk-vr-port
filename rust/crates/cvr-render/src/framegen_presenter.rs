@@ -276,6 +276,8 @@ struct Presenter {
     cadence: Cadence,
     generator: *mut crate::framegen_generator::Generator,
     retire_generator: bool,
+    /// Disabled with everything retired (the generator reset, FSR3 released): the polls and releases are skipped.
+    idle: bool,
     pending: Frame,
     previous: Frame,
     primed: bool,
@@ -299,6 +301,7 @@ static PRESENTER: LazyLock<Mutex<Presenter>> = LazyLock::new(|| {
         cadence: Cadence::default(),
         generator: crate::framegen_generator::cvr_framegen_generator_new(),
         retire_generator: false,
+        idle: false,
         pending: Frame::default(),
         previous: Frame::default(),
         primed: false,
@@ -593,19 +596,23 @@ impl Presenter {
         gameplay: bool,
         display_period_ms: f64,
     ) -> Selection {
-        // SAFETY (whole body): the presenter's generator and the caller's live objects.
-        unsafe { crate::framegen_generator::cvr_framegen_generator_poll(self.generator) };
-        self.poll_retirement();
-        crate::fsr3::poll();
         let mut settings = Settings::default();
         core_fg::cvr_framegen_get_settings(&mut settings);
-        crate::fsr3::sync(&settings);
+        let idle = self.idle && !settings.enabled && settings.backend == self.active_backend && !self.retire_generator;
+        if !idle {
+            // SAFETY (whole body): the presenter's generator and the caller's live objects.
+            unsafe { crate::framegen_generator::cvr_framegen_generator_poll(self.generator) };
+            self.poll_retirement();
+            crate::fsr3::poll();
+            crate::fsr3::sync(&settings);
+        }
         if settings.backend != self.active_backend {
             self.reset("the backend changed");
             self.active_backend = settings.backend;
         }
-        if !crate::fsr3::is_backend(self.active_backend) || !settings.enabled {
-            crate::fsr3::release_resources();
+        let mut fsr3_released = idle;
+        if !idle && (!crate::fsr3::is_backend(self.active_backend) || !settings.enabled) {
+            fsr3_released = crate::fsr3::release_resources();
         }
         let (c, p) = (&current.identity, &self.previous.identity);
         let gap = c.native_frame.wrapping_sub(p.native_frame);
@@ -621,10 +628,22 @@ impl Presenter {
             && same_projection(&self.previous, &current);
         core_fg::cvr_framegen_on_presentation_cycle(pair_gap);
         if !settings.enabled {
-            self.reset("generation disabled");
+            if idle {
+                // reset() without the generator and FSR3: both are retired already.
+                self.reset_history("generation disabled", false);
+                if !core_fg::cvr_framegen_depth_capture_enabled() {
+                    crate::framegen_inputs::cvr_framegen_release_all_inputs();
+                }
+                if core_fg::cvr_framegen_metrics_enabled() {
+                    core_fg::cvr_framegen_set_vram(crate::framegen_inputs::cvr_framegen_input_vram());
+                }
+            } else {
+                self.reset("generation disabled");
+            }
         } else if !gameplay || (self.pending.identity.serial != 0 && self.pending.identity.origin != current.identity.origin) {
             self.pause(if gameplay { "the tracking origin changed" } else { "not gameplay (a menu or an untracked view)" }, &settings, gameplay);
         }
+        self.idle = !settings.enabled && !self.retire_generator && fsr3_released;
         if self.cadence.pending != 0 {
             return Selection {
                 frame: self.pending.clone(),

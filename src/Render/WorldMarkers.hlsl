@@ -1,7 +1,10 @@
-// The 2.5 flat ink family (engine\shader_final.cache; WorldMarkerShader.cpp lists them). CameraShaderConsts ends
-// with the eye the pass draws: 0 a one-view frame, 1 left / 2 right in the engine's own stereo frame.
+// The 2.51 flat ink family (engine\shader_final.cache; WorldMarkerShader.cpp lists them). CameraShaderConsts
+// gained a dynamic-depth float at byte 848, moving cameraEye to byte 852 (0 a one-view frame, 1 left / 2 right
+// in the engine's own stereo frame); ui_default_element / ui_text_element / ui_default_nine_slice_element merged
+// into one VS guarded by GlobalShaderConsts[32].x.
+cbuffer Global : register(b0) { float4 globalConsts[32]; int globalStereoEnabled; int3 globalPadding; };
 cbuffer Camera : register(b1) {
-    float4 camera[53]; int cameraEye; float3 markerPadding;
+    float4 camera[53]; float cameraDynamicDepth; int cameraEye; float2 markerPadding;
     float4 markerEyePosition, markerRight, markerUp, markerForward, markerProjection;
 };
 cbuffer Object : register(b5) { float4 object[7]; };
@@ -81,9 +84,9 @@ Sprite StereoSprite(Input i,float offset,bool twoEyesOnly) {
     o.position.x+=cameraEye==1 ? offset : cameraEye==0 || (twoEyesOnly && cameraEye!=2) ? 0 : -offset;
     return o;
 }
-Sprite SpriteStereoMain(Input i) { return StereoSprite(i,material[1].x!=0 ? material[1].x : material[2].x,false); }
-Sprite TextStereoMain(Input i) { return StereoSprite(i,material[2].x!=0 ? material[2].x : material[1].x,false); }
-Sprite SpriteStereoZMain(Input i) { return StereoSprite(i,material[1].z!=0 ? material[1].z : material[2].x,false); }
+Sprite SpriteStereoMain(Input i) { return StereoSprite(i,globalStereoEnabled!=0 ? material[1].x : 0,false); }
+Sprite TextStereoMain(Input i) { return SpriteStereoMain(i); }
+Sprite SpriteStereoZMain(Input i) { return SpriteStereoMain(i); }
 Sprite SpriteStereoOneMain(Input i) { return StereoSprite(i,material[1].x,true); }
 
 struct Procedural { float4 position:SV_Position; float4 uv:TEXCOORD0; float4 color:TEXCOORD1; };

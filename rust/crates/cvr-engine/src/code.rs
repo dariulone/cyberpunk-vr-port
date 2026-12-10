@@ -2,11 +2,13 @@
 //! include/Utils/MemorySafe.hpp), the expected-instruction check made before any patch, and the module scan
 //! (include/Utils/AobScanner.hpp).
 use core::ffi::c_void;
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW};
+use std::sync::OnceLock;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
-    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD,
-    PAGE_READONLY, PAGE_READWRITE,
+    VirtualAlloc, VirtualFree, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessMitigationPolicy};
 
 extern "C" {
     fn cvr_seh_copy_from(dst: *mut c_void, src: *const c_void, n: usize) -> i32;
@@ -144,6 +146,102 @@ pub fn readable_range(address: usize, len: usize) -> bool {
 pub fn image_base() -> usize {
     // SAFETY: the process image is always loaded.
     unsafe { GetModuleHandleW(core::ptr::null()) as usize }
+}
+
+/// The game executable's `[base, end)` virtual address span, read once from its PE header.
+pub fn image_range() -> (usize, usize) {
+    static RANGE: OnceLock<(usize, usize)> = OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let base = image_base();
+        if base == 0 {
+            return (0, 0);
+        }
+        let Some(dos_lfanew) = read::<u32>(base + 0x3c) else {
+            return (base, base);
+        };
+        let Some(size_of_image) = read::<u32>(base + dos_lfanew as usize + 24 + 56) else {
+            return (base, base);
+        };
+        (base, base.saturating_add(size_of_image as usize))
+    })
+}
+
+/// True if `address` lies inside the game executable's loaded PE image.
+pub fn in_image(address: usize) -> bool {
+    let (base, end) = image_range();
+    base != 0 && end > base && address >= base && address < end
+}
+
+/// True under Wine/Proton (`ntdll.dll` exports `wine_get_version`, real Windows does not).
+pub fn running_under_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        // SAFETY: ntdll is always loaded; lookup of an export by name.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// True when this process may place heap / `VirtualAlloc` allocations below 1 TiB (`0x100_0000_0000`):
+/// Windows with Bottom-Up ASLR or High-Entropy ASLR disabled (`ProcessASLRPolicy`), Wine/Proton,
+/// or any environment where an actual probe allocation lands below 1 TiB.
+pub fn low_heap_process() -> bool {
+    static LOW: OnceLock<bool> = OnceLock::new();
+    *LOW.get_or_init(|| {
+        const ONE_TIB: u64 = 0x0000_0100_0000_0000;
+        if running_under_wine() {
+            return true;
+        }
+        // PROCESS_MITIGATION_ASLR_POLICY (class 1): bit 0 = EnableBottomUpRandomization,
+        // bit 2 = EnableHighEntropy. If either is disabled, Windows allocates heaps as low as ~16-80 MiB.
+        let aslr_low = unsafe {
+            let mut flags: u32 = 0;
+            let ok = GetProcessMitigationPolicy(
+                GetCurrentProcess(),
+                1,
+                (&mut flags as *mut u32).cast(),
+                core::mem::size_of::<u32>(),
+            );
+            ok != 0 && (flags & 0x5) != 0x5
+        };
+        if aslr_low {
+            return true;
+        }
+        let probe = Box::new(0u64);
+        let heap_addr = (&*probe as *const u64) as u64;
+        drop(probe);
+        if heap_addr < ONE_TIB {
+            return true;
+        }
+        // Also probe a fresh page via VirtualAlloc in case CRT heap and VirtualAlloc use different arenas.
+        let va = unsafe { VirtualAlloc(core::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if !va.is_null() {
+            let va_addr = va as u64;
+            unsafe {
+                VirtualFree(va, 0, MEM_RELEASE);
+            }
+            if va_addr < ONE_TIB {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// True if an opaque 64-bit word looks like a user-space pointer that must not be copied verbatim across views.
+/// Keeps the zero-overhead `[1 TiB, 128 TiB)` fast path on standard Windows HEASLR, and when `low_heap_process()`
+/// is true (e.g. Bottom-Up ASLR disabled or Wine) also catches aligned mapped pointers in `[1 MiB, 1 TiB)` via `peek`
+/// without falsely flagging unmapped float/integer pairs such as `(1.0f, 0.0f) == 0x3F80_0000`.
+pub fn qword_is_pointer(q: u64) -> bool {
+    if (0x0000_0100_0000_0000..0x0000_7FFF_FFFF_FFFF).contains(&q) {
+        return true;
+    }
+    low_heap_process()
+        && (0x0000_0000_0010_0000..0x0000_0100_0000_0000).contains(&q)
+        && (q & 7) == 0
+        && peek::<u8>(q as usize).is_some()
 }
 
 /// An RVA of Cyberpunk2077.exe as an address in this process.
@@ -368,5 +466,22 @@ mod tests {
         // The PE signature is in every image.
         let p = Pattern::parse("50 45 00 00").unwrap();
         assert!(find_in_module(None, &p).is_some());
+    }
+
+    #[test]
+    fn image_range_and_pointer_detection_handle_live_heap() {
+        let (base, end) = image_range();
+        assert!(base != 0 && end > base);
+        assert!(in_image(base) && in_image(finds_in_the_test_executable as *const () as usize));
+        assert!(!in_image(0) && !in_image(end));
+
+        let live = Box::new(0x1122_3344_5566_7788u64);
+        let addr = (&*live as *const u64) as u64;
+        assert!(qword_is_pointer(addr), "live heap allocation 0x{addr:x} must be recognized as a pointer");
+        assert!(!qword_is_pointer(0));
+        assert!(!qword_is_pointer(0x1000));
+        assert!(!qword_is_pointer(0xFFFF_FFFF_FFFF_FFFF));
+        // Typical float pair (1.0f, 1.0f) lies above user-space 47-bit canonical ceiling.
+        assert!(!qword_is_pointer(0x3F80_0000_3F80_0000));
     }
 }

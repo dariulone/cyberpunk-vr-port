@@ -369,6 +369,44 @@ class Settings(unittest.TestCase):
                 vr_bench.USER_SETTINGS = saved
 
 
+class FoveatedBench(unittest.TestCase):
+    def test_validate_run_ini_guards_foveation_unless_allowed(self):
+        vr_bench.validate_run_ini({'xr_foveated_dlss': '0', 'xr_foveated_fsr': '0', 'xr_vrs': '0', 'xr_framegen': '0'})
+        with self.assertRaises(SystemExit):
+            vr_bench.validate_run_ini({'xr_foveated_dlss': '2', 'xr_vrs': '0'})
+        with self.assertRaises(SystemExit):
+            vr_bench.validate_run_ini({'xr_foveated_fsr': '2', 'xr_vrs': '0'})
+        with self.assertRaises(SystemExit):
+            vr_bench.validate_run_ini({'xr_foveated_dlss': '0', 'xr_vrs': '1'})
+        vr_bench.validate_run_ini({'xr_foveated_dlss': '2', 'xr_foveated_fsr': '2', 'xr_vrs': '2'}, allow_foveated=True)
+        with self.assertRaises(SystemExit):
+            vr_bench.validate_run_ini({'xr_framegen': '1', 'xr_foveated_dlss': '2'}, allow_foveated=True)
+
+    def test_resolve_sim_dll_prefers_env_then_local_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / 'openxr_simulator.dll'
+            self.assertIn('Desktop', str(vr_bench.resolve_sim_dll(None, local)))
+            local.write_bytes(b'dll')
+            self.assertEqual(vr_bench.resolve_sim_dll(None, local), local)
+            self.assertEqual(vr_bench.resolve_sim_dll('C:/custom/sim.dll', local), Path('C:/custom/sim.dll'))
+
+    def test_foveated_summary_line_computes_composite_ms(self):
+        report = dict(apis=[None, dict(state='Active', active=120, evaluations=120, failures=0,
+                                       peripheral_ms=0.80, foveated_ms=1.10, after_pipeline_ms=2.35, native_ms=3.90)])
+        line = vr_bench.foveated_summary_line(report)
+        self.assertIn('state=Active', line)
+        self.assertIn('periph=0.80', line)
+        self.assertIn('center=1.10', line)
+        self.assertIn('comp=0.45', line)
+        self.assertIn('total=2.35', line)
+        off_report = dict(apis=[None, dict(state='Off', active=0, evaluations=120, failures=0,
+                                           peripheral_ms=0.0, foveated_ms=0.0, after_pipeline_ms=3.90, native_ms=3.90)])
+        off_line = vr_bench.foveated_summary_line(off_report)
+        self.assertIn('state=Off', off_line)
+        self.assertIn('comp=-', off_line)
+        self.assertIsNone(vr_bench.foveated_summary_line({}))
+
+
 class Telegram(unittest.TestCase):
     def test_no_config_is_a_quiet_no_op(self):
         import telegram

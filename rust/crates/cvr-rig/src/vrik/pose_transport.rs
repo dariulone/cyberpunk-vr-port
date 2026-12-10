@@ -16,8 +16,8 @@
 use super::camera_link::HeadPose;
 use super::camera_math::{cvr_camera_desired_half_ipd, cvr_camera_world_scale};
 use super::camera_sites::{
-    site_matches, Site, BLEND, BLEND_FINALIZE, BLEND_FINALIZE_CALL, CAMERA_CLONE, DESCRIPTOR_BUILD, GENERIC_SERIALIZE, MAIN_READ, RENDER_BUILD,
-    RENDER_CALL, RTT_BUILD, RTT_DESCRIPTOR_CALL, RTT_REFRESH, SERIALIZE, SETUP_COPY, SETUP_DEFAULT,
+    site_matches, Site, BLEND, BLEND_FINALIZE_INLINE, CAMERA_CLONE, DESCRIPTOR_BUILD, GENERIC_SERIALIZE, MAIN_READ, RENDER_BUILD,
+    RENDER_CALL, RTT_BUILD, RTT_DESCRIPTOR_CALL, RTT_REFRESH, SERIALIZE, SETUP_COPY,
 };
 use super::pose_identity::{
     cvr_pose_capture, cvr_pose_invalidate, cvr_pose_next_identity, cvr_pose_publish_blended, cvr_pose_publish_serialized, cvr_pose_publish_setup,
@@ -438,77 +438,91 @@ pub unsafe extern "C" fn CvrPtBlend(director: usize) -> usize {
 /// The native blend is finished, but its serialized inputs still exist. This call site is under our Blend scope;
 /// unrelated array frees never acquire a camera label. The actual entries are read, not a table sampled before the
 /// director took its own lock.
-#[no_mangle]
-pub unsafe extern "C" fn CvrPtBlendFinalizeAt(array: usize, return_address: usize) {
+fn blend_finalize_body(array: usize) {
     let director = T_BLEND_DIRECTOR.with(|t| t.get());
-    if director != 0 && return_address == EXE.load(Ordering::Acquire) + 0x5FBE2B {
-        let diagnostic_on = diagnostics();
-        let mut diagnostic = PoseBlendDebug { director, ..Default::default() };
-        let output = director + 0x500; // 2.31: +0x4C0
-        let mut accepted = false;
-        // ReadU64Safe(array) && ReadU32Safe(array+12): the count is read only after the entries
-        let entries = read::<u64>(array);
-        let count = if entries.is_some() { read::<u32>(array + 12) } else { None };
-        let n;
-        match (entries, count) {
-            (Some(entries), Some(c)) if c > 0 && c <= 64 => {
-                n = c;
-                let mut inputs = Vec::with_capacity(c as usize);
-                let mut readable = true;
-                for i in 0..c as usize {
-                    let entry = entries as usize + i * 0xA0;
-                    let Some(weight) = read::<f32>(entry + 0x90) else {
-                        readable = false;
-                        break;
-                    };
-                    let receipt = capture(entry);
-                    inputs.push(WeightedPoseReceipt { source: receipt, weight });
-                    if diagnostic_on && i < 8 {
-                        diagnostic.weights[i] = weight;
-                        diagnostic.pose_ids[i] = receipt.payload.pose_id;
-                        diagnostic.components[i] = receipt.payload.component;
-                        if receipt.valid() {
-                            diagnostic.inputs[i] = receipt.fingerprint;
-                        }
+    if director == 0 {
+        return;
+    }
+    let diagnostic_on = diagnostics();
+    let mut diagnostic = PoseBlendDebug { director, ..Default::default() };
+    let output = director + 0x500; // 2.31: +0x4C0
+    let mut accepted = false;
+    // ReadU64Safe(array) && ReadU32Safe(array+12): the count is read only after the entries
+    let entries = read::<u64>(array);
+    let count = if entries.is_some() { read::<u32>(array + 12) } else { None };
+    let n;
+    match (entries, count) {
+        (Some(entries), Some(c)) if c > 0 && c <= 64 => {
+            n = c;
+            let mut inputs = Vec::with_capacity(c as usize);
+            let mut readable = true;
+            for i in 0..c as usize {
+                let entry = entries as usize + i * 0xA0;
+                let Some(weight) = read::<f32>(entry + 0x90) else {
+                    readable = false;
+                    break;
+                };
+                let receipt = capture(entry);
+                inputs.push(WeightedPoseReceipt { source: receipt, weight });
+                if diagnostic_on && i < 8 {
+                    diagnostic.weights[i] = weight;
+                    diagnostic.pose_ids[i] = receipt.payload.pose_id;
+                    diagnostic.components[i] = receipt.payload.component;
+                    if receipt.valid() {
+                        diagnostic.inputs[i] = receipt.fingerprint;
                     }
                 }
-                if readable {
-                    // SAFETY: the local inputs.
-                    accepted = unsafe { cvr_pose_publish_blended(output, inputs.as_ptr(), inputs.len()) };
-                } else {
-                    cvr_pose_invalidate(output);
-                }
             }
-            (_, c) => {
-                n = c.unwrap_or(0);
+            if readable {
+                // SAFETY: the local inputs.
+                accepted = unsafe { cvr_pose_publish_blended(output, inputs.as_ptr(), inputs.len()) };
+            } else {
                 cvr_pose_invalidate(output);
             }
         }
-        if accepted {
-            publish_external_main(output, &capture(output));
-        }
-        if diagnostic_on {
-            diagnostic.count = n;
-            diagnostic.accepted = accepted as u32;
-            let receipt = capture(output);
-            if receipt.valid() {
-                diagnostic.output = receipt.fingerprint;
-            }
-            let _guard = lock(&BLEND_DEBUG);
-            // SAFETY: the exported debug record, written under its lock between two sequence steps.
-            unsafe {
-                let last = &raw mut CyberpunkVR_PoseBlendDebug;
-                diagnostic.calls = (*last).calls + 1;
-                diagnostic.labelled = (*last).labelled + accepted as u64;
-                diagnostic.rejected = (*last).rejected + (!accepted) as u64;
-                CyberpunkVR_PoseBlendDebugSeq.fetch_add(1, Ordering::AcqRel);
-                *last = diagnostic;
-                CyberpunkVR_PoseBlendDebugSeq.fetch_add(1, Ordering::Release);
-            }
+        (_, c) => {
+            n = c.unwrap_or(0);
+            cvr_pose_invalidate(output);
         }
     }
-    // SAFETY: the engine's finalize.
-    unsafe { call1(O_BLEND_FINALIZE, array) };
+    if accepted {
+        publish_external_main(output, &capture(output));
+    }
+    if diagnostic_on {
+        diagnostic.count = n;
+        diagnostic.accepted = accepted as u32;
+        let receipt = capture(output);
+        if receipt.valid() {
+            diagnostic.output = receipt.fingerprint;
+        }
+        let _guard = lock(&BLEND_DEBUG);
+        // SAFETY: the exported debug record, written under its lock between two sequence steps.
+        unsafe {
+            let last = &raw mut CyberpunkVR_PoseBlendDebug;
+            diagnostic.calls = (*last).calls + 1;
+            diagnostic.labelled = (*last).labelled + accepted as u64;
+            diagnostic.rejected = (*last).rejected + (!accepted) as u64;
+            CyberpunkVR_PoseBlendDebugSeq.fetch_add(1, Ordering::AcqRel);
+            *last = diagnostic;
+            CyberpunkVR_PoseBlendDebugSeq.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn CvrPtBlendFinalizeAt(array: usize, return_address: usize) {
+    if return_address == EXE.load(Ordering::Acquire) + BLEND_FINALIZE_INLINE.rva + 5 {
+        blend_finalize_body(array);
+    }
+    // SAFETY: the engine's finalize (used by unit tests calling CvrPtBlendFinalizeAt directly).
+    if original(O_BLEND_FINALIZE) != 0 {
+        unsafe { call1(O_BLEND_FINALIZE, array) };
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn CvrPtBlendFinalizeInline(array: usize) {
+    blend_finalize_body(array);
 }
 #[no_mangle]
 pub unsafe extern "C" fn CvrPtSerialize(interface: usize, destination: usize) {
@@ -589,6 +603,49 @@ pub unsafe extern "C" fn CvrPtRttBuild(component: usize, destination: usize, for
     // when the resulting coordinates repeat.
     let receipt = capture(component.wrapping_add(0xE0));
     let previous_source = T_SOURCE.with(|t| t.replace(receipt));
+    // Clamp 3dmap_view.ent's world_map_texture.dtex (mesh_to_screen_comp) before sub_14179C720
+    // allocates/realizes it on force != 0 or computes the RTT view dimensions at +0xA64/+0xA68.
+    if component != 0 {
+        const RTT_HOST_VTABLE_RVA: usize = 0x46996C8;
+        const MAP_W: u32 = 2560;
+        const MAP_H: u32 = 1440;
+        static WORLD_MAP_FEED: std::sync::LazyLock<u64> =
+            std::sync::LazyLock::new(|| red4ext_abi::cname::CName::hashed("mesh_to_screen_comp").0);
+        let exe = EXE.load(Ordering::Acquire);
+        if exe != 0
+            && read::<usize>(component) == Some(exe + RTT_HOST_VTABLE_RVA)
+            && read::<u64>(component + 0x270) == Some(*WORLD_MAP_FEED)
+        {
+            let orig_w = read::<u32>(component + 0x258).unwrap_or(0);
+            let orig_h = read::<u32>(component + 0x25C).unwrap_or(0);
+            let dtex = read::<usize>(component + 0x1E8).unwrap_or(0);
+            let (dw, dh, dscale) = if dtex != 0 {
+                (
+                    read::<u32>(dtex + 0x50).unwrap_or(0),
+                    read::<u32>(dtex + 0x54).unwrap_or(0),
+                    read::<u8>(dtex + 0x48).unwrap_or(0),
+                )
+            } else {
+                (0, 0, 0)
+            };
+            let (eff_w, eff_h) = if dscale != 0 && dw != 0 && dh != 0 { (dw, dh) } else { (orig_w, orig_h) };
+            if eff_w > MAP_W || eff_h > MAP_H {
+                let _ = write(component + 0x258, MAP_W);
+                let _ = write(component + 0x25C, MAP_H);
+                let _ = write(component + 0x260, MAP_W);
+                let _ = write(component + 0x264, MAP_H);
+                let _ = write(component + 0x268, 1.0f32);
+                let _ = write(component + 0x26C, 1u8);
+                // When force != 0, sub_14179C720 immediately calls sub_140629E60(dtex) using +0x50/+0x54.
+                // Only update +0x50/+0x54 on force != 0 so sub_14179E140's sub_140629610 still sees any
+                // mismatch on force == 0 and resizes an already-realized GPU texture.
+                if force != 0 && dtex != 0 && dscale != 0 && (dw > MAP_W || dh > MAP_H) {
+                    let _ = write(dtex + 0x50, MAP_W);
+                    let _ = write(dtex + 0x54, MAP_H);
+                }
+            }
+        }
+    }
     // SAFETY: C++ services.
     let vrcam = unsafe { cvr_cpp_vrcam_comp() };
     if component != 0 && component == vrcam {
@@ -646,7 +703,7 @@ fn descriptor_matches(descriptor: usize, receipt: &PoseReceipt) -> bool {
 pub unsafe extern "C" fn CvrPtDescriptorBuildAt(destination: usize, descriptor: usize, return_address: usize) -> usize {
     let rtt = T_RTT_COMPONENT.with(|t| t.get());
     // SAFETY: a C++ service.
-    if rtt != 0 && rtt == unsafe { cvr_cpp_vrcam_comp() } && return_address == EXE.load(Ordering::Acquire) + 0xD29C8C {
+    if rtt != 0 && rtt == unsafe { cvr_cpp_vrcam_comp() } && return_address == EXE.load(Ordering::Acquire) + 0x179C9A3 {
         let selection = T_EXTERNAL_RTT.with(|t| t.get());
         if !selection.is_null() {
             // SAFETY: the RttBuild frame's selection, alive for this nested call.
@@ -708,7 +765,7 @@ pub unsafe extern "C" fn CvrPtCameraClone(destination: usize, source: usize) -> 
 pub unsafe extern "C" fn CvrPtRenderBuildAt(destination: usize, descriptor: usize, clip_planes: usize, return_address: usize) -> usize {
     let exe = EXE.load(Ordering::Acquire);
     let mut source = PoseReceipt::default();
-    if (return_address == exe + 0x4248FB || return_address == exe + 0x424956) && clip_planes > 0x2ED0 {
+    if (return_address == exe + 0x3464C5F || return_address == exe + 0x3464D02) && clip_planes > 0x2ED0 {
         let context = clip_planes - 0x2ED0;
         source = capture(context + 0x2C50);
         if !descriptor_matches(descriptor, &source) {
@@ -723,11 +780,62 @@ pub unsafe extern "C" fn CvrPtRenderBuildAt(destination: usize, descriptor: usiz
     result
 }
 
-// The return address as one more argument: the naked entries load it from [rsp] and jump, so the body returns
-// straight to the engine.
-#[unsafe(naked)]
-unsafe extern "C" fn blend_finalize_entry() {
-    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {body}", body = sym CvrPtBlendFinalizeAt);
+// 2.51 inline BlendFinalize hook at exe+0x23E9688 (displaced 8-byte `mov rbx, [rsp+1D8h]`):
+// saves volatile regs + XMM0..5 + RFLAGS, calls CvrPtBlendFinalizeInline(caller_rsp + 0x30), restores regs,
+// executes displaced `mov rbx, [rsp+0x1E0]`, returns to exe+0x23E968D (3 NOPs -> `test ecx, ecx`).
+core::arch::global_asm!(
+    ".globl cvr_pt_blend_finalize_inline_thunk",
+    ".def cvr_pt_blend_finalize_inline_thunk",
+    ".scl 2",
+    ".type 32",
+    ".endef",
+    ".p2align 4",
+    "cvr_pt_blend_finalize_inline_thunk:",
+    ".seh_proc cvr_pt_blend_finalize_inline_thunk",
+    "    sub rsp, 0xC8",
+    ".seh_stackalloc 0xC8",
+    ".seh_endprologue",
+    "    mov [rsp+0x20], rax",
+    "    mov [rsp+0x28], rcx",
+    "    mov [rsp+0x30], rdx",
+    "    mov [rsp+0x38], r8",
+    "    mov [rsp+0x40], r9",
+    "    mov [rsp+0x48], r10",
+    "    mov [rsp+0x50], r11",
+    "    pushfq",
+    "    pop rax",
+    "    mov [rsp+0x58], rax",
+    "    movdqu [rsp+0x60], xmm0",
+    "    movdqu [rsp+0x70], xmm1",
+    "    movdqu [rsp+0x80], xmm2",
+    "    movdqu [rsp+0x90], xmm3",
+    "    movdqu [rsp+0xA0], xmm4",
+    "    movdqu [rsp+0xB0], xmm5",
+    "    lea rcx, [rsp+0x100]",
+    "    call {body}",
+    "    movdqu xmm0, [rsp+0x60]",
+    "    movdqu xmm1, [rsp+0x70]",
+    "    movdqu xmm2, [rsp+0x80]",
+    "    movdqu xmm3, [rsp+0x90]",
+    "    movdqu xmm4, [rsp+0xA0]",
+    "    movdqu xmm5, [rsp+0xB0]",
+    "    push qword ptr [rsp+0x58]",
+    "    popfq",
+    "    mov rax, [rsp+0x20]",
+    "    mov rcx, [rsp+0x28]",
+    "    mov rdx, [rsp+0x30]",
+    "    mov r8, [rsp+0x38]",
+    "    mov r9, [rsp+0x40]",
+    "    mov r10, [rsp+0x48]",
+    "    mov r11, [rsp+0x50]",
+    "    add rsp, 0xC8",
+    "    mov rbx, [rsp+0x1E0]",
+    "    ret",
+    ".seh_endproc",
+    body = sym CvrPtBlendFinalizeInline,
+);
+extern "C" {
+    fn cvr_pt_blend_finalize_inline_thunk();
 }
 #[unsafe(naked)]
 unsafe extern "C" fn descriptor_build_entry() {
@@ -830,13 +938,11 @@ pub unsafe extern "C" fn cvr_hook_pose_transport_install() -> bool {
         return false;
     }
     EXE.store(exe, Ordering::Release);
-    let sites: [(&str, &Site, *const (), *mut usize); 12] = [
+    let sites: [(&str, &Site, *const (), *mut usize); 10] = [
         ("Blend", &BLEND, CvrPtBlend as *const (), ORIGINALS[O_BLEND].as_ptr()),
-        ("BlendFinalize", &BLEND_FINALIZE, blend_finalize_entry as *const (), ORIGINALS[O_BLEND_FINALIZE].as_ptr()),
         ("Serialize", &SERIALIZE, CvrPtSerialize as *const (), ORIGINALS[O_SERIALIZE].as_ptr()),
         ("GenericSerialize", &GENERIC_SERIALIZE, CvrPtGenericSerialize as *const (), ORIGINALS[O_GENERIC_SERIALIZE].as_ptr()),
         ("SetupCopy", &SETUP_COPY, CvrPoseSetupCopyDetour as *const (), (&raw mut CvrPoseSetupCopyOriginal).cast()),
-        ("SetupDefault", &SETUP_DEFAULT, CvrPoseSetupDefaultDetour as *const (), (&raw mut CvrPoseSetupDefaultOriginal).cast()),
         ("MainRead", &MAIN_READ, CvrPtMainRead as *const (), ORIGINALS[O_MAIN_READ].as_ptr()),
         ("RttBuild", &RTT_BUILD, CvrPtRttBuild as *const (), ORIGINALS[O_RTT].as_ptr()),
         ("RttRefresh", &RTT_REFRESH, CvrPtRttRefresh as *const (), ORIGINALS[O_RTT_REFRESH].as_ptr()),
@@ -846,7 +952,7 @@ pub unsafe extern "C" fn cvr_hook_pose_transport_install() -> bool {
     ];
     if sites.iter().any(|(_, site, _, _)| !site_matches(exe, site))
         || !site_matches(exe, &RENDER_CALL)
-        || !site_matches(exe, &BLEND_FINALIZE_CALL)
+        || !site_matches(exe, &BLEND_FINALIZE_INLINE)
         || !site_matches(exe, &RTT_DESCRIPTOR_CALL)
     {
         return false;
@@ -867,5 +973,31 @@ pub unsafe extern "C" fn cvr_hook_pose_transport_install() -> bool {
         })
         .collect();
     // SAFETY: the sites match the bytes the port was written against; all or none (the chain logs either way).
-    unsafe { install_chain("pose-transport", &detours) }.is_ok()
+    if unsafe { install_chain("pose-transport", &detours) }.is_err() {
+        return false;
+    }
+    let inline_site = exe + BLEND_FINALIZE_INLINE.rva;
+    let Some(relay) = cvr_engine::trampoline::allocate(inline_site, 14) else {
+        cvr_engine::hooks::uninstall_chain("pose-transport");
+        return false;
+    };
+    let delta = relay as i64 - (inline_site as i64 + 5);
+    if delta < i32::MIN as i64 || delta > i32::MAX as i64 {
+        cvr_engine::hooks::uninstall_chain("pose-transport");
+        return false;
+    }
+    let mut jump = [0xFFu8, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    jump[6..].copy_from_slice(&(cvr_pt_blend_finalize_inline_thunk as *const () as u64).to_le_bytes());
+    let mut patch = [0xE8u8, 0, 0, 0, 0, 0x90, 0x90, 0x90];
+    patch[1..5].copy_from_slice(&(delta as i32).to_le_bytes());
+    // SAFETY: fresh trampoline relay and verified 8-byte `mov rbx, [rsp+1D8h]` at exe+0x23E9688.
+    let patched = unsafe {
+        cvr_engine::trampoline::write_code(relay, &jump);
+        cvr_engine::trampoline::patch_bytes(inline_site, &patch)
+    };
+    if !patched {
+        cvr_engine::hooks::uninstall_chain("pose-transport");
+        return false;
+    }
+    true
 }

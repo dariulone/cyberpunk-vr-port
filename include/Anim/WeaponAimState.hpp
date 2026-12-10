@@ -20,8 +20,8 @@
 #include <atomic>
 #include <cstdint>
 
-inline constexpr uintptr_t kWaTargetingUpdateOffset = 0x19C75C;
-inline constexpr uintptr_t kWaPoseCopyOffset        = 0x21297C;
+inline constexpr uintptr_t kWaTargetingUpdateOffset = 0x24F79A0;
+inline constexpr uintptr_t kWaPoseCopyOffset        = 0x5E3530;
 
 // gameEffectObjectProvider_PhysicalRay::Execute -- the native hitscan ray. It evaluates its origin
 // and its direction through one shared effect-input evaluator, and the port replaces those two exact

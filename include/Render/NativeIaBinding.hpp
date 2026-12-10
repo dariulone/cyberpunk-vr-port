@@ -105,12 +105,12 @@ namespace indirect_binding_detail {
 struct Code {uint32_t rva,bytes;uint64_t hash;};
 inline constexpr std::array<Code,13> Contract{{
     {0x341DE8,111,0x14D3144825DB188Cull},{0x342AA8,116,0x2E6C6DB732EB83BAull},
-    {0xD5434C,122,0x5CD66A35C9D8CF94ull},{0x413A74,114,0x6FAE48C95AD79B1Eull},
-    {0x3424D4,125,0xB3E4B97DB74F9914ull},{0x342B1C,41,0xB4B1D0817B58E382ull},
-    {0x337230,51,0x0396F3E29AEB7926ull},{0x3E3A0C,423,0x0EC5161BBFFBF98Full},
-    {0x3E3BB4,52,0x1A0F0B6F177A422Cull},{0x337DA0,384,0xB36B2D868965D718ull},
-    {0x338390,223,0x262EAAB2CEC6F5E0ull},{0x15A3530,341,0xFB537E7D4DF082B8ull},
-    {0x341E58,1657,0x29164AE9FAF2EB68ull}
+    {0x38FD2E0,122,0x5CD66A35C9D8CF94ull},{0x413A74,114,0x6FAE48C95AD79B1Eull},
+    {0x38E8640,125,0xB3E4B97DB74F9914ull},{0x342B1C,41,0xB4B1D0817B58E382ull},
+    {0x337230,51,0x0396F3E29AEB7926ull},{0x38FC920,423,0x0EC5161BBFFBF98Full},
+    {0x3E3BB4,52,0x1A0F0B6F177A422Cull},{0x3902660,384,0xB36B2D868965D718ull},
+    {0x39242C0,223,0x262EAAB2CEC6F5E0ull},{0x15A3530,341,0xFB537E7D4DF082B8ull},
+    {0x36051F0,1657,0x29164AE9FAF2EB68ull}
 }};
 #if CVR_RUST_VRIK
 inline bool SameRecord(const IndirectNativeRecord& a,const IndirectNativeRecord& b){
@@ -153,12 +153,12 @@ inline bool DecodeOnce(uint64_t game,IndirectFrame frame,camera_upload::Context 
     if(frame.rva==0x342B11 || frame.rva==0x413AE0){context=frame.rbx;signatureOffset=0x1410678;kind=1;stride=20;}
     else if(frame.rva==0xD543BB){context=frame.rdi;signatureOffset=0x1410670;kind=2;stride=16;}
     else return false;
-    if(!game || game>UINT64_MAX-0x3BCDCB0 || !current || current.context!=context || current.list!=call.list || !call.signature ||
+    if(!game || game>UINT64_MAX-0x4FD3DC0 || !current || current.context!=context || current.list!=call.list || !call.signature ||
         !call.arguments || call.maxCount!=1 || call.countBuffer || call.countOffset || call.argumentOffset%4 ||
         context>UINT64_MAX-0x640)return false;
     IndirectNativeRecord pending;pending.context=current;pending.callerRva=uint32_t(frame.rva);pending.signatureKind=kind;pending.signatureStride=stride;
     auto& native=pending.arguments;uint64_t actualList{},actualState{},submitted{},signature{};UINT contextKind{},barriers{},offset{};
-    if(!read(game+0x3BCDCA8,&native.registry,8) || !native.registry ||
+    if(!read(game+0x4FD3DB8,&native.registry,8) || !native.registry ||
         (frame.rva==0x342B11 && frame.rdi!=native.registry) || !read(context+0x30,&actualList,8) || actualList!=call.list ||
         !read(context+0x60,&actualState,8) || actualState!=current.state || !read(context+0x68,&contextKind,4) ||
         (contextKind!=1 && contextKind!=2) || !read(context+0x638,&submitted,8) || submitted ||

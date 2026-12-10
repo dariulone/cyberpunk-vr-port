@@ -13,6 +13,7 @@ unsafe extern "C" {
     safe fn cvr_srt_install_partitions() -> bool;
     safe fn cvr_hud_natives_install_hooks() -> bool;
     safe fn cvr_world_markers_install() -> bool;
+    safe fn cvr_ink_vram_install() -> bool;
     safe fn cvr_weapon_aim_install() -> bool;
     safe fn cvr_hook_aftermath_install() -> bool;
     safe fn cvr_hook_aftermath_wanted() -> bool;
@@ -91,7 +92,7 @@ extern "C" fn weapon_aim_wanted() -> bool {
 pub extern "C" fn cvr_hooks_register_rust() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let hooks: [(&'static str, i32, i32, InstallFn, Option<EnabledFn>); 57] = [
+        let hooks: [(&'static str, i32, i32, InstallFn, Option<EnabledFn>); 58] = [
         ("AftermathDiagnostics", 0, 5, cvr_hook_aftermath_install as InstallFn, Some(cvr_hook_aftermath_wanted as EnabledFn)),
         ("ViewKey", 2, 10, cvr_hook_view_key_install as InstallFn, Some(cvr_hook_view_key_wanted as EnabledFn)),
         ("LocateCamera", 1, 10, cvr_hook_locate_camera_install as InstallFn, None),
@@ -148,6 +149,7 @@ pub extern "C" fn cvr_hooks_register_rust() {
             ("WeaponAim", 1, 80, cvr_weapon_aim_install as InstallFn, Some(weapon_aim_wanted as EnabledFn)),
             ("HudPanel", 1, 82, cvr_hud_natives_install_hooks as InstallFn, None),
             ("WorldMarkers", 1, 83, cvr_world_markers_install as InstallFn, None),
+            ("InkVram", 1, 84, cvr_ink_vram_install as InstallFn, None),
             ("XInput", 1, 100, cvr_hook_xinput_install as InstallFn, Some(xinput_wanted as EnabledFn)),
             ("NativeSetterMetaWrite", 1, 95, crate::setter_tracers::install_meta_write as InstallFn, Some(crate::setter_tracers::tracers_wanted as EnabledFn)),
             ("NativeSetterMetaConsume", 1, 96, crate::setter_tracers::install_meta_consume as InstallFn, Some(crate::setter_tracers::tracers_wanted as EnabledFn)),

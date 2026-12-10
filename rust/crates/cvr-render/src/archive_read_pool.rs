@@ -3,7 +3,7 @@
 //! count at once); each job takes a scratch buffer of dword_143BF6FA0 bytes (1 MB) from the source's pool (+0xD0),
 //! which its first request fills with two (sub_1407B1CBC). With the pool empty the job allocates one and ZEROES it
 //! (sub_1407B2368: memset of the whole megabyte), uses it and frees it again: only a buffer that came from the pool
-//! goes back -- the job's guard (sub_14201E930) pushes it when the job's "from the pool" flag is set. A streaming
+//! goes back -- the job's guard (sub_140393FB0) pushes it when the job's "from the pool" flag is set. A streaming
 //! burst (a teleport, a fast turn into an unstreamed street) runs a dozen of these jobs at once, thousands a second:
 //! in the hitch frames of tools/vr_bench/hitch_bench.py 44 % of the game's CPU was that memset (96 of 216 s of
 //! samples, every core busy, the game thread waiting for a core in its message pump).
@@ -16,7 +16,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// The job guard's invoke (the lambda sub_14201E990 builds; its captures are [source, &from_pool]).
-pub const GUARD_RVA: usize = 0x201_E930;
+pub const GUARD_RVA: usize = 0x39_3FB0;
 /// Its first 60 bytes on 2.5: the flag test, the source's lock at +0x7C, the push into the pool at +0xD0.
 const GUARD_CODE: [u8; 60] = [
     0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x41, 0x08, 0x48, 0x8B, 0xF2, 0x48, 0x8B, 0xF9,

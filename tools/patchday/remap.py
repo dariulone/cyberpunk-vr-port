@@ -265,7 +265,7 @@ def remap_guards(db, results, old_img, new_img, remapper):
 
 
 # ---- source rewrite -------------------------------------------------------------------------------
-HEX_LETTERS = re.compile(r'(?<![\w.])0[xX]([0-9A-Fa-f]*[A-Fa-f][0-9A-Fa-f]*)\b')
+HEX_LETTERS = re.compile(r'(?<![\w.])0[xX]([0-9A-Fa-f_]*[A-Fa-f][0-9A-Fa-f_]*)\b')
 
 
 def case_hint(line, text):
@@ -274,7 +274,7 @@ def case_hint(line, text):
     for scope in (line, text):
         up = low = 0
         for m in HEX_LETTERS.finditer(scope):
-            d = m.group(1)
+            d = m.group(1).replace('_', '')
             up += d.isupper() or not any(c.islower() for c in d)
             low += any(c.islower() for c in d) and not any(c.isupper() for c in d)
         if up != low:
@@ -283,19 +283,28 @@ def case_hint(line, text):
 
 
 def fmt_like(literal, value, min_width=0, upper_hint=True):
-    """New hex in the style of the old literal: case, zero padding, suffix."""
-    m = re.match(r'(0[xX])([0-9A-Fa-f]+)([uUlL]*)$', literal)
+    """New hex in the style of the old literal: case, zero padding, Rust '_' grouping, suffix."""
+    m = re.match(r'(0[xX])([0-9A-Fa-f][0-9A-Fa-f_]*)(_?(?:usize|isize|u64|i64|u32|i32|u16|i16|u8|i8|[uUlL]+))?$', literal)
     if not m:
         return None
-    prefix, digits, suffix = m.groups()
-    if any(c in 'ABCDEF' for c in digits):
+    prefix, digits, suffix = m.group(1), m.group(2), m.group(3) or ''
+    has_us = '_' in digits
+    raw_digits = digits.replace('_', '')
+    if any(c in 'ABCDEF' for c in raw_digits):
         upper = True
-    elif any(c in 'abcdef' for c in digits):
+    elif any(c in 'abcdef' for c in raw_digits):
         upper = False
     else:
         upper = upper_hint
-    width = max(len(digits) if digits.startswith('0') else 0, min_width)
+    width = max(len(raw_digits) if raw_digits.startswith('0') else 0, min_width)
     h = f'{value:0{width}X}' if upper else f'{value:0{width}x}'
+    if has_us and len(h) > 4:
+        parts = []
+        i = len(h)
+        while i > 0:
+            parts.append(h[max(0, i - 4):i])
+            i -= 4
+        h = '_'.join(reversed(parts))
     return prefix + h + suffix
 
 

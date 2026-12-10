@@ -39,19 +39,24 @@ fn log(text: &str) {
     super::env::log(text);
 }
 
-// ---- the engine's addresses (2.5) ----
-const ADD_RVA: usize = 0x6FE754;
-const UPDATE_RVA: usize = 0x6067C0;
-const CREATE_TEXTURE_RVA: usize = 0x5EA8A4;
-const SET_SCALE_RVA: usize = 0x54A748;
-const INVALIDATE_RVA: usize = 0x2805FC;
-const ADD_PROLOGUE: &str = "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55";
-const UPDATE_PROLOGUE: &str = "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 4C";
-const CREATE_TEXTURE_PROLOGUE: &str = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48";
-const SET_SCALE_PROLOGUE: &str = "40 53 48 83 EC 20 F3 0F 10 0A 48 8B D9 0F 2E 89";
-const INVALIDATE_PROLOGUE: &str = "48 89 5C 24 18 55 48 8B EC 48 83 EC 60 80 89 FD 01 00 00 10";
+// ---- the engine's addresses (2.51) ----
+const ADD_RVA: usize = 0xD3D720;
+const UPDATE_RVA: usize = 0xD3C440;
+/// 2.51 inlined DynamicTextureFactory (2.5 0x5EA8A4) into alloc + ctor + handle wrap (same as optics_surface.rs).
+const TEX_ALLOC_RVA: usize = 0x595B80;
+const TEX_CTOR_RVA: usize = 0x629190;
+const TEX_WRAP_HANDLE_RVA: usize = 0x2A0700;
+const SET_SCALE_RVA: usize = 0xB0BDD0;
+const INVALIDATE_RVA: usize = 0xB0AD80;
+const ADD_PROLOGUE: &str = "48 89 54 24 10 55 53 57 41 55 41 56 41 57 48 8B";
+const UPDATE_PROLOGUE: &str = "48 89 5C 24 10 48 89 74 24 18 55 57 41 54 41 56";
+const TEX_ALLOC_PROLOGUE: &str = "48 89 5C 24 08 57 48 83 EC 50 8B F9";
+const TEX_CTOR_PROLOGUE: &str = "45 33 C0 48 8D 05 F6 58 DE 03 48 89";
+const TEX_WRAP_HANDLE_PROLOGUE: &str = "40 53 56 41 56 48 83 EC 50 45 33 F6";
+const SET_SCALE_PROLOGUE: &str = "40 53 48 83 EC 30 F3 0F 10 0A 48 8B D9 0F 2E 89";
+const INVALIDATE_PROLOGUE: &str = "48 89 5C 24 10 48 89 7C 24 18 55 48 8D 6C 24 A9 48 81 EC 90";
 /// The native world entry's vtable; its weak wrapper (+0x190), whose weak component is at +8.
-const WORLD_ENTRY_VTABLE: usize = 0x3111DC8;
+const WORLD_ENTRY_VTABLE: usize = 0x4541F08;
 const ENTRY_WRAPPER: usize = 0x190;
 const WRAPPER_COMPONENT: usize = 8;
 /// The entry's ink window, its paint distance and its "paint" flag; the wrapper's enable byte.
@@ -70,12 +75,12 @@ const COMPONENT_PROXY_COUNTS: usize = 0x228;
 const COMPONENT_SENT: usize = 0x250;
 const COMPONENT_SHOWS: usize = 0x8B;
 const COMPONENT_DIRTY: usize = 0x2A4;
-/// DynamicTexture: width, height, the native backing (vtable 0x30646A8, pool id at +0x18); the texture pool.
+/// DynamicTexture: width, height, the native backing (vtable 0x49B07B0, pool id at +0x18); the texture pool.
 const TEXTURE_WIDTH: usize = 0x40;
 const TEXTURE_HEIGHT: usize = 0x44;
 const TEXTURE_BACKING: usize = 0x70;
-const BACKING_VTABLE: usize = 0x30646A8;
-const TEXTURE_POOL: usize = 0x3BCDCA8;
+const BACKING_VTABLE: usize = 0x49B07B0;
+const TEXTURE_POOL: usize = 0x4FD3DB8;
 
 struct Surface {
     component: WeakHandle,
@@ -296,8 +301,15 @@ unsafe fn create(s: &mut Surface, size: [u32; 2]) -> bool {
         pad: 0,
         backing: core::ptr::null_mut(),
     };
-    type CreateFn = unsafe extern "C" fn(*mut Handle, *const Descriptor) -> *mut Handle;
-    core::mem::transmute::<usize, CreateFn>(image_base() + CREATE_TEXTURE_RVA)(&mut s.texture, &d);
+    type AllocFn = unsafe extern "C" fn(usize) -> usize;
+    type CtorFn = unsafe extern "C" fn(usize, *const Descriptor) -> usize;
+    type WrapFn = unsafe extern "C" fn(*mut Handle, usize) -> *mut Handle;
+    let base = image_base();
+    let tex = core::mem::transmute::<usize, AllocFn>(base + TEX_ALLOC_RVA)(0xA8);
+    if tex != 0 {
+        core::mem::transmute::<usize, CtorFn>(base + TEX_CTOR_RVA)(tex, &d);
+        core::mem::transmute::<usize, WrapFn>(base + TEX_WRAP_HANDLE_RVA)(&mut s.texture, tex);
+    }
     if s.texture.is_null() {
         return false;
     }
@@ -394,7 +406,9 @@ pub unsafe extern "C" fn cvr_hook_menu_surface_install() -> bool {
     }
     let base = image_base();
     for (rva, bytes) in [
-        (CREATE_TEXTURE_RVA, CREATE_TEXTURE_PROLOGUE),
+        (TEX_ALLOC_RVA, TEX_ALLOC_PROLOGUE),
+        (TEX_CTOR_RVA, TEX_CTOR_PROLOGUE),
+        (TEX_WRAP_HANDLE_RVA, TEX_WRAP_HANDLE_PROLOGUE),
         (SET_SCALE_RVA, SET_SCALE_PROLOGUE),
         (INVALIDATE_RVA, INVALIDATE_PROLOGUE),
     ] {
@@ -404,7 +418,7 @@ pub unsafe extern "C" fn cvr_hook_menu_surface_install() -> bool {
     }
     let detours = [
         Detour {
-            name: "world widget atlas add sub_1406FE754",
+            name: "world widget atlas add sub_140D3D720",
             target: ADD_RVA,
             absolute: false,
             detour: add as *const c_void,
@@ -412,7 +426,7 @@ pub unsafe extern "C" fn cvr_hook_menu_surface_install() -> bool {
             expect: Some(ADD_PROLOGUE),
         },
         Detour {
-            name: "world widget entry update sub_1406067C0",
+            name: "world widget entry update sub_140D3C440",
             target: UPDATE_RVA,
             absolute: false,
             detour: update as *const c_void,

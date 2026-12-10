@@ -519,7 +519,7 @@ fn native_cbv_source(desc: &D3D12_CONSTANT_BUFFER_VIEW_DESC) -> Option<NativeSou
     let game = cvr_engine::code::image_base() as u64;
     walk(24, |c, _low, high| {
         let (resource, cpu) =
-            if c.Rip == game.wrapping_add(0x333C1A) && c.Rsp <= high.wrapping_sub(0x50) {
+            if c.Rip == game.wrapping_add(0x3901B87) && c.Rsp <= high.wrapping_sub(0x50) {
                 let Some(resource) = read_value::<u64>(c.Rsp.wrapping_add(0x30)) else {
                     return Some(None);
                 };
@@ -650,33 +650,97 @@ fn touch_upload(desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC) {
     }
 }
 
-/// RegisteredSource: the resource of the record the native BufUpload(handle, size, data) is about to access (not a
-/// historical GPU-address entry; low type 6 is a CBV). An opaque identity only: no resource method is called and
-/// nothing is retained until CopyBufferRegion supplies the actual live destination.
-fn registered_source(handle: u32, size: u32) -> *mut c_void {
+/// Reads the 32-byte engine CBV registry record for `BufUpload` handle `handle`, checking low type 6 (CBV).
+fn read_cbv_record(handle: u32, size: u32) -> Option<(u32, u8, u64, u64)> {
     use cvr_engine::stack::{read, read_value};
-    let game = cvr_engine::code::image_base() as u64;
-    if handle == 0 || handle > 0x100000 || size == 0 || size > 65536 {
-        return core::ptr::null_mut();
+    static IMAGE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut game = IMAGE_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    if game == 0 {
+        game = cvr_engine::code::image_base() as u64;
+        if game != 0 {
+            IMAGE_BASE.store(game, std::sync::atomic::Ordering::Relaxed);
+        }
     }
-    let Some(registry) = read_value::<u64>(game.wrapping_add(0x3BCDCA8)) else {
-        return core::ptr::null_mut();
-    };
+    if game == 0 || handle == 0 || handle > 0x100000 || size == 0 || size > 65536 {
+        return None;
+    }
+    let registry = read_value::<u64>(game.wrapping_add(0x4FD3DB8))?;
     let offset = (handle as u64 - 1) * 0xB0;
     if registry == 0 || registry > u64::MAX - 0x5C0B18 - offset {
-        return core::ptr::null_mut();
+        return None;
     }
     let mut record = [0u8; 32];
-    if !read(registry + offset + 0x5C0AF8, &mut record) {
-        return core::ptr::null_mut();
+    if !read(registry + offset + 0x5C0AF8, &mut record) || record[6] & 15 != 6 {
+        return None;
     }
     let bytes = u32::from_le_bytes(record[0..4].try_into().unwrap());
     let address = u64::from_le_bytes(record[8..16].try_into().unwrap());
     let resource = u64::from_le_bytes(record[16..24].try_into().unwrap());
-    if record[6] & 15 != 6 || size > bytes || resource == 0 || address == 0 {
+    Some((bytes, record[6] >> 4, address, resource))
+}
+
+/// RegisteredSource: the resource of the record the native BufUpload(handle, size, data) is about to access (not a
+/// historical GPU-address entry; low type 6 is a CBV). An opaque identity only: no resource method is called and
+/// nothing is retained until CopyBufferRegion supplies the actual live destination.
+fn registered_source(handle: u32, size: u32) -> *mut c_void {
+    let Some((bytes, _, address, resource)) = read_cbv_record(handle, size) else {
+        return core::ptr::null_mut();
+    };
+    if size > bytes || resource == 0 || address == 0 {
         return core::ptr::null_mut();
     }
     resource as *mut c_void
+}
+
+/// How `cvr_grading_buf_commit` should copy rewritten bytes into the staging/ring allocation before `sub_1438E94A0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommitCopyPlan {
+    /// Copy `n` bytes into the caller's existing staging/ring pointer `p.ptr`.
+    InPlace(usize),
+    /// Re-allocate an `n`-byte staging slice via `BUF_ALLOC_ORIGINAL` so `sub_1438E94A0`'s `CopyBufferRegion`
+    /// transfers all `n` bytes (instead of truncating at `orig_size` and overflowing the original slice).
+    ReallocAndCopy(usize),
+}
+
+/// Decides how `cvr_grading_buf_commit` copies `ship` rewritten bytes for an allocation originally sized `orig_size`.
+pub(crate) fn cbv_commit_copy_plan(orig_size: u32, ship: u32, kind_if_fits: Option<u8>) -> CommitCopyPlan {
+    if ship <= orig_size {
+        return CommitCopyPlan::InPlace(ship as usize);
+    }
+    match kind_if_fits {
+        // Dynamic CBV (0x46): sub_1438E9140 already allocated a 256B-aligned ring slot >= ship; commit is a no-op.
+        Some(4) => CommitCopyPlan::InPlace(ship as usize),
+        // Dedicated static CBVs (0x06 / 0x36 / 0x56): GPU resource and CBV are 256B-aligned, but sub_1438E9320
+        // allocated only `orig_size` bytes in the upload ring and stored `orig_size` as the CopyBufferRegion length.
+        Some(0 | 3 | 5) => CommitCopyPlan::ReallocAndCopy(ship as usize),
+        // Pooled (0x16), CPU-mappable (0x26), non-CBV, or exceeds the 256B-aligned GPU slot: never overflow `p.ptr`.
+        _ => CommitCopyPlan::InPlace(orig_size as usize),
+    }
+}
+
+/// Returns the CBV usage kind (`0 | 3 | 4 | 5`) when `BufUpload` handle `handle` is a registered D3D12 CBV whose
+/// 256-byte-aligned GPU slot holds at least `size` bytes, or `None` otherwise.
+#[cfg(feature = "rust-build")]
+pub(crate) fn registered_cbv_kind_if_fits(handle: u32, size: u32) -> Option<u8> {
+    let (bytes, kind, address, resource) = read_cbv_record(handle, size)?;
+    let aligned = bytes.div_ceil(256).saturating_mul(256);
+    if bytes == 0 || size > aligned {
+        return None;
+    }
+    match kind {
+        // Dynamic CBV (0x46): ring-allocated 256B-aligned per upload; no static resource/address in record.
+        4 => Some(4),
+        // Dedicated static CBVs (0x06 / 0x36 / 0x56): GPU resource and CBV are 256B-aligned.
+        // Reject kind 1 (pooled) and kind 2 (unaligned CPU-mappable Map+memcpy).
+        0 | 3 | 5 if resource != 0 && address != 0 => Some(kind),
+        _ => None,
+    }
+}
+
+/// True when `BufUpload` handle `handle` is a registered D3D12 CBV whose 256-byte-aligned GPU slot holds at least `size` bytes.
+#[cfg(feature = "rust-build")]
+pub(crate) fn registered_cbv_fits(handle: u32, size: u32) -> bool {
+    registered_cbv_kind_if_fits(handle, size).is_some()
 }
 
 fn read_owned_upload(address: u64, output: *mut c_void, bytes: usize, fixed_only: bool) -> bool {
@@ -765,4 +829,26 @@ pub unsafe extern "C" fn cvr_upload_read(
     fixed_only: bool,
 ) -> bool {
     read_owned_upload(address, output, bytes, fixed_only)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cbv_commit_copy_plan, CommitCopyPlan};
+
+    #[test]
+    fn commit_copy_plan_handles_staged_and_dynamic_cbv_growth() {
+        // Unchanged or shrunk rewrite copies in place without touching the CBV registry.
+        assert_eq!(cbv_commit_copy_plan(864, 864, None), CommitCopyPlan::InPlace(864));
+        assert_eq!(cbv_commit_copy_plan(864, 512, Some(3)), CommitCopyPlan::InPlace(512));
+        // 2.51 flat ink camera CBV (v7+24 / v7+28, flags 0x36 -> kind 3): 864 -> 944 must reallocate
+        // staging slice so CopyBufferRegion ships the 80-byte WorldMarkerCamera tail to GPU b1.
+        assert_eq!(cbv_commit_copy_plan(864, 944, Some(3)), CommitCopyPlan::ReallocAndCopy(944));
+        assert_eq!(cbv_commit_copy_plan(656, 720, Some(0)), CommitCopyPlan::ReallocAndCopy(720));
+        assert_eq!(cbv_commit_copy_plan(656, 720, Some(5)), CommitCopyPlan::ReallocAndCopy(720));
+        // Dynamic CBV (0x46 -> kind 4) already allocated a 256B-aligned ring slot in sub_1438E9140.
+        assert_eq!(cbv_commit_copy_plan(864, 944, Some(4)), CommitCopyPlan::InPlace(944));
+        // Unfit / pooled / CPU-mapped / non-CBV buffers clamp to orig_size and never overflow p.ptr.
+        assert_eq!(cbv_commit_copy_plan(864, 944, None), CommitCopyPlan::InPlace(864));
+        assert_eq!(cbv_commit_copy_plan(864, 944, Some(2)), CommitCopyPlan::InPlace(864));
+    }
 }

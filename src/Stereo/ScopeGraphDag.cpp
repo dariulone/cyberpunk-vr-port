@@ -1,10 +1,10 @@
 #if !CVR_RUST_VRIK   // the Rust build compiles nothing of this file: what it defined is Rust's
 // ScopeGraphDag -- the camera scope's render graph built with MAIN's dependencies, not as one chain.
 //
-// The scene graph builder sub_142276E60(owner, graph, builder, features = view+0x25B0, view data) adds a
+// The scene graph builder sub_1434306D0(owner, graph, builder, features = view+0x25B0, view data) adds a
 // view's passes and then wires the jobs that run them. With feature bit 64 (f1 bit 0, the bit that also
 // adds the RTT colour extraction pass) it calls sub_1408EA568, which makes every node wait for the one
-// before it, and skips its dependency rules (0x14227B6FF: sub_1403C1C00(features, 64)). The scope's view
+// before it, and skips its dependency rules (0x14227B6FF: sub_1433E7580(features, 64)). The scope's view
 // is an RTT view with that bit, so its 63 nodes ran as one chain: longest chain 63, widest level 1
 // (tools/hitch_tests/graph_shape.py), one worker at a time for the whole 12 ms window while MAIN's 87
 // nodes form a graph 23 deep and 23 wide. The rules cover every node the scope adds: its one extra node
@@ -13,7 +13,7 @@
 // With xr_scope_graph_dag (CyberpunkVR_ScopeGraphDag, default on), that one call answers no when the view being built is the scope's
 // (its camera name, [features-2588h], as the G-buffer partition patch in Render/StageReplay.cpp reads
 // it), and the builder takes its dependency rules. The call goes to a stub instead of a detour of
-// sub_1403C1C00: callers keep values in volatile registers across that leaf function (0x1405C4B67 keeps
+// sub_1433E7580: callers keep values in volatile registers across that leaf function (0x1405C4B67 keeps
 // r9), so only a stub that touches nothing but rax and the flags, as the function itself, can stand in
 // for it. Every other test of the bit (the extraction pass itself) is left alone. A graph is built when
 // its view's features change, so the switch applies to the next build (drawing the weapon again).
@@ -57,13 +57,13 @@ CVR_HOOK("ScopeGraphDag", ::cvr::hooks::Stage::Boot, 50, cvr_hook_scope_graph_da
 #else
 namespace {
 
-constexpr uintptr_t SERIAL_TEST_CALL_RVA = 0x227B6FF;   // call sub_1403C1C00, in sub_142276E60
-constexpr uintptr_t FEATURE_TEST_RVA = 0x3C1C00;
+constexpr uintptr_t SERIAL_TEST_CALL_RVA = 0x227B6FF;   // call sub_1433E7580, in sub_1434306D0
+constexpr uintptr_t FEATURE_TEST_RVA = 0x33E7580;
 
 bool InstallScopeGraphDag() {
     auto* exe = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
     auto* site = exe + SERIAL_TEST_CALL_RVA;
-    // mov edx, 40h ; mov rcx, r12 ; call sub_1403C1C00
+    // mov edx, 40h ; mov rcx, r12 ; call sub_1433E7580
     static const uint8_t expected[8] = {0xBA, 0x40, 0x00, 0x00, 0x00, 0x49, 0x8B, 0xCC};
     if (std::memcmp(site - 8, expected, sizeof(expected)) != 0 || site[0] != 0xE8 ||
         site + 5 + *reinterpret_cast<const int32_t*>(site + 1) != exe + FEATURE_TEST_RVA) {

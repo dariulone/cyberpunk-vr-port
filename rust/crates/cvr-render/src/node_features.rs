@@ -99,8 +99,8 @@ static OPTICS_FEED: LazyLock<u64> =
 const MASK_AUTO_GRASS: u32 = 1;
 const MASK_WEAPON_PLANE: u32 = 23;
 /// The capability nodes the default grant covers.
-const CLUSTERED_LIGHTS_CULL_RVA: u32 = 0x410F1C;
-const RENDER_LIGHT_BUFFERS_RVA: u32 = 0x411B94;
+const CLUSTERED_LIGHTS_CULL_RVA: u32 = 0x33F7230;
+const RENDER_LIGHT_BUFFERS_RVA: u32 = 0x3572360;
 
 // ---- the feature bits the shadow-mask pass asks about, per view (answered: they agree; default off)
 
@@ -169,7 +169,13 @@ fn featbit_report() {
         }
     ));
 }
-/// The per-bit feature test (sub_14033E358(work, bit)), answered by the original; with the probe on, the answers
+/// Whether the feature test is detoured: only the probe reads it (feature 87 and the direct callers of the RVA get
+/// the same answers without it). The probe needs CVR_FEATBIT_PROBE at launch, or the export set before the install.
+pub(crate) extern "C" fn feature_bit_wanted() -> bool {
+    // SAFETY: an export.
+    std::env::var_os("CVR_FEATBIT_PROBE").is_some() || unsafe { CyberpunkVR_FeatBitProbe.load(Relaxed) } != 0
+}
+/// The per-bit feature test (sub_1433E75A0(work, bit)), answered by the original; with the probe on, the answers
 /// inside CyberpunkVR_FeatBitNode counted per view.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_nd_feature_bit(work_context: usize, bit: usize) -> u8 {
@@ -358,7 +364,7 @@ fn weapon_passes(node: usize) -> Option<(usize, u32)> {
     }
     None
 }
-/// The render-element pass driver (sub_14033DDA4(node, work, args)): it remembers each pass's flags BEFORE asking
+/// The render-element pass driver (sub_1433F76D0(node, work, args)): it remembers each pass's flags BEFORE asking
 /// whether a weapon-plane pass may draw, so a refused pass followed by one with the same flags draws through a
 /// functor the skipped pass never built (the call through null at +0x2093FC2). A node whose view is refused the
 /// weapon plane runs on a copy of its first 64 bytes whose list (+48, count +60) leaves those passes out.

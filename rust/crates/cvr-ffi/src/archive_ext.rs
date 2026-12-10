@@ -401,7 +401,8 @@ const SERIALIZER_LOAD_HASH: u32 = 2577814646; // ResourceSerializer: a resource 
 const DESERIALIZE_HASH: u32 = 2901686778; // ResourceSerializer: a resource's deserialization job
 const UPDATE_WORLD_LAYER_HASH: u32 = 2254060789; // inkWorldLayer: updates its world widget components
 const SPAWN_FROM_TEMPLATE_HASH: u32 = 2509382878; // EntitySpawner: spawns an entity from a template
-const MESH_APPEARANCE_DTOR_HASH: u32 = 2901936808; // meshMeshAppearance: destructor (not the deleting one)
+const MESH_APPEARANCE_DTOR_HASH: u32 = 2901936808; // meshMeshAppearance: destructor (not the deleting one, 2.5)
+const MESH_APPEARANCE_DELETING_DTOR_HASH: u32 = 0xBFDC0ACD; // meshMeshAppearance: scalar deleting destructor (2.51 inlined non-deleting dtor)
 const RELEASE_WEAK_HASH: u32 = 1073024731; // HandleSharedStorage::ReleaseWeak
 
 /// The game's own last factory: the port's are loaded right after it, into the same index.
@@ -905,11 +906,12 @@ struct RawHandleArray {
 }
 const APPEARANCE_HANDLES: usize = 0x78;
 type MeshAppearanceDtorFn = unsafe extern "C" fn(appearance: *mut u8);
+type MeshAppearanceDeletingDtorFn = unsafe extern "C" fn(appearance: *mut u8, flags: u32) -> *mut u8;
 type ReleaseWeakFn = unsafe extern "C" fn(handle: *mut RawHandleEntry);
-unsafe extern "C" fn detour_mesh_appearance_dtor(appearance: *mut u8) {
+unsafe fn guard_appearance_handles(appearance: *mut u8) {
     let release = RELEASE_WEAK.load(Ordering::Acquire);
     if !appearance.is_null() && release != 0 {
-        // SAFETY: the appearance being destroyed; its handle array as 2.5 lays it out (the layout checked at install).
+        // SAFETY: the appearance being destroyed; its handle array as 2.5/2.51 lays it out (the layout checked at install).
         unsafe {
             let handles = &*(appearance.add(APPEARANCE_HANDLES) as *const RawHandleArray);
             if !handles.entries.is_null() && handles.size <= handles.capacity && handles.capacity < 0x10000 {
@@ -932,14 +934,24 @@ unsafe extern "C" fn detour_mesh_appearance_dtor(appearance: *mut u8) {
             }
         }
     }
-    // SAFETY: the original.
-    unsafe { original::<MeshAppearanceDtorFn>(&MESH_APPEARANCE_DTOR)(appearance) };
+}
+unsafe extern "C" fn detour_mesh_appearance_dtor(appearance: *mut u8) {
+    unsafe {
+        guard_appearance_handles(appearance);
+        original::<MeshAppearanceDtorFn>(&MESH_APPEARANCE_DTOR)(appearance);
+    }
+}
+unsafe extern "C" fn detour_mesh_appearance_deleting_dtor(appearance: *mut u8, flags: u32) -> *mut u8 {
+    unsafe {
+        guard_appearance_handles(appearance);
+        original::<MeshAppearanceDeletingDtorFn>(&MESH_APPEARANCE_DTOR)(appearance, flags)
+    }
 }
 /// The guard relies on the destructor releasing exactly that array: on 2.5 it does, `lea rcx, [rdi+78h]` and a call
-/// 0x23 bytes in. Any other build leaves the destructor unhooked.
-fn appearance_dtor_layout_known(code: usize) -> bool {
+/// 0x23 bytes in; on 2.51 the non-deleting dtor is inlined into the deleting dtor with the same bytes 0x25 bytes in.
+fn appearance_dtor_layout_known(code: usize, offset: usize) -> bool {
     const RELEASE_ARRAY: [u8; 5] = [0x48, 0x8D, 0x4F, 0x78, 0xE8];
-    code != 0 && cvr_engine::code::read::<[u8; 5]>(code + 0x23) == Some(RELEASE_ARRAY)
+    code != 0 && cvr_engine::code::read::<[u8; 5]>(code + offset) == Some(RELEASE_ARRAY)
 }
 
 /// The serializer context's serializables (DynArray<Handle<ISerializable>> at +0x230, 2.5 as ArchiveXL has it).
@@ -1051,30 +1063,57 @@ fn lift_world_widget_limit() {
         log!("[archive] world widget limit: the layer update is not in the address library\n");
         return;
     };
-    const LIMIT: [u8; 4] = [0x83, 0xFB, 0x0A, 0x73]; // cmp ebx, 10; jae rel8
-    const LIFTED: [u8; 5] = [0x83, 0xFB, 0x0A, 0x90, 0x90];
+    const LIMIT_25: [u8; 4] = [0x83, 0xFB, 0x0A, 0x73]; // 2.5: cmp ebx, 10; jae rel8
+    const LIFTED_25: [u8; 5] = [0x83, 0xFB, 0x0A, 0x90, 0x90];
+    const LIMIT_251: [u8; 5] = [0x83, 0xFF, 0x0A, 0x0F, 0x83]; // 2.51: cmp edi, 10; jnb rel32 (in per-widget helper)
+    const LIFTED_251: [u8; 9] = [0x83, 0xFF, 0x0A, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
     // SAFETY: the function's first 0x100 bytes, executable code of the game's image.
     let bytes = unsafe { core::slice::from_raw_parts(code as *const u8, 0x100) };
-    if bytes.windows(LIFTED.len()).any(|w| w == LIFTED) {
+    if bytes.windows(LIFTED_25.len()).any(|w| w == LIFTED_25) {
         log!("[archive] world widget limit: already lifted (ArchiveXL)\n");
         return;
     }
-    let Some(at) = bytes.windows(LIMIT.len()).position(|w| w == LIMIT) else {
-        log!("[archive] world widget limit: the compare is not where 2.5 has it -- NOT lifted\n");
+    let patch_target: Option<(usize, usize)> = if let Some(at) = bytes.windows(LIMIT_25.len()).position(|w| w == LIMIT_25) {
+        Some((code + at + 3, 2))
+    } else {
+        // 2.51 de-inlined the per-widget body into a helper called via `E8 <rel32>` inside the loop (offset ~0x55).
+        let mut found = None;
+        for i in 0..bytes.len().saturating_sub(5) {
+            if bytes[i] == 0xE8 {
+                let rel = i32::from_le_bytes([bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4]]) as isize;
+                let callee = (code + i + 5).wrapping_add_signed(rel);
+                let mut probe = [0u8; 0x180];
+                if cvr_engine::code::read_bytes(callee, &mut probe) {
+                    if probe.windows(LIFTED_251.len()).any(|w| w == LIFTED_251) {
+                        log!("[archive] world widget limit: already lifted (ArchiveXL)\n");
+                        return;
+                    }
+                    if let Some(at) = probe.windows(LIMIT_251.len()).position(|w| w == LIMIT_251) {
+                        found = Some((callee + at + 3, 6));
+                        break;
+                    }
+                }
+            }
+        }
+        found
+    };
+    let Some((branch_addr, nops)) = patch_target else {
+        log!("[archive] world widget limit: the compare is not where 2.5/2.51 has it -- NOT lifted\n");
         return;
     };
-    let branch = (code + at + 3) as *mut u8;
-    // SAFETY: two bytes of the game's code made writable, written and restored.
+    let branch = branch_addr as *mut u8;
+    // SAFETY: branch bytes of the game's code made writable, NOPed and restored.
     unsafe {
         use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
         use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         let mut protection = 0;
-        VirtualProtect(branch.cast(), 2, PAGE_EXECUTE_READWRITE, &mut protection);
-        branch.write(0x90);
-        branch.add(1).write(0x90);
-        VirtualProtect(branch.cast(), 2, protection, &mut protection);
-        FlushInstructionCache(GetCurrentProcess(), branch.cast(), 2);
+        VirtualProtect(branch.cast(), nops, PAGE_EXECUTE_READWRITE, &mut protection);
+        for k in 0..nops {
+            branch.add(k).write(0x90);
+        }
+        VirtualProtect(branch.cast(), nops, protection, &mut protection);
+        FlushInstructionCache(GetCurrentProcess(), branch.cast(), nops);
     }
     log!("[archive] world widget limit lifted\n");
 }
@@ -1323,12 +1362,19 @@ pub unsafe extern "C" fn cvr_archive_install(handle: PluginHandle, sdk: *const S
     );
     let release = reloc::resolve(RELEASE_WEAK_HASH).unwrap_or(0);
     RELEASE_WEAK.store(release, Ordering::Release);
-    if release != 0 && appearance_dtor_layout_known(reloc::resolve(MESH_APPEARANCE_DTOR_HASH).unwrap_or(0)) {
+    if release != 0 && appearance_dtor_layout_known(reloc::resolve(MESH_APPEARANCE_DTOR_HASH).unwrap_or(0), 0x23) {
         hooked += hook(
             MESH_APPEARANCE_DTOR_HASH,
             detour_mesh_appearance_dtor as *const () as usize,
             &MESH_APPEARANCE_DTOR,
             "mesh appearance release guard",
+        );
+    } else if release != 0 && appearance_dtor_layout_known(reloc::resolve(MESH_APPEARANCE_DELETING_DTOR_HASH).unwrap_or(0), 0x25) {
+        hooked += hook(
+            MESH_APPEARANCE_DELETING_DTOR_HASH,
+            detour_mesh_appearance_deleting_dtor as *const () as usize,
+            &MESH_APPEARANCE_DTOR,
+            "mesh appearance release guard (2.51)",
         );
     } else {
         log!("[archive] mesh appearance release guard NOT hooked: unknown destructor layout\n");

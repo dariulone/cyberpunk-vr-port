@@ -108,8 +108,8 @@ pub static g_hud_cb: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static mut g_hud_cb_copy: *mut c_void = null_mut();
 #[export_name = "?g_hud_cb_copy_ptr@detail@cvr@@3PEAEEA"]
 pub static mut g_hud_cb_copy_ptr: *mut u8 = null_mut();
-/// Profiler.cpp's HUD_REQUIRED_MASK_RVA (word_143C1C8A0).
-pub static HUD_REQUIRED_MASK_RVA: usize = 0x3C1C8A0;
+/// Profiler.cpp's HUD_REQUIRED_MASK_RVA (word_1454A4C00).
+pub static HUD_REQUIRED_MASK_RVA: usize = 0x54A4C00;
 
 // ---- the node dispatcher, the frame graph and the producer skips (Mirror.cpp, Profiler.cpp, FrameGraph.cpp,
 // SyncStereo.cpp, Dlss.cpp)
@@ -143,7 +143,7 @@ pub static g_vrcam_dlss_ow: AtomicI32 = AtomicI32::new(0);
 #[export_name = "?g_vrcam_dlss_oh@detail@cvr@@3HC"]
 pub static g_vrcam_dlss_oh: AtomicI32 = AtomicI32::new(0);
 /// Profiler.cpp's DRAWHUD_WORK_RVA: CRenderNode_DrawHUD.
-pub static DRAWHUD_WORK_RVA: u32 = 0x33E388;
+pub static DRAWHUD_WORK_RVA: u32 = 0x3598050;
 
 // ---- the executable (NodeDispatch.cpp)
 /// uint8_t* g_exe_base: the game module's base, set by the stereo install.

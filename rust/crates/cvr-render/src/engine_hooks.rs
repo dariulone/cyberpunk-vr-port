@@ -7,10 +7,10 @@ use core::ffi::c_void;
 use core::ptr::addr_of;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 
-const CLOUDS_NODE_RVA: usize = 0x7F_23B4;
-const SKY_WORK_RVA: usize = 0x7F_8714;
-const NODE_DISPATCH_RVA: usize = 0x33_2F90;
-const VIEW_FEATURE_CHECK_RVA: usize = 0x5D_8D48;
+const CLOUDS_NODE_RVA: usize = 0x357_9D60;
+const SKY_WORK_RVA: usize = 0x340_8E90;
+const NODE_DISPATCH_RVA: usize = 0x33F_1C30;
+const VIEW_FEATURE_CHECK_RVA: usize = 0x340_08A0;
 const MH_OK: i32 = 0;
 const MH_ERROR_ALREADY_CREATED: i32 = 3;
 
@@ -50,7 +50,7 @@ fn enable(target: usize) -> i32 {
 pub extern "C" fn cvr_install_engine_hooks(base: usize) {
     let clouds = base + CLOUDS_NODE_RVA;
     if create(clouds, crate::node_probes::cvr_nd_clouds_node as *const (), &cvr_clouds_node_original) == MH_OK && enable(clouds) == MH_OK {
-        log(format!("[cloudnode] clouds node sub_1407F23B4 hooked @{clouds:016X}"));
+        log(format!("[cloudnode] clouds node sub_143579D60 hooked @{clouds:016X}"));
     } else {
         log(format!("[cloudnode] failed to hook the clouds node @{clouds:016X}"));
     }
@@ -58,7 +58,7 @@ pub extern "C" fn cvr_install_engine_hooks(base: usize) {
     if create(sky, crate::view_reuse::cvr_reuse_sky_work as *const (), &cvr_sky_work_original) == MH_OK && enable(sky) == MH_OK {
         // SAFETY: an exported control.
         let mode = unsafe { core::ptr::read_volatile(addr_of!(crate::declared_moved_exports::CyberpunkVR_SkyReuseMode)) };
-        log(format!("[sky] sky work sub_1407F8714 hooked @{sky:016X} (SkyReuseMode={mode})"));
+        log(format!("[sky] sky work sub_143408E90 hooked @{sky:016X} (SkyReuseMode={mode})"));
     } else {
         log(format!("[sky] failed to hook sky work @{sky:016X} -- both views keep filling one sky"));
     }
@@ -67,7 +67,7 @@ pub extern "C" fn cvr_install_engine_hooks(base: usize) {
         let status = create(node, crate::node_dispatch::cvr_nd_dispatch as *const (), &cvr_node_dispatch_original);
         if status == MH_OK && enable(node) == MH_OK {
             NODE_DISPATCH_HOOKED.store(true, Release);
-            log(format!("[node] node dispatcher sub_140332F90 hooked @{node:016X} (view key published)"));
+            log(format!("[node] node dispatcher sub_1433F1C30 hooked @{node:016X} (view key published)"));
         } else {
             let owned = if status == MH_ERROR_ALREADY_CREATED { " ALREADY_CREATED -- another hook owns it" } else { "" };
             log(format!("[node] failed to hook node dispatcher @{node:016X} (MH_STATUS={status}{owned})"));
@@ -78,7 +78,7 @@ pub extern "C" fn cvr_install_engine_hooks(base: usize) {
     if status == MH_OK && enable(feature) == MH_OK {
         // SAFETY: an exported control.
         let hud = unsafe { core::ptr::read_volatile(addr_of!(crate::declared_moved_exports::CyberpunkVR_HudInVrcam)) };
-        log(format!("[hud] view capability test sub_1405D8D48 hooked @{feature:016X} (HudInVrcam={hud})"));
+        log(format!("[hud] view capability test sub_1434008A0 hooked @{feature:016X} (HudInVrcam={hud})"));
     } else {
         log(format!("[hud] failed to hook view capability test @{feature:016X} (MH_STATUS={status}) -- the second eye keeps the engine's HUD refusal"));
     }

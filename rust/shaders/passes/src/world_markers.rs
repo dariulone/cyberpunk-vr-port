@@ -10,14 +10,24 @@ use crate::common::dot3;
 use spirv_std::glam::{Vec2, Vec3, Vec3Swizzles, Vec4, Vec4Swizzles};
 use spirv_std::spirv;
 
-/// b1: float4 camera[53]; int cameraEye; float3 markerPadding; float4 markerEyePosition, markerRight, markerUp,
-/// markerForward, markerProjection.
+/// b0: GlobalShaderConsts (528 bytes): [32].x is the 2.51 stereo-enabled flag.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Global {
+    pub consts: [Vec4; 32],
+    pub stereo_enabled: i32,
+    pub pad_y: i32,
+    pub pad_z: i32,
+    pub pad_w: i32,
+}
+/// b1: float4 camera[53]; float cameraDynamicDepth; int cameraEye; float2 markerPadding;
+/// float4 markerEyePosition, markerRight, markerUp, markerForward, markerProjection.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Camera {
     pub camera: [Vec4; 53],
+    pub dynamic_depth: f32,
     pub eye: i32,
-    pub padding_x: f32,
     pub padding_y: f32,
     pub padding_z: f32,
     pub eye_position: Vec4,
@@ -198,9 +208,33 @@ macro_rules! stereo_variant {
         }
     };
 }
-stereo_variant!(sprite_stereo_main, |m| if m.v[1].x != 0.0 { m.v[1].x } else { m.v[2].x }, false);
-stereo_variant!(text_stereo_main, |m| if m.v[2].x != 0.0 { m.v[2].x } else { m.v[1].x }, false);
-stereo_variant!(sprite_stereo_z_main, |m| if m.v[1].z != 0.0 { m.v[1].z } else { m.v[2].x }, false);
+macro_rules! stereo_variant_global {
+    ($name:ident) => {
+        #[spirv(vertex)]
+        #[allow(clippy::too_many_arguments)]
+        pub fn $name(
+            position: Vec3,
+            uv: Vec2,
+            color: Vec4,
+            #[spirv(uniform, descriptor_set = 0, binding = 0)] g: &Global,
+            #[spirv(uniform, descriptor_set = 0, binding = 1)] c: &Camera,
+            #[spirv(uniform, descriptor_set = 0, binding = 5)] o: &Object,
+            #[spirv(uniform, descriptor_set = 0, binding = 7)] m: &Material,
+            #[spirv(position)] out_position: &mut Vec4,
+            out_uv: &mut Vec4,
+            out_color: &mut Vec3,
+        ) {
+            let offset = if g.stereo_enabled != 0 { m.v[1].x } else { 0.0 };
+            let (p, t, k) = stereo_sprite(position, uv, color, offset, false, c, o);
+            *out_position = p;
+            *out_uv = t;
+            *out_color = k;
+        }
+    };
+}
+stereo_variant_global!(sprite_stereo_main);
+stereo_variant_global!(text_stereo_main);
+stereo_variant_global!(sprite_stereo_z_main);
 stereo_variant!(sprite_stereo_one_main, |m| m.v[1].x, true);
 
 /// The procedural quad: its corner from the vertex id and the material's size.

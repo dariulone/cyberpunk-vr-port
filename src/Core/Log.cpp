@@ -160,8 +160,8 @@ static bool IsInGameModule(uintptr_t addr) {
 }
 
 static bool IsReadableAddressRange(uintptr_t addr, size_t size) {
-    if (!addr || size == 0) return false;
-    if (addr < 0x10000000000ULL) return false; // reject small/tagged values like 0x0000000100000000
+    if (addr < 0x10000ULL || size == 0 || addr > 0x7FFFFFFFFFFFULL) return false;
+    if (size > 0x7FFFFFFFFFFFULL - addr) return false;
 
     MEMORY_BASIC_INFORMATION mbi = {};
     if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) != sizeof(mbi)) {

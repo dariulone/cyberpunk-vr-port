@@ -133,7 +133,7 @@ inline bool CanvasToWorldLevel(const SourceProjection& source,const MarkerAnchor
     for(int i=0;i<3;++i)world[i]=float(anchor.world[i]+(vx*right[i]+vy*up[i])/inverseDepth);
     return std::isfinite(world[0]) && std::isfinite(world[1]) && std::isfinite(world[2]);
 }
-// The text builder (sub_1422F63D0) rounds the matrix's translation to the canvas pixel while the HUD snaps
+// The text builder (sub_143929050) rounds the matrix's translation to the canvas pixel while the HUD snaps
 // (dword_143944288); lifted into the world, that pixel is a step against it when the head moves. The record's own
 // translation goes back where the builder's rounds from it.
 inline bool TextTranslationExact(float* matrix,float x,float y) {

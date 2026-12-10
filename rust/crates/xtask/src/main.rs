@@ -258,7 +258,7 @@ const GIT: &str = "$(git -C $RepoRoot rev-parse --short HEAD 2>$null)";
 const DATE: &str = "$(Get-Date -Format \"yyyy-MM-dd\")";
 
 fn dist(args: &[String]) -> R<()> {
-    let mut version = "0.2.8.5".to_string();
+    let mut version = "0.2.9".to_string();
     let mut build_dir = release::DEFAULT_BUILD_DIR.to_string();
     let (mut zip, mut force) = (false, false);
     let mut it = args.iter();
@@ -329,8 +329,8 @@ fn dist(args: &[String]) -> R<()> {
     // -- and the C++ build's own DXIL of those, which the plugin draws with by default again (cvr_gpu::dxil: the C++
     // build's shaders unless CVR_SHADER_RUST=1), under the C++ package's names
     for (src, name) in [
-        ("scope_glass_649567EB5A039A01.dxil", "CyberpunkVR_ScopeGlass_649567EB5A039A01.dxil"),
-        ("scope_glass_372EEC30C414B67A.dxil", "CyberpunkVR_ScopeGlass_372EEC30C414B67A.dxil"),
+        ("scope_glass_B4D6A890CEFEB6E6.dxil", "CyberpunkVR_ScopeGlass_B4D6A890CEFEB6E6.dxil"),
+        ("scope_glass_D9444136EBDC3DD1.dxil", "CyberpunkVR_ScopeGlass_D9444136EBDC3DD1.dxil"),
         ("sight_reflex_ps.dxil", "CyberpunkVR_SightPs.dxil"),
         ("sight_reflex_vs.dxil", "CyberpunkVR_SightVs.dxil"),
         ("sight_reflex_ps_scope.dxil", "CyberpunkVR_SightPsScope.dxil"),
@@ -347,13 +347,13 @@ fn dist(args: &[String]) -> R<()> {
     // light merge (all), dxc, engine-stereo merge (counted), RT (counted), eye, bloom, particle lighting, light cull,
     // distant light, probe cull. The twins by engine shader hash: (folder in src\Shaders, folder in the package, hashes)
     let hashed: [(&str, &str, &[&str]); 3] = [
-        ("asym_fog", "asym", &["3bec9b299e5c0610", "601954c7c7c00b49", "b098a198a7565e1d", "f60d19af775ca034"]),
+        ("asym_fog", "asym", &["22bbb7b4da6f81fa", "3d42f3c938ca8f68", "87e898b12dbb807a", "de8a5b4e964470a2"]),
         (
             "asym_ssr",
             "asym_ssr",
-            &["842ab722bfe403cd", "b86f8871454997e6", "c827b32cf54f25fb", "8661cc86756e2ecc", "07c867b70fba5da4", "acaedc11005a92d0", "5e01aaacc7c617d2", "e5741046a837b9cc"],
+            &["295be0a35f1c0e1e", "4a9d608e972b9bcc", "506cb7760c1bbf74", "5d31858a190266e7", "6400b9e5d8660cec", "7fd5afac782514d0", "c754b6136a31c3cf", "cb4bd9bfac1b636f", "cd8a499553e5dc2c", "e634d60535043aa0"],
         ),
-        ("asym_shadow", "asym_shadow", &["753b3bed8df87d53"]),
+        ("asym_shadow", "asym_shadow", &["7d99fd84941ff6af"]),
     ];
     for (src_dir, dst_dir, hashes) in hashed {
         for h in hashes {
@@ -364,7 +364,7 @@ fn dist(args: &[String]) -> R<()> {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\view_dir\\{name}"))?;
     }
-    for h in ["33f28d9a0e7a8352", "1cbc87916ec8e03c", "1381eb9e608485d7", "059246fd5e64ea98"] {
+    for h in ["3f10801f9e10a7be", "518f4a6989d69d48", "5db38c7dc720cd09", "bd244a4f6c553a6d"] {
         p.add(&need(shaders.join("asym_ao").join(format!("{h}.dxil")), &format!("cone-AO shift twin {h}"))?, &format!("{plugin}\\shaders\\asym_ao\\{h}.dxil"))?;
     }
     let counted = |dir: &str, at_least: usize, what: &str| -> R<Vec<PathBuf>> {
@@ -375,14 +375,28 @@ fn dist(args: &[String]) -> R<()> {
         }
         Ok(v)
     };
+    for f in counted("asym_ssr_es", 8, "engine-stereo SSR twins without wide merge")? {
+        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        p.add(&f, &format!("{plugin}\\shaders\\asym_ssr_es\\{name}"))?;
+    }
+    for f in counted("asym_ao_es", 3, "engine-stereo cone-AO twins without wide merge")? {
+        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        p.add(&f, &format!("{plugin}\\shaders\\asym_ao_es\\{name}"))?;
+    }
+    let ham_es_rel = format!("{plugin}\\shaders\\hidden_area_es");
+    let ham_es_files = p.tree(&need(shaders.join("hidden_area_es"), "engine-stereo hidden-area twins")?, &ham_es_rel)?;
+    if ham_es_files < 117 {
+        return Err(format!("engine-stereo hidden-area twins: {ham_es_files} of 117 in src\\Shaders\\hidden_area_es"));
+    }
+    p.folder(&ham_es_rel, ham_es_files);
     for f in counted("asym_particles", 106, "particle-facing twins")? {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\asym_particles\\{name}"))?;
     }
-    for name in ["1a6a7c32da1959d6.dxil", "d1b593e255bfcb11.dxil"] {
+    for name in ["1a6a7c32da1959d6.dxil", "b04c1690978f7704.dxil"] {
         p.add(&need(shaders.join("asym_expo").join(name), &format!("auto-exposure twin {name}"))?, &format!("{plugin}\\shaders\\asym_expo\\{name}"))?;
     }
-    p.add(&need(shaders.join("screen_fx\\6924aa01ad878186.dxil"), "Sandevistan screen-effect twin")?, &format!("{plugin}\\shaders\\screen_fx\\6924aa01ad878186.dxil"))?;
+    p.add(&need(shaders.join("screen_fx\\87bbe44c4efac94e.dxil"), "Sandevistan screen-effect twin")?, &format!("{plugin}\\shaders\\screen_fx\\87bbe44c4efac94e.dxil"))?;
     for f in dxil_in(&need(shaders.join("stereo_light_merge"), "merged tiled-light twins")?)? {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_light_merge\\{name}"))?;
@@ -405,15 +419,15 @@ fn dist(args: &[String]) -> R<()> {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_rt\\{name}"))?;
     }
-    for f in counted("stereo_eye", 77, "engine-stereo eye twins")? {
+    for f in counted("stereo_eye", 82, "engine-stereo eye twins")? {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_eye\\{name}"))?;
     }
     for (dir, h, what) in [
         ("stereo_bloom", "83848f96b80814d5", "stereo bloom prefilter"),
-        ("stereo_particle_lighting", "e4c84ae0e5616f91", "stereo particle-lighting allocator"),
+        ("stereo_particle_lighting", "106f7eabf46d2ee7", "stereo particle-lighting allocator"),
         ("stereo_light_cull", "37851ec24d58e673", "stereo light-culling twin"),
-        ("stereo_distant_light", "6a1544708bf0067e", "stereo distant-light culler"),
+        ("stereo_distant_light", "b1b3bbb47d9d5778", "stereo distant-light culler"),
         ("stereo_probe_cull", "355ba40185eeae65", "stereo probe-culling twin"),
     ] {
         p.add(&need(shaders.join(dir).join(format!("{h}.dxil")), what)?, &format!("{plugin}\\shaders\\{dir}\\{h}.dxil"))?;

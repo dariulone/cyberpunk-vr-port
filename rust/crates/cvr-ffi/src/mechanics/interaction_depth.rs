@@ -23,9 +23,8 @@ static REPORTED_HUB: super::PerPlayer = super::PerPlayer::new();
 static REPORTED_DEPTH: AtomicBool = AtomicBool::new(false);
 
 /// The mod's promptVisible(): the UIInteractions blackboard's InteractionChoiceHub holds a hub with choices.
-fn prompt_visible() -> Result<bool, String> {
-    let defs = super::boards::defs()?;
-    let Ok(choices) = super::boards::hub_choices(&defs)? else { return Ok(false) };
+fn prompt_visible(player: &Handle) -> Result<bool, String> {
+    let Ok(choices) = super::boards::hub_choices_cached(player)? else { return Ok(false) };
     if REPORTED_HUB.first() {
         cvr_host::vlog!("[mechanics] interaction depth: InteractionChoiceHub read from Rust (choices={choices:?})\n");
     }
@@ -37,7 +36,7 @@ fn measure() -> Result<(f64, &'static str), String> {
     let mut player = Handle::null();
     // SAFETY: GetPlayer(GameInstance) into a handle of ours.
     unsafe { crate::anim_lookup::get_player(&mut player) };
-    if player.is_null() || !prompt_visible()? {
+    if player.is_null() || !prompt_visible(&player)? {
         return Ok((0.0, "none"));
     }
     let Some((o, f_cam, up_cam)) = view::camera_axes()? else { return Ok((0.0, "none")) };

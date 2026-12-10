@@ -2,7 +2,7 @@
 //!
 //! The graph node and the definition tree node must agree: the graph's exact shape (handle, order, view flag, object,
 //! vtable, work and the first definition word), the tree root of that object, and a tree path from it to the target
-//! RENDER ELEMENTS node (vtable 0x30947B8, work 0x33DDA4, its exact destructor). The node's 64-byte header -- its
+//! RENDER ELEMENTS node (vtable 0x49A6A58, work 0x33F76D0, its exact destructor). The node's 64-byte header -- its
 //! vtable and the owned 48-byte stage vector at +0x30 -- and every stage are read twice, with the tree and the graph
 //! revalidated and the header read a final time. Native definition bytes only: the caller holds the original
 //! definition owner while reading; neither a copied tree nor this snapshot grants lifetime, callback, clone,
@@ -15,8 +15,8 @@
 use super::definition_tree::{self as tree, Kind, Snapshot as Tree};
 use super::graph_snapshot::{field_u32, field_u64, Node};
 
-pub const WORK_RVA: u64 = 0x33DDA4;
-pub const VTABLE_RVA: u64 = 0x30947B8;
+pub const WORK_RVA: u64 = 0x33F76D0;
+pub const VTABLE_RVA: u64 = 0x49A6A58;
 pub const HEADER_BYTES: usize = 64;
 pub const STAGE_BYTES: usize = 48;
 pub const MAX_STAGES: u32 = tree::MAX_ARRAY_CAPACITY;
@@ -53,7 +53,7 @@ pub fn graph_shape(graph: &Node, tree: &Tree) -> bool {
     let id = graph.handle & 0xDFFF_FFFF;
     tree.ready()
         && base != 0
-        && base <= u64::MAX - 0x3BCDCA8
+        && base <= u64::MAX - 0x4FD3DB8
         && id < 65536
         && (graph.handle == id || graph.handle == (id | 0x2000_0000))
         && graph.order == field_u32(&graph.bytes, 0)

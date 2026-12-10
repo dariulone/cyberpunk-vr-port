@@ -10,19 +10,19 @@ extern "C" {
     fn cvr_cpp_telemetry_free_delta() -> usize;
 }
 
-/// movss [rsi+0CCCh],xmm3 / je
-const PATTERN: &[u8] = b"\xF3\x0F\x11\x9E\xCC\x0C\x00\x00\x74\x5C";
-const MASK: &[u8] = b"xxxxxxxxxx";
+/// 2.51 (0x2456EC1): movss [rsi+0CCCh],xmm2 / jz +4Fh / mulss xmm6,[rsi+0CC8h]
+const PATTERN: &[u8] = b"\xF3\x0F\x11\x96\xCC\x0C\x00\x00\x74\x4F\xF3\x0F\x59\xB6\xC8\x0C\x00\x00";
+const MASK: &[u8] = b"xxxxxxxxxxxxxxxxxx";
 const REPLACE: usize = 8;
 
 pub fn stub(at: usize, site: usize, telemetry: u64) -> Code {
     let mut c = Code::new(at);
-    c.bytes(&[0xF3, 0x0F, 0x11, 0x9E, 0xCC, 0x0C, 0x00, 0x00]) // the original movss
+    c.bytes(&[0xF3, 0x0F, 0x11, 0x96, 0xCC, 0x0C, 0x00, 0x00]) // the original movss
         .bytes(&[0x50]) // push rax
         .mov_rax(telemetry)
         .bytes(&[0xFF, 0x00]) // inc dword [rax]
         .bytes(&[0x48, 0x89, 0x70, 0x08]) // mov [rax+8],rsi
-        .bytes(&[0xF3, 0x0F, 0x11, 0x58, 0x10]) // movss [rax+10h],xmm3
+        .bytes(&[0xF3, 0x0F, 0x11, 0x50, 0x10]) // movss [rax+10h],xmm2
         .bytes(&[0x58]) // pop rax
         .jmp(site + REPLACE);
     c

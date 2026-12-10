@@ -151,9 +151,20 @@ def tokens(container, work):
     subprocess.run([DXC, '-dumpbin', src, '-Fc', out], check=True, capture_output=True)
     text = open(out, encoding='utf-8', errors='replace').read()
     m = re.search(r'(?m)^define void @([\w.$]+)\(\)[^\n]*\{$', text)
-    name = m.group(1) if m else None
-    body = text[m.start():] if m else ''
-    body = body[:body.find('\n}\n')]
+    if m:
+        name = m.group(1)
+        body = text[m.start():]
+        body = body[:body.find('\n}\n')]
+    else:
+        # DXIL library (e.g. stereo_rt raygen): concatenate all defined functions.
+        defs = list(re.finditer(r'(?m)^define [^\n]*@([\w.$]+)\([^\n]*\{$', text))
+        name = ','.join(d.group(1) for d in defs[:3]) if defs else None
+        chunks = []
+        for d in defs:
+            b = text[d.start():]
+            end = b.find('\n}\n')
+            chunks.append(b[:end] if end >= 0 else b)
+        body = '\n'.join(chunks)
     seq = []
     for line in body.splitlines()[1:]:
         m = CALL.search(line)

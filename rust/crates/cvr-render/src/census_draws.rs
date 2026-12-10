@@ -266,8 +266,8 @@ pub unsafe extern "C" fn cvr_census_sight_axis_note(
 
 // ---- the grading LUT's source table ----------------------------------------------------------------------------
 
-/// GenerateTonemappingLUT (sub_140F60474).
-const TONEMAP_LUT_RVA: usize = 0xF6_0474;
+/// GenerateTonemappingLUT (sub_143580B40).
+const TONEMAP_LUT_RVA: usize = 0x358_0B40;
 static LUT_TABLE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// MAIN's LUT builds so far, and what the second view's previous build saw.
 static MAIN_BUILDS: AtomicU64 = AtomicU64::new(0);
@@ -469,7 +469,7 @@ pub extern "C" fn cvr_census_cascade_report() {
 /// The cascade node's draws by side (0, 1, anything else), with diagnostics on.
 #[no_mangle]
 pub extern "C" fn cvr_census_cascade_draw_seen(work: usize, base: usize, side: i32) {
-    const CASCADE_NODE_RVA: usize = 0x4E_DFE0;
+    const CASCADE_NODE_RVA: usize = 0x355_4200;
     // SAFETY: exports of the C++ half.
     unsafe {
         if !diagnostics()

@@ -327,12 +327,71 @@ pub fn dpad_chord(ctrl: &mut ControllerState, chord: &mut Chord, chord_stick: f3
     }
 }
 
+/// Tracks stick-click ownership latches shared between D-pad emulation and the cyberware chord.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChordLatches {
+    /// A D-pad direction was emitted during the current left-stick click hold (cleared on L3 release).
+    pub dpad_latched: bool,
+    /// The cyberware chord claimed the current stick hold (cleared when that stick click releases).
+    pub cyberware_latched: bool,
+}
+
+/// Resolves the cyberware chord against D-pad emulation and two-handed / off-hand weapon holds.
+///
+/// While the off-hand holds a two-handed foregrip (`CyberpunkVR_TwoHandActive`) or carries a weapon
+/// (`CyberpunkVR_CarryLeft`), or while the current left-stick hold is already owned by D-pad emulation,
+/// the chord is disallowed so clicking the left stick never drops the two-handed grip or strips D-pad bits.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_cyberware_chord(
+    ctrl: &mut ControllerState,
+    latches: &mut ChordLatches,
+    lh_sticks: bool,
+    left_clicked: bool,
+    right_clicked: bool,
+    dpad_used: bool,
+    input_active: bool,
+    offhand_weapon: bool,
+    mut update: impl FnMut(bool, f32, bool, bool) -> bool,
+) -> bool {
+    let cw_stick = if lh_sticks { right_clicked } else { left_clicked };
+    if !cw_stick {
+        latches.cyberware_latched = false;
+    }
+    if !left_clicked {
+        latches.dpad_latched = false;
+    } else if dpad_used && !latches.cyberware_latched {
+        latches.dpad_latched = true;
+    }
+    let dpad_owned = !latches.cyberware_latched && (latches.dpad_latched || dpad_used);
+    let active = input_active && !offhand_weapon && !dpad_owned;
+    let raw_claim = if lh_sticks {
+        update(right_clicked, ctrl.right_grip, left_clicked, active)
+    } else {
+        update(left_clicked, ctrl.left_grip, right_clicked, active)
+    };
+    let claim = raw_claim && !offhand_weapon && !dpad_owned;
+    if claim {
+        if cw_stick {
+            latches.cyberware_latched = true;
+        }
+        if lh_sticks {
+            ctrl.right_grip = 0.0;
+            ctrl.buttons &= !(0x000f | XB_RIGHT_THUMB);
+        } else {
+            ctrl.left_grip = 0.0;
+            ctrl.buttons &= !0x000f; // no D-pad from the same chord
+        }
+    }
+    claim
+}
+
 /// The deferred L3 (sprint) and the scanner's click: the raw left click's owners (cvr_input::scanner).
 struct ClickOwners {
     deferred: cvr_input::scanner::DeferredLeftStickClick,
     scanner: cvr_input::scanner::ScannerClick,
     scanner_tick: u64,
     grenade: cvr_input::grenade_stick::GrenadeStick,
+    chords: ChordLatches,
 }
 static CLICKS: Mutex<Option<ClickOwners>> = Mutex::new(None);
 /// The combat gadget's chord (cvr_input::gadget_hold) and whether it holds RB now.
@@ -361,6 +420,9 @@ extern "C" {
     fn cvr_fingergrip_grip_from_fingers() -> bool;
     /// rust/crates/cvr-rig/src/vrik/cyberware_chord.rs.
     fn cvr_cyberware_chord_update(l3: bool, grip: f32, r3: bool, input_active: bool) -> bool;
+    /// Two-handed foregrip / left-hand weapon carry (cvr-rig shared_globals.rs): off-hand owns its grip.
+    static CyberpunkVR_TwoHandActive: i32;
+    static CyberpunkVR_CarryLeft: i32;
     /// The game's menu mode (cvr-render cpp_services.rs), the lobby's world shown (menu_lobby.rs), the VR menu holding
     /// the buttons (cvr-rig vr_menu).
     fn GetMenuMode() -> i32;
@@ -570,6 +632,7 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
             scanner: Default::default(),
             scanner_tick: 0,
             grenade: Default::default(),
+            chords: Default::default(),
         });
         // A pin-type belt prop held: its controller's fresh click is the grenade's (the script side picks the hand).
         let grenade_owner = cvr_input::grenade_stick::GRENADE_STICK_HAND.load(Ordering::Relaxed);
@@ -640,8 +703,6 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
             Ordering::Relaxed,
         );
         chord.thumbrest_shift = f.gameplay_active && thumbrest && cvr_input::modifier::thumbrest_held(tick) && !captured;
-        // The click's owner resolved before either chord sees L3.
-        dpad_chord(ctrl, &mut chord, CyberpunkVR_DpadChordStick, scanner_claim, grenade_claim != 0);
         // Left-handed with traded sticks (xr_left_handed_bindings >= 2): weapon-hand stick is LEFT (slide release /
         // combat gadget), off-hand stick is RIGHT (cyberware chord / deferred sprint). Prevents left-hand grip + stick
         // click from tripping the cyberware chord and zeroing ctrl.left_grip (dropping the held firearm!).
@@ -649,8 +710,9 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
         // THE COMBAT GADGET (the pad's RB): the weapon hand's grip held and stick pressed in for half a second, RB
         // until either lets go; the click is withheld from the game from its press, and given back as a short weapon
         // stick click when it was let go before that (the slide's release with the grip held).
-        let mut gadget_claimed_left = false;
-        {
+        // Evaluated before dpad_chord so in left-handed traded-sticks mode (where weapon_stick is L3), holding
+        // left grip + L3 to aim/throw a combat gadget never hijacks the right stick into D-pad directions.
+        let gadget_res = {
             let weapon_stick = if lh_sticks { chord.left_stick_clicked } else { right_clicked };
             let other_stick = if lh_sticks { right_clicked } else { chord.left_stick_clicked };
             let weapon_grip = if lh_sticks { ctrl.left_grip } else { ctrl.right_grip };
@@ -661,6 +723,7 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
                 && !menu
                 && !captured
                 && !cvr_menu_lobby_world_shown()
+                && !(lh_sticks && scanner_claim)
                 && grenade_claim != if lh_sticks { 0 } else { 1 }
                 // L3 + R3 (the overlay) and PSVR2's Triangle + R3 are their own chords
                 && !other_stick
@@ -668,16 +731,7 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
                 && !core::ptr::read_volatile(&raw const g_isInVehicle);
             let mut gadget = GADGET.lock().unwrap_or_else(|p| p.into_inner());
             let g = gadget.step(weapon_stick, weapon_grip, allowed, tick);
-            if lh_sticks {
-                // In left-handed traded-sticks mode, left stick is the weapon stick (not deferred sprint),
-                // so emit XB_LEFT_THUMB directly when not claimed by gadget hold, or on short release tap.
-                if g.claimed {
-                    gadget_claimed_left = true;
-                    ctrl.buttons &= !XB_LEFT_THUMB;
-                } else if weapon_stick && !other_stick && !scanner_claim && grenade_claim != 0 {
-                    ctrl.buttons |= XB_LEFT_THUMB;
-                }
-            } else if g.claimed {
+            if g.claimed {
                 ctrl.buttons &= !weapon_bit;
             }
             if g.rb {
@@ -689,34 +743,49 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
             if g.rb != GADGET_RB.swap(g.rb, Ordering::Relaxed) {
                 log!("[gadget] the combat gadget's chord (weapon grip + stick held): RB {}\n", if g.rb { "held" } else { "released" });
             }
-        }
-        let claim = if lh_sticks {
-            let c = cvr_cyberware_chord_update(right_clicked, ctrl.right_grip, chord.left_stick_clicked,
-                f.gameplay_active && !scanner_claim && grenade_claim < 0);
-            if c {
-                ctrl.right_grip = 0.0;
-                ctrl.buttons &= !(0x000f | XB_RIGHT_THUMB);
-            }
-            c
-        } else {
-            let c = cvr_cyberware_chord_update(chord.left_stick_clicked, ctrl.left_grip, right_clicked,
-                f.gameplay_active && !scanner_claim && grenade_claim < 0);
-            if c {
-                ctrl.left_grip = 0.0;
-                ctrl.buttons &= !0x000f; // no D-pad from the same chord
-            }
-            c
+            g
         };
+        let gadget_claimed_left = lh_sticks && gadget_res.claimed;
+        // The click's owner resolved before either chord sees L3.
+        dpad_chord(ctrl, &mut chord, CyberpunkVR_DpadChordStick, scanner_claim, grenade_claim != 0 && !gadget_claimed_left);
+        let offhand_weapon = core::ptr::read_volatile(&raw const CyberpunkVR_TwoHandActive) != 0
+            || core::ptr::read_volatile(&raw const CyberpunkVR_CarryLeft) != 0;
+        let claim = resolve_cyberware_chord(
+            ctrl,
+            &mut owners.chords,
+            lh_sticks,
+            chord.left_stick_clicked,
+            right_clicked,
+            chord.dpad_used,
+            f.gameplay_active && !scanner_claim && grenade_claim < 0,
+            offhand_weapon,
+            |l3, grip, r3, active| cvr_cyberware_chord_update(l3, grip, r3, active),
+        );
         // THE DEFERRED L3 (sprint): emitted on a release no other owner used.
         let overlay_chord = cvr_settings::lc!(xrVrInterface) != 0 && ui[0].stick_click && right_clicked;
         if !lh_sticks {
-            let other_owner = grenade_claim == 0 || scanner_claim || claim || overlay_chord || chord.dpad_used || cvr_input::modifier::SWIPE_USED_CLICK.load(Ordering::Relaxed);
+            let other_owner = grenade_claim == 0
+                || scanner_claim
+                || claim
+                || overlay_chord
+                || chord.dpad_used
+                || owners.chords.dpad_latched
+                || cvr_input::modifier::SWIPE_USED_CLICK.load(Ordering::Relaxed);
             if owners.deferred.update(chord.left_stick_clicked, other_owner) {
                 ctrl.buttons |= XB_LEFT_THUMB;
                 CyberpunkVR_LeftStickClicks.fetch_add(1, Ordering::SeqCst);
             }
-        } else {
-            let _ = gadget_claimed_left;
+        } else if !gadget_claimed_left
+            && chord.left_stick_clicked
+            && !right_clicked
+            && !scanner_claim
+            && grenade_claim != 0
+            && !chord.dpad_used
+            && !owners.chords.dpad_latched
+        {
+            // In left-handed traded-sticks mode, left stick is the weapon stick (not deferred sprint),
+            // so emit XB_LEFT_THUMB directly when not claimed by gadget hold or D-pad emulation.
+            ctrl.buttons |= XB_LEFT_THUMB;
         }
         // seated, the click held on is the game's own L3 (the autodrive's hold)
         let driving = f.gameplay_active && f.sync_ok && focused && !menu && !captured && core::ptr::read_volatile(&raw const g_isInVehicle);
@@ -885,6 +954,177 @@ mod tests {
         assert_eq!(c.buttons, XB_DPAD_LEFT);
         assert!(chord.dpad_used && chord.triangle_shift);
         assert_eq!(c.right_thumb_x, 0.0);
+    }
+
+    #[test]
+    fn two_hand_grip_survives_left_stick_dpad_and_sprint() {
+        let mut hold = cvr_input::cyberware_hold::CyberwareHold::new();
+        let mut latches = ChordLatches::default();
+        let mut deferred = cvr_input::scanner::DeferredLeftStickClick::default();
+        let mut step = |now: u64, l3: bool, grip: f32, rx: f32, ry: f32, offhand_weapon: bool| -> (ControllerState, bool, bool, bool) {
+            let mut c = ControllerState::default();
+            let mut chord = Chord::default();
+            map_hand(&mut c, 0, &HandInput { grip, click: l3, ..Default::default() }, &mut chord);
+            map_hand(&mut c, 1, &HandInput { stick_x: rx, stick_y: ry, ..Default::default() }, &mut chord);
+            dpad_chord(&mut c, &mut chord, 0.9, false, true);
+            let mut fired = false;
+            let claim = resolve_cyberware_chord(
+                &mut c,
+                &mut latches,
+                false,
+                chord.left_stick_clicked,
+                false,
+                chord.dpad_used,
+                true,
+                offhand_weapon,
+                |stick, g, r3, allowed| {
+                    let res = hold.step(stick, g, r3, allowed, now);
+                    fired = res.fire;
+                    res.claimed
+                },
+            );
+            let other = claim || chord.dpad_used || latches.dpad_latched;
+            if deferred.update(chord.left_stick_clicked, other) {
+                c.buttons |= XB_LEFT_THUMB;
+            }
+            (c, claim, fired, latches.dpad_latched)
+        };
+
+        // Player grips two-handed foregrip first.
+        let (c, claim, fired, _) = step(1000, false, 1.0, 0.0, 0.0, true);
+        assert!(!claim && !fired && c.left_grip == 1.0);
+
+        // Clicks L3 (without moving right stick yet) and holds past 500 ms -> grip must NEVER drop.
+        for t in (1050..=1650).step_by(50) {
+            let (c, claim, fired, _) = step(t, true, 1.0, 0.0, 0.0, true);
+            assert!(!claim && !fired, "cyberware must not claim while holding 2H at t={t}");
+            assert_eq!(c.left_grip, 1.0, "2H grip must stay pressed at t={t}");
+        }
+
+        // Tilts right stick up for D-pad Up while still holding 2H grip -> D-pad Up and grip both intact.
+        let (c, claim, fired, latched) = step(1700, true, 1.0, 0.0, 0.95, true);
+        assert!(!claim && !fired && latched);
+        assert_eq!(c.left_grip, 1.0);
+        assert_eq!(c.buttons, XB_DPAD_UP);
+
+        // Returns right stick to center, then releases L3 while keeping 2H grip -> no stray sprint, grip intact.
+        let (c, _, _, latched) = step(1750, true, 1.0, 0.0, 0.0, true);
+        assert_eq!(c.left_grip, 1.0);
+        assert!(latched);
+        let (c, _, _, latched) = step(1800, false, 1.0, 0.0, 0.0, true);
+        assert!(!latched);
+        assert_eq!(c.left_grip, 1.0);
+        assert_eq!(c.buttons, 0, "D-pad hold must not emit deferred L3 sprint on release");
+
+        // Second L3 tap without tilting right stick emits sprint on release without dropping 2H grip.
+        let (c, _, _, _) = step(1850, true, 1.0, 0.0, 0.0, true);
+        assert_eq!(c.left_grip, 1.0);
+        let (c, _, _, _) = step(1900, false, 1.0, 0.0, 0.0, true);
+        assert_eq!(c.left_grip, 1.0);
+        assert_eq!(c.buttons, XB_LEFT_THUMB);
+    }
+
+    #[test]
+    fn left_handed_traded_sticks_two_hand_grip_survives_stick_click() {
+        let mut hold = cvr_input::cyberware_hold::CyberwareHold::new();
+        let mut latches = ChordLatches::default();
+        let mut c = ControllerState::default();
+        let mut chord = Chord::default();
+        map_hand(&mut c, 0, &HandInput { click: true, ..Default::default() }, &mut chord);
+        map_hand(&mut c, 1, &HandInput { grip: 1.0, stick_x: -0.95, click: true, ..Default::default() }, &mut chord);
+        dpad_chord(&mut c, &mut chord, 0.9, false, true);
+        let claim = resolve_cyberware_chord(
+            &mut c,
+            &mut latches,
+            true,
+            chord.left_stick_clicked,
+            true,
+            chord.dpad_used,
+            true,
+            true,
+            |stick, g, r3, allowed| hold.step(stick, g, r3, allowed, 1000).claimed,
+        );
+        assert!(!claim);
+        assert_eq!(c.right_grip, 1.0);
+        assert_eq!(c.buttons & XB_DPAD_LEFT, XB_DPAD_LEFT);
+    }
+
+    #[test]
+    fn dpad_used_first_blocks_cyberware_claim_when_grip_squeezed() {
+        let mut hold = cvr_input::cyberware_hold::CyberwareHold::new();
+        let mut latches = ChordLatches::default();
+
+        // Frame 1: L3 + right stick right -> D-pad Right emitted, latched.
+        let mut c = ControllerState::default();
+        let mut chord = Chord::default();
+        map_hand(&mut c, 0, &HandInput { click: true, ..Default::default() }, &mut chord);
+        map_hand(&mut c, 1, &HandInput { stick_x: 0.95, ..Default::default() }, &mut chord);
+        dpad_chord(&mut c, &mut chord, 0.9, false, true);
+        let claim = resolve_cyberware_chord(&mut c, &mut latches, false, true, false, chord.dpad_used, true, false, |l3, g, r3, a| {
+            hold.step(l3, g, r3, a, 1000).claimed
+        });
+        assert!(!claim && latches.dpad_latched && c.buttons == XB_DPAD_RIGHT);
+
+        // Frame 2: Right stick centered, player squeezes left grip while still holding L3 -> grip preserved.
+        let mut c = ControllerState::default();
+        let mut chord = Chord::default();
+        map_hand(&mut c, 0, &HandInput { grip: 1.0, click: true, ..Default::default() }, &mut chord);
+        map_hand(&mut c, 1, &HandInput::default(), &mut chord);
+        dpad_chord(&mut c, &mut chord, 0.9, false, true);
+        let claim = resolve_cyberware_chord(&mut c, &mut latches, false, true, false, chord.dpad_used, true, false, |l3, g, r3, a| {
+            hold.step(l3, g, r3, a, 1050).claimed
+        });
+        assert!(!claim);
+        assert_eq!(c.left_grip, 1.0);
+    }
+
+    #[test]
+    fn free_hand_cyberware_chord_still_claims_and_fires() {
+        let mut hold = cvr_input::cyberware_hold::CyberwareHold::new();
+        let mut latches = ChordLatches::default();
+        let mut fired_at = None;
+
+        // Baseline neutral frame.
+        hold.step(false, 0.0, false, true, 1000);
+
+        for t in (1100..=1650).step_by(50) {
+            let mut c = ControllerState::default();
+            let mut chord = Chord::default();
+            // Even bumping right stick mid-hold after cyberware already claimed must not leak D-pad or cancel.
+            let rx = if t >= 1200 { 0.95 } else { 0.0 };
+            map_hand(&mut c, 0, &HandInput { grip: 1.0, click: true, ..Default::default() }, &mut chord);
+            map_hand(&mut c, 1, &HandInput { stick_x: rx, ..Default::default() }, &mut chord);
+            dpad_chord(&mut c, &mut chord, 0.9, false, true);
+            let claim = resolve_cyberware_chord(&mut c, &mut latches, false, true, false, chord.dpad_used, true, false, |l3, g, r3, a| {
+                let res = hold.step(l3, g, r3, a, t);
+                if res.fire {
+                    fired_at = Some(t);
+                }
+                res.claimed
+            });
+            assert!(claim, "free-hand L3+grip must claim at t={t}");
+            assert_eq!(c.left_grip, 0.0);
+            assert_eq!(c.buttons & 0x000f, 0);
+        }
+        assert_eq!(fired_at, Some(1600));
+    }
+
+    #[test]
+    fn left_handed_gadget_claim_blocks_dpad_and_preserves_right_stick() {
+        let mut gadget = cvr_input::gadget_hold::GadgetHold::new();
+        let mut c = ControllerState::default();
+        let mut chord = Chord::default();
+        map_hand(&mut c, 0, &HandInput { grip: 1.0, click: true, ..Default::default() }, &mut chord);
+        map_hand(&mut c, 1, &HandInput { stick_x: 0.95, stick_y: 0.95, ..Default::default() }, &mut chord);
+        let g0 = gadget.step(chord.left_stick_clicked, c.left_grip, true, 1000);
+        assert!(g0.claimed && !g0.rb);
+        let g1 = gadget.step(chord.left_stick_clicked, c.left_grip, true, 1500);
+        assert!(g1.claimed && g1.rb);
+        c.buttons |= XB_RIGHT_SHOULDER;
+        dpad_chord(&mut c, &mut chord, 0.9, false, !g1.claimed);
+        assert_eq!(c.buttons, XB_RIGHT_SHOULDER, "gadget hold must not leak D-pad bits");
+        assert!(!chord.dpad_used);
+        assert_eq!((c.right_thumb_x, c.right_thumb_y), (0.95, 0.95), "camera stick stays live while aiming gadget");
     }
 }
 

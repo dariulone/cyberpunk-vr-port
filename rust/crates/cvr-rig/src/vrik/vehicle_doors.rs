@@ -7,7 +7,7 @@
 //! The pose passes run on the animation's workers: a pass touches a door only when its descriptor is one of the
 //! registered ones (an atomic list), under a lock it never waits for.
 use core::sync::atomic::{AtomicUsize, Ordering::*};
-use cvr_engine::code::read;
+use cvr_engine::code::{read, write};
 use std::sync::Mutex;
 
 type Q = [f32; 4];
@@ -52,24 +52,6 @@ static ACTIVE: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 fn observe_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CVR_DOOR_OBSERVE").is_ok_and(|v| v == "1"))
-}
-/// The pass's whole bone buffer is committed and writable.
-fn writable(buf: usize, bytes: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
-    let mut at = buf;
-    let end = buf + bytes;
-    while at < end {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
-        // SAFETY: a query of the address space.
-        if unsafe { VirtualQuery(at as *const core::ffi::c_void, &mut info, core::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            return false;
-        }
-        if info.State != MEM_COMMIT || (info.Protect != PAGE_READWRITE && info.Protect != PAGE_EXECUTE_READWRITE) {
-            return false;
-        }
-        at = info.BaseAddress as usize + info.RegionSize;
-    }
-    true
 }
 static DOORS: Mutex<[Option<Door>; SLOTS]> = Mutex::new([None; SLOTS]);
 
@@ -204,7 +186,7 @@ pub fn pose_completed(descriptor: usize) {
     if slots > capacity || slots > MAX_BONES {
         return;
     }
-    let write = !observe_only() && writable(buf, slots as usize * BONE);
+    let observe = observe_only();
     // SAFETY: a plain OS call.
     let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
     for d in g.iter_mut().flatten().filter(|d| d.descriptor == descriptor) {
@@ -253,8 +235,7 @@ pub fn pose_completed(descriptor: usize) {
         d.graph_angle = angle;
         d.passes = d.passes.wrapping_add(1);
         if d.passes % 120 == 1 {
-            crate::vrik::env::log(&format!("[vehicle-doors] bone {}: the graph's angle {:.1} deg (open {:.1}), hinge {}, driven {} at {:.1} deg
-", d.bone, angle.to_degrees(), d.open_max.to_degrees(), d.have_axis, d.drive, d.angle.to_degrees()));
+            cvr_host::vlog_to!(crate::vrik::env::log, "[vehicle-doors] bone {}: the graph's angle {:.1} deg (open {:.1}), hinge {}, driven {} at {:.1} deg\n", d.bone, angle.to_degrees(), d.open_max.to_degrees(), d.have_axis, d.drive, d.angle.to_degrees());
         }
         d.open_max = d.open_max.max(angle);
         if let Some(rig) = read::<usize>(d.object + 8) {
@@ -269,17 +250,11 @@ pub fn pose_completed(descriptor: usize) {
                 }
             }
         }
-        if !write || d.bone as u32 >= slots {
+        if !d.drive || observe || d.bone as u32 >= slots {
             continue;
         }
-        if d.drive && d.have_axis {
-            let a = d.angle.min(d.open_max.max(0.0));
-            let q = qmul(&axis_angle(&d.axis, a), &d.closed);
-            // SAFETY: the pass's own bone buffer, the bone within its slots.
-            unsafe { core::ptr::write_unaligned(at as *mut Q, q) };
-        } else if d.drive {
-            // SAFETY: as above: held shut until the hinge is known.
-            unsafe { core::ptr::write_unaligned(at as *mut Q, d.closed) };
-        }
+        // held shut until the hinge is known; a guarded write (a fault is skipped)
+        let q = if d.have_axis { qmul(&axis_angle(&d.axis, d.angle.min(d.open_max.max(0.0))), &d.closed) } else { d.closed };
+        write::<Q>(at, q);
     }
 }

@@ -33,7 +33,7 @@ const HANDGUN: &[(&str, Row)] = &[
     ("wea_set_kappa", (COMPACT, 0.35, 0.90)),
     ("wea_set_yukimura", (COMPACT, 0.40, 0.88)),
     ("wea_set_slaught", (COMPACT, 1.0, 0.91)),
-    ("wea_set_lexington", (CLASSIC, 0.90, 0.78)),
+    ("wea_set_lexington", (COMPACT, 0.56, 0.78)),
     ("wea_set_kenshin", (CLASSIC, 1.0, 0.82)),
     ("wea_set_ticon", (COMPACT, 0.58, 0.75)),
     ("wea_set_toygun", (COMPACT, 0.45, 0.92)),

@@ -20,7 +20,7 @@ pub const UNKNOWN_ABI: u32 = 7;
 pub const UNSUPPORTED: u32 = 8;
 /// The 2.5 vtables of the pooled allocation record and its allocator (their first five slots are checked).
 pub const ALLOCATION_VTABLE: u64 = 0x30466A8;
-pub const ALLOCATOR_VTABLE: u64 = 0x306ED78;
+pub const ALLOCATOR_VTABLE: u64 = 0x49EB848;
 
 /// geometry::MemoryReader.
 pub type Reader = Option<unsafe extern "C" fn(*mut c_void, u64, *mut c_void, usize) -> bool>;
@@ -318,9 +318,9 @@ fn methods(mem: Mem, base: u64, allocator: bool) -> bool {
         return false;
     }
     let expected: [u64; 5] = if allocator {
-        [0x2FAC534, 0x2FAAF80, 0x348220, 0x18F3FB4, 0x18F3F48]
+        [0x3916790, 0xA9E2D0, 0x39167D0, 0x3916B80, 0x3916B30]
     } else {
-        [0x2FAC534, 0x2FAAF80, 0x348220, 0x3483A4, 0x348244]
+        [0x3916790, 0xA9E2D0, 0x39167D0, 0x2E32060, 0x3916800]
     };
     expected
         .iter()
@@ -486,7 +486,7 @@ pub fn read_pool(
         || record.bytes[6] != 0x16
         || !matches_record(&record.bytes, native)
         || base == 0
-        || base > u64::MAX - 0x36F44CC
+        || base > u64::MAX - 0x49E9EEC
         || native.bytes == 0
         || native.bytes > 512
         || gpu == 0
@@ -500,7 +500,7 @@ pub fn read_pool(
         return out;
     }
     let mut enabled = 0u8;
-    if !copy_into(mem, base + 0x36F44C8, &mut out.unit)
+    if !copy_into(mem, base + 0x49E9EE8, &mut out.unit)
         || !copy_into(mem, native.registry + 0x14105C0, &mut enabled)
     {
         out.observation = UNREADABLE;

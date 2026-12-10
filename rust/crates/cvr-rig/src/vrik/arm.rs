@@ -255,7 +255,7 @@ pub unsafe extern "C" fn VRIK_SolveArm(
     }
     {
         let ual = if isLeft { g_VRUserArmLenL } else { g_VRUserArmLenR };
-        let calib_half = if ual >= 0.45 { ual * 0.5 } else { 0.0 };
+        let calib_half = scaled_arm_len(ual, super::camera_math::cvr_camera_world_scale()) * 0.5;
         up_len = if calib_half > 0.0 { calib_half } else { arm.rest_up_len[side_j] };
         fore_len = if calib_half > 0.0 { calib_half } else { arm.rest_fore_len[side_j] };
     }
@@ -1244,6 +1244,18 @@ unsafe fn arm_rest_trans(boneBuf: *mut u8, trackBuf: usize, boneCount: i32, idx:
     true
 }
 
+/// The measured arm (OpenXR metres) in game metres; 0 (rest bones) outside the range
+/// VRIK_ScaleArmBonesFromRest accepts, so the IK never takes a length the bones were not scaled to.
+pub(super) fn scaled_arm_len(len: f32, ws: f32) -> f32 {
+    let scaled = if (0.45..=0.85).contains(&len) { len * ws } else { 0.0 };
+    if SCALED_ARM_RANGE.contains(&scaled) {
+        scaled
+    } else {
+        0.0
+    }
+}
+const SCALED_ARM_RANGE: core::ops::RangeInclusive<f32> = 0.30..=1.20;
+
 /// Each arm segment given half the player's T-pose shoulder->wrist length, along its rest direction.
 #[no_mangle]
 pub unsafe extern "C" fn VRIK_ScaleArmBonesFromRest(
@@ -1254,8 +1266,8 @@ pub unsafe extern "C" fn VRIK_ScaleArmBonesFromRest(
     handIdx: i32,
     userArmLen: f32,
 ) {
-    // (two comparisons, as the C++: a NaN passes them)
-    if userArmLen < 0.45 || userArmLen > 0.85 {
+    // Already world-scaled; the raw arm is range-checked by the caller.
+    if !SCALED_ARM_RANGE.contains(&userArmLen) {
         return;
     }
     let (mut fore_rest, mut hand_rest) = (ZERO3, ZERO3);
@@ -1329,5 +1341,15 @@ mod tests {
         set_rel_stop(1, None);
         assert_eq!(rel_stop_holder(1), None);
         assert_eq!(rel_stop_holder(2), None);
+    }
+
+    #[test]
+    fn scaled_arm_len_matches_bone_scale_accept_range() {
+        assert_eq!(scaled_arm_len(0.65, 1.0), 0.65);
+        assert_eq!(scaled_arm_len(0.50, 0.5), 0.0);
+        assert_eq!(scaled_arm_len(0.80, 1.6), 0.0);
+        assert_eq!(scaled_arm_len(0.90, 1.0), 0.0);
+        assert_eq!(scaled_arm_len(0.40, 1.0), 0.0);
+        assert!((scaled_arm_len(0.70, 0.5) - 0.35).abs() < 1e-6);
     }
 }

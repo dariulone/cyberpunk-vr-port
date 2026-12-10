@@ -7,16 +7,16 @@
 //! projection centre and post-multiplies the projection by it -- the same multiply as the TAA jitter, but a separate
 //! field the history camera keeps, so motion vectors and DLSS see an unjittered camera that is simply off-centre.
 //!
-//! WHERE THE SHIFT GOES IN. Every eye view is prepared by sub_1404240DC(ctx, spec, view), which builds the view's four
+//! WHERE THE SHIFT GOES IN. Every eye view is prepared by sub_1434642E0(ctx, spec, view), which builds the view's four
 //! camera descriptors from its camera INPUT block at view+0x2C70 (fov, ?, aspect, zoom, shift x, shift y, ?, ?, near,
 //! far). Writing that block on the way in reaches the descriptors, their copies, the jittered rebuild, the history, the
 //! view-state matrices and the Streamline constants through the engine's own code, for both eyes.
 //!
-//! THE FIRST-PERSON PLANE HAS ITS OWN PROJECTION, AND ITS OWN SHIFT, rebuilt by sub_140422D2C from the plane's
+//! THE FIRST-PERSON PLANE HAS ITS OWN PROJECTION, AND ITS OWN SHIFT, rebuilt by sub_1405E26E0 from the plane's
 //! override (fov [0], zoom [1], NDC shift [2]/[3]). VRCAM's override is attached DURING the producer, so the shift is
 //! written where it is applied: the plane detour, told by the view detour which eye is being prepared.
 //!
-//! ONE SET OF SUN CASCADES HAS TO COVER BOTH EYES. The cascade fit (sub_1402A23AC) unprojects each slice through the
+//! ONE SET OF SUN CASCADES HAS TO COVER BOTH EYES. The cascade fit (sub_1435B24A0) unprojects each slice through the
 //! descriptor's own projection, shift included, and the port lends the second view's fit to MAIN. With mirror-image
 //! lens windows MAIN's outer degrees lay outside it, so each view's fit is given the UNION of the two eyes' windows,
 //! on a copy of its descriptor; the descriptor itself keeps the eye's own window.
@@ -35,9 +35,9 @@ use cvr_host::log;
 
 use crate::engine_stereo::{self, EyeProjection};
 
-pub const VIEW_PREPARE_RVA: usize = 0x4240DC;
-pub const PLANE_OVERRIDE_RVA: usize = 0x422D2C;
-pub const CASCADE_FIT_RVA: usize = 0x2A23AC;
+pub const VIEW_PREPARE_RVA: usize = 0x34642E0;
+pub const PLANE_OVERRIDE_RVA: usize = 0x5E26E0;
+pub const CASCADE_FIT_RVA: usize = 0x35B24A0;
 const INPUT_FOV: usize = 0x2C70;
 const FOV_SCALE: usize = 0x25D4;
 const FOV_ADD: usize = 0x2B70;
@@ -84,6 +84,8 @@ pub struct Runtime {
     /// OpenXRManager::GetAsymmetricEyeWindows into two windows.
     pub eye_windows: extern "C" fn(out: *mut EyeWindow, fit_target: bool) -> bool,
     pub is_main_view: extern "C" fn(view: *const u8) -> bool,
+    /// GetForcedFov.
+    pub forced_fov: extern "C" fn() -> f32,
 }
 // SAFETY: exported variables and functions of the C++ half, alive for the process.
 unsafe impl Sync for Runtime {}
@@ -229,6 +231,17 @@ fn stop_preparing() {
 fn windows(rt: &Runtime, fit_target: bool) -> Option<[EyeWindow; 2]> {
     let mut w = [EyeWindow::default(); 2];
     (rt.eye_windows)(w.as_mut_ptr(), fit_target).then_some(w)
+}
+
+/// The mode in effect: a forced FOV turns the windows (1) off, so the world matches the planes and the submit.
+fn mode(rt: &Runtime) -> i32 {
+    // SAFETY: an export of the C++ half.
+    let mode = unsafe { get(rt.mode) };
+    if mode == 1 && cvr_camera::projection::forced_fov_active((rt.forced_fov)()) {
+        0
+    } else {
+        mode
+    }
 }
 
 fn main_eye(rt: &Runtime) -> usize {
@@ -466,8 +479,7 @@ fn apply(rt: &Runtime, view: usize, side: usize) -> Result<(), Fault> {
     }
 
     let (mut fov, mut x, mut y, mut aspect, mut want) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, false);
-    // SAFETY: an export of the C++ half.
-    let mode = unsafe { get(rt.mode) };
+    let mode = mode(rt);
     if mode == 1 {
         let main = main_eye(rt);
         let eye = if side == 0 { main } else { 1 - main };
@@ -509,6 +521,9 @@ fn apply(rt: &Runtime, view: usize, side: usize) -> Result<(), Fault> {
             known.engine_aspect
         };
         want = true;
+    } else if side == 0 && engine_stereo::eyes_valid() {
+        // Windows switched off (or a forced FOV arrived): the eyes' cameras drop the last ones.
+        engine_stereo::publish_eyes(&[EyeProjection::default(); 2], false);
     }
 
     // The planes get the shift from the plane detour. Their own fov is left to the engine: it follows the camera's,
@@ -624,7 +639,7 @@ fn publish_main_zoom(view: usize) {
 /// Detour_ViewPrepare: the eye's window into the view's input block on the way in.
 ///
 /// # Safety
-/// Called by the engine in place of sub_1404240DC.
+/// Called by the engine in place of sub_1434642E0.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_asym_view_prepare(
     ctx: *mut c_void,
@@ -672,7 +687,7 @@ pub unsafe extern "C" fn cvr_asym_view_prepare(
 /// Detour_PlaneOverride: the plane's shift for the eye being prepared, and the engine-stereo eyes kept in place.
 ///
 /// # Safety
-/// Called by the engine in place of sub_140422D2C.
+/// Called by the engine in place of sub_1405E26E0.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_asym_plane_override(over: *mut f32, descriptor: *mut u8) -> i64 {
     let Some(rt) = runtime() else { return 0 };
@@ -733,8 +748,8 @@ pub fn cascade_union(own: &EyeWindow, w: &[EyeWindow; 2], camera: [f32; 4]) -> O
 }
 
 fn cascade_window(rt: &Runtime, camera: usize, side: usize) -> Result<Option<[f32; 4]>, Fault> {
-    // SAFETY: exports of the C++ half.
-    let (union, mode) = unsafe { (get(rt.cascade_union), get(rt.mode)) };
+    // SAFETY: an export of the C++ half.
+    let (union, mode) = (unsafe { get(rt.cascade_union) }, mode(rt));
     if union == 0 || mode != 1 || !state().side[side].active {
         return Ok(None);
     }
@@ -756,7 +771,7 @@ fn cascade_window(rt: &Runtime, camera: usize, side: usize) -> Result<Option<[f3
 /// descriptor (the fit copies it before use and reads nothing else of it but the cascade count).
 ///
 /// # Safety
-/// Called by the engine in place of sub_1402A23AC.
+/// Called by the engine in place of sub_1435B24A0.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_asym_cascade_fit(
     records: *mut c_void,
@@ -825,8 +840,7 @@ pub unsafe extern "C" fn cvr_asym_cascade_fit(
 /// cvr::projection::ViewWindowOf: the window a side was given, for the passes that map between the eyes.
 /// cvr::projection::Active: each eye's own runtime frustum (mode 1).
 pub fn active() -> bool {
-    // SAFETY: an export of the C++ half.
-    runtime().is_some_and(|rt| unsafe { get(rt.mode) } == 1)
+    runtime().is_some_and(|rt| mode(rt) == 1)
 }
 
 pub fn view_window_of(side: i32) -> Option<ViewWindow> {

@@ -16,32 +16,32 @@ use crate::native_recording::fingerprint;
 const fn code(rva: u32, bytes: u32, hash: u64) -> Code {
     Code { rva, bytes, hash }
 }
-pub const ROOT: [Code; 1] = [code(0x409DD4, 0xA00, 0xDED3369EB748ED88)];
-pub const GRAPH: [Code; 1] = [code(0x547CF4, 0x5F, 0xB21BDD71777C2FE4)];
-pub const SORT: [Code; 2] = [code(0x8E9B28, 0x1A2, 0xBBD50CE198B2DC60), code(0x8E9FEC, 0xDE, 0x7EDD805AFDD84978)];
+pub const ROOT: [Code; 1] = [code(0x343EEE0, 0xA00, 0xDED3369EB748ED88)];
+pub const GRAPH: [Code; 1] = [code(0x3515690, 0x5F, 0xB21BDD71777C2FE4)];
+pub const SORT: [Code; 2] = [code(0x35153A0, 0x1A2, 0xBBD50CE198B2DC60), code(0x35152B0, 0xDE, 0x7EDD805AFDD84978)];
 pub const GRAPH_JOBS: [Code; 7] = [
-    code(0x32D60C, 0x12C, 0x9C49D739DEEFCCAC),
+    code(0x343E2E0, 0x12C, 0x9C49D739DEEFCCAC),
     code(0x2744CC, 0x4A, 0xBF52C1744ED0577C),
-    code(0x272B40, 0x183, 0xFDFF35624D704435),
+    code(0x3810050, 0x183, 0xFDFF35624D704435),
     code(0x2746D8, 0x156, 0xA28DBE6ABEB41274),
-    code(0x272DB8, 0xCA, 0x68358540D95CCC78),
+    code(0x380C520, 0xCA, 0x68358540D95CCC78),
     code(0x32DE14, 0x15, 0xE9AA994824C7FD8B),
-    code(0x333374, 0x98, 0x6B7C1293E9814833),
+    code(0x33F1F70, 0x98, 0x6B7C1293E9814833),
 ];
-pub const RESOURCE_USES: [Code; 1] = [code(0x3E0330, 0x1FF, 0xEBAB3552ECE2A243)];
-/// 2.5 inlines 2.31's cold chunk 0x1E43FD8 into sub_1403EB51C (the last row).
+pub const RESOURCE_USES: [Code; 1] = [code(0x35ABFA0, 0x1FF, 0xEBAB3552ECE2A243)];
+/// 2.5 inlines 2.31's cold chunk 0x40056A8 into sub_1435AB1F0 (the last row).
 pub const RESOURCE_MARKERS: [Code; 5] = [
-    code(0x332D5C, 0x234, 0x9A47DEBAE35DF58B),
+    code(0x35160B0, 0x234, 0x9A47DEBAE35DF58B),
     code(0xB29460, 0x2A, 0x152DF25F77AF9491),
-    code(0x655FAC, 0xF2, 0x2FCB059521D7B173),
+    code(0x33F2130, 0xF2, 0x2FCB059521D7B173),
     code(0x338C04, 0xAE, 0xF3B76F14B0B8A294),
-    code(0x3EB51C, 0xA0E, 0xBBDE080A046F1FEF),
+    code(0x35AB1F0, 0xA0E, 0xBBDE080A046F1FEF),
 ];
-pub const PROXY_GATHER: [Code; 1] = [code(0x33020C, 0x108, 0xDED60A539B29A3F2)];
+pub const PROXY_GATHER: [Code; 1] = [code(0x34FEC70, 0x108, 0xDED60A539B29A3F2)];
 pub const SCHEDULE: [Code; 4] = [
-    code(0x8EA1C8, 0x132, 0xC35ED8EB6A3F9C5D),
-    code(0x32D60C, 0x12C, 0x9C49D739DEEFCCAC),
-    code(0x3E8F58, 0x199, 0x80DA43519D13BA70),
+    code(0x343E0F0, 0x132, 0xC35ED8EB6A3F9C5D),
+    code(0x343E2E0, 0x12C, 0x9C49D739DEEFCCAC),
+    code(0x343E5A0, 0x199, 0x80DA43519D13BA70),
     code(0x40B10C, 0x82, 0x177EF1EE2846E667),
 ];
 /// The contracts by the face's index.
@@ -109,14 +109,14 @@ mod tests {
     fn jobs() {
         // The real hashes cannot match fabricated bytes: the first row reports its actual hash and fails.
         let (base, bytes) = image(&GRAPH_JOBS, None);
-        let expected = fingerprint(&bytes[0x32D60C..0x32D60C + 0x12C]);
+        let expected = fingerprint(&bytes[0x343E2E0..0x343E2E0 + 0x12C]);
         let mut d = [0u64; 3];
         assert!(!graph_jobs(&reader(base, bytes), base, &mut d));
-        assert_eq!(d, [0x32D60C, 0x9C49D739DEEFCCAC, expected]);
+        assert_eq!(d, [0x343E2E0, 0x9C49D739DEEFCCAC, expected]);
         // An unreadable row leaves its actual hash unreported.
         let mut d = [7u64; 3];
         assert!(!graph_jobs(&|_, _| false, base, &mut d));
-        assert_eq!(d, [0x32D60C, 0x9C49D739DEEFCCAC, 7]);
+        assert_eq!(d, [0x343E2E0, 0x9C49D739DEEFCCAC, 7]);
         assert!(!graph_jobs(&|_, _| true, 0, &mut d));
     }
     #[test]

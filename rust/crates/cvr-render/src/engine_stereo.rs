@@ -25,18 +25,18 @@ use std::sync::{Mutex, OnceLock};
 use cvr_engine::code;
 use cvr_host::log;
 
-pub const SEPARATION_RVA: usize = 0x2284990;
-pub const WEAPON_SEPARATION_RVA: usize = 0x22849D0;
-pub const CONVERGENCE_RVA: usize = 0x2284950;
+pub const SEPARATION_RVA: usize = 0x33DC320;
+pub const WEAPON_SEPARATION_RVA: usize = 0x33DC380;
+pub const CONVERGENCE_RVA: usize = 0x33DC400;
 /// .data float, read only by the view producer: the first-person plane's convergence.
-const WEAPON_CONVERGENCE_RVA: usize = 0x3D31790;
+const WEAPON_CONVERGENCE_RVA: usize = 0x4CE3A80;
 /// The view's render feature bits; 98 is the stereo frame.
 const VIEW_FEATURES: usize = 0x25B0;
 const STEREO_FEATURE: usize = 98;
 /// Far enough that the off-axis term is noise: both eyes look straight ahead, as a headset's do.
 const PARALLEL: f32 = 1.0e6;
 
-pub const CAMERA_BUILD_RVA: usize = 0x296EA0;
+pub const CAMERA_BUILD_RVA: usize = 0x5E3A90;
 const ASPECT: usize = 0x28;
 const SHIFT_X: usize = 0x30;
 const SHIFT_Y: usize = 0x34;
@@ -56,13 +56,13 @@ const RIGHT_EYE: usize = 0x3D8;
 const POSITION: usize = 0x0;
 const WORLD_POSITION: usize = 0x280;
 
-pub const LAYER_RESIZE_RVA: usize = 0x132654C;
-pub const LAYER_TARGET_RVA: usize = 0x399094;
-pub const LAYER_TICK_RVA: usize = 0x60787C;
-const UI_VIEW_VTABLE_RVA: usize = 0x3620AA8;
-pub const VIEW_PROJECT_RVA: usize = 0x54AD18;
-pub const VIEW_PROJECT_OTHER_RVA: usize = 0x2144370;
-pub const VIEW_UNPROJECT_RVA: usize = 0x29F403C;
+pub const LAYER_RESIZE_RVA: usize = 0xC8C8F0;
+pub const LAYER_TARGET_RVA: usize = 0xCE1B20;
+pub const LAYER_TICK_RVA: usize = 0xC8CD60;
+const UI_VIEW_VTABLE_RVA: usize = 0x46D82F8;
+pub const VIEW_PROJECT_RVA: usize = 0x1A6B380;
+pub const VIEW_PROJECT_OTHER_RVA: usize = 0x1A6B430;
+pub const VIEW_UNPROJECT_RVA: usize = 0x1A6B3E0;
 const LAYER_SIZE: usize = 0x30;
 /// inkLayer::active.
 const LAYER_ACTIVE: usize = 0xB0;
@@ -577,6 +577,11 @@ pub fn publish_eyes(eyes: &[EyeProjection; 2], valid: bool) {
         }
     }
     EYES_VALID.store(valid, Ordering::Release);
+}
+
+/// Whether the published eyes are current.
+pub fn eyes_valid() -> bool {
+    EYES_VALID.load(Ordering::Acquire)
 }
 
 /// EyeWindow: one eye's aspect and shift, while the eyes have their own windows.

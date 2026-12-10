@@ -64,7 +64,7 @@ UpdateFn originalUpdate{};
 // The native world entry has a weak wrapper at +0x190. The wrapper has a weak
 // component at +8 (2.31, constructors 962914 / 9B4D1C). Never keep a naked entity.
 Handle<WorldWidgetComponent> Component(void* entry) {
-    if(!entry || At<uintptr_t>(entry,0)!=base+0x3111DC8)return {};
+    if(!entry || At<uintptr_t>(entry,0)!=base+0x4541F08)return {};
     auto wrapper=At<WeakPtr<ink::IWidgetComponentWrapper>>(entry,0x190).Lock();
     if(!wrapper)return {};
     auto component=At<WeakHandle<WorldWidgetComponent>>(wrapper.GetPtr(),8).Lock();
@@ -94,7 +94,7 @@ void FitWindow(void* entry,const WorldWidgetComponent* component) {
     const Vector2 scale{1,1};
     if(window->renderTransform.scale.X!=1 || window->renderTransform.scale.Y!=1) {
         using SetScale=void(*)(ink::Widget*,const Vector2*);
-        reinterpret_cast<SetScale>(base+0x54A748)(window,&scale);
+        reinterpret_cast<SetScale>(base+0xB0BDD0)(window,&scale);
     }
     auto& crop=At<Vector2>(window,0x528);
     if(crop.X!=1 || crop.Y!=1) {
@@ -139,7 +139,7 @@ std::shared_ptr<Surface> Get(const Handle<WorldWidgetComponent>& component) {
 // data and paints it again.
 void Invalidate(ink::Widget* widget) {
     using Fn=void(*)(ink::Widget*);
-    if(widget)reinterpret_cast<Fn>(base+0x2805FC)(widget);
+    if(widget)reinterpret_cast<Fn>(base+0xB0AD80)(widget);
 }
 bool Create(Surface& s,const std::array<uint32_t,2>& size) {
     if(s.texture)return true;
@@ -217,12 +217,12 @@ bool Install() {
     if(!cvr::game_build::Supported())return false;
     struct Hook {uintptr_t rva;const char* bytes;size_t size;void* detour;void** original;};
     const Hook hooks[]={
-        {0x6FE754,"\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x55",16,reinterpret_cast<void*>(&Add),reinterpret_cast<void**>(&originalAdd)},
-        {0x6067C0,"\x48\x8b\xc4\x48\x89\x58\x08\x48\x89\x70\x10\x48\x89\x78\x18\x4c",16,reinterpret_cast<void*>(&Update),reinterpret_cast<void**>(&originalUpdate)},
+        {0xD3D720,"\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x55",16,reinterpret_cast<void*>(&Add),reinterpret_cast<void**>(&originalAdd)},
+        {0xD3C440,"\x48\x8b\xc4\x48\x89\x58\x08\x48\x89\x70\x10\x48\x89\x78\x18\x4c",16,reinterpret_cast<void*>(&Update),reinterpret_cast<void**>(&originalUpdate)},
     };
     if(std::memcmp(reinterpret_cast<void*>(base+0x5EA8A4),"\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xec\x30\x48",16))return false;
-    if(std::memcmp(reinterpret_cast<void*>(base+0x54A748),"\x40\x53\x48\x83\xec\x20\xf3\x0f\x10\x0a\x48\x8b\xd9\x0f\x2e\x89",16))return false;
-    if(std::memcmp(reinterpret_cast<void*>(base+0x2805FC),"\x48\x89\x5c\x24\x18\x55\x48\x8b\xec\x48\x83\xec\x60\x80\x89\xfd\x01\x00\x00\x10",20))return false;
+    if(std::memcmp(reinterpret_cast<void*>(base+0xB0BDD0),"\x40\x53\x48\x83\xec\x20\xf3\x0f\x10\x0a\x48\x8b\xd9\x0f\x2e\x89",16))return false;
+    if(std::memcmp(reinterpret_cast<void*>(base+0xB0AD80),"\x48\x89\x5c\x24\x18\x55\x48\x8b\xec\x48\x83\xec\x60\x80\x89\xfd\x01\x00\x00\x10",20))return false;
     for(const auto& h:hooks)if(std::memcmp(reinterpret_cast<void*>(base+h.rva),h.bytes,h.size))return false;
     size_t created=0;
     for(const auto& h:hooks) {
@@ -246,9 +246,9 @@ bool FindResource(Surface& s) {
     // DynamicTexture's native backing holds a pool handle, not a D3D resource pointer.
     if(!s.texture)return false;
     const auto backing=At<uintptr_t>(s.texture.GetPtr(),0x70);
-    if(!backing || *reinterpret_cast<uintptr_t*>(backing)!=base+0x30646A8)return false;
+    if(!backing || *reinterpret_cast<uintptr_t*>(backing)!=base+0x49B07B0)return false;
     const uint32_t id=*reinterpret_cast<uint32_t*>(backing+0x18);
-    const auto pool=*reinterpret_cast<uintptr_t*>(base+0x3BCDCA8);
+    const auto pool=*reinterpret_cast<uintptr_t*>(base+0x4FD3DB8);
     if(!pool || !id || id>131072)return false;
     auto* resource=*reinterpret_cast<ID3D12Resource**>(pool+0x2F1D8+0xB0ull*(id-1));
     if(!resource)return false;

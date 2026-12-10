@@ -148,7 +148,7 @@ bool CpuDescriptor(camera_upload::Context context,uint32_t handle,uint32_t kind,
 }
 bool Native(camera_upload::Context context,uint32_t handle,uint32_t stage,uint32_t reg,Observation& out,bool requireCurrent=true){
     if(!context || !handle || handle>0x100000 || stage>1 || reg>13)return false;
-    uint64_t registry{};if(!Read(nullptr,Base()+0x3BCDCA8,&registry,8) || !registry)return false;
+    uint64_t registry{};if(!Read(nullptr,Base()+0x4FD3DB8,&registry,8) || !registry)return false;
     const uint64_t relative=0x5C0AF8+uint64_t(handle-1)*0xB0;
     if(registry>UINT64_MAX-relative-0xB0)return false;
     std::array<uint8_t,0xB0> record{};const auto address=registry+relative;
@@ -175,10 +175,10 @@ bool Frame(uint64_t game,uintptr_t caller,detail::CreationFrame& output){
     __try{
         CONTEXT c{};RtlCaptureContext(&c);ULONG_PTR low{},high{};GetCurrentThreadStackLimits(&low,&high);
         for(UINT n=0;n<32 && high>=8 && c.Rsp>=low && c.Rsp<=high-8;++n){
-            if(c.Rip>=game && c.Rip-game<0x2FF3000){
+            if(c.Rip>=game && c.Rip-game<0x425F000){
                 const auto rva=c.Rip-game;
-                if(rva!=0x333C1A && rva!=0x3346B1 && rva!=0x3362A0)return false;
-                if(caller>=game && caller-game<0x2FF3000 && caller!=c.Rip)return false;
+                if(rva!=0x3901B87 && rva!=0x3346B1 && rva!=0x3362A0)return false;
+                if(caller>=game && caller-game<0x425F000 && caller!=c.Rip)return false;
                 output={rva,c.Rsp,c.Rbx,c.Rbp,c.Rdi,c.Rsi,c.R12,c.R13,c.R14,c.R15};return true;
             }
             DWORD64 image{};const auto entry=RtlLookupFunctionEntry(c.Rip,&image,nullptr);
@@ -192,7 +192,7 @@ bool OriginalUploadWriterPath(uint64_t game){
         CONTEXT context{};RtlCaptureContext(&context);ULONG_PTR low{},high{};GetCurrentThreadStackLimits(&low,&high);
         std::array<uint64_t,3> native{};UINT count{};
         for(UINT n=0;n<32 && high>=8 && context.Rsp>=low && context.Rsp<=high-8;++n){
-            if(context.Rip>=game && context.Rip-game<0x2FF3000){
+            if(context.Rip>=game && context.Rip-game<0x425F000){
                 if(count>=native.size())return false;native[count++]=context.Rip-game;
                 if(count==native.size())return detail::UploadWriterPath(native);
             }
@@ -243,13 +243,13 @@ void PrepareCodeGuards(uintptr_t base){
     std::lock_guard lock(codeMutex);if(codeAttempted)return;codeAttempted=true;
     struct Code{uint32_t rva,bytes;uint64_t hash;};
     constexpr Code functions[]{
-        {0x336B54,487,0x664356FF35FEE308ull},{0x337968,314,0xB6933C2DB6992BFBull},
+        {0x38E8E40,487,0x664356FF35FEE308ull},{0x38E8C80,314,0xB6933C2DB6992BFBull},
         {0x336D3C,241,0x6B6B9044CD5F18EAull},{0x337230,51,0x96D1A06A9C2CBA7Full},
-        {0x333B88,173,0x76EEBB3582ED71F9ull},{0x333E0C,108,0xDE2A0793240ED287ull},
-        {0x3345BC,611,0x4C5BA16F0EB0E34Cull},{0x336100,934,0xD8D2033BD559B499ull},
-        {0x334328,75,0xF9FA501E795819C9ull},{0x334374,336,0xBA3063A4D82D7932ull},{0x3344CC,243,0x4C6F33AC0618E59Eull},
-        {0x335C3C,1244,0x20371793713C127Full},{0x3E3A0C,423,0xA658FD27E52F148Full},
-        {0x5209FC,296,0x79F8D9910A55837Dull},{0xD41788,137,0xFA610B5219D7D92Eull}
+        {0x3901AF0,173,0x76EEBB3582ED71F9ull},{0x390C900,108,0xDE2A0793240ED287ull},
+        {0x38E9140,611,0x4C5BA16F0EB0E34Cull},{0x3901790,934,0xD8D2033BD559B499ull},
+        {0x334328,75,0xF9FA501E795819C9ull},{0x38E9320,336,0xBA3063A4D82D7932ull},{0x38E94A0,243,0x4C6F33AC0618E59Eull},
+        {0x3921A70,1244,0x20371793713C127Full},{0x38FC920,423,0xA658FD27E52F148Full},
+        {0x38EA830,296,0x79F8D9910A55837Dull},{0x3585AA0,137,0xFA610B5219D7D92Eull}
     };
     const auto reader=[](uint64_t at,void* out,size_t bytes){return Read(nullptr,at,out,bytes);};
     bool valid=base && base==Base();std::array<uint8_t,2048> bytes{};

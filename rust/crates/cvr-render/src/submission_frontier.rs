@@ -2,8 +2,8 @@
 //! slot's token capture admission (a qualified graph, the context publisher, a live unsubmitted context of kind 1 or
 //! 2); the native context ids and producer slots; the bounded engine reads; a context read twice from the 2.5 registry
 //! (+0xD6EDA8, 16 bytes per id: list +0x30, state +0x60, kind +0x68, residency +0x630, submitted +0x638); the range
-//! snapshot before the original consumer moves contexts (the caller 0x65607B, the renderer 0x3BBCAE8 + 0x4C60 as the
-//! header, its table and first index, the registry 0x3BCDCA8, the ids read twice with every header field and global
+//! snapshot before the original consumer moves contexts (the caller 0x65607B, the renderer 0x4FC2BE0 + 0x4C60 as the
+//! header, its table and first index, the registry 0x4FD3DB8, the ids read twice with every header field and global
 //! re-read in the C++ order); the admission epoch; the batch ledger's token observations (fresh, ambiguous, replayed,
 //! rejected or missing); and the numeric boundary selection of the two adjacent source lists and their qualified suffix.
 //!
@@ -21,8 +21,8 @@ pub const MAX_SLOTS: u32 = 256;
 pub const MAX_CONTEXTS: u32 = 128;
 pub const MAX_ROWS: usize = 4096;
 pub const MAX_SUBMIT_LISTS: u32 = 256;
-pub const RENDERER_RVA: u64 = 0x3BBCAE8;
-pub const REGISTRY_RVA: u64 = 0x3BCDCA8;
+pub const RENDERER_RVA: u64 = 0x4FC2BE0;
+pub const REGISTRY_RVA: u64 = 0x4FD3DB8;
 
 /// detail::Failure.
 pub mod failure {

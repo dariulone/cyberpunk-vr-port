@@ -46,19 +46,26 @@ pub unsafe extern "C" fn OnPitchHookCallback(pitch_state: usize, original_pitch:
     }
 }
 
-/// movss xmm1,[rdi+14h] / maxss xmm1,xmm0 / minss xmm1,[rdi+18h]: the game's clamp of the pitch in xmm0.
-const PATTERN: &[u8] = b"\xF3\x0F\x10\x4F\x14\xF3\x0F\x5F\xC8\xF3\x0F\x5D\x4F\x18";
-const MASK: &[u8] = b"xxxxxxxxxxxxxx";
-const REPLACE: usize = 14;
+/// 2.51 (sub_14092CDD0 @ 0x92D5FD): maxss xmm0,[rsp+50h] / minss xmm0,[rsp+54h] / movss [rbx],xmm0.
+const PATTERN: &[u8] = b"\xF3\x0F\x5F\x44\x24\x50\xF3\x0F\x5D\x44\x24\x54\xF3\x0F\x11\x03";
+const MASK: &[u8] = b"xxxxxxxxxxxxxxxx";
+const REPLACE: usize = 12;
 
-/// The stub: the callback (rcx = rdi, xmm1 = xmm0), then xmm0 = the override and the original clamp.
+/// The stub: the callback (rcx = orig_rsp + 0x3C so +0x14/+0x18 read [orig_rsp+0x50/+0x54]; xmm1 = xmm0),
+/// then xmm0 = the override and the original clamp.
+/// Note: inside volatile_call(4, ...), rbp = orig_rsp - 0x88, so [rbp + 0xC4] = orig_rsp + 0x3C.
 pub fn stub(at: usize, site: usize, callback: u64, override_value: u64) -> Code {
     let mut c = Code::new(at);
-    c.volatile_call(4, &[0x48, 0x89, 0xF9, 0x0F, 0x28, 0xC8], callback) // mov rcx,rdi / movaps xmm1,xmm0
-        .mov_rax(override_value)
-        .bytes(&[0xF3, 0x0F, 0x10, 0x00]) // movss xmm0,[rax]
-        .bytes(PATTERN)
-        .jmp(site + REPLACE);
+    c.volatile_call(
+        4,
+        &[0x48, 0x8D, 0x8D, 0xC4, 0x00, 0x00, 0x00, 0x0F, 0x28, 0xC8], // lea rcx,[rbp+0xC4] / movaps xmm1,xmm0
+        callback,
+    )
+    .bytes(&[0x50]) // push rax
+    .mov_rax(override_value)
+    .bytes(&[0xF3, 0x0F, 0x10, 0x00, 0x58]) // movss xmm0,[rax] / pop rax
+    .bytes(&PATTERN[..REPLACE])
+    .jmp(site + REPLACE);
     c
 }
 

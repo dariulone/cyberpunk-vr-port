@@ -636,6 +636,15 @@ unsafe extern "C" fn metrics_enabled() -> bool {
     cvr_framegen_metrics_enabled()
 }
 
+/// The optical flow's size in percent of the display; 0 = none (the engine's vectors alone), anything else 50.
+pub fn flow_scale(value: i32) -> i32 {
+    if matches!(value, 100 | 75 | 50 | 25 | 0) {
+        value
+    } else {
+        50
+    }
+}
+
 fn bounded(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     if v.is_finite() {
         cvr_body::cmath::clamp(v, lo, hi)
@@ -657,12 +666,7 @@ pub unsafe extern "C" fn cvr_framegen_set_settings(value: *const Settings) {
     let _settings_lock = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     value.backend = clamp_backend(value.backend);
     value.quality = value.quality.clamp(0, 2);
-    // 0 = no optical flow: frame interpolation on the engine's vectors alone.
-    value.flow_scale = if matches!(value.flow_scale, 100 | 75 | 0) {
-        value.flow_scale
-    } else {
-        50
-    };
+    value.flow_scale = flow_scale(value.flow_scale);
     value.overlay_corner = value.overlay_corner.clamp(0, 8);
     value.overlay_layout = value.overlay_layout.clamp(0, 2);
     value.overlay_follow = i32::from(value.overlay_follow != 0);
@@ -1734,6 +1738,16 @@ mod tests {
             assert!(parse_setting(line.as_bytes(), &mut back), "{line}");
         }
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn flow_scale_keeps_its_steps() {
+        for v in [100, 75, 50, 25, 0] {
+            assert_eq!(flow_scale(v), v);
+        }
+        for v in [-1, 1, 10, 33, 60, 101, i32::MIN, i32::MAX] {
+            assert_eq!(flow_scale(v), 50);
+        }
     }
 
     #[test]

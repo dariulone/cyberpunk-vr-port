@@ -135,13 +135,17 @@ pub fn outline_radii(p: &[[f32; 2]]) -> [f32; 4] {
 /// The axis-aligned ellipse about NDC 0 the patched shaders test (left, right, up, down scales), grown until it holds
 /// every visible pixel of the window `rendered`; none when the centre itself is hidden.
 pub fn shader_ellipse_scales(f: &Fov, radius_percent: f32, rendered: &Fov) -> Option<[f32; 4]> {
+    shader_ellipse_scales_in(f, Visible::Ellipse(radius_percent), rendered)
+}
+/// shader_ellipse_scales for any visible area (the lens outline too).
+pub fn shader_ellipse_scales_in(f: &Fov, v: Visible, rendered: &Fov) -> Option<[f32; 4]> {
     let sx = rendered.right - rendered.left;
     let sy = rendered.up - rendered.down;
     if !(sx > 0.0) || !(sy > 0.0) {
         return None;
     }
     // NDC (y up) -> tangent of the rendered window.
-    let visible = |nx: f32, ny: f32| !hidden(f, radius_percent, rendered.left + (nx + 1.0) * 0.5 * sx, rendered.down + (ny + 1.0) * 0.5 * sy);
+    let visible = |nx: f32, ny: f32| !hidden_in(f, v, rendered.left + (nx + 1.0) * 0.5 * sx, rendered.down + (ny + 1.0) * 0.5 * sy);
     if !visible(0.0, 0.0) {
         return None;
     }

@@ -4,8 +4,8 @@
 #include <cstdint>
 
 namespace cvr::stereo::instance_witness {
-inline constexpr uint32_t AllocatorRva=0x939ACC,AllocatorBytes=81,SiteRva=0x939B02;
-inline constexpr uint64_t AllocatorFnv=0x4251259E7ABD2CB6ull;
+inline constexpr uint32_t AllocatorRva=0x34EB8C0,AllocatorBytes=94,SiteRva=0x34EB910;
+inline constexpr uint64_t AllocatorFnv=0xF2D8662FE837A191ull;
 inline constexpr std::array<uint8_t,5> OriginalSite{0x48,0x8B,0x5C,0x24,0x08};
 namespace detail {
 #if CVR_RUST_VRIK

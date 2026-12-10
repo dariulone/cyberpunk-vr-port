@@ -1297,7 +1297,7 @@ unsafe fn flush_for(list: L, slot: usize) {
             flush_list(list, l);
         }
     }
-    if slot == 9 {
+    if slot == 9 && active() {
         // Close: the occlusion prototype's queries resolved.
         occ::close(list);
     }
@@ -1635,6 +1635,62 @@ unsafe extern "system" fn index_buffer(this: L, view: *const D3D12_INDEX_BUFFER_
 
 // ---- the C++ names' targets
 
+/// The chain was skipped: the adapter never gets twins, so single pass never activates.
+static UNCHAINED: AtomicBool = AtomicBool::new(false);
+/// Whether the command-list vtables get the chain: not on an adapter without view-instanced twins (view_twin_gate.rs),
+/// decided once from the game's device (else `list`'s); an unknown vendor chains.
+pub(crate) fn chain_wanted(list: *mut c_void) -> bool {
+    static DECIDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&wanted) = DECIDED.get() {
+        return wanted;
+    }
+    let Some(vendor) = adapter_vendor(list) else {
+        return true;
+    };
+    let forced = crate::view_twin_gate::forced_by_environment();
+    let wanted = *DECIDED.get_or_init(|| crate::view_twin_gate::view_instanced_twins_allowed(vendor, forced));
+    if !wanted && !UNCHAINED.swap(true, AcqRel) {
+        log(&format!("[single-pass] GPU vendor 0x{vendor:04X}: command-list chain skipped (no twins)\n"));
+    }
+    wanted
+}
+/// The game device's PCI vendor, cached once the device exists; None before.
+pub(crate) fn game_vendor() -> Option<u32> {
+    static VENDOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(&vendor) = VENDOR.get() {
+        return Some(vendor);
+    }
+    if crate::device_creation::game_objects::game_device().is_null() {
+        return None;
+    }
+    let vendor = adapter_vendor(core::ptr::null_mut())?;
+    Some(*VENDOR.get_or_init(|| vendor))
+}
+fn adapter_vendor(list: *mut c_void) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+    let game = crate::device_creation::game_objects::game_device();
+    // SAFETY: the game's live device, else the caller's live list.
+    let device: ID3D12Device = unsafe {
+        match ID3D12Device::from_raw_borrowed(&game) {
+            Some(d) => d.clone(),
+            None => {
+                let mut d: Option<ID3D12Device> = None;
+                ID3D12GraphicsCommandList::from_raw_borrowed(&list)?.GetDevice(&mut d).ok()?;
+                d?
+            }
+        }
+    };
+    // SAFETY: plain DXGI queries.
+    let desc = unsafe {
+        CreateDXGIFactory1::<IDXGIFactory4>()
+            .ok()?
+            .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+            .ok()?
+            .GetDesc1()
+            .ok()?
+    };
+    Some(desc.VendorId)
+}
 /// Install: chains the detours over slots 9..last_slot of a command-list vtable (Stereo/DeviceHooks.cpp, after its own
 /// slots are written and while they are writable).
 #[no_mangle]
@@ -1678,17 +1734,21 @@ pub unsafe extern "C" fn cvr_single_pass_install(vtable: *mut usize, last_slot: 
         vtable as usize
     );
 }
-/// Activate: the first material root exists: from now on the lists' state is kept.
+/// Activate: the first material root exists: from now on the lists' state is kept (never over unchained vtables).
 #[no_mangle]
 pub extern "C" fn cvr_single_pass_activate() {
+    if UNCHAINED.load(Acquire) {
+        return;
+    }
     ACTIVE.store(true, Release);
 }
 #[no_mangle]
 pub unsafe extern "C" fn cvr_single_pass_reset(list: L) {
-    occ::reset(list);
+    // Occlusion state only fills while active.
     if !active() {
         return;
     }
+    occ::reset(list);
     let l = of(list);
     // Keep the allocation.
     let mut pending = core::mem::take(&mut l.pending);

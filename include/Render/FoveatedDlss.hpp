@@ -7,7 +7,7 @@
 
 namespace cvr::foveated {
 struct Settings {
-    int mode = 0; // Off, Quality, Balanced, Performance
+    int mode = 0; // Off, Quality, Balanced, Performance, Ultra Performance
     float widthPercent = 70.0f;
     float heightPercent = 65.0f;
     bool showBoundary = false;

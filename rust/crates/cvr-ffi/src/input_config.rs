@@ -12,9 +12,9 @@ use cvr_host::log;
 use cvr_host::paths::{self, Folder};
 use cvr_settings::xml_merge::{self, relative, Element};
 
-const CONFIG_STRING_VAR_VTABLE_RVA: usize = 0x31D8940;
-const INPUT_CONTEXT_FILE_VAR_RVA: usize = 0x3C29DA0;
-const INPUT_MAPPING_FILE_VAR_RVA: usize = 0x3C29CE0;
+const CONFIG_STRING_VAR_VTABLE_RVA: usize = 0x4486960;
+const INPUT_CONTEXT_FILE_VAR_RVA: usize = 0x559E580;
+const INPUT_MAPPING_FILE_VAR_RVA: usize = 0x559E4C0;
 
 /// <game>\ from <game>\bin\x64\Cyberpunk2077.exe.
 fn game_root() -> Option<PathBuf> {

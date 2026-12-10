@@ -97,7 +97,7 @@ fn request_recenter(s: &mut State) {
 /// path. A VM-level failure of a setter used to end the push early; a direct call cannot fail, so only the blackboard
 /// reads can now.
 fn push_locomotion(player: &Handle) -> R<()> {
-    use super::boards::{definition, field, get};
+    use super::boards::{cached_field, get};
     use cvr_rig::vrik::provider as rig;
     let ts = super::game_system("GetTimeSystem");
     if !ts.is_null() {
@@ -106,15 +106,12 @@ fn push_locomotion(player: &Handle) -> R<()> {
             rig::set_world_time_scale(scale);
         }
     }
-    let defs = super::boards::defs()?;
-    let d = definition(&defs, "PlayerStateMachine")?;
-    // SAFETY: the player, held.
-    let bb = unsafe { call_handle(player.instance, "GetPlayerStateMachineBlackboard", &[]) }.ok_or("GetPlayerStateMachineBlackboard failed")?;
+    let bb = super::boards::psm_board(player)?;
     if bb.is_null() {
         return Ok(());
     }
-    let int = |name: &str| -> R<i32> { get::<i32>(&bb, "GetInt", field(d, name)?) };
-    let flag = |name: &str| -> bool { field(d, name).and_then(|f| get::<bool>(&bb, "GetBool", f)).unwrap_or(false) };
+    let int = |name: &'static str| -> R<i32> { get::<i32>(&bb, "GetInt", cached_field("PlayerStateMachine", name)?) };
+    let flag = |name: &'static str| -> bool { cached_field("PlayerStateMachine", name).and_then(|f| get::<bool>(&bb, "GetBool", f)).unwrap_or(false) };
     // Item #18: disable PhysHands inside elevator cabs so vertical cab travel never pulls hands away from the body.
     cvr_rig::vrik::physhands::set_in_moving_elevator(flag("IsPlayerInsideMovingElevator") || flag("IsPlayerInsideElevator"));
     rig::set_locomotion_state(int("Locomotion")?);

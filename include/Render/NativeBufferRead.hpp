@@ -168,12 +168,12 @@ inline bool ReadPoolRange(geometry::MemoryReader reader,void* user,uint64_t game
     auto read=[&](uint64_t at,void* value,size_t bytes){
         return reader && at && at<=UINT64_MAX-bytes && reader(user,at,value,bytes);
     };
-    if(!game || game>UINT64_MAX-0x3BCDCB0 || !source.registry || !source.resource || source.kind!=1 ||
+    if(!game || game>UINT64_MAX-0x4FD3DC0 || !source.registry || !source.resource || source.kind!=1 ||
         !source.handle || source.handle>0x100000 || !ValidRange(source,resourceGpu,resourceBytes,comOffset,copyBytes))return false;
     uint64_t registry{};uint32_t unit{};
     step(2);
-    if(!read(game+0x3BCDCA8,&registry,8) || registry!=source.registry ||
-        !read(game+0x36F44C8,&unit,4) || unit!=512 || registry>UINT64_MAX-0x14105C1)return false;
+    if(!read(game+0x4FD3DB8,&registry,8) || registry!=source.registry ||
+        !read(game+0x49E9EE8,&unit,4) || unit!=512 || registry>UINT64_MAX-0x14105C1)return false;
     step(3);uint8_t enabled{};if(!read(registry+0x14105C0,&enabled,1) || !enabled)return false;
     const auto offset=0x5C0AF8+uint64_t(source.handle-1)*0xB0;
     if(registry>UINT64_MAX-offset-0x50)return false;

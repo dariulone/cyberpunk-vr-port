@@ -21,16 +21,19 @@ class PadGate:
   self.h=self.k.OpenProcess(0x828,False,pid);assert self.h
   self.n=c.WinDLL('ntdll');self.n.NtSuspendProcess.argtypes=[c.c_void_p];self.n.NtResumeProcess.argtypes=[c.c_void_p]
   ex=resolve(pid,game/'bin/x64/Cyberpunk2077.exe',[])
-  # exe sha256 -> the `jne` after `cmp rax, [rbx + hwnd]` that follows the GetForegroundWindow call
-  sites={'a7de82945c03e041fc7339fcf9066224d98db2f5d80fea50f7947bb350a60991':0x291d2a,   # 2.31
-         'd36e74c47592e9c656ae250078cb40b2be63c782af5bfbeff2280d43e653fab4':0x20849c6}  # 2.5
+  # exe sha256 -> (rva, expected bytes) of the `jne` after `cmp rax, [reg + hwnd]` following GetForegroundWindow
+  sites={'a7de82945c03e041fc7339fcf9066224d98db2f5d80fea50f7947bb350a60991':(0x291d2a,'750f'),            # 2.31
+         'd36e74c47592e9c656ae250078cb40b2be63c782af5bfbeff2280d43e653fab4':(0x20849c6,'750f'),           # 2.5
+         'd9e567071cf23b4d7ba2cc6c2e9c2333da43292aba3a5a5405c4752b90d299b2':(0xa7fb1a,'0f85c0000000')}    # 2.51
   assert ex['sha256'] in sites,'Unsupported game input ABI'
-  self.site=int(ex['module_base'],16)+sites[ex['sha256']]
-  self.saved=self.r.read(self.site,2)
-  # The port's own BackgroundPad hook (src/Hooks/BackgroundPad.cpp) replaces this compare with a jump while the
+  rva,expected=sites[ex['sha256']]
+  self.site=int(ex['module_base'],16)+rva
+  self.patch_len=len(expected)//2
+  self.saved=self.r.read(self.site,self.patch_len)
+  # The port's own BackgroundPad hook (background_pad.rs) replaces this compare with a jump + NOPs while the
   # OpenXR session is focused, so the bytes are its NOPs: nothing to open then, and nothing to put back.
-  self.ported=self.saved==bytes.fromhex('9090')
-  assert self.ported or self.saved==bytes.fromhex('750F'),self.saved.hex()
+  self.ported=self.saved==b'\x90'*self.patch_len
+  assert self.ported or self.saved==bytes.fromhex(expected),self.saved.hex()
   # The game loads whichever simulator the OpenXR loader picked (active_runtime.json), not
   # necessarily the copy a caller passed; another copy failed the exact-image check and the
   # Continue press never happened. Pad offsets come from the loaded image itself.
@@ -48,12 +51,12 @@ class PadGate:
   if self.ported:return
   assert self.n.NtSuspendProcess(self.h)==0
   try:
-   protection=c.c_ulong();assert self.k.VirtualProtectEx(self.h,self.site,2,0x40,c.byref(protection))
-   try:self.write(self.site,data);assert self.k.FlushInstructionCache(self.h,self.site,2)
+   protection=c.c_ulong();assert self.k.VirtualProtectEx(self.h,self.site,len(data),0x40,c.byref(protection))
+   try:self.write(self.site,data);assert self.k.FlushInstructionCache(self.h,self.site,len(data))
    finally:
-    dummy=c.c_ulong();assert self.k.VirtualProtectEx(self.h,self.site,2,protection.value,c.byref(dummy))
+    dummy=c.c_ulong();assert self.k.VirtualProtectEx(self.h,self.site,len(data),protection.value,c.byref(dummy))
   finally:assert self.n.NtResumeProcess(self.h)==0
- def __enter__(self):self.code(b'\x90\x90');return self
+ def __enter__(self):self.code(b'\x90'*self.patch_len);return self
  def stick(self,x=0,y=0):self.write(self.controllers[0]+36,struct.pack('<2f',x,y))
  def jump(self,down):self.write(self.controllers[1]+24,bytes([bool(down)]))
  def __exit__(self,*args):

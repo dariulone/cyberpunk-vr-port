@@ -1,6 +1,6 @@
 //! The native menu source, observed at startup (formerly src/Hooks/MenuMode.cpp; CVR_STARTUP_DIAGNOSTICS only):
-//! which object the engine reads its menu mode from on the frame path (the handle getter sub_1404C259C called from
-//! 0x4C32E8, its owner and mode from sub_1404C278C called from 0x4C32FC), published under a sequence counter, and the
+//! which object the engine reads its menu mode from on the frame path (the handle getter sub_140D2E900 called from
+//! 0x4C32E8, its owner and mode from sub_140C17D20 called from 0x4C32FC), published under a sequence counter, and the
 //! menu controllers' RTTI listed once. Both detours are installed by src/Hooks/MenuMode.cpp's registrations, only when
 //! the diagnostics are asked for and the code hashes to the 2.5 bytes.
 use super::env::GetTickCount64;
@@ -78,15 +78,15 @@ fn code_hash(rva: usize, len: usize) -> Option<u64> {
     Some(h)
 }
 
-/// 2.5 sub_1404C259C, all 0xBF bytes (the handle getter at [object+0x1E8/0x1F0]).
+/// 2.51 sub_140D2E900, all 0x175 bytes (the handle getter at [object+0x1E8/0x1F0]).
 #[no_mangle]
 pub extern "C" fn cvr_menu_source_enabled() -> bool {
-    diagnostics_wanted() && code_hash(0x4C259C, 0xBF) == Some(0x2F88BC5D4F5787EB)
+    diagnostics_wanted() && code_hash(0xD2E900, 0x175) == Some(0x8874FD5802D3C507)
 }
-/// 2.5 sub_1404C278C: the same code as 2.31's, its rip-relative operands moved.
+/// 2.51 sub_140C17D20, all 0x7F bytes.
 #[no_mangle]
 pub extern "C" fn cvr_menu_mode_getter_enabled() -> bool {
-    diagnostics_wanted() && code_hash(0x4C278C, 0x71) == Some(0x9B2A220D3C65DC17)
+    diagnostics_wanted() && code_hash(0xC17D20, 0x7F) == Some(0x00FAFA70FDDF8D7F)
 }
 
 /// The menu controllers' functions and properties and PauseMenuAction's values, once.
@@ -180,7 +180,7 @@ type ModeGet = unsafe extern "C" fn(*mut c_void) -> i32;
 #[no_mangle]
 pub unsafe extern "C" fn cvr_menu_source_get_at(system: *mut c_void, output: *mut c_void, return_address: usize) -> *mut c_void {
     let result = core::mem::transmute::<usize, SourceGet>(cvr_menu_source_get_original)(system, output);
-    if return_address != base() + 0x4C32E8 {
+    if return_address != base() + 0x1A49331 {
         return result;
     }
     let mut row = MenuSource {
@@ -215,7 +215,7 @@ pub unsafe extern "C" fn cvr_menu_source_get_at(system: *mut c_void, output: *mu
 #[no_mangle]
 pub unsafe extern "C" fn cvr_menu_mode_get_at(source: *mut c_void, return_address: usize) -> i32 {
     let result = core::mem::transmute::<usize, ModeGet>(cvr_menu_mode_get_original)(source);
-    if return_address == base() + 0x4C32FC {
+    if return_address == base() + 0x1A49340 {
         let owner = read_u64(source as usize + 8).unwrap_or(0);
         let ty = if owner != 0 { read_u64(owner as usize).unwrap_or(0) } else { 0 };
         let _guard = SOURCE_LOCK.lock().unwrap_or_else(|p| p.into_inner());

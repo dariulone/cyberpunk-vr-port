@@ -22,9 +22,9 @@ KEY = 0x6a1544708bf0067e
 
 def eye_cull(ir):
     assert '!14 = !{!15, !16, !17}' in ir
-    ir = ir.replace('%COM = type', '%cvr.SharedPixel = type { [117 x <4 x float>] }\n%COM = type')
+    ir = ir.replace('%COM = type', '%cvr.SharedPixel = type { [121 x <4 x float>] }\n%COM = type')
     ir = ir.replace('!14 = !{!15, !16, !17}', '!14 = !{!15, !16, !17, !27}')
-    ir += '\n!27 = !{i32 3, %cvr.SharedPixel* undef, !"cvr_shared", i32 0, i32 12, i32 1, i32 1872, null}\n'
+    ir += '\n!27 = !{i32 3, %cvr.SharedPixel* undef, !"cvr_shared", i32 0, i32 12, i32 1, i32 1936, null}\n'
     ir = ir.replace('define void @cs_main_() {', 'define void @cs_main_() {\n  %dc.shared = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 3, i32 12, i1 false)')
     lines = []
     def emit(name, expression):
@@ -63,7 +63,7 @@ def eye_cull(ir):
     position = ['%38', '%39', '%44']
     radius = '%45'
     eyes = []
-    for eye, first in [(0, 93), (1, 113)]:
+    for eye, first in [(0, 97), (1, 117)]:
         pre = 'e%d.' % eye
         matrix = [row(pre+'vp'+str(r), '%dc.shared', first+r) for r in [0, 1, 3]]
         clip_points = []

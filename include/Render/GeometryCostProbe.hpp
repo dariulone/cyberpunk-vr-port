@@ -34,7 +34,7 @@ constexpr bool EyeAllows(uint32_t control, bool known, uint32_t x, uint32_t widt
     return ((control & kLeftHalf) && left) || ((control & kRightHalf) && right);
 }
 // RenderElements work function RVA (src/Stereo/NodeNames.inc), the geometry passes of both eyes.
-constexpr uint32_t kRenderElementsNode = 0x33DDA4u;
+constexpr uint32_t kRenderElementsNode = 0x33F76D0u;
 
 constexpr Action Decide(uint32_t control, uint32_t nodeFilter, uint32_t node, int side) {
     if (!control || (control & ~kKnownBits)) return Action::Forward;

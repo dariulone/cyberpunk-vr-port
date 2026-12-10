@@ -23,22 +23,36 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..', '..'))
 GAME = r'C:\Program Files (x86)\Steam\steamapps\common\Cyberpunk 2077'
-BASE = os.path.join(REPO, 'build', 'patchday', 'base-2.31')
-INDEX = os.path.join(HERE, 'data', 'shader_twins-2.31.json')
+BASE = os.path.join(REPO, 'build', 'patchday', 'base-2.5')
+INDEX = os.path.join(HERE, 'data', 'shader_twins-2.5.json')
 CACHES = ('shader_final.cache', 'staticshader_final.cache')
-PLUGIN = os.path.join('red4ext', 'plugins', 'CyberpunkVR_Stereo')
+REPO_SHADERS = os.path.join(REPO, 'src', 'Shaders')
 # Folder -> what rebuilds it from a shader cache (tools/asym_tests unless stated).
 GENERATORS = {
     'asym': 'tools/asym_tests/asym_fog_shaders.py',
-    'asym_ssr': 'tools/asym_tests/asym_ssr_shaders.py',
-    'asym_ao': 'tools/asym_tests/asym_ao_shaders.py',
+    'asym_fog': 'tools/asym_tests/asym_fog_shaders.py',
+    'asym_ssr': 'tools/asym_tests/asym_ssr_shaders.py + foveated_ssr_shader.py',
+    'asym_ssr_es': 'tools/asym_tests/asym_ssr_shaders.py (--es-out) + foveated_ssr_shader.py',
+    'asym_ao': 'tools/asym_tests/asym_ao_shaders.py + foveated_ao_shader.py',
+    'asym_ao_es': 'tools/asym_tests/asym_ao_shaders.py (--es-out) + foveated_ao_shader.py',
     'asym_expo': 'tools/asym_tests/asym_expo_shaders.py',
     'asym_shadow': 'tools/asym_tests/asym_shadow_shaders.py',
     'asym_particles': 'tools/asym_tests/particle_facing_shaders.py',
     'view_dir': 'tools/asym_tests/view_dir_shaders.py',
     'screen_fx': 'tools/asym_tests/screen_fx_shaders.py',
-    'hidden_area': 'tools/hidden_area_tests (ham_shaders.py)',
-    'scope_glass': 'src/Shaders/scope_glass_<hash>.dxil (Render/PhysicalOpticsShaders.cpp)',
+    'hidden_area': 'tools/hidden_area_tests/ham_shaders.py',
+    'hidden_area_es': 'tools/hidden_area_tests/ham_es_shaders.py + foveated_*',
+    'stereo_ambient_eye': 'tools/asym_tests/stereo_ssr_merge_shaders.py',
+    'stereo_bloom': 'tools/asym_tests/stereo_bloom_shaders.py',
+    'stereo_distant_light': 'tools/asym_tests/stereo_distant_light_shaders.py',
+    'stereo_eye': 'tools/asym_tests/stereo_eye_shaders.py',
+    'stereo_light_cull': 'tools/asym_tests/stereo_light_cull_shaders.py',
+    'stereo_light_merge': 'tools/asym_tests/stereo_light_merge_shaders.py + foveated_light_buffers_shader.py',
+    'stereo_merge': 'tools/asym_tests/stereo_ssr_merge_shaders.py',
+    'stereo_particle_lighting': 'tools/asym_tests/stereo_particle_lighting_shaders.py',
+    'stereo_probe_cull': 'tools/asym_tests/stereo_probe_cull_shaders.py',
+    'stereo_rt': 'tools/asym_tests/stereo_rt_shaders.py',
+    'scope_glass': 'src/Shaders/scope_glass_<hash>.dxil (PhysicalOpticsShaders)',
 }
 
 
@@ -74,17 +88,27 @@ def containers(path, want_fnv=None):
     return out
 
 
-def twins(plugin_dir):
-    """{fnv: [folder, ...]} of every twin deployed (and the repo's scope-glass twins)."""
+def twins(shaders_dir):
+    """{fnv: [folder, ...]} of every twin in src/Shaders or deployed shaders/ (recursive for hidden_area_es)."""
     out = {}
-    for name in sorted(os.listdir(plugin_dir)):
-        full = os.path.join(plugin_dir, name)
-        if os.path.isdir(full) and (name.startswith('asym') or name in ('view_dir', 'screen_fx', 'hidden_area')):
-            for f in os.listdir(full):
-                if f.endswith('.dxil') and len(f) == 21:
-                    out.setdefault(int(f[:16], 16), []).append(name)
+    for name in sorted(os.listdir(shaders_dir)):
+        full = os.path.join(shaders_dir, name)
+        if os.path.isdir(full) and name in GENERATORS:
+            for dp, _, files in os.walk(full):
+                rel = os.path.relpath(dp, shaders_dir).replace('\\', '/')
+                for f in sorted(files):
+                    if f.endswith('.dxil') and len(f) == 21:
+                        try:
+                            h = int(f[:16], 16)
+                        except ValueError:
+                            continue
+                        lst = out.setdefault(h, [])
+                        if rel not in lst:
+                            lst.append(rel)
         elif name.startswith('CyberpunkVR_ScopeGlass_') and name.endswith('.dxil'):
             out.setdefault(int(name[len('CyberpunkVR_ScopeGlass_'):-5], 16), []).append('scope_glass')
+        elif name.startswith('scope_glass_') and name.endswith('.dxil'):
+            out.setdefault(int(name[len('scope_glass_'):-5], 16), []).append('scope_glass')
     return out
 
 
@@ -92,7 +116,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('cmd', choices=('index', 'check'))
     ap.add_argument('--game', default=None)
-    ap.add_argument('--plugin', default=os.path.join(GAME, PLUGIN), help='deployed plugin folder with the twins')
+    ap.add_argument('--plugin', default=REPO_SHADERS, help='shaders folder with the twins (default: src/Shaders)')
     ap.add_argument('--index', default=INDEX)
     args = ap.parse_args()
     if args.cmd == 'index':
@@ -131,8 +155,9 @@ def main():
     bad = 0
     print(f'{len(digests)} shaders in the new caches')
     for folder, (ok, gone) in sorted(per.items()):
-        state = 'OK' if not gone else f'{len(gone)} ORIGINALS CHANGED -> rebuild with {GENERATORS.get(folder, "?")}'
-        print(f'  {folder:15s} {ok:4d} unchanged  {state}')
+        gen = GENERATORS.get(folder) or GENERATORS.get(folder.split('/')[0], '?')
+        state = 'OK' if not gone else f'{len(gone)} ORIGINALS CHANGED -> rebuild with {gen}'
+        print(f'  {folder:32s} {ok:4d} unchanged  {state}')
         bad += len(gone)
     print('SHADERS', 'OK' if not bad else f'{bad} twins orphaned')
     sys.exit(0 if not bad else 1)

@@ -824,6 +824,7 @@ pub struct EyeArea {
 /// The eye's output, depth and motion areas (in pixels of each resource) and the motion scale its DLSS was given.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct EyeAreas {
+    pub color: EyeArea,
     pub output: EyeArea,
     pub depth: EyeArea,
     pub motion: EyeArea,
@@ -1088,7 +1089,7 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
         return;
     };
     let whole = |d: &D3D12_RESOURCE_DESC| EyeArea { left: 0, top: 0, width: d.Width as u32, height: d.Height };
-    let areas = areas.unwrap_or(EyeAreas { output: whole(&od), motion: whole(&md), depth: whole(&dd), motion_scale: [1.0; 2] });
+    let areas = areas.unwrap_or(EyeAreas { color: EyeArea::default(), output: whole(&od), motion: whole(&md), depth: whole(&dd), motion_scale: [1.0; 2] });
     let inside = |a: &EyeArea, d: &D3D12_RESOURCE_DESC| {
         a.width != 0 && a.height != 0 && u64::from(a.left + a.width) <= d.Width && a.top + a.height <= d.Height
     };

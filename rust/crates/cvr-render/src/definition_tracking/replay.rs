@@ -359,7 +359,7 @@ pub fn before_resource_reset(pool: u64, mode: u8, caller: u64) -> u64 {
     let base = base();
     let node = c.execution_graph.nodes.get(scope.node.ordinal as usize).copied();
     let mut valid = caller == base + 0xC28A38
-        && node.is_some_and(|node| node.work == base + 0xC28A18 && node.vtable == base + 0x36D05B0)
+        && node.is_some_and(|node| node.work == base + 0x33F71D0 && node.vtable == base + 0x49A6ED8)
         && c.resource_replay.as_ref().is_some_and(|replay| replay.complete())
         && c.resource_replay_compiler_checked
         && replay_grammar_unchanged(c);
@@ -444,7 +444,7 @@ fn end_resource_node(scope: u32) {
     drop(value);
 }
 
-// ---- the asynchronous resource context (the asm thunk's call after 0x333374)
+// ---- the asynchronous resource context (the asm thunk's call after 0x33F1F70)
 /// ObserveResourceContext.
 fn observe_resource_context(destination: u64, input_context: u64, caller: u64) {
     let base = base();
@@ -642,7 +642,7 @@ extern "C" fn resource_payload_hook(holder: *mut c_void, unused: *mut c_void, in
         let ok = read(holder as u64, &mut a) && read(holder as u64, &mut b) && a == b && {
             let first = u64::from_le_bytes(a[..8].try_into().expect("eight"));
             let second = u64::from_le_bytes(a[8..].try_into().expect("eight"));
-            first == base + 0x276830
+            first == base + 0x3446860
                 && read(second, &mut bytes[..32])
                 && read(second + 0x21, &mut bytes[0x21..0x22])
                 && bytes == receipt.bytes
@@ -714,10 +714,10 @@ pub(super) fn register_detours(none: *mut bool) {
     use cvr_engine::detours::register;
     let detour = |f: usize| f as *mut c_void;
     register("[single-pass] native declaration/execution resource parity", 0x334A34, detour(resource_command_hook as *const () as usize), addr_of_mut!(RESOURCE_COMMAND).cast(), Some(code_compatible), none);
-    register("[single-pass] asynchronous pass-end resource scope", 0xB293DC, detour(resource_pass_end as *const () as usize), addr_of_mut!(PASS_END).cast(), Some(code_compatible), none);
-    register("[single-pass] asynchronous definition resource scope", 0xB3C208, detour(resource_definition_worker as *const () as usize), addr_of_mut!(DEFINITION_WORKER).cast(), Some(code_compatible), none);
-    register("[single-pass] asynchronous range resource scope", 0xB3FC80, detour(resource_range_worker as *const () as usize), addr_of_mut!(RANGE_WORKER).cast(), Some(code_compatible), none);
+    register("[single-pass] asynchronous pass-end resource scope", 0x3517B00, detour(resource_pass_end as *const () as usize), addr_of_mut!(PASS_END).cast(), Some(code_compatible), none);
+    register("[single-pass] asynchronous definition resource scope", 0x34007F0, detour(resource_definition_worker as *const () as usize), addr_of_mut!(DEFINITION_WORKER).cast(), Some(code_compatible), none);
+    register("[single-pass] asynchronous range resource scope", 0x3517BF0, detour(resource_range_worker as *const () as usize), addr_of_mut!(RANGE_WORKER).cast(), Some(code_compatible), none);
     register("[single-pass] early resource-node payload identity", 0x96A298, detour(resource_payload_hook as *const () as usize), addr_of_mut!(RESOURCE_PAYLOAD).cast(), Some(code_compatible), none);
-    register("[single-pass] source-bound execution resource node", 0x2768AC, detour(resource_node_hook as *const () as usize), addr_of_mut!(RESOURCE_NODE).cast(), Some(code_compatible), none);
+    register("[single-pass] source-bound execution resource node", 0x343DEE0, detour(resource_node_hook as *const () as usize), addr_of_mut!(RESOURCE_NODE).cast(), Some(code_compatible), none);
 }
 const _: () = assert!(core::mem::size_of::<rr::Identity>() == 48 && SCOPES == 32);

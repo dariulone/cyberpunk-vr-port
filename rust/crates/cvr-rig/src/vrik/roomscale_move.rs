@@ -119,23 +119,23 @@ pub fn controls() -> BodyControls {
 
 // ---- the sites (CP2077 2.31; docs/cp2077-native-vr-off-21236.md, roomscale_hook_abi_20260919.md)
 
-pub const CCT_MOVE: usize = 0x1C75B4;
-const CCT_MOVE_BYTES: &str = "48 8B C4 48 89 58 10 48 89 70 18 48 89 78 20 55 41 54 41 55 41 56 41 57 48 8D 68 A8 48 81 EC 30 01 00 00";
-pub const VELOCITY: usize = 0x260881C;
-const VELOCITY_BYTES: &str = "40 53 48 83 EC 20 48 8B DA 45 33 C0 8B 91 C4 00 00 00 48 8B CB E8";
-const SOLVER_CALL: usize = 0x90B2EB;
-const SOLVER_CALL_BYTES: &str = "E8 2C D5 CF 01";
-pub const SOLVER_VELOCITY_RETURN: usize = 0x90B2F0;
-pub const SWIMMING_DIVING_VELOCITY_RETURN: usize = 0x2EF1676;
-pub const SWIMMING_SURFACE_VELOCITY_RETURN: usize = 0x2EF250A;
-pub const PHYSICS_PROPERTY: usize = 0x27D19C;
-const PHYSICS_PROPERTY_BYTES: &str = "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 56 48 83 EC 50 41 8B E8 8B DA 44 8B";
-pub const PHYSICAL_PROVIDER_VTABLE: usize = 0x3098448;
-pub const PHYSICAL_ADAPTER_VTABLE: usize = 0x3098390;
-pub const CCT_BACKEND_VTABLE: usize = 0x31EB5E8;
+pub const CCT_MOVE: usize = 0x6CDDE0;
+const CCT_MOVE_BYTES: &str = "48 8B C4 55 53 56 57 48 8D 68 98 48 81 EC 48 01 00 00";
+pub const VELOCITY: usize = 0x69EE60;
+const VELOCITY_BYTES: &str = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 50 48 8B F1";
+const SOLVER_CALL: usize = 0x36B8277;
+const SOLVER_CALL_BYTES: &str = "E8 E4 6B FE FC";
+pub const SOLVER_VELOCITY_RETURN: usize = 0x36B827C;
+pub const SWIMMING_DIVING_VELOCITY_RETURN: usize = 0x36B4DAC;
+pub const SWIMMING_SURFACE_VELOCITY_RETURN: usize = 0x36B62B0;
+pub const PHYSICS_PROPERTY: usize = 0x6B4190;
+const PHYSICS_PROPERTY_BYTES: &str = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 50 41 8B F0 8B DA 44 8B";
+pub const PHYSICAL_PROVIDER_VTABLE: usize = 0x47B0BF0;
+pub const PHYSICAL_ADAPTER_VTABLE: usize = 0x47B0D28;
+pub const CCT_BACKEND_VTABLE: usize = 0x448ED40;
 
 type MoveFn = unsafe extern "system" fn(*mut c_void, *mut f32, f32) -> usize;
-type VelocityFn = unsafe extern "system" fn(*mut c_void, *mut f32) -> *mut f32;
+type VelocityFn = unsafe extern "system" fn(*mut f32, u32, u32) -> *mut f32;
 type PropertyFn = unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32, *mut c_void, u32) -> usize;
 
 static mut ORIG_MOVE: *mut c_void = core::ptr::null_mut();
@@ -606,13 +606,16 @@ pub unsafe extern "C" fn cvr_roomscale_move(backend: *mut c_void, displacement: 
     result
 }
 
-/// The provider's velocity getter, given who asked: the solvers (land and both swims) get the physical part taken
-/// off; every other reader -- the locomotion animation among them -- the full velocity, or in strict mode the
-/// physical part only as a walk.
+/// 2.51 velocity getter `sub_14069EE60(output, handle, flags) -> output`, given who asked: the solvers (land and both
+/// swims) get the physical part taken off; every other reader -- the locomotion animation among them -- the full
+/// velocity, or in strict mode the physical part only as a walk.
 #[no_mangle]
-pub unsafe extern "C" fn cvr_roomscale_velocity_from(provider: *mut c_void, output: *mut f32, caller: usize) -> *mut f32 {
+pub unsafe extern "C" fn cvr_roomscale_velocity_from(output: *mut f32, handle: u32, flags: u32, caller: usize) -> *mut f32 {
     let original: VelocityFn = core::mem::transmute(ORIG_VELOCITY);
-    let result = original(provider, output);
+    let result = original(output, handle, flags);
+    if result.is_null() || handle == 0 {
+        return result;
+    }
     // Water queries share the physics-property reader below: do not subtract twice.
     if cvr_cpp_swimming_active() {
         return result;
@@ -622,24 +625,21 @@ pub unsafe extern "C" fn cvr_roomscale_velocity_from(provider: *mut c_void, outp
     let swim_surface = caller == base + SWIMMING_SURFACE_VELOCITY_RETURN;
     let solver = caller == base + SOLVER_VELOCITY_RETURN || swim_diving || swim_surface;
     if !solver {
-        if CyberpunkVR_BodyStrictUnderHead == 0 || !cvr_roomscale_is_player_provider(provider) {
+        if CyberpunkVR_BodyStrictUnderHead == 0 {
             return result;
         }
         let now = now_us();
         let s = state();
-        if !s.strict || s.feedback_backend == 0 || provider as usize != s.feedback_provider || now < s.feedback_us || now - s.feedback_us > Movement::MAX_AGE_US {
+        if !s.strict || s.feedback_backend == 0 || handle != s.feedback_handle || now < s.feedback_us || now - s.feedback_us > Movement::MAX_AGE_US {
             return result;
         }
         *result += s.reported.x - s.feedback.x;
         *result.add(1) += s.reported.y - s.feedback.y;
         return result;
     }
-    if !cvr_roomscale_is_player_provider(provider) {
-        return result;
-    }
     let now = now_us();
     let s = state();
-    if s.feedback_backend == 0 || provider as usize != s.feedback_provider || now < s.feedback_us || now - s.feedback_us > Movement::MAX_AGE_US {
+    if s.feedback_backend == 0 || handle != s.feedback_handle || now < s.feedback_us || now - s.feedback_us > Movement::MAX_AGE_US {
         return result;
     }
     *result -= s.feedback.x;
@@ -658,10 +658,10 @@ pub unsafe extern "C" fn cvr_roomscale_velocity_from(provider: *mut c_void, outp
     result
 }
 
-/// The MinHook detour: the getter's return address names its caller.
+/// The MinHook detour: the getter's return address names its caller (4th arg in r9).
 #[unsafe(naked)]
-unsafe extern "system" fn velocity_entry(_provider: *mut c_void, _output: *mut f32) -> *mut f32 {
-    core::arch::naked_asm!("mov r8, [rsp]", "jmp {body}", body = sym cvr_roomscale_velocity_from)
+unsafe extern "system" fn velocity_entry(_output: *mut f32, _handle: u32, _flags: u32) -> *mut f32 {
+    core::arch::naked_asm!("mov r9, [rsp]", "jmp {body}", body = sym cvr_roomscale_velocity_from)
 }
 
 /// The physics-property reader: Property 4 is the resolved linear velocity (12 bytes), shared by native swimming and

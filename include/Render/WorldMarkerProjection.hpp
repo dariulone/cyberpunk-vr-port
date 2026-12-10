@@ -77,11 +77,11 @@ inline bool IsInkMatrix(const float* m, float w, float h) {
     return true;
 }
 #endif
-// The camera block as 2.5 uploads it (sub_14228C9A0 -> sub_140334328, size 0x360): CameraShaderConsts grew from
-// 848 to 852 bytes by the eye the pass draws, an int at byte 848 -- 0 a one-view frame, 1 left / 2 right in the
-// engine's own stereo frame (render feature 98) -- and is uploaded rounded to 864.
+// The camera block as 2.51 uploads it (sub_143487D30 -> sub_1438E9320/sub_1438E94A0, size 0x360): CameraShaderConsts
+// grew from 852 to 856 bytes, shifting eye_kind from byte 848 to byte 852 -- 0 a one-view frame, 1 left / 2 right in
+// the engine's own stereo frame (render feature 98) -- still uploaded rounded to 864.
 inline constexpr uint32_t kInkCameraBytes=864;
-inline constexpr size_t kInkCameraEye=848;
+inline constexpr size_t kInkCameraEye=852;
 // Identify the game's flat ink camera, never a perspective/shadow/world camera.
 #if CVR_RUST_VRIK
 inline bool IsInkCamera(const void* data, size_t bytes){return cvr_wm_is_ink_camera(data,bytes);}

@@ -1069,10 +1069,9 @@ extern "C" __declspec(dllexport) int32_t CyberpunkVR_PsoProbe = 1;   // OFF: bot
 extern "C" __declspec(dllexport) uint64_t CyberpunkVR_SightSkipPs = 0;
 // CONFIRMED by removal, 2026-07-29: dropping this pixel shader's draw removes the reticle, and
 // dropping the other 6-index quad in the same node (FA07D39A5AFDFBA5) changes nothing visible.
-// Game 2.5 recompiled it (same code, wider constant buffer declarations): EE25C03C35C017BD, the
-// material parallaxscreen_transparent_ui's pixel shader, paired with 2.31's 66394C5F4B95AB9A through
-// the shader cache's technique records (build/optics-20261026/sight_pairs.py).
-extern "C" __declspec(dllexport) uint64_t CyberpunkVR_SightPsHash = 0xEE25C03C35C017BDull;
+// Game 2.51 recompiled it (same code, CameraShaderConsts 852 -> 856): F683143F29ACC3D1 (2.5: EE25C03C35C017BD,
+// 2.31: 66394C5F4B95AB9A), the material parallaxscreen_transparent_ui's pixel shader.
+extern "C" __declspec(dllexport) uint64_t CyberpunkVR_SightPsHash = 0xF683143F29ACC3D1ull;
 // One-shot: write the original bytecode out, so the replacement can be built against the real
 // container -- shader model, input signature and whether this is DXBC or a DXIL blob decide
 // whether it is fxc or dxc that has to compile it. Guessing that would waste a build.
@@ -1208,7 +1207,7 @@ extern "C" __declspec(dllexport) extern uint32_t CyberpunkVR_VisionCsNode;
 extern "C" __declspec(dllexport) int32_t CyberpunkVR_VisionCsOrd = 2;
 extern "C" __declspec(dllexport) int32_t CyberpunkVR_VisionCsDim = 384;
 // The node whose square dispatch draws the outline, measured by [viscs] rather than remembered: the
-// historical 0x4262CC moved to 0x777514 with a game update. Kept separate from CyberpunkVR_VisionNode,
+// historical 0x35958F0 moved to 0x3473A80 with a game update. Kept separate from CyberpunkVR_VisionNode,
 // which also picks the surface the second eye copies -- one number, one meaning.
 // 0xFFFFFFFF = do not filter by node at all, which is the shipping value: see the note at the
 // selection itself. A concrete RVA is still accepted, for narrowing a measurement by hand.

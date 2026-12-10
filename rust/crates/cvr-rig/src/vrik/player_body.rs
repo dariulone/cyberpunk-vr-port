@@ -7,7 +7,7 @@
 //! In the game as shipped `initial` is the woman: every woman's save holds no gender, every man's holds Male. THE FLAG
 //! MUST NOT CHANGE, NOT EVEN FOR THE MAIN MENU (0.2.0 swapped it, and every woman's save read as a man).
 //!
-//! The player's spawn (sub_1409CE8FC) takes a gender from its request (+72): "Default" in the main menu, where no
+//! The player's spawn (sub_1433BB2C0) takes a gender from its request (+72): "Default" in the main menu, where no
 //! character exists; nothing on a load, which reads the persistent state. A gender in the request is what the game does
 //! for a new character. So:
 //!  - the main menu's spawn asks for the man's, and what that writes lives and dies with the main menu's session;
@@ -32,8 +32,7 @@ extern "C" {
     fn cvr_anim_player_entity() -> *mut c_void;
 }
 
-const RESOLVED_GENDER_RVA: usize = 0x5EEC80; // sub_1405EEC80: the persistent state's, or `initial`'s
-const SET_GENDER_RVA: usize = 0x15B4DCC; // sub_1415B4DCC: gamePuppetPS's, as the game writes it
+const RESOLVED_GENDER_RVA: usize = 0x24EFE80; // 2.51 sub_1424EFE80(systems, id) -> CName: the persistent state's, or `initial`'s
 const REQUEST_GENDER: usize = 72;
 const SPAWNER_SYSTEMS: usize = 64;
 const JOB_PERSISTENT_ID: usize = 7;
@@ -136,22 +135,21 @@ pub unsafe extern "C" fn cvr_player_body_spawn(
         unsafe { *gender = MALE };
         bump(0);
     } else if asked == CName::NONE && body_male == Some(true) {
-        let mut resolved = CName::NONE;
         let base = code::image_base();
-        // SAFETY: the spawner's game systems and the job's persistent id, the engine's own resolve.
-        let resolved_ok = unsafe {
+        // SAFETY: 2.51 sub_1424EFE80(systems, id) returns CName directly in rax.
+        let resolved = unsafe {
             let systems = *((spawner as usize + SPAWNER_SYSTEMS) as *const usize);
             let id = *job.add(JOB_PERSISTENT_ID);
             code::guarded_call4(
                 base + RESOLVED_GENDER_RVA,
-                &mut resolved as *mut CName as *mut c_void,
                 systems as *mut c_void,
                 id as *mut c_void,
                 core::ptr::null_mut(),
+                core::ptr::null_mut(),
             )
-            .is_some()
+            .map(|r| CName(r as usize as u64))
         };
-        if resolved_ok && resolved == FEMALE {
+        if resolved == Some(FEMALE) {
             cvr_host::log!(
                 "[body] a man's save with no gender in its persistent state (a new game on 0.2.0): repaired\n"
             );
@@ -213,14 +211,31 @@ pub unsafe extern "C" fn VRLobbyResolveAs(
         return;
     }
     let gender = if male { MALE } else { FEMALE };
-    // SAFETY: gamePuppetPS's own setter, inside the SEH adapter.
+    // SAFETY: 2.51 inlined gamePuppetPS::SetGender: lock (vtable+240), write +0x68, notify owner (+0x60 vtable+600),
+    // unlock (vtable+248), mark dirty (+0x72 = 1).
     unsafe {
-        code::guarded_call4(
-            code::image_base() + SET_GENDER_RVA,
-            state as *mut c_void,
-            gender.0 as *mut c_void,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        if let Some(vt) = code::read::<usize>(state) {
+            let lock_fn = code::read::<usize>(vt + 240).unwrap_or(0);
+            let unlock_fn = code::read::<usize>(vt + 248).unwrap_or(0);
+            if lock_fn != 0 && unlock_fn != 0 {
+                let _ = code::guarded_call4(lock_fn, state as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+                let _ = code::write::<u64>(state + 0x68, gender.0);
+                if let Some(owner) = code::read::<usize>(state + 0x60).filter(|&o| o != 0) {
+                    if let Some(ovt) = code::read::<usize>(owner) {
+                        if let Some(notify) = code::read::<usize>(ovt + 600).filter(|&f| f != 0) {
+                            let _ = code::guarded_call4(
+                                notify,
+                                owner as *mut c_void,
+                                (state + 0x48) as *mut c_void,
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                            );
+                        }
+                    }
+                }
+                let _ = code::guarded_call4(unlock_fn, state as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+                let _ = code::write::<u8>(state + 0x72, 1);
+            }
+        }
     }
 }

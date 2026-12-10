@@ -21,7 +21,7 @@ constexpr uint32_t kEntryBytes=12;          // uint3: colour, half depth | confi
 // u0+19 and used by no pass of the node: its tile classifier binds u0-u3 after the block is uploaded.
 constexpr uint32_t kOwnSlot=16,kOtherSlot=17;
 // The traces that share the block and the stores' layout, each with a store pair of its own:
-// ScreenSpaceReflections (0x77A100) and ScreenSpacePlanarReflections (0x77D450).
+// ScreenSpaceReflections (0x341D690) and ScreenSpacePlanarReflections (0x3420270).
 enum Channel : int { kReflections=0, kPlanar=1, kConeAo=2, kShadowMask=3, kExposure=4, kChannels=5 };
 // Called with the engine's block in the channel's node. True with the grown block in `out` (kBlockBytes)
 // and the channel's two stores bound as u16 (this eye's) and u17 (the other eye's) on the node's command
@@ -41,7 +41,7 @@ constexpr uint32_t kAoTag=0x41734D41u;       // asym_ao_shaders.py AO_TAG
 // Rewrites `block` in place and binds the cone AO stores as u16/u17. False leaves the block as it was.
 bool PrepareConeAo(int side,uint8_t* block,uint32_t size);
 // The shadow mask's pixel-shader block (node RenderShadowmask, b6 = PIX: the contact-shadow settings, 56
-// bytes uploaded as 64 by sub_14041A56C): its padding row 3.z becomes the pass stamp, 3.w kShadowTag | mode.
+// bytes uploaded as 64 by sub_143901CC0): its padding row 3.z becomes the pass stamp, 3.w kShadowTag | mode.
 constexpr uint32_t kShadowBlockBytes=64;
 constexpr uint32_t kShadowTag=0x41734D50u;   // asym_shadow_shaders.py SHADOW_TAG (low 4 bits: mode)
 // Rewrites `block` in place and binds the shadow-mask stores as u16/u17 for the pixel stage.

@@ -11,7 +11,6 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_VIEWPORT, D3D12_COMMAND_LIST_TY
 extern "C" {
     fn cvr_capture_rtv_resource_lookup(handle: usize) -> *mut c_void;
     fn cvr_capture_om_observe(count: u32, handles: *const usize, depth: *const usize);
-    fn cvr_capture_om_substitute(count: u32, handles: *const usize, contiguous: i32, sub: *mut usize) -> bool;
     fn cvr_capture_om_after(list: List, count: u32, handles: *const usize, contiguous: i32, subbed: bool);
     fn cvr_capture_count_barriers(count: u32, barriers: *const Barrier);
     fn cvr_capture_barrier_clock() -> u64;
@@ -80,10 +79,16 @@ pub unsafe extern "system" fn set_targets(list: List, count: u32, handles: *cons
             cvr_lh_targets(1, list, count, handles, contiguous, depth);
         }
         let ctx = Context::read();
+        // The first target's cache entry, looked up once for the pose, the probe stage and the substitution.
+        let first = if !handles.is_null() && count >= 1 {
+            cvr_engine::code::read::<usize>(handles as usize).and_then(crate::descriptor_cache::rtv_read)
+        } else {
+            None
+        };
+        let first_resource = first.map_or(null_mut(), |t| t.resource as *mut c_void);
         if count == 1 && !handles.is_null() && ctx.active_view_known && (ctx.active_view_key == 0 || ctx.active_view_key == cvr_lh_query(2, 0, 0)) {
-            let target = cvr_capture_rtv_resource_lookup(*handles);
-            if !target.is_null() {
-                cvr_lh_target_bound(0, list, target);
+            if !first_resource.is_null() {
+                cvr_lh_target_bound(0, list, first_resource);
             }
         }
         cvr_capture_om_observe(count, handles, depth);
@@ -93,13 +98,13 @@ pub unsafe extern "system" fn set_targets(list: List, count: u32, handles: *cons
             && ctx.active_view_known
             && (ctx.active_view_key != 0 || ctx.side == 0)
             && cvr_lh_query(4, ctx.active_view_key, cvr_lh_query(2, 0, 0)) != 0
-            && ctx.work == ctx.base.wrapping_add(0x41_6600)
+            && ctx.work == ctx.base.wrapping_add(0x358_3490)
             && cvr_lh_query(3, 0, 0) != 0
         {
-            cvr_lh_target_bound(1, list, cvr_capture_rtv_resource_lookup(*handles));
+            cvr_lh_target_bound(1, list, first_resource);
         }
         let mut sub = [0usize; 8];
-        let subbed = cvr_capture_om_substitute(count, handles, contiguous, sub.as_mut_ptr());
+        let subbed = crate::capture_hooks::om_substitute(count, handles, contiguous, sub.as_mut_ptr(), first);
         let (bound, bound_contiguous) = if subbed { (sub.as_ptr(), 0) } else { (handles, contiguous) };
         original(list, count, bound, bound_contiguous, depth);
         cvr_lh_targets(2, list, count, bound, bound_contiguous, depth);
@@ -114,7 +119,9 @@ const WRITE_STATES: u32 = 0x400 | 0x8 | 0x100;
 pub unsafe extern "system" fn resource_barrier(list: List, count: u32, barriers: *const Barrier) {
     // SAFETY: the engine's arguments throughout.
     unsafe {
-        if !barriers.is_null() && !internal() {
+        // The barrier counters and their clock only with the runtime diagnostics on, read once for the call.
+        let counting = !internal() && crate::capture_hooks::barrier_counters_on();
+        if counting && !barriers.is_null() {
             cvr_capture_count_barriers(count, barriers);
         }
         cvr_lh_barriers(0, list, count, barriers);
@@ -147,9 +154,9 @@ pub unsafe extern "system" fn resource_barrier(list: List, count: u32, barriers:
             cvr_lh_hidden_plain_barriers(false, list, count, barriers, ctx.side, node, clear);
         }
         if let Some(original) = original {
-            let start = cvr_capture_barrier_clock();
+            let start = if counting { cvr_capture_barrier_clock() } else { 0 };
             original(list, count, barriers);
-            if !internal() {
+            if counting {
                 cvr_capture_count_barrier_time(start);
             }
             if clear != 0 {
@@ -183,6 +190,7 @@ pub unsafe extern "system" fn viewports(list: List, count: u32, viewports: *cons
         draws::CyberpunkVR_GeometryCostTrackViewport(list, count, viewports);
         cvr_pair_probe_viewports(list, count, viewports);
         cvr_vrs_viewports(list, count, viewports);
+        crate::rate_foveation::note_viewport(list, count, viewports);
         if probe_state_on() {
             cvr_lh_probe(9, list, count as u64, viewports as u64, 0);
         }
@@ -206,10 +214,11 @@ pub unsafe extern "system" fn scissors(list: List, count: u32, rects: *const [i3
 /// hk_GfxReset.
 pub unsafe extern "system" fn reset(list: List, allocator: *mut c_void, pso: *mut c_void) -> i32 {
     const E_FAIL: i32 = 0x8000_4005_u32 as i32;
-    let caller = return_address();
     // SAFETY: the engine's live list.
     let copy = unsafe { windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList::from_raw_borrowed(&list) }
         .is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_COPY);
+    // Only the native recording reads the caller (a direct list's reset, with the binding observation on).
+    let caller = if !copy && crate::stereo_probe::observe_bindings() { return_address() } else { 0 };
     // SAFETY: the engine's arguments throughout.
     unsafe {
         if copy {
@@ -239,6 +248,10 @@ pub unsafe extern "system" fn reset(list: List, allocator: *mut c_void, pso: *mu
             cvr_pair_probe_reset(list);
             cvr_lh_list_reset(4, list, allocator, pso, caller, false);
             cvr_vrs_reset(list, e.head[head::SHADING_RATE] != 0, pso);
+            if e.head[head::SHADING_RATE] != 0 {
+                crate::rate_foveation::note_list_reset(list);
+            }
+            crate::rate_foveation::clear_mark(list);
             cvr_optics_list_reset(list);
             cvr_optics_source_list_reset(list);
             cvr_optics_camera_list_reset(list);

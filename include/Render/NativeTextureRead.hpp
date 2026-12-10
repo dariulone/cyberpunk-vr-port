@@ -337,7 +337,7 @@ template<class T> inline bool FixedField(FixedRead read,void* user,uint64_t addr
 inline bool ReadFixedHandle(FixedRead read,void* user,uint64_t base,const NativeTexture& wanted,FixedHandle& output){
     output={};uint64_t registry{},lock{},resource{};uint8_t stopped{},locked{};int32_t references{};
     if(!base || !wanted.registry || !wanted.resource || !wanted.handle || wanted.handle>32768 ||
-        !FixedField(read,user,base,0x3BCDCA8,registry) || registry!=wanted.registry ||
+        !FixedField(read,user,base,0x4FD3DB8,registry) || registry!=wanted.registry ||
         registry>UINT64_MAX-0xCEBF30-0x1650 || !FixedField(read,user,registry,1,stopped) || stopped ||
         !FixedField(read,user,registry,0x2F1C0,lock) || lock!=registry+0x2F180 ||
         !FixedField(read,user,lock,0,locked) || locked!=0xFF)return false;

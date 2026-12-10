@@ -625,7 +625,7 @@ fn clear(s: &mut State) {
 }
 /// The mod's allowed(): the player, when no menu is up (the VR menu, a game menu, the port's Menu).
 fn allowed() -> R<Handle> {
-    if super::hud_clearance::OVERLAY_ACTIVE.load(Ordering::Relaxed) {
+    if super::hud_clearance::OVERLAY_ACTIVE.load(Ordering::Relaxed) || MENU_MOD_OPEN.load(Ordering::Relaxed) {
         return Ok(Handle::null());
     }
     let mut player = Handle::null();
@@ -634,13 +634,8 @@ fn allowed() -> R<Handle> {
     if player.is_null() {
         return Ok(player);
     }
-    let defs = super::boards::defs()?;
-    let ui = super::boards::definition(&defs, "UI_System")?;
-    let board = super::boards::system_board(ui)?;
-    if board.is_null() || super::boards::get::<bool>(&board, "GetBool", super::boards::field(ui, "IsInMenu")?)? {
-        return Ok(Handle::null());
-    }
-    if MENU_MOD_OPEN.load(Ordering::Relaxed) {
+    // No board is a menu too.
+    if super::boards::in_menu_cached(&player)? != Some(false) {
         return Ok(Handle::null());
     }
     Ok(player)
@@ -1007,7 +1002,7 @@ fn step(s: &mut State, dt: f64) -> R<()> {
         clear(s);
         return Ok(());
     }
-    let (id, _) = entity_key(&p)?;
+    let id = super::frame_entity_id(&p).ok_or("GetEntityID failed")?;
     if Some(id) != s.player_id {
         clear(s);
         s.near.clear();

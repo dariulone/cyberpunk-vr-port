@@ -3,7 +3,7 @@
 //! (each source's shape, native record, recording context, API creation, allocation and allocator, placement and
 //! state); the private arena they are copied into (one default-heap buffer per list generation, finalized to
 //! GENERIC_READ); the receipt that pins every source with the command list; the native combined-read registration
-//! (0x337DA0, then the flush 0x3E3BB4) with its recovery; and the proofs the copies validate at the call and at
+//! (0x3902660, then the flush 0x3E3BB4) with its recovery; and the proofs the copies validate at the call and at
 //! submission. The rules each step applies are the ia_snapshot*.rs modules'.
 //!
 //! The C++ API (include/Render/NativeIaSnapshot.hpp) forwards here. geometry::DrawResources (a C++ value holding a
@@ -74,7 +74,7 @@ const PINNED: u64 = 2048;
 const ROLE_INDEX: u64 = 0;
 const RECEIPT_TYPE: GUID = GUID::from_values(0x9944fe12, 0x63b7, 0x4b0b, [0x98, 0x31, 0x70, 0x64, 0x24, 0xc8, 0x32, 0x1a]);
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
-const REGISTER_RVA: u64 = 0x337DA0;
+const REGISTER_RVA: u64 = 0x3902660;
 const FLUSH_RVA: u64 = 0x3E3BB4;
 const ALLOCATION_OFFSET_RVA: u64 = 0x349F5C;
 

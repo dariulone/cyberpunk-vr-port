@@ -7,9 +7,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'patchday'))
 from shader_pairs import entries, read, technique_records
 
-DIGESTS = ['016ad194189b8351b5af0bdffe347d12', '22b065573ec4c7638ee3f3a7c0329b9b',
-           '4fe45679985b38494ad6cf1ec82ec2c8', '3f0e72c5318fe2f6418669e1e9c25d9b',
-           '5b31e86262dc371203bd2d2019afd634', 'ad3045795b73d03c25c785e61f68044e']
+DIGESTS = ['c4744522aa9cd4a26daaaeb0cd9745ab', '02299648e966fca25f038fa4f9a10b45',
+           '76b774655a322a206f892a2e416daafa', '4f01489bece27c721cf11c83f5479e97']
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
@@ -20,7 +19,7 @@ if __name__ == '__main__':
     records = technique_records(args.cache)
     found = {}
     for key, (offset, size) in index.items():
-        if size not in (3042, 3442, 3350, 3302):
+        if size not in (3042, 3442, 3494, 3302):
             continue
         blob = read(args.cache, offset, size)
         digest = blob[4:20].hex()

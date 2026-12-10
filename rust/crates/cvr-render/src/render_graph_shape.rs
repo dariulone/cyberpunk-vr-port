@@ -1,6 +1,6 @@
 //! Research probe: the shape of each render graph the engine runs (formerly src/Stereo/RenderGraphShape.cpp; the file
 //! keeps the exported generation and slots and the detour's registration, wanted with CVR_GRAPH_SHAPE set).
-//! sub_1403E8F58(owner, graph, _, args, done) runs a view's compiled render graph: one RunRenderJob per node, each job's
+//! sub_14343E5A0(owner, graph, _, args, done) runs a view's compiled render graph: one RunRenderJob per node, each job's
 //! prerequisites wired from the graph's edges. A node record is 48 bytes at graph+24 (listed through the DWORD indices
 //! at graph+40, count graph+16): +0 its job index, +16 the node. An edge record is 24 bytes at graph+72 (indices
 //! graph+88, count graph+64): +4 nonzero = not a dependency, +8 / +12 the records of the node before and the node after.
@@ -155,7 +155,7 @@ unsafe extern "C" fn record(s: *mut GraphShape, graph: *const u8, gen: usize) ->
     true
 }
 
-/// The render graph run sub_1403E8F58's detour.
+/// The render graph run sub_14343E5A0's detour.
 ///
 /// # Safety
 /// Called by the engine in place of its graph run, with its arguments.

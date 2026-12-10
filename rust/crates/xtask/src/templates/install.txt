@@ -38,7 +38,7 @@ BEFORE YOU INSTALL -- READ THIS ONE
     To ask for the VR preset merge again later, set first_launch=1 and start the game in VR.
 
 REQUIREMENTS
-    Cyberpunk 2077 2.5 (this build's engine offsets are matched to it; 2.31 will not work)
+    Cyberpunk 2077 2.51 (this build's engine offsets are matched to it; 2.5 and 2.31 will not work)
     An OpenXR runtime, started BEFORE the game
 
     RED4ext is NOT needed: the port brings its own loader (bin\x64\XINPUT9_1_0.dll starts
@@ -70,7 +70,7 @@ REQUIREMENTS
 
     Not needed any more, though earlier releases listed them: Visual Holsters (the port hangs the
     weapons on the body itself), Equipment-EX, Nova Optics and More Occluders. More Occluders'
-    scripted v0.3 has been reported not to compile on 2.5, and one script that fails to compile
+    scripted v0.3 has been reported not to compile on 2.5+, and one script that fails to compile
     turns every redscript mod off.
 
     Nothing else may proxy dxgi. If another VR mod installed bin\x64\dxgi.dll, move it

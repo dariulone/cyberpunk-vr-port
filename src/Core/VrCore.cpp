@@ -502,8 +502,8 @@ void ApplySettingsResolutionOverride(uintptr_t settingsPtr) {
     // renderer had been built at the settings resolution before our first write (a startup race, lost
     // after the display layout changed, 2026-10-15) or after the world map's suspension, MAIN stayed at
     // 1024x768 for good while the swapchain and the second view ran at the launcher's size.
-    WriteU32Safe(settingsPtr + 0xB0, forcedWidth);
-    WriteU32Safe(settingsPtr + 0xB4, forcedHeight);
+    WriteU32Safe(settingsPtr + 0x8C, forcedWidth);
+    WriteU32Safe(settingsPtr + 0x90, forcedHeight);
 }
 
 // Only the SETTINGS override is left. The DLSS one was removed 2026-08-03: it was AER-era,
@@ -668,8 +668,8 @@ std::atomic<uintptr_t> g_camObjMain{0};
 //     140AC3183  lock cmpxchg [rdi+8E0h], ecx   ; rdi = comp+0x120, so the flag is comp+0xA00
 //     140AC3192  test    eax, eax               ; eax = the value that was there
 //     140AC3194  jz      loc_140AC31A8          ; it was 0 -> SKIP the build
-//     140AC31A3  call    sub_140D29AA8          ; builds the view from comp+0xE0 and comp+0xF0
-//     140AC31BD  jmp     sub_14048FAF4          ; the view is CREATED either way
+//     140AC31A3  call    sub_14179C720          ; builds the view from comp+0xE0 and comp+0xF0
+//     140AC31BD  jmp     sub_14179E140          ; the view is CREATED either way
 //
 // So the transform we write into the component is consumed only on ticks where something has marked
 // the camera dirty. The creation runs regardless, which is exactly the symptom seen: animation and
@@ -678,7 +678,7 @@ std::atomic<uintptr_t> g_camObjMain{0};
 //
 // In ordinary play, and in a braindance that swaps the player for the replacer, the eye's parent moves
 // and the engine marks it dirty on its own. In a braindance that does NOT swap the player, the body
-// stands still for the whole replay and the flag is never raised: measured, sub_140D29AA8 was reached
+// stands still for the whole replay and the flag is never raised: measured, sub_14179C720 was reached
 // 9.1 times a second in a braindance that looks right and ZERO times in the one that does not, with a
 // hardware breakpoint on the same address in the same session. Neither this port nor upstream has ever
 // set that flag, which is why the defect is in 0.1.5, in this branch and in upstream alike.
@@ -1236,8 +1236,8 @@ extern "C" __declspec(dllexport) uint32_t CyberpunkVR_DebugTidLocateCam = 0;
 // shadows drag with the head, because half the frame is built from one camera and half from
 // another.
 //
-// The chain is component transform -> view producer (sub_1401EDBB8 / sub_1403D6EB0) -> render
-// camera (ctx+0x18) -> view matrices (sub_1407EE0BC). PrepareSceneRendering's fix-up and
+// The chain is component transform -> view producer (sub_140E2F120 / sub_140E2F330) -> render
+// camera (ctx+0x18) -> view matrices (sub_1433ED590). PrepareSceneRendering's fix-up and
 // SetStreamlineConstants both sit BELOW the producer, so both are downstream of the decisions
 // that already used the camera. Only a write at the component -- PatchCamera -- is upstream of
 // all of them, which is why that is where the engine's own writer lives.
@@ -3197,7 +3197,7 @@ bool g_projStagePatched = false;
 
 // ===================== Projection FOV/Aspect Copy Hook =====================
 // From ida_headless\proj4_disasm.txt and proj.txt:
-//   sub_14021297C @ 0x2129F8: movups xmm1, [rdx+80h]
+//   sub_1405E3530 @ 0x5E35B1: movups xmm1, [rdx+80h]
 //                             movups [rcx+80h], xmm1
 // The copied block contains:
 //   [80h] = FOV
@@ -3239,10 +3239,10 @@ bool g_projStagePatched = false;
 
 // ===================== Projection Stage Hook =====================
 // render_camera_RE / ida_headless:
-//   sub_1405FB8F0 @ 0x5FB8F0  projection_from_fov_aspect
-//   0x127970: movss xmm4, [rdx+80h] ; FOV
-//   0x127978: movss xmm5, [rdx+84h] ; ASPECT
-//   0x127980: movss xmm6, [rdx+88h]
+//   sub_1423E8CF0 @ 0x23E8CF0  projection_from_fov_aspect
+//   0x425A160: movss xmm4, [rdx+80h] ; FOV
+//   0x425A168: movss xmm5, [rdx+84h] ; ASPECT
+//   0x425A170: movss xmm6, [rdx+88h]
 //
 // Patch only the aspect term at the exact downstream point where projection is built.
 

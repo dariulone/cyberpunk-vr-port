@@ -1,6 +1,6 @@
 //! The native packets' capture (formerly src/Render/NativeGeometryPackets.cpp; include/Render/NativeGeometryPackets.hpp
 //! and NativePacketInputs.hpp declare it): a bounded, opt-in snapshot of the native sorted packets before the consumer
-//! (sub_14033DDA4) takes them, for one to four frames on request -- each consumer call's row (its arguments, the view and
+//! (sub_1433F76D0) takes them, for one to four frames on request -- each consumer call's row (its arguments, the view and
 //! storage behind them, the span's packets copied while the caller owns them, the section's 48-byte definition and the
 //! plane bucket found up the stack) and, in resolve mode, each packet's inputs (packet_inputs.rs) with the native
 //! instance uploads watched (upload_shadow.rs); the draw origins of the native flushes (draw_origin.rs) and the draw
@@ -101,13 +101,13 @@ pub const TOO_LARGE: u32 = 4;
 pub const UNREADABLE: u32 = 5;
 /// upload_shadow::AddressTag: an instance address in the watched upload buffer's shadow.
 pub const ADDRESS_TAG: u64 = 0xFFFF_FFFF_0000_0000;
-/// The consumer (sub_14033DDA4, 2.31: sub_14023A938) and the flushes' return addresses (2.5).
-const CONSUMER: (u64, u64) = (0x33DDA4, 0x33E356);
+/// The consumer (sub_1433F76D0, 2.31: sub_14023A938) and the flushes' return addresses (2.5).
+const CONSUMER: (u64, u64) = (0x33F76D0, 0x33E356);
 const ORDINARY_FLUSH: u64 = 0x335496;
 const SKINNED_FLUSH: u64 = 0x335512;
 /// The renderer's global (its +0x80 the renderer, +0x4628 the packet pool) and the instance buffer registry.
-const RENDERER_GLOBAL: u64 = 0x3BBCAE8;
-const BUFFER_REGISTRY: u64 = 0x3BCDCA8;
+const RENDERER_GLOBAL: u64 = 0x4FC2BE0;
+const BUFFER_REGISTRY: u64 = 0x4FD3DB8;
 /// The walks start below the .cpp's (this module's frames and the C++ forwarder): the same frames above are searched.
 const OWN_FRAMES: u32 = 4;
 
@@ -788,7 +788,7 @@ mod tests {
         let packets = [Packet { first: 1, second: 2 }, Packet { first: 1, second: 2 }, Packet { first: 3, second: 4 }];
         let capture = |begin_at: u64, end_at: u64, side: i32| {
             let span = [begin_at, end_at];
-            super::begin(rt, 0x33DDA4, side, 0x123456 as *const c_void, arguments.as_ptr().cast(), span.as_ptr().cast())
+            super::begin(rt, 0x33F76D0, side, 0x123456 as *const c_void, arguments.as_ptr().cast(), span.as_ptr().cast())
         };
         let (b, e) = (packets.as_ptr() as u64, packets.as_ptr() as u64 + 48);
         assert_eq!(capture(b, e, 1).index, u32::MAX, "disabled");

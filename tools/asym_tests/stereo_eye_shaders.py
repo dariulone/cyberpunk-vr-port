@@ -59,7 +59,8 @@ import ham_shaders as ham          # disassemble / assemble / fnv1a / dxc + vali
 import dxil_container as dc
 
 HANDLE = re.compile(r'(?m)^  (%\d+) = call %dx\.types\.Handle @dx\.op\.createHandle\(i32 57, i8 2, i32 \d+, i32 (\d+), i1 false\)')
-KIND_ROW = 53                      # b1 CameraShaderConsts +848: the camera's eye, 0 centre / 1 left / 2 right
+KIND_ROW = 53                      # b1 CameraShaderConsts +852 (2.51 lane 1): the camera's eye, 0 centre / 1 left / 2 right
+KIND_LANE = 1
 FRAME_ROW = 3                      # b0 row 3.x: the frame's full width
 
 
@@ -92,7 +93,7 @@ def eye_lookups(ir):
         widths |= set(re.findall(r'(?m)^  (%\d+) = extractvalue %dx\.types\.CBufRet\.f32 ' + re.escape(load) + ', 0$', ir))
     sites = []
     for load in loads:
-        for kind in re.findall(r'(?m)^  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 ' + re.escape(load) + ', 0$', ir):
+        for kind in re.findall(r'(?m)^  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 ' + re.escape(load) + r', ' + str(KIND_LANE) + '$', ir):
             for cmp in re.findall(r'(?m)^  (%\d+) = icmp eq i32 ' + re.escape(kind) + r', 2$', ir):
                 for chosen, x in re.findall(r'(?m)^  %\d+ = select i1 ' + re.escape(cmp) + r', float (%\d+), float (%\d+)$', ir):
                     m = re.search(r'(?m)^  ' + re.escape(chosen) + r' = fadd fast float (%\d+), (%\d+)$', ir)
@@ -115,7 +116,7 @@ def eye_lookups(ir):
 
 
 FRAME_WORLD_ROW = 65              # b12 SharedPixelConsts rows 65-68: the frame camera's clip -> world (NDC x, -NDC y,
-EYE_WORLD_ROWS = (77, 97)         # depth, 1) -- the same form for the left eye (77-80) and the right eye (97-100)
+EYE_WORLD_ROWS = (81, 101)         # depth, 1) -- 2.51 (+4 from 2.5): left eye (81-84) and right eye (101-104)
 HALVES_ROW = 32                   # b0 row 32.x: the engine's two-halves (side by side) mode
 
 
@@ -494,7 +495,7 @@ def cloud_raymarch_seam(ir):
     return ir, 1
 
 
-EYE_RAY_ROWS = (89, 109)          # b12 SharedPixelConsts clip->ray (no translation): 89-92 left, 109-112 right
+EYE_RAY_ROWS = (93, 113)          # b12 SharedPixelConsts clip->ray (2.51, +4 from 2.5): 93-96 left, 113-116 right
 
 
 def cloud_composite_eye(ir):
@@ -517,8 +518,8 @@ def cloud_composite_eye(ir):
     if not b0 or not b6 or not b12:
         return ir, 0
     F = '%dx.types.CBufRet.f32'
-    # Match only shaders that load right-eye ray rows 109-112 WITHOUT loading left-eye row 89.
-    if re.search(r'cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b12) + r', i32 89\)', ir):
+    # Match only shaders that load right-eye ray rows without loading left-eye row.
+    if re.search(r'cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b12) + r', i32 ' + str(EYE_RAY_ROWS[0]) + r'\)', ir):
         return ir, 0
     r_loads = []
     for k in range(4):
@@ -828,8 +829,8 @@ def vision_decal_output_half(ir):
     b0, b1, b12 = cbv_handle(ir, 0), cbv_handle(ir, 1), cbv_handle(ir, 12)
     if not b0 or not b1 or not b12:
         return ir, 0
-    # Require both b12[135] (output->render scale used by VisionMode decals) and b1[47] (output resolution)
-    if not re.search(r'cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b12) + r', i32 135\)', ir):
+    # Require both b12[139] (2.51, +4 from 2.5's 135: output->render scale used by VisionMode decals) and b1[47] (output resolution)
+    if not re.search(r'cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b12) + r', i32 139\)', ir):
         return ir, 0
     if not re.search(r'cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b1) + r', i32 47\)', ir):
         return ir, 0
@@ -940,6 +941,379 @@ def foliage_ign_stabilize(ir):
     return ir, sites
 
 
+def screen_glitch_eye(ir):
+    """2.51 screen_glitch.mt PS regression (4ba6126bde2546a0, ed656e0d9efad83b):
+    In 2.51 CDPR dropped the right-eye `+ width` offset (`cb1[53].y == 2`) before `* 0.5` on
+    BOTH `t51` stencil TextureLoads AND the `t32` scene-color SampleLevel, leaving ONLY `* 0.5`.
+    As a result, the Left Eye sampled `[0..0.5]` (normal), while the Right Eye ALSO sampled the
+    Left Eye's `[0..0.5]` half during Relic malfunction / cough and death!
+    Fix:
+    1. Carry a `%sg.right` phi from the shader's existing `SV_Position.x >= half_width` split
+       (works identically in both per-eye and single-pass full-SBS draws, with DRS on or off).
+    2. Use `%sg.right` for `t33` depth (`cb1[53].y == 2` -> `%sg.right`), restore the 2.50 right-eye
+       `+ cb0[3].x` before `* 0.5` on both `t51` stencil reads, and restore the 2.50 right-eye
+       `+ active_width` before `* 0.5` (with eye-half clamp to prevent cross-seam bleed) on `t32`."""
+    if '!"ps"' not in ir:
+        return ir, 0
+    b0, b1 = cbv_handle(ir, 0), cbv_handle(ir, 1)
+    if not b0 or not b1:
+        return ir, 0
+    # Match the top SV_Position.x half-split block unique to screen-space VFX PS:
+    top_pat = re.compile(
+        r'(?m)^  (%\d+) = call float @dx\.op\.loadInput\.f32\(i32 4, i32 0, i32 0, i8 0, i32 undef\)[^\n]*\n'
+        r'  %\d+ = call float @dx\.op\.loadInput\.f32\(i32 4, i32 0, i32 0, i8 1, i32 undef\)[^\n]*\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 32\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \2, 0\n'
+        r'  (%\d+) = icmp eq i32 \3, 0\n'
+        r'  br i1 \4, label (%(\d+)), label (%\d+)\n\n'
+        r'; <label>:\d+[^\n]*\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 11\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \8, 3\n'
+        r'  (%\d+) = icmp eq i32 \9, 0\n'
+        r'  br i1 \10, label (%(\d+)), label (%(\d+))\n\n'
+        r'; <label>:\12[^\n]*\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.f32 @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 3\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.f32 \15, 0\n'
+        r'  (%\d+) = fmul fast float \16, 5\.000000e-01\n'
+        r'  (%\d+) = fcmp fast oge float \1, \17\n'
+        r'  (%\d+) = fsub fast float \1, \17\n'
+        r'  (%\d+) = select i1 \18, float \19, float \1\n'
+        r'  (%\d+) = fmul fast float \20, 2\.000000e\+00\n'
+        r'  br label \5\n\n'
+        r'; <label>:\14[^\n]*\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.f32 @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b1) + r', i32 47\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.f32 \22, 0\n'
+        r'  (%\d+) = fcmp fast oge float \1, \23\n'
+        r'  (%\d+) = fsub fast float \1, \23\n'
+        r'  (%\d+) = select i1 \24, float \25, float \1\n'
+        r'  (%\d+) = fmul fast float \26, 2\.000000e\+00\n'
+        r'  br label \5\n\n'
+        r'; <label>:\6[^\n]*\n'
+        r'(  %\d+ = phi float \[ \27, \13 \], \[ \21, \11 \], \[ \1, %0 \])'
+    )
+    tm = top_pat.search(ir)
+    if not tm:
+        return ir, 0
+
+    # Match the broken 2.51 t32 SampleLevel block (multiplies x by 0.5 without right-eye offset):
+    color_pat = re.compile(
+        r'(?m)(^  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 11\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \2, 3\n'
+        r'  (%\d+) = icmp ne i32 \3, 0\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.f32 @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 4\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.f32 \5, 2\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.f32 \5, 3\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.f32 @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 2\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.f32 \8, 2\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.f32 \8, 3\n'
+        r'  (%\d+) = select i1 \4, float \6, float \9\n'
+        r'  (%\d+) = select i1 \4, float \7, float \10\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 32\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \13, 0\n'
+        r'  (%\d+) = icmp ne i32 \14, 0\n)'
+        r'  (%\d+) = fmul fast float (%\d+), 5\.000000e-01\n'
+        r'(  (%\d+) = select i1 \15, float \16, float \17\n'
+        r'  (%\d+) = fmul fast float \19, \11\n'
+        r'  (%\d+) = fmul fast float \12, %\d+\n'
+        r'  %\d+ = call %dx\.types\.ResRet\.f32 @dx\.op\.sampleLevel\.f32\(i32 62,)'
+    )
+    cm = color_pat.search(ir)
+    if not cm:
+        return ir, 0
+
+    # Match the broken 2.51 t51 stencil block (both TextureLoads multiply x by 0.5 without right-eye offset):
+    stencil_pat = re.compile(
+        r'(?m)(^  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 32\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \2, 0\n'
+        r'  (%\d+) = icmp ne i32 \3, 0\n)'
+        r'  (%\d+) = fmul fast float (%\d+), 5\.000000e-01\n'
+        r'(  (%\d+) = select i1 \4, float \5, float \6\n'
+        r'  (%\d+) = fptosi float \8 to i32\n'
+        r'  (%\d+) = fptosi float %\d+ to i32\n'
+        r'  (%\d+) = call %dx\.types\.ResRet\.i32 @dx\.op\.textureLoad\.i32\(i32 66,[^\n]+\n'
+        r'  (%\d+) = extractvalue %dx\.types\.ResRet\.i32 \11, 1\n'
+        r'  (%\d+) = and i32 \12, 31\n'
+        r'  (%\d+) = icmp eq i32 \13, 13\n'
+        r'  (%\d+) = uitofp i1 \14 to float\n'
+        r'  (%\d+) = fmul fast float %\d+, %\d+\n'
+        r'  (%\d+) = fmul fast float %\d+, %\d+\n)'
+        r'  (%\d+) = fmul fast float \16, 5\.000000e-01\n'
+        r'(  (%\d+) = select i1 \4, float \18, float \16\n)'
+    )
+    sm = stencil_pat.search(ir)
+    if not sm:
+        raise ValueError('screen_glitch_eye: found broken t32 color read without matching t51 stencil block')
+
+    # 1. Add `%sg.right` phi right after top SV_Position.x phi.
+    drs_blk, nodrs_blk = tm.group(13), tm.group(11)
+    cmp_drs, cmp_nodrs = tm.group(24), tm.group(18)
+    phi_line = tm.group(28)
+    new_phi = phi_line + f'\n  %sg.right = phi i1 [ {cmp_drs}, {drs_blk} ], [ {cmp_nodrs}, {nodrs_blk} ], [ false, %0 ]'
+    ir = ir[:tm.start(28)] + new_phi + ir[tm.end(28):]
+
+    # 2. Rewrite `t33` depth `cb1[53].y == 2` to use `%sg.right` too (works for both per-eye and full-SBS).
+    # Keep the numeric SSA slots sequential for LLVM 3.7's unnamed value numbering.
+    depth_pat = re.compile(
+        r'(?m)(^  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b1) + r', i32 ' + str(KIND_ROW) + r'\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \2, ' + str(KIND_LANE) + r'\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.f32 @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 3\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.f32 \4, 0\n)'
+        r'  (%\d+) = icmp eq i32 \3, 2\n'
+        r'(  (%\d+) = fadd fast float \5, (%\d+)\n'
+        r'  (%\d+) = select i1 \6, float \8, float \9\n)'
+    )
+    sites = 0
+    dm = depth_pat.search(ir)
+    if dm:
+        rep_d = (
+            dm.group(1)
+            + f'  {dm.group(6)} = and i1 %sg.right, true\n'
+            + dm.group(7)
+        )
+        ir = ir[:dm.start()] + rep_d + ir[dm.end():]
+        sites += 1
+
+    # 3. Restore right-eye `+ cb0[3].x` before `* 0.5` on BOTH `t51` stencil TextureLoads.
+    sm = stencil_pat.search(ir)
+    if not sm:
+        raise ValueError('screen_glitch_eye: stencil block vanished')
+    s1_mul, s1_x, s2_x, s2_mul = sm.group(5), sm.group(6), sm.group(16), sm.group(18)
+    s1_fix = (
+        f'  %sg.sw.ld = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle {b0}, i32 3)\n'
+        f'  %sg.sw = extractvalue %dx.types.CBufRet.f32 %sg.sw.ld, 0\n'
+        f'  %sg.s1.lo = fcmp fast olt float {s1_x}, 0.000000e+00\n'
+        f'  %sg.s1.c0 = select i1 %sg.s1.lo, float 0.000000e+00, float {s1_x}\n'
+        f'  %sg.s1.hi = fcmp fast ogt float %sg.s1.c0, %sg.sw\n'
+        f'  %sg.s1.c = select i1 %sg.s1.hi, float %sg.sw, float %sg.s1.c0\n'
+        f'  %sg.s1.add = fadd fast float %sg.sw, %sg.s1.c\n'
+        f'  %sg.s1.sel = select i1 %sg.right, float %sg.s1.add, float %sg.s1.c\n'
+        f'  {s1_mul} = fmul fast float %sg.s1.sel, 5.000000e-01\n'
+    )
+    s2_fix = (
+        f'  %sg.s2.lo = fcmp fast olt float {s2_x}, 0.000000e+00\n'
+        f'  %sg.s2.c0 = select i1 %sg.s2.lo, float 0.000000e+00, float {s2_x}\n'
+        f'  %sg.s2.hi = fcmp fast ogt float %sg.s2.c0, %sg.sw\n'
+        f'  %sg.s2.c = select i1 %sg.s2.hi, float %sg.sw, float %sg.s2.c0\n'
+        f'  %sg.s2.add = fadd fast float %sg.sw, %sg.s2.c\n'
+        f'  %sg.s2.sel = select i1 %sg.right, float %sg.s2.add, float %sg.s2.c\n'
+        f'  {s2_mul} = fmul fast float %sg.s2.sel, 5.000000e-01\n'
+    )
+    ir = ir[:sm.start()] + sm.group(1) + s1_fix + sm.group(7) + s2_fix + sm.group(19) + ir[sm.end():]
+    sites += 2
+
+    # 4. Restore 2.50 right-eye `+ active_width` before `* 0.5` (with eye-half clamp) on `t32` SampleLevel.
+    cm = color_pat.search(ir)
+    if not cm:
+        raise ValueError('screen_glitch_eye: color block vanished')
+    drs_cond, inv_drs_w, cb0_row2 = cm.group(4), cm.group(6), cm.group(8)
+    c_mul, c_x = cm.group(16), cm.group(17)
+    c_fix = (
+        f'  %sg.dw = fdiv fast float 1.000000e+00, {inv_drs_w}\n'
+        f'  %sg.nw = extractvalue %dx.types.CBufRet.f32 {cb0_row2}, 0\n'
+        f'  %sg.aw = select i1 {drs_cond}, float %sg.dw, float %sg.nw\n'
+        f'  %sg.c.lo = fcmp fast olt float {c_x}, 0.000000e+00\n'
+        f'  %sg.c.c0 = select i1 %sg.c.lo, float 0.000000e+00, float {c_x}\n'
+        f'  %sg.c.hi = fcmp fast ogt float %sg.c.c0, %sg.aw\n'
+        f'  %sg.c.c = select i1 %sg.c.hi, float %sg.aw, float %sg.c.c0\n'
+        f'  %sg.c.add = fadd fast float %sg.aw, %sg.c.c\n'
+        f'  %sg.c.sel = select i1 %sg.right, float %sg.c.add, float %sg.c.c\n'
+        f'  {c_mul} = fmul fast float %sg.c.sel, 5.000000e-01\n'
+    )
+    ir = ir[:cm.start()] + cm.group(1) + c_fix + cm.group(18) + ir[cm.end():]
+    sites += 1
+    return ir, sites
+
+
+def hud_glitch_compose_eye(ir):
+    """CompositionShaderParams HUD composite CS stereo glitch bug (m_hud_occupiedTiles 81cc739b21af9b5a,
+    m_hud_vignetteTexture 86e5639e7357917c, m_hud_disabledTiles e69dc0ce1336b590):
+    In a single full-SBS compute dispatch over both eyes, when cb6[0].y > 0 (Relic malfunction / cough /
+    death glitch swirl), the shader has three compounding bugs:
+    1. Pre-halves per-eye U (`u_eye * 0.5`) BEFORE the radial swirl around `(0.5, 0.5)`, shifting the
+       swirl center off-eye.
+    2. After the swirl, multiplies V by `2.0` (`v * 2.0`), zooming/stretching vertically by 2x and
+       reading out-of-bounds black on the bottom half of the screen.
+    3. Checks `cb1[53].y == 2` (camera eye in a full-SBS CS!) instead of the pixel's own half
+       `u_raw >= 0.5`, and never scales swirled U into `[0, 0.5)`.
+    Fix: keep `u_eye` unscaled `[0, 1)` into the swirl, then map swirled `(u, v) in [0, 1)^2` back to
+    the pixel's own SBS half: `u_sbs = u * 0.5 + (u_raw >= 0.5 ? 0.5 : 0.0)`, `v_sbs = v`."""
+    if '!"cs"' not in ir:
+        return ir, 0
+    b1 = cbv_handle(ir, 1)
+    if not b1:
+        return ir, 0
+    # 1. Pre-swirl block:
+    #    %206 = fcmp fast oge float %37, 5.000000e-01
+    #    %207 = select i1 %206, float %56, float %37
+    #    %208 = fmul fast float %202, 5.000000e-01
+    pre_pat = re.compile(
+        r'(?m)(^  (%\d+) = fcmp fast oge float (%\d+), 5\.000000e-01\n'
+        r'  (%\d+) = select i1 \2, float %\d+, float \3\n)'
+        r'  (%\d+) = fmul fast float (%\d+), 5\.000000e-01\n'
+        r'(  br label %\d+\n)'
+    )
+    # 2. Post-swirl SBS remap block:
+    #    %734 = fmul fast float %732, 2.000000e+00
+    #    %735 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle <b1>, i32 53)
+    #    %736 = extractvalue %dx.types.CBufRet.i32 %735, 1
+    #    %737 = icmp eq i32 %736, 2
+    #    %738 = fadd fast float %731, 5.000000e-01
+    #    %739 = select i1 %737, float %738, float %731
+    post_pat = re.compile(
+        r'(?m)^  (%\d+) = fmul fast float (%\d+), 2\.000000e\+00\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b1) + r', i32 ' + str(KIND_ROW) + r'\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \3, ' + str(KIND_LANE) + r'\n'
+        r'  (%\d+) = icmp eq i32 \4, 2\n'
+        r'  (%\d+) = fadd fast float (%\d+), 5\.000000e-01\n'
+        r'  (%\d+) = select i1 \5, float \6, float \7\n'
+    )
+    pm = post_pat.search(ir)
+    if not pm:
+        return ir, 0
+    am = pre_pat.search(ir)
+    if not am:
+        raise ValueError('hud_glitch_compose_eye: found post-swirl cb1[53] block without pre-swirl half block')
+    u_raw = am.group(3)
+    pre_mul_dst, pre_mul_src = am.group(5), am.group(6)
+    ir = (
+        ir[:am.start()]
+        + am.group(1)
+        + f'  {pre_mul_dst} = fmul fast float {pre_mul_src}, 1.000000e+00\n'
+        + am.group(7)
+        + ir[am.end():]
+    )
+    pm = post_pat.search(ir)
+    if not pm:
+        raise ValueError('hud_glitch_compose_eye: post-swirl block vanished')
+    v_dst, v_src = pm.group(1), pm.group(2)
+    slot_a, slot_b = pm.group(3), pm.group(4)
+    cmp_dst, add_dst, u_src, sel_dst = pm.group(5), pm.group(6), pm.group(7), pm.group(8)
+    fixed_post = (
+        f'  {v_dst} = fmul fast float {v_src}, 1.000000e+00\n'
+        f'  {slot_a} = fmul fast float {u_src}, 5.000000e-01\n'
+        f'  {slot_b} = fadd fast float {slot_a}, 5.000000e-01\n'
+        f'  {cmp_dst} = fcmp fast oge float {u_raw}, 5.000000e-01\n'
+        f'  {add_dst} = fadd fast float {slot_a}, 5.000000e-01\n'
+        f'  {sel_dst} = select i1 {cmp_dst}, float {add_dst}, float {slot_a}\n'
+    )
+    ir = ir[:pm.start()] + fixed_post + ir[pm.end():]
+    return ir, 2
+
+
+def blood_refract_eye(ir):
+    """blood_transparent.mt PS stereo refraction bug (b43d31443cc21a38, e8c93dd49ee597bb):
+    Maps SV_Position.x into doubled per-eye width `[0, W_full)` and then feeds that doubled X directly
+    into `textureLoad(t32, 0, x - 10 + n.x * 20, ...)` against the SBS scene color target, stretching
+    both eyes across each eye's blood refraction on damage/death!
+    Fix: index `t32` from actual SBS `SV_Position.x` (clamped inside the pixel's own eye half when
+    `cb0[32].x != 0` so the +-10 px refraction never crosses the eye seam)."""
+    if '!"ps"' not in ir:
+        return ir, 0
+    b0, b1 = cbv_handle(ir, 0), cbv_handle(ir, 1)
+    if not b0 or not b1:
+        return ir, 0
+    top_pat = re.compile(
+        r'(?m)^  (%\d+) = call float @dx\.op\.loadInput\.f32\(i32 4, i32 0, i32 0, i8 0, i32 undef\)[^\n]*\n'
+        r'  (%\d+) = call float @dx\.op\.loadInput\.f32\(i32 4, i32 0, i32 0, i8 1, i32 undef\)[^\n]*\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 32\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \3, 0\n'
+        r'  (%\d+) = icmp eq i32 \4, 0\n'
+        r'  br i1 \5, label (%(\d+)), label (%\d+)\n\n'
+        r'; <label>:\d+[^\n]*\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 11\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \9, 3\n'
+        r'  (%\d+) = icmp eq i32 \10, 0\n'
+        r'  br i1 \11, label (%(\d+)), label (%(\d+))\n\n'
+        r'; <label>:\13[^\n]*\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.f32 @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b0) + r', i32 3\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.f32 \16, 0\n'
+        r'  (%\d+) = fmul fast float \17, 5\.000000e-01\n'
+        r'  (%\d+) = fcmp fast oge float \1, \18\n'
+        r'  (%\d+) = fsub fast float \1, \18\n'
+        r'  (%\d+) = select i1 \19, float \20, float \1\n'
+        r'  (%\d+) = fmul fast float \21, 2\.000000e\+00\n'
+        r'  br label \6\n\n'
+        r'; <label>:\15[^\n]*\n'
+        r'  (%\d+) = call %dx\.types\.CBufRet\.f32 @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b1) + r', i32 47\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.f32 \23, 0\n'
+        r'  (%\d+) = fcmp fast oge float \1, \24\n'
+        r'  (%\d+) = fsub fast float \1, \24\n'
+        r'  (%\d+) = select i1 \25, float \26, float \1\n'
+        r'  (%\d+) = fmul fast float \27, 2\.000000e\+00\n'
+        r'  br label \6\n\n'
+        r'; <label>:\7[^\n]*\n'
+        r'(  (%\d+) = phi float \[ \28, \14 \], \[ \22, \12 \], \[ \1, %0 \])'
+    )
+    tm = top_pat.search(ir)
+    if not tm:
+        return ir, 0
+    sv_x, sv_y, is_mono = tm.group(1), tm.group(2), tm.group(5)
+    phi_val = tm.group(30)
+    refract_pat = re.compile(
+        r'(?m)^  (%\d+) = fptosi float ' + re.escape(phi_val) + r' to i32\n'
+        r'  (%\d+) = fptosi float ' + re.escape(sv_y) + r' to i32\n'
+        r'  (%\d+) = sitofp i32 \1 to float\n'
+        r'  (%\d+) = sitofp i32 \2 to float\n'
+        r'  (%\d+) = fmul fast float (%\d+), 2\.000000e\+01\n'
+        r'  (%\d+) = fmul fast float (%\d+), 2\.000000e\+01\n'
+        r'  (%\d+) = fadd fast float \3, -1\.000000e\+01\n'
+        r'  (%\d+) = fadd fast float \9, \5\n'
+        r'  (%\d+) = fadd fast float \4, -1\.000000e\+01\n'
+        r'  (%\d+) = fadd fast float \11, \7\n'
+        r'  (%\d+) = fptoui float \10 to i32\n'
+        r'  (%\d+) = fptoui float \12 to i32\n'
+        r'(  %\d+ = call %dx\.types\.ResRet\.f32 @dx\.op\.textureLoad\.f32\(i32 66, %dx\.types\.Handle %\d+, i32 0, i32 \13, i32 \14,)'
+    )
+    rm = refract_pat.search(ir)
+    if not rm:
+        return ir, 0
+
+    # Carry `%bl.half` (eye split X) and `%bl.right` (pixel eye) from the top block.
+    drs_blk, nodrs_blk = tm.group(14), tm.group(12)
+    half_drs, half_nodrs = tm.group(24), tm.group(18)
+    cmp_drs, cmp_nodrs = tm.group(25), tm.group(19)
+    phi_line = tm.group(29)
+    extra_phis = (
+        phi_line
+        + f'\n  %bl.half = phi float [ {half_drs}, {drs_blk} ], [ {half_nodrs}, {nodrs_blk} ], [ 0.000000e+00, %0 ]'
+        + f'\n  %bl.right = phi i1 [ {cmp_drs}, {drs_blk} ], [ {cmp_nodrs}, {nodrs_blk} ], [ false, %0 ]'
+    )
+    ir = ir[:tm.start(29)] + extra_phis + ir[tm.end(29):]
+
+    rm = refract_pat.search(ir)
+    if not rm:
+        raise ValueError('blood_refract_eye: refraction block vanished')
+    ix, iy, fx, fy = rm.group(1), rm.group(2), rm.group(3), rm.group(4)
+    ox, nx, oy, ny = rm.group(5), rm.group(6), rm.group(7), rm.group(8)
+    x0, x1, y0, y1, ux, uy, tail = rm.group(9), rm.group(10), rm.group(11), rm.group(12), rm.group(13), rm.group(14), rm.group(15)
+    fixed = (
+        f'  {ix} = fptosi float {sv_x} to i32\n'
+        f'  {iy} = fptosi float {sv_y} to i32\n'
+        f'  {fx} = sitofp i32 {ix} to float\n'
+        f'  {fy} = sitofp i32 {iy} to float\n'
+        f'  {ox} = fmul fast float {nx}, 2.000000e+01\n'
+        f'  {oy} = fmul fast float {ny}, 2.000000e+01\n'
+        f'  {x0} = fadd fast float {fx}, -1.000000e+01\n'
+        f'  {x1} = fadd fast float {x0}, {ox}\n'
+        f'  %bl.full = fmul fast float %bl.half, 2.000000e+00\n'
+        f'  %bl.min = select i1 %bl.right, float %bl.half, float 0.000000e+00\n'
+        f'  %bl.max0 = select i1 %bl.right, float %bl.full, float %bl.half\n'
+        f'  %bl.max = fadd fast float %bl.max0, -1.000000e+00\n'
+        f'  %bl.lt = fcmp fast olt float {x1}, %bl.min\n'
+        f'  %bl.c0 = select i1 %bl.lt, float %bl.min, float {x1}\n'
+        f'  %bl.gt = fcmp fast ogt float %bl.c0, %bl.max\n'
+        f'  %bl.c1 = select i1 %bl.gt, float %bl.max, float %bl.c0\n'
+        f'  %bl.xf = select i1 {is_mono}, float {x1}, float %bl.c1\n'
+        f'  {y0} = fadd fast float {fy}, -1.000000e+01\n'
+        f'  {y1} = fadd fast float {y0}, {oy}\n'
+        f'  {ux} = fptoui float %bl.xf to i32\n'
+        f'  {uy} = fptoui float {y1} to i32\n'
+        + tail
+    )
+    ir = ir[:rm.start()] + fixed + ir[rm.end():]
+    return ir, 1
+
+
 def build(original):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
@@ -963,6 +1337,12 @@ def build(original):
         sites += vdec
         ir, fign = foliage_ign_stabilize(ir)
         sites += fign
+        ir, sglitch = screen_glitch_eye(ir)
+        sites += sglitch
+        ir, hglitch = hud_glitch_compose_eye(ir)
+        sites += hglitch
+        ir, brefract = blood_refract_eye(ir)
+        sites += brefract
         if not sites:
             return None, 0
         container = ham.assemble(ir, work)

@@ -38,7 +38,7 @@ namespace anim {
 // THE GAME'S SHARED EMPTY TRACK BUFFER. A rig with no float tracks of its own is handed one static buffer in the
 // executable's read-only data, while its rig object can still report a count at +0xA0 -- the Tsunami Ashura's
 // 3-bone round rig reports 3. Reading that buffer is harmless; the first hidden-and-held track written into it was
-// an access violation at CyberpunkVR_Stereo.dll+0x2CDBF, `mov [r14+rcx*4]` into Cyberpunk2077.exe+0x35A1F10. So a
+// an access violation at CyberpunkVR_Stereo.dll+0x2CDBF, `mov [r14+rcx*4]` into Cyberpunk2077.exe+0x4490510. So a
 // track buffer inside the main image has no tracks, whatever the rig says. Range compares only: no VirtualQuery on
 // this path (see below).
 static uint32_t RigTrackCount(const uint8_t* rig, uintptr_t trackBuf) {

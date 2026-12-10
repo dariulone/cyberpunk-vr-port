@@ -1,6 +1,6 @@
 //! Physical contacts on the game's own world screens (formerly src/Natives/WorldTouch.cpp): the game's mesh/UV picker
 //! answers where a fingertip meets a screen -- mesh-bound curved displays included -- rather than an assumed rectangle
-//! or the gaze. Only the world-screen picker's call to the triangle leaf (0x29EFD49 -> 0x20FB94) is redirected, through
+//! or the gaze. Only the world-screen picker's call to the triangle leaf (0x29EFD49 -> 0x35FC50) is redirected, through
 //! src/Hooks/WorldTouchTriangleThunk.asm: the leaf has a stronger-than-Win64 register contract, the thunk keeps all of
 //! its outputs and hands the hit point to `CvrWorldTouchTriangleAfter`. The registration stays in
 //! src/Natives/WorldTouch.cpp.
@@ -34,14 +34,15 @@ extern "system" {
 #[no_mangle]
 pub static mut CvrWorldTouchTriangleOriginal: usize = 0;
 
-const TRIANGLE: usize = 0x20FB94;
-const MESH_PICK: usize = 0x29EF804;
-const PLANE_PICK: usize = 0x29F006C;
-const PICKER_CALL: usize = 0x29EFD49;
-/// Verified in the 2.5 database matching the installed executable.
-const TRIANGLE_PROLOGUE: [u8; 13] = [0x40, 0x55, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0x45, 0x30];
-const MESH_PROLOGUE: [u8; 11] = [0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x20, 0x4C, 0x89, 0x40, 0x18];
-const PLANE_PROLOGUE: [u8; 15] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x48, 0x89, 0x70, 0x20, 0x48, 0x89, 0x48, 0x08];
+const MESH_PICK: usize = 0x1A317D0;
+const PLANE_PICK: usize = 0x1A32630;
+/// 2.51 inlined the ray-triangle intersection leaf inside MESH_PICK; at 0x1A320C1 (5B `movss xmm4,[rbp-58h]`),
+/// xmm5 holds the winning 3D world hit point (`ray_origin + t * ray_dir`).
+const HIT_SITE: usize = 0x1A320C1;
+const HIT_SITE_BYTES: [u8; 5] = [0xF3, 0x0F, 0x10, 0x65, 0xA8];
+/// Verified in the 2.51 database matching the installed executable.
+const MESH_PROLOGUE: [u8; 11] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x4C, 0x89, 0x48, 0x20];
+const PLANE_PROLOGUE: [u8; 15] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x48, 0x89, 0x48, 0x08, 0x55, 0x56, 0x57, 0x48];
 
 /// ink::Widget (RED4ext.SDK inkWidget.hpp) and ent::IComponent::owner.
 const WIDGET_PARENT: usize = 0x168;
@@ -93,17 +94,12 @@ pub unsafe extern "C" fn cvr_hook_world_touch_install() -> bool {
         return false;
     }
     let base = image_base();
-    if !matches(base + TRIANGLE, &TRIANGLE_PROLOGUE) || !matches(base + MESH_PICK, &MESH_PROLOGUE) || !matches(base + PLANE_PICK, &PLANE_PROLOGUE) {
+    if !matches(base + MESH_PICK, &MESH_PROLOGUE) || !matches(base + PLANE_PICK, &PLANE_PROLOGUE) {
         return false;
     }
-    // Patch ONLY the world-screen picker's call.
-    let site = base + PICKER_CALL;
-    let mut call = [0u8; 5];
-    if !read_bytes(site, &mut call) || call[0] != 0xE8 {
-        return false;
-    }
-    let rel = i32::from_le_bytes([call[1], call[2], call[3], call[4]]);
-    if (site as i64 + 5 + rel as i64) as usize != base + TRIANGLE {
+    // Patch the 5-byte `movss xmm4, [rbp-58h]` at the winning hit inside MESH_PICK to `call relay` -> thunk.
+    let site = base + HIT_SITE;
+    if !matches(site, &HIT_SITE_BYTES) {
         return false;
     }
     let Some(relay) = cvr_engine::trampoline::allocate(site, 14) else {
@@ -123,8 +119,10 @@ pub unsafe extern "C" fn cvr_hook_world_touch_install() -> bool {
     if VirtualProtect(site as *mut c_void, 5, 0x40, &mut old) == 0 {
         return false;
     }
-    CvrWorldTouchTriangleOriginal = base + TRIANGLE;
-    core::ptr::copy_nonoverlapping((delta as i32).to_le_bytes().as_ptr(), (site + 1) as *mut u8, 4);
+    CvrWorldTouchTriangleOriginal = site + 5;
+    let mut call_patch = [0xE8u8, 0, 0, 0, 0];
+    call_patch[1..].copy_from_slice(&(delta as i32).to_le_bytes());
+    core::ptr::copy_nonoverlapping(call_patch.as_ptr(), site as *mut u8, 5);
     FlushInstructionCache(GetCurrentProcess(), site as *const c_void, 5);
     let mut ignored = 0u32;
     VirtualProtect(site as *mut c_void, 5, old, &mut ignored);

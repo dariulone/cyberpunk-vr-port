@@ -147,7 +147,7 @@ pub static mut CyberpunkVR_DebugBlockReuseHits: u64 = 0;
 /// mode6: GraphContextPrepare reuses pool addresses sequentially. At entry its active list
 /// still names the PREVIOUS subgraph. Live order proved old=VRCAM -> GraphContextPrepare ->
 /// DoCulling MAIN. During that transition, preserve the entire VRCAM graph container by
-/// skipping sub_1404ECEA0 (which otherwise clears both visibility buckets and payload
+/// skipping sub_143539C50 (which otherwise clears both visibility buckets and payload
 /// metadata), then skip MAIN's duplicate cull. MAIN draw consumes VRCAM's current-frame
 /// output. The next MAIN->VRCAM transition performs the normal reset, so nothing accumulates.
 #[no_mangle]
@@ -359,8 +359,8 @@ pub static mut CyberpunkVR_DebugTidLocateCam: u32 = 0;
 /// shadows drag with the head, because half the frame is built from one camera and half from
 /// another.
 ///
-/// The chain is component transform -> view producer (sub_1401EDBB8 / sub_1403D6EB0) -> render
-/// camera (ctx+0x18) -> view matrices (sub_1407EE0BC). PrepareSceneRendering's fix-up and
+/// The chain is component transform -> view producer (sub_140E2F120 / sub_140E2F330) -> render
+/// camera (ctx+0x18) -> view matrices (sub_1433ED590). PrepareSceneRendering's fix-up and
 /// SetStreamlineConstants both sit BELOW the producer, so both are downstream of the decisions
 /// that already used the camera. Only a write at the component -- PatchCamera -- is upstream of
 /// all of them, which is why that is where the engine's own writer lives.
@@ -685,7 +685,7 @@ pub static mut CyberpunkVR_DebugTonemapSnaps: u64 = 0;
 pub static mut CyberpunkVR_DebugExpoVrcam: u64 = 0;
 #[no_mangle]
 pub static mut CyberpunkVR_DebugExpoMain: u64 = 0;
-/// Tonemap node (work RVA 0x557204) resolves its frame-graph resources with IDs
+/// Tonemap node (work RVA 0x33EC690) resolves its frame-graph resources with IDs
 /// ((work_context+0x34)<<24) XOR const -- +0x34 is the per-view graph-instance salt.
 /// If vrcam's tonemap salt flaps between its own and main's value, it resolves MAIN's
 /// adapted-exposure buffer on those frames => the two bit-exact luma states. Log salt
@@ -785,7 +785,7 @@ pub static mut CyberpunkVR_DebugBlockV5ReuseHits: u64 = 0;
 pub static mut CyberpunkVR_StreamlineHistoryFix: u32 = 1;
 #[no_mangle]
 pub static mut CyberpunkVR_DebugSlHistoryHits: u64 = 0;
-/// The framegraph builder-selection in sub_140409DD4 dispatches on the view's
+/// The framegraph builder-selection in sub_14343EEE0 dispatches on the view's
 /// BUILD-mode = *(view+0xF90) (v93): <2 -> full gameplay (sub_141D43040, emits
 /// StartRender/ExtractionFinalColor/ClearFinalColorTarget/Present), ==2 HitProxy,
 /// ==4 -> sub_141D47FF0 (full scene, NO final-color/present), etc. This is the

@@ -257,8 +257,8 @@ struct Hands {
 }
 static HANDS: Mutex<Hands> = Mutex::new(Hands {
     tracking: true, // default ON -- the backend's hand tracking mode also starts at 4
-    scale_r: 1.05,
-    scale_l: 1.06,
+    scale_r: 1.0,
+    scale_l: 1.0,
     height_r: 0.0,
     height_l: 0.0,
     swing_r: 1.0,
@@ -636,7 +636,7 @@ pub extern "C" fn cvr_draw_vr_hands_controls() {
     let load = ui::button(c"Load");
     ui::same_line();
     if ui::button(c"Reset Defaults") {
-        (h.scale_r, h.scale_l, h.height_r, h.height_l) = (1.05, 1.06, 0.0, 0.0);
+        (h.scale_r, h.scale_l, h.height_r, h.height_l) = (1.0, 1.0, 0.0, 0.0);
         (h.swing_r, h.swing_l, h.pole_r, h.pole_l) = (1.0, 1.0, 0.0, 0.0);
         (h.w_rp, h.w_ry, h.w_rr, h.w_lp, h.w_ly, h.w_lr) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         (rt.set_shoulder_anatomical)(0.14, -0.17, 0.05, -0.14, -0.17, 0.05);
@@ -1958,20 +1958,23 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         changed |= ui::combo_z(
             c"Peripheral quality",
             &mut foveated.mode,
-            b"Off\0Quality\0Balanced\0Performance\0\0",
+            b"Off\0Quality\0Balanced\0Performance\0Ultra Performance\0\0",
         );
-        ui::tooltip(c"The center follows game DLSS/DLAA. Peripheral DLAA uses 100%% / 75%% / 50%% of the game's render resolution.");
+        ui::tooltip(c"The center follows game DLSS/DLAA. Peripheral DLAA uses 100%% / 75%% / 50%% / 33%% of the game's render resolution.");
         let mut fsr_mode = crate::foveated_fsr::mode();
         if ui::combo_z(
             c"FSR peripheral quality",
             &mut fsr_mode,
-            b"Off\0Quality\0Balanced\0Performance\0\0",
+            b"Off\0Quality\0Balanced\0Performance\0Direct\0\0",
         ) {
             crate::foveated_fsr::set_mode(fsr_mode);
             changed = true;
         }
-        ui::tooltip(c"For AMD FSR 3/4 (FidelityFX). The center uses full FSR quality; the periphery uses 100%% / 75%% / 50%% of the game's render resolution. Shares the region controls below. If started Off, toggle FSR in Video settings or restart to activate.");
-        let any_foveated = foveated.mode != 0 || fsr_mode != 0;
+        ui::tooltip(c"For AMD FSR 3/4 (FidelityFX). The center uses full FSR quality; the periphery uses 100%% / 75%% / 50%% of the game's render resolution, or Direct: the game's own frame, no second upscale. Shares the region controls below. If started Off or Direct, toggle FSR in Video settings or restart before choosing 1-3.");
+        let mut fl = crate::foveated_lighting::get_settings();
+        let fl_active = crate::foveated_lighting::resolve(fl) != Default::default();
+        let dlss_or_fsr = foveated.mode != 0 || fsr_mode != 0;
+        let any_foveated = dlss_or_fsr || fl_active;
         ui::begin_disabled(!any_foveated);
         let mut region_tracking = i32::from(crate::eye_gaze::get_settings().enabled != 0);
         if ui::combo_z(
@@ -1983,6 +1986,9 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             changed = true;
         }
         ui::tooltip(c"Fixed uses Center offset X/Y. Eye-tracked follows your OpenXR gaze and falls back smoothly to Center offset X/Y when tracking is unavailable.");
+        ui::end_disabled();
+        let gaze_status = crate::eye_gaze::get_status();
+        ui::begin_disabled(!dlss_or_fsr);
         changed |= ui::slider_float(
             c"Center width",
             &mut foveated.width_percent,
@@ -2003,7 +2009,6 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         ui::tooltip(c"Full-quality region height as a percentage of each eye image.");
         *foveated = crate::foveated::cvr_foveated_normalize(*foveated);
         let range = crate::foveated::OFFSET_RANGE;
-        let gaze_status = crate::eye_gaze::get_status();
         let gaze_driving = region_tracking != 0 && gaze_status.state.is_driving();
         ui::begin_disabled(foveated.width_percent >= 100.0 || gaze_driving);
         changed |= ui::slider_float(
@@ -2059,6 +2064,18 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
                 ],
             );
         }
+        if ui::combo_z(
+            c"Foveated lighting",
+            &mut fl.preset,
+            b"Off\0Balanced\0Performance\0\0",
+        ) {
+            crate::foveated_lighting::set_settings(crate::foveated_lighting::Settings {
+                preset: fl.preset,
+                ..Default::default()
+            });
+            changed = true;
+        }
+        ui::tooltip(c"Eye-tracked peripheral coarsening for AO, SSR, and deferred lighting passes. Follows Region tracking.");
     }
     changed |= checkbox_int(c"Shared sun shadows", &mut st.monoCascades);
     ui::tooltip(c"Render sun cascades once for both eyes. Shadow quality and distance remain controlled by the game.");
@@ -2467,19 +2484,23 @@ pub unsafe extern "C" fn cvr_draw_live_controls_framegen(state: *mut LiveControl
     }
     if fg.backend == BACKEND_FIDELITYFX || fg.backend == BACKEND_NVIDIA {
         let mut scale = match fg.flow_scale {
-            100 => 3,
-            75 => 2,
+            100 => 4,
+            75 => 3,
+            50 => 2,
+            25 => 1,
             0 => 0,
-            _ => 1,
+            _ => 2,
         };
         if ui::combo_z(
             c"Optical flow",
             &mut scale,
-            b"Off (game vectors only)\0 50%\0 75%\0 100%\0\0",
+            b"Off (game vectors only)\0 25%\0 50%\0 75%\0 100%\0\0",
         ) {
             fg.flow_scale = match scale {
-                3 => 100,
-                2 => 75,
+                4 => 100,
+                3 => 75,
+                2 => 50,
+                1 => 25,
                 0 => 0,
                 _ => 50,
             };
@@ -3276,7 +3297,7 @@ fn draw_live_controls_stereo(st: &mut LiveControlsUiState) -> bool {
         ui::tooltip(
             c"Keep the previous-overlay fence pacing even when no overlay is drawn.
 May improve headset delivery when mounting or holstering. Adds a small
-empty command submission. Uncheck for upstream behavior; resets ON at launch.",
+empty command submission. Off by default and resets OFF at launch.",
         );
 
         let mut reflex = st.nvidiaReflex + 1;

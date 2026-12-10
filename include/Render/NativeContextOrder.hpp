@@ -65,26 +65,26 @@ inline bool Classify(const graph_snapshot::Node& node,uint64_t base,Read read,Cl
     if(!read(node.vtable+0x28,&method,8) || method<base || method-base>UINT32_MAX)return false;
     struct Profile {uint32_t vtable,work;};
     constexpr Profile zero[]{
-        {0x30946F8,0xCB1E88},{0x3094758,0xBF436C},{0x36D10F0,0xBFDD24},
-        {0x36D10C0,0xBF60F0},{0x36D05B0,0xC28A18},{0x36D05E0,0x1FF2B0},
-        {0x36D0580,0x4F4708},{0x36D0970,0xC7A5C8},{0x36D0940,0x5AEEC8},
-        {0x36D0790,0x425AA0},{0x36D1738,0xD5BAC4},{0x36D13A8,0xC0F204},
-        {0x36D1D98,0x77596C}};
+        {0x49A6A28,0x33F74F0},{0x49A8428,0x33F5940},{0x49A7B68,0x357E0C0},
+        {0x49A7148,0x33F26A0},{0x49A6ED8,0x33F71D0},{0x49A6F08,0x28C3F0},
+        {0x49A71A8,0x4F4708},{0x49A7298,0x3588DF0},{0x49A7268,0x3583BA0},
+        {0x49A7688,0x35762A0},{0x49A7E88,0x357DEF0},{0x49A7F18,0x33F94B0},
+        {0x49A8A58,0x33F27D0}};
     const auto vtable=node.vtable-base;
     out.methodRva=uint32_t(method-base);
     std::array<uint8_t,6> bytes{};
-    if(vtable==0x3094850 && node.work==base+0x332D5C && out.methodRva==0x1941AC0){
+    if(vtable==0x49AFFD0 && node.work==base+0x35160B0 && out.methodRva==0x3853C0){
         out.kind=2;
         return read(method,bytes.data(),6) && bytes==std::array<uint8_t,6>{0xB8,2,0,0,0,0xC3};
     }
-    if(vtable==0x36CED58 && node.work==base+0x655FAC && out.methodRva==0x1942080){
+    if(vtable==0x49A2F28 && node.work==base+0x33F2130 && out.methodRva==0x472160){
         out.kind=3;
         return Field<uint32_t>(node.definition,24)<=2 && read(method,bytes.data(),6) &&
             bytes==std::array<uint8_t,6>{0xB8,3,0,0,0,0xC3};
     }
     const bool known=std::any_of(std::begin(zero),std::end(zero),[&](const auto& profile){
         return vtable==profile.vtable && node.work==base+profile.work;});
-    return known && out.methodRva==0xADF4E0 && read(method,bytes.data(),3) &&
+    return known && out.methodRva==0x2927B0 && read(method,bytes.data(),3) &&
         bytes[0]==0x33 && bytes[1]==0xC0 && bytes[2]==0xC3;
 }
 
@@ -94,7 +94,7 @@ inline bool Classify(const graph_snapshot::Node& node,uint64_t base,Read read,Cl
 inline Result Analyze(const graph_snapshot::Snapshot& graph,uint64_t base,Read read)try{
     Result result;
     if(graph.failure || graph.nodes.empty() || graph.nodes.size()>220 || graph.edges.size()>65536 ||
-        !base || base>UINT64_MAX-0x36D1CD8 || !read)return result;
+        !base || base>UINT64_MAX-0x49A88D8 || !read)return result;
     std::map<uint32_t,const graph_snapshot::Node*> nodes;
     std::set<uint32_t> ids;
     std::array<std::set<uint32_t>,2> ranks;

@@ -18,12 +18,38 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use crate::declared_moved_exports::{CyberpunkVR_SourceSrvBindingEnable, CyberpunkVR_StereoModuleLoaded};
 use crate::used_moved_exports_rest::CyberpunkVR_StereoModuleEnable;
 
-const HANDLE_ASSIGN_RVA: usize = 0x21_309C; // sub_1407CDAE4(dst, src)
+/// 2.51 inlined `Handle::operator=` (formerly 2.5 `0x21309C`) into `sub_1405E3530` et al.; the refcounted
+/// handle destructor (`DecRef` `0x2A20E0` + pool free `0x574C20`) lives at `0x5C6330`.
+const ENV_HANDLE_DTOR_RVA: usize = 0x5C_6330;
+
+unsafe extern "C" fn env_handle_assign_251(dst: *mut usize, src: *const usize) -> *mut usize {
+    if dst.is_null() || src.is_null() {
+        return dst;
+    }
+    // SAFETY: dst and src are live engine {object, refcount} handle slots; ENV_HANDLE_DTOR_RVA is 2.51 sub_1405C6330.
+    unsafe {
+        let obj = *src;
+        let cnt = *src.add(1);
+        if cnt != 0 {
+            let rc = &*(cnt as *const core::sync::atomic::AtomicI32);
+            rc.fetch_add(1, SeqCst);
+        }
+        let mut old = [*dst, *dst.add(1)];
+        *dst = obj;
+        *dst.add(1) = cnt;
+        let base = exe_base();
+        if base != 0 {
+            let dtor: unsafe extern "C" fn(*mut usize) = core::mem::transmute(base + ENV_HANDLE_DTOR_RVA);
+            dtor(old.as_mut_ptr());
+        }
+    }
+    dst
+}
 /// The instance observer's completed writer and stamp publication (NativeInstanceObserver.hpp).
-const INSTANCE_WRITER_RVA: usize = 0x33_7144;
-const INSTANCE_PUBLISH_RVA: usize = 0x4F_34FC;
+const INSTANCE_WRITER_RVA: usize = 0x34E_B920;
+const INSTANCE_PUBLISH_RVA: usize = 0x34E_BA30;
 /// The source SRV binding's two detours.
-const SOURCE_SRV_RVAS: [usize; 2] = [0x33_8FC0, 0x33_8ED4];
+const SOURCE_SRV_RVAS: [usize; 2] = [0x38E_86E0, 0x33_8ED4];
 const MH_OK: i32 = 0;
 const MH_ERROR_ALREADY_INITIALIZED: i32 = 1;
 
@@ -254,7 +280,7 @@ fn install_desc_ring_probe() {
     unsafe { crate::upscaler_views::cvr_upscaler_views_install() };
     let base = exe_base();
     // SAFETY: the stereo module's handle assign, written once here.
-    unsafe { core::ptr::write_volatile(addr_of_mut!(crate::stereo_shared::g_handle_assign), base + HANDLE_ASSIGN_RVA) };
+    unsafe { core::ptr::write_volatile(addr_of_mut!(crate::stereo_shared::g_handle_assign), env_handle_assign_251 as *const () as usize) };
     // the clouds node, the sky work, the node dispatcher and the view capability test
     crate::engine_hooks::cvr_install_engine_hooks(base);
     ENGINE_PASS_INSTALLED.store(true, Relaxed);

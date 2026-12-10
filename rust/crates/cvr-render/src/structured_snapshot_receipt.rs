@@ -3,7 +3,7 @@
 //! (one default-heap buffer per list generation -- dense, or at the source's own indices -- finalized to COPY_SOURCE or
 //! GENERIC_READ); a whole original view copied once per occurrence and reused through the arena's copy window; the
 //! receipt that keeps the source and its revalidated backing with the command list; the native combined-read
-//! registration (0x337DA0, then the flush 0x3E3BB4) with its recovery; and the proofs the copy validates at the call
+//! registration (0x3902660, then the flush 0x3E3BB4) with its recovery; and the proofs the copy validates at the call
 //! and at submission. The rules each step applies are structured_snapshot.rs'; the source's backing is read again
 //! through source_srv_observe.rs.
 //!
@@ -81,7 +81,7 @@ const CAPTURED: u32 = 1;
 const COPY_SOURCE: u32 = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
 const RECEIPT_TYPE: GUID = GUID::from_values(0x9d673805, 0xdd81, 0x4c14, [0xaa, 0x7e, 0x6a, 0x23, 0x54, 0x4f, 0x15, 0x82]);
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
-const REGISTER_RVA: u64 = 0x337DA0;
+const REGISTER_RVA: u64 = 0x3902660;
 const FLUSH_RVA: u64 = 0x3E3BB4;
 
 thread_local! {

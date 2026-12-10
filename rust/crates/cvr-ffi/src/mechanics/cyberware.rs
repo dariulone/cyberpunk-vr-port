@@ -484,8 +484,11 @@ pub(super) fn wire_effect(pl: &Handle, weapon: &Handle, active: bool) {
 }
 
 // ---------------------------------------------------------------- the iconic cyberware
-/// PlayerPuppet.VRActivateIconicCyberware: not with a mask on in a vehicle while the scanner shows.
+/// PlayerPuppet.VRActivateIconicCyberware: not while dead, and not with a mask on in a vehicle while the scanner shows.
 pub(super) fn activate_iconic(pl: &Handle) {
+    if pl.is_null() || r::b(pl, "IsDead", &[]) {
+        return;
+    }
     let vehicle = rt::field(pl, "m_vehicleState").and_then(|v| v.num()).unwrap_or(0.0);
     if r::b(pl, "HasCWMask", &[]) && vehicle != ev("gamePSMVehicle", "Default") {
         let shown = (|| {

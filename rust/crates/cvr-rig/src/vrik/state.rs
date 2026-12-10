@@ -3,7 +3,7 @@
 //! read from other threads, under NECK_MOUNT_LOCK, as the C++ did under s_neckMountMutex).
 #![allow(non_upper_case_globals, dead_code)]
 use super::MAX_BONES;
-use crate::vrik::types::{BendLegRestore, NativeTorso, SeatedPoseRestore, ShoulderBase, VrikFbtReference};
+use crate::vrik::types::{BendLegRestore, HeightLegRestore, LegHeightHelper, NativeTorso, SeatedPoseRestore, ShoulderBase, VrikFbtReference};
 use cvr_camera::anchor::AnchorVector;
 use std::sync::Mutex;
 
@@ -53,6 +53,18 @@ pub static mut s_bendLegOwned: [bool; MAX_BONES] = [false; MAX_BONES];
 pub static mut s_bendLegShadowSource: [i32; MAX_BONES] = [0; MAX_BONES];
 pub static mut s_bendLegRestore: [BendLegRestore; 8] = [BendLegRestore::ZERO; 8];
 pub static mut s_bendRestoreCursor: u32 = 0;
+/// Proportional body-height shortening compensating for the +10 cm camera-above-eyes clearance in
+/// `cvr_camera::anchor::neck_camera_offset`: keeps feet on the floor and shoulders/arms/hands undistorted while
+/// aligning VR eye height (~1.70 m) with NPCs.
+pub static mut s_bodyHeightScale: f32 = 1.0;
+pub static mut s_bodyHipsDrop: f32 = 0.0;
+pub static mut s_bodyHeightValid: bool = false;
+pub static mut s_heightLegsActive: bool = false;
+pub static mut s_heightLegScaleApplied: f32 = 1.0;
+pub static mut s_legHeightHelpers: [LegHeightHelper; 20] = [LegHeightHelper::ZERO; 20];
+pub static mut s_legHeightHelperCount: usize = 0;
+pub static mut s_heightLegRestore: [HeightLegRestore; 8] = [HeightLegRestore::ZERO; 8];
+pub static mut s_heightLegRestoreCursor: u32 = 0;
 /// The seated upper body's restore ring (main's cccb014f7), its cursor, and whether the local cache holds it.
 pub static mut s_seatedRestore: [SeatedPoseRestore; 8] = [SeatedPoseRestore::ZERO; 8];
 pub static mut s_seatedRestoreCursor: u32 = 0;

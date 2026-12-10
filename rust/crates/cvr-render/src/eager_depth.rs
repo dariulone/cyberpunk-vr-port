@@ -498,7 +498,7 @@ fn compatible(t: &Attach) -> bool {
             (0x4EE6DC, 0x9D, 0xC31F8861D27704F0),
             (0x229D260, 0xE0, 0xD35284DC4BA124BE),
             (0x426B04, 0x3D5, 0x09821EC69F3EAB56),
-            (0x4270A4, 0x91C, 0x4F9E97361DB83C3B),
+            (0x34EFDE0, 0x91C, 0x4F9E97361DB83C3B),
         ];
         // SAFETY: the game's own module.
         let base = unsafe { GetModuleHandleW(None) }.map_or(0, |m| m.0 as u64);

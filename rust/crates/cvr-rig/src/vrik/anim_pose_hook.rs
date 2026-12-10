@@ -26,20 +26,20 @@ unsafe extern "C" {
 }
 const MH_OK: i32 = 0;
 /// 2.5: the animation pose-apply.
-const ANIM_POSE_RVA: usize = 0x1B_3C08;
+const ANIM_POSE_RVA: usize = 0x38A_C3B0;
 
-/// 2.5: an animated object's update, its entry verified with the pose-copy target.
-const ANIM_OBJECT_UPDATE_RVA: usize = 0x1B_3E00;
-const ANIM_OBJECT_UPDATE_ENTRY: [u8; 7] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18];
+/// 2.51: an animated object's update, its entry verified with the pose-copy target.
+const ANIM_OBJECT_UPDATE_RVA: usize = 0x38A_6360;
+const ANIM_OBJECT_UPDATE_ENTRY: [u8; 7] = [0x48, 0x8B, 0xC4, 0x55, 0x56, 0x41, 0x56];
 /// The function's own bytes at +16, past any jump another plugin's hook writes over its entry.
-const ANIM_OBJECT_UPDATE_BODY: [u8; 12] = [0x41, 0x57, 0x48, 0x8D, 0xA8, 0xA8, 0xFA, 0xFF, 0xFF, 0x48, 0x81, 0xEC];
-/// 2.5: a pose descriptor's local-to-model conversion, and the return address of its call at the end of an object's
+const ANIM_OBJECT_UPDATE_BODY: [u8; 12] = [0xEC, 0x90, 0x06, 0x00, 0x00, 0x48, 0x89, 0x58, 0x18, 0x45, 0x33, 0xF6];
+/// 2.51: a pose descriptor's local-to-model conversion, and the return address of its call at the end of an object's
 /// update (the same conversion also resets an object at the START of its update).
-const POSE_LOCAL_TO_MODEL_RVA: usize = 0x58_2B3C;
-const POSE_LOCAL_TO_MODEL_ENTRY: [u8; 6] = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x40];
-const POSE_LOCAL_TO_MODEL_BODY: [u8; 12] = [0x0C, 0x33, 0xD2, 0x0F, 0x29, 0x74, 0x24, 0x30, 0x45, 0x85, 0xC0, 0x0F];
+const POSE_LOCAL_TO_MODEL_RVA: usize = 0x38B_5130;
+const POSE_LOCAL_TO_MODEL_ENTRY: [u8; 6] = [0x48, 0x83, 0xEC, 0x38, 0x4C, 0x8B];
+const POSE_LOCAL_TO_MODEL_BODY: [u8; 12] = [0x4C, 0x8B, 0xD9, 0x8B, 0x79, 0x0C, 0x85, 0xFF, 0x0F, 0x84, 0x74, 0x01];
 const BODY_AT: usize = 16;
-const COMPLETED_CONVERSION_RETURN_RVA: usize = 0x1B_427D;
+const COMPLETED_CONVERSION_RETURN_RVA: usize = 0x38A_714F;
 
 /// The engine's own apply, written by the install.
 static mut ORIGINAL: *mut c_void = null_mut();

@@ -50,14 +50,14 @@ bool Install() {
     const uint8_t tri[]={0x40,0x55,0x48,0x8b,0xec,0x48,0x83,0xec,0x40,0x48,0x8b,0x45,0x30};
     const uint8_t mesh[]={0x48,0x8b,0xc4,0x4c,0x89,0x48,0x20,0x4c,0x89,0x40,0x18};
     const uint8_t plane[]={0x48,0x8b,0xc4,0x48,0x89,0x58,0x18,0x48,0x89,0x70,0x20,0x48,0x89,0x48,0x08};
-    if(memcmp(reinterpret_cast<void*>(base+0x20fb94),tri,sizeof(tri)) ||
-       memcmp(reinterpret_cast<void*>(base+0x29ef804),mesh,sizeof(mesh)) ||
-       memcmp(reinterpret_cast<void*>(base+0x29f006c),plane,sizeof(plane)))return false;
+    if(memcmp(reinterpret_cast<void*>(base+0x35fc50),tri,sizeof(tri)) ||
+       memcmp(reinterpret_cast<void*>(base+0x1a317d0),mesh,sizeof(mesh)) ||
+       memcmp(reinterpret_cast<void*>(base+0x1a32630),plane,sizeof(plane)))return false;
     // Patch ONLY the world-screen picker's call. The triangle leaf has a
     // stronger-than-Win64 register contract; the thunk preserves its full result.
     auto* site=reinterpret_cast<uint8_t*>(base+0x29efd49);
     int32_t rel{};std::memcpy(&rel,site+1,4);
-    if(site[0]!=0xe8 || site+5+rel!=reinterpret_cast<uint8_t*>(base+0x20fb94))return false;
+    if(site[0]!=0xe8 || site+5+rel!=reinterpret_cast<uint8_t*>(base+0x35fc50))return false;
     SYSTEM_INFO info{};GetSystemInfo(&info);
     const uintptr_t gran=info.dwAllocationGranularity;
     uint8_t* relay{};
@@ -78,13 +78,13 @@ bool Install() {
     if(!VirtualProtect(relay,gran,PAGE_EXECUTE_READ,&old)){VirtualFree(relay,0,MEM_RELEASE);return false;}
     FlushInstructionCache(GetCurrentProcess(),relay,sizeof(jump));
     if(!VirtualProtect(site,5,PAGE_EXECUTE_READWRITE,&old)){VirtualFree(relay,0,MEM_RELEASE);return false;}
-    CvrWorldTouchTriangleOriginal=reinterpret_cast<void*>(base+0x20fb94);
+    CvrWorldTouchTriangleOriginal=reinterpret_cast<void*>(base+0x35fc50);
     const int32_t displacement=static_cast<int32_t>(delta);
     std::memcpy(site+1,&displacement,4);
     FlushInstructionCache(GetCurrentProcess(),site,5);
     DWORD ignored{};VirtualProtect(site,5,old,&ignored);
-    meshPick=reinterpret_cast<PickFn>(base+0x29ef804);
-    planePick=reinterpret_cast<PickFn>(base+0x29f006c);
+    meshPick=reinterpret_cast<PickFn>(base+0x1a317d0);
+    planePick=reinterpret_cast<PickFn>(base+0x1a32630);
     ready=true;return true;
 }
 CVR_HOOK("WorldTouch",::cvr::hooks::Stage::Boot,88,Install);

@@ -113,10 +113,10 @@ pub fn is_ink_matrix(m: &[f32], w: f32, h: f32) -> bool {
     ];
     (0..16).all(|i| m[i].is_finite() && (m[i] - expected[i]).abs() <= 1e-7)
 }
-/// The camera block as 2.5 uploads it: 848 bytes and the eye the pass draws (0 one view, 1 left, 2 right in the
+/// The camera block as 2.51 uploads it: 856 bytes (eye_kind shifted +848 -> +852: 0 one view, 1 left, 2 right in the
 /// engine's own stereo frame), uploaded rounded to 864.
 pub const INK_CAMERA_BYTES: u32 = 864;
-pub const INK_CAMERA_EYE: usize = 848;
+pub const INK_CAMERA_EYE: usize = 852;
 /// The game's flat ink camera, never a perspective, shadow or world camera.
 pub fn is_ink_camera(p: &[f32], bytes: usize) -> bool {
     if bytes != INK_CAMERA_BYTES as usize || p.len() < 190 {

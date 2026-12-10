@@ -121,6 +121,8 @@ struct Boards {
     player: WeakHandle,
     psm: Handle,
     com_device: Handle,
+    ui_system: Handle,
+    ui_interactions: Handle,
 }
 // SAFETY: as Fields.
 unsafe impl Send for Boards {}
@@ -152,6 +154,8 @@ fn boards_for<T>(player: &Handle, read: impl FnOnce(&mut Boards) -> T) -> Option
                     player: WeakHandle::from_handle(player),
                     psm: Handle::null(),
                     com_device: Handle::null(),
+                    ui_system: Handle::null(),
+                    ui_interactions: Handle::null(),
                 })
             };
             g.as_mut().map(read)
@@ -203,6 +207,48 @@ pub(super) fn com_device_board(player: &Handle) -> Result<Handle, String> {
         boards_for(player, |b| b.com_device = board.clone());
     }
     Ok(board)
+}
+
+/// Game.GetBlackboardSystem():Get(defs.<name>) for UI_System or UIInteractions, kept per player instance as
+/// com_device_board keeps UI_ComDevice (the definition asked afresh on a miss, for the same reason).
+fn system_board_cached(player: &Handle, name: &'static str, slot: fn(&mut Boards) -> &mut Handle) -> Result<Handle, String> {
+    if player.is_null() {
+        boards_for(player, |_| ());
+        let defs = defs()?;
+        return system_board(definition(&defs, name)?);
+    }
+    if let Some(board) = boards_for(player, |b| slot(b).clone()).filter(|b| !b.is_null()) {
+        return Ok(board);
+    }
+    let defs = defs()?;
+    let board = system_board(definition(&defs, name)?)?;
+    if !board.is_null() {
+        boards_for(player, |b| *slot(b) = board.clone());
+    }
+    Ok(board)
+}
+
+/// UI_System.IsInMenu from the player's cached board and the cached field id: None when the board is not there.
+pub(super) fn in_menu_cached(player: &Handle) -> Result<Option<bool>, String> {
+    let board = system_board_cached(player, "UI_System", |b| &mut b.ui_system)?;
+    if board.is_null() {
+        return Ok(None);
+    }
+    get::<bool>(&board, "GetBool", cached_field("UI_System", "IsInMenu")?).map(Some)
+}
+
+/// The UIInteractions board's InteractionChoiceHub (FromVariant(ui:GetVariant(...))), from the player's cached board
+/// and the cached field id: Err(()) without the board, else its choices (None: no hub in it).
+pub(super) fn hub_choices_cached(player: &Handle) -> Result<Result<Option<u32>, ()>, String> {
+    let board = system_board_cached(player, "UIInteractions", |b| &mut b.ui_interactions)?;
+    if board.is_null() {
+        return Ok(Err(()));
+    }
+    let hub = cached_field("UIInteractions", "InteractionChoiceHub")?;
+    // SAFETY: the board, held; the Variant result owned until it is read.
+    let variant = unsafe { method_owned(board.instance, "GetVariant", &[Value::Ptr(hub)]) }.ok_or("GetVariant failed")?;
+    // SAFETY: the Variant just returned.
+    Ok(Ok(unsafe { variant_choices(variant.as_ptr()) }))
 }
 
 /// `board:Get<kind>(id)` for a plain result (GetBool, GetInt, GetFloat, GetEntityID).
@@ -264,19 +310,4 @@ pub(super) fn variant_struct<T>(board: &Handle, id: *mut c_void, read: impl FnOn
         }
         Ok(read(data, &*(ty as *const IType as *const Class)))
     }
-}
-
-/// The UIInteractions board's InteractionChoiceHub (FromVariant(ui:GetVariant(...))): Err(()) without the board, else
-/// its choices (None: no hub in it).
-pub(super) fn hub_choices(defs: &Handle) -> Result<Result<Option<u32>, ()>, String> {
-    let ui = definition(defs, "UIInteractions")?;
-    let hub = field(ui, "InteractionChoiceHub")?;
-    let board = system_board(ui)?;
-    if board.is_null() {
-        return Ok(Err(()));
-    }
-    // SAFETY: the board, held; the Variant result owned until it is read.
-    let variant = unsafe { method_owned(board.instance, "GetVariant", &[Value::Ptr(hub)]) }.ok_or("GetVariant failed")?;
-    // SAFETY: the Variant just returned.
-    Ok(Ok(unsafe { variant_choices(variant.as_ptr()) }))
 }

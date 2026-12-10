@@ -138,7 +138,7 @@ void Publish(Receipt& receipt,bool retired)noexcept try{
 }catch(...){receipt.Reject(Failure::Overflow);CyberpunkVR_SceneUpdateState=4;}
 bool SourceQueue(uint64_t caller,Kind& kind,uint64_t& callback){
     constexpr uint32_t callers[]{0xCA653C,0x3D7878,0x3D7956,0x3D6864};
-    constexpr uint32_t callbacks[]{0xD33AB4,0xB67920,0x3D7A54,0xC296F4};
+    constexpr uint32_t callbacks[]{0x34CE4F0,0x34CE3A0,0x34CE430,0x34CE320};
     for(uint32_t i=0;i<4;++i)if(caller==callers[i]){kind=Kind(i);callback=imageBase+callbacks[i];return true;}
     return false;
 }
@@ -192,14 +192,14 @@ bool Wanted(){
     wchar_t value[8]{};if(GetEnvironmentVariableW(L"CVR_STEREO_SCENE_UPDATE",value,8)!=1 || value[0]!=L'1')return false;
     hooksEnabled=guardsReady && guardsValid;CyberpunkVR_SceneUpdateCompatible=hooksEnabled?1:2;return hooksEnabled;
 }
-CVR_DETOUR_IF("[single-pass] scene-update queue payload admission",0x272B40,CvrSceneUpdateQueueDetour,CvrSceneUpdateQueueOriginal,Wanted)
-CVR_DETOUR_IF("[single-pass] scene-update producer scope",0x3D74F8,CvrSceneUpdateProducerDetour,CvrSceneUpdateProducerOriginal,Wanted)
-CVR_DETOUR_IF("[single-pass] scene-update ordinary command worker",0xD33AB4,CvrSceneUpdateGeneralDetour,CvrSceneUpdateGeneralOriginal,Wanted)
-CVR_DETOUR_IF("[single-pass] scene-update pre command worker",0xB67920,CvrSceneUpdatePreDetour,CvrSceneUpdatePreOriginal,Wanted)
-CVR_DETOUR_IF("[single-pass] scene-update membership worker",0x3D7A54,CvrSceneUpdateMembershipDetour,CvrSceneUpdateMembershipOriginal,Wanted)
-CVR_DETOUR_IF("[single-pass] scene-update post command worker",0xC296F4,CvrSceneUpdatePostDetour,CvrSceneUpdatePostOriginal,Wanted)
+CVR_DETOUR_IF("[single-pass] scene-update queue payload admission",0x3810050,CvrSceneUpdateQueueDetour,CvrSceneUpdateQueueOriginal,Wanted)
+CVR_DETOUR_IF("[single-pass] scene-update producer scope",0x34AEF70,CvrSceneUpdateProducerDetour,CvrSceneUpdateProducerOriginal,Wanted)
+CVR_DETOUR_IF("[single-pass] scene-update ordinary command worker",0x34CE4F0,CvrSceneUpdateGeneralDetour,CvrSceneUpdateGeneralOriginal,Wanted)
+CVR_DETOUR_IF("[single-pass] scene-update pre command worker",0x34CE3A0,CvrSceneUpdatePreDetour,CvrSceneUpdatePreOriginal,Wanted)
+CVR_DETOUR_IF("[single-pass] scene-update membership worker",0x34CE430,CvrSceneUpdateMembershipDetour,CvrSceneUpdateMembershipOriginal,Wanted)
+CVR_DETOUR_IF("[single-pass] scene-update post command worker",0x34CE320,CvrSceneUpdatePostDetour,CvrSceneUpdatePostOriginal,Wanted)
 CVR_DETOUR_IF("[single-pass] scene-update ordinary virtual input inventory",0x67A92C,CvrSceneUpdateGeneralRunnerDetour,CvrSceneUpdateGeneralRunnerOriginal,Wanted)
-CVR_DETOUR_IF("[single-pass] scene-update lane virtual input inventory",0x4EFF98,CvrSceneUpdateLaneRunnerDetour,CvrSceneUpdateLaneRunnerOriginal,Wanted)
+CVR_DETOUR_IF("[single-pass] scene-update lane virtual input inventory",0x34AE250,CvrSceneUpdateLaneRunnerDetour,CvrSceneUpdateLaneRunnerOriginal,Wanted)
 bool HooksReady(){
     return g_cvrDetourReg_CvrSceneUpdateQueueDetour.installed && g_cvrDetourReg_CvrSceneUpdateProducerDetour.installed &&
         g_cvrDetourReg_CvrSceneUpdateGeneralDetour.installed && g_cvrDetourReg_CvrSceneUpdatePreDetour.installed &&
@@ -214,16 +214,16 @@ void PrepareCodeGuards()noexcept{
 #else
         imageBase=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));bool valid=imageBase!=0;
         constexpr struct Guard {uint32_t rva,bytes;uint64_t hash;} guards[]{
-            {0x3D74F8,0x1F2,0xB682B7BE03C4519Full},{0xCA64A0,0xF9,0xE6E5D30FBC771754ull},
+            {0x34AEF70,0x1F2,0xB682B7BE03C4519Full},{0xCA64A0,0xF9,0xE6E5D30FBC771754ull},
             {0x3D77DC,0xF9,0xDEB337E44385D5CCull},{0x3D78D8,0xD6,0x89E34113B71A08D2ull},
             {0x3D79B0,0xA3,0x12DA6FCEE6CBDE7Eull},{0x3D67C8,0xF9,0x13D4A20D011DC218ull},
-            {0x3D7AF0,0xD4,0x8A6E4118DB7E56ADull},{0x3D7BE4,0xF3,0xADE3DCDFB62EAD77ull},
-            {0xD33AB4,0x6D,0x81FB05338C0A8BE5ull},{0xB67920,0x73,0x69E9F0C0FFF4E3FEull},
-            {0x3D7A54,0x9E,0x2038C473ED1117D7ull},{0x49E61C,0x2F7,0xCCC666F4BF24A797ull},
-            {0xC296F4,0x70,0x37D86E5EF04C79F3ull},{0x67A92C,0xD2,0xDBE66A465B147828ull},
-            {0x4EFF98,0x108,0xFAFDFADDB39FE16Aull},{0x272B40,0x183,0xFDFF35624D704435ull},
+            {0x33CFB60,0xD4,0x8A6E4118DB7E56ADull},{0x3D7BE4,0xF3,0xADE3DCDFB62EAD77ull},
+            {0x34CE4F0,0x6D,0x81FB05338C0A8BE5ull},{0x34CE3A0,0x73,0x69E9F0C0FFF4E3FEull},
+            {0x34CE430,0x9E,0x2038C473ED1117D7ull},{0x34AF810,0x2F7,0xCCC666F4BF24A797ull},
+            {0x34CE320,0x70,0x37D86E5EF04C79F3ull},{0x67A92C,0xD2,0xDBE66A465B147828ull},
+            {0x34AE250,0x108,0xFAFDFADDB39FE16Aull},{0x3810050,0x183,0xFDFF35624D704435ull},
             {0x27316C,0x15A,0x998B02126473A17Eull},{0x2744CC,0x4A,0xBF52C1744ED0577Cull},
-            {0x2746D8,0x156,0xA28DBE6ABEB41274ull},{0x272DB8,0xCA,0x68358540D95CCC78ull}};
+            {0x2746D8,0x156,0xA28DBE6ABEB41274ull},{0x380C520,0xCA,0x68358540D95CCC78ull}};
         std::array<uint8_t,0x400> bytes{};
         for(const auto& guard:guards){if(!ReadNative(imageBase+guard.rva,bytes.data(),guard.bytes)){valid=false;break;}
             uint64_t hash=14695981039346656037ull;for(uint32_t i=0;i<guard.bytes;++i)hash=(hash^bytes[i])*1099511628211ull;

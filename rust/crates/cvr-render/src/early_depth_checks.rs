@@ -39,7 +39,7 @@ pub fn skin_uses(uses: &[ResourceUse], alpha: bool) -> bool {
             return false;
         }
         let bit = match (u.kind, u.shader_register, u.bytes) {
-            (CBV, 1, 848) => 1,
+            (CBV, 1, 848 | 856 | 864) => 1,
             (CBV, 5, 112) => 2,
             (CBV, 7, 448) => 4,
             (CBV, 8, 512) => 8,

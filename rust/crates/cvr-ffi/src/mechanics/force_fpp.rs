@@ -57,6 +57,8 @@ struct State {
     stand_shown: bool,
     /// Seconds since the player attached: the stand-in waits until the load has settled.
     stand_settle: f64,
+    /// Seconds the engine-stereo loading panel has held the stand-in back without a break.
+    stand_hold: f64,
     dev_obj: usize,
     dev_cam: Handle,
     dev_fov0: Option<f32>,
@@ -64,6 +66,11 @@ struct State {
     last_entity: Option<u64>,
     latched: bool,
     scene_cam_lost: f64,
+    /// The last VRInBraindance, VRBraindance/VRSceneCamera and VRRemoteCamera states sent (None: send again). The
+    /// "off" calls are sent on the change only; the "on" ones carry a pose or a lease and go every frame.
+    last_bd: Option<bool>,
+    last_scene_on: Option<bool>,
+    last_remote_on: Option<bool>,
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread, where the mechanics tick.
 unsafe impl Send for State {}
@@ -362,15 +369,20 @@ fn scene_camera_position(si: &Handle) -> Option<[f32; 3]> {
     let v = fixed.map(|b| b as f32 / 131072.0);
     (v[0].abs() + v[1].abs() + v[2].abs() > 1.0).then_some(v)
 }
-fn publish_braindance(s: &mut State, p: &Handle, dt: f64) {
+fn publish_braindance(s: &mut State, p: &Handle, controlled: &Handle, dt: f64) {
     let bd = m::<bool>(&scriptable_system("BraindanceSystem"), "GetIsInBraindance", &[]).unwrap_or(false);
-    native("VRInBraindance", &[Value::Int32(i32::from(bd))]);
+    // A braindance is a 500 ms lease, renewed every frame; its end is sent once.
+    if bd || s.last_bd != Some(false) {
+        native("VRInBraindance", &[Value::Int32(i32::from(bd))]);
+        s.last_bd = Some(bd);
+    }
     let mut on = bd;
     let tier = if p.is_null() { -1 } else { scene_tier(p) };
-    let active_fov = m::<f32>(&super::game_system("GetCameraSystem"), "GetActiveCameraFOV", &[]).unwrap_or(0.0);
-    let comp_fov = m::<f32>(&h(p, "GetFPPCameraComponent", &[]), "GetFOV", &[]).unwrap_or(0.0);
+    let takeover = !controlled.is_null();
+    // The fovs only where they are used: the scene latch (tier 2+), a takeover's fov, the braindance's.
+    let active_fov = if tier >= 2 || takeover || bd { m::<f32>(&super::game_system("GetCameraSystem"), "GetActiveCameraFOV", &[]).unwrap_or(0.0) } else { 0.0 };
+    let comp_fov = if tier >= 2 { m::<f32>(&h(p, "GetFPPCameraComponent", &[]), "GetFOV", &[]).unwrap_or(0.0) } else { 0.0 };
     let mismatch = active_fov > 1.0 && comp_fov > 1.0 && (active_fov - comp_fov).abs() > 2.0;
-    let takeover = !h(&scriptable_system("TakeOverControlSystem"), "GetControlledObject", &[]).is_null();
     let blocked = takeover && !SCENE_IN_TAKEOVER.load(Ordering::Relaxed);
     let scene_cam = tier >= 2 && scene_camera_position(&scene_interface()).is_some();
     if scene_cam {
@@ -395,11 +407,20 @@ fn publish_braindance(s: &mut State, p: &Handle, dt: f64) {
         native("VRBdSceneFov", &[Value::Float(active_fov)]);
     }
     let no_scene = [Value::Int32(0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0), Value::Float(1.0)];
+    // The braindance path can latch a lens of its own: VRRemoteCamera(0)'s release runs every frame while it is on
+    // and once after it ends, as before; only steady gameplay sends it once.
+    if bd || s.last_scene_on != Some(false) {
+        s.last_remote_on = None;
+    }
     if !on {
-        native("VRBraindance", &[Value::Int32(0), Value::Float(0.0)]);
-        native("VRSceneCamera", &no_scene);
+        if s.last_scene_on != Some(false) {
+            native("VRBraindance", &[Value::Int32(0), Value::Float(0.0)]);
+            native("VRSceneCamera", &no_scene);
+            s.last_scene_on = Some(false);
+        }
         return;
     }
+    s.last_scene_on = Some(true);
     // The live player's camera (the replacer carries one named `camera` too).
     match m::<[[f32; 4]; 4]>(&h(p, "FindComponentByName", &[Value::U64(CName::hashed("camera").0)]), "GetLocalToWorld", &[]) {
         Ok(l2w) => native("VRPlayerCamera", &[Value::Int32(1), Value::Float(l2w[3][0]), Value::Float(l2w[3][1]), Value::Float(l2w[3][2])]),
@@ -505,8 +526,7 @@ fn hold_lens_fov(s: &mut State, p: &Handle) {
         unsafe { *f = want };
     }
 }
-fn publish_remote_camera(s: &mut State, p: &Handle) {
-    let obj = h(&scriptable_system("TakeOverControlSystem"), "GetControlledObject", &[]);
+fn publish_remote_camera(s: &mut State, p: &Handle, obj: &Handle) {
     if obj.is_null() {
         if s.ctx_av {
             devcam_apply(s, false);
@@ -514,7 +534,10 @@ fn publish_remote_camera(s: &mut State, p: &Handle) {
         // Item #15 (Riders on the Storm drone return UAF): disarm g_patchFast and release lens/takeover globals
         // BEFORE dropping `s.dev_cam` so no render/camera thread can dereference the freed drone component!
         CONTEXT.store(0, Ordering::Relaxed);
-        native("VRRemoteCamera", &[Value::Int32(0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)]);
+        if s.last_remote_on != Some(false) {
+            native("VRRemoteCamera", &[Value::Int32(0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)]);
+            s.last_remote_on = Some(false);
+        }
         if s.last_entity.take().is_some() {
             set_takeover_entity(0);
         }
@@ -523,8 +546,9 @@ fn publish_remote_camera(s: &mut State, p: &Handle) {
         s.dev_cam = Handle::null();
         return;
     }
+    s.last_remote_on = Some(true);
     // The framing belongs to the mount: a class with "AV" in it (vehicleAVBaseObject) is the AV turret.
-    let av = class_name(&obj).contains("AV");
+    let av = class_name(obj).contains("AV");
     if av != s.ctx_av {
         devcam_apply(s, av);
     }
@@ -535,7 +559,7 @@ fn publish_remote_camera(s: &mut State, p: &Handle) {
         s.dev_cam = Handle::null();
         // The lens by name first (a SurveillanceCamera carries a virtualcamera and a cameraComponent), then by class.
         let mut any = Handle::null();
-        for c in crate::engine_objects::entity_components(&obj) {
+        for c in crate::engine_objects::entity_components(obj) {
             if !class_name(&c).contains("CameraComponent") {
                 continue;
             }
@@ -553,14 +577,14 @@ fn publish_remote_camera(s: &mut State, p: &Handle) {
     }
     let lens = m::<[[f32; 4]; 4]>(&s.dev_cam, "GetLocalToWorld", &[]).ok().map(|l2w| [l2w[3][0], l2w[3][1], l2w[3][2]]);
     // The identity, not the place: the entity id, when it changes.
-    if let Ok(id) = m::<u64>(&obj, "GetEntityID", &[]) {
+    if let Ok(id) = m::<u64>(obj, "GetEntityID", &[]) {
         if s.last_entity != Some(id) {
             set_takeover_entity(id);
             s.last_entity = Some(id);
         }
     }
     hold_lens_fov(s, p);
-    let at = lens.or_else(|| m::<[f32; 4]>(&obj, "GetWorldPosition", &[]).ok().map(|v| [v[0], v[1], v[2]]));
+    let at = lens.or_else(|| m::<[f32; 4]>(obj, "GetWorldPosition", &[]).ok().map(|v| [v[0], v[1], v[2]]));
     match at {
         Some(v) => native("VRRemoteCamera", &[Value::Int32(1), Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2])]),
         None => native("VRRemoteCamera", &[Value::Int32(0), Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)]),
@@ -680,6 +704,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         stand_tone: None,
         stand_shown: false,
         stand_settle: 0.0,
+        stand_hold: 0.0,
         dev_obj: 0,
         dev_cam: Handle::null(),
         dev_fov0: None,
@@ -687,24 +712,30 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         last_entity: None,
         latched: false,
         scene_cam_lost: 0.0,
+        last_bd: None,
+        last_scene_on: None,
+        last_remote_on: None,
     });
     match ATTACHED.swap(-1, Ordering::Relaxed) {
         1 => {
             s.cleaned = None;
             (s.stand_on, s.stand_tone, s.stand_shown, s.stand_settle) = (true, None, false, 0.0);
+            s.stand_hold = 0.0;
         }
         0 => (s.stand_on, s.stand_tone, s.stand_shown) = (false, None, false),
         _ => {}
     }
     let p = player();
     publish_ui_popup(s, &p, dt);
-    publish_braindance(s, &p, dt);
-    publish_remote_camera(s, &p);
+    let controlled = h(&scriptable_system("TakeOverControlSystem"), "GetControlledObject", &[]);
+    publish_braindance(s, &p, &controlled, dt);
+    publish_remote_camera(s, &p, &controlled);
+    drop(controlled);
     s.cleanup_time += dt;
     // PR #364 audit fix: clamp dt so a single >2s post-load hitch cannot satisfy the 2.0s settle in one frame.
     s.stand_settle += dt.min(0.1);
     if s.cleanup_time >= 0.5 {
-        s.cleanup_time = 0.0;
+        let elapsed = std::mem::take(&mut s.cleanup_time);
         if p.is_null() {
             // The session ended: what was kept belongs to it.
             s.cleaned = None;
@@ -715,9 +746,15 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             // A save loaded from inside a running game attaches the new player while the load is still "Waiting for
             // systems": toggling its components then faults inside the game and crashes it a moment later. Wait for
             // the loading screen to be gone and two seconds more.
-            if super::vrcam_select::loading_screen() {
-                s.stand_settle = 0.0;
-            }
+            // The loading layer's controllers are absent for in-game loads, so the engine-stereo panel is the signal.
+            let panel = cvr_render::engine_stereo::loading_shown();
+            (s.stand_settle, s.stand_hold) = stand_hold(
+                s.stand_settle,
+                s.stand_hold,
+                super::vrcam_select::loading_screen(),
+                panel,
+                elapsed.min(1.0),
+            );
             if s.stand_on && s.stand_settle >= 2.0 && !pre_game() {
                 if let Err(e) = stand_in_update(s, &p) {
                     log!("[ForceFPP] body stand-in failed: {e} (from Rust)\n");
@@ -814,6 +851,7 @@ pub(in crate::mechanics) fn detach() {
     let old = {
         let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
         g.as_mut().map(|s| {
+            (s.last_bd, s.last_scene_on, s.last_remote_on) = (None, None, None);
             (
                 std::mem::replace(&mut s.notif, Handle::null()),
                 std::mem::replace(&mut s.notif_window, Handle::null()),
@@ -824,9 +862,19 @@ pub(in crate::mechanics) fn detach() {
     drop(old);
 }
 
+/// Longest the panel signal may hold the stand-in back, in case the loading layer keeps ticking outside a load.
+const STAND_HOLD_MAX: f64 = 300.0;
+
+/// The settle timer and the panel hold after one check: either loading signal resets the settle, the panel for a bounded time.
+fn stand_hold(settle: f64, hold: f64, screen: bool, panel: bool, step: f64) -> (f64, f64) {
+    let held = panel && hold < STAND_HOLD_MAX;
+    let settle = if screen || held { 0.0 } else { settle };
+    (settle, if panel { hold + if held { step } else { 0.0 } } else { 0.0 })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::cover_scale;
+    use super::{cover_scale, stand_hold, STAND_HOLD_MAX};
     #[test]
     fn backdrop_covers_a_tall_eye_window() {
         let [sx, sy] = cover_scale([2648.0, 2864.0], [3840.0, 2160.0]).unwrap();
@@ -835,5 +883,16 @@ mod tests {
         let [sx, sy] = cover_scale([3840.0, 2160.0], [3840.0, 2160.0]).unwrap();
         assert!((sx - 1.03).abs() < 1e-4 && (sy - 1.03).abs() < 1e-4);
         assert!(cover_scale([0.0, 1.0], [1.0, 1.0]).is_none());
+    }
+    #[test]
+    fn panel_holds_the_settle_for_a_bounded_time() {
+        assert_eq!(stand_hold(1.9, 0.0, false, true, 0.5), (0.0, 0.5));
+        assert_eq!(stand_hold(1.9, 3.0, true, false, 0.5), (0.0, 0.0));
+        assert_eq!(stand_hold(1.9, 3.0, false, false, 0.5), (1.9, 0.0));
+        // Stuck panel: after the bound the settle runs on.
+        assert_eq!(stand_hold(1.9, STAND_HOLD_MAX, false, true, 0.5), (1.9, STAND_HOLD_MAX));
+        // The panel dropping re-arms the hold.
+        let (settle, hold) = stand_hold(1.9, STAND_HOLD_MAX, false, false, 0.5);
+        assert_eq!(stand_hold(settle, hold, false, true, 0.5), (0.0, 0.5));
     }
 }

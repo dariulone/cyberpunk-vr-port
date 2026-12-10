@@ -1,4 +1,4 @@
-//! THE FILTER. The game's shader (Cyberpunk2077.exe+0x320794, every scene's) lets two shapes meet when the group of
+//! THE FILTER. The game's shader (Cyberpunk2077.exe+0x6a4ec0, every scene's) lets two shapes meet when the group of
 //! either (filter words 0-1) has a bit in the other's mask (words 2-3), and sends a pair to the game's own callback
 //! when either mask has bit 62 or 63. So a hand's group is a bit no mask around it has (nothing reaches for it), and its
 //! mask is what it may touch, chosen group by group (choose_mask): the world, light loose bodies and kinematic ones

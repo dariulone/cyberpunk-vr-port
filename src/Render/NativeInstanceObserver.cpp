@@ -138,7 +138,7 @@ bool Stamp(uint64_t registry,uint64_t context,uint64_t& output)noexcept {
 }
 bool Scope(uint64_t occurrence,instance_ring::Scope& output,native_recording::Lease& recording) {
     output={};recording={};const auto context=Current();uint64_t registry{},stamp{};
-    if(!context || !Read(nullptr,Base()+0x3BCDCA8,&registry,8) || !registry ||
+    if(!context || !Read(nullptr,Base()+0x4FD3DB8,&registry,8) || !registry ||
         !native_recording::Capture(reinterpret_cast<ID3D12GraphicsCommandList*>(context.list),context,recording) || recording.registry!=registry ||
         !Stamp(registry,context.context,stamp))return false;
     const auto native=source_cbv_details::detail::ReadContext(Read,nullptr,context.context,context.list);
@@ -329,7 +329,7 @@ void PrepareCodeGuards(uintptr_t base)noexcept {
     std::lock_guard lock(codeMutex);if(codeAttempted)return;codeAttempted=true;codeBase=base;codeValid=base && base==Base();
     constexpr std::array<instance_ring::Code,5> callers{{{0x333C80,0xD6,0x625CD726062737B4ull},
         {0x335900,0xED,0xF528EEF77337A62Dull},{0x939970,0x10E,0x41C77E4F7FA53C26ull},
-        {0x2E9528C,0xCD,0x73EB63DD38089156ull},{0x2457F1C,0x68,0xFAC4991B2FFFFD49ull}}};
+        {0x34EBF60,0xCD,0x73EB63DD38089156ull},{0x2457F1C,0x68,0xFAC4991B2FFFFD49ull}}};
     std::array<uint8_t,1024> bytes{};
     const auto guard=[&](const instance_ring::Code& code){if(!codeValid || code.bytes>bytes.size() || base>UINT64_MAX-code.rva-code.bytes ||
         !Read(nullptr,base+code.rva,bytes.data(),code.bytes) || native_recording::detail::Fingerprint({bytes.data(),code.bytes})!=code.fnv)codeValid=false;};

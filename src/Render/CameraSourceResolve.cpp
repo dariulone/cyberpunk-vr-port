@@ -2,7 +2,7 @@
 // Camera-scope source resolve -- see PhysicalOpticsShaders.hpp (camera::) and
 // camera_source_resolve_cs.hlsl.
 //
-// The scope's RTT view ends with its CopyToTexture node (0x3FE078), which
+// The scope's RTT view ends with its CopyToTexture node (0x357FD40), which
 // writes the camera image into the DynamicTexture the scope UI displays. That
 // node records on its own thread; the target it binds and the transitions it
 // (and the rest of its list) records give the image and the state it is left

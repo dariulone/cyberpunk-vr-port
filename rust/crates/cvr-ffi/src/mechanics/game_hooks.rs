@@ -72,6 +72,21 @@ fn request_vendor_menu(call: &mut Call) {
     }
     call.original();
 }
+/// UISystem.RequestFastTravelMenu: Fast Travel dataterms and subway gates open our embedded VR Map directly
+/// in Fast Travel mode instead of the flatscreen map scenario.
+fn request_fast_travel_menu(call: &mut Call) {
+    if super::menu_map::begin_fast_travel_request("UISystem.RequestFastTravelMenu") {
+        call.skip();
+        return;
+    }
+    call.original();
+}
+/// Fallback for MenuScenario_FastTravel.OnEnterScenario if entered outside UISystem.RequestFastTravelMenu.
+fn open_fast_travel(call: &mut Call) {
+    if super::menu_map::begin_fast_travel_scenario(call.this()) {
+        call.set_result_bool(true);
+    }
+}
 fn switch_to_vendor(call: &mut Call) {
     let data = call.arg_handle(0);
     if menu(6, call, &data, 0) {
@@ -407,6 +422,8 @@ pub(super) fn install_all() {
         ("MenuScenario_Vendor", "OnEnterScenario", Kind::After, vendor_enter_after),
         ("MenuScenario_Vendor", "OnLeaveScenario", Kind::Before, vendor_leave),
         ("UISystem", "RequestVendorMenu", Kind::Override, request_vendor_menu),
+        ("UISystem", "RequestFastTravelMenu", Kind::Override, request_fast_travel_menu),
+        ("MenuScenario_FastTravel", "OnEnterScenario", Kind::Override, open_fast_travel),
         ("MenuScenario_Vendor", "OnSwitchToVendor", Kind::Override, switch_to_vendor),
         ("MenuScenario_Vendor", "OnSwitchToVendor", Kind::After, switch_to_vendor_after),
         ("MenuScenario_Vendor", "OnSwitchToRipperDoc", Kind::Override, switch_to_ripperdoc),

@@ -18,11 +18,11 @@ extern "C" {
     static g_normalFovOverrideValue: f32;
 }
 
-/// movups xmm0,[r13] / movups [rbx+0x3030],xmm0 (2.31 had two moves between them and stored to +0x21C0).
-const PATTERN: &[u8] = b"\x41\x0F\x10\x45\x00\x0F\x11\x83\x30\x30\x00\x00";
-const MASK: &[u8] = b"xxxxxxxxxxxx";
-/// The load alone; the store executes in place.
-const REPLACE: usize = 5;
+/// 2.51 (0x346348C): movups [rbx+0x3030],xmm0 / movups xmm1,[r13+10h] / movups [rbx+0x3040],xmm1
+const PATTERN: &[u8] = b"\x0F\x11\x83\x30\x30\x00\x00\x41\x0F\x10\x4D\x10\x0F\x11\x8B\x40\x30\x00\x00";
+const MASK: &[u8] = b"xxxxxxxxxxxxxxxxxxx";
+/// The first store (7 bytes); xmm0 is already loaded from [r13].
+const REPLACE: usize = 7;
 /// The FOV override at the commit (render object +0x3050) was never switched on; kept for the record.
 const ENABLE_OVERRIDE: bool = false;
 
@@ -93,7 +93,7 @@ fn stub(at: usize, back: usize, callback: u64) -> Code {
         0x0F, 0x10, 0x04, 0x24, 0x0F, 0x10, 0x4C, 0x24, 0x10, 0x0F, 0x10, 0x54, 0x24, 0x20, 0x0F, 0x10, 0x5C, 0x24, 0x30, 0x48, 0x83, 0xC4, 0x40,
     ]);
     c.bytes(&[0x5D, 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
-    c.bytes(&[0x41, 0x0F, 0x10, 0x45, 0x00]); // movups xmm0,[r13]
+    c.bytes(&[0x0F, 0x11, 0x83, 0x30, 0x30, 0x00, 0x00]); // movups [rbx+3030h],xmm0
     c.jmp(back);
     c
 }

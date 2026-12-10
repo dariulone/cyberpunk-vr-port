@@ -289,7 +289,7 @@ fn particle_snapshot(rt: &Runtime, state: &State, emitter: u64, context: u64, on
         }
         let scene = read_u64(emitter.wrapping_add(0x68))?;
         let scene_counter = read_u32(scene.wrapping_add(0x28))?;
-        let epoch = read_u32(base.wrapping_add(0x3BCD478))?;
+        let epoch = read_u32(base.wrapping_add(0x4FD3564))?;
         Some((instances, count, scene_counter, epoch))
     })();
     let Some((instances, count, scene_counter, epoch)) = header else {
@@ -563,7 +563,7 @@ mod tests {
         emitter[0xC4..0xC8].copy_from_slice(&2u32.to_le_bytes());
         emitter[0x68..0x70].copy_from_slice(&scene_at.to_le_bytes());
         let epoch = Box::leak(Box::new(4u32)) as *const u32 as u64;
-        BASE.store(epoch - 0x3BCD478, SeqCst);
+        BASE.store(epoch - 0x4FD3564, SeqCst);
         let game = BASE.load(SeqCst);
         let pool = scene_at + 0x7E0F0;
         assert!(!begin(rt, pool), "not compatible");

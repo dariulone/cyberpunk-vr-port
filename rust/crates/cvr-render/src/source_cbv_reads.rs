@@ -4,7 +4,7 @@
 //! non-dynamic record's at +0x48; a dynamic one's from the context's handle map at +0x4F8 -- a bounded chained hash of
 //! 64-byte entries whose handle appears at +4 and +8, its descriptor at +0x38, at most 64 links); and a handle's
 //! 0xB0-byte buffer record in the game's registry (at 0x5C0AF8 + (handle - 1) * 0xB0 from the registry the image holds at
-//! 0x3BCDCA8, a constant-buffer record by its low kind nibble 6).
+//! 0x4FD3DB8, a constant-buffer record by its low kind nibble 6).
 //!
 //! In the Rust build (`CVR_RUST_VRIK`) these forward to `cvr_scb_current`, `cvr_scb_cpu_descriptor` and
 //! `cvr_scb_record` (reads through ReadProcessMemory, as the .cpp's `Read`; the TLS slot read by the .cpp's intrinsic);
@@ -81,7 +81,7 @@ pub fn cpu_descriptor(read: &impl Fn(u64, &mut [u8]) -> bool, context: u64, hand
 }
 
 /// The registry's image RVA.
-pub const REGISTRY_RVA: u64 = 0x3BCDCA8;
+pub const REGISTRY_RVA: u64 = 0x4FD3DB8;
 /// Native's record: (registry, record address) with the record read into `record`.
 pub fn native_record(read: &impl Fn(u64, &mut [u8]) -> bool, base: u64, handle: u32, record: &mut [u8; 0xB0]) -> Option<(u64, u64)> {
     let registry = u64_at(read, base.wrapping_add(REGISTRY_RVA)).filter(|&r| r != 0)?;

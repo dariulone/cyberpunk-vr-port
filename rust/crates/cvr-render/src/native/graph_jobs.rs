@@ -1,6 +1,6 @@
 //! The engine job groups a compiled render graph's nodes run in (include/Render/NativeGraphJobs.hpp).
 //!
-//! `CapturePlan` is taken only after the original 0x32D60C returns, while its caller (the queue, return 0x3E90BA) still
+//! `CapturePlan` is taken only after the original 0x343E2E0 returns, while its caller (the queue, return 0x3E90BA) still
 //! owns the 24-byte group array: the frame owner, the array header, the exact source graph (re-captured and compared to
 //! the caller's), and per node its begin/end groups with a positive group reference (the pending count may legitimately
 //! change while jobs run). Everything is read twice and compared. The receipt identifies native groups; it is not a

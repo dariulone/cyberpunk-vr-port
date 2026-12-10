@@ -1,7 +1,7 @@
 //! Scene-driven vendor and mirror-appearance events, routed before the engine creates a menu instance (formerly
 //! src/Natives/VendorRoute.cpp). With the VR interface off (xr_vr_interface=0) nothing is held back.
 //! CET's RequestVendorMenu override sees script calls only; native quest requests reach the shared ink event queue
-//! (0xB22F18: GameSystemUI::QueueEvent at 0xB22EF8 and the quest UI command at 0x2C60920 both call it) before any
+//! (0x1A47380: GameSystemUI::QueueEvent at 0xB22EF8 and the quest UI command at 0x2AF53A0 both call it) before any
 //! MenuScenario callback runs. While the VR menu's script polls (VRMenuVendorPoll, within the last second) a vendor
 //! scenario switch is held back for it to take (VRMenuVendorResolve); refused, timed out (1.5 s, the main thread's
 //! watchdog) or with the menu gone, the held event goes on to the native menu. The registration stays in
@@ -24,11 +24,11 @@ fn interface_on() -> bool {
     cvr_settings::lc!(xrVrInterface) != 0
 }
 
-const QUEUE_RVA: usize = 0xB22F18;
-const QUEUE_PROLOGUE: &str = "48 8B C4 48 89 58 10 48 89 70 18 57 48 83 EC 30";
-/// GameSystemUI's vtable slot that must hold QueueEvent (0xB22EF8).
-const QUEUE_EVENT_SLOT: usize = 0x30BD9C0;
-const QUEUE_EVENT: usize = 0xB22EF8;
+const QUEUE_RVA: usize = 0x1A47380;
+const QUEUE_PROLOGUE: &str = "40 53 48 83 EC 30 48 8B 81 F8 00 00 00 0F 57 C0";
+/// GameSystemUI's vtable slot that must hold QueueEvent (2.51: 0x320AA60).
+const QUEUE_EVENT_SLOT: usize = 0x49705F0;
+const QUEUE_EVENT: usize = 0x320AA60;
 /// The UI system's internal queue.
 const SYSTEM_QUEUE: usize = 0x48;
 /// inkMenuInstance_SwitchToScenario (2.5 constructor 27B2D1C): the scenario's CName and the retained userdata handle.
@@ -37,9 +37,9 @@ const EVENT_USERDATA: usize = 0x48;
 /// The menu layer's instance (2.5 SwitchToScenario handler 27B3558 reads it at inkMenuLayer +0x168). Raw pointers only:
 /// the layer owns its menu instance and the instance owns its scenario.
 const LAYER_INSTANCE: usize = 0x168;
-/// The instance's switch (vtable +0x108, 0xC6EF4C) identifies scenarios by class name; the current one is at +0xF0.
+/// The instance's switch (vtable +0x108, 0xC72900) identifies scenarios by class name; the current one is at +0xF0.
 const SWITCH_SLOT: usize = 0x108;
-const SWITCH: usize = 0xC6EF4C;
+const SWITCH: usize = 0xC72900;
 const CURRENT_SCENARIO: usize = 0xF0;
 
 type QueueFn = unsafe extern "C" fn(*mut c_void, *const Handle) -> usize;
@@ -233,7 +233,7 @@ pub unsafe extern "C" fn cvr_hook_vendor_route_install() -> bool {
         return false;
     }
     let detours = [Detour {
-        name: "ink event queue sub_140B22F18",
+        name: "ink event queue sub_141A47380",
         target: QUEUE_RVA,
         absolute: false,
         detour: queue as *const c_void,

@@ -6,11 +6,11 @@
 // own: the single-wield branch by the features RightWeaponData, rightHandItemHandling, RightReloadData,
 // WeaponEquipType and the events RightShoot, RightReload ..., the branch of a pair's second gun by their Left*
 // twins. The engine names them after the slot the weapon hangs on (Cyberpunk2077.exe 2.5, RVA 0x218AD00:
-// LeftWeaponData / RightWeaponData, 0x218AC60: LeftReload / RightReload ...), so a weapon held alone on WeaponLeft
+// LeftWeaponData / RightWeaponData, 0x2206A90: LeftReload / RightReload ...), so a weapon held alone on WeaponLeft
 // drove the pair's branch: a hold made for the second of two guns, no recoil on its rounds.
 //
 // While the weapon is alone in the left hand, the names reaching the player's animation controller are mirrored at
-// its two doors -- ApplyFeature (0x53DC14) and PushEvent (0x824614), which the scripts' features and events and
+// its two doors -- ApplyFeature (0x18AEF80) and PushEvent (0x18AE810), which the scripts' features and events and
 // the engine's own pass through alike: the left weapon drives the single-wield branch, the empty right hand the
 // other. The single-wield animations that branch plays are then the right hand's own mirrored onto the left
 // (tools/lefthanded_anims, active under the anim wrapper vr_left_handed): the hold, each round's squeeze, the draw,
@@ -70,10 +70,10 @@ uint64_t NameHash(const char* s) {
 // An animation controller's graph slots: a graph attached to / detached from a slot on behalf of a source.
 using SlotGraphFn = uint64_t(__fastcall*)(uintptr_t controller, RED4ext::CName slot,
                                           RED4ext::Handle<RED4ext::anim::AnimGraph>* graph, RED4ext::CName source);
-// Graph slots: attach 0xD61900, detach 0xD617E8 -- what a player state machine's start calls for the graph its
-// definition names (0x9069D8, 0x906B88). Resolved at the first draw, against the bytes the port was written for.
-constexpr uintptr_t kAttachGraph = 0xD61900;
-constexpr uintptr_t kDetachGraph = 0xD617E8;
+// Graph slots: attach 0x18AF200, detach 0x18AF2E0 -- what a player state machine's start calls for the graph its
+// definition names (0x2087EF0, 0x20881A0). Resolved at the first draw, against the bytes the port was written for.
+constexpr uintptr_t kAttachGraph = 0x18AF200;
+constexpr uintptr_t kDetachGraph = 0x18AF2E0;
 SlotGraphFn s_attachGraph{};
 SlotGraphFn s_detachGraph{};
 bool Matches(uintptr_t base, uintptr_t rva, const char* hex) {
@@ -87,8 +87,11 @@ bool Matches(uintptr_t base, uintptr_t rva, const char* hex) {
 void ResolveGraphSlots() {
     static const bool resolved = [] {
         const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-        if (base && Matches(base, kAttachGraph, "488bc448895808488968104889701848") &&
-            Matches(base, kDetachGraph, "488bc448895808488968104889701848")) {
+        const auto ok = [&](uintptr_t rva) {
+            return Matches(base, rva, "48895c240848896c2410488974241857") ||
+                   Matches(base, rva, "488bc448895808488968104889701848");
+        };
+        if (base && ok(kAttachGraph) && ok(kDetachGraph)) {
             s_attachGraph = reinterpret_cast<SlotGraphFn>(base + kAttachGraph);
             s_detachGraph = reinterpret_cast<SlotGraphFn>(base + kDetachGraph);
             return true;

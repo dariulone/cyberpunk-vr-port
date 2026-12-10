@@ -956,15 +956,7 @@ pub unsafe extern "C" fn cvr_hud_dump_capability_mask(work_context: usize, vrcam
             }
         }
         cvr_host::vlog_to!(stereo_log, "[hudmask] {who} summary: qwords with missing bits = {missing_words} (0 means this view would pass)");
-        let null = core::ptr::null_mut();
-        let vd = cvr_engine::code::guarded_call4(
-            base() + 0x33C248,
-            work_context as *mut c_void,
-            null,
-            null,
-            null,
-        )
-        .unwrap_or(null) as usize;
+        let vd = crate::node_dispatch::sl_view_obj(work_context as *mut u8).unwrap_or(0);
         let blocks: usize = if vd != 0 { read(vd + 0x168)? } else { 0 };
         let layer_tag: u32 = read(work_context + 0x14)?;
         cvr_host::vlog_to!(stereo_log,

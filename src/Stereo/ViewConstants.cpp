@@ -59,7 +59,7 @@ extern "C" __declspec(dllexport) int32_t CyberpunkVR_CbvProbe = 1;
 #if CVR_RUST_VRIK
 // Defined in Rust: rust/crates/cvr-render/src/render_moved_exports.rs.
 #else
-extern "C" __declspec(dllexport) uint32_t CyberpunkVR_CbvDumpNode = 0x40FC6C;  // LightChannelVolumes
+extern "C" __declspec(dllexport) uint32_t CyberpunkVR_CbvDumpNode = 0x3578550;  // LightChannelVolumes
 #endif
 // OFF: a mutex and an 848-byte memcpy on every constant-buffer view over 768 bytes.
 #if CVR_RUST_VRIK
@@ -146,7 +146,7 @@ void cbv_probe_note(uint32_t node_rva, uint32_t count, bool vrcam) {
 
 // One node's block, both views, in full. The peak-count table says WHERE the views disagree;
 // this says HOW. Live-settable so the next candidate costs no rebuild.
-extern "C" __declspec(dllexport) uint32_t CyberpunkVR_CbvDumpNode = 0x40FC6C;  // LightChannelVolumes
+extern "C" __declspec(dllexport) uint32_t CyberpunkVR_CbvDumpNode = 0x3578550;  // LightChannelVolumes
 static std::mutex g_cbvd_mtx;
 static uint8_t g_cbvd[2][256];
 static bool    g_cbvd_have[2] = {false, false};

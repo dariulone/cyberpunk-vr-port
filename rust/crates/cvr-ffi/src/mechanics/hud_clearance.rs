@@ -26,13 +26,20 @@ const V: [f64; 3] = [-0.40, 0.0, 0.36];
 /// VrOverlay.active as the Stereo mod's onUpdate reports it (VRStereoOverlayActive): the VR menu is open.
 pub(in crate::mechanics) static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+extern "C" {
+    /// The clearance switch (cvr-render's export): the placement reads the measure only when it is on.
+    static CyberpunkVR_HudClearance: std::sync::atomic::AtomicI32;
+}
+
 struct State {
     elapsed: f64,
+    /// The switch was on last tick: the off tick publishes 0 once.
+    on: bool,
     /// The preset that answered last (an index into PRESETS).
     pick: usize,
     error: Option<String>,
 }
-static STATE: Mutex<State> = Mutex::new(State { elapsed: 0.0, pick: 0, error: None });
+static STATE: Mutex<State> = Mutex::new(State { elapsed: 0.0, on: false, pick: 0, error: None });
 static REPORTED: super::PerPlayer = super::PerPlayer::new();
 /// The first measure whose rays hit something (the world's walls; nothing at the main menu).
 static HIT_REPORTED: AtomicBool = AtomicBool::new(false);
@@ -84,9 +91,7 @@ struct Seen {
 /// The mod's measure(): the nearest depth along the camera's forward axis (99: nothing hit), 0 when there is nothing to
 /// measure (no player, a menu up, no camera).
 fn measure(pick: &mut usize, seen: &mut Option<Seen>) -> Result<f64, String> {
-    let mut player = Handle::null();
-    // SAFETY: GetPlayer(GameInstance) into a handle of ours.
-    unsafe { crate::anim_lookup::get_player(&mut player) };
+    let player = super::belt::player();
     if player.is_null() {
         return Ok(0.0);
     }
@@ -140,6 +145,16 @@ fn measure(pick: &mut usize, seen: &mut Option<Seen>) -> Result<f64, String> {
 /// The mod's tick: every 33 ms, the clearance published (SetVRHudClearance's slot).
 pub(in crate::mechanics) fn tick(dt: f32) {
     let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    // SAFETY: an exported atomic.
+    if unsafe { CyberpunkVR_HudClearance.load(Ordering::Relaxed) } == 0 {
+        if s.on {
+            s.on = false;
+            s.elapsed = 0.033;
+            cvr_xr::hud_natives::set_clearance(0.0);
+        }
+        return;
+    }
+    s.on = true;
     s.elapsed += f64::from(dt).max(0.0);
     if s.elapsed < 0.033 {
         return;

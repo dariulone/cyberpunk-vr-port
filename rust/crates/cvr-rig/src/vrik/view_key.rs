@@ -1,5 +1,5 @@
 //! Which of the engine's views is recording on this thread (formerly src/Hooks/ViewKey.cpp): the frame-graph node
-//! dispatcher (sub_140332F90) is entered with a work context whose view ctx carries the view's identity hash (0 MAIN).
+//! dispatcher (sub_1433F1C30) is entered with a work context whose view ctx carries the view's identity hash (0 MAIN).
 //! The stereo module hooks the same dispatcher and exports the identity itself; when it is loaded this hook is skipped
 //! and the answers come from it (src/Hooks/ViewKey.cpp keeps the exports and the registration).
 use core::cell::Cell;
@@ -15,7 +15,7 @@ extern "C" {
     fn CyberpunkVR_IsMainViewActive() -> i32;
 }
 
-const NODE_DISPATCH_RVA: usize = 0x332F90;
+const NODE_DISPATCH_RVA: usize = 0x33F1C30;
 type NodeDispatch = unsafe extern "C" fn(*mut usize, *mut u8, *mut c_void) -> u8;
 static mut ORIG_NODE_DISPATCH: *mut c_void = core::ptr::null_mut();
 static OBSERVED: AtomicBool = AtomicBool::new(false);
@@ -65,7 +65,7 @@ pub unsafe extern "C" fn cvr_hook_view_key_install() -> bool {
         return true;
     }
     let detours = [Detour {
-        name: "frame-graph node dispatch sub_140332F90",
+        name: "frame-graph node dispatch sub_1433F1C30",
         target: NODE_DISPATCH_RVA,
         absolute: false,
         detour: view_key_dispatch as *const c_void,

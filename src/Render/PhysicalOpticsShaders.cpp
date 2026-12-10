@@ -25,11 +25,11 @@ struct Shader {
     std::once_flag once;
     std::vector<uint8_t> bytes;
 };
-// The two glass_scope PS variants as the 2.5 cache holds them (tools/optics_tests/patch_scope_glass.py; 2.31:
-// 0x011D27FFE5AAD161, 0x39E6BD24D20C3295 -- the same techniques, recompiled with the engine's two-halves mode).
+// The two glass_scope PS variants as the 2.51 cache holds them (tools/optics_tests/patch_scope_glass.py; 2.5:
+// 0x649567EB5A039A01, 0x372EEC30C414B67A; 2.31: 0x011D27FFE5AAD161, 0x39E6BD24D20C3295).
 std::array<Shader,2> shaders{{
-    {0x649567EB5A039A01ull,L"CyberpunkVR_ScopeGlass_649567EB5A039A01.dxil"},
-    {0x372EEC30C414B67Aull,L"CyberpunkVR_ScopeGlass_372EEC30C414B67A.dxil"}
+    {0xB4D6A890CEFEB6E6ull,L"CyberpunkVR_ScopeGlass_B4D6A890CEFEB6E6.dxil"},
+    {0xD9444136EBDC3DD1ull,L"CyberpunkVR_ScopeGlass_D9444136EBDC3DD1.dxil"}
 }};
 
 Shader velocityShader{0,L"CyberpunkVR_LensVelocityPs.dxil"};

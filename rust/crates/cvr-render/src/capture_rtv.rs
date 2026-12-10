@@ -188,6 +188,8 @@ struct Candidate {
 }
 static CANDIDATES: LazyLock<Mutex<FastMap<usize, Candidate>>> =
     LazyLock::new(|| Mutex::new(cvr_host::fast::fast_map()));
+/// CANDIDATES' size, kept under its lock: an empty map answers every bind without the lock.
+static CANDIDATE_LEN: AtomicUsize = AtomicUsize::new(0);
 /// An RTV created at `handle`: a candidate when the view and the resource are of the output's family and size; a
 /// reused descriptor drops its old entry even when the replacement is not a candidate.
 #[no_mangle]
@@ -225,6 +227,7 @@ pub unsafe extern "C" fn cvr_capture_mirror_register_rtv(
             }
         }
     }
+    CANDIDATE_LEN.store(candidates.len(), Release);
     (*rt().candidate_count).store(candidates.len() as u32, Release);
     if diagnostics() {
         CyberpunkVR_DebugMirrorRtvRegs.fetch_add(1, SeqCst);
@@ -236,6 +239,9 @@ pub unsafe extern "C" fn cvr_capture_mirror_find_bound_rtv(
     handle: usize,
     view_format: *mut DXGI_FORMAT,
 ) -> *mut c_void {
+    if CANDIDATE_LEN.load(Acquire) == 0 {
+        return core::ptr::null_mut();
+    }
     let candidates = CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(c) = candidates.get(&handle) else {
         return core::ptr::null_mut();

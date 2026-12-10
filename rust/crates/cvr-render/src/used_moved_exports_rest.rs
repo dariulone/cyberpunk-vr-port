@@ -222,7 +222,7 @@ pub static mut CyberpunkVR_SkipStartScreen: i32 = 1;
 
 /// 1 = keep the HUD panels in front of the world (xr_hud_clearance). See Runtimes/HudClearance.hpp.
 #[no_mangle]
-pub static mut CyberpunkVR_HudClearance: i32 = 0;
+pub static CyberpunkVR_HudClearance: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 /// How much a panel grows as it comes in (xr_hud_clearance_grow), 0..1. See GrowFactor.
 #[no_mangle]
 pub static mut CyberpunkVR_HudClearanceGrow: f32 = 0.5;
@@ -269,7 +269,7 @@ pub static mut CyberpunkVR_HudInBraindance: i32 = 0;
 // ---- src/Overlay/ImGuiOverlay.cpp
 
 #[no_mangle]
-pub static mut CyberpunkVR_OverlaySkipEmpty: i32 = 0;
+pub static mut CyberpunkVR_OverlaySkipEmpty: i32 = 1;
 #[no_mangle]
 pub static mut CyberpunkVR_VrShellTab: i32 = -1;
 
@@ -323,7 +323,7 @@ pub static CyberpunkVR_HiddenAreaEnabled: AtomicU32 = AtomicU32::new(0);
 /// Only clears inside this render-graph node (work RVA) are masked; 0 = any node. Default:
 /// SetRenderTargetsGBuffer. The hologram, planar-reflection and water depths are square as well.
 #[no_mangle]
-pub static CyberpunkVR_HiddenAreaNode: AtomicU32 = AtomicU32::new(10487856);
+pub static CyberpunkVR_HiddenAreaNode: AtomicU32 = AtomicU32::new(0x3532750);
 /// 1 = record every distinct native depth clear into CyberpunkVR_HiddenAreaClearLog.
 #[no_mangle]
 pub static CyberpunkVR_HiddenAreaLog: AtomicU32 = AtomicU32::new(0);
@@ -669,7 +669,7 @@ pub static mut CyberpunkVR_DebugVrcamContainer: usize = 0;
 
 /// VRCAM composition GROUP: DrawComposition / CompositionPostProcess / FullscreenVideo
 /// live in SCENE_FULL under build-bit 82 and in the final builder sub_140982C7C; VRCAM
-/// runs SCENE_INCR (sub_14227BD10) which has NEITHER -> missing. RenderFinal2D is added
+/// runs SCENE_INCR (sub_14343BD00) which has NEITHER -> missing. RenderFinal2D is added
 /// by name. Inject all of them via the same Extraction-adder hook (fires for VRCAM with
 /// the builder ctx). NOTE: CopyToTexture copies final-color 0x3D7E6258 (pre-composition);
 /// composition writes 0x31CF52F9 -> adding it does NOT change what the mirror copies. It
@@ -738,7 +738,7 @@ pub static mut CyberpunkVR_NoStateLies: i32 = 0;
 #[no_mangle]
 pub static mut CyberpunkVR_DebugForeignStateRefusals: u64 = 0;
 /// Capability-refusal census. sub_14021BE28 is not the HUD's private gate: ClusteredLightsCull
-/// runs its whole body only `if (... || sub_14021BE28(a2, &word_143C1CDF0) != 0)`, and other
+/// runs its whole body only `if (... || sub_14021BE28(a2, &word_1454A51B0) != 0)`, and other
 /// nodes use it with their own descriptors. DrawHUD's refusal was found by hand and cost a
 /// session; enumerating every (node, descriptor) the engine denies the second view is the same
 /// work done once, for all of them.
@@ -777,7 +777,7 @@ pub static mut CyberpunkVR_NodeCensus: i32 = 1;
 /// ---- the sky pass, as reversed -----------------------------------------------------------
 ///
 /// CRenderNode_RenderSkyScattering (sub_1407F86CC) only checks feature 35 and forwards to
-/// sub_1407F8714, and THAT is where the decision is:
+/// sub_143408E90, and THAT is where the decision is:
 ///
 /// v3 = *(QWORD*)(*(QWORD*)(a2+32) + 96);          // the sky manager
 /// v4 = *(DWORD*)(sub_14033C248(a2) + 3988);       // viewData+0xF94, the AA/upscaler mode
@@ -805,7 +805,7 @@ pub static mut CyberpunkVR_NodeCensus: i32 = 1;
 pub static mut CyberpunkVR_SkyProbe: i32 = 1;
 /// ---- the cloud lighting shader selector -----------------------------------------------------
 ///
-/// sub_1407F36D8 RenderVolumetricCloudsLighting, decompiled:
+/// sub_143579540 RenderVolumetricCloudsLighting, decompiled:
 /// v5  = *(int**)(ctx + 7592);        // ctx+0x1DA8, the per-view cloud state
 /// v20 = v5[8] == 1;                  // an int at cloudState+32
 /// if (v20) { shader -661749514 } else { shader -298149306 }
@@ -889,10 +889,10 @@ pub static mut CyberpunkVR_ViewDataDiff: i32 = 0;
 /// 0x8C0 {M 1.5 | V 3}   0x8C8 {M 0.75 | V 0.5}   0x8CC {M 1 | V 4}
 /// 0x918 {M 0.5 | V 1}   0x920 {M 0    | V 0.00025}
 ///
-/// 0x920 is not a parameter, it is THE SWITCH. From sub_1407F3C20 (RenderFogOverlay):
+/// 0x920 is not a parameter, it is THE SWITCH. From sub_143574CC0 (RenderFogOverlay):
 /// if ((f0 & 0x7E7EA0) == 0 && !sub_14033AA6C(ctx+20)
 /// || (v6 = 1, *(float*)(vd + 0x920) <= 0.0))   v6 = 0;
-/// if ((f0 & 0x1082850) || (f0 & 0x47C3E60) || v6) { ... if (v6) <the distant-fog branch> }
+/// if ((f0 & 0x1082850) || (f0 & 0x5B6E880) || v6) { ... if (v6) <the distant-fog branch> }
 /// v6 can only survive as 1 when vd+0x920 is strictly positive. MAIN holds exactly 0 there and so
 /// never enters that branch; VRCAM holds 0.00025 and always does. The second eye runs a
 /// distant-fog path the first eye does not have, with the parameters beside it 2x to 4x MAIN's.
@@ -1002,16 +1002,16 @@ pub static mut CyberpunkVR_EnvPtrProbe: i32 = 1;
 /// IDA named it, headless, on the existing database (tools/ida_sky_probe.py):
 ///
 /// sub_1407F86CC  RenderSkyScattering node work
-/// if ( sub_14033E358(a2, 35) )                     // feature bit 35
+/// if ( sub_1433E75A0(a2, 35) )                     // feature bit 35
 /// if ( !sub_14033AA6C(*(a2+24) + 20) )         // 24 = 0x18 = the view ctx, then +0x14
-/// if ( *(qword_143BBCAE8 + 200) ) sub_1407F8714(...)   // the actual work
+/// if ( *(qword_144FC2BE0 + 200) ) sub_143408E90(...)   // the actual work
 ///
 /// bool sub_14033AA6C(_DWORD *a1) { return *a1 >= a1[2] || a1[1] >= a1[3]; }
 ///
 /// That is an EMPTY-RECTANGLE test on four dwords at ctx+0x14: x0>=x1 || y0>=y1. Sky scattering runs only
 /// while that rect is NON-empty. The same predicate gates the distant-fog branch -- see the fog mirror note
-/// above, which had already reverse-engineered `!sub_14033AA6C(ctx+20)` inside sub_1407F3C20 -- and it gates
-/// RenderRainMap too: two of its 67 call sites, 0x3726F2 and 0x3727EB, are inside node 0x5AA54C.
+/// above, which had already reverse-engineered `!sub_14033AA6C(ctx+20)` inside sub_143574CC0 -- and it gates
+/// RenderRainMap too: two of its 67 call sites, 0x3726F2 and 0x3727EB, are inside node 0x3588FE0.
 ///
 /// So ONE pair of fields decides whether a view gets sky scattering, the rain map and the distant fog. That is
 /// the shape of the reported symptom: interior lighting wrong in every way at once -- glasses lit blue like the

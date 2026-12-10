@@ -15,14 +15,14 @@ use core::sync::atomic::Ordering::*;
 use std::cell::RefCell;
 use std::sync::LazyLock;
 
-/// 2.5: sub_1422701F0 (the range consumer) and the return address of its one call (sub_140655FAC's).
+/// 2.5: sub_1422701F0 (the range consumer) and the return address of its one call (sub_1433F2130's).
 const HOOK_RVA: u32 = 0x22_701F0;
 const CALLER_RETURN: u64 = 0x65_607B;
 /// detail::Contract.
 static CONTRACT: [Row; 3] = [
     Row { rva: HOOK_RVA, bytes: 0x84, hash: 0 },
-    Row { rva: 0x65_5FAC, bytes: 242, hash: 0x2FCB_0595_21D7_B173 },
-    Row { rva: 0x3E_7DA0, bytes: 73, hash: 0x3C36_DA23_B820_9163 },
+    Row { rva: 0x33F_2130, bytes: 242, hash: 0x2FCB_0595_21D7_B173 },
+    Row { rva: 0x351_6050, bytes: 73, hash: 0x3C36_DA23_B820_9163 },
 ];
 
 /// The range consumer's own function, written by the owner's install.
@@ -180,7 +180,7 @@ fn graph(base: u64, end: u32, mode: u32) -> (GraphIdentity, Snapshot) {
     let receipt = resolve(&snapshot, &context);
     let sync = receipt.unwrap_or_default();
     result.sync_handle = u64::from(sync.handle);
-    if receipt.is_none() || sync.object != result.definition || sync.work != base + 0x65_5FAC || sync.name as u32 != mode {
+    if receipt.is_none() || sync.object != result.definition || sync.work != base + 0x33F_2130 || sync.name as u32 != mode {
         return (result, snapshot);
     }
     result.status = 7;
@@ -221,7 +221,7 @@ extern "C" fn graph_node(producer: u32, base: u64, out: *mut GraphNode) {
             if u32::from(n.bytes[29]) != producer {
                 continue;
             }
-            if n.work == base + 0x33_2D5C {
+            if n.work == base + 0x351_60B0 {
                 node.publisher = true;
             }
             if !node.found {

@@ -21,9 +21,9 @@ const fn code(rva: u32, bytes: u32, hash: u64) -> Row {
 /// PairPrepareCompatible's regions.
 pub const PREPARATION_PAIR: [Row; 3] = [code(0x4231A0, 0x74D, 0x0000000000000000), code(0x4230A0, 0xDF, 0x8660E0F8609D6EE7), code(0x516264, 0x20, 0x0AC550E5218DAFA1)];
 /// The material read's Compatible.
-pub const MATERIAL_READ: [Row; 3] = [code(0x337DA0, 0x180, 0xB36B2D868965D718), code(0x3E3BB4, 0x34, 0x1A0F0B6F177A422C), code(0x337230, 0x33, 0x0396F3E29AEB7926)];
+pub const MATERIAL_READ: [Row; 3] = [code(0x3902660, 0x180, 0xB36B2D868965D718), code(0x3E3BB4, 0x34, 0x1A0F0B6F177A422C), code(0x337230, 0x33, 0x0396F3E29AEB7926)];
 /// The material binding's Compatible.
-pub const MATERIAL_BINDING: [Row; 3] = [code(0x336B54, 0x1E7, 0x664356FF35FEE308), code(0x336D3C, 0xF1, 0x6B6B9044CD5F18EA), code(0x337230, 0x33, 0x96D1A06A9C2CBA7F)];
+pub const MATERIAL_BINDING: [Row; 3] = [code(0x38E8E40, 0x1E7, 0x664356FF35FEE308), code(0x336D3C, 0xF1, 0x6B6B9044CD5F18EA), code(0x337230, 0x33, 0x96D1A06A9C2CBA7F)];
 /// The tables by the faces' index, with their buffers' capacities.
 pub const TABLES: [(&[Row], u32); 3] = [(&PREPARATION_PAIR, 1024), (&MATERIAL_READ, 512), (&MATERIAL_BINDING, 512)];
 

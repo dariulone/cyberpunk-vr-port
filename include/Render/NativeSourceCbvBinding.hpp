@@ -85,7 +85,7 @@ inline bool DirectProducer(const Creation& creation,uint32_t viewBytes)noexcept 
 inline bool DecodeCreation(const CreationFrame& frame,geometry::MemoryReader read,void* user,Creation& output){
     output={};auto copy=[&](uint64_t at,void* value,size_t bytes){return read && at && at<=UINT64_MAX-bytes && read(user,at,value,bytes);};
     Creation next;next.caller=uint32_t(frame.rva);
-    if(frame.rva==0x333C1A){
+    if(frame.rva==0x3901B87){
         if(frame.rsp>UINT64_MAX-0x40 || !copy(frame.rsp+0x30,&next.resource,8) || !copy(frame.rsp+0x38,&next.offset,8))return false;
         next.cpu=frame.rbx;
     }else if(frame.rva==DirectCreatorRva){

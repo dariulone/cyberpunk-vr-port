@@ -637,12 +637,16 @@ pub(in crate::mechanics) fn detach_session_handles() {
     wrist_hud::detach();
     hud_hints::detach();
     hud_panel::detach();
+    crate::hud_natives::detach_crop_growth();
     force_fpp::detach();
     aim_threat::detach();
     menu_wheel::detach();
     menu_main::detach();
     ladder::clear_captured();
     driving::modal_list(None);
+    physical_crouch::detach();
+    basketball::detach();
+    arm_b::detach_handles();
 }
 
 /// Once, from the first frame with a player: every class static, scripted static, game system getter and plugin
@@ -1485,6 +1489,16 @@ mod physical_crouch {
         warned: bool,
     }
     static STATE: Mutex<State> = Mutex::new(State { owner: None, owner_id: None, graph_ready: false, elapsed: 0.0, warned: false });
+    /// The session ends: the owner forgotten (dropped once the lock is released), the graph asked again.
+    pub(super) fn detach() {
+        let old = {
+            let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
+            s.owner_id = None;
+            s.graph_ready = false;
+            s.owner.take()
+        };
+        drop(old);
+    }
 
     fn effect() -> u64 {
         red4ext_abi::tweakdbid::from_name("VRPort.PhysicalCrouch")
@@ -2111,14 +2125,26 @@ pub(crate) mod crosshair {
         let shown = unsafe {
             let root = call_handle(container.instance, "GetRootWidget", &[]).filter(|w| !w.is_null());
             let active = call_handle(container.instance, "GetActiveCrosshairWidget", &[]).filter(|w| !w.is_null());
+            let active_ctrl = if smart {
+                call_handle(container.instance, "GetActiveCrosshairGameController", &[]).filter(|c| !c.is_null())
+            } else {
+                None
+            };
             match root {
                 Some(root) => {
+                    if smart {
+                        let _ = ensure_hud_crosshairs_setting();
+                    }
                     call(root.instance, "SetVisible", &[Value::Bool(!hidden)]);
                     match active {
                         Some(active) => {
                             call(active.instance, "SetVisible", &[Value::Bool(!hidden)]);
                             if smart {
-                                super::world_markers::hide_smart_reticle_tree(&active);
+                                if let Some(ctrl) = active_ctrl.as_ref() {
+                                    super::world_markers::hide_smart_reticle_controller(ctrl);
+                                } else {
+                                    super::world_markers::hide_smart_reticle_tree(&active);
+                                }
                             }
                             true
                         }
@@ -2134,6 +2160,122 @@ pub(crate) mod crosshair {
         if !s.reported {
             s.reported = true;
             cvr_host::vlog!("[mechanics] crosshair: update from Rust (hidden={hidden} smart={smart})\n");
+        }
+    }
+
+    /// Ensure Cyberpunk's `/interface/hud/crosshairs` setting is enabled when a Smart weapon is active.
+    /// Shipped VR presets (and many VR users) had `/interface/hud/crosshairs = false`, which causes the engine's
+    /// native `inkHUDLayer` to force `gameuiCrosshairContainerController`'s root widget invisible (`rootVis=false`)
+    /// even when `SetVisible(true)` is called — hiding all Smart-Link target lock-on brackets while non-Smart
+    /// crosshairs are already hidden by `crosshair::update()`.
+    fn ensure_hud_crosshairs_setting() -> Option<bool> {
+        use red4ext_abi::cname::CName;
+        let settings = super::game_system("GetSettingsSystem");
+        if settings.is_null() {
+            return None;
+        }
+        // SAFETY: live settings system, held.
+        unsafe {
+            let var = call_handle(
+                settings.instance,
+                "GetVar",
+                &[
+                    Value::U64(CName::add(c"/interface/hud").0),
+                    Value::U64(CName::add(c"crosshairs").0),
+                ],
+            )
+            .filter(|h| !h.is_null())?;
+            let current = crate::script_call::call_bool_with(var.instance, "GetValue", &[])?;
+            if !current {
+                call(var.instance, "SetValue", &[Value::Bool(true)]);
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log!("[mechanics] crosshair: enabled /interface/hud/crosshairs for Smart-Link lock indicators\n");
+                }
+                return crate::script_call::call_bool_with(var.instance, "GetValue", &[]);
+            }
+            Some(current)
+        }
+    }
+
+    /// Ensure the crosshair container & active widget are visible when `CrosshairGameController_Smart_Rifl` is active,
+    /// recovering if `/interface/hud/crosshairs` was false or an earlier state change ran before the weapon's record
+    /// resolved during draw.
+    pub(super) fn ensure_visible_for_smart() {
+        let container = {
+            let s = STATE.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(weak) = s.container.as_ref() else { return };
+            weak.0.lock()
+        };
+        if container.is_null() {
+            return;
+        }
+        // SAFETY: container held; its widgets held for their calls.
+        unsafe {
+            if let Some(root) = call_handle(container.instance, "GetRootWidget", &[]).filter(|w| !w.is_null()) {
+                if crate::script_call::call_bool_with(root.instance, "IsVisible", &[]) != Some(true) {
+                    let _ = ensure_hud_crosshairs_setting();
+                    call(root.instance, "SetVisible", &[Value::Bool(true)]);
+                }
+            }
+            if let Some(active) = call_handle(container.instance, "GetActiveCrosshairWidget", &[]).filter(|w| !w.is_null()) {
+                call(active.instance, "SetVisible", &[Value::Bool(true)]);
+            }
+        }
+    }
+
+    /// Diagnostic summary for `dev_cmd` (`smartlock`).
+    pub(super) fn dev_status() -> String {
+        use red4ext_abi::cname::CName;
+        let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        let smart_now = smart_sniper_active(&mut s);
+        let hud_ch = {
+            let settings = super::game_system("GetSettingsSystem");
+            if settings.is_null() {
+                None
+            } else {
+                // SAFETY: live settings system, held.
+                unsafe {
+                    call_handle(
+                        settings.instance,
+                        "GetVar",
+                        &[
+                            Value::U64(CName::add(c"/interface/hud").0),
+                            Value::U64(CName::add(c"crosshairs").0),
+                        ],
+                    )
+                    .filter(|h| !h.is_null())
+                    .and_then(|v| crate::script_call::call_bool_with(v.instance, "GetValue", &[]))
+                }
+            }
+        };
+        let Some(weak) = s.container.as_ref() else {
+            return format!("container=none smart={smart_now:?} hudCrosshairs={hud_ch:?}");
+        };
+        let container = weak.0.lock();
+        if container.is_null() {
+            return format!("container=expired smart={smart_now:?} hudCrosshairs={hud_ch:?}");
+        }
+        // SAFETY: container held.
+        unsafe {
+            let root = call_handle(container.instance, "GetRootWidget", &[]).filter(|w| !w.is_null());
+            let active = call_handle(container.instance, "GetActiveCrosshairWidget", &[]).filter(|w| !w.is_null());
+            let ctrl = call_handle(container.instance, "GetActiveCrosshairGameController", &[]).filter(|c| !c.is_null());
+            let rvis = root.as_ref().and_then(|w| crate::script_call::call_bool_with(w.instance, "IsVisible", &[]));
+            let rop = root.as_ref().and_then(|w| method::<f32>(w.instance, "GetOpacity", &[]));
+            let rpvis = root
+                .as_ref()
+                .and_then(|w| call_handle(w.instance, "GetParentWidget", &[]))
+                .filter(|p| !p.is_null())
+                .and_then(|p| crate::script_call::call_bool_with(p.instance, "IsVisible", &[]));
+            let avis = active.as_ref().and_then(|w| crate::script_call::call_bool_with(w.instance, "IsVisible", &[]));
+            let cname = ctrl
+                .as_ref()
+                .and_then(|c| red4ext_abi::rtti::object_class(c.instance))
+                .map_or("none", |c| c.class_name().text());
+            format!(
+                "container=ok smart={smart_now:?} hudCrosshairs={hud_ch:?} rootVis={rvis:?} rootOp={rop:?} rootParentVis={rpvis:?} activeVis={avis:?} ctrl={cname}"
+            )
         }
     }
 }
@@ -2694,6 +2836,16 @@ mod basketball {
         log_acc: 0.0,
         reported: false,
     });
+    /// The session ends: the capsules forgotten (dropped once the lock is released) and found again.
+    pub(super) fn detach() {
+        let old = {
+            let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
+            s.caps_at = None;
+            s.scan_at = None;
+            s.caps.take()
+        };
+        drop(old);
+    }
     fn since(at: Option<Instant>, now: Instant) -> f32 {
         at.map_or(f32::INFINITY, |at| now.duration_since(at).as_secs_f32())
     }

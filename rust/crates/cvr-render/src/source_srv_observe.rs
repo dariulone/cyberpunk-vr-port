@@ -1,5 +1,5 @@
 //! THE SOURCE SRV BINDING'S OBSERVER (formerly src/Render/NativeSourceSrvBinding.cpp): the candidates the engine's two
-//! SRV setters announce (the individual buffer SRV 0x338FC0 and the cached SRV group 0x338ED4, through the thunks in
+//! SRV setters announce (the individual buffer SRV 0x38E86E0 and the cached SRV group 0x338ED4, through the thunks in
 //! asm_thunks/native_source_srv_binding_thunk.rs that call CvrSourceSrvBefore with the setter's registers), kept per
 //! list, generation and register under an epoch; and the capture at a native draw that proves a held SRV is the
 //! candidate's (the root binding, the native slot and record, the CPU descriptor, the default-heap buffer and its view
@@ -10,7 +10,7 @@
 //! (include/Render/NativeSourceSrvBinding.hpp) forwards.
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -72,15 +72,15 @@ const SRV_RANGE: u32 = 0;
 const PIXEL_VISIBILITY: u32 = 5;
 /// The setters' contract: the header's rows (rva, bytes, FNV-1a).
 const CONTRACT: [(u32, u32, u64); 9] = [
-    (0x338FC0, 400, 0x51B6659A1B7482CA),
+    (0x38E86E0, 400, 0x51B6659A1B7482CA),
     (0x338ED4, 224, 0x7C30C7D822B3C01D),
     (0x339E8C, 147, 0x28D70ABB4E1F3623),
     (0x3393A0, 103, 0x892D112D7E8F25F9),
-    (0x3364A8, 791, 0xA8C2FE51FFB12DA9),
+    (0x351BF80, 791, 0xA8C2FE51FFB12DA9),
     (0x337230, 51, 0x0396F3E29AEB7926),
-    (0x337DA0, 384, 0xB36B2D868965D718),
-    (0x338390, 223, 0x262EAAB2CEC6F5E0),
-    (0x1EAF30, 310, 0xE80917A196B71137),
+    (0x3902660, 384, 0xB36B2D868965D718),
+    (0x39242C0, 223, 0x262EAAB2CEC6F5E0),
+    (0x3924EE0, 310, 0x0A59C8889D6C1BB4),
 ];
 
 const READER: Reader = Some(crate::ia_binding::cvr_iab_read);
@@ -118,11 +118,11 @@ fn valid(context: &Context) -> bool {
 }
 fn read_registry() -> Option<u64> {
     let game = base();
-    if game == 0 || game > u64::MAX - 0x3BCDCB0 {
+    if game == 0 || game > u64::MAX - 0x4FD3DC0 {
         return None;
     }
     let mut b = [0u8; 8];
-    read(game + 0x3BCDCA8, &mut b).then(|| u64::from_le_bytes(b)).filter(|&r| r != 0)
+    read(game + 0x4FD3DB8, &mut b).then(|| u64::from_le_bytes(b)).filter(|&r| r != 0)
 }
 fn same_recording(a: &Lease, b: &Lease) -> bool {
     !a.token.is_null() && a.token == b.token && a.list == b.list && a.context == b.context && a.registry == b.registry && a.generation == b.generation
@@ -243,8 +243,28 @@ struct Candidates {
 static CANDIDATES: Mutex<Candidates> = Mutex::new(Candidates { map: BTreeMap::new(), next_serial: 0 });
 static LOST: AtomicBool = AtomicBool::new(false);
 static EPOCH: AtomicU64 = AtomicU64::new(1);
-fn candidates() -> std::sync::MutexGuard<'static, Candidates> {
-    CANDIDATES.lock().unwrap_or_else(|e| e.into_inner())
+/// The candidates held, kept under CANDIDATES' lock: a list's reset with none skips the lock.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+/// The locked map; its size is published when the lock is let go.
+struct Held(std::sync::MutexGuard<'static, Candidates>);
+impl core::ops::Deref for Held {
+    type Target = Candidates;
+    fn deref(&self) -> &Candidates {
+        &self.0
+    }
+}
+impl core::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Candidates {
+        &mut self.0
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.store(self.0.map.len(), Release);
+    }
+}
+fn candidates() -> Held {
+    Held(CANDIDATES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 thread_local! {
     static LAST: Cell<u32> = const { Cell::new(0) };
@@ -256,6 +276,9 @@ fn enabled() -> bool {
     CyberpunkVR_SourceSrvBindingEnable.load(Relaxed) != 0
 }
 fn reset_list(list: u64) {
+    if HELD.load(Acquire) == 0 {
+        return;
+    }
     let mut c = candidates();
     c.map.retain(|k, _| k.0 != list);
 }
@@ -679,7 +702,7 @@ fn capture(list: u64, root: u64, parameter: u32, offset: u32, held: &SrvBinding,
     n.stage = STAGE_INDEX;
     n.shader_register = offset;
     n.route = candidate.input.route;
-    n.setter_rva = if candidate.input.route == INDIVIDUAL { 0x338FC0 } else { 0x338ED4 };
+    n.setter_rva = if candidate.input.route == INDIVIDUAL { 0x38E86E0 } else { 0x338ED4 };
     n.serial = candidate.serial;
     let state = crate::ia_binding::read_native_state(&n.native, context.list, READER, core::ptr::null_mut());
     n.state = ReadState { value: state.value, status: state.status, kind: state.kind };

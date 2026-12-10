@@ -83,6 +83,7 @@ mod abi {
         static CyberpunkVR_AsymProjection: i32;
         /// cvr::projection::WindowParams (rust/crates/cvr-render/src/asym_projection.rs).
         fn cvr_projection_window_params(fit_target: bool, guard: *mut f32, target: *mut f32);
+        fn GetForcedFov() -> f32;
         /// cvr::engine_stereo::Enabled() (rust/crates/cvr-render/src/engine_stereo.rs).
         fn cvr_engine_stereo_enabled() -> bool;
         static mut CyberpunkVR_DebugTidPresent: u32;
@@ -156,7 +157,10 @@ mod abi {
             // SAFETY: the host's call; the outputs are arrays of two.
             unsafe {
                 cvr_projection_window_params(true, &mut inputs.asym_guard, &mut inputs.asym_target);
-                inputs.asym_active = core::ptr::read_volatile(&raw const CyberpunkVR_AsymProjection) == 1;
+                inputs.asym_active = cvr_camera::projection::asym_active(
+                    core::ptr::read_volatile(&raw const CyberpunkVR_AsymProjection),
+                    GetForcedFov(),
+                );
                 crate::mono_eyes::cvr_xr_mono_eye_poses(
                     &inputs,
                     poses.as_mut_ptr(),
@@ -196,20 +200,23 @@ mod abi {
             (resource.Width, resource.Height, resource.Format.0 as u32),
             engine_stereo,
         );
-        // Under the present lock (held to the end): the frame last held released, this one recorded.
+        // Under the present lock: the frame last held taken out, this one recorded; the release and the log after it.
         let held = presented_frame.lock.lock();
-        // SAFETY: the cells under the lock; the frame last held is an ID3D12Resource this side releases once.
-        unsafe {
+        // SAFETY: the cells under the lock.
+        let last = unsafe {
             let last = *presented_frame.back_buffer.get();
-            if !last.is_null() {
-                drop(ID3D12Resource::from_raw(last));
-                *presented_frame.back_buffer.get() = core::ptr::null_mut();
-            }
+            *presented_frame.back_buffer.get() = core::ptr::null_mut();
             *presented_frame.width.get() = width;
             *presented_frame.height.get() = height;
             *presented_frame.format.get() = format;
             *presented_frame.buffer_index.get() = index;
             *presented_frame.serial.get() = count;
+            last
+        };
+        drop(held);
+        if !last.is_null() {
+            // SAFETY: the frame last held is an ID3D12Resource this side releases once.
+            drop(unsafe { ID3D12Resource::from_raw(last) });
         }
         drop(back);
         // SAFETY: the C++ half's switch.
@@ -225,7 +232,6 @@ mod abi {
                 running,
             ));
         }
-        drop(held);
     }
 }
 

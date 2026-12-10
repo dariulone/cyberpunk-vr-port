@@ -63,7 +63,7 @@ extern "C" void* Hooked_AnimPoseApply(void* a1, void* a2, void* a3, unsigned int
 bool InstallAnimPoseHook() {
     HMODULE hMod = GetModuleHandleA("Cyberpunk2077.exe");
     if (!hMod) return false;
-    void* target = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(hMod) + 0x1B3C08);
+    void* target = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(hMod) + 0x38AC3B0);
     MH_Initialize(); // no-op if already initialized
     if (MH_CreateHook(target, &Hooked_AnimPoseApply, reinterpret_cast<void**>(&OriginalAnimPose)) != MH_OK)
         return false;

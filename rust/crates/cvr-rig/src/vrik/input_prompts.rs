@@ -3,10 +3,10 @@
 //! port's XInput merge -- the seat's mirrors while mounted (X shown as A, B as X), and the other hand's button when the
 //! controllers' roles are traded left-handed (cvr-input handedness::mirrored_part).
 //!
-//! THE ICON OF A KEY, for every inkInputDisplayController and the hold indicators: 2.5 sub_1407885C4(mapping, {key,
+//! THE ICON OF A KEY, for every inkInputDisplayController and the hold indicators: 2.5 sub_140C9F820(mapping, {key,
 //! hold}, out, device) writes the atlas part's name at out+24; the part is mapped after the lookup, so the key the game
 //! binds stays the key it binds and only its picture is the physical button's. When the layout changes, the icon
-//! mapping's listeners are told the device changed (sub_140798A10, as gameuiMenuGameController.RefreshInputIcons does)
+//! mapping's listeners are told the device changed (sub_140CA0B80, as gameuiMenuGameController.RefreshInputIcons does)
 //! from the main thread's game state (rust/crates/cvr-ffi/src/plugin.rs). VRPromptPart maps one part for the scripts.
 use super::env::g_isInVehicle;
 use super::xinput::InputControls;
@@ -92,7 +92,7 @@ fn prompt_part(part: &str, layout: &PromptLayout) -> String {
 }
 
 type IconLookup = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u8, i32) -> u8;
-const ICON_LOOKUP_RVA: usize = 0x7885C4;
+const ICON_LOOKUP_RVA: usize = 0xC9F820;
 static mut ORIGINAL_LOOKUP: *mut c_void = core::ptr::null_mut();
 static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
@@ -230,8 +230,8 @@ pub fn chord_displays() -> (Vec<(WeakHandle, u8, u32)>, bool) {
 }
 
 type DisplayRefresh = unsafe extern "C" fn(*mut c_void);
-/// inkInputDisplayController's refresh (2.5 sub_140787680): the key's icon looked up (sub_1407885C4) and set.
-const DISPLAY_REFRESH_RVA: usize = 0x787680;
+/// inkInputDisplayController's refresh (2.5 sub_140CA8960): the key's icon looked up (sub_140C9F820) and set.
+const DISPLAY_REFRESH_RVA: usize = 0xCA8960;
 static mut ORIGINAL_REFRESH: *mut c_void = core::ptr::null_mut();
 
 /// inkInputDisplayController's input action (a CName; none for a display of a plain key), and its key.
@@ -283,9 +283,9 @@ unsafe extern "C" fn display_refresh(controller: *mut c_void) {
     }
 }
 
-/// gameuiInputHintController's displays set up (2.5 sub_1406F8EF8): each gets a key of the hint's action (+0xC8), and the
+/// gameuiInputHintController's displays set up (2.5 sub_1432681C0): each gets a key of the hint's action (+0xC8), and the
 /// action itself only for a hold.
-const HINT_SETUP_RVA: usize = 0x6F8EF8;
+const HINT_SETUP_RVA: usize = 0x32681C0;
 const HINT_ACTION_OFFSET: usize = 0xC8;
 static mut ORIGINAL_HINT: *mut c_void = core::ptr::null_mut();
 unsafe extern "C" fn hint_setup(controller: *mut c_void) -> usize {
@@ -296,8 +296,8 @@ unsafe extern "C" fn hint_setup(controller: *mut c_void) -> usize {
     r
 }
 
-/// A text's inline button icons looked up (2.5 sub_140C75844; its action at +0x198).
-const TEXT_ICONS_RVA: usize = 0xC75844;
+/// A text's inline button icons looked up (2.5 sub_140D65E60; its action at +0x198).
+const TEXT_ICONS_RVA: usize = 0xD65E60;
 const TEXT_ACTION_OFFSET: usize = 0x198;
 static mut ORIGINAL_TEXT: *mut c_void = core::ptr::null_mut();
 unsafe extern "C" fn text_icons(text: *mut c_void) -> usize {
@@ -398,40 +398,40 @@ unsafe fn icon_lookup_mapped(mapping: *mut c_void, key: *mut c_void, out: *mut u
 pub unsafe extern "C" fn cvr_hook_prompt_icons_install() -> bool {
     let detours = [
         Detour {
-            name: "input icon lookup sub_1407885C4",
+            name: "input icon lookup sub_140C9F820",
             target: ICON_LOOKUP_RVA,
             absolute: false,
             detour: icon_lookup as *const c_void,
             original: core::ptr::addr_of_mut!(ORIGINAL_LOOKUP),
-            expect: Some("48 89 5C 24 08 48 89 74 24 10 44 89 4C 24 20 55"),
+            expect: Some("48 89 5C 24 08 48 89 74 24 18 48 89 7C 24 20 55"),
         },
         Detour {
-            name: "input display refresh sub_140787680",
+            name: "input display refresh sub_140CA8960",
             target: DISPLAY_REFRESH_RVA,
             absolute: false,
             detour: display_refresh as *const c_void,
             original: core::ptr::addr_of_mut!(ORIGINAL_REFRESH),
-            expect: Some("48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57"),
+            expect: Some("40 55 41 56 41 57 48 8D AC 24 30 FF FF FF 48 81"),
         },
     ];
     let installed = install_chain("prompt-icons", &detours).is_ok();
     // the hints' and the texts' actions: without them their icons go by the key alone
     let named = [
         Detour {
-            name: "input hint setup sub_1406F8EF8",
+            name: "input hint setup sub_1432681C0",
             target: HINT_SETUP_RVA,
             absolute: false,
             detour: hint_setup as *const c_void,
             original: core::ptr::addr_of_mut!(ORIGINAL_HINT),
-            expect: Some("48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 4C 89 60 20 55 41 56 41 57"),
+            expect: Some("40 55 41 55 41 56 48 8D 6C 24 B9 48 81 EC E0 00 00 00 4C 8B F1 48 8D 55"),
         },
         Detour {
-            name: "text input icons sub_140C75844",
+            name: "text input icons sub_140D65E60",
             target: TEXT_ICONS_RVA,
             absolute: false,
             detour: text_icons as *const c_void,
             original: core::ptr::addr_of_mut!(ORIGINAL_TEXT),
-            expect: Some("48 89 5C 24 10 48 89 74 24 18 55 57 41 56 48 8D 6C 24 90"),
+            expect: Some("48 8B C4 55 48 8D 6C 24 80 48 81 EC 80 01 00 00 48 89 70"),
         },
     ];
     if installed && install_chain("prompt-actions", &named).is_err() {
@@ -443,13 +443,13 @@ pub unsafe extern "C" fn cvr_hook_prompt_icons_install() -> bool {
 /// RefreshPromptIcons: the icon mapping's listeners told the device changed, so every icon widget looks its key up again
 /// (the caller is the main thread).
 unsafe fn refresh_prompt_icons() -> bool {
-    const NOTIFY_RVA: usize = 0x798A10;
-    const ENGINE_RVA: usize = 0x3C2B390;
+    const NOTIFY_RVA: usize = 0xCA0B80;
+    const ENGINE_RVA: usize = 0x55A4648;
     let base = image_base();
     if !cvr_engine::game_build::supported() || (*(&raw const ORIGINAL_LOOKUP)).is_null() {
         return false;
     }
-    let pattern = cvr_engine::code::Pattern::parse("48 89 5C 24 10 48 89 74 24 18 55 57");
+    let pattern = cvr_engine::code::Pattern::parse("48 8B C4 55 53 57 41 56 48 8D 68 A1");
     if !pattern.is_some_and(|p| cvr_engine::code::expect(base + NOTIFY_RVA, &p)) {
         return false;
     }
@@ -465,15 +465,15 @@ unsafe fn refresh_prompt_icons() -> bool {
 /// Trigger an immediate prompt-icon refresh (forcing gamepad prompt lookup when VR controllers are active
 /// so embedded native ink widgets show VR controller HUD hints instead of keyboard keycaps).
 pub fn refresh_prompt_icons_vr() -> bool {
-    const NOTIFY_RVA: usize = 0x798A10;
-    const ENGINE_RVA: usize = 0x3C2B390;
+    const NOTIFY_RVA: usize = 0xCA0B80;
+    const ENGINE_RVA: usize = 0x55A4648;
     // SAFETY: main-thread call into InkSystem icon-mapping notifier verified on build 2.5.
     unsafe {
         let base = image_base();
         if !cvr_engine::game_build::supported() || (*(&raw const ORIGINAL_LOOKUP)).is_null() {
             return false;
         }
-        let pattern = cvr_engine::code::Pattern::parse("48 89 5C 24 10 48 89 74 24 18 55 57");
+        let pattern = cvr_engine::code::Pattern::parse("48 8B C4 55 53 57 41 56 48 8D 68 A1");
         if !pattern.is_some_and(|p| cvr_engine::code::expect(base + NOTIFY_RVA, &p)) {
             return false;
         }

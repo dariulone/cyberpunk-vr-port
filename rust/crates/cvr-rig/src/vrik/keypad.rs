@@ -1,5 +1,5 @@
 //! The numeric keypad's cursor (formerly src/Natives/KeypadInput.cpp): while the script reports a visible world
-//! keypad panel (VRKeypadUpdate) the world-widget hit tester's query (0x750AD4) keeps the native cursor on that panel
+//! keypad panel (VRKeypadUpdate) the world-widget hit tester's query (0x1A301E0) keeps the native cursor on that panel
 //! -- head movement relative to the panel's last real hit, the left stick in panel pixels (cvr-input's keypad
 //! cursor) -- so the game's own picker and cursor renderer go on handling hover and click. The panel is held by weak
 //! references only, as the game holds its own hit records. The exports and the hook's registration stay in
@@ -29,9 +29,9 @@ extern "C" {
     fn cvr_cpp_vrui_captures_input() -> bool;
 }
 
-const QUERY_RVA: usize = 0x750AD4;
+const QUERY_RVA: usize = 0x1A301E0;
 /// The query's whole prologue: a game version that differs leaves the native input path untouched.
-const QUERY_PROLOGUE: &str = "48 8B C4 48 89 58 10 55 56 57 41 56 41 57 48 8D A8 F8 FD FF FF 48 81 EC E0 02 00 00";
+const QUERY_PROLOGUE: &str = "48 8B C4 48 89 50 10 55 53 56 57 41 54 41 55 41 57 48 8D A8 78 FC FF FF 48 81 EC 50";
 
 /// ink::Widget fields (RED4ext.SDK inkWidget.hpp).
 const WIDGET_RENDER_SCALE: usize = 0xB8 + 0x08;
@@ -223,7 +223,7 @@ unsafe extern "C" fn query(tester: usize, out: *mut WorldHit, screen: *const [f3
 #[no_mangle]
 pub unsafe extern "C" fn cvr_hook_keypad_cursor_install() -> bool {
     let detours = [Detour {
-        name: "world widget hit query sub_140750AD4",
+        name: "world widget hit query sub_141A301E0",
         target: QUERY_RVA,
         absolute: false,
         detour: query as *const c_void,

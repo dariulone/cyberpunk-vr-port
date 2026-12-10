@@ -18,6 +18,7 @@ use std::sync::Mutex;
 
 use crate::block_rewrites::{
     cvr_ao_centre_write, cvr_expo_centre_write, cvr_expo_env_write, cvr_flatten_hud_composite,
+    cvr_flatten_hud_tile_classify, HUD_COMPOSITE_TILE_CLASSIFY_BYTES,
 };
 use crate::capture_hooks::{tls_ptr, Tls};
 use crate::grading_lends::*;
@@ -30,15 +31,156 @@ use cvr_engine::code;
 /// forwards call through them).
 #[no_mangle]
 pub static cvr_grading_upload_originals: [core::sync::atomic::AtomicUsize; 2] = [const { core::sync::atomic::AtomicUsize::new(0) }; 2];
-/// The pixel stage's b6 uploader's original (sub_14041A56C), written by the install pass.
+/// 2.51: sub_140334328 was inlined into alloc (sub_1438E9320) + memcpy + commit (sub_1438E94A0), with non-inlined
+/// callers going through sub_1438E95E0.
+pub static BUF_ALLOC_ORIGINAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub static BUF_COMMIT_ORIGINAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub static BUF_DIRECT_ORIGINAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Clone, Copy)]
+struct PendingUpload {
+    handle: u32,
+    ptr: *mut u8,
+    size: u32,
+}
+thread_local! {
+    static PENDING_UPLOAD: core::cell::Cell<Option<PendingUpload>> = const { core::cell::Cell::new(None) };
+    static IN_DIRECT_UPLOAD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// 2.51 sub_1438E9320(handle_ptr, a2, offset, size) -> ptr: record single-upload buffer allocation for in-place rewrite
+/// at commit (sub_1438E94A0).
+pub unsafe extern "C" fn cvr_grading_buf_alloc(
+    handle_ptr: *const u32,
+    a2: u64,
+    offset: u64,
+    size: u32,
+) -> *mut u8 {
+    type AllocFn = unsafe extern "C" fn(*const u32, u64, u64, u32) -> *mut u8;
+    let original: AllocFn = core::mem::transmute(BUF_ALLOC_ORIGINAL.load(Relaxed));
+    let ptr = original(handle_ptr, a2, offset, size);
+    if !IN_DIRECT_UPLOAD.with(|c| c.get()) && !ptr.is_null() && !handle_ptr.is_null() && offset == 0 && size != 0 {
+        let handle = *handle_ptr;
+        PENDING_UPLOAD.with(|c| c.set(Some(PendingUpload { handle, ptr, size })));
+    }
+    ptr
+}
+
+/// 2.51 sub_1438E94A0(handle_ptr, a2, a3) -> u8: rewrite the caller's filled buffer in place before commit.
+pub unsafe extern "C" fn cvr_grading_buf_commit(handle_ptr: *const u32, a2: u64, a3: u64) -> u8 {
+    type CommitFn = unsafe extern "C" fn(*const u32, u64, u64) -> u8;
+    let original: CommitFn = core::mem::transmute(BUF_COMMIT_ORIGINAL.load(Relaxed));
+    let pending = PENDING_UPLOAD.with(|c| c.take());
+    if !IN_DIRECT_UPLOAD.with(|c| c.get()) {
+        if let Some(p) = pending {
+            if !handle_ptr.is_null() && *handle_ptr == p.handle && !p.ptr.is_null() {
+                let mut result = 0u8;
+                process_buf_upload(p.handle, p.size, p.ptr.cast(), |idx, ship, out_src| {
+                    cvr_grading_optics_shadow_snapshot(ship, out_src);
+                    cvr_grading_optics_material_snapshot(ship, out_src);
+                    let mut constants = RegisteredUploadScope(false);
+                    registered_upload_scope_enter(&mut constants, idx, ship, out_src);
+                    if is_camera_block_size(ship) || ship == 1584 {
+                        crate::render_parity::cvr_rp_observe_fog_constants(ship, out_src);
+                    }
+                    crate::peer_camera::cvr_pcam_trace(idx, ship, out_src);
+                    let mut actual_ship = ship;
+                    if !out_src.is_null() && out_src != p.ptr.cast() {
+                        let kind_if_fits = if ship > p.size {
+                            crate::upload_registry::registered_cbv_kind_if_fits(idx, ship)
+                        } else {
+                            None
+                        };
+                        match crate::upload_registry::cbv_commit_copy_plan(p.size, ship, kind_if_fits) {
+                            crate::upload_registry::CommitCopyPlan::InPlace(len) => {
+                                actual_ship = len as u32;
+                                core::ptr::copy_nonoverlapping(out_src as *const u8, p.ptr, len);
+                            }
+                            crate::upload_registry::CommitCopyPlan::ReallocAndCopy(len) => {
+                                // Dedicated staged CBVs (0x06/0x36/0x56, including the 2.51 flat ink camera CBV
+                                // v7+24/v7+28) only allocated `p.size` bytes in the transient upload ring and
+                                // recorded `p.size` as the CopyBufferRegion byte count at v17+0x10. Re-allocate a
+                                // `len`-byte staging slice for this handle before commit so all `len` bytes reach
+                                // the 256B-aligned GPU CBV (otherwise bytes 864..944 of WorldMarkerCamera never
+                                // copy and every world-lifted marker clips in WorldMarkers.hlsl).
+                                type AllocFn = unsafe extern "C" fn(*const u32, u64, u64, u32) -> *mut u8;
+                                let alloc_original: AllocFn = core::mem::transmute(BUF_ALLOC_ORIGINAL.load(Relaxed));
+                                let grown_ptr = alloc_original(handle_ptr, 0, 0, len as u32);
+                                if !grown_ptr.is_null() {
+                                    actual_ship = len as u32;
+                                    core::ptr::copy_nonoverlapping(out_src as *const u8, grown_ptr, len);
+                                } else {
+                                    actual_ship = p.size;
+                                    core::ptr::copy_nonoverlapping(out_src as *const u8, p.ptr, p.size as usize);
+                                }
+                            }
+                        }
+                    }
+                    let mut writer = crate::source_cbv_binding::UploadWriterStamp::default();
+                    crate::source_cbv_observe::cvr_scbo_writer_enter(idx, actual_ship, &mut writer);
+                    result = original(handle_ptr, a2, a3);
+                    crate::source_cbv_observe::cvr_scbo_writer_complete(&mut writer);
+                    crate::source_cbv_observe::cvr_scbo_writer_exit(&writer);
+                    registered_upload_scope_leave(&mut constants);
+                    0
+                });
+                return result;
+            }
+        }
+    }
+    original(handle_ptr, a2, a3)
+}
+
+/// 2.51 sub_1438E95E0(handle_ptr, offset, size, src) -> u8: non-inlined direct buffer uploaders.
+pub unsafe extern "C" fn cvr_grading_buf_direct(
+    handle_ptr: *const u32,
+    offset: u32,
+    size: u32,
+    src: *mut c_void,
+) -> u8 {
+    type DirectFn = unsafe extern "C" fn(*const u32, u32, u32, *mut c_void) -> u8;
+    let original: DirectFn = core::mem::transmute(BUF_DIRECT_ORIGINAL.load(Relaxed));
+    if handle_ptr.is_null() || src.is_null() || offset != 0 || size == 0 {
+        return original(handle_ptr, offset, size, src);
+    }
+    let handle = *handle_ptr;
+    let prev = IN_DIRECT_UPLOAD.with(|c| c.replace(true));
+    let mut result = 0u8;
+    process_buf_upload(handle, size, src, |idx, ship, out_src| {
+        cvr_grading_optics_shadow_snapshot(ship, out_src);
+        cvr_grading_optics_material_snapshot(ship, out_src);
+        let mut constants = RegisteredUploadScope(false);
+        registered_upload_scope_enter(&mut constants, idx, ship, out_src);
+        if is_camera_block_size(ship) || ship == 1584 {
+            crate::render_parity::cvr_rp_observe_fog_constants(ship, out_src);
+        }
+        crate::peer_camera::cvr_pcam_trace(idx, ship, out_src);
+        let actual_ship = if ship > size && !crate::upload_registry::registered_cbv_fits(idx, ship) {
+            size
+        } else {
+            ship
+        };
+        let mut writer = crate::source_cbv_binding::UploadWriterStamp::default();
+        crate::source_cbv_observe::cvr_scbo_writer_enter(idx, actual_ship, &mut writer);
+        let h = idx;
+        result = original(&h, offset, actual_ship, out_src);
+        crate::source_cbv_observe::cvr_scbo_writer_complete(&mut writer);
+        crate::source_cbv_observe::cvr_scbo_writer_exit(&writer);
+        registered_upload_scope_leave(&mut constants);
+        0
+    });
+    IN_DIRECT_UPLOAD.with(|c| c.set(prev));
+    result
+}
+/// The pixel stage's b6 uploader's original (sub_143901CC0), written by the install pass.
 pub static PS_B6_ORIGINAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-/// The shadow mask node's work function (sub_140777D0C).
-const RENDER_SHADOWMASK_RVA: usize = 0x77_7D0C;
+/// The shadow mask node's work function (sub_143554D80).
+const RENDER_SHADOWMASK_RVA: usize = 0x355_4D80;
 /// ssr_merge::kShadowBlockBytes: the contact-shadow settings block.
 const SHADOW_BLOCK_BYTES: usize = 64;
 #[repr(C, align(16))]
 struct ShadowBlock([u8; SHADOW_BLOCK_BYTES]);
-/// The pixel stage's b6 uploader (formerly Grading.cpp's Detour_PsB6Upload; sub_14041A56C: allocate, copy, bind as PS
+/// The pixel stage's b6 uploader (formerly Grading.cpp's Detour_PsB6Upload; sub_143901CC0: allocate, copy, bind as PS
 /// b6). In the shadow mask node its block is the contact-shadow settings, whose padding carries the wide merge's stamp
 /// and tag (ssr_merge.rs): the block copied under a guard, prepared, and uploaded in the engine's stead.
 ///
@@ -113,16 +255,30 @@ extern "C" {
 }
 
 /// The node-specific blocks: DrawConeAO, HistogramUpdate, SSR, planar SSR, PrepareSceneRendering, the shadow cascade.
-const CONE_AO_NODE_RVA: usize = 0x77_7514;
-const HISTOGRAM_UPDATE_NODE_RVA: usize = 0x77_6B04;
-const SSR_NODE_RVA: usize = 0x77_A100;
-const SSPR_NODE_RVA: usize = 0x77_D450;
-const PREPARE_SCENE_NODE_WORK_RVA: usize = 0x5A_764C;
-const CASCADE_NODE_RVA: usize = 0x4E_DFE0;
-const RENDERER_GLOBAL_RVA: usize = 0x3BB_CAE8;
+const CONE_AO_NODE_RVA: usize = 0x347_3A80;
+const RENDER_LIGHT_BUFFERS_NODE_RVA: usize = 0x357_2360;
+const HISTOGRAM_UPDATE_NODE_RVA: usize = 0x359_21A0;
+const SSR_NODE_RVA: usize = 0x341_D690;
+const SSPR_NODE_RVA: usize = 0x342_0270;
+const PREPARE_SCENE_NODE_WORK_RVA: usize = 0x354_D2B0;
+const CASCADE_NODE_RVA: usize = 0x355_4200;
+const LOCAL_SHADOW_NODE_RVA: usize = 0x355_49A0;
+const DISTANT_SHADOW_NODE_RVA: usize = 0x358_3C40;
+const RENDER_ELEMENTS_NODE_RVA: usize = 0x33F_76D0;
+const COMPOSITION_POST_PROCESS_NODE_RVA: usize = 0x359_6BA0;
+const RENDERER_GLOBAL_RVA: usize = 0x4FC_2BE0;
 const AO_BLOCK_MAX: usize = 1024;
 const EXPO_BLOCK_MAX: usize = 256;
-const CAM_BLOCK: u32 = 848;
+const CAM_BLOCK_MAX: usize = 864;
+const HUD_COMPOSITE_MAX: usize = 576;
+#[inline]
+const fn is_camera_block_size(size: u32) -> bool {
+    matches!(size, 848 | 856 | 864)
+}
+#[inline]
+const fn is_hud_composite_size(size: u32) -> bool {
+    matches!(size, 432 | 512 | 528 | 556 | 560 | 576)
+}
 const CASC_SAMPLE: usize = 928;
 /// World markers: the canvas camera and the text uploads, and the scratch for either.
 const MARKER_CAMERA_BYTES: u32 = 864;
@@ -174,7 +330,7 @@ extern "C" fn forward_buf_upload(index: u32, size: u32, src: *mut c_void) -> i64
         cvr_grading_optics_material_snapshot(size, src);
         let mut constants = RegisteredUploadScope(false);
         registered_upload_scope_enter(&mut constants, index, size, src);
-        if size == 848 || size == 1584 {
+        if is_camera_block_size(size) || size == 1584 {
             crate::render_parity::cvr_rp_observe_fog_constants(size, src);
         }
         crate::peer_camera::cvr_pcam_trace(index, size, src);
@@ -195,7 +351,7 @@ extern "C" fn forward_cb_upload(size: u32, src: *mut c_void) -> i64 {
     unsafe {
         cvr_grading_optics_shadow_snapshot(size, src);
         cvr_grading_optics_material_snapshot(size, src);
-        if size == 848 || size == 1584 {
+        if is_camera_block_size(size) || size == 1584 {
             crate::render_parity::cvr_rp_observe_fog_constants(size, src);
         }
         crate::peer_camera::cvr_pcam_trace(u32::MAX, size, src);
@@ -262,6 +418,20 @@ impl Thread {
     }
     fn at(&self, rva: usize) -> bool {
         self.base != 0 && self.work > self.base && self.work - self.base == rva
+    }
+    /// 3D scene geometry / shadow passes never upload 2D ink cameras or HUD composite blocks; skipping
+    /// those scans avoids reading D3D12 write-combined upload memory on thousands of material commits.
+    fn is_scene_geometry_node(&self) -> bool {
+        if self.base == 0 || self.work <= self.base {
+            return false;
+        }
+        matches!(
+            self.work - self.base,
+            RENDER_ELEMENTS_NODE_RVA
+                | CASCADE_NODE_RVA
+                | LOCAL_SHADOW_NODE_RVA
+                | DISTANT_SHADOW_NODE_RVA
+        )
     }
     fn main_now(&self) -> bool {
         self.known && self.key == 0
@@ -383,11 +553,7 @@ unsafe fn seq_copy(seq: &AtomicU32, dst: *mut u8, src: *const c_void, n: usize) 
     seq.fetch_add(1, SeqCst);
 }
 unsafe fn optics_shadow_snapshot(t: &Thread, size: u32, src: *const c_void) {
-    if CyberpunkVR_OpticsDataProbe.load(Relaxed) == 0
-        || src.is_null()
-        || size != 928
-        || t.work != t.base + PREPARE_SCENE_NODE_WORK_RVA
-    {
+    if t.work != t.base + PREPARE_SCENE_NODE_WORK_RVA {
         return;
     }
     let side = optics_side(t);
@@ -454,6 +620,9 @@ pub unsafe extern "C" fn cvr_grading_optics_grade_snapshot(src: *const c_void) {
 /// The shadow setup (928 bytes at PrepareSceneRendering) per side, with the data probe on.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_grading_optics_shadow_snapshot(size: u32, src: *const c_void) {
+    if CyberpunkVR_OpticsDataProbe.load(Relaxed) == 0 || src.is_null() || size != 928 {
+        return;
+    }
     optics_shadow_snapshot(&Thread::now(), size, src);
 }
 
@@ -462,7 +631,16 @@ pub unsafe extern "C" fn cvr_grading_optics_shadow_snapshot(size: u32, src: *con
 /// Detour_BufUpload.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_grading_buf_upload(idx: u32, size: u32, src: *mut c_void) -> i64 {
-    let forward = rt().forward_buf_upload;
+    let f = rt().forward_buf_upload;
+    unsafe { process_buf_upload(idx, size, src, |i, s, p| f(i, s, p)) }
+}
+
+unsafe fn process_buf_upload<F: FnOnce(u32, u32, *mut c_void) -> i64>(
+    idx: u32,
+    size: u32,
+    src: *mut c_void,
+    forward: F,
+) -> i64 {
     let t = Thread::now();
     let csrc = src as *const c_void;
     cam_block_note(&t, size, csrc);
@@ -472,7 +650,52 @@ pub unsafe extern "C" fn cvr_grading_buf_upload(idx: u32, size: u32, src: *mut c
         let mut centred = Aligned([0u8; AO_BLOCK_MAX]);
         if cvr_ao_centre_write(size, src.cast(), centred.0.as_mut_ptr(), t.side) {
             cvr_ssr_merge_prepare_cone_ao(t.side, centred.0.as_mut_ptr(), size); // the eyes' AO as one wide display
-            return forward(idx, size, centred.0.as_mut_ptr().cast());
+            let ship = if crate::block_rewrites::ao_foveation_active()
+                && crate::upload_registry::registered_cbv_fits(
+                    idx,
+                    crate::block_rewrites::AO_FOVEATED_BYTES,
+                ) {
+                crate::block_rewrites::ao_foveation_extend(centred.0.as_mut_ptr(), size, t.side)
+            } else {
+                size
+            };
+            return forward(idx, ship, centred.0.as_mut_ptr().cast());
+        }
+    }
+    if t.at(RENDER_LIGHT_BUFFERS_NODE_RVA)
+        && size == crate::block_rewrites::LIGHT_BUF_BLOCK_BYTES
+        && crate::block_rewrites::light_buffers_foveation_active()
+        && crate::upload_registry::registered_cbv_fits(
+            idx,
+            crate::block_rewrites::LIGHT_BUF_FOVEATED_BYTES,
+        )
+    {
+        let mut extended = Aligned([0u8; 256]);
+        if let Some(ship) = crate::block_rewrites::light_buffers_foveation_write(
+            size,
+            src.cast(),
+            extended.0.as_mut_ptr(),
+            t.side,
+        ) {
+            return forward(idx, ship, extended.0.as_mut_ptr().cast());
+        }
+    }
+    if t.at(SSR_NODE_RVA)
+        && size == SSR_ENGINE_BLOCK
+        && crate::block_rewrites::ssr_foveation_active()
+        && crate::upload_registry::registered_cbv_fits(
+            idx,
+            crate::block_rewrites::SSR_FOVEATED_BYTES,
+        )
+    {
+        let mut extended = Aligned([0u8; SSR_BLOCK]);
+        if let Some(ship) = crate::block_rewrites::ssr_foveation_write(
+            size,
+            src.cast(),
+            extended.0.as_mut_ptr(),
+            t.side,
+        ) {
+            return forward(idx, ship, extended.0.as_mut_ptr().cast());
         }
     }
     if t.at(HISTOGRAM_UPDATE_NODE_RVA) {
@@ -500,32 +723,36 @@ pub unsafe extern "C" fn cvr_grading_buf_upload(idx: u32, size: u32, src: *mut c
             t.view,
         );
     }
-    if size == MARKER_CAMERA_BYTES || size == MARKER_TEXT_BYTES {
-        let mut scratch = Aligned([0u8; MARKER_SCRATCH_BYTES]);
-        let mut ship = size;
-        if cvr_world_markers_rewrite_constants(
-            size,
-            src.cast(),
-            scratch.0.as_mut_ptr(),
-            &mut ship,
-            t.side,
-            t.view,
-        ) {
-            return forward(idx, ship, scratch.0.as_mut_ptr().cast());
+    if !t.is_scene_geometry_node() {
+        if size == MARKER_CAMERA_BYTES || size == MARKER_TEXT_BYTES {
+            let mut scratch = Aligned([0u8; MARKER_SCRATCH_BYTES]);
+            let mut ship = size;
+            if cvr_world_markers_rewrite_constants(
+                size,
+                src.cast(),
+                scratch.0.as_mut_ptr(),
+                &mut ship,
+                t.side,
+                t.view,
+            ) {
+                return forward(idx, ship, scratch.0.as_mut_ptr().cast());
+            }
+        }
+        if is_hud_composite_size(size) {
+            let mut flat = Aligned([0u8; HUD_COMPOSITE_MAX]);
+            if cvr_flatten_hud_composite(size, src.cast(), flat.0.as_mut_ptr()) {
+                return forward(idx, size, flat.0.as_mut_ptr().cast());
+            }
         }
     }
-    if size == 512 || size == 432 {
-        let mut flat = Aligned([0u8; 512]);
-        if cvr_flatten_hud_composite(size, src.cast(), flat.0.as_mut_ptr()) {
-            return forward(idx, size, flat.0.as_mut_ptr().cast());
-        }
-    }
-    if CyberpunkVR_JitterFix.load(Relaxed) != 0 && !src.is_null() && size == CAM_BLOCK {
+    if CyberpunkVR_JitterFix.load(Relaxed) != 0 && !src.is_null() && is_camera_block_size(size) {
         if t.side == 1 {
             cvr_grading_jitter_capture(csrc);
         } else if t.side == 0 {
-            let mut jittered = [0u8; CAM_BLOCK as usize];
-            if cvr_grading_jitter_apply(csrc, jittered.as_mut_ptr().cast()) {
+            let mut jittered = [0u8; CAM_BLOCK_MAX];
+            if code::read_bytes(src as usize, &mut jittered[..size as usize])
+                && cvr_grading_jitter_apply(csrc, jittered.as_mut_ptr().cast())
+            {
                 return forward(idx, size, jittered.as_mut_ptr().cast());
             }
         }
@@ -562,8 +789,11 @@ pub unsafe extern "C" fn cvr_grading_buf_upload(idx: u32, size: u32, src: *mut c
         if t.side == 1 {
             cvr_grading_cascr_capture(csrc, t.cascade);
         } else {
-            let mut camlent = [0u8; CAM_BLOCK as usize];
-            if cvr_grading_cascr_apply(csrc, camlent.as_mut_ptr().cast(), t.cascade) {
+            let mut camlent = [0u8; CAM_BLOCK_MAX];
+            if size as usize <= CAM_BLOCK_MAX
+                && code::read_bytes(src as usize, &mut camlent[..size as usize])
+                && cvr_grading_cascr_apply(csrc, camlent.as_mut_ptr().cast(), t.cascade)
+            {
                 cvr_grading_cascr_report(false);
                 return forward(idx, size, camlent.as_mut_ptr().cast());
             }
@@ -645,7 +875,7 @@ pub unsafe extern "C" fn cvr_grading_buf_upload(idx: u32, size: u32, src: *mut c
     if (grid || kill)
         && !src.is_null()
         && t.base != 0
-        && size == 848
+        && is_camera_block_size(size)
         && t.rva() as usize == CASCADE_NODE_RVA
     {
         if grid {
@@ -656,8 +886,8 @@ pub unsafe extern "C" fn cvr_grading_buf_upload(idx: u32, size: u32, src: *mut c
             }
         }
         if kill {
-            let mut killed = [0u8; 848];
-            if !code::read_bytes(src as usize, &mut killed) {
+            let mut killed = [0u8; CAM_BLOCK_MAX];
+            if !code::read_bytes(src as usize, &mut killed[..size as usize]) {
                 return forward(idx, size, src);
             }
             let far_away = CyberpunkVR_MaskKillOrigin.load(Relaxed).to_le_bytes();
@@ -796,10 +1026,10 @@ fn log(text: &str) {
 }
 /// The grading block GenerateTonemappingLUT uploads (688 bytes), and its node.
 const GRADE_CB_BYTES: usize = 0x2B0;
-const TONEMAP_LUT_NODE_RVA: u32 = 0xF6_0474;
-/// The SSR raymarch block (the engine's 656 bytes, grown to 704 for the merge).
+const TONEMAP_LUT_NODE_RVA: u32 = 0x358_0B40;
+/// The SSR raymarch block (the engine's 656 bytes, grown to 704 for the merge, 720 for foveation).
 const SSR_ENGINE_BLOCK: u32 = 656;
-const SSR_BLOCK: usize = 704;
+const SSR_BLOCK: usize = 720;
 /// The fields mirrored MAIN -> the second view, one bit of CyberpunkVR_GradeMirrorMask each (bits 17-18: the LUT's
 /// scale and bias; 19-25: the descriptor indices).
 const GRADE_MIRROR_OFF: [usize; 26] = [
@@ -905,16 +1135,22 @@ unsafe fn grade_up_mirror_call(
     r
 }
 
-/// Detour_CbUpload (sub_14041A780): the constant uploader, the same rewrites as the buffer uploader where its blocks
+/// Detour_CbUpload (sub_143901BB0): the constant uploader, the same rewrites as the buffer uploader where its blocks
 /// pass this way, plus the SSR merge's grown block and the grading block's mirror.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i64 {
     let forward = rt().forward_cb_upload;
     let t = Thread::now();
     let csrc = src as *const c_void;
-    if size == 512 || size == 432 {
-        let mut flat = Aligned([0u8; 512]);
+    if !t.is_scene_geometry_node() && is_hud_composite_size(size) {
+        let mut flat = Aligned([0u8; HUD_COMPOSITE_MAX]);
         if cvr_flatten_hud_composite(size, src.cast(), flat.0.as_mut_ptr()) {
+            return forward(size, flat.0.as_mut_ptr().cast());
+        }
+    }
+    if t.at(COMPOSITION_POST_PROCESS_NODE_RVA) && size == HUD_COMPOSITE_TILE_CLASSIFY_BYTES {
+        let mut flat = Aligned([0u8; HUD_COMPOSITE_TILE_CLASSIFY_BYTES as usize]);
+        if cvr_flatten_hud_tile_classify(size, src.cast(), flat.0.as_mut_ptr()) {
             return forward(size, flat.0.as_mut_ptr().cast());
         }
     }
@@ -935,7 +1171,24 @@ pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i
                 grown.0.as_mut_ptr(),
                 &mut ship,
             ) {
+                if node == SSR_NODE_RVA && crate::block_rewrites::ssr_foveation_active() {
+                    ship = crate::block_rewrites::ssr_foveation_extend(
+                        grown.0.as_mut_ptr(),
+                        ship,
+                        t.side,
+                    );
+                }
                 return forward(ship, grown.0.as_mut_ptr().cast());
+            }
+            if node == SSR_NODE_RVA && crate::block_rewrites::ssr_foveation_active() {
+                if let Some(fov_ship) = crate::block_rewrites::ssr_foveation_write(
+                    size,
+                    src.cast(),
+                    grown.0.as_mut_ptr(),
+                    t.side,
+                ) {
+                    return forward(fov_ship, grown.0.as_mut_ptr().cast());
+                }
             }
         }
     }
@@ -944,7 +1197,30 @@ pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i
         let mut centred = Aligned([0u8; AO_BLOCK_MAX]);
         if cvr_ao_centre_write(size, src.cast(), centred.0.as_mut_ptr(), t.side) {
             cvr_ssr_merge_prepare_cone_ao(t.side, centred.0.as_mut_ptr(), size);
-            return forward(size, centred.0.as_mut_ptr().cast());
+            let ship = if crate::block_rewrites::ao_foveation_active() {
+                crate::block_rewrites::ao_foveation_extend(
+                    centred.0.as_mut_ptr(),
+                    size,
+                    t.side,
+                )
+            } else {
+                size
+            };
+            return forward(ship, centred.0.as_mut_ptr().cast());
+        }
+    }
+    if t.at(RENDER_LIGHT_BUFFERS_NODE_RVA)
+        && size == crate::block_rewrites::LIGHT_BUF_BLOCK_BYTES
+        && crate::block_rewrites::light_buffers_foveation_active()
+    {
+        let mut extended = Aligned([0u8; 256]);
+        if let Some(ship) = crate::block_rewrites::light_buffers_foveation_write(
+            size,
+            src.cast(),
+            extended.0.as_mut_ptr(),
+            t.side,
+        ) {
+            return forward(ship, extended.0.as_mut_ptr().cast());
         }
     }
     if t.at(HISTOGRAM_UPDATE_NODE_RVA) {
@@ -979,7 +1255,7 @@ pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i
             return forward(ship, centred.0.as_mut_ptr().cast());
         }
     }
-    if size == MARKER_CAMERA_BYTES || size == MARKER_TEXT_BYTES {
+    if !t.is_scene_geometry_node() && (size == MARKER_CAMERA_BYTES || size == MARKER_TEXT_BYTES) {
         let mut scratch = Aligned([0u8; MARKER_SCRATCH_BYTES]);
         let mut ship = size;
         if cvr_world_markers_rewrite_constants(
@@ -993,12 +1269,14 @@ pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i
             return forward(ship, scratch.0.as_mut_ptr().cast());
         }
     }
-    if CyberpunkVR_JitterFix.load(Relaxed) != 0 && !src.is_null() && size == CAM_BLOCK {
+    if CyberpunkVR_JitterFix.load(Relaxed) != 0 && !src.is_null() && is_camera_block_size(size) {
         if t.side == 1 {
             cvr_grading_jitter_capture(csrc);
         } else if t.side == 0 {
-            let mut jittered = [0u8; CAM_BLOCK as usize];
-            if cvr_grading_jitter_apply(csrc, jittered.as_mut_ptr().cast()) {
+            let mut jittered = [0u8; CAM_BLOCK_MAX];
+            if code::read_bytes(src as usize, &mut jittered[..size as usize])
+                && cvr_grading_jitter_apply(csrc, jittered.as_mut_ptr().cast())
+            {
                 return forward(size, jittered.as_mut_ptr().cast());
             }
         }
@@ -1035,8 +1313,11 @@ pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i
         if t.side == 1 {
             cvr_grading_cascr_capture(csrc, t.cascade);
         } else {
-            let mut camlent = [0u8; CAM_BLOCK as usize];
-            if cvr_grading_cascr_apply(csrc, camlent.as_mut_ptr().cast(), t.cascade) {
+            let mut camlent = [0u8; CAM_BLOCK_MAX];
+            if size as usize <= CAM_BLOCK_MAX
+                && code::read_bytes(src as usize, &mut camlent[..size as usize])
+                && cvr_grading_cascr_apply(csrc, camlent.as_mut_ptr().cast(), t.cascade)
+            {
                 cvr_grading_cascr_report(false);
                 return forward(size, camlent.as_mut_ptr().cast());
             }

@@ -1,17 +1,17 @@
 //! The paired frame's engine hooks (formerly src/Stereo/NativePairedFrame.cpp), behind CVR_STEREO_PAIRED_ROOT:
 //!
-//! - the bounded paired-frame root (0x409DD4): the eye's render-to-texture root suppressed while preparation pairs,
+//! - the bounded paired-frame root (0x343EEE0): the eye's render-to-texture root suppressed while preparation pairs,
 //!   its frame data observed (request 3), every root bracketed for definition tracking;
-//! - the owned paired graph snapshot (0x547CF4): on request, the declared graph copied (from definition tracking's
+//! - the owned paired graph snapshot (0x3515690): on request, the declared graph copied (from definition tracking's
 //!   owned declaration or read from the engine), its paired pass frontier planned and published, the owned graph
 //!   compared (CompareOwnedGraph: the reference order, the CPU frontier's candidate, the whole-pass candidate with its
 //!   shared owner orders and context order proofs), definition tracking told of the match, the graph jobs selected;
-//! - the retained complete native graph jobs (0x32D60C): the queued graph's jobs captured as deferred receipts while
+//! - the retained complete native graph jobs (0x343E2E0): the queued graph's jobs captured as deferred receipts while
 //!   the queue still owns them (at most four pending), selected against the declared graph;
-//! - the exact pre-compiler resource uses (0x3E0330): the pool's resource uses captured for the declared graph before
+//! - the exact pre-compiler resource uses (0x35ABFA0): the pool's resource uses captured for the declared graph before
 //!   the sorting modes compile it, checked compiled after;
-//! - the native proxy preparation inputs (0x33020C): the gather bracketed for preparation with its eye;
-//! - the bounded CPU preparation schedule (0x8EA1C8): the graph's preparation schedule planned (cached by source) and,
+//! - the native proxy preparation inputs (0x34FEC70): the gather bracketed for preparation with its eye;
+//! - the bounded CPU preparation schedule (0x343E0F0): the graph's preparation schedule planned (cached by source) and,
 //!   in mode 2, the native dependency creation run over its job graph shadow.
 //!
 //! Each detour is registered here with its code contract (paired_frame_code.rs); the return addresses the C++ took
@@ -160,7 +160,7 @@ fn owned_snapshot(graph: &OwnedGraph) -> Snapshot {
 /// The engine's reference sort over an owned graph (under SEH).
 fn native_sort(graph: *mut u8) -> bool {
     // SAFETY: the engine's sort over our constructed graph header; a fault is caught.
-    unsafe { cvr_engine::code::guarded_call4((base() + 0x8E9B28) as usize, graph.cast(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()) }.is_some()
+    unsafe { cvr_engine::code::guarded_call4((base() + 0x35153A0) as usize, graph.cast(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()) }.is_some()
 }
 fn owned(graph: &mut OwnedGraph, source: &Snapshot, edges: [Edges; 2]) -> bool {
     graph.create(&source.nodes, &source.edges, source.failure, edges) && native_sort(graph.sortable_data()) && graph.validate_compiled()
@@ -324,7 +324,7 @@ extern "C" fn poll_owned_graph_jobs() {
     }
 }
 
-// ---- the paired-frame root (0x409DD4)
+// ---- the paired-frame root (0x343EEE0)
 static mut ROOT: usize = 0;
 /// Observe: the root's frame data, once per row (16).
 fn observe(data: u64, caller: u64) {
@@ -407,7 +407,7 @@ extern "C" fn root_hook(renderer: *mut c_void, context: *mut c_void) -> usize {
     result
 }
 
-// ---- the owned paired graph snapshot (0x547CF4)
+// ---- the owned paired graph snapshot (0x3515690)
 static mut DECLARE: usize = 0;
 extern "C" fn graph_compatible() -> bool {
     env_paired_root() && crate::paired_frame_code::cvr_npf_code(1, base())
@@ -789,7 +789,7 @@ fn capture_graph(c: &mut Capture, graph: u64, context: u64, declaration: u64) {
     select_graph_jobs(&mut j, c);
 }
 
-// ---- the retained complete native graph jobs (0x32D60C)
+// ---- the retained complete native graph jobs (0x343E2E0)
 static mut QUEUE: usize = 0;
 extern "C" fn graph_jobs_compatible() -> bool {
     if !env_paired_root() {
@@ -916,7 +916,7 @@ extern "C" fn queue_hook(owner: *mut c_void, graph: *mut c_void, groups: *mut c_
     result
 }
 
-// ---- the exact pre-compiler resource uses (0x3E0330)
+// ---- the exact pre-compiler resource uses (0x35ABFA0)
 static mut POOL: usize = 0;
 extern "C" fn resource_uses_compatible() -> bool {
     if !env_paired_root() {
@@ -1012,7 +1012,7 @@ extern "C" fn compile_pool_hook(pool: *mut c_void, mode: u8, job: *mut c_void) -
     result
 }
 
-// ---- the native proxy preparation inputs (0x33020C)
+// ---- the native proxy preparation inputs (0x34FEC70)
 static mut PROXY: usize = 0;
 extern "C" fn proxy_gather_compatible() -> bool {
     env_paired_root() && crate::paired_frame_code::cvr_npf_code(5, base())
@@ -1042,9 +1042,9 @@ extern "C" fn proxy_gather_hook(context: *mut c_void, range: *mut c_void) -> usi
     result
 }
 
-// ---- the bounded CPU preparation schedule (0x8EA1C8)
+// ---- the bounded CPU preparation schedule (0x343E0F0)
 static mut DEPENDENCIES: usize = 0;
-/// JobGraph: the shadow 0x8EA1C8 reads synchronously to create native job-group dependencies (0x32D60C still gets
+/// JobGraph: the shadow 0x343E0F0 reads synchronously to create native job-group dependencies (0x343E2E0 still gets
 /// the untouched original graph; never used with graph mutation, sorting or execution).
 #[repr(C, align(8))]
 struct JobHeader([u8; 0x70]);
@@ -1254,12 +1254,12 @@ pub unsafe extern "C-unwind" fn cvr_npf_attach() {
     use cvr_engine::detours::register;
     let none = core::ptr::null_mut();
     let detour = |f: usize| f as *mut c_void;
-    register("[single-pass] bounded paired-frame root", 0x409DD4, detour(root_hook as *const () as usize), addr_of_mut!(ROOT).cast(), Some(root_compatible), none);
-    register("[single-pass] owned paired graph snapshot", 0x547CF4, detour(graph_hook as *const () as usize), addr_of_mut!(DECLARE).cast(), Some(graph_compatible), none);
-    register("[single-pass] retain complete native graph jobs", 0x32D60C, detour(queue_hook as *const () as usize), addr_of_mut!(QUEUE).cast(), Some(graph_jobs_compatible), none);
-    register("[single-pass] exact pre-compiler resource uses", 0x3E0330, detour(compile_pool_hook as *const () as usize), addr_of_mut!(POOL).cast(), Some(resource_uses_compatible), none);
-    register("[single-pass] native proxy preparation inputs", 0x33020C, detour(proxy_gather_hook as *const () as usize), addr_of_mut!(PROXY).cast(), Some(proxy_gather_compatible), none);
-    register("[single-pass] bounded CPU preparation schedule", 0x8EA1C8, detour(dependencies_hook as *const () as usize), addr_of_mut!(DEPENDENCIES).cast(), Some(schedule_compatible), none);
+    register("[single-pass] bounded paired-frame root", 0x343EEE0, detour(root_hook as *const () as usize), addr_of_mut!(ROOT).cast(), Some(root_compatible), none);
+    register("[single-pass] owned paired graph snapshot", 0x3515690, detour(graph_hook as *const () as usize), addr_of_mut!(DECLARE).cast(), Some(graph_compatible), none);
+    register("[single-pass] retain complete native graph jobs", 0x343E2E0, detour(queue_hook as *const () as usize), addr_of_mut!(QUEUE).cast(), Some(graph_jobs_compatible), none);
+    register("[single-pass] exact pre-compiler resource uses", 0x35ABFA0, detour(compile_pool_hook as *const () as usize), addr_of_mut!(POOL).cast(), Some(resource_uses_compatible), none);
+    register("[single-pass] native proxy preparation inputs", 0x34FEC70, detour(proxy_gather_hook as *const () as usize), addr_of_mut!(PROXY).cast(), Some(proxy_gather_compatible), none);
+    register("[single-pass] bounded CPU preparation schedule", 0x343E0F0, detour(dependencies_hook as *const () as usize), addr_of_mut!(DEPENDENCIES).cast(), Some(schedule_compatible), none);
 }
 /// preparation::PrepareGraphJobCodeGuards: the graph jobs' code contract cached before any detour is live.
 #[no_mangle]

@@ -93,7 +93,7 @@ original!(cvr_timeline_world_tick_original);
 original!(cvr_timeline_counter_wait_original);
 original!(cvr_timeline_run_job_original);
 
-/// scene wait sub_1405D3CF0.
+/// scene wait sub_1434B14E0.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_timeline_scene_wait(scene: *mut c_void) -> usize {
     let f: unsafe extern "C" fn(*mut c_void) -> usize = core::mem::transmute(cvr_timeline_scene_wait_original);
@@ -105,7 +105,7 @@ pub unsafe extern "C" fn cvr_timeline_scene_wait(scene: *mut c_void) -> usize {
     add(t0, now(), 0, 6, 0);
     r
 }
-/// frame submit sub_1403D6D84.
+/// frame submit sub_1434B03C0.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_timeline_frame_submit(scene: *mut c_void, frame: *mut c_void, flag: i8) -> usize {
     let f: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) -> usize = core::mem::transmute(cvr_timeline_frame_submit_original);
@@ -117,7 +117,7 @@ pub unsafe extern "C" fn cvr_timeline_frame_submit(scene: *mut c_void, frame: *m
     add(t0, now(), 0, 7, 0);
     r
 }
-/// view flush sub_1403D7030.
+/// view flush sub_1434B0910.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_timeline_view_flush(scene: *mut c_void, view: *mut i64) -> usize {
     let f: unsafe extern "C" fn(*mut c_void, *mut i64) -> usize = core::mem::transmute(cvr_timeline_view_flush_original);
@@ -130,7 +130,7 @@ pub unsafe extern "C" fn cvr_timeline_view_flush(scene: *mut c_void, view: *mut 
     add(t0, now(), tag, 8, 0);
     r
 }
-/// view job sub_140B60324.
+/// view job sub_1434CDA50.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_timeline_view_job(view: *mut i64, job: *mut c_void) -> *mut c_void {
     let f: unsafe extern "C" fn(*mut i64, *mut c_void) -> *mut c_void = core::mem::transmute(cvr_timeline_view_job_original);
@@ -143,7 +143,7 @@ pub unsafe extern "C" fn cvr_timeline_view_job(view: *mut i64, job: *mut c_void)
     add(t0, now(), tag, 9, 0);
     r
 }
-/// game frame sub_1405D48F0.
+/// game frame sub_143730C50.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_timeline_game_frame(game: *mut c_void, dt: f32, frame: *mut u32, extra: *mut c_void) -> i8 {
     let f: unsafe extern "C" fn(*mut c_void, f32, *mut u32, *mut c_void) -> i8 = core::mem::transmute(cvr_timeline_game_frame_original);
@@ -164,7 +164,7 @@ pub unsafe extern "C" fn cvr_timeline_game_frame(game: *mut c_void, dt: f32, fra
     }
     r
 }
-/// RenderFrameTick job sub_1404F2170.
+/// RenderFrameTick job sub_1434CDEC0.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_timeline_frame_tick(data: *mut u8, job: *mut c_void) -> usize {
     let f: unsafe extern "C" fn(*mut u8, *mut c_void) -> usize = core::mem::transmute(cvr_timeline_frame_tick_original);
@@ -176,20 +176,19 @@ pub unsafe extern "C" fn cvr_timeline_frame_tick(data: *mut u8, job: *mut c_void
     add(t0, now(), 0, 11, 0);
     r
 }
-/// sub-scene job sub_140B243B8.
+/// sub-scene job sub_1434CE260 (2 args in 2.51: job payload & task ctx).
 #[no_mangle]
-pub unsafe extern "C" fn cvr_timeline_sub_scene(scene: *mut c_void, prio: u8, after: *mut i64, done: *mut i64, view: *mut i64) -> usize {
-    let f: unsafe extern "C" fn(*mut c_void, u8, *mut i64, *mut i64, *mut i64) -> usize = core::mem::transmute(cvr_timeline_sub_scene_original);
+pub unsafe extern "C" fn cvr_timeline_sub_scene(payload: *mut i64, task: *mut c_void) -> usize {
+    let f: unsafe extern "C" fn(*mut i64, *mut c_void) -> usize = core::mem::transmute(cvr_timeline_sub_scene_original);
     if !on() {
-        return f(scene, prio, after, done, view);
+        return f(payload, task);
     }
-    let tag = view_tag(view_of(view));
     let t0 = now();
-    let r = f(scene, prio, after, done, view);
-    add(t0, now(), tag, 12, 0);
+    let r = f(payload, task);
+    add(t0, now(), 0, 12, 0);
     r
 }
-/// sub-scene list sub_140B2428C.
+/// sub-scene list sub_1434AECA0.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_timeline_sub_scene_list(scene: *mut c_void, group: *mut c_void, list: *mut u8) -> usize {
     let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u8) -> usize = core::mem::transmute(cvr_timeline_sub_scene_list_original);
@@ -201,7 +200,7 @@ pub unsafe extern "C" fn cvr_timeline_sub_scene_list(scene: *mut c_void, group: 
     add(t0, now(), 0, 13, 0);
     r
 }
-/// world tick sub_14069C788.
+/// world tick sub_1436E1710.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_timeline_world_tick(world: *mut c_void, a2: *mut c_void, a3: *mut c_void) -> usize {
     let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> usize = core::mem::transmute(cvr_timeline_world_tick_original);
@@ -213,24 +212,42 @@ pub unsafe extern "C" fn cvr_timeline_world_tick(world: *mut c_void, a2: *mut c_
     add(t0, now(), 0, 14, 0);
     r
 }
-unsafe extern "C" fn counter_wait(counter: *mut c_void, return_address: usize) -> usize {
-    let f: unsafe extern "C" fn(*mut c_void) -> usize = core::mem::transmute(cvr_timeline_counter_wait_original);
+unsafe extern "C" fn counter_wait(
+    dispatcher: usize,
+    counter: *mut c_void,
+    a3: u8,
+    a4: i32,
+    a5: u8,
+    return_address: usize,
+) -> usize {
+    let f: unsafe extern "C" fn(usize, *mut c_void, u8, i32, u8) -> usize =
+        core::mem::transmute(cvr_timeline_counter_wait_original);
     if !on() || !IN_GAME_FRAME.get() {
-        return f(counter);
+        return f(dispatcher, counter, a3, a4, a5);
     }
     let t0 = now();
-    let r = f(counter);
+    let r = f(dispatcher, counter, a3, a4, a5);
     let t1 = now();
     if t1 - t0 > 0 {
         add(t0, t1, return_address.wrapping_sub(exe_base()) as u32, 15, 0);
     }
     r
 }
-/// counter wait sub_1405D3CFC: its return address handed on as a second argument.
+/// counter wait sub_143810460 (5 args in 2.51): forwards all 5 args plus caller return address as arg 6.
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn cvr_timeline_counter_wait() {
-    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {body}", body = sym counter_wait);
+    core::arch::naked_asm!(
+        "sub rsp, 0x38",
+        "movzx eax, byte ptr [rsp + 0x60]",
+        "mov [rsp + 0x20], eax",
+        "mov rax, [rsp + 0x38]",
+        "mov [rsp + 0x28], rax",
+        "call {body}",
+        "add rsp, 0x38",
+        "ret",
+        body = sym counter_wait,
+    );
 }
 
 /// A job name's RVA in the image, or 0xFFFFFFFF.
@@ -259,7 +276,7 @@ unsafe extern "C" fn job_run(data: *mut c_void, name_arg: *mut c_void, f: unsafe
         name_rva(*(name_arg as *const *const u8)),
     );
 }
-/// game-thread job run sub_14026E094.
+/// game-thread job run sub_14380FB40.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_timeline_run_job(dispatcher: usize, job: *mut usize, a3: i32, priority: u8, a5: usize, a6: usize) -> usize {
     let f: unsafe extern "C" fn(usize, *mut usize, i32, u8, usize, usize) -> usize = core::mem::transmute(cvr_timeline_run_job_original);

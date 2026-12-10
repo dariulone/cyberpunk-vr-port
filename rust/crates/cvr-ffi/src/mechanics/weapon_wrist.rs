@@ -565,15 +565,7 @@ fn measure_barrel_vs_bare(wpn: &Handle, side: usize) -> Option<[f32; 3]> {
         return None;
     }
     let bare = cvr_rig::vrik::weapon_wrist::bare_gun_world(side)?;
-    #[repr(C)]
-    struct WorldTransform([u32; 8]);
-    // SAFETY: live WeaponObject on main thread.
-    let f = unsafe { crate::script_call::find_function(wpn.instance, "GetMuzzleSlotWorldTransform", 0) }?;
-    let mut xf = WorldTransform([0; 8]);
-    if !unsafe { crate::script_call::invoke_into(wpn.instance, f, &[], (&mut xf as *mut WorldTransform).cast()) } {
-        return None;
-    }
-    let mq = [4, 5, 6, 7].map(|i| f32::from_bits(xf.0[i]));
+    let (_, mq) = super::weapon::muzzle_world_pose(wpn)?;
     let n2 = mq[0] * mq[0] + mq[1] * mq[1] + mq[2] * mq[2] + mq[3] * mq[3];
     if !n2.is_finite() || n2 < 0.5 {
         return None;

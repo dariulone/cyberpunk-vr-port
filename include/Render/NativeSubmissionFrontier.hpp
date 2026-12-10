@@ -20,7 +20,7 @@ namespace detail {
 // 2.5: sub_1422701F0 replaces 2.31 sub_14058DC98 (rewritten, not re-audited: its Contract row never matches).
 inline constexpr uint32_t HookRva=0x22701F0,CallerReturn=0x65607B;
 inline constexpr uint32_t MaxRanges=64,MaxSlots=256,MaxContexts=128,MaxRows=4096,MaxSubmitLists=256;
-inline constexpr uint64_t RendererRva=0x3BBCAE8,RegistryRva=0x3BCDCA8;
+inline constexpr uint64_t RendererRva=0x4FC2BE0,RegistryRva=0x4FD3DB8;
 using ReadMemory=bool(*)(void*,uint64_t,void*,size_t);
 enum class Failure:uint32_t {None,Arguments,Caller,Renderer,Header,Bounds,Read,Changed,Registry,ContextId,Context,Code,Install,Capacity,Exception};
 enum class MatchKind:uint32_t {UnknownList,Matched,MatchedUnknownGraph,MissingToken,RejectedToken,Replay,Ambiguous};
@@ -61,8 +61,8 @@ struct Range {
     uint64_t header{},table{},registry{};uint32_t begin{},end{},mode{};std::vector<Slot> slots;
 };
 inline constexpr std::array<native_recording::detail::Code,3> Contract{{
-    {HookRva,0x84,0x0000000000000000ull},{0x655FAC,242,0x2FCB059521D7B173ull},
-    {0x3E7DA0,73,0x3C36DA23B8209163ull}
+    {HookRva,0x84,0x0000000000000000ull},{0x33F2130,242,0x2FCB059521D7B173ull},
+    {0x3516050,73,0x3C36DA23B8209163ull}
 }};
 #if CVR_RUST_VRIK
 inline bool Read(ReadMemory read,void* user,uint64_t address,void* out,size_t bytes){return cvr_sf_read(read,user,address,false,0,out,bytes);}

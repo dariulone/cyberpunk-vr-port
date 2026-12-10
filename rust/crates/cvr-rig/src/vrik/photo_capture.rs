@@ -2,7 +2,7 @@
 //! tools/photo_capture_tests): a Photo Mode capture is taken at the size the VR view renders at, and its readback is not
 //! clamped to 3840x2160 when it is exactly that size.
 //!
-//! IN 2.5 A CAPTURE RENDERS ONLY ONCE ITS VIEW HAS THE CAPTURE'S SIZE: the view producer (sub_1403D6EB0) compares the
+//! IN 2.5 A CAPTURE RENDERS ONLY ONCE ITS VIEW HAS THE CAPTURE'S SIZE: the view producer (sub_140E2F330) compares the
 //! size query's answer with its frame's size and, while they differ, asks the viewport to resize and renders nothing.
 //! The VR view keeps its own size, so a photo at the game's size (1920x1080 for mode 7) never rendered: no frame was
 //! presented again and the photo's file stayed empty -- the game locked on "take a photo" (2026-11-30). The producer is
@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use cvr_engine::addresses::rva::VIEW_PRODUCER_RVA;
 use cvr_engine::code::{find_pattern, image_base, read, read_bytes};
 use cvr_engine::hooks::{install_chain, Detour};
-use cvr_engine::trampoline::{allocate, patch_jump, Code};
+use cvr_engine::trampoline::{allocate, patch_bytes, patch_jump, write_code, Code};
 
 #[allow(non_upper_case_globals)]
 extern "C" {
@@ -44,15 +44,23 @@ extern "system" {
 #[no_mangle]
 pub static mut CvrPhotoClampOriginal: usize = 0;
 #[no_mangle]
+pub static mut CvrPhotoClampSkipTarget: usize = 0;
+#[no_mangle]
 pub static mut CvrPhotoSizeOriginal: *mut c_void = core::ptr::null_mut();
 static mut VIEW_PRODUCER_ORIGINAL: *mut c_void = core::ptr::null_mut();
 
 /// The capture's type (+1C4): the savegame screenshot (3) takes its own path, at the queried size and without a resize.
 const SAVEGAME_REQUEST: u32 = 3;
-/// The readback's call of the clamp returns here.
-const READBACK_CLAMP_RETURN: usize = 0x20B5BE2;
-const CLAMP_RVA: usize = 0x27FEB44;
-const VIEW_PRODUCER_BYTES: &str = "48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57";
+/// 2.51: capture size query and inlined readback clamp (`cmp r12d, 0F00h; ja +9`) inside sub_140E2F330.
+const SIZE_QUERY_RVA: usize = 0xE321C0;
+const SIZE_QUERY_BYTES: [u8; 19] = [
+    0x80, 0xB9, 0xC0, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x84, 0x6E, 0x01, 0x00, 0x00, 0x8B, 0x81, 0x10, 0x02, 0x00, 0x00,
+];
+const CLAMP_SITE_RVA: usize = 0xE30810;
+const CLAMP_SITE_BYTES: [u8; 9] = [0x41, 0x81, 0xFC, 0x00, 0x0F, 0x00, 0x00, 0x77, 0x09];
+const CLAMP_BODY_RVA: usize = 0xE30822;
+const CLAMP_SKIP_RVA: usize = 0xE30860;
+const VIEW_PRODUCER_BYTES: &str = "48 89 5C 24 10 4C 89 44 24 18 55 56 57 41 54 41 55 41 56 41 57 48 8D AC";
 
 thread_local! {
     /// The frame size of the view the producer on this thread is rendering ([0, 0] outside it).
@@ -64,7 +72,7 @@ fn diagnostics() -> bool {
     unsafe { CyberpunkVR_RuntimeDiagnostics != 0 }
 }
 
-/// The view producer sub_1403D6EB0 (viewport, frame, context): the frame's size (its first two words) noted for the
+/// The view producer sub_140E2F330 (viewport, frame, context): the frame's size (its first two words) noted for the
 /// size query and the readback's clamp it calls.
 unsafe extern "C" fn view_producer(viewport: usize, frame: usize, context: usize) -> u64 {
     // SAFETY: the trampoline the install wrote, called with the engine's own arguments.
@@ -122,42 +130,38 @@ pub unsafe extern "C" fn CvrPhotoSizePolicy(capture: usize, size: *mut [u32; 2],
     }
 }
 
-/// The size query detoured, the readback's clamp call pointed at a relay to the clamp thunk.
+/// The size query detoured, the 2.51 inlined readback clamp (`cmp r12d, 0F00h; ja +9` at exe+0xE30810) patched to a
+/// relay into the clamp thunk.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_hook_photo_mode_capture_install() -> bool {
-    let pattern = b"\x48\x83\xEC\x28\x80\xB9\xC0\x01\x00\x00\x00\x4C\x8B\xCA\x74\x2B\x8B\x89\x10";
-    let Some(target) = find_pattern("Cyberpunk2077.exe", pattern, &[b'x'; 19]) else {
-        return false;
-    };
     let base = image_base();
-    let clamp = base + CLAMP_RVA;
-    let call = base + READBACK_CLAMP_RETURN - 5;
-    let mut clamp_bytes = [0u8; 16];
-    let mut call_bytes = [0u8; 5];
-    if !read_bytes(clamp, &mut clamp_bytes) || !read_bytes(call, &mut call_bytes) {
+    if base == 0 {
         return false;
     }
-    let displacement = i32::from_le_bytes([call_bytes[1], call_bytes[2], call_bytes[3], call_bytes[4]]);
-    if &clamp_bytes != b"\x81\x39\x00\x0F\x00\x00\x77\x08\x81\x3A\x70\x08\x00\x00\x76\x50"
-        || call_bytes[0] != 0xE8
-        || (base + READBACK_CLAMP_RETURN) as i64 + displacement as i64 != clamp as i64
-    {
+    let target = base + SIZE_QUERY_RVA;
+    let mut size_bytes = [0u8; 19];
+    if !read_bytes(target, &mut size_bytes) || size_bytes != SIZE_QUERY_BYTES {
         return false;
     }
-    let Some(relay) = allocate(call, 14) else { return false };
-    let relative = relay as i64 - (call as i64 + 5);
+    let site = base + CLAMP_SITE_RVA;
+    let mut site_bytes = [0u8; 9];
+    if !read_bytes(site, &mut site_bytes) || site_bytes != CLAMP_SITE_BYTES {
+        return false;
+    }
+    let Some(relay) = allocate(site, 14) else { return false };
+    let relative = relay as i64 - (site as i64 + 5);
     if relative < i32::MIN as i64 || relative > i32::MAX as i64 {
         return false;
     }
     let mut jump = [0u8; 14];
     jump[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
     jump[6..].copy_from_slice(&(CvrPhotoClampDetour as *const () as u64).to_le_bytes());
-    core::ptr::copy_nonoverlapping(jump.as_ptr(), relay as *mut u8, jump.len());
-    FlushInstructionCache(GetCurrentProcess(), relay as *const c_void, 14);
-    CvrPhotoClampOriginal = clamp;
+    write_code(relay, &jump);
+    CvrPhotoClampOriginal = base + CLAMP_BODY_RVA;
+    CvrPhotoClampSkipTarget = base + CLAMP_SKIP_RVA;
     let detours = [
         Detour {
-            name: "capture size query sub_1420B5AE0",
+            name: "capture size query sub_140E321C0",
             target,
             absolute: true,
             detour: CvrPhotoSizeDetour as *const c_void,
@@ -165,7 +169,7 @@ pub unsafe extern "C" fn cvr_hook_photo_mode_capture_install() -> bool {
             expect: None,
         },
         Detour {
-            name: "view producer sub_1403D6EB0",
+            name: "view producer sub_140E2F330",
             target: VIEW_PRODUCER_RVA,
             absolute: false,
             detour: view_producer as *const c_void,
@@ -176,24 +180,13 @@ pub unsafe extern "C" fn cvr_hook_photo_mode_capture_install() -> bool {
     if install_chain("photo-mode-capture", &detours).is_err() {
         return false;
     }
-    let mut after = [0xE8u8, 0, 0, 0, 0];
-    after[1..].copy_from_slice(&(relative as i32).to_le_bytes());
-    let mut protection = 0u32;
-    if VirtualProtect(call as *mut c_void, 5, 0x40, &mut protection) == 0 {
+    let mut after = [0xE8u8, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90];
+    after[1..5].copy_from_slice(&(relative as i32).to_le_bytes());
+    if !patch_bytes(site, &after) {
         cvr_engine::hooks::uninstall_chain("photo-mode-capture");
         return false;
     }
-    core::ptr::copy_nonoverlapping(after.as_ptr(), call as *mut u8, 5);
-    let mut ignored = 0u32;
-    if VirtualProtect(call as *mut c_void, 5, protection, &mut ignored) == 0 {
-        core::ptr::copy_nonoverlapping(call_bytes.as_ptr(), call as *mut u8, 5);
-        VirtualProtect(call as *mut c_void, 5, protection, &mut ignored);
-        FlushInstructionCache(GetCurrentProcess(), call as *const c_void, 5);
-        cvr_engine::hooks::uninstall_chain("photo-mode-capture");
-        return false;
-    }
-    FlushInstructionCache(GetCurrentProcess(), call as *const c_void, 5);
-    super::env::log("[photo-capture] captures at the view's size, readback-only clamp call installed; native UI clamp untouched\n");
+    super::env::log("[photo-capture] captures at the view's size, readback-only clamp installed (2.51); native UI clamp untouched\n");
     true
 }
 

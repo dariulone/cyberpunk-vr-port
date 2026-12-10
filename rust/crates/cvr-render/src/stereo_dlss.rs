@@ -64,6 +64,8 @@ extern "C" {
     static CyberpunkVR_DebugVrcamRenderH: AtomicU32;
     /// Hooks/DlssRes (rust/crates/cvr-rig/src/vrik/dlss_res.rs): the size log.
     fn OnDLSSResCallback(dlss: *mut c_void);
+    /// Hooks/Reflex (rust/crates/cvr-rig/src/vrik/reflex_hook.rs): hook 2.51 global slReflexSetOptions slot once resolved.
+    fn cvr_reflex_ensure_slot_hooked(exe: usize);
 }
 fn diagnostics() -> bool {
     // SAFETY: an export of the C++ half.
@@ -77,7 +79,7 @@ fn set_f32(a: &AtomicU32, v: f32) {
 }
 
 // Offsets (include/Stereo/StereoInternal.hpp, EngineRvas.hpp).
-const RENDERER_GLOBAL_RVA: usize = 0x3BBCAE8;
+const RENDERER_GLOBAL_RVA: usize = 0x4FC2BE0;
 const OFF_VIEWSTATE: usize = 0x4658;
 const DLSS_FLAGSET_OFF: usize = 0x25B8;
 const DLSS_EVAL_FLAG_BIT: u64 = 1 << 6;
@@ -181,7 +183,7 @@ unsafe fn is_main_view(view: usize) -> Option<bool> {
     Some(read::<f32>(view + 0x98)? > 1.3)
 }
 
-// ---- the camera writer (sub_1407EE0BC, SetStreamlineConstants)
+// ---- the camera writer (sub_1433ED590, SetStreamlineConstants)
 
 /// MAIN identity, step 2: this writer is the only place that sees the view OBJECT and the view CTX for the same view,
 /// so it is where the object recorded from MAIN-only nodes becomes a ctx every other hook compares against. Re-pinned
@@ -359,7 +361,7 @@ unsafe fn sl_constants_inner(a1: *mut c_void, a2: *mut c_void, a3: *mut c_void) 
     result
 }
 
-// ---- the DLSS constants driver (sub_1407EEA54 -> slSetConstants)
+// ---- the DLSS constants driver (sub_1434A6EE0 -> slSetConstants)
 
 /// The constants driver (Detour_DlssConst): under the engine's DLSS lock; whether it uploaded the scope's constants
 /// for this frame noted after it.
@@ -403,16 +405,19 @@ unsafe fn dlss_const_inner(a1: *mut c_void, a2: u32) -> i64 {
         crate::framegen_inputs::cvr_framegen_record_native_camera(a1, (rt().node_view)());
     }
     crate::scope_dlss::before_constants(a);
+    let exe = *rt().exe_base;
+    cvr_reflex_ensure_slot_hooked(exe);
     let original: unsafe extern "C" fn(*mut c_void, u32) -> i64 =
         core::mem::transmute(cvr_stereo_dlss_originals[1].load(Acquire));
     let result = original(a1, a2);
+    cvr_reflex_ensure_slot_hooked(exe);
     if flipped {
         let _ = write(a + DLSS_VP_OFF, saved);
     }
     result
 }
 
-// ---- the DLSS tag and evaluate driver (sub_14228F210)
+// ---- the DLSS tag and evaluate driver (sub_1434A79E0)
 
 /// VRCAM's own copy of the driver's changed-detection cache (one shared DLSS state otherwise recreates the feature
 /// every frame: white flicker).
@@ -453,6 +458,8 @@ pub unsafe extern "C" fn cvr_stereo_dlss_eval(
     a13: i32,
     a14: i32,
 ) {
+    let exe = *rt().exe_base;
+    crate::scope_dlss::ensure_rr_slot_hooked(exe);
     let guard = crate::scope_dlss::Guard::new();
     let obj = crate::scope_dlss::scope_object(a2 as usize, *OPTICS_FEED, |s| sl_view_obj(s));
     let scope = crate::scope_dlss::evaluate(&guard, a1 as usize, obj, || {
@@ -462,6 +469,7 @@ pub unsafe extern "C" fn cvr_stereo_dlss_eval(
     if !scope {
         dlss_eval_inner(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
     }
+    crate::scope_dlss::ensure_rr_slot_hooked(exe);
 }
 #[allow(clippy::too_many_arguments)]
 unsafe fn dlss_eval_inner(
@@ -531,7 +539,7 @@ unsafe fn dlss_eval_inner(
     }
 }
 
-// ---- the ApplyDLSS node (sub_14077E4C8)
+// ---- the ApplyDLSS node (sub_1433EE3E0)
 
 /// Whether MAIN's ApplyDLSS had the DLSS evaluate flag (the game actually upscaling): VRCAM only mirrors it then.
 static MAIN_DLSS_FLAG: AtomicBool = AtomicBool::new(false);
@@ -570,7 +578,7 @@ pub unsafe extern "C" fn cvr_stereo_apply_dlss(a1: *mut c_void, a2: *mut c_void)
     original(a1, a2)
 }
 
-// ---- the render-resolution scaler (sub_140425054): a1 == &view[0x34]
+// ---- the render-resolution scaler (sub_143463A80): a1 == &view[0x34]
 
 /// VRCAM UPSCALES instead of running DLAA: the master DLSS flag set early (so the original scales and the pass
 /// viewports take the dynamic-res path), build flag 65 cleared (the graph built like MAIN's), MAIN's group flags

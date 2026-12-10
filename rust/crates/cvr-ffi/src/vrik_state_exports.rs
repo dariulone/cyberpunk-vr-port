@@ -162,7 +162,7 @@ pub static mut g_RigPose: [[[f32; 7]; 20]; 3] = [[[0.0; 7]; 20]; 3];
 #[no_mangle]
 pub static mut g_RigPoseHave: [i32; 3] = [0; 3];
 #[no_mangle]
-pub static mut g_RigSigN: i32 = 0;
+pub static g_RigSigN: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 #[no_mangle]
 pub static mut g_RigSigWhich: [i32; 128] = [0; 128];
 #[no_mangle]

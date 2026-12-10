@@ -250,13 +250,18 @@ impl Renderer {
     }
 }
 
+#[cfg(test)]
 unsafe fn barrier(
     list: &ID3D12GraphicsCommandList,
     resource: &ID3D12Resource,
     a: D3D12_RESOURCE_STATES,
     b: D3D12_RESOURCE_STATES,
 ) {
-    let v = D3D12_RESOURCE_BARRIER {
+    list.ResourceBarrier(&[transition(resource, a, b)]);
+}
+/// A whole-resource transition (no reference taken).
+unsafe fn transition(resource: &ID3D12Resource, a: D3D12_RESOURCE_STATES, b: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -267,8 +272,7 @@ unsafe fn barrier(
                 StateAfter: b,
             }),
         },
-    };
-    list.ResourceBarrier(&[v]);
+    }
 }
 
 #[no_mangle]
@@ -520,6 +524,12 @@ pub unsafe extern "C" fn cvr_gpu_stereo_depth_record(
     list.SetDescriptorHeaps(&[Some(heap.clone())]);
     list.SetComputeRootSignature(&root);
     list.SetPipelineState(&pso);
+    let outputs: [ID3D12Resource; 2] = core::array::from_fn(|e| r.p.slots[slot].output[e].clone().expect("made above"));
+    let targets: [&ID3D12Resource; 2] = core::array::from_fn(|e| destinations[e].expect("checked"));
+    // One destination for both eyes is transitioned once (a doubled transition in one call is invalid).
+    let shared = targets[0].as_raw() == targets[1].as_raw();
+    let targets = &targets[..if shared { 1 } else { 2 }];
+    list.ResourceBarrier(&[transition(&outputs[0], COPY, UAV), transition(&outputs[1], COPY, UAV)]);
     for (e, eye) in eyes.iter().enumerate() {
         #[repr(C)]
         struct Constants {
@@ -558,21 +568,17 @@ pub unsafe extern "C" fn cvr_gpu_stereo_depth_record(
         };
         let mut gpu = heap.GetGPUDescriptorHandleForHeapStart();
         gpu.ptr += (3 * e * step) as u64;
-        let output = r.p.slots[slot].output[e].clone().expect("made above");
-        let destination = destinations[e].expect("checked");
-        barrier(list, &output, COPY, UAV);
         list.SetComputeRootDescriptorTable(0, gpu);
         list.SetComputeRoot32BitConstants(1, 12, (&constants as *const Constants).cast(), 0);
         list.Dispatch(eye.width.div_ceil(8), eye.height.div_ceil(8), 1);
-        barrier(list, &output, UAV, COPY);
-        barrier(
-            list,
-            destination,
-            D3D12_RESOURCE_STATE_DEPTH_WRITE,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-        );
+    }
+    let mut to_copy = vec![transition(&outputs[0], UAV, COPY), transition(&outputs[1], UAV, COPY)];
+    to_copy.extend(targets.iter().map(|t| transition(t, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_DEST)));
+    list.ResourceBarrier(&to_copy);
+    for e in 0..2 {
+        let (output, destination) = (&outputs[e], destinations[e].expect("checked"));
         let from = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: core::mem::transmute_copy(&output),
+            pResource: core::mem::transmute_copy(output),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 SubresourceIndex: 0,
@@ -586,13 +592,9 @@ pub unsafe extern "C" fn cvr_gpu_stereo_depth_record(
             },
         };
         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-        barrier(
-            list,
-            destination,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_DEPTH_WRITE,
-        );
     }
+    let back: Vec<_> = targets.iter().map(|t| transition(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_DEPTH_WRITE)).collect();
+    list.ResourceBarrier(&back);
     true
 }
 

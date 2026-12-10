@@ -54,7 +54,7 @@ pub(crate) const BUILDER_SITES: [[u32; 2]; 8] = [
     [0x2E75B0E, 0x2E75ED7],
     [0x2E75F27, 0x2E762D7],
 ];
-pub(crate) const RENDERER_GLOBAL_RVA: u64 = 0x3BBCAE8;
+pub(crate) const RENDERER_GLOBAL_RVA: u64 = 0x4FC2BE0;
 pub(crate) fn base() -> u64 {
     cvr_engine::code::image_base() as u64
 }
@@ -955,11 +955,11 @@ pub(crate) fn installed(rva: usize) -> bool {
 }
 /// AllocatorCoverageReady.
 pub(crate) fn allocator_coverage_ready() -> bool {
-    code_compatible() && [0x23999B0, 0x260E2B4, 0x260E630, 0x260E358, 0x260E3DC, 0x260E410, 0x68CBA4, 0x68CA94, 0x68CACC, 0x260E9DC, 0x260EAEC].iter().all(|&rva| installed(rva))
+    code_compatible() && [0x23999B0, 0x260E2B4, 0x28E130, 0x260E358, 0x260E3DC, 0x28EC00, 0x292040, 0x68CA94, 0x2964D0, 0x260E9DC, 0x28EF00].iter().all(|&rva| installed(rva))
 }
 /// CaptureCompatible.
 pub(crate) extern "C" fn capture_compatible() -> bool {
-    code_compatible() && installed(0x8E7D7C) && installed(0x8E7704) && installed(0xB79044)
+    code_compatible() && installed(0x3516960) && installed(0x3517780) && installed(0x3447130)
 }
 /// OwnedWriterCoverageReady.
 pub(crate) fn owned_writer_coverage_ready() -> bool {
@@ -967,13 +967,13 @@ pub(crate) fn owned_writer_coverage_ready() -> bool {
         && writer_callsites_compatible()
         && !WRITER_COVERAGE_LOST.load(SeqCst)
         && !MUTATION_OVERFLOW.load(SeqCst)
-        && installed(0x8E7AE0) // RenderGraphCacheObservationInstalled: [render-parity] GraphCacheLookup
+        && installed(0x354CDE0) // RenderGraphCacheObservationInstalled: [render-parity] GraphCacheLookup
         && installed(0x40A1D1)
         && installed(0x8E7CA8)
-        && installed(0x8EAF50)
-        && installed(0x8EA438)
-        && installed(0x8E7D7C)
-        && installed(0x8E7704)
+        && installed(0x3516A50)
+        && installed(0x3517840)
+        && installed(0x3516960)
+        && installed(0x3517780)
         && installed(0xB52BF0)
         && installed(0xB66B00)
 }
@@ -995,7 +995,7 @@ pub(crate) fn trees_disjoint(first: &Tree, second: &Tree) -> bool {
 }
 fn invoke_saved_destroy(header: u64) -> bool {
     // SAFETY: the engine's destroy over the saved header; a fault is caught.
-    unsafe { cvr_engine::code::guarded_call4((base() + 0x8E7704) as usize, header as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()) }.is_some()
+    unsafe { cvr_engine::code::guarded_call4((base() + 0x3517780) as usize, header as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()) }.is_some()
 }
 fn write_empty_native_header(header: u64, allocator: u64) -> bool {
     cvr_engine::code::write::<u64>((header + 8) as usize, 0) && cvr_engine::code::write::<u64>(header as usize, allocator)
@@ -1425,7 +1425,7 @@ extern "C" fn allocator_construct_hook() -> usize {
     result
 }
 extern "C" fn allocator_setup_hook(unused: *mut c_void, config: *mut c_void) -> usize {
-    if !allocator_boundary(0x260E630, true) {
+    if !allocator_boundary(0x28E130, true) {
         return 0;
     }
     let result = original!(ALLOCATOR_SETUP: fn(*mut c_void, *mut c_void) -> usize)(unused, config);
@@ -1449,7 +1449,7 @@ extern "C" fn small_destroy_hook(pool: *mut c_void) {
     }
 }
 extern "C" fn small_scalar_hook(pool: *mut c_void, flags: u32) -> usize {
-    if common_component(pool, 0xC928) && !allocator_boundary(0x260E410, false) {
+    if common_component(pool, 0xC928) && !allocator_boundary(0x28EC00, false) {
         return 0;
     }
     original!(SMALL_SCALAR: fn(*mut c_void, u32) -> usize)(pool, flags)
@@ -1469,7 +1469,7 @@ fn arena_hook(slot: usize, entry: u32, arena: *mut c_void, second: *mut c_void, 
 }
 extern "C" fn middle_construct_hook(arena: *mut c_void, config: *mut c_void) -> usize {
     // SAFETY: the trampoline's value.
-    arena_hook(unsafe { MIDDLE_CONSTRUCT }, 0x68CBA4, arena, config, 0xCD80)
+    arena_hook(unsafe { MIDDLE_CONSTRUCT }, 0x292040, arena, config, 0xCD80)
 }
 extern "C" fn middle_setup_hook(arena: *mut c_void, range: *mut c_void) -> usize {
     // SAFETY: as above.
@@ -1477,7 +1477,7 @@ extern "C" fn middle_setup_hook(arena: *mut c_void, range: *mut c_void) -> usize
 }
 extern "C" fn middle_ranges_hook(arena: *mut c_void, range: *mut c_void) -> usize {
     // SAFETY: as above.
-    arena_hook(unsafe { MIDDLE_RANGES }, 0x68CACC, arena, range, 0xCD80)
+    arena_hook(unsafe { MIDDLE_RANGES }, 0x2964D0, arena, range, 0xCD80)
 }
 extern "C" fn fallback_construct_hook(arena: *mut c_void) -> usize {
     let tracked = common_component(arena, 0xCE40);
@@ -1492,7 +1492,7 @@ extern "C" fn fallback_construct_hook(arena: *mut c_void) -> usize {
 }
 extern "C" fn fallback_setup_hook(arena: *mut c_void, config: *mut c_void) -> usize {
     // SAFETY: as above.
-    arena_hook(unsafe { FALLBACK_SETUP }, 0x260EAEC, arena, config, 0xCE40)
+    arena_hook(unsafe { FALLBACK_SETUP }, 0x28EF00, arena, config, 0xCE40)
 }
 
 // ---- the writers
@@ -1736,7 +1736,7 @@ extern "C" fn birth_hook(output: *mut c_void) -> *mut c_void {
         fatal_protected_intent(s, collision, 5);
         fail_fast();
     }
-    if native_header_read(header) != Some(NativeHeader { data: base + 0x30947E8, capacity: 0, count: 0 }) {
+    if native_header_read(header) != Some(NativeHeader { data: base + 0x4469530, capacity: 0, count: 0 }) {
         WRITER_COVERAGE_LOST.store(true, SeqCst);
         return result;
     }
@@ -1892,27 +1892,27 @@ fn register() {
             register($name, $rva, $hook as *const () as usize as *mut c_void, addr_of_mut!($slot).cast(), Some($wanted), none)
         };
     }
-    reg!("[single-pass] native definition generation reset", 0x8E7D7C, reset_hook, RESET, code_compatible);
-    reg!("[single-pass] native definition generation destroy", 0x8E7704, destroy_hook, DESTROY, code_compatible);
+    reg!("[single-pass] native definition generation reset", 0x3516960, reset_hook, RESET, code_compatible);
+    reg!("[single-pass] native definition generation destroy", 0x3517780, destroy_hook, DESTROY, code_compatible);
     reg!("[single-pass] native plain graph storage birth", 0x8E7CA8, birth_hook, BIRTH, code_compatible);
-    reg!("[single-pass] full native definition builder end", 0x8EAF50, end_builder_hook, END_BUILDER, code_compatible);
-    reg!("[single-pass] scoped native definition owner append", 0x8EA438, append_hook, APPEND, code_compatible);
+    reg!("[single-pass] full native definition builder end", 0x3516A50, end_builder_hook, END_BUILDER, code_compatible);
+    reg!("[single-pass] scoped native definition owner append", 0x3517840, append_hook, APPEND, code_compatible);
     reg!("[single-pass] common allocator CRT close", 0x23999B0, allocator_close_hook, ALLOCATOR_CLOSE, code_compatible);
     reg!("[single-pass] common allocator construction boundary", 0x260E2B4, allocator_construct_hook, ALLOCATOR_CONSTRUCT, code_compatible);
-    reg!("[single-pass] common allocator backing boundary", 0x260E630, allocator_setup_hook, ALLOCATOR_SETUP, code_compatible);
+    reg!("[single-pass] common allocator backing boundary", 0x28E130, allocator_setup_hook, ALLOCATOR_SETUP, code_compatible);
     reg!("[single-pass] common small pool construction", 0x260E358, small_construct_hook, SMALL_CONSTRUCT, code_compatible);
     reg!("[single-pass] common small pool close", 0x260E3DC, small_destroy_hook, SMALL_DESTROY, code_compatible);
-    reg!("[single-pass] common small pool scalar close", 0x260E410, small_scalar_hook, SMALL_SCALAR, code_compatible);
-    reg!("[single-pass] common middle arena construction", 0x68CBA4, middle_construct_hook, MIDDLE_CONSTRUCT, code_compatible);
+    reg!("[single-pass] common small pool scalar close", 0x28EC00, small_scalar_hook, SMALL_SCALAR, code_compatible);
+    reg!("[single-pass] common middle arena construction", 0x292040, middle_construct_hook, MIDDLE_CONSTRUCT, code_compatible);
     reg!("[single-pass] common middle arena setup", 0x68CA94, middle_setup_hook, MIDDLE_SETUP, code_compatible);
-    reg!("[single-pass] common middle arena range writer", 0x68CACC, middle_ranges_hook, MIDDLE_RANGES, code_compatible);
+    reg!("[single-pass] common middle arena range writer", 0x2964D0, middle_ranges_hook, MIDDLE_RANGES, code_compatible);
     reg!("[single-pass] common fallback construction boundary", 0x260E9DC, fallback_construct_hook, FALLBACK_CONSTRUCT, code_compatible);
-    reg!("[single-pass] common fallback setup boundary", 0x260EAEC, fallback_setup_hook, FALLBACK_SETUP, code_compatible);
+    reg!("[single-pass] common fallback setup boundary", 0x28EF00, fallback_setup_hook, FALLBACK_SETUP, code_compatible);
     // The asm thunk's symbols.
     register("[single-pass] immediate native cache result", 0x40A1D1, CvrRenderGraphCacheResultDetour as *const () as usize as *mut c_void, addr_of_mut!(CvrRenderGraphCacheResultOriginal), Some(cache_result_compatible), none);
     replay::register_detours(none);
     consumers::register_detours(none, execute_compatible);
-    register("[single-pass] source-bound asynchronous resource context", 0x333374, CvrResourceContextDetour as *const () as usize as *mut c_void, addr_of_mut!(CvrResourceContextOriginal), Some(code_compatible), none);
+    register("[single-pass] source-bound asynchronous resource context", 0x33F1F70, CvrResourceContextDetour as *const () as usize as *mut c_void, addr_of_mut!(CvrResourceContextOriginal), Some(code_compatible), none);
 }
 
 // ---- the C ABI

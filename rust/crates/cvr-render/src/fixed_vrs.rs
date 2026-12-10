@@ -21,7 +21,7 @@ use crate::vrs::{build_rates, eligible_pipeline, normalize, rate_count, Settings
 
 const PIPELINE_KEY: GUID = GUID::from_values(0x5a4ac73c, 0x80da, 0x4983, [0xb5, 0x12, 0x1f, 0x54, 0xa9, 0xa0, 0xbe, 0x47]);
 /// RenderElements (game 2.5): the only node whose draws are scene draws.
-const SCENE_NODE: u32 = 0x33DDA4;
+const SCENE_NODE: u32 = 0x33F76D0;
 
 /// cvr::vrs::Status.
 #[repr(C)]
@@ -287,7 +287,7 @@ fn tracking() -> bool {
     ENABLED.load(Ordering::Relaxed) || census_on()
 }
 fn edit(list: *mut c_void, f: impl FnOnce(&mut State)) {
-    if internal() || !tracking() {
+    if !tracking() || internal() {
         return;
     }
     if let Some(s) = find_state(list, false) {
@@ -484,7 +484,7 @@ pub fn reset(list: *mut c_void, known: bool, pso: *mut c_void) {
     if census_on() {
         EVER_ENABLED.store(true, Ordering::Relaxed);
     }
-    if internal() || !EVER_ENABLED.load(Ordering::Relaxed) {
+    if !EVER_ENABLED.load(Ordering::Relaxed) || internal() {
         return;
     }
     // SAFETY: the engine's live list (or null).
@@ -503,7 +503,7 @@ pub fn reset(list: *mut c_void, known: bool, pso: *mut c_void) {
 }
 /// Invalidate: the list's state is unknown from here (a bundle ran).
 pub fn invalidate(list: *mut c_void) {
-    if internal() || !EVER_ENABLED.load(Ordering::Relaxed) {
+    if !EVER_ENABLED.load(Ordering::Relaxed) || internal() {
         return;
     }
     if let Some(s) = find_state(list, false) {
@@ -550,7 +550,7 @@ pub fn shading_image(list: *mut c_void, image: *mut c_void) {
 /// # Safety
 /// `list` is the engine's live list being recorded on this thread; the setters are its own.
 pub unsafe fn prepare_draw(list: *mut c_void, node: u32, eye: i32, set_rate: Option<RateFn>, set_image: Option<ImageFn>) {
-    if internal() || !EVER_ENABLED.load(Ordering::Relaxed) {
+    if !EVER_ENABLED.load(Ordering::Relaxed) || internal() {
         return;
     }
     let Some(s) = find_state(list, false) else { return };
@@ -641,7 +641,7 @@ pub unsafe fn prepare_draw(list: *mut c_void, node: u32, eye: i32, set_rate: Opt
 /// # Safety
 /// `list` is the engine's live list being recorded on this thread.
 pub unsafe fn restore(list: *mut c_void) {
-    if internal() || !EVER_ENABLED.load(Ordering::Relaxed) {
+    if !EVER_ENABLED.load(Ordering::Relaxed) || internal() {
         return;
     }
     if let Some(s) = find_state(list, false) {

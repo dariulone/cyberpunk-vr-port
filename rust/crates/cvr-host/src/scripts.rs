@@ -25,8 +25,8 @@ const EXECUTE_PROCESS_HASH: u32 = 2_203_918_127;
 /// Game 2.5 (3.0.88.46235) addresses, as include/Stereo/EngineRvas.hpp has them until tools/patchday generates both
 /// languages' tables from one source (stage 2).
 pub mod rva {
-    pub const SCRIPTS_ENABLE_COMPILATION_VAR: usize = 0x3915C68;
-    pub const CONFIG_BOOL_VAR_VTABLE: usize = 0x3078FA0;
+    pub const SCRIPTS_ENABLE_COMPILATION_VAR: usize = 0x4CE50D8;
+    pub const CONFIG_BOOL_VAR_VTABLE: usize = 0x4416750;
 }
 
 fn redscript_installed(root: &Path) -> bool {

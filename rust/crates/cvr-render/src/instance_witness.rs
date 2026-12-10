@@ -1,14 +1,14 @@
 //! THE INSTANCE RESERVATION WITNESS PATCH'S RULES (the pure part of include/Render/NativeInstanceWitness.hpp, detail):
-//! the FNV-1a of the guarded native allocator (0x939ACC, 81 bytes), the 5-byte CALL rel32 from the witness site
+//! the FNV-1a of the guarded native allocator (0x34EB8C0, 81 bytes), the 5-byte CALL rel32 from the witness site
 //! (0x939B02, originally `mov rbx, [rsp+8]`) to the relay within +/-2 GiB, the allocator body that must equal the
 //! original -- with exactly the patch at the site once installed -- and the site boundary no suspended thread's
 //! instruction pointer may sit inside. The header forwards to these in the Rust build;
 //! tools/single_pass_tests/instance_witness_test runs its cases against them.
 
-pub const ALLOCATOR_RVA: u32 = 0x939ACC;
-pub const ALLOCATOR_BYTES: usize = 81;
-pub const SITE_RVA: u32 = 0x939B02;
-pub const ALLOCATOR_FNV: u64 = 0x4251_259E_7ABD_2CB6;
+pub const ALLOCATOR_RVA: u32 = 0x34EB8C0;
+pub const ALLOCATOR_BYTES: usize = 94;
+pub const SITE_RVA: u32 = 0x34EB910;
+pub const ALLOCATOR_FNV: u64 = 0xF2D8_662F_E837_A191;
 pub const ORIGINAL_SITE: [u8; 5] = [0x48, 0x8B, 0x5C, 0x24, 0x08];
 
 /// detail::Fnv.

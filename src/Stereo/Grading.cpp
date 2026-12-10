@@ -518,11 +518,11 @@ bool checker_note(const void* src, void* dst, bool vrcam, uint32_t size) {
 // improved -- but they are still displaced. So the lend reaches what RASTERISES the atlas and not what
 // SAMPLES it. The rasteriser's matrices come from the cascade record; the sampler's come from somewhere else,
 // and only two functions in the whole exe address that record by its offset (the pass itself and
-// sub_140E9BBC4, which is the bit-44 variant of the shadow-mask pass and is measured NOT to run -- bit 44
+// sub_143560250, which is the bit-44 variant of the shadow-mask pass and is measured NOT to run -- bit 44
 // answers no for both views). So the sampler reads it through a register, and the way to find that is to
 // diff what the lighting node uploads rather than to keep reading disassembly.
 //
-// BindLightingGlobalConstants (0xC45C70) is the named node that carries the lighting globals, which is where
+// BindLightingGlobalConstants (0x33F6C70) is the named node that carries the lighting globals, which is where
 // cascade sampling matrices belong. Pointed there, the size census says what it uploads per view and the
 // field diff says which of it differs.
 // DEFAULT 0 AND LIVE, like every other measurement here: `xr_block_diff`, with
@@ -2189,7 +2189,7 @@ static bool ReadSinglePassProbe(uintptr_t address,void* out,size_t size) {
     return address && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(address),out,size,&bytes) && bytes==size;
 }
 static void PredictPeerCameraInput(cvr::stereo::trace::Record& row) {
-    if(row.node!=0x33DDA4 || !row.inputValid)return;
+    if(row.node!=0x33F76D0 || !row.inputValid)return;
     const bool paired=(CyberpunkVR_PreparationCameraTrace.load() || cvr::stereo::early_depth::NeedsCamera()) && cvr::stereo::preparation::Pairing() &&
         CyberpunkVR_PreparationPairState.load()==2;
     if(paired ? row.side!=0 : row.side!=1)return;
@@ -2208,7 +2208,7 @@ static void PredictPeerCameraInput(cvr::stereo::trace::Record& row) {
         if(current.Read<uint32_t>(0x378)!=row.width || current.Read<uint32_t>(0x37C)!=row.height ||
             std::memcmp(current.bytes.data()+0x20,row.input.data()+0x20,0x28)){row.reserved=14;return;}
         if(!cvr::stereo::DecodeShaderCameraHistory(current,history,previous,weight)){row.reserved=15;return;}
-        const auto inverse=reinterpret_cast<cvr::stereo::InvertShaderMatrix>(base+0x297A1C);
+        const auto inverse=reinterpret_cast<cvr::stereo::InvertShaderMatrix>(base+0x37D09B0);
         if(!cvr::stereo::BuildPeerShaderCamera(row.camera,current,previous,weight,inverse,row.shaderPrediction)){row.reserved=16;return;}
         row.prediction=current.bytes;row.previousInput=previous.bytes;row.predictionCounter=current.Read<uint32_t>(0x380);
         row.predictionValid=row.previousInputValid=row.shaderPredictionValid=1;
@@ -2222,9 +2222,9 @@ static void PredictPeerCameraInput(cvr::stereo::trace::Record& row) {
        !ReadSinglePassProbe(peer+0x34,size,sizeof(size)) ||
        !ReadSinglePassProbe(peer+0x2450,&counter,sizeof(counter)) ||
        !ReadSinglePassProbe(peer+0x2C50,row.peerSourcePose.data(),row.peerSourcePose.size()) ||
-       !ReadSinglePassProbe(base+0x392C5E8,&halton[0],1) ||
-       !ReadSinglePassProbe(base+0x392C620,&halton[1],1) ||
-       !ReadSinglePassProbe(base+0x392C658,&halton[2],1)){row.reserved=2;return;}
+       !ReadSinglePassProbe(base+0x4CE7220,&halton[0],1) ||
+       !ReadSinglePassProbe(base+0x4CE72A0,&halton[1],1) ||
+       !ReadSinglePassProbe(base+0x4CE7320,&halton[2],1)){row.reserved=2;return;}
     // The first validation path is same-resolution DLSS with the native R2
     // sequence. Unsupported AA modes must not borrow a different sequence.
     // Group 70 = DLSS; 72/73/74 and the 2.5 upscalers 76/78 are the others (2.31: 69 and 71-73).
@@ -2233,7 +2233,7 @@ static void PredictPeerCameraInput(cvr::stereo::trace::Record& row) {
     const auto jitter=cvr::stereo::PeekR2Jitter(counter,size[0],size[1]);
     // This native routine only rebuilds the supplied camera's numeric matrices.
     // Its input is an owned copy, never the live game's view/camera object.
-    auto rebuild=reinterpret_cast<cvr::stereo::RebuildCameraInput>(base+0x296EA0);
+    auto rebuild=reinterpret_cast<cvr::stereo::RebuildCameraInput>(base+0x5E3A90);
     struct Guarded { std::array<uint8_t,32> before; cvr::stereo::CameraInput camera; std::array<uint8_t,32> after; } local{};
     local.before.fill(0xA5);local.after.fill(0xA5);
     // The peer's own window under the asymmetric projection (its input block, as the view producer left it).
@@ -2251,7 +2251,7 @@ static void PredictPeerCameraInput(cvr::stereo::trace::Record& row) {
        !ReadSinglePassProbe(peer+cvr::view_layout::kHistory,&historyValid,sizeof(historyValid))){row.reserved=7;return;}
     row.previousInput=previous.bytes;row.previousInputValid=1;
     if(!historyValid){row.reserved=8;return;}
-    const auto inverse=reinterpret_cast<cvr::stereo::InvertShaderMatrix>(base+0x297A1C);
+    const auto inverse=reinterpret_cast<cvr::stereo::InvertShaderMatrix>(base+0x37D09B0);
     if(cvr::stereo::BuildPeerShaderCamera(row.camera,local.camera,previous,0.0f,inverse,row.shaderPrediction)) {
         // The peer's history weight uses a later per-view frame delta. It is unknown
         // here. Only shaders whose proven read mask excludes it are eligible.
@@ -3093,7 +3093,7 @@ CVR_DETOUR("[sway] buffer uploader sub_140334328", BUF_UPLOAD_RVA, Detour_BufUpl
 #endif
 
 #if !CVR_RUST_VRIK   // the Rust build's is grading_uploads.rs's cvr_grading_ps_b6_upload, registered from engine_detours.rs
-// The pixel stage's b6 uploader (sub_14041A56C: allocate, copy, bind as PS b6). In the shadow mask node its
+// The pixel stage's b6 uploader (sub_143901CC0: allocate, copy, bind as PS b6). In the shadow mask node its
 // block is the contact-shadow settings, whose padding carries the wide merge's stamp and tag
 // (Render/SsrWideMerge.cpp, kShadowMask).
 using PsB6UploadFn = void(__fastcall*)(size_t, void*);
@@ -3110,7 +3110,7 @@ static void __fastcall Detour_PsB6Upload(size_t size, void* src) {
     }
     g_orig_ps_b6_upload(size, src);
 }
-CVR_DETOUR("[wide-merge] pixel-stage b6 uploader sub_14041A56C", PS_B6_UPLOAD_RVA, Detour_PsB6Upload, g_orig_ps_b6_upload)
+CVR_DETOUR("[wide-merge] pixel-stage b6 uploader sub_143901CC0", PS_B6_UPLOAD_RVA, Detour_PsB6Upload, g_orig_ps_b6_upload)
 #endif
 
 #if !CVR_RUST_VRIK   // the Rust build's probes are rust/crates/cvr-render/src/single_pass_probes.rs
@@ -3126,12 +3126,12 @@ static __int64 __fastcall BindCameraProbe(uint32_t binding,uint32_t handle,uint3
         cvr::stereo::camera_upload::ObserveNativeBind(reinterpret_cast<uintptr_t>(g_exe_base),binding,handle,stages);
     if(CyberpunkVR_SinglePassTwinUpload.load(std::memory_order_relaxed)) {
         const auto base=reinterpret_cast<uintptr_t>(g_exe_base);
-        cvr::stereo::camera_upload::AfterNativeBind(base,binding,handle,stages,t_view_side==1 && t_current_node_work==base+0x33DDA4);
+        cvr::stereo::camera_upload::AfterNativeBind(base,binding,handle,stages,t_view_side==1 && t_current_node_work==base+0x33F76D0);
     }
     return result;
 }
 static bool WantNativeCameraProbe(){return cvr::stereo::native_probe::Enabled() || cvr::stereo::families::Enabled();}
-CVR_DETOUR_IF("[single-pass] bounded camera binding probe",0x337968,BindCameraProbe,g_original_bind_camera,WantNativeCameraProbe)
+CVR_DETOUR_IF("[single-pass] bounded camera binding probe",0x38E8C80,BindCameraProbe,g_original_bind_camera,WantNativeCameraProbe)
 
 using BindMaterialFn=__int64(__fastcall*)(uint32_t,uint32_t,uint8_t);
 static BindMaterialFn g_original_bind_material{};
@@ -3145,14 +3145,14 @@ static __int64 __fastcall BindMaterialProbe(uint32_t binding,uint32_t handle,uin
 static bool WantNativeMaterialProbe(){
     return WantNativeCameraProbe() && cvr::stereo::material_binding::Compatible(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
 }
-CVR_DETOUR_IF("[single-pass] native material binding",0x336B54,BindMaterialProbe,g_original_bind_material,WantNativeMaterialProbe)
+CVR_DETOUR_IF("[single-pass] native material binding",0x38E8E40,BindMaterialProbe,g_original_bind_material,WantNativeMaterialProbe)
 static bool WantNativeSourceSrv(){
     const bool wanted=GetEnvironmentVariableW(L"CVR_STEREO_SOURCE_SELECTORS",nullptr,0) &&
         cvr::stereo::native_probe::ObserveBindings() && cvr::stereo::families::Enabled() &&
         cvr::stereo::source_srv::Compatible() && cvr::stereo::source_srv::ConfigureXstate();
     return wanted;
 }
-CVR_DETOUR_IF("[single-pass] current buffer SRV",0x338FC0,CvrSourceSrvIndividualDetour,CvrSourceSrvIndividualOriginal,WantNativeSourceSrv)
+CVR_DETOUR_IF("[single-pass] current buffer SRV",0x38E86E0,CvrSourceSrvIndividualDetour,CvrSourceSrvIndividualOriginal,WantNativeSourceSrv)
 CVR_DETOUR_IF("[single-pass] current cached SRV group",0x338ED4,CvrSourceSrvCachedDetour,CvrSourceSrvCachedOriginal,WantNativeSourceSrv)
 
 // Fresh native callers 0x23AEA2 and 0x229D4C1 both pass renderer,
@@ -3183,7 +3183,7 @@ static __int64 __fastcall RenderPacketsInner(void* renderer,const void* argument
     cvr::stereo::gpu_probe::GroupContext previous;
     if(group) {
         uint32_t plane=UINT_MAX;SIZE_T read{};
-        if(arguments && node==0x33DDA4)ReadProcessMemory(GetCurrentProcess(),static_cast<const uint8_t*>(arguments)+0x10,&plane,4,&read);
+        if(arguments && node==0x33F76D0)ReadProcessMemory(GetCurrentProcess(),static_cast<const uint8_t*>(arguments)+0x10,&plane,4,&read);
         previous=cvr::stereo::gpu_probe::BeginGroup(read==4?t_view_side:-1,plane);
     }
     const auto early=cvr::stereo::early_depth::Begin(node,t_view_side,renderer,arguments,span);
@@ -3204,17 +3204,17 @@ static bool WantNativePacketsProbe() {
 static bool WantNativePacketsProbe() {
     // CPU packet observation must not depend on the three hand-picked GPU
     // shader variants. Recording still takes the disabled fast path by default.
-    // 2.5 prologue (sub_140334CC0): mov rax,rsp / mov [rax+10h],rbx / mov [rax+18h],r8 / mov [rax+8],rcx.
+    // 2.5 prologue (sub_1434EF0C0): mov rax,rsp / mov [rax+10h],rbx / mov [rax+18h],r8 / mov [rax+8],rcx.
     const uint8_t expected[]{0x48,0x8B,0xC4,0x48,0x89,0x58,0x10,0x4C,0x89,0x40,0x18,0x48,0x89,0x48,0x08};
     uint8_t actual[sizeof(expected)]{};SIZE_T read{};
-    const auto address=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))+0x334CC0;
+    const auto address=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))+0x34EF0C0;
     const bool compatible=ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(address),actual,sizeof(actual),&read) &&
         read==sizeof(actual) && std::memcmp(actual,expected,sizeof(actual))==0;
     CyberpunkVR_GeometryPacketHookCompatible.store(compatible?1u:2u,std::memory_order_release);
     return compatible;
 }
 #endif
-CVR_DETOUR_IF("[single-pass] bounded native geometry packets",0x334CC0,RenderPacketsProbe,g_original_render_packets,WantNativePacketsProbe)
+CVR_DETOUR_IF("[single-pass] bounded native geometry packets",0x34EF0C0,RenderPacketsProbe,g_original_render_packets,WantNativePacketsProbe)
 #endif
 
 #if CVR_RUST_VRIK
@@ -3600,9 +3600,9 @@ static __int64 __fastcall Detour_TonemapLut(void* a1, void* a2) {
 
 // ---- registered where they are defined ---------------------------------------------------------
 #if !CVR_RUST_VRIK   // the Rust build's register from rust/crates/cvr-render/src/engine_detours.rs
-CVR_DETOUR("[gradeup] constant uploader sub_14041A780", CB_UPLOAD_RVA, Detour_CbUpload, g_orig_cb_upload)
+CVR_DETOUR("[gradeup] constant uploader sub_143901BB0", CB_UPLOAD_RVA, Detour_CbUpload, g_orig_cb_upload)
 CVR_DETOUR("[grade] grading composer sub_140C944A4", GRADING_COMPOSE_RVA, Detour_GradingCompose, g_orig_grading_compose)
-CVR_DETOUR("[grading] GenerateTonemappingLUT sub_140F60474 (vrcam borrows main grading source)", TONEMAP_LUT_RVA, Detour_TonemapLut, g_orig_tonemap_lut)
+CVR_DETOUR("[grading] GenerateTonemappingLUT sub_143580B40 (vrcam borrows main grading source)", TONEMAP_LUT_RVA, Detour_TonemapLut, g_orig_tonemap_lut)
 #endif
 
 // ================================================================================================
@@ -3729,7 +3729,7 @@ void grade_cb_report() {
 //     mov   edi, 5256A2C8h / eax, 2D3E6FF5h ; two shader permutations
 //     cmovz edi, eax                ; chosen by that byte
 //     mov   ecx, 2B0h               ; 688 bytes
-//     call  sub_14041A780           ; <- the same uploader the cloud constants go through
+//     call  sub_143901BB0           ; <- the same uploader the cloud constants go through
 // and the clouds taught us the thing that matters here: this engine puts DESCRIPTOR INDICES in
 // its constant buffers (that is why mirroring the whole cloud buffer killed VRCAM's clouds --
 // fields +140/+160/+164 were transient-target indices). So the choice between grading LUT
@@ -3946,7 +3946,7 @@ bool grade_up_is_target(unsigned int size, void* src) {
     if (size != GRADE_CB_BYTES || !src || !g_exe_base) return false;
     const uintptr_t base = reinterpret_cast<uintptr_t>(g_exe_base);
     const uintptr_t work = t_current_node_work;
-    return work > base && static_cast<uint32_t>(work - base) == 0xF60474;
+    return work > base && static_cast<uint32_t>(work - base) == 0x3580B40;
 }
 
 bool grade_up_capture(void* src, int v) {

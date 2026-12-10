@@ -1,6 +1,6 @@
 //! The game thread does not run render jobs while it waits (formerly src/Stereo/GameThreadQueues.cpp; the file keeps
 //! the exported switch and counters and the two detours' registration). The game thread waits for its frame's job
-//! counters through sub_1405D3CFC -> FlushCounter, taking jobs itself through the dequeue sub_14026DE10, which tries the
+//! counters through sub_1405D3CFC -> FlushCounter, taking jobs itself through the dequeue sub_143811B10, which tries the
 //! dispatcher's queues 3, 2 and 1 in that order; render node jobs are on 1. With
 //! CyberpunkVR_GameThreadSkipRenderQueue on, the game thread's dequeue tries only 3 and 2 and gives the job token back
 //! exactly as the original's empty path does.
@@ -33,8 +33,8 @@ pub static mut cvr_stereo_gt_dequeue_original: usize = 0;
 #[no_mangle]
 pub static mut cvr_stereo_world_tick_wait_original: usize = 0;
 
-/// The world tick's call of the counter wait returns here.
-const WORLD_TICK_WAIT_RETURN_RVA: usize = 0x69C8CC;
+/// The world tick's call of the counter wait returns here (2.51).
+const WORLD_TICK_WAIT_RETURN_RVA: usize = 0x36E1955;
 const AVAILABLE: usize = 1152;
 const SEMAPHORE: usize = 1160;
 const RING_ENTRIES: usize = 32;
@@ -57,22 +57,40 @@ fn exe_base() -> usize {
     base
 }
 
-unsafe extern "C" fn world_tick_wait(counter: *mut i64, return_address: usize) -> u8 {
-    let original: unsafe extern "C" fn(*mut i64) -> u8 = core::mem::transmute(cvr_stereo_world_tick_wait_original);
+unsafe extern "C" fn world_tick_wait(
+    dispatcher: usize,
+    counter: *mut i64,
+    a3: u8,
+    a4: i32,
+    a5: u8,
+    return_address: usize,
+) -> u8 {
+    let original: unsafe extern "C" fn(usize, *mut i64, u8, i32, u8) -> u8 =
+        core::mem::transmute(cvr_stereo_world_tick_wait_original);
     let base = exe_base();
     if base == 0 || return_address != base + WORLD_TICK_WAIT_RETURN_RVA {
-        return original(counter);
+        return original(dispatcher, counter, a3, a4, a5);
     }
     WORLD_TICK_WAIT.set(true);
-    let result = original(counter);
+    let result = original(dispatcher, counter, a3, a4, a5);
     WORLD_TICK_WAIT.set(false);
     result
 }
-/// The counter wait sub_1405D3CFC's detour: its return address handed on as a second argument.
+/// The counter wait sub_143810460's detour (5 args in 2.51): forwards all 5 args plus caller return address as arg 6.
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn cvr_stereo_world_tick_wait() {
-    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {body}", body = sym world_tick_wait);
+    core::arch::naked_asm!(
+        "sub rsp, 0x38",
+        "movzx eax, byte ptr [rsp + 0x60]",
+        "mov [rsp + 0x20], eax",
+        "mov rax, [rsp + 0x38]",
+        "mov [rsp + 0x28], rax",
+        "call {body}",
+        "add rsp, 0x38",
+        "ret",
+        body = sym world_tick_wait,
+    );
 }
 
 fn ring(queue: usize) -> usize {
@@ -132,7 +150,7 @@ unsafe fn dequeue(q: *mut u8, out: *mut c_void, queue: *mut u8) -> u8 {
     }
     0
 }
-/// The game thread's dequeue sub_14026DE10's detour.
+/// The game thread's dequeue sub_143811B10's detour.
 ///
 /// # Safety
 /// Called by the engine in place of its dequeue, with its arguments.

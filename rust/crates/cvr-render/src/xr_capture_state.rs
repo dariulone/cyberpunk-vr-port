@@ -12,7 +12,7 @@
 //! visible together, and the buffer the consumer was reading before stays untouched.
 use cvr_host::fast::FastMap;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use openxr_sys as xr;
@@ -26,9 +26,10 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use crate::framegen_inputs::{cvr_framegen_release_inputs, cvr_framegen_retain_inputs, Inputs};
+use cvr_xr::capture_ring::{pick_evict_slot, pick_take_slot, SlotMeta, TakeChoice, CAPTURE_SLOTS};
 
-/// The second eye's slots.
-pub const VRCAM_SLOTS: usize = 3;
+/// The second eye's slots (matched 1:1 with the main eye pool).
+pub const VRCAM_SLOTS: usize = CAPTURE_SLOTS;
 
 extern "C" {
     static CyberpunkVR_RuntimeDiagnostics: i32;
@@ -85,6 +86,9 @@ impl Leases {
     }
     fn writing(&self, r: usize) -> bool {
         self.0.get(&r).is_some_and(|v| v.writing)
+    }
+    fn is_busy(&self, r: usize) -> bool {
+        self.0.get(&r).is_some_and(|v| v.readers != 0 || v.writing)
     }
 }
 
@@ -201,13 +205,11 @@ pub fn replace_previous(previous: u64, presented: u64, candidate_fence: u64, com
 }
 
 struct State {
-    pool: [Option<ID3D12Resource>; 3],
+    pool: [Option<ID3D12Resource>; CAPTURE_SLOTS],
+    pool_size: (u32, u32, u32),
     pool_slot: usize,
-    captured: Captured,
-    /// The frame published before the newest (m_monoPreviousFrame): a reader on the runtime's queue takes it while the
-    /// newest is still on the GPU. It owns its frame generator's inputs (one reference each, moved from the newest when
-    /// it became the previous frame), as main's copy of the shared pointers did.
-    previous: Captured,
+    /// Per-slot published frame metadata parallel to `pool`.
+    slots: [Captured; CAPTURE_SLOTS],
     /// The capture ring's fence (one reference), set by the capture's publication.
     capture_fence: Option<ID3D12Fence>,
     leases: Leases,
@@ -229,13 +231,13 @@ unsafe impl Send for State {}
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     Mutex::new(State {
-        pool: [None, None, None],
+        pool: [const { None }; CAPTURE_SLOTS],
+        pool_size: (0, 0, 0),
         pool_slot: 0,
-        captured: NO_CAPTURED,
-        previous: NO_CAPTURED,
+        slots: [NO_CAPTURED; CAPTURE_SLOTS],
         capture_fence: None,
         leases: Leases::default(),
-        vrcam: [None, None, None],
+        vrcam: [const { None }; VRCAM_SLOTS],
         vrcam_serial: [0; VRCAM_SLOTS],
         labels: [NO_LABEL; VRCAM_SLOTS],
         vrcam_slot: 0,
@@ -245,6 +247,55 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         retired: Vec::new(),
     })
 });
+
+impl State {
+    fn newest_slot(&self) -> Option<&Captured> {
+        self.slots
+            .iter()
+            .filter(|c| !c.texture.is_null() && c.serial != 0)
+            .max_by_key(|c| c.serial)
+    }
+    fn slot_metas(&self) -> [SlotMeta; CAPTURE_SLOTS] {
+        core::array::from_fn(|i| {
+            let p = raw(&self.pool[i]);
+            let c = &self.slots[i];
+            let busy = p.is_null() || self.leases.is_busy(p as usize);
+            let ready = !c.texture.is_null()
+                && c.serial != 0
+                && c.has_view[0]
+                && c.has_view[1]
+                && !self.leases.writing(c.texture as usize);
+            SlotMeta {
+                serial: c.serial,
+                origin: c.origin,
+                capture_fence: c.capture_fence,
+                ready,
+                busy,
+                paired: true,
+            }
+        })
+    }
+    fn eye_metas(&self) -> [SlotMeta; VRCAM_SLOTS] {
+        core::array::from_fn(|i| {
+            let p = raw(&self.vrcam[i]);
+            let serial = self.vrcam_serial[i];
+            let busy = p.is_null() || self.leases.is_busy(p as usize);
+            let main_slot = if serial != 0 {
+                self.slots.iter().find(|c| c.serial == serial)
+            } else {
+                None
+            };
+            SlotMeta {
+                serial,
+                origin: self.labels[i].origin,
+                capture_fence: main_slot.map_or(0, |c| c.capture_fence),
+                ready: !p.is_null() && self.labels[i].valid && !self.leases.writing(p as usize),
+                busy,
+                paired: main_slot.is_some(),
+            }
+        })
+    }
+}
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -265,18 +316,18 @@ fn diagnostics() -> bool {
     unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_RuntimeDiagnostics) != 0 }
 }
 
-/// Three textures like `desc`, in `state`, named `name` with their index.
-fn create_three(
+/// `N` textures like `desc`, in `state`, named `name` with their index.
+fn create_pool<const N: usize>(
     device: &ID3D12Device,
     desc: &D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
     name: &str,
-) -> Result<[Option<ID3D12Resource>; 3], usize> {
+) -> Result<[Option<ID3D12Resource>; N], usize> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
-    let mut created: [Option<ID3D12Resource>; 3] = [None, None, None];
+    let mut created: [Option<ID3D12Resource>; N] = [const { None }; N];
     for (i, slot) in created.iter_mut().enumerate() {
         let mut r: Option<ID3D12Resource> = None;
         // SAFETY: a live device; out-parameter.
@@ -347,8 +398,7 @@ pub unsafe extern "C" fn cvr_xr_capture_ensure_pool(
     }
     {
         let s = state();
-        let c = &s.captured;
-        if s.pool[0].is_some() && c.width == width && c.height == height && c.format == format {
+        if s.pool[0].is_some() && s.pool_size == (width, height, format) {
             return true;
         }
         // Readers' leases protect reads, not the producer's queued writes: a resize lets those finish before the pool
@@ -360,7 +410,7 @@ pub unsafe extern "C" fn cvr_xr_capture_ensure_pool(
     let mut capture = *desc;
     capture.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     // every slot starts and ends in COPY_SOURCE: the capture moves it to COPY_DEST for its write each time
-    let created = match create_three(
+    let created = match create_pool::<CAPTURE_SLOTS>(
         device,
         &capture,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -374,19 +424,26 @@ pub unsafe extern "C" fn cvr_xr_capture_ensure_pool(
             return false;
         }
     };
-    let _retired = {
+    let (retired, dropped_inputs) = {
         let mut s = state();
         let retired = core::mem::replace(&mut s.pool, created);
+        let old_slots = core::mem::replace(&mut s.slots, [NO_CAPTURED; CAPTURE_SLOTS]);
+        let dropped_inputs: Vec<*const Inputs> = old_slots
+            .into_iter()
+            .flat_map(|c| c.inputs)
+            .filter(|p| !p.is_null())
+            .collect();
         s.pool_slot = 0;
-        let first = raw(&s.pool[0]);
-        let c = &mut s.captured;
-        c.texture = first;
-        (c.width, c.height, c.format, c.serial) = (width, height, format, 0);
-        c.has_view = [false; 2];
-        retired
+        s.pool_size = (width, height, format);
+        (retired, dropped_inputs)
     };
+    drop(retired);
+    for inputs in dropped_inputs {
+        // SAFETY: the replaced slots' own input references, released once.
+        unsafe { cvr_framegen_release_inputs(inputs) };
+    }
     log(&format!(
-        "OpenXRManager: Mono snapshot resource ready. size={width}x{height} format={format}\n"
+        "OpenXRManager: Mono snapshot resource ready. size={width}x{height} format={format} ({CAPTURE_SLOTS} slots)\n"
     ));
     true
 }
@@ -436,7 +493,7 @@ pub unsafe extern "C" fn cvr_xr_capture_ensure_eye_pool(
         Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         ..Default::default()
     };
-    match create_three(
+    match create_pool::<VRCAM_SLOTS>(
         device,
         &desc,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -479,49 +536,38 @@ pub unsafe extern "C" fn cvr_xr_capture_begin_snapshot(
     let mut s = state();
     let mut snapshot = core::ptr::null_mut();
     let mut dropped = [core::ptr::null(); 2];
-    // The unpresented frontier is kept even when every other slot is leased: one skipped capture is better than
-    // destroying the only image whose fence can become ready (main's 0.2.4; only with the runtime's own queue).
     let own = cvr_xr::runtime_queue::has_own();
     let origin = cvr_xr::tracking::origin_serial();
-    let protect = own
-        && protect_previous(s.previous.serial, LAST_SUBMITTED_SERIAL.load(Relaxed), s.previous.origin, origin);
-    'passes: for pass in (if own { 0 } else { 1 })..2 {
-    for step in 1..=3 {
-        let slot = (s.pool_slot + step) % 3;
+    let last = LAST_SUBMITTED_SERIAL.load(Relaxed);
+    // SAFETY: the ring's live fence.
+    let completed = s.capture_fence.as_ref().map(|f| unsafe { f.GetCompletedValue() });
+    let newest_serial = s.newest_slot().map_or(0, |c| c.serial);
+    let metas = s.slot_metas();
+    if let Some(slot) = pick_evict_slot(&metas, origin, last, own, completed, s.pool_slot) {
         let candidate = raw(&s.pool[slot]);
-        if candidate == s.captured.texture {
-            continue;
-        }
-        if (pass == 0 || protect) && candidate == s.previous.texture {
-            continue;
-        }
         if s.leases.begin_write(candidate as usize) {
             s.pool_slot = slot;
             snapshot = candidate;
-            if candidate == s.previous.texture {
-                dropped = core::mem::replace(&mut s.previous, NO_CAPTURED).inputs;
-            }
+            dropped = core::mem::replace(&mut s.slots[slot], NO_CAPTURED).inputs;
             // the tracking origin this capture's poses belong to: a recenter before its publication cancels it
-            s.capture_origin = cvr_xr::tracking::origin_serial();
+            s.capture_origin = origin;
             // SAFETY: the caller's write list.
             unsafe { *writes = candidate as usize };
-            break 'passes;
         }
     }
-    }
     // SAFETY: the caller's out-parameter.
-    unsafe { *previous = s.captured.serial };
+    unsafe { *previous = newest_serial };
     let snapshot = add_ref(snapshot);
     drop(s);
     for inputs in dropped {
-        // SAFETY: the previous frame's own references, released once.
+        // SAFETY: the evicted slot's own references, released once.
         unsafe { cvr_framegen_release_inputs(inputs) };
     }
     snapshot
 }
 
-/// THE SECOND EYE'S SLOT a capture writes: the next one of the pool that no submit is reading and that the frame just
-/// published does not pair with, its write lease taken (`writes[1]`). Null when every one is in use.
+/// THE SECOND EYE'S SLOT a capture writes: the next one of the pool that no submit is reading and that no active
+/// protected frame pairs with, its write lease taken (`writes[1]`). Null when every one is in use.
 ///
 /// # Safety
 /// `writes` holds two entries.
@@ -529,22 +575,12 @@ pub unsafe extern "C" fn cvr_xr_capture_begin_snapshot(
 pub unsafe extern "C" fn cvr_xr_capture_take_eye_slot(writes: *mut usize) -> *mut c_void {
     let mut s = state();
     let own = cvr_xr::runtime_queue::has_own();
-    let protect = own
-        && protect_previous(
-            s.previous.serial,
-            LAST_SUBMITTED_SERIAL.load(Relaxed),
-            s.previous.origin,
-            cvr_xr::tracking::origin_serial(),
-        );
-    for pass in (if own { 0 } else { 1 })..2 {
-    for step in 1..=VRCAM_SLOTS {
-        let slot = (s.vrcam_slot + step) % VRCAM_SLOTS;
-        if s.vrcam_serial[slot] == s.captured.serial && s.captured.serial != 0 {
-            continue;
-        }
-        if (pass == 0 || protect) && s.previous.serial != 0 && s.vrcam_serial[slot] == s.previous.serial {
-            continue;
-        }
+    let origin = cvr_xr::tracking::origin_serial();
+    let last = LAST_SUBMITTED_SERIAL.load(Relaxed);
+    // SAFETY: the ring's live fence.
+    let completed = s.capture_fence.as_ref().map(|f| unsafe { f.GetCompletedValue() });
+    let metas = s.eye_metas();
+    if let Some(slot) = pick_evict_slot(&metas, origin, last, own, completed, s.vrcam_slot) {
         let candidate = raw(&s.vrcam[slot]);
         if s.leases.begin_write(candidate as usize) {
             // The queued write can succeed even when a recenter later cancels its publication: the slot's old serial
@@ -556,7 +592,6 @@ pub unsafe extern "C" fn cvr_xr_capture_take_eye_slot(writes: *mut usize) -> *mu
             unsafe { *writes.add(1) = candidate as usize };
             return candidate;
         }
-    }
     }
     core::ptr::null_mut()
 }
@@ -638,8 +673,7 @@ pub unsafe fn publish_fenced(frame: *const Publish, writes: *mut usize, fence: O
     let Some(f) = (unsafe { frame.as_ref() }) else {
         return;
     };
-    let mut released = [core::ptr::null(); 2];
-    let mut dropped_previous: [*const Inputs; 2] = [core::ptr::null(); 2];
+    let mut released: Vec<*const Inputs> = Vec::new();
     {
         let mut s = state();
         // A recenter (a new tracking origin) or a runtime pose reset while the capture was recorded: its GPU work stays
@@ -661,82 +695,85 @@ pub unsafe fn publish_fenced(frame: *const Publish, writes: *mut usize, fence: O
             return;
         }
         let origin = s.capture_origin;
-        if s.previous.origin != origin {
-            dropped_previous = core::mem::replace(&mut s.previous, NO_CAPTURED).inputs;
+        for slot in &mut s.slots {
+            if slot.serial != 0 && slot.origin != origin {
+                let old = core::mem::replace(slot, NO_CAPTURED);
+                for input in old.inputs {
+                    if !input.is_null() {
+                        released.push(input);
+                    }
+                }
+            }
         }
         if let Some(fence) = fence {
             if s.capture_fence.as_ref().map(|f| f.as_raw()) != Some(fence.as_raw()) {
                 s.capture_fence = Some(fence.clone());
             }
         }
-        if cvr_xr::runtime_queue::has_own()
-            && s.captured.origin == origin
-            && !s.captured.texture.is_null()
-            && s.captured.texture != f.snapshot
-            && s.captured.serial != 0
-        {
-            // SAFETY: the ring's live fence.
-            let completed = s.capture_fence.as_ref().map_or(0, |f| unsafe { f.GetCompletedValue() });
-            if replace_previous(s.previous.serial, LAST_SUBMITTED_SERIAL.load(Relaxed), s.captured.capture_fence, completed) {
-                // the newest becomes the previous frame with its inputs (moved: the newest's are replaced below)
-                let newest = s.captured;
-                let old = core::mem::replace(&mut s.previous, newest);
-                s.captured.inputs = [core::ptr::null(); 2];
-                for (eye, inputs) in old.inputs.into_iter().enumerate() {
-                    if !inputs.is_null() {
-                        dropped_previous[eye] = inputs;
-                    }
+        let target_idx = s.pool.iter().position(|r| raw(r) == f.snapshot);
+        if let Some(idx) = target_idx {
+            let (width, height, format) = s.pool_size;
+            let c = &mut s.slots[idx];
+            c.texture = f.snapshot;
+            c.width = width;
+            c.height = height;
+            c.format = format;
+            c.serial = f.serial;
+            c.origin = origin;
+            c.capture_fence = value;
+            c.hud = f.hud;
+            if let Some(fence) = fence {
+                // SAFETY: the ring's live fence.
+                unsafe { cvr_xr::xr_trace::watch_capture(fence.as_raw(), f.serial, cvr_xr::tracking::now_ms(), value) };
+            }
+            c.capture_ms = cvr_xr::tracking::now_ms();
+            c.dark = f.dark;
+            c.one_turn = f.one_turn;
+            c.main_eye = f.main_eye as i8;
+            if diagnostics() {
+                // SAFETY: the C++ half's counter.
+                unsafe { CyberpunkVR_DebugCapOk.fetch_add(1, Relaxed) };
+            }
+            for eye in 0..2 {
+                c.poses[eye] = f.poses[eye];
+                c.pose_ids[eye] = f.pose_ids[eye];
+                c.generations[eye] = f.generations[eye];
+                let old_in = core::mem::replace(&mut c.inputs[eye], f.inputs[eye]);
+                if !old_in.is_null() {
+                    released.push(old_in);
+                }
+                c.fovs[eye] = f.fovs[eye];
+                c.has_view[eye] = f.has_view[eye];
+            }
+            // SAFETY: the pool's resource.
+            if let Some(t) = unsafe { ID3D12Resource::from_raw_borrowed(&c.texture) } {
+                // SAFETY: a live resource.
+                let _ = unsafe {
+                    t.SetName(&HSTRING::from(
+                        format!("OpenXR_mono_snapshot_serial{}", f.serial).as_str(),
+                    ))
+                };
+            }
+            s.vrcam_newest = if f.second_eye { f.serial } else { 0 };
+            if f.second_eye {
+                let slot = s.vrcam_slot;
+                let eye = (f.main_eye as usize & 1) ^ 1;
+                s.vrcam_serial[slot] = f.serial;
+                s.labels[slot] = Label {
+                    pose: f.poses[eye],
+                    fov: f.fovs[eye],
+                    pose_id: f.pose_ids[eye],
+                    generation: f.generations[eye],
+                    origin: s.capture_origin,
+                    valid: true,
+                };
+            }
+        } else {
+            for input in f.inputs {
+                if !input.is_null() {
+                    released.push(input);
                 }
             }
-        }
-        let c = &mut s.captured;
-        c.texture = f.snapshot;
-        c.serial = f.serial;
-        c.origin = origin;
-        c.capture_fence = value;
-        c.hud = f.hud;
-        if let Some(fence) = fence {
-            // SAFETY: the ring's live fence.
-            unsafe { cvr_xr::xr_trace::watch_capture(fence.as_raw(), f.serial, cvr_xr::tracking::now_ms(), value) };
-        }
-        c.capture_ms = cvr_xr::tracking::now_ms();
-        c.dark = f.dark;
-        c.one_turn = f.one_turn;
-        c.main_eye = f.main_eye as i8;
-        if diagnostics() {
-            // SAFETY: the C++ half's counter.
-            unsafe { CyberpunkVR_DebugCapOk.fetch_add(1, Relaxed) };
-        }
-        for eye in 0..2 {
-            c.poses[eye] = f.poses[eye];
-            c.pose_ids[eye] = f.pose_ids[eye];
-            c.generations[eye] = f.generations[eye];
-            released[eye] = core::mem::replace(&mut c.inputs[eye], f.inputs[eye]);
-            c.fovs[eye] = f.fovs[eye];
-            c.has_view[eye] = f.has_view[eye];
-        }
-        // SAFETY: the pool's resource.
-        if let Some(t) = unsafe { ID3D12Resource::from_raw_borrowed(&c.texture) } {
-            // SAFETY: a live resource.
-            let _ = unsafe {
-                t.SetName(&HSTRING::from(
-                    format!("OpenXR_mono_snapshot_serial{}", f.serial).as_str(),
-                ))
-            };
-        }
-        s.vrcam_newest = if f.second_eye { f.serial } else { 0 };
-        if f.second_eye {
-            let slot = s.vrcam_slot;
-            let eye = (f.main_eye as usize & 1) ^ 1;
-            s.vrcam_serial[slot] = f.serial;
-            s.labels[slot] = Label {
-                pose: f.poses[eye],
-                fov: f.fovs[eye],
-                pose_id: f.pose_ids[eye],
-                generation: f.generations[eye],
-                origin: s.capture_origin,
-                valid: true,
-            };
         }
         // SAFETY: the caller's write list.
         let writes = unsafe { &mut *writes.cast::<[usize; 2]>() };
@@ -747,7 +784,7 @@ pub unsafe fn publish_fenced(frame: *const Publish, writes: *mut usize, fence: O
             *w = 0;
         }
     }
-    for inputs in released.into_iter().chain(dropped_previous) {
+    for inputs in released {
         // SAFETY: the record's own reference, released once.
         unsafe { cvr_framegen_release_inputs(inputs) };
     }
@@ -839,35 +876,38 @@ pub unsafe fn take(stereo: bool, reuse_max: u32, keep_inputs: bool, finished: Fi
     let last = LAST_SUBMITTED_SERIAL.load(Relaxed);
     // SAFETY: the ring's live fence.
     let completed = st.capture_fence.as_ref().map(|f| unsafe { f.GetCompletedValue() });
-    let mut use_previous = false;
-    if finished.only {
-        if let Some(completed) = completed {
-            let newest = &st.captured;
-            let prev = &st.previous;
-            let previous_ready = !prev.texture.is_null()
-                && prev.origin == origin
-                && prev.serial != 0
-                && prev.texture != newest.texture
-                && prev.serial > last
-                && completed >= prev.capture_fence;
-            let running = newest.serial != 0 && newest.serial != last && completed < newest.capture_fence;
-            if running {
-                CyberpunkVR_XrCaptureNotDone.fetch_add(1, Relaxed);
-                if !previous_ready {
-                    return false;
-                }
-                use_previous = true;
-                CyberpunkVR_XrCapturePrevious.fetch_add(1, Relaxed);
-            } else if finished.buffer && previous_ready {
-                use_previous = true;
-                CyberpunkVR_XrCaptureBuffered.fetch_add(1, Relaxed);
-            }
+    let metas = st.slot_metas();
+    let chosen = match pick_take_slot(&metas, origin, last, finished.only, finished.buffer, completed) {
+        TakeChoice::Direct(idx) => idx,
+        TakeChoice::Previous(idx) => {
+            CyberpunkVR_XrCaptureNotDone.fetch_add(1, Relaxed);
+            CyberpunkVR_XrCapturePrevious.fetch_add(1, Relaxed);
+            idx
         }
-    }
-    let c = if use_previous { &mut st.previous } else { &mut st.captured };
+        TakeChoice::Buffered(idx) => {
+            CyberpunkVR_XrCaptureBuffered.fetch_add(1, Relaxed);
+            idx
+        }
+        TakeChoice::Wait => {
+            if finished.only && completed.is_some() {
+                // Count cycles where a newer capture exists in flight and no completed unsubmitted frame is ready yet.
+                if metas.iter().any(|m| {
+                    m.ready
+                        && m.serial != 0
+                        && m.serial != last
+                        && (m.origin == origin || m.origin == 0)
+                        && completed.is_some_and(|g| g < m.capture_fence)
+                }) {
+                    CyberpunkVR_XrCaptureNotDone.fetch_add(1, Relaxed);
+                }
+            }
+            return false;
+        }
+    };
+    let c = &mut st.slots[chosen];
     if c.texture.is_null()
         || c.serial == 0
-        || c.origin != origin && c.origin != 0
+        || (c.origin != origin && c.origin != 0)
         || !c.has_view[0]
         || !c.has_view[1]
         || !st.leases.pin(c.texture as usize)
@@ -945,10 +985,12 @@ pub unsafe fn take(stereo: bool, reuse_max: u32, keep_inputs: bool, finished: Fi
 pub fn written(serial: u64) -> Option<(ID3D12Fence, u64)> {
     let s = state();
     let fence = s.capture_fence.clone()?;
-    let value = [&s.captured, &s.previous]
-        .into_iter()
+    let value = s
+        .slots
+        .iter()
         .find(|c| c.serial != 0 && c.serial == serial)
-        .map_or(s.captured.capture_fence, |c| c.capture_fence);
+        .or_else(|| s.newest_slot())
+        .map_or(0, |c| c.capture_fence);
     if value == 0 {
         return None;
     }
@@ -1017,12 +1059,12 @@ pub fn retired_reads_of(writes: &[usize; 2]) -> u64 {
 /// The newest captured frame's serial (0 none).
 #[no_mangle]
 pub extern "C" fn cvr_xr_capture_serial() -> u64 {
-    state().captured.serial
+    state().newest_slot().map_or(0, |c| c.serial)
 }
 /// The newest captured frame is the boot's notice in the dark (one turn for both eyes).
 #[no_mangle]
 pub extern "C" fn cvr_xr_capture_one_turn() -> bool {
-    state().captured.one_turn
+    state().newest_slot().is_some_and(|c| c.one_turn)
 }
 /// The newest published serial with a second eye (0 none).
 #[no_mangle]
@@ -1034,33 +1076,38 @@ pub extern "C" fn cvr_xr_capture_second_eye_serial() -> u64 {
 #[no_mangle]
 pub extern "C" fn cvr_xr_capture_forget() {
     let mut s = state();
-    s.captured.serial = 0;
-    s.captured.has_view = [false; 2];
+    for c in &mut s.slots {
+        c.serial = 0;
+        c.has_view = [false; 2];
+    }
 }
 
 /// The pools released (the manager's shutdown, before its device): the snapshots, the second eye's slots and their
 /// serials, the menu window and the blits; the published frame emptied.
 #[no_mangle]
 pub extern "C" fn cvr_xr_capture_shutdown() {
-    let (pool, vrcam, previous) = {
+    let (pool, vrcam, dropped_inputs) = {
         let mut s = state();
-        let previous = core::mem::replace(&mut s.previous, NO_CAPTURED).inputs;
-        let pool = core::mem::replace(&mut s.pool, [None, None, None]);
-        let vrcam = core::mem::replace(&mut s.vrcam, [None, None, None]);
+        let old_slots = core::mem::replace(&mut s.slots, [NO_CAPTURED; CAPTURE_SLOTS]);
+        let dropped_inputs: Vec<*const Inputs> = old_slots
+            .into_iter()
+            .flat_map(|c| c.inputs)
+            .filter(|p| !p.is_null())
+            .collect();
+        let pool = core::mem::replace(&mut s.pool, [const { None }; CAPTURE_SLOTS]);
+        let vrcam = core::mem::replace(&mut s.vrcam, [const { None }; VRCAM_SLOTS]);
+        s.pool_slot = 0;
+        s.pool_size = (0, 0, 0);
         s.vrcam_serial = [0; VRCAM_SLOTS];
         s.vrcam_slot = 0;
         s.vrcam_size = (0, 0, 0);
         s.vrcam_newest = 0;
-        let c = &mut s.captured;
-        c.texture = core::ptr::null_mut();
-        (c.width, c.height, c.format, c.serial) = (0, 0, 0, 0);
-        c.has_view = [false; 2];
-        (pool, vrcam, previous)
+        (pool, vrcam, dropped_inputs)
     };
     drop(pool);
     drop(vrcam);
-    for inputs in previous {
-        // SAFETY: the previous frame's own references, released once.
+    for inputs in dropped_inputs {
+        // SAFETY: the released slots' own references, released once.
         unsafe { cvr_framegen_release_inputs(inputs) };
     }
     release_resources();
@@ -1073,20 +1120,31 @@ pub extern "C" fn cvr_xr_capture_shutdown() {
 /// sharpening the real captures go through (rust/crates/cvr-gpu/src/sharpen_pass.rs).
 struct Resources {
     menu_window: Option<ID3D12Resource>,
+    menu_window_fence: u64,
     menu_blit: *mut cvr_gpu::color_blit::Blit,
     eye_blit: *mut cvr_gpu::color_blit::Blit,
     sharpen: *mut cvr_gpu::sharpen_pass::Pass,
 }
 // SAFETY: the blits are the capture's own, used under the lock or by the capture thread alone.
 unsafe impl Send for Resources {}
+static MENU_WINDOW_LIVE: AtomicBool = AtomicBool::new(false);
 static RESOURCES: Mutex<Resources> = Mutex::new(Resources {
     menu_window: None,
+    menu_window_fence: 0,
     menu_blit: core::ptr::null_mut(),
     eye_blit: core::ptr::null_mut(),
     sharpen: core::ptr::null_mut(),
 });
 fn resources() -> MutexGuard<'static, Resources> {
     RESOURCES.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn capture_ring_fence_and_completed() -> (u64, u64) {
+    // SAFETY: cvr-xr's ring block; its fence a live object or null.
+    let ring = unsafe { &*cvr_xr::capture_ring::cvr_xr_capture_ring() };
+    let fence = ring.fence;
+    let completed = unsafe { ID3D12Fence::from_raw_borrowed(&fence) }
+        .map_or(0, |f| unsafe { f.GetCompletedValue() });
+    (ring.fence_value, completed)
 }
 
 /// THE MENU WINDOW under engine stereo (EnsureMenuWindow): the whole window of `width` x `height` in `format`, made
@@ -1105,6 +1163,8 @@ pub fn menu_window(
     let have = r.menu_window.as_ref().map(|w| unsafe { w.GetDesc() });
     if have.is_none_or(|d| d.Width != width || d.Height != height || d.Format != format) {
         r.menu_window = None;
+        r.menu_window_fence = 0;
+        MENU_WINDOW_LIVE.store(false, Relaxed);
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: width,
@@ -1147,6 +1207,7 @@ pub fn menu_window(
             format.0 as u32
         ));
         r.menu_window = Some(window);
+        MENU_WINDOW_LIVE.store(true, Relaxed);
     }
     if r.menu_blit.is_null() {
         r.menu_blit = cvr_gpu::color_blit::cvr_gpu_color_blit_new();
@@ -1161,7 +1222,32 @@ pub fn menu_window(
             height,
         )
     };
+    if ready {
+        let (fence_value, _) = capture_ring_fence_and_completed();
+        r.menu_window_fence = fence_value.saturating_add(1);
+    }
     ready.then(|| (raw(&r.menu_window), r.menu_blit as *const c_void))
+}
+
+/// Release `OpenXR_engine_stereo_menu_window` (111-239 MiB committed full-backbuffer staging texture)
+/// once the GPU capture fence from its last menu/loading use has retired.
+pub fn release_menu_window_if_idle() {
+    if !MENU_WINDOW_LIVE.load(Relaxed) {
+        return;
+    }
+    let mut r = resources();
+    if r.menu_window.is_none() {
+        MENU_WINDOW_LIVE.store(false, Relaxed);
+        return;
+    }
+    let (_, completed) = capture_ring_fence_and_completed();
+    if completed == u64::MAX || completed < r.menu_window_fence {
+        return;
+    }
+    r.menu_window = None;
+    r.menu_window_fence = 0;
+    MENU_WINDOW_LIVE.store(false, Relaxed);
+    log("OpenXRManager: released idle engine stereo menu window\n");
 }
 
 /// The second eye's blit (made on first use).
@@ -1196,6 +1282,8 @@ fn release_resources() {
         }
     }
     r.menu_window = None;
+    r.menu_window_fence = 0;
+    MENU_WINDOW_LIVE.store(false, Relaxed);
     if !r.sharpen.is_null() {
         // SAFETY: the capture's pass, released once.
         unsafe { cvr_gpu::sharpen_pass::cvr_gpu_sharpen_pass_free(r.sharpen) };
