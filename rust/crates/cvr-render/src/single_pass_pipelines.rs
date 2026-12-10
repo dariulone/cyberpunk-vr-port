@@ -558,6 +558,10 @@ impl Pipeline {
         }
     }
 }
+// SAFETY: `vs`/`ps` point into immutable `_vs_blob`/`_ps_blob` Arcs and `stream`/`graphics`/`converted` are
+// immutable after construction; the mutable fields are atomics and once-cells.
+unsafe impl Sync for Pipeline {}
+unsafe impl Send for Pipeline {}
 /// Fast lookup table mapping registered D3D12 PSO raw pointer -> `PipelineCom` pointer, replacing per-bind COM
 /// `GetPrivateData` + `Release` on render workers. Maintained synchronously by `register` and `pipeline_release`.
 static PIPELINES: LazyLock<RwLock<FastMap<usize, usize>>> =
