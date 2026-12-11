@@ -520,7 +520,7 @@ fn keep(list: &ID3D12GraphicsCommandList, r: &Ref) -> bool {
 pub struct Status {
     loaded: bool,
     ready: bool,
-    active: bool,
+    pub(crate) active: bool,
     pub(crate) evaluations: u64,
     processed: u64,
     pub(crate) native_ms: f32,
@@ -611,6 +611,9 @@ static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static NEXT_INSTALL: AtomicU64 = AtomicU64::new(0);
 static LAST_CALL: AtomicU64 = AtomicU64::new(0);
+/// Timestamp of the last DLSS evaluation regardless of VR pose validity (prevents flat pause/loading menus from
+/// flapping `engine_present()` in the overlay UI).
+static LAST_ANY_CALL: AtomicU64 = AtomicU64::new(0);
 /// Live switch: 1 = far-periphery 1-tap bilinear in Composite beyond 15% outside the foveal crop (default), 0 = full Catmull-Rom.
 #[no_mangle]
 pub static CyberpunkVR_FoveatedFastComposite: AtomicU32 = AtomicU32::new(1);
@@ -1101,6 +1104,7 @@ unsafe fn process(
     if params.is_null() || handle.is_null() {
         return if zero_copy_in_flight { abort_zero_copy(true) } else { original() };
     }
+    LAST_ANY_CALL.store(tick(), SeqCst);
     // SAFETY: the game's recording list.
     let Some(l) = (unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }) else {
         return if zero_copy_in_flight { abort_zero_copy(true) } else { original() };
@@ -2005,6 +2009,12 @@ fn publish(g: &Core) {
         report[n] = 0;
         CyberpunkVR_FoveatedReportSeq.fetch_add(1, Release);
     }
+}
+
+/// True while the game has evaluated DLSS within the last 2 seconds (even when foveated DLSS is Off or in menus).
+pub(crate) fn engine_present() -> bool {
+    let last = LAST_ANY_CALL.load(SeqCst);
+    last != 0 && tick().wrapping_sub(last) < 2000
 }
 
 // ---- the C API (include/Render/FoveatedDlss.hpp, forwarded by FoveatedDlss.cpp) --------------------------------

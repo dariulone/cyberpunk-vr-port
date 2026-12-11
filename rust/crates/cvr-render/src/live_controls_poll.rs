@@ -762,12 +762,24 @@ extern "C" fn subsystems_apply(which: i32, p: *const c_void) {
             0 => cvr_settings::hud_layout::cvr_hud_layout_set_settings(s.hud_elements.as_ptr()),
             1 => cvr_gpu::framegen_core::cvr_framegen_set_settings(&s.framegen),
             2 => {
-                crate::foveated::cvr_foveated_set_settings(s.foveated);
+                // Reconcile and apply FOVEATED and VRS together against the incoming FSR mode snapshot, applying
+                // INI-loaded settings immediately (no 1 s UI drag-debounce on startup or external config reloads) so
+                // FSR/DLSS/VRS do not allocate resources for the default 70x65 region on Frame 1 before switching.
                 crate::eye_gaze::apply_pending();
-                crate::foveated_fsr::apply_pending();
                 crate::foveated_lighting::apply_pending();
+                let fsr_mode = crate::foveated_fsr::pending_or_mode();
+                let (foveated, vrs) = crate::foveated::reconcile_vrs_region(
+                    s.foveated,
+                    s.vrs,
+                    fsr_mode,
+                );
+                let immediate = crate::foveated::set_settings_immediate(foveated);
+                crate::fixed_vrs::set_settings_immediate(vrs, immediate);
+                crate::foveated_fsr::apply_pending();
             }
-            3 => crate::fixed_vrs::cvr_vrs_set_settings(s.vrs),
+            3 => {
+                // Reconciled and applied atomically with FOVEATED in arm 2.
+            }
             4 => hidden_area_set_settings(s.hidden_area),
             5 => cvr_body::vr_overlay::cvr_vrui_set_settings(&s.overlay),
             _ => {}
@@ -804,7 +816,11 @@ pub unsafe extern "C" fn cvr_cpp_settings_parse_subsystem(which: i32, line: *con
                     || crate::foveated_fsr::parse_setting(line)
                     || crate::foveated_lighting::parse_setting(line)
             }
-            3 => crate::vrs::cvr_vrs_parse_setting(line, &mut s.vrs),
+            3 => {
+                let (matched, vrs_mask) = crate::vrs::parse_setting_with_mask(line, &mut s.vrs);
+                s.foveated.parsed_dimensions |= vrs_mask;
+                matched
+            }
             4 => crate::hidden_area::cvr_hidden_area_parse_setting(line, &mut s.hidden_area),
             5 => cvr_body::vr_overlay::cvr_vrui_parse_setting(line, &mut s.overlay),
             _ => false,
@@ -860,6 +876,10 @@ static APPLIED_SUBMIT_CHAIN: AtomicI32 = AtomicI32::new(-1);
 static APPLIED_DEFER_PRESENT: AtomicI32 = AtomicI32::new(-1);
 static APPLIED_GT_SKIP_RENDER_QUEUE: AtomicI32 = AtomicI32::new(-1);
 
+/// Serializes `vrport.ini` persistence (`live_controls_ui.rs`) against worker-thread mtime polling here so a UI
+/// persist finishes stamping `last_live_control_write` before the poller can re-read it and bypass debounce.
+pub(crate) static INI_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// PollLiveControls.
 #[no_mangle]
 pub extern "C" fn cvr_poll_live_controls() {
@@ -867,34 +887,38 @@ pub extern "C" fn cvr_poll_live_controls() {
     (r.init_runtime_paths)();
     poll_vrik_recenter_request();
 
-    let Some(time) = file_time(r.live_control_path) else {
-        return;
-    };
-    // SAFETY: the C++ half's FILETIME.
-    unsafe {
-        if *r.last_live_control_write == time {
+    let (mut v, subsystems) = {
+        let _ini_guard = INI_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(time) = file_time(r.live_control_path) else {
+            return;
+        };
+        // SAFETY: the C++ half's FILETIME.
+        unsafe {
+            if *r.last_live_control_write == time {
+                return;
+            }
+            *r.last_live_control_write = time;
+        }
+
+        // The loop's variables, seeded from the live state, then the ini's lines.
+        // SAFETY: plain numbers and flags; zero is what `LiveControlsValues values{}` leaves.
+        let mut v: LiveControlsValues = unsafe { core::mem::zeroed() };
+        let Some(subsystems) = Subsystems::new() else {
+            return;
+        };
+        seed(&mut v);
+        // SAFETY: the C++ half's path, the values and the subsystems.
+        if !unsafe {
+            cvr_settings::cvr_settings_parse_live_controls(
+                r.live_control_path,
+                &mut v,
+                subsystems.ptr as *mut c_void,
+            )
+        } {
             return;
         }
-        *r.last_live_control_write = time;
-    }
-
-    // The loop's variables, seeded from the live state, then the ini's lines.
-    // SAFETY: plain numbers and flags; zero is what `LiveControlsValues values{}` leaves.
-    let mut v: LiveControlsValues = unsafe { core::mem::zeroed() };
-    let Some(subsystems) = Subsystems::new() else {
-        return;
+        (v, subsystems)
     };
-    seed(&mut v);
-    // SAFETY: the C++ half's path, the values and the subsystems.
-    if !unsafe {
-        cvr_settings::cvr_settings_parse_live_controls(
-            r.live_control_path,
-            &mut v,
-            subsystems.ptr as *mut c_void,
-        )
-    } {
-        return;
-    }
     apply(&mut v, &subsystems);
     // a key of its own module (not in the values the C++ half shares)
     crate::dlss_presets::read_ini(r.live_control_path);

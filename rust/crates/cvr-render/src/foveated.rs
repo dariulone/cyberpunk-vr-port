@@ -44,11 +44,16 @@ const DEFAULTS: Settings = Settings {
 };
 /// The offsets' range in percent of the eye image (the placement keeps the region inside the image).
 pub const OFFSET_RANGE: f32 = 25.0;
-/// parsed_dimensions: the width, the height, the centre's x and y offsets read from their own keys.
+/// parsed_dimensions: low nibble = canonical `xr_foveated_*` keys parsed from INI; high nibble = legacy
+/// `xr_vrs_*` region keys parsed from INI (for one-way migration into the unified region).
 const PARSED_WIDTH: u8 = 1;
 const PARSED_HEIGHT: u8 = 2;
 const PARSED_CENTER_X: u8 = 4;
 const PARSED_CENTER_Y: u8 = 8;
+pub(crate) const PARSED_VRS_WIDTH: u8 = 1 << 4;
+pub(crate) const PARSED_VRS_HEIGHT: u8 = 1 << 5;
+pub(crate) const PARSED_VRS_OFFSET_X: u8 = 1 << 6;
+pub(crate) const PARSED_VRS_OFFSET_Y: u8 = 1 << 7;
 /// The image-centred offset the old keys defaulted to (xr_foveated_offset_y=-10: about where a Quest 3's lens axis
 /// lies); an old offset is migrated relative to it.
 const OLD_DEFAULT_OFFSET_Y: f32 = -10.0;
@@ -102,6 +107,140 @@ pub fn enabled(v: Settings) -> bool {
     normalize(v).mode != 0
 }
 
+/// Copies the unified foveated region (`width`, `height`, `offset_x`, `offset_y`) onto a `vrs::Settings`, preserving
+/// only `vrs.mode`.
+pub fn apply_region_to_vrs(vrs: crate::vrs::Settings, region: Settings) -> crate::vrs::Settings {
+    let r = normalize(region);
+    let mut out = crate::vrs::normalize(vrs);
+    out.width = r.width_percent;
+    out.height = r.height_percent;
+    out.offset_x = r.offset_x_percent;
+    out.offset_y = r.offset_y_percent;
+    out
+}
+
+/// Returns `(show_dlss, show_fsr)` for the FOVEATED RENDERING overlay panel.
+///
+/// When one upscaler is actively running in the game and the other's peripheral scaling is Off,
+/// only the active upscaler's dropdown is shown. If neither upscaler is detected yet (e.g. XeSS,
+/// TAA, or before first dispatch) or both have non-zero modes, both controls stay visible.
+pub fn scaling_controls_visible(
+    dlss_mode: i32,
+    dlss_present: bool,
+    fsr_mode: i32,
+    fsr_present: bool,
+) -> (bool, bool) {
+    let show_dlss = dlss_mode != 0 || dlss_present || !fsr_present;
+    let show_fsr = fsr_mode != 0 || fsr_present || !dlss_present;
+    (show_dlss, show_fsr)
+}
+
+/// Reconciles parsed `vrport.ini` `foveated` and legacy `xr_vrs_*` region keys into one canonical region shared by
+/// DLSS, FSR, VRS, and foveated lighting.
+///
+/// Precedence (all-or-nothing migration):
+/// - When DLSS or FSR is active, or VRS is disabled (`xr_vrs == 0`), legacy `xr_vrs_*` region keys are ignored so
+///   disabled/stale VRS leftovers never override active DLSS/FSR/lighting geometry.
+/// - When DLSS and FSR are both off and VRS is active (`xr_vrs != 0`), legacy `xr_vrs_*` region keys migrate only if
+///   the parsed `xr_foveated_*` region is still at its exact default (`70 × 65, 0 / 0`), avoiding partial-axis merges
+///   and protecting legacy `xr_foveated_edges` / `xr_foveated_offset_*` configs from being clobbered.
+/// - The returned `vrs::Settings` always mirrors the reconciled canonical region.
+pub fn reconcile_vrs_region(
+    foveated: Settings,
+    vrs: crate::vrs::Settings,
+    fsr_mode: i32,
+) -> (Settings, crate::vrs::Settings) {
+    let mask = foveated.parsed_dimensions;
+    let mut merged = normalize(foveated);
+    let vrs_norm = crate::vrs::normalize(vrs);
+    let fov_is_default = merged.width_percent == DEFAULTS.width_percent
+        && merged.height_percent == DEFAULTS.height_percent
+        && merged.offset_x_percent == DEFAULTS.offset_x_percent
+        && merged.offset_y_percent == DEFAULTS.offset_y_percent;
+    if vrs_norm.mode != 0 && merged.mode == 0 && fsr_mode == 0 && fov_is_default {
+        if (mask & PARSED_VRS_WIDTH) != 0 && vrs.width.is_finite() {
+            merged.width_percent = vrs_norm.width;
+        }
+        if (mask & PARSED_VRS_HEIGHT) != 0 && vrs.height.is_finite() {
+            merged.height_percent = vrs_norm.height;
+        }
+        if (mask & PARSED_VRS_OFFSET_X) != 0 && vrs.offset_x.is_finite() {
+            merged.offset_x_percent = vrs_norm.offset_x;
+        }
+        if (mask & PARSED_VRS_OFFSET_Y) != 0 && vrs.offset_y.is_finite() {
+            merged.offset_y_percent = vrs_norm.offset_y;
+        }
+    }
+    let merged = normalize(merged);
+    let synced_vrs = apply_region_to_vrs(vrs_norm, merged);
+    (merged, synced_vrs)
+}
+
+/// Fixed foveation center UV for an eye (`base` + user offset), clamped so the `width_percent × height_percent` box
+/// stays inside `[0, 1]²` (matching `rate_foveation::placed_centre` and `eye_gaze::resolve_eye_uv`).
+pub fn fixed_region_center(base: [f32; 2], region: Settings) -> [f32; 2] {
+    let s = normalize(region);
+    let half_w = (s.width_percent * 0.005).min(0.5);
+    let half_h = (s.height_percent * 0.005).min(0.5);
+    let bx = if base[0].is_finite() { base[0].clamp(0.0, 1.0) } else { 0.5 };
+    let by = if base[1].is_finite() { base[1].clamp(0.0, 1.0) } else { 0.5 };
+    [
+        (bx + s.offset_x_percent * 0.01).clamp(half_w, 1.0 - half_w),
+        (by + s.offset_y_percent * 0.01).clamp(half_h, 1.0 - half_h),
+    ]
+}
+
+/// Resolves both eyes' foveation centers from the unified region (eye-tracked when driving, fixed clamped center
+/// otherwise).
+pub fn resolve_region_centers(base: [[f32; 2]; 2], region: Settings) -> ([f32; 2], [f32; 2]) {
+    let s = normalize(region);
+    let resolved = crate::eye_gaze::resolve_eye_centers(
+        base,
+        s.width_percent,
+        s.height_percent,
+        s.offset_x_percent,
+        s.offset_y_percent,
+    );
+    (
+        resolved[0].unwrap_or_else(|| fixed_region_center(base[0], s)),
+        resolved[1].unwrap_or_else(|| fixed_region_center(base[1], s)),
+    )
+}
+
+/// Resolves both eyes' circular foveation centers (for AO, SSR, LightBuffers) from the unified region, clamping the
+/// center to `[r_clamp, 1 - r_clamp]` (`r_clamp = r_in.clamp(0.10, 0.50)`) rather than the rectangular box half-extents
+/// so elongated regions (e.g. `100% × 30%`) still let eye-tracked gaze reach the edges without coarsening the gaze point.
+pub fn resolve_circular_region_centers(
+    base: [[f32; 2]; 2],
+    region: Settings,
+    r_in: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let s = normalize(region);
+    let r_clamp = if r_in.is_finite() { r_in.clamp(0.10, 0.50) } else { 0.22 };
+    let clamp_pct = r_clamp * 200.0;
+    let circle_region = Settings {
+        width_percent: clamp_pct,
+        height_percent: clamp_pct,
+        ..s
+    };
+    resolve_region_centers(base, circle_region)
+}
+
+/// Area-matched radial thresholds `[r_in, r_out]` for circular lighting shaders: `π · r_in² = (W/100) · (H/100)`,
+/// preserving full-res pixel area across all box sizes and aspect ratios (avoiding corner-diagonal blowup at the
+/// `70% × 65%` default or elongated regions like `100% × 20%`), with a `ring_span` mid-to-outer transition ring.
+/// At `100% × 100%` returns `[1.0, 1.0]` so all four eye corners remain full quality.
+pub fn region_radii(region: Settings, ring_span: f32) -> [f32; 2] {
+    let s = normalize(region);
+    if s.width_percent >= 100.0 && s.height_percent >= 100.0 {
+        return [1.0, 1.0];
+    }
+    let r_in = (s.width_percent * s.height_percent * 1e-4 / core::f32::consts::PI).sqrt();
+    let span = if ring_span.is_finite() { ring_span.max(0.08) } else { 0.14 };
+    let r_out = (r_in + span).min(0.95);
+    [r_in, r_out]
+}
+
 /// cvr::foveated::SettingsDelay.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -114,8 +253,8 @@ pub struct SettingsDelay {
 const _: () = assert!(core::mem::size_of::<SettingsDelay>() == 72 && core::mem::offset_of!(SettingsDelay, apply_after) == 56);
 impl SettingsDelay {
     pub const NEW: SettingsDelay = SettingsDelay { requested: DEFAULTS, applied: DEFAULTS, apply_after: 0, editing: false };
-    /// A new request: a change that needs a rebuild waits a second; offset moves and the boundary overlay apply at
-    /// once, and Off never waits for a pending rebuild.
+    /// A new request: mode or dimension changes wait a second (and while the UI slider is being dragged) so DLSS, FSR,
+    /// VRS, and foveated lighting apply together; offset moves, boundary toggles, and turning DLSS Off apply at once.
     pub fn request(&mut self, value: Settings, now: u64) {
         let value = normalize(value);
         if !value.same_allocation(&self.requested) {
@@ -124,10 +263,32 @@ impl SettingsDelay {
         self.requested = value;
         self.applied.show_boundary = value.show_boundary;
         if !enabled(value) {
-            self.applied = value;
+            self.applied.mode = 0;
+            if !self.editing && now >= self.apply_after {
+                self.applied = value;
+            } else if self.applied.width_percent == value.width_percent
+                && self.applied.height_percent == value.height_percent
+            {
+                self.applied.offset_x_percent = value.offset_x_percent;
+                self.applied.offset_y_percent = value.offset_y_percent;
+            }
         } else if self.applied.same_allocation(&value) && !self.editing && now >= self.apply_after {
             self.applied.offset_x_percent = value.offset_x_percent;
             self.applied.offset_y_percent = value.offset_y_percent;
+        }
+    }
+    /// Applies INI-loaded settings immediately when not dragging a UI slider, returning `true` if committed immediately
+    /// or `false` if deferred until the active drag finishes.
+    pub fn apply_immediate(&mut self, value: Settings, now: u64) -> bool {
+        if self.editing {
+            self.request(value, now);
+            false
+        } else {
+            let value = normalize(value);
+            self.requested = value;
+            self.applied = value;
+            self.apply_after = 0;
+            true
         }
     }
     pub fn set_editing(&mut self, active: bool, now: u64) {
@@ -272,22 +433,38 @@ pub unsafe fn parse_setting(line: *const c_char, v: &mut Settings) -> bool {
         }
         if scan(line, c"xr_foveated_width = %f", &[ptr(&mut amount)]) == 1 {
             v.width_percent = amount;
-            v.parsed_dimensions |= PARSED_WIDTH;
+            if amount.is_finite() {
+                v.parsed_dimensions |= PARSED_WIDTH;
+            } else {
+                v.parsed_dimensions &= !PARSED_WIDTH;
+            }
             return true;
         }
         if scan(line, c"xr_foveated_height = %f", &[ptr(&mut amount)]) == 1 {
             v.height_percent = amount;
-            v.parsed_dimensions |= PARSED_HEIGHT;
+            if amount.is_finite() {
+                v.parsed_dimensions |= PARSED_HEIGHT;
+            } else {
+                v.parsed_dimensions &= !PARSED_HEIGHT;
+            }
             return true;
         }
         if scan(line, c"xr_foveated_center_x = %f", &[ptr(&mut amount)]) == 1 {
             v.offset_x_percent = amount;
-            v.parsed_dimensions |= PARSED_CENTER_X;
+            if amount.is_finite() {
+                v.parsed_dimensions |= PARSED_CENTER_X;
+            } else {
+                v.parsed_dimensions &= !PARSED_CENTER_X;
+            }
             return true;
         }
         if scan(line, c"xr_foveated_center_y = %f", &[ptr(&mut amount)]) == 1 {
             v.offset_y_percent = amount;
-            v.parsed_dimensions |= PARSED_CENTER_Y;
+            if amount.is_finite() {
+                v.parsed_dimensions |= PARSED_CENTER_Y;
+            } else {
+                v.parsed_dimensions &= !PARSED_CENTER_Y;
+            }
             return true;
         }
         // The old keys were offsets from the image centre; their default (0, -10) put the region about on a Quest 3's
@@ -343,6 +520,19 @@ pub fn settings_text(v: Settings) -> std::ffi::CString {
 static DELAY: Mutex<SettingsDelay> = Mutex::new(SettingsDelay::NEW);
 fn delay() -> std::sync::MutexGuard<'static, SettingsDelay> {
     DELAY.lock().unwrap_or_else(|p| p.into_inner())
+}
+/// Advances `DELAY` to `now` and snapshots `(applied, apply_after, editing)` under a single lock so VRS stays
+/// lock-step with DLSS, FSR, and lighting regardless of per-frame tick order.
+pub(crate) fn update_and_delay_state(now: u64) -> (Settings, u64, bool) {
+    let mut d = delay();
+    d.update(now);
+    (d.applied, d.apply_after, d.editing)
+}
+/// Applies INI-loaded settings immediately unless the user is actively dragging a UI slider (avoids Frame-1 and
+/// live-INI double-allocations in FSR/DLSS/VRS on startup or external config reloads). Returns `true` when committed
+/// immediately so callers (e.g. `fixed_vrs`) take the exact same branch atomically.
+pub fn set_settings_immediate(v: Settings) -> bool {
+    delay().apply_immediate(v, tick_ms())
 }
 fn tick_ms() -> u64 {
     // SAFETY: a plain clock read.
@@ -558,6 +748,278 @@ mod tests {
             assert!(parse_setting(c"xr_foveated_edges = 10".as_ptr(), &mut v));
         }
         assert_eq!((v.width_percent, v.height_percent), (50.0, 80.0));
+    }
+
+    #[test]
+    fn reconcile_vrs_region_migrates_legacy_keys_and_preserves_canonical_precedence() {
+        // 1. Hand-edited INI with only legacy xr_vrs_* keys (no xr_foveated_* region keys) migrates cleanly.
+        let mut f = DEFAULTS;
+        let mut v = crate::vrs::Settings::default();
+        unsafe {
+            let (ok, m1) = crate::vrs::parse_setting_with_mask(c"xr_vrs=2".as_ptr(), &mut v);
+            assert!(ok && m1 == 0);
+            let (ok, m2) = crate::vrs::parse_setting_with_mask(c"xr_vrs_width=45".as_ptr(), &mut v);
+            assert!(ok && m2 == PARSED_VRS_WIDTH);
+            let (ok, m3) = crate::vrs::parse_setting_with_mask(c"xr_vrs_height=42".as_ptr(), &mut v);
+            assert!(ok && m3 == PARSED_VRS_HEIGHT);
+            let (ok, m4) = crate::vrs::parse_setting_with_mask(c"xr_vrs_offset_x=-6".as_ptr(), &mut v);
+            assert!(ok && m4 == PARSED_VRS_OFFSET_X);
+            let (ok, m5) = crate::vrs::parse_setting_with_mask(c"xr_vrs_offset_y=4".as_ptr(), &mut v);
+            assert!(ok && m5 == PARSED_VRS_OFFSET_Y);
+            f.parsed_dimensions |= m1 | m2 | m3 | m4 | m5;
+        }
+        let (rf, rv) = reconcile_vrs_region(f, v, 0);
+        assert_eq!((rf.width_percent, rf.height_percent, rf.offset_x_percent, rf.offset_y_percent), (45.0, 42.0, -6.0, 4.0));
+        assert_eq!((rv.mode, rv.width, rv.height, rv.offset_x, rv.offset_y), (2, 45.0, 42.0, -6.0, 4.0));
+
+        // 2. Saved pre-unification VRS-only INI (DLSS/FSR off, xr_foveated_* still at exact defaults, xr_vrs_* customized)
+        //    migrates the user's VRS region rather than silently resetting to 70x65.
+        let mut f = DEFAULTS;
+        let mut v = crate::vrs::Settings::default();
+        unsafe {
+            assert!(parse_setting(c"xr_foveated_dlss=0".as_ptr(), &mut f));
+            assert!(parse_setting(c"xr_foveated_width=70.00".as_ptr(), &mut f));
+            assert!(parse_setting(c"xr_foveated_height=65.00".as_ptr(), &mut f));
+            assert!(parse_setting(c"xr_foveated_center_x=0.00".as_ptr(), &mut f));
+            assert!(parse_setting(c"xr_foveated_center_y=0.00".as_ptr(), &mut f));
+            let (_, m1) = crate::vrs::parse_setting_with_mask(c"xr_vrs=2".as_ptr(), &mut v);
+            let (_, m2) = crate::vrs::parse_setting_with_mask(c"xr_vrs_width=50.00".as_ptr(), &mut v);
+            let (_, m3) = crate::vrs::parse_setting_with_mask(c"xr_vrs_height=48.00".as_ptr(), &mut v);
+            f.parsed_dimensions |= m1 | m2 | m3;
+        }
+        let (rf, rv) = reconcile_vrs_region(f, v, 0);
+        assert_eq!((rf.width_percent, rf.height_percent), (50.0, 48.0));
+        assert_eq!((rv.width, rv.height), (50.0, 48.0));
+
+        // 3. When DLSS or FSR is active, canonical xr_foveated_* wins even if left at defaults and drives VRS too.
+        f.mode = 3;
+        let (rf, rv) = reconcile_vrs_region(f, v, 0);
+        assert_eq!((rf.width_percent, rf.height_percent), (70.0, 65.0));
+        assert_eq!((rv.width, rv.height), (70.0, 65.0));
+        f.mode = 0;
+        let (rf, rv) = reconcile_vrs_region(f, v, 2);
+        assert_eq!((rf.width_percent, rf.height_percent), (70.0, 65.0));
+        assert_eq!((rv.width, rv.height), (70.0, 65.0));
+
+        // 4. Disabled VRS leftover does not override explicit canonical xr_foveated_* defaults.
+        v.mode = 0;
+        let (rf, rv) = reconcile_vrs_region(f, v, 0);
+        assert_eq!((rf.width_percent, rf.height_percent), (70.0, 65.0));
+        assert_eq!((rv.mode, rv.width, rv.height), (0, 70.0, 65.0));
+
+        // 5. Explicit non-default xr_foveated_* always beats legacy xr_vrs_* regardless of parse order.
+        let mut f = DEFAULTS;
+        let mut v = crate::vrs::Settings::default();
+        unsafe {
+            let (_, m1) = crate::vrs::parse_setting_with_mask(c"xr_vrs=2".as_ptr(), &mut v);
+            let (_, m2) = crate::vrs::parse_setting_with_mask(c"xr_vrs_width=85".as_ptr(), &mut v);
+            f.parsed_dimensions |= m1 | m2;
+            assert!(parse_setting(c"xr_foveated_width=40".as_ptr(), &mut f));
+            assert!(parse_setting(c"xr_foveated_height=40".as_ptr(), &mut f));
+        }
+        let (rf, rv) = reconcile_vrs_region(f, v, 0);
+        assert_eq!((rf.width_percent, rf.height_percent), (40.0, 40.0));
+        assert_eq!((rv.width, rv.height), (40.0, 40.0));
+
+        // 6. Legacy xr_foveated_edges is never clobbered by legacy xr_vrs_width (including edges=15 -> 70x70 and
+        //    edges=17.5 -> 65x65 with active VRS).
+        for (edges_line, expected) in [
+            (c"xr_foveated_edges=25", 50.0f32),
+            (c"xr_foveated_edges=15", 70.0f32),
+            (c"xr_foveated_edges=17.5", 65.0f32),
+        ] {
+            let mut f = DEFAULTS;
+            let mut v = crate::vrs::Settings::default();
+            unsafe {
+                assert!(parse_setting(edges_line.as_ptr(), &mut f));
+                let (_, m1) = crate::vrs::parse_setting_with_mask(c"xr_vrs=2".as_ptr(), &mut v);
+                let (_, m2) = crate::vrs::parse_setting_with_mask(c"xr_vrs_width=40".as_ptr(), &mut v);
+                let (_, m3) = crate::vrs::parse_setting_with_mask(c"xr_vrs_height=40".as_ptr(), &mut v);
+                f.parsed_dimensions |= m1 | m2 | m3;
+            }
+            let (rf, rv) = reconcile_vrs_region(f, v, 0);
+            assert_eq!((rf.width_percent, rf.height_percent), (expected, expected));
+            assert_eq!((rv.width, rv.height), (expected, expected));
+        }
+
+        // 6b. All-or-nothing migration: customizing any xr_foveated_* axis blocks partial-axis merges from xr_vrs_*
+        //     and protects legacy xr_foveated_offset_x/y values.
+        let mut f = DEFAULTS;
+        let mut v = crate::vrs::Settings::default();
+        unsafe {
+            assert!(parse_setting(c"xr_foveated_width=45".as_ptr(), &mut f));
+            assert!(parse_setting(c"xr_foveated_offset_x=0".as_ptr(), &mut f));
+            assert!(parse_setting(c"xr_foveated_offset_y=-10".as_ptr(), &mut f));
+            let (_, m1) = crate::vrs::parse_setting_with_mask(c"xr_vrs=2".as_ptr(), &mut v);
+            let (_, m2) = crate::vrs::parse_setting_with_mask(c"xr_vrs_width=85".as_ptr(), &mut v);
+            let (_, m3) = crate::vrs::parse_setting_with_mask(c"xr_vrs_height=80".as_ptr(), &mut v);
+            let (_, m4) = crate::vrs::parse_setting_with_mask(c"xr_vrs_offset_x=12".as_ptr(), &mut v);
+            let (_, m5) = crate::vrs::parse_setting_with_mask(c"xr_vrs_offset_y=8".as_ptr(), &mut v);
+            f.parsed_dimensions |= m1 | m2 | m3 | m4 | m5;
+        }
+        let (rf, rv) = reconcile_vrs_region(f, v, 0);
+        assert_eq!((rf.width_percent, rf.height_percent, rf.offset_x_percent, rf.offset_y_percent), (45.0, 65.0, 0.0, 0.0));
+        assert_eq!((rv.width, rv.height, rv.offset_x, rv.offset_y), (45.0, 65.0, 0.0, 0.0));
+
+        // 7. Disabled VRS leftovers never override active DLSS/FSR/lighting or legacy xr_foveated_offset/edges.
+        let mut f = DEFAULTS;
+        let mut v = crate::vrs::Settings::default();
+        unsafe {
+            assert!(parse_setting(c"xr_foveated_dlss=2".as_ptr(), &mut f));
+            assert!(parse_setting(c"xr_foveated_offset_x=0".as_ptr(), &mut f));
+            assert!(parse_setting(c"xr_foveated_offset_y=-10".as_ptr(), &mut f));
+            let (_, m1) = crate::vrs::parse_setting_with_mask(c"xr_vrs=0".as_ptr(), &mut v);
+            let (_, m2) = crate::vrs::parse_setting_with_mask(c"xr_vrs_width=45".as_ptr(), &mut v);
+            let (_, m3) = crate::vrs::parse_setting_with_mask(c"xr_vrs_offset_x=12".as_ptr(), &mut v);
+            let (_, m4) = crate::vrs::parse_setting_with_mask(c"xr_vrs_offset_y=8".as_ptr(), &mut v);
+            f.parsed_dimensions |= m1 | m2 | m3 | m4;
+        }
+        let (rf, rv) = reconcile_vrs_region(f, v, 0);
+        assert_eq!((rf.width_percent, rf.height_percent, rf.offset_x_percent, rf.offset_y_percent), (70.0, 65.0, 0.0, 0.0));
+        assert_eq!((rv.mode, rv.width, rv.offset_x, rv.offset_y), (0, 70.0, 0.0, 0.0));
+
+        let mut f = DEFAULTS;
+        let mut v = crate::vrs::Settings::default();
+        unsafe {
+            assert!(parse_setting(c"xr_foveated_edges=15".as_ptr(), &mut f));
+            let (_, m1) = crate::vrs::parse_setting_with_mask(c"xr_vrs=0".as_ptr(), &mut v);
+            let (_, m2) = crate::vrs::parse_setting_with_mask(c"xr_vrs_width=40".as_ptr(), &mut v);
+            f.parsed_dimensions |= m1 | m2;
+        }
+        let (rf, _) = reconcile_vrs_region(f, v, 0);
+        assert_eq!((rf.width_percent, rf.height_percent), (70.0, 70.0));
+
+        // 8. Non-finite xr_foveated_width (including overriding an earlier valid line) does not block active-VRS fallback.
+        let mut f = DEFAULTS;
+        let mut v = crate::vrs::Settings::default();
+        unsafe {
+            assert!(parse_setting(c"xr_foveated_width=45".as_ptr(), &mut f));
+            assert!(parse_setting(c"xr_foveated_width=nan".as_ptr(), &mut f));
+            let (_, m1) = crate::vrs::parse_setting_with_mask(c"xr_vrs=2".as_ptr(), &mut v);
+            let (_, m2) = crate::vrs::parse_setting_with_mask(c"xr_vrs_width=52".as_ptr(), &mut v);
+            f.parsed_dimensions |= m1 | m2;
+        }
+        let (rf, rv) = reconcile_vrs_region(f, v, 0);
+        assert_eq!((rf.width_percent, rv.width), (52.0, 52.0));
+    }
+
+    #[test]
+    fn dimension_changes_debounce_even_when_dlss_mode_is_off() {
+        let mut d = SettingsDelay::NEW;
+        let mut s = DEFAULTS;
+        s.width_percent = 45.0;
+        d.set_editing(true, 100);
+        d.request(s, 100);
+        d.update(5000);
+        // Held while dragging even though DLSS mode == 0 (protects FSR/VRS/lighting from mid-drag thrash).
+        assert_eq!(d.applied.width_percent, 70.0);
+        d.set_editing(false, 5000);
+        d.update(5999);
+        assert_eq!(d.applied.width_percent, 70.0);
+        d.update(6000);
+        assert_eq!(d.applied.width_percent, 45.0);
+
+        // Offset-only move while DLSS mode == 0 still applies immediately without waiting 1s.
+        s.offset_x_percent = -8.0;
+        d.request(s, 6100);
+        assert_eq!(d.applied.offset_x_percent, -8.0);
+
+        // INI-loaded immediate apply commits dimensions at once when not dragging, but defers during an active drag.
+        let mut ini = DEFAULTS;
+        ini.width_percent = 40.0;
+        ini.height_percent = 40.0;
+        assert!(d.apply_immediate(ini, 7000));
+        assert_eq!((d.applied.width_percent, d.applied.height_percent, d.apply_after), (40.0, 40.0, 0));
+        d.set_editing(true, 7100);
+        ini.width_percent = 55.0;
+        assert!(!d.apply_immediate(ini, 7100));
+        assert_eq!(d.applied.width_percent, 40.0);
+        d.set_editing(false, 7500);
+        d.update(8500);
+        assert_eq!(d.applied.width_percent, 55.0);
+    }
+
+    #[test]
+    fn region_radii_and_fixed_center_match_box_geometry() {
+        for (w, h, span) in [
+            (20.0f32, 20.0f32, 0.14f32),
+            (40.0, 40.0, 0.14),
+            (40.0, 40.0, 0.12),
+            (70.0, 65.0, 0.14),
+            (100.0, 20.0, 0.14),
+        ] {
+            let s = Settings { width_percent: w, height_percent: h, ..DEFAULTS };
+            let r = region_radii(s, span);
+            let box_area = (w * 0.01) * (h * 0.01);
+            let circle_area = core::f32::consts::PI * r[0] * r[0];
+            assert!((circle_area - box_area).abs() < 1e-5, "{w}x{h}: area {circle_area} != {box_area}");
+            assert!((r[1] - (r[0] + span).min(0.95)).abs() < 1e-5, "{w}x{h}: r={r:?}");
+        }
+        // Full 100x100 covers all four eye corners (sqrt(0.5) ~ 0.707) with zero corner coarsening.
+        assert_eq!(region_radii(Settings { width_percent: 100.0, height_percent: 100.0, ..DEFAULTS }, 0.14), [1.0, 1.0]);
+        // Elongated 100x20 keeps circular radius well below 0.50 (no full-vertical-span blowup).
+        let strip = region_radii(Settings { width_percent: 100.0, height_percent: 20.0, ..DEFAULTS }, 0.14);
+        assert!(strip[0] < 0.30 && strip[1] < 0.45, "{strip:?}");
+        // Default 70x65 preserves meaningful mid/outer periphery rings (r_in ~0.381, r_out ~0.521).
+        let def = region_radii(DEFAULTS, 0.14);
+        assert!((def[0] - 0.38064).abs() < 1e-4 && (def[1] - 0.52064).abs() < 1e-4, "{def:?}");
+        // Fixed center respects offsets and clamps inside [half_w, 1 - half_w] x [half_h, 1 - half_h].
+        let s = Settings { width_percent: 40.0, height_percent: 50.0, offset_x_percent: 10.0, offset_y_percent: -5.0, ..DEFAULTS };
+        let c = fixed_region_center([0.5, 0.5], s);
+        assert!((c[0] - 0.6).abs() < 1e-5 && (c[1] - 0.45).abs() < 1e-5, "{c:?}");
+        let clamped = fixed_region_center([0.9, 0.1], s);
+        assert!((clamped[0] - 0.8).abs() < 1e-5 && (clamped[1] - 0.25).abs() < 1e-5, "{clamped:?}");
+        let nan_safe = fixed_region_center([f32::NAN, f32::INFINITY], s);
+        assert!((nan_safe[0] - 0.6).abs() < 1e-5 && (nan_safe[1] - 0.45).abs() < 1e-5, "{nan_safe:?}");
+
+        // resolve_region_centers uses fixed clamped center when eye tracking is off, and gaze UV when driving.
+        let _gaze_guard = crate::eye_gaze::test_guard();
+        let axes = [[0.60, 0.42], [0.40, 0.42]];
+        let (l_fixed, r_fixed) = resolve_region_centers(axes, s);
+        assert!((l_fixed[0] - 0.70).abs() < 1e-5 && (l_fixed[1] - 0.37).abs() < 1e-5, "{l_fixed:?}");
+        assert!((r_fixed[0] - 0.50).abs() < 1e-5 && (r_fixed[1] - 0.37).abs() < 1e-5, "{r_fixed:?}");
+
+        crate::eye_gaze::set_test_gaze(
+            true,
+            true,
+            crate::eye_gaze::TrackingState::Active,
+            1.0,
+            [[0.25, 0.70], [0.75, 0.30]],
+        );
+        let (l_gaze, r_gaze) = resolve_region_centers(axes, s);
+        assert!((l_gaze[0] - 0.25).abs() < 1e-5 && (l_gaze[1] - 0.70).abs() < 1e-5, "{l_gaze:?}");
+        assert!((r_gaze[0] - 0.75).abs() < 1e-5 && (r_gaze[1] - 0.30).abs() < 1e-5, "{r_gaze:?}");
+
+        // Elongated 100x30 (r_in ~ 0.309): circular center clamps to r_in (not half_w=0.50), keeping gaze inside r_in.
+        let wide = Settings { width_percent: 100.0, height_percent: 30.0, ..DEFAULTS };
+        let wide_r = region_radii(wide, 0.14);
+        crate::eye_gaze::set_test_gaze(
+            true,
+            true,
+            crate::eye_gaze::TrackingState::Active,
+            1.0,
+            [[0.10, 0.50], [0.90, 0.50]],
+        );
+        let (l_circ, r_circ) = resolve_circular_region_centers(axes, wide, wide_r[0]);
+        assert!((l_circ[0] - wide_r[0]).abs() < 1e-4 && (0.10 - l_circ[0]).abs() < wide_r[0], "{l_circ:?}");
+        assert!((r_circ[0] - (1.0 - wide_r[0])).abs() < 1e-4 && (0.90 - r_circ[0]).abs() < wide_r[0], "{r_circ:?}");
+    }
+
+    #[test]
+    fn scaling_controls_hide_inactive_upscaler_when_other_is_present() {
+        // DLSS active in engine, FSR off & absent -> DLSS only.
+        assert_eq!(scaling_controls_visible(0, true, 0, false), (true, false));
+        assert_eq!(scaling_controls_visible(3, true, 0, false), (true, false));
+        // FSR active in engine, DLSS off & absent -> FSR only.
+        assert_eq!(scaling_controls_visible(0, false, 0, true), (false, true));
+        assert_eq!(scaling_controls_visible(0, false, 3, true), (false, true));
+        // Stale non-zero mode for the inactive upscaler remains visible so the user can turn it off.
+        assert_eq!(scaling_controls_visible(0, true, 2, false), (true, true));
+        assert_eq!(scaling_controls_visible(3, false, 0, true), (true, true));
+        // Neither upscaler detected (XeSS/TAA/before dispatch) -> both shown.
+        assert_eq!(scaling_controls_visible(0, false, 0, false), (true, true));
+        // Brief transition when both report present -> both shown.
+        assert_eq!(scaling_controls_visible(0, true, 0, true), (true, true));
     }
 
     #[test]

@@ -406,6 +406,89 @@ class FoveatedBench(unittest.TestCase):
         self.assertIn('comp=-', off_line)
         self.assertIsNone(vr_bench.foveated_summary_line({}))
 
+    def test_gpu_features_resolve_foveated_region_mirrors_rust_precedence(self):
+        import gpu_features as gf
+        # Nothing enabled -> None.
+        self.assertIsNone(gf.resolve_foveated_region({'xr_foveated_width': '40'}, {}))
+        # Unified region applies to VRS and per-pass foveated lighting overrides too.
+        self.assertEqual(
+            gf.resolve_foveated_region({'xr_foveated_width': '40', 'xr_foveated_height': '40'}, {'xr_vrs': '2'}),
+            [40.0, 40.0, 0.0, 0.0],
+        )
+        self.assertEqual(
+            gf.resolve_foveated_region({'xr_foveated_width': '45', 'xr_foveated_height': '45'}, {'xr_foveated_ao': '2'}),
+            [45.0, 45.0, 0.0, 0.0],
+        )
+        # Pre-unification VRS-only INI (default xr_foveated_* + custom xr_vrs_*) migrates cleanly.
+        self.assertEqual(
+            gf.resolve_foveated_region(
+                {'xr_foveated_width': '70', 'xr_foveated_height': '65', 'xr_vrs_width': '50', 'xr_vrs_height': '48'},
+                {'xr_vrs': '2'},
+            ),
+            [50.0, 48.0, 0.0, 0.0],
+        )
+        # Explicit non-default xr_foveated_width wins over legacy xr_vrs_width even in variant overrides.
+        self.assertEqual(
+            gf.resolve_foveated_region({'xr_foveated_width': '60'}, {'xr_vrs': '1', 'xr_vrs_width': '50'}),
+            [60.0, 65.0, 0.0, 0.0],
+        )
+        # Legacy xr_foveated_offset_y migrates relative to OLD_DEFAULT_OFFSET_Y (-10).
+        self.assertEqual(
+            gf.resolve_foveated_region({'xr_foveated_offset_y': '-10'}, {'xr_foveated_dlss': '2'}),
+            [70.0, 65.0, 0.0, 0.0],
+        )
+        self.assertEqual(
+            gf.resolve_foveated_region({'xr_foveated_offset_y': '-4'}, {'xr_foveated_dlss': '2'}),
+            [70.0, 65.0, 0.0, 6.0],
+        )
+        # Legacy xr_foveated_edges (including edges=15 -> 70x70) beats legacy xr_vrs_* under all-or-nothing migration.
+        self.assertEqual(
+            gf.resolve_foveated_region({'xr_foveated_edges': '15', 'xr_vrs_width': '40'}, {'xr_vrs': '2'}),
+            [70.0, 70.0, 0.0, 0.0],
+        )
+        # Negative modes and zero-overridden lighting presets are inactive.
+        self.assertIsNone(gf.resolve_foveated_region({}, {'xr_vrs': '-1'}))
+        self.assertIsNone(gf.resolve_foveated_region({}, {
+            'xr_foveated_lighting': '2', 'xr_foveated_ao': '0', 'xr_foveated_ssr': '0',
+            'xr_foveated_lights_vrs': '0', 'xr_foveated_light_buffers': '0',
+        }))
+        # Active DLSS or FSR blocks legacy xr_vrs_* migration even when xr_foveated_* is at default 70x65.
+        self.assertEqual(
+            gf.resolve_foveated_region(
+                {'xr_foveated_width': '70', 'xr_foveated_height': '65', 'xr_vrs_width': '45', 'xr_vrs_height': '45'},
+                {'xr_foveated_dlss': '3', 'xr_vrs': '2'},
+            ),
+            [70.0, 65.0, 0.0, 0.0],
+        )
+        self.assertEqual(
+            gf.resolve_foveated_region(
+                {'xr_foveated_width': '70', 'xr_foveated_height': '65', 'xr_vrs_width': '45', 'xr_vrs_height': '45'},
+                {'xr_foveated_fsr': '2', 'xr_vrs': '2'},
+            ),
+            [70.0, 65.0, 0.0, 0.0],
+        )
+        # Standalone FSR returns the unified region.
+        self.assertEqual(
+            gf.resolve_foveated_region({'xr_foveated_width': '50', 'xr_foveated_height': '50'}, {'xr_foveated_fsr': '3'}),
+            [50.0, 50.0, 0.0, 0.0],
+        )
+        # Non-default xr_foveated_center_x/y blocks legacy xr_vrs_* migration (all-or-nothing rule).
+        self.assertEqual(
+            gf.resolve_foveated_region(
+                {'xr_foveated_center_x': '5', 'xr_vrs_width': '45', 'xr_vrs_height': '45'},
+                {'xr_vrs': '2'},
+            ),
+            [70.0, 65.0, 5.0, 0.0],
+        )
+        # Clamping and non-finite inputs match Rust normalize() bounds.
+        self.assertEqual(
+            gf.resolve_foveated_region(
+                {'xr_foveated_width': '5', 'xr_foveated_height': '150', 'xr_foveated_center_x': '-99', 'xr_foveated_center_y': 'nan'},
+                {'xr_vrs': '1'},
+            ),
+            [20.0, 100.0, -25.0, 0.0],
+        )
+
 
 class Telegram(unittest.TestCase):
     def test_no_config_is_a_quiet_no_op(self):

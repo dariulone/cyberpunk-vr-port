@@ -86,7 +86,13 @@ mod table {
                 }
                 1 => cvr_gpu::framegen_core::cvr_framegen_get_settings(s.framegen.as_mut_ptr().cast()),
                 2 => put(s.foveated.as_mut_ptr(), crate::foveated::cvr_foveated_get_settings()),
-                3 => put(s.vrs.as_mut_ptr(), crate::fixed_vrs::cvr_vrs_get_settings()),
+                3 => {
+                    let v = crate::foveated::apply_region_to_vrs(
+                        crate::fixed_vrs::cvr_vrs_get_settings(),
+                        crate::foveated::cvr_foveated_get_settings(),
+                    );
+                    put(s.vrs.as_mut_ptr(), v);
+                }
                 4 => put(s.hiddenArea.as_mut_ptr(), hidden_area()),
                 5 => cvr_body::vr_overlay::cvr_vrui_get_settings(s.overlay.as_mut_ptr().cast()),
                 _ => {}
@@ -103,7 +109,13 @@ mod table {
                 0 => cvr_settings::hud_layout::cvr_hud_layout_set_settings(s.hudElements.as_ptr().cast()),
                 1 => cvr_gpu::framegen_core::cvr_framegen_set_settings(s.framegen.as_ptr().cast()),
                 2 => crate::foveated::cvr_foveated_set_settings(at(s.foveated.as_ptr())),
-                3 => crate::fixed_vrs::cvr_vrs_set_settings(at(s.vrs.as_ptr())),
+                3 => {
+                    let v = crate::foveated::apply_region_to_vrs(
+                        at(s.vrs.as_ptr()),
+                        at(s.foveated.as_ptr()),
+                    );
+                    crate::fixed_vrs::cvr_vrs_set_settings(v);
+                }
                 4 => {
                     let v = crate::hidden_area::normalize(at(s.hiddenArea.as_ptr()));
                     CyberpunkVR_HiddenAreaRadius.store(v.radius.to_bits(), Relaxed);
@@ -556,6 +568,9 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     };
     let r = rt();
     (r.init_runtime_paths)();
+    let _ini_guard = crate::live_controls_poll::INI_IO_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     // SAFETY: the C++ half's path.
     let Some(file) = (unsafe { cvr_crt::File::open_shared_mode(r.live_control_path, c"w") }) else {
         return false;

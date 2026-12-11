@@ -1,4 +1,5 @@
 #include "Render/FixedVrs.hpp"
+#include "Render/FoveatedDlss.hpp"
 #include "Render/CommandResources.hpp"
 #include <wrl/client.h>
 #include <dxgi1_6.h>
@@ -27,6 +28,7 @@ const FixedVrsAttach kFixedVrsAttach{[]{return cvr::engine_stereo::Enabled();},&
     CyberpunkVR_FixedVrsReport,sizeof(CyberpunkVR_FixedVrsReport)};
 }
 extern "C" void cvr_vrs_attach(const FixedVrsAttach*);
+extern "C" void cvr_foveated_set_settings(cvr::foveated::Settings);
 #endif
 static ComPtr<ID3D12InfoQueue> debugInfo;
 static void Check(bool v,const char* text){if(!v)throw std::runtime_error(text);}
@@ -154,6 +156,14 @@ float4 ps(float4 p:SV_Position):SV_Target { return float4(frac(p.x/31),frac(p.y/
     Check(observedRate==D3D12_SHADING_RATE_2X1 && observedImage==savedMap && observedCombiners[0]==nativeCombiners[0] && observedCombiners[1]==nativeCombiners[1],"Non-default native state lost");
     Invalidate(list.Get());PrepareDraw(list.Get(),0x33DDA4,0,Rate,Image);
     Check(observedRate==D3D12_SHADING_RATE_2X1,"Unknown bundle state overridden");Hr(list->Close());
+#if CVR_RUST_VRIK
+    {
+        cvr::foveated::Settings fov{};
+        fov.widthPercent = 40.0f; fov.heightPercent = 40.0f;
+        fov.offsetXPercent = 15.0f; fov.offsetYPercent = 10.0f;
+        cvr_foveated_set_settings(fov);
+    }
+#endif
     SetSettings({2,40,40,15,10});std::this_thread::sleep_for(std::chrono::milliseconds(1010));Tick(device.Get(),queue.Get());
     begin();PrepareDraw(list.Get(),0x33DDA4,0,Rate,Image);Restore(list.Get());Hr(list->Close());Tick(device.Get(),queue.Get());wait();Tick(device.Get(),queue.Get());
     const auto strong=render(1,0,0x33DDA4);Check(strong.invocations<main.invocations,"Second configuration not applied");

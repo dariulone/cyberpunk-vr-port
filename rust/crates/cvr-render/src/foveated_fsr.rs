@@ -107,6 +107,11 @@ pub unsafe fn parse_setting(line: *const c_char) -> bool {
     }
     false
 }
+/// Returns the pending INI-parsed FSR mode if one is staged, otherwise the current live mode.
+pub fn pending_or_mode() -> i32 {
+    let p = PENDING.load(SeqCst);
+    if p >= 0 { p } else { MODE.load(SeqCst) }
+}
 pub fn apply_pending() {
     let p = PENDING.swap(-1, SeqCst);
     if p >= 0 {
@@ -1293,7 +1298,7 @@ pub unsafe fn dispatch(api: &Api, description: *const u64, engine: *mut *mut c_v
         s.fallback += 1;
         return false;
     }
-    let settings = foveated::normalize(foveated::cvr_foveated_get_settings());
+    let settings = foveated::normalize(foveated::cvr_foveated_get_applied_settings());
     let mut waiting = false;
     for (index, physical, src) in &units {
         if has_periphery_pass(m) && s.periphery_contexts[*index].is_none() {

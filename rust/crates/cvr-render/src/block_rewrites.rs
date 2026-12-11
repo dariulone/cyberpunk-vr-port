@@ -269,13 +269,15 @@ fn pack_unorm16_pair(a: f32, b: f32) -> u32 {
     (lo & 0xFFFF) | ((hi & 0xFFFF) << 16)
 }
 
-fn resolve_foveation_uvs(skip: bool) -> ([f32; 2], [f32; 2]) {
+fn resolve_foveation_geometry(skip: bool, ring_span: f32) -> ([f32; 2], [f32; 2], [f32; 2]) {
     if skip {
-        return ([0.5, 0.5], [0.5, 0.5]);
+        return ([0.5, 0.5], [0.5, 0.5], [0.22, 0.22 + ring_span]);
     }
+    let region = crate::foveated::cvr_foveated_get_applied_settings();
     let base = [crate::foveated::eye_axis(0), crate::foveated::eye_axis(1)];
-    let resolved = crate::eye_gaze::resolve_eye_centers(base, 20.0, 20.0, 0.0, 0.0);
-    (resolved[0].unwrap_or(base[0]), resolved[1].unwrap_or(base[1]))
+    let radii = crate::foveated::region_radii(region, ring_span);
+    let (left_uv, right_uv) = crate::foveated::resolve_circular_region_centers(base, region, radii[0]);
+    (left_uv, right_uv, radii)
 }
 
 fn stereo_or_aer_mode(side: i32, engine_stereo_on: bool, engine_stereo_rendering: bool, mode: u32) -> (bool, u32) {
@@ -405,7 +407,7 @@ pub unsafe fn ao_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
     let mode = CyberpunkVR_FoveatedAoMode.load(Ordering::Relaxed).min(3);
     // SAFETY: caller provides an `AO_BLOCK_MAX`-byte aligned buffer.
     let buf = unsafe { core::slice::from_raw_parts_mut(out, AO_FOVEATED_BYTES as usize) };
-    let (left_uv, right_uv) = resolve_foveation_uvs(mode == 0);
+    let (left_uv, right_uv, radii) = resolve_foveation_geometry(mode == 0, 0.14);
     let ship = ao_foveation_pack_row15(
         buf,
         size,
@@ -415,7 +417,7 @@ pub unsafe fn ao_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
         mode,
         left_uv,
         right_uv,
-        [0.22, 0.36],
+        radii,
     );
     if ship == AO_FOVEATED_BYTES {
         CyberpunkVR_DebugFoveatedAoUploads.fetch_add(1, Ordering::Relaxed);
@@ -478,7 +480,7 @@ pub unsafe fn light_buffers_foveation_write(
     let engine_stereo_on = engine_stereo::enabled();
     let engine_stereo_rendering = engine_stereo::rendering();
     let (_, effective) = stereo_or_aer_mode(side, engine_stereo_on, engine_stereo_rendering, mode);
-    let (left_uv, right_uv) = resolve_foveation_uvs(effective == 0);
+    let (left_uv, right_uv, radii) = resolve_foveation_geometry(effective == 0, 0.12);
     let ship = light_buffers_foveation_pack_row12(
         buf,
         size,
@@ -489,7 +491,7 @@ pub unsafe fn light_buffers_foveation_write(
         mode,
         left_uv,
         right_uv,
-        [0.22, 0.34],
+        radii,
     );
     if ship == LIGHT_BUF_FOVEATED_BYTES {
         CyberpunkVR_DebugFoveatedLightUploads.fetch_add(1, Ordering::Relaxed);
@@ -550,7 +552,7 @@ pub unsafe fn ssr_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
     let engine_stereo_on = engine_stereo::enabled();
     let engine_stereo_rendering = engine_stereo::rendering();
     let (_, effective) = stereo_or_aer_mode(side, engine_stereo_on, engine_stereo_rendering, mode);
-    let (left_uv, right_uv) = resolve_foveation_uvs(effective == 0);
+    let (left_uv, right_uv, radii) = resolve_foveation_geometry(effective == 0, 0.14);
     let ship = ssr_foveation_pack_row44(
         buf,
         size,
@@ -561,7 +563,7 @@ pub unsafe fn ssr_foveation_extend(out: *mut u8, size: u32, side: i32) -> u32 {
         mode,
         left_uv,
         right_uv,
-        [0.22, 0.36],
+        radii,
     );
     if ship == SSR_FOVEATED_BYTES {
         CyberpunkVR_DebugFoveatedSsrUploads.fetch_add(1, Ordering::Relaxed);
