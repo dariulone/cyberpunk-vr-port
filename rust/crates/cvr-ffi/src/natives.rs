@@ -103,6 +103,7 @@ extern "C" {
     fn VRMenuVendorPoll(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
     fn VRMenuVendorResolve(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
     fn VRMenuCapture(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
+    fn VRSetSceneOwnsCamera(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
     fn VRInterfaceEnabled(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
     fn VRMirrorAppearanceFinish(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
     fn VRMirrorAppearanceNative(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
@@ -620,6 +621,7 @@ static NATIVES: &[Native] = &[
     now(c"VRMenuVendorPoll", VRMenuVendorPoll, Some(c"handle:IScriptable"), &[p(c"Bool", c"enabled"), opt(c"handle:IScriptable", c"system")]),
     now(c"VRMenuVendorResolve", VRMenuVendorResolve, Some(c"Bool"), &[p(c"handle:IScriptable", c"panel"), p(c"Bool", c"accepted")]),
     now(c"VRMenuCapture", VRMenuCapture, Some(c"Bool"), &[p(c"Bool", c"open")]),
+    now(c"VRSetSceneOwnsCamera", VRSetSceneOwnsCamera, Some(c"Bool"), &[p(c"Bool", c"on"), p(c"Bool", c"comfort")]),
     now(c"VRInterfaceEnabled", VRInterfaceEnabled, Some(c"Bool"), &[]),
     now(c"VRWeaponWheel", VRWeaponWheel, Some(c"Int32"), &[p(c"Bool", c"armed")]),
     now(c"VRMenuBlink", VRMenuBlink, Some(c"Bool"), &[p(c"Float", c"closure")]),

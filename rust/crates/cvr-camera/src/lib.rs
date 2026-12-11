@@ -10,6 +10,7 @@ pub mod image_ledger;
 pub mod pose_ledger;
 pub mod projection;
 pub mod scene_comfort;
+pub mod scene_owns;
 pub mod vehicle;
 pub mod overlay_projection;
 pub mod headset_fov;

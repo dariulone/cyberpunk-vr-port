@@ -233,7 +233,8 @@ pub extern "C" fn cvr_camera_packet_status(owner: usize, origin: u64, stamp: u64
 }
 #[no_mangle]
 pub extern "C" fn cvr_use_native_main_heading(mounted: bool, tier: i32, device: bool, external_scene: bool) -> bool {
-    frames::use_native_main_heading(mounted, tier, device, external_scene)
+    // its C++ readers (LocateCamera.cpp, PatchCamera.cpp) are not built with CVR_RUST_VRIK, where the flag lives
+    frames::use_native_main_heading(mounted, tier, device, external_scene, false)
 }
 #[no_mangle]
 pub unsafe extern "C" fn cvr_composition_base_yaw(composed: *const [f32; 4], head: *const [f32; 4], yaw: *mut f32) -> bool {

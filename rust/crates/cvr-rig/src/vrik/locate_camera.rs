@@ -561,6 +561,7 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
     unsafe {
         g_locateCameraHits = g_locateCameraHits.wrapping_add(1);
         cvr_cpp_telemetry_locate(g_locateCameraHits as u32, rbx as u64, xmm0);
+        let scene_owned = super::scene_owns_camera::held(); // once: both readers below agree within a frame
         let at = rbx as usize;
         if rbx.is_null() || at < 0x10000 {
             return;
@@ -671,7 +672,13 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             body_fwd_x = -sin(tracking_yaw);
             body_fwd_y = cos(tracking_yaw);
         } else if !g_isInVehicle
-            && !use_native_main_heading(false, g_sceneTier.load(Ordering::Relaxed), cvr_cpp_device_cam_active(), g_bdActive.load(Ordering::Relaxed) != 0)
+            && !use_native_main_heading(
+                false,
+                g_sceneTier.load(Ordering::Relaxed),
+                cvr_cpp_device_cam_active(),
+                g_bdActive.load(Ordering::Relaxed) != 0,
+                scene_owned,
+            )
         {
             // BETWEEN A SCENE'S END AND THE HEADING'S RETURN keep the exact base yaw PatchCamera last rendered
             // (falling back to `body_fwd - taken` if no scene view yaw was recorded).
@@ -847,7 +854,13 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             let shared_scene = CyberpunkVR_CamWriteInPatch != 0
                 && CyberpunkVR_CamComposeAtWrite != 0
                 && !g_isInVehicle
-                && use_native_main_heading(false, g_sceneTier.load(Ordering::Relaxed), cvr_cpp_device_cam_active(), g_bdActive.load(Ordering::Relaxed) != 0);
+                && use_native_main_heading(
+                    false,
+                    g_sceneTier.load(Ordering::Relaxed),
+                    cvr_cpp_device_cam_active(),
+                    g_bdActive.load(Ordering::Relaxed) != 0,
+                    scene_owned,
+                );
             let mut matched_scene_write = false;
             if shared_scene && camera_pose_sequence != 0 {
                 let mut written = [0.0f32; 4];
