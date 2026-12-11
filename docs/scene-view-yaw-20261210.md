@@ -84,7 +84,10 @@ native func VRSetSceneOwnsCamera(on: Bool, comfort: Bool) -> Bool   // false out
 - **The mod writes the heading it wants on its camera**, as a quest scene animates its camera joint: for
   example a level camera at V's face, turned at each clip.
 - **`comfort` routes the turn through the FPP comfort filter**: `Compose::fpp_comfort_wanted()` also answers true for
-  a held flag with `comfort`, so a 170° clip change is taken in as a smooth turn rather than a cut.
+  a held flag with `comfort`. The filter is for a camera that moves continuously: it holds the view while the heading
+  stays within `xr_scene_cam_comfort_deg` (30° by default), eases it past that, and takes a jump over `cut_deg` (35°)
+  as a cut. A mod that turns its camera in steps (once per clip) passes `false`: a step under 30° would never reach
+  the view.
 - **Leaving is a cutscene's leaving**: the flag drops with the workspot, and `RESUME_VIEW` carries the last yaw over,
   as after a dialogue scene.
 - **Checked where it is read**, inside `patch()` and LocateCamera, not only when the native is called: a flag that
@@ -118,8 +121,8 @@ headset (§7).
   outside a workspot; an origin change or the workspot's end drops it on the first frame it is read; `comfort`
   reaches `fpp_comfort_wanted` only with the flag held.
 - Live, OpenXR simulator: V in a workspot, a mod's camera component turned 180° from the entity,
-  `VRSetSceneOwnsCamera(true, false)`; MAIN's yaw follows the component within 0.5°. With `comfort`, a 170° turn of
-  the component is taken in over the filter's time, not in one frame. Leave the workspot; MAIN's yaw does not step on
+  `VRSetSceneOwnsCamera(true, false)`; MAIN's yaw follows the component within 0.5°. With `comfort`, the component
+  swept steadily through 90° over 3 s is eased in, not taken frame for frame. Leave the workspot; MAIN's yaw does not step on
   the frame it ends, nor on the frame after.
 
 ## 6. What a calling mod does
@@ -134,7 +137,8 @@ headset (§7).
 ## 7. Status
 
 Built on 0.2.9. Run in a headset on the same change over 0.2.8.5 (game 2.5), 2026-12-11: a clip change put V's face
-177° from the view; the mod turned its camera to V's face and the view followed, through the comfort filter. The port
-log showed one `[scene-owns] set` for the scene and no drop while it played.
+177° from the view; the mod turned its camera to V's face and the view followed, once per clip. The port log showed the flag
+set for each workspot and dropped between them, the mod setting it again by itself. That run asked for `comfort`; the
+175° turn was taken as a cut, and a mod turning once per clip now passes `false` (§3).
 
 Not done: the OpenXR-simulator test of §5 and the overlay debug line.
