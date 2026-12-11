@@ -71,15 +71,16 @@ Other ways in that do not work for a mod:
 
 ## 3. The feature: the mod's scene taken as the port's own
 
-One global native, in the live table `NATIVES` of `rust/crates/cvr-ffi/src/natives.rs` beside `VRWorldMarkerAnchor`
-(:577; `src/Natives/Registration.cpp`'s table is compiled out under `CVR_RUST_VRIK`, the default):
+One global native, in the live table `NATIVES` of `rust/crates/cvr-ffi/src/natives.rs` beside `VRMenuCapture`
+(`src/Natives/Registration.cpp`'s table is compiled out under `CVR_RUST_VRIK`, the default):
 
 ```
 native func VRSetSceneOwnsCamera(on: Bool, comfort: Bool) -> Bool   // false outside a workspot
 ```
 
 - **One more input to `use_native_main_heading`**: `mod_scene`, true while the flag is held and the player is in a
-  workspot (`g_VRLocomotionState == 9`) on the tracking origin it was set on. Passed at its three call sites
+  workspot (`g_VRLocomotionState == 9`). Not tied to the tracking origin: the heading is the camera's, in the world,
+  and the origin moves on every recenter, a headset taken off and put back on included. Passed at its three call sites
   (`patch_camera.rs:773`, `locate_camera.rs:674`, `:850`) and `room.rs:235`'s C wrapper, so every reader agrees.
 - **The mod writes the heading it wants on its camera**, as a quest scene animates its camera joint: for
   example a level camera at V's face, turned at each clip.
@@ -89,13 +90,14 @@ native func VRSetSceneOwnsCamera(on: Bool, comfort: Bool) -> Bool   // false out
   as a cut. A mod that turns its camera in steps (once per clip) passes `false`: a step under 30° would never reach
   the view.
 - **Leaving is a cutscene's leaving**: the flag drops with the workspot, and `RESUME_VIEW` carries the last yaw over,
-  as after a dialogue scene.
+  as after a dialogue scene. A clear inside the workspot takes effect when it ends: dropped earlier, the on-foot
+  workspot branch would take `EngineBodyYaw` and the view would snap by the whole gap this exists to close.
 - **Checked where it is read**, inside `patch()` and LocateCamera, not only when the native is called: a flag that
-  outlived the workspot by a frame would hold the native heading on foot. A workspot's end, an origin change or a
-  load drops it; a mod that forgets to clear cannot leave the view on its camera.
+  outlived the workspot by a frame would hold the native heading on foot. A workspot's end (a load included) drops
+  it; a mod that forgets to clear cannot leave the view on its camera.
 - **One read, never half-updated.** The native runs on the game thread, `patch()` on the camera thread, which can
-  change between frames (642-646). The flag, `comfort`, a per-set generation and the origin serial's low 32 bits go
-  in one `AtomicU64`; a stale drop compares the whole word, so it never takes a newer set. `patch()` and LocateCamera
+  change between frames (642-646). The flag, `comfort` and a per-set generation go in one
+  `AtomicU64`; a stale drop compares the whole word, so it never takes a newer set. `patch()` and LocateCamera
   each read it once per frame, so the heading and the comfort filter cannot disagree inside one frame.
 - **Nothing else changes with it.** The tier is untouched, so VRIK's cutscene suspension, the stick gate and the
   tier-gated input stay as they are; the workspot already suspends VRIK.
@@ -109,7 +111,7 @@ headset (§7).
 | File | Change |
 |---|---|
 | `rust/crates/cvr-ffi/src/natives.rs` | `VRSetSceneOwnsCamera` in `NATIVES` |
-| a new `rust/crates/cvr-camera/src/scene_owns.rs` | the pure word: `pack`, `read` and `stale` with the workspot and origin rules, tested |
+| a new `rust/crates/cvr-camera/src/scene_owns.rs` | the pure word: `pack`, `read`, `stale` and `take` with the workspot rule, tested |
 | a new `rust/crates/cvr-rig/src/vrik/scene_owns_camera.rs` | the `AtomicU64`, the native's body, `current()` / `held()` that drop a stale flag |
 | `rust/crates/cvr-camera/src/frames.rs` | `use_native_main_heading` takes `mod_scene` |
 | `rust/crates/cvr-rig/src/vrik/patch_camera.rs`, `locate_camera.rs` | pass it; `fpp_comfort_wanted` reads `comfort` |
@@ -117,8 +119,8 @@ headset (§7).
 
 ## 5. Tests
 
-- Pure, beside `scene_camera_heading`: `use_native_main_heading` true with `mod_scene` at tier 1; the flag refused
-  outside a workspot; an origin change or the workspot's end drops it on the first frame it is read; `comfort`
+- Pure, in `scene_owns.rs`: `use_native_main_heading` true with `mod_scene` at tier 1; the flag not held outside a
+  workspot; the workspot's end drops it on the first frame it is read, and a drop never takes a newer set; `comfort`
   reaches `fpp_comfort_wanted` only with the flag held.
 - Live, OpenXR simulator: V in a workspot, a mod's camera component turned 180° from the entity,
   `VRSetSceneOwnsCamera(true, false)`; MAIN's yaw follows the component within 0.5°. With `comfort`, the component
@@ -129,9 +131,11 @@ headset (§7).
 
 - Calls `VRSetSceneOwnsCamera(true, comfort)` while its scene runs, and again until it answers true: the call is
   refused until `WorkspotEvents.OnEnter` has put the player in state 9, which can be a moment after the mod starts the
-  workspot. It asks again after any re-mount, since leaving the workspot drops the flag.
+  workspot. It asks again after any re-mount, since leaving the workspot drops the flag; a repeated call while held
+  changes nothing and logs nothing, so calling it every tick or every half second is the simple way.
 - Writes the heading it wants on the player's FPP camera component, e.g. level at V's face.
-- Calls `VRSetSceneOwnsCamera(false, false)` when the scene ends (the port drops it anyway with the workspot).
+- Calls `VRSetSceneOwnsCamera(false, false)` when the scene ends. Inside the workspot it holds until the workspot ends,
+  so the view leaves through `RESUME_VIEW`.
 - Looks the native up at runtime and does nothing when it is absent, for older ports.
 
 ## 7. Status

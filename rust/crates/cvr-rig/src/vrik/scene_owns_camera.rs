@@ -1,41 +1,38 @@
 //! VRSetSceneOwnsCamera(on, comfort) -> Bool: another mod's workspot scene taken as the port's own cutscenes are, so
 //! the view takes the heading the mod writes on the player's camera (docs/scene-view-yaw-20261210.md). Set on the game
 //! thread, read by PatchCamera and LocateCamera on the camera thread; checked where it is read, so a flag that outlived
-//! its workspot or tracking origin is dropped on the first frame it is read.
+//! its workspot is dropped on the first frame it is read. It ends with the workspot, whether or not the mod cleared it
+//! first: the workspot's end goes through RESUME_VIEW, where the on-foot workspot branch would take the body's heading.
 
 use super::env::{g_VRLocomotionState, log};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use cvr_camera::scene_owns::{pack, read, take};
 use red4ext_abi::stack::StackFrame;
-
-extern "C" {
-    fn cvr_cpp_xr_tracking_origin_serial() -> u64;
-}
 
 /// The locomotion state a workspot puts the player in (WorkspotEvents.OnEnter).
 const WORKSPOT: i32 = 9;
 
 static FLAG: AtomicU64 = AtomicU64::new(0);
+/// Each set's number, so a stale drop judged on an older set cannot take a newer one.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// The mod has cleared the flag inside the workspot: it is held until the workspot ends (said once).
+static CLEAR_ASKED: AtomicBool = AtomicBool::new(false);
 
 fn in_workspot() -> bool {
     // SAFETY: a plain i32 the C++ half writes each tick; a torn read is impossible.
     unsafe { g_VRLocomotionState == WORKSPOT }
 }
 
-/// Each set's number, so a stale drop judged on an older set cannot take a newer one.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-
 /// This frame: (the mod's scene owns the camera, its turn goes through the comfort filter). Read it once per frame.
 pub fn current() -> (bool, bool) {
     if FLAG.load(Relaxed) == 0 {
         return (false, false);
     }
-    // SAFETY: the C++ half's tracking origin read.
-    let origin = unsafe { cvr_cpp_xr_tracking_origin_serial() };
-    let (owns, comfort, dropped) = take(&FLAG, in_workspot(), origin);
+    let (owns, comfort, dropped) = take(&FLAG, in_workspot());
     if dropped {
-        log("[scene-owns] dropped: the workspot or the tracking origin it was set on ended\n");
+        CLEAR_ASKED.store(false, Relaxed);
+        log("[scene-owns] dropped: the workspot it was set in ended\n");
     }
     (owns, comfort)
 }
@@ -45,7 +42,8 @@ pub fn held() -> bool {
     current().0
 }
 
-/// VRSetSceneOwnsCamera(on: Bool, comfort: Bool) -> Bool: false when set outside a workspot.
+/// VRSetSceneOwnsCamera(on: Bool, comfort: Bool) -> Bool: false when set outside a workspot. A clear inside the
+/// workspot takes effect when it ends.
 ///
 /// # Safety
 /// Called by the script VM.
@@ -59,20 +57,24 @@ pub unsafe extern "C" fn VRSetSceneOwnsCamera(_this: *mut c_void, frame: *mut St
         frame.finish_params();
     }
     let ok = if !on {
-        if FLAG.swap(0, Relaxed) != 0 {
-            log("[scene-owns] cleared\n");
+        if !in_workspot() {
+            if FLAG.swap(0, Relaxed) != 0 {
+                log("[scene-owns] cleared\n");
+            }
+        } else if FLAG.load(Relaxed) != 0 && !CLEAR_ASKED.swap(true, Relaxed) {
+            log("[scene-owns] clear asked: held until the workspot ends, so leaving it does not snap the view\n");
         }
         true
     } else if !in_workspot() {
         false
     } else {
-        let origin = cvr_cpp_xr_tracking_origin_serial();
+        CLEAR_ASKED.store(false, Relaxed);
         let old = FLAG.load(Relaxed);
-        if read(old, true, origin) == (true, comfort) {
+        if read(old, true) == (true, comfort) {
             true // already held as asked: keep its generation, say nothing
         } else {
             let generation = GENERATION.fetch_add(1, Relaxed).wrapping_add(1);
-            FLAG.store(pack(true, comfort, generation, origin), Relaxed);
+            FLAG.store(pack(true, comfort, generation), Relaxed);
             log(&format!("[scene-owns] set: the view takes the scene camera's heading (comfort {comfort})\n"));
             true
         }
