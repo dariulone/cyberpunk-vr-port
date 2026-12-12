@@ -1460,10 +1460,10 @@ impl Impl {
             return false;
         };
         self.fence = Some(fence.clone());
-        // On FidelityFX, run all compute passes (Pack, OF, Flow, PrepareInputs, FI) on an own
-        // NORMAL-priority COMPUTE queue rather than the runtime's HIGH-priority DIRECT queue,
-        // avoiding graphics-pipe preemption on single-pipe GPUs (RDNA 3).
-        if self.mode == FIDELITY_FX {
+        // On FidelityFX, run compute passes on an own NORMAL-priority COMPUTE queue only when the XR runtime has
+        // its own submission queue (avoiding graphics-pipe preemption without forcing cross-queue game_queue <->
+        // CVR_FG_Compute drains every frame on SteamVR/Radeon where runtime_queue shares the game queue, #463).
+        if self.mode == FIDELITY_FX && cvr_xr::runtime_queue::has_own() {
             let qd = D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
                 Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
@@ -1662,7 +1662,7 @@ impl Impl {
             }
             let h = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 48,
+                NumDescriptors: 64,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             };
@@ -2623,44 +2623,128 @@ impl Impl {
             let _ = list.Close();
             return false;
         };
-        let mut i = 0;
-        while i < 2 && optical_flow {
-            let Some(eye) = self.eyes[i].as_mut() else {
-                return false;
-            };
-            let current = eye.current as usize;
-            barrier(&list, Some(colors[i]), COPY, READ);
-            eye.packed[current].to(&list, UAV);
-            let (packed, width, height, fw, fh) = (
-                eye.packed[current].raw(),
-                eye.width,
-                eye.height,
-                eye.flow_width,
-                eye.flow_height,
-            );
-            self.dispatch(
-                cursor,
-                &list,
-                0,
-                colors[i].as_raw(),
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                None,
-                core::ptr::null_mut(),
-                [packed, core::ptr::null_mut(), core::ptr::null_mut()],
-                [width, height, fw, fh],
-                reset,
-                false,
-                &[],
-            );
-            let Some(eye) = self.eyes[i].as_mut() else {
-                return false;
-            };
-            eye.packed[current].to(&list, D3D12_RESOURCE_STATE_COMMON);
-            barrier(&list, Some(colors[i]), READ, COPY);
-            i += 1;
-        }
+        let distinct_colors = colors[0].as_raw() != colors[1].as_raw();
+        let restore_colors = |cmd: &ID3D12GraphicsCommandList| {
+            let mut back = Vec::with_capacity(2);
+            back.push(make_transition(colors[0].as_raw(), READ, COPY));
+            if distinct_colors {
+                back.push(make_transition(colors[1].as_raw(), READ, COPY));
+            }
+            cmd.ResourceBarrier(&back);
+        };
         if optical_flow {
-            // The optical flow's inputs are submitted on their own: NVIDIA's OFA runs between the two lists.
+            // NVIDIA OFA 2-list cross-eye batched pipeline:
+            //   1. List 1 (`list`): batch COPY->READ on colors + Pack + SceneCut (moves SceneCut off post-OFA path;
+            //      colors stay READ across OFA so they are transitioned only once per pair).
+            //   2. Launch both eyes' OFA hardware jobs back-to-back before queue-waiting on either fence.
+            //   3. List 2 (`finish`): batched Flow + single PrepareInputs + FFX interpolate + restore colors READ->COPY.
+            {
+                let mut pre = Vec::with_capacity(4);
+                pre.push(make_transition(colors[0].as_raw(), COPY, READ));
+                if distinct_colors {
+                    pre.push(make_transition(colors[1].as_raw(), COPY, READ));
+                }
+                for i in 0..2 {
+                    if let Some(eye) = self.eyes[i].as_mut() {
+                        let cur = eye.current as usize;
+                        eye.packed[cur].push_transition(&mut pre, UAV);
+                    }
+                }
+                list.ResourceBarrier(&pre);
+            }
+            for i in 0..2 {
+                let Some(eye) = self.eyes[i].as_ref() else {
+                    let _ = list.Close();
+                    let _ = finish.Close();
+                    return false;
+                };
+                let cur = eye.current as usize;
+                let (packed, width, height, fw, fh) = (
+                    eye.packed[cur].raw(),
+                    eye.width,
+                    eye.height,
+                    eye.flow_width,
+                    eye.flow_height,
+                );
+                self.dispatch(
+                    cursor,
+                    &list,
+                    0,
+                    colors[i].as_raw(),
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    None,
+                    core::ptr::null_mut(),
+                    [packed, core::ptr::null_mut(), core::ptr::null_mut()],
+                    [width, height, fw, fh],
+                    reset,
+                    false,
+                    &[],
+                );
+            }
+            {
+                let mut b = Vec::with_capacity(4);
+                for i in 0..2 {
+                    if let Some(eye) = self.eyes[i].as_mut() {
+                        let cur = eye.current as usize;
+                        eye.packed[cur].push_transition(&mut b, READ);
+                        if !reset {
+                            let prev = cur ^ 1;
+                            eye.packed[prev].push_transition(&mut b, READ);
+                        }
+                    }
+                }
+                if !b.is_empty() {
+                    list.ResourceBarrier(&b);
+                }
+            }
+            for i in 0..2 {
+                let Some(eye) = self.eyes[i].as_ref() else {
+                    let _ = list.Close();
+                    let _ = finish.Close();
+                    return false;
+                };
+                let cur = eye.current as usize;
+                let prev = if reset { cur } else { cur ^ 1 };
+                let (cur_raw, cur_format, prev_raw, scd, fw, fh) = (
+                    eye.packed[cur].raw(),
+                    eye.packed[cur].format,
+                    eye.packed[prev].raw(),
+                    eye.scd.raw(),
+                    eye.flow_width,
+                    eye.flow_height,
+                );
+                self.dispatch(
+                    cursor,
+                    &list,
+                    2,
+                    cur_raw,
+                    cur_format,
+                    None,
+                    prev_raw,
+                    [core::ptr::null_mut(), core::ptr::null_mut(), scd],
+                    [fw, fh, 3, 1],
+                    reset,
+                    false,
+                    &[],
+                );
+            }
+            {
+                let mut b = Vec::with_capacity(6);
+                for i in 0..2 {
+                    if let Some(eye) = self.eyes[i].as_mut() {
+                        let cur = eye.current as usize;
+                        eye.packed[cur].push_transition(&mut b, D3D12_RESOURCE_STATE_COMMON);
+                        if !reset {
+                            let prev = cur ^ 1;
+                            eye.packed[prev].push_transition(&mut b, D3D12_RESOURCE_STATE_COMMON);
+                        }
+                        b.push(make_uav(eye.scd.raw()));
+                    }
+                }
+                if !b.is_empty() {
+                    list.ResourceBarrier(&b);
+                }
+            }
             if timed {
                 stamp(&list, 1);
             }
@@ -2675,45 +2759,63 @@ impl Impl {
             }
             let packed_value = self.value;
             if !reset {
+                // Kick both eyes on the OFA hardware engine before waiting on either fence.
                 for e in 0..2 {
                     let Some(eye) = self.eyes[e].as_mut() else {
+                        self.failed = true;
+                        restore_colors(&finish);
+                        self.submit(&finish, cursor);
                         return false;
                     };
                     let current = eye.current;
-                    let ran = eye.nv.run(&fence, packed_value, current);
-                    let waited = ran
-                        && eye
-                            .nv
+                    if !eye.nv.run(&fence, packed_value, current) {
+                        self.failed = true;
+                        status(c"NVIDIA optical flow failed", false);
+                        restore_colors(&finish);
+                        self.submit(&finish, cursor);
+                        return false;
+                    }
+                }
+                for e in 0..2 {
+                    let waited = self.eyes[e].as_ref().is_some_and(|eye| {
+                        eye.nv
                             .fence
                             .as_ref()
-                            .is_some_and(|f| self.queue.Wait(f, eye.nv.value).is_ok());
+                            .is_some_and(|f| self.queue.Wait(f, eye.nv.value).is_ok())
+                    });
                     if !waited {
                         self.failed = true;
                         status(c"NVIDIA optical flow failed", false);
-                        let _ = finish.Close();
+                        restore_colors(&finish);
+                        self.submit(&finish, cursor);
                         return false;
                     }
                 }
             }
-            list = finish.clone();
+            list = finish;
             if timed {
                 stamp(&list, 2);
             }
-        } else {
-            let _ = finish.Close(); // no optical flow: one list for the whole pair
-            if timed {
-                for q in 1..3 {
-                    stamp(&list, q);
+            let mut raw_states = [D3D12_RESOURCE_STATE_COMMON; 2];
+            {
+                let mut b = Vec::with_capacity(2);
+                for i in 0..2 {
+                    if let Some(eye) = self.eyes[i].as_mut() {
+                        raw_states[i] = eye.raw_flow.state;
+                        eye.raw_flow.push_transition(&mut b, READ);
+                    }
+                }
+                if !b.is_empty() {
+                    list.ResourceBarrier(&b);
                 }
             }
-        }
-        for i in 0..2 {
-            let Some(eye) = self.eyes[i].as_mut() else {
-                return false;
-            };
-            if eye.optical_flow {
-                let raw_state = eye.raw_flow.state;
-                eye.raw_flow.to(&list, READ);
+            for i in 0..2 {
+                let Some(eye) = self.eyes[i].as_ref() else {
+                    self.failed = true;
+                    restore_colors(&list);
+                    self.submit(&list, cursor);
+                    return false;
+                };
                 let (raw_flow, raw_format, rfw, rfh) = (
                     eye.raw_flow.raw(),
                     eye.raw_flow.format,
@@ -2733,12 +2835,69 @@ impl Impl {
                     [rfw, rfh, fw, fh],
                     reset,
                     false,
-                    &[Some(flow)],
+                    &[],
                 );
-                if let Some(eye) = self.eyes[i].as_mut() {
-                    eye.raw_flow.to(&list, raw_state);
+            }
+            {
+                let mut b = Vec::with_capacity(4);
+                for i in 0..2 {
+                    if let Some(eye) = self.eyes[i].as_mut() {
+                        eye.raw_flow.push_transition(&mut b, raw_states[i]);
+                        b.push(make_uav(eye.flow.raw()));
+                    }
                 }
-            } else {
+                if !b.is_empty() {
+                    list.ResourceBarrier(&b);
+                }
+            }
+            self.prepare_inputs(cursor, &list, [true, true], input);
+            for i in 0..2 {
+                let Some(eye) = self.eyes[i].as_mut() else {
+                    self.failed = true;
+                    restore_colors(&list);
+                    self.submit(&list, cursor);
+                    return false;
+                };
+                if !eye.interpolate(
+                    &list,
+                    colors[i],
+                    FFX_RESOURCE_STATE_COMPUTE_READ,
+                    input[i],
+                    frame_ms,
+                    reset,
+                    frame_id,
+                    true,
+                ) {
+                    self.failed = true;
+                    restore_colors(&list);
+                    self.submit(&list, cursor);
+                    return false;
+                }
+                eye.current ^= 1;
+            }
+            restore_colors(&list);
+        } else {
+            let _ = finish.Close(); // no optical flow: one list for the whole pair
+            if timed {
+                for q in 1..3 {
+                    stamp(&list, q);
+                }
+            }
+            {
+                let mut pre = Vec::with_capacity(2);
+                pre.push(make_transition(colors[0].as_raw(), COPY, READ));
+                if distinct_colors {
+                    pre.push(make_transition(colors[1].as_raw(), COPY, READ));
+                }
+                list.ResourceBarrier(&pre);
+            }
+            for i in 0..2 {
+                let Some(eye) = self.eyes[i].as_ref() else {
+                    self.failed = true;
+                    restore_colors(&list);
+                    let _ = list.Close();
+                    return false;
+                };
                 let (flow, scd, fw, fh) = (
                     eye.flow.raw(),
                     eye.scd.raw(),
@@ -2757,70 +2916,46 @@ impl Impl {
                     [1, 1, fw, fh],
                     true,
                     true,
-                    &[Some(flow), Some(scd)],
+                    &[],
                 );
             }
-            let Some(eye) = self.eyes[i].as_mut() else {
-                return false;
-            };
-            if eye.optical_flow {
-                let current = eye.current as usize;
-                let previous = if reset { current } else { current ^ 1 };
-                eye.packed[current].to(&list, READ);
-                if previous != current {
-                    eye.packed[previous].to(&list, READ);
+            {
+                let mut b = Vec::with_capacity(4);
+                for i in 0..2 {
+                    if let Some(eye) = self.eyes[i].as_ref() {
+                        b.push(make_uav(eye.flow.raw()));
+                        b.push(make_uav(eye.scd.raw()));
+                    }
                 }
-                let (cur, cur_format, prev, scd, fw, fh) = (
-                    eye.packed[current].raw(),
-                    eye.packed[current].format,
-                    eye.packed[previous].raw(),
-                    eye.scd.raw(),
-                    eye.flow_width,
-                    eye.flow_height,
-                );
-                self.dispatch(
-                    cursor,
-                    &list,
-                    2,
-                    cur,
-                    cur_format,
-                    None,
-                    prev,
-                    [core::ptr::null_mut(), core::ptr::null_mut(), scd],
-                    [fw, fh, 3, 1],
-                    reset,
-                    false,
-                    &[Some(scd)],
-                );
+                if !b.is_empty() {
+                    list.ResourceBarrier(&b);
+                }
+            }
+            self.prepare_inputs(cursor, &list, [true, true], input);
+            for i in 0..2 {
                 let Some(eye) = self.eyes[i].as_mut() else {
+                    self.failed = true;
+                    restore_colors(&list);
+                    let _ = list.Close();
                     return false;
                 };
-                eye.packed[current].to(&list, D3D12_RESOURCE_STATE_COMMON);
-                if previous != current {
-                    eye.packed[previous].to(&list, D3D12_RESOURCE_STATE_COMMON);
+                if !eye.interpolate(
+                    &list,
+                    colors[i],
+                    FFX_RESOURCE_STATE_COMPUTE_READ,
+                    input[i],
+                    frame_ms,
+                    reset,
+                    frame_id,
+                    true,
+                ) {
+                    self.failed = true;
+                    restore_colors(&list);
+                    self.submit(&list, cursor);
+                    return false;
                 }
             }
-            self.prepare_inputs(cursor, &list, [i == 0, i == 1], input);
-            let Some(eye) = self.eyes[i].as_mut() else {
-                return false;
-            };
-            if !eye.interpolate(
-                &list,
-                colors[i],
-                FFX_RESOURCE_STATE_COPY_SRC,
-                input[i],
-                frame_ms,
-                reset,
-                frame_id,
-                true,
-            ) {
-                self.failed = true;
-                self.submit(&list, cursor);
-                return false;
-            }
-            if eye.optical_flow {
-                eye.current ^= 1;
-            }
+            restore_colors(&list);
         }
         if timed {
             stamp(&list, 3);

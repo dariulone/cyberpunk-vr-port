@@ -58,7 +58,7 @@ pub static mut CyberpunkVR_ScopeGbufferPartitionsSetting: i32 = 0;
 #[no_mangle]
 pub static mut CyberpunkVR_SubmitChainSetting: i32 = 1;
 #[no_mangle]
-pub static mut CyberpunkVR_DeferPresentSetting: i32 = 1;
+pub static mut CyberpunkVR_DeferPresentSetting: i32 = 0;
 #[no_mangle]
 pub static mut CyberpunkVR_GtSkipRenderQueueSetting: i32 = 0;
 

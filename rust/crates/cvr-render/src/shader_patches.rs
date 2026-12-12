@@ -18,7 +18,7 @@ use cvr_host::fast::{FastMap, FastSet};
 use core::ffi::c_void;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -347,14 +347,18 @@ mod ssr_tests {
         }
     }
 }
-/// Groups 10..=14 only make sense under engine stereo.
+/// Groups 10 and 12..=14 only make sense under engine stereo. Group 11 (`stereo_particle_lighting`)
+/// also carries eye-facing mode-0 DPL geometry (matching `asym_particles`) and the near-plane
+/// clamp fix in `SDPLComputeLighting`, both of which apply outside engine stereo too; its stereo
+/// Hi-Z branch only runs when the engine's stereo flag (`b0[32].x`) is set.
 fn stereo_only(group: usize) -> bool {
-    (10..=14).contains(&group)
+    matches!(group, 10 | 12..=14)
 }
 
 // ---- the library
 
 struct Patch {
+    key: u64,
     container: Vec<u8>,
     offsets: [u32; 4],
     fixed: bool,
@@ -379,6 +383,7 @@ const ES_HAM_FOLDER: &str = "hidden_area_es";
 impl Patch {
     fn new(container: Vec<u8>) -> Self {
         Patch {
+            key: 0,
             container,
             offsets: [0; 4],
             fixed: false,
@@ -489,6 +494,7 @@ fn library() -> &'static FastMap<u64, Patch> {
                 l.insert(
                     key,
                     Patch {
+                        key,
                         fixed: true,
                         group,
                         ..Patch::new(bytes)
@@ -1028,6 +1034,9 @@ fn fixed_twin(e: &Entry, container: &[u8], group: usize) -> *mut c_void {
     TWIN_HR.set(None);
     let twin = inner.create.as_ref().map_or(core::ptr::null_mut(), |c| c.create(container));
     count_twin(group, twin);
+    if group == STEREO_RT && !twin.is_null() {
+        note_stereo_rt_compute_built(e.patch.key);
+    }
     e.fixed_twin.store(twin, Ordering::Release);
     e.fixed_done.store(1, Ordering::Release);
     twin
@@ -1237,14 +1246,75 @@ pub(crate) struct PatchRef(&'static Patch);
 pub(crate) fn patch_of(code: &[u8]) -> Option<PatchRef> {
     patch_for(code).map(PatchRef)
 }
+/// Foveated NRD ReLAX compute shader hashes (`RayTracingFilterOutput`, Patch 2.51).
+const RT_FILTER_COMPUTE_HASHES: [u64; 4] = [
+    0x7fec_4fb5_202d_ad49,
+    0x968c_d949_979b_d459,
+    0x7344_229b_9c3a_5606,
+    0x52f4_0e2d_2f20_236d,
+];
+/// Foveated LocalShadow compute shader hashes (`FilterRayTracedLocalShadow` Pass 1 & 2, Patch 2.51).
+const RT_TRACE_COMPUTE_HASHES: [u64; 2] = [
+    0x3ed0_bd4a_1957_e0cc,
+    0x652d_b2d6_6186_50db,
+];
+/// Foveated RT Trace DXR RayGen library hashes (reflections opaque x2, transparent, diffuse GI, Patch 2.51).
+const RT_TRACE_LIBRARY_HASHES: [u64; 4] = [
+    0x7109_222e_dec1_f60a,
+    0x8c19_771b_034a_6916,
+    0x64a1_074b_e946_ecf9,
+    0x2a1c_588e_63d2_a5d2,
+];
+
+static STEREO_RT_FILTER_BUILT: AtomicBool = AtomicBool::new(false);
+static STEREO_RT_TRACE_BUILT: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Marks whether the current `CreateStateObject` call matched a foveated RT Trace DXR library.
+    static PENDING_RT_TRACE_LIB: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+fn note_stereo_rt_compute_built(key: u64) {
+    if RT_FILTER_COMPUTE_HASHES.contains(&key) {
+        STEREO_RT_FILTER_BUILT.store(true, Ordering::Release);
+    } else if RT_TRACE_COMPUTE_HASHES.contains(&key) {
+        STEREO_RT_TRACE_BUILT.store(true, Ordering::Release);
+    }
+}
+
+/// True when group 0 (`asym/` including `asym_fog`) is enabled so VolFog `cb6[32]` rewrites match patched shaders.
+pub fn asym_fog_active() -> bool {
+    group_enabled(0)
+}
+
+/// True when `stereo_rt` is enabled and at least one foveated NRD ReLAX compute twin compiled successfully.
+pub fn stereo_rt_filter_active() -> bool {
+    group_enabled(STEREO_RT) && STEREO_RT_FILTER_BUILT.load(Ordering::Acquire)
+}
+
+/// True when `stereo_rt` is enabled and at least one foveated RT Trace DXR library or LocalShadow compute twin compiled successfully.
+pub fn stereo_rt_trace_active() -> bool {
+    group_enabled(STEREO_RT) && STEREO_RT_TRACE_BUILT.load(Ordering::Acquire)
+}
+
 /// LibraryTwin: the stereo_rt twin of a state object's DXIL library while that group is on.
 pub fn library_twin(code: &[u8]) -> Option<&'static [u8]> {
     let p = patch_for(code)?;
-    (p.fixed && p.group == STEREO_RT && group_enabled(STEREO_RT)).then_some(&p.container[..])
+    if p.fixed && p.group == STEREO_RT && group_enabled(STEREO_RT) {
+        if RT_TRACE_LIBRARY_HASHES.contains(&p.key) {
+            PENDING_RT_TRACE_LIB.set(true);
+        }
+        Some(&p.container[..])
+    } else {
+        None
+    }
 }
 pub fn library_twin_created(ok: bool, libraries: u32) {
+    let had_rt_trace = PENDING_RT_TRACE_LIB.replace(false);
     let g = &counters().groups[STEREO_RT];
     if ok {
+        if had_rt_trace {
+            STEREO_RT_TRACE_BUILT.store(true, Ordering::Release);
+        }
         a64(g.binds).fetch_add(1, Ordering::Relaxed);
     }
     a32(if ok { g.built } else { g.failed }).fetch_add(libraries, Ordering::Relaxed);

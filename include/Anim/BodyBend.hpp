@@ -226,7 +226,7 @@ private:
     std::array<float,3> m_head{},m_lever{},m_neck{};
     std::array<float,3> m_acceptedNeck{};
     float m_right{},m_forward{},m_drop{},m_lastDrop{},m_measuredAngle{};
-    float m_squatDepth=.45f;
+    float m_squatDepth=.35f;
     float m_lastYaw{};
     bool m_haveYaw=false;
     std::array<float,3> m_stillNeck{};

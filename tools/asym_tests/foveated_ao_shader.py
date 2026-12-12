@@ -1,17 +1,17 @@
-"""Layer sky early-out and eye-tracked foveated cone counts onto DrawConeAO (33f28d9a0e7a8352).
+"""Layer sky early-out and eye-tracked foveated cone counts onto DrawConeAO (5/10/15-cone twins, both asym_ao and asym_ao_es).
 
 Reads live parameters from cb3[15] (bytes 240..255, inside the same 256B D3D12 CBV page,
-untouched by both the cone trace and the temporal shader 059246fd5e64ea98):
+untouched by both the cone trace and the temporal shader):
   cb3[15].x : packed left/mono gaze UV  (u_u16 | (v_u16 << 16)), 0..65535 -> [0, 1]
   cb3[15].y : packed right gaze UV      (u_u16 | (v_u16 << 16)), 0..65535 -> [0, 1]
   cb3[15].z : packed radial thresholds  (r_in_u16 | (r_out_u16 << 16)), 0..65535 -> [0, 1]
   cb3[15].w : (0x46414F00 | mode)
-              mode 0 = off (original 10 cones everywhere, no sky skip)
+              mode 0 = off (original cones everywhere, no sky skip)
               mode 1 = sky early-out only (skip (t1 & 31) == 16 before cone loop)
-              mode 2 = sky early-out + balanced foveated cones (10 / 5 / 3)
-              mode 3 = sky early-out + aggressive foveated cones (10 / 4 / 2)
+              mode 2 = sky early-out + balanced foveated cones (15->7/4, 10->5/3, 5->3/2)
+              mode 3 = sky early-out + aggressive foveated cones (15->5/3, 10->4/2, 5->2/2)
 
-Without the 0x46414F00 tag in cb3[15].w, mode defaults to 0 (identical to shipped asym_ao).
+Without the 0x46414F00 tag in cb3[15].w, mode defaults to 0 (identical to shipped asym_ao / asym_ao_es).
 """
 import argparse
 import math
@@ -26,8 +26,14 @@ sys.path.insert(0, str(HERE.parent / 'hidden_area_tests'))
 import ham_shaders as ham  # noqa: E402
 import dxil_container as dc  # noqa: E402
 
-TWO_PI_OVER_10 = '0x3FE41B2F80000000'
 TAG_HI24 = 0x46414F00  # "FAO\0"
+
+# Per-quality DrawConeAO cone schedules: orig_cones -> (samples_per_cone, mode2=(mid,out), mode3=(mid,out))
+CONE_PROFILES = {
+    15: (10, (7, 4), (5, 3)),  # High
+    10: (6,  (5, 3), (4, 2)),  # Medium
+    5:  (3,  (3, 2), (2, 2)),  # Low
+}
 
 
 def flt(v: float) -> str:
@@ -47,7 +53,52 @@ def replace_exact(text: str, old: str, new: str, count: int = 1) -> str:
 
 
 def patch_ir(ir: str) -> str:
-    has_merge = '%asym.mg.ms6' in ir
+    if '%fov.r15' in ir:
+        raise ValueError('IR already has foveated AO patch')
+
+    has_merge = '%asym.mg.ms = phi' in ir
+
+    # Auto-detect cone count (5 / 10 / 15), loop backedge, exit block, and optional ao_merge sample count.
+    m_cmp = re.search(
+        r'(?m)^  (%\d+) = icmp eq i32 (%\d+), (5|10|15)\n'
+        r'((?:  %asym\.mg\.[^\n]+\n)*)'
+        r'  br i1 \1, label %(\d+), label %(\d+)$',
+        ir,
+    )
+    if not m_cmp:
+        raise ValueError('Could not locate DrawConeAO cone loop compare (5/10/15)')
+    cmp_reg, cnt_reg, cones_s, _mg_block, exit_lbl, hdr_lbl = m_cmp.groups()
+    orig_cones = int(cones_s)
+    samples_per_cone, (m2_mid, m2_out), (m3_mid, m3_out) = CONE_PROFILES[orig_cones]
+
+    # Exact 2*pi/N literal used in loop header `%258 = fmul fast float %256, <dphi_lit>`.
+    mg_phi_pat = r'  %asym\.mg\.ms = phi i32 \[ 0, %\2 \], \[ (%asym\.mg\.ms\d+), %\1 \]\n' if has_merge else r'()'
+    m_hdr = re.search(
+        rf'; <label>:{hdr_lbl}[^\n]*; preds = %(\d+), %(\d+)\n'
+        r'  %\d+ = phi float \[ 0\.000000e\+00, %\2 \], \[ (%\d+), %\1 \]\n'
+        r'  %\d+ = phi float \[ 0\.000000e\+00, %\2 \], \[ (%\d+), %\1 \]\n'
+        r'  %\d+ = phi float \[ 0\.000000e\+00, %\2 \], \[ (%\d+), %\1 \]\n'
+        r'  %\d+ = phi float \[ 0\.000000e\+00, %\2 \], \[ (%\d+), %\1 \]\n'
+        r'  %\d+ = phi float \[ 5\.000000e-01, %\2 \], \[ %\d+, %\1 \]\n'
+        r'  %\d+ = phi i32 \[ 0, %\2 \], \[ %\d+, %\1 \]\n'
+        + mg_phi_pat
+        + r'  %\d+ = fmul fast float %\d+, (0x[0-9A-Fa-f]+)\n',
+        ir,
+    )
+    if not m_hdr:
+        raise ValueError(f'Could not locate cone loop header %{hdr_lbl} phis / 2pi/N literal (has_merge={has_merge})')
+    back_lbl, pre_lbl, ao_reg, bnx_reg, bny_reg, bnz_reg, mg_ms_reg, orig_dphi = m_hdr.groups()
+
+    # Locate t1 material load (`%174` in 2.5, `%177` in 2.51).
+    m_t1 = re.search(
+        r'(?m)^  (%\d+) = call %dx\.types\.ResRet\.i32 @dx\.op\.textureLoad\.i32\([^\n]+\n'
+        r'  (%\d+) = extractvalue %dx\.types\.ResRet\.i32 \1, 0$',
+        ir,
+    )
+    if not m_t1:
+        raise ValueError('Could not find t1 material textureLoad.i32')
+    t1_val = m_t1.group(2)
+
     # 1. Grow cb3 metadata size 236 -> 256 so row 15 (bytes 240..255) is in-bounds for DXIL validator.
     ir = replace_exact(
         ir,
@@ -60,19 +111,19 @@ def patch_ir(ir: str) -> str:
         '!{i32 0, %hostlayout.CustomConstantBuffer* undef, !"", i32 0, i32 3, i32 1, i32 256, null}',
     )
 
-    # 2. Replace all 3 occurrences of 2*pi/10 (jitter, azimuth step, sector solid-angle weight) with %fov.dphi
-    #    BEFORE emitting prelude (which itself references TWO_PI_OVER_10).
-    ir = replace_exact(ir, TWO_PI_OVER_10, '%fov.dphi', count=3)
+    # 2. Replace all 3 occurrences of 2*pi/N (jitter, azimuth step, sector solid-angle weight) with %fov.dphi
+    #    BEFORE emitting prelude (which itself references orig_dphi).
+    ir = replace_exact(ir, orig_dphi, '%fov.dphi', count=3)
 
     # 3. Emit cb3[15] decode + per-eye radial foveation tier right after `%10 = extractvalue ... %9, 2` in entry block.
     anchor_entry = '  %10 = extractvalue %dx.types.CBufRet.f32 %9, 2\n'
     inv_u16 = flt(1.0 / 65535.0)
-    dp10 = TWO_PI_OVER_10
-    dp5 = flt(2.0 * math.pi / 5.0)
-    dp4 = flt(2.0 * math.pi / 4.0)
-    dp3 = flt(2.0 * math.pi / 3.0)
-    dp2 = flt(2.0 * math.pi / 2.0)
-    inv_12pi = flt(1.0 / (12.0 * math.pi))
+    dp_orig = orig_dphi
+    dp_m2_mid = flt(2.0 * math.pi / m2_mid)
+    dp_m2_out = flt(2.0 * math.pi / m2_out)
+    dp_m3_mid = flt(2.0 * math.pi / m3_mid)
+    dp_m3_out = flt(2.0 * math.pi / m3_out)
+    inv_2pi_k = flt(1.0 / (2.0 * math.pi * samples_per_cone))
     prelude = '\n'.join([
         '  %fov.r15 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %5, i32 15)',
         '  %fov.gL = extractvalue %dx.types.CBufRet.i32 %fov.r15, 0',
@@ -119,109 +170,93 @@ def patch_ir(ir: str) -> str:
         '  %fov.out = fcmp fast ogt float %fov.d2, %fov.rout2',
         '  %fov.m2 = icmp eq i32 %fov.mode, 2',
         '  %fov.m3 = icmp sge i32 %fov.mode, 3',
-        '  %fov.n2a = select i1 %fov.mid, i32 5, i32 10',
-        '  %fov.n2 = select i1 %fov.out, i32 3, i32 %fov.n2a',
-        f'  %fov.dp2a = select i1 %fov.mid, float {dp5}, float {dp10}',
-        f'  %fov.dp2 = select i1 %fov.out, float {dp3}, float %fov.dp2a',
-        '  %fov.n3a = select i1 %fov.mid, i32 4, i32 10',
-        '  %fov.n3 = select i1 %fov.out, i32 2, i32 %fov.n3a',
-        f'  %fov.dp3a = select i1 %fov.mid, float {dp4}, float {dp10}',
-        f'  %fov.dp3 = select i1 %fov.out, float {dp2}, float %fov.dp3a',
-        '  %fov.na = select i1 %fov.m2, i32 %fov.n2, i32 10',
+        f'  %fov.n2a = select i1 %fov.mid, i32 {m2_mid}, i32 {orig_cones}',
+        f'  %fov.n2 = select i1 %fov.out, i32 {m2_out}, i32 %fov.n2a',
+        f'  %fov.dp2a = select i1 %fov.mid, float {dp_m2_mid}, float {dp_orig}',
+        f'  %fov.dp2 = select i1 %fov.out, float {dp_m2_out}, float %fov.dp2a',
+        f'  %fov.n3a = select i1 %fov.mid, i32 {m3_mid}, i32 {orig_cones}',
+        f'  %fov.n3 = select i1 %fov.out, i32 {m3_out}, i32 %fov.n3a',
+        f'  %fov.dp3a = select i1 %fov.mid, float {dp_m3_mid}, float {dp_orig}',
+        f'  %fov.dp3 = select i1 %fov.out, float {dp_m3_out}, float %fov.dp3a',
+        f'  %fov.na = select i1 %fov.m2, i32 %fov.n2, i32 {orig_cones}',
         '  %fov.n = select i1 %fov.m3, i32 %fov.n3, i32 %fov.na',
-        '  %fov.dpa = select i1 %fov.m2, float %fov.dp2, float ' + dp10,
+        f'  %fov.dpa = select i1 %fov.m2, float %fov.dp2, float {dp_orig}',
         '  %fov.dphi = select i1 %fov.m3, float %fov.dp3, float %fov.dpa',
-    ] + ([f'  %fov.inv6n = fmul fast float %fov.dphi, {inv_12pi}'] if has_merge else [])) + '\n'
+    ] + ([f'  %fov.inv_kn = fmul fast float %fov.dphi, {inv_2pi_k}'] if has_merge else [])) + '\n'
     ir = replace_exact(ir, anchor_entry, anchor_entry + prelude)
 
-    # 4. Replace fixed loop trip count 10 with %fov.n (regex-matched for 2.5 & 2.51 SSA numbering).
-    m_trip = re.search(r'(?m)^  (%\d+) = icmp eq i32 (%\d+), 10$', ir)
-    if not m_trip:
-        raise ValueError('Could not find fixed cone loop trip count `icmp eq i32 %N, 10`')
-    ir = ir[:m_trip.start()] + f'  {m_trip.group(1)} = icmp eq i32 {m_trip.group(2)}, %fov.n' + ir[m_trip.end():]
+    # 4. Replace fixed loop trip count N with %fov.n.
+    ir = replace_exact(ir, f'  {cmp_reg} = icmp eq i32 {cnt_reg}, {orig_cones}\n', f'  {cmp_reg} = icmp eq i32 {cnt_reg}, %fov.n\n')
 
-    # Locate t1 material load (`%174` in 2.5, `%177` in 2.51) and pre-loop block label (`%244` in 2.5, `%247` in 2.51).
-    m_t1 = re.search(
-        r'(?m)^  (%\d+) = call %dx\.types\.ResRet\.i32 @dx\.op\.textureLoad\.i32\([^\n]+\n'
-        r'  (%\d+) = extractvalue %dx\.types\.ResRet\.i32 \1, 0$',
+    # 5. Sky early-out at the end of preheader %{pre_lbl} (right before entering cone loop %{hdr_lbl}) when mode >= 1.
+    m_pre = re.search(
+        rf'(?m)^(  %\d+ = fmul fast float %\d+, 0x[0-9A-Fa-f]+\n)  br label %{hdr_lbl}\n',
         ir,
     )
-    if not m_t1:
-        raise ValueError('Could not find t1 material textureLoad.i32')
-    t1_val = m_t1.group(2)
+    if not m_pre:
+        raise ValueError(f'Could not locate preheader step scale -> br label %{hdr_lbl}')
+    ir = replace_exact(
+        ir,
+        m_pre.group(0),
+        m_pre.group(1)
+        + '  %fov.sky_on = icmp sge i32 %fov.mode, 1\n'
+        + f'  %fov.sky_bits = and i32 {t1_val}, 31\n'
+        + '  %fov.is_sky = icmp eq i32 %fov.sky_bits, 16\n'
+        + '  %fov.skip_sky = and i1 %fov.sky_on, %fov.is_sky\n'
+        + f'  br i1 %fov.skip_sky, label %{exit_lbl}, label %{hdr_lbl}\n',
+    )
 
-    m_sky = re.search(r'(?m)^  (%\d+) = fmul fast float (%\d+), 0x3FC5555560000000\n  br label (%\d+)$', ir)
-    if not m_sky:
-        raise ValueError('Could not find pre-cone-loop sky branch anchor')
-    pre_labels = re.findall(r'(?m)^; <label>:(\d+) ', ir[:m_sky.start()])
-    if not pre_labels:
-        raise ValueError('Could not find pre-cone-loop basic block label')
-    pre_blk = '%' + pre_labels[-1]
-    loop_blk = m_sky.group(3)
-
+    # 6. Merge sky-skip and loop-exit values cleanly at %{exit_lbl} so ao_merge & u0 store stay intact.
+    two_pi = flt(2.0 * math.pi)
     m_post = re.search(
-        r'(?m)^; <label>:(\d+)(\s+); preds = (%\d+)\n'
-        r'  (%\d+) = call float @dx\.op\.dot3\.f32\(i32 55, float (%\d+), float (%\d+), float (%\d+), float \5, float \6, float \7\)[^\n]*\n'
-        r'  (%\d+) = call float @dx\.op\.unary\.f32\(i32 25, float \4\)[^\n]*\n'
-        r'  (%\d+) = fmul fast float \8, \5\n'
-        r'  (%\d+) = fmul fast float \8, \6\n'
-        r'  (%\d+) = fmul fast float \8, \7\n',
+        rf'(?m)^; <label>:{exit_lbl}[^\n]*; preds = %{back_lbl}\n'
+        rf'  (%\d+) = call float @dx\.op\.dot3\.f32\(i32 55, float {re.escape(bnx_reg)}, float {re.escape(bny_reg)}, float {re.escape(bnz_reg)}, float {re.escape(bnx_reg)}, float {re.escape(bny_reg)}, float {re.escape(bnz_reg)}\)[^\n]*\n'
+        r'  (%\d+) = call float @dx\.op\.unary\.f32\(i32 25, float \1\)[^\n]*\n'
+        rf'  (%\d+) = fmul fast float \2, {re.escape(bnx_reg)}\n'
+        rf'  (%\d+) = fmul fast float \2, {re.escape(bny_reg)}\n'
+        rf'  (%\d+) = fmul fast float \2, {re.escape(bnz_reg)}\n',
         ir,
     )
     if not m_post:
-        raise ValueError('Could not find cone-loop exit dot3/rsqrt block')
-    exit_lbl = '%' + m_post.group(1)
-    loop_pred = m_post.group(3)
-    dot_v, bn_x, bn_y, bn_z, rsq_v, n_x, n_y, n_z = (
-        m_post.group(4), m_post.group(5), m_post.group(6), m_post.group(7),
-        m_post.group(8), m_post.group(9), m_post.group(10), m_post.group(11),
-    )
-
-    m_ao_scale = re.search(r'(?m)^  (%\d+) = fmul fast float (%\d+), 0x3FC45F3060000000$', ir)
-    if not m_ao_scale:
-        raise ValueError('Could not find AO 1/(2*pi) scale anchor')
-    ao_dst, ao_src = m_ao_scale.group(1), m_ao_scale.group(2)
-
-    # 5. Sky early-out at the end of pre_blk (right before entering cone loop) when mode >= 1.
-    ir = replace_exact(
-        ir,
-        m_sky.group(0) + '\n',
-        f'  {m_sky.group(1)} = fmul fast float {m_sky.group(2)}, 0x3FC5555560000000\n'
-        '  %fov.sky_on = icmp sge i32 %fov.mode, 1\n'
-        f'  %fov.sky_bits = and i32 {t1_val}, 31\n'
-        '  %fov.is_sky = icmp eq i32 %fov.sky_bits, 16\n'
-        '  %fov.skip_sky = and i1 %fov.sky_on, %fov.is_sky\n'
-        f'  br i1 %fov.skip_sky, label {exit_lbl}, label {loop_blk}\n',
-    )
-
-    # 6. Merge sky-skip and loop-exit values cleanly at exit_lbl so ao_merge & u0 store stay intact.
-    two_pi = flt(2.0 * math.pi)
+        raise ValueError(f'Could not locate exit block %{exit_lbl} dot3/rsqrt')
+    r_dot, r_rsq, r_nx, r_ny, r_nz = m_post.groups()
     post_new = (
-        f'; <label>:{m_post.group(1)}{m_post.group(2)}; preds = {loop_pred}, {pre_blk}\n'
-        f'  %fov.ao_sum = phi float [ {ao_src}, {loop_pred} ], [ {two_pi}, {pre_blk} ]\n'
-        f'  %fov.bn_x = phi float [ {bn_x}, {loop_pred} ], [ 0.000000e+00, {pre_blk} ]\n'
-        f'  %fov.bn_y = phi float [ {bn_y}, {loop_pred} ], [ 0.000000e+00, {pre_blk} ]\n'
-        f'  %fov.bn_z = phi float [ {bn_z}, {loop_pred} ], [ 1.000000e+00, {pre_blk} ]\n'
-        + (f'  %fov.mg_ms = phi i32 [ %asym.mg.ms6, {loop_pred} ], [ 0, {pre_blk} ]\n' if has_merge else '')
-        + f'  {dot_v} = call float @dx.op.dot3.f32(i32 55, float %fov.bn_x, float %fov.bn_y, float %fov.bn_z, float %fov.bn_x, float %fov.bn_y, float %fov.bn_z)  ; Dot3(ax,ay,az,bx,by,bz)\n'
-        f'  {rsq_v} = call float @dx.op.unary.f32(i32 25, float {dot_v})  ; Rsqrt(value)\n'
-        f'  {n_x} = fmul fast float {rsq_v}, %fov.bn_x\n'
-        f'  {n_y} = fmul fast float {rsq_v}, %fov.bn_y\n'
-        f'  {n_z} = fmul fast float {rsq_v}, %fov.bn_z\n'
+        f'; <label>:{exit_lbl}                                     ; preds = %{back_lbl}, %{pre_lbl}\n'
+        f'  %fov.ao_sum = phi float [ {ao_reg}, %{back_lbl} ], [ {two_pi}, %{pre_lbl} ]\n'
+        f'  %fov.bn_x = phi float [ {bnx_reg}, %{back_lbl} ], [ 0.000000e+00, %{pre_lbl} ]\n'
+        f'  %fov.bn_y = phi float [ {bny_reg}, %{back_lbl} ], [ 0.000000e+00, %{pre_lbl} ]\n'
+        f'  %fov.bn_z = phi float [ {bnz_reg}, %{back_lbl} ], [ 1.000000e+00, %{pre_lbl} ]\n'
+        + (f'  %fov.mg_ms = phi i32 [ {mg_ms_reg}, %{back_lbl} ], [ 0, %{pre_lbl} ]\n' if has_merge else '')
+        + f'  {r_dot} = call float @dx.op.dot3.f32(i32 55, float %fov.bn_x, float %fov.bn_y, float %fov.bn_z, float %fov.bn_x, float %fov.bn_y, float %fov.bn_z)  ; Dot3(ax,ay,az,bx,by,bz)\n'
+        f'  {r_rsq} = call float @dx.op.unary.f32(i32 25, float {r_dot})  ; Rsqrt(value)\n'
+        f'  {r_nx} = fmul fast float {r_rsq}, %fov.bn_x\n'
+        f'  {r_ny} = fmul fast float {r_rsq}, %fov.bn_y\n'
+        f'  {r_nz} = fmul fast float {r_rsq}, %fov.bn_z\n'
     )
     ir = replace_exact(ir, m_post.group(0), post_new)
+
+    m_ao_norm = re.search(rf'(?m)^  (%\d+) = fmul fast float {re.escape(ao_reg)}, 0x3FC45F3060000000\n', ir)
+    if not m_ao_norm:
+        raise ValueError(f'Could not locate final AO normalization for {ao_reg}')
     ir = replace_exact(
         ir,
-        f'  {ao_dst} = fmul fast float {ao_src}, 0x3FC45F3060000000\n',
-        f'  {ao_dst} = fmul fast float %fov.ao_sum, 0x3FC45F3060000000\n',
+        m_ao_norm.group(0),
+        f'  {m_ao_norm.group(1)} = fmul fast float %fov.ao_sum, 0x3FC45F3060000000\n',
     )
+
     if has_merge:
+        m_lost = re.search(
+            rf'(?m)^  %asym\.mg\.lostf = uitofp i32 {re.escape(mg_ms_reg)} to float\n'
+            r'  %asym\.mg\.lost = fmul fast float %asym\.mg\.lostf, 0x[0-9A-Fa-f]+\n',
+            ir,
+        )
+        if not m_lost:
+            raise ValueError(f'Could not locate ao_merge lost-sample scale for {mg_ms_reg}')
         ir = replace_exact(
             ir,
-            '  %asym.mg.lostf = uitofp i32 %asym.mg.ms6 to float\n'
-            '  %asym.mg.lost = fmul fast float %asym.mg.lostf, 0x3F91111120000000\n',
+            m_lost.group(0),
             '  %asym.mg.lostf = uitofp i32 %fov.mg_ms to float\n'
-            '  %asym.mg.lost = fmul fast float %asym.mg.lostf, %fov.inv6n\n',
+            '  %asym.mg.lost = fmul fast float %asym.mg.lostf, %fov.inv_kn\n',
         )
     return ir
 
@@ -239,7 +274,7 @@ def build_dxil(source: bytes) -> bytes:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--in', dest='src', type=Path, required=True, help='Shipped asym_ao 33f28d9a0e7a8352.dxil')
+    p.add_argument('--in', dest='src', type=Path, required=True, help='Input asym_ao or asym_ao_es .dxil')
     p.add_argument('--out', type=Path, required=True, help='Output signed DXIL path')
     args = p.parse_args()
     original = args.src.read_bytes()

@@ -516,14 +516,20 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
         }
         WORLD_WAS[side] = on_world[side];
         let two_hand = two_hand_active();
-        let press_fresh = !two_hand && grip && !grip_spent[side] && tick.wrapping_sub(GRIP_PRESS_AT[side]) < 600;
-        let caught = !two_hand && grip && !grip_spent[side] && !weapon_equipped() && on_world[side] && CATCHABLE[side] && tick - WORLD_FROM[side] < 150 && GRIP_PRESS_AT[side] + 150 < WORLD_FROM[side];
+        let script_owned = super::body::placed_by_script(side) || super::body::holster_grip_active(side);
+        let climb_blocked = two_hand || script_owned || super::body::holster_near(side);
+        let press_fresh = !climb_blocked && grip && !grip_spent[side] && tick.wrapping_sub(GRIP_PRESS_AT[side]) < 600;
+        let caught = !climb_blocked && grip && !grip_spent[side] && !weapon_equipped() && on_world[side] && CATCHABLE[side] && tick - WORLD_FROM[side] < 150 && GRIP_PRESS_AT[side] + 150 < WORLD_FROM[side];
         let body_now = global_pose(actor[side]);
-        self::grab_step(side, &s, &origin, &mut to, &body_now, hold_grip && !two_hand, press_fresh, holding, dt, tick);
-        if (!hold_grip || two_hand) && climb_on[side] {
+        self::grab_step(side, &s, &origin, &mut to, &body_now, hold_grip && !two_hand && !script_owned, press_fresh, holding, dt, tick);
+        if (!hold_grip || two_hand || script_owned) && climb_on[side] {
             climb_on[side] = false;
-            cvr_host::vlog!("[physhands] {} hand lets go (the grip opened 150 ms ago)\n", if side == 1 { "right" } else { "left" });
-        } else if !two_hand && !grab_on[side] && !climb_on[side] && (press_fresh || caught) && s.climb != 0 && holding & (1 << side) == 0 {
+            cvr_host::vlog!(
+                "[physhands] {} hand lets go ({})\n",
+                if side == 1 { "right" } else { "left" },
+                if script_owned { "holster or script owns the hand" } else { "the grip opened 150 ms ago" }
+            );
+        } else if !climb_blocked && !grab_on[side] && !climb_on[side] && (press_fresh || caught) && s.climb != 0 && holding & (1 << side) == 0 {
             let feature = hold_feature(side, &body_now, &origin);
             if feature != Feature::None {
                 for k in 0..3 {
@@ -796,7 +802,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
         }
         // THE HAND'S PUSH ON THE BODY: how far tracking is held into the world, along the way out of it, on the floor --
         // only along the floor, the way out of the surface laid flat, scaled by how upright the surface is
-        if s.body_push != 0 && on_pushable[side] && !put && holding & (1 << side) == 0 && !climb_on[side] && !grab_on[side] {
+        if s.body_push != 0 && on_pushable[side] && !put && holding & (1 << side) == 0 && !climb_on[side] && !grab_on[side] && !script_owned {
             let now = global_pose(actor[side]);
             let n = pushed_out[side];
             let nh = (n[0] * n[0] + n[1] * n[1]).sqrt();

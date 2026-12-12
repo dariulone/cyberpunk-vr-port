@@ -568,10 +568,15 @@ impl Compose {
             self.scene_yaw
         }
     }
-    /// Tier 4 (FPP cinematic) and 5 (cinematic): the scene owns the player's camera.
-    unsafe fn fpp_comfort_wanted() -> bool {
+    /// Tier 4 (FPP cinematic) and 5 (cinematic), or a mod's scene that asked for comfort (`mod_comfort`, read once per
+    /// frame by `patch`): the scene owns the player's camera.
+    unsafe fn fpp_comfort_wanted(mod_comfort: bool) -> bool {
         // SAFETY: C++ service and the plugin's globals.
-        unsafe { super::live_reads::scene_cam_comfort_deg() > 0.0 && !g_isInVehicle && g_sceneTier.load(Ordering::Relaxed) >= 4 }
+        unsafe {
+            super::live_reads::scene_cam_comfort_deg() > 0.0
+                && !g_isInVehicle
+                && (g_sceneTier.load(Ordering::Relaxed) >= 4 || mod_comfort)
+        }
     }
     fn fpp_comfort_dt(&mut self) -> f32 {
         let (now, freq) = qpc();
@@ -770,11 +775,14 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
 
         let bd_push_owns = cvr_bd_push_owns_composition();
         let veh_state_enter = cvr_cpp_pose_vehicle_state();
+        // Once: the heading and the comfort filter agree for the whole frame, even if the workspot ends mid-frame.
+        let (scene_owned, scene_comfort) = super::scene_owns_camera::current();
         let native_main_base = use_native_main_heading(
             g_isInVehicle || veh_state_enter == 4 || veh_state_enter == 7,
             g_sceneTier.load(Ordering::Relaxed),
             cvr_cpp_device_cam_active(),
             g_bdActive.load(Ordering::Relaxed) != 0,
+            scene_owned,
         );
         if CyberpunkVR_CamWriteInPatch != 0 && CyberpunkVR_CamComposeAtWrite != 0 {
             if core::ptr::read_volatile(&raw const g_headingValid) != 0 {
@@ -794,7 +802,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                 if !have_body_tracking_yaw && native_main_base && CyberpunkVR_HeadingFromPreWrite != 0 {
                     // Absorb residual FPP comfort lag BEFORE latching/reading `taken` so Tier 4 -> Tier 3
                     // transitions never suffer a 1-frame snap.
-                    if !Compose::fpp_comfort_wanted() {
+                    if !Compose::fpp_comfort_wanted(scene_comfort) {
                         c.fpp_comfort_stop(current_player, frame_origin);
                     }
                     let scene_yaw = c.scene_stick_yaw_rad(current_player, frame_origin);
@@ -812,7 +820,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         }
                     }
                     let in_veh_exit = veh_state_enter == 4 || veh_state_enter == 7 || (c.veh_exit_until_qpc != 0 && now_ve < c.veh_exit_until_qpc);
-                    if in_veh_exit && !Compose::fpp_comfort_wanted() {
+                    if in_veh_exit && !Compose::fpp_comfort_wanted(scene_comfort) {
                         let stick_x = f32::from_bits(g_lookStickX.load(Ordering::Relaxed)).abs();
                         if let Some((pl, orig, prev_y)) = c.veh_exit_yaw {
                             if pl == current_player && orig == frame_origin && stick_x < 0.15 {
@@ -936,7 +944,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         } else if CyberpunkVR_HeadingFromPreWrite != 0 && native_main_base {
                             let mut yaw = native_heading.yaw;
                             // AN FPP CINEMATIC TURNS THE PLAYER'S OWN CAMERA: the comfort filter on the scene's part.
-                            if Compose::fpp_comfort_wanted() {
+                            if Compose::fpp_comfort_wanted(scene_comfort) {
                                 let dt = c.fpp_comfort_dt();
                                 let settings = SceneComfortSettings { dead_deg: super::live_reads::scene_cam_comfort_deg(), ..SceneComfortSettings::default() };
                                 let raw_scene = yaw - native_stick_yaw;

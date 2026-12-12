@@ -8,6 +8,13 @@ use super::snapshot::SharedPose;
 use super::state::*;
 use super::types::*;
 use super::*;
+use crate::body_place::{
+    actual_hips_drop, cancel_eye_rotation_delta, clamp_clip_offset, clamp_foot_dorsiflexion, clamp_hips_yaw,
+    clip_body_shift, clip_head_clearance_dz, clip_move, is_climb_or_vault, is_slide_move, lean_bend_params,
+    non_climb_clip_shift, plant_feet_weight, resolve_hips_z, squat_drop_from_neck, MAX_FOOT_DORSIFLEX_RAD,
+    MAX_HIPS_YAW_RAD,
+};
+use std::sync::atomic::Ordering;
 use crate::ladder;
 use crate::math::{dist3, dot3, norm3, quat_conj, quat_from_to, quat_mul, quat_norm, quat_rotate_vec, quat_scale};
 use crate::skeleton::{spine_flex, CHEST_RETRACTION, NECK_FLEX, UPPER_NECK_FLEX};
@@ -237,7 +244,8 @@ pub unsafe fn solve_leg(boneBuf: *mut u8, up_idx: i32, mid_idx: i32, end_idx: i3
 }
 
 /// Only the torso path while fitting the pose: full FK is needed just for the final writes.
-unsafe fn evaluate_torso(buffer: *mut u8, flexion: f32, head_rotation: &Q) -> VrikTorsoCandidate {
+/// `dir` is the unit 2D model-space lean/bend direction (`[0, 1]` = pure forward hip-hinge, bit-exact with `HEAD`).
+unsafe fn evaluate_torso(buffer: *mut u8, flexion: f32, dir: [f32; 2], head_rotation: &Q) -> VrikTorsoCandidate {
     let mut pose = VrikTorsoCandidate::ZERO;
     let (hips, head) = (g_VRHipsIdx, g_VRHeadBoneIdx);
     let push = |pose: &mut VrikTorsoCandidate, b: i32| {
@@ -259,14 +267,18 @@ unsafe fn evaluate_torso(buffer: *mut u8, flexion: f32, head_rotation: &Q) -> Vr
         return pose;
     }
     push(&mut pose, head);
+    // Right-hand axis `[-dir_y, dir_x, 0]` rotates `+Z` toward `[dir_x, dir_y, 0]` (`[-1, 0, 0]` for pure forward).
+    let ax = [-dir[1], dir[0], 0.0f32];
     for slot in 0..pose.count as usize {
         let bone = pose.bones[slot];
         if bone < 0 || bone >= VRIK_FKCount() || !s_referenceValid[bone as usize] {
             return pose;
         }
         if slot == 0 {
-            let tilt = [-sin(flexion * 0.3), 0.0, 0.0, cos(flexion * 0.3)];
+            let s = sin(flexion * 0.3);
+            let tilt = [ax[0] * s, ax[1] * s, 0.0, cos(flexion * 0.3)];
             pose.rotations[slot] = quat_mul(&tilt, &s_referenceModelRot[hips as usize]);
+            quat_norm(&mut pose.rotations[slot]);
             continue;
         }
         let parent = g_VRBoneParent[bone as usize] as i32;
@@ -287,6 +299,7 @@ unsafe fn evaluate_torso(buffer: *mut u8, flexion: f32, head_rotation: &Q) -> Vr
         pose.positions[slot] = p;
         if bone == head {
             pose.rotations[slot] = quat_mul(head_rotation, &g_VRHeadReferenceModelRot);
+            quat_norm(&mut pose.rotations[slot]);
             continue;
         }
         let (mut flex, mut share, mut hinge) = (0.0f32, 0.0f32, flexion);
@@ -304,11 +317,15 @@ unsafe fn evaluate_torso(buffer: *mut u8, flexion: f32, head_rotation: &Q) -> Vr
             flex = UPPER_NECK_FLEX;
             share = 0.55;
         }
-        let pitch = flex - hinge * (1.0 - share);
-        let bend = [sin(pitch * 0.5), 0.0, 0.0, cos(pitch * 0.5)];
+        let h_ang = hinge * (1.0 - share);
+        let sh = sin(h_ang * 0.5);
+        let hinge_q = [ax[0] * sh, ax[1] * sh, 0.0, cos(h_ang * 0.5)];
+        let flex_q = [sin(flex * 0.5), 0.0, 0.0, cos(flex * 0.5)];
+        let bend = quat_mul(&hinge_q, &flex_q);
         let head_part = quat_scale(head_rotation, share);
         let combined = quat_mul(&head_part, &bend);
         pose.rotations[slot] = quat_mul(&combined, &s_referenceModelRot[bone as usize]);
+        quat_norm(&mut pose.rotations[slot]);
     }
     let last = (pose.count - 1) as usize;
     let mut eye = quat_rotate_vec(&pose.rotations[last], &s_eyeInHead);
@@ -373,15 +390,22 @@ unsafe fn capture_native_legs() -> NativeLegs {
     legs
 }
 
-/// THE KNEE OVER THE TOES (CyberpunkVR_SquatKneeMode).
-unsafe fn knee_pole(legs: &NativeLegs, side: usize) -> V3 {
+/// THE KNEE OVER THE TOES (CyberpunkVR_SquatKneeMode): only active for stationary, floor-planted squat feet
+/// so moving/strafing swing-through toes never whip a knee mid-stride.
+unsafe fn knee_pole(legs: &NativeLegs, side: usize, stationary_w: f32) -> V3 {
     let mut out = legs.pole[side];
-    if CyberpunkVR_SquatKneeMode == 0 || !legs.toeValid[side] {
+    let st_w = clamp(if stationary_w.is_finite() { stationary_w } else { 0.0 }, 0.0, 1.0);
+    if CyberpunkVR_SquatKneeMode == 0 || !legs.toeValid[side] || !(st_w > 1e-3) {
+        return out;
+    }
+    let floor_w = 1.0 - smooth_range(legs.foot[side][2], 0.14, 0.22);
+    if !(floor_w > 1e-3) {
         return out;
     }
     let mut toe = [legs.toe[side][0] - legs.foot[side][0], legs.toe[side][1] - legs.foot[side][1], 0.0];
     let n = hypot(toe[0], toe[1]);
-    if !(n > 1e-3) {
+    let toe_w = smooth_range(n, 0.04, 0.08);
+    if !(n > 1e-3) || !(toe_w > 1e-3) {
         return out;
     }
     toe[0] /= n;
@@ -394,7 +418,11 @@ unsafe fn knee_pole(legs: &NativeLegs, side: usize) -> V3 {
     // toes never lead a knee more than a right angle off the animation's own knee
     let horizontal = hypot(native[0], native[1]);
     let agree = if horizontal > 1e-3 { (toe[0] * native[0] + toe[1] * native[1]) / horizontal } else { 1.0 };
-    let w = smooth_range(agree, 0.0, 0.5) * (if CyberpunkVR_SquatKneeMode == 1 { 1.0 } else { 0.5 });
+    let w = smooth_range(agree, 0.0, 0.5)
+        * (if CyberpunkVR_SquatKneeMode == 1 { 1.0 } else { 0.5 })
+        * st_w
+        * floor_w
+        * toe_w;
     for k in 0..3 {
         out[k] = native[k] + (toe[k] - native[k]) * w;
     }
@@ -514,19 +542,21 @@ unsafe fn save_legs(boneBuf: *mut u8, joints: &[i32; 6]) -> *mut BendLegRestore 
     saved
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn apply_body_bend(
     boneBuf: *mut u8,
     mut angle: f32,
+    dir: [f32; 2],
+    fit_weight: f32,
     head_rotation: &Q,
     squat_drop: f32,
-    hips_drop: f32,
-    head_delta_model: Option<&V3>,
+    eye_target_opt: Option<&V3>,
     mut limit_weight: f32,
     native: Option<&NativeLegs>,
-) {
+) -> Option<*mut BendLegRestore> {
     // (run on at no angle while the limit fades out: see kBendLimitTime)
     if !angle.is_finite() || (angle <= 1e-5 && !(limit_weight > 0.0)) {
-        return;
+        return None;
     }
     angle = clamp(angle, 0.0, MAX_BEND);
     limit_weight = smooth_range(if limit_weight.is_finite() { limit_weight } else { 1.0 }, 0.0, 1.0);
@@ -535,7 +565,7 @@ unsafe fn apply_body_bend(
     let flexion = min(1.30899694, angle * gain);
     let (hips, head) = (g_VRHipsIdx, g_VRHeadBoneIdx);
     if hips < 0 || hips >= VRIK_FKCount() || !s_referenceValid[hips as usize] {
-        return;
+        return None;
     }
     let hu = hips as usize;
     let joints = leg_joints();
@@ -587,26 +617,26 @@ unsafe fn apply_body_bend(
             length[side][1] = dist3(&g_fkPos[j[1] as usize], &g_fkPos[j[2] as usize]);
         }
     }
-    let weight = bend_weight(angle);
+    let weight = clamp(max(bend_weight(angle), fit_weight), 0.0, 1.0);
     let initial_pelvis = g_fkPos[hu];
-    let preferred = [initial_pelvis[0], initial_pelvis[1] - 0.045 * weight, initial_pelvis[2] + 0.02 * weight - squat_drop];
-    let mut head_bound = s_eyeReferenceValid && head_delta_model.is_some();
-    if head_bound {
-        for k in 0..3 {
-            head_bound = head_bound && head_delta_model.unwrap()[k].is_finite();
-        }
-    }
+    let preferred = [
+        initial_pelvis[0] - 0.045 * dir[0] * weight,
+        initial_pelvis[1] - 0.045 * dir[1] * weight,
+        initial_pelvis[2] + 0.02 * weight - squat_drop,
+    ];
+    let mut head_bound = s_eyeReferenceValid && eye_target_opt.is_some();
     let mut eye_target = [0.0f32; 3];
-    if head_bound {
-        let hd = head_delta_model.unwrap();
+    if let Some(et) = eye_target_opt {
         for k in 0..3 {
-            let ref_hips_k = s_referenceModelPos[hu][k] - if k == 2 { hips_drop } else { 0.0 };
-            eye_target[k] = s_neutralEyeModel[k] + hd[k] + initial_pelvis[k] - ref_hips_k;
+            head_bound = head_bound && et[k].is_finite();
+        }
+        if head_bound {
+            eye_target = *et;
         }
     }
     let reach_of = |side: usize| {
         let (u, l) = (length[side][0], length[side][1]);
-        min((u + l) * 0.999999, sqrt(u * u + l * l + 2.0 * u * l * cos(0.20 * weight)))
+        min((u + l) * 0.996, sqrt(u * u + l * l + 2.0 * u * l * cos(0.20 * weight)))
     };
     let fit = |candidate: &VrikTorsoCandidate, pelvis: &mut V3| -> f32 {
         if !candidate.valid {
@@ -629,6 +659,7 @@ unsafe fn apply_body_bend(
                 pelvis[2] += (above_limit - pelvis[2]) * limit_weight;
             }
         }
+        pelvis[2] = max(0.22, pelvis[2]);
         let mut excess = 0.0f32;
         if legs {
             for side in 0..2 {
@@ -642,19 +673,20 @@ unsafe fn apply_body_bend(
         }
         excess
     };
-    let mut selected = evaluate_torso(boneBuf, flexion, head_rotation);
+    let mut selected = evaluate_torso(boneBuf, flexion, dir, head_rotation);
     if !selected.valid {
-        return;
+        return None;
     }
     let mut pelvis = [0.0f32; 3];
     let excess = fit(&selected, &mut pelvis);
-    if head_bound && legs && excess > 1e-5 {
-        // The closest feasible angle instead of sinking the body below the headset.
+    // Only back off flexion slightly on forward bends when feet are barely over-reached; never un-lean a lateral
+    // or crouched lean (which would pull the torso away from the head — foot glide keeps floor contact instead).
+    if head_bound && legs && excess > 1e-5 && excess < 0.08 && dir[1] > 0.7 {
         let mut previous = flexion;
         let mut best_excess = excess;
-        for step in 1..=32 {
-            let trial_angle = flexion * (1.0 - step as f32 / 32.0);
-            let trial = evaluate_torso(boneBuf, trial_angle, head_rotation);
+        for step in 1..=16 {
+            let trial_angle = flexion * (1.0 - step as f32 / 16.0);
+            let trial = evaluate_torso(boneBuf, trial_angle, dir, head_rotation);
             let mut trial_pelvis = [0.0f32; 3];
             let trial_excess = fit(&trial, &mut trial_pelvis);
             if trial_excess < best_excess {
@@ -666,9 +698,9 @@ unsafe fn apply_body_bend(
                 let (mut low, mut high) = (trial_angle, previous);
                 selected = trial;
                 pelvis = trial_pelvis;
-                for _ in 0..10 {
+                for _ in 0..8 {
                     let mid = (low + high) * 0.5;
-                    let middle = evaluate_torso(boneBuf, mid, head_rotation);
+                    let middle = evaluate_torso(boneBuf, mid, dir, head_rotation);
                     let mut at = [0.0f32; 3];
                     if fit(&middle, &mut at) <= 1e-5 {
                         low = mid;
@@ -691,6 +723,8 @@ unsafe fn apply_body_bend(
     };
     place_pelvis(&pelvis, &selected);
     if legs {
+        // Gentle knee softening (at most 3 cm) when a standing bend slightly stretches a leg; never slam the pelvis
+        // downward off the camera on deep crouched or sideways leans (glide foot horizontally on the floor instead).
         let mut lower = 0.0f32;
         for side in 0..2 {
             let reach = reach_of(side);
@@ -699,8 +733,10 @@ unsafe fn apply_body_bend(
             let max_z = feet[side][2] + sqrt(max(0.0, reach * reach - dx * dx - dy * dy));
             lower = min(lower, max_z - hip[2]);
         }
-        pelvis[2] += lower;
-        place_pelvis(&pelvis, &selected);
+        if lower < 0.0 {
+            pelvis[2] = max(0.22, pelvis[2] + max(-0.03, lower));
+            place_pelvis(&pelvis, &selected);
+        }
     }
     for slot in 1..selected.count as usize {
         let bone = selected.bones[slot];
@@ -718,12 +754,13 @@ unsafe fn apply_body_bend(
         g_VRIKBodyEyeBound = true;
     }
     if legs {
+        let st_w = 1.0 - smooth_range(s_stanceMotion, 0.06, 0.18);
         for side in 0..2 {
             let j = &joints[side * 3..side * 3 + 3];
             let mut pole = [0.0f32, 1.0, 0.0];
             // there, the knee on the animation's side of the leg too (a crouch's knees splay out); else ahead
             if own > 0.0 {
-                let n = knee_pole(native.unwrap(), side);
+                let n = knee_pole(native.unwrap(), side, st_w);
                 let len = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
                 if len > 1e-4 {
                     for k in 0..3 {
@@ -731,7 +768,24 @@ unsafe fn apply_body_bend(
                     }
                 }
             }
-            solve_leg(boneBuf, j[0], j[1], j[2], &feet[side], &pole);
+            let hip = g_fkPos[j[0] as usize];
+            let max_reach = (length[side][0] + length[side][1]) * 0.996;
+            let mut ft = feet[side];
+            if max_reach > 0.1 && dist3(&hip, &ft) > max_reach {
+                let dz = ft[2] - hip[2];
+                let max_h = if dz.abs() < max_reach {
+                    sqrt(max(0.0, max_reach * max_reach - dz * dz))
+                } else {
+                    0.0
+                };
+                let (dx, dy) = (ft[0] - hip[0], ft[1] - hip[1]);
+                let cur_h = hypot(dx, dy);
+                if cur_h > max_h && cur_h > 1e-4 {
+                    ft[0] = hip[0] + dx / cur_h * max_h;
+                    ft[1] = hip[1] + dy / cur_h * max_h;
+                }
+            }
+            solve_leg(boneBuf, j[0], j[1], j[2], &ft, &pole);
             VRIK_ComputeFK(boneBuf, VRIK_FKCount());
             write_local_rot(boneBuf, j[2], &g_fkRot[j[1] as usize], &foot_rot[side]);
             for k in 0..3 {
@@ -750,6 +804,7 @@ unsafe fn apply_body_bend(
     for i in 0..3 {
         g_VRIKBodyBendPelvis[i] = g_fkPos[hu][i] - initial_pelvis[i];
     }
+    if saved.is_null() { None } else { Some(saved) }
 }
 
 /// Passenger combat and swimming: the pelvis moved to fit the neutral upper posture under the HMD centre; seated, the
@@ -1368,9 +1423,9 @@ pub unsafe extern "C" fn VRIK_PlaceSwimmingBody(boneBuf: *mut u8, cameraTarget: 
 }
 
 /// The clip's torso for this buffer: read now, or -- the buffer still holding this frame's output -- as read before.
-unsafe fn clip_torso(boneBuf: *mut u8, bones: &[i32]) -> *mut NativeTorso {
+unsafe fn clip_torso(boneBuf: *mut u8, bones: &[i32], head_idx: i32) -> *mut NativeTorso {
     let count = bones.len() as i32;
-    if count <= 0 || count > 12 || s_referenceCameraBone < 0 || s_referenceCameraBone >= VRIK_FKCount() {
+    if count <= 0 || count > 12 {
         return core::ptr::null_mut();
     }
     for t in s_nativeTorso.iter_mut() {
@@ -1396,8 +1451,12 @@ unsafe fn clip_torso(boneBuf: *mut u8, bones: &[i32]) -> *mut NativeTorso {
         s_nativeTorsoNext = (s_nativeTorsoNext + 1) % 4;
     }
     VRIK_ComputeFK(boneBuf, VRIK_FKCount());
-    let c = g_fkPos[s_referenceCameraBone as usize];
-    if !c[0].is_finite() || !c[1].is_finite() || !c[2].is_finite() {
+    let hips_b = bones[0] as usize;
+    let hp = g_fkPos[hips_b];
+    let hr = g_fkRot[hips_b];
+    if !hp[0].is_finite() || !hp[1].is_finite() || !hp[2].is_finite()
+        || !hr[0].is_finite() || !hr[1].is_finite() || !hr[2].is_finite() || !hr[3].is_finite()
+    {
         return core::ptr::null_mut();
     }
     let t = &mut *t;
@@ -1409,21 +1468,39 @@ unsafe fn clip_torso(boneBuf: *mut u8, bones: &[i32]) -> *mut NativeTorso {
         t.native[i] = *bone_bytes(boneBuf, bones[i]);
         t.solved[i] = *bone_bytes(boneBuf, bones[i]);
     }
-    t.camera = c;
-    t.hips = g_fkPos[bones[0] as usize];
+    t.hips = hp;
+    t.hips_rot = hr;
+    t.camera_valid = false;
+    if s_referenceCameraBone >= 0 && s_referenceCameraBone < VRIK_FKCount() {
+        let c = g_fkPos[s_referenceCameraBone as usize];
+        if c[0].is_finite() && c[1].is_finite() && c[2].is_finite() {
+            t.camera = c;
+            t.camera_valid = true;
+        }
+    }
+    t.head_valid = false;
+    if head_idx >= 0 && head_idx < VRIK_FKCount() {
+        let h = g_fkPos[head_idx as usize];
+        if h[0].is_finite() && h[1].is_finite() && h[2].is_finite() {
+            t.head = h;
+            t.head_valid = true;
+        }
+    }
     CyberpunkVR_DebugClipBody[11] = 0.0;
     t
 }
 
-/// THE MOVES THAT ARE THE CLIP'S: a slide (detailed 5, or plain 10), a fall (14), the jumps (18..22) and the
-/// landings (23..25).
-fn clip_move(detailed: i32, plain: i32) -> bool {
-    plain == 10 || detailed == 5 || detailed == 14 || (18..=25).contains(&detailed)
+/// True from the very first frame the player enters Slide (`loco == 10 || detailed == 5`) through the entire
+/// reclined slide recovery (`s_clipIsSlide && s_clipBodyWeight > 0.02`), so chest/shoulder holsters hide before
+/// swinging across the player's face and reappear immediately once standing back up.
+pub fn is_slide_clip_active() -> bool {
+    // SAFETY: plain scalar locomotion globals updated on main thread by vrik::tick + atomic clip flag.
+    SLIDE_CLIP_ACTIVE.load(Ordering::Relaxed) || unsafe { is_slide_move(g_VRLocomotionDetailed, g_VRLocomotionState) }
 }
 
-/// How much of the body is the clip's, eased over about 80 ms; a move holds it until its camera bone is back near
-/// standing height. `engaged` is true on the solve the clip's body comes in.
-unsafe fn clip_body_weight(clip: *const NativeTorso, engaged: &mut bool) -> f32 {
+/// How much of the body is the clip's: jump/fall/landing keep `HEAD`'s 80 ms ease and standing-height hold;
+/// climb/vault (35 ms) and slide (20 ms) engage briskly so the torso never lingers around a rapidly moving camera.
+unsafe fn clip_body_weight(clip: *const NativeTorso, cam_pos: &V3, engaged: &mut bool) -> f32 {
     let now = steady_us();
     let dt = if s_clipBodyAtUs != 0 { clamp((now - s_clipBodyAtUs) as f32 * 1e-6, 0.0, 0.1) } else { 0.0 };
     s_clipBodyAtUs = now;
@@ -1433,19 +1510,42 @@ unsafe fn clip_body_weight(clip: *const NativeTorso, engaged: &mut bool) -> f32 
     *engaged = moving && !s_clipLatched && s_clipBodyWeight <= 0.0;
     if moving {
         s_clipLatched = true;
+        s_clipIsClimbVault = is_climb_or_vault(g_VRLocomotionDetailed, g_VRLocomotionState);
+        s_clipIsSlide = is_slide_move(g_VRLocomotionDetailed, g_VRLocomotionState);
     }
     let mut want = 0.0f32;
     if s_clipLatched && !clip.is_null() && clip_moves {
-        let drop = s_referenceCameraHeight - (*clip).camera[2];
-        want = if moving { 1.0 } else { clamp((drop - 0.05) / 0.25, 0.0, 1.0) };
+        if moving {
+            want = 1.0;
+        } else if s_clipIsClimbVault {
+            let in_crouch_now = g_VRLocomotionState == 1 || g_VRLocomotionDetailed == 3;
+            if !in_crouch_now {
+                let dz = if (*clip).camera_valid { (s_referenceCameraHeight - (*clip).camera[2]).abs() } else { 0.0 };
+                let dxy = hypot(cam_pos[0], cam_pos[1]);
+                want = max(clamp((dz - 0.05) / 0.25, 0.0, 1.0), clamp((dxy - 0.04) / 0.18, 0.0, 1.0));
+            }
+        } else {
+            let drop = if (*clip).camera_valid { s_referenceCameraHeight - (*clip).camera[2] } else { 0.0 };
+            want = clamp((drop - 0.05) / 0.25, 0.0, 1.0);
+        }
     }
     if !moving && want <= 0.0 {
         s_clipLatched = false;
+        s_clipIsClimbVault = false;
+        s_clipIsSlide = false;
     }
-    s_clipBodyWeight += (want - s_clipBodyWeight) * min(1.0, dt / 0.08);
+    let tau = if s_clipIsSlide && want > s_clipBodyWeight {
+        0.020
+    } else if s_clipIsClimbVault && want > s_clipBodyWeight {
+        0.035
+    } else {
+        0.08
+    };
+    s_clipBodyWeight += (want - s_clipBodyWeight) * min(1.0, dt / tau);
     if (want - s_clipBodyWeight).abs() < 1e-3 {
         s_clipBodyWeight = want;
     }
+    SLIDE_CLIP_ACTIVE.store(s_clipIsSlide && s_clipBodyWeight > 0.02, Ordering::Relaxed);
     s_clipBodyWeight
 }
 
@@ -1459,19 +1559,24 @@ fn quat_nlerp(a: &Q, b: &Q, t: f32) -> Q {
     out
 }
 
-/// THE FEET STAY WHERE THE ANIMATION PUTS THEM WHEN THE HIPS GO DOWN: in a squat (faded in over its first 3 cm), and
-/// wherever the placed hips stand 6-12 cm above the animation's, the legs solved onto the native feet.
-unsafe fn plant_feet(boneBuf: *mut u8, legs: &NativeLegs, squat_drop: f32, clip_weight: f32) {
+/// THE FEET STAY WHERE THE ANIMATION PUTS THEM WHEN THE HIPS GO DOWN, LIFT ON CROUCH STAND-UP, OR STRAFE YAW IS CLAMPED:
+/// standing, walking, forward running/sprinting, and crouch-walking leave `weight == 0` so native legs stay untouched.
+unsafe fn plant_feet(
+    boneBuf: *mut u8,
+    legs: &NativeLegs,
+    squat_drop: f32,
+    yaw_cut: f32,
+    clip_weight: f32,
+) -> Option<*mut BendLegRestore> {
     if !legs.valid || g_VRHipsIdx < 0 || g_VRHipsIdx >= VRIK_FKCount() {
-        return;
+        return None;
     }
     let lift = g_fkPos[g_VRHipsIdx as usize][2] - legs.hips[2];
-    let mut weight = max(smooth_range(squat_drop, 0.0, 0.03), smooth_range(lift, 0.06, 0.12));
-    weight *= 1.0 - clamp(if clip_weight.is_finite() { clip_weight } else { 0.0 }, 0.0, 1.0);
+    let weight = plant_feet_weight(squat_drop, lift, yaw_cut, clip_weight);
     if !(weight > 1e-3) {
-        return;
+        return None;
     }
-    weight = min(weight, 1.0);
+    let stationary_w = (1.0 - smooth_range(s_stanceMotion, 0.06, 0.18)) * (1.0 - smooth_range(yaw_cut.abs(), 0.05, 0.15));
     let j = leg_joints();
     // the native legs kept for a pass that feeds this output back in (VRIK_BeginBodySolve), as the bend keeps them
     let saved = save_legs(boneBuf, &j);
@@ -1482,7 +1587,7 @@ unsafe fn plant_feet(boneBuf: *mut u8, legs: &NativeLegs, squat_drop: f32, clip_
             before[i] = a4(br(boneBuf, l[i]));
         }
         let target = foot_target(legs, side);
-        let pole = knee_pole(legs, side);
+        let pole = knee_pole(legs, side, stationary_w);
         solve_leg(boneBuf, l[0], l[1], l[2], &target, &pole);
         VRIK_ComputeFK(boneBuf, VRIK_FKCount());
         write_local_rot(boneBuf, l[2], &g_fkRot[l[1] as usize], &legs.footRot[side]);
@@ -1502,6 +1607,77 @@ unsafe fn plant_feet(boneBuf: *mut u8, legs: &NativeLegs, squat_drop: f32, clip_
     for i in 0..s.count as usize {
         copy_bone(&mut s.solved[i], boneBuf, s.bones[i]);
     }
+    Some(saved)
+}
+
+/// Soft-clamp excessive upward running/walking toe pitch (`dorsiflexion`) so the boot sole stays natural under
+/// the player's gaze without touching standing idle, flat stance, or downward push-off.
+unsafe fn clamp_running_feet(
+    boneBuf: *mut u8,
+    mut saved: Option<*mut BendLegRestore>,
+    clip_w: f32,
+    is_crouch: bool,
+) {
+    let blend = clamp(1.0 - if clip_w.is_finite() { clip_w } else { 0.0 }, 0.0, 1.0);
+    if is_crouch || !(blend > 1e-3) || g_VRHipsIdx < 0 || g_VRHipsIdx >= VRIK_FKCount() {
+        return;
+    }
+    let j = leg_joints();
+    for &b in &j {
+        if b < 0 || b >= VRIK_FKCount() {
+            return;
+        }
+    }
+    let mut changed = false;
+    for side in 0..2 {
+        let shin = j[side * 3 + 1];
+        let foot = j[side * 3 + 2];
+        let toe = s_toeBone[side];
+        if toe < 0 || toe >= VRIK_FKCount() {
+            continue;
+        }
+        let neutral_pitch = if (foot as usize) < MAX_BONES
+            && (toe as usize) < MAX_BONES
+            && s_referenceValid[foot as usize]
+            && s_referenceValid[toe as usize]
+        {
+            let rf = s_referenceModelPos[foot as usize];
+            let rt = s_referenceModelPos[toe as usize];
+            let rh = hypot(rt[0] - rf[0], rt[1] - rf[1]);
+            if rh > 0.04 {
+                clamp(atan2(rt[2] - rf[2], rh), -0.75, -0.10)
+            } else {
+                -0.405
+            }
+        } else {
+            -0.405
+        };
+        let Some(new_rot) = clamp_foot_dorsiflexion(
+            &g_fkPos[foot as usize],
+            &g_fkPos[toe as usize],
+            &g_fkRot[foot as usize],
+            neutral_pitch,
+            MAX_FOOT_DORSIFLEX_RAD,
+            blend,
+        ) else {
+            continue;
+        };
+        if saved.is_none() {
+            saved = Some(save_legs(boneBuf, &j));
+        }
+        write_local_rot(boneBuf, foot, &g_fkRot[shin as usize], &new_rot);
+        s_bendLegOwned[foot as usize] = true;
+        changed = true;
+    }
+    if changed {
+        VRIK_ComputeFK(boneBuf, VRIK_FKCount());
+        if let Some(ptr) = saved {
+            let s = &mut *ptr;
+            for i in 0..s.count as usize {
+                copy_bone(&mut s.solved[i], boneBuf, s.bones[i]);
+            }
+        }
+    }
 }
 
 #[no_mangle]
@@ -1520,6 +1696,9 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
     VRIK_BeginBodySolve(boneBuf);
     let cam_pos = a3(camModelPos);
     let cam_rot = a4(camModelRot);
+    let tick_off = s_bodyTickOffset;
+    s_bodyTickOffset = [0.0; 2];
+    let is_crouch = g_VRLocomotionState == 1 || g_VRLocomotionDetailed == 3 || g_VRLocomotionDetailed == 30;
     // the angle eased (kBendEaseTime), and the bend's limit on the pelvis faded (kBendLimitTime)
     let bend_angle;
     {
@@ -1543,27 +1722,21 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         s_bendLimitW = if bend_angle > 1e-5 { min(1.0, s_bendLimitW + rate) } else { max(0.0, s_bendLimitW - rate) };
     }
     let hinge = hinge_drop(bend_angle);
-    let bend_placed = bend_angle > 1e-5 || s_bendLimitW > 0.0;
-    // Real-life SQUAT from the neck-pivot height (shared[90], else the raw HMD height [89]) past the deadzone.
+    // Real-life SQUAT from the neck-pivot height (shared[90], else the raw HMD height [89]) past g_VRSquatThreshold
+    // (0.20 m): immune to head tilts/nods/rolls, smoothly bleeding deadband to full physical crouch depth.
     let mut squat_drop = 0.0f32;
     if !g_pSharedHands.is_null() {
         let mut hy = SharedPose(90);
         if hy == 0.0 {
             hy = SharedPose(89);
         }
-        let ordinary_drop = -hy - g_VRSquatThreshold - hinge;
-        // During a confirmed floor reach: the neutral 8 cm neck-to-eye height removed, a small crouch threshold.
-        let reach_drop = -(hy + 0.08) - 0.02 - hinge;
-        let reach_weight = bend_weight(bend_angle);
-        let drop = ordinary_drop + (reach_drop - ordinary_drop) * reach_weight;
-        if drop > 0.0 {
-            squat_drop = drop;
-        }
-        // OpenXR metres to the game's, then clamp in game metres so high world_scale cannot push hips underground.
-        squat_drop *= super::camera_math::cvr_camera_world_scale();
-        if squat_drop > 0.7 {
-            squat_drop = 0.7;
-        }
+        squat_drop = squat_drop_from_neck(
+            hy,
+            g_VRSquatThreshold,
+            hinge,
+            bend_angle,
+            super::camera_math::cvr_camera_world_scale(),
+        );
     }
     // Squat deadzone (2 cm) + EMA (alpha 0.25), shared with the arm anchor through s_vrSharedSquatDrop.
     {
@@ -1595,7 +1768,6 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         chain[chain_n] = g_VRNeck1Idx;
         chain_n += 1;
     }
-    // Own the pelvis, keeping every native leg local transform.
     let hips = g_VRHipsIdx;
     // The clip's torso, read before anything below writes it.
     let mut torso = [0i32; 12];
@@ -1610,7 +1782,7 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         torso_n += 1;
         c += 1;
     }
-    let clip = clip_torso(boneBuf, &torso[..torso_n]);
+    let clip = clip_torso(boneBuf, &torso[..torso_n], headIdx);
     // Where the animation has the feet, before anything below moves the hips: under the animation's hips.
     let mut native_legs;
     if !clip.is_null() && hips >= 0 && (*clip).bones[0] == hips {
@@ -1626,7 +1798,7 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
     symmetric_stance(&mut native_legs);
     VRIK_ComputeFK(boneBuf, VRIK_FKCount());
     let mut clip_engaged = false;
-    let clip_w = clip_body_weight(clip, &mut clip_engaged);
+    let clip_w = clip_body_weight(clip, &cam_pos, &mut clip_engaged);
     let height_w = if s_bodyHeightValid && !cvr_cpp_vrik_fbt_body_active() {
         1.0 - clamp(if clip_w.is_finite() { clip_w } else { 0.0 }, 0.0, 1.0)
     } else {
@@ -1634,8 +1806,14 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
     };
     let body_scale = 1.0 + (s_bodyHeightScale - 1.0) * height_w;
     let hips_drop = s_bodyHipsDrop * height_w;
-    if hips_drop > 0.0 && native_legs.valid {
-        native_legs.hips[2] -= hips_drop;
+    let eff_hips_drop = if !clip.is_null() && native_legs.valid {
+        let min_foot_z = min(native_legs.foot[0][2], native_legs.foot[1][2]);
+        actual_hips_drop(hips_drop, body_scale, (*clip).hips[2], min_foot_z)
+    } else {
+        hips_drop
+    };
+    if eff_hips_drop > 0.0 && native_legs.valid {
+        native_legs.hips[2] -= eff_hips_drop;
     }
     if height_w > 1e-4 && (1.0 - body_scale).abs() > 1e-5 {
         apply_height_leg_scale(boneBuf, body_scale);
@@ -1647,23 +1825,81 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
     } else {
         None
     };
+    let orbit_xy = orbit.unwrap_or([0.0, 0.0]);
+    let pure_orbit_xy = [orbit_xy[0] - tick_off[0], orbit_xy[1] - tick_off[1]];
+
+    let mut head_model_rot = quat_mul(&cam_rot, &g_VRHeadReferenceModelRot);
+    quat_norm(&mut head_model_rot);
+    let eye_off = quat_rotate_vec(&head_model_rot, &s_eyeInHead);
+    let neutral_eye_off = quat_rotate_vec(&g_VRHeadReferenceModelRot, &s_eyeInHead);
+    let mut hd = [0.0f32; 3];
+    let mut have_hd = false;
+    if !pairedHeadDeltaModel.is_null() {
+        let raw = a3(pairedHeadDeltaModel);
+        if raw[0].is_finite() && raw[1].is_finite() && raw[2].is_finite() {
+            hd = raw;
+            have_hd = true;
+        }
+    }
+    let head_hd = cancel_eye_rotation_delta(&hd, &eye_off, &neutral_eye_off);
+    let base_delta = [
+        cam_pos[0],
+        cam_pos[1],
+        if s_referenceCameraValid { cam_pos[2] - s_referenceCameraHeight } else { 0.0 },
+    ];
+    let eye_target = [
+        s_neutralEyeModel[0] - neutral_eye_off[0] + base_delta[0] + pure_orbit_xy[0] + head_hd[0] + eye_off[0],
+        s_neutralEyeModel[1] - neutral_eye_off[1] + base_delta[1] + pure_orbit_xy[1] + head_hd[1] + eye_off[1],
+        s_neutralEyeModel[2] - neutral_eye_off[2] + base_delta[2] + head_hd[2] + eye_off[2],
+    ];
+    let lean_xy = if have_hd { [head_hd[0] - tick_off[0], head_hd[1] - tick_off[1]] } else { [0.0, 0.0] };
+    let (eff_bend_angle, bend_dir, lean_fit_w) = lean_bend_params(bend_angle, lean_xy);
+    let bend_placed = eff_bend_angle > 1e-5 || s_bendLimitW > 0.0;
+
+    // Remaining crouch-animation height deficit (`cam_pos.z - native_cam.z`): 0 during standing/walk/run/button-crouch,
+    // >0 only during physical crouch + its stand-up animation while `vr_physical_crouch_camera` pins `cam_pos.z`.
+    let crouch_anim_deficit = if !clip.is_null() && (*clip).camera_valid {
+        max(0.0, cam_pos[2] - (*clip).camera[2])
+    } else {
+        0.0
+    };
+
+    let mut yaw_cut = 0.0f32;
     if hips >= 0 && hips < g_VRBoneCount && s_referenceValid[hips as usize] && s_referenceCameraValid {
         let hu = hips as usize;
         let parent = g_VRBoneParent[hu] as i32;
-        // Bent-leg contacts are captured at native standing height first; physical descent is applied in the IK.
-        let mut target = [
-            s_referenceModelPos[hu][0],
-            s_referenceModelPos[hu][1],
-            s_referenceModelPos[hu][2] - hips_drop + (cam_pos[2] - s_referenceCameraHeight)
-                - (if bend_placed { 0.0 } else { squat_drop }),
+        // Keep `hips.xy` steady on `HEAD`'s `s_referenceModelPos + orbit` (zero forward/backward run bobbing and
+        // zero weapon-draw `fpp_xy` jump!), keep standing/running `hips.z` rock-steady on `stand_hips_z` (zero
+        // vertical running bounce!), smoothly use native `(*clip).hips[2]` in button crouch/crouch-walk, and
+        // soft-clamp extreme strafe pelvis yaw (`±26°`, 100% pitch/roll).
+        let stand_hips_z = s_referenceModelPos[hu][2] - hips_drop + (cam_pos[2] - s_referenceCameraHeight);
+        let base_z = if !clip.is_null() {
+            resolve_hips_z(
+                stand_hips_z,
+                (*clip).hips[2] - eff_hips_drop,
+                s_referenceCameraHeight - cam_pos[2],
+                crouch_anim_deficit,
+                is_crouch,
+                squat_drop,
+                bend_placed,
+            )
+        } else {
+            max(0.22, stand_hips_z - (if bend_placed { 0.0 } else { squat_drop }))
+        };
+        let target = [
+            s_referenceModelPos[hu][0] + orbit_xy[0],
+            s_referenceModelPos[hu][1] + orbit_xy[1],
+            base_z,
         ];
-        // The avatar placed about the optical centre in model space.
-        if let Some(o) = orbit {
-            target[0] += o[0];
-            target[1] += o[1];
-        }
+        let hips_rot = if !clip.is_null() && !bend_placed {
+            let (clamped_rot, cut) = clamp_hips_yaw(&(*clip).hips_rot, &s_referenceModelRot[hu], MAX_HIPS_YAW_RAD);
+            yaw_cut = cut;
+            clamped_rot
+        } else {
+            s_referenceModelRot[hu]
+        };
         write_local_pos(boneBuf, hips, &parent_pos(parent), &parent_rot(parent), &target);
-        write_local_rot(boneBuf, hips, &parent_rot(parent), &s_referenceModelRot[hu]);
+        write_local_rot(boneBuf, hips, &parent_rot(parent), &hips_rot);
         VRIK_ComputeFK(boneBuf, VRIK_FKCount());
         move_stance(&mut native_legs, &g_fkPos[hu]);
     }
@@ -1689,7 +1925,7 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
             if bone < 0 || bone >= g_VRBoneCount || !s_referenceValid[bone as usize] {
                 continue;
             }
-            // Rounded upper spine and a small chest retraction.
+            // Rounded upper spine and a small chest retraction (never bends on head tilt!).
             let (mut flex, mut head_share) = (0.0f32, 0.0f32);
             if (c as i32) < spine_count {
                 flex = spine_flex(c as i32, spine_count);
@@ -1716,18 +1952,37 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
             VRIK_ComputeFK(boneBuf, VRIK_FKCount());
         }
     }
-    // A SLIDE, A JUMP, A FALL AND A LANDING ARE THE CLIP'S BODY, where the clip has it about the player, eased.
+    // SLIDE, JUMP, FALL & LANDING: clamped `s_clipOffset + orbit` (keeps slide straight, never turns sideways or
+    // over-latches forward) plus downward-only `shift.z` so neck/chest never rise into the camera on slide entry.
+    // CLIMB & VAULT: live `clip_body_shift` onto `eye_target` so the body never lags behind the camera.
     if clip_engaged && !clip.is_null() && hips >= 0 && s_referenceValid[hips as usize] {
-        s_clipOffset[0] = s_referenceModelPos[hips as usize][0] - (*clip).hips[0];
-        s_clipOffset[1] = s_referenceModelPos[hips as usize][1] - (*clip).hips[1];
+        s_clipOffset = clamp_clip_offset([
+            s_referenceModelPos[hips as usize][0] - (*clip).hips[0],
+            s_referenceModelPos[hips as usize][1] - (*clip).hips[1],
+        ]);
     }
     if !clip.is_null() && clip_w > 0.0 {
         let clip = &*clip;
-        let mut shift = [s_clipOffset[0], s_clipOffset[1], 0.0];
-        if let Some(o) = orbit {
-            shift[0] += o[0];
-            shift[1] += o[1];
-        }
+        let shift = if s_clipIsClimbVault {
+            clip_body_shift(
+                &eye_target,
+                &clip.head,
+                &eye_off,
+                s_eyeReferenceValid && clip.head_valid,
+                [s_clipOffset[0] + orbit_xy[0], s_clipOffset[1] + orbit_xy[1]],
+            )
+        } else {
+            non_climb_clip_shift(
+                s_clipOffset,
+                orbit_xy,
+                cam_pos[2],
+                clip.camera[2],
+                clip.camera_valid,
+                eye_target[2],
+                clip.head[2],
+                s_eyeReferenceValid && clip.head_valid,
+            )
+        };
         for i in 0..clip.count as usize {
             let bone = clip.bones[i];
             let pos = bt(boneBuf, bone);
@@ -1755,6 +2010,23 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
             put4(rot, &q);
         }
         VRIK_ComputeFK(boneBuf, VRIK_FKCount());
+        // Slide entry guard (covers partial 0 < clip_w < 1 blend frames too): keep head/neck/collar cleanly below eyes.
+        if s_clipIsSlide && s_eyeReferenceValid && headIdx >= 0 && headIdx < VRIK_FKCount() && hips >= 0 {
+            let dz = clip_head_clearance_dz(eye_target[2], g_fkPos[headIdx as usize][2], 0.08);
+            if dz < -1e-4 {
+                let parent = g_VRBoneParent[hips as usize] as i32;
+                let mut local = [0.0f32, 0.0, dz];
+                if parent >= 0 {
+                    let inv = quat_conj(&g_fkRot[parent as usize]);
+                    local = quat_rotate_vec(&inv, &local);
+                }
+                let pos = bt(boneBuf, hips);
+                for k in 0..3 {
+                    *pos.add(k) += local[k];
+                }
+                VRIK_ComputeFK(boneBuf, VRIK_FKCount());
+            }
+        }
     }
     CyberpunkVR_DebugClipBody[0] = cam_pos[0];
     CyberpunkVR_DebugClipBody[1] = cam_pos[1];
@@ -1766,17 +2038,38 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
     CyberpunkVR_DebugClipBody[9] = clip_w;
     CyberpunkVR_DebugClipBody[10] = g_VRLocomotionDetailed as f32;
     // A camera's axes are not a skull bone's axes: preserve the reference basis.
-    let head_model_rot = quat_mul(&cam_rot, &g_VRHeadReferenceModelRot);
     let hp = g_VRBoneParent[headIdx as usize] as i32;
     write_local_rot(boneBuf, headIdx, &parent_rot(hp), &head_model_rot);
     VRIK_ComputeFK(boneBuf, VRIK_FKCount());
 
-    // standing (and walking) the native legs stay exactly as animated
+    // standing, walking, forward running/sprinting, and crouch-walking keep native legs untouched.
+    let mut leg_saved = None;
     if !bend_placed {
-        plant_feet(boneBuf, &native_legs, squat_drop, clip_w);
+        leg_saved = plant_feet(boneBuf, &native_legs, squat_drop, yaw_cut, clip_w);
     }
-    let head_delta = if pairedHeadDeltaModel.is_null() { None } else { Some(a3(pairedHeadDeltaModel)) };
-    apply_body_bend(boneBuf, bend_angle, &cam_rot, squat_drop, hips_drop, head_delta.as_ref(), s_bendLimitW, Some(&native_legs));
+    if let Some(bend_saved) = apply_body_bend(
+        boneBuf,
+        eff_bend_angle,
+        bend_dir,
+        lean_fit_w,
+        &cam_rot,
+        squat_drop,
+        if s_eyeReferenceValid { Some(&eye_target) } else { None },
+        s_bendLimitW,
+        Some(&native_legs),
+    ) {
+        leg_saved = Some(bend_saved);
+    }
+    clamp_running_feet(boneBuf, leg_saved, clip_w, is_crouch);
+    if !g_VRIKBodyEyeBound && s_eyeReferenceValid {
+        g_VRIKBodyEyeTarget = eye_target;
+        let e_off = quat_rotate_vec(&g_fkRot[headIdx as usize], &s_eyeInHead);
+        g_VRIKBodyEyeSolved = [
+            g_fkPos[headIdx as usize][0] + e_off[0],
+            g_fkPos[headIdx as usize][1] + e_off[1],
+            g_fkPos[headIdx as usize][2] + e_off[2],
+        ];
+    }
     VRIK_PublishBodyBones();
     if !clip.is_null() {
         let t = &mut *clip;
@@ -1865,7 +2158,11 @@ pub unsafe fn reset_cutscene_posture() {
     s_clipBodyWeight = 0.0;
     s_clipBodyAtUs = 0;
     s_clipLatched = false;
+    s_clipIsClimbVault = false;
+    s_clipIsSlide = false;
+    SLIDE_CLIP_ACTIVE.store(false, Ordering::Relaxed);
     s_clipOffset = [0.0, 0.195];
+    s_bodyTickOffset = [0.0; 2];
     g_VRIKBodyBendAngle = 0.0;
     g_VRIKBodyBendPelvis = [0.0; 3];
     s_nativeTorso = [NativeTorso::ZERO; 4];

@@ -9,7 +9,8 @@ use super::pose_identity::PoseIdentity;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use cvr_camera::image_ledger::{Image, ImagePoseLedger};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, RwLock};
+use cvr_host::fast::FastMap;
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
 use windows::Win32::Graphics::Direct3D12::ID3D12Object;
 
@@ -25,6 +26,10 @@ const _: () = assert!(core::mem::size_of::<ImagePose>() == 168);
 
 static IMAGES: LazyLock<ImagePoseLedger<PoseIdentity>> = LazyLock::new(ImagePoseLedger::new);
 static LIFETIME_MUTEX: Mutex<()> = Mutex::new(());
+/// Fast-path map of D3D12 object address -> live `Lifetime` sentinel pointer.
+/// Identity-checked and removed synchronously inside `lifetime_release` before the object frees, keeping address reuse ABA-safe.
+static TRACKED: LazyLock<RwLock<FastMap<usize, usize>>> =
+    LazyLock::new(|| RwLock::new(cvr_host::fast::fast_map()));
 const POSE_LIFETIME: GUID = GUID::from_values(
     0x8d1748d9,
     0x3642,
@@ -70,10 +75,23 @@ unsafe extern "system" fn lifetime_release(this: *mut c_void) -> u32 {
         let left = (*(this as *const Lifetime)).refs.fetch_sub(1, AcqRel) - 1;
         if left == 0 {
             let record = Box::from_raw(this as *mut Lifetime);
-            if record.list {
-                IMAGES.forget_list(record.address);
-            } else {
-                IMAGES.forget_resource(record.address);
+            if record.address != 0 {
+                let removed = {
+                    let mut tracked = TRACKED.write().unwrap_or_else(|e| e.into_inner());
+                    if tracked.get(&record.address).copied() == Some(this as usize) {
+                        tracked.remove(&record.address);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if removed {
+                    if record.list {
+                        IMAGES.forget_list(record.address);
+                    } else {
+                        IMAGES.forget_resource(record.address);
+                    }
+                }
             }
         }
         left
@@ -92,10 +110,25 @@ unsafe fn track_lifetime(object: *mut c_void, list: bool) -> bool {
     let Some(object) = ID3D12Object::from_raw_borrowed(&object) else {
         return false;
     };
+    let addr = object.as_raw() as usize;
+    if TRACKED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&addr)
+    {
+        return true;
+    }
     let created;
     let result;
     {
         let _guard = LIFETIME_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        if TRACKED
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&addr)
+        {
+            return true;
+        }
         let mut existing: *mut c_void = core::ptr::null_mut();
         let mut size = core::mem::size_of::<*mut c_void>() as u32;
         let found = object.GetPrivateData(
@@ -104,18 +137,33 @@ unsafe fn track_lifetime(object: *mut c_void, list: bool) -> bool {
             Some(&mut existing as *mut _ as *mut c_void),
         );
         if found.is_ok() && !existing.is_null() {
-            // GetPrivateData added a reference.
+            {
+                TRACKED
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(addr, existing as usize);
+            }
+            // GetPrivateData added a reference; drop after inserting so a last-ref release cleans up cleanly.
             drop(IUnknown::from_raw(existing));
             return true;
         }
         let raw = Box::into_raw(Box::new(Lifetime {
             vtbl: &LIFETIME_VTBL,
             refs: AtomicU32::new(1),
-            address: object.as_raw() as usize,
+            address: addr,
             list,
         }));
         created = IUnknown::from_raw(raw as *mut c_void);
         result = object.SetPrivateDataInterface(&POSE_LIFETIME, &created);
+        if result.is_ok() {
+            TRACKED
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(addr, raw as usize);
+        } else {
+            // Sole reference failed to attach: clear address so drop(created) never touches TRACKED or IMAGES.
+            (*raw).address = 0;
+        }
     }
     // Our reference goes; the object keeps its own.
     drop(created);

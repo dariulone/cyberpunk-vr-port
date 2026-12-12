@@ -14,13 +14,13 @@ pub struct StackFrame {
     pub local_vars: *mut c_void,
     pub params: *mut c_void,
     _unk20: i64,
-    _unk28: i64,
+    pub unk28: *mut c_void,
     pub data: *mut c_void,
     pub data_type: *mut IType,
     pub context: *mut c_void,
     pub parent: *mut StackFrame,
     _unk50: i16,
-    _unk58: i64,
+    pub unk58: i64,
     pub param_flags: u16,
     pub current_param: u8,
     pub use_direct_data: bool,
@@ -30,8 +30,8 @@ pub struct StackFrame {
     _unk98: *mut c_void,
     _unk_a0: u8,
 }
-assert_layout!(StackFrame, size = 0xA8, data = 0x30, data_type = 0x38, context = 0x40, parent = 0x48,
-    param_flags = 0x60, current_param = 0x62, use_direct_data = 0x63, is_root = 0x64, _unk98 = 0x98);
+assert_layout!(StackFrame, size = 0xA8, unk28 = 0x28, data = 0x30, data_type = 0x38, context = 0x40, parent = 0x48,
+    unk58 = 0x58, param_flags = 0x60, current_param = 0x62, use_direct_data = 0x63, is_root = 0x64, _unk98 = 0x98);
 
 type OpcodeHandler = unsafe extern "C" fn(*mut c_void, *mut StackFrame, *mut c_void, *mut c_void);
 static OPCODES: Reloc = Reloc::new(hashes::OpcodeHandlers);
@@ -108,8 +108,8 @@ assert_layout!(StackType, size = 0x10);
 #[repr(C)]
 pub struct CStack {
     vtable: usize,
-    _unk08: i64,
-    _unk10: *mut c_void,
+    pub unk08: i64,
+    pub unk10: *mut c_void,
     context18: *mut c_void,
     context20: *mut c_void,
     _unk28: *const Class,
@@ -118,7 +118,7 @@ pub struct CStack {
     pub result: *mut StackType,
     _pad48: [u8; 0x10],
 }
-assert_layout!(CStack, size = 0x58, context18 = 0x18, _unk28 = 0x28, args = 0x30, args_count = 0x38, result = 0x40);
+assert_layout!(CStack, size = 0x58, unk08 = 0x08, unk10 = 0x10, context18 = 0x18, _unk28 = 0x28, args = 0x30, args_count = 0x38, result = 0x40);
 
 static CSTACK_VTBL: Reloc = Reloc::new(hashes::CStack_vtbl);
 
@@ -138,6 +138,7 @@ impl StackFrame {
         unsafe {
             core::ptr::write_bytes(this, 0, 1);
             (*this).code = code;
+            (*this).unk28 = crate::engine::script_game_instance_ptr();
             (*this).context = context;
             (*this).is_root = true;
             let map = core::ptr::addr_of_mut!((*this)._unk68) as *mut u8;
@@ -166,8 +167,8 @@ impl CStack {
     pub fn new(rtti: &RttiSystem, context: *mut c_void, args: &mut [StackType], result: *mut StackType) -> Option<CStack> {
         Some(CStack {
             vtable: CSTACK_VTBL.get()?,
-            _unk08: 0,
-            _unk10: core::ptr::null_mut(),
+            unk08: 0,
+            unk10: core::ptr::null_mut(),
             context18: context,
             context20: context,
             _unk28: rtti.get_class(CName::hashed("IScriptable")).map_or(core::ptr::null(), |c| c as *const Class),

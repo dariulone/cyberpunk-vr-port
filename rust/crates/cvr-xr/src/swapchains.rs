@@ -779,7 +779,7 @@ pub unsafe extern "C" fn cvr_xr_next_capture_allocator(
     // SAFETY (whole body): the caller's ring and the C++ half's counters.
     unsafe {
         let Some(f) = ID3D12Fence::from_raw_borrowed(&fence) else { return false };
-        let next = (*index + 1) % 3;
+        let next = (*index + 1) % crate::capture_ring::CAPTURE_SLOTS as u32;
         let busy = *allocator_fence.add(next as usize);
         let (reached, removed) = fence_state(f, busy);
         if removed {

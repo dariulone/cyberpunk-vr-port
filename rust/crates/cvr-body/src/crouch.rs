@@ -7,7 +7,7 @@ pub fn crouch_threshold(value: f32) -> f32 {
     if value.is_finite() {
         clamp(value, 0.15, 0.55)
     } else {
-        0.45
+        0.35
     }
 }
 

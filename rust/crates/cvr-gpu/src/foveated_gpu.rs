@@ -451,8 +451,8 @@ fn compile_source(source: &str, entry: &core::ffi::CStr) -> Option<ID3DBlob> {
     }
     code
 }
-/// Serializes FXC (`d3dcompiler_47.dll`) invocations so concurrent initializers never race inside `D3DCompile`.
-static COMPILE_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes FXC (`d3dcompiler_47.dll`) invocations across foveated SR and RR so concurrent initializers never race inside `D3DCompile`.
+pub(crate) static COMPILE_LOCK: Mutex<()> = Mutex::new(());
 /// Cached FXC bytecode for `Prepare`, `Composite`, and `Merge` so toggling, resize, or re-init never re-runs `D3DCompile`.
 static PREPARE_DXBC: OnceLock<Vec<u8>> = OnceLock::new();
 static COMPOSITE_DXBC: OnceLock<Vec<u8>> = OnceLock::new();
@@ -1495,9 +1495,9 @@ mod tests {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
 
-    /// Serializes WARP device creation/teardown across tests in this module (`d3d10warp.dll` crashes on concurrent
+    /// Serializes WARP device creation/teardown across all `cvr-gpu` tests (`d3d10warp.dll` crashes on concurrent
     /// singleton-device teardown when tests finish on parallel threads).
-    static WARP_TEST_LOCK: Mutex<()> = Mutex::new(());
+    use crate::bench::WARP_SERIAL as WARP_TEST_LOCK;
 
     #[test]
     fn prepare_adds_crop_shift_to_center_motion_only() {

@@ -217,9 +217,9 @@ struct CvrXrRuntimeShared {std::atomic<float> horizontalFovDeg, verticalFovDeg, 
 static_assert(sizeof(CvrXrRuntimeShared) == 16, "mirrored by runtime_info.rs");
 extern "C" CvrXrRuntimeShared* cvr_xr_runtime_shared();
 // The capture's ring, owned by rust/crates/cvr-xr/src/capture_ring.rs (guarded by m_captureMutex).
-struct CvrXrCaptureRing {ID3D12CommandAllocator* allocators[3];ID3D12GraphicsCommandList* lists[3];ID3D12Fence* fence;HANDLE fenceEvent;
-                         UINT64 fenceValue;UINT64 allocatorFences[3];uint32_t allocatorIndex;};
-static_assert(sizeof(CvrXrCaptureRing) == 104 && offsetof(CvrXrCaptureRing, fenceValue) == 64, "mirrored by CaptureRing in capture_ring.rs");
+struct CvrXrCaptureRing {ID3D12CommandAllocator* allocators[5];ID3D12GraphicsCommandList* lists[5];ID3D12Fence* fence;HANDLE fenceEvent;
+                         UINT64 fenceValue;UINT64 allocatorFences[5];uint32_t allocatorIndex;};
+static_assert(sizeof(CvrXrCaptureRing) == 152 && offsetof(CvrXrCaptureRing, fenceValue) == 96, "mirrored by CaptureRing in capture_ring.rs");
 extern "C" CvrXrCaptureRing* cvr_xr_capture_ring();
 #endif
 // The head's tracking state, owned by rust/crates/cvr-xr/src/tracking.rs: the published head and its velocity, the
@@ -1598,13 +1598,13 @@ private:
 #endif
     std::mutex m_captureMutex;
 #if CVR_RUST_VRIK
-    ID3D12CommandAllocator* (&m_captureCmdAllocators)[3] = cvr_xr_capture_ring()->allocators;
+    ID3D12CommandAllocator* (&m_captureCmdAllocators)[5] = cvr_xr_capture_ring()->allocators;
     uint32_t& m_captureAllocatorIndex = cvr_xr_capture_ring()->allocatorIndex;
-    ID3D12GraphicsCommandList* (&m_captureCmdLists)[3] = cvr_xr_capture_ring()->lists;
+    ID3D12GraphicsCommandList* (&m_captureCmdLists)[5] = cvr_xr_capture_ring()->lists;
     ID3D12Fence*& m_captureFence = cvr_xr_capture_ring()->fence;
     HANDLE& m_captureFenceEvent = cvr_xr_capture_ring()->fenceEvent;
     UINT64& m_captureFenceValue = cvr_xr_capture_ring()->fenceValue;
-    UINT64 (&m_captureAllocatorFence)[3] = cvr_xr_capture_ring()->allocatorFences;
+    UINT64 (&m_captureAllocatorFence)[5] = cvr_xr_capture_ring()->allocatorFences;
 #else
     ID3D12CommandAllocator* m_captureCmdAllocators[3] = {};
     uint32_t m_captureAllocatorIndex = 0;

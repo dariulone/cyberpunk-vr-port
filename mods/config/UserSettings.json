@@ -1456,8 +1456,8 @@
           "name": "ReflexMode",
           "type": "string_list",
           "is_dynamic": false,
-          "value": "Disabled",
-          "index": 0,
+          "value": "Enabled",
+          "index": 1,
           "default_index": 1,
           "values": [
             "Disabled",

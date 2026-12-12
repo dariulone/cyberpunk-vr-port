@@ -573,8 +573,8 @@ fn resolve_smart_target_world(entity_id: u64, bone_name: u64) -> Option<([f32; 3
 
 fn smart_gun_params(call: &mut Call) {
     let this = call.this();
-    // Ensure the crosshair container stays visible whenever Smart-Link is actively updating targets.
-    super::crosshair::ensure_visible_for_smart();
+    // Ensure the crosshair container stays visible only while this Smart controller is active for a Smart weapon.
+    super::crosshair::ensure_visible_for_smart(&this);
     hide_smart_reticle_controller(&this);
     let has_smart_link = rt::field(&this, "m_hasSmartLink").is_some_and(|v| v.bool());
     let mut active = Vec::new();
@@ -646,8 +646,9 @@ fn smart_return_all(call: &mut Call) {
 }
 
 fn smart_state_change(call: &mut Call) {
-    super::crosshair::ensure_visible_for_smart();
-    hide_smart_reticle_controller(&call.this());
+    let this = call.this();
+    super::crosshair::ensure_visible_for_smart(&this);
+    hide_smart_reticle_controller(&this);
 }
 
 /// Walk `w`'s strict ancestor chain up to the HUD's top-level `Base Window` and return
@@ -869,7 +870,7 @@ pub(super) fn dev_smartlock_status() -> String {
     out
 }
 
-pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 14] = [
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 15] = [
     ("gameCameraSystem", "ProjectPoint", Kind::After, project_point),
     ("gameaiCyberwareBreachGameController", "OnBreachDataChanged", Kind::After, breach_changed),
     ("NpcNameplateGameController", "OnScreenProjectionUpdate", Kind::After, nameplate),
@@ -881,6 +882,7 @@ pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 14] = [
     ("DamageDigitLogicController", "OnScreenProjectionUpdate", Kind::After, digit_projection),
     ("AccumulatedDamageDigitLogicController", "OnScreenProjectionUpdate", Kind::After, digit_projection),
     ("ChatterLineLogicController", "UpdateProjection", Kind::After, chatter_projection),
+    ("CrosshairGameController_Smart_Rifl", "OnPreIntro", Kind::After, smart_state_change),
     ("CrosshairGameController_Smart_Rifl", "OnSmartGunParams", Kind::After, smart_gun_params),
     ("CrosshairGameController_Smart_Rifl", "ReturnAllTargetsToPool", Kind::After, smart_return_all),
     ("CrosshairGameController_Smart_Rifl", "OnCrosshairStateChange", Kind::After, smart_state_change),

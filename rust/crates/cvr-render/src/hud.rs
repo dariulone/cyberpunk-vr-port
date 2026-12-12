@@ -735,7 +735,15 @@ pub unsafe extern "C" fn cvr_hud_cb_rescan() {
     // SAFETY: 64 entries of upload_maps.rs's layout (the same 32 bytes).
     let n = unsafe { cvr_upload_maps_snapshot(maps.as_mut_ptr(), 64) }.min(64) as usize;
     let held = HELD_BLOCK.load(Relaxed);
+    let mut found_len = 512usize;
     let mut found = if held != 0 && cvr_hud_block_plausible(held as *const u8, w, h) {
+        for m in maps.iter().take(n) {
+            if m.ptr != 0 && held >= m.ptr && (held - m.ptr) as u64 + 512 <= m.size {
+                let avail = (m.size - (held - m.ptr) as u64) as usize;
+                found_len = avail.min(528);
+                break;
+            }
+        }
         held
     } else {
         0
@@ -752,6 +760,7 @@ pub unsafe extern "C" fn cvr_hud_cb_rescan() {
             let p = m.ptr + off as usize;
             if cvr_hud_block_plausible(p as *const u8, w, h) {
                 found = p;
+                found_len = ((m.size - off) as usize).min(528);
                 break 'maps;
             }
             off += 256;
@@ -773,7 +782,7 @@ pub unsafe extern "C" fn cvr_hud_cb_rescan() {
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: 512,
+            Width: 576,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -814,7 +823,10 @@ pub unsafe extern "C" fn cvr_hud_cb_rescan() {
         *r.hud_cb_copy_ptr = mapped.cast();
     }
     let copy_ptr = *r.hud_cb_copy_ptr;
-    core::ptr::copy_nonoverlapping(found as *const u8, copy_ptr, 512);
+    core::ptr::copy_nonoverlapping(found as *const u8, copy_ptr, found_len);
+    if found_len < 576 {
+        core::ptr::write_bytes(copy_ptr.add(found_len), 0, 576 - found_len);
+    }
     // Take over even from an earlier capture; only the first hand-over logs.
     if !(*r.hud_cb_from_ring).load(Acquire) {
         let copy = *r.hud_cb_copy;

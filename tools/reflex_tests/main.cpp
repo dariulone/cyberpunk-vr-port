@@ -6,7 +6,7 @@
 using namespace cvr::reflex;
 void Check(bool ok,const char* message) {if(!ok){std::fprintf(stderr,"%s\n",message);std::exit(1);}}
 int main() {
-    static_assert(DefaultMode==0,"Reflex must be disabled by default");
+    static_assert(DefaultMode==1,"Reflex must be enabled (On) by default");
     TimingState timing;
     Check(timing.version==1 && timing.frames[63].version==1,"Timing ABI initialization failed");
     Options input;int extension=7;
@@ -23,7 +23,7 @@ int main() {
         Check(std::memcmp(&input,&before,sizeof(input))==0,"Caller's options were mutated");
     }
     Options output;
-    Check(OverrideOptions(input,DefaultMode,true,output) && output.mode==0,"Default Reflex mode is not Off");
+    Check(OverrideOptions(input,DefaultMode,true,output) && output.mode==1,"Default Reflex mode is not On");
     Check(NormalizeMode(-1)==-1,"Explicit game-controlled mode must remain available");
     const int invalidModes[]={-2,-1,3};
     for(int mode:invalidModes)Check(!OverrideOptions(input,mode,true,output),"Invalid/game mode must pass through");

@@ -167,9 +167,10 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
             return false;
         }
 
-        // The optional panels' Prepare below may recreate their swapchains: from here on the record of the last
-        // accepted frame may name a destroyed one, until this cycle's own end succeeds and writes a new record.
-        (*c.last_submission).valid = false;
+        // The optional panels' Prepare below may recreate their swapchains: drop only the cached extra layers from the
+        // held submission so a transient xrEndFrame rejection still keeps the last accepted primary eye swapchains
+        // reusable instead of flashing an empty black frame (#463).
+        (*c.last_submission).extra_count = 0;
         let mut layer_proj: xr::CompositionLayerProjection = core::mem::zeroed();
         layer_proj.ty = xr::StructureType::COMPOSITION_LAYER_PROJECTION;
         let mut layer_quad: xr::CompositionLayerQuad = core::mem::zeroed();

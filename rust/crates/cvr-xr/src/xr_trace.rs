@@ -102,7 +102,7 @@ static WAKE: Condvar = Condvar::new();
 /// # Safety
 /// `fence` is a live ID3D12Fence or null.
 pub unsafe fn watch_capture(fence: *mut c_void, serial: u64, capture_ms: f64, value: u64) {
-    if !diagnostics() {
+    if !diagnostics() && !cvr_gpu::framegen_core::cvr_framegen_pacing_active() {
         return;
     }
     // SAFETY: as the caller vouches; one reference of our own, held while pending (a session restart may release the
@@ -152,10 +152,13 @@ fn watcher() {
             continue;
         }
         item.row[2] = crate::tracking::now_ms();
-        let n = CyberpunkVR_CaptureDoneCount.load(Relaxed);
-        // SAFETY: the ring's one writer (this thread); readers follow the count.
-        unsafe { (*(&raw mut CyberpunkVR_CaptureDoneTrace))[(n % 4096) as usize] = item.row };
-        CyberpunkVR_CaptureDoneCount.store(n + 1, Release);
+        cvr_gpu::framegen_core::observe_capture_gpu_q(item.row[2] - item.row[1]);
+        if diagnostics() {
+            let n = CyberpunkVR_CaptureDoneCount.load(Relaxed);
+            // SAFETY: the ring's one writer (this thread); readers follow the count.
+            unsafe { (*(&raw mut CyberpunkVR_CaptureDoneTrace))[(n % 4096) as usize] = item.row };
+            CyberpunkVR_CaptureDoneCount.store(n + 1, Release);
+        }
     }
 }
 

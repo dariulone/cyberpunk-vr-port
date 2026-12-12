@@ -334,6 +334,33 @@ fn sync_game_fps_lock(s: &mut State, dt: f64) {
     // SAFETY: the shared block's read.
     let target = f64::from(unsafe { cvr_cpp_xr_get_shared_slot(226) });
     if !(target >= 10.0) {
+        if s.fps_lock_value == 0 {
+            return;
+        }
+        let settings = super::game_system("GetSettingsSystem");
+        if settings.is_null() {
+            return;
+        }
+        // SAFETY: the settings system, held for the call.
+        let Some(enabled) = unsafe {
+            call_handle(
+                settings.instance,
+                "GetVar",
+                &[Value::U64(CName::add(c"/video/display").0), Value::U64(CName::add(c"MaximumFPS_OnOff").0)],
+            )
+        }
+        .filter(|h| !h.is_null()) else {
+            return;
+        };
+        // SAFETY: the config var, held for the call.
+        let ok = unsafe {
+            method::<bool>(enabled.instance, "GetValue", &[]) == Some(false)
+                || method::<()>(enabled.instance, "SetValue", &[Value::Bool(false)]).is_some()
+        };
+        if ok {
+            s.fps_lock_value = 0;
+            log!("[mechanics] vrik: the game's FPS lock off\n");
+        }
         return;
     }
     let value = (target.clamp(10.0, 240.0) + 0.5).floor() as i32;

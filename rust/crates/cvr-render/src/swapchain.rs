@@ -41,7 +41,6 @@ extern "C" {
     fn PrepareStartupLiveControls();
     fn InitOpenXREarly();
     fn FitLauncherResolutionToRuntime();
-    fn CyberpunkVRPort_EnableDredOnce();
     fn GetForcedSwapchainWidth() -> u32;
     fn GetForcedSwapchainHeight() -> u32;
     fn GetForcedDisplayModeWidth() -> u32;
@@ -386,6 +385,7 @@ unsafe extern "system" fn hooked_present(
 
     section(0);
     crate::engine_stereo::cvr_engine_stereo_note_present();
+    crate::block_rewrites::note_fog_present();
     crate::menu_lobby::cvr_menu_lobby_tick();
     // SAFETY: a plain tick.
     unsafe { cvr_sound_tick() };
@@ -697,7 +697,7 @@ unsafe fn plugin_pre_swapchain(device: *mut c_void, hwnd: *mut c_void) {
                 *r.game_hwnd = hwnd;
             }
             cvr_os_input_install();
-            CyberpunkVRPort_EnableDredOnce();
+            crate::cpp_services::CyberpunkVRPort_GpuDiagBeforeDevice();
             PrepareStartupLiveControls();
             InitOpenXREarly(); // creates the XR instance/session; InitGraphics needs it
             FitLauncherResolutionToRuntime(); // before the swapchain is sized from the pick
@@ -1169,6 +1169,26 @@ pub unsafe extern "C" fn cvr_swapchain_debug_name(
             c"<wide-conversion-failed>".as_ptr()
         }
     }
+}
+
+/// The game's `RenderDevice::ReflexSleep` (sub_1433E0990, called once per frame on GameThread at the end of
+/// `CBaseEngine::Tick` on all GPU vendors): runs original first, then sleeps for framegen's phase-locked GameThread
+/// pacing strictly BEFORE the next frame's `PatchCamera`.
+#[allow(non_upper_case_globals)]
+pub static mut cvr_framegen_gt_sleep_original: usize = 0;
+
+/// # Safety
+/// Called by the engine in place of `sub_1433E0990`, with its arguments.
+pub unsafe extern "C" fn cvr_framegen_gt_sleep(device: *mut c_void, frame_id: u32) {
+    // SAFETY: written once during detour install before the hook fires; called with the engine's own arguments.
+    unsafe {
+        let orig = cvr_framegen_gt_sleep_original;
+        if orig != 0 {
+            let f: unsafe extern "C" fn(*mut c_void, u32) = core::mem::transmute(orig);
+            f(device, frame_id);
+        }
+    }
+    cvr_gpu::framegen_core::cvr_framegen_pace_game_thread();
 }
 
 /// The direct queue handed to the game's swapchain, published by depth_capture.

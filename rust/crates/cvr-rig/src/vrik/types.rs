@@ -50,7 +50,11 @@ pub struct NativeTorso {
     pub native: [[u8; 48]; 12],
     pub solved: [[u8; 48]; 12],
     pub camera: [f32; 3],
+    pub camera_valid: bool,
     pub hips: [f32; 3],
+    pub hips_rot: [f32; 4],
+    pub head: [f32; 3],
+    pub head_valid: bool,
 }
 impl NativeTorso {
     pub const ZERO: Self = Self {
@@ -61,7 +65,11 @@ impl NativeTorso {
         native: [[0; 48]; 12],
         solved: [[0; 48]; 12],
         camera: [0.0; 3],
+        camera_valid: false,
         hips: [0.0; 3],
+        hips_rot: [0.0, 0.0, 0.0, 1.0],
+        head: [0.0; 3],
+        head_valid: false,
     };
 }
 

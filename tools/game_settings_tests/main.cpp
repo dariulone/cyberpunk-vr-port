@@ -119,7 +119,7 @@ int main(int argc,char** argv)try {
     for(const auto& group:preset["data"])for(const auto& option:group["options"])
         if(option["name"]=="ReflexMode") {
             reflexFound=true;
-            Check(option["value"]=="Disabled" && option["index"]==0,"shipped Reflex preset is not Off");
+            Check(option["value"]=="Enabled" && option["index"]==1,"shipped Reflex preset is not On");
         }
     Check(reflexFound,"shipped Reflex preset missing");
     bool crosshairFound=false;

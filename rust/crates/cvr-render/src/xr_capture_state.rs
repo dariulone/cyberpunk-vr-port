@@ -1295,7 +1295,7 @@ fn release_resources() {
 /// made when its slot is empty. False when one could not be made (the slots made so far are kept).
 ///
 /// # Safety
-/// `device` is an ID3D12Device; `allocators` and `lists` hold three slots, `fence` and `event` one each.
+/// `device` is an ID3D12Device; `allocators` and `lists` hold CAPTURE_SLOTS slots, `fence` and `event` one each.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_xr_capture_ensure_ring(
     device: *mut c_void,
@@ -1314,7 +1314,7 @@ pub unsafe extern "C" fn cvr_xr_capture_ensure_ring(
             return false;
         };
         if (*allocators).is_null() {
-            for i in 0..3 {
+            for i in 0..CAPTURE_SLOTS {
                 match device.CreateCommandAllocator::<ID3D12CommandAllocator>(
                     D3D12_COMMAND_LIST_TYPE_DIRECT,
                 ) {
@@ -1332,7 +1332,7 @@ pub unsafe extern "C" fn cvr_xr_capture_ensure_ring(
             }
         }
         if (*lists).is_null() {
-            for i in 0..3 {
+            for i in 0..CAPTURE_SLOTS {
                 let allocator = *allocators.add(i);
                 let Some(a) = ID3D12CommandAllocator::from_raw_borrowed(&allocator) else {
                     return false;

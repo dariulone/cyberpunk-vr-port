@@ -224,7 +224,7 @@ pub extern "C" fn cvr_ensure_live_control_file_exists() {
     // Who owns the XR frame loop: -1 auto (the submit thread on SteamVR, the inline pump on Virtual Desktop), 0 force
     // inline, 1 force the thread.
     w(c"xr_threaded_submit=-1\n");
-    w(c"xr_stage_replay=0\nxr_submit_chain=1\nxr_defer_present=1\nxr_gt_skip_render_queue=0\nxr_submit_chain_rev=1\n");
+    w(c"xr_stage_replay=0\nxr_submit_chain=1\nxr_defer_present=0\nxr_gt_skip_render_queue=0\nxr_submit_chain_rev=2\n");
     w(c"xr_force_fov=0\n");
     // The game pinned to the 3D V-Cache die at Load (cvr-ffi vcache_affinity.rs); 0 leaves the affinity alone.
     w(c"xr_vcache_affinity=1\n");
@@ -277,7 +277,7 @@ pub extern "C" fn cvr_ensure_live_control_file_exists() {
     w(c"xr_render_pose_submit=1\n");
     w(c"xr_pose_lag=1\n");
     w(c"xr_runtime=0\n");
-    w(&format(c"xr_nvidia_reflex=%d\n", &[Arg::I(0)])); // cvr::reflex::DefaultMode
+    w(&format(c"xr_nvidia_reflex=%d\n", &[Arg::I(1)])); // cvr::reflex::DefaultMode
     w(c"xr_local_shadow_reuse=0\n");
     // Only frame-matched, per-eye depth is submitted; synthetic frames omit it until their interpolation backend
     // supplies corresponding depth.

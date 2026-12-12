@@ -29,8 +29,8 @@ CACHES = ('shader_final.cache', 'staticshader_final.cache')
 REPO_SHADERS = os.path.join(REPO, 'src', 'Shaders')
 # Folder -> what rebuilds it from a shader cache (tools/asym_tests unless stated).
 GENERATORS = {
-    'asym': 'tools/asym_tests/asym_fog_shaders.py',
-    'asym_fog': 'tools/asym_tests/asym_fog_shaders.py',
+    'asym': 'tools/asym_tests/asym_fog_shaders.py + foveated_fog_shader.py',
+    'asym_fog': 'tools/asym_tests/asym_fog_shaders.py + foveated_fog_shader.py',
     'asym_ssr': 'tools/asym_tests/asym_ssr_shaders.py + foveated_ssr_shader.py',
     'asym_ssr_es': 'tools/asym_tests/asym_ssr_shaders.py (--es-out) + foveated_ssr_shader.py',
     'asym_ao': 'tools/asym_tests/asym_ao_shaders.py + foveated_ao_shader.py',
@@ -51,7 +51,7 @@ GENERATORS = {
     'stereo_merge': 'tools/asym_tests/stereo_ssr_merge_shaders.py',
     'stereo_particle_lighting': 'tools/asym_tests/stereo_particle_lighting_shaders.py',
     'stereo_probe_cull': 'tools/asym_tests/stereo_probe_cull_shaders.py',
-    'stereo_rt': 'tools/asym_tests/stereo_rt_shaders.py',
+    'stereo_rt': 'tools/asym_tests/stereo_rt_shaders.py + foveated_rt_trace_shaders.py + foveated_rt_filter_shaders.py',
     'scope_glass': 'src/Shaders/scope_glass_<hash>.dxil (PhysicalOpticsShaders)',
 }
 

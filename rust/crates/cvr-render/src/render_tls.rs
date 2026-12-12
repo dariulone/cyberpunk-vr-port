@@ -220,7 +220,7 @@ pub unsafe fn bind_descriptor(
     kind: u32,
     slot: u32,
     descriptor_ptr: *const usize,
-    _force: bool,
+    force: bool,
 ) {
     if state == 0 || descriptor_ptr.is_null() {
         return;
@@ -256,7 +256,7 @@ pub unsafe fn bind_descriptor(
         unsafe { *slot_flag = -1 };
         true
     } else {
-        unsafe { *handles.add(idx) != descriptor }
+        force || unsafe { *handles.add(idx) != descriptor }
     };
     if dirty {
         if descriptor != 0 {

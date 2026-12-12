@@ -273,6 +273,95 @@ fn queue_equipment(r: &Handle) {
 fn area_items_keys(area: f64) -> std::collections::HashSet<String> {
     rt::objs(&idt::ui_inventory(), "GetPlayerAreaItems", &[A::N(area)]).iter().map(|u| idt::key_of(&id16(u, "GetID", &[]))).collect()
 }
+/// Whether an equipped implant can be unequipped at a ripperdoc (RipperDocGameController.OnSlotClick /
+/// UnequipCyberware): EyesCW cannot be left empty (FaceUnequipBlocked); UnequipBlocked cannot be removed; a
+/// CapacityBooster cannot be removed if freeing its bonus would push installed cyberware over capacity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UnequipState {
+    Hidden,
+    Allowed(i32),
+    CapacityShortfall(f64),
+    Blocked,
+}
+fn booster_shortfall(available: f64, booster: f64) -> Option<f64> {
+    (available + 0.001 < booster).then_some(booster - available)
+}
+fn unequip_check(c: &Cw, area: &str) -> UnequipState {
+    if area == "EyesCW" {
+        return UnequipState::Hidden;
+    }
+    if c.vendor || !c.item.equipped || c.item.raw.is_null() {
+        return UnequipState::Blocked;
+    }
+    let pd = player_data();
+    let slot = n(&pd, "GetSlotIndex", &[c.item.id.a()]) as i32;
+    if slot < 0 || equip_id(&pd, area, slot) != Some(c.item.id) {
+        return UnequipState::Blocked;
+    }
+    if b(&c.item.raw, "HasTag", &[A::Name(cname("UnequipBlocked"))]) {
+        return UnequipState::Blocked;
+    }
+    if b(&c.item.raw, "HasTag", &[A::Name(cname("CapacityBooster"))]) {
+        let pl = player();
+        let eid = id16(&pl, "GetEntityID", &[]);
+        let ss = super::game_system("GetStatsSystem");
+        let available = n(&ss, "GetStatValue", &[eid.a(), A::N(ev("gamedataStatType", "HumanityAvailable"))]);
+        let booster = n(&ss, "GetStatValue", &[eid.a(), A::N(ev("gamedataStatType", "CapacityBoosterHumanity"))]);
+        if let Some(short) = booster_shortfall(available, booster) {
+            return UnequipState::CapacityShortfall(short);
+        }
+    }
+    UnequipState::Allowed(slot)
+}
+/// RipperDocGameController.UnequipCyberwareStyle: removing ArmsCW also clears an active Glamdoc arm style.
+fn clear_arms_style(pl: &Handle, pd: &Handle) {
+    if equip_id(pd, "ArmsCWStyle", 0).is_none() {
+        return;
+    }
+    let c = super::game_system("GetScriptableSystemsContainer");
+    let sys = o(&c, "Get", &[A::Name(cname("CyberwareCustomizationSystem"))]);
+    if !sys.is_null() {
+        let switcher = rt::call(&sys, "GetSavedData", &[])
+            .and_then(|d| Val::of(&d).f("switcherName").map(|v| unsafe { *(v.ptr as *const u64) }))
+            .unwrap_or(0);
+        let req = ink::new("SaveAndApplyCyberwareCustomizationDataRequest");
+        hset(&req, "enabled", 0.0);
+        if let Some(f) = rt::field(&req, "switcherName") {
+            // SAFETY: switcherName is a CName (u64).
+            unsafe { *(f.ptr as *mut u64) = switcher };
+        }
+        hset(&req, "switcherIndex", 0.0);
+        rt::call(&sys, "QueueRequest", &[A::H(&req)]);
+    }
+    let r = ink::new("UnequipRequest");
+    idt::hset_handle(&r, "owner", pl);
+    super::menu_main::set_enum_prop(&r, "areaType", "gamedataEquipmentArea", "ArmsCWStyle");
+    hset(&r, "slotIndex", 0.0);
+    hset(&r, "force", 0.0);
+    queue_equipment(&r);
+}
+fn unequip(m: &mut Menu, c: &Cw, area: &str) -> bool {
+    if !super::menu_vendor::ripper_session() || super::menu_vendor::purchasing(m) {
+        return false;
+    }
+    let UnequipState::Allowed(slot) = unequip_check(c, area) else {
+        return false;
+    };
+    let pl = player();
+    let pd = player_data();
+    if area == "ArmsCW" {
+        clear_arms_style(&pl, &pd);
+    }
+    let r = ink::new("UnequipRequest");
+    idt::hset_handle(&r, "owner", &pl);
+    hset(&r, "areaType", idt::area(area));
+    hset(&r, "slotIndex", f64::from(slot));
+    queue_equipment(&r);
+    m.gp.cyber.slot = slot;
+    m.gp.cyber.sell_armed = None;
+    cvr_host::log!("[VRMenu] cyberware unequipped: {} from {} slot {} (from Rust)\n", c.item.key, area, slot);
+    true
+}
 fn equip(m: &Menu, c: &Cw, area: &str, slot: i32) -> bool {
     if !super::menu_vendor::ripper_session() || super::menu_vendor::purchasing(m) {
         return false;
@@ -949,19 +1038,21 @@ pub(super) fn draw(m: &mut Menu, p: &Handle, _p2: &Handle) {
         let v = gp::glist(m, &host, "p1", "p1", P1X + 166.0, 370.0, 778.0, rows, 620.0, keep);
         v.borrow_mut().enable_mask();
         if let Some(sel) = m.gp.cyber.selected.clone().and_then(|k0| data.by_key.get(&k0).cloned()) {
-            let (ok, excess, _) = check(&sel, area, slot);
-            if excess > 0.0 {
-                k::text(p, 180.0, 1015.0, 740.0, 65.0, &format!("{}{}", tr("Не хватает лимита: ", "Capacity shortfall: "), excess.ceil() as i64), 29.0, k::RED, "left", false);
-            }
-            if data.vendor {
-                if sel.item.equipped {
+            if sel.item.equipped {
+                if data.vendor {
+                    let ustate = unequip_check(&sel, area);
+                    if let UnequipState::CapacityShortfall(short) = ustate {
+                        k::text(p, 180.0, 1015.0, 740.0, 65.0, &format!("{}{}", tr("Не хватает лимита: ", "Capacity shortfall: "), short.ceil() as i64), 29.0, k::RED, "left", false);
+                    }
+                    let show_unequip = ustate != UnequipState::Hidden;
+                    let (up_w, un_x, un_w) = equipped_action_layout(show_unequip);
                     let s2 = sel.clone();
                     action(
                         m,
                         p,
                         190.0,
                         1110.0,
-                        730.0,
+                        up_w,
                         "УЛУЧШИТЬ",
                         "UPGRADE",
                         Rc::new(move |m: &mut Menu, _| {
@@ -973,7 +1064,35 @@ pub(super) fn draw(m: &mut Menu, p: &Handle, _p2: &Handle) {
                         sel.upgrade.is_some(),
                         "cyberUpgrade",
                     );
-                } else {
+                    if show_unequip {
+                        let s3 = sel.clone();
+                        action(
+                            m,
+                            p,
+                            un_x,
+                            1110.0,
+                            un_w,
+                            "СНЯТЬ",
+                            "UNEQUIP",
+                            Rc::new(move |m: &mut Menu, _| {
+                                if unequip(m, &s3, area) {
+                                    m.gp.cyber.refresh_at = Some(m.time + 0.6);
+                                } else {
+                                    let t = m.tx("blocked");
+                                    toast(m, &t);
+                                }
+                            }),
+                            matches!(ustate, UnequipState::Allowed(_)),
+                            "cyberUnequip",
+                        );
+                    }
+                }
+            } else {
+                let (ok, excess, _) = check(&sel, area, slot);
+                if excess > 0.0 {
+                    k::text(p, 180.0, 1015.0, 740.0, 65.0, &format!("{}{}", tr("Не хватает лимита: ", "Capacity shortfall: "), excess.ceil() as i64), 29.0, k::RED, "left", false);
+                }
+                if data.vendor {
                     let (ru, en) = if sel.vendor { (format!("КУПИТЬ И УСТАНОВИТЬ  €$ {}", gd::fmt_g(sel.price)), format!("{}  €$ {}", loc::t("BUY AND INSTALL"), gd::fmt_g(sel.price))) } else { ("УСТАНОВИТЬ".into(), "INSTALL".into()) };
                     let sale = sale_price(&sel);
                     if let Some(price) = sale {
@@ -1014,7 +1133,7 @@ pub(super) fn draw(m: &mut Menu, p: &Handle, _p2: &Handle) {
             k::text(p, x, y - 40.0, 430.0, 40.0, &k::clip(&g.name, 30), 26.0, k::RED, if left { "right" } else { "left" }, false);
             let bx = if left { x + 430.0 - g.slots.len() as f64 * 138.0 } else { x };
             for (j, (index, it)) in g.slots.iter().enumerate() {
-                let (area, index) = (g.area, *index);
+                let (area, index, key) = (g.area, *index, it.as_ref().map(|c| c.item.key.clone()));
                 card(
                     m,
                     p,
@@ -1025,7 +1144,7 @@ pub(super) fn draw(m: &mut Menu, p: &Handle, _p2: &Handle) {
                     it.as_ref(),
                     g.area,
                     Rc::new(move |m: &mut Menu, _| {
-                        (m.gp.cyber.area, m.gp.cyber.slot, m.gp.cyber.selected) = (Some(area), index, None);
+                        (m.gp.cyber.area, m.gp.cyber.slot, m.gp.cyber.selected) = (Some(area), index, key.clone());
                         redraw_reset(m);
                     }),
                     &format!("cyberArea:{}:{index}", g.area),
@@ -1320,6 +1439,7 @@ pub(super) fn update(m: &mut Menu) {
     }
     if m.gp.cyber.refresh_at.is_some_and(|t| now >= t) {
         m.gp.cyber.refresh_at = None;
+        rt::call(&idt::ui_inventory(), "FlushFullscreenCache", &[]);
         if let Some(c) = m.gp.cyber.ctx.as_mut() {
             idt::invalidate(c);
         }
@@ -1384,6 +1504,7 @@ pub(super) fn update(m: &mut Menu) {
         m.gp.cyber.poll = now;
         let vendor = super::menu_vendor::ripper_session();
         if signature() != m.gp.cyber.stamp || m.gp.cyber.snapshot.as_ref().is_some_and(|s| s.vendor != vendor) {
+            rt::call(&idt::ui_inventory(), "FlushFullscreenCache", &[]);
             if let Some(c) = m.gp.cyber.ctx.as_mut() {
                 idt::invalidate(c);
             }
@@ -1400,9 +1521,38 @@ pub(super) fn before_build(m: &mut Menu) {
     s.tips.clear();
     s.pulses.clear();
 }
+fn equipped_action_layout(show_unequip: bool) -> (f64, f64, f64) {
+    if show_unequip {
+        (360.0, 560.0, 360.0)
+    } else {
+        (730.0, 0.0, 0.0)
+    }
+}
 pub(super) fn leave(m: &mut Menu) {
     if let Some(c) = m.gp.cyber.ctx.take() {
         idt::close(c);
     }
     m.gp.cyber = CyberState::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equipped_buttons_span_exact_action_row() {
+        let (up_w, un_x, un_w) = equipped_action_layout(true);
+        assert_eq!(190.0 + up_w + 10.0, un_x);
+        assert_eq!(un_x + un_w, 190.0 + 730.0);
+        assert_eq!(equipped_action_layout(false), (730.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn capacity_booster_shortfall_blocks_only_when_insufficient() {
+        assert_eq!(booster_shortfall(40.0, 40.0), None);
+        assert_eq!(booster_shortfall(39.9995, 40.0), None);
+        assert_eq!(booster_shortfall(45.0, 40.0), None);
+        let short = booster_shortfall(12.0, 40.0).expect("shortfall");
+        assert!((short - 28.0).abs() < 1e-6);
+    }
 }

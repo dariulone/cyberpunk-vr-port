@@ -3,7 +3,7 @@
 #include <cstdint>
 
 namespace cvr::reflex {
-inline constexpr int DefaultMode=0;
+inline constexpr int DefaultMode=1;
 // Streamline ReflexOptions v1, as supplied by CP2077 2.31. Keep the cap,
 // marker policy and extension chain intact when selecting a latency mode.
 struct Options {

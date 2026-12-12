@@ -346,10 +346,83 @@ def declare(ir):
     return ir
 
 
+def guard_dpl_culled(ir):
+    """Belt-and-suspenders guard for DPL-lit particle vertex shaders: if DPL is active (b4[0].x < 1.0)
+    and SDPLParticleData.lod (t77 offset 0) >= 6 (culled / no DPL tile allocated), push SV_Position
+    outside clip space so the quad cannot decode lod=6 as a 128x128 multi-tile atlas region."""
+    if '%"class.StructuredBuffer<SDPLParticleData>"' not in ir:
+        return ir
+    m_t77 = re.search(
+        r'(?m)^  (%\d+) = call %dx\.types\.Handle @dx\.op\.createHandle\(i32 57, i8 0, i32 \d+, i32 77, i1 false\)',
+        ir,
+    )
+    m_b4 = re.search(
+        r'(?m)^  (%\d+) = call %dx\.types\.Handle @dx\.op\.createHandle\(i32 57, i8 2, i32 \d+, i32 4, i1 false\)',
+        ir,
+    )
+    if not m_t77 or not m_b4:
+        return ir
+    t77, b4 = m_t77.group(1), m_b4.group(1)
+    m_lod_ld = re.search(
+        r'(?m)^  (%\d+) = call %dx\.types\.ResRet\.i32 @dx\.op\.bufferLoad\.i32\(i32 68, %dx\.types\.Handle '
+        + re.escape(t77) + r', i32 %\d+, i32 0\)',
+        ir,
+    )
+    if not m_lod_ld:
+        return ir
+    m_lod = re.search(
+        r'(?m)^  (%\d+) = extractvalue %dx\.types\.ResRet\.i32 ' + re.escape(m_lod_ld.group(1)) + r', 0\b',
+        ir,
+    )
+    m_b4_ld = re.search(
+        r'(?m)^  (%\d+) = call %dx\.types\.CBufRet\.f32 @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle '
+        + re.escape(b4) + r', i32 0\)',
+        ir,
+    )
+    if not m_lod or not m_b4_ld:
+        return ir
+    m_b4_x = re.search(
+        r'(?m)^  (%\d+) = extractvalue %dx\.types\.CBufRet\.f32 ' + re.escape(m_b4_ld.group(1)) + r', 0\b',
+        ir,
+    )
+    if not m_b4_x:
+        return ir
+    m_dpl_on = re.search(
+        r'(?m)^  (%\d+) = fcmp fast olt float ' + re.escape(m_b4_x.group(1)) + r', 1\.000000e\+00\b',
+        ir,
+    )
+    if not m_dpl_on:
+        return ir
+    stores = list(re.finditer(
+        r'(?m)^  call void @dx\.op\.storeOutput\.f32\(i32 5, i32 0, i32 0, i8 ([0-3]), float ([^)]+)\).*$',
+        ir,
+    ))
+    if len(stores) != 4 or [int(s.group(1)) for s in stores] != [0, 1, 2, 3]:
+        raise RuntimeError('Unexpected SV_Position stores in SDPL particle VS')
+    if max(m_lod.end(), m_dpl_on.end()) > stores[0].start():
+        raise RuntimeError('SDPL lod / enable computed after SV_Position store')
+    lod, dpl_on = m_lod.group(1), m_dpl_on.group(1)
+    vals = [s.group(2) for s in stores]
+    guard = (
+        f'  %pf.dpl.cull = icmp uge i32 {lod}, 6\n'
+        f'  %pf.dpl.drop = and i1 {dpl_on}, %pf.dpl.cull\n'
+        f'  %pf.dpl.p0 = select i1 %pf.dpl.drop, float 2.000000e+00, float {vals[0]}\n'
+        f'  %pf.dpl.p1 = select i1 %pf.dpl.drop, float 2.000000e+00, float {vals[1]}\n'
+        f'  %pf.dpl.p2 = select i1 %pf.dpl.drop, float 2.000000e+00, float {vals[2]}\n'
+        f'  %pf.dpl.p3 = select i1 %pf.dpl.drop, float 1.000000e+00, float {vals[3]}\n'
+    )
+    new_stores = ''.join(
+        f'  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 {c}, float %pf.dpl.p{c})\n'
+        for c in range(4)
+    )
+    return ir[:stores[0].start()] + guard + new_stores + ir[stores[3].end() + 1:]
+
+
 def build(original):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         ir, normals = patch(ham.disassemble(original, work))
+        ir = guard_dpl_culled(ir)
         ir = declare(ir)
         container = ham.assemble(ir, work)
     if dc.dxil_hash(container) != container[4:20]:

@@ -61,6 +61,7 @@ extern "C" {
     pub static mut g_VRUserArmLenR: f32;
     pub static mut g_VRUserArmLenL: f32;
     pub static mut g_VRSquatThreshold: f32;
+    pub static mut g_VRSprintActive: i32;
     pub static mut g_VRLocomotionState: i32;
     pub static mut g_VRLocomotionDetailed: i32;
 

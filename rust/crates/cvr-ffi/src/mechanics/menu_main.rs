@@ -849,7 +849,7 @@ pub(super) fn build_panels(m: &mut Menu, anim1: bool, anim2: bool) {
     let revealing = m.section.is_some() && m.time < m.panel_reveal_end;
     m.keep_scroll = m.view("p1").filter(|v| v.section == m.section).map(|v| v.v.borrow().offset);
     ink::remove_all(&l);
-    for g in ["p1", "p2", "set", "sethead", "tabs", "sort", "attributePrompt"] {
+    for g in ["p1", "p2", "set", "sethead", "gset", "tabs", "sort", "attributePrompt"] {
         clear_buttons(m, g);
     }
     m.modal_group = None;
@@ -1355,7 +1355,7 @@ fn press(m: &mut Menu, b: Option<BtnRef>, hand: usize, x: f64, y: f64, by: &'sta
 fn move_(m: &mut Menu, hand: usize, x: f64, y: f64, by: &'static str, d: Option<f64>) {
     let (mut x, mut y) = (x, y);
     let mut tk = None;
-    let skip_slope = matches!(m.section.as_deref(), Some("map" | "game_settings"));
+    let skip_slope = matches!(m.section.as_deref(), Some("map"));
     if !skip_slope {
         if let (Some(t), Some(d)) = (m.hands[hand - 1].touch.as_mut().filter(|t| t.by == by), d) {
             if !t.settled && d < t.dd {
@@ -1614,6 +1614,9 @@ fn pointers(m: &mut Menu, cam: &Cam, c: V3, r: V3, u: V3) {
     if m.section.as_deref() == Some("settings") {
         let h = m.hovered.clone();
         super::menu_setview::hover(m, &h);
+    } else if m.section.as_deref() == Some("game_settings") {
+        let h = m.hovered.clone();
+        super::menu_gsettings::hover(m, &h);
     }
 }
 

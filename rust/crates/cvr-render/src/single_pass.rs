@@ -984,6 +984,8 @@ mod occ {
             ..Default::default()
         })
     });
+    /// Fast-path gate: avoids locking `STATE` on every `CommandList::Close()`/`Reset()` when occlusion culling has never run.
+    static HAS_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
     /// The query heap and the buffer the results are resolved into and predicated from (kept in PREDICATION between
     /// resolves). Made once, never released.
@@ -1081,6 +1083,7 @@ mod occ {
                 send(list, e, kind, a);
                 return;
             }
+            HAS_ACTIVE.store(true, Release);
             let now = CyberpunkVR_PresentTiming[0].load(Relaxed);
             if now != s.frame {
                 s.frame = now;
@@ -1200,6 +1203,9 @@ mod occ {
     /// At Close: this list's queries resolved into the predication buffer (outside any render pass), in runs of
     /// consecutive slots; the next frame's draws predicate on them.
     pub(super) unsafe fn close(list: L) {
+        if !HAS_ACTIVE.load(Acquire) {
+            return;
+        }
         let (mut mine, heap, results) = {
             let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
             let Some(used) = s.used.get_mut(&(list as usize)) else {
@@ -1270,6 +1276,9 @@ mod occ {
         stat(4).fetch_add(1, Relaxed);
     }
     pub(super) fn reset(list: L) {
+        if !HAS_ACTIVE.load(Acquire) {
+            return;
+        }
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(used) = s.used.get_mut(&(list as usize)) {
             if !used.is_empty() {
@@ -1635,24 +1644,13 @@ unsafe extern "system" fn index_buffer(this: L, view: *const D3D12_INDEX_BUFFER_
 
 // ---- the C++ names' targets
 
-/// The chain was skipped: the adapter never gets twins, so single pass never activates.
+/// The chain was skipped (currently always chained so AMD keeps engine single-pass C_TWICE broadcast without twins).
 static UNCHAINED: AtomicBool = AtomicBool::new(false);
-/// Whether the command-list vtables get the chain: not on an adapter without view-instanced twins (view_twin_gate.rs),
-/// decided once from the game's device (else `list`'s); an unknown vendor chains.
-pub(crate) fn chain_wanted(list: *mut c_void) -> bool {
-    static DECIDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if let Some(&wanted) = DECIDED.get() {
-        return wanted;
-    }
-    let Some(vendor) = adapter_vendor(list) else {
-        return true;
-    };
-    let forced = crate::view_twin_gate::forced_by_environment();
-    let wanted = *DECIDED.get_or_init(|| crate::view_twin_gate::view_instanced_twins_allowed(vendor, forced));
-    if !wanted && !UNCHAINED.swap(true, AcqRel) {
-        log(&format!("[single-pass] GPU vendor 0x{vendor:04X}: command-list chain skipped (no twins)\n"));
-    }
-    wanted
+/// Always chain command-list vtables: even on adapters where view-instanced twins are disabled (view_twin_gate.rs,
+/// e.g. Radeon), engine single-pass still relies on the chained command-list hooks to broadcast each left-eye draw
+/// cleanly to both eyes without running the broken twin PSO (#463).
+pub(crate) fn chain_wanted(_list: *mut c_void) -> bool {
+    true
 }
 /// The game device's PCI vendor, cached once the device exists; None before.
 pub(crate) fn game_vendor() -> Option<u32> {

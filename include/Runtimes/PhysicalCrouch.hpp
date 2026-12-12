@@ -25,7 +25,7 @@ public:
 static_assert(sizeof(PhysicalCrouch) == 40);
 #else
 inline float CrouchThreshold(float value) {
-    return std::isfinite(value) ? std::clamp(value,.15f,.55f):.45f;
+    return std::isfinite(value) ? std::clamp(value,.15f,.55f):.35f;
 }
 // Only measured horizontal hinge travel can explain away a height loss.
 // Downward gaze / the floor-reach fallback cannot turn a vertical squat into a bend.

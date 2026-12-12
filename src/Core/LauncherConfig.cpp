@@ -159,7 +159,7 @@ void EnsureLiveControlFileExists() {
     // Who owns the XR frame loop: -1 auto (submit thread on SteamVR, inline pump on Virtual
     // Desktop), 0 force inline, 1 force the thread.
     fprintf(file, "xr_threaded_submit=-1\n");
-    fprintf(file, "xr_stage_replay=0\nxr_submit_chain=1\nxr_defer_present=1\nxr_gt_skip_render_queue=0\nxr_submit_chain_rev=1\n");
+    fprintf(file, "xr_stage_replay=0\nxr_submit_chain=1\nxr_defer_present=0\nxr_gt_skip_render_queue=0\nxr_submit_chain_rev=2\n");
     fprintf(file, "xr_force_fov=0\n");
     fprintf(file, "xr_menu_rect=0\n");
     fprintf(file, "xr_menu_fov=65.0\n");

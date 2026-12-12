@@ -200,10 +200,10 @@ struct Render {
     /// When the channel last had something to show (GetTickCount64 ms; 0 never).
     last_content: u64,
 }
-/// Auxiliary HUD channels (interaction, Basilisk, surveillance/scanner, hit marker) are only evicted on low-VRAM
-/// cards (< 10 GiB local budget). On 12 GB+ cards keeping all HUD slots resident avoids re-allocation into non-local
-/// system memory after native menus when the engine's streaming pool fills local VRAM (#335, #200).
-const KEEP_AUX_MIN_BUDGET_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Auxiliary HUD channels (interaction, Basilisk, surveillance/scanner, hit marker) are evicted after idle on GPUs
+/// with < 20 GiB local VRAM budget (including 12-16 GB cards) so rarely-used auxiliary channels do not pin local VRAM
+/// and trigger WDDM VidMm evictions during heavy streaming or combat. On 24 GB+ cards they stay resident (#335, #200).
+const KEEP_AUX_MIN_BUDGET_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 const IDLE_RELEASE_MS: u64 = 20_000;
 
 static LOW_VRAM_ADAPTER: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
@@ -251,8 +251,8 @@ fn set_hud_residency_high(device: &ID3D12Device, resources: &[&ID3D12Resource]) 
 }
 
 /// ReleaseIdle: keeps Main (ch 0) and VehicleMinimap (ch 5) permanently resident so returning from a native menu
-/// never re-allocates the active HUD into PCIe system memory (#335, #200). On 12 GB+ adapters auxiliary channels also
-/// stay resident; on < 10 GiB adapters empty auxiliary channels still release after IDLE_RELEASE_MS to preserve VRAM.
+/// never re-allocates the active HUD into PCIe system memory (#335, #200). On 24 GB+ adapters auxiliary channels also
+/// stay resident; on < 20 GiB adapters empty auxiliary channels release after IDLE_RELEASE_MS to preserve VRAM.
 fn release_idle(r: &mut Render, channel: u32) {
     if channel == 0 || channel == VEHICLE_MINIMAP || !is_low_vram_adapter(r.device_owner.as_ref()) {
         return;
@@ -409,7 +409,7 @@ unsafe fn committed(
 }
 
 /// The slot's canvas and work targets for `width` x `height` (kept when the size is the same).
-unsafe fn initialize(slot: &mut Slot, device: &ID3D12Device, width: u32, height: u32) -> Init {
+unsafe fn initialize(slot: &mut Slot, device: &ID3D12Device, width: u32, height: u32, high_priority: bool) -> Init {
     if let Some(canvas) = slot.frame.as_ref().and_then(|f| f.canvas.as_ref()) {
         let d = canvas.GetDesc();
         if d.Width == width as u64 && d.Height == height {
@@ -518,13 +518,13 @@ unsafe fn initialize(slot: &mut Slot, device: &ID3D12Device, width: u32, height:
             let owned = SendDevice(device.clone());
             let spawned = std::thread::Builder::new().name("cvr-hud-textures".into()).spawn(move || {
                 let owned = owned;
-                let made = make_textures(&owned.0, width, height);
+                let made = make_textures(&owned.0, width, height, high_priority);
                 *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             });
             if spawned.is_err() {
                 // no thread: made here, as before
                 slot.pending = None;
-                make_textures(device, width, height)
+                make_textures(device, width, height, high_priority)
             } else {
                 return Init::Pending;
             }
@@ -592,7 +592,7 @@ enum Init {
     Failed,
 }
 /// The four textures of a slot for `width` x `height` (any thread).
-fn make_textures(device: &ID3D12Device, width: u32, height: u32) -> Option<Textures> {
+fn make_textures(device: &ID3D12Device, width: u32, height: u32, high_priority: bool) -> Option<Textures> {
     let span = cvr_host::hitch::start();
     let mut desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -625,7 +625,9 @@ fn make_textures(device: &ID3D12Device, width: u32, height: u32) -> Option<Textu
         let blur = committed(device, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, Some(&clear))?;
         desc.MipLevels = 1;
         let blur_temp = committed(device, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, Some(&clear))?;
-        set_hud_residency_high(device, &[&canvas, &raw, &blur, &blur_temp]);
+        if high_priority {
+            set_hud_residency_high(device, &[&canvas, &raw, &blur, &blur_temp]);
+        }
         cvr_host::hitch::end(span, 0.0, || format!("HUD panel slot textures made off the Present thread for {width}x{height}"));
         Some(Textures { canvas, raw, blur, blur_temp })
     }
@@ -823,7 +825,8 @@ pub unsafe extern "C" fn cvr_hud_panel_capture(
                 d.Width == source.width as u64 && d.Height == source.height
             });
         let span = if remade { cvr_host::hitch::start() } else { 0.0 };
-        match initialize(slot, device, source.width, source.height) {
+        let high_priority = channel == 0 || channel == VEHICLE_MINIMAP;
+        match initialize(slot, device, source.width, source.height, high_priority) {
             Init::Ready => {}
             // its textures are still being made: another slot may be ready
             Init::Pending => continue,

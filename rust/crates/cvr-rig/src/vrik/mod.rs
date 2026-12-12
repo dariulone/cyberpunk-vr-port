@@ -98,6 +98,7 @@ pub mod reflex_hook;
 pub mod reload_handoff;
 pub mod remote_camera;
 pub mod roomscale_move;
+pub mod scene_owns_camera;
 pub mod rtti_call;
 pub mod save_file;
 pub mod save_looks;

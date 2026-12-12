@@ -1320,3 +1320,104 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
         }
     }
 }
+
+/// The revision of the submit chain's / 0.3.0 defaults an ini has (matches `kSubmitChainRev` in C++).
+pub const SUBMIT_CHAIN_REV: i32 = 2;
+
+/// One-shot migration for `vrport.ini` written before `SUBMIT_CHAIN_REV` (0.3.0):
+/// - forces `xr_submit_chain=1` and `xr_defer_present=0`;
+/// - promotes the old 0.2.9 default `xr_nvidia_reflex=0` to `1` (On), preserving `2` (On + Boost);
+/// - lowers the old 0.2.9 default `xr_physical_crouch_depth=0.45` to `0.35`, preserving custom values.
+pub fn migrate_defaults(v: &mut LiveControlsValues) -> bool {
+    if v.xrSubmitChainRev >= SUBMIT_CHAIN_REV {
+        return false;
+    }
+    v.xrSubmitChain = 1;
+    v.xrDeferPresent = 0;
+    if v.nvidiaReflex == 0 {
+        v.nvidiaReflex = 1;
+    }
+    if (v.xrPhysicalCrouchDepth - 0.45).abs() < 0.005 {
+        v.xrPhysicalCrouchDepth = 0.35;
+    }
+    true
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    fn zeroed_values() -> LiveControlsValues {
+        // SAFETY: plain numeric fields.
+        unsafe { core::mem::zeroed() }
+    }
+
+    #[test]
+    fn migrates_029_defaults_once() {
+        let mut v = zeroed_values();
+        v.xrSubmitChainRev = 1;
+        v.xrSubmitChain = 1;
+        v.xrDeferPresent = 1;
+        v.nvidiaReflex = 0;
+        v.xrPhysicalCrouchDepth = 0.45;
+        assert!(migrate_defaults(&mut v));
+        assert_eq!(v.xrSubmitChain, 1);
+        assert_eq!(v.xrDeferPresent, 0);
+        assert_eq!(v.nvidiaReflex, 1);
+        assert!((v.xrPhysicalCrouchDepth - 0.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preserves_custom_reflex_boost_and_crouch_depth() {
+        let mut v = zeroed_values();
+        v.xrSubmitChainRev = 1;
+        v.xrDeferPresent = 1;
+        v.nvidiaReflex = 2;
+        v.xrPhysicalCrouchDepth = 0.28;
+        assert!(migrate_defaults(&mut v));
+        assert_eq!(v.xrDeferPresent, 0);
+        assert_eq!(v.nvidiaReflex, 2);
+        assert!((v.xrPhysicalCrouchDepth - 0.28).abs() < 1e-6);
+    }
+
+    #[test]
+    fn does_not_remigrate_rev2_user_overrides() {
+        let mut v = zeroed_values();
+        v.xrSubmitChainRev = SUBMIT_CHAIN_REV;
+        v.xrDeferPresent = 1;
+        v.nvidiaReflex = 0;
+        v.xrPhysicalCrouchDepth = 0.45;
+        assert!(!migrate_defaults(&mut v));
+        assert_eq!(v.xrDeferPresent, 1);
+        assert_eq!(v.nvidiaReflex, 0);
+        assert!((v.xrPhysicalCrouchDepth - 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_029_ini_and_migrates_defaults() {
+        let path = std::env::temp_dir().join(format!("cvr_settings_mig_{}.ini", std::process::id()));
+        let text = concat!(
+            "xr_submit_chain=1\n",
+            "xr_defer_present=1\n",
+            "xr_submit_chain_rev=1\n",
+            "xr_nvidia_reflex=0\n",
+            "xr_physical_crouch_depth=0.45\n",
+        );
+        std::fs::write(&path, text).unwrap();
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let mut v = zeroed_values();
+        v.xrPhysicalCrouchDepth = 0.35;
+        v.nvidiaReflex = 1;
+        assert!(unsafe { crate::cvr_settings_parse_live_controls(c.as_ptr(), &mut v, core::ptr::null_mut()) });
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(v.xrSubmitChainRev, 1);
+        assert_eq!(v.xrDeferPresent, 1);
+        assert_eq!(v.nvidiaReflex, 0);
+        assert!((v.xrPhysicalCrouchDepth - 0.45).abs() < 1e-6);
+        assert!(migrate_defaults(&mut v));
+        assert_eq!(v.xrSubmitChain, 1);
+        assert_eq!(v.xrDeferPresent, 0);
+        assert_eq!(v.nvidiaReflex, 1);
+        assert!((v.xrPhysicalCrouchDepth - 0.35).abs() < 1e-6);
+    }
+}

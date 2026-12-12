@@ -96,8 +96,8 @@ import ham_shaders as ham          # disassemble / assemble / fnv1a
 import dxil_container as dc
 from asym_ssr_shaders import Emit, add_resources, add_types, metadata_lists, entries_of
 
-LUMINANCE = 0xdf89e9d648ff7b36     # the centre-weighted luminance image (32x32 groups)
-ADAPTATION = 0xb059d1d55826b33f    # the 1x1x1 adaptation
+LUMINANCE = 0x1a6a7c32da1959d6     # the centre-weighted luminance image (32x32 groups)
+ADAPTATION = 0xb04c1690978f7704    # the 1x1x1 adaptation
 REGISTER = 6
 CENTRE_ROW = 1              # .z the packed centre, .w MAGIC -- must match Stereo/Grading.cpp
 MAGIC = 0x41734531
@@ -261,7 +261,13 @@ def direction_samples(ir):
     r3 = e.cb('r3', b6, 3)
     tag = e.bits('tag', e.ex('tagf', r3, 3))
     on = e.both('on1', e('acc', 'icmp eq i32 %s, %d' % (tag, ENV_ACC_MAGIC)), e('first', 'icmp eq i32 %s, 0' % flat[0]))
-    on = e.both('on', on, e('pos', 'fcmp fast ogt float %s, %s' % (lum, flt(1e-7))))
+    # Guard against NaN/+Inf and extreme HDR spikes: fcmp ogt alone accepts +Inf, which turns log2(+Inf)*256
+    # into 0x80000000 via fptosi and poisons the cell's i32 atomic accumulator.
+    fin = e('fin', 'call i1 @dx.op.isSpecialFloat.f32(i32 10, float %s)' % lum)
+    in_range = e.both('rng',
+                      e('pos', 'fcmp fast ogt float %s, %s' % (lum, flt(1e-7))),
+                      e('cap', 'fcmp fast olt float %s, %s' % (lum, flt(1.0e7))))
+    on = e.both('on', on, e.both('okl', fin, in_range))
     e.raw('  br i1 %s, label %sbody, label %sdone' % (on, q, q))
     e.raw('')
     e.raw('asym.ed.body:')
@@ -281,7 +287,9 @@ def direction_samples(ir):
         gt = e('g%d' % c, 'fcmp fast ogt float %s, %s' % (dc, best_d))
         best_d = e.sel('bd%d' % c, gt, dc, best_d)
         best_i = e.sel('bi%d' % c, gt, str(ENV_ACC + c), best_i, 'i32')
-    qv = e('qi', 'fptosi float %s to i32' % e.f('qf', 'fmul', e.un('ln', 23, lum), flt(ENV_SCALE)))
+    ln = e.un('ln', 23, lum)
+    lnc = e.bin('lnh', 36, e.bin('lnl', 35, ln, flt(-8.0)), flt(20.0))
+    qv = e('qi', 'fptosi float %s to i32' % e.f('qf', 'fmul', lnc, flt(ENV_SCALE)))
     e('a0', 'call i32 @dx.op.atomicBinOp.i32(i32 78, %%dx.types.Handle %s, i32 0, i32 %s, i32 0, i32 undef, i32 %s)' % (h, best_i, qv))
     e('a1', 'call i32 @dx.op.atomicBinOp.i32(i32 78, %%dx.types.Handle %s, i32 0, i32 %s, i32 4, i32 undef, i32 1)' % (h, best_i))
     e.raw('  br label %sdone' % q)
@@ -314,14 +322,85 @@ def direction_samples(ir):
     readnone = re.search(r'(?m)^declare float @dx\.op\.unary\.f32\(.*\) (#\d+)$', ir).group(1)
     ir = declare(ir, ['declare i32 @dx.op.atomicBinOp.i32(i32, %%dx.types.Handle, i32, i32, i32, i32, i32) %s' % writes,
                       'declare float @dx.op.dot3.f32(i32, float, float, float, float, float, float) %s' % readnone,
-                      'declare float @dx.op.tertiary.f32(i32, float, float, float) %s' % readnone])
+                      'declare float @dx.op.tertiary.f32(i32, float, float, float) %s' % readnone,
+                      'declare float @dx.op.binary.f32(i32, float, float) %s' % readnone,
+                      'declare i1 @dx.op.isSpecialFloat.f32(i32, float) %s' % readnone])
     return ir, 1
+
+
+def normalize_histogram_total(ir):
+    """Replace the engine's hardcoded 65532.0 total-pixel assumption in m_histogramAverage with the actual sum
+    of localHistogram[0..512]. Under VR hidden-area masking, close depth masking (>= 0.9) and sky masks,
+    masked pixels drop out of the histogram so `lowPercentile * 65532` can exceed the actual populated weight,
+    consuming every bin and collapsing L to -8.0 (minLum -> progressive whiteout)."""
+    m_glob = re.search(r'getelementptr \[512 x i32\], \[512 x i32\] addrspace\(3\)\* (@[^\s,]+), i32 0, i32 %\d+', ir)
+    if not m_glob:
+        raise ValueError('localHistogram[512] global not found')
+    hist_sym = m_glob.group(1)
+
+    m_cuts = list(re.finditer(r'(?m)^  (%\d+) = fmul fast float (%\d+), 6\.553200e\+04$', ir))
+    if len(m_cuts) != 2:
+        raise ValueError('expected 2 percentile * 65532.0 multiplications, found %d' % len(m_cuts))
+    blk_matches = list(re.finditer(r'(?m)^; <label>:(\d+)[^\n]*\n', ir[:m_cuts[0].start()]))
+    if not blk_matches:
+        raise ValueError('histogram setup block label not found')
+    setup_blk = blk_matches[-1]
+    setup_label = '%' + setup_blk.group(1)
+
+    loop_hdr = re.search(r'(?m)^; <label>:(\d+)[^\n]*\n', ir[m_cuts[1].end():])
+    if not loop_hdr:
+        raise ValueError('histogram integration loop label not found')
+    loop_start = m_cuts[1].end() + loop_hdr.end()
+
+    sum_block = '\n'.join([
+        '  br label %asym.ht.loop',
+        '',
+        'asym.ht.loop:                                     ; preds = %asym.ht.loop, ' + setup_label,
+        '  %asym.ht.sum = phi float [ 0.000000e+00, ' + setup_label + ' ], [ %asym.ht.next, %asym.ht.loop ]',
+        '  %asym.ht.i = phi i32 [ 0, ' + setup_label + ' ], [ %asym.ht.inc, %asym.ht.loop ]',
+        '  %asym.ht.p = getelementptr [512 x i32], [512 x i32] addrspace(3)* ' + hist_sym + ', i32 0, i32 %asym.ht.i',
+        '  %asym.ht.v = load i32, i32 addrspace(3)* %asym.ht.p, align 4',
+        '  %asym.ht.f = uitofp i32 %asym.ht.v to float',
+        '  %asym.ht.w = fmul fast float %asym.ht.f, 0x3EF0000000000000',
+        '  %asym.ht.next = fadd fast float %asym.ht.sum, %asym.ht.w',
+        '  %asym.ht.inc = add nuw nsw i32 %asym.ht.i, 1',
+        '  %asym.ht.end = icmp eq i32 %asym.ht.inc, 512',
+        '  br i1 %asym.ht.end, label %asym.ht.done, label %asym.ht.loop',
+        '',
+        'asym.ht.done:                                     ; preds = %asym.ht.loop',
+        '  %asym.ht.tot = call float @dx.op.binary.f32(i32 35, float %asym.ht.next, float 1.000000e+00)',
+    ]) + '\n'
+
+    # Rewrite the loop entry PHIs coming from setup_label so they come from %asym.ht.done, and swap 65532.0 -> %asym.ht.tot.
+    before = ir[:setup_blk.end()]
+    middle = ir[setup_blk.end():loop_start]
+    after = ir[loop_start:]
+
+    middle, n_sub = re.subn(r'(?m)^(  %\d+ = fmul fast float %\d+, )6\.553200e\+04$', r'\1%asym.ht.tot', middle)
+    if n_sub != 2:
+        raise ValueError('expected 2 percentile substitutions, did %d' % n_sub)
+
+    after_lines = after.split('\n')
+    phi_rewrites = 0
+    for idx, line in enumerate(after_lines):
+        if ' = phi ' in line:
+            new_line = re.sub(r'(, )' + re.escape(setup_label) + r'( \])', r'\1%asym.ht.done\2', line)
+            if new_line != line:
+                after_lines[idx] = new_line
+                phi_rewrites += 1
+        elif line.strip():
+            break
+    if phi_rewrites < 2:
+        raise ValueError('expected histogram loop PHIs from %s, rewrote %d' % (setup_label, phi_rewrites))
+
+    return before + sum_block + middle + '\n'.join(after_lines)
 
 
 def environment_meter(ir):
     """The meter's log luminance (`fadd mean, -8` before the Exp) becomes the environment's (see the module
     notes): a branch on row 3.z == ENV_MAGIC into a block that updates the cells in u16 and computes the
     target, joined by a phi that the Exp takes instead."""
+    ir = normalize_histogram_total(ir)
     b6 = cbv_handle(ir, REGISTER)
     sites = re.findall(r'(?m)^  (%\d+) = fadd fast float %\d+, -8\.000000e\+00$', ir)
     if len(sites) != 1:
@@ -342,6 +421,11 @@ def environment_meter(ir):
     ir = grow_cb(ir, ENV_BYTES)
 
     flt = float_literal
+    def clamp_finite(em, tag, val, lo, hi, fallback='0.000000e+00'):
+        fin = em(tag + 'f', 'call i1 @dx.op.isSpecialFloat.f32(i32 10, float %s)' % val)
+        safe = em.sel(tag + 's', fin, val, fallback)
+        return em.bin(tag + 'h', 36, em.bin(tag + 'l', 35, safe, flt(lo)), flt(hi))
+
     head = Emit(q)
     r3 = head.cb('r3', b6, 3); head.ex('tf', r3, 2); head.bits('ti', q + 'tf')
     on = head('on', 'icmp eq i32 %sti, %d' % (q, ENV_MAGIC if ENV_MAGIC < 2 ** 31 else ENV_MAGIC - 2 ** 32))
@@ -354,26 +438,30 @@ def environment_meter(ir):
     r5 = e.cb('r5', b6, 5); fade, gain, lim, modef = (e.ex(n, r5, k) for k, n in enumerate(('fade', 'gain', 'lim', 'modef')))
     surprise_dt = e.ex('sdt', r3, 3)
     level_rate = e.ex('krate', e.cb('r6', b6, 6), 0)
+    l_clamped = clamp_finite(e, 'lc', L, -8.0, 20.0)
+    hok = e('hok', 'fcmp fast ogt float %asym.ht.next, ' + flt(16.0))
     cells = env_cells()
     # pass 1: each cell, the light its samples read this frame, and how far that is from what it remembered
     loaded, sn, sd = [], '0.000000e+00', '0.000000e+00'
     vsum, vcnt = '0.000000e+00', '0.000000e+00'
     for c, (x, y, z, band) in enumerate(cells):
         ld = e('l%d' % c, 'call %%dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %%dx.types.Handle %s, i32 %d, i32 0)' % (h, c))
-        p = e.ex('p%d' % c, ld, 0, '%dx.types.ResRet.f32'); c0 = e.ex('c%d' % c, ld, 1, '%dx.types.ResRet.f32')
+        p = clamp_finite(e, 'pc%d' % c, e.ex('p%d' % c, ld, 0, '%dx.types.ResRet.f32'), -8.0, 20.0)
+        c0 = clamp_finite(e, 'c0c%d' % c, e.ex('c%d' % c, ld, 1, '%dx.types.ResRet.f32'), 0.0, 1.0)
         la = e('la%d' % c, 'call %%dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %%dx.types.Handle %s, i32 %d, i32 0)' % (h, ENV_ACC + c))
         si = e.bits('si%d' % c, e.ex('sf%d' % c, la, 0, '%dx.types.ResRet.f32'))
         ni = e.bits('ni%d' % c, e.ex('nf%d' % c, la, 1, '%dx.types.ResRet.f32'))
-        n = e('n%df' % c, 'sitofp i32 %s to float' % ni)
+        n = e.bin('nn%d' % c, 35, e('n%df' % c, 'sitofp i32 %s to float' % ni), '0.000000e+00')
         s = e('s%df' % c, 'sitofp i32 %s to float' % si)
-        vsum = e.f('vs%d' % c, 'fadd', vsum, s)
+        mean_raw = e.f('mu%d' % c, 'fdiv', s, e.f('nd%d' % c, 'fmul', e.bin('nm%d' % c, 35, n, '1.000000e+00'), flt(ENV_SCALE)))
+        mean = clamp_finite(e, 'muc%d' % c, mean_raw, -8.0, 20.0)
+        vsum = e.mad('vs%d' % c, mean, n, vsum)
         vcnt = e.f('vc%d' % c, 'fadd', vcnt, n)
-        mean = e.f('mu%d' % c, 'fdiv', s, e.f('nd%d' % c, 'fmul', e.bin('nm%d' % c, 35, n, '1.000000e+00'), flt(ENV_SCALE)))
         cover = e.un('w%d' % c, 7, e.f('t%d' % c, 'fmul', n, flt(1.0 / ENV_FULL)))
         e_ = e.f('e%d' % c, 'fsub', mean, p)
         # z: how steadily the cell has been in view (its cover, smoothed at the write rate). A cell that just came
         # into view, often in part, reads off what it remembers for the head turning, not the light changing.
-        cz = e.ex('cz%d' % c, ld, 2, '%dx.types.ResRet.f32')
+        cz = clamp_finite(e, 'czc%d' % c, e.ex('cz%d' % c, ld, 2, '%dx.types.ResRet.f32'), 0.0, 1.0)
         wc = e.f('s%d' % c, 'fmul', e.f('sc%d' % c, 'fmul', cover, c0), cz)
         sn = e.mad('sn%d' % c, wc, e_, sn)
         sd = e.f('sd%d' % c, 'fadd', sd, wc)
@@ -381,13 +469,13 @@ def environment_meter(ir):
     # Where the meter sees directions it knows, steadily, and reads a different light, the world changed, not the
     # view: everything remembered fades, and the cells take the new light faster, by how far the surprise is past
     # ENV_SURPRISE (row 3.w: dt over the fade's time).
-    sm = e.f('sm', 'fdiv', sn, e.bin('sdx', 35, sd, flt(1e-3)))
+    sm = clamp_finite(e, 'smc', e.f('sm', 'fdiv', sn, e.bin('sdx', 35, sd, flt(1e-3))), -8.0, 8.0)
     sx = e.un('sa', 6, sm)
     sx = e.f('sx', 'fmul', e.bin('sp', 35, e.f('sq', 'fsub', sx, flt(ENV_SURPRISE)), '0.000000e+00'), flt(1.0 / ENV_SURPRISE))
     sx = e.sel('sk', e('sok', 'fcmp fast ogt float %s, %s' % (sd, flt(0.3))), sx, '0.000000e+00')
     sfade = e.un('sfd', 21, e.f('sg', 'fsub', '0.000000e+00', e.f('sh', 'fmul', sx, surprise_dt)))
-    fade = e.f('fade2', 'fmul', fade, sfade)
-    rate = e.f('rate2', 'fsub', '1.000000e+00', e.f('rr', 'fmul', e.f('r1m', 'fsub', '1.000000e+00', rate), sfade))
+    fade = e.un('fd2c', 7, e.f('fade2', 'fmul', fade, sfade))
+    rate = e.un('rt2c', 7, e.f('rate2', 'fsub', '1.000000e+00', e.f('rr', 'fmul', e.f('r1m', 'fsub', '1.000000e+00', rate), sfade)))
     # The same signed difference, where the view knows enough, moves the cells out of view too: a light that
     # changes everywhere (the hour, the weather) and slowly enough never to surprise is followed by the whole
     # map; in a still world the cells in view read what they remember and it is zero.
@@ -402,9 +490,9 @@ def environment_meter(ir):
         c1 = e.f('d%d' % c, 'fmul', c0, fade)
         a = e.f('a%d' % c, 'fmul', rate, cover)
         drift = e.f('dr%d' % c, 'fmul', rate, e.f('nc%d' % c, 'fsub', '1.000000e+00', cover))
-        p2 = e.mad('q%d' % c, a, e_, e.mad('ps%d' % c, drift, shift, p))
-        c2 = e.mad('v%d' % c, a, e.f('u%d' % c, 'fsub', '1.000000e+00', c1), c1)
-        z2 = e.mad('zz%d' % c, rate, e.f('zd%d' % c, 'fsub', cover, cz), cz)
+        p2 = clamp_finite(e, 'q2c%d' % c, e.mad('q%d' % c, a, e_, e.mad('ps%d' % c, drift, shift, p)), -8.0, 20.0)
+        c2 = e.un('v2c%d' % c, 7, e.mad('v%d' % c, a, e.f('u%d' % c, 'fsub', '1.000000e+00', c1), c1))
+        z2 = e.un('z2c%d' % c, 7, e.mad('zz%d' % c, rate, e.f('zd%d' % c, 'fsub', cover, cz), cz))
         e.raw('  call void @dx.op.bufferStore.f32(i32 69, %%dx.types.Handle %s, i32 %d, i32 0, float %s, float %s, float %s, float undef, i8 7)'
               % (h, c, p2, c2, z2))
         e.raw('  call void @dx.op.bufferStore.f32(i32 69, %%dx.types.Handle %s, i32 %d, i32 0, float 0.000000e+00, float 0.000000e+00, float undef, float undef, i8 3)'
@@ -418,18 +506,20 @@ def environment_meter(ir):
     # The cells keep a plain mean of log luminance; the engine meters the mean between the histogram's
     # percentiles, centre-weighted. Their difference on this frame's own samples -- the same pixels -- smoothed
     # at row 6.x (seconds), puts the environment in the engine's units (entry ENV_ACC .z keeps it).
-    off0 = e.ex('of0', q + 'la0', 2, '%dx.types.ResRet.f32')
-    view = e.f('vm', 'fdiv', vsum, e.f('vd', 'fmul', e.bin('vx', 35, vcnt, '1.000000e+00'), flt(ENV_SCALE)))
-    off1 = e.mad('of1', level_rate, e.f('od', 'fsub', e.f('ol', 'fsub', L, view), off0), off0)
-    off = e.sel('of', e('vok', 'fcmp fast ogt float %s, %s' % (vcnt, flt(16.0))), off1, off0)
+    off0 = clamp_finite(e, 'of0c', e.ex('of0', q + 'la0', 2, '%dx.types.ResRet.f32'), -4.0, 4.0)
+    view = clamp_finite(e, 'vmc', e.f('vm', 'fdiv', vsum, e.bin('vx', 35, vcnt, '1.000000e+00')), -8.0, 20.0)
+    off1 = clamp_finite(e, 'of1c', e.mad('of1', level_rate, e.f('od', 'fsub', e.f('ol', 'fsub', l_clamped, view), off0), off0), -4.0, 4.0)
+    off_ok = e.both('offok', e('vok', 'fcmp fast ogt float %s, %s' % (vcnt, flt(16.0))), hok)
+    off = e.sel('of', off_ok, off1, off0)
     e.raw('  call void @dx.op.bufferStore.f32(i32 69, %%dx.types.Handle %s, i32 %d, i32 8, float %s, float undef, float undef, float undef, i8 1)'
           % (h, ENV_ACC, off))
     ok = e('ok', 'fcmp fast ogt float %s, %s' % (den, flt(1e-4)))
-    env = e.f('env', 'fadd', e.sel('envr', ok, e.f('mean', 'fdiv', num, den), e.f('lo', 'fsub', L, off)), off)
-    own = e.f('own', 'fmul', e.f('dv', 'fsub', L, env), gain)
+    env = clamp_finite(e, 'envc', e.f('env', 'fadd', e.sel('envr', ok, e.f('mean', 'fdiv', num, den), e.f('lo', 'fsub', l_clamped, off)), off), -8.0, 20.0)
+    l_eff = e.sel('leff', hok, l_clamped, env)
+    own = e.f('own', 'fmul', e.f('dv', 'fsub', l_eff, env), gain)
     own = e.bin('own2', 36, e.bin('own1', 35, own, e.f('nlim', 'fsub', '0.000000e+00', lim)), lim)
-    target = e.f('tgt', 'fadd', env, own)
-    target = e.sel('tgt1', e('m1', 'icmp eq i32 %s, 1' % mode), L, target)
+    target = clamp_finite(e, 'tgtc', e.f('tgt', 'fadd', env, own), -8.0, 20.0, fallback=l_clamped)
+    target = e.sel('tgt1', e('m1', 'icmp eq i32 %s, 1' % mode), l_eff, target)
     target = e.sel('tgt2', e('m2', 'icmp eq i32 %s, 2' % mode), env, target)
     e.raw('  br label %sjoin' % q)
     e.raw('')

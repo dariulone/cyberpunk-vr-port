@@ -651,8 +651,9 @@ fn touch_upload(desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC) {
 }
 
 /// Reads the 32-byte engine CBV registry record for `BufUpload` handle `handle`, checking low type 6 (CBV).
+/// Uses user-mode SEH reads (`cvr_engine::code::{read, read_bytes}`) instead of kernel `ReadProcessMemory` syscalls.
 fn read_cbv_record(handle: u32, size: u32) -> Option<(u32, u8, u64, u64)> {
-    use cvr_engine::stack::{read, read_value};
+    use cvr_engine::code::{read, read_bytes};
     static IMAGE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut game = IMAGE_BASE.load(std::sync::atomic::Ordering::Relaxed);
     if game == 0 {
@@ -664,13 +665,13 @@ fn read_cbv_record(handle: u32, size: u32) -> Option<(u32, u8, u64, u64)> {
     if game == 0 || handle == 0 || handle > 0x100000 || size == 0 || size > 65536 {
         return None;
     }
-    let registry = read_value::<u64>(game.wrapping_add(0x4FD3DB8))?;
+    let registry = read::<u64>(game.wrapping_add(0x4FD3DB8) as usize)?;
     let offset = (handle as u64 - 1) * 0xB0;
     if registry == 0 || registry > u64::MAX - 0x5C0B18 - offset {
         return None;
     }
     let mut record = [0u8; 32];
-    if !read(registry + offset + 0x5C0AF8, &mut record) || record[6] & 15 != 6 {
+    if !read_bytes((registry + offset + 0x5C0AF8) as usize, &mut record) || record[6] & 15 != 6 {
         return None;
     }
     let bytes = u32::from_le_bytes(record[0..4].try_into().unwrap());

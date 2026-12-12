@@ -100,8 +100,9 @@ pub fn scripted_camera_tier(tier: i32) -> bool {
     (2..=5).contains(&tier)
 }
 
-pub fn use_native_main_heading(mounted: bool, tier: i32, device: bool, external_scene: bool) -> bool {
-    (mounted || scripted_camera_tier(tier)) && !device && !external_scene
+/// `mod_scene`: another mod's workspot scene owns the camera (scene_owns.rs), taken as a scripted tier is.
+pub fn use_native_main_heading(mounted: bool, tier: i32, device: bool, external_scene: bool, mod_scene: bool) -> bool {
+    (mounted || scripted_camera_tier(tier) || mod_scene) && !device && !external_scene
 }
 
 /// The base from one completed composition and its head sample; no second read of a newer body yaw enters it.

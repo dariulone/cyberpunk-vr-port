@@ -35,7 +35,7 @@ not imported.
   not trusted as proof that a stance was entered.
 
 F10 Controls exposes **Physical crouch** and **Physical crouch depth**. INI keys:
-`xr_physical_crouch=1`, `xr_physical_crouch_depth=0.450` (default since 2026-10-17; was 0.250) (metres, clamped to 0.15–0.55).
+`xr_physical_crouch=1`, `xr_physical_crouch_depth=0.350` (metres, clamped to 0.15–0.55).
 
 ## Camera source
 

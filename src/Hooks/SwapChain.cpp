@@ -764,7 +764,7 @@ extern "C" ID3D12CommandQueue* CyberpunkVR_GetGameQueue();
 // enable, the live-controls preload and the early OpenXR init ALL happened in that same call.
 // Losing them is what left the game hanging on the loading screen with no override applied.
 // Hooking the factory brings the whole sequence back, in order, on the real swapchain.
-extern "C" void CyberpunkVRPort_EnableDredOnce();
+extern "C" void CyberpunkVRPort_GpuDiagBeforeDevice();
 extern "C" void InitOpenXREarly();
 extern "C" void FitLauncherResolutionToRuntime();
 
@@ -785,7 +785,7 @@ static void PluginPreSwapchain(IUnknown* pDevice,HWND hwnd) {
     if (s_early.compare_exchange_strong(expected, true)) {
         if(hwnd)g_gameHwnd=hwnd;
         InstallOSHooks();
-        CyberpunkVRPort_EnableDredOnce();
+        CyberpunkVRPort_GpuDiagBeforeDevice();
         PrepareStartupLiveControls();
         InitOpenXREarly();          // creates the XR instance/session; InitGraphics needs it
         FitLauncherResolutionToRuntime();   // before the swapchain below is sized from the pick

@@ -145,11 +145,11 @@ Write-Host "[+] Installed the engine-stereo eye twins (stereo_eye\*.dxil)"
 New-Item -ItemType Directory -Path (Join-Path $PlugDir "stereo_bloom") -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $Shaders "stereo_bloom\83848f96b80814d5.dxil") -Destination (Join-Path $PlugDir "stereo_bloom") -Force
 Write-Host "[+] Installed the stereo bloom prefilter (stereo_bloom\83848f96b80814d5.dxil)"
-# Shared particle lighting must retain particles visible to either eye.
+# DPL particle lighting: either-eye visibility, eye-facing mode-0 geometry (stage 1 & 3), and near-plane clamp fix (stage 5).
 New-Item -ItemType Directory -Path (Join-Path $PlugDir "stereo_particle_lighting") -Force | Out-Null
 Get-ChildItem -LiteralPath (Join-Path $PlugDir "stereo_particle_lighting") -Filter *.dxil | Remove-Item -Force
-Copy-Item -LiteralPath (Join-Path $Shaders "stereo_particle_lighting\106f7eabf46d2ee7.dxil") -Destination (Join-Path $PlugDir "stereo_particle_lighting") -Force
-Write-Host "[+] Installed the stereo particle-lighting allocator (stereo_particle_lighting\106f7eabf46d2ee7.dxil)"
+Copy-Item -Path (Join-Path $Shaders "stereo_particle_lighting\*.dxil") -Destination (Join-Path $PlugDir "stereo_particle_lighting") -Force
+Write-Host "[+] Installed the DPL particle-lighting twins (stereo_particle_lighting\*.dxil)"
 # Clustered-light bounds use each eye's scale, matching its asymmetric projection.
 New-Item -ItemType Directory -Path (Join-Path $PlugDir "stereo_light_cull") -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $Shaders "stereo_light_cull\37851ec24d58e673.dxil") -Destination (Join-Path $PlugDir "stereo_light_cull") -Force

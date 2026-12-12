@@ -324,12 +324,6 @@ fn world_map_off(call: &mut Call) {
 fn world_map_attached(call: &mut Call) {
     super::menu_map::on_entity_attached(&call.this());
 }
-fn settings_main_on(call: &mut Call) {
-    super::menu_gsettings::claim_on_init(&call.this());
-}
-fn settings_main_off(call: &mut Call) {
-    super::menu_gsettings::release_on_uninit(&call.this());
-}
 fn popup_init(call: &mut Call) {
     let this = call.this();
     super::force_fpp::popup_initialized(&this);
@@ -466,8 +460,6 @@ pub(super) fn install_all() {
         ("WorldMapMenuGameController", "OnInitialize", Kind::After, world_map_on),
         ("WorldMapMenuGameController", "OnUninitialize", Kind::After, world_map_off),
         ("WorldMapMenuGameController", "OnEntityAttached", Kind::After, world_map_attached),
-        ("SettingsMainGameController", "OnInitialize", Kind::After, settings_main_on),
-        ("SettingsMainGameController", "OnUninitialize", Kind::Before, settings_main_off),
         ("BaseModalListPopupGameController", "OnInitialize", Kind::After, popup_init),
         ("RadialWheelController", "OnInitialize", Kind::After, radial_init),
         ("RadialWheelController", "OnUninitialize", Kind::Before, radial_uninit),

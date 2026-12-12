@@ -1310,6 +1310,7 @@ fn scan_shells(s: &mut State, body: char) {
 }
 fn settle_shells(s: &mut State) {
     let (scene, t) = (s.scene, s.t);
+    let slide_active = cvr_rig::vrik::body::is_slide_clip_active();
     for sh in s.shells.values_mut() {
         if sh.entity.is_null() && sh.id.is_some() {
             sh.entity = find_entity(sh.id);
@@ -1372,9 +1373,10 @@ fn settle_shells(s: &mut State) {
             }
         }
         if !sh.entity.is_null() {
-            if scene && sh.scene_hidden.is_none() {
+            let sh_hide = scene || (slide_active && sh.slot == "Chest");
+            if sh_hide && sh.scene_hidden.is_none() {
                 sh.scene_hidden = Some(hide_kept(&sh.entity));
-            } else if !scene {
+            } else if !sh_hide {
                 if let Some(names) = sh.scene_hidden.take() {
                     show_kept(&sh.entity, &names);
                 }
@@ -1642,6 +1644,7 @@ fn stow_tick(c: &mut Copy, t: f64) {
 /// Each copy found once spawned, put on its bone, then shown or hidden by what is in the hands.
 fn settle(s: &mut State, held: &HashSet<u64>, real: &HashMap<u64, Handle>) {
     let keys: Vec<u64> = s.copies.keys().copied().collect();
+    let slide_active = cvr_rig::vrik::body::is_slide_clip_active();
     for k in keys {
         let (t, scene, hidden) = (s.t, s.scene, s.prefs.hidden);
         let pulling = s.pull.as_ref().is_some_and(|p| p.key == k);
@@ -1744,14 +1747,16 @@ fn settle(s: &mut State, held: &HashSet<u64>, real: &HashMap<u64, Handle>) {
                         }
                     }
                     Some(Mode::Stow) => {
+                        let slide_hide = slide_active && c.place.slot == "Chest";
                         stow_tick(c, t);
-                        show(c, !scene);
+                        show(c, !scene && !slide_hide);
                         hide = real.get(&k).cloned();
                     }
                     Some(Mode::Homing) => {
-                        show(c, !scene);
+                        let slide_hide = slide_active && c.place.slot == "Chest";
+                        show(c, !scene && !slide_hide);
                         hide = real.get(&k).cloned();
-                        if !scene && t >= c.check_at {
+                        if !scene && !slide_hide && t >= c.check_at {
                             c.check_at = t + SEAT_CHECK_EVERY;
                             reshow_if_off(c);
                         }
@@ -1761,7 +1766,8 @@ fn settle(s: &mut State, held: &HashSet<u64>, real: &HashMap<u64, Handle>) {
                         }
                     }
                     _ => {
-                        let on = !scene && (pulling || (!in_hand(c, held, real) && !hidden));
+                        let slide_hide = slide_active && c.place.slot == "Chest";
+                        let on = !scene && !slide_hide && (pulling || (!in_hand(c, held, real) && !hidden));
                         if on && c.seat_off && (c.shown != Some(true) || t >= c.check_at) {
                             (c.root, c.root_of) = (Handle::null(), 0);
                             if attach(c) {
@@ -2173,6 +2179,7 @@ fn pull_tick(s: &mut State, pl: &Handle, grip: bool) {
         magnet_to(s, side, rel, wp, wq);
     }
     if sv >= full * 0.95 {
+        cvr_rig::vrik::physhands::body::note_holster_grip(side as usize);
         s.pull = None;
         release_wrist(s, side);
         let t = s.t;
@@ -2244,12 +2251,14 @@ fn grab(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
             if other == Some(p.key) {
                 take_partner(s, nk, side, true);
                 GRIP_CONSUMED[side as usize].store(true, Ordering::Relaxed);
+                cvr_rig::vrik::physhands::body::note_holster_grip(side as usize);
             }
             return;
         }
         if held.contains(&nk) && !in_hand(n, held, real) {
             take_partner(s, nk, side, false);
             GRIP_CONSUMED[side as usize].store(true, Ordering::Relaxed);
+            cvr_rig::vrik::physhands::body::note_holster_grip(side as usize);
             return;
         }
     } else if s.pull.is_some() {
@@ -2275,6 +2284,7 @@ fn grab(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
         }
         holster_held(pl);
         GRIP_CONSUMED[side as usize].store(true, Ordering::Relaxed);
+        cvr_rig::vrik::physhands::body::note_holster_grip(side as usize);
         s.cooldown = COOLDOWN;
         return;
     }
@@ -2284,6 +2294,7 @@ fn grab(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
         s.pull = Some(Pull { key: nk, side, h0: hp, s: 0.0, rel });
         s.drew_with_grip[side as usize] = true;
         GRIP_CONSUMED[side as usize].store(true, Ordering::Relaxed);
+        cvr_rig::vrik::physhands::body::note_holster_grip(side as usize);
         grasp_on(s, side, melee, rel, hold_side(HOLD_EMPTY, left));
         if let (Some(c), Some(rel)) = (s.copies.get(&nk), rel) {
             if let Some((wp, wq)) = copy_world(pl, c, 0.0) {
@@ -2309,6 +2320,7 @@ fn grab(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
     s.last_draw_at = t;
     s.drew_with_grip[side as usize] = true;
     GRIP_CONSUMED[side as usize].store(true, Ordering::Relaxed);
+    cvr_rig::vrik::physhands::body::note_holster_grip(side as usize);
     s.cooldown = COOLDOWN;
 }
 fn hand(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Handle>, enabled: bool) {
@@ -2326,15 +2338,30 @@ fn hand(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
     // SAMPLED EVEN WHILE SUSPENDED (main 0.2.4): neither a held press nor a missed release may be carried across a
     // scene, a mode switch or the player's detach.
     if !enabled {
+        cvr_rig::vrik::physhands::body::set_holster_near(0, false);
+        cvr_rig::vrik::physhands::body::set_holster_near(1, false);
         s.drew_with_grip = [false; 2];
         if let Some(k) = s.pull.as_ref().map(|p| p.key) {
             end_pull(s, Some(k));
         }
         return;
     }
+    for side in 0..2usize {
+        let near = s.pull.as_ref().is_some_and(|p| p.side as usize == side)
+            || hand_pos(side == 0).is_some_and(|hp| {
+                s.copies.values().any(|c| {
+                    reachable(c)
+                        && side_of_copy(c, draw_side) == side as i32
+                        && super::gun_flight::loose_item_key() != Some(c.key)
+                        && grab_span(pl, c).is_some_and(|(a, b)| span_dist(hp, a, b) < c.place.reach)
+                })
+            });
+        cvr_rig::vrik::physhands::body::set_holster_near(side, near);
+    }
     if let Some(p) = &s.pull {
         let g = grips[p.side as usize];
         GRIP_CONSUMED[p.side as usize].store(true, Ordering::Relaxed);
+        cvr_rig::vrik::physhands::body::note_holster_grip(p.side as usize);
         pull_tick(s, pl, g);
     }
     // Once a hand that drew a weapon has moved away from its holster while still gripping, releasing grip

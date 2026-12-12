@@ -62,11 +62,13 @@ fn bytes_per_texel(format: DXGI_FORMAT) -> u32 {
     }
 }
 
+/// Process-wide serialization for WARP D3D12 device creation/teardown (`d3d10warp.dll` crashes on concurrent teardown).
+pub(crate) static WARP_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl Bench {
     /// A WARP device, its queue and list, and a shader-visible heap of 64 descriptors.
     pub fn warp() -> Bench {
-        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let serial = WARP_SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // SAFETY (whole function): plain object creation on a WARP adapter; every description lives across its call.
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();

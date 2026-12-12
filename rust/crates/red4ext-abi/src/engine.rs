@@ -39,6 +39,25 @@ pub fn game_instance() -> *mut c_void {
     // SAFETY: a live framework's field.
     unsafe { *((framework as *const u8).add(FRAMEWORK_GAME_INSTANCE) as *const *mut c_void) }
 }
+/// The 16-byte ScriptGameInstance holder `{ 0x415643FF7B, gameInstance }` stored at `CGameInstance + 0x100`,
+/// which REDscript's global `GetGameInstance()` reads from `CStackFrame::unk28` (+0x28). Returns null if the
+/// game instance is absent or the sentinel does not match.
+pub fn script_game_instance_ptr() -> *mut c_void {
+    const MAGIC: u64 = 0x4156_43FF_7B;
+    const HOLDER_OFFSET: usize = 0x100;
+    let gi = game_instance();
+    if gi.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: live CGameInstance; validated against both the engine's magic tag and its self-pointer.
+    unsafe {
+        let holder = (gi as *mut u8).add(HOLDER_OFFSET);
+        if *(holder as *const u64) == MAGIC && *((holder as *const *mut c_void).add(1)) == gi {
+            return holder.cast();
+        }
+    }
+    core::ptr::null_mut()
+}
 /// framework->unk18: the world's runtime scene (0 without a framework).
 pub fn world_runtime_scene() -> usize {
     let framework = framework();

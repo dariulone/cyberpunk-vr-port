@@ -1367,6 +1367,10 @@ pub mod events {
     fn observing() -> bool {
         counters().observing.load(Acquire)
     }
+    /// True when either the access journal or scene access trace needs the WriteBufferImmediate caller address.
+    pub(crate) fn immediate_wanted() -> bool {
+        observing() || crate::scene_access_native::active()
+    }
     /// ImmediateWrite (formerly src/Render/NativeTargetAccess.cpp's): the scene access trace told, then -- while the
     /// window is open -- the list's recording counted under the lock, the breadcrumb's destination captured and described
     /// outside it (breadcrumb_capture.rs) and the outcome recorded under it again (the same epoch required).

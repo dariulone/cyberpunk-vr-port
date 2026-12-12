@@ -967,6 +967,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
         // walking the capsule moved 0, 0, then 30 mm a tick while the camera -- this frame's head -- moved evenly. The body
         // now stands under this frame's head: the capsule's place plus the head's motion since the sample it was placed
         // from (this frame's residual less the eye's then), as BONELAB's body is pulled under the head every tick.
+        super::state::s_bodyTickOffset = [0.0; 2];
         if orbit.x == orbit.x {
             if let Some(tick_eye) = super::roomscale_move::strict_tick_eye() {
                 let since = [hmd_pos_base[0] - tick_eye.x, -hmd_pos_base[2] - tick_eye.y];
@@ -977,6 +978,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
                         native_tracking_yaw - body_yaw);
                     body_orbit_model_v[0] += d.x;
                     body_orbit_model_v[1] += d.y;
+                    super::state::s_bodyTickOffset = [d.x, d.y];
                 }
             }
         }
@@ -1161,9 +1163,10 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
                     if native_hand_frame { native_view_pos.as_ptr() } else { cam_model_pos.as_ptr() },
                     cam_model_rot.as_ptr());
             }
-            // Re-taken AFTER the placement.
+            // Re-taken AFTER the placement: use the upper torso (chest) so native running/crouch pelvis twist
+            // never whips the shoulder anchors or elbow poles sideways.
             if !(CyberpunkVR_VrikArmAnchorFromBody != 0
-                && VRIK_BodyAxesFromRig(body_right.as_mut_ptr(), body_up.as_mut_ptr(), body_fwd.as_mut_ptr(), false))
+                && VRIK_BodyAxesFromRig(body_right.as_mut_ptr(), body_up.as_mut_ptr(), body_fwd.as_mut_ptr(), true))
             {
                 VRIK_BodyAxesFromCamYaw(cam_model_hand_rot.as_ptr(), body_right.as_mut_ptr(), body_up.as_mut_ptr(),
                                         body_fwd.as_mut_ptr());

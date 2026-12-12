@@ -1106,14 +1106,15 @@ def stereo_cross(ir):
     counter, per = op(inc[0], ADD + r'(\d+)')
     header = block_of(line_of(counter))
     hl = label_line(header)
-    pre = re.fullmatch(r'phi i32 \[ 0, (%%\d+) \], \[ %s, %%\d+ \]' % re.escape(inc[0]), D[counter])
+    pre = (re.fullmatch(r'phi i32 \[ 0, (%%\d+) \], \[ %s, %%\d+ \]' % re.escape(inc[0]), D[counter])
+           or re.fullmatch(r'phi i32 \[ %s, %%\d+ \], \[ 0, (%%\d+) \]' % re.escape(inc[0]), D[counter]))
     if not pre:
         raise ValueError('march counter phi %s' % D[counter])
     pre = pre.group(1)
     hphis = []
     i = hl + 1
     while ' = phi ' in lines[i]:
-        m = re.match(r'  (%[\w.]+) = phi float \[ (%[\w.]+), ' + re.escape(pre) + r' \]', lines[i])
+        m = re.match(r'  (%[\w.]+) = phi float .*\[ (%[\w.]+), ' + re.escape(pre) + r' \]', lines[i])
         if m:
             hphis.append(m.groups())
         i += 1
@@ -1262,13 +1263,20 @@ def stereo_cross(ir):
         c = e.both('x', e.both('c', inner, inb), valid)
         return ub, vb, c, valid
     sb = Emit(q + 'st.')
-    ubs, vbs, _, _ = other(sb, s0, u0)
+    ubs, vbs, cs, _ = other(sb, s0, inits[uphi])
     p.lines += sb.lines
     # per ray, before the branch that starts the march (the block that computes the step): the exit block
-    # after the march is also reached from there
+    # after the march is also reached from there. Also enter the march when the first jittered step (s0)
+    # already crossed past this eye's inner edge into the other eye (critical for the 16-step classifier
+    # whose single step is ~1/17 of the screen width).
     pt = line_of(dz)
     while not lines[pt].startswith('  br '):
         pt += 1
+    pm = re.fullmatch(r'  br i1 %s, label (%%\d+), label (%%\d+)' % V, lines[pt])
+    if not pm or pm.group(3) != xblock:
+        raise ValueError('march entry branch: %s' % lines[pt])
+    p('st.go', 'or i1 %s, %s' % (pm.group(1), cs))
+    lines[pt] = '  br i1 %sst.go, label %s, label %s' % (q, pm.group(2), pm.group(3))
     lines[pt:pt] = p.lines
     # the samples: their parameter s = s0 + counter + k, the crossed ones read the other eye's half
     D = dict(re.findall(r'(?m)^  (%[\w.]+) = (.*)$', '\n'.join(lines)))
@@ -1321,15 +1329,21 @@ def stereo_cross(ir):
     pe = Emit(X)
     effu = pe.sel('u', X + 'hc', X + 'hu', eu)
     effv = pe.sel('v', X + 'hc', X + 'hb', ev)
-    effsu = pe.sel('su', X + 'hc', ubs, inits[uphi])
-    effsv = pe.sel('sv', X + 'hc', vbs, inits[vphi])
+    lo0 = xt + 1
+    hi0 = label_line(after_label)
+    want_start = bool(uses(inits[uphi], lo0, hi0) or uses(inits[vphi], lo0, hi0))
+    if want_start:
+        effsu = pe.sel('su', X + 'hc', ubs, inits[uphi])
+        effsv = pe.sel('sv', X + 'hc', vbs, inits[vphi])
     lines[xt:xt] = pe.lines
     lo = xt + len(pe.lines) + 1
     hi = label_line(after_label)
-    for old, new in ((eu, effu), (ev, effv), (inits[uphi], effsu), (inits[vphi], effsv)):
+    rewrites = [(eu, effu), (ev, effv)] + ([(inits[uphi], effsu), (inits[vphi], effsv)] if want_start else [])
+    for old, new in rewrites:
         for i in uses(old, lo, hi):
             sub(i, old, new)
     # the post-hit eye half: the crossed hit's motion, colour and material are read in the other eye's half
+    is_classifier = 'gRayInfluences' in ir
     D = dict(re.findall(r'(?m)^  (%[\w.]+) = (.*)$', '\n'.join(lines)))
     flips = 0
     for k, v in list(D.items()):
@@ -1345,16 +1359,47 @@ def stereo_cross(ir):
         lines[i + 1:i + 1] = ['  %s = xor i1 %s, %shc' % (nn, k, X)]
         hi += 1
         flips += 1
-    if flips != 2:
-        raise ValueError('post-hit eye halves: %d' % flips)
-    # the edge fade: min(sat(10 - 20 |u - 0.5|), same v) of the hit, the better of it and the other eye's
+    expected_flips = 0 if is_classifier else 2
+    if flips != expected_flips:
+        raise ValueError('post-hit eye halves: %d (expected %d)' % (flips, expected_flips))
+    # 2.51's post-hit scene-colour half-frame UV clamp uses b6[40].w arithmetically ((k - 1)*0.5 + eps .. k*0.5 - eps)
+    # without an `icmp eq ..., 2`. Flip k between 1 (left) and 2 (right) when crossed (keep 0 = mono unchanged) so
+    # crossed hits clamp inside the other eye's half instead of pinning to this eye's inner border (u = 0.5 +/- eps).
     D = dict(re.findall(r'(?m)^  (%[\w.]+) = (.*)$', '\n'.join(lines)))
+    clamps = 0
+    for r in cbrow(b6, 40, 'i32'):
+        for e in extract(r, 3):
+            cuses = [j for j in uses(e, lo, hi) if re.fullmatch(r'  %s = add i32 %s, -1' % (V, re.escape(e)), lines[j])]
+            if not cuses:
+                continue
+            ei = line_of(e)
+            if not lo <= ei < hi:
+                raise ValueError('post-hit clamp eye load %s outside [%d, %d)' % (e, lo, hi))
+            knz, kdo, kflp, kn = '%sknz%d' % (X, clamps), '%skdo%d' % (X, clamps), '%skflp%d' % (X, clamps), '%sk%d' % (X, clamps)
+            for j in uses(e, ei + 1, hi):
+                sub(j, e, kn)
+            patch = [
+                '  %s = icmp ne i32 %s, 0' % (knz, e),
+                '  %s = and i1 %shc, %s' % (kdo, X, knz),
+                '  %s = sub i32 3, %s' % (kflp, e),
+                '  %s = select i1 %s, i32 %s, i32 %s' % (kn, kdo, kflp, e),
+            ]
+            lines[ei + 1:ei + 1] = patch
+            hi += len(patch)
+            clamps += 1
+    expected_clamps = 0 if is_classifier else 1
+    if clamps != expected_clamps:
+        raise ValueError('post-hit clamp eye halves: %d (expected %d)' % (clamps, expected_clamps))
+    # the edge fade: min(sat(bias - scale |u - 0.5|), same v) of the hit, the better of it and the other eye's
+    # (traces use 10 - 20 |u - 0.5|; tile classifiers use 50 - 100 |u - 0.5|)
+    D = dict(re.findall(r'(?m)^  (%[\w.]+) = (.*)$', '\n'.join(lines)))
+    scale, bias = ('1.000000e+02', '5.000000e+01') if is_classifier else ('2.000000e+01', '1.000000e+01')
 
     def chain(val):
         a = next(k for k, v in D.items() if v == 'fadd fast float %s, -5.000000e-01' % val and lo <= line_of(k) < hi)
         b = next(k for k, v in D.items() if re.fullmatch(r'call float @dx\.op\.unary\.f32\(i32 6, float %s\).*' % re.escape(a), v))
-        c = next(k for k, v in D.items() if v == 'fmul fast float %s, 2.000000e+01' % b)
-        d = next(k for k, v in D.items() if v == 'fsub fast float 1.000000e+01, %s' % c)
+        c = next(k for k, v in D.items() if v == 'fmul fast float %s, %s' % (b, scale))
+        d = next(k for k, v in D.items() if v == 'fsub fast float %s, %s' % (bias, c))
         return next(k for k, v in D.items() if re.fullmatch(r'call float @dx\.op\.unary\.f32\(i32 7, float %s\).*' % re.escape(d), v))
     fu, fv = chain(effu), chain(effv)
     fm = [k for k, v in D.items() if re.fullmatch(r'call float @dx\.op\.binary\.f32\(i32 36, float %s, float %s\).*' % (re.escape(fu), re.escape(fv)), v)]
@@ -1366,7 +1411,7 @@ def stereo_cross(ir):
     for ax, (a, b) in enumerate(((eu, X + 'hu'), (ev, X + 'hb'))):
         o = fe.sel('o%d' % ax, X + 'hc', a, b)
         t = fe.un('a%d' % ax, 6, fe.f('d%d' % ax, 'fadd', o, '-5.000000e-01'))
-        fades.append(fe.un('s%d' % ax, 7, fe.f('f%d' % ax, 'fsub', '1.000000e+01', fe.f('m%d' % ax, 'fmul', t, '2.000000e+01'))))
+        fades.append(fe.un('s%d' % ax, 7, fe.f('f%d' % ax, 'fsub', bias, fe.f('m%d' % ax, 'fmul', t, scale))))
     fo = fe.sel('ov', X + 'hv', fe.bin('om', 36, fades[0], fades[1]), '0.000000e+00')
     vis = fe.bin('vis', 35, fm, fo)
     fl = line_of(fm)
@@ -1397,7 +1442,11 @@ def build(original, key=None, merge=True):
                     ir, merges = planar_merge(ir)
                 ir, halves = eye_half_exit(ir)
             else:
-                ir, fades = shared_view_fade(ir)
+                ir, crossed = stereo_cross(ir)
+                if crossed:
+                    fades += crossed
+                else:
+                    ir, fades = shared_view_fade(ir)
         container = ham.assemble(ir, work)
     if dc.dxil_hash(container) != container[4:20]:
         raise RuntimeError('validator output hash mismatch')

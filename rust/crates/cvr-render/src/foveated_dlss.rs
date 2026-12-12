@@ -611,6 +611,14 @@ static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static NEXT_INSTALL: AtomicU64 = AtomicU64::new(0);
 static LAST_CALL: AtomicU64 = AtomicU64::new(0);
+static LAST_ACTIVE_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// True while Foveated DLSS SR or RR has actively composited within the last 2 seconds.
+/// Returns `false` when disabled, in native fallback, or idle under FSR / XeSS / TAA.
+pub fn is_foveating() -> bool {
+    let last = LAST_ACTIVE_TICK.load(Relaxed);
+    (last != 0 && tick().wrapping_sub(last) < 2000) || crate::foveated_rr::is_foveating()
+}
 /// Live switch: 1 = far-periphery 1-tap bilinear in Composite beyond 15% outside the foveal crop (default), 0 = full Catmull-Rom.
 #[no_mangle]
 pub static CyberpunkVR_FoveatedFastComposite: AtomicU32 = AtomicU32::new(1);
@@ -618,6 +626,8 @@ static TIMINGS: Mutex<Option<FastMap<usize, Vec<Ref>>>> = Mutex::new(None);
 static HAS_TIMINGS: AtomicBool = AtomicBool::new(false);
 static RETIRED: Mutex<Vec<(usize, usize, u64, u64)>> = Mutex::new(Vec::new());
 static HAS_RETIRED: AtomicBool = AtomicBool::new(false);
+static HAS_VIEWS: AtomicBool = AtomicBool::new(false);
+static SHOWING_RR_STATS: AtomicBool = AtomicBool::new(false);
 static EYE1_READY: AtomicBool = AtomicBool::new(false);
 static ZERO_COPY_FAULTED: AtomicBool = AtomicBool::new(false);
 thread_local! {
@@ -1158,6 +1168,7 @@ unsafe fn process(
         }
     };
     let fallback_native = |g: &mut Core, fault: bool| -> Result {
+        LAST_ACTIVE_TICK.store(0, Relaxed);
         if eye == 1 {
             EYE1_READY.store(false, Release);
         }
@@ -1241,6 +1252,8 @@ unsafe fn process(
             config.quality, config.flags, pr[0], pr[1], pr[2], pr[3], pr[4], pr[5]
         ));
     }
+    // Free idle RR views when SR becomes active so both private NGX context sets are never resident simultaneously.
+    crate::foveated_rr::drop_views();
     // The physical eye: engine stereo evaluates eye 0 (left) and 1; MAIN / VRCAM are views 1 and 2, MAIN being the
     // right eye when the stereo assignment says so.
     let physical = if stereo_eye >= 0 {
@@ -1327,6 +1340,9 @@ unsafe fn process(
                 release,
             )
         };
+        if g.views[eye].is_some() {
+            HAS_VIEWS.store(true, Release);
+        }
     }
     let Some(state_ref) = g.views[eye].clone().filter(|s| keep(l, s)) else {
         message("Foveated resource initialization failed");
@@ -1380,6 +1396,7 @@ unsafe fn process(
             state.resets += (reset || saccade_reset) as u64;
             g.view_calls[eye] += 1;
             ACTIVE.fetch_add(1, SeqCst);
+            LAST_ACTIVE_TICK.store(tick(), Relaxed);
             g.native_reset[eye] = true;
             if eye == 1 {
                 EYE1_READY.store(true, Release);
@@ -1891,10 +1908,16 @@ impl Json {
     }
 }
 
-fn publish(g: &Core) {
+fn publish(g: &Core) -> bool {
     let settings = foveated::cvr_foveated_get_applied_settings();
     let requested = foveated::cvr_foveated_get_settings();
     let enabled = foveated::enabled(settings);
+    let sr_last = LAST_CALL.load(SeqCst);
+    let rr_snap = match crate::foveated_rr::recent_snapshot(enabled, sr_last) {
+        crate::foveated_rr::SnapshotStatus::Busy => return false,
+        crate::foveated_rr::SnapshotStatus::Inactive => None,
+        crate::foveated_rr::SnapshotStatus::Ready(snap) => Some(snap),
+    };
     let mut root = BTreeMap::new();
     root.insert("backend", Json::S("native".into()));
     root.insert("enabled", Json::Bool(enabled));
@@ -1908,32 +1931,62 @@ fn publish(g: &Core) {
     root.insert("eye_gaze_valid_samples", Json::U(gaze.valid_samples));
     let current = {
         let mut s = stats();
-        let installed = INSTALLED.load(SeqCst);
-        s.loaded = installed;
-        s.ready = installed;
-        s.evaluations = CALLS.load(SeqCst);
-        s.processed = ACTIVE.load(SeqCst);
-        s.views = g.views[0].is_some() as u32 + g.views[1].is_some() as u32;
-        let since = tick().wrapping_sub(LAST_CALL.load(SeqCst));
-        s.active = enabled && since < 2000 && s.text() == "Active";
-        if !enabled {
-            s.set_text("Off");
-        } else if tick().wrapping_sub(LAST_CALL.load(SeqCst)) > 2000 {
-            s.set_text("Waiting for DLSS SR");
+        if let Some(ref rr) = rr_snap {
+            SHOWING_RR_STATS.store(true, Relaxed);
+            s.loaded = true;
+            s.ready = true;
+            s.evaluations = rr.evaluations;
+            s.processed = rr.active;
+            s.views = rr.views;
+            s.native_ms = rr.native_ms;
+            s.foveated_ms = rr.foveated_ms;
+            s.peripheral_ms = rr.peripheral_ms;
+            s.total_ms = rr.total_ms;
+            s.active = enabled && rr.state == "Active";
+            s.set_text(&rr.state);
+        } else {
+            if SHOWING_RR_STATS.swap(false, Relaxed) {
+                s.native_ms = 0.0;
+                s.foveated_ms = 0.0;
+                s.peripheral_ms = 0.0;
+                s.total_ms = 0.0;
+                s.set_text(if enabled { "Waiting for DLSS SR/RR" } else { "Off" });
+            }
+            let installed = INSTALLED.load(SeqCst);
+            s.loaded = installed;
+            s.ready = installed;
+            s.evaluations = CALLS.load(SeqCst);
+            s.processed = ACTIVE.load(SeqCst);
+            s.views = g.views[0].is_some() as u32 + g.views[1].is_some() as u32;
+            let since = tick().wrapping_sub(LAST_CALL.load(SeqCst));
+            s.active = enabled && since < 2000 && s.text() == "Active";
+            if !enabled {
+                s.set_text("Off");
+            } else if tick().wrapping_sub(LAST_CALL.load(SeqCst)) > 2000 {
+                s.set_text("Waiting for DLSS SR/RR");
+            }
         }
         *s
     };
     let mut api = BTreeMap::new();
     api.insert("state", Json::S(current.text().into()));
-    api.insert("evaluations", Json::U(CALLS.load(SeqCst)));
-    api.insert("active", Json::U(ACTIVE.load(SeqCst)));
-    api.insert("failures", Json::U(FAILED.load(SeqCst)));
+    if let Some(ref rr) = rr_snap {
+        root.insert("feature", Json::S("dlss_rr".into()));
+        api.insert("evaluations", Json::U(rr.evaluations));
+        api.insert("active", Json::U(rr.active));
+        api.insert("failures", Json::U(rr.failures));
+    } else {
+        root.insert("feature", Json::S("dlss_sr".into()));
+        api.insert("evaluations", Json::U(CALLS.load(SeqCst)));
+        api.insert("active", Json::U(ACTIVE.load(SeqCst)));
+        api.insert("failures", Json::U(FAILED.load(SeqCst)));
+    }
     api.insert("native_ms", Json::F(f64::from(current.native_ms)));
     api.insert("foveated_ms", Json::F(f64::from(current.foveated_ms)));
     api.insert("peripheral_ms", Json::F(f64::from(current.peripheral_ms)));
     api.insert(
         "after_pipeline_ms",
-        Json::F(f64::from(if enabled {
+        Json::F(f64::from(if current.active {
             current.total_ms
         } else {
             current.native_ms
@@ -1941,57 +1994,89 @@ fn publish(g: &Core) {
     );
     root.insert("apis", Json::A(vec![Json::Null, Json::O(api)]));
     let mut details = Vec::new();
-    for (i, view) in g.views.iter().enumerate() {
-        let Some(r) = view else { continue };
-        // SAFETY: under CORE's lock (Tick holds it).
-        let state = unsafe { r.state() };
-        let c = state.center.region;
-        let mut v = BTreeMap::new();
-        v.insert("id", Json::U(i as u64));
-        let eye = if crate::engine_stereo::enabled() {
-            if i == 1 {
-                "right"
+    if let Some(rr) = rr_snap {
+        for vd in rr.view_details {
+            let mut v = BTreeMap::new();
+            v.insert("id", Json::U(vd.id as u64));
+            let eye = if crate::engine_stereo::enabled() {
+                if vd.id == 1 { "right" } else { "left" }
+            } else if vd.id == 1 {
+                "VRCAM"
             } else {
-                "left"
-            }
-        } else if i == 1 {
-            "VRCAM"
-        } else {
-            "MAIN"
-        };
-        v.insert("eye", Json::S(eye.into()));
-        v.insert("evaluations", Json::U(g.view_calls[i]));
-        v.insert("resets", Json::U(state.resets));
-        v.insert("input_width", Json::U(u64::from(state.render_w)));
-        v.insert("input_height", Json::U(u64::from(state.render_h)));
-        v.insert("output_width", Json::U(u64::from(state.output_w)));
-        v.insert("output_height", Json::U(u64::from(state.output_h)));
-        v.insert("center_input_width", Json::U(u64::from(c.input_w)));
-        v.insert("center_input_height", Json::U(u64::from(c.input_h)));
-        v.insert("center_quality", Json::U(u64::from(state.quality)));
-        v.insert(
-            "offset_x_percent",
-            Json::F(f64::from(state.effective_offset[0])),
-        );
-        v.insert(
-            "offset_y_percent",
-            Json::F(f64::from(state.effective_offset[1])),
-        );
-        v.insert(
-            "center_presets",
-            Json::A(
-                state
-                    .presets
-                    .iter()
-                    .map(|&p| Json::U(u64::from(p)))
-                    .collect(),
-            ),
-        );
-        v.insert("crop_width", Json::U(u64::from(c.width)));
-        v.insert("crop_height", Json::U(u64::from(c.height)));
-        v.insert("crop_x", Json::U(u64::from(c.x)));
-        v.insert("crop_y", Json::U(u64::from(c.y)));
-        details.push(Json::O(v));
+                "MAIN"
+            };
+            v.insert("eye", Json::S(eye.into()));
+            v.insert("evaluations", Json::U(vd.evaluations));
+            v.insert("resets", Json::U(vd.resets));
+            v.insert("input_width", Json::U(u64::from(vd.render_w)));
+            v.insert("input_height", Json::U(u64::from(vd.render_h)));
+            v.insert("output_width", Json::U(u64::from(vd.output_w)));
+            v.insert("output_height", Json::U(u64::from(vd.output_h)));
+            v.insert("center_input_width", Json::U(u64::from(vd.center.input_w)));
+            v.insert("center_input_height", Json::U(u64::from(vd.center.input_h)));
+            v.insert("center_quality", Json::U(u64::from(vd.quality)));
+            v.insert("offset_x_percent", Json::F(f64::from(vd.offset[0])));
+            v.insert("offset_y_percent", Json::F(f64::from(vd.offset[1])));
+            v.insert("center_presets", Json::A(vd.presets.iter().map(|&p| Json::U(u64::from(p))).collect()));
+            v.insert("crop_width", Json::U(u64::from(vd.center.width)));
+            v.insert("crop_height", Json::U(u64::from(vd.center.height)));
+            v.insert("crop_x", Json::U(u64::from(vd.center.x)));
+            v.insert("crop_y", Json::U(u64::from(vd.center.y)));
+            details.push(Json::O(v));
+        }
+    } else {
+        for (i, view) in g.views.iter().enumerate() {
+            let Some(r) = view else { continue };
+            // SAFETY: under CORE's lock (Tick holds it).
+            let state = unsafe { r.state() };
+            let c = state.center.region;
+            let mut v = BTreeMap::new();
+            v.insert("id", Json::U(i as u64));
+            let eye = if crate::engine_stereo::enabled() {
+                if i == 1 {
+                    "right"
+                } else {
+                    "left"
+                }
+            } else if i == 1 {
+                "VRCAM"
+            } else {
+                "MAIN"
+            };
+            v.insert("eye", Json::S(eye.into()));
+            v.insert("evaluations", Json::U(g.view_calls[i]));
+            v.insert("resets", Json::U(state.resets));
+            v.insert("input_width", Json::U(u64::from(state.render_w)));
+            v.insert("input_height", Json::U(u64::from(state.render_h)));
+            v.insert("output_width", Json::U(u64::from(state.output_w)));
+            v.insert("output_height", Json::U(u64::from(state.output_h)));
+            v.insert("center_input_width", Json::U(u64::from(c.input_w)));
+            v.insert("center_input_height", Json::U(u64::from(c.input_h)));
+            v.insert("center_quality", Json::U(u64::from(state.quality)));
+            v.insert(
+                "offset_x_percent",
+                Json::F(f64::from(state.effective_offset[0])),
+            );
+            v.insert(
+                "offset_y_percent",
+                Json::F(f64::from(state.effective_offset[1])),
+            );
+            v.insert(
+                "center_presets",
+                Json::A(
+                    state
+                        .presets
+                        .iter()
+                        .map(|&p| Json::U(u64::from(p)))
+                        .collect(),
+                ),
+            );
+            v.insert("crop_width", Json::U(u64::from(c.width)));
+            v.insert("crop_height", Json::U(u64::from(c.height)));
+            v.insert("crop_x", Json::U(u64::from(c.x)));
+            v.insert("crop_y", Json::U(u64::from(c.y)));
+            details.push(Json::O(v));
+        }
     }
     root.insert("view_details", Json::A(details));
     let mut text = String::new();
@@ -2005,6 +2090,7 @@ fn publish(g: &Core) {
         report[n] = 0;
         CyberpunkVR_FoveatedReportSeq.fetch_add(1, Release);
     }
+    true
 }
 
 // ---- the C API (include/Render/FoveatedDlss.hpp, forwarded by FoveatedDlss.cpp) --------------------------------
@@ -2027,6 +2113,7 @@ pub unsafe extern "C" fn cvr_foveated_dlss_status(out: *mut Status) {
 #[no_mangle]
 pub extern "C" fn cvr_foveated_dlss_tick() {
     foveated::cvr_foveated_update_settings();
+    crate::foveated_rr::tick();
     let now_ms = tick();
     let slots_available = (0..MAX_MODULES)
         .any(|s| !SLOT_INSTALLED[s].load(SeqCst) && SLOT_ATTEMPT[s].load(SeqCst) < INSTALL_ATTEMPTS);
@@ -2085,9 +2172,22 @@ pub extern "C" fn cvr_foveated_dlss_tick() {
             Err(std::sync::TryLockError::WouldBlock) => None,
         };
         if let Some(g) = guard {
-            NEXT_REPORT.store(now_ms + 500, SeqCst);
-            publish(&g);
+            if publish(&g) {
+                NEXT_REPORT.store(now_ms + 500, SeqCst);
+            }
         }
+    }
+}
+
+pub fn drop_views() {
+    LAST_ACTIVE_TICK.store(0, Relaxed);
+    EYE1_READY.store(false, Release);
+    if !HAS_VIEWS.load(Acquire) {
+        return;
+    }
+    if let Ok(mut g) = CORE.try_lock() {
+        g.views = [None, None];
+        HAS_VIEWS.store(false, Release);
     }
 }
 
@@ -2101,6 +2201,7 @@ pub unsafe extern "C" fn cvr_foveated_dlss_before_submit(
     count: u32,
     lists: *const *mut c_void,
 ) {
+    unsafe { crate::foveated_rr::before_submit(queue, count, lists) };
     if count == 0 || lists.is_null() || !HAS_TIMINGS.load(Acquire) {
         return;
     }
@@ -2132,6 +2233,7 @@ pub unsafe extern "C" fn cvr_foveated_dlss_before_submit(
 /// ResetList: a list reset before it was submitted takes its timings with it.
 #[no_mangle]
 pub extern "C" fn cvr_foveated_dlss_reset_list(list: *mut c_void) {
+    crate::foveated_rr::reset_list(list);
     if !HAS_TIMINGS.load(Acquire) {
         return;
     }
@@ -2145,10 +2247,13 @@ pub extern "C" fn cvr_foveated_dlss_reset_list(list: *mut c_void) {
 
 #[no_mangle]
 pub extern "C" fn cvr_foveated_dlss_shutdown() {
+    crate::foveated_rr::shutdown();
+    LAST_ACTIVE_TICK.store(0, Relaxed);
     EYE1_READY.store(false, Release);
     {
         let mut g = core();
         g.views = [None, None];
+        HAS_VIEWS.store(false, Release);
     }
     {
         let mut timings = TIMINGS.lock().unwrap_or_else(|p| p.into_inner());

@@ -20,6 +20,7 @@ Results: build/vr-bench/<stamp>-gpu-<label>/features.json and summary.md.
 import argparse
 import datetime
 import json
+import math
 import shutil
 import statistics
 import subprocess
@@ -371,6 +372,7 @@ def run(args):
     first = next((i for i, v in enumerate(result['variants']) if v['name'] == 'off' and v.get('capture', {}).get('ok')),
                  None)
     if first is not None or any(v.get('ref', {}).get('ok') for v in result['variants']):
+        base_vals = vb.ini_values(set(_FOVEATED_MODE_KEYS) | set(_FOVEATED_REGION_KEYS), out / 'vrport.ini.base')
         for i, v in enumerate(result['variants']):
             if i == first or not v.get('capture', {}).get('ok'):
                 continue
@@ -380,15 +382,7 @@ def run(args):
                 a = out / f'{first}-off' / 'capture'
             else:
                 continue
-            region = None
-            vals = v['values']
-            if vals.get('xr_foveated_dlss', '0') != '0' or vals.get('xr_vrs', '0') != '0':
-                kind = 'foveated' if vals.get('xr_foveated_dlss', '0') != '0' else 'vrs'
-                key = 'xr_foveated' if kind == 'foveated' else 'xr_vrs'
-                base_vals = vb.ini_values({f'{key}_width', f'{key}_height', f'{key}_offset_x', f'{key}_offset_y'},
-                                          out / 'vrport.ini.base')
-                get = lambda k, d: float(vals.get(f'{key}_{k}', base_vals.get(f'{key}_{k}', d)))  # noqa: E731
-                region = [get('width', 70), get('height', 65), get('offset_x', 0), get('offset_y', 0)]
+            region = resolve_foveated_region(base_vals, v['values'])
             v['quality'] = compare(a, out / f'{i}-{v["name"]}' / 'capture', out / f'{i}-{v["name"]}' / 'quality', region)
         (out / 'features.json').write_text(json.dumps(result), encoding='utf-8')
     summary = render_summary(result)
@@ -398,6 +392,85 @@ def run(args):
     if args.telegram:
         telegram.send(summary[:4000])
     return out
+
+
+_FOVEATED_MODE_KEYS = (
+    'xr_foveated_dlss', 'xr_foveated_fsr', 'xr_vrs', 'xr_foveated_lighting',
+    'xr_foveated_ao', 'xr_foveated_ssr', 'xr_foveated_lights_vrs', 'xr_foveated_light_buffers',
+    'xr_foveated_fog', 'xr_foveated_rt_filter', 'xr_foveated_rt_trace',
+)
+_FOVEATED_REGION_KEYS = (
+    'xr_foveated_width', 'xr_foveated_height', 'xr_foveated_edges',
+    'xr_foveated_center_x', 'xr_foveated_center_y',
+    'xr_foveated_offset_x', 'xr_foveated_offset_y',
+    'xr_vrs_width', 'xr_vrs_height', 'xr_vrs_offset_x', 'xr_vrs_offset_y',
+)
+
+
+def resolve_foveated_region(base_vals, variant_vals):
+    """Mirror foveated.rs's unified region + legacy xr_vrs_* / xr_foveated_edges / xr_foveated_offset_y migration."""
+    eff = {**base_vals, **variant_vals}
+    def as_opt_int(k):
+        if k not in eff:
+            return None
+        try:
+            v = float(eff[k])
+            return int(v) if math.isfinite(v) else None
+        except (TypeError, ValueError):
+            return None
+    def as_int(k):
+        v = as_opt_int(k)
+        return 0 if v is None else v
+    dlss_on = as_int('xr_foveated_dlss') > 0
+    fsr_on = as_int('xr_foveated_fsr') > 0
+    vrs_on = as_int('xr_vrs') > 0
+    fl_preset = max(0, min(2, as_int('xr_foveated_lighting')))
+    fl_base = {1: (2, 1, 1, 2, 1, 1, 1), 2: (3, 2, 1, 3, 2, 2, 2)}.get(fl_preset, (0, 0, 0, 0, 0, 0, 0))
+    fl_keys = (
+        'xr_foveated_ao', 'xr_foveated_ssr', 'xr_foveated_lights_vrs', 'xr_foveated_light_buffers',
+        'xr_foveated_fog', 'xr_foveated_rt_filter', 'xr_foveated_rt_trace',
+    )
+    fl_active = any(((ov > 0) if (ov := as_opt_int(k)) is not None else b > 0) for k, b in zip(fl_keys, fl_base))
+    if not (dlss_on or fsr_on or vrs_on or fl_active):
+        return None
+    def as_float(k):
+        try:
+            v = float(eff[k])
+            return v if math.isfinite(v) else None
+        except (KeyError, TypeError, ValueError):
+            return None
+    w = as_float('xr_foveated_width')
+    h = as_float('xr_foveated_height')
+    edges = as_float('xr_foveated_edges')
+    if edges is not None:
+        size = 100.0 - 2.0 * max(0.0, min(40.0, edges))
+        if w is None:
+            w = size
+        if h is None:
+            h = size
+    ox = as_float('xr_foveated_center_x')
+    oy = as_float('xr_foveated_center_y')
+    if ox is None:
+        ox = as_float('xr_foveated_offset_x')
+    if oy is None:
+        old_y = as_float('xr_foveated_offset_y')
+        oy = None if old_y is None else (old_y - (-10.0))
+    w = 70.0 if w is None else max(20.0, min(100.0, w))
+    h = 65.0 if h is None else max(20.0, min(100.0, h))
+    ox = 0.0 if ox is None else max(-25.0, min(25.0, ox))
+    oy = 0.0 if oy is None else max(-25.0, min(25.0, oy))
+    if vrs_on and not dlss_on and not fsr_on and (w == 70.0 and h == 65.0 and ox == 0.0 and oy == 0.0):
+        vw, vh = as_float('xr_vrs_width'), as_float('xr_vrs_height')
+        vx, vy = as_float('xr_vrs_offset_x'), as_float('xr_vrs_offset_y')
+        if vw is not None:
+            w = max(20.0, min(100.0, vw))
+        if vh is not None:
+            h = max(20.0, min(100.0, vh))
+        if vx is not None:
+            ox = max(-25.0, min(25.0, vx))
+        if vy is not None:
+            oy = max(-25.0, min(25.0, vy))
+    return [w, h, ox, oy]
 
 
 def main():

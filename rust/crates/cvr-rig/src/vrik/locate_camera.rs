@@ -599,6 +599,7 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
         }
         sync_ads_weapon_zoom_to_world();
         cvr_cpp_refresh_player_camera_state();
+        let scene_owned = super::scene_owns_camera::held(); // once: after stack-temp rejection & refreshed player state
 
         // SPRINT-START JERK DETECTOR (diagnostics): the located camera against the tick entity and the clean pair.
         let sh = cvr_cpp_shot_shared();
@@ -671,7 +672,13 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             body_fwd_x = -sin(tracking_yaw);
             body_fwd_y = cos(tracking_yaw);
         } else if !g_isInVehicle
-            && !use_native_main_heading(false, g_sceneTier.load(Ordering::Relaxed), cvr_cpp_device_cam_active(), g_bdActive.load(Ordering::Relaxed) != 0)
+            && !use_native_main_heading(
+                false,
+                g_sceneTier.load(Ordering::Relaxed),
+                cvr_cpp_device_cam_active(),
+                g_bdActive.load(Ordering::Relaxed) != 0,
+                scene_owned,
+            )
         {
             // BETWEEN A SCENE'S END AND THE HEADING'S RETURN keep the exact base yaw PatchCamera last rendered
             // (falling back to `body_fwd - taken` if no scene view yaw was recorded).
@@ -847,7 +854,13 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             let shared_scene = CyberpunkVR_CamWriteInPatch != 0
                 && CyberpunkVR_CamComposeAtWrite != 0
                 && !g_isInVehicle
-                && use_native_main_heading(false, g_sceneTier.load(Ordering::Relaxed), cvr_cpp_device_cam_active(), g_bdActive.load(Ordering::Relaxed) != 0);
+                && use_native_main_heading(
+                    false,
+                    g_sceneTier.load(Ordering::Relaxed),
+                    cvr_cpp_device_cam_active(),
+                    g_bdActive.load(Ordering::Relaxed) != 0,
+                    scene_owned,
+                );
             let mut matched_scene_write = false;
             if shared_scene && camera_pose_sequence != 0 {
                 let mut written = [0.0f32; 4];

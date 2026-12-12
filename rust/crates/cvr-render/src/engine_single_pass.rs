@@ -356,6 +356,7 @@ pub struct DriverGuard(bool);
 impl Drop for DriverGuard {
     fn drop(&mut self) {
         if self.0 {
+            flush_counts();
             with(|t| {
                 t.driver -= 1;
                 if t.driver == 0 {
@@ -580,6 +581,7 @@ pub fn record_end(r: Record) {
     }
     match r {
         Record::Broadcast => {
+            flush_counts();
             // the lists' own state again, for whatever the engine records next
             let (lists, n) = with(|t| (t.lists, t.list_count));
             with(|t| {

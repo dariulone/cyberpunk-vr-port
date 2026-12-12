@@ -90,6 +90,9 @@ pub(crate) struct Call {
     /// A call from native code (InternalCall): the engine's own stack and frame, which a scripted original runs with,
     /// as the CET host runs it (its arguments are the stack's values the hooks saw).
     pure: Option<(*mut c_void, *mut c_void)>,
+    /// The caller's live StackFrame (preserved so ExecuteScripted / ExecuteNative inherit ScriptGameInstance at +0x28,
+    /// parent chain, and redscript wrapper call map -- without it global `GetGameInstance()` returns null!).
+    caller_frame: *mut StackFrame,
     /// A defined function's call: there is no original to run.
     defined: bool,
 }
@@ -382,10 +385,33 @@ unsafe fn run_original(call: &mut Call) -> bool {
     let mut result = StackType { ty: call.ret as *mut IType, value: call.out };
     let rp = if call.ret.is_null() || call.out.is_null() { core::ptr::null_mut() } else { &mut result as *mut StackType };
     let Some(mut stack) = CStack::new(rtti, call.ctx, &mut args, rp) else { return false };
+    if !call.caller_frame.is_null() {
+        // SAFETY: the caller's live StackFrame on the VM stack for the duration of this hook call.
+        let cf = unsafe { &*call.caller_frame };
+        stack.unk08 = cf.unk58;
+        stack.unk10 = cf.unk28;
+    } else if let Some((pure_stack, _)) = call.pure {
+        if !pure_stack.is_null() {
+            // SAFETY: CBaseStack::unk08 (+0x08) and unk10 (+0x10) on the live native call stack.
+            let ps = pure_stack as *const u8;
+            stack.unk08 = unsafe { *(ps.add(0x08) as *const i64) };
+            stack.unk10 = unsafe { *(ps.add(0x10) as *const *mut c_void) };
+        }
+    }
+    if stack.unk10.is_null() {
+        stack.unk10 = red4ext_abi::engine::script_game_instance_ptr();
+    }
     let Some(address) = f.execute_address() else { return false };
-    type Execute = unsafe extern "C" fn(*mut BaseFunction, *mut CStack, *mut c_void) -> u8;
-    // SAFETY: CBaseFunction::Execute over the original and the stack built above.
-    unsafe { core::mem::transmute::<usize, Execute>(address)(call.original, &mut stack, core::ptr::null_mut()) != 0 }
+    if f.flags & function_flags::IS_NATIVE != 0 {
+        type ExecuteNative = unsafe extern "C" fn(*mut BaseFunction, *mut CStack) -> u8;
+        // SAFETY: CBaseFunction::ExecuteNative over the original and the stack built above.
+        unsafe { core::mem::transmute::<usize, ExecuteNative>(address)(call.original, &mut stack) != 0 }
+    } else {
+        type ExecuteScripted = unsafe extern "C" fn(*mut BaseFunction, *mut CStack, *mut c_void) -> u8;
+        // SAFETY: CBaseFunction::ExecuteScripted with the caller's live StackFrame so the child frame inherits
+        // ScriptGameInstance (+0x28), parent chain (+0x48), and wrapper call map (+0x98).
+        unsafe { core::mem::transmute::<usize, ExecuteScripted>(address)(call.original, &mut stack, call.caller_frame.cast()) != 0 }
+    }
 }
 
 /// A script_ref<T> type's inner type (by its name "script_ref:T").
@@ -510,10 +536,11 @@ unsafe fn dispatch(slot: usize, context: *mut c_void, frame: *mut StackFrame, ou
     let Some((hooks, original, defined)) = chain(slot) else { return };
     // SAFETY: the engine's frame for this native call; the original holds the same signature.
     let (Some(frame), Some(f)) = (unsafe { frame.as_mut() }, unsafe { original.as_ref() }) else { return };
+    let caller_frame = frame as *mut StackFrame;
     let ctx = if context.is_null() { frame.context } else { context };
     let args = unsafe { pop(frame, f) };
     let ret = unsafe { f.return_type.as_ref() }.map_or(core::ptr::null(), |r| r.ty as *const IType);
-    let mut call = Call { ctx, args, out, ret, ret_own: None, original, ran: false, slot, pure: None, defined };
+    let mut call = Call { ctx, args, out, ret, ret_own: None, original, ran: false, slot, pure: None, caller_frame, defined };
     run_chain(&hooks, &mut call);
 }
 
@@ -611,7 +638,7 @@ unsafe fn pure_call(slot: usize, stack: *mut c_void, frame: *mut c_void) -> bool
             args.push(Value { ty: p.ty, ptr, _own: None, _inner: None });
         }
         let ret = f.return_type.as_ref().map_or(core::ptr::null(), |r| r.ty as *const IType);
-        let mut call = Call { ctx, args, out, ret, ret_own: None, original, ran: false, slot, pure: Some((stack, frame)), defined };
+        let mut call = Call { ctx, args, out, ret, ret_own: None, original, ran: false, slot, pure: Some((stack, frame)), caller_frame: frame.cast(), defined };
         run_chain(&hooks, &mut call);
     }
     true

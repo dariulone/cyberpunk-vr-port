@@ -42,28 +42,43 @@ pub fn normalize(mut s: Settings) -> Settings {
     s
 }
 
+/// ParseSetting with legacy-region bitmask (`PARSED_VRS_*` in `foveated.rs` for one-way migration of old `xr_vrs_*`
+/// geometry keys into the unified foveated region).
+///
+/// # Safety
+/// `line` is a C string.
+pub unsafe fn parse_setting_with_mask(line: *const c_char, s: &mut Settings) -> (bool, u8) {
+    // SAFETY: the caller's line; each field converted into its own type.
+    unsafe {
+        if scan(line, c"xr_vrs = %d", &[ptr(&mut s.mode)]) == 1 {
+            (true, 0)
+        } else if scan(line, c"xr_vrs_width = %f", &[ptr(&mut s.width)]) == 1 {
+            (true, crate::foveated::PARSED_VRS_WIDTH)
+        } else if scan(line, c"xr_vrs_height = %f", &[ptr(&mut s.height)]) == 1 {
+            (true, crate::foveated::PARSED_VRS_HEIGHT)
+        } else if scan(line, c"xr_vrs_offset_x = %f", &[ptr(&mut s.offset_x)]) == 1 {
+            (true, crate::foveated::PARSED_VRS_OFFSET_X)
+        } else if scan(line, c"xr_vrs_offset_y = %f", &[ptr(&mut s.offset_y)]) == 1 {
+            (true, crate::foveated::PARSED_VRS_OFFSET_Y)
+        } else {
+            (false, 0)
+        }
+    }
+}
+
 /// ParseSetting: one ini line, as `sscanf_s` reads it.
 ///
 /// # Safety
 /// `line` is a C string.
 pub unsafe fn parse_setting(line: *const c_char, s: &mut Settings) -> bool {
-    // SAFETY: the caller's line; each field converted into its own type.
-    unsafe {
-        scan(line, c"xr_vrs = %d", &[ptr(&mut s.mode)]) == 1
-            || scan(line, c"xr_vrs_width = %f", &[ptr(&mut s.width)]) == 1
-            || scan(line, c"xr_vrs_height = %f", &[ptr(&mut s.height)]) == 1
-            || scan(line, c"xr_vrs_offset_x = %f", &[ptr(&mut s.offset_x)]) == 1
-            || scan(line, c"xr_vrs_offset_y = %f", &[ptr(&mut s.offset_y)]) == 1
-    }
+    // SAFETY: forwarded to `parse_setting_with_mask`.
+    unsafe { parse_setting_with_mask(line, s).0 }
 }
 
-/// WriteSettings' text.
+/// WriteSettings' text: VRS shares the unified `xr_foveated_*` region, so only `xr_vrs` mode is persisted.
 pub fn settings_text(s: Settings) -> std::ffi::CString {
     let s = normalize(s);
-    format(
-        c"xr_vrs=%d\nxr_vrs_width=%.2f\nxr_vrs_height=%.2f\nxr_vrs_offset_x=%.2f\nxr_vrs_offset_y=%.2f\n",
-        &[Arg::I(s.mode), Arg::F(s.width as f64), Arg::F(s.height as f64), Arg::F(s.offset_x as f64), Arg::F(s.offset_y as f64)],
-    )
+    format(c"xr_vrs=%d\n", &[Arg::I(s.mode)])
 }
 
 /// The rate map's size for a view and a tile (0 when the view or the tile cannot have one).
@@ -87,10 +102,11 @@ pub fn build_rates(s: Settings, w: u32, h: u32, tile: u32, additional: bool, out
         return;
     }
     let (wf, hf) = (w as f32, h as f32);
-    let left = wf * (0.5 + (s.offset_x - s.width * 0.5) / 100.0);
-    let right = left + wf * s.width / 100.0;
-    let top = hf * (0.5 + (s.offset_y - s.height * 0.5) / 100.0);
-    let bottom = top + hf * s.height / 100.0;
+    let (cw, ch) = (wf * s.width / 100.0, hf * s.height / 100.0);
+    let left = (wf * (0.5 + s.offset_x / 100.0) - cw * 0.5).clamp(0.0, (wf - cw).max(0.0));
+    let right = left + cw;
+    let top = (hf * (0.5 + s.offset_y / 100.0) - ch * 0.5).clamp(0.0, (hf - ch).max(0.0));
+    let bottom = top + ch;
     for y in 0..rows {
         for x in 0..columns {
             let x0 = (x * tile) as f32;
@@ -196,6 +212,18 @@ mod tests {
         assert_eq!(map[8 * 16 + 8], RATE_1X1);
         assert_eq!(map[0], RATE_4X4);
         assert!(map.contains(&RATE_2X2));
+
+        // Box stays clamped inside the eye image even when offsets exceed (100 - width) / 2.
+        let full_with_offset = Settings { mode: 2, width: 100.0, height: 100.0, offset_x: 25.0, offset_y: -25.0 };
+        build_rates(full_with_offset, 256, 256, 16, true, &mut map);
+        assert!(map.iter().all(|&r| r == RATE_1X1), "100% region must stay full-rate even with non-zero offset");
+
+        let right_clamped = Settings { mode: 2, width: 80.0, height: 100.0, offset_x: 25.0, offset_y: 0.0 };
+        build_rates(right_clamped, 256, 256, 16, true, &mut map);
+        // Rightmost 80% (x >= 51.2 px, tiles 3..16) stays 1x1; leftmost tiles (x < 48 px, tiles 0..3) coarsen.
+        assert_eq!(map[8 * 16 + 15], RATE_1X1);
+        assert_eq!(map[8 * 16 + 4], RATE_1X1);
+        assert_ne!(map[8 * 16], RATE_1X1);
     }
 
     #[test]
@@ -209,7 +237,7 @@ mod tests {
         assert_eq!((s.mode, s.width), (2, 80.0));
         assert_eq!(
             settings_text(Settings { mode: 1, width: 70.0, height: 65.0, offset_x: -5.0, offset_y: 2.5 }).to_str().unwrap(),
-            "xr_vrs=1\nxr_vrs_width=70.00\nxr_vrs_height=65.00\nxr_vrs_offset_x=-5.00\nxr_vrs_offset_y=2.50\n"
+            "xr_vrs=1\n"
         );
     }
 }

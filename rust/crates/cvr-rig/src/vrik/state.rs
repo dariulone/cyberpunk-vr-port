@@ -23,6 +23,16 @@ pub static mut s_clipBodyAtUs: i64 = 0;
 /// The standing body's hips less the clip's, xy; a standing value until a move.
 pub static mut s_clipOffset: [f32; 2] = [0.0, 0.195];
 pub static mut s_clipLatched: bool = false;
+/// True while the latched clip move is a climb or vault (which uses live eye anchoring); false for slide/jump/fall/land
+/// which keep `HEAD`'s latched `s_clipOffset`.
+pub static mut s_clipIsClimbVault: bool = false;
+/// True while the latched clip move is a slide (from `loco == 10 || detailed == 5` until `s_clipBodyWeight` eases out).
+pub static mut s_clipIsSlide: bool = false;
+/// Cross-thread flag read by `holster.rs` to hide chest/shoulder holsters for the entire reclined slide clip.
+pub static SLIDE_CLIP_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Sub-tick roomscale head motion (`strict_tick_eye`) already included in `bodyOrbitModel` on this solve, so
+/// `VRIK_PlaceBodyUnderHMD` never double-counts it alongside `pairedHeadDeltaModel`.
+pub static mut s_bodyTickOffset: [f32; 2] = [0.0; 2];
 pub static NECK_MOUNT_LOCK: Mutex<()> = Mutex::new(());
 pub static mut s_neckMount: AnchorVector = AnchorVector { x: 0.0, y: 0.0, z: 0.0 };
 pub static mut s_neckCameraEyeOffset: AnchorVector = AnchorVector { x: 0.0, y: 0.0, z: 0.0 };

@@ -1314,6 +1314,126 @@ def blood_refract_eye(ir):
     return ir, 1
 
 
+def underwater_composite_eye(ir):
+    """2.51 underwater composite PS (static ps e0bdf1cf1687fdd7): drawn once fullscreen over both SBS halves,
+    while b1 CameraShaderConsts still holds the right eye (kind == 2) from the preceding per-eye underwater
+    volume draw. The shader folds SV_Position.x into eye-local [0, W) via (SV_Position.x >= W/2), computes
+    4 jittered underwater blur taps, and then unfolds each tap back to SBS using `b1[53].y == 2` instead of
+    the pixel's half -- so every left-eye pixel samples the right eye's scene color (t0) and volume (t2).
+    Fix: carry the pixel's right-eye flag across the b0[32] fold as a phi and unfold every tap with it."""
+    if '!"ps"' not in ir:
+        return ir, 0
+    b0, b1, b6 = cbv_handle(ir, 0), cbv_handle(ir, 1), cbv_handle(ir, 6)
+    if not (b0 and b1 and b6) or cbv_handle(ir, 12) is not None:
+        return ir, 0
+    fold_pat = re.compile(
+        r'(?m)^  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, '
+        r'%dx\.types\.Handle ' + re.escape(b0) + r', i32 ' + str(HALVES_ROW) + r'\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \1, 0\n'
+        r'  (%\d+) = icmp eq i32 \2, 0\n'
+        r'  br i1 \3, label (%\d+), label (%(\d+))\n\n'
+        r'; <label>:\6[^\n]*\n'
+        r'  (%\d+) = fmul fast float (%\d+), 5\.000000e-01\n'
+        r'  (%\d+) = fcmp fast oge float (%\d+), \7\n'
+        r'  (%\d+) = fsub fast float \10, \7\n'
+        r'  (%\d+) = select i1 \9, float \11, float \10\n'
+        r'  (%\d+) = fmul fast float \12, 2\.000000e\+00\n'
+        r'  br label \4\n\n'
+        r'; <label>:\d+[^\n]*\n'
+        r'(  %\d+ = phi float \[ \13, \5 \], \[ \10, (%\d+) \])'
+    )
+    fm = fold_pat.search(ir)
+    if not fm:
+        return ir, 0
+    sbs_blk, full_w, right_flag, pred_blk = fm.group(5), fm.group(8), fm.group(9), fm.group(15)
+    unfold_pat = re.compile(
+        r'(?m)^(  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, '
+        r'%dx\.types\.Handle ' + re.escape(b1) + r', i32 ' + str(KIND_ROW) + r'\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \2, ' + str(KIND_LANE) + r'\n)'
+        r'  (%\d+) = icmp eq i32 \3, 2\n'
+        r'(  (%\d+) = fadd fast float (%\d+), ' + re.escape(full_w) + r'\n'
+        r'  (%\d+) = select i1 \4, float \6, float \7\n'
+        r'  %\d+ = fmul(?: fast)? float \8, 5\.000000e-01)'
+    )
+    matches = list(unfold_pat.finditer(ir))
+    if not matches:
+        return ir, 0
+    # Insert `%uw.right = phi i1` right after the fold's phi float.
+    phi_line = fm.group(14)
+    ir = ir[:fm.start(14)] + phi_line + f'\n  %uw.right = phi i1 [ {right_flag}, {sbs_blk} ], [ false, {pred_blk} ]' + ir[fm.end(14):]
+    # Rewrite every `b1[53].y == 2` comparison in-place (preserving unnamed SSA numbering) to `%uw.right`.
+    ir, n = unfold_pat.subn(r'\1  \4 = xor i1 %uw.right, false\n\5', ir)
+    if n != len(matches):
+        raise ValueError('underwater_composite_eye: expected %d unfolds, rewrote %d' % (len(matches), n))
+    return ir, n
+
+
+def underwater_volume_eye(ir):
+    """2.51 underwater volume PS (static ps 2b345ba78bab4e67, successor to 2.5 4145873fbf34bf87):
+    CDPR added a b0[32] SBS branch so frame_world skips it (dropping underwater_clarity), and used
+    `b1[53].y == 2` / `b1[53].y == 1` for depth unfold and clip->world matrix selection. Replace both
+    with the pixel's own right-eye flag from the top b0[32] fold (safe for both per-eye and fullscreen
+    draws) so build() also restores underwater_clarity (0.5x on SV_Target.xy)."""
+    if '!"ps"' not in ir:
+        return ir, 0
+    b0, b1, b6, b12 = cbv_handle(ir, 0), cbv_handle(ir, 1), cbv_handle(ir, 6), cbv_handle(ir, 12)
+    if not (b0 and b1 and b6 and b12):
+        return ir, 0
+    # Require the 2.51 underwater volume signature: mono frame matrix b12[65] + per-eye b12[81]/b12[101]
+    for row in (FRAME_WORLD_ROW, EYE_WORLD_ROWS[0], EYE_WORLD_ROWS[1]):
+        if not re.search(r'cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle ' + re.escape(b12) + r', i32 ' + str(row) + r'\)', ir):
+            return ir, 0
+    fold_pat = re.compile(
+        r'(?m)^  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, '
+        r'%dx\.types\.Handle ' + re.escape(b0) + r', i32 ' + str(HALVES_ROW) + r'\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \1, 0\n'
+        r'  (%\d+) = icmp eq i32 \2, 0\n'
+        r'  br i1 \3, label (%\d+), label (%(\d+))\n\n'
+        r'; <label>:\6[^\n]*\n'
+        r'(?:  [^\n]*\n){1,16}?'
+        r'  (%\d+) = fmul fast float %\d+, 5\.000000e-01\n'
+        r'  (%\d+) = fcmp fast oge float (%\d+), \7\n'
+        r'  (%\d+) = fsub fast float \9, \7\n'
+        r'  (%\d+) = select i1 \8, float \10, float \9\n'
+        r'  (%\d+) = fmul fast float \11, 2\.000000e\+00\n'
+        r'(?:  [^\n]*\n){1,8}?'
+        r'  br label \4\n\n'
+        r'; <label>:\d+[^\n]*\n'
+        r'(  (%\d+) = phi float \[ \12, \5 \], \[ \9, (%\d+) \])'
+    )
+    fm = fold_pat.search(ir)
+    if not fm:
+        return ir, 0
+    sbs_blk, right_flag, phi_line, eye_x, pred_blk = fm.group(5), fm.group(8), fm.group(13), fm.group(14), fm.group(15)
+    unfold_pat = re.compile(
+        r'(?m)^(  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, '
+        r'%dx\.types\.Handle ' + re.escape(b1) + r', i32 ' + str(KIND_ROW) + r'\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \2, ' + str(KIND_LANE) + r'\n)'
+        r'  (%\d+) = icmp eq i32 \3, 2\n'
+        r'(  (%\d+) = fadd fast float %\d+, ' + re.escape(eye_x) + r'\n'
+        r'  (%\d+) = select i1 \4, float \6, float ' + re.escape(eye_x) + r'\n'
+        r'  %\d+ = fmul(?: fast)? float \7, 5\.000000e-01)'
+    )
+    mat_pat = re.compile(
+        r'(?m)^(  (%\d+) = call %dx\.types\.CBufRet\.i32 @dx\.op\.cbufferLoadLegacy\.i32\(i32 59, '
+        r'%dx\.types\.Handle ' + re.escape(b1) + r', i32 ' + str(KIND_ROW) + r'\)[^\n]*\n'
+        r'  (%\d+) = extractvalue %dx\.types\.CBufRet\.i32 \2, ' + str(KIND_LANE) + r'\n)'
+        r'  (%\d+) = icmp eq i32 \3, 1\n'
+        r'(  br i1 \4, label (%(\d+)), label (%\d+)\n\n'
+        r'; <label>:\7[^\n]*\n'
+        r'  %\d+ = call %dx\.types\.CBufRet\.f32 @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, '
+        r'%dx\.types\.Handle ' + re.escape(b12) + r', i32 ' + str(EYE_WORLD_ROWS[0]) + r'\))'
+    )
+    if not unfold_pat.search(ir) or not mat_pat.search(ir):
+        return ir, 0
+    ir = ir[:fm.start(13)] + phi_line + f'\n  %uwv.right = phi i1 [ {right_flag}, {sbs_blk} ], [ false, {pred_blk} ]' + ir[fm.end(13):]
+    ir, n1 = unfold_pat.subn(r'\1  \4 = xor i1 %uwv.right, false\n\5', ir)
+    ir, n2 = mat_pat.subn(r'\1  \4 = xor i1 %uwv.right, true\n\5', ir)
+    if n1 != 1 or n2 != 1:
+        raise ValueError('underwater_volume_eye: rewrite mismatch (unfold=%d, mat=%d)' % (n1, n2))
+    return ir, 2
+
+
 def build(original):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
@@ -1322,9 +1442,12 @@ def build(original):
         ir, seam = cloud_raymarch_seam(ir)
         sites += seam
         ir, world = frame_world(ir)
-        if world:
+        ir, uwvol = underwater_volume_eye(ir)
+        if world or uwvol:
             ir = underwater_clarity(ir)
-        sites += world
+        sites += world + uwvol
+        ir, uwcomp = underwater_composite_eye(ir)
+        sites += uwcomp
         ir, wet = eye_derivative_position(ir)
         sites += wet
         ir, cells = cell_side(ir)

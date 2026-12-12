@@ -218,6 +218,7 @@ pub extern "C" fn cvr_engine_detours_attach() {
     detour("[submit-chain] submission point sub_1438F0310", 0x38F_0310, submit::cvr_submit_point as *const (), addr_of_mut!(submit::cvr_submit_point_original).cast(), None);
     detour("[submit-chain] Present node sub_1433F26A0", 0x33F_26A0, submit::cvr_present_node as *const (), addr_of_mut!(submit::cvr_present_node_original).cast(), None);
     detour("[submit-chain] view job sub_1434CDA50", 0x34C_DA50, submit::cvr_view_builder as *const (), addr_of_mut!(submit::cvr_view_builder_original).cast(), None);
+    detour("[framegen-pace] game-thread sleep sub_1433E0990", 0x33E_0990, crate::swapchain::cvr_framegen_gt_sleep as *const (), addr_of_mut!(crate::swapchain::cvr_framegen_gt_sleep_original).cast(), None);
     detour("[gt-queues] game thread dequeue sub_143811B10", 0x381_1B10, gt::cvr_stereo_gt_dequeue as *const (), addr_of_mut!(gt::cvr_stereo_gt_dequeue_original).cast(), None);
     detour("[gt-queues] game thread counter wait sub_143810460", 0x381_0460, gt::cvr_stereo_world_tick_wait as *const (), addr_of_mut!(gt::cvr_stereo_world_tick_wait_original).cast(), None);
     detour("[loading] initial loading can finish sub_14326B5A0", 0x326_B5A0, cvr_seamless_can_finish as *const (), addr_of_mut!(cvr_seamless_can_finish_original).cast(), None);

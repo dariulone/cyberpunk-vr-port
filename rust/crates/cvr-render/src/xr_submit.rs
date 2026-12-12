@@ -710,6 +710,7 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
             } else {
                 !current_fg
             };
+        core_fg::set_finished_capture(finished_capture);
         // The other runtimes with generation: the newest capture, generated from and copied on the runtime's queue
         // ordered after it on the GPU (CyberpunkVR_XrGenerateOnRuntimeQueue).
         let newest_on_runtime = own_queue

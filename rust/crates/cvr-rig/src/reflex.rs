@@ -3,8 +3,8 @@
 //! options block, and nothing else of it changes -- the frame cap, the marker policy and the extension chain stay the
 //! game's. The detour itself is `vrik::reflex_hook`.
 
-/// -1 follows the game; 0 off (the default); 1 low latency; 2 low latency + boost.
-pub const DEFAULT_MODE: i32 = 0;
+/// -1 follows the game; 0 off; 1 low latency (the default); 2 low latency + boost.
+pub const DEFAULT_MODE: i32 = 1;
 
 const OPTIONS_TYPE: [u64; 2] = [0x49026d0bf03af81a, 0x3454215e96c451a6];
 

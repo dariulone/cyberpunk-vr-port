@@ -2101,6 +2101,58 @@ pub(crate) mod crosshair {
         Ok(is_smart)
     }
 
+    /// True when `ctrl` is a Smart-weapon crosshair controller (`CrosshairGameController_Smart_Rifl`, including
+    /// subclasses like `CrosshairGameController_Hercules`, or `CrosshairGameController_Jailbreak_Smart`).
+    fn is_smart_crosshair_controller(ctrl: &Handle) -> bool {
+        !ctrl.is_null()
+            && (super::menu_rt::is_a(ctrl, "CrosshairGameController_Smart_Rifl")
+                || super::menu_rt::is_a(ctrl, "CrosshairGameController_Jailbreak_Smart"))
+    }
+
+    /// Pure visibility gate: only show `CrosshairContainer` when the player's active weapon is Smart AND the
+    /// container's active crosshair controller has already switched to a Smart crosshair controller (and, for
+    /// controller callbacks such as delayed `OnSmartGunParams`, matches the calling controller instance).
+    fn should_show_smart_crosshair(weapon_is_smart: bool, active_ctrl_is_smart: bool, caller_matches: bool) -> bool {
+        weapon_is_smart && active_ctrl_is_smart && caller_matches
+    }
+
+    /// Hide every cached inactive crosshair sibling (`Crosshair_NoWeapon`, `Crosshair_Simple`, etc.) along the
+    /// ancestor chain from `active` up to `root`. `gameuiCrosshairContainerController` keeps previously spawned
+    /// crosshairs as children under its root; if `NoWeapon` finished its intro animation while unarmed, unhiding
+    /// `root` for a Smart weapon re-exposes `NoWeapon`'s blue center dot and `1x` red zoom rulers on screen.
+    fn hide_inactive_crosshair_siblings(root: &Handle, active: &Handle) {
+        if root.is_null() || active.is_null() {
+            return;
+        }
+        let root_ptr = root.instance as usize;
+        let mut cur = active.clone();
+        // SAFETY: `root`, `active`, and every intermediate parent/child Handle are held alive during their calls.
+        unsafe {
+            for _ in 0..8 {
+                if cur.is_null() || cur.instance as usize == root_ptr {
+                    break;
+                }
+                let Some(parent) = call_handle(cur.instance, "GetParentWidget", &[]).filter(|p| !p.is_null()) else {
+                    break;
+                };
+                let keep_ptr = cur.instance as usize;
+                let count = method::<i32>(parent.instance, "GetNumChildren", &[]).unwrap_or(0).max(0);
+                for idx in 0..count {
+                    if let Some(child) = call_handle(parent.instance, "GetWidgetByIndex", &[Value::Int32(idx)])
+                        .filter(|c| !c.is_null())
+                    {
+                        if child.instance as usize != keep_ptr
+                            && crate::script_call::call_bool_with(child.instance, "IsVisible", &[]) != Some(false)
+                        {
+                            call(child.instance, "SetVisible", &[Value::Bool(false)]);
+                        }
+                    }
+                }
+                cur = parent;
+            }
+        }
+    }
+
     pub(crate) fn update() {
         let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
         let Some(weak) = s.container.as_ref() else { return };
@@ -2109,7 +2161,8 @@ pub(crate) mod crosshair {
             s.container = None;
             return;
         }
-        // Hidden for non-Smart weapons while VR aim is active; full native crosshair shown for Smart weapons.
+        // Hidden for non-Smart weapons while VR aim is active; Smart weapons only show once the container's active
+        // controller has actually switched to a Smart crosshair controller (never revealing NoWeapon / Simple).
         let was = s.smart_key;
         let smart = match smart_sniper_active(&mut s) {
             Ok(v) => v,
@@ -2120,39 +2173,48 @@ pub(crate) mod crosshair {
                 false
             }
         };
-        let hidden = !smart;
         // SAFETY: the container, held; its widgets held for their calls.
-        let shown = unsafe {
+        let (shown, hidden) = unsafe {
             let root = call_handle(container.instance, "GetRootWidget", &[]).filter(|w| !w.is_null());
             let active = call_handle(container.instance, "GetActiveCrosshairWidget", &[]).filter(|w| !w.is_null());
-            let active_ctrl = if smart {
-                call_handle(container.instance, "GetActiveCrosshairGameController", &[]).filter(|c| !c.is_null())
-            } else {
-                None
-            };
-            match root {
+            let active_ctrl = call_handle(container.instance, "GetActiveCrosshairGameController", &[]).filter(|c| !c.is_null());
+            let show_smart = should_show_smart_crosshair(
+                smart,
+                active_ctrl.as_ref().is_some_and(is_smart_crosshair_controller),
+                true,
+            );
+            let hidden = !show_smart;
+            let ok = match root {
                 Some(root) => {
-                    if smart {
+                    if show_smart {
                         let _ = ensure_hud_crosshairs_setting();
                     }
-                    call(root.instance, "SetVisible", &[Value::Bool(!hidden)]);
                     match active {
                         Some(active) => {
-                            call(active.instance, "SetVisible", &[Value::Bool(!hidden)]);
-                            if smart {
+                            if show_smart {
+                                hide_inactive_crosshair_siblings(&root, &active);
                                 if let Some(ctrl) = active_ctrl.as_ref() {
                                     super::world_markers::hide_smart_reticle_controller(ctrl);
                                 } else {
                                     super::world_markers::hide_smart_reticle_tree(&active);
                                 }
+                                call(root.instance, "SetVisible", &[Value::Bool(true)]);
+                                call(active.instance, "SetVisible", &[Value::Bool(true)]);
+                            } else {
+                                call(root.instance, "SetVisible", &[Value::Bool(false)]);
+                                call(active.instance, "SetVisible", &[Value::Bool(false)]);
                             }
                             true
                         }
-                        None => false,
+                        None => {
+                            call(root.instance, "SetVisible", &[Value::Bool(false)]);
+                            false
+                        }
                     }
                 }
                 None => false,
-            }
+            };
+            (ok, hidden)
         };
         if !shown {
             return;
@@ -2198,30 +2260,90 @@ pub(crate) mod crosshair {
         }
     }
 
-    /// Ensure the crosshair container & active widget are visible when `CrosshairGameController_Smart_Rifl` is active,
-    /// recovering if `/interface/hud/crosshairs` was false or an earlier state change ran before the weapon's record
-    /// resolved during draw.
-    pub(super) fn ensure_visible_for_smart() {
-        let container = {
-            let s = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    /// Ensure the crosshair container & active Smart widget are visible when `caller_ctrl` is the active Smart
+    /// crosshair controller for an actually equipped Smart weapon, while keeping all inactive cached crosshair
+    /// siblings (`Crosshair_NoWeapon`, `Crosshair_Simple`, etc.) hidden and ignoring stale delayed callbacks fired
+    /// after holstering or swapping away from a Smart weapon.
+    pub(super) fn ensure_visible_for_smart(caller_ctrl: &Handle) {
+        let (container, smart) = {
+            let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
             let Some(weak) = s.container.as_ref() else { return };
-            weak.0.lock()
+            let c = weak.0.lock();
+            if c.is_null() {
+                s.container = None;
+                return;
+            }
+            let smart = smart_sniper_active(&mut s).unwrap_or(false);
+            (c, smart)
         };
-        if container.is_null() {
-            return;
-        }
         // SAFETY: container held; its widgets held for their calls.
         unsafe {
-            if let Some(root) = call_handle(container.instance, "GetRootWidget", &[]).filter(|w| !w.is_null()) {
-                if crate::script_call::call_bool_with(root.instance, "IsVisible", &[]) != Some(true) {
-                    let _ = ensure_hud_crosshairs_setting();
-                    call(root.instance, "SetVisible", &[Value::Bool(true)]);
+            let root = call_handle(container.instance, "GetRootWidget", &[]).filter(|w| !w.is_null());
+            let active = call_handle(container.instance, "GetActiveCrosshairWidget", &[]).filter(|w| !w.is_null());
+            let active_ctrl = call_handle(container.instance, "GetActiveCrosshairGameController", &[]).filter(|c| !c.is_null());
+            let caller_matches = !caller_ctrl.is_null()
+                && active_ctrl
+                    .as_ref()
+                    .is_some_and(|c| c.instance == caller_ctrl.instance);
+            let show_smart = should_show_smart_crosshair(
+                smart,
+                active_ctrl.as_ref().is_some_and(is_smart_crosshair_controller),
+                caller_matches,
+            );
+            let Some(root) = root else { return };
+            if !show_smart {
+                if !smart {
+                    call(root.instance, "SetVisible", &[Value::Bool(false)]);
+                    if let Some(active) = active {
+                        call(active.instance, "SetVisible", &[Value::Bool(false)]);
+                    }
                 }
+                return;
             }
-            if let Some(active) = call_handle(container.instance, "GetActiveCrosshairWidget", &[]).filter(|w| !w.is_null()) {
-                call(active.instance, "SetVisible", &[Value::Bool(true)]);
+            let Some(active) = active else { return };
+            hide_inactive_crosshair_siblings(&root, &active);
+            if let Some(ctrl) = active_ctrl.as_ref() {
+                super::world_markers::hide_smart_reticle_controller(ctrl);
+            }
+            if crate::script_call::call_bool_with(root.instance, "IsVisible", &[]) != Some(true) {
+                let _ = ensure_hud_crosshairs_setting();
+                call(root.instance, "SetVisible", &[Value::Bool(true)]);
+            }
+            call(active.instance, "SetVisible", &[Value::Bool(true)]);
+        }
+    }
+
+    /// Count visible inactive siblings along `active -> root` for `dev_cmd smartlock` verification.
+    fn visible_inactive_siblings(root: &Handle, active: &Handle) -> usize {
+        let mut vis = 0usize;
+        let root_ptr = root.instance as usize;
+        let mut cur = active.clone();
+        // SAFETY: `root`, `active`, and every intermediate parent/child Handle are held alive during their calls.
+        unsafe {
+            for _ in 0..8 {
+                if cur.is_null() || cur.instance as usize == root_ptr {
+                    break;
+                }
+                let Some(parent) = call_handle(cur.instance, "GetParentWidget", &[]).filter(|p| !p.is_null()) else {
+                    break;
+                };
+                let keep_ptr = cur.instance as usize;
+                let count = method::<i32>(parent.instance, "GetNumChildren", &[]).unwrap_or(0).max(0);
+                for idx in 0..count {
+                    if let Some(child) = call_handle(parent.instance, "GetWidgetByIndex", &[Value::Int32(idx)])
+                        .filter(|c| !c.is_null())
+                    {
+                        if child.instance as usize != keep_ptr
+                            && crate::script_call::call_bool_with(child.instance, "IsVisible", &[]) == Some(true)
+                        {
+                            vis += 1;
+                        }
+                    }
+                }
+                cur = parent;
             }
         }
+        vis
     }
 
     /// Diagnostic summary for `dev_cmd` (`smartlock`).
@@ -2269,13 +2391,35 @@ pub(crate) mod crosshair {
                 .filter(|p| !p.is_null())
                 .and_then(|p| crate::script_call::call_bool_with(p.instance, "IsVisible", &[]));
             let avis = active.as_ref().and_then(|w| crate::script_call::call_bool_with(w.instance, "IsVisible", &[]));
+            let vis_sibs = match (root.as_ref(), active.as_ref()) {
+                (Some(r), Some(a)) => visible_inactive_siblings(r, a),
+                _ => 0,
+            };
             let cname = ctrl
                 .as_ref()
                 .and_then(|c| red4ext_abi::rtti::object_class(c.instance))
                 .map_or("none", |c| c.class_name().text());
             format!(
-                "container=ok smart={smart_now:?} hudCrosshairs={hud_ch:?} rootVis={rvis:?} rootOp={rop:?} rootParentVis={rpvis:?} activeVis={avis:?} ctrl={cname}"
+                "container=ok smart={smart_now:?} hudCrosshairs={hud_ch:?} rootVis={rvis:?} rootOp={rop:?} rootParentVis={rpvis:?} activeVis={avis:?} visSiblings={vis_sibs} ctrl={cname}"
             )
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn smart_crosshair_gate_blocks_no_weapon_and_stale_delayed_callbacks() {
+            // Re-equip frame 0 before CrosshairContainer switches from NoWeapon -> Smart_Rifl: must NOT show!
+            assert!(!should_show_smart_crosshair(true, false, true));
+            // Delayed OnSmartGunParams firing after holstering Skippy (active weapon no longer Smart): must NOT show!
+            assert!(!should_show_smart_crosshair(false, true, true));
+            assert!(!should_show_smart_crosshair(false, false, false));
+            // Stale Smart controller callback while another controller is active: must NOT show!
+            assert!(!should_show_smart_crosshair(true, true, false));
+            // Active Smart weapon + active Smart controller matching caller: show!
+            assert!(should_show_smart_crosshair(true, true, true));
         }
     }
 }

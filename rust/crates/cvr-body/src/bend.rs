@@ -86,7 +86,7 @@ impl Default for BendTracker {
             drop: 0.0,
             last_drop: 0.0,
             measured_angle: 0.0,
-            squat_depth: 0.45,
+            squat_depth: 0.35,
             last_yaw: 0.0,
             have_yaw: false,
             still_neck: [0.0; 3],

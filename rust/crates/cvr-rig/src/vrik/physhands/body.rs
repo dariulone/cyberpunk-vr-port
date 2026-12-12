@@ -169,6 +169,42 @@ pub fn hand_collision_suppressed(side: usize) -> bool {
     side <= 1 && super::tick_ms() < HAND_COLL_SUPPRESS_UNTIL[side].load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Per-hand holster draw/stow suppression for `climb_on`, `grab_on`, and `body_push`: prevents gripping a holster
+/// near a railing, car, table, wall, or NPC from latching a climb pull or body shove and yanking the player.
+static HOLSTER_SUPPRESS_UNTIL: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static HOLSTER_NEAR: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+pub fn note_holster_grip(side: usize) {
+    if side > 1 {
+        return;
+    }
+    let until = super::tick_ms().saturating_add(600);
+    let slot = &HOLSTER_SUPPRESS_UNTIL[side];
+    let mut cur = slot.load(Relaxed);
+    while until > cur {
+        match slot.compare_exchange_weak(cur, until, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(v) => cur = v,
+        }
+    }
+}
+
+pub fn set_holster_near(side: usize, near: bool) {
+    if side <= 1 {
+        HOLSTER_NEAR[side].store(near, Relaxed);
+    }
+}
+
+#[inline]
+pub fn holster_grip_active(side: usize) -> bool {
+    side <= 1 && super::tick_ms() < HOLSTER_SUPPRESS_UNTIL[side].load(Relaxed)
+}
+
+#[inline]
+pub fn holster_near(side: usize) -> bool {
+    side <= 1 && HOLSTER_NEAR[side].load(Relaxed)
+}
+
 /// A HAND A SCRIPT IS PLACING: the wrist the reload, the holsters or the grenade claimed (shared slot 162, with their
 /// VRHandStopModel hold on it), the two-hand hold's support hand, or the free hand closing its grip with a gun out
 /// (taking the foregrip, a magazine, a holstered gun). Such a hand does not meet the gun's boxes nor the other hand: it

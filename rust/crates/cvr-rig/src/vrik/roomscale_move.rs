@@ -152,6 +152,10 @@ struct State {
     walk_gate: PhysicalWalkGate,
     /// The last move was strict: the readers get `reported` in place of `feedback`.
     strict: bool,
+    /// The hip-hinge bend subtracted from `sample.head` on the last strict tick, restored by `strict_tick_eye()`
+    /// so body leans never leak into the sub-tick walking delta or trip its 25 cm cutoff.
+    last_bend: Vec2,
+    last_bend_origin: u64,
     reported: Vec2,
     feedback: Vec2,
     feedback_z: f32,
@@ -240,6 +244,8 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         water_mode: false,
         walk_gate: PhysicalWalkGate::default(),
         strict: false,
+        last_bend: Vec2::default(),
+        last_bend_origin: 0,
         reported: Vec2::default(),
         feedback: Vec2::default(),
         feedback_z: 0.0,
@@ -417,8 +423,14 @@ pub unsafe extern "C" fn cvr_roomscale_move(backend: *mut c_void, displacement: 
         let now = now_us();
         let scale = cvr_camera_world_scale();
         let step = s.motion.begin(&sample, now, dt, scale, yaw, allowed, radius, strict);
+        if sample.valid && finite(sample.bend) {
+            s.last_bend = sample.bend;
+            s.last_bend_origin = sample.origin;
+        }
         if step.reason == Reason::Suspended {
             s.strict = false;
+            s.last_bend = Vec2::default();
+            s.last_bend_origin = 0;
             if is_scene_or_vehicle_suspend() {
                 s.scene_or_vehicle_suspended = true;
                 s.clear_glide();
@@ -761,6 +773,8 @@ pub unsafe extern "C" fn cvr_roomscale_set_player(player: usize) {
     MOVEMENT.store(0, Ordering::Release);
     let mut s = state();
     s.motion.reset();
+    s.last_bend = Vec2::default();
+    s.last_bend_origin = 0;
     s.scene_or_vehicle_suspended = false;
     s.clear_glide();
     s.feedback = Vec2::default();
@@ -905,7 +919,8 @@ pub unsafe fn strict_tick_eye() -> Option<Vec2> {
     if !s.strict || !s.motion.is_active() {
         return None;
     }
-    s.motion.tick_eye(origin)
+    let bend = if s.last_bend_origin == origin && finite(s.last_bend) { s.last_bend } else { Vec2::default() };
+    s.motion.tick_eye(origin).map(|eye| eye + bend)
 }
 /// BodyDeadZoneOffset: the shown body less the neck while the dead zones are on.
 pub unsafe fn body_dead_zone_offset() -> Option<Vec2> {

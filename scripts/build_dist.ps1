@@ -190,11 +190,11 @@ if ($mergeTwins.Count -lt 332) { throw "engine-stereo merge twins: $($mergeTwins
 foreach ($twin in $mergeTwins) {
     Add-File $twin.FullName "red4ext\plugins\cyberpunkvrport\shaders\stereo_merge\$($twin.Name)"
 }
-# The ray-traced reflection twins (tools/asym_tests/stereo_rt_shaders.py): the reflection and path-tracing raygens
-# (DXIL libraries) take the view direction from each eye, swapped when the state object is created
-# (Stereo/DeviceHooks.cpp CreateStateObject). 16a3f056d8ec9845 is the transparent raygen as ReFRACT 1.5.1 rewrites it.
-$rtTwins = @(Get-ChildItem -LiteralPath (Need (Join-Path $RepoRoot "src\Shaders\stereo_rt") "ray-traced reflection twins") -Filter *.dxil)
-if ($rtTwins.Count -lt 38) { throw "ray-traced reflection twins: $($rtTwins.Count) of 38 in src\Shaders\stereo_rt" }
+# Ray-traced stereo reflection/PT DXIL libraries (CreateStateObject) and foveated RT compute twins
+# (tools/asym_tests/stereo_rt_shaders.py + foveated_rt_trace_shaders.py + foveated_rt_filter_shaders.py).
+# 16a3f056d8ec9845 is the transparent raygen as ReFRACT 1.5.1 rewrites it.
+$rtTwins = @(Get-ChildItem -LiteralPath (Need (Join-Path $RepoRoot "src\Shaders\stereo_rt") "ray-traced stereo and foveated RT twins") -Filter *.dxil)
+if ($rtTwins.Count -lt 45) { throw "ray-traced stereo and foveated RT twins: $($rtTwins.Count) of 45 in src\Shaders\stereo_rt" }
 foreach ($twin in $rtTwins) {
     Add-File $twin.FullName "red4ext\plugins\cyberpunkvrport\shaders\stereo_rt\$($twin.Name)"
 }
@@ -208,8 +208,10 @@ foreach ($twin in $eyeTwins) {
 }
 # First stereo bloom downsample; enabled separately from the other stereo patches.
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_bloom\83848f96b80814d5.dxil") "stereo bloom prefilter") "red4ext\plugins\cyberpunkvrport\shaders\stereo_bloom\83848f96b80814d5.dxil"
-# Shared particle-lighting allocation: visibility in either eye is sufficient.
-Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_particle_lighting\106f7eabf46d2ee7.dxil") "stereo particle-lighting allocator") "red4ext\plugins\cyberpunkvrport\shaders\stereo_particle_lighting\106f7eabf46d2ee7.dxil"
+# DPL particle lighting: either-eye visibility + eye-facing mode-0 geometry (stage 1 & 3) and near-plane clamp fix (stage 5).
+foreach ($name in @("106f7eabf46d2ee7.dxil", "e70958d5e5562506.dxil", "f6683cdf6641e03e.dxil")) {
+    Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_particle_lighting\$name") "DPL particle-lighting twin $name") "red4ext\plugins\cyberpunkvrport\shaders\stereo_particle_lighting\$name"
+}
 # Clustered-light bounds agree with the per-eye projection used by their planes.
 Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_light_cull\37851ec24d58e673.dxil") "stereo light-culling twin") "red4ext\plugins\cyberpunkvrport\shaders\stereo_light_cull\37851ec24d58e673.dxil"
 # Distant lights query each eye's HiZ rectangle with its own projection.

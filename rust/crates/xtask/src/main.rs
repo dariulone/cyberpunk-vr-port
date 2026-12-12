@@ -258,7 +258,7 @@ const GIT: &str = "$(git -C $RepoRoot rev-parse --short HEAD 2>$null)";
 const DATE: &str = "$(Get-Date -Format \"yyyy-MM-dd\")";
 
 fn dist(args: &[String]) -> R<()> {
-    let mut version = "0.2.9".to_string();
+    let mut version = "0.3.0".to_string();
     let mut build_dir = release::DEFAULT_BUILD_DIR.to_string();
     let (mut zip, mut force) = (false, false);
     let mut it = args.iter();
@@ -351,7 +351,7 @@ fn dist(args: &[String]) -> R<()> {
         (
             "asym_ssr",
             "asym_ssr",
-            &["295be0a35f1c0e1e", "4a9d608e972b9bcc", "506cb7760c1bbf74", "5d31858a190266e7", "6400b9e5d8660cec", "7fd5afac782514d0", "c754b6136a31c3cf", "cb4bd9bfac1b636f", "cd8a499553e5dc2c", "e634d60535043aa0"],
+            &["295be0a35f1c0e1e", "4a9d608e972b9bcc", "506cb7760c1bbf74", "5d31858a190266e7", "6400b9e5d8660cec", "7fd5afac782514d0", "c754b6136a31c3cf", "cb4bd9bfac1b636f", "cd8a499553e5dc2c", "e634d60535043aa0", "ef84745fb84d82d8", "efea7f7b447671de"],
         ),
         ("asym_shadow", "asym_shadow", &["7d99fd84941ff6af"]),
     ];
@@ -415,17 +415,19 @@ fn dist(args: &[String]) -> R<()> {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_ambient_eye\\{name}"))?;
     }
-    for f in counted("stereo_rt", 38, "ray-traced reflection twins")? {
+    for f in counted("stereo_rt", 45, "ray-traced reflection and foveated RT twins")? {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_rt\\{name}"))?;
     }
-    for f in counted("stereo_eye", 82, "engine-stereo eye twins")? {
+    for f in counted("stereo_eye", 84, "engine-stereo eye twins")? {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_eye\\{name}"))?;
     }
     for (dir, h, what) in [
         ("stereo_bloom", "83848f96b80814d5", "stereo bloom prefilter"),
-        ("stereo_particle_lighting", "106f7eabf46d2ee7", "stereo particle-lighting allocator"),
+        ("stereo_particle_lighting", "106f7eabf46d2ee7", "DPL stage 1 allocator twin"),
+        ("stereo_particle_lighting", "e70958d5e5562506", "DPL stage 3 tile-builder twin"),
+        ("stereo_particle_lighting", "f6683cdf6641e03e", "DPL stage 5 lighting twin"),
         ("stereo_light_cull", "37851ec24d58e673", "stereo light-culling twin"),
         ("stereo_distant_light", "b1b3bbb47d9d5778", "stereo distant-light culler"),
         ("stereo_probe_cull", "355ba40185eeae65", "stereo probe-culling twin"),
