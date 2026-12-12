@@ -4,8 +4,10 @@
 //!   math, pose, skeleton, gestures, ladder, printf, data, wire, wheel   pure pieces, tested here
 //!   menu_swipe                               the VR menu's summon swipe (formerly include/Natives/MenuSwipe.hpp)
 //!   reflex                                   NVIDIA Reflex's options policy and timing ABI (the hook is vrik::reflex_hook)
+//!   conversion_site                          which pose conversion ends an object's update, learned (vrik::anim_pose_hook)
 //!   vrik (feature `engine`)                  the solve itself, on the globals it shares with the C++ half; linked
 //!                                            only where those are defined (the DLL, tools/vrik_tests)
+pub mod conversion_site;
 pub mod data;
 pub mod gestures;
 pub mod ladder;

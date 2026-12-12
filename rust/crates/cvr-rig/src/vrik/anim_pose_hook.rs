@@ -8,7 +8,16 @@
 //! grips' completed pose (npc_grip.rs, main's NpcArmGrip): the final LocalToModel of that object's own descriptor --
 //! told by its return address, the one call that comes after all its graph controllers -- or, when that call did not
 //! come, the update's return.
+//!
+//! The engine's own call site runs only while the engine's update body does. A plugin that replaces the update whole
+//! (Boneware's NATIVE_REPLACE_MEMBER_FUNC(Update)) makes the final conversion from its own code, so that site never
+//! returns and the grips were solved only at the update's return: after the conversion, on a buffer already in model
+//! space (the solve invisible, an arm's anchor seeded metres off its bone). When another plugin hooks the update, the
+//! site its final conversion returns to is learned from the updates the engine's site did not complete
+//! (crate::conversion_site), outside the game's own image: a hook that chains to the engine's update makes every
+//! conversion from the game's code, where the engine's site is the only final one.
 
+use crate::conversion_site::{learned, vote_step};
 use core::ffi::c_void;
 use core::ptr::null_mut;
 
@@ -50,16 +59,58 @@ type ObjectUpdate = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
 /// The engine's own conversion.
 static mut ORIGINAL_LOCAL_TO_MODEL: *mut c_void = null_mut();
 static COMPLETED_CONVERSION_RETURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// The update's entry was another plugin's hook at install: only then is the final site learned (an unhooked update is
+/// the engine's own body, whose early unsampled updates must not vote before its site first returns).
+static UPDATE_HOOKED_BY_ANOTHER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The updates' vote on the final conversion's return address (crate::conversion_site).
+static FINAL_SITE_VOTE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The final conversion's site once learned, kept for the session; 0 before.
+static LEARNED_SITE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// The game's image, [base, end): a site in it is never learned.
+static GAME_IMAGE: [core::sync::atomic::AtomicUsize; 2] = [const { core::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// The object update this thread runs.
+#[derive(Clone, Copy)]
+struct Scope {
+    object: usize,
+    /// its pose descriptor (object+0x18)
+    descriptor: usize,
+    /// its completed conversion seen (the grips and doors told)
+    converted: bool,
+    /// where the last conversion of its descriptor returns to, 0 before one
+    last_site: usize,
+}
+const NO_SCOPE: Scope = Scope { object: 0, descriptor: 0, converted: false, last_site: 0 };
 
 thread_local! {
-    /// The animated object whose update this thread runs, its pose descriptor (object+0x18), and whether its completed
-    /// conversion has been seen.
-    static OBJECT_SCOPE: core::cell::Cell<(usize, usize, bool)> = const { core::cell::Cell::new((0, 0, false)) };
+    static OBJECT_SCOPE: core::cell::Cell<Scope> = const { core::cell::Cell::new(NO_SCOPE) };
 }
 /// The object scope of the pass running on this thread: (object, its descriptor), or zeros outside an object update.
 pub fn object_scope() -> (usize, usize) {
-    let (object, descriptor, _) = OBJECT_SCOPE.with(|c| c.get());
-    (object, descriptor)
+    let s = OBJECT_SCOPE.with(|c| c.get());
+    (s.object, s.descriptor)
+}
+/// An update the engine's site did not complete votes with where its last conversion returned, while another plugin
+/// hooks the update and nothing is learned yet; a site in the game's own image never counts.
+fn vote_final_conversion(site: usize) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if site == 0 || !UPDATE_HOOKED_BY_ANOTHER.load(Relaxed) || LEARNED_SITE.load(Relaxed) != 0 {
+        return;
+    }
+    if site >= GAME_IMAGE[0].load(Relaxed) && site < GAME_IMAGE[1].load(Relaxed) {
+        return;
+    }
+    let old = FINAL_SITE_VOTE.load(Relaxed);
+    let new = vote_step(old, site);
+    // the job threads update their objects in parallel: a lost race is one vote fewer
+    if new == old || FINAL_SITE_VOTE.compare_exchange(old, new, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let site = learned(new);
+    if site != 0 && LEARNED_SITE.compare_exchange(0, site, Relaxed, Relaxed).is_ok() {
+        let module = module_at(site).unwrap_or_else(|| "an unknown module".to_string());
+        super::env::log(&format!("[npcgrip] the final pose conversion returns to {module} ({site:#x}), not the engine's update: learned\n"));
+    }
 }
 /// Hooked_AnimObjectUpdate: the object and its descriptor this thread's scope for the update (the previous restored);
 /// the NPC grips told the object is done when its completed conversion did not tell them already.
@@ -67,11 +118,12 @@ unsafe extern "C" fn hooked_anim_object_update(object: *mut c_void, context: *mu
     // SAFETY: written by the install before the hook was enabled.
     let original: ObjectUpdate = unsafe { core::mem::transmute(ORIGINAL_OBJECT_UPDATE) };
     let descriptor = cvr_engine::code::read::<usize>(object as usize + 0x18).unwrap_or(0);
-    let previous = OBJECT_SCOPE.with(|c| c.replace((object as usize, descriptor, false)));
+    let previous = OBJECT_SCOPE.with(|c| c.replace(Scope { object: object as usize, descriptor, ..NO_SCOPE }));
     // SAFETY: the engine's own call.
     let result = unsafe { original(object, context) };
-    let (_, _, converted) = OBJECT_SCOPE.with(|c| c.get());
-    if !converted {
+    let scope = OBJECT_SCOPE.with(|c| c.get());
+    if !scope.converted {
+        vote_final_conversion(scope.last_site);
         super::npc_grip::object_updated(object as usize);
         super::vehicle_doors::pose_completed(descriptor);
     }
@@ -91,19 +143,22 @@ core::arch::global_asm!(
 unsafe extern "C" {
     fn cvr_pose_local_to_model_detour();
 }
-/// Hooked_PoseLocalToModel: only the verified final call of the scope's own descriptor has completed all graph
-/// controllers -- the NPC grips solved on it, before the engine converts it.
+/// Hooked_PoseLocalToModel: only the final call of the scope's own descriptor has completed all graph controllers --
+/// the engine's own site, or the one learned when another plugin's update makes it -- the NPC grips solved on it,
+/// before the engine converts it.
 unsafe extern "C" fn pose_local_to_model(descriptor: *mut c_void, rig: *mut c_void, returns_to: usize) -> usize {
-    let (object, scope_descriptor, converted) = OBJECT_SCOPE.with(|c| c.get());
-    if object != 0
-        && descriptor as usize == scope_descriptor
-        && returns_to == COMPLETED_CONVERSION_RETURN.load(core::sync::atomic::Ordering::Relaxed)
-    {
-        super::npc_grip::pose_completed(descriptor as usize, true);
-        super::vehicle_doors::pose_completed(descriptor as usize);
-        if !converted {
-            OBJECT_SCOPE.with(|c| c.set((object, scope_descriptor, true)));
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut scope = OBJECT_SCOPE.with(|c| c.get());
+    if scope.object != 0 && descriptor as usize == scope.descriptor {
+        let engine_site = returns_to == COMPLETED_CONVERSION_RETURN.load(Relaxed);
+        let learned_site = LEARNED_SITE.load(Relaxed);
+        if engine_site || (learned_site != 0 && returns_to == learned_site) {
+            super::npc_grip::pose_completed(descriptor as usize, true);
+            super::vehicle_doors::pose_completed(descriptor as usize);
+            scope.converted = true;
         }
+        scope.last_site = returns_to;
+        OBJECT_SCOPE.with(|c| c.set(scope));
     }
     // SAFETY: written by the install before the hook was enabled; the engine's own call.
     let original: LocalToModel = unsafe { core::mem::transmute(ORIGINAL_LOCAL_TO_MODEL) };
@@ -249,6 +304,19 @@ fn install() -> bool {
     if !object_ok || !conversion_ok {
         super::env::log("[npcgrip] auxiliary pose hooks skipped: an engine entry is already changed\n");
         return true;
+    }
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        let mut entry = [0u8; ANIM_OBJECT_UPDATE_ENTRY.len()];
+        let update_hooked = cvr_engine::code::read_bytes(object_target as usize, &mut entry) && entry != ANIM_OBJECT_UPDATE_ENTRY;
+        UPDATE_HOOKED_BY_ANOTHER.store(update_hooked, Relaxed);
+        // the PE header's SizeOfImage: e_lfanew at +0x3C, SizeOfImage at +0x50 past it
+        let base = module as usize;
+        let size = cvr_engine::code::read::<u32>(base + 0x3C)
+            .and_then(|pe| cvr_engine::code::read::<u32>(base + pe as usize + 0x50))
+            .unwrap_or(0) as usize;
+        GAME_IMAGE[0].store(base, Relaxed);
+        GAME_IMAGE[1].store(base + size, Relaxed);
     }
 
     COMPLETED_CONVERSION_RETURN.store(module as usize + COMPLETED_CONVERSION_RETURN_RVA, core::sync::atomic::Ordering::Relaxed);
