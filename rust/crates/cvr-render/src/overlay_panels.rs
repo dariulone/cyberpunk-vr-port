@@ -3038,7 +3038,7 @@ Two-handed gun grip: weaker support-hand pulse, as in our earlier fork.",
         &[c"Stereo", c"Stronger channel to both hands", c"Left audio to both hands", c"Right audio to both hands"],
     );
     changed |= ui::checkbox(c"Driving audio only while each hand holds wheel/handlebar", &mut st.xrVehicleAudioRequireGrip);
-    ui::text_wrapped(c"Unchecked: road/engine rumble continues with hands off while driving. Uses the active Toolkit or OpenXR output. Toolkit full-game audio above is independent; leave it off if you only want driving rumble.", &[]);
+    ui::text_wrapped(c"Checked (default): a hand off the wheel or handlebar gets no road/engine rumble. Not applied with wheel grabbing off or to a controller without a grip button. Unchecked: rumble continues with hands off while driving. Uses the active Toolkit or OpenXR output. Toolkit full-game audio above is independent; leave it off if you only want driving rumble.", &[]);
     ui::tooltip(c"Earlier fork's 28-320 Hz road/engine envelope, only while driving.\nDefault output audio (including music/other apps) can contribute. Zero disables vehicle rumble only.");
     if ui::button(c"Test left vibration") {
         // SAFETY: cvr-rig's haptic event under its C name: the belt touch, the left hand.

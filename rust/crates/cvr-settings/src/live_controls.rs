@@ -1321,25 +1321,31 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
     }
 }
 
-/// The revision of the submit chain's / 0.3.0 defaults an ini has (matches `kSubmitChainRev` in C++).
-pub const SUBMIT_CHAIN_REV: i32 = 2;
+/// The revision of the defaults an ini has (`xr_submit_chain_rev`; was `kSubmitChainRev` in C++).
+pub const SUBMIT_CHAIN_REV: i32 = 3;
 
-/// One-shot migration for `vrport.ini` written before `SUBMIT_CHAIN_REV` (0.3.0):
-/// - forces `xr_submit_chain=1` and `xr_defer_present=0`;
-/// - promotes the old 0.2.9 default `xr_nvidia_reflex=0` to `1` (On), preserving `2` (On + Boost);
-/// - lowers the old 0.2.9 default `xr_physical_crouch_depth=0.45` to `0.35`, preserving custom values.
+/// One-shot migration for `vrport.ini` written before `SUBMIT_CHAIN_REV`. Each step runs once, for an ini older than
+/// it:
+/// - 2 (0.3.0): forces `xr_submit_chain=1` and `xr_defer_present=0`; promotes the old 0.2.9 default
+///   `xr_nvidia_reflex=0` to `1` (On), preserving `2` (On + Boost); lowers the old 0.2.9 default
+///   `xr_physical_crouch_depth=0.45` to `0.35`, preserving custom values.
+/// - 3: `xr_vehicle_audio_require_grip=1`, the new default. Every save wrote the old default 0 into the file, so an
+///   ini cannot tell that 0 from a choice; the player can switch it off again in the settings.
 pub fn migrate_defaults(v: &mut LiveControlsValues) -> bool {
     if v.xrSubmitChainRev >= SUBMIT_CHAIN_REV {
         return false;
     }
-    v.xrSubmitChain = 1;
-    v.xrDeferPresent = 0;
-    if v.nvidiaReflex == 0 {
-        v.nvidiaReflex = 1;
+    if v.xrSubmitChainRev < 2 {
+        v.xrSubmitChain = 1;
+        v.xrDeferPresent = 0;
+        if v.nvidiaReflex == 0 {
+            v.nvidiaReflex = 1;
+        }
+        if (v.xrPhysicalCrouchDepth - 0.45).abs() < 0.005 {
+            v.xrPhysicalCrouchDepth = 0.35;
+        }
     }
-    if (v.xrPhysicalCrouchDepth - 0.45).abs() < 0.005 {
-        v.xrPhysicalCrouchDepth = 0.35;
-    }
+    v.xrVehicleAudioRequireGrip = 1;
     true
 }
 
@@ -1391,6 +1397,31 @@ mod migration_tests {
         assert_eq!(v.xrDeferPresent, 1);
         assert_eq!(v.nvidiaReflex, 0);
         assert!((v.xrPhysicalCrouchDepth - 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rev2_ini_gets_grip_gate_only() {
+        let mut v = zeroed_values();
+        v.xrSubmitChainRev = 2;
+        v.xrDeferPresent = 1;
+        v.nvidiaReflex = 0;
+        v.xrPhysicalCrouchDepth = 0.45;
+        v.xrVehicleAudioRequireGrip = 0;
+        assert!(migrate_defaults(&mut v));
+        assert_eq!(v.xrVehicleAudioRequireGrip, 1);
+        // The 0.3.0 step already ran for this ini: its values are the player's now.
+        assert_eq!(v.xrDeferPresent, 1);
+        assert_eq!(v.nvidiaReflex, 0);
+        assert!((v.xrPhysicalCrouchDepth - 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn keeps_grip_gate_switched_off_after_rev3() {
+        let mut v = zeroed_values();
+        v.xrSubmitChainRev = 3;
+        v.xrVehicleAudioRequireGrip = 0;
+        assert!(!migrate_defaults(&mut v));
+        assert_eq!(v.xrVehicleAudioRequireGrip, 0);
     }
 
     #[test]
