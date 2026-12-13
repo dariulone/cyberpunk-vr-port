@@ -13,7 +13,7 @@ use super::tick_ms;
 use super::touch::{apart, body_shapes, box_reach, deep, gptr, grown_box, palm_pose, BODY_SHAPES};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use cvr_physhands::people_touch::{asked_recently, contact, gather, CvrHandContact, Kept, MOST_CONTACTS};
+use cvr_physhands::people_touch::{asked_recently, contact, gather, shown_hand_part, CvrHandContact, Kept, MOST_CONTACTS, MOST_HITS};
 
 /// the tick CyberpunkVR_HandContacts was last called at (0 never)
 static ASKED: AtomicU64 = AtomicU64::new(0);
@@ -31,7 +31,7 @@ pub unsafe fn people_touch_step(side: usize, at_pose: &PxTransform) {
     if px::penetration().is_none() {
         return;
     }
-    let mut hits = [CvrHandContact::ZERO; MOST_CONTACTS];
+    let mut hits = [CvrHandContact::ZERO; MOST_HITS];
     let mut n = 0usize;
     let mut calls = 0;
     let mut against = |g: *const c_void, at: &PxTransform, reach: f32, grow: f32, hand_part: u8| {
@@ -60,14 +60,16 @@ pub unsafe fn people_touch_step(side: usize, at_pose: &PxTransform) {
     against(gptr(&palm), &palm_pose(side, at_pose), box_reach(&palm), PALM_GROW, 0);
     if let Some(bs) = body_shapes(side) {
         for i in 1..bs.n.min(BODY_SHAPES) {
+            let s = &bs.s[i];
             // the fingers' (1) and the forearm's (2); a gun's boxes are not the hand
-            if bs.s[i].kind() != px::GEOM_CAPSULE || bs.s[i].part > 2 {
+            if s.kind() != px::GEOM_CAPSULE || s.part > 2 {
                 continue;
             }
-            let mut g = bs.s[i].capsule();
+            let mut g = s.capsule();
             g.radius += CAPSULE_GROW;
-            let (wq, wp) = compose(&at_pose.q, &at_pose.p, &bs.s[i].local.q, &bs.s[i].local.p);
-            against(gptr(&g), &PxTransform { q: wq, p: wp }, g.half_height + g.radius, CAPSULE_GROW, bs.s[i].part);
+            let (wq, wp) = compose(&at_pose.q, &at_pose.p, &s.local.q, &s.local.p);
+            let hand_part = shown_hand_part(s.part, &s.local, &bs.s[0].local);
+            against(gptr(&g), &PxTransform { q: wq, p: wp }, g.half_height + g.radius, CAPSULE_GROW, hand_part);
         }
     }
     let kept = &mut KEPT[side];

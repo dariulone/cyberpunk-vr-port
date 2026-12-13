@@ -16,7 +16,7 @@ typedef struct {
     float    point[3];   /* the game's world, on the person's capsule */
     float    normal[3];  /* out of that capsule, toward the hand */
     float    depth;      /* m in, less the test's own grow: about 0, see below */
-    uint32_t touchedMs;  /* how long ago this was last met; 0 the last physics step */
+    uint32_t touchedMs;  /* ms since the physics step that last met it (the clock's grain is about 16 ms) */
 } CvrHandContact;        /* 48 bytes */
 
 typedef uint32_t (*CvrHandContactsFn)(int32_t right, CvrHandContact* out, uint32_t cap);
@@ -31,9 +31,10 @@ uint32_t n = contacts ? contacts(1, c, 8) : 0;   /* the right hand */
 for (uint32_t i = 0; i < n; ++i) printf("%llx %s\n", c[i].entity, partName(c[i].part));
 ```
 
-`CyberpunkVR_HandContacts(right, out, cap)` writes what hand `right` (0 the left, 1 the right) is on and returns the
-count: at most `cap`, and at most 8 a hand. One entry per person, part and hand part -- of a hand part's shapes on the
-same capsule (the fifteen finger segments, say), the deepest. 0 when the hand is on nobody or the hands are off.
+`CyberpunkVR_HandContacts(right, out, cap)` writes what hand `right` (0 the left, any other value the right) is on and
+returns the count: at most `cap`, and at most 8 a hand. One entry per person, part and hand part -- of a hand part's
+shapes on the same capsule (the fifteen finger segments, say), the deepest. With more than 8, every part the hand is on
+gets an entry before a second hand part on one does. 0 when the hand is on nobody or the hands are off.
 
 `CyberpunkVR_PartName(part)` is a static NUL-terminated string, never freed; `""` for a part the table does not have.
 Both take any thread.
@@ -46,7 +47,8 @@ call after a pause returns 0 and arms it, and the contacts are there from the ne
 plenty) rather than calling it once.
 
 Each step the hand's shapes, grown as the port's own touch test grows them (the palm's box by 1.5 cm, the fingers' and
-the forearm's capsules by 1 cm), are tested against each person's capsules. A contact is kept 100 ms past the last step
+the forearm's capsules by 1 cm), are tested against each person's capsules; a finger's or the forearm's capsule the port
+has parked in the palm (nothing to pose it by) counts as the palm. A contact is kept 100 ms past the last step
 that met it, `touchedMs` saying how long ago that was, so a reader at 20 Hz does not miss a touch of one or two steps.
 It is a state, not an event: began and ended come from comparing two reads.
 

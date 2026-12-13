@@ -28,6 +28,8 @@ impl CvrHandContact {
 
 /// Each hand's most contacts, a step's and those kept.
 pub const MOST_CONTACTS: usize = 8;
+/// The most a step gathers before the MOST_CONTACTS reported are chosen from them.
+pub const MOST_HITS: usize = 32;
 /// A contact is kept this long past the last step that met it: a reader at 20 Hz still sees a touch of one 90 Hz step.
 pub const KEEP_MS: u64 = 100;
 /// The pass runs while somebody asked within this long.
@@ -109,23 +111,34 @@ pub fn contact(entity: u64, part: u8, hand_part: u8, dir: &[f32; 3], depth: f32,
         touched_ms: 0,
     }
 }
-/// A step's hit added: one per person, part and hand part (the deepest), at most MOST_CONTACTS.
-pub fn gather(hits: &mut [CvrHandContact; MOST_CONTACTS], n: &mut usize, c: CvrHandContact) {
+/// The hand part a hand shape posed at `at` in the hand's frame reports: a finger's or the forearm's capsule parked in
+/// the palm (posed exactly as the palm's box, `palm`: cvr-rig's shapes.rs, with nothing to pose it by) is the palm.
+pub fn shown_hand_part<T: PartialEq>(part: u8, at: &T, palm: &T) -> u8 {
+    if at == palm {
+        0
+    } else {
+        part
+    }
+}
+/// A step's hit added: one per person, part and hand part (the deepest), at most `hits`' length (MOST_HITS).
+pub fn gather(hits: &mut [CvrHandContact], n: &mut usize, c: CvrHandContact) {
     if let Some(h) = hits[..*n].iter_mut().find(|h| h.same(&c)) {
         if c.depth > h.depth {
             *h = c;
         }
-    } else if *n < MOST_CONTACTS {
+    } else if *n < hits.len() {
         hits[*n] = c;
         *n += 1;
     }
 }
-/// Somebody asked (CyberpunkVR_HandContacts) within ASKED_MS of `now`; `asked` 0 never.
+/// Somebody asked (CyberpunkVR_HandContacts) within ASKED_MS of `now`; `asked` 0 never. An `asked` past `now` (the
+/// reader's clock read after the physics thread's) is just now.
 pub fn asked_recently(now: u64, asked: u64) -> bool {
-    asked != 0 && now.wrapping_sub(asked) < ASKED_MS
+    asked != 0 && now.saturating_sub(asked) < ASKED_MS
 }
 
-/// KEPT: a hand's contacts, this step's first and then those met within KEEP_MS, each with the tick it was last met.
+/// KEPT: a hand's contacts, each person's part once first (this step's, then those met within KEEP_MS), then the other
+/// hand parts on a part already in while there is room; each with the tick it was last met.
 #[derive(Clone, Copy)]
 pub struct Kept {
     pub c: [CvrHandContact; MOST_CONTACTS],
@@ -134,24 +147,42 @@ pub struct Kept {
 }
 impl Kept {
     pub const EMPTY: Kept = Kept { c: [CvrHandContact::ZERO; MOST_CONTACTS], seen: [0; MOST_CONTACTS], n: 0 };
-    /// This step's hits (gathered: one per key) taken at `now`; a kept one not among them stays while it was met within
-    /// KEEP_MS, as it last was, while there is room.
+    /// This step's hits (gathered: one per key) taken at `now`, and a kept one not among them while it was met within
+    /// KEEP_MS, as it last was. More than MOST_CONTACTS: every part a hand is on is reported before a second hand part on
+    /// one (eight from the palm and a finger on four parts dropped a fifth part only a finger was on).
     pub fn step(&mut self, now: u64, hits: &[CvrHandContact]) {
-        let mut next = Kept::EMPTY;
-        for h in hits.iter().take(MOST_CONTACTS) {
-            next.c[next.n] = *h;
-            next.seen[next.n] = now;
-            next.n += 1;
+        const MOST: usize = MOST_HITS + MOST_CONTACTS;
+        let mut cand = [CvrHandContact::ZERO; MOST];
+        let mut seen = [0u64; MOST];
+        let mut m = 0;
+        for h in hits.iter().take(MOST_HITS) {
+            cand[m] = *h;
+            seen[m] = now;
+            m += 1;
         }
-        for i in 0..self.n {
-            if next.n >= MOST_CONTACTS {
-                break;
-            }
+        for i in 0..self.n.min(MOST_CONTACTS) {
             let old = &self.c[i];
-            if now.wrapping_sub(self.seen[i]) <= KEEP_MS && !next.c[..next.n].iter().any(|c| c.same(old)) {
-                next.c[next.n] = *old;
-                next.seen[next.n] = self.seen[i];
+            if now.wrapping_sub(self.seen[i]) <= KEEP_MS && !hits.iter().any(|c| c.same(old)) {
+                cand[m] = *old;
+                seen[m] = self.seen[i];
+                m += 1;
+            }
+        }
+        let mut next = Kept::EMPTY;
+        let mut taken = [false; MOST];
+        for first_of_part in [true, false] {
+            for j in 0..m {
+                if next.n >= MOST_CONTACTS {
+                    break;
+                }
+                let c = &cand[j];
+                if taken[j] || (first_of_part && next.c[..next.n].iter().any(|t| t.entity == c.entity && t.part == c.part)) {
+                    continue;
+                }
+                next.c[next.n] = *c;
+                next.seen[next.n] = seen[j];
                 next.n += 1;
+                taken[j] = true;
             }
         }
         *self = next;
@@ -244,8 +275,8 @@ mod tests {
     }
 
     #[test]
-    fn gather_keeps_the_deepest_of_a_key_and_at_most_eight() {
-        let mut hits = [CvrHandContact::ZERO; MOST_CONTACTS];
+    fn gather_keeps_the_deepest_of_a_key_and_at_most_most_hits() {
+        let mut hits = [CvrHandContact::ZERO; MOST_HITS];
         let mut n = 0;
         gather(&mut hits, &mut n, hit(1, 4, 1, 0.002));
         gather(&mut hits, &mut n, hit(1, 4, 1, 0.006));
@@ -254,11 +285,11 @@ mod tests {
         gather(&mut hits, &mut n, hit(2, 4, 1, 0.001));
         assert_eq!(n, 3);
         assert_eq!(hits[0].depth, 0.006);
-        for p in 10..20 {
+        for p in 10..50 {
             gather(&mut hits, &mut n, hit(1, p, 2, 0.0));
         }
-        assert_eq!(n, MOST_CONTACTS);
-        assert_eq!(hits[7].part, 14);
+        assert_eq!(n, MOST_HITS);
+        assert_eq!(hits[MOST_HITS - 1].part, 10 + (MOST_HITS - 4) as u8);
     }
 
     #[test]
@@ -301,11 +332,58 @@ mod tests {
         assert_eq!(out.iter().map(|c| c.part).collect::<Vec<_>>(), [11, 12, 13, 14, 15, 16, 1, 2]);
     }
 
+    /// the palm and a finger on each of parts 4 to 7: eight entries
+    fn palm_and_finger_on_four_parts() -> Vec<CvrHandContact> {
+        (4..8).flat_map(|p| [hit(1, p, 0, 0.0), hit(1, p, 1, 0.0)]).collect()
+    }
+
+    #[test]
+    fn a_part_met_only_by_a_later_shape_is_not_crowded_out() {
+        // a finger alone on a fifth part, found after the eight: every part is reported before a second hand part of one
+        let mut hits = palm_and_finger_on_four_parts();
+        hits.push(hit(1, 9, 1, 0.0));
+        let mut k = Kept::EMPTY;
+        k.step(0, &hits);
+        let mut out = [CvrHandContact::ZERO; MOST_CONTACTS];
+        assert_eq!(k.read(0, &mut out), MOST_CONTACTS);
+        let mut parts: Vec<u8> = out.iter().map(|c| c.part).collect();
+        parts.sort();
+        parts.dedup();
+        assert_eq!(parts, [4, 5, 6, 7, 9]);
+    }
+
+    #[test]
+    fn a_kept_part_outranks_a_second_hand_part_of_a_part_already_in() {
+        let mut k = Kept::EMPTY;
+        k.step(0, &[hit(1, 9, 1, 0.0)]);
+        // the next step meets eight entries on four other parts: part 9, met 11 ms ago, is still kept
+        k.step(11, &palm_and_finger_on_four_parts());
+        let mut out = [CvrHandContact::ZERO; MOST_CONTACTS];
+        assert_eq!(k.read(11, &mut out), MOST_CONTACTS);
+        assert!(out.iter().any(|c| c.part == 9 && c.touched_ms == 11), "{out:?}");
+        for p in 4..8 {
+            assert!(out.iter().any(|c| c.part == p && c.touched_ms == 0), "part {p}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn a_capsule_parked_in_the_palm_reports_the_palm() {
+        let palm = ([0.0f32, 0.0, 0.0, 1.0], [0.08f32, 0.0, 0.01]);
+        // no finger pose: the fingers' capsules sit where the palm's box does, as does an unposed forearm's
+        assert_eq!(shown_hand_part(1, &palm, &palm), 0);
+        assert_eq!(shown_hand_part(2, &palm, &palm), 0);
+        // posed: their own
+        assert_eq!(shown_hand_part(1, &([0.0, 0.0, 0.0, 1.0], [0.15, 0.01, 0.0]), &palm), 1);
+        assert_eq!(shown_hand_part(2, &([0.0, 0.0, 0.0, 1.0], [-0.12, 0.0, 0.0]), &palm), 2);
+    }
+
     #[test]
     fn asked_within_a_second() {
         assert!(!asked_recently(5000, 0) && !asked_recently(500, 0), "never asked");
         assert!(asked_recently(5000, 4001));
         assert!(!asked_recently(5000, 4000));
         assert!(asked_recently(5000, 5000));
+        // the reader's clock read a tick after the physics thread's: just asked, not a second ago
+        assert!(asked_recently(5000, 5016));
     }
 }
