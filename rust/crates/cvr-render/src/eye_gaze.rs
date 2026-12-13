@@ -4,6 +4,7 @@
 //! When disabled (`xr_eye_tracked_foveation=0`), `resolve_eye_center` returns `None` so fixed foveated DLSS
 //! places its full-resolution centre on `foveated::eye_axis` + user offset identically to `0.2.6`.
 use core::ffi::{c_char, c_void};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use cvr_crt::{cpp_clamp, format, ptr, scan, Arg};
@@ -23,6 +24,7 @@ struct XrGazeSnapshot {
     pub test_active: bool,
     pub sample_seq: u64,
     pub sample_us: u64,
+    pub sample_time_ns: i64,
     pub origin: [f32; 3],
     pub dir: [f32; 3],
     pub valid_samples: u64,
@@ -30,11 +32,16 @@ struct XrGazeSnapshot {
 
 const XR_FRESH_US: u64 = 120_000;
 
+/// Default fixation deadband (deg) at `DEFAULTS.deadzone = 1.5` (`deadzone / 3.0`).
 pub const K_DEADBAND_DEG: f32 = 0.5;
-pub const K_SACCADE_DEG: f32 = 2.5;
+/// Default full-snap angle threshold (deg) (`K_DEADBAND_DEG + K_ANGLE_SPAN_DEG`).
+pub const K_SACCADE_DEG: f32 = 1.7;
+const K_ANGLE_SPAN_DEG: f32 = 1.2;
+pub const K_SACCADE_TAIL_US: u64 = 60_000;
 pub const K_BLINK_HOLD_US: u64 = 350_000;
 pub const K_MAX_DUPLICATE_HOLD_US: u64 = 150_000;
-pub const K_FIXATION_TAU_SEC: f32 = 0.080;
+/// Default fixation EMA time constant (s) at `DEFAULTS.smoothing = 0.5` (`0.120 * smoothing`).
+pub const K_FIXATION_TAU_SEC: f32 = 0.060;
 pub const K_DECAY_TAU_SEC: f32 = 0.150;
 pub const K_DEFAULT_CONVERGENCE_M: f32 = 2.0;
 
@@ -193,10 +200,14 @@ pub fn project_gaze_to_eye_uv(
 pub struct GazeFilter {
     has_valid: bool,
     dir: [f32; 3],
+    prev_raw_dir: [f32; 3],
     origin: [f32; 3],
     last_distinct_us: u64,
+    last_hw_sample_time_ns: i64,
     last_tick_us: u64,
     last_valid_us: u64,
+    saccade_until_us: u64,
+    prev_step_dir: [f32; 3],
     active_blend: f32,
     state: TrackingState,
 }
@@ -212,10 +223,14 @@ impl GazeFilter {
         Self {
             has_valid: false,
             dir: [0.0, 0.0, -1.0],
+            prev_raw_dir: [0.0, 0.0, -1.0],
             origin: [0.0, 0.0, 0.0],
             last_distinct_us: 0,
+            last_hw_sample_time_ns: 0,
             last_tick_us: 0,
             last_valid_us: 0,
+            saccade_until_us: 0,
+            prev_step_dir: [0.0, 0.0, 0.0],
             active_blend: 0.0,
             state: TrackingState::Inactive,
         }
@@ -238,6 +253,20 @@ impl GazeFilter {
         duplicate_sample: bool,
         settings: Settings,
     ) {
+        self.update_us_with_hw_time(valid, origin, dir, now_us, 0, duplicate_sample, settings);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_us_with_hw_time(
+        &mut self,
+        valid: bool,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        now_us: u64,
+        sample_time_ns: i64,
+        duplicate_sample: bool,
+        settings: Settings,
+    ) {
         let tick_dt_sec = if self.last_tick_us == 0 {
             0.0
         } else if now_us > self.last_tick_us {
@@ -245,7 +274,10 @@ impl GazeFilter {
         } else {
             0.0
         };
-        self.last_tick_us = self.last_tick_us.max(now_us);
+        // Clamp against concurrent threads sampling QPC slightly earlier before acquiring `STATE.lock()`
+        // so out-of-order timestamps never fail `now_us >= last_distinct_us` / `last_valid_us` checks.
+        let now_us = now_us.max(self.last_tick_us);
+        self.last_tick_us = now_us;
 
         let norm_dir = if valid && origin[0].is_finite() && origin[1].is_finite() && origin[2].is_finite() {
             normalize_vec3(dir).filter(|d| d[2] < -0.1)
@@ -270,11 +302,25 @@ impl GazeFilter {
             if let Some(dir) = norm_dir {
                 if !self.has_valid {
                     self.dir = dir;
+                    self.prev_raw_dir = dir;
                     self.origin = origin;
                     self.has_valid = true;
                 } else {
                     let sample_dt_sec = if self.last_distinct_us > 0 && now_us > self.last_distinct_us {
                         ((now_us - self.last_distinct_us) as f32 * 1e-6).min(0.1)
+                    } else {
+                        0.0
+                    };
+                    // Prefer hardware XrEyeGazeSampleTimeEXT interval for velocity so irregular consumer
+                    // spacing never inflates fixation drift into a phantom velocity spike; without hardware
+                    // timestamps, floor at 8 ms.
+                    let vel_dt_sec = if sample_time_ns > 0
+                        && self.last_hw_sample_time_ns > 0
+                        && sample_time_ns > self.last_hw_sample_time_ns
+                    {
+                        ((sample_time_ns - self.last_hw_sample_time_ns) as f32 * 1e-9).clamp(0.002, 0.1)
+                    } else if sample_dt_sec > 0.0 {
+                        sample_dt_sec.max(0.008)
                     } else {
                         0.0
                     };
@@ -284,17 +330,66 @@ impl GazeFilter {
                         1.0,
                     );
                     let delta_deg = dot.acos() * 57.2957795_f32;
-                    let smoothing = if settings.smoothing.is_finite() { settings.smoothing } else { DEFAULTS.smoothing };
+                    // Measure single-sample angular velocity from raw-to-raw displacement (`prev_raw_dir -> dir`)
+                    // rather than accumulated EMA lag (`self.dir -> dir`), so 10-20 deg/s smooth pursuit on
+                    // 120-240 Hz eye trackers never inflates into phantom saccade snaps.
+                    let raw_dot = cpp_clamp(
+                        self.prev_raw_dir[0] * dir[0]
+                            + self.prev_raw_dir[1] * dir[1]
+                            + self.prev_raw_dir[2] * dir[2],
+                        -1.0,
+                        1.0,
+                    );
+                    let raw_step_deg = raw_dot.acos() * 57.2957795_f32;
+                    let step_vec = [
+                        dir[0] - self.prev_raw_dir[0],
+                        dir[1] - self.prev_raw_dir[1],
+                        dir[2] - self.prev_raw_dir[2],
+                    ];
+                    let step_dir = normalize_vec3(step_vec).unwrap_or([0.0; 3]);
+                    let same_dir = self.prev_step_dir[0] * step_dir[0]
+                        + self.prev_step_dir[1] * step_dir[1]
+                        + self.prev_step_dir[2] * step_dir[2]
+                        > 0.5;
+                    let smoothing = if settings.smoothing.is_finite() {
+                        cpp_clamp(settings.smoothing, 0.0, 0.95)
+                    } else {
+                        DEFAULTS.smoothing
+                    };
                     let deadzone = if settings.deadzone.is_finite() { settings.deadzone } else { DEFAULTS.deadzone };
-                    let fixation_tau = (0.160 * smoothing).clamp(0.0, 0.300);
+                    let fixation_tau = (0.120 * smoothing).clamp(0.0, 0.250);
                     let deadband_deg = (deadzone / 3.0).clamp(0.0, 3.5);
-                    let saccade_deg = deadband_deg + 2.0;
                     let slow_alpha = if fixation_tau <= 1e-5 {
                         1.0
                     } else {
                         1.0 - (-sample_dt_sec / fixation_tau).exp()
                     };
-                    let t = cpp_clamp((delta_deg - deadband_deg) / (saccade_deg - deadband_deg), 0.0, 1.0);
+                    let angle_t = cpp_clamp((delta_deg - deadband_deg) / K_ANGLE_SPAN_DEG, 0.0, 1.0);
+                    // Hardware-timed angular-velocity unlock once clearly outside the deadband (or on two
+                    // consecutive same-direction steps) so high-rate saccades snap immediately while single
+                    // noise spikes and slow fixation drift / smooth pursuit stay damped.
+                    let vel_eligible = delta_deg > deadband_deg + 0.35 || (delta_deg > deadband_deg && same_dir);
+                    let vel_t = if vel_eligible && vel_dt_sec >= 0.002 {
+                        let vel_deg_s = raw_step_deg / vel_dt_sec;
+                        let vel_lo = 40.0 + deadband_deg * 40.0 + smoothing * 30.0;
+                        let vel_hi = vel_lo + 90.0;
+                        cpp_clamp((vel_deg_s - vel_lo) / (vel_hi - vel_lo), 0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    self.prev_raw_dir = dir;
+                    self.prev_step_dir = if raw_step_deg > 0.05 { step_dir } else { [0.0; 3] };
+                    let mut t = angle_t.max(vel_t);
+                    if t >= 0.85 {
+                        self.saccade_until_us = self.saccade_until_us.max(now_us.saturating_add(K_SACCADE_TAIL_US));
+                    }
+                    // Keep saccade deceleration/landing crisp for K_SACCADE_TAIL_US while still moving above jitter floor.
+                    if self.saccade_until_us > 0
+                        && now_us <= self.saccade_until_us
+                        && delta_deg > (deadband_deg * 0.5).max(0.25)
+                    {
+                        t = 1.0;
+                    }
                     let smooth = t * t * (3.0 - 2.0 * t);
                     let alpha = slow_alpha + (1.0 - slow_alpha) * smooth;
 
@@ -309,6 +404,9 @@ impl GazeFilter {
                     }
                 }
                 self.last_distinct_us = self.last_distinct_us.max(now_us);
+                if sample_time_ns > 0 {
+                    self.last_hw_sample_time_ns = self.last_hw_sample_time_ns.max(sample_time_ns);
+                }
                 self.last_valid_us = self.last_valid_us.max(now_us);
                 self.active_blend = 1.0;
                 self.state = TrackingState::Active;
@@ -323,10 +421,14 @@ impl GazeFilter {
         }
 
         self.state = TrackingState::Inactive;
+        self.saccade_until_us = 0;
+        self.prev_step_dir = [0.0; 3];
         self.active_blend *= (-tick_dt_sec / K_DECAY_TAU_SEC).exp();
         if self.active_blend < 0.001 {
             self.active_blend = 0.0;
             self.has_valid = false;
+            self.last_hw_sample_time_ns = 0;
+            self.last_distinct_us = 0;
         }
     }
 
@@ -367,6 +469,10 @@ struct State {
     /// Parsed from the ini during a poll, applied with the foveated settings (`None`: no gaze keys seen).
     pending: Option<Settings>,
     status: Status,
+    /// Coherent per-frame snapshot latched at frame start (`latch_frame`) so VRS, lighting, RT/PT, and both
+    /// eyes of DLSS/DLSS-RR shade with the exact same stereo gaze pair regardless of eye order or concurrent `tick()`.
+    frame_latched: Status,
+    has_frame_latch: bool,
     filter: GazeFilter,
     last_xr_seq: u64,
     prev_xr_test_active: bool,
@@ -377,19 +483,22 @@ struct State {
 
 impl State {
     const fn new() -> Self {
+        let initial_status = Status {
+            enabled: false,
+            valid: false,
+            eye_uv: [[0.5, 0.5]; 2],
+            state: TrackingState::Unavailable,
+            blend: 0.0,
+            valid_samples: 0,
+            extension_enabled: false,
+            system_supported: false,
+        };
         Self {
             settings: DEFAULTS,
             pending: None,
-            status: Status {
-                enabled: false,
-                valid: false,
-                eye_uv: [[0.5, 0.5]; 2],
-                state: TrackingState::Unavailable,
-                blend: 0.0,
-                valid_samples: 0,
-                extension_enabled: false,
-                system_supported: false,
-            },
+            status: initial_status,
+            frame_latched: initial_status,
+            has_frame_latch: false,
             filter: GazeFilter::new(),
             last_xr_seq: 0,
             prev_xr_test_active: false,
@@ -406,10 +515,27 @@ impl State {
         self.status.valid = false;
         self.status.blend = 0.0;
         self.status.state = idle_state;
+        self.frame_latched = self.status;
+        self.has_frame_latch = false;
+        LAST_CONSUMED_SEQ.store(0, Ordering::Relaxed);
+        VRCAM_PENDING_MAIN.store(false, Ordering::Relaxed);
+    }
+
+    fn resolved_status(&self) -> Status {
+        if self.has_frame_latch {
+            self.frame_latched
+        } else {
+            self.status
+        }
     }
 }
 
 static STATE: Mutex<State> = Mutex::new(State::new());
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static LAST_CONSUMED_SEQ: AtomicU64 = AtomicU64::new(0);
+/// In 2-view stereo (`xr_engine_stereo=0`), `VRCAM` (`side == 1`) prepares before `MAIN` (`side == 0`).
+/// When `VRCAM` latches a frame, this flag tells the paired `MAIN` prepare to reuse that exact latch.
+static VRCAM_PENDING_MAIN: AtomicBool = AtomicBool::new(false);
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -476,6 +602,7 @@ pub fn set_settings(s: Settings) {
     }
     g.settings = s;
     g.status.enabled = s.enabled != 0;
+    ENABLED.store(s.enabled != 0, Ordering::Release);
 }
 pub fn set_enabled(enabled: bool) {
     let xr_snap = live_xr_snapshot();
@@ -490,6 +617,7 @@ pub fn set_enabled(enabled: bool) {
     }
     g.settings.enabled = next;
     g.status.enabled = enabled;
+    ENABLED.store(enabled, Ordering::Release);
 }
 pub fn get_status() -> Status {
     state().status
@@ -602,33 +730,57 @@ fn tick_with_inputs(
     }
 
     let settings = g.settings;
+    if !xr_snap.instance_ready && !xr_snap.test_active {
+        g.last_xr_seq = 0;
+        LAST_CONSUMED_SEQ.store(0, Ordering::Relaxed);
+    }
     if g.prev_xr_test_active != xr_snap.test_active {
         g.filter = GazeFilter::new();
         g.last_xr_seq = 0;
+        LAST_CONSUMED_SEQ.store(0, Ordering::Relaxed);
         g.prev_xr_test_active = xr_snap.test_active;
     }
     let xr_fresh_window = xr_snap.sample_valid && now_us.saturating_sub(xr_snap.sample_us) <= XR_FRESH_US;
-    let xr_dup = xr_snap.sample_seq == g.last_xr_seq || xr_snap.duplicate_sample;
+    // Monotonic sequence check: unseen `sample_seq > g.last_xr_seq` is always applied even if the XR thread
+    // double-polled the same hardware timestamp before the next frame; stale `sample_seq <= g.last_xr_seq`
+    // (e.g. a concurrent thread arriving late) is treated as duplicate and never rewinds `g.last_xr_seq`.
+    let xr_dup = if xr_snap.sample_seq != 0 {
+        xr_snap.sample_seq <= g.last_xr_seq
+    } else {
+        xr_snap.duplicate_sample
+    };
     let xr_has_fresh = xr_fresh_window && !xr_dup;
     let xr_continuing = (xr_snap.bound_any || xr_snap.test_active) && g.filter.has_direction();
 
     if xr_has_fresh || xr_continuing {
         if xr_fresh_window {
             if !xr_dup {
-                g.last_xr_seq = xr_snap.sample_seq;
+                g.last_xr_seq = g.last_xr_seq.max(xr_snap.sample_seq);
+                LAST_CONSUMED_SEQ.fetch_max(xr_snap.sample_seq, Ordering::Relaxed);
             }
-            g.filter.update_us(true, xr_snap.origin, xr_snap.dir, now_us, xr_dup, settings);
+            g.filter.update_us_with_hw_time(
+                true,
+                xr_snap.origin,
+                xr_snap.dir,
+                now_us,
+                xr_snap.sample_time_ns,
+                xr_dup,
+                settings,
+            );
         } else {
-            g.filter.update_us(false, [0.0; 3], [0.0, 0.0, -1.0], now_us, false, settings);
+            g.filter.update_us_with_hw_time(false, [0.0; 3], [0.0, 0.0, -1.0], now_us, 0, false, settings);
         }
     } else if g.filter.has_direction() {
-        g.filter.update_us(false, [0.0; 3], [0.0, 0.0, -1.0], now_us, false, settings);
+        g.filter.update_us_with_hw_time(false, [0.0; 3], [0.0, 0.0, -1.0], now_us, 0, false, settings);
     }
 
     if !g.filter.has_direction() {
         g.status.valid = false;
         g.status.blend = 0.0;
         g.status.state = idle;
+        if !g.has_frame_latch {
+            g.frame_latched = g.status;
+        }
         return;
     }
 
@@ -636,6 +788,9 @@ fn tick_with_inputs(
         g.status.valid = false;
         g.status.blend = 0.0;
         g.status.state = TrackingState::Inactive;
+        if !g.has_frame_latch {
+            g.frame_latched = g.status;
+        }
         return;
     }
 
@@ -651,6 +806,9 @@ fn tick_with_inputs(
             g.status.valid = false;
             g.status.blend = 0.0;
             g.status.state = TrackingState::Inactive;
+            if !g.has_frame_latch {
+                g.frame_latched = g.status;
+            }
             return;
         };
         g.status.eye_uv[eye] = uv;
@@ -659,6 +817,9 @@ fn tick_with_inputs(
     g.status.state = g.filter.state();
     g.status.blend = g.filter.active_blend();
     g.status.valid = g.status.blend > 0.0;
+    if !g.has_frame_latch {
+        g.frame_latched = g.status;
+    }
 }
 
 fn now_us() -> u64 {
@@ -687,12 +848,104 @@ fn live_xr_snapshot() -> XrGazeSnapshot {
 }
 
 #[cfg(feature = "rust-build")]
+fn live_xr_poll_latest_if_newer(last_consumed_seq: u64) -> Option<XrGazeSnapshot> {
+    cvr_xr::eye_gaze::poll_latest_if_newer(last_consumed_seq)
+}
+#[cfg(not(feature = "rust-build"))]
+fn live_xr_poll_latest_if_newer(_last_consumed_seq: u64) -> Option<XrGazeSnapshot> {
+    None
+}
+
+#[cfg(feature = "rust-build")]
 fn live_ipd() -> f32 {
     cvr_xr::runtime_info::RUNTIME.ipd.load()
 }
 #[cfg(not(feature = "rust-build"))]
 fn live_ipd() -> f32 {
     0.064
+}
+
+/// Consumes a fresh valid `XrGazeSnapshot` at frame start without advancing dropout/blink decay clocks
+/// (which remain paced once per game Present in `tick()`). Returns `true` if a newer sample was applied.
+fn refresh_with_inputs(
+    g: &mut State,
+    now_us: u64,
+    xr_snap: &XrGazeSnapshot,
+    windows: [Option<FrustumTangents>; 2],
+    ipd_meters: f32,
+) -> bool {
+    if g.settings.enabled == 0 {
+        return false;
+    }
+    if !xr_snap.sample_valid || now_us.saturating_sub(xr_snap.sample_us) > XR_FRESH_US {
+        return false;
+    }
+    let seq_stale = xr_snap.sample_seq != 0
+        && xr_snap.sample_seq <= g.last_xr_seq
+        && g.prev_xr_test_active == xr_snap.test_active;
+    if seq_stale || (xr_snap.sample_seq == 0 && xr_snap.duplicate_sample) {
+        return false;
+    }
+    tick_with_inputs(g, now_us, xr_snap, windows, ipd_meters);
+    true
+}
+
+/// Latches one coherent eye-gaze stereo pair at the start of frame preparation (shared across VRS,
+/// foveated lighting, RT/PT, and both eyes of DLSS/DLSS-RR for the entire frame).
+///
+/// Polls OpenXR on demand when active (throttled to 2 ms) via an atomic fast path, filters any newer
+/// hardware sample, and publishes an immutable per-frame snapshot so concurrent `tick()` updates or
+/// reversed eye order (`MainIsRightEye`) can never cause cross-eye tear or intra-frame pass misalignment.
+pub fn latch_frame() {
+    if !ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let last_consumed = LAST_CONSUMED_SEQ.load(Ordering::Relaxed);
+    let fresh = live_xr_poll_latest_if_newer(last_consumed).filter(|s| s.sample_valid);
+    let (now, ipd, windows) = if fresh.is_some() {
+        (now_us(), live_ipd(), [rendered_window(0), rendered_window(1)])
+    } else {
+        (0, 0.064, [None, None])
+    };
+    let mut g = state();
+    if let Some(xr_snap) = fresh {
+        refresh_with_inputs(&mut g, now, &xr_snap, windows, ipd);
+    }
+    g.frame_latched = g.status;
+    g.has_frame_latch = true;
+}
+
+/// Latches once per stereo pair for non-engine-stereo paths (2-view stereo, AER, mono):
+/// - `side == 1` (`VRCAM`, which prepares before `MAIN` in 2-view stereo) latches immediately and arms
+///   `VRCAM_PENDING_MAIN` so the paired `MAIN` view reuses the exact same stereo gaze snapshot.
+/// - `side == 0` (`MAIN`) consumes `VRCAM_PENDING_MAIN` without re-latching in 2-view stereo, or latches
+///   freshly in AER / mono when no `VRCAM` prepared first.
+pub fn latch_frame_for_view(side: i32) {
+    if !ENABLED.load(Ordering::Acquire) {
+        VRCAM_PENDING_MAIN.store(false, Ordering::Relaxed);
+        return;
+    }
+    match side {
+        1 => {
+            latch_frame();
+            VRCAM_PENDING_MAIN.store(true, Ordering::Release);
+        }
+        0 => {
+            if !VRCAM_PENDING_MAIN.swap(false, Ordering::AcqRel) {
+                latch_frame();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Clears any latched world-frame gaze snapshot (e.g. when entering 1-eye flat menus/loading) so consumers
+/// follow live `tick()` status rather than a frozen pre-menu world frame.
+pub fn clear_frame_latch() {
+    VRCAM_PENDING_MAIN.store(false, Ordering::Relaxed);
+    let mut g = state();
+    g.has_frame_latch = false;
+    g.frame_latched = g.status;
 }
 
 /// Once per game Present: read the newest OpenXR eye-gaze snapshot and advance 3D filtering.
@@ -754,8 +1007,9 @@ pub fn resolve_eye_center(
 ) -> (Option<[f32; 2]>, f32, f32, bool) {
     let (enabled, valid, blend, st, uv) = {
         let g = state();
+        let s = g.resolved_status();
         let idx = eye.min(1);
-        (g.settings.enabled != 0, g.status.valid, g.status.blend, g.status.state, g.status.eye_uv[idx])
+        (g.settings.enabled != 0, s.valid, s.blend, s.state, s.eye_uv[idx])
     };
     if eye > 1 || !enabled || !valid || !(blend > 0.0) {
         return (None, user_offset_x_percent, user_offset_y_percent, false);
@@ -772,8 +1026,7 @@ pub fn resolve_eye_center(
     (Some(eff_uv), eff_ox, eff_oy, st.is_driving())
 }
 
-/// Atomically resolves both eyes' foveation centres from a single lock of `STATE`,
-/// avoiding torn left/right samples across concurrent `tick()` updates.
+/// Atomically resolves both eyes' foveation centres from the current frame-latched stereo pair.
 pub fn resolve_eye_centers(
     base_axes: [[f32; 2]; 2],
     width_percent: f32,
@@ -783,7 +1036,8 @@ pub fn resolve_eye_centers(
 ) -> [Option<[f32; 2]>; 2] {
     let (enabled, valid, blend, eye_uv) = {
         let g = state();
-        (g.settings.enabled != 0, g.status.valid, g.status.blend, g.status.eye_uv)
+        let s = g.resolved_status();
+        (g.settings.enabled != 0, s.valid, s.blend, s.eye_uv)
     };
     if !enabled || !valid || !(blend > 0.0) {
         return [None, None];
@@ -815,6 +1069,9 @@ impl Drop for TestGuard {
     fn drop(&mut self) {
         let mut g = state();
         *g = State::new();
+        ENABLED.store(false, Ordering::Release);
+        LAST_CONSUMED_SEQ.store(0, Ordering::Relaxed);
+        VRCAM_PENDING_MAIN.store(false, Ordering::Relaxed);
     }
 }
 
@@ -823,6 +1080,9 @@ pub(crate) fn test_guard() -> TestGuard {
     let guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut g = state();
     *g = State::new();
+    ENABLED.store(false, Ordering::Release);
+    LAST_CONSUMED_SEQ.store(0, Ordering::Relaxed);
+    VRCAM_PENDING_MAIN.store(false, Ordering::Relaxed);
     TestGuard(guard)
 }
 
@@ -841,6 +1101,8 @@ pub(crate) fn set_test_gaze(
     g.status.state = tracking_state;
     g.status.blend = blend;
     g.status.eye_uv = eye_uv;
+    g.frame_latched = g.status;
+    ENABLED.store(enabled, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -855,6 +1117,9 @@ mod tests {
     fn reset_global() {
         let mut g = state();
         *g = State::new();
+        ENABLED.store(false, Ordering::Release);
+        LAST_CONSUMED_SEQ.store(0, Ordering::Relaxed);
+        VRCAM_PENDING_MAIN.store(false, Ordering::Relaxed);
     }
 
     #[test]
@@ -871,7 +1136,7 @@ mod tests {
         let after_jitter_deg = f.direction()[0].asin().to_degrees();
         assert!(after_jitter_deg < 0.05, "jitter leaked: {after_jitter_deg}");
 
-        // 8 deg saccade (> 2.5 deg ramp): immediate snap (alpha = 1)
+        // 8 deg saccade (> K_SACCADE_DEG 1.7 deg): immediate snap (alpha = 1)
         let sac_rad = 8.0_f32.to_radians();
         let sac_dir = [sac_rad.sin(), 0.0, -sac_rad.cos()];
         f.update_us(true, [0.0, 0.0, 0.0], sac_dir, 32_222, false, DEFAULTS);
@@ -1200,5 +1465,301 @@ mod tests {
                 resolve_eye_center(1, axes[1], 40.0, 50.0, 12.0, -7.0).0,
             ]
         );
+    }
+
+    #[test]
+    fn filter_high_rate_velocity_unlock_and_saccade_landing_tail() {
+        let mut f = GazeFilter::new();
+        f.update_us_with_hw_time(true, [0.0; 3], [0.0, 0.0, -1.0], 10_000, 10_000_000, false, DEFAULTS);
+
+        // 1.0 deg step in 6 ms hardware interval (~167 deg/s, saccade onset):
+        // clearly outside 0.5 deg deadband AND high hardware velocity -> immediate snap (alpha = 1.0).
+        let r1 = 1.0_f32.to_radians();
+        let d1 = [r1.sin(), 0.0, -r1.cos()];
+        f.update_us_with_hw_time(true, [0.0; 3], d1, 16_000, 16_000_000, false, DEFAULTS);
+        assert!((f.direction()[0] - d1[0]).abs() < 1e-4, "saccade onset lagged: {:?}", f.direction());
+
+        // Large 12 deg saccade peak at +14 ms, followed by 1.1 deg landing deceleration +14 ms later:
+        // inside 60 ms post-saccade tail -> lands with zero trailing lag.
+        let r2 = 13.0_f32.to_radians();
+        let d2 = [r2.sin(), 0.0, -r2.cos()];
+        f.update_us_with_hw_time(true, [0.0; 3], d2, 30_000, 30_000_000, false, DEFAULTS);
+        assert!((f.direction()[0] - d2[0]).abs() < 1e-4);
+
+        let r3 = 14.1_f32.to_radians();
+        let d3 = [r3.sin(), 0.0, -r3.cos()];
+        f.update_us_with_hw_time(true, [0.0; 3], d3, 44_000, 44_000_000, false, DEFAULTS);
+        assert!((f.direction()[0] - d3[0]).abs() < 1e-4, "saccade landing lagged: {:?}", f.direction());
+
+        // Micro-jitter (0.20 deg) even during the landing window stays damped below jitter floor.
+        let r4 = 14.3_f32.to_radians();
+        let d4 = [r4.sin(), 0.0, -r4.cos()];
+        f.update_us_with_hw_time(true, [0.0; 3], d4, 55_000, 55_000_000, false, DEFAULTS);
+        let deg4 = f.direction()[0].asin().to_degrees();
+        assert!(deg4 < 14.15, "jitter leaked during landing window: {deg4}");
+    }
+
+    #[test]
+    fn filter_hw_time_prevents_phantom_velocity_spikes_and_single_noise_snaps() {
+        // Two 60 Hz hardware samples (16.7 ms apart) consumed 2.8 ms apart with slow 0.6 deg fixation drift (36 deg/s):
+        // must NOT snap as a phantom 214 deg/s saccade.
+        let mut f = GazeFilter::new();
+        f.update_us_with_hw_time(true, [0.0; 3], [0.0, 0.0, -1.0], 10_000, 100_000_000, false, DEFAULTS);
+        let r = 0.6_f32.to_radians();
+        let d = [r.sin(), 0.0, -r.cos()];
+        f.update_us_with_hw_time(true, [0.0; 3], d, 12_800, 116_700_000, false, DEFAULTS);
+        let deg = f.direction()[0].asin().to_degrees();
+        assert!(deg < 0.25, "fixation drift triggered phantom velocity snap: {deg}");
+
+        // Single 0.55 deg noise spike at 240 Hz (4.17 ms hardware interval) stays damped and does not arm tail.
+        let mut f2 = GazeFilter::new();
+        f2.update_us_with_hw_time(true, [0.0; 3], [0.0, 0.0, -1.0], 10_000, 100_000_000, false, DEFAULTS);
+        let rn = 0.55_f32.to_radians();
+        let dn = [rn.sin(), 0.0, -rn.cos()];
+        f2.update_us_with_hw_time(true, [0.0; 3], dn, 14_170, 104_170_000, false, DEFAULTS);
+        let deg_n = f2.direction()[0].asin().to_degrees();
+        assert!(deg_n < 0.20, "single 240 Hz noise spike snapped: {deg_n}");
+    }
+
+    #[test]
+    fn refresh_with_inputs_consumes_fresh_sample_without_advancing_blink_decay() {
+        let _guard = test_guard();
+        let mut g = state();
+        g.settings.enabled = 1;
+        g.status.enabled = true;
+        let wins = [Some(sym_window()), Some(sym_window())];
+
+        let s1 = XrGazeSnapshot {
+            extension_enabled: true,
+            instance_ready: true,
+            system_supported: true,
+            bound_checked: true,
+            bound_any: true,
+            sample_valid: true,
+            sample_seq: 1,
+            sample_us: 100_000,
+            dir: [0.0, 0.0, -1.0],
+            valid_samples: 1,
+            ..Default::default()
+        };
+        assert!(refresh_with_inputs(&mut g, 100_000, &s1, wins, 0.064));
+        assert_eq!(g.last_xr_seq, 1);
+        let uv1 = g.status.eye_uv;
+
+        // Same sequence again -> no-op.
+        assert!(!refresh_with_inputs(&mut g, 104_000, &s1, wins, 0.064));
+
+        // Newer sequence arrives mid-frame (before next OnPresent) -> immediately shifts eye_uv!
+        let yaw = 12.0_f32.to_radians();
+        let s2 = XrGazeSnapshot {
+            sample_seq: 2,
+            sample_us: 106_000,
+            dir: [yaw.sin(), 0.0, -yaw.cos()],
+            valid_samples: 2,
+            ..s1
+        };
+        assert!(refresh_with_inputs(&mut g, 106_000, &s2, wins, 0.064));
+        assert_eq!(g.last_xr_seq, 2);
+        assert!(g.status.eye_uv[0][0] > uv1[0][0] + 0.08, "mid-frame saccade not applied: {:?} vs {:?}", g.status.eye_uv, uv1);
+
+        // Subsequent OnPresent tick with same seq=2 sees duplicate -> keeps Active without double-filtering.
+        let uv2 = g.status.eye_uv;
+        tick_with_inputs(&mut g, 110_000, &s2, wins, 0.064);
+        assert_eq!(g.status.state, TrackingState::Active);
+        assert_eq!(g.status.eye_uv, uv2);
+
+        // If the XR thread polled a new hardware sample twice before the next game frame (marking
+        // duplicate_sample=true while sample_seq=3 is unseen here), consumer MUST still apply seq=3!
+        let yaw_left = (-14.0_f32).to_radians();
+        let s3_double_polled = XrGazeSnapshot {
+            sample_seq: 3,
+            sample_us: 120_000,
+            duplicate_sample: true,
+            dir: [yaw_left.sin(), 0.0, -yaw_left.cos()],
+            valid_samples: 3,
+            ..s2
+        };
+        assert!(refresh_with_inputs(&mut g, 120_000, &s3_double_polled, wins, 0.064));
+        assert_eq!(g.last_xr_seq, 3);
+        assert!(g.status.eye_uv[0][0] < 0.45, "double-polled unseen saccade dropped: {:?}", g.status.eye_uv);
+
+        // Out-of-order stale sample (seq=2 arriving after seq=3) MUST NOT rewind last_xr_seq or snap gaze backward!
+        assert!(!refresh_with_inputs(&mut g, 122_000, &s2, wins, 0.064));
+        assert_eq!(g.last_xr_seq, 3);
+        let uv3 = g.status.eye_uv;
+        tick_with_inputs(&mut g, 124_000, &s2, wins, 0.064);
+        assert_eq!(g.last_xr_seq, 3);
+        assert_eq!(g.status.eye_uv, uv3);
+
+        // Transient invalid snapshot during refresh_with_inputs does NOT trigger blink/decay early.
+        let invalid = XrGazeSnapshot { sample_valid: false, ..s3_double_polled };
+        assert!(!refresh_with_inputs(&mut g, 500_000, &invalid, wins, 0.064));
+        assert_eq!(g.status.state, TrackingState::Active);
+        assert_eq!(g.status.blend, 1.0);
+    }
+
+    #[test]
+    fn frame_latch_prevents_cross_eye_tear_and_intra_frame_drift() {
+        let _guard = test_guard();
+        let wins = [Some(sym_window()), Some(sym_window())];
+        let axes = [[0.5, 0.5], [0.5, 0.5]];
+        let s1 = XrGazeSnapshot {
+            extension_enabled: true,
+            instance_ready: true,
+            system_supported: true,
+            bound_checked: true,
+            bound_any: true,
+            sample_valid: true,
+            sample_seq: 10,
+            sample_us: 100_000,
+            dir: [0.0, 0.0, -1.0],
+            valid_samples: 10,
+            ..Default::default()
+        };
+        {
+            let mut g = state();
+            g.settings.enabled = 1;
+            g.status.enabled = true;
+            ENABLED.store(true, Ordering::Release);
+            tick_with_inputs(&mut g, 100_000, &s1, wins, 0.064);
+            g.frame_latched = g.status;
+            g.has_frame_latch = true;
+        }
+        let pre_dlss = resolve_eye_centers(axes, 40.0, 40.0, 0.0, 0.0);
+        // Simulate eye 1 evaluated BEFORE eye 0 (MainIsRightEye=1) and a concurrent Present tick mutating live status.
+        let eye1_first = resolve_eye_center(1, axes[1], 40.0, 40.0, 0.0, 0.0).0;
+        {
+            let yaw = 18.0_f32.to_radians();
+            let s2 = XrGazeSnapshot {
+                sample_seq: 11,
+                sample_us: 108_000,
+                dir: [yaw.sin(), 0.0, -yaw.cos()],
+                valid_samples: 11,
+                ..s1
+            };
+            let mut g = state();
+            tick_with_inputs(&mut g, 108_000, &s2, wins, 0.064);
+            // Live status advanced for next frame, but frame_latched stays coherent for the in-flight frame!
+            assert!(g.status.eye_uv[0][0] > g.frame_latched.eye_uv[0][0] + 0.10);
+        }
+        let eye0_second = resolve_eye_center(0, axes[0], 40.0, 40.0, 0.0, 0.0).0;
+        assert_eq!([eye0_second, eye1_first], pre_dlss);
+
+        // Next frame's latch_frame() promotes the new live status cleanly for all passes of frame N+1.
+        latch_frame();
+        let next_frame = resolve_eye_centers(axes, 40.0, 40.0, 0.0, 0.0);
+        assert!(next_frame[0].unwrap()[0] > pre_dlss[0].unwrap()[0] + 0.10);
+        assert_eq!(
+            next_frame,
+            [
+                resolve_eye_center(0, axes[0], 40.0, 40.0, 0.0, 0.0).0,
+                resolve_eye_center(1, axes[1], 40.0, 40.0, 0.0, 0.0).0,
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_smooth_pursuit_at_120hz_and_240hz_never_triggers_phantom_saccade_snaps() {
+        // Steady 20 deg/s smooth pursuit on 120 Hz (8.33 ms) and 240 Hz (4.17 ms) eye trackers:
+        // EMA lag exceeds deadband (~1.2 deg), yet raw-to-raw velocity is 20 deg/s (< vel_lo 75 deg/s),
+        // so the filter must NEVER arm `saccade_until_us` or staircase-snap onto raw gaze.
+        for &(hz, step_us) in &[(120.0_f32, 8_333_u64), (240.0_f32, 4_167_u64)] {
+            let mut f = GazeFilter::new();
+            let mut now_us = 10_000_u64;
+            let mut hw_ns = 100_000_000_i64;
+            f.update_us_with_hw_time(true, [0.0; 3], [0.0, 0.0, -1.0], now_us, hw_ns, false, DEFAULTS);
+            let deg_per_sample = 20.0 / hz;
+            for i in 1..=60 {
+                now_us += step_us;
+                hw_ns += (step_us as i64) * 1_000;
+                let target_deg = i as f32 * deg_per_sample;
+                let r = target_deg.to_radians();
+                let d = [r.sin(), 0.0, -r.cos()];
+                f.update_us_with_hw_time(true, [0.0; 3], d, now_us, hw_ns, false, DEFAULTS);
+                assert_eq!(
+                    f.saccade_until_us, 0,
+                    "smooth 20 deg/s pursuit at {hz} Hz armed saccade tail on sample {i}"
+                );
+                let out_deg = f.direction()[0].asin().to_degrees();
+                // Must track smoothly behind target without snapping to exact target_deg.
+                assert!(
+                    target_deg - out_deg > 0.02,
+                    "smooth 20 deg/s pursuit at {hz} Hz snapped on sample {i}: out={out_deg} target={target_deg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filter_out_of_order_now_us_never_drops_active_state() {
+        let mut f = GazeFilter::new();
+        let d = [0.1_f32.sin(), 0.0, -0.1_f32.cos()];
+        f.update_us_with_hw_time(true, [0.0; 3], d, 100_050, 100_050_000, false, DEFAULTS);
+        assert_eq!(f.state(), TrackingState::Active);
+
+        // Concurrent `tick()` sampled `now_us = 100_000` before `latch_frame()` acquired `STATE.lock()`
+        // and arrives late with a duplicate sample: must stay Active with blend 1.0.
+        f.update_us_with_hw_time(true, [0.0; 3], d, 100_000, 100_050_000, true, DEFAULTS);
+        assert_eq!(f.state(), TrackingState::Active);
+        assert_eq!(f.active_blend(), 1.0);
+    }
+
+    #[test]
+    fn two_view_stereo_latches_on_vrcam_and_reuses_for_main_and_clears_latch() {
+        let _guard = test_guard();
+        let wins = [Some(sym_window()), Some(sym_window())];
+        let axes = [[0.5, 0.5], [0.5, 0.5]];
+        let s1 = XrGazeSnapshot {
+            extension_enabled: true,
+            instance_ready: true,
+            system_supported: true,
+            bound_checked: true,
+            bound_any: true,
+            sample_valid: true,
+            sample_seq: 1,
+            sample_us: 100_000,
+            dir: [0.0, 0.0, -1.0],
+            valid_samples: 1,
+            ..Default::default()
+        };
+        {
+            let mut g = state();
+            g.settings.enabled = 1;
+            g.status.enabled = true;
+            ENABLED.store(true, Ordering::Release);
+            tick_with_inputs(&mut g, 100_000, &s1, wins, 0.064);
+        }
+        // VRCAM (side == 1) prepares first and latches s1.
+        latch_frame_for_view(1);
+        let vrcam_gaze = resolve_eye_centers(axes, 40.0, 40.0, 0.0, 0.0);
+
+        // New gaze arrives between VRCAM and MAIN: MAIN (side == 0) must reuse VRCAM's latch (no stereo tear).
+        {
+            let yaw = 16.0_f32.to_radians();
+            let s2 = XrGazeSnapshot {
+                sample_seq: 2,
+                sample_us: 106_000,
+                dir: [yaw.sin(), 0.0, -yaw.cos()],
+                valid_samples: 2,
+                ..s1
+            };
+            let mut g = state();
+            tick_with_inputs(&mut g, 106_000, &s2, wins, 0.064);
+        }
+        latch_frame_for_view(0);
+        assert_eq!(resolve_eye_centers(axes, 40.0, 40.0, 0.0, 0.0), vrcam_gaze);
+
+        // Next frame in AER/mono (side == 0 without prior VRCAM) latches the newer live gaze immediately.
+        latch_frame_for_view(0);
+        let aer_gaze = resolve_eye_centers(axes, 40.0, 40.0, 0.0, 0.0);
+        assert!(aer_gaze[0].unwrap()[0] > vrcam_gaze[0].unwrap()[0] + 0.10);
+
+        // clear_frame_latch() (1-eye menu) and reset_tracking() both clear has_frame_latch.
+        clear_frame_latch();
+        assert!(!state().has_frame_latch);
+        latch_frame();
+        assert!(state().has_frame_latch);
+        set_enabled(false);
+        assert!(!state().has_frame_latch);
     }
 }

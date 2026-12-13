@@ -22,6 +22,8 @@ use crate::srw::{Guarded, SrwLock};
 const PROFILE_PATH: &CStr = c"/interaction_profiles/ext/eye_gaze_interaction";
 const GAZE_POSE_PATH: &CStr = c"/user/eyes_ext/input/gaze_ext/pose";
 const BOUND_RECHECK_INTERVAL_US: u64 = 2_000_000;
+/// Minimum interval between off-cycle live `xrLocateSpace` polls from render threads (2 ms).
+const MIN_LIVE_POLL_US: u64 = 2_000;
 
 #[cfg(not(test))]
 extern "system" {
@@ -86,8 +88,47 @@ mod test_xr_stubs {
     pub unsafe fn xrGetActionStatePose(_: xr::Session, _: *const xr::ActionStateGetInfo, _: *mut xr::ActionStatePose) -> xr::Result {
         xr::Result::ERROR_RUNTIME_FAILURE
     }
-    pub unsafe fn xrLocateSpace(_: xr::Space, _: xr::Space, _: xr::Time, _: *mut xr::SpaceLocation) -> xr::Result {
-        xr::Result::ERROR_RUNTIME_FAILURE
+    #[derive(Clone, Copy)]
+    pub struct MockLocate {
+        pub result: xr::Result,
+        pub orientation: xr::Quaternionf,
+        pub position: xr::Vector3f,
+        pub flags: xr::SpaceLocationFlags,
+        pub sample_time_ns: i64,
+    }
+    pub static MOCK_LOCATE: std::sync::Mutex<Option<MockLocate>> = std::sync::Mutex::new(None);
+    pub static MOCK_LOCATE_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static MOCK_LOCATE_TIMES: std::sync::Mutex<Vec<(i64, bool)>> = std::sync::Mutex::new(Vec::new());
+    pub static MOCK_LOCATE_SEQ: std::sync::Mutex<std::collections::VecDeque<MockLocate>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+
+    pub unsafe fn xrLocateSpace(_: xr::Space, _: xr::Space, time: xr::Time, loc: *mut xr::SpaceLocation) -> xr::Result {
+        MOCK_LOCATE_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let chained = !loc.is_null() && unsafe { !(*loc).next.is_null() };
+        MOCK_LOCATE_TIMES.lock().unwrap_or_else(|p| p.into_inner()).push((time.as_nanos(), chained));
+        let next = MOCK_LOCATE_SEQ.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+        let m = match next {
+            Some(m) => m,
+            None => match *MOCK_LOCATE.lock().unwrap_or_else(|p| p.into_inner()) {
+                Some(m) => m,
+                None => return xr::Result::ERROR_RUNTIME_FAILURE,
+            },
+        };
+        if !loc.is_null() {
+            // SAFETY: caller passed a valid SpaceLocation pointer (optionally chaining EyeGazeSampleTimeEXT).
+            unsafe {
+                (*loc).location_flags = m.flags;
+                (*loc).pose.orientation = m.orientation;
+                (*loc).pose.position = m.position;
+                if !(*loc).next.is_null() {
+                    let st = (*loc).next as *mut xr::EyeGazeSampleTimeEXT;
+                    if (*st).ty == xr::StructureType::EYE_GAZE_SAMPLE_TIME_EXT {
+                        (*st).time = xr::Time::from_nanos(m.sample_time_ns);
+                    }
+                }
+            }
+        }
+        m.result
     }
 }
 #[cfg(test)]
@@ -106,6 +147,8 @@ pub struct XrGazeSnapshot {
     pub test_active: bool,
     pub sample_seq: u64,
     pub sample_us: u64,
+    /// Hardware `XrEyeGazeSampleTimeEXT` timestamp in nanoseconds (`0` when unsupported/synthetic).
+    pub sample_time_ns: i64,
     pub origin: [f32; 3],
     pub dir: [f32; 3],
     pub valid_samples: u64,
@@ -123,6 +166,7 @@ static SNAPSHOT: Guarded<XrGazeSnapshot> = Guarded::new(XrGazeSnapshot {
     test_active: false,
     sample_seq: 0,
     sample_us: 0,
+    sample_time_ns: 0,
     origin: [0.0, 0.0, 0.0],
     dir: [0.0, 0.0, -1.0],
     valid_samples: 0,
@@ -130,6 +174,27 @@ static SNAPSHOT: Guarded<XrGazeSnapshot> = Guarded::new(XrGazeSnapshot {
 
 static ACTION_SET_HANDLE: AtomicU64 = AtomicU64::new(0);
 static RECHECK_BOUND: AtomicBool = AtomicBool::new(true);
+static LIVE_POLL_READY: AtomicBool = AtomicBool::new(false);
+static SYNCING_ACTIONS: AtomicBool = AtomicBool::new(false);
+static LAST_LOCATE_US: AtomicU64 = AtomicU64::new(0);
+static PUBLISHED_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard preventing render-thread `poll_latest_if_newer()` from overlapping `xrSyncActions` on `"eye_gaze"`.
+pub struct SyncActionsGuard;
+
+impl Drop for SyncActionsGuard {
+    fn drop(&mut self) {
+        SYNCING_ACTIONS.store(false, Ordering::Release);
+    }
+}
+
+/// Marks `xrSyncActions` in flight and drains any active render-thread `xrLocateSpace` before returning.
+pub fn begin_sync_actions() -> SyncActionsGuard {
+    SYNCING_ACTIONS.store(true, Ordering::Release);
+    // Drain any single in-flight render-thread `locate_gaze_locked` holding `STATE`.
+    drop(lock_state());
+    SyncActionsGuard
+}
 
 /// Test override mode: 0 = real OpenXR gaze; 1 = inject valid ray (tan_x, tan_y, -1); 2 = simulate blink/dropout.
 pub static TEST_MODE: AtomicI32 = AtomicI32::new(0);
@@ -153,10 +218,14 @@ struct EyeGazeState {
     last_bound_check_us: u64,
     locate_error_logged: bool,
     sample_time_unsupported: bool,
+    pose_active: bool,
+    last_display_time: i64,
+    last_display_time_us: u64,
     last_sample_time: i64,
     prev_test_mode: i32,
     sample_seq: u64,
     sample_us: u64,
+    sample_time_ns: i64,
     origin: [f32; 3],
     dir: [f32; 3],
     valid_samples: u64,
@@ -177,10 +246,14 @@ impl EyeGazeState {
             last_bound_check_us: 0,
             locate_error_logged: false,
             sample_time_unsupported: false,
+            pose_active: false,
+            last_display_time: 0,
+            last_display_time_us: 0,
             last_sample_time: 0,
             prev_test_mode: 0,
             sample_seq: 0,
             sample_us: 0,
+            sample_time_ns: 0,
             origin: [0.0, 0.0, 0.0],
             dir: [0.0, 0.0, -1.0],
             valid_samples: 0,
@@ -202,12 +275,16 @@ impl EyeGazeState {
             test_active: self.prev_test_mode != 0,
             sample_seq: self.sample_seq,
             sample_us: self.sample_us,
+            sample_time_ns: self.sample_time_ns,
             origin: self.origin,
             dir: self.dir,
             valid_samples: self.valid_samples,
         };
         let guard = SNAPSHOT_LOCK.lock();
         *SNAPSHOT.get(&guard) = snap;
+        // Publish `0` when the snapshot is invalid so `poll_latest_if_newer()` skips `SNAPSHOT_LOCK`
+        // during shutdown, session-stop, unlocated head, or dropout states.
+        PUBLISHED_SEQ.store(if sample_valid { self.sample_seq } else { 0 }, Ordering::Release);
     }
 }
 
@@ -368,8 +445,14 @@ pub fn on_session_created(session: u64) {
     RECHECK_BOUND.store(true, Ordering::Relaxed);
     st.locate_error_logged = false;
     st.sample_time_unsupported = false;
+    st.pose_active = false;
+    st.last_display_time = 0;
+    st.last_display_time_us = 0;
     st.last_sample_time = 0;
+    st.sample_time_ns = 0;
     st.prev_test_mode = 0;
+    LIVE_POLL_READY.store(false, Ordering::Release);
+    LAST_LOCATE_US.store(0, Ordering::Relaxed);
     if session == 0 || st.gaze_action == 0 {
         st.publish(false, false);
         return;
@@ -399,8 +482,14 @@ pub fn on_session_created(session: u64) {
 
 /// Resets transient sample validity when the OpenXR session stops.
 pub fn on_session_stopped() {
+    LIVE_POLL_READY.store(false, Ordering::Release);
+    LAST_LOCATE_US.store(0, Ordering::Relaxed);
     let mut st = lock_state();
+    st.pose_active = false;
+    st.last_display_time = 0;
+    st.last_display_time_us = 0;
     st.last_sample_time = 0;
+    st.sample_time_ns = 0;
     st.prev_test_mode = 0;
     st.publish(false, false);
 }
@@ -412,6 +501,8 @@ pub fn on_interaction_profile_changed() {
 
 /// Destroys `gaze_space` and clears session-scoped eye-gaze state before `xrDestroySession`.
 pub fn on_session_destroying() {
+    LIVE_POLL_READY.store(false, Ordering::Release);
+    LAST_LOCATE_US.store(0, Ordering::Relaxed);
     let mut st = lock_state();
     if st.gaze_space != 0 {
         // SAFETY: `gaze_space` was created by `xrCreateActionSpace` and is destroyed once before session teardown.
@@ -425,7 +516,11 @@ pub fn on_session_destroying() {
     RECHECK_BOUND.store(true, Ordering::Relaxed);
     st.locate_error_logged = false;
     st.sample_time_unsupported = false;
+    st.pose_active = false;
+    st.last_display_time = 0;
+    st.last_display_time_us = 0;
     st.last_sample_time = 0;
+    st.sample_time_ns = 0;
     st.prev_test_mode = 0;
     st.publish(false, false);
 }
@@ -453,6 +548,7 @@ pub fn shutdown() {
     st.prev_test_mode = 0;
     st.sample_seq = 0;
     st.sample_us = 0;
+    st.sample_time_ns = 0;
     st.origin = [0.0, 0.0, 0.0];
     st.dir = [0.0, 0.0, -1.0];
     st.valid_samples = 0;
@@ -464,7 +560,9 @@ pub fn note_unlocated() {
     if TEST_MODE.load(Ordering::Relaxed) != 0 {
         return;
     }
-    let st = lock_state();
+    LIVE_POLL_READY.store(false, Ordering::Release);
+    let mut st = lock_state();
+    st.pose_active = false;
     st.publish(false, false);
 }
 
@@ -484,6 +582,134 @@ fn qpc_now_us() -> u64 {
     whole.saturating_mul(1_000_000).saturating_add(rem.saturating_mul(1_000_000) / f as u64)
 }
 
+/// Locates `gaze_space` relative to `view_space` at `locate_time` while holding `STATE`.
+///
+/// Returns `Some((origin, dir, sample_time_ns, duplicate_sample))` when tracked orientation is valid
+/// (`sample_time_ns == 0` when `XrEyeGazeSampleTimeEXT` is unsupported or absent).
+fn locate_gaze_locked(
+    st: &mut EyeGazeState,
+    view_space: u64,
+    locate_time: i64,
+) -> Option<([f32; 3], [f32; 3], i64, bool)> {
+    if st.gaze_space == 0 || view_space == 0 || locate_time <= 0 {
+        return None;
+    }
+    // SAFETY: caller holds `STATE`, guaranteeing `st.gaze_space` (and `view_space` via teardown ordering) remain live.
+    unsafe {
+        let mut sample_time: xr::EyeGazeSampleTimeEXT = core::mem::zeroed();
+        sample_time.ty = xr::StructureType::EYE_GAZE_SAMPLE_TIME_EXT;
+        let mut loc: xr::SpaceLocation = core::mem::zeroed();
+        loc.ty = xr::StructureType::SPACE_LOCATION;
+        loc.next = if st.sample_time_unsupported {
+            core::ptr::null_mut()
+        } else {
+            (&raw mut sample_time).cast()
+        };
+        let gaze_space = xr::Space::from_raw(st.gaze_space);
+        let view_space = xr::Space::from_raw(view_space);
+        let mut effective_time = locate_time;
+        let mut loc_res = xrLocateSpace(gaze_space, view_space, xr::Time::from_nanos(effective_time), &mut loc);
+        // If an extrapolated time was rejected, fall back once to the XR thread's last predicted display time.
+        if loc_res == xr::Result::ERROR_TIME_INVALID && st.last_display_time > 0 && effective_time != st.last_display_time {
+            effective_time = st.last_display_time;
+            sample_time.time = xr::Time::from_nanos(0);
+            loc.location_flags = xr::SpaceLocationFlags::EMPTY;
+            loc_res = xrLocateSpace(gaze_space, view_space, xr::Time::from_nanos(effective_time), &mut loc);
+        }
+        if loc_res == xr::Result::ERROR_SESSION_LOST || loc_res == xr::Result::ERROR_INSTANCE_LOST {
+            st.pose_active = false;
+            LIVE_POLL_READY.store(false, Ordering::Release);
+            if !st.locate_error_logged {
+                st.locate_error_logged = true;
+                log!("[eye-gaze] xrLocateSpace failed (res={}); disabling live poll\n", loc_res.into_raw());
+            }
+            return None;
+        }
+        if loc_res.into_raw() < 0 && loc_res != xr::Result::ERROR_TIME_INVALID && !st.sample_time_unsupported {
+            let mut retry_loc: xr::SpaceLocation = core::mem::zeroed();
+            retry_loc.ty = xr::StructureType::SPACE_LOCATION;
+            let retry_res = xrLocateSpace(gaze_space, view_space, xr::Time::from_nanos(effective_time), &mut retry_loc);
+            if retry_res.into_raw() >= 0 {
+                st.sample_time_unsupported = true;
+                loc = retry_loc;
+                loc_res = retry_res;
+                log!("[eye-gaze] XrEyeGazeSampleTimeEXT unsupported; falling back to unchained xrLocateSpace\n");
+            }
+        }
+        if loc_res.into_raw() < 0 {
+            if !st.locate_error_logged {
+                st.locate_error_logged = true;
+                log!("[eye-gaze] xrLocateSpace failed (res={})\n", loc_res.into_raw());
+            }
+            return None;
+        }
+        let need_ori = xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::ORIENTATION_TRACKED;
+        if (loc.location_flags & need_ori) != need_ori {
+            return None;
+        }
+        let raw_q = loc.pose.orientation;
+        let q_len_sq = raw_q.x * raw_q.x + raw_q.y * raw_q.y + raw_q.z * raw_q.z + raw_q.w * raw_q.w;
+        if !q_len_sq.is_finite() || q_len_sq <= 1e-6 {
+            return None;
+        }
+        let inv_q = 1.0 / q_len_sq.sqrt();
+        let q = Quat {
+            x: raw_q.x * inv_q,
+            y: raw_q.y * inv_q,
+            z: raw_q.z * inv_q,
+            w: raw_q.w * inv_q,
+        };
+        let fwd = rotate_vector(q, Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+        let dir = normalize_dir([fwd.x, fwd.y, fwd.z])?;
+        let origin = if loc.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID)
+            && loc.pose.position.x.is_finite()
+            && loc.pose.position.y.is_finite()
+            && loc.pose.position.z.is_finite()
+        {
+            [loc.pose.position.x, loc.pose.position.y, loc.pose.position.z]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let mut sample_time_ns = 0i64;
+        let mut duplicate_sample = false;
+        if !st.sample_time_unsupported && sample_time.time.as_nanos() > 0 {
+            let t = sample_time.time.as_nanos();
+            sample_time_ns = t;
+            duplicate_sample = st.last_sample_time > 0 && t <= st.last_sample_time;
+            st.last_sample_time = st.last_sample_time.max(t);
+        }
+        Some((origin, dir, sample_time_ns, duplicate_sample))
+    }
+}
+
+fn apply_xr_sample_locked(
+    st: &mut EyeGazeState,
+    now_us: u64,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    sample_time_ns: i64,
+    duplicate_sample: bool,
+) {
+    st.sample_us = now_us;
+    if !duplicate_sample {
+        st.origin = origin;
+        st.dir = dir;
+        st.sample_time_ns = sample_time_ns;
+        st.sample_seq += 1;
+        st.valid_samples += 1;
+    }
+}
+fn dir_or_origin_changed(prev_origin: [f32; 3], prev_dir: [f32; 3], origin: [f32; 3], dir: [f32; 3]) -> bool {
+    let dot = prev_dir[0] * dir[0] + prev_dir[1] * dir[1] + prev_dir[2] * dir[2];
+    if dot < 0.999999 {
+        return true;
+    }
+    let dx = origin[0] - prev_origin[0];
+    let dy = origin[1] - prev_origin[1];
+    let dz = origin[2] - prev_origin[2];
+    (dx * dx + dy * dy + dz * dz) > 1e-8
+}
+
 /// Samples `XR_EXT_eye_gaze_interaction` after `xrSyncActions` on the XR frame thread and publishes a snapshot.
 pub fn sample_openxr(session: u64, view_space: u64, display_time: i64, sync_ok: bool) {
     sample_openxr_at(session, view_space, display_time, sync_ok, qpc_now_us());
@@ -498,12 +724,15 @@ fn sample_openxr_at(session: u64, view_space: u64, display_time: i64, sync_ok: b
     st.prev_test_mode = test_mode;
 
     if test_mode != 0 {
+        LIVE_POLL_READY.store(false, Ordering::Release);
+        st.pose_active = false;
         if test_mode == 1 {
             let tan_x = f32::from_bits(TEST_TAN_X.load(Ordering::Relaxed));
             let tan_y = f32::from_bits(TEST_TAN_Y.load(Ordering::Relaxed));
             st.origin = [0.0, 0.0, 0.0];
             st.dir = normalize_dir([tan_x, tan_y, -1.0]).unwrap_or([0.0, 0.0, -1.0]);
             st.sample_us = now_us;
+            st.sample_time_ns = 0;
             st.sample_seq += 1;
             st.valid_samples += 1;
             st.publish(true, false);
@@ -514,6 +743,8 @@ fn sample_openxr_at(session: u64, view_space: u64, display_time: i64, sync_ok: b
     }
 
     if !st.extension_enabled || st.gaze_space == 0 || view_space == 0 {
+        LIVE_POLL_READY.store(false, Ordering::Release);
+        st.pose_active = false;
         st.publish(false, false);
         return;
     }
@@ -522,6 +753,8 @@ fn sample_openxr_at(session: u64, view_space: u64, display_time: i64, sync_ok: b
     let mut duplicate_sample = false;
     let mut sample_origin = [0.0f32; 3];
     let mut sample_dir = [0.0f32, 0.0, -1.0];
+    let mut sample_time_ns = 0i64;
+    let mut live_poll_ready = false;
 
     if crate::events::session_state() == xr::SessionState::FOCUSED
         && sync_ok
@@ -559,7 +792,7 @@ fn sample_openxr_at(session: u64, view_space: u64, display_time: i64, sync_ok: b
         }
 
         // SAFETY: OpenXR calls with live session/action/space handles and valid `ty` tags.
-        unsafe {
+        let pose_active = unsafe {
             let get_info = xr::ActionStateGetInfo {
                 ty: xr::StructureType::ACTION_STATE_GET_INFO,
                 next: core::ptr::null(),
@@ -569,94 +802,126 @@ fn sample_openxr_at(session: u64, view_space: u64, display_time: i64, sync_ok: b
             let mut pose_state: xr::ActionStatePose = core::mem::zeroed();
             pose_state.ty = xr::StructureType::ACTION_STATE_POSE;
             let pose_res = xrGetActionStatePose(xr_session, &get_info, &mut pose_state);
-            let pose_active = pose_res.into_raw() >= 0 && pose_state.is_active != xr::FALSE;
-            if pose_active {
+            pose_res.into_raw() >= 0 && pose_state.is_active != xr::FALSE
+        };
+        if pose_active {
+            st.bound_any = true;
+        }
+        if display_time > 0 {
+            st.last_display_time = display_time;
+            st.last_display_time_us = now_us;
+        }
+        if (pose_active || st.bound_any || st.system_supported) && display_time > 0 {
+            LAST_LOCATE_US.fetch_max(now_us, Ordering::Relaxed);
+            if let Some((origin, dir, hw_time_ns, dup)) = locate_gaze_locked(&mut st, view_space, display_time) {
+                sample_origin = origin;
+                sample_dir = dir;
+                sample_time_ns = hw_time_ns;
+                sample_valid = true;
+                duplicate_sample = dup;
                 st.bound_any = true;
             }
-            if (pose_active || st.bound_any || st.system_supported) && display_time > 0 {
-                let mut sample_time: xr::EyeGazeSampleTimeEXT = core::mem::zeroed();
-                sample_time.ty = xr::StructureType::EYE_GAZE_SAMPLE_TIME_EXT;
-                let mut loc: xr::SpaceLocation = core::mem::zeroed();
-                loc.ty = xr::StructureType::SPACE_LOCATION;
-                loc.next = if st.sample_time_unsupported {
-                    core::ptr::null_mut()
-                } else {
-                    (&raw mut sample_time).cast()
-                };
-                let gaze_space = xr::Space::from_raw(st.gaze_space);
-                let view_space = xr::Space::from_raw(view_space);
-                let locate_time = xr::Time::from_nanos(display_time);
-                let mut loc_res = xrLocateSpace(gaze_space, view_space, locate_time, &mut loc);
-                if loc_res.into_raw() < 0 && !st.sample_time_unsupported {
-                    let mut retry_loc: xr::SpaceLocation = core::mem::zeroed();
-                    retry_loc.ty = xr::StructureType::SPACE_LOCATION;
-                    let retry_res = xrLocateSpace(gaze_space, view_space, locate_time, &mut retry_loc);
-                    if retry_res.into_raw() >= 0 {
-                        st.sample_time_unsupported = true;
-                        loc = retry_loc;
-                        loc_res = retry_res;
-                        log!("[eye-gaze] XrEyeGazeSampleTimeEXT unsupported; falling back to unchained xrLocateSpace\n");
-                    }
-                }
-                if loc_res.into_raw() >= 0 {
-                    let need_ori = xr::SpaceLocationFlags::ORIENTATION_VALID
-                        | xr::SpaceLocationFlags::ORIENTATION_TRACKED;
-                    if (loc.location_flags & need_ori) == need_ori {
-                        let raw_q = loc.pose.orientation;
-                        let q_len_sq = raw_q.x * raw_q.x
-                            + raw_q.y * raw_q.y
-                            + raw_q.z * raw_q.z
-                            + raw_q.w * raw_q.w;
-                        if q_len_sq.is_finite() && q_len_sq > 1e-6 {
-                            let inv_q = 1.0 / q_len_sq.sqrt();
-                            let q = Quat {
-                                x: raw_q.x * inv_q,
-                                y: raw_q.y * inv_q,
-                                z: raw_q.z * inv_q,
-                                w: raw_q.w * inv_q,
-                            };
-                            let fwd = rotate_vector(q, Vec3 { x: 0.0, y: 0.0, z: -1.0 });
-                            if let Some(dir) = normalize_dir([fwd.x, fwd.y, fwd.z]) {
-                                sample_dir = dir;
-                                if loc.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID)
-                                    && loc.pose.position.x.is_finite()
-                                    && loc.pose.position.y.is_finite()
-                                    && loc.pose.position.z.is_finite()
-                                {
-                                    sample_origin = [
-                                        loc.pose.position.x,
-                                        loc.pose.position.y,
-                                        loc.pose.position.z,
-                                    ];
-                                }
-                                sample_valid = true;
-                                st.bound_any = true;
-                                if !st.sample_time_unsupported && sample_time.time.as_nanos() > 0 {
-                                    let t = sample_time.time.as_nanos();
-                                    duplicate_sample = st.last_sample_time > 0 && t == st.last_sample_time;
-                                    st.last_sample_time = t;
-                                }
-                            }
-                        }
-                    }
-                } else if !st.locate_error_logged {
-                    st.locate_error_logged = true;
-                    log!("[eye-gaze] xrLocateSpace failed (res={})\n", loc_res.into_raw());
-                }
-            }
+            live_poll_ready = pose_active || sample_valid;
         }
     }
 
+    st.pose_active = live_poll_ready;
+    LIVE_POLL_READY.store(live_poll_ready, Ordering::Release);
     if sample_valid {
-        st.origin = sample_origin;
-        st.dir = sample_dir;
-        st.sample_us = now_us;
-        if !duplicate_sample {
-            st.sample_seq += 1;
-            st.valid_samples += 1;
-        }
+        apply_xr_sample_locked(&mut st, now_us, sample_origin, sample_dir, sample_time_ns, duplicate_sample);
     }
     st.publish(sample_valid, duplicate_sample);
+}
+
+/// Fast-path live poll for frame-start latching: returns `None` without calling QPC or locking `SNAPSHOT`
+/// when eye gaze is inactive/unsupported or when `PUBLISHED_SEQ <= last_consumed_seq`. When live polling is
+/// active, checks QPC against the 2 ms throttle and issues a non-blocking `xrLocateSpace` when due.
+pub fn poll_latest_if_newer(last_consumed_seq: u64) -> Option<XrGazeSnapshot> {
+    if TEST_MODE.load(Ordering::Relaxed) != 0
+        || !LIVE_POLL_READY.load(Ordering::Acquire)
+        || SYNCING_ACTIONS.load(Ordering::Acquire)
+    {
+        return (PUBLISHED_SEQ.load(Ordering::Acquire) > last_consumed_seq).then(snapshot);
+    }
+    let now_us = qpc_now_us();
+    let last = LAST_LOCATE_US.load(Ordering::Relaxed);
+    if last != 0 && now_us.saturating_sub(last) < MIN_LIVE_POLL_US {
+        return (PUBLISHED_SEQ.load(Ordering::Acquire) > last_consumed_seq).then(snapshot);
+    }
+    poll_latest_at_inner(now_us, None);
+    (PUBLISHED_SEQ.load(Ordering::Acquire) > last_consumed_seq).then(snapshot)
+}
+
+#[cfg(test)]
+fn poll_latest_at(now_us: u64, override_space_time: Option<(u64, i64)>) -> XrGazeSnapshot {
+    poll_latest_at_inner(now_us, override_space_time);
+    snapshot()
+}
+
+fn poll_latest_at_inner(now_us: u64, override_space_time: Option<(u64, i64)>) {
+    if TEST_MODE.load(Ordering::Relaxed) != 0
+        || !LIVE_POLL_READY.load(Ordering::Acquire)
+        || SYNCING_ACTIONS.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let last = LAST_LOCATE_US.load(Ordering::Relaxed);
+    if last != 0 && now_us.saturating_sub(last) < MIN_LIVE_POLL_US {
+        return;
+    }
+    let Ok(mut st) = STATE.try_lock() else {
+        return;
+    };
+    if TEST_MODE.load(Ordering::Relaxed) != 0
+        || SYNCING_ACTIONS.load(Ordering::Acquire)
+        || !st.extension_enabled
+        || st.gaze_space == 0
+        || !st.pose_active
+    {
+        return;
+    }
+    let last = LAST_LOCATE_US.load(Ordering::Relaxed);
+    if last != 0 && now_us.saturating_sub(last) < MIN_LIVE_POLL_US {
+        return;
+    }
+    let (view_space, locate_time) = match override_space_time {
+        Some(pair) => pair,
+        None => {
+            if crate::events::session_state() != xr::SessionState::FOCUSED || !crate::events::session_running() {
+                return;
+            }
+            let view_space = crate::frame::VIEW_SPACE.load(Ordering::Acquire);
+            // Advance from the XR frame thread's last predicted display time by bounded wall-clock elapsed time
+            // (<= 16 ms) rather than multi-frame pipeline-predicted HMD aim time.
+            let locate_time = if st.last_display_time > 0 {
+                let elapsed_us = now_us.saturating_sub(st.last_display_time_us).min(16_000);
+                st.last_display_time.saturating_add((elapsed_us as i64) * 1_000)
+            } else {
+                0
+            };
+            (view_space, locate_time)
+        }
+    };
+    if view_space == 0 || locate_time <= 0 {
+        return;
+    }
+    LAST_LOCATE_US.fetch_max(now_us, Ordering::Relaxed);
+    if let Some((origin, dir, sample_time_ns, duplicate)) = locate_gaze_locked(&mut st, view_space, locate_time) {
+        let is_newer = if sample_time_ns > 0 {
+            !duplicate
+        } else {
+            st.valid_samples == 0 || dir_or_origin_changed(st.origin, st.dir, origin, dir)
+        };
+        if is_newer {
+            st.origin = origin;
+            st.dir = dir;
+            st.sample_us = now_us;
+            st.sample_time_ns = sample_time_ns;
+            st.sample_seq += 1;
+            st.valid_samples += 1;
+            st.publish(true, false);
+        }
+    }
 }
 
 /// Reads the latest published OpenXR eye-gaze snapshot.
@@ -673,7 +938,11 @@ mod tests {
 
     fn reset_all() {
         set_test_gaze(0, 0.0, 0.0);
+        SYNCING_ACTIONS.store(false, Ordering::Release);
         shutdown();
+        let mut st = lock_state();
+        st.sample_seq = 0;
+        st.publish(false, false);
     }
 
     #[test]
@@ -794,5 +1063,273 @@ mod tests {
         assert!(normalize_dir([0.0, f32::INFINITY, -1.0]).is_none());
         let ok = normalize_dir([0.0, 3.0, -4.0]).unwrap();
         assert!((ok[1] - 0.6).abs() < 1e-6 && (ok[2] + 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn poll_latest_throttles_deduplicates_and_fast_forwards_new_samples() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_all();
+        test_xr_stubs::MOCK_LOCATE_CALLS.store(0, Ordering::Relaxed);
+        *test_xr_stubs::MOCK_LOCATE.lock().unwrap() = None;
+
+        // Seed an active gaze session with one XR-cycle sample at t=10_000 us.
+        {
+            let mut st = lock_state();
+            st.extension_enabled = true;
+            st.instance_ready = true;
+            st.system_supported = true;
+            st.bound_any = true;
+            st.gaze_space = 0x1234;
+            st.pose_active = true;
+            st.last_display_time = 50_000_000;
+            st.last_sample_time = 40_000_000;
+            st.sample_seq = 1;
+            st.valid_samples = 1;
+            st.sample_us = 10_000;
+            st.dir = [0.0, 0.0, -1.0];
+            st.publish(true, false);
+        }
+        LIVE_POLL_READY.store(true, Ordering::Release);
+        LAST_LOCATE_US.store(10_000, Ordering::Relaxed);
+
+        let yaw10_rad = 10.0_f32.to_radians();
+        let q_yaw10 = xr::Quaternionf {
+            x: 0.0,
+            y: -(yaw10_rad * 0.5).sin(), // rotate -Z toward +X
+            z: 0.0,
+            w: (yaw10_rad * 0.5).cos(),
+        };
+        let valid_flags = xr::SpaceLocationFlags::ORIENTATION_VALID
+            | xr::SpaceLocationFlags::ORIENTATION_TRACKED
+            | xr::SpaceLocationFlags::POSITION_VALID;
+
+        // Within 2 ms throttle window -> zero OpenXR calls.
+        *test_xr_stubs::MOCK_LOCATE.lock().unwrap() = Some(test_xr_stubs::MockLocate {
+            result: xr::Result::SUCCESS,
+            orientation: q_yaw10,
+            position: xr::Vector3f { x: 0.0, y: 0.0, z: 0.0 },
+            flags: valid_flags,
+            sample_time_ns: 45_000_000,
+        });
+        let throttled = poll_latest_at(11_500, Some((0x5678, 55_000_000)));
+        assert_eq!(test_xr_stubs::MOCK_LOCATE_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(throttled.sample_seq, 1);
+
+        // Past 2 ms throttle with newer hardware sample_time -> publishes immediately!
+        let fresh = poll_latest_at(12_500, Some((0x5678, 55_000_000)));
+        assert_eq!(test_xr_stubs::MOCK_LOCATE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(fresh.sample_seq, 2);
+        assert_eq!(fresh.valid_samples, 2);
+        assert_eq!(fresh.sample_us, 12_500);
+        assert!(!fresh.duplicate_sample);
+        assert!(fresh.dir[0] > 0.15, "expected +X yaw: {:?}", fresh.dir);
+
+        // Same hardware sample_time again -> does NOT bump sample_seq or sample_us.
+        let dup = poll_latest_at(16_000, Some((0x5678, 60_000_000)));
+        assert_eq!(test_xr_stubs::MOCK_LOCATE_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(dup.sample_seq, 2);
+        assert_eq!(dup.sample_us, 12_500);
+
+        // Transient blink (untracked flags) during mid-frame poll does NOT stomp valid snapshot.
+        *test_xr_stubs::MOCK_LOCATE.lock().unwrap() = Some(test_xr_stubs::MockLocate {
+            result: xr::Result::SUCCESS,
+            orientation: q_yaw10,
+            position: xr::Vector3f { x: 0.0, y: 0.0, z: 0.0 },
+            flags: xr::SpaceLocationFlags::EMPTY,
+            sample_time_ns: 50_000_000,
+        });
+        let blink_poll = poll_latest_at(20_000, Some((0x5678, 65_000_000)));
+        assert!(blink_poll.sample_valid);
+        assert_eq!(blink_poll.sample_seq, 2);
+
+        // Contended STATE lock -> try_lock returns cached snapshot without blocking or calling xrLocateSpace.
+        {
+            let _held = lock_state();
+            let contended = poll_latest_at(25_000, Some((0x5678, 70_000_000)));
+            assert_eq!(contended.sample_seq, 2);
+            assert_eq!(test_xr_stubs::MOCK_LOCATE_CALLS.load(Ordering::Relaxed), 3);
+        }
+
+        // Teardown disables live polling cleanly.
+        *test_xr_stubs::MOCK_LOCATE.lock().unwrap() = None;
+        on_session_destroying();
+        assert!(!LIVE_POLL_READY.load(Ordering::Acquire));
+        reset_all();
+    }
+
+    #[test]
+    fn poll_latest_guards_sync_actions_backward_time_and_session_lost() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_all();
+        test_xr_stubs::MOCK_LOCATE_CALLS.store(0, Ordering::Relaxed);
+
+        {
+            let mut st = lock_state();
+            st.extension_enabled = true;
+            st.instance_ready = true;
+            st.system_supported = true;
+            st.bound_any = true;
+            st.gaze_space = 0x1234;
+            st.pose_active = true;
+            st.last_display_time = 50_000_000;
+            st.last_display_time_us = 10_000;
+            st.last_sample_time = 45_000_000;
+            st.sample_seq = 5;
+            st.valid_samples = 5;
+            st.sample_us = 10_000;
+            st.publish(true, false);
+        }
+        LIVE_POLL_READY.store(true, Ordering::Release);
+        LAST_LOCATE_US.store(10_000, Ordering::Relaxed);
+
+        let valid_flags = xr::SpaceLocationFlags::ORIENTATION_VALID
+            | xr::SpaceLocationFlags::ORIENTATION_TRACKED
+            | xr::SpaceLocationFlags::POSITION_VALID;
+        *test_xr_stubs::MOCK_LOCATE.lock().unwrap() = Some(test_xr_stubs::MockLocate {
+            result: xr::Result::SUCCESS,
+            orientation: xr::Quaternionf { x: 0.0, y: -0.05, z: 0.0, w: 0.9987492 },
+            position: xr::Vector3f { x: 0.0, y: 0.0, z: 0.0 },
+            flags: valid_flags,
+            sample_time_ns: 40_000_000,
+        });
+
+        // now_us < LAST_LOCATE_US still throttles (zero OpenXR calls, no backward overwrite).
+        let back = poll_latest_at(9_500, Some((0x5678, 55_000_000)));
+        assert_eq!(test_xr_stubs::MOCK_LOCATE_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(back.sample_seq, 5);
+        assert_eq!(LAST_LOCATE_US.load(Ordering::Relaxed), 10_000);
+
+        // SYNCING_ACTIONS active -> skips xrLocateSpace without blocking.
+        {
+            let _sync = begin_sync_actions();
+            let during_sync = poll_latest_at(15_000, Some((0x5678, 55_000_000)));
+            assert_eq!(test_xr_stubs::MOCK_LOCATE_CALLS.load(Ordering::Relaxed), 0);
+            assert_eq!(during_sync.sample_seq, 5);
+        }
+
+        // Backward hardware sample_time (40M < 45M) is treated as duplicate and never rewinds last_sample_time.
+        let older_hw = poll_latest_at(15_000, Some((0x5678, 55_000_000)));
+        assert_eq!(test_xr_stubs::MOCK_LOCATE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(older_hw.sample_seq, 5);
+        assert_eq!(lock_state().last_sample_time, 45_000_000);
+
+        // XR_ERROR_SESSION_LOST trips circuit-breaker cleanly (single call, no unchained retry, disables LIVE_POLL_READY).
+        *test_xr_stubs::MOCK_LOCATE.lock().unwrap() = Some(test_xr_stubs::MockLocate {
+            result: xr::Result::ERROR_SESSION_LOST,
+            orientation: xr::Quaternionf { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            position: xr::Vector3f { x: 0.0, y: 0.0, z: 0.0 },
+            flags: xr::SpaceLocationFlags::EMPTY,
+            sample_time_ns: 0,
+        });
+        let _ = poll_latest_at(20_000, Some((0x5678, 60_000_000)));
+        assert_eq!(test_xr_stubs::MOCK_LOCATE_CALLS.load(Ordering::Relaxed), 2);
+        assert!(!LIVE_POLL_READY.load(Ordering::Acquire));
+
+        // Once LIVE_POLL_READY is false, poll_latest_if_newer returns None without touching xrLocateSpace.
+        assert!(poll_latest_if_newer(5).is_none());
+        assert_eq!(test_xr_stubs::MOCK_LOCATE_CALLS.load(Ordering::Relaxed), 2);
+
+        // After shutdown(), PUBLISHED_SEQ resets to 0 so poll_latest_if_newer(0) stays None.
+        shutdown();
+        assert_eq!(PUBLISHED_SEQ.load(Ordering::Acquire), 0);
+        assert!(poll_latest_if_newer(0).is_none());
+
+        *test_xr_stubs::MOCK_LOCATE.lock().unwrap() = None;
+        reset_all();
+    }
+
+    #[test]
+    fn duplicate_older_hw_sample_never_rewinds_published_ray_and_time_invalid_uses_fallback() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_all();
+        test_xr_stubs::MOCK_LOCATE_CALLS.store(0, Ordering::Relaxed);
+
+        let yaw12 = 12.0_f32.to_radians();
+        let newer_dir = [yaw12.sin(), 0.0, -yaw12.cos()];
+        let valid_flags = xr::SpaceLocationFlags::ORIENTATION_VALID
+            | xr::SpaceLocationFlags::ORIENTATION_TRACKED
+            | xr::SpaceLocationFlags::POSITION_VALID;
+        {
+            let mut st = lock_state();
+            st.extension_enabled = true;
+            st.instance_ready = true;
+            st.system_supported = true;
+            st.bound_any = true;
+            st.gaze_space = 0x1234;
+            st.gaze_action = 0x2345;
+            st.pose_active = true;
+            st.last_display_time = 50_000_000;
+            st.last_sample_time = 48_000_000;
+            st.sample_seq = 9;
+            st.valid_samples = 9;
+            st.sample_us = 10_000;
+            st.origin = [0.02, 0.0, 0.0];
+            st.dir = newer_dir;
+            st.publish(true, false);
+        }
+        // Duplicate / older hardware timestamp (45M < 48M) via locate_gaze_locked sets duplicate_sample=true;
+        // verify published ray is NOT rewound to the older straight-ahead pose.
+        *test_xr_stubs::MOCK_LOCATE.lock().unwrap() = Some(test_xr_stubs::MockLocate {
+            result: xr::Result::SUCCESS,
+            orientation: xr::Quaternionf { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            position: xr::Vector3f { x: 0.0, y: 0.0, z: 0.0 },
+            flags: valid_flags,
+            sample_time_ns: 45_000_000,
+        });
+        {
+            let mut st = lock_state();
+            let (origin, dir, hw_ns, dup) = locate_gaze_locked(&mut st, 0x5678, 55_000_000).unwrap();
+            assert!(dup);
+            apply_xr_sample_locked(&mut st, 15_000, origin, dir, hw_ns, dup);
+            st.publish(true, dup);
+        }
+        let s = snapshot();
+        assert_eq!(s.dir, newer_dir);
+        assert_eq!(s.origin, [0.02, 0.0, 0.0]);
+        assert_eq!(s.sample_seq, 9);
+
+        // Verify ERROR_TIME_INVALID falls back to st.last_display_time, and if that returns an unsupported-chain
+        // error, the unchained retry ALSO uses st.last_display_time (never the rejected extrapolated locate_time).
+        test_xr_stubs::MOCK_LOCATE_CALLS.store(0, Ordering::Relaxed);
+        test_xr_stubs::MOCK_LOCATE_TIMES.lock().unwrap().clear();
+        {
+            let mut seq = test_xr_stubs::MOCK_LOCATE_SEQ.lock().unwrap();
+            seq.clear();
+            seq.push_back(test_xr_stubs::MockLocate {
+                result: xr::Result::ERROR_TIME_INVALID,
+                orientation: xr::Quaternionf { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+                position: xr::Vector3f { x: 0.0, y: 0.0, z: 0.0 },
+                flags: xr::SpaceLocationFlags::EMPTY,
+                sample_time_ns: 0,
+            });
+            seq.push_back(test_xr_stubs::MockLocate {
+                result: xr::Result::ERROR_VALIDATION_FAILURE,
+                orientation: xr::Quaternionf { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+                position: xr::Vector3f { x: 0.0, y: 0.0, z: 0.0 },
+                flags: xr::SpaceLocationFlags::EMPTY,
+                sample_time_ns: 0,
+            });
+            seq.push_back(test_xr_stubs::MockLocate {
+                result: xr::Result::SUCCESS,
+                orientation: xr::Quaternionf { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+                position: xr::Vector3f { x: 0.0, y: 0.0, z: 0.0 },
+                flags: valid_flags,
+                sample_time_ns: 0,
+            });
+        }
+        {
+            let mut st = lock_state();
+            assert!(locate_gaze_locked(&mut st, 0x5678, 60_000_000).is_some());
+            assert!(st.sample_time_unsupported);
+            assert_eq!(
+                *test_xr_stubs::MOCK_LOCATE_TIMES.lock().unwrap(),
+                vec![(60_000_000, true), (50_000_000, true), (50_000_000, false)]
+            );
+        }
+
+        test_xr_stubs::MOCK_LOCATE_SEQ.lock().unwrap().clear();
+        test_xr_stubs::MOCK_LOCATE_TIMES.lock().unwrap().clear();
+        *test_xr_stubs::MOCK_LOCATE.lock().unwrap() = None;
+        reset_all();
     }
 }
