@@ -211,6 +211,51 @@ pub unsafe extern "C" fn cvr_xr_end_session(session: u64) {
 extern "system" {
     fn xrGetCurrentInteractionProfile(session: xr::Session, top: xr::Path, profile: *mut xr::InteractionProfileState) -> xr::Result;
     fn xrPathToString(instance: xr::Instance, path: xr::Path, capacity: u32, count: *mut u32, buffer: *mut core::ffi::c_char) -> xr::Result;
+    fn xrEnumerateBoundSourcesForAction(session: xr::Session, info: *const xr::BoundSourcesForActionEnumerateInfo,
+        capacity: u32, count: *mut u32, sources: *mut xr::Path) -> xr::Result;
+}
+/// The hands with a physical input bound to the grip action, for the driving rumble's grip gate
+/// (cvr_settings::haptic_route::grip_bound). Some profiles bind none (the Vive wand, Windows MR, the simple
+/// controller), and a hand that cannot squeeze can never hold the wheel. Unknown reads as unbound.
+///
+/// # Safety
+/// The live instance and session.
+#[cfg(not(test))]
+unsafe fn read_grip_bindings(instance: xr::Instance, session: xr::Session) {
+    let grip = crate::actions::actions().grip;
+    let mut mask = 0u32;
+    if grip != 0 {
+        let info = xr::BoundSourcesForActionEnumerateInfo {
+            ty: xr::StructureType::BOUND_SOURCES_FOR_ACTION_ENUMERATE_INFO,
+            next: core::ptr::null(),
+            action: xr::Action::from_raw(grip),
+        };
+        let mut paths = [xr::Path::NULL; 16];
+        let mut count = 0u32;
+        // SAFETY (whole block): the live session and instance; buffers of the sizes passed.
+        unsafe {
+            if xrEnumerateBoundSourcesForAction(session, &info, paths.len() as u32, &mut count, paths.as_mut_ptr()).into_raw() >= 0 {
+                for path in &paths[..(count as usize).min(paths.len())] {
+                    let mut buffer = [0 as core::ffi::c_char; 256];
+                    let mut size = 0u32;
+                    if xrPathToString(instance, *path, buffer.len() as u32, &mut size, buffer.as_mut_ptr()).into_raw() >= 0 {
+                        let name = core::ffi::CStr::from_ptr(buffer.as_ptr()).to_bytes();
+                        if name.starts_with(b"/user/hand/left/") {
+                            mask |= 1;
+                        } else if name.starts_with(b"/user/hand/right/") {
+                            mask |= 2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cvr_settings::haptic_route::set_grip_bound(mask);
+    log!(
+        "OpenXRManager[Input]: grip bound left={} right={} (driving rumble grip gate applies only to a bound hand)\n",
+        mask & 1 != 0,
+        mask & 2 != 0
+    );
 }
 #[cfg(not(test))]
 extern "C" {
@@ -322,6 +367,7 @@ pub unsafe extern "C" fn cvr_xr_poll_events(instance: u64, session: u64) {
                 // profile reported for input reports (main's 0.2.4).
                 if session != 0 {
                     log_interaction_profiles(instance, xr::Session::from_raw(session));
+                    read_grip_bindings(instance, xr::Session::from_raw(session));
                 }
             } else if event.ty == xr::StructureType::EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING {
                 let changed = &*(&event as *const xr::EventDataBuffer as *const xr::EventDataReferenceSpaceChangePending);

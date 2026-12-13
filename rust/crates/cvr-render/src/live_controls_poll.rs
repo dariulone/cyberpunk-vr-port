@@ -922,8 +922,8 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
     if cvr_settings::live_controls::migrate_defaults(v) {
         SUBMIT_CHAIN_REV_WRITE.store(true, Relaxed);
         log(&format!(
-            "Live controls: xr_submit_chain_rev {} -> {SUBMIT_CHAIN_REV}: xr_submit_chain=1, xr_defer_present=0, xr_nvidia_reflex={}, xr_physical_crouch_depth={:.3}.\n",
-            v.xrSubmitChainRev, v.nvidiaReflex, v.xrPhysicalCrouchDepth
+            "Live controls: xr_submit_chain_rev {} -> {SUBMIT_CHAIN_REV}: xr_submit_chain={}, xr_defer_present={}, xr_nvidia_reflex={}, xr_physical_crouch_depth={:.3}, xr_vehicle_audio_require_grip=1.\n",
+            v.xrSubmitChainRev, v.xrSubmitChain, v.xrDeferPresent, v.nvidiaReflex, v.xrPhysicalCrouchDepth
         ));
     }
     // SAFETY: the C++ half's int.

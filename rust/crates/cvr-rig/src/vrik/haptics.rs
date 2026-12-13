@@ -355,7 +355,8 @@ pub unsafe extern "C" fn cvr_haptics_tick() {
                     3 => vehicle[1],
                     _ => vehicle[h],
                 };
-                let amplitude = if haptic_route::vehicle_audio_require_grip() && !held { 0.0 } else { (audio * gain).min(1.0) };
+                let gated = haptic_route::vehicle_grip_gate(h, cvr_settings::lc!(xrWheelGrab) != 0);
+                let amplitude = if gated && !held { 0.0 } else { (audio * gain).min(1.0) };
                 // The bridge's v1 mailbox delivers one hand per frame: cover two frames even at 30 FPS rather than
                 // alternate silent gaps.
                 if amplitude > 0.01 {

@@ -135,7 +135,7 @@ struct LiveControlsUiState {
     float xrOpenXrHapticGain = 1.25f;
     float xrOpenXrVehicleHapticGain = 0.0f;  // driving rumble is opt-in (it follows all output audio)
     int xrVehicleAudioChannels = 0;
-    bool xrVehicleAudioRequireGrip = false;
+    bool xrVehicleAudioRequireGrip = true;
     int xrHaptics = 1;        // controller vibration (Runtimes/Haptics.cpp)
     float xrHapticScale = 1.0f;
     // Cutscene VRIK suspend (PR #40). The minimum GameplayTier at which the plugin fully suspends

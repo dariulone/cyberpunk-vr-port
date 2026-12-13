@@ -70,7 +70,12 @@ static LEGACY_GAIN: AtomicU32 = AtomicU32::new(0x3FA0_0000); // 1.25
 /// Off by default: the loopback hears all output audio, the car radio included.
 static VEHICLE_GAIN: AtomicU32 = AtomicU32::new(0);
 static VEHICLE_CHANNELS: AtomicI32 = AtomicI32::new(1);
-static VEHICLE_REQUIRE_GRIP: AtomicBool = AtomicBool::new(false);
+/// On by default: a hand off the wheel or the handlebars gets no road rumble (riding hands-free is allowed).
+static VEHICLE_REQUIRE_GRIP: AtomicBool = AtomicBool::new(true);
+/// The hands whose controller has the grip action bound (bit 0 left, bit 1 right), read when the runtime assigns an
+/// interaction profile. Without a bound grip a hand can never take the wheel, so the grip gate is not applied to it.
+/// 0 until known: the gate stays off rather than muting the rumble on a guess.
+static GRIP_BOUND: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_legacy_gain(gain: f32) {
     LEGACY_GAIN.store(safe_gain(gain, 1.25).to_bits(), Relaxed);
@@ -95,6 +100,17 @@ pub fn set_vehicle_audio_require_grip(enabled: bool) {
 }
 pub fn vehicle_audio_require_grip() -> bool {
     VEHICLE_REQUIRE_GRIP.load(Relaxed)
+}
+pub fn set_grip_bound(mask: u32) {
+    GRIP_BOUND.store(mask & 3, Relaxed);
+}
+pub fn grip_bound(hand: usize) -> bool {
+    hand < 2 && GRIP_BOUND.load(Relaxed) & (1 << hand) != 0
+}
+/// Whether this hand's road rumble waits for it to hold the wheel: the setting, wheel grabbing switched on, and a grip
+/// the hand can actually squeeze.
+pub fn vehicle_grip_gate(hand: usize, wheel_grab_enabled: bool) -> bool {
+    vehicle_audio_require_grip() && wheel_grab_enabled && grip_bound(hand)
 }
 
 /// The vehicle audio's per-hand levels (0..1) and when they came (GetTickCount64, 0: none): written by the loopback
