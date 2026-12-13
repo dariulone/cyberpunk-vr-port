@@ -7,6 +7,7 @@
 //! the trunk and legs: clothes and flesh stand further off a bone than its ragdoll does. One person's slots are read per
 //! frame, in turn (the nearest every frame); without that component, three capsules from the feet up.
 use super::{entity_hash, len, qrot, slot_transform, world_fwd, world_pos, State, Q, V3};
+use cvr_physhands::people_touch;
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::Handle;
 use std::cell::RefCell;
@@ -54,6 +55,8 @@ pub(super) struct HairChains {
 pub(super) struct NpcRec {
     pub e: Handle,
     pub uid: i32,
+    /// their EntityID hash (the key they are kept by)
+    pub id: u64,
     /// how many slots answered at the last read
     pub n: usize,
     pub kind: Option<String>,
@@ -115,6 +118,8 @@ pub(super) struct People {
     pub drawn_on: bool,
     // npcSend's own: the person and the place counted, the part and the grasp of what is sent next
     uid: i32,
+    entity: u64,
+    places: Places,
     part: usize,
     kind: i32,
     grip: i32,
@@ -140,6 +145,8 @@ impl People {
             drawn: Vec::new(),
             drawn_on: false,
             uid: 0,
+            entity: 0,
+            places: Places::Fallback,
             part: 0,
             kind: 0,
             grip: 0,
@@ -185,6 +192,7 @@ fn refresh(s: &mut State) {
                 Rc::new(RefCell::new(NpcRec {
                     e: e.clone(),
                     uid,
+                    id,
                     n: 0,
                     kind: None,
                     comp: Handle::null(),
@@ -377,13 +385,24 @@ pub(super) fn point(c: &Carried, i: usize, j: usize, t: f32, u: f32, v: f32, w: 
     }
     Some(p)
 }
+/// Whose places the capsules sent are: body()'s (with or without the one only some body types have) or NPC_PARTS'.
+#[derive(Clone, Copy)]
+enum Places {
+    Body { chest_front: bool },
+    Fallback,
+}
 /// The capsules sent this frame: each with the id the physics hands keep a hold by -- the person's (uid) times 32 plus
-/// the capsule's place among theirs, 0 for a part not to be taken hold of (the shins and the feet).
+/// the capsule's place among theirs, 0 for a part not to be taken hold of (the shins and the feet) -- and, for every
+/// one, the person's EntityID hash and the capsule's name (cvr_physhands::people_touch::PART_NAMES).
 fn send(b: &mut People, a: V3, c: V3, r: f32, nogrip: bool) {
     let owner = if b.uid > 0 && !nogrip && (1..=32).contains(&b.part) { b.uid * 32 + b.part as i32 - 1 } else { 0 };
+    let part = match b.places {
+        Places::Body { chest_front } => people_touch::body_part(b.part, chest_front),
+        Places::Fallback => people_touch::fallback_part(b.part),
+    };
     if b.sent < 96 {
         // SAFETY: the physics hands' script-side staging.
-        unsafe { cvr_rig::vrik::physhands::people::set_person(b.sent, &a, &c, r, owner) };
+        unsafe { cvr_rig::vrik::physhands::people::set_person(b.sent, &a, &c, r, owner, b.entity, part) };
         b.sent += 1;
         if b.drawn_on {
             b.drawn.push([a[0], a[1], a[2], c[0], c[1], c[2], r, owner as f32]);
@@ -462,6 +481,9 @@ fn body(b: &mut People, rec: &NpcRef, nw: &V3, nf: Option<[f32; 2]>) {
         (ts, ls, hs) = (1.15, 1.15, 1.05);
     }
     let r = &mut *r;
+    // the places below are named in this order by cvr_physhands::people_touch::PART_NAMES: a capsule added, moved or
+    // taken out here is the same there
+    b.places = Places::Body { chest_front: woman };
     // 1 Head, 2 Chest, 3 Hips, 4 5 the arms, 6 7 the forearms, 8 9 the hands, 10 11 the knees, 12 13 the heels, 14 the spine
     b.kind = 4;
     b.grip = 4;
@@ -514,6 +536,7 @@ fn body(b: &mut People, rec: &NpcRef, nw: &V3, nf: Option<[f32; 2]>) {
             send(b, k, [h[0], h[1], h[2] + 0.075], 0.05 * ls, true);
         }
     }
+    debug_assert_eq!(b.part, people_touch::BODY_PARTS - usize::from(!woman), "body()'s places and PART_NAMES differ");
 }
 /// npcPublish: every person placed this frame handed to the physics hands (people far from the hands too: they decide
 /// who they meet).
@@ -524,6 +547,8 @@ pub(super) fn publish(s: &mut State) {
     for i in 0..b.n {
         let rec = b.at[i].clone();
         b.uid = rec.as_ref().map_or(0, |r| r.borrow().uid);
+        b.entity = rec.as_ref().map_or(0, |r| r.borrow().id);
+        b.places = Places::Fallback;
         b.part = 0;
         let Some(nw) = b.nw[i] else { continue };
         let nf = b.nf[i];

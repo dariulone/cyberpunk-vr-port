@@ -153,7 +153,7 @@ pub unsafe extern "C" fn VRPhysHandsPerson(_this: *mut core::ffi::c_void, frame:
     let (mut index, mut a, mut b) = (0i32, [0.0f32; 4], [0.0f32; 4]);
     params!(frame, index, a, b);
     let owner = if b[3].is_finite() && b[3] > 0.5 && b[3] < 1.6e7 { (b[3] + 0.5) as i32 } else { 0 };
-    put(out, index >= 0 && set_person(index as usize, &[a[0], a[1], a[2]], &[b[0], b[1], b[2]], a[3], owner));
+    put(out, index >= 0 && set_person(index as usize, &[a[0], a[1], a[2]], &[b[0], b[1], b[2]], a[3], owner, 0, 0));
 }
 /// VRPhysHandsSelfShape(index, end) -> Vector4: V's own body as the hands meet it, capsule `index` (the game's world):
 /// end 0 its first end with its radius in w, end 1 its other end with the hands that meet it in w; w -1 past the last.

@@ -17,6 +17,7 @@
 //!   hand_contact       a loose thing on the hands: the hand's spheres, the contacts, their solver
 //!   throw_velocity     what a held thing leaves the hand with: the peak of its last motion (VR Throwable)
 //!   mesh_profile       src/Natives/HeldBody.cpp's MeshProfile: the drawn radius profiles of round props (GraspProfiles.inc)
+//!   people_touch       who each hand is on, for another mod (CyberpunkVR_HandContacts): the contact, the capsules' names
 pub mod blade;
 pub mod blade_contact;
 pub mod blade_mesh_blob;
@@ -32,4 +33,5 @@ pub mod throw_velocity;
 pub mod mesh_profile;
 pub mod part_shape;
 pub mod hand_contact;
+pub mod people_touch;
 pub mod person;
