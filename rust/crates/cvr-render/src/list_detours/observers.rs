@@ -136,7 +136,9 @@ pub unsafe extern "system" fn shading_image(list: List, image: *mut c_void) {
         }
         cvr_vrs_shading_image(list, image);
         if !internal() {
-            crate::rate_foveation::note_image(image);
+            if Context::read().side == 0 {
+                crate::rate_foveation::note_image(image);
+            }
             crate::rate_foveation::note_shading_image(list, image);
         }
     }
