@@ -1253,23 +1253,29 @@ const RT_FILTER_COMPUTE_HASHES: [u64; 4] = [
     0x7344_229b_9c3a_5606,
     0x52f4_0e2d_2f20_236d,
 ];
-/// Foveated LocalShadow compute shader hashes (`FilterRayTracedLocalShadow` Pass 1 & 2, Patch 2.51).
-const RT_TRACE_COMPUTE_HASHES: [u64; 2] = [
+/// Foveated RT/PT compute shader hashes consuming `cb6[207]` (`FilterRayTracedLocalShadow` Pass 1 & 2 + RTXDI Spatial CS, Patch 2.51).
+const RT_TRACE_COMPUTE_HASHES: [u64; 3] = [
     0x3ed0_bd4a_1957_e0cc,
     0x652d_b2d6_6186_50db,
+    0xdaaa_3029_0bfe_1178,
 ];
-/// Foveated RT Trace DXR RayGen library hashes (reflections opaque x2, transparent, diffuse GI, Patch 2.51).
-const RT_TRACE_LIBRARY_HASHES: [u64; 4] = [
-    0x7109_222e_dec1_f60a,
-    0x8c19_771b_034a_6916,
-    0x64a1_074b_e946_ecf9,
-    0x2a1c_588e_63d2_a5d2,
+/// Stereo-only `stereo_rt` DXR libraries that do NOT consume `cb6[207]` (4 world-space SHARC=UPDATE libs + ReFRACT transparent raygen).
+///
+/// Invariant: every other DXR library deployed in `shaders/stereo_rt/` (4 RT trace, 30 PT `rgs_reference_main`,
+/// 9 RTXDI `rgs_shadow_main`) is built with the 3328 B `gCommonConstants` (`cb6[207]` `"FRT\0"`) extension. Any
+/// newly added stereo-only DXR library must be added here so `STEREO_RT_TRACE_BUILT` stays exact.
+const STEREO_ONLY_RT_LIBRARY_HASHES: [u64; 5] = [
+    0x1550_70ef_b90d_d9ba,
+    0x5681_4746_85e0_e034,
+    0x960d_6dde_d46f_b78f,
+    0xb590_d15d_d336_d2ca,
+    0x16a3_f056_d8ec_9845,
 ];
 
 static STEREO_RT_FILTER_BUILT: AtomicBool = AtomicBool::new(false);
 static STEREO_RT_TRACE_BUILT: AtomicBool = AtomicBool::new(false);
 thread_local! {
-    /// Marks whether the current `CreateStateObject` call matched a foveated RT Trace DXR library.
+    /// Marks whether the current `CreateStateObject` call matched a foveated RT/PT DXR library.
     static PENDING_RT_TRACE_LIB: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
@@ -1291,18 +1297,22 @@ pub fn stereo_rt_filter_active() -> bool {
     group_enabled(STEREO_RT) && STEREO_RT_FILTER_BUILT.load(Ordering::Acquire)
 }
 
-/// True when `stereo_rt` is enabled and at least one foveated RT Trace DXR library or LocalShadow compute twin compiled successfully.
+/// True when `stereo_rt` is enabled and at least one foveated RT/PT DXR library or compute twin compiled successfully.
 pub fn stereo_rt_trace_active() -> bool {
     group_enabled(STEREO_RT) && STEREO_RT_TRACE_BUILT.load(Ordering::Acquire)
+}
+
+fn note_pending_rt_trace_library(key: u64) {
+    if !STEREO_ONLY_RT_LIBRARY_HASHES.contains(&key) {
+        PENDING_RT_TRACE_LIB.set(true);
+    }
 }
 
 /// LibraryTwin: the stereo_rt twin of a state object's DXIL library while that group is on.
 pub fn library_twin(code: &[u8]) -> Option<&'static [u8]> {
     let p = patch_for(code)?;
     if p.fixed && p.group == STEREO_RT && group_enabled(STEREO_RT) {
-        if RT_TRACE_LIBRARY_HASHES.contains(&p.key) {
-            PENDING_RT_TRACE_LIB.set(true);
-        }
+        note_pending_rt_trace_library(p.key);
         Some(&p.container[..])
     } else {
         None
@@ -1808,5 +1818,75 @@ mod tests {
             assert_eq!(bind_at(pso, 1), twin, "group {group} eye 1");
             assert_eq!(bind_at(pso, -1), pso, "group {group} neither eye");
         }
+    }
+
+    #[test]
+    fn stereo_rt_hash_tables_are_disjoint_and_track_built_state() {
+        for h in RT_FILTER_COMPUTE_HASHES {
+            assert!(!RT_TRACE_COMPUTE_HASHES.contains(&h));
+            assert!(!STEREO_ONLY_RT_LIBRARY_HASHES.contains(&h));
+        }
+        for h in RT_TRACE_COMPUTE_HASHES {
+            assert!(!STEREO_ONLY_RT_LIBRARY_HASHES.contains(&h));
+        }
+        assert!(RT_TRACE_COMPUTE_HASHES.contains(&0xdaaa_3029_0bfe_1178));
+
+        let _g = lock(&TEST_GLOBALS);
+        let prev_filter = STEREO_RT_FILTER_BUILT.swap(false, Ordering::AcqRel);
+        let prev_trace = STEREO_RT_TRACE_BUILT.swap(false, Ordering::AcqRel);
+        let grp = &counters().groups[STEREO_RT];
+        let prev_binds = a64(grp.binds).load(Ordering::Relaxed);
+        let prev_built = a32(grp.built).load(Ordering::Relaxed);
+        let prev_failed = a32(grp.failed).load(Ordering::Relaxed);
+        struct Restore(bool, bool, u64, u32, u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PENDING_RT_TRACE_LIB.set(false);
+                STEREO_RT_FILTER_BUILT.store(self.0, Ordering::Release);
+                STEREO_RT_TRACE_BUILT.store(self.1, Ordering::Release);
+                let g = &counters().groups[STEREO_RT];
+                a64(g.binds).store(self.2, Ordering::Relaxed);
+                a32(g.built).store(self.3, Ordering::Relaxed);
+                a32(g.failed).store(self.4, Ordering::Relaxed);
+            }
+        }
+        let _restore = Restore(prev_filter, prev_trace, prev_binds, prev_built, prev_failed);
+
+        // Unrelated hash does not flip either built flag.
+        note_stereo_rt_compute_built(0xdead_beef_cafe_babe);
+        assert!(!STEREO_RT_FILTER_BUILT.load(Ordering::Acquire));
+        assert!(!STEREO_RT_TRACE_BUILT.load(Ordering::Acquire));
+
+        // RTXDI Spatial CS flips RT_TRACE_BUILT without touching RT_FILTER_BUILT.
+        note_stereo_rt_compute_built(0xdaaa_3029_0bfe_1178);
+        assert!(!STEREO_RT_FILTER_BUILT.load(Ordering::Acquire));
+        assert!(STEREO_RT_TRACE_BUILT.load(Ordering::Acquire));
+
+        // NRD ReLAX compute flips RT_FILTER_BUILT.
+        STEREO_RT_TRACE_BUILT.store(false, Ordering::Release);
+        note_stereo_rt_compute_built(RT_FILTER_COMPUTE_HASHES[0]);
+        assert!(STEREO_RT_FILTER_BUILT.load(Ordering::Acquire));
+        assert!(!STEREO_RT_TRACE_BUILT.load(Ordering::Acquire));
+
+        // Pending foveated DXR library only marks RT_TRACE_BUILT when CreateStateObject succeeds.
+        note_pending_rt_trace_library(0x60b2_b9d2_b95e_51e9);
+        assert!(PENDING_RT_TRACE_LIB.get());
+        library_twin_created(false, 1);
+        assert!(!STEREO_RT_TRACE_BUILT.load(Ordering::Acquire));
+        assert!(!PENDING_RT_TRACE_LIB.get());
+
+        // Stereo-only DXR libraries (SHARC=UPDATE + specular probe) leave PENDING_RT_TRACE_LIB false.
+        for &stereo_only_hash in &STEREO_ONLY_RT_LIBRARY_HASHES {
+            note_pending_rt_trace_library(stereo_only_hash);
+            assert!(!PENDING_RT_TRACE_LIB.get());
+        }
+        library_twin_created(true, 1);
+        assert!(!STEREO_RT_TRACE_BUILT.load(Ordering::Acquire));
+
+        // Foveated DXR library with ok=true flips RT_TRACE_BUILT.
+        note_pending_rt_trace_library(0x60b2_b9d2_b95e_51e9);
+        assert!(PENDING_RT_TRACE_LIB.get());
+        library_twin_created(true, 1);
+        assert!(STEREO_RT_TRACE_BUILT.load(Ordering::Acquire));
     }
 }

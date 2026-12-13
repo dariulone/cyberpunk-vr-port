@@ -7,7 +7,7 @@
 //!       `xr_foveated_light_buffers=0..3` -> `CyberpunkVR_FoveatedLightBuffersMode`
 //!       `xr_foveated_fog=0..2`           -> `CyberpunkVR_FoveatedFogMode` (VolumetricFog scattering cb6[32])
 //!       `xr_foveated_rt_filter=0..2`     -> `CyberpunkVR_FoveatedRtFilterMode` (NRD ReLAX denoiser passes in `RayTracingFilterOutput`)
-//!       `xr_foveated_rt_trace=0..2`      -> `CyberpunkVR_FoveatedRtTraceMode` (DXR RayGens + `FilterRayTracedLocalShadow` via `gCommonConstants[207]`)
+//!       `xr_foveated_rt_trace=0..2`      -> `CyberpunkVR_FoveatedRtTraceMode` (RT/PT/RTXDI DXR RayGens, RTXDI Spatial CS, and `FilterRayTracedLocalShadow` via `gCommonConstants[207]`)
 //!       `xr_foveated_rt_tighten=0|1`     -> `CyberpunkVR_FoveatedRtTighten` (1 = follow unified foveated region, 0 = fixed `[0.22, 0.36]`)
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::Ordering;

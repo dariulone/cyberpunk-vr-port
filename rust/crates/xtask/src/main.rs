@@ -415,7 +415,7 @@ fn dist(args: &[String]) -> R<()> {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_ambient_eye\\{name}"))?;
     }
-    for f in counted("stereo_rt", 45, "ray-traced reflection and foveated RT twins")? {
+    for f in counted("stereo_rt", 55, "ray-traced reflection, foveated RT, and Path Tracing twins")? {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_rt\\{name}"))?;
     }

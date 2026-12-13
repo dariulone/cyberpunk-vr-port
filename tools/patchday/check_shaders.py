@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..', '..'))
 GAME = r'C:\Program Files (x86)\Steam\steamapps\common\Cyberpunk 2077'
 BASE = os.path.join(REPO, 'build', 'patchday', 'base-2.5')
-INDEX = os.path.join(HERE, 'data', 'shader_twins-2.5.json')
+INDEX = os.path.join(HERE, 'data', 'shader_twins-2.51.json')
 CACHES = ('shader_final.cache', 'staticshader_final.cache')
 REPO_SHADERS = os.path.join(REPO, 'src', 'Shaders')
 # Folder -> what rebuilds it from a shader cache (tools/asym_tests unless stated).
@@ -51,7 +51,7 @@ GENERATORS = {
     'stereo_merge': 'tools/asym_tests/stereo_ssr_merge_shaders.py',
     'stereo_particle_lighting': 'tools/asym_tests/stereo_particle_lighting_shaders.py',
     'stereo_probe_cull': 'tools/asym_tests/stereo_probe_cull_shaders.py',
-    'stereo_rt': 'tools/asym_tests/stereo_rt_shaders.py + foveated_rt_trace_shaders.py + foveated_rt_filter_shaders.py',
+    'stereo_rt': 'tools/asym_tests/stereo_rt_shaders.py + foveated_rt_trace_shaders.py + foveated_rt_filter_shaders.py + foveated_pt_shaders.py + foveated_rtxdi_shaders.py + foveated_rtxdi_spatial_shaders.py',
     'scope_glass': 'src/Shaders/scope_glass_<hash>.dxil (PhysicalOpticsShaders)',
 }
 

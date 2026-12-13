@@ -261,8 +261,10 @@ pub static CyberpunkVR_StereoProbeCullPatchFailed: AtomicU32 = AtomicU32::new(0)
 #[no_mangle]
 pub static CyberpunkVR_StereoProbeCullPatchBinds: AtomicU64 = AtomicU64::new(0);
 /// Group 15 (stereo_rt\, tools/asym_tests/stereo_rt_shaders.py + foveated_rt_trace_shaders.py +
-/// foveated_rt_filter_shaders.py): stereo ray-traced reflection/PT DXIL libraries (swapped at CreateStateObject)
-/// and foveated NRD ReLAX / FilterRayTracedLocalShadow compute twins (swapped at SetPipelineState).
+/// foveated_rt_filter_shaders.py + foveated_pt_shaders.py + foveated_rtxdi_shaders.py +
+/// foveated_rtxdi_spatial_shaders.py): stereo/foveated RT, PT, and RTXDI DXIL libraries (swapped at
+/// CreateStateObject) and foveated NRD ReLAX / FilterRayTracedLocalShadow / RTXDI Spatial compute twins
+/// (swapped at SetPipelineState).
 #[no_mangle]
 pub static CyberpunkVR_StereoRtPatch: AtomicU32 = AtomicU32::new(1);
 #[no_mangle]

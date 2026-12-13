@@ -93,14 +93,28 @@ pub static CyberpunkVR_FoveatedRtFilterMode: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 pub static CyberpunkVR_DebugFoveatedRtFilterUploads: AtomicU64 = AtomicU64::new(0);
 
-/// Live switch for foveated DXR RayGens & FilterRayTracedLocalShadow via gCommonConstants[207]:
-/// 0 = off (bit-exact native), 1 = balanced, 2 = high.
+/// Live switch for foveated RT/PT DXR RayGens, RTXDI RayGens, RTXDI Spatial CS, and `FilterRayTracedLocalShadow`
+/// via `gCommonConstants[207]`: 0 = off (bit-exact native), 1 = Balanced, 2 = Performance.
 #[no_mangle]
 pub static CyberpunkVR_FoveatedRtTraceMode: AtomicU32 = AtomicU32::new(0);
 /// Live switch: 1 = follow the unified foveated region (`foveated::region_radii` + centers, default);
 /// 0 = uncoupled fixed `[0.22, 0.36]`.
 #[no_mangle]
 pub static CyberpunkVR_FoveatedRtTighten: AtomicU32 = AtomicU32::new(1);
+/// Live switch for 3-ring far-periphery DXR compaction in `cb6[207].w` (Mode 2 outer ring):
+/// 0 = Off (2x2 outer + RTXDI Spatial CS default; eliminates the 4x4 wet-asphalt firefly regression and is clean under FovDLSS-RR),
+/// 1 = 4x2 PT+RTXDI (opt-in experimental; ~0.3-0.5 ms extra but can show 4x2 glossy/wet-asphalt artifacts),
+/// 2 = 4x4 PT+RTXDI (experimental; 4x4 PT interior pixels bypass DLSS-RR's 3x3 firefly filter),
+/// 3 = 4x2 PT only, 4 = 4x4 PT only, 5 = 4x4 PT + 4x2 RTXDI.
+#[no_mangle]
+pub static CyberpunkVR_FoveatedPtFarMode: AtomicU32 = AtomicU32::new(0);
+/// Live override for `r_far` UV radius in thousandths (0 = auto `(r_out + 0.10).min(0.98)`).
+#[no_mangle]
+pub static CyberpunkVR_FoveatedPtFarRadiusMilli: AtomicU32 = AtomicU32::new(0);
+/// Live switch for whole-warp foveated RTXDI Spatial Resampling compute (`cb6[207].w` bit 24):
+/// 0 = Off, 1 = On (default; active only when `FoveatedRtTraceMode >= 1`).
+#[no_mangle]
+pub static CyberpunkVR_FoveatedRtxdiSpatial: AtomicU32 = AtomicU32::new(1);
 #[no_mangle]
 pub static CyberpunkVR_DebugFoveatedRtTraceUploads: AtomicU64 = AtomicU64::new(0);
 
@@ -879,6 +893,11 @@ pub(crate) fn rt_filter_foveation_pack_row45(
         0
     } else if engine_stereo_on && (!engine_stereo_rendering || side != 0) {
         0
+    } else if radii[0].is_finite() && radii[0] >= 1.42 {
+        // Unified 100%x100% region (radii=[1.5, 1.5]): unorm16 clamps r_in to 1.0, which could still
+        // clip opposite screen corners under off-center eye gaze (d^2 up to 2.0). Force mode 0 so
+        // 100%x100% remains strictly native 1x1 everywhere.
+        0
     } else {
         mode.min(2)
     };
@@ -973,14 +992,14 @@ pub unsafe fn rt_filter_foveation_write(
     }
 }
 
-/// Pure packer for foveated DXR RayGens & FilterRayTracedLocalShadow via gCommonConstants[207] (bytes 3312..3327).
+/// Pure packer for foveated RT/PT/RTXDI DXR RayGens, RTXDI Spatial CS, and `FilterRayTracedLocalShadow` via `gCommonConstants[207]` (bytes 3312..3327).
 ///
 /// Accepts `size == 3312` (the engine's 0xCF0-byte CbUpload size) or `3300` (DXIL layout size), preserves bytes
 /// `0..size` (including `cb6[206].x` at `3296..3299`), zeroes any gap `size..3312`, and packs:
 ///   cb6[207].x = pack_unorm16(gaze_u, gaze_v) for this eye (`cb6[204].w == 1` left, `2` right under engine_stereo)
 ///   cb6[207].y = pack_unorm16(r_in, r_out)
 ///   cb6[207].z = RT_FOVEATED_TAG_HI24 | effective_mode
-///   cb6[207].w = 0 (reserved)
+///   cb6[207].w = `far_word` (unorm16 `r_far` | `pt_far << 16` | `rtxdi_far << 20` | `rtxdi_spatial << 24`) when active, else 0
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rt_trace_foveation_pack_row207(
     out: &mut [u8],
@@ -993,6 +1012,7 @@ pub(crate) fn rt_trace_foveation_pack_row207(
     left_uv: [f32; 2],
     right_uv: [f32; 2],
     radii: [f32; 2],
+    far_word: u32,
 ) -> u32 {
     if (size != RT_COMMON_BYTES && size != RT_COMMON_LEGACY_BYTES)
         || out.len() < RT_COMMON_FOVEATED_BYTES as usize
@@ -1004,6 +1024,11 @@ pub(crate) fn rt_trace_foveation_pack_row207(
     let effective_mode = if side != 0 && side != 1 {
         0
     } else if engine_stereo_on && (!engine_stereo_rendering || side != 0) {
+        0
+    } else if radii[0].is_finite() && radii[0] >= 1.42 {
+        // Unified 100%x100% region (radii=[1.5, 1.5]): unorm16 clamps r_in to 1.0, which could still
+        // clip opposite screen corners under off-center eye gaze (d^2 up to 2.0). Force mode 0 so
+        // 100%x100% remains strictly native 1x1 everywhere.
         0
     } else {
         mode.min(2)
@@ -1031,8 +1056,36 @@ pub(crate) fn rt_trace_foveation_pack_row207(
     put_u32(out, row, pack_unorm16_pair(gaze_uv[0], gaze_uv[1]));
     put_u32(out, row + 4, pack_unorm16_pair(radii[0], radii[1]));
     put_u32(out, row + 8, RT_FOVEATED_TAG_HI24 | effective_mode);
-    put_u32(out, row + 12, 0);
+    put_u32(out, row + 12, far_word);
     RT_COMMON_FOVEATED_BYTES
+}
+
+/// Packs `cb6[207].w` for 3-ring far-periphery PT/RTXDI DXR compaction and RTXDI spatial compute:
+///   bits 0..15:  r_far as unorm16
+///   bits 16..19: pt_far_mode (0 = 2x2, 1 = 4x2, 2 = 4x4)
+///   bits 20..23: rtxdi_far_mode (0 = 2x2, 1 = 4x2, 2 = 4x4)
+///   bit  24:     rtxdi_spatial_enable (0/1)
+pub(crate) fn rt_trace_far_word(r_out: f32, far_mode: u32, far_radius_milli: u32, rtxdi_spatial: bool) -> u32 {
+    let (pt_far, rtxdi_far) = match far_mode {
+        1 => (1u32, 1u32),
+        2 => (2, 2),
+        3 => (1, 0),
+        4 => (2, 0),
+        5 => (2, 1),
+        _ => (0, 0),
+    };
+    let r_out = if r_out.is_finite() { r_out.clamp(0.0, 1.0) } else { 0.5 };
+    let max_r = if r_out >= 0.98 { 1.0 } else { 0.98 };
+    let r_far = if far_radius_milli != 0 {
+        (far_radius_milli as f32 * 0.001).max(r_out + 0.02).min(max_r)
+    } else {
+        (r_out + 0.10).min(max_r)
+    };
+    let r_far_u16 = (r_far.clamp(0.0, 1.0) * 65535.0).round() as u32;
+    (r_far_u16 & 0xFFFF)
+        | ((pt_far & 0xF) << 16)
+        | ((rtxdi_far & 0xF) << 20)
+        | (u32::from(rtxdi_spatial) << 24)
 }
 
 /// Copies a 3312-byte (or 3300-byte) gCommonConstants cb6 upload into `out` and extends it to 3328 bytes with live gaze/radii/mode in cb6[207].
@@ -1061,6 +1114,16 @@ pub unsafe fn rt_trace_foveation_write(
         || (engine_stereo_on && (!engine_stereo_rendering || side != 0));
     let tighten = CyberpunkVR_FoveatedRtTighten.load(Ordering::Relaxed) != 0;
     let (left_uv, right_uv, radii) = resolve_foveation_geometry(skip_gaze, 0.14, tighten);
+    let far_word = if skip_gaze {
+        0
+    } else {
+        rt_trace_far_word(
+            radii[1],
+            CyberpunkVR_FoveatedPtFarMode.load(Ordering::Relaxed),
+            CyberpunkVR_FoveatedPtFarRadiusMilli.load(Ordering::Relaxed),
+            CyberpunkVR_FoveatedRtxdiSpatial.load(Ordering::Relaxed) != 0,
+        )
+    };
     let ship = rt_trace_foveation_pack_row207(
         buf,
         size,
@@ -1072,6 +1135,7 @@ pub unsafe fn rt_trace_foveation_write(
         left_uv,
         right_uv,
         radii,
+        far_word,
     );
     if ship == RT_COMMON_FOVEATED_BYTES {
         CyberpunkVR_DebugFoveatedRtTraceUploads.fetch_add(1, Ordering::Relaxed);
@@ -2197,7 +2261,7 @@ mod tests {
         buf[3300..3312].fill(0xEE);
         buf[204 * 16 + 12..204 * 16 + 16].copy_from_slice(&1u32.to_le_bytes());
         let ship = rt_trace_foveation_pack_row207(
-            &mut buf, RT_COMMON_LEGACY_BYTES, 0, true, true, true, 99, [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+            &mut buf, RT_COMMON_LEGACY_BYTES, 0, true, true, true, 99, [0.62, 0.41], [0.38, 0.41], [0.22, 0.36], 0,
         );
         assert_eq!(ship, RT_COMMON_FOVEATED_BYTES);
         assert_eq!(u32::from_le_bytes(buf[3296..3300].try_into().unwrap()), 0x1234_5678);
@@ -2209,31 +2273,54 @@ mod tests {
 
         buf[3300..3312].fill(0xAB);
         buf[204 * 16 + 12..204 * 16 + 16].copy_from_slice(&2u32.to_le_bytes());
+        let fw = rt_trace_far_word(0.36, 5, 460, true);
         let ship = rt_trace_foveation_pack_row207(
-            &mut buf, RT_COMMON_BYTES, 0, true, true, true, 1, [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+            &mut buf, RT_COMMON_BYTES, 0, true, true, true, 1, [0.62, 0.41], [0.38, 0.41], [0.22, 0.36], fw,
         );
         assert_eq!(ship, RT_COMMON_FOVEATED_BYTES);
         assert!(buf[3300..3312].iter().all(|&b| b == 0xAB));
         assert_eq!(r207(&buf, 0), pack_unorm16_pair(0.38, 0.41));
         assert_eq!(r207(&buf, 8), RT_FOVEATED_TAG_HI24 | 1);
-        assert_eq!(r207(&buf, 12), 0);
+        assert_eq!(r207(&buf, 12), fw);
 
         buf[204 * 16 + 12..204 * 16 + 16].copy_from_slice(&0u32.to_le_bytes());
         let _ = rt_trace_foveation_pack_row207(
-            &mut buf, RT_COMMON_BYTES, 0, true, true, true, 2, [0.40, 0.40], [0.60, 0.60], [0.22, 0.36],
+            &mut buf, RT_COMMON_BYTES, 0, true, true, true, 2, [0.40, 0.40], [0.60, 0.60], [0.22, 0.36], 0,
         );
         assert_eq!(r207(&buf, 0), pack_unorm16_pair(0.50, 0.50));
 
         let _ = rt_trace_foveation_pack_row207(
-            &mut buf, RT_COMMON_BYTES, -1, true, true, true, 2, [0.62, 0.41], [0.38, 0.41], [0.22, 0.36],
+            &mut buf, RT_COMMON_BYTES, -1, true, true, true, 2, [0.62, 0.41], [0.38, 0.41], [0.22, 0.36], fw,
         );
         assert_eq!(r207(&buf, 0), 0);
         assert_eq!(r207(&buf, 8), RT_FOVEATED_TAG_HI24);
         assert_eq!(r207(&buf, 12), 0);
 
+        // Mode 0 clears far_word even when a non-zero far_word is passed.
+        let _ = rt_trace_foveation_pack_row207(
+            &mut buf, RT_COMMON_BYTES, 0, true, true, true, 0, [0.62, 0.41], [0.38, 0.41], [0.22, 0.36], fw,
+        );
+        assert_eq!(r207(&buf, 0), 0);
+        assert_eq!(r207(&buf, 4), 0);
+        assert_eq!(r207(&buf, 8), RT_FOVEATED_TAG_HI24);
+        assert_eq!(r207(&buf, 12), 0);
+
+        // AER (engine_stereo_on = false): side 0/1 selects physical eye via main_is_right and preserves far_word.
+        let _ = rt_trace_foveation_pack_row207(
+            &mut buf, RT_COMMON_BYTES, 0, true, false, false, 2, [0.62, 0.41], [0.38, 0.41], [0.22, 0.36], fw,
+        );
+        assert_eq!(r207(&buf, 0), pack_unorm16_pair(0.38, 0.41));
+        assert_eq!(r207(&buf, 8), RT_FOVEATED_TAG_HI24 | 2);
+        assert_eq!(r207(&buf, 12), fw);
+        let _ = rt_trace_foveation_pack_row207(
+            &mut buf, RT_COMMON_BYTES, 1, true, false, false, 2, [0.62, 0.41], [0.38, 0.41], [0.22, 0.36], fw,
+        );
+        assert_eq!(r207(&buf, 0), pack_unorm16_pair(0.62, 0.41));
+        assert_eq!(r207(&buf, 12), fw);
+
         assert_eq!(
             rt_trace_foveation_pack_row207(
-                &mut buf, 3000, 0, true, true, true, 2, [0.5, 0.5], [0.5, 0.5], [0.22, 0.36]
+                &mut buf, 3000, 0, true, true, true, 2, [0.5, 0.5], [0.5, 0.5], [0.22, 0.36], 0
             ),
             3000
         );
@@ -2247,5 +2334,107 @@ mod tests {
         assert_eq!(radii_lb, [0.22, 0.34]);
         let (_l, _r, radii_skip) = resolve_foveation_geometry(true, 0.14, true);
         assert_eq!(radii_skip, [0.22, 0.36]);
+    }
+
+    #[test]
+    fn rt_trace_far_word_packs_radii_and_modes_cleanly() {
+        let w = rt_trace_far_word(0.36, 5, 0, true);
+        let r = (w & 0xFFFF) as f32 / 65535.0;
+        assert!((r - 0.46).abs() < 1e-4, "r={r}");
+        assert_eq!((w >> 16) & 0xF, 2);
+        assert_eq!((w >> 20) & 0xF, 1);
+        assert_eq!((w >> 24) & 1, 1);
+
+        let w2 = rt_trace_far_word(0.42, 1, 300, false);
+        let r2 = (w2 & 0xFFFF) as f32 / 65535.0;
+        assert!((r2 - 0.44).abs() < 1e-4, "r2={r2}");
+        assert_eq!((w2 >> 16) & 0xF, 1);
+        assert_eq!((w2 >> 20) & 0xF, 1);
+        assert_eq!((w2 >> 24) & 1, 0);
+
+        // Verify all far_mode mappings including out-of-range fallback to (0, 0).
+        for (mode, exp_pt, exp_rtxdi) in [
+            (0, 0, 0),
+            (1, 1, 1),
+            (2, 2, 2),
+            (3, 1, 0),
+            (4, 2, 0),
+            (5, 2, 1),
+            (6, 0, 0),
+            (u32::MAX, 0, 0),
+        ] {
+            let wm = rt_trace_far_word(0.36, mode, 0, false);
+            assert_eq!((wm >> 16) & 0xF, exp_pt, "mode={mode}");
+            assert_eq!((wm >> 20) & 0xF, exp_rtxdi, "mode={mode}");
+        }
+
+        // Large unified foveation regions (e.g. ~100x99 -> r_out ~0.704, 100x100 -> r_out = 1.5 clamped to 1.0)
+        // must keep r_far >= r_out without overflowing or panicking.
+        let w_large = rt_trace_far_word(0.704, 1, 0, true);
+        let r_large = (w_large & 0xFFFF) as f32 / 65535.0;
+        assert!((r_large - 0.804).abs() < 1e-4, "r_large={r_large}");
+        let w_cap = rt_trace_far_word(0.95, 1, 500, true);
+        let r_cap = (w_cap & 0xFFFF) as f32 / 65535.0;
+        assert!((r_cap - 0.97).abs() < 1e-4, "r_cap={r_cap}");
+        for high_r in [0.98f32, 1.0, 1.5] {
+            let w_hi = rt_trace_far_word(high_r, 1, 0, true);
+            let r_hi = (w_hi & 0xFFFF) as f32 / 65535.0;
+            assert!((r_hi - 1.0).abs() < 1e-4, "high_r={high_r} r_hi={r_hi}");
+        }
+        // Huge far_radius_milli clamps cleanly to max_r.
+        let w_milli = rt_trace_far_word(0.36, 1, u32::MAX, true);
+        let r_milli = (w_milli & 0xFFFF) as f32 / 65535.0;
+        assert!((r_milli - 0.98).abs() < 1e-4, "r_milli={r_milli}");
+
+        // Non-finite r_out falls back cleanly to 0.5 -> r_far = 0.60.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let wb = rt_trace_far_word(bad, 2, 0, true);
+            let rb = (wb & 0xFFFF) as f32 / 65535.0;
+            assert!((rb - 0.60).abs() < 1e-4, "bad={bad} rb={rb}");
+        }
+    }
+
+    #[test]
+    fn rt_trace_pack_row207_disables_100x100_and_non_rendering_engine_stereo() {
+        let mut buf = vec![0u8; RT_COMMON_FOVEATED_BYTES as usize];
+        // Unified 100%x100% region (`radii=[1.5, 1.5]`) with off-center eye gaze must force mode=0 & far_word=0.
+        let far = rt_trace_far_word(0.36, 1, 0, true);
+        let ship = rt_trace_foveation_pack_row207(
+            &mut buf,
+            RT_COMMON_BYTES,
+            0,
+            false,
+            true,
+            true,
+            2,
+            [0.2, 0.2],
+            [0.8, 0.8],
+            [1.5, 1.5],
+            far,
+        );
+        assert_eq!(ship, RT_COMMON_FOVEATED_BYTES);
+        let row = 207 * 16;
+        assert_eq!(u32::from_le_bytes(buf[row + 8..row + 12].try_into().unwrap()), RT_FOVEATED_TAG_HI24);
+        assert_eq!(u32::from_le_bytes(buf[row + 12..row + 16].try_into().unwrap()), 0);
+
+        // Engine stereo non-rendering (1-eye menu) or side != 0 (PiP scope) must force mode=0 & far_word=0.
+        for (es_rend, side) in [(false, 0), (true, 1), (true, 2)] {
+            let s = rt_trace_foveation_pack_row207(
+                &mut buf,
+                RT_COMMON_BYTES,
+                side,
+                false,
+                true,
+                es_rend,
+                2,
+                [0.5, 0.5],
+                [0.5, 0.5],
+                [0.22, 0.36],
+                far,
+            );
+            assert_eq!(s, RT_COMMON_FOVEATED_BYTES);
+            assert_eq!(u32::from_le_bytes(buf[row + 8..row + 12].try_into().unwrap()), RT_FOVEATED_TAG_HI24);
+            assert_eq!(u32::from_le_bytes(buf[row + 12..row + 16].try_into().unwrap()), 0);
+        }
     }
 }

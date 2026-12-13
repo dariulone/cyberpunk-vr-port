@@ -2037,7 +2037,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             crate::foveated_lighting::set_settings(fl);
             changed = true;
         }
-        ui::tooltip(c"Peripheral coarsening for AO, SSR, volumetric fog, deferred lighting, and ray tracing (non-Path Tracing). Shares the region controls below and follows Region tracking.");
+        ui::tooltip(c"Peripheral coarsening for AO, SSR, volumetric fog, deferred lighting, ray tracing, and Path Tracing. Shares the region controls below and follows Region tracking.");
         let fl_active = crate::foveated_lighting::resolve(fl).any_active();
         let dlss_or_fsr = foveated.mode != 0 || fsr_mode != 0;
         let vrs_active = v.mode != 0;
