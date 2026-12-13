@@ -1444,6 +1444,34 @@ fn finish(m: &mut Menu, hand: usize, by: &'static str, cancel: bool) {
         }
     }
 }
+/// How far (canvas px, 3200 px = 1 m) past a visible button the beam still shows: the column's gaps.
+const BEAM_REACH: f64 = 120.0;
+/// The ray at (x, y) is on something of the menu: a shown glass plate, the summary or resource
+/// readout, or within BEAM_REACH of a visible button. Only the beam uses it; presses still need a button.
+fn beam_surface(m: &Menu, x: f64, y: f64) -> bool {
+    let on = |r: &GRect| r.visible && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+    if m.glass_on && m.glass_rects.iter().any(on) {
+        return true;
+    }
+    if m.summary_rect.as_ref().is_some_and(on) || m.resource_rect.as_ref().is_some_and(on) {
+        return true;
+    }
+    m.buttons.iter().any(|b| {
+        if !b.visible.get() || b.blocker.get() {
+            return false;
+        }
+        let mut by = b.y.get();
+        if let Some(v) = &b.view {
+            let v = v.borrow();
+            if !v.contains(x, y) {
+                return false;
+            }
+            by = v.y + b.y.get() - v.offset;
+        }
+        let bx = b.x.get();
+        x >= bx - BEAM_REACH && x <= bx + b.w + BEAM_REACH && y >= by - BEAM_REACH && y <= by + b.h + BEAM_REACH
+    })
+}
 fn busy_with(p: &HandP, by: &str) -> bool {
     p.drag_by == Some(by) || p.pend.as_ref().is_some_and(|g| g.by == by) || p.scroll.as_ref().is_some_and(|s| s.1 == by)
 }
@@ -1554,6 +1582,8 @@ fn pointers(m: &mut Menu, cam: &Cam, c: V3, r: V3, u: V3) {
             rb = button_at(m, x, y);
         }
         let ray_on = rb.is_some();
+        // the beam also between the buttons (the column's gaps, a panel's empty parts); the cursor ring stays on buttons only
+        let beam_on = ray_on || matches!((ray_x, ray_y), (Some(x), Some(y)) if beam_surface(m, x, y));
         if let (Some(b), Some(x), Some(y)) = (rb.clone(), ray_x, ray_y) {
             add_hover(&mut hover, &b);
             let size = if m.hands[hand - 1].trig || m.hands[hand - 1].stick.scroll.is_some() { 16.0 } else { 22.0 };
@@ -1590,7 +1620,7 @@ fn pointers(m: &mut Menu, cam: &Cam, c: V3, r: V3, u: V3) {
         if super::reload_reach::on() {
             publish_ray(hand - 1, origin, hit, ray, cam);
         }
-        beam(m, hand - 1, ray_on, [f(origin[0]), f(origin[1]), f(origin[2])], [f(hit[0]), f(hit[1]), f(hit[2])], f(ray[2]), cam);
+        beam(m, hand - 1, beam_on, [f(origin[0]), f(origin[1]), f(origin[2])], [f(hit[0]), f(hit[1]), f(hit[2])], f(ray[2]), cam);
     }
     // the tour's hovered button stays hovered while its step lasts (the pointers above would let it go next frame)
     let held = TOUR_HOVER.with(|t| t.borrow().clone());
