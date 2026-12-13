@@ -62,6 +62,9 @@ struct State {
     dev_obj: usize,
     dev_cam: Handle,
     dev_fov0: Option<f32>,
+    /// The taken-over camera or turret (held while its housing is hidden) and the mesh parts switched off on it.
+    dev_housing: Handle,
+    dev_hidden: Vec<Handle>,
     ctx_av: bool,
     last_entity: Option<u64>,
     latched: bool,
@@ -526,8 +529,40 @@ fn hold_lens_fov(s: &mut State, p: &Handle) {
         unsafe { *f = want };
     }
 }
+/// A taken-over camera or turret drawn without its own mesh parts: the view sits at the lens, inside the housing, and in
+/// VR the eyes sit beside the lens, so the housing's inside covered part of the view. Only drawing changes: the
+/// device's behaviour, collisions and the view's place stay as they are.
+fn hide_housing(s: &mut State, obj: &Handle) {
+    let cls = class_name(obj);
+    if !(cls.contains("Camera") || cls.contains("Turret")) {
+        return;
+    }
+    for c in crate::engine_objects::entity_components(obj) {
+        if class_name(&c).contains("MeshComponent")
+            && m::<bool>(&c, "IsEnabled", &[]).unwrap_or(false)
+            && m::<()>(&c, "Toggle", &[Value::Bool(false)]).is_ok()
+        {
+            s.dev_hidden.push(c);
+        }
+    }
+    s.dev_housing = obj.clone();
+    log!("[ForceFPP] takeover of {cls}: {} housing mesh part(s) hidden (from Rust)\n", s.dev_hidden.len());
+}
+/// The parts hide_housing switched off shown again, while the device is still in the world (a camera destroyed or a
+/// session ended under the takeover: let go without a call).
+fn show_housing(s: &mut State) {
+    let hidden = std::mem::take(&mut s.dev_hidden);
+    let owner = std::mem::replace(&mut s.dev_housing, Handle::null());
+    if hidden.is_empty() || !m::<bool>(&owner, "IsAttached", &[]).unwrap_or(false) {
+        return;
+    }
+    for c in &hidden {
+        let _ = m::<()>(c, "Toggle", &[Value::Bool(true)]);
+    }
+}
 fn publish_remote_camera(s: &mut State, p: &Handle, obj: &Handle) {
     if obj.is_null() {
+        show_housing(s);
         if s.ctx_av {
             devcam_apply(s, false);
         }
@@ -555,6 +590,8 @@ fn publish_remote_camera(s: &mut State, p: &Handle, obj: &Handle) {
     CONTEXT.store(2 | i32::from(av), Ordering::Relaxed);
     if s.dev_obj != obj.instance as usize {
         release_lens_fov(s);
+        show_housing(s);
+        hide_housing(s, obj);
         s.dev_obj = obj.instance as usize;
         s.dev_cam = Handle::null();
         // The lens by name first (a SurveillanceCamera carries a virtualcamera and a cameraComponent), then by class.
@@ -708,6 +745,8 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         dev_obj: 0,
         dev_cam: Handle::null(),
         dev_fov0: None,
+        dev_housing: Handle::null(),
+        dev_hidden: Vec::new(),
         ctx_av: false,
         last_entity: None,
         latched: false,
