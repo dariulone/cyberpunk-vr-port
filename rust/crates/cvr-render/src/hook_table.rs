@@ -30,6 +30,7 @@ unsafe extern "C" {
     safe fn cvr_hook_locate_camera_install() -> bool;
     safe fn cvr_hook_lod_fov_install() -> bool;
     safe fn cvr_hook_lod_fov_threshold_install() -> bool;
+    safe fn cvr_hook_world_ui_sharp_install() -> bool;
     safe fn cvr_hook_menu_mode_install() -> bool;
     safe fn cvr_hook_menu_surface_install() -> bool;
     safe fn cvr_hook_on_foot_delta_head_install() -> bool;
@@ -91,7 +92,7 @@ extern "C" fn weapon_aim_wanted() -> bool {
 pub extern "C" fn cvr_hooks_register_rust() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let hooks: [(&'static str, i32, i32, InstallFn, Option<EnabledFn>); 57] = [
+        let hooks: [(&'static str, i32, i32, InstallFn, Option<EnabledFn>); 58] = [
         ("AftermathDiagnostics", 0, 5, cvr_hook_aftermath_install as InstallFn, Some(cvr_hook_aftermath_wanted as EnabledFn)),
         ("ViewKey", 2, 10, cvr_hook_view_key_install as InstallFn, Some(cvr_hook_view_key_wanted as EnabledFn)),
         ("LocateCamera", 1, 10, cvr_hook_locate_camera_install as InstallFn, None),
@@ -107,6 +108,7 @@ pub extern "C" fn cvr_hooks_register_rust() {
         ("RebindCensus", 1, 60, cvr_hook_rebind_census_install as InstallFn, None),
         ("LodFov", 1, 60, cvr_hook_lod_fov_install as InstallFn, None),
         ("LodFovThreshold", 1, 61, cvr_hook_lod_fov_threshold_install as InstallFn, None),
+        ("WorldUiSharp", 1, 62, cvr_hook_world_ui_sharp_install as InstallFn, None),
         ("BodyYawCensus", 1, 61, cvr_hook_body_yaw_census_install as InstallFn, None),
         ("MenuMode", 1, 70, cvr_hook_menu_mode_install as InstallFn, None),
         ("ForceHeadingUpdate", 1, 75, cvr_hook_force_heading_update_install as InstallFn, None),
