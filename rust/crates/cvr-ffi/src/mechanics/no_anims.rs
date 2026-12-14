@@ -867,6 +867,32 @@ fn charge_gate(call: &mut Call) {
     let v = call.result_bool() && can_begin_charge(&this, &sc, &si);
     call.set_result_bool(v);
 }
+/// CycleTriggerModeDecisions.EnterCondition: the game swaps a weapon to its secondary trigger mode (a tech weapon's
+/// Charge) only in UpperBody's aimingState, which holding a gun up to the eye never enters -- so a tech weapon fired at
+/// once instead of charging. The eye on a sight's line (optics.rs physically_sighting) counts as aiming here: in it,
+/// the change runs while the primary mode is active. Out of it, a secondary mode is not left while the trigger is still
+/// held, so a wobble off the sight in the middle of a charge does not drop it. The aim button works as before.
+/// Nothing is asked of the game unless it can change the answer: not sighting and the game not switching -- every
+/// check outside aiming, weapon changes included -- returns the game's own answer with no script call, and a weapon
+/// not there yet (mid-change) is left alone.
+fn trigger_mode_cycle(call: &mut Call) {
+    let (this, si) = (call.this(), call.arg_handle(1));
+    call.original();
+    let native = call.result_bool();
+    let sighting = super::optics::physically_sighting();
+    if !sighting && !native {
+        return;
+    }
+    if !is_player(&owner(&si)) || rt::obj(&this, "GetWeaponObject", &[A::H(&si)]).is_null() {
+        return;
+    }
+    let primary = flag(&this, "IsPrimaryTriggerModeActive", &[A::H(&si)]);
+    if sighting {
+        call.set_result_bool(primary);
+    } else if !primary && ranged(&si, "GetActionValue") > 0.0 {
+        call.set_result_bool(false);
+    }
+}
 fn no_fire_delay(call: &mut Call) {
     let (this, sc, si) = (call.this(), call.arg_handle(0), call.arg_handle(1));
     if finger_semi_auto(&this, &sc, &si) {
@@ -875,7 +901,7 @@ fn no_fire_delay(call: &mut Call) {
 }
 
 /// The hooks, in reds_hooks' table.
-pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 47] = [
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 48] = [
     ("EquipmentBaseTransition", "HandleWeaponEquip", Kind::Before, first_equip_prevent),
     ("EquipmentBaseTransition", "HandleWeaponEquip", Kind::After, equip_raise),
     ("ReadyEvents", "OnTick", Kind::Before, no_idle_break),
@@ -923,6 +949,7 @@ pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 47] = [
     ("BurstDecisions", "ToShoot", Kind::Override, burst_to_shoot),
     ("ChargeDecisions", "EnterCondition", Kind::Override, charge_gate),
     ("CycleTriggerModeDecisions", "ToCharge", Kind::Override, charge_gate),
+    ("CycleTriggerModeDecisions", "EnterCondition", Kind::Override, trigger_mode_cycle),
 ];
 
 // ---------------------------------------------------------------- the self-test
