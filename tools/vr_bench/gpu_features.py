@@ -425,7 +425,7 @@ def resolve_foveated_region(base_vals, variant_vals):
     fsr_on = as_int('xr_foveated_fsr') > 0
     vrs_on = as_int('xr_vrs') > 0
     fl_preset = max(0, min(2, as_int('xr_foveated_lighting')))
-    fl_base = {1: (2, 1, 1, 2, 1, 1, 1), 2: (3, 2, 1, 3, 2, 2, 2)}.get(fl_preset, (0, 0, 0, 0, 0, 0, 0))
+    fl_base = {1: (2, 1, 0, 2, 1, 1, 1), 2: (3, 2, 1, 3, 2, 2, 2)}.get(fl_preset, (0, 0, 0, 0, 0, 0, 0))
     fl_keys = (
         'xr_foveated_ao', 'xr_foveated_ssr', 'xr_foveated_lights_vrs', 'xr_foveated_light_buffers',
         'xr_foveated_fog', 'xr_foveated_rt_filter', 'xr_foveated_rt_trace',

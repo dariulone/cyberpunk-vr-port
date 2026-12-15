@@ -302,9 +302,26 @@ mod tests {
             }
         );
         assert!(balanced.any_active());
-        // Explicit xr_foveated_lights_vrs override still enables LightsIntegrate VRS on Balanced and disables it on Performance.
+        // Explicit xr_foveated_lights_vrs override still enables LightsIntegrate VRS on Balanced (1 or 2) and disables it on Performance.
         assert_eq!(resolve(Settings { preset: 1, lights_vrs_override: Some(1), ..Default::default() }).lights_vrs_mode, 1);
+        assert_eq!(resolve(Settings { preset: 1, lights_vrs_override: Some(2), ..Default::default() }).lights_vrs_mode, 2);
         assert_eq!(resolve(Settings { preset: 2, lights_vrs_override: Some(0), ..Default::default() }).lights_vrs_mode, 0);
+        // Balanced has lights_vrs=0 by default, so disabling the 6 active passes leaves nothing active.
+        assert!(
+            !resolve(Settings {
+                preset: 1,
+                ao_override: Some(0),
+                ssr_override: Some(0),
+                lights_vrs_override: None,
+                light_buffers_override: Some(0),
+                fog_override: Some(0),
+                rt_filter_override: Some(0),
+                rt_trace_override: Some(0),
+                rt_tighten_override: None,
+            })
+            .any_active()
+        );
+        assert!(resolve(Settings { preset: 0, lights_vrs_override: Some(1), ..Default::default() }).any_active());
         assert_eq!(
             resolve(Settings { preset: 2, ..Default::default() }),
             Resolved {
@@ -482,6 +499,30 @@ mod tests {
             crate::block_rewrites::CyberpunkVR_FoveatedLightBuffersMode.load(Ordering::Relaxed),
             3
         );
+
+        // Transitioning Performance (lights_vrs=1) -> Balanced (lights_vrs=0) clears live lights_mode cleanly
+        // and omits unset overrides when serialized.
+        seed_pending();
+        unsafe {
+            assert!(parse_setting(c"xr_foveated_lighting=2".as_ptr()));
+        }
+        apply_pending();
+        assert_eq!(crate::rate_foveation::lights_mode(), 1);
+        seed_pending();
+        unsafe {
+            assert!(parse_setting(c"xr_foveated_lighting=1".as_ptr()));
+        }
+        apply_pending();
+        assert_eq!(crate::rate_foveation::lights_mode(), 0);
+        assert_eq!(
+            crate::block_rewrites::CyberpunkVR_FoveatedAoMode.load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            crate::block_rewrites::CyberpunkVR_FoveatedSsrMode.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(settings_text(get_settings()).into_string().unwrap(), "xr_foveated_lighting=1\n");
 
         // Removing keys in a subsequent INI poll reverts cleanly to 0 (off).
         seed_pending();
