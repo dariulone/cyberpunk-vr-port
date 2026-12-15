@@ -230,6 +230,7 @@ pub extern "C" fn cvr_ensure_live_control_file_exists() {
     w(c"xr_vcache_affinity=1\n");
     w(c"xr_menu_rect=0\n");
     w(c"xr_menu_fov=65.0\n");
+    w(c"xr_world_ui_atlas=4096\n");
     w(c"xr_menu_follow_deg=60.0\n");
     w(c"xr_hud_stereo_depth=1\n");
     w(c"xr_hud_fov=70.0\n");

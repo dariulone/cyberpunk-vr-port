@@ -3,23 +3,67 @@
 //! tiers and the separate full-size target, using its original coverage rules.
 use core::cell::Cell;
 use cvr_engine::code::read;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 type Size = [f32; 2];
 const STOCK: u32 = 2048;
 const DEFAULT: u32 = 4096;
 
-fn parse(text: &str) -> Option<u32> {
-    let (_, value) = text
+const SIZES: [u32; 4] = [STOCK, DEFAULT, 6144, 8192];
+
+// A missing key includes older vrport.ini files. An explicit but invalid
+// size opts out. Never use an arbitrary value as a texture dimension.
+fn parse(text: &str) -> u32 {
+    let entry = text
         .trim_start_matches('\u{feff}')
         .lines()
+        .rev()
         .filter_map(|line| line.split_once('='))
-        .find(|(key, _)| key.trim() == "size")?;
-    match value.trim() {
-        "2048" => Some(STOCK),
-        "4096" => Some(DEFAULT),
-        "6144" => Some(6144),
-        _ => None,
+        .find(|(key, _)| key.trim() == "xr_world_ui_atlas");
+    let Some((_, value)) = entry else {
+        return DEFAULT;
+    };
+    value
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| SIZES.contains(n))
+        .unwrap_or(STOCK)
+}
+
+// The game constructs the atlas at startup. Menu edits and file reloads
+// only change the next launch, even if the builder runs again this session.
+pub(super) struct Setting {
+    pub(super) startup: u32,
+    requested: AtomicU32,
+}
+
+impl Setting {
+    fn new(startup: u32) -> Self {
+        Self {
+            startup,
+            requested: AtomicU32::new(startup),
+        }
     }
+
+    pub(super) fn pixels(&self) -> u32 {
+        self.requested.load(Relaxed)
+    }
+
+    pub(super) fn index(&self) -> i32 {
+        (self.pixels() / STOCK) as i32 - 1
+    }
+
+    pub(super) fn select(&self, index: i32) {
+        if let Some(&size) = SIZES.get(index as usize) {
+            self.requested.store(size, Relaxed);
+        }
+    }
+}
+
+// One mip, RGBA8 sRGB, four bytes per texel.
+pub(super) fn mib(pixels: u32) -> i32 {
+    (u64::from(pixels).pow(2) * 4 / (1024 * 1024)) as i32
 }
 
 // The atlas functions are generic. Restrict scaling to this thread, exact
@@ -103,7 +147,7 @@ fn packed_size(atlas: usize, size: *const Size) -> Option<Size> {
 }
 
 #[cfg(feature = "rust-build")]
-pub(super) use hooks::{enabled, install};
+pub(super) use hooks::{enabled, install, reload, setting};
 
 #[cfg(feature = "rust-build")]
 mod hooks {
@@ -126,22 +170,29 @@ mod hooks {
     static mut ORIGINAL_CREATE: *mut c_void = core::ptr::null_mut();
     static mut ORIGINAL_PACK: *mut c_void = core::ptr::null_mut();
 
-    fn side() -> u32 {
-        static SIDE: OnceLock<u32> = OnceLock::new();
-        *SIDE.get_or_init(|| {
-            let path = paths::file(paths::Folder::Config, "world_ui_atlas.ini");
-            match std::fs::read_to_string(path) {
-                Err(e) if e.kind() == ErrorKind::NotFound => DEFAULT,
-                text => text.ok().and_then(|s| parse(&s)).unwrap_or_else(|| {
-                    log!("[world-ui] unreadable or invalid world_ui_atlas.ini, keeping 2048\n");
-                    STOCK
-                }),
+    fn read_config() -> u32 {
+        let path = paths::file(paths::Folder::Config, "vrport.ini");
+        match std::fs::read(path) {
+            Ok(bytes) => parse(&String::from_utf8_lossy(&bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => DEFAULT,
+            Err(_) => {
+                log!("[world-ui] cannot read vrport.ini, keeping 2048\n");
+                STOCK
             }
-        })
+        }
+    }
+
+    pub(crate) fn setting() -> &'static Setting {
+        static SETTING: OnceLock<Setting> = OnceLock::new();
+        SETTING.get_or_init(|| Setting::new(read_config()))
+    }
+
+    pub(crate) fn reload() {
+        setting().requested.store(read_config(), Relaxed);
     }
 
     pub(crate) extern "C" fn enabled() -> bool {
-        side() != STOCK
+        setting().startup != STOCK
     }
 
     unsafe extern "C" fn build(manager: usize) {
@@ -158,7 +209,7 @@ mod hooks {
     unsafe extern "C" fn create(atlas: usize, size: *const Size, texture: u8, padding: f32) {
         // SAFETY: the guarded 2.51 texture packer initializer.
         let original = unsafe { core::mem::transmute::<*mut c_void, Create>(ORIGINAL_CREATE) };
-        let pixels = side();
+        let pixels = setting().startup;
         let changed = initialize(atlas, size, texture, padding, pixels, |dimensions| {
             // SAFETY: the initializer copies the two dimensions during this call.
             unsafe { original(atlas, dimensions, texture, padding) }
@@ -230,13 +281,34 @@ mod tests {
 
     #[test]
     fn settings() {
-        assert_eq!(DEFAULT, 4096);
-        for size in [2048, 4096, 6144] {
-            assert_eq!(parse(&format!("# atlas\r\nsize = {size}\r\n")), Some(size));
+        assert_eq!(parse(""), 4096);
+        assert_eq!(parse("xr_menu_fov=65\n# xr_world_ui_atlas=8192"), 4096);
+        assert_eq!(parse("\u{feff}xr_world_ui_atlas = 6144\r\n"), 6144);
+        assert_eq!(
+            parse("xr_world_ui_atlas=8192\nxr_world_ui_atlas=2048"),
+            STOCK
+        );
+        for bad in ["", "0", "8193", "-1", "2.5", "16384"] {
+            assert_eq!(parse(&format!("xr_world_ui_atlas={bad}")), STOCK);
         }
-        for bad in ["", "size=0", "size=8192", "size=2.5", "other_size=6144"] {
-            assert_eq!(parse(bad), None);
+    }
+
+    #[test]
+    fn menu_changes_only_the_next_launch() {
+        let setting = Setting::new(DEFAULT);
+        assert_eq!(setting.index(), 1);
+        for (index, size, memory) in [(0, 2048, 16), (1, 4096, 64), (2, 6144, 144), (3, 8192, 256)]
+        {
+            setting.select(index);
+            assert_eq!(setting.index(), index);
+            assert_eq!(setting.pixels(), size);
+            assert_eq!(mib(size), memory);
+            assert_eq!(setting.startup, DEFAULT);
+            assert_eq!(parse(&format!("xr_world_ui_atlas={size}\n")), size);
         }
+        setting.select(4);
+        setting.select(-1);
+        assert_eq!(setting.pixels(), 8192);
     }
 
     #[test]
@@ -280,7 +352,7 @@ mod tests {
 
     #[test]
     fn preserves_every_shared_slot_and_ignores_other_builds() {
-        for scale in [2, 3] {
+        for scale in [2, 3, 4] {
             building(Some(42), || {
                 let size = [32.; 2];
                 assert_eq!(packed_size(42, &size), None);

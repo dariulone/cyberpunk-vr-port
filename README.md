@@ -198,15 +198,23 @@ Each hand is independent: hold the wheel with one and keep a gun in the other.
 
 ## Settings
 
-Most settings are in the **VR menu → Settings** and in the **F10 overlay** (point, click and drag with the
+Every setting is in the **VR menu → Settings** and in the **F10 overlay** (point, click and drag with the
 controllers): world scale and IPD, stereo, frame generation, HUD, controls, avatar and calibration, driving.
 They are saved in `cyberpunkvrport\config\vrport.ini`.
 
-Street signs, ads and other in-world screens share a texture. VR uses a 4096 x 4096 texture by default.
-To change it, create `cyberpunkvrport\config\world_ui_atlas.ini` with one line, `size=2048`, `size=4096` or `size=6144`,
-then restart the game. With 2048 the game uses its original layout without the atlas hooks. At four bytes
-per pixel, 4096 uses 48 MiB more than 2048 and 6144 uses 128 MiB more. The separate 2048 target stays
-unchanged. A larger atlas can cost GPU time when screens repaint.
+Under **General → Signs and screens**, **World UI atlas** adjusts the resolution of street signs, ads
+and other in-world screens. Restart the game to apply a change. The menu shows VRAM for the shared
+texture and how much it adds over 2K. The separate 2048 target stays unchanged.
+
+| Atlas | Shared texture | Extra VRAM over stock |
+| --- | --- | --- |
+| 2K (stock, atlas hooks off) | 16 MiB | 0 MiB |
+| 4K (default) | 64 MiB | 48 MiB |
+| 6K | 144 MiB | 128 MiB |
+| 8K | 256 MiB | 240 MiB |
+
+Larger sizes can cost GPU time when screens repaint. The corresponding `xr_world_ui_atlas` values
+in `vrport.ini` are `2048`, `4096`, `6144` and `8192`.
 
 The launcher, shown before the game starts, picks the headset and the resolution and has a **DEBUG** switch: leave
 it off for play, it is for bug reports.

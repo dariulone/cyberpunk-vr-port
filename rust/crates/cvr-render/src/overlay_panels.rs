@@ -2198,6 +2198,21 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         }
         ui::pop_id();
     }
+    if ui::collapsing_header(c"SIGNS AND SCREENS", DEFAULT_OPEN) {
+        use crate::world_ui_atlas::{mib, setting};
+        let atlas = setting();
+        let mut index = atlas.index();
+        if ui::combo(c"World UI atlas (restart)", &mut index, &[c"2K", c"4K", c"6K", c"8K"]) {
+            atlas.select(index);
+            changed = true;
+        }
+        let pixels = atlas.pixels();
+        let memory = mib(pixels);
+        ui::text_disabled(c"%d MiB VRAM (+%d MiB vs 2K)", &[Arg::I(memory), Arg::I(memory - mib(2048))]);
+        if pixels != atlas.startup {
+            ui::text_colored([1.0, 0.8, 0.35, 1.0], c"Restart the game to apply", &[]);
+        }
+    }
     if ui::collapsing_header(c"GAME MENUS", DEFAULT_OPEN) {
         changed |= checkbox_int(c"VR menu quad", &mut st.xrMenuRect);
         changed |= ui::slider_float(c"VR menu FOV", &mut st.xrMenuFov, 30.0, 120.0, c"%.1f deg");

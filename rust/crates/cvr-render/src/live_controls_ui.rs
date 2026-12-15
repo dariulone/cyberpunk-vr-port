@@ -589,6 +589,7 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     o.f(c"xr_force_fov=%.3f\n", st.xrForceFov);
     o.i(c"xr_menu_rect=%d\n", b(st.xrMenuRect != 0));
     o.f(c"xr_menu_fov=%.3f\n", st.xrMenuFov);
+    o.i(c"xr_world_ui_atlas=%d\n", crate::world_ui_atlas::setting().pixels() as i32);
     o.f(
         c"xr_menu_follow_deg=%.3f\n",
         if st.xrMenuFollowDeg >= 5.0 {
