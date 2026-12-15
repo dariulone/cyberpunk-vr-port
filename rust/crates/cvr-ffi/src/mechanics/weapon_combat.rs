@@ -148,7 +148,6 @@ struct Hand {
     last_begin: f64,
     wire_cast: bool,
     wire_sequence: u32,
-    wire_recovered: Option<u64>,
     began_on_hit: bool,
     peak: f64,
 }
@@ -175,7 +174,6 @@ fn fresh(now: f64) -> Hand {
         last_begin: -10.0,
         wire_cast: false,
         wire_sequence: 0,
-        wire_recovered: None,
         began_on_hit: false,
         peak: 0.0,
     }
@@ -461,7 +459,7 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
             s.hands[side] = Some(h);
             continue;
         }
-        let previous_epoch = h.epoch.replace(header[3]);
+        h.epoch = Some(header[3]);
         if kind == 3 {
             let prev = h.points.clone().unwrap_or_default();
             let span = h.time.map(|t| now - t).unwrap_or(dt);
@@ -586,14 +584,11 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
         } else {
             h.armed && speed >= threshold && now >= h.mute
         };
-        if !wire || h.wire_sequence != seq {
-            h.wire_recovered = None;
-        }
         h.wire_sequence = seq;
         h.wire_cast = cast;
         if begin && now - h.last_begin >= 0.12 {
             h.strong = if wire {
-                cvr_rig::monowire::strong(side)
+                cvr_rig::monowire::STRONG[side].load(std::sync::atomic::Ordering::Acquire)
             } else {
                 shared(if side == 0 { 154 } else { 160 }) > 0.5
             } || super::melee::post_leap_strong(player);
@@ -616,24 +611,7 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
             };
             let radius = if kind == 3 { 0.035 } else { 0.08 };
             let peak = if h.peak > 0.0 { h.peak } else { speed };
-            let hit = super::melee::contacts(
-                player,
-                weapon,
-                side as i32,
-                &d3(&points),
-                &d3(&prev),
-                radius,
-                !active,
-                !h.began_on_hit,
-                h.strong,
-                peak,
-                (wire && active).then_some(super::melee::WireRetry {
-                    previous: previous_epoch,
-                    epoch: header[3] as u32,
-                    sequence: seq,
-                    recovered: &mut h.wire_recovered,
-                }),
-            );
+            let hit = super::melee::contacts(player, weapon, side as i32, &d3(&points), &d3(&prev), radius, !active, !h.began_on_hit, h.strong, peak);
             if hit > 0 {
                 h.began_on_hit = true;
             }

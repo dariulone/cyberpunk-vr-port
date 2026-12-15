@@ -188,7 +188,9 @@ pub fn retire_wire() {
     for grip in &RAW_GRIP {
         grip.store(false, Ordering::Relaxed);
     }
-    crate::monowire::RAW.store(0, Ordering::Release);
+    for strong in &crate::monowire::STRONG {
+        strong.store(false, Ordering::Release);
+    }
     RESET_WIRE.store(true, Ordering::Release);
 }
 
@@ -878,9 +880,8 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                 }
             }
         }
-        crate::monowire::TRIGGERS.store(WIRE_CFG.triggers, Ordering::Release);
         PAIR_ACTIVE.store(true, Ordering::Relaxed);
-        if let Some(span) = handoff.filter(|_| crate::monowire::draw::enabled(WIRE_CFG)) {
+        if let Some(span) = handoff.filter(|_| WIRE_CFG.quick_draw) {
             PICKUP.resume(span);
         }
         let right = world(COMBAT[1].hand);
@@ -937,7 +938,7 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
         && !PICKUP.latched
         && valid(COMBAT[0].wire_source)
         && cvr_cyberware_selected_kind() == 3
-        && crate::monowire::GATE.load(Ordering::Relaxed) == 0;
+        && !crate::monowire::BLOCKED.load(Ordering::Relaxed);
     if advance || !waiting {
         HINT.tick(waiting, dt, WIRE_CFG.hint_delay);
         if advance {
@@ -1137,12 +1138,6 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                 output.count[side] = 0;
                 RESET_WIRE.store(true, Ordering::Release);
                 continue;
-            }
-            if outbound.is_some() && !PAIR.turning && PAIR.casting(side) {
-                crate::monowire::contact::publish(
-                    epoch, side, crate::monowire::SEQUENCE[side].load(Ordering::Acquire),
-                    c.length.min(REACH) * WIRE_CFG.reach, shown, c.dynamics.point,
-                );
             }
             if let Some(frame) = surface.as_mut() {
                 frame.capture(side, shown, &c.dynamics.planes);
@@ -1372,21 +1367,4 @@ pub unsafe extern "C" fn cvr_cyberware_collision_info(values: *mut f32) {
     let stamp = COLLISION_STAMP[0].max(COLLISION_STAMP[1]);
     *values.add(2) = if stamp != 0 { now_ms().wrapping_sub(stamp) as f32 } else { -1.0 };
     *values.add(3) = ((if grip(0) { 1 } else { 0 }) | (if grip(1) { 2 } else { 0 })) as f32;
-}
-
-/// One step of a line the caller holds (cvr::cyberware::Wire's layout): the parity trace steps the C++ and the Rust
-/// simulation on the same inputs.
-#[cfg(feature = "wire-parity")]
-#[no_mangle]
-pub unsafe extern "C" fn cvr_cyberware_wire_step(
-    wire: *mut Wire,
-    anchor: *const f32,
-    direction: *const f32,
-    grip: bool,
-    dt: f32,
-    length: f32,
-    carry: *const f32,
-) {
-    let v = |p: *const f32| v3(*p, *p.add(1), *p.add(2));
-    (*wire).step(v(anchor), v(direction), grip, dt, length, v(carry));
 }

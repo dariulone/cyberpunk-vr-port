@@ -4,7 +4,6 @@ pub struct Settings {
     pub sensitivity: f32,
     pub reach: f32,
     pub tempo: f32,
-    pub triggers: bool,
     pub travel: f32,
     pub quick_draw: bool,
     pub hint_delay: f32,
@@ -18,7 +17,6 @@ impl Settings {
         sensitivity: 1.,
         reach: 1.,
         tempo: cvr_settings::monowire::DEFAULT,
-        triggers: true,
         travel: 0.105,
         quick_draw: true,
         hint_delay: 2.,
@@ -51,10 +49,9 @@ impl Settings {
                 "recovery" => cfg.vanish = option("vanish", "return")?,
                 "far_width" => cfg.far_width = number()?.clamp(1., 9.),
                 "travel_cm" => cfg.travel = number()?.clamp(5., 30.) * 0.01,
-                "deploy" => cfg.triggers = option("triggers", "grips")?,
                 // Ignore retired keys in existing files without discarding other settings.
                 "native_pose" | "scissors" | "record" | "style" | "draw" | "mode" | "grips"
-                | "join" => continue,
+                | "join" | "deploy" => continue,
                 "sensitivity" => cfg.sensitivity = number()?.clamp(0.5, 2.),
                 "reach" => cfg.reach = number()?.clamp(0.5, 1.),
                 "tempo" => {

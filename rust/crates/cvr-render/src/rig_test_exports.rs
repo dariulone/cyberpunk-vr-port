@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize
 /// the controllers pressed them, so a harness can drive the whole input path -- shared slots, the merge, the
 /// game's own actions. The OpenXR simulator does not map the port's boolean actions; written by a test process
 /// only, and 0 in normal play. Bits 16/17 hold the left/right grip fully: the simulator's pose command has no
-/// grip, and the monowire deploys and swings only while one is held.
+/// grip. Monowire deployment uses both triggers.
 #[no_mangle]
 pub static mut CyberpunkVR_TestPadButtons: i32 = 0;
 #[no_mangle]

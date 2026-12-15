@@ -41,7 +41,7 @@ vrik = ["rig", "cvr-render/rust-build"]
 # the exported state the Rust build defines and the reservation hooks' runtimes, without the plugin's entry points.
 probe-test = ["cvr-render/probe-exports"]
 # tools/vrik_tests' Rust variants: the solve with the exported state it reaches by name (cvr-render's rig_test_exports.rs).
-rig-exports = ["rig", "cvr-render/rig-exports", "cvr-rig/wire-parity"]
+rig-exports = ["rig", "cvr-render/rig-exports"]
 
 [lints]
 workspace = true

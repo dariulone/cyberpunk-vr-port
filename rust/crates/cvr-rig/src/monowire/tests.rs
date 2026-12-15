@@ -423,9 +423,11 @@ fn motion_waits_for_cast_then_latches() {
 
 #[test]
 fn retired_options_do_not_change_motion_or_discard_tuning() {
-    let custom = "deploy=triggers\nquick_draw=1\ntempo=1.365\nreach=0.7\nfar_width=7";
+    let custom = "quick_draw=1\ntempo=1.365\nreach=0.7\nfar_width=7";
     let cfg = Settings::parse(custom).unwrap();
     for old in [
+        "deploy=grips",
+        "deploy=triggers",
         "native_pose=0",
         "scissors=lunge",
         "record=1",
@@ -434,7 +436,8 @@ fn retired_options_do_not_change_motion_or_discard_tuning() {
         assert_eq!(Settings::parse(&format!("{old}\n{custom}")), Some(cfg));
         assert_eq!(Settings::parse(&format!("{custom}\n{old}")), Some(cfg));
     }
-    assert!(draw::enabled(cfg));
+    assert!(cfg.quick_draw);
+    assert!(!Settings::parse("deploy=grips\nquick_draw=0").unwrap().quick_draw);
     assert_eq!((cfg.tempo, cfg.reach, cfg.far_width), (1.365, 0.7, 7.));
 }
 #[test]
@@ -828,21 +831,7 @@ fn rejects_malformed_frame_lengths() {
     }
 }
 #[test]
-fn grips() {
-    for bits in 0u32..16 {
-        let raw = (0..4).fold(0u32, |v, i| v | (((bits >> i) & 1) * 255 << (8 * i)));
-        let t = [bits & 4 != 0, bits & 8 != 0];
-        assert_eq!(buttons(true, true, true, raw), [t[0] && t[1]; 2]);
-        assert_eq!(buttons(false, false, true, raw), [false; 2]);
-        assert_eq!(buttons(true, false, true, raw), t);
-        assert_eq!(
-            buttons(true, false, false, raw),
-            [bits & 1 != 0, bits & 2 != 0]
-        );
-    }
-    assert_eq!(buttons(true, true, true, 0x807fffff), [false; 2]);
-    assert_eq!(buttons(true, true, true, 0x80800000), [true; 2]);
-    assert!(!Settings::parse("deploy=grips").unwrap().triggers);
+fn deployment_requires_both_triggers() {
     for motion in MOTIONS {
         let mut s = Sim::for_motion(motion, 90);
         for _ in 0..30 {

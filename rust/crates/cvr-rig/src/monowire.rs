@@ -5,7 +5,6 @@ use cvr_body::cmath::{cos, exp, sin};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-pub mod contact;
 pub mod draw;
 pub mod heat;
 mod render;
@@ -26,23 +25,9 @@ enum Motion {
     Overhead,
 }
 
-pub static RAW: AtomicU32 = AtomicU32::new(0);
+pub static STRONG: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 pub static TAUT: AtomicBool = AtomicBool::new(false);
-pub static TRIGGERS: AtomicBool = AtomicBool::new(true);
-pub static GATE: AtomicU32 = AtomicU32::new(0);
-pub fn buttons(available: bool, both: bool, triggers: bool, raw: u32) -> [bool; 2] {
-    let v = if triggers { raw >> 16 } else { raw };
-    let pressed = [v & 255 >= 128, (v >> 8) & 255 >= 128];
-    if !available || (both && pressed != [true, true]) {
-        [false, false]
-    } else {
-        pressed
-    }
-}
-pub fn strong(side: usize) -> bool {
-    let raw = RAW.load(Ordering::Acquire);
-    buttons(true, false, !TRIGGERS.load(Ordering::Acquire), raw)[side]
-}
+pub static BLOCKED: AtomicBool = AtomicBool::new(false);
 
 pub static REQUESTED: Mutex<Settings> = Mutex::new(Settings::DEFAULT);
 pub static PAIR_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -119,7 +104,7 @@ pub type HousingPose = ([f64; 3], [f64; 4]);
 pub static HOUSING: Mutex<Option<(std::time::Instant, HousingPose)>> = Mutex::new(None);
 pub static RUMBLE: AtomicU32 = AtomicU32::new(0);
 pub fn housing_pose() -> Option<HousingPose> {
-    if !HINT_VISIBLE.load(Ordering::Relaxed) || GATE.load(Ordering::Relaxed) != 0 {
+    if !HINT_VISIBLE.load(Ordering::Relaxed) || BLOCKED.load(Ordering::Relaxed) {
         return None;
     }
     let (stamp, pose) = (*HOUSING.try_lock().ok()?)?;

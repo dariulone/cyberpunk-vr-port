@@ -1,6 +1,5 @@
 //! Manual draw from empty hands. An equip request can finish after the hands
 //! have separated, so keep the initial pinch for this one continuous hold.
-use super::Settings;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static INPUT: AtomicU64 = AtomicU64::new(0);
@@ -25,10 +24,6 @@ pub fn observe(now: u64, allowed: bool, free: bool, left: bool, right: bool) {
         (now << 3) | (u64::from(free) << 2) | buttons,
         Ordering::Release,
     );
-}
-
-pub fn enabled(cfg: Settings) -> bool {
-    cfg.quick_draw && cfg.triggers
 }
 
 #[derive(Default)]
@@ -226,9 +221,5 @@ mod tests {
         assert!(decode(600, token, 590 << 3 | 1).is_none());
         assert!(decode(600, token, 150 << 3 | 3).is_none());
         assert!(decode(1200, token, 1200 << 3 | 3).is_none());
-        assert!(enabled(Settings::DEFAULT));
-        for text in ["quick_draw=0", "deploy=grips"] {
-            assert!(!enabled(Settings::parse(text).unwrap()));
-        }
     }
 }

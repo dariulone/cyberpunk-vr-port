@@ -230,7 +230,7 @@ fn try_pull(s: &mut State, pl: &Handle, now: u64, span: f32) {
     use cvr_rig::monowire::{draw, REQUESTED};
     super::weapon_combat::poll_wire_settings();
     let Ok(cfg) = REQUESTED.try_lock().map(|settings| *settings) else { return };
-    if !draw::enabled(cfg) {
+    if !cfg.quick_draw {
         return;
     }
     let Ok(drop) = check_hands(pl) else { return };
