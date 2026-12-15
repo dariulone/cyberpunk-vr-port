@@ -691,13 +691,22 @@ pub(super) fn sweep_hit(pl: &Handle, weapon: &Handle, start: [f32; 4], end: [f32
     if super::blade::kind(weapon) > 0 {
         return super::blade::sweep(pl, weapon, &prev_start, &prev_end, &start, &end, passive, begin_on_contact, tracked, strong, speed);
     }
-    contacts(pl, weapon, 1, &[f3(start), f3(end)], &[f3(prev_start), f3(prev_end)], radius, passive, begin_on_contact, strong, speed)
+    contacts(pl, weapon, 1, &[f3(start), f3(end)], &[f3(prev_start), f3(prev_end)], radius, passive, begin_on_contact, strong, speed, None)
 }
+
+mod wire_contact;
+pub(super) use wire_contact::Retry as WireRetry;
+
+fn hostile(npc: &Handle) -> bool {
+    r::is_a(npc, "NPCPuppet") && r::b(npc, "IsActive", &[]) && !r::b(npc, "IsDead", &[])
+        && !super::blade::sb("GameObject", "IsFriendlyTowardsPlayer", &[A::H(npc)])
+}
+
 /// PlayerPuppet.VRCyberwareContacts: each segment of the arm's (or the weapon's) points swept from the last check by
 /// "Melee" rays; a hostile person's hit shape crossed (VRBladeSweptContact) is struck once while it stays in touch --
 /// beginning the stroke on that contact when asked.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], previous: &[V3], radius: f64, passive: bool, mut begin_on_contact: bool, strong: bool, speed: f64) -> i32 {
+pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], previous: &[V3], radius: f64, passive: bool, mut begin_on_contact: bool, strong: bool, speed: f64, wire: Option<WireRetry<'_>>) -> i32 {
     let sq = super::game_system("GetSpatialQueriesSystem");
     if weapon.is_null() || !(0..=1).contains(&side) || points.len() < 2 || points.len() > 46 || previous.len() != points.len() || holster_intent(pl) || sq.is_null() {
         return 0;
@@ -712,6 +721,7 @@ pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], p
         return 0;
     }
     let p4 = |v: V3| [v[0] as f32, v[1] as f32, v[2] as f32, 1.0f32];
+    let marked = |id| with(pl, |c| c.swings[side as usize].as_ref().filter(|s| s.weapon.instance as usize == w).is_some_and(|s| s.targets.contains(&id)));
     let (mut touching, mut count) = (Vec::new(), 0);
     for i in 0..points.len() - 1 {
         let (old_a, old_b, a, b) = (p4(previous[i]), p4(previous[i + 1]), p4(points[i]), p4(points[i + 1]));
@@ -722,7 +732,7 @@ pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], p
         }
         let npc = trace.entity();
         let trace_on = !passive && std::env::var("CVR_MELEE_TRACE").is_ok_and(|v| v == "1");
-        if !r::is_a(&npc, "NPCPuppet") || !r::b(&npc, "IsActive", &[]) || r::b(&npc, "IsDead", &[]) || super::blade::sb("GameObject", "IsFriendlyTowardsPlayer", &[A::H(&npc)]) {
+        if !hostile(&npc) {
             if trace_on {
                 let class = if npc.is_null() { String::from("nothing") } else { super::belt::class_name(&npc) };
                 cvr_host::log!("[melee-trace] contacts: segment {i} traced {class}: not a hostile active person\n");
@@ -738,7 +748,7 @@ pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], p
         if overlap[3] > 0.5 {
             touching.push(id);
         }
-        let already = with(pl, |c| c.swings[side as usize].as_ref().filter(|s| s.weapon.instance as usize == w).is_some_and(|s| s.targets.contains(&id)));
+        let already = wire.as_ref().is_some_and(|retry| retry.claimed(id)) || marked(id);
         if overlap[3] > 0.5 && moving && !passive && !already {
             let mut from = super::blade::lerp(&old_a, &old_b, overlap[1]);
             let mut to = super::blade::lerp(&a, &b, overlap[1]);
@@ -755,6 +765,28 @@ pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], p
             if has_swing(pl) && attack(pl, side, f3(from), f3(to), id, radius.clamp(0.02, 0.10), None) {
                 mark_target(pl, side, id);
                 count += 1;
+            }
+        }
+    }
+    // Give native contacts priority. A retry can only start a previously
+    // unmatched stroke, and uses the same stamina, attack and ticket paths.
+    if let Some(retry) = wire.filter(|r| r.unmatched(passive, begin_on_contact, count)) {
+        if let Some((id, hit)) = retry.find(&sq, side as usize, &touching, marked) {
+            let xyz = |v: cvr_rig::wire::Vec3| [f64::from(v.x), f64::from(v.y), f64::from(v.z)];
+            if begin_swing(pl, weapon, side, strong, speed)
+                && has_swing(pl)
+                && attack(pl, side, xyz(hit.from), xyz(hit.to), id, radius.clamp(0.02, 0.10), None)
+            {
+                *retry.recovered = Some(id);
+                mark_target(pl, side, id);
+                touching.push(id);
+                count += 1;
+                if cvr_rig::monowire::RECORDING.load(std::sync::atomic::Ordering::Acquire) {
+                    cvr_host::log!(
+                        "[WireContact] recovered epoch={} side={} seq={} npc={id:#x} gap_mm={:.1}\n",
+                        retry.epoch, side, retry.sequence, hit.gap * 1000.
+                    );
+                }
             }
         }
     }

@@ -365,7 +365,7 @@ fn wire<T>(pl: &Handle, f: impl FnOnce(&mut Wire) -> T) -> T {
 #[repr(C, align(16))]
 struct TraceResult([f32; 24]);
 /// A ray with its hit's position and normal (SyncRaycastByQueryPreset, static only).
-fn ray(sq: &Handle, a: V3, b: V3, preset: &str) -> Option<(V3, V3)> {
+fn static_trace(sq: &Handle, a: V3, b: V3, preset: &str, short: bool) -> Result<Option<TraceResult>, ()> {
     let (a, b) = (v4(a, 1.0), v4(b, 1.0));
     let mut trace = TraceResult([0.0; 24]);
     let values = [
@@ -377,9 +377,42 @@ fn ray(sq: &Handle, a: V3, b: V3, preset: &str) -> Option<(V3, V3)> {
         Value::Bool(false),
     ];
     // SAFETY: the spatial queries system; the trace result's storage outlives the call.
-    let hit = unsafe { crate::script_call::method::<bool>(sq.instance, "SyncRaycastByQueryPreset", &values) }?;
-    let t = &trace.0;
-    hit.then(|| ([f64::from(t[0]), f64::from(t[1]), f64::from(t[2])], [f64::from(t[3]), f64::from(t[4]), f64::from(t[5])]))
+    // Physical magazine drops use five arguments. The wire simulator
+    // passes the optional dynamicOnly explicitly.
+    let args = if short { &values[..5] } else { &values[..] };
+    let hit = unsafe { crate::script_call::method::<bool>(sq.instance, "SyncRaycastByQueryPreset", args) }.ok_or(())?;
+    Ok(hit.then_some(trace))
+}
+fn ray(sq: &Handle, a: V3, b: V3, preset: &str) -> Option<(V3, V3)> {
+    let t = static_trace(sq, a, b, preset, false).ok()??.0;
+    Some((
+        [f64::from(t[0]), f64::from(t[1]), f64::from(t[2])],
+        [f64::from(t[3]), f64::from(t[4]), f64::from(t[5])],
+    ))
+}
+pub(super) const PRESETS: [&str; 4] = ["Bullet", "Camera", "Sight Blocker", "Melee"];
+pub(super) fn last_wire_surface() -> Option<(usize, i32)> {
+    let q = WIRE.try_lock().ok()?;
+    let w = q.as_ref()?;
+    (w.ray_hits > 0).then_some((w.preset, w.ray_hits))
+}
+
+/// Resolve materials only on the extra, visual-only probes. Read by the same
+/// reflected property used by hand_collision, without guessing a field offset.
+pub(super) fn heat_trace(sq: &Handle, a: V3, b: V3, index: usize, short: bool) -> Result<Option<([f32; 6], u64)>, ()> {
+    use red4ext_abi::cname::CName;
+    let Some(trace) = static_trace(sq, a, b, PRESETS[index], short)? else {return Ok(None)};
+    let t = trace.0;
+    static MATERIAL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let at = *MATERIAL.get_or_init(|| {
+        crate::script_call::class_any("physicsTraceResult")
+            .and_then(|c| c.property(CName::hashed("material")))
+            .map(|p| p.value_offset as usize)
+    });
+    let name = at
+        .filter(|&o| o % 4 == 0 && o <= 88)
+        .map_or(0, |o| u64::from(t[o / 4].to_bits()) | (u64::from(t[o / 4 + 1].to_bits()) << 32));
+    Ok(Some(([t[0], t[1], t[2], t[3], t[4], t[5]], name)))
 }
 /// VrWireTrace: the three presets in turn, from the one that hit last.
 fn wire_trace(pl: &Handle, sq: &Handle, a: V3, b: V3) -> Option<(V3, V3)> {
@@ -387,7 +420,7 @@ fn wire_trace(pl: &Handle, sq: &Handle, a: V3, b: V3) -> Option<(V3, V3)> {
     for attempt in 0..3 {
         let i = (start + attempt) % 3;
         wire(pl, |w| w.ray_tests += 1);
-        if let Some(h) = ray(sq, a, b, ["Bullet", "Camera", "Sight Blocker"][i]) {
+        if let Some(h) = ray(sq, a, b, PRESETS[i]) {
             wire(pl, |w| w.preset = i);
             return Some(h);
         }

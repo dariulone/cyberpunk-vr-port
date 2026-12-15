@@ -149,6 +149,7 @@ fn place_part(g: &mut Glow, side: usize, slots: &Handle, slot: &str) -> bool {
     carry(g, side, p, q)
 }
 fn off(g: &mut Glow) {
+    cvr_rig::monowire::HOUSING_ON.store(false, std::sync::atomic::Ordering::Relaxed);
     for side in 0..2 {
         if g.look[side].is_some() {
             let m = g.mesh[side].clone();
@@ -168,6 +169,22 @@ fn mark_rack(side: usize, slots: &Handle, slot: Option<&str>, on: bool) {
 /// M.frame: the glow for the holder's gun.
 pub(super) fn frame(g: &mut Glow, s: &mut State, weapon: &Handle, holder: Option<usize>, slots: &Handle, dt: f64) {
     g.time += dt;
+    use cvr_rig::monowire::{housing_pose, HOUSING_ON};
+    use std::sync::atomic::Ordering::Relaxed;
+    HOUSING_ON.store(false, Relaxed);
+    if holder.is_none() && weapon.is_null() && crate::archive_ext::WIRE_HINT_MOUNTED.load(std::sync::atomic::Ordering::Acquire) {
+        if let Some((pos, rot)) = housing_pose() {
+            if g.look[1].is_some() {
+                show(g, 1, None, None);
+            }
+            if carry(g, 0, pos, rot) && show(g, 0, Some(r"vrport\reload_glow\monowire_housing.mesh"), Some(PULSE)) {
+                HOUSING_ON.store(!g.pending[0], Relaxed);
+            } else {
+                off(g);
+            }
+            return;
+        }
+    }
     let (Some(holder), false) = (holder.filter(|h| *h < 2), weapon.is_null()) else {
         off(g);
         return;

@@ -2,12 +2,14 @@
 //! each digit from its current local toward straight, then toward the native fist, from grip, trigger and the right
 //! thumb; the baked per-hand corrections; finger tracking with spread. Exported under cvr_gestures_*; the C++
 //! namespace forwards (src/Anim/CharacterRigRust.cpp).
-use super::cyberware::{cvr_cyberware_selected_kind, cvr_cyberware_wire_deployment};
+use super::cyberware::{cvr_cyberware_selected_kind, wire_finger_deployment};
 use super::env::*;
 use super::reload::{cvr_anim_rest_finger_pose, cvr_anim_rest_finger_pose_right};
 use super::rig::{cvr_vrik_spread_axis, cvr_vrik_thumb_reference, VRIK_ReferenceFingerRotation};
 use super::*;
 use crate::data::{CALIBRATED_GESTURES, NATIVE_FIST};
+#[path = "wire_pose.rs"]
+mod wire_pose;
 use crate::gestures::{calibration_targets, evaluate, from_tracking, CalibrationWeights, Targets};
 use crate::math::{quat_conj, quat_mul, quat_norm};
 use core::ffi::{c_char, CStr};
@@ -288,6 +290,10 @@ unsafe fn pose_digits(buffer: *mut u8, side: i32, pose: &Targets, calibration: O
     let names = if side == 0 { &g_VRSmokeFingerNameL } else { &g_VRSmokeFingerName };
     let prefix = if side == 0 { 4 } else { 5 };
     let s = side as usize;
+    let native_wire =
+        crate::monowire::NATIVE_POSE.load(Ordering::Acquire) && super::cyberware::grip(s) && cvr_cyberware_selected_kind() == 3;
+    // One coherent weight for all digits, with a single frame read per hand.
+    let wire_amount = if native_wire { wire_finger_deployment(side).clamp(0., 1.) } else { 0. };
     for k in 0..count.min(32).max(0) as usize {
         let bone = indices[k];
         let mut reference = [0.0f32; 4];
@@ -301,7 +307,12 @@ unsafe fn pose_digits(buffer: *mut u8, side: i32, pose: &Targets, calibration: O
                 let q = br(buffer, bone);
                 let rest = a4(q);
                 let inverse = quat_conj(&fist.reference[s]);
-                let delta = quat_mul(&fist.closed[s], &inverse);
+                let closed_local = if native_wire {
+                    wire_pose::idle(suffix, s).unwrap_or(fist.closed[s])
+                } else {
+                    fist.closed[s]
+                };
+                let delta = quat_mul(&closed_local, &inverse);
                 let mut closed = quat_mul(&delta, &reference);
                 quat_norm(&mut closed);
                 let mut straight_goal = reference;
@@ -310,7 +321,12 @@ unsafe fn pose_digits(buffer: *mut u8, side: i32, pose: &Targets, calibration: O
                 }
                 let straight = blend(&rest, &straight_goal, pose.straight[fist.group]);
                 let mut out = blend(&straight, &closed, pose.closed[fist.group]);
-                if press_back_at != 0 {
+                if native_wire {
+                    // Absolute clip locals already contain the character's reference pose.
+                    // Bypass generic per-digit curl limits for a fully deployed line.
+                    out = blend(&rest, &closed_local, wire_amount);
+                }
+                if !native_wire && press_back_at != 0 {
                     press_back(s, fist.group, fist.suffix.as_bytes(), &delta, press_back_at, &mut out);
                 }
                 put4(q, &out);
@@ -318,7 +334,7 @@ unsafe fn pose_digits(buffer: *mut u8, side: i32, pose: &Targets, calibration: O
                 break;
             }
         }
-        if let Some(c) = calibration {
+        if let Some(c) = calibration.filter(|_| !native_wire) {
             let q = br(buffer, bone);
             let mut r = a4(q);
             apply_calibration(side, suffix, c, &mut r);
@@ -377,12 +393,14 @@ pub unsafe extern "C" fn cvr_gestures_apply(buffer: *mut u8) {
         return;
     }
     let kind = cvr_cyberware_selected_kind();
+
     let epoch = g_VrikFrameEpoch.load(Ordering::Relaxed);
     let mut unused = [0.0f32; 5];
     for side in 0..2i32 {
         let s = side as usize;
+        let wire = kind == 3 && super::cyberware::grip(s);
         // Gloves drive this hand in ApplyGloves, after every other finger layer.
-        if CyberpunkVR_FingerBones != 0 && super::fingergrip::cvr_fingergrip_tracked_curl(side, unused.as_mut_ptr()) {
+        if !wire && CyberpunkVR_FingerBones != 0 && super::fingergrip::cvr_fingergrip_tracked_curl(side, unused.as_mut_ptr()) {
             STATE[s] = STATE0;
             continue;
         }
@@ -409,10 +427,21 @@ pub unsafe extern "C" fn cvr_gestures_apply(buffer: *mut u8) {
         }
         // R3 belongs only to the right hand. L3 remains the game's ability.
         let thumb = side == 1 && ((controls >> 32) & 1) != 0;
-        let wire = kind == 3;
+
         let st = &mut STATE[s];
         if st.epoch != epoch {
-            let mut wanted = evaluate(grip, trigger, thumb, wire, cvr_cyberware_wire_deployment(side));
+            let deployment = wire_finger_deployment(side);
+            let mut wanted = evaluate(
+                if wire {
+                    deployment
+                } else {
+                    grip
+                },
+                trigger,
+                thumb,
+                wire,
+                deployment,
+            );
             if ringed {
                 // the finger in the guard is left as it is, the others out of the gun's way
                 for digit in 2..5 {
@@ -493,7 +522,9 @@ pub unsafe extern "C" fn cvr_gestures_apply_gloves(buffer: *mut u8) {
     for side in 0..2i32 {
         let s = side as usize;
         let mut curl = [0.0f32; 5];
-        if !super::fingergrip::cvr_fingergrip_tracked_curl(side, curl.as_mut_ptr()) {
+        if (cvr_cyberware_selected_kind() == 3 && super::cyberware::grip(s))
+            || !super::fingergrip::cvr_fingergrip_tracked_curl(side, curl.as_mut_ptr())
+        {
             GLOVES[s] = GLOVE0;
             continue;
         }

@@ -2634,7 +2634,7 @@ fn handoff_flying_copy(s: &mut State, pl: &Handle, draw_key: u64) {
                 let qv = [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32];
                 let _ = m::<()>(&c.entity, "Teleport", &[Value::Ptr(pv.as_ptr().cast()), Value::Ptr(qv.as_ptr().cast())]);
             }
-            log!("[Holster] handed off flying weapon copy ({}) for immediate sidearm draw\n", c.look);
+            log!("[Holster] handed off flying weapon copy ({}) for immediate draw\n", c.look);
             Some(c.entity.clone())
         } else {
             None
@@ -3260,16 +3260,32 @@ pub(super) fn set_hidden(on: bool) -> bool {
 /// the action's EquipmentSystemWeaponManipulationRequest queued on the equipment system; VRHolsterMelee (formerly
 /// CyberpunkVRPort_Engine's vrport_holster_shared.reds) also marks the holster's intent, which the melee reads.
 pub(in crate::mechanics) fn equip_request(pl: &Handle, action: &str) {
+    let _ = equip_after_drop(pl, action, None);
+}
+/// Only a confirmed wrist draw can supply a drop key. Prepare the equipment
+/// request before giving the returning visual to the holster, then release
+/// the holster lock before calling back into the equipment system.
+pub(super) fn equip_after_drop(pl: &Handle, action: &str, drop: Option<u64>) -> bool {
     use super::lobby_rtti::{self as rt, A};
     let c = super::game_system("GetScriptableSystemsContainer");
     let equipment = rt::obj(&c, "Get", &[A::Name(red4ext_abi::cname::CName::hashed("EquipmentSystem").0)]);
     let req = super::lobby_ink::new("EquipmentSystemWeaponManipulationRequest");
     if equipment.is_null() || req.is_null() {
-        return;
+        return false;
     }
     super::menu_rt::hset(&req, "requestType", super::menu_rt::ev("EquipmentManipulationAction", action));
     super::menu_main::set_handle_prop(&req, "owner", pl);
+    if let Some(key) = drop {
+        let Ok(mut guard) = STATE.try_lock() else { return false };
+        let Some(s) = guard.as_mut() else { return false };
+        if s.pull.is_some() || super::gun_flight::held_by().is_some() || super::gun_flight::loose_item_key() != Some(key) {
+            return false;
+        }
+        // Zero cannot be a loose item key. Arm cyberware has no holster copy.
+        handoff_flying_copy(s, pl, 0);
+    }
     rt::call(&equipment, "QueueRequest", &[A::H(&req)]);
+    true
 }
 /// PlayerPuppet's m_vrHolsterIntentTime: the sim time of the last holstering (bits of an f64).
 static HOLSTER_INTENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

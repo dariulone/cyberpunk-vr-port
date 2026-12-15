@@ -180,8 +180,12 @@ pub(super) fn queries() -> Handle {
 }
 /// SpatialQueriesSystem.SyncRaycastByQueryPreset(start, end, preset, out trace, staticOnly false, dynamicOnly).
 pub(super) fn raycast(sq: &Handle, start: &V4, end: &V4, preset: &str, dynamic_only: bool, trace: &mut Trace) -> bool {
+    checked_raycast(sq, start, end, preset, dynamic_only, trace) == Some(true)
+}
+/// Callers validating unobstructed paths must distinguish a miss from a failed query.
+pub(super) fn checked_raycast(sq: &Handle, start: &V4, end: &V4, preset: &str, dynamic_only: bool, trace: &mut Trace) -> Option<bool> {
     if sq.is_null() {
-        return false;
+        return None;
     }
     let (s, e) = (with_w(*start, 1.0), with_w(*end, 1.0));
     let values = [
@@ -193,7 +197,7 @@ pub(super) fn raycast(sq: &Handle, start: &V4, end: &V4, preset: &str, dynamic_o
         crate::script_call::Value::Bool(dynamic_only),
     ];
     // SAFETY: the spatial queries system, held; the trace's storage outlives the call.
-    (unsafe { crate::script_call::method::<bool>(sq.instance, "SyncRaycastByQueryPreset", &values) }) == Some(true)
+    unsafe { crate::script_call::method::<bool>(sq.instance, "SyncRaycastByQueryPreset", &values) }
 }
 /// VrCyberwareContactMath.SweptTrace: rays along material points of the moving segment (one each 4 cm of its length,
 /// at most 33), the earliest contact's time along the motion (t); without one, the segment's end pose traced.

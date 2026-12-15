@@ -34,6 +34,7 @@ const EQUIP_MUTE: f64 = 0.8;
 const FIREARM_BASH_COOLDOWN: f64 = 0.70;
 
 type V3 = [f64; 3];
+mod wire_log;
 type V4 = [f32; 4];
 /// The points as f64 vectors (the swings' geometry in mechanics/melee.rs).
 fn d3(p: &[V4]) -> Vec<V3> {
@@ -100,7 +101,7 @@ fn paused() -> bool {
 fn entity_hash(o: &Handle) -> Option<u64> {
     super::frame_entity_id(o)
 }
-fn is_of_type(id: &[u64; 2], ty: &str) -> bool {
+pub(super) fn is_of_type(id: &[u64; 2], ty: &str) -> bool {
     let Some(t) = crate::script_call::enum_value("gamedataItemType", ty) else { return false };
     // the overload the ItemID fits in place, not the first by name (IsOfType / IsMelee also take a record handle)
     let values = [Value::Ptr(id.as_ptr().cast()), Value::U64(t as u64)];
@@ -146,7 +147,9 @@ struct Hand {
     strong: bool,
     whoosh: bool,
     last_begin: f64,
-    wire_live_until: f64,
+    wire_cast: bool,
+    wire_sequence: u32,
+    wire_recovered: Option<u64>,
     began_on_hit: bool,
     peak: f64,
 }
@@ -171,7 +174,9 @@ fn fresh(now: f64) -> Hand {
         strong: false,
         whoosh: false,
         last_begin: -10.0,
-        wire_live_until: -1.0,
+        wire_cast: false,
+        wire_sequence: 0,
+        wire_recovered: None,
         began_on_hit: false,
         peak: 0.0,
     }
@@ -278,6 +283,7 @@ fn kind(s: &mut State, weapon: &Handle, player: &Handle) -> i32 {
     let id = if weapon.is_null() { None } else { entity_hash(weapon) };
     if s.cached_id != Some(id) {
         if s.cached_kind == 3 {
+            wire_log::close();
             super::cyberware::wire_effect(player, &Handle::null(), false);
         }
         (s.cached_id, s.cached_kind, s.hands, s.previous_stamp, s.cached_ordinary) = (Some(id), 0, [None, None], None, false);
@@ -328,8 +334,94 @@ fn hand_equipment(player: &Handle) {
     native::<()>("VRHandEquipment", &[Value::Int32(mask)]);
 }
 
+struct WirePoll {
+    checked: Option<std::time::Instant>,
+    loaded: Option<(std::time::SystemTime, u64)>,
+}
+static WIRE_POLL: std::sync::Mutex<WirePoll> = std::sync::Mutex::new(WirePoll {
+    checked: None,
+    loaded: None,
+});
+
+/// Menu edits are also possible with empty hands or at the main menu.
+pub(super) fn wire_menu(flush: bool) {
+    use cvr_rig::monowire::{Settings, REQUESTED};
+
+    cvr_settings::monowire::service(flush, poll_wire_settings, |speed| {
+        let path = cvr_host::paths::file(cvr_host::paths::Folder::Config, "monowire.ini");
+        match Settings::save_tempo(&path, speed) {
+            Ok(cfg) => {
+                // Invalidate the old stamp even for equal-length edits. If the
+                // pose worker is busy, the next poll will pick up the file.
+                if let Ok(mut poll) = WIRE_POLL.try_lock() {
+                    poll.loaded = None;
+                    poll.checked = None;
+                }
+                if let Ok(mut dst) = REQUESTED.try_lock() {
+                    *dst = cfg;
+                }
+                cvr_host::log!("[Monowire] saved swing speed {:.3}x\n", cfg.tempo);
+                true
+            }
+            Err(err) => {
+                cvr_host::log!("[Monowire] could not save swing speed: {err}\n");
+                false
+            }
+        }
+    });
+}
+
+// The game thread polls the local file. The pose worker latches edits only at rest.
+pub(super) fn poll_wire_settings() {
+    use cvr_rig::monowire::{heat, Settings, REQUESTED};
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let Ok(mut poll) = WIRE_POLL.try_lock() else { return };
+    if poll.checked.is_some_and(|t| t.elapsed().as_millis() < 500) {
+        return;
+    }
+    poll.checked = Some(Instant::now());
+    let path = cvr_host::paths::file(cvr_host::paths::Folder::Config, "monowire.ini");
+    let enabled = crate::archive_ext::WIRE_HEAT_MOUNTED.load(Ordering::Acquire) && !path.with_file_name("monowire_heat.off").exists();
+    heat::ENABLED.store(enabled, Ordering::Release);
+    // Report the effective state once per change for local motion recordings.
+    if cvr_rig::monowire::RECORDING.load(Ordering::Acquire) {
+        static REPORTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+        if REPORTED.swap(enabled as u8, Ordering::Relaxed) != enabled as u8 {
+            cvr_host::log!("[WireHeat] enabled={} mounted={}\n", enabled, crate::archive_ext::WIRE_HEAT_MOUNTED.load(Ordering::Acquire));
+        }
+    }
+    let meta = match path.metadata() {
+        Ok(meta) if meta.len() <= 16 * 1024 => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut dst) = REQUESTED.try_lock() {
+                *dst = Settings::DEFAULT;
+                cvr_settings::monowire::loaded(dst.tempo);
+                poll.loaded = None;
+            }
+            return;
+        }
+        _ => return,
+    };
+    let stamp = meta.modified().ok().map(|t| (t, meta.len()));
+    if stamp.is_some() && stamp == poll.loaded {
+        return;
+    }
+    // Never latch a partially written or malformed file.
+    let Some(cfg) = Settings::from_file(&path) else { return };
+    if let Ok(mut dst) = REQUESTED.try_lock() {
+        *dst = cfg;
+        cvr_settings::monowire::loaded(cfg.tempo);
+        poll.loaded = stamp;
+    }
+}
+
 /// cyberware.lua's M.update: the implant's two swing histories.
 fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: i32) -> R<()> {
+    if kind == 3 {
+        poll_wire_settings();
+    }
     let threshold = if kind == 1 { GORILLA_SWING_SPEED } else { SWING_SPEED };
     let sound_threshold = if kind == 1 { GORILLA_WHOOSH_SPEED } else { WHOOSH_SPEED };
     if kind == 4 {
@@ -348,12 +440,11 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
         return Ok(());
     }
     let (header, origin4) = (data[0], data[1]);
-    let (left_n, right_n) = (header[1].max(0.0) as usize, header[2].max(0.0) as usize);
-    let tracking = 6 + left_n + right_n; // 0-based: Lua's 7 + y + z
-    if data.len() < tracking + 4 {
+    let Some([left_n, right_n]) = cvr_rig::monowire::frame_counts(header, data.len()) else {
         s.hands = [None, None];
         return Ok(());
-    }
+    };
+    let tracking = 6 + left_n + right_n;
     if let Some(prev) = s.previous_stamp {
         s.real_clock += age(origin4[3], prev);
     }
@@ -363,6 +454,9 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
         super::cyberware::wire_effect(player, weapon, left_n + right_n > 0);
     }
     let origin = v3(origin4);
+    let mut trace_active = [false; 2];
+    let mut trace_hits = [0; 2];
+    let mut trace_speed = [0.; 2];
     let mut offset = 6;
     for side in 0..2usize {
         let count = if side == 0 { left_n } else { right_n };
@@ -380,11 +474,13 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
             s.hands[side] = Some(h);
             continue;
         }
-        h.epoch = Some(header[3]);
+        let previous_epoch = h.epoch.replace(header[3]);
         if kind == 3 {
             let prev = h.points.clone().unwrap_or_default();
             let span = h.time.map(|t| now - t).unwrap_or(dt);
-            super::cyberware::collide_wire(player, side as i32, header[3] as i32, &d3(&points), &d3(&prev), span);
+            if !cvr_rig::monowire::TAUT.load(std::sync::atomic::Ordering::Acquire) {
+                super::cyberware::collide_wire(player, side as i32, header[3] as i32, &d3(&points), &d3(&prev), span);
+            }
         }
         let rel: Vec<V3> = points.iter().map(|p| sub(v3(*p), origin)).collect();
         let (control, rotation) = (data[tracking + side], data[tracking + 2 + side]);
@@ -492,27 +588,69 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
         } else {
             h.quiet_since = None;
         }
-        if h.armed && speed >= threshold && now >= h.mute && now - h.last_begin >= 0.12 {
-            h.strong = shared(if side == 0 { 154 } else { 160 }) > 0.5 || super::melee::post_leap_strong(player);
+        let wire = kind == 3;
+        let cast = wire && cvr_rig::monowire::CASTING[side].load(std::sync::atomic::Ordering::Acquire);
+        let seq = if wire {
+            cvr_rig::monowire::SEQUENCE[side].load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            0
+        };
+        let begin = if wire {
+            cast && (!h.wire_cast || seq != h.wire_sequence) && !teleport
+        } else {
+            h.armed && speed >= threshold && now >= h.mute
+        };
+        if !wire || h.wire_sequence != seq {
+            h.wire_recovered = None;
+        }
+        h.wire_sequence = seq;
+        h.wire_cast = cast;
+        if begin && now - h.last_begin >= 0.12 {
+            h.strong = if wire {
+                cvr_rig::monowire::strong(side)
+            } else {
+                shared(if side == 0 { 154 } else { 160 }) > 0.5
+            } || super::melee::post_leap_strong(player);
             (h.episode, h.began_on_hit, h.peak) = (true, false, speed);
             h.last_begin = now;
-            if kind == 3 && h.episode {
-                h.wire_live_until = now + 0.45;
-            }
             (h.armed, h.direction, h.whoosh) = (false, Some(velocity), false);
         }
         if h.episode {
             h.peak = h.peak.max(speed);
         }
-        if h.episode && sound_speed >= sound_threshold && !h.whoosh && now - h.last_whoosh >= MIN_GAP {
+        if h.episode && (if wire { begin } else { sound_speed >= sound_threshold }) && !h.whoosh && now - h.last_whoosh >= MIN_GAP {
             super::melee::whoosh(weapon, sound_speed >= FAST_SPEED, h.strong);
             (h.whoosh, h.last_whoosh) = (true, now);
         }
         if let Some(prev) = h.points.clone().filter(|p| p.len() == count) {
-            let active = (h.episode && instant >= threshold) || (kind == 3 && now < h.wire_live_until && wire_motion >= threshold);
+            let active = if wire {
+                cast && !teleport && wire_motion >= threshold
+            } else {
+                h.episode && instant >= threshold
+            };
             let radius = if kind == 3 { 0.035 } else { 0.08 };
             let peak = if h.peak > 0.0 { h.peak } else { speed };
-            let hit = super::melee::contacts(player, weapon, side as i32, &d3(&points), &d3(&prev), radius, !active, !h.began_on_hit, h.strong, peak);
+            let hit = super::melee::contacts(
+                player,
+                weapon,
+                side as i32,
+                &d3(&points),
+                &d3(&prev),
+                radius,
+                !active,
+                !h.began_on_hit,
+                h.strong,
+                peak,
+                (wire && active).then_some(super::melee::WireRetry {
+                    previous: previous_epoch,
+                    epoch: header[3] as u32,
+                    sequence: seq,
+                    recovered: &mut h.wire_recovered,
+                }),
+            );
+            trace_active[side] = active;
+            trace_hits[side] = hit;
+            trace_speed[side] = wire_motion;
             if hit > 0 {
                 h.began_on_hit = true;
             }
@@ -520,6 +658,12 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
         (h.rel, h.points, h.origin, h.time) = (Some(rel), Some(points), Some(origin), Some(now));
         (h.control, h.rotation, h.track_origin) = (Some(control), Some(rotation), Some(control[3]));
         s.hands[side] = Some(h);
+    }
+    if kind == 3 && cvr_rig::monowire::RECORDING.load(std::sync::atomic::Ordering::Acquire) {
+        let strong = [0usize, 1].map(|i| s.hands[i].as_ref().is_some_and(|h| h.strong));
+        wire_log::sample(&data, [left_n, right_n], trace_active, trace_hits, trace_speed, strong);
+    } else if kind == 3 {
+        wire_log::close();
     }
     Ok(())
 }
@@ -1105,6 +1249,12 @@ fn firearm_bash_update(s: &mut State, dt: f64, pl: &Handle, wpn: &Handle) {
 
 fn add3(a: V3, b: V3) -> V3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub(super) fn detach_wire() {
+    cvr_rig::monowire::draw::cancel();
+    cvr_rig::vrik::cyberware::retire_wire();
+    wire_log::close();
 }
 
 /// The mod's combatFrame after the weapon frame, every frame.

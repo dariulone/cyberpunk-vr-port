@@ -680,10 +680,21 @@ fn type_is(serializable: *mut c_void, name: &str) -> bool {
 
 // ---- mounting
 
+pub(crate) static WIRE_HEAT_MOUNTED: AtomicBool = AtomicBool::new(false);
+pub(crate) static WIRE_HINT_MOUNTED: AtomicBool = AtomicBool::new(false);
+
 /// The port's one archive (main's f9d8ad19e: the blade marks, the scope housings and the lobby's control icons are in
 /// it; the HUD hints' glyph atlas since 0.2.6) in a mod group of its own, placed with the game's mod groups (before the
 /// first other one).
 fn mount(depot: *mut c_void) {
+    WIRE_HEAT_MOUNTED.store(false, Ordering::Release);
+    WIRE_HINT_MOUNTED.store(false, Ordering::Release);
+    let path = paths::file(Folder::Config, "monowire.ini");
+    let cfg = cvr_rig::monowire::Settings::from_file(&path).unwrap_or(cvr_rig::monowire::Settings::DEFAULT);
+    if let Ok(mut requested) = cvr_rig::monowire::REQUESTED.try_lock() {
+        *requested = cfg;
+    }
+    cvr_settings::monowire::loaded(cfg.tempo);
     let dir = paths::dir(Folder::Archive);
     // The folder as the C++ half names it (paths::Dir): with its trailing separator -- the group's base path.
     let shown = format!("{}\\", dir.display());
@@ -705,6 +716,20 @@ fn mount(depot: *mut c_void) {
             pointers.len(),
         )
     };
+    // Older packs lack the optional wrist guide and contact effects.
+    // Never submit an entity request for resources missing from the depot.
+    if !failed {
+        let has = |name: &str| exists(depot, resource_path(name));
+        WIRE_HINT_MOUNTED.store(has(r"vrport\reload_glow\monowire_housing.mesh"), Ordering::Release);
+        let heat = [
+            r"vrport\fx\vr_wire_heat.mesh",
+            r"vrport\fx\vr_wire_metal.ent",
+            r"vrport\fx\vr_wire_stone.ent",
+            r"vrport\fx\vr_wire_metal_long.ent",
+            r"vrport\fx\vr_wire_stone_long.ent",
+        ].into_iter().all(has);
+        WIRE_HEAT_MOUNTED.store(heat, Ordering::Release);
+    }
     log!(
         "[archive] mounted {} archive(s) from {}{}\n",
         archives.len(),

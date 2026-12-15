@@ -19,6 +19,14 @@ use cvr_body::cmath::clamp;
 use cvr_settings::haptic_route::{self, dual_toolkit_shot, legacy_shot, safe_gain, vehicle_fresh, PulseRequest, HAPTIC_ROUTE, PULSE0};
 use std::sync::Mutex;
 
+// Fresh, low-priority payout feedback. It expires on pose loss and cannot
+// replace any active envelope or queued impact on the left hand.
+static PULL_STAMP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(super) fn wire_pull(level: f32) {
+    crate::monowire::RUMBLE.store((level * 1000.).round() as u32, Relaxed);
+    // SAFETY: this system clock takes no pointers and is callable on either thread.
+    PULL_STAMP.store(if level > 0. { unsafe { GetTickCount64() } } else { 0 }, Relaxed);
+}
 pub const LEFT: i32 = 1;
 pub const RIGHT: i32 = 2;
 const SEGS: usize = 3;
@@ -345,6 +353,12 @@ pub unsafe extern "C" fn cvr_haptics_tick() {
                 let left = (e.end[started as usize] - now) as f64 / qpc_freq() as f64;
                 if left > 0.003 {
                     due[h] = (e.amp[started as usize], left as f32, e.row == BLADE_SLIDE_ROW);
+                }
+            }
+            if h == 0 && now >= e.done && due[0].0 == 0. && now_ms.saturating_sub(PULL_STAMP.load(Relaxed)) < 55 {
+                let level = crate::monowire::RUMBLE.load(Relaxed) as f32 * 0.001;
+                if level > 0. {
+                    due[0] = ((level * scale()).min(0.4), 0.032, false);
                 }
             }
             if now >= e.done && haptic_route::vehicle_gain() > 0.0 && vehicle_fresh(g_isDriving.load(Relaxed), now_ms, vehicle_ms) {

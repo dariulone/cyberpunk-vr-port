@@ -358,6 +358,10 @@ fn allowed_now(pl: &Handle, menu_open: bool) -> bool {
     }
     !(vehicle == 1 && !sb("VehicleTransition", "CanEnterDriverCombat", &[]))
 }
+pub(super) fn allow_wire_draw(pl: &Handle) -> bool {
+    !is_open() && allowed_now(pl, super::hud_clearance::OVERLAY_ACTIVE.load(std::sync::atomic::Ordering::Relaxed))
+        && !weapons_blocked(pl) && !tagged(pl, "NoArmsCW") && !tagged(pl, "NoWeapons")
+}
 fn weapons_blocked(pl: &Handle) -> bool {
     ["NoCombat", "FirearmsNoSwitch", "ShootingRangeCompetition", "Fists", "FirearmsNoUnequipNoSwitch"].iter().any(|t| tagged(pl, t))
 }

@@ -35,7 +35,13 @@ pub(super) fn with<R>(f: impl FnOnce(&mut Menu) -> R) -> R {
 // ---------------------------------------------------------------- the game's state the menu watches
 fn armed() -> bool {
     let pl = super::belt::player();
-    !pl.is_null() && !super::belt::in_slot(&pl, "AttachmentSlots.WeaponRight").is_null()
+    if pl.is_null() {
+        return false;
+    }
+    let item = super::belt::in_slot(&pl, "AttachmentSlots.WeaponRight");
+    // A retracted Monowire leaves the wrist gesture free. Check the actual item too,
+    // since the pose can trail an equipment change by a frame.
+    !item.is_null() && !(cvr_rig::vrik::cyberware::wire_stowed() && super::melee::kind(&item) == 3)
 }
 fn scene_tier() -> i32 {
     let pl = super::belt::player();
