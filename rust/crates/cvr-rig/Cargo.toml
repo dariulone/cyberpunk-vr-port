@@ -23,6 +23,8 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Di
 # The solve (src/vrik): it reads and writes the globals the C++ half defines, so only a binary that links those
 # (the DLL, tools/vrik_tests) enables it.
 engine = []
+# The reference filament is used only by the C++/Rust comparison in tools/vrik_tests.
+wire-parity = []
 
 [lints]
 workspace = true

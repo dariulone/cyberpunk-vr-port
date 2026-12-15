@@ -781,12 +781,6 @@ pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], p
                 mark_target(pl, side, id);
                 touching.push(id);
                 count += 1;
-                if cvr_rig::monowire::RECORDING.load(std::sync::atomic::Ordering::Acquire) {
-                    cvr_host::log!(
-                        "[WireContact] recovered epoch={} side={} seq={} npc={id:#x} gap_mm={:.1}\n",
-                        retry.epoch, side, retry.sequence, hit.gap * 1000.
-                    );
-                }
             }
         }
     }

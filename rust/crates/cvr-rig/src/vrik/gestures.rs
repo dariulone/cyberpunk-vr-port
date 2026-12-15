@@ -290,8 +290,7 @@ unsafe fn pose_digits(buffer: *mut u8, side: i32, pose: &Targets, calibration: O
     let names = if side == 0 { &g_VRSmokeFingerNameL } else { &g_VRSmokeFingerName };
     let prefix = if side == 0 { 4 } else { 5 };
     let s = side as usize;
-    let native_wire =
-        crate::monowire::NATIVE_POSE.load(Ordering::Acquire) && super::cyberware::grip(s) && cvr_cyberware_selected_kind() == 3;
+    let native_wire = super::cyberware::grip(s) && cvr_cyberware_selected_kind() == 3;
     // One coherent weight for all digits, with a single frame read per hand.
     let wire_amount = if native_wire { wire_finger_deployment(side).clamp(0., 1.) } else { 0. };
     for k in 0..count.min(32).max(0) as usize {
@@ -306,13 +305,15 @@ unsafe fn pose_digits(buffer: *mut u8, side: i32, pose: &Targets, calibration: O
             if suffix == fist.suffix.as_bytes() {
                 let q = br(buffer, bone);
                 let rest = a4(q);
+                if native_wire {
+                    // The clip already contains the reference pose for each finger.
+                    let closed = wire_pose::idle(suffix, s).unwrap_or(fist.closed[s]);
+                    put4(q, &blend(&rest, &closed, wire_amount));
+                    posed[fist.group] += 1;
+                    break;
+                }
                 let inverse = quat_conj(&fist.reference[s]);
-                let closed_local = if native_wire {
-                    wire_pose::idle(suffix, s).unwrap_or(fist.closed[s])
-                } else {
-                    fist.closed[s]
-                };
-                let delta = quat_mul(&closed_local, &inverse);
+                let delta = quat_mul(&fist.closed[s], &inverse);
                 let mut closed = quat_mul(&delta, &reference);
                 quat_norm(&mut closed);
                 let mut straight_goal = reference;
@@ -321,12 +322,7 @@ unsafe fn pose_digits(buffer: *mut u8, side: i32, pose: &Targets, calibration: O
                 }
                 let straight = blend(&rest, &straight_goal, pose.straight[fist.group]);
                 let mut out = blend(&straight, &closed, pose.closed[fist.group]);
-                if native_wire {
-                    // Absolute clip locals already contain the character's reference pose.
-                    // Bypass generic per-digit curl limits for a fully deployed line.
-                    out = blend(&rest, &closed_local, wire_amount);
-                }
-                if !native_wire && press_back_at != 0 {
+                if press_back_at != 0 {
                     press_back(s, fist.group, fist.suffix.as_bytes(), &delta, press_back_at, &mut out);
                 }
                 put4(q, &out);

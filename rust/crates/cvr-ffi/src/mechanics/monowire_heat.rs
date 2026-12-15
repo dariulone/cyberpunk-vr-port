@@ -2,11 +2,11 @@
 use super::{belt, cyberware, ent_spawn, reach};
 use crate::script_call::Value;
 use cvr_rig::monowire::heat::{self, Frame, Hit, Surface};
-use cvr_rig::wire::{v3, Vec3};
+use cvr_rig::wire::{Vec3, v3};
 use red4ext_abi::cname::CName;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
     Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 use std::time::Instant;
 
@@ -25,21 +25,11 @@ struct Active {
     hidden: bool,
     next: Instant,
 }
-// One summary per swing only when motion recording is explicitly enabled.
-#[derive(Default)]
-struct Counts {
-    scans: usize,
-    probes: usize,
-    hits: usize,
-    skipped_materials: usize,
-    unavailable: usize,
-    errors: usize,
-    by_preset: [usize; 4],
-}
 
 #[derive(Default)]
 struct State {
-    stats: Counts,
+    // Avoid rechecking the floor while the current sweep is finding surfaces.
+    saw_surface: bool,
     session: u64,
     active: Vec<Active>,
     previous: Option<Frame>,
@@ -58,18 +48,12 @@ impl State {
     fn can_scan(&self, now: Instant) -> bool {
         self.count < PER_SWING
             && self.active.len() < MAX_MARKS
-            && self.last.is_none_or(|t| now.duration_since(t).as_millis() >= SCAN_MS)
-            && self.last_mark.is_none_or(|t| now.duration_since(t).as_millis() >= STROKE_MS)
-    }
-
-    fn report(&mut self) {
-        let c = std::mem::take(&mut self.stats);
-        if c.scans > 0 && cvr_rig::monowire::RECORDING.load(Ordering::Relaxed) {
-            cvr_host::log!(
-                "[WireHeat] swing={} scans={} probes={} hits={} filtered={} unavailable={} spawned={} errors={} by_preset={:?} solver_hits={}\n",
-                self.swing.unwrap_or_default(), c.scans, c.probes, c.hits, c.skipped_materials, c.unavailable, self.count, c.errors, c.by_preset, self.solver_hits
-            );
-        }
+            && self
+                .last
+                .is_none_or(|t| now.duration_since(t).as_millis() >= SCAN_MS)
+            && self
+                .last_mark
+                .is_none_or(|t| now.duration_since(t).as_millis() >= STROKE_MS)
     }
 }
 
@@ -117,9 +101,6 @@ fn fade(m: &mut Active, now: Instant, force: bool) -> bool {
         }
         return !removed && age < 5. && !force;
     };
-    if !m.seen && cvr_rig::monowire::RECORDING.load(Ordering::Relaxed) {
-        cvr_host::log!("[WireHeat] component ready after {:.0}ms\n", age * 1000.);
-    }
     m.seen = true;
     if next != m.level
         && next < LOOKS.len()
@@ -146,9 +127,6 @@ pub(super) fn tick() {
     }
     if let Some(s) = guard.as_mut() {
         s.active.retain_mut(|m| current() && fade(m, now, false));
-        if s.stats.scans != 0 && s.last.is_some_and(|t| t.elapsed().as_millis() > 260) {
-            s.report();
-        }
     }
     let Some(frame) = heat::take() else {
         return;
@@ -162,7 +140,7 @@ pub(super) fn tick() {
         ..State::default()
     });
     if s.swing != Some(frame.swing) {
-        s.report();
+        s.saw_surface = false;
         s.swing = Some(frame.swing);
         s.previous = None;
         s.count = 0;
@@ -171,11 +149,12 @@ pub(super) fn tick() {
     if !s.can_scan(now) {
         return;
     }
+    if s.last.is_some_and(|t| t.elapsed().as_millis() > 260) {
+        s.saw_surface = false;
+    }
     s.last = Some(now);
     let sq = super::game_system("GetSpatialQueriesSystem");
-    s.stats.scans += 1;
     if sq.is_null() || !ent_spawn::available() {
-        s.stats.unavailable += 1;
         return;
     }
     let mut recent = [Vec3::default(); MAX_MARKS];
@@ -184,37 +163,26 @@ pub(super) fn tick() {
     }
     let mut material = 0;
     let mut kind = None;
-    // First calibrate against the floor below the hand, without emitting
-    // anything. Separate engine call failures from a legitimate empty result.
+    // Check floor presets in preference order. Deduct each query from the frame budget.
     let mut budget = heat::BUDGET;
     if s.calibration.is_none()
-        || (s.stats.hits == 0 && s.calibration.is_some_and(|t| t.elapsed().as_secs() >= 5))
+        || (!s.saw_surface && s.calibration.is_some_and(|t| t.elapsed().as_secs() >= 5))
     {
         s.calibration = Some(now);
         let a = frame.arms[0][5] + v3(0., 0., 0.25);
         let b = a - v3(0., 0., 3.5);
-        let mut answer = [0i8; 4];
-        for short in [false, true] {
-            for (i, result) in answer.iter_mut().enumerate() {
+        'presets: for short in [false, true] {
+            for i in [2, 1, 0, 3] {
                 budget -= 1;
-                *result = match cyberware::heat_trace(&sq, xyz(a), xyz(b), i, short) {
-                    Ok(Some(_)) => 1,
-                    Ok(None) => 0,
-                    Err(()) => -1,
-                };
+                if matches!(
+                    cyberware::heat_trace(&sq, xyz(a), xyz(b), i, short),
+                    Ok(Some(_))
+                ) {
+                    s.preset = i;
+                    s.short = short;
+                    break 'presets;
+                }
             }
-            if let Some(i) = [2, 1, 0, 3].into_iter().find(|&i| answer[i] == 1) {
-                s.preset = i;
-                s.short = short;
-                break;
-            }
-        }
-        if cvr_rig::monowire::RECORDING.load(Ordering::Relaxed) {
-            cvr_host::log!(
-                "[WireHeat] floor Bullet/Camera/Sight/Melee={answer:?} primary={} short={}\n",
-                cyberware::PRESETS[s.preset],
-                s.short
-            );
         }
     }
     if let Some((i, total)) = cyberware::last_wire_surface() {
@@ -224,30 +192,20 @@ pub(super) fn tick() {
             s.short = false;
         }
     }
-    let prior_hits = s.stats.hits;
-    let mut calls = 0;
+    let mut hit = false;
     let (mark, _) = heat::scan(
         &frame,
         s.previous.as_ref(),
         s.turn,
         &recent[..s.active.len()],
         |a, b| {
-            if !current() {
+            if !current() || budget == 0 {
                 return None;
             }
-            if calls >= budget {
-                return None;
-            }
-            calls += 1;
-            let (t, name) = match cyberware::heat_trace(&sq, xyz(a), xyz(b), s.preset, s.short) {
-                Ok(hit) => hit?,
-                Err(()) => {
-                    s.stats.errors += 1;
-                    return None;
-                }
-            };
-            s.stats.hits += 1;
-            s.stats.by_preset[s.preset] += 1;
+            budget -= 1;
+            let (t, name) =
+                cyberware::heat_trace(&sq, xyz(a), xyz(b), s.preset, s.short).ok()??;
+            hit = true;
             if name != material || kind.is_none() {
                 material = name;
                 kind = if name == 0 {
@@ -256,9 +214,6 @@ pub(super) fn tick() {
                     Surface::from_material(&CName(name).text().to_string())
                 };
             }
-            if kind.is_none() {
-                s.stats.skipped_materials += 1;
-            }
             Some(Hit {
                 point: v3(t[0], t[1], t[2]),
                 normal: v3(t[3], t[4], t[5]),
@@ -266,9 +221,8 @@ pub(super) fn tick() {
             })
         },
     );
-    let probes = calls;
-    s.stats.probes += probes;
-    if s.stats.hits == prior_hits {
+    s.saw_surface |= hit;
+    if !hit {
         s.preset = (s.preset + 1) % cyberware::PRESETS.len();
     }
     s.turn ^= 1;
@@ -302,16 +256,6 @@ pub(super) fn tick() {
         return;
     };
     s.count += 1;
-    if cvr_rig::monowire::RECORDING.load(Ordering::Relaxed) {
-        cvr_host::log!(
-            "[WireHeat] swing={} {:?} mark={} length_mm={:.0} probes={}\n",
-            frame.swing,
-            mark.surface,
-            s.count,
-            mark.length_m() * 1000.,
-            probes
-        );
-    }
     s.active.push(Active {
         id,
         point: mark.point,

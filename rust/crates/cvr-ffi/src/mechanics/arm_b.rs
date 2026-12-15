@@ -229,33 +229,20 @@ fn check_hands(pl: &Handle) -> Result<Option<u64>, &'static str> {
 fn try_pull(s: &mut State, pl: &Handle, now: u64, span: f32) {
     use cvr_rig::monowire::{draw, REQUESTED};
     super::weapon_combat::poll_wire_settings();
-    let Ok(cfg) = REQUESTED.try_lock().map(|settings| *settings) else {return};
-    if !draw::enabled(cfg) {return;}
-    let source = check_hands(pl).and_then(|drop| {
-        super::menu_wheel::allow_wire_draw(pl).then_some(drop).ok_or("game_blocked")
-    });
-    let drop = match source {
-        Ok(key) => key,
-        Err(reason) => {
-            if cfg.record {
-                cvr_host::log!("[WireDraw] gesture ignored reason={reason}\n");
-            }
-            return;
-        }
-    };
+    let Ok(cfg) = REQUESTED.try_lock().map(|settings| *settings) else { return };
+    if !draw::enabled(cfg) {
+        return;
+    }
+    let Ok(drop) = check_hands(pl) else { return };
+    if !super::menu_wheel::allow_wire_draw(pl) {
+        return;
+    }
     draw::request(now, span, drop.is_some());
     if !super::holster::equip_after_drop(pl, "RequestActiveMeleeware", drop) {
         draw::cancel();
-        if cfg.record {
-            cvr_host::log!("[WireDraw] gesture ignored reason=handoff_unavailable\n");
-        }
         return;
     }
     s.cooldown = 0.75;
-    if cfg.record {
-        let source = if drop.is_some() { "drop" } else { "empty" };
-        cvr_host::log!("[WireDraw] installed Monowire requested source={source} pinch_mm={:.0}\n", span * 1000.);
-    }
 }
 
 fn update(s: &mut State, dt: f64) {

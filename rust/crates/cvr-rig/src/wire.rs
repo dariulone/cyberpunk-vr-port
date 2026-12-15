@@ -1,7 +1,8 @@
-//! The monowire's line (formerly include/Anim/CyberwareDynamics.hpp): a free-ended filament anchored at the emitter,
-//! world-space inertia, gravity and inextensible segments, shared by the rendered rig and the combat geometry. The
-//! owner steps it once per tracking/animation epoch, never per graph pass. Operation for operation as the C++.
-use cvr_body::cmath::{clamp, exp, max, min, sqrt};
+//! Shared geometry and the C++ Wire layout. The live solver is in monowire.
+//! Only the parity harness and unit tests need the old free-ended simulation.
+use cvr_body::cmath::sqrt;
+#[cfg(any(test, feature = "wire-parity"))]
+use cvr_body::cmath::{clamp, exp, max, min};
 use core::ops::{Add, Mul, Sub};
 
 #[repr(C)]
@@ -105,6 +106,7 @@ impl Wire {
     }
 
     /// carry: how far the body itself moved since the last step; the whole line moves with it first.
+    #[cfg(any(test, feature = "wire-parity"))]
     pub fn step(&mut self, anchor: Vec3, direction: Vec3, grip: bool, dt: f32, length_in: f32, carry: Vec3) {
         if !finite(anchor) || !finite(direction) || !dt.is_finite() || !length_in.is_finite() {
             self.reset();
@@ -256,6 +258,7 @@ impl Wire {
     }
 }
 
+#[cfg(any(test, feature = "wire-parity"))]
 #[inline(always)]
 fn length_of(v: Vec3) -> f32 {
     length(v)

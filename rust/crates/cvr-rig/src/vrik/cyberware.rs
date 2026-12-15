@@ -82,7 +82,7 @@ struct FingerLink {
 }
 /// The monowire's own route out of the left hand in the unmodified game (fixed-point 1/131072 m): the root on the
 /// forearm housing, across the wrist crease on the palm side, then along the palm under the curled fingers. The
-/// right arm mirrors it.
+/// right hand holds the free end.
 struct LeadPoint {
     hand: bool,
     x: f32,
@@ -175,13 +175,9 @@ fn clear_wire_output() {
     LEFT_PINCH.store(1.0f32.to_bits(), Ordering::Release);
     HINT_VISIBLE.store(false, Relaxed);
     wire::TAUT.store(false, Relaxed);
-    wire::TURN_BLOCKED.store(false, Relaxed);
     wire::TURN_UNTIL.store(0, Ordering::Release);
-    wire::RECORDING.store(false, Ordering::Release);
     for side in 0..2 {
         wire::CASTING[side].store(false, Ordering::Release);
-        wire::CORE_SAMPLE[side].store(0, Relaxed);
-        wire::TRAVEL_MM[side].store(0, Relaxed);
     }
     super::haptics::wire_pull(0.);
 }
@@ -196,18 +192,22 @@ pub fn retire_wire() {
     RESET_WIRE.store(true, Ordering::Release);
 }
 
-unsafe fn reset_wire_pose() {
+unsafe fn reset_wire_motion() {
     clear_wire_output();
     PAIR = Pair::NEW;
     PICKUP = Pickup::NEW;
     HINT = DrawHint::NEW;
-    WIRE_STAMP = 0;
-    WIRE_EPOCH = !0;
-    WIRE_ORIGIN_VALID = false;
     for c in COMBAT.iter_mut() {
         c.dynamics.reset();
         c.strips = crate::monowire::Strips::NEW;
     }
+}
+
+unsafe fn reset_wire_pose() {
+    reset_wire_motion();
+    WIRE_STAMP = 0;
+    WIRE_EPOCH = !0;
+    WIRE_ORIGIN_VALID = false;
     let _lock = FRAME_MUTEX.lock();
     COLLISION_STAMP = [0; 2];
     FRAME = Frame::ZERO;
@@ -824,7 +824,7 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
         } else {
             rotated(&world_rot, v3(0., 1., 0.))
         };
-        if WIRE_CFG.native_pose && c.pinch.iter().all(|&b| valid(b)) {
+        if c.pinch.iter().all(|&b| valid(b)) {
             let pinch = (world(c.pinch[0]) + world(c.pinch[1])) * 0.5;
             let distance = length(pinch - world(c.hand));
             if finite(pinch) && distance > 0.035 && distance < 0.18 {
@@ -871,21 +871,13 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                 if *cfg != WIRE_CFG {
                     // Apply live tuning only with both simulators retracted.
                     // Drop the previous contact, idle, and controller state together.
-                    clear_wire_output();
+                    reset_wire_motion();
                     WIRE_CFG = *cfg;
-                    PAIR = Pair::NEW;
-                    PICKUP = Pickup::NEW;
-                    HINT = DrawHint::NEW;
-                    for c in COMBAT.iter_mut() {
-                        c.dynamics.reset();
-                        c.strips = crate::monowire::Strips::NEW;
-                    }
                     let _lock = FRAME_MUTEX.lock();
                     COLLISION_STAMP = [0; 2];
                 }
             }
         }
-        crate::monowire::NATIVE_POSE.store(WIRE_CFG.native_pose, Ordering::Release);
         crate::monowire::TRIGGERS.store(WIRE_CFG.triggers, Ordering::Release);
         PAIR_ACTIVE.store(true, Ordering::Relaxed);
         if let Some(span) = handoff.filter(|_| crate::monowire::draw::enabled(WIRE_CFG)) {
@@ -922,7 +914,6 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
         });
         PAIR.seed_once(now as u64);
         PAIR.turning = crate::monowire::turn_blocked(now, crate::monowire::TURN_UNTIL.load(Ordering::Acquire));
-        crate::monowire::TURN_BLOCKED.store(PAIR.turning, Ordering::Relaxed);
         PAIR.tracked(
             [&mut left.dynamics, &mut right.dynamics],
             [a, b],
@@ -941,15 +932,6 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
             }
             crate::monowire::CASTING[side].store(held[side] && PAIR.casting(side), Ordering::Release);
         }
-        if WIRE_CFG.record {
-            if let Ok(mut log) = crate::monowire::ACTIVE_CFG.try_lock() {
-                *log = (WIRE_CFG, Some(PAIR.decision));
-            }
-            for side in 0..2 {
-                crate::monowire::TRAVEL_MM[side].store((PAIR.distance(side) * 1000.) as u32, Ordering::Relaxed);
-            }
-        }
-        crate::monowire::RECORDING.store(WIRE_CFG.record, Ordering::Release);
     }
     let waiting = paired
         && !PICKUP.latched
@@ -1021,7 +1003,6 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
         let c = &mut COMBAT[side];
         if paired {
             // The hand is the anchor. Never feed a simulated joint back into the pose.
-            let sign = if side != 0 { -1.0f32 } else { 1.0 };
             let (pinch, _) = emitter(side, c);
             let anchor = if side == 0 { start(pinch) } else { pinch };
             for root in [c.wire_root, c.wire_control] {
@@ -1073,44 +1054,35 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
             } else {
                 PAIR.fold(side, &mut render);
             }
+            // Only the left hand pays out wire. The right end starts at the pinch.
             let mut shown = render;
-            if valid(c.wire_source) {
-                let lead = WIRE_LEAD.len();
-                let mut fin = true;
-                for k in 0..lead {
-                    let p = &WIRE_LEAD[k];
-                    let bone = if p.hand { c.hand } else { c.wire_source };
-                    let offset = v3(sign * p.x / 131072.0, sign * p.y / 131072.0, sign * p.z / 131072.0);
-                    shown[k] = world(bone) + rotated(&world_rot, rotated(&g_fkRot[bone as usize], offset));
-                    fin = fin && finite(shown[k]);
-                }
-                if side == 0 {
-                    shown[0] = slot;
-                }
-                let reach = length(shown[0] - anchor);
-                if !fin || (reach < 0.005 && !(side == 0 && PICKUP.latched)) || reach > 0.25 {
-                    shown = points;
-                } else {
-                    if WIRE_CFG.native_pose && held[side] {
-                        // Bury the lead in the palm before it leaves the fingers.
-                        let wrist = shown[2];
-                        // Build the complete route first, then interpolate it once.
-                        // Using the moving anchor here would apply the transfer twice.
-                        let palm = world(c.hand) * 0.45 + pinch * 0.55;
-                        shown[3] = wrist * 0.42 + palm * 0.58;
-                        shown[4] = palm * 0.52 + pinch * 0.48;
-                    }
-                    crate::monowire::fit_lead(&render, &mut shown, lead, curved.is_some());
-                }
-            }
             if !PICKUP.latched {
                 shown.fill(if side == 0 { slot } else { world(c.hand) });
-            } else if side == 1 {
-                // The right hand holds the free end. Never feed a second line from that wrist.
-                shown = render;
-            } else if PICKUP.feed() < 1. {
-                for p in &mut shown[..WIRE_LEAD.len()] {
-                    *p = PICKUP.start(slot, *p);
+            } else if side == 0 {
+                if valid(c.wire_source) {
+                    for (k, p) in WIRE_LEAD.iter().enumerate() {
+                        let bone = if p.hand { c.hand } else { c.wire_source };
+                        let offset = v3(p.x, p.y, p.z) * (1.0 / 131072.0);
+                        shown[k] = world(bone) + rotated(&world_rot, rotated(&g_fkRot[bone as usize], offset));
+                    }
+                    let valid_lead = shown[..WIRE_LEAD.len()].iter().copied().all(finite);
+                    shown[0] = slot;
+                    if !valid_lead || length(slot - anchor) > 0.25 {
+                        shown = points;
+                    } else {
+                        if held[0] {
+                            // Build the route before applying the transfer so it moves only once.
+                            let palm = world(c.hand) * 0.45 + pinch * 0.55;
+                            shown[3] = shown[2] * 0.42 + palm * 0.58;
+                            shown[4] = palm * 0.52 + pinch * 0.48;
+                        }
+                        crate::monowire::fit_lead(&render, &mut shown, WIRE_LEAD.len(), curved.is_some());
+                    }
+                }
+                if PICKUP.feed() < 1. {
+                    for p in &mut shown[..WIRE_LEAD.len()] {
+                        *p = PICKUP.start(slot, *p);
+                    }
                 }
             }
             let head = if valid(c.head) { world(c.head) } else { anchor };
@@ -1143,15 +1115,9 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                     }
                 }
             }
-            // Keep the pre-hint WIRE_LEAD finger route above. The right end
-            // stays in the pinch and only the left wrist supplies the strand.
-            if held == [true, true] && !PAIR.drawing && WIRE_CFG.native_pose {
-                let inside = if let Some(mid) = center {
-                    unit(anchor - mid)
-                } else {
-                    unit(world(c.hand) - anchor)
-                };
+            if held == [true, true] && !PAIR.drawing {
                 if side != 0 {
+                    let inside = unit(if let Some(mid) = center { anchor - mid } else { world(c.hand) - anchor });
                     for i in 0..5 {
                         shown[i] = anchor + inside * (0.0012 * (5 - i) as f32);
                     }
@@ -1182,7 +1148,6 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                 frame.capture(side, shown, &c.dynamics.planes);
             }
             let mut widths = [[1.0f32; 3]; WIRE_COUNT];
-            let mut far_sample = 0u32;
             for k in 0..WIRE_COUNT {
                 let bone = c.wire[k];
                 if !valid(bone) || !valid(g_VRBoneParent[bone as usize] as i32) {
@@ -1232,13 +1197,7 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                     && k >= WIRE_LEAD.len()
                 {
                     let distance = length(shown[k] - head);
-                    let scale = crate::monowire::width(distance, WIRE_CFG.far_width);
-                    if gain[k] >= 0.4 && WIRE_CFG.record {
-                        let range = (distance * 1000.).min(65535.) as u32;
-                        let diameter = (2600. * scale * gain[k]).min(65535.) as u32;
-                        far_sample = far_sample.max((range << 16) | diameter);
-                    }
-                    scale
+                    crate::monowire::width(distance, WIRE_CFG.far_width)
                 } else {
                     1.
                 };
@@ -1252,7 +1211,6 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                 g_fkRot[bone as usize] = rotation;
                 output.points[side][k] = if center.is_some() { points[k] } else { c.dynamics.point[k] };
             }
-            crate::monowire::CORE_SAMPLE[side].store(far_sample, Ordering::Relaxed);
         } else if g_VRCyberwareFamily == 2 {
             let s = SIDES[side];
             let mut tip = -1;
@@ -1418,6 +1376,7 @@ pub unsafe extern "C" fn cvr_cyberware_collision_info(values: *mut f32) {
 
 /// One step of a line the caller holds (cvr::cyberware::Wire's layout): the parity trace steps the C++ and the Rust
 /// simulation on the same inputs.
+#[cfg(feature = "wire-parity")]
 #[no_mangle]
 pub unsafe extern "C" fn cvr_cyberware_wire_step(
     wire: *mut Wire,

@@ -1,5 +1,6 @@
 //! Outbound lead-strand snapshots. No engine handles or queries on the pose worker.
-use crate::wire::{dot, finite, length, Vec3, COUNT, REACH};
+use super::mix;
+use crate::wire::{COUNT, REACH, Vec3, dot, finite, length};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -62,9 +63,6 @@ pub fn sweep(side: usize, seq: u32, prev: u32, epoch: u32) -> Option<Sweep> {
     Sweep::between(a, b, Instant::now())
 }
 
-fn mix(a: Vec3, b: Vec3, t: f32) -> Vec3 {
-    a + (b - a) * t
-}
 fn distance2(p: Vec3, a: Vec3, b: Vec3) -> f32 {
     let d = b - a;
     let u = (dot(p - a, d) / dot(d, d).max(1e-10)).clamp(0., 1.);
@@ -87,7 +85,8 @@ fn bounds(p: [Vec3; 4]) -> [[f32; 2]; 3] {
 pub struct Contact {
     pub from: Vec3,
     pub to: Vec3,
-    pub gap: f32,
+    #[cfg(test)]
+    gap: f32,
 }
 
 impl Sweep {
@@ -195,6 +194,7 @@ impl Sweep {
         Some(Contact {
             from,
             to,
+            #[cfg(test)]
             gap: min2.sqrt(),
         })
     }
@@ -241,9 +241,10 @@ mod tests {
         // the solver here. The distance at the actual contact is still too large.
         assert!(fixture(0.251).contact(29, HIT, wall(0.9)).is_none());
         for miss in [[0.; 4], [1.1, 0., 0., 1.], [0.2, f32::NAN, 0., 1.]] {
-            assert!(s
-                .contact(29, miss, |_, _| panic!("missing overlap"))
-                .is_none());
+            assert!(
+                s.contact(29, miss, |_, _| panic!("missing overlap"))
+                    .is_none()
+            );
         }
     }
 
@@ -292,9 +293,10 @@ mod tests {
         }
         assert!((5..12).all(|j| s.segment(j).is_none()));
         assert!(s.segment(12).is_some());
-        assert!(s
-            .contact(11, HIT, |_, _| panic!("invisible segment"))
-            .is_none());
+        assert!(
+            s.contact(11, HIT, |_, _| panic!("invisible segment"))
+                .is_none()
+        );
         assert!(s.contact(29, HIT, wall(3.)).is_none());
         assert!(s.contact(29, HIT, wall(0.9)).is_some());
     }

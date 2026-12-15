@@ -1,7 +1,7 @@
 //! Rendered filament snapshots and pure world-contact checks for transient marks.
 //! No world calls or allocations from the animation worker.
-use crate::wire::{dot, finite, length, unit, v3, Plane, Vec3, COUNT};
-use std::sync::{atomic::AtomicBool, Mutex};
+use crate::wire::{COUNT, Plane, Vec3, dot, finite, length, unit, v3};
+use std::sync::{Mutex, atomic::AtomicBool};
 use std::time::Instant;
 
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -139,11 +139,7 @@ impl Surface {
         }
     }
     pub fn half(self) -> f32 {
-        if self == Self::Metal {
-            0.096
-        } else {
-            0.06144
-        }
+        if self == Self::Metal { 0.096 } else { 0.06144 }
     }
     pub fn level(self, age: f32) -> Option<usize> {
         let t = if self == Self::Metal { age } else { age * 1.35 };
@@ -179,8 +175,9 @@ pub struct Mark {
 }
 // Matches the two additional X scales baked into the heat archive.
 const LONG_SCALE: f32 = 1.65;
+#[cfg(test)]
 impl Mark {
-    pub fn length_m(&self) -> f32 {
+    fn length_m(&self) -> f32 {
         self.surface.half() * 2. * if self.long { LONG_SCALE } else { 1. }
     }
 }
@@ -237,8 +234,13 @@ pub fn scan(
                   cast: &mut dyn FnMut(Vec3, Vec3) -> Option<Hit>|
      -> Option<Mark> {
         let p = &frame.arms[arm];
-        let clearance = if h.surface == Surface::Metal { 0.28 } else { 0.22 };
-        if length(h.point - p[5]) < 0.26 || recent.iter().any(|&v| length(v - h.point) < clearance) {
+        let clearance = if h.surface == Surface::Metal {
+            0.28
+        } else {
+            0.22
+        };
+        if length(h.point - p[5]) < 0.26 || recent.iter().any(|&v| length(v - h.point) < clearance)
+        {
             return None;
         }
         let n = h.normal;
@@ -373,14 +375,18 @@ mod tests {
         assert!(m.point.z.abs() < 1e-5 && dot(m.along, m.normal).abs() < 1e-5 && n <= BUDGET);
         assert!(scan(&f, None, 0, &[m.point], wall).0.is_none());
         assert!(scan(&f, None, 0, &[], |_, _| None).0.is_none());
-        assert!(scan(&f, None, 0, &[], |a, b| wall(a, b)
-            .filter(|h| h.point.x < m.point.x + 0.04))
-        .0
-        .is_none());
-        assert!(scan(&f, None, 0, &[], |a, b| wall(a, b)
-            .map(|h| Hit { normal: ZERO, ..h }))
-        .0
-        .is_none());
+        assert!(
+            scan(&f, None, 0, &[], |a, b| wall(a, b)
+                .filter(|h| h.point.x < m.point.x + 0.04))
+            .0
+            .is_none()
+        );
+        assert!(
+            scan(&f, None, 0, &[], |a, b| wall(a, b)
+                .map(|h| Hit { normal: ZERO, ..h }))
+            .0
+            .is_none()
+        );
     }
     #[test]
     fn only_a_real_segment_can_leave_a_mark() {
@@ -417,10 +423,12 @@ mod tests {
         assert!(point.z.abs() < 1e-5 && (point.x - 0.90).abs() < 0.001 && rays <= BUDGET);
         assert!(scan(&f, None, 0, &[point], wall).0.is_none());
         assert!(scan(&f, None, 0, &[], |_, _| None).0.is_none());
-        assert!(scan(&f, None, 0, &[], |a, b| wall(a, b)
-            .filter(|h| h.point.x < 0.92))
-        .0
-        .is_none());
+        assert!(
+            scan(&f, None, 0, &[], |a, b| wall(a, b)
+                .filter(|h| h.point.x < 0.92))
+            .0
+            .is_none()
+        );
         f.capture(0, shown.map(|p| p + normal * 0.009), &planes);
         assert!(scan(&f, None, 0, &[], wall).0.is_none());
         // A stale plane on another object must not tag a distant wall.
@@ -506,8 +514,13 @@ mod tests {
         });
         assert!(!mixed.0.unwrap().long);
         let stone = scan(&f, Some(&previous), 0, &[], |a, b| {
-            wall(a, b).map(|h| Hit { surface: Surface::Solid, ..h })
-        }).0.unwrap();
+            wall(a, b).map(|h| Hit {
+                surface: Surface::Solid,
+                ..h
+            })
+        })
+        .0
+        .unwrap();
         assert!(stone.long && (stone.length_m() - 0.202752).abs() < 1e-5);
         previous.arms[0] = f.arms[0].map(|p| p - v3(0., 0.06, 0.));
         assert!(!scan(&f, Some(&previous), 0, &[], wall).0.unwrap().long);

@@ -190,7 +190,13 @@ mod tests {
         assert!(hands_free(5, true, false, false));
         let mut gesture = Gesture::default();
         for (now, buttons, span) in [(50, 0, 0.4), (90, 3, 0.13), (140, 3, 0.18)] {
-            observe(now, true, hands_free(0, true, true, false), buttons == 3, buttons == 3);
+            observe(
+                now,
+                true,
+                hands_free(0, true, true, false),
+                buttons == 3,
+                buttons == 3,
+            );
             let pinch = gesture.sample(now, || Some(span));
             if now == 140 {
                 request(now, pinch.unwrap(), true);
