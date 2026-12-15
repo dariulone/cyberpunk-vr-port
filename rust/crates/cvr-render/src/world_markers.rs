@@ -1851,6 +1851,12 @@ fn emit(which: usize, context: usize, record: usize, stream: *mut VertexStream) 
         let encoded = encode_depth(marker.depth);
         // Pixel-snapped geometry, once lifted into the world, steps against it while the head moves.
         // 2.51 inlined sub_14028A6D0 into sub_140AF5F80 (quad), reading snap directly from [rdx+0x11C].
+        // That byte is three switches in 2.51's quad, not one: non-zero keeps the texture's V as authored
+        // (AF6141 test sil,sil), 2 writes geometry+0x14C = 1.0 (AF6175..AF617E, never read in the quad), and 2 rounds
+        // the corners to the pixel (AF6713 cmp sil,2: the snap). The game sets 2 for an image requested by name
+        // (RequestSetImage icons) and for an effect's drawn-back picture (AF7EFB): written as 0 they sampled the
+        // wrong rows of their texture and vanished. Only the rounding goes: 2 becomes 1 for the call, and
+        // geometry+0x14C gets the 1.0 the game would have written; 0 and 1 never round and are left alone.
         let unsnap = encoded != 0.0
             && can_lift(&marker.source)
             && relaxed(&CyberpunkVR_WorldMarkerUnsnap) != 0;
@@ -1858,14 +1864,17 @@ fn emit(which: usize, context: usize, record: usize, stream: *mut VertexStream) 
         let mut restore_snap = None;
         if which == QUAD && unsnap && record != 0 {
             let cur = at::<u8>(record, 0x11C);
-            if cur != 0 {
-                *at_mut::<u8>(record, 0x11C) = 0;
+            if cur == 2 {
+                *at_mut::<u8>(record, 0x11C) = 1;
                 restore_snap = Some(cur);
             }
         }
         original::<EmitFn>(which)(context, record, stream);
         if let Some(prev) = restore_snap {
             *at_mut::<u8>(record, 0x11C) = prev;
+            if stream.geometry != 0 {
+                *at_mut::<f32>(stream.geometry, 0x14C) = 1.0;
+            }
         }
         tls(|t| t.unsnap_vertices.set(previous_unsnap));
         if encoded == 0.0
