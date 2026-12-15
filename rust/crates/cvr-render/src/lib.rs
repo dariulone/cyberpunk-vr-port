@@ -928,6 +928,8 @@ pub mod vrcam_config;
 pub mod vrcam_selection;
 pub mod world_marker_math;
 pub mod world_marker_shader;
+#[cfg(any(feature = "rust-build", test))]
+mod world_ui_atlas;
 #[cfg(feature = "rust-build")]
 pub mod optics_surface;
 #[cfg(feature = "rust-build")]
