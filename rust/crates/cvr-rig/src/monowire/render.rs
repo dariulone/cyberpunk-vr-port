@@ -1,5 +1,5 @@
 //! Visual paths for a pair of filaments. Combat continues to use the solver points.
-use super::{Motion, Pair, Settings, ZERO, ease, envelope, mix};
+use super::{Motion, Pair, ZERO, ease, envelope, mix};
 use crate::wire::{COUNT, Vec3, dot, length, unit, v3};
 use cvr_body::cmath::{cos, sin};
 
@@ -162,7 +162,7 @@ fn round_tip(arms: &mut [[Vec3; COUNT]; 2], strength: f32) {
 }
 
 impl Pair {
-    // Work on copies together, before the wrist lead, strip seams and vanish.
+    // Work on copies together, before the wrist lead, strip seams and fade.
     pub fn render_pair(&self, mut arms: [[Vec3; COUNT]; 2]) -> Option<[[Vec3; COUNT]; 2]> {
         let lead = self.lead_hand?;
         let motion = self.decision.motion;
@@ -254,7 +254,6 @@ impl Pair {
 // archive, so parameterise the 30 edges, not the 34 joints.
 fn scissors(
     pair: &Pair,
-    cfg: Settings,
     side: usize,
     lead: usize,
     phase: f32,
@@ -264,7 +263,7 @@ fn scissors(
     let mut gain = [1.; COUNT];
     let shape = pair.decision.shape;
     let time = shape.recovery(phase);
-    let relight = if cfg.vanish { 0.815 } else { 0.84 };
+    let relight = 0.815;
     if time >= relight {
         let join = ease((time - relight) / 0.14);
         taut_filament(anchor, mix(anchor, pair.mid, join), pts);
@@ -290,16 +289,7 @@ fn scissors(
     let cut = ease((phase - 0.01 - lag) / 0.315);
     let close = ease((phase - 0.08) / 0.46);
     let push = ease((phase - 0.025) / 0.48);
-    let pull = if cfg.vanish {
-        0.
-    } else {
-        ease((time - 0.51) / 0.32)
-    };
-    let exit = if cfg.vanish {
-        ease((time - 0.48 - lag * 0.4) / 0.17)
-    } else {
-        0.
-    };
+    let exit = ease((time - 0.48 - lag * 0.4) / 0.17);
 
     // Points are in metres in the world shared by both eyes. The lower
     // end is closer and stays above ground. The two upper ends travel on
@@ -310,18 +300,15 @@ fn scissors(
     let diagonal = (right * c + up * s) * (-hand) + (up * c - right * s) * slope;
     let aim = f - up * 0.087;
     let extent = (1.38 * shape.scale).max(1.34);
-    let travel = push * (1. - pull);
-    let near = (0.63 + 0.69 * travel)
+    let near = (0.63 + 0.69 * push)
         .min((pair.eye_height - 0.10).max(0.35) / (0.087 + extent * diagonal.z).max(0.1));
-    let far = 1.12 + 1.86 * travel;
+    let far = 1.12 + 1.86 * push;
     let bias = f * (hand * 0.018);
     let low = eye + (aim - diagonal * extent) * near + bias;
     let high = eye + (aim + diagonal * extent) * far + bias;
     let tail = mix(low, high, exit);
-    let tip = mix(low, high, cut * (1. - pull));
-    let light =
-        (ease(cut * 4.) * (1. - ease((exit - 0.48) / 0.52)) * (1. - ease((pull - 0.69) / 0.31)))
-            .max(0.045);
+    let tip = mix(low, high, cut);
+    let light = (ease(cut * 4.) * (1. - ease((exit - 0.48) / 0.52))).max(0.045);
     for j in 12..COUNT {
         let n = j - 12 - usize::from(j > 20) - usize::from(j > 28) - usize::from(j > 37);
         let t = n as f32 / 30.;
@@ -359,13 +346,12 @@ impl Strips {
     pub fn render(
         &mut self,
         pair: &Pair,
-        cfg: Settings,
         side: usize,
         enabled: bool,
         anchor: Vec3,
         pts: &mut [Vec3; COUNT],
     ) -> [f32; COUNT] {
-        let mut gain = self.animate(pair, cfg, side, enabled, anchor, pts);
+        let mut gain = self.animate(pair, side, enabled, anchor, pts);
         for j in [20, 37] {
             let p = mix(pts[j], pts[j + 1], 0.5);
             pts[j] = p;
@@ -377,7 +363,6 @@ impl Strips {
     fn animate(
         &mut self,
         pair: &Pair,
-        cfg: Settings,
         side: usize,
         enabled: bool,
         anchor: Vec3,
@@ -407,10 +392,7 @@ impl Strips {
         self.last = phase;
         if motion == Motion::Scissors {
             self.captured = false;
-            return scissors(pair, cfg, side, lead, phase, anchor, pts);
-        }
-        if !cfg.vanish {
-            return gain;
+            return scissors(pair, side, lead, phase, anchor, pts);
         }
         let phase = pair.decision.shape.recovery(phase);
         let f = unit(v3(shot.axis.x, shot.axis.y, 0.));

@@ -1094,7 +1094,7 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
             };
             PAIR.eye_height = (PAIR.body.z + 0.26 - origin.z).clamp(0.45, 2.4);
             let mut gain = c.strips.render(
-                &PAIR, WIRE_CFG, side, held == [true, true] && center.is_none(), anchor, &mut shown,
+                &PAIR, side, held == [true, true] && center.is_none(), anchor, &mut shown,
             );
             let guide = if side == 0 && waiting { HINT.pulse } else { None };
             if guide.is_some() && valid(c.wire_source) {

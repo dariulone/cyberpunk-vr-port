@@ -10,7 +10,6 @@ pub struct Settings {
     pub pull_rumble: f32,
     pub trigger_scale: f32,
     pub far_width: f32,
-    pub vanish: bool,
 }
 impl Settings {
     pub const DEFAULT: Self = Self {
@@ -23,7 +22,6 @@ impl Settings {
         pull_rumble: 0.14,
         trigger_scale: 0.90,
         far_width: 6.4,
-        vanish: true,
     };
     pub fn parse(text: &str) -> Option<Self> {
         let mut cfg = Self::DEFAULT;
@@ -36,22 +34,22 @@ impl Settings {
             let (key, value) = line.split_once('=')?;
             let value = value.trim();
             let number = || value.parse::<f32>().ok().filter(|n| n.is_finite());
-            let option = |yes, no| match value {
-                v if v == yes => Some(true),
-                v if v == no => Some(false),
-                _ => None,
-            };
             match key.trim() {
                 "draw_hint_delay" => cfg.hint_delay = number()?.clamp(0., 30.),
                 "pull_rumble" => cfg.pull_rumble = number()?.clamp(0., 0.4),
                 "trigger_scale" => cfg.trigger_scale = number()?.clamp(0.7, 1.3),
-                "quick_draw" => cfg.quick_draw = option("1", "0")?,
-                "recovery" => cfg.vanish = option("vanish", "return")?,
+                "quick_draw" => {
+                    cfg.quick_draw = match value {
+                        "1" => true,
+                        "0" => false,
+                        _ => return None,
+                    }
+                }
                 "far_width" => cfg.far_width = number()?.clamp(1., 9.),
                 "travel_cm" => cfg.travel = number()?.clamp(5., 30.) * 0.01,
                 // Ignore retired keys in existing files without discarding other settings.
                 "native_pose" | "scissors" | "record" | "style" | "draw" | "mode" | "grips"
-                | "join" | "deploy" => continue,
+                | "join" | "deploy" | "recovery" => continue,
                 "sensitivity" => cfg.sensitivity = number()?.clamp(0.5, 2.),
                 "reach" => cfg.reach = number()?.clamp(0.5, 1.),
                 "tempo" => {

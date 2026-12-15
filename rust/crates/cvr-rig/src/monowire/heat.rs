@@ -139,19 +139,19 @@ impl Surface {
         }
     }
     pub fn half(self) -> f32 {
-        if self == Self::Metal { 0.096 } else { 0.06144 }
+        if self == Self::Metal { 0.108 } else { 0.06912 }
     }
     pub fn level(self, age: f32) -> Option<usize> {
         let t = if self == Self::Metal { age } else { age * 1.35 };
-        let index = if t < 0.16 {
+        let index = if t < 0.20 {
             0
-        } else if t < 0.42 {
+        } else if t < 0.51 {
             1
-        } else if t < 0.70 {
+        } else if t < 0.84 {
             2
-        } else if t < 1.00 {
+        } else if t < 1.20 {
             3
-        } else if t < 1.50 {
+        } else if t < 1.80 {
             4
         } else {
             return None;
@@ -235,9 +235,9 @@ pub fn scan(
      -> Option<Mark> {
         let p = &frame.arms[arm];
         let clearance = if h.surface == Surface::Metal {
-            0.28
+            0.26
         } else {
-            0.22
+            0.20
         };
         if length(h.point - p[5]) < 0.26 || recent.iter().any(|&v| length(v - h.point) < clearance)
         {
@@ -275,7 +275,7 @@ pub fn scan(
         if !supported(half) {
             return None;
         }
-        let long = moving && travel >= 0.12 && supported(half * LONG_SCALE);
+        let long = moving && travel >= 0.105 && supported(half * LONG_SCALE);
         Some(Mark {
             point: h.point,
             normal: n,
@@ -492,21 +492,21 @@ mod tests {
     fn fast_grazes_extend_only_where_the_outer_tips_are_supported() {
         let f = arm();
         let base = scan(&f, None, 0, &[], wall).0.unwrap();
-        assert!(!base.long && (base.length_m() - 0.192).abs() < 1e-5);
+        assert!(!base.long && (base.length_m() - 0.216).abs() < 1e-5);
         let mut previous = f;
         previous.epoch += 1;
         previous.arms[0] = f.arms[0].map(|p| p - v3(0., 0.21, 0.));
         let (mark, rays) = scan(&f, Some(&previous), 0, &[], wall);
         let mark = mark.unwrap();
         assert!(mark.long && mark.along.y > 0.99 && rays <= BUDGET);
-        assert!((mark.length_m() - 0.3168).abs() < 1e-5);
+        assert!((mark.length_m() - 0.3564).abs() < 1e-5);
         let ledge = scan(&f, Some(&previous), 0, &[], |a, b| {
-            wall(a, b).filter(|h| h.point.y < 0.11)
+            wall(a, b).filter(|h| h.point.y < 0.13)
         });
         assert!(!ledge.0.unwrap().long && ledge.1 <= BUDGET);
         let mixed = scan(&f, Some(&previous), 0, &[], |a, b| {
             wall(a, b).map(|mut h| {
-                if h.point.y < -0.11 {
+                if h.point.y < -0.13 {
                     h.surface = Surface::Solid;
                 }
                 h
@@ -521,7 +521,7 @@ mod tests {
         })
         .0
         .unwrap();
-        assert!(stone.long && (stone.length_m() - 0.202752).abs() < 1e-5);
+        assert!(stone.long && (stone.length_m() - 0.228096).abs() < 1e-5);
         previous.arms[0] = f.arms[0].map(|p| p - v3(0., 0.06, 0.));
         assert!(!scan(&f, Some(&previous), 0, &[], wall).0.unwrap().long);
     }
@@ -540,8 +540,9 @@ mod tests {
         assert_eq!(Surface::Metal.level(0.), Some(0));
         assert_eq!(Surface::Metal.level(0.9), Some(3));
         assert_eq!(Surface::Solid.level(0.9), Some(4));
-        assert_eq!(Surface::Solid.level(1.12), None);
-        assert_eq!(Surface::Metal.level(1.49), Some(4));
-        assert_eq!(Surface::Metal.level(1.50), None);
+        assert_eq!(Surface::Solid.level(1.33), Some(4));
+        assert_eq!(Surface::Solid.level(1.34), None);
+        assert_eq!(Surface::Metal.level(1.79), Some(4));
+        assert_eq!(Surface::Metal.level(1.80), None);
     }
 }

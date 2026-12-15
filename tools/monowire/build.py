@@ -313,7 +313,7 @@ def heat(w, run, pack, raw):
             j = (i - 1) * 2
             for a, b, c in [(j, j + 2, j + 1), (j + 1, j + 2, j + 3)]:
                 tri += struct.pack('<6H', a, b, c, a, c, b)
-    for k, dim in zip('XYZ', (0.096, 0.0027, 0.001)):
+    for k, dim in zip('XYZ', (0.108, 0.0032, 0.001)):
         mesh['boundingBox']['Min'][k] = -dim
         mesh['boundingBox']['Max'][k] = dim
         h['quantizationOffset'][k] = 0.0
@@ -334,7 +334,7 @@ def heat(w, run, pack, raw):
     apps.clear()
     mesh['externalMaterials'] = []
     mesh['materialEntries'] = []
-    for i, (name, ev, r, g, b) in enumerate([('hot', 4.6, 255, 158, 49), ('warm', 3.3, 247, 106, 28), ('ember', 1.8, 194, 61, 17), ('cool', 0.0, 116, 37, 8), ('ash', -5.0, 32, 12, 4)]):
+    for i, (name, ev, r, g, b) in enumerate([('hot', 4.9, 255, 158, 49), ('warm', 3.6, 247, 106, 28), ('ember', 2.1, 194, 61, 17), ('cool', 0.3, 116, 37, 8), ('ash', -4.7, 32, 12, 4)]):
         mat = load('fx/mark_core.mi.json')
         values = mat['Data']['RootChunk']['values']
         base = next((q['BaseColorScale'] for q in values if 'BaseColorScale' in q))
@@ -350,7 +350,7 @@ def heat(w, run, pack, raw):
         look['Data']['chunkMaterials'] = [cname(name)]
         apps.append(look)
     put('vr_wire_heat.mesh', doc)
-    # Keep the factor in sync with LONG_SCALE in cvr-rig/src/wire_heat.rs.
+    # Match Surface::half and LONG_SCALE in cvr-rig/src/monowire/heat.rs.
     variants = {'metal': ('hot', 1., 1.), 'stone': ('warm', .64, .8),
                 'metal_long': ('hot', 1.65, 1.), 'stone_long': ('warm', .64 * 1.65, .8)}
     for name, (look, length, width) in variants.items():

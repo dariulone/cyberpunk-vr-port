@@ -10,10 +10,10 @@ use std::sync::{
 };
 use std::time::Instant;
 
-const MAX_MARKS: usize = 10;
-const PER_SWING: usize = 4;
+const MAX_MARKS: usize = 12;
+const PER_SWING: usize = 5;
 const SCAN_MS: u128 = 32;
-const STROKE_MS: u128 = 55;
+const STROKE_MS: u128 = 46;
 const LOOKS: [&str; 5] = ["hot", "warm", "ember", "cool", "ash"];
 struct Active {
     id: u64,
@@ -293,16 +293,16 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn four_marks_fit_one_outbound_sweep_and_respect_the_scene_limit() {
+    fn five_marks_fit_one_outbound_sweep_and_respect_the_scene_limit() {
         let start = Instant::now();
         let mut s = State::default();
-        for t in [0, 60, 120, 180] {
+        for t in [0, 46, 92, 138, 184] {
             let at = start + Duration::from_millis(t);
             assert!(s.can_scan(at));
             s.last = Some(at);
             s.last_mark = Some(at);
             s.count += 1;
-            assert!(!s.can_scan(at + Duration::from_millis(54)));
+            assert!(!s.can_scan(at + Duration::from_millis(45)));
         }
         let next = start + Duration::from_millis(260);
         assert!(!s.can_scan(next));

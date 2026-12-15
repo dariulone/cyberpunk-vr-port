@@ -109,60 +109,57 @@ fn contact_cannot_split_a_returned_span() {
 #[test]
 fn scissors_make_two_straight_independent_strokes() {
     for hz in [45, 72, 90, 120, 144] {
-        for vanish in [false, true] {
-            let mut sim = Sim::for_motion(Motion::Scissors, hz);
-            sim.cfg.vanish = vanish;
-            let mut strips = [Strips::NEW; 2];
-            let mut peak = 0;
-            for k in 0..2 * hz {
-                let mut a = HANDS;
-                a[1].x += (sim.h * k as f32 - 0.4).clamp(0., 0.16) * 2.5;
-                sim.step(a, [true; 2], ZERO);
-                sim.p.body = v3(0., 0., 1.34);
-                let raw = [sim.w[0].point, sim.w[1].point];
-                let mut shown = raw;
-                let phase = sim.p.strokes[1].age / 0.62;
-                assert!(sim.p.render_pair(raw).is_none());
-                for side in 0..2 {
-                    let q = &mut shown[side];
-                    let gain = strips[side].render(&sim.p, sim.cfg, side, true, a[side], q);
-                    assert_eq!(q[0], raw[side][0]);
-                    assert!(q.iter().copied().all(finite));
-                    assert!(gain.iter().all(|v| v.is_finite() && *v > 0.));
-                    for seam in [20, 28, 37] {
-                        assert_eq!(q[seam], q[seam + 1]);
-                    }
-                    if (0.085..0.505).contains(&phase) {
-                        assert_eq!(visible_start(q), 12);
-                    }
-                    if (0.09..0.58).contains(&phase) {
-                        let d = unit(q[45] - q[12]);
-                        for w in q[12..].windows(2) {
-                            let delta = w[1] - w[0];
-                            if length(delta) > 0.0001 {
-                                assert!(dot(unit(delta), d) > 0.99999);
-                            }
+        let mut sim = Sim::for_motion(Motion::Scissors, hz);
+        let mut strips = [Strips::NEW; 2];
+        let mut peak = 0;
+        for k in 0..2 * hz {
+            let mut a = HANDS;
+            a[1].x += (sim.h * k as f32 - 0.4).clamp(0., 0.16) * 2.5;
+            sim.step(a, [true; 2], ZERO);
+            sim.p.body = v3(0., 0., 1.34);
+            let raw = [sim.w[0].point, sim.w[1].point];
+            let mut shown = raw;
+            let phase = sim.p.strokes[1].age / 0.62;
+            assert!(sim.p.render_pair(raw).is_none());
+            for side in 0..2 {
+                let q = &mut shown[side];
+                let gain = strips[side].render(&sim.p, side, true, a[side], q);
+                assert_eq!(q[0], raw[side][0]);
+                assert!(q.iter().copied().all(finite));
+                assert!(gain.iter().all(|v| v.is_finite() && *v > 0.));
+                for seam in [20, 28, 37] {
+                    assert_eq!(q[seam], q[seam + 1]);
+                }
+                if (0.085..0.505).contains(&phase) {
+                    assert_eq!(visible_start(q), 12);
+                }
+                if (0.09..0.58).contains(&phase) {
+                    let d = unit(q[45] - q[12]);
+                    for w in q[12..].windows(2) {
+                        let delta = w[1] - w[0];
+                        if length(delta) > 0.0001 {
+                            assert!(dot(unit(delta), d) > 0.99999);
                         }
-                    }
-                    if (0.36..0.49).contains(&phase) {
-                        assert!(q[12].z > 0.05 && q[12].z < 1.6 && q[45].z > 1.6);
-                        assert!(q[12].x * q[45].x < 0.);
-                        assert!((q[12].x / q[12].y).abs() > 1.1 && (q[45].x / q[45].y).abs() > 1.1);
-                        assert!(gain[24] > 0.99);
                     }
                 }
                 if (0.36..0.49).contains(&phase) {
-                    peak += 1;
-                    assert!(length(shown[0][45] - shown[1][45]) > 4.);
-                    assert!(shown[0][12].x < 0. && shown[1][12].x > 0.);
-                }
-                assert_eq!(raw, [sim.w[0].point, sim.w[1].point]);
-                if k > hz && sim.p.settled() {
-                    assert!(length(shown[0][45] - shown[1][45]) < 0.0001);
+                    assert!(q[12].z > 0.05 && q[12].z < 1.6 && q[45].z > 1.6);
+                    assert!(q[12].x * q[45].x < 0.);
+                    assert!((q[12].x / q[12].y).abs() > 1.1 && (q[45].x / q[45].y).abs() > 1.1);
+                    assert!(gain[24] > 0.99);
                 }
             }
-            assert!(peak >= 3 && sim.p.settled());
+            if (0.36..0.49).contains(&phase) {
+                peak += 1;
+                assert!(length(shown[0][45] - shown[1][45]) > 4.);
+                assert!(shown[0][12].x < 0. && shown[1][12].x > 0.);
+            }
+            assert_eq!(raw, [sim.w[0].point, sim.w[1].point]);
+            if k > hz && sim.p.settled() {
+                assert!(length(shown[0][45] - shown[1][45]) < 0.0001);
+            }
         }
+        assert!(peak >= 3 && sim.p.settled());
     }
 }
 #[test]
@@ -272,63 +269,60 @@ fn smooth_active_join_and_unchanged_contact_points() {
             Motion::Scissors,
             Motion::Overhead,
         ] {
-            for vanish in [true, false] {
-                let mut sim = Sim::new(hz);
-                sim.cfg.tempo = 0.912;
-                sim.cfg.vanish = vanish;
-                let mut strips = [Strips::NEW; 2];
-                let mut peak = 0;
-                let mut min_cos = 1f32;
-                for k in 0..hz * 2 {
-                    let mut a = HANDS;
-                    let dir = if motion == Motion::Overhead {
-                        v3(0., 0., -1.)
-                    } else {
-                        v3(1., 0., 0.)
-                    };
-                    a[1] = a[1] + dir * ((k as f32 * sim.h - 0.4).clamp(0., 0.16) * 2.5);
-                    sim.step(a, [true; 2], ZERO);
-                    if sim.p.started(1) {
-                        sim.p.decision.motion = motion;
-                        sim.p.decision.shape = SwingShape::measured(motion, dir.x, dir.z, 1., 0.3);
-                    }
-                    let raw = [sim.w[0].point, sim.w[1].point];
-                    let output = sim.p.render_pair(raw);
-                    assert_eq!(raw, [sim.w[0].point, sim.w[1].point]);
-                    let phase = sim.p.strokes[1].age / 0.62;
-                    let mut shown = output.unwrap_or(raw);
-                    for i in 0..2 {
-                        assert_eq!(shown[i][0], raw[i][0]);
-                        if i == 0 {
-                            let src = shown[i];
-                            fit_lead(&src, &mut shown[i], 5, output.is_some());
-                        }
-                        let gain = strips[i].render(&sim.p, sim.cfg, i, true, a[i], &mut shown[i]);
-                        assert!(shown[i].iter().all(|v| finite(*v)));
-                        assert!(gain.iter().all(|g| g.is_finite()));
-                    }
-                    if (0.20..0.51).contains(&phase) {
-                        peak += 1;
-                        if motion == Motion::Scissors {
-                            assert!(length(shown[0][45] - shown[1][45]) > 0.8);
-                            assert_eq!(visible_start(&shown[0]), 12);
-                            continue;
-                        }
-                        assert_eq!(shown[0][45], shown[1][45]);
-                        let d0 = unit(shown[0][45] - shown[0][44]);
-                        let d1 = unit(shown[1][44] - shown[1][45]);
-                        min_cos = min_cos.min(dot(d0, d1));
-                    }
-                    if sim.p.settled() {
-                        assert!(output.is_none());
-                    }
+            let mut sim = Sim::new(hz);
+            sim.cfg.tempo = 0.912;
+            let mut strips = [Strips::NEW; 2];
+            let mut peak = 0;
+            let mut min_cos = 1f32;
+            for k in 0..hz * 2 {
+                let mut a = HANDS;
+                let dir = if motion == Motion::Overhead {
+                    v3(0., 0., -1.)
+                } else {
+                    v3(1., 0., 0.)
+                };
+                a[1] = a[1] + dir * ((k as f32 * sim.h - 0.4).clamp(0., 0.16) * 2.5);
+                sim.step(a, [true; 2], ZERO);
+                if sim.p.started(1) {
+                    sim.p.decision.motion = motion;
+                    sim.p.decision.shape = SwingShape::measured(motion, dir.x, dir.z, 1., 0.3);
                 }
-                assert!(
-                    peak > 5 && min_cos > 0.92,
-                    "{motion:?} {hz}Hz, {peak} peak frames, min cosine {min_cos}"
-                );
-                assert!(sim.p.settled());
+                let raw = [sim.w[0].point, sim.w[1].point];
+                let output = sim.p.render_pair(raw);
+                assert_eq!(raw, [sim.w[0].point, sim.w[1].point]);
+                let phase = sim.p.strokes[1].age / 0.62;
+                let mut shown = output.unwrap_or(raw);
+                for i in 0..2 {
+                    assert_eq!(shown[i][0], raw[i][0]);
+                    if i == 0 {
+                        let src = shown[i];
+                        fit_lead(&src, &mut shown[i], 5, output.is_some());
+                    }
+                    let gain = strips[i].render(&sim.p, i, true, a[i], &mut shown[i]);
+                    assert!(shown[i].iter().all(|v| finite(*v)));
+                    assert!(gain.iter().all(|g| g.is_finite()));
+                }
+                if (0.20..0.51).contains(&phase) {
+                    peak += 1;
+                    if motion == Motion::Scissors {
+                        assert!(length(shown[0][45] - shown[1][45]) > 0.8);
+                        assert_eq!(visible_start(&shown[0]), 12);
+                        continue;
+                    }
+                    assert_eq!(shown[0][45], shown[1][45]);
+                    let d0 = unit(shown[0][45] - shown[0][44]);
+                    let d1 = unit(shown[1][44] - shown[1][45]);
+                    min_cos = min_cos.min(dot(d0, d1));
+                }
+                if sim.p.settled() {
+                    assert!(output.is_none());
+                }
             }
+            assert!(
+                peak > 5 && min_cos > 0.92,
+                "{motion:?} {hz}Hz, {peak} peak frames, min cosine {min_cos}"
+            );
+            assert!(sim.p.settled());
         }
     }
 }
@@ -732,34 +726,31 @@ fn recovery_finishes_without_a_last_frame_jump() {
 fn strip_seams_and_recovery() {
     for motion in MOTIONS {
         for hz in [45, 72, 90, 120, 144] {
-            for vanish in [false, true] {
-                let mut sim = Sim::for_motion(motion, hz);
-                sim.cfg.vanish = vanish;
-                let mut sections = [Strips::NEW; 2];
-                let mut dimmed = false;
-                for k in 0..hz * 2 {
-                    let mut a = HANDS;
-                    a[1].x += (k as f32 * sim.h - 0.4).clamp(0., 0.16) * 2.5;
-                    sim.step(a, [true; 2], ZERO);
-                    for side in 0..2 {
-                        let mut shown = sim.w[side].point;
-                        sim.p.fold(side, &mut shown);
-                        let g =
-                            sections[side].render(&sim.p, sim.cfg, side, true, a[side], &mut shown);
-                        assert!(shown.iter().all(|&x| finite(x)));
-                        assert!(g.iter().all(|v| v.is_finite() && *v > 0. && *v < 2.3));
-                        let gap = length(shown[12] - shown[11]);
-                        if g[30] < 0.15 {
-                            dimmed = true;
-                        }
-                        if sim.p.settled() || k == 2 * hz - 1 {
-                            assert!(gap < 0.0001 && length(shown[29] - shown[28]) < 0.0001);
-                            assert_eq!(g, [1.; COUNT]);
-                        }
+            let mut sim = Sim::for_motion(motion, hz);
+            let mut sections = [Strips::NEW; 2];
+            let mut dimmed = false;
+            for k in 0..hz * 2 {
+                let mut a = HANDS;
+                a[1].x += (k as f32 * sim.h - 0.4).clamp(0., 0.16) * 2.5;
+                sim.step(a, [true; 2], ZERO);
+                for side in 0..2 {
+                    let mut shown = sim.w[side].point;
+                    sim.p.fold(side, &mut shown);
+                    let g =
+                        sections[side].render(&sim.p, side, true, a[side], &mut shown);
+                    assert!(shown.iter().all(|&x| finite(x)));
+                    assert!(g.iter().all(|v| v.is_finite() && *v > 0. && *v < 2.3));
+                    let gap = length(shown[12] - shown[11]);
+                    if g[30] < 0.15 {
+                        dimmed = true;
+                    }
+                    if sim.p.settled() || k == 2 * hz - 1 {
+                        assert!(gap < 0.0001 && length(shown[29] - shown[28]) < 0.0001);
+                        assert_eq!(g, [1.; COUNT]);
                     }
                 }
-                assert_eq!(dimmed, vanish || motion == Motion::Scissors);
             }
+            assert!(dimmed);
         }
     }
 }
@@ -778,7 +769,7 @@ fn sweep_seams_and_blackout() {
             for i in 0..2 {
                 let mut shown = s.w[i].point;
                 s.p.fold(i, &mut shown);
-                let gain = strips[i].render(&s.p, s.cfg, i, true, a[i], &mut shown);
+                let gain = strips[i].render(&s.p, i, true, a[i], &mut shown);
                 let phase = s.p.strokes[1].age / 0.62;
                 if phase > 0.3 && phase < 0.49 {
                     peak = true;
