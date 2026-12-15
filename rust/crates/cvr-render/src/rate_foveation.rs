@@ -388,7 +388,8 @@ pub const SCREEN_SPACE_RAIN_NODE: u32 = 0x358_E020;
 pub const RENDER_SHADOWMASK_NODE: u32 = 0x355_4D80;
 pub const SCREEN_SPACE_HEAT_HAZE_NODE: u32 = 0x358_FB30;
 
-/// Bitmask flags for `CyberpunkVR_RateFoveationScreenPasses` (active when `lights_mode != 0`).
+/// Bitmask flags for `CyberpunkVR_RateFoveationScreenPasses` (active whenever eye-tracked VRS is wanted,
+/// independent of `RenderLightsIntegrate` `lights_mode`).
 pub const SCREEN_PASS_RAIN: u32 = 1 << 0;
 pub const SCREEN_PASS_SHADOWMASK: u32 = 1 << 1;
 pub const SCREEN_PASS_HEAT_HAZE: u32 = 1 << 2;
@@ -396,6 +397,11 @@ pub const SCREEN_PASS_HEAT_HAZE: u32 = 1 << 2;
 pub const SCREEN_PASS_RAIN_4X4: u32 = 1 << 3;
 pub const SCREEN_PASS_DEFAULT_MASK: u32 =
     SCREEN_PASS_RAIN | SCREEN_PASS_SHADOWMASK | SCREEN_PASS_HEAT_HAZE;
+
+/// Whether any pre-DLSS fullscreen VRS pass (`RenderLightsIntegrate` or the decoupled screen passes) is enabled.
+pub fn screen_vrs_active(lights_mode: u32, screen_mask: u32) -> bool {
+    lights_mode != 0 || (screen_mask & SCREEN_PASS_DEFAULT_MASK) != 0
+}
 
 /// Decides the per-draw shading rate and combiners for a fullscreen `RenderLightsIntegrate` draw.
 ///
@@ -423,10 +429,10 @@ pub fn lights_vrs_params(mode: u32, vp_x: u32, vp_y: u32, vp_w: u32, vp_h: u32, 
 }
 
 /// Decides `(slot, rate, combiners)` for any VRS-eligible pre-DLSS fullscreen triangle draw:
-/// - `slot == 0`: `RenderLightsIntegrate` (uses `lights_mode`: `1` = 2x2 MIN, `2` = 4x4 OVERRIDE)
-/// - `slot == 1`: `ScreenSpaceRain` (`2x2` MIN, or `4x4` OVERRIDE with `SCREEN_PASS_RAIN_4X4`)
-/// - `slot == 2`: `RenderShadowmask` (`2x2` MIN to preserve shadow silhouettes)
-/// - `slot == 3`: `ScreenSpaceHeatHaze` (`2x2` MIN)
+/// - `slot == 0`: `RenderLightsIntegrate` (gated on `lights_mode`: `1` = 2x2 MIN, `2` = 4x4 OVERRIDE)
+/// - `slot == 1`: `ScreenSpaceRain` (`2x2` MIN, or `4x4` OVERRIDE with `SCREEN_PASS_RAIN_4X4`; independent of `lights_mode`)
+/// - `slot == 2`: `RenderShadowmask` (`2x2` MIN to preserve shadow silhouettes; independent of `lights_mode`)
+/// - `slot == 3`: `ScreenSpaceHeatHaze` (`2x2` MIN; independent of `lights_mode`)
 pub fn screen_vrs_params(
     node: u32,
     lights_mode: u32,
@@ -437,11 +443,8 @@ pub fn screen_vrs_params(
     vp_h: u32,
     eye: (u32, u32),
 ) -> Option<(usize, i32, [i32; 2])> {
-    if lights_mode == 0 {
-        return None;
-    }
     let (slot, effective_mode) = match node {
-        RENDER_LIGHTS_INTEGRATE_NODE => (0, lights_mode),
+        RENDER_LIGHTS_INTEGRATE_NODE if lights_mode != 0 => (0, lights_mode),
         SCREEN_SPACE_RAIN_NODE if screen_mask & SCREEN_PASS_RAIN != 0 => {
             (1, if screen_mask & SCREEN_PASS_RAIN_4X4 != 0 { 2 } else { 1 })
         }
@@ -512,7 +515,8 @@ mod frame {
     /// Number of skipped engine shading-rate compute dispatches.
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveationSkippedDispatches: AtomicU64 = AtomicU64::new(0);
-    /// Live bitmask for additional pre-DLSS fullscreen PS passes wrapped with eye-tracked VRS when `lights_mode != 0`:
+    /// Live bitmask for additional pre-DLSS fullscreen PS passes wrapped with eye-tracked VRS whenever VRS is wanted
+    /// (decoupled from `CyberpunkVR_RateFoveationLights` so disabling `RenderLightsIntegrate` VRS keeps these passes):
     /// bit 0 = ScreenSpaceRain, bit 1 = RenderShadowmask, bit 2 = ScreenSpaceHeatHaze,
     /// bit 3 = allow 4x4 outer ring on ScreenSpaceRain.
     #[unsafe(no_mangle)]
@@ -694,7 +698,11 @@ mod frame {
     }
 
     fn lights_tracking() -> bool {
-        CyberpunkVR_RateFoveationLights.load(Relaxed) != 0 && WANTED.load(Relaxed)
+        WANTED.load(Relaxed)
+            && screen_vrs_active(
+                CyberpunkVR_RateFoveationLights.load(Relaxed),
+                CyberpunkVR_RateFoveationScreenPasses.load(Relaxed),
+            )
     }
     pub fn note_list_reset(list: *mut c_void) {
         if list.is_null() || internal() {
@@ -863,10 +871,10 @@ mod frame {
             return guard;
         }
         let mode = CyberpunkVR_RateFoveationLights.load(Relaxed);
-        if mode == 0 || !WANTED.load(Relaxed) || PASS_STATE.load(Acquire) != 1 {
+        let screen_mask = CyberpunkVR_RateFoveationScreenPasses.load(Relaxed);
+        if !screen_vrs_active(mode, screen_mask) || !WANTED.load(Relaxed) || PASS_STATE.load(Acquire) != 1 {
             return guard;
         }
-        let screen_mask = CyberpunkVR_RateFoveationScreenPasses.load(Relaxed);
         let Some(st) = find_list_vrs(list, false).filter(|s| s.active && s.known).map(|s| *s) else {
             return guard;
         };
@@ -2039,9 +2047,17 @@ mod tests {
     fn screen_vrs_params_routes_each_pass_and_respects_mask_and_viewport() {
         let eye = (1532, 1540);
         let all = SCREEN_PASS_DEFAULT_MASK;
-        // LightsIntegrate off disables all screen passes.
+        // screen_vrs_active tracks lights_mode and pass-enable bits independently (bit 3 modifier alone is inactive).
+        assert!(!screen_vrs_active(0, 0));
+        assert!(!screen_vrs_active(0, SCREEN_PASS_RAIN_4X4));
+        assert!(screen_vrs_active(1, 0));
+        assert!(screen_vrs_active(0, SCREEN_PASS_RAIN));
+        assert!(screen_vrs_active(0, all));
+        // LightsIntegrate off disables RenderLightsIntegrate only; decoupled screen passes stay active.
         assert_eq!(screen_vrs_params(RENDER_LIGHTS_INTEGRATE_NODE, 0, all, 0, 0, 1532, 1540, eye), None);
-        assert_eq!(screen_vrs_params(SCREEN_SPACE_RAIN_NODE, 0, all, 0, 0, 3064, 1540, eye), None);
+        assert_eq!(screen_vrs_params(SCREEN_SPACE_RAIN_NODE, 0, all, 0, 0, 3064, 1540, eye), Some((1, 5, [0, 2])));
+        assert_eq!(screen_vrs_params(RENDER_SHADOWMASK_NODE, 0, all, 0, 0, 1532, 1540, eye), Some((2, 5, [0, 2])));
+        assert_eq!(screen_vrs_params(SCREEN_SPACE_HEAT_HAZE_NODE, 0, all, 0, 0, 1532, 1540, eye), Some((3, 5, [0, 2])));
         // LightsIntegrate mode 1 vs mode 2.
         assert_eq!(screen_vrs_params(RENDER_LIGHTS_INTEGRATE_NODE, 1, all, 0, 0, 1532, 1540, eye), Some((0, 5, [0, 2])));
         assert_eq!(screen_vrs_params(RENDER_LIGHTS_INTEGRATE_NODE, 2, all, 1532, 0, 1532, 1540, eye), Some((0, 0, [0, 1])));
