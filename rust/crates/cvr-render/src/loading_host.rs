@@ -12,6 +12,7 @@ use cvr_gpu::loading_screen::{
     cvr_loading_screen_begin, cvr_loading_screen_end, cvr_loading_screen_hold, cvr_loading_screen_new,
     cvr_loading_screen_record, cvr_loading_screen_shutdown, cvr_loading_screen_up, CaptionText, Placement, Screen,
 };
+use cvr_xr::loading_spinner::{self, Target};
 use openxr_sys as xr;
 use windows::Win32::Foundation::RECT;
 
@@ -74,8 +75,59 @@ fn notice() -> &'static Notice {
     })
 }
 
+// Only save loads replace the window image. The boot notice keeps its caption and heading.
+static ORBIT: AtomicBool = AtomicBool::new(false);
+
+fn loading_target(screen: &Screen) -> Option<Target> {
+    let pose = screen.anchor();
+    let q = pose.orientation;
+    let p = pose.position;
+    let mut target = Target {
+        pose: xr::Posef {
+            orientation: xr::Quaternionf { x: q.x, y: q.y, z: q.z, w: q.w },
+            position: xr::Vector3f { x: p.x, y: p.y - 0.12, z: p.z },
+        },
+        size: 0.1375,
+        speed: 0.9,
+        colour: [1.0, 0.1195, 0.0999],
+        orbit: [0.0887, 0.8308, 1.0],
+    };
+    let path = cvr_host::paths::file(cvr_host::paths::Folder::Config, "loading-cluster.ini");
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for line in text.lines() {
+            let Some((key, value)) = line.split([';', '#']).next().unwrap_or_default().split_once('=') else { continue };
+            let Ok(values) = value.split_whitespace().map(str::parse::<f32>).collect::<Result<Vec<_>, _>>() else { continue };
+            if !values.iter().all(|n| n.is_finite()) { continue; }
+            let linear = |v: f32| {
+                let v = (v / 255.0).clamp(0.0, 1.0);
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            match (key.trim(), values.as_slice()) {
+                ("enabled" | "orbit" | "spinner", [0.0]) => return None,
+                // Match the optional legacy 1200 layout units per metre.
+                ("spinner", [_, _, size]) if *size > 0.0 => target.size = size / 1200.0,
+                ("size", [size]) if *size > 0.0 => target.size = *size,
+                ("spinner_speed", [speed]) => target.speed = *speed,
+                ("drop", [drop]) => target.pose.position.y = p.y - drop,
+                ("spinner_colour", [r, g, b]) => target.colour = [linear(*r), linear(*g), linear(*b)],
+                ("orbit_colour", [r, g, b]) => target.orbit = [linear(*r), linear(*g), linear(*b)],
+                _ => {}
+            }
+        }
+    }
+    Some(target)
+}
+
+fn clear_indicator() {
+    if ORBIT.swap(false, Relaxed) {
+        loading_spinner::set_target(None);
+    }
+    loading_spinner::clear_progress();
+}
+
 /// The screen ended (the capture no longer shows it).
 pub(crate) fn end() {
+    clear_indicator();
     // SAFETY: the screen of ours.
     unsafe { cvr_loading_screen_end(screen()) };
 }
@@ -127,6 +179,9 @@ pub(crate) unsafe fn begin(notice_shown: bool, opacity: f32, hold: bool, head: *
         };
         if state & 2 != 0 {
             HEADING.store(notice_shown, Relaxed);
+            let target = if notice_shown { None } else { loading_target(&*s) };
+            ORBIT.store(target.is_some(), Relaxed);
+            loading_spinner::set_target(target);
         }
         if state & 1 != 0 && HEADING.load(Relaxed) {
             crate::lobby_intro::cvr_intro_heading_update(head);
@@ -166,8 +221,10 @@ pub(crate) unsafe fn record(
     // SAFETY: the submit state's device (InitGraphics'); the caller's arguments.
     unsafe {
         let device = *(*cvr_xr::submit_state::cvr_xr_submit_shared()).device.get();
+        let s = screen();
+        (*s).set_clear_only(ORBIT.load(Relaxed) && loading_spinner::available());
         cvr_loading_screen_record(
-            screen(),
+            s,
             device,
             list,
             target,
@@ -187,6 +244,7 @@ pub(crate) unsafe fn record(
 
 /// The screen's GPU objects released (OpenXRManager::Shutdown).
 pub(crate) fn shutdown() {
+    clear_indicator();
     // SAFETY: the screen of ours.
     unsafe { cvr_loading_screen_shutdown(screen()) };
 }

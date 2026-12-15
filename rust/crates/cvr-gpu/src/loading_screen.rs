@@ -71,6 +71,7 @@ pub struct Screen {
     up: bool,
     held: bool,
     fresh: bool,
+    clear_only: bool,
     ready: bool,
     opacity: f32,
     shown: f32,
@@ -101,6 +102,7 @@ impl Default for Screen {
             up: false,
             held: false,
             fresh: false,
+            clear_only: false,
             ready: false,
             opacity: 0.0,
             shown: 1.0,
@@ -194,6 +196,16 @@ fn transition(
 const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 impl Screen {
+    /// The compositor supplies the indicator. Still clear each eye on every capture.
+    pub fn set_clear_only(&mut self, value: bool) {
+        self.clear_only = value;
+    }
+
+    /// World-space placement shared by the loading panel and its XR replacement.
+    pub fn anchor(&self) -> Pose {
+        self.anchor
+    }
+
     /// Begin: placed by a located head only (until there is one, the dark alone). True when it came up now.
     fn begin(
         &mut self,
@@ -440,6 +452,9 @@ impl Screen {
         heading_valid: bool,
     ) -> bool {
         let dark = [0.0f32, 0.0, 0.0, 1.0];
+        if self.clear_only {
+            return self.quads.fill(device, list, eye, &dark);
+        }
         if let (true, Some(window)) = (self.fresh, window) {
             // A new picture of the window this frame: the first eye drawn makes it, before its own target is bound.
             self.fresh = false;
