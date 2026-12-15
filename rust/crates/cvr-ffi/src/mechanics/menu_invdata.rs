@@ -950,7 +950,11 @@ pub(super) fn wd_outfits() -> (bool, Vec<Outfit>) {
             // SAFETY: a CName element.
             let name = unsafe { *(v.ptr as *const u64) };
             let eq = rt::call_typed(&s, "IsEquipped", &["CName"], &[A::Name(name)]).is_some_and(|o| Val::of(&o).bool());
-            list.push(Outfit { name, label: v.text(), equipped: eq });
+            let mut label = v.text();
+            if label.trim().is_empty() {
+                label = format!("Outfit #{name:016X}");
+            }
+            list.push(Outfit { name, label, equipped: eq });
         }
     }
     (b(&s, "IsActive", &[]), list)
@@ -970,24 +974,28 @@ pub(super) fn wd_delete(name: u64) -> bool {
     let s = outfits();
     !s.is_null() && b(&s, "DeleteOutfit", &[A::Name(name)])
 }
-fn string_to_name(t: &str) -> u64 {
-    let a = Arg::new(t);
-    rt::global_call("StringToName", &[a.a()]).map_or(cname(t), |o| unsafe { *(o.as_ptr() as *const u64) })
-}
-pub(super) fn wd_save() -> bool {
+pub(super) fn wd_save(target: Option<u64>) -> Option<u64> {
     let s = outfits();
-    if s.is_null() || !b(&s, "IsActive", &[]) {
-        return false;
+    if s.is_null() || !b(&s, "IsActive", &[]) || b(&s, "IsBlocked", &[]) {
+        return None;
     }
-    let mut base = wd_text("UI-Inventory-Labels-Outfit");
-    if base.is_empty() {
-        base = "Outfit".into();
-    }
-    let mut i = 1;
-    while b(&s, "HasOutfit", &[A::Name(string_to_name(&format!("{base} {i}")))]) {
-        i += 1;
-    }
-    b(&s, "SaveOutfit", &[A::Name(string_to_name(&format!("{base} {i}"))), A::B(false)])
+    let name = if let Some(name) = target {
+        // SaveOutfit can recreate deleted outfits even with overwrite enabled.
+        if !b(&s, "HasOutfit", &[A::Name(name)]) {
+            return None;
+        }
+        name
+    } else {
+        let base = super::menu_locale::tr("Комплект", "Outfit");
+        let label = (1..=u32::MAX).map(|i| format!("{base} {i}")).find(|t| !b(&s, "HasOutfit", &[A::Name(cname(t))]))?;
+        let text = std::ffi::CString::new(label.as_str()).ok()?;
+        let registered = red4ext_abi::cname::CName::add(&text);
+        if registered.text() != label {
+            return None;
+        }
+        registered.0
+    };
+    b(&s, "SaveOutfit", &[A::Name(name), A::B(target.is_some())]).then_some(name)
 }
 const SOURCES: [(f64, &str); 3] = [(1.0, "UI-EquipmentEx-WardrobeItemSource-InventoryAndStash"), (2.0, "UI-EquipmentEx-WardrobeItemSource-InventoryOnly"), (0.0, "UI-EquipmentEx-WardrobeItemSource-WardrobeStore")];
 fn source_index(v: &Handle) -> usize {
