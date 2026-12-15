@@ -73,8 +73,8 @@ pub fn normalize(s: Settings) -> Settings {
 pub fn resolve(s: Settings) -> Resolved {
     let s = normalize(s);
     let (base_ao, base_ssr, base_lights_vrs, base_light_buf, base_fog, base_rt_filter, base_rt_trace) = match s.preset {
-        // Balanced: AO balanced + sky, SSR conservative, LightsIntegrate 2x2 MIN VRS, LightBuffers 2x1/2x2, VolFog 2x1 outer, NRD ReLAX Balanced, RT Trace Balanced.
-        1 => (2u32, 1u32, 1u32, 2u32, 1u32, 1u32, 1u32),
+        // Balanced: AO balanced + sky, SSR conservative, LightsIntegrate 1x1 (off to preserve peripheral neon/bloom), LightBuffers 2x1/2x2, VolFog 2x1 outer, NRD ReLAX Balanced, RT Trace Balanced.
+        1 => (2u32, 1u32, 0u32, 2u32, 1u32, 1u32, 1u32),
         // Performance: AO aggressive + sky, SSR balanced, LightsIntegrate 2x2 MIN VRS, LightBuffers 2x2, VolFog 2x1/2x2, NRD ReLAX High, RT Trace High.
         2 => (3u32, 2u32, 1u32, 3u32, 2u32, 2u32, 2u32),
         _ => (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32),
@@ -293,7 +293,7 @@ mod tests {
             Resolved {
                 ao_mode: 2,
                 ssr_mode: 1,
-                lights_vrs_mode: 1,
+                lights_vrs_mode: 0,
                 light_buffers_mode: 2,
                 fog_mode: 1,
                 rt_filter_mode: 1,
@@ -302,6 +302,9 @@ mod tests {
             }
         );
         assert!(balanced.any_active());
+        // Explicit xr_foveated_lights_vrs override still enables LightsIntegrate VRS on Balanced and disables it on Performance.
+        assert_eq!(resolve(Settings { preset: 1, lights_vrs_override: Some(1), ..Default::default() }).lights_vrs_mode, 1);
+        assert_eq!(resolve(Settings { preset: 2, lights_vrs_override: Some(0), ..Default::default() }).lights_vrs_mode, 0);
         assert_eq!(
             resolve(Settings { preset: 2, ..Default::default() }),
             Resolved {
