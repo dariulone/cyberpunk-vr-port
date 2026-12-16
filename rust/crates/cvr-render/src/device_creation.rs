@@ -1898,6 +1898,12 @@ mod table {
             let rate_known = !entry.is_null() && (*entry).head[SHADING_RATE_ORIGINAL] != 0;
             crate::fixed_vrs::cvr_vrs_reset(list, rate_known, initial);
             cvr_gpu::optics::cvr_optics_list_reset(list as usize);
+            if ty == LIST_DIRECT && rate_known {
+                crate::rate_foveation::note_list_reset(list);
+            } else {
+                crate::rate_foveation::note_list_close(list);
+            }
+            crate::rate_foveation::clear_mark(list);
         }
         hr
     }

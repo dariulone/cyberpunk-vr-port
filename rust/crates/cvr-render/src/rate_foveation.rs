@@ -16,10 +16,12 @@
 //! (fixed_vrs's applied settings), the hidden area's visible ellipse and FOV in the eye's pixels.
 //!
 //! Live switches: `CyberpunkVR_RateFoveation` (1), `CyberpunkVR_RateFoveationLights` (0..2),
-//! `CyberpunkVR_RateFoveationSkipCompute` (1), `CyberpunkVR_RateFoveationScreenPasses` (0x7); counters:
+//! `CyberpunkVR_RateFoveationSkipCompute` (1), `CyberpunkVR_RateFoveationScreenPasses` (0x7),
+//! `CyberpunkVR_RateFoveationViewportGuard` (1); counters:
 //! `CyberpunkVR_RateFoveationCounts` (passes, blocked, failures, images, draws-after),
 //! `CyberpunkVR_RateFoveationSkippedDispatches`, `CyberpunkVR_RateFoveationLightsDraws`,
-//! `CyberpunkVR_RateFoveationScreenDraws` (`[Rain, Shadowmask, HeatHaze]`).
+//! `CyberpunkVR_RateFoveationScreenDraws` (`[Rain, Shadowmask, HeatHaze]`),
+//! `CyberpunkVR_RateFoveationMismatchGuards`.
 
 
 /// The shader's constants (b0, 48 root constants).
@@ -456,6 +458,106 @@ pub fn screen_vrs_params(
     Some((slot, rate, combiners))
 }
 
+/// Pixel tolerance when matching a viewport against the pre-DLSS eye/SBS layout of the foveated
+/// shading-rate image (absorbs odd-width division rounding in `engine_stereo::eye_size()`).
+const VIEWPORT_MATCH_TOLERANCE_F32: f32 = 2.5;
+
+/// Replaces the screen-space shading-rate image contribution with `1x1` while preserving exact
+/// D3D12 Tier 2 combiner semantics (`R_final = combine(c1, R_01, R_img)`):
+/// - `PASSTHROUGH (0)`: image unused, unchanged.
+/// - `MAX (3)` / `SUM (4)`: `max(R_01, 1x1) = sum(R_01, 1x1) = R_01` -> `(rate, [combiners[0], PASSTHROUGH])`.
+/// - `OVERRIDE (1)` / `MIN (2)` / other: `override(R_01, 1x1) = min(R_01, 1x1) = 1x1` -> `(1x1, [PASSTHROUGH, PASSTHROUGH])`.
+#[inline]
+pub fn sanitized_vrs_state(rate: i32, combiners: [i32; 2]) -> (i32, [i32; 2]) {
+    match combiners[1] {
+        0 => (rate, combiners),
+        3 | 4 => (rate, [combiners[0], 0]),
+        _ => (0, [0, 0]),
+    }
+}
+
+/// Whether a single floating-point viewport `[TopLeftX, TopLeftY, Width, Height]` aligns with the
+/// two-eye side-by-side pre-DLSS shading-rate image built for `eye = (ew, eh)`:
+/// - Left eye: `(0, 0, ew, eh)`
+/// - Right eye: `(ew, 0, ew, eh)`
+/// - Side-by-side: `(0, 0, 2 * ew, eh)`
+///
+/// Negative origins, non-finite coordinates, or out-of-range dimensions return `false` so callers
+/// fail closed (guard) rather than leaving mismatched shading-rate coordinates active.
+#[inline]
+pub fn viewport_matches_foveated_eye_f32(vp: [f32; 4], eye: (u32, u32)) -> bool {
+    let (ew, eh) = eye;
+    let [x, y, w, h] = vp;
+    if ew == 0
+        || eh == 0
+        || !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || x < 0.0
+        || y < 0.0
+        || w < 1.0
+        || h < 1.0
+        || w > 16384.0
+        || h > 16384.0
+    {
+        return false;
+    }
+    let (ewf, ehf) = (ew as f32, eh as f32);
+    if y > VIEWPORT_MATCH_TOLERANCE_F32 || (h - ehf).abs() > VIEWPORT_MATCH_TOLERANCE_F32 {
+        return false;
+    }
+    let sbs = x <= VIEWPORT_MATCH_TOLERANCE_F32 && (w - ewf * 2.0).abs() <= VIEWPORT_MATCH_TOLERANCE_F32;
+    let one_eye = (w - ewf).abs() <= VIEWPORT_MATCH_TOLERANCE_F32
+        && (x <= VIEWPORT_MATCH_TOLERANCE_F32 || (x - ewf).abs() <= VIEWPORT_MATCH_TOLERANCE_F32);
+    sbs || one_eye
+}
+
+/// Whether a single integer viewport `(vp_x, vp_y, vp_w, vp_h)` aligns with `eye = (ew, eh)`.
+pub fn viewport_matches_foveated_eye(vp_x: u32, vp_y: u32, vp_w: u32, vp_h: u32, eye: (u32, u32)) -> bool {
+    viewport_matches_foveated_eye_f32([vp_x as f32, vp_y as f32, vp_w as f32, vp_h as f32], eye)
+}
+
+/// Returns the first active viewport in `viewports` that does not match `eye` (or optional DRS
+/// `fallback_eye`) when `bound_image == foveated_image` and `combiners[1] != PASSTHROUGH`.
+///
+/// Unused zero-area slots (`Width == 0.0 && Height == 0.0`) in a multi-viewport bind cannot
+/// rasterize pixels and are skipped; non-zero degenerate, negative-origin, or non-finite active
+/// viewports return `Some(vp)` so the draw is guarded.
+///
+/// Returns `None` when `bound_image` is not `foveated_image`, the image combiner is `PASSTHROUGH`
+/// (`0`), `eye` is unknown, or `viewports` is empty (unknown viewport state).
+pub fn first_mismatched_foveated_viewport(
+    bound_image: usize,
+    foveated_image: usize,
+    combiners: [i32; 2],
+    viewports: &[[f32; 4]],
+    eye: (u32, u32),
+    fallback_eye: (u32, u32),
+) -> Option<[f32; 4]> {
+    if foveated_image == 0
+        || bound_image != foveated_image
+        || combiners[1] == 0
+        || eye.0 == 0
+        || eye.1 == 0
+        || viewports.is_empty()
+    {
+        return None;
+    }
+    let use_fallback = fallback_eye != eye && fallback_eye.0 > 0 && fallback_eye.1 > 0;
+    for &vp in viewports {
+        if vp[2] == 0.0 && vp[3] == 0.0 {
+            continue;
+        }
+        if !viewport_matches_foveated_eye_f32(vp, eye)
+            && !(use_fallback && viewport_matches_foveated_eye_f32(vp, fallback_eye))
+        {
+            return Some(vp);
+        }
+    }
+    None
+}
+
 // ---- the frame (the plugin's hooks call these)
 
 #[cfg(not(feature = "rust-build"))]
@@ -523,12 +625,19 @@ mod frame {
     /// bit 3 = allow 4x4 outer ring on ScreenSpaceRain.
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveationScreenPasses: AtomicU32 = AtomicU32::new(SCREEN_PASS_DEFAULT_MASK);
+    /// Live switch: 1 disables screen-space VRS image lookup on draws whose viewport does not match
+    /// the foveated pre-DLSS shading-rate image (e.g. post-DLSS apartment mirrors).
+    #[unsafe(no_mangle)]
+    pub static CyberpunkVR_RateFoveationViewportGuard: AtomicU32 = AtomicU32::new(1);
     /// Full-res wrapped draw counts for `[ScreenSpaceRain, RenderShadowmask, ScreenSpaceHeatHaze]`.
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveationScreenDraws: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     /// Full-res RenderLightsIntegrate draws wrapped with eye-tracked VRS.
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveationLightsDraws: AtomicU64 = AtomicU64::new(0);
+    /// Draws guarded against mismatched foveated shading-rate image coordinates.
+    #[unsafe(no_mangle)]
+    pub static CyberpunkVR_RateFoveationMismatchGuards: AtomicU64 = AtomicU64::new(0);
     /// Passes recorded, frames left as the engine made them (an enhanced or split barrier on the image), failures, images,
     /// draws recorded after the image's dispatch on the list that wrote it (they read it before the pass at its end).
     #[unsafe(no_mangle)]
@@ -644,6 +753,60 @@ mod frame {
     static WANTED: AtomicBool = AtomicBool::new(false);
     /// The rate image the engine last bound (unowned; the pass holds its own reference).
     static IMAGE: AtomicUsize = AtomicUsize::new(0);
+    /// Seqlock + writer mutex for tear-free, shutdown-safe publication of `(FOVEATED_IMAGE, FOVEATED_EYE)`.
+    /// Lock order when nested: `PASS` -> `FOVEATED_WRITE` (never reversed; draw hot path is lock-free).
+    static FOVEATED_WRITE: Mutex<()> = Mutex::new(());
+    static FOVEATED_SEQ: AtomicU32 = AtomicU32::new(0);
+    /// Pointer identity of the shading-rate image actually foveated by `record()` (address-compare only, never dereferenced).
+    static FOVEATED_IMAGE: AtomicUsize = AtomicUsize::new(0);
+    /// Packed `(eye_w << 32) | eye_h` matching the exact eye dimensions written into `FOVEATED_IMAGE`.
+    static FOVEATED_EYE: AtomicU64 = AtomicU64::new(0);
+    fn pack_eye(eye: (u32, u32)) -> u64 {
+        ((eye.0 as u64) << 32) | (eye.1 as u64)
+    }
+    fn store_foveated_locked(image: usize, eye: (u32, u32)) {
+        let seq = FOVEATED_SEQ.load(Relaxed);
+        FOVEATED_SEQ.store(seq.wrapping_add(1), Release);
+        core::sync::atomic::fence(Release);
+        FOVEATED_IMAGE.store(image, Relaxed);
+        FOVEATED_EYE.store(pack_eye(eye), Relaxed);
+        FOVEATED_SEQ.store(seq.wrapping_add(2), Release);
+    }
+    fn publish_foveated_image(image: usize, eye: (u32, u32)) {
+        let _lock = FOVEATED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        if WANTED.load(Acquire) && IMAGE.load(Acquire) == image {
+            store_foveated_locked(image, eye);
+        }
+    }
+    fn clear_foveated_image() {
+        let _lock = FOVEATED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        store_foveated_locked(0, (0, 0));
+    }
+    /// Lock-free tear-free read of the foveated eye dimensions when `bound_image` matches `FOVEATED_IMAGE`.
+    #[inline]
+    fn read_foveated_eye_for(bound_image: usize) -> Option<(u32, u32)> {
+        if bound_image == 0 || FOVEATED_IMAGE.load(Acquire) != bound_image {
+            return None;
+        }
+        for _ in 0..2 {
+            let s0 = FOVEATED_SEQ.load(Acquire);
+            if s0 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let img = FOVEATED_IMAGE.load(Relaxed);
+            let packed = FOVEATED_EYE.load(Relaxed);
+            core::sync::atomic::fence(Acquire);
+            if FOVEATED_SEQ.load(Relaxed) == s0 {
+                if img != bound_image {
+                    return None;
+                }
+                let eye = ((packed >> 32) as u32, packed as u32);
+                return (eye.0 > 0 && eye.1 > 0).then_some(eye);
+            }
+        }
+        None
+    }
     /// The last shading-rate image actually foveated by `record()`, with its eye dimensions.
     struct FoveatedImage {
         resource: ID3D12Resource,
@@ -652,16 +815,16 @@ mod frame {
     // SAFETY: free-threaded COM object, accessed under the mutex.
     unsafe impl Send for FoveatedImage {}
     static LAST_IMAGE: Mutex<Option<FoveatedImage>> = Mutex::new(None);
-    /// Per-list engine-side viewport & VRS state for restoring around `RenderLightsIntegrate` draws.
+    /// Maximum D3D12 viewports per pipeline (`D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE`).
+    const MAX_LIST_VIEWPORTS: usize = 16;
+    /// Per-list engine-side viewport & VRS state for `RenderLightsIntegrate` VRS and mismatched-viewport guarding.
     #[derive(Clone, Copy, Default)]
     struct ListVrs {
         rate: i32,
         combiners: [i32; 2],
         image: usize,
-        vp_x: u32,
-        vp_y: u32,
-        vp_w: u32,
-        vp_h: u32,
+        vp: [[f32; 4]; MAX_LIST_VIEWPORTS],
+        vp_count: u8,
         known: bool,
         active: bool,
     }
@@ -686,7 +849,7 @@ mod frame {
             let map = guard.get_or_insert_with(cvr_host::fast::fast_map);
             match map.get(&key) {
                 Some(&ptr) => (ptr, LIST_VRS_INSERT_GEN.load(Relaxed)),
-                None if create && map.len() < 4096 => {
+                None if create => {
                     let ptr = Box::into_raw(Box::<ListVrs>::default()) as usize;
                     map.insert(key, ptr);
                     (ptr, LIST_VRS_INSERT_GEN.fetch_add(1, Release).wrapping_add(1))
@@ -706,11 +869,15 @@ mod frame {
                 CyberpunkVR_RateFoveationScreenPasses.load(Relaxed),
             )
     }
+    fn list_vrs_tracking() -> bool {
+        WANTED.load(Relaxed)
+            && (CyberpunkVR_RateFoveationViewportGuard.load(Relaxed) != 0 || lights_tracking())
+    }
     pub fn note_list_reset(list: *mut c_void) {
         if list.is_null() || internal() {
             return;
         }
-        if !lights_tracking() {
+        if !list_vrs_tracking() {
             if LIST_VRS_EVER.load(Acquire) {
                 if let Some(s) = find_list_vrs(list, false) {
                     s.active = false;
@@ -753,6 +920,26 @@ mod frame {
             s.known = false;
         }
     }
+    fn viewport_to_u32(v: [f32; 4]) -> Option<[u32; 4]> {
+        let [x, y, w, h] = v;
+        if x.is_finite()
+            && y.is_finite()
+            && w.is_finite()
+            && h.is_finite()
+            && x >= 0.0
+            && y >= 0.0
+            && x <= 16384.0
+            && y <= 16384.0
+            && w >= 1.0
+            && h >= 1.0
+            && w <= 16384.0
+            && h <= 16384.0
+        {
+            Some([(x + 0.5) as u32, (y + 0.5) as u32, (w + 0.5) as u32, (h + 0.5) as u32])
+        } else {
+            None
+        }
+    }
     /// # Safety
     /// `viewports` holds `count` viewports or is null.
     pub unsafe fn note_viewport(list: *mut c_void, count: u32, viewports: *const D3D12_VIEWPORT) {
@@ -760,30 +947,17 @@ mod frame {
             return;
         }
         let Some(s) = find_list_vrs(list, false).filter(|s| s.active) else { return };
-        s.vp_x = 0;
-        s.vp_y = 0;
-        s.vp_w = 0;
-        s.vp_h = 0;
-        if count == 1 && !viewports.is_null() {
-            // SAFETY: caller's single viewport.
-            let v = unsafe { &*viewports };
-            if v.TopLeftX.is_finite()
-                && v.TopLeftY.is_finite()
-                && v.Width.is_finite()
-                && v.Height.is_finite()
-                && v.TopLeftX >= 0.0
-                && v.TopLeftY >= 0.0
-                && v.Width >= 64.0
-                && v.Height >= 64.0
-                && v.Width <= 16384.0
-                && v.Height <= 16384.0
-            {
-                s.vp_x = v.TopLeftX.round() as u32;
-                s.vp_y = v.TopLeftY.round() as u32;
-                s.vp_w = v.Width.round() as u32;
-                s.vp_h = v.Height.round() as u32;
-            }
+        s.vp_count = 0;
+        if count == 0 || viewports.is_null() {
+            return;
         }
+        let n = (count as usize).min(MAX_LIST_VIEWPORTS);
+        // SAFETY: caller's `count` viewports (`n <= count`).
+        let slice = unsafe { core::slice::from_raw_parts(viewports, n) };
+        for (dst, v) in s.vp[..n].iter_mut().zip(slice.iter()) {
+            *dst = [v.TopLeftX, v.TopLeftY, v.Width, v.Height];
+        }
+        s.vp_count = n as u8;
     }
     /// # Safety
     /// `combiners` is null or points to two `i32` combiners.
@@ -822,6 +996,11 @@ mod frame {
         saved_rate: i32,
         saved_combiners: [i32; 2],
         saved_image: *mut c_void,
+    }
+    impl LightsVrsGuard {
+        pub fn active(&self) -> bool {
+            self.set_rate.is_some()
+        }
     }
     impl Drop for LightsVrsGuard {
         fn drop(&mut self) {
@@ -877,7 +1056,10 @@ mod frame {
         if !screen_vrs_active(mode, screen_mask) || !WANTED.load(Relaxed) || PASS_STATE.load(Acquire) != 1 {
             return guard;
         }
-        let Some(st) = find_list_vrs(list, false).filter(|s| s.active && s.known).map(|s| *s) else {
+        let Some((vp0, saved_rate, saved_combiners, saved_image)) = find_list_vrs(list, false)
+            .filter(|s| s.active && s.known && s.vp_count == 1)
+            .and_then(|s| viewport_to_u32(s.vp[0]).map(|vp0| (vp0, s.rate, s.combiners, s.image)))
+        else {
             return guard;
         };
         let Some((resource, eye)) = ({
@@ -890,8 +1072,9 @@ mod frame {
         if raw as usize != IMAGE.load(Relaxed) || eye != crate::engine_stereo::eye_size() {
             return guard;
         }
+        let [vp_x, vp_y, vp_w, vp_h] = vp0;
         let Some((slot, rate, combiners)) =
-            screen_vrs_params(node, mode, screen_mask, st.vp_x, st.vp_y, st.vp_w, st.vp_h, eye)
+            screen_vrs_params(node, mode, screen_mask, vp_x, vp_y, vp_w, vp_h, eye)
         else {
             return guard;
         };
@@ -906,9 +1089,9 @@ mod frame {
         let set_image: SetImageFn = unsafe { core::mem::transmute(set_image_addr) };
         guard.set_rate = Some(set_rate);
         guard.set_image = Some(set_image);
-        guard.saved_rate = st.rate;
-        guard.saved_combiners = st.combiners;
-        guard.saved_image = st.image as *mut c_void;
+        guard.saved_rate = saved_rate;
+        guard.saved_combiners = saved_combiners;
+        guard.saved_image = saved_image as *mut c_void;
         // SAFETY: original setters with retained shading-rate image and valid rate/combiners.
         unsafe {
             set_image(list, raw);
@@ -936,15 +1119,152 @@ mod frame {
         guard
     }
 
+    /// Diagnostic (probe 3): distinct mismatched-viewport VRS guards logged once per `(node, vp, eye, single_pass)`.
+    static MISMATCH_LOGGED: Mutex<Vec<(u32, [i32; 4], (u32, u32), bool)>> = Mutex::new(Vec::new());
+    fn log_mismatch_once(node: u32, vp: &[f32; 4], eye: (u32, u32), single_pass: bool) {
+        let q = vp.map(|x| if x.is_finite() { x.clamp(-99999.0, 99999.0) as i32 } else { i32::MIN });
+        let key = (node, q, eye, single_pass);
+        let mut logged = MISMATCH_LOGGED.lock().unwrap_or_else(|p| p.into_inner());
+        if logged.len() < 64 && !logged.contains(&key) {
+            logged.push(key);
+            cvr_host::log!(
+                "[rate-foveation] mismatch guard node=0x{:X} vp=({},{},{}x{}) eye={}x{} sp={}\n",
+                node,
+                q[0],
+                q[1],
+                q[2],
+                q[3],
+                eye.0,
+                eye.1,
+                single_pass as i32
+            );
+        }
+    }
+
+    /// Returns `true` when `bound_image` is the actively foveated pre-DLSS shading-rate image,
+    /// `combiners[1]` samples it (`!= PASSTHROUGH`), and at least one active viewport in `viewports`
+    /// does not match the foveated eye/SBS dimensions. Used by `single_pass.rs` before `apply_input`.
+    pub fn mismatched_d3d_viewports(
+        bound_image: usize,
+        combiners: [i32; 2],
+        viewports: &[D3D12_VIEWPORT],
+    ) -> bool {
+        if CyberpunkVR_RateFoveationViewportGuard.load(Relaxed) == 0
+            || !WANTED.load(Relaxed)
+            || combiners[1] == 0
+            || bound_image == 0
+            || viewports.is_empty()
+        {
+            return false;
+        }
+        let Some(eye) = read_foveated_eye_for(bound_image) else {
+            return false;
+        };
+        let mut fallback: Option<(u32, u32)> = None;
+        for v in viewports {
+            if v.Width == 0.0 && v.Height == 0.0 {
+                continue;
+            }
+            let vp = [v.TopLeftX, v.TopLeftY, v.Width, v.Height];
+            if viewport_matches_foveated_eye_f32(vp, eye) {
+                continue;
+            }
+            let cur = *fallback.get_or_insert_with(crate::engine_stereo::eye_size);
+            if cur != eye && cur.0 > 0 && cur.1 > 0 && viewport_matches_foveated_eye_f32(vp, cur) {
+                continue;
+            }
+            CyberpunkVR_RateFoveationMismatchGuards.fetch_add(1, Relaxed);
+            if CyberpunkVR_RateFoveationProbe.load(Relaxed) == 3 {
+                log_mismatch_once(crate::list_detours::Context::read().node(), &vp, eye, true);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Scoped RAII guard that neutralizes screen-space VRS image lookup on a native draw whose
+    /// viewport does not match the foveated pre-DLSS shading-rate image, restoring the list's
+    /// exact engine-side shading rate and combiners on drop.
+    pub struct MismatchVrsGuard {
+        list: *mut c_void,
+        set_rate: Option<SetRateFn>,
+        saved_rate: i32,
+        saved_combiners: [i32; 2],
+    }
+    impl Drop for MismatchVrsGuard {
+        fn drop(&mut self) {
+            if let Some(set_rate) = self.set_rate {
+                // SAFETY: original command-list vtable pointer restoring the engine's exact state.
+                unsafe { set_rate(self.list, self.saved_rate, self.saved_combiners.as_ptr()) };
+            }
+        }
+    }
+
+    /// Wraps a native draw when the foveated pre-DLSS shading-rate image is bound to a mismatched viewport.
+    ///
+    /// # Safety
+    /// `list` is a live graphics command list being recorded on this thread; `set_rate_addr` is its
+    /// original `RSSetShadingRate` vtable address.
+    pub unsafe fn begin_mismatch_guard(
+        list: *mut c_void,
+        node: u32,
+        set_rate_addr: usize,
+    ) -> MismatchVrsGuard {
+        let mut guard = MismatchVrsGuard {
+            list,
+            set_rate: None,
+            saved_rate: 0,
+            saved_combiners: [0, 0],
+        };
+        if CyberpunkVR_RateFoveationViewportGuard.load(Relaxed) == 0
+            || !WANTED.load(Relaxed)
+            || list.is_null()
+            || set_rate_addr == 0
+            || internal()
+            || FOVEATED_IMAGE.load(Acquire) == 0
+        {
+            return guard;
+        }
+        let Some(s) = find_list_vrs(list, false) else {
+            return guard;
+        };
+        if !s.active || !s.known || s.combiners[1] == 0 || s.vp_count == 0 {
+            return guard;
+        }
+        let Some(eye) = read_foveated_eye_for(s.image) else {
+            return guard;
+        };
+        let vps = &s.vp[..s.vp_count as usize];
+        let mut mismatch = first_mismatched_foveated_viewport(s.image, s.image, s.combiners, vps, eye, eye);
+        if mismatch.is_some() {
+            let cur = crate::engine_stereo::eye_size();
+            if cur != eye && cur.0 > 0 && cur.1 > 0 {
+                mismatch = first_mismatched_foveated_viewport(s.image, s.image, s.combiners, vps, eye, cur);
+            }
+        }
+        let Some(bad_vp) = mismatch else {
+            return guard;
+        };
+        // SAFETY: validated non-zero original vtable pointer for this command list.
+        let set_rate: SetRateFn = unsafe { core::mem::transmute(set_rate_addr) };
+        guard.set_rate = Some(set_rate);
+        guard.saved_rate = s.rate;
+        guard.saved_combiners = s.combiners;
+        let (safe_rate, safe_combiners) = sanitized_vrs_state(s.rate, s.combiners);
+        // SAFETY: original setter neutralizing the mismatched shading-rate image lookup.
+        unsafe { set_rate(list, safe_rate, safe_combiners.as_ptr()) };
+        CyberpunkVR_RateFoveationMismatchGuards.fetch_add(1, Relaxed);
+        if CyberpunkVR_RateFoveationProbe.load(Relaxed) == 3 {
+            log_mismatch_once(node, &bad_vp, eye, false);
+        }
+        guard
+    }
+
     /// Packed `(eye_w << 32) | eye_h` of the last successfully foveated shading-rate image; cleared on `!WANTED`,
     /// new `IMAGE` pointer, blocked barrier, failure, or fallback. Only `tick()` promotes it into `SKIP_STATE`.
     static LAST_RECORDED_EYE: AtomicU64 = AtomicU64::new(0);
     /// Packed `(SkipStage, ticks_in_stage)` latched at `tick()` boundaries and disarmed atomically on transitions.
     static SKIP_STATE: AtomicU32 = AtomicU32::new(0);
-
-    fn pack_eye(eye: (u32, u32)) -> u64 {
-        ((eye.0 as u64) << 32) | (eye.1 as u64)
-    }
 
     fn skip_stage() -> SkipStage {
         unpack_skip_state(SKIP_STATE.load(Acquire)).0
@@ -1144,9 +1464,10 @@ mod frame {
             && crate::engine_stereo::enabled()
             && pass_wanted(vrs_mode, crate::engine_vrs::cutoff(), hidden, lights_mode())
             && !menu;
-        WANTED.store(wanted, Relaxed);
+        WANTED.store(wanted, Release);
         if !wanted {
             LAST_RECORDED_EYE.store(0, Relaxed);
+            clear_foveated_image();
         }
         let eligible = skip_engine_compute_eligible(wanted);
         let _ = SKIP_STATE.fetch_update(AcqRel, Acquire, |cur| Some(advance_skip_state(cur, eligible)));
@@ -1160,9 +1481,10 @@ mod frame {
     /// The engine bound a rate image (RSSetShadingRateImage) on MAIN.
     pub fn note_image(image: *mut c_void) {
         if !image.is_null() && WANTED.load(Relaxed) && IMAGE.load(Relaxed) != image as usize {
-            IMAGE.store(image as usize, Relaxed);
+            IMAGE.store(image as usize, Release);
             // Disarm engine-compute skip (draining safely if FullSkip) so a newly allocated rate texture initializes cleanly.
             disarm_skip();
+            clear_foveated_image();
             count(3);
         }
     }
@@ -1235,8 +1557,9 @@ mod frame {
                 if !in_prepare || !is_rate_image_resource(resource) {
                     continue;
                 }
-                IMAGE.store(resource, Relaxed);
+                IMAGE.store(resource, Release);
                 disarm_skip();
+                clear_foveated_image();
                 self::count(3);
                 image = resource;
             }
@@ -1376,6 +1699,7 @@ mod frame {
                 cvr_host::log!("[rate-foveation] warning: blocked barrier after skipped engine compute on list {:#x}; disarming skip\n", list as usize);
             }
             disarm_skip();
+            clear_foveated_image();
             *LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
             count(1);
             return;
@@ -1384,6 +1708,7 @@ mod frame {
         let Some(l) = (unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }) else { return };
         if !record(l, mark.state, mark.image, mark.skipped, mark.force_1x1) {
             disarm_skip();
+            clear_foveated_image();
             *LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
             count(2);
         }
@@ -1392,8 +1717,8 @@ mod frame {
     /// Release D3D12 COM objects (PSO, root signature, descriptor heap, cached rate images, readback probe)
     /// explicitly on OpenXR shutdown so driver teardown never sees stale references after DLL unload.
     pub fn shutdown() {
-        WANTED.store(false, Relaxed);
-        IMAGE.store(0, Relaxed);
+        WANTED.store(false, Release);
+        IMAGE.store(0, Release);
         LAST_RECORDED_EYE.store(0, Relaxed);
         SKIP_STATE.store(0, Release);
         PASS_STATE.store(0, Release);
@@ -1405,6 +1730,8 @@ mod frame {
         }
         *PROBE.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *PASS.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        clear_foveated_image();
+        MISMATCH_LOGGED.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 
     fn compile() -> Option<cvr_gpu::dxil::Code> {
@@ -1633,6 +1960,7 @@ mod frame {
                 None if forced_overwrite => (fallback_overwrite_constants((d.Width as u32, d.Height), pass.tile), false),
                 None => {
                     disarm_skip();
+                    clear_foveated_image();
                     *LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     return true;
                 }
@@ -1745,14 +2073,19 @@ mod frame {
             }]);
         }
         let cloned = (valid_eye && lights_tracking()).then(|| image.clone());
-        drop(guard);
         if valid_eye {
             LAST_RECORDED_EYE.store(pack_eye(eye), Relaxed);
+            publish_foveated_image(image_raw as usize, eye);
+        } else {
+            disarm_skip();
+            clear_foveated_image();
+        }
+        drop(guard);
+        if valid_eye {
             if let Some(resource) = cloned {
                 *LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = Some(FoveatedImage { resource, eye });
             }
         } else {
-            disarm_skip();
             *LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
         }
         count(0);
@@ -2106,5 +2439,125 @@ mod tests {
         assert_eq!(screen_vrs_params(SCREEN_SPACE_RAIN_NODE, 1, all, 0, 0, 3064, 1540, (0, 0)), None);
         assert_eq!(screen_vrs_params(0x357_4CC0, 1, all, 0, 0, 1532, 1540, eye), None);
         assert_eq!(screen_vrs_params(0x1234_5678, 1, all, 0, 0, 1532, 1540, eye), None);
+    }
+
+    #[test]
+    fn viewport_matches_pre_dlss_and_guards_post_dlss_mirror() {
+        let eye = (1532, 1540);
+        let fov_img = 0x2301_33BB_BB0usize;
+        let mirror_img = 0x2320_3068_690usize;
+        let override_c = [0, 1];
+        let mismatch = |img, fimg, c, vps: &[[f32; 4]], e| {
+            first_mismatched_foveated_viewport(img, fimg, c, vps, e, e)
+        };
+
+        // Valid pre-DLSS left, right, SBS, and 2-viewport stereo: must NOT guard.
+        assert!(viewport_matches_foveated_eye(0, 0, 1532, 1540, eye));
+        assert!(viewport_matches_foveated_eye(1532, 0, 1532, 1540, eye));
+        assert!(viewport_matches_foveated_eye(0, 0, 3064, 1540, eye));
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[[0.0, 0.0, 1532.0, 1540.0]], eye), None);
+        assert_eq!(
+            mismatch(
+                fov_img,
+                fov_img,
+                override_c,
+                &[[0.0, 0.0, 1532.0, 1540.0], [1532.0, 0.0, 1532.0, 1540.0]],
+                eye
+            ),
+            None
+        );
+
+        // Exact tolerance boundary: <= 2.5 px matches; > 2.5 px mismatches on every axis.
+        assert!(viewport_matches_foveated_eye_f32([2.5, 2.5, 1534.5, 1542.5], eye));
+        assert!(viewport_matches_foveated_eye_f32([1534.5, 0.0, 1529.5, 1537.5], eye));
+        assert!(viewport_matches_foveated_eye_f32([0.0, 0.0, 3066.5, 1540.0], eye));
+        assert!(!viewport_matches_foveated_eye_f32([2.6, 0.0, 1532.0, 1540.0], eye));
+        assert!(!viewport_matches_foveated_eye_f32([0.0, 2.6, 1532.0, 1540.0], eye));
+        assert!(!viewport_matches_foveated_eye_f32([0.0, 0.0, 1535.0, 1540.0], eye));
+        assert!(!viewport_matches_foveated_eye_f32([0.0, 0.0, 1532.0, 1543.0], eye));
+        assert!(!viewport_matches_foveated_eye_f32([0.0, 0.0, 3067.0, 1540.0], eye));
+
+        // Post-DLSS full-res mirror composite passes (single-eye, right-eye, SBS, 2-viewport): MUST guard.
+        let full_l = [0.0, 0.0, 3064.0, 3080.0];
+        let full_r = [3064.0, 0.0, 3064.0, 3080.0];
+        let full_sbs = [0.0, 0.0, 6128.0, 3080.0];
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[full_l], eye), Some(full_l));
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[full_r], eye), Some(full_r));
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[full_sbs], eye), Some(full_sbs));
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[full_l, full_r], eye), Some(full_l));
+
+        // 2-viewport partial mismatch reports the mismatching second viewport (`vp[1]`), not `vp[0]`.
+        let valid_l = [0.0, 0.0, 1532.0, 1540.0];
+        let bad_r = [1600.0, 0.0, 1532.0, 1540.0];
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[valid_l, bad_r], eye), Some(bad_r));
+
+        // 3+ viewport binds (SV_ViewportArrayIndex) and negative/non-finite active viewports fail closed.
+        let neg_vp = [-16.0, 0.0, 1532.0, 1540.0];
+        let third_bad = [0.0, 0.0, 766.0, 770.0];
+        assert_eq!(
+            mismatch(fov_img, fov_img, override_c, &[valid_l, [1532.0, 0.0, 1532.0, 1540.0], third_bad], eye),
+            Some(third_bad)
+        );
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[neg_vp], eye), Some(neg_vp));
+        assert!(mismatch(fov_img, fov_img, override_c, &[[f32::NAN, 0.0, 1532.0, 1540.0]], eye).is_some());
+        assert!(mismatch(fov_img, fov_img, override_c, &[[0.0, 0.0, 20000.0, 1540.0]], eye).is_some());
+
+        // Unused zero-area secondary slots are skipped, while an active mismatched primary slot still guards.
+        let zero_vp = [0.0, 0.0, 0.0, 0.0];
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[valid_l, zero_vp], eye), None);
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[full_l, zero_vp], eye), Some(full_l));
+
+        // DRS fallback eye accepts in-flight pre-DLSS draws at the new DRS step while still guarding mirrors.
+        let drs_eye = (1600, 1608);
+        let drs_vp = [0.0, 0.0, 1600.0, 1608.0];
+        assert_eq!(
+            first_mismatched_foveated_viewport(fov_img, fov_img, override_c, &[drs_vp], eye, drs_eye),
+            None
+        );
+        assert_eq!(
+            first_mismatched_foveated_viewport(fov_img, fov_img, override_c, &[full_l], eye, drs_eye),
+            Some(full_l)
+        );
+
+        // Smaller offscreen / planar-reflection / half-res targets binding the foveated image: MUST guard.
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[[0.0, 0.0, 766.0, 770.0]], eye), Some([0.0, 0.0, 766.0, 770.0]));
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[[0.0, 0.0, 1696.0, 1360.0]], eye), Some([0.0, 0.0, 1696.0, 1360.0]));
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[[0.0, 0.0, 456.0, 456.0]], eye), Some([0.0, 0.0, 456.0, 456.0]));
+
+        // Non-OVERRIDE image combiners (MIN=2, MAX=3, SUM=4) on mismatched viewports: MUST guard.
+        for c1 in [1, 2, 3, 4] {
+            assert_eq!(mismatch(fov_img, fov_img, [0, c1], &[full_l], eye), Some(full_l));
+        }
+
+        // Native 1.0x render scale: full-res viewports align with the native foveated image -> no guard.
+        let native_eye = (3064, 3080);
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[full_l], native_eye), None);
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[full_r], native_eye), None);
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[full_sbs], native_eye), None);
+
+        // Non-matching image, PASSTHROUGH combiner, unknown eye, or empty viewport slice: never guard.
+        assert_eq!(mismatch(mirror_img, fov_img, override_c, &[[0.0, 0.0, 1696.0, 1360.0]], eye), None);
+        assert_eq!(mismatch(0, fov_img, override_c, &[full_l], eye), None);
+        assert_eq!(mismatch(fov_img, 0, override_c, &[full_l], eye), None);
+        assert_eq!(mismatch(fov_img, fov_img, [0, 0], &[full_l], eye), None);
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[full_l], (0, 0)), None);
+        assert_eq!(mismatch(fov_img, fov_img, override_c, &[], eye), None);
+    }
+
+    #[test]
+    fn sanitized_vrs_preserves_d3d12_combiner_semantics() {
+        // PASSTHROUGH (0): unchanged.
+        assert_eq!(sanitized_vrs_state(5, [1, 0]), (5, [1, 0]));
+        // OVERRIDE (1) and MIN (2) with non-1x1 base rate: replacing image with 1x1 yields 1x1 everywhere.
+        assert_eq!(sanitized_vrs_state(5, [0, 1]), (0, [0, 0]));
+        assert_eq!(sanitized_vrs_state(5, [3, 1]), (0, [0, 0]));
+        assert_eq!(sanitized_vrs_state(5, [0, 2]), (0, [0, 0]));
+        assert_eq!(sanitized_vrs_state(10, [4, 2]), (0, [0, 0]));
+        // MAX (3) and SUM (4): replacing image with 1x1 preserves base rate and combiners[0].
+        assert_eq!(sanitized_vrs_state(5, [0, 3]), (5, [0, 0]));
+        assert_eq!(sanitized_vrs_state(5, [3, 3]), (5, [3, 0]));
+        assert_eq!(sanitized_vrs_state(5, [1, 4]), (5, [1, 0]));
+        // Unknown combiner value: safe 1x1 fallback.
+        assert_eq!(sanitized_vrs_state(5, [2, 99]), (0, [0, 0]));
     }
 }
