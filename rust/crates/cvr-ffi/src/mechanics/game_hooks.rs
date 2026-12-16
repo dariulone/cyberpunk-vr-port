@@ -429,6 +429,8 @@ pub(super) fn install_all() {
         ("gameuiInGameMenuGameController", "OnOpenStorage", Kind::Override, open_storage),
         ("LoadGameMenuGameController", "OnSavesForLoadReady", Kind::Override, saves_ready),
         ("PopupsManager", "OnFrameSwitcherEvent", Kind::Override, frame_switcher),
+        // Keep OnShardRead and other mods' listeners. Only the blocking reader is replaced.
+        ("PopupsManager", "ShardRead", Kind::Override, super::menu_main::shard_read),
         ("PhoneHotkeyController", "UpdateData", Kind::After, phone_badge),
         ("MenuScenario_Wardrobe", "OnEnterScenario", Kind::Override, open_wardrobe),
         ("LevelUpNotification", "SetNotificationData", Kind::After, level_up_banner),

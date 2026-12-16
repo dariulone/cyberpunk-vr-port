@@ -856,6 +856,24 @@ pub(super) struct ShardGroup {
     pub name: String,
     pub entries: Vec<Shard>,
 }
+/// The popup already carries the localized keys for this read. Keep a text copy
+/// while GetShardsDataArray and the backpack scan catch up with the pickup.
+pub(super) fn popup_shard(event: &Handle, journal: &Handle) -> Option<(Handle, Shard)> {
+    if pf(event, "isCrypted")?.num()? != 0.0 {
+        return None;
+    }
+    let entry = pf(event, "entry")?.handle();
+    if entry.is_null() || journal.is_null() {
+        return None;
+    }
+    let hash = rt::num(journal, "GetEntryHash", &[A::H(&entry)])?;
+    let name = loc(&ptext(event, "title"));
+    let text = loc(&ptext(event, "text"));
+    if hash == 0.0 || (name.is_empty() && text.is_empty()) {
+        return None;
+    }
+    Some((entry, Shard { hash, name, text, fresh: false, crypted: false, item: None }))
+}
 /// L.shardList: the journal's shard list, then the backpack's encrypted chips, sixty items a step.
 pub(super) fn shard_list() -> Factory {
     Rc::new(|| {

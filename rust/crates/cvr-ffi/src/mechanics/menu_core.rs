@@ -399,6 +399,7 @@ pub(super) struct Menu {
     pub slow: f64,
     pub armed_until: Option<(String, f64)>,
     pub open_when_unarmed: Option<f64>,
+    pub world_shard: Option<super::menu_main::WorldShard>,
     pub fbt_calibrating: bool,
     /// The VR interface was switched off (xr_vr_interface=0): everything the menu held was let go once.
     pub interface_disabled: bool,

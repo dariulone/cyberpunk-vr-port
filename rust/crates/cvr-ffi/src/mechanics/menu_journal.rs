@@ -453,29 +453,36 @@ pub(super) fn journal(m: &mut Menu, p: &Handle, p2: &Handle) {
     m.gp.inspect_shown = inspect;
 }
 
+fn shard_selection(groups: &[gd::ShardGroup], hash: Option<f64>, opened: Option<&gd::Shard>) -> (Option<gd::Shard>, Option<String>) {
+    let Some(hash) = hash else { return (None, None) };
+    let opened = opened.filter(|e| e.hash == hash);
+    for g in groups {
+        if let Some(e) = g.entries.iter().find(|e| e.hash == hash && (opened.is_none() || !e.crypted)) {
+            return (Some(opened.unwrap_or(e).clone()), Some(g.key.clone()));
+        }
+    }
+    (opened.cloned(), None)
+}
+
 pub(super) fn shards(m: &mut Menu, p: &Handle, p2: &Handle) {
-    let groups = gp::fetch::<Vec<gd::ShardGroup>>(m, "shards", gd::shard_list(), 5.0, 0.012, false, None).unwrap_or_default();
+    // The popup gives us text immediately. Let the usual background job populate
+    // the left pane without stalling the first frame on an inventory scan.
+    let from_world = m.world_shard.is_some();
+    let groups = gp::fetch::<Vec<gd::ShardGroup>>(m, "shards", gd::shard_list(), 5.0, 0.012, from_world, None).unwrap_or_default();
     glass(m, p, 820.0, 1140.0, Some((P1X, P1Y)));
     gp::title(p, &loc::tr("ЧИПЫ", "SHARDS"), 820.0);
     gp::head_action(m, p, P1X, 820.0 - 72.0, &loc::tr("БАЗА ДАННЫХ", "DATABASE"), Rc::new(|m: &mut Menu, _| gp::open_section(m, "codex")), true, None);
-    let mut selected: Option<gd::Shard> = None;
-    let mut selected_group = None;
-    if let Some(h) = m.gp.shard {
-        for g in groups.iter() {
-            for e in &g.entries {
-                if e.hash == h {
-                    selected = Some(e.clone());
-                    selected_group = Some(g.key.clone());
-                }
-            }
-        }
-    }
+    let opened = m.world_shard.as_ref().filter(|r| Some(r.entry.hash) == m.gp.shard);
+    let image = opened.map_or(0, |r| r.image);
+    let (selected, selected_group) = shard_selection(&groups, m.gp.shard, opened.map(|r| &r.entry));
+    let reveal = opened.is_some() && m.gp.shard_group == gp::Open::Unset;
     if m.gp.shard_group == gp::Open::Unset {
         if let Some(g) = selected_group {
             m.gp.shard_group = gp::Open::Key(g);
         }
     }
-    let mut rows = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
+    let mut keep = m.keep_scroll;
     for g in groups.iter() {
         let fresh = g.entries.iter().filter(|e| e.fresh).count();
         let open = m.gp.shard_group == gp::Open::Key(g.key.clone());
@@ -495,6 +502,10 @@ pub(super) fn shards(m: &mut Menu, p: &Handle, p2: &Handle) {
         if open {
             for e in &g.entries {
                 let hash = e.hash;
+                if reveal && m.gp.shard == Some(hash) {
+                    // Reveal once. Subsequent refreshes preserve the user's scroll.
+                    keep = Some((rows.iter().map(|row| row.h).sum::<f64>() - 330.0).max(0.0));
+                }
                 rows.push(gp::row(
                     "p1",
                     &format!("  {}", e.name),
@@ -511,7 +522,6 @@ pub(super) fn shards(m: &mut Menu, p: &Handle, p2: &Handle) {
             }
         }
     }
-    let keep = m.keep_scroll;
     gp::glist(m, p, "p1", "p1", P1X, 100.0, 820.0, rows, 935.0, keep);
     glass(m, p2, 900.0, 1140.0, Some((P2X, P1Y)));
     let mut details = Vec::new();
@@ -519,6 +529,12 @@ pub(super) fn shards(m: &mut Menu, p: &Handle, p2: &Handle) {
     match &selected {
         Some(sel) => {
             gp::text_rows(&mut details, &k::upper(&sel.name), 900.0, Some(k::CYAN), Some(38.0));
+            if let Some(img) = gd::image(image) {
+                details.push(Row {
+                    h: 360.0,
+                    build: Rc::new(move |m: &mut Menu, c: &Handle, it: RowCtx| gp::picture(m, c, 20.0, 10.0, it.cw - 40.0, 330.0, Some(&img), Some((it.view.clone(), it.y)))),
+                });
+            }
             gp::text_rows(&mut details, &format!("\n{}", sel.text), 900.0, Some(k::TEXT), Some(32.0));
             if sel.crypted {
                 let hash = sel.hash;
@@ -543,6 +559,43 @@ pub(super) fn shards(m: &mut Menu, p: &Handle, p2: &Handle) {
         None => gp::text_rows(&mut details, &loc::tr("[ Запись не выбрана ]", "[ No entry selected ]"), 900.0, Some(k::CYAN), Some(38.0)),
     }
     gp::glist(m, p2, "p2", "p2", P2X, 30.0, 900.0, details, if crypted { 930.0 } else { 1020.0 }, None);
+}
+
+#[cfg(test)]
+mod shard_tests {
+    use super::*;
+
+    fn shard(hash: f64, text: &str) -> gd::Shard {
+        gd::Shard { hash, text: text.into(), name: "same title".into(), fresh: false, crypted: false, item: None }
+    }
+
+    #[test]
+    fn world_read_is_visible_before_the_scan_and_resolves_by_signed_hash() {
+        let read = shard(-2089654321.0, "new");
+        let target = Some(read.hash);
+        let (detail, group) = shard_selection(&[], target, Some(&read));
+        assert_eq!(detail.unwrap().text, "new");
+        assert!(group.is_none());
+        let old = shard(1.0, "old");
+        let groups = [gd::ShardGroup { key: "notes".into(), name: String::new(), entries: vec![old, read.clone()] }];
+        let (detail, group) = shard_selection(&groups, target, Some(&read));
+        assert_eq!(detail.unwrap().text, "new");
+        assert_eq!(group.as_deref(), Some("notes"));
+        assert_eq!(shard_selection(&groups, Some(1.0), Some(&read)).0.unwrap().text, "old");
+        assert!(shard_selection(&groups, None, Some(&read)).0.is_none());
+    }
+
+    #[test]
+    fn ordinary_encrypted_selection_stays_in_the_journal() {
+        let mut locked = shard(42.0, "locked");
+        locked.crypted = true;
+        let groups = [gd::ShardGroup { key: "encrypted".into(), name: String::new(), entries: vec![locked] }];
+        assert!(shard_selection(&groups, Some(42.0), None).0.unwrap().crypted);
+        let read = shard(42.0, "active");
+        let (detail, group) = shard_selection(&groups, Some(42.0), Some(&read));
+        assert_eq!(detail.unwrap().text, "active");
+        assert!(group.is_none());
+    }
 }
 
 // ---------------------------------------------------------------- the wait

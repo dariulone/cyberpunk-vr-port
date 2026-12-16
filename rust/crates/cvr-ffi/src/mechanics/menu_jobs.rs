@@ -58,6 +58,14 @@ impl Jobs {
     pub(super) fn drop_key(&mut self, key: &str) {
         self.results.remove(key);
     }
+    /// A snapshot taken before a change must not land after it, even if its producer
+    /// was partway through a multi-frame inventory scan when the change arrived.
+    pub(super) fn restart(&mut self, key: &str, factory: Factory) {
+        self.drop_key(key);
+        self.running.remove(key);
+        self.queue.retain(|k| k != key);
+        self.run(key, factory, true);
+    }
     pub(super) fn drop_prefix(&mut self, prefix: &str) {
         self.results.retain(|k, _| !k.starts_with(prefix));
     }
@@ -153,5 +161,25 @@ impl Jobs {
     /// Seconds since `key`'s result was last confirmed (infinity without one).
     pub(super) fn age(&self, key: &str) -> f64 {
         self.results.get(key).map_or(f64::INFINITY, |r| r.at.elapsed().as_secs_f64())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_shard_replaces_cached_and_in_flight_results_only_for_shards() {
+        let mut jobs = Jobs::default();
+        jobs.put("shards", 1_i32, None);
+        jobs.run("quests", once(|| (9_i32, None)), false);
+        jobs.run("shards", once(|| (2_i32, None)), true);
+        assert!(!jobs.advance("shards"));
+        jobs.restart("shards", once(|| (3_i32, None)));
+        assert!(!jobs.has("shards"));
+        assert_eq!(jobs.queue, ["shards", "quests"]);
+        assert!(jobs.finish_now("shards", 1.0));
+        assert_eq!(jobs.get::<i32>("shards").as_deref(), Some(&3));
+        assert!(jobs.busy("quests"));
     }
 }

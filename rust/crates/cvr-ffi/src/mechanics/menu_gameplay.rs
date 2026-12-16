@@ -672,6 +672,11 @@ fn watch(m: &mut Menu) {
         let Some((_, w)) = m.gp.watch.iter_mut().find(|(k0, _)| *k0 == key) else { continue };
         let mut call: Option<(Changed, bool)> = None;
         if seq != w.seq {
+            // A world shard can be scrolled before its list arrives. Don't consume
+            // the list revision until redraw_keep_detail can actually display it.
+            if busy && key == "shards" && m.world_shard.is_some() {
+                continue;
+            }
             let first = w.seq.is_none();
             w.seq = seq;
             match &w.changed {

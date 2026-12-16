@@ -188,6 +188,9 @@ pub(super) fn open_section(m: &mut Menu, key: Option<&str>, keep_open: bool) {
     } else {
         m.section = key.map(str::to_string);
     }
+    if m.section.as_deref() != Some("shards") {
+        m.world_shard = None;
+    }
     (m.vehicles, m.stations, m.vehicle) = (None, None, None);
     let target = if m.section.is_some() { 0.0 } else { COL_HOME };
     move_column(m, target);
@@ -1141,6 +1144,7 @@ pub(super) fn open(m: &mut Menu, cam: Option<Cam>, initial: Option<&str>) -> boo
     true
 }
 pub(super) fn close(m: &mut Menu) {
+    m.world_shard = None;
     m.column_action = None;
     if !m.open {
         return;
@@ -1683,7 +1687,9 @@ fn tick(m: &mut Menu, dt: f64) {
         let vehicle = m.anchor.is_some_and(|a| a.vehicle);
         // a visit's menu stays in a scene: the drinks ordered at a bar's stool come from its workspot scene
         let held = standalone(m) || super::menu_vendor::visit_open() || super::menu_map::fast_travel_active();
-        if (!held && (armed() || scene_tier() >= 3)) || vehicle != !d::mounted().is_null() {
+        let is_armed = !held && armed();
+        let reading_armed = m.world_shard.as_mut().is_some_and(|read| read.keep_armed(is_armed));
+        if (!held && ((is_armed && !reading_armed) || scene_tier() >= 3)) || vehicle != !d::mounted().is_null() {
             cvr_host::log!("[VRMenu] closed: armed {}, scene tier {}, vehicle anchor {vehicle} (from Rust)\n", armed(), scene_tier());
             close(m);
             return;
@@ -1935,6 +1941,7 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
             capture(false);
         }
         super::menu_gameplay::detach(m);
+        m.world_shard = None;
         super::menu_save::detach();
         super::menu_map::detach();
         super::menu_gsettings::detach();
@@ -1969,6 +1976,7 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
         m.gsettings = Default::default();
         return;
     }
+    check_shard_surface(m);
     tick(m, dt);
     report_unplaced(m);
     tour(m);
@@ -2082,6 +2090,136 @@ pub(super) fn release(m: &mut Menu) {
 pub(super) fn open_centred(m: &mut Menu, initial: Option<&str>) -> bool {
     open(m, camera(), initial)
 }
+
+/// A read requested by the game. The entry outlives the notification only as
+/// strings and a hash. Weak references are for a failed surface spawn only.
+pub(super) struct WorldShard {
+    pub entry: super::menu_gpdata::Shard,
+    pub image: u64,
+    already_armed: bool,
+    pending: Option<(WeakHandle, WeakHandle)>,
+}
+
+impl WorldShard {
+    /// Opening a shard with an item already in hand must not immediately close it.
+    /// Once the hand is empty the usual close-on-draw rule applies again.
+    fn keep_armed(&mut self, armed: bool) -> bool {
+        self.already_armed &= armed;
+        self.already_armed
+    }
+}
+
+/// PopupsManager.ShardRead is called after OnShardRead stores its event, before
+/// the game creates a blocking notification, pauses time or pushes ModalPopup.
+pub(super) fn shard_read(call: &mut crate::script_hooks::Call) {
+    if IN_MENU.with(|c| c.get()) || exiting() || !cvr_xr::events::session_running() || !super::menu_vendor::interface_enabled() {
+        return;
+    }
+    let manager = call.this();
+    let Some(event) = rt::field(&manager, "m_shardReadData").map(|v| v.handle()) else { return };
+    let Some(journal) = rt::field(&manager, "m_journalManager").map(|v| v.handle()) else { return };
+    let Some((entry, shard)) = super::menu_gpdata::popup_shard(&event, &journal) else { return };
+    if paused() || pre_game() || scene_tier() >= 3 || super::belt::player().is_null() || super::menu_vendor::visit_open() {
+        return;
+    }
+    let hash = shard.hash;
+    let accepted = with(|m| {
+        if m.wait_transition || m.fbt_calibrating || standalone(m) || full_window(m) || m.pending_load.is_some() || m.pending.is_some() {
+            return false;
+        }
+        let was_open = m.open;
+        let built = m.menu.as_ref().is_some_and(|s| s.built);
+        if was_open && !built && m.section.as_deref() != Some("shards") {
+            return false;
+        }
+        // A quest pickup and its Read action can both send the same entry.
+        // Don't toggle the menu or reset the reader on a duplicate.
+        if was_open && m.gp.shard == Some(hash) {
+            if let Some(read) = m.world_shard.as_mut().filter(|r| r.entry.hash == hash) {
+                if read.pending.is_some() {
+                    read.pending = Some((WeakHandle::from_handle(&manager), WeakHandle::from_handle(&event)));
+                }
+                return true;
+            }
+        }
+        if !was_open && (!open_centred(m, Some("shards")) || m.menu.as_ref().is_none_or(|s| s.id.is_none())) {
+            if m.open {
+                close(m);
+            }
+            return false;
+        }
+        m.world_shard = Some(WorldShard {
+            entry: shard,
+            image: super::menu_rt::id(&entry, "GetIconID", &[]),
+            already_armed: armed(),
+            pending: Some((WeakHandle::from_handle(&manager), WeakHandle::from_handle(&event))),
+        });
+        m.open_when_unarmed = None;
+        m.close_at = None;
+        m.column_action = None;
+        m.gp.shard = Some(hash);
+        m.gp.shard_group = super::menu_gameplay::Open::Unset;
+        m.gp.reset_list = true;
+        if !super::menu_rt::b(&journal, "IsEntryVisited", &[A::H(&entry)]) {
+            rt::call(&journal, "SetEntryVisited", &[A::H(&entry), A::B(true)]);
+        }
+        m.gp.jobs.restart("shards", super::menu_gpdata::shard_list());
+        if was_open && built {
+            open_section(m, Some("shards"), true);
+        }
+        true
+    });
+    if accepted {
+        call.skip();
+        cvr_host::log!("[VRMenu] world shard {hash:.0}: opened\n");
+    }
+}
+
+/// The entity may fail to resolve even after the engine returned a spawn ID.
+/// Only retry the very same popup, with IN_MENU preventing recursive takeover.
+fn check_shard_surface(m: &mut Menu) {
+    let Some(read) = m.world_shard.as_mut() else { return };
+    let Some(surface) = m.menu.as_ref() else { return };
+    if surface.placed {
+        if read.pending.take().is_some() {
+            cvr_host::log!("[VRMenu] world shard {:.0}: placed\n", read.entry.hash);
+        }
+        return;
+    }
+    if m.time - surface.at <= 3.0 {
+        return;
+    }
+    let Some((manager, event)) = read.pending.take() else { return };
+    cvr_host::log!("[VRMenu] world shard {:.0}: surface timeout, returning to game reader\n", read.entry.hash);
+    close(m);
+    let manager = manager.lock();
+    let event = event.lock();
+    if !event.is_null() && rt::field(&manager, "m_shardReadData").is_some_and(|v| v.handle().instance == event.instance) {
+        rt::call(&manager, "ShardRead", &[]);
+    }
+}
+
+#[cfg(test)]
+mod world_shard_tests {
+    use super::*;
+
+    #[test]
+    fn existing_equipment_does_not_close_the_reader_and_a_later_draw_does() {
+        let mut read = WorldShard {
+            entry: super::super::menu_gpdata::Shard {
+                hash: -321.0, name: String::new(), text: String::new(), fresh: false, crypted: false, item: None,
+            },
+            image: 0,
+            already_armed: true,
+            pending: None,
+        };
+        assert!(read.keep_armed(true));
+        assert!(read.keep_armed(true));
+        assert!(!read.keep_armed(false));
+        assert!(!read.keep_armed(true));
+    }
+}
+
 /// The menu's and the wheel's frame (init.lua's onUpdate: Menu.update, then Wheel.update with the menu's state).
 pub(in crate::mechanics) fn tick_frame(dt: f32) {
     let (open, pending_load) = with(|m| {
