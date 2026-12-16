@@ -13,6 +13,7 @@ use super::menu_ink as k;
 use super::menu_locale as loc;
 use super::menu_rt::*;
 use red4ext_abi::handle::Handle;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -41,6 +42,8 @@ const KICK_MAPPINS_RVA: usize = 0x3250E70;
 const KICK_MAPPINS_PROLOGUE: &str = "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55";
 const WM_ONTICK_RVA: usize = 0x3003460;
 const WM_ONTICK_PROLOGUE: &str = "48 8B C4 48 89 58 10 48 89 70 18 48 89 78";
+const PREVIEW_SCALE_RVA: usize = 0x2FECBF0;
+const CAMERA_RECORD_RVA: usize = 0xFD67D0;
 // 4) gameuiWorldMapPreviewGameController::SetViewEnvironment(preview, remove)
 //    Pushes base\weather\24h_basic\3dmap.envparam (manual EV100=13.0 exposure) onto the MAIN world's
 //    EnvironmentManager at priority 7, turning the VR world black. Skipping while embedded keeps the VR world's
@@ -69,9 +72,13 @@ type GpsTickFn = unsafe extern "C" fn(usize, usize) -> usize;
 static mut ORIGINAL_REG_RTT_CAM: *mut core::ffi::c_void = core::ptr::null_mut();
 static mut ORIGINAL_KICK_MAPPINS: *mut core::ffi::c_void = core::ptr::null_mut();
 static mut ORIGINAL_WM_ONTICK: *mut core::ffi::c_void = core::ptr::null_mut();
+static mut ORIGINAL_PREVIEW_SCALE: *mut core::ffi::c_void = core::ptr::null_mut();
 static mut ORIGINAL_WM_SET_ENV: *mut core::ffi::c_void = core::ptr::null_mut();
 static mut ORIGINAL_WM_CLUSTERS: *mut core::ffi::c_void = core::ptr::null_mut();
 static mut ORIGINAL_GPS_TICK: *mut core::ffi::c_void = core::ptr::null_mut();
+thread_local! {
+    static EMBEDDED_MAP_TICK: Cell<bool> = const { Cell::new(false) };
+}
 static MAP_HOOKS_DONE: AtomicBool = AtomicBool::new(false);
 static MAP_RTT_COMP: AtomicUsize = AtomicUsize::new(0);
 static MAP_CAM_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -386,7 +393,15 @@ unsafe extern "C" fn detour_kick_mappins(ctrl: usize, a2: usize, a3: usize) -> u
 unsafe extern "C" fn detour_wm_ontick(ctrl: usize, a2: usize) -> usize {
     let orig = unsafe { core::mem::transmute::<*mut core::ffi::c_void, WmOnTickFn>(ORIGINAL_WM_ONTICK) };
     let embed = EMBED_CTRL_PTR.load(Ordering::Acquire);
-    if embed != 0 && ctrl == embed && a2 != 0 && unsafe { snapshot_map_camera() } {
+    let embedded = embed != 0 && ctrl == embed;
+    // Scope the guard to this controller's synchronous tick, including nested calls.
+    let tick = |ctx| {
+        let previous = EMBEDDED_MAP_TICK.replace(embedded);
+        let result = unsafe { orig(ctrl, ctx) };
+        EMBEDDED_MAP_TICK.set(previous);
+        result
+    };
+    if embedded && a2 != 0 && unsafe { snapshot_map_camera() } {
         let mut patched = [0u8; 64];
         // SAFETY: `a2` points to the engine's live tick camera/viewport struct (>= 32 bytes).
         unsafe {
@@ -395,9 +410,43 @@ unsafe extern "C" fn detour_wm_ontick(ctrl: usize, a2: usize) -> usize {
             *(patched.as_mut_ptr().add(16) as *mut f32) = WORLD_MAP_W as f32;
             *(patched.as_mut_ptr().add(20) as *mut f32) = WORLD_MAP_H as f32;
         }
-        return unsafe { orig(ctrl, patched.as_ptr() as usize) };
+        return tick(patched.as_ptr() as usize);
     }
-    unsafe { orig(ctrl, a2) }
+    tick(a2)
+}
+
+// The 2.51 scale helper unconditionally reads record + 0xC0, even when its
+// own preview flag skips the lookup. Match the caller's no-preview result.
+fn preview_scale(preview: usize, resolve: impl FnOnce(usize) -> Handle, native: impl FnOnce() -> f32) -> f32 {
+    use cvr_engine::code::peek;
+    if !EMBEDDED_MAP_TICK.get() {
+        return native();
+    }
+    if peek::<u8>(preview.wrapping_add(0x35C)) != Some(0) {
+        return 0.0;
+    }
+    let Some(settings) = peek::<usize>(preview.wrapping_add(0x328)).filter(|&p| p != 0) else {
+        return 0.0;
+    };
+    // Hold the reference across the native calculation. Never cache it between ticks.
+    let record = resolve(settings);
+    if record.is_null() { 0.0 } else { native() }
+}
+
+unsafe extern "C" fn detour_preview_scale(preview: usize, lo: f32, hi: f32) -> f32 {
+    type Scale = unsafe extern "C" fn(usize, f32, f32) -> f32;
+    type Resolve = unsafe extern "C" fn(usize, *mut Handle) -> *mut Handle;
+    // SAFETY: the hook checks the 2.51 helper and its call to the owning Handle getter.
+    let orig = unsafe { core::mem::transmute::<*mut core::ffi::c_void, Scale>(ORIGINAL_PREVIEW_SCALE) };
+    let resolve = |settings| {
+        let mut record = Handle::null();
+        unsafe {
+            let get = core::mem::transmute::<usize, Resolve>(cvr_engine::code::rva(CAMERA_RECORD_RVA));
+            get(settings, &mut record);
+        }
+        record
+    };
+    preview_scale(preview, resolve, || unsafe { orig(preview, lo, hi) })
 }
 
 unsafe extern "C" fn detour_wm_set_env(preview: usize, remove: u8) -> f64 {
@@ -465,6 +514,31 @@ unsafe extern "C" fn detour_gps_tick(gps: usize, dt_ctx: usize) -> usize {
     unsafe { orig(gps, dt_ctx) }
 }
 
+fn install_preview_scale_guard() {
+    use cvr_engine::code::{expect, rva, Pattern};
+    // Verify the settings offset, the call target and the unchecked read of the result.
+    let checks = [
+        (PREVIEW_SCALE_RVA + 0x49, "48 8B 89 28 03 00 00 48 8D 54 24 20 E8 86 9B FE FD 48 8B 5C 24 20 48 8D 8B C0 00 00 00"),
+        (CAMERA_RECORD_RVA, "48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 40 48 8D 79 54"),
+    ];
+    for (offset, bytes) in checks {
+        if !Pattern::parse(bytes).is_some_and(|p| expect(rva(offset), &p)) {
+            cvr_host::log!("[VRMap] preview scale guard skipped at {offset:#x}\n");
+            return;
+        }
+    }
+    let hook = cvr_engine::hooks::Detour {
+        name: "WorldMap::PreviewScale",
+        target: PREVIEW_SCALE_RVA,
+        absolute: false,
+        detour: detour_preview_scale as *const core::ffi::c_void,
+        original: core::ptr::addr_of_mut!(ORIGINAL_PREVIEW_SCALE),
+        expect: Some("48 8B C4 48 89 58 08 57 48 81 EC 90 00 00 00 80 B9 5C 03 00 00 00"),
+    };
+    // SAFETY: checked 2.51 float helper. A conflict must leave the other map hooks intact.
+    let _ = unsafe { cvr_engine::hooks::install_chain("vr-map-scale", &[hook]) };
+}
+
 fn ensure_map_hooks() {
     if MAP_HOOKS_DONE.load(Ordering::Acquire) || !cvr_engine::game_build::supported() {
         return;
@@ -501,6 +575,9 @@ fn ensure_map_hooks() {
     match unsafe { cvr_engine::hooks::install_chain("vr-map-native", &detours) } {
         Ok(_) => {
             MAP_HOOKS_DONE.store(true, Ordering::Release);
+            if !cvr_engine::game_build::overridden() && detours.iter().any(|d| d.target == base + WM_ONTICK_RVA) {
+                install_preview_scale_guard();
+            }
             cvr_host::log!("[VRMap] installed {} native map hook(s)\n", detours.len());
         }
         Err(e) => cvr_host::log!("[VRMap] native map hooks failed: {e:?}\n"),
@@ -2108,4 +2185,34 @@ pub(super) fn detach() {
     MAP_CAM_DATA[14].store(0, Ordering::Release);
     let old = shared_lock().take();
     drop((old, old_sc));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_scale_skips_native_reads_until_the_record_exists() {
+        let mut preview = [0u8; 0x360];
+        let no_lookup = |_| panic!("unexpected lookup");
+        let no_scale = || panic!("unexpected native scale");
+        assert_eq!(preview_scale(preview.as_ptr() as usize, no_lookup, || 12.0), 12.0);
+
+        EMBEDDED_MAP_TICK.set(true);
+        assert_eq!(preview_scale(0, no_lookup, no_scale), 0.0);
+        assert_eq!(preview_scale(preview.as_ptr() as usize, no_lookup, no_scale), 0.0);
+        preview[0x328..0x330].copy_from_slice(&1usize.to_ne_bytes());
+        preview[0x35C] = 1;
+        assert_eq!(preview_scale(preview.as_ptr() as usize, no_lookup, no_scale), 0.0);
+        preview[0x35C] = 0;
+        let ptr = preview.as_ptr() as usize;
+        assert_eq!(preview_scale(ptr, |_| Handle::null(), no_scale), 0.0);
+
+        let ready = |settings| {
+            assert_eq!(settings, 1);
+            Handle { instance: ptr as *mut _, ref_count: core::ptr::null_mut() }
+        };
+        assert_eq!(preview_scale(ptr, ready, || 42.0), 42.0);
+        EMBEDDED_MAP_TICK.set(false);
+    }
 }
