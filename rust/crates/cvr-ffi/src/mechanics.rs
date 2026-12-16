@@ -258,6 +258,7 @@ mod game_hooks;
 pub(crate) mod reds_hooks;
 mod weapon;
 mod weapon_combat;
+mod monowire_heat;
 mod weapon_wrist;
 mod world_touch;
 mod wrist_hud;
@@ -528,6 +529,7 @@ fn update_frame() -> bool {
             lobby::tick(dt);
             // the VR menu and the weapon wheel tick in the main menu too (their own goodbye when the player goes)
             menu_main::tick_frame(dt);
+            weapon_combat::wire_menu(false);
         }
     }
     if !READY.load(Relaxed) {
@@ -557,6 +559,7 @@ fn update_frame() -> bool {
         force_fpp::tick(dt);
         weapon::tick(dt);
         weapon_combat::tick(dt);
+        monowire_heat::tick();
         gun_flight::tick(dt);
         holster::tick(dt);
         belt::tick(dt);
@@ -631,6 +634,8 @@ pub(in crate::mechanics) fn detach_session_handles() {
     blade::pose_reset();
     boards::detach();
     weapon::detach();
+    weapon_combat::detach_wire();
+    monowire_heat::detach();
     reach::detach_session();
     ball::detach();
     world_touch::detach();
@@ -734,6 +739,7 @@ pub unsafe extern "C" fn exit(_app: *mut GameApplication) -> bool {
         ladder::shutdown();
         driving::shutdown();
         vehicle_hands::shutdown();
+        weapon_combat::wire_menu(true);
         arm_b::shutdown();
         aim_threat::shutdown();
         wilson_range::shutdown();
@@ -743,6 +749,8 @@ pub unsafe extern "C" fn exit(_app: *mut GameApplication) -> bool {
         hud_panel::shutdown();
         vr_overlay::shutdown();
         world_touch::shutdown();
+        weapon_combat::detach_wire();
+        monowire_heat::shutdown();
         reach::shutdown();
         optics::shutdown();
         hands_only::shutdown();

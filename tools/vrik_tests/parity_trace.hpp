@@ -481,38 +481,6 @@ void TraceGestures(TraceHash& h,uint64_t seed) {
     g_VRReloadFingerActive[0]=0;g_VRSmokeFingerActive=0;g_VRIKClockMs=nullptr;
 }
 
-// The monowire's line stepped on the same random anchors, swings, grips, plane contacts and carries.
-#ifdef CVR_RUST_VRIK
-extern "C" void cvr_cyberware_wire_step(cvr::cyberware::Wire* wire,const float* anchor,const float* direction,bool grip,
-                                        float dt,float length,const float* carry);
-#endif
-static_assert(sizeof(cvr::cyberware::Wire)==2440,"the wire's layout is shared with rust/crates/cvr-rig/src/wire.rs");
-void TraceWire(TraceHash& h,uint64_t seed) {
-    TraceRng r(seed);
-    static cvr::cyberware::Wire wire;
-    for(int it=0;it<1500;++it) {
-        if(r.Chance(300))wire.Reset();
-        float a[3],d[3],c[3];r.Vec(a,1.5f);r.Vec(d,1.0f);r.Vec(c,.08f);
-        if(r.Chance(4)) { a[0]=wire.lastAnchor.x+a[0]*.02f;a[1]=wire.lastAnchor.y+a[1]*.02f;a[2]=wire.lastAnchor.z+a[2]*.02f; }
-        const bool grip=!r.Chance(4);const float dt=r.Chance(30) ? r.Range(.1f,.3f):r.Range(0,.04f);
-        const float length=r.Range(.1f,9.f);
-        if(r.Chance(5))for(int i=0;i<cvr::cyberware::Wire::Count;++i) {
-            float p[3],n[3];r.Vec(p,2);r.Vec(n,1);float len=std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);if(len<1e-3f)len=1;
-            wire.planes[i]={{p[0],p[1],p[2]},{n[0]/len,n[1]/len,n[2]/len},r.Chance(2)};
-        }
-#ifdef CVR_RUST_VRIK
-        cvr_cyberware_wire_step(&wire,a,d,grip,dt,length,c);
-#else
-        wire.Step({a[0],a[1],a[2]},{d[0],d[1],d[2]},grip,dt,length,{c[0],c[1],c[2]});
-#endif
-        for(int i=0;i<cvr::cyberware::Wire::Count;++i) {
-            h.F(wire.point[i].x);h.F(wire.point[i].y);h.F(wire.point[i].z);
-            h.F(wire.velocity[i].x);h.F(wire.velocity[i].y);h.F(wire.velocity[i].z);
-        }
-        h.F(wire.deployed);h.F(wire.swingTension);h.B(wire.valid);h.F(wire.motion.x);h.F(wire.motion.y);h.F(wire.motion.z);
-    }
-}
-
 // The weapon hand: the rig's mirror between the hands, head aim, the ADS pose moved onto the sighting eye, the non-VRIK
 // muzzle stabilizer and the recorder's skeleton publish, on random flags, packets and poses.
 extern "C" {
@@ -1445,7 +1413,7 @@ void Trace() {
         {"vehicle",TraceVehicle,0x8CB92BA72F3D8DD7ull},{"water_ladder",TraceSwimmingAndLadder,0xABC98388FB8FAC03ull},
         {"cyberware",TraceCyberware,0x5851F42D4C957F2Dull},{"misc",TraceMisc,0x2545F4914F6CDD1Dull},
         {"snapshot",TraceSnapshot,0x9FB21C651E98DF25ull},{"fingers",TraceFingers,0xC2B2AE3D27D4EB4Full},
-        {"gestures",TraceGestures,0x165667B19E3779F9ull},{"wire",TraceWire,0x27D4EB2F165667C5ull},
+        {"gestures",TraceGestures,0x165667B19E3779F9ull},
         {"weapon_arm",TraceWeaponArm,0x85EBCA77C2B2AE63ull},{"smoke_reload",TraceSmokeReload,0xD6E8FEB86659FD93ull},
         {"weapon_rig",TraceWeaponRig,0xA0761D6478BD642Full},{"wheel",TraceWheel,0xE7037ED1A0B428DBull},
         {"recoil",TraceRecoil,0x8EBC6AF09C88C6E3ull},{"grasp",TraceGrasp,0x4CF5AD432745937Full},

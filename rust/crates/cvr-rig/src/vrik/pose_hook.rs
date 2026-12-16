@@ -366,6 +366,7 @@ unsafe fn player_pass_work(a1: *mut u8, pose_desc: *mut u8, bone_buf: *mut u8, t
     g_AnimPoseLastBoneBuf = bone_buf as usize;
     let track_count = rd::<u32>(pose_desc, 0x20);
     if VRIK_UsesNativeCyberware() {
+        super::cyberware::mask_pending_draw(bone_buf, track_buf as *mut f32, track_count);
         // a1+0x20 is the graph resource; CResource+0x30 its path hash.
         let graph = rd::<usize>(a1, 0x20);
         let path: u64 = if graph != 0 { rd::<u64>(graph as *const u8, 0x30) } else { 0 };

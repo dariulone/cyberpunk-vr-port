@@ -93,7 +93,7 @@ fn entity_id(o: &Handle) -> R<u64> {
 fn game() -> crate::script_call::GameInstance {
     crate::script_call::game_instance()
 }
-fn find_entity(id: u64) -> R<Handle> {
+pub(super) fn find_entity(id: u64) -> R<Handle> {
     let f = native_class_function("ScriptGameInstance", "FindEntityByID").ok_or("no FindEntityByID")?;
     let g = game();
     // SAFETY: the game instance's static.
@@ -203,7 +203,7 @@ fn approach(x: f64, target: f64, rate: f64, dt: f64) -> f64 {
     x + (target - x) * (rate * dt).min(1.0)
 }
 /// The rotation whose columns are the world images of the local X, Y and Z axes.
-fn quat_from_basis(x: V3, y: V3, z: V3) -> Q {
+pub(super) fn quat_from_basis(x: V3, y: V3, z: V3) -> Q {
     let (m00, m01, m02) = (x[0], y[0], z[0]);
     let (m10, m11, m12) = (x[1], y[1], z[1]);
     let (m20, m21, m22) = (x[2], y[2], z[2]);

@@ -255,6 +255,11 @@ tools/weapon_boxes/*
 !tools/reload_glow/
 tools/reload_glow/*
 !tools/reload_glow/*.py
+# Monowire assets are generated into the port's single packed archive.
+!tools/monowire/
+tools/monowire/*
+!tools/monowire/build.py
+!tools/monowire/README.md
 # The lobby's toys: the Meshy models made table toys (tools/vr_lobby_assets/lobby_toys.py takes their output).
 !tools/lobby_toys/
 tools/lobby_toys/*

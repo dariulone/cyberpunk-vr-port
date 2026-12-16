@@ -2863,6 +2863,28 @@ fn face_tracking_settings() {
         unsafe { cvr_cpp_face_set_settings(&s) };
     }
 }
+/// Both menus edit the existing Monowire INI. Do not mark the unrelated
+/// vrport.ini snapshot dirty for this slider.
+fn draw_monowire_speed() {
+    use cvr_settings::monowire as wire;
+
+    if !ui::collapsing_header(c"MONOWIRE", DEFAULT_OPEN) {
+        return;
+    }
+    let (mut value, failed) = wire::speed();
+    if ui::slider_float(c"Swing speed", &mut value, wire::MIN, wire::MAX, c"%.3fx") {
+        wire::set_speed(value);
+    }
+    ui::tooltip(c"Speed of the swing and recovery. Higher is faster.\nRelease both controls to apply. Default 1.365x.");
+    if ui::button(c"Reset Monowire speed") {
+        wire::set_speed(wire::DEFAULT);
+    }
+    ui::tooltip(c"Restore 1.365x and keep the other Monowire settings.");
+    if failed {
+        ui::text_unformatted(c"Speed was not saved. Check monowire.ini and try again.");
+    }
+}
+
 /// The CONTROLS section's page: `static int page=0;` -- GENERAL, DRIVING, BINDINGS.
 static CONTROLS_PAGE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 /// The hand aim switch: `static bool s_weaponAim = true;` -- the backend's m_weaponAimEnable also starts at 1.
@@ -2925,6 +2947,7 @@ Left stick turns: the buttons and the sticks mirrored.",
         );
     }
     ui::separator();
+    draw_monowire_speed();
     // Finger tracking from OpenXR hand tracking (Runtimes/FingerGrip.hpp, Anim/HandGestures.hpp).
     if ui::collapsing_header(c"FINGER TRACKING", DEFAULT_OPEN) {
         changed |= checkbox_int(c"Enable finger tracking", &mut st.xrFingerBones);

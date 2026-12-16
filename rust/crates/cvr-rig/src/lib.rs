@@ -19,6 +19,7 @@ pub mod reflex;
 pub mod skeleton;
 pub mod wheel;
 pub mod wire;
+pub mod monowire;
 #[cfg(feature = "engine")]
 pub mod vrik;
 

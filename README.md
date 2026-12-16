@@ -91,6 +91,7 @@ Keyboard:
 | <img src="docs/controls/icons/y.svg" alt="Y" height="40"> <img src="docs/controls/icons/hold.svg" alt="held" height="40"> | **VR weapon wheel**: point at a weapon, cyberware, a grenade or a consumable and let go |
 | <img src="docs/controls/icons/b.svg" alt="B" height="40"> weapon in hand | **Drop the magazine** (squeeze the free grip at the magazine to catch it) |
 | <img src="docs/controls/icons/b.svg" alt="B" height="40"> empty hands | Draw / put away the **arm cyberware** |
+| <img src="docs/controls/icons/lt.svg" alt="LT" height="40"> + <img src="docs/controls/icons/rt.svg" alt="RT" height="40"> hold | **Monowire** with hands free. Bring your right hand to your left wrist, hold both triggers and pull your hands apart. Keep holding to swing. Release to retract. |
 | <img src="docs/controls/icons/lg.svg" alt="Free hand's grip" height="40"> at the magazine | **Grab the magazine** — pull it out, carry it, push it home |
 | <img src="docs/controls/icons/rs_press.svg" alt="Right stick click (R3)" height="40"> | **Slide release** (or rack the slide with the other hand) |
 | <img src="docs/controls/icons/rg.svg" alt="Right grip" height="40"> + <img src="docs/controls/icons/rs_press.svg" alt="Right stick click (R3)" height="40"> <img src="docs/controls/icons/hold.svg" alt="held" height="40"> 0.5&nbsp;s | **Combat gadget** (grenade, projectile launcher): aimed while held, used on release |
@@ -201,6 +202,14 @@ Each hand is independent: hold the wheel with one and keep a gun in the other.
 Every setting is in the **VR menu → Settings** and in the **F10 overlay** (point, click and drag with the
 controllers): world scale and IPD, stereo, frame generation, HUD, controls, avatar and calibration, driving.
 They are saved in `cyberpunkvrport\config\vrport.ini`.
+
+With Monowire installed, you can draw it directly from empty hands, even just after dropping an item.
+Equip it to see the wrist guide after two seconds. Swing one hand to steer a loop, flick both hands
+outward to spread it wide, or swing them independently to send the two ends along separate arcs.
+Pulling your hand back lets the swing finish. Reverse across your body to chain another swing.
+Adjust **Controls → General → Monowire → Swing speed**
+in either menu (0.650x to 1.500x, default 1.365x). The slider saves separately to
+`cyberpunkvrport\config\monowire.ini`. See the [optional settings](mods/config/monowire.ini) for more controls.
 
 The launcher, shown before the game starts, picks the headset and the resolution and has a **DEBUG** switch: leave
 it off for play, it is for bug reports.

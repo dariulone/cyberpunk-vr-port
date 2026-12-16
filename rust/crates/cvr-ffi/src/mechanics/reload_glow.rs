@@ -168,6 +168,18 @@ fn mark_rack(side: usize, slots: &Handle, slot: Option<&str>, on: bool) {
 /// M.frame: the glow for the holder's gun.
 pub(super) fn frame(g: &mut Glow, s: &mut State, weapon: &Handle, holder: Option<usize>, slots: &Handle, dt: f64) {
     g.time += dt;
+    use cvr_rig::monowire::housing_pose;
+    if holder.is_none() && weapon.is_null() && crate::archive_ext::WIRE_HINT_MOUNTED.load(std::sync::atomic::Ordering::Acquire) {
+        if let Some((pos, rot)) = housing_pose() {
+            if g.look[1].is_some() {
+                show(g, 1, None, None);
+            }
+            if !carry(g, 0, pos, rot) || !show(g, 0, Some(r"vrport\reload_glow\monowire_housing.mesh"), Some(PULSE)) {
+                off(g);
+            }
+            return;
+        }
+    }
     let (Some(holder), false) = (holder.filter(|h| *h < 2), weapon.is_null()) else {
         off(g);
         return;
