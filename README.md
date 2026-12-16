@@ -204,8 +204,11 @@ controllers): world scale and IPD, stereo, frame generation, HUD, controls, avat
 They are saved in `cyberpunkvrport\config\vrport.ini`.
 
 With Monowire installed, you can draw it directly from empty hands, even just after dropping an item.
-Equip it to see the wrist guide after two seconds. Adjust **Controls → General → Monowire → Swing speed**
-in either menu (0.650x to 1.500x, default 0.912x). The slider saves separately to
+Equip it to see the wrist guide after two seconds. Swing one hand to steer a loop, flick both hands
+outward to spread it wide, or swing them independently to send the two ends along separate arcs.
+Pulling your hand back lets the swing finish. Reverse across your body to chain another swing.
+Adjust **Controls → General → Monowire → Swing speed**
+in either menu (0.650x to 1.500x, default 1.365x). The slider saves separately to
 `cyberpunkvrport\config\monowire.ini`. See the [optional settings](mods/config/monowire.ini) for more controls.
 
 The launcher, shown before the game starts, picks the headset and the resolution and has a **DEBUG** switch: leave

@@ -2875,11 +2875,11 @@ fn draw_monowire_speed() {
     if ui::slider_float(c"Swing speed", &mut value, wire::MIN, wire::MAX, c"%.3fx") {
         wire::set_speed(value);
     }
-    ui::tooltip(c"Speed of the swing and recovery. Higher is faster.\nRelease both controls to apply. Default 0.912x.");
+    ui::tooltip(c"Speed of the swing and recovery. Higher is faster.\nRelease both controls to apply. Default 1.365x.");
     if ui::button(c"Reset Monowire speed") {
         wire::set_speed(wire::DEFAULT);
     }
-    ui::tooltip(c"Restore 0.912x and keep the other Monowire settings.");
+    ui::tooltip(c"Restore 1.365x and keep the other Monowire settings.");
     if failed {
         ui::text_unformatted(c"Speed was not saved. Check monowire.ini and try again.");
     }

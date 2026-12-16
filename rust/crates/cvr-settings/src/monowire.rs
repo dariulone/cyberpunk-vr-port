@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-pub const DEFAULT: f32 = 0.912;
+pub const DEFAULT: f32 = 1.365;
 pub const MIN: f32 = 0.65;
 pub const MAX: f32 = 1.50;
 const SETTLE: Duration = Duration::from_millis(150);

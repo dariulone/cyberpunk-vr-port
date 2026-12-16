@@ -36,9 +36,8 @@ impl Frame {
         self.arms[side] = shown;
         self.valid[side] = true;
         self.near[side] = None;
-        let first = super::visible_start(&shown);
         let mut best = 0.18 * 0.18;
-        // Folding and resampling move the rendered joints, so locate the
+        // Wrist lead resampling moves the rendered joints, so locate the
         // nearest visible point instead of borrowing the physics joint index.
         for plane in planes {
             if !plane.valid
@@ -50,7 +49,7 @@ impl Frame {
             let n = unit(plane.normal);
             // The plane can meet the interior of a long visible segment even
             // when neither of its joints is near the surface.
-            for i in first + 1..COUNT {
+            for i in FIRST + 1..COUNT {
                 let a = shown[i - 1];
                 let edge = shown[i] - a;
                 let towards = plane.position - a;
@@ -184,6 +183,8 @@ impl Mark {
 // Physics clears the surface by 8 mm. Allow 4 mm for the rendered skin.
 const CONTACT_GAP: f32 = 0.012;
 pub const BUDGET: usize = 28;
+// Wrist lead and palm samples are inside the hand.
+const FIRST: usize = 5;
 const ZERO: Vec3 = v3(0., 0., 0.);
 fn project(d: Vec3, n: Vec3) -> Vec3 {
     d - n * dot(d, n)
@@ -248,7 +249,7 @@ pub fn scan(
             .filter(|prev| prev.valid[arm])
             .map_or(ZERO, |prev| project(p[k] - prev.arms[arm][k], n));
         let tangent = project(
-            p[(k + 1).min(COUNT - 1)] - p[k.saturating_sub(1).max(super::visible_start(p))],
+            p[(k + 1).min(COUNT - 1)] - p[k.saturating_sub(1).max(FIRST)],
             n,
         );
         let travel = length(drift);
@@ -304,7 +305,7 @@ pub fn scan(
             continue;
         }
         let p = &frame.arms[arm];
-        for i in (super::visible_start(p)..COUNT - 1).step_by(5) {
+        for i in (FIRST..COUNT - 1).step_by(5) {
             let end = (i + 5).min(COUNT - 1);
             if cast(p[i], p[end]).is_none() {
                 continue;
@@ -437,10 +438,10 @@ mod tests {
         assert!(scan(&f, None, 0, &[], wall).0.is_none());
     }
     #[test]
-    fn no_heat_across_a_detached_diagonal() {
+    fn wrist_lead_does_not_leave_marks() {
         let mut f = arm();
         let mut shown = std::array::from_fn(|i| v3(i as f32 * 0.06, 0., -0.3));
-        shown[..12].fill(v3(0., 0., 0.3));
+        shown[..5].fill(v3(0., 0., 0.3));
         let plane = Plane {
             valid: true,
             position: v3(0.36, 0., 0.),

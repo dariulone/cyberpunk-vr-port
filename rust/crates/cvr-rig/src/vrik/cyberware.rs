@@ -111,7 +111,6 @@ struct CombatSide {
     wire_axis: [Vec3; WIRE_COUNT],
     length: f32,
     dynamics: Wire,
-    strips: crate::monowire::Strips,
 }
 const COMBAT0: CombatSide = CombatSide {
     hand: -1,
@@ -127,7 +126,6 @@ const COMBAT0: CombatSide = CombatSide {
     wire_axis: [v3(0.0, 0.0, 0.0); WIRE_COUNT],
     length: 0.0,
     dynamics: Wire::ZERO,
-    strips: crate::monowire::Strips::NEW,
 };
 #[derive(Clone, Copy)]
 struct WristBinding {
@@ -201,12 +199,12 @@ unsafe fn reset_wire_motion() {
     HINT = DrawHint::NEW;
     for c in COMBAT.iter_mut() {
         c.dynamics.reset();
-        c.strips = crate::monowire::Strips::NEW;
     }
 }
 
 unsafe fn reset_wire_pose() {
     reset_wire_motion();
+    DROP_POSE = crate::monowire::draw::DropPose::NEW;
     WIRE_STAMP = 0;
     WIRE_EPOCH = !0;
     WIRE_ORIGIN_VALID = false;
@@ -215,6 +213,7 @@ unsafe fn reset_wire_pose() {
     FRAME = Frame::ZERO;
 }
 
+static mut DROP_POSE: crate::monowire::draw::DropPose = crate::monowire::draw::DropPose::NEW;
 static mut WIRE_CFG: WireSettings = WireSettings::DEFAULT;
 static mut WIRE_EPOCH: u32 = !0;
 static mut WIRE_STAMP: u64 = 0;
@@ -742,8 +741,27 @@ pub unsafe extern "C" fn VRIK_ConfigureCyberwareTracks(names: *const *const c_ch
     }
 }
 
+// A native graph can publish its equip animation before the first VR solve.
+// Mask only the two wire groups on this player's validated pose buffer. A
+// completed solve restores their scale and replaces the authored geometry.
+pub(super) unsafe fn mask_pending_draw(buffer: *mut u8, tracks: *mut f32, count: u32) {
+    if !buffer.is_null() && g_VRBind == 4 && g_VRCyberwareFamily == 3 && crate::monowire::draw::switching_from_drop(now_ms()) {
+        write_wire_tracks(tracks, count, false);
+        for c in COMBAT.iter() {
+            if valid(c.wire_root) {
+                let scale = &mut *bone12(buffer, c.wire_root);
+                scale[8..11].fill(0.0001);
+            }
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn VRIK_ApplyWireTracks(tracks: *mut f32, count: u32) {
+    write_wire_tracks(tracks, count, true);
+}
+
+unsafe fn write_wire_tracks(tracks: *mut f32, count: u32, visible: bool) {
     if tracks.is_null() || tracks as *const f32 == WIRE_TRACK_REFERENCE || count > 8192 || g_VRBind != 4 || g_VRCyberwareFamily != 3 {
         return;
     }
@@ -751,7 +769,7 @@ pub unsafe extern "C" fn VRIK_ApplyWireTracks(tracks: *mut f32, count: u32) {
     for side in 0..2 {
         let t = WIRE_TRACK[side];
         if t >= 0 && (t as u32) < count {
-            *tracks.add(t as usize) = if COMBAT[side].dynamics.deployed > 0.0001 || (side == 0 && HINT_VISIBLE.load(Ordering::Relaxed)) {
+            *tracks.add(t as usize) = if visible && (COMBAT[side].dynamics.deployed > 0.0001 || (side == 0 && HINT_VISIBLE.load(Ordering::Relaxed))) {
                 1.0
             } else {
                 0.0
@@ -821,19 +839,14 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
             (if side != 0 { -3218.0 } else { 3217.0 }) / 131072.0,
         );
         let a = world(c.wire_anchor) + rotated(&world_rot, rotated(&g_fkRot[c.wire_anchor as usize], outlet));
-        let d = if valid(c.knuckle) {
-            world(c.knuckle) - world(c.hand)
-        } else {
-            rotated(&world_rot, v3(0., 1., 0.))
-        };
         if c.pinch.iter().all(|&b| valid(b)) {
             let pinch = (world(c.pinch[0]) + world(c.pinch[1])) * 0.5;
             let distance = length(pinch - world(c.hand));
             if finite(pinch) && distance > 0.035 && distance < 0.18 {
-                return (pinch, d);
+                return pinch;
             }
         }
-        (a, d)
+        a
     };
     let slot = if paired && valid(COMBAT[0].wire_source) {
         // Average the socket rim in each contributing bone's bind space.
@@ -863,7 +876,21 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
         reset_wire_pose();
     }
     if advance && paired {
-        let handoff = if held == [true, true] && cvr_cyberware_selected_kind() == 3 {
+        let selected = cvr_cyberware_selected_kind() == 3;
+        let pending = crate::monowire::draw::drop_request(now);
+        if let Some(token) = pending {
+            let errors = [0usize, 1].map(|i| {
+                let p = g_VRHandRawModel[i];
+                length(position(COMBAT[i].hand) - v3(p[0], p[1], p[2]))
+            });
+            let span = length(emitter(1, &COMBAT[1]) - slot);
+            let ready = selected && held == [true; 2] && DROP_POSE.ready(token, epoch, errors, span);
+            if !ready {
+                // Don't let proximity bypass the delayed handoff.
+                held = [false; 2];
+            }
+        }
+        let handoff = if held == [true, true] && selected {
             crate::monowire::draw::consume(now)
         } else {
             None
@@ -885,7 +912,7 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
             PICKUP.resume(span);
         }
         let right = world(COMBAT[1].hand);
-        let near = min(length(right - slot), length(emitter(1, &COMBAT[1]).0 - slot));
+        let near = min(length(right - slot), length(emitter(1, &COMBAT[1]) - slot));
         PICKUP.update(held == [true, true], near, length(right - slot), dt);
         LEFT_PINCH.store(PICKUP.finger_weight(0, 1.).to_bits(), Ordering::Release);
         DRAW_HIDDEN.store(!PICKUP.latched, Ordering::Relaxed);
@@ -893,11 +920,11 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
             held = [false; 2];
         }
         PAIR.drawing = PICKUP.latched && !PICKUP.ready;
-        let (mut a, d) = emitter(0, &COMBAT[0]);
+        let mut a = emitter(0, &COMBAT[0]);
         if PAIR.drawing {
             a = PICKUP.start(slot, a);
         }
-        let (b, e) = emitter(1, &COMBAT[1]);
+        let b = emitter(1, &COMBAT[1]);
         {
             let _lock = FRAME_MUTEX.lock();
             for s in 0..2 {
@@ -913,12 +940,10 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
             let raw = g_VRHandRawModel[i];
             origin + rotated(&world_rot, v3(raw[0], raw[1], raw[2]))
         });
-        PAIR.seed_once(now as u64);
         PAIR.turning = crate::monowire::turn_blocked(now, crate::monowire::TURN_UNTIL.load(Ordering::Acquire));
         PAIR.tracked(
             [&mut left.dynamics, &mut right.dynamics],
             [a, b],
-            [d, e],
             held,
             rotated(&world_rot, v3(0., 1., 0.)),
             dt,
@@ -961,8 +986,8 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
         && PAIR.settled()
         && COMBAT.iter().all(|c| c.dynamics.deployed == 1.);
     let center = if taut {
-        let a = start(emitter(0, &COMBAT[0]).0);
-        let b = emitter(1, &COMBAT[1]).0;
+        let a = start(emitter(0, &COMBAT[0]));
+        let b = emitter(1, &COMBAT[1]);
         if finite(a) && finite(b) && length(a - b) < 2.1 {
             Some((a + b) * 0.5)
         } else {
@@ -984,12 +1009,8 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
     let mut surface = outbound
         .filter(|_| crate::monowire::heat::ENABLED.load(Ordering::Relaxed))
         .map(|id| crate::monowire::heat::Frame::new(epoch, id));
-    // Construct the visual join once for both arms. Leave the solver and exported points untouched.
-    let curved = if paired && center.is_none() && held == [true, true] {
-        PAIR.render_pair([COMBAT[0].dynamics.point, COMBAT[1].dynamics.point])
-    } else {
-        None
-    };
+    // The solver already rounds the common tip. Preserve it when fitting the wrist lead.
+    let curved = paired && center.is_none() && held == [true; 2] && PAIR.curved_join();
     for side in 0..2usize {
         let hand = COMBAT[side].hand;
         if !valid(hand) {
@@ -1004,7 +1025,7 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
         let c = &mut COMBAT[side];
         if paired {
             // The hand is the anchor. Never feed a simulated joint back into the pose.
-            let (pinch, _) = emitter(side, c);
+            let pinch = emitter(side, c);
             let anchor = if side == 0 { start(pinch) } else { pinch };
             for root in [c.wire_root, c.wire_control] {
                 if valid(root) {
@@ -1045,15 +1066,6 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                 for k in 1..WIRE_COUNT {
                     render[k] = points[k] + extra * (k as f32 / (WIRE_COUNT - 1) as f32);
                 }
-            } else if let Some(ref arms) = curved {
-                render = arms[side];
-                if !advance && finite(carry) {
-                    for p in render.iter_mut() {
-                        *p = *p + carry;
-                    }
-                }
-            } else {
-                PAIR.fold(side, &mut render);
             }
             // Only the left hand pays out wire. The right end starts at the pinch.
             let mut shown = render;
@@ -1077,7 +1089,7 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                             shown[3] = shown[2] * 0.42 + palm * 0.58;
                             shown[4] = palm * 0.52 + pinch * 0.48;
                         }
-                        crate::monowire::fit_lead(&render, &mut shown, WIRE_LEAD.len(), curved.is_some());
+                        crate::monowire::fit_lead(&render, &mut shown, WIRE_LEAD.len(), curved);
                     }
                 }
                 if PICKUP.feed() < 1. {
@@ -1087,15 +1099,7 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                 }
             }
             let head = if valid(c.head) { world(c.head) } else { anchor };
-            PAIR.body = if valid(c.head) {
-                head - v3(0., 0., 0.26)
-            } else {
-                origin + v3(0., 0., 1.32)
-            };
-            PAIR.eye_height = (PAIR.body.z + 0.26 - origin.z).clamp(0.45, 2.4);
-            let mut gain = c.strips.render(
-                &PAIR, side, held == [true, true] && center.is_none(), anchor, &mut shown,
-            );
+            let mut gain = PAIR.render(side, held == [true; 2] && center.is_none(), &mut shown);
             let guide = if side == 0 && waiting { HINT.pulse } else { None };
             if guide.is_some() && valid(c.wire_source) {
                 let wrist = &g_fkRot[c.wire_source as usize];
@@ -1159,8 +1163,7 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                 } else {
                     k
                 }];
-                // Match tangents on coincident end rings. Detached strips retain
-                // independent tangents so the new solid tube never bridges a break.
+                // Match tangents on the duplicated end rings of adjacent strips.
                 let mut tangent = b - a;
                 for cut in [11usize, 20, 28, 37] {
                     if (k == cut || k == cut + 1) && length(shown[cut] - shown[cut + 1]) < 0.0001 {

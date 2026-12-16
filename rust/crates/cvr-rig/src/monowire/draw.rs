@@ -103,8 +103,32 @@ pub fn request(now: u64, span: f32, from_drop: bool) {
 // A successful handoff clears WEAPON_LOOSE just before the game processes
 // the swap. Both triggers belong to this draw until the rig takes it.
 pub fn switching_from_drop(now: u64) -> bool {
+    drop_request(now).is_some()
+}
+
+pub(crate) fn drop_request(now: u64) -> Option<u64> {
     let token = REQUEST.load(Ordering::Acquire);
-    token & FROM_DROP != 0 && now.saturating_sub(token >> 10) <= MAX_WAIT_MS
+    (token & FROM_DROP != 0 && now.saturating_sub(token >> 10) <= MAX_WAIT_MS)
+        .then_some(token >> 10)
+}
+
+// Rebinding the arms can take multiple graph passes. Keep the original pinch
+// pending until both wrists agree with tracking on two distinct XR frames.
+#[cfg(any(test, feature = "engine"))]
+pub(crate) struct DropPose(Option<(u64, u32)>);
+
+#[cfg(any(test, feature = "engine"))]
+impl DropPose {
+    pub(crate) const NEW: Self = Self(None);
+
+    pub(crate) fn ready(&mut self, token: u64, epoch: u32, errors: [f32; 2], span: f32) -> bool {
+        if !errors.iter().all(|&d| d <= 0.30) || !(0.01..2.1).contains(&span) {
+            self.0 = None;
+            return false;
+        }
+        let prev = self.0.replace((token, epoch));
+        prev.is_some_and(|(id, frame)| id == token && (1..=3).contains(&epoch.wrapping_sub(frame)))
+    }
 }
 
 fn decode(now: u64, token: u64, input: u64) -> Option<f32> {
@@ -212,6 +236,24 @@ mod tests {
         request(1480, 0.10, false);
         assert!(!switching_from_drop(1481));
         cancel();
+    }
+
+    #[test]
+    fn drop_waits_for_two_recent_tracked_frames_of_the_same_request() {
+        let mut pose = DropPose::NEW;
+        let ok = [0.08, 0.04];
+        assert!(!pose.ready(11, 3, ok, 0.3));
+        assert!(!pose.ready(11, 3, ok, 0.3));
+        assert!(!pose.ready(11, 7, ok, 0.4));
+        assert!(!pose.ready(11, 8, [0.52, 0.04], 0.5));
+        assert!(!pose.ready(11, 9, ok, 0.5));
+        assert!(!pose.ready(12, 10, ok, 0.6));
+        assert!(!pose.ready(12, 11, [0.08, f32::NAN], 0.6));
+        assert!(!pose.ready(12, 12, ok, 2.8));
+        assert!(!pose.ready(12, 13, ok, 0.7));
+        assert!(pose.ready(12, 15, ok, 0.8));
+        assert!(!pose.ready(13, u32::MAX, ok, 0.4));
+        assert!(pose.ready(13, 0, ok, 0.5));
     }
 
     #[test]

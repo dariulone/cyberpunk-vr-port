@@ -70,10 +70,8 @@ pub const REACH: f32 = 5.0;
 pub struct Wire {
     pub point: [Vec3; COUNT],
     pub planes: [Plane; COUNT],
-    pub last_direction: Vec3,
     pub motion: Vec3,
     pub deployed: f32,
-    pub swing_tension: f32,
     pub valid: bool,
 }
 impl Default for Wire {
@@ -85,10 +83,8 @@ impl Wire {
     pub const ZERO: Wire = Wire {
         point: [v3(0.0, 0.0, 0.0); COUNT],
         planes: [Plane { position: v3(0.0, 0.0, 0.0), normal: v3(0.0, 0.0, 0.0), valid: false }; COUNT],
-        last_direction: v3(0.0, 0.0, 0.0),
         motion: v3(0.0, 0.0, 0.0),
         deployed: 0.0,
-        swing_tension: 0.0,
         valid: false,
     };
     pub fn reset(&mut self) {
