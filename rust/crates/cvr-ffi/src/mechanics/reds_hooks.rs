@@ -562,6 +562,26 @@ fn main_menu_closed(_call: &mut Call) {
 }
 
 // ---- Menu
+/// The HUD hold and the SMS shortcut both queue a UsePhoneRequest. Leave calls and restriction notices to the game.
+fn use_phone(call: &mut Call) {
+    if !cvr_xr::events::session_running() {
+        return;
+    }
+    let phone = call.this();
+    let Some(phase) = rt::field(&phone, "m_LastCallInformation").and_then(|v| v.f("callPhase")).and_then(|v| v.num()) else { return };
+    if phase == rt::enum_value("questPhoneCallPhase", "IncomingCall")
+        || rt::num(&phone, "IsPhoneOpened", &[]) != Some(0.0)
+        || rt::num(&phone, "IsPhoneEnabled", &[]) != Some(1.0)
+        || rt::field(&phone, "m_ContactsOpen").is_none_or(|v| v.bool())
+    {
+        return;
+    }
+    let request = call.arg_handle(0);
+    let Some(message) = rt::field(&request, "MessageToOpen") else { return };
+    if super::menu_main::open_phone(&message.handle()) {
+        call.skip();
+    }
+}
 /// PlayerPuppet.OnDetach: the journal watch stops listening; the player's fields Rust keeps (the launcher's flags, the
 /// holster's intent) go with it.
 fn journal_watch_detach(call: &mut Call) {
@@ -617,6 +637,7 @@ pub(super) fn install_all() {
         ("ZoomTransition", "SendZoomAnimFeatureData", Kind::Override, zoom_feature),
         ("SingleplayerMenuGameController", "OnInitialize", Kind::After, main_menu_shown),
         ("SingleplayerMenuGameController", "OnUninitialize", Kind::Before, main_menu_closed),
+        ("PhoneSystem", "OnUsePhone", Kind::Override, use_phone),
         ("PlayerPuppet", "OnDetach", Kind::Before, journal_watch_detach),
     ];
     hooks.extend_from_slice(&super::scanner_hud::HOOKS);

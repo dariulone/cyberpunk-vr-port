@@ -1210,6 +1210,46 @@ pub(super) fn open_trade(m: &mut Menu) -> bool {
     open_section(m, Some("trade"), true);
     true
 }
+/// Only take the game's request once the VR phone can show its destination.
+pub(super) fn open_phone(message: &Handle) -> bool {
+    if IN_MENU.with(|c| c.get()) || exiting() || !super::menu_vendor::interface_enabled() {
+        return false;
+    }
+    with(|m| {
+        // Releasing a hold over an SMS prompt can queue another request. Like the game, keep an open phone as is.
+        if m.open && m.section.as_deref() == Some("contacts") {
+            return true;
+        }
+        if paused() || armed() || scene_tier() >= 3 || super::menu_vendor::visit_open() || standalone(m) || full_window(m) {
+            return false;
+        }
+        if m.open && !m.menu.as_ref().is_some_and(|s| s.built) {
+            return false;
+        }
+        let thread = if message.is_null() {
+            None
+        } else {
+            let Some(t) = super::menu_gpdata::message_thread(&super::menu_rt::jm(), message) else { return false };
+            Some(t)
+        };
+        let was_open = m.open;
+        if !was_open && (!open_centred(m, Some("contacts")) || m.menu.as_ref().is_none_or(|s| s.id.is_none())) {
+            if m.open {
+                close(m);
+            }
+            return false;
+        }
+        // Opening clears the previous phone state. Select the thread before the panels are built.
+        if let Some(t) = thread {
+            let (contact, name) = (t.hash, t.name.clone());
+            super::menu_messages::show_thread(m, Some(t), contact, &name);
+        }
+        if was_open {
+            open_section(m, Some("contacts"), true);
+        }
+        true
+    })
+}
 pub(super) fn open_map(m: &mut Menu) -> bool {
     if standalone(m) {
         return false;

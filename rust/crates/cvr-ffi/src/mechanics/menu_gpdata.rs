@@ -611,6 +611,17 @@ pub(super) struct QuestAction {
     pub thread: Option<md::Thread>,
     pub contact: i64,
 }
+/// A journal link or SMS notification can point to one of several conversations with the same contact.
+pub(super) fn message_thread(jm: &Handle, entry: &Handle) -> Option<md::Thread> {
+    let contact = sn("MessengerUtils", "FindContactHash", &[A::H(jm), A::H(entry)]) as i64;
+    if contact == 0 {
+        return None;
+    }
+    let conversation = sn("MessengerUtils", "FindConversationHash", &[A::H(jm), A::H(entry)]) as i64;
+    md::threads(true, Some(contact)).into_iter().find(|t| {
+        t.hash == contact && (!t.multi || (conversation != 0 && t.conversation_hash == conversation))
+    })
+}
 /// R.actions: the shards and message threads an active objective links to (QuestDetailsPanelController's action links).
 pub(super) fn actions(hash: f64) -> Vec<QuestAction> {
     let g = gi();
@@ -638,10 +649,8 @@ pub(super) fn actions(hash: f64) -> Vec<QuestAction> {
                 if is_a(&linked, "gameJournalOnscreen") {
                     out.push(QuestAction { kind: "shard", hash: id, name: loc(&s(&linked, "GetTitle", &[])), thread: None, contact: 0 });
                 } else if is_a(&linked, "gameJournalPhoneMessage") || is_a(&linked, "gameJournalPhoneConversation") || is_a(&linked, "gameJournalPhoneChoiceGroup") {
-                    let contact = sn("MessengerUtils", "FindContactHash", &[A::H(jm), A::H(&linked)]) as i64;
-                    let conversation = sn("MessengerUtils", "FindConversationHash", &[A::H(jm), A::H(&linked)]) as i64;
-                    if let Some(t) = md::threads(true, Some(contact)).into_iter().find(|t| !t.multi || t.conversation_hash == conversation) {
-                        out.push(QuestAction { kind: "message", hash: id, name: t.name.clone(), thread: Some(t), contact });
+                    if let Some(t) = message_thread(jm, &linked) {
+                        out.push(QuestAction { kind: "message", hash: id, name: t.name.clone(), contact: t.hash, thread: Some(t) });
                     }
                 }
             } else if is_a(&child, "gameJournalContainerEntry") {
