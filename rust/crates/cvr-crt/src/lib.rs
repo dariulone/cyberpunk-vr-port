@@ -34,6 +34,24 @@ pub enum Arg {
 }
 /// `snprintf(format, args...)` as the C runtime formats it, into a C string.
 pub fn format(format: &CStr, args: &[Arg]) -> CString {
+    if args.is_empty() {
+        // Never pass a dangling empty-Vec pointer (0x8) as `va_list` to UCRT vsprintf:
+        // collapse escaped `%%` -> `%` and keep any bare `%` verbatim so zero-arg
+        // tooltips / labels can never dereference a missing vararg.
+        let src = format.to_bytes();
+        let mut out = Vec::with_capacity(src.len());
+        let mut i = 0;
+        while i < src.len() {
+            if src[i] == b'%' && i + 1 < src.len() && src[i + 1] == b'%' {
+                out.push(b'%');
+                i += 2;
+            } else {
+                out.push(src[i]);
+                i += 1;
+            }
+        }
+        return CString::new(out).unwrap_or_default();
+    }
     // On x64 a va_list is the 8-byte slots one after another.
     let slots: Vec<u64> = args
         .iter()
@@ -247,6 +265,15 @@ mod tests {
         assert_eq!(s.to_str().unwrap(), "scaleR=1.0500\nfirstSetup=1\nx");
         let long = format(c"%.4f", &[Arg::F(1e300)]);
         assert!(long.to_bytes().len() > 300, "grown past the first buffer");
+        // Zero-arg format must never dereference a dangling va_list (0x8) on bare '%', while collapsing '%%' -> '%'.
+        assert_eq!(
+            format(c"75% and 50% preserve (0% = hard)", &[]).to_str().unwrap(),
+            "75% and 50% preserve (0% = hard)"
+        );
+        assert_eq!(
+            format(c"100%% / 75%% / 50%%", &[]).to_str().unwrap(),
+            "100% / 75% / 50%"
+        );
     }
 }
 

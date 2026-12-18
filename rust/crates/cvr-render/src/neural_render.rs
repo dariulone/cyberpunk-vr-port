@@ -1995,14 +1995,14 @@ pub fn draw_foveated_controls() -> bool {
         s.scale_mode = scale_mode;
         changed = true;
     }
-    ui::tooltip(c"Model resolution inside the NR region. Paired with Linear Ratio Resolve, 75% and 50% preserve full DLSS sharpness while cutting neural GPU cost dramatically.");
+    ui::tooltip(c"Model resolution inside the NR region. Paired with Linear Ratio Resolve, 75%% and 50%% preserve full DLSS sharpness while cutting neural GPU cost dramatically.");
 
     ui::begin_disabled(!fov_on);
     changed |= ui::slider_float(c"NR region width", &mut s.width_percent, 20.0, 100.0, c"%.0f %%");
     changed |= ui::slider_float(c"NR region height", &mut s.height_percent, 20.0, 100.0, c"%.0f %%");
     ui::tooltip(c"Size of the foveated NR region in percent of the eye. Rebuilds 1 second after dragging stops.");
     changed |= ui::slider_float(c"NR edge blend", &mut s.feather_percent, 0.0, 100.0, c"%.0f %%");
-    ui::tooltip(c"Smoothstep fade-in width from interior edges (0% = hard border). Applies immediately.");
+    ui::tooltip(c"Smoothstep fade-in width from interior edges (0%% = hard border). Applies immediately.");
     let mut gaze_on = s.gaze != 0;
     if ui::checkbox(c"Follow eye gaze", &mut gaze_on) {
         s.gaze = i32::from(gaze_on);
@@ -2160,7 +2160,7 @@ pub fn draw_controls() {
         fnr.codec_mode = codec_mode;
         fnr_changed = true;
     }
-    ui::tooltip(c"Ratio Resolve preserves full DLSS sharpness and neon hues even at 75%/50% working scale and 8-bit proxy.");
+    ui::tooltip(c"Ratio Resolve preserves full DLSS sharpness and neon hues even at 75%%/50%% working scale and 8-bit proxy.");
     let mut proxy_fmt = fnr.proxy_format;
     if ui::combo(c"Proxy format", &mut proxy_fmt, &[c"RGBA8 (Fast, 50% VRAM)", c"RGBA16F"]) {
         fnr.proxy_format = proxy_fmt;
