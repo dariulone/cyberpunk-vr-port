@@ -361,6 +361,8 @@ impl Drop for Timed {
 
 /// One view's foveation: its GPU passes, its two private NGX features and what they were made for.
 struct State {
+    /// The engine render-target generation it was built against (device_creation).
+    target_generation: u64,
     gpu: Gpu,
     center: Prepared,
     periphery: Prepared,
@@ -601,6 +603,24 @@ static SLOT_INSTALLED: [AtomicBool; MAX_MODULES] = [const { AtomicBool::new(fals
 static SLOT_ATTEMPT: [AtomicU32; MAX_MODULES] = [const { AtomicU32::new(0) }; MAX_MODULES];
 static ORIGINAL_CREATE: [AtomicUsize; MAX_MODULES] = [const { AtomicUsize::new(0) }; MAX_MODULES];
 static ORIGINAL_RELEASE: [AtomicUsize; MAX_MODULES] = [const { AtomicUsize::new(0) }; MAX_MODULES];
+/// NGX's own ReleaseFeature export per slot: the module check before a deferred release looks at it, never at the
+/// hook's trampoline (MinHook's executable memory belongs to no module, so the check on it always failed and every
+/// retired private feature was leaked with its VRAM).
+static RELEASE_EXPORT: [AtomicUsize; MAX_MODULES] = [const { AtomicUsize::new(0) }; MAX_MODULES];
+fn release_module_address(release: usize) -> usize {
+    if crate::foveated_rr::CyberpunkVR_FoveatedReleaseFix.load(SeqCst) == 0 {
+        return release;
+    }
+    for s in 0..MAX_MODULES {
+        if release != 0 && ORIGINAL_RELEASE[s].load(SeqCst) == release {
+            let export = RELEASE_EXPORT[s].load(SeqCst);
+            if export != 0 {
+                return export;
+            }
+        }
+    }
+    release
+}
 /// Serializes all `NVSDK_NGX_D3D12_{Create,Evaluate,Release}Feature` calls across render & Present threads so
 /// `nvngx_dlss.dll` never suffers concurrent heap/handle corruption during fast travel or settings rebuilds (#16).
 /// Lock order is strictly `CORE -> NGX_LOCK` (never acquire `CORE` while holding `NGX_LOCK`).
@@ -965,6 +985,7 @@ unsafe fn create_state(
         peripheral.height
     ));
     Some(Ref::new(Payload::State(UnsafeCell::new(State {
+        target_generation: crate::device_creation::engine_target_generation(),
         gpu,
         center: c,
         periphery: p,
@@ -1300,7 +1321,13 @@ unsafe fn process(
         Some(r) => {
             // SAFETY: under CORE's lock.
             let s = unsafe { r.state() };
-            let dims_or_cfg_changed = s.render_w != source.render_w
+            let targets_rebuilt = crate::foveated_rr::CyberpunkVR_FoveatedRebuildOnTargets.load(SeqCst) != 0
+                && crate::device_creation::engine_targets_rebuilt_since(s.target_generation);
+            if targets_rebuilt {
+                log("[foveated-native] engine render targets rebuilt: rebuilding the private features (frees the old inputs)\n");
+            }
+            let dims_or_cfg_changed = targets_rebuilt
+                || s.render_w != source.render_w
                 || s.render_h != source.render_h
                 || s.output_w != source.output_w
                 || s.output_h != source.output_h
@@ -1778,6 +1805,7 @@ fn install() {
         }
         let orig_create = ORIGINAL_CREATE[slot].load(SeqCst);
         let orig_release = ORIGINAL_RELEASE[slot].load(SeqCst);
+        RELEASE_EXPORT[slot].store(release, SeqCst);
         let release_fn = if orig_release != 0 { orig_release } else { release };
         let names = [
             c"NVSDK_NGX_D3D12_EvaluateFeature",
@@ -2154,7 +2182,7 @@ pub extern "C" fn cvr_foveated_dlss_tick() {
                     if GetModuleHandleExW(
                         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                             | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                        release as *const u16,
+                        release_module_address(release) as *const u16,
                         &mut module,
                     ) != 0
                     {

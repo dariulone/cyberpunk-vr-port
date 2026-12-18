@@ -785,6 +785,62 @@ pub extern "C" fn cvr_patch_descriptor_heap_size() {
     ));
 }
 
+// ---- the engine's render-target rebuilds (the foveated features' rebuild after a settings apply) ---------------------
+
+/// The engine's large render-target / UAV / depth textures asked for from the game's own code. A settings apply
+/// rebuilds them all (150-230 of them, about 9 GB at 6592x3264) and the foveated private NGX features keep the old
+/// inputs referenced until they are rebuilt themselves (foveated_dlss / foveated_rr). Opening a menu asks for 1-9,
+/// a load 110-340: a generation is a burst of at least ENGINE_TARGET_BURST_MIN, less than a second apart.
+static ENGINE_TARGET_GENERATION: AtomicU64 = AtomicU64::new(0);
+static ENGINE_TARGET_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static ENGINE_TARGET_BURST: AtomicU64 = AtomicU64::new(0);
+const ENGINE_TARGET_BURST_MIN: u64 = 12;
+#[inline(always)]
+fn engine_target_candidate(d: *const D3D12_RESOURCE_DESC) -> bool {
+    // SAFETY: the caller's description or null.
+    let Some(d) = (unsafe { d.as_ref() }) else { return false };
+    d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Width >= 2000
+        && d.Height >= 1500
+        && (d.Flags.0 & 0x7) != 0
+}
+fn note_engine_target(caller: usize) {
+    let exe = exe_base();
+    // SAFETY: the process's own PE headers.
+    let exe_size = unsafe {
+        let dos = exe as *const windows_sys::Win32::System::SystemServices::IMAGE_DOS_HEADER;
+        let nt = (exe + (*dos).e_lfanew as usize)
+            as *const windows_sys::Win32::System::Diagnostics::Debug::IMAGE_NT_HEADERS64;
+        (*nt).OptionalHeader.SizeOfImage as usize
+    };
+    if caller < exe || caller >= exe + exe_size {
+        return;
+    }
+    // SAFETY: a clock read.
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    let last = ENGINE_TARGET_LAST_MS.swap(now, AcqRel);
+    let count = if now.saturating_sub(last) > 1000 {
+        ENGINE_TARGET_BURST.store(1, Release);
+        1
+    } else {
+        ENGINE_TARGET_BURST.fetch_add(1, AcqRel) + 1
+    };
+    if count == ENGINE_TARGET_BURST_MIN {
+        ENGINE_TARGET_GENERATION.fetch_add(1, Release);
+        log("[foveated] engine render targets rebuilt (a settings apply or a load)");
+    }
+}
+/// The engine's render targets were rebuilt since `generation` and the rebuild has been quiet for a second.
+pub fn engine_targets_rebuilt_since(generation: u64) -> bool {
+    // SAFETY: a clock read.
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    ENGINE_TARGET_GENERATION.load(Acquire) != generation
+        && now.saturating_sub(ENGINE_TARGET_LAST_MS.load(Acquire)) >= 1000
+}
+pub fn engine_target_generation() -> u64 {
+    ENGINE_TARGET_GENERATION.load(Acquire)
+}
+
 // ---- the hooks --------------------------------------------------------------------------------------------------------
 
 type CreateDescriptorHeapFn = unsafe extern "system" fn(
@@ -1221,6 +1277,9 @@ unsafe extern "system" fn create_committed_resource(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    if engine_target_candidate(d) {
+        note_engine_target(return_address());
+    }
     // The caller's stack frame and the creation clock only for the diagnostics' counters and the census.
     let timed = diagnostics();
     let caller = if timed || crate::resource_census::enabled() { return_address() } else { 0 };
@@ -1284,6 +1343,9 @@ unsafe extern "system" fn create_committed_resource1(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    if engine_target_candidate(desc) {
+        note_engine_target(return_address());
+    }
     // The caller's stack frame and the creation clock only for the diagnostics' counters and the census.
     let timed = diagnostics();
     let caller = if timed || crate::resource_census::enabled() { return_address() } else { 0 };
@@ -1346,6 +1408,9 @@ unsafe extern "system" fn create_placed_resource(
     riid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    if engine_target_candidate(d) {
+        note_engine_target(return_address());
+    }
     // The caller's stack frame and the creation clock only for the diagnostics' counters and the census.
     let timed = diagnostics();
     let caller = if timed || crate::resource_census::enabled() { return_address() } else { 0 };

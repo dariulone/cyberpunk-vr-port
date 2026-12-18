@@ -336,6 +336,8 @@ pub fn note_rr_active() {
 }
 
 struct State {
+    /// The engine render-target generation it was built against (device_creation).
+    target_generation: u64,
     gpu: RrGpu,
     device_raw: usize,
     handles: [*mut c_void; 2],
@@ -639,6 +641,30 @@ static SLOT_ATTEMPT: [AtomicU32; MAX_MODULES] = [const { AtomicU32::new(0) }; MA
 static SLOT_INSTALLED: [AtomicBool; MAX_MODULES] = [const { AtomicBool::new(false) }; MAX_MODULES];
 static ORIGINAL_CREATE: [AtomicUsize; MAX_MODULES] = [const { AtomicUsize::new(0) }; MAX_MODULES];
 static ORIGINAL_RELEASE: [AtomicUsize; MAX_MODULES] = [const { AtomicUsize::new(0) }; MAX_MODULES];
+/// NGX's own ReleaseFeature export per slot: the module check before a deferred release looks at it, never at the
+/// hook's trampoline (MinHook's executable memory belongs to no module, so the check on it always failed and every
+/// retired private feature was leaked with its VRAM).
+static RELEASE_EXPORT: [AtomicUsize; MAX_MODULES] = [const { AtomicUsize::new(0) }; MAX_MODULES];
+/// 1: the private features are rebuilt once the engine has rebuilt its render targets (a settings apply); 0: off.
+#[no_mangle]
+pub static CyberpunkVR_FoveatedRebuildOnTargets: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+/// 1: retired private features are released (the module check on NGX's export); 0: as upstream (never). Live, dev.
+#[no_mangle]
+pub static CyberpunkVR_FoveatedReleaseFix: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+fn release_module_address(release: usize) -> usize {
+    if CyberpunkVR_FoveatedReleaseFix.load(SeqCst) == 0 {
+        return release;
+    }
+    for s in 0..MAX_MODULES {
+        if release != 0 && ORIGINAL_RELEASE[s].load(SeqCst) == release {
+            let export = RELEASE_EXPORT[s].load(SeqCst);
+            if export != 0 {
+                return export;
+            }
+        }
+    }
+    release
+}
 /// Per route: [original_evaluate, original_create, release_fn, target_addr].
 static ROUTES: [[AtomicUsize; 4]; MAX_MODULES * 2] = [const { [const { AtomicUsize::new(0) }; 4] }; MAX_MODULES * 2];
 
@@ -965,6 +991,7 @@ unsafe fn create_state(
         periph_upscale as u32
     ));
     Some(Ref::new(Payload::State(UnsafeCell::new(State {
+        target_generation: crate::device_creation::engine_target_generation(),
         gpu,
         device_raw,
         handles: [core::ptr::null_mut(); 2],
@@ -1302,7 +1329,13 @@ unsafe fn process(
         None => true,
         Some(r) => {
             let s = unsafe { r.state() };
-            let dims_or_cfg_changed = (device_raw != 0 && s.device_raw != device_raw)
+            let targets_rebuilt = CyberpunkVR_FoveatedRebuildOnTargets.load(SeqCst) != 0
+                && crate::device_creation::engine_targets_rebuilt_since(s.target_generation);
+            if targets_rebuilt {
+                log("[foveated-rr] engine render targets rebuilt: rebuilding the private features (frees the old inputs)\n");
+            }
+            let dims_or_cfg_changed = targets_rebuilt
+                || (device_raw != 0 && s.device_raw != device_raw)
                 || s.render_w != source.render_w
                 || s.render_h != source.render_h
                 || s.output_w != source.output_w
@@ -1749,6 +1782,7 @@ fn install() {
         }
         let orig_create = ORIGINAL_CREATE[slot].load(SeqCst);
         let orig_release = ORIGINAL_RELEASE[slot].load(SeqCst);
+        RELEASE_EXPORT[slot].store(release, SeqCst);
         let release_fn = if orig_release != 0 { orig_release } else { release };
         let names = [
             c"NVSDK_NGX_D3D12_EvaluateFeature",
@@ -1950,7 +1984,7 @@ pub fn tick() {
                 unsafe {
                     if GetModuleHandleExW(
                         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                        release as *const u16,
+                        release_module_address(release) as *const u16,
                         &mut module,
                     ) != 0
                     {
