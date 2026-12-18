@@ -10,6 +10,8 @@ via the shared 3312-byte (3300 B DXIL) gCommonConstants / %SHARED (cb6) extended
 Note: rgs_shadow_main (500440b491ec2e35 / b1437e17a2ee831f) is intentionally NOT patched — skipping
 primary/secondary RT shadow traces or capping sun-shadow TMax returns unoccluded light and creates
 visible sunlit cutout rings in shaded outdoor/plaza scenes (caught in multi-scene sweep on ManualSave-4/5).
+The LOCAL-light shadow RayGen 9487cc6fab9a6e76 is patched by shadow_checker_shaders.py (off unless
+xr_shadow_checker is set): skipped pixels are not left unoccluded but rebuilt by the pass-1 filter below.
 
 All 6 shaders bind the exact same 3300-byte DXIL RaytracingCommonConstants at cb6 (uploaded as 3312 B / 0xCF0
 by CbUpload; 256B page = 3328 B). We extend cb6 to 3328 B and read live per-eye foveation parameters from cb6[207]:
@@ -51,6 +53,7 @@ CACHE_SHADERS = {
     '2a1c588e63d2a5d2': (11355157, 12104),
     '3ed0bd4a1957e0cc': (546613, 3652),
     '652db2d6618650db': (8070606, 5960),
+    '9487cc6fab9a6e76': (15146320, 14708),  # rgs_shadow_main, local lights (shadow_checker_shaders.py)
 }
 
 
@@ -438,6 +441,7 @@ def load_raw(h: str, args: argparse.Namespace, cache_bytes: bytes | None) -> byt
 
 
 def main() -> int:
+    import shadow_checker_shaders as shadow_checker  # foveated RT local shadows (xr_shadow_checker)
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         '--cache',
@@ -461,9 +465,10 @@ def main() -> int:
         '8c19771b034a6916': patch_rgs_reflection_opaque_b,
         '64a1074be946ecf9': patch_rgs_reflection_transparent,
         '2a1c588e63d2a5d2': patch_rgs_diffuse,
+        '9487cc6fab9a6e76': shadow_checker.patch_raygen,
     }
     cs_patchers = {
-        '3ed0bd4a1957e0cc': patch_local_shadow_pass1,
+        '3ed0bd4a1957e0cc': lambda ir: shadow_checker.patch_pass1(patch_local_shadow_pass1(ir)),
         '652db2d6618650db': patch_local_shadow_pass2,
     }
 

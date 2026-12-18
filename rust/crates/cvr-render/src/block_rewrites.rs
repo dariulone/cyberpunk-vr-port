@@ -489,8 +489,14 @@ pub fn rt_filter_foveation_active() -> bool {
         RT_FILTER_FOVEATION_EVER.load(Ordering::Relaxed)
     }
 }
+/// Foveated RT local shadows (`xr_shadow_checker`, tools/asym_tests/shadow_checker_shaders.py): sent to the local
+/// shadow RayGen twin 9487cc6fab9a6e76 and the pass-1 filter twin in gCommonConstants[207].w. Bits 0..15 = radius in
+/// thousandths of the eye's half-diagonal (0 = off), bit 17 = 1 in 4 instead of 1 in 2, bit 18 = centre on the gaze.
+#[no_mangle]
+pub static CyberpunkVR_ShadowCheckerRadius: AtomicU32 = AtomicU32::new(0);
+
 pub fn rt_trace_foveation_active() -> bool {
-    if CyberpunkVR_FoveatedRtTraceMode.load(Ordering::Relaxed) != 0 {
+    if CyberpunkVR_FoveatedRtTraceMode.load(Ordering::Relaxed) != 0 || CyberpunkVR_ShadowCheckerRadius.load(Ordering::Relaxed) != 0 {
         RT_TRACE_FOVEATION_EVER.store(true, Ordering::Relaxed);
         true
     } else {
@@ -1074,6 +1080,8 @@ pub unsafe fn rt_trace_foveation_write(
         radii,
     );
     if ship == RT_COMMON_FOVEATED_BYTES {
+        let radius = CyberpunkVR_ShadowCheckerRadius.load(Ordering::Relaxed);
+        put_u32(buf, 207 * 16 + 12, radius);
         CyberpunkVR_DebugFoveatedRtTraceUploads.fetch_add(1, Ordering::Relaxed);
         Some(ship)
     } else {

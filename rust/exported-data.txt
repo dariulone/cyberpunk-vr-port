@@ -2783,3 +2783,4 @@ CyberpunkVR_DebugFoveatedRtTraceUploads
 CyberpunkVR_FoveatedRrEnable
 CyberpunkVR_FoveatedRrCropProj
 CyberpunkVR_FoveatedRrPeriphUpscale
+CyberpunkVR_ShadowCheckerRadius

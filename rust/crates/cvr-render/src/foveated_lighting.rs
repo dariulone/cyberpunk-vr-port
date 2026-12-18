@@ -210,6 +210,10 @@ pub unsafe fn parse_setting(line: *const c_char) -> bool {
         } else if scan(line, c"xr_foveated_rt_tighten = %d", &[ptr(&mut number)]) == 1 {
             s.rt_tighten_override = Some(number);
             true
+        } else if scan(line, c"xr_shadow_checker = %d", &[ptr(&mut number)]) == 1 {
+            // Foveated RT local shadows (block_rewrites::CyberpunkVR_ShadowCheckerRadius), applied at once.
+            crate::block_rewrites::CyberpunkVR_ShadowCheckerRadius.store(number.max(0) as u32, Ordering::Relaxed);
+            return true;
         } else {
             false
         }
@@ -245,6 +249,11 @@ pub fn settings_text(s: Settings) -> std::ffi::CString {
         if let Some(v) = val {
             let _ = writeln!(out, "{key}={v}");
         }
+    }
+    // Written only when on, like the per-pass overrides, so an untouched ini stays as it was.
+    let checker = crate::block_rewrites::CyberpunkVR_ShadowCheckerRadius.load(Ordering::Relaxed);
+    if checker != 0 {
+        let _ = writeln!(out, "xr_shadow_checker={checker}");
     }
     std::ffi::CString::new(out).unwrap_or_default()
 }
@@ -406,6 +415,19 @@ mod tests {
             text,
             "xr_foveated_lighting=2\nxr_foveated_ao=2\nxr_foveated_ssr=3\nxr_foveated_lights_vrs=2\nxr_foveated_light_buffers=1\nxr_foveated_fog=2\nxr_foveated_rt_filter=1\nxr_foveated_rt_trace=2\nxr_foveated_rt_tighten=0\n"
         );
+
+        // xr_shadow_checker: applied at once, written only while on.
+        unsafe {
+            assert!(parse_setting(c"xr_shadow_checker = 393516".as_ptr()));
+        }
+        assert_eq!(crate::block_rewrites::CyberpunkVR_ShadowCheckerRadius.load(Ordering::Relaxed), 393516);
+        assert!(crate::block_rewrites::rt_trace_foveation_active());
+        assert!(settings_text(cur).into_string().unwrap().ends_with("xr_shadow_checker=393516\n"));
+        unsafe {
+            assert!(parse_setting(c"xr_shadow_checker=0".as_ptr()));
+        }
+        assert_eq!(crate::block_rewrites::CyberpunkVR_ShadowCheckerRadius.load(Ordering::Relaxed), 0);
+        assert!(!settings_text(cur).into_string().unwrap().contains("xr_shadow_checker"));
 
         // Aborted poll (clear_pending) must leave current settings and live atomics untouched.
         seed_pending();
