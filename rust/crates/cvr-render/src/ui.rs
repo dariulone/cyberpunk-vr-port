@@ -288,6 +288,18 @@ pub fn pop_id() {
         imgui::pop_id()
     }
 }
+/// End of a collapsible section in `ui_rec` (no-op in ImGui) so folding a header never swallows unrelated controls.
+pub fn rec_section_end() {
+    if recording() {
+        ui_rec::section_end();
+    }
+}
+/// Column split hint for the wide 2-column in-world VR Settings view (no-op in ImGui).
+pub fn rec_column_break() {
+    if recording() {
+        ui_rec::column_break();
+    }
+}
 
 // ---- UI:: for the C++ half's own callers (src/Overlay/UiRec.cpp forwards; Fbt/Game/Menu.cpp) ----------------------
 

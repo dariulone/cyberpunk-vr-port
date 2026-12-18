@@ -159,7 +159,9 @@ fn input_button_reset(call: &mut Call) {
 }
 // ---- Finisher
 fn workspot_changed(call: &mut Call) {
-    let finisher = rt::call(&call.this(), "GetIsInWorkspotFinisher", &[]).is_some_and(|o| Val::of(&o).bool());
+    let this = call.this();
+    let finisher = rt::call(&this, "GetIsInWorkspotFinisher", &[]).is_some_and(|o| Val::of(&o).bool())
+        || rt::call(&this, "GetIsInFastFinisher", &[]).is_some_and(|o| Val::of(&o).bool());
     rt::global_call("SetVRFinisherActive", &[A::B(finisher)]);
 }
 // ---- WorldMap
@@ -250,8 +252,22 @@ fn hit_data(call: &mut Call) {
         0
     };
     if kind != 0 {
-        let hands = super::melee::guard_hands(&target);
-        rt::global_call("VRHapticEvent", &[A::N(f64::from(kind)), A::N(f64::from(hands))]);
+        if kind == 12 || kind == 13 {
+            cvr_rig::vrik::melee_slot_lock::notify_bullet_block();
+        }
+        // Avoid double-firing haptics and VR perk guard counters when Blade Protocol already handled this hit.
+        if !super::blade_protocol::parry::recently_handled_guard_hit() {
+            let hands = super::melee::guard_hands(&target);
+            rt::global_call("VRHapticEvent", &[A::N(f64::from(kind)), A::N(f64::from(hands))]);
+            super::vr_perks::notify_player_guard_hit(kind, hands);
+        }
+    }
+}
+/// PlayerPuppet.PushDeflectEvent(isBulletDeflect): allow CP2077's `MeleeBulletDeflect` animation on the held blade
+/// slot ONLY when deflecting/blocking bullets (`isBulletDeflect == true`), never on ordinary melee blocks.
+fn push_deflect_event(call: &mut Call) {
+    if call.arg_bool(0) {
+        cvr_rig::vrik::melee_slot_lock::notify_bullet_block();
     }
 }
 // ---- DualWield
@@ -562,6 +578,26 @@ fn main_menu_closed(_call: &mut Call) {
 }
 
 // ---- Menu
+/// The HUD hold and the SMS shortcut both queue a UsePhoneRequest. Leave calls and restriction notices to the game.
+fn use_phone(call: &mut Call) {
+    if !cvr_xr::events::session_running() {
+        return;
+    }
+    let phone = call.this();
+    let Some(phase) = rt::field(&phone, "m_LastCallInformation").and_then(|v| v.f("callPhase")).and_then(|v| v.num()) else { return };
+    if phase == rt::enum_value("questPhoneCallPhase", "IncomingCall")
+        || rt::num(&phone, "IsPhoneOpened", &[]) != Some(0.0)
+        || rt::num(&phone, "IsPhoneEnabled", &[]) != Some(1.0)
+        || rt::field(&phone, "m_ContactsOpen").is_none_or(|v| v.bool())
+    {
+        return;
+    }
+    let request = call.arg_handle(0);
+    let Some(message) = rt::field(&request, "MessageToOpen") else { return };
+    if super::menu_main::open_phone(&message.handle()) {
+        call.skip();
+    }
+}
 /// PlayerPuppet.OnDetach: the journal watch stops listening; the player's fields Rust keeps (the launcher's flags, the
 /// holster's intent) go with it.
 fn journal_watch_detach(call: &mut Call) {
@@ -597,6 +633,7 @@ pub(super) fn install_all() {
         ("DefaultTransition", "IsDisplayingInputHintBlocked", Kind::Override, hint_blocked),
         ("SettingsSelectorControllerListName", "ChangeValue", Kind::Override, settings_change_value),
         ("DamageSystem", "ModifyHitData", Kind::After, hit_data),
+        ("PlayerPuppet", "PushDeflectEvent", Kind::Before, push_deflect_event),
         ("ValentinosFrenzyInitDecisions", "OnAttach", Kind::After, frenzy_attach),
         ("ValentinosFrenzyInitDecisions", "OnAction", Kind::After, frenzy_action),
         ("ValentinosFrenzyInitDecisions", "EnterCondition", Kind::Override, frenzy_enter),
@@ -617,12 +654,14 @@ pub(super) fn install_all() {
         ("ZoomTransition", "SendZoomAnimFeatureData", Kind::Override, zoom_feature),
         ("SingleplayerMenuGameController", "OnInitialize", Kind::After, main_menu_shown),
         ("SingleplayerMenuGameController", "OnUninitialize", Kind::Before, main_menu_closed),
+        ("PhoneSystem", "OnUsePhone", Kind::Override, use_phone),
         ("PlayerPuppet", "OnDetach", Kind::Before, journal_watch_detach),
     ];
     hooks.extend_from_slice(&super::scanner_hud::HOOKS);
     hooks.extend_from_slice(&super::smoke::HOOKS);
     hooks.extend_from_slice(&super::no_anims::HOOKS);
     hooks.extend_from_slice(&super::aim_threat::HOOKS);
+    hooks.extend_from_slice(&super::camera_assist_guard::HOOKS);
     hooks.extend_from_slice(&super::left_handed::HOOKS);
     hooks.extend_from_slice(&super::melee::HOOKS);
     hooks.extend_from_slice(&super::blade::HOOKS);
@@ -632,6 +671,9 @@ pub(super) fn install_all() {
     hooks.extend_from_slice(&super::workspot::HOOKS);
     hooks.extend_from_slice(&super::wilson_range::HOOKS);
     hooks.extend_from_slice(&super::shooting_range::HOOKS);
+    hooks.extend_from_slice(&super::vr_perks::HOOKS);
+    hooks.extend_from_slice(&super::blade_protocol::HOOKS);
+    hooks.extend_from_slice(&super::blade_protocol::EXTRA_HOOKS);
     // a deferred one (NightCoop wraps it later: coop_gate.rs) counts as placed; it goes in from coop_gate::tick
     let mut ok = hooks
         .iter()
@@ -641,6 +683,8 @@ pub(super) fn install_all() {
         .iter()
         .chain(super::melee_throw::STATIC_HOOKS.iter())
         .chain(super::shooting_range::STATIC_HOOKS.iter())
+        .chain(super::vr_perks::STATIC_HOOKS.iter())
+        .chain(super::blade_protocol::STATIC_HOOKS.iter())
         .copied()
         .collect();
     ok += statics.iter().filter(|(class, name, kind, hook)| crate::script_hooks::install_static_inner(class, name, *kind, *hook)).count();

@@ -855,17 +855,13 @@ pub static mut CyberpunkVR_DebugCascadeDrawsSideX: u64 = 0;
 /// (committed) resource for every texture over 256 x 256 texels (sub_1438F3040: w*h*d <= 0x10000) and every buffer
 /// over 256 KB (sub_1438E7720: size-1 <= 0x3FFFF). Streaming creates them as the head turns: ~7 a frame in fast yaw,
 /// ~3 ms of runtime/driver time EACH (CyberpunkVR_CreationCounts[12]), against ~0.13 ms for a placed one.
-/// CyberpunkVR_StreamingPlaced=1 (default; 0 restores the engine's limits) raises both limits (16 M texels, 32 MB) so
-/// they are placed into D3D12MA's blocks. Measured (docs/vr-render-optimization-20261104.md, "Resource creation"):
-/// committed creations a 6 s fast-yaw window 1,970-3,270 -> 36-45, process CPU -4.6 ms a frame (ETW), video memory
-/// ~0.15 GB lower, the GPU and the stereo pictures unchanged;
-/// the allocator still makes anything over half a block committed itself, and render-target / depth / UAV
-/// textures stay committed (their own flag test, untouched). Only the compare's immediate changes -- a stale or
-/// half-written value is still a valid threshold -- and the original bytes are checked first.
-/// on by default (measured, above)
+/// CyberpunkVR_StreamingPlaced:
+///   0 = Vanilla (engine 256 x 256 texels / 256 KB buffer committed limits)
+///   1 = D3D12MA 64 MB block threshold patch (legacy; pins 64 MB blocks over long sessions)
+///   2 = StreamingHeapCache 1-to-1 ID3D12Heap TTL recycler (default, min=256 KB, cap=128 MB, ttl=6 s)
 #[no_mangle]
-pub static mut CyberpunkVR_StreamingPlaced: i32 = 1;
-/// 1 applied, 2 restored, 0xFFFFFFFF bytes differ
+pub static mut CyberpunkVR_StreamingPlaced: i32 = 2;
+/// 1 D3D12MA applied, 2 vanilla restored, 3 StreamingHeapCache active, 0xFFFFFFFF bytes/hooks failed
 #[no_mangle]
 pub static mut CyberpunkVR_StreamingPlacedState: u32 = 0;
 /// CyberpunkVR_CreationStacks=1: every committed / placed creation is keyed by the first exe frames of its call

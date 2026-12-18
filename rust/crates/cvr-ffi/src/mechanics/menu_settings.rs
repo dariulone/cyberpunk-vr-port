@@ -6,8 +6,8 @@ use super::lobby_spawn::{native, native_string, Str};
 use super::menu_locale as loc;
 use crate::script_call::Value;
 
-pub(super) const PAGES: [&str; 7] = ["GENERAL", "FRAMEGEN", "HUD", "CONTROLS", "STEREO", "AVATAR", "OVERLAY"];
-const PAGES_RU: [&str; 7] = ["ОБЩИЕ", "ГЕН. КАДРОВ", "HUD", "УПРАВЛЕНИЕ", "СТЕРЕО", "АВАТАР", "ОВЕРЛЕЙ"];
+pub(super) const PAGES: [&str; 10] = ["CONTROLS", "DRIVING", "BODY", "HANDS", "HUD", "DISPLAY", "FOVEATED", "FRAMEGEN", "BINDINGS", "ADVANCED"];
+const PAGES_RU: [&str; 10] = ["УПРАВЛЕНИЕ", "ВОЖДЕНИЕ", "ТЕЛО", "РУКИ", "HUD", "ЭКРАН", "ФОВЕАЦИЯ", "ГЕН. КАДРОВ", "КНОПКИ", "ОТЛАДКА"];
 
 #[derive(Clone, Debug)]
 pub(super) struct Item {
@@ -85,9 +85,21 @@ pub(super) fn options(f: &Item) -> Vec<String> {
     f.text.split('\u{1d}').map(str::to_string).collect()
 }
 /// D.visible: the items shown -- those under a folded header skipped.
+/// `E` marks the explicit end of a section (clears fold without rendering); `M` marks a column break (clears fold).
 pub(super) fn visible<'a>(items: &'a [Item], is_open: &dyn Fn(&Item) -> bool) -> Vec<&'a Item> {
     let (mut out, mut fold): (Vec<&Item>, Option<f64>) = (Vec::new(), None);
     for f in items {
+        if f.kind == "E" {
+            if fold.is_some_and(|fo| f.indent <= fo) {
+                fold = None;
+            }
+            continue;
+        }
+        if f.kind == "M" {
+            fold = None;
+            out.push(f);
+            continue;
+        }
         if fold.is_some_and(|fo| f.kind == "H" && f.indent <= fo) {
             fold = None;
         }

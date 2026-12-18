@@ -298,6 +298,10 @@ tools/mirror/*
 # Builds docs/controls/icons (the README's control icons) from Kenney's Input Prompts pack.
 !tools/controls_icons/
 !tools/controls_icons/*.py
+# C++ door touch pose baker (tools/vr_lobby_assets/make_door_panel.py & patch_door_assets.py build the assets).
+!tools/door_pose_generator/
+tools/door_pose_generator/*
+!tools/door_pose_generator/*.cpp
 
 # The packed archive: 100+ MB, over GitHub's file size limit. Its files come back out of it with WolvenKit, and the
 # release package (scripts/build_dist.ps1) takes it from mods/archive on disk.

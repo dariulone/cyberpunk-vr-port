@@ -311,13 +311,21 @@ fn address_is_readable(a: usize, bytes: usize) -> bool {
     a + bytes <= mbi.BaseAddress as usize + mbi.RegionSize
 }
 
-/// cname_hash("cameraComponent").
+/// Component name hashes accepted as a taken-over camera lens (`cameraComponent` preferred; vehicle cameras
+/// for Carhacker `Take Control` remote-driven cars).
 fn cam_comp_hash() -> u64 {
     crate::vrcam_config::cname_hash(b"cameraComponent")
 }
 
-/// BindLensFromEntity: the component named `cameraComponent` whose owner is the entity the script named, from the
-/// entity's own component list (entity+0xA0 entries of (instance, refcount), +0xA8 capacity, +0xAC size).
+fn is_vehicle_cam_hash(h: u64) -> bool {
+    h == crate::vrcam_config::cname_hash(b"vehicleCameraComponent")
+        || h == crate::vrcam_config::cname_hash(b"fppCamera")
+        || h == crate::vrcam_config::cname_hash(b"tppCamera")
+        || h == crate::vrcam_config::cname_hash(b"camera")
+}
+
+/// BindLensFromEntity: the component named `cameraComponent` (or vehicle camera fallback for Carhacker Take Control)
+/// whose owner is the entity the script named, from the entity's own component list.
 #[no_mangle]
 pub extern "C" fn cvr_bind_lens_from_entity(entity: usize) -> usize {
     let rt = rt();
@@ -332,6 +340,9 @@ pub extern "C" fn cvr_bind_lens_from_entity(entity: usize) -> usize {
         return 0;
     };
     count = count.min(cap).min(512); // a size past the capacity is a bad read, not a long list
+    let primary_hash = cam_comp_hash();
+    let mut fallback_comp: usize = 0;
+    let mut chosen: usize = 0;
     for i in 0..count {
         let slot = entries as usize + i as usize * 0x10;
         if !address_is_readable(slot, 0x10) {
@@ -345,12 +356,22 @@ pub extern "C" fn cvr_bind_lens_from_entity(entity: usize) -> usize {
         if !address_is_readable(c, 0x100) {
             continue;
         }
-        if code::read::<u64>(c + 0x40) != Some(cam_comp_hash()) {
+        let Some(name_hash) = code::read::<u64>(c + 0x40) else {
             continue;
-        }
+        };
         if code::read::<u64>(c + 0x50).map(|o| o as usize) != Some(entity) {
             continue;
         }
+        if name_hash == primary_hash {
+            chosen = c;
+            break;
+        }
+        if fallback_comp == 0 && is_vehicle_cam_hash(name_hash) {
+            fallback_comp = c;
+        }
+    }
+    let c = if chosen != 0 { chosen } else { fallback_comp };
+    if c != 0 {
         r(rt.lens_comp).store(c, Release);
         let mut p = [0i32; 3];
         for (k, v) in p.iter_mut().enumerate() {

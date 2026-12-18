@@ -151,6 +151,57 @@ unsafe fn queue(row: i32, hand_mask: i32, mul: f32) {
     CyberpunkVR_HapticStats[4] = row;
 }
 
+/// Play a custom 3-segment haptic envelope directly from Rust (`hand_mask`: 1=left, 2=right, 3=both).
+/// Each segment is `(amplitude 0..1, duration_ms 0..500)`. Respects `CyberpunkVR_Haptics`, `CyberpunkVR_HapticScale`,
+/// and envelope priority so low-priority charge ramps never stomp shots or melee hits.
+pub fn play_envelope(hand_mask: i32, priority: i32, segs: [(f32, f32); 3]) {
+    // SAFETY: reads haptics exports and writes STATE under its mutex.
+    unsafe {
+        if CyberpunkVR_Haptics == 0 || hand_mask == 0 {
+            return;
+        }
+        let s_gain = scale();
+        if s_gain <= 0.0 {
+            return;
+        }
+        let now = clock_qpc();
+        let mut s = state();
+        for h in 0..2usize {
+            if hand_mask & (if h == 0 { LEFT } else { RIGHT }) == 0 {
+                continue;
+            }
+            let e = &mut s.hand[h];
+            if now < e.done && e.priority > priority {
+                continue;
+            }
+            let mut n = ENVELOPE0;
+            let mut t = now;
+            for seg in 0..SEGS {
+                let (amp, ms) = segs[seg];
+                let ms = clamp(ms, 0.0, 500.0);
+                n.amp[seg] = clamp(amp * s_gain, 0.0, 1.0);
+                n.start[seg] = t;
+                n.end[seg] = t + ms_to_qpc(ms);
+                t = n.end[seg];
+            }
+            n.next = 0;
+            n.priority = priority;
+            n.row = -1;
+            n.done = t;
+            *e = n;
+        }
+    }
+}
+
+/// Low-priority single-pulse helper safe to call every tick (e.g. Tech charge ramp, In Charge hold buzz)
+/// without overriding higher-priority shot/impact envelopes.
+pub fn play_continuous(hand_mask: i32, amplitude: f32, duration_ms: f32) {
+    if amplitude <= 0.005 || duration_ms <= 0.5 {
+        return;
+    }
+    play_envelope(hand_mask, 1, [(amplitude, duration_ms), (0.0, 0.0), (0.0, 0.0)]);
+}
+
 /// One pulse on one hand (0 left, 1 right), merged with one already pending.
 ///
 /// # Safety

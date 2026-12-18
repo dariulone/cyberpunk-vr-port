@@ -162,9 +162,37 @@ const TIP: f32 = 0.024;
 static BLINK: AtomicU32 = AtomicU32::new(0);
 static BLINK_UPDATED: AtomicU64 = AtomicU64::new(0);
 static CAPTURE: AtomicBool = AtomicBool::new(false);
+static MENU_SCROLL_CAPTURE: AtomicBool = AtomicBool::new(false);
+static MENU_SCROLL_Y: AtomicU32 = AtomicU32::new(0);
+static MENU_BACK_COUNT: AtomicU32 = AtomicU32::new(0);
 static MAP_STICK_CAPTURE: AtomicBool = AtomicBool::new(false);
 static MAP_STICKS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static MAP_GRIPS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+pub fn set_menu_scroll_capture(on: bool) {
+    MENU_SCROLL_CAPTURE.store(on, Relaxed);
+    if !on {
+        MENU_SCROLL_Y.store(0, Relaxed);
+    }
+}
+pub(super) fn menu_scroll_capture() -> bool {
+    MENU_SCROLL_CAPTURE.load(Relaxed)
+}
+pub(super) fn publish_menu_scroll_y(y: f32) {
+    MENU_SCROLL_Y.store(y.to_bits(), Relaxed);
+}
+pub fn menu_scroll_y() -> f32 {
+    if !MENU_SCROLL_CAPTURE.load(Relaxed) {
+        return 0.0;
+    }
+    f32::from_bits(MENU_SCROLL_Y.load(Relaxed))
+}
+pub(super) fn note_menu_back_pressed() {
+    MENU_BACK_COUNT.fetch_add(1, Relaxed);
+}
+pub fn menu_back_count() -> u32 {
+    MENU_BACK_COUNT.load(Relaxed)
+}
 
 pub fn set_map_stick_capture(on: bool) {
     MAP_STICK_CAPTURE.store(on, Relaxed);

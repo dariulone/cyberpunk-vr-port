@@ -12,6 +12,7 @@ pub mod gestures;
 pub mod ladder;
 pub mod ladder_climb;
 pub mod math;
+pub mod melee_slot;
 pub mod menu_swipe;
 pub mod pose;
 pub mod printf;

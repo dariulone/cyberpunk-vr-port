@@ -320,6 +320,28 @@ impl Library {
         self.made.insert(hash, p.clone());
         p
     }
+    /// Non-blocking cache lookup: `Some(Some(p))` ready, `Some(None)` known-absent/failed, `None` not built yet.
+    pub fn part_cached(&self, hash: u64) -> Option<Option<Arc<Part>>> {
+        if let Some(p) = self.made.get(&hash) {
+            return Some(p.clone());
+        }
+        if !self.at.contains_key(&hash) {
+            return Some(None);
+        }
+        None
+    }
+    /// Raw record slice cloned for off-thread `Part::parse` without holding any lock during BVH construction.
+    pub fn record_bytes(&self, hash: u64) -> Option<Vec<u8>> {
+        self.at.get(&hash).map(|&(o, l)| self.bytes[o..o + l].to_vec())
+    }
+    /// Build a `Part` from raw record bytes (pure CPU, safe on any background worker thread).
+    pub fn parse_record(bytes: &[u8]) -> Option<Arc<Part>> {
+        Part::parse(bytes).map(Arc::new)
+    }
+    /// Store a background-built `Part` into the library cache.
+    pub fn insert_built(&mut self, hash: u64, part: Option<Arc<Part>>) {
+        self.made.insert(hash, part);
+    }
     pub fn len(&self) -> usize {
         self.at.len()
     }

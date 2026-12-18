@@ -37,7 +37,7 @@ fn process_pipeline(call: &mut Call) {
         return;
     }
     // CVR_MELEE_TRACE=1: why a VR melee hit left the pipeline
-    let tracing = std::env::var("CVR_MELEE_TRACE").is_ok_and(|v| v == "1");
+    let tracing = super::super::melee::melee_trace_on();
     let why = |what: &str| {
         if tracing {
             cvr_host::log!("[melee-trace] pipeline: {what}
@@ -45,6 +45,10 @@ fn process_pipeline(call: &mut Call) {
         }
     };
     let blade = r::o(&data, "GetAttackDefinition", &[]);
+    if super::super::blade_protocol::filter_process_pipeline(&hit, &blade) {
+        call.skip();
+        return;
+    }
     if blade.is_null() {
         return;
     }
@@ -53,13 +57,14 @@ fn process_pipeline(call: &mut Call) {
     let count = shapes.as_ref().map_or(0, |v| v.len());
     let target = hit_target(&hit);
     if let Some(contact) = attack_target(&blade).filter(|t| *t != 0) {
-        if projection(&hit) || target.is_null() || eid(&target) != contact {
+        let cleave_ok = super::super::vr_perks::monowire_cleave_active() && impact.is_none();
+        if projection(&hit) || target.is_null() || (!cleave_ok && eid(&target) != contact) {
             why("not the swing's person (or a projection)");
             call.skip();
             return;
         }
         if impact.is_none() {
-            if count == 0 || !claim_contact(&blade) {
+            if count == 0 || (!cleave_ok && !claim_contact(&blade)) {
                 why(&format!("a contact hit with {count} shape(s), claimed before: skipped"));
                 call.skip();
             } else {
@@ -306,14 +311,27 @@ fn dismember_noted(call: &mut Call) {
 }
 /// VrPhysicalMeleeReaction.SeverityCap: a confirmed controller hit's highest reaction -- a seated blade's twitch (0),
 /// an ordinary light combo stroke's stock impact (1); -1 to leave the stock selection alone.
-fn severity_cap(hit: &Handle, npc: &Handle) -> i32 {
-    if hit.is_null() || npc.is_null() || hit_target(hit).instance != npc.instance || projection(hit) {
-        return -1;
+/// Unified VR melee hit reaction policy across ALL melee weapons (blades, clubs, hammers, knives, Mantis Blades,
+/// Monowire, Gorilla Arms, Fists):
+/// - Ordinary swings (`< 7.0 m/s`) route to native `animHitReactionType::Twitch` (0: in-place flinch, zero step-back).
+/// - Very fast swings (`>= 7.0 m/s`), block/parry counterattacks (`DeflectAttack` / `BlockAttack`), and `QuickMelee`
+///   keep full native `Impact` / `Stagger` / `Knockdown` (`-1`).
+pub(super) fn melee_reaction_cap(is_counter: bool, is_quick_melee: bool, speed: f64) -> i32 {
+    if !is_counter && !is_quick_melee && speed < melee::MELEE_PUSHBACK_SPEED {
+        0
+    } else {
+        -1
     }
-    let Some(ticket) = melee::ticket_view(hit) else { return -1 };
+}
+
+fn severity_cap(hit: &Handle, npc: &Handle) -> (i32, bool, f64) {
+    if hit.is_null() || npc.is_null() || hit_target(hit).instance != npc.instance || projection(hit) {
+        return (-1, false, 0.0);
+    }
+    let Some(ticket) = melee::ticket_view(hit) else { return (-1, false, 0.0) };
     let data = hit_data(hit);
     if !ticket.confirmed || data.is_null() || !is_melee(&data) {
-        return -1;
+        return (-1, false, 0.0);
     }
     let attack = r::o(&data, "GetAttackDefinition", &[]);
     let w = r::o(&data, "GetWeapon", &[]);
@@ -334,44 +352,67 @@ fn severity_cap(hit: &Handle, npc: &Handle) -> i32 {
         || b(npc, "IsIncapacitated")
         || b(npc, "IsRagdolling")
     {
-        return -1;
+        return (-1, false, 0.0);
     }
-    // a retained entry or its lodged follow-through: the graph's brief twitch
+    // a retained entry or its lodged follow-through: the graph's brief light twitch
     if seated(hit) {
-        return 0;
+        return (0, true, ticket.speed);
     }
     let t = rt::call(&data, "GetAttackType", &[]).and_then(|o| Val::of(&o).num()).unwrap_or(-1.0);
-    if !attack_light_chain(&attack) || !sb("AttackData", "IsLightMelee", &[A::N(t)]) {
-        return -1;
-    }
+    let is_quick_melee = sb("AttackData", "IsQuickMelee", &[A::N(t)]);
     let record = r::o(&attack, "GetRecord", &[]);
     let subtype = r::o(&record, "AttackSubtype", &[]);
-    if !r::is_a(&record, "Attack_Melee_Record") || subtype.is_null() || rt::num(&subtype, "Type", &[]) != Some(ev("gamedataAttackSubtype", "ComboAttack")) {
-        return -1;
-    }
-    1
+    let sub_ty = if subtype.is_null() { None } else { rt::num(&subtype, "Type", &[]) };
+    let is_counter = sub_ty == Some(ev("gamedataAttackSubtype", "DeflectAttack"))
+        || sub_ty == Some(ev("gamedataAttackSubtype", "BlockAttack"));
+    (melee_reaction_cap(is_counter, is_quick_melee, ticket.speed), false, ticket.speed)
 }
 /// HitReactionComponent.GetReactionType: the severity capped before the stock selector records its winner (a
-/// rewrite afterwards would leave a phantom stagger); an impact or twitch is a light hit.
+/// rewrite afterwards would leave a phantom stagger); ordinary melee (< 7 m/s) stays on Twitch.
 fn reaction_type(call: &mut Call) {
-    let _g = lock();
     let hrc = call.this();
     let hit = call.arg_handle(1);
     let npc = rt::field(&hrc, "m_ownerNPC").map(|v| v.handle()).unwrap_or_else(Handle::null);
-    let cap = severity_cap(&hit, &npc);
+    let (mut cap, is_seated, speed) = {
+        let _g = lock();
+        severity_cap(&hit, &npc)
+    };
+    if !npc.is_null() && pierce::is_npc_pierced(eid(&npc)) {
+        cap = 0;
+    }
     let alive = rt::field(&hrc, "m_isAlive").is_some_and(|v| v.bool());
     if cap < 0 || !alive {
         return;
     }
     let data = hit_data(&hit);
     let maximum = rt::num(&data, "GetHitReactionSeverityMax", &[]).unwrap_or(-1.0) as i32;
-    let capped = if maximum < 0 { cap } else { maximum.min(cap) };
-    rt::call(&data, "SetHitReactionSeverityMax", &[A::N(f64::from(capped))]);
+    let minimum = rt::num(&data, "GetHitReactionSeverityMin", &[]).unwrap_or(-1.0) as i32;
+    let capped_max = if maximum < 0 { cap } else { maximum.min(cap) };
+    let capped_min = if minimum < 0 { minimum } else { minimum.min(capped_max) };
+    rt::call(&data, "SetHitReactionSeverityMax", &[A::N(f64::from(capped_max))]);
+    if capped_min != minimum {
+        rt::call(&data, "SetHitReactionSeverityMin", &[A::N(f64::from(capped_min))]);
+    }
+    // Never hold `blade::lock()` spinlock across `call.original()`!
     call.original();
     rt::call(&data, "SetHitReactionSeverityMax", &[A::N(f64::from(maximum))]);
+    if capped_min != minimum {
+        rt::call(&data, "SetHitReactionSeverityMin", &[A::N(f64::from(minimum))]);
+    }
     let reaction = call.result().and_then(|(p, ty)| Val { ptr: p, ty }.num()).unwrap_or(-1.0);
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE.get_or_init(|| std::env::var("CVR_MELEE_TRACE").is_ok_and(|v| v == "1")) {
+        cvr_host::log!(
+            "[melee-trace] GetReactionType: speed={speed:.2} cap={cap} max={maximum}->{capped_max} min={minimum}->{capped_min} seated={is_seated} -> reaction={reaction:.0}\n"
+        );
+    }
     if reaction == ev("animHitReactionType", "Impact") || reaction == ev("animHitReactionType", "Twitch") {
-        r::hset(&hrc, "m_hitIntensity", ev("EAIHitIntensity", "Light"));
+        let intensity = if !is_seated && reaction == ev("animHitReactionType", "Twitch") && speed >= 4.5 {
+            ev("EAIHitIntensity", "Medium")
+        } else {
+            ev("EAIHitIntensity", "Light")
+        };
+        r::hset(&hrc, "m_hitIntensity", intensity);
     }
 }
 /// NPCPuppet.OnIncapacitated / OnRagdollEnabledEvent (before): the hold cleared.
@@ -382,7 +423,9 @@ fn npc_hold_off(call: &mut Call) {
 /// NPCPuppet.OnDetach (before).
 fn npc_detach(call: &mut Call) {
     let _g = lock();
-    hold::npc_detached(&call.this());
+    let npc = call.this();
+    pierce::on_npc_detached(eid(&npc));
+    hold::npc_detached(&npc);
 }
 /// WeaponObject.OnDetach (before): the receipt's contact released.
 fn weapon_detach(call: &mut Call) {
@@ -451,3 +494,22 @@ pub(in crate::mechanics) const HOOKS: [(&str, &str, Kind, HookFn); 12] = [
     ("NPCPuppet", "OnDetach", Kind::Before, npc_detach),
     ("WeaponObject", "OnDetach", Kind::Before, weapon_detach),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn melee_reaction_policy_routes_normal_swings_to_twitch_and_fast_swings_to_pushback() {
+        // Any melee weapon below 7.0 m/s -> Twitch (0, in-place flinch, no step-back).
+        assert_eq!(melee_reaction_cap(false, false, 2.0), 0);
+        assert_eq!(melee_reaction_cap(false, false, 4.5), 0);
+        assert_eq!(melee_reaction_cap(false, false, 6.99), 0);
+        // Any melee weapon at/above 7.0 m/s -> full native Impact/Stagger/Knockdown (-1).
+        assert_eq!(melee_reaction_cap(false, false, 7.0), -1);
+        assert_eq!(melee_reaction_cap(false, false, 10.5), -1);
+        // Block/parry counterattacks (Clapback / Seeing Double) and QuickMelee bash stay uncapped.
+        assert_eq!(melee_reaction_cap(true, false, 2.5), -1);
+        assert_eq!(melee_reaction_cap(false, true, 2.5), -1);
+    }
+}

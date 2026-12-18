@@ -215,6 +215,7 @@ pub(crate) mod fsr3_shaders;
 pub mod dlssg_native;
 pub mod eye_gaze;
 pub mod foveated_lighting;
+pub mod foveated_nr;
 pub mod foveated;
 #[cfg(feature = "stereo")]
 pub mod game_thread_queues;
@@ -928,10 +929,13 @@ pub mod vrcam_config;
 pub mod vrcam_selection;
 pub mod world_marker_math;
 pub mod world_marker_shader;
+#[cfg(any(feature = "rust-build", test))]
+mod world_ui_atlas;
 #[cfg(feature = "rust-build")]
 pub mod optics_surface;
 #[cfg(feature = "rust-build")]
 pub mod world_markers;
 #[cfg(feature = "rust-build")]
 pub mod ink_vram;
+pub mod streaming_heap_cache;
 pub mod vrs;

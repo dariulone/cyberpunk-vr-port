@@ -328,6 +328,7 @@ fn scanner_click_owns_its_press_and_release() {
     assert!(zone.contains(-0.25, -0.10, 0.15, false));
     assert!(zone.contains(-0.20, -0.18, 0.12, false));
     assert!(zone.contains(-0.20, 0.0, -0.05, false));
+    assert!(!zone.contains(-0.18, -0.28, 0.08, false)); // 0.20 m below ear: outside tightened 0.17 m radius
     assert!(!zone.contains(-0.20, -0.30, -0.40, false)); // ordinary hand rest / weapon position
     assert!(!zone.contains(0.10, -0.03, 0.06, false)); // other side of the head
     let mut click = ScannerClick::default();
@@ -584,8 +585,8 @@ mod prompts_tests {
         assert_eq!(chord_part("dpad_left", "QH_MoveLeft", false, FOOT), Some(("right_axis_left".into(), CHORD_DPAD)));
         assert_eq!(chord_part("dpad_up", "UseConsumable", false, FOOT), Some(("right_axis_up".into(), CHORD_DPAD)));
         assert_eq!(chord_part("dpad_up", "ZoomIn", false, FOOT), Some(("right_axis_up".into(), CHORD_ZOOM)));
-        assert_eq!(chord_part("right_shoulder", "DescriptionChange", false, FOOT), Some(("right_thumb".into(), 0)));
-        assert_eq!(chord_part("right_thumb", "TagButton", false, FOOT), Some(("right_trigger".into(), 0)));
+        assert_eq!(chord_part("right_shoulder", "DescriptionChange", false, FOOT), Some(("y".into(), 0)));
+        assert_eq!(chord_part("right_thumb", "TagButton", false, FOOT), None);
     }
     #[test]
     fn the_moves_are_the_sticks() {

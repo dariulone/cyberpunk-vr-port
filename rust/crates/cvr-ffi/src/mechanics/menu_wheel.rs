@@ -667,7 +667,7 @@ fn body() -> Option<(V3, [f64; 4])> {
     Some(([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])], q.map(f64::from)))
 }
 fn dominant() -> usize {
-    if sp::native::<bool>("VRLeftHanded", &[]) == Some(true) {
+    if super::is_left_handed() {
         1
     } else {
         2

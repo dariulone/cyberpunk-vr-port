@@ -47,19 +47,15 @@ pub(crate) fn install() {
 }
 
 /// Cyber Engine Tweaks' overlay key when it is installed (bindings.json beside cyber_engine_tweaks.asi: "cet" ->
-/// "overlay_key"), else 0.
+/// "overlay_key"), else 0. Checked on disk (not via GetModuleHandleW) so WinMain vs version.dll load order never
+/// leaves CET_KEY at 0.
 fn cet_overlay_key() -> u64 {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
-    }
-    let name: Vec<u16> = "cyber_engine_tweaks.asi\0".encode_utf16().collect();
-    // SAFETY: a plain Win32 query.
-    if unsafe { GetModuleHandleW(name.as_ptr()) }.is_null() {
+    let Some(root) = cvr_host::paths::game_root() else { return 0 };
+    let plugins = root.join("bin").join("x64").join("plugins");
+    if !plugins.join("cyber_engine_tweaks.asi").is_file() {
         return 0;
     }
-    let Some(root) = cvr_host::paths::game_root() else { return 0 };
-    let file = root.join("bin").join("x64").join("plugins").join("cyber_engine_tweaks").join("bindings.json");
+    let file = plugins.join("cyber_engine_tweaks").join("bindings.json");
     let json: serde_json::Value = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     json.get("cet").and_then(|c| c.get("overlay_key")).and_then(serde_json::Value::as_u64).unwrap_or(0)
 }

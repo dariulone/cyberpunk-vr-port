@@ -188,6 +188,32 @@ bool cvr_imgui_slider_int_plain(const char* label, int* v, int lo, int hi) { ret
 bool cvr_imgui_radio_button(const char* label, bool active) { return ImGui::RadioButton(label, active); }
 bool cvr_imgui_small_button(const char* label) { return ImGui::SmallButton(label); }
 bool cvr_imgui_input_text(const char* label, char* buffer, size_t size) { return ImGui::InputText(label, buffer, size); }
+bool cvr_imgui_input_text_console(const char* label, const char* hint, char* buffer, size_t size, int* historyDir) {
+    int dir = 0;
+    auto cb = [](ImGuiInputTextCallbackData* data) -> int {
+        if (data->EventFlag == ImGuiInputTextFlags_CallbackHistory) {
+            auto* out = static_cast<int*>(data->UserData);
+            if (data->EventKey == ImGuiKey_UpArrow) {
+                *out = -1;
+            } else if (data->EventKey == ImGuiKey_DownArrow) {
+                *out = 1;
+            }
+        }
+        return 0;
+    };
+    const bool submitted = ImGui::InputTextWithHint(
+        label, hint, buffer, size,
+        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory,
+        cb, &dir);
+    if (dir != 0) {
+        ImGui::ClearActiveID();
+    }
+    if (historyDir) *historyDir = dir;
+    return submitted;
+}
+void cvr_imgui_set_keyboard_focus_here(int offset) { ImGui::SetKeyboardFocusHere(offset); }
+void cvr_imgui_set_scroll_here_y(float centerYRatio) { ImGui::SetScrollHereY(centerYRatio); }
+void cvr_imgui_set_clipboard_text(const char* text) { ImGui::SetClipboardText(text); }
 bool cvr_imgui_slider_float(const char* label, float* value, float minimum, float maximum, const char* format,
                             int flags) {
     return ImGui::SliderFloat(label, value, minimum, maximum, format, flags);

@@ -198,8 +198,11 @@ fn capture(node: u64, work_context: u64, phase: u32, parent_invocation: u64) -> 
 }
 /// Scope::Scope.
 pub fn scope_enter(node: u64, work_context: u64, phase: u32) {
-    let previous = CURRENT.with(|current| current.borrow_mut().take());
     let previous_depth = DEPTH.with(Cell::get);
+    if previous_depth == 0 && !enabled() {
+        return;
+    }
+    let previous = CURRENT.with(|current| current.borrow_mut().take());
     if previous_depth < u32::MAX {
         DEPTH.with(|depth| depth.set(previous_depth + 1));
     }
@@ -213,6 +216,9 @@ pub fn scope_enter(node: u64, work_context: u64, phase: u32) {
 }
 /// Scope::~Scope.
 pub fn scope_leave() {
+    if DEPTH.with(Cell::get) == 0 {
+        return;
+    }
     let (previous, previous_depth) = STACK.with(|stack| stack.borrow_mut().pop()).unwrap_or((None, 0));
     let finished = CURRENT.with(|current| core::mem::replace(&mut *current.borrow_mut(), previous));
     DEPTH.with(|depth| depth.set(previous_depth));

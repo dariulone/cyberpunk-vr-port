@@ -44,6 +44,8 @@ struct State {
     phones: Vec<Phone>,
     subtitles: Vec<Subtitle>,
     gaze: Vec<Handle>,
+    last_layer: usize,
+    cached_window: WeakHandle,
     scan_second: i64,
     native: bool,
     phone_error: Option<String>,
@@ -55,6 +57,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     phones: Vec::new(),
     subtitles: Vec::new(),
     gaze: Vec::new(),
+    last_layer: 0,
+    cached_window: WeakHandle::null(),
     scan_second: -1,
     native: false,
     phone_error: None,
@@ -66,22 +70,23 @@ static FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// That scan's counts, reported with the panels' first update after it.
 static FOUND_PENDING: Mutex<Option<String>> = Mutex::new(None);
 
-/// The HUD controllers whose roots get a crop of their own.
-const PHONE_CLASSES: [&str; 13] = [
-    "NewHudPhoneGameController",
-    "HudPhoneGameController",
-    "HotkeysWidgetController",
-    "HotkeyConsumableWidgetController",
-    "gameuiInteractionsHubGameController",
-    "gameuiPanzerHUDGameController",
-    "gameuiBriefingGameController",
-    "scannerDetailsGameController",
-    "hudCameraController",
-    "hudSniperNestController",
-    "gameuiScannerGameController",
-    "CustomAnimationsHudGameController",
-    "TargetHitIndicatorGameController",
+/// The HUD controllers whose roots get a crop of their own (pre-hashed CNames for O(1) scan match).
+const PHONE_CLASSES: [(CName, &str); 13] = [
+    (CName::hashed("NewHudPhoneGameController"), "NewHudPhoneGameController"),
+    (CName::hashed("HudPhoneGameController"), "HudPhoneGameController"),
+    (CName::hashed("HotkeysWidgetController"), "HotkeysWidgetController"),
+    (CName::hashed("HotkeyConsumableWidgetController"), "HotkeyConsumableWidgetController"),
+    (CName::hashed("gameuiInteractionsHubGameController"), "gameuiInteractionsHubGameController"),
+    (CName::hashed("gameuiPanzerHUDGameController"), "gameuiPanzerHUDGameController"),
+    (CName::hashed("gameuiBriefingGameController"), "gameuiBriefingGameController"),
+    (CName::hashed("scannerDetailsGameController"), "scannerDetailsGameController"),
+    (CName::hashed("hudCameraController"), "hudCameraController"),
+    (CName::hashed("hudSniperNestController"), "hudSniperNestController"),
+    (CName::hashed("gameuiScannerGameController"), "gameuiScannerGameController"),
+    (CName::hashed("CustomAnimationsHudGameController"), "CustomAnimationsHudGameController"),
+    (CName::hashed("TargetHitIndicatorGameController"), "TargetHitIndicatorGameController"),
 ];
+const CLASS_VIRTUAL_WINDOW: CName = CName::hashed("inkVirtualWindow");
 
 type R<T> = Result<T, String>;
 
@@ -96,8 +101,19 @@ fn m<T: crate::script_call::Ret>(object: &Handle, name: &str, values: &[Value]) 
 fn name_of(w: &Handle) -> R<CName> {
     m::<u64>(w, "GetName", &[]).map(CName)
 }
-fn is_a(object: &Handle, class: &str) -> R<bool> {
-    m::<bool>(object, "IsA", &[Value::U64(CName::hashed(class).0)])
+fn is_a_fast(object: &Handle, wanted: CName) -> bool {
+    if object.is_null() {
+        return false;
+    }
+    // SAFETY: the caller's live object, held.
+    let mut cur = unsafe { red4ext_abi::rtti::object_class(object.instance) };
+    while let Some(c) = cur {
+        if c.class_name() == wanted {
+            return true;
+        }
+        cur = c.parent();
+    }
+    false
 }
 fn by_path(w: &Handle, name: &str) -> R<Handle> {
     h(w, "GetWidgetByPathName", &[Value::U64(CName::hashed(name).0)])
@@ -210,11 +226,17 @@ fn scan(s: &mut State, layer: &Handle) -> R<()> {
     s.phones.clear();
     s.gaze.clear();
     s.subtitles.clear();
+    // Refresh cached virtual window once a second in case the HUD layer swapped it.
+    s.last_layer = 0;
     for controller in game_controllers(layer)? {
         if controller.is_null() {
             continue;
         }
-        let class = CName(m::<u64>(&controller, "GetClassName", &[])?);
+        // SAFETY: `controller` is a live held handle; reading its RTTI class directly avoids ~80 VM calls/sec.
+        let class = match unsafe { red4ext_abi::rtti::object_class(controller.instance) } {
+            Some(c) => c.class_name(),
+            None => CName(m::<u64>(&controller, "GetClassName", &[])?),
+        };
         super::hud_hints::found(class, &controller);
         if class == CName::hashed("CrosshairGameControllerPersistentDot") || class == CName::hashed("BraindanceGameController") {
             // Laid out about the screen's middle, as the dot is: both are moved onto the gaze (a missing or detached
@@ -231,7 +253,7 @@ fn scan(s: &mut State, layer: &Handle) -> R<()> {
             let window = h(&root, "GetParentWidget", &[])?;
             let info = h(&root, "GetUserData", &[Value::U64(CName::hashed("inkHudEntryInfo").0)])?;
             let panel = by_path(&root, "mainPanel")?;
-            if !info.is_null() && !panel.is_null() && !window.is_null() && is_a(&window, "inkVirtualWindow")? {
+            if !info.is_null() && !panel.is_null() && !window.is_null() && is_a_fast(&window, CLASS_VIRTUAL_WINDOW) {
                 // The crop as the info holds it now. (The mod meant to keep a known root's earlier bounds, but CET's
                 // references have no equality -- each call hands out a new wrapper -- so its `old.root == root` never
                 // held: the info's current crop is what it always used.)
@@ -239,7 +261,7 @@ fn scan(s: &mut State, layer: &Handle) -> R<()> {
                 let b = [offset[0], offset[1], size[0], size[1]];
                 s.subtitles.push(Subtitle { root, window, info, panel, x: b[0], y: b[1], width: b[2], height: b[3], was_active: None });
             }
-        } else if let Some(&name) = PHONE_CLASSES.iter().find(|&&c| CName::hashed(c) == class) {
+        } else if let Some(&(_, name)) = PHONE_CLASSES.iter().find(|&&(h, _)| h == class) {
             let mut root = h(&controller, "GetRootWidget", &[])?;
             let mut window = if root.is_null() { Handle::null() } else { h(&root, "GetParentWidget", &[])? };
             // The sniper HUD is a child of the shared briefing entry's root: that existing window is captured.
@@ -261,7 +283,7 @@ fn scan(s: &mut State, layer: &Handle) -> R<()> {
             if !root.is_null()
                 && (hit_marker || left_pad || name_of(&root)? == CName::hashed("Root"))
                 && !window.is_null()
-                && is_a(&window, "inkVirtualWindow")?
+                && is_a_fast(&window, CLASS_VIRTUAL_WINDOW)
                 && (name != "CustomAnimationsHudGameController" || identity_root(&root)?)
             {
                 let mut info = h(&root, "GetUserData", &[Value::U64(CName::hashed("inkHudEntryInfo").0)])?;
@@ -527,7 +549,26 @@ fn tick_hud(s: &mut State) -> R<i32> {
             false
         }
     };
-    let window = if layer.is_null() { Handle::null() } else { h(&layer, "GetVirtualWindow", &[])? };
+    let window = if layer.is_null() {
+        s.last_layer = 0;
+        s.cached_window = WeakHandle::null();
+        Handle::null()
+    } else {
+        let layer_ptr = layer.instance as usize;
+        let locked = if s.last_layer == layer_ptr {
+            s.cached_window.lock()
+        } else {
+            Handle::null()
+        };
+        if !locked.is_null() {
+            locked
+        } else {
+            let w = h(&layer, "GetVirtualWindow", &[])?;
+            s.last_layer = layer_ptr;
+            s.cached_window = if w.is_null() { WeakHandle::null() } else { WeakHandle::from_handle(&w) };
+            w
+        }
+    };
     // SAFETY: the window held for the call, on the main thread.
     let sprites = unsafe { crate::hud_natives::panel_update(window, loot_visible) };
     if let Some(found) = FOUND_PENDING.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -560,7 +601,13 @@ pub(in crate::mechanics) fn detach() {
     let old = {
         let mut s = STATE.lock().unwrap_or_else(|p| p.into_inner());
         s.scan_second = -1;
-        (std::mem::take(&mut s.phones), std::mem::take(&mut s.subtitles), std::mem::take(&mut s.gaze))
+        s.last_layer = 0;
+        (
+            std::mem::take(&mut s.phones),
+            std::mem::take(&mut s.subtitles),
+            std::mem::take(&mut s.gaze),
+            std::mem::replace(&mut s.cached_window, WeakHandle::null()),
+        )
     };
     drop(old);
 }

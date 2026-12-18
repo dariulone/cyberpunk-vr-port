@@ -23,8 +23,29 @@ use crate::script_call::{call_handle, call_native, method, Value};
 use cvr_host::log;
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::Handle;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+static LOCO_STATE: AtomicI32 = AtomicI32::new(0);
+static LOCO_DETAILED: AtomicI32 = AtomicI32::new(0);
+static VISION_STATE: AtomicI32 = AtomicI32::new(0);
+static BODY_CARRYING_STATE: AtomicI32 = AtomicI32::new(0);
+
+/// Latest `(Locomotion, LocomotionDetailed, Vision)` values published by `vrik::tick` on this frame (zero VM cost).
+#[inline]
+pub(super) fn locomotion_snapshot() -> (i32, i32, i32) {
+    (
+        LOCO_STATE.load(Ordering::Relaxed),
+        LOCO_DETAILED.load(Ordering::Relaxed),
+        VISION_STATE.load(Ordering::Relaxed),
+    )
+}
+
+/// Latest `PlayerStateMachine.BodyCarrying` (`gamePSMBodyCarrying`: 0=Default, 1=PickUp, 2=Carry, 3=Dispose, 4=Drop, 5=Aim, 6=Throw).
+#[inline]
+pub(super) fn body_carrying_state() -> i32 {
+    BODY_CARRYING_STATE.load(Ordering::Relaxed)
+}
 
 struct State {
     /// The FPS lock's quarter-second clock and the value the settings last took (-1 none).
@@ -114,10 +135,15 @@ fn push_locomotion(player: &Handle) -> R<()> {
     let flag = |name: &'static str| -> bool { cached_field("PlayerStateMachine", name).and_then(|f| get::<bool>(&bb, "GetBool", f)).unwrap_or(false) };
     // Item #18: disable PhysHands inside elevator cabs so vertical cab travel never pulls hands away from the body.
     cvr_rig::vrik::physhands::set_in_moving_elevator(flag("IsPlayerInsideMovingElevator") || flag("IsPlayerInsideElevator"));
-    rig::set_locomotion_state(int("Locomotion")?);
-    rig::set_locomotion_detailed(int("LocomotionDetailed")?);
-    rig::set_scanner_state(int("Vision")?);
+    let (loco, loco_det, vision) = (int("Locomotion")?, int("LocomotionDetailed")?, int("Vision")?);
+    LOCO_STATE.store(loco, Ordering::Relaxed);
+    LOCO_DETAILED.store(loco_det, Ordering::Relaxed);
+    VISION_STATE.store(vision, Ordering::Relaxed);
+    rig::set_locomotion_state(loco);
+    rig::set_locomotion_detailed(loco_det);
+    rig::set_scanner_state(vision);
     let (takedown, carrying, disposal) = (int("Takedown")?, int("BodyCarrying")?, int("BodyDisposalDetailed")?);
+    BODY_CARRYING_STATE.store(carrying, Ordering::Relaxed);
     rig::set_paired_animation_state(takedown, carrying, disposal);
     Ok(())
 }
@@ -204,7 +230,7 @@ fn pump(s: &mut State, dt: f64) -> R<()> {
         // Not the main menu's puppet: the lobby places the player itself, and a recenter there landed in the middle
         // of the intro's flight (the eyes jumped, the overlay guard drained, frames went uncaptured). The C++ build's
         // Lua observer was registered too late to see that puppet attach.
-        if s.recenter_pending < 0.0 && !player.is_null() && native::<bool>("VRLobbyActive", &[]) != Ok(true) {
+        if s.recenter_pending < 0.0 && !player.is_null() && !super::is_lobby_active() {
             request_recenter(s);
         }
     }
@@ -412,7 +438,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
 }
 /// VRIKGameAttached: the player attached to the world (a save load, a spawn); a recenter 3.5 s later.
 pub(in crate::mechanics) fn game_attached() {
-    if native::<bool>("VRLobbyActive", &[]) == Ok(true) {
+    if super::is_lobby_active() {
         return;
     }
     STATE.lock().unwrap_or_else(|p| p.into_inner()).recenter_pending = 3.5;

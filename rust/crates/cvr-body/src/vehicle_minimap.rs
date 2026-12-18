@@ -1,9 +1,9 @@
 //! THE MAP OVER THE HOOD (main's include/Runtimes/VehicleMinimap.hpp): where the projected minimap hangs while driving
 //! -- from the middle of the hands on the wheel or the bars (game units ~ metres, model forward/up) -- and its size.
 //! A car: like an automotive HUD's virtual image beyond the glass over the hood, about 1.4 m out on the measured car, a
-//! little below eye level. A bike: over the middle of the bars, a hand above them, where a bike's dash display sits,
-//! seen from half a metre. Sizes halved 2026-11-14 (the car's was 0.40 x 0.24 m, the bike's
-//! 0.17 x 0.10): the map with the quest text under it, which scales with it. The bike's lowered 4 cm the same day.
+//! little below eye level (`up = 0.11`, raised 3 cm from 0.08). A bike: projected ~0.60 m ahead of the bars (~1.0-1.1 m
+//! from the eyes, scaled proportionally so angular size stays ~8.8 x 5.2 deg) with `up = 0.07` so perspective lifts it
+//! cleanly above the fairing/dash while keeping the road horizon clear and stereo convergence comfortable.
 use crate::cmath::{atan2, cos, max, sin};
 use crate::xr::{conjugate_quat, multiply_quat, rotate_vector, Quat, Vec3};
 
@@ -35,9 +35,9 @@ pub struct MinimapPlacement {
 }
 pub fn minimap_placement_for(bike: bool) -> MinimapPlacement {
     if bike {
-        MinimapPlacement { forward: 0.06, up: 0.08, width: 0.085, height: 0.05 }
+        MinimapPlacement { forward: 0.60, up: 0.07, width: 0.155, height: 0.092 }
     } else {
-        MinimapPlacement { forward: 0.92, up: 0.08, width: 0.20, height: 0.12 }
+        MinimapPlacement { forward: 0.92, up: 0.11, width: 0.20, height: 0.12 }
     }
 }
 /// The anchor is this vehicle's, in this tracking space, and at most 100 ms old.
@@ -94,8 +94,12 @@ mod tests {
         let (q, p) = build_vehicle_minimap_pose([0.0, 0.48, -0.22], [0.0; 3], [0.0, 0.0, 0.0, 1.0], Quat::IDENTITY,
             Vec3::default(), Quat::IDENTITY, Vec3::default(), 1.0, false)
         .unwrap();
-        assert!((p.z + 1.40).abs() < 1e-4 && (p.y + 0.14).abs() < 1e-4 && p.x.abs() < 1e-6, "{p:?}");
+        assert!((p.z + 1.40).abs() < 1e-4 && (p.y + 0.11).abs() < 1e-4 && p.x.abs() < 1e-6, "{p:?}");
         assert!((q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w - 1.0).abs() < 1e-4);
+        let (_, pb) = build_vehicle_minimap_pose([0.0, 0.50, -0.32], [0.0; 3], [0.0, 0.0, 0.0, 1.0], Quat::IDENTITY,
+            Vec3::default(), Quat::IDENTITY, Vec3::default(), 1.0, true)
+        .unwrap();
+        assert!((pb.z + 1.10).abs() < 1e-4 && (pb.y + 0.25).abs() < 1e-4 && pb.x.abs() < 1e-6, "{pb:?}");
         assert!(build_vehicle_minimap_pose([0.0, 5.0, 0.0], [0.0; 3], [0.0, 0.0, 0.0, 1.0], Quat::IDENTITY,
             Vec3::default(), Quat::IDENTITY, Vec3::default(), 1.0, false).is_none());
         let a = VehicleMinimapAnchor { stamp: 1000, origin: 7, vehicle: 9, ..Default::default() };

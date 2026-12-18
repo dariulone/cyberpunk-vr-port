@@ -62,8 +62,36 @@
 		<include name="CyberpunkVRPortScannerZoom" />
 	</context>
 
-	<context name="UI_QuickHackPanel" append="true">
+	<!-- Fix vanilla UI_QuickHackPanel stealing LeftY_Axis (forward/back) via UI_MoveY_Axis (priority=-1) while
+	     leaving LeftX_Axis free, which caused pushing forward in scanner to stall or walk purely sideways.
+	     Remapping UI_MoveY_Axis to UI_MoveY_Axis (matching UI_MoveX_Axis and all other UI contexts) restores
+	     full 2D Left Stick locomotion in UI_QuickHackPanelLocomotion while keeping CyberpunkVRPortScannerZoom. -->
+	<context name="UI_QuickHackPanel">
+		<include name="CameraMovement" />
+		<include name="UI_QuickHackPanel_TargetCycling" />
+		<action name="UI_MoveX_Axis" map="UI_MoveX_Axis" priority="-1" />
+		<action name="UI_MoveY_Axis" map="UI_MoveY_Axis" priority="-1" />
+		<action name="UI_LookX_Axis" map="RightX_Axis" priority="-1" />
+		<action name="UI_LookY_Axis" map="RightY_Axis" priority="-1" />
+		<action name="UI_MoveUp" map="UI_MoveUp" priority="-1" />
+		<action name="UI_MoveDown" map="UI_MoveDown" priority="-1" />
+		<action name="UI_MoveAxis" map="UI_MoveAxis" priority="-1" />
+		<action name="QH_MoveLeft" map="CyclePrev_Button" priority="-1" />
+		<action name="QH_MoveRight" map="CycleNext_Button" priority="-1" />
+		<action name="UI_Apply" map="ApplyQHack" priority="-1" />
+		<action name="UI_ApplyAndClose" map="ApplyAndCloseQHackWidget" priority="-1" />
+		<action name="TagButton" map="Tag_Button" />
+		<action name="IconicCyberware" map="IconicCyberware_Button" />
+		<action name="context_help" map="UI_ContextHelp" priority="-1" />
+		<action name="twintone_buy" map="UI_TwintoneBuy" priority="-1" />
+		<action name="CameraAim" map="RangedADS_Button" priority="-1" />
 		<include name="CyberpunkVRPortScannerZoom" />
+	</context>
+
+	<!-- Allow firing equipped firearms while aiming the scanner at a hackable target on foot
+	     (NOT added to UI_QuickHackPanel itself, so vehicle Carhacker throttle on RT is unaffected). -->
+	<context name="UI_QuickHackPanelLocomotion" append="true">
+		<action name="RangedAttack" map="RangedAttack_Button" />
 	</context>
 
 	<context name="UIToggles" append="true">

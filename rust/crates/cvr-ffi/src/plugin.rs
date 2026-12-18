@@ -315,6 +315,8 @@ unsafe fn load(handle: PluginHandle, sdk_ptr: *const Sdk) -> bool {
             #[cfg(all(feature = "vrik", not(test)))]
             crate::cet_migration::run();
             #[cfg(all(feature = "vrik", not(test)))]
+            crate::mechanics::ensure_mod_settings_cet_bridge();
+            #[cfg(all(feature = "vrik", not(test)))]
             crate::mechanics::NO_LUA_HOST.store(true, std::sync::atomic::Ordering::Relaxed);
             // QuickBoot (a development helper, never in a release package) runs only where the launch tools put its
             // folder, as CET ran the mod only when it was installed

@@ -1074,6 +1074,30 @@ pub(crate) fn entity_frame(entity: usize) -> Option<(V3, Q)> {
     let mut q = [4, 5, 6, 7].map(|i| f32::from_bits(first[i]));
     (p.iter().all(|v| v.is_finite()) && jl::normalize(&mut q)).then_some((p, q))
 }
+/// Public lock-free read of an attached entity's world `(position, orientation)` for model-space grip targets.
+pub fn entity_world_frame(entity: usize) -> Option<([f32; 3], [f32; 4])> {
+    entity_frame(entity)
+}
+/// True when `side` (0 = left, 1 = right) currently holds a live (non-releasing) NPC bone grip.
+pub fn side_active(side: i32) -> bool {
+    if !(0..2).contains(&side) {
+        return false;
+    }
+    with(|st| {
+        let g = &st.grips[side as usize];
+        g.on && !g.letting
+    })
+}
+/// Number of animation pose-solve passes executed on the currently held grip for `side`.
+pub fn side_passes(side: i32) -> u32 {
+    if !(0..2).contains(&side) {
+        return 0;
+    }
+    with(|st| {
+        let g = &st.grips[side as usize];
+        if g.on { g.passes } else { 0 }
+    })
+}
 fn entity_attached(entity: usize) -> bool {
     entity != 0 && read::<u8>(entity + ENTITY_STATUS) == Some(STATUS_ATTACHED)
 }
@@ -1512,7 +1536,7 @@ fn begin(st: &mut State, side: usize, part: usize, entity: usize, object: usize,
     g.miss = 0.0;
     g.seeded = false;
     g.on = true;
-    log!(
+    cvr_host::vlog!(
         "[npcgrip] holding the {}: {} bones, end {}, {} joints above it; pose owner {:#x} reference tracks {:#x} live tracks {:#x}\n",
         PART_NAMES[part],
         g.bones,

@@ -1,6 +1,6 @@
 //! FSR3's dilate and warp and Neural Rendering's codec made from Rust against main's HLSL compiled by FXC (as main's
 //! D3DCompile did: cs_5_0, flags 0), on WARP: the same inputs, every output compared.
-use cvr_gpu::bench::{self, Bench, Texture};
+use cvr_gpu::bench::{self, Bench};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -14,9 +14,9 @@ fn serialize(device: &ID3D12Device, desc: &D3D12_ROOT_SIGNATURE_DESC) -> ID3D12R
         device.CreateRootSignature(0, core::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap()
     }
 }
-/// A root signature of 6 constants at b0 and one table (`srvs` SRVs, then `uavs` UAVs), with or without the linear
-/// clamp sampler at s0: fsr3.rs's (2 + 5, a sampler) and neural_render.rs's codec (1 + 1).
-fn root(device: &ID3D12Device, srvs: u32, uavs: u32, sampler: bool) -> ID3D12RootSignature {
+/// A root signature of `consts` 32-bit constants at b0 and one table (`srvs` SRVs, then `uavs` UAVs), with or without
+/// the linear clamp sampler at s0.
+fn root_n(device: &ID3D12Device, consts: u32, srvs: u32, uavs: u32, sampler: bool) -> ID3D12RootSignature {
     let ranges = [
         D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: srvs, ..Default::default() },
         D3D12_DESCRIPTOR_RANGE {
@@ -29,7 +29,7 @@ fn root(device: &ID3D12Device, srvs: u32, uavs: u32, sampler: bool) -> ID3D12Roo
     let params = [
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 6 } },
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: consts } },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
         D3D12_ROOT_PARAMETER {
@@ -58,6 +58,9 @@ fn root(device: &ID3D12Device, srvs: u32, uavs: u32, sampler: bool) -> ID3D12Roo
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
     serialize(device, &desc)
+}
+fn root(device: &ID3D12Device, srvs: u32, uavs: u32, sampler: bool) -> ID3D12RootSignature {
+    root_n(device, 6, srvs, uavs, sampler)
 }
 
 /// Floats in [lo, hi) from a byte pattern, as little-endian bytes.
@@ -179,20 +182,24 @@ fn fsr3_warp_main_and_rust_alike() {
     }
 }
 
-/// Neural Rendering's codec: the encode (HDR into the SDR proxy) and the decode (the model's result back onto the game's
-/// output, which it also loads), RGBA16F as the game's DLSS output before 2.5.
+/// Foveated DLSS 5 NR codec (Encode + Decode): verifies exact parity between FXC HLSL and Rust-GPU DXIL across
+/// Ratio Resolve 100%, Ratio Resolve 75%/50% downscaled, Legacy Reinhard, and 4-edge smoothstep feathering!
 #[test]
 fn nr_codec_main_and_rust_alike() {
     let mut b = Bench::warp();
-    let root = root(&b.device, 1, 1, false);
+    let root = root_n(&b.device, 16, 2, 1, true);
     let encode = bench::fxc(super::CODEC, c"Encode", c"cs_5_0", 0);
     let decode = bench::fxc(super::CODEC, c"Decode", c"cs_5_0", 0);
-    // (area, offset, paper white, colour strength)
-    let cases = [((24u32, 16u32), (0u32, 0u32), 1.0f32, 1.0f32), ((20, 12), (5, 3), 2.5, 0.6), ((17, 9), (2, 7), 0.5, 1.7)];
-    for (n, &((w, h), (ox, oy), paper_white, strength)) in cases.iter().enumerate() {
+    // (crop_wh, work_wh, offset, paper_white, strength, feather, edges, flags, max_ratio)
+    let cases = [
+        ((24u32, 16u32), (24u32, 16u32), (0u32, 0u32), 1.0f32, 1.0f32, [0.0f32, 0.0], 0u32, 2u32, 3.0f32),         // Ratio 100% same_size
+        ((24, 16), (18, 12), (5, 3), 1.5, 0.85, [4.0, 3.0], 15, 0, 3.0),                                            // Ratio 75% downscaled + feather
+        ((20, 12), (10, 6), (2, 4), 2.5, 1.0, [3.0, 2.0], 15, 4, 3.0),                                              // Ratio 50% + feather + border
+        ((20, 12), (20, 12), (5, 3), 2.5, 0.6, [4.0, 3.0], 5, 3, 4.0),                                              // Legacy Reinhard 100% + partial feather
+    ];
+    for (n, &((cw, ch), (ww, wh), (ox, oy), paper_white, strength, feather, edges, flags, max_ratio)) in cases.iter().enumerate() {
         let seed = 91 + n as u32 * 5;
-        let (gw, gh) = (w + ox + 3, h + oy + 2);
-        // the game's output: HDR, with some negative and some black pixels
+        let (gw, gh) = (cw + ox + 3, ch + oy + 2);
         let mut game = floats(seed, (gw * gh * 4) as usize, -0.5, 12.0);
         for (i, v) in game.iter_mut().enumerate() {
             if i % 37 == 0 {
@@ -202,24 +209,30 @@ fn nr_codec_main_and_rust_alike() {
         let game_bytes = halves(&game);
         let source = b.texture(DXGI_FORMAT_R16G16B16A16_FLOAT, gw, gh, false);
         b.upload(&source, &game_bytes);
-        let proxy = b.texture(DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, true);
-        let k = [w, h, paper_white.to_bits(), strength.to_bits(), ox, oy];
+        let proxy = b.texture(DXGI_FORMAT_R16G16B16A16_FLOAT, ww, wh, true);
+        let k: [u32; 16] = [
+            cw, ch, ww, wh, ox, oy,
+            paper_white.to_bits(), strength.to_bits(),
+            feather[0].to_bits(), feather[1].to_bits(),
+            edges, flags, max_ratio.to_bits(), 0, 0, 0,
+        ];
 
-        // ENCODE: the game's area -> the proxy
+        // ENCODE: eye crop -> SDR proxy at work_wh
         b.srv(0, Some(&source), DXGI_FORMAT_UNKNOWN);
-        b.uav(1, Some(&proxy), DXGI_FORMAT_UNKNOWN);
+        b.srv(1, Some(&source), DXGI_FORMAT_UNKNOWN);
+        b.uav(2, Some(&proxy), DXGI_FORMAT_UNKNOWN);
         let mut encoded = Vec::new();
         for code in [bench::bytecode(&encode), bench::dxil(cvr_gpu::dxil::NR_ENCODE_CS)] {
-            b.upload(&proxy, &vec![0u8; (w * h * 8) as usize]);
+            b.upload(&proxy, &vec![0u8; (ww * wh * 8) as usize]);
             let pso = b.pipeline(&root, code);
-            b.dispatch(&root, &pso, &[(1, 0)], Some((0, &k)), [w.div_ceil(8), h.div_ceil(8), 1]);
+            b.dispatch(&root, &pso, &[(1, 0)], Some((0, &k)), [ww.div_ceil(8), wh.div_ceil(8), 1]);
             encoded.push(b.read(&proxy));
         }
         let (count, first) = differ(&encoded[0], &encoded[1]);
         assert_eq!(count, 0, "case {n} Encode: {count} of {} bytes differ (first at {first:?})", encoded[0].len());
 
-        // DECODE: a model result (the proxy, some of it near 1 and some black) -> back onto the game's output
-        let mut result = floats(seed + 2, (w * h * 4) as usize, 0.0, 1.0);
+        // DECODE: model result + encoded proxy -> back onto game HDR output
+        let mut result = floats(seed + 2, (ww * wh * 4) as usize, 0.0, 1.0);
         for (i, v) in result.iter_mut().enumerate() {
             if i % 29 == 0 {
                 *v = 0.9999;
@@ -227,22 +240,54 @@ fn nr_codec_main_and_rust_alike() {
                 *v = 0.0;
             }
         }
-        let model = b.texture(DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, false);
+        let model = b.texture(DXGI_FORMAT_R16G16B16A16_FLOAT, ww, wh, false);
         b.upload(&model, &halves(&result));
+        let proxy_ro = b.texture(DXGI_FORMAT_R16G16B16A16_FLOAT, ww, wh, false);
+        b.upload(&proxy_ro, &encoded[1]);
         let target = b.texture(DXGI_FORMAT_R16G16B16A16_FLOAT, gw, gh, true);
         b.srv(0, Some(&model), DXGI_FORMAT_UNKNOWN);
-        b.uav(1, Some(&target), DXGI_FORMAT_UNKNOWN);
+        b.srv(1, Some(&proxy_ro), DXGI_FORMAT_UNKNOWN);
+        b.uav(2, Some(&target), DXGI_FORMAT_UNKNOWN);
         let mut decoded = Vec::new();
         for code in [bench::bytecode(&decode), bench::dxil(cvr_gpu::dxil::NR_DECODE_CS)] {
             b.upload(&target, &game_bytes);
             let pso = b.pipeline(&root, code);
-            b.dispatch(&root, &pso, &[(1, 0)], Some((0, &k)), [w.div_ceil(8), h.div_ceil(8), 1]);
+            b.dispatch(&root, &pso, &[(1, 0)], Some((0, &k)), [cw.div_ceil(8), ch.div_ceil(8), 1]);
             decoded.push(b.read(&target));
         }
         let (count, first) = differ(&decoded[0], &decoded[1]);
         assert_eq!(count, 0, "case {n} Decode: {count} of {} bytes differ (first at {first:?})", decoded[0].len());
-        assert_ne!(decoded[1], game_bytes, "case {n}: the decode wrote nothing");
+        assert_ne!(decoded[1], game_bytes, "case {n}: decode wrote nothing");
     }
+}
+
+/// Foveated NR motion shift: verifies exact parity between FXC HLSL and Rust-GPU DXIL on RG16F & RG32F vectors.
+#[test]
+fn nr_motion_shift_main_and_rust_alike() {
+    let mut b = Bench::warp();
+    let root = root_n(&b.device, 16, 2, 1, true);
+    let shift = bench::fxc(super::NR_MOTION_SHIFT, c"Shift", c"cs_5_0", 0);
+    let (w, h, ox, oy) = (13u32, 9u32, 4u32, 2u32);
+    let (gw, gh, cw, ch) = (w + ox + 3, h + oy + 1, w + 2, h + 2);
+    let game = floats(11, (gw * gh * 2) as usize, -3.0, 3.0);
+    let add = [1.25f32, -0.5f32];
+    let src = b.texture(DXGI_FORMAT_R16G16_FLOAT, gw, gh, false);
+    b.upload(&src, &halves(&game));
+    let dst = b.texture(DXGI_FORMAT_R16G16_FLOAT, cw, ch, true);
+    b.srv(0, Some(&src), DXGI_FORMAT_UNKNOWN);
+    b.srv(1, Some(&src), DXGI_FORMAT_UNKNOWN);
+    b.uav(2, Some(&dst), DXGI_FORMAT_UNKNOWN);
+    let k: [u32; 16] = [w, h, w, h, ox, oy, add[0].to_bits(), add[1].to_bits(), 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut runs = Vec::new();
+    for code in [bench::bytecode(&shift), bench::dxil(cvr_gpu::dxil::NR_MOTION_SHIFT_CS)] {
+        b.upload(&dst, &vec![0u8; (cw * ch * 4) as usize]);
+        let pso = b.pipeline(&root, code);
+        b.dispatch(&root, &pso, &[(1, 0)], Some((0, &k)), [w.div_ceil(8), h.div_ceil(8), 1]);
+        runs.push(b.read(&dst));
+    }
+    let (count, first) = differ(&runs[0], &runs[1]);
+    assert_eq!(count, 0, "Shift: {count} of {} bytes differ (first at {first:?})", runs[0].len());
+    assert!(runs[1].iter().any(|&x| x != 0), "Shift wrote nothing");
 }
 
 #[test]

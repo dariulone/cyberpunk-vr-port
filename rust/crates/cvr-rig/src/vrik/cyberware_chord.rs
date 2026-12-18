@@ -8,14 +8,23 @@
 //! cooldown, phone-call, focus-mode (Overclock) and vehicle-mask checks without relying on OS keyboard injection.
 use super::xinput::InputControls;
 use cvr_input::cyberware_hold::CyberwareHold;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+
+static ROAD_WARRIOR_DRIVE_CYBERWARE: AtomicBool = AtomicBool::new(false);
+
+/// When true (Road Warrior perk owned), `L3 + Left Grip` activates iconic cyberware (Sandevistan / Berserk /
+/// Overclock) in vehicles instead of hijacking to Autopilot.
+pub fn set_road_warrior_drive_cyberware(on: bool) {
+    ROAD_WARRIOR_DRIVE_CYBERWARE.store(on, Ordering::Relaxed);
+}
 
 extern "C" {
     static CyberpunkVR_RuntimeDiagnostics: i32;
     static CyberpunkVR_CyberwareChordSent: AtomicU64;
     static CyberpunkVR_TwoHandActive: i32;
     static CyberpunkVR_CarryLeft: i32;
+    static g_hasWeaponEquipped: bool;
     fn cvr_cpp_menu_mode() -> i32;
     fn cvr_cpp_vrui_captures_input() -> bool;
     fn cvr_cpp_keypad_input_active() -> bool;
@@ -86,10 +95,13 @@ pub extern "C" fn cvr_cyberware_chord_dispatch() {
     }
     // SAFETY: C++ services and diagnostics counters.
     unsafe {
-        // IN THE DRIVER SEAT THE CHORD IS THE AUTOPILOT. The game's own autodrive is L3 held for half a second, which the
-        // port never produces (its L3 is a one-frame press on release); the driving mechanic queues the autopilot
-        // request instead, so the game's availability checks (own car, a lane, no race) still decide.
-        if cvr_cpp_is_driving() {
+        // IN THE DRIVER SEAT: when unarmed without Road Warrior, the chord still queues Autopilot.
+        // When Road Warrior is owned or a weapon is drawn in DriverCombat, route the chord to iconic
+        // cyberware (Sandevistan / Berserk / Overclock) so Road Warrior works natively in VR vehicles.
+        if cvr_cpp_is_driving()
+            && !ROAD_WARRIOR_DRIVE_CYBERWARE.load(Ordering::Relaxed)
+            && !g_hasWeaponEquipped
+        {
             AUTOPILOT_UNTIL.store(now_ms() + 500, Ordering::Release);
             return;
         }

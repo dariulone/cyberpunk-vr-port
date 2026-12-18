@@ -320,7 +320,8 @@ fn slider<T: SliderValue>(
             flags | imgui::SLIDER_ALWAYS_CLAMP,
         )
     };
-    let hot = imgui::is_item_hovered() || imgui::is_item_active();
+    let track_active = imgui::is_item_active();
+    let hot = imgui::is_item_hovered() || track_active;
     imgui::pop_style_color(6);
     imgui::pop_style_var(3);
     if !imgui::temp_input_is_active(id) {
@@ -365,7 +366,19 @@ fn slider<T: SliderValue>(
         changed |= next != *value;
         *value = next;
     }
+    LAST_SLIDER_ACTIVE.store(
+        track_active || imgui::is_item_active(),
+        core::sync::atomic::Ordering::Relaxed,
+    );
     changed
+}
+
+static LAST_SLIDER_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// True if the most recently drawn `slider_float` / `slider_int` track or arrow button was active.
+pub fn last_slider_active() -> bool {
+    LAST_SLIDER_ACTIVE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// widgets::SliderFloat.
@@ -377,6 +390,7 @@ pub fn slider_float(
     format: &CStr,
 ) -> bool {
     if recording() {
+        LAST_SLIDER_ACTIVE.store(false, core::sync::atomic::Ordering::Relaxed);
         return ui_rec::slider_float(label, value, minimum, maximum, format);
     }
     slider(label, value, minimum, maximum, format, 0)
@@ -675,7 +689,7 @@ pub fn draw_bindings() {
     group(c"OVERLAY", &OVERLAY);
     ui::spacing();
     ui::text_wrapped(
-        c"Change game actions in Settings > Key Bindings > Controller. VR gesture settings are in CONTROLS and AVATAR.",
+        c"Change game actions in Settings > Key Bindings > Controller. VR gesture settings are in CONTROLS, BODY and HANDS.",
         &[],
     );
 }

@@ -1,6 +1,6 @@
 //! The apartments' wardrobe on the VR menu: the closet's own menu (MenuScenario_Wardrobe ->
-//! WardrobeUIGameController, a flat game screen) is taken over and the menu opens standalone before the player. Laid
-//! out as the game's closet: the outfit sets on the left (WardrobeSystem: up to six ClothingSets of six areas' looks;
+//! WardrobeUIGameController, a flat game screen) is taken over and the menu opens standalone before the player. With EquipmentEx it shares
+//! the equipment editor. Otherwise it is laid out as the game's closet: the outfit sets on the left (WardrobeSystem: up to six ClothingSets of six areas' looks;
 //! one picked is worn, NO OUTFIT takes it off, an empty slot saves the look worn now, a set is deleted with a second
 //! press), the picked set's clothes on the right -- its six areas' items with their pictures -- and under them every
 //! piece the wardrobe has stored for the area picked: one chosen is saved into the set and worn at once (the body is
@@ -456,14 +456,24 @@ pub(super) fn poll(m: &Menu) -> bool {
 }
 /// The session is on, the player still by the closet.
 pub(super) fn current() -> bool {
+    let pl = player();
+    if pl.is_null() {
+        return false;
+    }
     let Some(at) = with(|s| s.as_ref().map(|s| s.opened_at)) else { return false };
-    let (Some(a), Ok(p)) = (at, super::belt::m::<[f32; 4]>(&player(), "GetWorldPosition", &[])) else { return true };
+    let (Some(a), Ok(p)) = (at, super::belt::m::<[f32; 4]>(&pl, "GetWorldPosition", &[])) else { return true };
     (0..3).map(|i| (a[i] - p[i]).powi(2)).sum::<f32>() <= WALK_AWAY_M * WALK_AWAY_M
 }
 /// The menu's frame while the wardrobe is shown: the clothes' pictures fitted as they load, the panel drawn again once
 /// a request has been applied.
 pub(super) fn tick(m: &mut Menu) {
+    if player().is_null() {
+        return;
+    }
     gp::fit_images(m);
+    if m.gp.inv.s.wardrobe {
+        return super::menu_inventory::update(m);
+    }
     let due = session(|s| s.refresh_at.is_some_and(|t| m.time >= t) && s.refresh_at.take().is_some()).unwrap_or(false);
     if due {
         redraw(m);
@@ -498,6 +508,9 @@ pub(super) fn detach() {
 // ---------------------------------------------------------------- the panels
 /// `host` is the wardrobe's canvas at (WD_X, P1Y) on the menu canvas.
 pub(super) fn draw(m: &mut Menu, host: &Handle) {
+    if super::menu_invdata::wd_available() {
+        return super::menu_inventory::apartment(m, host, WD_X);
+    }
     let (selected, area_index, armed, keep) =
         with(|s| s.as_ref().map_or((None, FIRST_AREA, None, [None; 2]), |s| (s.selected, s.area.min(AREAS.len() - 1), s.delete_armed, s.scroll)));
     let all = sets();

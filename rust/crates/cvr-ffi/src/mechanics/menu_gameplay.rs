@@ -262,10 +262,10 @@ pub(super) fn text_rows(rows: &mut Vec<Row>, text: &str, width: f64, color: Opti
         rows.push(Row {
             h: size + 12.0,
             build: Rc::new(move |m: &mut Menu, c: &Handle, it: RowCtx| {
-                k::text(c, 22.0, 0.0, it.cw - 44.0, size + 12.0, &line, size, col, "left", false);
                 if !line.is_empty() {
-                    button(m, "p2", &At { ox: it.vx, oy: it.y, view: Some(it.view.clone()) }, 0.0, 0.0, it.cw, size + 12.0, None, None);
+                    k::text(c, 22.0, 0.0, it.cw - 44.0, size + 12.0, &line, size, col, "left", false);
                 }
+                button(m, "p2", &At { ox: it.vx, oy: it.y, view: Some(it.view.clone()) }, 0.0, 0.0, it.cw, size + 12.0, None, None);
             }),
         });
     }

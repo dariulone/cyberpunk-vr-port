@@ -17,6 +17,22 @@ fn native<T: crate::script_call::Ret>(name: &str, values: &[Value]) -> Option<T>
     super::belt::native::<T>(name, values)
 }
 
+/// `gameCallbackLifetime::Forever` (1; `Session` is 0).
+/// Keeping our `gameScriptableService` callbacks alive across session transitions prevents Codeware's
+/// `Resource/PostLoad` controller from detaching its MinHook trampoline (`0x4103A0`) while engine `JobQueue`
+/// workers still hold in-flight closures pointing at that trampoline, and ensures `VRPortLobbyExposure` stays
+/// subscribed across reloads/menu transitions.
+const LIFETIME_FOREVER: f64 = 1.0;
+
+fn set_forever(handler: &red4ext_abi::handle::Handle) -> bool {
+    if handler.is_null() {
+        return false;
+    }
+    rt::call_typed(handler, "SetLifetime", &["gameCallbackLifetime"], &[A::N(LIFETIME_FOREVER)])
+        .or_else(|| rt::call(handler, "SetLifetime", &[A::N(LIFETIME_FOREVER)]))
+        .is_some()
+}
+
 /// OnLoad: the post-load callbacks of the two resource types and the session's ready.
 fn lobby_load(call: &mut Call) {
     let this = call.this();
@@ -26,15 +42,26 @@ fn lobby_load(call: &mut Call) {
         call.skip();
         return;
     }
+    let mut forever_ok = 0u32;
     for (function, resource) in [("OnAreaParameters", "worldEnvironmentAreaParameters"), ("OnEnvironment", "worldEnvironmentDefinition")] {
         let handler = rt::obj(&callbacks, "RegisterCallback", &[n("Resource/PostLoad"), A::H(&this), n(function)]);
         let target = rt::static_obj("ResourceTarget", "Type", &[n(resource)]);
-        if !handler.is_null() && !target.is_null() {
-            rt::call(&handler, "AddTarget", &[A::H(&target)]);
+        if !handler.is_null() {
+            if set_forever(&handler) {
+                forever_ok += 1;
+            }
+            if !target.is_null() {
+                rt::call(&handler, "AddTarget", &[A::H(&target)]);
+            }
         }
     }
-    rt::call(&callbacks, "RegisterCallback", &[n("Session/Ready"), A::H(&this), n("OnSessionReady")]);
-    rt::call(&callbacks, "RegisterCallback", &[n("Session/BeforeEnd"), A::H(&this), n("OnSessionBeforeEnd")]);
+    for (event, function) in [("Session/Ready", "OnSessionReady"), ("Session/BeforeEnd", "OnSessionBeforeEnd")] {
+        let handler = rt::obj(&callbacks, "RegisterCallback", &[n(event), A::H(&this), n(function)]);
+        if set_forever(&handler) {
+            forever_ok += 1;
+        }
+    }
+    cvr_host::log!("[lobby] exposure service callbacks registered (lifetime=Forever on {forever_ok}/4)\n");
     call.skip();
 }
 /// OnAreaParameters / OnEnvironment: the loaded resource's exposure settings collected.

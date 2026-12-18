@@ -906,9 +906,10 @@ fn edible_of(e: &Handle) -> Option<Option<Edible>> {
     }
     let item = item_id(&io).ok()?;
     let action = |name: &str| {
-        let f = crate::script_call::static_function("ItemActionsHelper", name)?;
+        let values = [Value::Ptr(item.as_ptr().cast())];
+        let f = crate::script_call::static_function_for("ItemActionsHelper", name, &values)?;
         // SAFETY: a static with the ItemID in place.
-        unsafe { crate::script_call::invoke_handle(core::ptr::null_mut(), f, &[Value::Ptr(item.as_ptr().cast())]) }
+        unsafe { crate::script_call::invoke_handle(core::ptr::null_mut(), f, &values) }
     };
     let drink = action("GetDrinkAction").is_some_and(|a| !a.is_null());
     let eat = action("GetEatAction").is_some_and(|a| !a.is_null());
@@ -978,7 +979,7 @@ fn hands(w: &mut World, pl: &Handle, dt: f64) -> R<()> {
 /// The thing a hand reaches for: nearest the palm within NEAR, else the one its palm points at within PULL_RANGE.
 fn choose(w: &World, hd: &WHand) -> Option<(usize, Kind, f64)> {
     let pos = hd.pos.filter(|_| !hd.busy)?;
-    let fresh = |t: &Thing| w.snubbed.get(&t.id).copied().unwrap_or(-1.0) < w.time;
+    let fresh = |t: &Thing| w.snubbed.get(&t.id).copied().unwrap_or(-1.0) < w.time && !super::door_panel::claims_green_door(t.id);
     let mut best: Option<(usize, f64)> = None;
     for (i, t) in w.things.iter().enumerate() {
         if let Some(tp) = t.pos.filter(|_| fresh(t)) {
@@ -1293,9 +1294,10 @@ fn swallow_frame(w: &mut World, pl: &Handle) {
     if has {
         let (item, drink) = (sw.item, sw.drink);
         w.swallow = None;
-        let ok = crate::script_call::static_function("ItemActionsHelper", if drink { "DrinkItem" } else { "EatItem" })
+        let values = [Value::Handle(pl), Value::Ptr(item.as_ptr().cast()), Value::Bool(true)];
+        let ok = crate::script_call::static_function_for("ItemActionsHelper", if drink { "DrinkItem" } else { "EatItem" }, &values)
             // SAFETY: the static with the player and the ItemID.
-            .and_then(|f| unsafe { crate::script_call::invoke::<()>(core::ptr::null_mut(), f, &[Value::Handle(pl), Value::Ptr(item.as_ptr().cast()), Value::Bool(true)]) })
+            .and_then(|f| unsafe { crate::script_call::invoke::<()>(core::ptr::null_mut(), f, &values) })
             .is_some();
         log!("[VRReach] {}: {} (from Rust)\n", if drink { "drink" } else { "eat" }, if ok { "done" } else { "failed" });
     } else if w.time > sw.till {
@@ -1413,7 +1415,7 @@ fn world_update(w: &mut World, dt: f64, marks: &mut [Option<Mark>; 2]) {
         let mut score: Option<f64> = None;
         for hand in 1..=2 {
             let hd = &w.hands[hand - 1];
-            if !(hd.grip && hd.grip_prev) {
+            if !(hd.grip && hd.grip_prev) && !super::door_panel::owns_hand(hand - 1) {
                 if let Some((i, kind, by)) = choose(w, hd) {
                     let sc = if kind == Kind::Near { 0.0 } else { 10.0 } + by;
                     if score.is_none_or(|s| sc < s) {

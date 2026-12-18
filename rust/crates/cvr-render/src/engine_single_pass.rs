@@ -175,12 +175,14 @@ struct Thread {
     /// Lists that got broadcast draws (their state given back after the record).
     lists: [usize; 4],
     list_count: usize,
-    /// A learned chunk's serial; the left record's draw signatures not yet taken by a right draw, for which list and
-    /// chunk.
+    /// A learned chunk's serial.
     chunk_serial: u64,
-    learn: Vec<u64>,
-    learn_list: usize,
-    learn_serial: u64,
+}
+const _: () = assert!(!core::mem::needs_drop::<Thread>());
+struct Learn {
+    entries: Vec<u64>,
+    list: usize,
+    serial: u64,
 }
 impl Thread {
     const fn new() -> Self {
@@ -201,14 +203,21 @@ impl Thread {
             lists: [0; 4],
             list_count: 0,
             chunk_serial: 0,
-            learn: Vec::new(),
-            learn_list: 0,
-            learn_serial: u64::MAX,
         }
     }
 }
 thread_local! {
+    /// Kept trivial (`!needs_drop`) so every per-draw/per-bind `with()` lowers to a direct TLS load
+    /// instead of a lazy-destructor registration call on MSVC.
     static THREAD: UnsafeCell<Thread> = const { UnsafeCell::new(Thread::new()) };
+    /// Separate `Drop` TLS used only during rare learning/revalidation frames.
+    static LEARN: core::cell::RefCell<Learn> = const {
+        core::cell::RefCell::new(Learn {
+            entries: Vec::new(),
+            list: 0,
+            serial: u64::MAX,
+        })
+    };
 }
 /// The thread's state for a closure that calls nothing that reaches back here.
 fn with<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
@@ -290,33 +299,34 @@ pub(crate) fn note_mismatch(why: usize) {
 /// not the camera tables, not the per-instance data the engine uploads per record): the left record's are kept, each
 /// right one must take one of them -- the same draws in any order. One the left record does not have marks the chunk.
 pub(crate) fn learned_draw(list: usize, signature: u64) {
-    let unmatched = with(|t| {
-        if t.recording == 0 {
-            return false;
-        }
-        match t.phase {
-            Phase::LearnLeft => {
-                if t.learn_list != list || t.learn_serial != t.chunk_serial {
-                    t.learn_list = list;
-                    t.learn_serial = t.chunk_serial;
-                    t.learn.clear();
+    let (phase, serial) = with(|t| if t.recording == 0 { (Phase::Idle, 0) } else { (t.phase, t.chunk_serial) });
+    let unmatched = match phase {
+        Phase::LearnLeft => {
+            LEARN.with_borrow_mut(|l| {
+                if l.list != list || l.serial != serial {
+                    l.list = list;
+                    l.serial = serial;
+                    l.entries.clear();
                 }
-                t.learn.push(signature);
-                false
-            }
-            Phase::LearnRight => match t.learn.iter().position(|&s| s == signature) {
-                Some(i) if t.learn_list == list && t.learn_serial == t.chunk_serial => {
-                    t.learn.swap_remove(i);
+                l.entries.push(signature);
+            });
+            false
+        }
+        Phase::LearnRight => {
+            let miss = LEARN.with_borrow_mut(|l| match l.entries.iter().position(|&s| s == signature) {
+                Some(i) if l.list == list && l.serial == serial => {
+                    l.entries.swap_remove(i);
                     false
                 }
-                _ => {
-                    t.chunk_differs = true;
-                    true
-                }
-            },
-            _ => false,
+                _ => true,
+            });
+            if miss {
+                with(|t| t.chunk_differs = true);
+            }
+            miss
         }
-    });
+        _ => false,
+    };
     if unmatched {
         let stage = with(|t| t.stage);
         note_why(stage, 12);
@@ -630,31 +640,38 @@ pub unsafe extern "C" fn materialize(binding: *mut u64, context: *mut c_void, fl
         if layout.is_null() || descriptors.is_null() {
             break;
         }
-        let (binds, counts, bound) = with(|t| (t.binds, t.bind_count, t.bound_params));
-        let mut dirty = 0u64;
-        let mut params = 0u64;
-        let mut swapped: [(u32, u64); MAX_BINDS] = [(0, 0); MAX_BINDS];
-        let mut n = 0;
-        for i in 0..counts[0].min(counts[1]) {
-            let (left, right) = (binds[0][i], binds[1][i]);
-            if left.slot != right.slot || left.stage != right.stage || left.index != right.index {
-                continue;
+        let (dirty, params, swapped, n) = with(|t| {
+            let bound = t.bound_params;
+            if bound == 0 {
+                return (0u64, 0u64, [(0u32, 0u64); MAX_BINDS], 0usize);
             }
-            let Some(table) = locate(layout, left.stage, left.slot) else { continue };
-            if table.compute || table.index != left.index || table.parameter >= 64 || (bound >> table.parameter) & 1 == 0 {
-                continue;
+            let count_pairs = t.bind_count[0].min(t.bind_count[1]);
+            let mut dirty = 0u64;
+            let mut params = 0u64;
+            let mut swapped: [(u32, u64); MAX_BINDS] = [(0, 0); MAX_BINDS];
+            let mut n = 0;
+            for i in 0..count_pairs {
+                let (left, right) = (t.binds[0][i], t.binds[1][i]);
+                if left.slot != right.slot || left.stage != right.stage || left.index != right.index {
+                    continue;
+                }
+                let Some(table) = locate(layout, left.stage, left.slot) else { continue };
+                if table.compute || table.index != left.index || table.parameter >= 64 || (bound >> table.parameter) & 1 == 0 {
+                    continue;
+                }
+                let slot = descriptors.add(table.index as usize);
+                if *slot != left.descriptor {
+                    count(C_NO_CAMERA);
+                    continue;
+                }
+                *slot = right.snapshot;
+                swapped[n] = (table.index, left.descriptor);
+                n += 1;
+                dirty |= 1u64 << table.table;
+                params |= 1u64 << table.parameter;
             }
-            let slot = descriptors.add(table.index as usize);
-            if *slot != left.descriptor {
-                count(C_NO_CAMERA);
-                continue;
-            }
-            *slot = right.snapshot;
-            swapped[n] = (table.index, left.descriptor);
-            n += 1;
-            dirty |= 1u64 << table.table;
-            params |= 1u64 << table.parameter;
-        }
+            (dirty, params, swapped, n)
+        });
         if dirty == 0 {
             break;
         }

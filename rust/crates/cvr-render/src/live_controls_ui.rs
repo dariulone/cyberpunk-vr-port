@@ -149,6 +149,7 @@ mod table {
                     crate::eye_gaze::write_current_settings(file);
                     crate::foveated_fsr::write_current_settings(file);
                     crate::foveated_lighting::write_current_settings(file);
+                    crate::foveated_nr::write_current_settings(file);
                 }
                 3 => crate::vrs::cvr_vrs_write_settings(file, at(s.vrs.as_ptr())),
                 4 => crate::hidden_area::cvr_hidden_area_write_settings(file, at(s.hiddenArea.as_ptr())),
@@ -244,6 +245,7 @@ extern "C" {
     static mut CyberpunkVR_SubmitChainSetting: i32;
     static mut CyberpunkVR_DeferPresentSetting: i32;
     static mut CyberpunkVR_GtSkipRenderQueueSetting: i32;
+    static mut CyberpunkVR_StreamingPlaced: i32;
     static mut CyberpunkVR_ViewDataFixMask: u32;
     static mut CyberpunkVR_EnvMirrorMask: u32;
     static mut CyberpunkVR_BdCamDirty: i32;
@@ -532,6 +534,8 @@ pub unsafe extern "C" fn cvr_make_live_controls_ui_state(state: *mut LiveControl
     st.xrContactMargin = lc!(xrContactMargin);
     st.xrWheelAnywhere = lc!(xrWheelAnywhere);
     st.xrWeaponGripHold = lc!(xrWeaponGripHold);
+    st.xrMeleePierce = lc!(xrMeleePierce);
+    st.xrMeleePierceDrop = lc!(xrMeleePierceDrop);
     st.xrBikeBarLockDeg = lc!(xrBikeBarLockDeg);
     st.xrBikeBodyLean = lc!(xrBikeBodyLean);
 }
@@ -589,6 +593,8 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     o.f(c"xr_force_fov=%.3f\n", st.xrForceFov);
     o.i(c"xr_menu_rect=%d\n", b(st.xrMenuRect != 0));
     o.f(c"xr_menu_fov=%.3f\n", st.xrMenuFov);
+    o.i(c"xr_world_ui_atlas=%d\n", crate::world_ui_atlas::setting().pixels() as i32);
+    o.i(c"xr_world_ui_coverage_fix=%d\n", b(crate::world_ui_atlas::setting().coverage_fix()));
     o.f(
         c"xr_menu_follow_deg=%.3f\n",
         if st.xrMenuFollowDeg >= 5.0 {
@@ -600,6 +606,8 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     sub(&mut o, FRAMEGEN);
     sub(&mut o, FOVEATED);
     sub(&mut o, VRS);
+    o.i(c"xr_dlss_preset=%d\n", crate::dlss_presets::policy());
+    o.f(c"xr_vrs_adaptive_cutoff=%.3f\n", crate::engine_vrs::cutoff());
     sub(&mut o, HIDDEN_AREA);
     o.i(c"xr_mono_cascades=%d\n", b(st.monoCascades != 0));
     o.i(c"xr_mono_mode=%d\n", b(st.monoMode != 0));
@@ -730,6 +738,10 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     o.i(
         c"xr_gt_skip_render_queue=%d\n",
         g!(CyberpunkVR_GtSkipRenderQueueSetting),
+    );
+    o.i(
+        c"xr_streaming_placed=%d\n",
+        g!(CyberpunkVR_StreamingPlaced),
     );
     // SAFETY: the C++ half's int.
     o.i(c"xr_submit_chain_rev=%d\n", unsafe {
@@ -1120,6 +1132,8 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     o.f(c"xr_contact_margin=%.3f\n", st.xrContactMargin);
     o.i(c"xr_wheel_anywhere=%d\n", b(st.xrWheelAnywhere != 0));
     o.i(c"xr_weapon_grip_hold=%d\n", b(st.xrWeaponGripHold != 0));
+    o.i(c"xr_melee_pierce=%d\n", b(st.xrMeleePierce != 0));
+    o.i(c"xr_melee_pierce_drop=%d\n", b(st.xrMeleePierceDrop != 0));
     o.f(
         c"xr_wheel_radius2=%.3f\n",
         if st.xrWheelRadius > 0.0 {
@@ -1635,6 +1649,8 @@ pub unsafe extern "C" fn SetLiveControlsUiState(
     lc_set!(xrContactMargin, if st.xrContactMargin < 0.0 { 0.0 } else if st.xrContactMargin > 0.05 { 0.05 } else { st.xrContactMargin });
     lc_set!(xrWheelAnywhere, b(st.xrWheelAnywhere != 0));
     lc_set!(xrWeaponGripHold, b(st.xrWeaponGripHold != 0));
+    lc_set!(xrMeleePierce, b(st.xrMeleePierce != 0));
+    lc_set!(xrMeleePierceDrop, b(st.xrMeleePierceDrop != 0));
     lc_set!(xrWheelHorn, b(st.xrWheelHorn != 0));
     lc_set!(xrVehicleGunTrigger, b(st.xrVehicleGunTrigger != 0));
     let rr = st.xrWheelRadius;

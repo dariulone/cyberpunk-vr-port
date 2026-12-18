@@ -186,8 +186,8 @@ extern "C" __declspec(dllexport) float CyberpunkVR_ScannerEarY = -0.08f;
 extern "C" __declspec(dllexport) float CyberpunkVR_ScannerEarZ =  0.08f;
 // How near the ear point counts, and how much wider it has to get before it stops counting. The margin
 // is what keeps a hand sitting on the boundary from chattering.
-extern "C" __declspec(dllexport) float CyberpunkVR_ScannerEarRadius = 0.22f;
-extern "C" __declspec(dllexport) float CyberpunkVR_ScannerEarMargin = 0.04f;
+extern "C" __declspec(dllexport) float CyberpunkVR_ScannerEarRadius = 0.17f;
+extern "C" __declspec(dllexport) float CyberpunkVR_ScannerEarMargin = 0.03f;
 // The two debounce windows, milliseconds. Asymmetric on purpose: arming is a decision, dropping is a
 // dropout, so a bad tick has to be swallowed rather than believed.
 extern "C" __declspec(dllexport) int32_t CyberpunkVR_ScannerEnterMs = 80;
@@ -216,15 +216,15 @@ extern "C" __declspec(dllexport) int32_t CyberpunkVR_VehicleDialogConfirmOnA = 1
 // Defined in Rust: rust/crates/cvr-render/src/input_exports.rs.
 #else
 extern "C" __declspec(dllexport) int32_t CyberpunkVR_ScannerStickNav      = 1;
-extern "C" __declspec(dllexport) float   CyberpunkVR_ScannerStickNavFire  = 0.90f;
-extern "C" __declspec(dllexport) float   CyberpunkVR_ScannerStickNavRearm = 0.50f;
+extern "C" __declspec(dllexport) float   CyberpunkVR_ScannerStickNavFire  = 0.70f;
+extern "C" __declspec(dllexport) float   CyberpunkVR_ScannerStickNavRearm = 0.40f;
 
 // SCANNER, WORKED WITH ONE HAND. What each of these has to become is not a preference: the game
 // binds the hack list to the D-PAD, applying to X, the scanner's tab to RB and the tag to the right
 // stick click. The block that emits them, down in the merge, names the file every one of those was
 // read out of. Each is separately switchable because each takes a button away from gameplay.
 extern "C" __declspec(dllexport) int32_t CyberpunkVR_ScannerFaceNav     = 1;   // left Y up, left X down / apply
-extern "C" __declspec(dllexport) int32_t CyberpunkVR_ScannerTriggerTag  = 1;   // right trigger tags, and does not fire
+extern "C" __declspec(dllexport) int32_t CyberpunkVR_ScannerTriggerTag  = 0;   // legacy override: 0 lets RT fire in scanner (R3 tags, Y switches tab)
 #endif
 // Raised by the weapon module while the weapon is carried in the LEFT hand (see TwoHandGrip.cpp).
 #if !CVR_RUST_VRIK

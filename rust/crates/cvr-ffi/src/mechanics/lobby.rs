@@ -230,8 +230,28 @@ fn update(l: &mut Lobby, dt: f64) {
             holo::close(l);
         }
     }
-    // VRLobbyActive's own answer, without the script call.
-    let active = cvr_render::menu_lobby::active();
+    // VRLobbyActive's own answer, guarded by IsPreGame so a stale main-menu counter can never hijack a live save
+    // and teleport the player underground to the lobby coordinates. Only query IsPreGame while lobby is active
+    // (avoids 2 VM script calls every frame during normal gameplay).
+    let lobby_on = cvr_render::menu_lobby::active();
+    let pre_game = if lobby_on {
+        super::requests_handler()
+            .ok()
+            .filter(|r| !r.is_null())
+            .and_then(|rh| ink::get::<bool>(&rh, "IsPreGame", &[]))
+            .unwrap_or(true)
+    } else {
+        false
+    };
+    if !pre_game && lobby_on {
+        log!("[VRLobby] live gameplay session detected (IsPreGame=false); closing stale main-menu lobby state\n");
+        let mut guard = 0;
+        while cvr_render::menu_lobby::active() && guard < 16 {
+            native::<()>("VREngineStereoMenuClosed", &[]);
+            guard += 1;
+        }
+    }
+    let active = pre_game && lobby_on;
     l.sound.update(dt);
     if !active {
         super::lobby_intro::stop(l);

@@ -312,84 +312,24 @@ fn scene_suspend_control(
 
 /// DrawVRHandsControls: everything that used to live only in the desktop CET window; values reach the arm IK through
 /// the manager. The defaults mirror the plugin's baked calibration, so the rig behaves the same before anything is
-/// touched.
-#[no_mangle]
-pub extern "C" fn cvr_draw_vr_hands_controls() {
+/// Body, roomscale, calibration, manual IK, full-body tracking, and face tracking (Page 2: BODY).
+fn draw_body_page(st: &mut LiveControlsUiState) -> bool {
     let rt = hands_rt();
-    let mut h = HANDS.lock().unwrap_or_else(|p| p.into_inner());
-    // Must be 4 = full-arm IK (what the CET "Start VR Tracking" button uses).
-    if ui::checkbox(c"Start VR hand tracking", &mut h.tracking) {
-        (rt.set_vr_hand_tracking_mode)(if h.tracking { 4 } else { 0 });
-    }
-    ui::same_line();
-    if ui::button(c"Log VR Diag") {
-        (rt.request_vr_diag)();
-    }
-    ui::tooltip(c"Dumps gizmo vs. bone poses to vrik_diag.txt (next to dxgi.dll)\nfor tuning the arm IK. Same as the CET 'Log VR Diag' button.");
+    let mut changed = false;
 
-    ui::separator();
-    // One body-yaw policy; the compatible ini flags persisted together.
-    {
-        let mut st = ui_state();
+    if ui::collapsing_header(c"BODY & ROOMSCALE", DEFAULT_OPEN) {
         let mut hands_only = st.xrBodyHandsOnly != 0;
         if ui::checkbox(c"Hands only (hide the body)", &mut hands_only) {
             st.xrBodyHandsOnly = hands_only as i32;
-            persist(&st);
+            persist(st);
+            changed = true;
         }
         ui::tooltip(c"Draw only your hands: the rest of the body and all clothing are hidden,\nthe arms are cut at the wrists. The tactical belt and the weapons\nhanging in their holsters stay visible.");
-        // main's 0.2.4: the physical hands' switches (the VR menu has them too)
-        let mut collision = st.xrHandCollision != 0;
-        if ui::checkbox(c"Hand collision", &mut collision) {
-            st.xrHandCollision = collision as i32;
-            persist(&st);
-        }
-        ui::tooltip(c"Hands and arms stop at the body and at each other.\nEmpty hands also stop at walls and furniture (static world geometry).\nOnly the drawn arm stops; your real hand does not.");
-        let mut collision_vehicle = st.xrHandCollisionVehicle != 0;
-        if ui::checkbox(c"Hand collision in vehicles", &mut collision_vehicle) {
-            st.xrHandCollisionVehicle = collision_vehicle as i32;
-            persist(&st);
-        }
-        ui::tooltip(c"Seated, hands stop at the car's cabin, the body and each other.\nA hand on the wheel is never stopped.");
-        let mut hand_push = st.xrHandPush != 0;
-        if ui::checkbox(c"Hands push loose objects", &mut hand_push) {
-            st.xrHandPush = hand_push as i32;
-            persist(&st);
-        }
-        ui::tooltip(c"An empty hand clear of the body shoves bottles, crates and the like, and a hand pressed\nagainst a light prop knocks that one prop loose. Never in a vehicle.\nExperimental: turn it off if the player is ever thrown about.");
-        let mut prop_grab = st.xrPropGrab != 0;
-        if ui::checkbox(c"Pick up small objects", &mut prop_grab) {
-            st.xrPropGrab = prop_grab as i32;
-            persist(&st);
-        }
-        ui::tooltip(c"Squeeze the grip at a loose object to carry it, let go to drop or throw it. One hand lifts\nabout 6 kg, two about 30, and the other hand can take it over.\nExperimental: turn it off if the player is ever thrown about.");
-        let mut debug_view = st.xrDebugView != 0;
-        if ui::checkbox(c"Show collision shapes and rays", &mut debug_view) {
-            st.xrDebugView = debug_view as i32;
-            persist(&st);
-        }
-        ui::tooltip(c"For finding faults, and it costs frame rate. Stays off after a restart.\nBlue the hands, cyan the fingers, magenta people. From PhysX within 2 m: grey the world, yellow what moves.\nRays: green free, red up to what they hit. In a carried thing: orange the place taken, white the palm.");
-        let mut carry_picture = st.xrCarryPicture != 0;
-        if ui::checkbox(c"Carried objects stick to the hand", &mut carry_picture) {
-            st.xrCarryPicture = carry_picture as i32;
-            persist(&st);
-        }
-        ui::tooltip(c"Draws a carried thing on the hand in the same frame, while its body follows in the physics.\nAgainst a wall the picture goes back to the body. Off: the picture is on the body, and trails a swing.");
-        let mut lead_ms = st.xrCarryLead * 1000.0;
-        if ui::slider_float(c"Carried objects lead the hand (ms)", &mut lead_ms, 0.0, 100.0, c"%.0f") {
-            st.xrCarryLead = lead_ms * 0.001;
-            persist(&st);
-        }
-        ui::tooltip(c"Physics reaches the screen after the hand does. Raise it until a thing swung fast stops trailing the hand,\nlower it if it runs ahead when the hand stops.");
-        let mut contact_cm = st.xrContactMargin * 100.0;
-        if ui::slider_float(c"Distance kept from surfaces (cm)", &mut contact_cm, 0.0, 5.0, c"%.1f") {
-            st.xrContactMargin = contact_cm * 0.01;
-            persist(&st);
-        }
-        ui::tooltip(c"The game's collision is simpler and often smaller than what is drawn. More distance keeps\nhands and fingers out of the mesh, and makes them stop a little before they touch.");
         let mut roomscale = st.xrRoomscaleMovement != 0;
         if ui::checkbox(c"Roomscale movement", &mut roomscale) {
             st.xrRoomscaleMovement = roomscale as i32;
-            persist(&st);
+            persist(st);
+            changed = true;
         }
         ui::tooltip(c"Move the player capsule with physical horizontal head movement.\nUses native collision/steps and preserves stick or WASD movement.\nSuspended in menus, vehicles and scripted movement.");
         // cvr::body::RotationMode: Off, HeadCone, Tracked, Hybrid, HeadLed.
@@ -418,15 +358,15 @@ pub extern "C" fn cvr_draw_vr_hands_controls() {
             st.xrTrackedBodyRotation = (mode == 2) as i32;
             st.xrHybridBodyRotation = (mode == 3) as i32;
             st.xrHeadLedBodyRotation = (mode == 4) as i32;
-            persist(&st);
+            persist(st);
+            changed = true;
         }
         ui::tooltip(c"Head-led: the body stays while the head looks within 10 degrees, then turns\nto the head at 300 deg/s; looking down (past 30 degrees) it stays until 70 degrees. No controllers.\nHybrid: the head cone upright, HMD + controllers looking down or bent.\nHMD + controllers always disables the body cones. Missing tracking holds heading.");
         let tracked_body = mode == 2;
         let hybrid_body = mode == 3;
         let body_rot = mode != 0;
-        // VRIK's cutscene suspension: each combo marks its own default (on foot Tier 3+, in a vehicle Tier 4+).
         scene_suspend_control(
-            &mut st,
+            st,
             false,
             "Suspend VRIK in cutscenes (on foot)",
             "##cutsceneSuspend",
@@ -441,7 +381,7 @@ pub extern "C" fn cvr_draw_vr_hands_controls() {
             c"Applies only on foot. VRIK yields to the scene animation at or above this tier.\nThe vehicle threshold is configured separately below.",
         );
         scene_suspend_control(
-            &mut st,
+            st,
             true,
             "Suspend VRIK in cutscenes (vehicle)",
             "##cutsceneSuspendVehicle",
@@ -465,7 +405,8 @@ pub extern "C" fn cvr_draw_vr_hands_controls() {
                 c"%.0f deg",
             ) {
                 st.xrSceneCamComfortDeg = comfort;
-                persist(&st);
+                persist(st);
+                changed = true;
             }
             ui::tooltip(c"While a scene drives the camera, its turning within this angle does not\nturn the view; past it the view eases after the scene camera. Cuts still switch at once.\n0 = the scene camera exactly as the game moves it. Default: 30 degrees.");
         }
@@ -473,9 +414,10 @@ pub extern "C" fn cvr_draw_vr_hands_controls() {
         let mut cone = st.xrBodyFreeLookDeg;
         if ui::slider_float(c"Free-look cone", &mut cone, 0.0, 60.0, c"%.0f deg") {
             st.xrBodyFreeLookDeg = cone;
-            persist(&st);
+            persist(st);
+            changed = true;
         }
-        ui::tooltip(c"How far your head may turn before the body starts coming around.\nThe body settles toward the centre, then restores the full free-look zone.\nDefault: 10 degrees. Hybrid uses this value while looking ahead.");
+        tooltip_allow_disabled(c"How far your head may turn before the body starts coming around.\nThe body settles toward the centre, then restores the full free-look zone.\nDefault: 10 degrees. Hybrid uses this value while looking ahead.");
         ui::end_disabled();
         ui::begin_disabled(mode != 1);
         let mut down_cone = st.xrBodyFreeLookDownDeg;
@@ -487,9 +429,10 @@ pub extern "C" fn cvr_draw_vr_hands_controls() {
             c"%.0f deg",
         ) {
             st.xrBodyFreeLookDownDeg = down_cone;
-            persist(&st);
+            persist(st);
+            changed = true;
         }
-        ui::tooltip(c"Extra room to reach chest-mounted items.\nBlends in from 10 to 30 degrees of downward head tilt.\nNever narrows the normal cone; set the same value to disable widening.");
+        tooltip_allow_disabled(c"Extra room to reach chest-mounted items.\nBlends in from 10 to 30 degrees of downward head tilt.\nNever narrows the normal cone; set the same value to disable widening.");
         let mut swim_cone = st.xrBodyFreeLookSwimDeg;
         if ui::slider_float(
             c"Free-look cone in water",
@@ -499,9 +442,10 @@ pub extern "C" fn cvr_draw_vr_hands_controls() {
             c"%.0f deg",
         ) {
             st.xrBodyFreeLookSwimDeg = swim_cone;
-            persist(&st);
+            persist(st);
+            changed = true;
         }
-        ui::tooltip(c"One fixed cone on the surface and underwater.\nLooking down and physical bending do not widen it. Default: 5 degrees.");
+        tooltip_allow_disabled(c"One fixed cone on the surface and underwater.\nLooking down and physical bending do not widen it. Default: 5 degrees.");
         ui::end_disabled();
         if tracked_body {
             ui::text_disabled(
@@ -524,91 +468,36 @@ pub extern "C" fn cvr_draw_vr_hands_controls() {
             c"%.1f cm",
         ) {
             st.xrBodyMoveRadius = radius_cm * 0.01;
-            persist(&st);
+            persist(st);
+            changed = true;
         }
         ui::tooltip(c"Small physical head movements leave the body in place.\nOutside this zone the body follows smoothly; camera tracking remains immediate.");
-        if body_rot && !tracked_body && g!(CyberpunkVR_RuntimeDiagnostics) != 0 {
-            ui::text(
-                c"active cone %.1f deg | realign %+.1f deg | head-vs-body %+.1f deg",
+        ui::rec_section_end();
+    }
+
+    if ui::collapsing_header(c"CALIBRATION", DEFAULT_OPEN) {
+        let c_state = (rt.get_calibration_state)();
+        if c_state == 1 {
+            let prog = (rt.get_calibration_progress)();
+            ui::text_colored(
+                [1.0, 0.9, 0.3, 1.0],
+                c"AUTO-CALIBRATING: stretch arms STRAIGHT OUT to the sides, stand straight facing forward. Hold for %.1fs (%.0f%%).",
                 &[
-                    Arg::F(g!(CyberpunkVR_BodyYawFollowDeadDeg) as f64),
-                    Arg::F(g!(CyberpunkVR_DebugBodyFollowOffsetDeg) as f64),
-                    Arg::F(g!(CyberpunkVR_DebugBodyFollowErrDeg) as f64),
+                    Arg::F(((1.0 - prog) * 4.0) as f64),
+                    Arg::F((prog * 100.0) as f64),
                 ],
             );
+            ui::progress_bar(prog, 280.0, 0.0);
+        } else {
+            if ui::button_sized(c"Start Auto-Calibration (T-pose, 4s)", 280.0, 0.0) {
+                (rt.start_auto_calibration)(4.0);
+            }
+            ui::tooltip(c"Press once, then stretch BOTH hands OUT to the sides at shoulder height\nand stand straight facing forward. The mod measures the controller\npositions, computes shoulder pivots + arm scale, and saves vrik_calibration.ini.");
+            if c_state == 2 {
+                ui::same_line();
+                ui::text_colored([0.4, 1.0, 0.4, 1.0], c"Saved.", &[]);
+            }
         }
-    }
-
-    ui::separator();
-    ui::text_unformatted(c"Hand IK Calibration (per hand: R = right, L = left)");
-
-    // TWO-WAY SYNC: the sliders follow the manager's live values (loaded from vrik_calibration.ini or auto-calibrated)
-    // whenever nothing is being dragged -- one-way, the first touch pushed the defaults over the real calibration.
-    let wb = WRIST_BASE;
-    if !ui::is_any_item_active() {
-        let mut c = [0.0f32; 14];
-        (rt.get_vr_hand_calib)(c.as_mut_ptr());
-        (h.scale_r, h.scale_l, h.height_r, h.height_l) = (c[0], c[1], c[2], c[3]);
-        (h.swing_r, h.swing_l, h.pole_r, h.pole_l) = (c[4], c[5], c[6], c[7]);
-        (h.w_rp, h.w_ry, h.w_rr) = (c[8] - wb[0], c[9] - wb[1], c[10] - wb[2]);
-        (h.w_lp, h.w_ly, h.w_lr) = (c[11] - wb[3], c[12] - wb[4], c[13] - wb[5]);
-    }
-
-    let mut cal_changed = false;
-    cal_changed |= ui::slider_float(c"Reach scale R", &mut h.scale_r, 0.80, 1.30, c"%.3f");
-    cal_changed |= ui::slider_float(c"Reach scale L", &mut h.scale_l, 0.80, 1.30, c"%.3f");
-    cal_changed |= ui::slider_float(c"Height R", &mut h.height_r, -0.20, 0.50, c"%.3f m");
-    cal_changed |= ui::slider_float(c"Height L", &mut h.height_l, -0.20, 0.50, c"%.3f m");
-    cal_changed |= ui::slider_float(c"Elbow swing R", &mut h.swing_r, -3.0, 3.0, c"%.2f");
-    cal_changed |= ui::slider_float(c"Elbow swing L", &mut h.swing_l, -3.0, 3.0, c"%.2f");
-    cal_changed |= ui::slider_float(c"Elbow pole R", &mut h.pole_r, -180.0, 180.0, c"%.1f deg");
-    cal_changed |= ui::slider_float(c"Elbow pole L", &mut h.pole_l, -180.0, 180.0, c"%.1f deg");
-
-    ui::separator();
-    ui::text_unformatted(c"Wrist rotation offset (palm/finger alignment, deg)");
-    cal_changed |= ui::slider_float(c"Wrist R pitch", &mut h.w_rp, -180.0, 180.0, c"%.1f");
-    cal_changed |= ui::slider_float(c"Wrist R yaw", &mut h.w_ry, -180.0, 180.0, c"%.1f");
-    cal_changed |= ui::slider_float(c"Wrist R roll", &mut h.w_rr, -180.0, 180.0, c"%.1f");
-    cal_changed |= ui::slider_float(c"Wrist L pitch", &mut h.w_lp, -180.0, 180.0, c"%.1f");
-    cal_changed |= ui::slider_float(c"Wrist L yaw", &mut h.w_ly, -180.0, 180.0, c"%.1f");
-    cal_changed |= ui::slider_float(c"Wrist L roll", &mut h.w_lr, -180.0, 180.0, c"%.1f");
-
-    ui::separator();
-    // Auto-calibration: a T-pose sampled from the same controller poses that draw the gizmo hands.
-    let c_state = (rt.get_calibration_state)();
-    if c_state == 1 {
-        let prog = (rt.get_calibration_progress)();
-        ui::text_colored(
-            [1.0, 0.9, 0.3, 1.0],
-            c"AUTO-CALIBRATING: stretch arms STRAIGHT OUT to the sides,",
-            &[],
-        );
-        ui::text_colored(
-            [1.0, 0.9, 0.3, 1.0],
-            c"stand straight facing forward. Hold for %.1fs (%.0f%%).",
-            &[
-                Arg::F(((1.0 - prog) * 4.0) as f64),
-                Arg::F((prog * 100.0) as f64),
-            ],
-        );
-        ui::progress_bar(prog, 280.0, 0.0);
-    } else {
-        if ui::button_sized(c"Start Auto-Calibration (T-pose, 4s)", 280.0, 0.0) {
-            (rt.start_auto_calibration)(4.0);
-        }
-        ui::tooltip(c"Press once, then stretch BOTH gizmo hands OUT to the sides at shoulder height\nand stand straight facing forward. The mod measures the visible controller\npositions, computes shoulder pivots + arm scale, and saves the result\nto vrik_calibration.ini.");
-        if c_state == 2 {
-            ui::same_line();
-            ui::text_colored([0.4, 1.0, 0.4, 1.0], c"Saved.", &[]);
-        }
-    }
-
-    ui::separator();
-    // Neutral rig alignment is automatic; this button only clears optional trims.
-    {
-        let mut cb = [0.0f32; 3];
-        (rt.get_camera_offset)(cb.as_mut_ptr());
-        ui::text_unformatted(c"Camera: neck + 12/10 cm forward, eyes + 10 cm up");
         if ui::button_sized(c"Reset camera to neck", 180.0, 0.0) {
             (rt.bake_camera_offset)();
         }
@@ -618,67 +507,162 @@ pub extern "C" fn cvr_draw_vr_hands_controls() {
             (rt.clear_camera_offset)();
             (rt.save_calibration)();
         }
-        ui::text(
-            c"camera mount: R %.3f  Fwd %.3f  Up %.3f",
-            &[
-                Arg::F(cb[0] as f64),
-                Arg::F(cb[1] as f64),
-                Arg::F(cb[2] as f64),
-            ],
+        ui::tooltip(c"Clears any saved camera mount trim back to zero.");
+        ui::rec_section_end();
+    }
+
+    if ui::collapsing_header(c"MANUAL IK CALIBRATION", 0) {
+        let mut h = HANDS.lock().unwrap_or_else(|p| p.into_inner());
+        let wb = WRIST_BASE;
+        if !ui::is_any_item_active() {
+            let mut c = [0.0f32; 14];
+            (rt.get_vr_hand_calib)(c.as_mut_ptr());
+            (h.scale_r, h.scale_l, h.height_r, h.height_l) = (c[0], c[1], c[2], c[3]);
+            (h.swing_r, h.swing_l, h.pole_r, h.pole_l) = (c[4], c[5], c[6], c[7]);
+            (h.w_rp, h.w_ry, h.w_rr) = (c[8] - wb[0], c[9] - wb[1], c[10] - wb[2]);
+            (h.w_lp, h.w_ly, h.w_lr) = (c[11] - wb[3], c[12] - wb[4], c[13] - wb[5]);
+        }
+        let mut cal_changed = false;
+        cal_changed |= ui::slider_float(c"Reach scale R", &mut h.scale_r, 0.80, 1.30, c"%.3f");
+        cal_changed |= ui::slider_float(c"Reach scale L", &mut h.scale_l, 0.80, 1.30, c"%.3f");
+        cal_changed |= ui::slider_float(c"Height R", &mut h.height_r, -0.20, 0.50, c"%.3f m");
+        cal_changed |= ui::slider_float(c"Height L", &mut h.height_l, -0.20, 0.50, c"%.3f m");
+        cal_changed |= ui::slider_float(c"Elbow swing R", &mut h.swing_r, -3.0, 3.0, c"%.2f");
+        cal_changed |= ui::slider_float(c"Elbow swing L", &mut h.swing_l, -3.0, 3.0, c"%.2f");
+        cal_changed |= ui::slider_float(c"Elbow pole R", &mut h.pole_r, -180.0, 180.0, c"%.1f deg");
+        cal_changed |= ui::slider_float(c"Elbow pole L", &mut h.pole_l, -180.0, 180.0, c"%.1f deg");
+        ui::separator();
+        ui::text_unformatted(c"Wrist rotation offset (palm/finger alignment, deg)");
+        cal_changed |= ui::slider_float(c"Wrist R pitch", &mut h.w_rp, -180.0, 180.0, c"%.1f");
+        cal_changed |= ui::slider_float(c"Wrist R yaw", &mut h.w_ry, -180.0, 180.0, c"%.1f");
+        cal_changed |= ui::slider_float(c"Wrist R roll", &mut h.w_rr, -180.0, 180.0, c"%.1f");
+        cal_changed |= ui::slider_float(c"Wrist L pitch", &mut h.w_lp, -180.0, 180.0, c"%.1f");
+        cal_changed |= ui::slider_float(c"Wrist L yaw", &mut h.w_ly, -180.0, 180.0, c"%.1f");
+        cal_changed |= ui::slider_float(c"Wrist L roll", &mut h.w_lr, -180.0, 180.0, c"%.1f");
+        let load = ui::button(c"Load");
+        ui::tooltip(c"Reload arm calibration from vrik_calibration.ini.");
+        ui::same_line();
+        if ui::button(c"Reset Defaults") {
+            (h.scale_r, h.scale_l, h.height_r, h.height_l) = (1.0, 1.0, 0.0, 0.0);
+            (h.swing_r, h.swing_l, h.pole_r, h.pole_l) = (1.0, 1.0, 0.0, 0.0);
+            (h.w_rp, h.w_ry, h.w_rr, h.w_lp, h.w_ly, h.w_lr) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            (rt.set_shoulder_anatomical)(0.14, -0.17, 0.05, -0.14, -0.17, 0.05);
+            cal_changed = true;
+        }
+        ui::tooltip(c"Reset arm reach, elbow, shoulder, and wrist offsets back to defaults.");
+        if cal_changed {
+            let calib = [
+                h.scale_r, h.scale_l, h.height_r, h.height_l,
+                h.swing_r, h.swing_l, h.pole_r, h.pole_l,
+                wb[0] + h.w_rp, wb[1] + h.w_ry, wb[2] + h.w_rr,
+                wb[3] + h.w_lp, wb[4] + h.w_ly, wb[5] + h.w_lr,
+            ];
+            (rt.set_vr_hand_calib)(calib.as_ptr());
+            h.cal_dirty = true;
+        }
+        if h.cal_dirty && !ui::is_any_item_active() {
+            (rt.save_calibration)();
+            h.cal_dirty = false;
+        }
+        if load {
+            (rt.load_calibration)();
+        }
+        ui::rec_section_end();
+    }
+
+    fbt_settings(&CONTROLS_RT);
+    face_tracking_settings();
+    changed
+}
+
+/// Hand physics, finger tracking, and weapon grip offsets (Page 3: HANDS).
+fn draw_hands_page(st: &mut LiveControlsUiState) -> bool {
+    let mut changed = false;
+
+    if ui::collapsing_header(c"HAND PHYSICS", DEFAULT_OPEN) {
+        let mut collision = st.xrHandCollision != 0;
+        if ui::checkbox(c"Hand collision", &mut collision) {
+            st.xrHandCollision = collision as i32;
+            persist(st);
+            changed = true;
+        }
+        ui::tooltip(c"Hands and arms stop at the body and at each other.\nEmpty hands also stop at walls and furniture (static world geometry).\nOnly the drawn arm stops; your real hand does not.");
+        let mut collision_vehicle = st.xrHandCollisionVehicle != 0;
+        if ui::checkbox(c"Hand collision in vehicles", &mut collision_vehicle) {
+            st.xrHandCollisionVehicle = collision_vehicle as i32;
+            persist(st);
+            changed = true;
+        }
+        ui::tooltip(c"Seated, hands stop at the car's cabin, the body and each other.\nA hand on the wheel is never stopped.");
+        let mut hand_push = st.xrHandPush != 0;
+        if ui::checkbox(c"Hands push loose objects", &mut hand_push) {
+            st.xrHandPush = hand_push as i32;
+            persist(st);
+            changed = true;
+        }
+        ui::tooltip(c"An empty hand clear of the body shoves bottles, crates and the like, and a hand pressed\nagainst a light prop knocks that one prop loose. Never in a vehicle.\nExperimental: turn it off if the player is ever thrown about.");
+        let mut prop_grab = st.xrPropGrab != 0;
+        if ui::checkbox(c"Pick up small objects", &mut prop_grab) {
+            st.xrPropGrab = prop_grab as i32;
+            persist(st);
+            changed = true;
+        }
+        ui::tooltip(c"Squeeze the grip at a loose object to carry it, let go to drop or throw it. One hand lifts\nabout 6 kg, two about 30, and the other hand can take it over.\nExperimental: turn it off if the player is ever thrown about.");
+        let mut carry_picture = st.xrCarryPicture != 0;
+        if ui::checkbox(c"Carried objects stick to the hand", &mut carry_picture) {
+            st.xrCarryPicture = carry_picture as i32;
+            persist(st);
+            changed = true;
+        }
+        ui::tooltip(c"Draws a carried thing on the hand in the same frame, while its body follows in the physics.\nAgainst a wall the picture goes back to the body. Off: the picture is on the body, and trails a swing.");
+        let mut lead_ms = st.xrCarryLead * 1000.0;
+        if ui::slider_float(c"Carried objects lead the hand (ms)", &mut lead_ms, 0.0, 100.0, c"%.0f") {
+            st.xrCarryLead = lead_ms * 0.001;
+            persist(st);
+            changed = true;
+        }
+        ui::tooltip(c"Physics reaches the screen after the hand does. Raise it until a thing swung fast stops trailing the hand,\nlower it if it runs ahead when the hand stops.");
+        let mut contact_cm = st.xrContactMargin * 100.0;
+        if ui::slider_float(c"Distance kept from surfaces (cm)", &mut contact_cm, 0.0, 5.0, c"%.1f") {
+            st.xrContactMargin = contact_cm * 0.01;
+            persist(st);
+            changed = true;
+        }
+        ui::tooltip(c"The game's collision is simpler and often smaller than what is drawn. More distance keeps\nhands and fingers out of the mesh, and makes them stop a little before they touch.");
+        ui::rec_section_end();
+    }
+
+    if ui::collapsing_header(c"FINGER TRACKING", DEFAULT_OPEN) {
+        changed |= checkbox_int(c"Enable finger tracking", &mut st.xrFingerBones);
+        ui::tooltip(c"Each of V's fingers follows your own, from hand tracking (finger-tracking gloves, Index controllers).\nTurning it on applies at the next game start. Off: finger poses from the buttons.");
+        ui::begin_disabled(st.xrFingerBones == 0);
+        changed |= checkbox_int(
+            c"Grip input from finger position instead of the sensor",
+            &mut st.xrGripFromFingers,
         );
-    }
-
-    ui::separator();
-    let apply = ui::button(c"Apply Calibration");
-    ui::same_line();
-    let save = ui::button(c"Save");
-    ui::same_line();
-    let load = ui::button(c"Load");
-    ui::same_line();
-    if ui::button(c"Reset Defaults") {
-        (h.scale_r, h.scale_l, h.height_r, h.height_l) = (1.0, 1.0, 0.0, 0.0);
-        (h.swing_r, h.swing_l, h.pole_r, h.pole_l) = (1.0, 1.0, 0.0, 0.0);
-        (h.w_rp, h.w_ry, h.w_rr, h.w_lp, h.w_ly, h.w_lr) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        (rt.set_shoulder_anatomical)(0.14, -0.17, 0.05, -0.14, -0.17, 0.05);
-        cal_changed = true;
-    }
-
-    if cal_changed || apply {
-        let calib = [
-            h.scale_r,
-            h.scale_l,
-            h.height_r,
-            h.height_l,
-            h.swing_r,
-            h.swing_l,
-            h.pole_r,
-            h.pole_l,
-            wb[0] + h.w_rp,
-            wb[1] + h.w_ry,
-            wb[2] + h.w_rr,
-            wb[3] + h.w_lp,
-            wb[4] + h.w_ly,
-            wb[5] + h.w_lr,
-        ];
-        (rt.set_vr_hand_calib)(calib.as_ptr());
-    }
-    // AUTOSAVE: edits persisted once the drag or press is released.
-    if cal_changed {
-        h.cal_dirty = true;
-    }
-    if h.cal_dirty && !ui::is_any_item_active() {
-        (rt.save_calibration)();
-        h.cal_dirty = false;
-    }
-    if save {
-        (rt.save_calibration)();
-    }
-    if load {
-        // The two-way sync above pulls the loaded values into the sliders next frame.
-        (rt.load_calibration)();
+        tooltip_allow_disabled(c"The grip is a fist or a thumbs-up, from the fingers' position,\nnot the controller's grip sensor: a relaxed hand never grips.");
+        changed |= checkbox_int(c"Enable finger spread", &mut st.xrFingerSpreadOn);
+        tooltip_allow_disabled(c"V's fingers also spread sideways as yours do.\nOff: the fingers only bend, from the curl.");
+        ui::begin_disabled(st.xrFingerSpreadOn == 0);
+        changed |= ui::slider_float(c"Finger spread", &mut st.xrFingerSpread, 0.0, 2.0, c"%.2fx");
+        tooltip_allow_disabled(
+            c"V's fingers spread sideways as yours do.\n0: off, the fingers only curl. 1: default.",
+        );
+        ui::end_disabled();
+        ui::end_disabled();
+        ui::rec_section_end();
     }
 
     draw_weapon_grip_section();
+    changed
+}
+
+/// touched.
+#[no_mangle]
+pub extern "C" fn cvr_draw_vr_hands_controls() {
+    let mut st = ui_state();
+    let _ = draw_body_page(&mut st);
+    let _ = draw_hands_page(&mut st);
 }
 
 #[cfg(not(test))]
@@ -1184,6 +1168,7 @@ pub extern "C" fn cvr_draw_stereo_controls() {
                 );
             }
         }
+        ui::rec_section_end();
     }
 }
 
@@ -1246,173 +1231,158 @@ pub unsafe extern "C" fn cvr_draw_driving_controls(state: *mut LiveControlsUiSta
         return false;
     };
     let mut changed = false;
-    ui::separator();
-    ui::text_unformatted(c"Driving -- hands on the wheel");
-    changed |= checkbox_int(c"Grab the wheel with the grips", &mut st.xrWheelGrab);
-    ui::tooltip(c"While DRIVING, bring a hand to where the driving animation holds the\nwheel (or the handlebars) and squeeze that grip: the arm is handed back\nto the game's own animation -- hand on the wheel, fingers wrapped around\nit -- instead of following the controller. Release the grip and it goes\nback to your hand.\n\nEach hand is independent: hold the wheel with one and keep the other on\na gun. While a hand is at the wheel that grip does nothing else (no\nholster equip, no magazine grab).");
-    changed |= checkbox_int(c"Hold a car's wheel anywhere on the rim", &mut st.xrWheelAnywhere);
-    ui::tooltip(c"Your hand stays where you took hold and slides round the rim with your own hand, so\nyou can steer one-handed from the top and change grip in a hard turn.\nOff: a grab puts the hand where the driving animation holds it. Bikes always do.");
-    {
-        let mut r = if st.xrWheelRadius > 0.0 {
-            st.xrWheelRadius
-        } else {
-            0.13
-        };
-        if ui::slider_float(c"Grab radius (m)", &mut r, 0.05, 0.60, c"%.2f") {
-            st.xrWheelRadius = r;
-            changed = true;
-        }
-        ui::tooltip(c"How close your hand has to be to the animated hand before the\ngrip counts as grabbing the wheel. Bigger = easier to catch a\nwheel you cannot see; too big and every grip in a car grabs.");
-        use cvr_settings::wheel_range::{bike_bar_lock_degrees, bike_body_lean_share, BIKE_BAR_LOCK_MAX, BIKE_BAR_LOCK_MIN};
-        let mut m = bike_bar_lock_degrees(st.xrBikeBarLockDeg);
-        if ui::slider_float(c"Bike full lock at (deg)", &mut m, BIKE_BAR_LOCK_MIN, BIKE_BAR_LOCK_MAX, c"%.0f") {
-            st.xrBikeBarLockDeg = m;
-            changed = true;
-        }
-        ui::tooltip(c"Motorcycle handlebars: push one hand forward and pull the other back.\nThis is how far the bars turn, seen from above, to reach full lock. Lower = more sensitive.\nTwo hands use the line between them; one hand turns about a point half the bars' width to its side.\nAdding or releasing a hand keeps the current turn.");
-        let mut lean = bike_body_lean_share(st.xrBikeBodyLean);
-        if ui::slider_float(c"Bike body lean", &mut lean, 0.0, 1.0, c"%.2f") {
-            st.xrBikeBodyLean = lean;
-            changed = true;
-        }
-        ui::tooltip(c"Lean your body sideways to steer a motorcycle, added to your arms while holding the bars.\nThe value is the share of full lock from a 15 cm lean; 0 turns it off.\nCentre is where your body was when you grabbed the bars.");
-        let mut d = if st.xrWheelSteerDeadDeg >= 0.0 {
-            st.xrWheelSteerDeadDeg
-        } else {
-            0.0
-        };
-        if ui::slider_float(c"Steering deadzone (deg)", &mut d, 0.0, 20.0, c"%.1f") {
-            st.xrWheelSteerDeadDeg = d;
-            changed = true;
-        }
-        ui::tooltip(c"Tilt around centre that steers nothing at all.\nRaise it if the car drifts while you hold the wheel straight;\nevery degree here is a degree of dead wheel off centre.\nThe full range still ends at 'Full lock at', so widening the\ndeadzone does not make the steering jump.");
+    if ui::collapsing_header(c"WHEEL & STEERING", DEFAULT_OPEN) {
+        changed |= checkbox_int(c"Grab the wheel with the grips", &mut st.xrWheelGrab);
+        ui::tooltip(c"While DRIVING, bring a hand to where the driving animation holds the\nwheel (or the handlebars) and squeeze that grip: the arm is handed back\nto the game's own animation -- hand on the wheel, fingers wrapped around\nit -- instead of following the controller. Release the grip and it goes\nback to your hand.\n\nEach hand is independent: hold the wheel with one and keep the other on\na gun. While a hand is at the wheel that grip does nothing else (no\nholster equip, no magazine grab).");
+        changed |= checkbox_int(c"Hold a car's wheel anywhere on the rim", &mut st.xrWheelAnywhere);
+        ui::tooltip(c"Your hand stays where you took hold and slides round the rim with your own hand, so\nyou can steer one-handed from the top and change grip in a hard turn.\nOff: a grab puts the hand where the driving animation holds it. Bikes always do.");
+        {
+            let mut r = if st.xrWheelRadius > 0.0 {
+                st.xrWheelRadius
+            } else {
+                0.13
+            };
+            if ui::slider_float(c"Grab radius (m)", &mut r, 0.05, 0.60, c"%.2f") {
+                st.xrWheelRadius = r;
+                changed = true;
+            }
+            ui::tooltip(c"How close your hand has to be to the animated hand before the\ngrip counts as grabbing the wheel. Bigger = easier to catch a\nwheel you cannot see; too big and every grip in a car grabs.");
+            use cvr_settings::wheel_range::{bike_bar_lock_degrees, bike_body_lean_share, BIKE_BAR_LOCK_MAX, BIKE_BAR_LOCK_MIN};
+            let mut m = bike_bar_lock_degrees(st.xrBikeBarLockDeg);
+            if ui::slider_float(c"Bike full lock at (deg)", &mut m, BIKE_BAR_LOCK_MIN, BIKE_BAR_LOCK_MAX, c"%.0f") {
+                st.xrBikeBarLockDeg = m;
+                changed = true;
+            }
+            ui::tooltip(c"Motorcycle handlebars: push one hand forward and pull the other back.\nThis is how far the bars turn, seen from above, to reach full lock. Lower = more sensitive.\nTwo hands use the line between them; one hand turns about a point half the bars' width to its side.\nAdding or releasing a hand keeps the current turn.");
+            let mut lean = bike_body_lean_share(st.xrBikeBodyLean);
+            if ui::slider_float(c"Bike body lean", &mut lean, 0.0, 1.0, c"%.2f") {
+                st.xrBikeBodyLean = lean;
+                changed = true;
+            }
+            ui::tooltip(c"Lean your body sideways to steer a motorcycle, added to your arms while holding the bars.\nThe value is the share of full lock from a 15 cm lean; 0 turns it off.\nCentre is where your body was when you grabbed the bars.");
+            let mut d = if st.xrWheelSteerDeadDeg >= 0.0 {
+                st.xrWheelSteerDeadDeg
+            } else {
+                0.0
+            };
+            if ui::slider_float(c"Steering deadzone (deg)", &mut d, 0.0, 20.0, c"%.1f") {
+                st.xrWheelSteerDeadDeg = d;
+                changed = true;
+            }
+            ui::tooltip(c"Tilt around centre that steers nothing at all.\nRaise it if the car drifts while you hold the wheel straight;\nevery degree here is a degree of dead wheel off centre.");
 
-        changed |= checkbox_int(c"Steering prediction", &mut st.xrWheelPrediction);
-        ui::tooltip(c"Gently anticipate a continuing turn from recent hand movement.\nLimited to 8 ms and 0.5 degrees; neutral stays unchanged.\nPrediction stops on a pause, reversal or grip change.\nOff by default. It cannot anticipate the start of a turn.");
-        if st.xrWheelPrediction != 0 {
-            changed |= ui::slider_float(
-                c"Prediction horizon (ms)",
-                &mut st.xrWheelPredictionMs,
-                0.0,
-                8.0,
-                c"%.1f",
+            changed |= checkbox_int(c"Steering prediction", &mut st.xrWheelPrediction);
+            ui::tooltip(c"Gently anticipate a continuing turn from recent hand movement.\nLimited to 8 ms and 0.5 degrees; neutral stays unchanged.\nPrediction stops on a pause, reversal or grip change.\nOff by default. It cannot anticipate the start of a turn.");
+            if st.xrWheelPrediction != 0 {
+                changed |= ui::slider_float(
+                    c"Prediction horizon (ms)",
+                    &mut st.xrWheelPredictionMs,
+                    0.0,
+                    8.0,
+                    c"%.1f",
+                );
+                ui::tooltip(c"How many milliseconds ahead steering prediction looks (0 to 8 ms).");
+            }
+            changed |= checkbox_int(c"Horn -- press or hit wheel hub", &mut st.xrWheelHorn);
+            ui::tooltip(c"While DRIVING, push your hand into the MIDDLE of the wheel or slap/hit\nthe horn pad to honk. Simply holding a hand near the wheel does not honk;\na hand that is GRABBING the wheel never honks.");
+            let mut hr = if st.xrWheelHornRadius > 0.0 {
+                st.xrWheelHornRadius
+            } else {
+                0.12
+            };
+            if ui::slider_float(c"Horn hub radius (m)", &mut hr, 0.04, 0.30, c"%.2f") {
+                st.xrWheelHornRadius = hr;
+                changed = true;
+            }
+            ui::tooltip(c"How near the wheel centre the hand counts as on the hub.\nBigger = easier to find the horn without seeing it; too big\nand it reaches the rim, so every grab honks.");
+
+            changed |= checkbox_int(
+                c"Trigger fires the gun while driving",
+                &mut st.xrVehicleGunTrigger,
             );
-        }
-        changed |= checkbox_int(c"Horn -- press or hit wheel hub", &mut st.xrWheelHorn);
-        ui::tooltip(c"While DRIVING, push your hand into the MIDDLE of the wheel or slap/hit\nthe horn pad to honk. Simply holding a hand near the wheel does not honk;\na hand that is GRABBING the wheel never honks.");
-        let mut hr = if st.xrWheelHornRadius > 0.0 {
-            st.xrWheelHornRadius
-        } else {
-            0.12
-        };
-        if ui::slider_float(c"Horn hub radius (m)", &mut hr, 0.04, 0.30, c"%.2f") {
-            st.xrWheelHornRadius = hr;
-            changed = true;
-        }
-        ui::tooltip(c"How near the wheel centre the hand counts as on the hub.\nBigger = easier to find the horn without seeing it; too big\nand it reaches the rim, so every grab honks.");
+            ui::tooltip(c"Draw a weapon in the driver seat and the RIGHT TRIGGER stops being the\nthrottle and becomes the gun: drive with the left hand on the wheel and\nshoot with the right.\n\nThe LEFT STICK drives meanwhile: forward = throttle, back = brake and\nreverse, sideways = steering. With a hand on the wheel the wheel steers\nand the stick only goes forward and back. Holster the weapon and the\ntrigger is the throttle again.");
 
-        ui::spacing();
-        changed |= checkbox_int(
-            c"Trigger fires the gun while driving",
-            &mut st.xrVehicleGunTrigger,
-        );
-        // main's fc750f1ed: the latched throttle and its trim slider gone, the left stick drives while the gun is out
-        ui::tooltip(c"Draw a weapon in the driver seat and the RIGHT TRIGGER stops being the\nthrottle and becomes the gun: drive with the left hand on the wheel and\nshoot with the right.\n\nThe LEFT STICK drives meanwhile: forward = throttle, back = brake and\nreverse, sideways = steering. With a hand on the wheel the wheel steers\nand the stick only goes forward and back. Holster the weapon and the\ntrigger is the throttle again.\n\nWhile the weapon is out the left stick's forward/back is the throttle:\nno lean / rock until you holster.");
-
-        // LIVE STATE: the armed mask raised by proximity, the blends by the grab itself, the angle the stick is driven
-        // from -- so "it did not grab" and "it steers the wrong way" are answerable without a log.
-        if diagnostics() {
-            // SAFETY: attached at the C++ half's static initialisation; its atomics and the Rust half's under C names.
-            unsafe {
-                let r = &DRIVING_RT;
-                let mask = (r.shared_slot)(WHEEL_ARMED_MASK_SLOT) as i32;
-                let horn = g_wheelHornMask.load(core::sync::atomic::Ordering::Relaxed);
-                ui::text(
-                    c"driving %d   at wheel  L %d R %d   hold  L %.2f R %.2f",
-                    &[
-                        Arg::I((*r.is_driving).load(core::sync::atomic::Ordering::Relaxed) as i32),
-                        Arg::I((mask & WHEEL_ARMED_LEFT_BIT != 0) as i32),
-                        Arg::I((mask & WHEEL_ARMED_RIGHT_BIT != 0) as i32),
-                        Arg::F(atomic_f32(&g_wheelBlendLeft) as f64),
-                        Arg::F(atomic_f32(&g_wheelBlendRight) as f64),
-                    ],
-                );
-                ui::text(
-                    c"steer  %+.1f deg  ->  stick %+.2f     horn  L %d R %d",
-                    &[
-                        Arg::F(atomic_f32(&g_wheelSteerDeg) as f64),
-                        Arg::F(atomic_f32(&g_wheelSteer) as f64),
-                        Arg::I((horn & WHEEL_ARMED_LEFT_BIT != 0) as i32),
-                        Arg::I((horn & WHEEL_ARMED_RIGHT_BIT != 0) as i32),
-                    ],
-                );
+            if diagnostics() {
+                // SAFETY: attached at the C++ half's static initialisation; its atomics and the Rust half's under C names.
+                unsafe {
+                    let r = &DRIVING_RT;
+                    let mask = (r.shared_slot)(WHEEL_ARMED_MASK_SLOT) as i32;
+                    let horn = g_wheelHornMask.load(core::sync::atomic::Ordering::Relaxed);
+                    ui::text(
+                        c"driving %d   at wheel  L %d R %d   hold  L %.2f R %.2f",
+                        &[
+                            Arg::I((*r.is_driving).load(core::sync::atomic::Ordering::Relaxed) as i32),
+                            Arg::I((mask & WHEEL_ARMED_LEFT_BIT != 0) as i32),
+                            Arg::I((mask & WHEEL_ARMED_RIGHT_BIT != 0) as i32),
+                            Arg::F(atomic_f32(&g_wheelBlendLeft) as f64),
+                            Arg::F(atomic_f32(&g_wheelBlendRight) as f64),
+                        ],
+                    );
+                    ui::text(
+                        c"steer  %+.1f deg  ->  stick %+.2f     horn  L %d R %d",
+                        &[
+                            Arg::F(atomic_f32(&g_wheelSteerDeg) as f64),
+                            Arg::F(atomic_f32(&g_wheelSteer) as f64),
+                            Arg::I((horn & WHEEL_ARMED_LEFT_BIT != 0) as i32),
+                            Arg::I((horn & WHEEL_ARMED_RIGHT_BIT != 0) as i32),
+                        ],
+                    );
+                }
             }
         }
+        ui::rec_section_end();
     }
 
-    ui::separator();
-    ui::text_unformatted(c"SEATED CAMERA OFFSET");
-    ui::tooltip(c"Head offsets in GENERAL are a standing calibration. Seated, the game's own\nvehicle camera is already where it should be -- which is why the port drops\nits two automatic bakes in a vehicle -- so a standing offset carries the view\noff the seat instead of correcting it.\n\nThese three are added to the Head sliders while you are in a vehicle and\nignored the moment you step out, so the car and the street can be tuned\nseparately. Zero = the car keeps exactly the offset it has today.");
-    // SAFETY: attached at the C++ half's static initialisation; its atomic and its C-linkage bool.
-    let (in_vehicle, vehicle_state) = unsafe {
-        let r = &DRIVING_RT;
-        (
-            core::ptr::read_volatile(&raw const g_isInVehicle),
-            (*r.vehicle_state).load(core::sync::atomic::Ordering::Relaxed),
-        )
-    };
-    let passenger_combat = in_vehicle && vehicle_state == PSM_VEHICLE_COMBAT;
-    ui::begin_disabled(passenger_combat);
-    changed |= ui::slider_float(
-        c"Car Head X right",
-        &mut st.xrVehHeadOffsetX,
-        -0.50,
-        0.50,
-        c"%.3f m",
-    );
-    changed |= ui::slider_float(
-        c"Car Head Y forward",
-        &mut st.xrVehHeadOffsetY,
-        -0.50,
-        0.50,
-        c"%.3f m",
-    );
-    changed |= ui::slider_float(
-        c"Car Head Z up",
-        &mut st.xrVehHeadOffsetZ,
-        -0.50,
-        0.50,
-        c"%.3f m",
-    );
-    ui::end_disabled();
-    // SAFETY: cvr-rig's flag under its C name.
-    let on_bike = in_vehicle && unsafe { cvr_anim_wheel_mounted_bike() };
-    // Live, so a slider that is doing nothing says so instead of being blamed.
-    ui::text_disabled(
-        if passenger_combat {
-            c"   (window combat: use GENERAL > Head offsets)"
-        } else if on_bike {
-            c"   (on a motorcycle: these are ignored)"
-        } else if in_vehicle {
-            c"   (in a vehicle: these are live)"
-        } else {
-            c"   (on foot: these are ignored)"
-        },
-        &[],
-    );
-    // A motorcycle's own three, used instead of the car's while one is ridden (main's 0.2.4).
-    changed |= ui::slider_float(c"Bike Head X right", &mut st.xrBikeHeadOffsetX, -0.50, 0.50, c"%.3f m");
-    ui::tooltip(c"A motorcycle's own seated offset, used instead of the Car Head sliders\nwhile you ride one and ignored everywhere else. Zero = no offset.");
-    changed |= ui::slider_float(c"Bike Head Y forward", &mut st.xrBikeHeadOffsetY, -0.50, 0.50, c"%.3f m");
-    changed |= ui::slider_float(c"Bike Head Z up", &mut st.xrBikeHeadOffsetZ, -0.50, 0.50, c"%.3f m");
-    ui::text_disabled(
-        if on_bike {
-            c"   (on a motorcycle: these are live)"
-        } else {
-            c"   (not on a motorcycle: these are ignored)"
-        },
-        &[],
-    );
+    if ui::collapsing_header(c"SEATED CAMERA OFFSET", DEFAULT_OPEN) {
+        const CAR_HEAD_TIP: &core::ffi::CStr = c"Seated camera offset added while in a car and ignored on foot or on a motorcycle, so car and street view positions can be tuned separately. Zero = default car seat position.";
+        const BIKE_HEAD_TIP: &core::ffi::CStr = c"Motorcycle seated camera offset, used instead of Car Head sliders while riding a bike and ignored everywhere else. Zero = default motorcycle view.";
+        // SAFETY: attached at the C++ half's static initialisation; its atomic and its C-linkage bool.
+        let (in_vehicle, vehicle_state) = unsafe {
+            let r = &DRIVING_RT;
+            (
+                core::ptr::read_volatile(&raw const g_isInVehicle),
+                (*r.vehicle_state).load(core::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        let passenger_combat = in_vehicle && vehicle_state == PSM_VEHICLE_COMBAT;
+        ui::begin_disabled(passenger_combat);
+        changed |= ui::slider_float(c"Car Head X right", &mut st.xrVehHeadOffsetX, -0.50, 0.50, c"%.3f m");
+        tooltip_allow_disabled(CAR_HEAD_TIP);
+        changed |= ui::slider_float(c"Car Head Y forward", &mut st.xrVehHeadOffsetY, -0.50, 0.50, c"%.3f m");
+        tooltip_allow_disabled(CAR_HEAD_TIP);
+        changed |= ui::slider_float(c"Car Head Z up", &mut st.xrVehHeadOffsetZ, -0.50, 0.50, c"%.3f m");
+        tooltip_allow_disabled(CAR_HEAD_TIP);
+        ui::end_disabled();
+        // SAFETY: cvr-rig's flag under its C name.
+        let on_bike = in_vehicle && unsafe { cvr_anim_wheel_mounted_bike() };
+        ui::text_disabled(
+            if passenger_combat {
+                c"(window combat: use DISPLAY > Camera Offset)"
+            } else if on_bike {
+                c"(on a motorcycle: these are ignored)"
+            } else if in_vehicle {
+                c"(in a vehicle: these are live)"
+            } else {
+                c"(on foot: these are ignored)"
+            },
+            &[],
+        );
+        changed |= ui::slider_float(c"Bike Head X right", &mut st.xrBikeHeadOffsetX, -0.50, 0.50, c"%.3f m");
+        ui::tooltip(BIKE_HEAD_TIP);
+        changed |= ui::slider_float(c"Bike Head Y forward", &mut st.xrBikeHeadOffsetY, -0.50, 0.50, c"%.3f m");
+        ui::tooltip(BIKE_HEAD_TIP);
+        changed |= ui::slider_float(c"Bike Head Z up", &mut st.xrBikeHeadOffsetZ, -0.50, 0.50, c"%.3f m");
+        ui::tooltip(BIKE_HEAD_TIP);
+        ui::text_disabled(
+            if on_bike {
+                c"(on a motorcycle: these are live)"
+            } else {
+                c"(not on a motorcycle: these are ignored)"
+            },
+            &[],
+        );
+        ui::rec_section_end();
+    }
     changed
 }
 
@@ -1627,20 +1597,12 @@ pub unsafe extern "C" fn cvr_draw_fov_control(state: *mut LiveControlsUiState) -
     changed
 }
 
-/// DrawFpsOverlayControls: the FPS overlay's switch, layout, place and free look, the statistics' window, and the
-/// statistics themselves while it is on.
-///
-/// # Safety
-/// `state` is the panel's LiveControlsUiState.
-#[no_mangle]
-pub unsafe extern "C" fn cvr_draw_fps_overlay_controls(state: *mut LiveControlsUiState) -> bool {
-    // SAFETY: the caller's snapshot.
-    let Some(st) = (unsafe { state.as_mut() }) else {
-        return false;
-    };
+/// User-facing FPS overlay placement & toggles (shown under HUD -> FPS OVERLAY).
+fn draw_fps_overlay_settings(st: &mut LiveControlsUiState) -> bool {
     let fg = framegen_settings(st);
     let mut changed = false;
     changed |= ui::checkbox(c"FPS overlay", &mut fg.overlay);
+    ui::tooltip(c"Show the in-headset performance overlay (FPS, frametimes, GPU/CPU load and VRAM).");
     changed |= ui::combo_z(
         c"Overlay layout",
         &mut fg.overlay_layout,
@@ -1682,7 +1644,7 @@ pub unsafe extern "C" fn cvr_draw_fps_overlay_controls(state: *mut LiveControlsU
         90.0,
         c"%.1f deg",
     );
-    ui::tooltip(c"Hold the panel heading inside this yaw range; catch up beyond it.");
+    tooltip_allow_disabled(c"Hold the panel heading inside this yaw range; catch up beyond it.");
     ui::end_disabled();
     let mut history = match fg.history_seconds {
         10 => 0,
@@ -1693,19 +1655,29 @@ pub unsafe extern "C" fn cvr_draw_fps_overlay_controls(state: *mut LiveControlsU
     if ui::combo_z(
         c"History window",
         &mut history,
-        b"10 seconds\0 30 seconds\0 60 seconds\0 120 seconds\0\0",
+        b"10 seconds\030 seconds\060 seconds\0120 seconds\0\0",
     ) {
         fg.history_seconds = [10, 30, 60, 120][history as usize];
         changed = true;
     }
+    if fg.overlay {
+        let rt = fps_rt();
+        if ui::button(c"Reset statistics") {
+            (rt.reset_statistics)();
+        }
+        ui::tooltip(c"Reset FPS average, min/max, and 1%% / 0.1%% low statistics.");
+    }
+    changed
+}
+
+/// Live hardware/frametime telemetry dump (shown under ADVANCED -> LIVE TELEMETRY).
+fn draw_fps_overlay_telemetry(st: &mut LiveControlsUiState) {
+    let fg = framegen_settings(st);
     if !fg.overlay {
-        ui::text_disabled(c"FPS overlay and statistics are off.", &[]);
-        return changed;
+        ui::text_disabled(c"FPS overlay and statistics are off (enable in HUD > FPS OVERLAY).", &[]);
+        return;
     }
     let rt = fps_rt();
-    if ui::button(c"Reset statistics") {
-        (rt.reset_statistics)();
-    }
     // SAFETY: plain numbers and pointers, all written by the C++ half.
     let mut s: FpsStats = unsafe { core::mem::zeroed() };
     (rt.statistics)(&mut s);
@@ -1736,33 +1708,11 @@ pub unsafe extern "C" fn cvr_draw_fps_overlay_controls(state: *mut LiveControlsU
         ui::text_disabled(c"0.1%% low: collecting 1000 real frame intervals", &[]);
     }
     let graph_max = 33.34f64.max(s.budget_ms * 2.0) as f32;
-    ui::plot_lines(
-        c"CPU history (ms)",
-        s.cpu_graph,
-        s.graph_count,
-        0.0,
-        graph_max,
-        0.0,
-        55.0,
-    );
-    ui::plot_lines(
-        c"GPU history (ms)",
-        s.gpu_graph,
-        s.graph_count,
-        0.0,
-        graph_max,
-        0.0,
-        55.0,
-    );
-    ui::text(
-        c"CPU frame %.2f ms   Peak %.2f ms",
-        &[Arg::F(s.cpu_ms), Arg::F(s.cpu_peak_ms)],
-    );
+    ui::plot_lines(c"CPU history (ms)", s.cpu_graph, s.graph_count, 0.0, graph_max, 0.0, 55.0);
+    ui::plot_lines(c"GPU history (ms)", s.gpu_graph, s.graph_count, 0.0, graph_max, 0.0, 55.0);
+    ui::text(c"CPU frame %.2f ms   Peak %.2f ms", &[Arg::F(s.cpu_ms), Arg::F(s.cpu_peak_ms)]);
     if s.gpu_valid {
-        ui::text(
-            c"GPU frame %.2f ms   Peak %.2f ms",
-            &[Arg::F(s.gpu_ms), Arg::F(s.gpu_peak_ms)],
-        );
+        ui::text(c"GPU frame %.2f ms   Peak %.2f ms", &[Arg::F(s.gpu_ms), Arg::F(s.gpu_peak_ms)]);
     } else {
         ui::text_disabled(c"GPU frame timing: waiting for completed queries", &[]);
     }
@@ -1785,33 +1735,21 @@ pub unsafe extern "C" fn cvr_draw_fps_overlay_controls(state: *mut LiveControlsU
     ui::text(c"CPU: %s", &[Arg::S(named(s.cpu_name))]);
     ui::text(c"GPU: %s", &[Arg::S(named(s.gpu_name))]);
     if s.cpu_usage >= 0.0 {
-        ui::text(
-            c"CPU load %.1f%%   Busiest logical core %.1f%%",
-            &[Arg::F(s.cpu_usage), Arg::F(s.core_maximum)],
-        );
+        ui::text(c"CPU load %.1f%%   Busiest logical core %.1f%%", &[Arg::F(s.cpu_usage), Arg::F(s.core_maximum)]);
     }
     if s.gpu_usage >= 0.0 {
-        ui::text(
-            c"GPU load %.1f%%   Temperature %.0f C",
-            &[Arg::F(s.gpu_usage), Arg::F(s.gpu_temperature)],
-        );
+        ui::text(c"GPU load %.1f%%   Temperature %.0f C", &[Arg::F(s.gpu_usage), Arg::F(s.gpu_temperature)]);
     }
     if s.gpu_memory_valid {
         ui::text(
             c"GPU memory %.2f / %.2f GiB",
-            &[
-                Arg::F(s.gpu_memory_used as f64 / gib),
-                Arg::F(s.gpu_memory_total as f64 / gib),
-            ],
+            &[Arg::F(s.gpu_memory_used as f64 / gib), Arg::F(s.gpu_memory_total as f64 / gib)],
         );
     }
     if s.gpu_process_memory_valid {
         ui::text(
             c"Game GPU memory %.2f GiB   Budget %.2f GiB",
-            &[
-                Arg::F(s.gpu_process_used as f64 / gib),
-                Arg::F(s.gpu_process_budget as f64 / gib),
-            ],
+            &[Arg::F(s.gpu_process_used as f64 / gib), Arg::F(s.gpu_process_budget as f64 / gib)],
         );
     }
     ui::text(
@@ -1825,23 +1763,24 @@ pub unsafe extern "C" fn cvr_draw_fps_overlay_controls(state: *mut LiveControlsU
     ui::text(
         c"Depth + motion: %s   Skipped %llu",
         &[
-            Arg::S(if s.inputs_ready {
-                c"both eyes observed".as_ptr()
-            } else {
-                c"waiting".as_ptr()
-            }),
+            Arg::S(if s.inputs_ready { c"both eyes observed".as_ptr() } else { c"waiting".as_ptr() }),
             Arg::U(s.skipped),
         ],
     );
-    ui::text_disabled(
-        c"CPU: captured frame cadence. GPU: graphics-queue frame interval. Peaks: last 2 seconds.",
-        &[],
-    );
-    ui::text_disabled(
-        c"Output FPS excludes repeated frames; it is not a headset scanout measurement.",
-        &[],
-    );
-    ui::text_disabled(c"Lows use the mean of the slowest 1%% / 0.1%% of real-frame intervals. Hardware polling: 1 Hz.", &[]);
+}
+
+/// DrawFpsOverlayControls: ABI export kept intact (settings + live telemetry).
+///
+/// # Safety
+/// `state` is the panel's LiveControlsUiState.
+#[no_mangle]
+pub unsafe extern "C" fn cvr_draw_fps_overlay_controls(state: *mut LiveControlsUiState) -> bool {
+    // SAFETY: the caller's snapshot.
+    let Some(st) = (unsafe { state.as_mut() }) else {
+        return false;
+    };
+    let changed = draw_fps_overlay_settings(st);
+    draw_fps_overlay_telemetry(st);
     changed
 }
 
@@ -1932,44 +1871,30 @@ fn tooltip_allow_disabled(text: &core::ffi::CStr) {
 /// stabilisation, the hidden area mask, the game menus' quad, tracking and camera offsets, the debug gizmos, the
 /// verbose log.
 ///
-/// # Safety
-/// `state` is the panel's LiveControlsUiState; `foveated_editing` is null or a writable bool.
-#[no_mangle]
-pub unsafe extern "C" fn cvr_draw_live_controls_general(
-    state: *mut LiveControlsUiState,
+/// Page 3: FOVEATED (dedicated 2-column Foveated Rendering & Eye Tracking page).
+fn draw_live_controls_foveated(
+    st: &mut LiveControlsUiState,
     foveated_editing: *mut bool,
 ) -> bool {
     if let Some(editing) = unsafe { foveated_editing.as_mut() } {
         *editing = false;
     }
-    // SAFETY: the caller's snapshot.
-    let Some(st) = (unsafe { state.as_mut() }) else {
-        return false;
-    };
-    // SAFETY: attached at the C++ half's static initialisation.
-    let rt = &GENERAL_RT;
     let mut changed = false;
-    let cas_blocked = (rt.blocks_cas)();
-    let mut cas_amount = if cas_blocked { 0.0 } else { st.xrSharpmix };
-    ui::begin_disabled(cas_blocked);
-    if ui::slider_float(c"CAS Sharpening", &mut cas_amount, 0.0, 1.0, c"%.3f") && !cas_blocked {
-        st.xrSharpmix = cas_amount;
-        changed = true;
-    }
-    tooltip_allow_disabled(c"Contrast-adaptive sharpening for both eyes. 0 = off, 1 = full strength. Disabled automatically with game DLAA.");
-    ui::end_disabled();
-    if ui::collapsing_header(c"FOVEATED RENDERING", DEFAULT_OPEN) {
-        // SAFETY: the snapshot's foveated (28B) and vrs (20B) members match their Rust structs.
-        let foveated =
-            unsafe { &mut *(st.foveated.as_mut_ptr() as *mut crate::foveated::Settings) };
-        let v = unsafe { &mut *(st.vrs.as_mut_ptr() as *mut crate::vrs::Settings) };
+    // SAFETY: the snapshot's foveated (28B) and vrs (20B) members match their Rust structs.
+    let foveated =
+        unsafe { &mut *(st.foveated.as_mut_ptr() as *mut crate::foveated::Settings) };
+    let v = unsafe { &mut *(st.vrs.as_mut_ptr() as *mut crate::vrs::Settings) };
+    let stereo_vrs = crate::engine_stereo::enabled();
+    let mut fsr_mode = crate::foveated_fsr::mode();
+    let mut fl = crate::foveated_lighting::get_settings();
+
+    if ui::collapsing_header(c"UPSCALING & SHADING", DEFAULT_OPEN) {
         changed |= ui::combo_z(
             c"Peripheral quality",
             &mut foveated.mode,
             b"Off\0Quality\0Balanced\0Performance\0Ultra Performance\0\0",
         );
-        ui::tooltip(c"The center follows game DLSS/DLAA. Peripheral DLAA uses 100%% / 75%% / 50%% / 33%% of the game's render resolution.");
-        let mut fsr_mode = crate::foveated_fsr::mode();
+        ui::tooltip(c"Center follows game DLSS/DLAA. DLSS SR periphery uses 100%% / 75%% / 50%% / 33%% of render resolution; DLSS Ray Reconstruction uses 75%% / 60%% / 50%% / 33%%.");
         if ui::combo_z(
             c"FSR peripheral quality",
             &mut fsr_mode,
@@ -1978,14 +1903,13 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             crate::foveated_fsr::set_mode(fsr_mode);
             changed = true;
         }
-        ui::tooltip(c"For AMD FSR 3/4 (FidelityFX). The center uses full FSR quality; the periphery uses 100%% / 75%% / 50%% of the game's render resolution, or Direct: the game's own frame, no second upscale. Shares the center size and offset controls below (fixed crop only). If started Off or Direct, toggle FSR in Video settings or restart before choosing 1-3.");
+        ui::tooltip(c"For AMD FSR 3.1 / 4 (FidelityFX API). Center uses full FSR quality; periphery uses 100%% / 75%% / 50%% of render resolution, or Direct (game frame, no second upscale). Fixed crop only. If started Off or Direct, toggle FSR in Video settings or restart before choosing Quality, Balanced, or Performance.");
         changed |= ui::combo_z(
             c"Peripheral shading",
             &mut v.mode,
-            b"Off\0 2 x 2\0 4 x 4\0\0",
+            b"Off\02 x 2\04 x 4\0\0",
         );
-        ui::tooltip(c"Opaque scene materials in both eyes. The center stays 1 x 1. Unsupported 4 x 4 falls back to 2 x 2.");
-        let stereo_vrs = crate::engine_stereo::enabled();
+        ui::tooltip(c"Variable Rate Shading (VRS) for opaque scene materials and compatible fullscreen passes in both eyes. Center stays 1 x 1. Unsupported 4 x 4 falls back to 2 x 2.");
         if v.mode != 0 {
             let (vrs_state, tile_size, additional_rates) = if stereo_vrs {
                 crate::rate_foveation::ui_status()
@@ -2022,7 +1946,6 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
                 _ => ui::text_disabled(c"Preparing", &[]),
             }
         }
-        let mut fl = crate::foveated_lighting::get_settings();
         let prev_fl_preset = fl.preset;
         if ui::combo_z(
             c"Foveated lighting",
@@ -2037,16 +1960,55 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             crate::foveated_lighting::set_settings(fl);
             changed = true;
         }
-        ui::tooltip(c"Peripheral coarsening for AO, SSR, volumetric fog, deferred lighting, and ray tracing (non-Path Tracing). Shares the region controls below and follows Region tracking.");
-        let fl_active = crate::foveated_lighting::resolve(fl).any_active();
-        let dlss_or_fsr = foveated.mode != 0 || fsr_mode != 0;
-        let vrs_active = v.mode != 0;
-        let any_foveated = dlss_or_fsr || fl_active || vrs_active;
-        // Foveated FSR and non-stereo (AER) VRS use a fixed crop; DLSS, foveated lighting, and engine-stereo VRS follow OpenXR eye gaze.
-        let any_eye_tracked = foveated.mode != 0 || fl_active || (vrs_active && stereo_vrs);
-        let any_fixed_only = fsr_mode != 0 || (vrs_active && !stereo_vrs);
+        ui::tooltip(c"Peripheral coarsening for AO, SSR, volumetric fog, light buffers, ray tracing, and Path Tracing (RTXDI). Balanced keeps deferred lights at 1x1 to avoid neon darkening; Performance adds 2x2 lights VRS. Shares the region controls and follows Region tracking.");
+        let fl_resolved = crate::foveated_lighting::resolve(fl);
+        if fl.preset == 0 && fl_resolved.any_active() {
+            ui::text_disabled(c"Custom per-pass overrides active in vrport.ini (changing preset resets them).", &[]);
+        }
+        ui::rec_section_end();
+    }
+
+    let fl_active = crate::foveated_lighting::resolve(fl).any_active();
+    let dlss_or_fsr = foveated.mode != 0 || fsr_mode != 0;
+    let vrs_active = v.mode != 0;
+    let any_foveated = dlss_or_fsr || fl_active || vrs_active;
+    let any_eye_tracked = foveated.mode != 0 || fl_active || (vrs_active && stereo_vrs);
+    let any_fixed_only = fsr_mode != 0 || (vrs_active && !stereo_vrs);
+    let mut region_tracking = i32::from(crate::eye_gaze::get_settings().enabled != 0);
+    let gaze_status = crate::eye_gaze::get_status();
+
+    if ui::collapsing_header(c"LIVE STATUS", DEFAULT_OPEN) {
+        let fsr_status = crate::foveated_fsr::status();
+        // SAFETY: plain numbers and a C string, all written by the call.
+        let mut status: crate::foveated_dlss::Status = unsafe { core::mem::zeroed() };
+        // SAFETY: a status to fill.
+        unsafe { crate::foveated_dlss::cvr_foveated_dlss_status(&mut status) };
+        if foveated.mode != 0 || !fsr_status.engine_present {
+            ui::text_disabled(
+                c"%s",
+                &[Arg::S(status.text.as_ptr() as *const core::ffi::c_char)],
+            );
+        }
+        if fsr_mode != 0 || fsr_status.engine_present {
+            ui::text_disabled(c"%s", &[Arg::S(fsr_status.text.as_ptr())]);
+        }
+        if any_eye_tracked && region_tracking != 0 {
+            ui::text_disabled(eye_gaze_status_text(gaze_status.state), &[]);
+        }
+        if foveated.mode != 0 && status.evaluations != 0 {
+            ui::text(
+                c"DLSS GPU: native %.2f ms / foveated %.2f ms",
+                &[
+                    Arg::F(status.native_ms as f64),
+                    Arg::F(status.total_ms as f64),
+                ],
+            );
+        }
+        ui::rec_section_end();
+    }
+
+    if ui::collapsing_header(c"REGION & EYE TRACKING", DEFAULT_OPEN) {
         ui::begin_disabled(!any_eye_tracked);
-        let mut region_tracking = i32::from(crate::eye_gaze::get_settings().enabled != 0);
         if ui::combo_z(
             c"Region tracking",
             &mut region_tracking,
@@ -2057,7 +2019,6 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         }
         tooltip_allow_disabled(c"Fixed uses Center offset X/Y. Eye-tracked follows your OpenXR gaze and falls back smoothly to Center offset X/Y when tracking is unavailable.");
         ui::end_disabled();
-        let gaze_status = crate::eye_gaze::get_status();
         let gaze_driving = any_eye_tracked && region_tracking != 0 && gaze_status.state.is_driving();
         let offsets_locked_by_gaze = gaze_driving && !any_fixed_only;
         ui::begin_disabled(!any_foveated);
@@ -2068,7 +2029,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             100.0,
             c"%.1f %%",
         );
-        let mut editing = ui::is_item_active();
+        let mut editing = crate::vr_widgets::last_slider_active();
         tooltip_allow_disabled(c"Full-quality region width as a percentage of each eye image.");
         changed |= ui::slider_float(
             c"Center height",
@@ -2077,7 +2038,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             100.0,
             c"%.1f %%",
         );
-        editing |= ui::is_item_active();
+        editing |= crate::vr_widgets::last_slider_active();
         tooltip_allow_disabled(c"Full-quality region height as a percentage of each eye image.");
         *foveated = crate::foveated::cvr_foveated_normalize(*foveated);
         let range = crate::foveated::OFFSET_RANGE;
@@ -2113,37 +2074,114 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         changed |= ui::checkbox(c"Show region boundary", &mut foveated.show_boundary);
         tooltip_allow_disabled(c"Draws a red outline around the full-quality center region when Foveated DLSS or FSR is active.");
         ui::end_disabled();
-        let fsr_status = crate::foveated_fsr::status();
-        // SAFETY: plain numbers and a C string, all written by the call.
-        let mut status: crate::foveated_dlss::Status = unsafe { core::mem::zeroed() };
-        // SAFETY: a status to fill.
-        unsafe { crate::foveated_dlss::cvr_foveated_dlss_status(&mut status) };
-        if foveated.mode != 0 || !fsr_status.engine_present {
-            ui::text_disabled(
-                c"%s",
-                &[Arg::S(status.text.as_ptr() as *const core::ffi::c_char)],
-            );
-        }
-        if fsr_mode != 0 || fsr_status.engine_present {
-            ui::text_disabled(c"%s", &[Arg::S(fsr_status.text.as_ptr())]);
-        }
-        if any_eye_tracked && region_tracking != 0 {
-            ui::text_disabled(eye_gaze_status_text(gaze_status.state), &[]);
-        }
-        if foveated.mode != 0 && status.evaluations != 0 {
-            ui::text(
-                c"DLSS GPU: native %.2f ms / foveated %.2f ms",
-                &[
-                    Arg::F(status.native_ms as f64),
-                    Arg::F(status.total_ms as f64),
-                ],
-            );
-        }
+        ui::rec_section_end();
     }
-    changed |= checkbox_int(c"Shared sun shadows", &mut st.monoCascades);
-    ui::tooltip(c"Render sun cascades once for both eyes. Shadow quality and distance remain controlled by the game.");
-    changed |= slider_int_clamped(c"Scope lens stabilization", &mut st.scopeStabilize, 0, 100);
-    ui::tooltip(c"Magnifying scope lenses while the view moves: share of the stabilised image (percent). Higher: no blinking of lights and grates, softer. 0 = off. Standing still the lens is untouched.");
+    changed |= crate::neural_render::draw_foveated_controls();
+    changed
+}
+
+/// Page 2: DISPLAY (Image, Projection, Performance, Hidden Area Mask, and Camera Offset).
+fn draw_live_controls_display(st: &mut LiveControlsUiState) -> bool {
+    let rt = &GENERAL_RT;
+    let mut changed = false;
+
+    if ui::collapsing_header(c"IMAGE & PROJECTION", DEFAULT_OPEN) {
+        let cas_blocked = (rt.blocks_cas)();
+        let mut cas_amount = if cas_blocked { 0.0 } else { st.xrSharpmix };
+        ui::begin_disabled(cas_blocked);
+        if ui::slider_float(c"CAS Sharpening", &mut cas_amount, 0.0, 1.0, c"%.3f") && !cas_blocked {
+            st.xrSharpmix = cas_amount;
+            changed = true;
+        }
+        tooltip_allow_disabled(c"Contrast-adaptive sharpening for both eyes. 0 = off, 1 = full strength. Disabled automatically with game DLAA.");
+        ui::end_disabled();
+        // SAFETY: the caller's snapshot.
+        changed |= unsafe { cvr_draw_fov_control(st) };
+        changed |= ui::slider_float(c"World scale", &mut st.xrWorldScale, 0.20, 3.0, c"%.2f");
+        ui::tooltip(
+            c"Scales eye separation AND head translation together.\nLower it (e.g. 0.8) to make the world look BIGGER / yourself smaller; raise to shrink the world. Use this if V and NPCs feel too large.",
+        );
+        changed |= ui::slider_float(c"IPD scale", &mut st.xrIpdScale, 0.50, 2.0, c"%.2fx");
+        ui::tooltip(
+            c"Eye-separation multiplier on the runtime IPD. 1.0 = the neutral baseline (+-0.033 m on a typical headset).\nAffects stereo depth (diorama vs giant), NOT the monocular size.",
+        );
+        changed |= checkbox_int(c"Asymmetric projection", &mut st.xrAsymProjection);
+        ui::tooltip(
+            c"ON: each eye renders exactly its own off-centre lens window (more of the panel used, square pixels).\nOFF: the symmetric frustum sized to the widest half-angle.",
+        );
+        changed |= ui::slider_float(
+            c"Motion prediction (ms)",
+            &mut st.xrMotionPredictMs,
+            0.0,
+            60.0,
+            c"%.1f ms",
+        );
+        ui::tooltip(
+            c"Forward-predicts the head pose by this many ms using head velocity, hiding render-to-photon latency. 0 = off.\nTune up until motion feels responsive without overshoot.",
+        );
+        changed |= checkbox_int(c"Mono mode", &mut st.monoMode);
+        ui::tooltip(
+            c"One picture for both eyes, drawn once from the centre of the head: no depth, the most frames. Engine stereo and the second view are off.",
+        );
+        if crate::afw::cvr_afw_launch() {
+            let source = if crate::afw::cvr_afw_uses_osr() { c"OSR" } else { c"AFW" };
+            ui::text_disabled(c"%s on from the ini (xr_osr / xr_afw)", &[Arg::S(source.as_ptr())]);
+        }
+        if restart_pending() {
+            ui::text_colored([1.0, 0.8, 0.35, 1.0], c"Restart the game to apply", &[]);
+        }
+        ui::rec_section_end();
+    }
+
+    if ui::collapsing_header(c"SIGNS AND SCREENS", DEFAULT_OPEN) {
+        use crate::world_ui_atlas::{mib, setting};
+        let atlas = setting();
+        let mut index = atlas.index();
+        if ui::combo(c"World UI atlas (restart)", &mut index, &[c"2K", c"4K", c"6K", c"8K"]) {
+            atlas.select(index);
+            changed = true;
+        }
+        ui::tooltip(
+            c"Resolution of the shared atlas used by street signs, ads and in-world screens. Higher values are sharper but use more VRAM and GPU time when screens repaint. Restart required.",
+        );
+        let pixels = atlas.pixels();
+        let memory = mib(pixels);
+        ui::text_disabled(c"%d MiB VRAM (+%d MiB vs 2K)", &[Arg::I(memory), Arg::I(memory - mib(2048))]);
+        if pixels != atlas.startup {
+            ui::text_colored([1.0, 0.8, 0.35, 1.0], c"Restart the game to apply", &[]);
+        }
+        ui::rec_section_end();
+    }
+
+    if ui::collapsing_header(c"PERFORMANCE", DEFAULT_OPEN) {
+        let mut reflex = st.nvidiaReflex + 1;
+        if ui::combo_z(
+            c"NVIDIA Reflex",
+            &mut reflex,
+            b"Game setting\0Off (higher FPS)\0On (lower latency)\0On + Boost\0\0",
+        ) {
+            st.nvidiaReflex = reflex - 1;
+            changed = true;
+        }
+        ui::tooltip(c"Controls NVIDIA Reflex latency reduction. On lowers head-turn latency; Off can improve GPU utilization and FPS at the cost of higher latency.");
+        // SAFETY: a plain query.
+        let applied = unsafe { cvr_reflex_get_applied_mode() };
+        let applied_name = match applied {
+            0 => c"Off",
+            1 => c"On",
+            2 => c"On + Boost",
+            _ => c"Waiting for renderer",
+        };
+        ui::text_disabled(c"Applied: %s", &[Arg::S(applied_name.as_ptr())]);
+        changed |= checkbox_int(c"Limit FPS to the headset refresh rate", &mut st.fpsCap);
+        ui::tooltip(
+            c"Frames above the headset's refresh rate are never shown: they only load the GPU and make the picture stutter now and then. Off lets the game run free.",
+        );
+        changed |= checkbox_int(c"Shared sun shadows", &mut st.monoCascades);
+        ui::tooltip(c"Render sun cascades once for both eyes. Shadow quality and distance remain controlled by the game.");
+        ui::rec_section_end();
+    }
+
     if ui::collapsing_header(c"HIDDEN AREA MASK", DEFAULT_OPEN) {
         ui::push_id(c"hiddenArea");
         // SAFETY: the snapshot's hiddenArea member is a cvr::hidden_area::Settings (8 bytes, 4-aligned).
@@ -2151,14 +2189,13 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         changed |= checkbox_int(c"Mask lens edges", &mut h.enabled);
         ui::tooltip(c"Skips shading the parts of each eye image the lens never shows. The visible area is unchanged.");
         ui::begin_disabled(h.enabled == 0);
-        // The headset's own lens shape (XR_KHR_visibility_mask) when the runtime gives one; the ellipse otherwise.
         let outlines = crate::hidden_area_runtime::lens_outlines();
         let mut lens = h.enabled != crate::hidden_area::ELLIPSE;
         if ui::checkbox(c"Headset lens shape", &mut lens) && h.enabled != 0 {
             h.enabled = if lens { crate::hidden_area::LENS } else { crate::hidden_area::ELLIPSE };
             changed = true;
         }
-        ui::tooltip(c"Use the exact visible area the VR runtime reports for each lens. Off: an ellipse sized by the slider below.");
+        tooltip_allow_disabled(c"Use the exact visible area the VR runtime reports for each lens. Off: an ellipse sized by the slider below.");
         let lens_used = h.enabled == crate::hidden_area::LENS && outlines.is_some();
         match &outlines {
             Some((left, right)) => ui::text_disabled(
@@ -2175,7 +2212,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             crate::hidden_area::MAX_RADIUS,
             c"%.0f %%",
         );
-        ui::tooltip(c"The ellipse's size as a percentage of the eye's field of view: 100%% touches its edges, 141%% masks nothing inside it.\nLower it until a dark border appears at the edge of the lens, then raise it until the border is gone.");
+        tooltip_allow_disabled(c"The ellipse's size as a percentage of the eye's field of view: 100%% touches its edges, 141%% masks nothing inside it.\nLower it until a dark border appears at the edge of the lens, then raise it until the border is gone.");
         ui::end_disabled();
         ui::end_disabled();
         *h = crate::hidden_area::cvr_hidden_area_normalize(*h);
@@ -2197,60 +2234,36 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             }
         }
         ui::pop_id();
-    }
-    if ui::collapsing_header(c"GAME MENUS", DEFAULT_OPEN) {
-        changed |= checkbox_int(c"VR menu quad", &mut st.xrMenuRect);
-        changed |= ui::slider_float(c"VR menu FOV", &mut st.xrMenuFov, 30.0, 120.0, c"%.1f deg");
+        ui::rec_section_end();
     }
 
-    if ui::collapsing_header(c"Tracking / Camera", 0) {
-        ui::text_unformatted(c"Locomotion direction is set in the Controls tab.");
-        changed |= checkbox_int(c"Disable Mouse Y (Pitch)", &mut st.xrDisableMouseY);
-        ui::tooltip(c"Suppress mouse/right-stick pitch so only the HMD controls\nvertical look. Applied by the CET VRIK mod and the\nXInput merge. On by default.");
-        // The offsets are always live and reach BOTH eyes ("Fix Head", which dropped them, is gone).
-        changed |= ui::slider_float(
-            c"Head X right",
-            &mut st.xrHeadOffsetX,
-            -0.50,
-            0.50,
-            c"%.3f m",
-        );
-        changed |= ui::slider_float(
-            c"Head Y forward",
-            &mut st.xrHeadOffsetY,
-            -0.50,
-            0.50,
-            c"%.3f m",
-        );
+    if ui::collapsing_header(c"CAMERA OFFSET", 0) {
+        const HEAD_TIP: &core::ffi::CStr = c"Standing head camera offset applied to both eyes on foot. Zero = default neutral camera position.";
+        changed |= ui::slider_float(c"Head X right", &mut st.xrHeadOffsetX, -0.50, 0.50, c"%.3f m");
+        ui::tooltip(HEAD_TIP);
+        changed |= ui::slider_float(c"Head Y forward", &mut st.xrHeadOffsetY, -0.50, 0.50, c"%.3f m");
+        ui::tooltip(HEAD_TIP);
         changed |= ui::slider_float(c"Head Z up", &mut st.xrHeadOffsetZ, -0.50, 0.50, c"%.3f m");
+        ui::tooltip(HEAD_TIP);
+        changed |= checkbox_int(c"Disable Mouse Y (Pitch)", &mut st.xrDisableMouseY);
+        ui::tooltip(c"Suppress mouse/right-stick pitch so only the HMD controls vertical look. Applied by the CET VRIK mod and the XInput merge. On by default.");
+        ui::rec_section_end();
     }
+    changed
+}
 
-    if ui::collapsing_header(c"Debug Gizmos", 0) {
-        ui::text_unformatted(c"Raw hand overlay / debug gizmos:");
-        // SAFETY: the overlay's own globals, render thread.
-        unsafe {
-            ui::checkbox(c"Enable hand overlay", &mut *rt.draw_hand_locator);
-            ui::checkbox(c"Draw 3D hand proxy", &mut *rt.draw_hand_proxy_3d);
-            ui::checkbox(c"Draw debug wire/axes", &mut *rt.draw_hand_debug_axes);
-            ui::slider_float(
-                c"Locator scale",
-                &mut *rt.hand_locator_scale,
-                0.50,
-                2.00,
-                c"%.2f",
-            );
-        }
-    }
-
-    if ui::collapsing_header(c"Diagnostics", 0) {
-        // SAFETY: the C++ half's volatile int.
-        let mut vl = unsafe { core::ptr::read_volatile(rt.verbose_log) };
-        if checkbox_int(c"Verbose log (spammy diag)", &mut vl) {
-            // SAFETY: as above.
-            unsafe { core::ptr::write_volatile(rt.verbose_log, vl) };
-        }
-        ui::tooltip(c"Off by default for a clean cyberpunkvrport.log. Enable only\nwhen capturing ClipCursor / depth / hook diagnostics.");
-    }
+/// # Safety
+/// `state` is the panel's LiveControlsUiState; `foveated_editing` is null or a writable bool.
+#[no_mangle]
+pub unsafe extern "C" fn cvr_draw_live_controls_general(
+    state: *mut LiveControlsUiState,
+    foveated_editing: *mut bool,
+) -> bool {
+    let Some(st) = (unsafe { state.as_mut() }) else {
+        return false;
+    };
+    let mut changed = draw_live_controls_display(st);
+    changed |= draw_live_controls_foveated(st, foveated_editing);
     changed
 }
 
@@ -2402,108 +2415,100 @@ pub unsafe extern "C" fn cvr_draw_live_controls_framegen(state: *mut LiveControl
     let rt = unsafe { &*FRAMEGEN_RUNTIME.load(Acquire) };
     let fg = framegen_settings(st);
     let mut changed = false;
-    changed |= ui::checkbox(c"Enable frame generation", &mut fg.enabled);
-    ui::tooltip(c"While frame generation is enabled, hand smoothing runs at its rate times xr_hand_lerp_framegen_scale (1.10; 0 turns it off).");
-    // the combo's rows are the backends' numbers (main's 0.2.4: ANR FG is 3)
-    let mut row = fg.backend.clamp(0, 5);
-    if ui::combo_z(
-        c"Frame generator",
-        &mut row,
-        b"FidelityFX\0NVIDIA OFA + FidelityFX\0NVIDIA DLSS Frame Generation\0ANR FG (Apex Neural Rendering)\0FSR3 interpolation\0FSR3 extrapolation\0\0",
-    ) {
-        fg.backend = row.clamp(0, 5);
-        changed = true;
-    }
-    use cvr_gpu::framegen_core::{FSR3_HIDE, FSR3_NO_OPTICAL_FLOW};
-    if fg.backend == BACKEND_FSR3_INTERPOLATION {
-        let mut flow = fg.flags & FSR3_NO_OPTICAL_FLOW == 0;
-        if ui::checkbox(c"FSR3 optical flow", &mut flow) {
-            fg.flags = if flow { fg.flags & !FSR3_NO_OPTICAL_FLOW } else { fg.flags | FSR3_NO_OPTICAL_FLOW };
-            changed = true;
-        }
-    }
-    if fg.backend == BACKEND_FSR3_INTERPOLATION || fg.backend == BACKEND_FSR3_EXTRAPOLATION {
-        let mut show = fg.flags & FSR3_HIDE == 0;
-        if ui::checkbox(c"Show FSR3 generated frames", &mut show) {
-            fg.flags = if show { fg.flags & !FSR3_HIDE } else { fg.flags | FSR3_HIDE };
-            changed = true;
-        }
-    }
     let active = (rt.active_backend)();
-    if fg.backend == BACKEND_DLSSG && fg.enabled && active != BACKEND_DLSSG {
-        ui::text_wrapped(
-            c"DLSS Frame Generation is not available here (%s); FidelityFX is used.",
-            &[Arg::S((rt.dlssg_reason)(0))],
-        );
-    } else if fg.backend == BACKEND_ANR && fg.enabled && active != BACKEND_ANR {
-        ui::text_wrapped(c"ANR FG is not available here (%s); FidelityFX is used.", &[Arg::S((rt.dlssg_reason)(1))]);
-    } else if fg.backend == BACKEND_NVIDIA {
-        // xr_framegen_quality is only NVIDIA OFA's performance level: FidelityFX (backend 0, or backend 1 downgraded on
-        // AMD/Intel) has no such setting, so the combo is hidden there; Optical flow below stays as it is. -1: the
-        // generator has not checked this GPU yet (frame generation not run), 0: no NVIDIA optical flow, 1: available.
-        let ofa = crate::framegen_generator::nvidia_optical_flow_status();
-        // flow_scale 0 also runs FidelityFX (game vectors only), which is not a missing NVIDIA OFA
-        let downgraded = fg.enabled && fg.flow_scale != 0 && active == BACKEND_FIDELITYFX;
-        if ofa == 0 || downgraded {
-            ui::text_wrapped(
-                c"NVIDIA optical flow is not available on this GPU; FidelityFX optical flow is used (NVIDIA quality does not apply).",
-                &[],
-            );
-        } else if fg.flow_scale != 0 {
-            // PR #371 NVIDIA UX fix: keep NVIDIA quality configurable even before framegen has run once (`ofa < 0`).
+    let ofa = crate::framegen_generator::nvidia_optical_flow_status();
+    let downgraded = fg.enabled && fg.flow_scale != 0 && active == BACKEND_FIDELITYFX;
+
+    if ui::collapsing_header(c"FRAME GENERATION", DEFAULT_OPEN) {
+        changed |= ui::checkbox(c"Enable frame generation", &mut fg.enabled);
+        ui::tooltip(c"Generates intermediate stereo frames from game motion vectors and depth to reach headset refresh rate.");
+        let mut row = fg.backend.clamp(0, 5);
+        if ui::combo_z(
+            c"Frame generator",
+            &mut row,
+            b"FidelityFX\0NVIDIA OFA + FidelityFX\0NVIDIA DLSS Frame Generation\0ANR FG (Apex Neural Rendering)\0FSR3 interpolation\0FSR3 extrapolation\0\0",
+        ) {
+            fg.backend = row.clamp(0, 5);
+            changed = true;
+        }
+        ui::tooltip(c"Selects the stereo frame generation backend. Interpolation inserts a smooth midpoint frame; Extrapolation shows the real frame first and predicts a half-frame on spare cycles.");
+        use cvr_gpu::framegen_core::FSR3_NO_OPTICAL_FLOW;
+        if fg.backend == BACKEND_FSR3_INTERPOLATION {
+            let mut flow = fg.flags & FSR3_NO_OPTICAL_FLOW == 0;
+            if ui::checkbox(c"FSR3 optical flow", &mut flow) {
+                fg.flags = if flow { fg.flags & !FSR3_NO_OPTICAL_FLOW } else { fg.flags | FSR3_NO_OPTICAL_FLOW };
+                changed = true;
+            }
+            ui::tooltip(c"Use FSR3 optical flow to refine motion vectors for particles and disocclusions.");
+        }
+        if fg.backend == BACKEND_NVIDIA && !(ofa == 0 || downgraded) && fg.flow_scale != 0 {
             changed |= ui::combo_z(
                 c"NVIDIA quality",
                 &mut fg.quality,
                 b"Fast (performance)\0Medium (balanced)\0Slow (best)\0\0",
             );
-            if ui::is_item_hovered() {
-                ui::set_tooltip(c"NVIDIA optical flow's performance level. Does not affect FidelityFX.", &[]);
-            }
+            ui::tooltip(c"NVIDIA optical flow's performance level. Does not affect FidelityFX.");
         }
-    }
-    if fg.backend == BACKEND_FIDELITYFX || fg.backend == BACKEND_NVIDIA {
-        let mut scale = match fg.flow_scale {
-            100 => 4,
-            75 => 3,
-            50 => 2,
-            25 => 1,
-            0 => 0,
-            _ => 2,
-        };
-        if ui::combo_z(
-            c"Optical flow",
-            &mut scale,
-            b"Off (game vectors only)\0 25%\0 50%\0 75%\0 100%\0\0",
-        ) {
-            fg.flow_scale = match scale {
-                4 => 100,
-                3 => 75,
-                2 => 50,
-                1 => 25,
+        if fg.backend == BACKEND_FIDELITYFX || fg.backend == BACKEND_NVIDIA {
+            let mut scale = match fg.flow_scale {
+                100 => 4,
+                75 => 3,
+                50 => 2,
+                25 => 1,
                 0 => 0,
-                _ => 50,
+                _ => 2,
             };
-            changed = true;
+            if ui::combo_z(
+                c"Optical flow",
+                &mut scale,
+                b"Off (game vectors only)\025%\050%\075%\0100%\0\0",
+            ) {
+                fg.flow_scale = match scale {
+                    4 => 100,
+                    3 => 75,
+                    2 => 50,
+                    1 => 25,
+                    0 => 0,
+                    _ => 50,
+                };
+                changed = true;
+            }
+            ui::tooltip(c"The game's motion vectors already describe almost all motion; optical flow adds GPU time and memory for what they miss (some particles and effects).");
         }
-        ui::tooltip(c"The game's motion vectors already describe almost all motion; optical flow adds GPU time\nand memory for what they miss (some particles and effects).");
+        changed |= ui::checkbox(c"Adaptive real-frame pacing", &mut fg.auto_pace);
+        ui::tooltip(c"Up to half headset refresh. Leaves more GPU time for generated frames when adjacent real frames are being missed.");
+        ui::rec_section_end();
     }
-    if fg.backend == BACKEND_DLSSG {
-        ui::text_wrapped(c"NVIDIA's frame generation model on the game's motion vectors and depth. Highest quality, RTX 40/50.", &[]);
+
+    if ui::collapsing_header(c"STATUS & INFO", DEFAULT_OPEN) {
+        if fg.backend == BACKEND_DLSSG && fg.enabled && active != BACKEND_DLSSG {
+            ui::text_wrapped(
+                c"DLSS Frame Generation is not available here (%s); FidelityFX is used.",
+                &[Arg::S((rt.dlssg_reason)(0))],
+            );
+        } else if fg.backend == BACKEND_ANR && fg.enabled && active != BACKEND_ANR {
+            ui::text_wrapped(c"ANR FG is not available here (%s); FidelityFX is used.", &[Arg::S((rt.dlssg_reason)(1))]);
+        } else if fg.backend == BACKEND_NVIDIA && (ofa == 0 || downgraded) {
+            ui::text_wrapped(
+                c"NVIDIA optical flow is not available on this GPU; FidelityFX optical flow is used (NVIDIA quality does not apply).",
+                &[],
+            );
+        }
+        if fg.backend == BACKEND_DLSSG {
+            ui::text_wrapped(c"NVIDIA's frame generation model on the game's motion vectors and depth. Highest quality, RTX 40/50.", &[]);
+        } else if fg.backend == BACKEND_ANR {
+            ui::text_wrapped(c"Apex Neural Rendering's frame generation model (beta), run as a DLSS-G provider on the game's motion vectors and depth. Any recent NVIDIA, AMD or Intel GPU.", &[]);
+        } else if fg.backend == BACKEND_FSR3_EXTRAPOLATION {
+            ui::text_wrapped(c"The real stereo pair is shown first. A spare display cycle can show a half-frame prediction from its motion vectors.", &[]);
+        } else {
+            ui::text_wrapped(c"Uses game motion vectors and depth in both eyes. Adds one intermediate frame between real frames.", &[]);
+        }
+        ui::separator();
+        let mut text = [0 as core::ffi::c_char; 160];
+        (rt.runtime_status)(text.as_mut_ptr());
+        ui::text_wrapped(c"%s", &[Arg::S(text.as_ptr())]);
+        ui::rec_section_end();
     }
-    if fg.backend == BACKEND_ANR {
-        ui::text_wrapped(c"Apex Neural Rendering's frame generation model (beta), run as a DLSS-G provider on the game's motion vectors and depth. Any recent NVIDIA, AMD or Intel GPU.", &[]);
-    }
-    changed |= ui::checkbox(c"Adaptive real-frame pacing", &mut fg.auto_pace);
-    ui::tooltip(c"Up to half headset refresh. Leaves more GPU time for generated frames when adjacent real frames are being missed.");
-    if fg.backend == BACKEND_FSR3_EXTRAPOLATION {
-        ui::text_wrapped(c"The real stereo pair is shown first. A spare display cycle can show a half-frame prediction from its motion vectors.", &[]);
-    } else {
-        ui::text_wrapped(c"Uses game motion vectors and depth in both eyes. Adds one intermediate frame between real frames.", &[]);
-    }
-    ui::separator();
-    let mut text = [0 as core::ffi::c_char; 160];
-    (rt.runtime_status)(text.as_mut_ptr());
-    ui::text_wrapped(c"%s", &[Arg::S(text.as_ptr())]);
     changed
 }
 
@@ -2535,60 +2540,62 @@ pub unsafe extern "C" fn cvr_draw_live_controls_hud(state: *mut LiveControlsUiSt
         return false;
     };
     let mut changed = false;
-    changed |= checkbox_int(c"Enable HUD panel", &mut st.xrHudPanel);
-    changed |= ui::combo(
-        c"Follow",
-        &mut st.xrHudFollowMode,
-        &[c"Head / free-look cone", c"Body rotation"],
-    );
-    ui::begin_disabled(st.xrHudFollowMode != 0);
-    changed |= ui::slider_float(
-        c"Free-look cone",
-        &mut st.xrHudFollowDeg,
-        5.0,
-        90.0,
-        c"%.1f deg",
-    );
-    ui::tooltip(c"Catch up beyond the cone, or after 3 seconds at rest when the yaw offset is over 10 degrees inside it.");
-    ui::end_disabled();
-    changed |= ui::slider_float(c"HUD FOV", &mut st.xrHudFov, 30.0, 120.0, c"%.1f deg");
-    changed |= checkbox_int(c"Stereo depth", &mut st.xrHudStereoDepth);
-    ui::tooltip(c"Off: the HUD has the same direction in both eyes.\nOn: place it at the selected physical depth.");
-    ui::begin_disabled(st.xrHudStereoDepth == 0);
-    changed |= ui::slider_float(c"Depth", &mut st.xrHudDistance, 0.5, 5.0, c"%.2f m");
-    // In front of the world, never inside it (Runtimes/HudClearance.hpp).
-    changed |= checkbox_int(c"Keep HUD in front of the world", &mut st.xrHudClearance);
-    ui::tooltip(c"The HUD comes closer when a wall or a person is nearer than Depth.\nOff: always at Depth.");
-    ui::begin_disabled(st.xrHudClearance == 0);
-    changed |= ui::slider_float(
-        c"Grow when brought closer",
-        &mut st.xrHudClearanceGrow,
-        0.0,
-        1.0,
-        c"%.2f",
-    );
-    ui::tooltip(c"0: same size on screen. 1: same size in the world.");
-    changed |= checkbox_int(
-        c"Hands push the HUD out of view",
-        &mut st.xrHudClearanceHands,
-    );
-    ui::tooltip(c"While a hand is in front of the HUD, the HUD grows until its elements leave the view,\nso your hands are not covered by it.");
-    ui::begin_disabled(st.xrHudClearanceHands == 0);
-    changed |= ui::slider_float(
-        c"Out-of-view amount",
-        &mut st.xrHudClearanceHandsScale,
-        1.0,
-        3.0,
-        c"%.2fx",
-    );
-    ui::tooltip(c"How far the HUD moves out while a hand is in front of it.\n1: not at all. 2: to the edge of the view, a small head turn away. 3: fully out of view.");
-    ui::end_disabled();
-    ui::end_disabled();
-    ui::end_disabled();
-    changed |= ui::slider_float(c"Brightness", &mut st.xrHudBrightness, 0.25, 3.0, c"%.2fx");
-    changed |= ui::slider_float(c"Shadow / outline", &mut st.xrHudShadow, 0.0, 2.0, c"%.2fx");
-    changed |= ui::slider_float(c"Glow", &mut st.xrHudGlow, 0.0, 2.0, c"%.2fx");
-    ui::separator();
+    if ui::collapsing_header(c"MAIN HUD PANEL", DEFAULT_OPEN) {
+        changed |= checkbox_int(c"Enable HUD panel", &mut st.xrHudPanel);
+        changed |= ui::combo(
+            c"Follow",
+            &mut st.xrHudFollowMode,
+            &[c"Head / free-look cone", c"Body rotation"],
+        );
+        ui::begin_disabled(st.xrHudFollowMode != 0);
+        changed |= ui::slider_float(
+            c"Free-look cone",
+            &mut st.xrHudFollowDeg,
+            5.0,
+            90.0,
+            c"%.1f deg",
+        );
+        tooltip_allow_disabled(c"Catch up beyond the cone, or after 3 seconds at rest when the yaw offset is over 10 degrees inside it.");
+        ui::end_disabled();
+        changed |= ui::slider_float(c"HUD FOV", &mut st.xrHudFov, 30.0, 120.0, c"%.1f deg");
+        changed |= checkbox_int(c"Stereo depth", &mut st.xrHudStereoDepth);
+        ui::tooltip(c"Off: the HUD has the same direction in both eyes.\nOn: place it at the selected physical depth.");
+        ui::begin_disabled(st.xrHudStereoDepth == 0);
+        changed |= ui::slider_float(c"Depth", &mut st.xrHudDistance, 0.5, 5.0, c"%.2f m");
+        changed |= checkbox_int(c"Keep HUD in front of the world", &mut st.xrHudClearance);
+        tooltip_allow_disabled(c"The HUD comes closer when a wall or a person is nearer than Depth.\nOff: always at Depth.");
+        ui::begin_disabled(st.xrHudClearance == 0);
+        changed |= ui::slider_float(
+            c"Grow when brought closer",
+            &mut st.xrHudClearanceGrow,
+            0.0,
+            1.0,
+            c"%.2f",
+        );
+        tooltip_allow_disabled(c"0: same size on screen. 1: same size in the world.");
+        changed |= checkbox_int(
+            c"Hands push the HUD out of view",
+            &mut st.xrHudClearanceHands,
+        );
+        tooltip_allow_disabled(c"While a hand is in front of the HUD, the HUD grows until its elements leave the view, so your hands are not covered by it.");
+        ui::begin_disabled(st.xrHudClearanceHands == 0);
+        changed |= ui::slider_float(
+            c"Out-of-view amount",
+            &mut st.xrHudClearanceHandsScale,
+            1.0,
+            3.0,
+            c"%.2fx",
+        );
+        tooltip_allow_disabled(c"How far the HUD moves out while a hand is in front of it.\n1: not at all. 2: to the edge of the view, a small head turn away. 3: fully out of view.");
+        ui::end_disabled();
+        ui::end_disabled();
+        ui::end_disabled();
+        changed |= ui::slider_float(c"Brightness", &mut st.xrHudBrightness, 0.25, 3.0, c"%.2fx");
+        changed |= ui::slider_float(c"Shadow / outline", &mut st.xrHudShadow, 0.0, 2.0, c"%.2fx");
+        changed |= ui::slider_float(c"Glow", &mut st.xrHudGlow, 0.0, 2.0, c"%.2fx");
+        ui::rec_section_end();
+    }
+
     if ui::collapsing_header(c"INTERACTIONS / DIALOGS", DEFAULT_OPEN) {
         changed |= checkbox_int(
             c"World-space interactions / dialogs",
@@ -2600,6 +2607,9 @@ pub unsafe extern "C" fn cvr_draw_live_controls_hud(state: *mut LiveControlsUiSt
             0.0,
             90.0,
             c"%.1f deg",
+        );
+        ui::tooltip(
+            c"Interaction prompts and dialog choices share this panel. It follows only beyond the cone; no delayed catch-up at rest.",
         );
         changed |= ui::slider_float(
             c"Loot free-look cone",
@@ -2627,52 +2637,46 @@ pub unsafe extern "C" fn cvr_draw_live_controls_hud(state: *mut LiveControlsUiSt
             120.0,
             c"%.1f deg",
         );
-        ui::text_wrapped(
-            c"Interaction prompts and dialog choices share this panel. It follows only beyond the cone; no delayed catch-up at rest.",
-            &[],
-        );
+        ui::tooltip(c"Angular size of the interaction and dialog prompt panel.");
+        ui::rec_section_end();
     }
-    ui::separator();
-    let labels: Vec<&core::ffi::CStr> = hud_element_labels().iter().map(|s| s.as_c_str()).collect();
-    let mut element = HUD_ELEMENT.load(Relaxed);
-    ui::combo(c"Element", &mut element, &labels);
-    HUD_ELEMENT.store(element, Relaxed);
-    let element = element.clamp(0, hud_layout::COUNT as i32 - 1) as usize;
-    if !hud_layout::status()[element].available {
-        ui::text_disabled(
-            c"Not currently visible in gameplay; settings are still saved.",
-            &[],
-        );
+
+    if ui::collapsing_header(c"HUD ELEMENT LAYOUT", DEFAULT_OPEN) {
+        let labels: Vec<&core::ffi::CStr> = hud_element_labels().iter().map(|s| s.as_c_str()).collect();
+        let mut element = HUD_ELEMENT.load(Relaxed);
+        ui::combo(c"Element", &mut element, &labels);
+        HUD_ELEMENT.store(element, Relaxed);
+        let element = element.clamp(0, hud_layout::COUNT as i32 - 1) as usize;
+        if !hud_layout::status()[element].available {
+            ui::text_disabled(
+                c"Not currently visible in gameplay; settings are still saved.",
+                &[],
+            );
+        }
+        // SAFETY: cvr::hud::LayoutSettings, 40 ElementSettings of 20 bytes, held as 200 u32 of the same alignment.
+        let elements =
+            unsafe { &mut *(st.hudElements.as_mut_ptr() as *mut [ElementSettings; hud_layout::COUNT]) };
+        let transform = &mut elements[element];
+        changed |= checkbox_int(c"Show element", &mut transform.visible);
+        changed |= ui::slider_float(c"Horizontal offset", &mut transform.x, -100.0, 100.0, c"%.1f %%");
+        changed |= ui::slider_float(c"Vertical offset", &mut transform.y, -100.0, 100.0, c"%.1f %%");
+        changed |= ui::slider_float(c"Size", &mut transform.scale, 0.1, 3.0, c"%.2fx");
+        changed |= ui::slider_float(c"Opacity", &mut transform.opacity, 0.0, 1.0, c"%.2f");
+        if ui::button(c"Reset element") {
+            *transform = ElementSettings::DEFAULT;
+            changed = true;
+        }
+        ui::same_line();
+        if ui::button(c"Reset all elements") {
+            *elements = [ElementSettings::DEFAULT; hud_layout::COUNT];
+            changed = true;
+        }
+        ui::rec_section_end();
     }
-    // SAFETY: cvr::hud::LayoutSettings, 40 ElementSettings of 20 bytes, held as 200 u32 of the same alignment.
-    let elements =
-        unsafe { &mut *(st.hudElements.as_mut_ptr() as *mut [ElementSettings; hud_layout::COUNT]) };
-    let transform = &mut elements[element];
-    changed |= checkbox_int(c"Show element", &mut transform.visible);
-    changed |= ui::slider_float(
-        c"Horizontal offset",
-        &mut transform.x,
-        -100.0,
-        100.0,
-        c"%.1f %%",
-    );
-    changed |= ui::slider_float(
-        c"Vertical offset",
-        &mut transform.y,
-        -100.0,
-        100.0,
-        c"%.1f %%",
-    );
-    changed |= ui::slider_float(c"Size", &mut transform.scale, 0.1, 3.0, c"%.2fx");
-    changed |= ui::slider_float(c"Opacity", &mut transform.opacity, 0.0, 1.0, c"%.2f");
-    if ui::button(c"Reset element") {
-        *transform = ElementSettings::DEFAULT;
-        changed = true;
-    }
-    ui::same_line();
-    if ui::button(c"Reset all elements") {
-        *elements = [ElementSettings::DEFAULT; hud_layout::COUNT];
-        changed = true;
+
+    if ui::collapsing_header(c"FPS OVERLAY", 0) {
+        changed |= draw_fps_overlay_settings(st);
+        ui::rec_section_end();
     }
     changed
 }
@@ -2703,7 +2707,7 @@ static CONTROLS_RT: ControlsRuntime = ControlsRuntime {
 /// button for its step (in game only), and the switches, each needing the one before.
 fn fbt_settings(rt: &ControlsRuntime) {
     use cvr_settings::fbt_settings::{enabled, set_enabled, ARMS, LEGS, SLIME_JOINTS, SPINE, STICK_STEPS};
-    if !ui::collapsing_header(c"FULL-BODY TRACKING", DEFAULT_OPEN) {
+    if !ui::collapsing_header(c"FULL-BODY TRACKING", 0) {
         return;
     }
     match (rt.calibration_step)() {
@@ -2713,7 +2717,7 @@ fn fbt_settings(rt: &ControlsRuntime) {
             if ui::button(c"Calibrate full-body tracking") {
                 (rt.start_calibration)();
             }
-            ui::tooltip(c"Three steps: look ahead at the horizon line, press both triggers;\nstand straight, arms along the body, look down, press both triggers;\nthen the T-pose on the cross until the countdown ends.\nNeeds the Vive Trackers on the waist and both feet.");
+            tooltip_allow_disabled(c"Three steps: look ahead at the horizon line, press both triggers;\nstand straight, arms along the body, look down, press both triggers;\nthen the T-pose on the cross until the countdown ends.\nNeeds the Vive Trackers on the waist and both feet.");
             ui::end_disabled();
             if !available {
                 ui::text_colored([1.0, 0.75, 0.2, 1.0], c"Full-body calibration works in game only: load a save first.", &[]);
@@ -2753,20 +2757,21 @@ fn fbt_settings(rt: &ControlsRuntime) {
     if ui::checkbox(c"Animate feet during stick movement", &mut steps) {
         set_enabled(STICK_STEPS, steps);
     }
-    ui::tooltip(c"Adds steps at your in-game walking or running speed. Moving your real feet takes priority.");
+    tooltip_allow_disabled(c"Adds steps at your in-game walking or running speed. Moving your real feet takes priority.");
     let mut spine = enabled(SPINE);
     if ui::checkbox(c"V's spine and head follow the headset", &mut spine) {
         set_enabled(SPINE, spine);
     }
-    ui::tooltip(c"V's spine bends from your hips to your headset, V's eyes on your view (with the legs on).\nThe arms stay as before.");
+    tooltip_allow_disabled(c"V's spine bends from your hips to your headset, V's eyes on your view (with the legs on).\nThe arms stay as before.");
     ui::begin_disabled(!spine);
     let mut arms = enabled(ARMS);
     if ui::checkbox(c"V's arms follow the controllers", &mut arms) {
         set_enabled(ARMS, arms);
     }
-    ui::tooltip(c"V's arms reach your controllers with V's arm length set by the calibration (with the spine on).\nOff: the arms as before.");
+    tooltip_allow_disabled(c"V's arms reach your controllers with V's arm length set by the calibration (with the spine on).\nOff: the arms as before.");
     ui::end_disabled();
     ui::end_disabled();
+    ui::rec_section_end();
 }
 
 #[repr(C)]
@@ -2862,15 +2867,12 @@ fn face_tracking_settings() {
         // SAFETY: plain repr(C) struct read by src/Anim/FaceTracking.cpp.
         unsafe { cvr_cpp_face_set_settings(&s) };
     }
+    ui::rec_section_end();
 }
-/// The CONTROLS section's page: `static int page=0;` -- GENERAL, DRIVING, BINDINGS.
-static CONTROLS_PAGE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 /// The hand aim switch: `static bool s_weaponAim = true;` -- the backend's m_weaponAimEnable also starts at 1.
 static WEAPON_AIM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
-/// DrawLiveControls' CONTROLS section: its pages -- the driving panel, the bindings, and the general controls:
-/// handedness, finger tracking, full-body tracking, the weapon aim, vibration, the menu gesture and the weapon wheel,
-/// the XInput merge, holsters, locomotion, swimming and crouch, ladders, turning.
+/// DrawLiveControls' CONTROLS section: movement & comfort, weapons & menus, and haptics (Page 0: CONTROLS).
 ///
 /// # Safety
 /// `state` is the panel's LiveControlsUiState.
@@ -2878,342 +2880,237 @@ static WEAPON_AIM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControlsUiState) -> bool {
     // SAFETY: attached at the C++ half's static initialisation.
     let rt = &CONTROLS_RT;
-    let mut page = CONTROLS_PAGE.load(Relaxed);
-    ui::tabs(
-        c"controls-pages",
-        &mut page,
-        &[c"GENERAL", c"DRIVING", c"BINDINGS"],
-    );
-    CONTROLS_PAGE.store(page, Relaxed);
-    if page == 1 {
-        // SAFETY: the caller's snapshot.
-        return unsafe { cvr_draw_driving_controls(state) };
-    }
-    if page == 2 {
-        ui::draw_bindings();
-        return false;
-    }
     // SAFETY: the caller's snapshot.
     let Some(st) = (unsafe { state.as_mut() }) else {
         return false;
     };
     let mut changed = false;
-    ui::text_wrapped(
-        c"Movement, weapon aiming and physical interaction shortcuts.",
-        &[],
-    );
 
-    changed |= checkbox_int(c"Left-handed controls", &mut st.xrLeftHanded);
-    ui::tooltip(
-        c"The two controllers trade roles: the left trigger fires and the right one aims,
-the right stick walks and the left one turns, dashes and crouches.
-X jumps, Y drops the magazine, A reloads and interacts, B switches weapons,
-and the right stick click is the D-pad. Button prompts show these buttons.",
-    );
-    // How far the controllers trade (Hooks/Handedness.hpp): the triggers and grips always go with the weapon hand.
-    if st.xrLeftHanded != 0 {
+    if ui::collapsing_header(c"MOVEMENT & COMFORT", DEFAULT_OPEN) {
+        changed |= checkbox_int(c"Left-handed controls", &mut st.xrLeftHanded);
+        ui::tooltip(
+            c"The two controllers trade roles: the left trigger fires and the right one aims, the right stick walks and the left one turns, dashes and crouches. X jumps, Y drops the magazine, A reloads and interacts, B switches weapons, and the right stick click is the D-pad.",
+        );
+        if st.xrLeftHanded != 0 {
+            changed |= ui::combo_z(
+                c"Left-handed bindings",
+                &mut st.xrLeftHandedBindings,
+                b"Same as right-handed\0Left stick walks, buttons mirrored\0Left stick turns, buttons mirrored\0\0",
+            );
+            ui::tooltip(
+                c"Same as right-handed: only triggers and grips move to the weapon hand.\nLeft stick walks: buttons mirrored, sticks unchanged.\nLeft stick turns: buttons and sticks both mirrored.",
+            );
+        }
+        let mut move_source = st.xrMovementSource;
+        if !(0..=3).contains(&move_source) {
+            move_source = (st.xrMovementControl != 0) as i32;
+        }
+        if ui::combo(
+            c"Move source",
+            &mut move_source,
+            &[c"Game (camera)", c"HMD (head)", c"Left hand", c"Right hand"],
+        ) {
+            st.xrMovementSource = move_source;
+            st.xrMovementControl = (move_source != 0) as i32;
+            changed = true;
+        }
+        ui::tooltip(
+            c"Game: left stick walks the way the camera faces (vanilla).\nHMD: walks where the headset faces.\nLeft/Right hand: walks where that controller points. Vehicles always keep game heading.",
+        );
         changed |= ui::combo_z(
-            c"Left-handed bindings",
-            &mut st.xrLeftHandedBindings,
-            b"Same as right-handed\0Left stick walks, buttons mirrored\0Left stick turns, buttons mirrored\0\0",
+            c"Sprint",
+            &mut st.xrSprintMode,
+            b"Hold the left stick forward\0Click the left stick\0\0",
         );
         ui::tooltip(
-            c"Same as right-handed: the buttons and sticks as right-handed; only the triggers
-and grips go with the weapon hand.
-Left stick walks: the buttons mirrored (X jumps, A reloads...), the sticks as they were.
-Left stick turns: the buttons and the sticks mirrored.",
+            c"Hold the left stick forward: holding the stick at the stop sprints (default).\nClick the left stick: clicking sprints until the stick is released.",
         );
-    }
-    ui::separator();
-    // Finger tracking from OpenXR hand tracking (Runtimes/FingerGrip.hpp, Anim/HandGestures.hpp).
-    if ui::collapsing_header(c"FINGER TRACKING", DEFAULT_OPEN) {
-        changed |= checkbox_int(c"Enable finger tracking", &mut st.xrFingerBones);
-        ui::tooltip(c"Each of V's fingers follows your own, from hand tracking (finger-tracking gloves, Index controllers).\nTurning it on applies at the next game start. Off: finger poses from the buttons.");
-        ui::begin_disabled(st.xrFingerBones == 0);
-        changed |= checkbox_int(
-            c"Grip input from finger position instead of the sensor",
-            &mut st.xrGripFromFingers,
-        );
-        ui::tooltip(c"The grip is a fist or a thumbs-up, from the fingers' position,\nnot the controller's grip sensor: a relaxed hand never grips.");
-        changed |= checkbox_int(c"Enable finger spread", &mut st.xrFingerSpreadOn);
-        ui::tooltip(c"V's fingers also spread sideways as yours do.\nOff: the fingers only bend, from the curl.");
-        ui::begin_disabled(st.xrFingerSpreadOn == 0);
-        changed |= ui::slider_float(c"Finger spread", &mut st.xrFingerSpread, 0.0, 2.0, c"%.2fx");
+        let mut analog_movement = st.xrMovementSpeedMode == 1;
+        if ui::checkbox(c"Analog movement", &mut analog_movement) {
+            st.xrMovementSpeedMode = analog_movement as i32;
+            changed = true;
+        }
+        ui::tooltip(c"On: speed follows left-stick travel. Off: fixed-speed movement (default).\nVehicle controls keep their existing response.");
+        ui::begin_disabled(!analog_movement);
+        let mut left_deadzone = (st.xrLeftStickDeadzone * 100.0 + 0.5) as i32;
+        let mut right_deadzone = (st.xrRightStickDeadzone * 100.0 + 0.5) as i32;
+        let mut full_input = (st.xrMaxInputThreshold * 100.0 + 0.5) as i32;
+        if ui::slider_int_fmt(c"Left stick deadzone", &mut left_deadzone, 0, 30, c"%d%%") {
+            st.xrLeftStickDeadzone = left_deadzone as f32 * 0.01;
+            changed = true;
+        }
+        tooltip_allow_disabled(c"Inner deadzone percentage for the left thumbstick when analog movement is enabled.");
+        if ui::slider_int_fmt(c"Right stick deadzone", &mut right_deadzone, 0, 30, c"%d%%") {
+            st.xrRightStickDeadzone = right_deadzone as f32 * 0.01;
+            changed = true;
+        }
+        tooltip_allow_disabled(c"Inner deadzone percentage for the right thumbstick when analog movement is enabled.");
+        if ui::slider_int_fmt(c"Full input threshold", &mut full_input, 80, 100, c"%d%%") {
+            st.xrMaxInputThreshold = full_input as f32 * 0.01;
+            changed = true;
+        }
+        tooltip_allow_disabled(c"Raw travel that produces full analog input and activates sprint, dash and crouch.\nUsable travel between the deadzone and this threshold maps to 0-100%%.");
+        ui::end_disabled();
+        changed |= checkbox_int(c"Snap turn", &mut st.xrSnapTurn);
         ui::tooltip(
-            c"V's fingers spread sideways as yours do.\n0: off, the fingers only curl. 1: default.",
+            c"Convert the right-stick X axis into discrete snap pulses instead of smooth rotation. Helps with motion sickness.",
         );
+        if st.xrSnapTurn != 0 {
+            changed |= ui::slider_float(
+                c"Snap angle",
+                &mut st.xrSnapTurnAngleDeg,
+                10.0,
+                90.0,
+                c"%.0f deg",
+            );
+            ui::tooltip(c"Rotation angle in degrees for each snap turn pulse.");
+        }
+        changed |= checkbox_int(c"Physical crouch", &mut st.xrPhysicalCrouch);
+        ui::tooltip(c"Ducking physically in roomscale automatically crouches V in-game; standing back up releases crouch.");
+        ui::begin_disabled(st.xrPhysicalCrouch == 0);
+        let mut crouch_cm = st.xrPhysicalCrouchDepth * 100.0;
+        if ui::slider_float(
+            c"Physical crouch depth",
+            &mut crouch_cm,
+            15.0,
+            55.0,
+            c"%.0f cm",
+        ) {
+            st.xrPhysicalCrouchDepth = crouch_cm * 0.01;
+            changed = true;
+        }
+        tooltip_allow_disabled(c"Head height drop required to enter physical crouch (after lean compensation). Standing back up releases crouch.");
         ui::end_disabled();
-        ui::end_disabled();
+        changed |= checkbox_int(c"Breaststroke swimming", &mut st.xrBreaststrokeSwim);
+        ui::tooltip(
+            c"In water: reach forward with both hands, sweep out and pull back. Gentle strokes swim normally; fast pulls boost. Swim where the headset points, including up/down. To rise, push both hands down from chest level. Pull left stick back to stop.",
+        );
+        changed |= checkbox_int(c"Ladder grip climbing", &mut st.xrLadderGripClimb);
+        ui::tooltip(
+            c"Grip a side rail or rung. Pull the hand down to climb up, or move it up to climb down. Release to stop.",
+        );
+        changed |= checkbox_int(c"Auto finish near ladder top", &mut st.xrLadderAutoFinish);
+        ui::tooltip(
+            c"After an upward pull near the top, finish climbing even when grips are released. Move the stick or push a held hand upward to cancel.",
+        );
+        if st.xrLadderAutoFinish != 0 {
+            changed |= ui::slider_float(
+                c"Ladder finish distance",
+                &mut st.xrLadderFinishDistance,
+                0.2,
+                1.2,
+                c"%.2f m",
+            );
+            ui::tooltip(c"Distance from the top of the ladder at which auto-finish can trigger.");
+        }
+        ui::rec_section_end();
     }
 
-    fbt_settings(rt); // formerly Fbt/Game/Menu.cpp
-    face_tracking_settings();
-
-    // Weapon aim: bullets / projectiles fly down the weapon barrel (controller-pointed) instead of the camera
-    // crosshair; the RED4ext plugin applies it.
-    {
+    if ui::collapsing_header(c"WEAPONS & MENUS", DEFAULT_OPEN) {
         let mut weapon_aim = WEAPON_AIM.load(Relaxed);
         if ui::checkbox(c"Hand aim  (off = Decoupled VR Head Aim)", &mut weapon_aim) {
             (rt.set_weapon_aim_enable)(weapon_aim as i32);
         }
         WEAPON_AIM.store(weapon_aim, Relaxed);
         ui::tooltip(
-            c"ON (Hand Aim): the controller points the weapon and VRIK drives the arms.
-OFF (Decoupled VR Head Aim): the WEAPON follows your head instead, the game
-keeps owning its position and its ADS animations, and VRIK stands down for
-the weapon arm. Either way the shot leaves the real muzzle, for guns and
-projectiles alike, and free-look while aiming is preserved.",
+            c"ON (Hand Aim): the controller points the weapon and VRIK drives the arms.\nOFF (Decoupled VR Head Aim): the weapon follows your head, the game keeps owning its ADS animations, and VRIK stands down for the weapon arm.",
         );
         changed |= ui::checkbox(
             c"Weapon Aim laser dot (where the bullet hits)",
             &mut st.xrWeaponLaserDot,
         );
         ui::tooltip(
-            c"Red dot projected from the actual weapon muzzle direction through the
-game camera -- marks exactly where the bullet will fly.",
+            c"Red dot projected from the actual weapon muzzle direction through the game camera -- marks exactly where the bullet will fly.",
         );
+        changed |= checkbox_int(c"Immersive holsters", &mut st.xrImmersiveHolsters);
+        ui::tooltip(
+            c"ON: equipped weapons hang on the body (pistols right hip, blades left hip, rifles over shoulders, knives chest). Reach and squeeze grip to draw or holster.\nOFF: fixed slot per zone (over-shoulder = Slot 1, right hip = Slot 2, left hip = Slot 3).",
+        );
+        changed |= checkbox_int(c"Hold the gun by the grip", &mut st.xrWeaponGripHold);
+        ui::tooltip(
+            c"ON: a gun stays in hand only while holding grip; letting go throws/drops it and returns it to the holster once still or far away.\nOFF: gun stays in hand until holstered.",
+        );
+        changed |= checkbox_int(c"VR melee piercing", &mut st.xrMeleePierce);
+        ui::tooltip(
+            c"ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.",
+        );
+        changed |= checkbox_int(c"Leave pierced blade on grip release", &mut st.xrMeleePierceDrop);
+        ui::tooltip(
+            c"ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.",
+        );
+        changed |= checkbox_int(c"Reload highlight", &mut st.xrReloadGlow);
+        ui::tooltip(c"On: highlights empty magazines, magwells, bolts and slides during physical reload.\nOff: no highlight; physical reload works the same.");
+        changed |= slider_int_clamped(c"Scope lens stabilization", &mut st.scopeStabilize, 0, 100);
+        ui::tooltip(c"Magnifying scope lenses while moving: share of stabilised image (percent). Higher reduces flicker on lights and grates but softens slightly. 0 = off.");
+        changed |= checkbox_int(c"Open the VR menu with a grip swipe", &mut st.xrMenuGesture);
+        ui::tooltip(
+            c"Hold right grip and sweep straight down to open or close the VR menu.\nOff: only L3 + R3 (both sticks pressed) opens it. Ignored while holding a wheel, ladder, or item.",
+        );
+        changed |= checkbox_int(c"VR weapon wheel on a held Y", &mut st.xrVrWeaponWheel);
+        ui::tooltip(
+            c"Hold Y: opens the real-time VR wheel in front of you to pick weapons, arm cyberware, grenades or healing items.\nOff: uses the game's built-in slow-motion wheel.",
+        );
+        ui::rec_section_end();
     }
-    ui::separator();
 
-    let route = &cvr_settings::haptic_route::HAPTIC_ROUTE;
-    if cvr_xr::runtime_info::RUNTIME.psvr2() {
-        changed |= ui::combo(
-            c"PSVR2 haptics output (restart)",
-            &mut st.xrPsvr2HapticBackend,
-            &[c"OpenXR (standard vibration)", c"Prefer Toolkit (OpenXR fallback)", c"Auto (detect bridge at startup)"],
-        );
-        ui::text_wrapped(c"Restart the game after changing output. OpenXR: stop the Toolkit bridge. Toolkit: start the bridge before the game; provides advanced triggers and optional audio haptics.", &[]);
-        ui::text(
-            c"Active output: %s",
-            &[Arg::S(if route.toolkit() { c"Toolkit bridge" } else { c"OpenXR" }.as_ptr())],
-        );
-        if route.pending(true) {
-            ui::text_unformatted(c"Saved output will take effect after restarting the game.");
-        }
-        if !route.bridge_detected() && st.xrPsvr2HapticBackend != 0 {
-            ui::text_wrapped(c"No compatible bridge listener detected at startup: using OpenXR. Start bridge BEFORE launching game for advanced haptics.", &[]);
+    if ui::collapsing_header(c"HAPTICS & VIBRATION", DEFAULT_OPEN) {
+        let route = &cvr_settings::haptic_route::HAPTIC_ROUTE;
+        if cvr_xr::runtime_info::RUNTIME.psvr2() {
+            changed |= ui::combo(
+                c"PSVR2 haptics output (restart)",
+                &mut st.xrPsvr2HapticBackend,
+                &[c"OpenXR (standard vibration)", c"Prefer Toolkit (OpenXR fallback)", c"Auto (detect bridge at startup)"],
+            );
+            ui::tooltip(c"Restart the game after changing output. Toolkit bridge provides adaptive triggers and optional full-game audio haptics.");
+            ui::text(
+                c"Active output: %s",
+                &[Arg::S(if route.toolkit() { c"Toolkit bridge" } else { c"OpenXR" }.as_ptr())],
+            );
+            if route.pending(true) {
+                ui::text_unformatted(c"Saved output will take effect after restarting the game.");
+            }
+            if !route.bridge_detected() && st.xrPsvr2HapticBackend != 0 {
+                ui::text_wrapped(c"No compatible bridge listener detected at startup: using OpenXR. Start bridge BEFORE launching game for advanced haptics.", &[]);
+            }
         }
         if route.toolkit() {
-            ui::text_wrapped(c"Vibration controls below affect port events. Toolkit audio is controlled separately below.", &[]);
-        } else {
-            ui::text_wrapped(c"OpenXR output requires working SteamVR haptic bindings. Toolkit-only trigger effects are not available in this mode.", &[]);
+            toolkit_audio_settings();
         }
-    }
-    if route.toolkit() {
-        toolkit_audio_settings();
-    }
-    changed |= checkbox_int(c"Controller vibration", &mut st.xrHaptics);
-    ui::tooltip(
-        c"Haptics: weapon-strength recoil and physical melee swings,
-melee block and parry, bullet block and deflect, reaching a belt element,
-pulling a grenade pin, and audio-derived driving rumble.
-Two-handed gun grip: weaker support-hand pulse, as in our earlier fork.",
-    );
-    ui::begin_disabled(st.xrHaptics == 0);
-    changed |= ui::slider_float(
-        c"Vibration strength",
-        &mut st.xrHapticScale,
-        0.0,
-        2.0,
-        c"%.2fx",
-    );
-    if !route.toolkit() {
-        changed |= ui::slider_float(c"OpenXR gun/swing/road gain", &mut st.xrOpenXrHapticGain, 0.0, 2.0, c"%.2fx");
-    }
-    let mut vehicle_audio = st.xrOpenXrVehicleHapticGain > 0.0;
-    if ui::checkbox(c"Driving road/engine haptics", &mut vehicle_audio) {
-        st.xrOpenXrVehicleHapticGain = if vehicle_audio { 1.0 } else { 0.0 };
-        changed = true;
-    }
-    changed |= ui::slider_float(
-        c"Driving road/engine strength",
-        &mut st.xrOpenXrVehicleHapticGain,
-        0.0,
-        2.0,
-        c"%.2fx",
-    );
-    changed |= ui::combo(
-        c"Driving audio channels",
-        &mut st.xrVehicleAudioChannels,
-        &[c"Stereo", c"Stronger channel to both hands", c"Left audio to both hands", c"Right audio to both hands"],
-    );
-    changed |= ui::checkbox(c"Driving audio only while each hand holds wheel/handlebar", &mut st.xrVehicleAudioRequireGrip);
-    ui::text_wrapped(c"Unchecked: road/engine rumble continues with hands off while driving. Uses the active Toolkit or OpenXR output. Toolkit full-game audio above is independent; leave it off if you only want driving rumble.", &[]);
-    ui::tooltip(c"Earlier fork's 28-320 Hz road/engine envelope, only while driving.\nDefault output audio (including music/other apps) can contribute. Zero disables vehicle rumble only.");
-    if ui::button(c"Test left vibration") {
-        // SAFETY: cvr-rig's haptic event under its C name: the belt touch, the left hand.
-        unsafe { cvr_haptics_play(1, 1) };
-    }
-    ui::same_line();
-    if ui::button(c"Test right vibration") {
-        // SAFETY: as above, the right hand.
-        unsafe { cvr_haptics_play(1, 2) };
-    }
-    ui::end_disabled();
-    ui::separator();
-
-    changed |= checkbox_int(c"Open the VR menu with a grip swipe", &mut st.xrMenuGesture);
-    ui::tooltip(
-        c"Hold the right grip and sweep the hand straight down to open or close the VR menu.
-Off: only L3 + R3 (both sticks pressed) opens it.
-A hand holding something (the steering wheel, a ladder, an item) never opens it.",
-    );
-    changed |= checkbox_int(c"VR weapon wheel on a held Y", &mut st.xrVrWeaponWheel);
-    ui::tooltip(
-        c"Hold Y: a small wheel opens in front of the body and the game keeps running.
-Point at a weapon, the arm cyberware, fists, a grenade or a consumable, then let go of Y.
-A tap of Y is still the next weapon. Off: the game's own wheel, which slows time.",
-    );
-    ui::separator();
-
-    changed |= checkbox_int(c"Enable VR -> XInput merge", &mut st.xrXInputHook);
-    ui::tooltip(
-        c"OR the VR controller state into XInput gamepad 0 every poll.
-Off = the game only sees a physical pad / nothing.",
-    );
-
-    ui::separator();
-    ui::text_unformatted(c"Weapon holsters (reach + right grip)");
-    changed |= checkbox_int(c"Immersive holsters", &mut st.xrImmersiveHolsters);
-    ui::tooltip(
-        c"ON  - every equipped weapon hangs on the body where it belongs:
-      pistols on the right hip, blades and clubs on the left hip,
-      rifles and shotguns over the shoulders, knives on the chest.
-      Reach for one and squeeze the grip to draw it (a blade at the
-      hip is pulled out along its handle); grip at its place to put it away.
-OFF - no weapons on the body, fixed slot per zone:
-      over-shoulder = EquipmentSlot1, right hip = Slot2, left hip = Slot3.",
-    );
-
-    changed |= checkbox_int(c"Hold the gun by the grip", &mut st.xrWeaponGripHold);
-    ui::tooltip(
-        c"ON  - a gun stays in the hand only while you hold its grip. Let go and it
-      flies from the hand as you moved it -- spinning, falling, bouncing off
-      the world -- and goes back to its holster once it lies still or flies
-      too far. Squeeze a grip near it, in the air or on the ground, to catch it
-      with that hand.
-OFF - the gun stays in the hand until you put it away (the grip need not be held).",
-    );
-
-    ui::separator();
-    ui::text_unformatted(c"Physical reload");
-    changed |= checkbox_int(c"Reload highlight", &mut st.xrReloadGlow);
-    ui::tooltip(c"On: the gun shows the free hand what it needs - an empty magazine pulses,\nthe place of a removed one stays lit, the bolt or the slide to rack glows.\nOff: no highlight; the reload itself works the same.");
-
-    ui::separator();
-    ui::text_unformatted(c"Locomotion direction");
-    let mut analog_movement = st.xrMovementSpeedMode == 1;
-    if ui::checkbox(c"Analog movement", &mut analog_movement) {
-        st.xrMovementSpeedMode = analog_movement as i32;
-        changed = true;
-    }
-    ui::tooltip(c"On: speed follows left-stick travel. Off: the current fixed-speed movement (default).\nVehicle controls keep their existing response.");
-    ui::begin_disabled(!analog_movement);
-    let mut left_deadzone = (st.xrLeftStickDeadzone * 100.0 + 0.5) as i32;
-    let mut right_deadzone = (st.xrRightStickDeadzone * 100.0 + 0.5) as i32;
-    let mut full_input = (st.xrMaxInputThreshold * 100.0 + 0.5) as i32;
-    if ui::slider_int_fmt(c"Left stick deadzone", &mut left_deadzone, 0, 30, c"%d%%") {
-        st.xrLeftStickDeadzone = left_deadzone as f32 * 0.01;
-        changed = true;
-    }
-    if ui::slider_int_fmt(c"Right stick deadzone", &mut right_deadzone, 0, 30, c"%d%%") {
-        st.xrRightStickDeadzone = right_deadzone as f32 * 0.01;
-        changed = true;
-    }
-    if ui::slider_int_fmt(c"Full input threshold", &mut full_input, 80, 100, c"%d%%") {
-        st.xrMaxInputThreshold = full_input as f32 * 0.01;
-        changed = true;
-    }
-    ui::tooltip(c"Raw travel that produces full analog input and activates sprint, dash and crouch.\nThe usable travel between the deadzone and this threshold maps to 0-100%%.");
-    ui::end_disabled();
-    // How the sprint starts (Hooks/XInput.cpp, the sprint gesture).
-    changed |= ui::combo_z(
-        c"Sprint",
-        &mut st.xrSprintMode,
-        b"Hold the left stick forward\0Click the left stick\0\0",
-    );
-    ui::tooltip(
-        c"Hold the left stick forward: the stick held at the stop for a moment sprints (default).
-Click the left stick: a click sprints until the stick is let go.",
-    );
-    let mut move_source = st.xrMovementSource;
-    if !(0..=3).contains(&move_source) {
-        move_source = (st.xrMovementControl != 0) as i32;
-    }
-    if ui::combo(
-        c"Move source",
-        &mut move_source,
-        &[c"Game (camera)", c"HMD (head)", c"Left hand", c"Right hand"],
-    ) {
-        st.xrMovementSource = move_source;
-        st.xrMovementControl = (move_source != 0) as i32;
-        changed = true;
-    }
-    ui::tooltip(
-        c"Game     - left stick walks the way the camera faces (vanilla).
-HMD      - left stick walks the way the headset faces.
-Left/Right hand - walks the way the chosen controller points.
-Vehicles always keep game heading.",
-    );
-
-    ui::separator();
-    changed |= checkbox_int(c"Breaststroke swimming", &mut st.xrBreaststrokeSwim);
-    changed |= checkbox_int(c"Physical crouch", &mut st.xrPhysicalCrouch);
-    let mut crouch_cm = st.xrPhysicalCrouchDepth * 100.0;
-    if ui::ui_slider_float(
-        c"Physical crouch depth",
-        &mut crouch_cm,
-        15.0,
-        55.0,
-        c"%.0f cm",
-    ) {
-        st.xrPhysicalCrouchDepth = crouch_cm * 0.01;
-        changed = true;
-    }
-    ui::tooltip(c"Height loss after the measured lean. Standing back up releases physical crouch.");
-    // As in C++: the swimming tooltip follows the crouch depth's and replaces it.
-    ui::tooltip(
-        c"In water: reach forward with both hands, sweep out and pull back.
-Movement begins during the pull. Gentle strokes swim normally; fast pulls boost.
-Swim where the headset points, including up/down; no stick needed.
-To rise, raise separated hands to chest level and push both down.
-Repeat strokes to keep moving. Pull the left stick back to stop.",
-    );
-    ui::separator();
-    changed |= checkbox_int(c"Ladder grip climbing", &mut st.xrLadderGripClimb);
-    ui::tooltip(
-        c"Grip a side rail or rung. Pull the hand down to climb up,
-or move it up to climb down. Release to stop. Native pelvis and legs stay on the ladder.",
-    );
-    changed |= checkbox_int(c"Auto finish near ladder top", &mut st.xrLadderAutoFinish);
-    ui::tooltip(
-        c"After an upward pull near the top, finish climbing even when grips are released.
-Move the stick or push a held hand upward to cancel.",
-    );
-    if st.xrLadderAutoFinish != 0 {
-        changed |= ui::slider_float(
-            c"Ladder finish distance",
-            &mut st.xrLadderFinishDistance,
-            0.2,
-            1.2,
-            c"%.2f m",
+        changed |= checkbox_int(c"Controller vibration", &mut st.xrHaptics);
+        ui::tooltip(
+            c"Haptics for weapon recoil, melee swings/blocks/parries, belt touch, grenade pins, and audio-derived driving rumble.",
         );
-    }
-    ui::separator();
-    ui::text_unformatted(c"Turning (right stick)");
-    changed |= checkbox_int(c"Snap turn", &mut st.xrSnapTurn);
-    ui::tooltip(
-        c"Convert the right-stick X axis into discrete snap pulses
-instead of smooth rotation. Helps with motion sickness.",
-    );
-    if st.xrSnapTurn != 0 {
+        ui::begin_disabled(st.xrHaptics == 0);
+        changed |= ui::slider_float(c"Vibration strength", &mut st.xrHapticScale, 0.0, 2.0, c"%.2fx");
+        tooltip_allow_disabled(c"Master multiplier for all VR controller haptic events.");
+        if !route.toolkit() {
+            changed |= ui::slider_float(c"OpenXR gun/swing/road gain", &mut st.xrOpenXrHapticGain, 0.0, 2.0, c"%.2fx");
+            tooltip_allow_disabled(c"Additional output gain for OpenXR haptic pulses.");
+        }
+        let mut vehicle_audio = st.xrOpenXrVehicleHapticGain > 0.0;
+        if ui::checkbox(c"Driving road/engine haptics", &mut vehicle_audio) {
+            st.xrOpenXrVehicleHapticGain = if vehicle_audio { 1.0 } else { 0.0 };
+            changed = true;
+        }
+        tooltip_allow_disabled(c"Enable 28-320 Hz audio-derived road and engine rumble in your controllers while driving.");
         changed |= ui::slider_float(
-            c"Snap angle",
-            &mut st.xrSnapTurnAngleDeg,
-            10.0,
-            90.0,
-            c"%.0f deg",
+            c"Driving road/engine strength",
+            &mut st.xrOpenXrVehicleHapticGain,
+            0.0,
+            2.0,
+            c"%.2fx",
         );
+        tooltip_allow_disabled(c"Strength of the 28-320 Hz road/engine rumble envelope while driving. Default output audio can contribute. Zero disables vehicle rumble only.");
+        changed |= ui::combo(
+            c"Driving audio channels",
+            &mut st.xrVehicleAudioChannels,
+            &[c"Stereo", c"Stronger channel to both hands", c"Left audio to both hands", c"Right audio to both hands"],
+        );
+        tooltip_allow_disabled(c"How left and right game audio channels map to your left and right controllers while driving.");
+        changed |= ui::checkbox(c"Driving audio only while each hand holds wheel/handlebar", &mut st.xrVehicleAudioRequireGrip);
+        tooltip_allow_disabled(c"On: each hand feels road/engine rumble only while gripping the steering wheel or handlebars.\nOff: rumble continues even with hands off the wheel.");
+        ui::end_disabled();
+        ui::rec_section_end();
     }
     changed
 }
@@ -3248,13 +3145,34 @@ fn restart_pending() -> bool {
         || (crate::engine_stereo::cvr_engine_stereo_mono_launch() && mono == 0)
 }
 
-/// DrawLiveControls' STEREO section: performance -- the empty-overlay pacing, NVIDIA Reflex, the FPS cap; the stereo
-/// view -- mono, OSR / AFW and their statistics, the FOV control, prediction, separation, world and IPD scale, frame
-/// reuse, the asymmetric projection; then the stereo panel.
-fn draw_live_controls_stereo(st: &mut LiveControlsUiState) -> bool {
+/// Page 6: ADVANCED (Experimental DLSS 5, F10 Overlay Panel, Legacy/Compatibility, Debug Visualization, Stereo Diagnostics,
+/// Live Telemetry, and Debug Actions at the very bottom).
+fn draw_live_controls_advanced(state: *mut LiveControlsUiState, st: &mut LiveControlsUiState) -> bool {
     let mut changed = false;
+
     crate::neural_render::draw_controls();
-    if ui::collapsing_header(c"PERFORMANCE", DEFAULT_OPEN) {
+
+    if ui::collapsing_header(c"F10 OVERLAY PANEL", 0) {
+        // SAFETY: the caller's snapshot.
+        changed |= unsafe { crate::vr_style::draw_f10_overlay_panel_controls(st) };
+        ui::rec_section_end();
+    }
+
+    if ui::collapsing_header(c"LEGACY & COMPATIBILITY", 0) {
+        let rt_h = hands_rt();
+        {
+            let mut h = HANDS.lock().unwrap_or_else(|p| p.into_inner());
+            if ui::checkbox(c"Start VR hand tracking", &mut h.tracking) {
+                (rt_h.set_vr_hand_tracking_mode)(if h.tracking { 4 } else { 0 });
+            }
+            ui::tooltip(c"Enable full-arm VRIK hand tracking (mode 4). Turn off only for debugging native animations.");
+        }
+        changed |= checkbox_int(c"Enable VR -> XInput merge", &mut st.xrXInputHook);
+        ui::tooltip(c"OR the VR controller state into XInput gamepad 0 every poll.\nOff = the game only sees a physical pad / nothing.");
+        changed |= checkbox_int(c"VR menu quad", &mut st.xrMenuRect);
+        ui::tooltip(c"Display flat game menus on the legacy floating VR quad.");
+        changed |= ui::slider_float(c"VR menu FOV", &mut st.xrMenuFov, 30.0, 120.0, c"%.1f deg");
+        ui::tooltip(c"Angular size of the legacy flat game menu quad.");
         let mut stable_empty_pacing = g!(CyberpunkVR_OverlaySkipEmpty) == 0;
         if ui::checkbox(
             c"Stable pacing with no overlay graphics",
@@ -3274,69 +3192,15 @@ fn draw_live_controls_stereo(st: &mut LiveControlsUiState) -> bool {
             log(&line.to_string_lossy());
         }
         ui::tooltip(
-            c"Keep the previous-overlay fence pacing even when no overlay is drawn.
-May improve headset delivery when mounting or holstering. Adds a small
-empty command submission. Off by default and resets OFF at launch.",
+            c"Keep the previous-overlay fence pacing even when no overlay is drawn. Adds a small empty command submission. Off by default and resets OFF at launch.",
         );
-
-        let mut reflex = st.nvidiaReflex + 1;
-        if ui::combo_z(
-            c"NVIDIA Reflex",
-            &mut reflex,
-            b"Game setting\0Off (higher FPS)\0On (lower latency)\0On + Boost\0\0",
-        ) {
-            st.nvidiaReflex = reflex - 1;
+        let mut reuse_last_frame = st.xrReuseLastFrame != 0;
+        if ui::checkbox(c"Reuse last clean frame", &mut reuse_last_frame) {
+            st.xrReuseLastFrame = reuse_last_frame as i32;
             changed = true;
         }
-        ui::text_wrapped(
-            c"Off can improve GPU utilization and FPS, but may increase input latency.",
-            &[],
-        );
-        // SAFETY: a plain query.
-        let applied = unsafe { cvr_reflex_get_applied_mode() };
-        let applied_name = match applied {
-            0 => c"Off",
-            1 => c"On",
-            2 => c"On + Boost",
-            _ => c"Waiting for renderer",
-        };
-        ui::text_disabled(c"Applied: %s", &[Arg::S(applied_name.as_ptr())]);
-        changed |= checkbox_int(c"Limit FPS to the headset refresh rate", &mut st.fpsCap);
         ui::tooltip(
-            c"Frames above the headset's refresh rate are never shown: they only load the GPU
-and make the picture stutter now and then. Off lets the game run free.",
-        );
-    }
-    if ui::collapsing_header(c"STEREO VIEW", DEFAULT_OPEN) {
-        changed |= checkbox_int(c"Mono mode", &mut st.monoMode);
-        ui::tooltip(
-            c"One picture for both eyes, drawn once from the centre of the head:
-no depth, the most frames. Engine stereo and the second view are off.",
-        );
-        // OSR and AFW (the eyes in turn) are no longer offered here (2026-11-24): their ini keys, xr_osr and xr_afw,
-        // still start them for development; the launch's state is shown while one runs.
-        if crate::afw::cvr_afw_launch() {
-            let source = if crate::afw::cvr_afw_uses_osr() { c"OSR" } else { c"AFW" };
-            ui::text_disabled(c"%s on from the ini (xr_osr / xr_afw)", &[Arg::S(source.as_ptr())]);
-        }
-        // Engine stereo is sized into the window at start-up and a launch in mono has no second view, so those
-        // directions wait for the next launch (Stereo/EngineStereo.hpp ApplyMonoMode, RestartPending).
-        if restart_pending() {
-            ui::text_colored([1.0, 0.8, 0.35, 1.0], c"Restart the game to apply", &[]);
-        }
-        // SAFETY: the caller's snapshot.
-        changed |= unsafe { cvr_draw_fov_control(st) };
-        changed |= ui::slider_float(
-            c"Motion prediction (ms)",
-            &mut st.xrMotionPredictMs,
-            0.0,
-            60.0,
-            c"%.1f ms",
-        );
-        ui::tooltip(
-            c"Forward-predicts the head pose by this many ms using head
-velocity, hiding render-to-photon latency. 0 = off.
-Tune up until motion feels responsive without overshoot.",
+            c"On stale ticks, re-submit the last clean captured eye and let the compositor reproject it instead of warping stale content again.",
         );
         changed |= ui::slider_float(
             c"Stereo separation x",
@@ -3346,53 +3210,97 @@ Tune up until motion feels responsive without overshoot.",
             c"%.2fx",
         );
         ui::tooltip(
-            c"Personal fine-tune on the auto IPD. 1.0 = calibrated natural
-separation, auto-scaled to the headset's runtime IPD. Nudge
-0.8-1.2 for taste; crank to 3-5x to exaggerate depth and make
-the eye alternation obvious on the flat monitor for testing.",
+            c"Legacy stereo separation multiplier (use IPD scale in DISPLAY for normal tuning; crank to 3-5x only for flat-monitor eye-alternation testing).",
         );
-        // World scale and the honest IPD.
-        changed |= ui::slider_float(c"World scale", &mut st.xrWorldScale, 0.20, 3.0, c"%.2f");
-        ui::tooltip(
-            c"Scales eye separation AND head translation together.
-Lower it (e.g. 0.8) to make the world look
-BIGGER / yourself smaller; raise to shrink the world. Use this if V
-and NPCs feel too large.",
-        );
-        changed |= ui::slider_float(c"IPD scale", &mut st.xrIpdScale, 0.50, 2.0, c"%.2fx");
-        ui::tooltip(
-            c"Eye-separation multiplier on the runtime IPD. 1.0 = the neutral
-baseline (+-0.033 m on a typical headset).
-Affects stereo depth (diorama vs giant), NOT the monocular size.",
-        );
-        let mut reuse_last_frame = st.xrReuseLastFrame != 0;
-        if ui::checkbox(c"Reuse last clean frame", &mut reuse_last_frame) {
-            st.xrReuseLastFrame = reuse_last_frame as i32;
-            changed = true;
+        {
+            use cvr_gpu::framegen_core::FSR3_HIDE;
+            let fg = framegen_settings(st);
+            let mut show = fg.flags & FSR3_HIDE == 0;
+            if ui::checkbox(c"Show FSR3 generated frames", &mut show) {
+                fg.flags = if show { fg.flags & !FSR3_HIDE } else { fg.flags | FSR3_HIDE };
+                changed = true;
+            }
+            ui::tooltip(c"Debug switch for FSR3 frame generation A/B testing: uncheck to hide generated frames while keeping the pipeline active.");
         }
-        ui::tooltip(
-            c"On stale ticks, re-submit the last clean captured eye and let
-the compositor reproject it, instead of warping stale content
-again. May lower submit rate
-toward the capture rate. Off = always warp the stale eye.",
-        );
-        // The "Pose pair-lock" checkbox is gone: it toggled a freeze that only meant something under AER's one-camera
-        // eye alternation. The ini key still round-trips so old files load.
-        changed |= checkbox_int(c"Asymmetric projection", &mut st.xrAsymProjection);
-        ui::tooltip(
-            c"ON: each eye renders exactly its own off-centre lens window
-(more of the panel used, square pixels).
-OFF: the symmetric frustum sized to the widest half-angle.",
-        );
+        ui::rec_section_end();
     }
 
-    cvr_draw_stereo_controls();
+    if ui::collapsing_header(c"DEBUG VISUALIZATION", 0) {
+        let rt_g = &GENERAL_RT;
+        let mut debug_view = st.xrDebugView != 0;
+        if ui::checkbox(c"Show collision shapes and rays", &mut debug_view) {
+            st.xrDebugView = debug_view as i32;
+            persist(st);
+            changed = true;
+        }
+        ui::tooltip(c"For finding physics faults (costs frame rate, resets OFF on restart). Blue = hands, cyan = fingers, magenta = NPCs, grey = world, yellow = dynamic props, green/red = rays.");
+        // SAFETY: the overlay's own globals, render thread.
+        unsafe {
+            ui::checkbox(c"Enable hand overlay", &mut *rt_g.draw_hand_locator);
+            ui::checkbox(c"Draw 3D hand proxy", &mut *rt_g.draw_hand_proxy_3d);
+            ui::checkbox(c"Draw debug wire/axes", &mut *rt_g.draw_hand_debug_axes);
+            ui::slider_float(
+                c"Locator scale",
+                &mut *rt_g.hand_locator_scale,
+                0.50,
+                2.00,
+                c"%.2f",
+            );
+            let mut vl = core::ptr::read_volatile(rt_g.verbose_log);
+            if checkbox_int(c"Verbose log (spammy diag)", &mut vl) {
+                core::ptr::write_volatile(rt_g.verbose_log, vl);
+            }
+            ui::tooltip(c"Off by default for a clean cyberpunkvrport.log. Enable only when capturing ClipCursor / depth / hook diagnostics.");
+        }
+        ui::rec_section_end();
+    }
+
+    if ui::collapsing_header(c"STEREO & VRCAM DIAGNOSTICS", 0) {
+        cvr_draw_stereo_controls();
+        ui::rec_section_end();
+    }
+
+    if ui::collapsing_header(c"LIVE TELEMETRY", 0) {
+        draw_fps_overlay_telemetry(st);
+        ui::rec_section_end();
+    }
+
+    // All diagnostic / debug action buttons grouped together at the very end of the last tab.
+    if ui::collapsing_header(c"DEBUG ACTIONS", DEFAULT_OPEN) {
+        if ui::button(c"Test left vibration") {
+            // SAFETY: cvr-rig's haptic event under its C name: the belt touch, the left hand.
+            unsafe { cvr_haptics_play(1, 1) };
+        }
+        ui::tooltip(c"Send a short test haptic pulse to the left controller.");
+        ui::same_line();
+        if ui::button(c"Test right vibration") {
+            // SAFETY: as above, the right hand.
+            unsafe { cvr_haptics_play(1, 2) };
+        }
+        ui::tooltip(c"Send a short test haptic pulse to the right controller.");
+        let rt_h = hands_rt();
+        if ui::button(c"Log VR Diag") {
+            (rt_h.request_vr_diag)();
+        }
+        ui::tooltip(c"Dumps gizmo vs. bone poses to vrik_diag.txt (next to dxgi.dll) for tuning arm IK.");
+        ui::same_line();
+        if ui::button(c"Dump node audit -> log  (resets window)") {
+            // SAFETY: the C++ half's dump.
+            unsafe { CyberpunkVR_ProfDumpNodes() };
+        }
+        ui::tooltip(c"Writes the render-graph node CPU profiler table to cyberpunkvrport.log and resets its window.");
+        if ui::button(c"Save vrport.ini") {
+            // SAFETY: the caller's snapshot.
+            unsafe { crate::live_controls_ui::SetLiveControlsUiState(state, 1) };
+        }
+        ui::tooltip(c"Settings save automatically on change. Press to force-write cyberpunkvrport/config/vrport.ini immediately.");
+        ui::rec_section_end();
+    }
     changed
 }
 
-/// DrawLiveControls (Overlay/OverlayInternal.hpp): recenter and save, then the sections -- all of them as tabs
-/// (`section` < 0, the desktop overlay), or the one the VR menu's page asks for (0 GENERAL, 1 FRAMEGEN, 2 HUD,
-/// 3 CONTROLS, 4 STEREO, 5 AVATAR). True when the snapshot changed.
+/// DrawLiveControls: Recenter header button, then the 10 compact single-column tabs:
+/// 0 CONTROLS, 1 DRIVING, 2 BODY, 3 HANDS, 4 HUD, 5 DISPLAY, 6 FOVEATED, 7 FRAMEGEN, 8 BINDINGS, 9 ADVANCED.
 ///
 /// # Safety
 /// `state` is the panel's LiveControlsUiState; `foveated_editing` is null or writable.
@@ -3411,11 +3319,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls(
     if ui::button(c"Recenter HMD (F7)") {
         crate::live_controls_poll::RequestLiveControlsRecenter();
     }
-    ui::same_line();
-    if ui::button(c"Save") {
-        // SAFETY: the caller's snapshot.
-        unsafe { crate::live_controls_ui::SetLiveControlsUiState(state, 1) };
-    }
+    ui::tooltip(c"Recenter the VR seated/standing view origin to your current head position and facing direction.");
 
     let tabs = section < 0;
     if !tabs || ui::begin_tab_bar(c"CyberpunkVRPortTabs") {
@@ -3432,37 +3336,60 @@ pub unsafe extern "C" fn cvr_draw_live_controls(
             }
         };
         let mut hud_tab_open = false;
-        if open(0, c"GENERAL") {
-            // SAFETY: the caller's snapshot and flag.
-            changed |= unsafe { cvr_draw_live_controls_general(state, foveated_editing) };
-            close();
-        }
-        if open(1, c"FRAMEGEN") {
+        if open(0, c"CONTROLS") {
             // SAFETY: the caller's snapshot.
-            changed |= unsafe { cvr_draw_live_controls_framegen(state) };
+            changed |= unsafe { cvr_draw_live_controls_controls(state) };
             close();
         }
-        if open(2, c"HUD") {
+        if open(1, c"DRIVING") {
+            // SAFETY: the caller's snapshot.
+            changed |= unsafe { cvr_draw_driving_controls(state) };
+            close();
+        }
+        if open(2, c"BODY") {
+            if let Some(st) = unsafe { state.as_mut() } {
+                changed |= draw_body_page(st);
+            }
+            close();
+        }
+        if open(3, c"HANDS") {
+            if let Some(st) = unsafe { state.as_mut() } {
+                changed |= draw_hands_page(st);
+            }
+            close();
+        }
+        if open(4, c"HUD") {
             hud_tab_open = true;
             // SAFETY: the caller's snapshot.
             changed |= unsafe { cvr_draw_live_controls_hud(state) };
             close();
         }
         cvr_xr::hud_natives::set_hud_preview_overlay(hud_tab_open);
-        if open(3, c"CONTROLS") {
-            // SAFETY: the caller's snapshot.
-            changed |= unsafe { cvr_draw_live_controls_controls(state) };
-            close();
-        }
-        if open(4, c"STEREO") {
-            // SAFETY: the caller's snapshot.
+        if open(5, c"DISPLAY") {
             if let Some(st) = unsafe { state.as_mut() } {
-                changed |= draw_live_controls_stereo(st);
+                changed |= draw_live_controls_display(st);
             }
             close();
         }
-        if open(5, c"AVATAR") {
-            cvr_draw_vr_hands_controls();
+        if open(6, c"FOVEATED") {
+            if let Some(st) = unsafe { state.as_mut() } {
+                changed |= draw_live_controls_foveated(st, foveated_editing);
+            }
+            close();
+        }
+        if open(7, c"FRAMEGEN") {
+            // SAFETY: the caller's snapshot.
+            changed |= unsafe { cvr_draw_live_controls_framegen(state) };
+            close();
+        }
+        if open(8, c"BINDINGS") {
+            ui::draw_bindings();
+            close();
+        }
+        if open(9, c"ADVANCED") {
+            if let Some(st) = unsafe { state.as_mut() } {
+                changed |= draw_live_controls_advanced(state, st);
+            }
             close();
         }
         if tabs {

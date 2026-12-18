@@ -214,9 +214,71 @@ pub(crate) fn scan_for_animation_system(
 /// # Safety
 /// `out` is a handle slot of the caller's (null, it is assigned). True when the script call ran (the SDK's
 /// ExecuteGlobalFunction's result).
+struct PlayerFrame {
+    open: bool,
+    player: Option<Handle>,
+}
+thread_local! {
+    static FRAME_PLAYER: core::cell::RefCell<PlayerFrame> = const {
+        core::cell::RefCell::new(PlayerFrame { open: false, player: None })
+    };
+}
+/// Holds the per-frame `GetPlayer` cache open for the duration of `mechanics::update_frame`, releasing any cached
+/// player handle before the tick returns (including early return or unwind) so no strong reference outlives a tick.
+pub(crate) struct PlayerFrameScope;
+impl Drop for PlayerFrameScope {
+    fn drop(&mut self) {
+        let dropped = FRAME_PLAYER
+            .try_with(|c| {
+                c.try_borrow_mut().ok().and_then(|mut f| {
+                    f.open = false;
+                    f.player.take()
+                })
+            })
+            .ok()
+            .flatten();
+        // Release outside the RefCell borrow (a last reference's destructor can call back into the game).
+        drop(dropped);
+    }
+}
+pub(crate) fn player_frame_begin() -> PlayerFrameScope {
+    let _ = FRAME_PLAYER.try_with(|c| {
+        if let Ok(mut f) = c.try_borrow_mut() {
+            f.open = true;
+        }
+    });
+    PlayerFrameScope
+}
+pub(crate) fn clear_frame_player() {
+    let dropped = FRAME_PLAYER
+        .try_with(|c| c.try_borrow_mut().ok().and_then(|mut f| f.player.take()))
+        .ok()
+        .flatten();
+    drop(dropped);
+}
+
 pub(crate) unsafe fn get_player(out: *mut Handle) -> bool {
     use red4ext_abi::function::GlobalFunction;
     use red4ext_abi::stack::{CStack, StackType};
+    if !out.is_null() {
+        let cached = FRAME_PLAYER
+            .try_with(|c| {
+                c.try_borrow().ok().and_then(|f| {
+                    if f.open {
+                        f.player.as_ref().map(Handle::clone)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .ok()
+            .flatten();
+        if let Some(h) = cached {
+            // SAFETY: `out` is a handle slot of the caller's (same contract as ExecuteGlobalFunction).
+            unsafe { *out = h };
+            return true;
+        }
+    }
     static FUNCTION: OnceLock<usize> = OnceLock::new();
     static SYSTEM_CLASS: OnceLock<usize> = OnceLock::new();
     let Some(rtti) = red4ext_abi::rtti::RttiSystem::get() else { return false };
@@ -265,11 +327,46 @@ pub(crate) unsafe fn get_player(out: *mut Handle) -> bool {
     let Some(address) = f.execute_address() else { return false };
     type Execute = unsafe extern "C" fn(*mut c_void, *mut CStack, *mut c_void) -> bool;
     // SAFETY: CBaseFunction::Execute(stack, none) over the function and the stack built above.
-    unsafe { core::mem::transmute::<usize, Execute>(address)(f as *const _ as *mut c_void, &mut stack, core::ptr::null_mut()) }
+    let ran = unsafe { core::mem::transmute::<usize, Execute>(address)(f as *const _ as *mut c_void, &mut stack, core::ptr::null_mut()) };
+    if ran && !out.is_null() {
+        // SAFETY: `out` was just assigned by Execute.
+        let live = unsafe { &*out };
+        if !live.is_null() {
+            let replaced = FRAME_PLAYER
+                .try_with(|c| {
+                    c.try_borrow_mut().ok().and_then(|mut f| {
+                        if f.open {
+                            f.player.replace(live.clone())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .ok()
+                .flatten();
+            drop(replaced);
+        }
+    }
+    ran
 }
 
 /// FindPlayerEntity: GetPlayer(GameInstance)'s entity (the handle is not kept, as the C++ did not keep it).
 pub(crate) fn player_entity() -> usize {
+    if let Some(p) = FRAME_PLAYER
+        .try_with(|c| {
+            c.try_borrow().ok().and_then(|f| {
+                if f.open {
+                    f.player.as_ref().map(|h| h.instance as usize)
+                } else {
+                    None
+                }
+            })
+        })
+        .ok()
+        .flatten()
+    {
+        return p;
+    }
     let mut player = Handle::null();
     // SAFETY: the script call into a handle of ours.
     unsafe { get_player(&mut player) };
@@ -307,8 +404,22 @@ pub(crate) fn player_animation_controller() -> usize {
 // ---- the world's animation system
 
 fn world_animation_system() -> usize {
-    // The game instance's system of that class (formerly AnimLookup.cpp's cvr_cpp_game_system).
-    let iface = red4ext_abi::engine::system_named("worldAnimationSystemScriptInterface") as usize;
+    // The game instance's system of that class (formerly AnimLookup.cpp's cvr_cpp_game_system), with class lookup cached.
+    static SYSTEM_CLASS: OnceLock<usize> = OnceLock::new();
+    let class: *const Class = match SYSTEM_CLASS.get() {
+        Some(&c) => c as *const Class,
+        None => {
+            let Some(c) = red4ext_abi::rtti::RttiSystem::get()
+                .and_then(|r| r.get_class(CName::hashed("worldAnimationSystemScriptInterface")))
+            else {
+                return 0;
+            };
+            let _ = SYSTEM_CLASS.set(c as *const Class as usize);
+            c
+        }
+    };
+    // SAFETY: the current game instance (null-checked inside) and a process-lifetime RTTI class pointer.
+    let iface = unsafe { red4ext_abi::engine::get_system(red4ext_abi::engine::game_instance(), class.cast()) } as usize;
     if iface == 0 {
         return 0;
     }
@@ -341,19 +452,46 @@ fn try_known_chain(scene: usize) -> usize {
 }
 
 static CACHED_SYSTEM: AtomicUsize = AtomicUsize::new(0);
+static CACHED_SCENE: AtomicUsize = AtomicUsize::new(0);
+static CACHED_VTABLE: AtomicUsize = AtomicUsize::new(0);
 
-/// FindWorldAnimationSystemFromScene: the one found before while it still looks valid, the game system's, the fixed
-/// chain, and only then a scan of the runtime scene and the framework's scene.
+/// Drop the cached animation system pointer on session teardown / save load so a stale heap address is never reused.
+pub(crate) fn clear_animation_system_cache() {
+    CACHED_SYSTEM.store(0, Ordering::Release);
+    CACHED_SCENE.store(0, Ordering::Relaxed);
+    CACHED_VTABLE.store(0, Ordering::Relaxed);
+}
+
+/// FindWorldAnimationSystemFromScene: the one found before while its scene & vtable still match (zero kernel
+/// ReadProcessMemory syscalls on the steady-state hot path), else full validation / game system / fixed chain / scan.
 pub(crate) fn find_world_animation_system(
     scene: usize,
     framework_scene: usize,
     mut log: Option<&mut String>,
 ) -> usize {
-    let cached = CACHED_SYSTEM.load(Ordering::Relaxed);
-    if cached != 0 && is_valid_animation_system(cached) {
-        return cached;
+    let cached = CACHED_SYSTEM.load(Ordering::Acquire);
+    if cached != 0 {
+        let cached_scene = CACHED_SCENE.load(Ordering::Relaxed);
+        let cached_vtable = CACHED_VTABLE.load(Ordering::Relaxed);
+        let key_scene = if scene != 0 { scene } else { framework_scene };
+        if key_scene != 0
+            && key_scene == cached_scene
+            && cached_vtable != 0
+            && read::<usize>(cached) == Some(cached_vtable)
+        {
+            return cached;
+        }
+        if is_valid_animation_system(cached) {
+            if key_scene != 0 {
+                if let Some(vt) = read::<usize>(cached).filter(|&v| v & 7 == 0 && in_image(v)) {
+                    CACHED_SCENE.store(key_scene, Ordering::Relaxed);
+                    CACHED_VTABLE.store(vt, Ordering::Relaxed);
+                }
+            }
+            return cached;
+        }
     }
-    CACHED_SYSTEM.store(0, Ordering::Relaxed);
+    CACHED_SYSTEM.store(0, Ordering::Release);
     let found = 'found: {
         let system = world_animation_system();
         if system != 0 {
@@ -381,7 +519,11 @@ pub(crate) fn find_world_animation_system(
         0
     };
     if found != 0 {
-        CACHED_SYSTEM.store(found, Ordering::Relaxed);
+        let key_scene = if scene != 0 { scene } else { framework_scene };
+        let vt = read::<usize>(found).filter(|&v| v & 7 == 0 && in_image(v)).unwrap_or(0);
+        CACHED_SCENE.store(key_scene, Ordering::Relaxed);
+        CACHED_VTABLE.store(vt, Ordering::Relaxed);
+        CACHED_SYSTEM.store(found, Ordering::Release);
     }
     found
 }
@@ -453,6 +595,25 @@ fn for_each_entry(system: usize, mut f: impl FnMut(u32, u32, &Entry) -> bool) {
     }
 }
 
+/// Read a single `(bucket_index, entry_index)` slot directly (bounds-checked and fault-safe).
+fn entry_at(system: usize, bucket_index: u32, entry_index: u32) -> Option<Entry> {
+    let l = layout();
+    if bucket_index >= l.bucket_count {
+        return None;
+    }
+    let bucket = system + l.buckets as usize + bucket_index as usize * l.bucket_stride as usize;
+    let count = read::<u32>(bucket + l.entities_size as usize)?;
+    if entry_index >= count {
+        return None;
+    }
+    let i = entry_index as usize;
+    Some(Entry {
+        entity: read::<usize>(bucket + l.entities as usize + i * 16)?,
+        component: read::<usize>(bucket + l.components as usize + i * 8)?,
+        object: read::<usize>(bucket + l.objects as usize + i * 8)?,
+    })
+}
+
 fn component_name(component: usize) -> Option<CName> {
     (component != 0)
         .then(|| read::<u64>(component + COMPONENT_NAME).map(CName))
@@ -460,6 +621,7 @@ fn component_name(component: usize) -> Option<CName> {
 }
 
 /// FindAnimatedObjectForEntity: the animated object of an entity's component by name, or of any of its components.
+/// Uses a small verified cache to avoid walking every scene animation bucket on repeated NPC grip/pierce lookups.
 pub(crate) fn animated_object_for_entity(
     entity: usize,
     component: Option<&CStr>,
@@ -470,17 +632,39 @@ pub(crate) fn animated_object_for_entity(
         return 0;
     }
     let wanted = component.map(|c| CName(fnv1a64(c.to_bytes())));
+    let wanted_raw = wanted.map_or(0, |c| c.0);
+    static CACHE: std::sync::Mutex<[(usize, u64, bool, usize, u32, u32); 8]> =
+        std::sync::Mutex::new([(0, 0, false, 0, 0, 0); 8]);
+    if let Ok(cache) = CACHE.lock() {
+        for &(c_ent, c_want, c_any, c_sys, c_b, c_i) in cache.iter() {
+            if c_ent == entity && c_want == wanted_raw && c_any == any && c_sys == system {
+                if let Some(e) = entry_at(system, c_b, c_i) {
+                    if e.entity == entity && (any || (wanted.is_some() && component_name(e.component) == wanted)) {
+                        return e.object;
+                    }
+                }
+            }
+        }
+    }
     let mut found = 0;
-    for_each_entry(system, |_, _, e| {
+    let mut found_loc = (0u32, 0u32);
+    for_each_entry(system, |b, i, e| {
         if e.entity != entity {
             return true;
         }
         if any || (wanted.is_some() && component_name(e.component) == wanted) {
             found = e.object;
+            found_loc = (b, i);
             return false;
         }
         true
     });
+    if found != 0 {
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.rotate_right(1);
+            cache[0] = (entity, wanted_raw, any, system, found_loc.0, found_loc.1);
+        }
+    }
     found
 }
 

@@ -52,14 +52,16 @@ extern "C" {
 /// descriptors::MutationScope: the audit's borrowed ranges told a descriptor mutates (left when it was entered).
 struct Mutation(bool);
 impl Mutation {
+    #[inline]
     fn new() -> Self {
-        Mutation(crate::descriptor_audit::tracking_call(4, 0))
+        Mutation(crate::descriptor_audit::mutation_begin_fast())
     }
 }
 impl Drop for Mutation {
+    #[inline]
     fn drop(&mut self) {
         if self.0 {
-            crate::descriptor_audit::tracking_call(5, 0);
+            crate::descriptor_audit::mutation_end_fast();
         }
     }
 }
@@ -152,7 +154,9 @@ unsafe fn copies(device: *mut c_void, n: u32, dest: *const Handle, sizes: *const
         if !audit_idle() {
             cvr_sda_audit_copy(device, n, dest, sizes, m, source, counts, kind.0);
         }
-        cvr_srt_copy(n, dest, sizes, m, source, counts, kind.0);
+        if crate::stage_replay_runtime::active() {
+            cvr_srt_copy(n, dest, sizes, m, source, counts, kind.0);
+        }
     }
 }
 unsafe extern "system" fn copy_descriptors(

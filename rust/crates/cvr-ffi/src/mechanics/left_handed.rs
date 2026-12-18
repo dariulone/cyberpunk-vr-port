@@ -41,7 +41,7 @@ fn native_bool(name: &str) -> bool {
 }
 /// VRLeftHanded(): the controls are left-handed.
 pub(super) fn left_handed() -> bool {
-    native_bool("VRLeftHanded")
+    super::is_left_handed()
 }
 fn item_of(o: &Owned) -> Item {
     // SAFETY: an ItemID result (16 bytes).
@@ -104,9 +104,14 @@ fn record_facts(i: &Item) -> (bool, bool) {
 fn is_weapon(i: &Item) -> bool {
     valid(i) && record_facts(i).0
 }
-/// VRLeftHandedWeapon.Movable: a hand-held weapon that may hang on the left slot (no implant, no fists, no heavy).
+/// VRLeftHandedWeapon.Movable: a hand-held weapon that may hang on the left slot (no implant, no fists, no heavy,
+/// no Q306 BlackwallForce which stays in the free right hand while Songbird is carried on the left shoulder).
 fn movable(i: &Item) -> bool {
-    if !valid(i) || st_flag("WeaponObject", "IsCyberwareWeapon", &[ip(i)]) || st_flag("WeaponObject", "IsFists", &[ip(i)]) {
+    if !valid(i)
+        || super::weapon::is_blackwall_force_item_id(i[0])
+        || st_flag("WeaponObject", "IsCyberwareWeapon", &[ip(i)])
+        || st_flag("WeaponObject", "IsFists", &[ip(i)])
+    {
         return false;
     }
     let (weapon, left_slot) = record_facts(i);

@@ -18,8 +18,19 @@ extern "C" {
     static CyberpunkVR_CamCbProbe: i32;
     static CyberpunkVR_CbvProbe: i32;
     static CyberpunkVR_CbvDumpNode: u32;
+    static CyberpunkVR_GradeCbProbe: core::sync::atomic::AtomicI32;
     /// The camera probe's count of views over 768 bytes (ViewConstants.cpp; cvr_camcb_stages logs it).
     static g_cc_big: core::sync::atomic::AtomicU64;
+}
+/// Fast check whether any CBV inspection probe is active (all 0 in normal gameplay).
+#[inline]
+pub(crate) fn any_probe_active() -> bool {
+    // SAFETY: plain exported switches.
+    unsafe {
+        get(&raw const CyberpunkVR_CamCbProbe) != 0
+            || get(&raw const CyberpunkVR_CbvProbe) != 0
+            || CyberpunkVR_GradeCbProbe.load(core::sync::atomic::Ordering::Relaxed) != 0
+    }
 }
 /// A C++ switch, read as the .cpp reads it.
 ///

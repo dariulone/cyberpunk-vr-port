@@ -95,6 +95,10 @@ pub(crate) struct Call {
     caller_frame: *mut StackFrame,
     /// A defined function's call: there is no original to run.
     defined: bool,
+    /// When an external host (e.g. standalone CET) overwrote `reg_index` on a function we hooked, `run_original`
+    /// invokes `PURE_ORIGINAL(external_pure, stack, frame)` so both our Rust hooks and the external host's
+    /// Observe/Override + original script bytecode execute cleanly.
+    external_pure: *mut BaseFunction,
 }
 /// Which slots' originals have run (a line each, the first time).
 static RAN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -368,6 +372,12 @@ unsafe fn run_original(call: &mut Call) -> bool {
     // SAFETY: the object holding the original.
     let Some(f) = (unsafe { call.original.as_ref() }) else { return false };
     if let Some((stack, frame)) = call.pure {
+        if !call.external_pure.is_null() {
+            let original = PURE_ORIGINAL.load(std::sync::atomic::Ordering::Acquire);
+            // SAFETY: external host's RunPureScript hook sitting beneath pure_detour runs its Observe/Override chain
+            // and executes the original script bytecode via its own trampoline.
+            return original != 0 && unsafe { core::mem::transmute::<usize, PureFn>(original)(call.external_pure, stack, frame) };
+        }
         if f.flags & function_flags::IS_NATIVE == 0 {
             // the engine's InternalCall over the original's bytecode with the engine's own stack and frame
             let original = PURE_ORIGINAL.load(std::sync::atomic::Ordering::Acquire);
@@ -540,7 +550,7 @@ unsafe fn dispatch(slot: usize, context: *mut c_void, frame: *mut StackFrame, ou
     let ctx = if context.is_null() { frame.context } else { context };
     let args = unsafe { pop(frame, f) };
     let ret = unsafe { f.return_type.as_ref() }.map_or(core::ptr::null(), |r| r.ty as *const IType);
-    let mut call = Call { ctx, args, out, ret, ret_own: None, original, ran: false, slot, pure: None, caller_frame, defined };
+    let mut call = Call { ctx, args, out, ret, ret_own: None, original, ran: false, slot, pure: None, caller_frame, defined, external_pure: core::ptr::null_mut() };
     run_chain(&hooks, &mut call);
 }
 
@@ -562,27 +572,66 @@ extern "system" {
 /// The slot of a hooked function object (the engine's), when it is one, and whether its content is still ours.
 fn slot_of(function: *mut BaseFunction) -> Option<(usize, bool)> {
     let chains = CHAINS.read().unwrap_or_else(|p| p.into_inner());
-    let slot = chains.iter().position(|c| c.real == function as usize)?;
-    // SAFETY: a hooked function's object, of the chain's kind.
-    let reg = unsafe { reg_index(function as usize, chains[slot].global) };
-    Some((slot, reg == chains[slot].reg))
+    if let Some(slot) = chains.iter().position(|c| c.real == function as usize) {
+        // SAFETY: a hooked function's object, of the chain's kind.
+        let reg = unsafe { reg_index(function as usize, chains[slot].global) };
+        return Some((slot, reg == chains[slot].reg));
+    }
+    // If an external host (e.g. CET loaded after us) cloned `real` into a trampoline carrying our `reg_index`,
+    // match by `full_name` first (same layout/kind guaranteed) and then verify `reg_index == c.reg`.
+    // SAFETY: `function` is a live BaseFunction passed to ExecuteScripted.
+    let f = unsafe { function.as_ref()? };
+    for (slot, c) in chains.iter().enumerate() {
+        // SAFETY: `c.real` is a live registered RTTI BaseFunction.
+        if unsafe { (*(c.real as *const BaseFunction)).full_name } == f.full_name {
+            let reg = unsafe { reg_index(function as usize, c.global) };
+            if reg == c.reg {
+                return Some((slot, true));
+            }
+        }
+    }
+    None
 }
 fn is_native(function: *mut BaseFunction) -> bool {
     // SAFETY: the engine's function object.
     unsafe { function.as_ref() }.is_some_and(|f| f.flags & function_flags::IS_NATIVE != 0)
 }
-/// The outer hook: a function whose object is ours runs this chain; any other goes to the host (whose own overrides
-/// may sit over ours: it runs its chain and hands the call on to pure_inner), else on.
+thread_local! {
+    /// Re-entrancy guard when chaining an externally-overridden pure script function through `PURE_ORIGINAL`.
+    static EXT_PURE_GUARD: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+/// The outer hook: a function whose object is ours runs this chain; one overridden by the embedded Lua host
+/// (`PURE_HOST != 0`) goes to the host (which calls back into `pure_inner`); one overridden by an external host
+/// (standalone CET with `PURE_HOST == 0`) runs our Rust hooks around `PURE_ORIGINAL(function)` so neither our hooks
+/// nor external CET Observe/Override callbacks are skipped.
 unsafe extern "C" fn pure_detour(function: *mut BaseFunction, stack: *mut c_void, frame: *mut c_void) -> bool {
+    let host = PURE_HOST.load(std::sync::atomic::Ordering::Acquire);
     if is_native(function) {
-        if let Some((slot, true)) = slot_of(function) {
-            // SAFETY: the engine's stack for this call.
-            if unsafe { pure_call(slot, stack, frame) } {
-                return true;
+        match slot_of(function) {
+            Some((slot, true)) => {
+                // SAFETY: the engine's stack for this call.
+                if unsafe { pure_call(slot, stack, frame, core::ptr::null_mut()) } {
+                    return true;
+                }
             }
+            Some((slot, false)) if host == 0 => {
+                let fn_addr = function as usize;
+                if EXT_PURE_GUARD.with(|g| g.get() != fn_addr) {
+                    let prev = EXT_PURE_GUARD.with(|g| g.replace(fn_addr));
+                    // SAFETY: the engine's stack for this call; `function` forwards to external CET in run_original.
+                    let ok = unsafe { pure_call(slot, stack, frame, function) };
+                    EXT_PURE_GUARD.with(|g| g.set(prev));
+                    if ok {
+                        return true;
+                    }
+                }
+                let original = PURE_ORIGINAL.load(std::sync::atomic::Ordering::Acquire);
+                // SAFETY: forward directly on re-entry.
+                return original != 0 && unsafe { core::mem::transmute::<usize, PureFn>(original)(function, stack, frame) };
+            }
+            Some((_, false)) | None => {}
         }
     }
-    let host = PURE_HOST.load(std::sync::atomic::Ordering::Acquire);
     // SAFETY: the host's handler or the next layer, with the engine's arguments.
     unsafe {
         if host != 0 {
@@ -597,7 +646,7 @@ unsafe extern "C" fn pure_inner(function: *mut BaseFunction, stack: *mut c_void,
     if is_native(function) {
         if let Some((slot, _)) = slot_of(function) {
             // SAFETY: the engine's stack for this call.
-            if unsafe { pure_call(slot, stack, frame) } {
+            if unsafe { pure_call(slot, stack, frame, core::ptr::null_mut()) } {
                 return true;
             }
         }
@@ -608,7 +657,7 @@ unsafe extern "C" fn pure_inner(function: *mut BaseFunction, stack: *mut c_void,
 }
 /// A hooked call made from native code: its arguments are values in the stack (CScriptStack: a buffer at the
 /// parameters' offsets; CStack: an array of CStackTypes), its result where the stack says.
-unsafe fn pure_call(slot: usize, stack: *mut c_void, frame: *mut c_void) -> bool {
+unsafe fn pure_call(slot: usize, stack: *mut c_void, frame: *mut c_void, external_pure: *mut BaseFunction) -> bool {
     first_call(slot, "from native code");
     let Some((hooks, original, defined)) = chain(slot) else { return false };
     // SAFETY: the original's signature; the stack's IStack vtable (GetResultAddr +0x08) and its CBaseStack /
@@ -638,7 +687,7 @@ unsafe fn pure_call(slot: usize, stack: *mut c_void, frame: *mut c_void) -> bool
             args.push(Value { ty: p.ty, ptr, _own: None, _inner: None });
         }
         let ret = f.return_type.as_ref().map_or(core::ptr::null(), |r| r.ty as *const IType);
-        let mut call = Call { ctx, args, out, ret, ret_own: None, original, ran: false, slot, pure: Some((stack, frame)), caller_frame: frame.cast(), defined };
+        let mut call = Call { ctx, args, out, ret, ret_own: None, original, ran: false, slot, pure: Some((stack, frame)), caller_frame: frame.cast(), defined, external_pure };
         run_chain(&hooks, &mut call);
     }
     true

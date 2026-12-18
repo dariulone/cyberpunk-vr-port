@@ -45,14 +45,17 @@ static ASKED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// every reload frame). The command's record is still checked first, at every call; the variable -- inherited at
 /// launch, so set it before the game starts -- is read once, at the first call, where every frame used to lock
 /// ASKED, clone it and read the environment block under the process's lock.
-fn record() -> Option<String> {
+fn env_record() -> Option<String> {
     static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("CVR_RELOAD_PROBE").ok().filter(|v| !v.is_empty())).clone()
+}
+fn record() -> Option<String> {
     if ASKED_ANY.load(std::sync::atomic::Ordering::Acquire) {
         if let Some(asked) = ASKED.lock().unwrap_or_else(|p| p.into_inner()).clone() {
             return Some(asked);
         }
     }
-    ENV.get_or_init(|| std::env::var("CVR_RELOAD_PROBE").ok().filter(|v| !v.is_empty())).clone()
+    env_record()
 }
 /// The "weapon" command: that record given, equipped and drawn, now (the running game's player counts).
 pub(super) fn dev_weapon(rec: &str) {
@@ -198,9 +201,9 @@ struct Sink {
 }
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
-/// One row every 50 ms while the probe is asked for.
+/// One row every 50 ms while `CVR_RELOAD_PROBE` is explicitly requested (not triggered by dev-console `weapon`).
 pub(super) fn row(s: &State, note: &str, dt: f64) {
-    if record().is_none() {
+    if env_record().is_none() {
         return;
     }
     let mut g = SINK.lock().unwrap_or_else(|p| p.into_inner());

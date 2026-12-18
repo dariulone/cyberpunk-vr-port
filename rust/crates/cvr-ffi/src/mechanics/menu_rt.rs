@@ -252,13 +252,20 @@ pub(super) fn variant_inner(v: &Owned) -> Option<Val> {
 /// order. Filled in only when it was first, the stamina cost of every melee swing ran with the weapon's handle read as
 /// the game instance, the weapon's entity id as its root object and no target id.
 pub(super) fn static_gi(class: &str, name: &str, args: &[A]) -> Option<Owned> {
+    let gi_slot = |f: &red4ext_abi::function::BaseFunction| -> Option<usize> {
+        let params = f.params.as_slice();
+        if params.len() <= args.len() {
+            return None;
+        }
+        // SAFETY: the function's own parameters and their types.
+        params.iter().take(args.len() + 1).position(|p| {
+            unsafe { p.as_ref().and_then(|p| p.ty.as_ref()) }
+                .is_some_and(|t| matches!(t.name().text(), "ScriptGameInstance" | "GameInstance"))
+        })
+    };
     let f = crate::script_call::static_function(class, name).or_else(|| crate::script_call::native_class_function(class, name))?;
-    let params = f.params.as_slice();
-    // SAFETY: the function's own parameters and their types.
-    let at = params.iter().take(args.len() + 1).position(|p| {
-        unsafe { p.as_ref().and_then(|p| p.ty.as_ref()) }.is_some_and(|t| matches!(t.name().text(), "ScriptGameInstance" | "GameInstance"))
-    });
-    let Some(at) = at.filter(|_| params.len() > args.len()) else {
+    let at = gi_slot(f).or_else(|| crate::script_call::static_overloads(class, name).into_iter().find_map(gi_slot));
+    let Some(at) = at else {
         return rt::static_call(class, name, args);
     };
     let g = rt::game();

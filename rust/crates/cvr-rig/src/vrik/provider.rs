@@ -477,11 +477,22 @@ unsafe extern "C" fn prov_stub<const C: usize, const S: usize>(rcx: usize, rdx: 
                     let q_fwd = prov_rot_vec(&q, &[0.0, 1.0, 0.0]);
                     let mq_fwd = prov_rot_vec(&mq, &[0.0, 1.0, 0.0]);
                     let cam_ok = cam_n.is_finite() && (0.95..=1.05).contains(&cam_n);
-                    let skip_double_rot = is_smart && cam_ok && {
-                        let cam_fwd = prov_rot_vec(&cam_q, &[0.0, 1.0, 0.0]);
+                    let smart_barrel_aimed =
+                        super::weapon_aim::CyberpunkVR_SmartBarrelState.load(Ordering::Relaxed) == 1;
+                    let skip_double_rot = is_smart && {
                         let dot_mq = q_fwd[0] * mq_fwd[0] + q_fwd[1] * mq_fwd[1] + q_fwd[2] * mq_fwd[2];
-                        let dot_cam = q_fwd[0] * cam_fwd[0] + q_fwd[1] * cam_fwd[1] + q_fwd[2] * cam_fwd[2];
-                        dot_mq > 0.90 && dot_cam < 0.85
+                        if smart_barrel_aimed {
+                            // `aim_targeting_along` already aimed `TargetingSystem` along `MUZZLE_Q`, so `q` is
+                            // already barrel-aligned (even when the barrel is < 31.8 deg from HMD gaze, e.g. 2H/ADS!).
+                            // Re-applying `mul(mq, conj(cam_q))` would double the barrel-vs-HMD angle.
+                            dot_mq > 0.90
+                        } else if cam_ok {
+                            let cam_fwd = prov_rot_vec(&cam_q, &[0.0, 1.0, 0.0]);
+                            let dot_cam = q_fwd[0] * cam_fwd[0] + q_fwd[1] * cam_fwd[1] + q_fwd[2] * cam_fwd[2];
+                            dot_mq > 0.90 && dot_cam < 0.85
+                        } else {
+                            false
+                        }
                     };
                     if !skip_double_rot {
                         let base_q = if cam_ok {
@@ -505,6 +516,22 @@ unsafe extern "C" fn prov_stub<const C: usize, const S: usize>(rcx: usize, rdx: 
                             DELTA_SEQ.store(g_provMuzzleSeq.load(Ordering::Relaxed), Ordering::Relaxed);
                             q = mul(d, q);
                             changed = true;
+                        }
+                    }
+                    // Deadeye 5° Silent Aim for non-Smart projectiles (Tech railguns, precision projectiles).
+                    if changed && !is_smart {
+                        let cur_fwd = prov_rot_vec(&q, &[0.0, 1.0, 0.0]);
+                        if let Some(target_dir) = super::weapon_aim::sample_deadeye_aim(cur_fwd, false) {
+                            let cx = cur_fwd[1] * target_dir[2] - cur_fwd[2] * target_dir[1];
+                            let cy = cur_fwd[2] * target_dir[0] - cur_fwd[0] * target_dir[2];
+                            let cz = cur_fwd[0] * target_dir[1] - cur_fwd[1] * target_dir[0];
+                            let dot = (cur_fwd[0] * target_dir[0] + cur_fwd[1] * target_dir[1] + cur_fwd[2] * target_dir[2]).clamp(-1.0, 1.0);
+                            let rw = 1.0 + dot;
+                            let rn = (cx * cx + cy * cy + cz * cz + rw * rw).sqrt();
+                            if rn > 1e-5 && rn.is_finite() {
+                                let rot = [cx / rn, cy / rn, cz / rn, rw / rn];
+                                q = mul(rot, q);
+                            }
                         }
                     }
                 }

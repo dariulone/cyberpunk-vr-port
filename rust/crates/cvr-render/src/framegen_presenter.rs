@@ -597,6 +597,7 @@ impl Presenter {
         current: Frame,
         gameplay: bool,
         display_period_ms: f64,
+        catch_up_real: bool,
     ) -> Selection {
         let mut settings = Settings::default();
         core_fg::cvr_framegen_get_settings(&mut settings);
@@ -740,6 +741,7 @@ impl Presenter {
                 self.active_backend,
                 display_period_ms,
                 settings.auto_pace,
+                catch_up_real,
             );
         }
         if current.identity.serial == self.generated_serial {
@@ -795,6 +797,7 @@ impl Presenter {
                 .as_ref()
                 .map_or(core::ptr::null(), |i| i.0),
         ];
+        let synthesize = interpolate && !catch_up_real;
         self.sdk_frame += 1;
         // SAFETY: the presenter's generator, the caller's objects, the frame's held inputs.
         let ok = unsafe {
@@ -807,7 +810,7 @@ impl Presenter {
                 &cams,
                 &settings,
                 milliseconds,
-                !interpolate,
+                !synthesize,
                 self.sdk_frame,
                 &mut generated,
                 current.lease.clone(),
@@ -820,7 +823,7 @@ impl Presenter {
         }
         self.generated_serial = current.identity.serial;
         core_fg::cvr_framegen_pacing_ready(settings.auto_pace);
-        if interpolate && generated {
+        if synthesize && generated {
             result.kind = Next::Midpoint;
             result.synthetic = true;
             result.generated_from = current.lease.clone();
@@ -842,7 +845,11 @@ impl Presenter {
             status(c"Generating with engine motion vectors and depth", true);
         } else {
             result.generated_from = current.lease.clone();
-            status(c"Priming frame history", false);
+            if catch_up_real && interpolate {
+                status(c"Generating with engine motion vectors and depth", true);
+            } else {
+                status(c"Priming frame history", false);
+            }
         }
         let mut previous = current;
         previous.lease = None;
@@ -866,6 +873,7 @@ impl Presenter {
         backend: i32,
         display_period_ms: f64,
         auto_pace: bool,
+        catch_up_real: bool,
     ) -> Selection {
         let serial = current.identity.serial;
         let cycle_ms = core_fg::display_cycle_ms();
@@ -935,7 +943,7 @@ impl Presenter {
                     interval,
                     current.lease.clone(),
                 );
-                if made && fits && crate::fsr3::show_generated() {
+                if made && fits && !catch_up_real && crate::fsr3::show_generated() {
                     result.kind = Next::Midpoint;
                     result.synthetic = true;
                     result.frame.identity.captured_ms =
@@ -1082,6 +1090,18 @@ pub unsafe extern "C" fn cvr_xr_framegen_select(
     let (Some(i), Some(out)) = (unsafe { input.as_ref() }, unsafe { out.as_mut() }) else {
         return false;
     };
+    unsafe { select_cycle(i, false, out) }
+}
+
+/// Internal entry point for `xr_submit.rs` carrying `catch_up_real` without changing `CapturedSelectIn`'s C++ ABI.
+///
+/// # Safety
+/// Same as `cvr_xr_framegen_select`.
+pub(crate) unsafe fn select_cycle(
+    i: &CapturedSelectIn,
+    catch_up_real: bool,
+    out: &mut SelectedOut,
+) -> bool {
     let inputs = [InputsRef::adopt(i.inputs[0]), InputsRef::adopt(i.inputs[1])];
     if i.color.is_null() || i.second.is_null() || i.view_count != 2 {
         // Under SteamVR a pending endpoint outlives a cycle without a pair (main's 0.2.4); a menu or a stopped session
@@ -1159,7 +1179,14 @@ pub unsafe extern "C" fn cvr_xr_framegen_select(
     // the headset's display period, as the frame loop's last xrWaitFrame predicted it
     let display_period_ms =
         cvr_xr::submit_state::SUBMIT.predicted_display_period_ns.load(Relaxed) as f64 * 1e-6;
-    let selection = p.select(i.device, i.queue, frame, i.gameplay, display_period_ms);
+    let selection = p.select(
+        i.device,
+        i.queue,
+        frame,
+        i.gameplay,
+        display_period_ms,
+        catch_up_real,
+    );
     for eye in 0..2 {
         poses[eye] = selection.frame.pose[eye];
         fovs[eye] = selection.frame.fov[eye];
@@ -1212,6 +1239,7 @@ pub struct Owed {
     pub fovs: [xr::Fovf; 2],
     pub pose_ids: [u64; 2],
     pub inputs: [*const Inputs; 2],
+    pub hud: u32,
 }
 /// The owed endpoint of the current tracking origin, or None.
 pub fn pending_endpoint(origin: u64) -> Option<Owed> {
@@ -1231,6 +1259,15 @@ pub fn pending_endpoint(origin: u64) -> Option<Owed> {
             color[eye] = c;
         }
     }
+    if color[0].is_null() || color[1].is_null() {
+        for c in color {
+            if !c.is_null() {
+                // SAFETY: pin + retain just acquired above, no GPU read submitted yet.
+                unsafe { crate::xr_capture_state::cvr_xr_capture_release_read(c, 0, u64::MAX) };
+            }
+        }
+        return None;
+    }
     let inputs = [0, 1].map(|eye| {
         owed.inputs[eye].as_ref().map_or(core::ptr::null(), |r| {
             // SAFETY: a held reference, one more taken for the caller.
@@ -1245,6 +1282,7 @@ pub fn pending_endpoint(origin: u64) -> Option<Owed> {
         fovs: owed.fov,
         pose_ids: owed.identity.pose,
         inputs,
+        hud: owed.hud,
     })
 }
 /// Presenter::Reset.

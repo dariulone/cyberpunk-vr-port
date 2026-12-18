@@ -143,6 +143,10 @@ pub(in crate::mechanics) fn update(dt: f64, pl: &Handle, w: &Handle, position: V
 fn frame(s: &mut State, dt: f64, pl: &Handle, w: &Handle, position: V4, axis: V4, tracked: Option<V4>) {
     let id = eid(w);
     let hand = hand_side(pl);
+    if pierce::is_pierce_or_lodged(hand as usize) {
+        clear(s, "pierce_owned");
+        return;
+    }
     let n = confirmed_serial(w);
     if s.weapon_id != Some(id) || s.side != Some(hand) {
         clear(s, "idle");

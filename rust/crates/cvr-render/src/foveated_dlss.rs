@@ -646,7 +646,7 @@ pub fn zero_copy_ready() -> bool {
         && EYE1_READY.load(Acquire)
         && !ZERO_COPY_FAULTED.load(Acquire)
         && foveated::enabled(foveated::cvr_foveated_get_applied_settings())
-        && unsafe { GetMenuMode() } == 0
+        && (unsafe { GetMenuMode() } == 0 || crate::menu_lobby::cvr_menu_lobby_world_shown())
 }
 pub fn begin_zero_copy_eval() {
     ZERO_COPY_ACTIVE.with(|c| c.set(true));

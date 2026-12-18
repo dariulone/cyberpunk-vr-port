@@ -86,7 +86,7 @@ impl Default for BendTracker {
             drop: 0.0,
             last_drop: 0.0,
             measured_angle: 0.0,
-            squat_depth: 0.35,
+            squat_depth: 0.40,
             last_yaw: 0.0,
             have_yaw: false,
             still_neck: [0.0; 3],
@@ -174,6 +174,7 @@ impl BendTracker {
         }
         self.head = head;
         self.lever = lever;
+        let (mut face_r, mut face_f) = (0.0f32, 1.0f32);
         {
             let turned = |vx: f32, vy: f32, vz: f32| {
                 let tx = 2.0 * (y * vz - z * vy);
@@ -187,6 +188,11 @@ impl BendTracker {
             if hx * hx + hz * hz < 0.09 {
                 hx = if f[1] < 0.0 { u[0] } else { -u[0] };
                 hz = if f[1] < 0.0 { u[2] } else { -u[2] };
+            }
+            let hlen = hypot(hx, hz);
+            if hlen > 1e-5 {
+                face_r = hx / hlen;
+                face_f = -hz / hlen;
             }
             let yaw = atan2(-hx, -hz);
             if self.have_yaw {
@@ -222,7 +228,10 @@ impl BendTracker {
         let length = hypot(dx, df);
         let (mut right, mut forward) = (self.right, self.forward);
         let mut span = hypot(right, forward);
-        if delta_drop > 0.0 && length > 1e-7 && (!walking || drop > BEND_WALK_BOB_DROP) {
+        // A hip-hinge leans forward/sideways relative to head facing; stepping backward with a natural head bob is
+        // locomotion, never a backward hip-hinge (stops backward steps from withholding travel from the CCT capsule).
+        let not_backward = dx * face_r + df * face_f >= -0.25 * length;
+        if delta_drop > 0.0 && length > 1e-7 && not_backward && (!walking || drop > BEND_WALK_BOB_DROP) {
             let growth = max(0.0, arc(loss(span) + delta_drop) - span);
             let fraction = min(length, growth) / length * smooth_range(delta_drop, 0.0, BEND_DROP_NOISE);
             right += dx * fraction;
@@ -282,5 +291,55 @@ impl BendTracker {
         let inferred = acos(clamp(1.0 - min(drop, hinge_drop(MAX_BEND)) / BEND_REACH, 0.0, 1.0));
         self.sample = BendSample { right, forward, angle: max(measured, inferred * reach) };
         self.sample
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backward_roomscale_step_with_head_bob_never_creates_backward_bend() {
+        for yaw_deg in [0.0f32, 90.0, 180.0, -90.0] {
+            let yaw = yaw_deg.to_radians();
+            // OpenXR +Y yaw quaternion (turns -Z forward to (-sin(yaw), 0, -cos(yaw))).
+            let q = [0.0f32, sin(yaw * 0.5), 0.0, cos(yaw * 0.5)];
+            let (fx, fz) = (-sin(yaw), -cos(yaw));
+            let mut tracker = BendTracker::default();
+            tracker.update([0.0, 0.0, 0.0], q, 1, false, false);
+            // Step backward 0.60 m along -forward with a 3 cm walking head bob (even with walking == false!).
+            for i in 1..=60 {
+                let t = i as f32 / 60.0;
+                let s = t * t * (3.0 - 2.0 * t);
+                let dist = -0.60 * s;
+                let drop = 0.03 * sin(core::f32::consts::PI * t) + 0.02 * s;
+                let sample = tracker.update([dist * fx, -drop, dist * fz], q, 1, false, false);
+                assert!(
+                    hypot(sample.right, sample.forward) < 1e-4,
+                    "backward step at yaw={yaw_deg} created bend {sample:?} at step {i}"
+                );
+                assert_eq!(sample.angle, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn genuine_forward_hip_hinge_still_recovers_full_angle_at_any_yaw() {
+        for yaw_deg in [0.0f32, 90.0, 180.0] {
+            let yaw = yaw_deg.to_radians();
+            let q = [0.0f32, sin(yaw * 0.5), 0.0, cos(yaw * 0.5)];
+            let (fx, fz) = (-sin(yaw), -cos(yaw));
+            let mut tracker = BendTracker::default();
+            tracker.update([0.0, 0.0, 0.0], q, 1, false, false);
+            let mut sample = BendSample::default();
+            for i in 1..=90 {
+                let a = 0.85 * (i as f32 / 90.0);
+                let span = BEND_REACH * sin(a);
+                let drop = BEND_REACH * (1.0 - cos(a));
+                sample = tracker.update([span * fx, -drop, span * fz], q, 1, false, false);
+            }
+            assert!((sample.angle - 0.85).abs() < 0.02, "yaw={yaw_deg} got {sample:?}");
+            assert!((hypot(sample.right, sample.forward) - BEND_REACH * sin(0.85)).abs() < 0.01);
+        }
     }
 }

@@ -2,7 +2,9 @@
 //! converted to its parameters' own types (Int32, Uint32, Float, an enum...), any result read by its type (a number, a
 //! Bool, a CName, a String, a strong or weak handle), and values read through the RTTI -- an object's or a struct's
 //! field, an array's length and elements -- as `o.info.definitions[i].localizedName` reads them in Lua.
-use crate::script_call::{find_function, invoke_owned, Owned, Value};
+use crate::script_call::{find_function, invoke_owned, type_info, Owned, Value};
+use core::cell::RefCell;
+use cvr_host::fast::{fast_map, fast_set, FastMap, FastSet};
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::{Handle, WeakHandle};
 use red4ext_abi::rtti::{Class, IType};
@@ -24,9 +26,6 @@ pub(super) enum A<'a> {
     /// The parameter's own default value (an empty array, a zeroed struct).
     D,
 }
-fn type_name(ty: &IType) -> String {
-    ty.name().text().to_string()
-}
 // The types told apart by their names, compared as hashes: a String of the name per parameter per call (and the
 // game's name pool behind it) cost the game thread more than the calls themselves.
 const T_BOOL: CName = CName::hashed("Bool");
@@ -43,9 +42,26 @@ const T_UINT64: CName = CName::hashed("Uint64");
 const T_CNAME: CName = CName::hashed("CName");
 const T_STRING: CName = CName::hashed("String");
 const T_TWEAKDBID: CName = CName::hashed("TweakDBID");
+/// Compact signature of `args` by variant & count for overload/audit caches.
+#[inline]
+fn args_sig(args: &[A]) -> u64 {
+    let mut kinds = args.len() as u64;
+    for a in args {
+        kinds = kinds.wrapping_mul(8).wrapping_add(match a {
+            A::N(_) => 1,
+            A::B(_) => 2,
+            A::H(_) => 3,
+            A::Name(_) => 4,
+            A::P(_) => 5,
+            A::D => 6,
+        });
+    }
+    kinds
+}
+
 /// A number as the parameter's own type wants it: a Float as f32, a Double through a box kept in `doubles`.
 fn number_value(v: f64, ty: Option<&IType>, doubles: &mut Vec<Box<f64>>) -> Value {
-    match ty.map(IType::name) {
+    match ty.map(|t| type_info(t).name) {
         Some(n) if n == T_FLOAT => Value::Float(v as f32),
         Some(n) if n == T_DOUBLE => {
             doubles.push(Box::new(v));
@@ -64,42 +80,79 @@ pub(super) fn call_typed(obj: &Handle, name: &str, types: &[&str], args: &[A]) -
     let f = unsafe { crate::script_call::find_function_typed(obj.instance, name, args.len(), types) }?;
     run(obj.instance, f, args, &mut [])
 }
+#[derive(Clone, Copy)]
+enum LobbyTarget {
+    Member(&'static red4ext_abi::function::BaseFunction),
+    Static(&'static red4ext_abi::function::BaseFunction),
+}
+/// Resolve `obj:name(args...)` once per `(class, short_name, args_sig)` on GameThread via thread-local FastMap,
+/// eliminating the uncached `pick_method` class-chain walk on every frame.
+fn resolve_method(obj: &Handle, name: &str, args: &[A]) -> Option<LobbyTarget> {
+    thread_local! {
+        static TLS_METHOD: RefCell<FastMap<(usize, u64, u64), Option<LobbyTarget>>> = const { RefCell::new(fast_map()) };
+    }
+    // SAFETY: the object, held.
+    let class = unsafe { red4ext_abi::rtti::object_class(obj.instance) }?;
+    let key = (class as *const Class as usize, CName::hashed(name).0, args_sig(args));
+    if let Some(hit) = TLS_METHOD.with(|c| c.borrow().get(&key).copied()) {
+        return hit;
+    }
+    // SAFETY: the object, held; its class chain.
+    let target = if let Some(f) = pick_method(obj, name, args).or_else(|| unsafe { find_function(obj.instance, name, args.len()) }) {
+        Some(LobbyTarget::Member(f))
+    } else if let Some(f) = unsafe { crate::script_call::static_for(obj.instance, name, args.len()) } {
+        Some(LobbyTarget::Static(f))
+    } else {
+        let cname = class.class_name();
+        crate::audit::once(crate::audit::key(&[cname.0, CName::hashed(name).0, args.len() as u64, 0xC1]), || {
+            format!("method {}.{name} with {} arguments: not found (from {})", cname.text(), args.len(), crate::audit::callers())
+        });
+        None
+    };
+    if crate::script_call::rtti_complete() {
+        TLS_METHOD.with(|c| {
+            c.borrow_mut().insert(key, target);
+        });
+    }
+    target
+}
+fn run_with_target<R>(
+    obj: &Handle,
+    target: LobbyTarget,
+    args: &[A],
+    go: impl FnOnce(*mut c_void, &'static red4ext_abi::function::BaseFunction, &[A]) -> R,
+) -> R {
+    match target {
+        LobbyTarget::Member(f) => go(obj.instance, f, args),
+        LobbyTarget::Static(f) => {
+            if args.len() < 8 {
+                let mut buf = [A::D; 8];
+                buf[0] = A::H(obj);
+                buf[1..1 + args.len()].copy_from_slice(args);
+                go(core::ptr::null_mut(), f, &buf[..1 + args.len()])
+            } else {
+                let mut with = Vec::with_capacity(args.len() + 1);
+                with.push(A::H(obj));
+                with.extend_from_slice(args);
+                go(core::ptr::null_mut(), f, &with)
+            }
+        }
+    }
+}
 /// obj:name(args...) with each number made the parameter's own type; its result kept.
 pub(super) fn call(obj: &Handle, name: &str, args: &[A]) -> Option<Owned> {
     if obj.is_null() {
         return None;
     }
     breadcrumb(|| format!(".{name}/{}", args.len()));
-    // SAFETY: the object, held; its class chain.
-    if let Some(f) = pick_method(obj, name, args).or_else(|| unsafe { find_function(obj.instance, name, args.len()) }) {
-        return run(obj.instance, f, args, &mut []);
-    }
-    // CET's call of a static from an instance: Class.name(obj, args...) (script_call::static_for)
-    // SAFETY: as above.
-    let Some(f) = (unsafe { crate::script_call::static_for(obj.instance, name, args.len()) }) else {
-        // SAFETY: the object, held.
-        let class = unsafe { red4ext_abi::rtti::object_class(obj.instance) }.map_or(CName(0), |c| c.class_name());
-        crate::audit::once(crate::audit::key(&[class.0, CName::hashed(name).0, args.len() as u64, 0xC1]), || {
-            format!("method {}.{name} with {} arguments: not found (from {})", class.text(), args.len(), crate::audit::callers())
-        });
-        return None;
-    };
-    let mut with = Vec::with_capacity(args.len() + 1);
-    with.push(A::H(obj));
-    with.extend(args.iter().map(|a| match a {
-        A::N(x) => A::N(*x),
-        A::B(x) => A::B(*x),
-        A::H(h) => A::H(h),
-        A::Name(n) => A::Name(*n),
-        A::P(p) => A::P(*p),
-        A::D => A::D,
-    }));
-    run(core::ptr::null_mut(), f, &with, &mut [])
+    let target = resolve_method(obj, name, args)?;
+    run_with_target(obj, target, args, |ctx, f, a| run(ctx, f, a, &mut []))
 }
 /// Whether an argument can stand for a parameter of this type (the overload a CET call would take: a number for a
 /// number or an enum, a handle for a handle, a pointer for a struct, a String, an array or a script_ref).
 fn fits(a: &A, ty: &IType) -> bool {
-    let (k, n) = (ty.kind(), ty.name());
+    let info = type_info(ty);
+    let (k, n) = (info.kind, info.name);
     match a {
         A::N(_) => (k == 1 && n != T_BOOL) || k == 5 || k == 13,
         A::B(_) => k == 1 && n == T_BOOL,
@@ -208,23 +261,24 @@ fn resolve_static(class: &str, name: &str, args: &[A]) -> Option<&'static red4ex
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
     static CACHE: std::sync::Mutex<Option<HashMap<(u64, u64, u64), (usize, Option<Instant>)>>> = std::sync::Mutex::new(None);
-    let mut kinds = args.len() as u64;
-    for a in args {
-        kinds = kinds.wrapping_mul(8).wrapping_add(match a {
-            A::N(_) => 1,
-            A::B(_) => 2,
-            A::H(_) => 3,
-            A::Name(_) => 4,
-            A::P(_) => 5,
-            A::D => 6,
-        });
+    thread_local! {
+        static TLS_STATIC: RefCell<FastMap<(u64, u64, u64), usize>> = const { RefCell::new(fast_map()) };
     }
-    let key = (CName::hashed(class).0, CName::hashed(name).0, kinds);
+    let key = (CName::hashed(class).0, CName::hashed(name).0, args_sig(args));
+    if let Some(f) = TLS_STATIC.with(|c| c.borrow().get(&key).copied()) {
+        // SAFETY: a registered function, alive for the process (0 = permanently refused).
+        return unsafe { (f as *const red4ext_abi::function::BaseFunction).as_ref() };
+    }
     {
         let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
         match g.get_or_insert_with(HashMap::new).get(&key) {
             // SAFETY: a registered function, alive for the process.
-            Some(&(f, None)) => return unsafe { (f as *const red4ext_abi::function::BaseFunction).as_ref() },
+            Some(&(f, None)) => {
+                TLS_STATIC.with(|c| {
+                    c.borrow_mut().insert(key, f);
+                });
+                return unsafe { (f as *const red4ext_abi::function::BaseFunction).as_ref() };
+            }
             Some(&(_, Some(at))) if at.elapsed() < Duration::from_secs(2) => return None,
             _ => {}
         }
@@ -251,6 +305,11 @@ fn resolve_static(class: &str, name: &str, args: &[A]) -> Option<&'static red4ex
             (0, Some(Instant::now()))
         }
     };
+    if entry.1.is_none() {
+        TLS_STATIC.with(|c| {
+            c.borrow_mut().insert(key, entry.0);
+        });
+    }
     CACHE.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).insert(key, entry);
     f
 }
@@ -284,29 +343,40 @@ pub(super) fn listener_name(value: *const c_void) -> u64 {
     listener_static(false, "GetName", value).map_or(0, |o| unsafe { *(o.as_ptr() as *const u64) })
 }
 pub(super) fn static_obj(class: &str, name: &str, args: &[A]) -> Handle {
-    static_call(class, name, args).map(|o| Val::of(&o).handle()).unwrap_or_else(Handle::null)
+    breadcrumb(|| format!("{class}.{name}/{}", args.len()));
+    resolve_static(class, name, args).map_or_else(Handle::null, |f| run_handle(core::ptr::null_mut(), f, args))
 }
 pub(super) fn static_num(class: &str, name: &str, args: &[A]) -> Option<f64> {
-    static_call(class, name, args).and_then(|o| Val::of(&o).num())
+    breadcrumb(|| format!("{class}.{name}/{}", args.len()));
+    let f = resolve_static(class, name, args)?;
+    run_num(core::ptr::null_mut(), f, args)
 }
 /// The value type a script_ref<T> parameter refers to.
+#[inline]
 fn script_ref_inner(ty: &IType) -> Option<*const IType> {
-    let name = type_name(ty);
-    let inner = name.strip_prefix("script_ref:")?;
-    let t = red4ext_abi::rtti::RttiSystem::get()?.get_type(CName::hashed(inner))?;
-    Some(t as *const IType)
+    crate::script_call::script_ref_inner(ty)
 }
 /// A call about to run with arguments its parameters do not take (a handle for a struct, a number for a handle, more
 /// arguments than parameters, a missing required one): the function was found by its name and count alone, and the
 /// engine reads each value as its parameter's type -- said once per function, argument and kind of argument.
 fn audit_args(f: &'static red4ext_abi::function::BaseFunction, args: &[A], n_out: usize) {
+    thread_local! {
+        static CLEAN: RefCell<FastSet<(usize, u64, usize)>> = const { RefCell::new(fast_set()) };
+    }
+    let site = f as *const red4ext_abi::function::BaseFunction as usize;
+    let key = (site, args_sig(args), n_out);
+    if CLEAN.with(|c| c.borrow().contains(&key)) {
+        return;
+    }
     // the out parameters after the arguments are given their own values (call_outs)
     let all = f.params.as_slice();
     let params = &all[..all.len().saturating_sub(n_out).max(args.len().min(all.len()))];
     let fname = |f: &red4ext_abi::function::BaseFunction| f.full_name.text().to_string();
-    let site = f as *const red4ext_abi::function::BaseFunction as u64;
+    let site_u64 = site as u64;
+    let mut all_ok = true;
     if args.len() > params.len() {
-        crate::audit::once(crate::audit::key(&[site, 0xA0, args.len() as u64]), || {
+        all_ok = false;
+        crate::audit::once(crate::audit::key(&[site_u64, 0xA0, args.len() as u64]), || {
             format!("call {}: {} arguments for {} parameters (from {})", fname(f), args.len(), params.len(), crate::audit::callers())
         });
     }
@@ -316,6 +386,7 @@ fn audit_args(f: &'static red4ext_abi::function::BaseFunction, args: &[A], n_out
         let Some(ty) = (unsafe { p.ty.as_ref() }) else { continue };
         match args.get(i) {
             Some(a) if !fits(a, ty) => {
+                all_ok = false;
                 let kind = match a {
                     A::N(_) => "a number",
                     A::B(_) => "a Bool",
@@ -324,31 +395,52 @@ fn audit_args(f: &'static red4ext_abi::function::BaseFunction, args: &[A], n_out
                     A::P(_) => "a pointer to a value",
                     A::D => "a default",
                 };
-                crate::audit::once(crate::audit::key(&[site, i as u64, kind.len() as u64, kind.as_bytes()[2] as u64]), || {
+                crate::audit::once(crate::audit::key(&[site_u64, i as u64, kind.len() as u64, kind.as_bytes()[2] as u64]), || {
                     format!("call {}: parameter {i} {} is {}, given {kind} (from {})", fname(f), p.name.text(), crate::audit::type_text(ty), crate::audit::callers())
                 });
             }
             None if p.flags & red4ext_abi::function::property_flags::IS_OPTIONAL == 0 => {
-                crate::audit::once(crate::audit::key(&[site, 0xB0, i as u64]), || {
+                all_ok = false;
+                crate::audit::once(crate::audit::key(&[site_u64, 0xB0, i as u64]), || {
                     format!("call {}: required parameter {i} {} ({}) not given (from {})", fname(f), p.name.text(), crate::audit::type_text(ty), crate::audit::callers())
                 });
             }
             _ => {}
         }
     }
+    if all_ok && crate::script_call::rtti_complete() {
+        CLEAN.with(|c| {
+            c.borrow_mut().insert(key);
+        });
+    }
 }
-fn run(ctx: *mut c_void, f: &'static red4ext_abi::function::BaseFunction, args: &[A], outs: &mut [Owned]) -> Option<Owned> {
-    let mut doubles = Vec::with_capacity(args.len());
-    let mut values = Vec::with_capacity(args.len());
-    // A value handed to a script_ref<T> parameter goes as RED4ext's ScriptRef: 0x10 bytes, the inner type, the pointer
-    // to the value, a CName (a value in place crashes the engine, as GetLocalizedText's String did).
+/// Bind `args` + `outs` into a stack slice (heap fallback only for > 8 total args) and pass it to `invoke`.
+fn with_bound_values<R>(
+    f: &'static red4ext_abi::function::BaseFunction,
+    args: &[A],
+    outs: &mut [Owned],
+    invoke: impl FnOnce(&[Value]) -> R,
+) -> R {
+    const INLINE: usize = 8;
+    // Almost no script calls take Double, script_ref or default-constructed params: keep empty until needed (zero alloc).
+    let mut doubles: Vec<Box<f64>> = Vec::new();
     let mut refs: Vec<Box<[usize; 5]>> = Vec::new();
     let mut defaults: Vec<Owned> = Vec::new();
     audit_args(f, args, outs.len());
+    let total = args.len() + outs.len();
+    let mut inline_buf = [Value::Bool(false); INLINE];
+    let mut heap_buf: Vec<Value>;
+    let values: &mut [Value] = if total <= INLINE {
+        &mut inline_buf[..total]
+    } else {
+        heap_buf = vec![Value::Bool(false); total];
+        &mut heap_buf
+    };
+    let params = f.params.as_slice();
     for (i, a) in args.iter().enumerate() {
         // SAFETY: the function's own parameter types.
-        let ty = f.params.as_slice().get(i).and_then(|p| unsafe { (**p).ty.as_ref() });
-        values.push(match a {
+        let ty = params.get(i).and_then(|p| unsafe { (**p).ty.as_ref() });
+        values[i] = match a {
             A::N(v) => number_value(*v, ty, &mut doubles),
             A::B(b) => Value::Bool(*b),
             A::H(h) => Value::Handle(*h),
@@ -367,13 +459,75 @@ fn run(ctx: *mut c_void, f: &'static red4ext_abi::function::BaseFunction, args: 
                 }
                 None => Value::Ptr(core::ptr::null()),
             },
-        });
+        };
     }
-    for o in outs.iter_mut() {
-        values.push(Value::Out(o.as_mut_ptr().cast()));
+    for (k, o) in outs.iter_mut().enumerate() {
+        values[args.len() + k] = Value::Out(o.as_mut_ptr().cast());
     }
-    // SAFETY: the function with values for its parameters (the context null for a static).
-    unsafe { exec(ctx, f, &values) }
+    invoke(values)
+}
+fn run(ctx: *mut c_void, f: &'static red4ext_abi::function::BaseFunction, args: &[A], outs: &mut [Owned]) -> Option<Owned> {
+    with_bound_values(f, args, outs, |values| {
+        // SAFETY: the function with values for its parameters (the context null for a static).
+        unsafe { exec(ctx, f, values) }
+    })
+}
+/// Zero-allocation handle fast-path for `rt::obj` / `rt::static_obj` / `rt::global_obj`.
+fn run_handle(ctx: *mut c_void, f: &'static red4ext_abi::function::BaseFunction, args: &[A]) -> Handle {
+    with_bound_values(f, args, &mut [], |values| {
+        // SAFETY: `invoke_handle` reads ref<> or locks wref<> directly onto the stack (no heap Owned).
+        unsafe { crate::script_call::invoke_handle(ctx, f, values) }.unwrap_or_else(Handle::null)
+    })
+}
+/// Zero-allocation numeric/bool/enum fast-path for `rt::num` / `rt::static_num`.
+fn run_num(ctx: *mut c_void, f: &'static red4ext_abi::function::BaseFunction, args: &[A]) -> Option<f64> {
+    with_bound_values(f, args, &mut [], |values| {
+        if f.return_type.is_null() {
+            // Preserve `exec` void semantics: returns Some(1.0) if the void call ran.
+            return unsafe { crate::script_call::invoke_void(ctx, f, values) }.then_some(1.0);
+        }
+        // SAFETY: the function's own return property and type.
+        let Some(ty) = (unsafe { f.return_type.as_ref().and_then(|r| r.ty.as_ref()) }) else {
+            return None;
+        };
+        let info = type_info(ty);
+        let is_plain_num = matches!(
+            info.name,
+            T_FLOAT | T_DOUBLE | T_INT8 | T_UINT8 | T_INT16 | T_UINT16 | T_INT32 | T_UINT32 | T_INT64 | T_UINT64 | T_BOOL
+        ) || (info.kind == KIND_ENUM && info.size <= 8);
+        if !is_plain_num {
+            // Non-numeric return type: preserve side effect via Owned path.
+            return unsafe { exec(ctx, f, values) }.and_then(|o| Val::of(&o).num());
+        }
+        let mut slot = 0u64;
+        // SAFETY: zeroed 8-byte stack slot is valid storage for all fundamentals and <=8B enums.
+        if !unsafe { crate::script_call::invoke_into(ctx, f, values, (&mut slot as *mut u64).cast()) } {
+            return None;
+        }
+        let p = &slot as *const u64 as *const u8;
+        // SAFETY: `slot` holds the engine's written primitive value.
+        unsafe {
+            Some(match info.name {
+                T_FLOAT => f64::from(*(p as *const f32)),
+                T_DOUBLE => *(p as *const f64),
+                T_INT8 => f64::from(*(p as *const i8)),
+                T_UINT8 => f64::from(*(p as *const u8)),
+                T_INT16 => f64::from(*(p as *const i16)),
+                T_UINT16 => f64::from(*(p as *const u16)),
+                T_INT32 => f64::from(*(p as *const i32)),
+                T_UINT32 => f64::from(*(p as *const u32)),
+                T_INT64 => *(p as *const i64) as f64,
+                T_UINT64 => *(p as *const u64) as f64,
+                T_BOOL => f64::from(u8::from(*(p as *const bool))),
+                _ => match info.size {
+                    1 => f64::from(*(p as *const i8)),
+                    2 => f64::from(*(p as *const i16)),
+                    8 => *(p as *const i64) as f64,
+                    _ => f64::from(*(p as *const i32)),
+                },
+            })
+        }
+    })
 }
 /// The call run whether or not the function has a result: one without (RegisterToCallback, RequestSavesForLoad,
 /// CalculateEncumbrance, a void getter with out parameters) answers a Bool true, that it ran. invoke_owned alone never
@@ -387,7 +541,16 @@ unsafe fn exec(ctx: *mut c_void, f: &'static red4ext_abi::function::BaseFunction
         if !unsafe { crate::script_call::invoke_void(ctx, f, values) } {
             return None;
         }
-        let bool_ty = red4ext_abi::rtti::RttiSystem::get()?.get_type(CName::hashed("Bool"))?;
+        static BOOL_TY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let bool_ty: &'static IType = match BOOL_TY.get() {
+            // SAFETY: registered Bool IType, alive for the process.
+            Some(&p) => unsafe { &*(p as *const IType) },
+            None => {
+                let t = red4ext_abi::rtti::RttiSystem::get()?.get_type(T_BOOL)?;
+                let _ = BOOL_TY.set(t as *const IType as usize);
+                t
+            }
+        };
         let mut ran = Owned::of_type(bool_ty)?;
         // SAFETY: a constructed Bool's first byte.
         unsafe { *ran.as_mut_ptr() = 1 };
@@ -486,7 +649,7 @@ pub(super) fn static_outs(class: &str, name: &str, args: &[A]) -> Option<(Option
 /// The class's property by the name it is written with: the RTTI keeps no "m_" prefix (Class::property_named), the
 /// script dump's m_sourceIndex is LoadGameMenuGameController's sourceIndex.
 fn property_named(class: &'static Class, name: &str) -> Option<&'static red4ext_abi::function::Property> {
-    class.property_named(name)
+    crate::script_call::class_property_cached(class, name)
 }
 /// A value somewhere with its type.
 #[derive(Clone, Copy)]
@@ -499,7 +662,7 @@ impl Val {
         Val { ptr: o.as_ptr() as *mut c_void, ty: o_ty(o) }
     }
     fn kind(&self) -> u8 {
-        self.ty.kind()
+        type_info(self.ty).kind
     }
     /// The object a handle value points at (its own class), or the struct value itself.
     fn target(&self) -> Option<(*mut c_void, &'static Class)> {
@@ -546,9 +709,10 @@ impl Val {
     }
     pub(super) fn num(&self) -> Option<f64> {
         let p = self.ptr;
+        let info = type_info(self.ty);
         // SAFETY: the value read by its own type.
         unsafe {
-            Some(match self.ty.name() {
+            Some(match info.name {
                 T_FLOAT => f64::from(*(p as *const f32)),
                 T_DOUBLE => *(p as *const f64),
                 T_INT8 => f64::from(*(p as *const i8)),
@@ -560,7 +724,7 @@ impl Val {
                 T_INT64 => *(p as *const i64) as f64,
                 T_UINT64 => *(p as *const u64) as f64,
                 T_BOOL => f64::from(u8::from(*(p as *const bool))),
-                _ if self.kind() == KIND_ENUM => match self.ty.size() {
+                _ if info.kind == KIND_ENUM => match info.size {
                     1 => f64::from(*(p as *const i8)),
                     2 => f64::from(*(p as *const i16)),
                     8 => *(p as *const i64) as f64,
@@ -575,7 +739,7 @@ impl Val {
     }
     /// A CName value's hash (0 for a value of another type).
     pub(super) fn name_hash(&self) -> u64 {
-        if self.ty.name() == T_CNAME {
+        if type_info(self.ty).name == T_CNAME {
             // SAFETY: a CName value.
             unsafe { *(self.ptr as *const u64) }
         } else {
@@ -586,7 +750,7 @@ impl Val {
     pub(super) fn text(&self) -> String {
         // SAFETY: the value read by its own type.
         unsafe {
-            match self.ty.name() {
+            match type_info(self.ty).name {
                 T_CNAME => CName(*(self.ptr as *const u64)).text().to_string(),
                 T_STRING => (*(self.ptr as *const red4ext_abi::cstring::CString)).as_str().to_string(),
                 _ => self.f("value").map(|v| v.text()).unwrap_or_default(),
@@ -631,10 +795,20 @@ pub(super) fn field(obj: &Handle, name: &str) -> Option<Val> {
 }
 /// A call's result as a number (Int32, Float, an enum...).
 pub(super) fn num(obj: &Handle, name: &str, args: &[A]) -> Option<f64> {
-    call(obj, name, args).and_then(|o| Val::of(&o).num())
+    if obj.is_null() {
+        return None;
+    }
+    breadcrumb(|| format!(".{name}/{}", args.len()));
+    let target = resolve_method(obj, name, args)?;
+    run_with_target(obj, target, args, run_num)
 }
 pub(super) fn obj(obj: &Handle, name: &str, args: &[A]) -> Handle {
-    call(obj, name, args).map(|o| Val::of(&o).handle()).unwrap_or_else(Handle::null)
+    if obj.is_null() {
+        return Handle::null();
+    }
+    breadcrumb(|| format!(".{name}/{}", args.len()));
+    let Some(target) = resolve_method(obj, name, args) else { return Handle::null() };
+    run_with_target(obj, target, args, run_handle)
 }
 /// A call returning an array of handles.
 pub(super) fn objs(obj: &Handle, name: &str, args: &[A]) -> Vec<Handle> {
@@ -661,9 +835,24 @@ pub(super) fn enum_value(en: &str, member: &str) -> f64 {
     crate::script_call::enum_value(en, member).map_or(0.0, |v| v as f64)
 }
 /// A global function by its short name (a script global such as GetMountedVehicle, or a native one), else by its full
-/// name's head: the index of the global functions.
+/// name's head: the index of the global functions, cached per-thread once the registry is complete.
 fn global_fn(name: &str) -> Option<&'static red4ext_abi::function::BaseFunction> {
-    crate::script_call::global_by_short(name).or_else(|| crate::script_call::global_by_head(&[name], |_| true))
+    thread_local! {
+        static TLS_GLOBAL: RefCell<FastMap<u64, usize>> = const { RefCell::new(fast_map()) };
+    }
+    let key = CName::hashed(name).0;
+    if let Some(f) = TLS_GLOBAL.with(|c| c.borrow().get(&key).copied()) {
+        // SAFETY: a registered function, alive for the process (only hits are kept).
+        return unsafe { (f as *const red4ext_abi::function::BaseFunction).as_ref() };
+    }
+    let complete = crate::script_call::rtti_complete();
+    let found = crate::script_call::global_by_short(name).or_else(|| crate::script_call::global_by_head(&[name], |_| true));
+    if let Some(f) = found.filter(|_| complete) {
+        TLS_GLOBAL.with(|c| {
+            c.borrow_mut().insert(key, f as *const red4ext_abi::function::BaseFunction as usize);
+        });
+    }
+    found
 }
 /// name(args...) for a global function.
 pub(super) fn global_call(name: &str, args: &[A]) -> Option<Owned> {
@@ -672,7 +861,8 @@ pub(super) fn global_call(name: &str, args: &[A]) -> Option<Owned> {
     run(core::ptr::null_mut(), f, args, &mut [])
 }
 pub(super) fn global_obj(name: &str, args: &[A]) -> Handle {
-    global_call(name, args).map(|o| Val::of(&o).handle()).unwrap_or_else(Handle::null)
+    breadcrumb(|| format!("global {name}/{}", args.len()));
+    global_fn(name).map_or_else(Handle::null, |f| run_handle(core::ptr::null_mut(), f, args))
 }
 /// The game instance as an argument (statics that take it first).
 pub(super) fn game() -> crate::script_call::GameInstance {

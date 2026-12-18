@@ -50,11 +50,11 @@ public:
 // rather than the point where the fingers touch the headset.
 struct ScannerEarZone {
     float x=-0.18f, y=-0.08f, z=0.08f;
-    float radius=0.22f, margin=0.04f;
+    float radius=0.17f, margin=0.03f;
     bool Contains(float px,float py,float pz,bool armed) const {
         if(!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) || px>-.04f)return false;
-        const float r0=radius>.02f && radius<=.60f ? radius : .22f;
-        const float extra=margin>=0 && margin<=.30f ? margin : .04f;
+        const float r0=radius>.02f && radius<=.60f ? radius : .17f;
+        const float extra=margin>=0 && margin<=.30f ? margin : .03f;
         const float r=r0+(armed?extra:0);
         const float dx=px-x,dy=py-y,dz=pz-z;
         return dx*dx+dy*dy+dz*dz<=r*r;

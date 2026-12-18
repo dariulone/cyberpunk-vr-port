@@ -1168,6 +1168,9 @@ static NATIVES: &[Native] = &[
     now(c"VRFbtCalibrating", vr_fbt_calibrating, Some(c"Int32"), &[]),
     now(c"VRFbtCalibrationStep", vr_fbt_calibration_step, Some(c"Int32"), &[]),
     now(c"VRFbtSetCalibrationText", vr_fbt_set_calibration_text, Some(c"Bool"), &[p(c"Int32", c"step"), p(c"String", c"text")]),
+    // Native VR Mod Settings <-> CET Lua bridge (Native Settings UI & MCM API v2).
+    now(c"VRModSettingsPoll", crate::mechanics::VRModSettingsPoll, Some(c"String"), &[]),
+    now(c"VRModSettingsSubmit", crate::mechanics::VRModSettingsSubmit, Some(c"Bool"), &[p(c"String", c"payload")]),
 ];
 
 extern "C" {

@@ -206,7 +206,7 @@ extern "C" volatile int       g_VRNeutralizeAnimGraph = 1;  // C linkage: rust/c
 volatile float     g_VRChestDrop = 0.40f;   // eyes -> chest down (m)
 volatile float     g_VRChestFwd  = -0.05f;  // eyes -> chest forward(+)/back(-) (m)
 volatile float     g_VRHeadDrop  = 0.08f;   // head bone sits this far ABOVE the eyes/HMD (m)
-volatile float     g_VRSquatThreshold = 0.20f; // HMD must drop more than this (m) before the body squats
+volatile float     g_VRSquatThreshold = 0.25f; // HMD must drop more than this (m) before the body squats
 volatile float     g_VRCamSmooth = 0.12f; // body-anchor camera low-pass (per-frame lerp; 1=off). Absorbs weapon recoil/draw jerks.
 volatile float     g_VRIKDbgChest[3]    = {0,0,0};
 volatile float     g_VRIKDbgClav[2][8]  = {{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0}};

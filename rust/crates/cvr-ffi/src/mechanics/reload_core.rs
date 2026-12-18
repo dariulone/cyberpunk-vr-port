@@ -494,18 +494,18 @@ pub(super) fn hand_hold_rot(hand: usize, k: Q) -> Q {
     }
 }
 pub(super) fn aim_hand() -> usize {
-    usize::from(native::<bool>("VRLeftHanded", &[]) == Some(true))
+    usize::from(super::is_left_handed())
 }
 /// The player's dominant (weapon-drawing) hand: right (1) in right-handed mode, left (0) in left-handed mode.
 pub(super) fn dominant_hand() -> usize {
-    if native::<bool>("VRLeftHanded", &[]) == Some(true) { 0 } else { 1 }
+    if super::is_left_handed() { 0 } else { 1 }
 }
 /// Belt magazines/shells may only be grabbed by the non-dominant (support/off) hand, never the dominant weapon hand.
 pub(super) fn belt_mag_hand_allowed(side: usize, dominant: usize) -> bool {
     side != dominant
 }
 pub(super) fn support_hand() -> usize {
-    usize::from(native::<bool>("VRWeaponInLeftHand", &[]) == Some(true))
+    usize::from(super::weapon_in_left_hand())
 }
 /// A quaternion from the basis columns f, d, s (Shepperd).
 pub(super) fn basis_quat(f: V3, d: V3, s: V3) -> Q {
@@ -845,6 +845,9 @@ pub(super) fn give_reserve(weapon: &Handle, n: i32) {
 }
 /// cfgFor: the weapon's config, by a component name carrying its match (the __base part first), cached per entity.
 pub(super) fn cfg_for(s: &mut State, weapon: &Handle) -> Option<&'static J> {
+    if super::weapon::is_blackwall_force_weapon(weapon) {
+        return None;
+    }
     let key = super::belt::entity_hash(weapon).unwrap_or(0);
     if let Some(c) = s.match_cache.get(&key) {
         if c.is_some() {

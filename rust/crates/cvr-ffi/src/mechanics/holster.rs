@@ -478,6 +478,8 @@ struct Copy {
     shown: Option<bool>,
     mode: Option<Mode>,
     found_at: f64,
+    spawned_at: f64,
+    empty_respawns: u8,
     built_by: Option<f64>,
     on_bone_at: Option<f64>,
     root: Handle,
@@ -517,6 +519,7 @@ struct Shell {
     /// 0: pending motion-vector fix, 1: toggled off for 1 frame to rebuild render proxy, 2: done
     mv_fixed: u8,
     check_at: f64,
+    spawned_at: f64,
 }
 struct Pull {
     key: u64,
@@ -653,7 +656,7 @@ pub(super) fn item_key(id: &[u64; 2]) -> u64 {
     st::<u64>("ItemID", "GetCombinedHash", &[Value::Ptr(id.as_ptr().cast())]).unwrap_or(id[0])
 }
 fn draw_left() -> bool {
-    native::<bool>("VRLeftHanded", &[]) == Some(true)
+    super::is_left_handed()
 }
 fn record_name(id: &[u64; 2]) -> String {
     super::weapon::tdbid_name(id[0]).unwrap_or_else(|| format!("<{:#x}>", id[0]))
@@ -927,7 +930,7 @@ fn look_for(s: &mut State, id: &[u64; 2], k: u64) -> Option<String> {
     if rec.is_null() {
         return None;
     }
-    let res = super::weapon::flat_u64(&format!("{}.appearanceResourceName", record_name(id))).map(|n| CName(n).text().to_string())?;
+    let res = super::weapon::flat_u64_of(id[0], ".appearanceResourceName").map(|n| CName(n).text().to_string())?;
     let rows = LOOKS.iter().find(|e| e.0 == res)?.1;
     // SAFETY: the record, held; the array result kept while read.
     let tags: Vec<String> = unsafe { crate::script_call::method_owned(rec.instance, "VisualTags", &[]) }
@@ -1165,9 +1168,11 @@ fn spawn_entity(template: &str, look: Option<&str>) -> Option<u64> {
     let look = look.map(|l| CName::hashed(l).0).unwrap_or(0);
     super::ent_spawn::spawn(template, at, [0.0, 0.0, 0.0, 1.0], look)
 }
-fn spawn_copy(c: &mut Copy) {
+fn spawn_copy(c: &mut Copy, t: f64) {
     c.id = spawn_entity(ENT, Some(&c.look));
+    c.spawned_at = t;
     (c.entity, c.attached, c.shown, c.mode) = (Handle::null(), false, None, None);
+    (c.on_bone_at, c.built_by, c.root, c.root_of, c.seat_off) = (None, None, Handle::null(), 0, false);
 }
 
 // ---------------------------------------------------------------- what hangs where
@@ -1303,7 +1308,7 @@ fn scan_shells(s: &mut State, body: char) {
             let id = spawn_entity(w.ent, None);
             s.shells.insert(
                 name,
-                Shell { ent: w.ent, comp: w.comp, slot: w.slot, pose: w.pose, id, entity: Handle::null(), attached: false, root: Handle::null(), root_of: 0, scene_hidden: None, mv_fixed: 0, check_at: 0.0 },
+                Shell { ent: w.ent, comp: w.comp, slot: w.slot, pose: w.pose, id, entity: Handle::null(), attached: false, root: Handle::null(), root_of: 0, scene_hidden: None, mv_fixed: 0, check_at: 0.0, spawned_at: s.t },
             );
         }
     }
@@ -1312,15 +1317,26 @@ fn settle_shells(s: &mut State) {
     let (scene, t) = (s.scene, s.t);
     let slide_active = cvr_rig::vrik::body::is_slide_clip_active();
     for sh in s.shells.values_mut() {
+        if sh.id.is_none() && t - sh.spawned_at >= 2.0 {
+            sh.id = spawn_entity(sh.ent, None);
+            sh.spawned_at = t;
+        }
         if sh.entity.is_null() && sh.id.is_some() {
             sh.entity = find_entity(sh.id);
-            sh.check_at = t + SEAT_CHECK_EVERY;
+            if !sh.entity.is_null() {
+                sh.check_at = t + SEAT_CHECK_EVERY;
+            } else if t - sh.spawned_at >= 5.0 {
+                sh.id = spawn_entity(sh.ent, None);
+                sh.spawned_at = t;
+                continue;
+            }
         }
         // Recover if the engine unstreamed the spawned holster shell entity during combat/vehicle transitions.
         if !sh.entity.is_null() && sh.id.is_some() && t >= sh.check_at {
             sh.check_at = t + SEAT_CHECK_EVERY;
             if find_entity(sh.id).is_null() {
                 sh.id = spawn_entity(sh.ent, None);
+                sh.spawned_at = t;
                 sh.entity = Handle::null();
                 sh.attached = false;
                 (sh.root, sh.root_of, sh.scene_hidden, sh.mv_fixed) = (Handle::null(), 0, None, 0);
@@ -1454,6 +1470,8 @@ fn scan(s: &mut State, pl: &Handle, pd: &Handle, enabled: bool) {
                 shown: None,
                 mode: None,
                 found_at: 0.0,
+                spawned_at: s.t,
+                empty_respawns: 0,
                 built_by: None,
                 on_bone_at: None,
                 root: Handle::null(),
@@ -1476,7 +1494,7 @@ fn scan(s: &mut State, pl: &Handle, pd: &Handle, enabled: bool) {
                 handle: type_handle(&w.type_name),
                 handle_measured: false,
             };
-            spawn_copy(&mut c);
+            spawn_copy(&mut c, s.t);
             c
         });
         (c.hand_side, c.pair, c.draw_item) = (w.side, w.pair, w.draw);
@@ -1662,18 +1680,25 @@ fn settle(s: &mut State, held: &HashSet<u64>, real: &HashMap<u64, Handle>) {
                 c.shown = None;
                 (c.root, c.root_of) = (Handle::null(), 0);
             }
+            if c.id.is_none() && c.mode != Some(Mode::Flight) && t - c.spawned_at >= 2.0 {
+                spawn_copy(c, t);
+            }
             if c.entity.is_null() && c.id.is_some() {
                 c.entity = find_entity(c.id);
-                c.found_at = t;
+                if !c.entity.is_null() {
+                    c.found_at = t;
+                } else if c.mode != Some(Mode::Flight) && t - c.spawned_at >= 5.0 {
+                    log!("[Holster] copy {} did not resolve in 5s -- respawning\n", c.look);
+                    spawn_copy(c, t);
+                    continue;
+                }
             }
-            // Watchdog: if the engine unstreamed/destroyed our exEntitySpawner copy (e.g. during vehicle chases or
+            // Watchdog: if the engine unstreamed/destroyed our copy (e.g. during vehicle chases or
             // streaming transitions), respawn it cleanly so the holster never stays permanently invisible.
             if !c.entity.is_null() && c.id.is_some() && c.mode != Some(Mode::Flight) && t >= c.check_at {
                 if find_entity(c.id).is_null() {
                     log!("[Holster] copy {} unstreamed by engine -- respawning\n", c.look);
-                    (c.entity, c.id, c.attached, c.shown, c.mode) = (Handle::null(), None, false, None, None);
-                    (c.on_bone_at, c.built_by, c.root, c.root_of, c.seat_off) = (None, None, Handle::null(), 0, false);
-                    spawn_copy(c);
+                    spawn_copy(c, t);
                     continue;
                 }
             }
@@ -1684,6 +1709,13 @@ fn settle(s: &mut State, held: &HashSet<u64>, real: &HashMap<u64, Handle>) {
                     None => {
                         if n > 0 && c.built_by.is_none() {
                             c.built_by = Some(t + BUILD_TIME);
+                        }
+                        if n == 0 && t - c.found_at > BUILD_LIMIT && c.empty_respawns < 2 {
+                            c.empty_respawns += 1;
+                            log!("[Holster] copy {} has 0 visual components after {:.0}s -- respawning (try {})\n", c.look, BUILD_LIMIT, c.empty_respawns);
+                            despawn_id(c.id);
+                            spawn_copy(c, t);
+                            continue;
                         }
                         if (c.built_by.is_some_and(|b| t >= b) || t - c.found_at > BUILD_LIMIT)
                             && attach_to(&c.entity, c.place.comp, c.place.slot)
@@ -2058,7 +2090,20 @@ pub(super) fn dev(rest: &str) -> String {
             .map(|c| {
                 // how the right wrist must move to where a hand meets the copy (a test's hand led to a real draw), m
                 let to = wrist_world(1).zip(grab_span(&pl, c)).map(|(w, (o, _))| sub(o, w));
-                format!("{} at {} attached {} mode {:?} to {:.3?}", record_name(&c.item), c.place.name, c.attached, c.mode, to)
+                let vis: Vec<_> = if c.entity.is_null() { Vec::new() } else { components(&c.entity).into_iter().filter(visual).collect() };
+                let on = vis.iter().filter(|x| m::<bool>(x, "IsEnabled", &[]).unwrap_or(false)).count();
+                format!(
+                    "{} at {} attached {} vis {}/{} shown {:?} mode {:?} look {} to {:.3?}",
+                    record_name(&c.item),
+                    c.place.name,
+                    c.attached,
+                    on,
+                    vis.len(),
+                    c.shown,
+                    c.mode,
+                    c.look,
+                    to
+                )
             })
             .collect::<Vec<_>>()
             .join("; "),
@@ -2096,6 +2141,7 @@ fn grip_owned_elsewhere(pl: &Handle, left: bool) -> bool {
     let side = usize::from(!left);
     if BELT_REACH[side].load(Ordering::Relaxed)
         || super::reload::mag_held_by(side)
+        || super::vr_healing::holding_hand(side)
     {
         return true;
     }
@@ -2447,10 +2493,11 @@ fn restriction_flags(pl: &Handle) -> (bool, bool) {
     if super::shooting_range::in_range() {
         return (false, false);
     }
+    let blackwall = cvr_rig::vrik::xinput::BLACKWALL_FORCE_ACTIVE.load(Ordering::Relaxed);
     // SAFETY: a plain OS call.
     let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
     if now.saturating_sub(AT.load(Ordering::Relaxed)) < 250 {
-        return (ANSWER_FORBIDDEN.load(Ordering::Relaxed), ANSWER_SCRIPTED.load(Ordering::Relaxed));
+        return (ANSWER_FORBIDDEN.load(Ordering::Relaxed) || blackwall, ANSWER_SCRIPTED.load(Ordering::Relaxed));
     }
     AT.store(now, Ordering::Relaxed);
     let tag = |t: &str| super::blade::has_effect_tag(pl, t);
@@ -2459,7 +2506,7 @@ fn restriction_flags(pl: &Handle) -> (bool, bool) {
     };
     let no_combat = tag("NoCombat") && !tag("FastForward");
     let veh_scene = tag("VehicleScene");
-    let no_weapons = tag("NoWeapons");
+    let no_weapons = tag("NoWeapons") || tag("FirearmsNoUnequipNoSwitch");
     let zones = super::blade::psm_int(pl, "Zones");
     let safe = zones.is_some_and(|v| is_enum(v, "gamePSMZones", "Safe"));
     let loco = super::blade::psm_int(pl, "Locomotion");
@@ -2492,8 +2539,8 @@ fn restriction_flags(pl: &Handle) -> (bool, bool) {
     });
     let takedown = td.is_some_and(|v| v > 0.5);
     let scene_tier = tier.is_some_and(|t| t >= 3.0);
-    let scripted = veh_scene || no_weapons || felled || workspot || lore || scene_tier || ladder || swimming || takedown;
-    let forbidden = no_combat || safe || upper_empty || scripted;
+    let scripted = veh_scene || tag("NoWeapons") || felled || workspot || lore || scene_tier || ladder || swimming || takedown;
+    let forbidden = no_combat || safe || upper_empty || scripted || no_weapons || blackwall;
     ANSWER_FORBIDDEN.store(forbidden, Ordering::Relaxed);
     ANSWER_SCRIPTED.store(scripted, Ordering::Relaxed);
     if SAID.swap(u8::from(forbidden), Ordering::Relaxed) != u8::from(forbidden) {
@@ -3057,7 +3104,10 @@ fn release_into_inner(s: &mut State, pl: &Handle, side: usize, weapon: &Handle, 
         return false;
     }
     let Ok(id) = m::<[u64; 2]>(weapon, "GetItemID", &[]) else { return false };
-    if super::shooting_range::is_loaned(id) {
+    if super::shooting_range::is_loaned(id)
+        || cvr_rig::vrik::xinput::BLACKWALL_FORCE_ACTIVE.load(Ordering::Relaxed)
+        || super::weapon::is_blackwall_force_item_id(id[0])
+    {
         return false;
     }
     let k = item_key(&id);
@@ -3099,7 +3149,10 @@ pub(in crate::mechanics) fn release_into(side: usize, weapon: &Handle) -> bool {
         return false;
     }
     if let Ok(id) = m::<[u64; 2]>(weapon, "GetItemID", &[]) {
-        if super::shooting_range::is_loaned(id) {
+        if super::shooting_range::is_loaned(id)
+            || cvr_rig::vrik::xinput::BLACKWALL_FORCE_ACTIVE.load(Ordering::Relaxed)
+            || super::weapon::is_blackwall_force_item_id(id[0])
+        {
             return false;
         }
     }
@@ -3113,7 +3166,13 @@ pub(super) fn release_into_loose(side: usize, weapon: &Handle, item: &[u64; 2], 
     let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
     let Some(s) = guard.as_mut() else { return false };
     let pl = player();
-    if pl.is_null() || weapon.is_null() || s.t - s.last_draw_at < 0.15 || super::shooting_range::is_loaned(*item) {
+    if pl.is_null()
+        || weapon.is_null()
+        || s.t - s.last_draw_at < 0.15
+        || super::shooting_range::is_loaned(*item)
+        || cvr_rig::vrik::xinput::BLACKWALL_FORCE_ACTIVE.load(Ordering::Relaxed)
+        || super::weapon::is_blackwall_force_item_id(item[0])
+    {
         return false;
     }
     let k = item_key(item);

@@ -1,9 +1,6 @@
-//! CyberpunkVRPort_Menu/modules/settings.lua: the port's settings in the VR menu -- the pages of the ImGui panel, read
-//! out by the plugin (menu_settings, settings_data.lua) and drawn as the menu's own rows; no setting is known by name.
-//!
-//! The page is polled while it is on the screen. A recording with the same rows as the one drawn only refreshes values
-//! and texts in place; rows coming or going (a section folded, a mode that shows other controls) draw the list again
-//! where it was scrolled to, once no hand is in it.
+//! In-world VR Settings panel: compact single-column top-tabbed layout (2 rows × 5 tabs) sitting beside the main
+//! VR menu icon strip at standard `SW` width (`1520 px`), reading the plugin's recorded settings pages
+//! (`menu_settings.rs`) and drawing them as native VR holo rows.
 use super::lobby_ink as ink;
 use super::lobby_scroll::{Style, View};
 use super::menu_bits::ViewRef;
@@ -15,44 +12,53 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-const TAB_Y: f64 = 104.0;
-const TAB_H: f64 = 80.0;
+const TAB_Y: f64 = 94.0;
+const TAB_H: f64 = 56.0;
 const TAB_GAP: f64 = 8.0;
-const ARROW_H: f64 = 52.0;
-const VIEW_Y: f64 = 196.0;
-const VIEW_H: f64 = 800.0;
-const DOWN_Y: f64 = VIEW_Y + VIEW_H + 8.0;
-const INFO_Y: f64 = DOWN_Y + ARROW_H + 12.0;
-const INFO_H: f64 = 136.0;
-const PANEL_H: f64 = INFO_Y + INFO_H + 14.0;
-const RH: f64 = 92.0;
-const GAP: f64 = 10.0;
-const INDENT: f64 = 40.0;
-const FS_LABEL: f64 = 38.0;
-const FS_VALUE: f64 = 36.0;
-const FS_TEXT: f64 = 32.0;
-const FS_INFO: f64 = 30.0;
-const LINE: f64 = 40.0;
-const SOFT: [f64; 3] = [1.0, 0.76, 0.72];
-const HEAD_BH: f64 = 48.0;
+const TAB_ROW_GAP: f64 = 8.0;
+const TAB_COLS: usize = 5;
+const SUB_Y: f64 = 222.0;
+const SUB_H: f64 = 48.0;
+const VIEW_Y_PLAIN: f64 = 224.0;
+const VIEW_Y_SUB: f64 = 278.0;
+const DOWN_Y: f64 = 1094.0;
+const ARROW_H: f64 = 44.0;
+const INFO_Y: f64 = 1146.0;
+const INFO_H: f64 = 144.0;
+const PANEL_H: f64 = 1304.0;
+const RH: f64 = 88.0;
+const GAP: f64 = 8.0;
+const INDENT: f64 = 36.0;
+const FS_LABEL: f64 = 34.0;
+const FS_VALUE: f64 = 32.0;
+const FS_TEXT: f64 = 28.0;
+const FS_INFO_TITLE: f64 = 27.0;
+const FS_INFO: f64 = 26.0;
+const LINE: f64 = 36.0;
+const SOFT: [f64; 3] = [1.0, 0.78, 0.74];
+const HEAD_BH: f64 = 50.0;
 const HEAD_FS: f64 = 28.0;
 
 type Refresh = Rc<dyn Fn(&Item, &[String])>;
-/// A row of the list: the item it shows (its wrapped lines for a text), held while its slider is dragged.
+/// A row of the settings list: its item, wrapped text lines, drag-hold flag, buttons whose tooltips refresh in place,
+/// and its live refresh closure.
 struct Slot {
     f: Item,
     lines: Vec<String>,
     held: Rc<Cell<bool>>,
+    btns: Vec<BtnRef>,
     refresh: Option<Refresh>,
 }
 type SlotRef = Rc<RefCell<Slot>>;
 
-/// The settings panel's state (settings.lua's ST).
+/// The settings panel's state.
 #[derive(Default)]
 pub(super) struct SetState {
     panel: bool,
     host: Handle,
     head: Handle,
+    sub_host: Handle,
+    info_title: Handle,
     info: Handle,
     sx: f64,
     sy: f64,
@@ -77,26 +83,39 @@ pub(super) struct SetState {
     arrows: Vec<BtnRef>,
 }
 
-/// True while the VR Menu's Settings section is showing the HUD page (`PAGES[2] == "HUD"`), so the live 3D HUD
+/// True while the VR Menu's Settings section is showing the HUD page (`PAGES[4] == "HUD"`), so the live 3D HUD
 /// fades back in for immediate preview of HUD FOV, glow, brightness, and distance adjustments.
 pub(super) fn on_hud_page(m: &Menu) -> bool {
-    m.section.as_deref() == Some("settings") && m.setv.panel && m.setv.page == 2
+    m.section.as_deref() == Some("settings") && m.setv.panel && m.setv.page == 4
 }
 
 fn header_open(st: &SetState, f: &Item) -> bool {
     st.open.get(&f.id).copied().unwrap_or_else(|| has(f.flags, 8))
 }
-/// The push buttons a page opens with (Recenter, Save): in the panel's header instead of the list.
-fn leading(items: &[Item]) -> (Vec<Item>, Vec<Item>) {
-    let (mut lead, mut rest) = (Vec::new(), Vec::new());
+/// Format a hovered tooltip payload carrying both the row label and its description.
+fn tip_payload(f: &Item) -> Option<String> {
+    if f.tip.is_empty() {
+        return None;
+    }
+    Some(format!("{}\u{1f}{}", f.label, f.tip))
+}
+/// Split leading header buttons (`Recenter HMD (F7)`) and optional top sub-tab bar (`P`) out of the page items.
+fn peel_chrome(items: &[Item]) -> (Vec<Item>, Option<Item>, Vec<Item>) {
+    let (mut lead, mut sub, mut rest) = (Vec::new(), None, Vec::new());
     for f in items {
-        if rest.is_empty() && f.kind == "B" && f.indent == 0.0 {
+        if rest.is_empty() && sub.is_none() && f.kind == "B" && f.indent == 0.0 {
             lead.push(f.clone());
+        } else if rest.is_empty() && sub.is_none() && f.kind == "P" && f.indent == 0.0 {
+            sub = Some(f.clone());
         } else {
             rest.push(f.clone());
         }
     }
-    (lead, rest)
+    (lead, sub, rest)
+}
+/// Collect visible items in single-column order (ignoring legacy `M` column-break markers).
+fn collect_items(vis: &[&Item]) -> Vec<Item> {
+    vis.iter().filter(|f| f.kind != "M").map(|&f| f.clone()).collect()
 }
 fn lua_num(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
@@ -105,7 +124,7 @@ fn lua_num(v: f64) -> String {
         format!("{v}")
     }
 }
-/// What makes two recordings the same list of rows; values and texts may differ.
+/// What makes two recordings the same list of rows; values, texts, and tooltips may refresh in place.
 fn signature(st: &SetState, vis: &[(Item, Vec<String>)]) -> String {
     let parts: Vec<String> = vis
         .iter()
@@ -124,10 +143,10 @@ fn signature(st: &SetState, vis: &[(Item, Vec<String>)]) -> String {
     parts.join("\u{2}")
 }
 fn differs(a: &Item, b: &Item) -> bool {
-    a.value != b.value || a.text != b.text || a.tip != b.tip
+    a.value != b.value || a.text != b.text || a.tip != b.tip || a.label != b.label
 }
 fn chars_for(width: f64, size: f64) -> usize {
-    10f64.max((width / (size * 0.52)).floor()) as usize
+    10f64.max((width / (size * 0.60)).floor()) as usize
 }
 fn text_color(f: &Item, dim: bool) -> [f64; 3] {
     if has(f.flags, 4) {
@@ -186,19 +205,26 @@ struct Ctx {
     dim: bool,
     held: Rc<Cell<bool>>,
     lit: Rc<dyn Fn(bool)>,
+    btns: Vec<BtnRef>,
 }
-/// Every control of a row lights the row's cell along with itself.
-fn join_row(ctx: &Ctx, b: &BtnRef, tip: &str) {
+fn tip_of(b: &BtnRef, f: &Item) {
+    *b.tip.borrow_mut() = tip_payload(f);
+}
+fn reg_btn(ctx: &mut Ctx, b: &BtnRef, f: &Item) {
+    tip_of(b, f);
+    ctx.btns.push(b.clone());
+}
+/// Every control of a row lights the row's cell along with itself and registers its tooltip for live refresh.
+fn join_row(ctx: &mut Ctx, b: &BtnRef, f: &Item) {
     let lit = ctx.lit.clone();
     *b.also.borrow_mut() = Some(Rc::new(move |h| lit(h)));
-    *b.tip.borrow_mut() = Some(tip.to_string());
+    reg_btn(ctx, b, f);
 }
-/// A row's cell, and under its controls a button of its own that is only pointed at: it lights the row and shows the
-/// tooltip.
+/// A row's cell, and under its controls a passive button that lights the row and shows the tooltip (including disabled rows).
 fn backing(m: &mut Menu, c: &Handle, ctx: &mut Ctx, f: &Item) {
     let (x, w, h) = (ctx.x, ctx.w, ctx.h);
     let col = if ctx.dim { k::GREY } else { k::NAVY };
-    let (rest, rest_edge) = (if ctx.dim { 0.02 } else { 0.18 }, 0.15);
+    let (rest, rest_edge) = (if ctx.dim { 0.025 } else { 0.18 }, if ctx.dim { 0.10 } else { 0.18 });
     let bg = k::round_fill(c, x, 0.0, w, h, col, rest, Some(4.0));
     let edge = k::cut_frame(&mut m.pool, c, x, 0.0, w, h, k::CYAN, rest_edge, Some(9.0), Some(1.0));
     let lit: Rc<dyn Fn(bool)> = Rc::new(move |hover| {
@@ -209,32 +235,30 @@ fn backing(m: &mut Menu, c: &Handle, ctx: &mut Ctx, f: &Item) {
     ctx.lit = lit.clone();
     let b = button(m, "set", &ctx.hh, x, 0.0, w, h, None, Some(Rc::new(move |h, _| lit(h))));
     b.passive.set(true);
-    *b.tip.borrow_mut() = Some(f.tip.clone());
+    reg_btn(ctx, &b, f);
 }
 fn label(c: &Handle, ctx: &Ctx, f: &Item, x: f64, w: f64) -> Handle {
     let n = 6f64.max((w / (FS_LABEL * 0.47)).floor()) as usize;
     k::text(c, x, 0.0, w, ctx.h, &k::clip(&f.label, n), FS_LABEL, if ctx.dim { k::GREY } else { k::TEXT }, "left", false)
 }
-fn tip_of(b: &BtnRef, f: &Item) {
-    *b.tip.borrow_mut() = Some(f.tip.clone());
-}
-/// A section of the page: a lit band with its title and a chevron; it folds what follows.
-fn kind_h(m: &mut Menu, c: &Handle, f: &Item, ctx: &Ctx) -> Option<Refresh> {
+/// A section of the page: a lit band with its title and a chevron; it folds what follows (until `E` or `M` or next `H`).
+fn kind_h(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> {
     let (x, w) = (ctx.x, ctx.w);
     let open = header_open(&m.setv, f);
-    let rest = if open { 0.26 } else { 0.14 };
-    let bg = k::round_fill(c, x, 14.0, w, 68.0, k::CYAN, rest, Some(R_CELL));
-    k::text(c, x + 28.0, 14.0, w - 140.0, 68.0, &k::upper(&f.label), 42.0, k::WHITE, "left", false);
-    let chev = chevron(c, x + w - 50.0, 48.0, 13.0, 6.0, if open { "down" } else { "right" }, k::CYAN, 1.0);
+    let rest = if open { 0.24 } else { 0.12 };
+    let bg = k::round_fill(c, x, 10.0, w, 62.0, k::CYAN, rest, Some(R_CELL));
+    k::rect(c, x + 2.0, 14.0, 6.0, 54.0, if open { k::YELLOW } else { k::CYAN }, 0.9);
+    k::text(c, x + 26.0, 10.0, w - 120.0, 62.0, &k::upper(&f.label), 36.0, k::WHITE, "left", false);
+    let chev = chevron(c, x + w - 46.0, 41.0, 12.0, 5.5, if open { "down" } else { "right" }, k::CYAN, 1.0);
     let id = f.id.clone();
     let b = button(
         m,
         "set",
         &ctx.hh,
         x,
-        14.0,
+        10.0,
         w,
-        68.0,
+        62.0,
         Some(Rc::new(move |m: &mut Menu, _| {
             m.setv.open.insert(id.clone(), !open);
             m.setv.rebuild_now = true;
@@ -245,16 +269,16 @@ fn kind_h(m: &mut Menu, c: &Handle, f: &Item, ctx: &Ctx) -> Option<Refresh> {
             k::tint(&chev, if hover { k::WHITE } else { k::CYAN }, None);
         })),
     );
-    tip_of(&b, f);
+    reg_btn(ctx, &b, f);
     None
 }
-/// Text: lines of the panel's own, in its colour.
-fn kind_t(m: &mut Menu, c: &Handle, f: &Item, lines: &[String], ctx: &Ctx) -> Option<Refresh> {
-    let t = k::text(c, ctx.x + 28.0, 2.0, ctx.w - 56.0, lines.len() as f64 * LINE, &lines.join("\n"), FS_TEXT, text_color(f, ctx.dim), "left", false);
+/// Text: status/info lines in their colour.
+fn kind_t(m: &mut Menu, c: &Handle, f: &Item, lines: &[String], ctx: &mut Ctx) -> Option<Refresh> {
+    let t = k::text(c, ctx.x + 24.0, 2.0, ctx.w - 48.0, lines.len() as f64 * LINE, &lines.join("\n"), FS_TEXT, text_color(f, ctx.dim), "left", false);
     if !f.tip.is_empty() {
         let b = button(m, "set", &ctx.hh, ctx.x, 0.0, ctx.w, ctx.h, None, None);
         b.passive.set(true);
-        tip_of(&b, f);
+        reg_btn(ctx, &b, f);
     }
     let dim = ctx.dim;
     Some(Rc::new(move |nf, lines| {
@@ -266,9 +290,9 @@ fn kind_t(m: &mut Menu, c: &Handle, f: &Item, lines: &[String], ctx: &Ctx) -> Op
 fn kind_c(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> {
     let (x, w, h) = (ctx.x, ctx.w, ctx.h);
     backing(m, c, ctx, f);
-    const TW: f64 = 150.0;
+    const TW: f64 = 144.0;
     let tx = x + w - TW - 16.0;
-    label(c, ctx, f, x + 28.0, tx - x - 48.0);
+    label(c, ctx, f, x + 24.0, tx - x - 40.0);
     let tbg = k::round_fill(c, tx, 12.0, TW, h - 24.0, k::CYAN, 0.1, Some((h - 24.0) / 2.0));
     let tedge = k::round_edge(c, tx, 12.0, TW, h - 24.0, k::CYAN, 0.6, Some((h - 24.0) / 2.0));
     let ttxt = k::text(c, tx, 12.0, TW, h - 24.0, "", FS_VALUE, k::CYAN, "center", false);
@@ -310,7 +334,7 @@ fn kind_c(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> 
                 lit(hv);
             })),
         );
-        tip_of(&b, f);
+        reg_btn(ctx, &b, f);
     }
     Some(Rc::new(move |nf, _| {
         st.set((nf.value != 0.0, st.get().1));
@@ -321,13 +345,13 @@ fn kind_c(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> 
 fn kind_s(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> {
     let (x, w, h) = (ctx.x, ctx.w, ctx.h);
     backing(m, c, ctx, f);
-    let (lw, vw, sb) = ((w * 0.36).floor(), 200.0, 80.0);
-    label(c, ctx, f, x + 28.0, lw - 28.0);
+    let (lw, vw, sb) = ((w * 0.38).floor(), 190.0, 74.0);
+    label(c, ctx, f, x + 24.0, lw - 24.0);
     let val = k::text(c, x + lw, 0.0, vw, h, &f.text, FS_VALUE, if ctx.dim { k::GREY } else { k::YELLOW }, "right", false);
-    let mx = x + lw + vw + 28.0;
+    let mx = x + lw + vw + 22.0;
     let px = x + w - sb - 12.0;
-    let sx = mx + sb + 46.0;
-    let sw = px - 46.0 - sx;
+    let sx = mx + sb + 38.0;
+    let sw = px - 38.0 - sx;
     let (lo, hi) = (f.min.min(f.max), f.min.max(f.max));
     let step = sd::step_of(f);
     let cur = Rc::new(Cell::new(f.value));
@@ -355,12 +379,12 @@ fn kind_s(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> 
         let b = step_button(m, c, "set", &ctx.hh, mx, 10.0, sb, h - 20.0, Err(false), true, Rc::new(move |m: &mut Menu, _| {
             s1(m, c1.get() - step, true);
         }));
-        join_row(ctx, &b, &f.tip);
+        join_row(ctx, &b, f);
         let (s1, c1) = (set.clone(), cur.clone());
         let b = step_button(m, c, "set", &ctx.hh, px, 10.0, sb, h - 20.0, Err(true), true, Rc::new(move |m: &mut Menu, _| {
             s1(m, c1.get() + step, true);
         }));
-        join_row(ctx, &b, &f.tip);
+        join_row(ctx, &b, f);
         let s1 = set.clone();
         let (held, id) = (ctx.held.clone(), f.id.clone());
         let b = slider(
@@ -384,7 +408,7 @@ fn kind_s(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> 
                 }
             })),
         );
-        join_row(ctx, &b, &f.tip);
+        join_row(ctx, &b, f);
         *sl.borrow_mut() = Some(b);
     }
     let held = ctx.held.clone();
@@ -405,11 +429,11 @@ fn kind_s(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> 
 fn kind_n(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> {
     let (x, w, h) = (ctx.x, ctx.w, ctx.h);
     backing(m, c, ctx, f);
-    let (sb, vw) = (80.0, 200.0);
+    let (sb, vw) = (74.0, 190.0);
     let px = x + w - sb - 12.0;
     let vx = px - 12.0 - vw;
     let mx = vx - 12.0 - sb;
-    label(c, ctx, f, x + 28.0, mx - x - 48.0);
+    label(c, ctx, f, x + 24.0, mx - x - 40.0);
     let step = if f.min != 0.0 { f.min } else { 1.0 };
     let cur = Rc::new(Cell::new(f.value));
     let val = k::text(c, vx, 0.0, vw, h, &f.text, FS_VALUE, if ctx.dim { k::GREY } else { k::YELLOW }, "center", false);
@@ -423,7 +447,7 @@ fn kind_n(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> 
         for (bx, sign, plus) in [(mx, -1.0, false), (px, 1.0, true)] {
             let (s1, c1) = (set.clone(), cur.clone());
             let b = step_button(m, c, "set", &ctx.hh, bx, 10.0, sb, h - 20.0, Err(plus), true, Rc::new(move |m: &mut Menu, _| s1(m, c1.get() + sign * step)));
-            join_row(ctx, &b, &f.tip);
+            join_row(ctx, &b, f);
         }
     }
     Some(Rc::new(move |nf, _| {
@@ -435,11 +459,11 @@ fn kind_n(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> 
 fn kind_o(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> {
     let (x, w, h) = (ctx.x, ctx.w, ctx.h);
     backing(m, c, ctx, f);
-    let (sb, ow) = (80.0, 460f64.min((w * 0.34).floor()));
+    let (sb, ow) = (74.0, 460f64.min((w * 0.35).floor()));
     let rx = x + w - sb - 12.0;
     let ox = rx - 10.0 - ow;
     let lx = ox - 10.0 - sb;
-    label(c, ctx, f, x + 28.0, lx - x - 48.0);
+    label(c, ctx, f, x + 24.0, lx - x - 40.0);
     let state = Rc::new(RefCell::new((sd::options(f), (f.value + 0.5).floor() as i64)));
     let col = if ctx.dim { k::GREY } else { k::CYAN };
     let obg = k::round_fill(c, ox, 10.0, ow, h - 20.0, col, 0.10, Some(R_CELL));
@@ -469,7 +493,7 @@ fn kind_o(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> 
     if !ctx.dim {
         let p1 = pick.clone();
         let b = step_button(m, c, "set", &ctx.hh, lx, 10.0, sb, h - 20.0, Ok("left"), true, Rc::new(move |m: &mut Menu, _| p1(m, -1)));
-        join_row(ctx, &b, &f.tip);
+        join_row(ctx, &b, f);
         let p2 = pick.clone();
         let b = button(
             m,
@@ -487,10 +511,10 @@ fn kind_o(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> 
                 ink::tint(&otxt, if hv { k::WHITE } else { k::YELLOW });
             })),
         );
-        join_row(ctx, &b, &f.tip);
+        join_row(ctx, &b, f);
         let p3 = pick.clone();
         let b = step_button(m, c, "set", &ctx.hh, rx, 10.0, sb, h - 20.0, Ok("right"), true, Rc::new(move |m: &mut Menu, _| p3(m, 1)));
-        join_row(ctx, &b, &f.tip);
+        join_row(ctx, &b, f);
     }
     Some(Rc::new(move |nf, _| {
         *state.borrow_mut() = (sd::options(nf), (nf.value + 0.5).floor() as i64);
@@ -498,10 +522,10 @@ fn kind_o(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> 
     }))
 }
 /// Tabs inside a page: one segment each, the chosen one yellow.
-fn kind_p(m: &mut Menu, c: &Handle, f: &Item, ctx: &Ctx) -> Option<Refresh> {
+fn kind_p(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> {
     let (x, w, h) = (ctx.x, ctx.w, ctx.h);
     let opts = sd::options(f);
-    let (n, gap) = (opts.len().max(1) as f64, 8.0);
+    let (n, gap) = (opts.len().max(1) as f64, 10.0);
     let tw = (w - (n - 1.0) * gap) / n;
     let sel = (f.value + 0.5).floor() as i64;
     for (i, name) in opts.iter().enumerate() {
@@ -510,7 +534,7 @@ fn kind_p(m: &mut Menu, c: &Handle, f: &Item, ctx: &Ctx) -> Option<Refresh> {
         let base = if ctx.dim { k::GREY } else if on { k::YELLOW } else { k::CYAN };
         let bg = k::round_fill(c, tx, 0.0, tw, h, base, if on { 0.30 } else { 0.08 }, Some(R_CELL));
         let edge = k::round_edge(c, tx, 0.0, tw, h, base, if on { 1.0 } else { 0.45 }, Some(R_CELL));
-        let txt = k::text(c, tx, 0.0, tw, h, &k::clip(name, 4f64.max((tw / (34.0 * 0.5)).floor()) as usize), 34.0, if on { k::WHITE } else if ctx.dim { k::GREY } else { k::TEXT }, "center", false);
+        let txt = k::text(c, tx, 0.0, tw, h, &k::clip(name, 4f64.max((tw / (32.0 * 0.5)).floor()) as usize), 32.0, if on { k::WHITE } else if ctx.dim { k::GREY } else { k::TEXT }, "center", false);
         if !ctx.dim && !on {
             let f2 = f.clone();
             let b = button(
@@ -529,13 +553,13 @@ fn kind_p(m: &mut Menu, c: &Handle, f: &Item, ctx: &Ctx) -> Option<Refresh> {
                     ink::tint(&txt, if hv { k::WHITE } else { k::TEXT });
                 })),
             );
-            tip_of(&b, f);
+            reg_btn(ctx, &b, f);
         }
     }
     None
 }
-/// A push button.
-fn kind_b(m: &mut Menu, c: &Handle, f: &Item, ctx: &Ctx) -> Option<Refresh> {
+/// A push button (disabled buttons still register a passive hover hitbox so tooltips show!).
+fn kind_b(m: &mut Menu, c: &Handle, f: &Item, ctx: &mut Ctx) -> Option<Refresh> {
     let (x, w, h) = (ctx.x, ctx.w, ctx.h);
     let bw = w.min(760.0);
     let col = if ctx.dim { k::GREY } else { k::CYAN };
@@ -545,7 +569,11 @@ fn kind_b(m: &mut Menu, c: &Handle, f: &Item, ctx: &Ctx) -> Option<Refresh> {
     if !ctx.dim {
         let f2 = f.clone();
         let b = button(m, "set", &ctx.hh, x, 0.0, bw, h, Some(Rc::new(move |m: &mut Menu, _| send(m, &f2, 1.0))), Some(push_paint(bg, edge, txt)));
-        tip_of(&b, f);
+        reg_btn(ctx, &b, f);
+    } else if !f.tip.is_empty() {
+        let b = button(m, "set", &ctx.hh, x, 0.0, bw, h, None, None);
+        b.passive.set(true);
+        reg_btn(ctx, &b, f);
     }
     None
 }
@@ -559,27 +587,29 @@ fn push_paint(bg: Handle, edge: Vec<Handle>, txt: Handle) -> Paint {
 }
 /// A progress bar.
 fn kind_g(c: &Handle, f: &Item, ctx: &Ctx) -> Option<Refresh> {
-    let (x, w) = (ctx.x + 28.0, ctx.w - 56.0);
+    let (x, w) = (ctx.x + 24.0, ctx.w - 48.0);
     k::round_fill(c, x, 10.0, w, 16.0, k::CYAN, 0.25, Some(8.0));
     let fill = k::round_fill(c, x, 10.0, w * f.value.clamp(0.0, 1.0), 16.0, k::YELLOW, 0.9, Some(8.0));
     Some(Rc::new(move |nf, _| k::round_size(&fill, w * nf.value.clamp(0.0, 1.0), 16.0, Some(8.0))))
 }
-/// A binding: the input in yellow, what it does after it.
-fn kind_k(c: &Handle, f: &Item, ctx: &Ctx) -> Option<Refresh> {
+/// A binding: the input in yellow, what it does after it (multi-line wrapped so long RU/EN descriptions never clip).
+fn kind_k(c: &Handle, f: &Item, lines: &[String], ctx: &Ctx) -> Option<Refresh> {
     let (x, w, h) = (ctx.x, ctx.w, ctx.h);
-    let iw = (w * 0.40).floor();
-    k::text(c, x + 28.0, 0.0, iw - 28.0, h, &k::clip(&f.label, ((iw - 28.0) / (34.0 * 0.5)).floor() as usize), 34.0, k::YELLOW, "left", false);
-    k::text(c, x + iw, 0.0, w - iw - 28.0, h, &k::clip(&f.text, ((w - iw - 28.0) / (34.0 * 0.5)).floor() as usize), 34.0, SOFT, "left", false);
-    k::rect(c, x + 28.0, h - 2.0, w - 56.0, 2.0, k::CYAN, 0.18);
+    let iw = (w * 0.36).floor();
+    let label_max = 8f64.max(((iw - 28.0) / (26.0 * 0.60)).floor()) as usize;
+    k::text(c, x + 24.0, 0.0, iw - 28.0, h, &k::clip(&f.label, label_max), 26.0, k::YELLOW, "left", false);
+    let body = if lines.is_empty() { f.text.clone() } else { lines.join("\n") };
+    k::text(c, x + iw, 0.0, w - iw - 24.0, h, &body, 26.0, SOFT, "left", false);
+    k::rect(c, x + 24.0, h - 2.0, w - 48.0, 2.0, k::CYAN, 0.18);
     None
 }
 fn height_of(f: &Item, lines: &[String]) -> f64 {
     match f.kind.as_str() {
-        "H" => 96.0,
+        "H" => 80.0,
         "T" => lines.len() as f64 * LINE + 14.0,
-        "X" => 26.0,
-        "G" => 46.0,
-        "K" => 56.0,
+        "X" => 22.0,
+        "G" => 44.0,
+        "K" => (lines.len().max(1) as f64 * 32.0 + 22.0).max(54.0),
         _ => RH,
     }
 }
@@ -589,27 +619,38 @@ fn build_item(m: &mut Menu, c: &Handle, it: &RowCtx, slot: &SlotRef) {
         (s.f.clone(), s.lines.clone(), s.held.clone())
     };
     let x = f.indent * INDENT;
-    let mut ctx = Ctx { hh: At { ox: it.vx, oy: it.y, view: Some(it.view.clone()) }, x, w: it.cw - x, h: it.h - if f.kind == "H" { 0.0 } else { GAP }, dim: has(f.flags, 16), held, lit: Rc::new(|_| {}) };
+    let mut ctx = Ctx {
+        hh: At { ox: it.vx, oy: it.y, view: Some(it.view.clone()) },
+        x,
+        w: it.cw - x,
+        h: it.h - if f.kind == "H" { 0.0 } else { GAP },
+        dim: has(f.flags, 16),
+        held,
+        lit: Rc::new(|_| {}),
+        btns: Vec::new(),
+    };
     let refresh = match f.kind.as_str() {
-        "H" => kind_h(m, c, &f, &ctx),
-        "T" => kind_t(m, c, &f, &lines, &ctx),
+        "H" => kind_h(m, c, &f, &mut ctx),
+        "T" => kind_t(m, c, &f, &lines, &mut ctx),
         "C" => kind_c(m, c, &f, &mut ctx),
         "S" | "I" => kind_s(m, c, &f, &mut ctx),
         "N" => kind_n(m, c, &f, &mut ctx),
         "O" => kind_o(m, c, &f, &mut ctx),
-        "P" => kind_p(m, c, &f, &ctx),
-        "B" => kind_b(m, c, &f, &ctx),
+        "P" => kind_p(m, c, &f, &mut ctx),
+        "B" => kind_b(m, c, &f, &mut ctx),
         "G" => kind_g(c, &f, &ctx),
-        "K" => kind_k(c, &f, &ctx),
+        "K" => kind_k(c, &f, &lines, &ctx),
         "X" => {
             k::rect(c, ctx.x + 20.0, 6.0, ctx.w - 40.0, 2.0, k::CYAN, 0.35);
             None
         }
         _ => None,
     };
-    slot.borrow_mut().refresh = refresh;
+    let mut s = slot.borrow_mut();
+    s.btns = ctx.btns;
+    s.refresh = refresh;
 }
-/// The page's leading push buttons, small, right-aligned on the header's line.
+/// Top-right header actions for any page-leading push buttons (`Recenter HMD (F7)`).
 fn draw_head(m: &mut Menu, lead: &[Item]) {
     let head = m.setv.head.clone();
     if head.is_null() {
@@ -617,13 +658,14 @@ fn draw_head(m: &mut Menu, lead: &[Item]) {
     }
     ink::remove_all(&head);
     clear_buttons(m, "sethead");
-    let mut x1 = m.setv.w - 76.0;
+    let mut x1 = m.setv.w - PAD;
     let hh = at(m.setv.sx, m.setv.sy);
-    for f in lead.iter().rev() {
+    let y = ((HEAD - HEAD_BH) / 2.0).floor() + 2.0;
+
+    for (idx, f) in lead.iter().rev().enumerate() {
         let label = k::upper(&f.label);
-        let bw = (label.chars().count() as f64 * HEAD_FS * 0.55).floor() + 44.0;
+        let bw = (label.chars().count() as f64 * HEAD_FS * 0.55).floor() + 48.0;
         let x = x1 - bw;
-        let y = ((HEAD - HEAD_BH) / 2.0).floor() + 2.0;
         let dim = has(f.flags, 16);
         let col = if dim { k::GREY } else { k::CYAN };
         let bg = k::round_fill(&head, x, y, bw, HEAD_BH, col, if dim { 0.04 } else { 0.14 }, Some(HEAD_BH / 2.0));
@@ -632,95 +674,180 @@ fn draw_head(m: &mut Menu, lead: &[Item]) {
         if !dim {
             let f2 = f.clone();
             let b = button(m, "sethead", &hh, x, y, bw, HEAD_BH, Some(Rc::new(move |m: &mut Menu, _| send(m, &f2, 1.0))), Some(push_paint(bg, edge, txt)));
+            *b.key.borrow_mut() = Some(format!("setHead{idx}"));
+            tip_of(&b, f);
+        } else if !f.tip.is_empty() {
+            let b = button(m, "sethead", &hh, x, y, bw, HEAD_BH, None, None);
+            b.passive.set(true);
             tip_of(&b, f);
         }
         x1 = x - 14.0;
     }
 }
+/// Hoisted full-width sub-tab strip (`P`, e.g., `GENERAL | DRIVING | BINDINGS` on `CONTROLS`).
+fn draw_sub_tabs(m: &mut Menu, sub: Option<&Item>) {
+    let host = m.setv.sub_host.clone();
+    if host.is_null() {
+        return;
+    }
+    ink::remove_all(&host);
+    clear_buttons(m, "setsub");
+    let Some(f) = sub else { return };
+    let opts = sd::options(f);
+    let (n, gap) = (opts.len().max(1) as f64, 12.0);
+    let w = m.setv.w - 2.0 * PAD;
+    let tw = (w - (n - 1.0) * gap) / n;
+    let sel = (f.value + 0.5).floor() as i64;
+    let dim = has(f.flags, 16);
+    let hh = at(m.setv.sx, m.setv.sy);
+    for (i, name) in opts.iter().enumerate() {
+        let tx = PAD + i as f64 * (tw + gap);
+        let on = sel == i as i64;
+        let base = if dim { k::GREY } else if on { k::YELLOW } else { k::CYAN };
+        let bg = k::round_fill(&host, tx, SUB_Y, tw, SUB_H, base, if on { 0.28 } else { 0.08 }, Some(R_CELL));
+        let edge = k::round_edge(&host, tx, SUB_Y, tw, SUB_H, base, if on { 1.0 } else { 0.45 }, Some(R_CELL));
+        let txt = k::text(&host, tx, SUB_Y, tw, SUB_H, &k::clip(&k::upper(name), 4f64.max((tw / (30.0 * 0.52)).floor()) as usize), 30.0, if on { k::WHITE } else if dim { k::GREY } else { k::TEXT }, "center", false);
+        if !dim && !on {
+            let f2 = f.clone();
+            let b = button(
+                m,
+                "setsub",
+                &hh,
+                tx,
+                SUB_Y,
+                tw,
+                SUB_H,
+                Some(Rc::new(move |m: &mut Menu, _| send(m, &f2, i as f64))),
+                Some(Rc::new(move |hv, _| {
+                    ink::tint(&bg, if hv { k::YELLOW } else { k::CYAN });
+                    ink::opacity(&bg, if hv { 0.28 } else { 0.08 });
+                    k::tint(&edge, if hv { k::YELLOW } else { k::CYAN }, Some(if hv { 1.0 } else { 0.45 }));
+                    ink::tint(&txt, if hv { k::WHITE } else { k::TEXT });
+                })),
+            );
+            *b.key.borrow_mut() = Some(format!("setSub{i}"));
+            tip_of(&b, f);
+        }
+    }
+}
 
-// ---------------------------------------------------------------- the list
+// ---------------------------------------------------------------- the single-column list
 fn repaint(m: &Menu, list: &[BtnRef]) {
     for b in list {
         let hov = m.hovered.iter().any(|h| Rc::ptr_eq(h, b));
         b.repaint(hov);
     }
 }
-/// A hand pressing, dragging or scrolling in the list: it holds the list's widgets.
+/// A hand pressing, dragging or scrolling in the settings list.
 fn busy(m: &Menu) -> bool {
-    let Some(v) = m.setv.view.as_ref() else { return false };
-    m.hands.iter().any(|p| {
-        p.pend.as_ref().is_some_and(|g| Rc::ptr_eq(&g.view, v)) || p.scroll.as_ref().is_some_and(|s| Rc::ptr_eq(&s.0, v)) || p.drag.as_ref().and_then(|b| b.view.as_ref()).is_some_and(|bv| Rc::ptr_eq(bv, v))
+    m.setv.view.as_ref().is_some_and(|v| {
+        m.hands.iter().any(|p| {
+            p.pend.as_ref().is_some_and(|g| Rc::ptr_eq(&g.view, v))
+                || p.scroll.as_ref().is_some_and(|s| Rc::ptr_eq(&s.0, v))
+                || p.drag.as_ref().and_then(|b| b.view.as_ref()).is_some_and(|bv| Rc::ptr_eq(bv, v))
+        })
     })
 }
-fn rebuild(m: &mut Menu, vis: Vec<(Item, Vec<String>)>) {
+fn save_offsets(m: &mut Menu) {
+    if let Some(v) = &m.setv.view {
+        let off = v.borrow().offset;
+        m.setv.offsets.insert(m.setv.page, off);
+    }
+}
+fn rebuild(m: &mut Menu, items: Vec<(Item, Vec<String>)>, has_sub: bool) {
     if m.setv.host.is_null() {
         return;
     }
     let st = &m.setv;
+    let saved = st.offsets.get(&st.page).copied().unwrap_or(0.0);
     let offset = match (&st.view, st.view_page == Some(st.page)) {
         (Some(old), true) => old.borrow().offset,
-        _ => st.offsets.get(&st.page).copied().unwrap_or(0.0),
+        _ => saved,
     };
     if let Some(old) = m.setv.view.take() {
         drop_view(m, &old);
     }
+    *m.setv.current.borrow_mut() = None;
+    m.views.retain(|(k0, _)| k0 != "set");
     let host = m.setv.host.clone();
     ink::remove_all(&host);
+
     let (sx, sy, w) = (m.setv.sx, m.setv.sy, m.setv.w);
-    let mut v = View::new(&host, PAD, VIEW_Y, sx + PAD, sy + VIEW_Y, w - 2.0 * PAD, VIEW_H, Style { track: k::CYAN, thumb: k::CYAN, held: k::YELLOW });
-    let mut slots = Vec::new();
+    let view_y = if has_sub { VIEW_Y_SUB } else { VIEW_Y_PLAIN };
+    let view_h = DOWN_Y - 8.0 - view_y;
+    let col_w = w - 2.0 * PAD;
+    let empty = items.is_empty();
+
+    let mut all_slots = Vec::new();
+    let mut v = View::new(&host, PAD, view_y, sx + PAD, sy + view_y, col_w, view_h, Style { track: k::CYAN, thumb: k::CYAN, held: k::YELLOW });
+    v.enable_mask();
     let mut builds: Vec<RowBuild> = Vec::new();
-    let empty = vis.is_empty();
-    for (f, lines) in vis {
+    for (f, lines) in items {
         v.add(height_of(&f, &lines));
-        let slot: SlotRef = Rc::new(RefCell::new(Slot { f, lines, held: Rc::new(Cell::new(false)), refresh: None }));
+        let slot: SlotRef = Rc::new(RefCell::new(Slot { f, lines, held: Rc::new(Cell::new(false)), btns: Vec::new(), refresh: None }));
         let s2 = slot.clone();
         builds.push(Rc::new(move |m: &mut Menu, c: &Handle, it: RowCtx| build_item(m, c, &it, &s2)));
-        slots.push(slot);
-    }
-    if empty && m.setv.cur.is_some() {
-        let e = m.tx("empty");
-        k::text(&host, PAD + 34.0, VIEW_Y, w - 2.0 * PAD - 68.0, 100.0, &e, 40.0, k::GREY, "left", false);
+        all_slots.push(slot);
     }
     v.scroll_to(offset);
     let vr: ViewRef = Rc::new(RefCell::new(v));
-    m.setv.slots = slots;
     m.setv.view = Some(vr.clone());
     *m.setv.current.borrow_mut() = Some(vr.clone());
-    m.setv.view_page = Some(m.setv.page);
     let arrows = m.setv.arrows.clone();
-    m.views.retain(|(k0, _)| k0 != "set");
     m.views.push(("set".into(), MView { v: vr, builds, section: m.section.clone(), arrows: arrows.clone(), first: true, last_offset: f64::NAN }));
     update_view(m, "set", 0.0, 0);
     repaint(m, &arrows);
+
+    if empty && m.setv.cur.is_some() {
+        let e = m.tx("empty");
+        k::text(&host, PAD + 34.0, view_y, w - 2.0 * PAD - 68.0, 100.0, &e, 38.0, k::GREY, "left", false);
+    }
+    m.setv.slots = all_slots;
+    m.setv.view_page = Some(m.setv.page);
 }
-/// Draws a recording: in place when it has the rows already drawn, else as a new list. False when the list could not
-/// be drawn again yet (a hand is in it).
+/// Draws a recording: refreshes values/texts/tooltips in place when rows match, else rebuilds the list.
 fn show(m: &mut Menu, pg: PageRec, force: bool, anyway: bool) -> bool {
-    let cw = m.setv.w - 2.0 * PAD - 18.0;
-    let (lead, rest) = leading(&pg.items);
+    let (lead, sub, rest) = peel_chrome(&pg.items);
     let st = &m.setv;
-    let vis: Vec<(Item, Vec<String>)> = sd::visible(&rest, &|f| header_open(st, f))
+    let vis_refs = sd::visible(&rest, &|f| header_open(st, f));
+    let raw_items = collect_items(&vis_refs);
+    let col_w = m.setv.w - 2.0 * PAD - 18.0;
+    let items: Vec<(Item, Vec<String>)> = raw_items
         .into_iter()
         .map(|f| {
-            let lines = if f.kind == "T" { sd::wrap(&f.text, chars_for(cw - f.indent * INDENT - 56.0, FS_TEXT)) } else { Vec::new() };
-            (f.clone(), lines)
+            let lines = if f.kind == "T" {
+                sd::wrap(&f.text, chars_for(col_w - f.indent * INDENT - 48.0, FS_TEXT))
+            } else if f.kind == "K" {
+                let kw = col_w - f.indent * INDENT;
+                let iw = (kw * 0.36).floor();
+                sd::wrap(&f.text, chars_for(kw - iw - 28.0, 26.0))
+            } else {
+                Vec::new()
+            };
+            (f, lines)
         })
         .collect();
     let lead_vis: Vec<(Item, Vec<String>)> = lead.iter().map(|f| (f.clone(), Vec::new())).collect();
-    let sig = format!("{}\u{3}{}", signature(st, &vis), signature(st, &lead_vis));
+    let sub_vis: Vec<(Item, Vec<String>)> = sub.iter().map(|f| (f.clone(), Vec::new())).collect();
+    let sig = format!(
+        "{}\u{3}{}\u{3}{}",
+        signature(st, &items),
+        signature(st, &lead_vis),
+        signature(st, &sub_vis),
+    );
     if force || m.setv.view.is_none() || m.setv.sig.as_deref() != Some(sig.as_str()) {
         if busy(m) && !anyway {
             return false;
         }
         (m.setv.cur, m.setv.sig) = (Some(pg), Some(sig));
         draw_head(m, &lead);
-        rebuild(m, vis);
+        draw_sub_tabs(m, sub.as_ref());
+        rebuild(m, items, sub.is_some());
         return true;
     }
     m.setv.cur = Some(pg);
     let now = m.time;
-    for (i, (f, lines)) in vis.into_iter().enumerate() {
+    for (i, (f, lines)) in items.into_iter().enumerate() {
         let Some(slot) = m.setv.slots.get(i).cloned() else { continue };
         let (changed, held) = {
             let s = slot.borrow();
@@ -731,11 +858,15 @@ fn show(m: &mut Menu, pg: PageRec, force: bool, anyway: bool) -> bool {
         }
         let quiet = held || m.setv.queued.contains_key(&f.id) || m.setv.sent.get(&f.id).is_some_and(|t| now - t < 0.4);
         if !quiet {
-            let refresh = {
+            let (refresh, btns) = {
                 let mut s = slot.borrow_mut();
                 (s.f, s.lines) = (f.clone(), lines.clone());
-                s.refresh.clone()
+                (s.refresh.clone(), s.btns.clone())
             };
+            let payload = tip_payload(&f);
+            for b in &btns {
+                *b.tip.borrow_mut() = payload.clone();
+            }
             if let Some(r) = refresh {
                 r(&f, &lines);
             }
@@ -751,7 +882,11 @@ fn load_page(m: &mut Menu) {
             m.setv.str_ = s;
             show(m, pg, true, true);
         }
-        None => rebuild(m, Vec::new()),
+        None => {
+            draw_head(m, &[]);
+            draw_sub_tabs(m, None);
+            rebuild(m, Vec::new(), false);
+        }
     }
 }
 fn set_page(m: &mut Menu, i: i32) {
@@ -759,10 +894,7 @@ fn set_page(m: &mut Menu, i: i32) {
         return;
     }
     flush_all(m);
-    if let Some(v) = &m.setv.view {
-        let off = v.borrow().offset;
-        m.setv.offsets.insert(m.setv.page, off);
-    }
+    save_offsets(m);
     m.setv.page = i;
     (m.setv.str_, m.setv.sig, m.setv.cur) = (None, None, None);
     PAGE.with(|pc| pc.set(i));
@@ -773,57 +905,83 @@ fn set_page(m: &mut Menu, i: i32) {
 }
 
 // ---------------------------------------------------------------- driven by the menu
-/// The panel, in canvas p whose top-left is (sx, sy) on the screen, w wide.
+/// The compact single-column settings panel, in canvas `p` whose top-left is `(sx, sy)`, `w` wide.
 pub(super) fn build(m: &mut Menu, p: &Handle, sx: f64, sy: f64, w: f64) {
     {
         let st = &mut m.setv;
-        (st.panel, st.host, st.sx, st.sy, st.w) = (false, Handle::null(), sx, sy, w);
+        if st.page < 0 || st.page >= sd::PAGES.len() as i32 {
+            st.page = 0;
+        }
+        (st.panel, st.host, st.sub_host, st.sx, st.sy, st.w) = (false, Handle::null(), Handle::null(), sx, sy, w);
         (st.view, st.view_page, st.sig, st.str_, st.cur, st.tip) = (None, None, None, None, None, None);
         st.slots.clear();
         st.head = Handle::null();
+        st.info_title = Handle::null();
+        st.info = Handle::null();
         *st.current.borrow_mut() = None;
     }
     glass(m, p, w, PANEL_H, Some((sx, sy)));
     let title = m.tx("settings");
     header(p, w, &title);
     m.setv.head = ink::canvas(p, 0.0, 0.0, w, HEAD);
+
+    // 2 clean rows × 5 tabs across the compact width (`292 px` per tab -> fits every language cleanly).
     let n = sd::PAGES.len();
-    let tw = (w - 2.0 * PAD - (n as f64 - 1.0) * TAB_GAP) / n as f64;
     PAGE.with(|pc| pc.set(m.setv.page));
-    let mut tabs = Vec::new();
-    for i in 1..=n {
-        let x = PAD + (i as f64 - 1.0) * (tw + TAB_GAP);
-        let bg = k::round_fill(p, x, TAB_Y, tw, TAB_H, k::ICE, 0.04, Some(TAB_H / 2.0));
-        let edge = k::round_edge(p, x, TAB_Y, tw, TAB_H, k::ICE, 0.0, Some(TAB_H / 2.0));
-        let under = k::rect(p, x + 12.0, TAB_Y + TAB_H - 10.0, tw - 24.0, 4.0, k::YELLOW, 0.0);
-        let txt = k::text(p, x, TAB_Y, tw, TAB_H, &sd::page_name(i), 34.0, k::TEXT, "center", false);
-        let page = i as i32 - 1;
-        // the selection is read from the page shown (PAGE), the tabs repainted when it changes
+    let mut tabs = Vec::with_capacity(n);
+    for idx in 0..n {
+        let row = idx / TAB_COLS;
+        let col = idx % TAB_COLS;
+        let row_len = (n - row * TAB_COLS).min(TAB_COLS);
+        let tw = ((w - 2.0 * PAD - (row_len as f64 - 1.0) * TAB_GAP) / row_len as f64).floor();
+        let x = PAD + col as f64 * (tw + TAB_GAP);
+        let y = TAB_Y + row as f64 * (TAB_H + TAB_ROW_GAP);
+        let bg = k::round_fill(p, x, y, tw, TAB_H, k::ICE, 0.05, Some(TAB_H / 2.0));
+        let edge = k::round_edge(p, x, y, tw, TAB_H, k::ICE, 0.0, Some(TAB_H / 2.0));
+        let under = k::rect(p, x + 16.0, y + TAB_H - 7.0, tw - 32.0, 4.0, k::YELLOW, 0.0);
+        let name = sd::page_name(idx + 1);
+        let max_c = 6f64.max(((tw - 20.0) / (28.0 * 0.52)).floor()) as usize;
+        let txt = k::text(p, x + 6.0, y, tw - 12.0, TAB_H, &k::clip(&name, max_c), 28.0, k::TEXT, "center", false);
+        let page = idx as i32;
         let paint: Paint = Rc::new(move |hover, _| {
             let sel = PAGE.with(|pc| pc.get()) == page;
             let lit = if hover || sel { Some(k::YELLOW) } else { None };
             ink::tint(&bg, lit.unwrap_or(k::ICE));
-            ink::opacity(&bg, if hover { 0.30 } else if sel { 0.22 } else { 0.04 });
-            k::tint(&edge, lit.unwrap_or(k::ICE), Some(if lit.is_some() { 1.0 } else { 0.0 }));
+            ink::opacity(&bg, if hover { 0.30 } else if sel { 0.22 } else { 0.05 });
+            k::tint(&edge, lit.unwrap_or(k::ICE), Some(if lit.is_some() { 1.0 } else { 0.14 }));
             ink::opacity(&under, if sel { 1.0 } else { 0.0 });
             ink::tint(&txt, if hover { k::WHITE } else if sel { k::YELLOW } else { k::TEXT });
         });
-        tabs.push(button(m, "set", &at(sx, sy), x, TAB_Y, tw, TAB_H, Some(Rc::new(move |m: &mut Menu, _| set_page(m, page))), Some(paint)));
+        let b = button(m, "set", &at(sx, sy), x, y, tw, TAB_H, Some(Rc::new(move |m: &mut Menu, _| set_page(m, page))), Some(paint));
+        *b.key.borrow_mut() = Some(format!("setTab{page}"));
+        tabs.push(b);
     }
     m.setv.tabs = tabs;
     let tabs = m.setv.tabs.clone();
     repaint(m, &tabs);
+
+    // Single-column Up / Down scroll arrow bars.
+    let col_w = w - 2.0 * PAD;
+    let aw = (col_w - 12.0) / 2.0;
     let cur = m.setv.current.clone();
     let current: Rc<dyn Fn() -> Option<ViewRef>> = Rc::new(move || cur.borrow().clone());
-    let aw = (w - 2.0 * PAD - 14.0) / 2.0;
     m.setv.arrows = vec![
         arrow_bar_of(m, p, "set", &at(sx, sy), PAD, DOWN_Y, aw, ARROW_H, true, current.clone()),
-        arrow_bar_of(m, p, "set", &at(sx, sy), (w + 14.0) / 2.0, DOWN_Y, aw, ARROW_H, false, current),
+        arrow_bar_of(m, p, "set", &at(sx, sy), PAD + aw + 12.0, DOWN_Y, aw, ARROW_H, false, current),
     ];
+
+    m.setv.sub_host = ink::canvas(p, 0.0, 0.0, w, VIEW_Y_SUB);
     m.setv.host = ink::canvas(p, 0.0, 0.0, w, PANEL_H);
-    k::round_fill(p, PAD, INFO_Y, w - 2.0 * PAD, INFO_H, k::ICE, 0.04, Some(R_CELL));
+
+    // Full-width bottom hint panel (shows hovered setting name + up to 3 lines wrapped cleanly).
+    k::round_fill(p, PAD, INFO_Y, w - 2.0 * PAD, INFO_H, k::ICE, 0.06, Some(R_CELL));
+    k::round_edge(p, PAD, INFO_Y, w - 2.0 * PAD, INFO_H, k::CYAN, 0.35, Some(R_CELL));
+    m.setv.info_title = k::text(p, PAD + 28.0, INFO_Y + 8.0, w - 2.0 * PAD - 56.0, 34.0, "", FS_INFO_TITLE, k::CYAN, "left", false);
     let hint = m.tx("hint");
-    m.setv.info = k::text(p, PAD + 28.0, INFO_Y + 8.0, w - 2.0 * PAD - 56.0, INFO_H - 16.0, &hint, FS_INFO, k::GREY, "left", false);
+    m.setv.info = k::text(p, PAD + 28.0, INFO_Y + 46.0, w - 2.0 * PAD - 56.0, INFO_H - 52.0, &hint, FS_INFO, k::GREY, "left", false);
+    ink::v2(&m.setv.info, "SetAnchorPoint", 0.0, 0.0);
+    ink::move_to(&m.setv.info, PAD + 28.0, INFO_Y + 48.0);
+
     m.setv.panel = true;
     m.setv.poll_at = 0.0;
     load_page(m);
@@ -832,15 +990,13 @@ thread_local! {
     /// The page shown, for the tabs' paint (they are repainted when it changes).
     static PAGE: Cell<i32> = const { Cell::new(0) };
 }
-/// The panel is going (another section, a redraw, the menu closing): what a slider still holds goes out.
+/// The panel is going (another section, a redraw, the menu closing): flush pending sliders & save scroll offsets.
 pub(super) fn leave(m: &mut Menu) {
     flush_all(m);
-    if let Some(v) = &m.setv.view {
-        let off = v.borrow().offset;
-        m.setv.offsets.insert(m.setv.page, off);
-    }
+    save_offsets(m);
     let st = &mut m.setv;
-    (st.panel, st.host, st.view, st.info, st.head) = (false, Handle::null(), None, Handle::null(), Handle::null());
+    (st.panel, st.host, st.sub_host, st.view, st.info_title, st.info, st.head) =
+        (false, Handle::null(), Handle::null(), None, Handle::null(), Handle::null(), Handle::null());
     st.tabs.clear();
     st.arrows.clear();
     st.slots.clear();
@@ -903,7 +1059,7 @@ fn flatten(tip: &str) -> String {
     }
     out
 }
-/// The tooltip of what a pointer is on, in the box under the list.
+/// The tooltip of what a pointer is on, in the full-width bottom hint box.
 pub(super) fn hover(m: &mut Menu, hovered: &[BtnRef]) {
     if m.setv.info.is_null() {
         return;
@@ -921,13 +1077,30 @@ pub(super) fn hover(m: &mut Menu, hovered: &[BtnRef]) {
         return;
     }
     m.setv.tip = tip.clone();
-    let mut lines = vec![m.tx("hint")];
-    if let Some(t) = &tip {
-        lines = sd::wrap(&flatten(t), chars_for(m.setv.w - 2.0 * PAD - 56.0, FS_INFO));
+    if let Some(raw) = &tip {
+        let (title, body) = match raw.split_once('\u{1f}') {
+            Some((t, b)) => (t, b),
+            None => ("", raw.as_str()),
+        };
+        let page_name = sd::page_name((m.setv.page + 1) as usize);
+        let crumb = if title.is_empty() {
+            page_name
+        } else {
+            format!("{page_name}  —  {title}")
+        };
+        ink::set_text(&m.setv.info_title, &k::clip(&crumb, 110));
+        // REDengine's inkTextWidget truncates any single line past ~1450 px with '...'; cap at 94 chars so
+        // 1-3 lines wrap cleanly with zero single-line overflow and comfortable VR reading width.
+        let max_chars = chars_for(m.setv.w - 2.0 * PAD - 56.0, FS_INFO).min(94);
+        let mut lines = sd::wrap(&flatten(body), max_chars);
         if lines.len() > 3 {
             lines = vec![lines[0].clone(), lines[1].clone(), format!("{} …", lines[2])];
         }
+        ink::set_text(&m.setv.info, &lines.join("\n"));
+        ink::tint(&m.setv.info, SOFT);
+    } else {
+        ink::set_text(&m.setv.info_title, "");
+        ink::set_text(&m.setv.info, &m.tx("hint"));
+        ink::tint(&m.setv.info, k::GREY);
     }
-    ink::set_text(&m.setv.info, &lines.join("\n"));
-    ink::tint(&m.setv.info, if tip.is_some() { SOFT } else { k::GREY });
 }

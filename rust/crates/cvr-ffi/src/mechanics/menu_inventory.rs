@@ -54,6 +54,8 @@ fn tr(ru: &str, en: &str) -> String {
 fn label(area: &str) -> String {
     let (ru, en) = match area {
         "Weapon" => ("ОРУЖИЕ", "WEAPONS"),
+        "Consumable" => return k::upper(&gloc("Gameplay-RPG-Items-Categories-Consumable", "Лечение", "Healing")),
+        "QuickSlot" => return k::upper(&gloc("Gameplay-RPG-Items-Categories-Gadget", "Боевой гаджет", "Combat Gadget")),
         "Head" => ("ГОЛОВА", "HEAD"),
         "Face" => ("ЛИЦО", "FACE"),
         "OuterChest" => ("ВЕРХНЯЯ ОДЕЖДА", "OUTER TORSO"),
@@ -64,6 +66,22 @@ fn label(area: &str) -> String {
         _ => return area.to_string(),
     };
     tr(ru, en)
+}
+/// Native shadow silhouette for an empty Quick Access slot (matching Cyberpunk's flat inventory).
+fn quick_shadow(p: &Handle, x: f64, y: f64, w: f64, h: f64, area: &str) {
+    let (tdb_name, fallback_part) = if area == "Consumable" {
+        ("UIIcon.ItemShadow_Consumable", "consumable")
+    } else {
+        ("UIIcon.ItemShadow_Grenade", "granade")
+    };
+    let s = (w.min(h) * 0.50).clamp(56.0, 120.0);
+    let (ix, iy) = (x + (w - s) * 0.5, y + (h - s) * 0.44);
+    if let Some(icon) = gd::image(tdb(tdb_name)) {
+        k::image_raw(p, ix, iy, s, s, icon.atlas, icon.part, Some(k::CYAN), 0.35);
+    } else {
+        k::image(p, ix, iy, s, s, r"base\gameplay\gui\fullscreen\inventory\shadow_icons.inkatlas", fallback_part, Some(k::CYAN), 0.35);
+    }
+    k::text(p, x + 12.0, y + h - 46.0, w - 24.0, 36.0, "+", 28.0, k::GREY, "center", false);
 }
 /// The game's own word where it has one.
 fn gloc(key: &str, ru: &str, en: &str) -> String {
@@ -112,7 +130,8 @@ pub(super) struct InvS {
     pub sort: Option<String>,
     pub sort_popup: Option<SortPopup>,
     pub wardrobe: bool,
-    pub wardrobe_delete: Option<String>,
+    pub wardrobe_delete: Option<u64>,
+    pub wardrobe_target: Option<u64>,
     pub backpack: bool,
     pub disarm: Option<String>,
 }
@@ -272,6 +291,10 @@ pub(super) fn tile(m: &mut Menu, p: &Handle, hh: &At, x: f64, y: f64, w: f64, h:
                         k::image_raw(p, x + w - 14.0 - na * 34.0 + i as f64 * 34.0, y + h - 31.0, 30.0, 28.0, icon.atlas, icon.part, Some(if on { k::CYAN } else { k::RED }), if on { 1.0 } else { 0.5 });
                     }
                 }
+            } else if idt::has_quick_charges(it.ty) {
+                let q = it.quantity.max(0.0).floor();
+                let qcol = if q > 0.0 { k::CYAN } else { k::RED };
+                k::text(p, x + 16.0, y + 8.0, 64.0, 34.0, &gd::fmt_g(q), 26.0, qcol, "left", false);
             } else if it.iconic {
                 k::text(p, x + 17.0, y + 5.0, 32.0, 34.0, "◆", 25.0, k::YELLOW, "center", false);
             }
@@ -462,11 +485,6 @@ pub(super) fn draw(m: &mut Menu, p: &Handle, _p2: &Handle) {
     ensure(m);
     NOW.with(|c| c.set(m.time));
     glass(m, p, W, 1305.0, Some((P1X, P1Y)));
-    if m.gp.inv.s.wardrobe && idt::wd_available() {
-        m.gp.inv.comparison = None;
-        return wardrobe(m, p);
-    }
-    m.gp.inv.s.wardrobe = false;
     {
         let inv = &mut m.gp.inv;
         inv.tip_host = Handle::null();
@@ -477,6 +495,11 @@ pub(super) fn draw(m: &mut Menu, p: &Handle, _p2: &Handle) {
         (inv.tip_block, inv.tip_plates) = (None, None);
         inv.by_key.clear();
     }
+    if m.gp.inv.s.wardrobe && idt::wd_available() {
+        m.gp.inv.comparison = None;
+        return wardrobe(m, p, P1X, false);
+    }
+    m.gp.inv.s.wardrobe = false;
     if m.gp.inv.s.backpack {
         m.gp.inv.comparison = None;
         iv::preview_release(m);
@@ -555,6 +578,39 @@ fn main_page(m: &mut Menu, p: &Handle, origin: &At, hol: bool) {
             k::text(p, 344.0, 170.0 + f64::from(slot) * 222.0, 40.0, 34.0, &tr("Л", "L"), 27.0, k::CYAN, "left", false);
         }
     }
+    // QUICK ACCESS (Healing consumable + Combat gadget) directly below Weapons, matching flat Inventory.
+    k::text(p, 24.0, 842.0, 454.0, 42.0, &tr("БЫСТРЫЙ ДОСТУП", "QUICK ACCESS"), 32.0, k::WHITE, "left", false);
+    for (i, (area, key_id, sub_ru, sub_en)) in [
+        ("Consumable", "quickAccessConsumable", "ЛЕЧЕНИЕ", "HEALING"),
+        ("QuickSlot", "quickAccessGadget", "ГАДЖЕТ", "GADGET"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (qx, qy, qw, qh) = (24.0 + i as f64 * 234.0, 928.0, 220.0, 216.0);
+        k::text(p, qx, qy - 38.0, qw, 34.0, &tr(sub_ru, sub_en), 22.0, k::CYAN, "left", false);
+        let cur = idt::equipped(ctx(m), area, 0);
+        let hv = hover_tip(m, cur.as_ref());
+        let a = *area;
+        tile(
+            m,
+            p,
+            origin,
+            qx,
+            qy,
+            qw,
+            qh,
+            cur.as_ref(),
+            Some(""),
+            Rc::new(move |m: &mut Menu, _| choose(m, a, 0)),
+            false,
+            key_id,
+            hv,
+        );
+        if cur.is_none() {
+            quick_shadow(p, qx, qy, qw, qh, area);
+        }
+    }
     iv::preview_show(m, p, 486.0, 100.0, 760.0, 1080.0, None);
     if hol {
         for slot in 0..3 {
@@ -584,7 +640,7 @@ fn main_page(m: &mut Menu, p: &Handle, origin: &At, hol: bool) {
             484.0,
             &k::upper(&idt::wd_text("Gameplay-Devices-DisplayNames-Wardrobe")),
             Rc::new(|m: &mut Menu, _| {
-                (m.gp.inv.s.wardrobe, m.gp.inv.s.wardrobe_delete) = (true, None);
+                begin_wardrobe(m);
                 redraw_reset(m);
             }),
             true,
@@ -613,15 +669,27 @@ fn main_page(m: &mut Menu, p: &Handle, origin: &At, hol: bool) {
     m.gp.inv.tip_rect = Some([490.0, 110.0, 752.0, 1070.0]);
     m.gp.inv.tip_host = ink::canvas(p, 0.0, 0.0, W, 1200.0);
     if idt::wardrobe() {
-        k::text(p, 24.0, 922.0, 450.0, 110.0, &gp::wrap(&tr("Внешний вид задан комплектом гардероба", "Appearance is set by your wardrobe outfit"), 28).join("\n"), 28.0, k::YELLOW, "left", false);
+        // Placed in the empty 8th right-column cell next to the Outfit slot so Quick Access owns the lower-left area.
+        k::text(
+            p,
+            1510.0,
+            929.0,
+            234.0,
+            116.0,
+            &gp::wrap(&tr("Внешний вид задан комплектом гардероба", "Appearance is set by your wardrobe outfit"), 18).join("\n"),
+            22.0,
+            k::YELLOW,
+            "left",
+            false,
+        );
         let enabled = idt::wardrobe_enabled(ctx(m));
         action(
             m,
             p,
-            24.0,
-            1060.0,
-            454.0,
-            "СНЯТЬ КОМПЛЕКТ",
+            1510.0,
+            1055.0,
+            234.0,
+            "СНЯТЬ",
             "REMOVE OUTFIT",
             Rc::new(|m: &mut Menu, _| {
                 let ok = idt::clear_wardrobe(ctx(m));
@@ -739,6 +807,40 @@ fn picker(m: &mut Menu, p: &Handle, origin: &At, area: &str) {
         if m.gp.inv.s.part.is_some() && selected_slot.is_none() {
             m.gp.inv.s.part = None;
         }
+    } else if idt::hotkey_for_area(area).is_some() {
+        iv::preview_release(m);
+        tile(
+            m,
+            p,
+            origin,
+            24.0,
+            200.0,
+            554.0,
+            255.0,
+            equipped.as_ref(),
+            Some(""),
+            Rc::new(|_, _| {}),
+            true,
+            "equippedQuickAccess",
+            None,
+        );
+        if equipped.is_none() {
+            quick_shadow(p, 24.0, 200.0, 554.0, 255.0, area);
+        }
+        let desc = if area == "Consumable" {
+            gloc(
+                "UI-Inventory-Tooltips-ConsumablesDescription",
+                "Слот быстрого доступа для лечебных предметов и киберимплантов восстановления.",
+                "Quick Access slot for healing consumables and healing cyberware.",
+            )
+        } else {
+            gloc(
+                "UI-Inventory-Tooltips-GadgetsDescription",
+                "Слот быстрого доступа для гранат и боевых киберимплантов (оптический камуфляж, система запуска снарядов).",
+                "Quick Access slot for grenades and combat cyberware (Optical Camo, Projectile Launch System).",
+            )
+        };
+        k::text(p, 24.0, 484.0, 554.0, 220.0, &gp::wrap(&desc, 34).join("\n"), 27.0, k::GREY, "left", false);
     } else {
         iv::preview_show(m, p, 0.0, 215.0, 640.0, 900.0, Some(area));
         if let Some(e) = &equipped {
@@ -1064,14 +1166,14 @@ fn tooltip(m: &mut Menu) {
     m.gp.inv.tips.clear();
     let item = key.as_ref().and_then(|k0| m.gp.inv.by_key.get(k0)).cloned();
     let inv = idt::ui_inventory();
-    let ui = item.as_ref().map(|i| super::menu_invdata::ui_item(&inv, &i.id)).filter(|u| !u.is_null());
+    let ui = item.as_ref().map(|i| idt::ui_item_or_raw(&inv, i)).filter(|u| !u.is_null());
     if let Some(b) = &m.gp.inv.tip_block {
         b.visible.set(ui.is_some());
     }
     let (Some(ui), Some(item)) = (ui, item) else { return };
     let r = m.gp.inv.tip_rect.unwrap_or([12.0, 186.0, 640.0, 924.0]);
     let compare = match (&m.gp.inv.tip_rect, &m.gp.inv.equipped) {
-        (None, Some(e)) if e.id != item.id => Some(super::menu_invdata::ui_item(&inv, &e.id)).filter(|h| !h.is_null()),
+        (None, Some(e)) if e.id != item.id => Some(idt::ui_item_or_raw(&inv, e)).filter(|h| !h.is_null()),
         _ => None,
     };
     if let Some(t) = iv::tip_spawn(m, &host, &ui, "Backpack", r[0] + 12.0, r[1] + 8.0, r[2] - 40.0, r[3] - 24.0, compare.as_ref(), None) {
@@ -1084,10 +1186,12 @@ pub(super) fn update(m: &mut Menu) {
         return;
     }
     iv::preview_update(m);
-    if m.gp.inv.s.backpack {
-        backpack_update(m);
-    } else if !m.gp.inv.tip_host.is_null() {
-        tooltip(m);
+    if !m.gp.inv.s.wardrobe {
+        if m.gp.inv.s.backpack {
+            backpack_update(m);
+        } else if !m.gp.inv.tip_host.is_null() {
+            tooltip(m);
+        }
     }
     if m.gp.inv.refresh_at.is_some_and(|t| m.time >= t) {
         m.gp.inv.refresh_at = None;
@@ -1117,6 +1221,7 @@ pub(super) fn leave(m: &mut Menu) {
     }
     (m.gp.inv.refresh_at, m.gp.inv.seq) = (None, None);
     let s = &mut m.gp.inv.s;
+    s.wardrobe_target = None;
     (s.wardrobe, s.wardrobe_delete, s.holster_pick) = (false, None, None);
     m.gp.inv.by_key.clear();
     m.gp.inv.equipped = None;
@@ -1193,41 +1298,70 @@ pub(super) fn wrow(label: String, note: Option<String>, click: Act, o: WRowOpts,
         }),
     }
 }
+// A part change invalidates IsEquipped. Keep the chosen name until the editor closes.
+fn begin_wardrobe(m: &mut Menu) {
+    let (_, list) = idt::wd_outfits();
+    let mut matches = list.iter().filter(|e| e.equipped);
+    let s = &mut m.gp.inv.s;
+    s.wardrobe = true;
+    s.wardrobe_delete = None;
+    s.wardrobe_target = matches.next().map(|e| e.name).filter(|_| matches.next().is_none());
+}
+fn save_row(target: Option<u64>, note: Option<String>, disabled: bool) -> Row {
+    let (label, key) = if target.is_some() {
+        (tr("СОХРАНИТЬ ИЗМЕНЕНИЯ", "SAVE CHANGES"), "wardrobeSave")
+    } else {
+        (tr("+  НОВЫЙ КОМПЛЕКТ", "+  SAVE AS NEW"), "wardrobeNew")
+    };
+    wrow(
+        label,
+        note,
+        Rc::new(move |m: &mut Menu, _| {
+            m.gp.inv.s.wardrobe_delete = None;
+            if target.is_some() && target != m.gp.inv.s.wardrobe_target {
+                return;
+            }
+            let saved = idt::wd_save(target);
+            if let Some(name) = saved {
+                m.gp.inv.s.wardrobe_target = Some(name);
+                toast(m, &tr("Комплект сохранён", "Outfit saved"));
+            }
+            pending(m, saved.is_some());
+        }),
+        WRowOpts { disabled, size: Some(24.0), key: key.into(), ..Default::default() },
+        None,
+    )
+}
 fn outfit_rows(m: &Menu) -> Vec<Row> {
     let (active, list) = idt::wd_outfits();
+    let disabled = !active || idt::wd_blocked();
+    let target = m.gp.inv.s.wardrobe_target;
     let mut rows = Vec::new();
-    rows.push(wrow(
-        format!("+  {}", k::upper(&idt::wd_text("UI-Wardrobe-SaveSet"))),
-        None,
-        Rc::new(|m: &mut Menu, _| {
-            m.gp.inv.s.wardrobe_delete = None;
-            let ok = idt::wd_save();
-            pending(m, ok);
-        }),
-        WRowOpts { disabled: !active || idt::wd_blocked(), size: Some(24.0), clip: Some(34), key: "wardrobeSave".into(), ..Default::default() },
-        None,
-    ));
+    if let Some(e) = list.iter().find(|e| Some(e.name) == target) {
+        rows.push(save_row(target, Some(e.label.clone()), disabled));
+    }
+    rows.push(save_row(None, None, disabled));
     rows.push(wrow(
         idt::wd_text("UI-Wardrobe-NoOutfit"),
         None,
         Rc::new(|m: &mut Menu, _| {
             m.gp.inv.s.wardrobe_delete = None;
             let ok = idt::wd_deactivate();
+            if ok { m.gp.inv.s.wardrobe_target = None; }
             pending(m, ok);
         }),
         WRowOpts { selected: !active, key: "wardrobeNone".into(), ..Default::default() },
         None,
     ));
     for (i, e) in list.into_iter().enumerate() {
-        let armed = m.gp.inv.s.wardrobe_delete.as_deref() == Some(e.label.as_str());
-        let (name, lbl) = (e.name, e.label.clone());
+        let armed = m.gp.inv.s.wardrobe_delete == Some(e.name);
+        let name = e.name;
         let extra: Extra = Rc::new(move |m: &mut Menu, c: &Handle, w: f64, h: f64, it: &RowCtx| {
             let x = w - 70.0;
             let col = if armed { k::RED } else { k::CYAN };
             let bx = k::round_fill(c, x, 14.0, 56.0, h - 28.0, col, if armed { 0.18 } else { 0.06 }, Some(4.0));
             let a = gp::line(c, x + 18.0, h / 2.0 - 10.0, x + 38.0, h / 2.0 + 10.0, col, 1.0, 3.0);
             let bb = gp::line(c, x + 38.0, h / 2.0 - 10.0, x + 18.0, h / 2.0 + 10.0, col, 1.0, 3.0);
-            let lbl2 = lbl.clone();
             let b = button(
                 m,
                 "p1",
@@ -1240,9 +1374,12 @@ fn outfit_rows(m: &Menu) -> Vec<Row> {
                     if armed {
                         m.gp.inv.s.wardrobe_delete = None;
                         let ok = idt::wd_delete(name);
+                        if ok && m.gp.inv.s.wardrobe_target == Some(name) {
+                            m.gp.inv.s.wardrobe_target = None;
+                        }
                         pending(m, ok);
                     } else {
-                        m.gp.inv.s.wardrobe_delete = Some(lbl2.clone());
+                        m.gp.inv.s.wardrobe_delete = Some(name);
                         gp::redraw(m);
                     }
                 })),
@@ -1262,9 +1399,10 @@ fn outfit_rows(m: &Menu) -> Vec<Row> {
             Rc::new(move |m: &mut Menu, _| {
                 m.gp.inv.s.wardrobe_delete = None;
                 let ok = idt::wd_load(name);
+                if ok { m.gp.inv.s.wardrobe_target = Some(name); }
                 pending(m, ok);
             }),
-            WRowOpts { selected: e.equipped, right_w: 64.0, note_col: Some(k::RED), key: format!("wardrobeOutfit{}", i + 1), ..Default::default() },
+            WRowOpts { selected: active && target == Some(name), right_w: 64.0, note_col: Some(k::RED), key: format!("wardrobeOutfit{}", i + 1), ..Default::default() },
             Some(extra),
         ));
     }
@@ -1347,35 +1485,50 @@ fn clothing_rows(m: &mut Menu) -> Vec<Row> {
     }
     rows
 }
-fn wardrobe(m: &mut Menu, p: &Handle) {
+pub(super) fn apartment(m: &mut Menu, p: &Handle, origin: f64) {
+    ensure(m);
+    if !m.gp.inv.s.wardrobe {
+        begin_wardrobe(m);
+    }
+    m.gp.images.clear();
+    if std::mem::take(&mut m.gp.reset_list) {
+        m.keep_scroll = None;
+    }
+    glass(m, p, W, 1305.0, Some((origin, P1Y)));
+    wardrobe(m, p, origin, true);
+}
+fn wardrobe(m: &mut Menu, p: &Handle, origin: f64, apartment: bool) {
     gp::title(p, &k::upper(&idt::wd_text("Gameplay-Devices-DisplayNames-Wardrobe")), W);
     let b = gp::head_action(
         m,
         p,
-        P1X,
+        origin,
         W - 72.0,
-        &tr("К СНАРЯЖЕНИЮ", "EQUIPMENT"),
-        Rc::new(|m: &mut Menu, _| {
-            (m.gp.inv.s.wardrobe, m.gp.inv.s.wardrobe_delete) = (false, None);
+        &if apartment { tr("ЗАКРЫТЬ", "CLOSE") } else { tr("К СНАРЯЖЕНИЮ", "EQUIPMENT") },
+        Rc::new(move |m: &mut Menu, _| {
+            if apartment {
+                return super::menu_main::close(m);
+            }
+            (m.gp.inv.s.wardrobe, m.gp.inv.s.wardrobe_delete, m.gp.inv.s.wardrobe_target) = (false, None, None);
             redraw_reset(m);
         }),
         true,
         None,
     );
-    *b.key.borrow_mut() = Some("wardrobeBack".into());
+    *b.key.borrow_mut() = Some(if apartment { "wardrobeClose" } else { "wardrobeBack" }.into());
     let (left_x, left_w, right_x, right_w) = (10.0, 478.0, 1066.0, 704.0);
     k::text(p, 24.0, 96.0, 450.0, 48.0, &k::upper(&idt::wd_text("Story-base-gameplay-gui-fullscreen-inventory-inventory_screen-_localizationString15")), 26.0, k::WHITE, "left", false);
     let left = ink::canvas(p, left_x, 0.0, left_w, 1305.0);
     let rows = outfit_rows(m);
-    gp::glist(m, &left, "p1", "wardrobeOutfits", P1X + left_x, 150.0, left_w, rows, 1060.0, None);
-    iv::preview_show(m, p, 490.0, 100.0, 560.0, 1150.0, None);
+    gp::glist(m, &left, "p1", "wardrobeOutfits", origin + left_x, 150.0, left_w, rows, 1060.0, None);
+    iv::preview_show(m, p, 488.0, 80.0, 578.0, 1210.0, Some("Wardrobe"));
     k::text(p, right_x + 14.0, 96.0, 330.0, 48.0, &k::upper(&idt::wd_text("Story-base-gameplay-gui-fullscreen-wardrobe-wardrobe_fullscreen-_localizationString6")), 26.0, k::WHITE, "left", false);
     let source = k::upper(&idt::wd_source());
     let sw = 340f64.min((source.chars().count() as f64 * 22.0 * 0.56).floor() + 44.0);
     let b = gp::hub_action(
         m,
         p,
-        P1X,
+        origin,
         right_x + right_w - 14.0 - sw,
         98.0,
         sw,
@@ -1393,7 +1546,7 @@ fn wardrobe(m: &mut Menu, p: &Handle) {
     let right = ink::canvas(p, right_x, 0.0, right_w, 1305.0);
     let rows = clothing_rows(m);
     let keep = m.keep_scroll;
-    let v = gp::glist(m, &right, "p1", "p1", P1X + right_x, 160.0, right_w, rows, 1060.0, keep);
+    let v = gp::glist(m, &right, "p1", "p1", origin + right_x, 160.0, right_w, rows, 1060.0, keep);
     v.borrow_mut().enable_mask();
 }
 

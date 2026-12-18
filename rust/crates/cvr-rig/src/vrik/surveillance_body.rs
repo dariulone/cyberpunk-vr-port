@@ -382,6 +382,7 @@ extern "C" {
     fn cvr_cpp_remote_cam_on() -> bool;
     fn cvr_cpp_takeover_entity_id() -> u64;
     fn cvr_xr_acquire_camera_pose_frame(head: *mut HeadPose, consumed: *mut Vec2, sequence: *mut u64) -> bool;
+    fn cvr_xr_recenter_pending() -> bool;
     fn cvr_cpp_surveillance_control(component: usize, out: *mut SurveillanceControl) -> bool;
     /// src/Hooks/SurveillanceInputThunk.asm.
     fn CvrSurveillanceInputDetour();
@@ -487,6 +488,9 @@ pub unsafe extern "C" fn CvrSurveillanceInputAfter(component: usize, delta: *mut
         let mut head = HeadPose::default();
         let mut consumed = Vec2::default();
         let mut sequence = 0u64;
+        if cvr_xr_recenter_pending() {
+            return;
+        }
         if !cvr_xr_acquire_camera_pose_frame(&mut head, &mut consumed, &mut sequence) || !head.valid {
             return;
         }

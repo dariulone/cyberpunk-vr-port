@@ -10,9 +10,9 @@ use super::types::*;
 use super::*;
 use crate::body_place::{
     actual_hips_drop, cancel_eye_rotation_delta, clamp_clip_offset, clamp_foot_dorsiflexion, clamp_hips_yaw,
-    clip_body_shift, clip_head_clearance_dz, clip_move, is_climb_or_vault, is_slide_move, lean_bend_params,
-    non_climb_clip_shift, plant_feet_weight, resolve_hips_z, squat_drop_from_neck, MAX_FOOT_DORSIFLEX_RAD,
-    MAX_HIPS_YAW_RAD,
+    climb_vault_clip_shift, climb_vault_hold_weight, clip_head_clearance_dz, clip_move, hips_spine_pivot_xy,
+    is_climb_or_vault, is_slide_move, lean_bend_params, non_climb_clip_shift, plant_feet_weight, resolve_hips_z,
+    resolve_strict_bend_follow, squat_drop_from_neck, MAX_FOOT_DORSIFLEX_RAD, MAX_HIPS_YAW_RAD,
 };
 use std::sync::atomic::Ordering;
 use crate::ladder;
@@ -1519,11 +1519,12 @@ unsafe fn clip_body_weight(clip: *const NativeTorso, cam_pos: &V3, engaged: &mut
             want = 1.0;
         } else if s_clipIsClimbVault {
             let in_crouch_now = g_VRLocomotionState == 1 || g_VRLocomotionDetailed == 3;
-            if !in_crouch_now {
-                let dz = if (*clip).camera_valid { (s_referenceCameraHeight - (*clip).camera[2]).abs() } else { 0.0 };
-                let dxy = hypot(cam_pos[0], cam_pos[1]);
-                want = max(clamp((dz - 0.05) / 0.25, 0.0, 1.0), clamp((dxy - 0.04) / 0.18, 0.0, 1.0));
-            }
+            let ref_cam = if s_referenceCameraValid && s_referenceCameraBone >= 0 && (s_referenceCameraBone as usize) < MAX_BONES {
+                s_referenceModelPos[s_referenceCameraBone as usize]
+            } else {
+                [0.0, -0.2, s_referenceCameraHeight]
+            };
+            want = climb_vault_hold_weight(&(*clip).camera, &ref_cam, (*clip).camera_valid, cam_pos, in_crouch_now);
         } else {
             let drop = if (*clip).camera_valid { s_referenceCameraHeight - (*clip).camera[2] } else { 0.0 };
             want = clamp((drop - 0.05) / 0.25, 0.0, 1.0);
@@ -1531,8 +1532,6 @@ unsafe fn clip_body_weight(clip: *const NativeTorso, cam_pos: &V3, engaged: &mut
     }
     if !moving && want <= 0.0 {
         s_clipLatched = false;
-        s_clipIsClimbVault = false;
-        s_clipIsSlide = false;
     }
     let tau = if s_clipIsSlide && want > s_clipBodyWeight {
         0.020
@@ -1544,6 +1543,10 @@ unsafe fn clip_body_weight(clip: *const NativeTorso, cam_pos: &V3, engaged: &mut
     s_clipBodyWeight += (want - s_clipBodyWeight) * min(1.0, dt / tau);
     if (want - s_clipBodyWeight).abs() < 1e-3 {
         s_clipBodyWeight = want;
+    }
+    if !s_clipLatched && s_clipBodyWeight <= 0.0 {
+        s_clipIsClimbVault = false;
+        s_clipIsSlide = false;
     }
     SLIDE_CLIP_ACTIVE.store(s_clipIsSlide && s_clipBodyWeight > 0.02, Ordering::Relaxed);
     s_clipBodyWeight
@@ -1698,6 +1701,8 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
     let cam_rot = a4(camModelRot);
     let tick_off = s_bodyTickOffset;
     s_bodyTickOffset = [0.0; 2];
+    let bend_off = s_bodyBendOffset;
+    s_bodyBendOffset = [0.0; 2];
     let is_crouch = g_VRLocomotionState == 1 || g_VRLocomotionDetailed == 3 || g_VRLocomotionDetailed == 30;
     // the angle eased (kBendEaseTime), and the bend's limit on the pelvis faded (kBendLimitTime)
     let bend_angle;
@@ -1723,7 +1728,7 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
     }
     let hinge = hinge_drop(bend_angle);
     // Real-life SQUAT from the neck-pivot height (shared[90], else the raw HMD height [89]) past g_VRSquatThreshold
-    // (0.20 m): immune to head tilts/nods/rolls, smoothly bleeding deadband to full physical crouch depth.
+    // (0.25 m): immune to head tilts/nods/rolls, smoothly bleeding deadband to full physical crouch depth.
     let mut squat_drop = 0.0f32;
     if !g_pSharedHands.is_null() {
         let mut hy = SharedPose(90);
@@ -1852,9 +1857,21 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         s_neutralEyeModel[1] - neutral_eye_off[1] + base_delta[1] + pure_orbit_xy[1] + head_hd[1] + eye_off[1],
         s_neutralEyeModel[2] - neutral_eye_off[2] + base_delta[2] + head_hd[2] + eye_off[2],
     ];
-    let lean_xy = if have_hd { [head_hd[0] - tick_off[0], head_hd[1] - tick_off[1]] } else { [0.0, 0.0] };
-    let (eff_bend_angle, bend_dir, lean_fit_w) = lean_bend_params(bend_angle, lean_xy);
-    let bend_placed = eff_bend_angle > 1e-5 || s_bendLimitW > 0.0;
+    let clip_fade = 1.0 - clamp(if clip_w.is_finite() { clip_w } else { 0.0 }, 0.0, 1.0);
+    let (hips_orbit_xy, lean_xy) = resolve_strict_bend_follow(
+        orbit_xy,
+        tick_off,
+        bend_off,
+        [head_hd[0], head_hd[1]],
+        have_hd,
+        bend_angle,
+        clip_fade,
+    );
+    let (raw_bend_angle, bend_dir, raw_fit_w) = lean_bend_params(bend_angle, lean_xy);
+    let eff_bend_angle = raw_bend_angle * clip_fade;
+    let lean_fit_w = raw_fit_w * clip_fade;
+    let eff_bend_limit_w = s_bendLimitW * clip_fade;
+    let bend_placed = eff_bend_angle > 1e-5 || eff_bend_limit_w > 0.0;
 
     // Remaining crouch-animation height deficit (`cam_pos.z - native_cam.z`): 0 during standing/walk/run/button-crouch,
     // >0 only during physical crouch + its stand-up animation while `vr_physical_crouch_camera` pins `cam_pos.z`.
@@ -1864,6 +1881,7 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         0.0
     };
 
+    let spine_root = if spine_count != 0 { g_VRSpineIdx[0] } else { -1 };
     let mut yaw_cut = 0.0f32;
     if hips >= 0 && hips < g_VRBoneCount && s_referenceValid[hips as usize] && s_referenceCameraValid {
         let hu = hips as usize;
@@ -1871,7 +1889,8 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         // Keep `hips.xy` steady on `HEAD`'s `s_referenceModelPos + orbit` (zero forward/backward run bobbing and
         // zero weapon-draw `fpp_xy` jump!), keep standing/running `hips.z` rock-steady on `stand_hips_z` (zero
         // vertical running bounce!), smoothly use native `(*clip).hips[2]` in button crouch/crouch-walk, and
-        // soft-clamp extreme strafe pelvis yaw (`±26°`, 100% pitch/roll).
+        // soft-clamp extreme strafe pelvis yaw (`±26°`, 100% pitch/roll) pivoted around `Spine` so pelvic pitch
+        // during walk/sprint/crouch-walk never shoves `Spine -> Chest -> Neck -> Neckcap` forward into the eyes.
         let stand_hips_z = s_referenceModelPos[hu][2] - hips_drop + (cam_pos[2] - s_referenceCameraHeight);
         let base_z = if !clip.is_null() {
             resolve_hips_z(
@@ -1886,11 +1905,6 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         } else {
             max(0.22, stand_hips_z - (if bend_placed { 0.0 } else { squat_drop }))
         };
-        let target = [
-            s_referenceModelPos[hu][0] + orbit_xy[0],
-            s_referenceModelPos[hu][1] + orbit_xy[1],
-            base_z,
-        ];
         let hips_rot = if !clip.is_null() && !bend_placed {
             let (clamped_rot, cut) = clamp_hips_yaw(&(*clip).hips_rot, &s_referenceModelRot[hu], MAX_HIPS_YAW_RAD);
             yaw_cut = cut;
@@ -1898,12 +1912,32 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         } else {
             s_referenceModelRot[hu]
         };
+        let mut spine_pivot_xy = [0.0f32; 2];
+        if !clip.is_null()
+            && !bend_placed
+            && spine_root >= 0
+            && spine_root < g_VRBoneCount
+            && s_referenceValid[spine_root as usize]
+            && g_VRBoneParent[spine_root as usize] as i32 == hips
+        {
+            let mut spine_local = s_referenceLocalPos[spine_root as usize];
+            if (1.0 - body_scale).abs() > 1e-5 {
+                for k in 0..3 {
+                    spine_local[k] *= body_scale;
+                }
+            }
+            spine_pivot_xy = hips_spine_pivot_xy(&hips_rot, &s_referenceModelRot[hu], &spine_local);
+        }
+        let target = [
+            s_referenceModelPos[hu][0] + hips_orbit_xy[0] - spine_pivot_xy[0],
+            s_referenceModelPos[hu][1] + hips_orbit_xy[1] - spine_pivot_xy[1],
+            base_z,
+        ];
         write_local_pos(boneBuf, hips, &parent_pos(parent), &parent_rot(parent), &target);
         write_local_rot(boneBuf, hips, &parent_rot(parent), &hips_rot);
         VRIK_ComputeFK(boneBuf, VRIK_FKCount());
         move_stance(&mut native_legs, &g_fkPos[hu]);
     }
-    let spine_root = if spine_count != 0 { g_VRSpineIdx[0] } else { -1 };
     if spine_root >= 0 && spine_root < g_VRBoneCount && s_referenceValid[spine_root as usize] {
         // Reference translations make repeated solves idempotent.
         for c in 0..chain_n {
@@ -1964,17 +1998,21 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
     if !clip.is_null() && clip_w > 0.0 {
         let clip = &*clip;
         let shift = if s_clipIsClimbVault {
-            clip_body_shift(
-                &eye_target,
-                &clip.head,
-                &eye_off,
+            climb_vault_clip_shift(
+                &cam_pos,
+                &clip.camera,
+                clip.camera_valid,
+                hips_orbit_xy,
+                eye_target[2],
+                eye_off[2],
+                clip.head[2],
                 s_eyeReferenceValid && clip.head_valid,
-                [s_clipOffset[0] + orbit_xy[0], s_clipOffset[1] + orbit_xy[1]],
+                [s_clipOffset[0] + hips_orbit_xy[0], s_clipOffset[1] + hips_orbit_xy[1]],
             )
         } else {
             non_climb_clip_shift(
                 s_clipOffset,
-                orbit_xy,
+                hips_orbit_xy,
                 cam_pos[2],
                 clip.camera[2],
                 clip.camera_valid,
@@ -2055,7 +2093,7 @@ pub unsafe extern "C" fn VRIK_PlaceBodyUnderHMD(
         &cam_rot,
         squat_drop,
         if s_eyeReferenceValid { Some(&eye_target) } else { None },
-        s_bendLimitW,
+        eff_bend_limit_w,
         Some(&native_legs),
     ) {
         leg_saved = Some(bend_saved);
@@ -2163,6 +2201,7 @@ pub unsafe fn reset_cutscene_posture() {
     SLIDE_CLIP_ACTIVE.store(false, Ordering::Relaxed);
     s_clipOffset = [0.0, 0.195];
     s_bodyTickOffset = [0.0; 2];
+    s_bodyBendOffset = [0.0; 2];
     g_VRIKBodyBendAngle = 0.0;
     g_VRIKBodyBendPelvis = [0.0; 3];
     s_nativeTorso = [NativeTorso::ZERO; 4];

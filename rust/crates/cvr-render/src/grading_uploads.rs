@@ -66,6 +66,33 @@ pub unsafe extern "C" fn cvr_grading_buf_alloc(
     ptr
 }
 
+/// Fast predicate: true when a buffer commit inside a 3D scene-geometry or shadow node cannot match
+/// any rewrite, lens, camera trace, or diagnostic probe, so `cvr_grading_buf_commit` can tail-call `original`.
+#[inline]
+unsafe fn can_bypass_scene_geometry_commit(size: u32) -> bool {
+    if is_camera_block_size(size) || matches!(size, 480 | 928 | 1584) {
+        return false;
+    }
+    let base = *rt().exe_base;
+    let work = *tls_ptr::<usize>(Tls::CurrentNodeWork);
+    if base == 0 || work <= base {
+        return false;
+    }
+    if !matches!(
+        work - base,
+        RENDER_ELEMENTS_NODE_RVA | CASCADE_NODE_RVA | LOCAL_SHADOW_NODE_RVA | DISTANT_SHADOW_NODE_RVA
+    ) {
+        return false;
+    }
+    CyberpunkVR_OpticsMaterialProbe.load(Relaxed) == 0
+        && CyberpunkVR_WideCensus.load(Relaxed) == 0
+        && CyberpunkVR_CheckerProbe.load(Relaxed) == 0
+        && CyberpunkVR_CheckerPhaseFix.load(Relaxed) == 0
+        && CyberpunkVR_BlockDiff.load(Relaxed) == 0
+        && !crate::registered_copies::entries::is_capture_enabled()
+        && !crate::source_cbv_observe::is_active()
+}
+
 /// 2.51 sub_1438E94A0(handle_ptr, a2, a3) -> u8: rewrite the caller's filled buffer in place before commit.
 pub unsafe extern "C" fn cvr_grading_buf_commit(handle_ptr: *const u32, a2: u64, a3: u64) -> u8 {
     type CommitFn = unsafe extern "C" fn(*const u32, u64, u64) -> u8;
@@ -74,16 +101,22 @@ pub unsafe extern "C" fn cvr_grading_buf_commit(handle_ptr: *const u32, a2: u64,
     if !IN_DIRECT_UPLOAD.with(|c| c.get()) {
         if let Some(p) = pending {
             if !handle_ptr.is_null() && *handle_ptr == p.handle && !p.ptr.is_null() {
+                if can_bypass_scene_geometry_commit(p.size) {
+                    return original(handle_ptr, a2, a3);
+                }
                 let mut result = 0u8;
                 process_buf_upload(p.handle, p.size, p.ptr.cast(), |idx, ship, out_src| {
                     cvr_grading_optics_shadow_snapshot(ship, out_src);
                     cvr_grading_optics_material_snapshot(ship, out_src);
+                    let capture_rc = crate::registered_copies::entries::is_capture_enabled();
                     let mut constants = RegisteredUploadScope(false);
-                    registered_upload_scope_enter(&mut constants, idx, ship, out_src);
+                    if capture_rc {
+                        registered_upload_scope_enter(&mut constants, idx, ship, out_src);
+                    }
                     if is_camera_block_size(ship) || ship == 1584 {
                         crate::render_parity::cvr_rp_observe_fog_constants(ship, out_src);
+                        crate::peer_camera::cvr_pcam_trace(idx, ship, out_src);
                     }
-                    crate::peer_camera::cvr_pcam_trace(idx, ship, out_src);
                     let mut actual_ship = ship;
                     if !out_src.is_null() && out_src != p.ptr.cast() {
                         let kind_if_fits = if ship > p.size {
@@ -116,12 +149,18 @@ pub unsafe extern "C" fn cvr_grading_buf_commit(handle_ptr: *const u32, a2: u64,
                             }
                         }
                     }
-                    let mut writer = crate::source_cbv_binding::UploadWriterStamp::default();
-                    crate::source_cbv_observe::cvr_scbo_writer_enter(idx, actual_ship, &mut writer);
-                    result = original(handle_ptr, a2, a3);
-                    crate::source_cbv_observe::cvr_scbo_writer_complete(&mut writer);
-                    crate::source_cbv_observe::cvr_scbo_writer_exit(&writer);
-                    registered_upload_scope_leave(&mut constants);
+                    if crate::source_cbv_observe::is_active() {
+                        let mut writer = crate::source_cbv_binding::UploadWriterStamp::default();
+                        crate::source_cbv_observe::cvr_scbo_writer_enter(idx, actual_ship, &mut writer);
+                        result = original(handle_ptr, a2, a3);
+                        crate::source_cbv_observe::cvr_scbo_writer_complete(&mut writer);
+                        crate::source_cbv_observe::cvr_scbo_writer_exit(&writer);
+                    } else {
+                        result = original(handle_ptr, a2, a3);
+                    }
+                    if capture_rc {
+                        registered_upload_scope_leave(&mut constants);
+                    }
                     0
                 });
                 return result;
@@ -440,7 +479,7 @@ impl Thread {
     }
     fn vrcam_now(&self) -> bool {
         // SAFETY: an extern "C" atomic of the C++ half.
-        let k = unsafe { g_vrcam_ctx_key.load(SeqCst) };
+        let k = unsafe { g_vrcam_ctx_key.load(Relaxed) };
         self.known && k != 0 && self.key == k
     }
     fn eye(&self) -> bool {
@@ -537,7 +576,7 @@ fn optics_side(t: &Thread) -> i32 {
         return -1;
     }
     // SAFETY: an extern "C" atomic of the C++ half.
-    let vrcam = unsafe { g_vrcam_ctx_key.load(SeqCst) };
+    let vrcam = unsafe { g_vrcam_ctx_key.load(Relaxed) };
     if t.key == 0 {
         0
     } else if t.key == vrcam {

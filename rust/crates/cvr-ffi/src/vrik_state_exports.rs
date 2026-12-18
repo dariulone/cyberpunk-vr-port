@@ -298,7 +298,7 @@ pub static mut g_VRChestFwd: f32 = -0.05;
 #[no_mangle]
 pub static mut g_VRHeadDrop: f32 = 0.08;
 #[no_mangle]
-pub static mut g_VRSquatThreshold: f32 = 0.20;
+pub static mut g_VRSquatThreshold: f32 = 0.25;
 #[no_mangle]
 pub static mut g_VRCamSmooth: f32 = 0.12;
 #[no_mangle]

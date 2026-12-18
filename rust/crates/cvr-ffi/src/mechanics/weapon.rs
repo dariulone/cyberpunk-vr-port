@@ -139,6 +139,8 @@ struct State {
     guard_parry: Handle,
     melee_for: Option<u64>,
     melee_was: bool,
+    melee_tdbid: u64,
+    melee_slot_exempt: bool,
     kind_for: Option<u64>,
     kind: i32,
     handed_was: Option<bool>,
@@ -163,6 +165,10 @@ struct State {
     /// record yet).
     smart_key: Option<u64>,
     smart_is: bool,
+    /// Cached Q306 `Items.BlackwallForce` state for the drawn weapon entity or `EquipmentSystem` active slot.
+    blackwall_for: Option<u64>,
+    blackwall_was: bool,
+    blackwall_checked_at: f64,
     /// The camera zoom last sent (SetVRZoomLevel), None after the player went.
     zoom_sent: Option<f32>,
 }
@@ -218,8 +224,8 @@ fn entity_hash(o: &Handle) -> Option<u64> {
 fn enum_v(name: &str, member: &str) -> u64 {
     crate::script_call::enum_value(name, member).unwrap_or(0) as u64
 }
-/// A TweakDB flat's 8-byte value (a CName, a TweakDBID) by its name.
-pub(super) fn flat_u64(name: &str) -> Option<u64> {
+/// A TweakDB flat's 8-byte value (a CName, a TweakDBID) by its raw TweakDBID.
+pub(super) fn flat_u64_id(id: u64) -> Option<u64> {
     let db = red4ext_abi::tweakdb::get();
     if db.is_null() {
         return None;
@@ -227,7 +233,7 @@ pub(super) fn flat_u64(name: &str) -> Option<u64> {
     // SAFETY: the database's own flat lookup: a FlatValue object, its value through its own GetValue (8 bytes: a
     // CName, a TweakDBID, a ResRef).
     unsafe {
-        let flat = red4ext_abi::tweakdb::flat_value(db, tdbid(name));
+        let flat = red4ext_abi::tweakdb::flat_value(db, id);
         if flat.is_null() {
             return None;
         }
@@ -235,8 +241,16 @@ pub(super) fn flat_u64(name: &str) -> Option<u64> {
         (!v.value.is_null()).then(|| *(v.value as *const u64))
     }
 }
-/// A record's name: one the plugin built an id from (tdb_names.rs: the port's own records), else TDBID.ToStringDEBUG
-/// (the plugin's names, or Cyber Engine Tweaks' when it is installed), when the game knows it.
+/// A TweakDB flat's 8-byte value derived directly from a base TweakDBID + property suffix (no string lookup needed).
+pub(super) fn flat_u64_of(base: u64, suffix: &str) -> Option<u64> {
+    flat_u64_id(red4ext_abi::tweakdbid::derive(base, suffix))
+}
+/// A TweakDB flat's 8-byte value (a CName, a TweakDBID) by its name.
+pub(super) fn flat_u64(name: &str) -> Option<u64> {
+    flat_u64_id(tdbid(name))
+}
+/// A record's name: one the plugin built an id from (tdb_names.rs: the port's own records + loaded kark), else
+/// TDBID.ToStringDEBUG (the plugin's names, or Cyber Engine Tweaks' when it is installed), when the game knows it.
 pub(super) fn tdbid_name(id: u64) -> Option<String> {
     if let Some(name) = crate::tdb_names::name_of(id) {
         return Some(name);
@@ -257,8 +271,13 @@ pub(super) fn tdbid_name(id: u64) -> Option<String> {
     let text = unsafe { (*(s.as_ptr() as *const red4ext_abi::cstring::CString)).as_str().to_string() };
     if text.is_empty() {
         why("an empty name");
+        return None;
     }
-    (!text.is_empty()).then_some(text)
+    // Reject CET's / debug unresolved fallback ("<TDBID:XXXXXXXX:XX>") so callers do not treat it as a record name.
+    if text.starts_with("<TDBID:") || text.starts_with("<tdbid:") {
+        return None;
+    }
+    Some(text)
 }
 fn log_probe(line: &str) {
     // Hitch audit #4: gate synchronous main-thread file open/write/close (60-235 ms Defender stall per draw!)
@@ -466,13 +485,17 @@ pub(super) fn canonical_family(key: &str, friendly: &str, appearance: &str, audi
 type Profile = (Option<String>, Option<&'static str>, f64, i32, Option<String>, Option<cvr_body::hand_kick::HandKick>);
 fn recoil_profile(wpn: &Handle) -> Profile {
     let item = m::<[u64; 2]>(wpn, "GetItemID", &[]).ok();
-    let key = item.and_then(|i| tdbid_name(i[0]));
-    let fname = key.as_ref().and_then(|k| flat_u64(&format!("{k}.friendlyName"))).map(|n| CName(n).text().to_string());
-    let app = key.as_ref().and_then(|k| flat_u64(&format!("{k}.appearanceResourceName"))).map(|n| CName(n).text().to_string());
-    let audio_s = key.as_ref().and_then(|k| flat_u64(&format!("{k}.audioName"))).map(|n| CName(n).text().to_string());
-    let fam = key.as_deref().and_then(|k| {
-        canonical_family(k, fname.as_deref().unwrap_or(""), app.as_deref().unwrap_or(""), audio_s.as_deref().unwrap_or(""))
-    });
+    let base_id = item.map(|i| i[0]);
+    let key = base_id.and_then(tdbid_name);
+    let fname = base_id.and_then(|id| flat_u64_of(id, ".friendlyName")).map(|n| CName(n).text().to_string());
+    let app = base_id.and_then(|id| flat_u64_of(id, ".appearanceResourceName")).map(|n| CName(n).text().to_string());
+    let audio_s = base_id.and_then(|id| flat_u64_of(id, ".audioName")).map(|n| CName(n).text().to_string());
+    let fam = canonical_family(
+        key.as_deref().unwrap_or(""),
+        fname.as_deref().unwrap_or(""),
+        app.as_deref().unwrap_or(""),
+        audio_s.as_deref().unwrap_or(""),
+    );
     let mut kick: Option<f64> = fam.and_then(|f| RECOIL_KICK_BY_FAMILY.iter().find(|&&(k, _)| k == f).map(|&(_, v)| v));
     if let Some(f) = fam {
         if let Some(&(_, v)) = RECOIL_KICK_OVERRIDE.iter().find(|e| e.0 == f) {
@@ -481,8 +504,8 @@ fn recoil_profile(wpn: &Handle) -> Profile {
     }
     let kick = kick.filter(|k| *k > 0.0).unwrap_or(1.0);
     let mut cls = 0;
-    let it_name = key.as_ref().and_then(|k| flat_u64(&format!("{k}.itemType"))).and_then(tdbid_name);
-    if key.is_some() {
+    let it_name = base_id.and_then(|id| flat_u64_of(id, ".itemType")).and_then(tdbid_name);
+    if base_id.is_some() {
         let low = it_name.as_deref().unwrap_or("nil").to_lowercase();
         let any = |ts: &[&str]| ts.iter().any(|t| low.contains(t));
         cls = if low.contains("shotgun") {
@@ -506,15 +529,14 @@ fn recoil_profile(wpn: &Handle) -> Profile {
     }
     // THE ORDINARY VR PRESENTATION (hand_kick.rs) takes precedence over the legacy family kick after the type lookup:
     // the audio family within the item type, a weapon with a trigger mode.
-    let kick_profile = key.as_ref().and_then(|k| {
-        let audio = flat_u64(&format!("{k}.audioName")).map(|n| CName(n).text().to_string());
+    let kick_profile = base_id.and_then(|id| {
         let mode = |property: &str| {
-            flat_u64(&format!("{k}{property}")).and_then(tdbid_name).is_some_and(|n| {
+            flat_u64_of(id, property).and_then(tdbid_name).is_some_and(|n| {
                 n.strip_prefix("TriggerMode.").is_some_and(|rest| !rest.is_empty() && rest.starts_with(|c: char| c.is_alphanumeric()))
             })
         };
         let modes = mode(".primaryTriggerMode") || mode(".secondaryTriggerMode");
-        cvr_body::hand_kick::profile(k, it_name.as_deref().unwrap_or(""), audio.as_deref(), modes)
+        cvr_body::hand_kick::profile(key.as_deref().unwrap_or(""), it_name.as_deref().unwrap_or(""), audio_s.as_deref(), modes)
     });
     let kick = kick_profile.map_or(kick, |p| p.solo);
     (key, fam, kick, cls, it_name, kick_profile)
@@ -937,7 +959,7 @@ fn carry_tick(s: &mut State, p: &Handle) -> R<()> {
     if !CARRY_LEFT && !s.carry_on {
         return Ok(());
     }
-    if !s.carry_on && native::<bool>("VRWeaponInLeftHand", &[]) == Some(true) {
+    if !s.carry_on && super::weapon_in_left_hand() {
         return Ok(());
     }
     if stat_static::<bool>("GameObject", "IsDualWielding", &[Value::Handle(p)]).unwrap_or(false) {
@@ -949,6 +971,15 @@ fn carry_tick(s: &mut State, p: &Handle) -> R<()> {
     }
     let ts = super::game_system("GetTransactionSystem");
     if ts.is_null() {
+        return Ok(());
+    }
+    if cvr_rig::vrik::xinput::BLACKWALL_FORCE_ACTIVE.load(Ordering::Relaxed) {
+        if s.carry_on {
+            s.carry_on = false;
+            s.carry_item = None;
+            slot_set_rel(p, "WeaponLeft", [0.0; 3], IDENTITY);
+            native::<()>("SetVRCarryLeft", &[Value::Int32(0)]);
+        }
         return Ok(());
     }
     let (right, left) = (tdbid("AttachmentSlots.WeaponRight"), tdbid("AttachmentSlots.WeaponLeft"));
@@ -987,6 +1018,9 @@ fn carry_tick(s: &mut State, p: &Handle) -> R<()> {
             return Ok(());
         }
         let id = item_obj(&w)?;
+        if is_blackwall_force_item_id(id[0]) {
+            return Ok(());
+        }
         let frame = slot_frame(p, "PropLeft");
         let wp = m::<[f32; 4]>(&w, "GetWorldPosition", &[]).ok();
         let wq = m::<[f32; 4]>(&w, "GetWorldOrientation", &[]).ok();
@@ -1066,7 +1100,7 @@ fn restore_finding(p: &Handle, left: bool) -> Option<&'static str> {
     super::left_handed::restore_pending(p).then_some("draw")
 }
 fn handedness_frame(s: &mut State, p: &Handle, dt: f64) {
-    let Some(now) = native::<bool>("VRLeftHanded", &[]) else { return };
+    let now = super::is_left_handed();
     if s.handed_was.is_some_and(|w| w != now) {
         let away = super::left_handed::rehand(p);
         s.rehand_left = away.then_some(REHAND_WAIT);
@@ -1110,12 +1144,58 @@ fn handedness_frame(s: &mut State, p: &Handle, dt: f64) {
         log!("[CyberpunkVRPort_Weapon] handedness: the hands did not empty, no redraw\n");
     }
 }
+/// True if `id` is the Q306 Songbird-carry `Items.BlackwallForce` item record.
+pub(in crate::mechanics) fn is_blackwall_force_item_id(id: u64) -> bool {
+    static BW_ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    id != 0 && id == *BW_ID.get_or_init(|| tdbid("Items.BlackwallForce"))
+}
+
+/// True if `wpn` is the Q306 `Items.BlackwallForce` weapon object (by item TweakDBID or `BlackwallForce` tag).
+pub(in crate::mechanics) fn is_blackwall_force_weapon(wpn: &Handle) -> bool {
+    if wpn.is_null() {
+        return false;
+    }
+    if m::<[u64; 2]>(wpn, "GetItemID", &[]).ok().is_some_and(|id| is_blackwall_force_item_id(id[0])) {
+        return true;
+    }
+    super::menu_rt::b(wpn, "WeaponHasTag", &[super::lobby_rtti::A::Name(CName::hashed("BlackwallForce").0)])
+}
+
+/// True if `EquipmentSystem` currently has `Items.BlackwallForce` equipped on `pl` (exact vanilla check used by
+/// `BlackwallForceInteractionCondition` — stays true even while `WeaponRight` is temporarily unequipped).
+pub(in crate::mechanics) fn is_blackwall_force_equipped(pl: &Handle) -> bool {
+    !pl.is_null() && m::<bool>(pl, "IsBlackwallForceEquippedOnPlayer", &[]).unwrap_or(false)
+}
+
+fn update_blackwall_force_state(s: &mut State, p: &Handle, wpn: &Handle, cur: Option<u64>) {
+    let active = if !wpn.is_null() {
+        if cur != s.blackwall_for {
+            s.blackwall_for = cur;
+            s.blackwall_was = is_blackwall_force_weapon(wpn);
+        }
+        s.blackwall_was
+    } else {
+        s.blackwall_for = None;
+        let carry_active = super::vrik::body_carrying_state() != 0;
+        if carry_active || s.blackwall_was || s.clock - s.blackwall_checked_at >= 0.25 || s.clock < s.blackwall_checked_at {
+            s.blackwall_checked_at = s.clock;
+            s.blackwall_was = is_blackwall_force_equipped(p);
+        }
+        s.blackwall_was
+    };
+    let prev = cvr_rig::vrik::xinput::BLACKWALL_FORCE_ACTIVE.swap(active, Ordering::Relaxed);
+    if prev != active {
+        log!("[CyberpunkVRPort_Weapon] BlackwallForce active={active} (wpn_drawn={}, carry={})\n", !wpn.is_null(), super::vrik::body_carrying_state());
+    }
+}
+
 /// The mod's weaponFrame.
 fn weapon_frame(s: &mut State, p: &Handle, dt: f64) {
     let wpn = active_weapon(p);
     // the weapon's entity id, read once here for the muzzle's smart-gun check, the arm implant's and the rest (the
     // frame's one read: mechanics.rs frame_entity_id)
     let cur = if wpn.is_null() { None } else { super::frame_entity_id(&wpn) };
+    update_blackwall_force_state(s, p, &wpn, cur);
     // the muzzle of a gun let go of (gun_flight.rs) aims nothing; a newly drawn sidearm while another gun flies aims normally.
     if !wpn.is_null() && !super::gun_flight::active_is_loose(&wpn) {
         update_muzzle(s, &wpn, cur);
@@ -1160,12 +1240,17 @@ fn weapon_frame(s: &mut State, p: &Handle, dt: f64) {
         }
     }
     s.guard_clock += dt;
-    if cyber_kind(s, p, &wpn, cur) != 0 {
+    let ck = cyber_kind(s, p, &wpn, cur);
+    // Allow physical orientation-based guard & parry for ordinary melee (0), Gorilla Arms (1), and Mantis Blades (2)
+    // so #7 Kinetic Absorption, #8 Clapback, and #25 Seeing Double work physically with melee cyberware.
+    if ck != 0 && ck != 1 && ck != 2 {
+        cvr_rig::vrik::melee_slot_lock::set_active_melee(false, 0, 1, false);
         guard_stats(s, p, false, false);
         s.guard_was_on = false;
         return;
     }
     if wpn.is_null() {
+        cvr_rig::vrik::melee_slot_lock::set_active_melee(false, 0, 1, false);
         guard_stats(s, p, false, false);
         s.guard_was_on = false;
         return;
@@ -1173,12 +1258,62 @@ fn weapon_frame(s: &mut State, p: &Handle, dt: f64) {
     let is_melee = if cur.is_some() && s.melee_for == cur {
         s.melee_was
     } else {
-        let v = m::<[u64; 2]>(&wpn, "GetItemID", &[])
-            .and_then(|i| stat_static::<bool>("WeaponObject", "IsMelee", &[Value::Ptr(i.as_ptr().cast())]))
-            .unwrap_or(false);
-        (s.melee_for, s.melee_was) = (cur, v);
+        let id = m::<[u64; 2]>(&wpn, "GetItemID", &[]).unwrap_or([0, 0]);
+        let v = id != [0, 0]
+            && stat_static::<bool>("WeaponObject", "IsMelee", &[Value::Ptr(id.as_ptr().cast())]).unwrap_or(false);
+        let is_type = |ty: &str| {
+            stat_static::<bool>(
+                "WeaponObject",
+                "IsOfType",
+                &[Value::Ptr(id.as_ptr().cast()), Value::U64(enum_v("gamedataItemType", ty))],
+            )
+            .unwrap_or(false)
+        };
+        let is_throwable = if v && id[0] != 0 {
+            let rec = super::lobby_rtti::static_obj(
+                "TweakDBInterface",
+                "GetWeaponItemRecord",
+                &[super::lobby_rtti::A::Name(id[0])],
+            );
+            (!rec.is_null()
+                && super::menu_rt::b(
+                    &rec,
+                    "TagsContains",
+                    &[super::lobby_rtti::A::Name(CName::hashed("Throwable").0)],
+                ))
+                || super::menu_rt::b(
+                    &wpn,
+                    "WeaponHasTag",
+                    &[super::lobby_rtti::A::Name(CName::hashed("Throwable").0)],
+                )
+        } else {
+            false
+        };
+        let exempt = v && (is_type("Wea_Fists") || is_type("Wea_Knife") || is_type("Wea_ShortBlade") || is_throwable);
+        s.melee_for = cur;
+        s.melee_was = v;
+        s.melee_tdbid = id[0];
+        s.melee_slot_exempt = exempt;
         v
     };
+    // Lock `WeaponRight`/`WeaponLeft` local transform for non-cyberware held melee weapons (excluding bare fists,
+    // knives, and throwables) across all non-bullet-deflect melee states (`MeleeBlock`, `MeleeDeflect`, `MeleeHold`,
+    // `MeleeChargedHold`, `MeleeSafe`, `MeleePublicSafe`, `MeleeParried`, locomotion, etc.).
+    if is_melee && ck == 0 && !s.melee_slot_exempt {
+        let side = if unsafe { cvr_rig::vrik::weapon_arm::cvr_anim_weapon_in_left_hand() } { 0 } else { 1 };
+        let key = if s.melee_tdbid != 0 { s.melee_tdbid } else { cur.unwrap_or(0) };
+        let can_capture = if cvr_rig::vrik::melee_slot_lock::has_cached(key, side) {
+            false
+        } else {
+            static IDLE_STATE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+            let idle = *IDLE_STATE.get_or_init(|| crate::script_call::enum_value("gamePSMMeleeWeapon", "Idle").unwrap_or(2));
+            let mw = super::blade::psm_int(p, "MeleeWeapon").map(|v| v as i64).unwrap_or(-1);
+            mw == idle && shared(154) < 0.25 && shared(160) < 0.25
+        };
+        cvr_rig::vrik::melee_slot_lock::set_active_melee(true, key, side, can_capture);
+    } else {
+        cvr_rig::vrik::melee_slot_lock::set_active_melee(false, 0, 1, false);
+    }
     if !is_melee {
         guard_stats(s, p, false, false);
         s.guard_was_on = false;
@@ -1238,7 +1373,11 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         s.left_killed = None;
         // the zoom sent again to the next session's shared block
         s.zoom_sent = None;
+        s.blackwall_for = None;
+        s.blackwall_was = false;
+        cvr_rig::vrik::xinput::BLACKWALL_FORCE_ACTIVE.store(false, Ordering::Relaxed);
         super::attachment_recoil::reset();
+        cvr_rig::vrik::melee_slot_lock::reset();
         return;
     }
     ensure_recoil_cam_hook();
@@ -1259,11 +1398,15 @@ pub(in crate::mechanics) fn tick(dt: f32) {
 
 /// PlayerPuppet.OnDetach: drop cached stat-modifier handles and per-session keys before the old world tears down.
 pub(in crate::mechanics) fn detach() {
+    cvr_rig::vrik::xinput::BLACKWALL_FORCE_ACTIVE.store(false, Ordering::Relaxed);
     super::attachment_recoil::reset();
+    cvr_rig::vrik::melee_slot_lock::reset();
     let mut dropped = None;
     {
         let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = guard.as_mut() {
+            s.blackwall_for = None;
+            s.blackwall_was = false;
             s.recoil_killed = None;
             s.kick_target = None;
             s.kick_back_seen.clear();
@@ -1272,6 +1415,8 @@ pub(in crate::mechanics) fn detach() {
             s.equip_id = None;
             s.guard_was_on = false;
             s.melee_for = None;
+            s.melee_tdbid = 0;
+            s.melee_slot_exempt = false;
             s.kind_for = None;
             s.smart_key = None;
             s.smart_is = false;
@@ -1288,6 +1433,7 @@ pub(in crate::mechanics) fn detach() {
 /// The mod's onShutdown: the guard's modifiers never outlive the session.
 pub(in crate::mechanics) fn shutdown() {
     super::attachment_recoil::reset();
+    cvr_rig::vrik::melee_slot_lock::reset();
     let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(s) = guard.as_mut() {
         let p = player();

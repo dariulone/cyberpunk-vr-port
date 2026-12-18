@@ -20,20 +20,43 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SHADER: &str = r#"
 Texture2D<float> sourceDepth:register(t0);
+Texture2D<float2> sourceMotion:register(t1);
 RWTexture2D<float> outputDepth:register(u0);
-cbuffer Parameters:register(b0) {uint2 size;float2 jitter;float nearPlane;float farPlane;uint inverted;uint unused;};
+cbuffer Parameters:register(b0) {
+    uint2 size;
+    float2 jitter;
+    float nearPlane;
+    float farPlane;
+    uint inverted;
+    uint warp;
+    float2 motionToPixels;
+    uint2 motionSize;
+};
 float clean(float d){return isfinite(d) && d>=0 && d<=1 ? d : (inverted?0:1);}
 float distanceAt(float d){
     if(inverted)d=1-d;
     if(isinf(farPlane))return nearPlane/max(1-d,1e-20);
     return nearPlane*farPlane/max(farPlane-d*(farPlane-nearPlane),1e-20);
 }
+float2 warpStep(float2 centre, float2 s){
+    int mx=clamp((int)(s.x*(float)motionSize.x/(float)size.x),0,(int)motionSize.x-1);
+    int my=clamp((int)(s.y*(float)motionSize.y/(float)size.y),0,(int)motionSize.y-1);
+    float2 v=sourceMotion.Load(int3(mx,my,0));
+    return float2(centre.x-v.x*motionToPixels.x, centre.y-v.y*motionToPixels.y);
+}
 [numthreads(8,8,1)] void main(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=size))return;
+    float2 at=float2(id.xy);
+    if(warp!=0){
+        float2 centre=at+0.5;
+        float2 s=warpStep(centre,centre);
+        s=warpStep(centre,s);
+        at=clamp(s-0.5,float2(0,0),float2(size)-1.0);
+    }
     // Native 0xC28EC0 adds +2*jitterX/W,+2*jitterY/H to NDC. CameraData
     // already flips Y for texture coordinates. Sample the rasterized depth
     // at that offset to describe the unjittered color/projection sent to XR.
-    float2 p=float2(id.xy)+jitter;int2 b=int2(floor(p));float2 w=frac(p);
+    float2 p=at+jitter;int2 b=int2(floor(p));float2 w=frac(p);
     float4 d=float4(clean(sourceDepth.Load(int3(clamp(b,int2(0,0),int2(size)-1),0))),
         clean(sourceDepth.Load(int3(clamp(b+int2(1,0),int2(0,0),int2(size)-1),0))),
         clean(sourceDepth.Load(int3(clamp(b+int2(0,1),int2(0,0),int2(size)-1),0))),

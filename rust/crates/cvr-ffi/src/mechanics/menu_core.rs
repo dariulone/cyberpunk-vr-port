@@ -107,6 +107,7 @@ const TEXT_KEYS: &[(&str, &str, &str)] = &[
     ("save", "Save Game", "Сохранить игру"),
     ("load", "Load Game", "Загрузить игру"),
     ("options", "Settings", "Настройки"),
+    ("modSettings", "Mod Settings", "Настройки модов"),
     ("credits", "Credits", "Титры"),
     ("character", "CHARACTER", "ПЕРСОНАЖ"),
     ("messagesTab", "MESSAGES", "СООБЩЕНИЯ"),
@@ -430,6 +431,9 @@ pub(super) struct Menu {
     pub gp: super::menu_gameplay::Gp,
     pub map: super::menu_map::MapState,
     pub gsettings: super::menu_gsettings::GSettingsState,
+    pub modsettings: super::menu_modsettings::ModSettingsState,
+    pub menu_back_seen: u32,
+    pub pointer_xy: [Option<(f64, f64)>; 2],
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread, where the mechanics tick.
 unsafe impl Send for Menu {}
@@ -572,7 +576,7 @@ pub(super) fn despawn_glass(m: &mut Menu) {
 /// syncGlass: a glass (or icon, or opaque) plane behind each panel, icon and readout, placed and shown with it.
 pub(super) fn sync_glass(m: &mut Menu, c: V3, r: V3, u: V3, moving: bool) {
     let mut want: Vec<GRect> = Vec::new();
-    let full_window = matches!(m.section.as_deref(), Some("map" | "game_settings"));
+    let full_window = matches!(m.section.as_deref(), Some("map" | "game_settings" | "mod_settings"));
     if !full_window {
         for b in &m.icons {
             let ib = b.icon.borrow();

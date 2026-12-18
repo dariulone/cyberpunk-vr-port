@@ -204,6 +204,14 @@ fn should_enter_safe(call: &mut Call) {
         }
     }
 }
+/// PublicSafeDecisions.EnterCondition: vanilla returns true when `m_inFocusMode && !m_rangedAttackPressed`,
+/// which would bounce a raised firearm into PublicSafe whenever the player opens the scanner out of combat.
+fn public_safe_enter(call: &mut Call) {
+    let (sc, si) = (call.arg_handle(0), call.arg_handle(1));
+    if is_firearms(&si) && raised(&sc, &si) {
+        call.set_result_bool(false);
+    }
+}
 
 // ---------------------------------------------------------------- the manual reload
 /// The guns whose dry fire stays silent.
@@ -241,7 +249,7 @@ fn to_reload(call: &mut Call) {
             return false;
         }
         if flag(&si, "IsActionJustPressed", &[n("RangedAttack")]) {
-            if !SILENT_DRY.contains(&name.as_str()) {
+            if !SILENT_DRY.contains(&name.as_str()) && !super::weapon::is_blackwall_force_weapon(&weapon) {
                 rt::static_call("GameObject", "PlaySound", &[A::H(&weapon), n("w_gun_shotgun_power_tactician_dry_fire")]);
             }
             return false;
@@ -594,8 +602,7 @@ fn dual_hand_released(this: &Handle, sc: &Handle, si: &Handle) -> bool {
         !right
     }
 }
-/// VRFingerSemiAuto: a semi-automatic of the player's, the trigger route on, no forced shot, not mounted, not in the
-/// scanner, not in Valentino's Frenzy.
+/// VRFingerSemiAuto: a semi-automatic of the player's, the trigger route on, no forced shot, not mounted, not in Valentino's Frenzy.
 fn finger_semi_auto(this: &Handle, sc: &Handle, si: &Handle) -> bool {
     trigger_enabled()
         && is_player(&owner(si))
@@ -603,7 +610,6 @@ fn finger_semi_auto(this: &Handle, sc: &Handle, si: &Handle) -> bool {
         && !quest_forced(this, sc)
         && !psm_bool(si, "QuestForceShoot")
         && !psm_bool(si, "MountedToVehicle")
-        && !flag(this, "IsInVisionModeActiveState", &[A::H(sc), A::H(si)])
         && !frenzy(this, si)
 }
 fn finger_action_for(this: &Handle) -> u64 {
@@ -683,7 +689,6 @@ fn released_full_auto(this: &Handle, sc: &Handle, si: &Handle) -> bool {
             || charged
             || !is_player(&owner(si))
             || super::reds_hooks::dual_triggers().0
-            || flag(this, "IsInVisionModeActiveState", &[A::H(sc), A::H(si)])
             || frenzy(this, si)
             || psm_bool(si, "MountedToVehicle")
             || psm_bool(si, "QuestForceShoot")
@@ -875,7 +880,7 @@ fn no_fire_delay(call: &mut Call) {
 }
 
 /// The hooks, in reds_hooks' table.
-pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 47] = [
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 48] = [
     ("EquipmentBaseTransition", "HandleWeaponEquip", Kind::Before, first_equip_prevent),
     ("EquipmentBaseTransition", "HandleWeaponEquip", Kind::After, equip_raise),
     ("ReadyEvents", "OnTick", Kind::Before, no_idle_break),
@@ -887,6 +892,7 @@ pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 47] = [
     ("PublicSafeEvents", "RequestWeaponUnequipNotifyUpperBody", Kind::Override, no_auto_unequip),
     ("UpperBodyEventsTransition", "UpdateSwitchItem", Kind::Override, update_switch_item),
     ("PublicSafeDecisions", "ShouldLeaveSafe", Kind::Override, should_leave_safe),
+    ("PublicSafeDecisions", "EnterCondition", Kind::Override, public_safe_enter),
     ("DefaultTransition", "ShouldEnterSafe", Kind::Override, should_enter_safe),
     ("NoAmmoDecisions", "ToReload", Kind::Override, to_reload),
     ("AimWalkDecisions", "EnterCondition", Kind::Override, aim_walk),

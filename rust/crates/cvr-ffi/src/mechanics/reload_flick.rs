@@ -59,7 +59,7 @@ fn sample(side: usize) -> Option<Vec<[f32; 4]>> {
     if native::<bool>("VRWeaponTriggerEnabled", &[]) != Some(true) || paused() {
         return None;
     }
-    let weapon_side = if native::<bool>("VRWeaponInLeftHand", &[]) == Some(true) { 0 } else { 1 };
+    let weapon_side = if super::weapon_in_left_hand() { 0 } else { 1 };
     if weapon_side != side || super::belt::shared(if side == 1 { 160 } else { 154 }) > 0.2 {
         return None;
     }

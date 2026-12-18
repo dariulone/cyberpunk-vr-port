@@ -2141,36 +2141,64 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
         // widget is far taller than its text, which starts at its top: the canvas shows a band of half the map's height
         // under it, about three lines, and clips the rest. The band is there whenever the map is projected, so the
         // image keeps its size when the quest text comes and goes.
+        // Keep VEHICLE_MINIMAP canvas height permanently at `map_h * (1 + GAP + BAND)` both on foot and in vehicles
+        // so boarding/exiting a vehicle NEVER resizes the minimap canvas or recreates Scratch + 3x Canvas!
+        // On foot (`!projected_map`), the bottom band stays transparent (alpha=0) and `hud_rect[3]` scales by the
+        // same ratio so the visible top map band lands on the exact same HUD pixels.
         {
             const TEXT: f32 = 0.75;
             const GAP: f32 = 0.04;
             const BAND: f32 = 0.5;
             let map = &mut snapshots[VEHICLE_MINIMAP as usize];
             let quest = quest_sprite.filter(|&q| q < map.sprites.len());
-            if projected_map && map.width != 0 && map.height != 0 && map.windshield_map && map_rect.width > 1.0 && map_rect.height > 1.0 {
-                let place = cvr_body::vehicle_minimap::minimap_placement_for(cabin.bike);
+            if map_rect.width > 1.0 && map_rect.height > 1.0 && map.width != 0 && map.height != 0 {
                 let (map_w, map_h) = (map.width as f32, map.height as f32);
-                let scale = map_w / map_rect.width * TEXT;
-                map.height = (map_h * (1.0 + GAP + BAND)).round() as u32;
-                map.windshield_split = map_h / map.height as f32;
-                if let Some(q) = quest {
-                    if quest_rect.width > 1.0 && quest_rect.height > 1.0 {
-                        let (mut w, mut h) = (quest_rect.width * scale, quest_rect.height * scale);
-                        if w > map_w {
-                            h *= map_w / w;
-                            w = map_w;
+                let full_h = (map_h * (1.0 + GAP + BAND)).round() as u32;
+                let ratio = full_h as f32 / map_h;
+                map.height = full_h;
+                map.windshield_split = map_h / full_h as f32;
+                if projected_map && map.windshield_map {
+                    let place = cvr_body::vehicle_minimap::minimap_placement_for(cabin.bike);
+                    let scale = map_w / map_rect.width * TEXT;
+                    if let Some(q) = quest {
+                        if quest_rect.width > 1.0 && quest_rect.height > 1.0 {
+                            let (mut w, mut h) = (quest_rect.width * scale, quest_rect.height * scale);
+                            if w > map_w {
+                                h *= map_w / w;
+                                w = map_w;
+                            }
+                            let text = &mut map.sprites[q];
+                            text.x = 0.0;
+                            text.y = map_h * (1.0 + GAP);
+                            text.width = w;
+                            text.height = h * (place.width / map_w) / (place.height / map_h);
+                        } else {
+                            map.sprites.remove(q);
                         }
-                        let text = &mut map.sprites[q];
-                        text.x = 0.0;
-                        text.y = map_h * (1.0 + GAP);
-                        text.width = w;
-                        text.height = h * (place.width / map_w) / (place.height / map_h);
-                    } else {
+                    }
+                } else {
+                    map.hud_rect[3] *= ratio;
+                    if let Some(q) = quest {
                         map.sprites.remove(q);
                     }
                 }
             } else if let Some(q) = quest {
                 map.sprites.remove(q); // no map to hang under this frame
+            }
+        }
+        // Channel 4 (`HIT_MARKER`) only draws the tiny center hit indicator while its VR panel size comes solely from
+        // `hud_fov` and canvas aspect ratio: half-res canvas cuts first-hit VRAM & creation cost by 4x (120 -> 30 MiB).
+        {
+            let hm = &mut snapshots[HIT_MARKER as usize];
+            if hm.width >= 512 && hm.height >= 512 {
+                hm.width = (hm.width / 2).max(256);
+                hm.height = (hm.height / 2).max(256);
+                for sp in &mut hm.sprites {
+                    sp.x *= 0.5;
+                    sp.y *= 0.5;
+                    sp.width *= 0.5;
+                    sp.height *= 0.5;
+                }
             }
         }
         let t_tail = now_qpc();

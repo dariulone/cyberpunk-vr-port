@@ -453,6 +453,14 @@ class FoveatedBench(unittest.TestCase):
             'xr_foveated_lights_vrs': '0', 'xr_foveated_light_buffers': '0',
             'xr_foveated_fog': '0', 'xr_foveated_rt_filter': '0', 'xr_foveated_rt_trace': '0',
         }))
+        # Balanced (preset 1) leaves lights_vrs=0, so zeroing the 6 active passes makes it inactive unless lights_vrs is opted in.
+        bal_zero = {
+            'xr_foveated_lighting': '1', 'xr_foveated_ao': '0', 'xr_foveated_ssr': '0',
+            'xr_foveated_light_buffers': '0', 'xr_foveated_fog': '0',
+            'xr_foveated_rt_filter': '0', 'xr_foveated_rt_trace': '0',
+        }
+        self.assertIsNone(gf.resolve_foveated_region({}, bal_zero))
+        self.assertEqual(gf.resolve_foveated_region({}, {**bal_zero, 'xr_foveated_lights_vrs': '1'}), [70.0, 65.0, 0.0, 0.0])
         # Leaving any newly merged pass (fog, rt_filter, rt_trace) active keeps the region active.
         for key in ('xr_foveated_fog', 'xr_foveated_rt_filter', 'xr_foveated_rt_trace'):
             self.assertEqual(gf.resolve_foveated_region({}, {key: '1'}), [70.0, 65.0, 0.0, 0.0])

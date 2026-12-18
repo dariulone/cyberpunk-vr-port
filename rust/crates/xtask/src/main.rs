@@ -258,7 +258,7 @@ const GIT: &str = "$(git -C $RepoRoot rev-parse --short HEAD 2>$null)";
 const DATE: &str = "$(Get-Date -Format \"yyyy-MM-dd\")";
 
 fn dist(args: &[String]) -> R<()> {
-    let mut version = "0.3.0".to_string();
+    let mut version = "0.3.1".to_string();
     let mut build_dir = release::DEFAULT_BUILD_DIR.to_string();
     let (mut zip, mut force) = (false, false);
     let mut it = args.iter();
@@ -304,16 +304,20 @@ fn dist(args: &[String]) -> R<()> {
         p.add(&need(release.join("config\\tweakdb").join(n), &format!("TweakDB names {n}"))?, &format!("{plugin}\\config\\tweakdb\\{n}"))?;
     }
     // ---- DLSS 5 NEURAL RENDERING's runtime (cvr-render neural_render.rs): beside the game's exe, loaded and called by
-    // the port's helper (cyberpunkvrport\nvngx.dll_dlssnr.dll), not by the driver's signed loader. NVIDIA's binary is not
-    // in git; the copy at externals\dlss5\nvngx_dlssnr.dll goes in (0.2.6: NVIDIA's signed 310.8.0, 158 MB -- the
-    // 310.9.16 of 0.2.5 was a modified 263 MB build)
-    let nr = root.join("externals\\dlss5\\nvngx_dlssnr.dll");
+    // the port's helper (cyberpunkvrport\nvngx.dll_dlssnr.dll), not by the driver's signed loader. The binary is not in
+    // git; externals\dlss5\nvngx_dlssnr.dll goes in by default (310.9.16.0 openNR, 263 MB -- ~2.0x faster than signed
+    // 310.8.0.0 on RTX 5070 Ti: 4.18 ms vs 7.57 ms at foveated 50x50% @ 75% scale). Falls back to 310.9.16-unsigned if
+    // the top-level copy has not been promoted yet.
+    let nr_default = root.join("externals\\dlss5\\nvngx_dlssnr.dll");
+    let nr_310_9_16 = root.join("externals\\dlss5\\310.9.16-unsigned\\nvngx_dlssnr.dll");
+    let nr = if nr_default.exists() { nr_default } else { nr_310_9_16 };
     if !nr.exists() {
         println!("  note: no {} -- the package has no DLSS 5 Neural Rendering runtime (the player supplies NVIDIA's)", nr.display());
     } else {
         p.add(&nr, "bin\\x64\\nvngx_dlssnr.dll")?;
-        let signed = if pe_has_signature(&nr) == Some(true) { "signed by NVIDIA" } else { "NOT signed" };
-        println!("  DLSS 5 NR runtime: bin\\x64\\nvngx_dlssnr.dll ({signed})");
+        let signed = if pe_has_signature(&nr) == Some(true) { "signed by NVIDIA" } else { "310.9.16 / unsigned" };
+        let mb = fs::metadata(&nr).map(|m| m.len() / (1024 * 1024)).unwrap_or(0);
+        println!("  DLSS 5 NR runtime: bin\\x64\\nvngx_dlssnr.dll ({mb} MB, {signed})");
     }
     // ---- ANR FG (Apex Neural Rendering, github.com/apex-compute/ANR): the frame generator's dlssg folder, unchanged
     // (cmake/NativeFramegen.cmake fetches the pinned release beside the plugin; cvr-render anr_fg.rs loads it from
@@ -415,7 +419,7 @@ fn dist(args: &[String]) -> R<()> {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_ambient_eye\\{name}"))?;
     }
-    for f in counted("stereo_rt", 45, "ray-traced reflection and foveated RT twins")? {
+    for f in counted("stereo_rt", 56, "ray-traced reflection, foveated RT, and Path Tracing twins")? {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_rt\\{name}"))?;
     }

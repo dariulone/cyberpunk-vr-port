@@ -773,9 +773,10 @@ pub(super) fn dev_smartlock_status() -> String {
             .collect();
         (c, st.params_calls, st.has_smart_link, st.last_raw_targets, list)
     };
-    let (assist_ok, cone_pct, grace_ms, cone_updates, grace_holds) = cvr_rig::vrik::weapon_aim::smart_gun_assist_stats();
+    let (assist_ok, cone_pct, grace_ms, cone_updates, grace_holds, spread_clamps, sticky_boosts) =
+        cvr_rig::vrik::weapon_aim::smart_gun_assist_stats();
     let mut out = format!(
-        "{ch} | smartParams={params_calls} hasLink={has_link} rawTargets={raw_targets} tracked={} smartAssist(hook={} cone={cone_pct}% grace={grace_ms}ms updates={cone_updates} holds={grace_holds})",
+        "{ch} | smartParams={params_calls} hasLink={has_link} rawTargets={raw_targets} tracked={} smartAssist(hook={} cone={cone_pct}% grace={grace_ms}ms updates={cone_updates} holds={grace_holds} spreadClamps={spread_clamps} sticky={sticky_boosts})",
         target_snap.len(),
         if assist_ok { 1 } else { 0 }
     );
@@ -870,7 +871,7 @@ pub(super) fn dev_smartlock_status() -> String {
     out
 }
 
-pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 15] = [
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 17] = [
     ("gameCameraSystem", "ProjectPoint", Kind::After, project_point),
     ("gameaiCyberwareBreachGameController", "OnBreachDataChanged", Kind::After, breach_changed),
     ("NpcNameplateGameController", "OnScreenProjectionUpdate", Kind::After, nameplate),
@@ -886,4 +887,6 @@ pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 15] = [
     ("CrosshairGameController_Smart_Rifl", "OnSmartGunParams", Kind::After, smart_gun_params),
     ("CrosshairGameController_Smart_Rifl", "ReturnAllTargetsToPool", Kind::After, smart_return_all),
     ("CrosshairGameController_Smart_Rifl", "OnCrosshairStateChange", Kind::After, smart_state_change),
+    ("CrosshairGameController_Jailbreak_Smart", "OnPreIntro", Kind::After, smart_state_change),
+    ("CrosshairGameController_Jailbreak_Smart", "OnCrosshairStateChange", Kind::After, smart_state_change),
 ];

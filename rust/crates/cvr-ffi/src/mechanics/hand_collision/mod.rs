@@ -681,12 +681,25 @@ impl State {
         let off = EXACT_OFF.load(std::sync::atomic::Ordering::Relaxed);
         if self.wb.exact_for != Some(out) || now - self.wb.exact_at > 2.0 || off == self.wb.exact.is_some() {
             let was = self.wb.exact.as_ref().map(|e| e.parts.len());
-            self.wb.exact = if off { None } else { super::loose_hands::exact_shape_without(&w, out).map(std::sync::Arc::new) };
-            let n = self.wb.exact.as_ref().map(|e| e.parts.len());
-            if self.wb.exact_for != Some(out) || n != was {
-                cvr_host::vlog!("[HandColl] the gun's exact shape: {:?} parts{}\n", n, if out.is_some() { ", its magazine out" } else { "" });
+            if off {
+                self.wb.exact = None;
+                (self.wb.exact_for, self.wb.exact_at, self.wb.sent_at) = (Some(out), now, -10.0);
+            } else {
+                match super::loose_hands::exact_shape_without_nonblocking(&w, out) {
+                    super::loose_hands::ExactShapePoll::Ready(shape) => {
+                        self.wb.exact = shape.map(std::sync::Arc::new);
+                        let n = self.wb.exact.as_ref().map(|e| e.parts.len());
+                        if self.wb.exact_for != Some(out) || n != was {
+                            cvr_host::vlog!("[HandColl] the gun's exact shape: {:?} parts{}\n", n, if out.is_some() { ", its magazine out" } else { "" });
+                        }
+                        (self.wb.exact_for, self.wb.exact_at, self.wb.sent_at) = (Some(out), now, -10.0);
+                    }
+                    super::loose_hands::ExactShapePoll::Pending => {
+                        // Retry shortly once background BVH worker completes without blocking GameThread.
+                        self.wb.exact_at = now - 1.92;
+                    }
+                }
             }
-            (self.wb.exact_for, self.wb.exact_at, self.wb.sent_at) = (Some(out), now, -10.0);
         }
         if self.wb.side != holder {
             self.weapon_body_clear();

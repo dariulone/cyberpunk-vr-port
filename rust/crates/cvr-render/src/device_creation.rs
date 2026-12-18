@@ -12,14 +12,18 @@ use cvr_host::fast::FastMap;
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering::*};
 use std::ffi::CString;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::{Interface, GUID, HRESULT};
+use windows::Win32::Foundation::S_OK;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12Device, ID3D12Device1, ID3D12Device2, ID3D12Device4, ID3D12Device5, ID3D12Heap,
-    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    ID3D12Device, ID3D12Device1, ID3D12Device2, ID3D12Device3, ID3D12Device4, ID3D12Device5,
+    ID3D12Heap, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_PROPERTIES,
     D3D12_RESOURCE_DESC,
+};
+use crate::streaming_heap_cache::{
+    self, CacheConfig, CreatePlacedRawFn, StreamingHeapCache,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory4, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
@@ -85,7 +89,7 @@ fn r<T>(p: *const T) -> &'static T {
 extern "C" {
     static CyberpunkVR_CreationCounts: [AtomicU64; 15];
     static CyberpunkVR_VideoMemoryMB: [AtomicU64; 2];
-    static CyberpunkVR_StreamingPlaced: i32;
+    static mut CyberpunkVR_StreamingPlaced: i32;
     static mut CyberpunkVR_StreamingPlacedState: u32;
     static CyberpunkVR_CreationStacks: i32;
     static mut CyberpunkVR_DebugDescHeapResized: u32;
@@ -312,28 +316,33 @@ fn note_creation_stack(
 
 // ---- the video memory -----------------------------------------------------------------------------------------------
 
-/// The process's video memory against its budget, local and non-local: every 256th committed creation and every
-/// 16384th submission (~17 s).
-fn log_video_memory(device: *mut c_void, when: &str, count: u64) {
-    static ADAPTER: AtomicUsize = AtomicUsize::new(0);
-    static TRIED: AtomicBool = AtomicBool::new(false);
-    if !TRIED.swap(true, AcqRel) {
+static DXGI_ADAPTER: AtomicUsize = AtomicUsize::new(0);
+static DXGI_ADAPTER_TRIED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_dxgi_adapter(device: *mut c_void) {
+    if device.is_null() || DXGI_ADAPTER.load(Acquire) != 0 {
+        return;
+    }
+    if !DXGI_ADAPTER_TRIED.swap(true, AcqRel) {
         // SAFETY: the caller's device; a DXGI factory of our own.
         unsafe {
             if let Some(d) = ID3D12Device::from_raw_borrowed(&device) {
                 if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() {
                     if let Ok(a) = factory.EnumAdapterByLuid::<IDXGIAdapter3>(d.GetAdapterLuid()) {
-                        ADAPTER.store(a.into_raw() as usize, Release);
+                        DXGI_ADAPTER.store(a.into_raw() as usize, Release);
                     }
                 }
             }
         }
     }
-    let raw = ADAPTER.load(Acquire) as *mut c_void;
+}
+
+/// Returns `(local_usage, local_budget, shared_usage, shared_budget)` in bytes.
+fn query_dxgi_vram(device: *mut c_void) -> Option<(u64, u64, u64, u64)> {
+    ensure_dxgi_adapter(device);
+    let raw = DXGI_ADAPTER.load(Acquire) as *mut c_void;
     // SAFETY: the adapter kept for the process.
-    let Some(adapter) = (unsafe { IDXGIAdapter3::from_raw_borrowed(&raw) }) else {
-        return;
-    };
+    let adapter = unsafe { IDXGIAdapter3::from_raw_borrowed(&raw) }?;
     let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     // SAFETY: plain queries into locals.
@@ -345,21 +354,39 @@ fn log_video_memory(device: *mut c_void, when: &str, count: u64) {
     let mb = unsafe { &*(&raw const CyberpunkVR_VideoMemoryMB) };
     mb[0].store(local.CurrentUsage >> 20, Relaxed);
     mb[1].fetch_max(local.CurrentUsage >> 20, Relaxed);
+    Some((
+        local.CurrentUsage,
+        local.Budget,
+        shared.CurrentUsage,
+        shared.Budget,
+    ))
+}
+
+/// The process's video memory against its budget, local and non-local: every 256th committed creation and every
+/// 16384th submission (~17 s).
+fn log_video_memory(device: *mut c_void, when: &str, count: u64) {
+    let Some((local_usage, local_budget, shared_usage, shared_budget)) = query_dxgi_vram(device)
+    else {
+        return;
+    };
     let c = counts();
     if !cvr_host::log::verbose() {
         return;
     }
     log(&format!(
         "[creation] video memory after {count} {when}: local {} / {} MB budget, non-local {} / {} MB; since launch {} graphics pipelines, {} with a mesh shader",
-        local.CurrentUsage >> 20,
-        local.Budget >> 20,
-        shared.CurrentUsage >> 20,
-        shared.Budget >> 20,
+        local_usage >> 20,
+        local_budget >> 20,
+        shared_usage >> 20,
+        shared_budget >> 20,
         c[5].load(Relaxed),
         c[14].load(Relaxed)
     ));
 }
 fn note_video_memory(device: *mut c_void) {
+    if !cvr_host::log::verbose() {
+        return;
+    }
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let n = CALLS.fetch_add(1, Relaxed) + 1;
     if n % 256 == 1 {
@@ -420,9 +447,130 @@ fn write_code_u32(address: usize, value: u32) -> bool {
     true
 }
 
-/// STREAMED RESOURCES INTO THE ALLOCATOR'S HEAPS: the engine's dedicated-allocation limits (textures over 256 x 256
-/// texels, buffers over 256 KB) raised to 16 M texels and 32 MB, the original bytes checked first.
-fn apply_streaming_placed(on: bool) {
+static STREAMING_CACHE: OnceLock<StreamingHeapCache> = OnceLock::new();
+static STREAMING_CACHE_ENABLED: AtomicBool = AtomicBool::new(false);
+static RESIDENCY_HOOKS_PROBED: AtomicBool = AtomicBool::new(false);
+static RESIDENCY_HOOKS_READY: AtomicBool = AtomicBool::new(false);
+static STREAMING_SITES_VERIFIED: OnceLock<bool> = OnceLock::new();
+static D3D12MA_PATCHED: AtomicBool = AtomicBool::new(false);
+static CACHE_SITE_MATCHED_TEX: AtomicU64 = AtomicU64::new(0);
+static CACHE_SITE_MATCHED_BUF: AtomicU64 = AtomicU64::new(0);
+static CACHE_SITE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+// Cyberpunk 2077 2.51 verified streaming creation sites (zero machine-code modification in Mode 2,
+// preserving all code-hash checks in ia_binding.rs / buffer_read.rs / texture_receipts.rs):
+// - sub_1438F3040 (DEFAULT non-RT/DS/UAV textures): call sub_143914BB0 at exe+0x38F31D4 -> ret exe+0x38F31D9
+// - sub_1438E7720 (DEFAULT non-pooled buffers):     call sub_143914BB0 at exe+0x38E7BA3 -> ret exe+0x38E7BA8
+// - sub_1439150D0 (D3D12MA::AllocateCommittedResource): exe+0x39150D0..0x391555E
+// Notably excludes sub_1438E9ED0 (class-1 constant buffer pools, ret exe+0x38EA0E3).
+const STREAM_TEX_CALL_RVA: usize = 0x38F31D4;
+const STREAM_TEX_RET_RVA: usize = 0x38F31D9;
+const STREAM_TEX_CALL_BYTES: [u8; 5] = [0xE8, 0xD7, 0x19, 0x02, 0x00];
+const STREAM_BUF_CALL_RVA: usize = 0x38E7BA3;
+const STREAM_BUF_RET_RVA: usize = 0x38E7BA8;
+const STREAM_BUF_CALL_BYTES: [u8; 5] = [0xE8, 0x08, 0xD0, 0x02, 0x00];
+const ALLOC_COMMITTED_START_RVA: usize = 0x39150D0;
+const ALLOC_COMMITTED_END_RVA: usize = 0x391555E;
+
+fn streaming_cache() -> &'static StreamingHeapCache {
+    STREAMING_CACHE.get_or_init(|| StreamingHeapCache::new(CacheConfig::default()))
+}
+
+fn streaming_cache_has_active_heaps() -> bool {
+    STREAMING_CACHE
+        .get()
+        .is_some_and(|c| c.has_active_heaps())
+}
+
+fn exe_image_size() -> usize {
+    static SIZE: AtomicUsize = AtomicUsize::new(0);
+    let cached = SIZE.load(Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let exe = exe_base();
+    if exe == 0 {
+        return 0;
+    }
+    // SAFETY: process's own PE headers.
+    let sz = unsafe {
+        let dos = exe as *const windows_sys::Win32::System::SystemServices::IMAGE_DOS_HEADER;
+        let nt = (exe + (*dos).e_lfanew as usize)
+            as *const windows_sys::Win32::System::Diagnostics::Debug::IMAGE_NT_HEADERS64;
+        (*nt).OptionalHeader.SizeOfImage as usize
+    };
+    SIZE.store(sz, Relaxed);
+    sz
+}
+
+fn verify_streaming_cache_sites() -> bool {
+    *STREAMING_SITES_VERIFIED.get_or_init(|| {
+        let exe = exe_base();
+        let sz = exe_image_size();
+        if exe == 0 || sz <= STREAM_TEX_CALL_RVA + 5 || sz <= STREAM_BUF_CALL_RVA + 5 {
+            return false;
+        }
+        // SAFETY: verified within the exe image bounds.
+        let (tex, buf) = unsafe {
+            (
+                core::slice::from_raw_parts((exe + STREAM_TEX_CALL_RVA) as *const u8, 5),
+                core::slice::from_raw_parts((exe + STREAM_BUF_CALL_RVA) as *const u8, 5),
+            )
+        };
+        let ok = tex == STREAM_TEX_CALL_BYTES && buf == STREAM_BUF_CALL_BYTES;
+        if !ok {
+            log(&format!(
+                "[creation] streaming-heap-cache: 2.51 call-site bytes differ (tex={:02X?} buf={:02X?}), disabled",
+                tex, buf
+            ));
+        }
+        ok
+    })
+}
+
+#[inline(never)]
+fn is_verified_streaming_caller() -> bool {
+    let exe = exe_base();
+    let exe_size = exe_image_size();
+    if exe == 0 || exe_size == 0 {
+        return false;
+    }
+    let mut frames = [core::ptr::null_mut::<c_void>(); 8];
+    // SAFETY: stack trace into local array, skipping this helper frame.
+    let n = unsafe {
+        windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, &mut frames, None)
+    };
+    let mut in_alloc_committed = false;
+    let mut matched_tex = false;
+    let mut matched_buf = false;
+    for &f in &frames[..n as usize] {
+        let a = f as usize;
+        if a >= exe && a < exe + exe_size {
+            let rva = a - exe;
+            if (ALLOC_COMMITTED_START_RVA..ALLOC_COMMITTED_END_RVA).contains(&rva) {
+                in_alloc_committed = true;
+            } else if rva == STREAM_TEX_RET_RVA {
+                matched_tex = true;
+            } else if rva == STREAM_BUF_RET_RVA {
+                matched_buf = true;
+            }
+        }
+    }
+    if in_alloc_committed && matched_tex {
+        CACHE_SITE_MATCHED_TEX.fetch_add(1, Relaxed);
+        true
+    } else if in_alloc_committed && matched_buf {
+        CACHE_SITE_MATCHED_BUF.fetch_add(1, Relaxed);
+        true
+    } else {
+        CACHE_SITE_SKIPPED.fetch_add(1, Relaxed);
+        false
+    }
+}
+
+/// STREAMED RESOURCES INTO THE ALLOCATOR'S HEAPS (Mode 1): the engine's dedicated-allocation limits
+/// (textures over 256 x 256 texels, buffers over 256 KB) raised to 16 M texels and 32 MB, the original bytes checked first.
+fn apply_streaming_placed(on: bool) -> bool {
     struct Site {
         rva: usize,
         opcode: &'static [u8],
@@ -462,7 +610,7 @@ fn apply_streaming_placed(on: bool) {
                 "[creation] streaming-placed: bytes at exe+{:X} differ (imm 0x{current:X}), not patched",
                 s.rva
             ));
-            return;
+            return false;
         }
     }
     for s in &SITES {
@@ -471,6 +619,7 @@ fn apply_streaming_placed(on: bool) {
             if on { s.raised } else { s.original },
         );
     }
+    D3D12MA_PATCHED.store(on, Release);
     // SAFETY: as above.
     unsafe {
         core::ptr::write_volatile(
@@ -480,7 +629,7 @@ fn apply_streaming_placed(on: bool) {
     };
     log(&format!(
         "[creation] streaming-placed {}: texture limit 0x{:X} texels, buffer limit 0x{:X} bytes",
-        if on { "on" } else { "off" },
+        if on { "on (mode=1 D3D12MA)" } else { "restored (vanilla thresholds)" },
         if on {
             SITES[0].raised
         } else {
@@ -492,21 +641,91 @@ fn apply_streaming_placed(on: bool) {
             SITES[1].original
         }) + 1
     ));
+    true
 }
-/// PollStreamingPlaced, from the queue's ExecuteCommandLists: applied when the key changes.
+
+/// PollStreamingPlaced, from ExecuteCommandLists and vrport.ini apply: enforces strictly mutually
+/// exclusive modes: 0 = Vanilla, 1 = D3D12MA (default), 2 = StreamingHeapCache (experimental).
 #[no_mangle]
 pub extern "C" fn cvr_poll_streaming_placed() {
-    static APPLIED: AtomicI32 = AtomicI32::new(0);
+    static APPLIED: AtomicI32 = AtomicI32::new(-1);
     // SAFETY: an export of the C++ half.
     let wanted =
-        (unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_StreamingPlaced) } != 0) as i32;
-    let seen = APPLIED.load(Relaxed);
+        unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_StreamingPlaced) }.clamp(0, 2);
+    let seen = APPLIED.load(Acquire);
     if seen != wanted
         && APPLIED
             .compare_exchange(seen, wanted, AcqRel, Relaxed)
             .is_ok()
     {
-        apply_streaming_placed(wanted != 0);
+        // If leaving Mode 2, stop intercepting new allocations and drain idle/quarantined heaps
+        // immediately. Residency translation hooks remain active for any surviving placed resources
+        // until their final Release().
+        if seen == 2 && wanted != 2 {
+            STREAMING_CACHE_ENABLED.store(false, Release);
+            if let Some(cache) = STREAMING_CACHE.get() {
+                cache.trim(true);
+            }
+            log("[creation] streaming-heap-cache off (idle/quarantine drained; live residency translation kept)");
+        }
+        match wanted {
+            0 => {
+                STREAMING_CACHE_ENABLED.store(false, Release);
+                if D3D12MA_PATCHED.load(Acquire) {
+                    apply_streaming_placed(false);
+                } else {
+                    // SAFETY: export of C++ half.
+                    unsafe {
+                        core::ptr::write_volatile(&raw mut CyberpunkVR_StreamingPlacedState, 2)
+                    };
+                    log("[creation] streaming-placed off (mode=0 vanilla, exe untouched)");
+                }
+            }
+            1 => {
+                STREAMING_CACHE_ENABLED.store(false, Release);
+                apply_streaming_placed(true);
+            }
+            2 => {
+                if D3D12MA_PATCHED.load(Acquire) {
+                    apply_streaming_placed(false);
+                }
+                let hooks_blocked =
+                    RESIDENCY_HOOKS_PROBED.load(Acquire) && !RESIDENCY_HOOKS_READY.load(Acquire);
+                if hooks_blocked {
+                    STREAMING_CACHE_ENABLED.store(false, Release);
+                    if let Some(cache) = STREAMING_CACHE.get() {
+                        cache.trim(true);
+                    }
+                    // SAFETY: export of C++ half.
+                    unsafe {
+                        core::ptr::write_volatile(
+                            &raw mut CyberpunkVR_StreamingPlacedState,
+                            0xFFFF_FFFF,
+                        )
+                    };
+                    log("[creation] streaming-heap-cache disabled: mandatory residency/creation hooks failed");
+                } else if verify_streaming_cache_sites() {
+                    let cache = streaming_cache();
+                    cache.trim(false); // clear any pressure_bypass from a previous toggle
+                    STREAMING_CACHE_ENABLED.store(true, Release);
+                    // SAFETY: export of C++ half.
+                    unsafe {
+                        core::ptr::write_volatile(&raw mut CyberpunkVR_StreamingPlacedState, 3)
+                    };
+                    log("[creation] streaming-heap-cache on (mode=2, verified 2.51 sites, exe untouched, min=256KB cap=128MB ttl=6s quarantine=3)");
+                } else {
+                    STREAMING_CACHE_ENABLED.store(false, Release);
+                    // SAFETY: export of C++ half.
+                    unsafe {
+                        core::ptr::write_volatile(
+                            &raw mut CyberpunkVR_StreamingPlacedState,
+                            0xFFFF_FFFF,
+                        )
+                    };
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -614,19 +833,207 @@ type CreateRootSignatureFn = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> HRESULT;
 
+type MakeResidentFn =
+    unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT;
+type EvictFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT;
+type SetResidencyPriorityFn =
+    unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *const u32) -> HRESULT;
+type EnqueueMakeResidentFn =
+    unsafe extern "system" fn(*mut c_void, i32, u32, *const *mut c_void, *mut c_void, u64) -> HRESULT;
+
 static ORIGINAL_COMMITTED: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_COMMITTED1: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_PLACED: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ROOT_SIGNATURE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_PIPELINE_LIBRARY: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_MAKE_RESIDENT: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_EVICT: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_SET_RESIDENCY_PRIORITY: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_ENQUEUE_MAKE_RESIDENT: AtomicUsize = AtomicUsize::new(0);
+
+static RESIDENCY_CALLS_MAKE_RESIDENT: AtomicU64 = AtomicU64::new(0);
+static RESIDENCY_CALLS_EVICT: AtomicU64 = AtomicU64::new(0);
+static RESIDENCY_CALLS_PRIORITY: AtomicU64 = AtomicU64::new(0);
+static RESIDENCY_CALLS_ENQUEUE: AtomicU64 = AtomicU64::new(0);
+static RESIDENCY_TRANS_MAKE_RESIDENT: AtomicU64 = AtomicU64::new(0);
+static RESIDENCY_TRANS_EVICT: AtomicU64 = AtomicU64::new(0);
+static RESIDENCY_TRANS_PRIORITY: AtomicU64 = AtomicU64::new(0);
+static RESIDENCY_TRANS_ENQUEUE: AtomicU64 = AtomicU64::new(0);
+static RESIDENCY_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Translates any cache-backed placed `ID3D12Resource*` in `objects[..num_objects]` to its owning
+/// `ID3D12Heap*` (marking the token `residency_tainted` so its heap is released instead of recycled)
+/// and invokes `f` with the translated pointer array. Zero-allocation fast path for `<= 64` objects.
+unsafe fn with_translated_residency<R>(
+    num_objects: u32,
+    objects: *const *mut c_void,
+    translated_counter: &AtomicU64,
+    f: impl FnOnce(*const *mut c_void, bool) -> R,
+) -> R {
+    let n = num_objects as usize;
+    if n == 0 || objects.is_null() || !streaming_cache_has_active_heaps() {
+        return f(objects, false);
+    }
+    // SAFETY: caller's array of `n` live ID3D12Pageable pointers.
+    let slice = unsafe { core::slice::from_raw_parts(objects, n) };
+    let mut first_translated: Option<(usize, *mut c_void)> = None;
+    for (i, &obj) in slice.iter().enumerate() {
+        if let Some(heap) = unsafe { streaming_heap_cache::translate_pageable_and_taint(obj) } {
+            first_translated = Some((i, heap));
+            break;
+        }
+    }
+    let Some((first_idx, first_heap)) = first_translated else {
+        return f(objects, false);
+    };
+    let mut translated_count = 1u64;
+    if n <= 64 {
+        let mut buf = [core::ptr::null_mut::<c_void>(); 64];
+        buf[..n].copy_from_slice(slice);
+        buf[first_idx] = first_heap;
+        for i in (first_idx + 1)..n {
+            if let Some(heap) =
+                unsafe { streaming_heap_cache::translate_pageable_and_taint(slice[i]) }
+            {
+                buf[i] = heap;
+                translated_count += 1;
+            }
+        }
+        translated_counter.fetch_add(translated_count, Relaxed);
+        f(buf.as_ptr(), true)
+    } else {
+        let mut buf = slice.to_vec();
+        buf[first_idx] = first_heap;
+        for i in (first_idx + 1)..n {
+            if let Some(heap) =
+                unsafe { streaming_heap_cache::translate_pageable_and_taint(slice[i]) }
+            {
+                buf[i] = heap;
+                translated_count += 1;
+            }
+        }
+        translated_counter.fetch_add(translated_count, Relaxed);
+        f(buf.as_ptr(), true)
+    }
+}
+
+unsafe extern "system" fn hook_make_resident(
+    this: *mut c_void,
+    num_objects: u32,
+    objects: *const *mut c_void,
+) -> HRESULT {
+    RESIDENCY_CALLS_MAKE_RESIDENT.fetch_add(1, Relaxed);
+    // SAFETY: original vtable slot 34 saved before patching.
+    let original: MakeResidentFn =
+        unsafe { core::mem::transmute(ORIGINAL_MAKE_RESIDENT.load(Acquire)) };
+    unsafe {
+        with_translated_residency(
+            num_objects,
+            objects,
+            &RESIDENCY_TRANS_MAKE_RESIDENT,
+            |ptr, translated| {
+                let hr = original(this, num_objects, ptr);
+                if hr.is_err() && translated {
+                    RESIDENCY_ERRORS.fetch_add(1, Relaxed);
+                }
+                hr
+            },
+        )
+    }
+}
+
+unsafe extern "system" fn hook_evict(
+    this: *mut c_void,
+    num_objects: u32,
+    objects: *const *mut c_void,
+) -> HRESULT {
+    RESIDENCY_CALLS_EVICT.fetch_add(1, Relaxed);
+    // SAFETY: original vtable slot 35 saved before patching.
+    let original: EvictFn = unsafe { core::mem::transmute(ORIGINAL_EVICT.load(Acquire)) };
+    unsafe {
+        with_translated_residency(
+            num_objects,
+            objects,
+            &RESIDENCY_TRANS_EVICT,
+            |ptr, translated| {
+                let hr = original(this, num_objects, ptr);
+                if hr.is_err() && translated {
+                    RESIDENCY_ERRORS.fetch_add(1, Relaxed);
+                }
+                hr
+            },
+        )
+    }
+}
+
+unsafe extern "system" fn hook_set_residency_priority(
+    this: *mut c_void,
+    num_objects: u32,
+    objects: *const *mut c_void,
+    priorities: *const u32,
+) -> HRESULT {
+    RESIDENCY_CALLS_PRIORITY.fetch_add(1, Relaxed);
+    // SAFETY: original ID3D12Device1 slot 46 saved before patching.
+    let original: SetResidencyPriorityFn =
+        unsafe { core::mem::transmute(ORIGINAL_SET_RESIDENCY_PRIORITY.load(Acquire)) };
+    unsafe {
+        with_translated_residency(
+            num_objects,
+            objects,
+            &RESIDENCY_TRANS_PRIORITY,
+            |ptr, translated| {
+                let hr = original(this, num_objects, ptr, priorities);
+                if hr.is_err() && translated {
+                    RESIDENCY_ERRORS.fetch_add(1, Relaxed);
+                }
+                hr
+            },
+        )
+    }
+}
+
+unsafe extern "system" fn hook_enqueue_make_resident(
+    this: *mut c_void,
+    flags: i32,
+    num_objects: u32,
+    objects: *const *mut c_void,
+    fence: *mut c_void,
+    fence_value: u64,
+) -> HRESULT {
+    RESIDENCY_CALLS_ENQUEUE.fetch_add(1, Relaxed);
+    // SAFETY: original ID3D12Device3 slot 50 saved before patching.
+    let original: EnqueueMakeResidentFn =
+        unsafe { core::mem::transmute(ORIGINAL_ENQUEUE_MAKE_RESIDENT.load(Acquire)) };
+    unsafe {
+        with_translated_residency(
+            num_objects,
+            objects,
+            &RESIDENCY_TRANS_ENQUEUE,
+            |ptr, translated| {
+                let hr = original(this, flags, num_objects, ptr, fence, fence_value);
+                if hr.is_err() && translated {
+                    RESIDENCY_ERRORS.fetch_add(1, Relaxed);
+                }
+                hr
+            },
+        )
+    }
+}
 
 /// ID3D12Device::GetResourceAllocationInfo(0, 1, desc).SizeInBytes, or 0 without a description.
+/// Buffers use the exact D3D12-spec 64 KB alignment formula directly to avoid driver layout queries.
 fn allocation_bytes(device: *mut c_void, desc: *const D3D12_RESOURCE_DESC) -> u64 {
     // SAFETY: the hook's device and the caller's description.
     unsafe {
-        match (ID3D12Device::from_raw_borrowed(&device), desc.as_ref()) {
-            (Some(d), Some(desc)) => d.GetResourceAllocationInfo(0, &[*desc]).SizeInBytes,
-            _ => 0,
+        let Some(d) = desc.as_ref() else {
+            return 0;
+        };
+        if let Some(buf_bytes) = streaming_heap_cache::fast_buffer_allocation_bytes(d) {
+            return buf_bytes;
+        }
+        match ID3D12Device::from_raw_borrowed(&device) {
+            Some(dev) => dev.GetResourceAllocationInfo(0, &[*d]).SizeInBytes,
+            None => 0,
         }
     }
 }
@@ -715,6 +1122,95 @@ unsafe extern "system" fn create_descriptor_heap(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_recycle_committed(
+    this: *mut c_void,
+    hp: *const D3D12_HEAP_PROPERTIES,
+    hf: i32,
+    d: *const D3D12_RESOURCE_DESC,
+    st: i32,
+    cv: *const c_void,
+    session: *mut c_void,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+    timed: bool,
+    caller: usize,
+    start: u64,
+    known_bytes: &mut u64,
+) -> Option<HRESULT> {
+    if !STREAMING_CACHE_ENABLED.load(Acquire)
+        || !RESIDENCY_HOOKS_READY.load(Acquire)
+        || out.is_null()
+        || cvr_host::probe::internal()
+    {
+        return None;
+    }
+    if !StreamingHeapCache::is_desc_eligible(hp, hf, d, st, cv, session, riid) {
+        return None;
+    }
+    let cache = streaming_cache();
+    // Skip stack capture for buffers whose exact size is already outside [min_bytes, max_bytes].
+    if let Some(buf_bytes) = unsafe { d.as_ref() }.and_then(streaming_heap_cache::fast_buffer_allocation_bytes) {
+        *known_bytes = buf_bytes;
+        if buf_bytes < cache.min_bytes() || buf_bytes > cache.max_bytes() {
+            return None;
+        }
+    }
+    if !is_verified_streaming_caller() {
+        return None;
+    }
+    let placed_raw = ORIGINAL_PLACED.load(Acquire);
+    if placed_raw == 0 {
+        return None;
+    }
+    // SAFETY: unhooked ID3D12Device::CreatePlacedResource saved before patching slot 29.
+    let create_placed_raw: CreatePlacedRawFn = unsafe { core::mem::transmute(placed_raw) };
+    let rec = unsafe {
+        cache.try_create_tracked(
+            this,
+            hp,
+            hf,
+            d,
+            st,
+            cv,
+            session,
+            riid,
+            create_placed_raw,
+            Some(known_bytes),
+        )
+    }?;
+    // SAFETY: caller's non-null out pointer.
+    unsafe { *out = rec.resource };
+    if timed {
+        count_time(13, start);
+    }
+    cvr_count_creation(2, rec.allocation_bytes, caller as *const c_void);
+    note_video_memory(this);
+    if stacks_on() {
+        note_creation_stack(true, d, hp, rec.allocation_bytes);
+    }
+    if crate::resource_census::enabled() {
+        if let Some(hp_ref) = unsafe { hp.as_ref() } {
+            // SAFETY: live placed resource.
+            unsafe {
+                crate::resource_census::observe(
+                    rec.resource,
+                    crate::resource_census::Kind::Placed,
+                    d,
+                    hp_ref,
+                    hf,
+                    rec.allocation_bytes,
+                    caller as u64,
+                )
+            };
+        }
+    }
+    // Report actual placed placement + exact GetResourceAllocationInfo().SizeInBytes (not heap_bytes)
+    // to all internal render observers.
+    (rt().placed_created)(rec.resource, rec.heap, 0, rec.allocation_bytes, d, st);
+    Some(S_OK)
+}
+
 unsafe extern "system" fn create_committed_resource(
     this: *mut c_void,
     hp: *const D3D12_HEAP_PROPERTIES,
@@ -729,6 +1225,26 @@ unsafe extern "system" fn create_committed_resource(
     let timed = diagnostics();
     let caller = if timed || crate::resource_census::enabled() { return_address() } else { 0 };
     let start = if timed { clock() } else { 0 };
+    let mut known_bytes = 0u64;
+    if let Some(hr) = unsafe {
+        try_recycle_committed(
+            this,
+            hp,
+            hf,
+            d,
+            st,
+            cv,
+            core::ptr::null_mut(),
+            riid,
+            out,
+            timed,
+            caller,
+            start,
+            &mut known_bytes,
+        )
+    } {
+        return hr;
+    }
     // SAFETY: the original, saved before the slot was replaced.
     let hr = unsafe {
         let original: CreateCommittedFn = core::mem::transmute(ORIGINAL_COMMITTED.load(Acquire));
@@ -739,7 +1255,7 @@ unsafe extern "system" fn create_committed_resource(
     }
     // SAFETY: the caller's out pointer.
     if hr.is_ok() && !out.is_null() && unsafe { !(*out).is_null() } {
-        let bytes = allocation_bytes(this, d);
+        let bytes = if known_bytes != 0 { known_bytes } else { allocation_bytes(this, d) };
         cvr_count_creation(0, bytes, caller as *const c_void);
         note_video_memory(this);
         if stacks_on() {
@@ -772,6 +1288,26 @@ unsafe extern "system" fn create_committed_resource1(
     let timed = diagnostics();
     let caller = if timed || crate::resource_census::enabled() { return_address() } else { 0 };
     let start = if timed { clock() } else { 0 };
+    let mut known_bytes = 0u64;
+    if let Some(hr) = unsafe {
+        try_recycle_committed(
+            this,
+            heap,
+            flags,
+            desc,
+            state,
+            clear,
+            session,
+            iid,
+            out,
+            timed,
+            caller,
+            start,
+            &mut known_bytes,
+        )
+    } {
+        return hr;
+    }
     // SAFETY: as above.
     let result = unsafe {
         let original: CreateCommitted1Fn = core::mem::transmute(ORIGINAL_COMMITTED1.load(Acquire));
@@ -782,7 +1318,7 @@ unsafe extern "system" fn create_committed_resource1(
     }
     // SAFETY: the caller's out pointer.
     if result.is_ok() && !out.is_null() && unsafe { !(*out).is_null() } {
-        let bytes = allocation_bytes(this, desc);
+        let bytes = if known_bytes != 0 { known_bytes } else { allocation_bytes(this, desc) };
         cvr_count_creation(0, bytes, caller as *const c_void);
         note_video_memory(this);
         if stacks_on() {
@@ -1056,6 +1592,48 @@ pub extern "C" fn cvr_patch_device_descriptor_slot(device: *mut c_void) {
     ) {
         (rt.read_observation_unavailable)();
     }
+    // Capture DXGI adapter early for per-Present VRAM pressure checks & dev telemetry.
+    ensure_dxgi_adapter(device);
+    // Slots 34 (MakeResident) & 35 (Evict) on ID3D12Device, slot 46 (SetResidencyPriority) on
+    // ID3D12Device1, and slot 50 (EnqueueMakeResident) on ID3D12Device3: translate any cache-backed
+    // placed ID3D12Resource* to its owning ID3D12Heap* and mark it non-recyclable.
+    let mr_ok = patch_slot(
+        vt,
+        34,
+        hook_make_resident as *const c_void,
+        &ORIGINAL_MAKE_RESIDENT,
+    );
+    let ev_ok = patch_slot(vt, 35, hook_evict as *const c_void, &ORIGINAL_EVICT);
+    let mut dev_borrowed = false;
+    let mut has_dev1 = false;
+    let mut has_dev3 = false;
+    let mut prio_ok = false;
+    let mut enq_ok = false;
+    if let Some(d) = unsafe { ID3D12Device::from_raw_borrowed(&device) } {
+        dev_borrowed = true;
+        if let Ok(device1) = d.cast::<ID3D12Device1>() {
+            has_dev1 = true;
+            prio_ok = patch_slot(
+                vtable(device1.as_raw()),
+                46,
+                hook_set_residency_priority as *const c_void,
+                &ORIGINAL_SET_RESIDENCY_PRIORITY,
+            );
+        }
+        if let Ok(device3) = d.cast::<ID3D12Device3>() {
+            has_dev3 = true;
+            enq_ok = patch_slot(
+                vtable(device3.as_raw()),
+                50,
+                hook_enqueue_make_resident as *const c_void,
+                &ORIGINAL_ENQUEUE_MAKE_RESIDENT,
+            );
+        }
+    }
+    log(&format!(
+        "[creation] residency hooks: make_resident={} evict={} priority={} enqueue={}",
+        mr_ok as i32, ev_ok as i32, prio_ok as i32, enq_ok as i32
+    ));
     log(&format!(
         "[sightaxis] buffer-address map hooked dev={}",
         p(device as usize)
@@ -1079,6 +1657,41 @@ pub extern "C" fn cvr_patch_device_descriptor_slot(device: *mut c_void) {
                 (rt.read_observation_unavailable)();
             }
         }
+    }
+    // Mode 2 (StreamingHeapCache) requires all mandatory residency translation hooks (on whichever
+    // ID3D12Device* interfaces this device exposes) plus CreatePlacedResource and a committed hook.
+    let placed_ok = ORIGINAL_PLACED.load(Acquire) != 0;
+    let committed_ok =
+        ORIGINAL_COMMITTED.load(Acquire) != 0 || ORIGINAL_COMMITTED1.load(Acquire) != 0;
+    let mandatory_ok = dev_borrowed
+        && mr_ok
+        && ev_ok
+        && (!has_dev1 || prio_ok)
+        && (!has_dev3 || enq_ok)
+        && placed_ok
+        && committed_ok;
+    RESIDENCY_HOOKS_READY.store(mandatory_ok, Release);
+    RESIDENCY_HOOKS_PROBED.store(true, Release);
+    if !mandatory_ok && STREAMING_CACHE_ENABLED.swap(false, AcqRel) {
+        if let Some(cache) = STREAMING_CACHE.get() {
+            cache.trim(true);
+        }
+        // SAFETY: export of C++ half.
+        unsafe {
+            core::ptr::write_volatile(&raw mut CyberpunkVR_StreamingPlacedState, 0xFFFF_FFFF)
+        };
+        log(&format!(
+            "[creation] streaming-heap-cache disabled: mandatory residency/creation hook failed (dev={} mr={} ev={} prio={}/{} enq={}/{} placed={} comm={})",
+            dev_borrowed as i32,
+            mr_ok as i32,
+            ev_ok as i32,
+            prio_ok as i32,
+            has_dev1 as i32,
+            enq_ok as i32,
+            has_dev3 as i32,
+            placed_ok as i32,
+            committed_ok as i32
+        ));
     }
     // Slot 16 = CreateRootSignature.
     if patch_slot(
@@ -1466,19 +2079,27 @@ mod table {
         // SAFETY: the device call's own arguments, then its view and descriptor.
         unsafe {
             original(device, desc, handle);
+            let scbo_on = crate::source_cbv_observe::is_active();
+            let audit_on = crate::descriptor_audit::cbv_write_active();
             let mut origin = crate::source_cbv_observe::RawOrigin { cookie: 0, id: 0, owner: core::ptr::null_mut() };
-            crate::source_cbv_observe::cvr_scbo_created(device, desc, handle as u64, caller as u64, &mut origin);
-            crate::descriptor_audit::cvr_sda_audit_write(
-                3,
-                core::ptr::null_mut(),
-                desc as usize,
-                handle as u64,
-                origin.cookie,
-                origin.id,
-                origin.owner,
-                core::ptr::null_mut(),
-            );
-            crate::upload_registry::cvr_upload_touch(desc);
+            if scbo_on {
+                crate::source_cbv_observe::cvr_scbo_created(device, desc, handle as u64, caller as u64, &mut origin);
+            }
+            if audit_on {
+                crate::descriptor_audit::cvr_sda_audit_write(
+                    3,
+                    core::ptr::null_mut(),
+                    desc as usize,
+                    handle as u64,
+                    origin.cookie,
+                    origin.id,
+                    origin.owner,
+                    core::ptr::null_mut(),
+                );
+            }
+            if crate::stereo_probe::observe_bindings() {
+                crate::upload_registry::cvr_upload_touch(desc);
+            }
             if let Some(d) = desc.as_ref() {
                 if core::ptr::read_volatile(&raw const crate::used_moved_exports::CyberpunkVR_OpticsMaterialProbe) != 0
                     && d.SizeInBytes == 512
@@ -1495,14 +2116,16 @@ mod table {
                 if d.SizeInBytes == 2048 {
                     crate::camera_upload::cvr_ncu_created_cbv(desc, handle as u64);
                 }
-                let tls = &*crate::render_tls::cvr_render_tls();
-                crate::capture_cbv::cvr_capture_cbv_views(
-                    d.BufferLocation,
-                    d.SizeInBytes,
-                    tls.vrcam_node_active,
-                    tls.current_node_work,
-                    crate::stereo_shared::g_exe_base as usize,
-                );
+                if crate::capture_cbv::any_probe_active() {
+                    let tls = &*crate::render_tls::cvr_render_tls();
+                    crate::capture_cbv::cvr_capture_cbv_views(
+                        d.BufferLocation,
+                        d.SizeInBytes,
+                        tls.vrcam_node_active,
+                        tls.current_node_work,
+                        crate::stereo_shared::g_exe_base as usize,
+                    );
+                }
             }
             // The origin's owner (an owned reference) let go, then the mutation scope.
             if !origin.owner.is_null() {
@@ -1516,7 +2139,7 @@ mod table {
     /// the heap per descriptor write cost every CreateConstantBufferView a heap allocation and free (1.4 of its
     /// 1.8 ms a frame in ntdll).
     extern "C" fn mutation_enter() -> *mut c_void {
-        if crate::descriptor_audit::tracking_call(4, 0) {
+        if crate::descriptor_audit::mutation_begin_fast() {
             core::ptr::dangling_mut::<u8>().cast()
         } else {
             core::ptr::null_mut()
@@ -1524,7 +2147,7 @@ mod table {
     }
     extern "C" fn mutation_leave(scope: *mut c_void) {
         if !scope.is_null() {
-            crate::descriptor_audit::tracking_call(5, 0);
+            crate::descriptor_audit::mutation_end_fast();
         }
     }
     fn hook(hook: *const c_void, original: *mut *const c_void) -> CppHook {
@@ -1678,4 +2301,268 @@ pub mod game_objects {
         unsafe { crate::queue_dispatch::cvr_ecl_patch(queue.cast()) };
         hr
     }
+}
+
+// ---- Per-Present maintenance & A/B/C dev telemetry --------------------------------------------------------------------
+
+static FRAME_WINDOW_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct FrameWindow {
+    last_qpc: u64,
+    start_qpc: u64,
+    start_cpu_100ns: u64,
+    start_committed: u64,
+    start_placed: u64,
+    start_committed_bytes: u64,
+    start_placed_bytes: u64,
+    samples_us: Vec<u32>,
+}
+
+static FRAME_WINDOW: Mutex<Option<FrameWindow>> = Mutex::new(None);
+
+fn qpc_now_local() -> u64 {
+    let mut t = 0i64;
+    // SAFETY: plain user-mode counter read.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut t) };
+    t as u64
+}
+
+fn qpc_freq_local() -> u64 {
+    static FREQ: AtomicU64 = AtomicU64::new(0);
+    let f = FREQ.load(Relaxed);
+    if f != 0 {
+        return f;
+    }
+    let mut q = 0i64;
+    // SAFETY: plain query.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut q) };
+    let val = q.max(1) as u64;
+    FREQ.store(val, Relaxed);
+    val
+}
+
+fn process_cpu_100ns() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut create = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: current process handle + local FILETIME structs.
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut create, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return 0;
+    }
+    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | (f.dwLowDateTime as u64);
+    ft(kernel).saturating_add(ft(user))
+}
+
+static STREAMING_MAINT_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn streaming_maintenance_cb(
+    _instance: windows_sys::Win32::System::Threading::PTP_CALLBACK_INSTANCE,
+    _context: *mut c_void,
+) {
+    STREAMING_MAINT_SCHEDULED.store(false, Release);
+    if let Some(cache) = STREAMING_CACHE.get() {
+        let cache_enabled = STREAMING_CACHE_ENABLED.load(Acquire);
+        let pressure = if !cache_enabled {
+            true
+        } else if let Some((usage, budget, _, _)) = query_dxgi_vram(game_objects::game_device()) {
+            cache.update_vram_budget(usage, budget)
+        } else {
+            false
+        };
+        cache.trim(pressure);
+    }
+}
+
+fn schedule_streaming_maintenance() {
+    if !STREAMING_MAINT_SCHEDULED.swap(true, AcqRel) {
+        // SAFETY: plain Windows threadpool callback; cache & device are process-lifetime statics.
+        let ok = unsafe {
+            windows_sys::Win32::System::Threading::TrySubmitThreadpoolCallback(
+                Some(streaming_maintenance_cb),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+            )
+        };
+        if ok == 0 {
+            STREAMING_MAINT_SCHEDULED.store(false, Release);
+        }
+    }
+}
+
+/// Called strictly once per presented game frame (`IDXGISwapChain::Present`).
+/// Advances `StreamingHeapCache`'s quarantine epoch with zero mutex locks, zero DXGI queries, and
+/// zero `ID3D12Heap::Release` calls on `Present` — periodic VRAM/TTL maintenance runs asynchronously.
+pub fn on_frame_present() {
+    if FRAME_WINDOW_ACTIVE.load(Relaxed) {
+        let now = qpc_now_local();
+        let mut g = FRAME_WINDOW.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(w) = g.as_mut() {
+            if w.last_qpc != 0 && w.samples_us.len() < 32768 {
+                let dt_us = ((now.saturating_sub(w.last_qpc) as u128).saturating_mul(1_000_000)
+                    / (qpc_freq_local() as u128)) as u32;
+                w.samples_us.push(dt_us);
+            }
+            w.last_qpc = now;
+        }
+    }
+    if let Some(cache) = STREAMING_CACHE.get() {
+        let cache_enabled = STREAMING_CACHE_ENABLED.load(Acquire);
+        if cache_enabled || cache.has_any_heaps_fast() {
+            let frame = cache.advance_frame();
+            if frame % 30 == 0 {
+                schedule_streaming_maintenance();
+            }
+        }
+    }
+}
+
+/// Dev command (`streaming_heap [stats|reset|trim|pressure|mode <0|1|2>]`) for live verification
+/// and A/B/C benchmarking across modes 0 (Vanilla), 1 (D3D12MA), and 2 (StreamingHeapCache).
+pub fn streaming_heap_dev_cmd(arg: &str) -> String {
+    let arg = arg.trim();
+    if let Some(rest) = arg.strip_prefix("mode") {
+        let Ok(m) = rest.trim().parse::<i32>() else {
+            return "usage: streaming_heap mode <0|1|2>".to_string();
+        };
+        let m = m.clamp(0, 2);
+        // SAFETY: exported mode control.
+        unsafe { core::ptr::write_volatile(&raw mut CyberpunkVR_StreamingPlaced, m) };
+        cvr_poll_streaming_placed();
+        let st = unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_StreamingPlacedState) };
+        return format!("mode={m} state={st}");
+    }
+    if arg == "trim" {
+        if let Some(cache) = STREAMING_CACHE.get() {
+            cache.trim(!STREAMING_CACHE_ENABLED.load(Acquire));
+        }
+    } else if arg == "pressure" {
+        if let Some(cache) = STREAMING_CACHE.get() {
+            cache.trim(true);
+        }
+    } else if arg == "reset" {
+        let c = counts();
+        let now = qpc_now_local();
+        let cpu = process_cpu_100ns();
+        let mut g = FRAME_WINDOW.lock().unwrap_or_else(|p| p.into_inner());
+        *g = Some(FrameWindow {
+            last_qpc: now,
+            start_qpc: now,
+            start_cpu_100ns: cpu,
+            start_committed: c[0].load(Relaxed),
+            start_committed_bytes: c[1].load(Relaxed),
+            start_placed: c[2].load(Relaxed),
+            start_placed_bytes: c[3].load(Relaxed),
+            samples_us: Vec::with_capacity(4096),
+        });
+        FRAME_WINDOW_ACTIVE.store(true, Release);
+        return "window reset & recording started".to_string();
+    }
+
+    let mode = unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_StreamingPlaced) };
+    let state = unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_StreamingPlacedState) };
+    let c = counts();
+    let tot_comm = c[0].load(Relaxed);
+    let tot_comm_b = c[1].load(Relaxed);
+    let tot_pl = c[2].load(Relaxed);
+    let tot_pl_b = c[3].load(Relaxed);
+
+    let (vram_local_mb, vram_budget_mb, vram_shared_mb) =
+        query_dxgi_vram(game_objects::game_device())
+            .map(|(lu, lb, su, _)| (lu as f64 / 1048576.0, lb as f64 / 1048576.0, su as f64 / 1048576.0))
+            .unwrap_or((0.0, 0.0, 0.0));
+
+    let frame_part = {
+        let g = FRAME_WINDOW.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(w) = g.as_ref() {
+            let n = w.samples_us.len();
+            let dt_s = qpc_now_local().saturating_sub(w.start_qpc) as f64 / qpc_freq_local() as f64;
+            let cpu_ms = process_cpu_100ns().saturating_sub(w.start_cpu_100ns) as f64 / 10_000.0;
+            let cpu_per_f = if n > 0 { cpu_ms / n as f64 } else { 0.0 };
+            let d_comm = tot_comm.saturating_sub(w.start_committed);
+            let d_comm_mb = tot_comm_b.saturating_sub(w.start_committed_bytes) as f64 / 1048576.0;
+            let d_pl = tot_pl.saturating_sub(w.start_placed);
+            let d_pl_mb = tot_pl_b.saturating_sub(w.start_placed_bytes) as f64 / 1048576.0;
+            if n > 0 {
+                let mut s = w.samples_us.clone();
+                s.sort_unstable();
+                let pct = |num: usize, den: usize| -> f64 {
+                    let idx = ((n - 1) * num / den).min(n - 1);
+                    s[idx] as f64 / 1000.0
+                };
+                format!(
+                    "win_s={dt_s:.1} frames={n} ft_p50={:.2} ft_p95={:.2} ft_p99={:.2} ft_p999={:.2} ft_max={:.2} cpu_ms_f={cpu_per_f:.2} d_comm={d_comm}({d_comm_mb:.1}MB) d_pl={d_pl}({d_pl_mb:.1}MB)",
+                    pct(50, 100),
+                    pct(95, 100),
+                    pct(99, 100),
+                    pct(999, 1000),
+                    s[n - 1] as f64 / 1000.0
+                )
+            } else {
+                format!("win_s={dt_s:.1} frames=0 d_comm={d_comm} d_pl={d_pl}")
+            }
+        } else {
+            format!("tot_comm={tot_comm} tot_pl={tot_pl}")
+        }
+    };
+
+    let (pend_n, pend_b) = STREAMING_CACHE
+        .get()
+        .map_or((0, 0), |cache| cache.peek_pending_retired());
+    let cap_mb = STREAMING_CACHE
+        .get()
+        .map_or(0.0, |cache| cache.effective_max_idle_bytes() as f64 / 1048576.0);
+    let cs = STREAMING_CACHE
+        .get()
+        .map(|cache| cache.stats())
+        .unwrap_or_default();
+    let hit_pct = 100.0 * cs.hits as f64 / (cs.hits + cs.misses).max(1) as f64;
+    let byte_hit_pct = 100.0 * cs.hit_bytes as f64 / (cs.hit_bytes + cs.miss_bytes).max(1) as f64;
+    let mb = |b: u64| b as f64 / 1048576.0;
+
+    format!(
+        "mode={mode} state={state} vram={vram_local_mb:.1}/{vram_budget_mb:.1}MB shared={vram_shared_mb:.1}MB {frame_part} \
+         cache[hits={} misses={} hit%={hit_pct:.1} bhit%={byte_hit_pct:.1} fb={} rej_s={} rej_l={} rej_a={} heap_new={}({:.1}ms) placed={:.1}ms \
+         act={}({:.1}MB) idle={}({:.1}MB) quar={}({:.1}MB) pend={pend_n}({:.1}MB) peak_ret={:.1}MB cap={cap_mb:.0}MB \
+         ev_ttl={} ev_cap={} ev_prs={} ev_tnt={} bypass={}] \
+         sites[tex={} buf={} skip={}] \
+         residency[calls_mr={} calls_ev={} calls_pr={} calls_enq={} trans_mr={} trans_ev={} trans_pr={} trans_enq={} err={}]",
+        cs.hits,
+        cs.misses,
+        cs.fallbacks,
+        cs.reject_small,
+        cs.reject_large,
+        cs.reject_align,
+        cs.create_heap_count,
+        cs.create_heap_us as f64 / 1000.0,
+        cs.create_placed_us as f64 / 1000.0,
+        cs.active_heaps,
+        mb(cs.active_bytes),
+        cs.idle_heaps,
+        mb(cs.idle_bytes),
+        cs.quarantined_heaps,
+        mb(cs.quarantined_bytes),
+        mb(pend_b),
+        mb(cs.peak_retained_bytes),
+        cs.evicted_ttl,
+        cs.evicted_cap,
+        cs.evicted_pressure,
+        cs.evicted_residency_tainted,
+        cs.pressure_bypass as u8,
+        CACHE_SITE_MATCHED_TEX.load(Relaxed),
+        CACHE_SITE_MATCHED_BUF.load(Relaxed),
+        CACHE_SITE_SKIPPED.load(Relaxed),
+        RESIDENCY_CALLS_MAKE_RESIDENT.load(Relaxed),
+        RESIDENCY_CALLS_EVICT.load(Relaxed),
+        RESIDENCY_CALLS_PRIORITY.load(Relaxed),
+        RESIDENCY_CALLS_ENQUEUE.load(Relaxed),
+        RESIDENCY_TRANS_MAKE_RESIDENT.load(Relaxed),
+        RESIDENCY_TRANS_EVICT.load(Relaxed),
+        RESIDENCY_TRANS_PRIORITY.load(Relaxed),
+        RESIDENCY_TRANS_ENQUEUE.load(Relaxed),
+        RESIDENCY_ERRORS.load(Relaxed),
+    )
 }

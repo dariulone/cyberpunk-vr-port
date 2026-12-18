@@ -1889,7 +1889,7 @@ fn refresh_desc_panel(m: &mut Menu, force: bool) {
             ink::tint(&m.gsettings.desc_val, if h.disabled { k::GREY } else { k::YELLOW });
 
             let body_src = if h.description.is_empty() {
-                m.tx("hint")
+                loc::tr("Дополнительное описание отсутствует.", "No additional description.")
             } else {
                 h.description.clone()
             };

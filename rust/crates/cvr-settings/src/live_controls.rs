@@ -265,8 +265,15 @@ pub struct LiveControlsValues {
     /// xr_weapon_grip_hold (2026-11-30): a gun stays in the hand only while its grip is held (1, the default), or
     /// stays until it is put away (0)
     pub xrWeaponGripHold: i32,
+    /// xr_streaming_placed (2026-12-14): 0 = Vanilla (engine 256x256 / 256 KB committed limits),
+    /// 1 = D3D12MA 64 MB block threshold patch, 2 = 1-to-1 ID3D12Heap TTL recycler (default)
+    pub xrStreamingPlaced: i32,
+    /// xr_melee_pierce (2026-12-17): 1 = VR melee piercing, impaling, 2D slice & spine coupling (default), 0 = off
+    pub xrMeleePierce: i32,
+    /// xr_melee_pierce_drop (2026-12-17): 1 = leave deeply pierced knives/swords lodged on grip release, 0 = hold (default)
+    pub xrMeleePierceDrop: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1092); // 1088 in src/Core/LiveControlsPoll.cpp, + xrWeaponGripHold
+const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1104); // 1088 in src/Core/LiveControlsPoll.cpp, + 4 Rust-only i32 fields
 
 extern "C" {
     fn cvr_cpp_settings_parse_subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool;
@@ -859,6 +866,10 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
                 v.xrSubmitChainRev = intValue;
                 break 'line;
             }
+            if ((scan(line, c"xr_streaming_placed=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_streaming_placed = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrStreamingPlaced = intValue.clamp(0, 2);
+                break 'line;
+            }
             if ((scan(line, c"xr_water_mirror=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_water_mirror = %d", &[ptr(&mut intValue)]) == 1i32)) {
                 v.xrWaterMirror = ((if (intValue < 0i32) { 0i32 } else { intValue }) as u32);
             }
@@ -1271,6 +1282,14 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
                 v.xrWeaponGripHold = intValue;
                 break 'line;
             }
+            if ((scan(line, c"xr_melee_pierce=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_melee_pierce = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrMeleePierce = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_melee_pierce_drop=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_melee_pierce_drop = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrMeleePierceDrop = intValue;
+                break 'line;
+            }
             if ((scan(line, c"xr_wheel_radius2=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_wheel_radius2 = %f", &[ptr(&mut value)]) == 1i32)) {
                 v.xrWheelRadius = value;
                 break 'line;
@@ -1321,24 +1340,34 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
     }
 }
 
-/// The revision of the submit chain's / 0.3.0 defaults an ini has (matches `kSubmitChainRev` in C++).
-pub const SUBMIT_CHAIN_REV: i32 = 2;
+/// The revision of the submit chain's / defaults an ini has (matches `kSubmitChainRev` in C++).
+pub const SUBMIT_CHAIN_REV: i32 = 4;
 
-/// One-shot migration for `vrport.ini` written before `SUBMIT_CHAIN_REV` (0.3.0):
-/// - forces `xr_submit_chain=1` and `xr_defer_present=0`;
-/// - promotes the old 0.2.9 default `xr_nvidia_reflex=0` to `1` (On), preserving `2` (On + Boost);
-/// - lowers the old 0.2.9 default `xr_physical_crouch_depth=0.45` to `0.35`, preserving custom values.
+/// One-shot migration for `vrport.ini` written before `SUBMIT_CHAIN_REV`:
+/// - rev < 2 (pre-0.3.0): forces `xr_submit_chain=1` and `xr_defer_present=0`, and promotes `xr_nvidia_reflex=0` to `1`;
+/// - rev < 3: updates the prior default `xr_physical_crouch_depth` (`0.45` in 0.2.9 or `0.35` in 0.3.0) to `0.40`,
+///   preserving any custom user depth;
+/// - rev < 4: promotes the old default `xr_streaming_placed=1` (D3D12MA) to `2` (`StreamingHeapCache`),
+///   preserving explicit `0` (Vanilla).
 pub fn migrate_defaults(v: &mut LiveControlsValues) -> bool {
     if v.xrSubmitChainRev >= SUBMIT_CHAIN_REV {
         return false;
     }
-    v.xrSubmitChain = 1;
-    v.xrDeferPresent = 0;
-    if v.nvidiaReflex == 0 {
-        v.nvidiaReflex = 1;
+    if v.xrSubmitChainRev < 2 {
+        v.xrSubmitChain = 1;
+        v.xrDeferPresent = 0;
+        if v.nvidiaReflex == 0 {
+            v.nvidiaReflex = 1;
+        }
     }
-    if (v.xrPhysicalCrouchDepth - 0.45).abs() < 0.005 {
-        v.xrPhysicalCrouchDepth = 0.35;
+    if v.xrSubmitChainRev < 3
+        && ((v.xrPhysicalCrouchDepth - 0.45).abs() < 0.005
+            || (v.xrPhysicalCrouchDepth - 0.35).abs() < 0.005)
+    {
+        v.xrPhysicalCrouchDepth = 0.40;
+    }
+    if v.xrSubmitChainRev < 4 && v.xrStreamingPlaced == 1 {
+        v.xrStreamingPlaced = 2;
     }
     true
 }
@@ -1364,7 +1393,20 @@ mod migration_tests {
         assert_eq!(v.xrSubmitChain, 1);
         assert_eq!(v.xrDeferPresent, 0);
         assert_eq!(v.nvidiaReflex, 1);
-        assert!((v.xrPhysicalCrouchDepth - 0.35).abs() < 1e-6);
+        assert!((v.xrPhysicalCrouchDepth - 0.40).abs() < 1e-6);
+    }
+
+    #[test]
+    fn migrates_030_crouch_default_without_touching_rev2_reflex_or_defer_overrides() {
+        let mut v = zeroed_values();
+        v.xrSubmitChainRev = 2;
+        v.xrDeferPresent = 1;
+        v.nvidiaReflex = 0;
+        v.xrPhysicalCrouchDepth = 0.35;
+        assert!(migrate_defaults(&mut v));
+        assert_eq!(v.xrDeferPresent, 1);
+        assert_eq!(v.nvidiaReflex, 0);
+        assert!((v.xrPhysicalCrouchDepth - 0.40).abs() < 1e-6);
     }
 
     #[test]
@@ -1381,16 +1423,16 @@ mod migration_tests {
     }
 
     #[test]
-    fn does_not_remigrate_rev2_user_overrides() {
+    fn does_not_remigrate_current_rev_user_overrides() {
         let mut v = zeroed_values();
         v.xrSubmitChainRev = SUBMIT_CHAIN_REV;
         v.xrDeferPresent = 1;
         v.nvidiaReflex = 0;
-        v.xrPhysicalCrouchDepth = 0.45;
+        v.xrPhysicalCrouchDepth = 0.35;
         assert!(!migrate_defaults(&mut v));
         assert_eq!(v.xrDeferPresent, 1);
         assert_eq!(v.nvidiaReflex, 0);
-        assert!((v.xrPhysicalCrouchDepth - 0.45).abs() < 1e-6);
+        assert!((v.xrPhysicalCrouchDepth - 0.35).abs() < 1e-6);
     }
 
     #[test]
@@ -1406,7 +1448,7 @@ mod migration_tests {
         std::fs::write(&path, text).unwrap();
         let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         let mut v = zeroed_values();
-        v.xrPhysicalCrouchDepth = 0.35;
+        v.xrPhysicalCrouchDepth = 0.40;
         v.nvidiaReflex = 1;
         assert!(unsafe { crate::cvr_settings_parse_live_controls(c.as_ptr(), &mut v, core::ptr::null_mut()) });
         let _ = std::fs::remove_file(&path);
@@ -1418,6 +1460,24 @@ mod migration_tests {
         assert_eq!(v.xrSubmitChain, 1);
         assert_eq!(v.xrDeferPresent, 0);
         assert_eq!(v.nvidiaReflex, 1);
+        assert!((v.xrPhysicalCrouchDepth - 0.40).abs() < 1e-6);
+    }
+
+    #[test]
+    fn migrates_rev3_streaming_placed_default_from_1_to_2_and_preserves_0() {
+        let mut v = zeroed_values();
+        v.xrSubmitChainRev = 3;
+        v.xrStreamingPlaced = 1;
+        v.xrPhysicalCrouchDepth = 0.35;
+        assert!(migrate_defaults(&mut v));
+        assert_eq!(v.xrStreamingPlaced, 2);
+        // rev >= 3 custom crouch depth is untouched
         assert!((v.xrPhysicalCrouchDepth - 0.35).abs() < 1e-6);
+
+        let mut v0 = zeroed_values();
+        v0.xrSubmitChainRev = 3;
+        v0.xrStreamingPlaced = 0;
+        assert!(migrate_defaults(&mut v0));
+        assert_eq!(v0.xrStreamingPlaced, 0);
     }
 }

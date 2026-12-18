@@ -136,7 +136,9 @@ pub unsafe extern "system" fn shading_image(list: List, image: *mut c_void) {
         }
         cvr_vrs_shading_image(list, image);
         if !internal() {
-            crate::rate_foveation::note_image(image);
+            if Context::read().side == 0 {
+                crate::rate_foveation::note_image(image);
+            }
             crate::rate_foveation::note_shading_image(list, image);
         }
     }
@@ -531,6 +533,7 @@ pub unsafe extern "system" fn dispatch_rays(list: List, desc: *const D3D12_DISPA
     let Some(e) = entry(list) else { return };
     let Some(original) = original!(e.tail[tail::DISPATCH_RAY], fn(List, *const D3D12_DISPATCH_RAYS_DESC)) else { return };
     draws::census_dispatch_rays(desc);
+    draws::ray_profile_mark(list);
     access_unknown(list, 21);
     handoff_unknown(list, 21);
     // SAFETY: the engine's arguments.
@@ -541,6 +544,7 @@ pub unsafe extern "system" fn census_rays(list: List, desc: *const D3D12_DISPATC
     let Some(e) = entry(list) else { return };
     let Some(original) = original!(e.tail[tail::DISPATCH_RAY], fn(List, *const D3D12_DISPATCH_RAYS_DESC)) else { return };
     draws::census_dispatch_rays(desc);
+    draws::ray_profile_mark(list);
     // SAFETY: the engine's arguments.
     unsafe { original(list, desc) };
 }

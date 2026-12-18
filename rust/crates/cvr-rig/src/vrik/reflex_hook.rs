@@ -2,14 +2,16 @@
 //! latency mode goes into the game's options block while the XR session runs (`crate::reflex`), and on request the
 //! Streamline latency report is collected right after the native call, on the same render thread and inside the
 //! engine's Streamline critical section (GetState is not thread safe). No sampling thread, no waits.
-use crate::reflex::{known_options, normalize_mode, override_options, Options, TimingState, DEFAULT_MODE};
+use crate::reflex::{known_options, normalize_mode, override_options, Options, SleepMode, TimingState, DEFAULT_MODE};
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::fmt::Write as _;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 extern "C" {
     static CyberpunkVR_RuntimeDiagnostics: i32;
+    fn cvr_framegen_reflex_interval_us() -> u32;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -31,6 +33,83 @@ static SLOT_VERIFIED: AtomicBool = AtomicBool::new(false);
 /// 2.51 inlined slReflexSetOptions (0x22904F0) into sub_1434A6EE0; it resolves and calls global slot exe+0x56D3D30.
 const REFLEX_SLOT_RVA: usize = 0x56D_3D30;
 const REFLEX_LOAD_RVA: usize = 0x34A_7328;
+
+// Scope the NVAPI adjustment to the game's synchronous slReflexSetOptions call. Other users of the
+// device, including overlays, must see their original parameters. Never issue a second SetSleepMode.
+thread_local! {
+    static XR_INTERVAL_US: Cell<u32> = const { Cell::new(0) };
+}
+type SetSleepMode = unsafe extern "C" fn(*mut c_void, *const SleepMode) -> i32;
+static ORIGINAL_SLEEP_MODE: AtomicUsize = AtomicUsize::new(0);
+static SLEEP_MODE_HOOK: OnceLock<bool> = OnceLock::new();
+
+unsafe extern "C" fn set_sleep_mode(device: *mut c_void, params: *const SleepMode) -> i32 {
+    let original: SetSleepMode = core::mem::transmute(ORIGINAL_SLEEP_MODE.load(Ordering::Acquire));
+    let interval = XR_INTERVAL_US.get();
+    // Read only the version word until the driver ABI is known.
+    if interval == 0 || params.is_null() || *params.cast::<u32>() != SleepMode::VERSION {
+        return original(device, params);
+    }
+    let Some(paced) = (*params).paced(interval) else {
+        return original(device, params);
+    };
+    // The XR queue overlaps several game submissions. Optimizing only the boundary between two
+    // desktop Presents can leave the GPU with no game work for several ms before the next batch.
+    let result = original(device, &paced);
+    if result != 0 {
+        // A driver refusing the extended policy must still receive the game's original request.
+        return original(device, params);
+    }
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        cvr_host::log!("[reflex] Low Latency with intra-frame overlap, real-frame interval {} us\n", paced.minimum_interval_us);
+    }
+    result
+}
+
+/// NvAPI_D3D_SetSleepMode is resolved by Streamline, not exported by name. Use the public
+/// nvapi_interface.h IDs and only the system driver. No offsets into a particular driver build.
+unsafe fn install_sleep_mode() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExA, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    extern "system" {
+        fn MH_CreateHook(target: *mut c_void, detour: *mut c_void, original: *mut *mut c_void) -> i32;
+        fn MH_EnableHook(target: *mut c_void) -> i32;
+    }
+    type QueryInterface = unsafe extern "C" fn(u32) -> *mut c_void;
+    type DriverVersion = unsafe extern "C" fn(*mut u32, *mut u8) -> i32;
+    let loaded = GetModuleHandleW(windows_sys::w!("nvapi64.dll"));
+    if loaded.is_null() {
+        return false;
+    }
+    // Keep the module containing the trampoline target loaded for the life of the hook.
+    let module = LoadLibraryExA(c"nvapi64.dll".as_ptr().cast(), core::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if module != loaded {
+        return false;
+    }
+    let addr = GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast());
+    if addr.is_null() {
+        return false;
+    }
+    let query: QueryInterface = core::mem::transmute(addr);
+    let version = query(0x2926_AAAD); // NvAPI_SYS_GetDriverAndBranchVersion
+    let target = query(0xAC1C_A9E0); // NvAPI_D3D_SetSleepMode
+    if version.is_null() || target.is_null() {
+        return false;
+    }
+    let driver_version: DriverVersion = core::mem::transmute(version);
+    let mut driver = 0;
+    let mut branch = [0u8; 64];
+    // Older versions of the same v1 structure had reserved bytes here.
+    if driver_version(&mut driver, branch.as_mut_ptr()) != 0 || driver < 59000 {
+        return false;
+    }
+    let mut original = core::ptr::null_mut();
+    if MH_CreateHook(target, set_sleep_mode as *mut c_void, &mut original) != 0 {
+        return false;
+    }
+    ORIGINAL_SLEEP_MODE.store(original as usize, Ordering::Release);
+    MH_EnableHook(target) == 0
+}
 
 fn diagnostics() -> bool {
     // SAFETY: the C++ half's switch.
@@ -118,10 +197,20 @@ unsafe extern "C" fn set_options(options: *const Options) -> i32 {
     let mode = SELECTED_MODE.load(Ordering::Relaxed);
     let source = options.as_ref();
     let known = source.is_some_and(known_options);
-    let adjusted = source.filter(|_| known).and_then(|s| override_options(s, mode, super::xr_calls::session_running()));
+    let active = known && super::xr_calls::session_running();
+    let adjusted = source.and_then(|s| override_options(s, mode, active));
     let submitted: *const Options = adjusted.as_ref().map_or(options, |a| a as *const Options);
     let original: SetOptionsFn = core::mem::transmute(ORIG_SET_OPTIONS.load(Ordering::Acquire));
-    let result = original(submitted);
+    // Follow-game, Off and explicit Boost retain their native latency policy.
+    let interval = if active && mode == 1 { cvr_framegen_reflex_interval_us() } else { 0 };
+    let result = if interval != 0 && *SLEEP_MODE_HOOK.get_or_init(|| install_sleep_mode()) {
+        let previous = XR_INTERVAL_US.replace(interval);
+        let result = original(submitted);
+        XR_INTERVAL_US.set(previous);
+        result
+    } else {
+        original(submitted)
+    };
     if known && result == 0 {
         APPLIED_MODE.store((*submitted).mode, Ordering::Relaxed);
     }

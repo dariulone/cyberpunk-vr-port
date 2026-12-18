@@ -25,6 +25,18 @@ use std::sync::Mutex;
 pub(super) type V3 = [f64; 3];
 pub(super) type Item = [u64; 2];
 
+#[inline]
+pub(super) fn melee_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CVR_MELEE_TRACE").is_ok_and(|v| v == "1"))
+}
+
+#[inline]
+pub(super) fn blade_combat_test_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CVR_BLADE_COMBAT_TEST").is_ok_and(|v| v == "1"))
+}
+
 pub(super) fn n(s: &str) -> A<'static> {
     A::Name(CName::hashed(s).0)
 }
@@ -84,7 +96,7 @@ fn native<T: crate::script_call::Ret>(name: &str, values: &[Value]) -> Option<T>
     super::belt::native::<T>(name, values)
 }
 pub(super) fn real_time() -> f64 {
-    native::<f32>("VRMeleeRealTime", &[]).map_or(0.0, f64::from)
+    f64::from(cvr_rig::vrik::cyberware_natives::melee_real_time())
 }
 /// EngineTime.ToFloat(GameInstance.GetSimTime()).
 pub(super) fn sim_time() -> f64 {
@@ -169,6 +181,10 @@ struct Enhanced {
     created: f64,
     created_sim: f64,
     speed: f64,
+    swing_dir: V3,
+    finisher_armed: bool,
+    finisher_eligible: bool,
+    in_execution: bool,
     two_handed: bool,
     claimed: bool,
     confirmed: bool,
@@ -213,8 +229,13 @@ pub(super) struct Combat {
     pub last_dealt: f64,
     pub last_speed: f64,
     pub last_two_handed: bool,
-    /// The gameHitEvent's claimed ticket (by the event object, its serial).
-    hit_ticket: HashMap<usize, u64>,
+    /// The gameHitEvent's claimed ticket (`hit_ptr -> (serial, real_time)`).
+    /// Retained briefly after `confirm_enhanced` so `HitReactionComponent::GetReactionType`
+    /// (invoked via queued `HitReactionRequest` after `SendDamageEvents`) can still inspect the
+    /// confirmed ticket's swing speed.
+    hit_ticket: HashMap<usize, (u64, f64)>,
+    /// Thrown-weapon (`gamedataAttackType::Thrown`) `gameHitEvent` pointers eligible for `#50 Act of Mercy`.
+    thrown_finisher_hits: Vec<(usize, f64)>,
     pub swings: [Option<Swing>; 2],
     tickets: Vec<AttackTicket>,
     pub swing_count: i32,
@@ -241,6 +262,7 @@ unsafe impl Send for Combat {}
 static COMBAT: Mutex<Option<Combat>> = Mutex::new(None);
 /// PlayerPuppet.OnDetach: drop all cached melee weapon/attack handles before the old world tears down.
 pub(in crate::mechanics) fn detach() {
+    cvr_rig::vrik::cyberware::set_fists_equipped(false);
     let old = COMBAT.lock().unwrap_or_else(|p| p.into_inner()).take();
     drop(old);
 }
@@ -311,6 +333,15 @@ pub(super) fn direction(weapon: &Handle) -> [f32; 4] {
     let d = super::blade::rotate(&q, &super::blade::local_end(weapon));
     super::blade::norm(&d)
 }
+/// Unified VR melee velocity threshold (m/s) for pushback reactions (`Impact` / `Stagger` / `Knockdown`):
+/// below this, ordinary melee swings across all melee weapons route to native `animHitReactionType::Twitch`
+/// (in-place flinch, zero step-back); at or above this, swings upgrade to `StrongAttack` with full native reactions.
+pub(super) const MELEE_PUSHBACK_SPEED: f64 = 7.0;
+/// Fast-swing (`x1.5` damage) velocity threshold (m/s) for Gorilla Arms and Fists.
+pub(super) const FIST_FAST_SPEED: f64 = MELEE_PUSHBACK_SPEED;
+/// Slight radial fist inflation (3.5 cm) applied strictly to Gorilla Arms and Fists hit-capsule sweeps.
+const FIST_CONTACT_RADIUS_PAD: f32 = 0.035;
+
 /// PlayerPuppet.VRCyberwareKind: 1 strong arms, 2 mantis blades, 3 monowire, 4 launcher, 0 anything else.
 pub(super) fn kind(weapon: &Handle) -> i32 {
     if weapon.is_null() {
@@ -323,6 +354,14 @@ pub(super) fn kind(weapon: &Handle) -> i32 {
         }
     }
     0
+}
+/// True strictly for Gorilla Arms (`Cyb_StrongArms`) and plain Fists (`Wea_Fists`).
+pub(super) fn is_fist_or_gorilla(weapon: &Handle) -> bool {
+    if weapon.is_null() {
+        return false;
+    }
+    let id = item_id(weapon);
+    is_type(&id, "Cyb_StrongArms") || is_type(&id, "Wea_Fists")
 }
 
 // ---------------------------------------------------------------- the combo chain
@@ -398,10 +437,11 @@ pub(super) fn begin_swing(pl: &Handle, weapon: &Handle, side: i32, strong: bool,
         return false;
     }
     let k = kind(weapon);
-    let chained = k == 0 && !strong;
+    let fist_dual = k == 1 || weapon_is_type(weapon, "Wea_Fists");
+    let chained = k == 0 && !fist_dual && !strong;
     let mut number = if side == 0 { 1 } else { 0 };
     let mut attack = Handle::null();
-    if k == 0 {
+    if k == 0 && !fist_dual {
         if strong {
             with(pl, |c| {
                 c.chain_number = 0;
@@ -436,7 +476,7 @@ pub(super) fn begin_swing(pl: &Handle, weapon: &Handle, side: i32, strong: bool,
     let mut swing = Swing { weapon: weapon.clone(), record: record.clone(), targets: Vec::new(), number, peak_speed: speed.clamp(0.0, 30.0), chain: chained, landed: false, id: 0 };
     let wptr = weapon.instance as usize;
     with(pl, |c| {
-        if k != 0 {
+        if k != 0 || fist_dual {
             if let Some(old) = &c.swings[side as usize] {
                 if old.weapon.instance as usize == wptr {
                     swing.targets = old.targets.clone();
@@ -500,7 +540,18 @@ fn attack(pl: &Handle, side: i32, contact: V3, target: V3, target_id: u64, radiu
     let mut target = target;
     let mut dir = norm(sub(target, contact));
     if dist(contact, target) < 0.01 {
-        dir = if kind(&swing.weapon) == 0 {
+        dir = if weapon_is_type(&swing.weapon, "Wea_Fists") {
+            match (
+                cvr_rig::vrik::cyberware::fist_point(side, 0),
+                cvr_rig::vrik::cyberware::fist_point(side, 1),
+            ) {
+                (Some(a), Some(b)) => norm(sub(
+                    [f64::from(b[0]), f64::from(b[1]), f64::from(b[2])],
+                    [f64::from(a[0]), f64::from(a[1]), f64::from(a[2])],
+                )),
+                _ => norm(f3(direction(&swing.weapon))),
+            }
+        } else if kind(&swing.weapon) == 0 {
             norm(f3(direction(&swing.weapon)))
         } else {
             let p = |i: i32| native::<[f32; 4]>("VRCyberwarePoint", &[Value::Int32(side), Value::Int32(i)]).map_or([0.0; 3], f3);
@@ -543,15 +594,19 @@ fn attack(pl: &Handle, side: i32, contact: V3, target: V3, target_id: u64, radiu
         }
     }
     // tests: the sweep begun CVR_MELEE_EFFECT_BACK metres further back, its box's half CVR_MELEE_EFFECT_HALF
-    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
-    if let Some(back) = env("CVR_MELEE_EFFECT_BACK").filter(|b| (0.0..=2.0).contains(b)) {
+    static EFFECT_OVERRIDES: std::sync::OnceLock<(Option<f64>, Option<f64>)> = std::sync::OnceLock::new();
+    let &(env_back, env_half) = EFFECT_OVERRIDES.get_or_init(|| {
+        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
+        (env("CVR_MELEE_EFFECT_BACK"), env("CVR_MELEE_EFFECT_HALF"))
+    });
+    if let Some(back) = env_back.filter(|b| (0.0..=2.0).contains(b)) {
         start = sub(start, mul(dir, back));
     }
-    if let Some(half) = env("CVR_MELEE_EFFECT_HALF").filter(|h| (0.01..=1.0).contains(h)) {
+    if let Some(half) = env_half.filter(|h| (0.01..=1.0).contains(h)) {
         radius = half;
     }
     let range = dist(start, target);
-    if std::env::var("CVR_MELEE_TRACE").is_ok_and(|v| v == "1") {
+    if melee_trace_on() {
         cvr_host::log!("[melee-trace] the attack's sweep: from {start:?} along {dir:?}, {range:.3} m, box half {radius:.3} (box-shaped target {wide})\n");
     }
     let Some(data) = rt::call(&effect, "GetSharedData", &[]) else { return false };
@@ -586,7 +641,8 @@ fn attack(pl: &Handle, side: i32, contact: V3, target: V3, target_id: u64, radiu
         set_effect(&data, &defs, "impactOrientationSlot", "SetName", A::Name(name_of(rt::call(&swing.record, "ImpactFxSlot", &[]))));
         let charge = rt::static_num("WeaponObject", "GetWeaponChargeNormalized", &[A::H(&swing.weapon)]).unwrap_or(0.0);
         set_effect(&data, &defs, "charge", "SetFloat", A::N(charge));
-        set_effect(&data, &defs, "meleeCleave", "SetBool", A::B(false));
+        let monowire_cleave = super::vr_perks::monowire_cleave_active() && kind(&swing.weapon) == 3;
+        set_effect(&data, &defs, "meleeCleave", "SetBool", A::B(monowire_cleave));
         // ToVariant(swing.weapon.GetFxPackage()): the Variant typed by the function's declared result
         let fx = rt::call(&swing.weapon, "GetFxPackage", &[]);
         let fx_set = match fx.as_ref().and_then(super::menu_rt::variant_of) {
@@ -596,7 +652,7 @@ fn attack(pl: &Handle, side: i32, contact: V3, target: V3, target_id: u64, radiu
             }
             None => false,
         };
-        if std::env::var("CVR_MELEE_TRACE").is_ok_and(|v| v == "1") {
+        if melee_trace_on() {
             cvr_host::log!(
                 "[melee-trace] the attack's effect: fxPackage {} (GetFxPackage {}), a blade impact {}\n",
                 if fx_set { "set" } else { "NOT set" },
@@ -613,9 +669,9 @@ fn attack(pl: &Handle, side: i32, contact: V3, target: V3, target_id: u64, radiu
         c.last_geometry = geometry;
         c.tickets.push(AttackTicket { attack: att.clone(), time: now, targets: Vec::new(), intended: target_id, weapon: wid });
     });
-    let serial = register_attack(pl, &att, &swing.weapon, target_id, swing.peak_speed);
+    let serial = register_attack(pl, &att, &swing.weapon, target_id, swing.peak_speed, dir);
     let started = r::b(&att, "StartAttack", &[]);
-    if impact.is_some() && std::env::var("CVR_BLADE_COMBAT_TEST").is_ok_and(|v| v == "1") {
+    if impact.is_some() && blade_combat_test_on() {
         cvr_host::log!(
             "[blade-combat] the blade's attack {:#x}: the box from {start:?} to {target:?} (half {radius:.3}, range {range:.3}), started {started}\n",
             att.instance as usize
@@ -712,49 +768,100 @@ pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], p
         return 0;
     }
     let p4 = |v: V3| [v[0] as f32, v[1] as f32, v[2] as f32, 1.0f32];
+    let fist_pad = if is_fist_or_gorilla(weapon) { FIST_CONTACT_RADIUS_PAD } else { 0.0 };
+    let mut nearby_cache: Option<Vec<(u64, Handle)>> = None;
     let (mut touching, mut count) = (Vec::new(), 0);
     for i in 0..points.len() - 1 {
         let (old_a, old_b, a, b) = (p4(previous[i]), p4(previous[i + 1]), p4(points[i]), p4(points[i + 1]));
         let moving = super::blade::dist(&old_a, &a) > 0.001 || super::blade::dist(&old_b, &b) > 0.001;
+        let ends = [super::blade::p3(&old_a), super::blade::p3(&old_b), super::blade::p3(&a), super::blade::p3(&b)];
+        let trace_on = !passive && melee_trace_on();
+        let mut hit_candidate: Option<(u64, [f32; 4])> = None;
+
         let mut trace = super::blade::Trace::zeroed();
-        if super::blade::swept_trace(&sq, &old_a, &old_b, &a, &b, passive || !moving, &mut trace).is_none() {
-            continue;
-        }
-        let npc = trace.entity();
-        let trace_on = !passive && std::env::var("CVR_MELEE_TRACE").is_ok_and(|v| v == "1");
-        if !r::is_a(&npc, "NPCPuppet") || !r::b(&npc, "IsActive", &[]) || r::b(&npc, "IsDead", &[]) || super::blade::sb("GameObject", "IsFriendlyTowardsPlayer", &[A::H(&npc)]) {
-            if trace_on {
+        if super::blade::swept_trace(&sq, &old_a, &old_b, &a, &b, passive || !moving, &mut trace).is_some() {
+            let npc = trace.entity();
+            if r::is_a(&npc, "NPCPuppet")
+                && r::b(&npc, "IsActive", &[])
+                && !r::b(&npc, "IsDead", &[])
+                && !super::blade::sb("GameObject", "IsFriendlyTowardsPlayer", &[A::H(&npc)])
+            {
+                let id = entity_id(&npc);
+                let shapes = super::blade::hit_representation(&npc);
+                let overlap = crate::blade_natives::swept_contact_padded(shapes.instance.cast(), &ends, None, fist_pad);
+                if trace_on {
+                    cvr_host::log!("[melee-trace] contacts: segment {i} traced a person (hit shapes {}): overlap {overlap:?}\n", !shapes.is_null());
+                }
+                if overlap[3] > 0.5 {
+                    touching.push(id);
+                    hit_candidate = Some((id, overlap));
+                }
+            } else if trace_on {
                 let class = if npc.is_null() { String::from("nothing") } else { super::belt::class_name(&npc) };
                 cvr_host::log!("[melee-trace] contacts: segment {i} traced {class}: not a hostile active person\n");
             }
-            continue;
         }
-        let id = entity_id(&npc);
-        let shapes = super::blade::hit_representation(&npc);
-        let overlap = crate::blade_natives::swept_contact(shapes.instance.cast(), &[super::blade::p3(&old_a), super::blade::p3(&old_b), super::blade::p3(&a), super::blade::p3(&b)], None);
-        if trace_on {
-            cvr_host::log!("[melee-trace] contacts: segment {i} traced a person (hit shapes {}): overlap {overlap:?}\n", !shapes.is_null());
-        }
-        if overlap[3] > 0.5 {
-            touching.push(id);
-        }
-        let already = with(pl, |c| c.swings[side as usize].as_ref().filter(|s| s.weapon.instance as usize == w).is_some_and(|s| s.targets.contains(&id)));
-        if overlap[3] > 0.5 && moving && !passive && !already {
-            let mut from = super::blade::lerp(&old_a, &old_b, overlap[1]);
-            let mut to = super::blade::lerp(&a, &b, overlap[1]);
-            if super::blade::dist(&from, &to) < 0.001 {
-                from = super::blade::lerp(&old_a, &a, overlap[0]);
-                to = super::blade::lerp(&old_b, &b, overlap[0]);
-            }
-            if begin_on_contact {
-                if !begin_swing(pl, weapon, side, strong, speed) {
-                    return count;
+        // Slight radial fist inflation (`fist_pad = 3.5 cm`) for Gorilla Arms & Fists: when the zero-radius ray
+        // passes within 3.5 cm of a nearby hostile NPC's hit capsule (e.g. a grazing hook across the jaw/torso),
+        // fall back to testing nearby NPCs' real HitRepresentation capsules directly.
+        if hit_candidate.is_none() && fist_pad > 0.0 && (moving || passive) {
+            let list = nearby_cache.get_or_insert_with(|| {
+                npcs(pl, 2.4)
+                    .into_iter()
+                    .filter(|e| {
+                        r::is_a(e, "NPCPuppet")
+                            && r::b(e, "IsActive", &[])
+                            && !r::b(e, "IsDead", &[])
+                            && !super::blade::sb("GameObject", "IsFriendlyTowardsPlayer", &[A::H(e)])
+                    })
+                    .map(|e| (entity_id(&e), e))
+                    .collect()
+            });
+            for (id, npc) in list.iter() {
+                let shapes = super::blade::hit_representation(npc);
+                if shapes.is_null() {
+                    continue;
                 }
-                begin_on_contact = false;
+                let overlap = crate::blade_natives::swept_contact_padded(shapes.instance.cast(), &ends, None, fist_pad);
+                if overlap[3] > 0.5 {
+                    if !touching.contains(id) {
+                        touching.push(*id);
+                    }
+                    let better = match hit_candidate {
+                        None => true,
+                        Some((_, prev_ov)) => overlap[0] < prev_ov[0] || (overlap[0] == prev_ov[0] && overlap[2] > prev_ov[2]),
+                    };
+                    if better {
+                        hit_candidate = Some((*id, overlap));
+                    }
+                }
             }
-            if has_swing(pl) && attack(pl, side, f3(from), f3(to), id, radius.clamp(0.02, 0.10), None) {
-                mark_target(pl, side, id);
-                count += 1;
+        }
+        if let Some((id, overlap)) = hit_candidate {
+            let already = with(pl, |c| c.swings[side as usize].as_ref().filter(|s| s.weapon.instance as usize == w).is_some_and(|s| s.targets.contains(&id)));
+            if overlap[3] > 0.5 && moving && !passive && !already {
+                let mut from = super::blade::lerp(&old_a, &old_b, overlap[1]);
+                let mut to = super::blade::lerp(&a, &b, overlap[1]);
+                if super::blade::dist(&from, &to) < 0.001 {
+                    from = super::blade::lerp(&old_a, &a, overlap[0]);
+                    to = super::blade::lerp(&old_b, &b, overlap[0]);
+                }
+                if begin_on_contact {
+                    if !begin_swing(pl, weapon, side, strong, speed) {
+                        return count;
+                    }
+                    begin_on_contact = false;
+                } else {
+                    with(pl, |c| {
+                        if let Some(s) = c.swings[side as usize].as_mut().filter(|s| s.weapon.instance as usize == w) {
+                            s.peak_speed = s.peak_speed.max(speed.clamp(0.0, 30.0));
+                        }
+                    });
+                }
+                if has_swing(pl) && attack(pl, side, f3(from), f3(to), id, radius.clamp(0.02, 0.12), None) {
+                    mark_target(pl, side, id);
+                    count += 1;
+                }
             }
         }
     }
@@ -776,12 +883,22 @@ fn multiplier(hit: i32, speed: f64, fast: f64, two_handed: bool) -> f64 {
     combo * if two_handed { 2.0 } else { 1.0 } * if speed >= fast { 1.5 } else { 1.0 }
 }
 /// VRMeleeRegisterAttack: the ticket the hit will be matched to (its serial; 0 for none).
-fn register_attack(pl: &Handle, att: &Handle, weapon: &Handle, target: u64, speed: f64) -> u64 {
+fn register_attack(pl: &Handle, att: &Handle, weapon: &Handle, target: u64, speed: f64, swing_dir: V3) -> u64 {
     let (now, sim) = (real_time(), sim_time());
     let two = two_hand_eligible(weapon) && native::<bool>("VRMeleeTwoHandedActive", &[]) == Some(true);
+    let finisher_armed = super::vr_perks::is_finisher_trigger_held();
     let wid = item_id(weapon);
     with(pl, |c| {
-        c.enhanced.retain(|t| !(now - t.created > 10.0 || sim - t.created_sim > 0.50 || t.confirmed));
+        c.enhanced.retain(|t| {
+            if t.confirmed {
+                now >= t.created && now - t.created <= 2.0
+            } else {
+                now >= t.created && now - t.created <= 10.0 && sim >= t.created_sim && sim - t.created_sim <= 0.50
+            }
+        });
+        c.hit_ticket.retain(|_, &mut (serial, ts)| {
+            now >= ts && now - ts <= 2.0 && c.enhanced.iter().any(|t| t.serial == serial)
+        });
         if att.is_null() || weapon.is_null() {
             return 0;
         }
@@ -794,6 +911,10 @@ fn register_attack(pl: &Handle, att: &Handle, weapon: &Handle, target: u64, spee
             created: now,
             created_sim: sim,
             speed: speed.clamp(0.0, 30.0),
+            swing_dir,
+            finisher_armed,
+            finisher_eligible: false,
+            in_execution: false,
             two_handed: two,
             claimed: false,
             confirmed: false,
@@ -825,7 +946,15 @@ fn apply_enhanced(pl: &Handle, hit: &Handle) {
         return;
     }
     let key = hit.instance as usize;
-    if with(pl, |c| c.hit_ticket.contains_key(&key)) || !is_melee_attack(&data) {
+    if !is_melee_attack(&data) {
+        return;
+    }
+    let already_pending = with(pl, |c| {
+        c.hit_ticket.get(&key).is_some_and(|&(serial, _)| {
+            c.enhanced.iter().any(|t| t.serial == serial && !t.confirmed)
+        })
+    });
+    if already_pending {
         return;
     }
     let weapon = r::o(&data, "GetWeapon", &[]);
@@ -848,32 +977,221 @@ fn apply_enhanced(pl: &Handle, hit: &Handle) {
     let Some(serial) = candidates.iter().map(|x| x.0).find(|s| attacks.iter().any(|(a, h)| a == s && super::blade::same_attack(h, &definition) && record_id(h) == rid)) else { return };
     let follow = super::blade::attack_is_follow(&definition);
     let native_damage = rt::num(&computed, "GetTotalAttackValue", &[A::N(rt::enum_value("gamedataStatPoolType", "Health"))]).unwrap_or(0.0);
-    let fast = if kind(&weapon) == 1 { 4.0 } else { 6.0 };
-    let mult = with(pl, |c| {
+    let fast = if is_fist_or_gorilla(&weapon) { FIST_FAST_SPEED } else { 6.0 };
+    let (mult, check_finisher) = with(pl, |c| {
         let (combo_target, combo_count, combo_last, disabled) = (c.combo_target, c.combo_count, c.combo_last, c.enhanced_disabled);
-        let Some(t) = c.enhanced.iter_mut().find(|t| t.serial == serial) else { return None };
+        let Some(t) = c.enhanced.iter_mut().find(|t| t.serial == serial) else { return (None, false) };
         t.claimed = true;
         t.native_damage = native_damage;
         t.combo = 1;
         if t.target == combo_target && now >= combo_last && now - combo_last <= 5.0 {
             t.combo = (combo_count + 1).min(10);
         }
-        t.multiplier = if disabled || follow { 1.0 } else { multiplier(t.combo, t.speed, fast, t.two_handed) };
+        t.multiplier = if disabled || follow {
+            1.0
+        } else {
+            let base = multiplier(t.combo, t.speed, fast, t.two_handed);
+            if t.speed >= 3.2 { base * super::vr_perks::melee_speed_damage_mult() } else { base }
+        };
         let (m, speed, two) = (t.multiplier, t.speed, t.two_handed);
-        c.hit_ticket.retain(|_, _| true);
-        if c.hit_ticket.len() > 64 {
-            c.hit_ticket.clear();
-        }
-        c.hit_ticket.insert(key, serial);
+        let want_fin = (t.finisher_armed || super::vr_perks::is_finisher_trigger_held())
+            && speed >= super::vr_perks::MIN_STRIKE_FINISHER_SPEED;
+        c.hit_ticket.retain(|_, &mut (s, ts)| {
+            now >= ts && now - ts <= 2.0 && c.enhanced.iter().any(|t| t.serial == s)
+        });
+        c.hit_ticket.insert(key, (serial, now));
         c.last_base = native_damage;
         c.last_multiplier = m;
         c.last_speed = speed;
         c.last_two_handed = two;
-        Some(m)
+        (Some(m), want_fin)
     });
+    let exec_target = super::vr_perks::is_execution_target(tid);
+    let mut is_finisher_start = false;
+    if exec_target {
+        with(pl, |c| {
+            if let Some(t) = c.enhanced.iter_mut().find(|t| t.serial == serial) {
+                t.in_execution = true;
+            }
+        });
+    } else if check_finisher && super::vr_perks::check_native_finisher_candidate(pl, &weapon, &target, false) {
+        is_finisher_start = true;
+        with(pl, |c| {
+            if let Some(t) = c.enhanced.iter_mut().find(|t| t.serial == serial) {
+                t.finisher_eligible = true;
+            }
+        });
+    }
     if let Some(m) = mult {
         rt::call(&computed, "MultAttackValue", &[A::N(m)]);
     }
+    if is_finisher_start || exec_target {
+        // Strip instant-kill / knockdown / dismember flags BEFORE ModifyHitData -> ProcessInstantKill runs;
+        // final post-crit damage clamping & HP floor run in `deal_damages` right before StatPoolsManager::ApplyDamage.
+        sanitize_execution_attack_data(&data, &target);
+    }
+}
+/// Strip all engine knockdown / instant-kill / auto-dismember triggers from an attack entering or inside
+/// the 4.0 s VR finisher execution window, and grant temporary `KnockdownImmunity` on `HitReactionComponent`
+/// so `HitReactionComponent::GetReactionType` (line 2954) can NEVER choose `Knockdown` or `TumbleStagger`.
+pub(super) fn set_npc_knockdown_immunity(target: &Handle, immune: bool) {
+    if target.is_null() {
+        return;
+    }
+    let hrc = r::o(target, "GetHitReactionComponent", &[]);
+    if !hrc.is_null() {
+        rt::call(&hrc, "UpdateOwnerKnockdownImmunityData", &[A::N(if immune { 1.0 } else { 0.0 })]);
+    }
+}
+fn sanitize_execution_attack_data(data: &Handle, target: &Handle) {
+    if !data.is_null() {
+        // Cap native EvaluateHit reaction to Twitch (0): additive in-place directional flinch with ZERO
+        // backward root-motion stepping (blocks Impact=1, Stagger=2, and Knockdown=3!).
+        rt::call(data, "SetHitReactionSeverityMax", &[A::N(0.0)]);
+        rt::call(data, "SetHitReactionSeverityMin", &[A::N(0.0)]);
+        rt::call(data, "SetMinimumHealthPercent", &[A::N(20.0)]);
+        for flag_name in ["Kill", "ForceKnockdown", "HighSpeedMelee", "ForceDismember", "WasKillingBlow"] {
+            let f = r::ev("hitFlag", flag_name);
+            if f >= 0.0 {
+                rt::call(data, "RemoveFlag", &[A::N(f)]);
+            }
+        }
+    }
+    set_npc_knockdown_immunity(target, true);
+}
+/// DamageSystem.DealDamages (before): runs AFTER all crits, headshots, ProcessInstantKill, and source/target/global
+/// modifiers, and RIGHT BEFORE `StatPoolsManager::ApplyDamage` drains Health.
+/// Protects both the opening finisher strike AND every hit (melee, follow-through, DoT) on an active execution target
+/// so HP never reaches 0, `WasKillingBlow` / `Defeated` / `Death` never trigger, and the enemy stays upright.
+fn deal_damages(call: &mut Call) {
+    let hit = call.arg_handle(0);
+    if hit.is_null() || rt::field(&hit, "projectionPipeline").is_some_and(|v| v.bool()) {
+        return;
+    }
+    // Blade Protocol 1.5.1 thermal friction bonus damage & Burning ignition (applied BEFORE the execution
+    // HP floor clamp below and strictly skipped on active VR finisher execution targets).
+    super::blade_protocol::effects::apply_friction_heat_damage(&hit);
+    let target = rt::field(&hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);
+    if target.is_null() {
+        return;
+    }
+    let tid = entity_id(&target);
+    if tid == 0 {
+        return;
+    }
+    let exec_target = super::vr_perks::is_execution_target(tid);
+    let data = rt::field(&hit, "attackData").map(|v| v.handle()).unwrap_or_else(Handle::null);
+    let pl = if !data.is_null() { instigator_player(&data) } else { Handle::null() };
+    let key = hit.instance as usize;
+    let is_finisher_ticket = if !pl.is_null() {
+        with(&pl, |c| {
+            c.hit_ticket
+                .get(&key)
+                .and_then(|&(serial, _)| c.enhanced.iter().find(|t| t.serial == serial && !t.confirmed))
+                .is_some_and(|t| t.finisher_eligible || t.in_execution)
+        })
+    } else {
+        false
+    };
+    if !exec_target && !is_finisher_ticket {
+        return;
+    }
+    sanitize_execution_attack_data(&data, &target);
+    let computed = rt::field(&hit, "attackComputed").map(|v| v.handle()).unwrap_or_else(Handle::null);
+    if computed.is_null() {
+        return;
+    }
+    // Non-melee ticks (e.g. Bleeding / Burning / Shock DoTs) on an active execution target must not steal the kill
+    // or disrupt the standing execution reactions while the player is slashing.
+    if exec_target && !is_finisher_ticket {
+        if !data.is_null() && !is_melee_attack(&data) {
+            rt::call(&computed, "MultAttackValue", &[A::N(0.0)]);
+            rt::call(&data, "AddFlag", &[A::N(r::ev("hitFlag", "DealNoDamage")), n("VRFinisherExec")]);
+            return;
+        }
+    }
+    let pools = super::game_system("GetStatPoolsSystem");
+    if pools.is_null() {
+        return;
+    }
+    let health_enum = r::ev("gamedataStatPoolType", "Health");
+    let sid = [tid, 0u64];
+    let hp_pct = rt::num(&pools, "GetStatPoolValue", &[A::P(sid.as_ptr().cast()), A::N(health_enum), A::B(true)]).unwrap_or(0.0);
+    let hp_pts = rt::num(&pools, "GetStatPoolValue", &[A::P(sid.as_ptr().cast()), A::N(health_enum), A::B(false)]).unwrap_or(0.0);
+    let max_hp = rt::num(&pools, "GetStatPoolMaxPointValue", &[A::P(sid.as_ptr().cast()), A::N(health_enum)])
+        .filter(|&v| v > 1.0)
+        .unwrap_or_else(|| if hp_pct > 0.5 && hp_pts > 0.0 { hp_pts / (hp_pct * 0.01) } else { 250.0 });
+    let instigator = if !pl.is_null() { pl } else { super::belt::player() };
+    let hp_eff = if hp_pct < 38.0 || hp_pts < 60.0 {
+        let target_pct = (60.0 / max_hp * 100.0).clamp(45.0, 90.0);
+        rt::call(
+            &pools,
+            "RequestSettingStatPoolValue",
+            &[A::P(sid.as_ptr().cast()), A::N(health_enum), A::N(target_pct), A::H(&instigator), A::B(true), A::B(true)],
+        );
+        (max_hp * target_pct * 0.01).max(hp_pts)
+    } else {
+        hp_pts
+    };
+    // Final post-crit clamp: small positive damage so blood VFX, cut marks, audio, and `blade::publish_hit` all fire,
+    // while keeping `initialDamageValue << currentHealthValue` so `WasKillingBlow` / `Defeated` NEVER fire!
+    let total_final = rt::num(&computed, "GetTotalAttackValue", &[A::N(health_enum)]).unwrap_or(0.0);
+    let cap = (hp_eff * 0.06).clamp(2.0, 14.0).min((hp_eff - 20.0).max(1.0));
+    if total_final > cap && total_final > 1e-3 {
+        rt::call(&computed, "MultAttackValue", &[A::N(cap / total_final)]);
+    }
+}
+/// Read exact engine `hitShapeName`, `hitPosition` (or `shape.enter()`), and `hitDirection` from a real `gameHitEvent`.
+fn extract_native_hit_impact(hit: &Handle, fallback_dir: V3) -> (Option<String>, Option<V3>, V3) {
+    let (shape_name, shape_enter) = super::blade::hit_primary_shape(hit);
+    let hit_pos = shape_enter.or_else(|| {
+        let f = rt::field(hit, "hitPosition")?;
+        // SAFETY: gameHitEvent.hitPosition is a Vector4 ([f32; 4]).
+        let p = unsafe { *(f.ptr as *const [f32; 4]) };
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && (p[0].abs() + p[1].abs() + p[2].abs()) > 1e-3 {
+            Some([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])
+        } else {
+            None
+        }
+    });
+    let hit_dir = rt::field(hit, "hitDirection")
+        .and_then(|f| {
+            // SAFETY: gameHitEvent.hitDirection is a Vector4 ([f32; 4]).
+            let d = unsafe { *(f.ptr as *const [f32; 4]) };
+            let v = [f64::from(d[0]), f64::from(d[1]), f64::from(d[2])];
+            (d[0].is_finite() && d[1].is_finite() && d[2].is_finite() && len(v) > 0.05).then(|| norm(v))
+        })
+        .unwrap_or(fallback_dir);
+    (shape_name, hit_pos, hit_dir)
+}
+fn try_queue_native_finisher(pl: &Handle, hit: &Handle, speed: f64, fallback_dir: V3, thrown: bool) {
+    let data = rt::field(hit, "attackData").map(|v| v.handle()).unwrap_or_else(Handle::null);
+    let target = rt::field(hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);
+    if data.is_null() || target.is_null() || super::blade::hit_rejected(&data) {
+        return;
+    }
+    let already_flagged = rt::call(&data, "HasFlag", &[A::N(r::ev("hitFlag", "FinisherTriggered"))])
+        .is_some_and(|o| Val::of(&o).bool());
+    if already_flagged {
+        return;
+    }
+    let weapon = r::o(&data, "GetWeapon", &[]);
+    let (shape_name, hit_pos, hit_dir) = extract_native_hit_impact(hit, fallback_dir);
+    if super::vr_perks::queue_native_finisher_hit(pl, &weapon, &target, hit_pos, hit_dir, shape_name, speed, thrown) {
+        // Stamp the REAL native gameHitEvent BEFORE SendDamageEvents broadcasts it so native listeners
+        // (HitReactionComponent, perks, telemetry, quests) see FinisherTriggered on the authentic hit!
+        rt::call(&data, "AddFlag", &[A::N(r::ev("hitFlag", "FinisherTriggered")), n("Finisher")]);
+    }
+}
+fn try_queue_execution_followup(pl: &Handle, hit: &Handle, speed: f64, fallback_dir: V3) {
+    let data = rt::field(hit, "attackData").map(|v| v.handle()).unwrap_or_else(Handle::null);
+    let target = rt::field(hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);
+    if data.is_null() || target.is_null() || super::blade::hit_rejected(&data) {
+        return;
+    }
+    let weapon = r::o(&data, "GetWeapon", &[]);
+    let (shape_name, hit_pos, hit_dir) = extract_native_hit_impact(hit, fallback_dir);
+    super::vr_perks::queue_execution_followup_hit(pl, &weapon, &target, hit_pos, hit_dir, shape_name, speed);
 }
 /// VRMeleeConfirmEnhancedHit: the damage dealt confirms the ticket (a blade's only once its receipt is published)
 /// and carries the combo on (not a follow-through's).
@@ -891,12 +1209,17 @@ fn confirm_enhanced(pl: &Handle, hit: &Handle, damage: f64) {
         return;
     }
     let follow = super::blade::attack_is_follow(&view.attack);
-    let consumed_leap = with(pl, |c| {
-        c.hit_ticket.remove(&key);
+    let (consumed_leap, finisher_info, exec_followup_info) = with(pl, |c| {
         let disabled = c.enhanced_disabled;
-        let Some(t) = c.enhanced.iter_mut().find(|t| t.serial == view.serial && !t.confirmed) else { return false };
+        let Some(t) = c.enhanced.iter_mut().find(|t| t.serial == view.serial && !t.confirmed) else { return (false, None, None) };
         t.confirmed = true;
+        // Keep `hit_ticket[key]` alive past `SendDamageEvents` so `HitReactionComponent::GetReactionType`
+        // (queued afterwards via `HitReactionRequest`) can still read this confirmed ticket and cap
+        // ordinary swings (< MELEE_PUSHBACK_SPEED) to `Twitch`.
+        c.hit_ticket.insert(key, (view.serial, now));
         let (target, combo) = (t.target, t.combo);
+        let fin = t.finisher_eligible.then_some((t.speed, t.swing_dir));
+        let followup = (!t.finisher_eligible && t.in_execution).then_some((t.speed, t.swing_dir));
         c.confirmed_hits += 1;
         c.last_dealt = damage;
         if !disabled && !follow {
@@ -904,16 +1227,55 @@ fn confirm_enhanced(pl: &Handle, hit: &Handle, damage: f64) {
             c.combo_count = combo;
             c.combo_last = now;
         }
-        if c.post_leap_active {
+        let leap = if c.post_leap_active {
             c.post_leap_active = false;
             c.post_leap_until = 0.0;
             true
         } else {
             false
-        }
+        };
+        (leap, fin, followup)
     });
+    // Feed Goal 3 living-NPC cut/pierce VFX, blade arterial blood coating, and aligned impact-thrust rail seating!
+    if let Some(data) = rt::field(hit, "attackData").map(|v| v.handle()).filter(|h| !h.is_null()) {
+        let w = r::o(&data, "GetWeapon", &[]);
+        let target = rt::field(hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);
+        let side = if super::weapon_in_left_hand() { 0 } else { 1 };
+        if !w.is_null() && !target.is_null() && r::is_a(&target, "NPCPuppet") {
+            let hp = rt::field(hit, "hitPosition")
+                .map(|v| [v.f("X").and_then(|x| x.num()).unwrap_or(0.0) as f32,
+                          v.f("Y").and_then(|x| x.num()).unwrap_or(0.0) as f32,
+                          v.f("Z").and_then(|x| x.num()).unwrap_or(0.0) as f32])
+                .filter(|p| p[0].abs() + p[1].abs() + p[2].abs() > 0.01)
+                .unwrap_or_else(|| {
+                    world_pos(&target).map(|p| [p[0] as f32, p[1] as f32, p[2] as f32 + 1.2]).unwrap_or([0.0; 3])
+                });
+            let hd = rt::field(hit, "hitDirection")
+                .map(|v| [v.f("X").and_then(|x| x.num()).unwrap_or(0.0) as f32,
+                          v.f("Y").and_then(|x| x.num()).unwrap_or(1.0) as f32,
+                          v.f("Z").and_then(|x| x.num()).unwrap_or(0.0) as f32])
+                .unwrap_or([0.0, 1.0, 0.0]);
+            super::blade::pierce::on_confirmed_blade_hit(pl, &w, &target, side, hp, hd, None, view.speed as f32);
+        }
+    }
+    if let Some((speed, swing_dir)) = finisher_info {
+        try_queue_native_finisher(pl, hit, speed, swing_dir, false);
+    } else if let Some((speed, swing_dir)) = exec_followup_info {
+        try_queue_execution_followup(pl, hit, speed, swing_dir);
+    }
     if consumed_leap {
         clear_perk_leaped_distance();
+        // #56 Spatial Mapping (Relic Mantis Blades): apply Cripple + boosted dismemberment on post-leap follow-up strike.
+        if super::vr_perks::spatial_mapping_active() {
+            let target = rt::field(hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);
+            if !target.is_null() && !r::b(&target, "IsDead", &[]) {
+                rt::static_call(
+                    "StatusEffectHelper",
+                    "ApplyStatusEffect",
+                    &[A::H(&target), A::Name(red4ext_abi::tweakdbid::from_name("BaseStatusEffect.Crippled"))],
+                );
+            }
+        }
     }
 }
 /// gameHitEvent.vrMeleeEnhancedTicket as the blade reads it.
@@ -922,6 +1284,7 @@ pub(super) struct TicketView {
     pub attack: Handle,
     pub weapon: Item,
     pub target: u64,
+    pub speed: f64,
     pub confirmed: bool,
 }
 /// The enhanced ticket the hit claimed (its instigator's).
@@ -932,11 +1295,31 @@ pub(super) fn ticket_view(hit: &Handle) -> Option<TicketView> {
         return None;
     }
     let key = hit.instance as usize;
-    with(&pl, |c| {
-        let serial = *c.hit_ticket.get(&key)?;
+    if let Some(view) = with(&pl, |c| {
+        let &(serial, _) = c.hit_ticket.get(&key)?;
         let t = c.enhanced.iter().find(|t| t.serial == serial)?;
-        Some(TicketView { serial, attack: t.attack.clone(), weapon: t.weapon, target: t.target, confirmed: t.confirmed })
-    })
+        Some(TicketView { serial, attack: t.attack.clone(), weapon: t.weapon, target: t.target, speed: t.speed, confirmed: t.confirmed })
+    }) {
+        return Some(view);
+    }
+    // Fallback if the engine ever cloned/re-wrapped `gameHitEvent` before `HitReactionRequest`:
+    // match the newest claimed enhanced ticket for this target, weapon, and attack definition.
+    let target = rt::field(hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);
+    let weapon = r::o(&data, "GetWeapon", &[]);
+    let definition = r::o(&data, "GetAttackDefinition", &[]);
+    if target.is_null() || weapon.is_null() || definition.is_null() {
+        return None;
+    }
+    let (tid, wid) = (entity_id(&target), item_id(&weapon));
+    let candidates: Vec<TicketView> = with(&pl, |c| {
+        c.enhanced
+            .iter()
+            .rev()
+            .filter(|t| t.claimed && t.target == tid && same_item(&t.weapon, &wid))
+            .map(|t| TicketView { serial: t.serial, attack: t.attack.clone(), weapon: t.weapon, target: t.target, speed: t.speed, confirmed: t.confirmed })
+            .collect()
+    });
+    candidates.into_iter().find(|t| super::blade::same_attack(&t.attack, &definition))
 }
 fn instigator_player(data: &Handle) -> Handle {
     let i = r::o(data, "GetInstigator", &[]);
@@ -955,8 +1338,35 @@ fn calculate_damage(call: &mut Call) {
         return;
     }
     let pl = instigator_player(&data);
-    if !pl.is_null() && is_melee_attack(&data) {
-        apply_enhanced(&pl, &hit);
+    if !pl.is_null() {
+        if is_melee_attack(&data) {
+            // #4 Skullcracker: stamina-scaled damage boost on physical QuickMelee / firearm bash hits.
+            let skull = super::vr_perks::skullcracker_quickmelee_mult();
+            if skull > 1.01 {
+                let att_type = rt::call(&data, "GetAttackType", &[]).and_then(|o| Val::of(&o).num()).unwrap_or(-1.0);
+                if att_type == rt::enum_value("gamedataAttackType", "QuickMelee") {
+                    rt::call(&computed, "MultAttackValue", &[A::N(skull)]);
+                }
+            }
+            apply_enhanced(&pl, &hit);
+        } else {
+            // #50 Act of Mercy: native thrown knife / axe hit on a finisher-eligible target.
+            let att_type = rt::call(&data, "GetAttackType", &[]).and_then(|o| Val::of(&o).num()).unwrap_or(-1.0);
+            if att_type == rt::enum_value("gamedataAttackType", "Thrown") {
+                let target = rt::field(&hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);
+                let weapon = r::o(&data, "GetWeapon", &[]);
+                if !target.is_null() && super::vr_perks::check_native_finisher_candidate(&pl, &weapon, &target, true) {
+                    let now = real_time();
+                    let key = hit.instance as usize;
+                    with(&pl, |c| {
+                        c.thrown_finisher_hits.retain(|&(_, t)| now - t <= 2.0);
+                        if !c.thrown_finisher_hits.iter().any(|&(k, _)| k == key) {
+                            c.thrown_finisher_hits.push((key, now));
+                        }
+                    });
+                }
+            }
+        }
     }
 }
 /// DamageSystem.SendDamageEvents (before): the health the enhanced hit took confirms it.
@@ -965,7 +1375,26 @@ fn send_damage(call: &mut Call) {
     let key = hit.instance as usize;
     let data = rt::field(&hit, "attackData").map(|v| v.handle()).unwrap_or_else(Handle::null);
     let pl = instigator_player(&data);
-    if pl.is_null() || !with(&pl, |c| c.hit_ticket.contains_key(&key)) {
+    if pl.is_null() {
+        return;
+    }
+    let (has_ticket, has_thrown) = with(&pl, |c| {
+        let tk = c.hit_ticket.get(&key).is_some_and(|&(serial, _)| {
+            c.enhanced.iter().any(|t| t.serial == serial && !t.confirmed)
+        });
+        let th = if !c.thrown_finisher_hits.is_empty() {
+            if let Some(pos) = c.thrown_finisher_hits.iter().position(|&(k, _)| k == key) {
+                c.thrown_finisher_hits.swap_remove(pos);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        (tk, th)
+    });
+    if !has_ticket && !has_thrown {
         return;
     }
     // resourcesLost: a script_ref to an array of SDamageDealt
@@ -987,7 +1416,12 @@ fn send_damage(call: &mut Call) {
             damage += e.f("value").and_then(|v| v.num()).unwrap_or(0.0);
         }
     }
-    confirm_enhanced(&pl, &hit, damage);
+    if has_ticket {
+        confirm_enhanced(&pl, &hit, damage);
+    }
+    if has_thrown && damage > 0.0 && !rt::field(&hit, "projectionPipeline").is_some_and(|v| v.bool()) {
+        try_queue_native_finisher(&pl, &hit, 8.0, [0.0; 3], true);
+    }
 }
 /// DamageSystem.ModifyHitData (after): a melee blow the player deflected (not while blocking) counts toward the
 /// deflect tutorial.
@@ -1034,6 +1468,7 @@ fn damage_received(call: &mut Call) {
     let instigator = r::o(&data, "GetInstigator", &[]);
     if !instigator.is_null() && entity_id(&instigator) == entity_id(&pl) {
         confirm_hit(&pl, &data, &npc, total);
+        super::vr_perks::flush_native_finisher_on_damage(&pl, &npc, &hit, total);
     }
 }
 /// VRCyberwareConfirmHit: the hit matched to a swing's attack on its intended target, counted once a target.
@@ -1041,7 +1476,7 @@ fn confirm_hit(pl: &Handle, data: &Handle, receiver: &Handle, damage: f64) {
     let weapon = r::o(data, "GetWeapon", &[]);
     let definition = r::o(data, "GetAttackDefinition", &[]);
     if weapon.is_null() || definition.is_null() || !is_melee_attack(data) {
-        if std::env::var("CVR_MELEE_TRACE").is_ok_and(|v| v == "1") {
+        if melee_trace_on() {
             cvr_host::log!(
                 "[melee-trace] the player's hit is not a melee attack (weapon {}, definition {}, melee {})\n",
                 !weapon.is_null(),
@@ -1061,7 +1496,7 @@ fn confirm_hit(pl: &Handle, data: &Handle, receiver: &Handle, damage: f64) {
             .map(|(i, t)| (i, t.attack.clone()))
             .collect()
     });
-    let trace = std::env::var("CVR_MELEE_TRACE").is_ok_and(|v| v == "1");
+    let trace = melee_trace_on();
     let open = candidates.len();
     let Some((i, attack)) = candidates.into_iter().find(|(_, a)| super::blade::same_attack(a, &definition) && record_id(a) == rid) else {
         if trace {
@@ -1407,8 +1842,9 @@ fn no_idle_unequip(call: &mut Call) {
 }
 
 /// The hooks on members, in reds_hooks' table.
-pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 11] = [
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 12] = [
     ("DamageSystem", "CalculateDamageVariants", Kind::Before, calculate_damage),
+    ("DamageSystem", "DealDamages", Kind::Before, deal_damages),
     ("DamageSystem", "SendDamageEvents", Kind::Before, send_damage),
     ("DamageSystem", "ModifyHitData", Kind::After, deflect_tutorial),
     ("ScriptedPuppet", "OnDamageReceived", Kind::After, damage_received),
@@ -1599,6 +2035,41 @@ pub(super) fn queue_forced_reaction(npc: &Handle, hit_type: i32, intensity: i32,
     r::hset(&ev, "hitNpcMovementSpeed", -1.0);
     r::hset(&ev, "hitNpcMovementDirection", -1.0);
     rt::call(npc, "QueueEvent", &[A::H(&ev)]);
+}
+
+/// Trigger an in-place additive directional hit flinch (`animHitReactionType.Twitch`) directly on the
+/// NPC's animation graph — ZERO root-motion step-back, ZERO stagger walking away, ZERO knockdown/tumble!
+/// Matches native `HitReactionComponent::SendTwitchDataToAnimationGraph` (`hitReactionComponent.script:4277`).
+pub(super) fn queue_inplace_twitch_reaction(
+    npc: &Handle,
+    intensity: i32,
+    hit_source: i32,
+    body_part: i32,
+    hit_dir: i32,
+    anim_variation: i32,
+) {
+    if npc.is_null() || r::b(npc, "IsDead", &[]) {
+        return;
+    }
+    let feat = super::lobby_ink::new("AnimFeature_HitReactionsData");
+    if feat.is_null() {
+        return;
+    }
+    r::hset(&feat, "hitDirection", f64::from(hit_dir));
+    r::hset(&feat, "hitIntensity", f64::from(intensity));
+    r::hset(&feat, "hitType", 1.0); // animHitReactionType.Twitch (additive in-place flinch, 0 root motion)
+    r::hset(&feat, "hitBodyPart", f64::from(body_part));
+    r::hset(&feat, "npcMovementSpeed", 0.0);
+    r::hset(&feat, "npcMovementDirection", 0.0);
+    r::hset(&feat, "stance", 0.0);
+    r::hset(&feat, "animVariation", f64::from(anim_variation.rem_euclid(3)));
+    r::hset(&feat, "hitSource", f64::from(hit_source));
+    if let Some(f) = rt::field(&feat, "useInitialRotation") {
+        // SAFETY: useInitialRotation is a Bool field on AnimFeature_HitReactionsData.
+        unsafe { *(f.ptr as *mut bool) = false };
+    }
+    rt::static_call("AnimationControllerComponent", "ApplyFeature", &[A::H(npc), n("hit"), A::H(&feat)]);
+    rt::static_call("AnimationControllerComponent", "PushEvent", &[A::H(npc), n("hit")]);
 }
 
 /// Check if an NPC is a valid living non-friendly target for firearm melee / thrown-weapon hits.
@@ -1834,5 +2305,55 @@ mod firearm_impact_tests {
         assert_eq!(hit_direction_int([0.0, 1.0, 0.0], npc_fwd), 2, "into back = Back");
         assert_eq!(hit_direction_int([1.0, 0.0, 0.0], npc_fwd), 1, "moving +X = hit from NPC Left");
         assert_eq!(hit_direction_int([-1.0, 0.0, 0.0], npc_fwd), 3, "moving -X = hit from NPC Right");
+    }
+
+    #[test]
+    fn confirmed_hit_ticket_survives_for_reaction_hook_and_allows_address_reuse() {
+        let mut c = Combat::default();
+        let hit_ptr: usize = 0x1234_5678;
+        c.enhanced.push(Enhanced {
+            attack: Handle::null(),
+            weapon: [1, 2],
+            target: 99,
+            created: 10.0,
+            created_sim: 10.0,
+            speed: 3.4,
+            swing_dir: [0.0, 1.0, 0.0],
+            finisher_armed: false,
+            finisher_eligible: false,
+            in_execution: false,
+            two_handed: false,
+            claimed: true,
+            confirmed: false,
+            combo: 1,
+            multiplier: 1.0,
+            native_damage: 25.0,
+            serial: 1,
+        });
+        c.hit_ticket.insert(hit_ptr, (1, 10.0));
+        // Before confirm: pending in send_damage and blocks duplicate apply_enhanced.
+        assert!(c.hit_ticket.get(&hit_ptr).is_some_and(|&(s, _)| c.enhanced.iter().any(|t| t.serial == s && !t.confirmed)));
+        // Confirm (SendDamageEvents): marks confirmed WITHOUT deleting hit_ticket.
+        c.enhanced[0].confirmed = true;
+        c.hit_ticket.insert(hit_ptr, (1, 10.02));
+        // Downstream HitReactionComponent::GetReactionType still finds the confirmed ticket & speed!
+        let found = c.hit_ticket.get(&hit_ptr).and_then(|&(s, _)| c.enhanced.iter().find(|t| t.serial == s));
+        assert!(found.is_some_and(|t| t.confirmed && (t.speed - 3.4).abs() < 1e-6));
+        // Second confirm on same hit_ptr is blocked because ticket is already confirmed.
+        assert!(!c.hit_ticket.get(&hit_ptr).is_some_and(|&(s, _)| c.enhanced.iter().any(|t| t.serial == s && !t.confirmed)));
+        // Registering another attack 0.1 s later must NOT purge the confirmed ticket yet.
+        let now = 10.12;
+        let sim = 10.12;
+        c.enhanced.retain(|t| {
+            if t.confirmed {
+                now >= t.created && now - t.created <= 2.0
+            } else {
+                now >= t.created && now - t.created <= 10.0 && sim >= t.created_sim && sim - t.created_sim <= 0.50
+            }
+        });
+        assert_eq!(c.enhanced.len(), 1, "confirmed ticket must survive brief window for queued HitReactionRequest");
+        // If engine later reuses `hit_ptr` for a new hit, `already_pending` is false so it can be claimed cleanly.
+        let already_pending = c.hit_ticket.get(&hit_ptr).is_some_and(|&(s, _)| c.enhanced.iter().any(|t| t.serial == s && !t.confirmed));
+        assert!(!already_pending);
     }
 }

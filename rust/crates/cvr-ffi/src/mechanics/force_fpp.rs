@@ -581,6 +581,10 @@ fn publish_remote_camera(s: &mut State, p: &Handle, obj: &Handle) {
         if s.last_entity != Some(id) {
             set_takeover_entity(id);
             s.last_entity = Some(id);
+            // Align the VR view base with the player's current physical head direction when entering
+            // or switching a taken-over camera/turret so the lens faces forward immediately.
+            cvr_xr::tracking::cvr_xr_request_recenter();
+            log!("[ForceFPP] camera takeover recenter requested entity={id:#x}\n");
         }
     }
     hold_lens_fov(s, p);

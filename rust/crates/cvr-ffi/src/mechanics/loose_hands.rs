@@ -43,6 +43,106 @@ fn f3(v: [f32; 4]) -> V3 {
     [0, 1, 2].map(|k| f64::from(v[k]))
 }
 static LIBRARY: Mutex<Option<Option<Library>>> = Mutex::new(None);
+static LIBRARY_LOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PENDING_PARTS: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+/// Ensure `CyberpunkVR_WeaponShapes.bin` loads asynchronously off the GameThread (avoids 15 ms first-draw hitch).
+fn kick_library_load() {
+    if LIBRARY_LOADING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("cvr_wshapes_io".into()).spawn(|| {
+        let path = cvr_host::paths::file(cvr_host::paths::Folder::Grips, "CyberpunkVR_WeaponShapes.bin");
+        let l = std::fs::read(&path).ok().and_then(Library::new);
+        match &l {
+            Some(l) => log!("[GunFlight] {} exact weapon shapes\n", l.len()),
+            None => log!("[GunFlight] no exact weapon shapes ({})\n", path.display()),
+        }
+        let mut g = LIBRARY.lock().unwrap_or_else(|p| p.into_inner());
+        if g.is_none() {
+            *g = Some(l);
+        }
+    });
+}
+
+/// Queue missing `Part` BVH builds onto a background worker thread so GameThread never stalls 9–15 ms on weapon draw.
+fn kick_part_builds(jobs: Vec<(u64, Vec<u8>)>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("cvr_wshapes_bvh".into()).spawn(move || {
+        let built: Vec<(u64, Option<std::sync::Arc<cvr_physhands::part_shape::Part>>)> =
+            jobs.into_iter().map(|(h, bytes)| (h, Library::parse_record(&bytes))).collect();
+        {
+            let mut g = LIBRARY.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(Some(lib)) = g.as_mut() {
+                for (h, p) in &built {
+                    lib.insert_built(*h, p.clone());
+                }
+            }
+        }
+        let mut pend = PENDING_PARTS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(set) = pend.as_mut() {
+            for (h, _) in &built {
+                set.remove(h);
+            }
+        }
+    });
+}
+
+/// Non-blocking result for held weapon shape lookup on the GameThread.
+pub(super) enum ExactShapePoll {
+    Ready(Option<Compound>),
+    Pending,
+}
+
+/// Non-blocking exact-shape build for `hand_collision`: never blocks GameThread on disk I/O or BVH construction.
+pub(super) fn exact_shape_without_nonblocking(weapon: &Handle, skip: Option<u64>) -> ExactShapePoll {
+    let comps = crate::engine_objects::entity_components(weapon);
+    let mut hashes: Vec<(Handle, u64)> = Vec::with_capacity(comps.len());
+    for c in comps {
+        if let Some(h) = crate::engine_objects::component_resource(&c) {
+            hashes.push((c, h));
+        }
+    }
+    let mut jobs: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut any_pending = false;
+    {
+        let g = LIBRARY.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(opt_lib) = g.as_ref() else {
+            drop(g);
+            kick_library_load();
+            return ExactShapePoll::Pending;
+        };
+        let Some(lib) = opt_lib.as_ref() else {
+            return ExactShapePoll::Ready(None);
+        };
+        let mut pend = PENDING_PARTS.lock().unwrap_or_else(|p| p.into_inner());
+        let pend_set = pend.get_or_insert_with(Default::default);
+        let mut check_hash = |h: u64| {
+            if lib.part_cached(h).is_none() {
+                any_pending = true;
+                if pend_set.insert(h) {
+                    if let Some(bytes) = lib.record_bytes(h) {
+                        jobs.push((h, bytes));
+                    }
+                }
+            }
+        };
+        if let Some(sh) = skip {
+            check_hash(sh);
+        }
+        for (_, h) in &hashes {
+            check_hash(*h);
+        }
+    }
+    if any_pending {
+        kick_part_builds(jobs);
+        return ExactShapePoll::Pending;
+    }
+    ExactShapePoll::Ready(exact_shape_without(weapon, skip))
+}
+
 /// The weapon's exact shape: its enabled mesh components' (the file's by each mesh's path), each at its place in the gun.
 pub(super) fn exact_shape(weapon: &Handle) -> Option<Compound> {
     exact_shape_without(weapon, None)

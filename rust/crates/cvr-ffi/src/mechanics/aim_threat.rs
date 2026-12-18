@@ -408,11 +408,11 @@ fn update(s: &mut State, player: &Handle) {
     }
     // The native frame rejects stale tracking and the head-aim fallback; its positions the support hand first, the
     // weapon hand second, each's w the tracking origin.
-    let primary_left = super::belt::native::<bool>("VRWeaponInLeftHand", &[]) == Some(true);
+    let primary_left = super::weapon_in_left_hand();
     let frame: Vec<[f32; 4]> = native_frame("VRMeleeInputFrame").unwrap_or_default();
     let mut obs: [Option<Hit<Handle>>; 2] = [None, None];
     let stamp = frame.first().map(|v| f64::from(v[0])).filter(|v| v.is_finite());
-    if frame.len() >= 3 && stamp.is_some() && primary_left == (super::belt::native::<bool>("VRWeaponInLeftHand", &[]) == Some(true)) {
+    if frame.len() >= 3 && stamp.is_some() && primary_left == super::weapon_in_left_hand() {
         let ts = super::game_system("GetTransactionSystem");
         let in_slot = |slot: &str| rt::obj(&ts, "GetItemInSlot", &[A::H(player), A::Name(red4ext_abi::tweakdbid::from_name(slot))]);
         let (left, right) = (in_slot("AttachmentSlots.WeaponLeft"), in_slot("AttachmentSlots.WeaponRight"));

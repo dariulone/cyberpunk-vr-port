@@ -183,6 +183,29 @@ unsafe fn hold_wrist_range(side: usize, foreIdx: i32, handIdx: i32, fore_model: 
     quat_norm(hand_model);
 }
 
+/// Blend weight toward full Mantis-style combat elbow swivel (`0.0` relaxed, `0.25` ordinary, `0.5` monowire, `1.0` combat):
+/// Mantis Blades (`family == 2`), Gorilla Arms (`family == 1` or `selected_kind == 1`), and plain Fists (`fists == true`)
+/// share identical `1.0` thresholds; Monowire (`0.5`) and all other weapons/empty hands (`0.25`) stay untouched.
+pub(crate) fn compute_family_blend(
+    vr_bind: i32,
+    ladder_reach: bool,
+    ref_valid: bool,
+    native_cw: bool,
+    family: i32,
+    selected_kind: i32,
+    fists: bool,
+) -> f32 {
+    if vr_bind != 4 || ladder_reach || !ref_valid {
+        0.0
+    } else if (native_cw && (family == 1 || family == 2)) || selected_kind == 1 || fists {
+        1.0
+    } else if native_cw && family == 3 {
+        0.5
+    } else {
+        0.25
+    }
+}
+
 /// Two-bone arm IK in model space (F4VR/VRArmIK convention: xDir hand -> shoulder, the elbow from the cosine law at
 /// the WRIST, the bend direction from the VRArmIK swivel model with its safety clamps, temporally smoothed; the hand
 /// pinned onto the target within the segment caps).
@@ -219,16 +242,23 @@ pub unsafe extern "C" fn VRIK_SolveArm(
 
     // The free combat swivel mixed with the relaxed elbow policy; a wrist locked to a thing is turned by that thing,
     // not by the arm, so the swivel eases out while it is held.
-    let family_blend = if g_VRBind != 4 || ladderReach || !s_referenceValid[fore_u] || !s_referenceValid[hand_u] {
-        0.0f32
-    } else if VRIK_UsesNativeCyberware() && (g_VRCyberwareFamily == 1 || g_VRCyberwareFamily == 2) {
-        1.0
-    } else if VRIK_UsesNativeCyberware() && g_VRCyberwareFamily == 3 {
-        0.5
+    let family_blend = compute_family_blend(
+        g_VRBind,
+        ladderReach,
+        s_referenceValid[fore_u] && s_referenceValid[hand_u],
+        VRIK_UsesNativeCyberware(),
+        g_VRCyberwareFamily,
+        super::cyberware::cvr_cyberware_selected_kind(),
+        super::cyberware::fists_equipped(),
+    );
+    let side_idx = if isLeft { 0 } else { 1 };
+    let hold_combat = super::blade_pose::preserves_combat(side_idx);
+    let eff_family_blend = if hold_combat { family_blend.max(0.85) } else { family_blend };
+    let combat_blend = if hold_combat {
+        eff_family_blend
     } else {
-        0.25
+        eff_family_blend * (1.0 - wrist_held_ease(side_idx))
     };
-    let combat_blend = family_blend * (1.0 - wrist_held_ease(if isLeft { 0 } else { 1 }));
     let combat_elbow = combat_blend > 0.0;
 
     let (sh, el, wr) = (g_fkPos[up_u], g_fkPos[fore_u], g_fkPos[hand_u]);
@@ -1124,6 +1154,17 @@ pub unsafe extern "C" fn VRIK_ApplyHandStop(side: i32, target: *mut f32, handRot
     let debug = &mut *(&raw mut CyberpunkVR_DebugHandStop[s]);
     // Keep raw tracking and the next physics target live, but never draw a slowed physics body. Explicit
     // reload/magazine ownership survives non-scanner slow motion; scanner releases all contacts.
+    // Our 6-DOF bone-local blade piercing rail (`blade_pose::apply_hold`) is purely kinematic (driven by
+    // live animated/ragdoll bone transforms with zero PhysX rigidbodies), so it MUST stay active during
+    // Sandevistan, Kerenzikov, Focus, and stealth/finisher time dilation while still clearing in Scanner!
+    let mut blade_hold_owns = false;
+    if scanner {
+        if super::blade_pose::preserves_combat(s) {
+            super::blade_pose::clear_hold(s, 0);
+        }
+    } else if !claimed {
+        blade_hold_owns = super::blade_pose::apply_hold(side, target, handRot);
+    }
     if slow_physics && (scanner || !claimed) {
         g_VRHandStopValid[s] = 0;
         g_VRHandRotLockOn[s] = 0;
@@ -1137,7 +1178,7 @@ pub unsafe extern "C" fn VRIK_ApplyHandStop(side: i32, target: *mut f32, handRot
     }
     // Raw tracking above is the input even during contact. The virtual wrist servo follows a bounded, compliant
     // target; PhysX can still refuse that target. Without physical hands the IK solve uses the same target directly.
-    if !claimed && !slow_physics {
+    if !claimed && !slow_physics && !blade_hold_owns {
         super::blade_pose::apply_pose(side, target);
     }
     // THE HAND'S OWN BODY (physhands): tracking goes to it, and the drawn hand comes back from where PhysX has it.
@@ -1147,6 +1188,7 @@ pub unsafe extern "C" fn VRIK_ApplyHandStop(side: i32, target: *mut f32, handRot
         let mut r = a4(handRot);
         super::physhands::pose::note_target(s, &t, &r);
         let skip_phys = slow_physics
+            || blade_hold_owns
             || super::physhands::in_moving_elevator()
             || (g_isInVehicle && super::wheel_grab::cvr_anim_wheel_blend(s as i32) > 0.0);
         let adjusted = !skip_phys && super::physhands::adjust::adjust(s, &mut t, Some(&mut r));
@@ -1351,5 +1393,24 @@ mod tests {
         assert_eq!(scaled_arm_len(0.90, 1.0), 0.0);
         assert_eq!(scaled_arm_len(0.40, 1.0), 0.0);
         assert!((scaled_arm_len(0.70, 0.5) - 0.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn family_blend_shares_mantis_thresholds_with_gorilla_and_fists_only() {
+        // Mantis Blades, Gorilla Arms (by rig or selected kind), and plain Fists all get 1.0.
+        assert_eq!(compute_family_blend(4, false, true, true, 2, 2, false), 1.0);
+        assert_eq!(compute_family_blend(4, false, true, true, 1, 1, false), 1.0);
+        assert_eq!(compute_family_blend(4, false, true, false, 0, 1, false), 1.0);
+        assert_eq!(compute_family_blend(4, false, true, false, 0, 5, true), 1.0);
+        // Projectile launcher installed while unarmed Fists are drawn also gets 1.0.
+        assert_eq!(compute_family_blend(4, false, true, true, 4, 5, true), 1.0);
+        // Monowire stays strictly 0.5; ordinary weapons / empty hands / launcher stay 0.25.
+        assert_eq!(compute_family_blend(4, false, true, true, 3, 3, false), 0.5);
+        assert_eq!(compute_family_blend(4, false, true, false, 0, 5, false), 0.25);
+        assert_eq!(compute_family_blend(4, false, true, false, 0, 0, false), 0.25);
+        assert_eq!(compute_family_blend(4, false, true, true, 4, 4, false), 0.25);
+        // Ladder and non-controller modes remain 0.0.
+        assert_eq!(compute_family_blend(4, true, true, true, 2, 2, true), 0.0);
+        assert_eq!(compute_family_blend(0, false, true, true, 2, 2, true), 0.0);
     }
 }

@@ -135,6 +135,7 @@ struct Hand {
     episode: bool,
     epoch: Option<f32>,
     time: Option<f64>,
+    track_time: Option<f64>,
     rel: Option<Vec<V3>>,
     points: Option<Vec<V4>>,
     origin: Option<V3>,
@@ -146,6 +147,7 @@ struct Hand {
     strong: bool,
     whoosh: bool,
     last_begin: f64,
+    live_until: f64,
     wire_live_until: f64,
     began_on_hit: bool,
     peak: f64,
@@ -160,6 +162,7 @@ fn fresh(now: f64) -> Hand {
         episode: false,
         epoch: None,
         time: None,
+        track_time: None,
         rel: None,
         points: None,
         origin: None,
@@ -171,6 +174,7 @@ fn fresh(now: f64) -> Hand {
         strong: false,
         whoosh: false,
         last_begin: -10.0,
+        live_until: -1.0,
         wire_live_until: -1.0,
         began_on_hit: false,
         peak: 0.0,
@@ -251,9 +255,14 @@ struct State {
     cached_id: Option<Option<u64>>,
     cached_kind: i32,
     cached_ordinary: bool,
+    cached_fists: bool,
     hands: [Option<Hand>; 2],
     previous_stamp: Option<f32>,
     real_clock: f64,
+    cyber_track_stamp: Option<f32>,
+    cyber_track_seq: Option<f32>,
+    cyber_track_clock: f64,
+    cyber_track_last_real: f64,
     ordinary: Option<Ordinary>,
     ordinary_clock: f64,
     firearm_bash: Option<FirearmBash>,
@@ -280,7 +289,8 @@ fn kind(s: &mut State, weapon: &Handle, player: &Handle) -> i32 {
         if s.cached_kind == 3 {
             super::cyberware::wire_effect(player, &Handle::null(), false);
         }
-        (s.cached_id, s.cached_kind, s.hands, s.previous_stamp, s.cached_ordinary) = (Some(id), 0, [None, None], None, false);
+        (s.cached_id, s.cached_kind, s.hands, s.previous_stamp, s.cyber_track_stamp, s.cyber_track_seq, s.cached_ordinary, s.cached_fists) =
+            (Some(id), 0, [None, None], None, None, None, false, false);
         s.ordinary = None;
         s.classified = false;
     }
@@ -288,6 +298,7 @@ fn kind(s: &mut State, weapon: &Handle, player: &Handle) -> i32 {
     if !s.classified && !weapon.is_null() && !player.is_null() && super::blade::record_ready(weapon) {
         s.cached_kind = super::melee::kind(weapon);
         s.cached_ordinary = s.cached_kind == 0 && (is_melee(weapon) || super::blade::kind(weapon) > 0);
+        s.cached_fists = s.cached_kind == 0 && m::<[u64; 2]>(weapon, "GetItemID", &[]).is_ok_and(|id| is_of_type(&id, "Wea_Fists"));
         s.classified = true;
     }
     s.cached_kind
@@ -328,8 +339,73 @@ fn hand_equipment(player: &Handle) {
     native::<()>("VRHandEquipment", &[Value::Int32(mask)]);
 }
 
-/// cyberware.lua's M.update: the implant's two swing histories.
-fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: i32) -> R<()> {
+/// Minimum XR span (seconds) and physical travel (metres) required before a velocity sample is
+/// trusted to cross high-speed thresholds (`MELEE_PUSHBACK_SPEED` / velocity-strong upgrades).
+/// A genuine `>= 7.0 m/s` punch or slash moves `>= 14 cm` in `20 ms`; shorter windows cannot
+/// distinguish real strikes from single-frame tracking jitter or micro-flicks.
+const SUSTAINED_MIN_SPAN: f64 = 0.016;
+const SUSTAINED_MIN_TRAVEL: f64 = 0.10;
+const UNSUSTAINED_PEAK_CAP: f64 = 5.0;
+
+/// Compute responsive stroke speed (for swing initiation / re-arm) and sustained multi-frame speed
+/// (for high-velocity pushback / strong-attack upgrades) strictly from XR-timestamped samples.
+#[allow(clippy::too_many_arguments)]
+fn cyber_window_speeds(
+    history: &[Sample],
+    now_track: f64,
+    extra_age: f64,
+    rel: &[V3],
+    control: V4,
+    rotation: V4,
+    lever: f64,
+    sustained_lever: f64,
+    min_travel: f64,
+    prefer_control_dir: bool,
+) -> (f64, f64, V3) {
+    let (mut speed, mut sustained, mut velocity) = (0.0f64, 0.0f64, [0.0; 3]);
+    let count = rel.len();
+    for old in history {
+        let dt = now_track - old.time;
+        if dt < 0.004 || old.points.len() != count {
+            continue;
+        }
+        let denom = dt + extra_age;
+        let (mut solved_d, mut solved_mv) = (0.0f64, [0.0; 3]);
+        for i in 0..count {
+            let mv = sub(rel[i], old.points[i]);
+            let d = len(mv);
+            if d > solved_d {
+                (solved_d, solved_mv) = (d, mv);
+            }
+        }
+        let ctrl_mv = sub(v3(control), v3(old.control));
+        let ctrl_d = len(ctrl_mv);
+        let rot_angle = angle(rotation, old.rotation);
+        let tracked_d = ctrl_d.max(rot_angle * lever);
+        let phys_d = solved_d.min(tracked_d);
+        if phys_d >= min_travel {
+            let v = phys_d / denom;
+            if v > speed {
+                speed = v;
+                velocity = if prefer_control_dir && ctrl_d > 0.002 { ctrl_mv } else { solved_mv };
+            }
+        }
+        if dt >= SUSTAINED_MIN_SPAN {
+            let sust_tracked = ctrl_d.max(rot_angle * sustained_lever);
+            let sust_d = solved_d.min(sust_tracked);
+            if sust_d >= SUSTAINED_MIN_TRAVEL {
+                let v = sust_d / denom;
+                if v > sustained {
+                    sustained = v;
+                }
+            }
+        }
+    }
+    (speed, sustained, velocity)
+}
+
+/// cyberware.lua's M.update: the implant's (or dual-hand `Wea_Fists`) two swing histories.
+fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: i32, fists_dual: bool) -> R<()> {
     let threshold = if kind == 1 { GORILLA_SWING_SPEED } else { SWING_SPEED };
     let sound_threshold = if kind == 1 { GORILLA_WHOOSH_SPEED } else { WHOOSH_SPEED };
     if kind == 4 {
@@ -339,55 +415,64 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
         s.hands = [None, None];
         return Ok(());
     }
-    let Some(data) = native_frame("VRCyberwareFrame") else {
+    let Some(frame) = cvr_rig::vrik::cyberware_natives::read_cyberware_frame_data(fists_dual) else {
         s.hands = [None, None];
         return Ok(());
     };
-    if data.len() < 6 || data[0][0] as i32 != kind {
-        s.hands = [None, None];
-        return Ok(());
-    }
-    let (header, origin4) = (data[0], data[1]);
-    let (left_n, right_n) = (header[1].max(0.0) as usize, header[2].max(0.0) as usize);
-    let tracking = 6 + left_n + right_n; // 0-based: Lua's 7 + y + z
-    if data.len() < tracking + 4 {
+    if frame.family != kind {
         s.hands = [None, None];
         return Ok(());
     }
     if let Some(prev) = s.previous_stamp {
-        s.real_clock += age(origin4[3], prev);
+        s.real_clock += age(frame.body_origin[3], prev).min(0.25);
     }
-    s.previous_stamp = Some(origin4[3]);
+    s.previous_stamp = Some(frame.body_origin[3]);
     let now = s.real_clock;
+    // Advance tracking clock strictly on OpenXR tracking sample publication, never on pose_hook wall time:
+    // adjacent pose_hook ticks 4 ms apart can straddle a 11-22 ms XR frame and would otherwise invent 8-12 m/s spikes.
+    let mut track_advanced = false;
+    if s.cyber_track_seq != Some(frame.track_seq) {
+        let tspan = s.cyber_track_stamp.map(|p| age(frame.track_stamp_ms, p)).unwrap_or(0.0);
+        if s.cyber_track_stamp.is_none() || tspan >= 0.004 {
+            s.cyber_track_clock += tspan.min(0.25);
+            s.cyber_track_stamp = Some(frame.track_stamp_ms);
+            s.cyber_track_seq = Some(frame.track_seq);
+            s.cyber_track_last_real = now;
+            track_advanced = true;
+        }
+    }
+    let track_now = s.cyber_track_clock;
+    let track_repeat_age = (now - s.cyber_track_last_real).max(0.0);
+    let left_n = frame.points[0].len();
+    let right_n = frame.points[1].len();
     if kind == 3 {
         super::cyberware::wire_effect(player, weapon, left_n + right_n > 0);
     }
-    let origin = v3(origin4);
-    let mut offset = 6;
+    let origin = v3(frame.body_origin);
     for side in 0..2usize {
-        let count = if side == 0 { left_n } else { right_n };
-        let points: Vec<V4> = data[offset..offset + count].to_vec();
-        offset += count;
+        let points = &frame.points[side];
+        let count = points.len();
         if s.hands[side].is_none() {
             s.hands[side] = Some(fresh(now));
         }
-        if count < 2 || data[tracking + side][3] <= 0.0 {
+        let (control, rotation) = (frame.tracking[side], frame.tracking[2 + side]);
+        let mantis_stowed = kind == 2 && super::blade_protocol::mantis_deploy_for_hand(side) < 0.85;
+        if count < 2 || control[3] <= 0.0 || mantis_stowed {
             s.hands[side] = Some(fresh(now));
             continue;
         }
         let mut h = s.hands[side].take().unwrap_or_else(|| fresh(now));
-        if h.epoch == Some(header[3]) || h.time.is_some_and(|t| now - t < 0.004) {
+        if h.epoch == Some(frame.epoch) || h.time.is_some_and(|t| now - t < 0.004) {
             s.hands[side] = Some(h);
             continue;
         }
-        h.epoch = Some(header[3]);
+        h.epoch = Some(frame.epoch);
         if kind == 3 {
             let prev = h.points.clone().unwrap_or_default();
             let span = h.time.map(|t| now - t).unwrap_or(dt);
-            super::cyberware::collide_wire(player, side as i32, header[3] as i32, &d3(&points), &d3(&prev), span);
+            super::cyberware::collide_wire(player, side as i32, frame.epoch as i32, &d3(points), &d3(&prev), span);
         }
         let rel: Vec<V3> = points.iter().map(|p| sub(v3(*p), origin)).collect();
-        let (control, rotation) = (data[tracking + side], data[tracking + 2 + side]);
         let leap_move = super::melee::is_leap_movement(player);
         let origin_jump = h.origin.is_some_and(|o| len(sub(origin, o)) > 0.6);
         let mut bad_track = false;
@@ -397,13 +482,14 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
         if h.time.is_some_and(|t| now - t > 0.1) {
             bad_track = true;
         }
-        if let (Some(c), Some(t)) = (h.control, h.time) {
-            if len(sub(v3(control), v3(c))) > TELEPORT.max((now - t) * 20.0) {
+        if let (Some(c), Some(tt)) = (h.control, h.track_time) {
+            let dt_t = (track_now - tt).max(0.0);
+            if dt_t > 0.1 || len(sub(v3(control), v3(c))) > TELEPORT.max(dt_t * 20.0) {
                 bad_track = true;
             }
         }
         let mut teleport = origin_jump || bad_track;
-        let (mut instant, mut fastest) = (0.0f64, [0.0; 3]);
+        let mut wire_motion = 0.0f64;
         if let (Some(prev), Some(t)) = (&h.rel, h.time) {
             if prev.len() == count {
                 for i in 0..count {
@@ -413,10 +499,7 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
                         bad_track = true;
                         teleport = true;
                     }
-                    let speed = d / (now - t).max(0.001);
-                    if speed > instant {
-                        (instant, fastest) = (speed, mv);
-                    }
+                    wire_motion = wire_motion.max(d / (now - t).max(0.001));
                 }
             }
         }
@@ -427,56 +510,47 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
                 h.armed = true;
             }
         }
-        let wire_motion = instant;
         let lever = match kind {
             2 => 0.65,
             3 => 0.35,
             _ => 0.10,
         };
-        if let (Some(c), Some(r), Some(t)) = (h.control, h.rotation, h.time) {
-            let span = (now - t).max(0.001);
-            let tracked = len(sub(v3(control), v3(c))).max(angle(rotation, r) * lever) / span;
-            instant = instant.min(tracked);
+        let sustained_lever = match kind {
+            2 => 0.35,
+            3 => 0.35,
+            _ => 0.10,
+        };
+        let min_travel = if kind == 1 { 0.035 } else { 0.045 };
+        if track_advanced || h.history.is_empty() {
+            h.history.push(Sample { time: track_now, points: rel.clone(), control, rotation });
+            if let Some(last) = h.history.last().cloned() {
+                h.sound.push(last);
+            }
         }
-        h.history.push(Sample { time: now, points: rel.clone(), control, rotation });
-        let window = if kind == 3 { 0.06 } else { 0.035 };
-        while h.history.len() > 2 && now - h.history[0].time > window {
+        let window = if kind == 3 { 0.08 } else { 0.06 };
+        while h.history.len() > 2 && track_now - h.history[0].time > window {
             h.history.remove(0);
         }
-        let (mut speed, mut velocity) = (0.0f64, [0.0; 3]);
-        if let Some(first) = h.history.first() {
-            if now - first.time >= 0.008 && first.points.len() == count {
-                for i in 0..count {
-                    let mv = sub(rel[i], first.points[i]);
-                    let value = len(mv) / (now - first.time);
-                    if value > speed {
-                        (speed, velocity) = (value, mv);
-                    }
-                }
-                let tracked = len(sub(v3(control), v3(first.control))).max(angle(rotation, first.rotation) * lever) / (now - first.time);
-                speed = speed.min(tracked);
-            }
-        }
-        if instant > speed {
-            (speed, velocity) = (instant, fastest);
-        }
-        // the solved item over the audio window, with tracked motion too: a passive wire's oscillation stays silent
-        if let Some(last) = h.history.last().cloned() {
-            h.sound.push(last);
-        }
-        while h.sound.first().is_some_and(|e| now - e.time > WINDOW) {
+        while h.sound.first().is_some_and(|e| track_now - e.time > WINDOW) {
             h.sound.remove(0);
         }
+        let (speed, sustained, velocity) = if track_repeat_age > 0.06 {
+            (0.0, 0.0, [0.0; 3])
+        } else {
+            cyber_window_speeds(&h.history, track_now, track_repeat_age, &rel, control, rotation, lever, sustained_lever, min_travel, kind == 1)
+        };
+        let peak_sample = if sustained > 0.0 { sustained } else { speed.min(UNSUSTAINED_PEAK_CAP) };
+        // the solved item over the audio window, with tracked motion too: a passive wire's oscillation stays silent
         let mut sound_speed = 0.0;
-        if let Some(oldest) = h.sound.first() {
-            if oldest.points.len() == count && now - oldest.time >= MIN_SPAN {
-                let tracked = len(sub(v3(control), v3(oldest.control))).max(angle(rotation, oldest.rotation) * lever);
-                let solved = (0..count).map(|i| len(sub(rel[i], oldest.points[i]))).fold(0.0, f64::max);
-                sound_speed = instant.min(tracked.min(solved) / (now - oldest.time));
+        if track_repeat_age <= 0.06 {
+            if let Some(oldest) = h.sound.first() {
+                let s_dt = track_now - oldest.time;
+                if oldest.points.len() == count && s_dt >= MIN_SPAN {
+                    let tracked = len(sub(v3(control), v3(oldest.control))).max(angle(rotation, oldest.rotation) * lever);
+                    let solved = (0..count).map(|i| len(sub(rel[i], oldest.points[i]))).fold(0.0, f64::max);
+                    sound_speed = speed.min(tracked.min(solved) / (s_dt + track_repeat_age));
+                }
             }
-        }
-        if kind == 1 {
-            velocity = sub(v3(control), v3(h.control.unwrap_or(control)));
         }
         if speed < REARM_SPEED {
             let q = *h.quiet_since.get_or_insert(now);
@@ -492,32 +566,46 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
         } else {
             h.quiet_since = None;
         }
-        if h.armed && speed >= threshold && now >= h.mute && now - h.last_begin >= 0.12 {
-            h.strong = shared(if side == 0 { 154 } else { 160 }) > 0.5 || super::melee::post_leap_strong(player);
-            (h.episode, h.began_on_hit, h.peak) = (true, false, speed);
+        let min_rearm = 0.12 * super::vr_perks::melee_cooldown_mult();
+        if h.armed && speed >= threshold && now >= h.mute && now - h.last_begin >= min_rearm {
+            let vel_strong = super::vr_perks::velocity_strong_attack(peak_sample, kind == 1, false)
+                || peak_sample >= super::melee::MELEE_PUSHBACK_SPEED;
+            let trig_strong = shared(if side == 0 { 154 } else { 160 }) > 0.5
+                && !(kind == 2 && super::blade_protocol::suppress_mantis_strong(side));
+            h.strong = trig_strong || super::melee::post_leap_strong(player) || vel_strong;
+            (h.episode, h.began_on_hit, h.peak) = (true, false, peak_sample);
             h.last_begin = now;
+            h.live_until = now + 0.06;
             if kind == 3 && h.episode {
                 h.wire_live_until = now + 0.45;
             }
             (h.armed, h.direction, h.whoosh) = (false, Some(velocity), false);
         }
-        if h.episode {
-            h.peak = h.peak.max(speed);
+        if h.episode && speed >= threshold {
+            h.live_until = now + 0.06;
+            h.peak = h.peak.max(peak_sample);
         }
-        if h.episode && sound_speed >= sound_threshold && !h.whoosh && now - h.last_whoosh >= MIN_GAP {
+        if h.episode && sound_speed >= sound_threshold && !h.whoosh && now - h.last_whoosh >= MIN_GAP * super::vr_perks::melee_cooldown_mult() {
             super::melee::whoosh(weapon, sound_speed >= FAST_SPEED, h.strong);
             (h.whoosh, h.last_whoosh) = (true, now);
         }
         if let Some(prev) = h.points.clone().filter(|p| p.len() == count) {
-            let active = (h.episode && instant >= threshold) || (kind == 3 && now < h.wire_live_until && wire_motion >= threshold);
-            let radius = if kind == 3 { 0.035 } else { 0.08 };
-            let peak = if h.peak > 0.0 { h.peak } else { speed };
-            let hit = super::melee::contacts(player, weapon, side as i32, &d3(&points), &d3(&prev), radius, !active, !h.began_on_hit, h.strong, peak);
+            let active = (h.episode && (speed >= threshold || now <= h.live_until))
+                || (kind == 3 && now < h.wire_live_until && wire_motion >= threshold);
+            let radius = if kind == 3 { 0.035 } else if kind == 1 { 0.10 } else { 0.08 };
+            let peak = if h.peak > 0.0 { h.peak } else { peak_sample };
+            let strong_hit = h.strong || peak >= super::melee::MELEE_PUSHBACK_SPEED;
+            if trace() && (speed >= REARM_SPEED || active) {
+                log!(
+                    "[melee-trace] cyber side={side} speed={speed:.2} sust={sustained:.2} peak={peak:.2} strong={strong_hit} active={active}\n"
+                );
+            }
+            let hit = super::melee::contacts(player, weapon, side as i32, &d3(points), &d3(&prev), radius, !active, !h.began_on_hit, strong_hit, peak);
             if hit > 0 {
                 h.began_on_hit = true;
             }
         }
-        (h.rel, h.points, h.origin, h.time) = (Some(rel), Some(points), Some(origin), Some(now));
+        (h.rel, h.points, h.origin, h.time, h.track_time) = (Some(rel), Some(points.clone()), Some(origin), Some(now), Some(track_now));
         (h.control, h.rotation, h.track_origin) = (Some(control), Some(rotation), Some(control[3]));
         s.hands[side] = Some(h);
     }
@@ -525,7 +613,7 @@ fn cyber_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, kind: 
 }
 
 fn weapon_trigger() -> bool {
-    shared(if native::<bool>("VRWeaponInLeftHand", &[]) == Some(true) { 154 } else { 160 }) > 0.5
+    shared(if super::weapon_in_left_hand() { 154 } else { 160 }) > 0.5
 }
 /// controllerTravel: the grip's travel, the line's turn at the lever, the turn's chord at the item's end.
 fn controller_travel(a: &OSample, b: &OSample, reach: f64) -> f64 {
@@ -591,8 +679,8 @@ fn o_sweep(o: &mut Ordinary, player: &Handle, weapon: &Handle, sample: &OSample,
     let edge = m::<V4>(weapon, "GetWorldForward", &[]).ok().map(v3);
     let short = allow_short && super::blade::kind(weapon) > 0 && o.history.first().is_some_and(|first| contact_motion(sample, first, forward, edge, reach));
     let probe = travel > 0.001 && (active || short);
-    let strong = probe && ((active && o.strong) || (!active && (weapon_trigger() || super::melee::post_leap_strong(player))));
-    let speed = if active { o.peak } else { travel / dt.max(1e-6) };
+    let speed = if active { o.peak } else { (travel / dt.max(1e-6)).min(UNSUSTAINED_PEAK_CAP) };
+    let strong = probe && ((active && (o.strong || speed >= super::melee::MELEE_PUSHBACK_SPEED)) || (!active && (weapon_trigger() || super::melee::post_leap_strong(player))));
     let hit = super::melee::sweep_hit(player, weapon, sample.position, sample.tip, old.position, old.tip, 0.08, !probe, motion, !(active && o.began_on_hit), strong, speed);
     if trace() && (probe || hit != 0) {
         log!(
@@ -718,13 +806,13 @@ fn ordinary_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, pos
         o.history.remove(0);
     }
     // the stroke's speed is the grip's physical movement (grip_travel); the blade's solved motion only the direction
-    let (mut speed, mut velocity) = (0.0f64, [0.0; 3]);
+    let (mut speed, mut sustained, mut velocity) = (0.0f64, 0.0f64, [0.0; 3]);
     let second_last = o.history.len().checked_sub(2).map(|i| o.history[i].id);
     let extra = if repeated { o.repeat_age } else { 0.0 };
     let lever = (reach * 0.5).max(0.10);
     for old in &o.history {
         let seconds = clock - old.time;
-        if seconds >= 0.004 && (seconds <= 0.05 || Some(old.id) == second_last) {
+        if seconds >= 0.004 && (seconds <= 0.065 || Some(old.id) == second_last) {
             let travel = grip_travel(&sample, old, lever);
             let value = travel / (seconds + extra);
             // a one-sample twitch rejected by its excursion, a short real stroke not averaged over standing still
@@ -735,8 +823,12 @@ fn ordinary_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, pos
                     velocity = solved_motion(&sample, old);
                 }
             }
+            if seconds >= SUSTAINED_MIN_SPAN && travel >= SUSTAINED_MIN_TRAVEL && value > sustained {
+                sustained = value;
+            }
         }
     }
+    let peak_sample = if sustained > 0.0 { sustained } else { speed.min(UNSUSTAINED_PEAK_CAP) };
     if speed < REARM_SPEED {
         let q = *o.quiet.get_or_insert(clock);
         if clock - q >= 0.06 {
@@ -750,21 +842,30 @@ fn ordinary_update(s: &mut State, dt: f64, player: &Handle, weapon: &Handle, pos
             }
         }
     }
-    if clock >= o.mute && speed >= SWING_SPEED && o.armed && clock - o.last_begin >= 0.12 {
-        o.strong = weapon_trigger() || super::melee::post_leap_strong(player);
-        (o.episode, o.began_on_hit, o.peak) = (true, false, speed);
+    let min_rearm = 0.12 * super::vr_perks::melee_cooldown_mult();
+    if clock >= o.mute && speed >= SWING_SPEED && o.armed && clock - o.last_begin >= min_rearm {
+        let vel_strong = if peak_sample >= 4.2 && super::vr_perks::any_velocity_strong_enabled() {
+            let is_knife = super::lobby_rtti::call(weapon, "WeaponHasTag", &[super::lobby_rtti::A::Name(CName::hashed("Throwable").0)])
+                .is_some_and(|o| super::lobby_rtti::Val::of(&o).bool());
+            let is_blunt = !is_knife && super::blade::kind(weapon) == 0;
+            super::vr_perks::velocity_strong_attack(peak_sample, is_blunt, is_knife)
+        } else {
+            false
+        };
+        o.strong = weapon_trigger() || super::melee::post_leap_strong(player) || vel_strong || peak_sample >= super::melee::MELEE_PUSHBACK_SPEED;
+        (o.episode, o.began_on_hit, o.peak) = (true, false, peak_sample);
         (o.armed, o.last_begin, o.direction) = (false, clock, Some(velocity));
     }
     if o.episode && speed >= SWING_SPEED {
         o.live_until = clock + 0.06;
-        o.peak = o.peak.max(speed);
+        o.peak = o.peak.max(peak_sample);
     }
     // the air's sound is the physical stroke's: one whoosh a stroke or reversal
     if clock >= o.mute && speed >= WHOOSH_SPEED && o.sound_armed && clock - o.last_sound >= 0.12 {
         super::melee::whoosh(weapon, speed >= FAST_SPEED, weapon_trigger());
         (o.sound_armed, o.last_sound) = (false, clock);
     }
-    let active = o.episode && clock <= o.live_until;
+    let active = o.episode && clock <= o.live_until && !super::vr_perks::finisher_action_active();
     if trace() && (speed >= REARM_SPEED || active) {
         log!("[melee-trace] stroke: speed {speed:.2} m/s, armed {}, episode {}, active {active}, peak {:.2}\n", o.armed, o.episode, o.peak);
     }
@@ -945,12 +1046,16 @@ fn combat_frame(s: &mut State, dt: f64) -> R<()> {
         super::cyberware::activate_iconic(&pl);
     }
     let k = kind(s, &wpn, &pl);
+    cvr_rig::vrik::cyberware::set_fists_equipped(s.cached_fists && !pl.is_null());
     native::<()>("VRCyberwareSelect", &[Value::Int32(input_kind(s))]);
     hand_equipment(&pl);
     let throwing = throw_update(s, dt, &pl, &wpn)?;
     let mut blade_frame = false;
     if k != 0 {
-        cyber_update(s, dt, &pl, &wpn, k)?;
+        cyber_update(s, dt, &pl, &wpn, k, false)?;
+    } else if s.cached_fists && !throwing {
+        s.firearm_bash = None;
+        cyber_update(s, dt, &pl, &wpn, 1, true)?;
     } else if input_kind(s) == 5 && !throwing {
         s.firearm_bash = None;
         let pos = m::<V4>(&wpn, "GetWorldPosition", &[])?;
@@ -1114,9 +1219,14 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         cached_id: None,
         cached_kind: 0,
         cached_ordinary: false,
+        cached_fists: false,
         hands: [None, None],
         previous_stamp: None,
         real_clock: 0.0,
+        cyber_track_stamp: None,
+        cyber_track_seq: None,
+        cyber_track_clock: 0.0,
+        cyber_track_last_real: 0.0,
         ordinary: None,
         ordinary_clock: 0.0,
         firearm_bash: None,
@@ -1129,10 +1239,89 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     crate::blade_mesh::poll();
     super::blade::tick();
     if let Err(e) = combat_frame(s, f64::from(dt)) {
+        cvr_rig::vrik::cyberware::set_fists_equipped(false);
         super::blade::pose_reset();
         if !s.errors.contains(&e) {
             log!("[CyberpunkVRPort_Weapon] cyberware combat: {e} (from Rust)\n");
             s.errors.push(e);
         }
+    }
+}
+
+#[cfg(test)]
+mod cyber_velocity_tests {
+    use super::*;
+
+    fn mk_sample(time: f64, x: f64) -> Sample {
+        Sample {
+            time,
+            points: vec![[x, 0.0, 0.0], [x, 0.12, 0.0]],
+            control: [x as f32, 0.0, 0.0, 1.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+
+    #[test]
+    fn casual_swing_stays_below_pushback_threshold_even_with_subframe_polling() {
+        // 3.0 m/s casual wave over 22 ms XR frames -> must NEVER cross 7.0 m/s!
+        let history = vec![mk_sample(0.000, 0.0), mk_sample(0.022, 0.066), mk_sample(0.044, 0.132)];
+        let (speed, sustained, _) = cyber_window_speeds(
+            &history,
+            0.044,
+            0.0,
+            &[[0.132, 0.0, 0.0], [0.132, 0.12, 0.0]],
+            [0.132, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            0.10,
+            0.10,
+            0.035,
+            true,
+        );
+        let peak = if sustained > 0.0 { sustained } else { speed.min(UNSUSTAINED_PEAK_CAP) };
+        assert!((speed - 3.0).abs() < 0.05, "expected ~3.0 m/s, got {speed}");
+        assert!((sustained - 3.0).abs() < 0.05, "expected ~3.0 m/s sustained, got {sustained}");
+        assert!(peak < super::super::melee::MELEE_PUSHBACK_SPEED);
+    }
+
+    #[test]
+    fn single_frame_jitter_spike_cannot_cross_pushback_threshold() {
+        // Single 8 ms 6 cm jitter spike (7.5 m/s instantaneous) must be capped below 7.0 m/s.
+        let history = vec![mk_sample(0.000, 0.0), mk_sample(0.008, 0.06)];
+        let (speed, sustained, _) = cyber_window_speeds(
+            &history,
+            0.008,
+            0.0,
+            &[[0.06, 0.0, 0.0], [0.06, 0.12, 0.0]],
+            [0.06, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            0.10,
+            0.10,
+            0.035,
+            true,
+        );
+        let peak = if sustained > 0.0 { sustained } else { speed.min(UNSUSTAINED_PEAK_CAP) };
+        assert_eq!(sustained, 0.0, "8 ms single-frame spike must not qualify as sustained");
+        assert!(peak < super::super::melee::MELEE_PUSHBACK_SPEED, "peak={peak} must stay below 7.0 m/s");
+    }
+
+    #[test]
+    fn genuine_fast_punch_exceeds_pushback_threshold() {
+        // Real 8.0 m/s fast punch across 33 ms (26.4 cm travel) -> qualifies cleanly!
+        let history = vec![mk_sample(0.000, 0.0), mk_sample(0.011, 0.088), mk_sample(0.022, 0.176), mk_sample(0.033, 0.264)];
+        let (speed, sustained, _) = cyber_window_speeds(
+            &history,
+            0.033,
+            0.0,
+            &[[0.264, 0.0, 0.0], [0.264, 0.12, 0.0]],
+            [0.264, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            0.10,
+            0.10,
+            0.035,
+            true,
+        );
+        let peak = if sustained > 0.0 { sustained } else { speed.min(UNSUSTAINED_PEAK_CAP) };
+        assert!((sustained - 8.0).abs() < 0.05, "expected ~8.0 m/s sustained, got {sustained}");
+        assert!(peak >= super::super::melee::MELEE_PUSHBACK_SPEED);
     }
 }

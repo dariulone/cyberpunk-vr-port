@@ -64,7 +64,7 @@ pub(super) fn tree(label: &str, body: impl FnOnce()) {
 pub(super) fn draw(width: f32, height: f32) {
     static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     if FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        cvr_host::log!("[overlay] the CET mods' windows drawn from Rust ({width:.0}x{height:.0}): VR camera bridge, VR wrist readout, VR magazine tuner, VR tactical belt, VR Reload Recorder, VR weapon grip\n");
+        cvr_host::log!("[overlay] the CET mods' windows drawn from Rust ({width:.0}x{height:.0}): VR camera bridge, VR wrist readout, VR magazine tuner, VR tactical belt, VR Reload Recorder, VR weapon grip, VR Dev Console\n");
     }
     let frame = [width, height];
     super::force_fpp::dev_window(frame);
@@ -73,6 +73,7 @@ pub(super) fn draw(width: f32, height: f32) {
     super::belt::dev_window(frame);
     super::reload_recorder::dev_window(frame);
     super::weapon_wrist::dev_window(frame);
+    super::dev_cmd::dev_window(frame);
 }
 /// The overlay closed (the mods' onOverlayClose): the belt's settings and the weapons' wrist turns written.
 pub(super) fn closed() {

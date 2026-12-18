@@ -15,8 +15,103 @@
 //! values back (the alternative update's smoothed input set where the road wheels are, so they do not jump). NPC
 //! drivers and traffic never see it. Every offset is the 2.5 build's and checked against the code that uses it before
 //! anything is written; the live block is identified by its two owner pointers back to the vehicle.
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use cvr_engine::code;
 use std::sync::Mutex;
+
+/// Steering response class for the player's currently mounted car.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VehicleSteerClass {
+    /// Sedans, coupes, compacts, hatchbacks, wagons, everyday cars.
+    Standard = 0,
+    /// Hypercars, sports cars, rally/performance builds.
+    Sport = 1,
+    /// Trucks, armored APCs, heavy SUVs, delivery vans.
+    Heavy = 2,
+}
+
+impl VehicleSteerClass {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Sport => "Sport",
+            Self::Heavy => "Heavy",
+        }
+    }
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Sport,
+            2 => Self::Heavy,
+            _ => Self::Standard,
+        }
+    }
+}
+
+static VEHICLE_CLASS_PTR: AtomicUsize = AtomicUsize::new(0);
+static VEHICLE_CLASS_VAL: AtomicU8 = AtomicU8::new(VehicleSteerClass::Standard as u8);
+
+/// Publishes the steering class of the currently mounted car (called on mount/vehicle switch).
+pub fn set_vehicle_steer_class(vehicle: usize, class: VehicleSteerClass) {
+    if vehicle == 0 {
+        VEHICLE_CLASS_PTR.store(0, Ordering::Release);
+        VEHICLE_CLASS_VAL.store(VehicleSteerClass::Standard as u8, Ordering::Release);
+    } else {
+        VEHICLE_CLASS_VAL.store(class as u8, Ordering::Release);
+        VEHICLE_CLASS_PTR.store(vehicle, Ordering::Release);
+    }
+}
+
+/// Returns the published steering class for `vehicle`, defaulting to `Standard` if not yet classified.
+pub fn vehicle_steer_class(vehicle: usize) -> VehicleSteerClass {
+    if vehicle != 0 && VEHICLE_CLASS_PTR.load(Ordering::Acquire) == vehicle {
+        VehicleSteerClass::from_u8(VEHICLE_CLASS_VAL.load(Ordering::Acquire))
+    } else {
+        VehicleSteerClass::Standard
+    }
+}
+
+/// Maps cabin steering travel `n` (0..=1) through the vehicle class's steering rack gain:
+/// - `Sport`: early bite & quicker rack (reaches full road lock around ~98° cabin turn).
+/// - `Standard`: crisper than stock (reaches full road lock around ~123° cabin turn).
+/// - `Heavy`: slightly calmer/heavier initial feel while still reaching exact 1.0 at full lock.
+pub fn boosted_input(n: f32, class: VehicleSteerClass) -> f32 {
+    let n = n.clamp(0.0, 1.0);
+    match class {
+        VehicleSteerClass::Sport => (n * 1.65).min(1.0),
+        VehicleSteerClass::Standard => (n * 1.32).min(1.0),
+        VehicleSteerClass::Heavy => (n * (0.94 + 0.06 * n)).clamp(0.0, 1.0),
+    }
+}
+
+/// Effective linear steering share for `class` scaled from `CyberpunkVR_WheelRoadLinearShare`.
+pub fn effective_share(base_share: f32, class: VehicleSteerClass) -> f32 {
+    let mul = match class {
+        VehicleSteerClass::Sport => 1.65,
+        VehicleSteerClass::Standard => 1.32,
+        VehicleSteerClass::Heavy => 0.92,
+    };
+    (base_share.clamp(0.0, 1.0) * mul).clamp(0.0, 0.96)
+}
+
+/// Computes the `maxWheelTurnDeg` multiplier `target_frac / c1(n)` so the engine's linear steering
+/// branch (`road = M * c0 * c1(n)`) achieves `road = own_max * taper * target_frac` without ever
+/// exceeding physical full lock (`own_max * taper`).
+pub fn steer_ratio(n: f32, c1_n: f32, c1_x: f32, base_share: f32, class: VehicleSteerClass) -> f32 {
+    let x = boosted_input(n, class);
+    let share = effective_share(base_share, class);
+    let target_frac = (c1_x.clamp(0.0, 1.0) * (share + (1.0 - share) * x)).clamp(0.0, 1.0);
+    if c1_n > 0.005 {
+        (target_frac / c1_n).clamp(0.25, 3.5)
+    } else {
+        let gain = match class {
+            VehicleSteerClass::Sport => 1.65,
+            VehicleSteerClass::Standard => 1.32,
+            VehicleSteerClass::Heavy => 0.94,
+        };
+        (gain * share).clamp(0.25, 3.5)
+    }
+}
 
 /// Share of the turn that reaches the road wheels in proportion to the hands, 0..1.
 #[no_mangle]
@@ -225,7 +320,13 @@ fn take(p: &mut Patch) -> bool {
     p.own_alt = alt;
     if !p.logged {
         p.logged = true;
-        cvr_host::vlog_to!(log, "[steer-curve] {:#x}: wheel curve on (maxWheelTurnDeg {own:.1}, alternative turn update {alt})\n", p.vehicle);
+        let class = vehicle_steer_class(p.vehicle);
+        cvr_host::vlog_to!(
+            log,
+            "[steer-curve] {:#x}: wheel curve on (class {}, maxWheelTurnDeg {own:.1}, alternative turn update {alt})\n",
+            p.vehicle,
+            class.label()
+        );
     }
     true
 }
@@ -280,18 +381,27 @@ pub fn tick(held: bool) {
         speed = read_f(state + STATE_SPEED, 0.0).abs();
         tenth = read_f(state + STATE_SPEED_TENTH, 0.0).clamp(-1.0, 1.0);
     }
-    let mut c0 = 1.0f32;
+    let class = vehicle_steer_class(vehicle);
+    let x = boosted_input(n, class);
+    let (mut c0, mut c1_n, mut c1_x) = (1.0f32, n, x);
     if let (Some(g), Some(holder)) = (game(), code::read::<usize>(vehicle + VEH_CURVES).filter(|&h| h != 0)) {
         if let Some(set) = code::read::<usize>(holder + 8).filter(|&s| s != 0) {
             if let Some(v) = car_curve(g, set, 0, tenth) {
                 c0 = v;
+            }
+            if let Some(v) = car_curve(g, set, 1, n) {
+                c1_n = v;
+            }
+            if let Some(v) = car_curve(g, set, 1, x) {
+                c1_x = v;
             }
         }
     }
     // SAFETY: the export.
     let share = unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_WheelRoadLinearShare) }.clamp(0.0, 1.0);
     p.taper = speed_taper(p.phys, speed);
-    let m = (p.own_max * p.taper * (share + (1.0 - share) * n) / c0.max(0.05)).clamp(0.5, p.own_max * 8.0);
+    let ratio = steer_ratio(n, c1_n, c1_x, share, class);
+    let m = (p.own_max * p.taper * ratio / c0.max(0.05)).clamp(0.5, p.own_max * 8.0);
     code::write::<u8>(p.phys + ALT, 0);
     code::write::<f32>(p.phys + MAX_DEG, m);
     p.written = m;
@@ -311,5 +421,52 @@ mod tests {
         assert_eq!(remap(5.0, 10.0, 0.0, 0.5, 1.0), 0.75);
         assert_eq!(remap(-1.0, 0.0, 10.0, 1.0, 0.5), 1.0);
         assert_eq!(remap(11.0, 0.0, 10.0, 1.0, 0.5), 0.5);
+    }
+
+    #[test]
+    fn vehicle_class_response_ordering_monotonic_and_lock_preserving() {
+        let base_share = 0.48;
+        let eval_road_frac = |n: f32, class: VehicleSteerClass| -> f32 {
+            let x = boosted_input(n, class);
+            // Linear c1(t) = t: engine computes road / (own_max * taper) = steer_ratio * c1(n)
+            steer_ratio(n, n, x, base_share, class) * n
+        };
+        let baseline = |n: f32| n * (base_share + (1.0 - base_share) * n);
+
+        // Strict ordering across mid-range cabin angles (20°, 40°, 60°, 80° of 162.5°):
+        // Sport > Standard > old baseline > Heavy
+        for cabin_deg in [20.0f32, 40.0, 60.0, 80.0] {
+            let n = cabin_deg / 162.5;
+            let sp = eval_road_frac(n, VehicleSteerClass::Sport);
+            let st = eval_road_frac(n, VehicleSteerClass::Standard);
+            let old = baseline(n);
+            let hv = eval_road_frac(n, VehicleSteerClass::Heavy);
+            assert!(sp > st, "at {cabin_deg}deg: sport ({sp}) must exceed standard ({st})");
+            assert!(st > old, "at {cabin_deg}deg: standard ({st}) must exceed baseline ({old})");
+            assert!(hv < old && hv > old * 0.80, "at {cabin_deg}deg: heavy ({hv}) should be slightly calmer than baseline ({old})");
+        }
+
+        // Monotonicity and exact bounds [0, 1] for all classes
+        for class in [VehicleSteerClass::Heavy, VehicleSteerClass::Standard, VehicleSteerClass::Sport] {
+            let mut prev = 0.0f32;
+            for step in 0..=100 {
+                let n = step as f32 / 100.0;
+                let frac = eval_road_frac(n, class);
+                assert!(frac >= prev - 1e-5, "{class:?} regressed at n={n}: {frac} < {prev}");
+                assert!(frac <= 1.0001, "{class:?} exceeded full lock at n={n}: {frac}");
+                prev = frac;
+            }
+            assert!((eval_road_frac(1.0, class) - 1.0).abs() < 1e-4, "{class:?} must reach exact full lock at n=1.0");
+            assert_eq!(eval_road_frac(0.0, class), 0.0);
+        }
+    }
+
+    #[test]
+    fn published_class_matches_vehicle_identity() {
+        set_vehicle_steer_class(0x1234, VehicleSteerClass::Sport);
+        assert_eq!(vehicle_steer_class(0x1234), VehicleSteerClass::Sport);
+        assert_eq!(vehicle_steer_class(0x9999), VehicleSteerClass::Standard);
+        set_vehicle_steer_class(0, VehicleSteerClass::Heavy);
+        assert_eq!(vehicle_steer_class(0x1234), VehicleSteerClass::Standard);
     }
 }

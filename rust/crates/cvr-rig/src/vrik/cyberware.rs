@@ -149,6 +149,12 @@ static mut WIRE_ORIGIN: Vec3 = v3(0.0, 0.0, 0.0);
 static mut WIRE_ORIGIN_VALID: bool = false;
 static FRAME_MUTEX: Mutex<()> = Mutex::new(());
 static mut FRAME: Frame = Frame::ZERO;
+static mut FIST_FRAME: Frame = Frame::ZERO;
+static FISTS_EQUIPPED: AtomicBool = AtomicBool::new(false);
+static FISTS_STAMP: AtomicU64 = AtomicU64::new(0);
+/// Forward fist tip extension past `HandMiddle1` knuckle (4.5 cm): turns the 8.15 cm wrist-to-MCP bone
+/// segment into ~12.65 cm so the contact segment covers the closed fist front cleanly without air hits.
+pub const FIST_TIP_EXTEND_M: f32 = 0.045;
 const PLANE0: Plane = Plane { position: v3(0.0, 0.0, 0.0), normal: v3(0.0, 0.0, 0.0), valid: false };
 static mut COLLISION_PLANES: [[Plane; WIRE_COUNT]; 2] = [[PLANE0; WIRE_COUNT]; 2];
 static mut COLLISION_STAMP: [u64; 2] = [0; 2];
@@ -159,6 +165,52 @@ static mut MUSCLE_REFERENCE_SCALE: [[f32; 3]; N_MUSCLE] = [[0.0; 3]; N_MUSCLE];
 static SELECTED_KIND: AtomicI32 = AtomicI32::new(0);
 static SELECTED_STAMP: AtomicU64 = AtomicU64::new(0);
 static RAW_GRIP: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// Blade Protocol native per-hand Mantis deployment override (`0.0` stowed .. `1.0` open; `NaN` = default full open).
+static MANTIS_DEPLOY_OVERRIDE: [AtomicU32; 2] = [
+    AtomicU32::new(f32::NAN.to_bits()),
+    AtomicU32::new(f32::NAN.to_bits()),
+];
+/// Blade Protocol native dynamic blade articulation angles (radians: pitch/flex around hinge + lateral yaw flex).
+static MANTIS_DYN_PITCH: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static MANTIS_DYN_YAW: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Set per-hand Mantis deployment (`0.0..=1.0`, or `< 0.0` / `NaN` to release back to default `1.0`).
+pub fn set_mantis_deploy(side: usize, t: f32) {
+    if side >= 2 {
+        return;
+    }
+    let val = if t.is_finite() && t >= 0.0 { clamp(t, 0.0, 1.0) } else { f32::NAN };
+    MANTIS_DEPLOY_OVERRIDE[side].store(val.to_bits(), Ordering::Relaxed);
+}
+
+/// Current per-hand Mantis deployment fraction (`0.0..=1.0`; returns `1.0` when no override is active).
+pub fn mantis_deploy(side: usize) -> f32 {
+    if side >= 2 {
+        return 1.0;
+    }
+    let v = f32::from_bits(MANTIS_DEPLOY_OVERRIDE[side].load(Ordering::Relaxed));
+    if v.is_finite() { clamp(v, 0.0, 1.0) } else { 1.0 }
+}
+
+/// Set per-hand dynamic Mantis blade hinge flex angles (radians, clamped to safe anatomical/mechanical bounds).
+pub fn set_mantis_dynamic(side: usize, pitch_rad: f32, yaw_rad: f32) {
+    if side >= 2 {
+        return;
+    }
+    let p = if pitch_rad.is_finite() { clamp(pitch_rad, -0.35, 0.35) } else { 0.0 };
+    let y = if yaw_rad.is_finite() { clamp(yaw_rad, -0.25, 0.25) } else { 0.0 };
+    MANTIS_DYN_PITCH[side].store(p.to_bits(), Ordering::Relaxed);
+    MANTIS_DYN_YAW[side].store(y.to_bits(), Ordering::Relaxed);
+}
+
+/// Clear all Blade Protocol Mantis rig overrides (restores default full open, zero dynamic flex).
+pub fn reset_mantis_overrides() {
+    for side in 0..2 {
+        MANTIS_DEPLOY_OVERRIDE[side].store(f32::NAN.to_bits(), Ordering::Relaxed);
+        MANTIS_DYN_PITCH[side].store(0, Ordering::Relaxed);
+        MANTIS_DYN_YAW[side].store(0, Ordering::Relaxed);
+    }
+}
 // configure scratch (static rather than stack: VRIK_MAX_BONES entries)
 static mut RP: [[f32; 3]; MAX_BONES] = [[0.0; 3]; MAX_BONES];
 static mut RQ: [[f32; 4]; MAX_BONES] = [[0.0; 4]; MAX_BONES];
@@ -270,7 +322,19 @@ pub unsafe extern "C" fn VRIK_ConfigureCyberwareRig(names: *const *const c_char,
     {
         let _lock = FRAME_MUTEX.lock();
         FRAME = Frame::ZERO;
+        FIST_FRAME = Frame::ZERO;
         COLLISION_STAMP = [0, 0];
+    }
+    // Always resolve both hands' wrist and middle-knuckle bones so plain `Wea_Fists` (even without arm
+    // cyberware or alongside Projectile Launcher) publishes identical dual-hand fist segments as Gorilla Arms.
+    for side in 0..2usize {
+        let h = if side != 0 { "Right" } else { "Left" };
+        let c = &mut COMBAT[side];
+        c.hand = find(names, count, &format!("{h}Hand"));
+        c.knuckle = find(names, count, &format!("{h}HandMiddle1_setup"));
+        if !valid(c.knuckle) {
+            c.knuckle = find(names, count, &format!("{h}HandMiddle1"));
+        }
     }
     if g_VRCyberwareFamily == 0 {
         return;
@@ -542,6 +606,15 @@ unsafe fn apply_mantis_pose(buffer: *mut u8) {
         }
         tracked_wrist[side] = true;
     }
+    let deploy_t = [mantis_deploy(0), mantis_deploy(1)];
+    let dyn_pitch = [
+        f32::from_bits(MANTIS_DYN_PITCH[0].load(Ordering::Relaxed)),
+        f32::from_bits(MANTIS_DYN_PITCH[1].load(Ordering::Relaxed)),
+    ];
+    let dyn_yaw = [
+        f32::from_bits(MANTIS_DYN_YAW[0].load(Ordering::Relaxed)),
+        f32::from_bits(MANTIS_DYN_YAW[1].load(Ordering::Relaxed)),
+    ];
     for (i, pose) in MANTIS_DEPLOYMENT.iter().enumerate() {
         let bone = DEPLOYMENT_INDICES[i];
         if !valid(bone) {
@@ -553,14 +626,70 @@ unsafe fn apply_mantis_pose(buffer: *mut u8) {
         if !mounted[side] || !valid(parent) {
             continue;
         }
-        let mut pos = quat_rotate_vec(&mounts[side], &pose.position);
+        let t = deploy_t[side];
+        let is_blade_tip_chain = pose.name.contains("blade02")
+            || pose.name.contains("blade03")
+            || pose.name.contains("blade04")
+            || pose.name.contains("blade05")
+            || pose.name.contains("bladePiston");
+        let is_blade_mech = is_blade_tip_chain
+            || pose.name.contains("blade01")
+            || pose.name.contains("bladeHinge")
+            || pose.name.contains("bladeLeftRealSkinn")
+            || pose.name.contains("bladeRightRealSkinn");
+        let mut local_p = pose.position;
+        let mut local_r = pose.rotation;
+        // Per-hand smooth fold/unfold interpolation when Blade Protocol stows or deploys a single arm.
+        if t < 0.999 && is_blade_mech {
+            let u = t * t * (3.0 - 2.0 * t);
+            let fold = 1.0 - u;
+            let pivot = [if side == 0 { -0.015 } else { 0.015 }, -0.04, 0.025];
+            let fold_rad = -fold * 1.92; // fold 110 deg backward onto dorsal forearm cuff
+            let q_fold = [sin(fold_rad * 0.5), 0.0, 0.0, cos(fold_rad * 0.5)];
+            let rel = [local_p[0] - pivot[0], local_p[1] - pivot[1], local_p[2] - pivot[2]];
+            let rot_rel = quat_rotate_vec(&q_fold, &rel);
+            local_p = [
+                pivot[0] + rot_rel[0],
+                pivot[1] + rot_rel[1] - fold * 0.145,
+                pivot[2] + rot_rel[2] - fold * 0.125,
+            ];
+            local_r = quat_mul(&q_fold, &local_r);
+            quat_norm(&mut local_r);
+        }
+        // Dynamic wrist-inertia articulated blade flex when blade is deployed (`t > 0.65`).
+        if t > 0.65 && is_blade_tip_chain {
+            let weight = clamp((t - 0.65) / 0.35, 0.0, 1.0);
+            let dp = dyn_pitch[side] * weight;
+            let dy = dyn_yaw[side] * weight;
+            if dp.abs() + dy.abs() > 1e-4 {
+                let hinge = [if side == 0 { -0.020 } else { 0.020 }, -0.118, 0.146];
+                let qp = [sin(dp * 0.5), 0.0, 0.0, cos(dp * 0.5)];
+                let qy = [0.0, 0.0, sin(dy * 0.5), cos(dy * 0.5)];
+                let mut qd = quat_mul(&qy, &qp);
+                quat_norm(&mut qd);
+                let rel = [local_p[0] - hinge[0], local_p[1] - hinge[1], local_p[2] - hinge[2]];
+                let rot_rel = quat_rotate_vec(&qd, &rel);
+                local_p = [hinge[0] + rot_rel[0], hinge[1] + rot_rel[1], hinge[2] + rot_rel[2]];
+                local_r = quat_mul(&qd, &local_r);
+                quat_norm(&mut local_r);
+            }
+        }
+        let mut pos = quat_rotate_vec(&mounts[side], &local_p);
         for k in 0..3 {
             pos[k] = mount_origin[side][k] + pos[k] * DEPLOYMENT_SCALE[side];
         }
-        let mut rotation = quat_mul(&mounts[side], &pose.rotation);
+        let mut rotation = quat_mul(&mounts[side], &local_r);
         quat_norm(&mut rotation);
         model_position(buffer, bone, &pos);
         write_local_rot(buffer, bone, &g_fkRot[parent as usize], &rotation);
+        // Tuck blade & open housing cleanly inside closed forearm sleeve below t < 0.14 so zero mechanism pokes out.
+        if is_blade_mech {
+            let s_val = if t < 0.14 { (t / 0.14).max(0.001) } else { 1.0 };
+            let b12 = bone12(buffer, bone);
+            (*b12)[8] = s_val;
+            (*b12)[9] = s_val;
+            (*b12)[10] = s_val;
+        }
         // Profile order is parent-before-child: keep FK current for each dependent joint.
         g_fkPos[bone as usize] = pos;
         g_fkRot[bone as usize] = rotation;
@@ -826,14 +955,16 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                 }
             }
             if valid(s.blade_joint) && valid(tip) {
+                output.deployment[side] = mantis_deploy(side);
                 output.count[side] = 2;
                 output.points[side][0] = world(s.blade_joint);
                 output.points[side][1] = world(tip);
             }
         } else if g_VRCyberwareFamily == 1 && valid(c.knuckle) {
+            let [a, b] = fist_segment(world(c.hand), world(c.knuckle));
             output.count[side] = 2;
-            output.points[side][0] = world(c.hand);
-            output.points[side][1] = world(c.knuckle);
+            output.points[side][0] = a;
+            output.points[side][1] = b;
         } else if g_VRCyberwareFamily == 4 && side == 0 && valid(LAUNCHER_AMMO) && valid(LAUNCHER_MUZZLE) && valid(LAUNCHER_BASE) {
             output.count[side] = 2;
             output.points[side][0] = world(LAUNCHER_MUZZLE);
@@ -854,6 +985,99 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
     }
     let _lock = FRAME_MUTEX.lock();
     FRAME = output;
+}
+
+/// Extend the wrist-to-MCP knuckle segment forward by `FIST_TIP_EXTEND_M` (4.5 cm) along the knuckle axis.
+pub(crate) fn fist_segment(hand_w: Vec3, knuckle_w: Vec3) -> [Vec3; 2] {
+    let d = knuckle_w - hand_w;
+    let l = length(d);
+    let tip = if l > 0.01 { knuckle_w + d * (FIST_TIP_EXTEND_M / l) } else { knuckle_w };
+    [hand_w, tip]
+}
+
+/// Published every frame by `weapon_combat.rs`: true strictly while plain `Wea_Fists` is the active weapon.
+pub fn set_fists_equipped(active: bool) {
+    FISTS_EQUIPPED.store(active, Ordering::Relaxed);
+    // SAFETY: `now_ms()` wraps `GetTickCount64()`.
+    FISTS_STAMP.store(if active { unsafe { now_ms() } } else { 0 }, Ordering::Release);
+}
+
+/// True while plain `Wea_Fists` is actively equipped in controller VRIK (250 ms staleness guard).
+pub unsafe fn fists_equipped() -> bool {
+    let stamp = FISTS_STAMP.load(Ordering::Acquire);
+    let now = now_ms();
+    g_VRBind == 4 && stamp != 0 && now >= stamp && now - stamp < 250 && FISTS_EQUIPPED.load(Ordering::Relaxed)
+}
+
+/// Publish dual-hand fist segments into `FIST_FRAME` strictly when `Wea_Fists` is equipped, without touching
+/// `FRAME` (so Projectile Launcher or non-cyberware passes keep their exact existing contracts).
+pub unsafe fn publish_fists_frame(buffer: *mut u8) {
+    if buffer.is_null() || g_VRBind != 4 || !fists_equipped() {
+        return;
+    }
+    if !VRIK_UsesNativeCyberware() {
+        VRIK_ComputeFK(buffer, VRIK_FKCount());
+    }
+    let mut world_pos = [0.0f32; 3];
+    let mut world_rot = [0.0f32; 4];
+    let mut tracking_yaw = 0.0f32;
+    if !VRIK_ReadCurrentBodyFrame(world_pos.as_mut_ptr(), world_rot.as_mut_ptr(), &mut tracking_yaw) {
+        return;
+    }
+    let origin = v3(world_pos[0], world_pos[1], world_pos[2]);
+    let now = now_ms();
+    let epoch = g_VrikFrameEpoch.load(Ordering::Relaxed);
+    let mut output = Frame::ZERO;
+    output.family = 1;
+    output.epoch = epoch;
+    output.stamp = now;
+    output.body_origin = origin;
+    let world = |bone: i32| origin + rotated(&world_rot, position(bone));
+    for side in 0..2usize {
+        let c = &COMBAT[side];
+        if !valid(c.hand) || !valid(c.knuckle) {
+            continue;
+        }
+        let raw = v3(g_VRHandRawModel[side][0], g_VRHandRawModel[side][1], g_VRHandRawModel[side][2]);
+        output.wrists[side] = origin + rotated(&world_rot, raw);
+        let raw_rotation = g_VRHandRawRot[side];
+        let mut hr = quat_mul(&world_rot, &raw_rotation);
+        quat_norm(&mut hr);
+        output.hand_rotation[side] = hr;
+        let [a, b] = fist_segment(world(c.hand), world(c.knuckle));
+        output.count[side] = 2;
+        output.points[side][0] = a;
+        output.points[side][1] = b;
+    }
+    let _lock = FRAME_MUTEX.lock();
+    FIST_FRAME = output;
+}
+
+/// Read the latest dual-hand `Wea_Fists` frame if fresh (<= 150 ms).
+pub fn read_fists_frame() -> Option<Frame> {
+    let _lock = FRAME_MUTEX.lock();
+    // SAFETY: guarded by `FRAME_MUTEX`; `now_ms()` wraps `GetTickCount64()`.
+    let f = unsafe {
+        let now = now_ms();
+        if g_VRBind != 4 || FIST_FRAME.family != 1 || now < FIST_FRAME.stamp || now - FIST_FRAME.stamp > 150 {
+            return None;
+        }
+        FIST_FRAME
+    };
+    Some(f)
+}
+
+/// One point of the latest dual-hand `Wea_Fists` frame (side 0 left / 1 right, index 0 wrist / 1 extended knuckle).
+pub fn fist_point(side: i32, index: i32) -> Option<[f32; 3]> {
+    if !(0..=1).contains(&side) || !(0..=1).contains(&index) {
+        return None;
+    }
+    let f = read_fists_frame()?;
+    if index >= f.count[side as usize] {
+        return None;
+    }
+    let p = f.points[side as usize][index as usize];
+    Some([p.x, p.y, p.z])
 }
 
 #[no_mangle]
@@ -980,4 +1204,21 @@ pub unsafe extern "C" fn cvr_cyberware_wire_step(
 ) {
     let v = |p: *const f32| v3(*p, *p.add(1), *p.add(2));
     (*wire).step(v(anchor), v(direction), grip, dt, length, v(carry));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fist_segment_extends_knuckle_forward_by_45mm() {
+        let hand = v3(0.0, 0.0, 0.0);
+        let knuckle = v3(0.0, 0.0815, 0.0);
+        let [a, b] = fist_segment(hand, knuckle);
+        assert!((a.y - 0.0).abs() < 1e-6);
+        assert!((b.y - (0.0815 + FIST_TIP_EXTEND_M)).abs() < 1e-6);
+        // Degenerate zero-length falls back cleanly without NaN.
+        let [_, d] = fist_segment(hand, hand);
+        assert!(d.x.is_finite() && d.y.is_finite() && d.z.is_finite());
+    }
 }

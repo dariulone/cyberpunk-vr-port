@@ -1,7 +1,7 @@
 //! NVIDIA Reflex's options policy (formerly the inline half of include/Hooks/ReflexOptions.hpp, with the timing ABI of
 //! include/Hooks/ReflexTiming.hpp): the latency mode the port selects is written into the game's own Streamline
-//! options block, and nothing else of it changes -- the frame cap, the marker policy and the extension chain stay the
-//! game's. The detour itself is `vrik::reflex_hook`.
+//! options block. While pacing generated frames the driver also needs the XR real-frame interval and must account
+//! for overlap between submissions within a frame. The detours are in `vrik::reflex_hook`.
 
 /// -1 follows the game; 0 off; 1 low latency (the default); 2 low latency + boost.
 pub const DEFAULT_MODE: i32 = 1;
@@ -49,6 +49,38 @@ pub fn override_options(source: &Options, mode: i32, active: bool) -> Option<Opt
     }
     Some(Options { mode, ..*source })
 }
+
+/// NV_SET_SLEEP_MODE_PARAMS_V1 (nvapi.h, R590). Streamline ReflexOptions v1 has no bUseMinQueueTime.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SleepMode {
+    pub version: u32,
+    pub low_latency: u8,
+    pub boost: u8,
+    pub minimum_interval_us: u32,
+    pub use_markers: u8,
+    pub use_min_queue_time: u8,
+    pub reserved: [u8; 30],
+}
+impl SleepMode {
+    pub const VERSION: u32 = (1 << 16) | core::mem::size_of::<Self>() as u32;
+
+    pub fn paced(&self, interval_us: u32) -> Option<Self> {
+        if self.version != Self::VERSION || self.low_latency != 1 || interval_us == 0 {
+            return None;
+        }
+        Some(Self {
+            minimum_interval_us: self.minimum_interval_us.max(interval_us),
+            use_min_queue_time: 1,
+            ..*self
+        })
+    }
+}
+const _: () = assert!(
+    core::mem::size_of::<SleepMode>() == 44
+        && core::mem::offset_of!(SleepMode, minimum_interval_us) == 8
+        && core::mem::offset_of!(SleepMode, use_min_queue_time) == 13
+);
 
 /// Streamline ReflexReport v1.
 #[repr(C)]
@@ -161,4 +193,28 @@ pub unsafe extern "C" fn cvr_reflex_override_options(source: *const Options, mod
     // SAFETY: the caller's output.
     unsafe { *result = adjusted };
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paced_reflex_preserves_mode_markers_and_stricter_limits() {
+        let native = SleepMode { version: SleepMode::VERSION, low_latency: 1, use_markers: 1, ..Default::default() };
+        assert_eq!(
+            native.paced(22_222),
+            Some(SleepMode { minimum_interval_us: 22_222, use_min_queue_time: 1, ..native })
+        );
+        let capped = SleepMode { minimum_interval_us: 33_333, boost: 1, ..native };
+        assert_eq!(capped.paced(16_667), Some(SleepMode { use_min_queue_time: 1, ..capped }));
+    }
+
+    #[test]
+    fn no_change_for_inactive_pacer_off_or_unknown_driver_abi() {
+        let native = SleepMode { version: SleepMode::VERSION, low_latency: 1, ..Default::default() };
+        assert_eq!(native.paced(0), None);
+        assert_eq!(SleepMode { low_latency: 0, ..native }.paced(22_222), None);
+        assert_eq!(SleepMode { version: 0x2002c, ..native }.paced(22_222), None);
+    }
 }

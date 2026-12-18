@@ -157,6 +157,7 @@ pub(super) fn preview_show(m: &mut Menu, parent: &Handle, x: f64, y: f64, w: f64
         Some("OuterChest" | "InnerChest") => [0.27, 0.10, 0.80, 0.72],
         Some("Legs") => [0.30, 0.55, 0.68, 1.0],
         Some("Feet") => [0.35, 0.78, 0.66, 1.0],
+        Some("Wardrobe") => [0.28, 0.08, 0.72, 1.0],
         _ => [0.20, 0.04, 0.85, 1.0],
     };
     crop(parent, x, y, w, h, "base\\gameplay\\gui\\fullscreen\\inventory\\preview.inkatlas", "preview", 1900.0 / 1800.0, uv, k::WHITE);

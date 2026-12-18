@@ -20,13 +20,15 @@ mod cut;
 mod hold;
 mod hooks;
 mod mark;
+pub(in crate::mechanics) mod pierce;
 mod pose;
 mod rpg;
+pub(in crate::mechanics) mod vfx;
 
 pub(super) use hooks::HOOKS;
 pub(super) use pose::{reset as pose_reset, update as pose_update};
 pub(super) use cut::box_half_extent;
-pub(super) use rpg::publish_hit;
+pub(super) use rpg::{hit_primary_shape, hit_rejected, publish_hit};
 
 use super::lobby_rtti::{self as rt, Val, A};
 use super::melee::{self, Swing};
@@ -428,7 +430,7 @@ struct AttackInfo {
     contact_target: u64,
     contact_claimed: bool,
     impact: Option<Sh<Impact>>,
-    light_chain: bool,
+    _light_chain: bool,
     at: f64,
 }
 #[derive(Default)]
@@ -534,7 +536,7 @@ pub(super) fn note_attack(attack: &Handle, target: u64, impact: Option<Sh<Impact
         let live: std::collections::HashSet<usize> = s.attacks.keys().copied().collect();
         s.copies.retain(|_, k| live.contains(k));
         s.seated.retain(|_, t| (now - *t).abs() <= 5.0);
-        s.attacks.insert(attack.instance as usize, AttackInfo { _attack: attack.clone(), record, contact_target: target, contact_claimed: false, impact, light_chain, at: now });
+        s.attacks.insert(attack.instance as usize, AttackInfo { _attack: attack.clone(), record, contact_target: target, contact_claimed: false, impact, _light_chain: light_chain, at: now });
     });
 }
 fn record_of(attack: &Handle) -> u64 {
@@ -592,10 +594,6 @@ pub(super) fn attack_impact(attack: &Handle) -> Option<Sh<Impact>> {
 fn attack_target(attack: &Handle) -> Option<u64> {
     let k = key_of(attack)?;
     store(|s| s.attacks.get(&k).map(|a| a.contact_target))
-}
-fn attack_light_chain(attack: &Handle) -> bool {
-    let Some(k) = key_of(attack) else { return false };
-    store(|s| s.attacks.get(&k).is_some_and(|a| a.light_chain))
 }
 /// The attack's contact claim (Attack_GameEffect.vrMeleeContactClaimed): taken now (true) or already (false).
 fn claim_contact(attack: &Handle) -> bool {
@@ -662,7 +660,7 @@ pub(super) fn kind(w: &Handle) -> i32 {
 }
 /// WeaponObject.VRBladeLocalEnd: the authored Impact marker in the item's frame (retried for the first seconds of a
 /// fresh draw), else a short local segment (16 cm for a knife, 35 cm otherwise) -- never the machine's lunge range.
-pub(super) fn local_end(w: &Handle) -> V4 {
+pub(in crate::mechanics) fn local_end(w: &Handle) -> V4 {
     let _g = lock();
     let state = weapon(w);
     let (measured, attempts, retry_at, end) = {
@@ -807,7 +805,7 @@ pub(super) fn confirmed_age(w: &Handle) -> f64 {
 }
 /// VRLeftHandedWeapon.InHand: the weapon is the left hand's (0), else the right's (1).
 pub(super) fn hand_side(_pl: &Handle) -> i32 {
-    if super::belt::native::<bool>("VRWeaponInLeftHand", &[]) == Some(true) {
+    if super::weapon_in_left_hand() {
         0
     } else {
         1
@@ -863,7 +861,7 @@ pub(super) fn sweep(pl: &Handle, w: &Handle, old_a: &V4, old_b: &V4, a: &V4, b_:
     let _g = lock();
     // CVR_MELEE_TRACE=1: why an active sweep made no contact
     let why = |what: &str| {
-        if !passive && std::env::var("CVR_MELEE_TRACE").is_ok_and(|v| v == "1") {
+        if !passive && super::melee::melee_trace_on() {
             cvr_host::log!("[melee-trace] blade sweep: {what}\n");
         }
     };
@@ -1053,7 +1051,7 @@ pub(super) fn lodge_contact(w: &Handle, serial: u32) {
         let resume = weapon(w).borrow().resume_hold_joint;
         (!r.lodged || resume == r.joint_serial, r.joint_serial)
     };
-    if std::env::var("CVR_MELEE_TRACE").is_ok_and(|v| v == "1") {
+    if super::melee::melee_trace_on() {
         cvr_host::log!("[melee-trace] lodge: serial {serial}, joint {joint}, the hold begun {begin}\n");
     }
     if begin {
@@ -1151,6 +1149,7 @@ pub(super) fn last_sweep(w: &Handle) -> V4 {
 }
 /// Drop cached weapon/attack/receipt handles before world teardown.
 pub(in crate::mechanics) fn detach() {
+    pierce::detach();
     let old = store(std::mem::take);
     drop(old);
 }

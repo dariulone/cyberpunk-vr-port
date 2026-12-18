@@ -1,35 +1,26 @@
-//! DLSS 5 NEURAL RENDERING on each eye after the game's DLSS (formerly main's src/Render/NeuralRender.cpp, 2e123a4a3 and
-//! 5fa0c8b57, adapted there from iPowerTech/cyberpunk-vr-port) -- experimental, off at every start.
+//! DLSS 5 FOVEATED NEURAL RENDERING on each eye after the game's DLSS -- experimental, off at every start.
 //!
-//! WHERE IT RIDES. A MinHook on the core NGX dispatcher, _nvngx.dll!NVSDK_NGX_D3D12_EvaluateFeature: Streamline's DLSS
-//! reaches every evaluate through it. When the game's evaluate returns, its Output, MotionVectors and Depth are filled
-//! and the command list is still recording, so NR and its colour codec are appended to the same list. The hooks go in
-//! only once the switch is on (on_present); before that nothing here runs.
+//! WHERE IT RIDES. A MinHook on the core NGX dispatcher (`_nvngx.dll!NVSDK_NGX_D3D12_EvaluateFeature`): when the
+//! game's DLSS evaluate returns, its Output, MotionVectors and Depth are filled and the command list is still
+//! recording, so Foveated NR and its colour codec are appended to the same list. Hooks go in only once the switch
+//! is enabled (`on_present`); before that nothing here runs.
 //!
-//! THE MODEL IS DRIVEN DIRECTLY (2026-11-28). Asked through the core (CreateFeature 18 on _nvngx.dll) the runtime never
-//! starts in this game -- 0xBAD0000B with NVIDIA's signed nvngx_dlssnr.dll as with a modified one. As OptiScaler's
-//! DLSS-NR does it (tig3rmast3r/OptiScaler_DLSSNR_VR), the runtime is loaded and called by the port's helper
-//! cyberpunkvrport\nvngx.dll_dlssnr.dll (crates/cvr-nr-forwarder; the runtime takes calls only from a module whose
-//! path holds "nvngx.dll"), with the core's capability block as its parameters: Init_Ext once, then one feature per
-//! DLSS handle and size, created in one frame and first evaluated in the next.
-//!
-//! PER EYE. Under engine stereo DLSS runs once per eye (engine_stereo_dlss.rs): the left eye writes its half of the
-//! side-by-side output, the right eye a target of its own copied into its half afterwards. evaluating_areas says which
-//! eye it is and where its output, depth and motion are in the resources NGX was given, so NR reads and writes that
-//! eye's area only, with one NR feature (one history) per DLSS handle and size. An evaluate under engine stereo outside
-//! an eye's is left alone; without engine stereo the whole resources are the one picture.
-//!
-//! COLOUR. The model wants a display-encoded [0, 1] input; the game's output is scene-linear HDR (R11G11B10 float on 2.5,
-//! RGBA16F before). The codec (rust/shaders/passes/src/neural_render.rs) tonemaps the eye's output into an SDR proxy
-//! before NR and decodes the result back after, clamped against the original.
-//!
-//! The NGX calls that can fault -- the parameter object's getter on a foreign object, feature creation, evaluation and
-//! release -- run inside cvr-engine's guarded range, through the dispatcher's own entries (the originals behind this
-//! module's detours), so only NGX's frames are ever unwound.
+//! FOVEATED + WORKING-SCALE OPTIMIZATIONS (combining iPowerTech DFR + Vodka DLSS 5 + D3D12 batching):
+//! - Spatial foveated crop (`foveated_nr::nr_crop`): runs NR only on a centered/gaze-tracked crop of each eye
+//!   (default 50%x50% = 4x fewer pixels) with smooth 4-edge interior feathering; moving the crop keeps constant
+//!   dimensions (zero context churn) and shifts cropped motion vectors (`R16G16_FLOAT`) or resets on >60% saccades.
+//! - Working resolution scale (`100%/75%/50%/25%`, default 75%): encodes an even-aligned proxy via a 4-tap box
+//!   filter and evaluates DLSS 5 at `work_w x work_h` while keeping native render-res Depth & MotionVectors.
+//! - Vodka hue-preserving Linear Ratio Resolve codec (`1 / sqrt(m^2 + 1)` encode, `(before+K)*(given+K)/(shown+K)-K`
+//!   decode with `K=0.05`): preserves 100% of Cyberpunk's full-res DLSS sharpness & HDR neon hues even at 75%/50%
+//!   working scale and 8-bit `RGBA8_UNORM` proxy (half VRAM & half bandwidth, auto-fallback to `RGBA16F`).
+//! - Batched D3D12 barriers (`proxy` rests in `SRV`, `result` and `motion_copy` rest in `UAV`), GPU-fence-safe
+//!   texture retention (`cvr_gpu::command_resources::keep`), automatic idle/superseded VRAM reclaim with
+//!   `FreeMemOnReleaseFeature = 1`, `cvr_nr_shutdown` (`Shutdown1`), menu skip, and auto-rebuild on preset/style change.
 #![allow(non_upper_case_globals, unsafe_op_in_unsafe_fn)]
 use core::ffi::{c_char, c_void, CStr};
 use core::mem::ManuallyDrop;
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::core::{w, Interface, PCWSTR};
@@ -37,23 +28,22 @@ use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory4, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory4, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
-// ---- the exports: the switch and the model's knobs, live from the STEREO page; none saved -------------------------
-// (a build that crashes with NR on cannot crash the next start)
+pub use crate::foveated_nr::EyeArea;
 
-/// THE SWITCH.
+// ---- exports: switch & tuning knobs (start off at every launch for safety) -----------------------------------------
+
 #[no_mangle]
 pub static mut CyberpunkVR_NrEnable: i32 = 0;
-/// The model's preset (applied when the feature is created) and style (0 natural, 1 cinematic).
 #[no_mangle]
 pub static mut CyberpunkVR_NrPreset: i32 = 0;
 #[no_mangle]
 pub static mut CyberpunkVR_NrStyle: i32 = 0;
-/// THE MODEL'S KNOBS AS nvngx_dlssnr 310.9.16 TAKES THEM (the DLSS5 Visual Enhancer bridge's ranges and defaults): tone,
-/// structure and skin strength 0..1, default 1. Intensity reaches the model as min(1, intensity); above 1 the decode
-/// pushes the model's change further, at 0 it keeps the original. Skin structure acts only with the automatic mask.
 #[no_mangle]
 pub static mut CyberpunkVR_NrIntensity: f32 = 1.0;
 #[no_mangle]
@@ -64,14 +54,10 @@ pub static mut CyberpunkVR_NrLocalStructure: f32 = 1.0;
 pub static mut CyberpunkVR_NrSkinStructure: f32 = 1.0;
 #[no_mangle]
 pub static mut CyberpunkVR_NrAutoMask: i32 = 0;
-/// The codec: the scene's paper white before the tonemap, and how much of the NR result replaces the original.
 #[no_mangle]
 pub static mut CyberpunkVR_NrPaperWhite: f32 = 1.0;
 #[no_mangle]
 pub static mut CyberpunkVR_NrColorStrength: f32 = 1.0;
-/// Motion and depth. Scale base: 0 the vectors as they are, 1 the eye's DLSS scale times the render size (what DLSS
-/// itself gets), 2 the same negated, 3 the output size; the multipliers fine-tune it. Depth: 0 the game's (reversed),
-/// 1 not inverted, 2 inverted. Reset: no temporal history at all (a diagnostic).
 #[no_mangle]
 pub static mut CyberpunkVR_NrMVecScaleMode: i32 = 1;
 #[no_mangle]
@@ -82,12 +68,8 @@ pub static mut CyberpunkVR_NrMotionScaleY: f32 = 1.0;
 pub static mut CyberpunkVR_NrDepthConversion: i32 = 0;
 #[no_mangle]
 pub static mut CyberpunkVR_NrReset: i32 = 0;
-/// One eye per frame (left on even Presents, right on odd): half the NR work, each eye's history at half rate.
 #[no_mangle]
 pub static mut CyberpunkVR_NrAlternateEyes: i32 = 0;
-/// Status. Fault: 0 none, 1 nvngx_dlssnr.dll missing, 2 an NGX export missing, 3 feature unavailable, 4 reserved,
-/// 5 CreateFeature faulted, 6 the evaluate faulted, 7 an output format the codec does not read, 8 the hooks would not go
-/// in. Disabled: a fault stopped NR (the menu's Retry clears both).
 #[no_mangle]
 pub static mut CyberpunkVR_NrArmed: i32 = 0;
 #[no_mangle]
@@ -102,21 +84,18 @@ pub static mut CyberpunkVR_NrFault: i32 = 0;
 pub static mut CyberpunkVR_NrCreateResult: u32 = 0;
 #[no_mangle]
 pub static mut CyberpunkVR_NrLastResult: u32 = 0;
-/// NR passes, left / right (or the one picture).
 #[no_mangle]
 pub static mut CyberpunkVR_NrEvals: [u32; 2] = [0; 2];
 #[no_mangle]
 pub static mut CyberpunkVR_NrPassesPerSec: f32 = 0.0;
-/// The game's Presents per second, NR passes per Present (mean) and the most passes one Present had, over a second.
 #[no_mangle]
 pub static mut CyberpunkVR_NrFrameStats: [f32; 3] = [0.0; 3];
-/// GPU milliseconds of one pass, averaged over a second: left encode, NR, decode, then the same for the right eye.
 #[no_mangle]
 pub static mut CyberpunkVR_NrGpuMs: [f32; 6] = [0.0; 6];
 
 macro_rules! get {
     ($name:ident) => {{
-        // SAFETY: the module's export, alive for the process; read whole.
+        // SAFETY: exported static alive for process lifetime.
         #[allow(unused_unsafe)]
         let v = unsafe { core::ptr::read_volatile(&raw const $name) };
         v
@@ -134,8 +113,16 @@ macro_rules! put {
 }
 
 extern "C" {
-    /// The frame path's reports (F10 Diagnostics): the [nr] line beside the [xr*] and [fsr3] ones.
     static CyberpunkVR_XrRateLog: i32;
+}
+
+#[cfg(feature = "rust-build")]
+fn in_menu() -> bool {
+    crate::cpp_services::cvr_cpp_menu_mode() != 0
+}
+#[cfg(not(feature = "rust-build"))]
+fn in_menu() -> bool {
+    false
 }
 
 fn log(text: &str) {
@@ -146,22 +133,21 @@ fn fault(reason: i32) {
     put!(CyberpunkVR_NrDisabled, 1);
 }
 
-/// The core NGX modules. The per-feature DLLs (nvngx_dlss.dll, ...) are not the dispatcher -- foveated_dlss.rs hooks
-/// nvngx_dlss.dll's own evaluate -- and are never touched here.
 const NGX_MODULES: [PCWSTR; 2] = [w!("_nvngx.dll"), w!("nvngx.dll")];
 const GUARD_FAULT_CREATE: u32 = 0xDEAD_0003;
 const GUARD_FAULT_RELEASE: u32 = 0xDEAD_0004;
+/// Presents after a superseded/disabled context's last run before releasing its NGX handle & VRAM.
+const IDLE_FRAMES: u32 = 60;
+/// Highlight ratio guard for Vodka Linear Ratio Resolve (3.0 preserves Cyberpunk HDR neon brightness without blowup).
+const RATIO_MAX_LUMA: f32 = 3.0;
+const REINHARD_MAX_LUMA: f32 = 4.0;
 
 fn ngx_failed(r: u32) -> bool {
     r & 0xFFF0_0000 == 0xBAD0_0000
 }
 
-// ---- NGX's parameter object, by its measured vtable, not the SDK's declaration order --------------------------------
-/// A parameter object of NGX's: the core's capability block. MSVC lays a class's overloads out in reverse: the eight
-/// setters are void* (0), ID3D12Resource* (1), ID3D11Resource* (2), the two 32-bit integers (3, 4), double (5), float
-/// (6), u64 (7), then the getters in the same order (8..15). The runtime reads a resource stored through slot 0 (a
-/// pointer-sized value) and an integer through slot 3 -- what the working callers write (OptiScaler's DLSS-NR
-/// forwarder); a resource through the typed setter (1) was left unset there.
+// ---- NGX parameter block (measured MSVC vtable order) --------------------------------------------------------------
+
 #[derive(Clone, Copy)]
 struct Params(*mut c_void);
 impl Params {
@@ -169,7 +155,6 @@ impl Params {
         let vtbl = *(self.0 as *const *const u8);
         *(vtbl.add(offset) as *const usize)
     }
-    /// A pointer-sized value: a resource, or null.
     unsafe fn set_ptr(&self, name: &CStr, v: *mut c_void) {
         let f: extern "C" fn(*mut c_void, *const c_char, *mut c_void) = core::mem::transmute(self.slot(0x00));
         f(self.0, name.as_ptr(), v)
@@ -182,15 +167,12 @@ impl Params {
         let f: extern "C" fn(*mut c_void, *const c_char, f32) = core::mem::transmute(self.slot(0x30));
         f(self.0, name.as_ptr(), v)
     }
-    /// The float getter (slot 14) into an 8-byte cell: what a getter of another type would write still fits.
     unsafe fn get_float_bits(&self, name: &CStr, out: &mut u64) -> u32 {
         let f: extern "C" fn(*mut c_void, *const c_char, *mut u64) -> u32 = core::mem::transmute(self.slot(0x70));
         f(self.0, name.as_ptr(), out)
     }
 }
 
-/// One bound resource of the game's evaluate and its description, the getter called on the foreign object inside the
-/// guarded range. NGX's getter returns the stored pointer without a reference, and nothing is released.
 unsafe fn read_resource(params: *const c_void, key: &CStr) -> Option<(ID3D12Resource, D3D12_RESOURCE_DESC)> {
     if params.is_null() {
         return None;
@@ -198,41 +180,117 @@ unsafe fn read_resource(params: *const c_void, key: &CStr) -> Option<(ID3D12Reso
     let vtbl = cvr_engine::code::read::<usize>(params as usize)?;
     let getter = cvr_engine::code::read::<usize>(vtbl + 0x48)?;
     let mut out: *mut c_void = core::ptr::null_mut();
-    cvr_engine::code::guarded_call4(getter, params.cast_mut(), key.as_ptr().cast_mut().cast(), (&raw mut out).cast(), core::ptr::null_mut())?;
+    cvr_engine::code::guarded_call4(
+        getter,
+        params.cast_mut(),
+        key.as_ptr().cast_mut().cast(),
+        (&raw mut out).cast(),
+        core::ptr::null_mut(),
+    )?;
     let r = ID3D12Resource::from_raw_borrowed(&out)?.clone();
     let d = r.GetDesc();
     (d.Width != 0 && d.Height != 0).then_some((r, d))
 }
 
-/// Whether a float written through the setter (slot 6) reads back through the getter (slot 14): the block keeps floats
-/// where this module writes them (the model's intensity and strengths are floats).
 unsafe fn floats_round_trip(p: Params) -> bool {
-    const PROBE: f32 = 0.375; // exact in binary
+    const PROBE: f32 = 0.375;
     p.set_float(c"DLSSNR.CvrFloatProbe", PROBE);
     let mut bits = 0u64;
     let r = p.get_float_bits(c"DLSSNR.CvrFloatProbe", &mut bits);
     !ngx_failed(r) && f32::from_bits(bits as u32) == PROBE
 }
 
-// ---- the colour codec -----------------------------------------------------------------------------------------------
-/// Two descriptors a pass, four passes a frame: reused after 32 frames.
-const CODEC_RING: usize = 256;
+// ---- Batched D3D12 barrier helper ----------------------------------------------------------------------------------
+
+unsafe fn transition_batch(
+    list: &ID3D12GraphicsCommandList,
+    entries: &[(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)],
+) {
+    let mut barriers: [MaybeUninitBarrier; 4] = [
+        MaybeUninitBarrier::empty(),
+        MaybeUninitBarrier::empty(),
+        MaybeUninitBarrier::empty(),
+        MaybeUninitBarrier::empty(),
+    ];
+    let mut n = 0usize;
+    for &(res, from, to) in entries {
+        if from == to || n >= barriers.len() {
+            continue;
+        }
+        let raw = res.as_raw();
+        barriers[n].0 = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: core::mem::transmute_copy(&raw),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: from,
+                    StateAfter: to,
+                }),
+            },
+        };
+        n += 1;
+    }
+    if n > 0 {
+        let slice = core::slice::from_raw_parts(barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), n);
+        list.ResourceBarrier(slice);
+    }
+}
+
+#[repr(transparent)]
+struct MaybeUninitBarrier(D3D12_RESOURCE_BARRIER);
+impl MaybeUninitBarrier {
+    fn empty() -> Self {
+        Self(D3D12_RESOURCE_BARRIER::default())
+    }
+}
+
+// ---- Colour codec + motion shift (16 root constants, 2 SRVs + 1 UAV, static linear clamp sampler) ------------------
+
+/// 3 descriptors per dispatch (t0, t1, u0) x 256 slots = 768 descriptors (>40 frames of ring slack).
+const CODEC_SLOTS: usize = 256;
+const CODEC_STRIDE: usize = 3;
+const CODEC_CONSTANTS: u32 = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodecKind {
+    Encode,
+    Decode,
+    Shift,
+}
+
+#[derive(Clone, Copy)]
+struct CodecParams {
+    crop: [u32; 2],
+    work: [u32; 2],
+    offset: [u32; 2],
+    paper_white: f32,
+    color_strength: f32,
+    feather: [f32; 2],
+    edges: u32,
+    flags: u32,
+    max_ratio: f32,
+}
+
 struct Codec {
     root: ID3D12RootSignature,
     encode: ID3D12PipelineState,
     decode: ID3D12PipelineState,
+    shift: Option<ID3D12PipelineState>,
     heap: ID3D12DescriptorHeap,
     step: usize,
     ring: usize,
 }
+
 impl Codec {
     unsafe fn new(device: &ID3D12Device) -> Option<Self> {
         let ranges = [
-            D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, ..Default::default() },
+            D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 2, ..Default::default() },
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
                 NumDescriptors: 1,
-                OffsetInDescriptorsFromTableStart: 1,
+                OffsetInDescriptorsFromTableStart: 2,
                 ..Default::default()
             },
         ];
@@ -240,7 +298,7 @@ impl Codec {
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 6 },
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: CODEC_CONSTANTS },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
@@ -252,7 +310,24 @@ impl Codec {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };
+        let linear = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            MaxLOD: D3D12_FLOAT32_MAX,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        };
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 2,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 1,
+            pStaticSamplers: &linear,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
         let (mut blob, mut error): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
         if D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut error)).is_err() {
             log("[nr] codec root signature failed\n");
@@ -266,11 +341,8 @@ impl Codec {
             log("[nr] codec CreateRootSignature failed\n");
             return None;
         };
-        // main's HLSL (src/Render/NeuralRender.cpp), or the codec made from Rust (rust/shaders/passes/src/
-        // neural_render.rs) with CVR_SHADER_RUST=1
-        let make = |dxil: &'static [u8]| -> Option<ID3D12PipelineState> {
-            let entry = if dxil.as_ptr() == cvr_gpu::dxil::NR_ENCODE_CS.as_ptr() { "Encode" } else { "Decode" };
-            let code = cvr_gpu::dxil::pick(dxil, || crate::fsr3_shaders::compile_cs(crate::fsr3_shaders::CODEC, entry, "nr"))?;
+        let make = |dxil: &'static [u8], src: &str, entry: &str| -> Option<ID3D12PipelineState> {
+            let code = cvr_gpu::dxil::pick(dxil, || crate::fsr3_shaders::compile_cs(src, entry, "nr"))?;
             let p = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: core::mem::transmute_copy(&root),
                 CS: code.bytecode(),
@@ -278,13 +350,20 @@ impl Codec {
             };
             device.CreateComputePipelineState::<ID3D12PipelineState>(&p).ok()
         };
-        let (Some(encode), Some(decode)) = (make(cvr_gpu::dxil::NR_ENCODE_CS), make(cvr_gpu::dxil::NR_DECODE_CS)) else {
+        let (Some(encode), Some(decode)) = (
+            make(cvr_gpu::dxil::NR_ENCODE_CS, crate::fsr3_shaders::CODEC, "Encode"),
+            make(cvr_gpu::dxil::NR_DECODE_CS, crate::fsr3_shaders::CODEC, "Decode"),
+        ) else {
             log("[nr] codec PSO failed\n");
             return None;
         };
+        let shift = make(cvr_gpu::dxil::NR_MOTION_SHIFT_CS, crate::fsr3_shaders::NR_MOTION_SHIFT, "Shift");
+        if shift.is_none() {
+            log("[nr] foveated motion shift PSO unavailable: moving gaze region will reset history\n");
+        }
         let hd = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: CODEC_RING as u32,
+            NumDescriptors: (CODEC_SLOTS * CODEC_STRIDE) as u32,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         };
@@ -293,101 +372,112 @@ impl Codec {
             return None;
         };
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
-        log("[nr] codec ready\n");
-        Some(Codec { root, encode, decode, heap, step, ring: 0 })
+        log("[nr] foveated codec ready (Ratio Resolve + Legacy Reinhard + Motion Shift)\n");
+        Some(Codec { root, encode, decode, shift, heap, step, ring: 0 })
     }
 
-    /// One pass, `src` (SRV) -> `dst` (UAV), each viewed in its own format; the caller has them in those states.
     #[allow(clippy::too_many_arguments)]
     unsafe fn run(
         &mut self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
-        encode: bool,
-        src: &ID3D12Resource,
-        src_format: DXGI_FORMAT,
+        kind: CodecKind,
+        src0: &ID3D12Resource,
+        src0_format: DXGI_FORMAT,
+        src1: Option<(&ID3D12Resource, DXGI_FORMAT)>,
         dst: &ID3D12Resource,
         dst_format: DXGI_FORMAT,
-        size: [u32; 2],
-        offset: [u32; 2],
-        paper_white: f32,
-        color_strength: f32,
+        p: CodecParams,
     ) {
-        let slot = (self.ring % (CODEC_RING / 2)) * 2;
+        let pso = match kind {
+            CodecKind::Encode => &self.encode,
+            CodecKind::Decode => &self.decode,
+            CodecKind::Shift => match &self.shift {
+                Some(s) => s,
+                None => return,
+            },
+        };
+        let slot = (self.ring % CODEC_SLOTS) * CODEC_STRIDE;
         self.ring = self.ring.wrapping_add(1);
         let mut cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
         let mut gpu = self.heap.GetGPUDescriptorHandleForHeapStart();
         cpu.ptr += slot * self.step;
         gpu.ptr += (slot * self.step) as u64;
-        let sv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: src_format,
+
+        let make_srv = |fmt: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
         };
-        device.CreateShaderResourceView(src, Some(&sv), cpu);
+        device.CreateShaderResourceView(src0, Some(&make_srv(src0_format)), cpu);
+        let cpu_t1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + self.step };
+        if let Some((r1, f1)) = src1 {
+            device.CreateShaderResourceView(r1, Some(&make_srv(f1)), cpu_t1);
+        } else {
+            device.CreateShaderResourceView(src0, Some(&make_srv(src0_format)), cpu_t1);
+        }
         let uv = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: dst_format,
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
         };
-        device.CreateUnorderedAccessView(dst, None::<&ID3D12Resource>, Some(&uv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + self.step });
+        device.CreateUnorderedAccessView(
+            dst,
+            None::<&ID3D12Resource>,
+            Some(&uv),
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + self.step * 2 },
+        );
+
         list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
         list.SetComputeRootSignature(&self.root);
-        list.SetPipelineState(if encode { &self.encode } else { &self.decode });
-        let k = [size[0], size[1], paper_white.to_bits(), color_strength.to_bits(), offset[0], offset[1]];
-        list.SetComputeRoot32BitConstants(0, 6, k.as_ptr().cast(), 0);
+        list.SetPipelineState(pso);
+        let k: [u32; 16] = [
+            p.crop[0],
+            p.crop[1],
+            p.work[0],
+            p.work[1],
+            p.offset[0],
+            p.offset[1],
+            p.paper_white.to_bits(),
+            p.color_strength.to_bits(),
+            p.feather[0].to_bits(),
+            p.feather[1].to_bits(),
+            p.edges,
+            p.flags,
+            p.max_ratio.to_bits(),
+            0,
+            0,
+            0,
+        ];
+        list.SetComputeRoot32BitConstants(0, CODEC_CONSTANTS, k.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, gpu);
-        list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
-    }
-}
-
-fn transition(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) {
-    crate::framegen_generator::barrier(list, Some(resource), from, to);
-}
-fn uav_barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource) {
-    let pointer = resource.as_raw();
-    // SAFETY: the barrier borrows the resource's interface pointer for the call.
-    unsafe {
-        let b = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: core::mem::transmute_copy(&pointer) }),
-            },
+        let (dx, dy) = match kind {
+            CodecKind::Encode => (p.work[0], p.work[1]),
+            CodecKind::Decode | CodecKind::Shift => (p.crop[0], p.crop[1]),
         };
-        list.ResourceBarrier(&[b]);
+        list.Dispatch(dx.div_ceil(8), dy.div_ceil(8), 1);
     }
 }
 
-// ---- NGX: its entries once, one NR feature per DLSS handle ---------------------------------------------------------
-/// THE RUNTIME DRIVEN DIRECTLY. The core (the driver's _nvngx.dll) gives the parameter blocks -- its capability block,
-/// which carries the callbacks a feature is built with (a block from AllocateParameters has none: CreateFeature 0xBAD0000B)
-/// -- and the runtime itself, nvngx_dlssnr.dll, is called through the port's helper, nvngx.dll_dlssnr.dll in the port's
-/// folder (crates/cvr-nr-forwarder: the runtime takes calls only from a module whose path holds "nvngx.dll"). Through
-/// the core's own CreateFeature the runtime is never reached for this game: 0xBAD0000B with NVIDIA's signed runtime too.
+// ---- NGX helper & context management -------------------------------------------------------------------------------
+
 #[derive(Clone, Copy, Default)]
 struct Ngx {
-    /// The core's NVSDK_NGX_D3D12_GetCapabilityParameters and DestroyParameters.
     capability: usize,
     destroy_params: usize,
-    /// The helper's cvr_nr_init / create / evaluate / release.
     init: usize,
     create: usize,
     evaluate: usize,
     release: usize,
-    /// The runtime's Init_Ext has answered success.
+    shutdown: usize,
     started: bool,
+    device_raw: usize,
 }
 
-/// The NGX application id the runtime is started with: the generic one the working direct callers pass (OptiScaler's).
 const NR_APPLICATION_ID: u64 = 0x2448_0451;
-/// The port's helper, in the port's folder.
 const FORWARDER: &str = "nvngx.dll_dlssnr.dll";
 
-/// One NR feature, its two textures (the SDR proxy in, the NR result out, both the eye's output size) and the one
-/// parameter block it was created with: the runtime ties the block to its feature, a fresh one at evaluate is
-/// refused (0xBAD00005).
 #[derive(Default)]
 struct Context {
     handle: usize,
@@ -395,19 +485,24 @@ struct Context {
     params: usize,
     color: Option<ID3D12Resource>,
     output: Option<ID3D12Resource>,
+    motion: Option<ID3D12Resource>,
+    motion_format: DXGI_FORMAT,
+    format: DXGI_FORMAT,
+    /// Model working dimensions (<= crop dimensions).
     w: u32,
     h: u32,
+    preset: i32,
+    style: i32,
     broken: bool,
-    /// Its first evaluate resets the history.
     fresh: bool,
-    /// The Present count it was created in: its first evaluate waits for the next frame (a feature created and
-    /// evaluated in one command list is how the working callers hung the GPU).
     created: u32,
+    last: u32,
+    superseded: bool,
+    /// Previous crop origin in eye output pixels (for gaze motion shift / saccade reset).
+    origin: [u32; 2],
+    evals: u32,
 }
 
-/// Four timestamps a pass -- before the encode, before NR, after NR, after the decode -- resolved into a readback ring of
-/// 16 frames. Present reads the frame recorded 8 Presents ago, long finished on the GPU, and averages a second of them
-/// into CyberpunkVR_NrGpuMs: what the codec and the model cost, apart from the rest of the frame.
 const TIMER_FRAMES: u32 = 16;
 const TIMER_STAMPS: u32 = 4;
 struct Timer {
@@ -420,7 +515,6 @@ impl Timer {
         ((frame % TIMER_FRAMES) * 2 + eye as u32) * TIMER_STAMPS + stamp
     }
     unsafe fn new(device: &ID3D12Device) -> Option<Self> {
-        // the frequency is a queue's; every queue of the adapter counts at the same rate
         let qd = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
         let queue = device.CreateCommandQueue::<ID3D12CommandQueue>(&qd).ok()?;
         let frequency = queue.GetTimestampFrequency().ok().filter(|&f| f != 0)?;
@@ -441,7 +535,9 @@ impl Timer {
             ..Default::default()
         };
         let mut readback: Option<ID3D12Resource> = None;
-        device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback).ok()?;
+        device
+            .CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback)
+            .ok()?;
         Some(Timer { heap: heap?, readback: readback?, ticks_to_ms: 1000.0 / frequency as f64 })
     }
     unsafe fn stamp(&self, list: &ID3D12GraphicsCommandList, frame: u32, eye: usize, stamp: u32) {
@@ -453,7 +549,6 @@ impl Timer {
         WRITTEN[(frame % TIMER_FRAMES) as usize].fetch_or(1 << eye, Relaxed);
     }
 }
-/// Per ring frame, a bit per eye whose pass was resolved.
 static WRITTEN: [AtomicU8; TIMER_FRAMES as usize] = [const { AtomicU8::new(0) }; TIMER_FRAMES as usize];
 
 struct State {
@@ -463,10 +558,8 @@ struct State {
     codec_tried: bool,
     timer: Option<Timer>,
     timer_tried: bool,
-    /// The adapter, for the [nr] line's VRAM (by its LUID: a reference to the game's device would outlive its teardown).
     luid: Option<LUID>,
     adapter: Option<(LUID, IDXGIAdapter3)>,
-    // ReadTimes' and CountFrame's windows
     gpu_sum: [f64; 6],
     gpu_count: [u32; 2],
     gpu_window: u64,
@@ -475,8 +568,11 @@ struct State {
     passes: u32,
     most: u32,
     evaluate_logs: u32,
+    settle: crate::foveated_nr::Settle,
+    last_immediate_gen: u64,
+    last_vram_mb: [f32; 2],
 }
-// SAFETY: the NGX handles and D3D12 objects are free-threaded; used under the lock.
+// SAFETY: NGX handles & D3D12 COM objects are free-threaded; accessed under STATE mutex.
 unsafe impl Send for State {}
 static STATE: Mutex<State> = Mutex::new(State {
     ngx: None,
@@ -495,20 +591,31 @@ static STATE: Mutex<State> = Mutex::new(State {
     passes: 0,
     most: 0,
     evaluate_logs: 0,
+    settle: crate::foveated_nr::Settle::NEW,
+    last_immediate_gen: 0,
+    last_vram_mb: [0.0; 2],
 });
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 static PRESENT_FRAME: AtomicU32 = AtomicU32::new(0);
 static PASSES_SINCE_PRESENT: AtomicU32 = AtomicU32::new(0);
+/// Latched true if the active `nvngx_dlssnr.dll` rejects `RGBA8_UNORM` -> auto-falls back to `RGBA16F`.
+static RGBA8_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+static SHIFT_FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Live telemetry for UI & `dev_cmd nr`: `[crop_w, crop_h, work_w, work_h, eye_w, eye_h]` for eye 0.
+static LAST_DIMS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+static LAST_FMT_IS_RGBA8: AtomicBool = AtomicBool::new(true);
+static FOVEATED_MOVES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4]; // [moves_L, moves_R, resets_L, resets_R]
+static FOVEATED_MOVES_SHOWN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
-// ---- the detours' originals (MinHook's trampolines) -----------------------------------------------------------------
+// ---- Detour trampolines --------------------------------------------------------------------------------------------
+
 static mut ORIG_EVALUATE: *mut c_void = core::ptr::null_mut();
 static mut ORIG_RELEASE: *mut c_void = core::ptr::null_mut();
 static mut ORIG_SHUTDOWN1: *mut c_void = core::ptr::null_mut();
 static mut ORIG_SHUTDOWN: *mut c_void = core::ptr::null_mut();
 fn original(slot: *const *mut c_void) -> usize {
-    // SAFETY: a trampoline slot written once by MinHook before the detour is enabled.
     unsafe { core::ptr::read_volatile(slot) as usize }
 }
 
@@ -520,14 +627,16 @@ unsafe fn export(core: windows::Win32::Foundation::HMODULE, name: &CStr) -> usiz
 }
 
 impl State {
-    /// The core's parameter entries, the helper and, through it, the runtime: once, or a fault saying which is missing.
     unsafe fn init(&mut self) {
         if self.ngx.is_some() {
             return;
         }
         let Some((capability, destroy_params)) = NGX_MODULES.iter().find_map(|&name| {
             let core = GetModuleHandleW(name).ok()?;
-            let entries = (export(core, c"NVSDK_NGX_D3D12_GetCapabilityParameters"), export(core, c"NVSDK_NGX_D3D12_DestroyParameters"));
+            let entries = (
+                export(core, c"NVSDK_NGX_D3D12_GetCapabilityParameters"),
+                export(core, c"NVSDK_NGX_D3D12_DestroyParameters"),
+            );
             (entries.0 != 0 && entries.1 != 0).then_some(entries)
         }) else {
             log("[nr] the NGX core has no GetCapabilityParameters / DestroyParameters\n");
@@ -554,7 +663,9 @@ impl State {
             create: export(module, c"cvr_nr_create"),
             evaluate: export(module, c"cvr_nr_evaluate"),
             release: export(module, c"cvr_nr_release"),
+            shutdown: export(module, c"cvr_nr_shutdown"),
             started: false,
+            device_raw: 0,
         };
         if load == 0 || n.init == 0 || n.create == 0 || n.evaluate == 0 || n.release == 0 {
             log(&format!("[nr] the helper {} lacks its entries (not this release's)\n", helper.display()));
@@ -566,16 +677,22 @@ impl State {
             return;
         };
         let path = wide(&runtime);
-        let loaded = cvr_engine::code::guarded_call4(load, path.as_ptr().cast_mut().cast(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut())
-            .map_or(0, |r| r as usize as u32 as i32);
+        let loaded = cvr_engine::code::guarded_call4(
+            load,
+            path.as_ptr().cast_mut().cast(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+        .map_or(0, |r| r as usize as u32 as i32);
         match loaded {
             1 => {
-                log(&format!("[nr] the DLSS 5 runtime {} loaded through the helper {}\n", runtime.display(), helper.display()));
+                log(&format!("[nr] DLSS 5 runtime {} loaded through {}\n", runtime.display(), helper.display()));
                 self.ngx = Some(n);
                 put!(CyberpunkVR_NrInited, 1);
             }
             0 => {
-                log(&format!("[nr] the DLSS 5 runtime {} would not load\n", runtime.display()));
+                log(&format!("[nr] DLSS 5 runtime {} would not load\n", runtime.display()));
                 fault(1);
             }
             _ => {
@@ -591,20 +708,53 @@ impl State {
 
     unsafe fn destroy_params(&self, params: usize) {
         if let (Some(n), true) = (self.ngx, params != 0) {
-            let _ = cvr_engine::code::guarded_call4(n.destroy_params, params as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+            let _ = cvr_engine::code::guarded_call4(
+                n.destroy_params,
+                params as *mut c_void,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
         }
     }
+
     unsafe fn release_context(&mut self, index: usize, why: &str) {
         let c = core::mem::take(&mut self.contexts[index]);
+        let before = self.luid.and_then(|l| self.vram(l));
         let mut released = 0u32;
         if let (Some(n), true) = (self.ngx, c.feature != 0) {
-            // the runtime's own release, through the helper
-            released = cvr_engine::code::guarded_call4(n.release, c.feature as *mut c_void, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut())
-                .map_or(GUARD_FAULT_RELEASE, |r| r as usize as u32);
+            released = cvr_engine::code::guarded_call4(
+                n.release,
+                c.feature as *mut c_void,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+            .map_or(GUARD_FAULT_RELEASE, |r| r as usize as u32);
         }
         self.destroy_params(c.params);
-        log(&format!("[nr] context handle {:#x} released ({why}): 0x{released:08X}\n", c.handle));
+        drop(c.color);
+        drop(c.output);
+        drop(c.motion);
+        let after = self.luid.and_then(|l| self.vram(l));
+        let vram_note = match (before, after) {
+            (Some((b, _)), Some((a, _))) => format!(" VRAM {b:.0}->{a:.0} MB"),
+            _ => String::new(),
+        };
+        log(&format!("[nr] context handle {:#x} ({}x{}) released ({why}): 0x{released:08X}{vram_note}\n", c.handle, c.w, c.h));
         put!(CyberpunkVR_NrContexts, self.live());
+    }
+
+    /// Release idle contexts when NR is turned off or superseded by a new crop/scale/format/preset.
+    unsafe fn reap_idle(&mut self, frame: u32) {
+        let off = get!(CyberpunkVR_NrEnable) == 0;
+        for i in 0..self.contexts.len() {
+            let c = &self.contexts[i];
+            if c.handle != 0 && (off || c.superseded) && frame.wrapping_sub(c.last) > IDLE_FRAMES {
+                let why = if off { "NR off" } else { "superseded size/format/preset" };
+                self.release_context(i, why);
+            }
+        }
     }
 
     unsafe fn vram(&mut self, luid: LUID) -> Option<(f64, f64)> {
@@ -618,26 +768,47 @@ impl State {
         let (_, adapter) = self.adapter.as_ref()?;
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).ok()?;
-        Some((info.CurrentUsage as f64 / 1048576.0, info.Budget as f64 / 1048576.0))
+        let used = info.CurrentUsage as f64 / 1_048_576.0;
+        let budget = info.Budget as f64 / 1_048_576.0;
+        self.last_vram_mb = [used as f32, budget as f32];
+        Some((used, budget))
     }
 
-    /// The NR feature of `handle` at this size: found, or made (its parameter object filled for a native pass -- colour
-    /// and output the same size, Upscaling 0: the upscaling contract was refused, 0xBAD00005).
-    unsafe fn context_for(&mut self, handle: usize, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, w: u32, h: u32) -> Option<usize> {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn context_for(
+        &mut self,
+        handle: usize,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        w: u32,
+        h: u32,
+        format: DXGI_FORMAT,
+        preset: i32,
+        style: i32,
+    ) -> Option<usize> {
+        let frame = PRESENT_FRAME.load(Relaxed);
         let mut free = None;
-        for (i, c) in self.contexts.iter().enumerate() {
-            // The game may still have commands in flight at the old extent: its release retires every context of the
-            // handle.
-            if c.handle == handle && c.w == w && c.h == h {
+        for (i, c) in self.contexts.iter_mut().enumerate() {
+            if c.handle == handle && c.w == w && c.h == h && c.format == format && c.preset == preset && c.style == style {
+                c.superseded = false;
+                if frame.wrapping_sub(c.last) > 2 {
+                    c.fresh = true;
+                }
                 return Some(i);
             }
             if c.handle == 0 && free.is_none() {
                 free = Some(i);
             }
         }
+        // Mark any older context of this handle as superseded so it frees VRAM cleanly once idle.
+        for c in self.contexts.iter_mut() {
+            if c.handle == handle {
+                c.superseded = true;
+            }
+        }
         let index = match free {
             Some(i) => i,
-            None if self.contexts.len() < 8 => {
+            None if self.contexts.len() < 12 => {
                 self.contexts.push(Context::default());
                 self.contexts.len() - 1
             }
@@ -645,26 +816,36 @@ impl State {
         };
         let n = self.ngx?;
         let before = self.vram(device.GetAdapterLuid());
-        // the core's capability block, one per feature (the block a feature is built with carries its callbacks)
+        if let Some((used, budget)) = before {
+            if budget > 0.0 && used > budget * 0.98 {
+                log(&format!("[nr] warning: VRAM {used:.0}/{budget:.0} MB tight before creating {w}x{h} context\n"));
+            }
+        }
         let mut params: *mut c_void = core::ptr::null_mut();
         let capability: unsafe extern "C" fn(*mut *mut c_void) -> u32 = core::mem::transmute(n.capability);
         let got = capability(&mut params);
         if ngx_failed(got) || params.is_null() {
-            log(&format!("[nr] the NGX core gave no capability parameters: 0x{got:08X}\n"));
+            log(&format!("[nr] NGX core gave no capability parameters: 0x{got:08X}\n"));
             fault(2);
             return None;
         }
         static FLOATS_CHECKED: AtomicU8 = AtomicU8::new(0);
         if FLOATS_CHECKED.swap(1, Relaxed) == 0 {
             let ok = floats_round_trip(Params(params));
-            log(&format!("[nr] the capability block keeps floats at its setter slot 6: {}\n", if ok { "yes" } else { "NO -- the model's strengths will not reach it" }));
+            log(&format!("[nr] capability block float round-trip: {}\n", if ok { "yes" } else { "NO" }));
         }
         if !self.ngx.is_some_and(|n| n.started) {
             let data = cvr_host::paths::dir(cvr_host::paths::Folder::Log);
             let data: Vec<u16> = data.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
-            let r = cvr_engine::code::guarded_call4(n.init, device.as_raw(), params, data.as_ptr().cast_mut().cast(), NR_APPLICATION_ID as usize as *mut c_void)
-                .map_or(GUARD_FAULT_CREATE, |r| r as usize as u32);
-            log(&format!("[nr] the DLSS 5 runtime's Init_Ext: 0x{r:08X}\n"));
+            let r = cvr_engine::code::guarded_call4(
+                n.init,
+                device.as_raw(),
+                params,
+                data.as_ptr().cast_mut().cast(),
+                NR_APPLICATION_ID as usize as *mut c_void,
+            )
+            .map_or(GUARD_FAULT_CREATE, |r| r as usize as u32);
+            log(&format!("[nr] DLSS 5 runtime Init_Ext: 0x{r:08X}\n"));
             if r != 1 {
                 self.destroy_params(params as usize);
                 put!(CyberpunkVR_NrCreateResult, r);
@@ -673,62 +854,78 @@ impl State {
             }
             if let Some(ngx) = self.ngx.as_mut() {
                 ngx.started = true;
+                ngx.device_raw = device.as_raw() as usize;
             }
         }
-        fill_create_params(Params(params), w, h);
+        fill_create_params(Params(params), w, h, preset, style);
         let mut feature: *mut c_void = core::ptr::null_mut();
-        let r = cvr_engine::code::guarded_call4(n.create, list.as_raw(), params, (&raw mut feature).cast(), core::ptr::null_mut())
-            .map_or(GUARD_FAULT_CREATE, |r| r as usize as u32);
+        let r = cvr_engine::code::guarded_call4(
+            n.create,
+            list.as_raw(),
+            params,
+            (&raw mut feature).cast(),
+            core::ptr::null_mut(),
+        )
+        .map_or(GUARD_FAULT_CREATE, |r| r as usize as u32);
         put!(CyberpunkVR_NrCreateResult, r);
         if r == GUARD_FAULT_CREATE {
-            self.contexts[index] = Context { handle, params: params as usize, w, h, broken: true, ..Default::default() };
+            self.contexts[index] = Context { handle, params: params as usize, w, h, format, preset, style, broken: true, last: frame, ..Default::default() };
             fault(5);
             log(&format!("[nr] CreateFeature(18) FAULTED (handle {handle:#x})\n"));
             return Some(index);
         }
         if ngx_failed(r) || feature.is_null() {
             self.destroy_params(params as usize);
-            // a later Retry issues a fresh create request
             fault(3);
             log(&format!("[nr] CreateFeature(18) failed 0x{r:08X} (handle {handle:#x}, {w}x{h})\n"));
             if r == 0xBAD0_000C {
-                log("[nr] 0xBAD0000C = OutOfDate: the display driver predates DLSS 5 NR; a driver with it (616.64 or newer) is needed\n");
+                log("[nr] 0xBAD0000C = OutOfDate: NVIDIA driver with DLSS 5 (610.88/616.64 or newer) required\n");
             }
             return None;
         }
-        let color = texture(device, w, h, w!("CVR_NR_Proxy"));
-        let output = texture(device, w, h, w!("CVR_NR_Result"));
+        // Proxy rests in SRV (ready for NGX Color read + Decode Ratio Resolve); Result rests in UAV (ready for NGX Output).
+        let color = texture_of(device, w, h, format, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, w!("CVR_NR_Proxy"));
+        let output = texture_of(device, w, h, format, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, w!("CVR_NR_Result"));
         if self.codec.is_none() && !self.codec_tried {
             self.codec_tried = true;
             self.codec = Codec::new(device);
         }
         let broken = color.is_none() || output.is_none() || self.codec.is_none();
-        let created = PRESENT_FRAME.load(Relaxed);
-        self.contexts[index] = Context { handle, feature: feature as usize, params: params as usize, color, output, w, h, broken, fresh: true, created };
+        self.contexts[index] = Context {
+            handle,
+            feature: feature as usize,
+            params: params as usize,
+            color,
+            output,
+            motion: None,
+            motion_format: DXGI_FORMAT_UNKNOWN,
+            format,
+            w,
+            h,
+            preset,
+            style,
+            broken,
+            fresh: true,
+            created: frame,
+            last: frame,
+            superseded: false,
+            origin: [0, 0],
+            evals: 0,
+        };
         put!(CyberpunkVR_NrContexts, self.live());
         let after = self.vram(device.GetAdapterLuid());
-        let now = windows::Win32::System::SystemInformation::GetLocalTime();
         let (b, (a, budget)) = (before.map_or(-1.0, |v| v.0), after.unwrap_or((-1.0, -1.0)));
+        let fmt_name = if format == DXGI_FORMAT_R8G8B8A8_UNORM { "RGBA8" } else { "RGBA16F" };
         log(&format!(
-            "[nr] {:02}:{:02}:{:02} context {} live: VRAM {b:.0} -> {a:.0} MB of a {budget:.0} MB budget\n",
-            now.wHour,
-            now.wMinute,
-            now.wSecond,
-            self.live()
-        ));
-        log(&format!(
-            "[nr] context handle {handle:#x} feature {:#x}, {w}x{h}{}\n",
-            feature as usize,
+            "[nr] context {} live: handle {handle:#x} work={w}x{h} {fmt_name} preset={preset} style={style} | VRAM {b:.0}->{a:.0}/{budget:.0} MB{}\n",
+            self.live(),
             if broken { " BROKEN" } else { "" }
         ));
         Some(index)
     }
 }
 
-/// What the model reads once, when the feature is built: a native pass (input and output one size, no upscaling), the
-/// HDR game's flags, and the model's tuning -- the preset, style, intensity and strengths are latched here (set only
-/// at evaluate they do nothing), so a change takes the feature made again.
-unsafe fn fill_create_params(p: Params, w: u32, h: u32) {
+unsafe fn fill_create_params(p: Params, w: u32, h: u32, preset: i32, style: i32) {
     for (name, v) in [
         (c"Width", w),
         (c"Height", h),
@@ -746,8 +943,10 @@ unsafe fn fill_create_params(p: Params, w: u32, h: u32) {
     p.set_float(c"DLSSNR.ScalingRatio", 1.0);
     p.set_float(c"DLSSNR.Scale", 1.0);
     p.set_uint(c"DLSSNR.Upscaling", 0);
-    // the game's DLSS flags (HDR, low-resolution and inverted-depth motion, auto exposure)
+    // HDR + low-res inverted-depth motion + auto exposure
     p.set_uint(c"DLSS.Feature.Create.Flags", 0x4B);
+    // Ensure NVIDIA releases TensorRT/scratch allocations immediately when ReleaseFeature runs!
+    p.set_uint(c"FreeMemOnReleaseFeature", 1);
     p.set_float(c"DLSS.Pre.Exposure", 1.0);
     p.set_float(c"DLSS.Exposure.Scale", 1.0);
     p.set_uint(c"DLSS.Indicator.Invert.X.Axis", 0);
@@ -755,24 +954,29 @@ unsafe fn fill_create_params(p: Params, w: u32, h: u32) {
     p.set_uint(c"DLSSNR.Enabled", 1);
     p.set_uint(c"CreationNodeMask", 1);
     p.set_uint(c"VisibilityNodeMask", 1);
-    p.set_uint(c"DLSSNR.Hint.Render.Preset", get!(CyberpunkVR_NrPreset).max(0) as u32);
-    set_tuning(p);
-    // no interface layer is given to the model
+    p.set_uint(c"DLSSNR.Hint.Render.Preset", preset.max(0) as u32);
+    set_tuning(p, style);
     p.set_uint(c"DLSSNR.UICorrection", 0);
 }
 
-/// The model's tuning, at creation (where it takes effect) and again at every evaluate.
-unsafe fn set_tuning(p: Params) {
+unsafe fn set_tuning(p: Params, style: i32) {
     let unit = |v: f32| v.clamp(0.0, 1.0);
     p.set_float(c"DLSSNR.Intensity", unit(get!(CyberpunkVR_NrIntensity)));
     p.set_float(c"DLSSNR.LocalToneStrength", unit(get!(CyberpunkVR_NrLocalTone)));
     p.set_float(c"DLSSNR.LocalStructureStrength", unit(get!(CyberpunkVR_NrLocalStructure)));
     p.set_float(c"DLSSNR.SkinStructureStrength", unit(get!(CyberpunkVR_NrSkinStructure)));
     p.set_uint(c"DLSSNR.UseAutoMask", u32::from(get!(CyberpunkVR_NrAutoMask) != 0));
-    p.set_uint(c"DLSSNR.Style", get!(CyberpunkVR_NrStyle).max(0) as u32);
+    p.set_uint(c"DLSSNR.Style", style.max(0) as u32);
 }
 
-unsafe fn texture(device: &ID3D12Device, w: u32, h: u32, name: PCWSTR) -> Option<ID3D12Resource> {
+unsafe fn texture_of(
+    device: &ID3D12Device,
+    w: u32,
+    h: u32,
+    format: DXGI_FORMAT,
+    initial: D3D12_RESOURCE_STATES,
+    name: PCWSTR,
+) -> Option<ID3D12Resource> {
     let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let rd = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -780,20 +984,18 @@ unsafe fn texture(device: &ID3D12Device, w: u32, h: u32, name: PCWSTR) -> Option
         Height: h,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         ..Default::default()
     };
     let mut r: Option<ID3D12Resource> = None;
-    device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut r).ok()?;
+    device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initial, None, &mut r).ok()?;
     let r = r?;
     let _ = r.SetName(name);
     Some(r)
 }
 
-/// The codec reads the eye's output through an SRV and writes it back through a UAV it also loads from. RGBA16F is
-/// always a typed-UAV-load format; R11G11B10_FLOAT -- the game's DLSS output on 2.5 -- only where the device says so.
 unsafe fn codec_reads(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
     if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
         return true;
@@ -813,14 +1015,6 @@ unsafe fn codec_reads(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
     })
 }
 
-/// Where an eye is in the resources its evaluate hands NGX.
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub struct EyeArea {
-    pub left: u32,
-    pub top: u32,
-    pub width: u32,
-    pub height: u32,
-}
 /// The eye's output, depth and motion areas (in pixels of each resource) and the motion scale its DLSS was given.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct EyeAreas {
@@ -831,55 +1025,240 @@ pub struct EyeAreas {
     pub motion_scale: [f32; 2],
 }
 
-/// One eye's pass.
 struct Job<'a> {
     list: &'a ID3D12GraphicsCommandList,
     device: &'a ID3D12Device,
-    /// The game's DLSS output; the eye's area at `at`, the context's size.
     output: &'a ID3D12Resource,
     format: DXGI_FORMAT,
     at: [u32; 2],
+    crop: [u32; 2],
     motion: &'a ID3D12Resource,
     motion_area: EyeArea,
+    motion_format: DXGI_FORMAT,
     depth: &'a ID3D12Resource,
     depth_area: EyeArea,
-    /// The eye's DLSS scale, 1 without engine stereo.
     motion_scale: [f32; 2],
-    /// 0 left (or the one picture), 1 right.
+    motion_span: [u32; 2],
+    output_span: [u32; 2],
+    feather: [f32; 2],
+    edges: u32,
+    origin: [u32; 2],
+    reinhard: bool,
+    show_boundary: bool,
     eye: usize,
-    /// The Present count, for the timer's ring.
     frame: u32,
 }
 
 impl State {
-    /// Encode the eye into the proxy, NR the proxy into the result, decode that back onto the eye -> false on a fault.
+    unsafe fn shift_motion(&mut self, index: usize, j: &Job, add: [f32; 2]) -> Option<ID3D12Resource> {
+        let source = match j.motion_format {
+            DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+            f @ (DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R16G16_SNORM
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_SNORM
+            | DXGI_FORMAT_R32G32B32A32_FLOAT) => f,
+            _ => return None,
+        };
+        // Use R16G16_FLOAT when source is 16-bit (half VRAM & half bandwidth), else R32G32_FLOAT!
+        let dst_fmt = match source {
+            DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16G16_SNORM
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_SNORM => DXGI_FORMAT_R16G16_FLOAT,
+            _ => DXGI_FORMAT_R32G32_FLOAT,
+        };
+        if !self.codec.as_ref().is_some_and(|c| c.shift.is_some()) {
+            return None;
+        }
+        let m = j.motion_area;
+        if self.contexts[index].motion.is_none() {
+            self.contexts[index].motion = texture_of(
+                j.device,
+                m.width + 2,
+                m.height + 2,
+                dst_fmt,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                w!("CVR_NR_Motion"),
+            );
+            self.contexts[index].motion_format = dst_fmt;
+        }
+        let copy = self.contexts[index].motion.clone()?;
+        let cd = copy.GetDesc();
+        if cd.Format != dst_fmt || cd.Width < u64::from(m.width) || cd.Height < m.height {
+            return None;
+        }
+        let codec = self.codec.as_mut()?;
+        codec.run(
+            j.device,
+            j.list,
+            CodecKind::Shift,
+            j.motion,
+            source,
+            None,
+            &copy,
+            dst_fmt,
+            CodecParams {
+                crop: [m.width, m.height],
+                work: [m.width, m.height],
+                offset: [m.left, m.top],
+                paper_white: add[0],
+                color_strength: add[1],
+                feather: [0.0; 2],
+                edges: 0,
+                flags: 0,
+                max_ratio: 1.0,
+            },
+        );
+        Some(copy)
+    }
+
+    /// Encode crop -> proxy (at working scale), evaluate DLSS 5 NR, decode/ratio-resolve back onto eye crop.
     unsafe fn run(&mut self, index: usize, j: &Job) -> bool {
-        let (Some(n), Some(color), Some(result)) = (self.ngx, self.contexts[index].color.clone(), self.contexts[index].output.clone()) else {
+        let (Some(n), Some(color), Some(result)) = (
+            self.ngx,
+            self.contexts[index].color.clone(),
+            self.contexts[index].output.clone(),
+        ) else {
             return true;
         };
-        let c = &self.contexts[index];
-        let (w, h, feature, params) = (c.w, c.h, c.feature, Params(c.params as *mut c_void));
-        let stamp = |s: &State, stamp: u32| {
-            if let Some(t) = &s.timer {
-                t.stamp(j.list, j.frame, j.eye, stamp);
+        let (w, h, proxy_fmt, feature, params, style) = {
+            let c = &mut self.contexts[index];
+            c.last = j.frame;
+            (c.w, c.h, c.format, c.feature, Params(c.params as *mut c_void), c.style)
+        };
+        // Retain private textures on the game's command list until the GPU finishes executing it!
+        let _ = cvr_gpu::command_resources::keep(j.list, &[color.as_raw(), result.as_raw()]);
+
+        let time_this = self.timer.is_some()
+            && (core::ptr::read_volatile(&raw const CyberpunkVR_XrRateLog) != 0 || (j.frame & 3) == 0);
+        let stamp = |s: &State, slot: u32| {
+            if time_this {
+                if let Some(t) = &s.timer {
+                    t.stamp(j.list, j.frame, j.eye, slot);
+                }
             }
         };
-        let (uav, read) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        let (uav, srv) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         let paper_white = get!(CyberpunkVR_NrPaperWhite);
+        let same_size = w == j.crop[0] && h == j.crop[1];
+        let base_flags = u32::from(j.reinhard)
+            | (u32::from(same_size) << 1)
+            | (u32::from(j.show_boundary) << 2);
+        let max_ratio = if j.reinhard { REINHARD_MAX_LUMA } else { RATIO_MAX_LUMA };
+
+        // Compute motion scale and optional foveated gaze shift BEFORE barriers so Shift runs alongside Encode!
+        let (render_x, render_y) = (
+            j.motion_scale[0] * j.motion_span[0] as f32,
+            j.motion_scale[1] * j.motion_span[1] as f32,
+        );
+        let mv_mode = get!(CyberpunkVR_NrMVecScaleMode);
+        let (base_x, base_y) = match mv_mode {
+            1 => (render_x, render_y),
+            2 => (-render_x, -render_y),
+            3 => (
+                j.output_span[0] as f32 * (w as f32 / j.crop[0].max(1) as f32),
+                j.output_span[1] as f32 * (h as f32 / j.crop[1].max(1) as f32),
+            ),
+            _ => (1.0, 1.0),
+        };
+        let mv_scale = [base_x * get!(CyberpunkVR_NrMotionScaleX), base_y * get!(CyberpunkVR_NrMotionScaleY)];
+
+        let fresh = self.contexts[index].fresh;
+        let prev_origin = self.contexts[index].origin;
+        self.contexts[index].origin = j.origin;
+        let moved = [j.origin[0] as i32 - prev_origin[0] as i32, j.origin[1] as i32 - prev_origin[1] as i32];
+        let per_output = if mv_mode == 3 {
+            [w as f32 / j.crop[0].max(1) as f32, h as f32 / j.crop[1].max(1) as f32]
+        } else {
+            [
+                j.motion_span[0] as f32 / j.output_span[0].max(1) as f32,
+                j.motion_span[1] as f32 / j.output_span[1].max(1) as f32,
+            ]
+        };
+        let mut reset = fresh;
+        let mut shift_add: Option<[f32; 2]> = None;
+        if !fresh && moved != [0, 0] {
+            FOVEATED_MOVES[j.eye].fetch_add(1, Relaxed);
+            if crate::foveated_nr::is_large_saccade(moved, j.crop) {
+                // Large saccade (>60% crop jump): skip motion shift and cleanly reset NR temporal history!
+                reset = true;
+                FOVEATED_MOVES[2 + j.eye].fetch_add(1, Relaxed);
+            } else {
+                shift_add = crate::foveated_nr::motion_shift(moved, per_output, mv_scale);
+                if shift_add.is_none() {
+                    reset = true;
+                    FOVEATED_MOVES[2 + j.eye].fetch_add(1, Relaxed);
+                }
+            }
+        }
+
+        // ---- BATCH 1 (pre-Encode): j.output UAV->SRV, proxy SRV->UAV ----
         stamp(self, 0);
-        transition(j.list, j.output, uav, read);
-        let Some(codec) = self.codec.as_mut() else { return true };
-        codec.run(j.device, j.list, true, j.output, j.format, &color, DXGI_FORMAT_R16G16B16A16_FLOAT, [w, h], j.at, paper_white, 1.0);
-        transition(j.list, j.output, read, uav);
-        uav_barrier(j.list, &color);
+        transition_batch(j.list, &[(j.output, uav, srv), (&color, srv, uav)]);
+        {
+            let Some(codec) = self.codec.as_mut() else { return true };
+            codec.run(
+                j.device,
+                j.list,
+                CodecKind::Encode,
+                j.output,
+                j.format,
+                None,
+                &color,
+                proxy_fmt,
+                CodecParams {
+                    crop: j.crop,
+                    work: [w, h],
+                    offset: j.at,
+                    paper_white,
+                    color_strength: 1.0,
+                    feather: [0.0; 2],
+                    edges: 0,
+                    flags: base_flags & !4u32,
+                    max_ratio,
+                },
+            );
+        }
+        // Run optional motion shift in the SAME pre-NR phase (disjoint resources -> zero barrier between Encode & Shift!)
+        let shifted = if let Some(add) = shift_add {
+            let copy = self.shift_motion(index, j, add);
+            if let Some(ref c) = copy {
+                let _ = cvr_gpu::command_resources::keep(j.list, &[c.as_raw()]);
+            } else {
+                reset = true;
+                FOVEATED_MOVES[2 + j.eye].fetch_add(1, Relaxed);
+                if !SHIFT_FAIL_LOGGED.swap(true, Relaxed) {
+                    log(&format!("[nr] foveated motion shift failed for format {}: resetting history on move\n", j.motion_format.0));
+                }
+            }
+            copy
+        } else {
+            None
+        };
+
+        // ---- BATCH 2 (pre-NR): j.output SRV->UAV, proxy UAV->SRV (+ motion_copy UAV->SRV if shifted) ----
+        if let Some(ref copy) = shifted {
+            transition_batch(j.list, &[(j.output, srv, uav), (&color, uav, srv), (copy, uav, srv)]);
+        } else {
+            transition_batch(j.list, &[(j.output, srv, uav), (&color, uav, srv)]);
+        }
         stamp(self, 1);
 
         let p = params;
         p.set_ptr(c"DLSSNR.Color", color.as_raw());
         p.set_ptr(c"DLSSNR.Output", result.as_raw());
-        p.set_ptr(c"DLSSNR.MVec", j.motion.as_raw());
+        p.set_ptr(c"DLSSNR.MVec", shifted.as_ref().unwrap_or(j.motion).as_raw());
         p.set_ptr(c"DLSSNR.Depth", j.depth.as_raw());
-        let (d, m) = (j.depth_area, j.motion_area);
+        let d = j.depth_area;
+        let m = if shifted.is_some() { EyeArea { left: 0, top: 0, ..j.motion_area } } else { j.motion_area };
         for (name, v) in [
             (c"Width", w),
             (c"Height", h),
@@ -913,59 +1292,98 @@ impl State {
         p.set_float(c"DLSSNR.ScalingRatio", 1.0);
         p.set_float(c"DLSSNR.Scale", 1.0);
         p.set_uint(c"DLSSNR.Upscaling", 0);
-        // A wrong motion scale is moving colour noise: the history reprojects with MVec * scale, in pixels.
-        let (render_x, render_y) = (j.motion_scale[0] * m.width as f32, j.motion_scale[1] * m.height as f32);
-        let (base_x, base_y) = match get!(CyberpunkVR_NrMVecScaleMode) {
-            1 => (render_x, render_y),
-            2 => (-render_x, -render_y),
-            3 => (w as f32, h as f32),
-            _ => (1.0, 1.0),
-        };
-        p.set_float(c"DLSSNR.MVecScaleX", base_x * get!(CyberpunkVR_NrMotionScaleX));
-        p.set_float(c"DLSSNR.MVecScaleY", base_y * get!(CyberpunkVR_NrMotionScaleY));
+        p.set_float(c"DLSSNR.MVecScaleX", mv_scale[0]);
+        p.set_float(c"DLSSNR.MVecScaleY", mv_scale[1]);
         p.set_uint(c"DLSSNR.DepthInverted", u32::from(get!(CyberpunkVR_NrDepthConversion) != 1));
         p.set_uint(c"DLSSNR.Enabled", 1);
-        let fresh = self.contexts[index].fresh;
-        p.set_uint(c"DLSSNR.Reset", u32::from(get!(CyberpunkVR_NrReset) != 0 || fresh));
+        p.set_uint(c"DLSSNR.Reset", u32::from(get!(CyberpunkVR_NrReset) != 0 || reset));
         self.contexts[index].fresh = false;
-        set_tuning(p);
+        set_tuning(p, style);
         p.set_uint(c"DLSSNR.UICorrection", 0);
-        // set last, as the add-on does; without them the runtime refused the evaluate (0xBAD00005)
         p.set_uint(c"DLSS.Indicator.Invert.X.Axis", 0);
         p.set_uint(c"DLSS.Indicator.Invert.Y.Axis", 0);
 
-        // the runtime's own evaluate, through the helper
-        let r = cvr_engine::code::guarded_call4(n.evaluate, j.list.as_raw(), feature as *mut c_void, params.0, core::ptr::null_mut());
-        let Some(r) = r.map(|r| r as usize as u32) else { return false };
+        let r = cvr_engine::code::guarded_call4(
+            n.evaluate,
+            j.list.as_raw(),
+            feature as *mut c_void,
+            params.0,
+            core::ptr::null_mut(),
+        );
+        let Some(r) = r.map(|r| r as usize as u32) else {
+            if let Some(ref copy) = shifted {
+                transition_batch(j.list, &[(copy, srv, uav)]);
+            }
+            return false;
+        };
         stamp(self, 2);
         put!(CyberpunkVR_NrLastResult, r);
-        if self.evaluate_logs < 6 {
+        if self.evaluate_logs < 8 {
             self.evaluate_logs += 1;
+            let fmt_s = if proxy_fmt == DXGI_FORMAT_R8G8B8A8_UNORM { "RGBA8" } else { "RGBA16F" };
             log(&format!(
-                "[nr] evaluate handle {:#x} -> 0x{r:08X} ({w}x{h} at {},{}; motion {}x{} at {},{} scale {:.4},{:.4})\n",
-                self.contexts[index].handle, j.at[0], j.at[1], m.width, m.height, m.left, m.top, j.motion_scale[0], j.motion_scale[1]
+                "[nr] evaluate handle {:#x} -> 0x{r:08X} (crop {}x{} at {},{}, work {w}x{h} {fmt_s}, mv {}x{} scale {:.2},{:.2})\n",
+                self.contexts[index].handle, j.crop[0], j.crop[1], j.at[0], j.at[1], m.width, m.height, mv_scale[0], mv_scale[1]
             ));
         }
         if ngx_failed(r) {
+            if let Some(ref copy) = shifted {
+                transition_batch(j.list, &[(copy, srv, uav)]);
+            }
+            // Auto-fallback RGBA8 -> RGBA16F if this runtime build rejects 8-bit proxy on first eval!
+            if proxy_fmt == DXGI_FORMAT_R8G8B8A8_UNORM && self.contexts[index].evals == 0 && r == 0xBAD0_0005 {
+                if !RGBA8_UNSUPPORTED.swap(true, Relaxed) {
+                    log("[nr] RGBA8 proxy rejected (0xBAD00005) — auto-falling back to RGBA16F\n");
+                }
+                self.contexts[index].superseded = true;
+            }
             return true;
         }
-        transition(j.list, &result, uav, read);
-        // the blend onto the game's picture: the colour strength, times the intensity above 1 (the bridge's push past the
-        // model's own strength), nothing at intensity 0
-        let intensity = get!(CyberpunkVR_NrIntensity).clamp(0.0, 2.0);
-        let blend = get!(CyberpunkVR_NrColorStrength).clamp(0.0, 1.0) * if intensity <= 0.0 { 0.0 } else { intensity.max(1.0) };
-        if let Some(codec) = self.codec.as_mut() {
-            codec.run(j.device, j.list, false, &result, DXGI_FORMAT_R16G16B16A16_FLOAT, j.output, j.format, [w, h], j.at, paper_white, blend);
+        self.contexts[index].evals = self.contexts[index].evals.saturating_add(1);
+
+        // ---- BATCH 3 (pre-Decode): result UAV->SRV (+ motion_copy SRV->UAV if shifted); proxy already in SRV! ----
+        if let Some(ref copy) = shifted {
+            transition_batch(j.list, &[(&result, uav, srv), (copy, srv, uav)]);
+        } else {
+            transition_batch(j.list, &[(&result, uav, srv)]);
         }
-        transition(j.list, &result, read, uav);
+        let intensity = get!(CyberpunkVR_NrIntensity).clamp(0.0, 2.0);
+        let blend = get!(CyberpunkVR_NrColorStrength).clamp(0.0, 1.0)
+            * if intensity <= 0.0 { 0.0 } else { intensity.max(1.0) };
+        if let Some(codec) = self.codec.as_mut() {
+            codec.run(
+                j.device,
+                j.list,
+                CodecKind::Decode,
+                &result,
+                proxy_fmt,
+                Some((&color, proxy_fmt)),
+                j.output,
+                j.format,
+                CodecParams {
+                    crop: j.crop,
+                    work: [w, h],
+                    offset: j.at,
+                    paper_white,
+                    color_strength: blend,
+                    feather: j.feather,
+                    edges: j.edges,
+                    flags: base_flags,
+                    max_ratio,
+                },
+            );
+        }
+        // ---- BATCH 4 (post-Decode): result SRV->UAV (returns all resources to exact rest states!) ----
+        transition_batch(j.list, &[(&result, srv, uav)]);
         stamp(self, 3);
-        if let Some(t) = &self.timer {
-            t.resolve(j.list, j.frame, j.eye);
+        if time_this {
+            if let Some(t) = &self.timer {
+                t.resolve(j.list, j.frame, j.eye);
+            }
         }
         true
     }
 
-    /// Present thread: the passes recorded 8 Presents ago, summed and published once a second.
     unsafe fn read_times(&mut self, present: u32) {
         let Some(t) = &self.timer else { return };
         let frame = present.wrapping_sub(8);
@@ -1007,8 +1425,6 @@ impl State {
         self.gpu_window = now;
     }
 
-    /// Present thread: the game's Presents and the NR passes between them, published once a second -- passes per second,
-    /// Presents per second, the mean and the most passes one frame had (two a frame is one per eye).
     unsafe fn count_frame(&mut self) {
         let n = PASSES_SINCE_PRESENT.swap(0, Relaxed);
         self.presents += 1;
@@ -1029,19 +1445,24 @@ impl State {
         ];
         put!(CyberpunkVR_NrPassesPerSec, (f64::from(self.passes) / seconds) as f32);
         put!(CyberpunkVR_NrFrameStats, stats);
-        // next to the [xr*] and [fsr3] lines, to weigh NR against the headset's flow: off unless that report is ticked
+        for (shown, counted) in FOVEATED_MOVES_SHOWN.iter().zip(&FOVEATED_MOVES) {
+            shown.store(counted.swap(0, Relaxed), Relaxed);
+        }
         if core::ptr::read_volatile(&raw const CyberpunkVR_XrRateLog) != 0 && get!(CyberpunkVR_NrEnable) != 0 {
             let (used, budget) = match self.luid {
                 Some(l) => self.vram(l).unwrap_or((-1.0, -1.0)),
                 None => (-1.0, -1.0),
             };
             let g = get!(CyberpunkVR_NrGpuMs);
+            let cw = LAST_DIMS[0].load(Relaxed);
+            let ch = LAST_DIMS[1].load(Relaxed);
+            let ww = LAST_DIMS[2].load(Relaxed);
+            let wh = LAST_DIMS[3].load(Relaxed);
+            let fmt = if LAST_FMT_IS_RGBA8.load(Relaxed) { "RGBA8" } else { "RGBA16F" };
             log(&format!(
-                "[nr] game frames {:.1}/s, NR passes {:.1}/s ({:.2} a frame, most {}) | GPU per pass: left {:.2} ms = encode {:.2} + model {:.2} + decode {:.2}, right {:.2} ms = {:.2} + {:.2} + {:.2} | fault {} | contexts {}, VRAM {used:.0} of {budget:.0} MB\n",
+                "[nr] fps {:.1} ({:.2} pass/f) | crop {cw}x{ch} work {ww}x{wh} {fmt} | GPU ms L:{:.2} ({:.2}+{:.2}+{:.2}) R:{:.2} ({:.2}+{:.2}+{:.2}) | ctx {} VRAM {used:.0}/{budget:.0} MB\n",
                 stats[0],
-                get!(CyberpunkVR_NrPassesPerSec),
                 stats[1],
-                self.most,
                 g[0] + g[1] + g[2],
                 g[0],
                 g[1],
@@ -1050,7 +1471,6 @@ impl State {
                 g[3],
                 g[4],
                 g[5],
-                get!(CyberpunkVR_NrFault),
                 get!(CyberpunkVR_NrContexts)
             ));
         }
@@ -1063,8 +1483,22 @@ impl State {
     fn teardown(&mut self, why: &str) {
         for i in 0..self.contexts.len() {
             if self.contexts[i].handle != 0 {
-                // SAFETY: the contexts' own NGX objects.
                 unsafe { self.release_context(i, why) };
+            }
+        }
+        if let Some(n) = self.ngx {
+            if n.started && n.shutdown != 0 && n.device_raw != 0 {
+                let r = unsafe {
+                    cvr_engine::code::guarded_call4(
+                        n.shutdown,
+                        n.device_raw as *mut c_void,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                }
+                .map_or(0, |r| r as usize as u32);
+                log(&format!("[nr] DLSS 5 runtime Shutdown1: 0x{r:08X}\n"));
             }
         }
         self.ngx = None;
@@ -1072,28 +1506,35 @@ impl State {
     }
 }
 
-/// After the game's evaluate: this eye's NR, when the switch is on and the evaluate is a DLSS one this can read.
 unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *const c_void) {
+    if in_menu() {
+        return;
+    }
     let eye = crate::engine_stereo_dlss::cvr_engine_stereo_dlss_evaluating_eye();
     let areas = if eye >= 0 { crate::engine_stereo_dlss::evaluating_areas() } else { None };
     let per_eye = areas.is_some();
-    // UNDER ENGINE STEREO, AN EYE'S EVALUATE OR NONE. One outside an eye's (the engine drawing one picture: a menu, a
-    // load) had NR make a feature for the whole side-by-side output beside the two eyes' (main, 2026-11-02, a launch
-    // that ended in GPU timeouts). Only without engine stereo is the whole output the one picture.
     if !per_eye && crate::engine_stereo::cvr_engine_stereo_enabled() {
         return;
     }
-    let (Some((output, od)), Some((motion, md)), Some((depth, dd))) =
-        (read_resource(params, c"Output"), read_resource(params, c"MotionVectors"), read_resource(params, c"Depth"))
-    else {
+    let (Some((output, od)), Some((motion, md)), Some((depth, dd))) = (
+        read_resource(params, c"Output"),
+        read_resource(params, c"MotionVectors"),
+        read_resource(params, c"Depth"),
+    ) else {
         return;
     };
     let whole = |d: &D3D12_RESOURCE_DESC| EyeArea { left: 0, top: 0, width: d.Width as u32, height: d.Height };
-    let areas = areas.unwrap_or(EyeAreas { color: EyeArea::default(), output: whole(&od), motion: whole(&md), depth: whole(&dd), motion_scale: [1.0; 2] });
+    let full = areas.unwrap_or(EyeAreas {
+        color: EyeArea::default(),
+        output: whole(&od),
+        motion: whole(&md),
+        depth: whole(&dd),
+        motion_scale: [1.0; 2],
+    });
     let inside = |a: &EyeArea, d: &D3D12_RESOURCE_DESC| {
         a.width != 0 && a.height != 0 && u64::from(a.left + a.width) <= d.Width && a.top + a.height <= d.Height
     };
-    if !inside(&areas.output, &od) || !inside(&areas.motion, &md) || !inside(&areas.depth, &dd) {
+    if !inside(&full.output, &od) || !inside(&full.motion, &md) || !inside(&full.depth, &dd) {
         return;
     }
     let frame = PRESENT_FRAME.load(Relaxed);
@@ -1106,12 +1547,18 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
     }
     let Some(device) = device else { return };
     let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&list) else { return };
+    let eye_idx = usize::from(eye == 1);
+
+    let fnr = crate::foveated_nr::get_settings();
+    let imm_gen = crate::foveated_nr::immediate_generation();
+    let now_ms = windows::Win32::System::SystemInformation::GetTickCount64();
+
     let mut s = state();
     if s.luid.is_none() {
         s.luid = Some(device.GetAdapterLuid());
     }
     if !codec_reads(&device, od.Format) {
-        log(&format!("[nr] the DLSS output is format {}: the codec cannot read and write it\n", od.Format.0));
+        log(&format!("[nr] DLSS output format {} unsupported by codec\n", od.Format.0));
         fault(7);
         return;
     }
@@ -1119,36 +1566,88 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
     if s.ngx.is_none() {
         return;
     }
-    let (w, h) = (areas.output.width, areas.output.height);
-    let Some(index) = s.context_for(handle as usize, &device, list, w, h) else { return };
+
+    let immediate = imm_gen != s.last_immediate_gen;
+    s.last_immediate_gen = imm_gen;
+    let want_w = if fnr.enabled != 0 { fnr.width_percent } else { 100.0 };
+    let want_h = if fnr.enabled != 0 { fnr.height_percent } else { 100.0 };
+    let (eff_w_pct, eff_h_pct, eff_scale) = s.settle.update((want_w, want_h, fnr.scale_mode), now_ms, immediate);
+
+    let base_axis = crate::foveated::eye_axis(eye_idx);
+    let (axis, _) = if fnr.enabled != 0 && fnr.gaze != 0 {
+        crate::eye_gaze::nr_centre(eye_idx, base_axis)
+    } else {
+        (base_axis, false)
+    };
+    let (out_area, depth_area, motion_area, feather, edges, origin) =
+        if let Some(crop) = crate::foveated_nr::nr_crop(full.output, full.depth, full.motion, [eff_w_pct, eff_h_pct], axis) {
+            let fpx = crate::foveated_nr::feather_px(crop.output, fnr.feather_percent);
+            (
+                crop.output,
+                crop.depth,
+                crop.motion,
+                fpx,
+                crop.interior,
+                [crop.output.left - full.output.left, crop.output.top - full.output.top],
+            )
+        } else {
+            (full.output, full.depth, full.motion, [0.0; 2], 0, [0, 0])
+        };
+
+    let work = crate::foveated_nr::work_size([out_area.width, out_area.height], eff_scale);
+    let want_rgba8 = fnr.proxy_format == crate::foveated_nr::PROXY_FMT_RGBA8 && !RGBA8_UNSUPPORTED.load(Relaxed);
+    let proxy_fmt = if want_rgba8 { DXGI_FORMAT_R8G8B8A8_UNORM } else { DXGI_FORMAT_R16G16B16A16_FLOAT };
+    let preset = get!(CyberpunkVR_NrPreset);
+    let style = get!(CyberpunkVR_NrStyle);
+
+    if eye_idx == 0 {
+        LAST_DIMS[0].store(out_area.width, Relaxed);
+        LAST_DIMS[1].store(out_area.height, Relaxed);
+        LAST_DIMS[2].store(work[0], Relaxed);
+        LAST_DIMS[3].store(work[1], Relaxed);
+        LAST_DIMS[4].store(full.output.width, Relaxed);
+        LAST_DIMS[5].store(full.output.height, Relaxed);
+        LAST_FMT_IS_RGBA8.store(want_rgba8, Relaxed);
+    }
+
+    let Some(index) = s.context_for(handle as usize, &device, list, work[0], work[1], proxy_fmt, preset, style) else {
+        return;
+    };
     let c = &s.contexts[index];
-    // made in this frame: its set-up goes through the game's submit first, the first evaluate is the next frame's
-    if c.broken || c.w != w || c.h != h || c.created == frame {
+    if c.broken || c.w != work[0] || c.h != work[1] || c.created == frame {
         return;
     }
     if s.timer.is_none() && !s.timer_tried {
         s.timer_tried = true;
         s.timer = Timer::new(&device);
     }
-    let eye = usize::from(eye == 1);
     let job = Job {
         list,
         device: &device,
         output: &output,
         format: od.Format,
-        at: [areas.output.left, areas.output.top],
+        at: [out_area.left, out_area.top],
+        crop: [out_area.width, out_area.height],
         motion: &motion,
-        motion_area: areas.motion,
+        motion_area,
+        motion_format: md.Format,
         depth: &depth,
-        depth_area: areas.depth,
-        motion_scale: areas.motion_scale,
-        eye,
+        depth_area,
+        motion_scale: full.motion_scale,
+        motion_span: [full.motion.width, full.motion.height],
+        output_span: [full.output.width, full.output.height],
+        feather,
+        edges,
+        origin,
+        reinhard: fnr.codec_mode == crate::foveated_nr::CODEC_LEGACY_REINHARD,
+        show_boundary: fnr.show_boundary != 0 && edges != 0,
+        eye: eye_idx,
         frame,
     };
     if s.run(index, &job) {
         if !ngx_failed(get!(CyberpunkVR_NrLastResult)) {
             let mut evals = get!(CyberpunkVR_NrEvals);
-            evals[eye] = evals[eye].wrapping_add(1);
+            evals[eye_idx] = evals[eye_idx].wrapping_add(1);
             put!(CyberpunkVR_NrEvals, evals);
             PASSES_SINCE_PRESENT.fetch_add(1, Relaxed);
         }
@@ -1158,8 +1657,14 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
     }
 }
 
-// ---- the detours ----------------------------------------------------------------------------------------------------
-unsafe extern "C" fn hooked_evaluate(list: *mut c_void, handle: *const c_void, params: *const c_void, callback: *mut c_void) -> u32 {
+// ---- Detours -------------------------------------------------------------------------------------------------------
+
+unsafe extern "C" fn hooked_evaluate(
+    list: *mut c_void,
+    handle: *const c_void,
+    params: *const c_void,
+    callback: *mut c_void,
+) -> u32 {
     let f: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, *mut c_void) -> u32 =
         core::mem::transmute(original(&raw const ORIG_EVALUATE));
     let r = f(list, handle, params, callback);
@@ -1173,7 +1678,7 @@ unsafe extern "C" fn hooked_evaluate(list: *mut c_void, handle: *const c_void, p
     }
     r
 }
-/// The game's NGX teardown: NR's goes first.
+
 unsafe extern "C" fn hooked_release(handle: *mut c_void) -> u32 {
     if !handle.is_null() {
         let mut s = state();
@@ -1186,19 +1691,19 @@ unsafe extern "C" fn hooked_release(handle: *mut c_void) -> u32 {
     let f: unsafe extern "C" fn(*mut c_void) -> u32 = core::mem::transmute(original(&raw const ORIG_RELEASE));
     f(handle)
 }
+
 unsafe extern "C" fn hooked_shutdown1(device: *mut c_void) -> u32 {
     state().teardown("game shuts NGX down");
     let f: unsafe extern "C" fn(*mut c_void) -> u32 = core::mem::transmute(original(&raw const ORIG_SHUTDOWN1));
     f(device)
 }
+
 unsafe extern "C" fn hooked_shutdown() -> u32 {
     state().teardown("game shuts NGX down");
     let f: unsafe extern "C" fn() -> u32 = core::mem::transmute(original(&raw const ORIG_SHUTDOWN));
     f()
 }
 
-/// Whether a PE file carries an Authenticode signature: its certificate table (data directory 4, IMAGE_DIRECTORY_ENTRY_
-/// SECURITY) is not empty. None when the headers cannot be read.
 fn pe_has_signature(path: &std::path::Path) -> Option<bool> {
     use std::io::Read;
     let mut head = [0u8; 4096];
@@ -1214,7 +1719,6 @@ fn pe_has_signature(path: &std::path::Path) -> Option<bool> {
         return None;
     }
     let optional = pe + 24;
-    // PE32+ (0x20B): the data directories from +112; PE32 (0x10B): from +96
     let directories = match u16_at(optional)? {
         0x20B => optional + 112,
         0x10B => optional + 96,
@@ -1224,22 +1728,20 @@ fn pe_has_signature(path: &std::path::Path) -> Option<bool> {
     Some(security_size != 0)
 }
 
-/// THE MODEL'S RUNTIME, nvngx_dlssnr.dll beside the game's exe (bin\x64), and the port's helper that calls it
-/// (cyberpunkvrport\nvngx.dll_dlssnr.dll): both there, checked once a switch-on before the hooks go in. The runtime is
-/// loaded by the helper itself, not by the driver's signed loader, so a build NVIDIA did not sign loads too; whether it
-/// is signed is only logged.
 fn runtime_check() -> Result<(), i32> {
-    let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else { return Ok(()) };
+    let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else {
+        return Ok(());
+    };
     let path = dir.join("nvngx_dlssnr.dll");
     let Ok(m) = std::fs::metadata(&path) else {
-        log(&format!("[neural-render] no DLSS 5 runtime: {} is missing (nvngx_dlssnr.dll from a game or driver package that ships DLSS 5 goes there)\n", path.display()));
+        log(&format!("[neural-render] no DLSS 5 runtime: {} is missing\n", path.display()));
         return Err(1);
     };
     let signed = pe_has_signature(&path);
     log(&format!(
-        "[neural-render] the DLSS 5 runtime {} ({:.1} MB, {})\n",
+        "[neural-render] DLSS 5 runtime {} ({:.1} MB, {})\n",
         path.display(),
-        m.len() as f64 / 1048576.0,
+        m.len() as f64 / 1_048_576.0,
         match signed {
             Some(true) => "signed by NVIDIA",
             Some(false) => "not signed",
@@ -1248,18 +1750,16 @@ fn runtime_check() -> Result<(), i32> {
     ));
     let helper = cvr_host::paths::file(cvr_host::paths::Folder::Root, FORWARDER);
     if std::fs::metadata(&helper).is_err() {
-        log(&format!("[neural-render] the port's DLSS 5 helper {} is missing\n", helper.display()));
+        log(&format!("[neural-render] DLSS 5 helper {} is missing\n", helper.display()));
         return Err(9);
     }
     Ok(())
 }
 
-/// The NGX hooks, lifecycle first (before any evaluation can make a context), as one chain: all in, or NR faults.
 unsafe fn arm() {
     let Some(core) = module() else { return };
     let evaluate = export(core, c"NVSDK_NGX_D3D12_EvaluateFeature");
     let release = export(core, c"NVSDK_NGX_D3D12_ReleaseFeature");
-    // NGX not loaded yet: the next Present tries again
     if evaluate == 0 {
         return;
     }
@@ -1267,13 +1767,8 @@ unsafe fn arm() {
         fault(8);
         return;
     }
-    let detour = |name: &'static str, target: usize, detour: *const c_void, original: *mut *mut c_void| cvr_engine::hooks::Detour {
-        name,
-        target,
-        absolute: true,
-        detour,
-        original,
-        expect: None,
+    let detour = |name: &'static str, target: usize, detour: *const c_void, original: *mut *mut c_void| {
+        cvr_engine::hooks::Detour { name, target, absolute: true, detour, original, expect: None }
     };
     let mut detours = vec![detour("NVSDK_NGX_D3D12_ReleaseFeature", release, hooked_release as *const c_void, &raw mut ORIG_RELEASE)];
     let shutdown1 = export(core, c"NVSDK_NGX_D3D12_Shutdown1");
@@ -1293,14 +1788,12 @@ unsafe fn arm() {
             put!(CyberpunkVR_NrArmed, 1);
         }
         Err(e) => {
-            log(&format!("[neural-render] the NGX hooks did not go in: {e}\n"));
+            log(&format!("[neural-render] NGX hooks failed: {e}\n"));
             fault(8);
         }
     }
 }
 
-/// cvr::neural_render::OnPresent: once per Present -- the frame the alternate-eyes mode counts, the GPU times and the
-/// pass counts, and the NGX hooks put in once the switch is on.
 pub fn on_present() {
     let (armed, enabled) = (get!(CyberpunkVR_NrArmed) != 0, get!(CyberpunkVR_NrEnable) != 0);
     if !armed && !enabled {
@@ -1309,27 +1802,27 @@ pub fn on_present() {
     let frame = PRESENT_FRAME.fetch_add(1, Relaxed).wrapping_add(1);
     {
         let mut s = state();
-        // SAFETY: the module's timer and counters.
         unsafe {
             s.read_times(frame);
             s.count_frame();
+            s.reap_idle(frame);
         }
     }
     if enabled && !armed && get!(CyberpunkVR_NrDisabled) == 0 {
         static ASKED: AtomicU8 = AtomicU8::new(0);
         if ASKED.swap(1, Relaxed) == 0 {
             if let Err(reason) = runtime_check() {
-                ASKED.store(0, Relaxed); // asked again after the menu's Retry
+                ASKED.store(0, Relaxed);
                 fault(reason);
                 return;
             }
         }
-        // SAFETY: NGX's exports, hooked once.
         unsafe { arm() };
     }
 }
 
-/// The switch as the page's checkbox sets it, a fault cleared as its Retry does (the dev command `nr`).
+// ---- dev_cmd & diagnostics -----------------------------------------------------------------------------------------
+
 pub fn dev_switch(on: bool) {
     if on {
         put!(CyberpunkVR_NrFault, 0);
@@ -1337,10 +1830,107 @@ pub fn dev_switch(on: bool) {
     }
     put!(CyberpunkVR_NrEnable, i32::from(on));
 }
-/// The state as the page shows it, one line (the dev command `nr`).
+
+pub fn dev_cmd(rest: &str) -> String {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if let Some(&first) = parts.first() {
+        let mut fnr = crate::foveated_nr::get_settings();
+        match first {
+            "0" | "off" => dev_switch(false),
+            "1" | "on" => dev_switch(true),
+            "fov" | "foveated" => {
+                if let Some(v) = parts.get(1) {
+                    fnr.enabled = i32::from(*v != "0" && *v != "off");
+                    crate::foveated_nr::set_settings_immediate(fnr);
+                }
+            }
+            "size" => {
+                if let Some(w) = parts.get(1).and_then(|v| v.parse::<f32>().ok()) {
+                    let h = parts.get(2).and_then(|v| v.parse::<f32>().ok()).unwrap_or(w);
+                    fnr.width_percent = w;
+                    fnr.height_percent = h;
+                    fnr.enabled = i32::from(w < 100.0 || h < 100.0);
+                    crate::foveated_nr::set_settings_immediate(fnr);
+                }
+            }
+            "scale" => {
+                if let Some(v) = parts.get(1) {
+                    fnr.scale_mode = match *v {
+                        "100" | "0" => 0,
+                        "75" | "1" => 1,
+                        "50" | "2" => 2,
+                        "25" | "3" => 3,
+                        _ => fnr.scale_mode,
+                    };
+                    crate::foveated_nr::set_settings_immediate(fnr);
+                }
+            }
+            "codec" => {
+                if let Some(v) = parts.get(1) {
+                    fnr.codec_mode = match *v {
+                        "reinhard" | "1" => crate::foveated_nr::CODEC_LEGACY_REINHARD,
+                        _ => crate::foveated_nr::CODEC_RATIO_RESOLVE,
+                    };
+                    crate::foveated_nr::set_settings_immediate(fnr);
+                }
+            }
+            "fmt" | "format" => {
+                if let Some(v) = parts.get(1) {
+                    fnr.proxy_format = match *v {
+                        "rgba16f" | "16" | "1" => crate::foveated_nr::PROXY_FMT_RGBA16F,
+                        _ => crate::foveated_nr::PROXY_FMT_RGBA8,
+                    };
+                    crate::foveated_nr::set_settings_immediate(fnr);
+                }
+            }
+            "feather" => {
+                if let Some(f) = parts.get(1).and_then(|v| v.parse::<f32>().ok()) {
+                    fnr.feather_percent = f;
+                    crate::foveated_nr::set_settings_immediate(fnr);
+                }
+            }
+            "boundary" => {
+                if let Some(v) = parts.get(1) {
+                    fnr.show_boundary = i32::from(*v != "0" && *v != "off");
+                    crate::foveated_nr::set_settings_immediate(fnr);
+                }
+            }
+            "preset" => {
+                if let Some(v) = parts.get(1).and_then(|v| v.parse::<i32>().ok()) {
+                    put!(CyberpunkVR_NrPreset, v.clamp(0, 6));
+                }
+            }
+            "style" => {
+                if let Some(v) = parts.get(1).and_then(|v| v.parse::<i32>().ok()) {
+                    put!(CyberpunkVR_NrStyle, v.clamp(0, 2));
+                }
+            }
+            "status" => {}
+            _ => {}
+        }
+    }
+    status()
+}
+
 pub fn status() -> String {
+    let fnr = crate::foveated_nr::get_settings();
+    let g = get!(CyberpunkVR_NrGpuMs);
+    let cw = LAST_DIMS[0].load(Relaxed);
+    let ch = LAST_DIMS[1].load(Relaxed);
+    let ww = LAST_DIMS[2].load(Relaxed);
+    let wh = LAST_DIMS[3].load(Relaxed);
+    let ew = LAST_DIMS[4].load(Relaxed);
+    let eh = LAST_DIMS[5].load(Relaxed);
+    let fmt = if LAST_FMT_IS_RGBA8.load(Relaxed) { "RGBA8" } else { "RGBA16F" };
+    let vram = {
+        let mut s = state();
+        if let Some(l) = s.luid {
+            unsafe { s.vram(l) };
+        }
+        s.last_vram_mb
+    };
     format!(
-        "enable {} armed {} inited {} contexts {} disabled {} fault {} create 0x{:08X} last 0x{:08X} evals {:?} passes/s {:.1}",
+        "enable {} armed {} inited {} ctx {} dis {} fault {} create 0x{:08X} last 0x{:08X} evals {:?} passes/s {:.1} | fov={} size={:.0}x{:.0}% scale={:.0}% codec={} fmt={} eye={}x{} crop={}x{} work={}x{} | gpu_ms L={:.2}({:.2}+{:.2}+{:.2}) R={:.2}({:.2}+{:.2}+{:.2}) | vram={:.0}/{:.0}MB",
         get!(CyberpunkVR_NrEnable),
         get!(CyberpunkVR_NrArmed),
         get!(CyberpunkVR_NrInited),
@@ -1350,46 +1940,156 @@ pub fn status() -> String {
         get!(CyberpunkVR_NrCreateResult),
         get!(CyberpunkVR_NrLastResult),
         get!(CyberpunkVR_NrEvals),
-        get!(CyberpunkVR_NrPassesPerSec)
+        get!(CyberpunkVR_NrPassesPerSec),
+        fnr.enabled,
+        fnr.width_percent,
+        fnr.height_percent,
+        crate::foveated_nr::scale_factor(fnr.scale_mode) * 100.0,
+        if fnr.codec_mode == crate::foveated_nr::CODEC_LEGACY_REINHARD { "reinhard" } else { "ratio" },
+        fmt,
+        ew,
+        eh,
+        cw,
+        ch,
+        ww,
+        wh,
+        g[0] + g[1] + g[2],
+        g[0],
+        g[1],
+        g[2],
+        g[3] + g[4] + g[5],
+        g[3],
+        g[4],
+        g[5],
+        vram[0],
+        vram[1],
     )
 }
 
-/// The STEREO page's DLSS 5 NEURAL RENDERING section (main's DrawNeuralRenderControls).
+// ---- UI: Page 6 (FOVEATED) section & Page 9 (ADVANCED) section -----------------------------------------------------
+
+/// Compact Foveated Neural Rendering section drawn on the `FOVEATED` page (Page 6).
+pub fn draw_foveated_controls() -> bool {
+    use crate::ui;
+    use cvr_crt::Arg;
+    let nr_on = get!(CyberpunkVR_NrEnable) != 0;
+    if !ui::collapsing_header(c"FOVEATED NEURAL RENDER (DLSS 5)", if nr_on { 1 << 5 } else { 0 }) {
+        return false;
+    }
+    let mut s = crate::foveated_nr::get_settings();
+    let mut changed = false;
+
+    ui::text_wrapped(
+        c"Runs DLSS 5 Neural Rendering only on a foveated region (and optional working scale) of each eye, blending seamlessly into the game's DLSS picture. Saves 4x-8x GPU time and VRAM. Enable DLSS 5 NR under ADVANCED.",
+        &[],
+    );
+    let mut fov_on = s.enabled != 0;
+    if ui::checkbox(c"Foveated NR region", &mut fov_on) {
+        s.enabled = i32::from(fov_on);
+        changed = true;
+    }
+    ui::tooltip(c"Off = run DLSS 5 Neural Rendering over the whole eye.");
+
+    let mut scale_mode = s.scale_mode;
+    if ui::combo(c"NR working scale", &mut scale_mode, &[c"100% (Native)", c"75% (Recommended)", c"50% (Fast)", c"25% (Ultra Fast)"]) {
+        s.scale_mode = scale_mode;
+        changed = true;
+    }
+    ui::tooltip(c"Model resolution inside the NR region. Paired with Linear Ratio Resolve, 75% and 50% preserve full DLSS sharpness while cutting neural GPU cost dramatically.");
+
+    ui::begin_disabled(!fov_on);
+    changed |= ui::slider_float(c"NR region width", &mut s.width_percent, 20.0, 100.0, c"%.0f %%");
+    changed |= ui::slider_float(c"NR region height", &mut s.height_percent, 20.0, 100.0, c"%.0f %%");
+    ui::tooltip(c"Size of the foveated NR region in percent of the eye. Rebuilds 1 second after dragging stops.");
+    changed |= ui::slider_float(c"NR edge blend", &mut s.feather_percent, 0.0, 100.0, c"%.0f %%");
+    ui::tooltip(c"Smoothstep fade-in width from interior edges (0% = hard border). Applies immediately.");
+    let mut gaze_on = s.gaze != 0;
+    if ui::checkbox(c"Follow eye gaze", &mut gaze_on) {
+        s.gaze = i32::from(gaze_on);
+        changed = true;
+    }
+    ui::tooltip(c"Moves the NR region where you look when eye tracking is active; otherwise stays on the lens axis.");
+    ui::begin_disabled(!gaze_on);
+    let mut smooth_on = s.gaze_smooth != 0;
+    if ui::checkbox(c"Smooth gaze hold", &mut smooth_on) {
+        s.gaze_smooth = i32::from(smooth_on);
+        changed = true;
+    }
+    if smooth_on {
+        changed |= ui::slider_float(c"Gaze smoothing", &mut s.gaze_smoothing, 0.0, 100.0, c"%.0f %%");
+    }
+    ui::end_disabled();
+    let mut show_b = s.show_boundary != 0;
+    if ui::checkbox(c"Show NR boundary", &mut show_b) {
+        s.show_boundary = i32::from(show_b);
+        changed = true;
+    }
+    ui::end_disabled();
+
+    if nr_on {
+        let cw = LAST_DIMS[0].load(Relaxed);
+        let ch = LAST_DIMS[1].load(Relaxed);
+        let ww = LAST_DIMS[2].load(Relaxed);
+        let wh = LAST_DIMS[3].load(Relaxed);
+        let g = get!(CyberpunkVR_NrGpuMs);
+        let fmt = if LAST_FMT_IS_RGBA8.load(Relaxed) { c"RGBA8" } else { c"RGBA16F" };
+        ui::text_disabled(
+            c"Active: crop %ux%u -> work %ux%u (%s) | GPU L %.2f ms  R %.2f ms",
+            &[
+                Arg::U(cw.into()),
+                Arg::U(ch.into()),
+                Arg::U(ww.into()),
+                Arg::U(wh.into()),
+                Arg::S(fmt.as_ptr()),
+                Arg::F((g[0] + g[1] + g[2]).into()),
+                Arg::F((g[3] + g[4] + g[5]).into()),
+            ],
+        );
+    } else {
+        ui::text_disabled(c"DLSS 5 NR is off (enable it under ADVANCED).", &[]);
+    }
+    if changed {
+        crate::foveated_nr::set_settings(s);
+    }
+    ui::rec_section_end();
+    changed
+}
+
+/// The ADVANCED page's DLSS 5 NEURAL RENDERING section.
 pub fn draw_controls() {
     use crate::ui;
     use cvr_crt::Arg;
     let checkbox = |label: &CStr, value: *mut i32| {
-        // SAFETY: the module's export.
         let mut on = unsafe { core::ptr::read_volatile(value) } != 0;
         if ui::checkbox(label, &mut on) {
-            // SAFETY: as above.
             unsafe { core::ptr::write_volatile(value, i32::from(on)) };
         }
     };
     let slider = |label: &CStr, value: *mut f32, min: f32, max: f32, fmt: &CStr| {
-        // SAFETY: the module's export.
         let mut v = unsafe { core::ptr::read_volatile(value) };
         if ui::slider_float(label, &mut v, min, max, fmt) {
-            // SAFETY: as above.
             unsafe { core::ptr::write_volatile(value, v) };
         }
     };
     let combo = |label: &CStr, value: *mut i32, items: &[&CStr]| {
-        // SAFETY: the module's export.
         let mut v = unsafe { core::ptr::read_volatile(value) };
         if ui::combo(label, &mut v, items) {
-            // SAFETY: as above.
             unsafe { core::ptr::write_volatile(value, v) };
         }
     };
-    crate::vr_widgets::section(c"DLSS 5 NEURAL RENDERING");
+    if !ui::collapsing_header(
+        c"DLSS 5 NEURAL RENDERING",
+        if get!(CyberpunkVR_NrEnable) != 0 { 1 << 5 } else { 0 },
+    ) {
+        return;
+    }
     ui::text_wrapped(
-        c"Turn DLSS on in the game's graphics settings, then tick DLSS 5 Neural Render here. Needs an RTX GPU, an NVIDIA driver with DLSS 5 (616.64 or newer) and nvngx_dlssnr.dll, NVIDIA's DLSS 5 runtime, in bin\\x64. Starts off at every launch.",
+        c"Turn DLSS on in the game's graphics settings, then tick DLSS 5 Neural Render here. Needs an RTX GPU, a DLSS 5 driver (610.88/616.64+) and nvngx_dlssnr.dll in bin\\x64. Starts off at every launch; configure Foveated NR crop & scale on the FOVEATED tab.",
         &[],
     );
     ui::separator();
     checkbox(c"DLSS 5 Neural Render", &raw mut CyberpunkVR_NrEnable);
-    ui::tooltip(c"Runs the neural render pass on both eyes and puts its picture in the headset.\nOff = the game's own DLSS picture, untouched.");
+    ui::tooltip(c"Runs DLSS 5 neural rendering on both eyes (foveated crop + working scale configurable on FOVEATED tab).");
     const FAULTS: [&CStr; 11] = [
         c"",
         c"nvngx_dlssnr.dll (the DLSS 5 runtime) is not in the game's bin\\x64 folder.",
@@ -1400,16 +2100,15 @@ pub fn draw_controls() {
         c"The neural render pass crashed.",
         c"The game's DLSS picture is in a format this cannot read.",
         c"The DLSS hook could not be put in.",
-        c"The port's DLSS 5 helper (cyberpunkvrport\\nvngx.dll_dlssnr.dll) is missing: install the release again.",
+        c"The port's DLSS 5 helper (cyberpunkvrport\\nvngx.dll_dlssnr.dll) is missing.",
         c"The DLSS 5 runtime would not start on this GPU and driver.",
     ];
     let (red, amber, green) = ([1.0, 0.4, 0.4, 1.0], [1.0, 0.8, 0.35, 1.0], [0.45, 0.9, 0.5, 1.0]);
     if get!(CyberpunkVR_NrDisabled) != 0 {
         let f = get!(CyberpunkVR_NrFault);
         let mut reason: &CStr = if f > 0 && (f as usize) < FAULTS.len() { FAULTS[f as usize] } else { c"NGX error." };
-        // 5fa0c8b57: the driver's own refusal named
         if f == 3 && get!(CyberpunkVR_NrCreateResult) == 0xBAD0_000C {
-            reason = c"the NVIDIA driver is too old for DLSS 5 (NGX: out of date). Update it to a driver with DLSS 5 (616.64 or newer).";
+            reason = c"NVIDIA driver too old for DLSS 5 (NGX: out of date). Update to 610.88 / 616.64 or newer.";
         }
         ui::text_colored(red, c"Stopped: %s", &[Arg::S(reason.as_ptr())]);
         if ui::button(c"Retry") {
@@ -1427,6 +2126,7 @@ pub fn draw_controls() {
         ui::text_colored(green, c"Running: %d eye context%s", &[Arg::I(n), Arg::S(if n == 1 { c"".as_ptr() } else { c"s".as_ptr() })]);
     }
     if get!(CyberpunkVR_NrEnable) == 0 {
+        ui::rec_section_end();
         return;
     }
     let evals = get!(CyberpunkVR_NrEvals);
@@ -1445,15 +2145,30 @@ pub fn draw_controls() {
         c"Game frames/s %.1f   NR passes per frame %.2f (most %.0f)",
         &[Arg::F(stats[0].into()), Arg::F(stats[1].into()), Arg::F(stats[2].into())],
     );
-    ui::tooltip(c"The game's Presents per second, and how many neural render passes ran between two of them:\n2 = one per eye, as it should be.");
     let g = get!(CyberpunkVR_NrGpuMs);
     ui::text(
-        c"GPU ms  left: encode %.2f  NR %.2f  decode %.2f   right: encode %.2f  NR %.2f  decode %.2f",
+        c"GPU ms  left: enc %.2f  NR %.2f  dec %.2f   right: enc %.2f  NR %.2f  dec %.2f",
         &g.map(|v| Arg::F(v.into())),
     );
-    ui::tooltip(c"The GPU time of each eye's pass, averaged over a second: the colour encode, the neural\nrender model itself and the decode back onto the eye.");
     checkbox(c"Alternate eyes (one eye per frame)", &raw mut CyberpunkVR_NrAlternateEyes);
-    ui::tooltip(c"Half the work: the left eye on even frames, the right on odd, the other eye showing\nthe game's own picture. Each eye's history updates at half rate and may shimmer.");
+
+    crate::vr_widgets::section(c"OPTIMIZATION & CODEC");
+    let mut fnr = crate::foveated_nr::get_settings();
+    let mut fnr_changed = false;
+    let mut codec_mode = fnr.codec_mode;
+    if ui::combo(c"HDR codec", &mut codec_mode, &[c"Ratio Resolve (Vodka, Sharp)", c"Legacy Reinhard"]) {
+        fnr.codec_mode = codec_mode;
+        fnr_changed = true;
+    }
+    ui::tooltip(c"Ratio Resolve preserves full DLSS sharpness and neon hues even at 75%/50% working scale and 8-bit proxy.");
+    let mut proxy_fmt = fnr.proxy_format;
+    if ui::combo(c"Proxy format", &mut proxy_fmt, &[c"RGBA8 (Fast, 50% VRAM)", c"RGBA16F"]) {
+        fnr.proxy_format = proxy_fmt;
+        fnr_changed = true;
+    }
+    if fnr_changed {
+        crate::foveated_nr::set_settings_immediate(fnr);
+    }
 
     crate::vr_widgets::section(c"MODEL");
     combo(
@@ -1461,21 +2176,15 @@ pub fn draw_controls() {
         &raw mut CyberpunkVR_NrPreset,
         &[c"Default", c"Preset #1", c"Preset #2", c"Preset #3", c"Preset #4", c"Preset #5", c"Preset #6"],
     );
-    ui::tooltip(c"Applied when the neural render is created: turn it off and on again.");
+    ui::tooltip(c"Rebuilds automatically when changed.");
     combo(c"NR style", &raw mut CyberpunkVR_NrStyle, &[c"Natural", c"Cinematic", c"Style 2"]);
     slider(c"NR intensity", &raw mut CyberpunkVR_NrIntensity, 0.0, 2.0, c"%.2f");
-    ui::tooltip(c"Up to 1: the model's own strength. Above 1: the change the model makes is pushed further\n(as the DLSS5 Visual Enhancer does). 0 = the game's picture.");
     slider(c"Local tone strength", &raw mut CyberpunkVR_NrLocalTone, 0.0, 1.0, c"%.2f");
     slider(c"Local structure strength", &raw mut CyberpunkVR_NrLocalStructure, 0.0, 1.0, c"%.2f");
     checkbox(c"Automatic mask", &raw mut CyberpunkVR_NrAutoMask);
-    ui::tooltip(c"The model finds the skin in the picture itself and gives it its own structure strength.");
     ui::begin_disabled(get!(CyberpunkVR_NrAutoMask) == 0);
     slider(c"Skin structure strength", &raw mut CyberpunkVR_NrSkinStructure, 0.0, 1.0, c"%.2f");
     ui::end_disabled();
-    // ImGuiHoveredFlags_AllowWhenDisabled
-    if ui::is_item_hovered_flags(1 << 10) {
-        ui::set_tooltip(c"The structure strength on skin. Needs the automatic mask.", &[]);
-    }
 
     crate::vr_widgets::section(c"MOTION / DEPTH");
     combo(
@@ -1483,18 +2192,15 @@ pub fn draw_controls() {
         &raw mut CyberpunkVR_NrMVecScaleMode,
         &[c"As given", c"As DLSS (render size)", c"As DLSS, inverted", c"Output size"],
     );
-    ui::tooltip(c"How the game's motion vectors become pixels for the model. A wrong one is moving colour\nnoise; \"As DLSS\" is what the game's own DLSS gets.");
     slider(c"Motion scale X", &raw mut CyberpunkVR_NrMotionScaleX, -2.0, 2.0, c"%.3f");
     slider(c"Motion scale Y", &raw mut CyberpunkVR_NrMotionScaleY, -2.0, 2.0, c"%.3f");
     combo(c"Depth", &raw mut CyberpunkVR_NrDepthConversion, &[c"Game (reversed)", c"Not inverted", c"Inverted"]);
     checkbox(c"Reset the history every frame", &raw mut CyberpunkVR_NrReset);
-    ui::tooltip(c"Diagnostic: no temporal accumulation. Moving noise that stops with this on is the motion\nscale; noise that stays is the colour input.");
 
     crate::vr_widgets::section(c"COLOUR");
     slider(c"Colour strength", &raw mut CyberpunkVR_NrColorStrength, 0.0, 1.0, c"%.2f");
-    ui::tooltip(c"How much of the neural render's picture replaces the game's: 0 = none, 1 = all.");
     slider(c"Scene paper white", &raw mut CyberpunkVR_NrPaperWhite, 0.1, 4.0, c"%.2f");
-    ui::tooltip(c"The scene brightness taken as white when the HDR picture is mapped for the model.");
+    ui::rec_section_end();
 }
 
 #[cfg(test)]

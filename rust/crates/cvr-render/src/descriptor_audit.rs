@@ -157,6 +157,18 @@ pub(crate) fn tracking_call(which: u32, value: u64) -> bool {
     // SAFETY: the .cpp's tracking object.
     rt().is_some_and(|r| unsafe { crate::descriptor_store::cvr_ds_tracking(r.tracking, which, value) })
 }
+/// Fast inline mutation-scope entry/exit avoiding FFI dispatch through `cvr_ds_tracking` on hot
+/// `CopyDescriptors` / `CreateConstantBufferView` calls when borrowed-range tracking is not ready.
+#[inline]
+pub(crate) fn mutation_begin_fast() -> bool {
+    tracking().is_some_and(|t| t.ready() && t.mutation_begin())
+}
+#[inline]
+pub(crate) fn mutation_end_fast() {
+    if let Some(t) = tracking() {
+        t.mutation_end();
+    }
+}
 
 // ---- the metadata lock (recursive, as the .cpp's critical section)
 struct Lock(UnsafeCell<CRITICAL_SECTION>);
@@ -236,6 +248,11 @@ impl Drop for Profile {
 }
 
 /// native_probe::ObserveBindings.
+/// Fast inline gate for `CreateConstantBufferView` so normal gameplay skips `cvr_sda_audit_write`.
+#[inline]
+pub(crate) fn cbv_write_active() -> bool {
+    observe_bindings() || tracking().is_some_and(|t| t.pins.load(Relaxed) != 0)
+}
 pub(crate) fn observe_bindings() -> bool {
     rt().is_some_and(|r| (r.observe_bindings)())
 }

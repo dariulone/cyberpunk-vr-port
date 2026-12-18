@@ -104,6 +104,13 @@ pub(super) struct Card {
     pub on: bool,
     pub go: Option<Act>,
 }
+/// A pinned tab button above a panel's scroll list (primary top bar or secondary sub-tab bar).
+pub(super) struct Tab {
+    pub key: String,
+    pub label: String,
+    pub active: bool,
+    pub go: Act,
+}
 /// One key of a row of keys (Row::keys): its text, its width in key units (1 = a letter), what pressing it does.
 pub(super) struct Key {
     pub label: String,
@@ -114,6 +121,8 @@ pub(super) struct Key {
 pub(super) struct Row {
     pub key: String,
     pub label: String,
+    /// Optional hover hint displayed in the footer bar on tabbed pages.
+    pub tip: Option<String>,
     /// A row of keys side by side (a keyboard's line), each pressed on its own.
     pub keys: Option<Vec<Key>>,
     pub detail: Option<String>,
@@ -160,6 +169,7 @@ pub(super) struct FootButton {
     pub go: Option<Act>,
 }
 pub(super) type Rows = Rc<dyn Fn(&mut Lobby) -> Vec<Row>>;
+pub(super) type Tabs = Rc<dyn Fn(&mut Lobby) -> Vec<Tab>>;
 /// A page's heading read at each build (the texts in the game's language): title, subtitle, code and its back button.
 #[derive(Default)]
 pub(super) struct Heading {
@@ -174,6 +184,12 @@ pub(super) struct Page {
     pub code: Option<String>,
     pub logo: bool,
     pub rows: Rows,
+    /// Optional pinned primary top tab bar (above the scroll view).
+    pub tabs: Option<Tabs>,
+    /// Optional pinned secondary sub-tab bar (below primary tabs, above the scroll view).
+    pub sub_tabs: Option<Tabs>,
+    /// Optional per-tab scroll key so switching tabs resets/restores each tab's own scroll offset.
+    pub scroll_key: Option<Rc<dyn Fn(&Lobby) -> String>>,
     pub footer: Option<Rc<dyn Fn(&mut Lobby) -> Vec<FootButton>>>,
     pub on_back: Option<Rc<dyn Fn(&mut Lobby)>>,
     pub update: Option<Rc<dyn Fn(&mut Lobby, f64) -> bool>>,
@@ -189,6 +205,9 @@ impl Page {
             code: Some(code.into()),
             logo: false,
             rows: Rc::new(rows),
+            tabs: None,
+            sub_tabs: None,
+            scroll_key: None,
             footer: None,
             on_back: None,
             update: None,
@@ -211,6 +230,8 @@ pub(super) type PageRef = Rc<Page>;
 pub(super) struct Layout {
     cw: f64,
     ch: f64,
+    glass_y: f64,
+    glass_h: f64,
     row_x: f64,
     row_w: f64,
     row_top: f64,
@@ -224,7 +245,7 @@ pub(super) struct Layout {
 fn layout(cw: f64, ch: f64, row_w: f64) -> Layout {
     let (row_x, row_top, foot_y) = (130.0, 360.0, ch - 230.0);
     let slider_w = 820f64.min(((row_w - 360.0) / 2.0).floor());
-    Layout { cw, ch, row_x, row_w, row_top, foot_y, list_w: row_w + 40.0, list_h: foot_y - 40.0 - row_top, slider_w, slider_x: row_w - 360.0 - slider_w, clear_x: None }
+    Layout { cw, ch, glass_y: PAD, glass_h: ch - 2.0 * PAD, row_x, row_w, row_top, foot_y, list_w: row_w + 40.0, list_h: foot_y - 40.0 - row_top, slider_w, slider_x: row_w - 360.0 - slider_w, clear_x: None }
 }
 fn panel_layout() -> Layout {
     layout(CW, CH, CW - 260.0)
@@ -233,6 +254,30 @@ fn window_layout() -> Layout {
     let mut w = layout(3190.0, 2900.0, 1650.0);
     w.clear_x = Some(w.row_x + w.list_w + 60.0);
     w
+}
+/// Full-width landscape settings window drawn inside the 3190x2900 window canvas (centered 3050x2040 glass frame).
+fn wide_window_layout() -> Layout {
+    let (cw, ch) = (3190.0, 2900.0);
+    let (glass_y, glass_h) = (430.0, 2040.0);
+    let (row_x, row_w) = (130.0, cw - 260.0);
+    let row_top = glass_y + 300.0;
+    let foot_y = glass_y + glass_h - 150.0;
+    let slider_w = 880.0;
+    Layout {
+        cw,
+        ch,
+        glass_y,
+        glass_h,
+        row_x,
+        row_w,
+        row_top,
+        foot_y,
+        list_w: row_w + 40.0,
+        list_h: foot_y - 36.0 - row_top,
+        slider_w,
+        slider_x: row_w - 380.0 - slider_w,
+        clear_x: None,
+    }
 }
 #[derive(Clone, Copy, Default)]
 pub(super) struct Frame {
@@ -266,6 +311,9 @@ struct Look {
     has_go: bool,
     header: bool,
     button: bool,
+    tab: bool,
+    tab_active: bool,
+    tab_sub: bool,
     cards: Option<Vec<CardLook>>,
     /// A row of keys: each key's field and text.
     keys: Vec<(Handle, Handle)>,
@@ -322,6 +370,12 @@ pub(super) struct Panel {
     looks: HashMap<String, Look>,
     pub view: Option<View>,
     built_page: Option<PageRef>,
+    built_scroll_key: Option<String>,
+    scroll_by_key: HashMap<String, f64>,
+    tabs_act: HashMap<String, Act>,
+    tab_keys: Vec<String>,
+    tip_text: Handle,
+    tip_max_chars: usize,
     footer: HashMap<String, FootButton>,
     rows_cache: Vec<Rc<Row>>,
     hover: Option<Hit>,
@@ -591,6 +645,35 @@ fn restyle(look: Option<&Look>, part: Option<&str>) {
         ink::tint(&look.line, if hot { RED } else { RED_DIM });
         return;
     }
+    if look.tab {
+        let hot = part.is_some();
+        let accent = if look.tab_sub { RED } else { CYAN };
+        if look.tab_active {
+            ink::tint(&look.field, accent);
+            ink::opacity(&look.field, if hot { 0.36 } else if look.tab_sub { 0.30 } else { 0.22 });
+            for w in &look.frame {
+                ink::tint(w, if hot { WHITE } else { accent });
+                ink::visible(w, true);
+            }
+            if !look.line.is_null() {
+                ink::tint(&look.line, accent);
+                ink::opacity(&look.line, 1.0);
+            }
+            ink::tint(&look.label, WHITE);
+        } else {
+            ink::tint(&look.field, if hot { RED_DIM } else { GLASS });
+            ink::opacity(&look.field, if hot { 0.92 } else if look.tab_sub { 0.45 } else { 0.55 });
+            for w in &look.frame {
+                ink::tint(w, if hot { RED } else { RED_DIM });
+                ink::visible(w, true);
+            }
+            if !look.line.is_null() {
+                ink::opacity(&look.line, 0.0);
+            }
+            ink::tint(&look.label, if hot { WHITE } else { TEXT });
+        }
+        return;
+    }
     if look.button {
         let hot = part.is_some();
         ink::tint(&look.field, if hot { RED } else { RED_DIM });
@@ -775,7 +858,7 @@ fn draw_row(p: &mut Panel, c: &Handle, row: &Row, hit_y: f64) {
             show_slider(&look, &l, sl, sl.value);
             hit(p, row_x + slider_x - 40.0, hit_y, slider_w + 80.0, ROW_H, &id, "slider", true);
         } else if row.left.is_some() || row.right.is_some() {
-            let (aw, vw) = (150.0, 640.0);
+            let (aw, vw) = (150.0, if row_w >= 2600.0 { 840.0 } else { 640.0 });
             let vx = row_w - aw * 2.0 - vw;
             look.label = ink::text(c, 60.0, 0.0, vx - 80.0, ROW_H, &row.label, ink::fit(&row.label, vx - 80.0, 66.0, 46.0), TEXT, "left", false, None);
             for (i, side) in ["left", "right"].iter().enumerate() {
@@ -869,7 +952,7 @@ fn update_ripple(p: &mut Panel, time: f64) {
     ink::opacity(&r.host, (1.0 - t).powi(2));
 }
 fn build_glass(layer: &Handle, l: &Layout) {
-    let (x0, y0, w0, h0) = (PAD, PAD, l.cw - 2.0 * PAD, l.ch - 2.0 * PAD);
+    let (x0, y0, w0, h0) = (PAD, l.glass_y, l.cw - 2.0 * PAD, l.glass_h);
     let step = 2.0;
     let field = |x: f64, y: f64, w: f64, h: f64| {
         let cx = l.clear_x.unwrap_or(x + w);
@@ -895,10 +978,37 @@ fn build_glass(layer: &Handle, l: &Layout) {
     ink::rect(layer, x0 + CUT + 40.0, y0 - 5.0, 460.0, 12.0, RED, 1.0);
     ink::rect(layer, x0 + w0 - CUT - 500.0, y0 + h0 - 7.0, 460.0, 12.0, RED, 1.0);
 }
-/// build: the page drawn into the panel -- the head (the logo or the title), the rows in the scroll view, the back
-/// button below a pushed page, the footer's glyph buttons.
+fn update_tip(p: &Panel) {
+    if p.tip_text.is_null() {
+        return;
+    }
+    let tip = p
+        .hover
+        .as_ref()
+        .and_then(|hv| row_by_key(p, &hv.row))
+        .and_then(|r| r.tip.clone())
+        .unwrap_or_default();
+    if tip.is_empty() {
+        ink::set_text(&p.tip_text, "");
+        return;
+    }
+    let flat: String = tip.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut lines = super::menu_settings::wrap(&flat, p.tip_max_chars.max(24));
+    if lines.len() > 2 {
+        lines.truncate(2);
+        if let Some(last) = lines.last_mut() {
+            last.push_str(" …");
+        }
+    }
+    ink::set_text(&p.tip_text, &lines.join("\n"));
+}
+/// build: the page drawn into the panel -- the head (the logo or the title), optional pinned top tabs & sub-tabs,
+/// the rows in the scroll view, the back button, optional hover hint box, and the footer's glyph buttons.
 fn build(l: &mut Lobby, pr: &PanelRef) {
     let page = pr.borrow().page();
+    let tabs: Vec<Tab> = page.tabs.as_ref().map(|f| f(l)).unwrap_or_default();
+    let sub_tabs: Vec<Tab> = page.sub_tabs.as_ref().map(|f| f(l)).unwrap_or_default();
+    let cur_scroll_key: Option<String> = page.scroll_key.as_ref().map(|f| f(l));
     let rows: Vec<Rc<Row>> = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (page.rows)(l))) {
         Ok(r) => r.into_iter().map(Rc::new).collect(),
         Err(_) => {
@@ -923,6 +1033,10 @@ fn build(l: &mut Lobby, pr: &PanelRef) {
     ink::remove_all(&layer);
     p.hits.clear();
     p.looks.clear();
+    p.tabs_act.clear();
+    p.tab_keys.clear();
+    p.tip_text = Handle::null();
+    let has_tabs = !tabs.is_empty();
     if page.logo {
         let part = match ink::language().as_str() {
             "kr-kr" => "cp_logo_kr",
@@ -931,21 +1045,113 @@ fn build(l: &mut Lobby, pr: &PanelRef) {
             _ => "cp_logo",
         };
         ink::image(&layer, lay.row_x - 10.0, HEAD_Y + 30.0, LOGO_W, LOGO_H, LOGO_ATLAS, part, RED, 1.0);
+        ink::text(&layer, lay.row_x, HEAD_Y + 30.0, lay.row_w, 70.0, heading.code.as_deref().unwrap_or("VR//LOBBY"), 40.0, DIM, "right", false, None);
+        ink::rect(&layer, lay.row_x, HEAD_Y + HEAD_H + 10.0, lay.row_w, 4.0, RED, 0.8);
+    } else if has_tabs {
+        let gy = lay.glass_y;
+        ink::text(&layer, lay.row_x, gy + 26.0, lay.row_w - 440.0, 84.0, heading.title.as_deref().unwrap_or(""), 74.0, WHITE, "left", false, None);
+        ink::text(&layer, lay.row_x, gy + 36.0, lay.row_w, 64.0, heading.code.as_deref().unwrap_or("VR//LOBBY"), 40.0, DIM, "right", false, None);
+        ink::rect(&layer, lay.row_x, gy + 120.0, lay.row_w, 4.0, RED, 0.8);
     } else {
         ink::text(&layer, lay.row_x, HEAD_Y + 30.0, lay.row_w, 150.0, heading.title.as_deref().unwrap_or(""), 118.0, WHITE, "left", false, None);
         if let Some(st) = &heading.subtitle {
             ink::text(&layer, lay.row_x, HEAD_Y + 150.0, lay.row_w, 90.0, st, 58.0, TEXT, "left", true, None);
         }
+        ink::text(&layer, lay.row_x, HEAD_Y + 30.0, lay.row_w, 70.0, heading.code.as_deref().unwrap_or("VR//LOBBY"), 40.0, DIM, "right", false, None);
+        ink::rect(&layer, lay.row_x, HEAD_Y + HEAD_H + 10.0, lay.row_w, 4.0, RED, 0.8);
     }
-    ink::text(&layer, lay.row_x, HEAD_Y + 30.0, lay.row_w, 70.0, heading.code.as_deref().unwrap_or("VR//LOBBY"), 40.0, DIM, "right", false, None);
-    ink::rect(&layer, lay.row_x, HEAD_Y + HEAD_H + 10.0, lay.row_w, 4.0, RED, 0.8);
+
+    // Pinned primary top tab strip (single weighted row: first tab VR, then game settings tabs).
+    let mut list_top = lay.row_top;
+    if has_tabs {
+        let gy = lay.glass_y;
+        let (tab_y, tab_h, gap) = (gy + 138.0, 88.0, 12.0);
+        let n = tabs.len();
+        let uppers: Vec<String> = tabs.iter().map(|t| t.label.to_uppercase()).collect();
+        let weights: Vec<f64> = uppers.iter().map(|s| (s.chars().count() as f64).clamp(4.0, 22.0) + 4.0).collect();
+        let w_sum: f64 = weights.iter().sum::<f64>().max(1.0);
+        let avail_w = lay.row_w - gap * (n.saturating_sub(1) as f64);
+        let mut tx = lay.row_x;
+        for (i, tab) in tabs.into_iter().enumerate() {
+            let tw = if i + 1 == n {
+                (lay.row_x + lay.row_w - tx).max(80.0)
+            } else {
+                (avail_w * (weights[i] / w_sum)).floor().max(80.0)
+            };
+            let key = format!("__tab:{}", tab.key);
+            let mut look = Look { key: key.clone(), tab: true, tab_active: tab.active, tab_sub: false, ..Default::default() };
+            look.field = ink::rect(&layer, tx, tab_y, tw, tab_h, GLASS, 0.55);
+            look.frame = ink::cut_frame(&layer, tx, tab_y, tw, tab_h, 18.0, if tab.active { CYAN } else { RED_DIM }, 1.0, if tab.active { 3.0 } else { 2.0 });
+            look.line = ink::rect(&layer, tx + 16.0, tab_y + tab_h - 6.0, (tw - 32.0).max(16.0), 6.0, CYAN, if tab.active { 1.0 } else { 0.0 });
+            let fs = ink::fit(&uppers[i], tw - 20.0, 46.0, 26.0);
+            look.label = ink::text(&layer, tx + 10.0, tab_y, tw - 20.0, tab_h, &uppers[i], fs, if tab.active { WHITE } else { TEXT }, "centre", false, None);
+            hit(&mut p, tx, tab_y, tw, tab_h, &key, "main", false);
+            let part = p.hover.as_ref().filter(|h| h.row == key).map(|_| "main");
+            restyle(Some(&look), part);
+            p.looks.insert(key.clone(), look);
+            p.tabs_act.insert(key.clone(), tab.go);
+            p.tab_keys.push(key);
+            tx += tw + gap;
+        }
+        list_top = tab_y + tab_h + 18.0;
+
+        // Optional pinned secondary sub-tab bar (2 rows × 5 columns for the 10 VR settings tabs).
+        if !sub_tabs.is_empty() {
+            const SUB_COLS: usize = 5;
+            let (sub_y0, sub_h, sub_gap, sub_row_gap) = (tab_y + tab_h + 14.0, 68.0, 12.0, 10.0);
+            let sn = sub_tabs.len();
+            let rows_n = sn.div_ceil(SUB_COLS);
+            for (i, tab) in sub_tabs.into_iter().enumerate() {
+                let r = i / SUB_COLS;
+                let c = i % SUB_COLS;
+                let row_len = (sn - r * SUB_COLS).min(SUB_COLS);
+                let tw = ((lay.row_w - sub_gap * (row_len.saturating_sub(1) as f64)) / row_len as f64).floor();
+                let sx = lay.row_x + c as f64 * (tw + sub_gap);
+                let sy = sub_y0 + r as f64 * (sub_h + sub_row_gap);
+                let key = format!("__sub:{}", tab.key);
+                let upper = tab.label.to_uppercase();
+                let mut look = Look { key: key.clone(), tab: true, tab_active: tab.active, tab_sub: true, ..Default::default() };
+                look.field = ink::rect(&layer, sx, sy, tw, sub_h, GLASS, 0.45);
+                look.frame = ink::cut_frame(&layer, sx, sy, tw, sub_h, 14.0, if tab.active { RED } else { RED_DIM }, 1.0, if tab.active { 3.0 } else { 2.0 });
+                look.line = ink::rect(&layer, sx + 16.0, sy + sub_h - 5.0, (tw - 32.0).max(16.0), 5.0, RED, if tab.active { 1.0 } else { 0.0 });
+                let fs = ink::fit(&upper, tw - 24.0, 42.0, 28.0);
+                look.label = ink::text(&layer, sx + 10.0, sy, tw - 20.0, sub_h, &upper, fs, if tab.active { WHITE } else { TEXT }, "centre", false, None);
+                hit(&mut p, sx, sy, tw, sub_h, &key, "main", false);
+                let part = p.hover.as_ref().filter(|h| h.row == key).map(|_| "main");
+                restyle(Some(&look), part);
+                p.looks.insert(key.clone(), look);
+                p.tabs_act.insert(key.clone(), tab.go);
+                p.tab_keys.push(key);
+            }
+            list_top = sub_y0 + rows_n as f64 * sub_h + rows_n.saturating_sub(1) as f64 * sub_row_gap + 18.0;
+        }
+    }
+
     let same = p.built_page.as_ref().is_some_and(|b| Rc::ptr_eq(b, &page));
-    let keep = match (&p.view, same) {
-        (Some(v), true) => v.offset,
-        _ => page.scroll.get(),
+    if same {
+        let prev_off = p.view.as_ref().map(|v| v.offset);
+        if let (Some(off), Some(prev_k)) = (prev_off, p.built_scroll_key.clone()) {
+            p.scroll_by_key.insert(prev_k, off);
+        }
+    } else {
+        p.scroll_by_key.clear();
+    }
+    let keep = if same && cur_scroll_key.is_some() {
+        if p.built_scroll_key == cur_scroll_key {
+            p.view.as_ref().map_or(0.0, |v| v.offset)
+        } else {
+            cur_scroll_key.as_ref().and_then(|k| p.scroll_by_key.get(k).copied()).unwrap_or(0.0)
+        }
+    } else {
+        match (&p.view, same) {
+            (Some(v), true) => v.offset,
+            _ => page.scroll.get(),
+        }
     };
     p.built_page = Some(page.clone());
-    let mut v = View::new(&layer, lay.row_x, lay.row_top, lay.row_x, lay.row_top, lay.list_w, lay.list_h, Style { track: RED_DIM, thumb: RED, held: WHITE });
+    p.built_scroll_key = cur_scroll_key;
+    let list_h = (lay.foot_y - 36.0 - list_top).max(200.0);
+    let mut v = View::new(&layer, lay.row_x, list_top, lay.row_x, list_top, lay.list_w, list_h, Style { track: RED_DIM, thumb: RED, held: WHITE });
     for row in &rows {
         v.add(row_height(row) + ROW_GAP);
     }
@@ -955,11 +1161,12 @@ fn build(l: &mut Lobby, pr: &PanelRef) {
         v.update(0.0, rows.len(), &mut |i, c, y| draw_row(pp, c, &rows[i], y));
     }
     p.view = Some(v);
+    let back_w = if has_tabs { 480.0 } else { 620.0 };
     if p.index > 1 {
         let mut look = Look { key: "__back".into(), button: true, ..Default::default() };
-        look.field = ink::rect(&layer, lay.row_x, lay.foot_y, 620.0, FOOT_H, RED_DIM, 0.8);
-        look.label = ink::text(&layer, lay.row_x, lay.foot_y, 620.0, FOOT_H, &format!("< {back}"), 72.0, WHITE, "centre", false, None);
-        hit(&mut p, lay.row_x, lay.foot_y, 620.0, FOOT_H, "__back", "main", false);
+        look.field = ink::rect(&layer, lay.row_x, lay.foot_y, back_w, FOOT_H, RED_DIM, 0.8);
+        look.label = ink::text(&layer, lay.row_x, lay.foot_y, back_w, FOOT_H, &format!("< {back}"), 72.0, WHITE, "centre", false, None);
+        hit(&mut p, lay.row_x, lay.foot_y, back_w, FOOT_H, "__back", "main", false);
         let part = p.hover.as_ref().filter(|h| h.row == "__back").map(|_| "main");
         restyle(Some(&look), part);
         p.looks.insert("__back".into(), look);
@@ -981,6 +1188,16 @@ fn build(l: &mut Lobby, pr: &PanelRef) {
         p.footer.insert(key, b);
         fx -= 30.0;
     }
+    if has_tabs {
+        let tip_x = lay.row_x + if p.index > 1 { back_w + 28.0 } else { 0.0 };
+        let tip_w = (fx - tip_x - 10.0).max(0.0);
+        if tip_w >= 420.0 {
+            ink::rect(&layer, tip_x, lay.foot_y, tip_w, FOOT_H, GLASS, 0.45);
+            ink::cut_frame(&layer, tip_x, lay.foot_y, tip_w, FOOT_H, 20.0, RED_DIM, 0.85, 2.0);
+            p.tip_max_chars = ((tip_w - 48.0) / (36.0 * 0.56)).floor().max(28.0) as usize;
+            p.tip_text = ink::text(&layer, tip_x + 24.0, lay.foot_y + 10.0, tip_w - 48.0, FOOT_H - 20.0, "", 36.0, TEXT, "left", true, None);
+        }
+    }
     if p.builds == 1 {
         static REPORTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if REPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
@@ -989,6 +1206,7 @@ fn build(l: &mut Lobby, pr: &PanelRef) {
         }
     }
     p.rows_cache = rows;
+    update_tip(&p);
     p.dirty = false;
 }
 fn hit_at(p: &Panel, x: f64, y: f64) -> Option<Hit> {
@@ -1009,22 +1227,38 @@ fn hit_at(p: &Panel, x: f64, y: f64) -> Option<Hit> {
     }
     None
 }
-/// The "lobby" development command: the top page's row `key` pressed as a hand presses it (its go, hand 1); false when
-/// the top page has no such row or it is disabled.
+/// The "lobby" development command: the top page's tab/sub-tab/row `key` pressed as a hand presses it (hand 1).
 pub(super) fn dev_press(l: &mut Lobby, key: &str) -> bool {
     let Some(pr) = l.holo.stack.last().cloned() else { return false };
+    if key == "__back" {
+        back(l);
+        return true;
+    }
+    let tab_act = pr.borrow().tabs_act.get(key).cloned();
+    if let Some(go) = tab_act {
+        go(l, 1);
+        dirty_all(&l.holo);
+        return true;
+    }
     let Some(row) = row_by_key(&pr.borrow(), key) else { return false };
     if row.disabled {
         return false;
     }
-    let Some(go) = row.go.clone() else { return false };
+    let Some(go) = row.go.clone().or_else(|| row.right.clone()) else { return false };
     go(l, 1);
     dirty_all(&l.holo);
     true
 }
-/// The keys of the top page's rows (the "lobby" command's answer when the key is not there).
+/// The keys of the top page's tabs and rows (the "lobby" command's answer when the key is not there).
 pub(super) fn dev_rows(l: &Lobby) -> Vec<String> {
-    l.holo.stack.last().map(|pr| pr.borrow().rows_cache.iter().map(|r| r.key.clone()).collect()).unwrap_or_default()
+    l.holo
+        .stack
+        .last()
+        .map(|pr| {
+            let p = pr.borrow();
+            p.tab_keys.iter().cloned().chain(p.rows_cache.iter().map(|r| r.key.clone())).collect()
+        })
+        .unwrap_or_default()
 }
 fn row_by_key(p: &Panel, key: &str) -> Option<Rc<Row>> {
     p.rows_cache.iter().find(|r| r.key == key).cloned()
@@ -1274,7 +1508,7 @@ fn glass_scale(w: &Panel, k: f64) -> (f64, f64) {
     let l = w.lay();
     let pl = panel_layout();
     let sx = (w.panel_w * (pl.cw - 2.0 * PAD) / pl.cw) / (w.frame.w * (l.cw - 2.0 * PAD) / l.cw);
-    let sy = (w.panel_h * (pl.ch - 2.0 * PAD) / pl.ch) / (w.frame.h * (l.ch - 2.0 * PAD) / l.ch);
+    let sy = (w.panel_h * pl.glass_h / pl.ch) / (w.frame.h * l.glass_h / l.ch);
     (sx + (1.0 - sx) * k, sy + (1.0 - sy) * k)
 }
 fn spawn_window(h: &Holo, page: PageRef, from: Frame) -> PanelRef {
@@ -1286,6 +1520,30 @@ fn spawn_window(h: &Holo, page: PageRef, from: Frame) -> PanelRef {
     Rc::new(RefCell::new(Panel {
         window: true,
         l: Some(window_layout()),
+        pages: vec![page.clone()],
+        page: Some(page),
+        alpha: 1.0,
+        alpha_target: 1.0,
+        dirty: true,
+        opening: true,
+        panel_w: from.w,
+        panel_h: from.h,
+        to,
+        from: fr,
+        frame: fr,
+        s: Surface { id, ..Default::default() },
+        ..Default::default()
+    }))
+}
+fn spawn_wide_window(h: &Holo, page: PageRef, from: Frame) -> PanelRef {
+    let a = h.anchor.unwrap_or(Anchor { pos: [0.0; 3], yaw: 0.0 });
+    let ws = h.spec.and_then(|s| s.window).unwrap_or(WindowSpec { bearing: 0.0, dist: 1.42, height: 1.55, size: [2.2, 2.0] });
+    let to = frame_on_at(a, 0.0, 1.55, ws.size[0], ws.size[1], 1.42);
+    let fr = Frame { c: from.c, r: from.r, u: from.u, w: to.w, h: to.h };
+    let id = sp::spawn(WINDOW_ENT, fr.c, quad_pose(fr.r, fr.u), TAG);
+    Rc::new(RefCell::new(Panel {
+        window: true,
+        l: Some(wide_window_layout()),
         pages: vec![page.clone()],
         page: Some(page),
         alpha: 1.0,
@@ -1397,6 +1655,12 @@ fn press(l: &mut Lobby, pr: &PanelRef, hh: Option<Hit>, hand: usize) {
     }
     if hh.row == "__back" {
         back(l);
+        return;
+    }
+    let tab_act = pr.borrow().tabs_act.get(&hh.row).cloned();
+    if let Some(go) = tab_act {
+        go(l, hand + 1);
+        dirty_all(&l.holo);
         return;
     }
     let button = pr.borrow().footer.get(&hh.row).and_then(|b| b.go.clone());
@@ -1619,6 +1883,7 @@ fn pointers(l: &mut Lobby) {
             if let Some(n) = &hh {
                 restyle(p.looks.get(&n.row), Some(&n.part));
             }
+            update_tip(&p);
         }
     }
     let time = l.holo.time;
@@ -1759,6 +2024,20 @@ pub(super) fn window(l: &mut Lobby, page: PageRef) -> bool {
     page.scroll.set(0.0);
     let from = top.borrow().frame;
     let w = spawn_window(&l.holo, page, from);
+    l.holo.stack.push(w);
+    retarget(&mut l.holo);
+    l.sound.menu("open");
+    true
+}
+/// Full-width centered landscape window grown out of the top panel (used for top-tabbed Settings).
+pub(super) fn wide_window(l: &mut Lobby, page: PageRef) -> bool {
+    let Some(top) = l.holo.stack.last().cloned() else { return false };
+    if l.holo.anchor.is_none() || l.holo.spec.and_then(|s| s.window).is_none() || top.borrow().window {
+        return false;
+    }
+    page.scroll.set(0.0);
+    let from = top.borrow().frame;
+    let w = spawn_wide_window(&l.holo, page, from);
     l.holo.stack.push(w);
     retarget(&mut l.holo);
     l.sound.menu("open");

@@ -23,6 +23,28 @@ use cvr_input::wheel_hold::WheelHold;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+static VR_ADS_SMART_AIM: AtomicBool = AtomicBool::new(false);
+static ROAD_WARRIOR_VEHICLE_DODGE: AtomicBool = AtomicBool::new(false);
+static PERK_LT_SUPPRESS: AtomicBool = AtomicBool::new(false);
+static PERK_LT_FORCE: AtomicBool = AtomicBool::new(false);
+
+/// Allow physical VR-ADS (raising a Smart weapon to eye / two-handing) to assert virtual LT (`AimingState`)
+/// so `Targeting Prism` multi-target ADS bonuses activate naturally without forcing LT on non-Smart Focus weapons.
+pub fn set_vr_ads_smart_aim(on: bool) {
+    VR_ADS_SMART_AIM.store(on, Ordering::Relaxed);
+}
+
+/// Enable Kerenzikov/vehicle-dodge trigger on right-stick-up when `Road Warrior` perk is owned and armed in vehicle.
+pub fn set_road_warrior_vehicle_dodge(on: bool) {
+    ROAD_WARRIOR_VEHICLE_DODGE.store(on, Ordering::Relaxed);
+}
+
+/// Allow VR perks (`Focus` on LT / `Deep Breath`) to explicitly suppress or assert virtual LT cleanly.
+pub fn set_perk_lt_override(suppress: bool, force: bool) {
+    PERK_LT_SUPPRESS.store(suppress, Ordering::Relaxed);
+    PERK_LT_FORCE.store(force, Ordering::Relaxed);
+}
+
 /// VRControllerState (include/Runtimes/OpenXRManager.hpp), field for field; InputServices.cpp checks the layout.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -301,6 +323,24 @@ fn apply_stick_deadzone(v: f32, dz: f32) -> f32 {
     s * (a - dz) / (1.0 - dz)
 }
 
+/// 2D radial deadzone for on-foot locomotion so the left thumbstick keeps its full 360° analog direction instead of
+/// snapping an entire ±7°–10° rear cone onto exact `(0, -1)` (the `strafeYaw = ±180°` branch cut in Cyberpunk's
+/// `player_locomotion.animgraph`).
+fn radial_locomotion_stick(raw_x: f32, raw_y: f32, deadzone_setting: f32, full_input_setting: f32, analog: bool) -> (f32, f32) {
+    if !raw_x.is_finite() || !raw_y.is_finite() {
+        return (0.0, 0.0);
+    }
+    let dz = if analog { cvr_input::stick::deadzone(deadzone_setting) } else { 0.12 };
+    let full = if analog { full_input_setting } else { 1.0 };
+    let r = raw_x.hypot(raw_y);
+    if !r.is_finite() || r <= dz {
+        return (0.0, 0.0);
+    }
+    let span = (full - dz).max(1e-4);
+    let mag = ((r - dz) / span).clamp(0.0, 1.0);
+    (raw_x / r * mag, raw_y / r * mag)
+}
+
 /// Down and up of one extended key in one call: the game consumes raw input per frame.
 unsafe fn send_key(vk: u16) {
     const INPUT_KEYBOARD: u32 = 1;
@@ -355,6 +395,10 @@ pub static LEFT_WEAPON_REVISION: AtomicU64 = AtomicU64::new(0);
 /// THE GUN IS OUT OF THE HAND (cvr-ffi gun_flight.rs, 2026-11-30): let go and flying, lying or carried home -- the
 /// right trigger presses nothing.
 pub static WEAPON_LOOSE: AtomicBool = AtomicBool::new(false);
+/// True while Q306's `Items.BlackwallForce` is active on the player (Issue #523): Blackwall is unleashed via
+/// `RemoteTakedownLayer` (`Interactions.SomiTakedown` -> `RangedAttack` = RT), so RT must pass through cleanly even
+/// if `WeaponRight` is temporarily unequipped during `WoundedSoldier` carry or another gate tried to swallow RT.
+pub static BLACKWALL_FORCE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Entity pointer of the currently loose `WeaponObject` (0 when none or after visual flight has been handed off to
 /// an independent holster copy), so drawing a secondary pistol while a thrown rifle flies immediately restores full
 /// weapon state on the newly drawn pistol.
@@ -469,6 +513,7 @@ struct Merge {
     btn_request: ScannerRequest,
     right_grip_why: i32,
     x_was_down: bool,
+    y_was_down: bool,
     r3_was_down: bool,
     rt_was_down: bool,
     up_until: u64,
@@ -512,6 +557,8 @@ struct Merge {
     last_reset_count: [u64; 2],
     was_in_scene_or_workspot: bool,
     scene_exit_jump_suppress_until: u64,
+    menu_back_was_down: bool,
+    menu_back_suppress_until_release: bool,
 }
 static MERGE: LazyLock<Mutex<Merge>> = LazyLock::new(|| Mutex::new(Merge { clicks_seen: -1, right_grip_why: -1, ..Merge::default() }));
 
@@ -634,10 +681,21 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     // The bounded test triggers, the same way (the left in bits 0-7, the right in bits 8-15).
     let test = CyberpunkVR_TestPadTriggers.load(Ordering::Relaxed);
     if test != 0 {
-        let remaining = ((test >> 32) as u32).wrapping_sub(GetTickCount()) as i32;
+        let deadline = (test >> 32) as u32;
+        let remaining = deadline.wrapping_sub(GetTickCount()) as i32;
         if remaining > 0 && remaining <= 10000 {
-            vr.left_trigger = vr.left_trigger.max((test & 0xFF) as f32 / 255.0);
-            vr.right_trigger = vr.right_trigger.max(((test >> 8) & 0xFF) as f32 / 255.0);
+            let t_lt = (test & 0xFF) as f32 / 255.0;
+            let t_rt = ((test >> 8) & 0xFF) as f32 / 255.0;
+            vr.left_trigger = vr.left_trigger.max(t_lt);
+            vr.right_trigger = vr.right_trigger.max(t_rt);
+            // Also drive physical `finger_pull` tokens so `weapon_trigger.poll()` fires firearms in automated tests.
+            let token = u64::from(deadline).max(1);
+            if t_lt >= 0.55 && vr.finger_pull[0] == 0 {
+                vr.finger_pull[0] = token;
+            }
+            if t_rt >= 0.55 && vr.finger_pull[1] == 0 {
+                vr.finger_pull[1] = token;
+            }
         }
     }
     // PSVR2: the Sense controller's Create button, tap = Start, hold = Back.
@@ -707,9 +765,26 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let hand_input = physical;
     let menu_capture = cvr_cpp_vrmenu_captures_buttons();
     let map_sticks = super::vr_menu::map_stick_capture();
+    let menu_scroll = menu_capture && !map_sticks && super::vr_menu::menu_scroll_capture();
+    let b_down_now = (vr.buttons & 0x2000) != 0;
+    if menu_capture {
+        if b_down_now && !m.menu_back_was_down {
+            super::vr_menu::note_menu_back_pressed();
+            m.menu_back_suppress_until_release = true;
+        }
+    } else if !b_down_now {
+        m.menu_back_suppress_until_release = false;
+    }
+    m.menu_back_was_down = b_down_now;
+    let suppress_b_after_menu = !menu_capture && m.menu_back_suppress_until_release;
+    if suppress_b_after_menu {
+        vr.buttons &= !0x2000;
+        physical.buttons &= !0x2000;
+    }
     if map_sticks {
         super::vr_menu::publish_map_sticks([vr.left_thumb_x, vr.left_thumb_y, vr.right_thumb_x, vr.right_thumb_y]);
         super::vr_menu::publish_map_grips([vr.left_grip, vr.right_grip]);
+        super::vr_menu::publish_menu_scroll_y(0.0);
         vr.left_thumb_x = 0.0;
         vr.left_thumb_y = 0.0;
         vr.right_thumb_x = 0.0;
@@ -718,6 +793,12 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         physical.left_thumb_y = 0.0;
         physical.right_thumb_x = 0.0;
         physical.right_thumb_y = 0.0;
+    } else if menu_scroll {
+        super::vr_menu::publish_menu_scroll_y(vr.right_thumb_y);
+        vr.right_thumb_y = 0.0;
+        physical.right_thumb_y = 0.0;
+    } else {
+        super::vr_menu::publish_menu_scroll_y(0.0);
     }
     if menu_capture {
         vr.buttons &= 0x00FF;
@@ -728,10 +809,15 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         physical.right_grip = 0.0;
     }
     let menu_mask = |st: &mut XState| {
+        if suppress_b_after_menu {
+            st.pad.buttons &= !0x2000;
+        }
         if map_sticks {
             st.pad.thumb_lx = 0;
             st.pad.thumb_ly = 0;
             st.pad.thumb_rx = 0;
+            st.pad.thumb_ry = 0;
+        } else if menu_scroll {
             st.pad.thumb_ry = 0;
         }
         if !menu_capture {
@@ -899,6 +985,21 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     if !lt_claimed_by_lighter && lt > st.pad.left_trigger {
         st.pad.left_trigger = lt;
     }
+    let blackwall_force_active = BLACKWALL_FORCE_ACTIVE.load(Ordering::Relaxed);
+    if (VR_ADS_SMART_AIM.load(Ordering::Relaxed) || PERK_LT_FORCE.load(Ordering::Relaxed))
+        && !blackwall_force_active
+        && gameplay_screen
+        && g_hasWeaponEquipped
+        && !g_isInVehicle
+        && !device_takeover
+        && !menu_capture
+        && !ui_popup_open
+    {
+        st.pad.left_trigger = 255;
+    }
+    if PERK_LT_SUPPRESS.load(Ordering::Relaxed) && gameplay_screen && g_hasWeaponEquipped && !g_isInVehicle && !device_takeover {
+        st.pad.left_trigger = 0;
+    }
     if tick() < CyberpunkVR_LeftTriggerBlockUntil {
         st.pad.left_trigger = 0;
     }
@@ -911,6 +1012,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let wire_owns_grip = physical_cyberware && cyberware_kind == 3 && !on_ladder;
     let scanner_vision = cvr_input_scanner_vision();
     let scanner_active = scanner_vision == 1 && menu_mode == 0;
+    let scanner_steals_rt = scanner_active && CyberpunkVR_ScannerTriggerTag != 0 && !g_isInVehicle;
     let firearm_trigger = g_VRBind == 4
         && gameplay_screen
         && !ui_popup_open
@@ -918,8 +1020,9 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         && !menu_capture
         && !device_takeover
         && !in_braindance
-        && !scanner_active
+        && !scanner_steals_rt
         && !bd_active
+        && !blackwall_force_active
         && g_hasWeaponEquipped
         && (1..=4).contains(&CyberpunkVR_WeaponClass)
         && cyberware_kind != 4
@@ -950,7 +1053,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     // gesture's request check releases a press the game did not take; in a device takeover (the q303 SniperNest) the
     // Vision state is not trusted to report the device's scanner, so only a second press or leaving the takeover ends it.
     {
-        let eligible = CyberpunkVR_ScannerButtonToggle != 0 && gameplay_screen && !ui_popup_open && !g_isInVehicle && menu_mode == 0
+        let eligible = CyberpunkVR_ScannerButtonToggle != 0 && gameplay_screen && !ui_popup_open && menu_mode == 0
             && !cvr_cpp_lobby_world_shown();
         let lb = vr.buttons & LEFT_SHOULDER != 0;
         if !eligible || device_takeover != m.was_takeover {
@@ -974,7 +1077,9 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         }
     }
 
-    // ---- THE SCANNER, WORKED WITH THE HAND THAT RAISED IT
+    // ---- THE SCANNER CONTROLS (RT stays free to shoot unless legacy CyberpunkVR_ScannerTriggerTag=1):
+    // Default (ScannerTriggerTag == 0): X = upload quickhack, R3 = tag target (native Tag_Button), Y = switch tab.
+    // Legacy (ScannerTriggerTag != 0):  X = upload quickhack, RT = tag target (swallows fire), R3 = switch tab.
     let (scan_dpad_up, scan_dpad_down, scan_apply, scan_tag, scan_tab);
     {
         let now = tick();
@@ -985,27 +1090,43 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
                 m.apply_until = now + pulse_ms;
             }
             m.x_was_down = x_down;
-            if CyberpunkVR_ScannerTriggerTag != 0 {
+            let r3_down = vr.buttons & 0x0080 != 0;
+            let y_down = vr.buttons & 0x8000 != 0;
+            if CyberpunkVR_ScannerTriggerTag != 0 && !g_isInVehicle {
                 let rt_down = if m.rt_was_down { vr.right_trigger > 0.35 } else { vr.right_trigger > 0.65 };
                 if rt_down && !m.rt_was_down {
                     m.tag_until = now + pulse_ms;
                 }
                 m.rt_was_down = rt_down;
+                if CyberpunkVR_ScannerStickTab != 0 {
+                    if r3_down && !m.r3_was_down {
+                        m.tab_until = now + pulse_ms;
+                    }
+                    m.r3_was_down = r3_down;
+                } else {
+                    m.r3_was_down = false;
+                }
+                m.y_was_down = false;
             } else {
                 m.rt_was_down = false;
-            }
-            if CyberpunkVR_ScannerStickTab != 0 {
-                let r3_down = vr.buttons & 0x0080 != 0;
+                // R3 click tags the scanned target (native Tag_Button); Y switches the scanner tab.
                 if r3_down && !m.r3_was_down {
-                    m.tab_until = now + pulse_ms;
+                    m.tag_until = now + pulse_ms;
                 }
                 m.r3_was_down = r3_down;
-            } else {
-                m.r3_was_down = false;
+                if CyberpunkVR_ScannerStickTab != 0 {
+                    if y_down && !m.y_was_down {
+                        m.tab_until = now + pulse_ms;
+                    }
+                    m.y_was_down = y_down;
+                } else {
+                    m.y_was_down = false;
+                }
             }
-            st.pad.buttons &= !(0x4000 | 0x8000);
+            st.pad.buttons &= !(0x4000 | 0x8000 | 0x0080);
         } else {
             m.x_was_down = false;
+            m.y_was_down = false;
             m.r3_was_down = false;
             m.rt_was_down = false;
         }
@@ -1084,7 +1205,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         vr.buttons & 0x8000 != 0
     };
     cvr_cpp_xr_set_shared_slot(K_LEFT_SECONDARY_BTN, if left_sec_down { 1.0 } else { 0.0 });
-    cvr_cpp_xr_set_shared_slot(K_RIGHT_STICK_CLICK, if vr.buttons & 0x0080 != 0 { 1.0 } else { 0.0 });
+    cvr_cpp_xr_set_shared_slot(K_RIGHT_STICK_CLICK, if !scanner_active && vr.buttons & 0x0080 != 0 { 1.0 } else { 0.0 });
     cvr_cpp_xr_set_shared_slot(K_DEBUG_LOG, if cvr_cpp_verbose_log() != 0 { 1.0 } else { 0.0 });
     // Melee RT IMPULSE: a frame countdown the CET mod raises on a detected VR swing.
     let melee_impulse = cvr_cpp_xr_get_shared_slot(29);
@@ -1096,26 +1217,45 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     }
     // THE PORT'S OWN SAY OVER THE TRIGGER: 1 swallow, 2 press fully (e.g. thumb-cocked Revolver SA hair-trigger).
     let trg_mode = cvr_cpp_xr_get_shared_slot(K_TRIGGER_OVERRIDE);
-    if trg_mode > 1.5 {
-        st.pad.right_trigger = 255;
-    } else if trg_mode > 0.5 {
-        st.pad.right_trigger = 0;
-    }
-    if CyberpunkVR_CarryLeft != 0 || WEAPON_LOOSE.load(Ordering::Relaxed) {
-        st.pad.right_trigger = 0;
-    }
-    // Melee / arm-cyberware (kinds 1..=3, 5) keep RT live so holding & releasing RT drives MeleeHold ->
-    // MeleeChargedHold -> MeleeLeap (Flash and Thunderclap / Relic leaps), while the melee PSM hooks in
-    // cvr-ffi/src/mechanics/melee.rs and melee_throw.rs block all flat-screen RT attacks (Issue #397).
-    // Empty-hand RT (below) stays zeroed as a finger gesture; Projectile Launcher (kind 4) keeps LT->RT.
-    if cyberware_kind == 4 && gameplay_screen && !g_isInVehicle && !device_takeover {
-        st.pad.right_trigger = float_to_byte(vr.left_trigger);
-        st.pad.left_trigger = 0;
-    } else if g_VRBind == 4 && gameplay_screen && !g_isInVehicle && !g_hasWeaponEquipped && !device_takeover {
-        st.pad.right_trigger = 0; // empty-hand RT is a finger gesture
-    }
-    if scanner_active && CyberpunkVR_ScannerTriggerTag != 0 {
-        st.pad.right_trigger = 0;
+    let blackwall_rt_bypass = blackwall_force_active
+        && gameplay_screen
+        && !ui_popup_open
+        && !g_isInVehicle
+        && !menu_capture
+        && !device_takeover
+        && !in_braindance
+        && !bd_active;
+    if blackwall_rt_bypass {
+        // Issue #523 (Q306 Songbird carry): `Items.BlackwallForce` activates via `RemoteTakedownLayer`
+        // (`Interactions.SomiTakedown` -> `RangedAttack` = RT). Pass RT straight through and never suppress it via
+        // empty-hand gesture gate (`!g_hasWeaponEquipped`), `SetVRTriggerMode(1)`, `CarryLeft`, `WEAPON_LOOSE`,
+        // stale `cyberware_kind == 4`, or scanner trigger tag.
+        let bw_rt = blackwall_force_right_trigger(vr.right_trigger, physical.right_trigger, left_handed);
+        if bw_rt > st.pad.right_trigger {
+            st.pad.right_trigger = bw_rt;
+        }
+    } else {
+        if trg_mode > 1.5 {
+            st.pad.right_trigger = 255;
+        } else if trg_mode > 0.5 {
+            st.pad.right_trigger = 0;
+        }
+        if CyberpunkVR_CarryLeft != 0 || WEAPON_LOOSE.load(Ordering::Relaxed) {
+            st.pad.right_trigger = 0;
+        }
+        // Melee / arm-cyberware (kinds 1..=3, 5) keep RT live so holding & releasing RT drives MeleeHold ->
+        // MeleeChargedHold -> MeleeLeap (Flash and Thunderclap / Relic leaps), while the melee PSM hooks in
+        // cvr-ffi/src/mechanics/melee.rs and melee_throw.rs block all flat-screen RT attacks (Issue #397).
+        // Empty-hand RT (below) stays zeroed as a finger gesture; Projectile Launcher (kind 4) keeps LT->RT.
+        if cyberware_kind == 4 && gameplay_screen && !g_isInVehicle && !device_takeover {
+            st.pad.right_trigger = float_to_byte(vr.left_trigger);
+            st.pad.left_trigger = 0;
+        } else if g_VRBind == 4 && gameplay_screen && !g_isInVehicle && !g_hasWeaponEquipped && !device_takeover {
+            st.pad.right_trigger = 0; // empty-hand RT is a finger gesture
+        }
+        if scanner_active && CyberpunkVR_ScannerTriggerTag != 0 && !g_isInVehicle {
+            st.pad.right_trigger = 0;
+        }
     }
 
     // DUAL WIELDING: each hand owns its own independent VR rising-edge break buffer (`DUAL_FINGER_ACTION[0..2]`)
@@ -1125,6 +1265,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         && gameplay_screen
         && !ui_popup_open
         && !g_isInVehicle
+        && !blackwall_force_active
         && g_hasWeaponEquipped
         && !menu_capture
         && !scanner_active;
@@ -1186,39 +1327,15 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         cvr_cpp_xr_set_shared_slot(K_DUAL_WIELD_ACTIVE, v);
     }
 
-    // Left stick = locomotion.
+    // Left stick = pure locomotion (never hijacked by scanner quickhack navigation, which previously zeroed only `ly`
+    // and let `MoveTiers` amplify residual radial `lx` into full-speed sideways strafing!).
     let analog_movement = use_analog_movement(lc.movement_speed_mode, g_isInVehicle);
     let full = full_input(lc.max_input_threshold);
-    let scanner_ly = apply_stick_deadzone(vr.left_thumb_y, 0.12);
-    let mut lx = if analog_movement { analog_axis(vr.left_thumb_x, lc.left_stick_deadzone, full) } else { apply_stick_deadzone(vr.left_thumb_x, 0.12) };
-    let mut ly = if analog_movement { analog_axis(vr.left_thumb_y, lc.left_stick_deadzone, full) } else { scanner_ly };
-    // THE HACK LIST ON THE LEFT STICK, UP AND DOWN, TO THE STOP (a key, edge-triggered with a re-arm).
-    if scanner_active && CyberpunkVR_ScannerFaceNav != 0 && CyberpunkVR_ScannerStickNav != 0 && !g_isInVehicle && menu_mode == 0 {
-        let mut nav_fire = CyberpunkVR_ScannerStickNavFire;
-        if !(nav_fire > 0.05) || nav_fire > 1.0 {
-            nav_fire = 0.90;
-        }
-        let mut nav_rearm = CyberpunkVR_ScannerStickNavRearm;
-        if !(nav_rearm >= 0.0) || nav_rearm >= nav_fire {
-            nav_rearm = nav_fire * 0.55;
-        }
-        let mut nav_dir = 0;
-        if scanner_ly > nav_fire {
-            nav_dir = 1;
-        } else if scanner_ly < -nav_fire {
-            nav_dir = -1;
-        }
-        if scanner_ly.abs() < nav_rearm {
-            m.nav_armed_dir = 0;
-        }
-        if nav_dir != 0 && nav_dir != m.nav_armed_dir {
-            m.nav_armed_dir = nav_dir;
-            send_list_key(nav_dir > 0);
-        }
-        if nav_dir != 0 {
-            ly = 0.0;
-        }
-    }
+    let (mut lx, mut ly) = if !g_isInVehicle {
+        radial_locomotion_stick(vr.left_thumb_x, vr.left_thumb_y, lc.left_stick_deadzone, full, analog_movement)
+    } else {
+        (apply_stick_deadzone(vr.left_thumb_x, 0.12), apply_stick_deadzone(vr.left_thumb_y, 0.12))
+    };
     let ly_detent = if ly == 0.0 {
         0.0
     } else if analog_movement {
@@ -1324,7 +1441,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     // button no Touch controller produces in a vehicle. So in a car D-pad left IS the radio; with a gun out in the
     // driver seat RB is the shot, and the D-pad is still taken from the paint with nothing pressed for it. Passenger
     // window combat keeps the game's own buttons. With a list open (the radio's own) D-pad left is the list's volume.
-    if gameplay_screen && mounted && vehicle_state != 2 && !ui_popup_open && st.pad.buttons & DPAD_LEFT != 0 {
+    if gameplay_screen && mounted && vehicle_state != 2 && !ui_popup_open && !scanner_active && st.pad.buttons & DPAD_LEFT != 0 {
         st.pad.buttons &= !DPAD_LEFT;
         if !veh_gun_mode {
             st.pad.buttons |= RIGHT_SHOULDER;
@@ -1467,13 +1584,14 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     if !sh_dev.is_null() && core::ptr::read_volatile((sh_dev as *const u32).add(K_DEVICE_SCREEN_OPEN)) != 0 {
         device_screen = true;
     }
-    // THE SCANNER'S ZOOM TAKES THE RIGHT STICK, before the crouch, the dash, the pitch and the snap turn.
+    // THE SCANNER'S ZOOM (LT + Right Stick Y) AND QUICKHACK LIST NAV (Right Stick Y without LT).
+    // Right Stick Y is otherwise idle in scanner (crouch/dash are disabled and pitch is off), keeping Left Stick 100% pure locomotion!
     {
         let now = tick();
         let lt_down = if m.lt_zoom_was { vr.left_trigger > 0.35 } else { vr.left_trigger > 0.60 };
         m.lt_zoom_was = lt_down;
-        let armed = scanner_active && CyberpunkVR_ScannerZoom != 0 && lt_down && !g_isInVehicle && menu_mode == 0;
-        if armed {
+        let zoom_armed = scanner_active && CyberpunkVR_ScannerZoom != 0 && lt_down && menu_mode == 0;
+        if zoom_armed {
             let mut th = CyberpunkVR_ScannerZoomStick;
             if !(th > 0.05) || th > 1.0 {
                 th = 0.50;
@@ -1487,11 +1605,44 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
             } else {
                 m.next_step_ms = 0;
             }
+            m.nav_armed_dir = 0;
             rx = 0.0;
             ry = 0.0;
             snap_stick_x = 0.0; // the scanner's zoom owns the raw snap travel too
         } else {
             m.next_step_ms = 0;
+            if scanner_active && CyberpunkVR_ScannerFaceNav != 0 && CyberpunkVR_ScannerStickNav != 0 && menu_mode == 0 {
+                let mut nav_fire = CyberpunkVR_ScannerStickNavFire;
+                if !(nav_fire > 0.05) || nav_fire > 1.0 {
+                    nav_fire = 0.70;
+                }
+                let mut nav_rearm = CyberpunkVR_ScannerStickNavRearm;
+                if !(nav_rearm >= 0.0) || nav_rearm >= nav_fire {
+                    nav_rearm = nav_fire * 0.55;
+                }
+                let dominant_y = legacy_ry.abs() >= legacy_rx.abs() * 1.15;
+                let nav_dir = if dominant_y && legacy_ry > nav_fire {
+                    1
+                } else if dominant_y && legacy_ry < -nav_fire {
+                    -1
+                } else {
+                    0
+                };
+                if legacy_ry.abs() < nav_rearm {
+                    m.nav_armed_dir = 0;
+                }
+                if nav_dir != 0 && nav_dir != m.nav_armed_dir {
+                    m.nav_armed_dir = nav_dir;
+                    send_list_key(nav_dir > 0);
+                }
+                if nav_dir != 0 {
+                    rx = 0.0;
+                    ry = 0.0;
+                    snap_stick_x = 0.0;
+                }
+            } else {
+                m.nav_armed_dir = 0;
+            }
         }
     }
     let device_cam = cvr_cpp_device_cam_active();
@@ -1514,7 +1665,8 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     // DASH on the right stick fully up, edge-triggered with a re-arm.
     let dash_pulse;
     {
-        let allow_dash = CyberpunkVR_DashStickUp != 0 && !in_water && !scanner_active && !device_screen && !device_cam && !g_isInVehicle && menu_mode == 0;
+        let vehicle_dodge_ok = g_isInVehicle && g_hasWeaponEquipped && ROAD_WARRIOR_VEHICLE_DODGE.load(Ordering::Relaxed);
+        let allow_dash = CyberpunkVR_DashStickUp != 0 && !in_water && !scanner_active && !device_screen && !device_cam && (!g_isInVehicle || vehicle_dodge_ok) && menu_mode == 0;
         if allow_dash {
             let now = tick();
             if full_up {
@@ -1609,10 +1761,10 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         }
         m.a_was = a_down;
     }
-    // X GETS YOU OUT OF THE CAR, HELD.
+    // X GETS YOU OUT OF THE CAR, HELD (disabled while scanner is open so Carhacker quickhack upload on X never ejects V).
     {
         let need = if CyberpunkVR_VehicleExitHoldMs > 0 { CyberpunkVR_VehicleExitHoldMs as u64 } else { 400 };
-        if m.exit_hold.update(vehicle_buttons.exit_on_x && gameplay_screen, vr.buttons & 0x4000 != 0, tick(), need) {
+        if m.exit_hold.update(vehicle_buttons.exit_on_x && gameplay_screen && !scanner_active, vr.buttons & 0x4000 != 0, tick(), need) {
             synth |= 0x2000;
         }
     }
@@ -1892,9 +2044,32 @@ pub unsafe extern "C" fn cvr_hook_xinput_install() -> bool {
     false
 }
 
+/// Right-trigger byte passed to `RangedAttack` while Q306's `Items.BlackwallForce` is active (Issue #523).
+/// Right-handed: uses the dominant right trigger (`vr_rt`). Left-handed: Songbird occupies the left shoulder so V's
+/// raised Blackwall hand is visually the right hand; accept either the dominant mirrored trigger (`vr_rt`, physical
+/// left) or the physical right trigger (`physical_rt`).
+#[inline]
+pub(crate) fn blackwall_force_right_trigger(vr_rt: f32, physical_rt: f32, left_handed: bool) -> u8 {
+    let raw = if left_handed { vr_rt.max(physical_rt) } else { vr_rt };
+    float_to_byte(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blackwall_force_rt_passes_right_and_either_hand_when_left_handed() {
+        // Right-handed: follows vr_rt directly; ignores unrelated values.
+        assert_eq!(blackwall_force_right_trigger(0.0, 0.0, false), 0);
+        assert_eq!(blackwall_force_right_trigger(1.0, 0.0, false), 255);
+        assert_eq!(blackwall_force_right_trigger(0.0, 1.0, false), 0);
+        // Left-handed: dominant trigger (vr_rt = physical LT) OR raised right-hand trigger (physical RT) both fire.
+        assert_eq!(blackwall_force_right_trigger(1.0, 0.0, true), 255);
+        assert_eq!(blackwall_force_right_trigger(0.0, 1.0, true), 255);
+        assert_eq!(blackwall_force_right_trigger(0.0, 0.0, true), 0);
+        assert_eq!(blackwall_force_right_trigger(0.5, 0.25, true), float_to_byte(0.5));
+    }
 
     #[test]
     fn grip_analog_publishes_and_bounds_sides() {
@@ -1904,5 +2079,18 @@ mod tests {
         assert_eq!(grip_analog(0), Some(0.82));
         assert_eq!(grip_analog(1), Some(0.31));
         assert_eq!(grip_analog(2), None);
+    }
+
+    #[test]
+    fn radial_locomotion_stick_preserves_angle_without_axial_rear_snap() {
+        assert_eq!(radial_locomotion_stick(0.05, -0.05, 0.15, 0.90, false), (0.0, 0.0));
+        // Slight off-axis backward push (within old 0.12 axial X deadzone) must NOT collapse to lx == 0.0!
+        let (lx, ly) = radial_locomotion_stick(0.06, -0.95, 0.15, 0.90, false);
+        assert!(lx > 0.05, "radial deadzone must keep slight X angle, got ({lx}, {ly})");
+        assert!(ly < -0.80);
+        // Analog mode respects deadzone and full travel radially.
+        assert_eq!(radial_locomotion_stick(0.10, -0.10, 0.15, 0.90, true), (0.0, 0.0));
+        let (ax, ay) = radial_locomotion_stick(0.06, -0.90, 0.15, 0.90, true);
+        assert!(ax > 0.06 && ay < -0.99);
     }
 }

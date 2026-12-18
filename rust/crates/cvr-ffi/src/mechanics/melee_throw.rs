@@ -261,18 +261,10 @@ fn throw_reload_exit(call: &mut Call) {
     let w = machine_weapon(&call.arg_handle(1));
     with(|t| t.hidden.remove(&(w.instance as usize)));
 }
-/// ProjectileLaunchHelper::SpawnProjectile (a scripted static): a pending physical throw launches from its own origin
-/// and direction, tracking its assisted target.
-fn spawn_projectile(call: &mut Call) {
-    let (owner_obj, item) = (call.arg_handle(0), call.arg_handle(3));
-    let (template, appearance) = (call.arg_u64(1), call.arg_u64(2));
-    if !r::is_a(&owner_obj, "PlayerPuppet") || !r::is_a(&item, "WeaponObject") || !enabled() || !pending(&item) {
-        return;
-    }
-    let Some(q) = with(|t| t.request.clone()) else { return };
+fn queue_launch_event(owner_obj: &Handle, item: &Handle, template: u64, appearance: u64, q: &Throw) -> bool {
     let launch = super::lobby_ink::new("gameprojectileSpawnerLaunchEvent");
-    let Some(lp) = rt::field(&launch, "launchParams") else { return };
-    let Some(wp) = r::new_struct("WorldPosition") else { return };
+    let Some(lp) = rt::field(&launch, "launchParams") else { return false };
+    let Some(wp) = r::new_struct("WorldPosition") else { return false };
     // SAFETY: the WorldPosition's three FixedPoint words (17 fractional bits).
     unsafe {
         let bits = r::ptr(&wp) as *mut i32;
@@ -282,7 +274,7 @@ fn spawn_projectile(call: &mut Call) {
     }
     let pos = r::so("IPositionProvider", "CreateStaticPositionProvider", &[A::P(r::ptr(&wp))]);
     let d = v4(q.direction, 0.0);
-    let Some(rot) = rt::static_call("Quaternion", "BuildFromDirectionVector", &[A::P(d.as_ptr().cast())]) else { return };
+    let Some(rot) = rt::static_call("Quaternion", "BuildFromDirectionVector", &[A::P(d.as_ptr().cast())]) else { return false };
     let ori = r::so("IOrientationProvider", "CreateStaticOrientationProvider", &[A::P(rot.as_ptr().cast())]);
     for (f, h) in [("logicalPositionProvider", &pos), ("visualPositionProvider", &pos), ("logicalOrientationProvider", &ori), ("visualOrientationProvider", &ori)] {
         r::set_h(&lp, f, h);
@@ -293,7 +285,7 @@ fn spawn_projectile(call: &mut Call) {
             unsafe { *(x.ptr as *mut u64) = v };
         }
     }
-    super::menu_main::set_handle_prop(&launch, "owner", &owner_obj);
+    super::menu_main::set_handle_prop(&launch, "owner", owner_obj);
     if let Some(pp) = rt::field(&launch, "projectileParams") {
         r::set(&pp, "ignoreMountedVehicleCollision", 1.0);
         if let Some(target) = q.target.as_ref().map(WeakHandle::lock).filter(|h| !h.is_null()) {
@@ -313,8 +305,22 @@ fn spawn_projectile(call: &mut Call) {
             t.by_weapon.insert(wid, copy);
         }
     });
-    rt::call(&item, "QueueEvent", &[A::H(&launch)]);
-    call.set_result_bool(true);
+    rt::call(item, "QueueEvent", &[A::H(&launch)]);
+    true
+}
+
+/// ProjectileLaunchHelper::SpawnProjectile (a scripted static): a pending physical throw launches from its own origin
+/// and direction, tracking its assisted target.
+fn spawn_projectile(call: &mut Call) {
+    let (owner_obj, item) = (call.arg_handle(0), call.arg_handle(3));
+    let (template, appearance) = (call.arg_u64(1), call.arg_u64(2));
+    if !r::is_a(&owner_obj, "PlayerPuppet") || !r::is_a(&item, "WeaponObject") || !enabled() || !pending(&item) {
+        return;
+    }
+    let Some(q) = with(|t| t.request.clone()) else { return };
+    if queue_launch_event(&owner_obj, &item, template, appearance, &q) {
+        call.set_result_bool(true);
+    }
 }
 /// MeleeProjectile.OnProjectileInitialize: the projectile claims its weapon's launched request (within a second).
 fn projectile_init(call: &mut Call) {
@@ -364,17 +370,116 @@ fn physical_launch(call: &mut Call) {
 fn projectile_collision(call: &mut Call) {
     let this = call.this();
     let user = rt::field(&this, "m_user").map(|v| v.handle()).unwrap_or_else(Handle::null);
-    if r::is_a(&user, "PlayerPuppet") {
-        with(|t| {
-            if t.by_projectile.contains_key(&(this.instance as usize)) {
-                t.hits += 1;
-            }
-        });
+    if !r::is_a(&user, "PlayerPuppet") {
+        return;
+    }
+    let weapon = rt::field(&this, "m_weapon").map(|v| v.handle()).unwrap_or_else(Handle::null);
+    let q_dir = with(|t| {
+        if let Some(q) = t.by_projectile.get(&(this.instance as usize)) {
+            t.hits += 1;
+            Some([q.direction[0] as f32, q.direction[1] as f32, q.direction[2] as f32])
+        } else {
+            None
+        }
+    });
+    // Forward real CP2077 `gameprojectileHitEvent` contact directly into our piercing/lodging engine!
+    let ev = call.arg_handle(0);
+    if ev.is_null() {
+        return;
+    }
+    let Some(arr) = rt::field(&ev, "hitInstances") else { return };
+    for inst in r::items(&arr) {
+        if inst.f("isWaterSurfaceImpact").is_some_and(|v| v.bool()) {
+            continue;
+        }
+        let hit_obj = inst.f("hitObject").map(|v| v.handle()).unwrap_or_else(Handle::null);
+        let pos = inst
+            .f("position")
+            .map(|v| {
+                // SAFETY: Vector4 field on gameprojectileHitInstance.
+                let p = unsafe { *(v.ptr as *const [f32; 4]) };
+                [p[0], p[1], p[2]]
+            })
+            .or_else(|| world_pos(&this).map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]))
+            .unwrap_or([0.0; 3]);
+        let fwd = inst
+            .f("forward")
+            .map(|v| {
+                // SAFETY: Vector4 field on gameprojectileHitInstance.
+                let f = unsafe { *(v.ptr as *const [f32; 4]) };
+                [f[0], f[1], f[2]]
+            })
+            .filter(|f| f[0] * f[0] + f[1] * f[1] + f[2] * f[2] > 0.01)
+            .or(q_dir)
+            .or_else(|| {
+                super::belt::m::<[f32; 4]>(&this, "GetWorldForward", &[])
+                    .ok()
+                    .map(|f| [f[0], f[1], f[2]])
+            })
+            .unwrap_or([0.0, 1.0, 0.0]);
+        super::blade::pierce::on_thrown_blade_hit(&user, &this, &weapon, &hit_obj, pos, fwd);
+        break;
     }
 }
 /// (shots launched, hits) -- the self-test's.
 pub(super) fn counts() -> (i32, i32) {
     with(|t| (t.shots, t.hits))
+}
+
+/// Deterministically launch the currently held throwable knife/tanto/axe straight at `target_pos`
+/// using CP2077's exact native `ProjectileLaunchHelper.SpawnProjectile` pipeline (`dev_cmd` testing).
+pub(super) fn dev_launch_at(pl: &Handle, weapon: &Handle, target_pos: V3) -> bool {
+    if pl.is_null() || !throwable(weapon) {
+        return false;
+    }
+    let origin = world_pos(weapon).unwrap_or_else(|| {
+        let p = world_pos(pl).unwrap_or([0.0; 3]);
+        [p[0], p[1], p[2] + 1.38]
+    });
+    let delta = sub(target_pos, origin);
+    if len(delta) < 0.25 {
+        return false;
+    }
+    let dir = norm(delta);
+    let tpl_id = red4ext_abi::tweakdbid::from_name(".projectileTemplateName");
+    let tpl_name = rt::call(weapon, "GetNamePropertyFromWeaponDefinition", &[A::Name(tpl_id)])
+        .map(|o| Val::of(&o).name_hash())
+        .unwrap_or(0);
+    if tpl_name == 0 {
+        return false;
+    }
+    let use_app_id = red4ext_abi::tweakdbid::from_name(".useProjectileAppearance");
+    let use_app = rt::call(weapon, "GetBoolPropertyFromWeaponDefinition", &[A::Name(use_app_id)])
+        .is_some_and(|o| Val::of(&o).bool());
+    let appearance = if use_app {
+        rt::call(weapon, "GetAppearanceNameFromComponent", &[A::Name(CName::hashed("Grip").0)])
+            .map(|o| Val::of(&o).name_hash())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let q = Throw {
+        id: 0,
+        weapon: weapon.instance as usize,
+        origin,
+        direction: dir,
+        stroke: dir,
+        gaze: dir,
+        eye: origin,
+        speed: 26.0,
+        gravity: -0.5,
+        stamp: real_time(),
+        launched: false,
+        claimed: false,
+        target: None,
+    };
+    with(|t| {
+        t.serial += 1;
+        let mut req = q.clone();
+        req.id = t.serial;
+        t.request = Some(req);
+    });
+    queue_launch_event(pl, weapon, tpl_name, appearance, &q)
 }
 #[allow(dead_code)]
 fn unused(_: Value, _: CName) {}

@@ -685,7 +685,11 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
                     overlay_ctx: hud.as_ref().map_or(core::ptr::null(), |p| p as *const crate::hud_frame::XrPlan).cast(),
                 };
                 let copied = cvr_xr::swapchains::cvr_xr_copy_eye(&copy, eye as u32);
-                if copied != cvr_xr::swapchains::EYE_NOT_ACQUIRED {
+                // Per OpenXR spec, xrReleaseSwapchainImage is only valid after xrWaitSwapchainImage succeeded
+                // (EYE_COPIED or post-wait EYE_ACQUIRED_FAILED), NEVER after EYE_NOT_ACQUIRED or EYE_WAIT_PENDING.
+                if copied == cvr_xr::swapchains::EYE_COPIED
+                    || copied == cvr_xr::swapchains::EYE_ACQUIRED_FAILED
+                {
                     acquired_eyes[eye] = true;
                 }
                 if copied != cvr_xr::swapchains::EYE_COPIED {
@@ -765,8 +769,13 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
         c.end.captured_read_fence = submitted.read_fence;
 
         if !copy_ready {
-            // An image released here may hold nothing of this frame: never reuse what is in the swapchains.
+            // An image released here may hold nothing of this frame: never reuse what is in the swapchains,
+            // and if any swapchain image was released on this aborted cycle, invalidate `last_submission` too so
+            // resubmit cannot present a partially updated stereo pair with stale metadata.
             last_copy.valid = false;
+            if acquired_eyes.iter().any(|&a| a) || acquired_depth.iter().any(|&a| a) {
+                (*c.end.last_submission).valid = false;
+            }
             return false;
         }
         c.end.release_ok = submitted.release_ok;

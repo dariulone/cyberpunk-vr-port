@@ -1087,6 +1087,10 @@ pub mod entries {
     fn internal() -> bool {
         cvr_host::probe::internal()
     }
+    #[inline]
+    pub(crate) fn is_capture_enabled() -> bool {
+        capture_enabled()
+    }
     fn capture_enabled() -> bool {
         // SAFETY: the lent exported switch.
         host().is_some_and(|h| unsafe { &*h.capture_enable }.load(Ordering::Relaxed) != 0)
@@ -1124,10 +1128,13 @@ pub mod entries {
     /// RegisteredUploadScope(handle, bytes, source): the registered upload's destination (when capturing), then as above.
     #[no_mangle]
     pub extern "C-unwind" fn cvr_rc2_scope_enter_handle(handle: u32, bytes: u32, source: *const c_void) -> bool {
+        if !capture_enabled() {
+            return false;
+        }
         let destination = match host() {
             // SAFETY: the lent source of the registered uploads.
-            Some(h) if capture_enabled() => unsafe { (h.registered_source)(handle, bytes) },
-            _ => null_mut(),
+            Some(h) => unsafe { (h.registered_source)(handle, bytes) },
+            None => null_mut(),
         };
         cvr_rc2_scope_enter(destination, bytes, source)
     }

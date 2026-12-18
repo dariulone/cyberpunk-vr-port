@@ -185,7 +185,7 @@ pub(super) fn frame_player(s: &Belt) -> Handle {
     s.frame_pl.clone().unwrap_or_else(player)
 }
 pub(super) fn entity_hash(o: &Handle) -> Option<u64> {
-    m::<u64>(o, "GetEntityID", &[]).ok()
+    super::frame_entity_id(o)
 }
 pub(super) fn transactions() -> Handle {
     super::game_system("GetTransactionSystem")
@@ -242,7 +242,7 @@ pub(super) fn now() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 pub(super) fn left_handed() -> bool {
-    native::<bool>("VRLeftHanded", &[]) == Some(true)
+    super::is_left_handed()
 }
 
 // ---------------------------------------------------------------- belt.cfg
@@ -1095,8 +1095,7 @@ pub(super) fn handles(array: *const u8) -> Vec<Handle> {
     }
 }
 fn is_grenade(id: &[u64; 2]) -> bool {
-    let Some(name) = record_name(id[0]) else { return true };
-    let Some(t) = super::weapon::flat_u64(&format!("{name}.itemType")) else { return true };
+    let Some(t) = super::weapon::flat_u64_of(id[0], ".itemType") else { return true };
     record_name(t).is_none_or(|n| n.contains("Gad_Grenade"))
 }
 fn weapon_class(type_name: &str) -> Option<&'static str> {
@@ -2511,6 +2510,10 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         window_action(s, a);
     }
     let res = frame(s, f64::from(dt));
+    let pin = s.grab.pin_pulled();
+    if ARMED_GRENADE_LIVE.load(Ordering::Relaxed) != pin {
+        ARMED_GRENADE_LIVE.store(pin, Ordering::Relaxed);
+    }
     // The frame's player handle is for that frame only (frame_player).
     s.frame_pl = None;
     if let Err(e) = res {
@@ -2521,6 +2524,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
 }
 /// PlayerPuppet.OnDetach: drop all cached garment, prop, grenade and blackboard handles before the old world tears down.
 pub(in crate::mechanics) fn detach() {
+    ARMED_GRENADE_LIVE.store(false, Ordering::Relaxed);
     let mut dropped = None;
     {
         let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
@@ -2585,6 +2589,22 @@ pub(in crate::mechanics) fn is_shell_belt_host(name: &str) -> bool {
 /// Generous reach radius for grabbing shotgun shells from the belt (2.6x standard, min 44 cm).
 pub(in crate::mechanics) fn shell_reach_radius() -> f32 {
     (reach_radius_published() * SHELL_REACH_MUL).max(SHELL_REACH_MIN_M)
+}
+static ARMED_GRENADE_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free check whether the player is currently holding an armed grenade (pin pulled).
+#[inline]
+pub(in crate::mechanics) fn has_armed_grenade() -> bool {
+    ARMED_GRENADE_LIVE.load(Ordering::Relaxed)
+}
+
+/// Live `(hand_side, world_pos, smoothed_vel)` when holding an armed grenade (for #30 Pyromania arc).
+pub(in crate::mechanics) fn armed_grenade_pose() -> Option<(usize, V3, V3)> {
+    if !ARMED_GRENADE_LIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().and_then(|s| s.grab.armed_pose())
 }
 
 // ---------------------------------------------------------------- the CET overlay's window (dev_windows.rs)

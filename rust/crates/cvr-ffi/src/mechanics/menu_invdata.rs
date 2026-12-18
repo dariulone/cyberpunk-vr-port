@@ -33,6 +33,54 @@ fn ts() -> Handle {
 pub(super) fn ui_item(inv: &Handle, id: &Id16) -> Handle {
     rt::call_typed(inv, "GetPlayerItem", &["gameItemID"], &[id.a()]).map(|o| Val::of(&o).handle()).unwrap_or_else(Handle::null)
 }
+/// Like `ui_item`, with a `GetPlayerItemFromAnySource` fallback for installed cyberware abilities (Blood Pump, Optical Camo, PLS)
+/// that may not be indexed in `m_playerItems` when queried from Quick Access.
+pub(super) fn ui_item_or_raw(inv: &Handle, it: &Item) -> Handle {
+    let h = ui_item(inv, &it.id);
+    if !h.is_null() {
+        return h;
+    }
+    let raw = if !it.raw.is_null() {
+        it.raw.clone()
+    } else {
+        it.data.as_ref().map(|d| idh(d, "GetGameItemData")).unwrap_or_else(Handle::null)
+    };
+    if raw.is_null() {
+        Handle::null()
+    } else {
+        o(inv, "GetPlayerItemFromAnySource", &[A::H(&raw)])
+    }
+}
+/// Flat-inventory Quick Access areas mapped to their 2.0/2.51 `EHotkey` names.
+pub(super) fn hotkey_for_area(area_name: &str) -> Option<&'static str> {
+    match area_name {
+        "Consumable" => Some("DPAD_UP"),
+        "QuickSlot" => Some("RB"),
+        _ => None,
+    }
+}
+/// Item types that carry an integer charge count in Quick Access (shown even at 0 while recharging).
+pub(super) fn has_quick_charges(ty: f64) -> bool {
+    ty == ev("gamedataItemType", "Con_Inhaler")
+        || ty == ev("gamedataItemType", "Con_Injector")
+        || ty == ev("gamedataItemType", "Cyb_HealingAbility")
+        || ty == ev("gamedataItemType", "Gad_Grenade")
+        || ty == ev("gamedataItemType", "Cyb_Launcher")
+}
+fn fix_quick_charges(it: &mut Item) {
+    let pl = player();
+    if it.ty == ev("gamedataItemType", "Cyb_HealingAbility") {
+        it.quantity = n(&pl, "GetHealingItemCharges", &[]);
+    } else if it.ty == ev("gamedataItemType", "Cyb_Ability") {
+        it.quantity = 0.0;
+    }
+}
+fn hotkey_current_id(hotkey: &str) -> Option<Id16> {
+    let es = container_get("EquipmentSystem");
+    let id = rt::call(&es, "GetItemIDFromHotkey", &[A::H(&player()), A::N(ev("EHotkey", hotkey))])
+        .map(|o0| Id16::of(&Val::of(&o0)))?;
+    (id.tdbid() != 0 && sb("ItemID", "IsValid", &[id.a()])).then_some(id)
+}
 pub(super) fn area(name: &str) -> f64 {
     ev("gamedataEquipmentArea", name)
 }
@@ -253,7 +301,7 @@ pub(super) fn hotkey_item(ctx: &mut Ctx, ty: f64, d: &Handle) -> Option<Item> {
         rt::static_call("TweakDBInterface", "GetGrenadeRecord", &[A::Name(it.id.tdbid())])
             .map(|r| Val::of(&r).handle())
             .map(|rec| n(&pl, "GetGrenadeCharges", &[A::H(&rec)]))
-    } else if ty == ev("gamedataItemType", "Con_Inhaler") || ty == ev("gamedataItemType", "Con_Injector") {
+    } else if ty == ev("gamedataItemType", "Con_Inhaler") || ty == ev("gamedataItemType", "Con_Injector") || ty == ev("gamedataItemType", "Cyb_HealingAbility") {
         Some(n(&pl, "GetHealingItemCharges", &[]))
     } else if ty == ev("gamedataItemType", "Cyb_Launcher") {
         Some(n(&pl, "GetProjectileLauncherCharges", &[]))
@@ -262,9 +310,10 @@ pub(super) fn hotkey_item(ctx: &mut Ctx, ty: f64, d: &Handle) -> Option<Item> {
     };
     it.quantity = match charges {
         Some(c) => c,
+        None if ty == ev("gamedataItemType", "Cyb_Ability") => 0.0,
         None => n(d, "GetQuantity", &[]),
     };
-    (charges.is_some() || it.quantity > 0.0).then_some(it)
+    (charges.is_some() || ty == ev("gamedataItemType", "Cyb_Ability") || it.quantity > 0.0).then_some(it)
 }
 /// The item equipped in an area's slot from the manager's own per-area cache, made through `item_kept`.
 pub(super) fn equipped_kept(ctx: &mut Ctx, area_name: &str, slot: i32) -> Option<Item> {
@@ -365,7 +414,13 @@ pub(super) fn equipped(ctx: &mut Ctx, area_name: &str, slot: i32) -> Option<Item
         return hit.clone();
     }
     let data = rt::call(&ctx.manager, "GetItemDataEquippedInArea", &[A::N(area(area_name)), A::N(f64::from(slot))]);
-    let it = data.and_then(|d| item(ctx, d));
+    let mut it = data.and_then(|d| item(ctx, d));
+    if hotkey_for_area(area_name).is_some() {
+        if let Some(i) = it.as_mut() {
+            fix_quick_charges(i);
+            i.equipped = true;
+        }
+    }
     ctx.equipped_cache.insert(key, it.clone());
     it
 }
@@ -436,7 +491,39 @@ pub(super) fn area_items(ctx: &mut Ctx, area_name: &str) -> Vec<Item> {
         return c.clone();
     }
     let mut out = Vec::new();
-    if let Some(arr) = rt::call_typed(&ctx.manager, "GetPlayerInventoryData", &["gamedataEquipmentArea"], &[A::N(area(area_name)), A::B(false), A::D]) {
+    if let Some(hk) = hotkey_for_area(area_name) {
+        // Flat Inventory (inventoryItemMode.script:1062-1104): walk Hotkey.GetScope(hotkey) by gamedataItemType so
+        // installed cyberware (Blood Pump, Optical Camo, CWMask, Projectile Launch System) appears alongside
+        // consumables/grenades, while uninstalled cyberware implants are filtered out via ItemTypeMustBeEquipped.
+        let kinds: Vec<f64> = rt::static_call("Hotkey", "GetScope", &[A::N(ev("EHotkey", hk))])
+            .map(|s0| items(&Val::of(&s0)).iter().filter_map(|k| k.num()).collect())
+            .unwrap_or_default();
+        let mut scan = HotkeyScan::start(kinds.clone());
+        scan.step(None);
+        let cur_id = hotkey_current_id(hk);
+        let es = container_get("EquipmentSystem");
+        let pl = player();
+        let mut seen = HashSet::new();
+        for kind in kinds {
+            let must_eq = sb("Hotkey", "ItemTypeMustBeEquipped", &[A::N(kind)]);
+            for (_, w) in scan.hits.iter().filter(|(ty, _)| *ty == kind) {
+                let d = w.lock();
+                if d.is_null() {
+                    continue;
+                }
+                let id = id16(&d, "GetID", &[]);
+                if must_eq && !b(&es, "IsEquipped", &[A::H(&pl), id.a()]) {
+                    continue;
+                }
+                let Some(mut it) = hotkey_item(ctx, kind, &d) else { continue };
+                fix_quick_charges(&mut it);
+                it.equipped = cur_id.is_some_and(|c| c == it.id);
+                if seen.insert(it.key.clone()) {
+                    out.push(it);
+                }
+            }
+        }
+    } else if let Some(arr) = rt::call_typed(&ctx.manager, "GetPlayerInventoryData", &["gamedataEquipmentArea"], &[A::N(area(area_name)), A::B(false), A::D]) {
         for v in items(&Val::of(&arr)) {
             if let Some(it) = own(&v).and_then(|d| item(ctx, d)) {
                 out.push(it);
@@ -471,7 +558,7 @@ pub(super) fn can_change(ctx: &mut Ctx, area_name: &str, slot: i32) -> bool {
             return false;
         }
     }
-    !(area_name != "Weapon" && area_name != "Outfit" && equipped(ctx, "Outfit", 0).is_some())
+    !(CLOTHES.contains(&area_name) && area_name != "Outfit" && equipped(ctx, "Outfit", 0).is_some())
 }
 fn loadout_item(ctx: &Ctx, id: &Id16) -> Option<Item> {
     rt::call(&ctx.manager, "GetItemDataFromIDInLoadout", &[id.a()]).and_then(|d| item(ctx, d))
@@ -479,6 +566,14 @@ fn loadout_item(ctx: &Ctx, id: &Id16) -> Option<Item> {
 pub(super) fn equip(ctx: &mut Ctx, area_name: &str, slot: i32, id: &Id16) -> bool {
     if !owned_item(id) || !can_change(ctx, area_name, slot) {
         return false;
+    }
+    if let Some(hk) = hotkey_for_area(area_name) {
+        let pl = player();
+        let r = so("HotkeyAssignmentRequest", "Construct", &[id.a(), A::N(ev("EHotkey", hk)), A::H(&pl), A::N(ev("EHotkeyRequestType", "Assign"))]);
+        if r.is_null() || !b(&r, "IsValid", &[]) {
+            return false;
+        }
+        return rt::call(&container_get("EquipmentSystem"), "QueueRequest", &[A::H(&r)]).is_some();
     }
     let Some(it) = loadout_item(ctx, id) else { return false };
     if it.area != area(area_name) || !it.allowed {
@@ -495,6 +590,10 @@ pub(super) fn equip(ctx: &mut Ctx, area_name: &str, slot: i32, id: &Id16) -> boo
 pub(super) fn unequip(ctx: &mut Ctx, area_name: &str, slot: i32) -> bool {
     if equipped(ctx, area_name, slot).is_none() || !can_change(ctx, area_name, slot) {
         return false;
+    }
+    if let Some(hk) = hotkey_for_area(area_name) {
+        let pd = o(&container_get("EquipmentSystem"), "GetPlayerData", &[A::H(&player())]);
+        return !pd.is_null() && rt::call(&pd, "ClearItemFromHotkey", &[A::N(ev("EHotkey", hk))]).is_some();
     }
     rt::call(&ctx.manager, "UnequipItem", &[A::N(area(area_name)), A::N(f64::from(slot)), A::B(false)]);
     true
@@ -567,6 +666,9 @@ pub(super) fn signature_job() -> Factory {
                 }
                 for a in CLOTHES {
                     values.push(equip_key(&pd, a, 0));
+                }
+                for hk in ["DPAD_UP", "RB"] {
+                    values.push(hotkey_current_id(hk).map_or_else(String::new, |id| key_of(&id)));
                 }
                 let list = item_list().into_iter().map(|h| WeakHandle::from_handle(&h)).collect();
                 let inv_w = WeakHandle::from_handle(&ui_inventory());
@@ -776,7 +878,7 @@ pub(super) fn actions(id: &Id16, ui_hint: &Handle) -> Actions {
     }
     let blocked = b(&raw, "HasTag", &[A::Name(cname("UnequipBlocked"))]);
     let es = so("EquipmentSystem", "GetInstance", &[A::H(&pl)]);
-    let equipped = b(&es, "IsEquipped", &[A::H(&pl), id.a()]);
+    let equipped = b(&es, "IsEquipped", &[A::H(&pl), id.a()]) || b(&es, "IsItemInHotkey", &[A::H(&pl), id.a()]);
     let favorite = is_favorite(id);
     let bb = o(&pl, "GetPlayerStateMachineBlackboard", &[]);
     let in_car = (|| -> Result<i32, String> {
@@ -950,7 +1052,11 @@ pub(super) fn wd_outfits() -> (bool, Vec<Outfit>) {
             // SAFETY: a CName element.
             let name = unsafe { *(v.ptr as *const u64) };
             let eq = rt::call_typed(&s, "IsEquipped", &["CName"], &[A::Name(name)]).is_some_and(|o| Val::of(&o).bool());
-            list.push(Outfit { name, label: v.text(), equipped: eq });
+            let mut label = v.text();
+            if label.trim().is_empty() {
+                label = format!("{} #{name:016X}", super::menu_locale::tr("Комплект", "Outfit"));
+            }
+            list.push(Outfit { name, label, equipped: eq });
         }
     }
     (b(&s, "IsActive", &[]), list)
@@ -970,24 +1076,28 @@ pub(super) fn wd_delete(name: u64) -> bool {
     let s = outfits();
     !s.is_null() && b(&s, "DeleteOutfit", &[A::Name(name)])
 }
-fn string_to_name(t: &str) -> u64 {
-    let a = Arg::new(t);
-    rt::global_call("StringToName", &[a.a()]).map_or(cname(t), |o| unsafe { *(o.as_ptr() as *const u64) })
-}
-pub(super) fn wd_save() -> bool {
+pub(super) fn wd_save(target: Option<u64>) -> Option<u64> {
     let s = outfits();
-    if s.is_null() || !b(&s, "IsActive", &[]) {
-        return false;
+    if s.is_null() || !b(&s, "IsActive", &[]) || b(&s, "IsBlocked", &[]) {
+        return None;
     }
-    let mut base = wd_text("UI-Inventory-Labels-Outfit");
-    if base.is_empty() {
-        base = "Outfit".into();
-    }
-    let mut i = 1;
-    while b(&s, "HasOutfit", &[A::Name(string_to_name(&format!("{base} {i}")))]) {
-        i += 1;
-    }
-    b(&s, "SaveOutfit", &[A::Name(string_to_name(&format!("{base} {i}"))), A::B(false)])
+    let name = if let Some(name) = target {
+        // SaveOutfit can recreate deleted outfits even with overwrite enabled.
+        if !b(&s, "HasOutfit", &[A::Name(name)]) {
+            return None;
+        }
+        name
+    } else {
+        let base = super::menu_locale::tr("Комплект", "Outfit");
+        let label = (1..=u32::MAX).map(|i| format!("{base} {i}")).find(|t| !b(&s, "HasOutfit", &[A::Name(cname(t))]))?;
+        let text = std::ffi::CString::new(label.as_str()).ok()?;
+        let registered = red4ext_abi::cname::CName::add(&text);
+        if registered.text() != label {
+            return None;
+        }
+        registered.0
+    };
+    b(&s, "SaveOutfit", &[A::Name(name), A::B(target.is_some())]).then_some(name)
 }
 const SOURCES: [(f64, &str); 3] = [(1.0, "UI-EquipmentEx-WardrobeItemSource-InventoryAndStash"), (2.0, "UI-EquipmentEx-WardrobeItemSource-InventoryOnly"), (0.0, "UI-EquipmentEx-WardrobeItemSource-WardrobeStore")];
 fn source_index(v: &Handle) -> usize {

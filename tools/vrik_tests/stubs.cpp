@@ -790,6 +790,7 @@ bool cvr_xr_body_tracking_frame(cvr::body::TrackingFrame* out) { return cvr_cpp_
 bool cvr_xr_acquire_camera_pose_frame(OpenXRHeadPose* head,cvr::roomscale::Vec2* consumed,uint64_t* sequence) {
     return cvr_cpp_xr_acquire_camera_pose_frame(head,consumed,sequence);
 }
+bool cvr_xr_recenter_pending() { return false; }
 bool cvr_xr_locate_head_pose_at(int64_t time,OpenXRHeadPose* out) { return cvr_cpp_xr_locate_head_pose_at(time,out); }
 bool cvr_xr_get_head_pose(OpenXRHeadPose* out) { return cvr_cpp_xr_get_head_pose(out); }
 void cvr_xr_store_render_eye_pose(int eye,const OpenXRHeadPose* pose,uint32_t seq) { cvr_cpp_xr_store_render_eye_pose(eye,pose,seq); }

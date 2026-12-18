@@ -12,9 +12,18 @@ use super::menu_ink as k;
 use crate::script_call::Value;
 use red4ext_abi::handle::{Handle, WeakHandle};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 static MENU: Mutex<Option<Menu>> = Mutex::new(None);
+static MENU_OPEN_FLAG: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn is_open() -> bool {
+    MENU_OPEN_FLAG.load(Ordering::Relaxed)
+}
+pub(super) fn menu_lock_for_dev() -> Result<std::sync::MutexGuard<'static, Option<Menu>>, std::sync::TryLockError<std::sync::MutexGuard<'static, Option<Menu>>>> {
+    MENU.try_lock()
+}
 thread_local! {
     static IN_MENU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -141,7 +150,7 @@ pub(super) fn group_of(key: Option<&str>) -> Option<&'static str> {
     Some(match key? {
         "inventory" | "character" | "cyberware" | "crafting" | "trade" | "stash" => "person",
         "journal" | "codex" | "shards" | "tarot" => "quests",
-        "load" | "save" | "game_settings" => "game",
+        "load" | "save" | "game_settings" | "mod_settings" => "game",
         "contacts" => "contacts",
         "vehicles" => "vehicles",
         "radio" => "radio",
@@ -152,7 +161,7 @@ pub(super) fn group_of(key: Option<&str>) -> Option<&'static str> {
     })
 }
 fn icon_selected(section: Option<&str>, key: &str) -> bool {
-    section == Some(key) || group_of(section) == Some(key) && key != "game" || (key == "game" && matches!(section, Some("load" | "save" | "game_settings")))
+    section == Some(key) || group_of(section) == Some(key) && key != "game" || (key == "game" && matches!(section, Some("load" | "save" | "game_settings" | "mod_settings")))
 }
 fn mark_icons(m: &Menu) {
     for b in &m.icons {
@@ -164,10 +173,16 @@ fn mark_icons(m: &Menu) {
 /// openSection: a section opened (or, the same again, closed) -- the column moves aside, the panels rebuild.
 /// The mirror's appearance editor and the Glamdoc stand alone: none of the column's sections can be reached from them.
 fn standalone(m: &Menu) -> bool {
-    matches!(m.section.as_deref(), Some("appearance" | "glamdoc" | "frame" | "wardrobe"))
+    matches!(m.section.as_deref(), Some("appearance" | "glamdoc" | "frame" | "wardrobe" | "shard"))
 }
 fn full_window(m: &Menu) -> bool {
-    matches!(m.section.as_deref(), Some("map" | "game_settings"))
+    matches!(m.section.as_deref(), Some("map" | "game_settings" | "mod_settings"))
+}
+fn column_target_for(section: Option<&str>) -> f64 {
+    match section {
+        None => COL_HOME,
+        Some(_) => 0.0,
+    }
 }
 pub(super) fn open_section(m: &mut Menu, key: Option<&str>, keep_open: bool) {
     if standalone(m) || !m.open || !m.menu.as_ref().is_some_and(|s| s.built) {
@@ -182,6 +197,9 @@ pub(super) fn open_section(m: &mut Menu, key: Option<&str>, keep_open: bool) {
     if m.section.as_deref() == Some("game_settings") && key != Some("game_settings") {
         super::menu_gsettings::leave(m);
     }
+    if m.section.as_deref() == Some("mod_settings") && key != Some("mod_settings") {
+        super::menu_modsettings::leave(m);
+    }
     super::menu_gameplay::leave(m);
     if m.section.as_deref() == key && !keep_open {
         m.section = None;
@@ -189,7 +207,7 @@ pub(super) fn open_section(m: &mut Menu, key: Option<&str>, keep_open: bool) {
         m.section = key.map(str::to_string);
     }
     (m.vehicles, m.stations, m.vehicle) = (None, None, None);
-    let target = if m.section.is_some() { 0.0 } else { COL_HOME };
+    let target = column_target_for(m.section.as_deref());
     move_column(m, target);
     m.panel_start = Some(m.time + if m.section.is_some() && m.column_move.is_some() { COLUMN_SHIFT } else { 0.0 });
     build_panels(m, true, false);
@@ -721,6 +739,7 @@ fn build_game(m: &mut Menu, p: &Handle) {
         items.push(It { key: "load", label: d::label("UI-ScriptExports-LoadGame0", &m.tx("load")), event: None, section: Some("load"), confirm: None, go: None });
     }
     items.push(It { key: "cog", label: d::label("UI-Labels-Settings", &m.tx("options")), event: None, section: Some("game_settings"), confirm: None, go: None });
+    items.push(It { key: "cog", label: m.tx("modSettings"), event: None, section: Some("mod_settings"), confirm: None, go: None });
     items.push(It { key: "credits", label: d::label("UI-Labels-Credits", &m.tx("credits")), event: Some("OnCreditsPicker"), section: None, confirm: None, go: None });
     items.push(It { key: "exit", label: d::label("UI-Labels-ExitToMenu", &m.tx("exit")), event: None, section: None, confirm: Some(m.tx("confirmExit")), go: Some(d::exit_to_main_menu) });
     items.push(It { key: "quit", label: d::label("UI-Labels-CloseGame", &m.tx("quit")), event: None, section: None, confirm: Some(m.tx("confirmQuit")), go: Some(d::exit_game) });
@@ -849,7 +868,7 @@ pub(super) fn build_panels(m: &mut Menu, anim1: bool, anim2: bool) {
     let revealing = m.section.is_some() && m.time < m.panel_reveal_end;
     m.keep_scroll = m.view("p1").filter(|v| v.section == m.section).map(|v| v.v.borrow().offset);
     ink::remove_all(&l);
-    for g in ["p1", "p2", "set", "sethead", "gset", "tabs", "sort", "attributePrompt"] {
+    for g in ["p1", "p2", "set", "sethead", "setsub", "gset", "mmod", "mset", "tabs", "sort", "attributePrompt"] {
         clear_buttons(m, g);
     }
     m.modal_group = None;
@@ -889,11 +908,14 @@ pub(super) fn build_panels(m: &mut Menu, anim1: bool, anim2: bool) {
         super::menu_map::draw(m, &l, frame(m));
     } else if section.as_deref() == Some("game_settings") {
         super::menu_gsettings::draw(m, &l, frame(m));
+    } else if section.as_deref() == Some("mod_settings") {
+        super::menu_modsettings::draw(m, &l, frame(m));
     } else if section.as_deref() == Some("settings") {
-        let ps = ink::canvas(&l, P1X, P1Y, SW, CH - P1Y);
-        super::menu_setview::build(m, &ps, P1X, P1Y, SW);
+        let (wx, wy, ww, wh) = (P1X, 186.0, SW, 1304.0);
+        let ps = ink::canvas(&l, wx, wy, ww, wh);
+        super::menu_setview::build(m, &ps, wx, wy, ww);
         if anim1 {
-            slide_in(m, "p1", &ps, P1X, P1Y, 0.0, 0.0, 30.0, None);
+            slide_in(m, "p1", &ps, wx, wy, 0.0, 0.0, 24.0, None);
         }
     } else {
         let p1 = ink::canvas(&l, P1X, P1Y, P1W, CH - P1Y);
@@ -919,6 +941,11 @@ pub(super) fn build_panels(m: &mut Menu, anim1: bool, anim2: bool) {
                 // the closet's sets and their clothes, before the player
                 let host = ink::canvas(&l, super::menu_wardrobe::WD_X, P1Y, super::menu_wardrobe::WD_W, CH - P1Y);
                 super::menu_wardrobe::draw(m, &host);
+            }
+            Some("shard") => {
+                // standalone 3D scrollable shard reader, centered before the player
+                let host = ink::canvas(&l, super::menu_shard::SHARD_X, P1Y, super::menu_shard::SHARD_W, CH - P1Y);
+                super::menu_shard::draw(m, &host);
             }
             Some("save" | "load" | "stash" | "trade" | "cyberware" | "crafting" | "inventory" | "character" | "journal" | "codex" | "shards" | "tarot" | "timeskip") => super::menu_gameplay::build(m, &p1, &p2),
             Some("contacts") => super::menu_messages::build(m, &p1, &p2),
@@ -1083,6 +1110,9 @@ pub(super) fn open(m: &mut Menu, cam: Option<Cam>, initial: Option<&str>) -> boo
     if initial != Some("wardrobe") {
         super::menu_wardrobe::finish();
     }
+    if initial != Some("shard") {
+        super::menu_shard::finish();
+    }
     if initial != Some("map") {
         super::menu_map::finish_fast_travel();
     }
@@ -1105,13 +1135,14 @@ pub(super) fn open(m: &mut Menu, cam: Option<Cam>, initial: Option<&str>) -> boo
     (m.open, m.section, m.toast, m.close_at) = (true, initial.map(str::to_string), None, None);
     (m.vehicles, m.stations, m.vehicle) = (None, None, None);
     sp::native::<()>("VRMenuModOpen", &[Value::Bool(true)]);
-    let column = if initial.is_some() { 0.0 } else { COL_HOME };
+    let column = column_target_for(initial);
     (m.column_offset, m.column_target, m.column_move) = (column, column, None);
     (m.panel_start, m.panel_interactive_at, m.open_anim_at) = (Some(m.time), m.time, None);
     m.panel_reveal_end = 0.0;
     super::menu_messages::leave(m);
     super::menu_map::leave(m);
     super::menu_gsettings::leave(m);
+    super::menu_modsettings::leave(m);
     super::menu_gameplay::leave(m);
     m.lang = m.lang_override.clone().unwrap_or_else(d::language);
     super::menu_locale::set(&m.lang);
@@ -1136,6 +1167,8 @@ pub(super) fn open(m: &mut Menu, cam: Option<Cam>, initial: Option<&str>) -> boo
         }
     }
     capture(true);
+    m.menu_back_seen = cvr_rig::vrik::vr_menu::menu_back_count();
+    m.pointer_xy = [None; 2];
     play(m, "open");
     super::menu_gameplay::prefetch(m);
     true
@@ -1158,6 +1191,9 @@ pub(super) fn close(m: &mut Menu) {
         Some("wardrobe") => {
             super::menu_wardrobe::finish();
         }
+        Some("shard") => {
+            super::menu_shard::finish();
+        }
         _ => {}
     }
     super::menu_vendor::close_sessions(m);
@@ -1170,6 +1206,7 @@ pub(super) fn close(m: &mut Menu) {
     super::menu_messages::leave(m);
     super::menu_map::leave(m);
     super::menu_gsettings::leave(m);
+    super::menu_modsettings::leave(m);
     super::menu_gameplay::leave(m);
     super::menu_setview::leave(m);
     if let Some(mut s) = m.menu.take() {
@@ -1193,6 +1230,8 @@ pub(super) fn close(m: &mut Menu) {
     (m.money_widget, m.weight_widget) = (Handle::null(), Handle::null());
     drop_gestures(m);
     despawn_glass(m);
+    cvr_rig::vrik::vr_menu::set_menu_scroll_capture(false);
+    m.pointer_xy = [None; 2];
     capture(false);
     play(m, "close");
 }
@@ -1209,6 +1248,46 @@ pub(super) fn open_trade(m: &mut Menu) -> bool {
     }
     open_section(m, Some("trade"), true);
     true
+}
+/// Only take the game's request once the VR phone can show its destination.
+pub(super) fn open_phone(message: &Handle) -> bool {
+    if IN_MENU.with(|c| c.get()) || exiting() || !super::menu_vendor::interface_enabled() {
+        return false;
+    }
+    with(|m| {
+        // Releasing a hold over an SMS prompt can queue another request. Like the game, keep an open phone as is.
+        if m.open && m.section.as_deref() == Some("contacts") {
+            return true;
+        }
+        if paused() || armed() || scene_tier() >= 3 || super::menu_vendor::visit_open() || standalone(m) || full_window(m) {
+            return false;
+        }
+        if m.open && !m.menu.as_ref().is_some_and(|s| s.built) {
+            return false;
+        }
+        let thread = if message.is_null() {
+            None
+        } else {
+            let Some(t) = super::menu_gpdata::message_thread(&super::menu_rt::jm(), message) else { return false };
+            Some(t)
+        };
+        let was_open = m.open;
+        if !was_open && (!open_centred(m, Some("contacts")) || m.menu.as_ref().is_none_or(|s| s.id.is_none())) {
+            if m.open {
+                close(m);
+            }
+            return false;
+        }
+        // Opening clears the previous phone state. Select the thread before the panels are built.
+        if let Some(t) = thread {
+            let (contact, name) = (t.hash, t.name.clone());
+            super::menu_messages::show_thread(m, Some(t), contact, &name);
+        }
+        if was_open {
+            open_section(m, Some("contacts"), true);
+        }
+        true
+    })
 }
 pub(super) fn open_map(m: &mut Menu) -> bool {
     if standalone(m) {
@@ -1444,10 +1523,67 @@ fn finish(m: &mut Menu, hand: usize, by: &'static str, cancel: bool) {
         }
     }
 }
+/// Small padding (canvas px, 3200 px = 1 m) past a visible button so the beam bridges tight gaps (tabs, action rows)
+/// without floating in empty air around panels.
+const BEAM_REACH: f64 = 26.0;
+/// Padding around the visible icon column bounding box (bridges the 12 px icon gaps and 46 px Close-to-Person gap).
+const COLUMN_BEAM_PAD: f64 = 20.0;
+/// The ray at (x, y) is on something of the menu: a shown glass plate, the summary or resource
+/// readout, the visible icon column strip, or within BEAM_REACH of a visible interactive button.
+/// Only the beam uses it; presses still need a button.
+fn beam_surface(m: &Menu, x: f64, y: f64) -> bool {
+    let on = |r: &GRect| r.visible && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+    if m.glass_on && m.glass_rects.iter().any(on) {
+        return true;
+    }
+    let full = full_window(m);
+    if !full && (m.summary_rect.as_ref().is_some_and(on) || m.resource_rect.as_ref().is_some_and(on)) {
+        return true;
+    }
+    // Tight column envelope for the vertical icon strip so the beam stays continuous between Close and section icons
+    // without protruding 120 px into empty space to the sides.
+    if !full && !standalone(m) {
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for b in &m.buttons {
+            if b.group == "col" && b.visible.get() && !b.blocker.get() && b.view.is_none() {
+                let (bx, by) = (b.x.get(), b.y.get());
+                min_x = min_x.min(bx);
+                min_y = min_y.min(by);
+                max_x = max_x.max(bx + b.w);
+                max_y = max_y.max(by + b.h);
+            }
+        }
+        if min_x <= max_x
+            && x >= min_x - COLUMN_BEAM_PAD
+            && x <= max_x + COLUMN_BEAM_PAD
+            && y >= min_y - COLUMN_BEAM_PAD
+            && y <= max_y + COLUMN_BEAM_PAD
+        {
+            return true;
+        }
+    }
+    let panel_ready = m.time >= m.panel_interactive_at;
+    m.buttons.iter().any(|b| {
+        if !b.visible.get() || b.blocker.get() || (b.group != "col" && !panel_ready) {
+            return false;
+        }
+        let mut by = b.y.get();
+        if let Some(v) = &b.view {
+            let v = v.borrow();
+            if !v.contains(x, y) {
+                return false;
+            }
+            by = v.y + b.y.get() - v.offset;
+        }
+        let bx = b.x.get();
+        x >= bx - BEAM_REACH && x <= bx + b.w + BEAM_REACH && y >= by - BEAM_REACH && y <= by + b.h + BEAM_REACH
+    })
+}
 fn busy_with(p: &HandP, by: &str) -> bool {
     p.drag_by == Some(by) || p.pend.as_ref().is_some_and(|g| g.by == by) || p.scroll.as_ref().is_some_and(|s| s.1 == by)
 }
 fn pointers(m: &mut Menu, cam: &Cam, c: V3, r: V3, u: V3) {
+    m.pointer_xy = [None; 2];
     // the body's pose not written (VRIK suspended for a scene): the pointers from the controllers about the game's camera
     let scene = if sp::view_world().is_none() { super::menu_bits::active_camera() } else { None };
     cvr_rig::vrik::vr_menu::set_scene_camera(scene.map(|(p, q)| ([p[0] as f32, p[1] as f32, p[2] as f32], q.map(|v| v as f32))));
@@ -1554,6 +1690,8 @@ fn pointers(m: &mut Menu, cam: &Cam, c: V3, r: V3, u: V3) {
             rb = button_at(m, x, y);
         }
         let ray_on = rb.is_some();
+        // the beam also between the buttons (the column's gaps, a panel's empty parts); the cursor ring stays on buttons only
+        let beam_on = ray_on || matches!((ray_x, ray_y), (Some(x), Some(y)) if beam_surface(m, x, y));
         if let (Some(b), Some(x), Some(y)) = (rb.clone(), ray_x, ray_y) {
             add_hover(&mut hover, &b);
             let size = if m.hands[hand - 1].trig || m.hands[hand - 1].stick.scroll.is_some() { 16.0 } else { 22.0 };
@@ -1581,6 +1719,11 @@ fn pointers(m: &mut Menu, cam: &Cam, c: V3, r: V3, u: V3) {
                 move_(m, hand, x, y, "trigger", None);
             }
         }
+        if poking {
+            m.pointer_xy[hand - 1] = tip_x.zip(tip_y);
+        } else if let (Some(x), Some(y)) = (ray_x, ray_y) {
+            m.pointer_xy[hand - 1] = Some((x, y));
+        }
         if let Some(b) = m.hands[hand - 1].drag.clone() {
             add_hover(&mut hover, &b);
         }
@@ -1590,7 +1733,7 @@ fn pointers(m: &mut Menu, cam: &Cam, c: V3, r: V3, u: V3) {
         if super::reload_reach::on() {
             publish_ray(hand - 1, origin, hit, ray, cam);
         }
-        beam(m, hand - 1, ray_on, [f(origin[0]), f(origin[1]), f(origin[2])], [f(hit[0]), f(hit[1]), f(hit[2])], f(ray[2]), cam);
+        beam(m, hand - 1, beam_on, [f(origin[0]), f(origin[1]), f(origin[2])], [f(hit[0]), f(hit[1]), f(hit[2])], f(ray[2]), cam);
     }
     // the tour's hovered button stays hovered while its step lasts (the pointers above would let it go next frame)
     let held = TOUR_HOVER.with(|t| t.borrow().clone());
@@ -1617,7 +1760,66 @@ fn pointers(m: &mut Menu, cam: &Cam, c: V3, r: V3, u: V3) {
     } else if m.section.as_deref() == Some("game_settings") {
         let h = m.hovered.clone();
         super::menu_gsettings::hover(m, &h);
+    } else if m.section.as_deref() == Some("mod_settings") {
+        let h = m.hovered.clone();
+        super::menu_modsettings::hover(m, &h);
     }
+}
+
+/// Smooth right-stick Y scrolling for any active scrollable VR menu view (standalone shard reader,
+/// Journal/Shards reading pane, codex, lists, settings).
+fn scroll_stick(m: &mut Menu, dt: f64) {
+    let has_scrollable = m.views.iter().any(|(_, mv)| mv.v.borrow().scrollable()) || m.section.as_deref() == Some("shard");
+    cvr_rig::vrik::vr_menu::set_menu_scroll_capture(has_scrollable);
+    if !has_scrollable {
+        return;
+    }
+    let raw = f64::from(cvr_rig::vrik::vr_menu::menu_scroll_y());
+    const DEADZONE: f64 = 0.18;
+    if raw.abs() <= DEADZONE {
+        return;
+    }
+    let mut target: Option<ViewRef> = None;
+    // Prefer the view currently pointed at by the right hand, then left hand.
+    for hand in [1usize, 0usize] {
+        if let Some((px, py)) = m.pointer_xy[hand] {
+            if let Some((_, mv)) = m.views.iter().rev().find(|(_, mv)| {
+                let v = mv.v.borrow();
+                v.scrollable() && v.contains(px, py)
+            }) {
+                target = Some(mv.v.clone());
+                break;
+            }
+        }
+    }
+    // Fall back to hovered button's view.
+    if target.is_none() {
+        target = m.hovered.iter().find_map(|b| b.view.as_ref().filter(|v| v.borrow().scrollable()).cloned());
+    }
+    // Fall back to primary reading pane ("shard" or "p2"), then any scrollable view.
+    if target.is_none() {
+        for pref in ["shard", "p3", "p2"] {
+            if let Some(mv) = m.view(pref).filter(|mv| mv.v.borrow().scrollable()) {
+                target = Some(mv.v.clone());
+                break;
+            }
+        }
+    }
+    if target.is_none() {
+        target = m.views.iter().rev().find(|(_, mv)| mv.v.borrow().scrollable()).map(|(_, mv)| mv.v.clone());
+    }
+    let Some(view) = target else {
+        return;
+    };
+    let mut v = view.borrow_mut();
+    if v.dragging() {
+        return;
+    }
+    let sign = if raw > 0.0 { -1.0 } else { 1.0 };
+    let mag = ((raw.abs() - DEADZONE) / (1.0 - DEADZONE)).clamp(0.0, 1.0);
+    let speed = 1150.0 * (0.30 * mag + 0.70 * mag * mag);
+    let next = v.offset + sign * speed * dt.clamp(0.0, 0.1);
+    v.scroll_to(next);
 }
 
 // ---------------------------------------------------------------- the tick
@@ -1677,6 +1879,14 @@ fn tick(m: &mut Menu, dt: f64) {
         close(m);
         return;
     }
+    let back_now = cvr_rig::vrik::vr_menu::menu_back_count();
+    if back_now != m.menu_back_seen {
+        m.menu_back_seen = back_now;
+        if m.section.as_deref() == Some("shard") {
+            close(m);
+            return;
+        }
+    }
     m.slow += dt;
     if m.slow > 0.25 {
         m.slow = 0.0;
@@ -1696,13 +1906,14 @@ fn tick(m: &mut Menu, dt: f64) {
     };
     stage("walk away");
     if !m.anchor.is_some_and(|a| a.vehicle) {
-        let ref_pt = if full_window(m) {
+        let ref_pt = if full_window(m) || standalone(m) {
             c
         } else {
             add(add(c, mul(r, (COLX + m.column_offset - CW / 2.0) / PX)), mul(u, (CH / 2.0 - COLY) / PX))
         };
+        let max_walk = if m.section.as_deref() == Some("shard") { 1.6 } else { WALK_AWAY };
         let dv = sub(ref_pt, cam.p);
-        if (dv[0] * dv[0] + dv[1] * dv[1]).sqrt() > WALK_AWAY || dot(sub(cam.p, c), cross(r, u)) < 0.0 {
+        if (dv[0] * dv[0] + dv[1] * dv[1]).sqrt() > max_walk || dot(sub(cam.p, c), cross(r, u)) < 0.0 {
             close(m);
             return;
         }
@@ -1792,15 +2003,18 @@ fn tick(m: &mut Menu, dt: f64) {
     match m.section.as_deref() {
         Some("map") => super::menu_map::update(m, dt, c, r, u, vehicle),
         Some("game_settings") => super::menu_gsettings::update(m, dt, c, r, u, vehicle),
+        Some("mod_settings") => super::menu_modsettings::update(m, dt, c, r, u, vehicle),
         Some("settings") => super::menu_setview::update(m, dt),
         Some("contacts") => {
             super::menu_messages::update(m, dt);
         }
         Some("save" | "load" | "stash" | "trade" | "cyberware" | "crafting" | "inventory" | "character" | "journal" | "codex" | "shards" | "tarot" | "timeskip") => super::menu_gameplay::update(m),
+        Some("shard") => super::menu_gameplay::fit_images(m),
         _ => {}
     }
     trace("pointers");
     pointers(m, &cam, c, r, u);
+    scroll_stick(m, dt);
     update_press_fx(m);
     trace("views");
     let keys: Vec<String> = m.views.iter().map(|(k0, _)| k0.clone()).collect();
@@ -1892,6 +2106,19 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
             close(m);
         }
     }
+    // shard read popup (menu_shard.rs): standalone 3D scrollable reader before the player
+    if super::menu_shard::poll() {
+        m.gp.jobs.drop_key("shards");
+        if m.open {
+            close(m);
+        }
+        if !open_centred(m, Some("shard")) {
+            super::menu_shard::finish();
+        }
+    }
+    if m.open && m.section.as_deref() == Some("shard") && !super::menu_shard::current() {
+        close(m);
+    }
     // fast travel dataterms and subway gates (menu_map.rs): embedded VR Map directly in Fast Travel mode
     if super::menu_map::poll_fast_travel(m) {
         if m.open {
@@ -1932,12 +2159,15 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
             super::menu_gameplay::leave(m);
             m.open = false;
             sp::native::<()>("VRMenuModOpen", &[Value::Bool(false)]);
+            cvr_rig::vrik::vr_menu::set_menu_scroll_capture(false);
             capture(false);
         }
         super::menu_gameplay::detach(m);
+        super::menu_shard::detach();
         super::menu_save::detach();
         super::menu_map::detach();
         super::menu_gsettings::detach();
+        super::menu_modsettings::detach();
         (m.menu, m.beams, m.anchor, m.glass) = (None, Default::default(), None, Vec::new());
         m.buttons.clear();
         m.views.clear();
@@ -1967,6 +2197,7 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
         m.setv = Default::default();
         m.map = Default::default();
         m.gsettings = Default::default();
+        m.modsettings = Default::default();
         return;
     }
     tick(m, dt);
@@ -2050,6 +2281,78 @@ thread_local! {
 pub(super) fn dev_open(section: &str) {
     DEV_OPEN.with(|c| *c.borrow_mut() = Some(section.to_string()));
 }
+/// Inspect active VR shard reader state, scroll bounds, and scroll-stick capture (dev_cmd `shard status`).
+pub(super) fn dev_shard_status() -> String {
+    with(|m| {
+        let placed = m.menu.as_ref().is_some_and(|s| s.placed);
+        let built = m.menu.as_ref().is_some_and(|s| s.built);
+        let capture = cvr_rig::vrik::vr_menu::cvr_vrmenu_captures_buttons();
+        let stick_y = cvr_rig::vrik::vr_menu::menu_scroll_y();
+        match m.view("shard") {
+            Some(mv) => {
+                let v = mv.v.borrow();
+                format!(
+                    "open={} section={:?} built={} placed={} capture={} scrollable={} offset={:.1}/{:.1} rows={} stick_y={:.2}",
+                    m.open,
+                    m.section,
+                    built,
+                    placed,
+                    capture,
+                    v.scrollable(),
+                    v.offset,
+                    v.max_offset(),
+                    v.items.len(),
+                    stick_y
+                )
+            }
+            None => format!(
+                "open={} section={:?} built={} placed={} capture={} view=none stick_y={:.2}",
+                m.open, m.section, built, placed, capture, stick_y
+            ),
+        }
+    })
+}
+/// Programmatically scroll the active VR shard reader view by `dy` pixels (dev_cmd `shard scroll <dy>`).
+pub(super) fn dev_shard_scroll(dy: f64) -> String {
+    with(|m| {
+        let Some(mv) = m.view("shard") else {
+            return format!("no active shard view (open={}, section={:?})", m.open, m.section);
+        };
+        let (before, after, max) = {
+            let mut v = mv.v.borrow_mut();
+            let before = v.offset;
+            v.scroll_to(before + dy);
+            (before, v.offset, v.max_offset())
+        };
+        update_view(m, "shard", 0.0, 8);
+        format!("scrolled shard {:.1} -> {:.1} / {:.1} (dy={:+.1})", before, after, max, dy)
+    })
+}
+/// Programmatically focus a specific attribute perk tree + perk card in the VR Character screen (for dev/QA showcases).
+pub(super) fn dev_focus_perk(attr_name: &str, perk_enum: &str) -> String {
+    let aty = super::menu_gpdata::stat(attr_name);
+    let perks = super::menu_gpdata::perks(aty);
+    let Some(pk) = perks.iter().find(|p| p.type_name() == perk_enum) else {
+        return format!("perk {perk_enum} not found in {attr_name} ({} perks)", perks.len());
+    };
+    let key = pk.key.clone();
+    let name = pk.name.clone();
+    let lvl = pk.level;
+    with(|m| {
+        if !m.open {
+            open(m, camera(), Some("character"));
+        }
+        if m.open && m.menu.as_ref().is_some_and(|s| s.built) && m.section.as_deref() != Some("character") {
+            open_section(m, Some("character"), true);
+        }
+        m.gp.skills = false;
+        m.gp.confirm = None;
+        m.gp.attribute = Some(aty);
+        m.gp.perk = Some(key);
+        super::menu_gameplay::redraw(m);
+    });
+    format!("menu_perk {attr_name}/{perk_enum} ({name} lv={lvl:.0})")
+}
 /// CVR_RELOAD_REACH (the "reach" command): each hand's menu ray as the frame drew it, log/menu_ray.json every 100 ms --
 /// a test holds the controller still in the room and turns the head; the ray must not move.
 fn publish_ray(hand: usize, origin: [f32; 4], hit: [f32; 4], ray: [f32; 4], cam: &Cam) {
@@ -2069,6 +2372,7 @@ fn publish_ray(hand: usize, origin: [f32; 4], hit: [f32; 4], ray: [f32; 4], cam:
 pub(super) fn release(m: &mut Menu) {
     super::menu_appearance::release();
     super::menu_frame::release();
+    super::menu_shard::release();
     super::menu_wardrobe::finish();
     super::menu_map::finish_fast_travel();
     super::menu_glamdoc::finish(false);
@@ -2077,6 +2381,7 @@ pub(super) fn release(m: &mut Menu) {
     super::menu_vendor::restore_presentation(m);
     close(m);
     super::menu_gameplay::cancel_transition(m);
+    cvr_rig::vrik::vr_menu::set_menu_scroll_capture(false);
     capture(false);
 }
 pub(super) fn open_centred(m: &mut Menu, initial: Option<&str>) -> bool {
@@ -2088,6 +2393,7 @@ pub(in crate::mechanics) fn tick_frame(dt: f32) {
         update(m, f64::from(dt));
         (m.open, m.pending_load.take())
     });
+    MENU_OPEN_FLAG.store(open, Ordering::Relaxed);
     if let Some((index, handler)) = pending_load {
         super::detach_session_handles();
         rt::call(&handler, "LoadSavedGame", &[A::N(index as f64)]);
@@ -2101,8 +2407,11 @@ pub(in crate::mechanics) fn tick_frame(dt: f32) {
 /// and right before `LoadSavedGame`) so no `gameItemData` / `UIInventoryItem` / `InventoryDataManagerV2` handle is dropped
 /// after `gameStatsSystem` has cleared.
 pub(in crate::mechanics) fn detach() {
+    MENU_OPEN_FLAG.store(false, Ordering::Relaxed);
+    cvr_rig::vrik::vr_menu::set_menu_scroll_capture(false);
     super::menu_appearance::detach();
     super::menu_frame::detach();
+    super::menu_shard::detach();
     super::menu_wardrobe::detach();
     super::menu_glamdoc::detach();
     super::menu_vendor::detach();
@@ -2110,6 +2419,7 @@ pub(in crate::mechanics) fn detach() {
     super::menu_save::detach();
     super::menu_map::detach();
     super::menu_gsettings::detach();
+    super::menu_modsettings::detach();
     super::menu_crafting::detach();
     if IN_MENU.with(|c| c.get()) {
         return;

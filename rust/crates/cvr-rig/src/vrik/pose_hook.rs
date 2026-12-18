@@ -37,7 +37,7 @@ use cvr_body::cmath::{acos, atan2, sqrt};
 use cvr_body::policy::{is_controller_vrik_enabled, is_passenger_window_combat, is_seated_vehicle_state, should_hand_left_arm_to_body_carry,
                        should_hand_right_arm_to_body_carry, should_suspend_vrik_for_body_carry,
                        should_suspend_vrik_for_finisher, should_suspend_vrik_for_takedown, should_suspend_vrik_in};
-use cvr_camera::anchor::{body_orbit_model, AnchorRecipe, AnchorVector};
+use cvr_camera::anchor::{body_orbit_head_delta, body_orbit_model, AnchorRecipe, AnchorVector};
 use cvr_camera::frames::build_hand_view_frame;
 use cvr_body::xr::Quat;
 
@@ -374,8 +374,9 @@ unsafe fn player_pass_work(a1: *mut u8, pose_desc: *mut u8, bone_buf: *mut u8, t
             let c = controls();
             let suspended = should_suspend_vrik_in(cvr_cpp_pose_scene_tier(), mounted, cvr_cpp_pose_effective_cutscene_tier(), c[0])
                 || should_suspend_vrik_for_takedown(g_VRTakedownState, CyberpunkVR_VrikTakedownSuspend)
-                || should_suspend_vrik_for_body_carry(g_VRBodyCarryingState, g_VRBodyDisposalState, g_VRLocomotionState,
-                    CyberpunkVR_VrikBodyCarryHandOff)
+                || (!super::sling_carry::is_active()
+                    && should_suspend_vrik_for_body_carry(g_VRBodyCarryingState, g_VRBodyDisposalState, g_VRLocomotionState,
+                        CyberpunkVR_VrikBodyCarryHandOff))
                 || finisher_owns_body();
             if g_solveCacheModel && g_solveCacheN > 0 && !head_aim_work && !suspended && !cvr_cpp_pose_device_cam_active()
                 && !cvr_cpp_ladder_active()
@@ -413,12 +414,17 @@ unsafe fn player_pass_work(a1: *mut u8, pose_desc: *mut u8, bone_buf: *mut u8, t
     if ladder_vrik {
         cvr_cpp_ladder_read_hand_kinds(ladder_kinds.as_mut_ptr());
     }
+    let sling_active = super::sling_carry::is_active();
     let pose_paired_animation = should_suspend_vrik_for_takedown(g_VRTakedownState, CyberpunkVR_VrikTakedownSuspend)
-        || should_suspend_vrik_for_body_carry(g_VRBodyCarryingState, g_VRBodyDisposalState, g_VRLocomotionState,
-            CyberpunkVR_VrikBodyCarryHandOff)
+        || (!sling_active
+            && should_suspend_vrik_for_body_carry(g_VRBodyCarryingState, g_VRBodyDisposalState, g_VRLocomotionState,
+                CyberpunkVR_VrikBodyCarryHandOff))
         || finisher_owns_body();
-    let carry_left_arm = !pose_mounted && should_hand_left_arm_to_body_carry(g_VRBodyCarryingState, CyberpunkVR_VrikBodyCarryHandOff);
+    let carry_left_arm = !pose_mounted
+        && !sling_active
+        && should_hand_left_arm_to_body_carry(g_VRBodyCarryingState, CyberpunkVR_VrikBodyCarryHandOff);
     let carry_right_arm = !pose_mounted
+        && !sling_active
         && should_hand_right_arm_to_body_carry(g_VRBodyCarryingState, g_VRBodyCarryBothHands, CyberpunkVR_VrikBodyCarryHandOff);
     // Any suspension / transition bit changes the policy so leaving a vehicle, workspot, or cutscene drops the solve cache.
     let pose_policy = (if pose_ladder {
@@ -437,7 +443,8 @@ unsafe fn player_pass_work(a1: *mut u8, pose_desc: *mut u8, bone_buf: *mut u8, t
         + if pose_vehicle_transition { 8192 } else { 0 }
         + if pose_unmounted_workspot { 16384 } else { 0 }
         + if pose_scene_camera { 32768 } else { 0 }
-        + if pose_cutscene_suspend { 65536 } else { 0 };
+        + if pose_cutscene_suspend { 65536 } else { 0 }
+        + if sling_active { 131072 } else { 0 };
     if PREVIOUS_POSE_POLICY != pose_policy {
         g_solveCacheN = 0;
         g_solveCacheModel = false;
@@ -475,7 +482,7 @@ unsafe fn player_pass_work(a1: *mut u8, pose_desc: *mut u8, bone_buf: *mut u8, t
     // THE FINGER LAYERS. A hand holding a carried body (or the native reload's) keeps the animation's fingers: taken
     // before any layer, put back after the last.
     let mut carried_fingers = [[[0u8; 48]; 32]; 2];
-    let reload_fingers = cvr_anim_reload_hand_off_weight();
+    let reload_fingers = cvr_anim_reload_hand_off_weight().max(super::sling_carry::finger_weight());
     let carried_weight = [if carry_right_arm { 1.0 } else { reload_fingers }, if carry_left_arm { 1.0 } else { reload_fingers }];
     let carried_count = [
         if carried_weight[0] > 0.0 { g_VRSmokeFingerCount.min(32) } else { 0 },
@@ -561,6 +568,7 @@ unsafe fn player_pass_work(a1: *mut u8, pose_desc: *mut u8, bone_buf: *mut u8, t
     if is_controller_vrik_enabled(g_VRBind, head_aim_work) && !g_pSharedHands.is_null() && g_VRBoneCount > 0
         && g_VRHeadBoneIdx >= 0
     {
+        super::melee_slot_lock::apply(bone_buf, pose_ladder, carry_left_arm, carry_right_arm);
         vrik_pass(bone_buf, track_buf, track_count, pose_mounted, pose_window_combat, pose_seated, pose_ladder, carry_left_arm,
                   carry_right_arm, &c);
         if RETURNED {
@@ -866,6 +874,8 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
     cvr_anim_wheel_capture_anim(1, g_VRLeftBoneIdx);
     cvr_anim_reload_hand_off_capture();
     cvr_anim_reload_hand_off_update();
+    super::sling_carry::capture_player_anim_hands();
+    super::sling_carry::update_player_handoff(g_VRBodyCarryingState);
     {
         let qc = clock_qpc();
         let qf = clock_qpc_frequency();
@@ -929,6 +939,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
     let mut native_view_pos: V3 = [0.0; 3];
     let mut native_view_rot: Q = ID;
     let mut native_head_delta_model: V3 = [0.0; 3];
+    let mut body_head_delta_model: V3 = [0.0; 3];
     let mut body_orbit_model_v: V3 = [0.0; 3];
     let mut native_entity_pos: V3 = [0.0; 3];
     let mut native_entity_rot: Q = ID;
@@ -968,17 +979,24 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
         // now stands under this frame's head: the capsule's place plus the head's motion since the sample it was placed
         // from (this frame's residual less the eye's then), as BONELAB's body is pulled under the head every tick.
         super::state::s_bodyTickOffset = [0.0; 2];
+        super::state::s_bodyBendOffset = [0.0; 2];
         if orbit.x == orbit.x {
-            if let Some(tick_eye) = super::roomscale_move::strict_tick_eye() {
+            if let Some((tick_eye, tick_bend)) = super::roomscale_move::strict_tick_eye_and_bend() {
+                let s = cvr_camera::anchor::body_orbit_scale(&hand_recipe);
                 let since = [hmd_pos_base[0] - tick_eye.x, -hmd_pos_base[2] - tick_eye.y];
                 let len = (since[0] * since[0] + since[1] * since[1]).sqrt();
                 if len.is_finite() && len < 0.25 {
-                    let s = cvr_camera::anchor::body_orbit_scale(&hand_recipe);
                     let d = cvr_camera::anchor::rotate_anchor_yaw(AnchorVector { x: since[0] * s, y: since[1] * s, z: 0.0 },
                         native_tracking_yaw - body_yaw);
                     body_orbit_model_v[0] += d.x;
                     body_orbit_model_v[1] += d.y;
                     super::state::s_bodyTickOffset = [d.x, d.y];
+                }
+                let blen = (tick_bend.x * tick_bend.x + tick_bend.y * tick_bend.y).sqrt();
+                if blen.is_finite() && blen < 0.65 {
+                    let bd = cvr_camera::anchor::rotate_anchor_yaw(AnchorVector { x: tick_bend.x * s, y: tick_bend.y * s, z: 0.0 },
+                        native_tracking_yaw - body_yaw);
+                    super::state::s_bodyBendOffset = [bd.x, bd.y];
                 }
             }
         }
@@ -993,6 +1011,13 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
             native_tracking_yaw, pitch);
         native_head_delta_model = [frame.position.x - neutral.position.x, frame.position.y - neutral.position.y,
                                    frame.position.z - neutral.position.z];
+        let orbit_hd = body_orbit_head_delta(&hand_recipe, body_yaw, native_tracking_yaw,
+            if have_rest_neck { Some(&rest_neck_vector) } else { None });
+        body_head_delta_model = [
+            native_head_delta_model[0] - orbit_hd.x,
+            native_head_delta_model[1] - orbit_hd.y,
+            native_head_delta_model[2],
+        ];
         native_view_rot = [frame.rotation.x, frame.rotation.y, frame.rotation.z, frame.rotation.w];
         if cvr_host::log::verbose() {
             // EVERY FRAME (a diagnostic): what the hands' view origin is built from -- the roomscale's consumed move, the
@@ -1026,6 +1051,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
     }
     // Physics gets the primary avatar's model basis and the tracking reference from this same solve. Removing the HMD
     // contribution leaves locomotion/stick motion; torso follow is only a change of model coordinates.
+    let (mut player_ent_p, mut player_ent_q, mut player_ent_have) = ([0.0f32; 3], ID, false);
     {
         let (mut p, mut q, mut yaw) = ([0.0f32; 3], ID, 0.0f32);
         if native_hand_frame {
@@ -1058,6 +1084,9 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
             }
         }
         if have {
+            player_ent_p = p;
+            player_ent_q = q;
+            player_ent_have = true;
             use cvr_physhands::handspace::{self, Rotation, Vector};
             let owner = super::roomscale_move::cvr_roomscale_player_identity();
             let origin = super::physhands::step::cvr_cpp_xr_tracking_origin_serial();
@@ -1155,7 +1184,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
             } else {
                 VRIK_PlaceBodyUnderHMD(bone_buf, body_cam_model_pos.as_ptr(), cam_model_rot.as_ptr(), h_idx,
                     fwd_signed.as_ptr(),
-                    if native_hand_frame { native_head_delta_model.as_ptr() } else { core::ptr::null() },
+                    if native_hand_frame { body_head_delta_model.as_ptr() } else { core::ptr::null() },
                     if native_hand_frame { body_orbit_model_v.as_ptr() } else { core::ptr::null() });
             }
             if !pose_ladder && !cvr_cpp_swimming_active() {
@@ -1271,9 +1300,38 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
         // takes one arm solve in this pass; left-handed the left arm goes first.
         let left_firearm = left_firearm_drawn();
         let (mut built_weapon_pose, mut solved_support) = (false, false);
-        // Solve the holding hand first when carrying a weapon in the left hand or when the right hand has a fresh
-        // relative stop anchored in the left hand's frame (no arm_order flip partway into a right-hand bolt grab).
-        let left_first = left_firearm || CyberpunkVR_CarryLeft != 0 || super::arm::rel_stop_holder(1) == Some(0);
+        // Solve the holding hand first when carrying a weapon in the left hand, during Savage Sling two-hand carry
+        // (left hand owns the native `leftShoulder` carry socket so right hand pins to `solved_left + span`), or when
+        // the right hand has a fresh relative stop anchored in the left hand's frame.
+        let left_first = left_firearm
+            || CyberpunkVR_CarryLeft != 0
+            || super::sling_carry::is_active()
+            || super::arm::rel_stop_holder(1) == Some(0);
+        if super::sling_carry::is_active() && cam_model_valid && sp(0) > 0.0 && sp(8) > 0.0 {
+            let mut vp_view: V3 = [0.0; 3];
+            if resolve_view_world(&mut vp_view) {
+                let (_vq, vp_m, rv_m, _m2w) = view_hand_basis(
+                    &vp_view,
+                    native_hand_frame,
+                    &native_entity_rot,
+                    &native_view_rot,
+                    &native_view_pos,
+                    &hmd_rel,
+                    vrik_in_vehicle,
+                    &cam_model_entity_quat,
+                    &raw_cam_model_pos,
+                );
+                let lp = [sp(1), sp(2), sp(3)];
+                let lmp = [lp[0] * scale_l, -lp[2] * scale_l, lp[1] * scale_l];
+                let lrp = qrot(&rv_m, &lmp);
+                let raw_l = [vp_m[0] + lrp[0] + g_VROffLX, vp_m[1] + lrp[1] + g_VROffLY, vp_m[2] + lrp[2] + g_VROffLZ];
+                let rp = [sp(9), sp(10), sp(11)];
+                let rmp = [rp[0] * scale_r, -rp[2] * scale_r, rp[1] * scale_r];
+                let rrp = qrot(&rv_m, &rmp);
+                let raw_r = [vp_m[0] + rrp[0] + g_VROffRX, vp_m[1] + rrp[1] + g_VROffRY, vp_m[2] + rrp[2] + g_VROffRZ];
+                super::sling_carry::set_frame_raw_hands(raw_l, raw_r);
+            }
+        }
         let arm_order: [u8; 2] = if left_first { [1, 0] } else { [0, 1] };
         for arm in arm_order {
         if arm == 0 {
@@ -1425,6 +1483,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
             }
             cvr_anim_wheel_blend_target(0, target.as_mut_ptr(), hand_rot.as_mut_ptr());
             cvr_anim_reload_hand_off_blend_target(0, target.as_mut_ptr(), hand_rot.as_mut_ptr());
+            super::sling_carry::blend_arm_target(0, target.as_mut_ptr(), hand_rot.as_mut_ptr());
             if pose_ladder && native_hand_frame {
                 cvr_cpp_ladder_constrain_hand(1, target.as_mut_ptr(), hand_rot.as_mut_ptr(), native_entity_pos.as_ptr(),
                                               native_entity_rot.as_ptr());
@@ -1628,6 +1687,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
             }
             cvr_anim_wheel_blend_target(1, target.as_mut_ptr(), hand_rot.as_mut_ptr());
             cvr_anim_reload_hand_off_blend_target(1, target.as_mut_ptr(), hand_rot.as_mut_ptr());
+            super::sling_carry::blend_arm_target(1, target.as_mut_ptr(), hand_rot.as_mut_ptr());
             if pose_ladder && native_hand_frame {
                 cvr_cpp_ladder_constrain_hand(0, target.as_mut_ptr(), hand_rot.as_mut_ptr(), native_entity_pos.as_ptr(),
                                               native_entity_rot.as_ptr());
@@ -1638,11 +1698,12 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
                     g_VRElbowPoleL * 0.017_453_292_52, g_VRElbowSwingL, true, true, pose_ladder);
             }
             g_VRPalmModelL = if arm_to_anim_l { target } else { g_VRIKHandPin[1] };
+            super::sling_carry::note_solved_left(g_VRPalmModelL);
             g_VRPalmModelRotL = hand_rot;
             g_VRCamModelPos = if native_hand_frame && cvr_cpp_vrik_fbt_body_active() { native_view_pos } else { cam_model_pos };
             g_VRCamModelRot = cam_model_hand_rot;
             g_VRPalmModelValid = 1;
-            if left_firearm && built_weapon_pose && !arm_to_anim_l {
+            if (left_firearm || cvr_anim_weapon_in_left_hand()) && built_weapon_pose && !arm_to_anim_l {
                 solved_support = rebase_firearm_support(bone_buf, g_VRLeftBoneIdx);
             }
         }
@@ -1656,6 +1717,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
             if cvr_anim_two_hand_left(t.as_mut_ptr(), q.as_mut_ptr()) {
                 VRIK_ApplyHandStop(1, t.as_mut_ptr(), q.as_mut_ptr());
                 cvr_anim_reload_hand_off_blend_target(0, t.as_mut_ptr(), q.as_mut_ptr());
+                super::sling_carry::blend_arm_target(0, t.as_mut_ptr(), q.as_mut_ptr());
                 if cvr_cpp_fbt_solve_arm(bone_buf, 1, t.as_ptr(), q.as_ptr()) {
                     g_VRPalmModelR = t;
                 } else {
@@ -1667,10 +1729,19 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
                 g_VRPalmModelRotR = q;
             }
         }
+        if super::sling_carry::holds_npc() && rh_wrist_valid && lh_wrist_valid && player_ent_have {
+            let mut eye_world = [0.0f32; 3];
+            if !resolve_view_world(&mut eye_world) {
+                let w = qrot(&player_ent_q, &cam_model_pos);
+                eye_world = [player_ent_p[0] + w[0], player_ent_p[1] + w[1], player_ent_p[2] + w[2]];
+            }
+            super::sling_carry::publish_player_palms(g_VRPalmModelR, g_VRPalmModelL, player_ent_p, player_ent_q, eye_world);
+        }
         cvr_anim_wheel_publish_grab();
         holster_distances(c[2] != 0, lh_wrist_valid, &lh_wrist_model, rh_wrist_valid, &rh_wrist_model);
         if !pose_ladder && (!vrik_in_vehicle || (vrik_window_combat && vehicle_upper_solved)) {
             VRIK_ApplyCyberwarePose(bone_buf, track_buf as *mut f32, track_count);
+            super::cyberware::publish_fists_frame(bone_buf);
         }
         // One completed pose feeds physics. Its targets and self-collision geometry never come from unrelated FK
         // diagnostics or a later entity transform.

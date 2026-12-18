@@ -134,6 +134,13 @@ fn frame_switcher(call: &mut Call) {
         call.set_result_bool(true);
     }
 }
+/// PopupsManager.OnShardRead: show shards on the 3D scrollable VR menu instead of the flat 2D popup.
+fn shard_read(call: &mut Call) {
+    let evt = call.arg_handle(0);
+    if super::menu_shard::begin(&evt) {
+        call.set_result_bool(true);
+    }
+}
 /// GalleryMenuGameController.OnScreenshotsForLoadReady for the switcher's own listener: the gallery's photos (the
 /// listener is a bare controller: the original would read its missing widgets).
 fn frame_shots(call: &mut Call) {
@@ -385,10 +392,17 @@ fn attached_after(_call: &mut Call) {
     super::force_fpp::attach(true);
     super::ladder::clear_captured();
     super::swimming::FAST.store(-1, Ordering::Relaxed);
+    super::vr_perks::invalidate();
 }
 /// A weapon part added or removed: the attachment recoil read again.
 fn part_changed(_call: &mut Call) {
     super::attachment_recoil::invalidate();
+}
+fn door_area_enter(call: &mut Call) {
+    super::door_panel::on_door_area_enter(&call.this());
+}
+fn door_area_exit(call: &mut Call) {
+    super::door_panel::on_door_area_exit(&call.this());
 }
 fn detach_before(call: &mut Call) {
     if cvr_rig::vrik::nightcoop::loaded() {
@@ -429,6 +443,7 @@ pub(super) fn install_all() {
         ("gameuiInGameMenuGameController", "OnOpenStorage", Kind::Override, open_storage),
         ("LoadGameMenuGameController", "OnSavesForLoadReady", Kind::Override, saves_ready),
         ("PopupsManager", "OnFrameSwitcherEvent", Kind::Override, frame_switcher),
+        ("PopupsManager", "OnShardRead", Kind::Override, shard_read),
         ("PhoneHotkeyController", "UpdateData", Kind::After, phone_badge),
         ("MenuScenario_Wardrobe", "OnEnterScenario", Kind::Override, open_wardrobe),
         ("LevelUpNotification", "SetNotificationData", Kind::After, level_up_banner),
@@ -476,6 +491,8 @@ pub(super) fn install_all() {
         ("LadderEvents", "OnUpdate", Kind::After, ladder_update),
         ("LadderSprintEvents", "OnUpdate", Kind::After, ladder_update),
         ("LadderSlideEvents", "OnUpdate", Kind::After, ladder_update),
+        ("Door", "OnAreaEnter", Kind::After, door_area_enter),
+        ("Door", "OnAreaExit", Kind::After, door_area_exit),
     ];
     let mut ok = 0;
     // a development switch: CVR_HOOKS_SKIP="Class.Function,..." leaves those to the shims' absence (a bisection aid)

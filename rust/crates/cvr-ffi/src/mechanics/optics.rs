@@ -1412,11 +1412,19 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         s.error = Some(e);
     }
     let code = s.path.code();
+    VR_EYE_ADS.store(s.looking || s.iron_looking, std::sync::atomic::Ordering::Relaxed);
     if s.published != Some(code) {
         cvr_rig::vrik::provider::set_optics_path(code);
         s.published = Some(code);
     }
 }
+static VR_EYE_ADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True while the player's eye is physically aligned behind a mounted optic, integrated sight, or open iron sights.
+pub(in crate::mechanics) fn is_vr_ads() -> bool {
+    VR_EYE_ADS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// PlayerPuppet.OnDetach: drop all cached widget and optic-slot handles before the old world tears down.
 pub(in crate::mechanics) fn detach() {
     let mut dropped = None;
@@ -1433,6 +1441,9 @@ pub(in crate::mechanics) fn detach() {
             s.short05_visibility.clear();
             s.widget_key = None;
             s.hinge_requested = false;
+            s.looking = false;
+            s.iron_looking = false;
+            VR_EYE_ADS.store(false, std::sync::atomic::Ordering::Relaxed);
             dropped = Some((
                 s.optic_slot.take(),
                 std::mem::take(&mut s.hidden_widgets),
@@ -1453,6 +1464,7 @@ pub(in crate::mechanics) fn shutdown() {
             restore_weapon(s);
         }
     }
+    VR_EYE_ADS.store(false, std::sync::atomic::Ordering::Relaxed);
     cvr_rig::vrik::provider::set_optics_path(0);
     cvr_rig::vrik::provider::set_sight_approach(0.0, 0.0, 0.0);
     cvr_rig::vrik::provider::set_sight_line(0.0, 0.0, 0.0);

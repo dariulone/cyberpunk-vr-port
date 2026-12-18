@@ -11,7 +11,7 @@
 //! here.
 use cvr_host::fast::FastMap;
 use core::ffi::{c_char, c_void};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::ffi::CStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -285,6 +285,28 @@ unsafe fn rt_depot_mount(depot: *mut c_void, load_archives: usize, base: *const 
             0,
             0,
         );
+        if !result {
+            let (arc_entries, arc_cnt) = array_parts(group);
+            let mut hashes = Vec::new();
+            for i in 0..arc_cnt as usize {
+                // ArchiveHandleEntry in ArchiveGroup::archives: { Archive* inst (+0x00), i32 handle (+0x08), ... } (0x10 bytes).
+                // Archive starts with DynArray<u64> of resource path hashes (data +0x00, size +0x0C).
+                let inst = field::<*const u8>(arc_entries.add(i * 0x10).cast(), 0);
+                if inst.is_null() {
+                    continue;
+                }
+                let h_ptr = field::<*const u64>(inst.cast(), 0);
+                let n_hash = field::<u32>(inst.cast(), 0x0C) as usize;
+                if !h_ptr.is_null() && n_hash > 0 && n_hash < 500_000 {
+                    hashes.extend_from_slice(core::slice::from_raw_parts(h_ptr, n_hash));
+                }
+            }
+            if !hashes.is_empty() {
+                hashes.sort_unstable();
+                hashes.dedup();
+                let _ = OWN_ARCHIVE_HASHES.set(hashes.into_boxed_slice());
+            }
+        }
         let (names, named) = array_parts((&archives as *const DynArray<[u8; 0x20]>).cast());
         for i in 0..named as usize {
             drop(core::ptr::read(names.add(i * 0x20) as *const EngineString));
@@ -404,6 +426,8 @@ const SPAWN_FROM_TEMPLATE_HASH: u32 = 2509382878; // EntitySpawner: spawns an en
 const MESH_APPEARANCE_DTOR_HASH: u32 = 2901936808; // meshMeshAppearance: destructor (not the deleting one, 2.5)
 const MESH_APPEARANCE_DELETING_DTOR_HASH: u32 = 0xBFDC0ACD; // meshMeshAppearance: scalar deleting destructor (2.51 inlined non-deleting dtor)
 const RELEASE_WEAK_HASH: u32 = 1073024731; // HandleSharedStorage::ReleaseWeak
+const LOAD_EMBEDDED_INLINE_HASH: u32 = 2363106529; // ResourceSerializer: loads CR2W embedded files inline (bypasses mod archives)
+const LOAD_EMBEDDED_EXTERN_HASH: u32 = 1050289175; // ResourceSerializer: loads CR2W embedded files via ResourceLoader (honors mod archives)
 
 /// The game's own last factory: the port's are loaded right after it, into the same index.
 fn last_game_factory() -> u64 {
@@ -434,6 +458,7 @@ type SpawnFromTemplateFn = unsafe extern "C" fn(
     request: *mut u8,
     template: u64,
 ) -> *mut c_void;
+type LoadEmbeddedFn = unsafe extern "C" fn(serializer: *mut u8, request: *mut u8, header: *const u8);
 pub type Fixup = unsafe extern "C" fn(resource: *mut c_void);
 
 // The originals, written by RED4ext's attach before the detour can run.
@@ -447,6 +472,13 @@ static SERIALIZER_LOAD: AtomicUsize = AtomicUsize::new(0);
 static DESERIALIZE: AtomicUsize = AtomicUsize::new(0);
 static SPAWN_FROM_TEMPLATE: AtomicUsize = AtomicUsize::new(0);
 static MESH_APPEARANCE_DTOR: AtomicUsize = AtomicUsize::new(0);
+static LOAD_EMBEDDED_INLINE: AtomicUsize = AtomicUsize::new(0);
+static LOAD_EMBEDDED_EXTERN: AtomicUsize = AtomicUsize::new(0);
+/// Sorted resource path hashes mounted in `cyberpunkvrport.archive`, used to redirect matching
+/// CR2W embedded files (e.g. door `.app`/`.ent` resources baked into `.cookedprefab` files) to
+/// `ResourceLoader` so our archive overrides win over stale inline vanilla copies.
+static OWN_ARCHIVE_HASHES: OnceLock<Box<[u64]>> = OnceLock::new();
+static REDIRECTED_EMBEDDED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// The depot's read of a resource's data and its existence check (main's private mesh data / lookup hooks): a blade
 /// mesh copy's private path reads its source's.
 const DEPOT_REQUEST_HASH: u32 = 2450934495;
@@ -462,6 +494,117 @@ unsafe extern "C" fn detour_depot_request(depot: *mut c_void, out: *const usize,
 unsafe extern "C" fn detour_depot_check(depot: *mut c_void, path: u64) -> bool {
     // SAFETY: as above.
     unsafe { original::<DepotCheckFn>(&DEPOT_CHECK)(depot, crate::blade_mesh::depot_source(path)) }
+}
+
+/// Redirects CR2W embedded entries whose path exists in `cyberpunkvrport.archive` from inline
+/// deserialization (`LOAD_EMBEDDED_INLINE`) to external `ResourceLoader` resolution
+/// (`LOAD_EMBEDDED_EXTERN`), marking their inline root chunk as skipped so vanilla baked copies
+/// inside `.cookedprefab` files cannot shadow our modded `.app`/`.ent` assets.
+unsafe extern "C" fn detour_load_embedded(serializer: *mut u8, request: *mut u8, header: *const u8) {
+    // SAFETY: originals resolved before hook attach; CR2W header and serializer layouts verified in 2.51.
+    unsafe {
+        let inline_fn = original::<LoadEmbeddedFn>(&LOAD_EMBEDDED_INLINE);
+        let extern_addr = LOAD_EMBEDDED_EXTERN.load(Ordering::Acquire);
+        let Some(own) = OWN_ARCHIVE_HASHES.get().filter(|h| !h.is_empty()) else {
+            inline_fn(serializer, request, header);
+            return;
+        };
+        if extern_addr == 0 || serializer.is_null() || request.is_null() || header.is_null() {
+            inline_fn(serializer, request, header);
+            return;
+        }
+        let n_emb = core::ptr::read_unaligned(header.add(0x6C).cast::<u32>()) as usize;
+        let emb_ptr = core::ptr::read_unaligned(header.add(0x60).cast::<*const [u8; 16]>());
+        if n_emb == 0 || emb_ptr.is_null() {
+            inline_fn(serializer, request, header);
+            return;
+        }
+        let imports_ptr = core::ptr::read_unaligned(serializer.add(0x28).cast::<*const u8>());
+        let n_imports = core::ptr::read_unaligned(serializer.add(0x34).cast::<u32>()) as usize;
+        if imports_ptr.is_null() || n_imports == 0 {
+            inline_fn(serializer, request, header);
+            return;
+        }
+
+        // Fast zero-allocation scan: most files have no embedded entry present in our archive.
+        let mut any_match = false;
+        for i in 0..n_emb {
+            let entry = core::ptr::read_unaligned(emb_ptr.add(i));
+            let imp = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) as usize;
+            if (imp & 0xFFFF) == 0 || imp > n_imports {
+                continue;
+            }
+            let path_hash = core::ptr::read_unaligned(imports_ptr.add((imp - 1) * 32).cast::<u64>());
+            if path_hash != 0 && own.binary_search(&path_hash).is_ok() {
+                any_match = true;
+                break;
+            }
+        }
+        if !any_match {
+            inline_fn(serializer, request, header);
+            return;
+        }
+
+        let chunks_ptr = core::ptr::read_unaligned(serializer.add(0x38).cast::<*mut u8>());
+        let n_chunks = core::ptr::read_unaligned(serializer.add(0x44).cast::<u32>()) as usize;
+
+        let mut kept: Vec<[u8; 16]> = Vec::with_capacity(n_emb);
+        let mut overridden: Vec<[u8; 16]> = Vec::new();
+        let mut any_kept = false;
+        for i in 0..n_emb {
+            let mut entry = core::ptr::read_unaligned(emb_ptr.add(i));
+            let imp = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) as usize;
+            let matched = if (imp & 0xFFFF) != 0 && imp <= n_imports {
+                let path_hash = core::ptr::read_unaligned(imports_ptr.add((imp - 1) * 32).cast::<u64>());
+                path_hash != 0 && own.binary_search(&path_hash).is_ok()
+            } else {
+                false
+            };
+            if matched {
+                let chunk_idx = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]) as usize;
+                if !chunks_ptr.is_null() && chunk_idx < n_chunks {
+                    // Chunk entry stride 40: byte +24 is `skip` (cascaded to children in Deserialize & skipped in PostLoad).
+                    *chunks_ptr.add(chunk_idx * 40 + 24) = 1;
+                }
+                overridden.push(entry);
+                entry[0..4].fill(0); // inline loader skips import_idx == 0 while keeping original indices for remaining entries
+            } else if (imp & 0xFFFF) != 0 {
+                any_kept = true;
+            }
+            kept.push(entry);
+        }
+
+        // Both inline and external loaders read only header +0x60 (entries ptr) and +0x6C (count).
+        #[repr(C, align(8))]
+        struct EmbHeader([u8; 0x70]);
+        let mut base_hdr = EmbHeader([0u8; 0x70]);
+        core::ptr::copy_nonoverlapping(header, base_hdr.0.as_mut_ptr(), 0x70);
+
+        if any_kept {
+            let mut hdr_kept = EmbHeader(base_hdr.0);
+            core::ptr::write_unaligned(hdr_kept.0.as_mut_ptr().add(0x60).cast::<*const [u8; 16]>(), kept.as_ptr());
+            core::ptr::write_unaligned(hdr_kept.0.as_mut_ptr().add(0x68).cast::<u32>(), kept.len() as u32);
+            core::ptr::write_unaligned(hdr_kept.0.as_mut_ptr().add(0x6C).cast::<u32>(), kept.len() as u32);
+            inline_fn(serializer, request, hdr_kept.0.as_ptr());
+        }
+
+        let mut hdr_ovr = EmbHeader(base_hdr.0);
+        core::ptr::write_unaligned(hdr_ovr.0.as_mut_ptr().add(0x60).cast::<*const [u8; 16]>(), overridden.as_ptr());
+        core::ptr::write_unaligned(hdr_ovr.0.as_mut_ptr().add(0x68).cast::<u32>(), overridden.len() as u32);
+        core::ptr::write_unaligned(hdr_ovr.0.as_mut_ptr().add(0x6C).cast::<u32>(), overridden.len() as u32);
+        let extern_fn: LoadEmbeddedFn = core::mem::transmute(extern_addr);
+        extern_fn(serializer, request, hdr_ovr.0.as_ptr());
+
+        let count = overridden.len() as u32;
+        let prev = REDIRECTED_EMBEDDED.fetch_add(count, Ordering::Relaxed);
+        if prev < 16 {
+            log!(
+                "[archive] redirected {} embedded resource(s) to mod archive (total {})\n",
+                count,
+                prev + count
+            );
+        }
+    }
 }
 static RELEASE_WEAK: AtomicUsize = AtomicUsize::new(0);
 static DANGLING_APPEARANCE_HANDLES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -500,10 +643,19 @@ struct Prepared {
     animations: FastMap<u64, Vec<Setup>>,
     patches: Vec<Patch>,
     by_target: FastMap<u64, Vec<usize>>,
+    /// True if any manifest patch targets a `worldStreamingWorld` (not a mesh `appearances` patch).
+    has_world_patches: bool,
 }
 static PREPARED: OnceLock<Prepared> = OnceLock::new();
 
 /// The features' fixes (cvr_archive_add_fixup), by type name.
+/// Lock-free fast table avoids `RwLock::read()` contention across all 16 `ResourceThrottler` workers;
+/// `FIXUPS` acts as overflow storage if more than 8 fixups are ever registered.
+const MAX_FAST_FIXUPS: usize = 8;
+static FIXUP_FAST_NAMES: [AtomicU64; MAX_FAST_FIXUPS] = [const { AtomicU64::new(0) }; MAX_FAST_FIXUPS];
+static FIXUP_FAST_FNS: [AtomicUsize; MAX_FAST_FIXUPS] = [const { AtomicUsize::new(0) }; MAX_FAST_FIXUPS];
+static FIXUP_FAST_COUNT: AtomicUsize = AtomicUsize::new(0);
+static FIXUP_OVERFLOW: AtomicBool = AtomicBool::new(false);
 static FIXUPS: RwLock<Vec<(u64, Fixup)>> = RwLock::new(Vec::new());
 
 fn manifest_path() -> PathBuf {
@@ -615,11 +767,13 @@ fn prepare(depot: *mut c_void) {
         patches.len(),
         missing
     );
+    let has_world_patches = patches.iter().any(|p| !p.appearances);
     let _ = PREPARED.set(Prepared {
         factories,
         animations,
         patches,
         by_target,
+        has_world_patches,
     });
 }
 
@@ -706,9 +860,10 @@ fn mount(depot: *mut c_void) {
         )
     };
     log!(
-        "[archive] mounted {} archive(s) from {}{}\n",
+        "[archive] mounted {} archive(s) from {} ({} entries){}\n",
         archives.len(),
         shown,
+        OWN_ARCHIVE_HASHES.get().map_or(0, |h| h.len()),
         if failed { " -- ONE FAILED" } else { "" }
     );
 }
@@ -954,57 +1109,72 @@ fn appearance_dtor_layout_known(code: usize, offset: usize) -> bool {
     code != 0 && cvr_engine::code::read::<[u8; 5]>(code + offset) == Some(RELEASE_ARRAY)
 }
 
-/// The serializer context's serializables (DynArray<Handle<ISerializable>> at +0x230, 2.5 as ArchiveXL has it).
-///
-/// # Safety
-/// `context` is the serializer's context.
-unsafe fn serializables(context: *mut u8) -> Vec<*mut c_void> {
-    // SAFETY: the caller's; a DynArray is {entries, capacity u32, size u32}, a Handle {instance, refcount}.
-    unsafe {
-        let entries = (context.add(0x230) as *const *const [*mut c_void; 2]).read();
-        let size = (context.add(0x23C) as *const u32).read();
-        (0..size as usize)
-            .map(|i| (*entries.add(i))[0])
-            .filter(|p| !p.is_null())
-            .collect()
-    }
+/// Cached FNV1a64 hash of `"worldStreamingWorld"`.
+#[inline]
+fn world_streaming_world_type() -> u64 {
+    static HASH: OnceLock<u64> = OnceLock::new();
+    *HASH.get_or_init(|| fnv1a64(b"worldStreamingWorld"))
 }
 
 /// The features' fixes, each on the resources of its type; and a streaming block patched into a streaming world: one
 /// more block reference, already holding its loaded block.
+/// Zero heap allocations and lock-free on the hot `ResourceThrottler` path.
 unsafe extern "C" fn detour_dependencies_ready(context: *mut u8) {
     world_widget_limit_check();
     if !context.is_null() {
-        let fixups = FIXUPS.read().unwrap_or_else(|e| e.into_inner());
-        let patched = PREPARED.get().is_some_and(|p| !p.by_target.is_empty());
-        if !fixups.is_empty() || patched {
-            // SAFETY: the context the serializer hands its dependencies-ready step.
-            let list = unsafe { serializables(context) };
-            if !fixups.is_empty() {
-                for &serializable in &list {
-                    // SAFETY: a live serializable of this context.
+        let fast_n = FIXUP_FAST_COUNT.load(Ordering::Acquire);
+        let overflow = FIXUP_OVERFLOW.load(Ordering::Acquire);
+        let world_patched = PREPARED.get().is_some_and(|p| p.has_world_patches);
+        if fast_n != 0 || overflow || world_patched {
+            // SAFETY: DynArray<Handle<ISerializable>> at +0x230: {entries, capacity u32, size u32}.
+            let entries = unsafe { (context.add(0x230) as *const *const [*mut c_void; 2]).read() };
+            let size = unsafe { (context.add(0x23C) as *const u32).read() } as usize;
+            if !entries.is_null() && size != 0 {
+                let slice = unsafe { core::slice::from_raw_parts(entries, size) };
+                let world_ty = if world_patched { world_streaming_world_type() } else { 0 };
+                let overflow_guard = if overflow {
+                    Some(FIXUPS.read().unwrap_or_else(|e| e.into_inner()))
+                } else {
+                    None
+                };
+                for handle in slice {
+                    let serializable = handle[0];
+                    if serializable.is_null() {
+                        continue;
+                    }
+                    // SAFETY: live serializable of this context — queried once per entry.
                     let ty = unsafe { rt_serializable_type(serializable) };
-                    for &(name, fix) in fixups.iter() {
-                        if name == ty {
-                            unsafe { fix(serializable) };
+                    if let Some(ref fixups) = overflow_guard {
+                        for &(name, fix) in fixups.iter() {
+                            if name == ty {
+                                unsafe { fix(serializable) };
+                            }
+                        }
+                    } else {
+                        for i in 0..fast_n {
+                            if FIXUP_FAST_NAMES[i].load(Ordering::Relaxed) == ty {
+                                let fp = FIXUP_FAST_FNS[i].load(Ordering::Relaxed);
+                                if fp != 0 {
+                                    let fix: Fixup = unsafe { core::mem::transmute(fp) };
+                                    unsafe { fix(serializable) };
+                                }
+                            }
                         }
                     }
-                }
-            }
-            if patched {
-                for &world in list.iter().filter(|&&s| type_is(s, "worldStreamingWorld")) {
-                    // SAFETY: a streaming world of this context.
-                    for patch in patches_of(unsafe { rt_resource_path(world) }) {
-                        if ready(patch).is_none() {
-                            continue;
+                    if world_patched && ty == world_ty {
+                        // SAFETY: a streaming world of this context.
+                        for patch in patches_of(unsafe { rt_resource_path(serializable) }) {
+                            if ready(patch).is_none() {
+                                continue;
+                            }
+                            let token = *patch.token.lock().unwrap_or_else(|e| e.into_inner());
+                            // SAFETY: one more block reference holding the loaded block's token.
+                            unsafe { rt_world_add_block(serializable, patch.source, &token) };
+                            log!(
+                                "[archive] streaming block {} merged into its world\n",
+                                patch.name
+                            );
                         }
-                        let token = *patch.token.lock().unwrap_or_else(|e| e.into_inner());
-                        // SAFETY: one more block reference holding the loaded block's token.
-                        unsafe { rt_world_add_block(world, patch.source, &token) };
-                        log!(
-                            "[archive] streaming block {} merged into its world\n",
-                            patch.name
-                        );
                     }
                 }
             }
@@ -1257,10 +1427,16 @@ pub extern "C" fn cvr_archive_add_fixup(type_name: *const c_char, fix: Option<Fi
     };
     // SAFETY: a NUL-terminated type name.
     let name = fnv1a64(unsafe { CStr::from_ptr(type_name) }.to_bytes());
-    FIXUPS
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((name, fix));
+    let mut g = FIXUPS.write().unwrap_or_else(|e| e.into_inner());
+    let idx = g.len();
+    g.push((name, fix));
+    if idx < MAX_FAST_FIXUPS {
+        FIXUP_FAST_NAMES[idx].store(name, Ordering::Relaxed);
+        FIXUP_FAST_FNS[idx].store(fix as usize, Ordering::Relaxed);
+        FIXUP_FAST_COUNT.store(idx + 1, Ordering::Release);
+    } else {
+        FIXUP_OVERFLOW.store(true, Ordering::Release);
+    }
 }
 
 /// Install: earlier releases' copies out of archive\pc\mod, the world widget limit lifted, the manifest read and the
@@ -1379,5 +1555,16 @@ pub unsafe extern "C" fn cvr_archive_install(handle: PluginHandle, sdk: *const S
     } else {
         log!("[archive] mesh appearance release guard NOT hooked: unknown destructor layout\n");
     }
-    log!("[archive] {hooked} of 9 engine paths hooked\n");
+    if let Some(load_extern) = reloc::resolve(LOAD_EMBEDDED_EXTERN_HASH) {
+        LOAD_EMBEDDED_EXTERN.store(load_extern, Ordering::Release);
+        hooked += hook(
+            LOAD_EMBEDDED_INLINE_HASH,
+            detour_load_embedded as *const () as usize,
+            &LOAD_EMBEDDED_INLINE,
+            "embedded resource overrides",
+        );
+    } else {
+        log!("[archive] embedded resource overrides NOT hooked\n");
+    }
+    log!("[archive] {hooked} of 10 engine paths hooked\n");
 }

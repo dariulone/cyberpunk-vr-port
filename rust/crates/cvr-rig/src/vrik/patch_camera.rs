@@ -34,6 +34,24 @@ use cvr_engine::code::{find_pattern, read, read_bytes, write};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+/// Lock-free 360-degree backflip pitch overlay (radians) set by Blade Protocol wall-backflip traversal.
+/// Composed into the on-foot `head` quaternion in `PatchCamera` so both eyes stay stereo-locked with zero
+/// camera-entity takeover or `FPPCameraComponent` gimbal clamp.
+static BACKFLIP_PITCH_RAD: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the native on-foot backflip camera pitch offset in radians (0.0 clears).
+pub fn set_backflip_pitch_rad(rad: f32) {
+    let clean = if rad.is_finite() { rad } else { 0.0 };
+    BACKFLIP_PITCH_RAD.store(clean.to_bits(), Ordering::Release);
+}
+
+/// Reads the current native backflip camera pitch offset in radians.
+#[inline]
+pub fn backflip_pitch_rad() -> f32 {
+    let rad = f32::from_bits(BACKFLIP_PITCH_RAD.load(Ordering::Acquire));
+    if rad.is_finite() { rad } else { 0.0 }
+}
+
 #[allow(non_upper_case_globals)]
 extern "C" {
     static CyberpunkVR_RuntimeDiagnostics: i32;
@@ -1024,6 +1042,13 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         }
                         // XR (x, y, z) -> game (x, -z, y); yaw * pitch * HMD.
                         let mut head = mul_quat([0.0, 0.0, h_sy, h_cy], [g_headingPitchS, 0.0, 0.0, g_headingPitchC]);
+                        // Native 360° wall-backflip pitch overlay (Blade Protocol), strictly on-foot outside vehicles,
+                        // braindance, and Tier 4+ cutscenes so both stereo eyes stay locked without extra camera entities.
+                        let bp_rad = backflip_pitch_rad();
+                        if bp_rad.abs() > 1e-4 && !g_isInVehicle && g_bdActive.load(Ordering::Relaxed) == 0 && g_sceneTier.load(Ordering::Relaxed) < 4 {
+                            let half = bp_rad * 0.5;
+                            head = mul_quat(head, [sin(half), 0.0, 0.0, cos(half)]);
+                        }
                         // A BRAINDANCE / SCENE-GATE CAMERA HAS NO BODY HEADING: the scene camera's own (filtered) aim
                         // is the base, with any room-turn `taken` offset applied in world Z (left-multiplied so pitch
                         // stays level) and published to `RESUME_VIEW` so exiting never snaps yaw.

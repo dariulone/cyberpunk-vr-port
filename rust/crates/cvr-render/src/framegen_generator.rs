@@ -1192,16 +1192,12 @@ impl Eye {
         bytes
     }
     #[allow(clippy::too_many_arguments)]
-    unsafe fn interpolate(
+    unsafe fn prepare_ffx(
         &mut self,
         list: &ID3D12GraphicsCommandList,
-        color: &ID3D12Resource,
-        color_state: i32,
         inputs: &Inputs,
         frame_ms: f64,
-        reset: bool,
         frame_id: u64,
-        nvidia: bool,
     ) -> bool {
         let cam = &inputs.camera;
         let (rw, rh) = (self.render_width, self.render_height);
@@ -1270,21 +1266,39 @@ impl Eye {
             camera_right: cam.right,
             camera_forward: cam.forward,
         };
-        if !ffx(
+        ffx(
             ffxFrameInterpolationPrepare(self.fi.ptr(), &p),
             "Frame interpolation prepare",
-        ) {
-            return false;
-        }
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dispatch_ffx(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        color: &ID3D12Resource,
+        color_state: i32,
+        inputs: &Inputs,
+        frame_ms: f64,
+        reset: bool,
+        frame_id: u64,
+        nvidia: bool,
+    ) -> bool {
+        let cam = &inputs.camera;
+        let (rw, rh) = (self.render_width, self.render_height);
+        let command_list = ffxGetCommandListDX12(list.as_raw());
         let units = if nvidia { 32.0f32 } else { 1.0f32 };
         let d = FfxFrameInterpolationDispatchDescription {
             flags: 0,
-            command_list: p.command_list,
+            command_list,
             display_size: FfxDimensions2D {
                 width: self.width,
                 height: self.height,
             },
-            render_size: p.render_size,
+            render_size: FfxDimensions2D {
+                width: rw,
+                height: rh,
+            },
             current_back_buffer: resource(
                 color.as_raw(),
                 color_state,
@@ -1312,24 +1326,46 @@ impl Eye {
                 y: 1.0 / (units * self.flow_height as f32),
             },
             optical_flow_block_size: 8,
-            camera_near: p.camera_near,
-            camera_far: p.camera_far,
-            camera_fov_angle_vertical: p.camera_fov_angle_vertical,
+            camera_near: cam.near_plane,
+            camera_far: cam.far_plane,
+            camera_fov_angle_vertical: cam.vertical_fov,
             view_space_to_meters_factor: 1.0,
-            frame_time_delta: p.frame_time_delta,
+            frame_time_delta: frame_ms as f32,
             reset,
             back_buffer_transfer_function: FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB,
             min_max_luminance: [0.0, 1.0],
             frame_id,
-            dilated_depth: p.dilated_depth,
-            dilated_motion_vectors: p.dilated_motion_vectors,
-            reconstructed_prev_depth: p.reconstructed_prev_depth,
+            dilated_depth: texture_resource(&self.depth, FFX_RESOURCE_STATE_UNORDERED_ACCESS),
+            dilated_motion_vectors: texture_resource(
+                &self.motion,
+                FFX_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+            reconstructed_prev_depth: texture_resource(
+                &self.previous_depth,
+                FFX_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
             distortion_field: FfxResource::default(),
         };
         ffx(
             ffxFrameInterpolationDispatch(self.fi.ptr(), &d),
             "Frame interpolation dispatch",
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn interpolate(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        color: &ID3D12Resource,
+        color_state: i32,
+        inputs: &Inputs,
+        frame_ms: f64,
+        reset: bool,
+        frame_id: u64,
+        nvidia: bool,
+    ) -> bool {
+        self.prepare_ffx(list, inputs, frame_ms, frame_id)
+            && self.dispatch_ffx(list, color, color_state, inputs, frame_ms, reset, frame_id, nvidia)
     }
 }
 
@@ -1413,8 +1449,8 @@ unsafe fn lease(inputs: *const Inputs) -> Arc<Record> {
     Arc::increment_strong_count(record);
     Arc::from_raw(record)
 }
-fn metrics_enabled() -> bool {
-    framegen_core::cvr_framegen_metrics_enabled()
+fn timing_needed() -> bool {
+    framegen_core::cvr_framegen_pacing_timing_needed()
 }
 
 impl Impl {
@@ -1814,7 +1850,7 @@ impl Impl {
         evaluated
     }
     fn retire_timing(&mut self) {
-        if metrics_enabled() {
+        if timing_needed() {
             return;
         }
         self.timing_unavailable = false;
@@ -1836,7 +1872,7 @@ impl Impl {
         self.frequency = 0;
     }
     unsafe fn timing_ready(&mut self) -> bool {
-        if !metrics_enabled() {
+        if !timing_needed() {
             self.retire_timing();
             return false;
         }
@@ -2633,10 +2669,12 @@ impl Impl {
             cmd.ResourceBarrier(&back);
         };
         if optical_flow {
-            // NVIDIA OFA 2-list cross-eye batched pipeline:
-            //   1. List 1 (`list`): batch COPY->READ on colors + Pack + SceneCut (moves SceneCut off post-OFA path;
-            //      colors stay READ across OFA so they are transitioned only once per pair).
-            //   2. Launch both eyes' OFA hardware jobs back-to-back before queue-waiting on either fence.
+            // NVIDIA OFA 2-list cross-eye batched pipeline (keeps only 2 high-priority submissions per pair so the
+            // game's render queue runs uninterrupted on the 3D/Compute engines while hardware OFA executes; measured
+            // on RTX 5070 Ti: splitting Prepare into a 3rd mid-OFA list saved ~0.15 ms span while tripling >26 ms
+            // game GPU preemption spikes):
+            //   1. List 1 (`list`): batch COPY->READ on colors + Pack + SceneCut.
+            //   2. Launch both eyes' OFA hardware jobs back-to-back, then Wait (skipped if already completed).
             //   3. List 2 (`finish`): batched Flow + single PrepareInputs + FFX interpolate + restore colors READ->COPY.
             {
                 let mut pre = Vec::with_capacity(4);
@@ -2778,10 +2816,10 @@ impl Impl {
                 }
                 for e in 0..2 {
                     let waited = self.eyes[e].as_ref().is_some_and(|eye| {
-                        eye.nv
-                            .fence
-                            .as_ref()
-                            .is_some_and(|f| self.queue.Wait(f, eye.nv.value).is_ok())
+                        eye.nv.fence.as_ref().is_some_and(|f| {
+                            f.GetCompletedValue() >= eye.nv.value
+                                || self.queue.Wait(f, eye.nv.value).is_ok()
+                        })
                     });
                     if !waited {
                         self.failed = true;
@@ -3375,7 +3413,7 @@ unsafe fn generate_inner(
     if result && !interpolated.is_null() {
         *interpolated = !reset;
     }
-    if metrics_enabled() {
+    if framegen_core::cvr_framegen_metrics_enabled() {
         let bytes = g
             .bytes()
             .wrapping_add(crate::framegen_inputs::cvr_framegen_input_vram());

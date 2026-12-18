@@ -563,7 +563,9 @@ pub static CyberpunkVR_FramegenPairGaps: AtomicU64 = AtomicU64::new(0);
 pub static CyberpunkVR_FramegenThreePeriods: AtomicU32 = AtomicU32::new(0);
 /// Framegen's pacing per released frame (runtime diagnostics only), a ring of 8192 rows: the end of the Present, the
 /// time waiting for the schedule's lock, the game's smoothed work, the previous and the new target, the display cycle
-/// (NaN when not steady), the period, the interval, the hold, the time held, the release, 0.
+/// (NaN when not steady), the period, the interval, the hold, the time held, the release, 0. On the game thread
+/// columns 0..2 are the time after ReflexSleep, the duration of ReflexSleep and the smoothed wake-to-Present
+/// lead. Column 9 is only the additional timer wait. Column 11 is the smoothed unpaced frame time.
 #[no_mangle]
 pub static mut CyberpunkVR_PaceTrace: [[f64; 12]; 8192] = [[0.0; 12]; 8192];
 #[no_mangle]
@@ -643,6 +645,16 @@ pub extern "C" fn cvr_framegen_set_depth_capture_enabled(value: bool) {
 #[no_mangle]
 pub extern "C" fn cvr_framegen_metrics_enabled() -> bool {
     METRICS.load(Ordering::Relaxed)
+}
+/// True whenever generator GPU timestamps should be recorded: either the FPS overlay is on,
+/// or auto-pacing needs live `GEN_SPAN_MS` (`!finished_capture` runtimes like VDXR/Simulator)
+/// so pacing behavior never depends on whether the FPS overlay is visible.
+#[no_mangle]
+pub extern "C" fn cvr_framegen_pacing_timing_needed() -> bool {
+    METRICS.load(Ordering::Relaxed)
+        || (ENABLED.load(Ordering::Relaxed)
+            && AUTO_PACE.load(Ordering::Relaxed)
+            && !FINISHED_CAPTURE_MODE.load(Ordering::Relaxed))
 }
 unsafe extern "C" fn metrics_enabled() -> bool {
     cvr_framegen_metrics_enabled()
@@ -1093,6 +1105,19 @@ fn gt_pacer_fresh(now: f64) -> bool {
     let last = f64_load(&GT_PACER_LAST_MS);
     last > 0.0 && now >= last && now - last <= 250.0
 }
+/// Only advertise the real-frame cadence once the GT hook has actually taken over from Present.
+/// The driver needs the interval, not the phase correction that belongs to the XR consumer.
+#[no_mangle]
+pub extern "C" fn cvr_framegen_reflex_interval_us() -> u32 {
+    if !cvr_framegen_pacing_active() || !gt_pacer_fresh(now_ms()) {
+        return 0;
+    }
+    (f64_load(&PACING_INTERVAL_MS) * 1000.0).round() as u32
+}
+fn gt_pacer_seen_recently(now: f64) -> bool {
+    let last = f64_load(&GT_PACER_LAST_MS);
+    last > 0.0 && now >= last && now - last <= 2500.0
+}
 #[cfg(test)]
 fn target_hz(
     hz: f64,
@@ -1146,7 +1171,7 @@ pub fn target_game_hz() -> f64 {
         PACING_READY.load(Ordering::Relaxed),
         f64_load(&PACING_READY_LAST_MS),
         now,
-        gt_pacer_fresh(now),
+        gt_pacer_seen_recently(now),
     )
 }
 #[no_mangle]
@@ -1529,35 +1554,47 @@ impl PhaseLockedPacing {
 /// GameThread phase-locked pacer: sleeps at `RenderDevice::ReflexSleep` (end of frame N's `CBaseEngine::Tick`,
 /// immediately BEFORE frame N+1 samples `PatchCamera`) so the pacing sleep sits OUTSIDE `PatchCamera -> Present`
 /// instead of inflating head-pose age by +10..16 ms on `RenderThread`.
+///
+/// Paces `wake_target` directly on the `interval` cadence (PLL) with a small bounded phase nudge from where
+/// `Present` actually lands relative to the consumer parity grid. Stepping `wake_target` directly instead of
+/// `present_target - lead(t)` prevents positive-feedback stretching when pipeline queuing `lead` varies
+/// (`25..35 ms > interval`), and computing un-paced busy time by subtracting `hold_ms` avoids falsely shutting
+/// the pacer off when a pipelined 45 Hz game hits `now - last_present == 22.22 ms`.
 #[derive(Clone, Copy, Default)]
 struct GtPacer {
-    wakes: [f64; 4],
+    /// `(wake_ms, hold_ms)` for in-flight frames launched by GameThread.
+    wakes: [(f64, f64); 4],
     wake_head: usize,
     wake_len: usize,
     /// Smoothed elapsed time from GameThread wake -> Present end (ms).
     lead: f64,
-    /// Bounded closed-loop integral phase trim (ms) from actual Present landing vs consumer grid.
-    phase_trim: f64,
-    /// Smoothed GameThread tick duration (ms).
+    /// One-shot bounded proportional phase nudge (ms) from latest Present phase error, consumed by `hold()`.
+    phase_nudge: f64,
+    /// Smoothed GameThread active tick duration (excluding pacing sleep, ms).
     gt_work: f64,
-    /// Smoothed un-paced busy time per frame (`present_ms - max(prev_present_ms, wake_ms)`, ms).
+    /// Smoothed un-paced busy time per frame (ms, for telemetry & opt-in CadenceLock).
     busy: f64,
-    /// Last unsmoothed busy sample for CadenceLock.
+    /// Last unsmoothed un-paced busy sample for CadenceLock.
     last_busy: f64,
     last_present: f64,
     last_wake: f64,
     last_hold: f64,
-    target: f64,
+    /// Planned wake timestamp for the next GameThread frame (ms).
+    wake_target: f64,
 }
 impl GtPacer {
     fn reset(&mut self) {
         *self = GtPacer::default();
     }
     fn target(&self) -> f64 {
-        self.target
+        if self.wake_target > 0.0 {
+            self.wake_target + self.lead
+        } else {
+            0.0
+        }
     }
     fn lead(&self) -> f64 {
-        self.lead + self.phase_trim
+        self.lead
     }
     fn busy(&self) -> f64 {
         self.busy
@@ -1569,80 +1606,24 @@ impl GtPacer {
             f64::NAN
         }
     }
-    fn push_wake(&mut self, wake_ms: f64) {
+    fn push_wake(&mut self, wake_ms: f64, hold_ms: f64) {
         if self.wake_len == self.wakes.len() {
             self.wake_head = (self.wake_head + 1) % self.wakes.len();
             self.wake_len -= 1;
         }
         let tail = (self.wake_head + self.wake_len) % self.wakes.len();
-        self.wakes[tail] = wake_ms;
+        self.wakes[tail] = (wake_ms, hold_ms);
         self.wake_len += 1;
         self.last_wake = wake_ms;
+        // Re-anchor if the OS delayed wake well past target so the next frame doesn't burst to catch up.
+        if self.wake_target > 0.0 && wake_ms - self.wake_target > 3.0 {
+            self.wake_target = wake_ms;
+        }
     }
     /// Called at the end of `hooked_present()` (no sleep): matches this Present with the GameThread wake that
-    /// produced it, updates `lead` (`present - wake`) and un-paced `busy` time, and applies a bounded closed-loop
-    /// phase trim against the consumer parity grid so Present locks precisely even across cold starts or pipelining.
+    /// produced it, updates `lead` (`present - wake`) and true un-paced `busy` time, and computes a gentle
+    /// bounded phase nudge toward the consumer parity grid.
     fn on_present(
-        &mut self,
-        now: f64,
-        consumer_cycle: f64,
-        period: f64,
-        interval: f64,
-        lead_before_consumer: f64,
-    ) {
-        if !now.is_finite() {
-            return;
-        }
-        // Discard stale wakes from loads/menus (>100 ms old).
-        while self.wake_len > 0 {
-            let oldest = self.wakes[self.wake_head];
-            if now - oldest > 100.0 || now < oldest {
-                self.wake_head = (self.wake_head + 1) % self.wakes.len();
-                self.wake_len -= 1;
-            } else {
-                break;
-            }
-        }
-        if self.wake_len > 0 {
-            let wake_ms = self.wakes[self.wake_head];
-            let dt = now - wake_ms;
-            // A Present arriving <3 ms after wake belongs to an earlier pre-pacer frame already in flight:
-            // leave `wake_ms` in the ring for the frame it actually launched.
-            if dt >= 3.0 && dt < 100.0 {
-                self.wake_head = (self.wake_head + 1) % self.wakes.len();
-                self.wake_len -= 1;
-                self.lead = if self.lead > 0.0 { self.lead + (dt - self.lead) * 0.25 } else { dt };
-                let start = if self.last_present > 0.0 { self.last_present.max(wake_ms) } else { wake_ms };
-                let busy = now - start;
-                if busy > 0.5 && busy < 100.0 {
-                    self.last_busy = busy;
-                    self.busy = if self.busy > 0.0 { self.busy + (busy - self.busy) * 0.20 } else { busy };
-                }
-            }
-        }
-        if self.last_hold > 0.5
-            && consumer_cycle.is_finite()
-            && period.is_finite()
-            && period > 0.0
-            && interval >= period * 2.0
-            && now >= consumer_cycle
-            && now - consumer_cycle <= 250.0
-        {
-            let grid = consumer_cycle - lead_before_consumer;
-            let rem = (now - grid).rem_euclid(interval);
-            let err = if rem > interval * 0.5 { rem - interval } else { rem };
-            if err.abs() < interval * 0.40 {
-                let cap = period * 0.75;
-                self.phase_trim = (self.phase_trim + (err * 0.30).clamp(-2.5, 2.5)).clamp(-cap, cap);
-            }
-        } else if self.last_hold <= 0.5 {
-            self.phase_trim *= 0.9;
-        }
-        self.last_present = now;
-    }
-    /// Compute how long `GameThread` should sleep before starting the next frame's `PatchCamera`, so its Present
-    /// lands on the consumer parity grid (`consumer_cycle - lead_before_consumer` modulo `interval`).
-    fn hold(
         &mut self,
         now: f64,
         consumer_cycle: f64,
@@ -1650,15 +1631,77 @@ impl GtPacer {
         period: f64,
         interval: f64,
         lead_before_consumer: f64,
-    ) -> f64 {
+    ) {
+        if !now.is_finite() {
+            return;
+        }
+        // Discard stale wakes from loads/menus (>120 ms old).
+        while self.wake_len > 0 {
+            let (oldest, _) = self.wakes[self.wake_head];
+            if now - oldest > 120.0 || now < oldest {
+                self.wake_head = (self.wake_head + 1) % self.wakes.len();
+                self.wake_len -= 1;
+            } else {
+                break;
+            }
+        }
+        if self.wake_len > 0 {
+            let (wake_ms, hold_ms) = self.wakes[self.wake_head];
+            let dt = now - wake_ms;
+            // A Present arriving <3 ms after wake belongs to an earlier pre-pacer frame already in flight:
+            // leave `wake_ms` in the ring for the frame it actually launched.
+            if dt >= 3.0 && dt < 120.0 {
+                self.wake_head = (self.wake_head + 1) % self.wakes.len();
+                self.wake_len -= 1;
+                self.lead = if self.lead > 0.0 { self.lead + (dt - self.lead) * 0.20 } else { dt };
+                // True un-paced busy time: when pipelined (wake_ms < last_present), subtract this frame's
+                // intentional pacing sleep so a smoothly paced 22.22 ms game isn't misread as 100% busy.
+                let busy = if self.last_present > 0.0 && now > self.last_present && self.last_present > wake_ms {
+                    let present_dt = now - self.last_present;
+                    (present_dt - hold_ms).max(self.gt_work)
+                } else {
+                    dt
+                };
+                if busy > 0.5 && busy < 120.0 {
+                    self.last_busy = busy;
+                    self.busy = if self.busy > 0.0 { self.busy + (busy - self.busy) * 0.20 } else { busy };
+                }
+            }
+        }
+        if period.is_finite() && period > 0.0 && interval >= period * 2.0 {
+            if consumer_cycle.is_finite() && now >= consumer_cycle && now - consumer_cycle <= 250.0 {
+                let grid = consumer_cycle - lead_before_consumer;
+                let rem = (now - grid).rem_euclid(interval);
+                let err = if rem > interval * 0.5 { rem - interval } else { rem };
+                // Prefer delaying slightly when near the opposite half-cycle (err > +0.35*interval) so phase
+                // lock glides cleanly into the next consumer parity slot without creating a PairGap burst.
+                let nudge = if err > interval * 0.35 {
+                    ((interval - err) * 0.20).clamp(0.2, 1.5)
+                } else {
+                    (-err * 0.20).clamp(-1.2, 1.5)
+                };
+                self.phase_nudge = nudge;
+            } else if display_cycle.is_finite() && now >= display_cycle && now - display_cycle <= 500.0 {
+                let grid = display_cycle + period * 0.5;
+                let rem = (now - grid).rem_euclid(period);
+                let err = if rem > period * 0.5 { rem - period } else { rem };
+                self.phase_nudge = (-err * 0.20).clamp(-1.0, 1.2);
+            }
+        }
+        self.last_present = now;
+    }
+    /// Compute how long `GameThread` should sleep before starting the next frame's `PatchCamera`, stepping
+    /// `wake_target` cleanly by `interval` plus a gentle bounded phase nudge from `on_present`.
+    fn hold(&mut self, tick_end: f64, now: f64, period: f64, interval: f64) -> f64 {
         if !now.is_finite() || !period.is_finite() || period <= 0.0 || !interval.is_finite() {
             self.reset();
             return 0.0;
         }
         let interval = interval.max(period * 2.0);
-        if self.last_wake > 0.0 && now > self.last_wake {
-            let gt = now - self.last_wake;
-            if gt > 0.2 && gt < 100.0 {
+        // The native Reflex call and our timer share one deadline. Only work up to the call is GT work.
+        if self.last_wake > 0.0 && tick_end > self.last_wake {
+            let gt = tick_end - self.last_wake;
+            if gt > 0.2 && gt < 120.0 {
                 self.gt_work = if self.gt_work > 0.0 {
                     self.gt_work + (gt - self.gt_work) * 0.125
                 } else {
@@ -1666,42 +1709,37 @@ impl GtPacer {
                 };
             }
         }
-        // Never hold back a game that cannot sustain the two-period budget.
-        if self.busy >= interval - 0.5 || self.gt_work >= interval - 0.5 {
-            self.target = 0.0;
+        let nudge = self.phase_nudge;
+        self.phase_nudge = 0.0;
+
+        // Cold start or resume after load/menu pause: start immediately without a slam sleep.
+        if self.wake_target == 0.0
+            || now < self.wake_target - interval
+            || now - self.wake_target > interval * 3.0
+        {
+            self.wake_target = now;
             self.last_hold = 0.0;
             return 0.0;
         }
-        let base_lead = if self.lead > 0.0 {
-            self.lead
+        let nominal = self.wake_target + interval;
+        // Never hold back a frame that already exceeded the cadence budget (CPU or GPU backpressure).
+        if now >= nominal {
+            self.wake_target = now;
+            self.last_hold = 0.0;
+            return 0.0;
+        }
+        let next_wake = (nominal + nudge).max(now);
+        let raw_hold = next_wake - now;
+        if raw_hold > 0.2 {
+            let hold = raw_hold.min(interval + 1.5);
+            self.wake_target = now + hold;
+            self.last_hold = hold;
+            hold
         } else {
-            self.gt_work.max(period * 0.5)
-        };
-        let lead = (base_lead + self.phase_trim).clamp(0.0, interval * 1.5);
-        let earliest = now + lead;
-        let desired = if self.target > 0.0 && earliest - self.target < interval * 2.0 {
-            (self.target + interval).max(earliest)
-        } else {
-            earliest
-        };
-        let next = snap_to_phase(
-            desired,
-            now,
-            consumer_cycle,
-            display_cycle,
-            period,
-            interval,
-            lead_before_consumer,
-        );
-        self.target = next;
-        let raw_hold = (next - lead) - now;
-        let hold = if raw_hold > 0.2 {
-            raw_hold.min((interval + period).min(80.0))
-        } else {
+            self.wake_target = now;
+            self.last_hold = 0.0;
             0.0
-        };
-        self.last_hold = hold;
-        hold
+        }
     }
 }
 
@@ -1764,18 +1802,18 @@ static PACE: Mutex<Pace> = Mutex::new(Pace {
     gt_handle: core::ptr::null_mut(),
     phase: PhaseLockedPacing { target: 0.0, released: 0.0, work: 0.0 },
     gt: GtPacer {
-        wakes: [0.0; 4],
+        wakes: [(0.0, 0.0); 4],
         wake_head: 0,
         wake_len: 0,
         lead: 0.0,
-        phase_trim: 0.0,
+        phase_nudge: 0.0,
         gt_work: 0.0,
         busy: 0.0,
         last_busy: 0.0,
         last_present: 0.0,
         last_wake: 0.0,
         last_hold: 0.0,
-        target: 0.0,
+        wake_target: 0.0,
     },
     cadence: CadenceLock { window_start: 0.0, period: 0.0, frames: 0, over: 0, tight: 0, three: false },
 });
@@ -1783,8 +1821,7 @@ static PACE: Mutex<Pace> = Mutex::new(Pace {
 /// PaceGameThread: called on Cyberpunk's GameThread at `RenderDevice::ReflexSleep` (end of frame N's tick,
 /// immediately BEFORE frame N+1 samples `PatchCamera`). Sleeps outside the `PatchCamera -> Present` window so
 /// framegen pacing keeps exact 45/90 consumer-parity cadence without adding +10..16 ms of stale pose latency.
-#[no_mangle]
-pub extern "C" fn cvr_framegen_pace_game_thread() {
+pub fn pace_game_thread(tick_end: f64) {
     let now_enter = now_ms();
     f64_store(&GT_PACER_LAST_MS, now_enter);
     let period = DISPLAY_PERIOD.load(Ordering::Relaxed);
@@ -1794,7 +1831,6 @@ pub extern "C" fn cvr_framegen_pace_game_thread() {
         return;
     }
     let diag = diagnostics();
-    let entered = if diag { now_enter } else { 0.0 };
     let (hold, wait_handle, trace_meta) = {
         let mut guard = PACE.lock().unwrap_or_else(|e| e.into_inner());
         let timer = &mut *guard;
@@ -1823,17 +1859,8 @@ pub extern "C" fn cvr_framegen_pace_game_thread() {
         } else {
             f64::NAN
         };
-        let lead_phase = lead_before_consumer(
-            per,
-            interval,
-            FINISHED_CAPTURE_MODE.load(Ordering::Relaxed),
-            f64_load(&CAPTURE_GPU_Q_MS),
-            f64_load(&GEN_SPAN_MS),
-        );
         let prev_target = timer.gt.target();
-        let hold = timer
-            .gt
-            .hold(now, consumer_cycle, display_cycle, per, interval, lead_phase);
+        let hold = timer.gt.hold(tick_end, now, per, interval);
         if hold > 0.0 && timer.gt_handle.is_null() {
             // SAFETY: plain Win32 timer creation.
             timer.gt_handle = unsafe {
@@ -1867,14 +1894,15 @@ pub extern "C" fn cvr_framegen_pace_game_thread() {
     f64_store(&GT_PACER_LAST_MS, released);
     {
         let mut guard = PACE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.gt.push_wake(released);
+        // Account for actual time in both waits, including cases where Reflex used the entire budget.
+        guard.gt.push_wake(released, released - tick_end);
     }
     if diag {
         let (now, lead, prev_target, target, cyc, per, interval, busy) = trace_meta;
         let n = CyberpunkVR_PaceTraceCount.load(Ordering::Relaxed);
         let row = [
             now,
-            now - entered,
+            now_enter - tick_end,
             lead,
             prev_target,
             target,
@@ -1914,6 +1942,7 @@ pub extern "C" fn cvr_framegen_pace_rendered_frame() {
         let per = period as f64 * 1e-6;
         let interval = f64_load(&PACING_INTERVAL_MS).max(per * 2.0);
         let steady = CYCLE_STEADY.load(Ordering::Relaxed);
+        let display_cycle = if steady { f64_load(&DISPLAY_CYCLE_MS) } else { f64::NAN };
         let consumer_cycle = if steady {
             let c = f64_load(&CONSUMER_CYCLE_MS);
             if c > 0.0 { c } else { f64::NAN }
@@ -1929,7 +1958,9 @@ pub extern "C" fn cvr_framegen_pace_rendered_frame() {
         );
         let mut guard = PACE.lock().unwrap_or_else(|e| e.into_inner());
         guard.phase.reset();
-        guard.gt.on_present(now, consumer_cycle, per, interval, lead_phase);
+        guard
+            .gt
+            .on_present(now, consumer_cycle, display_cycle, per, interval, lead_phase);
         return;
     }
     let entered = if diagnostics() { now } else { 0.0 };
@@ -2097,23 +2128,22 @@ mod pacing_tests {
         let mut gt = GtPacer::default();
         let mut t_wake = 1000.0;
         let mut last_present = 0.0;
-        for i in 0..30 {
-            let consumer = 1000.0 + ((t_wake - 1000.0) / interval).floor() * interval;
+        for i in 0..40 {
             // Frame i executes GT and RT
             let t_gt_end = t_wake + gt_cost;
             let t_present = t_wake + gt_cost + rt_cost;
             // Hold for frame i+1 computed at end of frame i's GT tick
-            let hold = gt.hold(t_gt_end, consumer, consumer, p, interval, lead_phase);
+            let hold = gt.hold(t_gt_end, t_gt_end, p, interval);
             let next_wake = t_gt_end + hold;
             // Frame i finishes Present (likely while GT sleeps!)
             let present_consumer = 1000.0 + ((t_present - 1000.0) / interval).floor() * interval;
-            gt.on_present(t_present, present_consumer, p, interval, lead_phase);
+            gt.on_present(t_present, present_consumer, present_consumer, p, interval, lead_phase);
             last_present = t_present;
-            gt.push_wake(next_wake);
+            gt.push_wake(next_wake, hold);
             t_wake = next_wake;
             if i == 0 {
                 // Simulate a stray pre-pacer Present 1 ms after wake: must not corrupt lead!
-                gt.on_present(next_wake + 1.0, present_consumer, p, interval, lead_phase);
+                gt.on_present(next_wake + 1.0, present_consumer, present_consumer, p, interval, lead_phase);
             }
         }
         let grid = 1000.0 - lead_phase;
@@ -2121,15 +2151,100 @@ mod pacing_tests {
         let err = rem.min(interval - rem);
         assert!(err < 0.25, "expected Present locked to consumer grid, err={err} ms");
 
-        // Slow game (busy >= interval): never sleeps
+        // Slow game (GT/GPU backpressure 26 ms > 22.22 ms): never sleeps
         let mut slow = GtPacer::default();
-        for k in 0..20 {
-            let w = 2000.0 + k as f64 * 26.0;
-            slow.push_wake(w);
-            slow.on_present(w + 26.0, 2000.0, p, interval, lead_phase);
+        let mut w = 2000.0;
+        for _ in 0..20 {
+            let h = slow.hold(w, w, p, interval);
+            assert_eq!(h, 0.0, "slow game must never be held");
+            slow.push_wake(w, h);
+            slow.on_present(w + 26.0, 2000.0, 2000.0, p, interval, lead_phase);
+            w += 26.0;
         }
-        let h = slow.hold(2600.0, 2600.0, 2600.0, p, interval, lead_phase);
-        assert_eq!(h, 0.0);
+    }
+
+    #[test]
+    fn reflex_and_the_gt_timer_share_the_budget_and_neither_counts_as_work() {
+        let mut gt = GtPacer { wake_target: 1000.0, last_wake: 1000.0, ..Default::default() };
+        // 14 ms of work, then Reflex spends 6 ms of the 8 ms slack. Present is pipelined.
+        assert_eq!(gt.hold(1014.0, 1020.0, 11.0, 22.0), 2.0);
+        gt.push_wake(1022.0, 8.0);
+        gt.last_present = 1030.0;
+        gt.on_present(1052.0, f64::NAN, f64::NAN, 11.0, 22.0, 5.5);
+        assert_eq!(gt.last_busy(), 14.0);
+        // Reflex alone can also run past the deadline. No additional wait, no catch-up burst.
+        assert_eq!(gt.hold(1036.0, 1047.0, 11.0, 22.0), 0.0);
+        gt.push_wake(1047.0, 11.0);
+        assert_eq!(gt.gt_work, 14.0);
+        assert_eq!(gt.hold(1061.0, 1061.0, 11.0, 22.0), 8.0);
+    }
+
+    #[test]
+    fn gt_pacer_pipelined_lead_over_interval_never_oscillates_or_bursts() {
+        // Real Cyberpunk 2077 VR pipelining: GT=15 ms, RT=16 ms -> lead=31 ms > interval=22.222 ms.
+        // Previously `last_present.max(wake_ms)` read `busy = 22.222 >= 21.722`, shutting off GtPacer
+        // every ~4 frames, causing 13 ms PairGap bursts and 16 ms re-engagement slams.
+        let p: f64 = 11.111;
+        let interval = 2.0 * p;
+        let lead_phase = 0.5 * p;
+        let gt_cost = 15.0;
+        let lead_cost = 31.0; // wake -> Present spans > 1 interval!
+
+        let mut gt = GtPacer::default();
+        let mut t_wake = 1000.0;
+        let mut in_flight: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
+        let mut prev_present = 0.0;
+        let mut steady_dts = Vec::new();
+        let mut last_present = 0.0;
+
+        for i in 0..60 {
+            // Single 34 ms hitch on frame 30 to test clean recovery without burst or slam.
+            let this_gt = if i == 30 { 34.0 } else { gt_cost };
+            let t_gt_end = t_wake + this_gt;
+            let this_present = t_wake + this_gt + (lead_cost - gt_cost);
+            in_flight.push_back(this_present);
+
+            // Drain any previous frame's Present that completed before t_gt_end.
+            while let Some(&tp) = in_flight.front() {
+                if tp <= t_gt_end {
+                    in_flight.pop_front();
+                    let pc = 1000.0 + ((tp - 1000.0) / interval).floor() * interval;
+                    gt.on_present(tp, pc, pc, p, interval, lead_phase);
+                    if prev_present > 0.0 && i >= 15 && i != 31 && i != 32 {
+                        steady_dts.push(tp - prev_present);
+                    }
+                    prev_present = tp;
+                    last_present = tp;
+                } else {
+                    break;
+                }
+            }
+
+            let hold = gt.hold(t_gt_end, t_gt_end, p, interval);
+            let next_wake = t_gt_end + hold;
+            if i == 30 {
+                assert_eq!(hold, 0.0, "hitch frame must not sleep");
+            } else if i >= 2 {
+                assert!(hold > 4.0 && hold < 11.0, "frame {i}: unexpected hold={hold:.2} ms (oscillation!)");
+            }
+            gt.push_wake(next_wake, hold);
+            t_wake = next_wake;
+        }
+
+        // Steady-state Present intervals must stay tight around 22.222 ms (zero PairGap bursts, zero slams).
+        for (k, &dt) in steady_dts.iter().enumerate() {
+            assert!(
+                (20.5..=24.2).contains(&dt),
+                "steady frame {k}: Present dt={dt:.2} ms out of [20.5, 24.2]"
+            );
+        }
+        // Present must converge onto the consumer parity grid!
+        let grid = 1000.0 - lead_phase;
+        let rem = (last_present - grid).rem_euclid(interval);
+        let err = rem.min(interval - rem);
+        assert!(err < 0.35, "pipelined Present failed to lock consumer grid, err={err:.3} ms");
+        // True un-paced busy time must stay well below interval (~15 ms, not 22.22 ms).
+        assert!(gt.busy() < 18.0, "un-paced busy inflated to {:.2} ms", gt.busy());
     }
 }
 
@@ -2417,5 +2532,35 @@ mod tests {
         assert_eq!(cold45.observe(0.0, 22_222_222), 11_111_111);
         let mut cold30 = PresentationPeriod::new();
         assert_eq!(cold30.observe(0.0, 33_333_333), 11_111_111);
+    }
+
+    #[test]
+    fn pacing_timing_is_decoupled_from_fps_overlay() {
+        let mut prev = Settings::default();
+        cvr_framegen_get_settings(&mut prev);
+        let prev_finished = FINISHED_CAPTURE_MODE.load(Ordering::Relaxed);
+
+        let mut s = prev;
+        s.enabled = true;
+        s.auto_pace = true;
+        s.overlay = false;
+        unsafe { cvr_framegen_set_settings(&s) };
+        FINISHED_CAPTURE_MODE.store(false, Ordering::Relaxed);
+        assert!(!cvr_framegen_metrics_enabled(), "overlay is off");
+        assert!(
+            cvr_framegen_pacing_timing_needed(),
+            "auto-pacing on !finished_capture must keep GPU generation timestamps active even with overlay off"
+        );
+        FINISHED_CAPTURE_MODE.store(true, Ordering::Relaxed);
+        assert!(
+            !cvr_framegen_pacing_timing_needed(),
+            "finished_capture pacing does not use gen_span_ms when overlay is off"
+        );
+        s.overlay = true;
+        unsafe { cvr_framegen_set_settings(&s) };
+        assert!(cvr_framegen_pacing_timing_needed(), "overlay on always enables timestamps");
+
+        FINISHED_CAPTURE_MODE.store(prev_finished, Ordering::Relaxed);
+        unsafe { cvr_framegen_set_settings(&prev) };
     }
 }

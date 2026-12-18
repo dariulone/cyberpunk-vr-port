@@ -1027,7 +1027,7 @@ fn b_magnet(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, sid
     best.w = w;
     g.b.magnet = Some(best);
     g.owned = pin(g, side, w, Some(&wr), Some(&wt));
-    if best.d >= -l * (1.0 - mg.f("seatAt", 0.72)) && w > 0.5 {
+    if best.d >= -l * (1.0 - super::vr_perks::magwell_seat_frac(mg.f("seatAt", 0.72))) && w > 0.5 {
         g.b.ch[best.k].st = "live";
         let empty = {
             let h = g.b.held.as_mut().unwrap_or_else(|| unreachable!());
@@ -2181,7 +2181,7 @@ fn p_shell(s: &mut State, g: &mut Shotgun, sc: &'static J, snd: &'static J, weap
                         if mode == "tube" {
                             g.p.gate_want = Some(((u - 0.25) / 0.5).clamp(0.0, 1.0));
                         }
-                        if u >= mg.f("seatAt", 0.70) && w > 0.5 {
+                        if u >= super::vr_perks::magwell_seat_frac(mg.f("seatAt", 0.70)) && w > 0.5 {
                             if let Some(mt) = sh.multi.as_mut() {
                                 (mt.state, mt.off, mt.t, mt.u) = ("ready", 0.0, 0.0, 1.0);
                             }

@@ -107,7 +107,9 @@ pub mod scene {
         should_suspend_vrik_in(cvr_cpp_pose_scene_tier(), mounted, cvr_cpp_pose_effective_cutscene_tier(), lc!(xrVehicleCutsceneSuspendTier))
             || rv(&raw const g_VRLocomotionState) == 9
             || should_suspend_vrik_for_takedown(rv(&raw const g_VRTakedownState), rv(&raw const CyberpunkVR_VrikTakedownSuspend))
-            || should_suspend_vrik_for_body_carry(rv(&raw const g_VRBodyCarryingState), rv(&raw const g_VRBodyDisposalState), rv(&raw const g_VRLocomotionState), rv(&raw const CyberpunkVR_VrikBodyCarryHandOff))
+            || (!super::super::sling_carry::is_active()
+                && should_suspend_vrik_for_body_carry(rv(&raw const g_VRBodyCarryingState), rv(&raw const g_VRBodyDisposalState), rv(&raw const g_VRLocomotionState), rv(&raw const CyberpunkVR_VrikBodyCarryHandOff)))
+            || super::super::sling_carry::holds_npc()
             || should_suspend_vrik_for_finisher(rv(&raw const g_VRFinisherActive), super::tick_ms().wrapping_sub(rv(&raw const g_VRFinisherSinceMs)), rv(&raw const CyberpunkVR_VrikFinisherSuspend))
             || cvr_cpp_device_cam_active()
     }

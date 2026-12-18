@@ -687,10 +687,10 @@ fn dump_if_asked(menu_visible: bool) {
         dump_draw_data(DrawData::get(), &format!("imgui_dump_{dump_tab}.txt"));
     }
     let mut next = dump_tab + 1;
-    while next < 7 && tabs & (1 << next) == 0 {
+    while next < 10 && tabs & (1 << next) == 0 {
         next += 1;
     }
-    if next >= 7 {
+    if next >= 10 {
         s!(CyberpunkVR_ImGuiDump, 0);
         DUMP_TAB.store(-1, Relaxed);
     } else {

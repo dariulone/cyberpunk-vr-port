@@ -7,7 +7,7 @@
 //! - Anchors climb/vault clips live to the rendered eye, and keeps slide/jump/fall/landing straight while preventing
 //!   over-latched forward shift or chest/neck rising into the camera on slide entry.
 
-use crate::math::{quat_conj, quat_mul, quat_norm};
+use crate::math::{quat_conj, quat_mul, quat_norm, quat_rotate_vec};
 use cvr_body::bend::{bend_weight, smooth_range};
 use cvr_body::cmath::{atan2, clamp, cos, hypot, max, min, sin, sqrt};
 
@@ -50,6 +50,28 @@ pub fn clamp_hips_yaw(native_hips_rot: &[f32; 4], ref_hips_rot: &[f32; 4], max_y
     let mut out = quat_mul(&new_delta, ref_hips_rot);
     quat_norm(&mut out);
     (out, raw_yaw - clamped_yaw)
+}
+
+/// Maximum XY pivot compensation (8 cm) when pivoting `hips_rot` around the `Spine` attachment joint.
+const MAX_HIPS_SPINE_PIVOT_XY: f32 = 0.08;
+
+/// Horizontal (`XY`) offset that rotating `Hips` from `ref_hips_rot` to `hips_rot` imparts onto its direct child
+/// `Spine` (`spine_local_pos`, scaled by `body_scale`). Subtracting this from `hips`'s placed `target.xy` pivots
+/// native pelvic pitch/roll/yaw about the `Spine` joint instead of `Hips`, keeping `Spine -> Chest -> Shoulders ->
+/// Neck -> Neckcap` at 0 mm forward drift during sprint, walk, crouch-walk, and combat animations while preserving
+/// 100% of native `Hips -> Spine` bone length and pelvic tilt/sway.
+pub fn hips_spine_pivot_xy(hips_rot: &[f32; 4], ref_hips_rot: &[f32; 4], spine_local_pos: &[f32; 3]) -> [f32; 2] {
+    if !spine_local_pos[0].is_finite() || !spine_local_pos[1].is_finite() || !spine_local_pos[2].is_finite() {
+        return [0.0, 0.0];
+    }
+    let cur = quat_rotate_vec(hips_rot, spine_local_pos);
+    let neutral = quat_rotate_vec(ref_hips_rot, spine_local_pos);
+    let dx = cur[0] - neutral[0];
+    let dy = cur[1] - neutral[1];
+    [
+        if dx.is_finite() { clamp(dx, -MAX_HIPS_SPINE_PIVOT_XY, MAX_HIPS_SPINE_PIVOT_XY) } else { 0.0 },
+        if dy.is_finite() { clamp(dy, -MAX_HIPS_SPINE_PIVOT_XY, MAX_HIPS_SPINE_PIVOT_XY) } else { 0.0 },
+    ]
 }
 
 /// Soft-clamp excessive upward toe pitch (`dorsiflexion`) of a foot in model space without affecting flat stance,
@@ -307,30 +329,110 @@ pub fn lean_bend_params(bend_angle: f32, lean_xy: [f32; 2]) -> (f32, [f32; 2], f
     (eff_angle, dir, clamp(fit_w, 0.0, 1.0))
 }
 
-/// Live model-space translation applied ONLY to climb/vault clips so the clip's eye tracks `eye_target` on every
-/// frame without entry-latched lag. (Slides, jumps, falls, and landings use `HEAD`'s latched `s_clipOffset`!)
-pub fn clip_body_shift(
-    eye_target: &[f32; 3],
-    clip_head: &[f32; 3],
-    eye_off: &[f32; 3],
+/// Resolve the horizontal `hips` orbit and residual `lean_xy` from `orbit_xy` (which already contains
+/// `pure_orbit_xy + tick_off`), `tick_off` (sub-tick walking delta), `bend_off` (`BendTracker` horizontal offset
+/// withheld from roomscale on the last strict tick), `head_hd` (eye-rotation-cancelled head delta in model space),
+/// `bend_angle` (eased `BendTracker` hip-hinge angle), and `clip_fade` (`1 - clip_w`).
+///
+/// - While upright (`bend_angle == 0`, e.g. slight leans, roomscale turns at a relaxed standing height, stepping
+///   forward/back with natural head bob, or jitter), `hips` follows 100% of `bend_off`, keeping the entire body
+///   locked under the rendered head with 0 mm drift and leaving `lean_xy = 0` so `lean_bend_params` never arches
+///   the spine sideways or backwards.
+/// - As a genuine hip-hinge bend engages (`bend_weight(bend_angle * clip_fade)` ramps 0 -> 1 over 5°..25°),
+///   `bend_follow` fades smoothly to 0 and hands the displacement cleanly to `lean_xy` / `apply_body_bend` with
+///   planted feet and zero cliff.
+pub fn resolve_strict_bend_follow(
+    orbit_xy: [f32; 2],
+    tick_off: [f32; 2],
+    bend_off: [f32; 2],
+    head_hd: [f32; 2],
+    have_hd: bool,
+    bend_angle: f32,
+    clip_fade: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let bx = if bend_off[0].is_finite() { bend_off[0] } else { 0.0 };
+    let by = if bend_off[1].is_finite() { bend_off[1] } else { 0.0 };
+    let cf = clamp(if clip_fade.is_finite() { clip_fade } else { 1.0 }, 0.0, 1.0);
+    let ba = if bend_angle.is_finite() && bend_angle > 0.0 { bend_angle * cf } else { 0.0 };
+    let follow_w = 1.0 - bend_weight(ba);
+    let follow = [bx * follow_w, by * follow_w];
+    let hips_orbit_xy = [orbit_xy[0] + follow[0], orbit_xy[1] + follow[1]];
+    let lean_xy = if have_hd {
+        [head_hd[0] - tick_off[0] - follow[0], head_hd[1] - tick_off[1] - follow[1]]
+    } else {
+        [0.0, 0.0]
+    };
+    (hips_orbit_xy, lean_xy)
+}
+
+/// Live model-space translation for climb and vault clips:
+/// - Anchors the clip's own animated `camera` bone directly onto the engine's `cam_pos` (`paired_body_base`), plus
+///   `orbit_xy`, so the body follows forward/upward ledge motion live without amplifying Cyberpunk's FPP head
+///   retraction into a forward hips/chest shove, and stays rotation-invariant across 0°..360° roomscale turns.
+/// - Vertical `shift.z` tracks `cam_pos.z - clip_cam.z` and is capped so `clip_head.z + shift.z` never rises above
+///   the neutral head height (`eye_target_z - eye_off_z`) into the camera.
+#[allow(clippy::too_many_arguments)]
+pub fn climb_vault_clip_shift(
+    cam_pos: &[f32; 3],
+    clip_cam: &[f32; 3],
+    clip_cam_valid: bool,
+    orbit_xy: [f32; 2],
+    eye_target_z: f32,
+    eye_off_z: f32,
+    clip_head_z: f32,
     have_clip_head: bool,
     fallback_xy: [f32; 2],
 ) -> [f32; 3] {
-    if !have_clip_head {
-        return [clamp(fallback_xy[0], -0.85, 0.85), clamp(fallback_xy[1], -0.85, 0.85), 0.0];
+    if !clip_cam_valid
+        || !cam_pos[0].is_finite()
+        || !cam_pos[1].is_finite()
+        || !cam_pos[2].is_finite()
+        || !clip_cam[0].is_finite()
+        || !clip_cam[1].is_finite()
+        || !clip_cam[2].is_finite()
+    {
+        let fx = if fallback_xy[0].is_finite() { clamp(fallback_xy[0], -0.85, 0.85) } else { 0.0 };
+        let fy = if fallback_xy[1].is_finite() { clamp(fallback_xy[1], -0.85, 0.85) } else { 0.0 };
+        return [fx, fy, 0.0];
     }
-    let clip_eye = [
-        clip_head[0] + eye_off[0],
-        clip_head[1] + eye_off[1],
-        clip_head[2] + eye_off[2],
-    ];
-    let sx = eye_target[0] - clip_eye[0];
-    let sy = eye_target[1] - clip_eye[1];
-    let sz = eye_target[2] - clip_eye[2];
-    if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() {
-        return [0.0, 0.0, 0.0];
+    let ox = if orbit_xy[0].is_finite() { orbit_xy[0] } else { 0.0 };
+    let oy = if orbit_xy[1].is_finite() { orbit_xy[1] } else { 0.0 };
+    let sx = clamp((cam_pos[0] - clip_cam[0]) + ox, -0.85, 0.85);
+    let sy = clamp((cam_pos[1] - clip_cam[1]) + oy, -0.85, 0.85);
+    let mut sz = cam_pos[2] - clip_cam[2];
+    if have_clip_head && eye_target_z.is_finite() && eye_off_z.is_finite() && clip_head_z.is_finite() {
+        let max_sz = (eye_target_z - eye_off_z) - clip_head_z;
+        sz = min(sz, max_sz);
     }
-    [clamp(sx, -0.85, 0.85), clamp(sy, -0.85, 0.85), clamp(sz, -0.35, 0.35)]
+    let sz = clamp(sz, -0.35, 0.35);
+    [sx, sy, sz]
+}
+
+/// Desired clip weight during the post-climb/vault mantle recovery (after `loco_det` returns to `1` while the camera
+/// is still climbing vertically up over the ledge): holds `1.0` continuously until both `cam_pos.z` and `clip.camera.z`
+/// have returned within 4 cm of standing height. Never holds on horizontal `XY` camera offsets because normal forward
+/// walking/running in Cyberpunk FPP shifts `cam_pos.y` to `+0.20` and `clip.camera.y` to `0.00` at standing height.
+pub fn climb_vault_hold_weight(
+    clip_cam: &[f32; 3],
+    ref_cam: &[f32; 3],
+    clip_cam_valid: bool,
+    cam_pos: &[f32; 3],
+    in_crouch: bool,
+) -> f32 {
+    if in_crouch || !ref_cam[2].is_finite() {
+        return 0.0;
+    }
+    let clip_dz = if clip_cam_valid && clip_cam[2].is_finite() {
+        (ref_cam[2] - clip_cam[2]).abs()
+    } else {
+        0.0
+    };
+    let base_dz = if cam_pos[2].is_finite() {
+        (ref_cam[2] - cam_pos[2]).abs()
+    } else {
+        0.0
+    };
+    if max(clip_dz, base_dz) > 0.04 { 1.0 } else { 0.0 }
 }
 
 /// Blend weight for `plant_feet`:
@@ -432,20 +534,20 @@ mod tests {
 
     #[test]
     fn neck_pivot_squat_ignores_head_tilts_and_reaches_full_crouch_smoothly() {
-        // Head tilt down (-70 deg) produces neck_y ~ -0.02..0.00; upright nod -15 cm stays under 0.20 threshold -> 0!
-        for ny in [0.0f32, -0.02, -0.08, -0.15, -0.19] {
-            assert_eq!(squat_drop_from_neck(ny, 0.20, 0.0, 0.0, 1.0), 0.0, "premature squat at neck_y={ny}");
+        // Head tilt down (-70 deg) produces neck_y ~ -0.02..0.00; upright nod/slouch under 0.25 threshold -> 0!
+        for ny in [0.0f32, -0.02, -0.08, -0.15, -0.24] {
+            assert_eq!(squat_drop_from_neck(ny, 0.25, 0.0, 0.0, 1.0), 0.0, "premature squat at neck_y={ny}");
         }
-        // Genuine squat -25..-45 cm descends monotonically without cliffs and reaches full depth by -45 cm
+        // Genuine squat -25..-49 cm descends monotonically without cliffs and reaches full depth by -49 cm
         let mut prev = 0.0f32;
-        for step in 10..=24 {
+        for step in 12..=25 {
             let ny = -0.02 * step as f32;
-            let d = squat_drop_from_neck(ny, 0.20, 0.0, 0.0, 1.0);
+            let d = squat_drop_from_neck(ny, 0.25, 0.0, 0.0, 1.0);
             assert!(d >= prev - 1e-5, "non-monotonic at {ny}");
-            assert!(d - prev < 0.045, "cliff at {ny}: {prev:.3} -> {d:.3}");
+            assert!(d - prev < 0.055, "cliff at {ny}: {prev:.3} -> {d:.3}");
             prev = d;
         }
-        assert!((squat_drop_from_neck(-0.45, 0.20, 0.0, 0.0, 1.0) - 0.45).abs() < 1e-4);
+        assert!((squat_drop_from_neck(-0.49, 0.25, 0.0, 0.0, 1.0) - 0.49).abs() < 1e-4);
     }
 
     #[test]
@@ -482,14 +584,65 @@ mod tests {
     }
 
     #[test]
-    fn clip_body_shift_anchors_vault_and_climb_live_to_camera() {
-        let eye_off = [0.0, 0.072, 0.093];
-        let eye_target = [0.0, 0.412, 1.673];
-        let clip_head = [-0.05, -0.10, 1.62];
-        let shift = clip_body_shift(&eye_target, &clip_head, &eye_off, true, [0.0, 0.2]);
-        for k in 0..3 {
-            assert!((clip_head[k] + shift[k] + eye_off[k] - eye_target[k]).abs() < 1e-5);
-        }
+    fn climb_vault_clip_shift_avoids_forward_shove_and_is_invariant_at_180_deg() {
+        // Live climb0 frame [37] (0 deg): base=[0,0,1.1284], nCam=[0,-0.2,1.0545], nHips=[-0.003,-0.2172,0.4017],
+        // clip.head.z=1.0868, eye_target.z=1.0928, eye_off.z=-0.0109 -> hips stays at -0.0172 (standing is -0.0151),
+        // NOT shoved forward to +0.0256, and head.z stays capped cleanly at 1.1037!
+        let sh0 = climb_vault_clip_shift(
+            &[0.0, 0.0, 1.1284],
+            &[0.0, -0.2, 1.0545],
+            true,
+            [0.0, 0.0],
+            1.0928,
+            -0.0109,
+            1.0868,
+            true,
+            [0.0, 0.195],
+        );
+        assert!((sh0[0] - 0.0).abs() < 1e-5);
+        assert!((sh0[1] - 0.200).abs() < 1e-5);
+        assert!((1.0868 + sh0[2] - (1.0928 - (-0.0109))).abs() < 1e-4, "head.z cap failed: {sh0:?}");
+        assert!(((-0.2172 + sh0[1]) - (-0.0172)).abs() < 1e-4);
+
+        // Live climb180 mantle frame [43] (180 deg turn, orbit=[+0.1264, +0.1380], cm=[0.1264, 0.4730, 1.6291]):
+        // base=[0, 0.1897, 1.5648], nCam=[0, -0.0076, 1.5733], nHips=[0.0086, -0.1523, 0.8626].
+        let orbit180 = [0.1264f32, 0.1380];
+        let sh180 = climb_vault_clip_shift(
+            &[0.0, 0.1897, 1.5648],
+            &[0.0, -0.0076, 1.5733],
+            true,
+            orbit180,
+            1.5291,
+            -0.0109,
+            1.5100,
+            true,
+            [0.0, 0.195],
+        );
+        let sh_m0 = climb_vault_clip_shift(
+            &[0.0, 0.1897, 1.5648],
+            &[0.0, -0.0076, 1.5733],
+            true,
+            [0.0, 0.0],
+            1.5291,
+            -0.0109,
+            1.5100,
+            true,
+            [0.0, 0.195],
+        );
+        // Exact 0..180 deg rotation invariance relative to the orbited camera!
+        assert!((sh180[0] - (sh_m0[0] + orbit180[0])).abs() < 1e-5);
+        assert!((sh180[1] - (sh_m0[1] + orbit180[1])).abs() < 1e-5);
+        assert!((sh180[2] - (-0.0085)).abs() < 1e-4);
+
+        // Climb mantle hold weight: stays 1.0 while vertically climbing up over the ledge, drops to 0.0 once standing
+        // height is reached (even when continuing to run forward with FPP base.y=+0.20, nCam.y=0.00!).
+        let ref_cam = [0.0f32, -0.2, 1.6];
+        assert_eq!(climb_vault_hold_weight(&[0.0, -0.1259, 1.4816], &ref_cam, true, &[0.0, 0.0461, 1.4548], false), 1.0);
+        assert_eq!(climb_vault_hold_weight(&[0.0, -0.05, 1.54], &ref_cam, true, &[0.0, 0.14, 1.53], false), 1.0);
+        assert_eq!(climb_vault_hold_weight(&[0.0, 0.0, 1.60], &ref_cam, true, &[0.0, 0.20, 1.60], false), 0.0);
+        assert_eq!(climb_vault_hold_weight(&[0.0, -0.2, 1.5993], &ref_cam, true, &[0.0, 0.0, 1.5980], false), 0.0);
+        // Landing into crouch releases immediately.
+        assert_eq!(climb_vault_hold_weight(&[0.0, -0.2, 1.02], &ref_cam, true, &[0.0, 0.0, 1.02], true), 0.0);
     }
 
     #[test]
@@ -541,5 +694,101 @@ mod tests {
         // Partial blend safety guard lowers solved head below eye_target - 8 cm.
         assert!((clip_head_clearance_dz(0.7675, 0.8941, 0.08) - (-0.2066)).abs() < 1e-4);
         assert_eq!(clip_head_clearance_dz(1.64, 1.55, 0.08), 0.0);
+    }
+
+    #[test]
+    fn hips_spine_pivot_xy_eliminates_forward_torso_shift_under_pelvic_pitch() {
+        // Cyberpunk rig: `Spine` sits ~102.5 mm above `Hips` along +Z in model space.
+        let ref_hips = [0.0f32, 0.0, 0.0, 1.0];
+        let spine_local = [0.0f32, 0.0, 0.1025];
+        // Neutral stance: zero pivot offset.
+        assert_eq!(hips_spine_pivot_xy(&ref_hips, &ref_hips, &spine_local), [0.0, 0.0]);
+        // Forward pelvic pitch of 15°..25° (sprint / crouch-walk / combat) rotates +Z toward +Y (model forward):
+        // right-hand rotation around -X by +theta moves (0, 0, L) -> (0, +L*sin(theta), L*cos(theta)).
+        for deg in [10.0f32, 15.0, 20.0, 25.0] {
+            let rad = deg.to_radians();
+            let pitch = [-sin(rad * 0.5), 0.0, 0.0, cos(rad * 0.5)];
+            let (clamped, _) = clamp_hips_yaw(&pitch, &ref_hips, MAX_HIPS_YAW_RAD);
+            let piv = hips_spine_pivot_xy(&clamped, &ref_hips, &spine_local);
+            let expected_dy = 0.1025 * sin(rad);
+            assert!(piv[0].abs() < 1e-5, "unexpected lateral pivot at {deg} deg: {piv:?}");
+            assert!((piv[1] - expected_dy).abs() < 1e-5, "pivot mismatch at {deg} deg: {piv:?} vs {expected_dy}");
+            // Resulting Spine XY = (hips_xy - piv) + rotate(clamped, spine_local).xy == ref Spine XY to < 1e-5 m!
+            let spine_after = quat_rotate_vec(&clamped, &spine_local);
+            let spine_ref = quat_rotate_vec(&ref_hips, &spine_local);
+            assert!(((spine_after[0] - piv[0]) - spine_ref[0]).abs() < 1e-5);
+            assert!(((spine_after[1] - piv[1]) - spine_ref[1]).abs() < 1e-5);
+        }
+        // Combined forward pitch (18°) + strafe yaw (35°) + roll (8°): Spine XY still stays pinned to reference!
+        let rx = [-sin(9.0f32.to_radians()), 0.0, 0.0, cos(9.0f32.to_radians())];
+        let ry = [0.0, sin(4.0f32.to_radians()), 0.0, cos(4.0f32.to_radians())];
+        let rz = [0.0, 0.0, sin(17.5f32.to_radians()), cos(17.5f32.to_radians())];
+        let mut combined = quat_mul(&rz, &quat_mul(&ry, &rx));
+        quat_norm(&mut combined);
+        let (clamped, _) = clamp_hips_yaw(&combined, &ref_hips, MAX_HIPS_YAW_RAD);
+        let piv = hips_spine_pivot_xy(&clamped, &ref_hips, &spine_local);
+        let spine_after = quat_rotate_vec(&clamped, &spine_local);
+        let spine_ref = quat_rotate_vec(&ref_hips, &spine_local);
+        assert!(((spine_after[0] - piv[0]) - spine_ref[0]).abs() < 1e-5);
+        assert!(((spine_after[1] - piv[1]) - spine_ref[1]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn resolve_strict_bend_follow_locks_upright_body_across_roomscale_turns_and_hands_off_on_bend() {
+        let pure_orbit = [0.03f32, -0.05];
+        let tick_off = [0.004f32, -0.002];
+        let orbit_xy = [pure_orbit[0] + tick_off[0], pure_orbit[1] + tick_off[1]];
+
+        // Upright (`bend_angle == 0`): ANY sub-threshold `BendTracker` offset (2..18 cm, forward/sideways/backward,
+        // rotated across 0°/90°/180°/270° roomscale turns) must be 100% followed by `hips_orbit_xy` (0.0 mm drift
+        // relative to `pure_orbit + head_hd`) and leave `lean_xy == [0, 0]` (zero fake sideways/backward spine bend!).
+        let base_bends = [[0.0, 0.07], [0.0, -0.17], [0.05, 0.13], [-0.06, -0.12]];
+        for b in base_bends {
+            for deg in [0.0f32, 90.0, 180.0, 270.0] {
+                let rad = deg.to_radians();
+                let (c, s) = (cos(rad), sin(rad));
+                let bend_off = [c * b[0] - s * b[1], s * b[0] + c * b[1]];
+                let head_hd = [tick_off[0] + bend_off[0], tick_off[1] + bend_off[1]];
+                let (hips_orbit, lean_xy) = resolve_strict_bend_follow(orbit_xy, tick_off, bend_off, head_hd, true, 0.0, 1.0);
+                assert!((hips_orbit[0] - (pure_orbit[0] + head_hd[0])).abs() < 1e-6);
+                assert!((hips_orbit[1] - (pure_orbit[1] + head_hd[1])).abs() < 1e-6);
+                assert!(lean_xy[0].abs() < 1e-6 && lean_xy[1].abs() < 1e-6);
+                let (ang, _, fit_w) = lean_bend_params(0.0, lean_xy);
+                assert_eq!(ang, 0.0);
+                assert_eq!(fit_w, 0.0);
+            }
+        }
+
+        // Smooth monotonic handoff during genuine hip-hinge bend onset (0° -> 35°): `hips_orbit` retreats smoothly
+        // back to `orbit_xy` while `lean_xy` rises smoothly to `bend_off` with zero discontinuity.
+        let bend_off = [0.0f32, 0.34];
+        let head_hd = [tick_off[0] + bend_off[0], tick_off[1] + bend_off[1]];
+        let mut prev_hips_y = orbit_xy[1] + bend_off[1] + 1e-4;
+        let mut prev_lean_y = -1e-4;
+        for deg in 0..=35 {
+            let ba = (deg as f32).to_radians();
+            let (hips_orbit, lean_xy) = resolve_strict_bend_follow(orbit_xy, tick_off, bend_off, head_hd, true, ba, 1.0);
+            assert!(hips_orbit[1] <= prev_hips_y + 1e-6, "hips jumped at {deg} deg");
+            assert!(lean_xy[1] >= prev_lean_y - 1e-6, "lean jumped at {deg} deg");
+            assert!((hips_orbit[1] + lean_xy[1] - (pure_orbit[1] + head_hd[1])).abs() < 1e-5);
+            prev_hips_y = hips_orbit[1];
+            prev_lean_y = lean_xy[1];
+        }
+
+        // Full bend (35°): `hips_orbit == orbit_xy` (feet planted), `lean_xy == bend_off`, `fit_w == 1.0`.
+        let (hips_full, lean_full) = resolve_strict_bend_follow(orbit_xy, tick_off, bend_off, head_hd, true, 0.60, 1.0);
+        assert!((hips_full[0] - orbit_xy[0]).abs() < 1e-6 && (hips_full[1] - orbit_xy[1]).abs() < 1e-6);
+        assert!((lean_full[1] - bend_off[1]).abs() < 1e-6);
+        let (_, _, fit_full) = lean_bend_params(0.60, lean_full);
+        assert!((fit_full - 1.0).abs() < 1e-5);
+
+        // Clip active (`clip_fade == 0`): keeps clip anchored to rendered eye even if `bend_angle > 0`.
+        let (hips_clip, _) = resolve_strict_bend_follow(orbit_xy, tick_off, bend_off, head_hd, true, 0.60, 0.0);
+        assert!((hips_clip[1] - (pure_orbit[1] + head_hd[1])).abs() < 1e-6);
+
+        // Wall-blocked / non-strict lean (`bend_off == [0, 0]`, `head_hd == [0.28, 0.0]`): preserved in `lean_xy`.
+        let (hips_wall, lean_wall) = resolve_strict_bend_follow(pure_orbit, [0.0, 0.0], [0.0, 0.0], [0.28, 0.0], true, 0.0, 1.0);
+        assert_eq!(hips_wall, pure_orbit);
+        assert!((lean_wall[0] - 0.28).abs() < 1e-6);
     }
 }

@@ -12,7 +12,7 @@
 //! visible together, and the buffer the consumer was reading before stays untouched.
 use cvr_host::fast::FastMap;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use openxr_sys as xr;
@@ -255,7 +255,7 @@ impl State {
             .filter(|c| !c.texture.is_null() && c.serial != 0)
             .max_by_key(|c| c.serial)
     }
-    fn slot_metas(&self) -> [SlotMeta; CAPTURE_SLOTS] {
+    fn slot_metas(&self, freshness: Option<(f64, f64)>) -> [SlotMeta; CAPTURE_SLOTS] {
         core::array::from_fn(|i| {
             let p = raw(&self.pool[i]);
             let c = &self.slots[i];
@@ -265,6 +265,9 @@ impl State {
                 && c.has_view[0]
                 && c.has_view[1]
                 && !self.leases.writing(c.texture as usize);
+            let stale = freshness.is_some_and(|(now_ms, max_age_ms)| {
+                c.capture_ms > 0.0 && now_ms > c.capture_ms && (now_ms - c.capture_ms) > max_age_ms
+            });
             SlotMeta {
                 serial: c.serial,
                 origin: c.origin,
@@ -272,6 +275,7 @@ impl State {
                 ready,
                 busy,
                 paired: true,
+                stale,
             }
         })
     }
@@ -292,6 +296,7 @@ impl State {
                 ready: !p.is_null() && self.labels[i].valid && !self.leases.writing(p as usize),
                 busy,
                 paired: main_slot.is_some(),
+                stale: false,
             }
         })
     }
@@ -542,7 +547,7 @@ pub unsafe extern "C" fn cvr_xr_capture_begin_snapshot(
     // SAFETY: the ring's live fence.
     let completed = s.capture_fence.as_ref().map(|f| unsafe { f.GetCompletedValue() });
     let newest_serial = s.newest_slot().map_or(0, |c| c.serial);
-    let metas = s.slot_metas();
+    let metas = s.slot_metas(None);
     if let Some(slot) = pick_evict_slot(&metas, origin, last, own, completed, s.pool_slot) {
         let candidate = raw(&s.pool[slot]);
         if s.leases.begin_write(candidate as usize) {
@@ -837,7 +842,7 @@ pub unsafe extern "C" fn cvr_xr_capture_take(
     out: *mut Taken,
 ) -> bool {
     // SAFETY: as the caller vouches.
-    unsafe { take(stereo, reuse_max, keep_inputs, Finished::default(), out) }
+    unsafe { take(stereo, reuse_max, keep_inputs, Finished::default(), out).taken }
 }
 
 /// What a reader on the runtime's own queue asks of the take (main's 0.2.4 OpenXRFrameLoop.cpp).
@@ -846,9 +851,16 @@ pub struct Finished {
     /// Only a capture the game's queue has run: the newest when finished, else the frame before it when that is
     /// finished and not sent yet, else none (the last frame goes again).
     pub only: bool,
-    /// Frame generation under SteamVR: one finished real frame in hand -- the older one not shown yet even when the
-    /// newest is finished too (CyberpunkVR_SteamVrFrameBuffer).
+    /// Frame generation under SteamVR / active FG: allow at most 1 strictly consecutive buffered frame
+    /// (`last + 1` with `newest == last + 2`) to absorb transient jitter without a PairGap, recovering on the
+    /// next consecutive backlog via `catch_up_real` so lag never sticks at +1 game frame.
     pub buffer: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct TakeResult {
+    pub taken: bool,
+    pub catch_up_real: bool,
 }
 
 /// Cycles whose newest capture the game's queue had not run yet (the last frame sent again).
@@ -857,18 +869,28 @@ pub static CyberpunkVR_XrCaptureNotDone: AtomicU64 = AtomicU64::new(0);
 /// ...of which the frame before the newest, finished, went out instead.
 #[no_mangle]
 pub static CyberpunkVR_XrCapturePrevious: AtomicU64 = AtomicU64::new(0);
-/// Cycles that took the older finished frame with the newest finished too (the frame buffer).
+/// Cycles that took the strictly consecutive older frame (1-frame jitter buffer).
 #[no_mangle]
 pub static CyberpunkVR_XrCaptureBuffered: AtomicU64 = AtomicU64::new(0);
+/// Cycles that shed a persistent 1-frame backlog by presenting the buffered real frame directly.
+#[no_mangle]
+pub static CyberpunkVR_XrCaptureBufferedCatchUps: AtomicU64 = AtomicU64::new(0);
+static BUFFERED_STREAK: AtomicU32 = AtomicU32::new(0);
 
 /// cvr_xr_capture_take with the runtime queue's rules for which frame.
 ///
 /// # Safety
 /// As cvr_xr_capture_take.
-pub unsafe fn take(stereo: bool, reuse_max: u32, keep_inputs: bool, finished: Finished, out: *mut Taken) -> bool {
+pub unsafe fn take(
+    stereo: bool,
+    reuse_max: u32,
+    keep_inputs: bool,
+    finished: Finished,
+    out: *mut Taken,
+) -> TakeResult {
     // SAFETY: the caller's record.
     let Some(o) = (unsafe { out.as_mut() }) else {
-        return false;
+        return TakeResult::default();
     };
     let mut s = state();
     let st = &mut *s;
@@ -876,16 +898,54 @@ pub unsafe fn take(stereo: bool, reuse_max: u32, keep_inputs: bool, finished: Fi
     let last = LAST_SUBMITTED_SERIAL.load(Relaxed);
     // SAFETY: the ring's live fence.
     let completed = st.capture_fence.as_ref().map(|f| unsafe { f.GetCompletedValue() });
-    let metas = st.slot_metas();
-    let chosen = match pick_take_slot(&metas, origin, last, finished.only, finished.buffer, completed) {
-        TakeChoice::Direct(idx) => idx,
+    let freshness = if finished.buffer {
+        let period_ms =
+            cvr_xr::submit_state::SUBMIT.predicted_display_period_ns.load(Relaxed) as f64 * 1e-6;
+        let max_age_ms = if period_ms > 0.0 {
+            (period_ms * 3.5).max(35.0)
+        } else {
+            40.0
+        };
+        Some((cvr_xr::tracking::now_ms(), max_age_ms))
+    } else {
+        None
+    };
+    let metas = st.slot_metas(freshness);
+    let streak = BUFFERED_STREAK.load(Relaxed);
+    let mut catch_up_real = false;
+    let chosen = match pick_take_slot(
+        &metas,
+        origin,
+        last,
+        finished.only,
+        finished.buffer,
+        completed,
+        streak,
+        1,
+    ) {
+        TakeChoice::Direct(idx) => {
+            if streak != 0 {
+                BUFFERED_STREAK.store(0, Relaxed);
+            }
+            idx
+        }
         TakeChoice::Previous(idx) => {
+            if streak != 0 {
+                BUFFERED_STREAK.store(0, Relaxed);
+            }
             CyberpunkVR_XrCaptureNotDone.fetch_add(1, Relaxed);
             CyberpunkVR_XrCapturePrevious.fetch_add(1, Relaxed);
             idx
         }
         TakeChoice::Buffered(idx) => {
+            BUFFERED_STREAK.store(streak.saturating_add(1), Relaxed);
             CyberpunkVR_XrCaptureBuffered.fetch_add(1, Relaxed);
+            idx
+        }
+        TakeChoice::BufferedCatchUp(idx) => {
+            BUFFERED_STREAK.store(0, Relaxed);
+            CyberpunkVR_XrCaptureBufferedCatchUps.fetch_add(1, Relaxed);
+            catch_up_real = true;
             idx
         }
         TakeChoice::Wait => {
@@ -901,7 +961,7 @@ pub unsafe fn take(stereo: bool, reuse_max: u32, keep_inputs: bool, finished: Fi
                     CyberpunkVR_XrCaptureNotDone.fetch_add(1, Relaxed);
                 }
             }
-            return false;
+            return TakeResult::default();
         }
     };
     let c = &mut st.slots[chosen];
@@ -912,7 +972,7 @@ pub unsafe fn take(stereo: bool, reuse_max: u32, keep_inputs: bool, finished: Fi
         || !c.has_view[1]
         || !st.leases.pin(c.texture as usize)
     {
-        return false;
+        return TakeResult::default();
     }
     o.texture = add_ref(c.texture);
     o.serial = c.serial;
@@ -976,7 +1036,29 @@ pub unsafe fn take(stereo: bool, reuse_max: u32, keep_inputs: bool, finished: Fi
             pose.orientation = turn;
         }
     }
-    true
+    TakeResult {
+        taken: true,
+        catch_up_real,
+    }
+}
+
+/// The capture fence and the exact value it reaches once frame `serial` is written — returns `None` if `serial`
+/// is no longer in the ring rather than falling back to a newer in-flight frame's fence.
+pub fn written_exact(serial: u64) -> Option<(ID3D12Fence, u64)> {
+    if serial == 0 {
+        return None;
+    }
+    let s = state();
+    let fence = s.capture_fence.clone()?;
+    let value = s
+        .slots
+        .iter()
+        .find(|c| c.serial == serial)
+        .map_or(0, |c| c.capture_fence);
+    if value == 0 {
+        return None;
+    }
+    Some((fence, value))
 }
 
 /// The capture fence and the value it reaches once frame `serial` is written -- both eyes' pictures, recorded in one
@@ -1075,6 +1157,7 @@ pub extern "C" fn cvr_xr_capture_second_eye_serial() -> u64 {
 /// The published frame forgotten (the submit switched on or off): nothing is submitted until the next capture.
 #[no_mangle]
 pub extern "C" fn cvr_xr_capture_forget() {
+    BUFFERED_STREAK.store(0, Relaxed);
     let mut s = state();
     for c in &mut s.slots {
         c.serial = 0;

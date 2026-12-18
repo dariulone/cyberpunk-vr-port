@@ -267,6 +267,38 @@ pub(super) fn rejected(data: &Handle) -> bool {
         || b(data, "WasDeflectedAny")
         || ["WasDodged", "WasEvaded", "DealNoDamage", "DamageNullified", "FriendlyFireIgnored", "ImmortalTarget", "TargetWasAlreadyDeadNoStatPool"].iter().any(|f| flag(data, f))
 }
+/// Public wrapper for sibling melee modules checking whether a native `AttackData` was blocked/deflected/dodged/nullified.
+pub(in crate::mechanics) fn hit_rejected(data: &Handle) -> bool {
+    rejected(data)
+}
+/// Extract the first native struck `gameShapeData` (`hitShapeName` + world `enter` position) from a `gameHitEvent`.
+pub(in crate::mechanics) fn hit_primary_shape(hit: &Handle) -> (Option<String>, Option<[f64; 3]>) {
+    let Some(shapes) = hit_shapes(hit) else {
+        return (None, None);
+    };
+    let list = shapes_of(&shapes);
+    let Some(&first) = list.first() else {
+        return (None, None);
+    };
+    let name_hash = first.name();
+    let name = if name_hash != 0 {
+        let txt = CName(name_hash).text();
+        (!txt.is_empty()).then(|| txt.to_string())
+    } else {
+        None
+    };
+    let enter = first.enter();
+    let pos = if enter[0].is_finite()
+        && enter[1].is_finite()
+        && enter[2].is_finite()
+        && (enter[0].abs() + enter[1].abs() + enter[2].abs()) > 1e-3
+    {
+        Some([f64::from(enter[0]), f64::from(enter[1]), f64::from(enter[2])])
+    } else {
+        None
+    };
+    (name, pos)
+}
 fn pool(pools: &Handle, id: u64, f: &str, extra: bool) -> f32 {
     let sid = [id, 0u64];
     let args: Vec<A> = if extra { vec![A::P(sid.as_ptr().cast()), A::N(ev("gamedataStatPoolType", "Health")), A::B(false)] } else { vec![A::P(sid.as_ptr().cast()), A::N(ev("gamedataStatPoolType", "Health"))] };

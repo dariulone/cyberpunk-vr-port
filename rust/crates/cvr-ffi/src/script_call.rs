@@ -2,7 +2,9 @@
 //! found by its short name on the object's class (the parents' included), its parameters filled from typed values in
 //! order, the call made as CET makes it (RTTIHelper::ExecuteFunction: bytecode, InternalExecute) under SEH, the result
 //! -- when the function has one -- read as the type asked for.
+use core::cell::RefCell;
 use core::ffi::c_void;
+use cvr_host::fast::{fast_map, FastMap};
 use red4ext_abi::cname::CName;
 use red4ext_abi::function::{property_flags, BaseFunction};
 use red4ext_abi::handle::Handle;
@@ -46,11 +48,52 @@ impl Value {
     }
 }
 
-/// The type a `script_ref<T>` parameter refers to (by its name "script_ref:T").
-fn script_ref_inner(t: &red4ext_abi::rtti::IType) -> Option<*const red4ext_abi::rtti::IType> {
-    let name = t.name();
+/// Cached immutable metadata of a registered RTTI `IType` descriptor, avoiding repeated virtual calls and
+/// `CNamePool::Get` lookups on hot GameThread script calls.
+#[derive(Clone, Copy)]
+pub(crate) struct TypeInfo {
+    pub(crate) kind: u8,
+    pub(crate) size: u32,
+    pub(crate) name: CName,
+}
+
+#[inline]
+pub(crate) fn type_info(t: &red4ext_abi::rtti::IType) -> TypeInfo {
+    thread_local! {
+        static CACHE: RefCell<FastMap<usize, TypeInfo>> = const { RefCell::new(fast_map()) };
+    }
+    let key = t as *const red4ext_abi::rtti::IType as usize;
+    if let Some(info) = CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return info;
+    }
+    let info = TypeInfo { kind: t.kind(), size: t.size(), name: t.name() };
+    CACHE.with(|c| {
+        c.borrow_mut().insert(key, info);
+    });
+    info
+}
+
+/// The type a `script_ref<T>` parameter refers to (by its name "script_ref:T"), fast-gated by `RttiKind` and cached.
+pub(crate) fn script_ref_inner(t: &red4ext_abi::rtti::IType) -> Option<*const red4ext_abi::rtti::IType> {
+    if type_info(t).kind != red4ext_abi::rtti::RttiKind::ScriptReference as u8 {
+        return None;
+    }
+    thread_local! {
+        static CACHE: RefCell<FastMap<usize, usize>> = const { RefCell::new(fast_map()) };
+    }
+    let key = t as *const red4ext_abi::rtti::IType as usize;
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return (hit != 0).then_some(hit as *const red4ext_abi::rtti::IType);
+    }
+    let name = type_info(t).name;
     let inner = name.text().strip_prefix("script_ref:")?;
-    RttiSystem::get()?.get_type(CName::hashed(inner)).map(|t| t as *const red4ext_abi::rtti::IType)
+    let found = RttiSystem::get()?.get_type(CName::hashed(inner)).map(|t| t as *const red4ext_abi::rtti::IType);
+    if rtti_complete() {
+        CACHE.with(|c| {
+            c.borrow_mut().insert(key, found.map_or(0, |p| p as usize));
+        });
+    }
+    found
 }
 /// Where a parameter reads a value: `Value::place`, except for a `script_ref<T>` parameter, which the engine reads as a
 /// ScriptRef (the value's pointer at +0x18): a value by reference, a handle or a scalar is wrapped as one (kept in
@@ -60,7 +103,7 @@ fn script_ref_inner(t: &red4ext_abi::rtti::IType) -> Option<*const red4ext_abi::
 fn bind(value: Value, ty: *mut red4ext_abi::rtti::IType, slot: &mut u64, refs: &mut Vec<Box<[usize; 5]>>) -> Option<*mut c_void> {
     use red4ext_abi::rtti::RttiKind;
     // SAFETY: the parameter's own type (types live as long as the game).
-    let Some(t) = (unsafe { ty.as_ref() }).filter(|t| t.kind() == RttiKind::ScriptReference as u8) else {
+    let Some(t) = (unsafe { ty.as_ref() }).filter(|t| type_info(t).kind == RttiKind::ScriptReference as u8) else {
         return Some(value.place(slot));
     };
     let Some(inner) = script_ref_inner(t) else { return Some(value.place(slot)) };
@@ -112,7 +155,7 @@ fn is_out(p: &red4ext_abi::function::Property) -> bool {
 }
 fn is_game_instance(p: &red4ext_abi::function::Property) -> bool {
     // SAFETY: the property's own type.
-    unsafe { p.ty.as_ref() }.is_some_and(|t| t.name() == CName::hashed("ScriptGameInstance"))
+    unsafe { p.ty.as_ref() }.is_some_and(|t| type_info(t).name == CName::hashed("ScriptGameInstance"))
 }
 /// The parameters the values fill under `mapping`, in order: every one (null entries aside) for Explicit, those a CET
 /// call gives values to (neither out nor the game instance) for Cet. An iterator, not a list: every script call asked
@@ -176,15 +219,25 @@ fn type_named(actual: CName, wanted: &str) -> bool {
 /// `object` is a live scriptable object.
 unsafe fn find_overload(object: *mut c_void, name: &str, count: usize, types: Option<&[&str]>) -> Option<&'static BaseFunction> {
     // WHAT A CALL RESOLVES TO IS KEPT once the registry is complete: (the object's class, the name's hash, the value
-    // count, the leading types' hash or 0) -> the function or 0 for none. The walk below compared every function of
-    // the class chain, and their parameters, for every call: the most frequent own-code leaf of the game thread.
+    // count, the leading types' hash or 0) -> the function or 0 for none. Thread-local FastMap avoids RwLock + SipHash
+    // on GameThread steady state while keeping RESOLVED shared across threads.
     type Resolved = std::collections::HashMap<(usize, u64, usize, u64), usize>;
     static RESOLVED: std::sync::LazyLock<std::sync::RwLock<Resolved>> = std::sync::LazyLock::new(Default::default);
+    thread_local! {
+        static TLS_OVERLOAD: RefCell<FastMap<(usize, u64, usize, u64), usize>> = const { RefCell::new(fast_map()) };
+    }
     // SAFETY: the caller's live object.
     let first = unsafe { object_class(object) }?;
     let types_key = types.map_or(0, |t| t.iter().fold(FNV_OFFSET, |h, ty| fnv_extend(fnv_extend(h, ty), ";")) | 1);
     let key = (first as *const red4ext_abi::rtti::Class as usize, CName::hashed(name).0, count, types_key);
+    if let Some(f) = TLS_OVERLOAD.with(|c| c.borrow().get(&key).copied()) {
+        // SAFETY: a registered function, alive for the process (0: none).
+        return unsafe { (f as *const BaseFunction).as_ref() };
+    }
     if let Some(&f) = RESOLVED.read().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        TLS_OVERLOAD.with(|c| {
+            c.borrow_mut().insert(key, f);
+        });
         // SAFETY: a registered function, alive for the process (0: none).
         return unsafe { (f as *const BaseFunction).as_ref() };
     }
@@ -213,7 +266,11 @@ unsafe fn find_overload(object: *mut c_void, name: &str, count: usize, types: Op
         }
     }
     if rtti_complete() {
-        RESOLVED.write().unwrap_or_else(|p| p.into_inner()).insert(key, found.map_or(0, |f| f as *const BaseFunction as usize));
+        let ptr = found.map_or(0, |f| f as *const BaseFunction as usize);
+        RESOLVED.write().unwrap_or_else(|p| p.into_inner()).insert(key, ptr);
+        TLS_OVERLOAD.with(|c| {
+            c.borrow_mut().insert(key, ptr);
+        });
     }
     found
 }
@@ -332,53 +389,67 @@ unsafe fn resolve(object: *mut c_void, name: &str, count: usize) -> Option<Targe
 /// # Safety
 /// `object` is a live scriptable object.
 unsafe fn resolve_for(object: *mut c_void, name: &str, values: &[Value]) -> Option<Target> {
-    // SAFETY: the caller's.
-    let t = unsafe { resolve(object, name, values.len()) }?;
-    let Target::Member(f) = t else { return Some(t) };
-    if !by_kind() || values_fit(f, values) {
-        return Some(t);
+    thread_local! {
+        static TLS_RESOLVE_FOR: RefCell<FastMap<(usize, u64, u64), Option<Target>>> = const { RefCell::new(fast_map()) };
     }
-    // (the object's class, the name, the values' kinds) -> the fitting overload, or 0 for none
-    type Fitted = std::collections::HashMap<(usize, u64, u64), usize>;
-    static FITTED: std::sync::LazyLock<std::sync::Mutex<Fitted>> = std::sync::LazyLock::new(Default::default);
     // SAFETY: the caller's live object.
     let first = unsafe { object_class(object) }?;
+    let short = CName::hashed(name);
     let kinds = kinds_of(values);
-    let key = (first as *const red4ext_abi::rtti::Class as usize, CName::hashed(name).0, kinds);
-    let known = FITTED.lock().unwrap_or_else(|p| p.into_inner()).get(&key).copied();
-    let fitted = match known {
-        // SAFETY: a registered function, alive for the process (0: none).
-        Some(g) => unsafe { (g as *const BaseFunction).as_ref() },
-        None => {
-            let short = CName::hashed(name);
-            let mut class = Some(first);
-            let mut found = None;
-            'walk: while let Some(c) = class {
-                for &g in c.funcs().iter().chain(c.static_funcs().iter()) {
-                    // SAFETY: the class's function pointers are registered functions or null.
-                    let Some(g) = (unsafe { g.as_ref() }) else { continue };
-                    if g.short_name == short && values_fit(g, values) {
-                        found = Some(g);
-                        break 'walk;
-                    }
-                }
-                class = c.parent();
-            }
-            let class_name = first.class_name().text().to_string();
-            if found.is_none() {
-                crate::audit::once(crate::audit::key(&[0x5346_49, CName::hashed(&class_name).0, short.0, kinds]), || {
-                    format!("script call {class_name}.{name}: the values fit none of its overloads ({})", crate::audit::callers())
-                });
-            } else if let Some(g) = found.filter(|_| cvr_host::log::verbose()) {
-                switched(&class_name, name, f, g, kinds);
-            }
-            if rtti_complete() {
-                FITTED.lock().unwrap_or_else(|p| p.into_inner()).insert(key, found.map_or(0, |g| g as *const BaseFunction as usize));
-            }
-            found
+    let tls_key = (first as *const red4ext_abi::rtti::Class as usize, short.0, kinds);
+    if let Some(hit) = TLS_RESOLVE_FOR.with(|c| c.borrow().get(&tls_key).copied()) {
+        return hit;
+    }
+    // SAFETY: the caller's.
+    let answer = (|| {
+        let t = unsafe { resolve(object, name, values.len()) }?;
+        let Target::Member(f) = t else { return Some(t) };
+        if !by_kind() || values_fit(f, values) {
+            return Some(t);
         }
-    };
-    Some(fitted.map_or(t, Target::Member))
+        // (the object's class, the name, the values' kinds) -> the fitting overload, or 0 for none
+        type Fitted = std::collections::HashMap<(usize, u64, u64), usize>;
+        static FITTED: std::sync::LazyLock<std::sync::Mutex<Fitted>> = std::sync::LazyLock::new(Default::default);
+        let known = FITTED.lock().unwrap_or_else(|p| p.into_inner()).get(&tls_key).copied();
+        let fitted = match known {
+            // SAFETY: a registered function, alive for the process (0: none).
+            Some(g) => unsafe { (g as *const BaseFunction).as_ref() },
+            None => {
+                let mut class = Some(first);
+                let mut found = None;
+                'walk: while let Some(c) = class {
+                    for &g in c.funcs().iter().chain(c.static_funcs().iter()) {
+                        // SAFETY: the class's function pointers are registered functions or null.
+                        let Some(g) = (unsafe { g.as_ref() }) else { continue };
+                        if g.short_name == short && values_fit(g, values) {
+                            found = Some(g);
+                            break 'walk;
+                        }
+                    }
+                    class = c.parent();
+                }
+                let class_name = first.class_name().text().to_string();
+                if found.is_none() {
+                    crate::audit::once(crate::audit::key(&[0x5346_49, CName::hashed(&class_name).0, short.0, kinds]), || {
+                        format!("script call {class_name}.{name}: the values fit none of its overloads ({})", crate::audit::callers())
+                    });
+                } else if let Some(g) = found.filter(|_| cvr_host::log::verbose()) {
+                    switched(&class_name, name, f, g, kinds);
+                }
+                if rtti_complete() {
+                    FITTED.lock().unwrap_or_else(|p| p.into_inner()).insert(tls_key, found.map_or(0, |g| g as *const BaseFunction as usize));
+                }
+                found
+            }
+        };
+        Some(fitted.map_or(t, Target::Member))
+    })();
+    if rtti_complete() {
+        TLS_RESOLVE_FOR.with(|c| {
+            c.borrow_mut().insert(tls_key, answer);
+        });
+    }
+    answer
 }
 /// The values' kinds as one hash (a letter each, folded by FNV-1a): all an overload's choice by kind reads of them, the
 /// count included (one letter a value).
@@ -688,7 +759,7 @@ unsafe fn execute_function(f: &BaseFunction, context: *mut c_void, args: &[Stack
 /// As `execute_in`.
 unsafe fn execute_ref(context: *mut c_void, f: &BaseFunction, values: &[Value]) -> Option<Handle> {
     // SAFETY: the function's own return property and type.
-    let kind = unsafe { f.return_type.as_ref().and_then(|r| r.ty.as_ref()) }?.kind();
+    let kind = type_info(unsafe { f.return_type.as_ref().and_then(|r| r.ty.as_ref()) }?).kind;
     if kind == red4ext_abi::rtti::RttiKind::WeakHandle as u8 {
         let mut weak = red4ext_abi::handle::WeakHandle::null();
         // SAFETY: a null weak handle for the result, assigned by the engine.
@@ -740,13 +811,32 @@ pub unsafe fn call_handle(object: *mut c_void, name: &str, values: &[Value]) -> 
     }
 }
 
+fn global_function_cached(full_name: &str) -> Option<&'static BaseFunction> {
+    thread_local! {
+        static TLS_GLOBAL_FN: RefCell<FastMap<u64, usize>> = const { RefCell::new(fast_map()) };
+    }
+    let cname = CName::hashed(full_name);
+    if let Some(f) = TLS_GLOBAL_FN.with(|c| c.borrow().get(&cname.0).copied()) {
+        // SAFETY: a registered global function, alive for the process (only hits are kept).
+        return unsafe { (f as *const BaseFunction).as_ref() };
+    }
+    let complete = rtti_complete();
+    let found = &RttiSystem::get()?.get_function(cname)?.base;
+    if complete {
+        TLS_GLOBAL_FN.with(|c| {
+            c.borrow_mut().insert(cname.0, found as *const BaseFunction as usize);
+        });
+    }
+    Some(found)
+}
+
 /// The global function `full_name` (e.g. "GetAllBlackboardDefs", "GetPlayer;GameInstance") called in `context`, its
 /// handle result; None when it is not there or did not run.
 ///
 /// # Safety
 /// `context` is null or the instance the function expects; the function's result is a handle.
 pub unsafe fn call_global_handle(context: *mut c_void, full_name: &str, values: &[Value]) -> Option<Handle> {
-    let f = &RttiSystem::get()?.get_function(CName::hashed(full_name))?.base;
+    let f = global_function_cached(full_name)?;
     // SAFETY: the caller's context; the result read by its own kind.
     unsafe { execute_ref(context, f, values) }
 }
@@ -764,15 +854,30 @@ pub unsafe fn call_global_handle(context: *mut c_void, full_name: &str, values: 
 /// comes. A hit's audit lines (an overload switched to, said once with the verbose diagnostics) are said by its first
 /// lookup only, which is when they were said before too.
 type Kept = std::collections::HashMap<(u64, u64, u64), usize>;
-fn kept(table: &std::sync::RwLock<Kept>, key: (u64, u64, u64), find: impl FnOnce() -> Option<&'static BaseFunction>) -> Option<&'static BaseFunction> {
+fn kept(tag: u8, table: &std::sync::RwLock<Kept>, key: (u64, u64, u64), find: impl FnOnce() -> Option<&'static BaseFunction>) -> Option<&'static BaseFunction> {
+    thread_local! {
+        static TLS_KEPT: RefCell<FastMap<(u8, u64, u64, u64), usize>> = const { RefCell::new(fast_map()) };
+    }
+    let tls_key = (tag, key.0, key.1, key.2);
+    if let Some(f) = TLS_KEPT.with(|c| c.borrow().get(&tls_key).copied()) {
+        // SAFETY: a registered function, alive for the process (only hits are kept: never 0).
+        return unsafe { (f as *const BaseFunction).as_ref() };
+    }
     if let Some(&f) = table.read().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        TLS_KEPT.with(|c| {
+            c.borrow_mut().insert(tls_key, f);
+        });
         // SAFETY: a registered function, alive for the process (only hits are kept: never 0).
         return unsafe { (f as *const BaseFunction).as_ref() };
     }
     let complete = rtti_complete();
     let found = find();
     if let Some(f) = found.filter(|_| complete) {
-        table.write().unwrap_or_else(|p| p.into_inner()).insert(key, f as *const BaseFunction as usize);
+        let ptr = f as *const BaseFunction as usize;
+        table.write().unwrap_or_else(|p| p.into_inner()).insert(key, ptr);
+        TLS_KEPT.with(|c| {
+            c.borrow_mut().insert(tls_key, ptr);
+        });
     }
     found
 }
@@ -780,7 +885,7 @@ fn kept(table: &std::sync::RwLock<Kept>, key: (u64, u64, u64), find: impl FnOnce
 /// The static function `name` of the script class `class` (e.g. StatusEffectSystem.ObjectHasStatusEffectWithTag).
 pub fn static_function(class: &str, name: &str) -> Option<&'static BaseFunction> {
     static KEPT: std::sync::LazyLock<std::sync::RwLock<Kept>> = std::sync::LazyLock::new(Default::default);
-    kept(&KEPT, (CName::hashed(class).0, CName::hashed(name).0, 0), || static_function_found(class, name))
+    kept(0, &KEPT, (CName::hashed(class).0, CName::hashed(name).0, 0), || static_function_found(class, name))
 }
 /// static_function's lookup.
 fn static_function_found(class: &str, name: &str) -> Option<&'static BaseFunction> {
@@ -850,7 +955,7 @@ fn ptr_to_handle(f: &BaseFunction, values: &[Value]) -> bool {
 }
 /// Every static of `class` named `name`, in the order static_function prefers them: the class chain's statics, the
 /// scripted statics "Class::name;..." (by the script name, then the native one), the class chain's natives.
-fn static_overloads(class: &str, name: &str) -> Vec<&'static BaseFunction> {
+pub(crate) fn static_overloads(class: &str, name: &str) -> Vec<&'static BaseFunction> {
     use red4ext_abi::function::function_flags::{IS_NATIVE, IS_STATIC};
     let Some(rtti) = RttiSystem::get() else { return Vec::new() };
     let short = CName::hashed(name);
@@ -882,7 +987,7 @@ fn static_overloads(class: &str, name: &str) -> Vec<&'static BaseFunction> {
 pub fn static_function_for(class: &str, name: &str, values: &[Value]) -> Option<&'static BaseFunction> {
     // kept by the values' kinds too (all the choice below reads of them, their count included): the same overload
     static KEPT: std::sync::LazyLock<std::sync::RwLock<Kept>> = std::sync::LazyLock::new(Default::default);
-    kept(&KEPT, (CName::hashed(class).0, CName::hashed(name).0, kinds_of(values)), || static_function_for_found(class, name, values))
+    kept(1, &KEPT, (CName::hashed(class).0, CName::hashed(name).0, kinds_of(values)), || static_function_for_found(class, name, values))
 }
 /// static_function_for's lookup.
 fn static_function_for_found(class: &str, name: &str, values: &[Value]) -> Option<&'static BaseFunction> {
@@ -979,7 +1084,7 @@ pub(crate) fn mark_rtti_complete() {
         RTTI_COMPLETE.store(true, core::sync::atomic::Ordering::Release);
     }
 }
-fn rtti_complete() -> bool {
+pub(crate) fn rtti_complete() -> bool {
     RTTI_COMPLETE.load(core::sync::atomic::Ordering::Acquire)
 }
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1073,7 +1178,7 @@ pub(crate) fn scripted_static(class: &str, name: &str) -> Option<&'static BaseFu
 pub fn native_class_function(class: &str, name: &str) -> Option<&'static BaseFunction> {
     // kept once found (see `kept`): every game_system(...) getter came here, a scan of ScriptGameInstance's functions
     static KEPT: std::sync::LazyLock<std::sync::RwLock<Kept>> = std::sync::LazyLock::new(Default::default);
-    kept(&KEPT, (CName::hashed(class).0, CName::hashed(name).0, 0), || class_any(class)?.function(CName::hashed(name)))
+    kept(2, &KEPT, (CName::hashed(class).0, CName::hashed(name).0, 0), || class_any(class)?.function(CName::hashed(name)))
 }
 /// A class by its native name, else by the name the scripts know it by (CET resolves both).
 pub fn class_any(name: &str) -> Option<&'static red4ext_abi::rtti::Class> {
@@ -1142,10 +1247,19 @@ fn enum_ptr(name: &str) -> Option<*const u8> {
 pub fn enum_value(name: &str, member: &str) -> Option<i64> {
     // Found values kept once the RTTI is complete (enums are not added or changed after it).
     static KEPT: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<(u64, u64), i64>>> = std::sync::LazyLock::new(Default::default);
+    thread_local! {
+        static TLS_ENUM: RefCell<FastMap<(u64, u64), i64>> = const { RefCell::new(fast_map()) };
+    }
     let (key, wanted) = ((CName::hashed(name).0, CName::hashed(member).0), CName::hashed(member));
     let complete = rtti_complete();
     if complete {
+        if let Some(v) = TLS_ENUM.with(|c| c.borrow().get(&key).copied()) {
+            return Some(v);
+        }
         if let Some(&v) = KEPT.read().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            TLS_ENUM.with(|c| {
+                c.borrow_mut().insert(key, v);
+            });
             return Some(v);
         }
     }
@@ -1159,6 +1273,9 @@ pub fn enum_value(name: &str, member: &str) -> Option<i64> {
     }?;
     if complete {
         KEPT.write().unwrap_or_else(|p| p.into_inner()).insert(key, v);
+        TLS_ENUM.with(|c| {
+            c.borrow_mut().insert(key, v);
+        });
     }
     Some(v)
 }
@@ -1181,7 +1298,7 @@ pub trait Ret: Sized {
     const READS: bool = true;
     /// The script type a plain number of this kind is ("Float", "Int32", "Bool"): a function returning another number
     /// type has its result read by its own type and converted (CET hands Lua the number, whatever its type).
-    const NUMBER: Option<&'static str> = None;
+    const NUMBER: Option<CName> = None;
     /// Storage for the result, of at least the type's size (64 bytes: up to a Matrix).
     fn storage() -> [u64; 8] {
         [0; 8]
@@ -1197,7 +1314,7 @@ impl Ret for () {
     fn read(_: &[u64; 8]) {}
 }
 impl Ret for bool {
-    const NUMBER: Option<&'static str> = Some("Bool");
+    const NUMBER: Option<CName> = Some(CName::hashed("Bool"));
     fn read(s: &[u64; 8]) -> bool {
         s[0] as u8 != 0
     }
@@ -1209,7 +1326,7 @@ impl Ret for bool {
     }
 }
 impl Ret for i32 {
-    const NUMBER: Option<&'static str> = Some("Int32");
+    const NUMBER: Option<CName> = Some(CName::hashed("Int32"));
     fn read(s: &[u64; 8]) -> i32 {
         s[0] as u32 as i32
     }
@@ -1222,7 +1339,7 @@ impl Ret for i32 {
     }
 }
 impl Ret for u32 {
-    const NUMBER: Option<&'static str> = Some("Uint32");
+    const NUMBER: Option<CName> = Some(CName::hashed("Uint32"));
     fn read(s: &[u64; 8]) -> u32 {
         s[0] as u32
     }
@@ -1234,7 +1351,7 @@ impl Ret for u32 {
     }
 }
 impl Ret for f32 {
-    const NUMBER: Option<&'static str> = Some("Float");
+    const NUMBER: Option<CName> = Some(CName::hashed("Float"));
     fn read(s: &[u64; 8]) -> f32 {
         f32::from_bits(s[0] as u32)
     }
@@ -1320,6 +1437,7 @@ impl Ret for [[f32; 4]; 4] {
 /// `context` is null or a live instance of the function's class.
 pub unsafe fn invoke<R: Ret>(context: *mut c_void, f: &BaseFunction, values: &[Value]) -> Option<R> {
     let mut storage = R::storage();
+    let mut ret_info: Option<TypeInfo> = None;
     // SAFETY: the function's own return property.
     let result = match unsafe { f.return_type.as_ref() } {
         None => None,
@@ -1327,17 +1445,17 @@ pub unsafe fn invoke<R: Ret>(context: *mut c_void, f: &BaseFunction, values: &[V
         Some(_) if !R::READS => None,
         Some(r) => {
             // SAFETY: the return type's own descriptor.
-            let kind = unsafe { r.ty.as_ref() }?.kind();
+            let info = type_info(unsafe { r.ty.as_ref() }?);
             // Name 0, Fundamental 1, Class 2 (a struct value), Simple 4, Enum 5, BitField 13: no destructor to run.
-            if !matches!(kind, 0 | 1 | 2 | 4 | 5 | 13) {
+            if !matches!(info.kind, 0 | 1 | 2 | 4 | 5 | 13) {
                 audit_failed(f, "its result read as a plain value");
                 return None;
             }
-            // SAFETY: as above.
-            if unsafe { r.ty.as_ref() }?.size() as usize > core::mem::size_of_val(&storage) {
+            if info.size as usize > core::mem::size_of_val(&storage) {
                 audit_failed(f, "its result larger than the plain storage");
                 return None;
             }
+            ret_info = Some(info);
             Some(storage.as_mut_ptr().cast::<c_void>())
         }
     };
@@ -1346,16 +1464,12 @@ pub unsafe fn invoke<R: Ret>(context: *mut c_void, f: &BaseFunction, values: &[V
         return None;
     }
     // a number asked for as another number type (a ConfigVarInt's GetValue read as a Float was 100 as 1.4e-45: the
-    // lobby's sounds played silent): read by its own type and converted
-    if let (Some(want), Some(r)) = (R::NUMBER, unsafe { f.return_type.as_ref() }) {
-        // SAFETY: the return type's own descriptor.
-        if let Some(ty) = unsafe { r.ty.as_ref() } {
-            let name = ty.name().text();
-            if name != want {
-                if let Some(v) = number_of(name, &storage) {
-                    audit_failed(f, "its number result read as another number type (converted)");
-                    return R::from_number(v);
-                }
+    // lobby's sounds played silent): compare CName hash first (zero CNamePool lookup on match)
+    if let (Some(want), Some(info)) = (R::NUMBER, ret_info) {
+        if info.name != want {
+            if let Some(v) = number_of(info.name.text(), &storage) {
+                audit_failed(f, "its number result read as another number type (converted)");
+                return R::from_number(v);
             }
         }
     }
@@ -1519,7 +1633,7 @@ pub unsafe fn method<R: Ret>(object: *mut c_void, name: &str, values: &[Value]) 
 /// # Safety
 /// On the game's main thread.
 pub unsafe fn call_native<R: Ret>(name: &str, values: &[Value]) -> Option<R> {
-    let Some(f) = RttiSystem::get()?.get_function(CName::hashed(name)) else {
+    let Some(f) = global_function_cached(name) else {
         if cvr_host::log::verbose() {
             crate::audit::once(crate::audit::key(&[0x4e41_54, CName::hashed(name).0]), || {
                 format!("native {name}: no such global function (from {})", crate::audit::callers())
@@ -1528,7 +1642,7 @@ pub unsafe fn call_native<R: Ret>(name: &str, values: &[Value]) -> Option<R> {
         return None;
     };
     // SAFETY: a registered global function, no context.
-    unsafe { invoke(core::ptr::null_mut(), &f.base, values) }
+    unsafe { invoke(core::ptr::null_mut(), f, values) }
 }
 
 /// `object:name(values...)` for the overload whose leading parameter types are `types` (SetTintColor(HDRColor) rather
@@ -1570,10 +1684,30 @@ pub unsafe fn property(object: *mut c_void, name: &str) -> Option<*mut c_void> {
     Some(unsafe { p.value_ptr::<c_void>(object) })
 }
 
+/// Cached lookup of `class.property_named(name)` (hits only, once `rtti_complete()`).
+pub(crate) fn class_property_cached(class: &'static red4ext_abi::rtti::Class, name: &str) -> Option<&'static red4ext_abi::function::Property> {
+    thread_local! {
+        static TLS_PROP: RefCell<FastMap<(usize, u64), usize>> = const { RefCell::new(fast_map()) };
+    }
+    let key = (class as *const red4ext_abi::rtti::Class as usize, CName::hashed(name).0);
+    if let Some(p) = TLS_PROP.with(|c| c.borrow().get(&key).copied()) {
+        // SAFETY: a registered property, alive for the process (only hits are kept).
+        return unsafe { (p as *const red4ext_abi::function::Property).as_ref() };
+    }
+    let complete = rtti_complete();
+    let p = class.property_named(name);
+    if let Some(prop) = p.filter(|_| complete) {
+        TLS_PROP.with(|c| {
+            c.borrow_mut().insert(key, prop as *const red4ext_abi::function::Property as usize);
+        });
+    }
+    p
+}
+
 /// A class's property by the name it is written with (Class::property_named: the m_ prefix the RTTI does not keep), a
 /// miss said once per class and name -- looked up by the written name, breachCanvasWRef was missed without a word.
 fn class_property(class: &'static red4ext_abi::rtti::Class, name: &str) -> Option<&'static red4ext_abi::function::Property> {
-    let p = class.property_named(name);
+    let p = class_property_cached(class, name);
     if p.is_none() {
         crate::audit::once(crate::audit::key(&[0x5350, class.class_name().0, CName::hashed(name).0]), || {
             format!("property {}.{name}: no such property (from {})", class.class_name().text(), crate::audit::callers())
@@ -1593,7 +1727,7 @@ pub unsafe fn property_of_kind(object: *mut c_void, name: &str, kind: u8) -> Opt
     // SAFETY: the property's own type.
     let ty = unsafe { p.ty.as_ref() }?;
     // SAFETY: as in `property`.
-    (ty.kind() == kind).then(|| unsafe { p.value_ptr::<c_void>(object) })
+    (type_info(ty).kind == kind).then(|| unsafe { p.value_ptr::<c_void>(object) })
 }
 
 /// `object:name()` for a function returning a Bool.
@@ -1603,7 +1737,7 @@ pub unsafe fn property_of_kind(object: *mut c_void, name: &str, kind: u8) -> Opt
 pub unsafe fn call_bool(object: *mut c_void, name: &str) -> Option<bool> {
     let mut value = 0u64;
     // SAFETY: an 8-byte slot for the Bool.
-    unsafe { resolve(object, name, 0) }
+    unsafe { resolve_for(object, name, &[]) }
         .is_some_and(|t| unsafe { run_target(object, t, &[], Some((&mut value as *mut u64).cast())) })
         .then_some(value as u8 != 0)
 }
@@ -1615,7 +1749,7 @@ pub unsafe fn call_bool(object: *mut c_void, name: &str) -> Option<bool> {
 pub unsafe fn call_float(object: *mut c_void, name: &str) -> Option<f32> {
     let mut value = 0u64;
     // SAFETY: an 8-byte slot for the Float.
-    unsafe { resolve(object, name, 0) }
+    unsafe { resolve_for(object, name, &[]) }
         .is_some_and(|t| unsafe { run_target(object, t, &[], Some((&mut value as *mut u64).cast())) })
         .then_some(f32::from_bits(value as u32))
 }

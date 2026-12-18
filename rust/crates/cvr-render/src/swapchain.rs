@@ -452,6 +452,8 @@ unsafe extern "system" fn hooked_present(
         unsafe { cvr_gpu::gpu_diag::cvr_dred_dump_once(swapchain, hr.0) };
     }
     static PRESENT_LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
+    // Advance StreamingHeapCache frame epoch strictly once per presented frame (never per ExecuteCommandLists).
+    crate::device_creation::on_frame_present();
     // a failed Present always, the first one, and every 600th only with the verbose diagnostics
     let n = PRESENT_LOG_COUNTER.fetch_add(1, Relaxed).wrapping_add(1);
     if hr.0 != 0 || n == 1 || (cvr_host::log::verbose() && n % 600 == 1) {
@@ -1180,6 +1182,7 @@ pub static mut cvr_framegen_gt_sleep_original: usize = 0;
 /// # Safety
 /// Called by the engine in place of `sub_1433E0990`, with its arguments.
 pub unsafe extern "C" fn cvr_framegen_gt_sleep(device: *mut c_void, frame_id: u32) {
+    let tick_end = cvr_gpu::framegen_core::cvr_framegen_now_ms();
     // SAFETY: written once during detour install before the hook fires; called with the engine's own arguments.
     unsafe {
         let orig = cvr_framegen_gt_sleep_original;
@@ -1188,7 +1191,7 @@ pub unsafe extern "C" fn cvr_framegen_gt_sleep(device: *mut c_void, frame_id: u3
             f(device, frame_id);
         }
     }
-    cvr_gpu::framegen_core::cvr_framegen_pace_game_thread();
+    cvr_gpu::framegen_core::pace_game_thread(tick_end);
 }
 
 /// The direct queue handed to the game's swapchain, published by depth_capture.

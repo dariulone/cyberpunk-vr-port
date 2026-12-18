@@ -98,6 +98,12 @@ pub static CyberpunkVR_XrSubmitResourceCache: [AtomicU64; 3] = [AtomicU64::new(0
 /// newest frame, no CPU wait, and the game's queue never waits for the generator.
 #[no_mangle]
 pub static CyberpunkVR_XrGenerateOnRuntimeQueue: AtomicI32 = AtomicI32::new(1);
+/// Diagnostic counters: PendingReal cycles served directly without taking/waiting on a newer capture,
+/// and redundant `ID3D12CommandQueue::Wait` calls skipped (already completed or dominated by `capture_fence`).
+#[no_mangle]
+pub static CyberpunkVR_XrPendingDirect: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[no_mangle]
+pub static CyberpunkVR_XrGpuWaitsSkipped: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static EYE_COUNT: AtomicU32 = AtomicU32::new(0);
 static EYE1_WIDTH: AtomicI32 = AtomicI32::new(0);
 
@@ -112,6 +118,7 @@ impl Submit {
         }
         for e in &self.eyes {
             if e.handle != 0 {
+                cvr_xr::swapchains::clear_pending_wait(e.handle);
                 // SAFETY: the eye's swapchain, destroyed once.
                 unsafe { xrDestroySwapchain(xr::Swapchain::from_raw(e.handle)) };
             }
@@ -720,52 +727,79 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
             && CyberpunkVR_XrGenerateOnRuntimeQueue.load(Relaxed) != 0;
         let synthesis_queue = if (steamvr && finished_capture) || newest_on_runtime { runtime_queue } else { c.queue };
 
+        // If an accepted Midpoint already owns its real endpoint B for this tracking origin, take B directly
+        // BEFORE consulting the capture ring. Otherwise `take()` would grab newer in-flight frame C and insert
+        // a GPU Wait on C's color + depth/MV fences on `runtime_queue` before `Presenter::select()` discards C
+        // and displays already-pinned B.
+        let mut used_pending_endpoint = false;
+        let mut catch_up_real = false;
+        let mut capture_ordered_on_game_queue = false;
+        if current_fg && c.gameplay && !c.menu_rect_active && stereo_submit && view_count >= 2 {
+            if let Some(owed) = crate::framegen_presenter::pending_endpoint(c.tracking_origin) {
+                mono_source = owed.color[0];
+                vrcam_eye = owed.color[1];
+                main_eye = 0;
+                serial = owed.serial;
+                capture_ms = owed.captured_ms;
+                poses = owed.poses;
+                fovs = owed.fovs;
+                pose_ids = owed.pose_ids;
+                has_view = [true, true];
+                inputs = owed.inputs;
+                hud = owed.hud;
+                used_pending_endpoint = true;
+                CyberpunkVR_XrPendingDirect.fetch_add(1, Relaxed);
+            }
+        }
+
         // THE NEWEST CAPTURED FRAME (xr_capture_state.rs): the image pinned and referenced with its poses, FOVs and
         // labels, the frame generator's inputs, and with the stereo submit the second eye's picture of the same frame.
         // On the runtime's queue a capture still running on the game's is not taken: the one before it when finished
         // and not sent, else the last frame goes again.
-        let mut taken: crate::xr_capture_state::Taken = core::mem::zeroed();
-        let finished = crate::xr_capture_state::Finished {
-            only: finished_capture,
-            buffer: finished_capture && current_fg && read(&*(&raw const crate::xr_cycle_end::CyberpunkVR_SteamVrFrameBuffer)) != 0,
-        };
-        if crate::xr_capture_state::take(
-            stereo_submit && view_count >= 2,
-            read(&*(&raw const CyberpunkVR_VrcamEyeReuseMax)),
-            core_fg::cvr_framegen_capture_inputs_enabled(),
-            finished,
-            &mut taken,
-        ) {
-            mono_source = taken.texture;
-            serial = taken.serial;
-            capture_ms = taken.capture_ms;
-            dark = taken.dark;
-            hud = taken.hud;
-            main_eye = taken.main_eye;
-            poses = taken.poses;
-            pose_ids = taken.pose_ids;
-            fovs = taken.fovs;
-            has_view = taken.has_view;
-            inputs = taken.inputs;
-            vrcam_eye = taken.second;
-            if taken.second_reused && diagnostics() {
-                CyberpunkVR_DebugVrcamEyeReused.fetch_add(1, Relaxed);
-            }
-            // the capture may still be on the game's queue: the runtime's waits for it there (a second eye of an older
-            // frame was written before it)
-            if newest_on_runtime {
-                if let (Some((fence, value)), Some(queue)) = (
-                    crate::xr_capture_state::written(serial),
-                    windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue::from_raw_borrowed(&runtime_queue),
-                ) {
-                    let _ = queue.Wait(&fence, value);
+        if !used_pending_endpoint {
+            let mut taken: crate::xr_capture_state::Taken = core::mem::zeroed();
+            let finished = crate::xr_capture_state::Finished {
+                only: finished_capture,
+                // Strict 1-frame jitter buffer with automatic streak catch-up (never sticks +1 game frame behind).
+                buffer: current_fg
+                    && c.gameplay
+                    && !c.menu_rect_active
+                    && read(&*(&raw const crate::xr_cycle_end::CyberpunkVR_SteamVrFrameBuffer)) != 0,
+            };
+            let take_res = crate::xr_capture_state::take(
+                stereo_submit && view_count >= 2,
+                read(&*(&raw const CyberpunkVR_VrcamEyeReuseMax)),
+                core_fg::cvr_framegen_capture_inputs_enabled(),
+                finished,
+                &mut taken,
+            );
+            if take_res.taken {
+                mono_source = taken.texture;
+                serial = taken.serial;
+                capture_ms = taken.capture_ms;
+                dark = taken.dark;
+                hud = taken.hud;
+                main_eye = taken.main_eye;
+                poses = taken.poses;
+                pose_ids = taken.pose_ids;
+                fovs = taken.fovs;
+                has_view = taken.has_view;
+                inputs = taken.inputs;
+                vrcam_eye = taken.second;
+                catch_up_real = take_res.catch_up_real;
+                if taken.second_reused && diagnostics() {
+                    CyberpunkVR_DebugVrcamEyeReused.fetch_add(1, Relaxed);
                 }
             }
         }
 
-        // A midpoint already accepted by the runtime owns its endpoint independently of the newest capture: a new
-        // capture not ready or without its pair must not drop that pinned endpoint (SteamVR, main's 0.2.4).
-        if steamvr && (mono_source.is_null() || vrcam_eye.is_null()) && !c.menu_rect_active && core_fg::cvr_framegen_enabled() {
+        // SteamVR fallback: a pending endpoint outlives a cycle without a new stereo pair (main's 0.2.4).
+        if !used_pending_endpoint
+            && steamvr
+            && (mono_source.is_null() || vrcam_eye.is_null())
+            && !c.menu_rect_active
+            && core_fg::cvr_framegen_enabled()
+        {
             if let Some(owed) = crate::framegen_presenter::pending_endpoint(c.tracking_origin) {
                 crate::xr_cycle_end::release_captured_read(s.fence_raw(), mono_source, 0);
                 crate::xr_cycle_end::release_captured_read(s.fence_raw(), vrcam_eye, 0);
@@ -782,17 +816,43 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
                 pose_ids = owed.pose_ids;
                 has_view = [true, true];
                 inputs = owed.inputs;
-                hud = 0;
+                hud = owed.hud;
+                catch_up_real = false;
+                CyberpunkVR_XrPendingDirect.fetch_add(1, Relaxed);
             }
         }
-        // Colour is capture-fence complete; the depth and motion snapshots carry their own producer fences: ordered on
-        // the runtime's queue without a CPU wait or a wait behind the next game frame.
+
+        // Order `runtime_queue` after the selected frame's exact capture write (never a newer in-flight frame),
+        // skipping `queue.Wait` when the GPU has already retired that fence value.
+        if newest_on_runtime && !mono_source.is_null() {
+            if let (Some((fence, value)), Some(queue)) = (
+                crate::xr_capture_state::written_exact(serial),
+                windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue::from_raw_borrowed(&runtime_queue),
+            ) {
+                if fence.GetCompletedValue() < value {
+                    let _ = queue.Wait(&fence, value);
+                } else {
+                    CyberpunkVR_XrGpuWaitsSkipped.fetch_add(1, Relaxed);
+                }
+                capture_ordered_on_game_queue = true;
+            }
+        }
+        // Depth/MV snapshots carry their own producer fences: skip `queue.Wait` when already proven ordered
+        // before `capture_fence` on the exact same game queue (`c.queue`), or when already GPU-completed.
         if (steamvr && finished_capture) || newest_on_runtime {
-            for input in inputs {
-                if let Some(input) = input.as_ref() {
-                    if let (Some(fence), true) = (&input.ready_fence, input.fence_value != 0) {
-                        if let Some(queue) = windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue::from_raw_borrowed(&runtime_queue) {
-                            let _ = queue.Wait(fence, input.fence_value);
+            if let Some(queue) =
+                windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue::from_raw_borrowed(&runtime_queue)
+            {
+                for input in inputs {
+                    if let Some(input) = input.as_ref() {
+                        if let (Some(fence), true) = (&input.ready_fence, input.fence_value != 0) {
+                            if (capture_ordered_on_game_queue && input.queue == c.queue)
+                                || fence.GetCompletedValue() >= input.fence_value
+                            {
+                                CyberpunkVR_XrGpuWaitsSkipped.fetch_add(1, Relaxed);
+                            } else {
+                                let _ = queue.Wait(fence, input.fence_value);
+                            }
                         }
                     }
                 }
@@ -851,7 +911,7 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
         cvr_xr::xr_trace::stage(cvr_xr::xr_trace::STAGE_SELECTION);
         let select_start = cvr_xr::tracking::now_ms();
         let fg_selected = if can_submit {
-            crate::framegen_presenter::cvr_xr_framegen_select(&captured, &mut picked)
+            crate::framegen_presenter::select_cycle(&captured, catch_up_real, &mut picked)
         } else {
             for eye in 0..2 {
                 crate::framegen_inputs::cvr_framegen_release_inputs(inputs[eye]);

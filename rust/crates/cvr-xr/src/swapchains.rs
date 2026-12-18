@@ -434,10 +434,115 @@ pub struct EyeCopy {
     pub overlay_ctx: *const c_void,
 }
 
-/// How an eye's copy went: the image was not acquired, was acquired but not filled, or was filled.
+/// How an eye's copy went:
+/// - `EYE_NOT_ACQUIRED`: `xrAcquireSwapchainImage` failed (nothing to release).
+/// - `EYE_ACQUIRED_FAILED`: acquire AND `xrWaitSwapchainImage` succeeded, then copy/decode failed (caller MUST release).
+/// - `EYE_COPIED`: acquire, wait, and copy succeeded (caller MUST release).
+/// - `EYE_WAIT_PENDING`: `xrAcquireSwapchainImage` succeeded, `xrWaitSwapchainImage` timed out (`XR_TIMEOUT_EXPIRED`)
+///   or failed before wait completion; per OpenXR spec caller MUST NOT call `xrReleaseSwapchainImage`, and the next
+///   cycle re-waits the same pending index.
 pub const EYE_NOT_ACQUIRED: i32 = 0;
 pub const EYE_ACQUIRED_FAILED: i32 = 1;
 pub const EYE_COPIED: i32 = 2;
+pub const EYE_WAIT_PENDING: i32 = 3;
+
+/// Per-swapchain pending wait state for images whose `xrAcquireSwapchainImage` succeeded but whose
+/// `xrWaitSwapchainImage` timed out (OpenXR requires re-waiting the same index rather than releasing or re-acquiring).
+struct PendingWaits {
+    entries: [(u64, u32); 4],
+}
+impl PendingWaits {
+    const fn new() -> Self {
+        Self { entries: [(0, 0); 4] }
+    }
+    fn get(&self, swapchain: u64) -> Option<u32> {
+        if swapchain == 0 {
+            return None;
+        }
+        self.entries.iter().find(|&&(h, _)| h == swapchain).map(|&(_, idx)| idx)
+    }
+    fn set(&mut self, swapchain: u64, index: u32) {
+        if swapchain == 0 {
+            return;
+        }
+        if let Some(slot) = self.entries.iter_mut().find(|(h, _)| *h == swapchain) {
+            slot.1 = index;
+            return;
+        }
+        if let Some(slot) = self.entries.iter_mut().find(|(h, _)| *h == 0) {
+            *slot = (swapchain, index);
+            return;
+        }
+        // Fallback overwrite slot 0 if >4 handles ever existed.
+        self.entries[0] = (swapchain, index);
+    }
+    fn clear(&mut self, swapchain: u64) {
+        if swapchain == 0 {
+            return;
+        }
+        for slot in &mut self.entries {
+            if slot.0 == swapchain {
+                *slot = (0, 0);
+            }
+        }
+    }
+}
+static PENDING_WAITS: std::sync::Mutex<PendingWaits> = std::sync::Mutex::new(PendingWaits::new());
+
+/// Clear any remembered pending-wait index when a swapchain handle is destroyed or recreated.
+pub fn clear_pending_wait(swapchain: u64) {
+    if swapchain != 0 {
+        PENDING_WAITS.lock().unwrap_or_else(|p| p.into_inner()).clear(swapchain);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcquireWaitStep {
+    Ready(u32),
+    NotAcquired,
+    WaitPending,
+}
+
+/// Pure OpenXR acquire+wait state transition (shared between production and unit tests).
+/// Returns `(step, error_code, next_pending_index)` without holding any lock across the callbacks.
+fn acquire_and_wait_step(
+    pending_idx: Option<u32>,
+    acquire: impl FnOnce() -> Result<u32, i32>,
+    wait: impl FnOnce() -> xr::Result,
+) -> (AcquireWaitStep, Option<i32>, Option<u32>) {
+    let index = if let Some(idx) = pending_idx {
+        idx
+    } else {
+        match acquire() {
+            Ok(idx) => idx,
+            Err(code) => return (AcquireWaitStep::NotAcquired, Some(code), None),
+        }
+    };
+    let res = wait();
+    if res == xr::Result::TIMEOUT_EXPIRED {
+        return (AcquireWaitStep::WaitPending, Some(res.into_raw()), Some(index));
+    }
+    if res.into_raw() < 0 {
+        return (AcquireWaitStep::WaitPending, Some(res.into_raw()), None);
+    }
+    (AcquireWaitStep::Ready(index), None, None)
+}
+
+#[cfg(test)]
+fn acquire_and_wait_image(
+    swapchain: u64,
+    pending: &mut PendingWaits,
+    acquire: impl FnOnce() -> Result<u32, i32>,
+    wait: impl FnOnce() -> xr::Result,
+) -> (AcquireWaitStep, Option<i32>) {
+    let prev = pending.get(swapchain);
+    let (step, err, next_pending) = acquire_and_wait_step(prev, acquire, wait);
+    match next_pending {
+        Some(idx) => pending.set(swapchain, idx),
+        None => pending.clear(swapchain),
+    }
+    (step, err)
+}
 
 #[cfg(not(test))]
 extern "system" {
@@ -471,20 +576,62 @@ pub unsafe extern "C" fn cvr_xr_copy_eye(copy: *const EyeCopy, eye: u32) -> i32 
     unsafe {
         let Some(c) = copy.as_ref() else { return EYE_NOT_ACQUIRED };
         let swapchain = xr::Swapchain::from_raw(c.swapchain);
-        let mut index = 0u32;
-        let acquire = xr::SwapchainImageAcquireInfo { ty: xr::StructureType::SWAPCHAIN_IMAGE_ACQUIRE_INFO, next: core::ptr::null() };
-        let res = xrAcquireSwapchainImage(swapchain, &acquire, &mut index);
-        if res.into_raw() < 0 {
-            log!("OpenXRManager: xrAcquireSwapchainImage failed for eye {} (res={})\n", eye, res.into_raw());
-            return EYE_NOT_ACQUIRED;
+        let prev_pending = PENDING_WAITS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(c.swapchain);
+        let (step, err_code, next_pending) = acquire_and_wait_step(
+            prev_pending,
+            || {
+                let mut idx = 0u32;
+                let acquire = xr::SwapchainImageAcquireInfo {
+                    ty: xr::StructureType::SWAPCHAIN_IMAGE_ACQUIRE_INFO,
+                    next: core::ptr::null(),
+                };
+                let res = xrAcquireSwapchainImage(swapchain, &acquire, &mut idx);
+                if res.into_raw() < 0 {
+                    Err(res.into_raw())
+                } else {
+                    Ok(idx)
+                }
+            },
+            || {
+                let wait = xr::SwapchainImageWaitInfo {
+                    ty: xr::StructureType::SWAPCHAIN_IMAGE_WAIT_INFO,
+                    next: core::ptr::null(),
+                    timeout: xr::Duration::from_nanos(200_000_000),
+                };
+                let res = xrWaitSwapchainImage(swapchain, &wait);
+                crate::xr_trace::stage(crate::xr_trace::STAGE_IMAGE);
+                res
+            },
+        );
+        {
+            let mut pending = PENDING_WAITS.lock().unwrap_or_else(|p| p.into_inner());
+            match next_pending {
+                Some(idx) => pending.set(c.swapchain, idx),
+                None => pending.clear(c.swapchain),
+            }
         }
-        let wait = xr::SwapchainImageWaitInfo { ty: xr::StructureType::SWAPCHAIN_IMAGE_WAIT_INFO, next: core::ptr::null(), timeout: xr::Duration::from_nanos(200_000_000) };
-        let res = xrWaitSwapchainImage(swapchain, &wait);
-        crate::xr_trace::stage(crate::xr_trace::STAGE_IMAGE);
-        if res.into_raw() < 0 || res == xr::Result::TIMEOUT_EXPIRED {
-            log!("OpenXRManager: xrWaitSwapchainImage failed/timeout for eye {} (res={})\n", eye, res.into_raw());
-            return EYE_ACQUIRED_FAILED;
-        }
+        let index = match step {
+            AcquireWaitStep::Ready(idx) => idx,
+            AcquireWaitStep::NotAcquired => {
+                log!(
+                    "OpenXRManager: xrAcquireSwapchainImage failed for eye {} (res={})\n",
+                    eye,
+                    err_code.unwrap_or(0)
+                );
+                return EYE_NOT_ACQUIRED;
+            }
+            AcquireWaitStep::WaitPending => {
+                log!(
+                    "OpenXRManager: xrWaitSwapchainImage failed/timeout for eye {} (res={})\n",
+                    eye,
+                    err_code.unwrap_or(0)
+                );
+                return EYE_WAIT_PENDING;
+            }
+        };
         let texture = if index < c.image_count { (*c.images.add(index as usize)).texture } else { core::ptr::null_mut() };
         if texture.is_null() {
             log!("OpenXRManager: XR swapchain texture missing for eye {} image {}\n", eye, index);
@@ -804,5 +951,58 @@ pub unsafe extern "C" fn cvr_xr_next_capture_allocator(
         }
         *index = next;
         true
+    }
+}
+
+#[cfg(test)]
+mod pending_wait_tests {
+    use super::*;
+
+    #[test]
+    fn wait_timeout_keeps_pending_index_and_rewaits_without_reacquire_or_release() {
+        let mut pending = PendingWaits::new();
+        let sc = 0x1001u64;
+        let mut acquire_calls = 0u32;
+
+        // 1. First cycle: Acquire succeeds (index 2), Wait times out -> WaitPending, index 2 remembered.
+        let (step1, _) = acquire_and_wait_image(
+            sc,
+            &mut pending,
+            || {
+                acquire_calls += 1;
+                Ok(2)
+            },
+            || xr::Result::TIMEOUT_EXPIRED,
+        );
+        assert_eq!(step1, AcquireWaitStep::WaitPending);
+        assert_eq!(acquire_calls, 1);
+        assert_eq!(pending.get(sc), Some(2));
+
+        // 2. Next cycle: Must NOT call Acquire again; re-waits index 2 -> Success -> Ready(2) and cleared.
+        let (step2, _) = acquire_and_wait_image(
+            sc,
+            &mut pending,
+            || {
+                acquire_calls += 1;
+                Ok(99)
+            },
+            || xr::Result::SUCCESS,
+        );
+        assert_eq!(step2, AcquireWaitStep::Ready(2));
+        assert_eq!(acquire_calls, 1, "must not re-acquire after XR_TIMEOUT_EXPIRED");
+        assert_eq!(pending.get(sc), None);
+
+        // 3. Subsequent cycle: Acquires fresh image normally.
+        let (step3, _) = acquire_and_wait_image(
+            sc,
+            &mut pending,
+            || {
+                acquire_calls += 1;
+                Ok(0)
+            },
+            || xr::Result::SUCCESS,
+        );
+        assert_eq!(step3, AcquireWaitStep::Ready(0));
+        assert_eq!(acquire_calls, 2);
     }
 }

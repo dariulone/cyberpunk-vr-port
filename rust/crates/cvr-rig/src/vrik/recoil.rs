@@ -333,7 +333,8 @@ pub unsafe extern "C" fn RecoilTick() {
             CyberpunkVR_DebugRecoilMode = mode as i32;
         }
         let att_scale = f32::from_bits(ATTACHMENT_SCALE[side].load(Ordering::Relaxed));
-        let scale = user_scale * att_scale;
+        let perk_scale = f32::from_bits(PERK_RECOIL_SCALE[side].load(Ordering::Relaxed)).clamp(0.15, 2.0);
+        let scale = user_scale * att_scale * perk_scale;
         // Advance prior recoil across the elapsed frame interval before injecting newly arrived shots:
         // `dt` elapsed before the new shot fired, so stepping after `add_shot` pitches the barrel up
         // by a full frame on the shot/tracer frame itself. Stepping first keeps the barrel level with
@@ -350,6 +351,21 @@ pub unsafe extern "C" fn RecoilTick() {
 
     CyberpunkVR_DebugRecoilClimbDeg = SIM[1].pitch_deg();
     CyberpunkVR_DebugRecoilCm = SIM[1].back_m() * 100.0;
+}
+
+static PERK_RECOIL_SCALE: [AtomicU32; 2] = [AtomicU32::new(1.0f32.to_bits()), AtomicU32::new(1.0f32.to_bits())];
+
+/// Set dynamic VR-perk physical recoil multiplier (`side`: 0=left, 1=right, -1=both; clamped `0.15..=2.0`).
+pub fn set_perk_recoil_scale(side: i32, scale: f32) {
+    let bits = scale.clamp(0.15, 2.0).to_bits();
+    match side {
+        0 => PERK_RECOIL_SCALE[0].store(bits, Ordering::Relaxed),
+        1 => PERK_RECOIL_SCALE[1].store(bits, Ordering::Relaxed),
+        _ => {
+            PERK_RECOIL_SCALE[0].store(bits, Ordering::Relaxed);
+            PERK_RECOIL_SCALE[1].store(bits, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Legacy compatibility helper: how linear travel splits between back and down, unit length.

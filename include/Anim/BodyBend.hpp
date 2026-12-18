@@ -109,6 +109,7 @@ public:
         // that kept as a hinge walked the strict capsule 26-28 mm off after a few quick turns. The neck travel a lever
         // error of up to TurnLeverSlack explains for this update's yaw moves the accepted neck along with it: neither a
         // hinge nor a step (a hinge does not turn the head; one made while turning loses only that share).
+        float faceR=0.0f,faceF=1.0f;
         {
             auto turned=[&](float vx,float vy,float vz) {
                 const float tx=2*(y*vz-z*vy),ty=2*(z*vx-x*vz),tz=2*(x*vy-y*vx);
@@ -117,6 +118,8 @@ public:
             const auto f=turned(0,0,-1),u=turned(0,1,0);
             float hx=f[0],hz=f[2];
             if(hx*hx+hz*hz<.09f) { hx=f[1]<0 ? u[0]:-u[0];hz=f[1]<0 ? u[2]:-u[2]; }
+            const float hlen=std::hypot(hx,hz);
+            if(hlen>1e-5f) { faceR=hx/hlen;faceF=-hz/hlen; }
             const float yaw=std::atan2(-hx,-hz);
             if(m_haveYaw) {
                 const float explained=TurnLeverSlack*std::abs(std::remainder(yaw-m_lastYaw,6.28318531f));
@@ -164,7 +167,8 @@ public:
         // roomscale, which takes the hinge out of the head, walked the capsule forward and back with it. The first
         // BendDropNoise of descent now hands the travel over gradually; and a neck standing still is accepted as it
         // stands (below), so no travel is left over to hand back and forth.
-        if(deltaDrop>0 && length>1e-7f && (!walking || drop>BendWalkBobDrop)) {
+        const bool notBackward=dx*faceR+df*faceF>=-.25f*length;
+        if(deltaDrop>0 && length>1e-7f && notBackward && (!walking || drop>BendWalkBobDrop)) {
             const float growth=std::max(0.0f,arc(loss(span)+deltaDrop)-span);
             const float fraction=std::min(length,growth)/length*SmoothRange(deltaDrop,0.0f,BendDropNoise);
             right+=dx*fraction;forward+=df*fraction;
@@ -226,7 +230,7 @@ private:
     std::array<float,3> m_head{},m_lever{},m_neck{};
     std::array<float,3> m_acceptedNeck{};
     float m_right{},m_forward{},m_drop{},m_lastDrop{},m_measuredAngle{};
-    float m_squatDepth=.35f;
+    float m_squatDepth=.40f;
     float m_lastYaw{};
     bool m_haveYaw=false;
     std::array<float,3> m_stillNeck{};

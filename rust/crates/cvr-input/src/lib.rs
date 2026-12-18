@@ -643,8 +643,8 @@ pub mod scanner {
             if !px.is_finite() || !py.is_finite() || !pz.is_finite() || px > -0.04 {
                 return false;
             }
-            let r0 = if self.radius > 0.02 && self.radius <= 0.60 { self.radius } else { 0.22 };
-            let extra = if self.margin >= 0.0 && self.margin <= 0.30 { self.margin } else { 0.04 };
+            let r0 = if self.radius > 0.02 && self.radius <= 0.60 { self.radius } else { 0.17 };
+            let extra = if self.margin >= 0.0 && self.margin <= 0.30 { self.margin } else { 0.03 };
             let r = r0 + if armed { extra } else { 0.0 };
             let (dx, dy, dz) = (px - self.x, py - self.y, pz - self.z);
             dx * dx + dy * dy + dz * dz <= r * r
@@ -652,7 +652,7 @@ pub mod scanner {
     }
     impl Default for ScannerEarZone {
         fn default() -> Self {
-            ScannerEarZone { x: -0.18, y: -0.08, z: 0.08, radius: 0.22, margin: 0.04 }
+            ScannerEarZone { x: -0.18, y: -0.08, z: 0.08, radius: 0.17, margin: 0.03 }
         }
     }
 
@@ -1191,14 +1191,13 @@ pub mod prompts {
             "right_shoulder" => match action {
                 "VehicleInsideWheel" => Some((format!("{stick}_axis_left"), CHORD_DPAD)),
                 "ShootPrimary" | "ShootTertiary" | "RangedAttack" | "MeleeAttack" | "UI_FakeRangedAttack" => Some(("right_trigger".into(), 0)),
-                "DescriptionChange" | "OpenQuickHackPanel" => Some(("right_thumb".into(), 0)),
+                "DescriptionChange" | "OpenQuickHackPanel" => Some(("y".into(), 0)),
                 "UseCombatGadget" => Some(("right_thumb".into(), CHORD_GADGET)),
                 _ if at.menu => Some((part.to_string(), GRIP_RIGHT)),
                 _ if at.mounted => None,
                 _ => Some(("right_thumb".into(), CHORD_GADGET)),
             },
             "left_shoulder" if at.menu => Some((part.to_string(), GRIP_LEFT)),
-            "right_thumb" if action == "TagButton" => Some(("right_trigger".into(), 0)),
             "b" if matches!(action, "Dodge" | "Dodge_Tutorial" | "UI_FakeDodge") && !at.mounted => Some(("right_axis_up".into(), 0)),
             "b" | "right_thumb" if matches!(action, "ToggleCrouch" | "Crouch") && !at.mounted => Some(("right_axis_down".into(), 0)),
             "left_thumb" if action == "ToggleSprint" && !at.click_sprint => Some(("left_axis_up".into(), 0)),

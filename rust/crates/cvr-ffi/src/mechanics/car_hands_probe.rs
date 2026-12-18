@@ -93,7 +93,7 @@ fn unmount(pl: &Handle, car: &Handle) {
 /// spawned beside the player (as the probe places it), the player mounted in its driver's seat at once, and out of it
 /// again. The answer for the log.
 static DEV_CAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(in crate::mechanics) fn dev(word: &str) -> String {
+pub(in crate::mechanics) fn dev(word: &str, arg: &str) -> String {
     let pl = super::menu_rt::player();
     if pl.is_null() {
         return "no player".into();
@@ -102,16 +102,32 @@ pub(in crate::mechanics) fn dev(word: &str) -> String {
     let car = if id != 0 { crate::spawn_system::spawned(id) } else { Handle::null() };
     match word {
         "car" | "bike" => {
+            if id != 0 {
+                let _ = crate::spawn_system::delete_spawned(id);
+                DEV_CAR.store(0, core::sync::atomic::Ordering::Relaxed);
+            }
             let at = super::belt::m::<[f32; 4]>(&pl, "GetWorldPosition", &[]).unwrap_or([0.0; 4]);
             let f = super::belt::m::<[f32; 4]>(&pl, "GetWorldForward", &[]).unwrap_or([0.0, 1.0, 0.0, 0.0]);
             let right = [f[1], -f[0]];
-            let pos = [at[0] + right[0] * 2.6 + f[0] * 0.5, at[1] + right[1] * 2.6 + f[1] * 0.5, at[2], 1.0];
+            let pos = [at[0] + right[0] * 3.0 + f[0] * 0.8, at[1] + right[1] * 3.0 + f[1] * 0.8, at[2], 1.0];
             let yaw = (-f[0]).atan2(f[1]);
             let q = [0.0, 0.0, (yaw * 0.5).sin(), (yaw * 0.5).cos()];
-            let record = if word == "bike" { "Vehicle.v_sportbike2_arch_player" } else { "Vehicle.v_standard2_archer_hella_player" };
-            let id = crate::spawn_system::spawn_record(red4ext_abi::tweakdbid::from_name(record), &pos, &q);
-            DEV_CAR.store(id, core::sync::atomic::Ordering::Relaxed);
-            format!("spawned {id}")
+            let record = if word == "bike" {
+                "Vehicle.v_sportbike2_arch_player"
+            } else {
+                match arg.trim().to_ascii_lowercase().as_str() {
+                    "" | "standard" | "sedan" | "hella" => "Vehicle.v_standard2_archer_hella_player",
+                    "sport" | "caliburn" => "Vehicle.v_sport1_rayfield_caliburn_player",
+                    "porsche" | "911" => "Vehicle.v_sport2_porsche_911turbo_player",
+                    "heavy" | "suv" | "emperor" => "Vehicle.v_standard3_chevalier_emperor_player",
+                    "truck" | "legatus" => "Vehicle.v_utility4_chevalier_legatus_player",
+                    "merrimac" => "Vehicle.v_standard25_thorton_merrimac_player",
+                    _ => arg.trim(),
+                }
+            };
+            let new_id = crate::spawn_system::spawn_record(red4ext_abi::tweakdbid::from_name(record), &pos, &q);
+            DEV_CAR.store(new_id, core::sync::atomic::Ordering::Relaxed);
+            format!("spawned {new_id} ({record})")
         }
         "mount" if car.is_null() => "no car (spawn one with \"car\" and wait for it)".into(),
         "mount" => match mount(&pl, &car, "seat_front_left") {
@@ -123,7 +139,7 @@ pub(in crate::mechanics) fn dev(word: &str) -> String {
             unmount(&pl, &car);
             "asked".into()
         }
-        _ => "car | bike | mount | unmount".into(),
+        _ => "car [sport|porsche|standard|heavy|truck|<Vehicle.*>] | bike | mount | unmount".into(),
     }
 }
 /// One second's look at the hands: wanted, touching, on the world, the body's distance from where it was sent.

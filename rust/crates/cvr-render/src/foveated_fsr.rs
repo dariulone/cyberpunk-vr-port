@@ -801,7 +801,8 @@ unsafe fn eye_state(
                 || e.wide != wide
                 || e.mode != mode
                 || e.flags != flags
-                || !e.settings.same_allocation(&settings)
+                || (e.settings.width_percent - settings.width_percent).abs() > 0.01
+                || (e.settings.height_percent - settings.height_percent).abs() > 0.01
                 || e.centre_region.width != wanted.width
                 || e.centre_region.height != wanted.height
                 || e.centre_region.input_w != wanted.input_w

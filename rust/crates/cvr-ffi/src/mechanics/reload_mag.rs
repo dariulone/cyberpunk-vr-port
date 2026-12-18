@@ -1648,11 +1648,32 @@ fn seat_mag(s: &mut State, c: &Ctx, x: &MagCtx, hh: Option<usize>) {
         s.frame.slide.user_closed = false;
         s.frame.slide.shot_empty = false;
     } else if s.frame.slide.locked || (has_ch && super::reload_frame::has_manual_rack(c.cfg) && !s.frame.slide.chambered) || rack {
-        s.frame.mag.pending = (load > 0).then_some(load);
-        s.frame.mag.loaded = Some(load);
-        s.frame.slide.chamber_plus_one = false;
-        if !s.frame.slide.locked && c.cfg.g("slide").g("lockLocal").present() {
-            s.frame.slide.user_closed = true;
+        if load > 0 && super::vr_perks::auto_rack_on_move() {
+            // #20 Muscle Memory: automatically release locked slide or chamber round when seating a mag on the move.
+            if s.frame.slide.locked {
+                s.frame.mag.pending = Some(load);
+                s.frame.mag.loaded = Some(load);
+                s.frame.slide.chamber_plus_one = false;
+                super::reload_frame::execute_slide_release(s, c);
+            } else {
+                let now = super::belt::now();
+                set_mag_ammo(s, w, load);
+                s.frame.slide.own_spend_at = Some(now);
+                s.frame.slide.ammo_last = Some(load);
+                s.frame.mag.pending = None;
+                s.frame.mag.loaded = Some(load);
+                s.frame.slide.chambered = true;
+                s.frame.slide.shot_empty = false;
+                s.frame.slide.user_closed = false;
+                play_snd(w, c.snd.s("slideRelease"));
+            }
+        } else {
+            s.frame.mag.pending = (load > 0).then_some(load);
+            s.frame.mag.loaded = Some(load);
+            s.frame.slide.chamber_plus_one = false;
+            if !s.frame.slide.locked && c.cfg.g("slide").g("lockLocal").present() {
+                s.frame.slide.user_closed = true;
+            }
         }
     } else {
         let now = super::belt::now();
@@ -1667,6 +1688,7 @@ fn seat_mag(s: &mut State, c: &Ctx, x: &MagCtx, hh: Option<usize>) {
     }
     s.frame.mag.carried = None;
     play_snd(w, c.snd.s("magIn"));
+    super::vr_perks::notify_mag_seated();
     if let Some(h) = keep_palm {
         let palm = std::mem::take(&mut s.frame.mag.palm);
         let now = super::belt::now();
@@ -1798,10 +1820,10 @@ fn seat_frac(s: &State, mc: &J) -> f64 {
     if s.tune.seat >= 0.0 {
         s.tune.seat
     } else if mc.b("earlySeat") || mc.g("selfSeat").present() {
-        mc.f("seatAt", 0.55).clamp(0.35, 0.90)
+        super::vr_perks::magwell_seat_frac(mc.f("seatAt", 0.55).clamp(0.35, 0.90))
     } else {
-        // Match VR lockThreshold (~0.86-0.90) so a mag barely started into the mouth never snaps home early!
-        mc.f("seatAt", 0.86).max(0.84)
+        // Match VR lockThreshold (~0.86-0.90) by default; reload-speed perks snap earlier (#3, #15, #41, #44).
+        super::vr_perks::magwell_seat_frac(mc.f("seatAt", 0.86).max(0.84))
     }
 }
 /// A model-space point in the world, and back.
@@ -1853,6 +1875,7 @@ fn well_unlock(s: &mut State, c: &Ctx, mc: &J, by_hand: bool) -> bool {
     s.frame.mag.carried = Some(in_mag);
     s.frame.mag.dry = !chamber && in_mag <= 0;
     play_snd(&c.weapon, c.snd.s("magOut"));
+    super::vr_perks::notify_mag_eject();
     lead_reset(s, "well");
     s.frame.mag.well = Some(Well { v: if by_hand { 0.0 } else { mc.g("well").f("push", 0.25) }, freed: true, ..Default::default() });
     let mg = &mut s.frame.mag;
@@ -2126,7 +2149,7 @@ fn well_frame(s: &mut State, c: &Ctx, x: &MagCtx, mc: &J, grip_take: bool, btn: 
     // attached to `vrp_mag_slot` before calling `seat_mag`, eliminating any visual lock jump.
     if let Some((start_d, elapsed, lock_held)) = wl.lock_t {
         let next_t = elapsed + dt;
-        let lock_dur = (start_d / 0.90).clamp(0.045, 0.085);
+        let lock_dur = (start_d / (0.90 * super::vr_perks::magwell_lock_speed_mult())).clamp(0.025, 0.085);
         let u_g = (next_t / lock_dur).clamp(0.0, 1.0);
         let d_g = start_d * (1.0 - smooth01(u_g));
         wl.d = d_g;

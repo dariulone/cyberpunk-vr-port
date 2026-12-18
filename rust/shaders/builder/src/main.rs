@@ -236,9 +236,14 @@ const SHADERS: &[Shader] = &[
         out: "fsr3_warp_cs",
         bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::T(1)), (3, Reg::U(0)), (4, Reg::S(0))],
     },
-    // neural_render.rs (main's 2e123a4a3): b0 the parameters (6 root constants), t0 the source, u0 the destination
-    Shader { entry: "neural_render::encode", out: "nr_encode_cs", bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::U(0))] },
-    Shader { entry: "neural_render::decode", out: "nr_decode_cs", bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::U(0))] },
+    // neural_render.rs (foveated DLSS 5 NR + Vodka Ratio Resolve): b0 16 root constants, t0 model/src, t1 proxy, u0 dst, s0 linear clamp
+    Shader { entry: "neural_render::encode", out: "nr_encode_cs", bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (3, Reg::U(0))] },
+    Shader {
+        entry: "neural_render::decode",
+        out: "nr_decode_cs",
+        bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::T(1)), (3, Reg::U(0)), (4, Reg::S(0))],
+    },
+    Shader { entry: "neural_render::motion_shift", out: "nr_motion_shift_cs", bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (3, Reg::U(0))] },
     // mirror.rs: b0 the time (one root constant), t0 the mirror texture (s0 static, unused by the pass)
     Shader { entry: "mirror::vs", out: "mirror_vs", bindings: &[] },
     Shader { entry: "mirror::ps", out: "mirror_ps", bindings: &[(0, Reg::B(0)), (1, Reg::T(0))] },

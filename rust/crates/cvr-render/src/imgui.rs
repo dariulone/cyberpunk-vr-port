@@ -838,6 +838,16 @@ extern "C" {
     fn cvr_imgui_radio_button(label: *const c_char, active: bool) -> bool;
     fn cvr_imgui_small_button(label: *const c_char) -> bool;
     fn cvr_imgui_input_text(label: *const c_char, buffer: *mut c_char, size: usize) -> bool;
+    fn cvr_imgui_input_text_console(
+        label: *const c_char,
+        hint: *const c_char,
+        buffer: *mut c_char,
+        size: usize,
+        history_dir: *mut i32,
+    ) -> bool;
+    fn cvr_imgui_set_keyboard_focus_here(offset: i32);
+    fn cvr_imgui_set_scroll_here_y(center_y_ratio: f32);
+    fn cvr_imgui_set_clipboard_text(text: *const c_char);
     fn cvr_imgui_slider_float(
         label: *const c_char,
         value: *mut f32,
@@ -921,6 +931,34 @@ pub fn small_button(label: &CStr) -> bool {
 pub fn input_text(label: &CStr, buffer: &mut [u8]) -> bool {
     // SAFETY: a C string and the caller's buffer of its length.
     unsafe { cvr_imgui_input_text(label.as_ptr(), buffer.as_mut_ptr().cast(), buffer.len()) }
+}
+/// Console InputTextWithHint returning `(submitted_enter, history_dir)` where `history_dir` is `-1` (Up),
+/// `+1` (Down), or `0`. When `history_dir != 0`, ImGui clears the active ID so updating `buffer` takes effect cleanly.
+pub fn input_text_console(label: &CStr, hint: &CStr, buffer: &mut [u8]) -> (bool, i32) {
+    let mut dir = 0i32;
+    // SAFETY: C strings, caller's buffer of its length, and stack out-pointer.
+    let submitted = unsafe {
+        cvr_imgui_input_text_console(
+            label.as_ptr(),
+            hint.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut dir,
+        )
+    };
+    (submitted, dir)
+}
+pub fn set_keyboard_focus_here(offset: i32) {
+    // SAFETY: a plain call.
+    unsafe { cvr_imgui_set_keyboard_focus_here(offset) }
+}
+pub fn set_scroll_here_y(center_y_ratio: f32) {
+    // SAFETY: a plain call.
+    unsafe { cvr_imgui_set_scroll_here_y(center_y_ratio) }
+}
+pub fn set_clipboard_text(text: &CStr) {
+    // SAFETY: a C string.
+    unsafe { cvr_imgui_set_clipboard_text(text.as_ptr()) }
 }
 pub fn checkbox(label: &CStr, value: &mut bool) -> bool {
     // SAFETY: a C string and the caller's bool.

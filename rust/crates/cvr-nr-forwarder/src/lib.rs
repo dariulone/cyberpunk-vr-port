@@ -31,11 +31,13 @@ static INIT: AtomicUsize = AtomicUsize::new(0);
 static CREATE: AtomicUsize = AtomicUsize::new(0);
 static EVALUATE: AtomicUsize = AtomicUsize::new(0);
 static RELEASE: AtomicUsize = AtomicUsize::new(0);
+static SHUTDOWN1: AtomicUsize = AtomicUsize::new(0);
 
 type InitExt = unsafe extern "C" fn(u64, *const u16, *mut c_void, i32, *mut c_void) -> i32;
 type Create = unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut *mut c_void) -> i32;
 type Evaluate = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> i32;
 type Release = unsafe extern "C" fn(*mut c_void) -> i32;
+type Shutdown1 = unsafe extern "C" fn(*mut c_void) -> i32;
 
 /// The runtime from `path` (a NUL-terminated full path), its four entries resolved: 1 when all four are there, 0 when
 /// the file would not load, -1 when it loaded without them. Once; a later call answers from the first.
@@ -56,6 +58,7 @@ pub unsafe extern "C" fn cvr_nr_load(path: *const u16) -> i32 {
         CREATE.store(entry(b"NVSDK_NGX_D3D12_CreateFeature\0"), Relaxed);
         EVALUATE.store(entry(b"NVSDK_NGX_D3D12_EvaluateFeature\0"), Relaxed);
         RELEASE.store(entry(b"NVSDK_NGX_D3D12_ReleaseFeature\0"), Relaxed);
+        SHUTDOWN1.store(entry(b"NVSDK_NGX_D3D12_Shutdown1\0"), Relaxed);
         MODULE.store(module as usize, Relaxed);
     }
     let all = [&INIT, &CREATE, &EVALUATE, &RELEASE].iter().all(|f| f.load(Relaxed) != 0);
@@ -113,5 +116,17 @@ pub unsafe extern "C" fn cvr_nr_release(handle: *mut c_void) -> i32 {
     }
     // SAFETY: as above.
     let r = unsafe { core::mem::transmute::<usize, Release>(f)(handle) };
+    core::hint::black_box(r)
+}
+
+/// Shut down the DLSS 5 runtime on `device` (once every feature and in-flight list have retired).
+#[no_mangle]
+pub unsafe extern "C" fn cvr_nr_shutdown(device: *mut c_void) -> i32 {
+    let f = SHUTDOWN1.load(Relaxed);
+    if f == 0 {
+        return 1;
+    }
+    // SAFETY: the runtime's NVSDK_NGX_D3D12_Shutdown1 entry.
+    let r = unsafe { core::mem::transmute::<usize, Shutdown1>(f)(device) };
     core::hint::black_box(r)
 }

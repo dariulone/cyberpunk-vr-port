@@ -13,13 +13,12 @@ struct VehicleMinimapAnchor {
 };
 // WHERE THE PROJECTED MAP HANGS, from the middle of the hands on the wheel or the bars (game units ~ metres, model
 // forward/up), and its size. A car: like an automotive HUD's virtual image beyond the glass over the hood, about 1.4 m
-// out on the measured car, a little below eye level. A bike: over the middle of the bars, a hand above them, where a
-// bike's dash display sits, seen from half a metre. Sizes halved 2026-11-14 (the car's was 0.40 x
-// 0.24 m, the bike's 0.17 x 0.10): the map with the quest text under it, which scales with it. The bike's lowered
-// 4 cm the same day, also (it was 0.12 m over the bars).
+// out on the measured car, a little below eye level (`up = 0.11`, raised 3 cm from 0.08). A bike: projected ~0.60 m
+// ahead of the bars (~1.0-1.1 m from the eyes, scaled proportionally to keep angular size) with `up = 0.07` so
+// perspective lifts it cleanly above the dash while keeping the road horizon clear.
 struct MinimapPlacement {float forward,up,width,height;};
 inline MinimapPlacement MinimapPlacementFor(bool bike) {
-    return bike ? MinimapPlacement{.06f,.08f,.085f,.05f} : MinimapPlacement{.92f,.08f,.20f,.12f};
+    return bike ? MinimapPlacement{.60f,.07f,.155f,.092f} : MinimapPlacement{.92f,.11f,.20f,.12f};
 }
 inline bool FreshVehicleMinimap(const VehicleMinimapAnchor& anchor,uint64_t now,uint64_t origin,uintptr_t vehicle) {
     return vehicle && anchor.vehicle==vehicle && anchor.origin==origin && anchor.stamp &&

@@ -62,6 +62,7 @@ fn shutdown() {
         cvr_haptics_clear();
         cvr_foveated_dlss_shutdown();
         crate::foveated_fsr::shutdown();
+        crate::rate_foveation::shutdown();
         cvr_vrs_shutdown();
         cvr_xr_remove_simulator_recenter();
     }

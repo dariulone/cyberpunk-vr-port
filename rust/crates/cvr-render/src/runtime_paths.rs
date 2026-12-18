@@ -65,6 +65,7 @@ extern "C" fn write_default_subsystems(file: *mut c_void) {
         crate::eye_gaze::write_settings(file, crate::eye_gaze::Settings::default());
         crate::foveated_fsr::write_settings(file, 0);
         crate::foveated_lighting::write_settings(file, crate::foveated_lighting::Settings::default());
+        crate::foveated_nr::write_settings(file, crate::foveated_nr::Settings::default());
         crate::vrs::cvr_vrs_write_settings(file, crate::vrs::Settings::default());
         crate::hidden_area::cvr_hidden_area_write_settings(
             file,
@@ -224,12 +225,14 @@ pub extern "C" fn cvr_ensure_live_control_file_exists() {
     // Who owns the XR frame loop: -1 auto (the submit thread on SteamVR, the inline pump on Virtual Desktop), 0 force
     // inline, 1 force the thread.
     w(c"xr_threaded_submit=-1\n");
-    w(c"xr_stage_replay=0\nxr_submit_chain=1\nxr_defer_present=0\nxr_gt_skip_render_queue=0\nxr_submit_chain_rev=2\n");
+    w(c"xr_stage_replay=0\nxr_submit_chain=1\nxr_defer_present=0\nxr_gt_skip_render_queue=0\nxr_submit_chain_rev=4\nxr_streaming_placed=2\n");
     w(c"xr_force_fov=0\n");
     // The game pinned to the 3D V-Cache die at Load (cvr-ffi vcache_affinity.rs); 0 leaves the affinity alone.
     w(c"xr_vcache_affinity=1\n");
     w(c"xr_menu_rect=0\n");
     w(c"xr_menu_fov=65.0\n");
+    w(c"xr_world_ui_atlas=4096\n");
+    w(c"xr_world_ui_coverage_fix=1\n");
     w(c"xr_menu_follow_deg=60.0\n");
     w(c"xr_hud_stereo_depth=1\n");
     w(c"xr_hud_fov=70.0\n");

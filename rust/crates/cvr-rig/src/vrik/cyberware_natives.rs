@@ -48,7 +48,7 @@ fn head_aim() -> bool {
     // SAFETY: the Rust rig's own export.
     unsafe { cvr_anim_is_head_aim_weapon_active() }
 }
-fn weapon_in_left_hand() -> bool {
+pub fn weapon_in_left_hand() -> bool {
     // SAFETY: as head_aim.
     unsafe { cvr_anim_weapon_in_left_hand() }
 }
@@ -101,22 +101,12 @@ unsafe fn put<T>(out: *mut T, value: T) {
 /// reaction or aim turn must not become another punch merely because the rendered fist moved in the game's world.
 /// `weapon_last`: the hands in the melee order -- the other hand, then the weapon's (the left one while the weapon is
 /// in the left hand); otherwise left then right, as the implants' frames have them.
-fn append_melee_tracking(out: &mut Vectors, header: bool, weapon_last: bool) {
+fn read_melee_tracking(weapon_last: bool) -> (f32, f32, bool, [Vector4; 4]) {
     let mut head = HeadPose::default();
     let mut hands = [HeadPose::default(); 2];
     let (mut sequence, mut stamp) = (0u64, 0u64);
     // The raw (unfiltered) frame in every caller (main 0.2.4), the header or not.
     let valid = gesture_hand_frame(&mut head, &mut hands, &mut sequence, &mut stamp, true);
-    // Time belongs to this tracking sample, not the later CET read: adjacent reads can straddle publication only a
-    // millisecond apart even though the two poses span a full XR frame, and read time would invent a fast swing.
-    if header {
-        out.push(v4(
-            ((stamp / 1000) & 0xffffff) as f32,
-            (sequence & 0xffffff) as f32,
-            if two_hand_active() { 1.0 } else { 0.0 },
-            0.0,
-        ));
-    }
     let head_q = head.ori;
     let mut tracking = [Vector4::default(); 2];
     let mut rotations = [Vector4::default(); 2];
@@ -138,10 +128,24 @@ fn append_melee_tracking(out: &mut Vectors, header: bool, weapon_last: bool) {
         rotations[side] = v4(q[0], q[1], q[2], q[3]);
     }
     let first = if weapon_last && weapon_in_left_hand() { 1 } else { 0 };
-    out.push(tracking[first]);
-    out.push(tracking[1 - first]);
-    out.push(rotations[first]);
-    out.push(rotations[1 - first]);
+    (
+        ((stamp / 1000) & 0xffffff) as f32,
+        (sequence & 0xffffff) as f32,
+        two_hand_active(),
+        [tracking[first], tracking[1 - first], rotations[first], rotations[1 - first]],
+    )
+}
+
+fn append_melee_tracking(out: &mut Vectors, header: bool, weapon_last: bool) {
+    let (stamp_ms, seq, two_hand, vals) = read_melee_tracking(weapon_last);
+    // Time belongs to this tracking sample, not the later CET read: adjacent reads can straddle publication only a
+    // millisecond apart even though the two poses span a full XR frame, and read time would invent a fast swing.
+    if header {
+        out.push(v4(stamp_ms, seq, if two_hand { 1.0 } else { 0.0 }, 0.0));
+    }
+    for v in vals {
+        out.push(v);
+    }
 }
 
 /// VRMeleeInputFrame() -> array<Vector4>: the tracked hands for a punch (header, two positions, two rotations).
@@ -277,13 +281,19 @@ pub unsafe extern "C" fn VRMeleeThrowFrame(_this: *mut c_void, frame: *mut Stack
     out.push(v4(gaze[0], gaze[1], gaze[2], 0.0));
     out.push(v4(head.pos[0], head.pos[1], head.pos[2], 1.0));
 }
+/// Seconds since the first call (a real clock, not game time), shared by VRMeleeRealTime and Rust mechanics.
+pub fn melee_real_time() -> f32 {
+    static START: OnceLock<u64> = OnceLock::new();
+    // SAFETY: Win32 monotonic millisecond counter.
+    let start = *START.get_or_init(|| unsafe { GetTickCount64() });
+    let now = unsafe { GetTickCount64() };
+    (now.saturating_sub(start)) as f32 * 0.001
+}
 /// VRMeleeRealTime() -> Float: seconds since the first call (a real clock, not game time).
 #[no_mangle]
 pub unsafe extern "C" fn VRMeleeRealTime(_this: *mut c_void, frame: *mut StackFrame, out: *mut f32, _unused: i64) {
     skip_params(frame);
-    static START: OnceLock<u64> = OnceLock::new();
-    let start = *START.get_or_init(|| GetTickCount64());
-    put(out, (GetTickCount64() - start) as f32 * 0.001);
+    put(out, melee_real_time());
 }
 /// VRMeleeTwoHandedActive() -> Bool.
 #[no_mangle]
@@ -322,6 +332,192 @@ pub unsafe extern "C" fn VRCyberwareFrame(_this: *mut c_void, frame: *mut StackF
         }
     }
     append_melee_tracking(out, false, false);
+}
+
+/// Direct Rust-side cyberware / dual-hand `Wea_Fists` frame carrying the OpenXR tracking sample's
+/// own timestamp and sequence number (avoiding pose-hook vs XR clock aliasing and script VM overhead).
+pub struct CyberwareFrameData {
+    pub family: i32,
+    pub epoch: f32,
+    pub body_origin: [f32; 4],
+    pub points: [Vec<[f32; 4]>; 2],
+    pub wrists: [[f32; 3]; 2],
+    pub hand_rotation: [[f32; 4]; 2],
+    pub deployment: [f32; 2],
+    pub track_stamp_ms: f32,
+    pub track_seq: f32,
+    pub tracking: [[f32; 4]; 4],
+}
+
+/// Snapshot of tracked head and left/right hand poses in both tracking space and game world space,
+/// read directly from the OpenXR gesture frame + current VRIK body frame (zero RTTI overhead).
+#[derive(Clone, Copy, Default)]
+pub struct HandWorldSnapshot {
+    pub valid: bool,
+    pub body_origin: [f32; 3],
+    pub tracking_yaw: f32,
+    pub head_world: [f32; 3],
+    pub head_fwd: [f32; 3],
+    pub head_right: [f32; 3],
+    pub hand_valid: [bool; 2],
+    pub hand_track_pos: [[f32; 3]; 2],
+    pub hand_world_pos: [[f32; 3]; 2],
+    pub hand_world_rot: [[f32; 4]; 2],
+    pub hand_fwd: [[f32; 3]; 2],
+    pub hand_up: [[f32; 3]; 2],
+    pub hand_right: [[f32; 3]; 2],
+}
+
+/// Fallback standing eye height above V's entity feet (`body_pos.z`) before VRIK publishes `g_VRViewWorldPos`.
+const FALLBACK_EYE_HEIGHT_M: f32 = 1.58;
+
+#[inline]
+fn xr_vec_to_cp(v: [f32; 3]) -> [f32; 3] {
+    [v[0], -v[2], v[1]]
+}
+
+#[inline]
+fn xr_quat_to_cp(q: [f32; 4]) -> [f32; 4] {
+    [q[0], -q[2], q[1], q[3]]
+}
+
+#[inline]
+fn finite3(v: &[f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+#[inline]
+fn valid_quat(q: &[f32; 4]) -> bool {
+    q.iter().all(|c| c.is_finite()) && (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) > 1e-6
+}
+
+/// Read current head and left/right hand world poses directly from VRIK view/body frames + OpenXR gesture frame.
+///
+/// Uses VRIK's rendered world view (`g_VRViewWorldPos` / `g_VRViewWorldRot`) and exact pre-hand-stop raw wrist world
+/// positions (`world_of(g_VRHandRawModel[side])`, the exact inverse of `blade_pose::set_hold`'s `world_to_model_pos`)
+/// whenever VRIK is active, falling back to `body_pos + [0, 0, FALLBACK_EYE_HEIGHT_M]` so `head_world` and
+/// `hand_world_pos` always sit at true eye/wrist height rather than entity feet (`body_pos.z`).
+pub fn read_hand_world_snapshot() -> HandWorldSnapshot {
+    let mut out = HandWorldSnapshot::default();
+    let mut head = HeadPose::default();
+    let mut hands = [HeadPose::default(); 2];
+    let (mut sequence, mut stamp) = (0u64, 0u64);
+    let (mut body_pos, mut body_rot, mut yaw) = ([0.0f32; 3], [0.0f32; 4], 0.0f32);
+    // SAFETY: direct FFI into our own OpenXR gesture frame + VRIK body frame readers.
+    let ok = unsafe {
+        gesture_hand_frame(&mut head, &mut hands, &mut sequence, &mut stamp, true)
+            && VRIK_ReadCurrentBodyFrame(body_pos.as_mut_ptr(), body_rot.as_mut_ptr(), &mut yaw)
+    };
+    if !ok {
+        return out;
+    }
+    let cy = cos(yaw);
+    let sy = sin(yaw);
+    // Fallback tracking space (+X right, +Y up, -Z forward) -> CP2077 world (+X right, +Y forward, +Z up)
+    // anchored at eye height above entity feet (`body_pos.z + FALLBACK_EYE_HEIGHT_M`).
+    let dir_to_world = |t: [f32; 3]| -> [f32; 3] {
+        let [gx, gy, gz] = xr_vec_to_cp(t);
+        [gx * cy - gy * sy, gx * sy + gy * cy, gz]
+    };
+    let to_world_eye = |t: [f32; 3]| -> [f32; 3] {
+        let d = dir_to_world(t);
+        [body_pos[0] + d[0], body_pos[1] + d[1], body_pos[2] + FALLBACK_EYE_HEIGHT_M + d[2]]
+    };
+    let yaw_q = [0.0f32, 0.0, sin(yaw * 0.5), cos(yaw * 0.5)];
+    let xr_quat_to_game = |q: [f32; 4]| -> [f32; 4] {
+        let gq = xr_quat_to_cp(q);
+        let mut r = mul(&yaw_q, &gq);
+        // SAFETY: four floats.
+        unsafe { VRIK_QuatNorm(r.as_mut_ptr()) };
+        r
+    };
+
+    // SAFETY: volatile-equivalent read of VRIK's published rendered view pose.
+    let vw = unsafe { super::hand_body::view_world_pos() };
+    let vr = unsafe { super::hand_body::view_world_rot() };
+    let view_ok = vw[3] > 0.5 && finite3(&[vw[0], vw[1], vw[2]]) && valid_quat(&vr);
+
+    out.valid = true;
+    out.body_origin = body_pos;
+    out.tracking_yaw = yaw;
+    let head_q = head.ori;
+    if view_ok {
+        out.head_world = [vw[0], vw[1], vw[2]];
+        out.head_fwd = rotate(&vr, &[0.0, 1.0, 0.0]);
+        out.head_right = rotate(&vr, &[1.0, 0.0, 0.0]);
+    } else {
+        out.head_world = to_world_eye(head.pos);
+        out.head_fwd = dir_to_world(rotate(&head_q, &[0.0, 0.0, -1.0]));
+        out.head_right = dir_to_world(rotate(&head_q, &[1.0, 0.0, 0.0]));
+    }
+
+    for side in 0..2 {
+        if !hands[side].valid {
+            continue;
+        }
+        let h_rel = rotate(&head_q, &hands[side].pos);
+        let t_pos = [head.pos[0] + h_rel[0], head.pos[1] + h_rel[1], head.pos[2] + h_rel[2]];
+        out.hand_valid[side] = true;
+        out.hand_track_pos[side] = t_pos;
+
+        // SAFETY: reads VRIK's pre-stop raw wrist position in exact world space when ready.
+        let vrik_hand_pos = unsafe { super::hand_body::raw_hand_world_pos(side) };
+        if view_ok {
+            out.hand_world_pos[side] = vrik_hand_pos.unwrap_or_else(|| {
+                let d = rotate(&vr, &xr_vec_to_cp(hands[side].pos));
+                [out.head_world[0] + d[0], out.head_world[1] + d[1], out.head_world[2] + d[2]]
+            });
+            let hq_cp = xr_quat_to_cp(hands[side].ori);
+            let mut full_world_q = mul(&vr, &hq_cp);
+            // SAFETY: four floats.
+            unsafe { VRIK_QuatNorm(full_world_q.as_mut_ptr()) };
+            out.hand_world_rot[side] = full_world_q;
+            out.hand_fwd[side] = rotate(&full_world_q, &[0.0, 1.0, 0.0]);
+            out.hand_up[side] = rotate(&full_world_q, &[0.0, 0.0, 1.0]);
+            out.hand_right[side] = rotate(&full_world_q, &[1.0, 0.0, 0.0]);
+        } else {
+            let full_q = mul(&head_q, &hands[side].ori);
+            out.hand_world_pos[side] = vrik_hand_pos.unwrap_or_else(|| to_world_eye(t_pos));
+            out.hand_world_rot[side] = xr_quat_to_game(full_q);
+            out.hand_fwd[side] = dir_to_world(rotate(&full_q, &[0.0, 0.0, -1.0]));
+            out.hand_up[side] = dir_to_world(rotate(&full_q, &[0.0, 1.0, 0.0]));
+            out.hand_right[side] = dir_to_world(rotate(&full_q, &[1.0, 0.0, 0.0]));
+        }
+    }
+    out
+}
+
+/// Read the latest cyberware (or dual-hand `Wea_Fists`) geometry frame together with the raw OpenXR
+/// tracking sample's timestamp, sequence, and left/right poses.
+pub fn read_cyberware_frame_data(fists_dual: bool) -> Option<CyberwareFrameData> {
+    let f = if fists_dual {
+        super::cyberware::read_fists_frame()?
+    } else {
+        read_frame()?
+    };
+    let mut points = [Vec::new(), Vec::new()];
+    for side in 0..2 {
+        let n = (f.count[side].max(0) as usize).min(WIRE_COUNT);
+        points[side].reserve(n);
+        for i in 0..n {
+            let p = f.points[side][i];
+            points[side].push([p.x, p.y, p.z, 1.0]);
+        }
+    }
+    let (track_stamp_ms, track_seq, _, raw_tracking) = read_melee_tracking(false);
+    let tracking = raw_tracking.map(|t| [t.x, t.y, t.z, t.w]);
+    Some(CyberwareFrameData {
+        family: f.family,
+        epoch: f.epoch as f32,
+        body_origin: [f.body_origin.x, f.body_origin.y, f.body_origin.z, (f.stamp & 0xffffff) as f32],
+        points,
+        wrists: [[f.wrists[0].x, f.wrists[0].y, f.wrists[0].z], [f.wrists[1].x, f.wrists[1].y, f.wrists[1].z]],
+        hand_rotation: f.hand_rotation,
+        deployment: f.deployment,
+        track_stamp_ms,
+        track_seq,
+        tracking,
+    })
 }
 /// VRCyberwarePoint(side, index: Int32) -> Vector4: one point of a chain (W 1), or zero.
 #[no_mangle]
@@ -429,4 +625,43 @@ pub unsafe extern "C" fn VRCyberwareCollisionInfo(_this: *mut c_void, frame: *mu
     let mut values = [0.0f32; 4];
     cvr_cyberware_collision_info(values.as_mut_ptr());
     *out = v4(values[0], values[1], values[2], values[3]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn qrot_pure(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+        let [qx, qy, qz, qw] = q;
+        let tx = 2.0 * (qy * v[2] - qz * v[1]);
+        let ty = 2.0 * (qz * v[0] - qx * v[2]);
+        let tz = 2.0 * (qx * v[1] - qy * v[0]);
+        [
+            v[0] + qw * tx + (qy * tz - qz * ty),
+            v[1] + qw * ty + (qz * tx - qx * tz),
+            v[2] + qw * tz + (qx * ty - qy * tx),
+        ]
+    }
+
+    #[test]
+    fn xr_to_cp_basis_matches_forward_up_right_and_rotations() {
+        // OpenXR (-Z fwd, +Y up, +X right) -> CP2077 (+Y fwd, +Z up, +X right)
+        assert_eq!(xr_vec_to_cp([0.0, 0.0, -1.0]), [0.0, 1.0, 0.0]);
+        assert_eq!(xr_vec_to_cp([0.0, 1.0, 0.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(xr_vec_to_cp([1.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
+
+        let s45 = core::f32::consts::FRAC_1_SQRT_2;
+        // +90 deg pitch up in OpenXR (+90 around +X): fwd (-Z) -> up (+Y) => CP2077 +Y -> +Z
+        let pitch_cp = xr_quat_to_cp([s45, 0.0, 0.0, s45]);
+        let f_pitch = qrot_pure(pitch_cp, [0.0, 1.0, 0.0]);
+        assert!((f_pitch[2] - 1.0).abs() < 1e-4 && f_pitch[1].abs() < 1e-4);
+
+        // +90 deg clockwise roll around forward (-Z_xr -> -90 around +Z_xr): right (+X) -> down (-Z_cp), up (+Z_cp) -> right (+X_cp)
+        let roll_cp = xr_quat_to_cp([0.0, 0.0, -s45, s45]);
+        let u_roll = qrot_pure(roll_cp, [0.0, 0.0, 1.0]);
+        assert!((u_roll[0] - 1.0).abs() < 1e-4 && u_roll[2].abs() < 1e-4);
+
+        // Fallback eye height stays well above entity feet (standing V ~1.58m)
+        assert!(FALLBACK_EYE_HEIGHT_M > 1.4 && FALLBACK_EYE_HEIGHT_M < 1.8);
+    }
 }

@@ -374,6 +374,24 @@ fn tree(m: &mut Menu, p: &Handle, p2: &Handle, a: &gd::Attr, d: &gd::Character) 
     }
     gp::text_rows(&mut rows, &sel.name, detail_w, Some(k::CYAN), Some(34.0));
     gp::text_rows(&mut rows, &format!("{}: {} {}  /  {}: {}", t("requires"), a.name, gd::fmt_g(sel.required), t("cost"), gd::fmt_g(sel.cost)), detail_w, Some(k::YELLOW), Some(28.0));
+    let perk_enum = sel.type_name();
+    let lang = super::menu_locale::code();
+    if let Some((vr_hdr, vr_body, vr_active)) = super::vr_perks::notes::perk_card_note(&perk_enum, sel.level as usize, &lang) {
+        rows.push(Row {
+            h: 10.0,
+            build: Rc::new(move |_, c, it| {
+                k::rect(c, 18.0, 4.0, it.cw - 36.0, 2.0, k::CYAN, 0.55);
+            }),
+        });
+        gp::text_rows(&mut rows, &vr_hdr, detail_w, Some(if vr_active { k::CYAN } else { k::YELLOW }), Some(28.0));
+        gp::text_rows(&mut rows, vr_body, detail_w, Some(k::TEXT), Some(26.0));
+        rows.push(Row {
+            h: 12.0,
+            build: Rc::new(move |_, c, it| {
+                k::rect(c, 18.0, 5.0, it.cw - 36.0, 2.0, k::CYAN, 0.30);
+            }),
+        });
+    }
     for lv in gd::perk_description(&sel) {
         gp::text_rows(&mut rows, &format!("{} {}\n{}\n", t("level"), lv.level, lv.text), detail_w, Some(if lv.level as f64 <= sel.level { k::YELLOW } else { k::TEXT }), Some(30.0));
     }

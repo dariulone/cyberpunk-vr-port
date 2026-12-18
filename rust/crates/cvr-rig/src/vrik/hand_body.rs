@@ -463,6 +463,13 @@ pub unsafe extern "C" fn VRViewWorldPos(_this: *mut c_void, frame: *mut Frame, o
 pub unsafe fn view_world_pos() -> [f32; 4] {
     [g_VRViewWorldPos[0], g_VRViewWorldPos[1], g_VRViewWorldPos[2], g_VRViewWorldValid as f32]
 }
+/// VRViewWorldRot's answer: the rendered view quaternion in world space.
+///
+/// # Safety
+/// Reads the view pose the frame publishes.
+pub unsafe fn view_world_rot() -> [f32; 4] {
+    g_VRViewWorldRot
+}
 /// model -> world: viewWorldRot * conj(camModelRot), anchored at viewWorldPos / camModelPos.
 unsafe fn model_to_world() -> [f32; 4] {
     norm(mul(&g_VRViewWorldRot, &conj(&g_VRCamModelRot)))
@@ -472,6 +479,18 @@ unsafe fn world_of(model: [f32; 3]) -> Vector4 {
     let rel = [model[0] - g_VRCamModelPos[0], model[1] - g_VRCamModelPos[1], model[2] - g_VRCamModelPos[2]];
     let w = rotate(&model_to_world(), &rel);
     v4(g_VRViewWorldPos[0] + w[0], g_VRViewWorldPos[1] + w[1], g_VRViewWorldPos[2] + w[2], 1.0)
+}
+/// Pre-hand-stop raw tracked wrist position in world space (exact inverse of `world_to_model_pos`), or None before ready.
+pub(super) unsafe fn raw_hand_world_pos(side: usize) -> Option<[f32; 3]> {
+    if side >= 2 || g_VRHandRawValid[side] == 0 || g_VRPalmModelValid == 0 || g_VRViewWorldValid == 0 {
+        return None;
+    }
+    let w = world_of(g_VRHandRawModel[side]);
+    if w.x.is_finite() && w.y.is_finite() && w.z.is_finite() {
+        Some([w.x, w.y, w.z])
+    } else {
+        None
+    }
 }
 unsafe fn palm(right: bool) -> [f32; 3] {
     if right {
@@ -520,6 +539,26 @@ unsafe fn world_model_frame() -> Option<([f32; 4], [f32; 3], [f32; 3])> {
         return None;
     }
     Some((conj(&model_to_world()), g_VRViewWorldPos, g_VRCamModelPos))
+}
+/// Convert a world-space point into exact VRIK `VRIK_ApplyHandStop` model space (identical to `VRHandStop`).
+pub(super) unsafe fn world_to_model_pos(world: [f32; 3]) -> Option<[f32; 3]> {
+    let (w2m, aw, am) = world_model_frame()?;
+    let m = rotate(&w2m, &[world[0] - aw[0], world[1] - aw[1], world[2] - aw[2]]);
+    Some([am[0] + m[0], am[1] + m[1], am[2] + m[2]])
+}
+/// Convert a world-space quaternion into VRIK model space.
+pub(super) unsafe fn world_to_model_rot(rot: [f32; 4]) -> Option<[f32; 4]> {
+    let (w2m, _, _) = world_model_frame()?;
+    Some(norm(mul(&w2m, &rot)))
+}
+/// Convert a world-space DELTA rotation `q_delta_world` into VRIK model space via similarity transform:
+/// `q_delta_model = w2m * q_delta_world * conj(w2m)` so applying `q_delta_model * raw_hand_rot`
+/// preserves 100% of VRIK's calibrated wrist bone rest offset with zero basis mismatch!
+pub(super) unsafe fn world_delta_to_model_rot(delta_world: [f32; 4]) -> Option<[f32; 4]> {
+    let (w2m, _, _) = world_model_frame()?;
+    let m2w = conj(&w2m);
+    let tmp = mul(&w2m, &delta_world);
+    Some(norm(mul(&tmp, &m2w)))
 }
 /// VRWorldToModel(world) -> Vector4 (W = 1 when the frame pair is ready).
 #[no_mangle]

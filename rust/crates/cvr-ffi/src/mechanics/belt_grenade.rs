@@ -885,12 +885,11 @@ fn consume(s: &Belt, pl: &Handle, rec: Option<&str>) {
 fn active_grenade(pl: &Handle) -> Option<String> {
     let pd = super::belt::h(&super::belt::h(&super::game_system("GetScriptableSystemsContainer"), "Get", &[super::belt::cn("EquipmentSystem")]), "GetPlayerData", &[Value::Handle(pl)]);
     let id = m::<[u64; 2]>(&pd, "GetActiveGadget", &[]).ok().filter(super::belt::is_valid)?;
-    let name = record_name(id[0]).filter(|n| !n.is_empty())?;
-    let t = super::weapon::flat_u64(&format!("{name}.itemType"));
+    let t = super::weapon::flat_u64_of(id[0], ".itemType");
     if t.and_then(record_name).is_some_and(|n| !n.contains("Gad_Grenade")) {
         return None;
     }
-    Some(name)
+    record_name(id[0]).filter(|n| !n.is_empty())
 }
 fn throw_arm(s: &mut Belt, pl: &Handle) {
     if s.grab.armed.is_some() {
@@ -1078,6 +1077,21 @@ impl Grenade {
     /// The grenade in the hand has its pin out.
     pub(super) fn pin_pulled(&self) -> bool {
         self.pin_out
+    }
+    /// Live `(hand_side, world_pos, smoothed_vel)` when holding an armed grenade (#30 Pyromania arc).
+    pub(super) fn armed_pose(&self) -> Option<(usize, V3, V3)> {
+        if !self.pin_out {
+            return None;
+        }
+        let side = self.side?;
+        let pos = self.item_p.or_else(|| {
+            if !self.obj.is_null() {
+                m::<[f32; 4]>(&self.obj, "GetWorldPosition", &[]).ok().map(f3)
+            } else {
+                None
+            }
+        })?;
+        Some((side, pos, self.tv))
     }
 }
 /// desiredPlane: the grab plane the panel forces (1 scene, 2 weapon), else the player's.

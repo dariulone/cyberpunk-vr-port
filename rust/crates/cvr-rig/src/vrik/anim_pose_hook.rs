@@ -74,6 +74,7 @@ unsafe extern "C" fn hooked_anim_object_update(object: *mut c_void, context: *mu
     if !converted {
         super::npc_grip::object_updated(object as usize);
         super::vehicle_doors::pose_completed(descriptor);
+        super::sling_carry::pose_completed(descriptor, false);
     }
     OBJECT_SCOPE.with(|c| c.set(previous));
     result
@@ -101,6 +102,7 @@ unsafe extern "C" fn pose_local_to_model(descriptor: *mut c_void, rig: *mut c_vo
     {
         super::npc_grip::pose_completed(descriptor as usize, true);
         super::vehicle_doors::pose_completed(descriptor as usize);
+        super::sling_carry::pose_completed(descriptor as usize, true);
         if !converted {
             OBJECT_SCOPE.with(|c| c.set((object, scope_descriptor, true)));
         }

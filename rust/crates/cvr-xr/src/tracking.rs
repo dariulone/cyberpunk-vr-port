@@ -73,7 +73,7 @@ pub unsafe extern "C" fn cvr_xr_take_base(head: *const Pose, external_reset_pend
     let set = HEAD.base_pose_set.get(&guard);
     let pose = HEAD.base_pose.get(&guard);
     // !set || recenter || pending, short-circuiting as the C++ did: the request is consumed only with a base set.
-    let reset = !*set || HEAD.recenter_requested.swap(false, Ordering::Relaxed) || external_reset_pending;
+    let reset = !*set || HEAD.recenter_requested.swap(false, Ordering::AcqRel) || external_reset_pending;
     if reset {
         // SAFETY: the caller's pose; the base written under the lock.
         unsafe { crate::head::cvr_xr_capture_base(head, pose) };
@@ -88,7 +88,17 @@ pub unsafe extern "C" fn cvr_xr_take_base(head: *const Pose, external_reset_pend
 /// OpenXRManager::RequestRecenter: the next frame captures a new base.
 #[no_mangle]
 pub extern "C" fn cvr_xr_request_recenter() {
-    HEAD.recenter_requested.store(true, Ordering::Relaxed);
+    HEAD.recenter_requested.store(true, Ordering::Release);
+}
+
+/// True while a requested recenter has not yet been consumed on the XR thread.
+pub fn recenter_pending() -> bool {
+    HEAD.recenter_requested.load(Ordering::Acquire)
+}
+
+#[no_mangle]
+pub extern "C" fn cvr_xr_recenter_pending() -> bool {
+    recenter_pending()
 }
 
 /// OpenXRManager::RotateBaseYaw: the base turned about the vertical, so the head's base-relative yaw shifts by

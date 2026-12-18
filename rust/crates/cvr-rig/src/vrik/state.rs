@@ -30,9 +30,14 @@ pub static mut s_clipIsClimbVault: bool = false;
 pub static mut s_clipIsSlide: bool = false;
 /// Cross-thread flag read by `holster.rs` to hide chest/shoulder holsters for the entire reclined slide clip.
 pub static SLIDE_CLIP_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Sub-tick roomscale head motion (`strict_tick_eye`) already included in `bodyOrbitModel` on this solve, so
+/// Sub-tick roomscale head motion (`strict_tick_eye_and_bend`) already included in `bodyOrbitModel` on this solve, so
 /// `VRIK_PlaceBodyUnderHMD` never double-counts it alongside `pairedHeadDeltaModel`.
 pub static mut s_bodyTickOffset: [f32; 2] = [0.0; 2];
+/// Model-space `BendTracker` horizontal offset withheld from roomscale on the last strict tick. While upright
+/// (`bend_angle == 0`) `VRIK_PlaceBodyUnderHMD` follows 100% of this offset so small leans, step bobs, and roomscale
+/// turns never detach the body from the rendered head; as a genuine hip-hinge bend engages (`bend_weight -> 1`), it
+/// fades smoothly to 0 and hands off to `apply_body_bend`.
+pub static mut s_bodyBendOffset: [f32; 2] = [0.0; 2];
 pub static NECK_MOUNT_LOCK: Mutex<()> = Mutex::new(());
 pub static mut s_neckMount: AnchorVector = AnchorVector { x: 0.0, y: 0.0, z: 0.0 };
 pub static mut s_neckCameraEyeOffset: AnchorVector = AnchorVector { x: 0.0, y: 0.0, z: 0.0 };

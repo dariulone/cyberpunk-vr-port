@@ -146,6 +146,52 @@ static PLAYER: AtomicUsize = AtomicUsize::new(0);
 static MOVEMENT: AtomicUsize = AtomicUsize::new(0);
 static BODY_FOLLOWING: AtomicBool = AtomicBool::new(false);
 
+/// Blade Protocol native traversal step injector (wall cling/climb/slide/wallrun/mantle/jump/air-dive).
+#[derive(Clone, Copy, Default)]
+struct BladeTraversal {
+    vel: [f32; 3],
+    override_xy: bool,
+    override_z: bool,
+    expires_us: u64,
+}
+static BLADE_TRAVERSAL: Mutex<BladeTraversal> = Mutex::new(BladeTraversal {
+    vel: [0.0; 3],
+    override_xy: false,
+    override_z: false,
+    expires_us: 0,
+});
+
+/// Request a bounded world-space traversal velocity for the player CCT (auto-expires after `ttl_ms`).
+pub fn set_blade_traversal(vel: [f32; 3], override_xy: bool, override_z: bool, ttl_ms: u32) {
+    if !vel[0].is_finite() || !vel[1].is_finite() || !vel[2].is_finite() {
+        return;
+    }
+    let clamped = [
+        clamp(vel[0], -28.0, 28.0),
+        clamp(vel[1], -28.0, 28.0),
+        clamp(vel[2], -28.0, 28.0),
+    ];
+    let ttl = u64::from(ttl_ms.clamp(20, 400)) * 1000;
+    let mut g = BLADE_TRAVERSAL.lock().unwrap_or_else(|e| e.into_inner());
+    *g = BladeTraversal {
+        vel: clamped,
+        override_xy,
+        override_z,
+        expires_us: now_us().saturating_add(ttl),
+    };
+}
+
+/// Immediately release any active Blade Protocol traversal velocity override.
+pub fn clear_blade_traversal() {
+    let mut g = BLADE_TRAVERSAL.lock().unwrap_or_else(|e| e.into_inner());
+    g.expires_us = 0;
+}
+
+fn read_blade_traversal(now: u64) -> Option<BladeTraversal> {
+    let g = BLADE_TRAVERSAL.try_lock().ok()?;
+    (g.expires_us != 0 && now <= g.expires_us).then_some(*g)
+}
+
 struct State {
     motion: Movement,
     water_mode: bool,
@@ -469,6 +515,21 @@ pub unsafe extern "C" fn cvr_roomscale_move(backend: *mut c_void, displacement: 
             redirected[0] += pull[0] * dt;
             redirected[1] += pull[1] * dt;
             redirected[2] = pull[2] * dt;
+        }
+        // Native Blade Protocol traversal (wall cling/climb/slide/wallrun/mantle/wall-jump/air-dive).
+        if let Some(tr) = read_blade_traversal(now_us()) {
+            if tr.override_xy {
+                redirected[0] = tr.vel[0] * dt;
+                redirected[1] = tr.vel[1] * dt;
+            } else {
+                redirected[0] += tr.vel[0] * dt;
+                redirected[1] += tr.vel[1] * dt;
+            }
+            if tr.override_z {
+                redirected[2] = tr.vel[2] * dt;
+            } else {
+                redirected[2] += tr.vel[2] * dt;
+            }
         }
     }
     let added = [
@@ -908,9 +969,11 @@ pub unsafe extern "C" fn cvr_roomscale_camera_rest_neck_at(origin: u64, out: *mu
 pub unsafe extern "C" fn cvr_roomscale_camera_rest_neck(out: *mut Vec2) -> bool {
     cvr_roomscale_camera_rest_neck_at(cvr_cpp_xr_tracking_origin_serial(), out)
 }
-/// StrictTickEye: the eye as the capsule's last move saw it, while the last move was strict (the visible body under the
-/// rendered head, pose_hook.rs).
-pub unsafe fn strict_tick_eye() -> Option<Vec2> {
+/// StrictTickEye: the eye as the capsule's last move saw it (including `last_bend` so sub-tick walking never trips
+/// its 25 cm cutoff on a deep bend), paired with `last_bend` itself so `VRIK_PlaceBodyUnderHMD` keeps the upright
+/// body locked under the rendered head while `bend_angle == 0` and hands off smoothly to `apply_body_bend` once a real
+/// hip-hinge bend engages.
+pub unsafe fn strict_tick_eye_and_bend() -> Option<(Vec2, Vec2)> {
     if Get3DofMovement() != 0 || super::state_globals::CyberpunkVR_BodyUnderRenderedHead == 0 {
         return None;
     }
@@ -920,7 +983,7 @@ pub unsafe fn strict_tick_eye() -> Option<Vec2> {
         return None;
     }
     let bend = if s.last_bend_origin == origin && finite(s.last_bend) { s.last_bend } else { Vec2::default() };
-    s.motion.tick_eye(origin).map(|eye| eye + bend)
+    s.motion.tick_eye(origin).map(|eye| (eye + bend, bend))
 }
 /// BodyDeadZoneOffset: the shown body less the neck while the dead zones are on.
 pub unsafe fn body_dead_zone_offset() -> Option<Vec2> {

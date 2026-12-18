@@ -1873,6 +1873,31 @@ pub fn graph_salt() -> u64 {
         0
     }
 }
+/// Slow path for `copy` separated with `#[inline(never)]` so the 4 KB stack buffer (`[0u64; 512]`)
+/// does not force LLVM to emit `__chkstk` in the hot fast path of `ID3D12Device::CopyDescriptors`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_record(
+    s: &mut Scope,
+    n: u32,
+    dest: *const u64,
+    sizes: *const u32,
+    m: u32,
+    src: *const u64,
+    counts: *const u32,
+) {
+    let mut flat = [0u64; 512];
+    let mut rows = vec![crate::stage_replay_copies::CopyRow::default(); n as usize];
+    let heap = crate::stage_replay_copies::Heap { cpu: s.heap_cpu, count: s.heap_count, stride: s.stride, camera_vs: s.cam_vs, camera_ps: s.cam_ps };
+    // SAFETY: the device call's arrays and our outputs.
+    let kept = unsafe { crate::stage_replay_copies::cvr_srx_copy_plan(&heap, n, dest, sizes, m, src, counts, &mut flat, rows.as_mut_ptr()) };
+    for row in &rows[..kept as usize] {
+        let c = cmd(op::COPY, row.flags as u8, row.size as u16, row.index, 0, 0);
+        row_add(s.row, col::COPIED_DESCRIPTORS, row.size.into());
+        record(core::ptr::null_mut(), c, flat[row.offset as usize..].as_ptr().cast(), row.size as usize * 8);
+    }
+}
+
 /// Copy (the device CopyDescriptors hooks): only CBV/SRV/UAV copies into the scope's shader-visible heap, kept by
 /// census streams (a capture takes camera-table contents from the context's CPU table at each bind instead).
 ///
@@ -1880,6 +1905,9 @@ pub fn graph_salt() -> u64 {
 /// The device call's arguments.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn copy(n: u32, dest: *const u64, sizes: *const u32, m: u32, src: *const u64, counts: *const u32, kind: i32) {
+    if !ACTIVE.load(Relaxed) {
+        return;
+    }
     let s = T_SCOPE.with(Cell::get);
     if s.is_null() || T_REPLAYING.with(Cell::get) {
         return;
@@ -1893,16 +1921,8 @@ pub unsafe fn copy(n: u32, dest: *const u64, sizes: *const u32, m: u32, src: *co
     if !s.capture.is_null() {
         return;
     }
-    let mut flat = [0u64; 512];
-    let mut rows = vec![crate::stage_replay_copies::CopyRow::default(); n as usize];
-    let heap = crate::stage_replay_copies::Heap { cpu: s.heap_cpu, count: s.heap_count, stride: s.stride, camera_vs: s.cam_vs, camera_ps: s.cam_ps };
-    // SAFETY: the device call's arrays and our outputs.
-    let kept = unsafe { crate::stage_replay_copies::cvr_srx_copy_plan(&heap, n, dest, sizes, m, src, counts, &mut flat, rows.as_mut_ptr()) };
-    for row in &rows[..kept as usize] {
-        let c = cmd(op::COPY, row.flags as u8, row.size as u16, row.index, 0, 0);
-        row_add(s.row, col::COPIED_DESCRIPTORS, row.size.into());
-        record(core::ptr::null_mut(), c, flat[row.offset as usize..].as_ptr().cast(), row.size as usize * 8);
-    }
+    // SAFETY: caller's validated ranges and active scope.
+    unsafe { copy_record(s, n, dest, sizes, m, src, counts) };
 }
 
 struct Ticket {

@@ -4,7 +4,7 @@
 //! own groups: booleans and lists as choosers, numbers as sliders, Apply while changes wait), Quit (confirmed). The
 //! game's main menu controller and its list of saves come from the Lua host's observers (VRLobbyMenu, VRLobbySaves).
 use super::lobby::Lobby;
-use super::lobby_holo::{self as holo, FootButton, Page, PageRef, Row, Slider};
+use super::lobby_holo::{self as holo, FootButton, Heading, Page, PageRef, Row, Slider, Tab};
 use super::lobby_ink as ink;
 use super::lobby_spawn::native_string;
 use super::menu_settings as vrs;
@@ -458,7 +458,12 @@ fn var_row(v: Handle, key: String) -> Option<Row> {
     }
     let disabled = ink::get::<bool>(&v, "IsDisabled", &[]) == Some(true);
     let kind = var_kind(&v);
-    let mut row = Row { disabled, ..Row::new(&key, &text_by_key(ink::get::<u64>(&v, "GetDisplayName", &[]).unwrap_or(0))) };
+    let desc = text_by_key(ink::get::<u64>(&v, "GetDescription", &[]).unwrap_or(0));
+    let mut row = Row {
+        disabled,
+        tip: (!desc.is_empty()).then_some(desc),
+        ..Row::new(&key, &text_by_key(ink::get::<u64>(&v, "GetDisplayName", &[]).unwrap_or(0)))
+    };
     if kind.contains("Bool") {
         let on = ink::get::<bool>(&v, "GetValue", &[]) == Some(true);
         row.value = Some(if on { t.on } else { t.off }.into());
@@ -538,41 +543,16 @@ fn leave() {
         }
     }
 }
-fn category_page(group: Handle) -> PageRef {
-    let title = text_by_key(ink::get::<u64>(&group, "GetDisplayName", &[]).unwrap_or(0));
-    let path = cname_text(ink::get::<u64>(&group, "GetPath", &[]));
-    let code = format!("SYS//{}", path.get(1..).unwrap_or("").to_uppercase());
-    let p = Page::new(Some(title), &code, move |_l| {
-        let mut rows = pending_rows();
-        let mut n = 0;
-        let mut add = |v: Handle, rows: &mut Vec<Row>| {
-            n += 1;
-            if let Some(r) = var_row(v, format!("v{n}")) {
-                rows.push(r);
-            }
-        };
-        if ink::get::<bool>(&group, "HasVars", &[Value::Bool(true)]) == Some(true) {
-            for v in arr_handles(&group, "GetVars", &[Value::Bool(true)]) {
-                add(v, &mut rows);
-            }
-        }
-        for (i, sub) in arr_handles(&group, "GetGroups", &[Value::Bool(true)]).into_iter().enumerate() {
-            if ink::get::<bool>(&sub, "IsEmpty", &[Value::Bool(true)]) != Some(true) && ink::get::<bool>(&sub, "HasVars", &[Value::Bool(true)]) == Some(true) {
-                rows.push(Row { header: true, ..Row::new(&format!("h{}", i + 1), &text_by_key(ink::get::<u64>(&sub, "GetDisplayName", &[]).unwrap_or(0))) });
-                for v in arr_handles(&sub, "GetVars", &[Value::Bool(true)]) {
-                    add(v, &mut rows);
-                }
-            }
-        }
-        rows
-    });
-    Rc::new(p)
+struct GameGroupInfo {
+    path: String,
+    label: String,
+    group: Handle,
 }
-fn game_rows() -> Vec<Row> {
+fn game_groups() -> Vec<GameGroupInfo> {
     let ss = settings_system();
     let root = ink::child(&ss, "GetRootGroup", &[]);
-    let mut rows = Vec::new();
-    for (i, g) in arr_handles(&root, "GetGroups", &[Value::Bool(true)]).into_iter().enumerate() {
+    let mut out = Vec::new();
+    for g in arr_handles(&root, "GetGroups", &[Value::Bool(true)]) {
         let path = cname_text(ink::get::<u64>(&g, "GetPath", &[]));
         let mut shown = false;
         if path != "/key_bindings" {
@@ -580,23 +560,58 @@ fn game_rows() -> Vec<Row> {
                 shown = true;
             }
             for sub in arr_handles(&g, "GetGroups", &[Value::Bool(true)]) {
-                if ink::get::<bool>(&sub, "IsEmpty", &[Value::Bool(true)]) != Some(true) && ink::get::<bool>(&sub, "HasVars", &[Value::Bool(true)]) == Some(true) {
+                if ink::get::<bool>(&sub, "IsEmpty", &[Value::Bool(true)]) != Some(true)
+                    && ink::get::<bool>(&sub, "HasVars", &[Value::Bool(true)]) == Some(true)
+                {
                     shown = true;
                 }
             }
         }
         if shown {
             let label = text_by_key(ink::get::<u64>(&g, "GetDisplayName", &[]).unwrap_or(0));
-            rows.push(Row::new(&format!("g{}", i + 1), &label).go(move |l, _| holo::push(l, category_page(g.clone()))));
+            out.push(GameGroupInfo { path, label, group: g });
+        }
+    }
+    out
+}
+fn category_rows(group: &Handle) -> Vec<Row> {
+    let mut rows = pending_rows();
+    let mut n = 0;
+    let mut add = |v: Handle, rows: &mut Vec<Row>| {
+        n += 1;
+        if let Some(r) = var_row(v, format!("v{n}")) {
+            rows.push(r);
+        }
+    };
+    if ink::get::<bool>(group, "HasVars", &[Value::Bool(true)]) == Some(true) {
+        for v in arr_handles(group, "GetVars", &[Value::Bool(true)]) {
+            add(v, &mut rows);
+        }
+    }
+    for (i, sub) in arr_handles(group, "GetGroups", &[Value::Bool(true)]).into_iter().enumerate() {
+        if ink::get::<bool>(&sub, "IsEmpty", &[Value::Bool(true)]) != Some(true)
+            && ink::get::<bool>(&sub, "HasVars", &[Value::Bool(true)]) == Some(true)
+        {
+            rows.push(Row { header: true, ..Row::new(&format!("h{}", i + 1), &text_by_key(ink::get::<u64>(&sub, "GetDisplayName", &[]).unwrap_or(0))) });
+            for v in arr_handles(&sub, "GetVars", &[Value::Bool(true)]) {
+                add(v, &mut rows);
+            }
         }
     }
     rows
 }
 
-// ---------------------------------------------------------------- the VR settings (vrsettings.lua)
+// ---------------------------------------------------------------- unified top-tabbed VR + Game settings
 const POLL: f64 = 0.25;
 const LINE: usize = 64;
+#[derive(Clone, PartialEq, Eq)]
+enum TabSel {
+    Vr,
+    Game(String),
+}
 struct Section {
+    tab: TabSel,
+    vr_page: usize, // 1-based into vrs::PAGES
     open: HashMap<String, bool>,
     s: Option<String>,
     rec: Option<vrs::PageRec>,
@@ -606,8 +621,9 @@ fn is_open(sec: &Section, f: &vrs::Item) -> bool {
     sec.open.get(&f.id).copied().unwrap_or_else(|| vrs::has(f.flags, 8))
 }
 fn poll(sec: &mut Section, i: usize) -> bool {
+    vrs::use_game_language();
     let Some(s) = vrs::fetch(i as i32 - 1) else { return false };
-    if sec.s.as_deref() == Some(s.as_str()) {
+    if sec.s.as_deref() == Some(s.as_str()) && sec.rec.as_ref().is_some_and(|r| r.page == i as i32 - 1) {
         return false;
     }
     let Some(pg) = vrs::parse(&s).filter(|pg| pg.page == i as i32 - 1) else { return false };
@@ -618,6 +634,7 @@ fn item_rows(sec: &Rc<RefCell<Section>>, f: &vrs::Item, n: usize, rows: &mut Vec
     let t = texts();
     let key = format!("i{n}");
     let dim = vrs::has(f.flags, 16);
+    let tip = (!f.tip.is_empty()).then(|| f.tip.clone());
     let mk_set = |f: &vrs::Item| {
         let (f2, sec2) = (f.clone(), sec.clone());
         move |v: f64| {
@@ -634,7 +651,7 @@ fn item_rows(sec: &Rc<RefCell<Section>>, f: &vrs::Item, n: usize, rows: &mut Vec
         "H" => {
             let open = is_open(&sec.borrow(), f);
             let (sec2, id) = (sec.clone(), f.id.clone());
-            rows.push(Row { header: true, detail: Some(if open { "-" } else { "+" }.into()), ..Row::new(&key, &f.label) }.go(move |_, _| {
+            rows.push(Row { header: true, tip, detail: Some(if open { "-" } else { "+" }.into()), ..Row::new(&key, &f.label) }.go(move |_, _| {
                 sec2.borrow_mut().open.insert(id.clone(), !open);
             }));
         }
@@ -643,6 +660,8 @@ fn item_rows(sec: &Rc<RefCell<Section>>, f: &vrs::Item, n: usize, rows: &mut Vec
             let (s1, s2, val) = (set.clone(), set, f.value);
             rows.push(Row {
                 disabled: dim,
+                tip,
+                on: f.value != 0.0,
                 value: Some(if f.value != 0.0 { t.on } else { t.off }.into()),
                 left: Some(Rc::new(move |_, _| s1(if val != 0.0 { 0.0 } else { 1.0 }))),
                 right: Some(Rc::new(move |_, _| s2(if val != 0.0 { 0.0 } else { 1.0 }))),
@@ -656,6 +675,7 @@ fn item_rows(sec: &Rc<RefCell<Section>>, f: &vrs::Item, n: usize, rows: &mut Vec
             let (ff, fs) = (f.clone(), f.clone());
             rows.push(Row {
                 disabled: dim,
+                tip,
                 slider: Some(Slider {
                     min: f.min,
                     max: f.max,
@@ -673,6 +693,7 @@ fn item_rows(sec: &Rc<RefCell<Section>>, f: &vrs::Item, n: usize, rows: &mut Vec
             let (s1, s2, val) = (set.clone(), set, f.value);
             rows.push(Row {
                 disabled: dim,
+                tip,
                 value: Some(((f.value + 0.5).floor() as i64).to_string()),
                 left: Some(Rc::new(move |_, _| s1(val - step))),
                 right: Some(Rc::new(move |_, _| s2(val + step))),
@@ -693,6 +714,7 @@ fn item_rows(sec: &Rc<RefCell<Section>>, f: &vrs::Item, n: usize, rows: &mut Vec
             let pick2 = pick;
             rows.push(Row {
                 disabled: dim,
+                tip,
                 value: Some(opts.get(idx as usize).cloned().unwrap_or_else(|| "?".into())),
                 left: Some(Rc::new(move |_, _| pick(-1, &*s1))),
                 right: Some(Rc::new(move |_, _| pick2(1, &*s2))),
@@ -701,61 +723,153 @@ fn item_rows(sec: &Rc<RefCell<Section>>, f: &vrs::Item, n: usize, rows: &mut Vec
         }
         "B" => {
             let f2 = f.clone();
-            rows.push(Row { disabled: dim, ..Row::new(&key, &f.label) }.go(move |_, _| vrs::edit(&f2, 1.0)));
+            rows.push(Row { disabled: dim, tip, ..Row::new(&key, &f.label) }.go(move |_, _| vrs::edit(&f2, 1.0)));
         }
         "T" => {
             for (j, line) in vrs::wrap(&f.text, LINE).into_iter().enumerate() {
-                rows.push(Row { text: true, ..Row::new(&format!("{key}.{}", j + 1), &line) });
+                rows.push(Row { text: true, tip: tip.clone(), ..Row::new(&format!("{key}.{}", j + 1), &line) });
             }
         }
-        "G" | "K" => rows.push(Row { text: true, ..Row::new(&key, &format!("{}  {}", f.label, f.text)) }),
+        "G" | "K" => rows.push(Row { text: true, tip, ..Row::new(&key, &format!("{}  {}", f.label, f.text)) }),
         _ => {}
     }
 }
-fn section_page(i: usize) -> PageRef {
-    let sec = Rc::new(RefCell::new(Section { open: HashMap::new(), s: None, rec: None, poll_at: 0.0 }));
-    let (s_rows, s_up) = (sec.clone(), sec);
-    let mut p = Page::new(Some(vrs::page_name(i)), &format!("VR//{}", vrs::PAGES[i - 1]), move |_l| {
-        let t = texts();
-        if s_rows.borrow().rec.is_none() {
-            poll(&mut s_rows.borrow_mut(), i);
+fn settings_page() -> PageRef {
+    let sec = Rc::new(RefCell::new(Section {
+        tab: TabSel::Vr,
+        vr_page: 1,
+        open: HashMap::new(),
+        s: None,
+        rec: None,
+        poll_at: 0.0,
+    }));
+    let (s_head, s_tabs, s_sub, s_skey, s_rows, s_up) =
+        (sec.clone(), sec.clone(), sec.clone(), sec.clone(), sec.clone(), sec);
+    let mut p = Page::new(None, "SYS//VR", move |_l| {
+        let tab = s_rows.borrow().tab.clone();
+        match tab {
+            TabSel::Vr => {
+                let page_i = s_rows.borrow().vr_page;
+                let need = s_rows.borrow().rec.as_ref().is_none_or(|r| r.page != page_i as i32 - 1);
+                if need {
+                    poll(&mut s_rows.borrow_mut(), page_i);
+                }
+                let Some(rec) = s_rows.borrow().rec.clone() else {
+                    return vec![Row { text: true, ..Row::new("wait", texts().reading) }];
+                };
+                let mut rows = Vec::new();
+                let vis: Vec<vrs::Item> = {
+                    let s = s_rows.borrow();
+                    vrs::visible(&rec.items, &|f| is_open(&s, f))
+                        .into_iter()
+                        .filter(|f| f.kind != "M")
+                        .cloned()
+                        .collect()
+                };
+                for (n, f) in vis.iter().enumerate() {
+                    item_rows(&s_rows, f, n + 1, &mut rows);
+                }
+                rows
+            }
+            TabSel::Game(path) => {
+                let groups = game_groups();
+                if let Some(g) = groups.into_iter().find(|g| g.path == path) {
+                    category_rows(&g.group)
+                } else {
+                    pending_rows()
+                }
+            }
         }
-        let Some(rec) = s_rows.borrow().rec.clone() else { return vec![Row { text: true, ..Row::new("wait", t.reading) }] };
-        let mut rows = Vec::new();
-        let vis: Vec<vrs::Item> = {
-            let s = s_rows.borrow();
-            vrs::visible(&rec.items, &|f| is_open(&s, f)).into_iter().cloned().collect()
-        };
-        for (n, f) in vis.iter().enumerate() {
-            item_rows(&s_rows, f, n + 1, &mut rows);
-        }
-        rows
     });
+    p.heading = Some(Rc::new(move || {
+        let t = texts();
+        let s = s_head.borrow();
+        let code = match &s.tab {
+            TabSel::Vr => format!("VR//{}", vrs::PAGES[s.vr_page.saturating_sub(1).min(vrs::PAGES.len() - 1)]),
+            TabSel::Game(path) => format!("SYS//{}", path.trim_start_matches('/').to_uppercase()),
+        };
+        Heading {
+            title: Some(label("UI-Labels-Settings", t.settings)),
+            subtitle: None,
+            code: Some(code),
+            back: Some(t.back.into()),
+        }
+    }));
+    p.tabs = Some(Rc::new(move |_l| {
+        let active_tab = s_tabs.borrow().tab.clone();
+        let mut out = Vec::new();
+        let s_vr = s_tabs.clone();
+        out.push(Tab {
+            key: "vr".into(),
+            label: "VR".into(),
+            active: active_tab == TabSel::Vr,
+            go: Rc::new(move |_, _| {
+                let mut s = s_vr.borrow_mut();
+                s.tab = TabSel::Vr;
+                s.poll_at = 0.0;
+            }),
+        });
+        for g in game_groups() {
+            let key = g.path.trim_start_matches('/').to_string();
+            let path = g.path.clone();
+            let is_active = active_tab == TabSel::Game(path.clone());
+            let s_g = s_tabs.clone();
+            out.push(Tab {
+                key,
+                label: g.label,
+                active: is_active,
+                go: Rc::new(move |_, _| {
+                    s_g.borrow_mut().tab = TabSel::Game(path.clone());
+                }),
+            });
+        }
+        out
+    }));
+    p.sub_tabs = Some(Rc::new(move |_l| {
+        let (is_vr, cur_page) = {
+            let s = s_sub.borrow();
+            (s.tab == TabSel::Vr, s.vr_page)
+        };
+        if !is_vr {
+            return Vec::new();
+        }
+        vrs::use_game_language();
+        (1..=vrs::PAGES.len())
+            .map(|i| {
+                let s_i = s_sub.clone();
+                Tab {
+                    key: (i - 1).to_string(),
+                    label: vrs::page_name(i),
+                    active: cur_page == i,
+                    go: Rc::new(move |_, _| {
+                        let mut s = s_i.borrow_mut();
+                        if s.vr_page != i {
+                            s.vr_page = i;
+                            s.s = None;
+                            s.rec = None;
+                            s.poll_at = 0.0;
+                        }
+                    }),
+                }
+            })
+            .collect()
+    }));
+    p.scroll_key = Some(Rc::new(move |_| {
+        let s = s_skey.borrow();
+        match &s.tab {
+            TabSel::Vr => format!("vr:{}", s.vr_page),
+            TabSel::Game(path) => format!("game:{path}"),
+        }
+    }));
     p.update = Some(Rc::new(move |_l, now| {
         let mut s = s_up.borrow_mut();
-        if now < s.poll_at {
+        if s.tab != TabSel::Vr || now < s.poll_at {
             return false;
         }
         s.poll_at = now + POLL;
+        let i = s.vr_page;
         poll(&mut s, i)
     }));
-    Rc::new(p)
-}
-fn vr_rows() -> Vec<Row> {
-    vrs::use_game_language();
-    (1..=vrs::PAGES.len()).map(|i| Row::new(&format!("vr{i}"), &vrs::page_name(i)).go(move |l, _| holo::push(l, section_page(i)))).collect()
-}
-fn settings_page() -> PageRef {
-    let t = texts();
-    let mut p = Page::new(Some(label("UI-Labels-Settings", t.settings)), "SYS//SETTINGS", |_l| {
-        let t = texts();
-        let mut rows = pending_rows();
-        rows.push(Row { header: true, ..Row::new("hvr", t.vr) });
-        rows.extend(vr_rows());
-        rows.push(Row { header: true, ..Row::new("hgame", t.game) });
-        rows.extend(game_rows());
-        rows
-    });
     p.on_back = Some(Rc::new(|_| leave()));
     Rc::new(p)
 }
@@ -801,7 +915,11 @@ pub(super) fn root() -> PageRef {
             }),
             Row::new("new", &label("UI-ScriptExports-NewGame0", t.new)).go(|l, _| super::lobby_creation::open(l)),
             Row { disabled: newest.is_none(), ..Row::new("load", &label("UI-ScriptExports-LoadGame0", t.load)) }.go(|l, _| holo::push(l, load_page())),
-            Row::new("settings", &label("UI-Labels-Settings", t.settings)).go(|l, _| holo::push(l, settings_page())),
+            Row::new("settings", &label("UI-Labels-Settings", t.settings)).go(|l, _| {
+                if !holo::wide_window(l, settings_page()) {
+                    holo::push(l, settings_page());
+                }
+            }),
             Row::new("controls", &super::lobby_controls::title()).go(|l, _| holo::push(l, super::lobby_controls::page())),
             Row::new("quit", &label("UI-Labels-CloseGame", t.quit)).go(|l, _| holo::push(l, quit_page())),
         ];

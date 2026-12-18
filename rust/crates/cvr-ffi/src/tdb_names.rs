@@ -254,10 +254,13 @@ pub(crate) unsafe fn install(handle: PluginHandle, sdk: *const Sdk) -> bool {
     // the names the plugin builds ids from are kept whatever answers the rest: the port's own records are in no
     // shipped list, and another host never sees them (name_of is asked first, weapon.rs tdbid_name)
     red4ext_abi::tweakdbid::observe_names(observed);
+    // Always populate our internal Rust NAMES map from tweakdbstr.kark even when CET owns the RTTI hooks:
+    // direct Rust callers (optics.rs, hand_collision, weapon.rs) query name_of() without going through ToStringDEBUG.
+    let _ = std::thread::Builder::new().name("cvr-tdb-names".into()).spawn(load);
     if cet || taken {
         cvr_host::log!(
-            "[tweakdb] names left to {}: the plugin hooks neither ToStringDEBUG nor the TDBID derive (its own records' \
-             names kept)\n",
+            "[tweakdb] RTTI hooks left to {}: the plugin hooks neither ToStringDEBUG nor the TDBID derive (internal \
+             name table still loaded for Rust lookups)\n",
             if cet { "Cyber Engine Tweaks (installed)" } else { "another host (already hooked)" }
         );
         return false;
@@ -272,7 +275,6 @@ pub(crate) unsafe fn install(handle: PluginHandle, sdk: *const Sdk) -> bool {
     };
     let derive_ok = attach(TDBID_CTOR_DERIVE, derive as *mut c_void, &DERIVE_ORIGINAL);
     let to_string_ok = attach(TO_STRING_DEBUG, to_string_debug as *mut c_void, &TO_STRING_ORIGINAL);
-    let _ = std::thread::Builder::new().name("cvr-tdb-names".into()).spawn(load);
     cvr_host::log!("[tweakdb] names from Rust: derive hooked {derive_ok}, ToStringDEBUG hooked {to_string_ok}\n");
     derive_ok && to_string_ok
 }

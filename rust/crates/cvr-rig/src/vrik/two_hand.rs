@@ -169,6 +169,13 @@ static mut S_DL: V3 = [0.0; 3];
 static mut REF_HAVE: bool = false;
 /// VR Two-Hand "Steady Aim / Focus" rotational One-Euro filter (0.2 Hz / 0.02 / 1 Hz d-cutoff).
 static mut FOCUS_FILTER: OneEuroQuatFilter = OneEuroQuatFilter::new();
+static PERK_STEADY_AIM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Engage or release VR perk steady-aim smoothing (e.g. LT Focus / Sharpshooter) reusing the existing
+/// single `FOCUS_FILTER` One-Euro quaternion stabilizer so no second filter latency is ever stacked.
+pub fn set_perk_steady_aim(on: bool) {
+    PERK_STEADY_AIM.store(on, core::sync::atomic::Ordering::Relaxed);
+}
 // TwoHandRight's own clock and springs.
 static mut RIGHT_PREV_QPC: i64 = 0;
 static mut WEIGHT_X: f32 = 0.0;
@@ -735,9 +742,10 @@ fn store_support_near(dist: f32, radius: f32, weapon_class: i32) {
 #[inline]
 unsafe fn class_engage_radius() -> f32 {
     match CyberpunkVR_WeaponClass {
-        // Pistols/revolvers (1) and long guns (2..=4) both receive a generous 11 cm minimum capture
-        // radius so persisted `xr_two_hand_radius=0.060` never makes 2H gripping finicky.
-        1..=4 => CyberpunkVR_TwoHandRadius.max(0.11),
+        // Pistols/revolvers (1), long guns (2..=4), and 2H melee blades (5: Katana/Chainsword/Machete/Axe)
+        // all receive a generous 11 cm minimum capture radius so persisted `xr_two_hand_radius=0.060`
+        // never makes 2H gripping finicky.
+        1..=5 => CyberpunkVR_TwoHandRadius.max(0.11),
         _ => CyberpunkVR_TwoHandRadius,
     }
 }
@@ -1254,10 +1262,11 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
         }
     }
     // VR TWO-HAND FOCUS FILTER (`TwoHandedAimingFirearm::ApplyAiming`): holding the support hand's trigger while
-    // gripping the forend engages a tight 0.2 Hz derivative-filtered One-Euro stabilizer BEFORE visual recoil is added,
-    // decaying cleanly over 0.25 s on release so there is zero snap.
+    // gripping the forend (or active VR Focus perk on LT) engages the single 0.2 Hz derivative-filtered One-Euro
+    // stabilizer BEFORE visual recoil is added, decaying cleanly over 0.25 s on release so there is zero snap.
     {
-        let focus_active = CyberpunkVR_TwoHandActive != 0 && support_trigger_pressed() > 0.5;
+        let focus_active = (CyberpunkVR_TwoHandActive != 0 && support_trigger_pressed() > 0.5)
+            || PERK_STEADY_AIM.load(core::sync::atomic::Ordering::Relaxed);
         let q_out = FOCUS_FILTER.step(XrQuat { x: bone[0], y: bone[1], z: bone[2], w: bone[3] }, focus_active, dt);
         if FOCUS_FILTER.is_active() {
             bone = [q_out.x, q_out.y, q_out.z, q_out.w];
@@ -1276,13 +1285,20 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
         }
     }
     // A HELD GRIP ENDS WHERE THE HAND DOES: past the break radius for BreakMs, against the steered support point before
-    // the visual recoil.
+    // the visual recoil. While a 2H blade is actively impaled on our 6-DOF pierce rail (`blade_pose::preserves_combat`),
+    // widen the break threshold so leveraging/pulling hard on a deeply buried katana never drops the support-hand weld.
     {
         let mut away = false;
-        if CyberpunkVR_TwoHandActive != 0 && CyberpunkVR_TwoHandAim != 2 && CyberpunkVR_TwoHandBreakRadius > 0.0 {
+        let weapon_side = 1 - support;
+        let break_r = if super::blade_pose::preserves_combat(weapon_side) {
+            CyberpunkVR_TwoHandBreakRadius.max(0.85)
+        } else {
+            CyberpunkVR_TwoHandBreakRadius
+        };
+        if CyberpunkVR_TwoHandActive != 0 && CyberpunkVR_TwoHandAim != 2 && break_r > 0.0 {
             if let Some(la) = left_at {
                 let (dx, dy, dz) = (la[0] - sup[0], la[1] - sup[1], la[2] - sup[2]);
-                away = sqrt(dx * dx + dy * dy + dz * dz) > CyberpunkVR_TwoHandBreakRadius;
+                away = sqrt(dx * dx + dy * dy + dz * dz) > break_r;
             }
         }
         FAR_MS = if away { FAR_MS + dt * 1000.0 } else { 0.0 };
@@ -1340,10 +1356,11 @@ pub(crate) unsafe fn solve_weapon_hand_pose(target: *mut f32, controller_rot: *m
 pub(crate) unsafe fn left_firearm_drawn() -> bool {
     (1..=4).contains(&CyberpunkVR_WeaponClass) && cvr_anim_weapon_in_left_hand()
 }
-/// RebaseFirearmSupport: a confirmed firearm hold placed again on the weapon wrist the arm solver actually wrote (its
-/// collision adjustment and reach limit included); true unless the reload has claimed the support wrist.
+/// RebaseFirearmSupport: a confirmed 2H weapon hold (firearms 1..=4 AND 2H melee blades 5 such as Katana/Chainsword)
+/// placed again on the weapon wrist the arm solver actually wrote (its 6-DOF pierce rail hold, twist rotation,
+/// collision adjustment, and reach limit included); true unless the reload has claimed the support wrist.
 pub(crate) unsafe fn rebase_firearm_support(bone_buf: *mut u8, weapon_wrist: i32) -> bool {
-    if !SUP_VALID || CyberpunkVR_TwoHandActive == 0 || !(1..=4).contains(&CyberpunkVR_WeaponClass) || weapon_wrist < 0
+    if !SUP_VALID || CyberpunkVR_TwoHandActive == 0 || !(1..=5).contains(&CyberpunkVR_WeaponClass) || weapon_wrist < 0
         || weapon_wrist >= VRIK_FKCount()
     {
         return false;
@@ -1873,9 +1890,11 @@ mod hold_resolution_tests {
             assert_eq!(CAND[1], um_mag as i32);
             assert_eq!(CAND[2], um_fwd as i32);
 
-            // Pistol class (1) gets at least 0.11 m engage radius even when base radius is 0.06 m.
+            // Pistol class (1) and 2H melee class (5: Katana/Chainsword/Machete) both get at least 0.11 m engage radius.
             CyberpunkVR_TwoHandRadius = 0.06;
             CyberpunkVR_WeaponClass = 1;
+            assert!((class_engage_radius() - 0.11).abs() < 1e-5);
+            CyberpunkVR_WeaponClass = 5;
             assert!((class_engage_radius() - 0.11).abs() < 1e-5);
 
             HOLD_COUNT = 0;

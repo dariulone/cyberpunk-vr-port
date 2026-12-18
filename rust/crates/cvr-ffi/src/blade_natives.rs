@@ -365,13 +365,25 @@ pub(crate) struct Observation {
 pub(crate) fn visit_sweep_contacts(
     component: *mut c_void,
     ends: &[V3; 4],
+    visit: impl FnMut(&Observation),
+    observation: Option<(u64, WorldTransform)>,
+    end_grip: Option<(&V3, &mut bool)>,
+) -> i32 {
+    visit_sweep_contacts_padded(component, ends, visit, observation, end_grip, 0.0)
+}
+
+pub(crate) fn visit_sweep_contacts_padded(
+    component: *mut c_void,
+    ends: &[V3; 4],
     mut visit: impl FnMut(&Observation),
     observation: Option<(u64, WorldTransform)>,
     mut end_grip: Option<(&V3, &mut bool)>,
+    radius_pad: f32,
 ) -> i32 {
     if component.is_null() {
         return -1;
     }
+    let pad = radius_pad.clamp(0.0, 0.25);
     let mut missing = 0;
     visit_shapes(component, |item| {
         // a capsule (a person's shapes), else a box (a mech's): its centre and largest half extent, its first axis and
@@ -402,18 +414,20 @@ pub(crate) fn visit_sweep_contacts(
                 **occupied = match &obb {
                     Some((bc_, bax, h)) => {
                         let (g2, e2) = (in_box(&g, bc_, bax), in_box(&local[3], bc_, bax));
-                        bc::sweep_box(&g2, &e2, &g2, &e2, h).depth > 0.0
+                        let hp = [h[0] + pad, h[1] + pad, h[2] + pad];
+                        bc::sweep_box(&g2, &e2, &g2, &e2, &hp).depth > 0.0
                     }
-                    None => bc::sweep_capsule(&g, &local[3], &g, &local[3], &c, &ax, center[3], axis[3]).depth > 0.0,
+                    None => bc::sweep_capsule(&g, &local[3], &g, &local[3], &c, &ax, (center[3] + pad).min(1.0), axis[3]).depth > 0.0,
                 };
             }
         }
         let hit = match &obb {
             Some((bc_, bax, h)) => {
                 let b = local.map(|p| in_box(&p, bc_, bax));
-                bc::sweep_box(&b[0], &b[1], &b[2], &b[3], h)
+                let hp = [h[0] + pad, h[1] + pad, h[2] + pad];
+                bc::sweep_box(&b[0], &b[1], &b[2], &b[3], &hp)
             }
-            None => bc::sweep_capsule(&local[0], &local[1], &local[2], &local[3], &c, &ax, center[3], axis[3]),
+            None => bc::sweep_capsule(&local[0], &local[1], &local[2], &local[3], &c, &ax, (center[3] + pad).min(1.0), axis[3]),
         };
         if hit.depth > 0.0 {
             visit(&Observation {
@@ -536,9 +550,13 @@ pub(crate) fn obb_entries(component: *mut c_void, from: &V3, to: &V3) -> Vec<Str
     out
 }
 pub(crate) fn swept_contact(component: *mut c_void, ends: &[V3; 4], end_grip: Option<&V3>) -> V4 {
+    swept_contact_padded(component, ends, end_grip, 0.0)
+}
+
+pub(crate) fn swept_contact_padded(component: *mut c_void, ends: &[V3; 4], end_grip: Option<&V3>, radius_pad: f32) -> V4 {
     let mut result = [0f32; 4];
     let mut occupied = false;
-    let missing = visit_sweep_contacts(
+    let missing = visit_sweep_contacts_padded(
         component,
         ends,
         |obs| {
@@ -549,6 +567,7 @@ pub(crate) fn swept_contact(component: *mut c_void, ends: &[V3; 4], end_grip: Op
         },
         None,
         end_grip.map(|g| (g, &mut occupied)),
+        radius_pad,
     );
     if end_grip.is_some() && result[3] != 0.0 && missing == 0 && !occupied {
         result[3] = 2.0;

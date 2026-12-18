@@ -1,7 +1,9 @@
-//! BladeContactPose (main's src/Anim/BladeContactPose.cpp): the lodged or swept blade's pull on the weapon hand. The
-//! blade contact script publishes a model-space offset (VRBladePoseOffset, side and offset, w 1 to accept); the hand
-//! stop adds it to the weapon hand's target for 160 ms after, fading over the last 80, while a mantis blade (the
-//! selected cyberware kind 5) is out in that hand on foot and no menu is up.
+//! BladeContactPose + Unified 6-DOF BladeHold / PierceRail Servo:
+//! 1. Preserves legacy `VRBladePoseOffset` additive pull (<= 10.5 cm, 160 ms fade).
+//! 2. Adds per-hand 6-DOF compliant wrist hold (`set_hold` / `clear_hold`) for BOTH Blade Protocol
+//!    (`WallPlane`, `FleshPin`, `ImpactDrag`, `FreeDrag`) AND Goal 3 Bone-Local Virtual Penetration Rail
+//!    (`PierceRail`), with smooth 110 ms release blending, automatic staleness expiry, and `preserves_combat`
+//!    so `VRIK_SolveArm` never collapses combat elbow swivel into relaxed mode while piercing or climbing!
 use core::sync::atomic::{AtomicBool, Ordering::*};
 use red4ext_abi::stack::StackFrame;
 use std::sync::Mutex;
@@ -22,9 +24,335 @@ const NONE: Pose = Pose { delta: [0.0; 3], at: 0, side: -1 };
 static PUBLISHED: Mutex<Pose> = Mutex::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Per-hand 6-DOF compliant wrist hold (model space) with smooth release fade.
+#[derive(Clone, Copy)]
+struct HoldSlot {
+    active: bool,
+    target_model: [f32; 3],
+    rot_model: [f32; 4],
+    has_rot: bool,
+    /// When true, `rot_model` is a relative model-space DELTA rotation composed onto `raw_r`
+    /// (`out_r = nlerp(raw_r, qmul(rot_model, raw_r), rot_blend)`), preserving calibrated wrist bone basis!
+    delta_rot: bool,
+    /// Compliance blend `0..=1`: `1.0` = pinned to `target_model`, `0.55..0.65` = compliant flesh drag.
+    pos_blend: f32,
+    rot_blend: f32,
+    preserve_combat: bool,
+    expires_ms: u64,
+    /// Smooth entry blend ramp (prevents frame-1 wrist snap on impact).
+    entered_ms: u64,
+    /// Smooth release fade-out when cleared (prevents snapping back to controller in 1 frame).
+    releasing: bool,
+    release_start_ms: u64,
+    release_dur_ms: u64,
+    last_pos: [f32; 3],
+    last_rot: [f32; 4],
+}
+
+const HOLD_NONE: HoldSlot = HoldSlot {
+    active: false,
+    target_model: [0.0; 3],
+    rot_model: [0.0, 0.0, 0.0, 1.0],
+    has_rot: false,
+    delta_rot: false,
+    pos_blend: 0.0,
+    rot_blend: 0.0,
+    preserve_combat: false,
+    expires_ms: 0,
+    entered_ms: 0,
+    releasing: false,
+    release_start_ms: 0,
+    release_dur_ms: 110,
+    last_pos: [0.0; 3],
+    last_rot: [0.0, 0.0, 0.0, 1.0],
+};
+
+static HOLDS: Mutex<[HoldSlot; 2]> = Mutex::new([HOLD_NONE; 2]);
+static HOLD_ACTIVE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static HOLD_COMBAT: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
 fn tick_ms() -> u64 {
     // SAFETY: a plain OS call.
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+fn finite3(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite() && (v[0].abs() + v[1].abs() + v[2].abs()) < 10.0
+}
+
+fn qmul_xyzw(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let mut o = [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ];
+    let n = (o[0] * o[0] + o[1] * o[1] + o[2] * o[2] + o[3] * o[3]).sqrt();
+    if n > 1e-6 {
+        for c in &mut o {
+            *c /= n;
+        }
+    } else {
+        o = [0.0, 0.0, 0.0, 1.0];
+    }
+    o
+}
+
+fn nlerp_quat(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let s = if dot < 0.0 { -1.0 } else { 1.0 };
+    let mut out = [
+        a[0] + (b[0] * s - a[0]) * t,
+        a[1] + (b[1] * s - a[1]) * t,
+        a[2] + (b[2] * s - a[2]) * t,
+        a[3] + (b[3] * s - a[3]) * t,
+    ];
+    let n = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
+    if n > 1e-6 {
+        for c in &mut out {
+            *c /= n;
+        }
+    } else {
+        out = [0.0, 0.0, 0.0, 1.0];
+    }
+    out
+}
+
+/// Smooth C1 entry ramp (`0.35 -> 1.00` over `35 ms`) so frame-1 blade-pierce holds seat cleanly without an arm pop.
+pub fn entry_ramp_factor(elapsed_ms: u64) -> f32 {
+    const RAMP_MS: f32 = 35.0;
+    let u = (elapsed_ms as f32 / RAMP_MS).clamp(0.0, 1.0);
+    let smooth = u * u * (3.0 - 2.0 * u);
+    0.35 + 0.65 * smooth
+}
+
+/// Set a per-hand 6-DOF compliant model-space wrist hold (auto-expires after `ttl_ms`).
+#[allow(clippy::too_many_arguments)]
+pub fn set_hold(
+    side: usize,
+    target_model: [f32; 3],
+    rot_model: Option<[f32; 4]>,
+    pos_blend: f32,
+    rot_blend: f32,
+    preserve_combat: bool,
+    ttl_ms: u64,
+) {
+    if side >= 2 || !finite3(target_model) {
+        return;
+    }
+    let now = tick_ms();
+    let (has_rot, rq) = match rot_model {
+        Some(q) if q[0].is_finite() && q[1].is_finite() && q[2].is_finite() && q[3].is_finite() => {
+            let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+            if n > 0.1 {
+                (true, [q[0] / n, q[1] / n, q[2] / n, q[3] / n])
+            } else {
+                (false, [0.0, 0.0, 0.0, 1.0])
+            }
+        }
+        _ => (false, [0.0, 0.0, 0.0, 1.0]),
+    };
+    let mut g = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut g[side];
+    if !slot.active {
+        slot.entered_ms = now;
+    }
+    slot.active = true;
+    slot.target_model = target_model;
+    slot.rot_model = rq;
+    slot.has_rot = has_rot;
+    slot.delta_rot = false;
+    slot.pos_blend = pos_blend.clamp(0.0, 1.0);
+    slot.rot_blend = rot_blend.clamp(0.0, 1.0);
+    slot.preserve_combat = preserve_combat;
+    slot.expires_ms = now.saturating_add(ttl_ms.clamp(40, 500));
+    slot.releasing = false;
+    slot.last_pos = target_model;
+    slot.last_rot = rq;
+    HOLD_ACTIVE[side].store(true, Release);
+    HOLD_COMBAT[side].store(preserve_combat, Release);
+}
+
+/// Set a per-hand 6-DOF compliant wrist hold from WORLD-space target position + optional WORLD-space
+/// DELTA rotation (`delta_rot_world`), preserving 100% of VRIK's calibrated wrist bone orientation
+/// when the blade is inside the angular wiggle cone while physically resisting prying/twisting outside!
+#[allow(clippy::too_many_arguments)]
+pub fn set_hold_world_delta_rot(
+    side: usize,
+    target_world: [f32; 3],
+    delta_rot_world: Option<[f32; 4]>,
+    pos_blend: f32,
+    rot_blend: f32,
+    preserve_combat: bool,
+    ttl_ms: u64,
+) {
+    if side >= 2 {
+        return;
+    }
+    // SAFETY: reads the exact view/cam frame pair published for VRHandStop / VRWorldToModel.
+    let Some(target_model) = (unsafe { super::hand_body::world_to_model_pos(target_world) }) else {
+        return;
+    };
+    if !finite3(target_model) {
+        return;
+    }
+    let delta_model = delta_rot_world.and_then(|dq| {
+        if dq.iter().all(|v| v.is_finite()) {
+            unsafe { super::hand_body::world_delta_to_model_rot(dq) }
+        } else {
+            None
+        }
+    });
+    let (has_rot, rq) = match delta_model {
+        Some(q) => (true, q),
+        None => (false, [0.0, 0.0, 0.0, 1.0]),
+    };
+    let now = tick_ms();
+    let mut g = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut g[side];
+    if !slot.active {
+        slot.entered_ms = now;
+    }
+    slot.active = true;
+    slot.target_model = target_model;
+    slot.rot_model = rq;
+    slot.has_rot = has_rot;
+    slot.delta_rot = true;
+    slot.pos_blend = pos_blend.clamp(0.0, 1.0);
+    slot.rot_blend = rot_blend.clamp(0.0, 1.0);
+    slot.preserve_combat = preserve_combat;
+    slot.expires_ms = now.saturating_add(ttl_ms.clamp(40, 500));
+    slot.releasing = false;
+    slot.last_pos = target_model;
+    slot.last_rot = rq;
+    HOLD_ACTIVE[side].store(true, Release);
+    HOLD_COMBAT[side].store(preserve_combat, Release);
+}
+
+/// Set a per-hand 6-DOF compliant wrist hold from WORLD-space coordinates `(target_world, rot_world)`,
+/// converting cleanly into exact `VRIK_ApplyHandStop` model space via `hand_body::world_to_model_pos`!
+#[allow(clippy::too_many_arguments)]
+pub fn set_hold_world(
+    side: usize,
+    target_world: [f32; 3],
+    rot_world: Option<[f32; 4]>,
+    pos_blend: f32,
+    rot_blend: f32,
+    preserve_combat: bool,
+    ttl_ms: u64,
+) {
+    // SAFETY: reads the exact view/cam frame pair published for VRHandStop / VRWorldToModel.
+    let Some(target_model) = (unsafe { super::hand_body::world_to_model_pos(target_world) }) else {
+        return;
+    };
+    let rot_model = rot_world.and_then(|rw| unsafe { super::hand_body::world_to_model_rot(rw) });
+    set_hold(side, target_model, rot_model, pos_blend, rot_blend, preserve_combat, ttl_ms);
+}
+
+/// Release a hand's 6-DOF hold with a smooth fade-out (`fade_ms`, e.g. 110 ms) back to 1:1 controller tracking.
+pub fn clear_hold(side: usize, fade_ms: u64) {
+    if side >= 2 {
+        return;
+    }
+    let now = tick_ms();
+    let mut g = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut g[side];
+    if slot.active && fade_ms > 0 {
+        slot.active = false;
+        slot.releasing = true;
+        slot.release_start_ms = now;
+        slot.release_dur_ms = fade_ms.clamp(20, 260);
+        HOLD_COMBAT[side].store(false, Release);
+    } else {
+        *slot = HOLD_NONE;
+        HOLD_ACTIVE[side].store(false, Release);
+        HOLD_COMBAT[side].store(false, Release);
+    }
+}
+
+/// Hard-clear both hands immediately (used on detach / scene change / menu).
+pub fn clear_all_holds() {
+    let mut g = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    *g = [HOLD_NONE; 2];
+    for s in 0..2 {
+        HOLD_ACTIVE[s].store(false, Release);
+        HOLD_COMBAT[s].store(false, Release);
+    }
+}
+
+/// True while a combat `BladeHold` / `PierceRail` is active on `side` (keeps combat elbow swivel alive in `arm.rs`).
+pub fn preserves_combat(side: usize) -> bool {
+    side < 2 && HOLD_COMBAT[side].load(Acquire)
+}
+
+/// Apply active 6-DOF compliant `BladeHold` / `PierceRail` onto `(target, handRot)` in `VRIK_ApplyHandStop`.
+/// Returns `true` when this hold owns the wrist (suppressing competing PhysHands world bounce).
+pub unsafe fn apply_hold(side: i32, target: *mut f32, hand_rot: *mut f32) -> bool {
+    if !(0..=1).contains(&side) || target.is_null() {
+        return false;
+    }
+    let s = side as usize;
+    if !HOLD_ACTIVE[s].load(Acquire) {
+        return false;
+    }
+    if g_isInVehicle || g_menuModeValue != 0 {
+        clear_hold(s, 0);
+        return false;
+    }
+    let now = tick_ms();
+    let mut g = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut g[s];
+    if slot.active && now > slot.expires_ms {
+        slot.active = false;
+        slot.releasing = true;
+        slot.release_start_ms = now;
+        slot.release_dur_ms = 110;
+        HOLD_COMBAT[s].store(false, Release);
+    }
+    let (pos_w, rot_w, hold_p, hold_r, has_r, is_delta_r, owns) = if slot.active {
+        let ramp = entry_ramp_factor(now.saturating_sub(slot.entered_ms));
+        (slot.pos_blend * ramp, slot.rot_blend * ramp, slot.target_model, slot.rot_model, slot.has_rot, slot.delta_rot, slot.pos_blend >= 0.45)
+    } else if slot.releasing {
+        let elapsed = now.saturating_sub(slot.release_start_ms);
+        if elapsed >= slot.release_dur_ms {
+            *slot = HOLD_NONE;
+            HOLD_ACTIVE[s].store(false, Release);
+            HOLD_COMBAT[s].store(false, Release);
+            return false;
+        }
+        let u = 1.0 - (elapsed as f32 / slot.release_dur_ms as f32);
+        let smooth = u * u * (3.0 - 2.0 * u);
+        (slot.pos_blend * smooth, slot.rot_blend * smooth, slot.last_pos, slot.last_rot, slot.has_rot, slot.delta_rot, false)
+    } else {
+        HOLD_ACTIVE[s].store(false, Release);
+        HOLD_COMBAT[s].store(false, Release);
+        return false;
+    };
+    let raw_p = [*target, *target.add(1), *target.add(2)];
+    let out_p = [
+        raw_p[0] + (hold_p[0] - raw_p[0]) * pos_w,
+        raw_p[1] + (hold_p[1] - raw_p[1]) * pos_w,
+        raw_p[2] + (hold_p[2] - raw_p[2]) * pos_w,
+    ];
+    if finite3(out_p) {
+        *target = out_p[0];
+        *target.add(1) = out_p[1];
+        *target.add(2) = out_p[2];
+        slot.last_pos = out_p;
+    }
+    if has_r && !hand_rot.is_null() && rot_w > 1e-3 {
+        let raw_r = [*hand_rot, *hand_rot.add(1), *hand_rot.add(2), *hand_rot.add(3)];
+        let target_r = if is_delta_r { qmul_xyzw(hold_r, raw_r) } else { hold_r };
+        let out_r = nlerp_quat(raw_r, target_r, rot_w);
+        *hand_rot = out_r[0];
+        *hand_rot.add(1) = out_r[1];
+        *hand_rot.add(2) = out_r[2];
+        *hand_rot.add(3) = out_r[3];
+        if !is_delta_r {
+            slot.last_rot = out_r;
+        }
+    }
+    owns
 }
 
 /// VRBladePoseOffset(side, modelOffset) -> Bool: the blade's pull on that hand (model space, at most 10.5 cm), w > 0.5
@@ -73,5 +401,42 @@ pub unsafe fn apply_pose(side: i32, target: *mut f32) {
     let fade = 1.0f32.min((160 - age) as f32 / 80.0);
     for i in 0..3 {
         *target.add(i) += p.delta[i] * fade;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_rot_identity_preserves_calibrated_wrist_quat_exactly() {
+        let wrist = [0.25, -0.5, 0.35, 0.75332596];
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let applied = qmul_xyzw(id, wrist);
+        let blended = nlerp_quat(wrist, applied, 0.65);
+        for i in 0..4 {
+            assert!((blended[i] - wrist[i]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn delta_rot_applies_controlled_rotation_blend() {
+        let raw = [0.0, 0.0, 0.0, 1.0];
+        // 30 deg around Z
+        let half = (30.0f32).to_radians() * 0.5;
+        let dq = [0.0, 0.0, half.sin(), half.cos()];
+        let target = qmul_xyzw(dq, raw);
+        let half_blend = nlerp_quat(raw, target, 0.5);
+        // Should be ~15 deg around Z
+        let ang = 2.0 * half_blend[2].atan2(half_blend[3]).to_degrees();
+        assert!((ang - 15.0).abs() < 0.25, "expected ~15 deg, got {ang}");
+    }
+
+    #[test]
+    fn entry_ramp_factor_smoothly_eases_without_frame1_snap() {
+        assert!((entry_ramp_factor(0) - 0.35).abs() < 1e-4);
+        assert!(entry_ramp_factor(17) > 0.60 && entry_ramp_factor(17) < 0.75);
+        assert!((entry_ramp_factor(35) - 1.0).abs() < 1e-4);
+        assert!((entry_ramp_factor(120) - 1.0).abs() < 1e-4);
     }
 }

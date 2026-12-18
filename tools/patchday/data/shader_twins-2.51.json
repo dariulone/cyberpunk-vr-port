@@ -26,6 +26,14 @@
     "stereo_merge"
    ]
   },
+  "02cf02edff5b627f": {
+   "cache": "staticshader_final.cache",
+   "size": 358064,
+   "digest": "6b9aa19ec8a033745a66112da304b795",
+   "folders": [
+    "stereo_rt"
+   ]
+  },
   "02dc50263fbbecea": {
    "cache": "shader_final.cache",
    "size": 37171,
@@ -265,6 +273,14 @@
     "stereo_merge"
    ]
   },
+  "106c10f9211639f7": {
+   "cache": "staticshader_final.cache",
+   "size": 103480,
+   "digest": "ed42bd45b1928ec178bd9647032c6ca7",
+   "folders": [
+    "stereo_rt"
+   ]
+  },
   "106f7eabf46d2ee7": {
    "cache": "staticshader_final.cache",
    "size": 11644,
@@ -273,12 +289,28 @@
     "stereo_particle_lighting"
    ]
   },
+  "10c7179c03ed9f53": {
+   "cache": "staticshader_final.cache",
+   "size": 173616,
+   "digest": "bda98cf65658f07a06d74f9786b99dd9",
+   "folders": [
+    "stereo_rt"
+   ]
+  },
   "10c9e3cd6d021221": {
    "cache": "shader_final.cache",
    "size": 33294,
    "digest": "90ef6cd777d818a573fa1d970ee8e78c",
    "folders": [
     "stereo_merge"
+   ]
+  },
+  "10cd68c86b5af2a9": {
+   "cache": "staticshader_final.cache",
+   "size": 622012,
+   "digest": "bdbd167b11f2084f399f00b08a329fdd",
+   "folders": [
+    "stereo_rt"
    ]
   },
   "10fb62a811065e77": {
@@ -2003,6 +2035,14 @@
     "stereo_merge"
    ]
   },
+  "6600bf7e1ea1e2ba": {
+   "cache": "staticshader_final.cache",
+   "size": 110232,
+   "digest": "ce8d4c9855a871bac7aa2d029b7685ab",
+   "folders": [
+    "stereo_rt"
+   ]
+  },
   "660515567a9f6497": {
    "cache": "shader_final.cache",
    "size": 4167,
@@ -3392,6 +3432,14 @@
     "stereo_merge"
    ]
   },
+  "aaef94fc83c8cc9b": {
+   "cache": "staticshader_final.cache",
+   "size": 629412,
+   "digest": "f34f0b7ddd22305291db08985f8431a2",
+   "folders": [
+    "stereo_rt"
+   ]
+  },
   "ab3dd89e2d87b0c6": {
    "cache": "shader_final.cache",
    "size": 7013,
@@ -3745,6 +3793,14 @@
     "asym_particles"
    ]
   },
+  "bd14339c4de5fc37": {
+   "cache": "staticshader_final.cache",
+   "size": 365452,
+   "digest": "212c2c6f479b40d0a2f05b2998c798ba",
+   "folders": [
+    "stereo_rt"
+   ]
+  },
   "bd244a4f6c553a6d": {
    "cache": "staticshader_final.cache",
    "size": 5760,
@@ -3863,6 +3919,14 @@
    "cache": "staticshader_final.cache",
    "size": 101304,
    "digest": "119e7364bb92a8713344e99e571689db",
+   "folders": [
+    "stereo_rt"
+   ]
+  },
+  "c2a6354090b3520e": {
+   "cache": "staticshader_final.cache",
+   "size": 75016,
+   "digest": "7c078171a4ac32e6b32abd0b23b47d1a",
    "folders": [
     "stereo_rt"
    ]
@@ -4381,6 +4445,14 @@
    "digest": "bc7893420a20d7c1fc59583543afb11f",
    "folders": [
     "stereo_merge"
+   ]
+  },
+  "daaa30290bfe1178": {
+   "cache": "staticshader_final.cache",
+   "size": 289984,
+   "digest": "20ef17dd75c51420ebaa390d08ee46fe",
+   "folders": [
+    "stereo_rt"
    ]
   },
   "dace8dd8f6b9029b": {
@@ -4932,6 +5004,14 @@
    "digest": "0d5cfeae35aa7a3184fcc32002e18e72",
    "folders": [
     "asym_particles"
+   ]
+  },
+  "f387b0dca60b2195": {
+   "cache": "staticshader_final.cache",
+   "size": 314184,
+   "digest": "4cbcc7abc44010c5a8c7bae182af7525",
+   "folders": [
+    "stereo_rt"
    ]
   },
   "f4f0669e1f30c564": {

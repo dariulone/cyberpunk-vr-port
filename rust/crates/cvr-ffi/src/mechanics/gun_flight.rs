@@ -420,7 +420,7 @@ fn hand_slot(side: usize) -> &'static str {
     }
 }
 fn draw_side() -> usize {
-    if native::<bool>("VRLeftHanded", &[]) == Some(true) {
+    if super::is_left_handed() {
         0
     } else {
         1
@@ -736,13 +736,23 @@ fn note_shape(s: &mut State, weapon: &Handle, key: u64) {
         _ => false,
     };
     if due && still {
-        if let Some(sh) = shape_of(weapon) {
+        if let Some(sh) = shape_of_nonblocking(weapon) {
             s.shape = Some((key, s.t, sh));
         }
     }
 }
+fn shape_of_nonblocking(weapon: &Handle) -> Option<ShapeOf> {
+    let compound = match super::loose_hands::exact_shape_without_nonblocking(weapon, None) {
+        super::loose_hands::ExactShapePoll::Pending => return None,
+        super::loose_hands::ExactShapePoll::Ready(c) => c,
+    };
+    shape_from_compound(weapon, compound)
+}
 fn shape_of(weapon: &Handle) -> Option<ShapeOf> {
-    if let Some(c) = exact_shape(weapon) {
+    shape_from_compound(weapon, exact_shape(weapon))
+}
+fn shape_from_compound(weapon: &Handle, compound: Option<cvr_physhands::part_shape::Compound>) -> Option<ShapeOf> {
+    if let Some(c) = compound {
         if let (Some((shape, com)), Some((vol, ..)), Some((_, family))) = (Shape::from_compound(&c, 0.004), c.mass(), super::hand_collision::weapon_parts(weapon)) {
             let mass = (vol * SOLID_DENSITY).clamp(MASS_MIN, MASS_MAX);
             return Some((shape, com, family, mass, Some(c)));
@@ -2271,6 +2281,29 @@ fn update(s: &mut State, dt: f64) -> R<()> {
         edges[side] = true;
     }
     let ds = draw_side();
+    if s.flight.is_some()
+        && (cvr_rig::vrik::xinput::BLACKWALL_FORCE_ACTIVE.load(Relaxed)
+            || s.flight.as_ref().is_some_and(|f| super::weapon::is_blackwall_force_item_id(f.item[0])))
+    {
+        if let Some(mut f) = s.flight.take() {
+            if let Phase::Slide { side } = f.phase {
+                unpin(&mut f, side);
+            }
+            if f.visual.take().is_some() {
+                super::holster::abort_flight(&f.item);
+            }
+            let fw = f.weapon.lock();
+            if !fw.is_null() {
+                give_back(&fw, &pl, f.hold);
+            }
+            release_flags();
+            s.samples.clear();
+            clear_hand_motions(s);
+            s.armed = false;
+            log!("[GunFlight] cancelled flight while BlackwallForce is active ({})\n", f.family);
+        }
+        return Ok(());
+    }
     if s.flight.is_some() {
         let phase = s.flight.as_ref().map(|f| f.phase);
         match phase {
@@ -2609,6 +2642,12 @@ fn may_let_go(pl: &Handle, weapon: &Handle, side: usize) -> bool {
 fn let_go_refused(pl: &Handle, weapon: &Handle, side: usize) -> Option<&'static str> {
     if m::<bool>(weapon, "IsMelee", &[]).unwrap_or(true) {
         return Some("a melee weapon");
+    }
+    if cvr_rig::vrik::xinput::BLACKWALL_FORCE_ACTIVE.load(Relaxed) || super::weapon::is_blackwall_force_weapon(weapon) {
+        return Some("BlackwallForce");
+    }
+    if super::blade::has_effect_tag(pl, "FirearmsNoUnequipNoSwitch") || super::blade::has_effect_tag(pl, "FirearmsNoUnequip") {
+        return Some("FirearmsNoUnequip restriction");
     }
     // not in a vehicle, nor while a scene plays the body
     if shared(31) > 0.5 || native::<bool>("VRSceneOwnsBody", &[]) == Some(true) {

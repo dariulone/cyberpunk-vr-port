@@ -1850,22 +1850,33 @@ fn emit(which: usize, context: usize, record: usize, stream: *mut VertexStream) 
         let marker = primitive_marker(record);
         let encoded = encode_depth(marker.depth);
         // Pixel-snapped geometry, once lifted into the world, steps against it while the head moves.
-        // 2.51 inlined sub_14028A6D0 into sub_140AF5F80 (quad), reading snap directly from [rdx+0x11C].
+        // 2.51 inlined sub_14028A6D0 (quad_snap) into sub_140AF5F80 (quad), reading a 3-state byte at [rdx+0x11C]:
+        //   0 = static atlas (no V-flip, no pixel-snap)
+        //   1 = dynamic texture (V-flip 1-v at 0x140AF6141, no pixel-snap)
+        //   2 = cached/composite RT (V-flip 1-v at 0x140AF6141, geom[+0x14C]=1.0 at 0x140AF6175, pixel-snap at 0x140AF6713)
+        // Zeroing [rdx+0x11C] to 0 also disabled the V-flip, flipping cached enemy/police/skull mappins upside down.
+        // Stepping 2 -> 1 suppresses ONLY the `cmp sil, 2` pixel-snap while keeping the V-flip intact, and restores
+        // `geom[+0x14C] = 1.0f` when the textured path ran.
+        let offscreen = tls(|t| t.offscreen_pass.get()) != 0;
         let unsnap = encoded != 0.0
+            && !offscreen
             && can_lift(&marker.source)
             && relaxed(&CyberpunkVR_WorldMarkerUnsnap) != 0;
         let previous_unsnap = tls(|t| t.unsnap_vertices.replace(unsnap));
-        let mut restore_snap = None;
-        if which == QUAD && unsnap && record != 0 {
-            let cur = at::<u8>(record, 0x11C);
-            if cur != 0 {
-                *at_mut::<u8>(record, 0x11C) = 0;
-                restore_snap = Some(cur);
-            }
+        let mut demoted_snap = false;
+        if which == QUAD && unsnap && record != 0 && at::<u8>(record, 0x11C) == 2 {
+            *at_mut::<u8>(record, 0x11C) = 1;
+            demoted_snap = true;
         }
         original::<EmitFn>(which)(context, record, stream);
-        if let Some(prev) = restore_snap {
-            *at_mut::<u8>(record, 0x11C) = prev;
+        if demoted_snap {
+            *at_mut::<u8>(record, 0x11C) = 2;
+            if stream.count > before && stream.geometry != 0 && at::<usize>(record, 0xD0) != 0 {
+                let rc_ptr = at::<usize>(record, 0xD8);
+                if rc_ptr != 0 && at::<u32>(rc_ptr, 0) != 0 {
+                    *at_mut::<f32>(stream.geometry, 0x14C) = 1.0;
+                }
+            }
         }
         tls(|t| t.unsnap_vertices.set(previous_unsnap));
         if encoded == 0.0
@@ -1875,7 +1886,6 @@ fn emit(which: usize, context: usize, record: usize, stream: *mut VertexStream) 
         {
             return;
         }
-        let offscreen = tls(|t| t.offscreen_pass.get()) != 0;
         let watched = WATCH_EMIT_WIDGET.load(Ordering::Relaxed);
         if watched != 0 && marker.root == watched && !offscreen && before < stream.count {
             let first = stream.vertices.add(before as usize * VERTEX) as *const f32;
@@ -2588,6 +2598,30 @@ fn register_projection(widget: &Handle, projection: &Handle) {
             widget, None, false, false, false, false, None, None, false, false,
         );
     }
+}
+
+/// Direct Rust anchor registration for `cvr-ffi` world indicators (zero script VM overhead).
+pub fn anchor_widget(widget: &Handle, world: [f32; 4]) {
+    register_widget(widget, &world);
+}
+
+/// Direct Rust projection of a world point onto the UI screen (`[-1, 1]`, `w = 1` if valid).
+pub fn screen_point(world: [f32; 4]) -> [f32; 4] {
+    let source = current_ui_source();
+    if !source.valid() {
+        return [0.0; 4];
+    }
+    let point = [world[0], world[1], world[2]];
+    let anchor = anchor_of(&source, &point);
+    if !anchor.valid {
+        return [0.0; 4];
+    }
+    [
+        2.0 * anchor.canvas[0] / source.width - 1.0,
+        2.0 * anchor.canvas[1] / source.height - 1.0,
+        source_depth(&source, &point),
+        1.0,
+    ]
 }
 
 /// VRWorldMarkerAnchor(widget, world): script-owned world indicators use the same paint/vertex path as mappins.

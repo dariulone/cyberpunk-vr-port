@@ -92,6 +92,8 @@ pub struct SlotMeta {
     pub busy: bool,
     /// For eye-1 eviction: whether this serial is still tracked by an eye-0 slot.
     pub paired: bool,
+    /// True if this slot's capture timestamp is older than the freshness budget for buffered playback.
+    pub stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,10 +101,18 @@ pub enum TakeChoice {
     Direct(usize),
     Previous(usize),
     Buffered(usize),
+    /// Second+ consecutive 1-frame buffered pick: present this consecutive real frame directly (priming
+    /// generator history without a synthetic midpoint) so the next display cycle immediately consumes
+    /// `newest` with zero PairGap and zero persistent +1-game-frame lag.
+    BufferedCatchUp(usize),
     Wait,
 }
 
 /// Choose which slot `take()` submits from the capture ring.
+/// `buffered_streak` is the number of consecutive prior takes that used `Buffered`; once it reaches
+/// `max_buffered_streak` (> 0), a strict adjacent buffered candidate is returned as `BufferedCatchUp`
+/// so steady-state lag never sticks at +1 game frame indefinitely.
+#[allow(clippy::too_many_arguments)]
 pub fn pick_take_slot(
     metas: &[SlotMeta],
     origin: u64,
@@ -110,6 +120,8 @@ pub fn pick_take_slot(
     finished_only: bool,
     finished_buffer: bool,
     completed: Option<u64>,
+    buffered_streak: u32,
+    max_buffered_streak: u32,
 ) -> TakeChoice {
     let valid = |m: &SlotMeta| m.ready && m.serial != 0 && (m.origin == origin || m.origin == 0);
     let mut newest: Option<(usize, u64)> = None;
@@ -121,7 +133,39 @@ pub fn pick_take_slot(
     let Some((newest_idx, newest_serial)) = newest else {
         return TakeChoice::Wait;
     };
+    let pick_strict_buffered = |require_completed: Option<u64>| -> Option<TakeChoice> {
+        if !finished_buffer || last == 0 {
+            return None;
+        }
+        // Only buffer a strictly consecutive 1-frame-behind candidate:
+        //   candidate.serial == last + 1  (actually prevents a PairGap against `last`)
+        //   newest_serial == candidate.serial + 1  (mathematically caps lag at 1 game frame)
+        //   !candidate.stale  (rejects captures older than the freshness budget)
+        let target_serial = last.checked_add(1)?;
+        if newest_serial != target_serial.checked_add(1)? {
+            return None;
+        }
+        let idx = metas.iter().enumerate().find_map(|(i, m)| {
+            if valid(m)
+                && !m.stale
+                && m.serial == target_serial
+                && require_completed.is_none_or(|g| g >= m.capture_fence)
+            {
+                Some(i)
+            } else {
+                None
+            }
+        })?;
+        if max_buffered_streak > 0 && buffered_streak >= max_buffered_streak {
+            Some(TakeChoice::BufferedCatchUp(idx))
+        } else {
+            Some(TakeChoice::Buffered(idx))
+        }
+    };
     if !finished_only {
+        if let Some(choice) = pick_strict_buffered(None) {
+            return choice;
+        }
         return TakeChoice::Direct(newest_idx);
     }
     let Some(completed) = completed else {
@@ -148,21 +192,8 @@ pub fn pick_take_slot(
             None => TakeChoice::Wait,
         };
     }
-    if finished_buffer {
-        let mut buffered: Option<(usize, u64)> = None;
-        for (i, m) in metas.iter().enumerate() {
-            if valid(m)
-                && m.serial > last
-                && m.serial < newest_serial
-                && completed >= m.capture_fence
-                && buffered.is_none_or(|(_, s)| m.serial > s)
-            {
-                buffered = Some((i, m.serial));
-            }
-        }
-        if let Some((idx, _)) = buffered {
-            return TakeChoice::Buffered(idx);
-        }
+    if let Some(choice) = pick_strict_buffered(Some(completed)) {
+        return choice;
     }
     TakeChoice::Direct(newest_idx)
 }
@@ -275,6 +306,7 @@ mod tests {
             ready: serial != 0,
             busy: false,
             paired: true,
+            stale: false,
         }
     }
 
@@ -339,8 +371,11 @@ mod tests {
                     .map(|&(_, f)| f)
                     .max()
                     .unwrap_or(0);
-                match pick_take_slot(&ring, 1, last_submitted, true, false, Some(completed)) {
-                    TakeChoice::Direct(i) | TakeChoice::Previous(i) | TakeChoice::Buffered(i) => {
+                match pick_take_slot(&ring, 1, last_submitted, true, false, Some(completed), 0, 1) {
+                    TakeChoice::Direct(i)
+                    | TakeChoice::Previous(i)
+                    | TakeChoice::Buffered(i)
+                    | TakeChoice::BufferedCatchUp(i) => {
                         let s = ring[i].serial;
                         if s > last_submitted {
                             last_submitted = s;
@@ -369,10 +404,11 @@ mod tests {
         ring[1] = slot(11, 11);
         ring[2] = slot(12, 12);
         ring[3] = slot(13, 13);
-        assert_eq!(pick_take_slot(&ring, 1, 9, true, false, Some(11)), TakeChoice::Previous(1));
-        assert_eq!(pick_take_slot(&ring, 1, 11, true, false, Some(11)), TakeChoice::Wait);
-        assert_eq!(pick_take_slot(&ring, 1, 11, true, false, Some(13)), TakeChoice::Direct(3));
-        assert_eq!(pick_take_slot(&ring, 1, 11, true, true, Some(13)), TakeChoice::Buffered(2));
+        assert_eq!(pick_take_slot(&ring, 1, 9, true, false, Some(11), 0, 1), TakeChoice::Previous(1));
+        assert_eq!(pick_take_slot(&ring, 1, 11, true, false, Some(11), 0, 1), TakeChoice::Wait);
+        assert_eq!(pick_take_slot(&ring, 1, 11, true, false, Some(13), 0, 1), TakeChoice::Direct(3));
+        assert_eq!(pick_take_slot(&ring, 1, 11, true, true, Some(13), 0, 1), TakeChoice::Buffered(2));
+        assert_eq!(pick_take_slot(&ring, 1, 11, true, true, Some(13), 1, 1), TakeChoice::BufferedCatchUp(2));
     }
 
     #[test]
@@ -386,5 +422,120 @@ mod tests {
         assert_eq!(pick_evict_slot(&ring, 1, 10, true, Some(11), 4), Some(0));
         ring[0].busy = true;
         assert_eq!(pick_evict_slot(&ring, 1, 10, true, Some(11), 4), Some(2));
+    }
+
+    #[test]
+    fn strict_buffered_enforces_adjacency_freshness_and_recovers_from_persistent_lag() {
+        let mut ring = [SlotMeta::default(); CAPTURE_SLOTS];
+        ring[0] = slot(50, 50);
+        ring[1] = slot(51, 51);
+        // Normal steady 45 Hz: only one new frame (51) -> Direct(51), zero extra latency.
+        assert_eq!(pick_take_slot(&ring, 1, 50, false, true, Some(50), 0, 1), TakeChoice::Direct(1));
+
+        // 51 arrived during PendingReal(50) and 52 arrived before next selection -> Buffered(51), no PairGap!
+        ring[2] = slot(52, 52);
+        assert_eq!(pick_take_slot(&ring, 1, 50, false, true, Some(50), 0, 1), TakeChoice::Buffered(1));
+
+        // Second consecutive buffered selection (streak == 1) -> BufferedCatchUp(51) to shed +1-frame lag
+        // while keeping consecutive FG history intact.
+        assert_eq!(
+            pick_take_slot(&ring, 1, 50, false, true, Some(50), 1, 1),
+            TakeChoice::BufferedCatchUp(1)
+        );
+
+        // Stale buffered candidate (> freshness budget) -> reject buffering and jump straight to Direct(52).
+        ring[1].stale = true;
+        assert_eq!(pick_take_slot(&ring, 1, 50, false, true, Some(50), 0, 1), TakeChoice::Direct(2));
+        ring[1].stale = false;
+
+        // Buffer disabled -> Direct(52).
+        assert_eq!(pick_take_slot(&ring, 1, 50, false, false, Some(50), 0, 1), TakeChoice::Direct(2));
+
+        // Multi-frame gap (last=50, slots 51 & 56): 56 != 51 + 1 -> must NOT pick 5-frame-old 51; jump to Direct(56).
+        let mut gapped = [SlotMeta::default(); CAPTURE_SLOTS];
+        gapped[0] = slot(50, 50);
+        gapped[1] = slot(51, 51);
+        gapped[2] = slot(56, 56);
+        assert_eq!(pick_take_slot(&gapped, 1, 50, false, true, Some(50), 0, 1), TakeChoice::Direct(2));
+
+        // Severe stall (3 frames piled up: 51, 52, 53): newest (53) != 51 + 1 -> Direct(53), zero extra lag.
+        ring[3] = slot(53, 53);
+        assert_eq!(pick_take_slot(&ring, 1, 50, false, true, Some(50), 0, 1), TakeChoice::Direct(3));
+
+        // Startup / reset (last == 0) -> Direct(newest) immediately.
+        assert_eq!(pick_take_slot(&ring, 1, 0, false, true, Some(50), 0, 1), TakeChoice::Direct(3));
+    }
+
+    #[test]
+    fn sustained_90hz_after_two_cycle_stall_recovers_to_zero_extra_lag_with_zero_pair_gaps() {
+        // Simulate 90 Hz XR cycles (11.11 ms) + 45 Hz game frames (22.22 ms) after a 2-cycle XR stall:
+        // verify streak recovery catches up in 2 game frames and NEVER sticks +1 game frame behind.
+        let mut ring = [SlotMeta::default(); CAPTURE_SLOTS];
+        let mut last = 51u64;
+        let mut streak = 0u32;
+        let mut pending_real: Option<u64> = None;
+        let mut pair_gaps = 0u32;
+        let mut buffered_count = 0u32;
+        let mut catchup_count = 0u32;
+
+        // After 2-cycle stall at tick 6: frames 52 and 53 are in ring (game produced 52 at tick 4, 53 at tick 6).
+        let mut produced = 53u64;
+        ring[0] = slot(51, 51);
+        ring[1] = slot(52, 52);
+        ring[2] = slot(53, 53);
+        let mut write_idx = 3usize;
+
+        for tick in 6..60 {
+            if tick > 6 && tick % 2 == 0 {
+                produced += 1;
+                ring[write_idx % CAPTURE_SLOTS] = slot(produced, produced);
+                write_idx += 1;
+            }
+            if let Some(p) = pending_real.take() {
+                // PendingReal fast path: does NOT call take()!
+                last = p;
+                continue;
+            }
+            let choice = pick_take_slot(&ring, 1, last, false, true, Some(produced), streak, 1);
+            match choice {
+                TakeChoice::Direct(idx) => {
+                    let s = ring[idx].serial;
+                    if s > last + 1 {
+                        pair_gaps += 1;
+                    }
+                    streak = 0;
+                    if s > last {
+                        pending_real = Some(s);
+                    }
+                }
+                TakeChoice::Buffered(idx) => {
+                    let s = ring[idx].serial;
+                    if s > last + 1 {
+                        pair_gaps += 1;
+                    }
+                    streak += 1;
+                    buffered_count += 1;
+                    pending_real = Some(s);
+                }
+                TakeChoice::BufferedCatchUp(idx) => {
+                    let s = ring[idx].serial;
+                    if s > last + 1 {
+                        pair_gaps += 1;
+                    }
+                    streak = 0;
+                    catchup_count += 1;
+                    // Real frame presented directly (no Midpoint / no PendingReal).
+                    last = s;
+                }
+                TakeChoice::Previous(_) | TakeChoice::Wait => {}
+            }
+        }
+        assert_eq!(pair_gaps, 0, "recovery must preserve consecutive pairs");
+        assert_eq!(buffered_count, 1, "must buffer at most once before recovering");
+        assert_eq!(catchup_count, 1, "must recover once and stay fresh");
+        assert!(
+            produced - last <= 1,
+            "must stay within 1 frame of producer (produced={produced}, last={last})"
+        );
     }
 }

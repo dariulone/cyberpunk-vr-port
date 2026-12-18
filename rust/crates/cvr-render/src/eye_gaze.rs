@@ -4,6 +4,7 @@
 //! When disabled (`xr_eye_tracked_foveation=0`), `resolve_eye_center` returns `None` so fixed foveated DLSS
 //! places its full-resolution centre on `foveated::eye_axis` + user offset identically to `0.2.6`.
 use core::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use cvr_crt::{cpp_clamp, format, ptr, scan, Arg};
@@ -373,6 +374,7 @@ struct State {
     last_windows: [FrustumTangents; 2],
     have_last_windows: [bool; 2],
     logged_windows: bool,
+    nr_smooth: NrHoldSmooth,
 }
 
 impl State {
@@ -396,6 +398,7 @@ impl State {
             last_windows: [FrustumTangents { left: 0.0, right: 0.0, down: 0.0, up: 0.0 }; 2],
             have_last_windows: [false; 2],
             logged_windows: false,
+            nr_smooth: NrHoldSmooth::new(),
         }
     }
 
@@ -582,7 +585,7 @@ fn tick_with_inputs(
     g.status.valid_samples = xr_snap.valid_samples;
 
     let idle = openxr_idle_state(xr_snap);
-    if g.settings.enabled == 0 {
+    if g.settings.enabled == 0 && !NR_GAZE_WANTED.load(Relaxed) {
         g.reset_tracking(idle);
         return;
     }
@@ -695,14 +698,103 @@ fn live_ipd() -> f32 {
     0.064
 }
 
+/// Fixation-hold easing constants for Foveated Neural Rendering's moving window:
+/// while the eye fixates inside `NR_SMOOTH_RADIUS`, the NR crop holds rock-still (zero micro-jitter
+/// & zero motion-shift overhead); when the eye looks away it glides smoothly with both eyes locked together.
+const NR_SMOOTH_TAU_SEC: f32 = 0.15;
+const NR_SMOOTH_RADIUS: f32 = 0.05;
+const NR_GLIDE_TAU_SEC: f32 = 0.05;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NrHoldSmooth {
+    gaze: [[f32; 2]; 2],
+    centre: [[f32; 2]; 2],
+    moving: bool,
+    last_us: u64,
+    live: bool,
+}
+
+impl NrHoldSmooth {
+    const fn new() -> Self {
+        Self { gaze: [[0.5; 2]; 2], centre: [[0.5; 2]; 2], moving: false, last_us: 0, live: false }
+    }
+
+    fn update(&mut self, target: Option<[[f32; 2]; 2]>, now_us: u64, strength: f32) {
+        let Some(target) = target.filter(|t| t.iter().flatten().all(|v| v.is_finite())) else {
+            self.live = false;
+            return;
+        };
+        let strength = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+        if !self.live || strength <= 0.0 {
+            *self = Self { gaze: target, centre: target, moving: false, last_us: now_us, live: true };
+            return;
+        }
+        let dt = (now_us.saturating_sub(self.last_us) as f32 * 1e-6).min(0.1);
+        self.last_us = now_us.max(self.last_us);
+        let ease = |tau: f32| if tau > 1e-5 { 1.0 - (-dt / tau).exp() } else { 1.0 };
+        let toward = |from: &mut [[f32; 2]; 2], to: [[f32; 2]; 2], a: f32| {
+            for (f, t) in from.iter_mut().zip(to) {
+                f[0] += (t[0] - f[0]) * a;
+                f[1] += (t[1] - f[1]) * a;
+            }
+        };
+        toward(&mut self.gaze, target, ease(NR_SMOOTH_TAU_SEC * strength));
+        let off = |s: &Self| {
+            (0..2)
+                .map(|e| (s.gaze[e][0] - s.centre[e][0]).hypot(s.gaze[e][1] - s.centre[e][1]))
+                .fold(0.0f32, f32::max)
+        };
+        let radius = NR_SMOOTH_RADIUS * strength;
+        if off(self) > radius {
+            self.moving = true;
+        }
+        if self.moving {
+            let gaze = self.gaze;
+            toward(&mut self.centre, gaze, ease(NR_GLIDE_TAU_SEC));
+            if off(self) < radius * 0.25 {
+                self.moving = false;
+            }
+        }
+    }
+}
+
+/// True while Foveated Neural Rendering wants eye-gaze tracking even if `xr_eye_tracked_foveation == 0`.
+static NR_GAZE_WANTED: AtomicBool = AtomicBool::new(false);
+
 /// Once per game Present: read the newest OpenXR eye-gaze snapshot and advance 3D filtering.
 pub fn tick() {
+    let fnr = crate::foveated_nr::get_settings();
+    #[cfg(feature = "rust-build")]
+    let nr_on = unsafe { core::ptr::read_volatile(&raw const crate::neural_render::CyberpunkVR_NrEnable) } != 0;
+    #[cfg(not(feature = "rust-build"))]
+    let nr_on = false;
+    NR_GAZE_WANTED.store(nr_on && fnr.enabled != 0 && fnr.gaze != 0, Relaxed);
     let now_us = now_us();
     let xr_snap = live_xr_snapshot();
     let ipd = live_ipd();
     let windows = [rendered_window(0), rendered_window(1)];
     let mut g = state();
     tick_with_inputs(&mut g, now_us, &xr_snap, windows, ipd);
+    let strength = if fnr.gaze_smooth != 0 { fnr.gaze_smoothing / 100.0 } else { 0.0 };
+    let target = (g.status.valid && g.status.blend > 0.0).then_some(g.status.eye_uv);
+    g.nr_smooth.update(target, now_us, strength);
+}
+
+/// Resolved foveated NR region centre for physical `eye` (`0 = left`, `1 = right`) as `[u, v]` of its rendered image,
+/// eased by `NrHoldSmooth` and blended with `base_axis` on blinks/tracking loss. Returns `(centre, gaze_active)`.
+pub fn nr_centre(eye: usize, base_axis: [f32; 2]) -> ([f32; 2], bool) {
+    if eye > 1 || !NR_GAZE_WANTED.load(Relaxed) {
+        return (base_axis, false);
+    }
+    let (valid, blend, uv) = {
+        let g = state();
+        (g.status.valid && g.nr_smooth.live, g.status.blend, g.nr_smooth.centre[eye])
+    };
+    if !valid || !(blend > 0.0) || !uv[0].is_finite() || !uv[1].is_finite() {
+        return (base_axis, false);
+    }
+    let t = blend.min(1.0);
+    ([base_axis[0] + (uv[0] - base_axis[0]) * t, base_axis[1] + (uv[1] - base_axis[1]) * t], true)
 }
 
 fn resolve_eye_uv(

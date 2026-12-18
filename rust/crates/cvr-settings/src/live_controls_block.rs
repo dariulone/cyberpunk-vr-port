@@ -164,8 +164,12 @@ pub struct LiveControls {
     pub xrWheelAnywhere: i32,
     /// a gun stays in the hand only while its grip is held (gun_flight.rs; 1, the default) or until put away (0)
     pub xrWeaponGripHold: i32,
+    /// VR melee piercing, impaling, 2D stabbing-to-slicing & spine coupling (blade/pierce.rs; 1 = on by default)
+    pub xrMeleePierce: i32,
+    /// Drop-lodging mode — opening grip while deeply impaled leaves knives/swords lodged in enemies (0 = off)
+    pub xrMeleePierceDrop: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControls>() == 444);
+const _: () = assert!(core::mem::size_of::<LiveControls>() == 452);
 
 impl LiveControls {
     /// `LiveControls{}`: the default member initializers of include/Core/LiveControls.hpp, zero elsewhere.
@@ -253,7 +257,7 @@ impl LiveControls {
             xrBodyRotationMode: 4,
             xrRoomscaleMovement: 1,
             xrPhysicalCrouch: 1,
-            xrPhysicalCrouchDepth: 0.35,
+            xrPhysicalCrouchDepth: 0.40,
             xrBodyFreeLookDeg: 10.0,
             xrBodyMoveRadius: 0.10,
             xrSceneCamComfortDeg: 30.0,
@@ -281,6 +285,8 @@ impl LiveControls {
             xrContactMargin: 0.01,
             xrWheelAnywhere: 1,
             xrWeaponGripHold: 1,
+            xrMeleePierce: 1,
+            xrMeleePierceDrop: 0,
     };
 }
 
@@ -331,19 +337,21 @@ mod default_tests {
     /// include/Core/LiveControls.hpp).
     #[test]
     fn default_is_the_cpp_value() {
-        const CPP: [&str; 11] = [
+        const CPP: [&str; 12] = [
             "000000000000000000000000000000000000000000000000000000000000000000000000010000000000704201000000",
             "0000000000000000000000400000964200008c420000c03f00000000010000000000803f0000803f0000000000000000",
             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
             "0000000000000000000000000000000000000000000000000000000000000000010000009a99193e9a99193e6666663f",
             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000041",
-            "00000000000000000000000000000000000000000000000000000000010000000400000001000000010000003333b33e",
+            "0000000000000000000000000000000000000000000000000000000001000000040000000100000001000000cdcccc3e",
             "00002041cdcccc3d0000f0410000f0410000a0400300000001000000010000000000000002000000010000000000803f",
             "01000000010000000100000001000000010000000100000001000000000000000100000000000000010000008fc2f53c",
             "0ad7233c01000000",
             // xrWeaponGripHold (Rust only, 2026-11-30)
             "01000000",
+            // xrMeleePierce (1) + xrMeleePierceDrop (0) (Rust only, 2026-12-17)
+            "0100000000000000",
         ];
         let expected: Vec<u8> = CPP
             .concat()

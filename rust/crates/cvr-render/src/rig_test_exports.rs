@@ -79,9 +79,9 @@ pub static mut CyberpunkVR_ScannerEarZ: f32 = 0.08;
 /// How near the ear point counts, and how much wider it has to get before it stops counting. The margin
 /// is what keeps a hand sitting on the boundary from chattering.
 #[no_mangle]
-pub static mut CyberpunkVR_ScannerEarRadius: f32 = 0.22;
+pub static mut CyberpunkVR_ScannerEarRadius: f32 = 0.17;
 #[no_mangle]
-pub static mut CyberpunkVR_ScannerEarMargin: f32 = 0.04;
+pub static mut CyberpunkVR_ScannerEarMargin: f32 = 0.03;
 /// The two debounce windows, milliseconds. Asymmetric on purpose: arming is a decision, dropping is a
 /// dropout, so a bad tick has to be swallowed rather than believed.
 #[no_mangle]
@@ -98,9 +98,9 @@ pub static mut CyberpunkVR_ScannerToggle: i32 = 1;
 #[no_mangle]
 pub static mut CyberpunkVR_ScannerStickNav: i32 = 1;
 #[no_mangle]
-pub static mut CyberpunkVR_ScannerStickNavFire: f32 = 0.90;
+pub static mut CyberpunkVR_ScannerStickNavFire: f32 = 0.70;
 #[no_mangle]
-pub static mut CyberpunkVR_ScannerStickNavRearm: f32 = 0.50;
+pub static mut CyberpunkVR_ScannerStickNavRearm: f32 = 0.40;
 /// SCANNER, WORKED WITH ONE HAND. What each of these has to become is not a preference: the game
 /// binds the hack list to the D-PAD, applying to X, the scanner's tab to RB and the tag to the right
 /// stick click. The block that emits them, down in the merge, names the file every one of those was
@@ -110,7 +110,7 @@ pub static mut CyberpunkVR_ScannerStickNavRearm: f32 = 0.50;
 pub static mut CyberpunkVR_ScannerFaceNav: i32 = 1;
 /// right trigger tags, and does not fire
 #[no_mangle]
-pub static mut CyberpunkVR_ScannerTriggerTag: i32 = 1;
+pub static mut CyberpunkVR_ScannerTriggerTag: i32 = 0;
 /// right stick click changes the tab
 #[no_mangle]
 pub static mut CyberpunkVR_ScannerStickTab: i32 = 1;

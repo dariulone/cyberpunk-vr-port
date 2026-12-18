@@ -144,38 +144,215 @@ void Warp(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-/// NeuralRender.cpp's kCodecHLSL: Encode, Decode.
+/// DLSS 5 Neural Rendering codec (Encode + Decode) with:
+/// - Vodka hue-preserving `1 / sqrt(m^2 + 1)` 4-tap box Encode and Linear Ratio Resolve Decode
+///   (`(before + K) * (given + K) / (shown + K) - K`, preserving full DLSS sharpness & HDR neon hues
+///   even at 75%/50% working scale and 8-bit `RGBA8_UNORM` proxy).
+/// - Legacy Reinhard mode (`Flags & 1`) for A/B compatibility.
+/// - 4-edge smoothstep foveated feather (`Edges & 1/2/4/8`, `FeatherX/Y`) and optional 2 px debug border (`Flags & 4`).
+/// Exact parity with `rust/shaders/passes/src/neural_render.rs` (tested on WARP).
 pub(crate) const CODEC: &str = r#"
-cbuffer K : register(b0) { uint W; uint H; float PaperWhite; float ColorStrength; uint OffX; uint OffY; };
-Texture2D<float4>   Src : register(t0);
-RWTexture2D<float4> Dst : register(u0);
+cbuffer K : register(b0) {
+    uint CropW;
+    uint CropH;
+    uint WorkW;
+    uint WorkH;
+    uint OffX;
+    uint OffY;
+    float PaperWhite;
+    float ColorStrength;
+    float FeatherX;
+    float FeatherY;
+    uint Edges;
+    uint Flags;
+    float MaxRatio;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+};
+Texture2D<float4>   Src     : register(t0);
+Texture2D<float4>   Proxy   : register(t1);
+RWTexture2D<float4> Dst     : register(u0);
+SamplerState        Linear  : register(s0);
 
-float3 SrgbEncode(float3 c){ c=saturate(c); return (c<=0.0031308)?(c*12.92):(1.055*pow(c,1.0/2.4)-0.055); }
-float3 SrgbDecode(float3 c){ return (c<=0.04045)?(c/12.92):pow((c+0.055)/1.055,2.4); }
+static const float K_FLOOR = 0.05;
+
+float SrgbEncode1(float v) {
+    float c = saturate(v);
+    return (c <= 0.0031308) ? (c * 12.92) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+float3 SrgbEncode(float3 c) {
+    return float3(SrgbEncode1(c.x), SrgbEncode1(c.y), SrgbEncode1(c.z));
+}
+float SrgbDecode1(float c) {
+    return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+float3 SrgbDecode(float3 c) {
+    float3 s = saturate(c);
+    return float3(SrgbDecode1(s.x), SrgbDecode1(s.y), SrgbDecode1(s.z));
+}
+float Luma(float3 c) {
+    return c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
+}
+float Ramp(float d, float f) {
+    if (f <= 0.0) return 1.0;
+    float t = saturate(d / f);
+    return t * t * (3.0 - 2.0 * t);
+}
+float3 Compress(float3 raw_rgb, float pw, uint reinhard) {
+    float3 lin = max(0.0.xxx, raw_rgb) / pw;
+    if (reinhard != 0) {
+        return lin / (1.0 + lin);
+    }
+    float m = max(lin.x, max(lin.y, lin.z));
+    return (m > 1e-6) ? (lin / sqrt(m * m + 1.0)) : lin;
+}
 
 [numthreads(8,8,1)]
 void Encode(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= W || id.y >= H) return;
+    if (id.x >= WorkW || id.y >= WorkH) return;
     float pw = max(1e-4, PaperWhite);
-    float3 c = max(0.0.xxx, Src[id.xy + uint2(OffX, OffY)].rgb) / pw;
-    c = c / (1.0 + c);
+    uint reinhard = Flags & 1u;
+    uint same_size = Flags & 2u;
+    float3 c;
+    if (same_size != 0) {
+        float4 s = Src.Load(int3(int(id.x + OffX), int(id.y + OffY), 0));
+        c = Compress(s.rgb, pw, reinhard);
+    } else {
+        float2 span = float2(float(CropW) / float(WorkW), float(CropH) / float(WorkH));
+        float2 centre = (float2(float(id.x), float(id.y)) + 0.5) * span;
+        int max_x = int(CropW) - 1;
+        int max_y = int(CropH) - 1;
+        int2 p0 = clamp(int2(floor(centre + float2(-0.25, -0.25) * span)), int2(0, 0), int2(max_x, max_y));
+        int2 p1 = clamp(int2(floor(centre + float2( 0.25, -0.25) * span)), int2(0, 0), int2(max_x, max_y));
+        int2 p2 = clamp(int2(floor(centre + float2(-0.25,  0.25) * span)), int2(0, 0), int2(max_x, max_y));
+        int2 p3 = clamp(int2(floor(centre + float2( 0.25,  0.25) * span)), int2(0, 0), int2(max_x, max_y));
+        int2 off = int2(int(OffX), int(OffY));
+        float3 sum = Compress(Src.Load(int3(p0 + off, 0)).rgb, pw, reinhard)
+                   + Compress(Src.Load(int3(p1 + off, 0)).rgb, pw, reinhard)
+                   + Compress(Src.Load(int3(p2 + off, 0)).rgb, pw, reinhard)
+                   + Compress(Src.Load(int3(p3 + off, 0)).rgb, pw, reinhard);
+        c = sum * 0.25;
+    }
     Dst[id.xy] = float4(SrgbEncode(c), 1.0);
 }
 
 [numthreads(8,8,1)]
 void Decode(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= W || id.y >= H) return;
+    if (id.x >= CropW || id.y >= CropH) return;
     uint2 g = id.xy + uint2(OffX, OffY);
     float pw = max(1e-4, PaperWhite);
-    float3 n = SrgbDecode(saturate(Src[id.xy].rgb));
+    uint reinhard = Flags & 1u;
+    uint same_size = Flags & 2u;
+    uint show_border = Flags & 4u;
+
     float4 o = Dst[g];
-    float ny = dot(n, float3(0.2126, 0.7152, 0.0722));
-    if (ny <= 1e-5) return;
-    float3 c = (n / max(1e-4, 1.0 - n)) * pw;
-    float oy = dot(max(0.0.xxx, o.rgb), float3(0.2126, 0.7152, 0.0722));
-    float cy = dot(max(0.0.xxx, c), float3(0.2126, 0.7152, 0.0722));
-    if (oy > 1e-5 && cy > 1e-5) c *= (clamp(cy / oy, 0.0, 4.0) * oy) / cy;
-    Dst[g] = float4(max(0.0.xxx, lerp(o.rgb, c, max(0.0, ColorStrength))), o.a);
+    float3 original = o.rgb;
+    float3 given_srgb;
+    float3 shown_srgb;
+    if (same_size != 0) {
+        given_srgb = Src.Load(int3(int(id.x), int(id.y), 0)).rgb;
+        shown_srgb = (reinhard == 0) ? Proxy.Load(int3(int(id.x), int(id.y), 0)).rgb : 0.0.xxx;
+    } else {
+        float2 uv = (float2(float(id.x), float(id.y)) + 0.5) / float2(float(CropW), float(CropH));
+        given_srgb = Src.SampleLevel(Linear, uv, 0.0).rgb;
+        shown_srgb = (reinhard == 0) ? Proxy.SampleLevel(Linear, uv, 0.0).rgb : 0.0.xxx;
+    }
+    float3 given = SrgbDecode(given_srgb);
+
+    float3 out_rgb = original;
+    if (reinhard != 0) {
+        if (Luma(given) > 1e-5) {
+            float3 c = float3(
+                given.x / max(1e-4, 1.0 - given.x),
+                given.y / max(1e-4, 1.0 - given.y),
+                given.z / max(1e-4, 1.0 - given.z)
+            ) * pw;
+            float oy = Luma(max(0.0.xxx, original));
+            float cy = Luma(max(0.0.xxx, c));
+            if (oy > 1e-5 && cy > 1e-5) {
+                float lim = max(1.0, MaxRatio);
+                float ratio = cy / oy;
+                float held = (ratio > lim) ? lim : ratio;
+                c *= (held * oy) / cy;
+            }
+            float edge = 1.0;
+            float2 p = float2(float(id.x), float(id.y)) + 0.5;
+            if ((Edges & 1u) != 0) edge *= Ramp(p.x, FeatherX);
+            if ((Edges & 2u) != 0) edge *= Ramp(float(CropW) - p.x, FeatherX);
+            if ((Edges & 4u) != 0) edge *= Ramp(p.y, FeatherY);
+            if ((Edges & 8u) != 0) edge *= Ramp(float(CropH) - p.y, FeatherY);
+            float strength = max(0.0, ColorStrength) * edge;
+            out_rgb = max(0.0.xxx, original + (c - original) * strength);
+        }
+    } else {
+        float3 shown = SrgbDecode(shown_srgb);
+        // Black-collapse guard: if model outputs pure black on non-black input, keep game pixel.
+        if (Luma(given) > 1e-5 || Luma(shown) <= 1e-3) {
+            float3 before = max(0.0.xxx, original) / pw;
+            float3 res = (before + K_FLOOR) * (given + K_FLOOR) / (shown + K_FLOOR) - K_FLOOR;
+            float was = Luma(before);
+            float now = Luma(max(0.0.xxx, res));
+            float lim = max(1.0, MaxRatio);
+            float most = was * lim + 0.02;
+            if (now > most && now > 1e-6) {
+                res *= most / now;
+            }
+            float3 c = max(0.0.xxx, res) * pw;
+            float edge = 1.0;
+            float2 p = float2(float(id.x), float(id.y)) + 0.5;
+            if ((Edges & 1u) != 0) edge *= Ramp(p.x, FeatherX);
+            if ((Edges & 2u) != 0) edge *= Ramp(float(CropW) - p.x, FeatherX);
+            if ((Edges & 4u) != 0) edge *= Ramp(p.y, FeatherY);
+            if ((Edges & 8u) != 0) edge *= Ramp(float(CropH) - p.y, FeatherY);
+            float strength = max(0.0, ColorStrength) * edge;
+            out_rgb = max(0.0.xxx, original + (c - original) * strength);
+        }
+    }
+
+    if (show_border != 0) {
+        bool on_edge = (((Edges & 1u) != 0) && id.x < 2u)
+                    || (((Edges & 2u) != 0) && id.x + 2u >= CropW)
+                    || (((Edges & 4u) != 0) && id.y < 2u)
+                    || (((Edges & 8u) != 0) && id.y + 2u >= CropH);
+        if (on_edge) {
+            out_rgb = float3(0.0, 2.0 * pw, 1.4 * pw);
+        }
+    }
+    Dst[g] = float4(out_rgb, o.a);
+}
+"#;
+
+/// Foveated NR motion-vector shift: copies cropped game MVs at `(OffX, OffY)` with `(AddX, AddY)`
+/// (carried in `PaperWhite` / `ColorStrength` slots of the shared 16-dword `K` block) added so NR
+/// temporal history stays anchored to the scene across gaze movements.
+pub(crate) const NR_MOTION_SHIFT: &str = r#"
+cbuffer K : register(b0) {
+    uint CropW;
+    uint CropH;
+    uint WorkW;
+    uint WorkH;
+    uint OffX;
+    uint OffY;
+    float AddX;
+    float AddY;
+    float Unused0;
+    float Unused1;
+    uint Unused2;
+    uint Unused3;
+    float Unused4;
+    uint Unused5;
+    uint Unused6;
+    uint Unused7;
+};
+Texture2D<float4>   Src : register(t0);
+RWTexture2D<float2> Dst : register(u0);
+
+[numthreads(8,8,1)]
+void Shift(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= CropW || id.y >= CropH) return;
+    float2 v = Src.Load(int3(int(id.x + OffX), int(id.y + OffY), 0)).xy;
+    Dst[id.xy] = v + float2(AddX, AddY);
 }
 "#;
 

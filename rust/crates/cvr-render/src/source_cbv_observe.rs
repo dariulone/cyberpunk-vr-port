@@ -168,6 +168,10 @@ fn current() -> Context {
         None => Context::default(),
     }
 }
+#[inline]
+pub(crate) fn is_active() -> bool {
+    active()
+}
 fn active() -> bool {
     CyberpunkVR_SourceCbvBindingEnable.load(Relaxed) != 0 && !cvr_host::probe::internal() && crate::stereo_probe::cvr_observe_bindings()
 }
@@ -516,6 +520,8 @@ struct AddressHint {
 thread_local! {
     static LAST: Cell<u32> = const { Cell::new(0) };
     static DIAGNOSTIC: Cell<[u64; 16]> = const { Cell::new([0; 16]) };
+    /// Trivial mirror of `WRITERS.depth` so disabled fast-paths never touch the lazy `RefCell` TLS.
+    static WRITER_ACTIVE_DEPTH: Cell<u8> = const { Cell::new(0) };
     static WRITERS: RefCell<UploadWriterLedger> = RefCell::new(UploadWriterLedger::default());
     static WRITER_OWNERS: RefCell<[Option<Writer>; MAX_UPLOAD_WRITER_DEPTH]> = const { RefCell::new([const { None }; MAX_UPLOAD_WRITER_DEPTH]) };
     static ADDRESS_HINT: RefCell<AddressHint> = const { RefCell::new(AddressHint { resource: None, gpu: 0, context: Context { context: 0, state: 0, list: 0 } }) };
@@ -785,14 +791,21 @@ pub unsafe extern "C-unwind" fn cvr_scbo_last_diagnostic(out: *mut [u64; 16]) {
 /// `stamp` is writable.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn cvr_scbo_writer_enter(handle: u32, bytes: u32, stamp: *mut UploadWriterStamp) {
+    let is_on = active();
+    if !is_on && WRITER_ACTIVE_DEPTH.with(Cell::get) == 0 {
+        return;
+    }
     // SAFETY: as documented.
     let stamp = unsafe { &mut *stamp };
-    WRITERS.with_borrow_mut(|w| {
-        if w.depth != 0 {
-            w.invalidate();
-        }
-    });
-    if !active() {
+    if WRITER_ACTIVE_DEPTH.with(Cell::get) != 0 {
+        WRITERS.with_borrow_mut(|w| {
+            if w.depth != 0 {
+                w.invalidate();
+            }
+            WRITER_ACTIVE_DEPTH.with(|d| d.set(w.depth as u8));
+        });
+    }
+    if !is_on {
         return;
     }
     let entered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -806,7 +819,11 @@ pub unsafe extern "C-unwind" fn cvr_scbo_writer_enter(handle: u32, bytes: u32, s
         let Some(recording) = capture(context.list, &context) else {
             return;
         };
-        *stamp = WRITERS.with_borrow_mut(|w| w.enter(&writer_context(recording.raw()), handle, bytes));
+        *stamp = WRITERS.with_borrow_mut(|w| {
+            let s = w.enter(&writer_context(recording.raw()), handle, bytes);
+            WRITER_ACTIVE_DEPTH.with(|d| d.set(w.depth as u8));
+            s
+        });
         if stamp.nonce == 0 {
             return;
         }
@@ -820,7 +837,10 @@ pub unsafe extern "C-unwind" fn cvr_scbo_writer_enter(handle: u32, bytes: u32, s
         WRITER_OWNERS.with_borrow_mut(|o| o[stamp.depth as usize - 1] = Some(owner));
     }));
     if entered.is_err() && stamp.nonce != 0 {
-        WRITERS.with_borrow_mut(|w| w.cancel(stamp));
+        WRITERS.with_borrow_mut(|w| {
+            w.cancel(stamp);
+            WRITER_ACTIVE_DEPTH.with(|d| d.set(w.depth as u8));
+        });
         WRITER_OWNERS.with_borrow_mut(|o| o[stamp.depth as usize - 1] = None);
         *stamp = UploadWriterStamp::default();
     }
@@ -846,6 +866,7 @@ pub unsafe extern "C-unwind" fn cvr_scbo_writer_exit(stamp: *const UploadWriterS
         if !w.cancel(&stamp) {
             w.invalidate();
         }
+        WRITER_ACTIVE_DEPTH.with(|d| d.set(w.depth as u8));
     });
 }
 /// UploadWriterScope::CompleteNormalReturn: `stamp` cleared.
@@ -865,7 +886,11 @@ pub unsafe extern "C-unwind" fn cvr_scbo_writer_complete(stamp: *mut UploadWrite
         let context = current();
         let recording = if owner.is_some() && valid(&context) && active() && compatible() { capture(context.list, &context) } else { None };
         let writer = recording.as_ref().map_or_else(UploadWriterContext::default, |r| writer_context(r.raw()));
-        let completion = WRITERS.with_borrow_mut(|w| w.finish(stamp, &writer));
+        let completion = WRITERS.with_borrow_mut(|w| {
+            let c = w.finish(stamp, &writer);
+            WRITER_ACTIVE_DEPTH.with(|d| d.set(w.depth as u8));
+            c
+        });
         if let Some(owner) = &owner {
             match completion {
                 Some(completion) => {
@@ -880,7 +905,10 @@ pub unsafe extern "C-unwind" fn cvr_scbo_writer_complete(stamp: *mut UploadWrite
         if let Some(owner) = &owner {
             owner.get().stage.store(WRITER_CANCELLED, Release);
         }
-        WRITERS.with_borrow_mut(|w| w.cancel(stamp));
+        WRITERS.with_borrow_mut(|w| {
+            w.cancel(stamp);
+            WRITER_ACTIVE_DEPTH.with(|d| d.set(w.depth as u8));
+        });
     }
     WRITER_OWNERS.with_borrow_mut(|o| o[depth - 1] = None);
     *stamp = UploadWriterStamp::default();
@@ -1029,6 +1057,12 @@ fn created(device: *mut c_void, view: &D3D12_CONSTANT_BUFFER_VIEW_DESC, cpu: u64
 /// `device` is live or null; `view` valid or null; `out` writable.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn cvr_scbo_created(device: *mut c_void, view: *const D3D12_CONSTANT_BUFFER_VIEW_DESC, cpu: u64, caller: u64, out: *mut RawOrigin) {
+    if !active() {
+        set_last(status::IGNORED);
+        // SAFETY: as documented; writes an empty origin without entering catch_unwind.
+        unsafe { out.write(RawOrigin::none()) };
+        return;
+    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: as documented.
         match unsafe { view.as_ref() } {

@@ -41,10 +41,25 @@ const SMART_ANGLE_OFFSETS: [usize; 8] = [
     140, // ADS Locking Yaw      (+0x8C)
 ];
 const SMART_ANGLE_MAX_DEG: f32 = 35.0;
+/// `SmartGunHandler + 0xE8` (`SmartGunSpreadMultiplier`, read by `Attack_Projectile::StartAttack` @ `0x14242BEF0`):
+/// vanilla multiplies `AngleDistance(HMD_camFwd, VR_projFwd)` by this value directly into world-space target
+/// displacement (`Sidewinder_Default` / `Shingen` / `Dian` have `5.0`, throwing locked bullets 1.7-3.5m off target
+/// whenever the VR barrel points away from HMD gaze!). Clamping to `<= 0.08` matches `Divided We Stand` (`0.1`)
+/// and keeps locked VR shots homing accurately even when hip-firing off-gaze.
+const SMART_SPREAD_MULT_OFFSET: usize = 0xE8;
+const SMART_VR_MAX_SPREAD_MULT: f32 = 0.08;
 const SMART_TARGET_STRIDE: usize = 80;
 const SMART_STATE_VISIBLE: u32 = 1;
 const SMART_STATE_TARGETABLE: u32 = 2;
 const SMART_STATE_LOCKING: u32 = 4;
+const SMART_STATE_UNLOCKING: u32 = 8;
+const SMART_STATE_LOCKED: u32 = 16;
+/// Sticky VR target-score hysteresis bonuses (applied right before `SortTargets`/`Bucket`/`PublishUI`):
+/// vanilla `previouslyLockedBonusSq = 1.0` loses to `506 pts/deg^2` (Hip) and the `+10,000` ADS 1.414° cliff,
+/// causing rapid multi-target lock ping-pong and ADS UI jumping.
+const SMART_SCORE_BONUS_HELD_LOCKED: f32 = 20_000.0;
+const SMART_SCORE_BONUS_NEW_OR_UNLOCKING: f32 = 12_000.0;
+const SMART_SCORE_BONUS_LOCKING_PER_SEC: f32 = 1_800.0;
 /// 2.51 `gameAttack_GameEffect::SetPreviewActive` / `Update` per-frame preview aim callback (`sub_1420C5D40`).
 /// Vanilla queries `TargetingSystem` (headset crosshair ray) and writes `"position"` + `"forward"` to the preview
 /// `EffectInstance` blackboard; hooking it redirects ricochet, tech-pierce, and stealth-damage previews to the VR gun.
@@ -165,8 +180,48 @@ static PREVIEW_AIM_INSTALLED: AtomicBool = AtomicBool::new(false);
 static LOGGED_PITCH_SIGN: AtomicBool = AtomicBool::new(false);
 static LOGGED_SPREAD_AXIS: AtomicBool = AtomicBool::new(false);
 /// Last barrel vector written by `aim_targeting_along` so >11.5 deg off-gaze aim does not self-invalidate as AIM_SCRIPTED_RAY.
-static LAST_SMART_BARREL: Mutex<Option<[f32; 3]>> = Mutex::new(None);
-/// Last targeting default forward written by `Hooked_WaTargetingUpdate` (for spread-axis diagnostics).
+/// Stored lock-free so `Hooked_WaTargetingUpdate` never contends on a Mutex on every targeting refresh.
+#[repr(align(64))]
+struct LastBarrelLockFree {
+    valid: AtomicBool,
+    x: core::sync::atomic::AtomicU32,
+    y: core::sync::atomic::AtomicU32,
+    z: core::sync::atomic::AtomicU32,
+}
+static LAST_SMART_BARREL: LastBarrelLockFree = LastBarrelLockFree {
+    valid: AtomicBool::new(false),
+    x: core::sync::atomic::AtomicU32::new(0),
+    y: core::sync::atomic::AtomicU32::new(0),
+    z: core::sync::atomic::AtomicU32::new(0),
+};
+#[inline]
+fn load_last_smart_barrel() -> Option<[f32; 3]> {
+    if !LAST_SMART_BARREL.valid.load(Ordering::Acquire) {
+        return None;
+    }
+    Some([
+        f32::from_bits(LAST_SMART_BARREL.x.load(Ordering::Relaxed)),
+        f32::from_bits(LAST_SMART_BARREL.y.load(Ordering::Relaxed)),
+        f32::from_bits(LAST_SMART_BARREL.z.load(Ordering::Relaxed)),
+    ])
+}
+#[inline]
+fn store_last_smart_barrel(v: Option<[f32; 3]>) {
+    match v {
+        Some(b) => {
+            LAST_SMART_BARREL.x.store(b[0].to_bits(), Ordering::Relaxed);
+            LAST_SMART_BARREL.y.store(b[1].to_bits(), Ordering::Relaxed);
+            LAST_SMART_BARREL.z.store(b[2].to_bits(), Ordering::Relaxed);
+            LAST_SMART_BARREL.valid.store(true, Ordering::Release);
+        }
+        None => {
+            if LAST_SMART_BARREL.valid.load(Ordering::Relaxed) {
+                LAST_SMART_BARREL.valid.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+/// Last targeting default forward written by `Hooked_WaTargetingUpdate` (for one-shot spread-axis diagnostics).
 static LAST_TARGETING_FWD: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
 #[derive(Clone, Copy, Default)]
 struct PreviewAimDiag {
@@ -222,6 +277,10 @@ pub static CyberpunkVR_SmartConeUpdates: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 pub static CyberpunkVR_SmartLockGraceHolds: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
+pub static CyberpunkVR_SmartSpreadClamps: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+pub static CyberpunkVR_SmartStickyScoreBoosts: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
 pub static CyberpunkVR_RicochetPreviewCalls: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 pub static CyberpunkVR_RicochetPreviewRedirected: AtomicU64 = AtomicU64::new(0);
@@ -261,14 +320,16 @@ pub fn ricochet_preview_status() -> String {
     )
 }
 
-/// Snapshot for `dev_cmd smartlock`: (installed, cone_pct, grace_ms, cone_updates, grace_holds).
-pub fn smart_gun_assist_stats() -> (bool, i32, i32, u64, u64) {
+/// Snapshot for `dev_cmd smartlock`: (installed, cone_pct, grace_ms, cone_updates, grace_holds, spread_clamps, sticky_boosts).
+pub fn smart_gun_assist_stats() -> (bool, i32, i32, u64, u64, u64, u64) {
     (
         SMART_GUN_ASSIST_INSTALLED.load(Ordering::Relaxed),
         CyberpunkVR_SmartConeScalePct.load(Ordering::Relaxed),
         CyberpunkVR_SmartLockGraceMs.load(Ordering::Relaxed),
         CyberpunkVR_SmartConeUpdates.load(Ordering::Relaxed),
         CyberpunkVR_SmartLockGraceHolds.load(Ordering::Relaxed),
+        CyberpunkVR_SmartSpreadClamps.load(Ordering::Relaxed),
+        CyberpunkVR_SmartStickyScoreBoosts.load(Ordering::Relaxed),
     )
 }
 
@@ -277,6 +338,54 @@ fn scale_smart_angle(angle: f32, scale: f32) -> f32 {
         return angle;
     }
     angle.max((angle * scale).min(SMART_ANGLE_MAX_DEG))
+}
+
+/// Clamp `SmartGunSpreadMultiplier` (`handler + 0xE8`) so decoupled VR barrel-vs-HMD angle does not blow up
+/// `smartGunSpreadOnHitPlane` in `Attack_Projectile::StartAttack` (`Sidewinder_Default` has `5.0`, displacing locked
+/// shots by 1.7-3.5m in world space!). Returns `Some(clamped)` when the value was over the VR ceiling.
+#[inline]
+fn clamp_smart_spread_mult(raw: f32) -> Option<f32> {
+    if raw.is_finite() && raw > SMART_VR_MAX_SPREAD_MULT && raw <= 25.0 {
+        Some(SMART_VR_MAX_SPREAD_MULT)
+    } else {
+        None
+    }
+}
+
+/// Add sticky hysteresis to `SmartGunTarget::score` (`entry + 64`) after `UpdateLockTimers` and before
+/// `SortTargets` / `Bucket` / `PublishUI`.
+/// - Already-locked targets (`prev == Locked && cur == Locked` with LOS) get `+20,000`, beating both the `+10,000`
+///   ADS center-angle cliff and newly-promoted excess targets so existing locks never ping-pong (`16 <-> 4`) and
+///   ADS UI stays pinned to the locked enemy.
+/// - Newly locked / unlocking targets with LOS get `+12,000`.
+/// - Actively in-cone locking targets (`time_unlocking <= 0`, `time_locking > 0.10`) get steady momentum without
+///   letting out-of-cone grace-held targets (`time_unlocking > 0`) steal slots from aimed-at enemies.
+#[inline]
+fn apply_sticky_target_score(
+    state: u32,
+    prev_state: u32,
+    time_locking: f32,
+    time_unlocking: f32,
+    has_los: u8,
+    score: f32,
+) -> Option<f32> {
+    if !score.is_finite() || has_los == 0 {
+        return None;
+    }
+    let bonus = if state == SMART_STATE_LOCKED && prev_state == SMART_STATE_LOCKED {
+        SMART_SCORE_BONUS_HELD_LOCKED
+    } else if state == SMART_STATE_LOCKED || state == SMART_STATE_UNLOCKING {
+        SMART_SCORE_BONUS_NEW_OR_UNLOCKING
+    } else if state == SMART_STATE_LOCKING
+        && (!time_unlocking.is_finite() || time_unlocking <= 0.0)
+        && time_locking.is_finite()
+        && time_locking > 0.10
+    {
+        time_locking.min(1.5) * SMART_SCORE_BONUS_LOCKING_PER_SEC
+    } else {
+        0.0
+    };
+    (bonus > 0.0).then_some(score + bonus)
 }
 
 /// Keeps an in-progress `Locking (4)` target from immediately dropping to `Visible (1)` when free-hand VR aim
@@ -325,13 +434,161 @@ unsafe fn smart_handler_is_player(handler: usize) -> bool {
     player != 0 && read::<usize>(handler) == Some(player)
 }
 
+// ---- VR Perks lock-free shooting hooks (cache-line separated + seqlock for Deadeye to prevent false sharing & torn reads) ----
+#[repr(align(64))]
+struct DeadeyeShared {
+    seq: core::sync::atomic::AtomicU32, // even = stable, odd = writer updating
+    dir_x: core::sync::atomic::AtomicU32,
+    dir_y: core::sync::atomic::AtomicU32,
+    dir_z: core::sync::atomic::AtomicU32,
+    cos_min: core::sync::atomic::AtomicU32,
+    side: core::sync::atomic::AtomicU8,
+    stamp_ms: core::sync::atomic::AtomicU64,
+    hit_seq: core::sync::atomic::AtomicU32,
+}
+static DEADEYE: DeadeyeShared = DeadeyeShared {
+    seq: core::sync::atomic::AtomicU32::new(0),
+    dir_x: core::sync::atomic::AtomicU32::new(0),
+    dir_y: core::sync::atomic::AtomicU32::new(0),
+    dir_z: core::sync::atomic::AtomicU32::new(0),
+    cos_min: core::sync::atomic::AtomicU32::new(0x3F7F_0638), // cos(5 deg)
+    side: core::sync::atomic::AtomicU8::new(0),
+    stamp_ms: core::sync::atomic::AtomicU64::new(0),
+    hit_seq: core::sync::atomic::AtomicU32::new(0),
+};
+
+#[repr(align(64))]
+struct PerkReadMostly {
+    spread_scale: core::sync::atomic::AtomicU32,
+    smart_cone_bonus_pct: core::sync::atomic::AtomicI32,
+    barrel_target_stamp_ms: core::sync::atomic::AtomicU64,
+}
+static PERK_SCALES: PerkReadMostly = PerkReadMostly {
+    spread_scale: core::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
+    smart_cone_bonus_pct: core::sync::atomic::AtomicI32::new(0),
+    barrel_target_stamp_ms: core::sync::atomic::AtomicU64::new(0),
+};
+
+/// Publish a validated Deadeye Silent Aim target unit direction (from main thread, after LoS check).
+pub fn set_deadeye_silent_aim(dir: Option<[f32; 3]>, left_gun: bool, max_deg: f32) {
+    match dir {
+        Some(d) => {
+            let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if n > 1e-4 && n.is_finite() {
+                // SAFETY: GetTickCount64 is a plain Win32 clock call.
+                let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+                let s = DEADEYE.seq.load(Ordering::Relaxed);
+                DEADEYE.seq.store(s.wrapping_add(1), Ordering::Release);
+                DEADEYE.dir_x.store((d[0] / n).to_bits(), Ordering::Relaxed);
+                DEADEYE.dir_y.store((d[1] / n).to_bits(), Ordering::Relaxed);
+                DEADEYE.dir_z.store((d[2] / n).to_bits(), Ordering::Relaxed);
+                DEADEYE.side.store(u8::from(left_gun), Ordering::Relaxed);
+                DEADEYE.cos_min.store(max_deg.to_radians().cos().to_bits(), Ordering::Relaxed);
+                DEADEYE.stamp_ms.store(now, Ordering::Relaxed);
+                DEADEYE.seq.store(s.wrapping_add(2), Ordering::Release);
+            }
+        }
+        None => {
+            if DEADEYE.stamp_ms.load(Ordering::Relaxed) != 0 {
+                DEADEYE.stamp_ms.store(0, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Monotonic sequence incremented each time a shot is adjusted by Deadeye Silent Aim (drives micro-haptics).
+pub fn deadeye_hit_seq() -> u32 {
+    DEADEYE.hit_seq.load(Ordering::Acquire)
+}
+
+/// Read active Deadeye Silent Aim direction if fresh (< 90 ms), matching side, and within cone of `live_fwd`.
+pub(super) fn sample_deadeye_aim(live_fwd: [f32; 3], left_gun: bool) -> Option<[f32; 3]> {
+    if DEADEYE.stamp_ms.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    // Seqlock read: at most 2 fast retries so worker threads never see a torn vector.
+    for _ in 0..2 {
+        let s1 = DEADEYE.seq.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            continue;
+        }
+        let stamp = DEADEYE.stamp_ms.load(Ordering::Relaxed);
+        if stamp == 0 || DEADEYE.side.load(Ordering::Relaxed) != u8::from(left_gun) {
+            return None;
+        }
+        let d = [
+            f32::from_bits(DEADEYE.dir_x.load(Ordering::Relaxed)),
+            f32::from_bits(DEADEYE.dir_y.load(Ordering::Relaxed)),
+            f32::from_bits(DEADEYE.dir_z.load(Ordering::Relaxed)),
+        ];
+        let cos_min = f32::from_bits(DEADEYE.cos_min.load(Ordering::Relaxed));
+        core::sync::atomic::fence(Ordering::Acquire);
+        if DEADEYE.seq.load(Ordering::Relaxed) != s1 {
+            continue;
+        }
+        // SAFETY: plain Win32 clock query.
+        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        if now.wrapping_sub(stamp) > 90 {
+            return None;
+        }
+        let dot = d[0] * live_fwd[0] + d[1] * live_fwd[1] + d[2] * live_fwd[2];
+        if dot >= cos_min && dot.is_finite() {
+            DEADEYE.hit_seq.fetch_add(1, Ordering::Release);
+            return Some(d);
+        }
+        return None;
+    }
+    None
+}
+
+/// Set VR perk spread cone multiplier (`1.0` = vanilla, `0.80` = Tunnel Vision / Bullet Ballet / Spice of Life).
+pub fn set_perk_spread_scale(scale: f32) {
+    let bits = scale.clamp(0.25, 1.5).to_bits();
+    if PERK_SCALES.spread_scale.load(Ordering::Relaxed) != bits {
+        PERK_SCALES.spread_scale.store(bits, Ordering::Relaxed);
+    }
+}
+
+/// Set bonus smart-weapon lock cone percentage (Precision Subroutines per Max RAM).
+pub fn set_perk_smart_cone_bonus_pct(bonus_pct: i32) {
+    let v = bonus_pct.clamp(0, 80);
+    if PERK_SCALES.smart_cone_bonus_pct.load(Ordering::Relaxed) != v {
+        PERK_SCALES.smart_cone_bonus_pct.store(v, Ordering::Relaxed);
+    }
+}
+
+/// Stamp when a ranged/throwing weapon is held outside scanner/menu so `TargetingSystem` (and thus
+/// `NpcNameplateGameController` + Killer Instinct stealth damage preview) follows the weapon barrel, not HMD center.
+/// Throttles heartbeat writes to 100 ms (staleness window is 250 ms) to avoid cache-line churn.
+pub fn stamp_barrel_targeting(active: bool) {
+    if active {
+        // SAFETY: plain Win32 clock call.
+        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        let prev = PERK_SCALES.barrel_target_stamp_ms.load(Ordering::Relaxed);
+        if prev == 0 || now.wrapping_sub(prev) >= 100 {
+            PERK_SCALES.barrel_target_stamp_ms.store(now, Ordering::Relaxed);
+        }
+    } else if PERK_SCALES.barrel_target_stamp_ms.load(Ordering::Relaxed) != 0 {
+        PERK_SCALES.barrel_target_stamp_ms.store(0, Ordering::Relaxed);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn Hooked_SmartGunUpdate(handler: usize, dt: f32) {
     // SAFETY: `SMART_GUN_UPDATE_ORIG` is populated by `install_chain` before the hook is enabled.
     unsafe {
         let original: SmartUpdateFn = core::mem::transmute::<*mut c_void, SmartUpdateFn>(SMART_GUN_UPDATE_ORIG);
-        let pct = CyberpunkVR_SmartConeScalePct.load(Ordering::Relaxed);
-        if pct > 100 && smart_handler_is_player(handler) {
+        let is_player = smart_handler_is_player(handler);
+        let pct = CyberpunkVR_SmartConeScalePct.load(Ordering::Relaxed)
+            + PERK_SCALES.smart_cone_bonus_pct.load(Ordering::Relaxed);
+        if is_player {
+            let raw_spread: f32 = rd(handler + SMART_SPREAD_MULT_OFFSET);
+            if let Some(clamped) = clamp_smart_spread_mult(raw_spread) {
+                wr(handler + SMART_SPREAD_MULT_OFFSET, clamped);
+                CyberpunkVR_SmartSpreadClamps.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if pct > 100 && is_player {
             let scale = (pct as f32 * 0.01).min(3.0);
             let mut saved = [0.0f32; SMART_ANGLE_OFFSETS.len()];
             let mut any_scaled = false;
@@ -354,6 +611,15 @@ pub unsafe extern "C" fn Hooked_SmartGunUpdate(handler: usize, dt: f32) {
         } else {
             original(handler, dt);
         }
+        // Re-clamp AFTER `original` (and do NOT restore) because `SmartGunHandler::Update` may refresh
+        // `handler + 0xE8` from stats and `Attack_Projectile::StartAttack` reads it outside `Update`.
+        if is_player {
+            let post_spread: f32 = rd(handler + SMART_SPREAD_MULT_OFFSET);
+            if let Some(clamped) = clamp_smart_spread_mult(post_spread) {
+                wr(handler + SMART_SPREAD_MULT_OFFSET, clamped);
+                CyberpunkVR_SmartSpreadClamps.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -365,31 +631,35 @@ pub unsafe extern "C" fn Hooked_SmartGunUpdateLockTimers(handler: usize, targets
         let original: SmartLockTimersFn =
             core::mem::transmute::<*mut c_void, SmartLockTimersFn>(SMART_GUN_LOCK_TIMERS_ORIG);
         let res = original(handler, targets, dt);
-        let grace_ms = CyberpunkVR_SmartLockGraceMs.load(Ordering::Relaxed);
-        if grace_ms > 0 && targets != 0 && smart_handler_is_player(handler) {
-            let grace_secs = (grace_ms as f32 * 0.001).min(2.0);
+        if targets != 0 && smart_handler_is_player(handler) {
+            let grace_ms = CyberpunkVR_SmartLockGraceMs.load(Ordering::Relaxed);
+            let grace_secs = if grace_ms > 0 { (grace_ms as f32 * 0.001).min(2.0) } else { 0.0 };
             let data: usize = rd(targets);
             let count: u32 = rd(targets + 12);
             if data >= 0x10000 && count > 0 && count <= 128 {
                 let mut holds = 0u64;
+                let mut sticky_boosts = 0u64;
                 for i in 0..count as usize {
                     let entry = data + i * SMART_TARGET_STRIDE;
                     let mut state: u32 = rd(entry + 32);
                     let prev_state: u32 = rd(entry + 36);
                     let time_locking: f32 = rd(entry + 56);
                     let mut time_unlocking: f32 = rd(entry + 60);
+                    let score: f32 = rd(entry + 64);
                     let has_los: u8 = rd(entry + 72);
                     let orig_state = state;
                     let orig_unlocking = time_unlocking;
-                    if apply_locking_grace_entry(
-                        &mut state,
-                        prev_state,
-                        time_locking,
-                        &mut time_unlocking,
-                        has_los,
-                        dt,
-                        grace_secs,
-                    ) {
+                    if grace_secs > 0.0
+                        && apply_locking_grace_entry(
+                            &mut state,
+                            prev_state,
+                            time_locking,
+                            &mut time_unlocking,
+                            has_los,
+                            dt,
+                            grace_secs,
+                        )
+                    {
                         holds += 1;
                     }
                     if state != orig_state {
@@ -398,9 +668,18 @@ pub unsafe extern "C" fn Hooked_SmartGunUpdateLockTimers(handler: usize, targets
                     if time_unlocking.to_bits() != orig_unlocking.to_bits() {
                         wr(entry + 60, time_unlocking);
                     }
+                    if let Some(boosted) =
+                        apply_sticky_target_score(state, prev_state, time_locking, time_unlocking, has_los, score)
+                    {
+                        wr(entry + 64, boosted);
+                        sticky_boosts += 1;
+                    }
                 }
                 if holds > 0 {
                     CyberpunkVR_SmartLockGraceHolds.fetch_add(holds, Ordering::Relaxed);
+                }
+                if sticky_boosts > 0 {
+                    CyberpunkVR_SmartStickyScoreBoosts.fetch_add(sticky_boosts, Ordering::Relaxed);
                 }
             }
         }
@@ -455,8 +734,11 @@ pub unsafe extern "C" fn Hooked_WaTargetingUpdate(rcx: usize, rdx: usize, r8: us
                     let mut centered = false;
                     let mut smart_state = 0;
                     let smart_at = super::provider::SMART_WEAPON_STAMP_MS.load(Ordering::Relaxed);
+                    let barrel_at = PERK_SCALES.barrel_target_stamp_ms.load(Ordering::Relaxed);
                     let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
-                    if CyberpunkVR_SmartLockBarrel.load(Ordering::Relaxed) != 0 && smart_at != 0 && now.wrapping_sub(smart_at) < 250 {
+                    let smart_live = CyberpunkVR_SmartLockBarrel.load(Ordering::Relaxed) != 0 && smart_at != 0 && now.wrapping_sub(smart_at) < 250;
+                    let barrel_live = CyberpunkVR_SmartLockBarrel.load(Ordering::Relaxed) != 0 && barrel_at != 0 && now.wrapping_sub(barrel_at) < 250;
+                    if smart_live || barrel_live {
                         let q = super::provider::muzzle_q();
                         smart_state = 2;
                         if q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] > 0.5 {
@@ -464,20 +746,22 @@ pub unsafe extern "C" fn Hooked_WaTargetingUpdate(rcx: usize, rdx: usize, r8: us
                             let along = aim_targeting_along(rcx, player, entity, &barrel);
                             smart_state = along;
                             centered = along == AIM_APPLIED;
-                            if centered {
+                            if centered && smart_live {
                                 CyberpunkVR_SmartBarrelUpdates.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                    } else if let Ok(mut g) = LAST_SMART_BARREL.try_lock() {
-                        *g = None;
+                    } else {
+                        store_last_smart_barrel(None);
                     }
                     CyberpunkVR_SmartBarrelState.store(smart_state, Ordering::Relaxed);
                     if !centered {
                         centered = center_head_gaze(rcx, player, entity, cvr_cpp_gaze_tangent_y());
                     }
-                    if let Some(cur_fwd) = read::<[f32; 4]>(rcx + TARGETING_DEFAULT_FORWARD) {
-                        if let Ok(mut g) = LAST_TARGETING_FWD.try_lock() {
-                            *g = [cur_fwd[0], cur_fwd[1], cur_fwd[2]];
+                    if !LOGGED_SPREAD_AXIS.load(Ordering::Relaxed) {
+                        if let Some(cur_fwd) = read::<[f32; 4]>(rcx + TARGETING_DEFAULT_FORWARD) {
+                            if let Ok(mut g) = LAST_TARGETING_FWD.try_lock() {
+                                *g = [cur_fwd[0], cur_fwd[1], cur_fwd[2]];
+                            }
                         }
                     }
                     if diagnostics() {
@@ -600,7 +884,7 @@ unsafe fn aim_targeting_along(state: usize, player: usize, entity: u64, barrel: 
         }
         // A non-camera ray (a scripted aiming override) is left alone, unless `old` is our own previous-frame
         // smart-gun barrel vector (which differs from head forward whenever the gun is aimed >11.5 deg off gaze).
-        let prev_barrel = LAST_SMART_BARREL.lock().ok().and_then(|g| *g);
+        let prev_barrel = load_last_smart_barrel();
         let matches_prev_barrel = prev_barrel.is_some_and(|pb| old[0] * pb[0] + old[1] * pb[1] + old[2] * pb[2] >= 0.98);
         if old[0] * f[0] + old[1] * f[1] + old[2] * f[2] < 0.98 && !matches_prev_barrel {
             return AIM_SCRIPTED_RAY;
@@ -654,9 +938,7 @@ unsafe fn aim_targeting_along(state: usize, player: usize, entity: u64, barrel: 
                 }
             }
         }
-        if let Ok(mut g) = LAST_SMART_BARREL.lock() {
-            *g = Some(b);
-        }
+        store_last_smart_barrel(Some(b));
         AIM_APPLIED
     }
 }
@@ -1354,16 +1636,34 @@ pub unsafe extern "C" fn Hooked_WaPhysicalRayForward(rcx: usize, rdx: usize, out
             cone_centre = cone.1;
             have_cone = cone_centre[0] * cone_centre[0] + cone_centre[1] * cone_centre[1] + cone_centre[2] * cone_centre[2] > 1e-6;
         }
+        // Deadeye 5° Silent Aim cone (worker-thread safe; LoS pre-verified on main thread).
+        let aim_forward = sample_deadeye_aim(forward, left_gun).unwrap_or(forward);
+        // Optional VR perk spread reduction (Tunnel Vision -20%, Bullet Ballet, Spice of Life): shrink angular
+        // spread around `cone_centre` before mapping onto `aim_forward`.
+        let mut eff_raw = raw;
+        let spread_scale = f32::from_bits(PERK_SCALES.spread_scale.load(Ordering::Relaxed)).clamp(0.25, 1.5);
+        if have_cone && (spread_scale - 1.0).abs() > 0.01 {
+            let dot = (raw[0] * cone_centre[0] + raw[1] * cone_centre[1] + raw[2] * cone_centre[2]).clamp(-1.0, 1.0);
+            if dot > 0.90 && dot < 0.999_999 {
+                let bx = cone_centre[0] + (raw[0] - cone_centre[0]) * spread_scale;
+                let by = cone_centre[1] + (raw[1] - cone_centre[1]) * spread_scale;
+                let bz = cone_centre[2] + (raw[2] - cone_centre[2]) * spread_scale;
+                let bl = sqrt(bx * bx + by * by + bz * bz);
+                if bl > 1e-5 && bl.is_finite() {
+                    eff_raw = [bx / bl, by / bl, bz / bl];
+                }
+            }
+        }
         // ONE ROTATION, CONE AXIS -> BARREL AXIS, APPLIED TO THE PELLET AS IT CAME.
         let spread_delta = if have_cone {
-            let Some(q) = rotation_between(&cone_centre, &forward) else { return result };
+            let Some(q) = rotation_between(&cone_centre, &aim_forward) else { return result };
             count(&CyberpunkVR_DebugPhysicalRayConeRays);
             q
         } else {
-            let Some(q) = rotation_between(&raw, &forward) else { return result };
+            let Some(q) = rotation_between(&eff_raw, &aim_forward) else { return result };
             q
         };
-        let redirected = rotate_vector(&spread_delta, &raw);
+        let redirected = rotate_vector(&spread_delta, &eff_raw);
         let length_sq = redirected[0] * redirected[0] + redirected[1] * redirected[1] + redirected[2] * redirected[2];
         if length_sq < 1e-6 || !length_sq.is_finite() {
             return result;
@@ -1651,5 +1951,35 @@ mod tests {
         assert_eq!(state, SMART_STATE_VISIBLE);
         assert!(!apply_locking_grace_entry(&mut state, SMART_STATE_LOCKING, 0.6, &mut unlocking, 0, 0.1, grace));
         assert_eq!(state, SMART_STATE_VISIBLE);
+    }
+
+    #[test]
+    fn smart_spread_mult_clamps_sidewinder_and_leaves_low_values_alone() {
+        assert_eq!(clamp_smart_spread_mult(5.0), Some(SMART_VR_MAX_SPREAD_MULT));
+        assert_eq!(clamp_smart_spread_mult(0.5), Some(SMART_VR_MAX_SPREAD_MULT));
+        assert_eq!(clamp_smart_spread_mult(0.08), None);
+        assert_eq!(clamp_smart_spread_mult(0.0), None);
+        assert_eq!(clamp_smart_spread_mult(-1.0), None);
+        assert_eq!(clamp_smart_spread_mult(f32::NAN), None);
+        assert_eq!(clamp_smart_spread_mult(100.0), None);
+    }
+
+    #[test]
+    fn sticky_target_score_prevents_ads_cliff_and_multitarget_pingpong() {
+        // Held locked enemy (even far from ADS center, raw score = -500) must beat a newly locked
+        // rival sitting dead-center inside the +10,000 ADS cliff (raw score = 10,000 + 0).
+        let held = apply_sticky_target_score(SMART_STATE_LOCKED, SMART_STATE_LOCKED, 0.5, 0.0, 1, -500.0).unwrap();
+        let rival_locking = apply_sticky_target_score(SMART_STATE_LOCKING, SMART_STATE_LOCKING, 0.4, 0.0, 1, 10_000.0).unwrap();
+        assert!(held > rival_locking, "held={held} must beat rival_locking={rival_locking}");
+
+        // Held locked enemy beats newly-promoted excess target (`prev=Locking, state=Locked`) to stop 16<->4 thrash.
+        let newly_promoted = apply_sticky_target_score(SMART_STATE_LOCKED, SMART_STATE_LOCKING, 0.5, 0.0, 1, 500.0).unwrap();
+        assert!(held > newly_promoted, "held={held} must beat newly_promoted={newly_promoted}");
+
+        // Out-of-cone grace-held locking target (`time_unlocking > 0`) gets NO bonus so it never steals a slot.
+        assert_eq!(apply_sticky_target_score(SMART_STATE_LOCKING, SMART_STATE_LOCKING, 0.6, 0.12, 1, 100.0), None);
+
+        // No LOS -> never boosted.
+        assert_eq!(apply_sticky_target_score(SMART_STATE_LOCKED, SMART_STATE_LOCKED, 0.5, 0.0, 0, 100.0), None);
     }
 }

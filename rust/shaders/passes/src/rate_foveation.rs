@@ -10,9 +10,10 @@ use spirv_std::{spirv, Image};
 type Rates = Image!(2D, format = r8ui, sampled = false);
 
 /// b0: grid (tiles across, tiles down, the tile's size in pixels, the right eye's first pixel column or 0), mode (0 /
-/// 1 2x2 outside the centre / 2 also 4x4 outside the ring; the coarsest rate's log2; the hidden test on), and per eye
-/// in its own pixels: the full-rate centre and the ring (left, top, right, bottom), the lens axis (x, y), the visible
-/// ellipse's radii (left, right, up, down) and the FOV's rectangle.
+/// 1 2x2 outside the centre / 2 also 4x4 outside the ring; the coarsest rate's log2; the hidden test on; overwrite all
+/// tiles when engine shading-rate compute is bypassed), and per eye in its own pixels: the full-rate centre and the
+/// ring (left, top, right, bottom), the lens axis (x, y), the visible ellipse's radii (left, right, up, down) and the
+/// FOV's rectangle.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Foveation {
@@ -50,42 +51,48 @@ pub fn foveate(
     let mut a = vec2(id.x as f32 * tile, id.y as f32 * tile);
     let mut b = a + vec2(tile, tile);
     let mut eye = 0u32;
+    let mut seam_tile = false;
     if k.grid.w > 0 {
         let seam = k.grid.w as f32;
-        // a tile over the eyes' seam keeps the engine's rate
         if a.x < seam && b.x > seam {
-            return;
-        }
-        if a.x >= seam {
+            seam_tile = true;
+        } else if a.x >= seam {
             eye = 1;
             a.x -= seam;
             b.x -= seam;
         }
     }
     let mut level = 0u32;
-    if k.mode.x > 0 && outside(pick(&k.centre, eye), a, b) {
-        level = if k.mode.x == 2 && outside(pick(&k.ring, eye), a, b) { 2 } else { 1 };
-    }
-    if k.mode.z != 0 {
-        let mut hidden = outside(pick(&k.fov, eye), a, b);
-        if !hidden {
-            let axis = pick(&k.axis, eye);
-            let radii = pick(&k.radii, eye);
-            // the tile's point nearest the axis: an axis-aligned ellipse quadrant is nearest there
-            let q = vec2(axis.x.max(a.x).min(b.x) - axis.x, axis.y.max(a.y).min(b.y) - axis.y);
-            let r = vec2(if q.x < 0.0 { radii.x } else { radii.y }, if q.y < 0.0 { radii.z } else { radii.w });
-            let n = vec2(q.x / r.x.max(1e-3), q.y / r.y.max(1e-3));
-            hidden = n.x * n.x + n.y * n.y > 1.0;
+    if !seam_tile {
+        if k.mode.x > 0 && outside(pick(&k.centre, eye), a, b) {
+            level = if k.mode.x == 2 && outside(pick(&k.ring, eye), a, b) { 2 } else { 1 };
         }
-        if hidden {
-            level = 2;
+        if k.mode.z != 0 {
+            let mut hidden = outside(pick(&k.fov, eye), a, b);
+            if !hidden {
+                let axis = pick(&k.axis, eye);
+                let radii = pick(&k.radii, eye);
+                // the tile's point nearest the axis: an axis-aligned ellipse quadrant is nearest there
+                let q = vec2(axis.x.max(a.x).min(b.x) - axis.x, axis.y.max(a.y).min(b.y) - axis.y);
+                let r = vec2(if q.x < 0.0 { radii.x } else { radii.y }, if q.y < 0.0 { radii.z } else { radii.w });
+                let n = vec2(q.x / r.x.max(1e-3), q.y / r.y.max(1e-3));
+                hidden = n.x * n.x + n.y * n.y > 1.0;
+            }
+            if hidden {
+                level = 2;
+            }
         }
-    }
-    level = level.min(k.mode.y);
-    if level == 0 {
-        return;
+        level = level.min(k.mode.y);
     }
     let at = UVec2::new(id.x, id.y);
+    if k.mode.w != 0 {
+        let rate = (level << 2) | level;
+        unsafe { rates.write(at, rate) };
+        return;
+    }
+    if seam_tile || level == 0 {
+        return;
+    }
     let e: u32 = rates.read(at);
     let rate = ((e >> 2).max(level) << 2) | (e & 3).max(level);
     unsafe { rates.write(at, rate) };
