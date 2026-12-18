@@ -175,7 +175,7 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
         layer_proj.ty = xr::StructureType::COMPOSITION_LAYER_PROJECTION;
         let mut layer_quad: xr::CompositionLayerQuad = core::mem::zeroed();
         layer_quad.ty = xr::StructureType::COMPOSITION_LAYER_QUAD;
-        const LAYERS: usize = 1 + 3;
+        const LAYERS: usize = 1 + 3 + cvr_xr::loading_spinner::QUADS;
         let mut layers: [*const xr::CompositionLayerBaseHeader; LAYERS] =
             [core::ptr::null(); LAYERS];
 
@@ -253,6 +253,16 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
                 end_info.layer_count += 1;
             }
         }
+        let at = end_info.layer_count as usize;
+        end_info.layer_count += cvr_xr::loading_spinner::prepare(
+            c.session,
+            c.local_space,
+            c.device,
+            c.queue,
+            c.display_time,
+            layers.as_mut_ptr().add(at),
+            LAYERS - at,
+        ) as u32;
         if c.menu_blink > 0.0 || c.curtain_shut {
             end_info.layer_count = 1;
         }
