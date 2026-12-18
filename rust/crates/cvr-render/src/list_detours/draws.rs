@@ -193,6 +193,17 @@ fn marker_in(list: List, which: &'static std::thread::LocalKey<Cell<Marker>>, ct
 static WRAPPER_VTABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// The wrapper vtable's originals: DrawInstanced, DrawIndexedInstanced, Dispatch, ClearDepthStencilView.
 static WRAP: [core::sync::atomic::AtomicUsize; 4] = [const { core::sync::atomic::AtomicUsize::new(0) }; 4];
+/// A profiler range of its own for DispatchRays (detail 0x400000). Without it the rays were billed to the
+/// range left open before them (MarkTransparentShadow showed 3.4 ms for 64 triangles and 112 pixels).
+pub(super) fn ray_profile_mark(list: List) {
+    // SAFETY: the profiler's flag.
+    if unsafe { (*cvr_scene_profile_active()).load(Relaxed) } {
+        let ctx = Context::read();
+        let node = ctx.node();
+        // SAFETY: the engine's list.
+        unsafe { cvr_scene_profile_mark(list, node, ctx.side, core::ptr::null_mut(), 0x400000) };
+    }
+}
 /// maybe_marker.
 fn marker(list: List, ctx: &Context, raster: bool) {
     // SAFETY: the profiler's flag.
