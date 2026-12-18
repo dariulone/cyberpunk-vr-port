@@ -1401,15 +1401,37 @@ fn fresh() -> State {
     }
 }
 
+/// WHEN THE EYE WAS LAST ON A SIGHT'S LINE: a scope's or built-in sight's (`looking`) or the iron sights'
+/// (`iron_looking`). no_anims.rs reads it as aiming for the trigger mode's change, so a tech weapon held up to the eye
+/// switches to its charge mode as the game's own ADS would. Lock-free, as the state machine's decisions may be asked
+/// on a job thread: milliseconds since SIGHT_EPOCH, plus one (0 = never sighted).
+static LAST_SIGHTED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SIGHT_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// How long a sighting outlasts the eye leaving the line (ms): recoil and a breath must not flick the trigger mode.
+const SIGHTED_HOLD_MS: u64 = 400;
+fn sight_clock_ms() -> u64 {
+    SIGHT_EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+/// The eye is on a sight's line now, or was within SIGHTED_HOLD_MS.
+pub(in crate::mechanics) fn physically_sighting() -> bool {
+    let last = LAST_SIGHTED_MS.load(std::sync::atomic::Ordering::Relaxed);
+    last != 0 && sight_clock_ms().saturating_sub(last) <= SIGHTED_HOLD_MS
+}
+
 /// The mod's onUpdate: the update, then the path published.
 pub(in crate::mechanics) fn tick(dt: f32) {
     let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
     let s = guard.get_or_insert_with(fresh);
-    if let Err(e) = update(s, f64::from(dt)) {
+    let updated = update(s, f64::from(dt));
+    let ok = updated.is_ok();
+    if let Err(e) = updated {
         if s.error.as_deref() != Some(e.as_str()) {
             log!("[mechanics] optics: {e}\n");
         }
         s.error = Some(e);
+    }
+    if ok && (s.looking || s.iron_looking) {
+        LAST_SIGHTED_MS.store(sight_clock_ms(), std::sync::atomic::Ordering::Relaxed);
     }
     let code = s.path.code();
     VR_EYE_ADS.store(s.looking || s.iron_looking, std::sync::atomic::Ordering::Relaxed);
