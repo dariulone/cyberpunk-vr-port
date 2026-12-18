@@ -421,6 +421,9 @@ impl FullRate {
         unsafe { set(list, 0, passthrough.as_ptr()) };
         out
     }
+    fn active(&self) -> bool {
+        self.set.is_some()
+    }
 }
 impl Drop for FullRate {
     fn drop(&mut self) {
@@ -569,6 +572,8 @@ pub unsafe extern "system" fn draw_instanced(list: List, vertices: u32, instance
                     e.head[head::SHADING_IMAGE],
                 )
             });
+            let _mismatch_vrs = (!_lights_vrs.as_ref().is_some_and(crate::rate_foveation::LightsVrsGuard::active))
+                .then(|| crate::rate_foveation::begin_mismatch_guard(list, node, e.head[head::SHADING_RATE]));
             cvr_scene_profile_draw_begin(list);
             original(list, vertices, instances, start_vertex, start_instance);
             cvr_scene_profile_draw_end(list);
@@ -755,9 +760,11 @@ pub unsafe extern "system" fn draw_indexed(list: List, indices: u32, instances: 
             handoff_draw(list);
             access_shader(list, true);
             let action = cost_action(list, &ctx);
-            let _full_rate = FullRate::new(list, current_pso(), e.head[head::SHADING_RATE]);
             let single = [indices, instances, first, base_vertex as u32, start_instance];
             if action != CostAction::Skip && !cvr_lh_single_pass(2, list, node as u64, 2, single.as_ptr().cast()) {
+                let _full_rate = FullRate::new(list, current_pso(), e.head[head::SHADING_RATE]);
+                let _mismatch_vrs = (!_full_rate.active())
+                    .then(|| crate::rate_foveation::begin_mismatch_guard(list, node, e.head[head::SHADING_RATE]));
                 {
                     let _cost = CostScissor::new(list, e, action);
                     cvr_scene_profile_draw_begin(list);
@@ -874,6 +881,7 @@ pub unsafe extern "system" fn execute_indirect(list: List, signature: *mut c_voi
                 let action = if stride != 0 { cost_action(list, &ctx) } else { CostAction::Forward };
                 if action != CostAction::Skip {
                     let _cost = CostScissor::new(list, e, action);
+                    let _mismatch_vrs = crate::rate_foveation::begin_mismatch_guard(list, ctx.node(), e.head[head::SHADING_RATE]);
                     original(list, signature, max, arguments, offset, counter, counter_offset);
                 }
                 draw_recorded(list);
