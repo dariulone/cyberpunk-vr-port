@@ -111,8 +111,8 @@ struct State {
 unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-/// The state for a hook. The tick holds the lock across its script calls; a hook fired from inside one of them finds
-/// it held and does nothing (std's Mutex is not re-entrant: waiting would never end).
+/// The state for a hook or a release. The tick holds the lock across its script calls; a hook fired from inside one of
+/// them finds it held and does nothing (std's Mutex is not re-entrant: waiting would never end).
 fn hook_state() -> Option<MutexGuard<'static, Option<State>>> {
     match STATE.try_lock() {
         Ok(g) => Some(g),
@@ -128,16 +128,19 @@ fn same(a: &WeakHandle, b: &Handle) -> bool {
 }
 
 // ---------------------------------------------------------------- the roster's callbacks
-/// The readout's controller, kept weakly (any of its callbacks also tells us, if this one came before our hooks).
+/// The readout's controller, kept weakly: set by its OnInitialize; its other callbacks adopt it only while none is
+/// alive (one initialised before our hooks were in), so a second controller can't make it change hands every callback.
 fn remember(s: &mut State, this: &Handle) {
-    if !this.is_null() && !same(&s.roster, this) {
+    if !this.is_null() && s.roster.alive_instance().is_null() {
         s.roster = WeakHandle::from_handle(this);
     }
 }
 fn on_initialize(call: &mut Call) {
     let this = call.this();
     if let Some(mut g) = hook_state() {
-        remember(g.get_or_insert_with(State::default), &this);
+        if !this.is_null() {
+            g.get_or_insert_with(State::default).roster = WeakHandle::from_handle(&this);
+        }
     }
 }
 /// The readout going away (a load, a death, fast travel): what we borrowed goes back first, while its home still exists.
@@ -198,7 +201,7 @@ fn unfold_after(call: &mut Call) {
     let Some(mut g) = hook_state() else { return };
     let s = g.get_or_insert_with(State::default);
     remember(s, &this);
-    if !folded(&this) {
+    if same(&s.roster, &this) && !folded(&this) {
         s.end_transition = true;
     }
 }
@@ -653,11 +656,11 @@ fn hide_launcher(s: &mut State) {
 }
 /// The launcher's charges beside the left palm while it is out (the line logged when it changes; "" for none).
 fn launcher(s: &mut State) -> &'static str {
-    let pl = super::belt::player();
+    let pl = if on() { super::belt::player() } else { Handle::null() };
     let left = if pl.is_null() { Handle::null() } else { super::belt::in_slot(&pl, "AttachmentSlots.WeaponLeft") };
     let out = super::menu_rt::is_a(&left, "WeaponObject") && super::melee::weapon_is_type(&left, "Cyb_Launcher");
     let roster = s.roster.lock();
-    if !on() || !out || roster.is_null() {
+    if !out || roster.is_null() {
         hide_launcher(s);
         return "";
     }
@@ -674,8 +677,10 @@ fn launcher(s: &mut State) -> &'static str {
     if record != s.launcher.record {
         s.launcher.record = record;
         let rec = rt::static_obj("TweakDBInterface", "GetItemRecord", &[A::Name(record)]);
-        let key = rt::call(&rec, "DisplayName", &[]).map_or(0, |o| Val::of(&o).name_hash());
-        ink::set_text(&s.launcher.name.lock(), &super::menu_data::loc_name(key));
+        // as the VR menu names items (menu_invdata, menu_crafting): the record's DisplayName key, then its text
+        let key = super::menu_rt::id(&rec, "DisplayName", &[]);
+        let name = rt::global_call("GetLocalizedItemNameByCName", &[A::Name(key)]).map(|o| Val::of(&o).text()).unwrap_or_default();
+        ink::set_text(&s.launcher.name.lock(), &name);
     }
     let charges = rt::num(&pl, "GetProjectileLauncherCharges", &[]).unwrap_or(0.0) as i64;
     let most = super::belt::entity_hash(&pl).map_or(0.0, |e| super::melee::stat(e, "ProjectileLauncherMaxCharges")) as i64;
@@ -722,9 +727,10 @@ pub(super) fn tick(_dt: f32) {
         s.launcher_report = launcher;
     }
 }
-/// Everything given back (the readout to its home, the anchors cleared) and every handle dropped.
+/// Everything given back (the readout to its home, the anchors cleared) and every handle dropped. Skipped if reached
+/// from inside one of the tick's own script calls (the state holds only weak handles; the next release drops them).
 fn release(why: &str) {
-    let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(mut g) = hook_state() else { return };
     if let Some(s) = g.as_mut() {
         give_back(s, why);
         hide_launcher(s);
