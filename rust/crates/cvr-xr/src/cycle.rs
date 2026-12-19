@@ -86,6 +86,7 @@ pub unsafe extern "C" fn cvr_xr_cycle_hands(input: *const CycleHandsIn) {
             active_count += 1;
         }
         let sync_res = if active_count > 0 {
+            let _gaze_sync_guard = (eye_set != 0).then(crate::eye_gaze::begin_sync_actions);
             let sync = xr::ActionsSyncInfo {
                 ty: xr::StructureType::ACTIONS_SYNC_INFO,
                 next: core::ptr::null(),

@@ -675,8 +675,16 @@ pub unsafe extern "C" fn cvr_asym_view_prepare(
     };
     stop_preparing();
     if side == 0 {
-        engine_stereo::note_main_prepared(view as usize);
+        if engine_stereo::enabled() {
+            engine_stereo::note_main_prepared(view as usize);
+        } else {
+            // 2-view stereo / AER / mono: reuse VRCAM's latch if VRCAM prepared first, else latch now.
+            crate::eye_gaze::latch_frame_for_view(0);
+        }
         publish_main_zoom(view as usize);
+    } else if side == 1 && !engine_stereo::enabled() {
+        // 2-view stereo: VRCAM prepares before MAIN, so latch once here and share with MAIN.
+        crate::eye_gaze::latch_frame_for_view(1);
     }
     if side >= 0 && diagnostics(rt) {
         let _ = read_built(rt, view as usize, side as usize);
