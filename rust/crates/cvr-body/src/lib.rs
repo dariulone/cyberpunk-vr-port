@@ -35,6 +35,8 @@ pub mod tracking;
 pub mod vr_overlay;
 pub mod vec2;
 pub mod vehicle_minimap;
+/// Where the weapon readout hangs beside the gun, and its out-of-ammo blink (cvr-ffi mechanics/weapon_readout.rs).
+pub mod weapon_readout_math;
 pub mod xr;
 pub mod yaw_follower;
 pub mod fbt_cross;

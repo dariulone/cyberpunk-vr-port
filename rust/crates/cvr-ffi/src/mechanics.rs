@@ -135,6 +135,7 @@ pub(crate) mod journal_watch;
 pub(crate) mod engine_services;
 mod workspot;
 mod wilson_range;
+mod weapon_readout;
 mod shooting_range;
 mod shooting_range_spawner;
 mod shooting_range_targets;
@@ -665,6 +666,7 @@ fn update_frame() -> bool {
         arm_b::tick(dt);
         aim_threat::tick();
         wilson_range::tick();
+        weapon_readout::tick(dt);
         shooting_range::tick(dt);
         vrcam_select::tick();
         hud_panel::tick();
@@ -723,6 +725,7 @@ pub(in crate::mechanics) fn detach_session_handles() {
     force_fpp::detach();
     camera_assist_guard::detach();
     aim_threat::detach();
+    weapon_readout::detach();
     menu_wheel::detach();
     menu_main::detach();
     ladder::clear_captured();
@@ -822,6 +825,7 @@ pub unsafe extern "C" fn exit(_app: *mut GameApplication) -> bool {
         arm_b::shutdown();
         aim_threat::shutdown();
         wilson_range::shutdown();
+        weapon_readout::shutdown();
         shooting_range::shutdown();
         story_attention::shutdown();
         keypad_input::shutdown();

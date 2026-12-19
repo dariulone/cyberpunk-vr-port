@@ -2593,6 +2593,8 @@ pub unsafe extern "C" fn cvr_draw_live_controls_hud(state: *mut LiveControlsUiSt
         changed |= ui::slider_float(c"Brightness", &mut st.xrHudBrightness, 0.25, 3.0, c"%.2fx");
         changed |= ui::slider_float(c"Shadow / outline", &mut st.xrHudShadow, 0.0, 2.0, c"%.2fx");
         changed |= ui::slider_float(c"Glow", &mut st.xrHudGlow, 0.0, 2.0, c"%.2fx");
+        changed |= checkbox_int(c"Weapon readout at the gun", &mut st.xrWeaponReadout);
+        ui::tooltip(c"The weapon's name, icon and ammo hang beside the gun in your hand, on the outside of that hand,\ninstead of on the HUD; an empty gun with no ammo left blinks its count. The Projectile Launch\nSystem's charges show beside the left palm while it is out. Off: all on the HUD as before.");
         ui::rec_section_end();
     }
 
