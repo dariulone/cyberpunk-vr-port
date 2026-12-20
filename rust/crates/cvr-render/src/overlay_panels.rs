@@ -1247,7 +1247,16 @@ pub unsafe extern "C" fn cvr_draw_driving_controls(state: *mut LiveControlsUiSta
                 changed = true;
             }
             ui::tooltip(c"How close your hand has to be to the animated hand before the\ngrip counts as grabbing the wheel. Bigger = easier to catch a\nwheel you cannot see; too big and every grip in a car grabs.");
-            use cvr_settings::wheel_range::{bike_bar_lock_degrees, bike_body_lean_share, BIKE_BAR_LOCK_MAX, BIKE_BAR_LOCK_MIN};
+            use cvr_settings::wheel_range::{
+                bike_bar_lock_degrees, bike_body_lean_share, car_wheel_lock_degrees, BIKE_BAR_LOCK_MAX,
+                BIKE_BAR_LOCK_MIN, CAR_WHEEL_LOCK_MAX, CAR_WHEEL_LOCK_MIN,
+            };
+            let mut cm = car_wheel_lock_degrees(st.xrWheelSteerMaxDeg);
+            if ui::slider_float(c"Car full lock at (deg)", &mut cm, CAR_WHEEL_LOCK_MIN, CAR_WHEEL_LOCK_MAX, c"%.0f") {
+                st.xrWheelSteerMaxDeg = cm;
+                changed = true;
+            }
+            ui::tooltip(c"Car steering wheel: how far your hands turn (per side) to reach full lock.\n163 deg = 1:1 with the cabin wheel (default). Lower = more sensitive,\nso smaller hand movements turn harder without overhand regripping.");
             let mut m = bike_bar_lock_degrees(st.xrBikeBarLockDeg);
             if ui::slider_float(c"Bike full lock at (deg)", &mut m, BIKE_BAR_LOCK_MIN, BIKE_BAR_LOCK_MAX, c"%.0f") {
                 st.xrBikeBarLockDeg = m;
