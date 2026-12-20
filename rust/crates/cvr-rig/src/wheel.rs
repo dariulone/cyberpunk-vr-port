@@ -733,6 +733,7 @@ mod tests {
         assert!((step(&mut w, 45.0) - 0.5).abs() < 1e-2);
         assert!((step(&mut w, 90.0) - 1.0).abs() < 1e-3);
         assert!((step(&mut w, 110.0) - 1.0).abs() < 1e-3);
+        assert!((step(&mut w, 75.0) - (75.0 / 90.0)).abs() < 1e-2);
         assert!((step(&mut w, 45.0) - 0.5).abs() < 1e-2);
         assert!(step(&mut w, 0.0).abs() < 1e-3);
     }
