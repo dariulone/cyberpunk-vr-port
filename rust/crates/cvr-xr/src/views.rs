@@ -320,7 +320,8 @@ pub extern "C" fn cvr_xr_locate_views(display_time: i64, asym_active: bool, asym
         out.ipd = (dx * dx + dy * dy + dz * dz).sqrt();
         let fov = |f: &xr::Fovf| cvr_camera::projection::Fov { angle_left: f.angle_left, angle_right: f.angle_right, angle_up: f.angle_up, angle_down: f.angle_down };
         let pair = [fov(&v0.fov), fov(&v1.fov)];
-        if asym_active {
+        // Under a forced FOV the windows are the symmetric pair, whose gaze centre is zero: nothing to compute.
+        if asym_active && !cvr_camera::projection::forced_fov_active(unsafe { GetForcedFov() }) {
             let q = |o: &xr::Quaternionf| cvr_body::xr::Quat { x: o.x, y: o.y, z: o.z, w: o.w };
             let ori = [q(&v0.pose.orientation), q(&v1.pose.orientation)];
             if let Some(w) = cvr_camera::projection::windows(&pair, Some(&ori), asym_guard, asym_target) {

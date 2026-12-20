@@ -84,8 +84,6 @@ pub struct Runtime {
     /// OpenXRManager::GetAsymmetricEyeWindows into two windows.
     pub eye_windows: extern "C" fn(out: *mut EyeWindow, fit_target: bool) -> bool,
     pub is_main_view: extern "C" fn(view: *const u8) -> bool,
-    /// GetForcedFov.
-    pub forced_fov: extern "C" fn() -> f32,
 }
 // SAFETY: exported variables and functions of the C++ half, alive for the process.
 unsafe impl Sync for Runtime {}
@@ -233,15 +231,12 @@ fn windows(rt: &Runtime, fit_target: bool) -> Option<[EyeWindow; 2]> {
     (rt.eye_windows)(w.as_mut_ptr(), fit_target).then_some(w)
 }
 
-/// The mode in effect: a forced FOV turns the windows (1) off, so the world matches the planes and the submit.
+/// The mode in effect. A forced FOV does not turn the windows off (#467): the windows themselves take the
+/// symmetric shape the force asks for (eye_windows' forced branch), so the world, the planes and the submit keep
+/// agreeing on one frustum.
 fn mode(rt: &Runtime) -> i32 {
     // SAFETY: an export of the C++ half.
-    let mode = unsafe { get(rt.mode) };
-    if mode == 1 && cvr_camera::projection::forced_fov_active((rt.forced_fov)()) {
-        0
-    } else {
-        mode
-    }
+    unsafe { get(rt.mode) }
 }
 
 fn main_eye(rt: &Runtime) -> usize {

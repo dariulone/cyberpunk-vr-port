@@ -153,14 +153,13 @@ mod abi {
         if mono {
             let (fov_width, fov_height) = mono_size((buffer.Width, buffer.Height), (resource.Width, resource.Height));
             let mut inputs =
-                MonoInputs { present: count, fov_width, fov_height, asym_guard: 0.0, asym_target: 0.0, asym_active: false };
+                MonoInputs { present: count, fov_width, fov_height, asym_guard: 0.0, asym_target: 0.0, asym_active: false, forced: 0.0 };
             // SAFETY: the host's call; the outputs are arrays of two.
             unsafe {
                 cvr_projection_window_params(true, &mut inputs.asym_guard, &mut inputs.asym_target);
-                inputs.asym_active = cvr_camera::projection::asym_active(
-                    core::ptr::read_volatile(&raw const CyberpunkVR_AsymProjection),
-                    GetForcedFov(),
-                );
+                inputs.forced = GetForcedFov();
+                inputs.asym_active =
+                    cvr_camera::projection::asym_active(core::ptr::read_volatile(&raw const CyberpunkVR_AsymProjection));
                 crate::mono_eyes::cvr_xr_mono_eye_poses(
                     &inputs,
                     poses.as_mut_ptr(),

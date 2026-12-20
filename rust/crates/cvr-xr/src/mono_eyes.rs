@@ -10,7 +10,7 @@
 #![allow(non_upper_case_globals)]
 use cvr_body::cmath::{atan, tan};
 use cvr_body::xr::{conjugate_quat, rotate_vector, Quat, Vec3};
-use cvr_camera::projection::{runtime_fov_correction, to_fov, windows, Fov};
+use cvr_camera::projection::{runtime_fov_correction, symmetric_windows, to_fov, windows, Fov};
 use openxr_sys as xr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -210,6 +210,8 @@ pub struct MonoInputs {
     pub asym_target: f32,
     /// cvr::projection::Active().
     pub asym_active: bool,
+    /// GetForcedFov: the explicit ini force, 0 when none. Under it the windows are the symmetric pair (#467).
+    pub forced: f32,
 }
 
 /// The per-eye poses, centres, FOVs and flags OnPresent hands CaptureMonoPresentedFrame; nothing is written with fewer
@@ -307,8 +309,14 @@ pub unsafe extern "C" fn cvr_xr_mono_eye_poses(
     let vrcam_eye = if knob!(CyberpunkVR_MainIsRightEye) != 0 { 0 } else { 1 };
     let pair = [fov_of(&src_fov[0]), fov_of(&src_fov[1])];
     let asym = if inp.asym_active {
-        let ori = [quat(&src_pose[0].orientation), quat(&src_pose[1].orientation)];
-        windows(&pair, Some(&ori), inp.asym_guard, inp.asym_target)
+        // A forced FOV submits the symmetric pair instead of the runtime's lens windows (#467).
+        match symmetric_windows(inp.forced, inp.asym_target) {
+            Some(w) => Some(w),
+            None => {
+                let ori = [quat(&src_pose[0].orientation), quat(&src_pose[1].orientation)];
+                windows(&pair, Some(&ori), inp.asym_guard, inp.asym_target)
+            }
+        }
     } else {
         None
     };
