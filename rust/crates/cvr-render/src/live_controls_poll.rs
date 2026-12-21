@@ -640,6 +640,14 @@ fn seed(v: &mut LiveControlsValues) {
     v.xrWheelGrab = lc!(xrWheelGrab);
     v.xrMenuGesture = lc!(xrMenuGesture);
     v.xrVrWeaponWheel = lc!(xrVrWeaponWheel);
+    v.xrShardPlace = lc!(xrShardPlace);
+    v.xrShardFollowAngle = lc!(xrShardFollowAngle);
+    v.xrShardDistance = lc!(xrShardDistance);
+    v.xrShardDrop = lc!(xrShardDrop);
+    v.xrShardTextSize = lc!(xrShardTextSize);
+    v.xrShardFling = lc!(xrShardFling);
+    v.xrShardFlingSpeed = lc!(xrShardFlingSpeed);
+    v.xrShardFlingDistance = lc!(xrShardFlingDistance);
     v.xrScopeRrFullResolution = b(crate::scope_resolution::FULL_RESOLUTION.load(Relaxed));
     v.xrPsvr2HapticBackend = 2; // Auto: native unless a compatible bridge is running.
     v.xrOpenXrHapticGain = haptic_route::legacy_gain();
@@ -1332,6 +1340,15 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
     lc_set!(xrWheelGrab, b(v.xrWheelGrab != 0));
     lc_set!(xrMenuGesture, b(v.xrMenuGesture != 0));
     lc_set!(xrVrWeaponWheel, b(v.xrVrWeaponWheel != 0));
+    // the shard reader's (menu_shard.rs), clamped to the settings page's ranges
+    lc_set!(xrShardPlace, v.xrShardPlace.clamp(0, 2));
+    lc_set!(xrShardFollowAngle, v.xrShardFollowAngle.clamp(10.0, 60.0));
+    lc_set!(xrShardDistance, v.xrShardDistance.clamp(0.35, 0.80));
+    lc_set!(xrShardDrop, v.xrShardDrop.clamp(0.0, 0.35));
+    lc_set!(xrShardTextSize, v.xrShardTextSize.clamp(26, 44));
+    lc_set!(xrShardFling, b(v.xrShardFling != 0));
+    lc_set!(xrShardFlingSpeed, v.xrShardFlingSpeed.clamp(0.6, 3.0));
+    lc_set!(xrShardFlingDistance, v.xrShardFlingDistance.clamp(0.03, 0.15));
     lc_set!(xrVrInterface, b(v.xrVrInterface != 0));
     lc_set!(xrHandPhysics, b(v.xrHandPhysics != 0));
     lc_set!(xrHandCollision, b(v.xrHandCollision != 0));

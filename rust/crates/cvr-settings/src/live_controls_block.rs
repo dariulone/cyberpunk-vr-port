@@ -168,8 +168,24 @@ pub struct LiveControls {
     pub xrMeleePierce: i32,
     /// Drop-lodging mode — opening grip while deeply impaled leaves knives/swords lodged in enemies (0 = off)
     pub xrMeleePierceDrop: i32,
+    /// The VR shard reader's place (menu_shard.rs) — 0 = follows lazily (default), 1 = always facing, 2 = stays put
+    pub xrShardPlace: i32,
+    /// Degrees the head turns away before the lazily following shard reader turns (25)
+    pub xrShardFollowAngle: f32,
+    /// The shard reader's distance before the eyes, metres (0.50)
+    pub xrShardDistance: f32,
+    /// The shard reader's height below the eyes, metres (0.18)
+    pub xrShardDrop: f32,
+    /// The shard reader's text size, canvas px (34)
+    pub xrShardTextSize: i32,
+    /// A fast sideways fingertip swipe flings the shard reader away to close it (1 = on by default)
+    pub xrShardFling: i32,
+    /// The sideways fingertip speed that flings the shard reader, m/s (1.2)
+    pub xrShardFlingSpeed: f32,
+    /// The sideways travel since the press that a fling needs, metres (0.07)
+    pub xrShardFlingDistance: f32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControls>() == 452);
+const _: () = assert!(core::mem::size_of::<LiveControls>() == 484);
 
 impl LiveControls {
     /// `LiveControls{}`: the default member initializers of include/Core/LiveControls.hpp, zero elsewhere.
@@ -287,6 +303,14 @@ impl LiveControls {
             xrWeaponGripHold: 1,
             xrMeleePierce: 1,
             xrMeleePierceDrop: 0,
+            xrShardPlace: 0,
+            xrShardFollowAngle: 25.0,
+            xrShardDistance: 0.50,
+            xrShardDrop: 0.18,
+            xrShardTextSize: 34,
+            xrShardFling: 1,
+            xrShardFlingSpeed: 1.2,
+            xrShardFlingDistance: 0.07,
     };
 }
 
@@ -337,7 +361,7 @@ mod default_tests {
     /// include/Core/LiveControls.hpp).
     #[test]
     fn default_is_the_cpp_value() {
-        const CPP: [&str; 12] = [
+        const CPP: [&str; 13] = [
             "000000000000000000000000000000000000000000000000000000000000000000000000010000000000704201000000",
             "0000000000000000000000400000964200008c420000c03f00000000010000000000803f0000803f0000000000000000",
             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -352,6 +376,10 @@ mod default_tests {
             "01000000",
             // xrMeleePierce (1) + xrMeleePierceDrop (0) (Rust only, 2026-12-17)
             "0100000000000000",
+            // xrShardPlace (0) + xrShardFollowAngle (25.0) + xrShardDistance (0.50) + xrShardDrop (0.18) +
+            // xrShardTextSize (34) + xrShardFling (1) + xrShardFlingSpeed (1.2) + xrShardFlingDistance (0.07)
+            // (Rust only, 2026-12-18)
+            "000000000000c8410000003fec51383e22000000010000009a99993f295c8f3d",
         ];
         let expected: Vec<u8> = CPP
             .concat()

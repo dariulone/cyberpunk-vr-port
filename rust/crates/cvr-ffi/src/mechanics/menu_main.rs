@@ -128,12 +128,19 @@ fn frame(m: &Menu) -> Option<(V3, V3, V3)> {
 }
 const REACH: f64 = 0.50;
 const DROP: f64 = -0.18;
-fn anchor_for(cam: &Cam) -> Anchor {
+/// A place before eyes at p facing the level heading f (r its right): reach ahead, drop up (negative: below), leaning
+/// back as far as it is below (at most 25 deg). The menu's own is REACH and DROP; the shard reader's comes from its
+/// settings (menu_shard.rs).
+pub(super) fn level_anchor_at(p: V3, f: V3, r: V3, reach: f64, drop: f64) -> Anchor {
     let up = [0.0, 0.0, 1.0];
-    let lean = (-DROP).atan2(REACH).clamp(0.0, 25f64.to_radians());
-    let u = add(mul(up, lean.cos()), mul(cam.f, lean.sin()));
-    let c = add(add(cam.p, mul(cam.f, REACH)), mul(up, DROP));
-    let a = Anchor { vehicle: false, c, r: cam.r, u };
+    let lean = (-drop).atan2(reach).clamp(0.0, 25f64.to_radians());
+    let u = add(mul(up, lean.cos()), mul(f, lean.sin()));
+    let c = add(add(p, mul(f, reach)), mul(up, drop));
+    Anchor { vehicle: false, c, r, u }
+}
+fn anchor_for(cam: &Cam) -> Anchor {
+    let a = level_anchor_at(cam.p, cam.f, cam.r, REACH, DROP);
+    let (c, u) = (a.c, a.u);
     let v = d::mounted();
     if !v.is_null() {
         if let (Ok(wp), Ok(wq)) = (super::belt::m::<[f32; 4]>(&v, "GetWorldPosition", &[]), super::belt::m::<[f32; 4]>(&v, "GetWorldOrientation", &[])) {
@@ -1454,6 +1461,13 @@ fn move_(m: &mut Menu, hand: usize, x: f64, y: f64, by: &'static str, d: Option<
         }
     }
     let _ = tk;
+    // the shard reader flung aside by this fingertip: the press goes without a click or a scroll
+    if by == "finger" && super::menu_shard::fling_check(m, hand, x, y) {
+        finish(m, hand, "finger", true);
+        m.hands[hand - 1].state = "through";
+        haptic(m, hand, HAPTIC_CLICK);
+        return;
+    }
     if m.hands[hand - 1].drag_by == Some(by) {
         if let Some(b) = m.hands[hand - 1].drag.clone() {
             drag_call(m, &b, Some(x), "move", hand, Some(y));
@@ -1490,6 +1504,9 @@ fn move_(m: &mut Menu, hand: usize, x: f64, y: f64, by: &'static str, d: Option<
     }
 }
 fn finish(m: &mut Menu, hand: usize, by: &'static str, cancel: bool) {
+    if by == "finger" {
+        super::menu_shard::finger_released(m, hand);
+    }
     if m.hands[hand - 1].touch.as_ref().is_some_and(|t| t.by == by) {
         m.hands[hand - 1].touch = None;
     }
@@ -1899,6 +1916,12 @@ fn tick(m: &mut Menu, dt: f64) {
             return;
         }
     }
+    stage("shard follow");
+    if let Some(cam) = camera() {
+        if super::menu_shard::follow(m, &cam, dt) {
+            return;
+        }
+    }
     stage("frame or camera");
     let (Some((c, r, u)), Some(cam)) = (frame(m), camera()) else {
         close(m);
@@ -1911,7 +1934,15 @@ fn tick(m: &mut Menu, dt: f64) {
         } else {
             add(add(c, mul(r, (COLX + m.column_offset - CW / 2.0) / PX)), mul(u, (CH / 2.0 - COLY) / PX))
         };
-        let max_walk = if m.section.as_deref() == Some("shard") { 1.6 } else { WALK_AWAY };
+        // the shard reader following V never falls behind (menu_shard::follow; placed "stays where it opened", it
+        // closes as before)
+        let max_walk = if super::menu_shard::following(m) {
+            f64::INFINITY
+        } else if m.section.as_deref() == Some("shard") {
+            1.6
+        } else {
+            WALK_AWAY
+        };
         let dv = sub(ref_pt, cam.p);
         if (dv[0] * dv[0] + dv[1] * dv[1]).sqrt() > max_walk || dot(sub(cam.p, c), cross(r, u)) < 0.0 {
             close(m);
@@ -1940,8 +1971,10 @@ fn tick(m: &mut Menu, dt: f64) {
     update_resources(m, dt);
     trace("place");
     let vehicle = m.anchor.is_some_and(|a| a.vehicle);
+    // placed every frame while the anchor may move: with a car, or the shard reader (following V, or flung away)
+    let moving = vehicle || super::menu_shard::reader_open(m);
     let mut s = m.menu.take().unwrap_or_default();
-    if ready(&mut s) && (vehicle || !s.placed) {
+    if ready(&mut s) && (moving || !s.placed) {
         let (p, q) = pose(c, r, u);
         place(&s, p, q);
         if !s.placed {
@@ -1980,7 +2013,7 @@ fn tick(m: &mut Menu, dt: f64) {
     step_column(m);
     step_anims(m);
     trace("glass");
-    sync_glass(m, c, r, u, vehicle);
+    sync_glass(m, c, r, u, moving);
     trace("sections");
     if m.refresh_at.is_some_and(|t| m.time >= t) {
         m.refresh_at = None;
@@ -2111,6 +2144,12 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
         m.gp.jobs.drop_key("shards");
         if m.open {
             close(m);
+        }
+        // weapons away first, as the menu gesture does: the reader is pressed with V's index fingertip
+        // (VRMenuPointer's, from the game's hand pose), which a weapon's grip -- the fists' too -- curls out of reach
+        if armed() {
+            cvr_host::log!("[VRMenu] shard: weapons put away to read (from Rust)\n");
+            holster_all();
         }
         if !open_centred(m, Some("shard")) {
             super::menu_shard::finish();
