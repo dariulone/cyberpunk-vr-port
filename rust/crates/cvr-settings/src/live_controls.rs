@@ -329,8 +329,19 @@ pub struct LiveControlsValues {
     pub xrSmartLinkEyes: i32,
     /// bp_trigger_deploy (2026-12-29): 1 = trigger + wrist flick deploys/folds Mantis Blades (default), 0 = off
     pub bpTriggerDeploy: i32,
+    /// xr_vr_healing (2026-12-18): 1 = VR healing gestures (default), 0 = off
+    pub xrVrHealing: i32,
+    /// xr_vr_healing_zone (2026-12-18): 0 = grab behind the off-hand shoulder (default), 1 = grab at the middle of the chest
+    pub xrVrHealingZone: i32,
+    /// xr_vr_healing_pump_trigger (2026-12-18): 0 = the Blood Pump heals on grip (default), 1 = on a trigger squeeze
+    pub xrVrHealingPumpTrigger: i32,
+    /// xr_dpad_heals (2026-12-18): 1 = D-pad up heals (default), 0 = it does not
+    pub xrDpadHeals: i32,
+    /// xr_wheel_switch_heals (2026-12-18): 1 = choosing a different healing item on the VR wheel also heals (default),
+    /// 0 = it only switches the item
+    pub xrWheelSwitchHeals: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1260); // 1088 in src/Core/LiveControlsPoll.cpp, + 43 Rust-only 4-byte fields
+const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1280); // 1088 in src/Core/LiveControlsPoll.cpp, + 48 Rust-only 4-byte fields
 
 extern "C" {
     fn cvr_cpp_settings_parse_subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool;
@@ -1501,6 +1512,26 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
             }
             if ((scan(line, c"bp_trigger_deploy=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_trigger_deploy = %d", &[ptr(&mut intValue)]) == 1i32)) {
                 v.bpTriggerDeploy = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_vr_healing=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_vr_healing = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrVrHealing = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_vr_healing_zone=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_vr_healing_zone = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrVrHealingZone = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_vr_healing_pump_trigger=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_vr_healing_pump_trigger = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrVrHealingPumpTrigger = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_dpad_heals=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_dpad_heals = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrDpadHeals = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_wheel_switch_heals=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_wheel_switch_heals = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrWheelSwitchHeals = intValue;
                 break 'line;
             }
             if ((scan(line, c"xr_wheel_radius2=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_wheel_radius2 = %f", &[ptr(&mut value)]) == 1i32)) {

@@ -1,6 +1,6 @@
 //! Native VR shoulder healing (inhaler / syringe / Blood Pump) in Rust.
 //!
-//! Gesture flow (off hand behind its own shoulder; written for the left hand):
+//! Gesture flow (off hand, by default behind its own shoulder; written for the left hand):
 //! - **Grab zone**: left hand behind the left shoulder (`Left Grip`, `shared[155]`). A subtle
 //!   touch tick plays when entering the zone with a free left hand and an equipped healing item.
 //! - **Blood Pump (`Cyb_HealingAbility`)**: pressing Left Grip behind the left shoulder activates
@@ -19,11 +19,20 @@
 //!   behind the right shoulder, `AttachmentSlots.RightHand`), jabbing the left arm instead of the
 //!   right. Finger poses go by the right bone names (`reload_core::for_hand`), the item is mirrored
 //!   as `belt_grenade.rs` mirrors its hold. Switching hands while holding stows the item.
+//!
+//! Settings (CONTROLS > HEALING; the defaults are the flow above):
+//! - **`xr_vr_healing`** (1): 0 = no gestures, so a separate healing mod does not heal twice.
+//! - **`xr_vr_healing_zone`** (0): 1 = grab at the middle of the chest instead of behind the shoulder.
+//! - **`xr_vr_healing_pump_trigger`** (0): 1 = Left Grip takes hold of the Blood Pump and each Left
+//!   Trigger squeeze heals; releasing Left Grip or moving the hand away lets go.
+//! - **`xr_dpad_heals`** (1): 0 = D-pad up does not heal.
+//! - **`xr_wheel_switch_heals`** (1): 0 = the VR wheel only switches the healing item (menu_wheel.rs).
 use super::belt::{conj, f3, f4, native, player, qmul, qrot, shared, V3, Q};
 use super::lobby_ink as ink;
 use super::lobby_rtti::{self as rt, Val, A};
 use super::menu_rt::{self as r, cname, ev, hset, id, id16, o, sb, tdb, Id16};
 use crate::script_call::{call_handle, method, Value};
+use crate::script_hooks::{Call, HookFn, Kind};
 use cvr_host::log;
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::Handle;
@@ -55,6 +64,33 @@ const SHOULDER_RADIUS: f64 = 0.26;
 const SHOULDER_EXIT_HYST: f64 = 0.04;
 const SHOULDER_MAX_F: f64 = 0.03; // must be at or behind the neck plane (never in front of chest/face)
 const SHOULDER_MAX_R: f64 = 0.02; // must be on the left half of the body
+
+// Middle-of-the-chest grab zone relative to the same neck pivot (fitted to chest grips standing, crouched, looking down).
+const CHEST_ANCHOR_F: f64 = 0.10;
+const CHEST_ANCHOR_R: f64 = -0.02;
+const CHEST_ANCHOR_U: f64 = -0.135;
+const CHEST_RADIUS: f64 = 0.12;
+const CHEST_EXIT_HYST: f64 = 0.03;
+
+/// A held Blood Pump lets go this far beyond the grab zone's exit radius.
+const PUMP_LET_GO: f64 = 0.05;
+const PUMP_COOLDOWN: f64 = 0.45;
+
+/// The grab zone setting (`xr_vr_healing_zone`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Zone {
+    /// Behind the off hand's shoulder (the left; the right with the left-handed controls).
+    Shoulder,
+    Chest,
+}
+
+fn grab_zone() -> Zone {
+    if cvr_settings::lc!(xrVrHealingZone) != 0 {
+        Zone::Chest
+    } else {
+        Zone::Shoulder
+    }
+}
 
 // Inhaler mouth / face proximity (world space, metres).
 const MOUTH_BELOW_EYE: f64 = 0.09;
@@ -312,11 +348,40 @@ impl HeadFrame {
     /// The shoulder grab zone of hand `side` (0 left, 1 right): for the right hand, the left zone mirrored across the
     /// body's middle -- the point reflected over the plane through the pivot normal to `r`, then tested as the left.
     fn in_shoulder_zone(&self, p: V3, radius: f64, side: usize) -> (bool, f64) {
+        self.in_left_shoulder_zone(self.mirror_for(p, side), radius)
+    }
+
+    /// Point `p` as the left hand's zones see it: unchanged for the left hand (0); for the right (1), reflected over
+    /// the plane through the pivot normal to `r` (the body's middle).
+    fn mirror_for(&self, p: V3, side: usize) -> V3 {
         if side == 1 {
             let across = dot(sub(p, self.pivot), self.r);
-            self.in_left_shoulder_zone(sub(p, scale(self.r, 2.0 * across)), radius)
+            sub(p, scale(self.r, 2.0 * across))
         } else {
-            self.in_left_shoulder_zone(p, radius)
+            p
+        }
+    }
+
+    fn chest_anchor(&self) -> V3 {
+        add(
+            add(add(self.pivot, scale(self.f, CHEST_ANCHOR_F)), scale(self.r, CHEST_ANCHOR_R)),
+            scale(self.u, CHEST_ANCHOR_U),
+        )
+    }
+
+    /// Distance from model-space point `p` to the middle-of-the-chest grab point of hand `side` and whether it is
+    /// within `radius` (the point's 2 cm sideways offset towards that hand: mirrored for the right hand).
+    fn in_chest_zone(&self, p: V3, radius: f64, side: usize) -> (bool, f64) {
+        let d = len(sub(self.mirror_for(p, side), self.chest_anchor()));
+        (d <= radius, d)
+    }
+
+    /// The chosen grab zone of hand `side`, its radius widened by `extra` (hysteresis, a held Blood Pump's let-go
+    /// margin).
+    fn in_grab_zone(&self, zone: Zone, p: V3, extra: f64, side: usize) -> (bool, f64) {
+        match zone {
+            Zone::Shoulder => self.in_shoulder_zone(p, SHOULDER_RADIUS + extra, side),
+            Zone::Chest => self.in_chest_zone(p, CHEST_RADIUS + extra, side),
         }
     }
 
@@ -383,7 +448,7 @@ struct State {
     primed: bool,
     /// Syringe anti-self-jab: if armed while already touching the body, require pulling clear first.
     need_clear: bool,
-    /// Hysteresis flag for subtle shoulder-zone entry haptic.
+    /// Hysteresis flag for subtle shoulder-zone entry haptic (the chosen grab zone's: the chest has no haptic).
     in_shoulder: bool,
     /// Last finger pose applied: (kind, pressed).
     pose_applied: Option<(HealKind, bool)>,
@@ -435,7 +500,7 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(g.get_or_insert_with(State::default))
 }
 
-/// True while `vr_healing` is actively holding an inhaler or syringe in `side` (0 = Left, 1 = Right).
+/// True while `vr_healing` is actively holding an inhaler, syringe or Blood Pump in `side` (0 = Left, 1 = Right).
 pub(super) fn holding_hand(side: usize) -> bool {
     HOLDING.load(Ordering::Acquire) == side as i32
 }
@@ -1005,6 +1070,19 @@ fn stow(s: &mut State, pl: Option<&Handle>, why: &str) {
     claim_hand(s.side, false);
 }
 
+// ---------------------------------------------------------------- D-pad heals
+
+/// `DefaultTransition.CheckActiveConsumable`: only the upper-body states' D-pad-up heal checks ask it, not the gestures
+/// or the VR wheel. With `xr_dpad_heals = 0` it answers "no healing item", so the press does nothing.
+fn check_active_consumable(call: &mut Call) {
+    if cvr_settings::lc!(xrDpadHeals) == 0 {
+        call.set_result_bool(false);
+    }
+}
+
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 1] =
+    [("DefaultTransition", "CheckActiveConsumable", Kind::Override, check_active_consumable)];
+
 // ---------------------------------------------------------------- per-frame tick
 
 pub(super) fn tick(dt: f32) {
@@ -1026,7 +1104,9 @@ pub(super) fn tick(dt: f32) {
             }
         }
 
-        let session_ok = cvr_xr::events::session_running()
+        let on = cvr_settings::lc!(xrVrHealing) != 0;
+        let session_ok = on
+            && cvr_xr::events::session_running()
             && !super::world_map_open()
             && !super::vrik::remote_vehicle_control()
             && native::<bool>("VRSceneOwnsBody", &[]) != Some(true)
@@ -1034,7 +1114,7 @@ pub(super) fn tick(dt: f32) {
 
         if !session_ok {
             if s.phase == Phase::Holding {
-                stow(s, Some(&pl), "interrupted");
+                stow(s, Some(&pl), if on { "interrupted" } else { "switched off" });
             }
             s.in_shoulder = false;
             s.grip = false;
@@ -1074,14 +1154,20 @@ pub(super) fn tick(dt: f32) {
         let hf = head_frame();
         let palm_m = palm_model(s.side);
 
-        // Update shoulder-zone hover feedback while idle.
+        let zone = grab_zone();
+        let hyst = match zone {
+            Zone::Shoulder => SHOULDER_EXIT_HYST,
+            Zone::Chest => CHEST_EXIT_HYST,
+        };
+
+        // Update grab-zone hover feedback while idle.
         let mut inside_shoulder = false;
         if s.phase == Phase::Idle {
             if let (Some(frame), Some(palm)) = (hf.as_ref(), palm_m) {
-                let rad = if s.in_shoulder { SHOULDER_RADIUS + SHOULDER_EXIT_HYST } else { SHOULDER_RADIUS };
-                let (in_z, _dist) = frame.in_shoulder_zone(palm, rad, s.side);
+                let (in_z, _dist) = frame.in_grab_zone(zone, palm, if s.in_shoulder { hyst } else { 0.0 }, s.side);
                 inside_shoulder = in_z;
-                if in_z && !s.in_shoulder && hand_free(&pl, s.side) {
+                // The entry tick only behind the shoulder: a free hand crosses the chest too often for it.
+                if in_z && !s.in_shoulder && zone == Zone::Shoulder && hand_free(&pl, s.side) {
                     if let Some((_, k)) = active_consumable(&pl) {
                         if k != HealKind::None {
                             haptic(HAPTIC_TOUCH, s.side);
@@ -1096,16 +1182,28 @@ pub(super) fn tick(dt: f32) {
             s.in_shoulder = false;
         }
 
-        // ---- IDLE: grab behind the off hand's shoulder on its grip press
+        // ---- IDLE: grab in the grab zone on the off hand's grip press
         if s.phase == Phase::Idle && grip_down && inside_shoulder {
             if !hand_free(&pl, s.side) {
                 return;
             }
             let Some((item, kind)) = active_consumable(&pl) else { return };
             match kind {
+                HealKind::BloodPump if cvr_settings::lc!(xrVrHealingPumpTrigger) != 0 => {
+                    // No prop and no finger pose; the hand is claimed so the two-hand grip does not take it meanwhile.
+                    s.phase = Phase::Holding;
+                    s.kind = kind;
+                    s.primed = false;
+                    s.need_clear = false;
+                    HOLDING.store(s.side as i32, Ordering::Release);
+                    claim_hand(s.side, true);
+                    set_trigger_block(s, true);
+                    haptic(HAPTIC_GRAB, s.side);
+                    log!("[VRHeal] took hold of the blood_pump (heals on the trigger)\n");
+                }
                 HealKind::BloodPump => {
                     if s.time >= s.pump_cooldown_until {
-                        s.pump_cooldown_until = s.time + 0.45;
+                        s.pump_cooldown_until = s.time + PUMP_COOLDOWN;
                         trigger_heal(s, &pl, "blood_pump");
                     }
                 }
@@ -1141,6 +1239,27 @@ pub(super) fn tick(dt: f32) {
 
         if grip_up {
             stow(s, Some(&pl), "grip released");
+            return;
+        }
+
+        // ---- HOLDING the Blood Pump: Left Trigger heals, leaving the zone lets go
+        if s.kind == HealKind::BloodPump {
+            if let (Some(frame), Some(palm)) = (hf.as_ref(), palm_m) {
+                if !frame.in_grab_zone(zone, palm, hyst + PUMP_LET_GO, s.side).0 {
+                    stow(s, Some(&pl), "left the grab zone");
+                    return;
+                }
+            }
+            claim_hand(s.side, true);
+            set_trigger_block(s, true);
+            if trig_down && s.time >= s.pump_cooldown_until {
+                if active_consumable(&pl).map(|(_, k)| k) != Some(HealKind::BloodPump) {
+                    stow(s, Some(&pl), "healing item changed");
+                    return;
+                }
+                s.pump_cooldown_until = s.time + PUMP_COOLDOWN;
+                trigger_heal(s, &pl, "blood_pump");
+            }
             return;
         }
 
@@ -1345,8 +1464,12 @@ pub(super) fn dev(arg: &str) -> String {
     let sh_info = match (hf.as_ref(), palm_m) {
         (Some(f), Some(p)) => {
             let (in_z, d) = f.in_shoulder_zone(p, SHOULDER_RADIUS, side);
+            let (in_c, dc) = f.in_chest_zone(p, CHEST_RADIUS, side);
             let (rf, rr, ru) = f.rel_pivot(p);
-            format!("hand={side} in={in_z} d={d:.3} (f={rf:.2},r={rr:.2},u={ru:.2})")
+            format!(
+                "hand={side} zone={:?} in={in_z} d={d:.3} chest_in={in_c} chest_d={dc:.3} (f={rf:.2},r={rr:.2},u={ru:.2})",
+                grab_zone()
+            )
         }
         _ => "n/a".into(),
     };
@@ -1415,6 +1538,52 @@ mod tests {
         // Left hand resting down at left hip -> OUTSIDE (too far vertically)
         let hip_left = add(hf.pivot, [-0.22, -0.04, -0.48]);
         assert!(!hf.in_left_shoulder_zone(hip_left, SHOULDER_RADIUS).0);
+    }
+
+    #[test]
+    fn chest_zone_takes_chest_grips_and_not_the_mouth_or_the_shoulder() {
+        let hf = level_head_frame();
+        // The fitted chest point itself, and a grip 8 cm off it -> INSIDE
+        let chest = add(hf.pivot, [-0.02, 0.10, -0.135]);
+        assert!(hf.in_chest_zone(chest, CHEST_RADIUS, 0).0);
+        assert!(hf.in_chest_zone(add(chest, [0.0, 0.05, 0.06]), CHEST_RADIUS, 0).0);
+        assert!((hf.chest_anchor()[1] - chest[1]).abs() < 1e-9 && (hf.chest_anchor()[0] - chest[0]).abs() < 1e-9);
+
+        // The mouth (0.09 m below the eyes) -> OUTSIDE
+        let eyes = [0.0, 0.0, 1.65];
+        let mouth = [eyes[0], eyes[1] + 0.05, eyes[2] - MOUTH_BELOW_EYE];
+        assert!(!hf.in_chest_zone(mouth, CHEST_RADIUS, 0).0);
+
+        // Behind the left shoulder -> OUTSIDE the chest zone; the chest point -> OUTSIDE the shoulder zone
+        let over_left = add(hf.pivot, [-0.20, -0.15, 0.08]);
+        assert!(!hf.in_chest_zone(over_left, CHEST_RADIUS, 0).0);
+        assert!(!hf.in_left_shoulder_zone(chest, SHOULDER_RADIUS).0);
+
+        // The setting picks the zone; the extra margin widens only the radius
+        assert!(hf.in_grab_zone(Zone::Chest, chest, 0.0, 0).0);
+        assert!(!hf.in_grab_zone(Zone::Shoulder, chest, 0.0, 0).0);
+        assert!(hf.in_grab_zone(Zone::Shoulder, over_left, 0.0, 0).0);
+        let edge = add(chest, [0.0, 0.0, -(CHEST_RADIUS + 0.02)]);
+        assert!(!hf.in_grab_zone(Zone::Chest, edge, 0.0, 0).0);
+        assert!(hf.in_grab_zone(Zone::Chest, edge, CHEST_EXIT_HYST, 0).0);
+    }
+
+    #[test]
+    fn right_hand_chest_point_is_the_left_one_mirrored() {
+        let hf = level_head_frame();
+        // The left hand's point sits 2 cm to the left of the middle; the right hand's 2 cm to the right.
+        let left_point = add(hf.pivot, [-0.02, 0.10, -0.135]);
+        let right_point = add(hf.pivot, [0.02, 0.10, -0.135]);
+        assert!(hf.in_chest_zone(right_point, 1e-9, 1).0);
+        assert!(!hf.in_chest_zone(right_point, 1e-9, 0).0);
+        assert!(hf.in_chest_zone(left_point, 1e-9, 0).0);
+        // Mirrored grips get the same distance; the shoulder zone follows the hand too
+        let grip = add(left_point, [-0.03, 0.04, 0.05]);
+        let mirrored = add(right_point, [0.03, 0.04, 0.05]);
+        assert!((hf.in_chest_zone(grip, CHEST_RADIUS, 0).1 - hf.in_chest_zone(mirrored, CHEST_RADIUS, 1).1).abs() < 1e-12);
+        let over_right = add(hf.pivot, [0.15, -0.20, 0.08]);
+        assert!(hf.in_grab_zone(Zone::Shoulder, over_right, 0.0, 1).0);
+        assert!(!hf.in_grab_zone(Zone::Shoulder, over_right, 0.0, 0).0);
     }
 
     #[test]
