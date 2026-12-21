@@ -3053,6 +3053,36 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         ui::rec_section_end();
     }
 
+    if ui::collapsing_header(c"HEALING", DEFAULT_OPEN) {
+        changed |= checkbox_int(c"Healing gestures", &mut st.xrVrHealing);
+        ui::tooltip(
+            c"ON: grip with the left hand in the grab zone to take out the equipped healing item, then bring the inhaler to your mouth or jab the injector into your body.\nOFF: no healing gestures; the D-pad and the VR wheel still heal.",
+        );
+        if st.xrVrHealing != 0 {
+            changed |= ui::combo(
+                c"Grab zone",
+                &mut st.xrVrHealingZone,
+                &[c"Behind the shoulder", c"Middle of the chest"],
+            );
+            ui::tooltip(c"Where the left hand grips to take out a healing item: behind the left shoulder, or at the middle of the chest.");
+            changed |= ui::combo(
+                c"Blood Pump",
+                &mut st.xrVrHealingPumpTrigger,
+                &[c"Heals on grip", c"Heals on a trigger squeeze"],
+            );
+            ui::tooltip(
+                c"Heals on grip: gripping in the grab zone heals at once.\nHeals on a trigger squeeze: hold the grip in the grab zone; each trigger squeeze heals.",
+            );
+        }
+        changed |= checkbox_int(c"D-pad heals", &mut st.xrDpadHeals);
+        ui::tooltip(c"ON: D-pad up heals, as in the flat game.\nOFF: D-pad up does nothing; the gestures and the VR wheel still heal.");
+        changed |= checkbox_int(c"Choosing a healing item on the wheel heals", &mut st.xrWheelSwitchHeals);
+        ui::tooltip(
+            c"ON: choosing a different healing item on the VR wheel switches to it and uses it at once.\nOFF: it only switches, so no charge is spent. Choosing the item that is already equipped still heals.",
+        );
+        ui::rec_section_end();
+    }
+
     if ui::collapsing_header(c"HAPTICS & VIBRATION", DEFAULT_OPEN) {
         let route = &cvr_settings::haptic_route::HAPTIC_ROUTE;
         if cvr_xr::runtime_info::RUNTIME.psvr2() {
