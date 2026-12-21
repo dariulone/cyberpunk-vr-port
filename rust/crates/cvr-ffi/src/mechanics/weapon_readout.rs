@@ -305,14 +305,9 @@ fn new_holder(layer: &Handle, name: &str) -> Handle {
     ink::reparent(&h, layer);
     h
 }
-/// Our canvas on the HUD's window (made again for a new window), and its laid-out size. The window is the top parent
-/// of the readout's root: the HUD layer's own widget, which holds the HUD's "Root" and covers the whole view.
-fn layer_ready(s: &mut State, roster: &Handle) -> Option<(Handle, [f32; 2])> {
-    let root = rt::obj(roster, "GetRootWidget", &[]);
-    if root.is_null() {
-        return None;
-    }
-    let mut top = root;
+/// The top parent of `w` (its window).
+fn top_of(w: &Handle) -> Handle {
+    let mut top = w.clone();
     for _ in 0..32 {
         let up = parent(&top);
         if up.is_null() {
@@ -320,7 +315,35 @@ fn layer_ready(s: &mut State, roster: &Handle) -> Option<(Handle, [f32; 2])> {
         }
         top = up;
     }
+    top
+}
+/// Our canvas on the HUD's window (made again for a new window), and its laid-out size. The window is the HUD LAYER's
+/// own virtual window (as hud_panel's tick takes it), which holds the HUD's "Root" and covers the whole view -- NOT the
+/// top parent of the readout's root: the game draws the weapon readout (ammo_counter) into a window of its own, drawn
+/// into a texture through a slot; a canvas there is cropped away and painted in a composite pass the world-marker lift
+/// refuses (first play build: "AT THE GUN" for seconds with nothing drawn, 2026-12-21).
+fn layer_ready(s: &mut State, roster: &Handle) -> Option<(Handle, [f32; 2])> {
+    let hud = crate::engine_objects::layer_wrapper(CName::hashed("inkHUDLayer").0);
+    if hud.is_null() {
+        return None;
+    }
+    let top = rt::obj(&hud, "GetVirtualWindow", &[]);
+    if top.is_null() {
+        return None;
+    }
     let mut layer = s.layer.lock();
+    if layer.is_null() || !same(&s.window, &top) {
+        // said once per window: what it holds, and whether the readout lives in it or in a window of its own
+        let n = rt::num(&top, "GetNumChildren", &[]).unwrap_or(0.0) as i32;
+        let root_name = CName::hashed("Root").0;
+        let holds_root = (0..n).any(|k| name_hash(&rt::obj(&top, "GetWidgetByIndex", &[A::N(f64::from(k))])) == root_name);
+        let readout_root = rt::obj(roster, "GetRootWidget", &[]);
+        let readout_here = !readout_root.is_null() && top_of(&readout_root).instance == top.instance;
+        cvr_host::log!(
+            "[weapon-readout] the HUD layer's window: {n} children, holds the HUD's Root: {holds_root}; the readout's own root is {}\n",
+            if readout_here { "in it" } else { "in another window (the game's own for ammo_counter)" }
+        );
+    }
     if layer.is_null() || !same(&s.window, &top) {
         if s.readout.as_ref().is_some_and(|b| b.moved) {
             give_back(s, "a new HUD window");
@@ -714,15 +737,16 @@ pub(super) fn tick(_dt: f32) {
     // nothing until the readout's controller has been seen
     let Some(s) = g.as_mut() else { return };
     let report = place(s);
+    // where the readout is: written on each change (a release log too, as the first in-game test needed DEBUG for it)
     if report != s.report {
-        cvr_host::vlog!("[weapon-readout] {report}\n");
+        cvr_host::log!("[weapon-readout] {report}\n");
         s.report = report;
     }
     blink(s);
     let launcher = launcher(s);
     if launcher != s.launcher_report {
         if !launcher.is_empty() {
-            cvr_host::vlog!("[weapon-readout] {launcher}\n");
+            cvr_host::log!("[weapon-readout] {launcher}\n");
         }
         s.launcher_report = launcher;
     }
