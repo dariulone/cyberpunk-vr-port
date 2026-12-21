@@ -3053,6 +3053,14 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         ui::rec_section_end();
     }
 
+    if ui::collapsing_header(c"HEALING", DEFAULT_OPEN) {
+        changed |= checkbox_int(c"Healing panel", &mut st.xrVrHealingPanel);
+        ui::tooltip(
+            c"ON: while a healing item is in your hand, a panel beside it shows the item, its charges and the time to the next one, how much it heals, and the next step.\nOFF: no panel.",
+        );
+        ui::rec_section_end();
+    }
+
     if ui::collapsing_header(c"HAPTICS & VIBRATION", DEFAULT_OPEN) {
         let route = &cvr_settings::haptic_route::HAPTIC_ROUTE;
         if cvr_xr::runtime_info::RUNTIME.psvr2() {
