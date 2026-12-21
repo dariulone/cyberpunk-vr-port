@@ -76,6 +76,7 @@ const CLIMB_SOUNDS: [&str; 3] = [
 static NO_FALL_FX: AtomicBool = AtomicBool::new(false);
 static WALL_AIR_RESET: AtomicBool = AtomicBool::new(false);
 static LEFT_CLIMBING: AtomicBool = AtomicBool::new(false);
+static RIGHT_CLIMBING: AtomicBool = AtomicBool::new(false);
 static TRAVERSAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Dive-strike attack deduplication map (`attack_ptr -> (target_eid, hit_consumed, created_at)`).
@@ -102,6 +103,11 @@ static ACTION_INPUT: Mutex<ActionInput> = Mutex::new(ActionInput {
 #[inline]
 pub fn left_climbing() -> bool {
     LEFT_CLIMBING.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn right_climbing() -> bool {
+    RIGHT_CLIMBING.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -343,6 +349,7 @@ impl TraversalState {
         NO_FALL_FX.store(false, Ordering::Release);
         WALL_AIR_RESET.store(false, Ordering::Release);
         LEFT_CLIMBING.store(false, Ordering::Release);
+        RIGHT_CLIMBING.store(false, Ordering::Release);
         TRAVERSAL_ACTIVE.store(false, Ordering::Release);
         clear_dive_attacks();
         if let Ok(mut a) = ACTION_INPUT.lock() {
@@ -632,6 +639,7 @@ impl TraversalState {
         let suppress_fall = climbing_now || self.no_fall_grace > 0.0 || dive_no_fall || self.backflip.active;
         NO_FALL_FX.store(suppress_fall, Ordering::Release);
         LEFT_CLIMBING.store(self.prior_holds[0].is_some(), Ordering::Release);
+        RIGHT_CLIMBING.store(self.prior_holds[1].is_some(), Ordering::Release);
         TRAVERSAL_ACTIVE.store(self.mode != ClimbMode::None || ct::is_cct_owned(), Ordering::Release);
         out
     }

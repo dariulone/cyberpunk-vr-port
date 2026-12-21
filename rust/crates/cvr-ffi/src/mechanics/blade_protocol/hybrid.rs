@@ -104,12 +104,19 @@ const BLADE3_POSE: [[([f32; 3], [f32; 4]); 8]; 2] = [
     ],
 ];
 
-/// Lock-free flag read by `vr_healing.rs::left_hand_free()` so healing never spawns inside an open Hybrid blade.
+/// Lock-free flag read by `vr_healing.rs::hand_free()` so healing never spawns inside an open Hybrid blade.
 static LEFT_HYBRID_OPEN: AtomicBool = AtomicBool::new(false);
+/// The same for the right hand (healing with the right hand in left-handed mode).
+static RIGHT_HYBRID_OPEN: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 pub fn left_hybrid_open() -> bool {
     LEFT_HYBRID_OPEN.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn right_hybrid_open() -> bool {
+    RIGHT_HYBRID_OPEN.load(Ordering::Acquire)
 }
 
 /// Active targeted Hybrid strikes (`attack_ptr -> (target_eid, created_time, claimed)`) filtered in `ProcessPipeline`.
@@ -247,6 +254,7 @@ impl HybridState {
         self.hide_all_visuals();
         *self = Self::default();
         LEFT_HYBRID_OPEN.store(false, Ordering::Release);
+        RIGHT_HYBRID_OPEN.store(false, Ordering::Release);
         clear_hybrid_attacks();
     }
 
@@ -267,6 +275,7 @@ impl HybridState {
         play_sound(player, if open { "w_cyb_mantis_equip" } else { "w_cyb_mantis_unequip" });
         play_haptic(mask, if open { 0.70 } else { 0.42 }, 36.0);
         LEFT_HYBRID_OPEN.store(side == 0 && self.progress > 0.15, Ordering::Release);
+        RIGHT_HYBRID_OPEN.store(side == 1 && self.progress > 0.15, Ordering::Release);
     }
 
     fn probe_implant(&mut self, player: &Handle, now: f64) {
@@ -422,6 +431,7 @@ impl HybridState {
             }
             self.active_side = None;
             LEFT_HYBRID_OPEN.store(false, Ordering::Release);
+            RIGHT_HYBRID_OPEN.store(false, Ordering::Release);
             return None;
         }
 
@@ -438,8 +448,8 @@ impl HybridState {
             self.prev_tip_world = None;
         }
 
-        // Yield cleanly to reload / two-hand grip (`shared[162] >= -0.5`) or VR healing on left arm.
-        let yielded = (free_side == 0 && crate::mechanics::vr_healing::holding_hand(0))
+        // Yield cleanly to reload / two-hand grip (`shared[162] >= -0.5`) or VR healing in the free hand.
+        let yielded = crate::mechanics::vr_healing::holding_hand(free_side)
             || (shared_162 >= -0.5 && (shared_162.round() as i32) == free_side as i32);
         if yielded && self.open {
             self.open = false;
@@ -495,6 +505,7 @@ impl HybridState {
         }
 
         LEFT_HYBRID_OPEN.store(free_side == 0 && self.progress > 0.15, Ordering::Release);
+        RIGHT_HYBRID_OPEN.store(free_side == 1 && self.progress > 0.15, Ordering::Release);
 
         let visible = self.progress > 0.04;
         let frame_idx = hybrid_pose_index(self.progress);
