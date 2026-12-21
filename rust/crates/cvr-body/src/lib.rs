@@ -24,6 +24,8 @@ pub mod hud;
 pub mod hud_place;
 pub mod hybrid_yaw;
 pub mod look_down;
+/// Where the game's loot box hangs above the loot, and when it goes back to the panel (cvr-ffi mechanics/loot_box.rs).
+pub mod loot_box_math;
 pub mod native_heading;
 pub mod policy;
 pub mod prediction;

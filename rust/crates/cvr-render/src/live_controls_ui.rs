@@ -536,6 +536,7 @@ pub unsafe extern "C" fn cvr_make_live_controls_ui_state(state: *mut LiveControl
     st.xrWeaponGripHold = lc!(xrWeaponGripHold);
     st.xrMeleePierce = lc!(xrMeleePierce);
     st.xrMeleePierceDrop = lc!(xrMeleePierceDrop);
+    st.xrLootBox = lc!(xrLootBox);
     st.xrBikeBarLockDeg = lc!(xrBikeBarLockDeg);
     st.xrBikeBodyLean = lc!(xrBikeBodyLean);
 }
@@ -1134,6 +1135,7 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     o.i(c"xr_weapon_grip_hold=%d\n", b(st.xrWeaponGripHold != 0));
     o.i(c"xr_melee_pierce=%d\n", b(st.xrMeleePierce != 0));
     o.i(c"xr_melee_pierce_drop=%d\n", b(st.xrMeleePierceDrop != 0));
+    o.i(c"xr_loot_box=%d\n", b(st.xrLootBox != 0));
     o.f(
         c"xr_wheel_radius2=%.3f\n",
         if st.xrWheelRadius > 0.0 {
@@ -1651,6 +1653,7 @@ pub unsafe extern "C" fn SetLiveControlsUiState(
     lc_set!(xrWeaponGripHold, b(st.xrWeaponGripHold != 0));
     lc_set!(xrMeleePierce, b(st.xrMeleePierce != 0));
     lc_set!(xrMeleePierceDrop, b(st.xrMeleePierceDrop != 0));
+    lc_set!(xrLootBox, b(st.xrLootBox != 0));
     lc_set!(xrWheelHorn, b(st.xrWheelHorn != 0));
     lc_set!(xrVehicleGunTrigger, b(st.xrVehicleGunTrigger != 0));
     let rr = st.xrWheelRadius;

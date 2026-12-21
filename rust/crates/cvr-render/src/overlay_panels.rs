@@ -2593,6 +2593,8 @@ pub unsafe extern "C" fn cvr_draw_live_controls_hud(state: *mut LiveControlsUiSt
         changed |= ui::slider_float(c"Brightness", &mut st.xrHudBrightness, 0.25, 3.0, c"%.2fx");
         changed |= ui::slider_float(c"Shadow / outline", &mut st.xrHudShadow, 0.0, 2.0, c"%.2fx");
         changed |= ui::slider_float(c"Glow", &mut st.xrHudGlow, 0.0, 2.0, c"%.2fx");
+        changed |= checkbox_int(c"Loot boxes at the loot", &mut st.xrLootBox);
+        ui::tooltip(c"While you loot a container, a body or an item, the game's loot list and item card hang above it in\nthe world instead of on the interaction panel (above the item itself while it is in your hand); looked\nfar away from, they go back to the panel. Off: they stay on the panel.");
         ui::rec_section_end();
     }
 

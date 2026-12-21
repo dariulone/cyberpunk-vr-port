@@ -128,6 +128,7 @@ mod dev_devices;
 pub(crate) mod quickboot;
 pub(crate) mod arm_b;
 mod aim_threat;
+mod loot_box;
 mod camera_assist_guard;
 mod attachment_recoil;
 pub(crate) mod launcher_ready;
@@ -667,6 +668,7 @@ fn update_frame() -> bool {
         wilson_range::tick();
         shooting_range::tick(dt);
         vrcam_select::tick();
+        loot_box::tick(dt);
         hud_panel::tick();
         hud_hints::tick(dt);
         vr_overlay::tick();
@@ -718,6 +720,7 @@ pub(in crate::mechanics) fn detach_session_handles() {
     world_touch::detach();
     wrist_hud::detach();
     hud_hints::detach();
+    loot_box::detach();
     hud_panel::detach();
     crate::hud_natives::detach_crop_growth();
     force_fpp::detach();
@@ -825,6 +828,7 @@ pub unsafe extern "C" fn exit(_app: *mut GameApplication) -> bool {
         shooting_range::shutdown();
         story_attention::shutdown();
         keypad_input::shutdown();
+        loot_box::shutdown();
         hud_panel::shutdown();
         vr_overlay::shutdown();
         vr_perks::shutdown();

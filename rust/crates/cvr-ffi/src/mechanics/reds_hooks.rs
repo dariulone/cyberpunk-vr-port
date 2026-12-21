@@ -668,6 +668,7 @@ pub(super) fn install_all() {
     hooks.extend_from_slice(&super::melee_throw::HOOKS);
     hooks.extend_from_slice(&super::cyberware::HOOKS);
     hooks.extend_from_slice(&super::world_markers::HOOKS);
+    hooks.extend_from_slice(&super::loot_box::HOOKS);
     hooks.extend_from_slice(&super::workspot::HOOKS);
     hooks.extend_from_slice(&super::wilson_range::HOOKS);
     hooks.extend_from_slice(&super::shooting_range::HOOKS);
