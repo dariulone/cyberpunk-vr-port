@@ -2593,8 +2593,13 @@ pub unsafe extern "C" fn cvr_draw_live_controls_hud(state: *mut LiveControlsUiSt
         changed |= ui::slider_float(c"Brightness", &mut st.xrHudBrightness, 0.25, 3.0, c"%.2fx");
         changed |= ui::slider_float(c"Shadow / outline", &mut st.xrHudShadow, 0.0, 2.0, c"%.2fx");
         changed |= ui::slider_float(c"Glow", &mut st.xrHudGlow, 0.0, 2.0, c"%.2fx");
-        changed |= checkbox_int(c"Weapon readout at the gun", &mut st.xrWeaponReadout);
-        ui::tooltip(c"The weapon's name, icon and ammo hang beside the gun in your hand, on the outside of that hand,\ninstead of on the HUD; an empty gun with no ammo left blinks its count. The Projectile Launch\nSystem's charges show beside the left palm while it is out. Off: all on the HUD as before.");
+        let mut readout = st.xrWeaponReadout.clamp(0, 2);
+        ui::set_next_item_width(410.0);
+        if ui::combo(c"Weapon readout at the gun", &mut readout, &[c"On the HUD", c"Outside the hand", c"Inside the hand"]) {
+            st.xrWeaponReadout = readout;
+            changed = true;
+        }
+        ui::tooltip(c"The weapon's name, icon and ammo hang beside the gun in your hand, on the outside or the inside of\nthat hand, instead of on the HUD; an empty gun with no ammo left blinks its count. The Projectile\nLaunch System's charges show beside the left palm while it is out. On the HUD: as before.");
         ui::rec_section_end();
     }
 

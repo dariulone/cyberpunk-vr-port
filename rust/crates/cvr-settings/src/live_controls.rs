@@ -272,7 +272,8 @@ pub struct LiveControlsValues {
     pub xrMeleePierce: i32,
     /// xr_melee_pierce_drop (2026-12-17): 1 = leave deeply pierced knives/swords lodged on grip release, 0 = hold (default)
     pub xrMeleePierceDrop: i32,
-    /// xr_weapon_readout (2026-12-18): 1 = the game's weapon readout hangs beside the gun in hand (default), 0 = on the HUD
+    /// xr_weapon_readout (2026-12-18): where the game's weapon readout shows: 0 = on the HUD, 1 = beside the gun on the
+    /// outside of the holding hand (default), 2 = on its inside
     pub xrWeaponReadout: i32,
 }
 const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1108); // 1088 in src/Core/LiveControlsPoll.cpp, + 5 Rust-only i32 fields

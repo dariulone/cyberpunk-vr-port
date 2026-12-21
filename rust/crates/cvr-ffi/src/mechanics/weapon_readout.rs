@@ -1,7 +1,8 @@
 //! The weapon readout at the gun (xr_weapon_readout, on by default), from the vr-world-ui mod's Guns.reds: while a gun
 //! is in hand, the game's own weapon readout -- the HUD entry ammo_counter, WeaponRosterGameController, its container
 //! m_onFootContainer ("weapon_on_foot": the weapon's name, its icon, the magazine and the reserve) -- is taken out of
-//! the flat HUD into a holder of ours and hangs beside the gun in the world, on the outside of the hand holding it:
+//! the flat HUD into a holder of ours and hangs beside the gun in the world, on the outside of the hand holding it
+//! (xr_weapon_readout 1, the default; 2 = on its inside, mirrored; 0 = left on the HUD):
 //! halfway from the grip to the muzzle (weapon::muzzle_world_pose), 12 cm along the view's level right or left, at 0.45
 //! of its HUD size (the numbers and their tests: cvr_body::weapon_readout_math). The holder is pinned to that point with
 //! cvr_render::world_markers::anchor_widget, as the port's world markers are. The container goes back to its home,
@@ -120,8 +121,12 @@ fn hook_state() -> Option<MutexGuard<'static, Option<State>>> {
         Err(TryLockError::WouldBlock) => None,
     }
 }
+/// xr_weapon_readout: 0 on the HUD, 1 outside the holding hand (default), 2 inside it.
+fn mode() -> i32 {
+    cvr_settings::lc!(xrWeaponReadout)
+}
 fn on() -> bool {
-    cvr_settings::lc!(xrWeaponReadout) != 0
+    mode() != m::ON_THE_HUD
 }
 fn same(a: &WeakHandle, b: &Handle) -> bool {
     !b.is_null() && a.alive_instance() == b.instance
@@ -586,7 +591,7 @@ fn place(s: &mut State) -> &'static str {
     // SAFETY: the rig's published flag, read on the game thread.
     let left = unsafe { cvr_rig::vrik::weapon_arm::cvr_anim_weapon_in_left_hand() };
     let base = super::weapon::muzzle_world_pose(&gun).map_or(grip, |(muzzle, _)| m::blend(grip, muzzle, m::ALONG));
-    let side = m::outside(left);
+    let side = m::side(mode(), left);
     let at = m::beside(base, eye(), side, m::GAP_M, m::HEIGHT_M);
     let world = [at[0], at[1], at[2], 1.0];
     let p = cvr_render::world_markers::screen_point(world);
@@ -607,10 +612,11 @@ fn place(s: &mut State) -> &'static str {
     ink::visible(&holder, true);
     pin(&holder, world);
     s.shown = true;
-    if left {
-        "AT THE GUN, left hand, to its left"
-    } else {
-        "AT THE GUN, right hand, to its right"
+    match (left, side > 0.0) {
+        (true, false) => "AT THE GUN, left hand, to its left (outside)",
+        (true, true) => "AT THE GUN, left hand, to its right (inside)",
+        (false, true) => "AT THE GUN, right hand, to its right (outside)",
+        (false, false) => "AT THE GUN, right hand, to its left (inside)",
     }
 }
 /// The out-of-ammo blink: the count's opacity from the ping-pong while the game's rule holds and ours shows.
@@ -712,8 +718,8 @@ fn launcher(s: &mut State) -> &'static str {
         ink::set_text(&s.launcher.count.lock(), &charges.to_string());
         ink::set_text(&s.launcher.most.lock(), &if most > 0 { format!("/{most}") } else { String::new() });
     }
-    // the left arm: its outside is the view's left
-    let side = m::outside(true);
+    // the left arm: its outside is the view's left, its inside the right (the same choice as the gun's)
+    let side = m::side(mode(), true);
     let at = m::beside(palm, eye(), side, m::GAP_M, m::HEIGHT_M);
     let world = [at[0], at[1], at[2], 1.0];
     let p = cvr_render::world_markers::screen_point(world);

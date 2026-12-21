@@ -1135,7 +1135,7 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     o.i(c"xr_weapon_grip_hold=%d\n", b(st.xrWeaponGripHold != 0));
     o.i(c"xr_melee_pierce=%d\n", b(st.xrMeleePierce != 0));
     o.i(c"xr_melee_pierce_drop=%d\n", b(st.xrMeleePierceDrop != 0));
-    o.i(c"xr_weapon_readout=%d\n", b(st.xrWeaponReadout != 0));
+    o.i(c"xr_weapon_readout=%d\n", st.xrWeaponReadout.clamp(0, 2));
     o.f(
         c"xr_wheel_radius2=%.3f\n",
         if st.xrWheelRadius > 0.0 {
@@ -1653,7 +1653,7 @@ pub unsafe extern "C" fn SetLiveControlsUiState(
     lc_set!(xrWeaponGripHold, b(st.xrWeaponGripHold != 0));
     lc_set!(xrMeleePierce, b(st.xrMeleePierce != 0));
     lc_set!(xrMeleePierceDrop, b(st.xrMeleePierceDrop != 0));
-    lc_set!(xrWeaponReadout, b(st.xrWeaponReadout != 0));
+    lc_set!(xrWeaponReadout, st.xrWeaponReadout.clamp(0, 2)); // 0 HUD, 1 outside, 2 inside
     lc_set!(xrWheelHorn, b(st.xrWheelHorn != 0));
     lc_set!(xrVehicleGunTrigger, b(st.xrVehicleGunTrigger != 0));
     let rr = st.xrWheelRadius;

@@ -1347,7 +1347,7 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
     lc_set!(xrWeaponGripHold, b(v.xrWeaponGripHold != 0));
     lc_set!(xrMeleePierce, b(v.xrMeleePierce != 0));
     lc_set!(xrMeleePierceDrop, b(v.xrMeleePierceDrop != 0));
-    lc_set!(xrWeaponReadout, b(v.xrWeaponReadout != 0));
+    lc_set!(xrWeaponReadout, v.xrWeaponReadout.clamp(0, 2)); // 0 HUD, 1 outside, 2 inside
     // Clamped, not trusted: below ~5 cm the grab is unreachable; above 60 cm every grip in a car is a grab.
     lc_set!(
         xrWheelRadius,

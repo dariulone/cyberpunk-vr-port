@@ -168,7 +168,7 @@ pub struct LiveControls {
     pub xrMeleePierce: i32,
     /// Drop-lodging mode — opening grip while deeply impaled leaves knives/swords lodged in enemies (0 = off)
     pub xrMeleePierceDrop: i32,
-    /// the game's weapon readout hangs beside the gun in hand (mechanics/weapon_readout.rs; 1 = on by default)
+    /// where the game's weapon readout shows (mechanics/weapon_readout.rs): 0 HUD, 1 outside the hand (default), 2 inside
     pub xrWeaponReadout: i32,
 }
 const _: () = assert!(core::mem::size_of::<LiveControls>() == 456);

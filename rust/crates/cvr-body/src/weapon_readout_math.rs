@@ -55,6 +55,19 @@ pub fn outside(left_hand: bool) -> f32 {
     }
 }
 
+/// `xr_weapon_readout`: 0 the game's HUD, 1 outside the holding hand (default), 2 inside it. Anything else reads as 1.
+pub const ON_THE_HUD: i32 = 0;
+pub const INSIDE: i32 = 2;
+
+/// The side for the setting `mode` (1 or 2) and the holding hand: outside, or its mirror inside.
+pub fn side(mode: i32, left_hand: bool) -> f32 {
+    if mode == INSIDE {
+        -outside(left_hand)
+    } else {
+        outside(left_hand)
+    }
+}
+
 /// The readout's anchor point across: the edge toward the gun is the pinned point, so it grows away from the gun.
 pub fn edge(side: f32) -> f32 {
     if side > 0.0 {
@@ -141,6 +154,12 @@ mod tests {
         assert_eq!(outside(true), -1.0);
         assert_eq!(edge(outside(false)), 0.0);
         assert_eq!(edge(outside(true)), 1.0);
+        // the setting: 1 outside, 2 inside (the mirror), anything else as outside
+        assert_eq!(side(1, false), 1.0);
+        assert_eq!(side(1, true), -1.0);
+        assert_eq!(side(INSIDE, false), -1.0);
+        assert_eq!(side(INSIDE, true), 1.0);
+        assert_eq!(side(7, false), 1.0);
     }
 
     #[test]
