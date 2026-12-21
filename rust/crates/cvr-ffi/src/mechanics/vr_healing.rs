@@ -440,6 +440,36 @@ pub(super) fn holding_hand(side: usize) -> bool {
     HOLDING.load(Ordering::Acquire) == side as i32
 }
 
+/// What a hand holds right now, for the healing panel (vr_healing_panel.rs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Held {
+    /// "inhaler", "injector" or "blood_pump".
+    pub(super) kind: &'static str,
+    /// The holding hand: 0 left, 1 right.
+    pub(super) side: usize,
+    /// Inhaler: at the mouth; injector: primed by the trigger.
+    pub(super) primed: bool,
+    /// Injector: primed while touching the body, so it waits for a pull away before the jab.
+    pub(super) need_clear: bool,
+}
+
+/// The item being held, or `None` when nothing is (the panel shows only while something is held).
+pub(super) fn held() -> Option<Held> {
+    with_state(|s| {
+        (s.phase == Phase::Holding && s.kind != HealKind::None).then(|| Held {
+            kind: s.kind.as_str(),
+            side: s.side,
+            primed: s.primed,
+            need_clear: s.need_clear,
+        })
+    })
+}
+
+/// The equipped healing item's TweakDB id (the D-pad up item), for the panel's name.
+pub(super) fn equipped_item(pl: &Handle) -> Option<u64> {
+    active_consumable(pl).map(|(item, _)| item.tdbid())
+}
+
 // ---------------------------------------------------------------- engine / RTTI helpers
 
 fn to_model(w: V3) -> Option<V3> {

@@ -201,9 +201,10 @@ pub struct LiveControlsUiState {
     pub xrShardGuideRange: f32,
     pub xrSmartLinkEyes: i32,
     pub bpTriggerDeploy: i32,
+    pub xrVrHealingPanel: i32,
 }
 const _: () = {
-    assert!(core::mem::size_of::<LiveControlsUiState>() == 1724);
+    assert!(core::mem::size_of::<LiveControlsUiState>() == 1728);
     assert!(core::mem::offset_of!(LiveControlsUiState, xrWeaponLaserDot) == 0);
     assert!(core::mem::offset_of!(LiveControlsUiState, xrHeadOffsetX) == 4);
     assert!(core::mem::offset_of!(LiveControlsUiState, xrHeadOffsetY) == 8);
