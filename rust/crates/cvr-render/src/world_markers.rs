@@ -854,17 +854,37 @@ fn remember(
     valid: bool,
     scale_marker: bool,
     inherit_depth: bool,
+    pin_to_anchor: bool,
+    source: Option<&SourceProjection>,
+    cache_pivot: Option<[f32; 2]>,
+    cached: bool,
+    hidden: bool,
+) {
+    remember_at(root, world, valid, scale_marker, inherit_depth, pin_to_anchor, source, cache_pivot, cached, hidden, None);
+}
+
+/// `remember`, or with `flat_depth` a root left flat on the canvas at that depth (no world point, no source), written
+/// in the same step as the rest of its entry so a paint never sees it half set.
+#[allow(clippy::too_many_arguments)]
+fn remember_at(
+    root: &Handle,
+    world: Option<&[f32; 3]>,
+    valid: bool,
+    scale_marker: bool,
+    inherit_depth: bool,
     mut pin_to_anchor: bool,
     source: Option<&SourceProjection>,
     cache_pivot: Option<[f32; 2]>,
     cached: bool,
     hidden: bool,
+    flat_depth: Option<f32>,
 ) {
     if root.is_null() || !hud_root(root) {
         return;
     }
     let w = root.instance as usize;
     let depth = match (valid, world) {
+        _ if flat_depth.is_some() => flat_depth.unwrap_or(0.0),
         (true, Some(world)) => match source {
             Some(s) if s.valid() => source_depth(s, world),
             _ => {
@@ -2571,6 +2591,25 @@ fn register_widget(widget: &Handle, world: &[f32; 4]) {
         world[3] < -0.5,
     );
 }
+/// A widget left flat where it is on the HUD canvas (so it stays with the head as the canvas does), drawn at `metres` in
+/// stereo: the same depth tag a marker gets when it can't be lifted to its point (emit writes it, the shader's per-eye
+/// parallax shows it). 0 or less: flat at infinity, as the canvas is.
+fn register_flat(widget: &Handle, metres: f32) {
+    let depth = if metres.is_finite() && metres > 0.05 { metres } else { 0.0 };
+    remember_at(widget, None, false, false, false, false, None, None, false, false, Some(depth));
+}
+/// A direction in the UI camera's own axes (x right, y up, z forward) on the UI's screen, in the units of
+/// VRWorldMarkerScreenPoint (x, y in -1..1 of the canvas with y down; w 1), from the UI projection's terms alone: no
+/// camera pose, so a fixed direction is a fixed place on the canvas. w 0 without a projection or a direction behind.
+fn view_point(dir: &[f32; 4]) -> [f32; 4] {
+    let source = current_ui_source();
+    if !source.valid() || !(dir[2] > 0.01) || dir.iter().take(3).any(|v| !v.is_finite()) {
+        return [0.0; 4];
+    }
+    let x = dir[0] / dir[2] * source.p00 + source.p20;
+    let y = -(dir[1] / dir[2] * source.p11 + source.p21);
+    if x.is_finite() && y.is_finite() { [x, y, 0.0, 1.0] } else { [0.0; 4] }
+}
 fn register_projection(widget: &Handle, projection: &Handle) {
     if widget.is_null() || !hud_root(widget) {
         return;
@@ -2647,6 +2686,45 @@ pub unsafe extern "C" fn VRWorldMarkerAnchor(
     }
     f.finish_params();
     register_widget(&widget, &world);
+}
+
+/// VRWorldMarkerFlat(widget, metres): `register_flat`.
+///
+/// # Safety
+/// Called by the script VM.
+#[no_mangle]
+pub unsafe extern "C" fn VRWorldMarkerFlat(_this: *mut c_void, frame: *mut StackFrame, _out: *mut c_void, _a4: i64) {
+    let mut widget = Handle::null();
+    let mut metres = 0.0f32;
+    // SAFETY: the VM's frame: a handle and a Float.
+    let Some(f) = (unsafe { frame.as_mut() }) else {
+        return;
+    };
+    unsafe {
+        f.get_parameter(&mut widget);
+        f.get_parameter(&mut metres);
+    }
+    f.finish_params();
+    register_flat(&widget, metres);
+}
+
+/// VRWorldMarkerViewPoint(direction) -> Vector4: `view_point`.
+///
+/// # Safety
+/// Called by the script VM.
+#[no_mangle]
+pub unsafe extern "C" fn VRWorldMarkerViewPoint(_this: *mut c_void, frame: *mut StackFrame, out: *mut [f32; 4], _a4: i64) {
+    let mut dir = [0.0f32; 4];
+    // SAFETY: the VM's frame: a Vector4.
+    let Some(f) = (unsafe { frame.as_mut() }) else {
+        return;
+    };
+    unsafe { f.get_parameter(&mut dir) };
+    f.finish_params();
+    // SAFETY: the VM's result slot.
+    if let Some(out) = unsafe { out.as_mut() } {
+        *out = view_point(&dir);
+    }
 }
 
 /// VRWorldMarkerScreenPoint(world) -> Vector4: a world point on the UI's screen as the UI's own update places things

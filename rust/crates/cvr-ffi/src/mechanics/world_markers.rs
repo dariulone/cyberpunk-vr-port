@@ -324,6 +324,9 @@ struct SmartState {
     controller: Option<WeakHandle>,
     params_calls: u64,
     has_smart_link: bool,
+    /// The game shows its smart HUD for the drawn gun (`smartLinkFirmwareOnline`): Smart Link is installed, and the gun
+    /// isn't one of those without a smart HUD (`ShouldIgnoreSmartUI`).
+    hud_online: bool,
     last_raw_targets: usize,
 }
 // SAFETY: weak handles are created, locked, and dropped exclusively on the game's main thread.
@@ -334,6 +337,7 @@ static SMART_STATE: Mutex<SmartState> = Mutex::new(SmartState {
     controller: None,
     params_calls: 0,
     has_smart_link: false,
+    hud_online: false,
     last_raw_targets: 0,
 });
 
@@ -478,6 +482,374 @@ fn reach_look(w: &Handle, state: i32) {
         }
         look.held = held;
     }
+}
+
+// ---- "The eyes choose": the targeting frame in V's vision, a widget of the port's own with the game's own layout
+// The game's own frame lives inside the smart crosshair and takes part in all that happens to it (the game's sizes
+// each update, the scale its roots get from the depth of what is in view, the hiding walks, the mask), and a copy of
+// the game's widget brings the crosshair's controller with it, which resizes it the same way. So
+// the game's frame stays hidden as in 0.3.1.5 and this one is drawn instead: the same widgets with the same layout
+// rules as `crosshair_smart_rifle.inkwidget` has them (FRAME_TREE, generated from the game's file), no controller,
+// under the HUD's window, where nothing else moves it. The game's layout arranges it as it arranges its own.
+const FRAME_ATLAS: &str = r"base\gameplay\gui\widgets\crosshair\smart_rifle\arghtlas_smargun.inkatlas";
+const DOT_ATLAS: &str = r"base\gameplay\gui\widgets\crosshair\master_crosshair.inkatlas";
+/// The scale our root draws the game's layout at. The game's own moves with the depth of what is in view (its roots'
+/// scales multiplied: 0.537 to 0.86); this is near its largest, where the three lines of the small marks stay apart. At
+/// 0.537 they run together into dots.
+const ART: f64 = 0.84;
+/// How far away the frame is drawn in stereo: about a metre, so it feels like looking through a screen in V's vision.
+/// Its size is set by angle, so the distance doesn't change how big it looks.
+const FRAME_DEPTH: f32 = 1.0;
+/// Seconds the frame takes to fade in when it appears (the game's crosshair intro takes as long).
+const FRAME_FADE: f32 = 0.25;
+
+/// One widget of the game's frame as its file has it: depth under the crosshair's root, class, name, size, fit to
+/// content, anchor and anchor point, margin (left, top, right, bottom), alignments, size rule and coefficient,
+/// translation, opacity, atlas (0 none, 1 the smart gun's, 2 the crosshairs'), texture part, nine-slice, the brush's
+/// tiling and mirroring, the content's alignments, text with its font size, style, tracking and alignments, tint.
+/// Every other property of these widgets is at its default in the file.
+struct N {
+    d: u8,
+    class: &'static str,
+    name: &'static str,
+    size: [f32; 2],
+    fit: bool,
+    anchor: &'static str,
+    ap: [f32; 2],
+    m: [f32; 4],
+    h: &'static str,
+    v: &'static str,
+    rule: &'static str,
+    coef: f32,
+    tr: [f32; 2],
+    op: f32,
+    atlas: u8,
+    part: &'static str,
+    nine: bool,
+    tile: &'static str,
+    mirror: &'static str,
+    ch: &'static str,
+    cv: &'static str,
+    text: &'static str,
+    font: i32,
+    fstyle: &'static str,
+    track: i32,
+    tah: &'static str,
+    tav: &'static str,
+    tint: [f32; 3],
+}
+/// `crosshair_smart_rifle.inkwidget` (game 2.5), library item `Root`, without what isn't the frame (`holderLock`,
+/// `holderRoot`, `wmrk`, `dotContainer`, `sizeBuffer`, `reticle_no_smart_link`): written out by a script from the
+/// file's own values, in the file's order (a parent before its children). Not edited by hand.
+#[rustfmt::skip]
+const FRAME_TREE: [N; 63] = [
+    N { d: 0, class: "inkFlexWidget", name: "smartGun", size: [100.0, 100.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Fixed", coef: 1.0, tr: [0.0, 1.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 1, class: "inkFlexWidget", name: "smartGunFrame", size: [100.0, 100.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 2, class: "inkVerticalPanelWidget", name: "smartGunFrame", size: [0.0, 0.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 3, class: "inkHorizontalPanelWidget", name: "smartGunFrameTop", size: [0.0, 0.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 2.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 4, class: "inkImageWidget", name: "smartGunFrameTopLeft", size: [400.0, 889.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 26.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartFrameTopLeft", nine: true, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 4, class: "inkImageWidget", name: "smartGunFrameTopRight", size: [400.0, 889.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 26.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartFrameTopRight", nine: true, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 3, class: "inkHorizontalPanelWidget", name: "smartGunFrameBottom", size: [0.0, 0.0], fit: true, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 4, class: "inkImageWidget", name: "smartGunFrameBottomLeft", size: [400.0, 889.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartFrameBottomLeft", nine: true, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 4, class: "inkImageWidget", name: "smartGunFrameBottomRight", size: [400.0, 889.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartFrameBottomRight", nine: true, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 1, class: "inkFlexWidget", name: "smartGunBG", size: [100.0, 100.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 0.325, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 2, class: "inkImageWidget", name: "smartGunFrameTopLeft", size: [400.0, 889.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 26.0, 0.0, 42.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 0.015, atlas: 1, part: "dotgrid", nine: false, tile: "Both", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.070588, 0.780392, 0.654902] },
+    N { d: 2, class: "inkVerticalPanelWidget", name: "smartGunBG", size: [0.0, 0.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 0.017, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 3, class: "inkHorizontalPanelWidget", name: "smartBgTop", size: [0.0, 0.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 2.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 4, class: "inkImageWidget", name: "smartBgTopLeft", size: [400.0, 889.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartBgTopLeft", nine: true, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.070588, 0.780392, 0.654902] },
+    N { d: 4, class: "inkImageWidget", name: "smartBgTopCenter", size: [400.0, 889.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 2.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartBgTopCenter", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.070588, 0.780392, 0.654902] },
+    N { d: 4, class: "inkImageWidget", name: "smartBgTopRight", size: [400.0, 889.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartBgTopRight", nine: true, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.070588, 0.780392, 0.654902] },
+    N { d: 3, class: "inkHorizontalPanelWidget", name: "smartBgBottom", size: [0.0, 0.0], fit: true, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 4, class: "inkImageWidget", name: "smartBgBottomLeft", size: [400.0, 889.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartBgBottomLeft", nine: true, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.070588, 0.780392, 0.654902] },
+    N { d: 4, class: "inkImageWidget", name: "smartBgBottomCenter", size: [400.0, 889.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartBgBottomCenter", nine: true, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.070588, 0.780392, 0.654902] },
+    N { d: 4, class: "inkImageWidget", name: "smartBgBottomRight", size: [400.0, 889.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartBgBottomRight", nine: true, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.070588, 0.780392, 0.654902] },
+    N { d: 1, class: "inkVerticalPanelWidget", name: "smartGunFluff", size: [0.0, 0.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 2, class: "inkHorizontalPanelWidget", name: "smartGunFluffTop", size: [0.0, 0.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 2.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 3, class: "inkVerticalPanelWidget", name: "smartGunFluffTopLeft", size: [0.0, 0.0], fit: true, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 4, class: "inkHorizontalPanelWidget", name: "ldl", size: [0.0, 36.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Top", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 5, class: "inkFlexWidget", name: "ldlBuffer", size: [100.0, 100.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.368627, 0.964706, 1.0] },
+    N { d: 5, class: "inkImageWidget", name: "ldlLed", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 4.0, 0.0, 0.0], h: "Left", v: "Top", rule: "Stretch", coef: 2.0, tr: [0.0, 0.0], op: 0.05, atlas: 1, part: "smartFluffLed", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 4, class: "inkVerticalPanelWidget", name: "smartGunFluffTopLeft", size: [0.0, 0.0], fit: true, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 5, class: "inkFlexWidget", name: "smartGunFluffTopLeftTop", size: [100.0, 100.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 6, class: "inkImageWidget", name: "smartBG-bottomLeft", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Center", v: "Bottom", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartFluffVentVert", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.301961, 0.690196, 0.647059] },
+    N { d: 5, class: "inkFlexWidget", name: "smartGunFluffTopLeftBottom", size: [100.0, 100.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 3.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.368627, 0.964706, 1.0] },
+    N { d: 3, class: "inkVerticalPanelWidget", name: "smartGunFluffTopCenter", size: [0.0, 0.0], fit: true, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 2.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 4, class: "inkHorizontalPanelWidget", name: "cmc", size: [0.0, 36.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Top", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 5, class: "inkImageWidget", name: "cmcLeftLed", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [24.0, 4.0, 0.0, 0.0], h: "Left", v: "Center", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartFluffVentHori", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 5, class: "inkFlexWidget", name: "cmcCenter", size: [100.0, 100.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 6, class: "inkVerticalPanelWidget", name: "cmcCenterContainer", size: [0.0, 0.0], fit: true, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 7, class: "inkTextWidget", name: "cmcText", size: [100.0, 32.0], fit: true, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 4.0, 0.0, 4.0], h: "Fill", v: "Fill", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Center", cv: "Fill", text: "000", font: 18, fstyle: "Semi-Bold", track: 2, tah: "Center", tav: "Top", tint: [0.301961, 0.690196, 0.647059] },
+    N { d: 7, class: "inkImageWidget", name: "cmcRuler", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 2.0, 0.0, 0.0], h: "Fill", v: "Top", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartFluffRuler", nine: false, tile: "Horizontal", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.301961, 0.690196, 0.647059] },
+    N { d: 5, class: "inkImageWidget", name: "cmcRightLed", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 4.0, 24.0, 0.0], h: "Right", v: "Center", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartFluffVentHori", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 3, class: "inkVerticalPanelWidget", name: "smartGunFluffTopRight", size: [0.0, 0.0], fit: true, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 4, class: "inkHorizontalPanelWidget", name: "ldr", size: [0.0, 36.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Top", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 5, class: "inkImageWidget", name: "ldlLed", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 4.0, 0.0, 0.0], h: "Right", v: "Top", rule: "Stretch", coef: 2.0, tr: [0.0, 0.0], op: 0.05, atlas: 1, part: "smartFluffLed", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 5, class: "inkFlexWidget", name: "ldrBuffer", size: [100.0, 100.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 4, class: "inkVerticalPanelWidget", name: "smartGunFluffTopRight", size: [0.0, 0.0], fit: true, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 5, class: "inkFlexWidget", name: "smartGunFluffTopRightTop", size: [100.0, 100.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 6, class: "inkImageWidget", name: "smartBG-bottomRight", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Center", v: "Bottom", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartFluffVentVert", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.301961, 0.690196, 0.647059] },
+    N { d: 5, class: "inkFlexWidget", name: "smartGunFluffTopRightBottom", size: [100.0, 100.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 3.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 2, class: "inkFlexWidget", name: "frt", size: [100.0, 100.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 3, class: "inkVerticalPanelWidget", name: "frt", size: [0.0, 0.0], fit: true, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Bottom", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 4, class: "inkHorizontalPanelWidget", name: "smartGunFluffBottom1", size: [0.0, 36.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 5, class: "inkImageWidget", name: "smartGunFluffBottom1Left", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Right", v: "Top", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartFluffVentVert", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.301961, 0.690196, 0.647059] },
+    N { d: 5, class: "inkFlexWidget", name: "smartGunFluffBottom1Spacer", size: [100.0, 100.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Stretch", coef: 5.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 5, class: "inkImageWidget", name: "smartGunFluffBottom1Right", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Left", v: "Top", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartFluffVentVert", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.301961, 0.690196, 0.647059] },
+    N { d: 4, class: "inkHorizontalPanelWidget", name: "smartGunFluffBottom2", size: [0.0, 36.0], fit: false, anchor: "TopLeft", ap: [0.0, 0.0], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Fixed", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 5, class: "inkImageWidget", name: "smartBG-bottomLeft", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Right", v: "Center", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 0.05, atlas: 1, part: "smartFluffLed", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 5, class: "inkImageWidget", name: "smartBG-bottomCenter", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 4.0, 0.0, 0.0], h: "Center", v: "Top", rule: "Stretch", coef: 2.0, tr: [0.0, 0.0], op: 1.0, atlas: 1, part: "smartFluffArrow", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 5, class: "inkImageWidget", name: "smartBG-bottomRight", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Left", v: "Center", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 0.05, atlas: 1, part: "smartFluffLed", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 1, class: "inkBorderWidget", name: "sizeProvider", size: [1000.0, 482.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Center", v: "Center", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 0.0, 0.0] },
+    N { d: 0, class: "inkFlexWidget", name: "smartFots", size: [100.0, 100.0], fit: false, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Fill", v: "Fill", rule: "Fixed", coef: 1.0, tr: [1.0, 1.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 1.0, 1.0] },
+    N { d: 1, class: "inkBorderWidget", name: "sizeProvider", size: [1200.0, 800.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Center", v: "Center", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 1.0, atlas: 0, part: "", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [1.0, 0.0, 0.0] },
+    N { d: 1, class: "inkImageWidget", name: "dotTopRight", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Right", v: "Top", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 0.047, atlas: 2, part: "dot", nine: false, tile: "NoTile", mirror: "Vertical", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 1, class: "inkImageWidget", name: "dotTopLeft", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Left", v: "Top", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 0.047, atlas: 2, part: "dot", nine: false, tile: "NoTile", mirror: "Both", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 1, class: "inkImageWidget", name: "dotBottomRight", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Right", v: "Bottom", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 0.047, atlas: 2, part: "dot", nine: false, tile: "NoTile", mirror: "NoMirror", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+    N { d: 1, class: "inkImageWidget", name: "dotBottomLeft", size: [400.0, 889.0], fit: true, anchor: "Centered", ap: [0.5, 0.5], m: [0.0, 0.0, 0.0, 0.0], h: "Left", v: "Bottom", rule: "Stretch", coef: 1.0, tr: [0.0, 0.0], op: 0.047, atlas: 2, part: "dot", nine: false, tile: "NoTile", mirror: "Horizontal", ch: "Fill", cv: "Fill", text: "", font: 0, fstyle: "", track: 0, tah: "", tav: "", tint: [0.1583, 1.3033, 1.4142] },
+];
+
+/// The frame's widgets, made once per HUD window, and when it last appeared.
+struct OwnFrame {
+    window: usize,
+    window_w: Option<WeakHandle>,
+    root: Option<WeakHandle>,
+    /// the stand-in for the crosshair's 3840 x 2160 root, with the frame at its middle
+    centre: Option<WeakHandle>,
+    /// the two size frames everything is laid out from: `smartGun`'s (the cyan corners) and `smartFots`' (the dots)
+    gun_size: Option<WeakHandle>,
+    dots_size: Option<WeakHandle>,
+    shown_at: Option<std::time::Instant>,
+}
+// SAFETY: the weak handles are made, locked and dropped on the game's main thread only.
+unsafe impl Send for OwnFrame {}
+static FRAME: Mutex<OwnFrame> =
+    Mutex::new(OwnFrame { window: 0, window_w: None, root: None, centre: None, gun_size: None, dots_size: None, shown_at: None });
+
+/// The frame's widgets under `window`, made again if the window changed or the root is gone: FRAME_TREE built as the
+/// file has it, each widget given its layout rules before it is hung under its parent.
+fn own_frame_widgets(f: &mut OwnFrame, window: &Handle) -> Handle {
+    use super::lobby_ink as ink;
+    let key = window.instance as usize;
+    let root = f.root.as_ref().map(WeakHandle::lock).unwrap_or_else(Handle::null);
+    if f.window == key && !root.is_null() {
+        return root;
+    }
+    let root = ink::canvas(window, 0.0, 0.0, 10.0, 10.0);
+    if root.is_null() {
+        return root;
+    }
+    ink::v2(&root, "SetRenderTransformPivot", 0.0, 0.0);
+    ink::v2(&root, "SetScale", ART, ART);
+    let centre = ink::canvas(&root, 0.0, 0.0, 3840.0, 2160.0);
+    let mut missing: Vec<&'static str> = Vec::new();
+    let mut set = |w: &Handle, setter: &'static str, values: &[Value]| {
+        // SAFETY: the widget, held.
+        if unsafe { crate::script_call::find_function(w.instance, setter, values.len()) }.is_none() {
+            if !missing.contains(&setter) {
+                missing.push(setter);
+            }
+            return;
+        }
+        ink::call(w, setter, values);
+    };
+    let en = |ty: &str, member: &str| crate::script_call::enum_value(ty, member).map(|v| Value::U64(v as u64));
+    // the parents so far, by depth; depth 0 hangs under the stand-in root
+    let mut parents: Vec<Handle> = vec![centre.clone()];
+    f.gun_size = None;
+    f.dots_size = None;
+    for n in &FRAME_TREE {
+        let w = ink::new(n.class);
+        if w.is_null() {
+            cvr_host::log!("[smart-link] the targeting frame: no widget class {}\n", n.class);
+            parents.truncate(usize::from(n.d) + 1);
+            parents.push(Handle::null());
+            continue;
+        }
+        set(&w, "SetName", &[Value::U64(red4ext_abi::cname::CName::hashed(n.name).0)]);
+        ink::size(&w, f64::from(n.size[0]), f64::from(n.size[1]));
+        set(&w, "SetFitToContent", &[Value::Bool(n.fit)]);
+        if let Some(v) = en("inkEAnchor", n.anchor) {
+            set(&w, "SetAnchor", &[v]);
+        }
+        ink::v2(&w, "SetAnchorPoint", f64::from(n.ap[0]), f64::from(n.ap[1]));
+        ink::margin(&w, f64::from(n.m[0]), f64::from(n.m[1]), f64::from(n.m[2]), f64::from(n.m[3]));
+        if let Some(v) = en("inkEHorizontalAlign", n.h) {
+            set(&w, "SetHAlign", &[v]);
+        }
+        if let Some(v) = en("inkEVerticalAlign", n.v) {
+            set(&w, "SetVAlign", &[v]);
+        }
+        if let Some(v) = en("inkESizeRule", n.rule) {
+            set(&w, "SetSizeRule", &[v]);
+        }
+        set(&w, "SetSizeCoefficient", &[Value::Float(n.coef)]);
+        if n.tr != [0.0, 0.0] {
+            ink::v2(&w, "SetTranslation", f64::from(n.tr[0]), f64::from(n.tr[1]));
+        }
+        // where the content sits in the widget: a text has no setter for it, only the property
+        for (prop, ty, member) in [("contentHAlign", "inkEHorizontalAlign", n.ch), ("contentVAlign", "inkEVerticalAlign", n.cv)] {
+            if member == "Fill" {
+                continue;
+            }
+            if let Some(v) = crate::script_call::enum_value(ty, member) {
+                // SAFETY: the new widget's own property of a one-byte enum (Int8), written before its first paint.
+                if let Some(p) = unsafe { crate::script_call::property(w.instance, prop) } {
+                    unsafe { *(p as *mut i8) = v as i8 };
+                }
+            }
+        }
+        ink::opacity(&w, f64::from(n.op));
+        ink::tint(&w, [f64::from(n.tint[0]), f64::from(n.tint[1]), f64::from(n.tint[2])]);
+        if n.atlas != 0 {
+            ink::set_atlas(&w, if n.atlas == 1 { FRAME_ATLAS } else { DOT_ATLAS }, n.part);
+            if n.tile != "NoTile" {
+                if let Some(v) = en("inkBrushTileType", n.tile) {
+                    set(&w, "SetBrushTileType", &[v]);
+                }
+            }
+            if n.mirror != "NoMirror" {
+                if let Some(v) = en("inkBrushMirrorType", n.mirror) {
+                    set(&w, "SetBrushMirrorType", &[v]);
+                }
+            }
+            if n.nine {
+                // the corner art keeps its size and its edges stretch (no setter exists for this: the image's own Bool)
+                // SAFETY: the new image's own property, written in place before its first paint.
+                if let Some(p) = unsafe { crate::script_call::property(w.instance, "useNineSliceScale") } {
+                    unsafe { *(p as *mut u8) = 1 };
+                }
+            }
+        }
+        if !n.text.is_empty() {
+            ink::set_font(&w, ink::FONT, n.fstyle);
+            set(&w, "SetFontSize", &[Value::Int32(n.font)]);
+            set(&w, "SetTracking", &[Value::Int32(n.track)]);
+            if let Some(v) = en("textHorizontalAlignment", n.tah) {
+                set(&w, "SetHorizontalAlignment", &[v]);
+            }
+            if let Some(v) = en("textVerticalAlignment", n.tav) {
+                set(&w, "SetVerticalAlignment", &[v]);
+            }
+            ink::set_text(&w, n.text);
+        }
+        let d = usize::from(n.d);
+        parents.truncate(d + 1);
+        if let Some(parent) = parents.get(d).filter(|p| !p.is_null()) {
+            ink::reparent(&w, parent);
+        }
+        // the two size frames: the direct `sizeProvider` children of `smartGun` and of `smartFots`
+        if n.name == "sizeProvider" && n.d == 1 {
+            let slot = if f.gun_size.is_none() { &mut f.gun_size } else { &mut f.dots_size };
+            *slot = Some(WeakHandle::from_handle(&w));
+        }
+        parents.push(w);
+    }
+    if !missing.is_empty() {
+        cvr_host::log!("[smart-link] the targeting frame: setters not found: {}\n", missing.join(", "));
+    }
+    f.window = key;
+    f.root = Some(WeakHandle::from_handle(&root));
+    f.centre = Some(WeakHandle::from_handle(&centre));
+    f.shown_at = None;
+    root
+}
+
+/// The frame laid out for cyan corners `w` x `h` in the game's own layout pixels (the root is scaled by ART): the
+/// stand-in root's middle on the corners' middle, and the two size frames set to the same box: the faint dots sit on its
+/// corners, as in the game, whose targetable and locking angles are the same for each gun seen. The game's layout does
+/// the rest.
+fn own_frame_layout(f: &OwnFrame, w: f64, h: f64) {
+    use super::lobby_ink as ink;
+    let lock = |wk: &Option<WeakHandle>| wk.as_ref().map(WeakHandle::lock).filter(|h| !h.is_null());
+    if let Some(c) = lock(&f.centre) {
+        ink::move_to(&c, w * 0.5 - 1920.0, h * 0.5 - 1080.0);
+    }
+    for frame in [&f.gun_size, &f.dots_size] {
+        if let Some(s) = lock(frame) {
+            ink::size(&s, w, h);
+        }
+    }
+}
+
+/// Every frame: the port's own targeting frame, flat on the HUD's window (fixed to the head) and drawn FRAME_DEPTH away
+/// in stereo; put on the smart aim (the head's gaze, or the eyes'), sized so its cyan corners span the weapon's
+/// targetable angles; not drawn in menus, the scanner or without a fresh aim, nor where the game shows no smart HUD
+/// (no Smart Link, or a gun without one).
+fn smart_frame_tick() {
+    use super::lobby_ink as ink;
+    let online = {
+        let st = SMART_STATE.lock().unwrap_or_else(|p| p.into_inner());
+        st.hud_online && st.controller.as_ref().is_some_and(|c| !c.alive_instance().is_null())
+    };
+    let mut f = FRAME.lock().unwrap_or_else(|p| p.into_inner());
+    // without a smart aim (no smart gun drawn, a menu, the scanner) nothing is looked up or built: a frame made
+    // earlier is hidden, and that is all
+    let scanner = super::vrik::locomotion_snapshot().2 != 0;
+    let Some((c, yaw, pitch)) = (online && !scanner).then(cvr_rig::vrik::weapon_aim::smart_frame).flatten() else {
+        if f.shown_at.take().is_some() {
+            let old = f.root.as_ref().map(WeakHandle::lock).unwrap_or_else(Handle::null);
+            if !old.is_null() {
+                ink::visible(&old, false);
+            }
+        }
+        return;
+    };
+    // the HUD's window, looked up again only when the one kept is gone
+    let mut window = f.window_w.as_ref().map(WeakHandle::lock).unwrap_or_else(Handle::null);
+    if window.is_null() {
+        window = hud_window();
+        if window.is_null() {
+            return;
+        }
+        f.window_w = Some(WeakHandle::from_handle(&window));
+    }
+    let root = own_frame_widgets(&mut f, &window);
+    if root.is_null() {
+        return;
+    }
+    let hide = |f: &mut OwnFrame| {
+        ink::visible(&root, false);
+        f.shown_at = None;
+    };
+    // the one smart aim, relative to the head (the noticing ray is the same direction): the frame sits on it
+    let s = native_v4("VRWorldMarkerViewPoint", [c[0], c[1], c[2], 0.0]);
+    // the edges: the centre turned by the targetable angles about the frame's own level right and up (camera axes)
+    let rl = c[0].hypot(c[2]);
+    let right = if rl > 1e-3 { [c[2] / rl, 0.0, -c[0] / rl] } else { [1.0, 0.0, 0.0] };
+    let up = [c[1] * right[2] - c[2] * right[1], c[2] * right[0] - c[0] * right[2], c[0] * right[1] - c[1] * right[0]];
+    let edge = |axis: [f32; 3], deg: f32| {
+        let (sn, cs) = deg.to_radians().sin_cos();
+        native_v4("VRWorldMarkerViewPoint", [c[0] * cs + axis[0] * sn, c[1] * cs + axis[1] * sn, c[2] * cs + axis[2] * sn, 0.0])
+    };
+    let (left, right_e, bottom, top) = (edge(right, -yaw), edge(right, yaw), edge(up, -pitch), edge(up, pitch));
+    if s[3] <= 0.5 || [left, right_e, bottom, top].iter().any(|e| e[3] <= 0.5) {
+        hide(&mut f); // no UI camera
+        return;
+    }
+    // the window's own pixels: nothing above the root is scaled, so these are what is drawn
+    let win = super::belt::m::<[f32; 2]>(&window, "GetSize", &[]).unwrap_or([0.0, 0.0]);
+    let (win_w, win_h) = if win[0] > 10.0 && win[1] > 10.0 { (win[0], win[1]) } else { (3840.0, 2160.0) };
+    let px = |e: [f32; 4]| [(e[0] + 1.0) * 0.5 * win_w, (e[1] + 1.0) * 0.5 * win_h];
+    let span = |a: [f32; 4], b: [f32; 4]| {
+        let (a, b) = (px(a), px(b));
+        (b[0] - a[0]).hypot(b[1] - a[1])
+    };
+    let (w, h) = (span(left, right_e), span(bottom, top));
+    if !(w.is_finite() && h.is_finite() && w > 4.0 && h > 4.0) {
+        hide(&mut f);
+        return;
+    }
+    let centre = px(s);
+    ink::move_to(&root, f64::from(centre[0] - w * 0.5), f64::from(centre[1] - h * 0.5));
+    ink::size(&root, f64::from(w) / ART, f64::from(h) / ART);
+    own_frame_layout(&f, f64::from(w) / ART, f64::from(h) / ART);
+    // fades in when it appears
+    let now = std::time::Instant::now();
+    let since = *f.shown_at.get_or_insert(now);
+    ink::opacity(&root, f64::from((now.duration_since(since).as_secs_f32() / FRAME_FADE).min(1.0)));
+    ink::visible(&root, true);
+    // flat on the HUD's window (which is fixed to the head), drawn FRAME_DEPTH away in stereo
+    super::belt::native::<()>("VRWorldMarkerFlat", &[Value::Handle(&root), Value::Float(FRAME_DEPTH)]);
 }
 
 fn first_widget_ref(ctrl: &Handle, names: &[&str]) -> Handle {
@@ -722,6 +1094,9 @@ fn resolve_smart_target_world(entity_id: u64, bone_name: u64) -> Option<([f32; 3
 
 fn smart_gun_params(call: &mut Call) {
     let this = call.this();
+    // the game has just shown or hidden its smart HUD for this gun; asked before the port's own hiding touches it
+    let online = first_widget_ref(&this, &["smartLinkFirmwareOnline", "m_smartLinkFirmwareOnline"]);
+    let hud_online = !online.is_null() && r::b(&online, "IsVisible", &[]);
     // Ensure the crosshair container stays visible only while this Smart controller is active for a Smart weapon.
     super::crosshair::ensure_visible_for_smart(&this);
     hide_smart_reticle_controller(&this);
@@ -767,6 +1142,7 @@ fn smart_gun_params(call: &mut Call) {
         st.controller = Some(WeakHandle::from_handle(&this));
         st.params_calls += 1;
         st.has_smart_link = has_smart_link;
+        st.hud_online = hud_online;
         st.last_raw_targets = raw_count;
         let prev = std::mem::replace(&mut st.targets, active);
         let new_ptrs: Vec<usize> = st
@@ -852,6 +1228,7 @@ fn ancestor_canvas_transform(w: &Handle) -> (f32, f32, f32, f32) {
 /// Every frame: position & anchor active Smart-Link lock-on target markers in 3D stereo space so both eyes see
 /// crisp target lock-on brackets directly over each locked enemy (with no flat HUD square reticle box).
 pub(super) fn smart_markers_tick() {
+    smart_frame_tick();
     let mut stale_to_clear = Vec::new();
     {
         let mut st = SMART_STATE.lock().unwrap_or_else(|p| p.into_inner());
