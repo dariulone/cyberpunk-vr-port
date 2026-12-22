@@ -3050,6 +3050,25 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         ui::tooltip(
             c"Hold Y: opens the real-time VR wheel in front of you to pick weapons, arm cyberware, grenades or healing items.\nOff: uses the game's built-in slow-motion wheel.",
         );
+        // held data shards (cvr-ffi shard_hold.rs): the neck slot they are read at, and the buzz that guides the hand
+        changed |= ui::combo(c"Data shard neck slot", &mut st.xrShardNeckSide, &[c"Left ear (default)", c"Right ear", c"Either ear"]);
+        ui::tooltip(c"Take a data shard from its case or where it lies, and put it to this side of your neck to read it.");
+        let mut read_cm = st.xrShardReadRange * 100.0;
+        if ui::slider_float(c"Data shard read range", &mut read_cm, 5.0, 20.0, c"%.0f cm") {
+            st.xrShardReadRange = read_cm * 0.01;
+            changed = true;
+        }
+        ui::tooltip(c"How near the neck slot a held shard has to come to be read.");
+        changed |= checkbox_int(c"Data shard guidance buzz", &mut st.xrShardGuide);
+        ui::tooltip(c"A buzz that quickens as the hand holding a shard nears the neck slot.");
+        if st.xrShardGuide != 0 {
+            let mut guide_cm = st.xrShardGuideRange * 100.0;
+            if ui::slider_float(c"Data shard guidance range", &mut guide_cm, 10.0, 40.0, c"%.0f cm") {
+                st.xrShardGuideRange = guide_cm * 0.01;
+                changed = true;
+            }
+            ui::tooltip(c"How near the neck slot the buzz starts.");
+        }
         ui::rec_section_end();
     }
 

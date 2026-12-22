@@ -162,9 +162,13 @@ pub struct LiveControlsUiState {
     pub xrWeaponGripHold: i32,
     pub xrMeleePierce: i32,
     pub xrMeleePierceDrop: i32,
+    pub xrShardNeckSide: i32,
+    pub xrShardGuide: i32,
+    pub xrShardReadRange: f32,
+    pub xrShardGuideRange: f32,
 }
 const _: () = {
-    assert!(core::mem::size_of::<LiveControlsUiState>() == 1568);
+    assert!(core::mem::size_of::<LiveControlsUiState>() == 1584);
     assert!(core::mem::offset_of!(LiveControlsUiState, xrWeaponLaserDot) == 0);
     assert!(core::mem::offset_of!(LiveControlsUiState, xrHeadOffsetX) == 4);
     assert!(core::mem::offset_of!(LiveControlsUiState, xrHeadOffsetY) == 8);

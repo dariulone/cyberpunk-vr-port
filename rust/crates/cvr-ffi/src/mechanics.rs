@@ -205,6 +205,7 @@ mod menu_appearance;
 mod menu_frame;
 #[allow(dead_code)]
 mod menu_shard;
+mod shard_hold;
 mod menu_wardrobe;
 mod phone_badge;
 pub(crate) mod menu_tooltip;

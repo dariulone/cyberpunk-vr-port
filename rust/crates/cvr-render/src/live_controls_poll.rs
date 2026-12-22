@@ -639,6 +639,10 @@ fn seed(v: &mut LiveControlsValues) {
     v.xrVehHeadOffsetZ = lc!(xrVehHeadOffsetZ);
     v.xrWheelGrab = lc!(xrWheelGrab);
     v.xrMenuGesture = lc!(xrMenuGesture);
+    v.xrShardNeckSide = lc!(xrShardNeckSide);
+    v.xrShardGuide = lc!(xrShardGuide);
+    v.xrShardReadRange = lc!(xrShardReadRange);
+    v.xrShardGuideRange = lc!(xrShardGuideRange);
     v.xrVrWeaponWheel = lc!(xrVrWeaponWheel);
     v.xrScopeRrFullResolution = b(crate::scope_resolution::FULL_RESOLUTION.load(Relaxed));
     v.xrPsvr2HapticBackend = 2; // Auto: native unless a compatible bridge is running.
@@ -1331,6 +1335,11 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
     lc_set!(xrBikeHeadOffsetZ, clamp_veh_off(v.xrBikeHeadOffsetZ));
     lc_set!(xrWheelGrab, b(v.xrWheelGrab != 0));
     lc_set!(xrMenuGesture, b(v.xrMenuGesture != 0));
+    // held data shards (cvr-ffi shard_hold.rs), clamped to the settings page's ranges
+    lc_set!(xrShardNeckSide, v.xrShardNeckSide.clamp(0, 2));
+    lc_set!(xrShardGuide, b(v.xrShardGuide != 0));
+    lc_set!(xrShardReadRange, v.xrShardReadRange.clamp(0.05, 0.20));
+    lc_set!(xrShardGuideRange, v.xrShardGuideRange.clamp(0.10, 0.40));
     lc_set!(xrVrWeaponWheel, b(v.xrVrWeaponWheel != 0));
     lc_set!(xrVrInterface, b(v.xrVrInterface != 0));
     lc_set!(xrHandPhysics, b(v.xrHandPhysics != 0));
