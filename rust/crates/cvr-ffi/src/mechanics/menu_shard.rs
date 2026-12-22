@@ -326,6 +326,45 @@ fn queue_notify_shard(entry: &Handle, title: &str, text: &str, is_crypted: bool,
     Ok(())
 }
 
+/// An encrypted shard read by hand (shard_hold.rs, at the neck slot): it has no read action, only a crack, so the
+/// reader is opened as the game opens one it is given (ShardCollectedInventoryCallback.OpenShardPopup): the journal
+/// entry its crack action's effector names, scrambled, with the item, so CRACK SHARD is offered. True when the reader
+/// takes it.
+pub(super) fn open_encrypted(item: &Id16) -> bool {
+    let crack = so("ItemActionsHelper", "GetCrackAction", &[item.a()]);
+    if crack.is_null() {
+        return false;
+    }
+    let effector = rt::obj(&crack, "Effector", &[]);
+    let journal = if effector.is_null() { String::new() } else { s(&effector, "JournalEntry", &[]) };
+    let j = jm();
+    if journal.is_empty() || j.is_null() {
+        cvr_host::log!("[VRMenu] shard: an encrypted shard without a journal entry (from Rust)\n");
+        return false;
+    }
+    let (ja, ka) = (Arg::new(&journal), Arg::new("gameJournalOnscreen"));
+    let entry = o(&j, "GetEntryByString", &[ja.a(), ka.a()]);
+    if entry.is_null() {
+        cvr_host::log!("[VRMenu] shard: the encrypted shard's journal entry {journal:?} was not found (from Rust)\n");
+        return false;
+    }
+    let evt = ink::new("NotifyShardRead");
+    if evt.is_null() {
+        return false;
+    }
+    super::menu_main::set_handle_prop(&evt, "entry", &entry);
+    set_string_prop(&evt, "title", &s(&entry, "GetTitle", &[]));
+    set_string_prop(&evt, "text", &s(&entry, "GetDescription", &[]));
+    hset(&evt, "isCrypted", 1.0);
+    if let Some(f) = rt::field(&evt, "itemID").filter(|f| f.ty.size() >= 16) {
+        // SAFETY: NotifyShardRead's ItemID field, 16 bytes.
+        unsafe { core::ptr::copy_nonoverlapping(item.0.as_ptr().cast::<u8>(), f.ptr.cast::<u8>(), 16) };
+    }
+    // queued as the game queues it, so it reaches PopupsManager.OnShardRead (the reader's own way in)
+    let ui = super::game_system("GetUISystem");
+    !ui.is_null() && rt::call(&ui, "QueueEvent", &[A::H(&evt)]).is_some()
+}
+
 /// Dev command: `shard [long|real|crypted|status|scroll <dy>|close]`
 pub(in crate::mechanics) fn dev(arg: &str) -> String {
     let mut parts = arg.split_whitespace();

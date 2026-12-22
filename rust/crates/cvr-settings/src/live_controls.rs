@@ -272,8 +272,17 @@ pub struct LiveControlsValues {
     pub xrMeleePierce: i32,
     /// xr_melee_pierce_drop (2026-12-17): 1 = leave deeply pierced knives/swords lodged on grip release, 0 = hold (default)
     pub xrMeleePierceDrop: i32,
+    /// xr_shard_neck_side (2026-12-21): the neck slot a held data shard is read at -- 0 = under the left ear (default),
+    /// 1 = the right, 2 = either
+    pub xrShardNeckSide: i32,
+    /// xr_shard_guide (2026-12-21): 1 = a buzz guides the hand holding a shard to the neck slot (default), 0 = none
+    pub xrShardGuide: i32,
+    /// xr_shard_read_range (2026-12-21): how near the neck slot a held shard is read, metres (0.12)
+    pub xrShardReadRange: f32,
+    /// xr_shard_guide_range (2026-12-21): how near the neck slot the guidance buzz starts, metres (0.22)
+    pub xrShardGuideRange: f32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1104); // 1088 in src/Core/LiveControlsPoll.cpp, + 4 Rust-only i32 fields
+const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1120); // 1088 in src/Core/LiveControlsPoll.cpp, + 8 Rust-only 4-byte fields
 
 extern "C" {
     fn cvr_cpp_settings_parse_subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool;
@@ -1236,6 +1245,22 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
             }
             if ((scan(line, c"xr_menu_gesture=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_menu_gesture = %d", &[ptr(&mut intValue)]) == 1i32)) {
                 v.xrMenuGesture = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_neck_side=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_shard_neck_side = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrShardNeckSide = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_guide_range=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_guide_range = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardGuideRange = value;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_guide=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_shard_guide = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrShardGuide = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_read_range=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_read_range = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardReadRange = value;
                 break 'line;
             }
             if ((scan(line, c"xr_vr_weapon_wheel=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_vr_weapon_wheel = %d", &[ptr(&mut intValue)]) == 1i32)) {

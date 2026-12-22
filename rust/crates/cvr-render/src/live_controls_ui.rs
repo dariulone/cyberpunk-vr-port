@@ -507,6 +507,10 @@ pub unsafe extern "C" fn cvr_make_live_controls_ui_state(state: *mut LiveControl
     st.xrVehHeadOffsetZ = lc!(xrVehHeadOffsetZ);
     st.xrWheelGrab = lc!(xrWheelGrab);
     st.xrMenuGesture = lc!(xrMenuGesture);
+    st.xrShardNeckSide = lc!(xrShardNeckSide);
+    st.xrShardGuide = lc!(xrShardGuide);
+    st.xrShardReadRange = lc!(xrShardReadRange);
+    st.xrShardGuideRange = lc!(xrShardGuideRange);
     st.xrVrWeaponWheel = lc!(xrVrWeaponWheel);
     st.xrWheelRadius = lc!(xrWheelRadius);
     st.xrWheelSteerMaxDeg = lc!(xrWheelSteerMaxDeg);
@@ -1119,6 +1123,10 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     o.f(c"xr_bike_head_offset_z=%.4f\n", st.xrBikeHeadOffsetZ);
     o.i(c"xr_wheel_grab=%d\n", b(st.xrWheelGrab != 0));
     o.i(c"xr_menu_gesture=%d\n", b(st.xrMenuGesture != 0));
+    o.i(c"xr_shard_neck_side=%d\n", st.xrShardNeckSide.clamp(0, 2));
+    o.i(c"xr_shard_guide=%d\n", b(st.xrShardGuide != 0));
+    o.f(c"xr_shard_read_range=%.3f\n", st.xrShardReadRange.clamp(0.05, 0.20));
+    o.f(c"xr_shard_guide_range=%.3f\n", st.xrShardGuideRange.clamp(0.10, 0.40));
     o.i(c"xr_vr_interface=%d\n", b(st.xrVrInterface != 0));
     o.i(c"xr_hand_physics=%d\n", b(st.xrHandPhysics != 0));
     o.i(c"xr_vr_weapon_wheel=%d\n", b(st.xrVrWeaponWheel != 0));
@@ -1635,6 +1643,10 @@ pub unsafe extern "C" fn SetLiveControlsUiState(
     // DRIVING: the ini path's clamps -- the two entry points must not disagree about what a valid value is.
     lc_set!(xrWheelGrab, b(st.xrWheelGrab != 0));
     lc_set!(xrMenuGesture, b(st.xrMenuGesture != 0));
+    lc_set!(xrShardNeckSide, st.xrShardNeckSide.clamp(0, 2));
+    lc_set!(xrShardGuide, b(st.xrShardGuide != 0));
+    lc_set!(xrShardReadRange, st.xrShardReadRange.clamp(0.05, 0.20));
+    lc_set!(xrShardGuideRange, st.xrShardGuideRange.clamp(0.10, 0.40));
     lc_set!(xrVrWeaponWheel, b(st.xrVrWeaponWheel != 0));
     lc_set!(xrVrInterface, b(st.xrVrInterface != 0));
     lc_set!(xrHandPhysics, b(st.xrHandPhysics != 0));
