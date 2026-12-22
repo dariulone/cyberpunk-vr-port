@@ -663,6 +663,7 @@ pub(super) fn install_all() {
     hooks.extend_from_slice(&super::aim_threat::HOOKS);
     hooks.extend_from_slice(&super::camera_assist_guard::HOOKS);
     hooks.extend_from_slice(&super::left_handed::HOOKS);
+    hooks.extend_from_slice(&super::prompts::HOOKS);
     hooks.extend_from_slice(&super::melee::HOOKS);
     hooks.extend_from_slice(&super::blade::HOOKS);
     hooks.extend_from_slice(&super::melee_throw::HOOKS);

@@ -110,6 +110,7 @@ mod hud_clearance;
 mod hud_panel;
 mod hud_hints;
 mod interaction_depth;
+mod prompts;
 mod keypad_input;
 mod optics;
 mod cyberware;
@@ -687,6 +688,7 @@ fn update_frame() -> bool {
         hud_clearance::tick(dt);
         story_attention::tick(dt);
         interaction_depth::tick(dt);
+        prompts::tick(dt);
         menu_wardrobe::watch();
     }
     false
@@ -713,6 +715,7 @@ pub(in crate::mechanics) fn detach_session_handles() {
     boards::detach();
     weapon::detach();
     reach::detach_session();
+    prompts::detach();
     door_panel::detach();
     ball::detach();
     world_touch::detach();
@@ -830,6 +833,7 @@ pub unsafe extern "C" fn exit(_app: *mut GameApplication) -> bool {
         vr_perks::shutdown();
         world_touch::shutdown();
         door_panel::shutdown();
+        prompts::shutdown();
         reach::shutdown();
         optics::shutdown();
         hands_only::shutdown();

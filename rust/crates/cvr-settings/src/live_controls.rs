@@ -272,8 +272,11 @@ pub struct LiveControlsValues {
     pub xrMeleePierce: i32,
     /// xr_melee_pierce_drop (2026-12-17): 1 = leave deeply pierced knives/swords lodged on grip release, 0 = hold (default)
     pub xrMeleePierceDrop: i32,
+    /// xr_prompts_at_objects (2026-12-21): 1 = the game's interaction prompt hangs at the thing it belongs to (default),
+    /// 0 = it stays on the interaction panel
+    pub xrPromptsAtObjects: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1104); // 1088 in src/Core/LiveControlsPoll.cpp, + 4 Rust-only i32 fields
+const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1108); // 1088 in src/Core/LiveControlsPoll.cpp, + 5 Rust-only i32 fields
 
 extern "C" {
     fn cvr_cpp_settings_parse_subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool;
@@ -1288,6 +1291,10 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
             }
             if ((scan(line, c"xr_melee_pierce_drop=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_melee_pierce_drop = %d", &[ptr(&mut intValue)]) == 1i32)) {
                 v.xrMeleePierceDrop = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_prompts_at_objects=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_prompts_at_objects = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrPromptsAtObjects = intValue;
                 break 'line;
             }
             if ((scan(line, c"xr_wheel_radius2=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_wheel_radius2 = %f", &[ptr(&mut value)]) == 1i32)) {

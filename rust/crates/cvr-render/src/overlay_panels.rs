@@ -2593,6 +2593,8 @@ pub unsafe extern "C" fn cvr_draw_live_controls_hud(state: *mut LiveControlsUiSt
         changed |= ui::slider_float(c"Brightness", &mut st.xrHudBrightness, 0.25, 3.0, c"%.2fx");
         changed |= ui::slider_float(c"Shadow / outline", &mut st.xrHudShadow, 0.0, 2.0, c"%.2fx");
         changed |= ui::slider_float(c"Glow", &mut st.xrHudGlow, 0.0, 2.0, c"%.2fx");
+        changed |= checkbox_int(c"Prompts at their objects", &mut st.xrPromptsAtObjects);
+        ui::tooltip(c"The game's interaction prompt (Talk, Open, Get in, Pick up...) hangs at the thing it belongs to\ninstead of on the interaction panel: beside a person's head, at a car's door, just above a device or a\ndoor. Looked far away from, it goes back to the panel. Off: prompts stay on the panel.");
         ui::rec_section_end();
     }
 
