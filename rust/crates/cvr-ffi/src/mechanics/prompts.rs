@@ -12,12 +12,14 @@
 //! title (UIInteractions.InteractionChoiceHub); several: the one nearest the middle of the view. None: the prompt
 //! stays on the panel.
 //!
-//! WHERE: a person's beside the head (the prompt's left edge 0.25 m to the head's right as you see it, so the face stays
-//! clear), the chest or the hips when the head is out of view; a car's at the game's own UI spot for the seat (trunk,
-//! hood) that offers it, a door's lowered to its window; a bike's above it; anything else just above its interaction
-//! spot (the UI slot UI_Interaction), 1 m above its origin without one. In view or up to 1.5 of the view's half-size
-//! out it stays there, drawn at most 0.8 from the view's middle (held at the edge on its object's side); further out it
-//! goes back to the panel. Given back for that (or its owner lost), it returns only after its object has been placeable
+//! WHERE: a person's beside the head (the prompt's left edge 0.25 m to the head's right as you see it, at most 0.3 of
+//! their distance, so the face stays clear; pinned at that spot and the same size to the eye wherever it is in the view,
+//! and on the panel when it is out of view), the chest or the hips when the head is out of view; a car's at the game's
+//! own UI spot for the seat (trunk, hood) that offers it, a door's lowered to its window; a bike's above it; anything
+//! else just above its interaction
+//! spot (the UI slot UI_Interaction), 1 m above its origin without one. In view or (all but people) up to 1.5 of the
+//! view's half-size out it stays there, drawn at most 0.8 from the view's middle (held at the edge on its object's
+//! side); further out it goes back to the panel. Given back for that (or its owner lost), it returns only after its object has been placeable
 //! for 0.15 s without a break, so it can't flicker between the panel and the object. Timed prompts move too.
 //!
 //! THE SAME FRAME: interactionWidgetGameController.OnUpdateInteraction and OnItemSpawned are where the game shows its
@@ -206,6 +208,8 @@ struct State {
     holder: WeakHandle,
     /// The holder's anchor point as last set: beside a person (left middle) or above a thing (bottom centre).
     beside: Option<bool>,
+    /// The holder's scale over the prompt's own, as last set (0: no holder yet).
+    grow: f32,
     /// The prompt on offer (its hub id) and its title in the player's language.
     hub: Option<i32>,
     raw_title: String,
@@ -470,7 +474,17 @@ fn holder(s: &mut State, layer: &Handle) -> Handle {
     ink::reparent(&h, layer);
     s.holder = WeakHandle::from_handle(&h);
     s.beside = None;
+    s.grow = 1.0;
     h
+}
+/// The holder's scale: the prompt's own times `grow` (set when it changes).
+fn grow_holder(s: &mut State, holder: &Handle, grow: f32) {
+    if (grow - s.grow).abs() < 0.01 {
+        return;
+    }
+    let scale = f64::from(m::SCALE * grow);
+    ink::v2(holder, "SetScale", scale, scale);
+    s.grow = grow;
 }
 /// The holder pinned by its left middle (beside a person) or its bottom centre (above a thing), which it scales about.
 fn anchor_holder(s: &mut State, holder: &Handle, beside: bool) {
@@ -682,7 +696,18 @@ fn decide(s: &mut State) -> Report {
         s.pending = true;
         return said("on the panel: our canvas is not ready");
     };
-    let placeable = m::near_view(p);
+    // a person's: beside them, pinned at that spot of its own (a card pinned at the head shrank with its distance from
+    // it), at one size to the eye, while the spot is in the view
+    let person = what == What::Person;
+    let (at, p, grow) = match eye() {
+        Some(e) if person => {
+            let spot = m::beside_point(at, e).unwrap_or(at);
+            let p = screen(spot);
+            (spot, p, m::steady_size(spot, e, p[2]))
+        }
+        _ => (at, p, 1.0),
+    };
+    let placeable = if person { m::central(p) } else { m::near_view(p) };
     if !s.switch.step(id, placeable, now) {
         if placeable {
             // the hold after a give-back: decided, not pending (no veil)
@@ -711,18 +736,14 @@ fn decide(s: &mut State) -> Report {
     // inside the holder, set every frame (the game may move it): no margin of its own, centred
     ink::margin(&w, 0.0, 0.0, 0.0, 0.0);
     set_enum(&w, "SetVAlign", "inkEVerticalAlign", "Center");
-    let person = what == What::Person;
     anchor_holder(s, &holder, person);
-    let mut c = m::canvas_point(m::at_edge(p), grid);
-    if person {
-        let side = eye().and_then(|e| m::beside_point(at, e)).map(screen);
-        c[0] += m::beside_offset(p, side, grid[0]);
-    }
+    grow_holder(s, &holder, grow);
+    let c = m::canvas_point(if person { [p[0], p[1]] } else { m::at_edge(p) }, grid);
     ink::move_to(&holder, f64::from(c[0]), f64::from(c[1]));
     ink::visible(&holder, true);
     cvr_render::world_markers::anchor_widget(&holder, [at[0], at[1], at[2], 1.0]);
     s.shown = true;
-    Report { text: "AT ITS OBJECT:", part, edged: m::edged(p) }
+    Report { text: "AT ITS OBJECT:", part, edged: !person && m::edged(p) }
 }
 /// One decision, then the veil lifted once decided or after its longest wait.
 fn step(s: &mut State) {
