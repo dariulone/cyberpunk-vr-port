@@ -71,6 +71,7 @@ pub mod switches;
 pub mod present_diag;
 pub mod publish;
 pub mod published;
+pub mod loading_spinner;
 pub mod resubmit;
 pub mod runtime_select;
 pub mod instance;
