@@ -257,6 +257,7 @@ mod smoke;
 mod story_attention;
 mod view;
 mod vr_healing;
+mod vr_healing_panel;
 mod vr_overlay;
 mod vr_perks;
 mod vrcam_select;
@@ -637,6 +638,7 @@ fn update_frame() -> bool {
         holster::tick(dt);
         belt::tick(dt);
         vr_healing::tick(dt);
+        vr_healing_panel::tick(dt);
         reload::tick(dt);
         smoking::tick(dt);
         basketball::tick(dt);
@@ -731,6 +733,7 @@ pub(in crate::mechanics) fn detach_session_handles() {
     physical_crouch::detach();
     basketball::detach();
     vr_healing::detach();
+    vr_healing_panel::detach();
     vr_perks::detach();
     arm_b::detach_handles();
 }
