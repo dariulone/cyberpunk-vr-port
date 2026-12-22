@@ -536,6 +536,11 @@ pub unsafe extern "C" fn cvr_make_live_controls_ui_state(state: *mut LiveControl
     st.xrWeaponGripHold = lc!(xrWeaponGripHold);
     st.xrMeleePierce = lc!(xrMeleePierce);
     st.xrMeleePierceDrop = lc!(xrMeleePierceDrop);
+    st.xrVrHealing = lc!(xrVrHealing);
+    st.xrVrHealingZone = lc!(xrVrHealingZone);
+    st.xrVrHealingPumpTrigger = lc!(xrVrHealingPumpTrigger);
+    st.xrDpadHeals = lc!(xrDpadHeals);
+    st.xrWheelSwitchHeals = lc!(xrWheelSwitchHeals);
     st.xrBikeBarLockDeg = lc!(xrBikeBarLockDeg);
     st.xrBikeBodyLean = lc!(xrBikeBodyLean);
 }
@@ -1134,6 +1139,11 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     o.i(c"xr_weapon_grip_hold=%d\n", b(st.xrWeaponGripHold != 0));
     o.i(c"xr_melee_pierce=%d\n", b(st.xrMeleePierce != 0));
     o.i(c"xr_melee_pierce_drop=%d\n", b(st.xrMeleePierceDrop != 0));
+    o.i(c"xr_vr_healing=%d\n", b(st.xrVrHealing != 0));
+    o.i(c"xr_vr_healing_zone=%d\n", b(st.xrVrHealingZone != 0));
+    o.i(c"xr_vr_healing_pump_trigger=%d\n", b(st.xrVrHealingPumpTrigger != 0));
+    o.i(c"xr_dpad_heals=%d\n", b(st.xrDpadHeals != 0));
+    o.i(c"xr_wheel_switch_heals=%d\n", b(st.xrWheelSwitchHeals != 0));
     o.f(
         c"xr_wheel_radius2=%.3f\n",
         if st.xrWheelRadius > 0.0 {
@@ -1651,6 +1661,11 @@ pub unsafe extern "C" fn SetLiveControlsUiState(
     lc_set!(xrWeaponGripHold, b(st.xrWeaponGripHold != 0));
     lc_set!(xrMeleePierce, b(st.xrMeleePierce != 0));
     lc_set!(xrMeleePierceDrop, b(st.xrMeleePierceDrop != 0));
+    lc_set!(xrVrHealing, b(st.xrVrHealing != 0));
+    lc_set!(xrVrHealingZone, b(st.xrVrHealingZone != 0));
+    lc_set!(xrVrHealingPumpTrigger, b(st.xrVrHealingPumpTrigger != 0));
+    lc_set!(xrDpadHeals, b(st.xrDpadHeals != 0));
+    lc_set!(xrWheelSwitchHeals, b(st.xrWheelSwitchHeals != 0));
     lc_set!(xrWheelHorn, b(st.xrWheelHorn != 0));
     lc_set!(xrVehicleGunTrigger, b(st.xrVehicleGunTrigger != 0));
     let rr = st.xrWheelRadius;
