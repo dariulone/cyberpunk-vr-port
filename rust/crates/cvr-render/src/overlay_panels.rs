@@ -3059,6 +3059,45 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         ui::tooltip(
             c"Hold Y: opens the real-time VR wheel in front of you to pick weapons, arm cyberware, grenades or healing items.\nOff: uses the game's built-in slow-motion wheel.",
         );
+        // the VR shard reader (cvr-ffi menu_shard.rs): its place, its text, the fling that closes it
+        changed |= ui::combo(
+            c"Shard reader placement",
+            &mut st.xrShardPlace,
+            &[c"Follows lazily (default)", c"Always facing you", c"Stays where it opened"],
+        );
+        ui::tooltip(
+            c"Where a read shard's panel stays.\nFollows lazily: it keeps before your eyes as you walk, and turns once your head has turned the follow angle away.\nAlways facing you: it turns with your head at once.\nStays where it opened: it stays put and closes when you walk away.",
+        );
+        if st.xrShardPlace == 0 {
+            changed |= ui::slider_float(c"Shard reader follow angle", &mut st.xrShardFollowAngle, 10.0, 60.0, c"%.0f deg");
+            ui::tooltip(c"How far your head turns away before the panel turns to face you again.");
+        }
+        let mut shard_cm = st.xrShardDistance * 100.0;
+        if ui::slider_float(c"Shard reader distance", &mut shard_cm, 35.0, 80.0, c"%.0f cm") {
+            st.xrShardDistance = shard_cm * 0.01;
+            changed = true;
+        }
+        ui::tooltip(c"How far before your eyes the panel opens.");
+        let mut shard_drop_cm = st.xrShardDrop * 100.0;
+        if ui::slider_float(c"Shard reader height below the eyes", &mut shard_drop_cm, 0.0, 35.0, c"%.0f cm") {
+            st.xrShardDrop = shard_drop_cm * 0.01;
+            changed = true;
+        }
+        ui::tooltip(c"How far below your eyes the panel's centre sits.");
+        changed |= slider_int_clamped(c"Shard reader text size", &mut st.xrShardTextSize, 26, 44);
+        ui::tooltip(c"The size of a shard's text (the next shard you open).");
+        changed |= checkbox_int(c"Fling the shard reader to close", &mut st.xrShardFling);
+        ui::tooltip(c"A fast sideways swipe of a fingertip pressed on the panel flings it away and closes it.");
+        if st.xrShardFling != 0 {
+            changed |= ui::slider_float(c"Shard reader fling speed", &mut st.xrShardFlingSpeed, 0.6, 3.0, c"%.1f m/s");
+            ui::tooltip(c"How fast the fingertip must move sideways to fling. Higher: harder to fling by accident.");
+            let mut fling_cm = st.xrShardFlingDistance * 100.0;
+            if ui::slider_float(c"Shard reader fling distance", &mut fling_cm, 3.0, 15.0, c"%.0f cm") {
+                st.xrShardFlingDistance = fling_cm * 0.01;
+                changed = true;
+            }
+            ui::tooltip(c"How far the fingertip must move sideways from where it pressed to fling.");
+        }
         ui::rec_section_end();
     }
 

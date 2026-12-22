@@ -272,8 +272,25 @@ pub struct LiveControlsValues {
     pub xrMeleePierce: i32,
     /// xr_melee_pierce_drop (2026-12-17): 1 = leave deeply pierced knives/swords lodged on grip release, 0 = hold (default)
     pub xrMeleePierceDrop: i32,
+    /// xr_shard_place (2026-12-18): the VR shard reader's place -- 0 = follows lazily (default), 1 = always facing,
+    /// 2 = stays where it opened (closes when V walks away)
+    pub xrShardPlace: i32,
+    /// xr_shard_follow_angle (2026-12-18): degrees the head turns away before the lazily following reader turns (25)
+    pub xrShardFollowAngle: f32,
+    /// xr_shard_distance (2026-12-18): the reader's distance before the eyes, metres (0.50)
+    pub xrShardDistance: f32,
+    /// xr_shard_drop (2026-12-18): the reader's height below the eyes, metres (0.18)
+    pub xrShardDrop: f32,
+    /// xr_shard_text_size (2026-12-18): the reader's text size, canvas px (34)
+    pub xrShardTextSize: i32,
+    /// xr_shard_fling (2026-12-18): 1 = a fast sideways fingertip swipe flings the reader away to close it (default)
+    pub xrShardFling: i32,
+    /// xr_shard_fling_speed (2026-12-18): the sideways fingertip speed that flings, m/s (1.2)
+    pub xrShardFlingSpeed: f32,
+    /// xr_shard_fling_distance (2026-12-18): the sideways travel since the press that a fling needs, metres (0.07)
+    pub xrShardFlingDistance: f32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1104); // 1088 in src/Core/LiveControlsPoll.cpp, + 4 Rust-only i32 fields
+const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1136); // 1088 in src/Core/LiveControlsPoll.cpp, + 12 Rust-only 4-byte fields
 
 extern "C" {
     fn cvr_cpp_settings_parse_subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool;
@@ -1240,6 +1257,38 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
             }
             if ((scan(line, c"xr_vr_weapon_wheel=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_vr_weapon_wheel = %d", &[ptr(&mut intValue)]) == 1i32)) {
                 v.xrVrWeaponWheel = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_place=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_shard_place = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrShardPlace = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_follow_angle=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_follow_angle = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardFollowAngle = value;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_distance=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_distance = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardDistance = value;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_drop=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_drop = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardDrop = value;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_text_size=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_shard_text_size = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrShardTextSize = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_fling_speed=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_fling_speed = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardFlingSpeed = value;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_fling_distance=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_fling_distance = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardFlingDistance = value;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_fling=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_shard_fling = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrShardFling = intValue;
                 break 'line;
             }
             if ((scan(line, c"xr_hand_collision=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_hand_collision = %d", &[ptr(&mut intValue)]) == 1i32)) {
