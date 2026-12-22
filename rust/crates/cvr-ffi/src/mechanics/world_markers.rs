@@ -337,6 +337,149 @@ static SMART_STATE: Mutex<SmartState> = Mutex::new(SmartState {
     last_raw_targets: 0,
 });
 
+// ---- "The eyes choose, the barrel decides": how a smart target the barrel can't take yet is drawn
+/// The lock marker's corners (`raBucket` > `all_elements` > `square_to_rhombus` > `a`-`d`, `master_crosshair` parts
+/// `smart_riffle_a`-`d`) take their tint from the style colour `MainColors.Red` in `crosshair_smart_rifle.inkwidget`;
+/// a held target's corners are bound to `MainColors.Grey` instead, so a style refresh keeps the colour chosen and the
+/// player's colour settings still apply.
+const CORNER_STYLE_RED: &str = "MainColors.Red";
+const CORNER_STYLE_GREY: &str = "MainColors.Grey";
+/// What a pooled marker widget was last given.
+struct ReachLook {
+    widget: WeakHandle,
+    /// its pieces, looked up by name once; None until they are there
+    parts: Option<ReticleParts>,
+    held: bool,
+    /// Updates in a row this reticle's point has been Targetable (stops counting at SETTLE_UPDATES).
+    targetable_updates: u8,
+}
+/// The pieces of a reticle the port touches: the corner box (`square_to_rhombus`), its corners `a`-`d`, and what the
+/// `locking` animation shows (the centre "+", the red fill).
+struct ReticleParts {
+    square: WeakHandle,
+    corners: Vec<WeakHandle>,
+    shown_by_locking: Vec<WeakHandle>,
+}
+// SAFETY: the weak handles are made, locked and dropped on the game's main thread only.
+unsafe impl Send for ReachLook {}
+static REACH_LOOKS: Mutex<Vec<ReachLook>> = Mutex::new(Vec::new());
+/// For this many updates after a point turns Targetable its reticle is put back to the open square without asking first
+/// (an animation stopped in its first instant has turned nothing yet); after that only when found turned.
+const SETTLE_UPDATES: u8 = 30;
+
+/// A Targetable reticle always looks the same: the open square. The game's `Crosshair_Smart_Rifl_Bucket.SetData` does
+/// nothing for a Targetable point, so the closing animation a Locking point started (`m_lockingAnimationProxy`, the
+/// square turning into a diamond) plays on to its end when the lock doesn't finish, with its lock sounds still due.
+/// Here, as the game's own `ResetData` does: both animations stopped and their fields emptied (so a later Locking
+/// starts afresh), the lock's sounds cancelled; then the shape itself is set (open_shape), whatever the stop left.
+fn settle_reticle(w: &Handle, parts: &ReticleParts, force: bool) {
+    let ctrl = rt::obj(w, "GetController", &[]);
+    if !ctrl.is_null() {
+        for name in ["m_lockingAnimationProxy", "m_unlockingAnimationProxy"] {
+            // SAFETY: the controller's own strong `inkAnimProxy` field (asked for as a handle: instance, counts), taken
+            // out in place with a null left behind; the handle taken holds that field's reference and releases it when
+            // dropped.
+            let proxy = unsafe {
+                let handle = red4ext_abi::rtti::RttiKind::Handle as u8;
+                let Some(slot) = crate::script_call::property_of_kind(ctrl.instance, name, handle) else { continue };
+                let slot = slot.cast::<Handle>();
+                if (*slot).is_null() {
+                    continue;
+                }
+                core::ptr::replace(slot, Handle::null())
+            };
+            rt::call(&proxy, "GotoStartAndStop", &[]);
+            if name == "m_lockingAnimationProxy" {
+                // the sounds StartLocking scheduled for this lock (`m_activeCallbacks`)
+                let delays = r::static_gi("GameInstance", "GetDelaySystem", &[])
+                    .map(|o| rt::Val::of(&o).handle())
+                    .unwrap_or_else(Handle::null);
+                if !delays.is_null() {
+                    rt::call(&ctrl, "ClearCallbacks", &[A::H(&delays)]);
+                }
+            }
+        }
+    }
+    open_shape(parts, force);
+}
+
+/// The reticle's shape put back to the open square directly: what the `locking` animation moves (the corner box turned
+/// 45 degrees, each corner pulled 13 px inward, the centre "+" shown) at its start values, and the red fill hidden as
+/// the widget file has it. Without `force`, only when the box is found turned (one read an update).
+fn open_shape(parts: &ReticleParts, force: bool) {
+    let square = parts.square.lock();
+    if square.is_null() {
+        return;
+    }
+    if !force && super::belt::m::<f32>(&square, "GetRotation", &[]).unwrap_or(0.0).abs() < 0.5 {
+        return;
+    }
+    super::lobby_ink::call(&square, "SetRotation", &[Value::Float(0.0)]);
+    for c in parts.corners.iter().map(WeakHandle::lock).filter(|c| !c.is_null()) {
+        super::lobby_ink::v2(&c, "SetTranslation", 0.0, 0.0);
+    }
+    for x in parts.shown_by_locking.iter().map(WeakHandle::lock).filter(|x| !x.is_null()) {
+        super::lobby_ink::opacity(&x, 0.0);
+    }
+}
+
+/// A reticle's pieces by their names in the widget file; None while its corner box isn't there.
+fn reticle_parts(w: &Handle) -> Option<ReticleParts> {
+    let elements = named_child(w, "all_elements");
+    let square = named_child(&elements, "square_to_rhombus");
+    if square.is_null() {
+        return None;
+    }
+    let weak = |h: Handle| (!h.is_null()).then(|| WeakHandle::from_handle(&h));
+    Some(ReticleParts {
+        corners: ["a", "b", "c", "d"].iter().filter_map(|n| weak(named_child(&square, n))).collect(),
+        shown_by_locking: [named_child(&elements, "dot"), named_child(&square, "fill_red")].into_iter().filter_map(weak).collect(),
+        square: WeakHandle::from_handle(&square),
+    })
+}
+
+fn named_child(w: &Handle, name: &str) -> Handle {
+    children(w)
+        .into_iter()
+        .find(|c| rt::call(c, "GetName", &[]).is_some_and(|o| rt::Val::of(&o).text().eq_ignore_ascii_case(name)))
+        .unwrap_or_else(Handle::null)
+}
+
+fn reach_look(w: &Handle, state: i32) {
+    // Visible (1) targets never reach the crosshair: the engine drops them first (0x254BAB0)
+    let held = state == 2;
+    let mut looks = REACH_LOOKS.lock().unwrap_or_else(|p| p.into_inner());
+    // widgets that are gone are forgotten, so a new one at a reused address starts from the game's own look
+    looks.retain(|l| !l.widget.alive_instance().is_null());
+    let at = match looks.iter().position(|l| l.widget.alive_instance() == w.instance) {
+        Some(i) => i,
+        None => {
+            looks.push(ReachLook { widget: WeakHandle::from_handle(w), parts: None, held: false, targetable_updates: 0 });
+            looks.len() - 1
+        }
+    };
+    let look = &mut looks[at];
+    if look.parts.as_ref().is_none_or(|p| p.square.alive_instance().is_null()) {
+        look.parts = reticle_parts(w);
+    }
+    let Some(parts) = look.parts.as_ref() else { return };
+    if held {
+        settle_reticle(w, parts, look.targetable_updates < SETTLE_UPDATES);
+        look.targetable_updates = (look.targetable_updates + 1).min(SETTLE_UPDATES);
+    } else {
+        look.targetable_updates = 0;
+    }
+    if look.held != held {
+        let colour = if held { CORNER_STYLE_GREY } else { CORNER_STYLE_RED };
+        let property = red4ext_abi::cname::CName::hashed("tintColor").0;
+        let path = red4ext_abi::cname::CName::hashed(colour).0;
+        for c in parts.corners.iter().map(WeakHandle::lock).filter(|c| !c.is_null()) {
+            rt::call(&c, "BindProperty", &[A::Name(property), A::Name(path)]);
+        }
+        look.held = held;
+    }
+}
+
 fn first_widget_ref(ctrl: &Handle, names: &[&str]) -> Handle {
     for &name in names {
         if let Ok(w) = super::world_touch::widget_ref(ctrl, name) {
@@ -518,6 +661,12 @@ fn hide_smart_reticle_walk(w: &Handle, depth: u32) {
 fn resolve_smart_target_world(entity_id: u64, bone_name: u64) -> Option<([f32; 3], bool)> {
     if entity_id == 0 {
         return None;
+    }
+    // the point the engine itself aims at for this reticle (its targeting component), when the last smart-gun update
+    // had it; the bone lookup below is the fallback (a robot's IK bones aren't slots it can find, so all its points
+    // used to land on one spot)
+    if let Some(p) = cvr_rig::vrik::weapon_aim::smart_point(entity_id, bone_name) {
+        return Some((p, true));
     }
     let ent = super::find_entity(entity_id).ok().filter(|e| !e.is_null())?;
     // Prefer the exact bone slot Smart-Link locked onto (attachedBoneName), then Chest / Head / Center, then origin + 1.35m.
@@ -722,6 +871,7 @@ pub(super) fn smart_markers_tick() {
             if idx == 0 {
                 cvr_render::world_markers::watch_widget_emit(w.instance as usize);
             }
+            reach_look(&w, t.state);
             let Some((p, _)) = resolve_smart_target_world(t.entity_id, t.bone_name) else {
                 continue;
             };
