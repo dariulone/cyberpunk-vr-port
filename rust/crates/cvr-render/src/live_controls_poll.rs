@@ -704,6 +704,7 @@ fn seed(v: &mut LiveControlsValues) {
     v.bpDropKatana = lc!(bpDropKatana);
     v.bpTriggerDeploy = lc!(bpTriggerDeploy);
     v.xrSmartLinkEyes = lc!(xrSmartLinkEyes);
+    v.xrPromptsAtObjects = lc!(xrPromptsAtObjects);
     v.xrBikeBarLockDeg = bike_bar_lock_degrees(lc!(xrBikeBarLockDeg));
     v.xrBikeBodyLean = bike_body_lean_share(lc!(xrBikeBodyLean));
     v.savedPlaneAsScene = -1;
@@ -1432,6 +1433,7 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
     lc_set!(bpDropKatana, b(v.bpDropKatana != 0));
     lc_set!(bpTriggerDeploy, b(v.bpTriggerDeploy != 0));
     lc_set!(xrSmartLinkEyes, b(v.xrSmartLinkEyes != 0));
+    lc_set!(xrPromptsAtObjects, b(v.xrPromptsAtObjects != 0));
     // Clamped, not trusted: below ~5 cm the grab is unreachable; above 60 cm every grip in a car is a grab.
     lc_set!(
         xrWheelRadius,
