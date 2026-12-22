@@ -839,10 +839,15 @@ pub(super) fn muzzle_world_pose(wpn: &Handle) -> Option<([f32; 3], [f32; 4])> {
 fn update_muzzle(s: &mut State, wpn: &Handle, id: Option<u64>) {
     let Some((pos, q)) = muzzle_world_pose(wpn) else { return };
     native::<()>("SetVRMuzzleQuat", &[Value::Float(q[0]), Value::Float(q[1]), Value::Float(q[2]), Value::Float(q[3])]);
-    // Smart guns lock targets in a cone around the targeting ray; the plugin points that ray down the barrel while this
-    // reports a smart gun, refreshed every frame with the muzzle.
+    // Smart guns notice targets in a cone around the targeting ray; while this reports a smart gun, refreshed every frame
+    // with the muzzle, the plugin keeps that ray on the head's (or the eyes') gaze and lets only the barrel's targets lock.
     let smart = is_smart_weapon(s, wpn, id);
     native::<()>("SetVRSmartWeapon", &[Value::Bool(smart)]);
+    // a smart gun with an empty magazine can't deliver: nothing may lock until it's reloaded (weapon_aim's barrel check)
+    cvr_rig::vrik::weapon_aim::set_smart_mag_empty(smart && super::reload_core::mag_ammo(wpn) == Some(0));
+    // the port's own eye gaze (head space) for a smart gun that follows the eyes (xr_smart_link_eyes); none: the head
+    let gaze = if smart { Some(cvr_xr::eye_gaze::snapshot()) } else { None };
+    cvr_rig::vrik::weapon_aim::set_smart_eye_dir(gaze.filter(|g| g.sample_valid).map(|g| g.dir));
     native::<()>("SetVRMuzzlePos", &[Value::Float(pos[0]), Value::Float(pos[1]), Value::Float(pos[2])]);
     if !s.reported_muzzle {
         s.reported_muzzle = true;
