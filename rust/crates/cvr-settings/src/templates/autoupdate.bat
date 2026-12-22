@@ -10,6 +10,10 @@ set "TAG=%~2"
 set "HERE=%~dp0"
 set "ZIP=%HERE%CyberpunkVRPort-%TAG%.zip"
 set "SAVED=%HERE%settings"
+rem Wine/Proton has no working robocopy, tar or PowerShell: there the launcher has unpacked the zip beside this file, and
+rem :robocopy (at the end) stands in for robocopy. Every step is the same on both.
+set "ROBOCOPY=robocopy"
+if exist "%HERE%unpacked\" set "ROBOCOPY=call :robocopy"
 title CyberpunkVRPort update to %TAG%
 echo.
 echo   CyberpunkVRPort  --  updating to %TAG%
@@ -33,17 +37,17 @@ goto :wait
 echo   [2/5] Keeping your settings ...
 if exist "%SAVED%" rmdir /s /q "%SAVED%"
 if exist "%GAME%\cyberpunkvrport\config\" (
-  robocopy "%GAME%\cyberpunkvrport\config" "%SAVED%\config" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+  %ROBOCOPY% "%GAME%\cyberpunkvrport\config" "%SAVED%\config" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
   if errorlevel 8 goto :savefailed
 )
 rem the settings the mechanics keep under lua (the belt, the holsters, the menu's preferences, the wrist HUD, the
 rem recenter ...), and what the first start moved out of an earlier release's CET mods
 if exist "%GAME%\cyberpunkvrport\lua\" (
-  robocopy "%GAME%\cyberpunkvrport\lua" "%SAVED%\lua" *.cfg *.json *.ini /S /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+  %ROBOCOPY% "%GAME%\cyberpunkvrport\lua" "%SAVED%\lua" *.cfg *.json *.ini /S /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
   if errorlevel 8 goto :savefailed
 )
 if exist "%GAME%\cyberpunkvrport\legacy\" (
-  robocopy "%GAME%\cyberpunkvrport\legacy" "%SAVED%\legacy" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+  %ROBOCOPY% "%GAME%\cyberpunkvrport\legacy" "%SAVED%\legacy" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
   if errorlevel 8 goto :savefailed
 )
 
@@ -59,6 +63,12 @@ cmd /c ""!GAME!\UNINSTALL.bat" /auto" <"%HERE%answer.txt" >"%HERE%uninstall.log"
 
 echo   [4/5] Installing %TAG% ...
 set "UNPACKED="
+if exist "%HERE%unpacked\" (
+  %ROBOCOPY% "%HERE%unpacked" "%GAME%" /E >"%HERE%install.log" 2>&1
+  if errorlevel 8 goto :installfailed
+  set "UNPACKED=1"
+  rmdir /s /q "%HERE%unpacked"
+)
 if exist "%SystemRoot%\System32\tar.exe" (
   "%SystemRoot%\System32\tar.exe" -xf "%ZIP%" -C "%GAME%" >"%HERE%install.log" 2>&1
   if not errorlevel 1 set "UNPACKED=1"
@@ -72,10 +82,10 @@ echo   [5/5] Putting your settings back ...
 if exist "%SAVED%\config\" (
   rem the files the plugin writes beside its own (vrport.ini, vrport-launcher.ini, the calibration, the bindings ...),
   rem where the release has none: the top level only, never a file it ships (an old tweak or preset stays out)
-  robocopy "%SAVED%\config" "%GAME%\cyberpunkvrport\config" /XC /XN /XO /XF UserSettings*.json archive.yaml /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+  %ROBOCOPY% "%SAVED%\config" "%GAME%\cyberpunkvrport\config" /XC /XN /XO /XF UserSettings*.json archive.yaml /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
 )
-if exist "%SAVED%\lua\" robocopy "%SAVED%\lua" "%GAME%\cyberpunkvrport\lua" /S /XC /XN /XO /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
-if exist "%SAVED%\legacy\" robocopy "%SAVED%\legacy" "%GAME%\cyberpunkvrport\legacy" /E /XC /XN /XO /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if exist "%SAVED%\lua\" %ROBOCOPY% "%SAVED%\lua" "%GAME%\cyberpunkvrport\lua" /S /XC /XN /XO /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if exist "%SAVED%\legacy\" %ROBOCOPY% "%SAVED%\legacy" "%GAME%\cyberpunkvrport\legacy" /E /XC /XN /XO /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul
 del /q "%ZIP%" >nul 2>&1
 del /q "%HERE%answer.txt" >nul 2>&1
 
@@ -118,3 +128,45 @@ goto :failed
 echo.
 pause
 exit /b 1
+
+rem robocopy <from> <to> [files] [options], as far as this script uses it: /E or /S, /XC /XN /XO together (only files <to>
+rem does not have) and /XF; the other options are ignored. 8 when a file could not be copied, as robocopy.
+:robocopy
+setlocal
+set "FROM=%~1"
+set "TO=%~2"
+set "FILES="
+set "SKIP="
+set "DEEP="
+set "MISSING="
+set "LIST=FILES"
+:option
+if "%~3"=="" goto :copy
+set "ARG=%~3"
+if /i "!ARG!"=="/E" set "DEEP=/r"
+if /i "!ARG!"=="/S" set "DEEP=/r"
+if /i "!ARG!"=="/XC" set "MISSING=1"
+if /i "!ARG!"=="/XF" set "LIST=SKIP"
+if not "!ARG:~0,1!"=="/" set "!LIST!=!%LIST%! !ARG!"
+shift /3
+goto :option
+:copy
+if not defined FILES set "FILES=*"
+set "RESULT=0"
+pushd "%FROM%"
+for %DEEP% %%F in (%FILES%) do (
+  set "FILE=%%~fF"
+  set "FILE=!FILE:%FROM%\=!"
+  set "WANTED=1"
+  if defined MISSING if exist "%TO%\!FILE!" set "WANTED="
+  if defined SKIP for %%X in (%SKIP%) do if /i "%%~nxX"=="%%~nxF" set "WANTED="
+  if defined WANTED (
+    for %%T in ("%TO%\!FILE!") do if not exist "%%~dpT" mkdir "%%~dpT"
+    copy /y "%%~fF" "%TO%\!FILE!" >nul || (
+      echo not copied: "!FILE!"
+      set "RESULT=8"
+    )
+  )
+)
+popd
+exit /b %RESULT%
