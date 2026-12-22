@@ -208,6 +208,7 @@ struct State {
     beside: Option<bool>,
     /// The prompt on offer (its hub id) and its title in the player's language.
     hub: Option<i32>,
+    raw_title: String,
     title: String,
     /// The owners' names and kinds for this prompt.
     owners: Vec<Owner>,
@@ -631,11 +632,15 @@ fn decide(s: &mut State) -> Report {
         s.hub = None;
         return said("no prompt");
     };
-    if s.hub != Some(id) {
-        // a new prompt: its title, and the names of the things on offer asked again
+    if s.hub != Some(id) || s.raw_title != title {
+        // a new prompt (its id or its title changed): its title, the names of the things on offer asked again, the
+        // switch and the veil afresh
         s.hub = Some(id);
         s.title = localized(&title);
+        s.raw_title = title;
         s.owners.clear();
+        s.switch.reset();
+        s.gave_up_hub = None;
     }
     if !on() {
         give_back(s, "off in the settings");
