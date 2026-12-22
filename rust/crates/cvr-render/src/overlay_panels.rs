@@ -1851,6 +1851,16 @@ const DEFAULT_OPEN: i32 = 1 << 5;
 /// ImGuiHoveredFlags_AllowWhenDisabled.
 const ALLOW_WHEN_DISABLED: i32 = 1 << 10;
 
+/// An eye tracker the port can read: OpenXR eye gaze enabled, the system supports it and it is bound (the eye-gaze
+/// status's own test for "unavailable" and "unbound").
+fn smart_link_eye_tracker() -> bool {
+    let s = cvr_xr::eye_gaze::snapshot();
+    s.extension_enabled
+        && s.instance_ready
+        && (s.system_supported || s.bound_any)
+        && !(s.system_supported && s.bound_checked && !s.bound_any)
+}
+
 fn eye_gaze_status_text(state: crate::eye_gaze::TrackingState) -> &'static core::ffi::CStr {
     match state {
         crate::eye_gaze::TrackingState::Active => c"Eye gaze: Active (OpenXR)",
@@ -3038,6 +3048,13 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         ui::tooltip(
             c"ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.",
         );
+        // greyed out without an eye tracker (the same test as the eye-gaze status: unavailable or unbound)
+        ui::begin_disabled(!smart_link_eye_tracker());
+        changed |= ui::combo(c"Smart guns follow", &mut st.xrSmartLinkEyes, &[c"Head", c"Eyes"]);
+        tooltip_allow_disabled(
+            c"Where a smart gun notices targets and draws its targeting frame in your vision.\nHead: where your head looks. Eyes: where your eyes look (eye tracking); back to the head while the tracker loses your eyes.\nEither way, only the barrel decides which target may lock.",
+        );
+        ui::end_disabled();
         changed |= checkbox_int(c"Reload highlight", &mut st.xrReloadGlow);
         ui::tooltip(c"On: highlights empty magazines, magwells, bolts and slides during physical reload.\nOff: no highlight; physical reload works the same.");
         changed |= slider_int_clamped(c"Scope lens stabilization", &mut st.scopeStabilize, 0, 100);
