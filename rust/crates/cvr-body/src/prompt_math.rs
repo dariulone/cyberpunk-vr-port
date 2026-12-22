@@ -6,14 +6,16 @@
 //! - WHOSE PROMPT: an object with an interaction layer on for the player, on a layer that can show a prompt (not one of
 //!   [`NO_PROMPT_LAYERS`], the "within 35 m" and hint layers of the game's .interaction files), whose display name is
 //!   the prompt's title; several: the one nearest the middle of the view ([`off_middle`]).
-//! - A PERSON: beside the head ([`BESIDE_GAP_M`] to its right as you see it, so the face stays clear); the head out of
-//!   the view: the chest, else the hips ([`body_point`]).
+//! - A PERSON: beside the head ([`beside_point`], to its right as you see it, so the face stays clear); the head out of
+//!   the view: the chest, else the hips ([`body_point`]). Pinned at that spot of its own (pinned at the head and drawn
+//!   beside it, it lay out on a card facing the eye at the head, and shrank with the distance between them), and the
+//!   same size to the eye wherever the spot is in the view ([`steady_size`]). The spot out of view: the panel.
 //! - A VEHICLE: the game's own UI spot for the seat (or trunk, hood) whose layer offers the prompt, a door's lowered
 //!   [`DOOR_SPOT_DROP_M`] to its window; a bike: its one spot above it ([`vehicle_point`]).
 //! - ANYTHING ELSE: above its interaction spot by [`above_spot`] (below it for an arcade machine); no spot:
 //!   [`NO_SLOT_LIFT_M`] above its origin ([`object_point`]).
-//! - THE EDGE RULE: in view or up to [`EDGE_KEEP`] out the prompt stays at its object, drawn at most [`EDGE_INSET`] from
-//!   the view's middle; further out it goes back to the panel.
+//! - THE EDGE RULE (all but people): in view or up to [`EDGE_KEEP`] out the prompt stays at its object, drawn at most
+//!   [`EDGE_INSET`] from the view's middle; further out it goes back to the panel.
 //! - NO FLICKER ([`Switch`]): a prompt in the world stays there while its object is placeable; once given back to the
 //!   panel, it returns to the world only after its object has been placeable for [`RETURN_HOLD_S`] without a break.
 //! - BACK HOME ([`return_place`]): before the sibling that was right after it, else after the one right before it, else
@@ -42,12 +44,12 @@ pub const CENTRAL: f32 = 1.0;
 pub const EDGE_KEEP: f32 = 1.5;
 /// The prompt is drawn at most this far from the view's middle (a screen point's -1..1).
 pub const EDGE_INSET: f32 = 0.8;
-/// A person's prompt starts this far to the right of their head, sideways to the line of sight (m).
+/// A person's prompt starts this far to the right of their head, sideways to the line of sight (m)...
 pub const BESIDE_GAP_M: f32 = 0.25;
-/// That gap on the canvas when it can't be measured (the canvas's pixels).
-pub const BESIDE_FALLBACK_PX: f32 = 200.0;
-/// The gap is at most this share of the canvas's width.
-pub const BESIDE_MAX_SHARE: f32 = 0.4;
+/// ...and at most this share of their distance (about 17 degrees): someone close has it close to their head too.
+pub const BESIDE_MAX_SLOPE: f32 = 0.3;
+/// A person's prompt away from the view's middle is drawn at most this much bigger to keep its size ([`steady_size`]).
+pub const STEADY_SIZE_MAX: f32 = 2.0;
 /// The longest a new prompt is kept see-through while its owner is not found yet (s).
 pub const VEIL_MAX_S: f64 = 0.25;
 /// Given back to the panel, a prompt returns to its object only after the object has been placeable this long (s).
@@ -211,25 +213,27 @@ pub fn body_point(feet: [f32; 3], head: [f32; 3], project: impl Fn([f32; 3]) -> 
     (head, BodyPart::Head)
 }
 
-/// The point [`BESIDE_GAP_M`] to the right of `head` as seen from `eye`, level and sideways to the line of sight; None
-/// when the eye is (nearly) straight above or below it.
+/// The point [`BESIDE_GAP_M`] (at most [`BESIDE_MAX_SLOPE`] of the distance) to the right of `head` as seen from `eye`,
+/// level and sideways to the line of sight; None when the eye is (nearly) straight above or below it.
 pub fn beside_point(head: [f32; 3], eye: [f32; 3]) -> Option<[f32; 3]> {
     let (dx, dy) = (head[0] - eye[0], head[1] - eye[1]);
     let flat = (dx * dx + dy * dy).sqrt();
     if flat < 0.05 {
         return None;
     }
-    Some([head[0] + dy / flat * BESIDE_GAP_M, head[1] - dx / flat * BESIDE_GAP_M, head[2]])
+    let gap = BESIDE_GAP_M.min(BESIDE_MAX_SLOPE * flat);
+    Some([head[0] + dy / flat * gap, head[1] - dx / flat * gap, head[2]])
 }
 
-/// The gap between a person's head and their prompt's left edge on a canvas `width` pixels wide: the head's and the
-/// beside point's screen points apart, at most [`BESIDE_MAX_SHARE`] of the width; [`BESIDE_FALLBACK_PX`] when either
-/// can't be drawn.
-pub fn beside_offset(head: [f32; 4], beside: Option<[f32; 4]>, width: f32) -> f32 {
-    match beside {
-        Some(b) if head[3] >= 0.5 && b[3] >= 0.5 => ((b[0] - head[0]).abs() * 0.5 * width).clamp(0.0, BESIDE_MAX_SHARE * width),
-        _ => BESIDE_FALLBACK_PX,
+/// How much bigger a prompt pinned at `point` and drawn at `depth` is made to keep one size to the eye. A pinned widget
+/// is sized for its depth along the view's forward line, but off the view's middle its point is farther away than that,
+/// so it shrank as the head turned away from it. At least 1, at most [`STEADY_SIZE_MAX`].
+pub fn steady_size(point: [f32; 3], eye: [f32; 3], depth: f32) -> f32 {
+    if depth < 0.01 {
+        return 1.0;
     }
+    let d = [0, 1, 2].map(|i| point[i] - eye[i]);
+    ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / depth).clamp(1.0, STEADY_SIZE_MAX)
 }
 
 // ---------------------------------------------------------------- the view
@@ -455,11 +459,22 @@ mod tests {
         assert!(near(b, [4.0, -0.25, 1.0]));
         // straight above the head: no side
         assert!(beside_point([0.0, 0.0, 0.0], [0.01, 0.0, 2.0]).is_none());
-        // on the canvas: half the screen distance times the width, capped, the fallback when it can't be measured
-        assert_eq!(beside_offset([0.0, 0.0, 0.5, 1.0], Some([0.1, 0.0, 0.5, 1.0]), 3840.0), 192.0);
-        assert_eq!(beside_offset([0.0, 0.0, 0.5, 1.0], Some([1.0, 0.0, 0.5, 1.0]), 1000.0), 400.0);
-        assert_eq!(beside_offset([0.0, 0.0, 0.5, 1.0], None, 3840.0), 200.0);
-        assert_eq!(beside_offset([0.0, 0.0, 0.5, 0.0], Some([0.1, 0.0, 0.5, 1.0]), 3840.0), 200.0);
+        // someone 0.5 m away: 0.3 of that, not 0.25 m
+        assert!(near(beside_point([0.0, 0.5, 1.7], [0.0, 0.0, 1.7]).unwrap(), [0.15, 0.5, 1.7]));
+    }
+
+    #[test]
+    fn a_prompt_keeps_its_size_wherever_its_spot_is_in_the_view() {
+        let eye = [0.0, 0.0, 0.0];
+        // straight ahead: as it is
+        assert_eq!(steady_size([0.0, 1.0, 0.0], eye, 1.0), 1.0);
+        // 1 m away, turned 45 degrees off it: its depth is 0.71 m, so 1.41 times, the size it has straight ahead
+        let depth = 0.5f32.sqrt();
+        assert!((steady_size([0.0, 1.0, 0.0], eye, depth) * depth - 1.0).abs() < 1e-4);
+        // never more than the cap, never smaller, and no depth says nothing
+        assert_eq!(steady_size([0.0, 1.0, 0.0], eye, 0.1), STEADY_SIZE_MAX);
+        assert_eq!(steady_size([0.0, 1.0, 0.0], eye, 1.2), 1.0);
+        assert_eq!(steady_size([0.0, 1.0, 0.0], eye, 0.0), 1.0);
     }
 
     #[test]
