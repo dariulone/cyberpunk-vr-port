@@ -25,12 +25,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const HYBRID_OPEN_SECS: f32 = 0.28;
-const HYBRID_CLOSE_SECS: f32 = 0.30;
+const HYBRID_CLOSE_SECS: f32 = 0.32;
 const HYBRID_FLICK_COOLDOWN: f64 = 0.42;
 const HYBRID_SWING_SPEED: f32 = 1.85;
 const HYBRID_STRONG_SPEED: f32 = 4.6;
 const HYBRID_HIT_COOLDOWN: f64 = 0.24;
-const HYBRID_BLADE_LEN: f32 = 0.44;
+const HYBRID_BLADE_LEN: f32 = 0.571;
+
+/// Exact non-uniform keyframe schedule from `hybrid_visual.lua::poseIndex` (`{24,48,72,96,120,144,192,240}`).
+fn hybrid_pose_index(progress: f32) -> usize {
+    const FRAMES: [f32; 8] = [24.0, 48.0, 72.0, 96.0, 120.0, 144.0, 192.0, 240.0];
+    let want = 24.0 + progress.clamp(0.0, 1.0) * (240.0 - 24.0);
+    let mut best = 0usize;
+    let mut best_d = f32::MAX;
+    for (i, &f) in FRAMES.iter().enumerate() {
+        let d = (f - want).abs();
+        if d < best_d {
+            best_d = d;
+            best = i;
+        }
+    }
+    best
+}
 
 /// Exact 8-keyframe chunkMasks from Blade Protocol 1.5.1 `hybrid_bone_poses.lua`.
 const HYBRID_MECH_MASKS: [u64; 8] = [
@@ -96,19 +112,29 @@ pub fn left_hybrid_open() -> bool {
     LEFT_HYBRID_OPEN.load(Ordering::Acquire)
 }
 
-/// Active targeted Hybrid strikes (`attack_ptr -> (target_eid, created_time)`) filtered in `ProcessPipeline`.
-static HYBRID_STRIKES: Mutex<Option<HashMap<usize, (u64, f64)>>> = Mutex::new(None);
+/// Active targeted Hybrid strikes (`attack_ptr -> (target_eid, created_time, claimed)`) filtered in `ProcessPipeline`.
+/// Single-claim semantics guarantee a 70 ms Attack_GameEffect overlap box cannot strike the same NPC twice.
+static HYBRID_STRIKES: Mutex<Option<HashMap<usize, (u64, f64, bool)>>> = Mutex::new(None);
 
 pub fn register_hybrid_attack(attack_ptr: usize, target_eid: u64, now: f64) {
     let mut g = HYBRID_STRIKES.lock().unwrap_or_else(|p| p.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
-    map.retain(|_, &mut (_, t)| now - t < 1.5);
-    map.insert(attack_ptr, (target_eid, now));
+    map.retain(|_, &mut (_, t, _)| now - t < 1.5);
+    map.insert(attack_ptr, (target_eid, now, false));
 }
 
-pub fn lookup_hybrid_target(attack_ptr: usize) -> Option<u64> {
-    let g = HYBRID_STRIKES.lock().unwrap_or_else(|p| p.into_inner());
-    g.as_ref().and_then(|m| m.get(&attack_ptr).map(|&(eid, _)| eid))
+/// Returns `None` if `attack_ptr` is not a Hybrid strike, `Some(true)` on the single allowed hit against
+/// its intended `target_eid`, or `Some(false)` for any wrong target or duplicate sub-tick hit.
+pub fn claim_hybrid_hit(attack_ptr: usize, target_eid: u64) -> Option<bool> {
+    let mut g = HYBRID_STRIKES.lock().unwrap_or_else(|p| p.into_inner());
+    let map = g.as_mut()?;
+    let entry = map.get_mut(&attack_ptr)?;
+    if target_eid != 0 && target_eid == entry.0 && !entry.2 {
+        entry.2 = true;
+        Some(true)
+    } else {
+        Some(false)
+    }
 }
 
 pub fn clear_hybrid_attacks() {
@@ -178,6 +204,7 @@ pub struct HybridState {
     prev_track_pos: Option<[f32; 3]>,
     prev_tip_world: Option<[f32; 3]>,
     last_hit_at: f64,
+    motion_cooldown: f32,
     comps: [HybridComps; 2],
     comps_probed: bool,
     pending_hit: Option<HybridHitEvent>,
@@ -202,6 +229,7 @@ impl Default for HybridState {
             prev_track_pos: None,
             prev_tip_world: None,
             last_hit_at: -10.0,
+            motion_cooldown: 0.0,
             comps: [HybridComps::default(), HybridComps::default()],
             comps_probed: false,
             pending_hit: None,
@@ -355,11 +383,15 @@ impl HybridState {
     }
 
     /// Tick Hybrid Mode and return the active Hybrid blade geometry `(side, BladeGeom)` when open.
+    /// Strictly requires holding another non-Mantis, non-Fists weapon AND having the optional hybrid visual
+    /// components mounted (never steals unarmed gestures or plays phantom sounds without visuals).
+    #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
         cfg: &Config,
         player: &Handle,
         player_eid: u64,
+        other_weapon: bool,
         mantis_equipped: bool,
         weapon_in_left: bool,
         snap: &HandWorldSnapshot,
@@ -373,7 +405,16 @@ impl HybridState {
         self.ensure_components(player, player_eid);
         self.probe_implant(player, now);
 
-        if !cfg.hybrid_enabled.load(Ordering::Relaxed) || mantis_equipped || !self.has_mantis_installed {
+        let free_side = if weapon_in_left { 1usize } else { 0usize };
+        let has_visuals = !self.comps[free_side].edge.lock().is_null()
+            || !self.comps[free_side].mech.lock().is_null();
+
+        if !cfg.hybrid_enabled.load(Ordering::Relaxed)
+            || !other_weapon
+            || mantis_equipped
+            || !self.has_mantis_installed
+            || !has_visuals
+        {
             if self.progress > 0.0 || self.open || self.comps.iter().any(|c| c.last_visible == Some(true)) {
                 self.open = false;
                 self.progress = 0.0;
@@ -385,7 +426,6 @@ impl HybridState {
         }
 
         // Free arm is opposite the equipped primary weapon hand.
-        let free_side = if weapon_in_left { 1usize } else { 0usize };
         if self.active_side != Some(free_side) {
             if let Some(old) = self.active_side {
                 self.set_visual_visibility(old, false, 0, 0, false);
@@ -457,20 +497,52 @@ impl HybridState {
         LEFT_HYBRID_OPEN.store(free_side == 0 && self.progress > 0.15, Ordering::Release);
 
         let visible = self.progress > 0.04;
-        let frame_idx = ((self.progress * 7.0).round() as usize).min(7);
+        let frame_idx = hybrid_pose_index(self.progress);
         self.set_visual_visibility(free_side, visible, frame_idx, heat_stage, bloody);
 
-        if self.progress < 0.85 || !valid {
+        if self.progress < 0.90 || !valid {
             self.prev_tip_world = None;
             return None;
         }
 
-        // Compute exact world blade geometry from wrist world pose + `BLADE3_POSE[free_side][7]`.
+        // Compute exact world blade geometry from wrist world pose + `BLADE3_POSE[free_side][7]`
+        // and step `mantis_playback::step_hybrid_motion` for dynamic extension lock clicks (`plugin.cpp:520-549`).
+        self.motion_cooldown = (self.motion_cooldown - dt).max(0.0);
         let (loc_off, loc_q) = BLADE3_POSE[free_side][7];
         let wrist_pos = snap.hand_world_pos[free_side];
         let wrist_rot = snap.hand_world_rot[free_side];
         let base = v3_add(wrist_pos, qrot(wrist_rot, loc_off));
-        let blade_q = qmul(wrist_rot, loc_q);
+        let mut blade_q = qmul(wrist_rot, loc_q);
+        if cfg.dynamic_blades.load(Ordering::Relaxed) && self.progress >= 0.99 {
+            let amp = (cfg.blade_amplitude.load(Ordering::Relaxed).clamp(0, 100) as f32) * 0.01;
+            let resp = (cfg.blade_response.load(Ordering::Relaxed).clamp(0, 100) as f32) * 0.01;
+            let mut bpos = [0.0f32; 3];
+            let mut brot = [0.0f32; 4];
+            let mut byaw = 0.0f32;
+            // SAFETY: reads VRIK body frame + monotonic ms clock for hybrid BladeSpring.
+            if amp > 0.0 && unsafe { cvr_rig::vrik::body_frame_read(&mut bpos, &mut brot, &mut byaw) } {
+                let inv = cvr_rig::vrik::mantis_playback::inverse(&brot);
+                let w_model = cvr_rig::vrik::mantis_playback::rotate(&inv, &sub3(wrist_pos, bpos));
+                let sh_bone = if free_side == 0 { 13 } else { 14 }; // LeftArm / RightArm shoulder fallback
+                let sh_model = cvr_rig::vrik::fk_bone_model_pos(sh_bone).unwrap_or([0.0, 0.0, 1.35]);
+                let disp = sub3(w_model, sh_model);
+                let reach = (len3(disp) / 0.62).clamp(0.10, 1.50);
+                let mount = cvr_rig::vrik::mantis_playback::multiply(&inv, &wrist_rot);
+                let now_ms = unsafe { cvr_rig::vrik::gestures::now_ms() };
+                let res = cvr_rig::vrik::mantis_playback::step_hybrid_motion(
+                    free_side, 1, disp, reach, mount, amp, resp, 0.0, false, now_ms,
+                );
+                if res[3] > 0.5 {
+                    let half = res[0] * 0.5;
+                    let pitch_q = [half.sin(), 0.0, 0.0, half.cos()];
+                    blade_q = qmul(blade_q, pitch_q);
+                    if res[2] > 0.5 && self.motion_cooldown <= 0.0 {
+                        self.motion_cooldown = 1.1;
+                        play_sound(player, "w_cyb_mantis_mechanical");
+                    }
+                }
+            }
+        }
         let fwd_dir = norm3(snap.hand_fwd[free_side]);
         let tip = v3_add(base, v3_mul(fwd_dir, HYBRID_BLADE_LEN));
         let normal = norm3(qrot(blade_q, [1.0, 0.0, 0.0]));
@@ -483,9 +555,13 @@ impl HybridState {
         };
         let speed = len3(tip_vel).max(len3(vel));
 
-        // Targeted Hybrid melee strike when swinging deployed free-arm blade through an NPC.
+        // Targeted Hybrid melee strike when swinging deployed free-arm blade through an NPC
+        // (suppressed while this arm is already actively piercing/impaling an NPC!).
         let edge_dir = norm3(snap.hand_up[free_side]);
-        if speed >= HYBRID_SWING_SPEED && (now - self.last_hit_at) >= HYBRID_HIT_COOLDOWN {
+        if !crate::mechanics::blade::pierce::is_pierce_or_lodged(free_side)
+            && speed >= HYBRID_SWING_SPEED
+            && (now - self.last_hit_at) >= HYBRID_HIT_COOLDOWN
+        {
             if let Some((npc, hit_pos)) = probe_hybrid_npc_hit(player, base, tip, prev_tip) {
                 let strong = speed >= HYBRID_STRONG_SPEED;
                 if fire_hybrid_strike(player, &npc, hit_pos, base, tip, strong, now) {
@@ -520,6 +596,7 @@ impl HybridState {
                 speed,
                 is_hybrid: true,
                 is_katana: false,
+                is_knife: false,
                 heat_exempt: self.element == MantisElement::Thermal,
             },
         ))
@@ -646,5 +723,20 @@ mod tests {
             assert!(HYBRID_EDGE_MASKS[i] > HYBRID_EDGE_MASKS[i - 1]);
             assert!(HYBRID_SKIN_MASKS[i] > HYBRID_SKIN_MASKS[i - 1]);
         }
+    }
+
+    #[test]
+    fn hybrid_attack_claims_intended_target_once() {
+        clear_hybrid_attacks();
+        register_hybrid_attack(0xCAFE_1234, 42, 10.0);
+        // Unknown attack is ignored by the hybrid filter.
+        assert_eq!(claim_hybrid_hit(0xDEAD_BEEF, 42), None);
+        // Wrong target or projection (0) is rejected without consuming the claim.
+        assert_eq!(claim_hybrid_hit(0xCAFE_1234, 99), Some(false));
+        assert_eq!(claim_hybrid_hit(0xCAFE_1234, 0), Some(false));
+        // Intended target succeeds once, then duplicate engine sub-tick hits are rejected.
+        assert_eq!(claim_hybrid_hit(0xCAFE_1234, 42), Some(true));
+        assert_eq!(claim_hybrid_hit(0xCAFE_1234, 42), Some(false));
+        clear_hybrid_attacks();
     }
 }

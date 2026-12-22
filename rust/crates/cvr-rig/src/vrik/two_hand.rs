@@ -176,6 +176,12 @@ static PERK_STEADY_AIM: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 pub fn set_perk_steady_aim(on: bool) {
     PERK_STEADY_AIM.store(on, core::sync::atomic::Ordering::Relaxed);
 }
+
+#[inline]
+pub fn is_two_hand_active() -> bool {
+    // SAFETY: plain read of the global two-hand active flag.
+    unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_TwoHandActive) != 0 }
+}
 // TwoHandRight's own clock and springs.
 static mut RIGHT_PREV_QPC: i64 = 0;
 static mut WEIGHT_X: f32 = 0.0;
@@ -906,6 +912,8 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
         return None;
     }
     if (CyberpunkVR_TwoHandSuppress & 1) != 0
+        || super::sword_pair::is_active()
+        || super::sword_pair::two_hand_suppressed()
         || should_hand_left_arm_to_body_carry(g_VRBodyCarryingState, CyberpunkVR_VrikBodyCarryHandOff)
     {
         super::physhands::body::set_two_hand_preview(0, false);
@@ -1851,6 +1859,36 @@ pub unsafe extern "C" fn cvr_anim_two_hand_tick() {
         .map(|path| std::fs::write(path, text.replace('\n', "\r\n")).is_ok())
         .unwrap_or(false);
     CyberpunkVR_DebugTwoHandSaved = if saved { 1 } else { -1 };
+}
+
+/// 1:1 `PCOMantisHiltGrip`: returns the 19 left-hand finger bone local rotations from the loaded
+/// `CyberpunkVR_TwoHandGrip_katana.ini` profile in Blade Protocol's fixed `restNames` order.
+pub fn katana_hilt_grip_19() -> Option<[[f32; 4]; 19]> {
+    const NAMES: [&str; 19] = [
+        "LeftInHandThumb", "LeftInHandIndex", "LeftInHandMiddle", "LeftInHandRing", "LeftInHandPinky",
+        "LeftHandThumb1", "LeftHandIndex1", "LeftHandMiddle1", "LeftHandRing1", "LeftHandPinky1",
+        "LeftHandThumb2", "LeftHandIndex2", "LeftHandMiddle2", "LeftHandRing2", "LeftHandPinky2",
+        "LeftHandIndex3", "LeftHandMiddle3", "LeftHandRing3", "LeftHandPinky3",
+    ];
+    unsafe {
+        let idx = find_hold(b"katana\0");
+        if idx < 0 || (idx as usize) >= HOLD_COUNT {
+            return None;
+        }
+        let h = &HOLDS[idx as usize];
+        let mut out = [[0.0f32, 0.0, 0.0, 1.0]; 19];
+        let mut found = 0usize;
+        for k in 0..(h.finger_count.max(0) as usize).min(32) {
+            let nm = as_str(&h.finger_name[k]);
+            if let Some(slot) = NAMES.iter().position(|&want| want.eq_ignore_ascii_case(nm)) {
+                if let Some(q) = super::sword_pair::unit_rotation(h.finger[k]) {
+                    out[slot] = q;
+                    found += 1;
+                }
+            }
+        }
+        (found >= 12).then_some(out)
+    }
 }
 
 #[cfg(test)]

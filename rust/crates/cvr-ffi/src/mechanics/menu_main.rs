@@ -2156,6 +2156,7 @@ pub(super) fn update(m: &mut Menu, dt: f64) {
         if m.open {
             super::menu_map::leave(m);
             super::menu_gsettings::leave(m);
+            super::menu_modsettings::leave(m);
             super::menu_gameplay::leave(m);
             m.open = false;
             sp::native::<()>("VRMenuModOpen", &[Value::Bool(false)]);

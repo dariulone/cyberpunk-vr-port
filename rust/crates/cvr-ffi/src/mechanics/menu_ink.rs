@@ -266,13 +266,286 @@ fn holo_draw(pool: &mut Pool, parent: &Handle, w: f64, h: f64) {
         }
     }
 }
-/// K.clip: at most `n` characters, the last one an ellipsis when cut.
+/// Zero-width combining/formatting code points that add no horizontal advance width.
+pub(super) fn is_zero_width(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x0300..=0x036F // Combining Diacritical Marks
+        | 0x0610..=0x061A // Arabic sign marks
+        | 0x064B..=0x065F // Arabic harakat
+        | 0x0670          // Arabic superscript alef
+        | 0x06D6..=0x06ED // Arabic Quranic marks
+        | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E // Thai combining vowels & tone marks
+        | 0x1160..=0x11FF | 0xD7B0..=0xD7FF // Hangul Jamo medial/trailing
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF // Zero-width & bidi controls
+        | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF // Variation selectors
+    )
+}
+
+/// Unicode East Asian Wide / Fullwidth glyphs (~1.0 em in CJK fonts like `mgenplus`, `jing_xi_heig`, `kbiz_go`,
+/// roughly twice the ~0.50-0.56 em advance of Latin glyphs in `raj` / `blender`).
+pub(super) fn is_wide_char(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x1100..=0x115F     // Hangul Jamo leading
+        | 0x231A..=0x231B   // Watch / Hourglass
+        | 0x23E9..=0x23F3   // Media/clock symbols
+        | 0x2600..=0x27BF   // Misc symbols & dingbats
+        | 0x2E80..=0x303E   // CJK Radicals, Kangxi, CJK Symbols & Punctuation (incl. U+3000)
+        | 0x3041..=0x33FF   // Hiragana, Katakana, Bopomofo, Hangul Compat Jamo, Enclosed/Compat CJK
+        | 0x3400..=0x4DBF   // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF   // CJK Unified Ideographs
+        | 0xA000..=0xA4CF   // Yi Syllables & Radicals
+        | 0xA960..=0xA97F   // Hangul Jamo Extended-A
+        | 0xAC00..=0xD7A3   // Hangul Syllables
+        | 0xF900..=0xFAFF   // CJK Compatibility Ideographs
+        | 0xFE10..=0xFE19   // Vertical Forms
+        | 0xFE30..=0xFE6B   // CJK Compatibility & Small Form Variants
+        | 0xFF01..=0xFF60   // Fullwidth ASCII & Punctuation (excludes halfwidth katakana FF61..FF9F)
+        | 0xFFE0..=0xFFE6   // Fullwidth currency/symbols
+        | 0x1F300..=0x1FAFF // Emoji & Pictographs
+        | 0x20000..=0x3FFFD // CJK Unified Ideographs Extensions B-G
+    )
+}
+
+/// Display width of `c` in Latin-character column units (0 combining, 1 narrow/halfwidth, 2 wide/fullwidth).
+pub(super) fn char_units(c: char) -> usize {
+    if is_zero_width(c) {
+        0
+    } else if is_wide_char(c) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Display width of `s` in Latin-character column units.
+pub(super) fn display_units(s: &str) -> usize {
+    s.chars().map(char_units).sum()
+}
+
+/// Scripts that do not separate words with spaces and may break between characters (Japanese, Chinese, Thai).
+/// Korean Hangul (`AC00..=D7A3`) uses spaces between words and is kept together unless a single word overflows.
+fn is_spaceless_breakable(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x0E00..=0x0E7F     // Thai
+        | 0x2E80..=0x303F   // CJK Radicals & CJK Symbols/Punctuation
+        | 0x3040..=0x33FF   // Hiragana, Katakana, Bopomofo, Enclosed/Compat CJK
+        | 0x3400..=0x4DBF   // CJK Ext A
+        | 0x4E00..=0x9FFF   // CJK Unified Ideographs
+        | 0xF900..=0xFAFF   // CJK Compat Ideographs
+        | 0xFE10..=0xFE19
+        | 0xFE30..=0xFE6B
+        | 0xFF01..=0xFF9F   // Fullwidth forms & Halfwidth Katakana
+        | 0xFFE0..=0xFFE6
+        | 0x20000..=0x3FFFD // CJK Ext B-G
+    )
+}
+
+/// Japanese/CJK gyōtō kinsoku (行頭禁則): characters prohibited from starting a wrapped line.
+fn is_line_start_prohibited(c: char) -> bool {
+    matches!(
+        c,
+        '、' | '。' | '，' | '．' | '・' | '：' | '；' | '？' | '！' | '゛' | '゜'
+        | 'ヽ' | 'ヾ' | 'ゝ' | 'ゞ' | '〃' | '仝' | '々' | '〆' | '〇' | 'ー' | '―'
+        | '‐' | '／' | '＼' | '～' | '‖' | '｜' | '…' | '‥' | '’' | '”'
+        | '）' | '〕' | '］' | '｝' | '〉' | '》' | '」' | '』' | '】' | '〙' | '〗' | '〟' | '｠' | '»'
+        | '°' | '′' | '″' | '℃' | '％' | '‰' | '‼' | '⁇' | '⁈' | '⁉'
+        | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ' | 'ゕ' | 'ゖ'
+        | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' | 'ヵ' | 'ヶ'
+        | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
+        | '｡' | '｣' | '､' | '･' | 'ｧ'..='ｯ' | 'ｰ' | 'ﾞ' | 'ﾟ' // Halfwidth Japanese punctuation & small kana
+        | '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '%'
+    )
+}
+
+/// Japanese/CJK gyōmatsu kinsoku (行末禁則): opening brackets/quotes prohibited from sitting alone at line end.
+fn is_line_end_prohibited(c: char) -> bool {
+    matches!(
+        c,
+        '（' | '〔' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【' | '〘' | '〖' | '〝' | '｟' | '«' | '‘' | '“'
+    )
+}
+
+/// Break an overlong single atom into pieces each fitting in `max_cols` display units (always advancing at least
+/// one base character + its combining marks so wrapping always terminates).
+fn push_oversized_atom(atom: &str, max_cols: usize, line: &mut String, line_w: &mut usize, lines: &mut Vec<String>) {
+    let chars: Vec<char> = atom.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let mut cluster = String::new();
+        cluster.push(chars[i]);
+        let cw = char_units(chars[i]);
+        i += 1;
+        while i < chars.len() && is_zero_width(chars[i]) {
+            cluster.push(chars[i]);
+            i += 1;
+        }
+        if !line.is_empty() && *line_w + cw > max_cols {
+            lines.push(std::mem::take(line));
+            *line_w = 0;
+        }
+        line.push_str(&cluster);
+        *line_w += cw;
+    }
+}
+
+/// Wrap `text` into lines of at most `max_cols` Latin-column display units.
+/// Preserves word boundaries for space-delimited scripts (English, Russian, Korean), allows character-level wrapping
+/// for spaceless scripts (Japanese, Chinese, Thai) with Japanese Kinsoku shori (禁則処理), keeps embedded ASCII
+/// numbers/acronyms intact, and splits overlong tokens at display-column boundaries.
+pub(super) fn wrap_text(text: &str, max_cols: usize, trim_trailing_empty: bool) -> Vec<String> {
+    let max_cols = max_cols.max(1);
+    let mut lines = Vec::new();
+    for raw_para in text.split('\n') {
+        let para = raw_para.strip_suffix('\r').unwrap_or(raw_para);
+        let chars: Vec<char> = para.chars().collect();
+        let mut line = String::new();
+        let mut line_w = 0usize;
+        let mut i = 0;
+        let mut pending_space = false;
+
+        while i < chars.len() {
+            if chars[i].is_whitespace() {
+                if !line.is_empty() {
+                    pending_space = true;
+                }
+                i += 1;
+                continue;
+            }
+
+            // Build one atomic breakable segment (optionally prefixed by opening brackets / suffixed by kinsoku).
+            let mut atom = String::new();
+            let mut atom_w = 0usize;
+
+            let mut openers = 0usize;
+            while i < chars.len()
+                && openers < 2
+                && (is_line_end_prohibited(chars[i])
+                    || (matches!(chars[i], '(' | '[' | '{')
+                        && chars.get(i + 1).is_some_and(|&nxt| is_spaceless_breakable(nxt))))
+            {
+                atom.push(chars[i]);
+                atom_w += char_units(chars[i]);
+                i += 1;
+                openers += 1;
+            }
+
+            if i < chars.len() && !chars[i].is_whitespace() {
+                if is_spaceless_breakable(chars[i]) {
+                    atom.push(chars[i]);
+                    atom_w += char_units(chars[i]);
+                    i += 1;
+                    while i < chars.len() && is_zero_width(chars[i]) {
+                        atom.push(chars[i]);
+                        i += 1;
+                    }
+                } else {
+                    // Contiguous word in a space-delimited script (Latin, Cyrillic, digits, Hangul, symbols).
+                    while i < chars.len()
+                        && !chars[i].is_whitespace()
+                        && !is_spaceless_breakable(chars[i])
+                        && !is_line_end_prohibited(chars[i])
+                    {
+                        if matches!(chars[i], '(' | '[' | '{')
+                            && !atom.is_empty()
+                            && chars.get(i + 1).is_some_and(|&nxt| is_spaceless_breakable(nxt))
+                        {
+                            break;
+                        }
+                        atom.push(chars[i]);
+                        atom_w += char_units(chars[i]);
+                        i += 1;
+                    }
+                }
+            }
+
+            // Glue trailing line-start-prohibited punctuation / small kana while staying within `max_cols`.
+            let mut attached = 0usize;
+            while i < chars.len()
+                && attached < 3
+                && (is_zero_width(chars[i]) || is_line_start_prohibited(chars[i]))
+            {
+                let cw = char_units(chars[i]);
+                if atom_w + cw > max_cols {
+                    break;
+                }
+                atom.push(chars[i]);
+                atom_w += cw;
+                i += 1;
+                if cw > 0 {
+                    attached += 1;
+                }
+            }
+
+            let sep = usize::from(pending_space && !line.is_empty());
+            if !line.is_empty() && line_w + sep + atom_w > max_cols {
+                lines.push(std::mem::take(&mut line));
+                line_w = 0;
+                pending_space = false;
+            }
+
+            if atom_w > max_cols {
+                if !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                    line_w = 0;
+                }
+                push_oversized_atom(&atom, max_cols, &mut line, &mut line_w, &mut lines);
+            } else {
+                if pending_space && !line.is_empty() {
+                    line.push(' ');
+                    line_w += 1;
+                }
+                line.push_str(&atom);
+                line_w += atom_w;
+            }
+            pending_space = false;
+        }
+        lines.push(line);
+    }
+    if trim_trailing_empty {
+        while lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+    }
+    lines
+}
+
+/// K.clip: at most `n` Latin-column display units (wide CJK glyphs count as 2), with an ellipsis when cut.
 pub(super) fn clip(s: &str, n: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= n {
+    if display_units(s) <= n {
         return s.to_string();
     }
-    let mut out: String = chars[..n.saturating_sub(1)].iter().collect();
+    if n == 0 {
+        return String::new();
+    }
+    let has_wide = s.chars().any(is_wide_char);
+    let ellipsis_w = if has_wide && n >= 2 { 2 } else { 1 };
+    let budget = n.saturating_sub(ellipsis_w);
+    let mut out = String::new();
+    let mut used = 0usize;
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let cw = char_units(chars[i]);
+        if used + cw > budget {
+            break;
+        }
+        out.push(chars[i]);
+        used += cw;
+        i += 1;
+        while i < chars.len() && is_zero_width(chars[i]) {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
     out.push('…');
     out
 }
@@ -316,4 +589,95 @@ pub(super) fn upper(s: &str) -> String {
 }
 pub(super) fn cname(n: &str) -> u64 {
     CName::hashed(n).0
+}
+
+#[cfg(test)]
+mod cjk_text_tests {
+    use super::*;
+
+    #[test]
+    fn display_units_counts_wide_narrow_and_combining_marks() {
+        assert_eq!(display_units("Cyberpunk 2077"), 14);
+        assert_eq!(display_units("サイバーパンク"), 14); // 7 fullwidth katakana = 14 Latin columns
+        assert_eq!(display_units("V+25%回復。"), 1 + 4 + 4 + 2); // V(1) +25%(4) 回復(4) 。(2) = 11
+        assert_eq!(display_units("ｶﾀｶﾅ"), 4); // halfwidth katakana = 1 each
+        assert_eq!(display_units("ตั้งค่า"), 4); // Thai base chars + combining marks (0 width)
+        assert_eq!(display_units("안녕하세요"), 10); // 5 Hangul syllables = 10
+    }
+
+    #[test]
+    fn wrap_text_breaks_spaceless_japanese_within_column_budget_with_kinsoku() {
+        let jp = "敵を倒すとスタミナが+25%回復し、「サンデヴィスタン」発動中の移動速度が上昇する。";
+        let lines = wrap_text(jp, 20, true);
+        assert!(lines.len() >= 4, "Japanese text must wrap into multiple lines: {lines:?}");
+        for ln in &lines {
+            assert!(
+                display_units(ln) <= 20,
+                "line {ln:?} has display width {} > 20",
+                display_units(ln)
+            );
+            let first = ln.chars().next().unwrap();
+            assert!(
+                !is_line_start_prohibited(first),
+                "line {ln:?} starts with prohibited kinsoku char {first:?}"
+            );
+            let last = ln.chars().last().unwrap();
+            assert!(
+                !is_line_end_prohibited(last),
+                "line {ln:?} ends with stranded opening bracket {last:?}"
+            );
+        }
+        // Embedded ASCII token "+25%" must not be split across lines.
+        assert!(lines.iter().any(|l| l.contains("+25%")), "embedded +25% was split: {lines:?}");
+        // Rejoining wrapped Japanese lines recovers the exact original text with no invented spaces.
+        assert_eq!(lines.concat(), jp);
+    }
+
+    #[test]
+    fn wrap_text_preserves_english_russian_and_korean_word_wrapping() {
+        let en = "Reloading increases melee damage by +25% for 3.5 seconds.";
+        let en_lines = wrap_text(en, 24, true);
+        assert_eq!(en_lines, vec!["Reloading increases", "melee damage by +25% for", "3.5 seconds."]);
+
+        let ru = "Перезарядка увеличивает урон в ближнем бою.";
+        let ru_lines = wrap_text(ru, 24, true);
+        for ln in &ru_lines {
+            assert!(display_units(ln) <= 24, "ru line overflow: {ln:?}");
+        }
+        assert_eq!(ru_lines.join(" "), ru);
+
+        let ko = "사이버웨어 용량이 초과되었습니다.";
+        let ko_lines = wrap_text(ko, 16, true);
+        assert_eq!(ko_lines, vec!["사이버웨어", "용량이", "초과되었습니다."]);
+    }
+
+    #[test]
+    fn wrap_text_splits_oversized_unspaced_tokens_and_preserves_paragraphs() {
+        let long = "Items.Preset_Baton_Tinker_Bell_Legendary\n\n日本語テスト";
+        let lines = wrap_text(long, 16, false);
+        assert_eq!(lines[0], "Items.Preset_Bat");
+        assert_eq!(lines[1], "on_Tinker_Bell_L");
+        assert_eq!(lines[2], "egendary");
+        assert_eq!(lines[3], "");
+        assert_eq!(lines[4], "日本語テスト");
+    }
+
+    #[test]
+    fn clip_respects_fullwidth_display_columns() {
+        assert_eq!(clip("Hello World", 11), "Hello World");
+        assert_eq!(clip("Hello World", 8), "Hello W…");
+        // 10 Kanji = 20 units -> clipped to 12 units = 5 Kanji (10) + ellipsis (2) = 12
+        let c = clip("ナイトシティの伝説的な傭兵", 12);
+        assert_eq!(c, "ナイトシテ…");
+        assert!(display_units(&c) <= 12, "clipped {c:?} exceeded 12 units");
+    }
+
+    #[test]
+    fn lobby_fit_shrinks_cjk_proportionally_to_fullwidth_columns() {
+        let en_sz = super::super::lobby_ink::fit("Settings", 220.0, 72.0, 26.0);
+        let jp_sz = super::super::lobby_ink::fit("サイバーウェア設定", 220.0, 72.0, 26.0);
+        assert!(jp_sz < en_sz, "9 fullwidth Japanese chars should shrink font below 8 Latin chars: en={en_sz} jp={jp_sz}");
+        // 9 wide chars = 18 units -> 220 / (18 * 0.55) = 22.2 -> clamped to least 26.0
+        assert_eq!(jp_sz, 26.0);
+    }
 }

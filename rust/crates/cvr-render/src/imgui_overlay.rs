@@ -202,6 +202,10 @@ struct Overlay {
     device: Option<ID3D12Device>,
     queue: Option<ID3D12CommandQueue>,
     swap_chain3: Option<IDXGISwapChain3>,
+    swapchain_id: usize,
+    swapchain_generation: u64,
+    last_submit_queue_id: usize,
+    last_submit_queue: Option<ID3D12CommandQueue>,
     rtv_heap: Option<ID3D12DescriptorHeap>,
     srv_heap: Option<ID3D12DescriptorHeap>,
     cmd_list: Option<ID3D12GraphicsCommandList>,
@@ -229,6 +233,10 @@ static OVERLAY: Mutex<Overlay> = Mutex::new(Overlay {
     device: None,
     queue: None,
     swap_chain3: None,
+    swapchain_id: 0,
+    swapchain_generation: 0,
+    last_submit_queue_id: 0,
+    last_submit_queue: None,
     rtv_heap: None,
     srv_heap: None,
     cmd_list: None,
@@ -247,6 +255,21 @@ static OVERLAY: Mutex<Overlay> = Mutex::new(Overlay {
     frames: Vec::new(),
     draw_data_submitted: false,
 });
+
+fn com_identity<T: Interface>(obj: &T) -> usize {
+    obj.cast::<windows::core::IUnknown>()
+        .map_or_else(|_| obj.as_raw() as usize, |u| u.as_raw() as usize)
+}
+
+fn com_identity_raw(raw: *mut c_void) -> usize {
+    if raw.is_null() {
+        return 0;
+    }
+    // SAFETY: borrowed COM interface pointer.
+    unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }
+        .and_then(|u| u.cast::<windows::core::IUnknown>().ok())
+        .map_or(raw as usize, |u| u.as_raw() as usize)
+}
 fn overlay() -> MutexGuard<'static, Overlay> {
     OVERLAY.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -759,30 +782,40 @@ impl Overlay {
         }
         true
     }
-    /// The queue drained: a fresh value signalled and waited for (teardown, resize, the guard window).
-    fn drain(&mut self, timeout_ms: u32, reason: &CStr) -> bool {
-        let (Some(queue), Some(fence)) = (self.queue.as_ref(), self.fence.as_ref()) else {
+    /// The queue drained: waits for the last actually-signalled overlay submission (regardless of which queue
+    /// ran it), then signals and waits on `queue` when provided.
+    fn drain_on(&mut self, queue: Option<&ID3D12CommandQueue>, timeout_ms: u32, reason: &CStr) -> bool {
+        let Some(fence) = self.fence.clone() else {
             return true;
         };
         if self.fence_event == 0 {
             return true;
         }
+        if self.previous_overlay_fence_value != 0 {
+            if !self.wait_for_fence(self.previous_overlay_fence_value, timeout_ms, reason) {
+                return false;
+            }
+        }
+        let target_queue = queue.cloned().or_else(|| self.last_submit_queue.clone()).or_else(|| self.queue.clone());
+        let Some(q) = target_queue else {
+            return true;
+        };
         self.fence_value += 1;
         let target = self.fence_value;
-        // SAFETY: a plain signal on the overlay's queue.
-        if unsafe { queue.Signal(fence, target) }.is_err() {
+        // SAFETY: a plain signal on the live queue.
+        if unsafe { q.Signal(&fence, target) }.is_err() {
             return false;
         }
         diag_inc!(CyberpunkVR_DebugOverlayDrains);
         self.wait_for_fence(target, timeout_ms, reason)
     }
+    fn drain(&mut self, timeout_ms: u32, reason: &CStr) -> bool {
+        self.drain_on(None, timeout_ms, reason)
+    }
     fn release_render_targets(&mut self) {
         // Ordinary frames no longer drain, so this is the one place that must: backbuffers, allocators, the command
         // list and ImGui's upload resources are about to be released and the GPU may still be reading them. Bounded.
-        if self.queue.is_some()
-            && self.fence.is_some()
-            && (self.cmd_list.is_some() || !self.frames.is_empty())
-        {
+        if self.fence.is_some() && (self.cmd_list.is_some() || !self.frames.is_empty()) {
             if !self.drain(2000, c"resource teardown") {
                 log(
                     c"Overlay teardown drain timed out; continuing (the device may be gone).\n",
@@ -796,6 +829,10 @@ impl Overlay {
         self.rtv_heap = None;
         self.cmd_list = None;
         self.swap_chain3 = None;
+        self.swapchain_id = 0;
+        self.swapchain_generation = 0;
+        self.last_submit_queue_id = 0;
+        self.last_submit_queue = None;
         self.frame_count = 0;
         self.rtv_format = DXGI_FORMAT_UNKNOWN;
     }
@@ -822,13 +859,18 @@ impl Overlay {
             self.fence_event = 0;
         }
     }
-    /// The backbuffers' render targets, allocators and the command list, (re)made when the swapchain's buffer count
-    /// or format changed.
-    fn ensure_swapchain_resources(&mut self, swap_chain: &IDXGISwapChain) -> bool {
+    /// The backbuffers' render targets, allocators and the command list, (re)made when the swapchain's COM identity,
+    /// generation, buffer count, or format changed.
+    fn ensure_swapchain_resources(
+        &mut self,
+        swap_chain: &IDXGISwapChain,
+        swapchain_id: usize,
+        generation: u64,
+    ) -> bool {
         let Some(device) = self.device.clone() else {
             return false;
         };
-        if self.queue.is_none() || HWND_.load(Relaxed) == 0 {
+        if HWND_.load(Relaxed) == 0 {
             return false;
         }
         // SAFETY: plain calls on the game's swapchain and the overlay's device.
@@ -843,6 +885,8 @@ impl Overlay {
                 return false;
             };
             let needs = self.swap_chain3.is_none()
+                || self.swapchain_id != swapchain_id
+                || self.swapchain_generation != generation
                 || self.frame_count != desc.BufferCount
                 || self.rtv_format != desc.BufferDesc.Format;
             if !needs {
@@ -850,6 +894,8 @@ impl Overlay {
             }
             self.release_render_targets();
             self.swap_chain3 = Some(swap_chain3);
+            self.swapchain_id = swapchain_id;
+            self.swapchain_generation = generation;
             self.frame_count = desc.BufferCount;
             self.rtv_format = desc.BufferDesc.Format;
             let rtv_desc = D3D12_DESCRIPTOR_HEAP_DESC {
@@ -904,12 +950,17 @@ impl Overlay {
         true
     }
     /// The context, its fonts and style, the backends, the fence -- once; then the swapchain's resources.
-    fn ensure_imgui(&mut self, swap_chain: &IDXGISwapChain) -> bool {
+    fn ensure_imgui(
+        &mut self,
+        swap_chain: &IDXGISwapChain,
+        swapchain_id: usize,
+        generation: u64,
+    ) -> bool {
         let Some(device) = self.device.clone() else {
             return false;
         };
         let hwnd = HWND_.load(Relaxed);
-        if self.queue.is_none() || hwnd == 0 {
+        if hwnd == 0 {
             return false;
         }
         // SAFETY: plain calls on the game's swapchain and the overlay's device.
@@ -988,7 +1039,7 @@ impl Overlay {
                 }
             }
         }
-        self.ensure_swapchain_resources(swap_chain)
+        self.ensure_swapchain_resources(swap_chain, swapchain_id, generation)
     }
 }
 
@@ -1057,26 +1108,24 @@ fn cover(sw: u32, sh: u32, dw: u32, dh: u32) -> Option<cvr_gpu::desktop_mirror::
 
 // ---- the entry points (include/Overlay/ImGuiOverlay.hpp) -----------------------------------------------------------
 
-/// OverlaySetDeviceAndQueue: a new device or queue tears the overlay down first.
+/// OverlaySetDeviceAndQueue: a new device tears the overlay down first; a queue change on the SAME device
+/// updates the fallback queue without destroying ImGui (per-frame queues alternate cleanly).
 ///
 /// # Safety
 /// `device` and `queue` are an ID3D12Device and an ID3D12CommandQueue, or null.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_overlay_set_device_and_queue(device: *mut c_void, queue: *mut c_void) {
     let mut o = overlay();
-    let same_device = o
-        .device
-        .as_ref()
-        .map(|d| d.as_raw())
-        .unwrap_or(core::ptr::null_mut())
-        == device;
-    let same_queue = o
-        .queue
-        .as_ref()
-        .map(|q| q.as_raw())
-        .unwrap_or(core::ptr::null_mut())
-        == queue;
-    if same_device && same_queue {
+    let new_dev_id = com_identity_raw(device);
+    let old_dev_id = o.device.as_ref().map_or(0, com_identity);
+    let new_q_id = com_identity_raw(queue);
+    let old_q_id = o.queue.as_ref().map_or(0, com_identity);
+    if old_dev_id == new_dev_id && old_q_id == new_q_id {
+        return;
+    }
+    if old_dev_id != 0 && old_dev_id == new_dev_id {
+        // SAFETY: the caller's live queue.
+        o.queue = unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue).cloned() };
         return;
     }
     o.shutdown();
@@ -1136,35 +1185,56 @@ pub extern "C" fn cvr_overlay_set_window(hwnd: *mut c_void) {
     }
 }
 
-/// OverlayRender: the overlay's frame on the game's Present.
+/// Per-frame swapchain/queue/backbuffer context handed from `PresentContext` into ImGui overlay passes.
+pub(crate) struct OverlayPresentCtx<'a> {
+    pub swap_chain: &'a IDXGISwapChain,
+    pub swapchain_id: usize,
+    pub generation: u64,
+    pub hwnd: *mut c_void,
+    pub queue: &'a ID3D12CommandQueue,
+    pub creation_queue_raw: *const c_void,
+    pub back_buffer: &'a ID3D12Resource,
+    pub frame_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub frame_serial: u64,
+}
+
+/// OverlayRender using the pre-resolved `PresentContext` (exact backbuffer, index, generation, and queue).
 ///
 /// # Safety
-/// `swap_chain` is the game's IDXGISwapChain.
-#[no_mangle]
-pub unsafe extern "C" fn cvr_overlay_render(swap_chain: *mut c_void) {
-    // SAFETY: the caller's swapchain.
-    let Some(swap_chain) = (unsafe { IDXGISwapChain::from_raw_borrowed(&swap_chain) }) else {
-        return;
-    };
+/// All D3D12/DXGI objects in `ctx` are live for this Present call.
+pub(crate) unsafe fn render_with_context(ctx: &OverlayPresentCtx<'_>) {
     let mut o = overlay();
     o.draw_data_submitted = false;
-    if !o.ensure_imgui(swap_chain) {
+    if !o.ensure_imgui(ctx.swap_chain, ctx.swapchain_id, ctx.generation) {
         return;
     }
     // The VR menu's settings page: recorded here, on the panel's own thread (Overlay/UiRec.hpp).
     crate::ui_rec::cvr_uirec_run_pending_pass();
     // SAFETY: plain calls on the game's swapchain and the overlay's objects.
     unsafe {
-        let Ok(desc) = swap_chain.GetDesc() else {
-            return;
-        };
-        let frame_index = o
-            .swap_chain3
-            .as_ref()
-            .map(|s| s.GetCurrentBackBufferIndex())
-            .unwrap_or(0) as usize;
+        let frame_index = ctx.frame_index as usize;
         if frame_index >= o.frames.len() {
             return;
+        }
+        // Verify our cached RTV resource matches the PresentContext's exact backbuffer; rebuild once on mismatch.
+        let expected_bb_id = com_identity(ctx.back_buffer);
+        let cached_matches = o.frames[frame_index]
+            .render_target
+            .as_ref()
+            .is_some_and(|rt| com_identity(rt) == expected_bb_id);
+        if !cached_matches {
+            o.release_render_targets();
+            if !o.ensure_swapchain_resources(ctx.swap_chain, ctx.swapchain_id, ctx.generation)
+                || frame_index >= o.frames.len()
+                || o.frames[frame_index]
+                    .render_target
+                    .as_ref()
+                    .is_none_or(|rt| com_identity(rt) != expected_bb_id)
+            {
+                return;
+            }
         }
         let (Some(render_target), Some(allocator), Some(cmd_list)) = (
             o.frames[frame_index].render_target.clone(),
@@ -1173,9 +1243,10 @@ pub unsafe extern "C" fn cvr_overlay_render(swap_chain: *mut c_void) {
         ) else {
             return;
         };
-        let (Some(device), Some(queue)) = (o.device.clone(), o.queue.clone()) else {
+        let Some(device) = o.device.clone() else {
             return;
         };
+        let queue = ctx.queue;
         let menu_visible = vrui::cvr_vrui_visible();
         MENU_VISIBLE.store(menu_visible, Relaxed);
         let mut vr_canvas: Option<Arc<Canvas>> = None;
@@ -1190,8 +1261,8 @@ pub unsafe extern "C" fn cvr_overlay_render(swap_chain: *mut c_void) {
         imgui::win32_new_frame();
 
         let mut io = Io::get();
-        let mut backbuffer_width = desc.BufferDesc.Width as f32;
-        let mut backbuffer_height = desc.BufferDesc.Height as f32;
+        let mut backbuffer_width = ctx.width as f32;
+        let mut backbuffer_height = ctx.height as f32;
         if backbuffer_width <= 1.0 || backbuffer_height <= 1.0 {
             let rd = render_target.GetDesc();
             backbuffer_width = rd.Width as f32;
@@ -1284,13 +1355,14 @@ pub unsafe extern "C" fn cvr_overlay_render(swap_chain: *mut c_void) {
             diag_inc!(CyberpunkVR_DebugOverlayEmptyFrames);
             // An empty CPU frame still clears stale draw data; the resource-churn guard holds during loads / resizes.
             if drain {
-                o.drain(2000, c"load guard (empty overlay)");
+                o.drain_on(Some(queue), 2000, c"load guard (empty overlay)");
             }
             return;
         }
 
         // The DX12 backend writes its upload ring in RenderDrawData: wait before that, and before resetting the
-        // allocator, only when there is work to submit.
+        // allocator, only when there is work to submit. Waiting on `o.fence` retires whichever queue submitted
+        // the prior overlay pass, so alternating queues [A, B] never race on ImGui's upload ring or allocators.
         let owned = o.frames[frame_index]
             .fence_value
             .max(o.previous_overlay_fence_value);
@@ -1331,22 +1403,76 @@ pub unsafe extern "C" fn cvr_overlay_render(swap_chain: *mut c_void) {
             D3D12_RESOURCE_STATE_RENDER_TARGET,
             before,
         )]);
-        if cmd_list.Close().is_err() {
+        let close_hr = cmd_list.Close().map_or_else(|e| e.code().0, |()| 0);
+        if close_hr < 0 {
+            cvr_gpu::gpu_diag::boot_trace_submit(
+                "imgui",
+                ctx.frame_serial,
+                cmd_list.as_raw(),
+                ctx.swap_chain.as_raw(),
+                ctx.generation,
+                ctx.hwnd,
+                ctx.frame_index,
+                resource.as_raw(),
+                ctx.creation_queue_raw,
+                queue.as_raw(),
+                close_hr,
+                0,
+                0,
+            );
             return;
         }
+        let Some(fence) = o.fence.clone() else { return };
+        let q_id = com_identity(queue);
+        if o.last_submit_queue_id != 0
+            && o.last_submit_queue_id != q_id
+            && o.previous_overlay_fence_value != 0
+            && fence.GetCompletedValue() < o.previous_overlay_fence_value
+        {
+            let _ = queue.Wait(&fence, o.previous_overlay_fence_value);
+        }
+        let trace_on = cvr_gpu::gpu_diag::boot_trace_enabled();
+        let removed_before = if trace_on {
+            device.GetDeviceRemovedReason().map_or_else(|e| e.code().0, |()| 0)
+        } else {
+            0
+        };
         queue.ExecuteCommandLists(&[Some(
             cmd_list
                 .cast::<ID3D12CommandList>()
                 .expect("a command list"),
         )]);
+        let removed_after = if trace_on {
+            device.GetDeviceRemovedReason().map_or_else(|e| e.code().0, |()| 0)
+        } else {
+            0
+        };
+        if trace_on || removed_before < 0 || removed_after < 0 {
+            cvr_gpu::gpu_diag::boot_trace_submit(
+                "imgui",
+                ctx.frame_serial,
+                cmd_list.as_raw(),
+                ctx.swap_chain.as_raw(),
+                ctx.generation,
+                ctx.hwnd,
+                ctx.frame_index,
+                resource.as_raw(),
+                ctx.creation_queue_raw,
+                queue.as_raw(),
+                close_hr,
+                removed_before,
+                removed_after,
+            );
+        }
 
         // SIGNAL, DO NOT WAIT: the value is remembered on this backbuffer slot (whose allocator is reused) and as the
         // previous submission, which the next frame waits for before it records anything.
-        let Some(fence) = o.fence.clone() else { return };
         o.fence_value += 1;
         let submitted = o.fence_value;
         if queue.Signal(&fence, submitted).is_ok() {
             o.draw_data_submitted = true;
+            o.last_submit_queue_id = q_id;
+            o.last_submit_queue = Some(queue.clone());
             diag_inc!(CyberpunkVR_DebugOverlaySubmissions);
             if let Some(c) = vr_canvas.as_ref() {
                 vr_panel::publish_canvas(c, &fence, submitted);
@@ -1361,13 +1487,56 @@ pub unsafe extern "C" fn cvr_overlay_render(swap_chain: *mut c_void) {
     }
 }
 
-/// OverlayRenderDesktop: the settings mirror on the desktop, after XR has captured the clean backbuffer -- the
-/// canvas's draw data placed inside the part of the backbuffer the desktop crop keeps.
+/// OverlayRender: legacy C ABI entrypoint (never falls back to backbuffer index 0).
 ///
 /// # Safety
 /// `swap_chain` is the game's IDXGISwapChain.
 #[no_mangle]
-pub unsafe extern "C" fn cvr_overlay_render_desktop(_swap_chain: *mut c_void) {
+pub unsafe extern "C" fn cvr_overlay_render(swap_chain: *mut c_void) {
+    // SAFETY: the caller's swapchain.
+    let Some(swap_chain) = (unsafe { IDXGISwapChain::from_raw_borrowed(&swap_chain) }) else {
+        return;
+    };
+    let Ok(sc3) = swap_chain.cast::<IDXGISwapChain3>() else {
+        return;
+    };
+    let queue = {
+        let o = overlay();
+        o.queue.clone()
+    };
+    let Some(queue) = queue else { return };
+    // SAFETY: live swapchain.
+    unsafe {
+        let Ok(desc) = swap_chain.GetDesc() else { return };
+        let frame_index = sc3.GetCurrentBackBufferIndex();
+        if desc.BufferCount == 0 || frame_index >= desc.BufferCount {
+            return;
+        }
+        let Ok(back_buffer) = swap_chain.GetBuffer::<ID3D12Resource>(frame_index) else {
+            return;
+        };
+        let ctx = OverlayPresentCtx {
+            swap_chain,
+            swapchain_id: com_identity(swap_chain),
+            generation: 0,
+            hwnd: desc.OutputWindow.0,
+            queue: &queue,
+            creation_queue_raw: queue.as_raw(),
+            back_buffer: &back_buffer,
+            frame_index,
+            width: desc.BufferDesc.Width,
+            height: desc.BufferDesc.Height,
+            frame_serial: 0,
+        };
+        render_with_context(&ctx);
+    }
+}
+
+/// OverlayRenderDesktop using the pre-resolved `PresentContext`.
+///
+/// # Safety
+/// All D3D12/DXGI objects in `ctx` are live for this Present call.
+pub(crate) unsafe fn render_desktop_with_context(ctx: &OverlayPresentCtx<'_>) {
     let mut o = overlay();
     if !o.draw_data_submitted
         || !vrui::cvr_vrui_visible()
@@ -1376,21 +1545,23 @@ pub unsafe extern "C" fn cvr_overlay_render_desktop(_swap_chain: *mut c_void) {
     {
         return;
     }
-    let (Some(swap_chain3), Some(cmd_list), Some(device), Some(queue)) = (
-        o.swap_chain3.clone(),
-        o.cmd_list.clone(),
-        o.device.clone(),
-        o.queue.clone(),
-    ) else {
+    let (Some(cmd_list), Some(device)) = (o.cmd_list.clone(), o.device.clone()) else {
         return;
     };
-    // SAFETY: plain calls on the overlay's objects.
+    let queue = ctx.queue;
+    // SAFETY: plain calls on the overlay's objects and `ctx`.
     unsafe {
-        let index = swap_chain3.GetCurrentBackBufferIndex() as usize;
+        let index = ctx.frame_index as usize;
         if index >= o.frames.len() {
             return;
         }
-        let Some(render_target) = o.frames[index].render_target.clone() else {
+        // Verify our cached RTV matches this frame's exact backbuffer.
+        let expected_bb_id = com_identity(ctx.back_buffer);
+        let Some(render_target) = o.frames[index]
+            .render_target
+            .clone()
+            .filter(|rt| com_identity(rt) == expected_bb_id)
+        else {
             return;
         };
         if o.fence
@@ -1452,21 +1623,119 @@ pub unsafe extern "C" fn cvr_overlay_render_desktop(_swap_chain: *mut c_void) {
             D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_PRESENT,
         )]);
-        if cmd_list.Close().is_err() {
+        let close_hr = cmd_list.Close().map_or_else(|e| e.code().0, |()| 0);
+        if close_hr < 0 {
+            cvr_gpu::gpu_diag::boot_trace_submit(
+                "imgui-desktop",
+                ctx.frame_serial,
+                cmd_list.as_raw(),
+                ctx.swap_chain.as_raw(),
+                ctx.generation,
+                ctx.hwnd,
+                ctx.frame_index,
+                render_target.as_raw(),
+                ctx.creation_queue_raw,
+                queue.as_raw(),
+                close_hr,
+                0,
+                0,
+            );
             return;
         }
+        let Some(fence) = o.fence.clone() else { return };
+        let q_id = com_identity(queue);
+        if o.last_submit_queue_id != 0
+            && o.last_submit_queue_id != q_id
+            && o.previous_overlay_fence_value != 0
+            && fence.GetCompletedValue() < o.previous_overlay_fence_value
+        {
+            let _ = queue.Wait(&fence, o.previous_overlay_fence_value);
+        }
+        let trace_on = cvr_gpu::gpu_diag::boot_trace_enabled();
+        let removed_before = if trace_on {
+            device.GetDeviceRemovedReason().map_or_else(|e| e.code().0, |()| 0)
+        } else {
+            0
+        };
         queue.ExecuteCommandLists(&[Some(
             cmd_list
                 .cast::<ID3D12CommandList>()
                 .expect("a command list"),
         )]);
-        let Some(fence) = o.fence.clone() else { return };
+        let removed_after = if trace_on {
+            device.GetDeviceRemovedReason().map_or_else(|e| e.code().0, |()| 0)
+        } else {
+            0
+        };
+        if trace_on || removed_before < 0 || removed_after < 0 {
+            cvr_gpu::gpu_diag::boot_trace_submit(
+                "imgui-desktop",
+                ctx.frame_serial,
+                cmd_list.as_raw(),
+                ctx.swap_chain.as_raw(),
+                ctx.generation,
+                ctx.hwnd,
+                ctx.frame_index,
+                render_target.as_raw(),
+                ctx.creation_queue_raw,
+                queue.as_raw(),
+                close_hr,
+                removed_before,
+                removed_after,
+            );
+        }
         o.fence_value += 1;
         let value = o.fence_value;
         if queue.Signal(&fence, value).is_ok() {
+            o.last_submit_queue_id = q_id;
+            o.last_submit_queue = Some(queue.clone());
             o.frames[index].desktop_fence = value;
             o.previous_overlay_fence_value = value;
         }
+    }
+}
+
+/// OverlayRenderDesktop: legacy C ABI entrypoint.
+///
+/// # Safety
+/// `swap_chain` is the game's IDXGISwapChain.
+#[no_mangle]
+pub unsafe extern "C" fn cvr_overlay_render_desktop(swap_chain: *mut c_void) {
+    let Some(swap_chain) = (unsafe { IDXGISwapChain::from_raw_borrowed(&swap_chain) }) else {
+        return;
+    };
+    let Ok(sc3) = swap_chain.cast::<IDXGISwapChain3>() else {
+        return;
+    };
+    let queue = {
+        let o = overlay();
+        o.queue.clone()
+    };
+    let Some(queue) = queue else { return };
+    // SAFETY: live swapchain.
+    unsafe {
+        let Ok(desc) = swap_chain.GetDesc() else { return };
+        let frame_index = sc3.GetCurrentBackBufferIndex();
+        if desc.BufferCount == 0 || frame_index >= desc.BufferCount {
+            return;
+        }
+        let Ok(back_buffer) = swap_chain.GetBuffer::<ID3D12Resource>(frame_index) else {
+            return;
+        };
+        let ctx = OverlayPresentCtx {
+            swap_chain,
+            swapchain_id: com_identity(swap_chain),
+            generation: 0,
+            hwnd: desc.OutputWindow.0,
+            queue: &queue,
+            creation_queue_raw: queue.as_raw(),
+            back_buffer: &back_buffer,
+            frame_index,
+            width: desc.BufferDesc.Width,
+            height: desc.BufferDesc.Height,
+            frame_serial: 0,
+        };
+        render_desktop_with_context(&ctx);
     }
 }
 

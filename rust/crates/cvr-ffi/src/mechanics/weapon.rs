@@ -132,6 +132,7 @@ struct State {
     left_prep_clock: f64,
     equip_init: bool,
     equip_id: Option<u64>,
+    equip_loop_family: Option<super::melee::MeleeLoopFamily>,
     guard_clock: f64,
     guard_parry_until: f64,
     guard_was_on: bool,
@@ -1207,11 +1208,18 @@ fn weapon_frame(s: &mut State, p: &Handle, dt: f64) {
     if !s.equip_init {
         s.equip_init = true;
         s.equip_id = cur;
+        s.equip_loop_family = (!wpn.is_null()).then(|| super::melee::loop_family(&wpn)).flatten();
     } else if cur != s.equip_id {
+        let prev_id = s.equip_id;
+        let prev_family = s.equip_loop_family.take();
         s.equip_id = cur;
         s.recoil_killed = None;
         super::crosshair::update();
+        if let Some(fam) = prev_family {
+            super::melee::stop_weapon_loops(p, None, prev_id, fam, true);
+        }
         if !wpn.is_null() {
+            s.equip_loop_family = super::melee::loop_family(&wpn);
             super::melee::equip_sound(&wpn);
         }
     }
@@ -1411,8 +1419,11 @@ pub(in crate::mechanics) fn detach() {
             s.kick_target = None;
             s.kick_back_seen.clear();
             s.left_killed = None;
+            let prev_id = s.equip_id.take();
+            if let Some(fam) = s.equip_loop_family.take() {
+                super::melee::stop_weapon_loops(&Handle::null(), None, prev_id, fam, false);
+            }
             s.equip_init = false;
-            s.equip_id = None;
             s.guard_was_on = false;
             s.melee_for = None;
             s.melee_tdbid = 0;

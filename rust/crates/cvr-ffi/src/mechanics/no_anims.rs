@@ -879,10 +879,33 @@ fn no_fire_delay(call: &mut Call) {
     }
 }
 
+/// EquipmentBaseTransition.HandleWeaponUnequip, before: because `GetWeaponUnEquipDuration` is forced to 0.0,
+/// `UnequipCycle` detaches the weapon before `melee_unequip` can fire its `unequip` sound event, leaving looping
+/// melee sounds (electric baton sparks, cattle prod buzz, chainsword motor, dildo hum) running indefinitely (#567).
+/// Stop them explicitly here while the `WeaponObject` is still attached.
+fn unequip_stop_loops(call: &mut Call) {
+    let si = call.arg_handle(0);
+    let pl = owner(&si);
+    if !is_player(&pl) {
+        return;
+    }
+    let is_left = call
+        .arg(4)
+        .is_some_and(|(p, ty)| ty.size() == 1 && unsafe { *(p as *const bool) });
+    let slot = if is_left { "AttachmentSlots.WeaponLeft" } else { "AttachmentSlots.WeaponRight" };
+    let weapon = weapon_in(&si, slot);
+    let item_rid = call
+        .arg(3)
+        .filter(|(_, ty)| ty.size() >= 8)
+        .map_or(0u64, |(p, _)| unsafe { *(p as *const u64) });
+    super::melee::on_weapon_unequip(&pl, &weapon, item_rid);
+}
+
 /// The hooks, in reds_hooks' table.
-pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 48] = [
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 49] = [
     ("EquipmentBaseTransition", "HandleWeaponEquip", Kind::Before, first_equip_prevent),
     ("EquipmentBaseTransition", "HandleWeaponEquip", Kind::After, equip_raise),
+    ("EquipmentBaseTransition", "HandleWeaponUnequip", Kind::Before, unequip_stop_loops),
     ("ReadyEvents", "OnTick", Kind::Before, no_idle_break),
     ("ReadyEvents", "OnTick", Kind::After, ready_tick),
     ("PublicSafeToReadyEvents", "OnExit", Kind::After, psr_exit),

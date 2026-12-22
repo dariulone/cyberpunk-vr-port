@@ -10,7 +10,7 @@
 #![allow(non_upper_case_globals)]
 use cvr_body::cmath::{atan, tan};
 use cvr_body::xr::{conjugate_quat, rotate_vector, Quat, Vec3};
-use cvr_camera::projection::{runtime_fov_correction, to_fov, windows, Fov};
+use cvr_camera::projection::{runtime_fov_correction, symmetric_windows, to_fov, windows, EyeWindow, Fov};
 use openxr_sys as xr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -210,6 +210,24 @@ pub struct MonoInputs {
     pub asym_target: f32,
     /// cvr::projection::Active().
     pub asym_active: bool,
+    /// GetForcedFov: the explicit ini force, 0 when none. Under it the windows are the symmetric pair (#467).
+    pub forced: f32,
+}
+
+/// Resolves the active eye windows for OpenXR submission: an explicit forced FOV swaps the runtime's lens
+/// windows for a symmetric pair so world, planes, and submit share one frustum (#467).
+pub fn resolve_submit_windows(
+    asym_active: bool,
+    forced: f32,
+    pair: &[Fov; 2],
+    ori: &[Quat; 2],
+    asym_guard: f32,
+    asym_target: f32,
+) -> Option<[EyeWindow; 2]> {
+    if !asym_active {
+        return None;
+    }
+    symmetric_windows(forced, asym_target).or_else(|| windows(pair, Some(ori), asym_guard, asym_target))
 }
 
 /// The per-eye poses, centres, FOVs and flags OnPresent hands CaptureMonoPresentedFrame; nothing is written with fewer
@@ -306,12 +324,8 @@ pub unsafe extern "C" fn cvr_xr_mono_eye_poses(
     }
     let vrcam_eye = if knob!(CyberpunkVR_MainIsRightEye) != 0 { 0 } else { 1 };
     let pair = [fov_of(&src_fov[0]), fov_of(&src_fov[1])];
-    let asym = if inp.asym_active {
-        let ori = [quat(&src_pose[0].orientation), quat(&src_pose[1].orientation)];
-        windows(&pair, Some(&ori), inp.asym_guard, inp.asym_target)
-    } else {
-        None
-    };
+    let ori = [quat(&src_pose[0].orientation), quat(&src_pose[1].orientation)];
+    let asym = resolve_submit_windows(inp.asym_active, inp.forced, &pair, &ori, inp.asym_guard, inp.asym_target);
     let mut centre = [mono_center; 2];
     if let Some(v) = vrcam_center {
         centre[vrcam_eye] = v;
@@ -381,5 +395,22 @@ mod tests {
         let s = forced_projection_fov(&l, Some(&[l, r]), 0, 0.0, 0.0, 90.0, 0.0, 0.0);
         let aspect = ((0.9f32).tan() + (0.7f32).tan()) / ((0.75f32).tan() + (0.95f32).tan());
         assert!((s.fov.angle_up - (1.0 / aspect).atan()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolve_submit_windows_uses_symmetric_pair_when_forced() {
+        let l = Fov { angle_left: -0.9, angle_right: 0.7, angle_up: 0.75, angle_down: -0.95 };
+        let r = Fov { angle_left: -0.7, angle_right: 0.9, angle_up: 0.75, angle_down: -0.95 };
+        let id = [Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }; 2];
+        // Asym off -> None regardless of forced FOV.
+        assert!(resolve_submit_windows(false, 104.0, &[l, r], &id, 0.0, 1.0).is_none());
+        // Asym on + no force -> runtime asymmetric lens windows (l != -r).
+        let unforced = resolve_submit_windows(true, 0.0, &[l, r], &id, 0.0, 1.0).unwrap();
+        assert!((unforced[0].l + unforced[0].r).abs() > 0.05);
+        // Asym on + explicit force -> symmetric pair matching symmetric_windows(104.0, 0.95).
+        let forced = resolve_submit_windows(true, 104.0, &[l, r], &id, 0.0, 0.95).unwrap();
+        assert_eq!(forced, symmetric_windows(104.0, 0.95).unwrap());
+        assert_eq!(forced[0], forced[1]);
+        assert!((forced[0].l + forced[0].r).abs() < 1e-6);
     }
 }

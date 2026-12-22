@@ -56,6 +56,11 @@ pub(super) fn tdb(name: &str) -> u64 {
 pub(super) fn cname(name: &str) -> u64 {
     red4ext_abi::cname::CName::hashed(name).0
 }
+/// Register `name` in CP2077's `CNamePool` so save-game serialization (`GodModeSystem`, `TimeSystem`)
+/// preserves the source name instead of writing an empty/`None` CName into the save file.
+pub(super) fn cname_registered(name: &core::ffi::CStr) -> u64 {
+    red4ext_abi::cname::CName::add(name).0
+}
 /// A struct of the named type, default-constructed (JournalRequestStateFilter.new()).
 pub(super) fn new_struct(name: &str) -> Option<Owned> {
     let c = crate::script_call::class_any(name)?;

@@ -16,10 +16,13 @@
 //! Preserves all CyberpunkVRPort contracts: `MELEE_PUSHBACK_SPEED = 7.0 m/s`, `vr_perks/finishers.rs`
 //! (with added police revive guard, combo voice mute & BreachExplosion protection), and `vr_healing.rs`.
 
+pub mod balance;
 pub mod deploy;
 pub mod effects;
 pub mod hybrid;
+pub mod katana;
 pub mod parry;
+pub mod posture;
 pub mod traversal;
 
 use crate::mechanics::lobby_rtti::{self as rt, Val, A};
@@ -111,6 +114,7 @@ pub struct BladeGeom {
     pub speed: f32,
     pub is_hybrid: bool,
     pub is_katana: bool,
+    pub is_knife: bool,
     pub heat_exempt: bool,
 }
 
@@ -275,6 +279,50 @@ pub fn play_haptic(hand_mask: u8, amp: f32, dur_ms: f32) {
     cvr_rig::vrik::haptics::play_envelope(hand_mask.into(), 6, [(amp.clamp(0.0, 1.0), dur_ms.max(8.0)), (0.0, 0.0), (0.0, 0.0)]);
 }
 
+/// Pattern-aware haptic pulse matching Blade Protocol's `playHaptic(side, amp, ms, pattern)`:
+/// pattern 16 = continuous low-priority cloth/blade slide rub; pattern 1 = gentle contact; others = standard envelope.
+pub fn play_haptic_pattern(hand_mask: u8, amp: f32, dur_ms: f32, pattern: i32) {
+    let a = amp.clamp(0.0, 1.0);
+    if pattern == 16 {
+        cvr_rig::vrik::haptics::play_continuous(hand_mask.into(), a, dur_ms.max(8.0));
+    } else {
+        let pri = if pattern == 1 { 2 } else { 6 };
+        cvr_rig::vrik::haptics::play_envelope(hand_mask.into(), pri, [(a, dur_ms.max(8.0)), (0.0, 0.0), (0.0, 0.0)]);
+    }
+}
+
+/// Safely write a `ref<>` / `wref<>` property directly on a `Handle`-backed object via `CBaseRTTIType::Assign`
+/// (properly updating reference counts, unlike raw pointer overwrites).
+pub fn set_obj_handle(obj: &Handle, field: &str, val: &Handle) {
+    if obj.is_null() {
+        return;
+    }
+    let Some(f) = rt::field(obj, field) else { return };
+    // SAFETY: `f.ptr` points to the live object's property of type `f.ty`.
+    unsafe {
+        match f.ty.kind() {
+            9 => f.ty.assign(f.ptr, (val as *const Handle).cast()),
+            10 => {
+                let w = WeakHandle::from_handle(val);
+                f.ty.assign(f.ptr, (&w as *const WeakHandle).cast());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Safely write a `Float` property directly on a `Handle`-backed object.
+pub fn set_obj_f32(obj: &Handle, field: &str, val: f32) {
+    if obj.is_null() {
+        return;
+    }
+    let Some(f) = rt::field(obj, field) else { return };
+    if f.ty.size() == 4 {
+        // SAFETY: 4-byte float property inside live object.
+        unsafe { *(f.ptr as *mut f32) = val };
+    }
+}
+
 pub fn depot_has(path: &str) -> bool {
     // SAFETY: read-only depot presence check.
     unsafe { crate::archive_ext::rt_depot_exists(crate::archive_ext::rt_depot_get(), resource_path(path)) }
@@ -411,11 +459,37 @@ pub fn raycast_static(
     raycast_preset_ex(sq, start, end, preset, true, false, out)
 }
 
+/// Collision-group raycast (`SyncRaycastByCollisionGroup`, used by 3-tier `climb_ray`: `"Static"`, `"Interaction"`).
+pub fn raycast_group(
+    sq: &Handle,
+    start: [f32; 3],
+    end: [f32; 3],
+    group: &str,
+    static_only: bool,
+    dynamic_only: bool,
+    out: &mut TraceHit,
+) -> bool {
+    raycast_impl(sq, "SyncRaycastByCollisionGroup", start, end, group, static_only, dynamic_only, out)
+}
+
 fn raycast_preset_ex(
     sq: &Handle,
     start: [f32; 3],
     end: [f32; 3],
     preset: &str,
+    static_only: bool,
+    dynamic_only: bool,
+    out: &mut TraceHit,
+) -> bool {
+    raycast_impl(sq, "SyncRaycastByQueryPreset", start, end, preset, static_only, dynamic_only, out)
+}
+
+fn raycast_impl(
+    sq: &Handle,
+    method_name: &str,
+    start: [f32; 3],
+    end: [f32; 3],
+    query_name: &str,
     static_only: bool,
     dynamic_only: bool,
     out: &mut TraceHit,
@@ -431,12 +505,12 @@ fn raycast_preset_ex(
     let values = [
         crate::script_call::Value::Ptr(s.as_ptr().cast()),
         crate::script_call::Value::Ptr(e.as_ptr().cast()),
-        crate::script_call::Value::U64(CName::hashed(preset).0),
+        crate::script_call::Value::U64(CName::hashed(query_name).0),
         crate::script_call::Value::Out(raw.0.as_mut_ptr().cast()),
         crate::script_call::Value::Bool(static_only),
         crate::script_call::Value::Bool(dynamic_only),
     ];
-    let hit = unsafe { crate::script_call::method::<bool>(sq.instance, "SyncRaycastByQueryPreset", &values) } == Some(true);
+    let hit = unsafe { crate::script_call::method::<bool>(sq.instance, method_name, &values) } == Some(true);
     if !hit {
         return false;
     }
@@ -607,6 +681,53 @@ fn on_npc_resurrected(call: &mut Call) {
     }
 }
 
+/// 1:1 `world_combat.reds:1194-1215` (`WeaponObject.OnMeleeHitEvent`): suppresses vanilla low-res
+/// `MeleeHit` blood shader on managed player blades (`Wea_Katana`, `Wea_Knife`, `Wea_ShortBlade`,
+/// `Cyb_MantisBlades`) by providing a temporary empty blackboard across `call.original()`, preserving
+/// hit audio and haptics without leaving white/red residual vanilla blood after Chiburi.
+fn on_melee_hit_event(call: &mut Call) {
+    if !CFG.enabled.load(Ordering::Relaxed) || !CFG.blood_enabled.load(Ordering::Relaxed) {
+        call.original();
+        return;
+    }
+    let weapon = call.this();
+    let evt = call.arg_handle(0);
+    if weapon.is_null() {
+        call.original();
+        return;
+    }
+    let id = r::id16(&weapon, "GetItemID", &[]);
+    let mut managed = false;
+    for ty_name in ["Wea_Katana", "Wea_Knife", "Wea_ShortBlade", "Cyb_MantisBlades"] {
+        let ty = r::ev("gamedataItemType", ty_name);
+        if ty >= 0.0
+            && rt::static_call("WeaponObject", "IsOfType", &[id.a(), A::N(ty)])
+                .is_some_and(|o| Val::of(&o).bool())
+        {
+            managed = true;
+            break;
+        }
+    }
+    let player_hit = evt.is_null()
+        || rt::field(&evt, "instigator")
+            .map(|v| v.handle())
+            .is_none_or(|inst| inst.is_null() || r::b(&inst, "IsPlayer", &[]));
+    if managed && player_hit {
+        let bb = crate::mechanics::lobby_ink::new("worldEffectBlackboard");
+        if !bb.is_null() {
+            set_obj_handle(&weapon, "m_meleeHitEffectBlackboard", &bb);
+        }
+        call.original();
+        set_obj_f32(&weapon, "m_meleeHitEffectValue", 0.0);
+        if !bb.is_null() {
+            rt::call(&bb, "SetValue", &[A::Name(CName::hashed("value").0), A::N(0.0)]);
+        }
+        set_obj_handle(&weapon, "m_meleeHitEffectBlackboard", &Handle::null());
+        return;
+    }
+    call.original();
+}
+
 /// `GameObject.PlayVoiceOver` (Static Override): mute chatter on NPCs inside an active finisher execution combo.
 fn on_play_vo(call: &mut Call) {
     let target = call.arg_handle(0);
@@ -646,8 +767,8 @@ pub fn filter_process_pipeline(hit: &Handle, attack: &Handle) -> bool {
         return false;
     }
     let aptr = attack.instance as usize;
-    if let Some(want_tid) = hybrid::lookup_hybrid_target(aptr) {
-        if proj || tid == 0 || tid != want_tid {
+    if let Some(allow) = hybrid::claim_hybrid_hit(aptr, if proj { 0 } else { tid }) {
+        if !allow {
             return true;
         }
     }
@@ -810,12 +931,17 @@ struct State {
     hybrid: hybrid::HybridState,
     traversal: traversal::TraversalState,
     effects: effects::EffectsState,
+    katana: katana::KatanaState,
     perf: PerfStats,
     prev_blade_tips: [Option<[f32; 3]>; 2],
+    prev_raw_hands: [Option<[f32; 3]>; 2],
+    prev_body_origin: Option<[f32; 3]>,
     last_blades: [Option<BladeGeom>; 2],
     last_contacts: [Option<WorldContact>; 2],
+    near_npc_poll_at: f64,
+    near_npcs: Vec<[f32; 3]>,
     cached_weapon_eid: u64,
-    cached_weapon_flags: (bool, bool, bool),
+    cached_weapon_flags: (bool, bool, bool, bool, bool),
     logged_init: bool,
 }
 
@@ -826,12 +952,17 @@ impl Default for State {
             hybrid: hybrid::HybridState::default(),
             traversal: traversal::TraversalState::default(),
             effects: effects::EffectsState::default(),
+            katana: katana::KatanaState::default(),
             perf: PerfStats::default(),
             prev_blade_tips: [None, None],
+            prev_raw_hands: [None, None],
+            prev_body_origin: None,
             last_blades: [None, None],
             last_contacts: [None, None],
+            near_npc_poll_at: 0.0,
+            near_npcs: Vec::new(),
             cached_weapon_eid: 0,
-            cached_weapon_flags: (false, false, false),
+            cached_weapon_flags: (false, false, false, false, false),
             logged_init: false,
         }
     }
@@ -847,16 +978,20 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 /// Hook table installed once by `reds_hooks::install_all()`.
-pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 9] = [
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 13] = [
     ("MeleeBlockDecisions", "EnterCondition", Kind::Override, parry::on_flat_block_decision),
     ("MeleeDeflectDecisions", "EnterCondition", Kind::Override, parry::on_flat_block_decision),
     ("DamageSystem", "ModifyHitData", Kind::After, parry::on_modify_hit_data),
     ("DamageSystem", "ProcessBlockAndDeflect", Kind::Override, parry::on_process_block_and_deflect),
+    ("PlayerPuppet", "OnAction", Kind::After, traversal::on_player_action),
     ("LocomotionAirEvents", "OnUpdate", Kind::Override, traversal::on_locomotion_air_update),
     ("FallEvents", "OnEnter", Kind::After, traversal::on_fall_enter),
     ("LocomotionAirDecisions", "ToHardLand", Kind::Override, traversal::on_to_hard_land),
     ("LocomotionAirDecisions", "ToVeryHardLand", Kind::Override, traversal::on_to_hard_land),
     ("LocomotionAirDecisions", "ToDeathLand", Kind::Override, traversal::on_to_hard_land),
+    ("WeaponObject", "OnMeleeHitEvent", Kind::Override, on_melee_hit_event),
+    ("HitReactionComponent", "SendDataToAIBehavior", Kind::Override, posture::on_send_data_to_ai_behavior),
+    ("HitReactionComponent", "OnForcedHitReaction", Kind::Override, posture::on_forced_hit_reaction),
 ];
 
 pub(super) const EXTRA_HOOKS: [(&str, &str, Kind, HookFn); 1] = [
@@ -874,14 +1009,21 @@ pub(in crate::mechanics) fn detach() {
             st.hybrid.reset();
             st.traversal.reset();
             st.effects.reset();
+            st.katana.reset();
             st.prev_blade_tips = [None, None];
+            st.prev_raw_hands = [None, None];
+            st.prev_body_origin = None;
             st.last_blades = [None, None];
             st.last_contacts = [None, None];
+            st.near_npcs.clear();
+            st.near_npc_poll_at = 0.0;
             st.cached_weapon_eid = 0;
-            st.cached_weapon_flags = (false, false, false);
+            st.cached_weapon_flags = (false, false, false, false, false);
         }
     }
     parry::reset();
+    posture::clear_all();
+    cvr_rig::vrik::sword_pair::reset_all();
     if let Ok(mut g) = FIN_GUARDS.lock() {
         *g = None;
     }
@@ -914,10 +1056,10 @@ pub(in crate::mechanics) fn tick(dt: f32) {
 
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = g.get_or_insert_with(State::default);
-    let (is_mantis, is_katana, heat_exempt) = if weapon_eid == 0 {
+    let (is_mantis, is_katana, is_knife, is_fists, heat_exempt) = if weapon_eid == 0 {
         st.cached_weapon_eid = 0;
-        st.cached_weapon_flags = (false, false, false);
-        (false, false, false)
+        st.cached_weapon_flags = (false, false, false, false, false);
+        (false, false, false, false, false)
     } else if st.cached_weapon_eid == weapon_eid {
         st.cached_weapon_flags
     } else {
@@ -926,17 +1068,45 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         st.cached_weapon_flags = flags;
         flags
     };
+    let unarmed = weapon_eid == 0;
+    let other_weapon = weapon_eid != 0 && !is_mantis && !is_fists;
     if !st.logged_init {
         st.logged_init = true;
-        cvr_host::log!("[blade_protocol] native Rust Blade Protocol 1.5.1 active (zero Lua/Redscript/SQLite)\n");
+        cvr_host::log!("[blade_protocol] native Rust Blade Protocol 1-to-1 active\n");
     }
 
-    // Stage 0: Per-hand Mantis Deploy / Retract + Dynamic Flex + Left-Ear Scanner.
+    let body_delta = match st.prev_body_origin.replace(snap.body_origin) {
+        Some(prev) if snap.valid && len3(sub3(snap.body_origin, prev)) < 1.5 => sub3(snap.body_origin, prev),
+        _ => [0.0; 3],
+    };
+    let prev_blades = st.last_blades;
+
+    // Stage 0: Per-hand Mantis Deploy / Retract (real CDPR tracks + BladeSpring) + Stowed Sleeves + Left-Ear Scanner.
     let t0 = Instant::now();
-    st.deploy.tick(&CFG, &player, player_eid, is_mantis, &snap, triggers, grips, dt, now);
+    let deploy_ctx = deploy::DeployContext {
+        unarmed,
+        mantis_equipped: is_mantis,
+        fists_selected: is_fists,
+        climbing_sides: st.traversal.anchored_sides(),
+        mounting: st.traversal.is_mounting(),
+        was_gripping: st.traversal.was_gripping_sides(),
+        parrying: parry::is_parrying(now),
+        touching_world: [
+            st.last_contacts[0].as_ref().is_some_and(|c| !c.is_flesh),
+            st.last_contacts[1].as_ref().is_some_and(|c| !c.is_flesh),
+        ],
+        impaling: [
+            crate::mechanics::blade::pierce::is_pierce_or_lodged(0),
+            crate::mechanics::blade::pierce::is_pierce_or_lodged(1),
+        ],
+        dive_active: st.traversal.is_dive_active(),
+        airborne,
+        dodge_active: traversal::is_dodge_active(now),
+    };
+    st.deploy.tick(&CFG, &player, player_eid, &deploy_ctx, &snap, triggers, grips, dt, now);
     let ns_deploy = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
 
-    // Stage 1: Resolve live blade geometries (Native Mantis, Katana, or Hybrid free arm).
+    // Stage 1: Resolve live blade geometries (Native Mantis, Katana, Knife, or Hybrid free arm).
     let t1 = Instant::now();
     let mut blades: [Option<BladeGeom>; 2] = [None, None];
     if is_mantis {
@@ -968,6 +1138,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
                         speed: len3(vel),
                         is_hybrid: false,
                         is_katana: false,
+                        is_knife: false,
                         heat_exempt,
                     });
                 } else {
@@ -975,7 +1146,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
                 }
             }
         }
-    } else if is_katana && !weapon.is_null() {
+    } else if (is_katana || is_knife) && !weapon.is_null() {
         let k_side = if weapon_in_left { 0usize } else { 1usize };
         if let Some((base, tip)) = read_katana_segment(&weapon, &snap, k_side) {
             let prev_tip = st.prev_blade_tips[k_side].replace(tip).unwrap_or(tip);
@@ -999,14 +1170,15 @@ pub(in crate::mechanics) fn tick(dt: f32) {
                 vel,
                 speed: len3(vel),
                 is_hybrid: false,
-                is_katana: true,
-                heat_exempt,
+                is_katana,
+                is_knife,
+                heat_exempt: heat_exempt || is_knife,
             });
         }
         st.prev_blade_tips[1 - k_side] = None;
     }
 
-    // Hybrid free-arm Mantis (runs whenever NOT holding native Mantis Blades).
+    // Hybrid free-arm Mantis (runs ONLY while holding another non-fists weapon AND optional hybrid visuals exist).
     let free_side = if weapon_in_left { 1 } else { 0 };
     let hybrid_heat_stage = ((st.effects.heat(free_side) * 30.0).round() as u32).clamp(0, 30);
     let hybrid_bloody = st.effects.blood(free_side) >= 0.12;
@@ -1014,6 +1186,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         &CFG,
         &player,
         player_eid,
+        other_weapon,
         is_mantis,
         weapon_in_left,
         &snap,
@@ -1032,6 +1205,49 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             st.effects.add_flesh_blood(hit.side, hit.blood_amount);
         }
     }
+    // Stage 1b: Katana / Knife 0.9.33 controller (SwordPair 2H, hilt guard clearance, continuous slide,
+    // 1H home_grip, seamless 2H pass, knife trigger reversal, palm/index balance + pop, free-drop).
+    let hybrid_side = if st.hybrid.open { Some(free_side) } else { None };
+    let climbing_any = {
+        let c = st.traversal.anchored_sides();
+        c[0] || c[1]
+    };
+    let k_ctx = katana::KatanaTickCtx {
+        player: &player,
+        weapon: &weapon,
+        weapon_eid,
+        is_katana,
+        is_knife,
+        native_side: if weapon_in_left { 0 } else { 1 },
+        snap: &snap,
+        triggers,
+        grips,
+        shared_162,
+        cloth_active: [st.effects.cloth_active(0), st.effects.cloth_active(1)],
+        climbing: climbing_any,
+        air_dive: st.traversal.is_dive_active(),
+        hybrid_side,
+        dt,
+        now,
+    };
+    let k_out = st.katana.tick(&k_ctx);
+    if let Some((from, to)) = k_out.blood_pass {
+        st.effects.transfer_blood_pass(from, to, now);
+    }
+    for side in 0..2 {
+        if k_out.sword_busy_bump[side] > 0.0 {
+            st.effects.note_sword_busy(side, now, k_out.sword_busy_bump[side]);
+        }
+    }
+    if k_out.suppress_blade {
+        for side in 0..2 {
+            if blades[side].is_some_and(|b| b.is_katana || b.is_knife) {
+                blades[side] = None;
+                st.prev_blade_tips[side] = None;
+            }
+        }
+    }
+
     let ns_hybrid = t1.elapsed().as_nanos().min(u32::MAX as u128) as u32;
 
     // Stage 2: SINGLE shared per-hand world contact raycast (fed to BOTH traversal & effects!).
@@ -1043,7 +1259,8 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             for side in 0..2 {
                 if let Some(b) = blades[side] {
                     let mut tr = TraceHit::default();
-                    let ext_tip = v3_add(b.tip, v3_mul(norm3(sub3(b.tip, b.base)), 0.06));
+                    let ext = if !b.is_katana && grips[side] >= 0.42 { 0.14 } else { 0.06 };
+                    let ext_tip = v3_add(b.tip, v3_mul(norm3(sub3(b.tip, b.base)), ext));
                     if raycast_preset(&sq, b.base, ext_tip, "Bullet logic", false, &mut tr) {
                         let is_self = !tr.entity.is_null() && crate::mechanics::melee::entity_id(&tr.entity) == player_eid;
                         if !is_self {
@@ -1066,16 +1283,92 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     }
     let ns_ray = t2.elapsed().as_nanos().min(u32::MAX as u128) as u32;
 
-    // Stage 3: Traversal (Wall Cling / Climb / Slide / Wall Run / Mantle / Wall Jump / Backflip / Air Dive).
+    // Stage 3: Traversal (Wall Cling / Climb / Slide / Wall Run / Mantle / Wall Jump / Backflip / Single-Target AirDive).
     let t3 = Instant::now();
-    let slide_heat = st.traversal.tick(&CFG, &player, &snap, &blades, &contacts, grips, airborne, dt, now);
+    let deploy_ready = [st.deploy.is_climb_ready(0), st.deploy.is_climb_ready(1)];
+    let cur_heat = [st.effects.heat(0), st.effects.heat(1)];
+    let trav_out = st.traversal.tick(
+        &CFG,
+        &player,
+        &weapon,
+        is_mantis,
+        deploy_ready,
+        &snap,
+        &blades,
+        grips,
+        triggers,
+        airborne,
+        cur_heat,
+        dt,
+        now,
+    );
+    for side in 0..2 {
+        if trav_out.dive_blood[side] > 0.0 {
+            st.effects.add_flesh_blood(side, trav_out.dive_blood[side]);
+        }
+    }
     let ns_trav = t3.elapsed().as_nanos().min(u32::MAX as u128) as u32;
 
-    // Stage 4: 3D Parry/Deflect Guard Sync + Physical Effects (Surface Scratch, Clash, Heat, Blood, Chiburi, Corpse Dismember).
+    // Stage 4: 3D Parry/Deflect Guard Sync + Physical Effects (Surface Scratch, Clash/Rub, Heat, Blood/Chiburi/Wipe, Corpse Dismember).
     let t4 = Instant::now();
-    parry::update_guard_state(&CFG, &blades, snap.head_world, snap.head_fwd, now);
+    parry::update_guard_state(
+        &CFG,
+        &blades,
+        &prev_blades,
+        body_delta,
+        snap.body_origin,
+        snap.head_world,
+        snap.head_fwd,
+        dt,
+        now,
+    );
     let parry_heat = parry::take_heat_bumps();
-    st.effects.tick(&CFG, &player, &weapon, &blades, &contacts, slide_heat, parry_heat, dt, now);
+    let raw_hands: [Option<[f32; 3]>; 2] = [0usize, 1].map(|s| {
+        unsafe {
+            crate::script_call::call_native::<[f32; 4]>(
+                "VRHandRawWorld",
+                &[crate::script_call::Value::Int32(s as i32)],
+            )
+        }
+        .filter(|v| v[3] >= 0.5 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite())
+        .map(|v| [v[0], v[1], v[2]])
+    });
+    let bloody_sword = blades.iter().enumerate().any(|(s, b)| {
+        b.is_some_and(|bl| bl.is_katana || bl.is_knife) && st.effects.blood(s) > 0.04
+    });
+    if bloody_sword && (now - st.near_npc_poll_at) >= 0.10 {
+        st.near_npc_poll_at = now;
+        st.near_npcs.clear();
+        collect_nearby_living_npcs(&player, &mut st.near_npcs);
+    } else if !bloody_sword {
+        st.near_npcs.clear();
+    }
+    let climb_sides = st.traversal.anchored_sides();
+    let blood_ctx = effects::BloodTickCtx {
+        raw_hands,
+        prev_raw_hands: st.prev_raw_hands,
+        blocked: [
+            climb_sides[0] || crate::mechanics::blade::pierce::is_pierce_or_lodged(0),
+            climb_sides[1] || crate::mechanics::blade::pierce::is_pierce_or_lodged(1),
+        ],
+        katana_busy: [k_out.suppress_blade; 2],
+        near_npcs: &st.near_npcs,
+    };
+    st.effects.tick(
+        &CFG,
+        &player,
+        &weapon,
+        &blades,
+        &prev_blades,
+        &contacts,
+        &blood_ctx,
+        body_delta,
+        trav_out.slide_heat,
+        parry_heat,
+        dt,
+        now,
+    );
+    st.prev_raw_hands = raw_hands;
     st.last_blades = blades;
     st.last_contacts = contacts;
     let ns_fx = t4.elapsed().as_nanos().min(u32::MAX as u128) as u32;
@@ -1099,21 +1392,74 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     }
 }
 
-fn classify_active_weapon(weapon: &Handle) -> (bool, bool, bool) {
+fn collect_nearby_living_npcs(player: &Handle, out: &mut Vec<[f32; 3]>) {
+    let ts = crate::mechanics::game_system("GetTargetingSystem");
+    if ts.is_null() {
+        return;
+    }
+    let Some(mut qs) = r::new_struct("TargetSearchQuery") else { return };
+    let qv = r::val(&qs);
+    r::set(&qv, "testedSet", r::ev("TargetingSet", "Complete"));
+    r::set(&qv, "maxDistance", 3.5);
+    r::set(&qv, "filterObjectByDistance", 1.0);
+    r::set(&qv, "ignoreInstigator", 1.0);
+    if let (Some(filter), Some(sf)) = (rt::global_call("TSF_NPC", &[]), qv.f("searchFilter")) {
+        // SAFETY: filter value matches `searchFilter` field type.
+        unsafe { sf.ty.assign(sf.ptr, filter.as_ptr().cast()) };
+    }
+    let Some((_, outs)) = rt::call_outs(
+        &ts,
+        "GetTargetParts",
+        &[A::H(player), A::P(qs.as_mut_ptr().cast_const().cast())],
+        1,
+    ) else {
+        return;
+    };
+    let Some(parts) = outs.first() else { return };
+    for part in r::items(&Val::of(parts)).into_iter().take(12) {
+        let comp = rt::static_call("TS_TargetPartInfo", "GetComponent", &[A::P(part.ptr.cast_const())])
+            .map(|o| Val::of(&o).handle())
+            .unwrap_or_else(Handle::null);
+        let ent = r::o(&comp, "GetEntity", &[]);
+        if ent.is_null() || !r::is_a(&ent, "NPCPuppet") || r::b(&ent, "IsDead", &[]) {
+            continue;
+        }
+        if let Ok(p) = crate::mechanics::belt::m::<[f32; 4]>(&ent, "GetWorldPosition", &[]) {
+            out.push([p[0], p[1], p[2]]);
+        }
+    }
+}
+
+fn classify_active_weapon(weapon: &Handle) -> (bool, bool, bool, bool, bool) {
     if weapon.is_null() {
-        return (false, false, false);
+        return (false, false, false, false, false);
     }
     let id = r::id16(weapon, "GetItemID", &[]);
     let mantis_ty = r::ev("gamedataItemType", "Cyb_MantisBlades");
     let katana_ty = r::ev("gamedataItemType", "Wea_Katana");
+    let knife_ty = r::ev("gamedataItemType", "Wea_Knife");
+    let short_blade_ty = r::ev("gamedataItemType", "Wea_ShortBlade");
+    let fists_ty = r::ev("gamedataItemType", "Wea_Fists");
     let is_mantis = rt::static_call("WeaponObject", "IsOfType", &[id.a(), A::N(mantis_ty)])
         .is_some_and(|o| Val::of(&o).bool());
     let is_katana = !is_mantis
         && rt::static_call("WeaponObject", "IsOfType", &[id.a(), A::N(katana_ty)])
             .is_some_and(|o| Val::of(&o).bool());
+    let is_knife = !is_mantis
+        && !is_katana
+        && (rt::static_call("WeaponObject", "IsOfType", &[id.a(), A::N(knife_ty)])
+            .is_some_and(|o| Val::of(&o).bool())
+            || (short_blade_ty >= 0.0
+                && rt::static_call("WeaponObject", "IsOfType", &[id.a(), A::N(short_blade_ty)])
+                    .is_some_and(|o| Val::of(&o).bool())));
+    let is_fists = !is_mantis
+        && !is_katana
+        && !is_knife
+        && rt::static_call("WeaponObject", "IsOfType", &[id.a(), A::N(fists_ty)])
+            .is_some_and(|o| Val::of(&o).bool());
     let rec = crate::mechanics::belt::record_name(id.tdbid()).unwrap_or_default();
     let heat_exempt = rec.contains("Thermal") || rec.contains("Errata");
-    (is_mantis, is_katana, heat_exempt)
+    (is_mantis, is_katana, is_knife, is_fists, heat_exempt)
 }
 
 fn read_katana_segment(weapon: &Handle, snap: &HandWorldSnapshot, side: usize) -> Option<([f32; 3], [f32; 3])> {
@@ -1150,10 +1496,11 @@ pub(in crate::mechanics) fn dev_cmd(args: &str) -> String {
             with_state(|st| {
                 let (mp, mb, bd, cg) = parry::stats();
                 format!(
-                    "enabled={} deploy=({:.2},{:.2}) hybrid(installed={},open={},prog={:.2},strikes={}) mode={:?} heat=({:.2},{:.2}) blood=({:.2},{:.2}) parry(m={},blk={},bul={},xg={}) scratches={} tires={} clashes={} chiburi={} drips={} quenches={} corpseDism={} backflips={} dives={}",
+                    "enabled={} deploy=({:.2},{:.2},inst={}) hybrid(installed={},open={},prog={:.2},strikes={}) mode={:?} heat=({:.2},{:.2}) blood=({:.2},{:.2}) parry(m={},blk={},bul={},xg={}) scratches={} tires={} clashes={} chiburi={} drips={} quenches={} corpseDism={} climbs={} backflips={} dives={} katana({})",
                     CFG.enabled.load(Ordering::Relaxed),
                     st.deploy.progress(0),
                     st.deploy.progress(1),
+                    st.deploy.has_mantis_installed(),
                     st.hybrid.has_mantis_installed,
                     st.hybrid.open,
                     st.hybrid.progress,
@@ -1171,8 +1518,10 @@ pub(in crate::mechanics) fn dev_cmd(args: &str) -> String {
                     st.effects.drip_count,
                     st.effects.quench_count,
                     st.effects.corpse_dismember_count,
+                    st.traversal.climb_count,
                     st.traversal.backflip_count,
                     st.traversal.dive_count,
+                    st.katana.summary(),
                 )
             })
         }

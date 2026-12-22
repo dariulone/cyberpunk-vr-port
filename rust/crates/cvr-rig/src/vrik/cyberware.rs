@@ -4,6 +4,7 @@
 //! names; cvr::cyberware's functions are exported as cvr_cyberware_* and forwarded by src/Anim/CharacterRigRust.cpp.
 use super::env::*;
 use super::gestures::{cvr_gestures_apply, cvr_gestures_owns_hand, now_ms};
+use super::mantis_playback;
 use super::rig::*;
 use super::*;
 use crate::data::{MantisDeploymentBone, MANTIS_DEPLOYMENT, MANTIS_DEPLOYMENT_REFERENCE_LENGTH, MANTIS_DEPLOYMENT_WRIST_ANCHOR};
@@ -165,51 +166,18 @@ static mut MUSCLE_REFERENCE_SCALE: [[f32; 3]; N_MUSCLE] = [[0.0; 3]; N_MUSCLE];
 static SELECTED_KIND: AtomicI32 = AtomicI32::new(0);
 static SELECTED_STAMP: AtomicU64 = AtomicU64::new(0);
 static RAW_GRIP: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-/// Blade Protocol native per-hand Mantis deployment override (`0.0` stowed .. `1.0` open; `NaN` = default full open).
-static MANTIS_DEPLOY_OVERRIDE: [AtomicU32; 2] = [
-    AtomicU32::new(f32::NAN.to_bits()),
-    AtomicU32::new(f32::NAN.to_bits()),
-];
-/// Blade Protocol native dynamic blade articulation angles (radians: pitch/flex around hinge + lateral yaw flex).
-static MANTIS_DYN_PITCH: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-static MANTIS_DYN_YAW: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
-/// Set per-hand Mantis deployment (`0.0..=1.0`, or `< 0.0` / `NaN` to release back to default `1.0`).
-pub fn set_mantis_deploy(side: usize, t: f32) {
-    if side >= 2 {
-        return;
-    }
-    let val = if t.is_finite() && t >= 0.0 { clamp(t, 0.0, 1.0) } else { f32::NAN };
-    MANTIS_DEPLOY_OVERRIDE[side].store(val.to_bits(), Ordering::Relaxed);
-}
-
-/// Current per-hand Mantis deployment fraction (`0.0..=1.0`; returns `1.0` when no override is active).
+/// Current per-hand Mantis deployment fraction (`0.0..=1.0`; returns `1.0` when no playback command is active).
 pub fn mantis_deploy(side: usize) -> f32 {
     if side >= 2 {
         return 1.0;
     }
-    let v = f32::from_bits(MANTIS_DEPLOY_OVERRIDE[side].load(Ordering::Relaxed));
-    if v.is_finite() { clamp(v, 0.0, 1.0) } else { 1.0 }
+    mantis_playback::snapshot_command(unsafe { now_ms() }).map_or(1.0, |b| b[side].extension)
 }
 
-/// Set per-hand dynamic Mantis blade hinge flex angles (radians, clamped to safe anatomical/mechanical bounds).
-pub fn set_mantis_dynamic(side: usize, pitch_rad: f32, yaw_rad: f32) {
-    if side >= 2 {
-        return;
-    }
-    let p = if pitch_rad.is_finite() { clamp(pitch_rad, -0.35, 0.35) } else { 0.0 };
-    let y = if yaw_rad.is_finite() { clamp(yaw_rad, -0.25, 0.25) } else { 0.0 };
-    MANTIS_DYN_PITCH[side].store(p.to_bits(), Ordering::Relaxed);
-    MANTIS_DYN_YAW[side].store(y.to_bits(), Ordering::Relaxed);
-}
-
-/// Clear all Blade Protocol Mantis rig overrides (restores default full open, zero dynamic flex).
+/// Clear all Blade Protocol Mantis playback & articulation overrides.
 pub fn reset_mantis_overrides() {
-    for side in 0..2 {
-        MANTIS_DEPLOY_OVERRIDE[side].store(f32::NAN.to_bits(), Ordering::Relaxed);
-        MANTIS_DYN_PITCH[side].store(0, Ordering::Relaxed);
-        MANTIS_DYN_YAW[side].store(0, Ordering::Relaxed);
-    }
+    mantis_playback::reset_all();
 }
 // configure scratch (static rather than stack: VRIK_MAX_BONES entries)
 static mut RP: [[f32; 3]; MAX_BONES] = [[0.0; 3]; MAX_BONES];
@@ -564,10 +532,11 @@ unsafe fn apply_launcher_wrist(buffer: *mut u8) {
     VRIK_ComputeFK(buffer, VRIK_FKCount());
 }
 
-/// The mantis assembly mounted round the tracked wrist socket, its native shape kept.
-unsafe fn apply_mantis_pose(buffer: *mut u8) {
+/// The mantis assembly mounted round the tracked wrist socket, with Blade Protocol VR 1-to-1 playback
+/// (`mantis_playback::apply_pose`) applied right before the FK recompute.
+unsafe fn apply_mantis_pose(buffer: *mut u8, now: u64) -> Option<[mantis_playback::Blade; 2]> {
     if buffer.is_null() || !VRIK_UsesNativeCyberware() || g_VRCyberwareFamily != 2 || g_VRBind != 4 {
-        return;
+        return None;
     }
     let count = VRIK_FKCount();
     VRIK_ComputeFK(buffer, count);
@@ -606,15 +575,6 @@ unsafe fn apply_mantis_pose(buffer: *mut u8) {
         }
         tracked_wrist[side] = true;
     }
-    let deploy_t = [mantis_deploy(0), mantis_deploy(1)];
-    let dyn_pitch = [
-        f32::from_bits(MANTIS_DYN_PITCH[0].load(Ordering::Relaxed)),
-        f32::from_bits(MANTIS_DYN_PITCH[1].load(Ordering::Relaxed)),
-    ];
-    let dyn_yaw = [
-        f32::from_bits(MANTIS_DYN_YAW[0].load(Ordering::Relaxed)),
-        f32::from_bits(MANTIS_DYN_YAW[1].load(Ordering::Relaxed)),
-    ];
     for (i, pose) in MANTIS_DEPLOYMENT.iter().enumerate() {
         let bone = DEPLOYMENT_INDICES[i];
         if !valid(bone) {
@@ -626,73 +586,34 @@ unsafe fn apply_mantis_pose(buffer: *mut u8) {
         if !mounted[side] || !valid(parent) {
             continue;
         }
-        let t = deploy_t[side];
-        let is_blade_tip_chain = pose.name.contains("blade02")
-            || pose.name.contains("blade03")
-            || pose.name.contains("blade04")
-            || pose.name.contains("blade05")
-            || pose.name.contains("bladePiston");
-        let is_blade_mech = is_blade_tip_chain
-            || pose.name.contains("blade01")
-            || pose.name.contains("bladeHinge")
-            || pose.name.contains("bladeLeftRealSkinn")
-            || pose.name.contains("bladeRightRealSkinn");
-        let mut local_p = pose.position;
-        let mut local_r = pose.rotation;
-        // Per-hand smooth fold/unfold interpolation when Blade Protocol stows or deploys a single arm.
-        if t < 0.999 && is_blade_mech {
-            let u = t * t * (3.0 - 2.0 * t);
-            let fold = 1.0 - u;
-            let pivot = [if side == 0 { -0.015 } else { 0.015 }, -0.04, 0.025];
-            let fold_rad = -fold * 1.92; // fold 110 deg backward onto dorsal forearm cuff
-            let q_fold = [sin(fold_rad * 0.5), 0.0, 0.0, cos(fold_rad * 0.5)];
-            let rel = [local_p[0] - pivot[0], local_p[1] - pivot[1], local_p[2] - pivot[2]];
-            let rot_rel = quat_rotate_vec(&q_fold, &rel);
-            local_p = [
-                pivot[0] + rot_rel[0],
-                pivot[1] + rot_rel[1] - fold * 0.145,
-                pivot[2] + rot_rel[2] - fold * 0.125,
-            ];
-            local_r = quat_mul(&q_fold, &local_r);
-            quat_norm(&mut local_r);
-        }
-        // Dynamic wrist-inertia articulated blade flex when blade is deployed (`t > 0.65`).
-        if t > 0.65 && is_blade_tip_chain {
-            let weight = clamp((t - 0.65) / 0.35, 0.0, 1.0);
-            let dp = dyn_pitch[side] * weight;
-            let dy = dyn_yaw[side] * weight;
-            if dp.abs() + dy.abs() > 1e-4 {
-                let hinge = [if side == 0 { -0.020 } else { 0.020 }, -0.118, 0.146];
-                let qp = [sin(dp * 0.5), 0.0, 0.0, cos(dp * 0.5)];
-                let qy = [0.0, 0.0, sin(dy * 0.5), cos(dy * 0.5)];
-                let mut qd = quat_mul(&qy, &qp);
-                quat_norm(&mut qd);
-                let rel = [local_p[0] - hinge[0], local_p[1] - hinge[1], local_p[2] - hinge[2]];
-                let rot_rel = quat_rotate_vec(&qd, &rel);
-                local_p = [hinge[0] + rot_rel[0], hinge[1] + rot_rel[1], hinge[2] + rot_rel[2]];
-                local_r = quat_mul(&qd, &local_r);
-                quat_norm(&mut local_r);
-            }
-        }
-        let mut pos = quat_rotate_vec(&mounts[side], &local_p);
+        let mut pos = quat_rotate_vec(&mounts[side], &pose.position);
         for k in 0..3 {
             pos[k] = mount_origin[side][k] + pos[k] * DEPLOYMENT_SCALE[side];
         }
-        let mut rotation = quat_mul(&mounts[side], &local_r);
+        let mut rotation = quat_mul(&mounts[side], &pose.rotation);
         quat_norm(&mut rotation);
         model_position(buffer, bone, &pos);
         write_local_rot(buffer, bone, &g_fkRot[parent as usize], &rotation);
-        // Tuck blade & open housing cleanly inside closed forearm sleeve below t < 0.14 so zero mechanism pokes out.
-        if is_blade_mech {
-            let s_val = if t < 0.14 { (t / 0.14).max(0.001) } else { 1.0 };
-            let b12 = bone12(buffer, bone);
-            (*b12)[8] = s_val;
-            (*b12)[9] = s_val;
-            (*b12)[10] = s_val;
-        }
         // Profile order is parent-before-child: keep FK current for each dependent joint.
         g_fkPos[bone as usize] = pos;
         g_fkRot[bone as usize] = rotation;
+    }
+    // Exact `pco::MantisFkCall` hook point: run real CDPR EQUIP/UNEQUIP playback & BladeSpring articulation.
+    let mut applied_blades = None;
+    if let Some(blades) = mantis_playback::snapshot_command(now) {
+        let bone_count = (count.max(0) as usize).min(MAX_BONES);
+        if bone_count > 0 {
+            let bones = core::slice::from_raw_parts_mut(buffer as *mut mantis_playback::Bone, bone_count);
+            if mantis_playback::apply_pose(
+                bones,
+                &DEPLOYMENT_INDICES,
+                &g_VRBoneParent[..bone_count],
+                &blades,
+                DEPLOYMENT_SCALE,
+            ) {
+                applied_blades = Some(blades);
+            }
+        }
     }
     VRIK_ComputeFK(buffer, count);
     for side in 0..2 {
@@ -709,6 +630,7 @@ unsafe fn apply_mantis_pose(buffer: *mut u8) {
         write_local_rot(buffer, s.wrist, &g_fkRot[parent as usize], &wrist_rotation[side]);
         VRIK_ComputeFK(buffer, count);
     }
+    applied_blades
 }
 
 /// An attack's muscle curves (sampled from the native attacks), played over a pulse.
@@ -800,17 +722,64 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
     if buffer.is_null() || !VRIK_UsesNativeCyberware() || g_VRBind != 4 {
         return;
     }
+    let now = now_ms();
     cvr_gestures_apply(buffer);
-    if g_VRCyberwareFamily == 2 {
-        apply_mantis_pose(buffer);
+    let applied_blades = if g_VRCyberwareFamily == 2 {
+        apply_mantis_pose(buffer, now)
     } else {
         VRIK_ComputeFK(buffer, VRIK_FKCount());
-    }
+        None
+    };
     apply_launcher_wrist(buffer);
     apply_skin_fingers(buffer, VRIK_FKCount());
     apply_muscles(buffer);
     if g_VRCyberwareFamily == 2 {
-        VRIK_ComputeFK(buffer, VRIK_FKCount());
+        let fk_count = VRIK_FKCount();
+        VRIK_ComputeFK(buffer, fk_count);
+        // Exact `pco::FinalMantisFkCall` calibration & visual pose sampling (`plugin.cpp:186-233`).
+        for side in 0..2usize {
+            let base_idx = side * mantis_playback::ARM_JOINT_COUNT;
+            let susp_idx = DEPLOYMENT_INDICES[base_idx];
+            let blade3_idx = DEPLOYMENT_INDICES[base_idx + mantis_playback::EDGE_CARRIER];
+            if susp_idx < 0 || susp_idx >= fk_count || blade3_idx < 0 || blade3_idx >= fk_count {
+                continue;
+            }
+            let forearm_idx = g_VRBoneParent[susp_idx as usize] as i32;
+            if forearm_idx < 0 || forearm_idx >= fk_count {
+                continue;
+            }
+            let fa = g_fkPos[forearm_idx as usize];
+            let mut upper_arm_idx = g_VRBoneParent[forearm_idx as usize] as i32;
+            for _ in 0..6 {
+                if upper_arm_idx < 0 || upper_arm_idx >= fk_count {
+                    break;
+                }
+                let cand = g_fkPos[upper_arm_idx as usize];
+                let d = sub3(&cand, &fa);
+                if sqrt(dot3(&d, &d)) >= 0.16 {
+                    break;
+                }
+                upper_arm_idx = g_VRBoneParent[upper_arm_idx as usize] as i32;
+            }
+            let sh = if upper_arm_idx >= 0 && upper_arm_idx < fk_count {
+                g_fkPos[upper_arm_idx as usize]
+            } else {
+                [f32::NAN, 0.0, 0.0]
+            };
+            let fully_open = applied_blades.map_or(true, |b| b[side].extension == 1.0);
+            let motion = applied_blades.map(|b| b[side].motion);
+            mantis_playback::publish_forearm_calibration_and_visual(
+                side,
+                sh,
+                fa,
+                g_fkPos[blade3_idx as usize],
+                g_fkRot[blade3_idx as usize],
+                DEPLOYMENT_SCALE[side],
+                fully_open,
+                motion,
+                now,
+            );
+        }
     }
     let mut world_pos = [0.0f32; 3];
     let mut world_rot = [0.0f32; 4];
@@ -820,7 +789,6 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
     }
     let origin = v3(world_pos[0], world_pos[1], world_pos[2]);
     let inverse = quat_conj(&world_rot);
-    let now = now_ms();
     let epoch = g_VrikFrameEpoch.load(Ordering::Relaxed);
     let advance = epoch != WIRE_EPOCH;
     let dt = if WIRE_STAMP != 0 && now >= WIRE_STAMP { (now - WIRE_STAMP) as f32 * 0.001 } else { 0.0 };
@@ -955,8 +923,10 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
                 }
             }
             if valid(s.blade_joint) && valid(tip) {
-                output.deployment[side] = mantis_deploy(side);
-                output.count[side] = 2;
+                let ext = applied_blades.map_or(1.0, |b| b[side].extension);
+                output.deployment[side] = ext;
+                // Exact `pco::filterContacts` (`playback.hpp:454-459`): block stray hits unless fully extended.
+                output.count[side] = if ext >= 1.0 { 2 } else { 0 };
                 output.points[side][0] = world(s.blade_joint);
                 output.points[side][1] = world(tip);
             }
@@ -982,6 +952,9 @@ pub unsafe extern "C" fn VRIK_ApplyCyberwarePose(buffer: *mut u8, tracks: *mut f
     VRIK_ApplyWireTracks(tracks, trackCount);
     if g_VRCyberwareFamily == 3 {
         VRIK_ComputeFK(buffer, VRIK_FKCount());
+    }
+    if g_VRCyberwareFamily == 2 {
+        mantis_playback::note_published_blades(applied_blades.as_ref(), now);
     }
     let _lock = FRAME_MUTEX.lock();
     FRAME = output;

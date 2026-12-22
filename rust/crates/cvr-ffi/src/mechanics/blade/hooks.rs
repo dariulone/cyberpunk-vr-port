@@ -377,8 +377,16 @@ fn reaction_type(call: &mut Call) {
         let _g = lock();
         severity_cap(&hit, &npc)
     };
-    if !npc.is_null() && pierce::is_npc_pierced(eid(&npc)) {
-        cap = 0;
+    if !npc.is_null() {
+        let tid = eid(&npc);
+        if pierce::is_npc_pierced(tid) {
+            cap = 0;
+        } else if crate::mechanics::blade_protocol::CFG.enabled.load(core::sync::atomic::Ordering::Relaxed)
+            && crate::mechanics::blade_protocol::posture::is_low_posture(&npc)
+        {
+            crate::mechanics::blade_protocol::posture::hold_posture(tid, 0.90);
+            cap = 0;
+        }
     }
     let alive = rt::field(&hrc, "m_isAlive").is_some_and(|v| v.bool());
     if cap < 0 || !alive {
@@ -424,7 +432,9 @@ fn npc_hold_off(call: &mut Call) {
 fn npc_detach(call: &mut Call) {
     let _g = lock();
     let npc = call.this();
-    pierce::on_npc_detached(eid(&npc));
+    let tid = eid(&npc);
+    pierce::on_npc_detached(tid);
+    crate::mechanics::blade_protocol::posture::clear_npc(tid);
     hold::npc_detached(&npc);
 }
 /// WeaponObject.OnDetach (before): the receipt's contact released.

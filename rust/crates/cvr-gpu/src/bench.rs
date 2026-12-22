@@ -63,7 +63,7 @@ fn bytes_per_texel(format: DXGI_FORMAT) -> u32 {
 }
 
 /// Process-wide serialization for WARP D3D12 device creation/teardown (`d3d10warp.dll` crashes on concurrent teardown).
-pub(crate) static WARP_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub static WARP_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Bench {
     /// A WARP device, its queue and list, and a shader-visible heap of 64 descriptors.

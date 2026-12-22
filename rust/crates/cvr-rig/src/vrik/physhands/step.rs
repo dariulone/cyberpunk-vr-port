@@ -516,7 +516,8 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
         }
         WORLD_WAS[side] = on_world[side];
         let two_hand = two_hand_active();
-        let script_owned = super::body::placed_by_script(side) || super::body::holster_grip_active(side);
+        let blade_trav = crate::vrik::roomscale_move::blade_traversal_active();
+        let script_owned = super::body::placed_by_script(side) || super::body::holster_grip_active(side) || blade_trav;
         let climb_blocked = two_hand || script_owned || super::body::holster_near(side);
         let press_fresh = !climb_blocked && grip && !grip_spent[side] && tick.wrapping_sub(GRIP_PRESS_AT[side]) < 600;
         let caught = !climb_blocked && grip && !grip_spent[side] && !weapon_equipped() && on_world[side] && CATCHABLE[side] && tick - WORLD_FROM[side] < 150 && GRIP_PRESS_AT[side] + 150 < WORLD_FROM[side];
@@ -597,7 +598,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
             }
             to.q = climb_turn[side];
         }
-        let edge_drive = tick >= PUT_UNTIL && !climb_on[side] && !grab_on[side] && holding & (1 << side) == 0 && super::blade::blade_edge_target(side, sc, &body_now, s.teleport * 0.5, &mut to);
+        let edge_drive = tick >= PUT_UNTIL && !blade_trav && !climb_on[side] && !grab_on[side] && holding & (1 << side) == 0 && super::blade::blade_edge_target(side, sc, &body_now, s.teleport * 0.5, &mut to);
         if edge_drive != HAD_EDGE_DRIVE[side] {
             sent_valid[side] = false;
             HAD_EDGE_DRIVE[side] = edge_drive;

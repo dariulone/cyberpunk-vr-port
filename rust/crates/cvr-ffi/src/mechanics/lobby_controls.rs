@@ -154,7 +154,6 @@ fn binding_text(t: &J, entry: &Entry) -> (String, Option<String>) {
 
 /// The Controls page: every section, a header and its rows -- the glyphs on the left, what it does and a word on it.
 fn page_rows(t: &J) -> Vec<Row> {
-    let full_width = t.get("fullWidth").and_then(J::as_bool) == Some(true);
     let mut rows = Vec::new();
     for sec in SECTIONS {
         rows.push(Row { header: true, ..Row::new(&format!("h_{}", sec.title), &section_title(t, sec)) });
@@ -167,9 +166,8 @@ fn page_rows(t: &J) -> Vec<Row> {
                 let tw = w - sw - 60.0;
                 ink::text(c, sw + 40.0, 12.0, tw, h * 0.5, &label, ink::fit(&label, tw, 72.0, 48.0), p.text, "left", false, None);
                 if let Some(hint) = &hint {
-                    // ink::fit estimates Latin characters at 0.55 em: a full em for CJK hints.
-                    let fit_width = if full_width { tw * 0.55 } else { tw };
-                    ink::text(c, sw + 40.0, h * 0.5, tw, h * 0.42, hint, ink::fit(hint, fit_width, 50.0, 26.0), p.dim, "left", true, None);
+                    // ink::fit accounts for fullwidth CJK glyphs directly via menu_ink::display_units.
+                    ink::text(c, sw + 40.0, h * 0.5, tw, h * 0.42, hint, ink::fit(hint, tw, 50.0, 26.0), p.dim, "left", true, None);
                 }
                 ink::rect(c, 0.0, h - 3.0, w, 3.0, p.line, 1.0);
             };

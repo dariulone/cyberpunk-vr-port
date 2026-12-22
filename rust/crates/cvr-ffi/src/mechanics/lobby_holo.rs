@@ -993,11 +993,16 @@ fn update_tip(p: &Panel) {
         return;
     }
     let flat: String = tip.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut lines = super::menu_settings::wrap(&flat, p.tip_max_chars.max(24));
+    let max_c = p.tip_max_chars.max(24);
+    let mut lines = super::menu_settings::wrap(&flat, max_c);
     if lines.len() > 2 {
         lines.truncate(2);
         if let Some(last) = lines.last_mut() {
-            last.push_str(" …");
+            if super::menu_ink::display_units(last) + 2 > max_c {
+                *last = super::menu_ink::clip(last, max_c);
+            } else {
+                last.push('…');
+            }
         }
     }
     ink::set_text(&p.tip_text, &lines.join("\n"));

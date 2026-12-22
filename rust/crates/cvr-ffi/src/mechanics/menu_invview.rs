@@ -29,12 +29,20 @@ pub(super) fn spawn_external(m: &Menu, parent: &Handle, path: &str, library: &st
     rt::obj(&ctrl, "SpawnFromExternal", &[A::H(parent), A::P((&rr as *const u64).cast()), A::Name(cname(library))])
 }
 
+const PREVIEW_WIDGET: &str = "base\\gameplay\\gui\\fullscreen\\inventory\\inventory_screen.inkwidget";
+
+/// Kick off async loading of `inventory_screen.inkwidget` so standalone (no-Codeware) character preview is ready immediately.
+pub(super) fn preview_prefetch() {
+    let _ = super::menu_tooltip::prepare_path(PREVIEW_WIDGET);
+}
+
 // ---------------------------------------------------------------- the preview
 #[derive(Default)]
 pub(super) struct Preview {
     puppet: Handle,
     at: Option<f64>,
     pub dirty: bool,
+    loading: bool,
     source: Handle,
     source_parent: Handle,
 }
@@ -87,18 +95,31 @@ fn weapon(puppet: &Handle, id: Option<Id16>, refresh: bool) {
     rt::call(&ts, "AddItemToSlot", &[A::H(puppet), A::Name(slot), preview.a()]);
     rt::static_call("gameuiInGameMenuGameController", "SetAnimWrapperBasedOnItemFriendlyName", &[A::H(puppet), preview.a(), A::N(1.0)]);
 }
-pub(super) fn preview_update(m: &mut Menu) {
-    if !m.gp.inv.model || m.gp.inv.preview.puppet.is_null() {
-        return;
+pub(super) fn preview_update(m: &mut Menu) -> bool {
+    if !m.gp.inv.model {
+        m.gp.inv.preview.loading = false;
+        return false;
+    }
+    if m.gp.inv.preview.loading {
+        // Standalone (no-Codeware) previewPanel library is loading asynchronously; redraw as soon as it finishes.
+        if super::menu_tooltip::prepare_path(PREVIEW_WIDGET) == 0 {
+            return false;
+        }
+        m.gp.inv.preview.loading = false;
+        return true;
+    }
+    if m.gp.inv.preview.puppet.is_null() {
+        return false;
     }
     let pv = &mut m.gp.inv.preview;
     if m.time - pv.at.unwrap_or(0.0) < 0.2 && !pv.dirty {
-        return;
+        return false;
     }
     pv.at = Some(m.time);
     let slot = m.gp.inv.s.weapon_slot;
     weapon(&pv.puppet.clone(), equip_slot("Weapon", slot), pv.dirty);
     m.gp.inv.preview.dirty = false;
+    false
 }
 fn female() -> bool {
     id(&player(), "GetResolvedGenderName", &[]) == cname("Female")
@@ -131,8 +152,41 @@ pub(super) fn preview_show(m: &mut Menu, parent: &Handle, x: f64, y: f64, w: f64
     if puppet.is_null() {
         return static_figure(parent, x, y, w, h, area);
     }
-    if m.gp.inv.preview.puppet.instance != puppet.instance {
+    if !m.gp.inv.preview.puppet.is_null() && m.gp.inv.preview.puppet.instance != puppet.instance {
         preview_release(m);
+    }
+    if m.gp.inv.preview.source.is_null() {
+        let col = m.layer_col.clone();
+        // `menu.inkwidget` (gameuiInGameMenuGameController) declares no externalLibraries, so without Codeware stock
+        // SpawnFromExternal returns null unless `menu_tooltip` loads `inventory_screen.inkwidget` and declares it on
+        // the owner library first. While async load is in flight (0), show the static figure and redraw once ready.
+        let source = match super::menu_tooltip::prepare_path(PREVIEW_WIDGET) {
+            0 => {
+                m.gp.inv.preview.loading = true;
+                return static_figure(parent, x, y, w, h, area);
+            }
+            1 => {
+                m.gp.inv.preview.loading = false;
+                super::menu_tooltip::spawn(&ctrl, &col, PREVIEW_WIDGET, cname("previewPanel"))
+            }
+            _ => {
+                m.gp.inv.preview.loading = false;
+                spawn_external(m, &col, PREVIEW_WIDGET, "previewPanel")
+            }
+        };
+        if source.is_null() {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                cvr_host::log!("[VRMenu] character previewPanel did not spawn; falling back to static figure (from Rust)\n");
+            });
+            preview_release(m);
+            return static_figure(parent, x, y, w, h, area);
+        }
+        ink::opacity(&source, 0.0);
+        ink::v2(&source, "SetScale", 0.001, 0.001);
+        (m.gp.inv.preview.source, m.gp.inv.preview.source_parent) = (source, col);
+    }
+    if m.gp.inv.preview.puppet.instance != puppet.instance {
         m.gp.inv.preview.puppet = puppet.clone();
         let anim = super::game_system("GetAnimationSystem");
         let eid = id16(&puppet, "GetEntityID", &[]);
@@ -141,17 +195,7 @@ pub(super) fn preview_show(m: &mut Menu, parent: &Handle, x: f64, y: f64, w: f64
         hset(&feature, "inventoryScreen", 1.0);
         rt::static_call("AnimationControllerComponent", "ApplyFeature", &[A::H(&puppet), A::Name(cname("Paperdoll")), A::H(&feature)]);
     }
-    if m.gp.inv.preview.source.is_null() {
-        let col = m.layer_col.clone();
-        let source = spawn_external(m, &col, "base\\gameplay\\gui\\fullscreen\\inventory\\inventory_screen.inkwidget", "previewPanel");
-        if source.is_null() {
-            return static_figure(parent, x, y, w, h, area);
-        }
-        ink::opacity(&source, 0.0);
-        ink::v2(&source, "SetScale", 0.001, 0.001);
-        (m.gp.inv.preview.source, m.gp.inv.preview.source_parent) = (source, col);
-    }
-    preview_update(m);
+    let _ = preview_update(m);
     let uv = match area {
         Some("Head" | "Face") => [0.34, 0.08, 0.64, 0.525],
         Some("OuterChest" | "InnerChest") => [0.27, 0.10, 0.80, 0.72],
@@ -258,23 +302,9 @@ fn report(ui: &Handle, why: &str) {
     seen.push(key);
     cvr_host::log!("[VRMenu] the game tooltip for {name} did not show ({why}); the menu's card stands in (from Rust)\n");
 }
-/// Lines of at most `chars` characters (not bytes), paragraphs kept, trailing empty lines dropped.
+/// Lines of at most `chars` Latin-column display units (CJK/Japanese aware), paragraphs kept, trailing empty lines dropped.
 fn wrap(text: &str, chars: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for para in text.replace('\r', "").split('\n') {
-        let mut line = String::new();
-        for word in para.split_whitespace() {
-            if line.is_empty() {
-                line = word.to_string();
-            } else if line.chars().count() + 1 + word.chars().count() <= chars {
-                line.push(' ');
-                line.push_str(word);
-            } else {
-                lines.push(std::mem::replace(&mut line, word.to_string()));
-            }
-        }
-        lines.push(line);
-    }
+    let mut lines = k::wrap_text(text, chars, true);
     while lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
     }

@@ -36,6 +36,7 @@ ACCESSORS = {
     'arg_bool': ('a Bool', lambda k, n, s: n == 'Bool'),
     'set_arg_bool': ('a Bool (written)', lambda k, n, s: n == 'Bool'),
     'arg_number': ('a number', lambda k, n, s: n in ('Int32', 'Uint32', 'Float', 'Int64')),
+    'arg_enum': ('an enum', lambda k, n, s: k == KIND_ENUM),
     'set_arg_float': ('a Float (written)', lambda k, n, s: n == 'Float'),
     'arg_strings': ('an array of Strings', lambda k, n, s: k == KIND_ARRAY and 'String' in n),
     'arg_variant_handle': ('a Variant', lambda k, n, s: n == 'Variant'),

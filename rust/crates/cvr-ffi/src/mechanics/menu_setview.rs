@@ -664,7 +664,7 @@ fn draw_head(m: &mut Menu, lead: &[Item]) {
 
     for (idx, f) in lead.iter().rev().enumerate() {
         let label = k::upper(&f.label);
-        let bw = (label.chars().count() as f64 * HEAD_FS * 0.55).floor() + 48.0;
+        let bw = (k::display_units(&label) as f64 * HEAD_FS * 0.55).floor() + 48.0;
         let x = x1 - bw;
         let dim = has(f.flags, 16);
         let col = if dim { k::GREY } else { k::CYAN };
@@ -1094,7 +1094,13 @@ pub(super) fn hover(m: &mut Menu, hovered: &[BtnRef]) {
         let max_chars = chars_for(m.setv.w - 2.0 * PAD - 56.0, FS_INFO).min(94);
         let mut lines = sd::wrap(&flatten(body), max_chars);
         if lines.len() > 3 {
-            lines = vec![lines[0].clone(), lines[1].clone(), format!("{} …", lines[2])];
+            let mut third = lines[2].clone();
+            if k::display_units(&third) + 2 > max_chars {
+                third = k::clip(&third, max_chars);
+            } else {
+                third.push('…');
+            }
+            lines = vec![lines[0].clone(), lines[1].clone(), third];
         }
         ink::set_text(&m.setv.info, &lines.join("\n"));
         ink::tint(&m.setv.info, SOFT);

@@ -93,15 +93,17 @@ mod tests {
         let middle_tan = (up + down) * 0.5;
         let half_tan = (up - down) * 0.5;
         let expected_tan = 0.5 * ((-5.5f32).to_radians().tan() + middle_tan);
-        let expected_ndc = (expected_tan - middle_tan) / half_tan;
+        let expected_ndc = expected_tan / half_tan;
         assert!((windows[0] - expected_tan).abs() < 1e-5);
         assert!((windows[1] - expected_ndc).abs() < 1e-5);
         let deg = windows[0].atan().to_degrees();
         assert!(deg > -9.5 && deg < -9.1, "expected ~-9.3 deg on Quest 3, got {deg}");
-        // Verify 0.000 px agreement between 3D ray/panel projection and 2D HUD dot (50% baseline) + CanvasOffset:
+        // Verify 0.000 px agreement between 3D ray/panel projection and shifted 2D HUD dot (`shift_ink_camera`
+        // moves the unshifted canvas centre from H/2 to `(1 + middle_tan/half_tan) * H/2`, then CanvasOffset
+        // adds `-windows[1] * H/2`):
         let h = 3088.0f32;
         let y_ray = (1.0 - (windows[0] - middle_tan) / half_tan) * (h * 0.5);
-        let y_dot = h * 0.5 - windows[1] * (h * 0.5);
+        let y_dot = (1.0 + middle_tan / half_tan) * (h * 0.5) - windows[1] * (h * 0.5);
         assert!((y_ray - y_dot).abs() < 1e-3, "y_ray={y_ray} y_dot={y_dot}");
         assert!((y_ray / h - 0.472).abs() < 0.005, "expected ~47.2% from top, got {}", y_ray / h);
         assert_eq!(CyberpunkVR_GazeOnDisplayCentre.load(Ordering::Relaxed), 0);

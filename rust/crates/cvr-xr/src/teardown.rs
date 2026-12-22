@@ -119,6 +119,9 @@ pub unsafe extern "C" fn cvr_xr_destroy_session(t: *mut Teardown) {
         for h in [&crate::frame::SESSION, &crate::frame::LOCAL_SPACE, &crate::frame::VIEW_SPACE] {
             h.store(0, core::sync::atomic::Ordering::Release);
         }
+        // Destroy gaze_space and synchronize with any off-cycle eye_gaze::poll_latest_if_newer()
+        // BEFORE destroying view_space, which poll_latest_if_newer() passes as baseSpace to xrLocateSpace.
+        crate::eye_gaze::on_session_destroying();
         *crate::session::HAND_SPACES.lock().unwrap_or_else(|p| p.into_inner()) = ([0; 2], [0; 2]);
         if t.action_set != 0 {
             *crate::actions::ACTIONS.lock().unwrap_or_else(|p| p.into_inner()) = crate::actions::ActionSetup::NONE;
@@ -136,7 +139,6 @@ pub unsafe extern "C" fn cvr_xr_destroy_session(t: *mut Teardown) {
         space(&mut t.view_space);
         space(&mut t.local_space);
         space(&mut t.stage_space);
-        crate::eye_gaze::on_session_destroying();
         if t.session != 0 {
             cvr_cpp_xr_session_destroying();
             xrDestroySession(xr::Session::from_raw(t.session));

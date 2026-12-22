@@ -820,13 +820,14 @@ fn pause_time(on: bool) {
     let pl = player();
     let eid = if !pl.is_null() { rt::call(&pl, "GetEntityID", &[]) } else { None };
     let invuln = ev("gameGodModeType", "Invulnerable");
+    let tag = cname_registered(c"VRMap");
     if on {
         if !ts.is_null() {
-            rt::call(&ts, "SetTimeDilation", &[A::Name(cname("VRMap")), A::N(0.0)]);
+            rt::call(&ts, "SetTimeDilation", &[A::Name(tag), A::N(0.0)]);
         }
         if !god.is_null() {
             if let Some(id) = eid.as_ref() {
-                rt::call(&god, "AddGodMode", &[A::P(id.as_ptr().cast()), A::N(invuln), A::Name(cname("VRMap"))]);
+                rt::call(&god, "AddGodMode", &[A::P(id.as_ptr().cast()), A::N(invuln), A::Name(tag)]);
             }
         }
         if let Some(st) = shared_lock().as_mut() {
@@ -835,12 +836,12 @@ fn pause_time(on: bool) {
         cvr_host::log!("[VRMap] time paused (TimeDilation=0.0 + Invulnerable)\n");
     } else {
         if !ts.is_null() {
-            rt::call(&ts, "UnsetTimeDilation", &[A::Name(cname("VRMap"))]);
+            rt::call(&ts, "UnsetTimeDilation", &[A::Name(tag)]);
             rt::call(&ts, "UnsetTimeDilation", &[A::Name(cname("WorldMap"))]);
         }
         if !god.is_null() {
             if let Some(id) = eid.as_ref() {
-                rt::call(&god, "RemoveGodMode", &[A::P(id.as_ptr().cast()), A::N(invuln), A::Name(cname("VRMap"))]);
+                rt::call(&god, "RemoveGodMode", &[A::P(id.as_ptr().cast()), A::N(invuln), A::Name(tag)]);
                 rt::call(&god, "RemoveGodMode", &[A::P(id.as_ptr().cast()), A::N(invuln), A::Name(cname("WorldMap"))]);
             }
         }
@@ -987,12 +988,163 @@ fn sync_custom_cursor_world(ctrl: &Handle, mx: f64, my: f64) {
     }
 }
 
-fn track_or_waypoint(ctrl: &Handle, click_xy: Option<(f64, f64)>) {
+const MAPPIN_HIT_RADIUS: f64 = 96.0;
+
+fn can_quest_track(ctrl: &Handle, mc: &Handle) -> bool {
+    rt::call_typed(ctrl, "CanQuestTrackMappin", &["whandle:gameuiBaseWorldMapMappinController"], &[A::H(mc)])
+        .map(|o| Val::of(&o).bool())
+        .unwrap_or(false)
+}
+
+fn is_mappin_quest_tracked(ctrl: &Handle, mc: &Handle) -> bool {
+    // Note: vanilla worldMap.script's `IsMappinQuestTracked` omits `return` before
+    // `m_journalManager.IsEntryTracked(journalEntry)` and always returns false; check the
+    // native controller's `IsTracked()` and the live JournalManager tracked chain directly.
+    if b(mc, "IsTracked", &[]) {
+        return true;
+    }
+    let mp = o(mc, "GetMappin", &[]);
+    if mp.is_null() {
+        return false;
+    }
+    let je = o(ctrl, "GetMappinJournalEntry", &[A::H(&mp)]);
+    if je.is_null() {
+        return false;
+    }
+    let jm = jm();
+    let hash = n(&jm, "GetEntryHash", &[A::H(&je)]);
+    super::menu_gpdata::is_tracked_or_ancestor(&jm, hash)
+}
+
+fn manually_tracked_mappin_id() -> u64 {
+    let ms = super::game_system("GetMappinSystem");
+    if ms.is_null() {
+        return 0;
+    }
+    id(&ms, "GetManuallyTrackedMappinID", &[])
+}
+
+fn custom_position_mappin_id(ctrl: &Handle) -> u64 {
+    if ctrl.is_null() || !cvr_engine::game_build::supported() {
+        return 0;
+    }
+    // SAFETY: verified WorldMapMenuGameController::m_customPositionMappinID (NewMappinID / u64) at +0x3A8 on 2.5.
+    cvr_engine::code::read::<u64>((ctrl.instance as usize) + 0x3A8).unwrap_or(0)
+}
+
+fn has_visible_custom_pin(ctrl: &Handle) -> bool {
     if ctrl.is_null() {
+        return false;
+    }
+    let container = o(ctrl, "GetSpawnContainer", &[]);
+    if container.is_null() {
+        return false;
+    }
+    let count = (n(&container, "GetNumChildren", &[]) as usize).min(600);
+    for i in 0..count {
+        let w = o(&container, "GetWidgetByIndex", &[A::N(i as f64)]);
+        if w.is_null() || !b(&w, "IsVisible", &[]) {
+            continue;
+        }
+        let mc = o(&w, "GetController", &[]);
+        if !mc.is_null() && b(&mc, "IsCustomPositionTracked", &[]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_custom_or_manual_pin(ctrl: &Handle) -> bool {
+    if manually_tracked_mappin_id() != 0 || custom_position_mappin_id(ctrl) != 0 {
+        return true;
+    }
+    if !cvr_engine::game_build::supported() && !ctrl.is_null() {
+        return has_visible_custom_pin(ctrl);
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearResult {
+    WaypointCleared,
+    QuestUntracked,
+    NothingTracked,
+}
+
+/// Clear active tracking from the VR Map in two natural stages:
+/// 1) if a custom waypoint or manually tracked POI mappin is active, clear it (preserving any tracked quest);
+/// 2) otherwise, if a quest is tracked, untrack it via `JournalManager.UntrackEntry()`.
+fn clear_tracked_on_map(ctrl: &Handle) -> ClearResult {
+    if ctrl.is_null() {
+        return ClearResult::NothingTracked;
+    }
+    if b(ctrl, "IsDelamainTaxiEnabled", &[]) {
+        rt::call(ctrl, "UntrackDelamainTaxiMappin", &[]);
+        return ClearResult::WaypointCleared;
+    }
+    let sel = pf(ctrl, "selectedMappin").map(|v| v.handle()).unwrap_or_else(Handle::null);
+    if has_custom_or_manual_pin(ctrl) {
+        let sel_was_custom = !sel.is_null() && b(&sel, "IsCustomPositionTracked", &[]);
+        rt::call(ctrl, "UntrackCustomPositionMappin", &[]);
+        rt::call(ctrl, "UntrackMappin", &[]);
+        let ms = super::game_system("GetMappinSystem");
+        if !ms.is_null() {
+            rt::call(&ms, "UntrackMappin", &[]);
+        }
+        if sel_was_custom {
+            rt::call(ctrl, "SetSelectedMappin", &[A::H(&Handle::null())]);
+        } else if !sel.is_null() {
+            rt::call(ctrl, "UpdateSelectedMappinTooltip", &[]);
+        }
+        return ClearResult::WaypointCleared;
+    }
+    let jm = jm();
+    if !jm.is_null() && !o(&jm, "GetTrackedEntry", &[]).is_null() {
+        let _ = super::menu_gpdata::untrack();
+        rt::call(ctrl, "UpdateTrackedQuest", &[]);
+        if !sel.is_null() {
+            rt::call(ctrl, "UpdateSelectedMappinTooltip", &[]);
+        }
+        return ClearResult::QuestUntracked;
+    }
+    ClearResult::NothingTracked
+}
+
+fn track_or_waypoint(ctrl: &Handle, click_xy: Option<(f64, f64)>) {
+    if ctrl.is_null() || b(ctrl, "IsFastTravelEnabled", &[]) {
+        return;
+    }
+    if b(ctrl, "IsDelamainTaxiEnabled", &[]) {
+        rt::call(ctrl, "TryTrackQuestOrSetWaypoint", &[]);
         return;
     }
     let sel = pf(ctrl, "selectedMappin").map(|v| v.handle()).unwrap_or_else(Handle::null);
     if !sel.is_null() {
+        if b(&sel, "IsDelamainTaxiTracked", &[]) {
+            return;
+        }
+        let selectable = !b(&sel, "IsInCollection", &[]) || b(&sel, "IsCollection", &[]);
+        if selectable {
+            if can_quest_track(ctrl, &sel) && is_mappin_quest_tracked(ctrl, &sel) {
+                // Native TryTrackQuestOrSetWaypoint is a no-op on an already-tracked quest pin;
+                // toggle it off cleanly via JournalManager.UntrackEntry().
+                let _ = super::menu_gpdata::untrack();
+                rt::call(ctrl, "UpdateTrackedQuest", &[]);
+                rt::call(ctrl, "UpdateSelectedMappinTooltip", &[]);
+                return;
+            }
+            if !can_quest_track(ctrl, &sel) && !b(&sel, "IsCustomPositionTracked", &[]) && b(&sel, "IsPlayerTracked", &[]) {
+                // Vanilla worldMap.script requires IsDelamainTaxiTracked() alongside IsPlayerTracked(),
+                // preventing POI pin toggle-off; untrack the manually tracked mappin directly.
+                rt::call(ctrl, "UntrackMappin", &[]);
+                let ms = super::game_system("GetMappinSystem");
+                if !ms.is_null() {
+                    rt::call(&ms, "UntrackMappin", &[]);
+                }
+                rt::call(ctrl, "UpdateSelectedMappinTooltip", &[]);
+                return;
+            }
+        }
         rt::call(ctrl, "TryTrackQuestOrSetWaypoint", &[]);
     } else {
         if let Some((mx, my)) = click_xy {
@@ -1136,7 +1288,7 @@ fn hit_test_mappin(ctrl: &Handle, mx: f64, my: f64) -> Handle {
     }
     let count = (n(&container, "GetNumChildren", &[]) as usize).min(600);
     let mut best = Handle::null();
-    let mut best_d2 = 64.0 * 64.0;
+    let mut best_d2 = MAPPIN_HIT_RADIUS * MAPPIN_HIT_RADIUS;
     for i in 0..count {
         let w = o(&container, "GetWidgetByIndex", &[A::N(i as f64)]);
         if w.is_null() || !b(&w, "IsVisible", &[]) || !b(&w, "IsInteractive", &[]) {
@@ -1352,10 +1504,27 @@ fn bar_btn(
     *b.key.borrow_mut() = Some(key.to_string());
 }
 
+fn bar_btn_width(has_icon: bool, label: &str, min_w: f64) -> f64 {
+    let text_w = (k::display_units(label) as f64 * 15.0).ceil();
+    let pad = if has_icon { 76.0 } else { 32.0 };
+    min_w.max(text_w + pad)
+}
+
+fn bar_layout_xs(widths: &[f64], gap: f64, canvas_w: f64) -> Vec<f64> {
+    let total: f64 = widths.iter().sum::<f64>() + gap * widths.len().saturating_sub(1) as f64;
+    let mut x = ((canvas_w - total) * 0.5).max(16.0);
+    let mut xs = Vec::with_capacity(widths.len());
+    for &w in widths {
+        xs.push(x);
+        x += w + gap;
+    }
+    xs
+}
+
 fn hint_item_width(icons: &[&str], label: &str) -> f64 {
     let isz = 44.0;
     let icon_w = icons.len() as f64 * (isz + 6.0) + icons.len().saturating_sub(1) as f64 * 24.0;
-    let lw = (label.chars().count() as f64 * 17.0).clamp(105.0, 380.0);
+    let lw = (k::display_units(label) as f64 * 17.0).clamp(105.0, 380.0);
     icon_w + 4.0 + lw
 }
 
@@ -1370,7 +1539,7 @@ fn hint_item(host: &Handle, x: f64, y: f64, icons: &[&str], label: &str) -> f64 
         hud_icon(host, part, cx, y + 2.0, isz, k::CYAN);
         cx += isz + 6.0;
     }
-    let lw = (label.chars().count() as f64 * 17.0).clamp(105.0, 380.0);
+    let lw = (k::display_units(label) as f64 * 17.0).clamp(105.0, 380.0);
     k::text(host, cx + 4.0, y + 4.0, lw, 44.0, label, 30.0, k::TEXT, "left", false);
     cx + 4.0 + lw + 34.0
 }
@@ -1517,137 +1686,46 @@ pub(super) fn draw(m: &mut Menu, layer: &Handle, frame_pose: Option<(V3, V3, V3)
 
     let y_btn = 66.0;
     let h_btn = 60.0;
-    // First button: CLOSE; Y opens Journal (matching native map binding)
-    bar_btn(
-        m,
-        &bar,
-        554.0,
-        y_btn,
-        245.0,
-        h_btn,
-        Some("b"),
-        &loc::tr("ЗАКРЫТЬ", "CLOSE"),
-        "mapClose",
-        k::RED,
-        Rc::new(|m, _| super::menu_main::close(m)),
-    );
-    bar_btn(
-        m,
-        &bar,
-        813.0,
-        y_btn,
-        215.0,
-        h_btn,
-        Some("menu"),
-        &loc::tr("МЕНЮ", "MENU"),
-        "mapBack",
-        k::CYAN,
-        Rc::new(|m, _| super::menu_main::open_section(m, None, true)),
-    );
-    bar_btn(
-        m,
-        &bar,
-        1042.0,
-        y_btn,
-        240.0,
-        h_btn,
-        Some("y"),
-        &loc::tr("ЖУРНАЛ", "JOURNAL"),
-        "mapJournal",
-        k::CYAN,
-        Rc::new(|m, _| super::menu_main::open_section(m, Some("journal"), true)),
-    );
-    bar_btn(
-        m,
-        &bar,
-        1296.0,
-        y_btn,
-        220.0,
-        h_btn,
-        None,
-        &loc::tr("К ИГРОКУ", "PLAYER"),
-        "mapPlayer",
-        k::CYAN,
-        Rc::new(|_, _| jump_to_player(&embedded_ctrl())),
-    );
-    bar_btn(
-        m,
-        &bar,
-        1530.0,
-        y_btn,
-        84.0,
-        h_btn,
-        None,
-        "-",
-        "mapZoomOut",
-        k::CYAN,
-        Rc::new(|_, _| {
+    let amber = [1.0, 0.55, 0.22];
+    // First button: CLOSE; Y opens Journal (matching native map binding); UNTRACK sits right next to TRACK / PIN.
+    let specs: Vec<(Option<&str>, String, &str, [f64; 3], f64, Act)> = vec![
+        (Some("b"), loc::tr("ЗАКРЫТЬ", "CLOSE"), "mapClose", k::RED, 245.0, Rc::new(|m, _| super::menu_main::close(m))),
+        (Some("menu"), loc::tr("МЕНЮ", "MENU"), "mapBack", k::CYAN, 215.0, Rc::new(|m, _| super::menu_main::open_section(m, None, true))),
+        (Some("y"), loc::tr("ЖУРНАЛ", "JOURNAL"), "mapJournal", k::CYAN, 240.0, Rc::new(|m, _| super::menu_main::open_section(m, Some("journal"), true))),
+        (None, loc::tr("К ИГРОКУ", "PLAYER"), "mapPlayer", k::CYAN, 220.0, Rc::new(|_, _| jump_to_player(&embedded_ctrl()))),
+        (None, "-".into(), "mapZoomOut", k::CYAN, 84.0, Rc::new(|_, _| {
             let ctrl = embedded_ctrl();
             if rt::call(&ctrl, "ZoomWithMouse", &[A::B(false)]).is_none() {
                 preview_zoom(&ctrl, false, 1.5);
             }
-        }),
-    );
-    bar_btn(
-        m,
-        &bar,
-        1624.0,
-        y_btn,
-        84.0,
-        h_btn,
-        None,
-        "+",
-        "mapZoomIn",
-        k::CYAN,
-        Rc::new(|_, _| {
+        })),
+        (None, "+".into(), "mapZoomIn", k::CYAN, 84.0, Rc::new(|_, _| {
             let ctrl = embedded_ctrl();
             if rt::call(&ctrl, "ZoomWithMouse", &[A::B(true)]).is_none() {
                 preview_zoom(&ctrl, true, 1.5);
             }
-        }),
-    );
-    bar_btn(
-        m,
-        &bar,
-        1722.0,
-        y_btn,
-        210.0,
-        h_btn,
-        Some("x"),
-        "2D / 3D",
-        "mapCamMode",
-        k::CYAN,
-        Rc::new(|_, _| toggle_camera_mode(&embedded_ctrl())),
-    );
-    bar_btn(
-        m,
-        &bar,
-        1946.0,
-        y_btn,
-        315.0,
-        h_btn,
-        Some("a"),
-        &loc::tr("МЕТКА / ЦЕЛЬ", "TRACK / PIN"),
-        "mapTrack",
-        k::YELLOW,
-        Rc::new(|_, _| track_or_waypoint(&embedded_ctrl(), None)),
-    );
-    bar_btn(
-        m,
-        &bar,
-        2275.0,
-        y_btn,
-        370.0,
-        h_btn,
-        Some("rt"),
-        &loc::tr("БЫСТР. ПЕРЕМЕЩ.", "FAST TRAVEL"),
-        "mapFastTravel",
-        k::CYAN,
-        Rc::new(|m, _| {
+        })),
+        (Some("x"), "2D / 3D".into(), "mapCamMode", k::CYAN, 210.0, Rc::new(|_, _| toggle_camera_mode(&embedded_ctrl()))),
+        (Some("a"), loc::tr("МЕТКА / ЦЕЛЬ", "TRACK / PIN"), "mapTrack", k::YELLOW, 315.0, Rc::new(|_, _| track_or_waypoint(&embedded_ctrl(), None))),
+        (None, loc::tr("СНЯТЬ ЦЕЛЬ", "UNTRACK"), "mapUntrack", amber, 220.0, Rc::new(|m, _| {
+            let ctrl = embedded_ctrl();
+            let msg = match clear_tracked_on_map(&ctrl) {
+                ClearResult::WaypointCleared => loc::tr("Метка снята", "Waypoint cleared"),
+                ClearResult::QuestUntracked => loc::tr("Отслеживание задания снято", "Quest untracked"),
+                ClearResult::NothingTracked => loc::tr("Нет активной цели", "Nothing tracked"),
+            };
+            toast(m, &msg);
+        })),
+        (Some("rt"), loc::tr("БЫСТР. ПЕРЕМЕЩ.", "FAST TRAVEL"), "mapFastTravel", k::CYAN, 370.0, Rc::new(|m, _| {
             let ctrl = embedded_ctrl();
             try_fast_travel(m, &ctrl);
-        }),
-    );
+        })),
+    ];
+    let widths: Vec<f64> = specs.iter().map(|(ic, lbl, _, _, min_w, _)| bar_btn_width(ic.is_some(), lbl, *min_w)).collect();
+    let xs = bar_layout_xs(&widths, 12.0, CW);
+    for (((icon_part, text, key, accent, _, f), x), w) in specs.into_iter().zip(xs).zip(widths) {
+        bar_btn(m, &bar, x, y_btn, w, h_btn, icon_part, &text, key, accent, f);
+    }
 }
 
 const BTN_B: u16 = 0x2000;
@@ -1745,6 +1823,12 @@ pub(super) fn update(m: &mut Menu, _dt: f64, c: V3, r: V3, u: V3, moving: bool) 
                 return;
             }
         } else {
+            if let Some((mx, my)) = active_mx_my {
+                write_ink_cursor(mx as f32, my as f32);
+                let hit = hit_test_mappin(&ctrl, mx, my);
+                m.map.last_hovered_ptr = hit.instance as usize;
+                rt::call(&ctrl, "SetSelectedMappin", &[A::H(&hit)]);
+            }
             track_or_waypoint(&ctrl, active_mx_my);
             play(m, "click");
         }
@@ -2136,6 +2220,163 @@ pub(super) fn dev(arg: &str) -> String {
             track_or_waypoint(&ctrl, None);
             "track ok".into()
         }
+        "tracked" => {
+            let jm = jm();
+            let entry = if !jm.is_null() { o(&jm, "GetTrackedEntry", &[]) } else { Handle::null() };
+            let qhash = if !entry.is_null() { n(&jm, "GetEntryHash", &[A::H(&entry)]) as i64 } else { 0 };
+            let manual_id = manually_tracked_mappin_id();
+            let custom_id = custom_position_mappin_id(&ctrl);
+            let vis_custom = has_visible_custom_pin(&ctrl);
+            let qbox_vis = !ctrl.is_null()
+                && pf(&ctrl, "questContainer")
+                    .or_else(|| pf(&ctrl, "m_questContainer"))
+                    .map(|v| fh(&v, "widget"))
+                    .filter(|w| !w.is_null())
+                    .is_some_and(|w| b(&w, "IsVisible", &[]));
+            format!("quest_tracked={} hash={qhash} manual_id={manual_id} custom_id={custom_id} vis_custom={vis_custom} qbox_vis={qbox_vis}", !entry.is_null())
+        }
+        "untrack" => {
+            let res = clear_tracked_on_map(&ctrl);
+            let jm = jm();
+            let q_on = !jm.is_null() && !o(&jm, "GetTrackedEntry", &[]).is_null();
+            let manual_id = manually_tracked_mappin_id();
+            let custom_id = custom_position_mappin_id(&ctrl);
+            format!("untrack={res:?} quest_tracked={q_on} manual_id={manual_id} custom_id={custom_id}")
+        }
+        "click_tracked_quest" => {
+            if ctrl.is_null() {
+                return "no ctrl".into();
+            }
+            let c = o(&ctrl, "GetSpawnContainer", &[]);
+            if c.is_null() {
+                return "no container".into();
+            }
+            let count = (n(&c, "GetNumChildren", &[]) as usize).min(600);
+            for i in 0..count {
+                let w = o(&c, "GetWidgetByIndex", &[A::N(i as f64)]);
+                if w.is_null() || !b(&w, "IsVisible", &[]) {
+                    continue;
+                }
+                let mc = o(&w, "GetController", &[]);
+                if mc.is_null() || !can_quest_track(&ctrl, &mc) || !is_mappin_quest_tracked(&ctrl, &mc) {
+                    continue;
+                }
+                let Some(mg) = rt::call(&w, "GetMargin", &[]) else { continue };
+                let mv = Val::of(&mg);
+                let mut wx = fnum(&mv, "left");
+                let mut wy = fnum(&mv, "top");
+                if let Some(tr) = rt::call(&w, "GetTranslation", &[]) {
+                    let tv = Val::of(&tr);
+                    wx += fnum(&tv, "X");
+                    wy += fnum(&tv, "Y");
+                }
+                if wx > 40.0 && wx < 3800.0 && wy > 40.0 && wy < 2120.0 {
+                    write_ink_cursor(wx as f32, wy as f32);
+                    let hit = hit_test_mappin(&ctrl, wx, wy);
+                    rt::call(&ctrl, "SetSelectedMappin", &[A::H(&hit)]);
+                    track_or_waypoint(&ctrl, Some((wx, wy)));
+                    let jm = jm();
+                    let q_on = !jm.is_null() && !o(&jm, "GetTrackedEntry", &[]).is_null();
+                    return format!("clicked tracked quest pin#{i}({wx:.0},{wy:.0}) hit={} quest_tracked_after={q_on}", !hit.is_null());
+                }
+            }
+            "no visible tracked quest pin in bounds".into()
+        }
+        rest if rest == "click_custom" || rest.starts_with("click_custom ") => {
+            if ctrl.is_null() {
+                return "no ctrl".into();
+            }
+            let c = o(&ctrl, "GetSpawnContainer", &[]);
+            if c.is_null() {
+                return "no container".into();
+            }
+            let offs: Vec<f64> = rest.strip_prefix("click_custom").unwrap_or("").split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            let (ox, oy) = (offs.first().copied().unwrap_or(0.0), offs.get(1).copied().unwrap_or(0.0));
+            let count = (n(&c, "GetNumChildren", &[]) as usize).min(600);
+            for i in 0..count {
+                let w = o(&c, "GetWidgetByIndex", &[A::N(i as f64)]);
+                if w.is_null() || !b(&w, "IsVisible", &[]) {
+                    continue;
+                }
+                let mc = o(&w, "GetController", &[]);
+                if mc.is_null() || !b(&mc, "IsCustomPositionTracked", &[]) {
+                    continue;
+                }
+                let Some(mg) = rt::call(&w, "GetMargin", &[]) else { continue };
+                let mv = Val::of(&mg);
+                let mut wx = fnum(&mv, "left");
+                let mut wy = fnum(&mv, "top");
+                if let Some(tr) = rt::call(&w, "GetTranslation", &[]) {
+                    let tv = Val::of(&tr);
+                    wx += fnum(&tv, "X");
+                    wy += fnum(&tv, "Y");
+                }
+                let (cx, cy) = (wx + ox, wy + oy);
+                write_ink_cursor(cx as f32, cy as f32);
+                let hit = hit_test_mappin(&ctrl, cx, cy);
+                let hit_custom = !hit.is_null() && b(&hit, "IsCustomPositionTracked", &[]);
+                rt::call(&ctrl, "SetSelectedMappin", &[A::H(&hit)]);
+                track_or_waypoint(&ctrl, Some((cx, cy)));
+                let manual_id = manually_tracked_mappin_id();
+                let custom_id = if cvr_engine::game_build::supported() {
+                    cvr_engine::code::read::<u64>((ctrl.instance as usize) + 0x3A8).unwrap_or(0)
+                } else {
+                    0
+                };
+                return format!("custom#{i}({wx:.0},{wy:.0})+({ox:.0},{oy:.0}) hit_custom={hit_custom} manual_id={manual_id} custom_id={custom_id}");
+            }
+            "no visible custom waypoint pin".into()
+        }
+        rest if rest == "click_poi" || rest.starts_with("click_poi ") => {
+            if ctrl.is_null() {
+                return "no ctrl".into();
+            }
+            let c = o(&ctrl, "GetSpawnContainer", &[]);
+            if c.is_null() {
+                return "no container".into();
+            }
+            let nth: usize = rest.strip_prefix("click_poi ").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            let count = (n(&c, "GetNumChildren", &[]) as usize).min(600);
+            let mut seen = 0usize;
+            for i in 0..count {
+                let w = o(&c, "GetWidgetByIndex", &[A::N(i as f64)]);
+                if w.is_null() || !b(&w, "IsVisible", &[]) || !b(&w, "IsInteractive", &[]) {
+                    continue;
+                }
+                let mc = o(&w, "GetController", &[]);
+                if mc.is_null()
+                    || !b(&mc, "CanSelectMappin", &[])
+                    || can_quest_track(&ctrl, &mc)
+                    || b(&mc, "IsCustomPositionTracked", &[])
+                    || is_a(&mc, "WorldMapPlayerMappinController")
+                {
+                    continue;
+                }
+                let Some(mg) = rt::call(&w, "GetMargin", &[]) else { continue };
+                let mv = Val::of(&mg);
+                let mut wx = fnum(&mv, "left");
+                let mut wy = fnum(&mv, "top");
+                if let Some(tr) = rt::call(&w, "GetTranslation", &[]) {
+                    let tv = Val::of(&tr);
+                    wx += fnum(&tv, "X");
+                    wy += fnum(&tv, "Y");
+                }
+                if wx > 200.0 && wx < 3640.0 && wy > 200.0 && wy < 1900.0 {
+                    if seen == nth {
+                        write_ink_cursor(wx as f32, wy as f32);
+                        let hit = hit_test_mappin(&ctrl, wx, wy);
+                        let was_tracked = !hit.is_null() && b(&hit, "IsPlayerTracked", &[]);
+                        rt::call(&ctrl, "SetSelectedMappin", &[A::H(&hit)]);
+                        track_or_waypoint(&ctrl, Some((wx, wy)));
+                        let now_tracked = !hit.is_null() && b(&hit, "IsPlayerTracked", &[]);
+                        let manual_id = manually_tracked_mappin_id();
+                        return format!("poi#{i}({wx:.0},{wy:.0}) was_tracked={was_tracked} now_tracked={now_tracked} manual_id={manual_id}");
+                    }
+                    seen += 1;
+                }
+            }
+            format!("no visible POI pin #{nth} in bounds (found {seen})")
+        }
         rest if rest.starts_with("tap_at ") => {
             if ctrl.is_null() {
                 return "no ctrl".into();
@@ -2164,7 +2405,7 @@ pub(super) fn dev(arg: &str) -> String {
             preview_move(&ctrl, dx, dy);
             format!("pan ({dx}, {dy}) ok")
         }
-        _ => "map: status | cam_pos | mappin_sample | zoom_in | zoom_out | pan <dx> <dy> | filter_next | player | cam_3d | track | tap_at <u> <v>".into(),
+        _ => "map: status | cam_pos | mappin_sample | zoom_in | zoom_out | pan <dx> <dy> | filter_next | player | cam_3d | track | tracked | untrack | click_tracked_quest | click_custom [dx dy] | click_poi [nth] | tap_at <u> <v>".into(),
     }
 }
 /// Release embedded map controller handles and atomics without script calls before world teardown.
@@ -2214,5 +2455,34 @@ mod tests {
         };
         assert_eq!(preview_scale(ptr, ready, || 42.0), 42.0);
         EMBEDDED_MAP_TICK.set(false);
+    }
+
+    #[test]
+    fn map_bottom_bar_buttons_fit_inside_canvas_with_untrack() {
+        let en = [
+            (true, "CLOSE", 245.0),
+            (true, "MENU", 215.0),
+            (true, "JOURNAL", 240.0),
+            (false, "PLAYER", 220.0),
+            (false, "-", 84.0),
+            (false, "+", 84.0),
+            (true, "2D / 3D", 210.0),
+            (true, "TRACK / PIN", 315.0),
+            (false, "UNTRACK", 220.0),
+            (true, "FAST TRAVEL", 370.0),
+        ];
+        let widths: Vec<f64> = en.iter().map(|(ic, l, m)| bar_btn_width(*ic, l, *m)).collect();
+        let xs = bar_layout_xs(&widths, 12.0, CW);
+        assert_eq!(xs.len(), en.len());
+        assert!(xs[0] > 300.0, "left margin should stay generous: {}", xs[0]);
+        let right_edge = xs.last().unwrap() + widths.last().unwrap();
+        assert!(right_edge < CW - 300.0, "right margin should stay generous: {right_edge} vs {CW}");
+        for pair in xs.iter().zip(&widths).collect::<Vec<_>>().windows(2) {
+            assert!(pair[0].0 + pair[0].1 < *pair[1].0, "buttons must not overlap");
+        }
+        let jp_untrack = bar_btn_width(false, "追跡解除", 220.0);
+        let de_untrack = bar_btn_width(false, "NICHT VERFOLGEN", 220.0);
+        assert!(jp_untrack >= 220.0 && jp_untrack <= 320.0);
+        assert!(de_untrack >= 250.0 && de_untrack <= 320.0);
     }
 }

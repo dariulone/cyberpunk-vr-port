@@ -463,7 +463,7 @@ fn run(line: &str) -> (String, bool) {
             }
         }
         "hub" => (format!("hub {rest}: {}", super::hud_hints::dev_hub(rest != "0")), false),
-        "god" => (format!("god: {}", super::fight_test::add_god_mode(&super::belt::player())), false),
+        "god" => (format!("god: {}", super::fight_test::toggle_god_mode(&super::belt::player(), rest)), false),
         "wanted" => {
             // the police's heat (PreventionSystem's console instruction): 1..5 stars, 0 calls them off
             let stars = rest.trim().parse::<u32>().unwrap_or(3).min(5);
@@ -496,8 +496,118 @@ fn run(line: &str) -> (String, bool) {
         "vrperks" => (format!("vrperks: {}", super::vr_perks::dev(rest)), false),
         "bp" => (format!("bp: {}", super::blade_protocol::dev_cmd(rest)), false),
         "pierce" => (format!("pierce: {}", super::blade::pierce::dev_cmd(rest)), false),
+        "vitals" => (format!("vitals: {}", dev_vitals(rest)), false),
         _ => (format!("unknown command '{line}' (type 'help' for list)"), true),
     }
+}
+
+/// Optional player incoming-hit diagnostic trace flag toggled via `vitals trace 1|0`.
+pub(in crate::mechanics) static VITALS_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Live diagnostic for player health, god modes, invulnerability stats, PSM vitals/high-level, and active status effects.
+fn dev_vitals(rest: &str) -> String {
+    use super::lobby_rtti::{self as rt, Val, A};
+    use super::menu_rt as r;
+    let mut parts = rest.split_whitespace();
+    let sub = parts.next().unwrap_or("status");
+    if sub == "trace" {
+        let on = parts.next().unwrap_or("1") != "0";
+        VITALS_TRACE.store(on, std::sync::atomic::Ordering::Relaxed);
+        return format!("trace={on}");
+    }
+    let pl = super::belt::player();
+    if pl.is_null() {
+        return "no player".into();
+    }
+    let eid = super::melee::entity_id(&pl);
+    let sid = [eid, 0u64];
+    let pools = super::game_system("GetStatPoolsSystem");
+    let health_enum = r::ev("gamedataStatPoolType", "Health");
+    if sub == "set_hp" {
+        let pct: f64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(2.0);
+        let ok = rt::call(
+            &pools,
+            "RequestSettingStatPoolValue",
+            &[A::P(sid.as_ptr().cast()), A::N(health_enum), A::N(pct), A::H(&pl), A::B(true)],
+        )
+        .is_some();
+        return format!("set_hp({pct:.2}%) ok={ok}");
+    }
+    let hp_pct = rt::num(&pools, "GetStatPoolValue", &[A::P(sid.as_ptr().cast()), A::N(health_enum), A::B(true)]).unwrap_or(-1.0);
+    let hp_pts = rt::num(&pools, "GetStatPoolValue", &[A::P(sid.as_ptr().cast()), A::N(health_enum), A::B(false)]).unwrap_or(-1.0);
+    let god = super::game_system("GetGodModeSystem");
+    let has_god = |m: &str| {
+        !god.is_null()
+            && rt::call(&god, "HasGodMode", &[A::P((&eid as *const u64).cast()), A::N(r::ev("gameGodModeType", m))])
+                .is_some_and(|o| Val::of(&o).bool())
+    };
+    let god_sources = |m: &str| -> String {
+        if god.is_null() {
+            return String::new();
+        }
+        let mut out = Vec::new();
+        if let Some(arr) = rt::call(&god, "GetGodModeSources", &[A::P((&eid as *const u64).cast()), A::N(r::ev("gameGodModeType", m))]) {
+            for item in r::items(&Val::of(&arr)) {
+                // SAFETY: array:CName elements are 8-byte CName hashes.
+                let h = unsafe { *(item.ptr as *const u64) };
+                let s = red4ext_abi::cname::CName(h).text();
+                out.push(if s.is_empty() { format!("{h:#x}") } else { s.to_string() });
+            }
+        }
+        out.join(",")
+    };
+    let stats = super::game_system("GetStatsSystem");
+    let stat_v = |name: &str| {
+        rt::num(&stats, "GetStatValue", &[A::P(sid.as_ptr().cast()), A::N(r::ev("gamedataStatType", name))]).unwrap_or(-1.0)
+    };
+    let is_dead = r::b(&pl, "IsDead", &[]);
+    let is_incap = r::b(&pl, "IsIncapacitated", &[]);
+    let ps = r::o(&pl, "GetPuppetPS", &[]);
+    let ps_dead = !ps.is_null() && r::b(&ps, "GetIsDead", &[]);
+    let hl = super::blade::psm_int(&pl, "HighLevel").unwrap_or(-1.0);
+    let vit = super::blade::psm_int(&pl, "Vitals").unwrap_or(-1.0);
+    let ub = super::blade::psm_int(&pl, "UpperBody").unwrap_or(-1.0);
+    let loc = super::blade::psm_int(&pl, "LocomotionDetailed").unwrap_or(-1.0);
+    let combat = super::blade::psm_int(&pl, "Combat").unwrap_or(-1.0);
+    let ses = super::game_system("GetStatusEffectSystem");
+    let mut se_list: Vec<String> = Vec::new();
+    if !ses.is_null() {
+        if let Some((_, outs)) = rt::call_outs(&ses, "GetAppliedEffects", &[A::P((&eid as *const u64).cast())], 1) {
+            if let Some(arr) = outs.first() {
+                for item in r::items(&Val::of(arr)) {
+                    let se = item.handle();
+                    if se.is_null() {
+                        continue;
+                    }
+                    let rec = r::o(&se, "GetRecord", &[]);
+                    let rid = rt::call(&rec, "GetID", &[])
+                        .map(|o| unsafe { *(o.as_ptr() as *const u64) })
+                        .unwrap_or(0);
+                    let rname = super::belt::record_name(rid).unwrap_or_else(|| format!("{rid:#x}"));
+                    let rem = rt::num(&se, "GetRemainingDuration", &[]).unwrap_or(-1.0);
+                    se_list.push(format!("{rname}({rem:.1}s)"));
+                }
+            }
+        }
+    }
+    let ts = super::game_system("GetTimeSystem");
+    let td = rt::num(&ts, "GetActiveTimeDilation", &[A::Name(0)]).unwrap_or(-1.0);
+    let td_on = r::b(&ts, "IsTimeDilationActive", &[]);
+    format!(
+        "hp={hp_pct:.1}%({hp_pts:.1}) god(inv={}[{}],imm={}[{}]) stat(IsInvuln={:.2},HasSH={:.2},IsDodging={:.2},Evasion={:.1}) dead(puppet={},incap={},ps={}) psm(HL={hl:.0},Vitals={vit:.0},UB={ub:.0},Loc={loc:.0},Combat={combat:.0}) td(on={td_on},val={td:.2}) se=[{}]",
+        has_god("Invulnerable"),
+        god_sources("Invulnerable"),
+        has_god("Immortal"),
+        god_sources("Immortal"),
+        stat_v("IsInvulnerable"),
+        stat_v("HasSecondHeart"),
+        stat_v("IsDodging"),
+        stat_v("Evasion"),
+        is_dead,
+        is_incap,
+        ps_dead,
+        se_list.join(", "),
+    )
 }
 
 /// Probe H10 Megabuilding 2nd Amendment Shooting Range world coordinates, facts, door, targets, and booth workspots.

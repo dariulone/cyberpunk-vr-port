@@ -6,8 +6,9 @@ use cvr_body::cmath::{atan2, clamp, cos, hypot, min, sin, sqrt};
 use cvr_body::xr::{rotate_vector, Quat, Vec3};
 
 pub use cvr_settings::wheel_range::{
-    bike_bar_lock_degrees, bike_body_lean_share, bike_lean_degrees, wheel_full_lock_degrees, BIKE_BAR_LOCK_DEFAULT,
-    BIKE_BODY_LEAN_DEFAULT, WHEEL_FULL_LOCK_DEFAULT, WHEEL_FULL_LOCK_MAX, WHEEL_FULL_LOCK_MIN,
+    bike_bar_lock_degrees, bike_body_lean_share, bike_lean_degrees, car_wheel_lock_degrees, wheel_full_lock_degrees,
+    BIKE_BAR_LOCK_DEFAULT, BIKE_BODY_LEAN_DEFAULT, CAR_WHEEL_LOCK_DEFAULT, CAR_WHEEL_LOCK_MAX, CAR_WHEEL_LOCK_MIN,
+    WHEEL_FULL_LOCK_DEFAULT, WHEEL_FULL_LOCK_MAX, WHEEL_FULL_LOCK_MIN,
 };
 
 pub const CAR_CABIN_GAIN: f32 = 2.5;
@@ -38,10 +39,11 @@ pub fn car_input_for_cabin_angle(degrees: f32) -> f32 {
     clamp(n, 0.0, 1.0).copysign(degrees)
 }
 
-/// A car's wheel turns with the hands one to one; bikes and other mounts keep the setting (30..120, else 90).
+/// Car steering reaches full cabin lock after `car_wheel_lock_degrees(value)` degrees of hand turn (default 162.5 = 1:1
+/// with the cabin wheel; lower = more sensitive). Non-car, non-bike mounts keep 30..120, else 90.
 pub fn wheel_full_lock_for_vehicle(value: f32, car: bool) -> f32 {
     if car {
-        CAR_CABIN_WHEEL_LOCK_DEG
+        car_wheel_lock_degrees(value)
     } else if value.is_finite() && value >= 30.0 && value <= 120.0 {
         value
     } else {
@@ -700,5 +702,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn car_wheel_full_lock_setting_scales_steering_and_preserves_neutral() {
+        // Default/legacy xr_wheel_steer_max_deg=180.0 stays 1:1 with the cabin wheel (162.5 deg)
+        assert_eq!(CAR_WHEEL_LOCK_MAX, CAR_CABIN_WHEEL_LOCK_DEG);
+        assert_eq!(wheel_full_lock_for_vehicle(180.0, true), CAR_CABIN_WHEEL_LOCK_DEG);
+        assert_eq!(wheel_full_lock_for_vehicle(0.0, true), CAR_CABIN_WHEEL_LOCK_DEG);
+        assert_eq!(wheel_full_lock_for_vehicle(f32::NAN, true), CAR_CABIN_WHEEL_LOCK_DEG);
+        // Custom tighter lock is respected and clamped safely above max deadzone (20 deg)
+        assert_eq!(wheel_full_lock_for_vehicle(90.0, true), 90.0);
+        assert_eq!(wheel_full_lock_for_vehicle(15.0, true), CAR_WHEEL_LOCK_MIN);
+        // Non-car mounts preserve their existing 30..120 (else 90) policy
+        assert_eq!(wheel_full_lock_for_vehicle(180.0, false), 90.0);
+        assert_eq!(wheel_full_lock_for_vehicle(75.0, false), 75.0);
+
+        // At 90 deg full lock, a 45 deg turn gives 0.5 output, 90 deg reaches 1.0, and overtraveling to 110 deg then
+        // returning to 0 deg comes back cleanly to neutral with zero drift.
+        let lock = wheel_full_lock_for_vehicle(90.0, true);
+        let mut w = TrackedWheelSteering::default();
+        let mut seq = 1u64;
+        let mut step = |w: &mut TrackedWheelSteering, d: f32| -> f32 {
+            let (r, l) = pair(d);
+            let f = frame(r, l, 3, seq);
+            seq += 1;
+            w.update(3, &f, f.stamp_us, 0.19, lock, 0.0, 0.0, f32::NAN, f32::NAN, false, 0.0)
+        };
+        assert!(step(&mut w, 0.0).abs() < 1e-4);
+        assert!((step(&mut w, 45.0) - 0.5).abs() < 1e-2);
+        assert!((step(&mut w, 90.0) - 1.0).abs() < 1e-3);
+        assert!((step(&mut w, 110.0) - 1.0).abs() < 1e-3);
+        assert!((step(&mut w, 75.0) - (75.0 / 90.0)).abs() < 1e-2);
+        assert!((step(&mut w, 45.0) - 0.5).abs() < 1e-2);
+        assert!(step(&mut w, 0.0).abs() < 1e-3);
     }
 }

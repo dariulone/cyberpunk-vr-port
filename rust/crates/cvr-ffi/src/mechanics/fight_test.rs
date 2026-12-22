@@ -33,16 +33,156 @@ fn god_modes(pl: &Handle) -> (bool, bool) {
     };
     (has("Invulnerable"), has("Immortal"))
 }
-pub(super) fn add_god_mode(pl: &Handle) -> String {
-    let god = super::game_system("GetGodModeSystem");
-    let id = [super::melee::entity_id(pl), 0u64];
-    let mut said = Vec::new();
+fn god_sources(god: &Handle, id: &[u64; 2], mode: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    let v = rt::enum_value("gameGodModeType", mode);
+    if let Some(arr) = rt::call(god, "GetGodModeSources", &[A::P(id.as_ptr().cast()), A::N(v)]) {
+        for item in super::menu_rt::items(&Val::of(&arr)) {
+            // SAFETY: array:CName elements are 8-byte CName hashes.
+            out.push(unsafe { *(item.ptr as *const u64) });
+        }
+    }
+    out
+}
+
+fn remove_god_source(god: &Handle, id: &[u64; 2], src_hash: u64) -> usize {
+    let mut removed = 0usize;
     for m in ["Invulnerable", "Immortal"] {
         let v = rt::enum_value("gameGodModeType", m);
-        let ok = rt::call(&god, "AddGodMode", &[A::P(id.as_ptr().cast()), A::N(v), n("cvr_fight_test")]).is_some_and(|o| Val::of(&o).bool());
+        for _ in 0..16 {
+            let before = god_sources(god, id, m).iter().filter(|&&h| h == src_hash).count();
+            if before == 0 {
+                break;
+            }
+            // Note: `RemoveGodMode` returns `false` for `CName::NONE` (0) even when it removes an entry,
+            // so verify removal directly from `GetGodModeSources` instead of breaking on the bool return.
+            let _ = rt::call(god, "RemoveGodMode", &[A::P(id.as_ptr().cast()), A::N(v), A::Name(src_hash)]);
+            let after = god_sources(god, id, m).iter().filter(|&&h| h == src_hash).count();
+            if after < before {
+                removed += before - after;
+            } else {
+                break;
+            }
+        }
+    }
+    removed
+}
+
+pub(super) fn add_god_mode(pl: &Handle) -> String {
+    let god = super::game_system("GetGodModeSystem");
+    if god.is_null() || pl.is_null() {
+        return "no god mode system".into();
+    }
+    let id = [super::melee::entity_id(pl), 0u64];
+    let tag = CName::add(c"cvr_fight_test").0;
+    let mut said = Vec::new();
+    for m in ["Invulnerable", "Immortal"] {
+        if god_sources(&god, &id, m).contains(&tag) {
+            said.push(format!("{m} already on"));
+            continue;
+        }
+        let v = rt::enum_value("gameGodModeType", m);
+        let ok = rt::call(&god, "AddGodMode", &[A::P(id.as_ptr().cast()), A::N(v), A::Name(tag)])
+            .is_some_and(|o| Val::of(&o).bool());
         said.push(format!("{m}={v} added {ok}"));
     }
     said.join(", ")
+}
+
+pub(super) fn toggle_god_mode(pl: &Handle, arg: &str) -> String {
+    let god = super::game_system("GetGodModeSystem");
+    if god.is_null() || pl.is_null() {
+        return "no god mode system".into();
+    }
+    let id = [super::melee::entity_id(pl), 0u64];
+    let tag = CName::add(c"cvr_fight_test").0;
+    let inv_srcs = god_sources(&god, &id, "Invulnerable");
+    let imm_srcs = god_sources(&god, &id, "Immortal");
+    let has_ours = inv_srcs.iter().chain(imm_srcs.iter()).any(|&h| h == tag || h == 0);
+    let turn_on = match arg.trim() {
+        "on" | "1" | "true" => true,
+        "off" | "0" | "false" => false,
+        _ => !has_ours,
+    };
+    if turn_on {
+        format!("ON ({})", add_god_mode(pl))
+    } else {
+        let n_tag = remove_god_source(&god, &id, tag);
+        let n_none = remove_god_source(&god, &id, 0);
+        format!("OFF (removed tag={n_tag}, leaked_none={n_none})")
+    }
+}
+
+thread_local! {
+    static SANITIZED_PLAYER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(in crate::mechanics) fn detach() {
+    SANITIZED_PLAYER.with(|c| c.set(0));
+}
+
+/// Purge leaked `GodModeSystem` entries on the player once per loaded save:
+/// - `CName(0)` (`None`): never created by vanilla CP2077; occurs when an unregistered `CName::hashed(...)`
+///   (`cvr_fight_test`, `VRSettings`, `VRMap`, `VRModSettings`) was serialized into `sav.dat` as `""` -> `None`.
+///   While Second Heart is ready its `Immortal` override masks those leaked `Invulnerable` entries, so V appears
+///   normal until Second Heart triggers and calls `DisableOverride("SecondHeart")`, suddenly leaving V permanently
+///   invulnerable.
+/// - Stale `cvr_fight_test` / VR menu tags left over when neither `CVR_FIGHT_TEST` nor any VR menu is open.
+fn sanitize_leaked_player_god_mode(fight_test_on: bool) {
+    let pl = super::belt::player();
+    if pl.is_null() || super::is_lobby_active() || super::menu_main::is_open() {
+        return;
+    }
+    let pre_game = super::requests_handler()
+        .ok()
+        .filter(|r| !r.is_null())
+        .is_some_and(|r| super::belt::m::<bool>(&r, "IsPreGame", &[]).unwrap_or(false));
+    if pre_game {
+        return;
+    }
+    let ptr = pl.instance as usize;
+    if SANITIZED_PLAYER.with(|c| c.get()) == ptr {
+        return;
+    }
+    SANITIZED_PLAYER.with(|c| c.set(ptr));
+
+    let god = super::game_system("GetGodModeSystem");
+    if god.is_null() {
+        return;
+    }
+    let id = [super::melee::entity_id(&pl), 0u64];
+    if id[0] == 0 {
+        return;
+    }
+    let inv_srcs = god_sources(&god, &id, "Invulnerable");
+    let imm_srcs = god_sources(&god, &id, "Immortal");
+    let stale_tags = [
+        CName::hashed("VRSettings").0,
+        CName::hashed("VRMap").0,
+        CName::hashed("VRModSettings").0,
+        CName::hashed("cvr_fight_test").0,
+    ];
+    let mut to_purge: Vec<u64> = Vec::new();
+    for &h in inv_srcs.iter().chain(imm_srcs.iter()) {
+        let is_leaked_none = h == 0;
+        let is_stale_ours = stale_tags.contains(&h) && !(fight_test_on && h == stale_tags[3]);
+        if (is_leaked_none || is_stale_ours) && !to_purge.contains(&h) {
+            to_purge.push(h);
+        }
+    }
+    if to_purge.is_empty() {
+        return;
+    }
+    let mut total_removed = 0usize;
+    for h in &to_purge {
+        total_removed += remove_god_source(&god, &id, *h);
+    }
+    let inv_after = god_sources(&god, &id, "Invulnerable").len();
+    let imm_after = god_sources(&god, &id, "Immortal").len();
+    cvr_host::log!(
+        "[vitals] purged {total_removed} leaked player GodMode entry(s) on load (tags={:x?}, remaining inv_sources={inv_after}, imm_sources={imm_after})\n",
+        to_purge
+    );
 }
 fn prevention() -> Handle {
     let c = super::game_system("GetScriptableSystemsContainer");
@@ -82,7 +222,9 @@ pub(super) fn tick(dt: f64) {
     // the switch read once, at the first tick (it is inherited at launch: set it before the game starts); this runs
     // every frame, and each read took the environment's lock and scanned its block for nothing
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("CVR_FIGHT_TEST").is_some()) {
+    let fight_on = *ON.get_or_init(|| std::env::var_os("CVR_FIGHT_TEST").is_some());
+    sanitize_leaked_player_god_mode(fight_on);
+    if !fight_on {
         return;
     }
     let pl = super::belt::player();

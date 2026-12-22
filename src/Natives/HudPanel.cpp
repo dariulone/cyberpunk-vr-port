@@ -370,13 +370,13 @@ void CommitScan() {
 // Returns whether the interaction hub's loot plate is up.
 bool UpkeepRoots(ink::HUDLayer* hud) {
     static const CName topName("topWidgets"), lootName("looting"), borderName("border"), overlayName("scanner_overlay");
-    static const CName scannerName("scanner"),detailsName("scanner_details");
+    static const CName scannerName("scanner"),detailsName("scanner_details"),quickhacksName("quickhacks");
     struct Allocation {ink::Widget* root{};Vector2 size{};};
-    std::array<Allocation,2> scannerTextures{};
+    std::array<Allocation,3> scannerTextures{};
     if(hud) {
         std::shared_lock lock(hud->spawningLock);
         for(const auto& entry:hud->entries) {
-            const int index=entry.hudEntryName==scannerName?0:entry.hudEntryName==detailsName?1:-1;
+            const int index=entry.hudEntryName==scannerName?0:entry.hudEntryName==detailsName?1:entry.hudEntryName==quickhacksName?2:-1;
             if(index>=0 && entry.rootWidget && entry.slotTexture)
                 scannerTextures[index]={entry.rootWidget.GetPtr(),{float(entry.slotTexture->width),float(entry.slotTexture->height)}};
         }

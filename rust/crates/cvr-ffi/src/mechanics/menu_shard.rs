@@ -209,7 +209,7 @@ pub(super) fn draw(m: &mut Menu, p: &Handle) {
     // Scrollable shard body: full title (if clipped in header), optional image, and wrapped body text
     let content_w = SHARD_W - 2.0 * PAD;
     let mut rows: Vec<Row> = Vec::new();
-    if title_upper.chars().count() > TITLE_CLIP {
+    if k::display_units(&title_upper) > TITLE_CLIP {
         gp::text_rows(&mut rows, &title_upper, content_w, Some(k::CYAN), Some(34.0));
         gp::text_rows(&mut rows, "", content_w, Some(k::TEXT), Some(16.0));
     }

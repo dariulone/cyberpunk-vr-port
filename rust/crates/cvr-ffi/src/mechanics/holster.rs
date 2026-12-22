@@ -504,6 +504,8 @@ struct Copy {
     /// a melee weapon's handle from its grip to the pommel (melee_handle), and whether it was measured on the copy
     handle: f64,
     handle_measured: bool,
+    /// whether auto-spawned effects and audio components on this passive holster copy have been silenced
+    silenced: bool,
 }
 struct Shell {
     ent: &'static str,
@@ -554,6 +556,7 @@ struct Simple {
     cache_r: Option<&'static str>,
     since_scan: f64,
     grip_prev: bool,
+    drew_with_grip: bool,
     cooldown: f64,
 }
 struct State {
@@ -906,6 +909,9 @@ fn in_hands(pl: &Handle, pd: &Handle, draw_grace: bool) -> (HashSet<u64>, HashMa
     if let Some(k) = super::gun_flight::loose_item_key() {
         out.insert(k);
     }
+    if let Some(k) = super::blade_protocol::katana::loose_item_key() {
+        out.insert(k);
+    }
     (out, real)
 }
 /// Which of n appearances an item's seed picks: the engine's PCG output step.
@@ -967,6 +973,112 @@ fn despawn_id(id: Option<u64>) {
     native::<bool>("VRDetachFromSlot", &[Value::Handle(&e)]);
     super::ent_spawn::despawn(&e);
 }
+/// Looping weapon effects that can auto-spawn on passive holster copies (e.g. `w_cattle_prod_appearances.app`
+/// has `electric_hold` with `isAutoSpawn=1`, whose `w_cattle_prod_grip1_hold.effect` loops zap audio every 0.5 s).
+const COPY_SILENT_EFFECTS: [&str; 8] = [
+    "electric_hold",
+    "electric_all_parts_loop",
+    "electric_hold_loop",
+    "fx_chainsword_idle",
+    "fx_chainsword_start",
+    "idle_electric",
+    "idle_thermal",
+    "idle_chemical",
+];
+/// Looping Wwise events that could start on a passive holster copy during appearance stream-in.
+const COPY_SILENT_SOUNDS: [&str; 9] = [
+    "w_melee_cattle_prod_zap_vfx",
+    "w_melee_cattle_prod_zap_long_vfx",
+    "w_melee_cattle_prod_equip",
+    "w_melee_baton_sparks_start",
+    "w_melee_baton_sparks_loop",
+    "w_melee_cut_o_matic_equip",
+    "w_melee_cut_o_matic_loop",
+    "w_melee_dildo_equip",
+    "w_melee_dildo_loop",
+];
+
+fn queue_kill_effect_on_entity(e: &Handle, effect_name: &str) {
+    let cname = CName::hashed(effect_name).0;
+    let brk = super::lobby_ink::new("entBreakEffectLoopEvent");
+    if !brk.is_null() {
+        // SAFETY: live entBreakEffectLoopEvent handle; property size verified via RTTI.
+        unsafe {
+            if let Some(class) = red4ext_abi::rtti::object_class(brk.instance) {
+                if let Some(p) = class.property_named("effectName") {
+                    if p.ty.as_ref().is_some_and(|ty| ty.size() == 8) {
+                        *p.value_ptr::<u64>(brk.instance) = cname;
+                    }
+                }
+            }
+        }
+        let _ = m::<()>(e, "QueueEvent", &[Value::Handle(&brk)]);
+    }
+    let kill = super::lobby_ink::new("entKillEffectEvent");
+    if !kill.is_null() {
+        // SAFETY: live entKillEffectEvent handle; property sizes verified via RTTI.
+        unsafe {
+            if let Some(class) = red4ext_abi::rtti::object_class(kill.instance) {
+                if let Some(p) = class.property_named("effectName") {
+                    if p.ty.as_ref().is_some_and(|ty| ty.size() == 8) {
+                        *p.value_ptr::<u64>(kill.instance) = cname;
+                    }
+                }
+                if let Some(p) = class.property_named("breakAllLoops") {
+                    if p.ty.as_ref().is_some_and(|ty| ty.size() == 1) {
+                        *p.value_ptr::<bool>(kill.instance) = true;
+                    }
+                }
+            }
+        }
+        let _ = m::<()>(e, "QueueEvent", &[Value::Handle(&kill)]);
+    }
+}
+
+/// Silence passive holster weapon copies (`vrp_holster_weapon.ent`): disable effect spawners and audio components
+/// and kill any auto-spawned looping VFX/SFX so holstered weapons (e.g. Tinker Bell) never spark or buzz on the body (#567).
+fn silence_copy(e: &Handle) {
+    if e.is_null() {
+        return;
+    }
+    let mut has_fx = false;
+    let mut has_audio = false;
+    for c in components(e) {
+        let fx = is_a(&c, "entEffectSpawnerComponent");
+        let audio = is_a(&c, "gameWeaponAudioComponent")
+            || is_a(&c, "gameAudioEmitterComponent")
+            || is_a(&c, "entSoundComponent");
+        if fx {
+            has_fx = true;
+        }
+        if audio {
+            has_audio = true;
+        }
+        if (fx || audio) && m::<bool>(&c, "IsEnabled", &[]).unwrap_or(true) {
+            let _ = m::<()>(&c, "Toggle", &[Value::Bool(false)]);
+        }
+    }
+    if has_fx {
+        for &fx_name in &COPY_SILENT_EFFECTS {
+            queue_kill_effect_on_entity(e, fx_name);
+        }
+    }
+    if has_fx || has_audio {
+        if let Some(eid) = entity_id(e) {
+            let audio_sys = super::game_system("GetAudioSystem");
+            if !audio_sys.is_null() {
+                for &ev in &COPY_SILENT_SOUNDS {
+                    let _ = m::<()>(
+                        &audio_sys,
+                        "Stop",
+                        &[Value::U64(CName::hashed(ev).0), Value::U64(eid), Value::U64(0)],
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The entity's visual and light components switched: how many it has (none until its appearance has loaded).
 fn show_entity(e: &Handle, on: bool) -> usize {
     let mut n = 0;
@@ -1172,7 +1284,7 @@ fn spawn_copy(c: &mut Copy, t: f64) {
     c.id = spawn_entity(ENT, Some(&c.look));
     c.spawned_at = t;
     (c.entity, c.attached, c.shown, c.mode) = (Handle::null(), false, None, None);
-    (c.on_bone_at, c.built_by, c.root, c.root_of, c.seat_off) = (None, None, Handle::null(), 0, false);
+    (c.on_bone_at, c.built_by, c.root, c.root_of, c.seat_off, c.silenced) = (None, None, Handle::null(), 0, false, false);
 }
 
 // ---------------------------------------------------------------- what hangs where
@@ -1493,6 +1605,7 @@ fn scan(s: &mut State, pl: &Handle, pd: &Handle, enabled: bool) {
                 hide_watch_until: 0.0,
                 handle: type_handle(&w.type_name),
                 handle_measured: false,
+                silenced: false,
             };
             spawn_copy(&mut c, s.t);
             c
@@ -1671,7 +1784,10 @@ fn settle(s: &mut State, held: &HashSet<u64>, real: &HashMap<u64, Handle>) {
         {
             let Some(c) = s.copies.get_mut(&k) else { continue };
             // Watchdog: recover a copy stranded in Mode::Flight after a cancelled/aborted flight.
-            if c.mode == Some(Mode::Flight) && super::gun_flight::loose_item_key() != Some(k) {
+            if c.mode == Some(Mode::Flight)
+                && super::gun_flight::loose_item_key() != Some(k)
+                && super::blade_protocol::katana::loose_item_key() != Some(k)
+            {
                 log!("[Holster] recovering stranded Mode::Flight copy ({})\n", c.look);
                 c.mode = Some(Mode::Place);
                 c.attached = false;
@@ -1704,6 +1820,10 @@ fn settle(s: &mut State, held: &HashSet<u64>, real: &HashMap<u64, Handle>) {
             }
             if !c.entity.is_null() && !c.attached && c.mode != Some(Mode::Flight) {
                 let n = show_entity(&c.entity, false);
+                if n > 0 && !c.silenced {
+                    silence_copy(&c.entity);
+                    c.silenced = true;
+                }
                 c.shown = Some(false);
                 match c.on_bone_at {
                     None => {
@@ -1733,6 +1853,7 @@ fn settle(s: &mut State, held: &HashSet<u64>, real: &HashMap<u64, Handle>) {
                         }
                         // refresh the root after the appearance has settled so seat() moves the final transformComponent
                         (c.root, c.root_of) = (Handle::null(), 0);
+                        silence_copy(&c.entity);
                         enable_motion_vectors(&c.entity);
                         c.attached = seat(c, 0.0);
                         if c.attached {
@@ -2142,6 +2263,7 @@ fn grip_owned_elsewhere(pl: &Handle, left: bool) -> bool {
     if BELT_REACH[side].load(Ordering::Relaxed)
         || super::reload::mag_held_by(side)
         || super::vr_healing::holding_hand(side)
+        || super::blade_protocol::katana::hand_claims_grip(side)
     {
         return true;
     }
@@ -2268,7 +2390,11 @@ fn grab(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
     let mut nearest: Option<(u64, f64)> = None;
     let trace = std::env::var("CVR_HOLSTER_TRACE").is_ok_and(|v| v == "1");
     for c in s.copies.values() {
-        if reachable(c) && side_of_copy(c, draw_side) == side && super::gun_flight::loose_item_key() != Some(c.key) {
+        if reachable(c)
+            && side_of_copy(c, draw_side) == side
+            && super::gun_flight::loose_item_key() != Some(c.key)
+            && super::blade_protocol::katana::loose_item_key() != Some(c.key)
+        {
             if let Some((a, b)) = grab_span(pl, c) {
                 let d = span_dist(hp, a, b);
                 if trace {
@@ -2399,6 +2525,7 @@ fn hand(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
                     reachable(c)
                         && side_of_copy(c, draw_side) == side as i32
                         && super::gun_flight::loose_item_key() != Some(c.key)
+                        && super::blade_protocol::katana::loose_item_key() != Some(c.key)
                         && grab_span(pl, c).is_some_and(|(a, b)| span_dist(hp, a, b) < c.place.reach)
                 })
             });
@@ -2444,7 +2571,12 @@ fn hand(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
         if std::mem::take(&mut s.drew_with_grip[side as usize]) {
             continue;
         }
-        if s.pull.is_some() || super::gun_flight::loose().is_some() || grip_owned_elsewhere(pl, side == 0) {
+        if s.pull.is_some()
+            || super::gun_flight::loose().is_some()
+            || super::blade_protocol::katana::is_active_loose()
+            || super::blade_protocol::katana::vetoes_stow(side as usize)
+            || grip_owned_elsewhere(pl, side == 0)
+        {
             continue;
         }
         let ts = super::game_system("GetTransactionSystem");
@@ -2667,8 +2799,23 @@ pub(super) fn near_other_holster(side: usize, exclude_key: Option<u64>) -> bool 
 /// synchronously restore its hand-local root transform BEFORE `DrawItemRequest` puts it away (otherwise REDengine
 /// keeps world coordinates in its cached `localTransform`, making the weapon invisible on the next draw!).
 fn handoff_flying_copy(s: &mut State, pl: &Handle, draw_key: u64) {
-    let Some(lk) = super::gun_flight::loose_item_key().filter(|&k| k != draw_key) else { return };
+    let gun_lk = super::gun_flight::loose_item_key().filter(|&k| k != draw_key);
+    let katana_lk = if gun_lk.is_none() {
+        super::blade_protocol::katana::loose_item_key().filter(|&k| k != draw_key)
+    } else {
+        None
+    };
+    let (lk, is_katana) = match (gun_lk, katana_lk) {
+        (Some(k), _) => (k, false),
+        (None, Some(k)) => (k, true),
+        (None, None) => return,
+    };
     let scene = s.scene;
+    let pose = if is_katana {
+        super::blade_protocol::katana::loose_world_pose()
+    } else {
+        super::gun_flight::loose_world_pose()
+    };
     let copy_ent = if let Some(c) = s.copies.get_mut(&lk) {
         if !c.entity.is_null() && c.mode != Some(Mode::Flight) {
             native::<bool>("VRDetachFromSlot", &[Value::Handle(&c.entity)]);
@@ -2676,7 +2823,7 @@ fn handoff_flying_copy(s: &mut State, pl: &Handle, draw_key: u64) {
             c.mode = Some(Mode::Flight);
             c.shown = None;
             show(c, !scene);
-            if let Some((p, q)) = super::gun_flight::loose_world_pose() {
+            if let Some((p, q)) = pose {
                 let pv = v4(p, 1.0);
                 let qv = [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32];
                 let _ = m::<()>(&c.entity, "Teleport", &[Value::Ptr(pv.as_ptr().cast()), Value::Ptr(qv.as_ptr().cast())]);
@@ -2689,9 +2836,11 @@ fn handoff_flying_copy(s: &mut State, pl: &Handle, draw_key: u64) {
     } else {
         None
     };
-    let real_back = match copy_ent {
-        Some(ent) => super::gun_flight::handoff_visual_copy(lk, ent),
-        None => super::gun_flight::abort_visual_for_swap(lk),
+    let real_back = match (is_katana, copy_ent) {
+        (false, Some(ent)) => super::gun_flight::handoff_visual_copy(lk, ent),
+        (false, None) => super::gun_flight::abort_visual_for_swap(lk),
+        (true, Some(ent)) => super::blade_protocol::katana::handoff_visual_copy(lk, ent),
+        (true, None) => super::blade_protocol::katana::abort_visual_for_swap(lk),
     };
     if let Some((fw, hold)) = real_back {
         hide_real(s, lk, &fw);
@@ -2905,14 +3054,50 @@ fn simple_rescan(s: &mut Simple, pl: &Handle) {
     let r = simple_classify_side(pl, &["OutfitSlots.ThighRight", "OutfitSlots.KneeRight", "OutfitSlots.AnkleRight"]);
     (s.cache_l, s.cache_r) = if draw_left() { (r, l) } else { (l, r) };
 }
-/// The simple holsters: the hand-to-zone equip.
-fn simple_update(s: &mut Simple, dt: f64) {
+const SIMPLE_DRAW_R: f64 = 0.28;
+const SIMPLE_DRAW_L: f64 = 0.42;
+const SIMPLE_DRAW_B: f64 = 0.28;
+const SIMPLE_STOW_R: f64 = 0.46;
+const SIMPLE_STOW_L: f64 = 0.52;
+const SIMPLE_STOW_B: f64 = 0.36;
+
+fn simple_dist(slot: i32) -> f64 {
+    let v = f64::from(shared(slot));
+    if v < 0.0 || !v.is_finite() { 1e9 } else { v }
+}
+
+/// Classify non-immersive (simple) holster distances `(dR, dL, dB)` against `(lim_r, lim_l, lim_b)`.
+fn simple_zone_with(dr: f64, dl: f64, db: f64, lim_r: f64, lim_l: f64, lim_b: f64) -> Option<(&'static str, f64, f64)> {
+    if db < lim_b && db + 0.03 < dl.min(dr) {
+        Some(("B", db, lim_b))
+    } else if dl < lim_l && dl <= dr {
+        Some(("L", dl, lim_l))
+    } else if dr < lim_r {
+        Some(("R", dr, lim_r))
+    } else {
+        None
+    }
+}
+
+/// Check if an off-hand world position `p` sits within the enlarged non-immersive hip/shoulder stow envelope.
+fn simple_loose_model_zone(p: V3) -> Option<(&'static str, f64, f64)> {
+    let mp = world_to_model(p)?;
+    let d3 = |a: V3, b: V3| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    let dr = d3(mp, [0.22, 0.0, 0.92]);
+    let dl = d3(mp, [-0.22, 0.0, 0.92]);
+    let db = d3(mp, [0.20, 0.0, 1.44]).min(d3(mp, [-0.20, 0.0, 1.44]));
+    simple_zone_with(dr, dl, db, SIMPLE_STOW_R, SIMPLE_STOW_L, SIMPLE_STOW_B)
+}
+
+/// The simple holsters: the hand-to-zone equip and release-to-stow.
+fn simple_update(s: &mut Simple, now_t: f64, last_draw_at: &mut f64, dt: f64) {
     s.cooldown = (s.cooldown - dt).max(0.0);
     let pl = player();
     if pl.is_null() {
         return;
     }
     let left = draw_left();
+    let draw_side = usize::from(!left);
     let grip_slot = if left { 155 } else { 49 };
     if super::smoke::hand_owns_grip(&pl, left) {
         s.grip_prev = shared(grip_slot) > 0.5;
@@ -2929,41 +3114,93 @@ fn simple_update(s: &mut Simple, dt: f64) {
     }
     let g = shared(grip_slot) > 0.5;
     let edge = g && !s.grip_prev;
+    let release = !g && s.grip_prev;
     s.grip_prev = g;
-    if !edge || s.cooldown > 0.0 {
-        return;
+
+    let (dr, dl, db) = (simple_dist(20), simple_dist(21), simple_dist(22));
+    // Once a hand that drew from a simple holster moves away while gripping, releasing back in any zone stows cleanly.
+    if s.drew_with_grip && g
+        && simple_zone_with(dr, dl, db, SIMPLE_STOW_R + 0.08, SIMPLE_STOW_L + 0.08, SIMPLE_STOW_B + 0.08).is_none()
+    {
+        s.drew_with_grip = false;
     }
-    if BELT_REACH[usize::from(!left)].load(Ordering::Relaxed) {
-        return;
-    }
-    let w = active_weapon(&pl);
-    if !w.is_null() && super::melee_throw::ready(&pl, &w) {
-        return;
-    }
-    let d = |i: i32| {
-        let v = f64::from(shared(i));
-        if v < 0.0 {
-            1e9
-        } else {
-            v
-        }
-    };
-    let (dr, dl, db) = (d(20), d(21), d(22));
-    let zone = if db < 0.25 && db + 0.03 < dl.min(dr) {
-        "B"
-    } else if dl < 0.40 && dl <= dr {
-        "L"
-    } else if dr < 0.25 {
-        "R"
-    } else {
-        return;
-    };
+
     let ts = super::game_system("GetTransactionSystem");
     let slot = if left { "AttachmentSlots.WeaponLeft" } else { "AttachmentSlots.WeaponRight" };
     let right_item = h(&ts, "GetItemInSlot", &[Value::Handle(&pl), Value::U64(red4ext_abi::tweakdbid::from_name(slot))]);
     let has_weapon = !right_item.is_null() && super::menu_rt::is_a(&right_item, "WeaponObject");
-    let melee_in_hand = || has_weapon && m::<[u64; 2]>(&right_item, "GetItemID", &[]).ok().and_then(|id| simple_classify(&record_name(&id))) == Some("melee");
+
+    let near_zone = if has_weapon {
+        simple_zone_with(dr, dl, db, SIMPLE_STOW_R, SIMPLE_STOW_L, SIMPLE_STOW_B).is_some()
+    } else {
+        simple_zone_with(dr, dl, db, SIMPLE_DRAW_R, SIMPLE_DRAW_L, SIMPLE_DRAW_B).is_some()
+    };
+    cvr_rig::vrik::physhands::body::set_holster_near(draw_side, near_zone);
+
+    if (!edge && !release) || s.cooldown > 0.0 {
+        if release {
+            s.drew_with_grip = false;
+        }
+        return;
+    }
+    if BELT_REACH[draw_side].load(Ordering::Relaxed) {
+        if release {
+            s.drew_with_grip = false;
+        }
+        return;
+    }
+    let w = active_weapon(&pl);
+    if !w.is_null() && super::melee_throw::ready(&pl, &w) {
+        if release {
+            s.drew_with_grip = false;
+        }
+        return;
+    }
+    let melee_in_hand = || {
+        has_weapon
+            && (m::<bool>(&right_item, "IsMelee", &[]).unwrap_or(false)
+                || m::<[u64; 2]>(&right_item, "GetItemID", &[])
+                    .ok()
+                    .and_then(|id| simple_classify(&record_name(&id)))
+                    == Some("melee"))
+    };
     let call = |name: &str| equip_helper(&pl, name);
+
+    // Release-to-stow in non-immersive mode (handles melee weapons in both grip modes and toggle-grip firearms;
+    // grip-hold firearms are handled via `holster::release_into` from `gun_flight.rs` so fast throws still fly).
+    if release {
+        let just_drew = std::mem::take(&mut s.drew_with_grip);
+        if just_drew || !has_weapon || now_t - *last_draw_at < 0.15 {
+            return;
+        }
+        let is_melee = melee_in_hand();
+        let toggle_mode = cvr_settings::lc!(xrWeaponGripHold) == 0;
+        if !is_melee && !toggle_mode {
+            return;
+        }
+        let Some((zone, dist, reach)) = simple_zone_with(dr, dl, db, SIMPLE_STOW_R, SIMPLE_STOW_L, SIMPLE_STOW_B) else {
+            return;
+        };
+        if shared(23) > 0.5 {
+            log!("[Holster] simple release-stow zone={zone} d={dist:.2}m (reach={reach:.2}) melee={is_melee} (from Rust)\n");
+            call(if is_melee { "VRHolsterMelee" } else { "VRUnequipWeapon" });
+            s.cooldown = 0.6;
+        }
+        return;
+    }
+
+    // In Grip-Hold mode (`xrWeaponGripHold != 0`), pressing Grip while holding a weapon means gripping/re-grabbing it,
+    // NEVER holstering it (holstering happens on grip RELEASE via `release_into` / release branch above).
+    if has_weapon && cvr_settings::lc!(xrWeaponGripHold) != 0 {
+        return;
+    }
+    let Some((zone, _, _)) = (if has_weapon {
+        simple_zone_with(dr, dl, db, SIMPLE_STOW_R, SIMPLE_STOW_L, SIMPLE_STOW_B)
+    } else {
+        simple_zone_with(dr, dl, db, SIMPLE_DRAW_R, SIMPLE_DRAW_L, SIMPLE_DRAW_B)
+    }) else {
+        return;
+    };
     if shared(23) > 0.5 {
         log!("[Holster] simple grip zone={zone} dR={dr:.2} dL={dl:.2} dB={db:.2} hasWpn={has_weapon} (from Rust)\n");
         if has_weapon {
@@ -2975,6 +3212,8 @@ fn simple_update(s: &mut Simple, dt: f64) {
                 "R" => "VREquipWeaponSlot2",
                 _ => "VREquipWeaponSlot3",
             });
+            s.drew_with_grip = true;
+            *last_draw_at = now_t;
             log!("[Holster] simple -> equip slot for zone {zone}\n");
         }
         s.cooldown = 0.6;
@@ -2996,6 +3235,8 @@ fn simple_update(s: &mut Simple, dt: f64) {
             "primary" => "VREquipPrimaryWeapon",
             _ => "VREquipOneHandedRangedWeapon",
         });
+        s.drew_with_grip = true;
+        *last_draw_at = now_t;
     }
     s.cooldown = 0.6;
 }
@@ -3048,7 +3289,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         }
     }
     if simple {
-        simple_update(&mut s.simple, dt);
+        simple_update(&mut s.simple, s.t, &mut s.last_draw_at, dt);
     }
 }
 /// VRHolsterRelease(): the player detaching -- drop cached entity/root handles immediately before world teardown,
@@ -3088,7 +3329,11 @@ pub(in crate::mechanics) fn near(x: f32, y: f32, z: f32, side: i32) -> f32 {
     let p = [f64::from(x), f64::from(y), f64::from(z)];
     let mut best: Option<f64> = None;
     for c in s.copies.values() {
-        if reachable(c) && side_of_copy(c, draw_side) == side && super::gun_flight::loose_item_key() != Some(c.key) {
+        if reachable(c)
+            && side_of_copy(c, draw_side) == side
+            && super::gun_flight::loose_item_key() != Some(c.key)
+            && super::blade_protocol::katana::loose_item_key() != Some(c.key)
+        {
             let Some((a, b)) = grab_span(&pl, c) else { continue };
             let (Some(ma), mb) = (world_to_model(a), b.and_then(world_to_model)) else { continue };
             let d = span_dist(p, ma, mb);
@@ -3156,6 +3401,26 @@ pub(in crate::mechanics) fn release_into(side: usize, weapon: &Handle) -> bool {
             return false;
         }
     }
+    if shared(23) > 0.5 {
+        if s.t - s.last_draw_at < 0.15 {
+            return false;
+        }
+        let draw_side = if draw_left() { 0 } else { 1 };
+        let hit = if side == draw_side {
+            simple_zone_with(simple_dist(20), simple_dist(21), simple_dist(22), SIMPLE_STOW_R, SIMPLE_STOW_L, SIMPLE_STOW_B)
+        } else {
+            super::gun_flight::world_pose(weapon).and_then(|(p, _)| simple_loose_model_zone(p))
+        };
+        if let Some((zone, dist, reach)) = hit {
+            holster_held(&pl);
+            s.cooldown = COOLDOWN;
+            s.simple.cooldown = 0.6;
+            s.simple.drew_with_grip = false;
+            log!("[Holster] simple let go of {:.2} m from zone {} (reach {:.2}): put away\n", dist, zone, reach);
+            return true;
+        }
+        return false;
+    }
     let pd = player_data(&pl);
     let real = if pd.is_null() { HashMap::new() } else { in_hands(&pl, &pd, false).1 };
     release_into_inner(s, &pl, side, weapon, &real)
@@ -3173,6 +3438,24 @@ pub(super) fn release_into_loose(side: usize, weapon: &Handle, item: &[u64; 2], 
         || cvr_rig::vrik::xinput::BLACKWALL_FORCE_ACTIVE.load(Ordering::Relaxed)
         || super::weapon::is_blackwall_force_item_id(item[0])
     {
+        return false;
+    }
+    if shared(23) > 0.5 {
+        let draw_side = if draw_left() { 0 } else { 1 };
+        let hit = if side == draw_side {
+            simple_zone_with(simple_dist(20), simple_dist(21), simple_dist(22), SIMPLE_STOW_R, SIMPLE_STOW_L, SIMPLE_STOW_B)
+        } else {
+            simple_loose_model_zone(p)
+        };
+        if let Some((zone, dist, reach)) = hit {
+            back();
+            holster_flown(&pl, weapon);
+            s.cooldown = COOLDOWN;
+            s.simple.cooldown = 0.6;
+            s.simple.drew_with_grip = false;
+            log!("[Holster] simple loose gun let go of {:.2} m from zone {} (reach {:.2}): put away\n", dist, zone, reach);
+            return true;
+        }
         return false;
     }
     let k = item_key(item);
@@ -3385,5 +3668,15 @@ mod tests {
     #[test]
     fn root_of_null_handle_is_null() {
         assert!(root_of(&Handle::null()).is_null());
+    }
+
+    #[test]
+    fn simple_stow_zones_use_enlarged_return_radii() {
+        // Previously 0.25 m failed for natural 0.35-0.42 m hip/shoulder returns; enlarged radii accept them cleanly.
+        assert_eq!(simple_zone_with(0.36, 0.80, 0.75, SIMPLE_STOW_R, SIMPLE_STOW_L, SIMPLE_STOW_B).map(|z| z.0), Some("R"));
+        assert_eq!(simple_zone_with(0.80, 0.48, 0.75, SIMPLE_STOW_R, SIMPLE_STOW_L, SIMPLE_STOW_B).map(|z| z.0), Some("L"));
+        assert_eq!(simple_zone_with(0.70, 0.80, 0.33, SIMPLE_STOW_R, SIMPLE_STOW_L, SIMPLE_STOW_B).map(|z| z.0), Some("B"));
+        // Aiming out in front of chest (dB=0.40, dR=0.75) stays outside simple stow zones so it never false-stows.
+        assert_eq!(simple_zone_with(0.75, 0.82, 0.40, SIMPLE_STOW_R, SIMPLE_STOW_L, SIMPLE_STOW_B), None);
     }
 }

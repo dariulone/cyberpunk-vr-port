@@ -1,8 +1,9 @@
-//! The VR menu's native item tooltips without Codeware's undeclared-library loader (formerly main's
+//! The VR menu's undeclared external widget libraries without Codeware's loader (formerly main's
 //! src/Natives/MenuTooltip.cpp). A controller's stock SpawnFromExternal searches only its library's declared dependencies:
-//! the four tooltip libraries are loaded asynchronously here and declared, ready, as a dependency of the owner library
-//! right before the stock spawn. The dependency stays on the owner library: nested tooltip controllers resolve their lazy
-//! local modules through it. The engine still owns the widget's creation, initialization and attachment to the parent.
+//! the tooltip libraries and the inventory preview panel library are loaded asynchronously here and declared, ready, as a
+//! dependency of the owner library right before the stock spawn. The dependency stays on the owner library: nested
+//! controllers resolve their lazy local modules through it. The engine still owns the widget's creation, initialization
+//! and attachment to the parent.
 //! Two engine paths are hooked: the library's external spawn (where the dependency is declared, for the spawn this
 //! module started) and its external find (behind the same lock, so no find reads the dependencies while one is added).
 use super::lobby_rtti::{self as rt, A};
@@ -31,15 +32,16 @@ static mut ORIGINAL_SPAWN: *mut c_void = core::ptr::null_mut();
 static mut ORIGINAL_FIND: *mut c_void = core::ptr::null_mut();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-const PATHS: [&str; 4] = [
+const PATHS: [&str; 5] = [
     "base\\gameplay\\gui\\common\\tooltip\\itemtooltip.inkwidget",
     "base\\gameplay\\gui\\common\\tooltip\\new_itemtooltip.inkwidget",
     "base\\gameplay\\gui\\common\\tooltip\\cyberdecktooltip.inkwidget",
     "base\\gameplay\\gui\\common\\tooltip\\programtooltip.inkwidget",
+    "base\\gameplay\\gui\\fullscreen\\inventory\\inventory_screen.inkwidget",
 ];
 /// The bounded cache: one token a library, held for the process (no controller or widget handles, no arbitrary
 /// resources a script argument names).
-static LIBRARIES: Mutex<[Token; 4]> = Mutex::new([[0; 2]; 4]);
+static LIBRARIES: Mutex<[Token; PATHS.len()]> = Mutex::new([[0; 2]; PATHS.len()]);
 /// The owner libraries' dependencies: written under the write lock, read under the read lock.
 static DEPENDENCIES: RwLock<()> = RwLock::new(());
 /// The spawn this module started on this thread: the library's token, its path, the item.
@@ -110,8 +112,8 @@ unsafe fn declare_ready_library(owner: *mut c_void, path: u64, token: Token) {
         raise();
         libraries.push([path as usize, token[0], token[1]]);
         let n = DECLARED.fetch_add(1, Ordering::Relaxed);
-        if n < 4 {
-            cvr_host::log!("[menu-tooltip] a tooltip library declared on its owner (from Rust)\n");
+        if n < PATHS.len() {
+            cvr_host::log!("[menu-tooltip] an external widget library declared on its owner (from Rust)\n");
         }
     }
 }

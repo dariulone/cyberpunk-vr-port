@@ -12,6 +12,7 @@ extern "C" {
     static g_hasWeaponEquipped: bool;
     static g_isInVehicle: bool;
     static g_menuModeValue: i32;
+    fn VRIK_ReadCurrentBodyFrame(worldPosition: *mut f32, worldRotation: *mut f32, trackingYaw: *mut f32) -> bool;
 }
 
 #[derive(Clone, Copy)]
@@ -70,6 +71,134 @@ const HOLD_NONE: HoldSlot = HoldSlot {
 static HOLDS: Mutex<[HoldSlot; 2]> = Mutex::new([HOLD_NONE; 2]);
 static HOLD_ACTIVE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static HOLD_COMBAT: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// Exact 1-to-1 `climb_bridge.cpp:stopHand` world-space wall pin slot (zero entry ramp sag,
+/// transforms into live model space inside `VRIK_ApplyHandStop` via `VRIK_ReadCurrentBodyFrame`,
+/// survives Scanner open, 100 ms command lease, 0.95 m reach guard).
+#[derive(Clone, Copy)]
+struct WallPinSlot {
+    active: bool,
+    wrist_world: [f32; 3],
+    rot_world: [f32; 4],
+    expires_ms: u64,
+}
+const WALL_PIN_NONE: WallPinSlot = WallPinSlot {
+    active: false,
+    wrist_world: [0.0; 3],
+    rot_world: [0.0, 0.0, 0.0, 1.0],
+    expires_ms: 0,
+};
+static WALL_PINS: Mutex<[WallPinSlot; 2]> = Mutex::new([WALL_PIN_NONE; 2]);
+static WALL_PIN_ACTIVE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// Set a world-space Blade Protocol wall pin (`anchor - pin.offset + pin.correction`, `pin.rotation`).
+/// Transformed to live model space inside `VRIK_ApplyHandStop` with zero entry lag.
+pub fn set_wall_pin_world(side: usize, wrist_world: [f32; 3], rot_world: [f32; 4], ttl_ms: u64) {
+    if side >= 2
+        || !wrist_world.iter().all(|v| v.is_finite())
+        || !rot_world.iter().all(|v| v.is_finite())
+    {
+        return;
+    }
+    let n = (rot_world[0] * rot_world[0]
+        + rot_world[1] * rot_world[1]
+        + rot_world[2] * rot_world[2]
+        + rot_world[3] * rot_world[3])
+        .sqrt();
+    if n < 0.5 {
+        return;
+    }
+    let q = [rot_world[0] / n, rot_world[1] / n, rot_world[2] / n, rot_world[3] / n];
+    let now = tick_ms();
+    let mut g = WALL_PINS.lock().unwrap_or_else(|e| e.into_inner());
+    g[side] = WallPinSlot {
+        active: true,
+        wrist_world,
+        rot_world: q,
+        expires_ms: now.saturating_add(ttl_ms.clamp(40, 250)),
+    };
+    WALL_PIN_ACTIVE[side].store(true, Release);
+}
+
+/// Immediately clear a Blade Protocol wall pin on `side`.
+pub fn clear_wall_pin(side: usize) {
+    if side >= 2 {
+        return;
+    }
+    let mut g = WALL_PINS.lock().unwrap_or_else(|e| e.into_inner());
+    g[side] = WALL_PIN_NONE;
+    WALL_PIN_ACTIVE[side].store(false, Release);
+}
+
+/// True while a Blade Protocol wall pin is currently active on `side`.
+pub fn is_wall_pinned(side: usize) -> bool {
+    side < 2 && WALL_PIN_ACTIVE[side].load(Acquire)
+}
+
+/// True while either a wall pin OR a 6-DOF hold (including release fade) is active on `side`.
+pub fn is_holding_or_releasing(side: usize) -> bool {
+    side < 2 && (WALL_PIN_ACTIVE[side].load(Acquire) || HOLD_ACTIVE[side].load(Acquire))
+}
+
+/// Apply live world-space `WallPin` onto `(target, hand_rot)` in model space (`climb_bridge.cpp:408-417`).
+/// Persists across Scanner open so V stays anchored to a wall while scanning/quickhacking.
+pub unsafe fn apply_wall_pin(side: i32, target: *mut f32, hand_rot: *mut f32) -> bool {
+    if !(0..=1).contains(&side) || target.is_null() {
+        return false;
+    }
+    let s = side as usize;
+    if !WALL_PIN_ACTIVE[s].load(Acquire) {
+        return false;
+    }
+    if g_isInVehicle || g_menuModeValue != 0 {
+        clear_wall_pin(s);
+        return false;
+    }
+    let now = tick_ms();
+    let slot = {
+        let mut g = WALL_PINS.lock().unwrap_or_else(|e| e.into_inner());
+        if !g[s].active || now > g[s].expires_ms {
+            g[s] = WALL_PIN_NONE;
+            WALL_PIN_ACTIVE[s].store(false, Release);
+            return false;
+        }
+        g[s]
+    };
+    let mut body_pos = [0.0f32; 3];
+    let mut body_rot = [0.0f32; 4];
+    let mut yaw = 0.0f32;
+    if !VRIK_ReadCurrentBodyFrame(body_pos.as_mut_ptr(), body_rot.as_mut_ptr(), &mut yaw) {
+        return false;
+    }
+    let inv_body = [-body_rot[0], -body_rot[1], -body_rot[2], body_rot[3]];
+    let rel_w = [
+        slot.wrist_world[0] - body_pos[0],
+        slot.wrist_world[1] - body_pos[1],
+        slot.wrist_world[2] - body_pos[2],
+    ];
+    let wrist_m = crate::math::quat_rotate_vec(&inv_body, &rel_w);
+    if !finite3(wrist_m) {
+        return false;
+    }
+    let cur = [*target, *target.add(1), *target.add(2)];
+    let dx = wrist_m[0] - cur[0];
+    let dy = wrist_m[1] - cur[1];
+    let dz = wrist_m[2] - cur[2];
+    if (dx * dx + dy * dy + dz * dz).sqrt() > 0.95 {
+        return false;
+    }
+    *target = wrist_m[0];
+    *target.add(1) = wrist_m[1];
+    *target.add(2) = wrist_m[2];
+    if !hand_rot.is_null() {
+        let rot_m = qmul_xyzw(inv_body, slot.rot_world);
+        *hand_rot = rot_m[0];
+        *hand_rot.add(1) = rot_m[1];
+        *hand_rot.add(2) = rot_m[2];
+        *hand_rot.add(3) = rot_m[3];
+    }
+    true
+}
 
 fn tick_ms() -> u64 {
     // SAFETY: a plain OS call.
@@ -274,15 +403,18 @@ pub fn clear_hold(side: usize, fade_ms: u64) {
 pub fn clear_all_holds() {
     let mut g = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
     *g = [HOLD_NONE; 2];
+    let mut wp = WALL_PINS.lock().unwrap_or_else(|e| e.into_inner());
+    *wp = [WALL_PIN_NONE; 2];
     for s in 0..2 {
         HOLD_ACTIVE[s].store(false, Release);
         HOLD_COMBAT[s].store(false, Release);
+        WALL_PIN_ACTIVE[s].store(false, Release);
     }
 }
 
-/// True while a combat `BladeHold` / `PierceRail` is active on `side` (keeps combat elbow swivel alive in `arm.rs`).
+/// True while a combat `BladeHold`, `PierceRail`, or `WallPin` is active on `side` (keeps combat elbow swivel alive in `arm.rs`).
 pub fn preserves_combat(side: usize) -> bool {
-    side < 2 && HOLD_COMBAT[side].load(Acquire)
+    side < 2 && (HOLD_COMBAT[side].load(Acquire) || WALL_PIN_ACTIVE[side].load(Acquire))
 }
 
 /// Apply active 6-DOF compliant `BladeHold` / `PierceRail` onto `(target, handRot)` in `VRIK_ApplyHandStop`.

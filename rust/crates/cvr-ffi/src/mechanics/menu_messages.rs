@@ -55,34 +55,13 @@ fn same(a: Option<&Thread>, b: &Thread) -> bool {
 
 // ---------------------------------------------------------------- text
 fn ulen(s: &str) -> usize {
-    s.chars().count()
+    k::display_units(s)
 }
 pub(super) fn wrap(s: &str, n: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for para in s.split('\n') {
-        let (mut line, mut len) = (String::new(), 0usize);
-        for word in para.split_whitespace() {
-            let wl = ulen(word);
-            if len > 0 && len + 1 + wl > n {
-                lines.push(std::mem::take(&mut line));
-                (line, len) = (word.to_string(), wl);
-            } else if len > 0 {
-                line.push(' ');
-                line.push_str(word);
-                len += 1 + wl;
-            } else {
-                (line, len) = (word.to_string(), wl);
-            }
-        }
-        lines.push(line);
-    }
-    while lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    lines
+    k::wrap_text(s, n, true)
 }
 pub(super) fn chars_for(w: f64, fs: f64) -> usize {
-    8f64.max((w / (fs * 0.50)).floor()) as usize
+    8f64.max((w / (fs * 0.54)).floor()) as usize
 }
 
 // ---------------------------------------------------------------- the tabs
@@ -232,7 +211,7 @@ fn bubble_row(msg: &d::Message) -> Row {
     let text_h = if msg.text.is_empty() { 0.0 } else { lines.len() as f64 * LINE };
     let img_h = if msg.image.is_some() { 300.0 } else { 0.0 };
     let bh = 84f64.max(text_h + img_h + 44.0);
-    let bw = if msg.image.is_some() { BUBBLE_W } else { BUBBLE_W.min(200f64.max((widest * FS * 0.50).floor() + 80.0)) };
+    let bw = if msg.image.is_some() { BUBBLE_W } else { BUBBLE_W.min(200f64.max((widest * FS * 0.54).floor() + 84.0)) };
     let (player, quest, image) = (msg.player, msg.quest, msg.image.clone());
     let text = lines.join("\n");
     Row {

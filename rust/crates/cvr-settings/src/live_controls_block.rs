@@ -101,7 +101,7 @@ pub struct LiveControls {
     pub xrWheelGrab: i32,
     /// how near the animated hand the controller must be for the grip to mean "grab", metres. Default 0.28.
     pub xrWheelRadius: f32,
-    /// bike/other mount hand travel to full lock per side (30..120, else 90); a car's is its cabin wheel's (WheelRange.hpp, 1:1)
+    /// car wheel full lock per side (30..162.5, default 162.5 = 1:1 with cabin wheel; legacy 180 clamps to 162.5); non-car/non-bike mounts keep 30..120, else 90
     pub xrWheelSteerMaxDeg: f32,
     pub xrBikeBarLockDeg: f32,
     pub xrBikeBodyLean: f32,

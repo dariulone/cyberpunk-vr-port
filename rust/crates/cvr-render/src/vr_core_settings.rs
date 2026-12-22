@@ -12,7 +12,6 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::*};
 use cvr_settings::{launcher, lc, lc_set};
 
 extern "C" {
-    fn CyberpunkVR_HeadsetDefaultFovDeg() -> f32;
     fn ApplyLauncherDebugGate();
 }
 
@@ -607,15 +606,19 @@ pub extern "C" fn GetForcedWindowHeight() -> u32 {
 pub extern "C" fn GetDisableRoll() -> i32 {
     0
 }
-/// The ini's number always wins; only when it leaves this at 0 does the per-headset measured default apply.
+/// xr_force_fov as vrport.ini wrote it, or 0 for none. The per-headset measured default (#420's table) is NOT
+/// applied here: it silently forced the symmetric projection on every headset in the table, and the symmetric
+/// path could not keep the world, the planes and the submit together under engine stereo -- the black frame of
+/// #467. The windows already cover those headsets; an explicit ini force still means a symmetric FOV, now as a
+/// symmetric window (cvr_camera::projection::symmetric_windows).
 #[no_mangle]
 pub extern "C" fn GetForcedFov() -> f32 {
     let from_ini = lc!(xrForceFov);
     if from_ini > 1.0 && from_ini < 170.0 {
-        return from_ini;
+        from_ini
+    } else {
+        0.0
     }
-    // SAFETY: the C++ half's function.
-    unsafe { CyberpunkVR_HeadsetDefaultFovDeg() }
 }
 #[no_mangle]
 pub extern "C" fn GetMenuFov() -> f32 {

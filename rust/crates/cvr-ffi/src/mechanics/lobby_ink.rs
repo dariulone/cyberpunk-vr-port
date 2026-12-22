@@ -268,9 +268,9 @@ pub(super) fn speaker(parent: &Handle, x: f64, y: f64, sz: f64, waves: usize, co
     }
     out
 }
-/// M.fit: the font size that fits the text's characters into the width.
+/// M.fit: the font size that fits the text's display columns into the width (wide CJK glyphs count as 2).
 pub(super) fn fit(s: &str, width: f64, sz: f64, least: f64) -> f64 {
-    let n = s.chars().count();
+    let n = super::menu_ink::display_units(s);
     if n == 0 {
         return sz;
     }

@@ -516,9 +516,13 @@ pub struct Prepared {
     pub reactive: Option<ID3D12Resource>,
     pub transparency: Option<ID3D12Resource>,
 }
+/// Evict cached descriptor-heap bindings (which hold strong COM references to the engine's render targets)
+/// once unused for this many `bind()` calls (~21-32 frames), so video/gamma target rebuilds never pin old VRAM.
+const STALE_BIND_WINDOW: u64 = 64;
 struct Binding {
     sources: [Option<ID3D12Resource>; 6],
     heap: ID3D12DescriptorHeap,
+    last_used: u64,
 }
 #[derive(Default)]
 struct State {
@@ -527,6 +531,7 @@ struct State {
     prepare: Option<ID3D12PipelineState>,
     composite: Option<ID3D12PipelineState>,
     bindings: Vec<Binding>,
+    bind_seq: u64,
     stride: u32,
     center: Prepared,
     periphery: Prepared,
@@ -577,13 +582,25 @@ impl State {
         let reactive_src = if masks.reactive.is_null() { s.color } else { masks.reactive };
         let transparency_src = if distinct_transparency { masks.transparency } else { s.color };
         let wanted = [s.color, s.depth, s.motion, s.output, reactive_src, transparency_src];
+        self.bind_seq = self.bind_seq.wrapping_add(1);
+        let seq = self.bind_seq;
         if let Some(i) = self
             .bindings
             .iter()
             .position(|b| b.sources.iter().zip(wanted).all(|(have, want)| raw(have) == want))
         {
-            return Some(i);
+            self.bindings[i].last_used = seq;
+            let last = self.bindings.len() - 1;
+            if i != last {
+                let hit = self.bindings.remove(i);
+                self.bindings.push(hit);
+            }
+            if self.bindings.len() > 1 && seq.wrapping_sub(self.bindings[0].last_used) > STALE_BIND_WINDOW {
+                self.bindings.retain(|b| seq.wrapping_sub(b.last_used) <= STALE_BIND_WINDOW);
+            }
+            return Some(self.bindings.len() - 1);
         }
+        self.bindings.retain(|b| seq.wrapping_sub(b.last_used) <= STALE_BIND_WINDOW);
         let device = self.device.clone()?;
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -664,6 +681,7 @@ impl State {
             self.bindings.push(Binding {
                 sources: wanted.map(|p| borrowed(&p).cloned()),
                 heap,
+                last_used: seq,
             });
         }
         Some(self.bindings.len() - 1)
@@ -671,6 +689,11 @@ impl State {
 }
 
 impl Gpu {
+    /// Drops cached descriptor-heap bindings and their strong references to engine render targets
+    /// (in-flight GPU lists retain their own references via `command_resources::keep`).
+    pub fn clear_bindings(&self) {
+        self.lock().bindings.clear();
+    }
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -1143,10 +1166,12 @@ cbuffer Constants : register(b0) { uint2 size; uint flags; uint unused; }
 }
 "#;
 
+const MERGE_STALE_BIND_WINDOW: u64 = 32;
 struct MergeBinding {
     sources: [usize; 4],
     _held: Vec<ID3D12Resource>,
     heap: ID3D12DescriptorHeap,
+    last_used: u64,
 }
 #[derive(Default)]
 struct MergeState {
@@ -1157,6 +1182,7 @@ struct MergeState {
     /// NON_PIXEL_SHADER_RESOURCE between uses, and its size.
     merged: [Option<(ID3D12Resource, u32, u32)>; 2],
     bindings: Vec<MergeBinding>,
+    bind_seq: u64,
     stride: u32,
     failed: bool,
 }
@@ -1287,9 +1313,21 @@ impl MergeState {
     }
     fn bind(&mut self, reactive: *mut c_void, scopes: [*mut c_void; 2], merged: &ID3D12Resource) -> Option<ID3D12DescriptorHeap> {
         let key = [reactive as usize, scopes[0] as usize, scopes[1] as usize, merged.as_raw() as usize];
-        if let Some(b) = self.bindings.iter().find(|b| b.sources == key) {
-            return Some(b.heap.clone());
+        self.bind_seq = self.bind_seq.wrapping_add(1);
+        let seq = self.bind_seq;
+        if let Some(i) = self.bindings.iter().position(|b| b.sources == key) {
+            self.bindings[i].last_used = seq;
+            let last = self.bindings.len() - 1;
+            if i != last {
+                let hit = self.bindings.remove(i);
+                self.bindings.push(hit);
+            }
+            if self.bindings.len() > 1 && seq.wrapping_sub(self.bindings[0].last_used) > MERGE_STALE_BIND_WINDOW {
+                self.bindings.retain(|b| seq.wrapping_sub(b.last_used) <= MERGE_STALE_BIND_WINDOW);
+            }
+            return Some(self.bindings.last()?.heap.clone());
         }
+        self.bindings.retain(|b| seq.wrapping_sub(b.last_used) <= MERGE_STALE_BIND_WINDOW);
         let device = self.device.clone()?;
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -1328,7 +1366,7 @@ impl MergeState {
             if self.bindings.len() >= 8 {
                 self.bindings.remove(0);
             }
-            self.bindings.push(MergeBinding { sources: key, _held: held, heap: heap.clone() });
+            self.bindings.push(MergeBinding { sources: key, _held: held, heap: heap.clone(), last_used: seq });
             Some(heap)
         }
     }
@@ -2697,6 +2735,108 @@ mod tests {
             }
             assert_eq!(at(o + 24, 24), [0, 0, one, one], "the centre's own output");
             rb.Unmap(0, None);
+        }
+    }
+
+    #[test]
+    fn stale_bindings_evict_and_release_old_target_references() {
+        let _warp = WARP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return };
+            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else { return };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else { return };
+            let make_tex = |format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS| {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 16,
+                    Height: 16,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &d,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut r,
+                    )
+                    .unwrap();
+                r.unwrap()
+            };
+            let refcount = |r: &ID3D12Resource| -> u32 {
+                let vtbl = *(r.as_raw() as *const *const usize);
+                let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 = core::mem::transmute(*vtbl.add(1));
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 = core::mem::transmute(*vtbl.add(2));
+                let _ = add_ref(r.as_raw());
+                release(r.as_raw())
+            };
+
+            let gpu = Gpu::default();
+            let center = Region { x: 4, y: 4, width: 8, height: 8, source_x: 4, source_y: 4, input_w: 8, input_h: 8 };
+            let periph = Region { x: 0, y: 0, width: 8, height: 8, source_x: 0, source_y: 0, input_w: 8, input_h: 8 };
+            assert!(gpu.initialize(&device, center, periph));
+
+            let old_c = make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+            let old_d = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+            let old_m = make_tex(DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+            let old_o = make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let new_c = make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+            let new_d = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+            let new_m = make_tex(DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+            let new_o = make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let mk_src = |c: &ID3D12Resource, d: &ID3D12Resource, m: &ID3D12Resource, o: &ID3D12Resource| Source {
+                color: c.as_raw(),
+                depth: d.as_raw(),
+                motion: m.as_raw(),
+                output: o.as_raw(),
+                render_w: 16,
+                render_h: 16,
+                output_w: 16,
+                output_h: 16,
+                color_x: 0,
+                color_y: 0,
+                depth_x: 0,
+                depth_y: 0,
+                motion_x: 0,
+                motion_y: 0,
+                motion_scale_x: 1.0,
+                motion_scale_y: 1.0,
+                low_motion: true,
+                inverted: false,
+            };
+            let old_src = mk_src(&old_c, &old_d, &old_m, &old_o);
+            let new_src = mk_src(&new_c, &new_d, &new_m, &new_o);
+
+            assert_eq!(refcount(&old_o), 1);
+            assert!(gpu.lock().bind(&old_src, Masks::default()).is_some());
+            assert!(refcount(&old_o) > 1, "cached binding should retain old target while active");
+
+            // Simulate settings apply: engine switches permanently to `new_src`.
+            // After STALE_BIND_WINDOW + 1 binds of `new_src`, `old_src` must be evicted and its COM ref dropped.
+            for _ in 0..=STALE_BIND_WINDOW {
+                assert!(gpu.lock().bind(&new_src, Masks::default()).is_some());
+            }
+            assert_eq!(gpu.lock().bindings.len(), 1);
+            assert_eq!(refcount(&old_o), 1, "stale binding leaked COM ref on old output target");
+            assert_eq!(refcount(&old_c), 1, "stale binding leaked COM ref on old color target");
+
+            // Explicit clear_bindings() immediately drops even active cached COM refs.
+            assert!(refcount(&new_o) > 1);
+            gpu.clear_bindings();
+            assert_eq!(gpu.lock().bindings.len(), 0);
+            assert_eq!(refcount(&new_o), 1, "clear_bindings did not release cached target ref");
         }
     }
 }

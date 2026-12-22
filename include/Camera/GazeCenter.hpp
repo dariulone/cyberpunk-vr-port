@@ -25,7 +25,7 @@ inline Center FromWindows(float up0,float down0,float up1,float down1) {
     const float tangentY=.5f*(std::tan(thetaMid)+middle);
     const float half=(up0-down0+up1-down1)*.25f;
     if(!std::isfinite(tangentY) || !std::isfinite(half) || half<.05f || std::abs(tangentY)>1.f)return {};
-    return {tangentY,(tangentY-middle)/half};
+    return {tangentY,tangentY/half};
 }
 inline void Publish(Center value){centerBits.store(std::bit_cast<uint64_t>(value),std::memory_order_release);}
 inline Center Read(){return headLook.load(std::memory_order_relaxed) ? std::bit_cast<Center>(centerBits.load(std::memory_order_acquire)) : Center{};}

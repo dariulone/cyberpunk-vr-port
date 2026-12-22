@@ -187,6 +187,9 @@ fn ensure(m: &mut Menu) {
         inv.started = true;
         inv.s.filter = "all".into();
         inv.model = idt::character_model();
+        if inv.model {
+            iv::preview_prefetch();
+        }
     }
     if inv.ctx.is_none() {
         inv.ctx = Some(idt::open());
@@ -1185,7 +1188,10 @@ pub(super) fn update(m: &mut Menu) {
     if m.gp.inv.ctx.is_none() {
         return;
     }
-    iv::preview_update(m);
+    if iv::preview_update(m) {
+        gp::redraw(m);
+        return;
+    }
     if !m.gp.inv.s.wardrobe {
         if m.gp.inv.s.backpack {
             backpack_update(m);
@@ -1524,7 +1530,7 @@ fn wardrobe(m: &mut Menu, p: &Handle, origin: f64, apartment: bool) {
     iv::preview_show(m, p, 488.0, 80.0, 578.0, 1210.0, Some("Wardrobe"));
     k::text(p, right_x + 14.0, 96.0, 330.0, 48.0, &k::upper(&idt::wd_text("Story-base-gameplay-gui-fullscreen-wardrobe-wardrobe_fullscreen-_localizationString6")), 26.0, k::WHITE, "left", false);
     let source = k::upper(&idt::wd_source());
-    let sw = 340f64.min((source.chars().count() as f64 * 22.0 * 0.56).floor() + 44.0);
+    let sw = 340f64.min((k::display_units(&source) as f64 * 22.0 * 0.56).floor() + 44.0);
     let b = gp::hub_action(
         m,
         p,

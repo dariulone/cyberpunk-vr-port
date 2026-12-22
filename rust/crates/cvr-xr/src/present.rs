@@ -10,12 +10,17 @@
 //! The .cpp's OnPresent forwards to `cvr_xr_on_present` with a host of the manager's members and calls; the switches
 //! are switches.rs', the presented frame presented.rs' and the submission's state submit_state.rs'. The unit tests below check the sizes and the log lines.
 
-/// The mono eye poses' render size: the swapchain's buffer, or the back buffer's when the swapchain's is unset.
-pub fn mono_size(buffer: (u32, u32), resource: (u64, u32)) -> (f32, f32) {
+/// The mono eye poses' render size: the swapchain's buffer, or the back buffer's when the swapchain's is unset;
+/// the width is halved under engine stereo (one eye of the side-by-side frame) so `forced_projection_fov` uses
+/// per-eye aspect even when `xr_asym_projection=0` and `xr_force_fov > 0`.
+pub fn mono_size(buffer: (u32, u32), resource: (u64, u32), engine_stereo: bool) -> (f32, f32) {
     let (mut width, mut height) = (buffer.0 as f32, buffer.1 as f32);
     if (width <= 1.0 || height <= 1.0) && resource.0 != 0 && resource.1 != 0 {
         width = resource.0 as f32;
         height = resource.1 as f32;
+    }
+    if engine_stereo && width > 1.0 {
+        width *= 0.5;
     }
     (width, height)
 }
@@ -44,6 +49,9 @@ pub fn present_line(hwnd: usize, size: (u32, u32), format: u32, index: u32, reso
         i32::from(running)
     )
 }
+
+#[cfg(not(test))]
+pub use abi::{cvr_xr_on_present_resolved, ResolvedPresent};
 
 #[cfg(not(test))]
 mod abi {
@@ -94,30 +102,21 @@ mod abi {
         cvr_host::log::write(text);
     }
 
-    /// # Safety
-    /// `host` is the manager's live host; `swap_chain` is null or the game's swapchain.
-    #[no_mangle]
-    pub unsafe extern "C" fn cvr_xr_on_present(host: *const PresentHost, swap_chain: *mut c_void) {
-        // SAFETY: as the caller vouches, for the host's members and calls throughout.
-        let Some(h) = (unsafe { host.as_ref() }) else { return };
-        let switches = &crate::switches::SWITCHES;
-        let mut slots = PresentSlots {
-            hand_tracking_mode: switches.hand_tracking_mode.load(Relaxed),
-            weapon_aim_enable: switches.weapon_aim_enable.load(Relaxed),
-            immersive_holsters: switches.immersive_holsters.load(Relaxed),
-            body_hands_only: switches.body_hands_only.load(Relaxed),
-            camera_offset: [0.0; 3],
-            log_diag_request: switches.log_diag_request.load(Relaxed),
-            reload_glow: switches.reload_glow.load(Relaxed),
-        };
-        unsafe {
-            (h.camera_offset)(h.ctx, slots.camera_offset.as_mut_ptr());
-            let block = crate::published::cvr_xr_publish_present_slots(&slots);
-            if !block.is_null() {
-                switches.shared_hands.store(block, Relaxed);
-            }
-        }
-        let Some(chain) = (unsafe { IDXGISwapChain::from_raw_borrowed(&swap_chain) }) else { return };
+    /// Pre-resolved swapchain frame passed from `PresentContext` so `cvr-xr` never re-queries
+    /// `IDXGISwapChain3::GetCurrentBackBufferIndex` or falls back to index `0`.
+    #[repr(C)]
+    pub struct ResolvedPresent {
+        pub hwnd: *mut c_void,
+        pub buffer_width: u32,
+        pub buffer_height: u32,
+        pub buffer_format: u32,
+        pub index: u32,
+        pub back_buffer: *mut c_void,
+        pub resource_desc: D3D12_RESOURCE_DESC,
+        pub valid_backbuffer: bool,
+    }
+
+    unsafe fn run_present(h: &PresentHost, resolved: &ResolvedPresent) {
         // SAFETY: the C++ half's switch and counters.
         unsafe {
             if core::ptr::read_volatile(&raw const CyberpunkVR_RuntimeDiagnostics) != 0 {
@@ -135,32 +134,35 @@ mod abi {
         crate::xr_trace::phase_end(crate::xr_trace::PHASE_FLUSH_HANDS, phase);
         crate::present_diag::cvr_xr_vrik_rate_log(count);
 
-        // SAFETY: the game's swapchain, borrowed for this call.
-        let Ok(desc) = (unsafe { chain.GetDesc() }) else {
-            log("OpenXRManager: Present hook could not read swapchain desc.\n");
-            return;
-        };
-        let index = chain.cast::<IDXGISwapChain3>().map(|c| unsafe { c.GetCurrentBackBufferIndex() }).unwrap_or(0);
-        let back: Option<ID3D12Resource> = unsafe { chain.GetBuffer(index) }.ok();
-        let resource = back.as_ref().map(|b| unsafe { b.GetDesc() }).unwrap_or_default();
-        let buffer = &desc.BufferDesc;
+        let resource = resolved.resource_desc;
+        let engine_stereo = unsafe { cvr_engine_stereo_enabled() };
 
         // Zeroed, as the .cpp's `{}` arrays were (an unused eye keeps an all-zero pose).
         // SAFETY: plain floats.
         let (mut poses, mut centres, mut fovs): ([xr::Posef; 2], [xr::Posef; 2], [xr::Fovf; 2]) =
             unsafe { (core::mem::zeroed(), core::mem::zeroed(), core::mem::zeroed()) };
         let mut views = [false; 2];
-        if mono {
-            let (fov_width, fov_height) = mono_size((buffer.Width, buffer.Height), (resource.Width, resource.Height));
-            let mut inputs =
-                MonoInputs { present: count, fov_width, fov_height, asym_guard: 0.0, asym_target: 0.0, asym_active: false };
+        if mono && resolved.valid_backbuffer && !resolved.back_buffer.is_null() {
+            let (fov_width, fov_height) = mono_size(
+                (resolved.buffer_width, resolved.buffer_height),
+                (resource.Width, resource.Height),
+                engine_stereo,
+            );
+            let mut inputs = MonoInputs {
+                present: count,
+                fov_width,
+                fov_height,
+                asym_guard: 0.0,
+                asym_target: 0.0,
+                asym_active: false,
+                forced: 0.0,
+            };
             // SAFETY: the host's call; the outputs are arrays of two.
             unsafe {
                 cvr_projection_window_params(true, &mut inputs.asym_guard, &mut inputs.asym_target);
-                inputs.asym_active = cvr_camera::projection::asym_active(
-                    core::ptr::read_volatile(&raw const CyberpunkVR_AsymProjection),
-                    GetForcedFov(),
-                );
+                inputs.forced = GetForcedFov();
+                inputs.asym_active =
+                    cvr_camera::projection::asym_active(core::ptr::read_volatile(&raw const CyberpunkVR_AsymProjection));
                 crate::mono_eyes::cvr_xr_mono_eye_poses(
                     &inputs,
                     poses.as_mut_ptr(),
@@ -169,34 +171,32 @@ mod abi {
                     views.as_mut_ptr(),
                 );
             }
-        }
-        if mono {
-            if let Some(back) = back.as_ref() {
-                // SAFETY: the host's call with this present's back buffer and poses.
-                let phase = crate::xr_trace::phase_start();
-                let ok = unsafe {
-                    (h.capture_mono)(
-                        h.ctx,
-                        back.as_raw(),
-                        &resource,
-                        count,
-                        poses.as_ptr(),
-                        fovs.as_ptr(),
-                        views.as_ptr(),
-                        centres.as_ptr(),
-                    )
-                };
-                crate::xr_trace::phase_end(crate::xr_trace::PHASE_CAPTURE, phase);
-                if !ok && count % 300 == 1 {
-                    log(&mono_failure_line(count, views));
-                }
+            // SAFETY: the host's call with this present's back buffer and poses.
+            let phase = crate::xr_trace::phase_start();
+            let ok = unsafe {
+                (h.capture_mono)(
+                    h.ctx,
+                    resolved.back_buffer,
+                    &resource,
+                    count,
+                    poses.as_ptr(),
+                    fovs.as_ptr(),
+                    views.as_ptr(),
+                    centres.as_ptr(),
+                )
+            };
+            crate::xr_trace::phase_end(crate::xr_trace::PHASE_CAPTURE, phase);
+            if !ok && count % 300 == 1 {
+                log(&mono_failure_line(count, views));
             }
         }
         // SAFETY: the host's calls.
         unsafe { (h.ticks)(h.ctx) };
-        let engine_stereo = unsafe { cvr_engine_stereo_enabled() };
+        if !resolved.valid_backbuffer {
+            return;
+        }
         let (width, height, format) = presented(
-            (buffer.Width, buffer.Height, buffer.Format.0 as u32),
+            (resolved.buffer_width, resolved.buffer_height, resolved.buffer_format),
             (resource.Width, resource.Height, resource.Format.0 as u32),
             engine_stereo,
         );
@@ -209,7 +209,7 @@ mod abi {
             *presented_frame.width.get() = width;
             *presented_frame.height.get() = height;
             *presented_frame.format.get() = format;
-            *presented_frame.buffer_index.get() = index;
+            *presented_frame.buffer_index.get() = resolved.index;
             *presented_frame.serial.get() = count;
             last
         };
@@ -218,20 +218,95 @@ mod abi {
             // SAFETY: the frame last held is an ID3D12Resource this side releases once.
             drop(unsafe { ID3D12Resource::from_raw(last) });
         }
-        drop(back);
         // SAFETY: the C++ half's switch.
         let diagnostics = unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_RuntimeDiagnostics) } != 0;
         if diagnostics && count % 300 == 1 {
             let running = crate::events::session_running();
             log(&present_line(
-                desc.OutputWindow.0 as usize,
-                (buffer.Width, buffer.Height),
-                buffer.Format.0 as u32,
-                index,
+                resolved.hwnd as usize,
+                (resolved.buffer_width, resolved.buffer_height),
+                resolved.buffer_format,
+                resolved.index,
                 (resource.Width, resource.Height),
                 running,
             ));
         }
+    }
+
+    /// Publish present slots common to both entrypoints.
+    unsafe fn publish_slots(h: &PresentHost) {
+        let switches = &crate::switches::SWITCHES;
+        let mut slots = PresentSlots {
+            hand_tracking_mode: switches.hand_tracking_mode.load(Relaxed),
+            weapon_aim_enable: switches.weapon_aim_enable.load(Relaxed),
+            immersive_holsters: switches.immersive_holsters.load(Relaxed),
+            body_hands_only: switches.body_hands_only.load(Relaxed),
+            camera_offset: [0.0; 3],
+            log_diag_request: switches.log_diag_request.load(Relaxed),
+            reload_glow: switches.reload_glow.load(Relaxed),
+        };
+        unsafe {
+            (h.camera_offset)(h.ctx, slots.camera_offset.as_mut_ptr());
+            let block = crate::published::cvr_xr_publish_present_slots(&slots);
+            if !block.is_null() {
+                switches.shared_hands.store(block, Relaxed);
+            }
+        }
+    }
+
+    /// Preferred entrypoint when `PresentContext` already resolved the swapchain's backbuffer index and resource.
+    ///
+    /// # Safety
+    /// `host` and `resolved` are valid for this call.
+    #[no_mangle]
+    pub unsafe extern "C" fn cvr_xr_on_present_resolved(host: *const PresentHost, resolved: *const ResolvedPresent) {
+        // SAFETY: as the caller vouches.
+        let (Some(h), Some(r)) = (unsafe { host.as_ref() }, unsafe { resolved.as_ref() }) else { return };
+        unsafe {
+            publish_slots(h);
+            run_present(h, r);
+        }
+    }
+
+    /// # Safety
+    /// `host` is the manager's live host; `swap_chain` is null or the game's swapchain.
+    #[no_mangle]
+    pub unsafe extern "C" fn cvr_xr_on_present(host: *const PresentHost, swap_chain: *mut c_void) {
+        // SAFETY: as the caller vouches, for the host's members and calls throughout.
+        let Some(h) = (unsafe { host.as_ref() }) else { return };
+        unsafe { publish_slots(h) };
+        let Some(chain) = (unsafe { IDXGISwapChain::from_raw_borrowed(&swap_chain) }) else { return };
+        // SAFETY: the game's swapchain, borrowed for this call.
+        let Ok(desc) = (unsafe { chain.GetDesc() }) else {
+            log("OpenXRManager: Present hook could not read swapchain desc.\n");
+            return;
+        };
+        // Never fall back to index 0 when IDXGISwapChain3 is unavailable: touching a non-current backbuffer
+        // triggers DXGI_ERROR_ACCESS_DENIED (0x887A002B) device removal on D3D12.
+        let index = match chain.cast::<IDXGISwapChain3>() {
+            Ok(c) => Some(unsafe { c.GetCurrentBackBufferIndex() }),
+            Err(_) => {
+                static WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, Relaxed) {
+                    log("OpenXRManager: IDXGISwapChain3 unavailable in OnPresent; skipping backbuffer capture instead of guessing index 0.\n");
+                }
+                None
+            }
+        };
+        let back: Option<ID3D12Resource> = index.and_then(|i| unsafe { chain.GetBuffer(i) }.ok());
+        let resource = back.as_ref().map(|b| unsafe { b.GetDesc() }).unwrap_or_default();
+        let resolved = ResolvedPresent {
+            hwnd: desc.OutputWindow.0,
+            buffer_width: desc.BufferDesc.Width,
+            buffer_height: desc.BufferDesc.Height,
+            buffer_format: desc.BufferDesc.Format.0 as u32,
+            index: index.unwrap_or(0),
+            back_buffer: back.as_ref().map_or(core::ptr::null_mut(), |b| b.as_raw()),
+            resource_desc: resource,
+            valid_backbuffer: index.is_some() && back.is_some(),
+        };
+        unsafe { run_present(h, &resolved) };
+        drop(back);
     }
 }
 
@@ -242,11 +317,14 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(mono_size((2064, 2208), (4128, 2208)), (2064.0, 2208.0));
+        assert_eq!(mono_size((2064, 2208), (4128, 2208), false), (2064.0, 2208.0));
+        // Under engine stereo the SBS backbuffer width is halved to one eye so forced_projection_fov uses per-eye aspect.
+        assert_eq!(mono_size((4128, 2208), (4128, 2208), true), (2064.0, 2208.0));
         // An unset swapchain size falls back to the back buffer's, only when the back buffer's is known.
-        assert_eq!(mono_size((0, 0), (1920, 1080)), (1920.0, 1080.0));
-        assert_eq!(mono_size((1, 900), (1920, 1080)), (1920.0, 1080.0));
-        assert_eq!(mono_size((0, 0), (0, 1080)), (0.0, 0.0));
+        assert_eq!(mono_size((0, 0), (1920, 1080), false), (1920.0, 1080.0));
+        assert_eq!(mono_size((0, 0), (3840, 1080), true), (1920.0, 1080.0));
+        assert_eq!(mono_size((1, 900), (1920, 1080), false), (1920.0, 1080.0));
+        assert_eq!(mono_size((0, 0), (0, 1080), false), (0.0, 0.0));
         // The back buffer's size and format win; engine stereo halves the width.
         assert_eq!(presented((800, 600, 28), (1920, 1080, 87), false), (1920, 1080, 87));
         assert_eq!(presented((800, 600, 28), (0, 0, 0), false), (800, 600, 28));

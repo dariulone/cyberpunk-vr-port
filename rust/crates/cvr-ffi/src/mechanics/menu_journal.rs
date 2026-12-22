@@ -9,7 +9,6 @@ use super::menu_gameplay::{self as gp, t};
 use super::menu_gpdata as gd;
 use super::menu_ink as k;
 use super::menu_locale as loc;
-use super::lobby_rtti::A;
 use red4ext_abi::handle::Handle;
 use std::rc::Rc;
 
@@ -57,20 +56,24 @@ fn crosshair(p: &Handle, x: f64, y: f64, size: f64, col: [f64; 3]) {
     gp::line(p, x + size - 5.0, y + m, x + size + 4.0, y + m, col, 1.0, 2.0);
 }
 const CHIP_H: f64 = 46.0;
+struct TrackChip {
+    bg: Handle,
+    label: Option<Handle>,
+    tracked: bool,
+}
 /// TRACKING SAYS SO: an active objective's state at its row's right end -- TRACK (an outlined chip with a crosshair, lit
-/// with the row's hover) or TRACKING (filled yellow, the tracked quest's colour). Drawing only: the row stays the button.
-/// The chip's fill for the hover to light (none for the tracked one, which stays as it is).
-fn track_chip(p: &Handle, x: f64, y: f64, chip_w: f64, tracked: bool) -> Option<Handle> {
+/// with the row's hover) or TRACKING (filled yellow, flipping to red UNTRACK on hover so the row toggles cleanly).
+fn track_chip(p: &Handle, x: f64, y: f64, chip_w: f64, tracked: bool) -> TrackChip {
     if tracked {
-        k::round_fill(p, x, y, chip_w, CHIP_H, k::YELLOW, 0.9, Some(6.0));
-        k::text(p, x, y, chip_w, CHIP_H, &super::menu_locale::tr("ОТСЛЕЖИВАЕТСЯ", "TRACKING"), 23.0, k::BLACK, "center", false);
-        return None;
+        let bg = k::round_fill(p, x, y, chip_w, CHIP_H, k::YELLOW, 0.9, Some(6.0));
+        let lbl = k::text(p, x, y, chip_w, CHIP_H, &super::menu_locale::tr("ОТСЛЕЖИВАЕТСЯ", "TRACKING"), 23.0, k::BLACK, "center", false);
+        return TrackChip { bg, label: Some(lbl), tracked: true };
     }
     let bg = k::round_fill(p, x, y, chip_w, CHIP_H, k::CYAN, 0.08, Some(6.0));
     k::round_edge(p, x, y, chip_w, CHIP_H, k::CYAN, 0.8, Some(6.0));
     crosshair(p, x + 17.0, y + 14.0, 18.0, k::CYAN);
     k::text(p, x + 46.0, y, chip_w - 54.0, CHIP_H, &super::menu_locale::tr("ОТСЛЕЖИВАТЬ", "TRACK"), 23.0, k::CYAN, "center", false);
-    Some(bg)
+    TrackChip { bg, label: None, tracked: false }
 }
 fn book(p: &Handle, x: f64, y: f64, size: f64, col: [f64; 3]) {
     k::round_edge(p, x, y, size * 0.73, size, col, 0.9, Some(2.0));
@@ -189,9 +192,16 @@ pub(super) fn journal(m: &mut Menu, p: &Handle, p2: &Handle) {
             Some(Rc::new(move |h, _| ink::opacity(&bg, if h { 0.25 } else if on { 0.16 } else { 0.035 }))),
         );
     }
+    // Live tracked entry & its ancestor hashes (sub-objective -> objective -> phase -> quest)
+    // so both panels reflect track/untrack toggles immediately on the click frame.
+    let jm = super::menu_rt::jm();
+    let tracked_hashes = gd::tracked_ancestor_hashes(&jm);
     // the chip and the list's TRACKED label as wide as the language's words need
     let tr = super::menu_locale::tr;
-    let chip_w = 176f64.max((label_w(&tr("ОТСЛЕЖИВАЕТСЯ", "TRACKING"), 23.0)).ceil() + 64.0).max((label_w(&tr("ОТСЛЕЖИВАТЬ", "TRACK"), 23.0)).ceil() + 66.0);
+    let chip_w = 176f64
+        .max((label_w(&tr("ОТСЛЕЖИВАЕТСЯ", "TRACKING"), 23.0)).ceil() + 64.0)
+        .max((label_w(&tr("НЕ ОТСЛЕЖИВАТЬ", "UNTRACK"), 23.0)).ceil() + 64.0)
+        .max((label_w(&tr("ОТСЛЕЖИВАТЬ", "TRACK"), 23.0)).ceil() + 66.0);
     let tag_w = 140f64.max((label_w(&tr("ОТСЛЕЖИВАЕТСЯ", "TRACKED"), 22.0)).ceil() + 28.0);
     let mut rows = Vec::new();
     let filter = m.gp.quest_filter.clone();
@@ -205,14 +215,15 @@ pub(super) fn journal(m: &mut Menu, p: &Handle, p2: &Handle) {
         if !show {
             continue;
         }
+        let q_tracked = tracked_hashes.contains(&gd::fmt_g(q.hash));
         let (q, active, sel) = (q.clone(), *active, m.gp.quest == Some(q.hash));
         rows.push(Row {
             h: 106.0,
             build: Rc::new(move |m: &mut Menu, c: &Handle, it: RowCtx| {
-                let bg = k::round_fill(c, 0.0, 0.0, it.cw, 96.0, if q.tracked { k::YELLOW } else { k::ICE }, if q.tracked { 0.12 } else { 0.035 }, Some(7.0));
+                let bg = k::round_fill(c, 0.0, 0.0, it.cw, 96.0, if q_tracked { k::YELLOW } else { k::ICE }, if q_tracked { 0.12 } else { 0.035 }, Some(7.0));
                 let edge = k::round_edge(c, 0.0, 0.0, it.cw, 96.0, if sel { k::YELLOW } else { k::CYAN }, if sel { 1.0 } else { 0.35 }, Some(7.0));
                 mark(c, 20.0, 27.0, 34.0, q.story, if active { k::YELLOW } else { k::GREY });
-                if q.tracked {
+                if q_tracked {
                     k::round_fill(c, -53.0, 16.0, 38.0, 64.0, k::YELLOW, 0.14, Some(5.0));
                     book(c, -48.0, 28.0, 30.0, k::YELLOW);
                 }
@@ -220,20 +231,20 @@ pub(super) fn journal(m: &mut Menu, p: &Handle, p2: &Handle) {
                 let available = it.cw - 78.0 - reserved;
                 k::text(c, 70.0, 5.0, available, 42.0, &k::clip(&q.name, (available / 16.0).floor() as usize), 29.0, k::CYAN, "left", false);
                 // the tracked quest says so in words too, not only in yellow
-                let tag = if q.tracked && active { tag_w } else { 0.0 };
+                let tag = if q_tracked && active { tag_w } else { 0.0 };
                 k::text(c, 70.0, 49.0, it.cw - 90.0 - tag, 37.0, &k::clip(&q.objective, ((it.cw - 90.0 - tag) / 13.0).floor() as usize), 25.0, k::GREY, "left", false);
                 if tag > 0.0 {
                     k::text(c, it.cw - tag - 14.0, 49.0, tag, 37.0, &super::menu_locale::tr("ОТСЛЕЖИВАЕТСЯ", "TRACKED"), 22.0, k::YELLOW, "right", false);
                 }
                 if let (Some(d), true) = (q.distance, active) {
-                    if q.tracked {
+                    if q_tracked {
                         k::round_fill(c, it.cw - 112.0, 3.0, 108.0, 43.0, k::YELLOW, 0.9, Some(5.0));
                     }
                     let d = m.gp.distances.get(&hkey(q.hash)).copied().unwrap_or(d);
-                    let w = k::text(c, it.cw - 110.0, 3.0, 101.0, 43.0, &distance_text(d), 27.0, if q.tracked { k::BLACK } else { k::CYAN }, "center", false);
+                    let w = k::text(c, it.cw - 110.0, 3.0, 101.0, 43.0, &distance_text(d), 27.0, if q_tracked { k::BLACK } else { k::CYAN }, "center", false);
                     m.gp.distance_widgets.insert(hkey(q.hash), w);
                 }
-                let (hash, tracked) = (q.hash, q.tracked);
+                let (hash, tracked) = (q.hash, q_tracked);
                 button(
                     m,
                     "p1",
@@ -266,24 +277,11 @@ pub(super) fn journal(m: &mut Menu, p: &Handle, p2: &Handle) {
             gp::text_rows(&mut details, &k::upper(&q.name), detail_w, Some(k::WHITE), Some(34.0));
             details.push(Row { h: 28.0, build: Rc::new(|_, _, _| {}) });
             // ONLY OBJECTIVES GET A CHIP: the native details panel makes a trackable row of each JournalQuestObjective only;
-            // sub-objectives are drawn indented under their objective, without a chip, and a tap on one tracks the
-            // objective it belongs to (the quest lists each objective's subs right after it). WHICH ONE IS TRACKED comes
-            // from JournalManager.GetTrackedEntry, not from the rows' flag (IsTrackedInHierarchy is true only when one of
-            // an objective's SUB-objectives is the tracked entry, never for the objective itself).
-            let jm = super::menu_rt::jm();
-            let entry = super::menu_rt::o(&jm, "GetTrackedEntry", &[]);
-            let tracked_hash = if entry.is_null() { 0.0 } else { super::menu_rt::n(&jm, "GetEntryHash", &[A::H(&entry)]) };
-            let mut tracked_rows = std::collections::HashSet::new();
+            // sub-objectives are drawn indented under their objective, without a chip, and a tap on one toggles tracking for
+            // the objective it belongs to (the quest lists each objective's subs right after it). WHICH ONE IS TRACKED comes
+            // from live `tracked_hashes` (JournalManager.GetTrackedEntry + its ancestor chain) so toggling off clears immediately.
             let mut parent: Option<f64> = None;
-            for o in &q.objectives {
-                if !o.sub {
-                    parent = Some(o.hash);
-                }
-                if o.hash == tracked_hash || o.tracked {
-                    tracked_rows.insert(gd::fmt_g(if o.sub { parent.unwrap_or(o.hash) } else { o.hash }));
-                }
-            }
-            parent = None;
+            let mut obj_idx = 0usize;
             for o in &q.objectives {
                 if !o.sub {
                     parent = Some(o.hash);
@@ -293,13 +291,15 @@ pub(super) fn journal(m: &mut Menu, p: &Handle, p2: &Handle) {
                 }
                 let sub = o.sub && parent.is_some();
                 let target = if sub { parent.unwrap_or(o.hash) } else { o.hash };
-                let tracked = !sub && tracked_rows.contains(&gd::fmt_g(o.hash));
+                let tracked = !sub && tracked_hashes.contains(&gd::fmt_g(o.hash));
                 let indent = if sub { 36.0 } else { 0.0 };
                 let chip_space = if sub { 0.0 } else { chip_w + 16.0 };
                 let lines = gp::wrap(&k::upper(&o.name), ((detail_w - 100.0 - indent - chip_space) / 17.0).floor() as usize);
                 let h = lines.len() as f64 * 41.0 + 26.0;
                 let text = lines.join("\n");
                 let n = lines.len() as f64;
+                let btn_key = format!("journalObj:{obj_idx}");
+                obj_idx += 1;
                 details.push(Row {
                     h: h + 12.0,
                     build: Rc::new(move |m: &mut Menu, c: &Handle, it: RowCtx| {
@@ -310,8 +310,8 @@ pub(super) fn journal(m: &mut Menu, p: &Handle, p2: &Handle) {
                             book(c, 16.0, 15.0, 27.0, if tracked { k::YELLOW } else { k::CYAN });
                         }
                         k::text(c, indent + 66.0, 11.0, it.cw - 90.0 - indent - chip_space, n * 41.0, &text, if sub { 27.0 } else { 30.0 }, k::CYAN, "left", false);
-                        let chip = if sub { None } else { track_chip(c, it.cw - chip_w - 14.0, ((h - CHIP_H) / 2.0).floor(), chip_w, tracked) };
-                        button(
+                        let chip = if sub { None } else { Some(track_chip(c, it.cw - chip_w - 14.0, ((h - CHIP_H) / 2.0).floor(), chip_w, tracked)) };
+                        let b = button(
                             m,
                             "p2",
                             &At { ox: it.vx, oy: it.y, view: Some(it.view.clone()) },
@@ -319,14 +319,28 @@ pub(super) fn journal(m: &mut Menu, p: &Handle, p2: &Handle) {
                             0.0,
                             it.cw - indent,
                             h,
-                            Some(Rc::new(move |m: &mut Menu, _| gp::perform(m, |_| gd::track(target)))),
+                            Some(Rc::new(move |m: &mut Menu, _| gp::perform(m, |_| gd::toggle_track(target)))),
                             Some(Rc::new(move |hv, _| {
                                 ink::opacity(&bg, if hv { 0.2 } else { 0.05 });
                                 if let Some(chip) = &chip {
-                                    ink::opacity(chip, if hv { 0.3 } else { 0.08 });
+                                    if chip.tracked {
+                                        ink::tint(&chip.bg, if hv { k::RED } else { k::YELLOW });
+                                        ink::opacity(&chip.bg, 0.9);
+                                        if let Some(lbl) = &chip.label {
+                                            ink::set_text(lbl, &if hv {
+                                                super::menu_locale::tr("НЕ ОТСЛЕЖИВАТЬ", "UNTRACK")
+                                            } else {
+                                                super::menu_locale::tr("ОТСЛЕЖИВАЕТСЯ", "TRACKING")
+                                            });
+                                            ink::tint(lbl, if hv { k::WHITE } else { k::BLACK });
+                                        }
+                                    } else {
+                                        ink::opacity(&chip.bg, if hv { 0.3 } else { 0.08 });
+                                    }
                                 }
                             })),
                         );
+                        *b.key.borrow_mut() = Some(btn_key.clone());
                     }),
                 });
             }

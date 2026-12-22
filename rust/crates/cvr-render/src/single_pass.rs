@@ -465,6 +465,26 @@ unsafe fn send(list: L, e: &Hook, kind: u32, a: &[u32; 5]) {
         f(list, a[0], a[1], a[2], a[3]);
     }
 }
+/// Sanitizes per-draw VRS state before `apply_input` so `l.act.i` stays in sync with GPU state and
+/// `restore()` automatically puts back the engine's exact state afterward:
+/// - Scope glass pipelines (`cvr_optics_glass_pipeline`) always shade at 1x1 (`[PASSTHROUGH, PASSTHROUGH]`).
+/// - Draws binding the foveated pre-DLSS shading-rate image to mismatched viewports (e.g. post-DLSS
+///   full-res apartment mirrors) neutralize the image contribution via `sanitized_vrs_state`.
+fn sanitize_vrs(input: &mut Input, eng_pso: usize, vp: &[D3D12_VIEWPORT]) {
+    if !input.rate_known {
+        return;
+    }
+    if cvr_gpu::optics::cvr_optics_glass_pipeline(eng_pso) {
+        input.rate = 0;
+        input.combiners = [0, 0];
+        return;
+    }
+    if input.image_known && crate::rate_foveation::mismatched_d3d_viewports(input.image, input.combiners, vp) {
+        let (rate, combiners) = crate::rate_foveation::sanitized_vrs_state(input.rate, input.combiners);
+        input.rate = rate;
+        input.combiners = combiners;
+    }
+}
 /// A kept left draw, as the engine would have sent it.
 unsafe fn emit(list: L, e: &Hook, l: &mut List, index: usize) {
     l.dirty = true;
@@ -478,7 +498,9 @@ unsafe fn emit(list: L, e: &Hook, l: &mut List, index: usize) {
         p.input.mask,
         TABLES,
     );
-    apply_input(list, e, l, &p.input);
+    let mut input = p.input;
+    sanitize_vrs(&mut input, p.engine, &[p.vp]);
+    apply_input(list, e, l, &input);
     apply_views(list, e, l, &[p.vp], &[p.sc]);
     send(list, e, p.kind, &p.args);
     l.pending[index].sent = true;
@@ -515,9 +537,10 @@ unsafe fn instanced(list: L, e: &Hook, l: &mut List, index: usize, kind: u32, ar
     apply_root(list, e, l, twin_root, &tables, mask, ALL);
     let mut input = l.eng.i;
     input.pso = p.twin;
-    apply_input(list, e, l, &input);
     let vp = [p.vp, l.eng.vp[0]];
     let sc = [p.sc, l.eng.sc[0]];
+    sanitize_vrs(&mut input, l.eng_pso, &vp);
+    apply_input(list, e, l, &input);
     apply_views(list, e, l, &vp, &sc);
     occ::draw(list, e, l, kind, args);
     l.pending[index].sent = true;
@@ -567,7 +590,8 @@ unsafe fn apply_right(list: L, e: &Hook, l: &mut List) {
     if root != 0 {
         apply_root(list, e, l, root, &tables, mask, TABLES);
     }
-    let input = l.eng.i;
+    let mut input = l.eng.i;
+    sanitize_vrs(&mut input, l.eng_pso, &vp[..vn]);
     apply_input(list, e, l, &input);
     apply_views(list, e, l, &vp[..vn], &sc[..sn]);
     l.dirty = true;
@@ -576,6 +600,7 @@ unsafe fn apply_right(list: L, e: &Hook, l: &mut List) {
 unsafe fn broadcast_draw(list: L, l: &mut List, kind: u32, args: &[u32; 5]) -> bool {
     let Some(e) = originals(list) else { return false };
     if e.groot_original.is_none() || e.grootdt_original.is_none() || e.viewports_original.is_none() || e.scissor_original.is_none() || l.eng.i.root == 0 {
+        restore(list, l);
         esp::hazard(0);
         return false;
     }
@@ -619,10 +644,11 @@ unsafe fn broadcast_draw(list: L, l: &mut List, kind: u32, args: &[u32; 5]) -> b
         apply_root(list, e, l, twin_root, &tables, mask, ALL);
         let mut input = l.eng.i;
         input.pso = twin;
-        apply_input(list, e, l, &input);
         let (rvp, rsc) = right_views(l, esp::right_dx());
         let vp = [l.eng.vp[0], rvp[0]];
         let sc = [l.eng.sc[0], rsc[0]];
+        sanitize_vrs(&mut input, l.eng_pso, &vp);
+        apply_input(list, e, l, &input);
         apply_views(list, e, l, &vp, &sc);
         occ::draw(list, e, l, kind, args);
         esp::count(esp::C_TWIN);
@@ -631,7 +657,9 @@ unsafe fn broadcast_draw(list: L, l: &mut List, kind: u32, args: &[u32; 5]) -> b
     // the left eye as the engine bound it, then the right eye
     let eng = l.eng;
     apply_root(list, e, l, eng.i.root, &eng.i.tables, eng.i.mask, TABLES);
-    apply_input(list, e, l, &eng.i);
+    let mut left_input = eng.i;
+    sanitize_vrs(&mut left_input, l.eng_pso, &eng.vp[..eng.vp_count as usize]);
+    apply_input(list, e, l, &left_input);
     apply_views(list, e, l, &eng.vp[..eng.vp_count as usize], &eng.sc[..eng.sc_count as usize]);
     send(list, e, kind, args);
     apply_right(list, e, l);
@@ -1360,7 +1388,13 @@ unsafe extern "system" fn execute_indirect(this: L, a: P, b: u32, c: P, d: u64, 
             }
             esp::touch_list(this);
             apply_right(this, h, l);
-            original(this, a, b, c, d, e, f);
+            {
+                // Replay under `Internal` so `draws::execute_indirect` preserves resource/handoff
+                // tracking without re-running `begin_mismatch_guard` (which would restore engine
+                // VRS combiners underneath `l.act.i`).
+                let _internal = cvr_host::probe::Internal::new();
+                original(this, a, b, c, d, e, f);
+            }
             esp::count(esp::C_TWICE);
         }
     }

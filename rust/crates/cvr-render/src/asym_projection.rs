@@ -84,8 +84,6 @@ pub struct Runtime {
     /// OpenXRManager::GetAsymmetricEyeWindows into two windows.
     pub eye_windows: extern "C" fn(out: *mut EyeWindow, fit_target: bool) -> bool,
     pub is_main_view: extern "C" fn(view: *const u8) -> bool,
-    /// GetForcedFov.
-    pub forced_fov: extern "C" fn() -> f32,
 }
 // SAFETY: exported variables and functions of the C++ half, alive for the process.
 unsafe impl Sync for Runtime {}
@@ -233,15 +231,12 @@ fn windows(rt: &Runtime, fit_target: bool) -> Option<[EyeWindow; 2]> {
     (rt.eye_windows)(w.as_mut_ptr(), fit_target).then_some(w)
 }
 
-/// The mode in effect: a forced FOV turns the windows (1) off, so the world matches the planes and the submit.
+/// The mode in effect. A forced FOV does not turn the windows off (#467): the windows themselves take the
+/// symmetric shape the force asks for (eye_windows' forced branch), so the world, the planes and the submit keep
+/// agreeing on one frustum.
 fn mode(rt: &Runtime) -> i32 {
     // SAFETY: an export of the C++ half.
-    let mode = unsafe { get(rt.mode) };
-    if mode == 1 && cvr_camera::projection::forced_fov_active((rt.forced_fov)()) {
-        0
-    } else {
-        mode
-    }
+    unsafe { get(rt.mode) }
 }
 
 fn main_eye(rt: &Runtime) -> usize {
@@ -522,7 +517,7 @@ fn apply(rt: &Runtime, view: usize, side: usize) -> Result<(), Fault> {
         };
         want = true;
     } else if side == 0 && engine_stereo::eyes_valid() {
-        // Windows switched off (or a forced FOV arrived): the eyes' cameras drop the last ones.
+        // Windows switched off: the eyes' cameras drop the last ones.
         engine_stereo::publish_eyes(&[EyeProjection::default(); 2], false);
     }
 
@@ -675,8 +670,16 @@ pub unsafe extern "C" fn cvr_asym_view_prepare(
     };
     stop_preparing();
     if side == 0 {
-        engine_stereo::note_main_prepared(view as usize);
+        if engine_stereo::enabled() {
+            engine_stereo::note_main_prepared(view as usize);
+        } else {
+            // 2-view stereo / AER / mono: reuse VRCAM's latch if VRCAM prepared first, else latch now.
+            crate::eye_gaze::latch_frame_for_view(0);
+        }
         publish_main_zoom(view as usize);
+    } else if side == 1 && !engine_stereo::enabled() {
+        // 2-view stereo: VRCAM prepares before MAIN, so latch once here and share with MAIN.
+        crate::eye_gaze::latch_frame_for_view(1);
     }
     if side >= 0 && diagnostics(rt) {
         let _ = read_built(rt, view as usize, side as usize);

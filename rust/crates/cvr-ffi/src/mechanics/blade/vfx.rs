@@ -290,7 +290,13 @@ fn coat_weapon_blood(weapon: &Handle, side: usize, amount: f32) {
         return;
     }
     LAST_COAT_MS[idx].store(now_ms, Ordering::Relaxed);
-    if !weapon.is_null() {
+    let bp_owns_blood = crate::mechanics::blade_protocol::CFG
+        .enabled
+        .load(Ordering::Relaxed)
+        && crate::mechanics::blade_protocol::CFG
+            .blood_enabled
+            .load(Ordering::Relaxed);
+    if !weapon.is_null() && !bp_owns_blood {
         let fx_action = r::ev("gamedataFxAction", "MeleeHit");
         if fx_action >= 0.0 {
             let bb = crate::mechanics::lobby_ink::new("worldEffectBlackboard");

@@ -21,9 +21,11 @@ fn read<T: Copy>(v: *const T) -> T {
     unsafe { core::ptr::read_volatile(v) }
 }
 
-/// cvr::projection::Active: off under a forced FOV, so the world, the planes and the submit share one symmetric FOV.
+/// cvr::projection::Active: the asymmetric setting on. Under an explicit forced FOV the windows stay on and take
+/// the symmetric shape the force asks for (eye_windows' forced branch), so the world, the planes and the submit
+/// keep agreeing on one frustum (#467).
 pub fn projection_active() -> bool {
-    cvr_camera::projection::asym_active(read(&raw const CyberpunkVR_AsymProjection), crate::vr_core_settings::GetForcedFov())
+    cvr_camera::projection::asym_active(read(&raw const CyberpunkVR_AsymProjection))
 }
 
 macro_rules! fov {
@@ -40,6 +42,16 @@ macro_rules! quat {
 /// GetAsymmetricEyeWindows: the sequential sync's eyes when it runs and has a pose, else the located views (two at
 /// least); None when the frusta are not usable.
 pub fn eye_windows(fit_target: bool) -> Option<[EyeWindow; 2]> {
+    // A forced FOV replaces the runtime's lens windows with a symmetric pair: same machinery, one frustum for
+    // the world, the planes and the submit (#467). Always use the fitted render aspect (`window_params(true).1`)
+    // so `eye_windows(false)` (used by `asym_projection::note_aspect`) agrees with `eye_windows(true)` and submit.
+    let forced = crate::vr_core_settings::GetForcedFov();
+    if cvr_camera::projection::forced_fov_active(forced) {
+        let (_, target) = crate::asym_projection::window_params(true);
+        if let Some(w) = cvr_camera::projection::symmetric_windows(forced, target) {
+            return Some(w);
+        }
+    }
     let _held = VIEWS.lock.lock();
     let synced = crate::vr_core_settings::GetSyncSequential() != 0 && cvr_xr::tracking::synced_pose_valid();
     // SAFETY: read under the views' lock (m_viewMutex), as the C++ half does.

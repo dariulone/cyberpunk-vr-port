@@ -193,12 +193,18 @@ struct Enhanced {
     native_damage: f64,
     serial: u64,
 }
+/// Minimum real-time interval between two distinct physical melee strikes on the SAME `(side, target)`
+/// so frame-adjacent `short`->`active` transitions or 1-frame capsule gaps never double-hit one NPC in one swing.
+pub(super) const SAME_TARGET_MIN_GAP: f64 = 0.13;
+
 /// A stroke of the arm cyberware or the melee weapon (VrCyberwareSwing).
 #[derive(Clone)]
 pub(super) struct Swing {
     pub weapon: Handle,
     pub record: Handle,
     pub targets: Vec<u64>,
+    /// Targets already struck during THIS swing (`id`); cleared only when a new swing begins (never by 1-frame gaps).
+    pub struck: Vec<u64>,
     pub number: i32,
     pub peak_speed: f64,
     pub chain: bool,
@@ -237,6 +243,8 @@ pub(super) struct Combat {
     /// Thrown-weapon (`gamedataAttackType::Thrown`) `gameHitEvent` pointers eligible for `#50 Act of Mercy`.
     thrown_finisher_hits: Vec<(usize, f64)>,
     pub swings: [Option<Swing>; 2],
+    /// Real-time timestamp of the most recent physical strike dispatched for `(side, target_eid)`.
+    last_target_strike: HashMap<(i32, u64), f64>,
     tickets: Vec<AttackTicket>,
     pub swing_count: i32,
     pub attack_count: i32,
@@ -473,7 +481,7 @@ pub(super) fn begin_swing(pl: &Handle, weapon: &Handle, side: i32, strong: bool,
     if !r::is_a(&record, "Attack_Melee_Record") {
         return false;
     }
-    let mut swing = Swing { weapon: weapon.clone(), record: record.clone(), targets: Vec::new(), number, peak_speed: speed.clamp(0.0, 30.0), chain: chained, landed: false, id: 0 };
+    let mut swing = Swing { weapon: weapon.clone(), record: record.clone(), targets: Vec::new(), struck: Vec::new(), number, peak_speed: speed.clamp(0.0, 30.0), chain: chained, landed: false, id: 0 };
     let wptr = weapon.instance as usize;
     with(pl, |c| {
         if k != 0 || fist_dual {
@@ -518,7 +526,9 @@ fn set_effect(data: &Owned, defs: &Handle, field: &str, setter: &str, value: A) 
 /// finds no shape, 0.3 does.
 pub(super) const WIDE_HALF: f64 = 0.30;
 fn attack(pl: &Handle, side: i32, contact: V3, target: V3, target_id: u64, radius: f64, impact: Option<super::blade::Sh<super::blade::Impact>>) -> bool {
-    let _g = super::blade::lock();
+    // Only hold `blade::lock()` when touching `Sh<Impact>` (`Rc<RefCell<...>>`); non-blade attacks
+    // (Mantis, Gorilla Arms, Fists, Monowire, Blunt) never stall job threads across `Create`/`StartAttack`.
+    let _g = impact.is_some().then(super::blade::lock);
     let Some(swing) = with(pl, |c| c.swings.get(side as usize).and_then(|s| s.clone())) else { return false };
     let now = sim_time();
     with(pl, |c| c.tickets.retain(|t| now - t.time <= 2.0));
@@ -706,11 +716,67 @@ pub(super) fn chain_landed_once(pl: &Handle, side: i32, swing: &Swing) {
     }
 }
 fn mark_target(pl: &Handle, side: i32, id: u64) {
+    let now = real_time();
     with(pl, |c| {
         if let Some(s) = c.swings.get_mut(side as usize).and_then(|s| s.as_mut()) {
-            s.targets.push(id);
+            if !s.targets.contains(&id) {
+                s.targets.push(id);
+            }
+            if !s.struck.contains(&id) {
+                s.struck.push(id);
+            }
         }
+        if c.last_target_strike.len() > 32 {
+            c.last_target_strike.retain(|_, &mut t| now >= t && now - t < 2.0);
+        }
+        c.last_target_strike.insert((side, id), now);
     });
+}
+/// Record that a handheld blade sweep struck `id` in the current swing (does not populate `targets` contact lock).
+pub(super) fn mark_blade_strike(pl: &Handle, id: u64) {
+    let now = real_time();
+    with(pl, |c| {
+        if let Some(s) = c.swings[1].as_mut() {
+            if !s.struck.contains(&id) {
+                s.struck.push(id);
+            }
+        }
+        if c.last_target_strike.len() > 32 {
+            c.last_target_strike.retain(|_, &mut t| now >= t && now - t < 2.0);
+        }
+        c.last_target_strike.insert((1, id), now);
+    });
+}
+/// True if `tid` was already struck in this active swing (when `!begin_on_contact`) or within `SAME_TARGET_MIN_GAP`.
+pub(super) fn already_struck_recently(pl: &Handle, side: i32, weapon: &Handle, tid: u64, begin_on_contact: bool) -> bool {
+    let w = weapon.instance as usize;
+    let now = real_time();
+    with(pl, |c| {
+        let recent = c
+            .last_target_strike
+            .get(&(side, tid))
+            .is_some_and(|&t| now >= t && now - t < SAME_TARGET_MIN_GAP);
+        if recent {
+            return true;
+        }
+        if !begin_on_contact {
+            if let Some(s) = c.swings.get(side as usize).and_then(|s| s.as_ref()) {
+                if s.weapon.instance as usize == w && s.struck.contains(&tid) {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+/// True if the player dispatched any enhanced melee attack targeting `tid` within `window` seconds of `now_real`.
+pub(super) fn has_recent_attack_for(tid: u64, now_real: f64, window: f64) -> bool {
+    let Ok(g) = COMBAT.lock() else { return false };
+    g.as_ref().is_some_and(|c| {
+        c.enhanced
+            .iter()
+            .any(|t| t.target == tid && now_real >= t.created && now_real - t.created <= window)
+    })
 }
 /// VRCyberwareOrdinaryContact: a melee weapon's touch -- the right hand's stroke, a target once a deliberate stroke
 /// (a blade impact may cut again on a new reversal); the hand feels it, a blade only on its damage event.
@@ -754,8 +820,11 @@ pub(super) fn sweep_hit(pl: &Handle, weapon: &Handle, start: [f32; 4], end: [f32
 /// beginning the stroke on that contact when asked.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], previous: &[V3], radius: f64, passive: bool, mut begin_on_contact: bool, strong: bool, speed: f64) -> i32 {
+    if !(0..=1).contains(&side) || super::blade::pierce::is_pierce_or_lodged(side as usize) {
+        return 0;
+    }
     let sq = super::game_system("GetSpatialQueriesSystem");
-    if weapon.is_null() || !(0..=1).contains(&side) || points.len() < 2 || points.len() > 46 || previous.len() != points.len() || holster_intent(pl) || sq.is_null() {
+    if weapon.is_null() || points.len() < 2 || points.len() > 46 || previous.len() != points.len() || holster_intent(pl) || sq.is_null() {
         return 0;
     }
     let w = weapon.instance as usize;
@@ -838,7 +907,18 @@ pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], p
             }
         }
         if let Some((id, overlap)) = hit_candidate {
-            let already = with(pl, |c| c.swings[side as usize].as_ref().filter(|s| s.weapon.instance as usize == w).is_some_and(|s| s.targets.contains(&id)));
+            let now_real = real_time();
+            let already = with(pl, |c| {
+                let in_swing = c.swings[side as usize]
+                    .as_ref()
+                    .filter(|s| s.weapon.instance as usize == w)
+                    .is_some_and(|s| s.targets.contains(&id) || (!begin_on_contact && s.struck.contains(&id)));
+                let recent = c
+                    .last_target_strike
+                    .get(&(side, id))
+                    .is_some_and(|&t| now_real >= t && now_real - t < SAME_TARGET_MIN_GAP);
+                in_swing || recent
+            });
             if overlap[3] > 0.5 && moving && !passive && !already {
                 let mut from = super::blade::lerp(&old_a, &old_b, overlap[1]);
                 let mut to = super::blade::lerp(&a, &b, overlap[1]);
@@ -1074,6 +1154,27 @@ fn deal_damages(call: &mut Call) {
     let target = rt::field(&hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);
     if target.is_null() {
         return;
+    }
+    if super::dev_cmd::VITALS_TRACE.load(std::sync::atomic::Ordering::Relaxed) && r::is_a(&target, "PlayerPuppet") {
+        let data = rt::field(&hit, "attackData").map(|v| v.handle()).unwrap_or_else(Handle::null);
+        let computed = rt::field(&hit, "attackComputed").map(|v| v.handle()).unwrap_or_else(Handle::null);
+        let health_enum = r::ev("gamedataStatPoolType", "Health");
+        let dmg = if computed.is_null() {
+            -1.0
+        } else {
+            rt::num(&computed, "GetTotalAttackValue", &[A::N(health_enum)]).unwrap_or(-1.0)
+        };
+        let mut flags = Vec::new();
+        if let Some(list) = rt::field(&data, "flags") {
+            for i in 0..list.len() {
+                if let Some(e) = list.at(i) {
+                    let f = e.f("flag").and_then(|v| v.num()).unwrap_or(-1.0);
+                    let src = e.f("source").map(|v| v.text()).unwrap_or_default();
+                    flags.push(format!("{f:.0}:{src}"));
+                }
+            }
+        }
+        cvr_host::log!("[vitals-hit] DealDamages(before) dmg={dmg:.2} flags=[{}]\n", flags.join(", "));
     }
     let tid = entity_id(&target);
     if tid == 0 {
@@ -1538,7 +1639,10 @@ pub(super) fn whoosh(weapon: &Handle, fast: bool, strong: bool) {
         "Wea_Axe" => (pick("w_melee_blade_whoosh_fast", "w_melee_blade_whoosh_normal"), "w_melee_detail_tomahawk"),
         "Wea_Chainsword" => (pick("w_melee_blade_whoosh_fast", "w_melee_blade_whoosh_normal"), pick("w_melee_cut_o_matic_whoosh_fast", "w_melee_cut_o_matic_whoosh")),
         "Wea_Hammer" => (pick("w_melee_sledgehammer_whoosh_fast", "w_melee_sledgehammer_whoosh"), pick("w_melee_sledgehammer_detail_ring", "w_melee_sledgehammer_detail_ring_sharp")),
-        "Wea_OneHandedClub" | "Wea_TwoHandedClub" | "Wea_Melee" => (if strong { "w_melee_blunt_whoosh_heavy" } else { pick("w_melee_blunt_whoosh_fast", "w_melee_blunt_whoosh_low") }, ""),
+        "Wea_OneHandedClub" | "Wea_TwoHandedClub" | "Wea_Melee" => (
+            if strong { "w_melee_blunt_whoosh_heavy" } else { pick("w_melee_blunt_whoosh_fast", "w_melee_blunt_whoosh_low") },
+            if loop_family(weapon) == Some(MeleeLoopFamily::Baton) { "w_melee_baton_sparks_loop_stop" } else { "" },
+        ),
         "Cyb_MantisBlades" => (if strong { "w_cyb_mantis_whoosh_heavy" } else { pick("w_cyb_mantis_whoosh_fast", "w_cyb_mantis_whoosh") }, "w_cyb_mantis_whoosh_ring"),
         "Cyb_NanoWires" => (pick("w_cyb_nano_wire_whoosh_swirl", "w_cyb_nano_wire_whoosh"), ""),
         "" => return,
@@ -1549,6 +1653,271 @@ pub(super) fn whoosh(weapon: &Handle, fast: bool, strong: bool) {
             rt::static_call("GameObject", "PlaySoundEvent", &[A::H(weapon), n(e)]);
         }
     }
+}
+
+/// Melee weapon families whose vanilla Wwise events start `isLooping=1` sounds (issue #567):
+/// `no_anims.rs` skips `melee_unequip` (`GetWeaponUnEquipDuration = 0`) and physical melee skips
+/// `heavy_attack` (`ToMeleeStrongAttack = false`), so these loops must be stopped explicitly on
+/// unequip, weapon swap, and charge/hold exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::mechanics) enum MeleeLoopFamily {
+    Baton,
+    CattleProd,
+    Chainsword,
+    Dildo,
+    Tomahawk,
+    Katana,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LoopStopSpec {
+    pub loop_events: &'static [&'static str],
+    pub silent_stops: &'static [&'static str],
+    pub unequip_sound: Option<&'static str>,
+    pub loop_vfx: &'static [&'static str],
+    pub hold_loop_events: &'static [&'static str],
+    pub hold_silent_stops: &'static [&'static str],
+    pub hold_vfx: &'static [&'static str],
+}
+
+pub(super) fn classify_loop_family(audio_cfg: &str, item_type: &str, record_name: &str) -> Option<MeleeLoopFamily> {
+    let cfg = audio_cfg.to_ascii_lowercase();
+    let rec = record_name.to_ascii_lowercase();
+    if cfg.contains("cattle_prod") || rec.contains("tinker_bell") || rec.contains("cattle_prod") || rec.contains("peter_pan_baton") {
+        Some(MeleeLoopFamily::CattleProd)
+    } else if cfg.contains("baton") || rec.contains("baton") {
+        Some(MeleeLoopFamily::Baton)
+    } else if cfg.contains("cutomatic") || cfg.contains("cut_o_matic") || item_type == "Wea_Chainsword" || rec.contains("chainsword") {
+        Some(MeleeLoopFamily::Chainsword)
+    } else if cfg.contains("dildo") || rec.contains("dildo") {
+        Some(MeleeLoopFamily::Dildo)
+    } else if cfg.contains("tomahawk") || item_type == "Wea_Axe" {
+        Some(MeleeLoopFamily::Tomahawk)
+    } else if cfg.contains("katana") || item_type == "Wea_Katana" {
+        Some(MeleeLoopFamily::Katana)
+    } else {
+        None
+    }
+}
+
+pub(super) fn loop_spec(family: MeleeLoopFamily) -> LoopStopSpec {
+    match family {
+        MeleeLoopFamily::Baton => LoopStopSpec {
+            loop_events: &["w_melee_baton_sparks_start", "w_melee_baton_sparks_loop", "w_melee_baton_equip", "w_melee_baton_first_equip"],
+            silent_stops: &["w_melee_baton_sparks_loop_stop"],
+            unequip_sound: Some("w_melee_baton_unequip"),
+            loop_vfx: &["electric_all_parts_loop", "electric_hold_loop"],
+            hold_loop_events: &["w_melee_baton_sparks_start", "w_melee_baton_sparks_loop"],
+            hold_silent_stops: &["w_melee_baton_sparks_loop_stop"],
+            hold_vfx: &["electric_all_parts_loop", "electric_hold_loop"],
+        },
+        MeleeLoopFamily::CattleProd => LoopStopSpec {
+            loop_events: &["w_melee_cattle_prod_equip", "w_melee_cattle_prod_zap_vfx", "w_melee_cattle_prod_zap_long_vfx"],
+            silent_stops: &[],
+            unequip_sound: Some("w_melee_cattle_prod_unequip"),
+            loop_vfx: &["electric_hold"],
+            hold_loop_events: &[],
+            hold_silent_stops: &[],
+            hold_vfx: &[],
+        },
+        MeleeLoopFamily::Chainsword => LoopStopSpec {
+            loop_events: &["w_melee_cut_o_matic_equip", "w_melee_cut_o_matic_loop", "w_melee_cut_o_matic_charge", "w_melee_cut_o_matic_first_equip"],
+            silent_stops: &["w_melee_cut_o_matic_loop_stop"],
+            unequip_sound: Some("w_melee_cut_o_matic_unequip"),
+            loop_vfx: &["fx_chainsword_idle", "fx_chainsword_start"],
+            hold_loop_events: &["w_melee_cut_o_matic_charge"],
+            hold_silent_stops: &["w_melee_cut_o_matic_charge_end"],
+            hold_vfx: &[],
+        },
+        MeleeLoopFamily::Dildo => LoopStopSpec {
+            loop_events: &["w_melee_dildo_equip", "w_melee_dildo_first_equip_01", "w_melee_dildo_loop"],
+            silent_stops: &["w_melee_dildo_loop_stop"],
+            unequip_sound: Some("w_melee_dildo_unequip"),
+            loop_vfx: &[],
+            hold_loop_events: &[],
+            hold_silent_stops: &[],
+            hold_vfx: &[],
+        },
+        MeleeLoopFamily::Tomahawk => LoopStopSpec {
+            loop_events: &["w_melee_tomahawk_sparks"],
+            silent_stops: &["w_melee_tomahawk_sparks_stop"],
+            unequip_sound: None,
+            loop_vfx: &[],
+            hold_loop_events: &["w_melee_tomahawk_sparks"],
+            hold_silent_stops: &["w_melee_tomahawk_sparks_stop"],
+            hold_vfx: &[],
+        },
+        MeleeLoopFamily::Katana => LoopStopSpec {
+            loop_events: &["w_melee_katana_bending_power_loop", "w_melee_katana_bullet_bending_start"],
+            silent_stops: &["w_melee_katana_bending_power_loop_Stop"],
+            unequip_sound: None,
+            loop_vfx: &[],
+            hold_loop_events: &[],
+            hold_silent_stops: &[],
+            hold_vfx: &[],
+        },
+    }
+}
+
+/// Last weapon EntityID for which the audible unequip SFX was posted (prevents double-play between
+/// `HandleWeaponUnequip` and `weapon_frame`'s fallback swap detection).
+static LAST_UNEQUIP_SFX_EID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn audio_cfg_of_record(rid: u64) -> String {
+    if rid == 0 {
+        return String::new();
+    }
+    super::weapon::flat_u64_of(rid, ".audioWeaponConfiguration")
+        .map(|h| CName(h).text().to_string())
+        .unwrap_or_default()
+}
+
+pub(in crate::mechanics) fn loop_family_for_record(rid: u64, item_type: &str) -> Option<MeleeLoopFamily> {
+    if rid == 0 && item_type.is_empty() {
+        return None;
+    }
+    let cfg = audio_cfg_of_record(rid);
+    let rec_name = if rid != 0 {
+        super::weapon::tdbid_name(rid).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    classify_loop_family(&cfg, item_type, &rec_name)
+}
+
+pub(in crate::mechanics) fn loop_family(weapon: &Handle) -> Option<MeleeLoopFamily> {
+    if weapon.is_null() {
+        return None;
+    }
+    let rid = item_id(weapon)[0];
+    let t = weapon_type(weapon);
+    loop_family_for_record(rid, &t)
+}
+
+fn audio_stop_on(audio: &Handle, event: &str, eid: u64) {
+    if audio.is_null() {
+        return;
+    }
+    let ev = CName::hashed(event).0;
+    // SAFETY: live AudioSystem handle; Stop(eventName, entityID, emitterName).
+    unsafe {
+        let _ = crate::script_call::method::<()>(audio.instance, "Stop", &[Value::U64(ev), Value::U64(eid), Value::U64(0)]);
+        if eid != 0 {
+            let _ = crate::script_call::method::<()>(
+                audio.instance,
+                "Stop",
+                &[Value::U64(ev), Value::U64(eid), Value::U64(CName::hashed("firearm_emitter").0)],
+            );
+        }
+    }
+}
+
+fn audio_play_on(audio: &Handle, event: &str, eid: u64) {
+    if audio.is_null() {
+        return;
+    }
+    // SAFETY: live AudioSystem handle; Play(eventName, entityID, emitterName).
+    unsafe {
+        let _ = crate::script_call::method::<()>(
+            audio.instance,
+            "Play",
+            &[Value::U64(CName::hashed(event).0), Value::U64(eid), Value::U64(0)],
+        );
+    }
+}
+
+fn stop_loop_events(
+    player: &Handle,
+    weapon: Option<&Handle>,
+    weapon_eid: Option<u64>,
+    loop_events: &[&str],
+    silent_stops: &[&str],
+    vfx: &[&str],
+) {
+    let audio = super::game_system("GetAudioSystem");
+    let pl_eid = if player.is_null() { 0 } else { entity_id(player) };
+    let wpn_eid = weapon_eid.unwrap_or_else(|| weapon.filter(|w| !w.is_null()).map_or(0, entity_id));
+
+    for &ev in loop_events {
+        if wpn_eid != 0 {
+            audio_stop_on(&audio, ev, wpn_eid);
+        }
+        if pl_eid != 0 {
+            audio_stop_on(&audio, ev, pl_eid);
+        }
+        audio_stop_on(&audio, ev, 0);
+        if let Some(w) = weapon.filter(|w| !w.is_null()) {
+            rt::static_call("GameObject", "StopSoundEvent", &[A::H(w), n(ev)]);
+        }
+        if !player.is_null() {
+            rt::static_call("GameObject", "StopSoundEvent", &[A::H(player), n(ev)]);
+        }
+    }
+
+    for &stop_ev in silent_stops {
+        if let Some(w) = weapon.filter(|w| !w.is_null()) {
+            rt::static_call("GameObject", "PlaySoundEvent", &[A::H(w), n(stop_ev)]);
+        }
+        if !player.is_null() {
+            rt::static_call("GameObject", "PlaySoundEvent", &[A::H(player), n(stop_ev)]);
+        }
+        audio_play_on(&audio, stop_ev, 0);
+    }
+
+    if let Some(w) = weapon.filter(|w| !w.is_null()) {
+        for &fx in vfx {
+            rt::static_call("GameObjectEffectHelper", "BreakEffectLoopEvent", &[A::H(w), n(fx)]);
+            rt::static_call("GameObjectEffectHelper", "StopEffectEvent", &[A::H(w), n(fx)]);
+        }
+    }
+}
+
+/// Stop all looping Wwise events and weapon VFX for a looping melee weapon on holster / swap / detach.
+pub(in crate::mechanics) fn stop_weapon_loops(
+    player: &Handle,
+    weapon: Option<&Handle>,
+    weapon_eid: Option<u64>,
+    family: MeleeLoopFamily,
+    play_unequip_sfx: bool,
+) {
+    let spec = loop_spec(family);
+    stop_loop_events(player, weapon, weapon_eid, spec.loop_events, spec.silent_stops, spec.loop_vfx);
+    let mut played_unequip = false;
+    if play_unequip_sfx {
+        if let Some(unequip_ev) = spec.unequip_sound {
+            let key = weapon_eid.unwrap_or_else(|| weapon.filter(|w| !w.is_null()).map_or(0, entity_id));
+            let already = key != 0 && LAST_UNEQUIP_SFX_EID.swap(key, std::sync::atomic::Ordering::Relaxed) == key;
+            if !already {
+                if !player.is_null() {
+                    rt::static_call("GameObject", "PlaySoundEvent", &[A::H(player), n(unequip_ev)]);
+                    played_unequip = true;
+                } else if let Some(w) = weapon.filter(|w| !w.is_null()) {
+                    rt::static_call("GameObject", "PlaySoundEvent", &[A::H(w), n(unequip_ev)]);
+                    played_unequip = true;
+                }
+            }
+        }
+    }
+    cvr_host::vlog!("[melee-audio] stopped {:?} loops (wpn_eid={:?}, unequip_sfx={})\n", family, weapon_eid, played_unequip);
+}
+
+/// Called from `EquipmentBaseTransition::HandleWeaponUnequip` (`Before`) while the weapon object is still attached.
+pub(in crate::mechanics) fn on_weapon_unequip(player: &Handle, weapon: &Handle, item_record_id: u64) {
+    let fam = loop_family(weapon).or_else(|| loop_family_for_record(item_record_id, ""));
+    let Some(family) = fam else { return };
+    let eid = if weapon.is_null() { None } else { Some(entity_id(weapon)) };
+    stop_weapon_loops(player, (!weapon.is_null()).then_some(weapon), eid, family, true);
+}
+
+/// Stop charge/hold-only melee loops (e.g. `w_melee_baton_sparks_start`) when exiting `MeleeHold` / `MeleeChargedHold`.
+fn stop_hold_loops(player: &Handle, weapon: &Handle) {
+    let Some(family) = loop_family(weapon) else { return };
+    let spec = loop_spec(family);
+    if spec.hold_loop_events.is_empty() && spec.hold_silent_stops.is_empty() && spec.hold_vfx.is_empty() {
+        return;
+    }
+    stop_loop_events(player, Some(weapon), Some(entity_id(weapon)), spec.hold_loop_events, spec.hold_silent_stops, spec.hold_vfx);
+    cvr_host::vlog!("[melee-audio] stopped {:?} hold loops\n", family);
 }
 /// The weapon record's item type's name ("" without a record).
 fn weapon_type(weapon: &Handle) -> String {
@@ -1585,6 +1954,10 @@ const GUN_EQUIPS: [&str; 53] = [
 ];
 /// PlayerPuppet.VREquipSound: the draw sound -- melee by family, guns by the record's name token, else by weight.
 pub(super) fn equip_sound(weapon: &Handle) {
+    if !weapon.is_null() {
+        let eid = entity_id(weapon);
+        let _ = LAST_UNEQUIP_SFX_EID.compare_exchange(eid, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+    }
     let t = weapon_type(weapon);
     if t.is_empty() {
         return;
@@ -1596,7 +1969,11 @@ pub(super) fn equip_sound(weapon: &Handle) {
         "Wea_Axe" => ("w_melee_detail_tomahawk", "w_melee_knife_additional_equip"),
         "Wea_Chainsword" => ("w_melee_cut_o_matic_equip", ""),
         "Wea_Hammer" => return,
-        "Wea_OneHandedClub" | "Wea_TwoHandedClub" | "Wea_Melee" => ("w_melee_detail_bat_equip", ""),
+        "Wea_OneHandedClub" | "Wea_TwoHandedClub" | "Wea_Melee" => match loop_family(weapon) {
+            Some(MeleeLoopFamily::Baton) => ("w_melee_baton_equip", ""),
+            Some(MeleeLoopFamily::CattleProd) => ("w_melee_cattle_prod_zap", ""),
+            _ => ("w_melee_detail_bat_equip", ""),
+        },
         "Wea_Fists" => ("lcm_mvs_leather_jacket_fast_light", ""),
         "Cyb_MantisBlades" => ("w_cyb_mantis_equip", ""),
         "Cyb_StrongArms" => ("w_cyb_strongarms_equip", ""),
@@ -1637,6 +2014,14 @@ const LEAP_MOVE_TAIL: f64 = 0.45;
 
 fn si_owner(si: &Handle) -> Handle {
     rt::field(si, "executionOwner").map(|v| v.handle()).unwrap_or_else(Handle::null)
+}
+/// In the `MeleeWeapon` state machine, `scriptInterface.owner` is the `WeaponObject` itself
+/// (`MeleeTransition::GetWeaponObject`), which stays valid even during `OnForcedExit` after unequip.
+fn si_weapon(si: &Handle) -> Handle {
+    rt::field(si, "owner")
+        .map(|v| v.handle())
+        .filter(|w| !w.is_null() && r::is_a(w, "WeaponObject"))
+        .unwrap_or_else(Handle::null)
 }
 fn is_player_physical_melee(si: &Handle) -> bool {
     r::is_a(&si_owner(si), "PlayerPuppet") && native::<bool>("VRPhysicalMelee", &[]) == Some(true)
@@ -1840,9 +2225,71 @@ fn melee_leap_exit(call: &mut Call) {
 fn no_idle_unequip(call: &mut Call) {
     r::hset(&call.this(), "m_unequipTime", -1.0);
 }
+/// MeleeHoldEvents.OnExit (after): when exiting hold without advancing into ChargedHold (trigger released),
+/// silence charge loops like `w_melee_baton_sparks_start` that vanilla only stops in `heavy_attack` / `melee_unequip`.
+fn melee_hold_exit(call: &mut Call) {
+    let si = call.arg_handle(1);
+    let owner = si_owner(&si);
+    if !r::is_a(&owner, "PlayerPuppet") {
+        return;
+    }
+    let still_held = rt::num(&si, "GetActionValue", &[n("MeleeAttack")]).unwrap_or(0.0) > 0.0
+        || rt::num(&si, "GetActionValue", &[n("MeleeStrongAttack")]).unwrap_or(0.0) > 0.0;
+    if still_held {
+        return;
+    }
+    let mut wpn = si_weapon(&si);
+    if wpn.is_null() {
+        wpn = super::frame_active_weapon(&owner).unwrap_or_else(|_| Handle::null());
+    }
+    if !wpn.is_null() {
+        stop_hold_loops(&owner, &wpn);
+    }
+}
+/// MeleeChargedHoldEvents.OnExit / OnForcedExit (after): always clear charge/hold loops on exit (issue #567).
+fn melee_charged_hold_exit(call: &mut Call) {
+    let si = call.arg_handle(1);
+    let owner = si_owner(&si);
+    if !r::is_a(&owner, "PlayerPuppet") {
+        return;
+    }
+    let mut wpn = si_weapon(&si);
+    if wpn.is_null() {
+        wpn = super::frame_active_weapon(&owner).unwrap_or_else(|_| Handle::null());
+    }
+    if !wpn.is_null() {
+        stop_hold_loops(&owner, &wpn);
+    }
+}
+
+/// MeleeChargedHoldDecisions.ExitCondition (after): suppress the 1-frame vanilla clock skew on entry where
+/// `ToMeleeChargedHold` (`GetInStateTime() > HoldEnterDuration`) transitions 1 frame before
+/// `GetActionStateTime('MeleeAttack') >= HoldEnterDuration` in `ShouldHold`, preventing a spurious 1-frame bounce
+/// back to `MeleeIdle` while RT is still held (issue #567).
+fn charged_hold_exit_condition(call: &mut Call) {
+    if !call.result_bool() {
+        return;
+    }
+    let (sc, si) = (call.arg_handle(0), call.arg_handle(1));
+    if !is_player_physical_melee(&si) {
+        return;
+    }
+    let rt_held = rt::num(&si, "GetActionValue", &[n("MeleeAttack")]).unwrap_or(0.0) > 0.5;
+    if !rt_held {
+        return;
+    }
+    let block_held = rt::num(&si, "GetActionValue", &[n("MeleeBlock")]).unwrap_or(0.0) > 0.0;
+    if block_held {
+        return;
+    }
+    let held_time = rt::num(&si, "GetActionStateTime", &[n("MeleeAttack")]).unwrap_or(1.0);
+    if held_time < 0.30 && !r::b(&call.this(), "ShouldInterruptHoldStates", &[A::H(&sc), A::H(&si)]) {
+        call.set_result_bool(false);
+    }
+}
 
 /// The hooks on members, in reds_hooks' table.
-pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 12] = [
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 16] = [
     ("DamageSystem", "CalculateDamageVariants", Kind::Before, calculate_damage),
     ("DamageSystem", "DealDamages", Kind::Before, deal_damages),
     ("DamageSystem", "SendDamageEvents", Kind::Before, send_damage),
@@ -1851,6 +2298,10 @@ pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 12] = [
     ("MeleePublicSafeEvents", "OnTick", Kind::Before, no_idle_unequip),
     ("MeleeEquippingDecisions", "ToMeleeEquipAttack", Kind::Override, block_melee_transition),
     ("MeleeChargedHoldDecisions", "ToMeleeStrongAttack", Kind::Override, block_melee_transition),
+    ("MeleeChargedHoldDecisions", "ExitCondition", Kind::After, charged_hold_exit_condition),
+    ("MeleeHoldEvents", "OnExit", Kind::After, melee_hold_exit),
+    ("MeleeChargedHoldEvents", "OnExit", Kind::After, melee_charged_hold_exit),
+    ("MeleeChargedHoldEvents", "OnForcedExit", Kind::After, melee_charged_hold_exit),
     ("MeleeLeapDecisions", "ToMeleeStrongAttack", Kind::Override, leap_to_strong_attack),
     ("MeleeLeapEvents", "OnEnter", Kind::After, melee_leap_enter),
     ("MeleeLeapEvents", "OnExit", Kind::After, melee_leap_exit),
@@ -2355,5 +2806,74 @@ mod firearm_impact_tests {
         // If engine later reuses `hit_ptr` for a new hit, `already_pending` is false so it can be claimed cleanly.
         let already_pending = c.hit_ticket.get(&hit_ptr).is_some_and(|&(s, _)| c.enhanced.iter().any(|t| t.serial == s && !t.confirmed));
         assert!(!already_pending);
+    }
+
+    #[test]
+    fn melee_loop_family_classification_covers_all_looping_weapons() {
+        assert_eq!(
+            classify_loop_family("audio_melee_metadata_baton_alpha", "Wea_OneHandedClub", "Items.Preset_Baton_Alpha"),
+            Some(MeleeLoopFamily::Baton)
+        );
+        assert_eq!(
+            classify_loop_family("audio_melee_metadata_baton_beta", "Wea_OneHandedClub", "Items.Preset_Baton_Beta"),
+            Some(MeleeLoopFamily::Baton)
+        );
+        assert_eq!(
+            classify_loop_family("audio_melee_metadata_baton_gamma", "Wea_OneHandedClub", "Items.Preset_Baton_Gamma"),
+            Some(MeleeLoopFamily::Baton)
+        );
+        assert_eq!(
+            classify_loop_family("audio_melee_metadata_cattle_prod", "Wea_OneHandedClub", "Items.Preset_Baton_Tinker_Bell"),
+            Some(MeleeLoopFamily::CattleProd)
+        );
+        assert_eq!(
+            classify_loop_family("", "Wea_OneHandedClub", "Items.Preset_Baton_Tinker_Bell_Legendary"),
+            Some(MeleeLoopFamily::CattleProd)
+        );
+        assert_eq!(
+            classify_loop_family("audio_melee_metadata_cutomatic", "Wea_Chainsword", "Items.Preset_Chainsword_Default"),
+            Some(MeleeLoopFamily::Chainsword)
+        );
+        assert_eq!(
+            classify_loop_family("audio_melee_metadata_dildo", "Wea_OneHandedClub", "Items.Preset_Dildo_Stout"),
+            Some(MeleeLoopFamily::Dildo)
+        );
+        assert_eq!(
+            classify_loop_family("audio_melee_metadata_tomahawk", "Wea_Axe", "Items.Preset_Tomahawk_Default"),
+            Some(MeleeLoopFamily::Tomahawk)
+        );
+        assert_eq!(
+            classify_loop_family("audio_melee_metadata_katana", "Wea_Katana", "Items.Preset_Katana_Default"),
+            Some(MeleeLoopFamily::Katana)
+        );
+        assert_eq!(
+            classify_loop_family("audio_melee_metadata_baseballbat", "Wea_TwoHandedClub", "Items.Preset_Baseball_Bat_Default"),
+            None
+        );
+    }
+
+    #[test]
+    fn melee_loop_stop_specs_include_verified_wwise_stop_events() {
+        let baton = loop_spec(MeleeLoopFamily::Baton);
+        assert!(baton.loop_events.contains(&"w_melee_baton_sparks_start"));
+        assert!(baton.loop_events.contains(&"w_melee_baton_sparks_loop"));
+        assert!(baton.silent_stops.contains(&"w_melee_baton_sparks_loop_stop"));
+        assert_eq!(baton.unequip_sound, Some("w_melee_baton_unequip"));
+        assert!(baton.hold_loop_events.contains(&"w_melee_baton_sparks_start"));
+
+        let prod = loop_spec(MeleeLoopFamily::CattleProd);
+        assert!(prod.loop_events.contains(&"w_melee_cattle_prod_equip"));
+        assert_eq!(prod.unequip_sound, Some("w_melee_cattle_prod_unequip"));
+        assert!(prod.loop_vfx.contains(&"electric_hold"));
+
+        let saw = loop_spec(MeleeLoopFamily::Chainsword);
+        assert!(saw.loop_events.contains(&"w_melee_cut_o_matic_equip"));
+        assert!(saw.silent_stops.contains(&"w_melee_cut_o_matic_loop_stop"));
+        assert_eq!(saw.unequip_sound, Some("w_melee_cut_o_matic_unequip"));
+
+        let dildo = loop_spec(MeleeLoopFamily::Dildo);
+        assert!(dildo.loop_events.contains(&"w_melee_dildo_equip"));
+        assert!(dildo.silent_stops.contains(&"w_melee_dildo_loop_stop"));
+        assert_eq!(dildo.unequip_sound, Some("w_melee_dildo_unequip"));
     }
 }

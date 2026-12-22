@@ -437,6 +437,17 @@ pub unsafe fn present(chain: *mut c_void) {
         slot.store(buffer, Relaxed);
     }
 }
+/// Clear cached swapchain backbuffer pointers and pending list marks before `ResizeBuffers*` or swapchain recreation.
+pub fn invalidate() {
+    MARKED.store(0, Release);
+    *lock(&MARK) = None;
+    for slot in &BACK {
+        slot.store(0, Relaxed);
+    }
+    for slot in &DRAWN {
+        slot.store(0, Relaxed);
+    }
+}
 /// The frame's eyes as this Present located them, for the next frames' panels.
 pub fn located(poses: &[xr::Posef; 2], heads: &[xr::Posef; 2], fovs: &[xr::Fovf; 2]) {
     *lock(&LOCATED) = Some(Located { poses: *poses, heads: *heads, fovs: *fovs });

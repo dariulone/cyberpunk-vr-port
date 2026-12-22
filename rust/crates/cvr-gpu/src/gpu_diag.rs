@@ -52,11 +52,37 @@ struct Tracked {
 // SAFETY: a D3D12 device is free-threaded.
 unsafe impl Send for Tracked {}
 static TRACKED: Mutex<Tracked> = Mutex::new(Tracked { device: None, dumped: false });
+static DEVICE_CREATED: AtomicBool = AtomicBool::new(false);
+
+/// Mark that at least one D3D12 device already exists in this process so `EnableDebugLayer` is never called late
+/// (calling `ID3D12Debug::EnableDebugLayer` after device creation removes active devices).
+#[no_mangle]
+pub extern "C" fn cvr_gpu_diag_note_device_created() {
+    DEVICE_CREATED.store(true, Ordering::Release);
+}
+
+/// Human-readable DXGI/D3D12 HRESULT name for common device-removal and access-violation codes.
+pub fn hr_name(hr: i32) -> &'static str {
+    match hr as u32 {
+        0x0000_0000 => "S_OK",
+        0x887A_0001 => "DXGI_ERROR_INVALID_CALL",
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        0x887A_0022 => "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE",
+        0x887A_002B => "DXGI_ERROR_ACCESS_DENIED",
+        0x8007_0057 => "E_INVALIDARG",
+        0x8007_000E => "E_OUTOFMEMORY",
+        _ => "UNKNOWN",
+    }
+}
 
 /// RememberDredDevice: the device a later dump reads (a new one re-arms the dump).
 #[no_mangle]
 pub unsafe extern "C" fn cvr_dred_remember_device(device: *mut c_void) {
     let Some(device) = ID3D12Device::from_raw_borrowed(&device) else { return };
+    DEVICE_CREATED.store(true, Ordering::Release);
     let mut t = TRACKED.lock().unwrap_or_else(|p| p.into_inner());
     if t.device.as_ref().map(|d| d.as_raw()) != Some(device.as_raw()) {
         t.device = Some(device.clone());
@@ -279,14 +305,24 @@ unsafe fn log_page_fault(dred: &ID3D12DeviceRemovedExtendedData) {
     log_allocations("ExistingAllocation", fault.pHeadExistingAllocationNode as *const AllocationNode);
     log_allocations("RecentFreedAllocation", fault.pHeadRecentFreedAllocationNode as *const AllocationNode);
 }
-unsafe fn dump(device: &ID3D12Device, present_hr: i32) {
+unsafe fn dump(device: &ID3D12Device, source: &str, present_hr: Option<i32>) {
     let reason = device.GetDeviceRemovedReason().map_or_else(|e| e.code().0, |()| 0);
-    log!(
-        "[DRED] Device removed detected. presentHr=0x{:08X} reason=0x{:08X} device={}\n",
-        present_hr as u32,
-        reason as u32,
-        p(device.as_raw())
-    );
+    match present_hr {
+        Some(hr) => log!(
+            "[DRED] Device removed detected. source={source} presentHr=0x{:08X}({}) reason=0x{:08X}({}) device={}\n",
+            hr as u32,
+            hr_name(hr),
+            reason as u32,
+            hr_name(reason),
+            p(device.as_raw())
+        ),
+        None => log!(
+            "[DRED] Device removed detected. source={source} reason=0x{:08X}({}) device={}\n",
+            reason as u32,
+            hr_name(reason),
+            p(device.as_raw())
+        ),
+    }
     match device.cast::<ID3D12DeviceRemovedExtendedData>() {
         Ok(dred) => {
             log_breadcrumbs(&dred);
@@ -308,8 +344,12 @@ pub unsafe extern "C" fn cvr_dred_dump_once(swap_chain: *mut c_void, present_hr:
     };
     let device = device.or_else(|| IDXGISwapChain::from_raw_borrowed(&swap_chain).and_then(|s| s.GetDevice::<ID3D12Device>().ok()));
     match device {
-        Some(device) => dump(&device, present_hr),
-        None => log!("[DRED] Present failed with hr=0x{:08X} but no D3D12 device is tracked\n", present_hr as u32),
+        Some(device) => dump(&device, "present", Some(present_hr)),
+        None => log!(
+            "[DRED] Present failed with hr=0x{:08X}({}) but no D3D12 device is tracked\n",
+            present_hr as u32,
+            hr_name(present_hr)
+        ),
     }
 }
 
@@ -399,7 +439,76 @@ unsafe extern "system" fn on_d3d12_message(
     let n = RtlCaptureStackBackTrace(1, &mut frames, None) as usize;
     log!("[D3D12]   stack:{}\n", format_stack(&frames[..n]));
 }
+/// CVR_TRACE_BOOT=1 or any active CVR_GPU_DIAG enables bounded early-frame swapchain/queue/backbuffer traces.
+pub fn boot_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        diag_level() > 0
+            || std::env::var("CVR_TRACE_BOOT")
+                .is_ok_and(|v| !v.is_empty() && v.len() < 32 && !v.starts_with('0'))
+    })
+}
+
+/// Log a bounded boot-lifecycle event (swapchain creation/resize/selection) when `boot_trace_enabled()` is on.
+pub fn boot_trace_event(msg: &str) {
+    if !boot_trace_enabled() {
+        return;
+    }
+    static COUNT: AtomicI32 = AtomicI32::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) < 64 {
+        log!("[boot-gpu] {msg}\n");
+    }
+}
+
+/// Log a bounded submit record around backbuffer command-list submission (always logged on error / removal).
+#[allow(clippy::too_many_arguments)]
+pub fn boot_trace_submit(
+    op: &str,
+    frame: u64,
+    list: *const c_void,
+    swapchain: *const c_void,
+    generation: u64,
+    hwnd: *const c_void,
+    index: u32,
+    backbuffer: *const c_void,
+    creation_queue: *const c_void,
+    exec_queue: *const c_void,
+    close_hr: i32,
+    removed_before: i32,
+    removed_after: i32,
+) {
+    let fault = close_hr < 0 || removed_before < 0 || removed_after < 0;
+    if !fault && !boot_trace_enabled() {
+        return;
+    }
+    static NORMAL_COUNT: AtomicI32 = AtomicI32::new(0);
+    static FAULT_COUNT: AtomicI32 = AtomicI32::new(0);
+    if fault {
+        if FAULT_COUNT.fetch_add(1, Ordering::Relaxed) >= 16 {
+            return;
+        }
+    } else if NORMAL_COUNT.fetch_add(1, Ordering::Relaxed) >= 24 {
+        return;
+    }
+    log!(
+        "[boot-gpu] op={op} frame={frame} sc={} gen={generation} hwnd={} idx={index} bb={} list={} createQ={} execQ={} close=0x{:08X}({}) remBefore=0x{:08X}({}) remAfter=0x{:08X}({})\n",
+        p(swapchain),
+        p(hwnd),
+        p(backbuffer),
+        p(list),
+        p(creation_queue),
+        p(exec_queue),
+        close_hr as u32,
+        hr_name(close_hr),
+        removed_before as u32,
+        hr_name(removed_before),
+        removed_after as u32,
+        hr_name(removed_after),
+    );
+}
+
 /// CyberpunkVRPort_GpuDiagBeforeDevice: DRED, and with "debug" the debug layer, before the game's device is made.
+/// Guarded with `Once` and refuses to call `EnableDebugLayer` if any D3D12 device already exists.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_gpu_diag_before_device() {
     let level = diag_level();
@@ -410,16 +519,29 @@ pub unsafe extern "C" fn cvr_gpu_diag_before_device() {
     if level < 2 {
         return;
     }
-    let d3d12 = GetModuleHandleA(PCSTR(c"d3d12.dll".as_ptr() as *const u8)).ok();
-    let f = d3d12.and_then(|m| GetProcAddress(m, PCSTR(c"D3D12GetDebugInterface".as_ptr() as *const u8)));
-    let debug = f.and_then(|f| get_debug_interface::<ID3D12Debug>(core::mem::transmute::<_, GetDebugInterface>(f)));
-    match debug {
-        Some(debug) => {
-            debug.EnableDebugLayer();
-            log!("[GPU diag] D3D12 debug layer enabled\n");
+    if DEVICE_CREATED.load(Ordering::Acquire) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            log!("[GPU diag] skipping late EnableDebugLayer: a D3D12 device already exists\n");
         }
-        None => log!("[GPU diag] D3D12 debug layer unavailable\n"),
+        return;
     }
+    static DEBUG_ONCE: Once = Once::new();
+    DEBUG_ONCE.call_once(|| {
+        if DEVICE_CREATED.load(Ordering::Acquire) {
+            return;
+        }
+        let d3d12 = GetModuleHandleA(PCSTR(c"d3d12.dll".as_ptr() as *const u8)).ok();
+        let f = d3d12.and_then(|m| GetProcAddress(m, PCSTR(c"D3D12GetDebugInterface".as_ptr() as *const u8)));
+        let debug = f.and_then(|f| get_debug_interface::<ID3D12Debug>(core::mem::transmute::<_, GetDebugInterface>(f)));
+        match debug {
+            Some(debug) => {
+                debug.EnableDebugLayer();
+                log!("[GPU diag] D3D12 debug layer enabled\n");
+            }
+            None => log!("[GPU diag] D3D12 debug layer unavailable\n"),
+        }
+    });
 }
 struct Watch {
     device: ID3D12Device,
@@ -432,6 +554,9 @@ unsafe impl Send for Watch {}
 /// layer's messages, and a removal watch (a removed device completes every fence to UINT64_MAX).
 #[no_mangle]
 pub unsafe extern "C" fn cvr_gpu_diag_device(raw: *mut c_void) {
+    if !raw.is_null() {
+        DEVICE_CREATED.store(true, Ordering::Release);
+    }
     let level = diag_level();
     if level == 0 || raw.is_null() {
         return;
@@ -482,7 +607,7 @@ pub unsafe extern "C" fn cvr_gpu_diag_device(raw: *mut c_void) {
             }
             t.dumped = true;
         }
-        dump(&watch.device, 0);
+        dump(&watch.device, "removal-watch", None);
     });
     log!("[GPU diag] DRED level {level}, removal watch armed on device {}\n", p(raw));
 }

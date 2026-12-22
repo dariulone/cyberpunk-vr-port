@@ -121,6 +121,12 @@ unsafe fn forward(request: Request) -> bool {
     true
 }
 /// The menu layer's instance, or 0.
+///
+/// # Safety
+/// Must be called on the main/game thread while the UI layers are alive.
+pub unsafe fn current_menu_instance() -> usize {
+    menu_instance()
+}
 unsafe fn menu_instance() -> usize {
     let layer = cvr_find_ink_layer(CName::hashed("inkMenuLayer").0) as usize;
     if layer == 0 {
@@ -128,7 +134,7 @@ unsafe fn menu_instance() -> usize {
     }
     *((layer + LAYER_INSTANCE) as *const usize)
 }
-/// The menu instance the mirror request was taken from, when it is still the layer's one and idle: never act on a
+/// The menu instance a request was taken from, when it is still the layer's one and idle: never act on a
 /// different menu that took over during editing.
 unsafe fn idle_instance(instance: usize) -> usize {
     if !cvr_engine::game_build::supported() || cvr_engine::game_build::overridden() || instance == 0 || instance != menu_instance() {
@@ -156,9 +162,11 @@ fn mirror_clear() {
 }
 /// The scene waits for a scenario listener, not UI_System.IsInMenu: Idle entered again through the normal switch
 /// (C6EF4C -> C6F478 -> 2C61378); the public queued event drops Idle in the menu layer's handler.
-unsafe fn mirror_finish(panel: &Handle) -> bool {
-    let instance = idle_instance(mirror_instance_of(panel));
-    mirror_clear();
+///
+/// # Safety
+/// Must be called on the main/game thread while the UI layers are alive.
+pub unsafe fn finish_idle_scenario(recorded: usize) -> bool {
+    let instance = idle_instance(recorded);
     if instance == 0 {
         return false;
     }
@@ -166,6 +174,11 @@ unsafe fn mirror_finish(panel: &Handle) -> bool {
     let data = Handle::null();
     let switch: SwitchFn = core::mem::transmute(*(*(instance as *const *const usize)).add(SWITCH_SLOT / 8));
     switch(instance as *mut c_void, CName::hashed("MenuScenario_Idle"), &data)
+}
+unsafe fn mirror_finish(panel: &Handle) -> bool {
+    let recorded = mirror_instance_of(panel);
+    mirror_clear();
+    finish_idle_scenario(recorded)
 }
 /// The mirror request handed to the game's own editor after all, as the timeout fallback does: that editor then ends the
 /// scene's wait itself. False, with nothing changed, when the request can no longer be handed over.

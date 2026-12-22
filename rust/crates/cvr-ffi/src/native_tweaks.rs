@@ -468,3 +468,97 @@ pub unsafe extern "C" fn add_launcher_ready_state(db: *mut c_void) {
     }
     writes.commit();
 }
+
+/// Add a trailing `meleeIdle` fallback edge to `playerStateMachineMelee.meleeChargedHold` (copied from
+/// `meleeHold`'s `meleeIdle` edge). In vanilla CP2077 `meleeChargedHold.transitionTo` only lists
+/// `[allMeleeNotReady, allMeleeBlocks, meleeLeap, meleeMountedStrongAttack, meleeStrongAttack]` — with no
+/// `meleeIdle` — because vanilla always exits to `meleeStrongAttack` on trigger release. Physical VR melee
+/// blocks `MeleeChargedHoldDecisions.ToMeleeStrongAttack` so releasing RT never plays a flat-screen swing,
+/// which previously left the player stuck in `meleeChargedHold` (with electric baton sparks buzzing, sprint
+/// blocked, and `WeaponCharge` active) until blocking or holstering (#567). Placed LAST, `meleeLeap`,
+/// `allMeleeBlocks`, and vanilla `meleeStrongAttack` (when physical melee is off) all keep full priority.
+///
+/// # Safety
+/// `db` is the TweakDB the engine just loaded.
+pub unsafe extern "C" fn add_melee_charged_hold_idle_edge(db: *mut c_void) {
+    let types = Types {
+        strings: rtti_type("array:String"),
+        bools: rtti_type("array:Bool"),
+        boolean: rtti_type("Bool"),
+    };
+    if types.strings.is_null() || types.bools.is_null() {
+        return;
+    }
+    let prefix = "playerStateMachineMelee.meleeChargedHold.";
+    let to_id = tweakdbid::from_name(&format!("{prefix}transitionTo"));
+    let cond_id = tweakdbid::from_name(&format!("{prefix}transitionCondition"));
+    let (Some((to_ty, targets)), Some((cond_ty, conditions))) = (strings(db, to_id), strings(db, cond_id)) else {
+        log!("[tweaks] meleeChargedHold transition flats not found\n");
+        return;
+    };
+    let n = length(to_ty, targets);
+    if n == 0 || n != length(cond_ty, conditions) || contains(to_ty, targets, "meleeIdle") {
+        return;
+    }
+
+    // Mirror the exact `meleeIdle` condition & flags used by sibling `playerStateMachineMelee.meleeHold`.
+    let mut idle_cond = String::new();
+    let mut flag_vals = [false, false];
+    let hold_prefix = "playerStateMachineMelee.meleeHold.";
+    if let (Some((ht_ty, h_targets)), Some((hc_ty, h_conds))) = (
+        strings(db, tweakdbid::from_name(&format!("{hold_prefix}transitionTo"))),
+        strings(db, tweakdbid::from_name(&format!("{hold_prefix}transitionCondition"))),
+    ) {
+        let hn = length(ht_ty, h_targets);
+        if hn == length(hc_ty, h_conds) {
+            for i in 0..hn {
+                // SAFETY: array:String elements are EngineString.
+                let name = unsafe { &*(rt_array_element(ht_ty, h_targets, i) as *const EngineString) };
+                if name.as_str() == "meleeIdle" {
+                    // SAFETY: same index in equal-length array:String.
+                    let cond = unsafe { &*(rt_array_element(hc_ty, h_conds, i) as *const EngineString) };
+                    idle_cond = cond.as_str().to_string();
+                    for (fi, field) in ["transitionConditionOverridesEnterCondition", "transitionSkipInternalCondition"].iter().enumerate() {
+                        if let Some((fty, fvals)) = flat(db, tweakdbid::from_name(&format!("{hold_prefix}{field}"))) {
+                            if fty == types.bools && i < length(fty, fvals) {
+                                // SAFETY: array:Bool element within bounds.
+                                flag_vals[fi] = unsafe { *(rt_array_element(fty, fvals, i) as *const bool) };
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut writes = FlatWrites::new(db);
+    let new_targets = copy_of(types.strings, targets);
+    put_text(types.strings, new_targets.memory, false, "meleeIdle");
+    let new_conds = copy_of(types.strings, conditions);
+    put_text(types.strings, new_conds.memory, false, &idle_cond);
+    writes.set(to_id, types.strings, new_targets.memory);
+    writes.set(cond_id, types.strings, new_conds.memory);
+
+    for (fi, field) in ["transitionConditionOverridesEnterCondition", "transitionSkipInternalCondition"].iter().enumerate() {
+        let id = tweakdbid::from_name(&format!("{prefix}{field}"));
+        let Some((ty, flags)) = flat(db, id) else { continue };
+        if ty != types.bools || length(ty, flags) == 0 {
+            continue;
+        }
+        let count = length(ty, flags);
+        let new_flags = Value::new(types.bools);
+        // SAFETY: an array:Bool's elements are bools; append one trailing flag matching `meleeHold`.
+        unsafe {
+            rt_array_resize(types.bools, new_flags.memory, count + 1);
+            for i in 0..count {
+                let b = *(rt_array_element(ty, flags, i) as *const bool);
+                *(rt_array_element(types.bools, new_flags.memory, i) as *mut bool) = b;
+            }
+            *(rt_array_element(types.bools, new_flags.memory, count) as *mut bool) = flag_vals[fi];
+        }
+        writes.set(id, types.bools, new_flags.memory);
+    }
+    writes.commit();
+    log!("[tweaks] meleeChargedHold -> meleeIdle fallback edge added (cond='{idle_cond}', flags={flag_vals:?})\n");
+}

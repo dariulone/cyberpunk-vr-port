@@ -187,7 +187,7 @@ pub unsafe extern "C" fn cvr_xr_begin_session(session: u64) -> bool {
             log!("OpenXRManager: xrBeginSession failed (res={})\n", res.into_raw());
             return false;
         }
-        SHARED.running.store(true, Ordering::Relaxed);
+        SHARED.running.store(true, Ordering::Release);
         // In case threaded submit was wanted before the session started.
         crate::submit_thread::cvr_xr_notify_submit_thread();
     }
@@ -198,12 +198,14 @@ pub unsafe extern "C" fn cvr_xr_begin_session(session: u64) -> bool {
 #[cfg(not(test))]
 #[no_mangle]
 pub unsafe extern "C" fn cvr_xr_end_session(session: u64) {
-    if session == 0 || !SHARED.running.load(Ordering::Relaxed) {
+    if session == 0 || !SHARED.running.load(Ordering::Acquire) {
         return;
     }
+    // Clear running flag and drain any in-flight render-thread eye-gaze xrLocateSpace before xrEndSession.
+    SHARED.running.store(false, Ordering::Release);
+    crate::eye_gaze::on_session_stopped();
     // SAFETY: the live session.
     unsafe { xrEndSession(xr::Session::from_raw(session)) };
-    SHARED.running.store(false, Ordering::Relaxed);
     log!("OpenXRManager: Session ended.\n");
 }
 

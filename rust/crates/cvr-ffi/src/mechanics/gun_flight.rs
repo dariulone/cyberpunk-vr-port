@@ -2413,7 +2413,7 @@ fn update(s: &mut State, dt: f64) -> R<()> {
                     cvr_rig::vrik::two_hand::REENGAGE_TWO_HAND.store(false, Relaxed);
                     cvr_rig::vrik::two_hand::CARRY_FOREGRIP_FINGERS.store(false, Relaxed);
                     native::<()>("SetVRCarryLeft", &[Value::Int32(0)]);
-                    let fast_throw = recent_hand_speed(s, side).max(recent_hand_speed(s, 1 - side)) > 1.5;
+                    let fast_throw = recent_hand_speed(s, side) > 2.0;
                     let stowed = !fast_throw
                         && s
                             .flight
@@ -2611,7 +2611,7 @@ fn update(s: &mut State, dt: f64) -> R<()> {
         && !opened[1 - ds];
     let wants = (opened[ds] && s.armed && (grip_hold() || two_hand_held)) || given.is_some();
     if wants && may_let_go(&pl, &weapon, ds) {
-        let fast_throw = recent_hand_speed(s, ds).max(recent_hand_speed(s, 1 - ds)) > 1.5;
+        let fast_throw = recent_hand_speed(s, ds) > 2.0;
         // the other hand on the slide keeps it by the slide, the support hand on the fore-end keeps it; otherwise it flies
         if given.is_none() && (s.grip[1 - ds] || super::reload_core::trig_of(1 - ds)) && slide_over(s, &pl, &weapon, 1 - ds) {
         } else if two_hand_held && given.is_none() {

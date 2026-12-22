@@ -816,6 +816,9 @@ pub(super) fn hand_side(_pl: &Handle) -> i32 {
 /// WeaponObject.VRBladeEntryBlocked: no new entry while the blade is just lodged, held by its joint, or a
 /// follow-through is in flight.
 pub(super) fn entry_blocked(w: &Handle) -> bool {
+    if pierce::is_pierce_or_lodged(if super::weapon_in_left_hand() { 0 } else { 1 }) {
+        return true;
+    }
     let _g = lock();
     let Some(rc) = receipt(w) else { return false };
     let r = rc.borrow();
@@ -858,7 +861,6 @@ pub(super) fn can_claim_entry(w: &Handle, impact: &Impact, pl: &Handle) -> bool 
 /// hit shape sends one native effect along the crossing (1); a held contact, a pending probe or no crossing, 0.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sweep(pl: &Handle, w: &Handle, old_a: &V4, old_b: &V4, a: &V4, b_: &V4, passive: bool, mut begin_on_contact: bool, tracked: V4, strong: bool, speed: f64) -> i32 {
-    let _g = lock();
     // CVR_MELEE_TRACE=1: why an active sweep made no contact
     let why = |what: &str| {
         if !passive && super::melee::melee_trace_on() {
@@ -866,49 +868,57 @@ pub(super) fn sweep(pl: &Handle, w: &Handle, old_a: &V4, old_b: &V4, a: &V4, b_:
         }
     };
     if entry_blocked(w) {
-        why("the entry is blocked (lodged, held or a follow-through in flight)");
+        why("the entry is blocked (pierced, lodged, held or a follow-through in flight)");
         return 0;
     }
-    let state = weapon(w);
-    let mut last = state.borrow().touch.lock();
-    let mut previous = state.borrow().attempt.clone();
     let now = sim_time();
     let cur_start = lerp(a, b_, 0.10);
-    if !passive {
-        state.borrow_mut().sweep_sample = ZERO;
-    }
-    // a retained crossing has a weak touch: a despawn can clear it between samples
-    let prev_entry = previous.as_ref().and_then(|p| p.borrow().entry.clone());
-    if let Some(e) = &prev_entry {
-        if !e.borrow().ended_clear && (last.is_null() || !self::b(&last, "IsAttached")) {
-            e.borrow_mut().expired = true;
-            let mut s = state.borrow_mut();
-            s.attempt = None;
-            s.touch = WeakHandle::null();
-            previous = None;
-            last = Handle::null();
+    // Phase 1 (brief lock): clean expired attempts and read held `last` handle without holding `blade::lock()`
+    // across PhysX raycasts (`swept_trace`) or hit-shape narrowphase (`bn::swept_contact`).
+    let (last, prev_was_none) = {
+        let _g = lock();
+        let state = weapon(w);
+        let mut last = state.borrow().touch.lock();
+        let mut previous = state.borrow().attempt.clone();
+        if !passive {
+            state.borrow_mut().sweep_sample = ZERO;
         }
-    }
-    let prev_entry = previous.as_ref().and_then(|p| p.borrow().entry.clone());
-    if let (Some(p), Some(e)) = (&previous, &prev_entry) {
-        if !e.borrow().claimed {
-            // a delayed effect must not eat the frames between; the probes of one crossing share one claim
-            last = Handle::null();
-            let created = p.borrow().created;
-            if now < created || now - created > 0.12 {
+        // a retained crossing has a weak touch: a despawn can clear it between samples
+        let prev_entry = previous.as_ref().and_then(|p| p.borrow().entry.clone());
+        if let Some(e) = &prev_entry {
+            if !e.borrow().ended_clear && (last.is_null() || !self::b(&last, "IsAttached")) {
                 e.borrow_mut().expired = true;
                 let mut s = state.borrow_mut();
                 s.attempt = None;
                 s.touch = WeakHandle::null();
                 previous = None;
+                last = Handle::null();
             }
         }
-    }
+        let prev_entry = previous.as_ref().and_then(|p| p.borrow().entry.clone());
+        if let (Some(p), Some(e)) = (&previous, &prev_entry) {
+            if !e.borrow().claimed {
+                // a delayed effect must not eat the frames between; the probes of one crossing share one claim
+                last = Handle::null();
+                let created = p.borrow().created;
+                if now < created || now - created > 0.12 {
+                    e.borrow_mut().expired = true;
+                    let mut s = state.borrow_mut();
+                    s.attempt = None;
+                    s.touch = WeakHandle::null();
+                    previous = None;
+                }
+            }
+        }
+        (last, previous.is_none())
+    };
     if !last.is_null() {
         // a reversal is not a new impact while the blade stays at the same moving contact
         let comp = hit_representation(&last);
         let present = bn::swept_contact(comp.instance.cast(), &[p3(a), p3(b_), p3(a), p3(b_)], None);
         if present[3] < 0.5 {
+            let _g = lock();
+            let state = weapon(w);
             let mut s = state.borrow_mut();
             s.touch = WeakHandle::null();
             s.attempt = None;
@@ -920,7 +930,8 @@ pub(super) fn sweep(pl: &Handle, w: &Handle, old_a: &V4, old_b: &V4, a: &V4, b_:
         return 0;
     }
     if !allowed(pl, w) {
-        state.borrow_mut().touch = WeakHandle::null();
+        let _g = lock();
+        weapon(w).borrow_mut().touch = WeakHandle::null();
         why("not allowed");
         return 0;
     }
@@ -928,6 +939,8 @@ pub(super) fn sweep(pl: &Handle, w: &Handle, old_a: &V4, old_b: &V4, a: &V4, b_:
         why("no motion");
         return 0;
     }
+    // Phase 2 (UNLOCKED): run up to 33 PhysX "Melee" raycasts and skeletal HitRepresentation overlap
+    // without stalling engine DamageSystem job threads on `blade::lock()`.
     let prev_start = lerp(old_a, old_b, 0.10);
     let sq = queries();
     let mut trace = Trace::zeroed();
@@ -940,14 +953,20 @@ pub(super) fn sweep(pl: &Handle, w: &Handle, old_a: &V4, old_b: &V4, a: &V4, b_:
             && !sb("GameObject", "IsFriendlyTowardsPlayer", &[A::H(&npc)])
         {
             why(&format!("the trace hit a person at {t:.2}"));
-            state.borrow_mut().sweep_sample = [t, 0.0, 0.0, 1.0];
             let comp = hit_representation(&npc);
             let overlap = bn::swept_contact(comp.instance.cast(), &[p3(&prev_start), p3(old_b), p3(&cur_start), p3(b_)], Some(&p3(a)));
             if overlap[3] < 0.5 {
+                let _g = lock();
+                weapon(w).borrow_mut().sweep_sample = [t, 0.0, 0.0, 1.0];
                 why(&format!("the trace hit the person but no hit shape crossed ({overlap:?})"));
                 return 0;
             }
+            // Phase 3 (locked): create Impact, verify single-strike dedup, and dispatch native Attack_GameEffect.
+            let _g = lock();
+            let state = weapon(w);
             state.borrow_mut().sweep_sample = [overlap[0], overlap[1], overlap[2], 2.0];
+            let previous = state.borrow().attempt.clone();
+            let prev_entry = previous.as_ref().and_then(|p| p.borrow().entry.clone());
             let p = lerp(&prev_start, &cur_start, overlap[0]);
             let q = lerp(old_b, b_, overlap[0]);
             let point = lerp(&p, &q, overlap[1]);
@@ -961,6 +980,10 @@ pub(super) fn sweep(pl: &Handle, w: &Handle, old_a: &V4, old_b: &V4, a: &V4, b_:
             let retry = pending && previous.as_ref().is_some_and(|p| p.borrow().target == npc_id) && !separated;
             if pending && !retry && !separated {
                 why("a pending probe");
+                return 0;
+            }
+            if !retry && melee::already_struck_recently(pl, 1, w, npc_id, begin_on_contact) {
+                why("same swing or cooldown already struck this target");
                 return 0;
             }
             if begin_on_contact && !retry && !melee::begin_swing(pl, w, 1, strong, speed) {
@@ -1022,6 +1045,9 @@ pub(super) fn sweep(pl: &Handle, w: &Handle, old_a: &V4, old_b: &V4, a: &V4, b_:
             }
             let hit = add(&point, &mul(&direction, 0.12));
             if melee::ordinary_contact(pl, w, &npc, &point, &hit, false, Some(impact.clone())) > 0 {
+                if !retry {
+                    melee::mark_blade_strike(pl, npc_id);
+                }
                 let mut s = state.borrow_mut();
                 s.last_probe = Some(impact);
                 s.sweep_sample = [overlap[0], overlap[1], overlap[2], 3.0];
@@ -1032,10 +1058,12 @@ pub(super) fn sweep(pl: &Handle, w: &Handle, old_a: &V4, old_b: &V4, a: &V4, b_:
             let mut s = state.borrow_mut();
             s.attempt = previous.clone();
             s.touch = if retry && ended_clear { WeakHandle::null() } else { prior_touch };
+            return 0;
         }
     }
-    if previous.is_none() {
-        state.borrow_mut().touch = WeakHandle::null();
+    if prev_was_none {
+        let _g = lock();
+        weapon(w).borrow_mut().touch = WeakHandle::null();
     }
     0
 }

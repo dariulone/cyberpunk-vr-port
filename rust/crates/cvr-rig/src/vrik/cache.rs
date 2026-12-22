@@ -77,6 +77,12 @@ pub unsafe extern "C" fn VRIK_BuildViewHandTarget(
 pub unsafe extern "C" fn VRIK_SyncShadowUpper(boneBuf: *mut u8, preserveLowerBody: bool) {
     let count = VRIK_FKCount().min(MAXB);
     VRIK_ComputeFK(boneBuf, count);
+    if !preserveLowerBody && super::climb_traversal::apply_feet(boneBuf, count) {
+        VRIK_ComputeFK(boneBuf, count);
+    }
+    if super::sword_pair::apply_support(boneBuf, count) {
+        VRIK_ComputeFK(boneBuf, count);
+    }
     for bone in 0..count {
         let bu = bone as usize;
         let leg = s_bendLegShadowSource[bu];
@@ -102,6 +108,7 @@ pub unsafe extern "C" fn VRIK_SyncShadowUpper(boneBuf: *mut u8, preserveLowerBod
     }
     // Also refresh unmapped children of the shadow chain.
     VRIK_ComputeFK(boneBuf, count);
+    super::sword_pair::confirm_support();
     for saved in s_bendLegRestore.iter_mut() {
         if saved.buffer == boneBuf && saved.revision == s_rigRevision && saved.count >= 6 && s_bendLegOwned[saved.bones[0] as usize] {
             for i in 6..saved.count as usize {

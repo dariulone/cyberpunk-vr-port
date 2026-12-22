@@ -332,6 +332,9 @@ pub mod foveated_fsr;
 pub mod foveated_rr;
 #[cfg(feature = "rust-build")]
 pub mod swapchain;
+pub mod swapchain_state;
+#[cfg(test)]
+mod swapchain_warp;
 // The Rust hooks' registrations (formerly their CVR_HOOK lines).
 #[cfg(feature = "rust-build")]
 pub mod hook_table;

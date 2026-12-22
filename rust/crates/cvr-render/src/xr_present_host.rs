@@ -12,7 +12,28 @@ use std::sync::Mutex;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
 
-use crate::xr_capture::CaptureFrameHostIn;
+use crate::xr_capture::{CaptureFrameHostIn, CaptureTraceMeta};
+
+/// Per-frame swapchain/queue/backbuffer context handed from `swapchain.rs` into `xr_present_host`.
+pub(crate) struct XrPresentCtx {
+    pub swap_chain: *mut c_void,
+    pub hwnd: *mut c_void,
+    pub generation: u64,
+    pub buffer_width: u32,
+    pub buffer_height: u32,
+    pub buffer_format: u32,
+    pub index: u32,
+    pub back_buffer: *mut c_void,
+    pub resource_desc: D3D12_RESOURCE_DESC,
+    pub queue: *mut c_void,
+    pub creation_queue: *mut c_void,
+    pub frame_serial: u64,
+}
+
+struct CaptureHostCtx {
+    queue: *mut c_void,
+    trace: CaptureTraceMeta,
+}
 
 /// cvr-xr present.rs's PresentHost (its abi module's), as the manager filled it.
 #[repr(C)]
@@ -54,8 +75,50 @@ fn device_queue() -> (*mut c_void, *mut c_void) {
     unsafe { (*shared.device.get(), *shared.queue.get()) }
 }
 
-/// OpenXRManager::OnPresent.
-pub fn on_present(swap_chain: *mut c_void) {
+/// OpenXRManager::OnPresent using pre-resolved `PresentContext` (single source of truth for backbuffer & queue).
+pub(crate) fn on_present_with_context(ctx: &XrPresentCtx) {
+    record_hitch_start(|span| {
+        // SAFETY: the game's swapchain.
+        unsafe { crate::hud_frame::present(ctx.swap_chain) };
+        let mut host_ctx = CaptureHostCtx {
+            queue: ctx.queue,
+            trace: CaptureTraceMeta {
+                frame_serial: ctx.frame_serial,
+                swapchain_raw: ctx.swap_chain,
+                generation: ctx.generation,
+                hwnd: ctx.hwnd,
+                backbuffer_index: ctx.index,
+                creation_queue_raw: ctx.creation_queue,
+            },
+        };
+        let host = PresentHost {
+            ctx: (&raw mut host_ctx).cast(),
+            camera_offset,
+            capture_mono,
+            ticks,
+        };
+        let resolved = cvr_xr::present::ResolvedPresent {
+            hwnd: ctx.hwnd,
+            buffer_width: ctx.buffer_width,
+            buffer_height: ctx.buffer_height,
+            buffer_format: ctx.buffer_format,
+            index: ctx.index,
+            back_buffer: ctx.back_buffer,
+            resource_desc: ctx.resource_desc,
+            valid_backbuffer: !ctx.back_buffer.is_null(),
+        };
+        // SAFETY: stack-live host and resolved frame.
+        unsafe {
+            cvr_xr::present::cvr_xr_on_present_resolved(
+                (&raw const host).cast(),
+                &resolved,
+            );
+        }
+        cvr_host::hitch::end(span, 6.0, || "the port's Present work (OpenXRManager::OnPresent)".to_string());
+    });
+}
+
+fn record_hitch_start(f: impl FnOnce(f64)) {
     // CVR_HITCH_TRACE: a game frame far longer than its pace (the interval between the game's Presents) and the port's
     // own Present work over 6 ms are logged
     static LAST: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
@@ -63,17 +126,27 @@ pub fn on_present(swap_chain: *mut c_void) {
     if span != 0.0 {
         let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
         if *last != 0.0 && (span - *last) * 1000.0 >= 30.0 {
-            cvr_host::log!("[hitch] q={:.4} game frame {:.1} ms between Presents (Present at q={span:.4})
-", *last, (span - *last) * 1000.0);
+            cvr_host::log!(
+                "[hitch] q={:.4} game frame {:.1} ms between Presents (Present at q={span:.4})\n",
+                *last,
+                (span - *last) * 1000.0
+            );
         }
         *last = span;
     }
-    // SAFETY: the game's swapchain (or null).
-    unsafe { crate::hud_frame::present(swap_chain) };
-    let host = PresentHost { ctx: core::ptr::null_mut(), camera_offset, capture_mono, ticks };
-    // SAFETY: a host of this module's functions; the game's swapchain (or null).
-    unsafe { cvr_xr_on_present(&host, swap_chain) };
-    cvr_host::hitch::end(span, 6.0, || "the port's Present work (OpenXRManager::OnPresent)".to_string());
+    f(span);
+}
+
+/// OpenXRManager::OnPresent (legacy fallback without PresentContext).
+pub fn on_present(swap_chain: *mut c_void) {
+    record_hitch_start(|span| {
+        // SAFETY: the game's swapchain (or null).
+        unsafe { crate::hud_frame::present(swap_chain) };
+        let host = PresentHost { ctx: core::ptr::null_mut(), camera_offset, capture_mono, ticks };
+        // SAFETY: a host of this module's functions; the game's swapchain (or null).
+        unsafe { cvr_xr_on_present(&host, swap_chain) };
+        cvr_host::hitch::end(span, 6.0, || "the port's Present work (OpenXRManager::OnPresent)".to_string());
+    });
 }
 unsafe extern "C" fn camera_offset(_: *mut c_void, out: *mut f32) {
     // SAFETY: the present's three floats.
@@ -173,7 +246,7 @@ extern "C" fn asym_windows(_: *mut c_void, out: *mut [EyeWindow; 2]) -> bool {
 /// OpenXRManager::CaptureMonoPresentedFrame.
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn capture_mono(
-    _: *mut c_void,
+    host_ctx: *mut c_void,
     back_buffer: *mut c_void,
     desc: *const D3D12_RESOURCE_DESC,
     serial: u64,
@@ -226,8 +299,15 @@ unsafe extern "C" fn capture_mono(
         eye1_fov,
         asym_windows,
     };
+    let (queue_override, trace) = if !host_ctx.is_null() {
+        // SAFETY: stack-allocated `CaptureHostCtx` passed from `on_present_with_context`.
+        let hc = unsafe { &*(host_ctx as *const CaptureHostCtx) };
+        (hc.queue, Some(hc.trace))
+    } else {
+        (core::ptr::null_mut(), None)
+    };
     // SAFETY: the capture's input, alive for the call.
-    let captured = unsafe { crate::xr_capture::cvr_xr_capture_frame(&input) };
+    let captured = unsafe { crate::xr_capture::capture_frame_with_queue(&input, queue_override, trace) };
     // SAFETY: the plugin's verbose switch.
     if captured && unsafe { core::ptr::read_volatile(&raw const g_verboseLog) } != 0 && serial % 300 == 1 {
         cvr_host::log::write(&format!("OpenXRManager: Mono frame captured. serial={serial}\n"));

@@ -131,9 +131,11 @@ void ExtendedTravel() {
             Check(n>previous,"input for the cabin angle does not rise");previous=n;
         }
     }
-    // A car's wheel turns one to one with the cabin wheel, whatever the setting (2026-11-04).
-    for(float setting:{30.f,90.f,180.f})Near(WheelFullLockForVehicle(setting,true),CarCabinWheelLockDeg,
-        "car full lock is not the cabin wheel's");
+    // Car full lock defaults to 162.5 (1:1 with cabin wheel) for legacy 180 / invalid values, and respects 30..162.5.
+    Near(WheelFullLockForVehicle(180.f,true),CarCabinWheelLockDeg,"legacy 180 car lock did not clamp to 1:1");
+    Near(WheelFullLockForVehicle(0.f,true),CarCabinWheelLockDeg,"zero car lock did not default to 1:1");
+    Near(WheelFullLockForVehicle(90.f,true),90.f,"custom car full lock was not respected");
+    Near(WheelFullLockForVehicle(15.f,true),CarWheelLockMin,"sub-minimum car full lock did not clamp to 30");
     {
         WheelSteering wheel;Tick(wheel,3,Rim(0),Rim(0,-1),CarCabinWheelLockDeg,0);
         for(int angle=1;angle<=130;++angle) {

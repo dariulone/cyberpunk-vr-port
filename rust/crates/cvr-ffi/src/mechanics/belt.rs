@@ -318,6 +318,14 @@ fn load_cfg() -> Cfg {
             if matches!(k.as_str(), "centres" | "variants" | "variant_names" | "slot" | "outfit_slot" | "props") {
                 continue;
             }
+            // Version keys may not exist in belt_cfg_defaults.json (e.g. grenade_throw_v, grenade_grab_plane_v);
+            // preserve numeric version tags from belt.cfg so completed migrations are never re-run every frame.
+            if matches!(k.as_str(), "grenade_throw_v" | "grenade_grab_plane_v" | "offsets_v" | "highlight_radius_v" | "belt_variant_v") {
+                if v.is_i64() || v.is_u64() {
+                    obj.insert(k.clone(), v.clone());
+                }
+                continue;
+            }
             let Some(cur) = obj.get_mut(k) else { continue };
             if !same_type(cur, v) {
                 continue;
@@ -387,13 +395,15 @@ fn load_cfg() -> Cfg {
             obj.insert("crouch_reach_scale".into(), J::from(1.2));
             obj.insert("highlight_release_m".into(), J::from(0.03));
             obj.insert("highlight_radius_v".into(), J::from(HIGHLIGHT_RADIUS_CFG_VERSION));
-            log!("[belt] reach radius upgraded to v{HIGHLIGHT_RADIUS_CFG_VERSION} (from Rust)\n");
+            if data.is_some() {
+                log!("[belt] reach radius upgraded to v{HIGHLIGHT_RADIUS_CFG_VERSION} (from Rust)\n");
+            }
         }
     }
-    // A migration is written back at once (main's 58a9afab9): belt.cfg was saved only when the window closed, so each
-    // one ran -- and logged, and put its defaults over the sliders -- on every launch until the window was opened.
-    if keys.iter().zip(&before).any(|(k, b)| version(&cfg, k) != *b) {
-        write_cfg(&cfg);
+    // Persist completed migrations once without bumping CFG_GENERATION (which would force a 90 Hz reload loop
+    // if the directory didn't exist or a version key was missing from defaults).
+    if data.is_some() && keys.iter().zip(&before).any(|(k, b)| version(&cfg, k) != *b) {
+        let _ = write_cfg_file(&cfg);
     }
     Cfg(cfg)
 }
@@ -2346,9 +2356,8 @@ fn frame(s: &mut Belt, dt: f64) -> R<()> {
     s.frame += 1;
     let generation = CFG_GENERATION.load(Ordering::Acquire);
     if generation != s.cfg_generation {
-        // the generation read before the file: a save landing meanwhile is seen at the next frame
-        s.cfg_generation = generation;
         s.cfg = load_cfg();
+        s.cfg_generation = CFG_GENERATION.load(Ordering::Acquire);
         s.slot_memo.clear();
     }
     if !s.cfg.b("enabled") {
@@ -2642,11 +2651,18 @@ fn window_action(s: &mut Belt, a: Action) {
         Action::Unpin => grenade::unpin(s),
     }
 }
-/// belt.cfg as the mod's saveCfg writes it: the whole config.
-fn write_cfg(doc: &J) {
-    if let Ok(text) = serde_json::to_string(doc) {
-        let _ = std::fs::write(cfg_path(), text);
+/// Write belt.cfg to disk (creating missing parent directories) without notifying `CFG_GENERATION`.
+fn write_cfg_file(doc: &J) -> bool {
+    let Ok(text) = serde_json::to_string(doc) else { return false };
+    let path = cfg_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
+    std::fs::write(path, text).is_ok()
+}
+/// belt.cfg as the mod's saveCfg writes it: the whole config, plus a generation bump so the tick reloads UI edits.
+fn write_cfg(doc: &J) {
+    let _ = write_cfg_file(doc);
     CFG_GENERATION.fetch_add(1, Ordering::Release);
 }
 /// writeOffsetFile: offsets.json / offsets_female.json (tools/bake_belt_offsets.py reads them), names sorted.
@@ -2663,6 +2679,9 @@ fn write_offset_file(name: &str, table: &J) -> usize {
         })
         .collect();
     let path = cvr_host::paths::file(cvr_host::paths::Folder::Lua, &format!("CyberpunkVRPort_TacticalBelt\\{name}"));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let _ = std::fs::write(path, format!("{{\n{}\n}}\n", parts.join(",\n")));
     names.len()
 }
@@ -3182,5 +3201,22 @@ pub(in crate::mechanics) fn dev_window_closed() {
     if let Some(doc) = WINDOW.lock().unwrap_or_else(|p| p.into_inner()).doc.take() {
         write_cfg(&doc);
         log!("[belt] settings written to belt.cfg as the overlay closed (from Rust)\n");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_cfg_does_not_bump_generation() {
+        let before = CFG_GENERATION.load(Ordering::Acquire);
+        let cfg = load_cfg();
+        let after = CFG_GENERATION.load(Ordering::Acquire);
+        assert_eq!(before, after, "load_cfg must never bump CFG_GENERATION or it causes a 90Hz reload loop");
+        assert_eq!(cfg.0.get("highlight_radius_v").and_then(J::as_i64), Some(HIGHLIGHT_RADIUS_CFG_VERSION));
+        assert_eq!(cfg.0.get("grenade_throw_v").and_then(J::as_i64), Some(THROW_CFG_VERSION));
+        assert_eq!(cfg.0.get("grenade_grab_plane_v").and_then(J::as_i64), Some(GRAB_PLANE_CFG_VERSION));
+        assert_eq!(cfg.0.get("offsets_v").and_then(J::as_i64), Some(OFFSETS_CFG_VERSION));
     }
 }

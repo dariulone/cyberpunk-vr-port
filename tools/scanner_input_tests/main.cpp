@@ -28,7 +28,7 @@ int main(){
     constexpr float pi=3.14159265358979323846f;
     const float up=std::tan(44*pi/180),down=std::tan(-55*pi/180),half=(up-down)*.5f,midTan=(up+down)*.5f;
     const auto gaze=cvr::gaze::FromWindows(up,down,up,down);
-    const float expectedTan=std::tan((-5.5f)*pi/180);
+    const float expectedTan=0.5f*(std::tan((-5.5f)*pi/180)+midTan);
     Check(std::abs(gaze.tangentY-expectedTan)<1.e-5f);
     Check(std::abs(gaze.ndcY-expectedTan/half)<1.e-5f);
     // Native-dot translation and the XR panel (3D ray at tangentY) must land on the exact same pixel.

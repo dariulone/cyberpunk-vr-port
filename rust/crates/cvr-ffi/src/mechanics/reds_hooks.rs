@@ -239,6 +239,27 @@ fn hit_data(call: &mut Call) {
     if data.is_null() || target.is_null() || !super::menu_rt::is_a(&target, "PlayerPuppet") {
         return;
     }
+    if super::dev_cmd::VITALS_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+        let computed = rt::field(&hit, "attackComputed").map(|v| v.handle()).unwrap_or_else(red4ext_abi::handle::Handle::null);
+        let health_enum = super::menu_rt::ev("gamedataStatPoolType", "Health");
+        let dmg = if computed.is_null() {
+            -1.0
+        } else {
+            rt::num(&computed, "GetTotalAttackValue", &[A::N(health_enum)]).unwrap_or(-1.0)
+        };
+        let atk_ty = rt::call(&data, "GetAttackType", &[]).and_then(|o| Val::of(&o).num()).unwrap_or(-1.0);
+        let mut flags = Vec::new();
+        if let Some(list) = rt::field(&data, "flags") {
+            for i in 0..list.len() {
+                if let Some(e) = list.at(i) {
+                    let f = e.f("flag").and_then(|v| v.num()).unwrap_or(-1.0);
+                    let src = e.f("source").map(|v| v.text()).unwrap_or_default();
+                    flags.push(format!("{f:.0}:{src}"));
+                }
+            }
+        }
+        cvr_host::log!("[vitals-hit] ModifyHitData(after) atk_ty={atk_ty:.0} dmg={dmg:.2} flags=[{}]\n", flags.join(", "));
+    }
     let was = |f: &str| rt::call(&data, f, &[]).is_some_and(|o| Val::of(&o).bool());
     let kind = if was("WasBulletDeflected") {
         13

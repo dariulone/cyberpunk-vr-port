@@ -59,6 +59,12 @@ const GRID_TILE_H: f64 = 200.0;
 
 /// The closet asked for its menu (set on the script thread by the hook, taken by the menu).
 static PENDING: AtomicBool = AtomicBool::new(false);
+/// True when `native_request` (`index == 0`, scenario switch) intercepted `MenuScenario_Wardrobe` before it reached
+/// `inkMenuInstance::SwitchToScenario`. Apartment closet scenes (`questSwitchToScenario_NodeType`) wait on a scenario
+/// listener for `MenuScenario_Idle` before looping back to re-enable `[Use wardrobe]`; `SCENARIO_INSTANCE` records the
+/// live `inkMenuInstance` on the GameThread so `finish()` can re-enter `MenuScenario_Idle` on close.
+static SCENARIO_WAIT: AtomicBool = AtomicBool::new(false);
+static SCENARIO_INSTANCE: AtomicUsize = AtomicUsize::new(0);
 /// The game's menus' window is hidden by the wardrobe (ahead of the closet's press, through its takeover).
 static HIDDEN: AtomicBool = AtomicBool::new(false);
 /// The wardrobe's menu scenario entered without its menu, to be sent back to idle by the menu's next tick.
@@ -277,9 +283,12 @@ fn area(name: &str) -> f64 {
 /// The closet's request (a switch to MenuScenario_Wardrobe or its OnOpenWardrobeMenu menu event, at the in-game menu's
 /// native handlers: native_request), taken over before the game does anything with it: no UI state switch, no
 /// scenario, no menus of the game's shown (true: the request is not passed on).
-fn begin_request(what: &str) -> bool {
+fn begin_request(what: &str, scenario_switch: bool) -> bool {
     if !super::menu_vendor::interface_enabled() {
         return false;
+    }
+    if scenario_switch {
+        SCENARIO_WAIT.store(true, Ordering::Release);
     }
     PENDING.store(true, Ordering::SeqCst);
     cvr_host::log!("[VRMenu] wardrobe: the closet's request ({what}) on the VR menu (from Rust)\n");
@@ -349,7 +358,7 @@ extern "system" {
 unsafe fn native_request(index: usize, this: usize, request: usize) -> u64 {
     let n = &NATIVE_REQUESTS[index];
     let name = if request == 0 { 0 } else { cvr_engine::code::read::<u64>(request + 0x40).unwrap_or(0) };
-    if name == CName::hashed(n.name).0 && begin_request(n.what) {
+    if name == CName::hashed(n.name).0 && begin_request(n.what, index == 0) {
         return 0;
     }
     let ft_name = if index == 0 { "MenuScenario_FastTravel" } else { "OnOpenFastTravel" };
@@ -438,6 +447,11 @@ pub(super) fn poll(m: &Menu) -> bool {
     if !PENDING.swap(false, Ordering::SeqCst) {
         return false;
     }
+    if SCENARIO_WAIT.swap(false, Ordering::AcqRel) {
+        // SAFETY: GameThread tick while inkMenuLayer is alive.
+        let instance = unsafe { cvr_rig::vrik::vendor_route::current_menu_instance() };
+        SCENARIO_INSTANCE.store(instance, Ordering::Release);
+    }
     let at = super::belt::m::<[f32; 4]>(&player(), "GetWorldPosition", &[]).ok();
     // the set worn now shown first, as the game's closet selects it
     let selected = active();
@@ -489,17 +503,44 @@ fn after(m: &mut Menu, ok: bool) {
     }
     redraw(m);
 }
+/// Complete an intercepted `questSwitchToScenario` (`MenuScenario_Wardrobe` -> `MenuScenario_Idle`) so the apartment
+/// scene's closet loop advances and re-enables `[Use wardrobe]`.
+fn complete_scenario() -> Option<bool> {
+    let recorded = SCENARIO_INSTANCE.swap(0, Ordering::AcqRel);
+    let pending_wait = SCENARIO_WAIT.swap(false, Ordering::AcqRel);
+    let instance = if recorded != 0 {
+        recorded
+    } else if pending_wait {
+        // SAFETY: GameThread close/release before `poll()` ran.
+        unsafe { cvr_rig::vrik::vendor_route::current_menu_instance() }
+    } else {
+        return None;
+    };
+    // SAFETY: GameThread while inkMenuLayer is alive; `finish_idle_scenario` verifies the recorded instance is still
+    // the active `inkMenuLayer` instance and currently in `MenuScenario_Idle`.
+    Some(unsafe { cvr_rig::vrik::vendor_route::finish_idle_scenario(instance) })
+}
 /// The menu closed: the session ends.
 pub(super) fn finish() {
-    if with(|s| s.take()).is_some() {
+    PENDING.store(false, Ordering::SeqCst);
+    let had_session = with(|s| s.take()).is_some();
+    if had_session {
         LOOKS.with(|c| c.borrow_mut().clear());
-        cvr_host::log!("[VRMenu] wardrobe: closed (from Rust)\n");
+    }
+    let completed = complete_scenario();
+    if had_session || completed.is_some() {
+        match completed {
+            Some(ok) => cvr_host::log!("[VRMenu] wardrobe: closed (sceneCompleted={ok}) (from Rust)\n"),
+            None => cvr_host::log!("[VRMenu] wardrobe: closed (from Rust)\n"),
+        }
     }
 }
 /// Release wardrobe session and scenario handles without script calls on world teardown.
 pub(super) fn detach() {
     PENDING.store(false, Ordering::Relaxed);
     HIDDEN.store(false, Ordering::Relaxed);
+    SCENARIO_WAIT.store(false, Ordering::Relaxed);
+    SCENARIO_INSTANCE.store(0, Ordering::Relaxed);
     let old_s = with(|s| s.take());
     let old_sc = SCENARIO.lock().unwrap_or_else(|p| p.into_inner()).take();
     drop((old_s, old_sc));

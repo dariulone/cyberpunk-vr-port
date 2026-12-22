@@ -276,6 +276,12 @@ struct State {
     fence: Option<ID3D12Fence>,
     fence_event: HANDLE,
     next_fence_value: u64,
+    last_signaled_fence: u64,
+    last_submit_queue_id: usize,
+    last_submit_queue: Option<ID3D12CommandQueue>,
+    signal_failed: bool,
+    swapchain_id: usize,
+    generation: u64,
     frames: Vec<Frame>,
     blit: crate::color_blit::Blit,
     width: u32,
@@ -288,6 +294,10 @@ struct State {
 // SAFETY: free-threaded D3D12 objects and an event handle; every access is under the mutex.
 unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+fn com_identity<T: Interface>(obj: &T) -> usize {
+    obj.cast::<windows::core::IUnknown>()
+        .map_or_else(|_| obj.as_raw() as usize, |u| u.as_raw() as usize)
+}
 fn lock() -> MutexGuard<'static, Option<State>> {
     let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
     if g.is_none() {
@@ -301,6 +311,12 @@ fn lock() -> MutexGuard<'static, Option<State>> {
             fence: None,
             fence_event: HANDLE::default(),
             next_fence_value: 1,
+            last_signaled_fence: 0,
+            last_submit_queue_id: 0,
+            last_submit_queue: None,
+            signal_failed: false,
+            swapchain_id: 0,
+            generation: 0,
             frames: Vec::new(),
             blit: Default::default(),
             width: 0,
@@ -330,16 +346,30 @@ impl State {
     /// A resize or a rebind releases the allocators and the packed eye: their last use is drained first -- a
     /// submission whose own Signal failed included -- unless the device is gone. False: still in use, kept.
     fn reset_resources(&mut self) -> bool {
-        let latest = self.next_fence_value - 1;
-        if let (Some(fence), true) = (&self.fence, latest != 0) {
+        if let Some(fence) = &self.fence {
             // SAFETY: the live fence, queue and device.
             unsafe {
-                if fence.GetCompletedValue() < latest {
-                    let drained = self.queue.as_ref().is_some_and(|q| q.Signal(fence, latest).is_ok())
-                        && fence.SetEventOnCompletion(latest, HANDLE::default()).is_ok();
+                let target = if self.signal_failed {
+                    let fresh = self.next_fence_value;
+                    self.next_fence_value += 1;
+                    let drain_q = self.last_submit_queue.as_ref().or(self.queue.as_ref());
+                    if drain_q.is_some_and(|q| q.Signal(fence, fresh).is_ok()) {
+                        fresh
+                    } else {
+                        0
+                    }
+                } else {
+                    self.last_signaled_fence
+                };
+                if target != 0 && fence.GetCompletedValue() < target {
+                    let drained = fence.SetEventOnCompletion(target, HANDLE::default()).is_ok();
                     if !drained && self.device.as_ref().is_some_and(|d| d.GetDeviceRemovedReason().is_ok()) {
                         return false;
                     }
+                } else if self.signal_failed
+                    && self.device.as_ref().is_some_and(|d| d.GetDeviceRemovedReason().is_ok())
+                {
+                    return false;
                 }
             }
         }
@@ -358,39 +388,52 @@ impl State {
         }
         self.blit.shutdown();
         self.next_fence_value = 1;
+        self.last_signaled_fence = 0;
+        self.last_submit_queue_id = 0;
+        self.last_submit_queue = None;
+        self.signal_failed = false;
+        self.swapchain_id = 0;
+        self.generation = 0;
         self.width = 0;
         self.height = 0;
         self.format = DXGI_FORMAT_UNKNOWN;
         true
     }
-    fn ensure_resources(&mut self, swap_chain: &IDXGISwapChain3, back_buffer: &ID3D12Resource) -> bool {
+    fn ensure_resources_meta(
+        &mut self,
+        swapchain_id: usize,
+        generation: u64,
+        buffer_count: u32,
+        format: DXGI_FORMAT,
+        back_buffer: &ID3D12Resource,
+    ) -> bool {
         let Some(device) = self.device.clone() else { return false };
-        if self.queue.is_none() {
+        if buffer_count == 0 {
             return false;
         }
-        // SAFETY (whole body): the live device, swapchain and backbuffer.
+        // SAFETY (whole body): the live device and backbuffer.
         unsafe {
-            let Ok(swap_desc) = swap_chain.GetDesc() else { return false };
-            if swap_desc.BufferCount == 0 {
-                return false;
-            }
             let desc = back_buffer.GetDesc();
-            let (width, height, format) = (desc.Width as u32, desc.Height, swap_desc.BufferDesc.Format);
+            let (width, height) = (desc.Width as u32, desc.Height);
             if self.list.is_some()
+                && self.swapchain_id == swapchain_id
+                && self.generation == generation
                 && self.width == width
                 && self.height == height
                 && self.format == format
-                && self.frames.len() == swap_desc.BufferCount as usize
+                && self.frames.len() == buffer_count as usize
             {
                 return true;
             }
             if !self.reset_resources() {
                 return false;
             }
+            self.swapchain_id = swapchain_id;
+            self.generation = generation;
             self.width = width;
             self.height = height;
             self.format = format;
-            for _ in 0..swap_desc.BufferCount {
+            for _ in 0..buffer_count {
                 match device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT) {
                     Ok(allocator) => self.frames.push(Frame { allocator, fence_value: 0 }),
                     Err(_) => {
@@ -419,11 +462,12 @@ impl State {
                 return false;
             }
             log!(
-                "DesktopMirror: initialized desktop pass {}x{} format={} buffers={}\n",
+                "DesktopMirror: initialized desktop pass {}x{} format={} buffers={} gen={}\n",
                 width,
                 height,
                 format.0,
-                swap_desc.BufferCount
+                buffer_count,
+                generation
             );
         }
         true
@@ -433,7 +477,7 @@ impl State {
         if self.crop.is_some() && self.crop_width == width && self.crop_height == height {
             return true;
         }
-        if !self.wait_for_fence(self.next_fence_value - 1) {
+        if !self.wait_for_fence(self.last_signaled_fence) {
             return false;
         }
         self.crop = None;
@@ -476,31 +520,107 @@ impl State {
         }
         Some((list, allocator))
     }
-    /// The list closed and run, the frame stamped with its fence value.
-    fn submit_frame(&mut self, index: usize, list: &ID3D12GraphicsCommandList) {
-        let (Some(queue), Some(fence)) = (self.queue.clone(), self.fence.clone()) else { return };
-        // SAFETY: the state's own list, queue and fence.
+    /// The list closed and run on `queue`, ordered after any prior submission on a different queue, and stamped with its fence value.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_frame(
+        &mut self,
+        index: usize,
+        list: &ID3D12GraphicsCommandList,
+        queue: &ID3D12CommandQueue,
+        op: &str,
+        frame_serial: u64,
+        swapchain_raw: *const c_void,
+        hwnd_raw: *const c_void,
+        backbuffer_raw: *const c_void,
+        creation_queue_raw: *const c_void,
+    ) {
+        let Some(fence) = self.fence.clone() else { return };
+        // SAFETY: the state's own list, caller's live queue, device, and fence.
         unsafe {
-            if list.Close().is_err() {
+            let close_hr = list.Close().map_or_else(|e| e.code().0, |()| 0);
+            if close_hr < 0 {
+                crate::gpu_diag::boot_trace_submit(
+                    op,
+                    frame_serial,
+                    list.as_raw(),
+                    swapchain_raw,
+                    self.generation,
+                    hwnd_raw,
+                    index as u32,
+                    backbuffer_raw,
+                    creation_queue_raw,
+                    queue.as_raw(),
+                    close_hr,
+                    0,
+                    0,
+                );
                 return;
             }
+            let q_id = com_identity(queue);
+            if self.last_submit_queue_id != 0
+                && self.last_submit_queue_id != q_id
+                && self.last_signaled_fence != 0
+                && fence.GetCompletedValue() < self.last_signaled_fence
+            {
+                let _ = queue.Wait(&fence, self.last_signaled_fence);
+            }
+            let trace = crate::gpu_diag::boot_trace_enabled();
+            let removed_before = if trace {
+                self.device.as_ref().map_or(0, |d| d.GetDeviceRemovedReason().map_or_else(|e| e.code().0, |()| 0))
+            } else {
+                0
+            };
             queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap_or_else(|_| unreachable!()))]);
+            let removed_after = if trace {
+                self.device.as_ref().map_or(0, |d| d.GetDeviceRemovedReason().map_or_else(|e| e.code().0, |()| 0))
+            } else {
+                0
+            };
             let value = self.next_fence_value;
             self.next_fence_value += 1;
             self.frames[index].fence_value = value;
-            if queue.Signal(&fence, value).is_err() {
+            self.last_submit_queue_id = q_id;
+            self.last_submit_queue = Some(queue.clone());
+            if queue.Signal(&fence, value).is_ok() {
+                self.last_signaled_fence = value;
+                self.signal_failed = false;
+            } else {
+                self.signal_failed = true;
                 log!("DesktopMirror: queue signal failed for frame {}\n", value);
+            }
+            if trace || removed_before < 0 || removed_after < 0 {
+                crate::gpu_diag::boot_trace_submit(
+                    op,
+                    frame_serial,
+                    list.as_raw(),
+                    swapchain_raw,
+                    self.generation,
+                    hwnd_raw,
+                    index as u32,
+                    backbuffer_raw,
+                    creation_queue_raw,
+                    queue.as_raw(),
+                    close_hr,
+                    removed_before,
+                    removed_after,
+                );
             }
         }
     }
 }
 
-/// DesktopMirrorSetDeviceAndQueue: the game's device and queue (resources rebuilt on a change).
+/// DesktopMirrorSetDeviceAndQueue: the game's device and fallback queue.
+/// A queue change on the SAME device does not tear down mirror resources (per-frame queues alternate cleanly).
 pub fn set_device_and_queue(device: Option<&ID3D12Device>, queue: Option<&ID3D12CommandQueue>) {
     let mut g = lock();
     let Some(s) = g.as_mut() else { return };
-    let same = |a: &Option<ID3D12Device>, b: Option<&ID3D12Device>| a.as_ref().map(Interface::as_raw) == b.map(Interface::as_raw);
-    if same(&s.device, device) && s.queue.as_ref().map(Interface::as_raw) == queue.map(Interface::as_raw) {
+    let same_device = s.device.as_ref().map(com_identity) == device.map(com_identity);
+    let same_queue = s.queue.as_ref().map(com_identity) == queue.map(com_identity);
+    if same_device && same_queue {
+        return;
+    }
+    if same_device {
+        s.queue = queue.cloned();
         return;
     }
     if !s.reset_resources() {
@@ -532,32 +652,41 @@ fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D
     }
 }
 
-/// DesktopMirrorRender: before the game's Present, the centre crop at the window's aspect when the window is held at
-/// another shape than the render (nothing at all otherwise).
-pub fn render(swap_chain: &IDXGISwapChain, hwnd: HWND) {
-    if hwnd.0.is_null() {
+/// Per-frame swapchain/queue/backbuffer context resolved once by `Present`.
+pub struct MirrorPresentCtx<'a> {
+    pub swapchain_raw: *const c_void,
+    pub swapchain_id: usize,
+    pub generation: u64,
+    pub hwnd: HWND,
+    pub queue: &'a ID3D12CommandQueue,
+    pub creation_queue_raw: *const c_void,
+    pub back_buffer: &'a ID3D12Resource,
+    pub frame_index: u32,
+    pub buffer_count: u32,
+    pub format: DXGI_FORMAT,
+    pub frame_serial: u64,
+}
+
+/// DesktopMirrorRender using the pre-resolved `PresentContext` (never re-queries backbuffer index or stale queue).
+pub fn render_with_context(ctx: &MirrorPresentCtx<'_>) {
+    if ctx.hwnd.0.is_null() {
         return;
     }
-    update_window_for_current_monitor(hwnd);
+    update_window_for_current_monitor(ctx.hwnd);
     // Nothing on the desktop to crop for: the backbuffer goes to Present untouched.
     // SAFETY: plain Win32 queries on the caller's window.
-    if unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() } {
+    if unsafe { IsIconic(ctx.hwnd).as_bool() || !IsWindowVisible(ctx.hwnd).as_bool() } {
         return;
     }
-    let Some((client, _)) = physical_client_rect(hwnd) else { return };
+    let Some((client, _)) = physical_client_rect(ctx.hwnd) else { return };
     let destination_width = (client.right - client.left).max(0) as u32;
     let destination_height = (client.bottom - client.top).max(0) as u32;
     if destination_width == 0 || destination_height == 0 {
         return;
     }
-    let Ok(swap_chain) = swap_chain.cast::<IDXGISwapChain3>() else { return };
-    // SAFETY (whole block): the live swapchain and its buffers, the state's objects, the recording list.
+    // SAFETY (whole block): the live swapchain backbuffer, the state's objects, the recording list.
     unsafe {
-        let frame_index = swap_chain.GetCurrentBackBufferIndex();
-        let Ok(back_buffer) = swap_chain.GetBuffer::<ID3D12Resource>(frame_index) else {
-            return;
-        };
-        let back = back_buffer.GetDesc();
+        let back = ctx.back_buffer.GetDesc();
         let back_width = back.Width as u32;
         let Some(t) = cover_transform(back_width, back.Height, destination_width, destination_height) else {
             return;
@@ -578,7 +707,14 @@ pub fn render(swap_chain: &IDXGISwapChain, hwnd: HWND) {
 
         let mut g = lock();
         let Some(s) = g.as_mut() else { return };
-        if !s.ensure_resources(&swap_chain, &back_buffer) || frame_index as usize >= s.frames.len() {
+        if !s.ensure_resources_meta(
+            ctx.swapchain_id,
+            ctx.generation,
+            ctx.buffer_count,
+            ctx.format,
+            ctx.back_buffer,
+        ) || ctx.frame_index as usize >= s.frames.len()
+        {
             return;
         }
         if !s.ensure_crop(&back, crop_width, crop_height) {
@@ -589,9 +725,9 @@ pub fn render(swap_chain: &IDXGISwapChain, hwnd: HWND) {
             return;
         }
         let Some(crop) = s.crop.clone() else { return };
-        let Some((list, _allocator)) = s.begin_frame(frame_index as usize) else { return };
+        let Some((list, _allocator)) = s.begin_frame(ctx.frame_index as usize) else { return };
         list.ResourceBarrier(&[
-            transition(&back_buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(ctx.back_buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
             transition(&crop, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
         ]);
         let location = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
@@ -607,9 +743,9 @@ pub fn render(swap_chain: &IDXGISwapChain, hwnd: HWND) {
             bottom: y1,
             back: 1,
         };
-        list.CopyTextureRegion(&location(&crop), 0, 0, 0, &location(&back_buffer), Some(&source_box));
+        list.CopyTextureRegion(&location(&crop), 0, 0, 0, &location(ctx.back_buffer), Some(&source_box));
         list.ResourceBarrier(&[
-            transition(&back_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            transition(ctx.back_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
             transition(&crop, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
         ]);
         // The crop's exact (sub-pixel) rectangle inside the whole-pixel copy.
@@ -619,17 +755,61 @@ pub fn render(swap_chain: &IDXGISwapChain, hwnd: HWND) {
             ((t.source_x + t.source_width - x0 as f64) / crop_width as f64) as f32,
             ((t.source_y + t.source_height - y0 as f64) / crop_height as f64) as f32,
         ];
-        let blitted = s.blit.record_blit(&list, &crop, &back_buffer, uv);
-        list.ResourceBarrier(&[transition(&back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+        let blitted = s.blit.record_blit(&list, &crop, ctx.back_buffer, uv);
+        list.ResourceBarrier(&[transition(ctx.back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
         // Submitted even when the blit failed: the barriers must still reach the queue, or the backbuffer is left in
         // COPY_SOURCE for Present.
-        s.submit_frame(frame_index as usize, &list);
+        s.submit_frame(
+            ctx.frame_index as usize,
+            &list,
+            ctx.queue,
+            "desktop-mirror",
+            ctx.frame_serial,
+            ctx.swapchain_raw,
+            ctx.hwnd.0,
+            ctx.back_buffer.as_raw(),
+            ctx.creation_queue_raw,
+        );
         if !blitted {
             static LOGGED: AtomicBool = AtomicBool::new(false);
             if !LOGGED.swap(true, Ordering::Relaxed) {
                 log!("DesktopMirror: crop blit failed; the desktop shows the uncropped frame\n");
             }
         }
+    }
+}
+
+/// DesktopMirrorRender: before the game's Present, the centre crop at the window's aspect when the window is held at
+/// another shape than the render (nothing at all otherwise).
+pub fn render(swap_chain: &IDXGISwapChain, hwnd: HWND) {
+    let Ok(chain) = swap_chain.cast::<IDXGISwapChain3>() else { return };
+    let queue = {
+        let g = lock();
+        g.as_ref().and_then(|s| s.queue.clone())
+    };
+    let Some(queue) = queue else { return };
+    // SAFETY: live swapchain.
+    unsafe {
+        let Ok(swap_desc) = chain.GetDesc() else { return };
+        let frame_index = chain.GetCurrentBackBufferIndex();
+        if swap_desc.BufferCount == 0 || frame_index >= swap_desc.BufferCount {
+            return;
+        }
+        let Ok(back_buffer) = chain.GetBuffer::<ID3D12Resource>(frame_index) else { return };
+        let ctx = MirrorPresentCtx {
+            swapchain_raw: swap_chain.as_raw(),
+            swapchain_id: com_identity(swap_chain),
+            generation: 0,
+            hwnd,
+            queue: &queue,
+            creation_queue_raw: queue.as_raw(),
+            back_buffer: &back_buffer,
+            frame_index,
+            buffer_count: swap_desc.BufferCount,
+            format: swap_desc.BufferDesc.Format,
+            frame_serial: 0,
+        };
+        render_with_context(&ctx);
     }
 }
 
@@ -706,15 +886,11 @@ pub unsafe fn record_captured_eye(device: &ID3D12Device, clear_heap: &mut Option
     eye.is_some_and(|e| unsafe { record_eye(device, clear_heap, list, back, e) })
 }
 
-/// DesktopMirrorPackedEye: a native side-by-side frame still has both eyes when the XR capture skipped it -- the chosen
-/// half copied out of the backbuffer and back over it, centred, on the mirror's own list.
-pub fn packed_eye(swap_chain: &IDXGISwapChain, eye_index: u32) {
-    let Ok(chain) = swap_chain.cast::<IDXGISwapChain3>() else { return };
-    // SAFETY (whole block): the live swapchain and its buffers, the state's objects, the recording list.
+/// DesktopMirrorPackedEye using the pre-resolved `PresentContext`.
+pub fn packed_eye_with_context(ctx: &MirrorPresentCtx<'_>, eye_index: u32) {
+    // SAFETY (whole block): the live swapchain backbuffer, the state's objects, the recording list.
     unsafe {
-        let index = chain.GetCurrentBackBufferIndex();
-        let Ok(back) = chain.GetBuffer::<ID3D12Resource>(index) else { return };
-        let mut desc = back.GetDesc();
+        let mut desc = ctx.back_buffer.GetDesc();
         let width = (desc.Width / 2) as u32;
         if width == 0 || desc.SampleDesc.Count != 1 {
             return;
@@ -722,7 +898,14 @@ pub fn packed_eye(swap_chain: &IDXGISwapChain, eye_index: u32) {
         let x = if eye_index == 1 { desc.Width as u32 - width } else { 0 };
         let mut g = lock();
         let Some(s) = g.as_mut() else { return };
-        if !s.ensure_resources(&chain, &back) || index as usize >= s.frames.len() {
+        if !s.ensure_resources_meta(
+            ctx.swapchain_id,
+            ctx.generation,
+            ctx.buffer_count,
+            ctx.format,
+            ctx.back_buffer,
+        ) || ctx.frame_index as usize >= s.frames.len()
+        {
             return;
         }
         let Some(device) = s.device.clone() else { return };
@@ -737,9 +920,9 @@ pub fn packed_eye(swap_chain: &IDXGISwapChain, eye_index: u32) {
             s.packed_eye = made;
         }
         let Some(eye) = s.packed_eye.clone() else { return };
-        let Some((list, _allocator)) = s.begin_frame(index as usize) else { return };
+        let Some((list, _allocator)) = s.begin_frame(ctx.frame_index as usize) else { return };
         list.ResourceBarrier(&[
-            transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(ctx.back_buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
             transition(&eye, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
         ]);
         let source_box = D3D12_BOX { left: x, top: 0, front: 0, right: x + width, bottom: desc.Height, back: 1 };
@@ -748,19 +931,63 @@ pub fn packed_eye(swap_chain: &IDXGISwapChain, eye_index: u32) {
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
-        list.CopyTextureRegion(&location(&eye), 0, 0, 0, &location(&back), Some(&source_box));
+        list.CopyTextureRegion(&location(&eye), 0, 0, 0, &location(ctx.back_buffer), Some(&source_box));
         list.ResourceBarrier(&[
             transition(&eye, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
+            transition(ctx.back_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
         ]);
         let mut heap = s.eye_rtv.take();
-        let recorded = record_eye(&device, &mut heap, &list, &back, &eye);
+        let recorded = record_eye(&device, &mut heap, &list, ctx.back_buffer, &eye);
         s.eye_rtv = heap;
         if !recorded {
             let _ = list.Close();
             return;
         }
-        s.submit_frame(index as usize, &list);
+        s.submit_frame(
+            ctx.frame_index as usize,
+            &list,
+            ctx.queue,
+            "desktop-packed-eye",
+            ctx.frame_serial,
+            ctx.swapchain_raw,
+            ctx.hwnd.0,
+            ctx.back_buffer.as_raw(),
+            ctx.creation_queue_raw,
+        );
+    }
+}
+
+/// DesktopMirrorPackedEye: a native side-by-side frame still has both eyes when the XR capture skipped it -- the chosen
+/// half copied out of the backbuffer and back over it, centred, on the mirror's own list.
+pub fn packed_eye(swap_chain: &IDXGISwapChain, eye_index: u32) {
+    let Ok(chain) = swap_chain.cast::<IDXGISwapChain3>() else { return };
+    let queue = {
+        let g = lock();
+        g.as_ref().and_then(|s| s.queue.clone())
+    };
+    let Some(queue) = queue else { return };
+    // SAFETY: live swapchain.
+    unsafe {
+        let Ok(swap_desc) = chain.GetDesc() else { return };
+        let frame_index = chain.GetCurrentBackBufferIndex();
+        if swap_desc.BufferCount == 0 || frame_index >= swap_desc.BufferCount {
+            return;
+        }
+        let Ok(back_buffer) = chain.GetBuffer::<ID3D12Resource>(frame_index) else { return };
+        let ctx = MirrorPresentCtx {
+            swapchain_raw: swap_chain.as_raw(),
+            swapchain_id: com_identity(swap_chain),
+            generation: 0,
+            hwnd: swap_desc.OutputWindow,
+            queue: &queue,
+            creation_queue_raw: queue.as_raw(),
+            back_buffer: &back_buffer,
+            frame_index,
+            buffer_count: swap_desc.BufferCount,
+            format: swap_desc.BufferDesc.Format,
+            frame_serial: 0,
+        };
+        packed_eye_with_context(&ctx, eye_index);
     }
 }
 

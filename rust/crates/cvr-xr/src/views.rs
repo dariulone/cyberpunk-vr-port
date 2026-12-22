@@ -218,7 +218,8 @@ pub unsafe extern "C" fn cvr_xr_log_runtime_fov(left: *const cvr_camera::project
 /// cvr::gaze::FromWindows: one binocular gaze ray midway between the vertical angular centre and rectilinear pixel
 /// centre of the rendered views (e.g. -9.3 deg / 47.2% from top on Quest 3 +44/-55 deg: lower than the -5.5 deg
 /// angular midpoint yet above the -13.0 deg rectilinear middle; 0.0 deg on symmetric headsets), as its tangent and NDC
-/// offset from the optical axis.
+/// offset from the optical axis (`tangent_y / half`: `shift_ink_camera` already places the native 2D canvas centre on
+/// the optical axis at `(1 + middle / half) * H / 2`, so `CanvasOffset(-ndc_y)` lands on the exact 3D gaze pixel).
 pub fn gaze_from_windows(up0: f32, down0: f32, up1: f32, down1: f32) -> [f32; 2] {
     let theta_mid = (up0.atan() + down0.atan() + up1.atan() + down1.atan()) * 0.25;
     let middle = (up0 + down0 + up1 + down1) * 0.25;
@@ -227,7 +228,7 @@ pub fn gaze_from_windows(up0: f32, down0: f32, up1: f32, down1: f32) -> [f32; 2]
     if !tangent_y.is_finite() || !half.is_finite() || half < 0.05 || tangent_y.abs() > 1.0 {
         return [0.0; 2];
     }
-    [tangent_y, (tangent_y - middle) / half]
+    [tangent_y, tangent_y / half]
 }
 
 /// What one cycle's xrLocateViews gave: the views located, and with two or more the runtime's mean FOVs, its IPD and
@@ -320,7 +321,8 @@ pub extern "C" fn cvr_xr_locate_views(display_time: i64, asym_active: bool, asym
         out.ipd = (dx * dx + dy * dy + dz * dz).sqrt();
         let fov = |f: &xr::Fovf| cvr_camera::projection::Fov { angle_left: f.angle_left, angle_right: f.angle_right, angle_up: f.angle_up, angle_down: f.angle_down };
         let pair = [fov(&v0.fov), fov(&v1.fov)];
-        if asym_active {
+        // Under a forced FOV the windows are the symmetric pair, whose gaze centre is zero: nothing to compute.
+        if asym_active && !cvr_camera::projection::forced_fov_active(GetForcedFov()) {
             let q = |o: &xr::Quaternionf| cvr_body::xr::Quat { x: o.x, y: o.y, z: o.z, w: o.w };
             let ori = [q(&v0.pose.orientation), q(&v1.pose.orientation)];
             if let Some(w) = cvr_camera::projection::windows(&pair, Some(&ori), asym_guard, asym_target) {
@@ -525,7 +527,7 @@ mod tests {
         let g = gaze_from_windows(0.8, -1.2, 0.8, -1.2);
         let middle = (0.8 - 1.2) * 0.5;
         let expected_tan = 0.5 * (((0.8f32.atan() + (-1.2f32).atan()) * 0.5).tan() + middle);
-        let expected_ndc = (expected_tan - middle) / 1.0;
+        let expected_ndc = expected_tan / 1.0;
         assert!((g[0] - expected_tan).abs() < 1e-6 && (g[1] - expected_ndc).abs() < 1e-6);
         // Degenerate windows publish no centre.
         assert_eq!(gaze_from_windows(0.01, 0.0, 0.01, 0.0), [0.0, 0.0]);

@@ -42,13 +42,17 @@ inline float CarInputForCabinAngle(float degrees) {
     }
     return std::copysign(std::clamp(n,0.f,1.f),degrees);
 }
+inline constexpr float CarWheelLockMin=30.f;
+inline constexpr float CarWheelLockMax=CarCabinWheelLockDeg;
+inline constexpr float CarWheelLockDefault=CarCabinWheelLockDeg;
+inline float CarWheelLockDegrees(float value) {
+    return std::isfinite(value) && value>0
+        ? std::clamp(value,CarWheelLockMin,CarWheelLockMax):CarWheelLockDefault;
+}
 inline float WheelFullLockForVehicle(float value,bool car) {
-    // A CAR'S WHEEL TURNS WITH THE HANDS, ONE TO ONE. The hands at full lock after 180 degrees while the cabin
-    // wheel turns 130 left the wheel -- and the hands the animation holds on it -- 28 % behind the controllers
-    // all the way round: play the player felt as a wheel that slips (2026-11-04: "a huge play appeared"). Full
-    // lock is where the cabin wheel's is. Bikes/other mounts retain the setting's valid range and the 90-degree
-    // fallback, with no doubled handlebar animation.
-    return car ? CarCabinWheelLockDeg:
+    // Car steering reaches full cabin lock after CarWheelLockDegrees(value) degrees of hand turn (default 162.5 =
+    // 1:1 with the cabin wheel; lower = more sensitive). Bikes/other mounts retain 30..120, else 90.
+    return car ? CarWheelLockDegrees(value):
         (std::isfinite(value)&&value>=30.f&&value<=120.f ? value:90.f);
 }
 }

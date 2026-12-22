@@ -227,30 +227,10 @@ pub(super) fn clean(text: &str) -> String {
     }
     out
 }
-/// wrap: lines of at most `count` characters, long words split at a character boundary.
+/// wrap: lines of at most `count` Latin-column display units (wide CJK glyphs count as 2,
+/// spaceless CJK/Japanese wraps cleanly with Kinsoku shori).
 pub(super) fn wrap(text: &str, count: usize) -> Vec<String> {
-    let count = count.max(1);
-    let mut lines = Vec::new();
-    for para in clean(text).split('\n') {
-        let mut line = String::new();
-        for token in para.split_whitespace() {
-            let mut word = token.to_string();
-            if !line.is_empty() && line.chars().count() + word.chars().count() + 1 > count {
-                lines.push(std::mem::take(&mut line));
-            }
-            while word.chars().count() > count {
-                if !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
-                }
-                let head: String = word.chars().take(count).collect();
-                word = word.chars().skip(count).collect();
-                lines.push(head);
-            }
-            line = if line.is_empty() { word } else { format!("{line} {word}") };
-        }
-        lines.push(line);
-    }
-    lines
+    k::wrap_text(&clean(text), count, false)
 }
 
 // ---------------------------------------------------------------- widgets
@@ -446,7 +426,7 @@ const HEAD_FS: f64 = 28.0;
 /// headAction: a small button on a panel's title line, its right edge at x1.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn head_action(m: &mut Menu, p: &Handle, sx: f64, x1: f64, label: &str, f: Act, enabled: bool, w: Option<f64>) -> BtnRef {
-    let w = w.unwrap_or_else(|| (label.chars().count() as f64 * HEAD_FS * 0.56).floor() + 48.0);
+    let w = w.unwrap_or_else(|| (k::display_units(label) as f64 * HEAD_FS * 0.56).floor() + 48.0);
     hub_action(m, p, sx, x1 - w, HEAD_Y, w, label, f, enabled, Some(HEAD_BH), Some(HEAD_FS))
 }
 pub(super) fn title(p: &Handle, text: &str, w: f64) {
@@ -802,6 +782,9 @@ pub(super) fn prefetch(m: &mut Menu) {
     }
     if !j.has("shards") || j.age("shards") > 5.0 {
         j.run("shards", gd::shard_list(), false);
+    }
+    if super::menu_invdata::character_model() {
+        super::menu_invview::preview_prefetch();
     }
 }
 pub(super) fn step(m: &mut Menu) {

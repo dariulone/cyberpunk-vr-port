@@ -331,15 +331,14 @@ extern "C" int GetDisableRoll() {
     return 0;
 }
 
-extern "C" float CyberpunkVR_HeadsetDefaultFovDeg();
-
 extern "C" float GetForcedFov() {
-    // The ini number always wins. Only when vrport.ini leaves this at 0 does the per-headset
-    // measured default apply -- see CyberpunkVR_HeadsetDefaultFovDeg in OpenXRManager.cpp for why the
-    // default is routed through this value and not through the runtime's eye frusta.
+    // xr_force_fov as vrport.ini wrote it, or 0 for none. The per-headset measured default (#420's table) is
+    // NOT applied here: it silently forced the symmetric projection on every headset in the table, and the
+    // symmetric path could not keep the world, the planes and the submit together under engine stereo -- the
+    // black frame of #467. An explicit force still means a symmetric FOV.
     const float fromIni = g_liveControls.xrForceFov;
     if (fromIni > 1.0f && fromIni < 170.0f) return fromIni;
-    return CyberpunkVR_HeadsetDefaultFovDeg();
+    return 0.0f;
 }
 
 extern "C" float GetMenuFov() {

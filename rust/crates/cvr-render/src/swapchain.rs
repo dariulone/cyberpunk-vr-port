@@ -8,15 +8,25 @@
 //!
 //! The state other C++ files read (g_gameHwnd, the DRED device, the cursor clip, the ECL counters) and the timing exports
 //! stay the C++ half's; the subsystems are called through the runtime it attaches.
+use core::cell::Cell;
 use core::ffi::{c_char, c_void, CStr};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Mutex, MutexGuard};
 
 use cvr_crt::{format, Arg};
 use windows::core::{Interface, GUID, HRESULT};
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12CommandQueue, ID3D12Device, ID3D12Resource, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_RESOURCE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIFactory2, IDXGISwapChain, IDXGISwapChain3, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_DESC1,
+    IDXGIFactory, IDXGIFactory2, IDXGISwapChain, IDXGISwapChain3, DXGI_SWAP_CHAIN_DESC,
+    DXGI_SWAP_CHAIN_DESC1,
+};
+
+use crate::swapchain_state::{
+    CandidateInfo, PresentDecision, SwapchainRegistry, DXGI_PRESENT_TEST,
 };
 
 extern "C" {
@@ -120,12 +130,6 @@ fn early_depth_poll() {
 fn overlay_set_window(hwnd: *mut c_void) {
     unsafe { cvr_overlay_set_window(hwnd) }
 }
-fn overlay_render(swapchain: *mut c_void) {
-    unsafe { cvr_overlay_render(swapchain) }
-}
-fn overlay_render_desktop(swapchain: *mut c_void) {
-    unsafe { cvr_overlay_render_desktop(swapchain) }
-}
 fn prof_timeline_add(start: i64, end: i64, rva: u32, kind: u32, extra: u32) {
     unsafe { cvr_stereo_prof_timeline_add(start, end, rva, kind, extra) }
 }
@@ -165,8 +169,6 @@ extern "C" {
     fn cvr_sgpw_poll();
     fn cvr_ned_poll();
     fn cvr_overlay_set_window(hwnd: *mut c_void);
-    fn cvr_overlay_render(swap_chain: *mut c_void);
-    fn cvr_overlay_render_desktop(swap_chain: *mut c_void);
     fn cvr_stereo_prof_timeline_add(start: i64, end: i64, rva: u32, kind: u32, extra: u32);
     fn cvr_overlay_invalidate_swapchain_resources();
     fn cvr_overlay_set_device_and_queue(device: *mut c_void, queue: *mut c_void);
@@ -234,6 +236,345 @@ fn is_our_own_window(hwnd: *mut c_void) -> bool {
     cls[..11].iter().copied().eq("CyberpunkVR".encode_utf16())
 }
 
+// ---- swapchain COM identity, lifecycle registry, destruction sentinel, and PresentContext ---------------------------
+
+/// Free-threaded COM wrapper for D3D12 devices/queues stored in the process-wide swapchain registry.
+#[derive(Clone)]
+struct SendCom<T>(T);
+// SAFETY: D3D12 devices and command queues are free-threaded.
+unsafe impl<T> Send for SendCom<T> {}
+
+#[derive(Clone)]
+struct QueueEntry {
+    id: usize,
+    device_id: usize,
+    device: SendCom<ID3D12Device>,
+    queue: SendCom<ID3D12CommandQueue>,
+}
+
+static REGISTRY: Mutex<SwapchainRegistry<QueueEntry>> = Mutex::new(SwapchainRegistry::new());
+/// Serializes our pre-Present backbuffer work against `ResizeBuffers`/`ResizeBuffers1` on the primary swapchain
+/// without holding the lock across DXGI's original `Present` or `CyberpunkVR_WaitDeferredPresent`.
+static PRESENT_RESIZE_LOCK: Mutex<()> = Mutex::new(());
+
+fn registry() -> MutexGuard<'static, SwapchainRegistry<QueueEntry>> {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Canonical COM `IUnknown` identity for any COM interface pointer (0 for null).
+fn com_identity_raw(raw: *mut c_void) -> usize {
+    if raw.is_null() {
+        return 0;
+    }
+    // SAFETY: borrowed COM interface pointer.
+    unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }
+        .and_then(|u| u.cast::<windows::core::IUnknown>().ok())
+        .map_or(raw as usize, |u| u.as_raw() as usize)
+}
+
+fn com_identity<T: Interface>(obj: &T) -> usize {
+    obj.cast::<windows::core::IUnknown>()
+        .map_or_else(|_| obj.as_raw() as usize, |u| u.as_raw() as usize)
+}
+
+/// Extract a validated D3D12 DIRECT `ID3D12CommandQueue` and its owning `ID3D12Device` from a raw `IUnknown*`.
+unsafe fn extract_direct_queue(raw: *mut c_void) -> Option<QueueEntry> {
+    let unknown = unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }?;
+    let queue = unknown.cast::<ID3D12CommandQueue>().ok()?;
+    let desc = unsafe { queue.GetDesc() };
+    if desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return None;
+    }
+    let mut device: Option<ID3D12Device> = None;
+    if unsafe { queue.GetDevice(&mut device) }.is_err() {
+        return None;
+    }
+    let device = device?;
+    Some(QueueEntry {
+        id: com_identity(&queue),
+        device_id: com_identity(&device),
+        device: SendCom(device),
+        queue: SendCom(queue),
+    })
+}
+
+/// Inspect window and queue metadata for a `CreateSwapChain*` candidate.
+unsafe fn inspect_candidate(
+    device_or_queue: *mut c_void,
+    hwnd: *mut c_void,
+    desc_width: u32,
+    desc_height: u32,
+    buffer_count: u32,
+) -> (CandidateInfo, Option<QueueEntry>) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowLongW, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    };
+    let entry = unsafe { extract_direct_queue(device_or_queue) };
+    let (mut win_w, mut win_h, mut visible, mut tool) = (0u32, 0u32, false, false);
+    if !hwnd.is_null() {
+        let mut rect = windows_sys::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: plain Win32 window queries.
+        unsafe {
+            if GetClientRect(hwnd, &mut rect) != 0 {
+                win_w = (rect.right - rect.left).max(0) as u32;
+                win_h = (rect.bottom - rect.top).max(0) as u32;
+            }
+            visible = IsWindowVisible(hwnd) != 0;
+            tool = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW) != 0;
+        }
+    }
+    let info = CandidateInfo {
+        hwnd: hwnd as usize,
+        is_our_window: is_our_own_window(hwnd),
+        is_direct_queue: entry.is_some(),
+        desc_width,
+        desc_height,
+        window_width: win_w,
+        window_height: win_h,
+        is_visible: visible,
+        is_tool_window: tool,
+        buffer_count,
+    };
+    (info, entry)
+}
+
+fn primary_hwnd_is_alive(reg: &SwapchainRegistry<QueueEntry>) -> bool {
+    let Some(p) = reg.primary() else {
+        return false;
+    };
+    if p.hwnd == 0 {
+        return false;
+    }
+    // SAFETY: plain Win32 window validity query.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(p.hwnd as *mut c_void) != 0 }
+}
+
+/// Custom GUID for attaching a destruction sentinel via `IDXGISwapChain::SetPrivateDataInterface`.
+const CVR_SWAPCHAIN_SENTINEL_GUID: GUID = GUID::from_u128(0x6E84_9F12_C37A_4B5E_91D0_5A42_8F01_0560);
+
+#[repr(C)]
+struct SentinelVtbl {
+    query_interface:
+        unsafe extern "system" fn(*mut SwapchainSentinel, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut SwapchainSentinel) -> u32,
+    release: unsafe extern "system" fn(*mut SwapchainSentinel) -> u32,
+}
+
+#[repr(C)]
+struct SwapchainSentinel {
+    vtbl: *const SentinelVtbl,
+    refs: AtomicU32,
+    id: usize,
+    armed: AtomicBool,
+}
+
+static SENTINEL_VTBL: SentinelVtbl = SentinelVtbl {
+    query_interface: sentinel_qi,
+    add_ref: sentinel_add_ref,
+    release: sentinel_release,
+};
+
+unsafe extern "system" fn sentinel_qi(
+    this: *mut SwapchainSentinel,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return HRESULT(0x8000_4003_u32 as i32); // E_POINTER
+    }
+    // SAFETY: valid COM pointer and GUID.
+    unsafe {
+        if !riid.is_null() && *riid == windows::core::IUnknown::IID {
+            (*this).refs.fetch_add(1, Relaxed);
+            *out = this.cast();
+            HRESULT(0)
+        } else {
+            *out = core::ptr::null_mut();
+            HRESULT(0x8000_4002_u32 as i32) // E_NOINTERFACE
+        }
+    }
+}
+
+unsafe extern "system" fn sentinel_add_ref(this: *mut SwapchainSentinel) -> u32 {
+    // SAFETY: valid COM object.
+    unsafe { (*this).refs.fetch_add(1, Relaxed) + 1 }
+}
+
+unsafe extern "system" fn sentinel_release(this: *mut SwapchainSentinel) -> u32 {
+    // SAFETY: valid COM object; freed once when refcount reaches zero.
+    unsafe {
+        let prev = (*this).refs.fetch_sub(1, AcqRel);
+        if prev == 1 {
+            let boxed = Box::from_raw(this);
+            if boxed.armed.load(Acquire) {
+                let removed = registry().on_destroyed(boxed.id);
+                if removed {
+                    cvr_gpu::gpu_diag::boot_trace_event(&format!(
+                        "swapchain destroyed id={:016X}",
+                        boxed.id
+                    ));
+                }
+            }
+            0
+        } else {
+            prev - 1
+        }
+    }
+}
+
+/// Attach a destruction observer to `swapchain` so the registry evicts dead COM identities automatically.
+/// Fails silently if a proxy swapchain refuses `SetPrivateDataInterface`.
+unsafe fn attach_destruction_sentinel(swapchain: &IDXGISwapChain, id: usize) {
+    let sentinel = Box::into_raw(Box::new(SwapchainSentinel {
+        vtbl: &SENTINEL_VTBL,
+        refs: AtomicU32::new(1),
+        id,
+        armed: AtomicBool::new(false),
+    }));
+    // SAFETY: manual COM `IUnknown` with initial refcount 1; `from_raw` owns that initial ref.
+    let unk = unsafe { windows::core::IUnknown::from_raw(sentinel.cast()) };
+    // SAFETY: valid live swapchain and COM `IUnknown`.
+    if unsafe { swapchain.SetPrivateDataInterface(&CVR_SWAPCHAIN_SENTINEL_GUID, &unk) }.is_ok() {
+        // SAFETY: `swapchain` now holds a reference so `sentinel` stays alive.
+        unsafe { (*sentinel).armed.store(true, Release) };
+    }
+    drop(unk);
+}
+
+/// Unified per-frame context built ONCE in `hooked_present` and handed to ImGui, XR capture, and desktop mirror.
+struct PresentContext {
+    swapchain: IDXGISwapChain,
+    swapchain_id: usize,
+    generation: u64,
+    hwnd: *mut c_void,
+    _device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    creation_queue_raw: *const c_void,
+    backbuffer: ID3D12Resource,
+    backbuffer_desc: D3D12_RESOURCE_DESC,
+    swap_desc: DXGI_SWAP_CHAIN_DESC,
+    index: u32,
+    buffer_count: u32,
+    frame_serial: u64,
+}
+
+/// True if `swapchain` should be handled as the game's primary swapchain (returns `(sc_id, is_primary)`).
+fn classify_primary(swapchain: *mut c_void) -> (usize, bool) {
+    let sc_id = com_identity_raw(swapchain);
+    let reg = registry();
+    if reg.primary_id().is_some() {
+        (sc_id, reg.is_primary(sc_id))
+    } else {
+        // Fallback only when no primary was ever registered (e.g. CPVR_NO_FACTORY_HOOKS=1).
+        let hwnd = desc_of(swapchain).map_or(core::ptr::null_mut(), |d| d.OutputWindow.0);
+        (sc_id, !hwnd.is_null() && !is_our_own_window(hwnd))
+    }
+}
+
+/// Resolve the frame's exact backbuffer index, resource, and owning command queue once per Present.
+/// Never falls back to index 0 when `IDXGISwapChain3` is unavailable.
+unsafe fn build_present_context(
+    swapchain: *mut c_void,
+    sc_id: usize,
+    flags: u32,
+) -> Option<PresentContext> {
+    let sc = unsafe { IDXGISwapChain::from_raw_borrowed(&swapchain) }?.clone();
+    let sc3 = match sc.cast::<IDXGISwapChain3>() {
+        Ok(c) => c,
+        Err(_) => {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Relaxed) {
+                log("Present: IDXGISwapChain3 unavailable on primary swapchain; skipping GPU backbuffer access.\n");
+            }
+            return None;
+        }
+    };
+    let swap_desc = unsafe { sc.GetDesc() }.ok()?;
+    let index = unsafe { sc3.GetCurrentBackBufferIndex() };
+    if swap_desc.BufferCount == 0 || index >= swap_desc.BufferCount {
+        return None;
+    }
+    let backbuffer = unsafe { sc.GetBuffer::<ID3D12Resource>(index) }.ok()?;
+    let backbuffer_desc = unsafe { backbuffer.GetDesc() };
+
+    let resolved = {
+        let mut reg = registry();
+        if reg.primary_id().is_some() {
+            match reg.resolve_present(sc_id, index, flags) {
+                PresentDecision::Primary {
+                    generation,
+                    hwnd,
+                    creation_queue,
+                    queue,
+                    buffer_count,
+                    present_count,
+                    ..
+                } => Some((
+                    generation,
+                    if hwnd != 0 {
+                        hwnd as *mut c_void
+                    } else {
+                        swap_desc.OutputWindow.0
+                    },
+                    queue.device.0,
+                    queue.queue.0,
+                    creation_queue.queue.0.as_raw() as *const c_void,
+                    buffer_count.max(swap_desc.BufferCount),
+                    present_count,
+                )),
+                PresentDecision::IndexOutOfRange {
+                    generation,
+                    buffer_count,
+                } => {
+                    static WARNED: AtomicBool = AtomicBool::new(false);
+                    if !WARNED.swap(true, Relaxed) {
+                        log(&format!(
+                            "Present: backbuffer index {index} >= tracked count {buffer_count} (gen={generation}); skipping GPU backbuffer access.\n"
+                        ));
+                    }
+                    None
+                }
+                PresentDecision::PassThroughTest | PresentDecision::Foreign => None,
+            }
+        } else {
+            // Fallback when CPVR_NO_FACTORY_HOOKS=1: resolve queue from `g_presentQueue` if available.
+            let q_raw = game_present_queue();
+            unsafe { extract_direct_queue(q_raw) }.map(|qe| {
+                (
+                    0u64,
+                    swap_desc.OutputWindow.0,
+                    qe.device.0,
+                    qe.queue.0.clone(),
+                    qe.queue.0.as_raw() as *const c_void,
+                    swap_desc.BufferCount,
+                    0u64,
+                )
+            })
+        }
+    };
+    let (generation, hwnd, device, queue, creation_queue_raw, buffer_count, frame_serial) = resolved?;
+    Some(PresentContext {
+        swapchain: sc,
+        swapchain_id: sc_id,
+        generation,
+        hwnd,
+        _device: device,
+        queue,
+        creation_queue_raw,
+        backbuffer,
+        backbuffer_desc,
+        swap_desc,
+        index,
+        buffer_count,
+        frame_serial,
+    })
+}
+
 // ---- the swapchain's hooks ----------------------------------------------------------------------------------------
 
 type PresentFn = unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT;
@@ -255,25 +596,34 @@ unsafe extern "system" fn hooked_present(
     sync_interval: u32,
     flags: u32,
 ) -> HRESULT {
-    let hook_start = ticks();
-    let r = rt();
-    // SAFETY: the swapchain the hook was given.
-    unsafe { cvr_gpu::gpu_diag::cvr_dred_remember_device_from_swapchain(swapchain) };
-    let desc = desc_of(swapchain);
-    let hwnd = desc.map_or(core::ptr::null_mut(), |d| d.OutputWindow.0);
-
-    // OUR OWN swapchains present through this same hook (the Present vtable is shared by every swapchain in the
-    // process) -- straight to DXGI.
-    if desc.is_some() && is_our_own_window(hwnd) {
+    let forward_raw = || -> HRESULT {
         let orig = original(swapchain, 8);
         if orig.is_null() {
             return DXGI_ERROR_INVALID_CALL;
         }
         // SAFETY: DXGI's own Present.
-        return unsafe {
+        unsafe {
             core::mem::transmute::<*mut c_void, PresentFn>(orig)(swapchain, sync_interval, flags)
-        };
+        }
+    };
+
+    // 1. Filter DXGI_PRESENT_TEST and non-primary/foreign swapchains BEFORE any side effects
+    // (no DRED device overwrite, no g_gameHwnd overwrite, no counters, no overlay/XR/mirror work).
+    if (flags & DXGI_PRESENT_TEST) != 0 {
+        return forward_raw();
     }
+    let (sc_id, is_primary) = classify_primary(swapchain);
+    if !is_primary {
+        return forward_raw();
+    }
+
+    let hook_start = ticks();
+    let r = rt();
+    // SAFETY: verified primary game swapchain.
+    unsafe { cvr_gpu::gpu_diag::cvr_dred_remember_device_from_swapchain(swapchain) };
+    let desc = desc_of(swapchain);
+    let hwnd = desc.map_or(core::ptr::null_mut(), |d| d.OutputWindow.0);
+
     cvr_gpu::queue_timeline::cvr_queue_timeline_present();
     {
         static LAST_PRESENT: AtomicU64 = AtomicU64::new(0);
@@ -291,6 +641,17 @@ unsafe extern "system" fn hooked_present(
         timing(0).fetch_add(1, Relaxed);
         crate::frame_profiler::present(hook_start as i64);
     }
+
+    // Build ONE unified PresentContext (exact backbuffer index, resource, generation, and owning queue)
+    // while holding PRESENT_RESIZE_LOCK so a concurrent ResizeBuffers* cannot release buffers underneath us.
+    // The lock and PresentContext are released BEFORE calling DXGI's original Present.
+    let present_guard = PRESENT_RESIZE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: verified primary swapchain.
+    let present_ctx = unsafe { build_present_context(swapchain, sc_id, flags) };
+    if let Some(ref ctx) = present_ctx {
+        table::g_presentQueue.store(ctx.queue.as_raw(), Release);
+    }
+
     let finish_start = ticks();
     (r.finish_gpu_frame)();
     let mut section_start = ticks();
@@ -339,8 +700,7 @@ unsafe extern "system" fn hooked_present(
     gpu_probe_poll();
     early_depth_poll();
 
-    // Bind the overlay to the game's window on first sight: the first Present on a window that is not ours IS the
-    // game's.
+    // Bind the overlay to the verified primary game window if it changed.
     // SAFETY: the C++ half's g_gameHwnd, written on this thread.
     unsafe {
         if desc.is_some() && !hwnd.is_null() && *r.game_hwnd != hwnd {
@@ -389,44 +749,113 @@ unsafe extern "system" fn hooked_present(
     crate::menu_lobby::cvr_menu_lobby_tick();
     // SAFETY: a plain tick.
     unsafe { cvr_sound_tick() };
-    overlay_render(swapchain);
-    section(1);
-    crate::xr_capture::DESKTOP_EYE_HANDLED.store(false, Relaxed);
-    (r.xr_on_present)(swapchain);
-    section(2);
-    // One XR frame inline on the Present thread.
-    let pump_start = ticks();
-    (r.xr_pump_inline_frame)();
-    timing(3).fetch_add(ticks().wrapping_sub(pump_start), Relaxed);
-    section_start = ticks();
-    let mut section = |index: usize| {
-        let now = ticks();
-        sections(index).fetch_add(now.wrapping_sub(section_start), Relaxed);
-        section_start = now;
-    };
-    // After the pump, so an inline cycle is complete when its numbers are read.
-    (r.xr_report_frame_rates)();
-    // The monitor's eye: cut from the side-by-side frame when the capture did not record it (the capture skipped the
-    // frame), never under a shared menu frame unless the loading screen is drawn into each half.
-    if let Some(eye) = crate::xr_capture::monitor_eye() {
-        if !crate::xr_capture::DESKTOP_EYE_HANDLED.load(Relaxed)
-            && crate::engine_stereo::enabled()
-            && (!crate::xr_capture::shared_menu_frame() || crate::xr_capture::loading_side_by_side())
-        {
-            // SAFETY: the game's live swapchain.
-            if let Some(chain) = unsafe { windows::Win32::Graphics::Dxgi::IDXGISwapChain::from_raw_borrowed(&swapchain) } {
-                cvr_gpu::desktop_mirror::packed_eye(chain, eye);
+
+    if let Some(ref ctx) = present_ctx {
+        let overlay_ctx = crate::imgui_overlay::OverlayPresentCtx {
+            swap_chain: &ctx.swapchain,
+            swapchain_id: ctx.swapchain_id,
+            generation: ctx.generation,
+            hwnd: ctx.hwnd,
+            queue: &ctx.queue,
+            creation_queue_raw: ctx.creation_queue_raw,
+            back_buffer: &ctx.backbuffer,
+            frame_index: ctx.index,
+            width: ctx.swap_desc.BufferDesc.Width,
+            height: ctx.swap_desc.BufferDesc.Height,
+            frame_serial: ctx.frame_serial,
+        };
+        // SAFETY: live objects from unified PresentContext.
+        unsafe { crate::imgui_overlay::render_with_context(&overlay_ctx) };
+        section(1);
+        crate::xr_capture::DESKTOP_EYE_HANDLED.store(false, Relaxed);
+        let xr_ctx = crate::xr_present_host::XrPresentCtx {
+            swap_chain: ctx.swapchain.as_raw(),
+            hwnd: ctx.hwnd,
+            generation: ctx.generation,
+            buffer_width: ctx.swap_desc.BufferDesc.Width,
+            buffer_height: ctx.swap_desc.BufferDesc.Height,
+            buffer_format: ctx.swap_desc.BufferDesc.Format.0 as u32,
+            index: ctx.index,
+            back_buffer: ctx.backbuffer.as_raw(),
+            resource_desc: ctx.backbuffer_desc,
+            queue: ctx.queue.as_raw(),
+            creation_queue: ctx.creation_queue_raw as *mut c_void,
+            frame_serial: ctx.frame_serial,
+        };
+        crate::xr_present_host::on_present_with_context(&xr_ctx);
+        section(2);
+        // One XR frame inline on the Present thread.
+        let pump_start = ticks();
+        (r.xr_pump_inline_frame)();
+        timing(3).fetch_add(ticks().wrapping_sub(pump_start), Relaxed);
+        section_start = ticks();
+        let mut section = |index: usize| {
+            let now = ticks();
+            sections(index).fetch_add(now.wrapping_sub(section_start), Relaxed);
+            section_start = now;
+        };
+        // After the pump, so an inline cycle is complete when its numbers are read.
+        (r.xr_report_frame_rates)();
+        let mirror_ctx = cvr_gpu::desktop_mirror::MirrorPresentCtx {
+            swapchain_raw: ctx.swapchain.as_raw(),
+            swapchain_id: ctx.swapchain_id,
+            generation: ctx.generation,
+            hwnd: HWND(ctx.hwnd),
+            queue: &ctx.queue,
+            creation_queue_raw: ctx.creation_queue_raw,
+            back_buffer: &ctx.backbuffer,
+            frame_index: ctx.index,
+            buffer_count: ctx.buffer_count,
+            format: ctx.swap_desc.BufferDesc.Format,
+            frame_serial: ctx.frame_serial,
+        };
+        // The monitor's eye: cut from the side-by-side frame when the capture did not record it (the capture skipped the
+        // frame), never under a shared menu frame unless the loading screen is drawn into each half.
+        if let Some(eye) = crate::xr_capture::monitor_eye() {
+            if !crate::xr_capture::DESKTOP_EYE_HANDLED.load(Relaxed)
+                && crate::engine_stereo::enabled()
+                && (!crate::xr_capture::shared_menu_frame() || crate::xr_capture::loading_side_by_side())
+            {
+                cvr_gpu::desktop_mirror::packed_eye_with_context(&mirror_ctx, eye);
             }
         }
+        // SAFETY: live objects from unified PresentContext.
+        unsafe { crate::imgui_overlay::render_desktop_with_context(&overlay_ctx) };
+        section(3);
+        // The OpenXR capture has copied the whole frame on this queue; only now is the desktop's copy replaced by its
+        // window-aspect centre crop.
+        if !ctx.hwnd.is_null() {
+            let free = cvr_settings::desktop_window::free();
+            cvr_gpu::desktop_mirror::PLAYER_WINDOW.store(free, Relaxed);
+            if free {
+                // SAFETY: plain getters.
+                let (fw, fh) = unsafe { (GetForcedDisplayModeWidth(), GetForcedDisplayModeHeight()) };
+                cvr_settings::desktop_window::on_present(ctx.hwnd as _, fw, fh);
+            }
+            cvr_gpu::desktop_mirror::render_with_context(&mirror_ctx);
+        }
+        section(4);
+    } else {
+        // Backbuffer/IDXGISwapChain3/queue could not be resolved safely: skip GPU backbuffer touches, still drive
+        // inline XR frame pump so the headset doesn't stall.
+        section(1);
+        section(2);
+        let pump_start = ticks();
+        (r.xr_pump_inline_frame)();
+        timing(3).fetch_add(ticks().wrapping_sub(pump_start), Relaxed);
+        section_start = ticks();
+        (r.xr_report_frame_rates)();
+        let now = ticks();
+        sections(3).fetch_add(now.wrapping_sub(section_start), Relaxed);
+        section_start = now;
+        let now = ticks();
+        sections(4).fetch_add(now.wrapping_sub(section_start), Relaxed);
     }
-    overlay_render_desktop(swapchain);
-    section(3);
-    // The OpenXR capture has copied the whole frame on this queue; only now is the desktop's copy replaced by its
-    // window-aspect centre crop.
-    if desc.is_some() && !hwnd.is_null() {
-        (r.desktop_mirror_render)(swapchain, hwnd);
-    }
-    section(4);
+
+    // Drop our temporary backbuffer ref and release PRESENT_RESIZE_LOCK before invoking DXGI Present.
+    drop(present_ctx);
+    drop(present_guard);
+
     let orig = original(swapchain, 8);
     let dxgi_start = ticks();
     let hr = if orig.is_null() {
@@ -441,8 +870,9 @@ unsafe extern "system" fn hooked_present(
     timing(4).fetch_add(section_start.wrapping_sub(dxgi_start), Relaxed);
     if hr.is_err() {
         log(&format!(
-            "[DRED] Present failure observed. hr=0x{:08X} removed={} swapChain={}\n",
+            "[DRED] Present failure observed. hr=0x{:08X}({}) removed={} swapChain={}\n",
             hr.0 as u32,
+            cvr_gpu::gpu_diag::hr_name(hr.0),
             cvr_gpu::gpu_diag::cvr_dred_is_device_removed_hr(hr.0) as i32,
             ptr(swapchain)
         ));
@@ -544,11 +974,23 @@ unsafe extern "system" fn hooked_set_fullscreen_state(
     fullscreen: i32,
     target: *mut c_void,
 ) -> HRESULT {
+    let orig = original(swapchain, 10);
+    let (_, is_primary) = classify_primary(swapchain);
+    if !is_primary {
+        if orig.is_null() {
+            return DXGI_ERROR_INVALID_CALL;
+        }
+        // SAFETY: DXGI's own SetFullscreenState for non-primary swapchains.
+        return unsafe {
+            core::mem::transmute::<*mut c_void, SetFullscreenStateFn>(orig)(
+                swapchain, fullscreen, target,
+            )
+        };
+    }
     if !target.is_null() {
         // SAFETY: a live output.
         unsafe { cvr_gpu::display_modes::cvr_display_modes_install_output(target) };
     }
-    let orig = original(swapchain, 10);
     cvr_host::vlog_to!(log,
         "SetFullscreenState intercepted: fullscreen={} target={}.\n",
         (fullscreen != 0) as i32,
@@ -579,6 +1021,15 @@ fn forced_size(name: &str, width: u32, height: u32) -> (u32, u32) {
     }
     (w, h)
 }
+/// Release every held backbuffer reference across HUD, overlay, mirror, and XR before `ResizeBuffers*` or
+/// primary swapchain recreation.
+fn invalidate_swapchain_caches() {
+    let r = rt();
+    crate::hud_frame::invalidate();
+    overlay_invalidate_swapchain_resources();
+    (r.desktop_mirror_invalidate)();
+    cvr_xr::presented::cvr_xr_presented_release();
+}
 unsafe extern "system" fn hooked_resize_buffers(
     swapchain: *mut c_void,
     count: u32,
@@ -587,11 +1038,23 @@ unsafe extern "system" fn hooked_resize_buffers(
     format: i32,
     flags: u32,
 ) -> HRESULT {
-    let (w, h) = forced_size("ResizeBuffers", width, height);
     let orig = original(swapchain, 13);
-    let r = rt();
-    overlay_invalidate_swapchain_resources();
-    (r.desktop_mirror_invalidate)();
+    let (sc_id, is_primary) = classify_primary(swapchain);
+    if !is_primary {
+        if orig.is_null() {
+            return DXGI_ERROR_INVALID_CALL;
+        }
+        // SAFETY: DXGI's own ResizeBuffers for non-primary swapchains.
+        return unsafe {
+            core::mem::transmute::<*mut c_void, ResizeBuffersFn>(orig)(
+                swapchain, count, width, height, format, flags,
+            )
+        };
+    }
+    // Must drain deferred presents BEFORE taking PRESENT_RESIZE_LOCK to avoid lock inversion.
+    let (w, h) = forced_size("ResizeBuffers", width, height);
+    let _guard = PRESENT_RESIZE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    invalidate_swapchain_caches();
     let result = if orig.is_null() {
         DXGI_ERROR_INVALID_CALL
     } else {
@@ -603,8 +1066,35 @@ unsafe extern "system" fn hooked_resize_buffers(
         }
     };
     if result.is_ok() {
-        // SAFETY: the C++ half's function.
+        let actual = desc_of(swapchain);
+        let actual_count = actual.map_or(0, |d| d.BufferCount);
+        let actual_w = actual.map_or(w, |d| d.BufferDesc.Width);
+        let actual_h = actual.map_or(h, |d| d.BufferDesc.Height);
+        let actual_fmt = actual.map_or(format, |d| d.BufferDesc.Format.0);
+        let (gen, reset_q) = {
+            let mut reg = registry();
+            let gen = reg.on_resize_buffers(sc_id, count, actual_count, actual_w, actual_h, actual_fmt);
+            let q = reg.get(sc_id).map(|e| e.creation_queue.queue.0.as_raw());
+            (gen, q)
+        };
+        if let Some(q) = reset_q {
+            table::g_presentQueue.store(q, Release);
+        }
+        cvr_gpu::gpu_diag::boot_trace_event(&format!(
+            "ResizeBuffers ok sc={:016X} gen={:?} reqCount={count} actualCount={actual_count} size={actual_w}x{actual_h} fmt={actual_fmt} resetQ={}",
+            sc_id,
+            gen,
+            reset_q.map_or_else(|| "none".into(), |p| ptr(p))
+        ));
+        // SAFETY: primary game swapchain.
         unsafe { CyberpunkVR_RegisterRtvSwapchain(swapchain) };
+    } else {
+        cvr_gpu::gpu_diag::boot_trace_event(&format!(
+            "ResizeBuffers failed sc={:016X} hr=0x{:08X}({}); keeping prior queue scheme",
+            sc_id,
+            result.0 as u32,
+            cvr_gpu::gpu_diag::hr_name(result.0)
+        ));
     }
     result
 }
@@ -619,11 +1109,50 @@ unsafe extern "system" fn hooked_resize_buffers1(
     node_mask: *const u32,
     queues: *const *mut c_void,
 ) -> HRESULT {
-    let (w, h) = forced_size("ResizeBuffers1", width, height);
     let orig = original(swapchain, 39);
-    let r = rt();
-    overlay_invalidate_swapchain_resources();
-    (r.desktop_mirror_invalidate)();
+    let (sc_id, is_primary) = classify_primary(swapchain);
+    if !is_primary {
+        if orig.is_null() {
+            return DXGI_ERROR_INVALID_CALL;
+        }
+        // SAFETY: DXGI's own ResizeBuffers1 for non-primary swapchains.
+        return unsafe {
+            core::mem::transmute::<*mut c_void, ResizeBuffers1Fn>(orig)(
+                swapchain, count, width, height, format, flags, node_mask, queues,
+            )
+        };
+    }
+    // Must drain deferred presents BEFORE taking PRESENT_RESIZE_LOCK to avoid lock inversion.
+    let (w, h) = forced_size("ResizeBuffers1", width, height);
+    let _guard = PRESENT_RESIZE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_count = if count != 0 {
+        count
+    } else {
+        registry()
+            .buffer_count_of(sc_id)
+            .or_else(|| desc_of(swapchain).map(|d| d.BufferCount))
+            .unwrap_or(0)
+    };
+    let parsed_queues: Option<Vec<QueueEntry>> = if !queues.is_null() && expected_count > 0 {
+        let mut list = Vec::with_capacity(expected_count as usize);
+        let mut all_ok = true;
+        for i in 0..expected_count as usize {
+            // SAFETY: caller's `ppPresentQueue` array has `expected_count` entries per DXGI spec.
+            let q_raw = unsafe { *queues.add(i) };
+            // SAFETY: validating COM queue entry.
+            if let Some(qe) = unsafe { extract_direct_queue(q_raw) } {
+                install_command_queue_diag_hook(qe.queue.0.as_raw());
+                list.push(qe);
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        all_ok.then_some(list)
+    } else {
+        None
+    };
+    invalidate_swapchain_caches();
     let result = if orig.is_null() {
         DXGI_ERROR_INVALID_CALL
     } else {
@@ -635,8 +1164,47 @@ unsafe extern "system" fn hooked_resize_buffers1(
         }
     };
     if result.is_ok() {
-        // SAFETY: the C++ half's function.
+        let actual = desc_of(swapchain);
+        let actual_count = actual.map_or(expected_count, |d| d.BufferCount);
+        let actual_w = actual.map_or(w, |d| d.BufferDesc.Width);
+        let actual_h = actual.map_or(h, |d| d.BufferDesc.Height);
+        let actual_fmt = actual.map_or(format, |d| d.BufferDesc.Format.0);
+        let (gen, q0) = {
+            let mut reg = registry();
+            let gen = reg.on_resize_buffers1(
+                sc_id,
+                count,
+                actual_count,
+                actual_w,
+                actual_h,
+                actual_fmt,
+                parsed_queues.as_deref(),
+            );
+            let q0 = reg
+                .get(sc_id)
+                .and_then(|e| e.buffer_queues.first())
+                .map(|q| q.queue.0.as_raw());
+            (gen, q0)
+        };
+        if let Some(q) = q0 {
+            table::g_presentQueue.store(q, Release);
+        }
+        cvr_gpu::gpu_diag::boot_trace_event(&format!(
+            "ResizeBuffers1 ok sc={:016X} gen={:?} reqCount={count} actualCount={actual_count} size={actual_w}x{actual_h} fmt={actual_fmt} explicitQueues={} q0={}",
+            sc_id,
+            gen,
+            parsed_queues.as_ref().map_or(0, Vec::len),
+            q0.map_or_else(|| "none".into(), |p| ptr(p))
+        ));
+        // SAFETY: primary game swapchain.
         unsafe { CyberpunkVR_RegisterRtvSwapchain(swapchain) };
+    } else {
+        cvr_gpu::gpu_diag::boot_trace_event(&format!(
+            "ResizeBuffers1 failed sc={:016X} hr=0x{:08X}({}); keeping prior queue scheme",
+            sc_id,
+            result.0 as u32,
+            cvr_gpu::gpu_diag::hr_name(result.0)
+        ));
     }
     result
 }
@@ -647,9 +1215,12 @@ unsafe extern "system" fn hooked_resize_buffers1(
 pub unsafe extern "C" fn cvr_swapchain_install_hooks(swapchain: *mut c_void) {
     // SAFETY: the C++ half's function; the game's swapchain and its vtables.
     unsafe {
-        CyberpunkVR_RegisterRtvSwapchain(swapchain);
         if swapchain.is_null() {
             return;
+        }
+        let (_, is_primary) = classify_primary(swapchain);
+        if is_primary {
+            CyberpunkVR_RegisterRtvSwapchain(swapchain);
         }
         let vt = *(swapchain as *const *mut *mut c_void);
         if vt.is_null() {
@@ -684,63 +1255,188 @@ type FacCreateSwapChainForHwndFn = unsafe extern "system" fn(
     *mut c_void,
     *mut *mut c_void,
 ) -> HRESULT;
-static ORIG_FAC_CSC: AtomicUsize = AtomicUsize::new(0);
-static ORIG_FAC_CSCFH: AtomicUsize = AtomicUsize::new(0);
+struct NestedCreated {
+    sc_id: usize,
+    queue: QueueEntry,
+}
 
-/// Everything before the game's swapchain is created: the one-time early init, then the device and queue wired in
-/// from the command queue the game is creating it with.
-unsafe fn plugin_pre_swapchain(device: *mut c_void, hwnd: *mut c_void) {
-    let r = rt();
+thread_local! {
+    /// Prevents double processing when an interposer/overlay factory (`sl.interposer.dll`) invokes `dxgi.dll`
+    /// on the same thread during `CreateSwapChain*`.
+    static CREATE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static NESTED_CREATED: Cell<Option<NestedCreated>> = const { Cell::new(None) };
+}
+
+struct CreateDepthGuard;
+impl CreateDepthGuard {
+    fn enter() -> (Self, u32) {
+        let prev = CREATE_DEPTH.with(|d| {
+            let v = d.get();
+            d.set(v + 1);
+            v
+        });
+        (Self, prev)
+    }
+}
+impl Drop for CreateDepthGuard {
+    fn drop(&mut self) {
+        CREATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// One-time pre-swapchain init (OS input, live controls, OpenXR early instance, launcher fit).
+/// Deliberately does NOT wire D3D12 graphics (done post-success) and does NOT call `GpuDiagBeforeDevice`
+/// (which already ran before `D3D12CreateDevice` in `stereo_start.rs`).
+unsafe fn run_early_init_once() {
     static EARLY: AtomicBool = AtomicBool::new(false);
     if EARLY.compare_exchange(false, true, SeqCst, SeqCst).is_ok() {
-        // SAFETY: the C++ half's state and functions, in the boot order.
+        // SAFETY: one-time startup sequence before forced swapchain sizing.
         unsafe {
-            if !hwnd.is_null() {
-                *r.game_hwnd = hwnd;
-            }
             cvr_os_input_install();
-            crate::cpp_services::CyberpunkVRPort_GpuDiagBeforeDevice();
             PrepareStartupLiveControls();
             InitOpenXREarly(); // creates the XR instance/session; InitGraphics needs it
             FitLauncherResolutionToRuntime(); // before the swapchain is sized from the pick
         }
     }
-    // SAFETY: the game's device argument (its command queue).
-    let Some(unknown) = (unsafe { windows::core::IUnknown::from_raw_borrowed(&device) }) else {
-        return;
-    };
-    let Ok(queue) = unknown.cast::<ID3D12CommandQueue>() else {
-        return;
-    };
-    let mut d3d: Option<ID3D12Device> = None;
-    // SAFETY: the game's queue.
-    if unsafe { queue.GetDevice(&mut d3d) }.is_ok() {
-        if let Some(d3d) = d3d {
-            static WIRED: AtomicBool = AtomicBool::new(false);
-            if WIRED.compare_exchange(false, true, SeqCst, SeqCst).is_ok() {
-                let (d, q) = (d3d.as_raw(), queue.as_raw());
-                log(&format!(
-                    "PluginBootstrap: device={} queue={}\n",
-                    ptr(d),
-                    ptr(q)
-                ));
-                // SAFETY: the live device.
-                unsafe { cvr_gpu::gpu_diag::cvr_dred_remember_device(d) };
-                (r.xr_init_graphics)(d, q);
-                overlay_set_device_and_queue(d, q);
-                (r.desktop_mirror_set_device_and_queue)(d, q);
-                install_command_queue_diag_hook(q);
-                install_depth_capture_hooks(d);
-                // The device came from the queue the GAME passed: the game-facing one (wrapped under a capture layer).
-                // SAFETY: the C++ half's function.
-                unsafe { RegisterGameFacingListVtable(d) };
-            }
+}
+
+/// Wire D3D12 device/queue into XR, overlay, desktop mirror, depth capture, and ECL hooks AFTER `CreateSwapChain*`
+/// has succeeded and the swapchain has been promoted to primary.
+///
+/// OpenXR `InitGraphics` (and `SUBMIT.device`/`SUBMIT.queue`) stays strictly write-once; subsequent primary
+/// swapchain recreations invalidate backbuffer caches and update fallback overlay/mirror queues without mutating
+/// `SUBMIT.queue`.
+unsafe fn wire_primary_graphics(entry: &QueueEntry, replaced_primary: bool) {
+    let r = rt();
+    let d = entry.device.0.as_raw();
+    let q = entry.queue.0.as_raw();
+    static XR_WIRED: AtomicBool = AtomicBool::new(false);
+    static LAST_DEVICE_ID: AtomicUsize = AtomicUsize::new(0);
+    let first_time = XR_WIRED.compare_exchange(false, true, SeqCst, SeqCst).is_ok();
+    let prev_dev = LAST_DEVICE_ID.swap(entry.device_id, AcqRel);
+    let device_changed = prev_dev != entry.device_id;
+
+    // SAFETY: live device and DIRECT queue.
+    unsafe { cvr_gpu::gpu_diag::cvr_dred_remember_device(d) };
+    install_command_queue_diag_hook(q);
+    table::g_presentQueue.store(q, Release);
+
+    if first_time {
+        log(&format!(
+            "PluginBootstrap: primary confirmed device={} queue={}\n",
+            ptr(d),
+            ptr(q)
+        ));
+        (r.xr_init_graphics)(d, q);
+        overlay_set_device_and_queue(d, q);
+        (r.desktop_mirror_set_device_and_queue)(d, q);
+        install_depth_capture_hooks(d);
+        // The device came from the queue the GAME passed: the game-facing one (wrapped under a capture layer).
+        // SAFETY: the C++ half's function.
+        unsafe { RegisterGameFacingListVtable(d) };
+    } else {
+        if device_changed {
+            install_depth_capture_hooks(d);
+            // SAFETY: live device.
+            unsafe { RegisterGameFacingListVtable(d) };
+        }
+        overlay_set_device_and_queue(d, q);
+        (r.desktop_mirror_set_device_and_queue)(d, q);
+        if replaced_primary {
+            invalidate_swapchain_caches();
         }
     }
 }
 
-/// ...and everything after, on the swapchain that came back: the window fitted to the monitor (the backbuffer stays at
-/// the forced size), the overlay bound, the swapchain's hooks.
+/// Confirm a newly created swapchain AFTER `CreateSwapChain*` returned `S_OK`.
+unsafe fn confirm_created_swapchain(
+    swapchain: *mut c_void,
+    hwnd: *mut c_void,
+    candidate: CandidateInfo,
+    outer_queue: Option<QueueEntry>,
+    nested: Option<NestedCreated>,
+) {
+    if swapchain.is_null() {
+        return;
+    }
+    let Some(sc) = (unsafe { IDXGISwapChain::from_raw_borrowed(&swapchain) }) else {
+        return;
+    };
+    let sc_id = com_identity(sc);
+    let mut chosen_queue = outer_queue;
+    if let (Some(outer), Some(inner)) = (chosen_queue.as_ref(), nested.as_ref()) {
+        if inner.sc_id == sc_id && inner.queue.id != outer.id {
+            log(&format!(
+                "PluginBootstrap: nested CreateSwapChain substituted queue {} -> {} on sc={:016X}; using actual DXGI queue\n",
+                ptr(outer.queue.0.as_raw()),
+                ptr(inner.queue.queue.0.as_raw()),
+                sc_id
+            ));
+            chosen_queue = Some(inner.queue.clone());
+        }
+    }
+    let Some(queue_entry) = chosen_queue else {
+        return;
+    };
+
+    let actual_desc = unsafe { sc.GetDesc() }.ok();
+    let final_hwnd = actual_desc
+        .map(|d| d.OutputWindow.0)
+        .filter(|h| !h.is_null())
+        .unwrap_or(hwnd);
+    if is_our_own_window(final_hwnd) {
+        return;
+    }
+    let buf_count = actual_desc.map_or(candidate.buffer_count.max(1), |d| d.BufferCount.max(1));
+    let width = actual_desc.map_or(candidate.desc_width, |d| d.BufferDesc.Width);
+    let height = actual_desc.map_or(candidate.desc_height, |d| d.BufferDesc.Height);
+    let format = actual_desc.map_or(0, |d| d.BufferDesc.Format.0);
+
+    let outcome = {
+        let mut reg = registry();
+        let alive = primary_hwnd_is_alive(&reg);
+        reg.register_created(
+            sc_id,
+            final_hwnd as usize,
+            queue_entry.device_id,
+            queue_entry.clone(),
+            buf_count,
+            width,
+            height,
+            format,
+            candidate.is_eligible_primary(),
+            alive,
+        )
+    };
+
+    // SAFETY: live swapchain.
+    unsafe { attach_destruction_sentinel(sc, sc_id) };
+
+    cvr_gpu::gpu_diag::boot_trace_event(&format!(
+        "CreateSwapChain ok sc={:016X} gen={} primary={} replaced={} eligible={} hwnd={} size={width}x{height} buffers={buf_count} fmt={format} dev={} q={}",
+        sc_id,
+        outcome.generation,
+        outcome.is_primary as i32,
+        outcome.replaced_previous_primary as i32,
+        candidate.is_eligible_primary() as i32,
+        ptr(final_hwnd),
+        ptr(queue_entry.device.0.as_raw()),
+        ptr(queue_entry.queue.0.as_raw()),
+    ));
+
+    if !outcome.is_primary {
+        return;
+    }
+
+    // SAFETY: promoted primary game swapchain with validated device and DIRECT queue.
+    unsafe {
+        wire_primary_graphics(&queue_entry, outcome.replaced_previous_primary);
+        plugin_post_swapchain(swapchain, final_hwnd);
+    }
+}
+
+/// ...and everything after, on the primary swapchain that came back: the window fitted to the monitor (the backbuffer
+/// stays at the forced size), the overlay bound, the swapchain's hooks.
 unsafe fn plugin_post_swapchain(swapchain: *mut c_void, hwnd: *mut c_void) {
     if swapchain.is_null() || is_our_own_window(hwnd) {
         return;
@@ -807,44 +1503,81 @@ unsafe extern "system" fn detour_fac_create_swapchain(
     desc: *mut DXGI_SWAP_CHAIN_DESC,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    // SAFETY: the game's arguments; the factory's original.
-    unsafe {
-        plugin_pre_swapchain(
-            device,
-            desc.as_ref()
-                .map_or(core::ptr::null_mut(), |d| d.OutputWindow.0),
-        );
-        let mut local: Option<DXGI_SWAP_CHAIN_DESC> = desc.as_ref().copied();
-        let mut use_desc = desc;
-        let (fw, fh) = (GetForcedDisplayModeWidth(), GetForcedDisplayModeHeight());
-        if let (Some(d), Some(local)) = (desc.as_ref(), local.as_mut()) {
-            let mut changed = false;
-            if fw != 0 && fh != 0 {
-                local.BufferDesc.Width = fw;
-                local.BufferDesc.Height = fh;
-                changed = true;
-                log(&format!(
-                    "CreateSwapChain override: {}x{} -> {}x{}\n",
-                    d.BufferDesc.Width, d.BufferDesc.Height, fw, fh
-                ));
-            }
-            if !local.Windowed.as_bool() {
-                local.Windowed = true.into();
-                changed = true;
-            }
-            if changed {
-                use_desc = local;
+    let orig_ptr = original(this, 10);
+    if orig_ptr.is_null() {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    // SAFETY: per-vtable original CreateSwapChain.
+    let orig: FacCreateSwapChainFn = unsafe { core::mem::transmute(orig_ptr) };
+    let (_depth_guard, prev_depth) = CreateDepthGuard::enter();
+
+    if prev_depth > 0 {
+        let hr = unsafe { orig(this, device, desc, out) };
+        if hr.is_ok() && !out.is_null() && unsafe { !(*out).is_null() } {
+            if let Some(qe) = unsafe { extract_direct_queue(device) } {
+                let sc_id = com_identity_raw(unsafe { *out });
+                NESTED_CREATED.with(|c| c.set(Some(NestedCreated { sc_id, queue: qe })));
             }
         }
-        let original: FacCreateSwapChainFn = core::mem::transmute(ORIG_FAC_CSC.load(SeqCst));
-        let hr = original(this, device, use_desc, out);
+        return hr;
+    }
+
+    NESTED_CREATED.with(|c| c.set(None));
+    // SAFETY: the game's arguments; the factory's original.
+    unsafe {
+        let (hwnd, dw, dh, bc) = desc.as_ref().map_or(
+            (core::ptr::null_mut(), 0, 0, 0),
+            |d| (d.OutputWindow.0, d.BufferDesc.Width, d.BufferDesc.Height, d.BufferCount),
+        );
+        let (candidate, queue_entry) = inspect_candidate(device, hwnd, dw, dh, bc);
+        let should_override = {
+            let reg = registry();
+            reg.should_override_create(&candidate, primary_hwnd_is_alive(&reg))
+        };
+        let mut local: Option<DXGI_SWAP_CHAIN_DESC> = desc.as_ref().copied();
+        let mut use_desc = desc;
+        if should_override {
+            run_early_init_once();
+            let (fw, fh) = (GetForcedDisplayModeWidth(), GetForcedDisplayModeHeight());
+            if let (Some(d), Some(local)) = (desc.as_ref(), local.as_mut()) {
+                let mut changed = false;
+                if fw != 0 && fh != 0 {
+                    local.BufferDesc.Width = fw;
+                    local.BufferDesc.Height = fh;
+                    changed = true;
+                    log(&format!(
+                        "CreateSwapChain override: {}x{} -> {}x{}\n",
+                        d.BufferDesc.Width, d.BufferDesc.Height, fw, fh
+                    ));
+                }
+                if !local.Windowed.as_bool() {
+                    local.Windowed = true.into();
+                    changed = true;
+                }
+                if changed {
+                    use_desc = local;
+                }
+            }
+        }
+        let hr = orig(this, device, use_desc, out);
+        let nested = NESTED_CREATED.with(|c| c.take());
         if hr.is_ok() && !out.is_null() && !(*out).is_null() {
-            plugin_post_swapchain(
+            confirm_created_swapchain(
                 *out,
                 use_desc
                     .as_ref()
                     .map_or(core::ptr::null_mut(), |d| d.OutputWindow.0),
+                candidate,
+                queue_entry,
+                nested,
             );
+        } else {
+            cvr_gpu::gpu_diag::boot_trace_event(&format!(
+                "CreateSwapChain failed hr=0x{:08X}({}) hwnd={}",
+                hr.0 as u32,
+                cvr_gpu::gpu_diag::hr_name(hr.0),
+                ptr(hwnd)
+            ));
         }
         hr
     }
@@ -859,85 +1592,141 @@ unsafe extern "system" fn detour_fac_create_swapchain_for_hwnd(
     restrict: *mut c_void,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    let orig_ptr = original(this, 15);
+    if orig_ptr.is_null() {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    // SAFETY: per-vtable original CreateSwapChainForHwnd.
+    let orig: FacCreateSwapChainForHwndFn = unsafe { core::mem::transmute(orig_ptr) };
+    let (_depth_guard, prev_depth) = CreateDepthGuard::enter();
+
+    if prev_depth > 0 {
+        let hr = unsafe { orig(this, device, hwnd, desc, fullscreen, restrict, out) };
+        if hr.is_ok() && !out.is_null() && unsafe { !(*out).is_null() } {
+            if let Some(qe) = unsafe { extract_direct_queue(device) } {
+                let sc_id = com_identity_raw(unsafe { *out });
+                NESTED_CREATED.with(|c| c.set(Some(NestedCreated { sc_id, queue: qe })));
+            }
+        }
+        return hr;
+    }
+
+    NESTED_CREATED.with(|c| c.set(None));
     // SAFETY: the game's arguments; the factory's original.
     unsafe {
-        let original: FacCreateSwapChainForHwndFn =
-            core::mem::transmute(ORIG_FAC_CSCFH.load(SeqCst));
         // Our own mirror/dummy windows go straight through.
         if is_our_own_window(hwnd) {
-            return original(this, device, hwnd, desc, fullscreen, restrict, out);
+            return orig(this, device, hwnd, desc, fullscreen, restrict, out);
         }
-        plugin_pre_swapchain(device, hwnd);
+        let (dw, dh, bc) = desc.as_ref().map_or((0, 0, 0), |d| (d.Width, d.Height, d.BufferCount));
+        let (candidate, queue_entry) = inspect_candidate(device, hwnd, dw, dh, bc);
+        let should_override = {
+            let reg = registry();
+            reg.should_override_create(&candidate, primary_hwnd_is_alive(&reg))
+        };
         let mut local: Option<DXGI_SWAP_CHAIN_DESC1> = desc.as_ref().copied();
         let mut use_desc = desc;
-        let (fw, fh) = (GetForcedSwapchainWidth(), GetForcedSwapchainHeight());
-        if let (Some(d), Some(local), true) = (desc.as_ref(), local.as_mut(), fw != 0 && fh != 0) {
-            local.Width = fw;
-            local.Height = fh;
-            use_desc = local;
-            log(&format!(
-                "CreateSwapChainForHwnd override: {}x{} -> {}x{}\n",
-                d.Width, d.Height, fw, fh
-            ));
+        if should_override {
+            run_early_init_once();
+            let (fw, fh) = (GetForcedSwapchainWidth(), GetForcedSwapchainHeight());
+            if let (Some(d), Some(local), true) = (desc.as_ref(), local.as_mut(), fw != 0 && fh != 0) {
+                local.Width = fw;
+                local.Height = fh;
+                use_desc = local;
+                log(&format!(
+                    "CreateSwapChainForHwnd override: {}x{} -> {}x{}\n",
+                    d.Width, d.Height, fw, fh
+                ));
+            }
         }
-        let hr = original(this, device, hwnd, use_desc, fullscreen, restrict, out);
+        let hr = orig(this, device, hwnd, use_desc, fullscreen, restrict, out);
+        let nested = NESTED_CREATED.with(|c| c.take());
         if hr.is_ok() && !out.is_null() && !(*out).is_null() {
-            plugin_post_swapchain(*out, hwnd);
+            confirm_created_swapchain(*out, hwnd, candidate, queue_entry, nested);
+        } else {
+            cvr_gpu::gpu_diag::boot_trace_event(&format!(
+                "CreateSwapChainForHwnd failed hr=0x{:08X}({}) hwnd={}",
+                hr.0 as u32,
+                cvr_gpu::gpu_diag::hr_name(hr.0),
+                ptr(hwnd)
+            ));
         }
         hr
     }
 }
 
-/// The vtable of a factory the GAME created (a factory we ask for ourselves is refused while Streamline's interposer
-/// sits on DXGI): CreateSwapChain (10) and CreateSwapChainForHwnd (15). The table is shared, so one patch covers every
-/// factory.
+/// Patch EVERY distinct DXGI factory vtable the game creates (`dxgi.dll`, `sl.interposer.dll`, overlays):
+/// `CreateSwapChain` (slot 10) and `CreateSwapChainForHwnd` (slot 15), keyed per `(vtable, slot)` in
+/// `cvr_engine::vtable` so distinct factories never overwrite each other's originals.
 unsafe fn hook_factory_vtable(factory: *mut c_void) -> bool {
-    static PATCHED: AtomicBool = AtomicBool::new(false);
     // SAFETY: the factory the game was handed.
     let Some(unknown) = (unsafe { windows::core::IUnknown::from_raw_borrowed(&factory) }) else {
         return false;
     };
-    let Ok(f2) = unknown.cast::<IDXGIFactory2>() else {
-        return false;
-    };
-    if PATCHED
-        .compare_exchange(false, true, SeqCst, SeqCst)
-        .is_err()
-    {
-        return true;
+    if let Ok(f2) = unknown.cast::<IDXGIFactory2>() {
+        // SAFETY: live IDXGIFactory2 vtable.
+        unsafe {
+            let vt = *(f2.as_raw() as *const *mut *mut c_void);
+            if vt.is_null() {
+                return false;
+            }
+            let newly_a = cvr_engine::vtable::original(vt, 10).is_null();
+            let newly_b = cvr_engine::vtable::original(vt, 15).is_null();
+            let a = patch(vt, 10, detour_fac_create_swapchain as *mut c_void);
+            let b = patch(vt, 15, detour_fac_create_swapchain_for_hwnd as *mut c_void);
+            if newly_a || newly_b {
+                log(&format!(
+                    "PluginBootstrap: factory2 vtable={} hooked csc={} cscfh={} fac={}\n",
+                    ptr(vt),
+                    a as i32,
+                    b as i32,
+                    ptr(factory)
+                ));
+            }
+            return a || b;
+        }
     }
-    // SAFETY: its live vtable.
-    unsafe {
-        let vt = *(f2.as_raw() as *const *mut *mut c_void);
-        ORIG_FAC_CSC.store(*vt.add(10) as usize, SeqCst);
-        ORIG_FAC_CSCFH.store(*vt.add(15) as usize, SeqCst);
-        let a = patch(vt, 10, detour_fac_create_swapchain as *mut c_void);
-        let b = patch(vt, 15, detour_fac_create_swapchain_for_hwnd as *mut c_void);
-        log(&format!(
-            "PluginBootstrap: factory vtable hooked csc={} cscfh={} fac={}\n",
-            a as i32,
-            b as i32,
-            ptr(factory)
-        ));
-        a || b
+    if let Ok(f) = unknown.cast::<IDXGIFactory>() {
+        // SAFETY: live IDXGIFactory vtable.
+        unsafe {
+            let vt = *(f.as_raw() as *const *mut *mut c_void);
+            if vt.is_null() {
+                return false;
+            }
+            let newly = cvr_engine::vtable::original(vt, 10).is_null();
+            let a = patch(vt, 10, detour_fac_create_swapchain as *mut c_void);
+            if newly {
+                log(&format!(
+                    "PluginBootstrap: factory vtable={} hooked csc={} fac={}\n",
+                    ptr(vt),
+                    a as i32,
+                    ptr(factory)
+                ));
+            }
+            return a;
+        }
     }
+    false
 }
 
 type CreateFactoryFn = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
 type CreateFactory2Fn = unsafe extern "system" fn(u32, *const GUID, *mut *mut c_void) -> HRESULT;
-static ORIG_CREATE_FACTORY: [AtomicUsize; 3] = [
+/// Separate original slots for `dxgi.dll` (0..3) and `sl.interposer.dll` (3..6) so hooking `dxgi.dll`
+/// never blocks hooking Streamline's interposer exports.
+static ORIG_CREATE_FACTORY: [AtomicUsize; 6] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
 ];
-unsafe extern "system" fn hook_create_dxgi_factory(
-    riid: *const GUID,
-    pp: *mut *mut c_void,
-) -> HRESULT {
-    // SAFETY: the trampoline MinHook made; the factory it returns.
+static HOOKED_FACTORY_TARGETS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+unsafe fn call_factory_trampoline(slot: usize, riid: *const GUID, pp: *mut *mut c_void) -> HRESULT {
     unsafe {
         let hr = core::mem::transmute::<usize, CreateFactoryFn>(
-            ORIG_CREATE_FACTORY[0].load(SeqCst),
+            ORIG_CREATE_FACTORY[slot].load(SeqCst),
         )(riid, pp);
         if hr.is_ok() && !pp.is_null() && !(*pp).is_null() {
             hook_factory_vtable(*pp);
@@ -945,36 +1734,39 @@ unsafe extern "system" fn hook_create_dxgi_factory(
         hr
     }
 }
-unsafe extern "system" fn hook_create_dxgi_factory1(
-    riid: *const GUID,
-    pp: *mut *mut c_void,
-) -> HRESULT {
-    // SAFETY: as above.
-    unsafe {
-        let hr = core::mem::transmute::<usize, CreateFactoryFn>(
-            ORIG_CREATE_FACTORY[1].load(SeqCst),
-        )(riid, pp);
-        if hr.is_ok() && !pp.is_null() && !(*pp).is_null() {
-            hook_factory_vtable(*pp);
-        }
-        hr
-    }
-}
-unsafe extern "system" fn hook_create_dxgi_factory2(
+unsafe fn call_factory2_trampoline(
+    slot: usize,
     flags: u32,
     riid: *const GUID,
     pp: *mut *mut c_void,
 ) -> HRESULT {
-    // SAFETY: as above.
     unsafe {
         let hr = core::mem::transmute::<usize, CreateFactory2Fn>(
-            ORIG_CREATE_FACTORY[2].load(SeqCst),
+            ORIG_CREATE_FACTORY[slot].load(SeqCst),
         )(flags, riid, pp);
         if hr.is_ok() && !pp.is_null() && !(*pp).is_null() {
             hook_factory_vtable(*pp);
         }
         hr
     }
+}
+unsafe extern "system" fn hook_dxgi_create_factory(riid: *const GUID, pp: *mut *mut c_void) -> HRESULT {
+    unsafe { call_factory_trampoline(0, riid, pp) }
+}
+unsafe extern "system" fn hook_dxgi_create_factory1(riid: *const GUID, pp: *mut *mut c_void) -> HRESULT {
+    unsafe { call_factory_trampoline(1, riid, pp) }
+}
+unsafe extern "system" fn hook_dxgi_create_factory2(flags: u32, riid: *const GUID, pp: *mut *mut c_void) -> HRESULT {
+    unsafe { call_factory2_trampoline(2, flags, riid, pp) }
+}
+unsafe extern "system" fn hook_sl_create_factory(riid: *const GUID, pp: *mut *mut c_void) -> HRESULT {
+    unsafe { call_factory_trampoline(3, riid, pp) }
+}
+unsafe extern "system" fn hook_sl_create_factory1(riid: *const GUID, pp: *mut *mut c_void) -> HRESULT {
+    unsafe { call_factory_trampoline(4, riid, pp) }
+}
+unsafe extern "system" fn hook_sl_create_factory2(flags: u32, riid: *const GUID, pp: *mut *mut c_void) -> HRESULT {
+    unsafe { call_factory2_trampoline(5, flags, riid, pp) }
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -994,43 +1786,53 @@ fn env_is_one(name: &CStr) -> bool {
 }
 
 /// The three factory exports of `module` (resolved through RenderDoc when a capture layer is resident, so the factory
-/// the game gets is the wrapped one).
-fn hook_factory_exports_in(module: &str) {
+/// the game gets is the wrapped one). `base_slot` is 0 for `dxgi.dll`, 3 for `sl.interposer.dll`.
+fn hook_factory_exports_in(module: &str, base_slot: usize) {
     let name_w = wide(module);
     // SAFETY: a module query.
     let m = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(name_w.as_ptr()) };
     if m.is_null() {
         return;
     }
-    let targets: [(&CStr, usize); 3] = [
-        (
-            c"CreateDXGIFactory",
-            hook_create_dxgi_factory as *const () as usize,
-        ),
-        (
-            c"CreateDXGIFactory1",
-            hook_create_dxgi_factory1 as *const () as usize,
-        ),
-        (
-            c"CreateDXGIFactory2",
-            hook_create_dxgi_factory2 as *const () as usize,
-        ),
-    ];
+    let targets: [(&CStr, usize); 3] = if base_slot == 0 {
+        [
+            (c"CreateDXGIFactory", hook_dxgi_create_factory as *const () as usize),
+            (c"CreateDXGIFactory1", hook_dxgi_create_factory1 as *const () as usize),
+            (c"CreateDXGIFactory2", hook_dxgi_create_factory2 as *const () as usize),
+        ]
+    } else {
+        [
+            (c"CreateDXGIFactory", hook_sl_create_factory as *const () as usize),
+            (c"CreateDXGIFactory1", hook_sl_create_factory1 as *const () as usize),
+            (c"CreateDXGIFactory2", hook_sl_create_factory2 as *const () as usize),
+        ]
+    };
     for (i, (name, detour)) in targets.into_iter().enumerate() {
+        let slot = base_slot + i;
         let target = render_doc_resolve_hook_target(m, name.as_ptr());
-        if target.is_null() || ORIG_CREATE_FACTORY[i].load(SeqCst) != 0 {
+        if target.is_null() || ORIG_CREATE_FACTORY[slot].load(SeqCst) != 0 {
             continue;
+        }
+        {
+            let seen = HOOKED_FACTORY_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.contains(&(target as usize)) {
+                continue;
+            }
         }
         // SAFETY: MinHook on the export.
         let ok = unsafe {
             MH_CreateHook(
                 target,
                 detour as *mut c_void,
-                ORIG_CREATE_FACTORY[i].as_ptr() as *mut *mut c_void,
+                ORIG_CREATE_FACTORY[slot].as_ptr() as *mut *mut c_void,
             ) == MH_OK
                 && MH_EnableHook(target) == MH_OK
         };
         if ok {
+            HOOKED_FACTORY_TARGETS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(target as usize);
             log(&format!(
                 "PluginBootstrap: hooked {}!{}\n",
                 module,
@@ -1043,7 +1845,7 @@ fn hook_factory_exports_in(module: &str) {
                 render_doc_chain_behind_hook(
                     ansi.as_ptr(),
                     name.as_ptr(),
-                    ORIG_CREATE_FACTORY[i].load(SeqCst) as *mut c_void,
+                    ORIG_CREATE_FACTORY[slot].load(SeqCst) as *mut c_void,
                 );
             }
         }
@@ -1108,8 +1910,8 @@ pub extern "C" fn cvr_swapchain_plugin_bootstrap() {
         ));
     }
     // Both the real DXGI and Streamline's interposer: with frame generation the game talks to the interposer's exports.
-    hook_factory_exports_in("dxgi.dll");
-    hook_factory_exports_in("sl.interposer.dll");
+    hook_factory_exports_in("dxgi.dll", 0);
+    hook_factory_exports_in("sl.interposer.dll", 3);
 }
 
 // ---- the helpers the other swapchain files use -------------------------------------------------------------------

@@ -266,6 +266,30 @@ impl Call {
             None => self.audit(i, "a Bool (written)", None),
         }
     }
+    /// Argument `i` as an enum integer value (1/2/4/8-byte `RttiKind::Enum`; None for another type).
+    pub(crate) fn arg_enum(&self, i: usize) -> Option<i64> {
+        let Some((p, ty)) = self.arg(i) else {
+            self.audit(i, "an enum", None);
+            return None;
+        };
+        if ty.kind() != RttiKind::Enum as u8 {
+            self.audit(i, "an enum", Some(ty));
+            return None;
+        }
+        // SAFETY: an enum value read by its exact byte width.
+        unsafe {
+            Some(match ty.size() {
+                1 => i64::from(*(p as *const i8)),
+                2 => i64::from(*(p as *const i16)),
+                4 => i64::from(*(p as *const i32)),
+                8 => *(p as *const i64),
+                _ => {
+                    self.audit(i, "an enum", Some(ty));
+                    return None;
+                }
+            })
+        }
+    }
     /// Argument `i` as a number (Int32, Float...; None for another type).
     pub(crate) fn arg_number(&self, i: usize) -> Option<f64> {
         let Some((p, ty)) = self.arg(i) else {

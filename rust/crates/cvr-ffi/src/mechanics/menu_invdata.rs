@@ -1311,7 +1311,11 @@ fn pref(key: &str) -> bool {
 /// The attribute +1's first confirmation, kept for the session when the file cannot be written (P.attributeUpgradeConfirmed).
 static ATTRIBUTE_UPGRADE_CONFIRMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn save_prefs(character_model: bool, attribute_upgrade_confirmed: bool) -> bool {
-    std::fs::write(prefs_path(), format!("{{\"characterModel\":{character_model},\"attributeUpgradeConfirmed\":{attribute_upgrade_confirmed}}}\n")).is_ok()
+    let p = prefs_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(p, format!("{{\"characterModel\":{character_model},\"attributeUpgradeConfirmed\":{attribute_upgrade_confirmed}}}\n")).is_ok()
 }
 pub(super) fn character_model() -> bool {
     pref("characterModel")

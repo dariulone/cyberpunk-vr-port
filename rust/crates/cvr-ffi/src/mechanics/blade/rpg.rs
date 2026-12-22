@@ -543,7 +543,8 @@ pub(in crate::mechanics) fn publish_hit(pl: &Handle, hit: &Handle, health_loss: 
         rc.seat_point = rc.point;
         rc.seat_slot = rc.slot;
         rc.seat_part_point = rc.part_point;
-        rc.released = impact.entry.as_ref().is_some_and(|e| e.borrow().ended_clear);
+        let pierce_owned = super::pierce::is_pierce_or_lodged(hand_side(pl) as usize);
+        rc.released = pierce_owned || impact.entry.as_ref().is_some_and(|e| e.borrow().ended_clear);
         if rc.puncture && !rc.released {
             rc.seat_axis = norm(&sub(&impact.b, &impact.a));
             let along = dot(&impact.attack_edge, &rc.seat_axis);

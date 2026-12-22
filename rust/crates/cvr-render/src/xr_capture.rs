@@ -1375,13 +1375,48 @@ const _: () = assert!(
 ///
 /// # Safety
 /// `input` is valid; its objects are the capture's live ones.
+/// Optional boot-trace metadata threaded from `PresentContext` into capture submissions.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CaptureTraceMeta {
+    pub frame_serial: u64,
+    pub swapchain_raw: *const c_void,
+    pub generation: u64,
+    pub hwnd: *const c_void,
+    pub backbuffer_index: u32,
+    pub creation_queue_raw: *const c_void,
+}
+
+static LAST_CAPTURE_QUEUE_ID: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LAST_CAPTURE_FENCE_VAL: AtomicU64 = AtomicU64::new(0);
+
+/// Reset cross-queue capture ring tracking when the capture ring shuts down.
+pub(crate) fn reset_last_capture_queue() {
+    LAST_CAPTURE_QUEUE_ID.store(0, Relaxed);
+    LAST_CAPTURE_FENCE_VAL.store(0, Relaxed);
+}
+
+fn queue_com_id(raw: *mut c_void) -> usize {
+    if raw.is_null() {
+        return 0;
+    }
+    // SAFETY: borrowed COM pointer.
+    unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }
+        .and_then(|u| u.cast::<windows::core::IUnknown>().ok())
+        .map_or(raw as usize, |u| u.as_raw() as usize)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
+    // SAFETY: forwarded from caller.
+    let _ = unsafe { capture_submit_inner(input, None) };
+}
+
+unsafe fn capture_submit_inner(input: *const CaptureSubmitIn, trace: Option<CaptureTraceMeta>) -> bool {
     use windows::Win32::Graphics::Direct3D12::{
-        ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+        ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
     };
     let Some(c) = (unsafe { input.as_ref() }) else {
-        return;
+        return false;
     };
     // SAFETY (whole body): as the caller promises.
     unsafe {
@@ -1390,7 +1425,7 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
             ID3D12CommandQueue::from_raw_borrowed(&c.queue),
             ID3D12Fence::from_raw_borrowed(&c.fence),
         ) else {
-            return;
+            return false;
         };
         // What the engine's list gave this back buffer of the HUD (hud_frame.rs): the pictures copied from it carry it.
         let hud = crate::hud_frame::take_drawn(c.back_buffer);
@@ -1436,9 +1471,30 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
                 }
             }
         }
+        let meta = trace.unwrap_or_default();
         let mirror_eye = crate::xr_capture::monitor_eye();
+        let mut close_hr = 0i32;
         if mirror_eye.is_none() {
-            let _ = list.Close();
+            close_hr = list.Close().map_or_else(|e| e.code().0, |()| 0);
+            if close_hr < 0 {
+                cvr_gpu::gpu_diag::boot_trace_submit(
+                    "xr-capture",
+                    if meta.frame_serial != 0 { meta.frame_serial } else { c.serial },
+                    c.list,
+                    meta.swapchain_raw,
+                    meta.generation,
+                    meta.hwnd,
+                    meta.backbuffer_index,
+                    c.back_buffer,
+                    meta.creation_queue_raw,
+                    c.queue,
+                    close_hr,
+                    0,
+                    0,
+                );
+                crate::xr_capture_state::cvr_xr_capture_end_writes(c.writes);
+                return false;
+            }
         }
         let mut poses = c.poses;
         let mut pose_ids = [0u64; 2];
@@ -1464,12 +1520,13 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
             // a screen placed in space is eye-specific.
             let handled = (c.squeeze && !c.loading_window) || {
                 let (Some(device), Some(back)) = (
-                    windows::Win32::Graphics::Direct3D12::ID3D12Device::from_raw_borrowed(&c.device),
+                    ID3D12Device::from_raw_borrowed(&c.device),
                     ID3D12Resource::from_raw_borrowed(&c.back_buffer),
                 ) else {
                     (c.unlock)(c.ctx);
                     let _ = list.Close();
-                    return;
+                    crate::xr_capture_state::cvr_xr_capture_end_writes(c.writes);
+                    return false;
                 };
                 let second = if second_eye { crate::xr_capture_state::cvr_xr_capture_eye_slot() } else { core::ptr::null_mut() };
                 let mut heap = DESKTOP_EYE_CLEAR_HEAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -1486,10 +1543,27 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
                 )
             };
             DESKTOP_EYE_HANDLED.store(handled, core::sync::atomic::Ordering::Relaxed);
-            if list.Close().is_err() {
+            close_hr = list.Close().map_or_else(|e| e.code().0, |()| 0);
+            if close_hr < 0 {
                 DESKTOP_EYE_HANDLED.store(false, core::sync::atomic::Ordering::Relaxed);
                 (c.unlock)(c.ctx);
-                return;
+                cvr_gpu::gpu_diag::boot_trace_submit(
+                    "xr-capture",
+                    if meta.frame_serial != 0 { meta.frame_serial } else { c.serial },
+                    c.list,
+                    meta.swapchain_raw,
+                    meta.generation,
+                    meta.hwnd,
+                    meta.backbuffer_index,
+                    c.back_buffer,
+                    meta.creation_queue_raw,
+                    c.queue,
+                    close_hr,
+                    0,
+                    0,
+                );
+                crate::xr_capture_state::cvr_xr_capture_end_writes(c.writes);
+                return false;
             }
         }
         let labelled = |source: &ImagePose, view: u32| {
@@ -1542,10 +1616,22 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
                 CyberpunkVR_PoseIdImageGeneration[eye].store(0, Relaxed);
             }
         }
-        // The runtime's own queue may still be reading what this capture writes (an image whose read is retired but not
-        // finished): the game's queue waits for those reads on the GPU. They are short copies submitted a display period
-        // or more ago, so this rarely waits at all (main's 0.2.4).
-        if cvr_xr::runtime_queue::has_own() {
+        // Cross-queue capture-ring ordering: if the previous capture executed on a different queue, wait on the
+        // capture fence on the GPU so shared capture resources (menu window, sharpen pass, blits) and monotonic
+        // fence completion order never race across alternating swapchain queues.
+        let cur_q_id = queue_com_id(c.queue);
+        let prev_q_id = LAST_CAPTURE_QUEUE_ID.load(core::sync::atomic::Ordering::Acquire);
+        let prev_fence = LAST_CAPTURE_FENCE_VAL.load(core::sync::atomic::Ordering::Acquire);
+        if prev_q_id != 0 && prev_q_id != cur_q_id && prev_fence != 0 && fence.GetCompletedValue() < prev_fence {
+            let _ = queue.Wait(fence, prev_fence);
+        }
+        // Any reader running on a DIFFERENT queue than this capture's queue (either the runtime's own queue, or
+        // SUBMIT.queue when !has_own() and ResizeBuffers1 switched the swapchain to another queue) may still be
+        // reading a retired slot we are about to overwrite: wait on SUBMIT_FENCE on the GPU.
+        let submit_game_q = *cvr_xr::submit_state::SUBMIT.queue.get();
+        let cross_queue_reader = cvr_xr::runtime_queue::has_own()
+            || (!submit_game_q.is_null() && queue_com_id(submit_game_q) != cur_q_id);
+        if cross_queue_reader {
             // SAFETY: the caller's write list (two entries).
             let writes = &*c.writes.cast::<[usize; 2]>();
             let pending = crate::xr_capture_state::retired_reads_of(writes);
@@ -1558,22 +1644,60 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
                 }
             }
         }
+        let trace_on = cvr_gpu::gpu_diag::boot_trace_enabled();
+        let dev_ref = ID3D12Device::from_raw_borrowed(&c.device);
+        let removed_before = if trace_on {
+            dev_ref.map_or(0, |d| d.GetDeviceRemovedReason().map_or_else(|e| e.code().0, |()| 0))
+        } else {
+            0
+        };
         let lists = [Some(
             list.cast::<ID3D12CommandList>()
                 .expect("a graphics list is a command list"),
         )];
         queue.ExecuteCommandLists(&lists);
-        *c.fence_value += 1;
-        let value = *c.fence_value;
-        *c.allocator_fence = value;
-        if queue.Signal(fence, value).is_ok() {
-            cvr_gpu::stage_profile::cvr_gpu_stage_submitted(
-                c.profile.cast(),
+        let removed_after = if trace_on {
+            dev_ref.map_or(0, |d| d.GetDeviceRemovedReason().map_or_else(|e| e.code().0, |()| 0))
+        } else {
+            0
+        };
+        let next_value = *c.fence_value + 1;
+        let signaled = queue.Signal(fence, next_value).is_ok();
+        if trace_on || !signaled || removed_before < 0 || removed_after < 0 {
+            cvr_gpu::gpu_diag::boot_trace_submit(
+                "xr-capture",
+                if meta.frame_serial != 0 { meta.frame_serial } else { c.serial },
+                c.list,
+                meta.swapchain_raw,
+                meta.generation,
+                meta.hwnd,
+                meta.backbuffer_index,
+                c.back_buffer,
+                meta.creation_queue_raw,
                 c.queue,
-                c.fence,
-                value,
+                close_hr,
+                removed_before,
+                removed_after,
             );
         }
+        if !signaled {
+            (c.unlock)(c.ctx);
+            for input in inputs {
+                crate::framegen_inputs::cvr_framegen_release_inputs(input);
+            }
+            crate::xr_capture_state::cvr_xr_capture_end_writes(c.writes);
+            return false;
+        }
+        *c.fence_value = next_value;
+        *c.allocator_fence = next_value;
+        LAST_CAPTURE_QUEUE_ID.store(cur_q_id, core::sync::atomic::Ordering::Release);
+        LAST_CAPTURE_FENCE_VAL.store(next_value, core::sync::atomic::Ordering::Release);
+        cvr_gpu::stage_profile::cvr_gpu_stage_submitted(
+            c.profile.cast(),
+            c.queue,
+            c.fence,
+            next_value,
+        );
         (c.unlock)(c.ctx);
 
         let frame = crate::xr_capture_state::Publish {
@@ -1593,7 +1717,7 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
             second_eye,
             hud: if c.split { hud } else { 0 },
         };
-        crate::xr_capture_state::publish_fenced(&frame, c.writes, Some(fence), value);
+        crate::xr_capture_state::publish_fenced(&frame, c.writes, Some(fence), next_value, c.queue);
         if !c.present_event.is_null() {
             windows_sys::Win32::System::Threading::SetEvent(c.present_event);
         }
@@ -1603,6 +1727,7 @@ pub unsafe extern "C" fn cvr_xr_capture_submit(input: *const CaptureSubmitIn) {
                 cvr_gpu::framegen_core::cvr_framegen_now_ms(),
             );
         }
+        true
     }
 }
 
@@ -1731,7 +1856,7 @@ extern "C" {
 impl CaptureFrameIn {
     /// # Safety
     /// The host's input is the C++ half's live one.
-    unsafe fn gather(h: &CaptureFrameHostIn) -> CaptureFrameIn {
+    unsafe fn gather(h: &CaptureFrameHostIn, queue_override: *mut c_void) -> CaptureFrameIn {
         let submission = &cvr_xr::submit_state::SUBMIT;
         let read = |v: *const i32| {
             // SAFETY: an export, read as it changes.
@@ -1740,7 +1865,11 @@ impl CaptureFrameIn {
         // SAFETY (whole body): the submission's device and queue are set at InitGraphics; plain C getters.
         unsafe {
             let device = *submission.device.get();
-            let queue = *submission.queue.get();
+            let queue = if !queue_override.is_null() {
+                queue_override
+            } else {
+                *submission.queue.get()
+            };
             let origin = cvr_xr::tracking::origin_serial();
             let ipd = cvr_xr::runtime_info::RUNTIME.ipd.load();
             let half_ipd = cvr_camera_desired_half_ipd();
@@ -1973,12 +2102,25 @@ pub fn loading_side_by_side() -> bool {
 /// `input` is valid; its objects are the capture's live ones, its pointers OpenXRManager's members.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_xr_capture_frame(input: *const CaptureFrameHostIn) -> bool {
+    // SAFETY: forwarded from caller.
+    unsafe { capture_frame_with_queue(input, core::ptr::null_mut(), None) }
+}
+
+/// Capture one presented frame using an explicit per-frame swapchain queue (never mutating `SUBMIT.queue`).
+///
+/// # Safety
+/// As `cvr_xr_capture_frame`; `queue_override` is null or a live `ID3D12CommandQueue` owning `back_buffer`.
+pub(crate) unsafe fn capture_frame_with_queue(
+    input: *const CaptureFrameHostIn,
+    queue_override: *mut c_void,
+    trace: Option<CaptureTraceMeta>,
+) -> bool {
     use windows::Win32::Graphics::Direct3D12::{ID3D12CommandAllocator, ID3D12PipelineState};
     let Some(h) = (unsafe { input.as_ref() }) else {
         return false;
     };
     // SAFETY: the C++ half's live input.
-    let gathered = unsafe { CaptureFrameIn::gather(h) };
+    let gathered = unsafe { CaptureFrameIn::gather(h, queue_override) };
     let c = &gathered;
     // SAFETY (whole body): as the caller promises.
     unsafe {
@@ -2079,7 +2221,7 @@ pub unsafe extern "C" fn cvr_xr_capture_frame(input: *const CaptureFrameHostIn) 
             crate::xr_capture_state::cvr_xr_capture_begin_snapshot(&mut previous_serial, c.writes);
         if snapshot_raw.is_null() {
             crate::menu_lobby::trace_boot_skip("no snapshot slot");
-            curtain_only(c, source, &eye_desc, split, main, engine_stereo, menu_open);
+            curtain_only(c, source, &eye_desc, split, main, engine_stereo, menu_open, trace);
             if diagnostics() {
                 CyberpunkVR_DebugCapSkipNoSlot.fetch_add(1, Relaxed);
             }
@@ -2137,6 +2279,7 @@ pub unsafe extern "C" fn cvr_xr_capture_frame(input: *const CaptureFrameHostIn) 
             loading_uv,
             loading_aspect,
             source,
+            trace,
         );
         cvr_gpu::stage_profile::cvr_gpu_stage_free(profile);
         drop(snapshot);
@@ -2161,9 +2304,10 @@ unsafe fn curtain_only(
     main: usize,
     engine_stereo: bool,
     menu_open: bool,
+    trace: Option<CaptureTraceMeta>,
 ) {
     use windows::Win32::Graphics::Direct3D12::{
-        ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence, ID3D12PipelineState,
+        ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12PipelineState,
     };
     let curtain = crate::menu_lobby::cvr_menu_lobby_curtain();
     if curtain <= 0.0 {
@@ -2235,15 +2379,71 @@ unsafe fn curtain_only(
             );
         }
         barrier(list, bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
-        if list.Close().is_err() {
+        let meta = trace.unwrap_or_default();
+        let close_hr = list.Close().map_or_else(|e| e.code().0, |()| 0);
+        if close_hr < 0 {
+            cvr_gpu::gpu_diag::boot_trace_submit(
+                "xr-curtain",
+                if meta.frame_serial != 0 { meta.frame_serial } else { c.serial },
+                list_raw,
+                meta.swapchain_raw,
+                meta.generation,
+                meta.hwnd,
+                meta.backbuffer_index,
+                c.back_buffer,
+                meta.creation_queue_raw,
+                c.queue,
+                close_hr,
+                0,
+                0,
+            );
             return;
         }
+        let cur_q_id = queue_com_id(c.queue);
+        let prev_q_id = LAST_CAPTURE_QUEUE_ID.load(core::sync::atomic::Ordering::Acquire);
+        let prev_fence = LAST_CAPTURE_FENCE_VAL.load(core::sync::atomic::Ordering::Acquire);
+        if prev_q_id != 0 && prev_q_id != cur_q_id && prev_fence != 0 && fence.GetCompletedValue() < prev_fence {
+            let _ = queue.Wait(fence, prev_fence);
+        }
+        let trace_on = cvr_gpu::gpu_diag::boot_trace_enabled();
+        let dev_ref = ID3D12Device::from_raw_borrowed(&c.device);
+        let removed_before = if trace_on {
+            dev_ref.map_or(0, |d| d.GetDeviceRemovedReason().map_or_else(|e| e.code().0, |()| 0))
+        } else {
+            0
+        };
         let lists = [Some(list.cast::<ID3D12CommandList>().expect("a graphics list is a command list"))];
         queue.ExecuteCommandLists(&lists);
-        (*ring).fence_value += 1;
-        let value = (*ring).fence_value;
-        (*ring).allocator_fences[index as usize] = value;
-        let _ = queue.Signal(fence, value);
+        let removed_after = if trace_on {
+            dev_ref.map_or(0, |d| d.GetDeviceRemovedReason().map_or_else(|e| e.code().0, |()| 0))
+        } else {
+            0
+        };
+        let next_value = (*ring).fence_value + 1;
+        let signaled = queue.Signal(fence, next_value).is_ok();
+        if trace_on || !signaled || removed_before < 0 || removed_after < 0 {
+            cvr_gpu::gpu_diag::boot_trace_submit(
+                "xr-curtain",
+                if meta.frame_serial != 0 { meta.frame_serial } else { c.serial },
+                list_raw,
+                meta.swapchain_raw,
+                meta.generation,
+                meta.hwnd,
+                meta.backbuffer_index,
+                c.back_buffer,
+                meta.creation_queue_raw,
+                c.queue,
+                close_hr,
+                removed_before,
+                removed_after,
+            );
+        }
+        if signaled {
+            (*ring).fence_value = next_value;
+            (*ring).allocator_fences[index as usize] = next_value;
+            LAST_CAPTURE_QUEUE_ID.store(cur_q_id, core::sync::atomic::Ordering::Release);
+            LAST_CAPTURE_FENCE_VAL.store(next_value, core::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -2276,6 +2476,7 @@ unsafe fn frame_body(
     loading_uv: [f32; 4],
     loading_aspect: f32,
     source: &D3D12_RESOURCE_DESC,
+    trace: Option<CaptureTraceMeta>,
 ) -> bool {
     // SAFETY (whole body): as the caller promises.
     unsafe {
@@ -2482,8 +2683,7 @@ unsafe fn frame_body(
             unlock: submission_unlock,
             afw_fallback: afw_fallback,
         };
-        cvr_xr_capture_submit(&submit);
-        true
+        capture_submit_inner(&submit, trace)
     }
 }
 extern "C" fn submission_lock(_: *mut c_void) {

@@ -189,30 +189,9 @@ pub(super) fn fmt(f: &Item, v: f64) -> String {
         Some((a, b)) => format!("{}{s}{}", t[..a].iter().collect::<String>(), t[b..].iter().collect::<String>()),
     }
 }
-/// D.wrap: the text in lines of at most `n` characters, by words.
+/// D.wrap: the text in lines of at most `n` Latin-column display units (CJK/Japanese aware).
 pub(super) fn wrap(s: &str, n: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for para in s.split('\n') {
-        let (mut line, mut len) = (String::new(), 0usize);
-        for word in para.split_whitespace() {
-            let wl = word.chars().count();
-            if len > 0 && len + 1 + wl > n {
-                lines.push(std::mem::take(&mut line));
-                (line, len) = (word.to_string(), wl);
-            } else if len > 0 {
-                line.push(' ');
-                line.push_str(word);
-                len += 1 + wl;
-            } else {
-                (line, len) = (word.to_string(), wl);
-            }
-        }
-        lines.push(line);
-    }
-    while lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-    lines
+    super::menu_ink::wrap_text(s, n, true)
 }
 pub(super) fn fetch(page: i32) -> Option<String> {
     native_string("VRSettingsPage", &[Value::Int32(page)])

@@ -1012,9 +1012,10 @@ pub unsafe extern "C" fn cvr_tweaks_apply_all(db: *mut c_void, derive: Option<De
         levels += 1;
     }
     // The port's native tweaks (crate::native_tweaks).
-    let tweaks: [NativeTweak; 2] = [
+    let tweaks: [NativeTweak; 3] = [
         crate::native_tweaks::shrink_on_foot_capsules,
         crate::native_tweaks::add_launcher_ready_state,
+        crate::native_tweaks::add_melee_charged_hold_idle_edge,
     ];
     for t in &tweaks {
         // SAFETY: a native tweak, with the TweakDB.

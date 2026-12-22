@@ -211,13 +211,30 @@ pub fn eye_yaws_against_head(a: Quat, b: Quat) -> [f32; 2] {
     yaw
 }
 
-/// xr_force_fov (or the headset's default) in effect: one symmetric FOV for the world, the planes and the submit.
+/// xr_force_fov as vrport.ini wrote it, in effect: one symmetric FOV for the world, the planes and the submit.
 pub fn forced_fov_active(forced: f32) -> bool {
     forced > 1.0 && forced < 170.0
 }
-/// cvr::projection::Active: the asymmetric setting on and no forced FOV overriding it.
-pub fn asym_active(setting: i32, forced: f32) -> bool {
-    setting == 1 && !forced_fov_active(forced)
+/// cvr::projection::Active: the asymmetric setting on. A forced FOV does NOT turn the windows off (#467): the
+/// projection keeps its machinery and swaps the runtime's lens windows for the symmetric ones the force asks
+/// for (symmetric_windows), so the world, the planes and the submit keep agreeing on one frustum.
+pub fn asym_active(setting: i32) -> bool {
+    setting == 1
+}
+/// The forced FOV's own windows: one symmetric frustum `forced` degrees across, both eyes alike. The vertical
+/// follows the render aspect (`target`, the launcher's per-eye aspect; square when unknown) so the pixels stay
+/// square and the engine's own derivation of the horizontal from the vertical lands exactly on the forced value.
+pub fn symmetric_windows(forced: f32, target: f32) -> Option<[EyeWindow; 2]> {
+    if !forced_fov_active(forced) {
+        return None;
+    }
+    let half_x = tan(forced * 0.5 * (3.14159265358979 / 180.0));
+    let aspect = if target > 0.2 && target < 5.0 { target } else { 1.0 };
+    let half_y = half_x / aspect;
+    if !(half_x.is_finite() && half_y.is_finite() && half_y > 0.0) {
+        return None;
+    }
+    Some([EyeWindow { l: -half_x, r: half_x, d: -half_y, u: half_y }; 2])
 }
 
 /// Windows (with its guard and target already chosen): both eyes' windows, or None for frusta that are not.
@@ -293,14 +310,33 @@ pub fn map_ndc_y(n: f32, from: &EyeWindow, to: &EyeWindow) -> f32 {
 mod tests {
     use super::*;
     #[test]
-    fn a_forced_fov_turns_the_asymmetric_windows_off() {
-        assert!(asym_active(1, 0.0));
-        assert!(!asym_active(0, 0.0));
-        assert!(!asym_active(1, 104.0));
-        assert!(!asym_active(2, 0.0));
-        assert!(asym_active(1, 1.0), "1 and below is no forced FOV");
-        assert!(asym_active(1, 170.0), "170 and above is no forced FOV");
+    fn a_forced_fov_keeps_the_windows_on() {
+        assert!(asym_active(1));
+        assert!(!asym_active(0));
+        assert!(!asym_active(2));
         assert!(forced_fov_active(104.0) && !forced_fov_active(0.0));
+    }
+    #[test]
+    fn the_forced_fov_makes_a_symmetric_window() {
+        // 104 deg across a square eye: the tangents of +-52 deg on both axes, both eyes alike.
+        let t = tan(52.0 * (3.14159265358979 / 180.0));
+        let w = symmetric_windows(104.0, 0.0).unwrap();
+        assert_eq!(w[0], w[1]);
+        assert!((w[0].r - t).abs() < 1e-6 && (w[0].l + t).abs() < 1e-6 && (w[0].u - t).abs() < 1e-6 && (w[0].d + t).abs() < 1e-6);
+        // Back through the engine's own derivation: the horizontal lands on the forced value, no shift.
+        let p = to_engine(&w[0]);
+        assert!((p.aspect - 1.0).abs() < 1e-6 && (p.vfov_deg - 104.0).abs() < 1e-4);
+        assert!(p.shift_x.abs() < 1e-6 && p.shift_y.abs() < 1e-6);
+        // A 2:1 render aspect: the horizontal stays the forced one, the vertical follows it.
+        let w = symmetric_windows(104.0, 2.0).unwrap();
+        let p = to_engine(&w[0]);
+        assert!((p.aspect - 2.0).abs() < 1e-6);
+        let h = 2.0 * atan(tan(p.vfov_deg * (3.14159265358979 / 180.0) * 0.5) * 2.0) / (3.14159265358979 / 180.0);
+        assert!((h - 104.0).abs() < 1e-3, "derived H={h}");
+        // No force, or one outside the usable range: no windows.
+        assert!(symmetric_windows(0.0, 1.0).is_none());
+        assert!(symmetric_windows(1.0, 1.0).is_none());
+        assert!(symmetric_windows(170.0, 1.0).is_none());
     }
     /// tools/motion_latency_tests/prediction.cpp, case for case.
     #[test]

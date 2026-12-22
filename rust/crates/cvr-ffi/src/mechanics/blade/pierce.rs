@@ -1162,6 +1162,9 @@ struct ActivePierce {
     // Throttle behind-exit wall/double-skewer PhysX probes (avoid per-frame 896-query flood when skewered)
     last_behind_probe_at: f64,
     last_behind_probe_depth: f32,
+    // R28.10 low-posture protection (`world_combat.reds`, `katana_penetration.lua`)
+    low_posture: bool,
+    posture_refreshed_at: f64,
 }
 
 /// Real CP2077 `MeleeProjectile` (thrown knife/tanto/axe) dynamically anchored to the struck NPC bone
@@ -1241,9 +1244,9 @@ struct PierceManager {
     deflect_until: [f64; 2],
     prev_base: [Option<[f32; 3]>; 2],
     prev_tip: [Option<[f32; 3]>; 2],
-    nearby_npcs: Vec<(u64, WeakHandle)>,
+    nearby_npcs: Vec<(u64, WeakHandle, WeakHandle)>,
     nearby_refreshed_at: f64,
-    recent_npcs: Vec<(u64, WeakHandle)>,
+    recent_npcs: Vec<(u64, WeakHandle, WeakHandle)>,
     lodged_thrown: Vec<LodgedThrownBlade>,
     lodged_handheld: [Option<LodgedHandheld>; 2],
     cached_weapon_eid: u64,
@@ -1917,17 +1920,22 @@ struct PhysxNpcContact {
     depth: f32,
 }
 
-/// Refresh cached nearby `NPCPuppet` handles (~8 Hz) via native `TargetingSystem` (ZERO raycasts!),
-/// merged with up to 4 recently-pierced NPCs so freshly-fallen bodies can still be pierced honestly.
-fn collect_nearby_npcs(player: &Handle, now: f64) -> Vec<(u64, Handle)> {
+/// Refresh cached nearby `NPCPuppet` + `HitRepresentation` handles (~8 Hz) via native `TargetingSystem` (ZERO raycasts!),
+/// merged with up to 4 recently-pierced NPCs so freshly-fallen bodies can still be pierced honestly with zero per-frame `FindComponentByName`.
+fn collect_nearby_npcs(player: &Handle, now: f64) -> Vec<(u64, Handle, Handle)> {
     let need_refresh = with_mgr(|m| (now - m.nearby_refreshed_at) >= NEARBY_NPC_REFRESH_SECS);
     if need_refresh {
-        let fresh: Vec<(u64, WeakHandle)> = crate::mechanics::melee::npcs(player, 2.6)
+        let hitrep_name = CName::hashed("HitRepresentation").0;
+        let fresh: Vec<(u64, WeakHandle, WeakHandle)> = crate::mechanics::melee::npcs(player, 2.6)
             .into_iter()
             .filter(|e| r::is_a(e, "NPCPuppet"))
             .filter_map(|e| {
                 let tid = crate::mechanics::melee::entity_id(&e);
-                (tid != 0).then(|| (tid, WeakHandle::from_handle(&e)))
+                if tid == 0 {
+                    return None;
+                }
+                let hr = rt::obj(&e, "FindComponentByName", &[A::Name(hitrep_name)]);
+                (!hr.is_null()).then(|| (tid, WeakHandle::from_handle(&e), WeakHandle::from_handle(&hr)))
             })
             .collect();
         with_mgr(|m| {
@@ -1936,15 +1944,16 @@ fn collect_nearby_npcs(player: &Handle, now: f64) -> Vec<(u64, Handle)> {
         });
     }
     let player_eid = crate::mechanics::melee::entity_id(player);
-    let mut out: Vec<(u64, Handle)> = Vec::new();
+    let mut out: Vec<(u64, Handle, Handle)> = Vec::new();
     with_mgr(|m| {
-        for (tid, wh) in m.nearby_npcs.iter().chain(m.recent_npcs.iter()) {
-            if *tid == 0 || *tid == player_eid || out.iter().any(|(x, _)| x == tid) {
+        for (tid, wh, hwh) in m.nearby_npcs.iter().chain(m.recent_npcs.iter()) {
+            if *tid == 0 || *tid == player_eid || out.iter().any(|(x, _, _)| x == tid) {
                 continue;
             }
             let h = wh.lock();
-            if !h.is_null() {
-                out.push((*tid, h));
+            let hr = hwh.lock();
+            if !h.is_null() && !hr.is_null() {
+                out.push((*tid, h, hr));
             }
         }
     });
@@ -1972,7 +1981,7 @@ fn probe_npc_physx_hit(
     let tip_step = len3(sub3(tip, prev_tip));
     let mut best: Option<PhysxNpcContact> = None;
 
-    for (tid, npc) in candidates {
+    for (tid, npc, hit_rep) in candidates {
         if crate::mechanics::vr_perks::is_execution_target(tid) {
             continue;
         }
@@ -1986,21 +1995,14 @@ fn probe_npc_physx_hit(
         if dx * dx + dy * dy > 1.85 * 1.85 || tip[2] < np[2] - 0.20 || tip[2] > np[2] + 2.20 {
             continue;
         }
-        let hit_rep = rt::obj(&npc, "FindComponentByName", &[A::Name(CName::hashed("HitRepresentation").0)]);
-        if hit_rep.is_null() {
-            continue;
-        }
 
         // Narrowphase A: Direct native PhysX `PxGeometryQuery::computePenetration` of the exact thin blade tip
         // capsule (`r = 6 mm`, zero length inflation) against every real skeletal HitRepresentation shape!
+        // Pure-native geometric test runs FIRST; REDscript `IsProtectionLayer` is called ONLY on actual intersections.
         let mut npc_best: Option<PhysxNpcContact> = None;
         bn::visit_shapes(hit_rep.instance, |c| {
             let slot = c.binding();
             if slot == 0 {
-                return false;
-            }
-            let ud = c.user_data_handle();
-            if !ud.is_null() && super::sb("HitShapeUserDataBase", "IsProtectionLayer", &[A::H(&ud)]) {
                 return false;
             }
             let Some(xf) = bn::slot_frame(hit_rep.instance, slot) else {
@@ -2058,6 +2060,10 @@ fn probe_npc_physx_hit(
 
             if let Some((normal, depth, contact_pos)) = hit_res {
                 if npc_best.as_ref().is_none_or(|prev| depth > prev.depth) {
+                    let ud = c.user_data_handle();
+                    if !ud.is_null() && super::sb("HitShapeUserDataBase", "IsProtectionLayer", &[A::H(&ud)]) {
+                        return false;
+                    }
                     let sname = CName(c.name()).text();
                     let zone = BodyZone::from_name_or_z(Some(&sname), contact_pos[2] - np[2]);
                     let mhash = bn::shape_material(hit_rep.instance, &c);
@@ -2152,6 +2158,10 @@ fn probe_entry_on_side(
     now: f64,
 ) {
     let blade_len = len3(sub3(tip, base)).clamp(0.14, 1.35);
+    // Stationary blade fast-exit: skip skeletal PhysX scans when holding a blade still without active pressure.
+    if tip_spd < 0.04 && with_mgr(|m| m.pressure[side].is_none()) {
+        return;
+    }
     let tip_span = if arch == BladeArchetype::Axe {
         0.16f32.min(blade_len)
     } else {
@@ -2171,7 +2181,9 @@ fn probe_entry_on_side(
     // 2. If NO NPC was touched, test native PhysX static world geometry (`physhands::near`) for deliberate perpendicular thrusts!
     let Some(hit) = npc_hit else {
         with_mgr(|m| m.pressure[side] = None);
-        if axial_spd >= 2.2 {
+        let mantis_climbing = arch == BladeArchetype::Mantis
+            && (grip_analog(side) >= 0.45 || crate::mechanics::blade_protocol::traversal::is_active());
+        if axial_spd >= 2.2 && !mantis_climbing {
             if let Some(wh) = px_near::query_static_world_capsule(tip_back, tip, BLADE_PHYSX_RADIUS_M) {
                 let perp = dot3(blade_fwd, [-wh.normal[0], -wh.normal[1], -wh.normal[2]]);
                 if wh.depth >= 0.012
@@ -2372,9 +2384,14 @@ fn begin_pierce(
     let hand_w = if snap.hand_valid[side] { snap.hand_world_pos[side] } else { v3_add(entry_snap, v3_mul(fwd, -blade_len * 0.5)) };
 
     // Living-NPC pinning stack: halt running/charging NPCs + zero-root-motion Twitch at natural 1.0x speed!
+    // R28.10 low-posture protection: kneeling/crouched/wounded/workspot NPCs stay in-place (skip standing pin & spine bend).
+    let low_posture = !is_dead && crate::mechanics::blade_protocol::posture::is_low_posture(npc);
     let mut pinned_living = false;
-    if !is_dead {
-        apply_living_npc_pin(player, npc, final_zone, !from_confirmed_hit);
+    if low_posture {
+        crate::mechanics::blade_protocol::posture::hold_posture(tid, 3.0);
+    } else if !is_dead {
+        let suppress_dup_twitch = from_confirmed_hit || crate::mechanics::melee::has_recent_attack_for(tid, now, 0.16);
+        apply_living_npc_pin(player, npc, final_zone, !suppress_dup_twitch);
         pinned_living = true;
     }
 
@@ -2467,17 +2484,20 @@ fn begin_pierce(
         static_pinned_dir_bone: None,
         last_behind_probe_at: -10.0,
         last_behind_probe_depth: init_clamped,
+        low_posture,
+        posture_refreshed_at: now,
     };
 
     with_mgr(|m| {
+        let hr_wh = ap.slots_comp.clone();
         m.active[side] = Some(ap);
         m.pressure[side] = None;
         if tid != 0 {
-            m.recent_npcs.retain(|(id, _)| *id != tid);
+            m.recent_npcs.retain(|(id, _, _)| *id != tid);
             if m.recent_npcs.len() >= 4 {
                 m.recent_npcs.remove(0);
             }
-            m.recent_npcs.push((tid, WeakHandle::from_handle(npc)));
+            m.recent_npcs.push((tid, WeakHandle::from_handle(npc), hr_wh));
         }
         m.total_pierces += 1;
         if from_pressure {
@@ -2491,7 +2511,7 @@ fn begin_pierce(
             arch, final_zone, !is_dead
         );
     });
-    cvr_host::log!(
+    cvr_host::vlog!(
         "[pierce] ENTER arch={:?} zone={:?} armor={:?} mat='{}' 2h={two_handed} side={side} tid={tid:#x} depth={init_depth:.3}m chord={chord_thickness:.2}m exact_cap=true r={capsule_radius:.2}m living={}\n",
         arch, final_zone, armor_gate.tier, chord_info.material_lower, !is_dead
     );
@@ -2609,6 +2629,8 @@ fn begin_world_stick(
         static_pinned_dir_bone: None,
         last_behind_probe_at: -10.0,
         last_behind_probe_depth: 0.035,
+        low_posture: false,
+        posture_refreshed_at: now,
     };
     with_mgr(|m| {
         m.active[side] = Some(ap);
@@ -2675,7 +2697,7 @@ fn tick_active_side(player: &Handle, snap: &HandWorldSnapshot, side: usize, acti
             m.total_ragdoll_handoffs += 1;
             m.last_event = format!("ragdoll_handoff zone={:?} depth={:.2}m", ap.zone, ap.depth);
         });
-        cvr_host::log!(
+        cvr_host::vlog!(
             "[pierce] RAGDOLL_HANDOFF zone={:?} tid={:#x} depth={:.2}m (blade stays seated on bone rail)\n",
             ap.zone, ap.npc_eid, ap.depth
         );
@@ -2795,18 +2817,22 @@ fn tick_active_side(player: &Handle, snap: &HandWorldSnapshot, side: usize, acti
         // 2. Live Stab -> 2D Slice Channel Promotion & Progressive Partial Severing (`CuttingPartiallySever`)!
         // When BOTH blades impale the same enemy (`other_same_npc_now`), hold Stab rails locked for clean
         // Dual-Mantis Vertical Torso Lift & `DUAL_SCISSOR_RIP` instead of sliding off into 1-hand Slice!
+        // Blade Protocol 0.9.33 (`blade_constraint.hpp:358`): require outward hand lateral motion matching
+        // `edge_offset` sign (`edge_offset * edge_speed > 0`) so stationary-hand NPC recoil never false-promotes.
         if !is_world_stick && !other_same_npc_now && ap.mode == PierceMode::Stab && (now - ap.entered_at) >= 0.16 && ap.depth >= 0.04 {
             let promote_dist = (ap.profile.slice_rip_dist * 0.62).max(0.08);
             let promote_spd = (ap.profile.slice_rip_speed * 0.80).max(1.15);
-            if (edge_offset.abs() >= promote_dist && edge_speed.abs() >= 0.45)
-                || (edge_speed.abs() >= promote_spd && edge_offset.abs() >= 0.04)
+            let outward = edge_offset * edge_speed > 0.0;
+            if outward
+                && ((edge_offset.abs() >= promote_dist && edge_speed.abs() >= 0.45)
+                    || (edge_speed.abs() >= promote_spd && edge_offset.abs() >= 0.04))
             {
                 ap.mode = PierceMode::Slice;
                 with_mgr(|m| m.total_slice_promotions += 1);
                 let weapon = ap.weapon.lock();
                 vfx::emit_slice_trail_vfx(&npc, &weapon, side, ap.zone, entry_world, edge_dir);
                 play_pierce_cue(side, two_handed_now, HapticCue::SliceRasp);
-                cvr_host::log!(
+                cvr_host::vlog!(
                     "[pierce] PROMOTE Stab->Slice zone={:?} tid={:#x} depth={:.2}m edge_off={:.2}m\n",
                     ap.zone, ap.npc_eid, ap.depth, edge_offset
                 );
@@ -2922,7 +2948,7 @@ fn tick_active_side(player: &Handle, snap: &HandWorldSnapshot, side: usize, acti
             play_pierce_cue(side, two_handed_now, HapticCue::HiltStop);
             crate::mechanics::blade_protocol::play_sound(&npc, "w_melee_gore_blood_medium");
             with_mgr(|m| m.total_hilt_stops += 1);
-            cvr_host::log!(
+            cvr_host::vlog!(
                 "[pierce] HILT_STOP arch={:?} zone={:?} tid={:#x} depth={:.2}m\n",
                 ap.profile.archetype, ap.zone, ap.npc_eid, ap.depth
             );
@@ -2948,7 +2974,7 @@ fn tick_active_side(player: &Handle, snap: &HandWorldSnapshot, side: usize, acti
                 m.total_withdrawals += 1;
                 m.last_event = format!("went_through zone={:?} depth={:.2}m", ap.zone, ap.depth);
             });
-            cvr_host::log!(
+            cvr_host::vlog!(
                 "[pierce] WENT_THROUGH zone={:?} tid={:#x} depth={:.2}m chord={:.2}m vel={axial_vel:.2}m/s\n",
                 ap.zone, ap.npc_eid, ap.depth, ap.chord_thickness
             );
@@ -2985,7 +3011,7 @@ fn tick_active_side(player: &Handle, snap: &HandWorldSnapshot, side: usize, acti
                 m.total_twist_drills += 1;
                 m.last_event = format!("twist_wound zone={:?} deg={:.0}", ap.zone, twist_rad.to_degrees().abs());
             });
-            cvr_host::log!(
+            cvr_host::vlog!(
                 "[pierce] TWIST_WOUND arch={:?} zone={:?} tid={:#x} depth={:.2}m twist={:.0}deg\n",
                 ap.profile.archetype, ap.zone, ap.npc_eid, ap.depth, twist_rad.to_degrees()
             );
@@ -3011,7 +3037,7 @@ fn tick_active_side(player: &Handle, snap: &HandWorldSnapshot, side: usize, acti
             m.total_arm_disarms += 1;
             m.last_event = format!("arm_disarm zone={:?} depth={:.2}m", ap.zone, ap.depth);
         });
-        cvr_host::log!(
+        cvr_host::vlog!(
             "[pierce] ARM_DISARM zone={:?} tid={:#x} depth={:.2}m (WeaponMalfunction + Wounded)\n",
             ap.zone, ap.npc_eid, ap.depth
         );
@@ -3134,7 +3160,7 @@ fn tick_active_side(player: &Handle, snap: &HandWorldSnapshot, side: usize, acti
             });
             vfx::emit_pierce_deep_vfx(&npc, ap.zone, entry_world);
             play_pierce_cue(0, true, HapticCue::DualImpale);
-            cvr_host::log!(
+            cvr_host::vlog!(
                 "[pierce] DUAL_IMPALE zone={:?} tid={:#x} living={} init_z={init_z:.2}m\n",
                 ap.zone, ap.npc_eid, !is_dead
             );
@@ -3143,8 +3169,17 @@ fn tick_active_side(player: &Handle, snap: &HandWorldSnapshot, side: usize, acti
         // If both hands impale the exact same `npc_grip_part` (e.g., dual Mantis in Chest),
         // side 1 owns the combined spine bend (with dynamic dual-hand vertical torso lift!) while side 0 yields cleanly
         // so the two slots never overwrite each other's `Spine..Spine2` chain!
+        // R28.10 low-posture hold refresh every 0.40 s; skip spine bend so kneeling/seated NPCs never wrench upright.
+        if ap.low_posture {
+            if is_dead {
+                crate::mechanics::blade_protocol::posture::skip_death_anim_if_low_posture(&npc);
+            } else if (now - ap.posture_refreshed_at) >= 0.40 {
+                ap.posture_refreshed_at = now;
+                crate::mechanics::blade_protocol::posture::hold_posture(ap.npc_eid, 2.5);
+            }
+        }
         let yield_shared_part = other_same_npc && other_same_part && side == 0;
-        if is_dead || yield_shared_part {
+        if is_dead || yield_shared_part || ap.low_posture {
             if ap.npc_grip_owned {
                 release_npc_grip(&ap);
                 ap.npc_grip_owned = false;
@@ -3325,7 +3360,14 @@ fn finish_pierce(
     let dead_now = !is_world_stick && !npc.is_null() && r::b(npc, "IsDead", &[]);
     if !is_world_stick && !npc.is_null() {
         let still_alive = !dead_now;
-        if still_alive && (withdrawn || rip_out) && ap.max_depth >= 0.05 {
+        if ap.low_posture {
+            if dead_now {
+                crate::mechanics::blade_protocol::posture::skip_death_anim_if_low_posture(npc);
+            } else {
+                crate::mechanics::blade_protocol::posture::hold_posture(ap.npc_eid, 0.90);
+            }
+        }
+        if still_alive && !ap.low_posture && (withdrawn || rip_out) && ap.max_depth >= 0.05 {
             // Leg-Impale Knee-Buckle Destabilize (cripple status only — ZERO extra HP damage!).
             if should_destabilize_leg(ap.zone, ap.max_depth, true, ap.armor_gate.tier) {
                 let crip_id = red4ext_abi::tweakdbid::from_name("BaseStatusEffect.Crippled");
@@ -3339,7 +3381,7 @@ fn finish_pierce(
                     2,
                 );
                 with_mgr(|m| m.total_leg_destabilizes += 1);
-                cvr_host::log!(
+                cvr_host::vlog!(
                     "[pierce] LEG_DESTABILIZE zone={:?} tid={:#x} max_depth={:.2}m\n",
                     ap.zone, ap.npc_eid, ap.max_depth
                 );
@@ -3370,7 +3412,7 @@ fn finish_pierce(
             ap.zone, ap.max_depth, ap.deep_fired, ap.skewer_fired
         );
     });
-    cvr_host::log!(
+    cvr_host::vlog!(
         "[pierce] EXIT reason={reason} zone={:?} tid={:#x} max_depth={:.3}m deep={} skewer={} dead={dead_now}\n",
         ap.zone, ap.npc_eid, ap.max_depth, ap.deep_fired, ap.skewer_fired
     );
@@ -3499,7 +3541,7 @@ fn pull_lodged_thrown(
             format!("thrown_pull_out zone={:?} tid={:#x} side={pull_side}", entry.zone, entry.npc_eid)
         };
     });
-    cvr_host::log!(
+    cvr_host::vlog!(
         "[pierce] THROWN_PULL_OUT world={} zone={:?} tid={:#x} side={pull_side}\n",
         entry.is_world_stick, entry.zone, entry.npc_eid
     );
@@ -3608,7 +3650,7 @@ fn drop_lodge_active(_player: &Handle, ap: ActivePierce, npc: &Handle, now: f64)
         );
     });
     play_pierce_cue(side, false, HapticCue::DropRelease);
-    cvr_host::log!(
+    cvr_host::vlog!(
         "[pierce] DROP_LODGE arch={:?} world={is_world_stick} zone={:?} side={side} tid={:#x} depth={:.2}m (hands free!)\n",
         arch, zone, npc_eid, depth
     );
@@ -3748,7 +3790,7 @@ fn regrip_lodged_handheld(player: &Handle, lh: LodgedHandheld, snap: &HandWorldS
         );
     });
     play_pierce_cue(side, is_two_hand_katana(arch), HapticCue::ArmorCrunch);
-    cvr_host::log!(
+    cvr_host::vlog!(
         "[pierce] DROP_REGRIP_RESUME arch={:?} world={is_world} wall_susp={is_wall_susp} zone={:?} side={side} tid={:#x} depth={:.2}m\n",
         arch, zone, npc_eid, depth
     );
@@ -3800,7 +3842,7 @@ fn reclaim_lodged_handheld(player: &Handle, lh: LodgedHandheld, pulled_physicall
         m.total_drop_reclaims += 1;
         m.last_event = format!("drop_reclaim reason={reason} arch={:?} zone={:?}", lh.arch, lh.zone);
     });
-    cvr_host::log!(
+    cvr_host::vlog!(
         "[pierce] DROP_RECLAIM reason={reason} arch={:?} zone={:?} side={} tid={:#x}\n",
         lh.arch, lh.zone, lh.side, lh.npc_eid
     );
@@ -3929,7 +3971,7 @@ fn try_behind_exit_probe(
     if ap.skewered_second_eid == 0 {
         let probe_start = v3_add(exit_world, v3_mul(dir, 0.03));
         let mut best2: Option<(f32, u64, Handle, HitRepChord)> = None;
-        for (tid2, npc2) in collect_nearby_npcs(player, now) {
+        for (tid2, npc2, _hr2) in collect_nearby_npcs(player, now) {
             if tid2 == ap.npc_eid {
                 continue;
             }
@@ -3972,7 +4014,7 @@ fn try_behind_exit_probe(
                 m.total_double_skewers += 1;
                 m.last_event = format!("double_skewer zone2={:?} dist={dist2:.2}m", ch2.zone);
             });
-            cvr_host::log!(
+            cvr_host::vlog!(
                 "[pierce] DOUBLE_SKEWER primary={:#x} secondary={tid2:#x} zone2={:?} dist={dist2:.2}m\n",
                 ap.npc_eid, ch2.zone
             );
@@ -3998,7 +4040,7 @@ fn try_behind_exit_probe(
                     m.total_wall_pins += 1;
                     m.last_event = format!("wall_pin zone={:?} wall_dist={wall_dist:.2}m cap={:.2}m", ap.zone, ap.wall_pin_max_depth);
                 });
-                cvr_host::log!(
+                cvr_host::vlog!(
                     "[pierce] WALL_PIN zone={:?} tid={:#x} wall_dist={wall_dist:.2}m cap={:.2}m physx_kind={}\n",
                     ap.zone, ap.npc_eid, ap.wall_pin_max_depth, wh.shape_kind
                 );
@@ -4158,7 +4200,7 @@ fn try_armor_deflect(
     if ok {
         vfx::emit_armor_deflect_vfx(player, pos, normal, gate.tier == TargetArmorTier::Impenetrable);
         play_pierce_cue(side, two_handed, HapticCue::ArmorDeflect);
-        cvr_host::log!(
+        cvr_host::vlog!(
             "[pierce] ARMOR_DEFLECT tier={:?} side={side} spd={speed:.2}m/s req={:.2}m/s\n",
             gate.tier, gate.min_speed
         );
@@ -4220,10 +4262,6 @@ fn measure_hitrep_chord_range(
         if slot == 0 {
             return false;
         }
-        let ud = c.user_data_handle();
-        if !ud.is_null() && super::sb("HitShapeUserDataBase", "IsProtectionLayer", &[A::H(&ud)]) {
-            return false;
-        }
         let Some(xf) = bn::slot_frame(hit_rep.instance, slot) else {
             return false;
         };
@@ -4253,6 +4291,10 @@ fn measure_hitrep_chord_range(
 
         if let Some((t0, t1)) = interval {
             if t1 >= min_t_exit && t0 <= max_t_enter {
+                let ud = c.user_data_handle();
+                if !ud.is_null() && super::sb("HitShapeUserDataBase", "IsProtectionLayer", &[A::H(&ud)]) {
+                    return false;
+                }
                 matched_any = true;
                 if t0 < t_enter_all {
                     t_enter_all = t0;

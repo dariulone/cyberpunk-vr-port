@@ -192,6 +192,12 @@ fn read_blade_traversal(now: u64) -> Option<BladeTraversal> {
     (g.expires_us != 0 && now <= g.expires_us).then_some(*g)
 }
 
+/// True while Blade Protocol wall climbing / sliding / traversal owns the player capsule velocity
+/// (used by `physhands` to suppress colliding `body_push` / `climb_on` / `blade_edge_target`).
+pub fn blade_traversal_active() -> bool {
+    super::climb_traversal::is_cct_owned() || read_blade_traversal(now_us()).is_some()
+}
+
 struct State {
     motion: Movement,
     water_mode: bool,
@@ -502,22 +508,15 @@ pub unsafe extern "C" fn cvr_roomscale_move(backend: *mut c_void, displacement: 
     let mut swim_state = 0i32;
     let steer = native_ok && before.enabled && cvr_cpp_swimming_read_steering(&mut swim_direction, &mut swim_state);
     let mut redirected = if steer { cvr_body::swim::redirect(native, swim_direction, yaw) } else { native };
-    // THE HANDS PUSH THE BODY (physhands' body_push): a hand held off by a wall it is pushed into sends the player away
-    // from it, as a stick's move would (not the headset's share: the ledger keeps the head where it is)
+    // THE HANDS PUSH THE BODY (physhands' body_push) / Blade Protocol traversal:
+    // While Blade Protocol traversal owns wall climbing/sliding/mantle/launch/air-dive, skip physhands body_push
+    // and body_pull completely so wall collision pushback never stacks on top of blade anchors.
+    let mut effective_dt = dt;
     if allowed && !water_mode {
-        if let Some(push) = super::physhands::api::body_push().filter(|p| (p[0] + p[1]).is_finite()) {
-            redirected[0] += push[0] * dt;
-            redirected[1] += push[1] * dt;
-        }
-        // ...and the hands that hold on pull it after them, up as well (body_pull: climbing onto a railing, up out of a
-        // crouch); holding on, the hands carry the body: the game's own fall is left out
-        if let Some(pull) = super::physhands::api::body_pull().filter(|p| (p[0] + p[1] + p[2]).is_finite()) {
-            redirected[0] += pull[0] * dt;
-            redirected[1] += pull[1] * dt;
-            redirected[2] = pull[2] * dt;
-        }
-        // Native Blade Protocol traversal (wall cling/climb/slide/wallrun/mantle/wall-jump/air-dive).
-        if let Some(tr) = read_blade_traversal(now_us()) {
+        if let Some((bp_disp, bp_dt)) = super::climb_traversal::step_cct(before.position, before.velocity, native, dt) {
+            redirected = bp_disp;
+            effective_dt = bp_dt;
+        } else if let Some(tr) = read_blade_traversal(now_us()) {
             if tr.override_xy {
                 redirected[0] = tr.vel[0] * dt;
                 redirected[1] = tr.vel[1] * dt;
@@ -530,6 +529,18 @@ pub unsafe extern "C" fn cvr_roomscale_move(backend: *mut c_void, displacement: 
             } else {
                 redirected[2] += tr.vel[2] * dt;
             }
+        } else {
+            if let Some(push) = super::physhands::api::body_push().filter(|p| (p[0] + p[1]).is_finite()) {
+                redirected[0] += push[0] * dt;
+                redirected[1] += push[1] * dt;
+            }
+            // ...and the hands that hold on pull it after them, up as well (body_pull: climbing onto a railing, up out of a
+            // crouch); holding on, the hands carry the body: the game's own fall is left out
+            if let Some(pull) = super::physhands::api::body_pull().filter(|p| (p[0] + p[1] + p[2]).is_finite()) {
+                redirected[0] += pull[0] * dt;
+                redirected[1] += pull[1] * dt;
+                redirected[2] = pull[2] * dt;
+            }
         }
     }
     let added = [
@@ -541,7 +552,7 @@ pub unsafe extern "C" fn cvr_roomscale_move(backend: *mut c_void, displacement: 
     if diagnostics() {
         CyberpunkVR_SwimmingRedirect = [redirected[0] - native[0], redirected[1] - native[1], redirected[2] - native[2]];
     }
-    let result = original(backend, combined.as_mut_ptr(), dt);
+    let result = original(backend, combined.as_mut_ptr(), effective_dt);
     // Not under full-body tracking: there the trackers place the body, and a lead estimated from the capsule's
     // velocity kept growing on open floor -- the body trailed the head and slid after it.
     let head_leads = CyberpunkVR_HeadLeadsCapsule != 0 && !cvr_cpp_vrik_fbt_body_active();
@@ -831,6 +842,7 @@ pub unsafe extern "C" fn cvr_roomscale_set_player(player: usize) {
     }
     // A previous puppet can keep animating after a player replacement; its camera counters still advance.
     cvr_cpp_camera_player_changed();
+    super::climb_traversal::reset_all();
     MOVEMENT.store(0, Ordering::Release);
     let mut s = state();
     s.motion.reset();

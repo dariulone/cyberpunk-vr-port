@@ -595,6 +595,62 @@ pub(super) fn quest(hash: f64) -> Option<Quest> {
     }
     Some(out)
 }
+/// Live hashes of `JournalManager.GetTrackedEntry()` and all of its ancestors (sub-objective ->
+/// objective -> phase -> quest) so both quest rows and objective rows reflect tracking changes on
+/// the same frame without waiting for background jobs.
+pub(super) fn tracked_ancestor_hashes(jm: &Handle) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    if jm.is_null() {
+        return out;
+    }
+    let mut cur = o(jm, "GetTrackedEntry", &[]);
+    for _ in 0..8 {
+        if cur.is_null() {
+            break;
+        }
+        out.insert(fmt_g(n(jm, "GetEntryHash", &[A::H(&cur)])));
+        cur = o(jm, "GetParentEntry", &[A::H(&cur)]);
+    }
+    out
+}
+pub(super) fn is_tracked_or_ancestor(jm: &Handle, target_hash: f64) -> bool {
+    if jm.is_null() {
+        return false;
+    }
+    let mut cur = o(jm, "GetTrackedEntry", &[]);
+    for _ in 0..8 {
+        if cur.is_null() {
+            return false;
+        }
+        if n(jm, "GetEntryHash", &[A::H(&cur)]) == target_hash {
+            return true;
+        }
+        cur = o(jm, "GetParentEntry", &[A::H(&cur)]);
+    }
+    false
+}
+pub(super) fn untrack() -> bool {
+    let jm = jm();
+    if jm.is_null() {
+        return false;
+    }
+    rt::call(&jm, "UntrackEntry", &[]).is_some()
+}
+pub(super) fn toggle_track(hash: f64) -> bool {
+    let jm = jm();
+    if jm.is_null() {
+        return false;
+    }
+    if is_tracked_or_ancestor(&jm, hash) {
+        return rt::call(&jm, "UntrackEntry", &[]).is_some();
+    }
+    let e = o(&jm, "GetEntry", &[hn(hash)]);
+    if e.is_null() || n(&jm, "GetEntryState", &[A::H(&e)]) != ev("gameJournalEntryState", "Active") {
+        return false;
+    }
+    rt::call(&jm, "TrackEntry", &[A::H(&e)]).is_some()
+}
+#[allow(dead_code)]
 pub(super) fn track(hash: f64) -> bool {
     let jm = jm();
     let e = o(&jm, "GetEntry", &[hn(hash)]);

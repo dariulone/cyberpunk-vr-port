@@ -725,6 +725,13 @@ pub fn note_main_prepared(view: usize) {
     // SAFETY: two counters.
     unsafe { bump(rt.debug_frames.add(on as usize)) };
     MAIN_PREPARED.store(PRESENTS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    // Latch one coherent OpenXR eye-gaze stereo pair at the start of world frame preparation;
+    // clear the latch on 1-eye flat menus/loading so consumers never read stale world gaze.
+    if on != 0 {
+        crate::eye_gaze::latch_frame();
+    } else {
+        crate::eye_gaze::clear_frame_latch();
+    }
     if RENDERING.swap(on, Ordering::Relaxed) != on {
         if on != 0 {
             log!("[engine-stereo] the engine renders both eyes (feature 98 on)\n");

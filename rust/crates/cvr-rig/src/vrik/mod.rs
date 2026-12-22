@@ -38,6 +38,7 @@ pub mod camera_link;
 pub mod camera_math;
 pub mod camera_pitch;
 pub mod camera_sites;
+pub mod climb_traversal;
 pub mod reach_dev;
 pub mod entity_attach;
 pub mod env;
@@ -62,6 +63,8 @@ pub mod left_handed_animation;
 pub mod live_reads;
 pub mod locate_camera;
 pub mod lod_fov;
+pub mod mantis_playback;
+pub mod mantis_tracks;
 pub mod melee_slot_lock;
 pub mod menu_mode;
 pub mod menu_source;
@@ -115,6 +118,7 @@ pub mod state;
 pub mod state_globals;
 pub mod steer_curve;
 pub mod story_attention;
+pub mod sword_pair;
 pub mod surveillance_body;
 pub mod swimming_input;
 pub mod two_hand;
@@ -200,4 +204,37 @@ pub fn add3(a: &V3, b: &V3) -> V3 {
 pub fn project_perp(v: &V3, axis: &V3) -> V3 {
     let d = v[0] * axis[0] + v[1] * axis[1] + v[2] * axis[2];
     [v[0] - axis[0] * d, v[1] - axis[1] * d, v[2] - axis[2] * d]
+}
+
+/// Read the current VRIK body world frame (`position`, `rotation`, `tracking_yaw`).
+pub unsafe fn body_frame_read(pos: &mut [f32; 3], rot: &mut [f32; 4], yaw: &mut f32) -> bool {
+    extern "C" {
+        fn VRIK_ReadCurrentBodyFrame(worldPosition: *mut f32, worldRotation: *mut f32, trackingYaw: *mut f32) -> bool;
+    }
+    VRIK_ReadCurrentBodyFrame(pos.as_mut_ptr(), rot.as_mut_ptr(), yaw as *mut f32)
+}
+
+/// Read a bone's latest model-space position from `g_fkPos` (used by knife wipe & hybrid articulation).
+pub fn fk_bone_model_pos(bone_idx: usize) -> Option<[f32; 3]> {
+    if bone_idx >= MAX_BONES {
+        return None;
+    }
+    // SAFETY: plain read of latest FK bone position published on the main/anim pass.
+    let p = unsafe { env::g_fkPos[bone_idx] };
+    (p[0].is_finite() && p[1].is_finite() && p[2].is_finite()).then_some(p)
+}
+
+/// Read a bone's latest model-space rotation (unit xyzw) from `g_fkRot`.
+pub fn fk_bone_model_rot(bone_idx: usize) -> Option<[f32; 4]> {
+    if bone_idx >= MAX_BONES {
+        return None;
+    }
+    // SAFETY: plain read of latest FK bone rotation published on the main/anim pass.
+    let q = unsafe { env::g_fkRot[bone_idx] };
+    sword_pair::unit_rotation(q)
+}
+
+/// Read a bone's latest model-space `(position, rotation)` from `g_fkPos`/`g_fkRot`.
+pub fn fk_bone_model_pose(bone_idx: usize) -> Option<([f32; 3], [f32; 4])> {
+    Some((fk_bone_model_pos(bone_idx)?, fk_bone_model_rot(bone_idx)?))
 }

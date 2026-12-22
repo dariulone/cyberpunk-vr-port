@@ -898,23 +898,24 @@ fn pause_time(on: bool) {
     let pl = player();
     let eid = if !pl.is_null() { rt::call(&pl, "GetEntityID", &[]) } else { None };
     let invuln = ev("gameGodModeType", "Invulnerable");
+    let tag = cname_registered(c"VRModSettings");
     if on {
         if !ts.is_null() {
-            rt::call(&ts, "SetTimeDilation", &[A::Name(cname("VRModSettings")), A::N(0.0)]);
+            rt::call(&ts, "SetTimeDilation", &[A::Name(tag), A::N(0.0)]);
         }
         if !god.is_null() {
             if let Some(id_val) = eid.as_ref() {
-                rt::call(&god, "AddGodMode", &[A::P(id_val.as_ptr().cast()), A::N(invuln), A::Name(cname("VRModSettings"))]);
+                rt::call(&god, "AddGodMode", &[A::P(id_val.as_ptr().cast()), A::N(invuln), A::Name(tag)]);
             }
         }
         shared_lock().time_paused = true;
     } else {
         if !ts.is_null() {
-            rt::call(&ts, "UnsetTimeDilation", &[A::Name(cname("VRModSettings"))]);
+            rt::call(&ts, "UnsetTimeDilation", &[A::Name(tag)]);
         }
         if !god.is_null() {
             if let Some(id_val) = eid.as_ref() {
-                rt::call(&god, "RemoveGodMode", &[A::P(id_val.as_ptr().cast()), A::N(invuln), A::Name(cname("VRModSettings"))]);
+                rt::call(&god, "RemoveGodMode", &[A::P(id_val.as_ptr().cast()), A::N(invuln), A::Name(tag)]);
             }
         }
         shared_lock().time_paused = false;
@@ -3162,12 +3163,12 @@ pub(super) fn draw(m: &mut Menu, layer: &Handle, _frame_pose: Option<(V3, V3, V3
         ("rt", loc::tr("Палец / луч: выбрать", "Finger / ray: select")),
         ("vr_grip_l", loc::tr("LB / RB: моды", "LB / RB: mods")),
     ];
-    let hint_w = |s: &str| 42.0 + (s.chars().count() as f64 * 15.5).clamp(120.0, 380.0);
+    let hint_w = |s: &str| 42.0 + (k::display_units(s) as f64 * 15.5).clamp(120.0, 380.0);
     let total_hw: f64 = hint_items.iter().map(|(_, l)| hint_w(l)).sum::<f64>() + 48.0 * (hint_items.len() - 1) as f64;
     let mut hx = ((WW - total_hw) * 0.5).max(80.0);
     for (part, label) in &hint_items {
         hud_icon(&panel, part, hx, BAR_Y + 2.0, 36.0, k::CYAN);
-        let lw = (label.chars().count() as f64 * 15.5).clamp(120.0, 380.0);
+        let lw = (k::display_units(label) as f64 * 15.5).clamp(120.0, 380.0);
         k::text(&panel, hx + 44.0, BAR_Y + 2.0, lw, 36.0, label, 26.0, k::TEXT, "left", false);
         hx += 44.0 + lw + 48.0;
     }

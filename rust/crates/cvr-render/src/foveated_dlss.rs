@@ -601,6 +601,21 @@ static SLOT_INSTALLED: [AtomicBool; MAX_MODULES] = [const { AtomicBool::new(fals
 static SLOT_ATTEMPT: [AtomicU32; MAX_MODULES] = [const { AtomicU32::new(0) }; MAX_MODULES];
 static ORIGINAL_CREATE: [AtomicUsize; MAX_MODULES] = [const { AtomicUsize::new(0) }; MAX_MODULES];
 static ORIGINAL_RELEASE: [AtomicUsize; MAX_MODULES] = [const { AtomicUsize::new(0) }; MAX_MODULES];
+/// NGX's own `NVSDK_NGX_D3D12_ReleaseFeature` export per slot: deferred release pins and verifies this PE
+/// export rather than the MinHook/far_hook trampoline (which lives in `VirtualAlloc` memory outside any DLL,
+/// causing `GetModuleHandleExW(FROM_ADDRESS)` to always fail and leak retired private features, #552).
+static RELEASE_EXPORT: [AtomicUsize; MAX_MODULES] = [const { AtomicUsize::new(0) }; MAX_MODULES];
+fn release_module_address(release: usize) -> usize {
+    for s in 0..MAX_MODULES {
+        if release != 0 && ORIGINAL_RELEASE[s].load(SeqCst) == release {
+            let export = RELEASE_EXPORT[s].load(SeqCst);
+            if export != 0 {
+                return export;
+            }
+        }
+    }
+    release
+}
 /// Serializes all `NVSDK_NGX_D3D12_{Create,Evaluate,Release}Feature` calls across render & Present threads so
 /// `nvngx_dlss.dll` never suffers concurrent heap/handle corruption during fast travel or settings rebuilds (#16).
 /// Lock order is strictly `CORE -> NGX_LOCK` (never acquire `CORE` while holding `NGX_LOCK`).
@@ -1317,6 +1332,7 @@ unsafe fn process(
             if !dims_or_cfg_changed && s.original != handle as usize {
                 s.original = handle as usize;
                 s.first = true;
+                s.gpu.clear_bindings();
             }
             dims_or_cfg_changed
         }
@@ -1778,6 +1794,7 @@ fn install() {
         }
         let orig_create = ORIGINAL_CREATE[slot].load(SeqCst);
         let orig_release = ORIGINAL_RELEASE[slot].load(SeqCst);
+        RELEASE_EXPORT[slot].store(release, SeqCst);
         let release_fn = if orig_release != 0 { orig_release } else { release };
         let names = [
             c"NVSDK_NGX_D3D12_EvaluateFeature",
@@ -2144,21 +2161,18 @@ pub extern "C" fn cvr_foveated_dlss_tick() {
             let _recursion = Recursion::new();
             let _ngx = NGX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             for (release, handle) in ready {
-                use windows_sys::Win32::System::LibraryLoader::{
-                    GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                };
-                let mut module = core::ptr::null_mut();
-                // SAFETY: an address query; the release only while its module is still loaded.
+                use windows::core::s;
+                use windows::Win32::System::LibraryLoader::GetProcAddress;
+                let export = release_module_address(release);
+                // SAFETY: pins the NGX module covering `export` across the release call and verifies the export address still matches.
                 unsafe {
-                    if GetModuleHandleExW(
-                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                            | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                        release as *const u16,
-                        &mut module,
-                    ) != 0
-                    {
-                        core::mem::transmute::<usize, ReleaseFn>(release)(handle as *mut c_void);
+                    if let Some(pinned) = pin_module(export as *mut c_void) {
+                        if GetProcAddress(pinned.0, s!("NVSDK_NGX_D3D12_ReleaseFeature"))
+                            .map_or(0, |f| f as usize)
+                            == export
+                        {
+                            core::mem::transmute::<usize, ReleaseFn>(release)(handle as *mut c_void);
+                        }
                     }
                 }
             }

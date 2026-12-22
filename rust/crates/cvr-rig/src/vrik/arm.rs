@@ -1151,25 +1151,34 @@ pub unsafe extern "C" fn VRIK_ApplyHandStop(side: i32, target: *mut f32, handRot
         }
     }
     g_VRHandRawValid[s] = 1;
+    let raw_t = a3(target);
+    let raw_r = if !handRot.is_null() { a4(handRot) } else { [0.0, 0.0, 0.0, 1.0] };
     let debug = &mut *(&raw mut CyberpunkVR_DebugHandStop[s]);
     // Keep raw tracking and the next physics target live, but never draw a slowed physics body. Explicit
-    // reload/magazine ownership survives non-scanner slow motion; scanner releases all contacts.
-    // Our 6-DOF bone-local blade piercing rail (`blade_pose::apply_hold`) is purely kinematic (driven by
-    // live animated/ragdoll bone transforms with zero PhysX rigidbodies), so it MUST stay active during
-    // Sandevistan, Kerenzikov, Focus, and stealth/finisher time dilation while still clearing in Scanner!
+    // reload/magazine ownership survives non-scanner slow motion; scanner releases ordinary combat contacts
+    // while Blade Protocol WallPin stays active so V stays anchored to a wall while scanning/quickhacking.
+    let mut wall_pinned = false;
     let mut blade_hold_owns = false;
-    if scanner {
-        if super::blade_pose::preserves_combat(s) {
-            super::blade_pose::clear_hold(s, 0);
+    if !claimed {
+        wall_pinned = super::blade_pose::apply_wall_pin(side, target, handRot);
+        if wall_pinned {
+            blade_hold_owns = true;
+        } else if super::sword_pair::apply_handle_grip_stop(side, raw_t, raw_r, target, handRot) {
+            blade_hold_owns = true;
+        } else if scanner {
+            if super::blade_pose::preserves_combat(s) {
+                super::blade_pose::clear_hold(s, 0);
+            }
+        } else {
+            blade_hold_owns = super::blade_pose::apply_hold(side, target, handRot);
         }
-    } else if !claimed {
-        blade_hold_owns = super::blade_pose::apply_hold(side, target, handRot);
     }
     if slow_physics && (scanner || !claimed) {
         g_VRHandStopValid[s] = 0;
         g_VRHandRotLockOn[s] = 0;
         if !handRot.is_null() {
-            super::physhands::pose::note_target(s, &a3(target), &a4(handRot));
+            super::physhands::pose::note_target(s, &raw_t, &raw_r);
+            super::mantis_playback::publish_raw_hand_model(s, raw_t, raw_r, !wall_pinned, super::gestures::now_ms());
         }
         debug[4..7].copy_from_slice(&a3(target));
         debug[3] = 0.0;
@@ -1186,18 +1195,29 @@ pub unsafe extern "C" fn VRIK_ApplyHandStop(side: i32, target: *mut f32, handRot
     if !handRot.is_null() {
         let mut t = a3(target);
         let mut r = a4(handRot);
-        super::physhands::pose::note_target(s, &t, &r);
+        super::physhands::pose::note_target(s, &raw_t, &raw_r);
         let skip_phys = slow_physics
             || blade_hold_owns
+            || super::blade_pose::is_holding_or_releasing(s)
             || super::physhands::in_moving_elevator()
             || (g_isInVehicle && super::wheel_grab::cvr_anim_wheel_blend(s as i32) > 0.0);
         let adjusted = !skip_phys && super::physhands::adjust::adjust(s, &mut t, Some(&mut r));
         // The serial-bound point owns the final wrist even when the ordinary hand readout skips a frame. Raw tracking
         // above still drives PhysX.
         let pinned = !skip_phys && !claimed && super::physhands::blade::apply_blade_attachment(side, &mut t, &r);
+        // Blade Protocol 0.9.33 WipeStop (knife cloth wipe & blade balance palm/fingertip brace):
+        // applied AFTER PhysHands while preserving wall pushback (`climb_bridge.cpp:560-567`).
+        let wiped = !skip_phys && !claimed && !pinned && super::sword_pair::apply_wipe_stop(side, raw_t, &mut t);
+        super::mantis_playback::publish_raw_hand_model(
+            s,
+            raw_t,
+            raw_r,
+            !adjusted && !pinned && !wiped && !blade_hold_owns,
+            super::gestures::now_ms(),
+        );
         put3(target, &t);
         put4(handRot, &r);
-        if adjusted || pinned {
+        if adjusted || pinned || wiped {
             if !(claimed && g_VRHandStopValid[s] != 0) {
                 debug[4..7].copy_from_slice(&t);
                 debug[3] = if g_VRHandStopValid[s] != 0 { 1.0 } else { 0.0 };

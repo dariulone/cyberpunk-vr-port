@@ -34,22 +34,42 @@ use cvr_engine::code::{find_pattern, read, read_bytes, write};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-/// Lock-free 360-degree backflip pitch overlay (radians) set by Blade Protocol wall-backflip traversal.
-/// Composed into the on-foot `head` quaternion in `PatchCamera` so both eyes stay stereo-locked with zero
-/// camera-entity takeover or `FPPCameraComponent` gimbal clamp.
+/// Lock-free 360-degree backflip pitch overlay (radians) + take-off horizontal gaze direction `(fx, fy)`
+/// matching Blade Protocol's `backflip_camera.lua:115-119`: left-multiplies `head` by a rotation around the
+/// horizontal view-right axis `(fy, -fx, 0)` BEFORE HMD composition so both eyes stay stereo-locked with
+/// free HMD head-look and zero gimbal clamp.
 static BACKFLIP_PITCH_RAD: AtomicU32 = AtomicU32::new(0);
+static BACKFLIP_FX: AtomicU32 = AtomicU32::new(0);
+static BACKFLIP_FY: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
 
-/// Sets the native on-foot backflip camera pitch offset in radians (0.0 clears).
-pub fn set_backflip_pitch_rad(rad: f32) {
+/// Sets the native on-foot backflip camera pitch offset (radians) and take-off horizontal forward `(fx, fy)`.
+/// Pass `rad == 0.0` to clear.
+pub fn set_backflip_camera(rad: f32, fx: f32, fy: f32) {
     let clean = if rad.is_finite() { rad } else { 0.0 };
+    let n = (fx * fx + fy * fy).sqrt();
+    if n > 0.1 && fx.is_finite() && fy.is_finite() {
+        BACKFLIP_FX.store((fx / n).to_bits(), Ordering::Relaxed);
+        BACKFLIP_FY.store((fy / n).to_bits(), Ordering::Relaxed);
+    }
     BACKFLIP_PITCH_RAD.store(clean.to_bits(), Ordering::Release);
 }
 
-/// Reads the current native backflip camera pitch offset in radians.
+/// Compatibility helper: sets backflip pitch with default forward axis (0, 1).
+pub fn set_backflip_pitch_rad(rad: f32) {
+    set_backflip_camera(rad, 0.0, 1.0);
+}
+
+/// Reads the current native backflip camera `(angle_rad, fx, fy)`.
 #[inline]
-pub fn backflip_pitch_rad() -> f32 {
+pub fn backflip_camera_state() -> (f32, f32, f32) {
     let rad = f32::from_bits(BACKFLIP_PITCH_RAD.load(Ordering::Acquire));
-    if rad.is_finite() { rad } else { 0.0 }
+    let fx = f32::from_bits(BACKFLIP_FX.load(Ordering::Relaxed));
+    let fy = f32::from_bits(BACKFLIP_FY.load(Ordering::Relaxed));
+    if rad.is_finite() {
+        (rad, if fx.is_finite() { fx } else { 0.0 }, if fy.is_finite() { fy } else { 1.0 })
+    } else {
+        (0.0, 0.0, 1.0)
+    }
 }
 
 #[allow(non_upper_case_globals)]
@@ -1042,12 +1062,15 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         }
                         // XR (x, y, z) -> game (x, -z, y); yaw * pitch * HMD.
                         let mut head = mul_quat([0.0, 0.0, h_sy, h_cy], [g_headingPitchS, 0.0, 0.0, g_headingPitchC]);
-                        // Native 360° wall-backflip pitch overlay (Blade Protocol), strictly on-foot outside vehicles,
-                        // braindance, and Tier 4+ cutscenes so both stereo eyes stay locked without extra camera entities.
-                        let bp_rad = backflip_pitch_rad();
+                        // Native 360° wall-backflip overlay (Blade Protocol `backflip_camera.lua:115-119`):
+                        // rotate around take-off horizontal view-right axis `(fy, -fx, 0)` left-multiplied onto
+                        // `head` BEFORE HMD composition so both stereo eyes stay locked with free HMD look.
+                        let (bp_rad, bp_fx, bp_fy) = backflip_camera_state();
                         if bp_rad.abs() > 1e-4 && !g_isInVehicle && g_bdActive.load(Ordering::Relaxed) == 0 && g_sceneTier.load(Ordering::Relaxed) < 4 {
                             let half = bp_rad * 0.5;
-                            head = mul_quat(head, [sin(half), 0.0, 0.0, cos(half)]);
+                            let s = sin(half);
+                            let turn = [bp_fy * s, -bp_fx * s, 0.0, cos(half)];
+                            head = mul_quat(turn, head);
                         }
                         // A BRAINDANCE / SCENE-GATE CAMERA HAS NO BODY HEADING: the scene camera's own (filtered) aim
                         // is the base, with any room-turn `taken` offset applied in world Z (left-multiplied so pitch

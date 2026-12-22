@@ -11,7 +11,7 @@ constexpr Channel EntryChannel(uint64_t name,bool sniperNest=false){
     if(name==EntryHash("interactions_root"))return Channel::Interaction;
     if(name==EntryHash("hud tank"))return Channel::Basilisk;
     if(name==EntryHash("camera_hud") || name==EntryHash("scanner") ||
-       name==EntryHash("scanner_details"))return Channel::Surveillance;
+       name==EntryHash("scanner_details") || name==EntryHash("quickhacks"))return Channel::Surveillance;
     if(sniperNest && name==EntryHash("briefing_sequence_player"))return Channel::Surveillance;
     // Hit and kill markers: their own head-locked window (free-look cone 0), not the main HUD's cone.
     if(name==EntryHash("hit marker"))return Channel::HitMarker;
@@ -23,7 +23,8 @@ constexpr bool NeedsSeparateWindow(uint64_t name){
            name==EntryHash("Notifications_Journal") || name==EntryHash("hud tank") ||
            name==EntryHash("q304_dossier") || name==EntryHash("q304_imprint_active_indicator") ||
            name==EntryHash("briefing_sequence_player") || name==EntryHash("scanner_details") ||
-           name==EntryHash("camera_hud") || name==EntryHash("scanner") || name==EntryHash("hit marker");
+           name==EntryHash("camera_hud") || name==EntryHash("scanner") ||
+           name==EntryHash("quickhacks") || name==EntryHash("hit marker");
 }
 constexpr bool DelayedFollow(Channel c){return c==Channel::Main;}
 }

@@ -216,6 +216,7 @@ fn entry_channel(name: u64, sniper_nest: bool) -> u32 {
     } else if name == entry_hash(b"camera_hud")
         || name == entry_hash(b"scanner")
         || name == entry_hash(b"scanner_details")
+        || name == entry_hash(b"quickhacks")
     {
         SURVEILLANCE
     } else if sniper_nest && name == entry_hash(b"briefing_sequence_player") {
@@ -267,7 +268,7 @@ fn level_up_place(r: Rect, root_w: f32, root_h: f32) -> Rect {
 }
 /// cvr::hud::NeedsSeparateWindow.
 fn needs_separate_window(name: u64) -> bool {
-    const NAMES: [&[u8]; 15] = [
+    const NAMES: [&[u8]; 16] = [
         b"new_phone",
         b"songbird_holocall",
         b"subtitles",
@@ -283,6 +284,7 @@ fn needs_separate_window(name: u64) -> bool {
         b"scanner_details",
         b"camera_hud",
         b"scanner",
+        b"quickhacks",
         b"hit marker",
     ];
     NAMES.iter().any(|n| entry_hash(n) == name)
@@ -1381,7 +1383,8 @@ unsafe fn entries(hud: usize) -> impl Iterator<Item = usize> {
 fn upkeep_roots(s: &mut State, hud: usize, g: &GameState) -> bool {
     let scanner_name = CName::hashed("scanner").0;
     let details_name = CName::hashed("scanner_details").0;
-    let mut scanner_textures: [(usize, [f32; 2]); 2] = [(0, [0.0; 2]); 2];
+    let quickhacks_name = CName::hashed("quickhacks").0;
+    let mut scanner_textures: [(usize, [f32; 2]); 3] = [(0, [0.0; 2]); 3];
     if hud != 0 {
         // SAFETY: the live HUD layer, its entries read under its spawning lock.
         unsafe {
@@ -1392,6 +1395,8 @@ fn upkeep_roots(s: &mut State, hud: usize, g: &GameState) -> bool {
                     0
                 } else if name == details_name {
                     1
+                } else if name == quickhacks_name {
+                    2
                 } else {
                     continue;
                 };
@@ -1424,9 +1429,10 @@ fn upkeep_roots(s: &mut State, hud: usize, g: &GameState) -> bool {
             continue;
         }
         if r.flags & ROOT_GAZE_DOT != 0 {
-            // The persistent dot and braindance HUD live on the native 2D canvas whose unshifted centre is 50%
-            // screen height (`middle_tan`); `CanvasOffset` (`-(tangent_y - middle_tan)/half_tan * H/2`) shifts them
-            // onto the exact unified gaze ray (-9.3 deg / 47.2% on Quest 3) regardless of 3D HUD panel mode.
+            // The persistent dot and braindance HUD live on the native 2D canvas whose `shift_ink_camera`
+            // places the unshifted centre on the optical axis (`(1 + middle/half) * H/2`); `CanvasOffset`
+            // (`-tangent_y/half * H/2`) shifts them downward onto the exact unified gaze ray (-9.3 deg / 47.2%
+            // on Quest 3) matching the 3D SURVEILLANCE panel to 0.000 px.
             let y = if g.menu_mode == 0 {
                 // SAFETY: the adapter; the export read.
                 unsafe {
@@ -2057,7 +2063,7 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
                 let fitted = fit_aspect(rect, tw, th);
                 if fitted.width != rect.width || fitted.height != rect.height {
                     note_fit(name, rect, tw, th);
-                    if name == entry_hash(b"subtitles") {
+                    if name == entry_hash(b"subtitles") || name == entry_hash(b"quickhacks") {
                         rect = fitted;
                     }
                 }
@@ -2571,5 +2577,20 @@ mod crop_growth_tests {
         let slot = Rect { x: 100.0, y: 50.0, width: 350.0, height: 285.0 };
         let r = grown_rect(slot, p.authored, [p.crop[0], p.crop[1]], p.crop[2] * 0.5, p.crop[3] * 0.5, 0.5);
         assert!((r.x - 10.0).abs() < 1e-3 && (r.width - 470.0).abs() < 1e-3 && (r.height - 285.0).abs() < 1e-3);
+    }
+    #[test]
+    fn quickhacks_routes_to_surveillance_and_fits_aspect() {
+        use super::{entry_channel, entry_hash, fit_aspect, needs_separate_window, SURVEILLANCE};
+        let qh = entry_hash(b"quickhacks");
+        assert!(needs_separate_window(qh));
+        assert_eq!(entry_channel(qh, false), SURVEILLANCE);
+        assert_eq!(entry_channel(qh, true), SURVEILLANCE);
+        // anchor=Fill slot (2856x3088) holding a 16:9 separate-window texture (2856x1607): centered without vertical stretch.
+        let fill = Rect { x: 0.0, y: 0.0, width: 2856.0, height: 3088.0 };
+        let fitted = fit_aspect(fill, 2856.0, 1607.0);
+        assert!((fitted.x - 0.0).abs() < 1e-3);
+        assert!((fitted.width - 2856.0).abs() < 1e-3);
+        assert!((fitted.height - 1607.0).abs() < 1e-2);
+        assert!(((fitted.y + fitted.height * 0.5) - 1544.0).abs() < 1e-2);
     }
 }
