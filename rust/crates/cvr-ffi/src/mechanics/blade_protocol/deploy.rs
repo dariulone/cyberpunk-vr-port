@@ -729,7 +729,7 @@ impl DeployState {
                     && (hold || grips[side] >= grip_cut);
                 let dash_protects_blade = ctx.dive_active
                     || (retract && (ctx.dodge_active || (ctx.airborne && !free_at_wall)));
-                let heal_blocks = side == 0 && !ctx.mantis_equipped && crate::mechanics::vr_healing::holding_hand(0);
+                let heal_blocks = !ctx.mantis_equipped && crate::mechanics::vr_healing::holding_hand(side);
 
                 let blocked = ctx.fists_selected || dash_protects_blade || reserving_slide || heal_blocks;
                 let action = if blocked {

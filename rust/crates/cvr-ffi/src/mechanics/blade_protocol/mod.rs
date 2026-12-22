@@ -785,11 +785,16 @@ pub fn filter_process_pipeline(hit: &Handle, attack: &Handle) -> bool {
     false
 }
 
-/// Called by `vr_healing.rs::left_hand_free()`: prevent grabbing an inhaler into an open left Hybrid
-/// blade or while wall-climbing with the left hand!
+/// Called by `vr_healing.rs::hand_free()`: prevent grabbing an inhaler into an open Hybrid blade or while
+/// wall-climbing with the healing hand (`side`: 0 left, 1 right -- the right in left-handed mode)!
 #[inline]
-pub fn left_blade_blocks_heal() -> bool {
-    CFG.enabled.load(Ordering::Relaxed) && (hybrid::left_hybrid_open() || traversal::left_climbing())
+pub fn blade_blocks_heal(side: usize) -> bool {
+    CFG.enabled.load(Ordering::Relaxed)
+        && if side == 1 {
+            hybrid::right_hybrid_open() || traversal::right_climbing()
+        } else {
+            hybrid::left_hybrid_open() || traversal::left_climbing()
+        }
 }
 
 /// Called by `weapon_combat.rs`: deployment fraction `0.0..1.0` for native Mantis hand (1.0 when disabled).
