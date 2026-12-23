@@ -1,7 +1,7 @@
 //! The weapon readout at the gun (cvr-ffi mechanics/weapon_readout.rs, xr_weapon_readout): the arithmetic of where
 //! the game's weapon readout hangs beside the gun in hand and how its ammo count blinks, kept here so it is tested
-//! with a plain `cargo test`. The numbers are the vr-world-ui mod's (Guns.reds and its settings' defaults), tuned in
-//! the headset: halfway from the grip to the muzzle, 12 cm out to the side of the holding hand along the view's level
+//! with a plain `cargo test`. The numbers were tuned in the headset with a redscript mod that did the
+//! same: halfway from the grip to the muzzle, 12 cm out to the side of the holding hand along the view's level
 //! right, at the gun's height, drawn at 0.45 of its HUD size; shown again inside 1.1 of the view's half-size and hidden
 //! past 1.2, so a gun at the edge of the view does not flicker; the out-of-ammo blink fades the count to 0.2 and back
 //! over 0.45 s each way.
@@ -55,7 +55,7 @@ pub fn outside(left_hand: bool) -> f32 {
     }
 }
 
-/// `xr_weapon_readout`: 0 the game's HUD, 1 outside the holding hand (default), 2 inside it. Anything else reads as 1.
+/// `xr_weapon_readout`: 0 the game's HUD (default), 1 outside the holding hand, 2 inside it. Anything else reads as 1.
 pub const ON_THE_HUD: i32 = 0;
 pub const INSIDE: i32 = 2;
 

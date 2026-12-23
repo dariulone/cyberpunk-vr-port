@@ -1,8 +1,8 @@
-//! The weapon readout at the gun (xr_weapon_readout, on by default), from the vr-world-ui mod's Guns.reds: while a gun
+//! The weapon readout at the gun (xr_weapon_readout, off by default: it stays on the HUD). Turned on, while a gun
 //! is in hand, the game's own weapon readout -- the HUD entry ammo_counter, WeaponRosterGameController, its container
 //! m_onFootContainer ("weapon_on_foot": the weapon's name, its icon, the magazine and the reserve) -- is taken out of
 //! the flat HUD into a holder of ours and hangs beside the gun in the world, on the outside of the hand holding it
-//! (xr_weapon_readout 1, the default; 2 = on its inside, mirrored; 0 = left on the HUD):
+//! (xr_weapon_readout 1; 2 = on its inside, mirrored; 0, the default = left on the HUD):
 //! halfway from the grip to the muzzle (weapon::muzzle_world_pose), 12 cm along the view's level right or left, at 0.45
 //! of its HUD size (the numbers and their tests: cvr_body::weapon_readout_math). The holder is pinned to that point with
 //! cvr_render::world_markers::anchor_widget, as the port's world markers are. The container goes back to its home,
@@ -121,7 +121,7 @@ fn hook_state() -> Option<MutexGuard<'static, Option<State>>> {
         Err(TryLockError::WouldBlock) => None,
     }
 }
-/// xr_weapon_readout: 0 on the HUD, 1 outside the holding hand (default), 2 inside it.
+/// xr_weapon_readout: 0 on the HUD (default), 1 outside the holding hand, 2 inside it.
 fn mode() -> i32 {
     cvr_settings::lc!(xrWeaponReadout)
 }

@@ -168,7 +168,7 @@ pub struct LiveControls {
     pub xrMeleePierce: i32,
     /// Drop-lodging mode — opening grip while deeply impaled leaves knives/swords lodged in enemies (0 = off)
     pub xrMeleePierceDrop: i32,
-    /// where the game's weapon readout shows (mechanics/weapon_readout.rs): 0 HUD, 1 outside the hand (default), 2 inside
+    /// where the game's weapon readout shows (mechanics/weapon_readout.rs): 0 HUD (default), 1 outside the hand, 2 inside
     pub xrWeaponReadout: i32,
 }
 const _: () = assert!(core::mem::size_of::<LiveControls>() == 456);
@@ -289,7 +289,7 @@ impl LiveControls {
             xrWeaponGripHold: 1,
             xrMeleePierce: 1,
             xrMeleePierceDrop: 0,
-            xrWeaponReadout: 1,
+            xrWeaponReadout: 0,
     };
 }
 
@@ -355,8 +355,8 @@ mod default_tests {
             "01000000",
             // xrMeleePierce (1) + xrMeleePierceDrop (0) (Rust only, 2026-12-17)
             "0100000000000000",
-            // xrWeaponReadout (1) (Rust only, 2026-12-18)
-            "01000000",
+            // xrWeaponReadout (0) (Rust only, 2026-12-18)
+            "00000000",
         ];
         let expected: Vec<u8> = CPP
             .concat()
