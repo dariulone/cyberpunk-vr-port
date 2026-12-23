@@ -139,6 +139,8 @@ fn hide_names(key: &str) -> &'static [&'static str] {
 /// sight is the short_05 scope's (Dante's, or the scope installed); `scope_offset` the aperture's own centre;
 /// `keep_eye_relief` keeps the eye where it is (Senkoh LX); `chunk_mask` masks flat-screen glass chunks off a
 /// multi-chunk housing component while keeping its metal hood.
+/// The Shingen and Yukimura have authored surfaces too (vr_builtin_shingen, vr_builtin_yukimura), left disabled: smart
+/// guns are aimed by the targeting frame and the lock-on reticles, so these two go by their open sights.
 struct Integrated {
     key: &'static str,
     surface: &'static str,
@@ -153,7 +155,7 @@ struct Integrated {
 const fn sight(key: &'static str, surface: &'static str, hide: &'static [&'static str]) -> Integrated {
     Integrated { key, surface, panel: None, camera: false, attachment: false, hide, chunk_mask: None, scope_offset: None, keep_eye_relief: false }
 }
-static INTEGRATED: [Integrated; 12] = [
+static INTEGRATED: [Integrated; 10] = [
     Integrated {
         panel: Some("vr_builtin_guillotine_panel"),
         camera: true,
@@ -193,8 +195,6 @@ static INTEGRATED: [Integrated; 12] = [
         attachment: true,
         ..sight("dante", "vr_builtin_dante", &["WorldWidget0856", "WorldWidget0352", "w_att__scope_short_05_7842", "w_att__scope_short_05_2507"])
     },
-    Integrated { scope_offset: Some([0.0, 0.057893, 0.159352]), ..sight("shingen", "vr_builtin_shingen", &[]) },
-    Integrated { scope_offset: Some([0.0, 0.0, 0.07]), ..sight("yukimura", "vr_builtin_yukimura", &[]) },
     Integrated {
         // Mask out chunk[2] (native flat-screen glass_scope.mt with red bulge distortion) & chunk[3] (tiny UI quad),
         // keeping chunk[0] metal hood, chunk[1] decal, and chunk[4] TPP hood (`1 | 2 | 16 = 19`).
@@ -1176,7 +1176,7 @@ fn update_sight_zoom(s: &mut State, player: &Handle, weapon: Option<&Handle>, de
         s.looking = d.is_some_and(|d| d < if s.looking { leave } else { enter });
         s.iron_looking = false;
         // Publish bore-to-sight-line lift for BOTH mounted scopes and ALL built-in integrated optics
-        // (Guillotine, Hercules, Shingen, Ajax, Yukimura, Burya, Pozhar, Ticon, Senkoh) so shots hit dead-on the reticle.
+        // (Guillotine, Hercules, Ajax, Burya, Pozhar, Ticon, Senkoh) so shots hit dead-on the reticle.
         sight_line(s, s.looking.then_some(point), f);
         let in_approach = best.is_some_and(|b| b.1 <= behind_max);
         if s.looking && in_approach && !s.integrated.is_some_and(|g| INTEGRATED[g].keep_eye_relief) {
