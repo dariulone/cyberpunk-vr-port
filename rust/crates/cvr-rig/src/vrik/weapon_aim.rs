@@ -19,7 +19,7 @@ use cvr_engine::code::{image_base, read, read_bytes};
 use cvr_engine::hooks::{install_chain, Detour};
 use cvr_engine::trampoline::{allocate, patch_bytes, write_code};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const TARGETING_UPDATE: usize = 0x24F79A0;
@@ -261,15 +261,19 @@ pub unsafe extern "C" fn cvr_weapon_aim_bind(eval: usize, exe: usize, pose_copy:
     }
 }
 
-/// Smart guns lock along the barrel while drawn (0 = along the head gaze, as before main's 2026-11-16).
+/// A drawn smart gun notices along the head's (or the eyes') gaze and locks only what its barrel points at; other guns
+/// aim the targeting ray along the barrel (0 = none of it: every ray along the head gaze, as before main's 2026-11-16).
 #[no_mangle]
 pub static CyberpunkVR_SmartLockBarrel: AtomicI32 = AtomicI32::new(1);
 /// VR Smart Gun cone scale in percent (140 = 1.4x vanilla yaw/pitch cone, 100 = vanilla; 0 never grants lock without Smart Link).
+/// Only while the lock cone sits on the barrel: with the noticing on the head it isn't applied (smart_cone_pct).
 #[no_mangle]
 pub static CyberpunkVR_SmartConeScalePct: AtomicI32 = AtomicI32::new(140);
 /// VR Smart Gun `Locking` jitter grace buffer in milliseconds (450 ms pauses lock progress instead of resetting on brief wrist shake; 0 = vanilla).
 #[no_mangle]
 pub static CyberpunkVR_SmartLockGraceMs: AtomicI32 = AtomicI32::new(450);
+/// Set by the weapon mechanic once a frame with the muzzle: the drawn smart gun's magazine is empty.
+static SMART_MAG_EMPTY: AtomicBool = AtomicBool::new(false);
 #[no_mangle]
 pub static CyberpunkVR_SmartBarrelUpdates: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
@@ -324,13 +328,36 @@ pub fn ricochet_preview_status() -> String {
 pub fn smart_gun_assist_stats() -> (bool, i32, i32, u64, u64, u64, u64) {
     (
         SMART_GUN_ASSIST_INSTALLED.load(Ordering::Relaxed),
-        CyberpunkVR_SmartConeScalePct.load(Ordering::Relaxed),
+        smart_cone_pct(),
         CyberpunkVR_SmartLockGraceMs.load(Ordering::Relaxed),
         CyberpunkVR_SmartConeUpdates.load(Ordering::Relaxed),
         CyberpunkVR_SmartLockGraceHolds.load(Ordering::Relaxed),
         CyberpunkVR_SmartSpreadClamps.load(Ordering::Relaxed),
         CyberpunkVR_SmartStickyScoreBoosts.load(Ordering::Relaxed),
     )
+}
+
+/// The weapon mechanic's report, once a frame beside SetVRSmartWeapon: the drawn smart gun's magazine is empty.
+pub fn set_smart_mag_empty(empty: bool) {
+    if SMART_MAG_EMPTY.load(Ordering::Relaxed) != empty {
+        SMART_MAG_EMPTY.store(empty, Ordering::Relaxed);
+    }
+}
+
+/// A smart gun is drawn (reported with the muzzle, once a frame) and the barrel decides what it locks: what the targeting
+/// ray, the cone's size and the barrel check all go by, so they agree.
+fn smart_gun_live() -> bool {
+    let smart_at = super::provider::SMART_WEAPON_STAMP_MS.load(Ordering::Relaxed);
+    // SAFETY: a plain clock read.
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    CyberpunkVR_SmartLockBarrel.load(Ordering::Relaxed) != 0 && smart_at != 0 && now.wrapping_sub(smart_at) < 250
+}
+
+/// How much the smart gun's angles are widened, in percent. The perk's bonus (Precision Subroutines) always counts; the
+/// VR widening, there for a hand-held cone, doesn't while the head does the noticing.
+fn smart_cone_pct() -> i32 {
+    let base = if smart_gun_live() { 100 } else { CyberpunkVR_SmartConeScalePct.load(Ordering::Relaxed) };
+    base + PERK_SCALES.smart_cone_bonus_pct.load(Ordering::Relaxed)
 }
 
 fn scale_smart_angle(angle: f32, scale: f32) -> f32 {
@@ -579,8 +606,7 @@ pub unsafe extern "C" fn Hooked_SmartGunUpdate(handler: usize, dt: f32) {
     unsafe {
         let original: SmartUpdateFn = core::mem::transmute::<*mut c_void, SmartUpdateFn>(SMART_GUN_UPDATE_ORIG);
         let is_player = smart_handler_is_player(handler);
-        let pct = CyberpunkVR_SmartConeScalePct.load(Ordering::Relaxed)
-            + PERK_SCALES.smart_cone_bonus_pct.load(Ordering::Relaxed);
+        let pct = smart_cone_pct();
         if is_player {
             let raw_spread: f32 = rd(handler + SMART_SPREAD_MULT_OFFSET);
             if let Some(clamped) = clamp_smart_spread_mult(raw_spread) {
@@ -588,6 +614,8 @@ pub unsafe extern "C" fn Hooked_SmartGunUpdate(handler: usize, dt: f32) {
                 CyberpunkVR_SmartSpreadClamps.fetch_add(1, Ordering::Relaxed);
             }
         }
+        // widened for the length of the update: the noticing area, the barrel's locking box and the frame's size, all
+        // read from these fields inside it, grow together
         if pct > 100 && is_player {
             let scale = (pct as f32 * 0.01).min(3.0);
             let mut saved = [0.0f32; SMART_ANGLE_OFFSETS.len()];
@@ -619,7 +647,304 @@ pub unsafe extern "C" fn Hooked_SmartGunUpdate(handler: usize, dt: f32) {
                 wr(handler + SMART_SPREAD_MULT_OFFSET, clamped);
                 CyberpunkVR_SmartSpreadClamps.fetch_add(1, Ordering::Relaxed);
             }
+            publish_smart_points(handler);
         }
+    }
+}
+
+/// The targets the engine keeps for the crosshair (handler + 0x178, count + 0x184, the list `0x254F1C0` builds the HUD
+/// from): each one's entity id (+0x30), its targeting component's bone name (component + 0x1A8, the HUD's
+/// attachedBoneName) and the component's world position (+0xE0, fixed point): the point the engine itself aims at.
+/// The reticles are placed on these, not guessed from the bone name (a robot's "l_leg_IK_02" isn't a slot the port
+/// can find, and every such point fell back to one spot).
+static SMART_POINTS: Mutex<Vec<(u64, u64, [f32; 3])>> = Mutex::new(Vec::new());
+const SMART_KEPT_TARGETS: usize = 0x178;
+const SMART_KEPT_COUNT: usize = 0x184;
+const COMPONENT_BONE_NAME: usize = 0x1A8;
+/// The handler's own spinlock (a byte, 1 = held): its Update and the functions that change its targets exchange 1 into
+/// it (`0x254B2B5`, `0x254C0D5`) and 0 back.
+const SMART_HANDLER_LOCK: usize = 0x221;
+
+/// The handler's spinlock, held until dropped.
+struct HandlerLock<'a>(&'a core::sync::atomic::AtomicU8);
+impl<'a> HandlerLock<'a> {
+    /// Taken only if free: never waited for.
+    ///
+    /// # Safety
+    /// `handler` is a live smart-gun handler that outlives the lock.
+    unsafe fn try_take(handler: usize) -> Option<Self> {
+        // SAFETY: the lock's byte in the caller's live handler, which the engine too only touches with an exchange.
+        let byte: &'a core::sync::atomic::AtomicU8 = unsafe { core::sync::atomic::AtomicU8::from_ptr((handler + SMART_HANDLER_LOCK) as *mut u8) };
+        (byte.swap(1, Ordering::Acquire) == 0).then_some(Self(byte))
+    }
+}
+impl Drop for HandlerLock<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+unsafe fn publish_smart_points(handler: usize) {
+    // never wait on the HUD's reader from inside the engine's update: skip this frame instead
+    let Ok(mut points) = SMART_POINTS.try_lock() else { return };
+    // SAFETY: the player's smart-gun handler after its own Update, which has given its lock back; the list is read with
+    // that lock held, so nothing moves it meanwhile (busy: last update's points stay). Each component is read through
+    // the guarded reader while its weak handle is alive (target_point).
+    unsafe {
+        let Some(_held) = HandlerLock::try_take(handler) else { return };
+        points.clear();
+        let data: usize = rd(handler + SMART_KEPT_TARGETS);
+        let count: u32 = rd(handler + SMART_KEPT_COUNT);
+        if data < 0x10000 || count > 64 {
+            return;
+        }
+        for i in 0..count as usize {
+            let entry = data + i * SMART_TARGET_STRIDE;
+            let Some(p) = target_point(entry) else { continue };
+            let entity: u64 = rd(entry + 0x30);
+            let component: usize = rd(entry + SMART_TARGET_COMPONENT);
+            let Some(bone) = read::<u64>(component + COMPONENT_BONE_NAME) else { continue };
+            points.push((entity, bone, p));
+        }
+    }
+}
+
+/// Where the engine aims at a reticle's point (its entity id and attachedBoneName), as of the last smart-gun update.
+pub fn smart_point(entity: u64, bone: u64) -> Option<[f32; 3]> {
+    // held only while the short list is copied in: worth the wait, as the reticle would jump to a guessed point
+    let points = SMART_POINTS.lock().unwrap_or_else(|p| p.into_inner());
+    points.iter().find(|(e, b, _)| *e == entity && *b == bone).map(|(_, _, p)| *p)
+}
+
+/// `SmartGunHandler`: the ADS flag (+0x1FA) picks the locking angles, Hip (+0x50 pitch, +0x54 yaw) or ADS (+0x88, +0x8C),
+/// and +0x3C is the view's zoom, which the game multiplies them by against its zoom-magnified angles (`0x254CEB0`).
+const SMART_HANDLER_ADS: usize = 0x1FA;
+const SMART_HANDLER_ZOOM: usize = 0x3C;
+/// `SmartGunTarget` (80 bytes, built by `0x254A690`): +0x10 a weak handle to the target's `gameTargetingComponent`
+/// (instance, then its reference count at +0x18), whose world position is fixed point (1/131072 m) at +0xE0.
+const SMART_TARGET_COMPONENT: usize = 0x10;
+const SMART_TARGET_COMPONENT_REFS: usize = 0x18;
+const COMPONENT_WORLD_POSITION: usize = 0xE0;
+
+/// THE BARREL DECIDES (before the engine's `UpdateLockTimers`). The engine has just rated every target by the head ray:
+/// Locking inside the head's locking box, Targetable inside its targetable box (`0x254CEB0`), and its timers advance only
+/// Locking ones. Here each target the head noticed is rated again from the muzzle along the barrel, with the same
+/// weapon's locking angles; only a target inside that box (and a round in the magazine) may lock. Range needs no second
+/// test: targets beyond the acquisition range (`handler + 0xC8`) never reach this list (`0x254FCC0`). Left alone while
+/// no smart gun is reported with a fresh muzzle.
+unsafe fn apply_barrel_gate(handler: usize, targets: usize) {
+    if !smart_gun_live() {
+        return;
+    }
+    let (muzzle, seq) = super::provider::muzzle_world();
+    let q = super::provider::muzzle_q();
+    if seq == 0 || q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] < 0.5 {
+        return;
+    }
+    let barrel = [2.0 * (q[0] * q[1] - q[2] * q[3]), 1.0 - 2.0 * (q[0] * q[0] + q[2] * q[2]), 2.0 * (q[1] * q[2] + q[0] * q[3])];
+    let empty = SMART_MAG_EMPTY.load(Ordering::Relaxed);
+    // SAFETY (whole body): the handler and target array the engine passes its lock timers; the component behind each
+    // weak handle is read through the guarded reader only while its reference count is alive.
+    unsafe {
+        let ads = rd::<u8>(handler + SMART_HANDLER_ADS) != 0;
+        let (pitch_at, yaw_at) = if ads { (0x88, 0x8C) } else { (0x50, 0x54) };
+        let lock_pitch: f32 = rd(handler + pitch_at);
+        let lock_yaw: f32 = rd(handler + yaw_at);
+        if !lock_pitch.is_finite() || !lock_yaw.is_finite() {
+            return;
+        }
+        let data: usize = rd(targets);
+        let count: u32 = rd(targets + 12);
+        if data < 0x10000 || count == 0 || count > 128 {
+            return;
+        }
+        for i in 0..count as usize {
+            let entry = data + i * SMART_TARGET_STRIDE;
+            let state: u32 = rd(entry + 32);
+            if state != SMART_STATE_TARGETABLE && state != SMART_STATE_LOCKING {
+                continue;
+            }
+            let prev_state: u32 = rd(entry + 36);
+            let reaches = !empty && target_point(entry).is_some_and(|p| {
+                crate::smart_reach::barrel_angles(muzzle, barrel, p)
+                    .is_some_and(|(yaw, pitch)| crate::smart_reach::inside_locking_box(yaw, pitch, lock_yaw, lock_pitch))
+            });
+            let gated = crate::smart_reach::gate_state(state, prev_state, reaches);
+            if gated != state {
+                wr(entry + 32, gated);
+            }
+        }
+    }
+}
+
+/// A smart target's lock point: its targeting component's world position, while the weak handle is alive.
+unsafe fn target_point(entry: usize) -> Option<[f32; 3]> {
+    // SAFETY: the entry is the engine's; the instance and its reference count go through the guarded reader.
+    unsafe {
+        let component: usize = rd(entry + SMART_TARGET_COMPONENT);
+        let refs: usize = rd(entry + SMART_TARGET_COMPONENT_REFS);
+        if component < 0x10000 || refs < 0x10000 || read::<u32>(refs)? == 0 {
+            return None;
+        }
+        let fixed = read::<[i32; 3]>(component + COMPONENT_WORLD_POSITION)?;
+        let p = fixed.map(|v| v as f32 / 131072.0);
+        (p[0] * p[0] + p[1] * p[1] + p[2] * p[2] > 1.0).then_some(p)
+    }
+}
+
+// ---- THE SMART AIM: where smart guns notice targets and draw their targeting frame (the head, or the eyes) ----
+/// Smoothing of the smart aim while it follows the eyes, time constant in ms: a hair (mostly jumpy, as eyes are). The
+/// head's aim isn't smoothed.
+#[no_mangle]
+pub static CyberpunkVR_SmartAimEyesMs: AtomicI32 = AtomicI32::new(10);
+
+/// A few floats written by one thread and read by others without a lock (the targeting update, the projectile spawn
+/// and the HUD all touch the smart aim): a sequence count, odd while the writer is mid-way, and a stamp (µs since the
+/// plugin's clock started, 0 = nothing written).
+#[repr(align(64))]
+struct SeqLanes<const N: usize> {
+    seq: AtomicU32,
+    lanes: [AtomicU32; N],
+    stamp_us: AtomicU64,
+}
+#[allow(clippy::declare_interior_mutable_const)]
+const LANE: AtomicU32 = AtomicU32::new(0);
+impl<const N: usize> SeqLanes<N> {
+    const fn new() -> Self {
+        Self { seq: AtomicU32::new(0), lanes: [LANE; N], stamp_us: AtomicU64::new(0) }
+    }
+    fn write(&self, v: [f32; N], stamp_us: u64) {
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Release);
+        for (lane, x) in self.lanes.iter().zip(v) {
+            lane.store(x.to_bits(), Ordering::Relaxed);
+        }
+        self.stamp_us.store(stamp_us, Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+    /// The values and their stamp, if written within `max_age_us` of `now_us`.
+    fn read_fresh(&self, now_us: u64, max_age_us: u64) -> Option<[f32; N]> {
+        for _ in 0..32 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let v: [f32; N] = core::array::from_fn(|i| f32::from_bits(self.lanes[i].load(Ordering::Relaxed)));
+            let stamp = self.stamp_us.load(Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) != s1 {
+                continue;
+            }
+            // saturating: a write that lands after the caller read the clock is fresh, not ages old
+            let fresh = stamp != 0 && now_us.saturating_sub(stamp) < max_age_us;
+            return fresh.then_some(v).filter(|v| v.iter().all(|x| x.is_finite()));
+        }
+        None
+    }
+    fn stamp(&self) -> u64 {
+        self.stamp_us.load(Ordering::Acquire)
+    }
+}
+/// The latest eye-gaze direction in OpenXR view space, from the weapon mechanic once a frame (`set_smart_eye_dir`).
+static SMART_EYE: SeqLanes<3> = SeqLanes::new();
+/// The smart aim as last computed: its direction relative to the head (3, OpenXR view space), the same direction in the
+/// game world (3).
+static SMART_AIM: SeqLanes<6> = SeqLanes::new();
+/// The view's zoom as the smart gun has it (handler +0x3C: 1 at the hip, 2 to 4 through the Ashura's scope), from its
+/// last update: the aim is brought that much closer to the view's centre (smart_reach::aim_view).
+static SMART_ZOOM: AtomicU32 = AtomicU32::new(0x3F80_0000);
+/// The weapon's targetable angles (real degrees, yaw and pitch): the frame's size.
+static SMART_FRAME_ANGLES: SeqLanes<2> = SeqLanes::new();
+/// How fresh the smart aim and the frame's angles must be to be used: a quarter second (menus stop them).
+const SMART_FRESH_US: u64 = 250_000;
+
+/// Microseconds since the plugin's clock started (never 0): fine enough to smooth frame by frame, unlike the
+/// 16 ms steps of GetTickCount64.
+fn now_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+}
+/// xr_smart_link_eyes: 1 = smart guns follow the eyes.
+fn smart_link_eyes_setting() -> bool {
+    !cvr_settings::live_controls_block::block().is_null() && cvr_settings::lc!(xrSmartLinkEyes) != 0
+}
+/// The weapon mechanic's eye-gaze sample each frame (OpenXR view space), None while the tracker has no valid sample
+/// (a blink, a bad fit, no tracker): the aim then falls back to the head.
+pub fn set_smart_eye_dir(dir: Option<[f32; 3]>) {
+    match dir {
+        Some(d) => SMART_EYE.write(d, now_us()),
+        None if SMART_EYE.stamp() != 0 => SMART_EYE.write([0.0; 3], 0),
+        None => {}
+    }
+}
+/// The smart aim and the frame's angles, both fresh, for the frame drawn in the HUD: the aim relative to the head in
+/// the camera's own axes (x right, y up, z forward), and the noticing area's half-width and half-height in real degrees
+/// about the aim.
+pub fn smart_frame() -> Option<([f32; 3], f32, f32)> {
+    let now = now_us();
+    let a = SMART_AIM.read_fresh(now, SMART_FRESH_US)?;
+    let [yaw, pitch] = SMART_FRAME_ANGLES.read_fresh(now, SMART_FRESH_US)?;
+    // the game rates points by compass direction: the area is narrower across when the aim points up or down
+    Some(([a[0], a[1], -a[2]], crate::smart_reach::seen_yaw(yaw, a[5]), pitch))
+}
+/// The smart aim's direction in the world while fresh: the projectile spawn turns a smart round's launch from it onto
+/// the barrel.
+pub fn smart_aim_dir() -> Option<[f32; 3]> {
+    SMART_AIM.read_fresh(now_us(), SMART_FRESH_US).map(|a| [a[3], a[4], a[5]])
+}
+
+/// The direction smart guns notice along this frame, in the world: the one smart aim (smart_reach::aim_view: the head's
+/// gaze, or with xr_smart_link_eyes the eyes') turned by the targeting camera. Kept relative to the head too, for the
+/// frame the HUD draws on it. None without a usable camera pose.
+unsafe fn smart_aim(state: usize, player: usize, entity: u64) -> Option<[f32; 3]> {
+    // SAFETY: the targeting state the original just refreshed.
+    let pose: [f32; 8] = unsafe {
+        if !targeting_owned(state, player, entity) {
+            return None;
+        }
+        rd(state + TARGETING_CAMERA_TRANSFORM)
+    };
+    if pose.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let n = pose[4] * pose[4] + pose[5] * pose[5] + pose[6] * pose[6] + pose[7] * pose[7];
+    if !(0.5..=1.5).contains(&n) {
+        return None;
+    }
+    let inv = 1.0 / sqrt(n);
+    let q = [pose[4] * inv, pose[5] * inv, pose[6] * inv, pose[7] * inv];
+    let now = now_us();
+    let follow_eyes = smart_link_eyes_setting();
+    let eye = if follow_eyes { SMART_EYE.read_fresh(now, 100_000) } else { None };
+    // one writer (this update); the previous value and its stamp are this thread's own
+    let prev = SMART_AIM.read_fresh(now, SMART_FRESH_US).map(|a| [a[0], a[1], a[2]]);
+    let dt = if prev.is_some() { now.saturating_sub(SMART_AIM.stamp()) as f32 * 1e-6 } else { 0.0 };
+    let tau = CyberpunkVR_SmartAimEyesMs.load(Ordering::Relaxed).max(0) as f32 * 0.001;
+    // SAFETY: a C++ service returning a float.
+    let ty = unsafe { cvr_cpp_gaze_tangent_y() };
+    let zoom = f32::from_bits(SMART_ZOOM.load(Ordering::Relaxed));
+    let view = crate::smart_reach::aim_view(ty, follow_eyes, eye, prev, dt, tau, zoom);
+    let dir = crate::smart_reach::eye_world_dir(q, view)?;
+    SMART_AIM.write([view[0], view[1], view[2], dir[0], dir[1], dir[2]], now);
+    Some(dir)
+}
+
+/// The frame's size, and the zoom the aim needs: the weapon's targetable angles as the engine tests them (`0x254CEB0`:
+/// Hip +0x44 pitch, +0x48 yaw or ADS +0x7C, +0x80), in real degrees: the zoom at +0x3C is not applied, the HUD the frame
+/// is drawn in is magnified by it already (inside_locking_box has the measurements).
+unsafe fn publish_frame_angles(handler: usize) {
+    // SAFETY: the player's smart-gun handler, inside its own Update.
+    let (pitch, yaw, zoom) = unsafe {
+        let ads = rd::<u8>(handler + SMART_HANDLER_ADS) != 0;
+        let (pitch_at, yaw_at) = if ads { (0x7C, 0x80) } else { (0x44, 0x48) };
+        (rd::<f32>(handler + pitch_at), rd::<f32>(handler + yaw_at), rd::<f32>(handler + SMART_HANDLER_ZOOM))
+    };
+    SMART_ZOOM.store((if zoom.is_finite() && zoom >= 1.0 { zoom } else { 1.0 }).to_bits(), Ordering::Relaxed);
+    let (yaw, pitch) = (yaw.abs(), pitch.abs());
+    if yaw.is_finite() && pitch.is_finite() && yaw > 0.1 && pitch > 0.1 && yaw < 89.0 && pitch < 89.0 {
+        SMART_FRAME_ANGLES.write([yaw, pitch], now_us());
     }
 }
 
@@ -630,6 +955,10 @@ pub unsafe extern "C" fn Hooked_SmartGunUpdateLockTimers(handler: usize, targets
     unsafe {
         let original: SmartLockTimersFn =
             core::mem::transmute::<*mut c_void, SmartLockTimersFn>(SMART_GUN_LOCK_TIMERS_ORIG);
+        if targets != 0 && smart_handler_is_player(handler) {
+            publish_frame_angles(handler);
+            apply_barrel_gate(handler, targets);
+        }
         let res = original(handler, targets, dt);
         if targets != 0 && smart_handler_is_player(handler) {
             let grace_ms = CyberpunkVR_SmartLockGraceMs.load(Ordering::Relaxed);
@@ -687,9 +1016,11 @@ pub unsafe extern "C" fn Hooked_SmartGunUpdateLockTimers(handler: usize, targets
     }
 }
 /// Last frame's outcome: -20 the gate closed (a menu, the VR UI's input, no session), -21 no player, 0 no smart gun
-/// drawn, 2 a bad muzzle quaternion, otherwise AimAlong.
+/// drawn, 2 a bad muzzle quaternion, 3 a smart gun drawn with the ray left on the head (the eyes choose),
+/// otherwise AimAlong.
 #[no_mangle]
 pub static CyberpunkVR_SmartBarrelState: AtomicI32 = AtomicI32::new(0);
+const SMART_HEAD_GAZE: i32 = 3;
 const TARGETING_FRUSTUM: usize = 0x31130;
 const TARGETING_FRUSTUM_PLANES: usize = 6;
 /// cvr::camera::AimAlong.
@@ -722,23 +1053,34 @@ pub unsafe extern "C" fn Hooked_WaTargetingUpdate(rcx: usize, rdx: usize, r8: us
                 }
             }
         }
-        CyberpunkVR_SmartBarrelState.store(-20, Ordering::Relaxed);
+        // stored once, at the end: the projectile spawn reads it
+        let mut outcome = -20;
         if cvr_cpp_menu_mode() == 0 && !cvr_cpp_vrui_captures_input() && super::xr_calls::session_running() {
             let player = cvr_roomscale_player_identity();
-            CyberpunkVR_SmartBarrelState.store(-21, Ordering::Relaxed);
+            outcome = -21;
             if player != 0 {
                 if let Some(entity) = read::<u64>(player + 0x48) {
-                    // A DRAWN SMART GUN LOCKS ALONG ITS BARREL (aim_targeting_along). The flag and the muzzle both come
+                    // A DRAWN GUN WITH A BARREL RAY AIMS ALONG ITS BARREL (aim_targeting_along). The flag and the muzzle both come
                     // from the weapon mechanic once a frame; a stale pair falls back to the head gaze, so holstering or
                     // a paused mechanic never leaves the cone on the gun.
                     let mut centered = false;
                     let mut smart_state = 0;
-                    let smart_at = super::provider::SMART_WEAPON_STAMP_MS.load(Ordering::Relaxed);
                     let barrel_at = PERK_SCALES.barrel_target_stamp_ms.load(Ordering::Relaxed);
                     let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
-                    let smart_live = CyberpunkVR_SmartLockBarrel.load(Ordering::Relaxed) != 0 && smart_at != 0 && now.wrapping_sub(smart_at) < 250;
+                    let smart_live = smart_gun_live();
                     let barrel_live = CyberpunkVR_SmartLockBarrel.load(Ordering::Relaxed) != 0 && barrel_at != 0 && now.wrapping_sub(barrel_at) < 250;
-                    if smart_live || barrel_live {
+                    // THE EYES CHOOSE: a drawn smart gun leaves the ray on the head, so targets are noticed where V looks;
+                    // the barrel decides which may lock (apply_barrel_gate). Every other gun keeps the barrel ray.
+                    if smart_live {
+                        smart_state = SMART_HEAD_GAZE;
+                        // the head's gaze, or the eyes' (xr_smart_link_eyes): the targeting frame is drawn on it too
+                        if let Some(aim) = smart_aim(rcx, player, entity) {
+                            centered = aim_targeting_along(rcx, player, entity, &aim) == AIM_APPLIED;
+                            if centered {
+                                CyberpunkVR_SmartBarrelUpdates.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    } else if barrel_live {
                         let q = super::provider::muzzle_q();
                         smart_state = 2;
                         if q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] > 0.5 {
@@ -746,14 +1088,11 @@ pub unsafe extern "C" fn Hooked_WaTargetingUpdate(rcx: usize, rdx: usize, r8: us
                             let along = aim_targeting_along(rcx, player, entity, &barrel);
                             smart_state = along;
                             centered = along == AIM_APPLIED;
-                            if centered && smart_live {
-                                CyberpunkVR_SmartBarrelUpdates.fetch_add(1, Ordering::Relaxed);
-                            }
                         }
                     } else {
                         store_last_smart_barrel(None);
                     }
-                    CyberpunkVR_SmartBarrelState.store(smart_state, Ordering::Relaxed);
+                    outcome = smart_state;
                     if !centered {
                         centered = center_head_gaze(rcx, player, entity, cvr_cpp_gaze_tangent_y());
                     }
@@ -771,6 +1110,7 @@ pub unsafe extern "C" fn Hooked_WaTargetingUpdate(rcx: usize, rdx: usize, r8: us
                 }
             }
         }
+        CyberpunkVR_SmartBarrelState.store(outcome, Ordering::Relaxed);
         result
     }
 }
@@ -842,10 +1182,11 @@ unsafe fn center_head_gaze(state: usize, player: usize, entity: u64, tangent_y: 
 /// Camera/TakeoverTargeting.hpp AimTargetingAlong (main's 7b830fd6c): smart guns lock onto targets in a cone around the
 /// targeting system's default ray (broadphase stores each target's yaw and pitch against the default angles, +264FD4;
 /// the smart handler scores and locks by those, +9115E8). In flat play that ray is the camera, which is also the gun; in
-/// VR they are apart, so a smart gun locked onto whatever the head looked at. While one is drawn, the default ray and the
-/// targeting frustum point down the barrel. Only directions move: the origin stays the camera's. The frustum turns by the
-/// shortest arc from the camera ray to the barrel about the camera position, so the targets the barrel points at
-/// survive broadphase even when the head looks elsewhere. An AimAlong code.
+/// VR they are apart. The default ray and the targeting frustum are pointed along `barrel`: a drawn gun's barrel, or for
+/// a smart gun the direction it notices targets along (smart_aim; its barrel is checked in apply_barrel_gate). Only
+/// directions move: the origin stays the camera's. The frustum turns by the shortest arc from the camera ray to `barrel`
+/// about the camera position, so the targets it points at survive broadphase even when the head looks elsewhere. An
+/// AimAlong code.
 unsafe fn aim_targeting_along(state: usize, player: usize, entity: u64, barrel: &[f32; 3]) -> i32 {
     if state == 0 || player == 0 || entity == 0 {
         return AIM_BAD_INPUT;

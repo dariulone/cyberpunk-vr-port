@@ -665,6 +665,7 @@ fn seed(v: &mut LiveControlsValues) {
     v.xrWeaponGripHold = lc!(xrWeaponGripHold);
     v.xrMeleePierce = lc!(xrMeleePierce);
     v.xrMeleePierceDrop = lc!(xrMeleePierceDrop);
+    v.xrSmartLinkEyes = lc!(xrSmartLinkEyes);
     v.xrBikeBarLockDeg = bike_bar_lock_degrees(lc!(xrBikeBarLockDeg));
     v.xrBikeBodyLean = bike_body_lean_share(lc!(xrBikeBodyLean));
     v.savedPlaneAsScene = -1;
@@ -1346,6 +1347,7 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
     lc_set!(xrWeaponGripHold, b(v.xrWeaponGripHold != 0));
     lc_set!(xrMeleePierce, b(v.xrMeleePierce != 0));
     lc_set!(xrMeleePierceDrop, b(v.xrMeleePierceDrop != 0));
+    lc_set!(xrSmartLinkEyes, b(v.xrSmartLinkEyes != 0));
     // Clamped, not trusted: below ~5 cm the grab is unreachable; above 60 cm every grip in a car is a grab.
     lc_set!(
         xrWheelRadius,

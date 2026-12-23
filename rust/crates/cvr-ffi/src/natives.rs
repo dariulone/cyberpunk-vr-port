@@ -62,6 +62,8 @@ extern "C" {
     fn VRWorldMarkerAnchor(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
     fn VRWorldMarkerScreenPoint(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
     fn VRWorldMarkerProjection(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
+    fn VRWorldMarkerFlat(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
+    fn VRWorldMarkerViewPoint(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
     fn VRHandEquipment(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
     fn VRLauncherControllerAim(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
     fn VRCyberwareChordTake(context: *mut c_void, frame: *mut StackFrame, out: *mut c_void, a4: i64);
@@ -577,6 +579,8 @@ extern "C" {
 static NATIVES: &[Native] = &[
     now(c"VRWorldMarkerAnchor", VRWorldMarkerAnchor, None, &[p(c"handle:inkWidget", c"widget"), p(c"Vector4", c"position")]),
     now(c"VRWorldMarkerScreenPoint", VRWorldMarkerScreenPoint, Some(c"Vector4"), &[p(c"Vector4", c"position")]),
+    now(c"VRWorldMarkerFlat", VRWorldMarkerFlat, None, &[p(c"handle:inkWidget", c"widget"), p(c"Float", c"metres")]),
+    now(c"VRWorldMarkerViewPoint", VRWorldMarkerViewPoint, Some(c"Vector4"), &[p(c"Vector4", c"direction")]),
     now(c"VRWorldMarkerProjection", VRWorldMarkerProjection, None, &[p(c"handle:inkWidget", c"widget"), p(c"handle:inkScreenProjection", c"projection")]),
     now(c"VRHandEquipment", VRHandEquipment, None, &[p(c"Int32", c"occupiedMask")]),
     now(c"VRLauncherControllerAim", VRLauncherControllerAim, Some(c"Bool"), &[]),

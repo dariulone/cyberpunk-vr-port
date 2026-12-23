@@ -152,8 +152,8 @@ static MUZZLE_Q: Lanes<4> = Lanes::new([0.0, 0.0, 0.0, 1.0]);
 pub fn muzzle_q() -> [f32; 4] {
     MUZZLE_Q.get()
 }
-/// When the weapon mechanic last reported the drawn gun is a smart one (GetTickCount64 ms; 0 = not smart): a smart
-/// gun's lock cone follows the barrel while this stays fresh (weapon_aim.rs, the targeting update).
+/// When the weapon mechanic last reported the drawn gun is a smart one (GetTickCount64 ms; 0 = not smart): while this
+/// stays fresh the targeting ray follows the smart aim and the barrel decides what locks (weapon_aim.rs, smart_gun_live).
 pub static SMART_WEAPON_STAMP_MS: AtomicU64 = AtomicU64::new(0);
 /// SetVRSmartWeapon calls, and how many said smart.
 #[no_mangle]
@@ -477,16 +477,21 @@ unsafe extern "C" fn prov_stub<const C: usize, const S: usize>(rcx: usize, rdx: 
                     let q_fwd = prov_rot_vec(&q, &[0.0, 1.0, 0.0]);
                     let mq_fwd = prov_rot_vec(&mq, &[0.0, 1.0, 0.0]);
                     let cam_ok = cam_n.is_finite() && (0.95..=1.05).contains(&cam_n);
-                    let smart_barrel_aimed =
-                        super::weapon_aim::CyberpunkVR_SmartBarrelState.load(Ordering::Relaxed) == 1;
-                    let skip_double_rot = is_smart && {
+                    // "The eyes choose" (weapon_aim, state 3): the targeting ray, and so this launch, follows the smart
+                    // aim (the head's or the eyes' gaze), not the camera; the launch turns from it onto the barrel.
+                    let smart_aim = (is_smart
+                        && super::weapon_aim::CyberpunkVR_SmartBarrelState.load(Ordering::Relaxed) == 3)
+                        .then(super::weapon_aim::smart_aim_dir)
+                        .flatten()
+                        .filter(|a| q_fwd[0] * a[0] + q_fwd[1] * a[1] + q_fwd[2] * a[2] > 0.90)
+                        .and_then(|a| crate::smart_reach::arc(a, mq_fwd));
+                    if let Some(turn) = smart_aim {
+                        q = mul(turn, q);
+                        changed = true;
+                    }
+                    let skip_double_rot = smart_aim.is_some() || is_smart && {
                         let dot_mq = q_fwd[0] * mq_fwd[0] + q_fwd[1] * mq_fwd[1] + q_fwd[2] * mq_fwd[2];
-                        if smart_barrel_aimed {
-                            // `aim_targeting_along` already aimed `TargetingSystem` along `MUZZLE_Q`, so `q` is
-                            // already barrel-aligned (even when the barrel is < 31.8 deg from HMD gaze, e.g. 2H/ADS!).
-                            // Re-applying `mul(mq, conj(cam_q))` would double the barrel-vs-HMD angle.
-                            dot_mq > 0.90
-                        } else if cam_ok {
+                        if cam_ok {
                             let cam_fwd = prov_rot_vec(&cam_q, &[0.0, 1.0, 0.0]);
                             let dot_cam = q_fwd[0] * cam_fwd[0] + q_fwd[1] * cam_fwd[1] + q_fwd[2] * cam_fwd[2];
                             dot_mq > 0.90 && dot_cam < 0.85
