@@ -1464,7 +1464,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "مُفعّل: تخترق النصال الأعداء فعلياً وتنغرس وتنشر وتعلق داخلهم مع مقاومة يد متجاوبة، تفاعل العمود الفقري، ومؤثرات جروح أصلية.\nمُعطّل: ضربات القتال القريب العادية في VR فقط.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "مُفعّل: فتح القبضة بينما السكين أو السيف مغروس بعمق يتركه بارزاً من العدو لتتمكن من إمساكه وسحبه لاحقاً (يعود تلقائياً بأمان إذا ابتعدت كثيراً).\nمُعطّل: تبقى النصال في يدك حتى تسحبها.",
       "VR melee piercing": "اختراق وطعن الأسلحة البيضاء VR",
-      "Leave pierced blade on grip release": "إبقاء النصل المغروس عند الإفلات"
+      "Leave pierced blade on grip release": "إبقاء النصل المغروس عند الإفلات",
+      "Loot boxes at the loot": "نوافذ الغنائم فوق الغنيمة"
     }
   },
   "cz-cz": {
@@ -2923,7 +2924,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "ZAP: čepele fyzicky probodávají, propichují, prořezávají a uvíznou v nepřátelích s poddajným odporem ruky, pohybem těla a nativními efekty ran.\nVYP: pouze běžné VR švihy na blízko.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "ZAP: uvolnění úchopu, když je nůž nebo meč hluboko zabodnutý, jej zanechá trčet z nepřítele, abyste jej mohli znovu uchopit a vytáhnout (při velké vzdálenosti se bezpečně vrátí).\nVYP: čepele zůstávají v ruce až do vytažení.",
       "VR melee piercing": "VR probodávání čepelí",
-      "Leave pierced blade on grip release": "Ponechat zabodnutou čepel"
+      "Leave pierced blade on grip release": "Ponechat zabodnutou čepel",
+      "Loot boxes at the loot": "Okna kořisti u kořisti"
     }
   },
   "de-de": {
@@ -4379,7 +4381,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "EIN: Klingen durchstechen, spießen auf, sägen durch und bleiben mit nachgiebigem Handwiderstand, Wirbelsäulen-Kopplung und nativen Wundeffekten in Gegnern stecken.\nAUS: nur normale VR-Nahkampfhiebe.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "EIN: Lässt du den Griff los, während ein Messer oder Schwert tief steckt, bleibt es im Gegner stecken und kann neu gegriffen und herausgezogen werden (kehrt bei großer Entfernung sicher zurück).\nAUS: Klingen bleiben in der Hand, bis sie herausgezogen werden.",
       "VR melee piercing": "VR-Nahkampf-Durchstechen",
-      "Leave pierced blade on grip release": "Klinge beim Loslassen stecken lassen"
+      "Leave pierced blade on grip release": "Klinge beim Loslassen stecken lassen",
+      "Loot boxes at the loot": "Beutefenster an der Beute"
     }
   },
   "es-es": {
@@ -5835,7 +5838,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "SÍ: las hojas atraviesan, ensartan, sierran y se clavan físicamente en los enemigos con resistencia adaptable de la mano, acoplamiento de columna y efectos nativos de heridas.\nNO: solo tajos cuerpo a cuerpo VR estándar.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "SÍ: soltar el agarre mientras un cuchillo o espada está clavado profundamente lo deja incrustado en el enemigo para volver a agarrarlo y sacarlo (regresa de forma segura si te alejas demasiado).\nNO: las hojas permanecen en la mano hasta extraerlas.",
       "VR melee piercing": "Perforación con armas blancas VR",
-      "Leave pierced blade on grip release": "Dejar hoja clavada al soltar"
+      "Leave pierced blade on grip release": "Dejar hoja clavada al soltar",
+      "Loot boxes at the loot": "Ventanas de botín junto al botín"
     }
   },
   "es-mx": {
@@ -7291,7 +7295,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "SÍ: las hojas atraviesan, ensartan, sierran y se clavan físicamente en los enemigos con resistencia adaptable de la mano, acoplamiento de columna y efectos nativos de heridas.\nNO: solo golpes cuerpo a cuerpo VR estándar.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "SÍ: soltar el agarre mientras un cuchillo o espada está clavado profundamente lo deja incrustado en el enemigo para volver a agarrarlo y sacarlo (regresa de forma segura si te alejas demasiado).\nNO: las hojas se quedan en la mano hasta sacarlas.",
       "VR melee piercing": "Perforación con armas blancas VR",
-      "Leave pierced blade on grip release": "Dejar hoja clavada al soltar"
+      "Leave pierced blade on grip release": "Dejar hoja clavada al soltar",
+      "Loot boxes at the loot": "Ventanas de botín junto al botín"
     }
   },
   "fr-fr": {
@@ -8747,7 +8752,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "OUI : les lames percent, embrochent, scient et se fichent physiquement dans les ennemis avec résistance souple de la main, couplage du torse et effets de blessures natifs.\nNON : coups de mêlée VR standard uniquement.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "OUI : relâcher la prise lorsqu'un couteau ou un sabre est profondément planté le laisse fiché dans l'ennemi pour le reprendre et l'arracher (revient automatiquement si vous êtes trop loin).\nNON : les lames restent en main jusqu'à leur retrait.",
       "VR melee piercing": "Perforation mêlée VR",
-      "Leave pierced blade on grip release": "Laisser la lame plantée au lâcher"
+      "Leave pierced blade on grip release": "Laisser la lame plantée au lâcher",
+      "Loot boxes at the loot": "Fenêtres de butin sur le butin"
     }
   },
   "hu-hu": {
@@ -10200,7 +10206,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "BE: a pengék fizikailag átszúrják, felnyársalják, átfűrészelik az ellenségeket és beléjük fúródnak engedékeny kézellenállással, testkövetéssel és natív sebzés-effektekkel.\nKI: csak hagyományos VR közelharci suhintások.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "BE: ha mélyen beleszúrt kés vagy kard közben elengeded a markolatot, az az ellenségben marad, hogy újra megfoghasd és kihúzhasd (túl nagy távolságnál biztonságosan visszatér).\nKI: a pengék a kézben maradnak kihúzásig.",
       "VR melee piercing": "VR közelharci átszúrás",
-      "Leave pierced blade on grip release": "Beleszúrt penge otthagyása"
+      "Leave pierced blade on grip release": "Beleszúrt penge otthagyása",
+      "Loot boxes at the loot": "Zsákmányablak a zsákmánynál"
     }
   },
   "it-it": {
@@ -11656,7 +11663,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "ON: le lame trafiggono, infilzano, segano e si conficcano fisicamente nei nemici con resistenza cedevole della mano, accoppiamento del busto ed effetti ferita nativi.\nOFF: solo fendenti corpo a corpo VR standard.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "ON: aprire la presa mentre un coltello o una spada è affondato in profondità lo lascia conficcato nel nemico per riafferrarlo ed estrarlo (ritorna automaticamente in sicurezza se ti allontani troppo).\nOFF: le lame restano in mano finché non vengono estratte.",
       "VR melee piercing": "Perforazione mischia VR",
-      "Leave pierced blade on grip release": "Lascia lama conficcata al rilascio"
+      "Leave pierced blade on grip release": "Lascia lama conficcata al rilascio",
+      "Loot boxes at the loot": "Finestre del bottino sul bottino"
     }
   },
   "jp-jp": {
@@ -13109,7 +13117,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "オン：刃物が物理的に敵へ突き刺さり、貫通・鋸引き・食い込みを行い、追従抵抗・胴体連動・ネイティブ出血VFXが機能します。\nオフ：通常のVR近接スイングのみ。",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "オン：ナイフや刀が深く刺さった状態でグリップを離すと敵に刺さったままになり、再び掴んで引き抜けます（離れすぎると安全に自動回収）。\nオフ：引き抜くまで刃は手に残ります。",
       "VR melee piercing": "VR近接の突き刺し・貫通",
-      "Leave pierced blade on grip release": "グリップ解放時に刃を刺したまま残す"
+      "Leave pierced blade on grip release": "グリップ解放時に刃を刺したまま残す",
+      "Loot boxes at the loot": "ルート画面を戦利品の上に表示"
     }
   },
   "kr-kr": {
@@ -14562,7 +14571,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "켜기: 칼날이 물리적으로 적을 찌르고 관통·톱질하며 박히고, 유연한 손 저항·상체 연동·네이티브 상처 VFX가 적용됩니다.\n끄기: 기본 VR 근접 휘두르기만 사용합니다.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "켜기: 칼이나 검이 깊게 박힌 상태에서 그립을 놓으면 적의 몸에 꽂힌 채 남아 다시 잡아 뽑을 수 있습니다(너무 멀어지면 안전하게 자동 회수).\n끄기: 뽑을 때까지 칼날이 손에 유지됩니다.",
       "VR melee piercing": "VR 근접 찌르기 및 관통",
-      "Leave pierced blade on grip release": "그립 해제 시 박힌 칼날 남기기"
+      "Leave pierced blade on grip release": "그립 해제 시 박힌 칼날 남기기",
+      "Loot boxes at the loot": "전리품 창을 전리품 위에 표시"
     }
   },
   "pl-pl": {
@@ -16021,7 +16031,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "WŁ.: ostrza fizycznie przebijają, nadziewają, piłują i tkwią we wrogach z podatnym oporem dłoni, sprzężeniem tułowia i natywnymi efektami ran.\nWYŁ.: tylko standardowe cięcia VR.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "WŁ.: puszczenie uchwytu, gdy nóż lub miecz jest głęboko wbity, pozostawia go w ciele wroga, by można go było chwycić i wyrwać (bezpiecznie wraca przy zbyt dużej odległości).\nWYŁ.: ostrza zostają w dłoni aż do wyciągnięcia.",
       "VR melee piercing": "VR przebijanie bronią białą",
-      "Leave pierced blade on grip release": "Zostaw wbite ostrze po puszczeniu"
+      "Leave pierced blade on grip release": "Zostaw wbite ostrze po puszczeniu",
+      "Loot boxes at the loot": "Okna łupu przy łupie"
     }
   },
   "pt-br": {
@@ -17477,7 +17488,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "LIGADO: lâminas perfuram, atravessam, serram e ficam cravadas fisicamente nos inimigos com resistência maleável da mão, acoplamento de coluna e efeitos nativos de ferimentos.\nDESLIGADO: apenas golpes corpo a corpo VR padrão.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "LIGADO: soltar a empunhadura com uma faca ou espada cravada fundo a deixa fincada no inimigo para você agarrar novamente e puxar (retorna automaticamente com segurança se ficar longe demais).\nDESLIGADO: as lâminas permanecem na mão até serem puxadas.",
       "VR melee piercing": "Perfuração corpo a corpo VR",
-      "Leave pierced blade on grip release": "Deixar lâmina cravada ao soltar"
+      "Leave pierced blade on grip release": "Deixar lâmina cravada ao soltar",
+      "Loot boxes at the loot": "Janelas de saque junto ao saque"
     }
   },
   "ru-ru": {
@@ -18486,7 +18498,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "ВКЛ: клинки физически протыкают, пронзают насквозь, пропиливают и застревают во врагах с податливым сопротивлением руки, реакцией корпуса и нативными эффектами ран.\nВЫКЛ: только обычные VR-взмахи холодным оружием.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "ВКЛ: отпускание грипа, когда нож или меч глубоко воткнут, оставляет его торчать во враге — можно снова схватить и выдернуть (безопасно вернётся, если отойти слишком далеко).\nВЫКЛ: клинок остаётся в руке, пока его не вытащить.",
       "VR melee piercing": "VR-протыкание и пронзание",
-      "Leave pierced blade on grip release": "Оставлять воткнутый клинок"
+      "Leave pierced blade on grip release": "Оставлять воткнутый клинок",
+      "Loot boxes at the loot": "Окна добычи у добычи"
     }
   },
   "th-th": {
@@ -19939,7 +19952,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "เปิด: ใบมีดจะแทง เสียบทะลุ เลื่อยผ่าน และปักคาในตัวศัตรูแบบฟิสิกส์ พร้อมแรงต้านมือที่ยืดหยุ่น การขยับลำตัวตาม และเอฟเฟกต์บาดแผลดั้งเดิม\nปิด: ฟันระยะประชิด VR แบบปกติเท่านั้น",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "เปิด: การปล่อยปุ่มจับขณะมีดหรือดาบปักลึกจะปล่อยให้อาวุธปักคาตัวศัตรูไว้ เพื่อให้จับดึงออกใหม่ได้ (ดึงกลับอัตโนมัติอย่างปลอดภัยหากอยู่ไกลเกินไป)\nปิด: ใบมีดจะอยู่ในมือจนกว่าจะดึงออก",
       "VR melee piercing": "การแทงและเสียบทะลุ VR",
-      "Leave pierced blade on grip release": "ปล่อยใบมีดปักคาไว้เมื่อปล่อยมือ"
+      "Leave pierced blade on grip release": "ปล่อยใบมีดปักคาไว้เมื่อปล่อยมือ",
+      "Loot boxes at the loot": "หน้าต่างของที่เก็บได้เหนือของ"
     }
   },
   "tr-tr": {
@@ -21392,7 +21406,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "AÇIK: bıçaklar uyumlu el direnci, gövde etkileşimi ve yerel yara efektleriyle düşmanları fiziksel olarak deler, şişler, biçer ve saplı kalır.\nKAPALI: yalnızca standart VR yakın dövüş savurmaları.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "AÇIK: bıçak veya kılıç derine saplanmışken kavramayı bırakmak onu düşmanın üzerinde bırakır; tekrar kavrayıp çekebilirsiniz (çok uzaklaşırsanız güvenle geri döner).\nKAPALI: bıçaklar çekilene kadar elde kalır.",
       "VR melee piercing": "VR yakın dövüş saplama",
-      "Leave pierced blade on grip release": "Bırakınca bıçağı saplı bırak"
+      "Leave pierced blade on grip release": "Bırakınca bıçağı saplı bırak",
+      "Loot boxes at the loot": "Ganimet pencereleri ganimetin üstünde"
     }
   },
   "ua-ua": {
@@ -22851,7 +22866,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "УВІМК: клинки фізично протикають, пронизують наскрізь, пропилюють і застрягають у ворогах із податливим опором руки, реакцією корпусу та нативними ефектами ран.\nВИМК: лише звичайні VR-помахи холодною зброєю.",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "УВІМК: відпускання грипа, коли ніж або меч глибоко встромлений, залишає його стирчати у ворога — можна знову схопити й висмикнути (безпечно повернеться, якщо відійти надто далеко).\nВИМК: клинок залишається в руці, доки його не витягнути.",
       "VR melee piercing": "VR-протикання та пронизування",
-      "Leave pierced blade on grip release": "Залишати встромлений клинок"
+      "Leave pierced blade on grip release": "Залишати встромлений клинок",
+      "Loot boxes at the loot": "Вікна здобичі біля здобичі"
     }
   },
   "zh-cn": {
@@ -24304,7 +24320,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "开启：刀刃可物理刺入、贯穿、锯切并嵌入敌人身体，带有柔顺手部阻力、躯干联动和原生伤口特效。\n关闭：仅保留标准 VR 近战挥砍。",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "开启：刀剑深刺入敌人时松开握持键，武器会插在敌人身上，可再次抓取拔出（距离过远会自动安全收回）。\n关闭：拔出前刀刃始终留在手中。",
       "VR melee piercing": "VR 近战刺穿与贯穿",
-      "Leave pierced blade on grip release": "松手时将刺入的刀刃留在敌身"
+      "Leave pierced blade on grip release": "松手时将刺入的刀刃留在敌身",
+      "Loot boxes at the loot": "拾取窗口显示在战利品上方"
     }
   },
   "zh-tw": {
@@ -25757,7 +25774,8 @@
       "ON: blades physically pierce, skewer, saw through, and lodge inside enemies with compliant hand drag, spine coupling, and native wound VFX.\nOFF: standard VR melee swings only.": "開啟：刀刃可物理刺入、貫穿、鋸切並嵌入敵人身體，具備柔順手部阻力、軀幹聯動與原生傷口特效。\n關閉：僅保留標準 VR 近戰揮砍。",
       "ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.": "開啟：刀劍深刺入敵人時鬆開握持鍵，武器會插在敵人身上，可再次抓取拔出（距離過遠會自動安全收回）。\n關閉：拔出前刀刃始終留在手中。",
       "VR melee piercing": "VR 近戰刺穿與貫穿",
-      "Leave pierced blade on grip release": "鬆手時將刺入的刀刃留在敵身"
+      "Leave pierced blade on grip release": "鬆手時將刺入的刀刃留在敵身",
+      "Loot boxes at the loot": "拾取視窗顯示在戰利品上方"
     }
   }
 }
