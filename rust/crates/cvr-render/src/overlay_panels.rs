@@ -2601,8 +2601,6 @@ pub unsafe extern "C" fn cvr_draw_live_controls_hud(state: *mut LiveControlsUiSt
             c"World-space interactions / dialogs",
             &mut st.xrInteractionPanel,
         );
-        changed |= checkbox_int(c"Loot boxes at the loot", &mut st.xrLootBox);
-        ui::tooltip(c"While you loot a container, a body or an item, the game's loot list and item card hang above it in\nthe world instead of on the interaction panel (above the item itself while it is in your hand); looked\nfar away from, they go back to the panel. Off: they stay on the panel.");
         changed |= ui::slider_float(
             c"Interaction free-look cone",
             &mut st.xrInteractionFollowDeg,
@@ -2632,6 +2630,8 @@ pub unsafe extern "C" fn cvr_draw_live_controls_hud(state: *mut LiveControlsUiSt
         );
         changed |= checkbox_int(c"Prompt at the object's depth", &mut st.xrInteractionAnchor);
         ui::tooltip(c"The prompt sits 10 cm in front of the object it names.\nInteraction distance is then used only when nothing is targeted.");
+        changed |= checkbox_int(c"Loot boxes at the loot", &mut st.xrLootBox);
+        ui::tooltip(c"While you loot a container, a body or an item, the game's loot list and item card hang above it in\nthe world instead of on the interaction panel (above the item itself while it is in your hand); looked\nfar away from, they go back to the panel. Off: they stay on the panel.");
         changed |= ui::slider_float(
             c"Interaction FOV",
             &mut st.xrInteractionFov,
