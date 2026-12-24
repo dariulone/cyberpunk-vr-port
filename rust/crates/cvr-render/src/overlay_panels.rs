@@ -2639,6 +2639,8 @@ pub unsafe extern "C" fn cvr_draw_live_controls_hud(state: *mut LiveControlsUiSt
         );
         changed |= checkbox_int(c"Prompt at the object's depth", &mut st.xrInteractionAnchor);
         ui::tooltip(c"The prompt sits 10 cm in front of the object it names.\nInteraction distance is then used only when nothing is targeted.");
+        changed |= checkbox_int(c"Prompts at their objects", &mut st.xrPromptsAtObjects);
+        ui::tooltip(c"The game's interaction prompt (Talk, Open, Get in, Pick up...) hangs at the thing it belongs to\ninstead of on the interaction panel: beside a person's head, at a car's door, just above a device or a\ndoor. Looked far away from, it goes back to the panel. Off: prompts stay on the panel.");
         changed |= ui::slider_float(
             c"Interaction FOV",
             &mut st.xrInteractionFov,

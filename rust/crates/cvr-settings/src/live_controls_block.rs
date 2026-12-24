@@ -168,8 +168,11 @@ pub struct LiveControls {
     pub xrMeleePierce: i32,
     /// Drop-lodging mode — opening grip while deeply impaled leaves knives/swords lodged in enemies (0 = off)
     pub xrMeleePierceDrop: i32,
+    /// the game's interaction prompt at the thing it belongs to (mechanics/prompts.rs): 1 = on (default), 0 = left on
+    /// the interaction panel
+    pub xrPromptsAtObjects: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControls>() == 452);
+const _: () = assert!(core::mem::size_of::<LiveControls>() == 456);
 
 impl LiveControls {
     /// `LiveControls{}`: the default member initializers of include/Core/LiveControls.hpp, zero elsewhere.
@@ -287,6 +290,7 @@ impl LiveControls {
             xrWeaponGripHold: 1,
             xrMeleePierce: 1,
             xrMeleePierceDrop: 0,
+            xrPromptsAtObjects: 1,
     };
 }
 
@@ -337,7 +341,7 @@ mod default_tests {
     /// include/Core/LiveControls.hpp).
     #[test]
     fn default_is_the_cpp_value() {
-        const CPP: [&str; 12] = [
+        const CPP: [&str; 13] = [
             "000000000000000000000000000000000000000000000000000000000000000000000000010000000000704201000000",
             "0000000000000000000000400000964200008c420000c03f00000000010000000000803f0000803f0000000000000000",
             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -352,6 +356,8 @@ mod default_tests {
             "01000000",
             // xrMeleePierce (1) + xrMeleePierceDrop (0) (Rust only, 2026-12-17)
             "0100000000000000",
+            // xrPromptsAtObjects (1) (Rust only, 2026-12-21)
+            "01000000",
         ];
         let expected: Vec<u8> = CPP
             .concat()
