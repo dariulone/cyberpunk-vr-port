@@ -1551,53 +1551,6 @@ if (g_VRRecordFK) {
                             rhWristModel[0] = target[0];
                             rhWristModel[1] = target[1];
                             rhWristModel[2] = target[2];
-
-                            // SHAKE, MEASURED AT THREE LEVELS. Every rate and coherence check has
-                            // come back clean, so the next question is not where the data comes
-                            // from but where the wobble is ADDED. Smooth motion has a small second
-                            // difference; a shake has a large one. Same metric on the raw
-                            // controller offset, on the anchor, and on the final target tells
-                            // which stage introduces it -- runtime noise, the anchor, or the
-                            // composition in between. Runs once per fresh solve, so consecutive
-                            // samples are consecutive frames.
-                            {
-                                static float hp[5][3][2] = {};   // [level][axis][age]
-                                static int   hn = 0;
-                                float av[3] = {0.0f, 0.0f, 0.0f};
-                                VRIK_ResolveViewPos(av);   // pure; vpView is scoped inside the branch
-                                // Two more levels, BELOW the target: the wrist can sit perfectly
-                                // still while the arm still flickers, because the arm also hangs
-                                // off the shoulder and the shoulder off the body camera. If those
-                                // move, the IK bends the limb differently every frame -- visible
-                                // as shaking arms with a motionless hand.
-                                const float lv[5][3] = {
-                                    { vrPos[0], vrPos[1], vrPos[2] },
-                                    { av[0], av[1], av[2] },
-                                    { target[0], target[1], target[2] },
-                                    { shoulderModelR[0], shoulderModelR[1], shoulderModelR[2] },
-                                    { camModelPos ? camModelPos[0] : 0.0f,
-                                      camModelPos ? camModelPos[1] : 0.0f,
-                                      camModelPos ? camModelPos[2] : 0.0f } };
-                                if (hn >= 2) {
-                                    for (int L = 0; L < 5; ++L) {
-                                        float a2 = 0.0f;
-                                        for (int k = 0; k < 3; ++k) {
-                                            const float d = lv[L][k] - 2.0f * hp[L][k][0] + hp[L][k][1];
-                                            a2 += d * d;
-                                        }
-                                        const float mm = std::sqrt(a2) * 1000.0f;
-                                        const int slot = (L < 3) ? (224 + L) : (231 + (L - 3));
-                                        if (mm < 500.0f && mm > g_pSharedHands[slot])
-                                            g_pSharedHands[slot] = mm;
-                                    }
-                                }
-                                for (int L = 0; L < 5; ++L)
-                                    for (int k = 0; k < 3; ++k) {
-                                        hp[L][k][1] = hp[L][k][0];
-                                        hp[L][k][0] = lv[L][k];
-                                    }
-                                if (hn < 2) ++hn;
-                            }
                             rhWristValid = true;
                             // LAST THING BEFORE THE SOLVE, on purpose. An earlier call site right after
                             // VRIK_BuildHandTarget was measured to do nothing at all: the gizmo path
