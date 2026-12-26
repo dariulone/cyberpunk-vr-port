@@ -170,4 +170,5 @@ static const ProfNameEntry k_prof_node_names[] = {
     { 0x3559F80, "AccelerationStructureUpdateDynamic" },
     { 0x355A1D0, "AccelerationStructureUpdateEpilogue" },
     { 0x3559D30, "AccelerationStructureUpdateStatic" },
+    { 0x345E860, "DynamicStereoController" },
 };
