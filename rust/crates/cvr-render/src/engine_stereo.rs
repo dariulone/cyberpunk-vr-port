@@ -33,6 +33,18 @@ const WEAPON_CONVERGENCE_RVA: usize = 0x4CE3A80;
 /// The view's render feature bits; 98 is the stereo frame.
 const VIEW_FEATURES: usize = 0x25B0;
 const STEREO_FEATURE: usize = 98;
+/// Feature 99 (`f1` bit 35): Samsung Odyssey 3D `CRenderNode_DynamicStereoController` (`0x345E860`).
+/// `FullBuild` (`0x3430993` / `0x34361DC` -> `0x3445AD0`) omits the node when clear, and
+/// `CRenderNode_DynamicStereoController::Work` (`0x345E893..0x345E8A0`) also checks it.
+pub const DYNAMIC_STEREO_CONTROLLER_FLAG_F1: u64 = 1 << (99 - 64);
+/// Drops feature 99 (`DynamicStereoController`) from MAIN's `f1` only while engine stereo and the skip switch are on.
+pub fn main_f1_without_dynamic_stereo(f1: u64, engine_stereo: bool, skip: bool) -> u64 {
+    if engine_stereo && skip {
+        f1 & !DYNAMIC_STEREO_CONTROLLER_FLAG_F1
+    } else {
+        f1
+    }
+}
 /// Far enough that the off-axis term is noise: both eyes look straight ahead, as a headset's do.
 const PARALLEL: f32 = 1.0e6;
 
@@ -1372,5 +1384,23 @@ mod tests {
         assert_eq!(ui_view_narrowing(core::ptr::null()), 1.0);
         let local = 0u64;
         assert!(as_one_eye_view(&local as *const u64 as *const c_void).is_none());
+    }
+
+    #[test]
+    fn dynamic_stereo_controller_bit_99_dropped_only_under_engine_stereo() {
+        let stereo98 = 1u64 << (STEREO_FEATURE - 64);
+        let f1 = 0x0000_0000_A0BF_8010u64 | stereo98 | DYNAMIC_STEREO_CONTROLLER_FLAG_F1;
+        let expected = f1 & !DYNAMIC_STEREO_CONTROLLER_FLAG_F1;
+        assert_eq!(main_f1_without_dynamic_stereo(f1, true, true), expected);
+        assert_ne!(
+            expected & stereo98,
+            0,
+            "feature 98 (engine stereo) must remain set"
+        );
+        assert_eq!(expected & DYNAMIC_STEREO_CONTROLLER_FLAG_F1, 0);
+        // No-op when engine stereo or skip switch is off.
+        assert_eq!(main_f1_without_dynamic_stereo(f1, true, false), f1);
+        assert_eq!(main_f1_without_dynamic_stereo(f1, false, true), f1);
+        assert_eq!(main_f1_without_dynamic_stereo(f1, false, false), f1);
     }
 }

@@ -195,6 +195,12 @@ const SHADING_RATE_IMAGE_FLAG_F1: u64 = 1 << 20;
 /// dispatch, and eight other sites test it. FlagCompute sets it only when VRS is in use (+27F6E5) while 84 stays set
 /// (+27F860): 84 on and 87 off is the engine's own no-VRS state.
 const SHADING_RATE_USE_FLAG_F1: u64 = 1 << (87 - 64);
+/// Live switch: 1 skips Samsung Odyssey 3D `CRenderNode_DynamicStereoController` (`0x345E860`, render feature 99 /
+/// `f1` bit 35) under engine stereo. Both `FullBuild` (`0x3430993` / `0x34361DC` -> `0x3445AD0`) and
+/// `CRenderNode_DynamicStereoController::Work` (`0x345E893..0x345E8A0`) read bit 35. Its separation/convergence
+/// outputs are unused in OpenXR VR.
+#[no_mangle]
+pub static CyberpunkVR_SkipDynamicStereoController: AtomicU32 = AtomicU32::new(1);
 /// 2.5's MAIN flags until the real MAIN view is known.
 const BOOTSTRAP_MAIN_FLAGS: [u64; 2] = [0x7800_017F_AD75_FF51, 0x0000_0000_A0BF_8010];
 /// Group 70 (DLSS); the upscaler groups 70/72/73/74/76/78 (2.31: 69/71/72/73).
@@ -707,7 +713,11 @@ pub unsafe extern "C" fn cvr_fg_flag_compute(a1: *mut c_void, a2: i64, a3: i64, 
     if res != 0 && ctx != 0 && ctx == MAIN_CTX.load(Acquire) && read::<u64>(ctx + 0x28) == Some(0) {
         let out = res as usize;
         if let Some(f1) = read::<u64>(out + 8) {
-            let nf1 = skip_main_rate_image(f1);
+            let nf1 = crate::engine_stereo::main_f1_without_dynamic_stereo(
+                skip_main_rate_image(f1),
+                crate::engine_stereo::enabled(),
+                CyberpunkVR_SkipDynamicStereoController.load(Relaxed) != 0,
+            );
             if nf1 != f1 {
                 write(out + 8, nf1);
             }

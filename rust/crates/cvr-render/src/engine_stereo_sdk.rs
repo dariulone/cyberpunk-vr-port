@@ -54,6 +54,9 @@ const DESTROY: usize = 32;
 const DEPTH_GRID_VEC: usize = 0x13A0;
 const DEPTH_GRID_WIDTH: usize = 0x13C0;
 const DEPTH_GRID_HEIGHT: usize = 0x13C4;
+/// cameraPos.w read by `GetDynamicCrosshairOffsetAndScale` (`0x33DC560`): if `CRenderNode_DynamicStereoController`
+/// never runs from boot it stays 0.0, making `0.0 / 0.0 = NaN` clamp Smart-weapon crosshair disparity to `-0.005f`.
+const CAMERA_POS_W: usize = 0x6CC;
 const DEPTH_GRID_ASSIGN_RVA: usize = 0x346_0780;
 const DEPTH_GRID_W: u32 = 80;
 const DEPTH_GRID_H: u32 = 72;
@@ -299,6 +302,9 @@ pub unsafe extern "C" fn cvr_engine_stereo_wrapper_ctor(wrapper: *mut u8) -> *mu
                 &fill,
             );
         }
+    }
+    if core::ptr::read_unaligned(wrapper.add(CAMERA_POS_W) as *const f32) == 0.0 {
+        core::ptr::write_unaligned(wrapper.add(CAMERA_POS_W) as *mut f32, 1.0);
     }
     write_cvars(ARMED.load(Relaxed));
     log(&format!(
