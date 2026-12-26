@@ -195,6 +195,15 @@ const SHADING_RATE_IMAGE_FLAG_F1: u64 = 1 << 20;
 /// dispatch, and eight other sites test it. FlagCompute sets it only when VRS is in use (+27F6E5) while 84 stays set
 /// (+27F860): 84 on and 87 off is the engine's own no-VRS state.
 const SHADING_RATE_USE_FLAG_F1: u64 = 1 << (87 - 64);
+/// Feature 99 (`f1` bit 35): Samsung Odyssey 3D `CRenderNode_DynamicStereoController` (`0x345E860`), the sole consumer
+/// of bit 35 in `Cyberpunk2077.exe` (`0x345E896`). OpenXR VR overrides its separation/convergence outputs.
+const DYNAMIC_STEREO_CONTROLLER_FLAG_F1: u64 = 1 << (99 - 64);
+/// Live switch: 1 skips CRenderNode_DynamicStereoController (0x345E860, render feature 99 / f1 bit 35)
+/// under engine stereo — Samsung Odyssey 3D's dynamic depth-grid pass whose separation/convergence outputs
+/// are unused in OpenXR VR.
+#[unsafe(no_mangle)]
+pub static CyberpunkVR_SkipDynamicStereoController: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(1);
 /// 2.5's MAIN flags until the real MAIN view is known.
 const BOOTSTRAP_MAIN_FLAGS: [u64; 2] = [0x7800_017F_AD75_FF51, 0x0000_0000_A0BF_8010];
 /// Group 70 (DLSS); the upscaler groups 70/72/73/74/76/78 (2.31: 69/71/72/73).
@@ -297,6 +306,13 @@ fn supported_hardware_flags(flags: u64) -> u64 {
 fn main_f1_without_unused_rate_image(f1: u64, engine_stereo: bool, vrs_mode: i32, adaptive_cutoff: f32, hidden: bool, lights_mode: u32) -> u64 {
     if engine_stereo && !crate::rate_foveation::rate_image_used(vrs_mode, adaptive_cutoff, hidden, lights_mode) {
         f1 & !SHADING_RATE_USE_FLAG_F1
+    } else {
+        f1
+    }
+}
+fn main_f1_without_dynamic_stereo(f1: u64, engine_stereo: bool, skip: bool) -> u64 {
+    if engine_stereo && skip {
+        f1 & !DYNAMIC_STEREO_CONTROLLER_FLAG_F1
     } else {
         f1
     }
@@ -707,7 +723,11 @@ pub unsafe extern "C" fn cvr_fg_flag_compute(a1: *mut c_void, a2: i64, a3: i64, 
     if res != 0 && ctx != 0 && ctx == MAIN_CTX.load(Acquire) && read::<u64>(ctx + 0x28) == Some(0) {
         let out = res as usize;
         if let Some(f1) = read::<u64>(out + 8) {
-            let nf1 = skip_main_rate_image(f1);
+            let nf1 = main_f1_without_dynamic_stereo(
+                skip_main_rate_image(f1),
+                crate::engine_stereo::enabled(),
+                CyberpunkVR_SkipDynamicStereoController.load(Relaxed) != 0,
+            );
             if nf1 != f1 {
                 write(out + 8, nf1);
             }
@@ -1241,5 +1261,19 @@ mod tests {
         let live = 0x0000_000C_A0BF_8210u64;
         assert_ne!(live & SHADING_RATE_USE_FLAG_F1, 0);
         assert_eq!(main_f1_without_unused_rate_image(live, true, 0, 0.0, true, 0), 0x0000_000C_A03F_8210);
+    }
+
+    #[test]
+    fn dynamic_stereo_controller_bit_99_dropped_only_under_engine_stereo() {
+        let stereo98 = 1u64 << (98 - 64);
+        let f1 = BOOTSTRAP_MAIN_FLAGS[1] | stereo98 | DYNAMIC_STEREO_CONTROLLER_FLAG_F1;
+        let expected = f1 & !DYNAMIC_STEREO_CONTROLLER_FLAG_F1;
+        assert_eq!(main_f1_without_dynamic_stereo(f1, true, true), expected);
+        assert_ne!(expected & stereo98, 0, "feature 98 (engine stereo) must remain set");
+        assert_eq!(expected & DYNAMIC_STEREO_CONTROLLER_FLAG_F1, 0);
+        // No-op when engine stereo or skip switch is off.
+        assert_eq!(main_f1_without_dynamic_stereo(f1, true, false), f1);
+        assert_eq!(main_f1_without_dynamic_stereo(f1, false, true), f1);
+        assert_eq!(main_f1_without_dynamic_stereo(f1, false, false), f1);
     }
 }
