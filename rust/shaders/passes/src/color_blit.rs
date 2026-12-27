@@ -291,25 +291,12 @@ pub fn hud_ps(
     let mut d = vec2(uv.x - (cy2 * cy2) * cx * k_curve.x, uv.y - ((cx * cx) * 2.0) * cy2 * k_curve.y);
     let c2 = (d - 0.5) * 2.0;
 
-    // _1531 and _2347: the scanline flicker.
-    let t = frame.frame_const[0].x;
-    let k = t * 0.005;
-    let st = t.sin();
-    let x1 = saturate(d.x) + 1.0;
-    let yy = (saturate(d.y) + 1.0) - k;
-    let cy = saturate((yy * 650.0).cos().abs());
-    let mut f = saturate(
-        ((st * 0.2 + 0.54) + (saturate(((x1 + k) * 550.0).cos().abs()) + saturate(((x1 - k) * 250.0).cos().abs())) * 0.18)
-            * (cy * 0.4 + 0.6),
-    );
-    f = lerp(1.0, f, p.flicker);
-    let s2 = st * 0.01;
-    let mut scan = (saturate((((s2 + d.y) * 1700.0).cos() + 1.0) * 0.75) * 0.0085 + 0.0015)
-        * ((s2 + 0.54 + st * 0.1) + (saturate(((x1 + k) * 350.0).cos().abs()) + saturate(((x1 - k) * 350.0).cos().abs())) * 0.18)
-        + 0.99;
-    scan = lerp(1.0, scan, p.flicker);
+    let want_glow = k_glow > 0.0 && (k_w1 != 0.0 || k_w2 != 0.0 || k_w4 != 0.0);
+    let want_shadow = k_shadow_s > 0.0;
+    let want_halo = k_bloom_g > 0.0;
 
     // GIVE THE HUD A DISTANCE: only what is sampled out of the HUD surface moves.
+    let d0 = d;
     d.x += p.hud_shift_u;
 
     // Chromatic aberration: R, G and B come from three different taps.
@@ -318,23 +305,44 @@ pub fn hud_ps(
     let b: Vec4 = hud_t.sample_by_lod(*linear, d, 0.0);
     let c: Vec4 = hud_t.sample_by_lod(*linear, d - ao, 0.0);
 
-    let g1: Vec4 = hud_t.sample_by_lod(*linear, d + k_off1 * c2, 1.0);
-    let g2: Vec4 = hud_t.sample_by_lod(*linear, d + k_off2 * c2, 2.0);
-    let g4: Vec4 = hud_t.sample_by_lod(*linear, d + k_off4 * c2, 4.0);
-
     let cover = 1.0 - (a.w + b.w + c.w) * 0.3333333333; // _2175
-    let mut glow = saturate3(f * (k_w2 * rgb(g2) + k_w1 * rgb(g1) + k_w4 * rgb(g4))) * cover;
-    let mut hud = vec3(a.x, b.y, c.z) * p.hud_gain * scan;
-
-    // _1472: the frame exposure every HUD term is scaled by (FrameExposureData's dword 6).
-    let expo = (k_video * (f32::from_bits(expo_buffer[6]) - 1.0)) + 1.0;
 
     // _2318: the shadow the HUD casts, mixing its own alpha with the pyramid's.
-    let su = d - k_shadow;
-    let sharp: Vec4 = hud_t.sample_by_lod(*linear, su, 0.0);
-    let blurred: Vec4 = blur_t.sample_by_lod(*linear, su, (k_shadow_m - 1.0).max(0.0));
-    let a_mix = lerp(sharp.w, blurred.w, saturate(k_shadow_m));
-    let sh = 1.0 - k_shadow_s * saturate(saturate(a_mix).powf(0.82));
+    let sh = if want_shadow {
+        let su = d - k_shadow;
+        let sharp: Vec4 = hud_t.sample_by_lod(*linear, su, 0.0);
+        let blurred: Vec4 = blur_t.sample_by_lod(*linear, su, (k_shadow_m - 1.0).max(0.0));
+        let a_mix = lerp(sharp.w, blurred.w, saturate(k_shadow_m));
+        if a_mix > 0.0 {
+            1.0 - k_shadow_s * saturate(saturate(a_mix).powf(0.82))
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+
+    // Fast path for empty transparent HUD canvas texels when glow/halo are disabled (~90% of pixels).
+    if p.layer_only > 0.5 && !want_glow && !want_halo && a.x.max(b.y.max(c.z)) <= 0.0 && cover >= 1.0 {
+        let transmission = saturate(sh);
+        *out_color = vec4(0.0, 0.0, 0.0, 1.0 - transmission);
+        return;
+    }
+
+    // _1531 and _2347: the scanline flicker.
+    let t = frame.frame_const[0].x;
+    let k = t * 0.005;
+    let st = t.sin();
+    let x1 = saturate(d0.x) + 1.0;
+    let s2 = st * 0.01;
+    let mut scan = (saturate((((s2 + d0.y) * 1700.0).cos() + 1.0) * 0.75) * 0.0085 + 0.0015)
+        * ((s2 + 0.54 + st * 0.1) + (saturate(((x1 + k) * 350.0).cos().abs()) + saturate(((x1 - k) * 350.0).cos().abs())) * 0.18)
+        + 0.99;
+    scan = lerp(1.0, scan, p.flicker);
+
+    let mut hud = vec3(a.x, b.y, c.z) * p.hud_gain * scan;
+    // _1472: the frame exposure every HUD term is scaled by (FrameExposureData's dword 6).
+    let expo = (k_video * (f32::from_bits(expo_buffer[6]) - 1.0)) + 1.0;
 
     // The scene loaded undistorted, as the engine does.
     let scene = if p.layer_only > 0.5 {
@@ -343,16 +351,36 @@ pub fn hud_ps(
         let s: Vec4 = scene_t.sample_by_lod(*linear, uv, 0.0);
         rgb(s)
     };
-    glow *= 1.0 - scene.dot(LUMA) * 0.7; // _2263
+
+    let glow = if want_glow {
+        let yy = (saturate(d0.y) + 1.0) - k;
+        let cy = saturate((yy * 650.0).cos().abs());
+        let mut f = saturate(
+            ((st * 0.2 + 0.54) + (saturate(((x1 + k) * 550.0).cos().abs()) + saturate(((x1 - k) * 250.0).cos().abs())) * 0.18)
+                * (cy * 0.4 + 0.6),
+        );
+        f = lerp(1.0, f, p.flicker);
+        let g1: Vec4 = hud_t.sample_by_lod(*linear, d + k_off1 * c2, 1.0);
+        let g2: Vec4 = hud_t.sample_by_lod(*linear, d + k_off2 * c2, 2.0);
+        let g4: Vec4 = hud_t.sample_by_lod(*linear, d + k_off4 * c2, 4.0);
+        let mut g = saturate3(f * (k_w2 * rgb(g2) + k_w1 * rgb(g1) + k_w4 * rgb(g4))) * cover;
+        g *= 1.0 - scene.dot(LUMA) * 0.7; // _2263
+        let glow_l = g.dot(LUMA);
+        (g - glow_l) * k_sat + glow_l
+    } else {
+        Vec3::ZERO
+    };
 
     let hud_l = hud.dot(LUMA);
-    let glow_l = glow.dot(LUMA);
     hud = (hud - hud_l) * k_sat + hud_l;
-    glow = (glow - glow_l) * k_sat + glow_l;
 
     // _2381 * _2379: the wide HUD halo, added outside the coverage/shadow attenuation.
-    let halo_s: Vec4 = blur_t.sample_by_lod(*linear, d, k_bloom_l);
-    let halo = rgb(halo_s) * (k_bloom_g * expo);
+    let halo = if want_halo {
+        let halo_s: Vec4 = blur_t.sample_by_lod(*linear, d, k_bloom_l);
+        rgb(halo_s) * (k_bloom_g * expo)
+    } else {
+        Vec3::ZERO
+    };
 
     hud *= expo;
     if p.layer_only > 0.5 {

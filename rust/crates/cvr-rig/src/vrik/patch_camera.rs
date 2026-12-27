@@ -72,6 +72,18 @@ pub fn backflip_camera_state() -> (f32, f32, f32) {
     }
 }
 
+/// Returns whether a braindance session is currently active (`g_bdActive != 0`).
+#[inline]
+pub fn bd_active() -> bool {
+    unsafe { g_bdActive.load(Ordering::Relaxed) != 0 }
+}
+
+/// Returns the current engine scene tier (`g_sceneTier`).
+#[inline]
+pub fn scene_tier() -> i32 {
+    unsafe { g_sceneTier.load(Ordering::Relaxed) }
+}
+
 #[allow(non_upper_case_globals)]
 extern "C" {
     static CyberpunkVR_RuntimeDiagnostics: i32;
@@ -1066,7 +1078,15 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         // rotate around take-off horizontal view-right axis `(fy, -fx, 0)` left-multiplied onto
                         // `head` BEFORE HMD composition so both stereo eyes stay locked with free HMD look.
                         let (bp_rad, bp_fx, bp_fy) = backflip_camera_state();
-                        if bp_rad.abs() > 1e-4 && !g_isInVehicle && g_bdActive.load(Ordering::Relaxed) == 0 && g_sceneTier.load(Ordering::Relaxed) < 4 {
+                        let tier = g_sceneTier.load(Ordering::Relaxed);
+                        let bp_blocked = g_isInVehicle
+                            || g_bdActive.load(Ordering::Relaxed) != 0
+                            || tier >= 3
+                            || (tier >= 2 && g_bdScenePoseValid.load(Ordering::Acquire) != 0)
+                            || GetMenuMode() != 0
+                            || GetMenuRectMode() != 0
+                            || cvr_cpp_device_cam_active();
+                        if bp_rad.abs() > 1e-4 && !bp_blocked {
                             let half = bp_rad * 0.5;
                             let s = sin(half);
                             let turn = [bp_fy * s, -bp_fx * s, 0.0, cos(half)];

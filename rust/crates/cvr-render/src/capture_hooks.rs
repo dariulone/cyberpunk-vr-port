@@ -63,6 +63,9 @@ extern "C" {
     static CyberpunkVR_VisionMap: AtomicI32;
     static CyberpunkVR_VisionNode: AtomicU32;
     static CyberpunkVR_VisionPick: AtomicI32;
+    static CyberpunkVR_CullCountProbe: AtomicI32;
+    static CyberpunkVR_TileProbe: AtomicI32;
+    static CyberpunkVR_ExpoProbe: AtomicI32;
     static CyberpunkVR_DebugVisionSnaps: AtomicU64;
     static CyberpunkVR_OpticsExpoHits: AtomicU64;
     static CyberpunkVR_OpticsExpoMirror: AtomicI32;
@@ -377,6 +380,12 @@ pub unsafe extern "C" fn cvr_capture_om_after(
         if !own.is_null() {
             s::MIRROR_OUTPUT.publish(own);
         }
+    }
+    let mirror_node_active = *tls::<bool>(Tls::MirrorCopyNodeActive);
+    let vrcam_active = g_vrcam_ctx_key.load(Relaxed) != 0;
+    if !subbed && !vrcam_active && !mirror_node_active && crate::engine_stereo::enabled() {
+        *tls::<bool>(Tls::InVrcam2Rt) = false;
+        return;
     }
     let render_target = D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32;
     let mut is_2rt_bind = false;
@@ -839,122 +848,135 @@ pub unsafe extern "C" fn cvr_capture_barriers(
             s::TM_INPUTS.update(b.res, b.after());
         }
     }
-    for b in all {
-        // The outline layer: identified by its signature and the dispatch that just covered it, numbered within its
-        // node; the second view's own full-size one copied while the transient is still alive.
-        if CyberpunkVR_VisionSnap.load(Relaxed) != 0 && b.kind == UAV && !b.res.is_null() {
-            let mut vd = D3D12_RESOURCE_DESC::default();
-            if desc_of(b.res, &mut vd)
-                && cvr_vision_layer_signature(&vd)
-                && cvr_vision_matches_dispatch(&vd, tls::<[u32; 3]>(Tls::LastDisp).as_ptr())
-            {
-                let work = *tls::<usize>(Tls::CurrentNodeWork);
-                let rva = if base != 0 && work > base {
-                    (work - base) as u32
-                } else {
-                    0
-                };
-                let node = tls::<usize>(Tls::VisionNode);
-                let ord_cell = tls::<i32>(Tls::VisionOrd);
-                if work != *node {
-                    *node = work;
-                    *ord_cell = 0;
-                }
-                let ord = *ord_cell;
-                *ord_cell += 1;
-                if CyberpunkVR_VisionMap.load(Relaxed) != 0 {
-                    cvr_vision_note_surface(b.res, vrcam, rva, ord);
-                }
-                if vrcam
-                    && rva == CyberpunkVR_VisionNode.load(Relaxed)
-                    && ord == CyberpunkVR_VisionPick.load(Relaxed)
-                    && cvr_vision_is_vrcam_full_size(&vd)
+    let need_vision_uav = CyberpunkVR_VisionSnap.load(Relaxed) != 0
+        && (vrcam || CyberpunkVR_VisionMap.load(Relaxed) != 0);
+    let need_cull_uav = CyberpunkVR_CullCountProbe.load(Relaxed) != 0;
+    let need_uav_to_srv = !crate::engine_stereo::enabled()
+        || g_vrcam_ctx_key.load(Relaxed) != 0
+        || crate::frame_graph::optics_view_active()
+        || CyberpunkVR_TileProbe.load(Relaxed) != 0
+        || CyberpunkVR_ExpoProbe.load(Relaxed) != 0;
+    if need_vision_uav || need_cull_uav || need_uav_to_srv {
+        for b in all {
+            // The outline layer: identified by its signature and the dispatch that just covered it, numbered within its
+            // node; the second view's own full-size one copied while the transient is still alive.
+            if need_vision_uav && b.kind == UAV && !b.res.is_null() {
+                let mut vd = D3D12_RESOURCE_DESC::default();
+                if desc_of(b.res, &mut vd)
+                    && cvr_vision_layer_signature(&vd)
+                    && cvr_vision_matches_dispatch(&vd, tls::<[u32; 3]>(Tls::LastDisp).as_ptr())
                 {
-                    cvr_hud_snapshot_copy(list, b.res, 4, unordered);
-                    (*r.vision_tick).store(tick(), Release);
-                    diag(&CyberpunkVR_DebugVisionSnaps);
+                    let work = *tls::<usize>(Tls::CurrentNodeWork);
+                    let rva = if base != 0 && work > base {
+                        (work - base) as u32
+                    } else {
+                        0
+                    };
+                    let node = tls::<usize>(Tls::VisionNode);
+                    let ord_cell = tls::<i32>(Tls::VisionOrd);
+                    if work != *node {
+                        *node = work;
+                        *ord_cell = 0;
+                    }
+                    let ord = *ord_cell;
+                    *ord_cell += 1;
+                    if CyberpunkVR_VisionMap.load(Relaxed) != 0 {
+                        cvr_vision_note_surface(b.res, vrcam, rva, ord);
+                    }
+                    if vrcam
+                        && rva == CyberpunkVR_VisionNode.load(Relaxed)
+                        && ord == CyberpunkVR_VisionPick.load(Relaxed)
+                        && cvr_vision_is_vrcam_full_size(&vd)
+                    {
+                        cvr_hud_snapshot_copy(list, b.res, 4, unordered);
+                        (*r.vision_tick).store(tick(), Release);
+                        diag(&CyberpunkVR_DebugVisionSnaps);
+                    }
                 }
             }
-        }
-        if b.kind == UAV && !b.res.is_null() {
-            let mut ud = D3D12_RESOURCE_DESC::default();
-            if desc_of(b.res, &mut ud)
-                && ud.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-                && (4..=32).contains(&ud.Width)
-                && (ud.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0
+            if b.kind == UAV && !b.res.is_null() {
+                if need_cull_uav {
+                    let mut ud = D3D12_RESOURCE_DESC::default();
+                    if desc_of(b.res, &mut ud)
+                        && ud.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                        && (4..=32).contains(&ud.Width)
+                        && (ud.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0
+                    {
+                        cvr_census_cull_count_note(list, b.res, ud.Width as u32, vrcam);
+                        cvr_census_cull_count_report();
+                    }
+                }
+                continue;
+            }
+            if !need_uav_to_srv
+                || b.kind != TRANSITION
+                || b.before() != unordered
+                || b.after() != shader_read
+                || b.res.is_null()
             {
-                cvr_census_cull_count_note(list, b.res, ud.Width as u32, vrcam);
-                cvr_census_cull_count_report();
+                continue;
             }
-            continue;
-        }
-        if b.kind != TRANSITION
-            || b.before() != unordered
-            || b.after() != shader_read
-            || b.res.is_null()
-        {
-            continue;
-        }
-        let mut rd = D3D12_RESOURCE_DESC::default();
-        if !(r.get_desc)(b.res, &mut rd) {
-            continue;
-        }
-        // The per-tile light grid publishes on the same transition.
-        if cvr_census_tile_is_grid(&rd) {
-            cvr_census_tile_probe_copy(list, b.res, &rd, b.after(), vrcam);
-            continue;
-        }
-        // The adapted-exposure accumulator (a 28-byte buffer leaving UAV), attributed by the virtual camera's name
-        // hash: 0 is MAIN, g_vrcam_ctx_key the port's second view; every other view (a probe face, the desktop
-        // window) is neither -- an unresolved view is never guessed.
-        if rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
-            || rd.Width != 28
-            || !*tls::<bool>(Tls::ActiveViewKnown)
-        {
-            continue;
-        }
-        let vrcam_key = g_vrcam_ctx_key.load(Acquire);
-        let key = *tls::<u64>(Tls::ActiveViewKey);
-        let is_vrcam = vrcam_key != 0 && key == vrcam_key;
-        let is_main = key == 0;
-        if key == r.optics_feed_hash {
-            // An auxiliary view may never become a source: a shared eye resource is refused first.
-            if b.res != (*r.expo_main).load(Acquire) && b.res != (*r.expo_vrcam).load(Acquire) {
-                CyberpunkVR_OpticsExpoHits.fetch_add(1, Relaxed);
-                cvr_census_expo_probe_copy(list, b.res, 2);
-                if CyberpunkVR_OpticsExpoMirror.load(Relaxed) != 0 {
-                    cvr_census_expo_mirror(list, b.res, true);
+            let mut rd = D3D12_RESOURCE_DESC::default();
+            if !(r.get_desc)(b.res, &mut rd) {
+                continue;
+            }
+            // The per-tile light grid publishes on the same transition.
+            if cvr_census_tile_is_grid(&rd) {
+                cvr_census_tile_probe_copy(list, b.res, &rd, b.after(), vrcam);
+                continue;
+            }
+            // The adapted-exposure accumulator (a 28-byte buffer leaving UAV), attributed by the virtual camera's name
+            // hash: 0 is MAIN, g_vrcam_ctx_key the port's second view; every other view (a probe face, the desktop
+            // window) is neither -- an unresolved view is never guessed.
+            if rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+                || rd.Width != 28
+                || !*tls::<bool>(Tls::ActiveViewKnown)
+            {
+                continue;
+            }
+            let vrcam_key = g_vrcam_ctx_key.load(Acquire);
+            let key = *tls::<u64>(Tls::ActiveViewKey);
+            let is_vrcam = vrcam_key != 0 && key == vrcam_key;
+            let is_main = key == 0;
+            if key == r.optics_feed_hash {
+                // An auxiliary view may never become a source: a shared eye resource is refused first.
+                if b.res != (*r.expo_main).load(Acquire) && b.res != (*r.expo_vrcam).load(Acquire) {
+                    CyberpunkVR_OpticsExpoHits.fetch_add(1, Relaxed);
+                    cvr_census_expo_probe_copy(list, b.res, 2);
+                    if CyberpunkVR_OpticsExpoMirror.load(Relaxed) != 0 {
+                        cvr_census_expo_mirror(list, b.res, true);
+                    }
+                }
+                continue;
+            }
+            if !is_vrcam && !is_main {
+                continue;
+            }
+            let slot = if is_vrcam {
+                &*r.expo_vrcam
+            } else {
+                &*r.expo_main
+            };
+            let prev = slot.swap(b.res, AcqRel);
+            if prev != b.res {
+                if let Some(res) = ID3D12Resource::from_raw_borrowed(&b.res) {
+                    core::mem::forget(res.clone());
+                }
+                if !prev.is_null() {
+                    drop(ID3D12Resource::from_raw(prev));
                 }
             }
-            continue;
-        }
-        if !is_vrcam && !is_main {
-            continue;
-        }
-        let slot = if is_vrcam {
-            &*r.expo_vrcam
-        } else {
-            &*r.expo_main
-        };
-        let prev = slot.swap(b.res, AcqRel);
-        if prev != b.res {
-            if let Some(res) = ID3D12Resource::from_raw_borrowed(&b.res) {
-                core::mem::forget(res.clone());
+            if is_vrcam {
+                CyberpunkVR_DebugExpoVrcam.store(b.res as u64, Relaxed);
+                cvr_census_expo_probe_copy(list, b.res, 1);
+                cvr_census_expo_mirror(list, b.res, true);
+            } else {
+                CyberpunkVR_DebugExpoMain.store(b.res as u64, Relaxed);
+                cvr_census_expo_mirror(list, b.res, false);
+                cvr_census_expo_probe_copy(list, b.res, 0);
+                cvr_census_expo_probe_report();
+                cvr_census_tile_probe_report();
             }
-            if !prev.is_null() {
-                drop(ID3D12Resource::from_raw(prev));
-            }
-        }
-        if is_vrcam {
-            CyberpunkVR_DebugExpoVrcam.store(b.res as u64, Relaxed);
-            cvr_census_expo_probe_copy(list, b.res, 1);
-            cvr_census_expo_mirror(list, b.res, true);
-        } else {
-            CyberpunkVR_DebugExpoMain.store(b.res as u64, Relaxed);
-            cvr_census_expo_mirror(list, b.res, false);
-            cvr_census_expo_probe_copy(list, b.res, 0);
-            cvr_census_expo_probe_report();
-            cvr_census_tile_probe_report();
         }
     }
     // In-node, in-order state of the captured target and of the tonemap RT0 (same recording thread): the inline

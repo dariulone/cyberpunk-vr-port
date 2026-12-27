@@ -23,8 +23,8 @@ extern "C" {
 pub const DEFAULT_SLIDE_CRUISE: f32 = 5.5;
 pub const BACKFLIP_GRAVITY: f32 = 9.81;
 pub const BACKFLIP_CARRY: f32 = 0.30;
-const COMMAND_LIFE_MS: u64 = 120;
-const FOOT_LIFE_MS: u64 = 130;
+const COMMAND_LIFE_MS: u64 = 100;
+const FOOT_LIFE_MS: u64 = 110;
 const DUAL_WALL_WINDOW: f32 = 0.30;
 const GRIP_WINDOW: f32 = 0.56;
 
@@ -1244,6 +1244,49 @@ impl Default for FinisherApproach {
 }
 
 impl FinisherApproach {
+    pub fn begin(&mut self, from: Vec3, to: Vec3) -> bool {
+        if self.phase == ApproachPhase::Moving || !from.finite() || !to.finite() {
+            return false;
+        }
+        let offset = to.sub(from);
+        let range = offset.x.hypot(offset.y);
+        if !(range >= 0.43 && range <= 9.1 && offset.z.abs() <= range * 0.7) {
+            return false;
+        }
+        self.ground_dash = false;
+        self.start = from;
+        self.last = from;
+        self.goal = to;
+        self.elapsed = 0.0;
+        self.blocked = 0.0;
+        self.duration = (range / 9.0).clamp(0.18, 0.45);
+        self.max_speed = 14.0;
+        self.min_down_vel = -1.0;
+        self.max_up_vel = 1.0;
+        self.arrive_tol = 0.035;
+        self.air_dive = false;
+        self.z_arrive_tol = 0.20;
+        self.retarget_max_xy = 2.2;
+        self.retarget_max_z = 1.0;
+        self.stall_tol = 0.24;
+        self.stall_limit = 0.20;
+        self.overrun_limit = 0.37;
+        self.ignore_z_arrive = false;
+        self.phase = ApproachPhase::Moving;
+        true
+    }
+
+    /// Mode 9 (`finisher_approach.hpp:41-47`): horizontal leg-driven Ground Dash / Charged Leap.
+    pub fn begin_ground_dash(&mut self, from: Vec3, to: Vec3) -> bool {
+        if !self.begin(from, to) {
+            return false;
+        }
+        self.duration = (0.14 + to.sub(from).len() * 0.062).clamp(0.22, 0.41);
+        self.ground_dash = true;
+        self.max_speed = 15.0;
+        true
+    }
+
     pub fn begin_air_dive(&mut self, from: Vec3, to: Vec3) -> bool {
         if self.phase == ApproachPhase::Moving || !from.finite() || !to.finite() {
             return false;
@@ -1903,6 +1946,30 @@ fn solve_tuck(leg: &Leg, parent: Quat, thigh: Quat, foot: Quat, side: usize) -> 
     solve_leg(leg, target, parent, thigh, foot, side, false)
 }
 
+/// Exact `climb_ik.hpp:485-495`: swing the leading knee through, extend the trailing leg, then lift its heel.
+fn solve_dash_step(
+    leg: &Leg,
+    parent: Quat,
+    thigh: Quat,
+    foot: Quat,
+    side: usize,
+    lead: usize,
+    phase: f32,
+) -> Option<[Quat; 3]> {
+    let forward = qrot(parent, Vec3::new(-0.245, -0.970, 0.0));
+    let up = qrot(parent, Vec3::new(0.0, 0.0, 1.0)).cross(forward);
+    let wave = |t: f32| (core::f32::consts::PI * t.clamp(0.0, 1.0)).sin();
+    let lift = if side == lead { wave(phase / 0.82) } else { wave((phase - 0.34) / 0.66) };
+    let stride = if side == lead {
+        0.40 * wave(phase * 0.84)
+    } else {
+        -0.33 * wave(phase * 1.1 + 0.10)
+    };
+    let drop = (0.96 * 0.96 - stride * stride).max(0.0).sqrt() - 0.25 * lift;
+    let ankle = leg.hip.add(forward.mul(stride).sub(up.mul(drop)).mul(leg.reach()));
+    solve_leg(leg, FootTarget { ankle, sole_normal: up, toe: forward }, parent, thigh, foot, side, true)
+}
+
 // ---------------------------------------------------------------------------
 // Unified Runtime State (1-to-1 with `climb_bridge.cpp` statics)
 // ---------------------------------------------------------------------------
@@ -1962,6 +2029,7 @@ struct Runtime {
     approach: FinisherApproach,
     approach_time: u64,
     approach_clock: Option<Instant>,
+    dash_lead: usize,
 }
 
 impl Default for Runtime {
@@ -1990,6 +2058,7 @@ impl Default for Runtime {
             approach: FinisherApproach::default(),
             approach_time: 0,
             approach_clock: None,
+            dash_lead: 1,
         }
     }
 }
@@ -2079,6 +2148,7 @@ static RUNTIME: Mutex<Runtime> = Mutex::new(Runtime {
     },
     approach_time: 0,
     approach_clock: None,
+    dash_lead: 1,
 });
 
 /// Reset all climb / mantle / launch / approach / leg-IK state (on player swap / scene change / disable).
@@ -2375,6 +2445,34 @@ pub fn submit_foot_probes(preferred: [Vec3; 2], probes: [&[Surface]; 2]) -> bool
 // AirDive / FinisherApproach controls
 // ---------------------------------------------------------------------------
 
+pub fn begin_ground_dash(from: Vec3, to: Vec3, lead_side: usize) -> bool {
+    let now = unsafe { now_ms() };
+    let Ok(mut rt) = RUNTIME.lock() else { return false };
+    rt.approach = FinisherApproach::default();
+    if rt.approach.begin_ground_dash(from, to) {
+        rt.approach_time = now;
+        rt.approach_clock = Some(Instant::now());
+        rt.dash_lead = lead_side.min(1);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn keep_approach_alive(retarget_to: Option<Vec3>) -> ApproachPhase {
+    keep_air_dive_alive(retarget_to)
+}
+
+pub fn dash_progress() -> f32 {
+    let now = unsafe { now_ms() };
+    let Ok(rt) = RUNTIME.lock() else { return 0.0 };
+    if rt.approach.phase == ApproachPhase::Moving && now.saturating_sub(rt.approach_time) <= COMMAND_LIFE_MS {
+        rt.approach.dash_progress()
+    } else {
+        0.0
+    }
+}
+
 pub fn begin_air_dive(from: Vec3, to: Vec3) -> bool {
     let now = unsafe { now_ms() };
     let Ok(mut rt) = RUNTIME.lock() else { return false };
@@ -2428,11 +2526,20 @@ pub unsafe fn apply_feet(buffer: *mut u8, count: i32) -> bool {
         }
         _ => 0.0,
     };
-    if now.saturating_sub(rt.frame_time) > COMMAND_LIFE_MS
-        || (rt.motion.body_velocity.is_none()
-            && tuck <= 0.0
-            && rt.feet[0].weight <= 0.0
-            && rt.feet[1].weight <= 0.0)
+    let phase = if rt.approach.phase == ApproachPhase::Moving && now.saturating_sub(rt.approach_time) <= COMMAND_LIFE_MS {
+        rt.approach.dash_progress()
+    } else {
+        0.0
+    };
+    let ramp = (phase / 0.22).min((1.0 - phase) / 0.35).clamp(0.0, 1.0);
+    let dash = ramp * ramp * (3.0 - 2.0 * ramp);
+    let dash_lead = rt.dash_lead;
+    if dash <= 0.0
+        && (now.saturating_sub(rt.frame_time) > COMMAND_LIFE_MS
+            || (rt.motion.body_velocity.is_none()
+                && tuck <= 0.0
+                && rt.feet[0].weight <= 0.0
+                && rt.feet[1].weight <= 0.0))
     {
         return false;
     }
@@ -2523,23 +2630,36 @@ pub unsafe fn apply_feet(buffer: *mut u8, count: i32) -> bool {
 
     let bones = core::slice::from_raw_parts_mut(buffer as *mut Bone, count as usize);
 
-    // Backflip leg tuck
-    if tuck > 0.0 {
+    // Backflip leg tuck or Ground Dash stride (`climb_bridge.cpp:1259-1297`)
+    if tuck > 0.0 || dash > 0.0 {
         let mut both = [[[0.0f32, 0.0, 0.0, 1.0]; 3]; 2];
         for side in 0..2 {
             let Some((joints, leg)) = rigs[side] else { return false };
             let parent = g_VRBoneParent[joints[0] as usize] as usize;
-            let Some(solved) = solve_tuck(
-                &leg,
-                g_fkRot[parent],
-                g_fkRot[joints[0] as usize],
-                g_fkRot[joints[2] as usize],
-                side,
-            ) else {
+            let Some(solved) = (if dash > 0.0 {
+                solve_dash_step(
+                    &leg,
+                    g_fkRot[parent],
+                    g_fkRot[joints[0] as usize],
+                    g_fkRot[joints[2] as usize],
+                    side,
+                    dash_lead,
+                    phase,
+                )
+            } else {
+                solve_tuck(
+                    &leg,
+                    g_fkRot[parent],
+                    g_fkRot[joints[0] as usize],
+                    g_fkRot[joints[2] as usize],
+                    side,
+                )
+            }) else {
                 return false;
             };
             both[side] = solved;
         }
+        let blend_w = if dash > 0.0 { dash } else { tuck };
         for side in 0..2 {
             let (joints, _) = rigs[side].unwrap();
             let wall_w = (rt.feet[side].weight - dt * 6.5).max(0.0);
@@ -2552,7 +2672,7 @@ pub unsafe fn apply_feet(buffer: *mut u8, count: i32) -> bool {
                         from = qblend(from, filt[j], wall_w);
                     }
                 }
-                bones[idx].rotation = qblend(from, both[side][j], tuck);
+                bones[idx].rotation = qblend(from, both[side][j], blend_w);
                 s_bendLegOwned[idx] = true;
             }
         }
@@ -2789,5 +2909,29 @@ mod tests {
         }
         assert_eq!(fa.phase, ApproachPhase::Arrived);
         assert!(pos.sub(Vec3::new(0.0, 4.0, 1.0)).len() < 0.35);
+    }
+
+    #[test]
+    fn ground_dash_reaches_target_with_dash_progress() {
+        let mut fa = FinisherApproach::default();
+        assert!(fa.begin_ground_dash(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 2.5, 0.0)));
+        let mut pos = Vec3::ZERO;
+        let mut mid_prog = 0.0f32;
+        for step in 0..60 {
+            if let Some(v) = fa.tick(pos, 0.016) {
+                pos = pos.add(v.mul(0.016));
+                if step == 8 {
+                    mid_prog = fa.dash_progress();
+                }
+            } else {
+                break;
+            }
+            if fa.phase == ApproachPhase::Arrived {
+                break;
+            }
+        }
+        assert!(mid_prog > 0.25 && mid_prog < 0.95, "mid dash progress={mid_prog}");
+        assert_eq!(fa.phase, ApproachPhase::Arrived);
+        assert!(pos.sub(Vec3::new(0.0, 2.5, 0.0)).len() < 0.10, "pos={pos:?}");
     }
 }

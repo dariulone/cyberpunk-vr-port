@@ -49,7 +49,7 @@ extern "C" {
     static CyberpunkVR_PresentTiming: [AtomicU64; 8];
     static CyberpunkVR_SinglePass: AtomicU32;
 }
-fn frame() -> u64 {
+pub(crate) fn frame() -> u64 {
     // SAFETY: an export of the plugin.
     unsafe { CyberpunkVR_PresentTiming[0].load(Relaxed) }
 }
@@ -237,6 +237,8 @@ fn enabled() -> bool {
 /// A learned chunk of the stage ended clean or not (a ban that starts is logged).
 fn learn(stage: u32, now: u64, clean: bool) {
     if crate::engine_single_pass_rules::learned(stage, now, clean) {
+        #[cfg(feature = "rust-build")]
+        crate::virtual_geometry::groups::a_stage_is_the_engines();
         let why = CyberpunkVR_EngineSinglePassStageWhy.get(stage as usize).map_or(0, |w| w.load(Relaxed));
         cvr_host::log!("[engine-single-pass] stage {} recorded twice again: its eyes' records differ (frame {now}, why {why:#010X})\n", stage_label(stage));
     }
@@ -331,6 +333,15 @@ pub(crate) fn learned_draw(list: usize, signature: u64) {
         let stage = with(|t| t.stage);
         note_why(stage, 12);
     }
+}
+/// The stage this thread records for the main view's stereo scene pass (once for both eyes, or for each while it is
+/// learned); Err(true) inside the scene pass driver but outside such a record.
+#[inline]
+pub(crate) fn scene_stage() -> Result<u32, bool> {
+    with(|t| match t.phase {
+        Phase::Broadcast | Phase::LearnLeft | Phase::LearnRight if t.recording != 0 => Ok(t.stage),
+        _ => Err(t.driver != 0),
+    })
 }
 /// The right eye's viewport offset in pixels (from the two switches' viewports).
 pub(crate) fn right_dx() -> i32 {

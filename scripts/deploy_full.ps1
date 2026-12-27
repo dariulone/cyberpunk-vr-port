@@ -53,7 +53,10 @@ $packed = @($relativeFiles | Where-Object { $_ -like "$archiveFolder\*.archive" 
 if ($packed.Count -ne 1 -or $packed[0] -ne "$archiveFolder\cyberpunkvrport.archive") {
     throw 'Full package must contain one unified cyberpunkvrport.archive'
 }
-foreach ($name in @('cpvr_blade_mark.archive', 'cpvr_scope_housings.archive', 'cpvr_lobby_controls.archive')) {
+foreach ($name in @('cpvr_blade_mark.archive', 'cpvr_scope_housings.archive', 'cpvr_lobby_controls.archive',
+    'PhysicalCombatOverhaulVRMantisAssets.archive', 'PhysicalCombatOverhaulVRMantisAssets.archive.xl',
+    'PhysicalCombatOverhaulVRMantisHybrid.archive', 'PhysicalCombatOverhaulVRMantisHybrid.archive.xl',
+    'PhysicalCombatOverhaulVRMantisKatana.archive', 'PhysicalCombatOverhaulVRMantisKatana.archive.xl')) {
     $retiredScripts += @("$archiveFolder\$name", "archive\pc\mod\$name")
 }
 foreach ($rel in $retiredScripts) {

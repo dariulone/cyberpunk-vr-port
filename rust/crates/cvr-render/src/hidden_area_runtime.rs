@@ -724,9 +724,14 @@ pub unsafe extern "C" fn cvr_hidden_area_dsv_created(
     match target.filter(|t| t.width != 0) {
         Some(t) => {
             dsvs.insert(handle, t);
+            #[cfg(feature = "rust-build")]
+            crate::virtual_geometry::live_gpu::note_dsv_created(resource, t.format, handle);
         }
         None => {
             dsvs.remove(&handle);
+            // (another view stands there now: what was known of the handle is not of it)
+            #[cfg(feature = "rust-build")]
+            crate::virtual_geometry::live_gpu::note_dsv_created(core::ptr::null_mut(), 0, handle);
         }
     }
 }

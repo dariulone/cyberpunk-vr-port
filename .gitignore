@@ -58,6 +58,9 @@ tools/body_rotation_tests/__pycache__/
 !tools/render_parity_tests/
 !tools/asym_tests/
 tools/asym_tests/__pycache__/
+!tools/virtual_geometry/
+!tools/virtual_geometry/*.py
+tools/virtual_geometry/__pycache__/
 !tools/game_settings_tests/
 !tools/launcher_tests/
 !tools/steam_frame_tests/
@@ -73,6 +76,7 @@ releases/
 !tools/story_attention_tests/*.py
 !tools/asym_tests/*.py
 !tools/debug_draw/*.py
+!tools/virtual_geometry/*.py
 tools/story_attention_tests/__pycache__/
 tools/vrik_tests/__pycache__/
 tools/roomscale_tests/__pycache__/

@@ -25,9 +25,53 @@ fn dxc() -> PathBuf {
     found.pop().expect("dxc.exe: set CVR_DXC or install the Windows SDK")
 }
 
+/// Virtual geometry's shaders of virtual_geometry/groups, for the tests too.
+fn group_shaders() {
+    for name in ["vg_group_args", "vg_group_proof", "vg_group_cut", "vg_group_cut_copy", "vg_group_depths"] {
+        let source = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join(format!("../../shaders/hlsl/{name}.hlsl"));
+        println!("cargo:rerun-if-changed={}", source.display());
+        let binary = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join(format!("{name}.dxil"));
+        let output = Command::new(dxc()).args(["-T", "cs_6_0", "-E", "main", "-O3", "-WX", "-Fo"]).arg(&binary).arg(&source).output().expect("dxc could not be started");
+        assert!(output.status.success(), "{name}.hlsl: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+    let source = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../shaders/hlsl/vg_group_args.hlsl");
+    for of in ["looks", "cells"] {
+        let binary = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join(format!("vg_group_{of}.dxil"));
+        let output = Command::new(dxc()).args(["-T", "cs_6_0", "-E", "main", "-D", &of.to_uppercase(), "-O3", "-WX", "-Fo"]).arg(&binary).arg(&source).output().expect("dxc could not be started");
+        assert!(output.status.success(), "vg_group_args.hlsl, {of}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+    let source = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../shaders/hlsl/vg_giant.hlsl");
+    println!("cargo:rerun-if-changed={}", source.display());
+    for entry in ["turn", "nodes", "groups", "clusters", "draws", "place", "decode"] {
+        let binary = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join(format!("vg_giant_{entry}.dxil"));
+        let output = Command::new(dxc()).args(["-T", "cs_6_0", "-E", entry, "-D", "LIVE", "-O3", "-WX", "-Fo"]).arg(&binary).arg(&source).output().expect("dxc could not be started");
+        assert!(output.status.success(), "vg_giant.hlsl, {entry}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+/// What builds the levels and trees (virtual_geometry/lod/cache.rs): whatever of it changes, nothing it made before is used.
+fn builder() {
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../..");
+    let mut files: Vec<PathBuf> = ["src/vg_hierarchy.cpp", "src/vg_lod_chain.cpp", "src/vg_chunk.hpp", "include/vg_hierarchy.h", "include/vg_lod_chain.h"].iter().map(|f| root.join("tools/virtual_geometry").join(f)).collect();
+    let library = root.join("externals/meshoptimizer/src");
+    files.extend(std::fs::read_dir(&library).expect("meshoptimizer").map(|f| f.unwrap().path()));
+    files.sort();
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    for f in files {
+        println!("cargo:rerun-if-changed={}", f.display());
+        // (the same with either kind of line ends)
+        for b in std::fs::read(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display())).into_iter().filter(|b| *b != b'\r') {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01B3);
+        }
+    }
+    println!("cargo:rustc-env=CVR_VG_BUILDER={hash:016x}");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    builder();
     println!("cargo:rerun-if-env-changed=CVR_DXC");
+    group_shaders();
     if std::env::var_os("CARGO_FEATURE_RUST_BUILD").is_none() {
         return;
     }

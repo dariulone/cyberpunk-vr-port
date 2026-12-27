@@ -1124,10 +1124,13 @@ struct ActivePierce {
     prev_hand_world: [f32; 3],
     was_living: bool,
     pinned_living: bool,
+    is_boss: bool,
+    is_dead_cached: bool,
     dev_locked: bool,
     // Procedural living-NPC spine/head/limb coupling + ragdoll handoff + dual-blade torso lift
     npc_grip_part: i32,
     npc_grip_owned: bool,
+    last_npc_grip_try_at: f64,
     npc_grip_base_model: [f32; 3],
     spine_bend_model: [f32; 3],
     dev_bend_world: [f32; 3],
@@ -1165,6 +1168,12 @@ struct ActivePierce {
     // R28.10 low-posture protection (`world_combat.reds`, `katana_penetration.lua`)
     low_posture: bool,
     posture_refreshed_at: f64,
+    // Blade Protocol integration: lodged HP floor / limb-spare heartbeat, thermal burn, PhysX impale
+    lodged_guard_at: f64,
+    last_heat_burn_at: f64,
+    bp_impale_active: bool,
+    entered_health_pct: f32,
+    held_lethal: bool,
 }
 
 /// Real CP2077 `MeleeProjectile` (thrown knife/tanto/axe) dynamically anchored to the struck NPC bone
@@ -1366,6 +1375,133 @@ pub fn is_piercing(side: usize) -> bool {
     with_mgr(|m| m.active[side].is_some())
 }
 
+/// Read-only snapshot of an active living/wall-pinned pierce slot for Blade Protocol `body_lean` & `wall_struggle`.
+pub struct PierceLeanSnapshot {
+    pub side: usize,
+    pub npc: Handle,
+    pub npc_eid: u64,
+    pub zone: &'static str,
+    pub entry_world: [f32; 3],
+    pub wound_world: [f32; 3],
+    pub axis_world: [f32; 3],
+    pub pull_world: [f32; 3],
+    pub depth: f32,
+    pub guard: f32,
+    pub dead: bool,
+    pub boss: bool,
+    pub wall_pinned: bool,
+    pub wall_point: Option<[f32; 3]>,
+    pub pulling_out: bool,
+    pub slide_amount: f32,
+    pub two_handed: bool,
+}
+
+/// Snapshot active NPC pierces so Blade Protocol `body_lean` (hips/knees/steps) & `wall_struggle` (35-bone wall IK)
+/// cooperate cleanly with `blade/pierce.rs` without fighting over locks or penetration rails.
+pub fn active_pierce_snapshots() -> [Option<PierceLeanSnapshot>; 2] {
+    let raw = with_mgr(|m| {
+        let mut out: [Option<(
+            usize, WeakHandle, u64, BodyZone, Handle, u64, [f32; 3], [f32; 3], [f32; 3], f32, f32, bool, Option<[f32; 3]>, f32, bool, bool, bool
+        )>; 2] = [None, None];
+        for s in 0..2 {
+            if let Some(ref ap) = m.active[s] {
+                if ap.mode != PierceMode::WorldStick && ap.npc_eid != 0 {
+                    // Exact `body_lean.lua:853` (`PCOMantisPenetrationPull` = `raw_wrist - solved_wrist`, zero at rest).
+                    let raw_w = unsafe { cvr_rig::vrik::hand_body::hand_raw_world(ap.side != 0) };
+                    let solved_w = unsafe { cvr_rig::vrik::hand_body::palm_world_pos(ap.side != 0) };
+                    let pull_w = if raw_w[3] >= 0.5 && solved_w[3] >= 0.5 {
+                        sub3([raw_w[0], raw_w[1], raw_w[2]], [solved_w[0], solved_w[1], solved_w[2]])
+                    } else {
+                        [0.0; 3]
+                    };
+                    out[s] = Some((
+                        ap.side,
+                        ap.npc.clone(),
+                        ap.npc_eid,
+                        ap.zone,
+                        ap.slots_comp.lock(),
+                        ap.slot_hash,
+                        ap.entry_pos_bone,
+                        ap.entry_dir_bone,
+                        pull_w,
+                        ap.depth,
+                        ap.actual_blade_len,
+                        ap.wall_pinned,
+                        ap.wall_pin_world,
+                        (ap.max_depth - ap.depth).max(0.0),
+                        is_two_hand_katana(ap.profile.archetype),
+                        ap.is_dead_cached,
+                        ap.is_boss,
+                    ));
+                }
+            }
+        }
+        out
+    });
+    let mut snaps: [Option<PierceLeanSnapshot>; 2] = [None, None];
+    for s in 0..2 {
+        let Some((side, wh, eid, zone, sc, slot_hash, entry_pos_bone, dir_bone, pull_w, depth, guard, wall_pinned, wall_pt, slide_amt, two_h, dead, boss)) = &raw[s] else {
+            continue;
+        };
+        let npc = wh.lock();
+        if npc.is_null() {
+            continue;
+        }
+        let zone_str = match zone {
+            BodyZone::Head => "Head",
+            BodyZone::Neck => "Neck",
+            BodyZone::Chest => "Chest",
+            BodyZone::Abdomen => "Hips",
+            BodyZone::LeftArm => "LeftArm",
+            BodyZone::RightArm => "RightArm",
+            BodyZone::LeftLeg => "LeftLeg",
+            BodyZone::RightLeg => "RightLeg",
+        };
+        let dead = *dead;
+        let boss = *boss;
+        // Reconstruct `(entry_world, axis_world)` in the bone slot's own frame (matching `reconstruct_world_rail`),
+        // NOT entity-root space where chest/head bones differ by ~90 deg.
+        let (entry_w, axis_w) = if !sc.is_null() {
+            if let Some(xf) = bn::slot_frame(sc.instance, *slot_hash) {
+                let rot = xf.orientation();
+                (v3_add(xf.position(), qrot(rot, *entry_pos_bone)), norm3(qrot(rot, *dir_bone)))
+            } else {
+                let np = crate::mechanics::belt::m::<[f32; 4]>(&npc, "GetWorldPosition", &[])
+                    .ok()
+                    .map(|v| [v[0], v[1], v[2]])
+                    .unwrap_or([0.0; 3]);
+                (v3_add(np, *entry_pos_bone), norm3(*dir_bone))
+            }
+        } else {
+            let np = crate::mechanics::belt::m::<[f32; 4]>(&npc, "GetWorldPosition", &[])
+                .ok()
+                .map(|v| [v[0], v[1], v[2]])
+                .unwrap_or([0.0; 3]);
+            (v3_add(np, *entry_pos_bone), norm3(*dir_bone))
+        };
+        snaps[s] = Some(PierceLeanSnapshot {
+            side: *side,
+            npc,
+            npc_eid: *eid,
+            zone: zone_str,
+            entry_world: entry_w,
+            wound_world: v3_add(entry_w, v3_mul(axis_w, (*depth * 0.5).min(0.12))),
+            axis_world: axis_w,
+            pull_world: *pull_w,
+            depth: *depth,
+            guard: *guard,
+            dead,
+            boss,
+            wall_pinned: *wall_pinned,
+            wall_point: *wall_pt,
+            pulling_out: *slide_amt > 0.015,
+            slide_amount: *slide_amt,
+            two_handed: *two_h,
+        });
+    }
+    snaps
+}
+
 /// True if `side` (0=L, 1=R) either has an active penetration rail OR a drop-lodged handheld weapon
 /// (used by legacy `blade/pose.rs` so it never conflicts with active impaling or drop-lodged weapons).
 pub fn is_pierce_or_lodged(side: usize) -> bool {
@@ -1382,6 +1518,18 @@ pub fn is_npc_pierced(npc_eid: u64) -> bool {
         return false;
     }
     with_mgr(|m| m.active.iter().any(|a| a.as_ref().is_some_and(|x| x.npc_eid == npc_eid)))
+}
+
+/// True if `npc_eid` currently has a lodged handheld or thrown blade pinned in it (used by `wall_struggle`
+/// so PhysX `CorpsePin` only nails corpses that actually still have a blade holding them to the wall).
+pub fn has_lodged_blade_in(npc_eid: u64) -> bool {
+    if npc_eid == 0 {
+        return false;
+    }
+    with_mgr(|m| {
+        m.lodged_handheld.iter().any(|l| l.as_ref().is_some_and(|x| x.npc_eid == npc_eid))
+            || m.lodged_thrown.iter().any(|x| x.npc_eid == npc_eid)
+    })
 }
 
 /// Guaranteed cleanup on world teardown / player detach / save load (never leaves stuck stuns or detached weapons!).
@@ -1630,7 +1778,8 @@ pub fn on_confirmed_blade_hit(
     if !pierce_enabled() || player.is_null() || npc.is_null() || weapon.is_null() {
         return;
     }
-    let Some(arch) = classify_blade_archetype(weapon) else { return };
+    let weid = crate::mechanics::melee::entity_id(weapon);
+    let Some(arch) = classify_blade_archetype_cached(weapon, weid) else { return };
     let npc_z = crate::mechanics::belt::m::<[f32; 4]>(npc, "GetWorldPosition", &[])
         .ok()
         .map_or(hit_pos[2] - 1.1, |v| v[2]);
@@ -1681,6 +1830,28 @@ pub fn on_confirmed_blade_hit(
     if !entered_pierce {
         vfx::coat_weapon_blood_if_flesh(npc, weapon, side, (0.16 + speed * 0.03).min(0.35));
     }
+    // Blade Protocol 0.9.33: surface wound decal + impact.lua reaction/hit-stop/downed impulse on non-piercing slashes!
+    // When `entered_pierce == true`, `begin_pierce` already spawned the thrust wound, applied living-NPC pin + lodged guard,
+    // and native `Attack_GameEffect` already fired the entry hit reaction — never dispatch a duplicate `ForcedHitReactionEvent`!
+    if !entered_pierce && crate::mechanics::blade_protocol::CFG.enabled.load(Ordering::Relaxed) {
+        let now = crate::mechanics::melee::real_time();
+        let dir_n = norm3(hit_dir);
+        if vfx::is_flesh_npc(npc) {
+            crate::mechanics::blade_protocol::effects::spawn_surface_wound(
+                tid,
+                hit_pos,
+                dir_n,
+                [-dir_n[0], -dir_n[1], -dir_n[2]],
+                false,
+                arch == BladeArchetype::Knife,
+            );
+        }
+        if crate::mechanics::blade_protocol::impact::is_downed(npc) {
+            let _ = crate::mechanics::blade_protocol::impact::hit_downed(npc, hit_pos, dir_n, speed, now);
+        } else if crate::mechanics::blade_protocol::impact::accept(tid, side, now, Some(dir_n), speed) {
+            let _ = crate::mechanics::blade_protocol::impact::hit(npc, tid, hit_pos, speed, false, now);
+        }
+    }
 }
 
 /// Called from `blade_protocol/mod.rs` (after releasing `STATE` lock) when a free-arm Hybrid Mantis Blade strikes an NPC!
@@ -1730,6 +1901,8 @@ pub fn on_confirmed_hybrid_hit(
     }
 }
 
+static PIERCE_PERF_ENABLED: AtomicBool = AtomicBool::new(false);
+
 /// Main per-frame piercing update called from `mechanics::update_frame`.
 pub fn tick(dt: f32) {
     if !pierce_enabled() {
@@ -1742,7 +1915,7 @@ pub fn tick(dt: f32) {
     if dt <= 0.0 || dt > 0.2 {
         return;
     }
-    let t0 = Instant::now();
+    let t0 = (PIERCE_PERF_ENABLED.load(Ordering::Relaxed) || cvr_host::log::verbose()).then(Instant::now);
     // Ultra-fast zero-RTTI idle exit when holding a firearm (WeaponClass 1..=4) with no active pierce,
     // no lodged handheld/thrown blade, no pending impulse, and no open Hybrid Mantis blade!
     let has_active_state = with_mgr(|m| {
@@ -1757,14 +1930,16 @@ pub fn tick(dt: f32) {
         let wcls = unsafe { core::ptr::read_volatile(&raw const cvr_rig::vrik::shared_globals::CyberpunkVR_WeaponClass) };
         let cw_kind = unsafe { cvr_rig::vrik::cyberware::cvr_cyberware_selected_kind() };
         if (1..=4).contains(&wcls) && cw_kind != 2 && !crate::mechanics::blade_protocol::any_hybrid_open() {
-            let elapsed_ns = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
-            with_mgr(|m| {
-                m.perf.frames += 1;
-                m.perf.sum_ns += u64::from(elapsed_ns);
-                if elapsed_ns > m.perf.max_ns {
-                    m.perf.max_ns = elapsed_ns;
-                }
-            });
+            if let Some(t0) = t0 {
+                let elapsed_ns = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
+                with_mgr(|m| {
+                    m.perf.frames += 1;
+                    m.perf.sum_ns += u64::from(elapsed_ns);
+                    if elapsed_ns > m.perf.max_ns {
+                        m.perf.max_ns = elapsed_ns;
+                    }
+                });
+            }
             return;
         }
     }
@@ -1810,14 +1985,16 @@ pub fn tick(dt: f32) {
         classify_blade_archetype_cached(&weapon, active_weapon_eid)
     };
     if !has_active_state && active_arch.is_none() && !crate::mechanics::blade_protocol::any_hybrid_open() {
-        let elapsed_ns = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
-        with_mgr(|m| {
-            m.perf.frames += 1;
-            m.perf.sum_ns += u64::from(elapsed_ns);
-            if elapsed_ns > m.perf.max_ns {
-                m.perf.max_ns = elapsed_ns;
-            }
-        });
+        if let Some(t0) = t0 {
+            let elapsed_ns = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
+            with_mgr(|m| {
+                m.perf.frames += 1;
+                m.perf.sum_ns += u64::from(elapsed_ns);
+                if elapsed_ns > m.perf.max_ns {
+                    m.perf.max_ns = elapsed_ns;
+                }
+            });
+        }
         return;
     }
 
@@ -1900,14 +2077,16 @@ pub fn tick(dt: f32) {
         }
     }
 
-    let elapsed_ns = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
-    with_mgr(|m| {
-        m.perf.frames += 1;
-        m.perf.sum_ns += u64::from(elapsed_ns);
-        if elapsed_ns > m.perf.max_ns {
-            m.perf.max_ns = elapsed_ns;
-        }
-    });
+    if let Some(t0) = t0 {
+        let elapsed_ns = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
+        with_mgr(|m| {
+            m.perf.frames += 1;
+            m.perf.sum_ns += u64::from(elapsed_ns);
+            if elapsed_ns > m.perf.max_ns {
+                m.perf.max_ns = elapsed_ns;
+            }
+        });
+    }
 }
 
 struct PhysxNpcContact {
@@ -2183,7 +2362,10 @@ fn probe_entry_on_side(
         with_mgr(|m| m.pressure[side] = None);
         let mantis_climbing = arch == BladeArchetype::Mantis
             && (grip_analog(side) >= 0.45 || crate::mechanics::blade_protocol::traversal::is_active());
-        if axial_spd >= 2.2 && !mantis_climbing {
+        // Blade Protocol's `surface_stab.rs` owns Katana & Knife wall stabbing (15-material depth table + `planted_blade`).
+        let bp_owns_surface_stab = matches!(arch, BladeArchetype::Katana | BladeArchetype::Knife)
+            && crate::mechanics::blade_protocol::CFG.enabled.load(Ordering::Relaxed);
+        if axial_spd >= 2.2 && !mantis_climbing && !bp_owns_surface_stab {
             if let Some(wh) = px_near::query_static_world_capsule(tip_back, tip, BLADE_PHYSX_RADIUS_M) {
                 let perp = dot3(blade_fwd, [-wh.normal[0], -wh.normal[1], -wh.normal[2]]);
                 if wh.depth >= 0.012
@@ -2397,6 +2579,36 @@ fn begin_pierce(
 
     // Emit native CP2077 2.51 entry wound decal + local-space blood jet + wet stab SFX + multi-pulse envelope!
     vfx::emit_pierce_entry_vfx(player, npc, weapon, side, final_zone, entry_snap, fwd, arch == BladeArchetype::Knife);
+    if vfx::is_flesh_npc(npc) {
+        crate::mechanics::blade_protocol::effects::spawn_surface_wound(
+            tid,
+            entry_snap,
+            fwd,
+            [-fwd[0], -fwd[1], -fwd[2]],
+            true,
+            arch == BladeArchetype::Knife,
+        );
+    }
+    let weid = if weapon.is_null() { 0 } else { crate::mechanics::melee::entity_id(weapon) };
+    let mut entered_health_pct = 100.0f32;
+    if !is_dead && crate::mechanics::blade_protocol::CFG.enabled.load(Ordering::Relaxed) {
+        let pools = crate::mechanics::game_system("GetStatPoolsSystem");
+        if !pools.is_null() && tid != 0 {
+            let sid = [tid, 0u64];
+            let health_enum = r::ev("gamedataStatPoolType", "Health");
+            if let Some(pct) = rt::num(&pools, "GetStatPoolValue", &[A::P(sid.as_ptr().cast()), A::N(health_enum), A::B(true)]) {
+                entered_health_pct = pct as f32;
+            }
+        }
+        let _ = crate::mechanics::blade_protocol::combat_guards::set_lodged(npc, true);
+        crate::mechanics::blade_protocol::combat_guards::spare_limbs(tid, 0.75);
+        if arch == BladeArchetype::Knife
+            && weid != 0
+            && crate::mechanics::blade_protocol::body_lean::knife_watch_owns_id(tid, now)
+        {
+            crate::mechanics::blade_protocol::combat_guards::reserve_knife_contact(weid, 0.30, tid);
+        }
+    }
     let entry_cue = if matches!(armor_gate.tier, TargetArmorTier::LightArmor | TargetArmorTier::HeavyBorg) {
         HapticCue::ArmorCrunch
     } else {
@@ -2455,9 +2667,12 @@ fn begin_pierce(
         prev_hand_world: hand_w,
         was_living: !is_dead,
         pinned_living,
+        is_boss: r::b(npc, "IsBoss", &[]),
+        is_dead_cached: is_dead,
         dev_locked: false,
         npc_grip_part,
         npc_grip_owned: false,
+        last_npc_grip_try_at: -10.0,
         npc_grip_base_model,
         spine_bend_model: [0.0; 3],
         dev_bend_world: [0.0; 3],
@@ -2486,6 +2701,11 @@ fn begin_pierce(
         last_behind_probe_depth: init_clamped,
         low_posture,
         posture_refreshed_at: now,
+        lodged_guard_at: now,
+        last_heat_burn_at: -10.0,
+        bp_impale_active: false,
+        entered_health_pct,
+        held_lethal: false,
     };
 
     with_mgr(|m| {
@@ -2600,9 +2820,12 @@ fn begin_world_stick(
         prev_hand_world: hand_w,
         was_living: false,
         pinned_living: false,
+        is_boss: false,
+        is_dead_cached: true,
         dev_locked: false,
         npc_grip_part: 5,
         npc_grip_owned: false,
+        last_npc_grip_try_at: -10.0,
         npc_grip_base_model: [0.0; 3],
         spine_bend_model: [0.0; 3],
         dev_bend_world: [0.0; 3],
@@ -2631,6 +2854,11 @@ fn begin_world_stick(
         last_behind_probe_depth: 0.035,
         low_posture: false,
         posture_refreshed_at: now,
+        lodged_guard_at: now,
+        last_heat_burn_at: -10.0,
+        bp_impale_active: false,
+        entered_health_pct: 0.0,
+        held_lethal: false,
     };
     with_mgr(|m| {
         m.active[side] = Some(ap);
@@ -2682,9 +2910,16 @@ fn tick_active_side(player: &Handle, snap: &HandWorldSnapshot, side: usize, acti
     // Seamless Living -> Ragdoll Handoff: the instant an impaled NPC dies, release `npc_grip`,
     // remove stun & knockdown immunity so the corpse collapses naturally while the bone-local rail `T_bone(t)` stays seated!
     let is_dead = is_world_stick || r::b(&npc, "IsDead", &[]);
+    ap.is_dead_cached = is_dead;
     if !is_world_stick && ap.was_living && is_dead && !ap.ragdoll_handed_off {
         ap.ragdoll_handed_off = true;
         ap.ragdoll_handoff_at = now;
+        let _ = crate::mechanics::blade_protocol::combat_guards::set_lodged(&npc, false);
+        if ap.profile.archetype == BladeArchetype::Knife
+            && crate::mechanics::blade_protocol::body_lean::knife_watch_owns_id(ap.npc_eid, now)
+        {
+            crate::mechanics::blade_protocol::combat_guards::mark_knife_quiet_kill(&npc);
+        }
         if ap.npc_grip_owned {
             release_npc_grip(&ap);
             ap.npc_grip_owned = false;
@@ -2707,6 +2942,27 @@ fn tick_active_side(player: &Handle, snap: &HandWorldSnapshot, side: usize, acti
     if !is_dead && ap.pinned_living && (now - ap.stun_refreshed_at) >= STUN_REFRESH_SECS {
         ap.stun_refreshed_at = now;
         refresh_living_npc_stun(player, &npc);
+    }
+    // Refresh Blade Protocol lodged 1% HP floor, limb-spare window, and superheated thermal burn while lodged!
+    if !is_world_stick && !is_dead && crate::mechanics::blade_protocol::CFG.enabled.load(Ordering::Relaxed) {
+        if (now - ap.lodged_guard_at) >= 0.35 {
+            ap.lodged_guard_at = now;
+            if crate::mechanics::blade_protocol::combat_guards::set_lodged(&npc, true)
+                && ap.entered_health_pct > 2.0
+            {
+                ap.held_lethal = true;
+            }
+            crate::mechanics::blade_protocol::combat_guards::spare_limbs(ap.npc_eid, 0.75);
+        }
+        if (now - ap.last_heat_burn_at) >= 0.45 && crate::mechanics::blade_protocol::blade_heat(side) > 0.35 {
+            ap.last_heat_burn_at = now;
+            crate::mechanics::blade_protocol::apply_status_effect_with_instigator(
+                &npc,
+                red4ext_abi::tweakdbid::from_name("BaseStatusEffect.Burning"),
+                crate::mechanics::melee::entity_id(player),
+            );
+            crate::mechanics::blade_protocol::play_sound(&npc, "w_cyb_mantis_scrape_medium");
+        }
     }
 
     // Reconstruct unconstrained desired blade base, axis & tip from RAW controller pose using
@@ -2915,13 +3171,25 @@ fn tick_active_side(player: &Handle, snap: &HandWorldSnapshot, side: usize, acti
             }
         }
 
-        // 3. Solve tactile 1D rail step (4 mm deadzone + 2:1 asymmetric damper * ArmorTier drag * 2H leverage * C4 pull-assist)!
+        // 3. Solve tactile 1D rail step (4 mm deadzone + 2:1 asymmetric damper * ArmorTier drag * 2H leverage * C4 pull-assist
+        // * wall-struggle grip resistance * bpFinisherResistance setting)!
         let base_rail_drag = if two_handed_now && target_depth > ap.depth {
             ap.armor_gate.drag_mult * 0.68
         } else {
             ap.armor_gate.drag_mult
         };
-        let rail_drag = base_rail_drag * pull_assist_drag_scale(ap.desync_timer, target_depth, ap.depth);
+        let wall_res = crate::mechanics::blade_protocol::wall_struggle::current_resistance_for(ap.npc_eid);
+        let bp_res_scale = if crate::mechanics::blade_protocol::CFG.enabled.load(Ordering::Relaxed)
+            && !crate::mechanics::blade_protocol::CFG.finisher_resistance.load(Ordering::Relaxed)
+        {
+            0.25
+        } else {
+            1.0
+        };
+        let rail_drag = base_rail_drag
+            * pull_assist_drag_scale(ap.desync_timer, target_depth, ap.depth)
+            * (1.0 + wall_res * 2.5)
+            * bp_res_scale;
         let (next_depth, next_anchor, dd) = solve_rail_step(
             ap.depth,
             ap.yield_anchor,
@@ -3179,14 +3447,20 @@ fn tick_active_side(player: &Handle, snap: &HandWorldSnapshot, side: usize, acti
             }
         }
         let yield_shared_part = other_same_npc && other_same_part && side == 0;
-        if is_dead || yield_shared_part || ap.low_posture {
+        let wall_struggle_owns = ap.wall_pinned
+            && crate::mechanics::blade_protocol::wall_struggle::is_active_for(ap.npc_eid);
+        if is_dead || yield_shared_part || ap.low_posture || wall_struggle_owns {
             if ap.npc_grip_owned {
                 release_npc_grip(&ap);
                 ap.npc_grip_owned = false;
             }
         } else if let Some((_ent_p, ent_q)) = cvr_rig::vrik::npc_grip::entity_world_frame(npc.instance as usize) {
-            let can_drive = ap.npc_grip_owned || !cvr_rig::vrik::npc_grip::side_active(side as i32);
+            let can_drive = ap.npc_grip_owned
+                || (!cvr_rig::vrik::npc_grip::side_active(side as i32) && (now - ap.last_npc_grip_try_at) >= 0.25);
             if can_drive {
+                if !ap.npc_grip_owned {
+                    ap.last_npc_grip_try_at = now;
+                }
                 let mut extra_w = if other_same_npc && other_same_part {
                     let lift_z = if ap.dual_impale_triggered && !ap.dev_locked && snap.hand_valid[0] && snap.hand_valid[1] {
                         let avg_z = 0.5 * (snap.hand_world_pos[0][2] + snap.hand_world_pos[1][2]);
@@ -3346,6 +3620,9 @@ fn finish_pierce(
 ) {
     // 1. ALWAYS release compliant hand hold cleanly with 110 ms smooth fade!
     cvr_rig::vrik::blade_pose::clear_hold(ap.side, RELEASE_FADE_MS);
+    if ap.bp_impale_active {
+        let _ = cvr_rig::vrik::physhands::bp_blade::request_unimpale(ap.side as i32);
+    }
 
     // 2. ALWAYS release procedural `npc_grip` spine/limb coupling + remove NPC stun & knockdown immunity!
     release_npc_grip(ap);
@@ -3357,6 +3634,18 @@ fn finish_pierce(
     release_npc_pin(ap);
 
     let is_world_stick = ap.mode == PierceMode::WorldStick;
+    if !is_world_stick && !npc.is_null() {
+        let _ = crate::mechanics::blade_protocol::combat_guards::set_lodged(npc, false);
+        // Finish a lethal thrust that `set_lodged` held at 1% HP while the blade remained buried!
+        if ap.held_lethal && (withdrawn || rip_out) && !r::b(npc, "IsDead", &[]) {
+            if ap.profile.archetype == BladeArchetype::Knife
+                && crate::mechanics::blade_protocol::body_lean::knife_watch_owns_id(ap.npc_eid, now)
+            {
+                crate::mechanics::blade_protocol::combat_guards::mark_knife_quiet_kill(npc);
+            }
+            rt::call(npc, "Kill", &[A::H(player), A::B(false), A::B(false)]);
+        }
+    }
     let dead_now = !is_world_stick && !npc.is_null() && r::b(npc, "IsDead", &[]);
     if !is_world_stick && !npc.is_null() {
         let still_alive = !dead_now;
@@ -4429,9 +4718,21 @@ pub(in crate::mechanics) fn dev_cmd(args: &str) -> String {
             })
         }
         "perf" => with_mgr(|m| {
-            if parts.get(1).copied() == Some("reset") {
-                m.perf = PerfRing::default();
-                return "perf counters reset".to_string();
+            match parts.get(1).copied() {
+                Some("on") | Some("1") => {
+                    PIERCE_PERF_ENABLED.store(true, Ordering::Relaxed);
+                    m.perf = PerfRing::default();
+                    return "pierce perf sampling enabled".to_string();
+                }
+                Some("off") | Some("0") => {
+                    PIERCE_PERF_ENABLED.store(false, Ordering::Relaxed);
+                    return "pierce perf sampling disabled".to_string();
+                }
+                Some("reset") => {
+                    m.perf = PerfRing::default();
+                    return "perf counters reset".to_string();
+                }
+                _ => {}
             }
             let avg = if m.perf.frames > 0 { (m.perf.sum_ns as f64 / m.perf.frames as f64) / 1000.0 } else { 0.0 };
             format!("frames={} avg={avg:.1}us max={:.1}us", m.perf.frames, m.perf.max_ns as f64 / 1000.0)

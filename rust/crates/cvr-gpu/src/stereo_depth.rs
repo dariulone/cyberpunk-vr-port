@@ -13,8 +13,9 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use core::ffi::c_void;
 use windows::core::{s, w, Interface};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_ENABLE_STRICTNESS};
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -70,6 +71,58 @@ float2 warpStep(float2 centre, float2 s){
     outputDepth[id.xy]=value;
 }"#;
 
+/// Fullscreen triangle VS + direct `SV_Depth` PS: writes unjittered depth straight into the OpenXR `D32_FLOAT`
+/// swapchain image (already in `DEPTH_WRITE`), eliminating intermediate UAV textures, 4 barriers, and 2 full-eye copies.
+const DIRECT_DEPTH_VS: &str = r#"
+float4 main(uint vid : SV_VertexID) : SV_Position {
+    float2 p = float2((vid == 2) ? 3.0 : -1.0, (vid == 1) ? 3.0 : -1.0);
+    return float4(p, 0.0, 1.0);
+}
+"#;
+const DIRECT_DEPTH_PS: &str = r#"
+Texture2D<float> sourceDepth:register(t0);
+Texture2D<float2> sourceMotion:register(t1);
+cbuffer Parameters:register(b0) {
+    uint2 size;
+    float2 jitter;
+    float nearPlane;
+    float farPlane;
+    uint inverted;
+    uint warp;
+    float2 motionToPixels;
+    uint2 motionSize;
+};
+float clean(float d){return isfinite(d) && d>=0 && d<=1 ? d : (inverted?0:1);}
+float distanceAt(float d){
+    if(inverted)d=1-d;
+    if(isinf(farPlane))return nearPlane/max(1-d,1e-20);
+    return nearPlane*farPlane/max(farPlane-d*(farPlane-nearPlane),1e-20);
+}
+float2 warpStep(float2 centre, float2 s){
+    int mx=clamp((int)(s.x*(float)motionSize.x/(float)size.x),0,(int)motionSize.x-1);
+    int my=clamp((int)(s.y*(float)motionSize.y/(float)size.y),0,(int)motionSize.y-1);
+    float2 v=sourceMotion.Load(int3(mx,my,0));
+    return float2(centre.x-v.x*motionToPixels.x, centre.y-v.y*motionToPixels.y);
+}
+float main(float4 pos:SV_Position) : SV_Depth {
+    float2 at=floor(pos.xy);
+    if(warp!=0){
+        float2 centre=at+0.5;
+        float2 s=warpStep(centre,centre);
+        s=warpStep(centre,s);
+        at=clamp(s-0.5,float2(0,0),float2(size)-1.0);
+    }
+    float2 p=at+jitter;int2 b=int2(floor(p));float2 w=frac(p);
+    float4 d=float4(clean(sourceDepth.Load(int3(clamp(b,int2(0,0),int2(size)-1),0))),
+        clean(sourceDepth.Load(int3(clamp(b+int2(1,0),int2(0,0),int2(size)-1),0))),
+        clean(sourceDepth.Load(int3(clamp(b+int2(0,1),int2(0,0),int2(size)-1),0))),
+        clean(sourceDepth.Load(int3(clamp(b+int2(1,1),int2(0,0),int2(size)-1),0))));
+    float4 z=float4(distanceAt(d.x),distanceAt(d.y),distanceAt(d.z),distanceAt(d.w));
+    float lo=min(min(z.x,z.y),min(z.z,z.w)),hi=max(max(z.x,z.y),max(z.z,z.w));
+    return hi<=lo*1.05 ? lerp(lerp(d.x,d.y,w.x),lerp(d.z,d.w,w.x),w.y)
+        : clean(sourceDepth.Load(int3(clamp(int2(floor(p+.5)),int2(0,0),int2(size)-1),0)));
+}"#;
+
 const COPY: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
 const UAV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
@@ -120,6 +173,7 @@ fn motion_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
 #[derive(Default)]
 struct Slot {
     heap: Option<ID3D12DescriptorHeap>,
+    dsv_heap: Option<ID3D12DescriptorHeap>,
     output: [Option<ID3D12Resource>; 2],
     destination: [Option<ID3D12Resource>; 2],
     keep: [*mut c_void; 2],
@@ -139,6 +193,8 @@ struct Pipeline {
     device: Option<ID3D12Device>,
     root: Option<ID3D12RootSignature>,
     pso: Option<ID3D12PipelineState>,
+    gfx_root: Option<ID3D12RootSignature>,
+    gfx_pso: Option<ID3D12PipelineState>,
     slots: [Slot; crate::SUBMIT_RING],
 }
 pub struct Renderer {
@@ -263,6 +319,11 @@ impl Renderer {
         };
         let pso = device.CreateComputePipelineState::<ID3D12PipelineState>(&state);
         self.p.root = Some(root);
+        // Optional direct SV_Depth graphics pipeline (zero intermediate UAV texture, zero CopyTextureRegion).
+        if let Some((gr, gp)) = Self::make_direct_graphics(device) {
+            self.p.gfx_root = Some(gr);
+            self.p.gfx_pso = Some(gp);
+        }
         match pso {
             Ok(pso) => {
                 self.p.pso = Some(pso);
@@ -270,6 +331,115 @@ impl Renderer {
             }
             Err(_) => false,
         }
+    }
+    unsafe fn make_direct_graphics(device: &ID3D12Device) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 2,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: 12,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 2,
+            pParameters: params.as_ptr(),
+            ..Default::default()
+        };
+        let (mut rs_blob, mut err, mut vs_blob, mut ps_blob): (
+            Option<ID3DBlob>,
+            Option<ID3DBlob>,
+            Option<ID3DBlob>,
+            Option<ID3DBlob>,
+        ) = (None, None, None, None);
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, Some(&mut err)).ok()?;
+        let rs_blob = rs_blob?;
+        let rs_bytes = core::slice::from_raw_parts(rs_blob.GetBufferPointer() as *const u8, rs_blob.GetBufferSize());
+        let gfx_root: ID3D12RootSignature = device.CreateRootSignature(0, rs_bytes).ok()?;
+        D3DCompile(
+            DIRECT_DEPTH_VS.as_ptr().cast(),
+            DIRECT_DEPTH_VS.len(),
+            None,
+            None,
+            None,
+            s!("main"),
+            s!("vs_5_0"),
+            D3DCOMPILE_ENABLE_STRICTNESS,
+            0,
+            &mut vs_blob,
+            Some(&mut err),
+        )
+        .ok()?;
+        D3DCompile(
+            DIRECT_DEPTH_PS.as_ptr().cast(),
+            DIRECT_DEPTH_PS.len(),
+            None,
+            None,
+            None,
+            s!("main"),
+            s!("ps_5_0"),
+            D3DCOMPILE_ENABLE_STRICTNESS,
+            0,
+            &mut ps_blob,
+            Some(&mut err),
+        )
+        .ok()?;
+        let (vs_blob, ps_blob) = (vs_blob?, ps_blob?);
+        let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: core::mem::transmute_copy(&gfx_root),
+            VS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: vs_blob.GetBufferPointer(),
+                BytecodeLength: vs_blob.GetBufferSize(),
+            },
+            PS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: ps_blob.GetBufferPointer(),
+                BytecodeLength: ps_blob.GetBufferSize(),
+            },
+            BlendState: D3D12_BLEND_DESC::default(),
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                ..Default::default()
+            },
+            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: true.into(),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+                StencilEnable: false.into(),
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 0,
+            DSVFormat: DXGI_FORMAT_D32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let gfx_pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&pso_desc).ok()?;
+        let _ = gfx_pso.SetName(w!("CVR_OpenXR_DirectDepthPS"));
+        Some((gfx_root, gfx_pso))
     }
 }
 
@@ -443,6 +613,13 @@ pub unsafe extern "C" fn cvr_gpu_stereo_depth_record(
     let (Some(root), Some(pso)) = (r.p.root.clone(), r.p.pso.clone()) else {
         return refuse(r);
     };
+    let direct_dsv_ok = r.p.gfx_root.is_some()
+        && r.p.gfx_pso.is_some()
+        && destinations.iter().all(|d| {
+            d.is_some_and(|res| {
+                (res.GetDesc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0
+            })
+        });
     let s = &mut r.p.slots[slot];
     if s.heap.is_none() {
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
@@ -456,9 +633,174 @@ pub unsafe extern "C" fn cvr_gpu_stereo_depth_record(
             Err(_) => return refuse(r),
         }
     }
+    if direct_dsv_ok && s.dsv_heap.is_none() {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        if let Ok(h) = device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) {
+            s.dsv_heap = Some(h);
+        }
+    }
+    let use_direct_ps = direct_dsv_ok && s.dsv_heap.is_some();
     let heap = r.p.slots[slot].heap.clone().expect("made above");
     let step =
         device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+    let dsv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
+    if use_direct_ps {
+        let (gfx_root, gfx_pso) = (
+            r.p.gfx_root.clone().expect("checked"),
+            r.p.gfx_pso.clone().expect("checked"),
+        );
+        let dsv_heap = r.p.slots[slot].dsv_heap.clone().expect("checked");
+        let mut unique_reads: Vec<&ID3D12Resource> = Vec::with_capacity(4);
+        for (e, eye) in eyes.iter().enumerate() {
+            let depth_src = inputs[e].expect("checked");
+            if !unique_reads.iter().any(|u| u.as_raw() == depth_src.as_raw()) {
+                unique_reads.push(depth_src);
+            }
+            let mut cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            cpu.ptr += 3 * e * step;
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateShaderResourceView(depth_src, Some(&srv), cpu);
+            cpu.ptr += step;
+            let warp = eye.motion_share > 0.0;
+            let motion = if warp { ID3D12Resource::from_raw_borrowed(&eye.motion) } else { None };
+            if let Some(m) = motion {
+                if !unique_reads.iter().any(|u| u.as_raw() == m.as_raw()) {
+                    unique_reads.push(m);
+                }
+            }
+            let motion_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: motion.map_or(DXGI_FORMAT_R16G16_FLOAT, |m| motion_format(m.GetDesc().Format)),
+                ..srv
+            };
+            device.CreateShaderResourceView(motion, Some(&motion_srv), cpu);
+            let mut dsv_cpu = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+            dsv_cpu.ptr += e * dsv_step;
+            let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: DXGI_FORMAT_D32_FLOAT,
+                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                Flags: D3D12_DSV_FLAG_NONE,
+                Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+                },
+            };
+            device.CreateDepthStencilView(destinations[e].expect("checked"), Some(&dsv_desc), dsv_cpu);
+        }
+        let s = &mut r.p.slots[slot];
+        for (e, eye) in eyes.iter().enumerate() {
+            if !s.keep[e].is_null() {
+                (r.release)(s.keep[e]);
+            }
+            s.keep[e] = eye.keep;
+            s.destination[e] = destinations[e].cloned();
+        }
+        s.fence = Some(fence.clone());
+        s.value = value;
+        let to_ps: Vec<_> = unique_reads
+            .iter()
+            .map(|res| {
+                transition(
+                    res,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )
+            })
+            .collect();
+        if !to_ps.is_empty() {
+            list.ResourceBarrier(&to_ps);
+        }
+        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.SetGraphicsRootSignature(&gfx_root);
+        list.SetPipelineState(&gfx_pso);
+        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        for (e, eye) in eyes.iter().enumerate() {
+            #[repr(C)]
+            struct Constants {
+                w: u32,
+                h: u32,
+                jitter: [f32; 2],
+                near_plane: f32,
+                far_plane: f32,
+                inverted: u32,
+                warp: u32,
+                motion_to_pixels: [f32; 2],
+                motion_w: u32,
+                motion_h: u32,
+            }
+            let warp = eye.motion_share > 0.0;
+            let constants = Constants {
+                w: eye.width,
+                h: eye.height,
+                jitter: eye.jitter,
+                near_plane: eye.near_plane,
+                far_plane: eye.far_plane,
+                inverted: eye.inverted as u32,
+                warp: warp as u32,
+                motion_to_pixels: if warp {
+                    [
+                        eye.motion_share * eye.motion_scale[0] * eye.width as f32,
+                        eye.motion_share * eye.motion_scale[1] * eye.height as f32,
+                    ]
+                } else {
+                    [0.0; 2]
+                },
+                motion_w: if warp { eye.motion_width } else { 1 },
+                motion_h: if warp { eye.motion_height } else { 1 },
+            };
+            let vp = D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: eye.width as f32,
+                Height: eye.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let scissor = RECT {
+                left: 0,
+                top: 0,
+                right: eye.width as i32,
+                bottom: eye.height as i32,
+            };
+            let mut dsv_cpu = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+            dsv_cpu.ptr += e * dsv_step;
+            let mut gpu = heap.GetGPUDescriptorHandleForHeapStart();
+            gpu.ptr += (3 * e * step) as u64;
+            list.RSSetViewports(&[vp]);
+            list.RSSetScissorRects(&[scissor]);
+            list.OMSetRenderTargets(0, None, false, Some(&dsv_cpu));
+            list.SetGraphicsRootDescriptorTable(0, gpu);
+            list.SetGraphicsRoot32BitConstants(1, 12, (&constants as *const Constants).cast(), 0);
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        let back_nps: Vec<_> = unique_reads
+            .iter()
+            .map(|res| {
+                transition(
+                    res,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )
+            })
+            .collect();
+        if !back_nps.is_empty() {
+            list.ResourceBarrier(&back_nps);
+        }
+        return true;
+    }
     for (e, eye) in eyes.iter().enumerate() {
         let remake = r.p.slots[slot].output[e].as_ref().is_none_or(|o| {
             let d = o.GetDesc();

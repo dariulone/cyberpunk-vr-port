@@ -91,7 +91,7 @@ Get-ChildItem -LiteralPath (Join-Path $PlugDir "asym_ao") -Filter *.dxil | Remov
 Copy-Item -Path (Join-Path $Shaders "asym_ao\*.dxil") -Destination (Join-Path $PlugDir "asym_ao") -Force
 Write-Host "[+] Installed the cone-AO shift twins (asym_ao\*.dxil)"
 # Engine-stereo SSR / cone-AO twins without wide merge, plus side-by-side hidden-area (HAM2) twins.
-foreach ($esDir in @("asym_ssr_es", "asym_ao_es", "stereo_light_merge", "stereo_ambient_eye")) {
+foreach ($esDir in @("asym_ssr_es", "asym_ssr_es_fov", "asym_ao_es", "asym_ao_es_fov", "stereo_light_merge", "stereo_light_merge_fov", "stereo_ambient_eye")) {
     New-Item -ItemType Directory -Path (Join-Path $PlugDir $esDir) -Force | Out-Null
     Get-ChildItem -LiteralPath (Join-Path $PlugDir $esDir) -Filter *.dxil | Remove-Item -Force
     Copy-Item -Path (Join-Path $Shaders "$esDir\*.dxil") -Destination (Join-Path $PlugDir $esDir) -Force
@@ -141,10 +141,11 @@ New-Item -ItemType Directory -Path (Join-Path $PlugDir "stereo_eye") -Force | Ou
 Get-ChildItem -LiteralPath (Join-Path $PlugDir "stereo_eye") -Filter *.dxil | Remove-Item -Force
 Copy-Item -Path (Join-Path $Shaders "stereo_eye\*.dxil") -Destination (Join-Path $PlugDir "stereo_eye") -Force
 Write-Host "[+] Installed the engine-stereo eye twins (stereo_eye\*.dxil)"
-# First stereo bloom downsample: normalized HDR weights keep thin emissives from dominating bloom.
+# Stereo bloom & tonemapping twins (tools/asym_tests/bloom_tonemap_opt.py).
 New-Item -ItemType Directory -Path (Join-Path $PlugDir "stereo_bloom") -Force | Out-Null
-Copy-Item -LiteralPath (Join-Path $Shaders "stereo_bloom\83848f96b80814d5.dxil") -Destination (Join-Path $PlugDir "stereo_bloom") -Force
-Write-Host "[+] Installed the stereo bloom prefilter (stereo_bloom\83848f96b80814d5.dxil)"
+Get-ChildItem -LiteralPath (Join-Path $PlugDir "stereo_bloom") -Filter *.dxil | Remove-Item -Force
+Copy-Item -Path (Join-Path $Shaders "stereo_bloom\*.dxil") -Destination (Join-Path $PlugDir "stereo_bloom") -Force
+Write-Host "[+] Installed the stereo bloom & tonemapping twins (stereo_bloom\*.dxil)"
 # DPL particle lighting: either-eye visibility, eye-facing mode-0 geometry (stage 1 & 3), and near-plane clamp fix (stage 5).
 New-Item -ItemType Directory -Path (Join-Path $PlugDir "stereo_particle_lighting") -Force | Out-Null
 Get-ChildItem -LiteralPath (Join-Path $PlugDir "stereo_particle_lighting") -Filter *.dxil | Remove-Item -Force

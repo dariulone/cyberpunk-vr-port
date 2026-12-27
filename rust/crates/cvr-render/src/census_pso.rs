@@ -214,6 +214,15 @@ pub unsafe extern "C" fn cvr_census_pso_ids_record(
 pub extern "C" fn cvr_census_pso_ps(pso: *mut c_void) -> u64 {
     ids_of(pso).map_or(0, |ids| ids.ps)
 }
+/// The vertex shader's hash of a known pipeline, or 0.
+#[no_mangle]
+pub extern "C" fn cvr_census_pso_vs(pso: *mut c_void) -> u64 {
+    ids_of(pso).map_or(0, |ids| ids.vs)
+}
+/// Both (vs_hash, ps_hash) in one lock acquisition for hot-path callers.
+pub(crate) fn vs_ps_of(pso: *mut c_void) -> (u64, u64) {
+    ids_of(pso).map_or((0, 0), |ids| (ids.vs, ids.ps))
+}
 /// The draw probe: the first four distinct pixel shaders drawing with the probed index count.
 #[no_mangle]
 pub extern "C" fn cvr_census_draw_probe(pso: *mut c_void) {

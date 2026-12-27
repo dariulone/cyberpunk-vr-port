@@ -294,8 +294,11 @@ pub unsafe extern "C" fn cvr_census_expo_probe_copy(list: *mut c_void, src: *mut
 pub unsafe extern "C" fn cvr_census_expo_probe_report() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let probe = CyberpunkVR_ExpoProbe.load(Relaxed);
+    if probe == 0 {
+        return;
+    }
     let maps = EXPO.lock().unwrap_or_else(|p| p.into_inner()).map;
-    if probe == 0 || maps[0] == 0 || maps[1] == 0 {
+    if maps[0] == 0 || maps[1] == 0 {
         return;
     }
     let now = tick();
@@ -483,6 +486,9 @@ unsafe fn tile_scan(t: &mut TileGrid) {
 }
 #[no_mangle]
 pub unsafe extern "C" fn cvr_census_tile_probe_report() {
+    if CyberpunkVR_TileProbe.load(Relaxed) == 0 {
+        return;
+    }
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = tick();
     let last = LAST.load(Relaxed);
@@ -490,10 +496,10 @@ pub unsafe extern "C" fn cvr_census_tile_probe_report() {
         return;
     }
     let mut tiles = TILES.lock().unwrap_or_else(|p| p.into_inner());
+    LAST.store(now, Relaxed);
     if tiles[0].is_empty() || tiles[1].is_empty() {
         return;
     }
-    LAST.store(now, Relaxed);
     for (v, grids) in tiles.iter_mut().enumerate() {
         let mut line = String::new();
         for t in grids.iter_mut() {
@@ -605,6 +611,10 @@ pub unsafe extern "C" fn cvr_census_cull_count_note(
 }
 #[no_mangle]
 pub extern "C" fn cvr_census_cull_count_report() {
+    // SAFETY: atomic probe switch.
+    if unsafe { CyberpunkVR_CullCountProbe.load(Relaxed) } == 0 {
+        return;
+    }
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = tick();
     let last = LAST.load(Relaxed);
@@ -612,11 +622,11 @@ pub extern "C" fn cvr_census_cull_count_report() {
         return;
     }
     let counters = CULL.lock().unwrap_or_else(|p| p.into_inner());
+    LAST.store(now, Relaxed);
     let both = counters.iter().any(|c| c.seen[0] && c.seen[1]);
     if counters.is_empty() {
         return;
     }
-    LAST.store(now, Relaxed);
     let mut line = String::new();
     for c in counters.iter() {
         if line.len() >= 1000 - 90 {

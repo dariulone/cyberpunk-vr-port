@@ -809,10 +809,58 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
     };
     let source_format = DXGI_FORMAT(c.source_format);
     let uv = c.loading_uv.as_ptr();
+    let rgba8 = copy_family(source_format) == 1;
+    let sized = eye_w != 0 && eye_h != 0;
+
+    // Fast path for normal engine-stereo frames: batch MAIN's snapshot and the second eye's slot into
+    // a single pre-barrier and single post-barrier so both eye halves copy back-to-back with zero mid-copy stall.
+    let mut batched_split_captured = false;
+    let mut batched_split_no_slot = false;
+    let mut window: *mut c_void = core::ptr::null_mut();
+    if c.split && !c.squeeze && !c.loading_in_space && c.stereo_submit && rgba8 && sized && (s.ensure_slots)(ctx, eye_w, eye_h) {
+        let slot_raw = (s.take_slot)(ctx);
+        // SAFETY: the pool's slot, borrowed.
+        if let Some(slot) = unsafe { ID3D12Resource::from_raw_borrowed(&slot_raw) } {
+            {
+                let _scope = Scope::new(s.profile, STAGE_CAPTURE_MAIN);
+                let pre = [
+                    transition(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(snapshot, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(slot, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                ];
+                // SAFETY: a recording list.
+                unsafe { list.ResourceBarrier(&pre) };
+                // SAFETY: a recording list and live resources, the capture's device.
+                if unsafe { copy_sharpened(list, s.device, bb, half_x(main), snapshot, (eye_w, eye_h)) } {
+                    note_sharpened(true, c.snapshot);
+                } else {
+                    copy_eye_half(list, snapshot, bb, half_x(main), eye_w, eye_h);
+                }
+            }
+            {
+                let _scope = Scope::new(s.profile, STAGE_CAPTURE_SECOND);
+                // SAFETY: a recording list and live resources, the capture's device.
+                if unsafe { copy_sharpened(list, s.device, bb, half_x(main ^ 1), slot, (eye_w, eye_h)) } {
+                    note_sharpened(false, slot_raw);
+                } else {
+                    copy_eye_half(list, slot, bb, half_x(main ^ 1), eye_w, eye_h);
+                }
+                let post = [
+                    transition(snapshot, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(slot, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
+                ];
+                // SAFETY: a recording list.
+                unsafe { list.ResourceBarrier(&post) };
+            }
+            batched_split_captured = true;
+        } else {
+            batched_split_no_slot = true;
+        }
+    }
 
     // ---- MAIN's eye.
-    let mut window: *mut c_void = core::ptr::null_mut();
-    {
+    if !batched_split_captured {
         let _scope = Scope::new(s.profile, STAGE_CAPTURE_MAIN);
         let barriers = [
             transition(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -937,7 +985,7 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
         }
         // Engine stereo's second half is copied next with nothing drawn in between (the notice needs a loading
         // window): the backbuffer stays in COPY_SOURCE for it and that branch returns it to PRESENT.
-        let bb_held = !out.loading_window && c.split;
+        let bb_held = !out.loading_window && c.split && !batched_split_no_slot;
         let after = [
             transition(
                 snapshot,
@@ -1022,10 +1070,13 @@ pub unsafe extern "C" fn cvr_xr_capture_pictures(
 
     // ---- the second eye. NOT IN A MENU (CyberpunkVR_MonoMenu): VRCAM's view is of the WORLD, the menu is one mono
     // surface in the backbuffer; the eyes disagreeing that completely, the scene is what reads.
-    let rgba8 = copy_family(source_format) == 1;
-    let sized = eye_w != 0 && eye_h != 0;
-    let mut captured = false;
-    if out.loading_window {
+    let mut captured = batched_split_captured;
+    if batched_split_captured {
+        // Already copied and transitioned in the batched engine-stereo pass above.
+    } else if batched_split_no_slot {
+        out.status = SECOND_EYE_NO_SLOT;
+        return;
+    } else if out.loading_window {
         // The loading screen for the other eye: the same window, hung in the same place, seen through that eye. Its slot
         // is written through the 8-bit view the window was copied in (the frame's encoding, as MAIN's eye).
         if c.stereo_submit && rgba8 && sized && (s.ensure_slots)(ctx, eye_w, eye_h) {
@@ -1515,10 +1566,16 @@ unsafe fn capture_submit_inner(input: *const CaptureSubmitIn, trace: Option<Capt
             );
         }
         if let Some(eye) = mirror_eye {
+            // Skip desktop eye copy/clear when the desktop mirror window is minimized or hidden.
+            let window_hidden = !meta.hwnd.is_null() && {
+                let hwnd = windows::Win32::Foundation::HWND(meta.hwnd as *mut c_void);
+                windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool()
+                    || !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool()
+            };
             // Both XR colours have finished composition and sharpening: read them on their producer list, before its
             // fence is published to either submit host. A flat menu already fills the desktop at its intended aspect,
             // a screen placed in space is eye-specific.
-            let handled = (c.squeeze && !c.loading_window) || {
+            let handled = window_hidden || (c.squeeze && !c.loading_window) || {
                 let (Some(device), Some(back)) = (
                     ID3D12Device::from_raw_borrowed(&c.device),
                     ID3D12Resource::from_raw_borrowed(&c.back_buffer),

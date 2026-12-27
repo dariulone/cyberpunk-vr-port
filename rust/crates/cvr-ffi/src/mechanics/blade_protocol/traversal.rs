@@ -10,7 +10,7 @@
 //! - `OnAction` (`Dodge*`, `Jump`, `MoveX`, `MoveY`), `LocomotionAirEvents.OnUpdate`, `FallEvents.OnEnter`, `LocomotionAirDecisions.To*Land`.
 
 use super::{
-    cross3, dot3, len3, norm3, play_haptic, play_sound, raycast_group, raycast_static,
+    cross3, dot3, len3, norm3, play_haptic, play_sound, qrot, raycast_group, raycast_static,
     spawn_fx_oriented, sub3, v3_add, v3_mul, BladeGeom, Config, HandWorldSnapshot, TraceHit,
 };
 use crate::mechanics::lobby_rtti::{self as rt, Val, A};
@@ -55,6 +55,22 @@ const DIVE_TIMEOUT: f64 = 0.90;
 const DIVE_COOLDOWN: f64 = 0.85;
 const DIVE_POST_FALL_GRACE: f64 = 0.55;
 
+// Exact `air_dive.lua:24-40` Ground Dash / Charged Leap constants
+const LEAP_FREE_DISTANCE: f32 = 1.60;
+const LEAP_FREE_FALLBACKS: [f32; 3] = [1.60, 1.25, 0.90];
+const LEAP_CHARGE_HOLD: f64 = 0.28;
+const LEAP_GRIP_CHARGE_HOLD: f64 = 0.24;
+const LEAP_SEARCH_TIME: f64 = 1.20;
+const LEAP_STAGGER_WINDOW: f64 = 0.25;
+const LEAP_THRUST_TRAVEL: f32 = 0.072;
+const LEAP_THRUST_WINDOW: f64 = 0.24;
+const LEAP_THRUST_CONE: f32 = 0.35;
+const LEAP_FOLD_HOLD: f32 = 0.22;
+const LEAP_PRE_WINDOW: f64 = 0.095;
+const LEAP_CONTACT_GRACE: f64 = 0.28;
+const LEAP_TRIG_PRESS: f32 = 0.55;
+const LEAP_TRIG_RELEASE: f32 = 0.35;
+
 // Exact `init.lua:8836-8870` FX & Sound paths
 const FX_IMPACT_SPARKS: &str = "base\\fx\\weapons\\impacts\\metal\\melee\\imp_metal_refl_chainsword.effect";
 const FX_SLIDE_SPARKS: &str = "base\\fx\\weapons\\impacts\\metal\\melee\\imp_metal_refl_katana.effect";
@@ -76,6 +92,7 @@ const CLIMB_SOUNDS: [&str; 3] = [
 static NO_FALL_FX: AtomicBool = AtomicBool::new(false);
 static WALL_AIR_RESET: AtomicBool = AtomicBool::new(false);
 static LEFT_CLIMBING: AtomicBool = AtomicBool::new(false);
+static RIGHT_CLIMBING: AtomicBool = AtomicBool::new(false);
 static TRAVERSAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Dive-strike attack deduplication map (`attack_ptr -> (target_eid, hit_consumed, created_at)`).
@@ -102,6 +119,11 @@ static ACTION_INPUT: Mutex<ActionInput> = Mutex::new(ActionInput {
 #[inline]
 pub fn left_climbing() -> bool {
     LEFT_CLIMBING.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn right_climbing() -> bool {
+    RIGHT_CLIMBING.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -163,6 +185,7 @@ pub enum ClimbMode {
     Mantle,
     Backflip,
     AirDive,
+    GroundDash,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +261,116 @@ struct ActiveDive {
     started_at: f64,
     last_chest: [f32; 3],
     deployed_mask: [bool; 2],
+    side: usize,
+    native_weapon: bool,
+    ground: bool,
+    free: bool,
+    origin: [f32; 3],
+    distance: f32,
+    last_support: f64,
+}
+
+#[derive(Clone, Copy)]
+struct PreHandSample {
+    at: f64,
+    body: [f32; 3],
+    hands: [Option<[f32; 3]>; 2],
+}
+
+#[derive(Default)]
+struct HandImpulseTrack {
+    samples: VecDeque<(f64, [f32; 3])>,
+    raw_max: f32,
+    best: f32,
+    until_time: Option<f64>,
+}
+
+impl HandImpulseTrack {
+    fn advance(&mut self, hand: [f32; 3], aim: [f32; 3], at: f64) -> Option<f64> {
+        if let Some(&(last_at, _)) = self.samples.back() {
+            if (at - last_at).abs() < 1e-9 {
+                self.samples.pop_back();
+            }
+        }
+        let last = self.samples.back().copied();
+        if let Some((last_at, last_hand)) = last {
+            let dt = at - last_at;
+            if dt < 0.0 || dt > 0.125 || len3(sub3(hand, last_hand)) >= (dt as f32 * 11.0).min(0.36) {
+                self.samples.clear();
+                self.until_time = None;
+            }
+        }
+        while self.samples.len() >= 36
+            || self.samples.front().is_some_and(|&(t, _)| at - t > LEAP_THRUST_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        let mut best = 0.0f32;
+        for &(_, p) in &self.samples {
+            let motion = sub3(hand, p);
+            let dist = len3(motion);
+            let fwd = dot3(motion, aim);
+            self.raw_max = self.raw_max.max(dist);
+            if fwd >= LEAP_THRUST_CONE * dist {
+                best = best.max(fwd);
+            }
+        }
+        self.best = self.best.max(best);
+        if let Some((_, last_hand)) = self.samples.back().copied() {
+            if best >= LEAP_THRUST_TRAVEL && dot3(sub3(hand, last_hand), aim) >= -0.004 {
+                self.until_time = Some(at + 0.18);
+            }
+        }
+        self.samples.push_back((at, hand));
+        self.until_time
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeapButton {
+    Trigger,
+    Grip,
+}
+
+#[derive(Clone, Copy)]
+struct LeapOnset {
+    at: f64,
+    side: usize,
+    button: LeapButton,
+}
+
+struct LeapSeekOrCharge {
+    side: usize,
+    start: f64,
+    at: f64,
+    next_scan: f64,
+    paired: bool,
+    solo: bool,
+    button: LeapButton,
+    armed: bool,
+    using_raw: bool,
+    first: HandImpulseTrack,
+    other: HandImpulseTrack,
+    forward_until: Option<f64>,
+    second_until: Option<f64>,
+    actor: Option<(WeakHandle, u64)>,
+}
+
+impl LeapSeekOrCharge {
+    fn record_impulse(&mut self, hand: [f32; 3], second: Option<[f32; 3]>, aim: [f32; 3], at: f64) {
+        self.forward_until = self.first.advance(hand, aim, at);
+        if self.paired {
+            if let Some(s) = second {
+                self.second_until = self.other.advance(s, aim, at);
+            }
+        }
+        self.at = at;
+    }
+
+    fn pushed(&self, now: f64) -> bool {
+        self.forward_until.is_some_and(|t| t >= now)
+            && (!self.paired || self.second_until.is_some_and(|t| t >= now))
+    }
 }
 
 #[derive(Default)]
@@ -245,9 +378,12 @@ struct AirDiveState {
     support_z: Option<f32>,
     airborne: bool,
     grounded: bool,
+    was_grounded: bool,
+    position: [f32; 3],
     scan_at: f64,
     cooldown_until: f64,
     no_fall_until: f64,
+    contacts_until: f64,
     locked: Option<LockedTarget>,
     active: Option<ActiveDive>,
     gesture: [Option<PlungeSample>; 2],
@@ -256,6 +392,15 @@ struct AirDiveState {
     grip_down: [bool; 2],
     grip_free: [bool; 2],
     grip_pressed: [bool; 2],
+    grip_owned: [bool; 2],
+    trigger_ready: [bool; 2],
+    trigger_down: [bool; 2],
+    trigger_edge: [bool; 2],
+    trigger_owned: [bool; 2],
+    deferred_fold: [Option<f32>; 2],
+    pre_hands: VecDeque<PreHandSample>,
+    onset: Option<LeapOnset>,
+    seek: Option<LeapSeekOrCharge>,
 }
 
 /// Summary returned each tick from `TraversalState::tick` for `effects.rs` & `deploy.rs`.
@@ -343,6 +488,7 @@ impl TraversalState {
         NO_FALL_FX.store(false, Ordering::Release);
         WALL_AIR_RESET.store(false, Ordering::Release);
         LEFT_CLIMBING.store(false, Ordering::Release);
+        RIGHT_CLIMBING.store(false, Ordering::Release);
         TRAVERSAL_ACTIVE.store(false, Ordering::Release);
         clear_dive_attacks();
         if let Ok(mut a) = ACTION_INPUT.lock() {
@@ -377,13 +523,74 @@ impl TraversalState {
         self.dive.active.is_some()
     }
 
+    pub fn is_ground_dash_active(&self) -> bool {
+        self.dive.active.as_ref().is_some_and(|a| a.ground)
+    }
+
+    pub fn owns_grip(&self, side: usize) -> bool {
+        side < 2 && self.dive.grip_owned[side]
+    }
+
+    pub fn owns_trigger(&self, side: usize) -> bool {
+        side < 2 && self.dive.trigger_owned[side]
+    }
+
+    pub fn is_grounded_for_leap(&self) -> bool {
+        self.dive.grounded
+    }
+
+    pub fn protects_contacts(&self, now: f64) -> bool {
+        self.dive.active.is_some() || now < self.dive.contacts_until
+    }
+
+    /// Exact `air_dive.lua:356-386`: defer retract flick for `LEAP_FOLD_HOLD` while detecting a forward ground-dash thrust.
+    /// Returns `true` when the fold should proceed now, `false` when deferred or suppressed by a leap.
+    pub fn filter_fold(&mut self, side: usize, retract_now: bool, dt: f32) -> bool {
+        if side >= 2 {
+            return retract_now;
+        }
+        if self.dive.trigger_owned[side] || self.dive.active.is_some() || !self.dive.grounded {
+            self.dive.deferred_fold[side] = None;
+            return retract_now;
+        }
+        let mut remaining = self.dive.deferred_fold[side];
+        let trigger_active = self.dive.seek.as_ref().is_some_and(|s| s.paired || s.side == side)
+            || self.dive.onset.is_some()
+            || self.dive.trigger_edge[0]
+            || self.dive.trigger_edge[1];
+        if remaining.is_none() && retract_now && trigger_active {
+            remaining = Some(LEAP_FOLD_HOLD);
+        }
+        let Some(rem) = remaining else {
+            return retract_now;
+        };
+        if self.dive.trigger_down[side] && rem > 0.0 {
+            self.dive.deferred_fold[side] = Some(rem - dt);
+            return false;
+        }
+        self.dive.deferred_fold[side] = None;
+        if let Some(ref seek) = self.dive.seek {
+            if seek.paired || seek.side == side {
+                let side_best = if side == seek.side { seek.first.best } else { seek.other.best };
+                if seek.armed || side_best >= 0.045 {
+                    if !seek.armed {
+                        self.dive.seek = None;
+                    }
+                    return false;
+                }
+                self.dive.seek = None;
+            }
+        }
+        true
+    }
+
     /// Force-trigger a native 360-degree backflip (used by `bp backflip` dev_cmd).
     pub fn start_backflip(&mut self, player: &Handle, away_dir: [f32; 3], _now: f64) {
         self.stop_climb_internal();
         let flat = [away_dir[0], away_dir[1], 0.0];
         let away = if len3(flat) > 0.05 { norm3(flat) } else { [0.0, -1.0, 0.0] };
         let fwd_xy = [-away[0], -away[1]];
-        let duration = 5.6 / ct::BACKFLIP_GRAVITY + ct::BACKFLIP_CARRY;
+        let duration = (5.6 / ct::BACKFLIP_GRAVITY + ct::BACKFLIP_CARRY).clamp(0.60, 1.00);
         self.mode = ClimbMode::Backflip;
         self.backflip = BackflipSpin {
             active: true,
@@ -467,7 +674,33 @@ impl TraversalState {
         [gx * cy - gy * sy, gx * sy + gy * cy, gz]
     }
 
-    fn update_blade_element(&mut self, weapon: &Handle) {
+    pub fn cached_element_str(&self) -> &'static str {
+        match self.cached_element {
+            BladeElement::Thermal => "thermal",
+            BladeElement::Electric => "electric",
+            BladeElement::Chemical => "chemical",
+            BladeElement::Physical => "physical",
+        }
+    }
+
+    /// Actively cancel ongoing climb, backflip camera, and air dive on pause/menu/scene/BD/vehicle/gap (`init.lua:72-95`).
+    pub fn cancel_active(&mut self) {
+        if self.backflip.active {
+            self.backflip.active = false;
+            self.backflip.manual_vel = None;
+            cvr_rig::vrik::patch_camera::set_backflip_camera(0.0, 0.0, 1.0);
+        }
+        if self.mode != ClimbMode::None || self.dive.active.is_some() {
+            self.dive.active = None;
+            self.stop_climb_internal();
+            ct::reset_all();
+            cvr_rig::vrik::roomscale_move::clear_blade_traversal();
+            NO_FALL_FX.store(false, Ordering::Release);
+        }
+        self.prev_track_pos = [None, None];
+    }
+
+    fn update_blade_element(&mut self, player: &Handle, weapon: &Handle) {
         if weapon.is_null() {
             self.cached_weapon_eid = 0;
             self.cached_element = BladeElement::Physical;
@@ -479,6 +712,45 @@ impl TraversalState {
         }
         self.cached_weapon_eid = eid;
         let id = r::id16(weapon, "GetItemID", &[]);
+        // Exact `init.lua:748-770`: check `itemData.GetStatValueByType` -> `RPGManager.GetDominatingDamageType(gi, itemData)` -> record name fallback.
+        let mut item_data = r::o(weapon, "GetItemData", &[]);
+        if item_data.is_null() && !player.is_null() {
+            let ts = crate::mechanics::game_system("GetTransactionSystem");
+            if !ts.is_null() {
+                item_data = rt::obj(&ts, "GetItemData", &[A::H(player), id.a()]);
+            }
+        }
+        if !item_data.is_null() {
+            let t_v = rt::num(&item_data, "GetStatValueByType", &[A::N(r::ev("gamedataStatType", "ThermalDamage"))]).unwrap_or(0.0);
+            let e_v = rt::num(&item_data, "GetStatValueByType", &[A::N(r::ev("gamedataStatType", "ElectricDamage"))]).unwrap_or(0.0);
+            let c_v = rt::num(&item_data, "GetStatValueByType", &[A::N(r::ev("gamedataStatType", "ChemicalDamage"))]).unwrap_or(0.0);
+            let max_el = t_v.max(e_v).max(c_v);
+            if max_el > 0.01 {
+                self.cached_element = if t_v >= e_v && t_v >= c_v {
+                    BladeElement::Thermal
+                } else if e_v >= c_v {
+                    BladeElement::Electric
+                } else {
+                    BladeElement::Chemical
+                };
+                return;
+            }
+            if let Some(dom) = r::static_gi("RPGManager", "GetDominatingDamageType", &[A::H(&item_data)])
+                .and_then(|o| Val::of(&o).num())
+            {
+                let d = dom as i32;
+                if d == r::ev("gamedataDamageType", "Thermal") as i32 {
+                    self.cached_element = BladeElement::Thermal;
+                    return;
+                } else if d == r::ev("gamedataDamageType", "Electric") as i32 {
+                    self.cached_element = BladeElement::Electric;
+                    return;
+                } else if d == r::ev("gamedataDamageType", "Chemical") as i32 {
+                    self.cached_element = BladeElement::Chemical;
+                    return;
+                }
+            }
+        }
         let rec = crate::mechanics::belt::record_name(id.tdbid()).unwrap_or_default().to_ascii_lowercase();
         self.cached_element = if rec.contains("thermal") {
             BladeElement::Thermal
@@ -511,7 +783,7 @@ impl TraversalState {
     ) -> TraversalTickOut {
         let mut out = TraversalTickOut::default();
         self.age_wall_sparks(dt);
-        self.update_blade_element(weapon);
+        self.update_blade_element(player, weapon);
 
         // 1. Advance active 360-degree Backflip camera rotation (`backflip_camera.lua:104-137`).
         if self.backflip.active {
@@ -535,15 +807,19 @@ impl TraversalState {
             }
         }
 
-        // Compute live world tracking velocity for each hand (exact `handMotion(side, false)` equivalent).
+        // Compute live world tracking velocity for each hand (using finite-diff guarded against tracking recenter).
         let mut live_hand_vel = [None; 2];
         for side in 0..2 {
             if snap.valid && snap.hand_valid[side] && dt > 1e-4 && dt <= 0.12 {
                 let cur = snap.hand_track_pos[side];
                 if let Some(prev) = self.prev_track_pos[side] {
-                    let wv = Self::track_vel_to_world(v3_mul(sub3(cur, prev), 1.0 / dt), snap.tracking_yaw);
-                    if len3(wv).is_finite() && len3(wv) < 16.0 {
-                        live_hand_vel[side] = Some(Vec3::from_arr(wv));
+                    let step_len = len3(sub3(cur, prev));
+                    // Reject instantaneous recenter / origin teleport jumps (> 0.35 m in one frame).
+                    if step_len < 0.35 {
+                        let wv = Self::track_vel_to_world(v3_mul(sub3(cur, prev), 1.0 / dt), snap.tracking_yaw);
+                        if len3(wv).is_finite() && len3(wv) < 12.0 {
+                            live_hand_vel[side] = Some(Vec3::from_arr(wv));
+                        }
                     }
                 }
                 self.prev_track_pos[side] = Some(cur);
@@ -597,7 +873,7 @@ impl TraversalState {
             }
         }
 
-        // 3. Single-target AirDive (`air_dive.lua`), strictly gated off while climbing, leaping, or executing finishers.
+        // 3. Single-target AirDive + Ground Dash / Charged Leap (`air_dive.lua`), strictly gated off while climbing or executing finishers.
         let climbing_now = self.prior_mounting || self.prior_holds[0].is_some() || self.prior_holds[1].is_some();
         let leap_or_finisher =
             crate::mechanics::melee::is_leap_movement(player) || crate::mechanics::vr_perks::finisher_action_active();
@@ -605,15 +881,36 @@ impl TraversalState {
         let player_pos = crate::mechanics::belt::m::<[f32; 4]>(player, "GetWorldPosition", &[])
             .map(|p| [p[0], p[1], p[2]])
             .unwrap_or(snap.body_origin);
-        self.observe_air_dive(player_pos, grounded_now, climbing_now, grips);
+        self.observe_air_dive(player_pos, grounded_now, climbing_now, grips, triggers);
+        let has_katana_or_knife = blades.iter().flatten().any(|b| b.is_katana || b.is_knife);
+        let has_only_katana = blades.iter().flatten().any(|b| b.is_katana);
         let dive_enabled = cfg.air_dive_enabled.load(Ordering::Relaxed)
             && !climbing_now
             && !leap_or_finisher
-            && (is_mantis || hybrid_blade_side.is_some());
-        self.tick_air_dive(player, weapon, &sq, snap, blades, deploy_ready, dive_enabled, now, &mut out.dive_blood);
+            && (is_mantis || hybrid_blade_side.is_some() || has_katana_or_knife);
+        let leap_enabled = cfg.charged_leap.load(Ordering::Relaxed)
+            && !climbing_now
+            && !leap_or_finisher
+            && !is_dodge_active(now)
+            && (is_mantis || hybrid_blade_side.is_some() || has_katana_or_knife);
+        let allow_grip_dash = !has_only_katana;
+        self.tick_air_dive(
+            player,
+            weapon,
+            &sq,
+            snap,
+            blades,
+            deploy_ready,
+            dive_enabled,
+            leap_enabled,
+            allow_grip_dash,
+            hybrid_blade_side.is_some() && !is_mantis,
+            now,
+            &mut out.dive_blood,
+        );
 
-        if self.dive.active.is_some() {
-            self.mode = ClimbMode::AirDive;
+        if let Some(ref act) = self.dive.active {
+            self.mode = if act.ground { ClimbMode::GroundDash } else { ClimbMode::AirDive };
         } else if self.backflip.active {
             self.mode = ClimbMode::Backflip;
         } else if self.prior_mounting {
@@ -628,10 +925,11 @@ impl TraversalState {
             self.mode = ClimbMode::None;
         }
 
-        let dive_no_fall = self.dive.active.is_some() || now < self.dive.no_fall_until;
+        let dive_no_fall = self.dive.active.as_ref().is_some_and(|a| !a.ground) || now < self.dive.no_fall_until;
         let suppress_fall = climbing_now || self.no_fall_grace > 0.0 || dive_no_fall || self.backflip.active;
         NO_FALL_FX.store(suppress_fall, Ordering::Release);
         LEFT_CLIMBING.store(self.prior_holds[0].is_some(), Ordering::Release);
+        RIGHT_CLIMBING.store(self.prior_holds[1].is_some(), Ordering::Release);
         TRAVERSAL_ACTIVE.store(self.mode != ClimbMode::None || ct::is_cct_owned(), Ordering::Release);
         out
     }
@@ -736,6 +1034,11 @@ impl TraversalState {
         let mut hand_impacts: [Option<ClimbSurfaceHit>; 2] = [None, None];
         let mut hand_slides: [Option<ClimbSurfaceHit>; 2] = [None, None];
 
+        let mut body_pos = [0.0f32; 3];
+        let mut body_rot = [0.0f32; 4];
+        let mut body_yaw = 0.0f32;
+        let has_body_frame = unsafe { cvr_rig::vrik::body_frame_read(&mut body_pos, &mut body_rot, &mut body_yaw) };
+
         for side in 0..2 {
             let old = self.prior_hands[side];
             let hold = self.prior_holds[side];
@@ -747,18 +1050,33 @@ impl TraversalState {
                 } else {
                     (None, None)
                 };
-                // Prefer VRIK's raw pre-stop world wrist (`snap.hand_world_pos`) matching `PCOMantisHandRaw`,
-                // falling back to cyberware frame wrist if unavailable.
-                let w = if snap.hand_valid[side] { snap.hand_world_pos[side] } else { f.wrists[side] };
+                // Stay in the single `VRIK_ReadCurrentBodyFrame` basis (`init.lua:1543`) so `raw_wrist` agrees with `WallPin`!
+                let raw_m = unsafe { cvr_rig::vrik::hand_body::hand_raw_model(side != 0) };
+                let w = if has_body_frame && raw_m[3] >= 0.5 {
+                    v3_add(body_pos, qrot(body_rot, [raw_m[0], raw_m[1], raw_m[2]]))
+                } else if snap.hand_valid[side] {
+                    snap.hand_world_pos[side]
+                } else {
+                    f.wrists[side]
+                };
                 (w, f.hand_rotation[side], b, t)
             } else {
                 let b = blades[side].filter(|g| g.is_hybrid && hybrid_side == Some(side));
-                (
-                    snap.hand_world_pos[side],
-                    snap.hand_world_rot[side],
-                    b.map(|g| g.base),
-                    b.map(|g| g.tip),
-                )
+                // Include VRIK bone-local `wristCorr` (`quat_mul(body_rot, hand_raw_rot)`) matching native Mantis
+                // (`cyberware.rs:811`) so `blade_pose::apply_wall_pin` never twists the Hybrid wrist by 90-180 deg!
+                let raw_m = unsafe { cvr_rig::vrik::hand_body::hand_raw_model(side != 0) };
+                let raw_q = unsafe { cvr_rig::vrik::hand_body::hand_raw_rot(side != 0) };
+                let w = if has_body_frame && raw_m[3] >= 0.5 {
+                    v3_add(body_pos, qrot(body_rot, [raw_m[0], raw_m[1], raw_m[2]]))
+                } else {
+                    snap.hand_world_pos[side]
+                };
+                let wrot = if has_body_frame && (raw_q[0] * raw_q[0] + raw_q[1] * raw_q[1] + raw_q[2] * raw_q[2] + raw_q[3] * raw_q[3]) > 0.25 {
+                    super::qmul(body_rot, raw_q)
+                } else {
+                    snap.hand_world_rot[side]
+                };
+                (w, wrot, b.map(|g| g.base), b.map(|g| g.tip))
             };
 
             let tracked = snap.hand_valid[side] && finite3(raw_wrist) && finite4(wrist_rot);
@@ -952,7 +1270,9 @@ impl TraversalState {
             next_holds[side] = next_hold;
             if let Some(ref mut h) = next_holds[side] {
                 if h.speed > 0.0 {
-                    slide_heat_out[side] += delta * if running { 0.28 } else { 0.36 };
+                    // Exact `init.lua:8345-8389`: pass actual wall-slide / wall-run friction speed (m/s)
+                    // into `blade_heat`'s warmup/speed curve instead of bypassing warmup.
+                    slide_heat_out[side] = slide_heat_out[side].max(h.speed.max(if running { 5.5 } else { 4.2 }));
                 }
             }
             self.climb_feedback(
@@ -979,7 +1299,8 @@ impl TraversalState {
         }
         if let Some(launch) = m.launch {
             if m.backflip {
-                let dur = launch.z.max(0.0) / ct::BACKFLIP_GRAVITY + ct::BACKFLIP_CARRY;
+                // Exact `init.lua:8731`: clamp backflip spin duration to `[0.60, 1.00] s`.
+                let dur = (launch.z.max(0.0) / ct::BACKFLIP_GRAVITY + ct::BACKFLIP_CARRY).clamp(0.60, 1.00);
                 self.no_fall_grace = self.no_fall_grace.max(dur + 0.90);
                 let flat_fwd = [snap.head_fwd[0], snap.head_fwd[1]];
                 let fn_len = flat_fwd[0].hypot(flat_fwd[1]);
@@ -1626,9 +1947,11 @@ impl TraversalState {
         }
     }
 
-    // ------------------------------------------------------------------ Single-Target AirDive (`air_dive.lua`)
+    // ------------------------------------------------------------------ Single-Target AirDive & Ground Dash (`air_dive.lua`)
 
-    fn observe_air_dive(&mut self, pos: [f32; 3], grounded: bool, wall_support: bool, grips: [f32; 2]) {
+    fn observe_air_dive(&mut self, pos: [f32; 3], grounded: bool, wall_support: bool, grips: [f32; 2], triggers: [f32; 2]) {
+        self.dive.was_grounded = self.dive.grounded;
+        self.dive.position = pos;
         self.dive.airborne = !grounded;
         self.dive.grounded = grounded && !wall_support;
         if !finite3(pos) {
@@ -1645,6 +1968,16 @@ impl TraversalState {
             self.dive.support_z = Some(pos[2]);
         }
         for s in 0..2 {
+            let t = triggers[s];
+            self.dive.trigger_edge[s] = t >= LEAP_TRIG_PRESS && self.dive.trigger_ready[s];
+            if t < LEAP_TRIG_RELEASE {
+                self.dive.trigger_ready[s] = true;
+                self.dive.trigger_down[s] = false;
+                self.dive.trigger_owned[s] = false;
+            } else if t >= LEAP_TRIG_PRESS {
+                self.dive.trigger_ready[s] = false;
+                self.dive.trigger_down[s] = true;
+            }
             let v = grips[s];
             self.dive.grip_free[s] = v < GRIP_RELEASE;
             if self.dive.grip_free[s] {
@@ -1654,11 +1987,557 @@ impl TraversalState {
             if v < GRIP_RELEASE {
                 self.dive.grip_ready[s] = true;
                 self.dive.grip_down[s] = false;
+                self.dive.grip_owned[s] = false;
             } else if v >= GRIP_PRESS {
                 self.dive.grip_ready[s] = false;
                 self.dive.grip_down[s] = true;
             }
         }
+    }
+
+    /// Exact `air_dive.lua:169-189` ground target scoring (`1.35..6.00 m` fresh, `1.25..6.30 m` locked, `|dz| <= 0.65`).
+    pub fn ground_score_candidate(
+        pos: [f32; 3],
+        eye: [f32; 3],
+        forward: [f32; 3],
+        feet: [f32; 3],
+        chest: [f32; 3],
+        locked: bool,
+    ) -> Option<(f32, f32)> {
+        if !finite3(feet) || !finite3(chest) || !finite3(eye) || !finite3(forward) {
+            return None;
+        }
+        if (feet[2] - pos[2]).abs() > 0.65 {
+            return None;
+        }
+        let dist = (feet[0] - pos[0]).hypot(feet[1] - pos[1]);
+        let (min_d, max_d) = if locked { (1.25, 6.30) } else { (1.35, 6.00) };
+        if dist < min_d || dist > max_d {
+            return None;
+        }
+        let gaze = norm3(forward);
+        let to_chest = sub3(chest, eye);
+        if len3(to_chest) < 1e-4 {
+            return None;
+        }
+        let proj = dot3(to_chest, gaze);
+        let sight = [
+            chest[0],
+            chest[1],
+            (eye[2] + proj * gaze[2]).clamp(chest[2] - 0.45, chest[2] + 0.55),
+        ];
+        let aim = norm3(sub3(sight, eye));
+        let align = dot3(gaze, aim);
+        let need = if locked { 0.72 } else { 0.78 };
+        if align < need {
+            return None;
+        }
+        Some((align - 0.005 * dist, dist))
+    }
+
+    /// Exact `init.lua:2541-2588`: obstacle + floor clearance check for horizontal Ground Dash / Charged Leap.
+    fn dash_path_clear(sq: &Handle, pos: [f32; 3], forward: [f32; 3], length: f32, free: bool) -> bool {
+        if sq.is_null() || !finite3(pos) || !finite3(forward) || length <= 0.05 {
+            return false;
+        }
+        let solid_ray = |from: [f32; 3], to: [f32; 3]| -> Option<TraceHit> {
+            let mut tr = TraceHit::default();
+            if raycast_group(sq, from, to, "Static", false, false, &mut tr) && finite3(tr.pos) {
+                return Some(tr);
+            }
+            tr = TraceHit::default();
+            if raycast_group(sq, from, to, "Interaction", true, false, &mut tr) && finite3(tr.pos) {
+                return Some(tr);
+            }
+            None
+        };
+        for lift in [0.52f32, 1.15] {
+            let from = [pos[0], pos[1], pos[2] + lift];
+            let to = v3_add(from, v3_mul(forward, length));
+            if solid_ray(from, to).is_some() {
+                return false;
+            }
+        }
+        let floor_at = |at: [f32; 3]| solid_ray([at[0], at[1], at[2] + 0.65], [at[0], at[1], at[2] - 1.15]);
+        let cur = floor_at(pos);
+        let ref_z = cur.as_ref().map_or(pos[2], |h| h.pos[2]);
+        let steps: &[f32] = if length >= 1.4 { &[0.5, 1.0] } else { &[1.0] };
+        for &f in steps {
+            let probe = v3_add(pos, v3_mul(forward, length * f));
+            match floor_at(probe) {
+                None => {
+                    if cur.is_some() || free {
+                        return false;
+                    }
+                }
+                Some(landing) => {
+                    if landing.normal[2] < 0.45 {
+                        return false;
+                    }
+                    let dz = landing.pos[2] - ref_z;
+                    if dz < -0.78 || dz > 0.58 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn ground_path(sq: &Handle, pos: [f32; 3], target_feet: [f32; 3]) -> Option<([f32; 3], f32)> {
+        let mut delta = sub3(target_feet, pos);
+        if delta[2].abs() > 0.65 {
+            return None;
+        }
+        delta[2] = 0.0;
+        let dist = len3(delta);
+        if dist < 1e-4 || dist > 6.30 {
+            return None;
+        }
+        let dir = v3_mul(delta, 1.0 / dist);
+        let travel = (dist - 0.90).max(0.0);
+        if !Self::dash_path_clear(sq, pos, dir, travel, false) {
+            return None;
+        }
+        Some(([dir[0] * travel, dir[1] * travel, 0.0], dist))
+    }
+
+    fn scan_ground_target(
+        &self,
+        player: &Handle,
+        sq: &Handle,
+        player_pos: [f32; 3],
+        head_pos: [f32; 3],
+        head_fwd: [f32; 3],
+        now: f64,
+    ) -> Option<LockedTarget> {
+        let prior_key = self.dive.locked.as_ref().map(|l| l.key);
+        let mut best: Option<(f32, LockedTarget)> = None;
+        for npc in crate::mechanics::melee::npcs(player, 6.5) {
+            if !Self::npc_eligible_for_dive(player, &npc) {
+                continue;
+            }
+            let Ok(tp) = crate::mechanics::belt::m::<[f32; 4]>(&npc, "GetWorldPosition", &[]) else {
+                continue;
+            };
+            let feet = [tp[0], tp[1], tp[2]];
+            let chest = [feet[0], feet[1], feet[2] + 1.10];
+            let Some((mut score, dist)) =
+                Self::ground_score_candidate(player_pos, head_pos, head_fwd, feet, chest, false)
+            else {
+                continue;
+            };
+            let key = crate::mechanics::melee::entity_id(&npc);
+            if prior_key == Some(key) {
+                score += 0.12;
+            }
+            if best.as_ref().is_none_or(|(bs, _)| score > *bs)
+                && Self::climb_ray(sq, head_pos, chest, |_, _| true, true).is_none()
+            {
+                best = Some((
+                    score,
+                    LockedTarget {
+                        actor: WeakHandle::from_handle(&npc),
+                        key,
+                        seen_at: now,
+                        chest,
+                        drop: dist,
+                    },
+                ));
+            }
+        }
+        best.map(|(_, t)| t)
+    }
+
+    fn reserve_leap(&mut self, side: usize, paired: bool, button: LeapButton) {
+        let other = 1 - side;
+        match button {
+            LeapButton::Grip => {
+                self.dive.grip_owned[side] = true;
+                if paired {
+                    self.dive.grip_owned[other] = true;
+                }
+            }
+            LeapButton::Trigger => {
+                self.dive.trigger_owned[side] = true;
+                self.dive.deferred_fold[side] = None;
+                if paired {
+                    self.dive.trigger_owned[other] = true;
+                    self.dive.deferred_fold[other] = None;
+                }
+            }
+        }
+    }
+
+    fn leap_button_held(&self, button: LeapButton, side: usize, paired: bool) -> bool {
+        let other = 1 - side;
+        match button {
+            LeapButton::Grip => self.dive.grip_down[side] && (!paired || self.dive.grip_down[other]),
+            LeapButton::Trigger => self.dive.trigger_down[side] && (!paired || self.dive.trigger_down[other]),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_ground_dash(
+        &mut self,
+        player: &Handle,
+        weapon: &Handle,
+        deployed: [bool; 2],
+        side: usize,
+        paired: bool,
+        actor: Option<(WeakHandle, u64)>,
+        disp: [f32; 3],
+        dist: f32,
+        chest: Option<[f32; 3]>,
+        now: f64,
+    ) {
+        let origin = self.dive.position;
+        let goal = v3_add(origin, disp);
+        if !ct::begin_ground_dash(Vec3::from_arr(origin), Vec3::from_arr(goal), side) {
+            return;
+        }
+        self.dive.contacts_until = now + LEAP_CONTACT_GRACE;
+        let (act_wh, key, free) = match actor {
+            Some((wh, k)) => (wh, k, false),
+            None => (WeakHandle::null(), 0, true),
+        };
+        self.dive.active = Some(ActiveDive {
+            actor: act_wh,
+            key,
+            started_at: now,
+            last_chest: chest.unwrap_or(goal),
+            deployed_mask: deployed,
+            side,
+            native_weapon: !weapon.is_null(),
+            ground: true,
+            free,
+            origin,
+            distance: dist,
+            last_support: now,
+        });
+        self.dive_count += 1;
+        // Exact `world_combat.reds:1275-1277`: `PlayerStaminaHelpers.ModifyStaminaBasedOnLeapAttackDistance(player, true, dist, 5.0)`.
+        rt::static_call(
+            "PlayerStaminaHelpers",
+            "ModifyStaminaBasedOnLeapAttackDistance",
+            &[A::H(player), A::B(true), A::N(f64::from(dist)), A::N(5.0)],
+        );
+        play_sound(player, "w_cyb_mantis_whoosh_fast");
+        play_haptic(if side == 0 { 1 } else { 2 }, 0.58, 48.0);
+        if paired {
+            play_haptic(if side == 0 { 2 } else { 1 }, 0.58, 48.0);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tick_ground_leap(
+        &mut self,
+        player: &Handle,
+        weapon: &Handle,
+        sq: &Handle,
+        snap: &HandWorldSnapshot,
+        blades: &[Option<BladeGeom>; 2],
+        deployed: [bool; 2],
+        leap_enabled: bool,
+        allow_grip_dash: bool,
+        hybrid_active: bool,
+        now: f64,
+    ) {
+        let pos = self.dive.position;
+        let raw_hands: [Option<[f32; 3]>; 2] = [0usize, 1].map(|s| {
+            if !deployed[s] {
+                return None;
+            }
+            let v = unsafe { cvr_rig::vrik::hand_body::hand_raw_world(s != 0) };
+            (v[3] >= 0.5 && finite3([v[0], v[1], v[2]])).then_some([v[0], v[1], v[2]])
+        });
+        let wrist_of = |s: usize| -> Option<[f32; 3]> {
+            raw_hands[s].or_else(|| blades[s].map(|b| b.base))
+        };
+
+        let cur = self.dive.seek.take();
+        let onset = self.dive.onset.take();
+
+        let (side, btn, solo) = if let Some(ref st) = cur {
+            (st.side, st.button, st.solo)
+        } else {
+            let trig_side = (0..2).find(|&s| {
+                deployed[s] && self.dive.trigger_edge[s] && (!deployed[1 - s] || self.dive.trigger_down[1 - s])
+            });
+            if let Some(s) = trig_side {
+                (s, LeapButton::Trigger, false)
+            } else if allow_grip_dash {
+                if let Some(s) = (0..2).find(|&s| deployed[s] && self.dive.grip_pressed[s]) {
+                    (s, LeapButton::Grip, true)
+                } else if let Some(on) = onset.filter(|on| {
+                    on.button == LeapButton::Trigger
+                        && self.dive.trigger_down[on.side]
+                        && !self.dive.trigger_down[1 - on.side]
+                        && now - on.at >= LEAP_STAGGER_WINDOW
+                        && self.dive.deferred_fold[on.side].is_none()
+                }) {
+                    (on.side, LeapButton::Trigger, true)
+                } else {
+                    // Record pre-trigger hand history & track staggered dual-trigger onset (`air_dive.lua:758-769`).
+                    if leap_enabled && self.dive.grounded && finite3(pos) {
+                        while self.dive.pre_hands.len() >= 16
+                            || self.dive.pre_hands.front().is_some_and(|p| now - p.at > LEAP_STAGGER_WINDOW + 0.04)
+                        {
+                            self.dive.pre_hands.pop_front();
+                        }
+                        self.dive.pre_hands.push_back(PreHandSample { at: now, body: pos, hands: raw_hands });
+                        if deployed[0] && deployed[1] {
+                            if self.dive.trigger_edge[0] || self.dive.trigger_edge[1] {
+                                self.dive.onset = Some(LeapOnset {
+                                    at: now,
+                                    side: if self.dive.trigger_edge[0] { 0 } else { 1 },
+                                    button: LeapButton::Trigger,
+                                });
+                            } else if let Some(on) = onset {
+                                if self.dive.trigger_down[on.side] && now - on.at < LEAP_STAGGER_WINDOW {
+                                    self.dive.onset = Some(on);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+            } else {
+                return;
+            }
+        };
+
+        if !leap_enabled || !deployed[side] || !self.dive.grounded || !finite3(pos) || now < self.dive.cooldown_until {
+            return;
+        }
+        let other = 1 - side;
+        let paired = !solo && !hybrid_active && btn == LeapButton::Trigger && deployed[other];
+        if cur.as_ref().is_some_and(|st| st.paired != paired) {
+            return;
+        }
+        let gaze = snap.head_fwd;
+        let aim_flat = [gaze[0], gaze[1], 0.0];
+        let aim = (len3(aim_flat) > 1e-4).then(|| norm3(aim_flat));
+
+        // Button released -> fire armed charge (`air_dive.lua:791-817`)!
+        if !self.leap_button_held(btn, side, paired) {
+            let Some(st) = cur else { return };
+            if !st.armed || now - st.start > 4.5 || now < st.start {
+                return;
+            }
+            if let Some((ref wh, key)) = st.actor {
+                let actor = wh.lock();
+                if !actor.is_null() && Self::npc_eligible_for_dive(player, &actor) {
+                    if let Ok(tp) = crate::mechanics::belt::m::<[f32; 4]>(&actor, "GetWorldPosition", &[]) {
+                        let feet = [tp[0], tp[1], tp[2]];
+                        let chest = [feet[0], feet[1], feet[2] + 1.10];
+                        if Self::ground_score_candidate(pos, snap.head_world, gaze, feet, chest, true).is_some()
+                            && Self::climb_ray(sq, snap.head_world, chest, |_, _| true, true).is_none()
+                        {
+                            if let Some((disp, dist)) = Self::ground_path(sq, pos, feet) {
+                                self.launch_ground_dash(
+                                    player,
+                                    weapon,
+                                    deployed,
+                                    side,
+                                    paired,
+                                    Some((wh.clone(), key)),
+                                    disp,
+                                    dist,
+                                    Some(chest),
+                                    now,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            if let Some(found) = self.scan_ground_target(player, sq, pos, snap.head_world, gaze, now) {
+                let a = found.actor.lock();
+                if let Ok(tp) = crate::mechanics::belt::m::<[f32; 4]>(&a, "GetWorldPosition", &[]) {
+                    let feet = [tp[0], tp[1], tp[2]];
+                    if let Some((disp, dist)) = Self::ground_path(sq, pos, feet) {
+                        self.launch_ground_dash(
+                            player,
+                            weapon,
+                            deployed,
+                            side,
+                            paired,
+                            Some((found.actor, found.key)),
+                            disp,
+                            dist,
+                            Some(found.chest),
+                            now,
+                        );
+                        return;
+                    }
+                }
+            }
+            // Free ground dash fallback (`LEAP_FREE_FALLBACKS = [1.60, 1.25, 0.90]`).
+            if finite3(gaze) && gaze[2].abs() < 0.88 {
+                if let Some(a_dir) = aim {
+                    for &d in &LEAP_FREE_FALLBACKS {
+                        if Self::dash_path_clear(sq, pos, a_dir, d, true) {
+                            self.launch_ground_dash(
+                                player,
+                                weapon,
+                                deployed,
+                                side,
+                                paired,
+                                None,
+                                v3_mul(a_dir, d),
+                                d,
+                                None,
+                                now,
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Initialize seeking state & seed from `pre_hands` (`air_dive.lua:820-860`).
+        let mut st = cur.unwrap_or_else(|| {
+            let start_at = onset
+                .filter(|_| solo && btn == LeapButton::Trigger)
+                .map_or(now, |on| on.at);
+            let mut s = LeapSeekOrCharge {
+                side,
+                start: start_at,
+                at: now,
+                next_scan: now,
+                paired,
+                solo,
+                button: btn,
+                armed: false,
+                using_raw: raw_hands[side].is_some(),
+                first: HandImpulseTrack::default(),
+                other: HandImpulseTrack::default(),
+                forward_until: None,
+                second_until: None,
+                actor: None,
+            };
+            if let Some(a_dir) = aim {
+                let since = onset
+                    .filter(|on| paired && on.side == other && now > on.at && now - on.at <= LEAP_STAGGER_WINDOW)
+                    .map_or(now - LEAP_PRE_WINDOW, |on| on.at);
+                for sample in &self.dive.pre_hands {
+                    if sample.at >= since - 1e-4 && sample.at < now {
+                        if let Some(a) = sample.hands[side] {
+                            let b = if paired { sample.hands[other] } else { None };
+                            if !paired || b.is_some() {
+                                s.record_impulse(sub3(a, sample.body), b.map(|v| sub3(v, sample.body)), a_dir, sample.at);
+                            }
+                        }
+                    }
+                }
+            }
+            s
+        });
+
+        let limit = if st.armed { 4.5 } else { LEAP_SEARCH_TIME };
+        if now - st.start > limit || now < st.start {
+            return;
+        }
+        let (Some(w_a), Some(a_dir)) = (wrist_of(side), aim) else {
+            self.dive.seek = Some(st);
+            return;
+        };
+        let w_b = if paired { wrist_of(other) } else { None };
+        if paired && w_b.is_none() {
+            self.dive.seek = Some(st);
+            return;
+        }
+        st.record_impulse(sub3(w_a, pos), w_b.map(|b| sub3(b, pos)), a_dir, now);
+
+        // Arm charge hold (`CHARGE_HOLD = 0.28 s` / `GRIP_CHARGE_HOLD = 0.24 s`).
+        let hold = if st.button == LeapButton::Grip { LEAP_GRIP_CHARGE_HOLD } else { LEAP_CHARGE_HOLD };
+        if !st.armed && now - st.start >= hold {
+            st.armed = true;
+            self.reserve_leap(side, paired, btn);
+            let (amp, ms) = if st.actor.is_some() { (0.44, 34.0) } else { (0.34, 28.0) };
+            play_haptic(if side == 0 { 1 } else { 2 }, amp, ms);
+            if paired || (btn == LeapButton::Grip && self.dive.grip_down[other]) {
+                play_haptic(if other == 0 { 1 } else { 2 }, amp, ms);
+            }
+        }
+        if st.pushed(now) {
+            self.reserve_leap(side, paired, btn);
+        }
+
+        // Scan target if not yet locked (`air_dive.lua:875-898`).
+        if st.actor.is_none() && (now >= st.next_scan || st.pushed(now)) {
+            if let Some(found) = self.scan_ground_target(player, sq, pos, snap.head_world, gaze, now) {
+                st.actor = Some((found.actor, found.key));
+                self.reserve_leap(side, paired, btn);
+                play_haptic(if side == 0 { 1 } else { 2 }, 0.28, 24.0);
+                if paired {
+                    play_haptic(if other == 0 { 1 } else { 2 }, 0.28, 24.0);
+                }
+            } else if st.pushed(now) {
+                if finite3(gaze) && gaze[2].abs() < 0.88 {
+                    for &d in &LEAP_FREE_FALLBACKS {
+                        if Self::dash_path_clear(sq, pos, a_dir, d, true) {
+                            self.launch_ground_dash(
+                                player,
+                                weapon,
+                                deployed,
+                                side,
+                                paired,
+                                None,
+                                v3_mul(a_dir, d),
+                                d,
+                                None,
+                                now,
+                            );
+                            return;
+                        }
+                    }
+                }
+                return;
+            } else {
+                st.next_scan = now + 0.06;
+            }
+        }
+
+        // If locked and pushed forward -> launch targeted Charged Leap immediately!
+        if let Some((ref wh, key)) = st.actor {
+            let actor = wh.lock();
+            if actor.is_null() || !Self::npc_eligible_for_dive(player, &actor) {
+                return;
+            }
+            if let Ok(tp) = crate::mechanics::belt::m::<[f32; 4]>(&actor, "GetWorldPosition", &[]) {
+                let feet = [tp[0], tp[1], tp[2]];
+                let chest = [feet[0], feet[1], feet[2] + 1.10];
+                if Self::ground_score_candidate(pos, snap.head_world, gaze, feet, chest, true).is_none()
+                    || Self::climb_ray(sq, snap.head_world, chest, |_, _| true, true).is_some()
+                {
+                    return;
+                }
+                if st.pushed(now) {
+                    if let Some((disp, dist)) = Self::ground_path(sq, pos, feet) {
+                        self.launch_ground_dash(
+                            player,
+                            weapon,
+                            deployed,
+                            side,
+                            paired,
+                            Some((wh.clone(), key)),
+                            disp,
+                            dist,
+                            Some(chest),
+                            now,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        self.dive.seek = Some(st);
     }
 
     fn dive_landing_goal(player_pos: [f32; 3], target_pos: [f32; 3]) -> [f32; 3] {
@@ -1719,6 +2598,16 @@ impl TraversalState {
         if r::b(npc, "IsIncapacitated", &[]) || r::b(npc, "IsRagdolling", &[]) {
             return false;
         }
+        // Exclude mirror/cutscene player doubles (`air_dive.lua:147`).
+        let tid = r::id(npc, "GetRecordID", &[]);
+        if tid != 0 {
+            if let Some(rec) = crate::mechanics::belt::record_name(tid) {
+                let low = rec.to_ascii_lowercase();
+                if low.contains("q110_tpp_male_v") || low.contains("q110_tpp_female_v") || low.contains("johnny_mirror") {
+                    return false;
+                }
+            }
+        }
         let hostile = r::ev("EAIAttitude", "AIA_Hostile");
         rt::static_call("GameObject", "GetAttitudeTowards", &[A::H(npc), A::H(player)])
             .and_then(|o| Val::of(&o).num())
@@ -1735,40 +2624,148 @@ impl TraversalState {
         blades: &[Option<BladeGeom>; 2],
         deploy_ready: [bool; 2],
         enabled: bool,
+        leap_enabled: bool,
+        allow_grip_dash: bool,
+        hybrid_active: bool,
         now: f64,
         dive_blood_out: &mut [f32; 2],
     ) {
-        if !enabled {
+        if !enabled && !leap_enabled {
             if self.dive.active.is_some() {
+                let was_ground = self.dive.active.as_ref().is_some_and(|a| a.ground);
                 ct::cancel_air_dive();
                 self.dive.active = None;
-                self.dive.no_fall_until = self.dive.no_fall_until.max(now + 0.45);
+                if !was_ground {
+                    self.dive.no_fall_until = self.dive.no_fall_until.max(now + 0.45);
+                }
                 self.dive.cooldown_until = self.dive.cooldown_until.max(now + 0.40);
             }
             self.dive.locked = None;
+            self.dive.seek = None;
+            self.dive.onset = None;
+            self.dive.deferred_fold = [None, None];
             self.dive.gesture = [None, None];
             return;
         }
 
         let deployed = [
-            blades[0].is_some() && (deploy_ready[0] || blades[0].is_some_and(|b| b.is_hybrid)),
-            blades[1].is_some() && (deploy_ready[1] || blades[1].is_some_and(|b| b.is_hybrid)),
+            blades[0].is_some() && (deploy_ready[0] || blades[0].is_some_and(|b| b.is_hybrid || b.is_katana || b.is_knife)),
+            blades[1].is_some() && (deploy_ready[1] || blades[1].is_some_and(|b| b.is_hybrid || b.is_katana || b.is_knife)),
         ];
         let any_blade = deployed[0] || deployed[1];
-        let player_pos = crate::mechanics::belt::m::<[f32; 4]>(player, "GetWorldPosition", &[])
-            .map(|p| [p[0], p[1], p[2]])
-            .unwrap_or(snap.body_origin);
+        let player_pos = self.dive.position;
 
-        // 1. Track active AirDive (`air_dive.lua:994-1045`).
+        // 1. Track active AirDive OR Ground Dash (`air_dive.lua:923-1045`).
         if let Some(ref mut act) = self.dive.active {
-            let actor = act.actor.lock();
-            if !any_blade
+            let is_ground = act.ground;
+            let is_free = act.free;
+            let act_side = act.side;
+            let act_origin = act.origin;
+            let act_dist = act.distance;
+            if act.native_weapon != (!weapon.is_null())
+                || !any_blade
                 || !finite3(player_pos)
                 || now - act.started_at > DIVE_TIMEOUT
-                || actor.is_null()
-                || r::b(&actor, "IsDead", &[])
-                || !r::b(&actor, "IsActive", &[])
+                || (is_ground && (!leap_enabled || !deployed[act_side]))
             {
+                ct::cancel_air_dive();
+                self.dive.active = None;
+                if !is_ground {
+                    self.dive.no_fall_until = self.dive.no_fall_until.max(now + 0.45);
+                }
+                self.dive.cooldown_until = self.dive.cooldown_until.max(now + 0.40);
+                return;
+            }
+            self.dive.contacts_until = now + LEAP_CONTACT_GRACE;
+
+            if is_ground {
+                let shift = sub3(player_pos, act_origin);
+                if len3(shift) > 5.80 {
+                    ct::cancel_air_dive();
+                    self.dive.active = None;
+                    self.dive.cooldown_until = self.dive.cooldown_until.max(now + 0.40);
+                    return;
+                }
+                if self.dive.grounded {
+                    act.last_support = now;
+                } else {
+                    let supported = Self::climb_grounded(sq, player);
+                    if supported {
+                        act.last_support = now;
+                    }
+                    if !self.dive.airborne
+                        || shift[2] < -0.25
+                        || shift[2] > 0.45
+                        || (!supported && (shift[2].abs() > 0.085 || now - act.last_support > 0.075))
+                    {
+                        ct::cancel_air_dive();
+                        self.dive.active = None;
+                        self.dive.cooldown_until = self.dive.cooldown_until.max(now + 0.40);
+                        return;
+                    }
+                }
+                if is_free {
+                    if len3(shift) > act_dist + 0.28 || shift[2] < -0.30 || shift[2] > 0.55 {
+                        ct::cancel_air_dive();
+                        self.dive.active = None;
+                        self.dive.cooldown_until = self.dive.cooldown_until.max(now + 0.40);
+                        return;
+                    }
+                    let phase = ct::keep_approach_alive(None);
+                    if phase != ApproachPhase::Moving {
+                        ct::cancel_air_dive();
+                        self.dive.active = None;
+                        self.dive.cooldown_until = now + DIVE_COOLDOWN;
+                    }
+                    return;
+                }
+                let actor = act.actor.lock();
+                if actor.is_null() || !Self::npc_eligible_for_dive(player, &actor) {
+                    ct::cancel_air_dive();
+                    self.dive.active = None;
+                    self.dive.cooldown_until = self.dive.cooldown_until.max(now + 0.40);
+                    return;
+                }
+                let Ok(tp) = crate::mechanics::belt::m::<[f32; 4]>(&actor, "GetWorldPosition", &[]) else {
+                    ct::cancel_air_dive();
+                    self.dive.active = None;
+                    return;
+                };
+                let t_pos = [tp[0], tp[1], tp[2]];
+                act.last_chest = [t_pos[0], t_pos[1], t_pos[2] + 1.10];
+                let Some((disp, dist)) = Self::ground_path(sq, player_pos, t_pos) else {
+                    ct::cancel_air_dive();
+                    self.dive.active = None;
+                    self.dive.cooldown_until = self.dive.cooldown_until.max(now + 0.40);
+                    return;
+                };
+                let goal = v3_add(player_pos, disp);
+                let phase = ct::keep_approach_alive(Some(Vec3::from_arr(goal)));
+                if dist <= 1.00 || (phase == ApproachPhase::Arrived && dist <= 1.17) {
+                    let chest = act.last_chest;
+                    ct::cancel_air_dive();
+                    self.dive.active = None;
+                    self.dive.locked = None;
+                    self.dive.cooldown_until = now + DIVE_COOLDOWN;
+                    if fire_dive_or_leap_attack(player, weapon, &actor, chest, false, now) {
+                        play_haptic(if act_side == 0 { 1 } else { 2 }, 0.94, 90.0);
+                        dive_blood_out[act_side] += 0.55;
+                        let dir = norm3(sub3(t_pos, player_pos));
+                        super::posture::trigger_stumble(&actor, dir);
+                    }
+                    return;
+                }
+                if phase == ApproachPhase::Blocked || phase == ApproachPhase::Idle || phase == ApproachPhase::Arrived {
+                    ct::cancel_air_dive();
+                    self.dive.active = None;
+                    self.dive.cooldown_until = self.dive.cooldown_until.max(now + 0.40);
+                }
+                return;
+            }
+
+            // Airborne AirDive follow
+            let actor = act.actor.lock();
+            if actor.is_null() || r::b(&actor, "IsDead", &[]) || !r::b(&actor, "IsActive", &[]) {
                 ct::cancel_air_dive();
                 self.dive.active = None;
                 self.dive.no_fall_until = self.dive.no_fall_until.max(now + 0.45);
@@ -1794,8 +2791,10 @@ impl TraversalState {
                 self.dive.locked = None;
                 self.dive.no_fall_until = self.dive.no_fall_until.max(now + DIVE_POST_FALL_GRACE);
                 self.dive.cooldown_until = now + DIVE_COOLDOWN;
-                // Single-target impact only (exact `air_dive.lua:411-455`)!
-                fire_dive_attack(player, weapon, &actor, chest, now);
+                if fire_dive_or_leap_attack(player, weapon, &actor, chest, true, now) {
+                    let dir = norm3(sub3(t_pos, player_pos));
+                    super::posture::trigger_stumble(&actor, dir);
+                }
                 for s in 0..2 {
                     if mask[s] {
                         play_haptic(if s == 0 { 1 } else { 2 }, 0.95, 110.0);
@@ -1811,6 +2810,43 @@ impl TraversalState {
                 self.dive.no_fall_until = self.dive.no_fall_until.max(now + 0.45);
                 self.dive.cooldown_until = self.dive.cooldown_until.max(now + 0.40);
             }
+            return;
+        }
+
+        // 1b. Grounded -> run Ground Dash / Charged Leap state machine (`air_dive.lua:1049-1067`).
+        if self.dive.airborne
+            && !self.dive.grounded
+            && leap_enabled
+            && (self.dive.seek.is_some() || (self.dive.was_grounded && (self.dive.trigger_edge[0] || self.dive.trigger_edge[1])))
+            && self.dive.support_z.is_some_and(|sz| (player_pos[2] - sz).abs() <= 0.10)
+            && Self::climb_grounded(sq, player)
+        {
+            self.dive.grounded = true;
+        }
+        if self.dive.grounded {
+            if snap.valid {
+                self.tick_ground_leap(
+                    player,
+                    weapon,
+                    sq,
+                    snap,
+                    blades,
+                    deployed,
+                    leap_enabled,
+                    allow_grip_dash,
+                    hybrid_active,
+                    now,
+                );
+            }
+            return;
+        }
+        self.dive.onset = None;
+        self.dive.pre_hands.clear();
+        self.dive.seek = None;
+
+        if !enabled {
+            self.dive.locked = None;
+            self.dive.gesture = [None, None];
             return;
         }
 
@@ -1983,12 +3019,20 @@ impl TraversalState {
         self.dive.gesture = [None, None];
         let goal = Self::dive_landing_goal(player_pos, t_pos);
         if ct::begin_air_dive(Vec3::from_arr(player_pos), Vec3::from_arr(goal)) {
+            self.dive.contacts_until = now + LEAP_CONTACT_GRACE;
             self.dive.active = Some(ActiveDive {
                 actor: WeakHandle::from_handle(&actor),
                 key: lock_key,
                 started_at: now,
                 last_chest: live_chest,
                 deployed_mask: deployed,
+                side,
+                native_weapon: !weapon.is_null(),
+                ground: false,
+                free: false,
+                origin: player_pos,
+                distance: len3(sub3(goal, player_pos)),
+                last_support: now,
             });
             self.dive.no_fall_until = now + 1.50;
             self.dive_count += 1;
@@ -2008,33 +3052,102 @@ fn finite4(v: [f32; 4]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite() && v[3].is_finite()
 }
 
-fn fire_dive_attack(player: &Handle, weapon: &Handle, target: &Handle, hit_pos: [f32; 3], now: f64) {
-    let w_opt = (!weapon.is_null()).then_some(weapon);
-    let attack = super::create_game_effect_attack("MantisBladesAttacks.MantisBladesStrongAttack1", player, w_opt);
-    if attack.is_null() {
-        return;
+/// Exact `world_combat.reds:1343-1404` (`PCOMantisLeapImpact` / `PCOMantisAirDiveImpact`).
+fn fire_dive_or_leap_attack(
+    player: &Handle,
+    weapon: &Handle,
+    target: &Handle,
+    hit_pos: [f32; 3],
+    plunge: bool,
+    now: f64,
+) -> bool {
+    if target.is_null() || r::b(target, "IsDead", &[]) {
+        return false;
+    }
+    let rec = if !weapon.is_null() {
+        let mut att = rt::obj(weapon, "GetAttack", &[A::Name(CName::hashed("MeleeStrongAttack0").0)]);
+        if att.is_null() {
+            att = rt::obj(weapon, "GetAttack", &[A::Name(CName::hashed("MeleeComboAttack0").0)]);
+        }
+        if att.is_null() {
+            att = rt::obj(weapon, "GetCurrentAttack", &[]);
+        }
+        if !att.is_null() {
+            rt::obj(&att, "GetRecord", &[])
+        } else {
+            super::hybrid::pick_arms_attack_record(player, true)
+        }
+    } else {
+        super::hybrid::pick_arms_attack_record(player, true)
+    };
+    if rec.is_null() {
+        return false;
+    }
+    let Some(ctx) = r::new_struct("AttackInitContext") else {
+        return false;
+    };
+    let cv = r::val(&ctx);
+    r::set_h(&cv, "record", &rec);
+    r::set_h(&cv, "instigator", player);
+    r::set_h(&cv, "source", player);
+    if !weapon.is_null() {
+        r::set_h(&cv, "weapon", weapon);
+    }
+    let attack = r::so("IAttack", "Create", &[A::P(r::ptr(&ctx))]);
+    if !r::is_a(&attack, "Attack_GameEffect") {
+        return false;
     }
     register_dive_attack(attack.instance as usize, crate::mechanics::melee::entity_id(target), now);
+    let stat_mods_owned = super::get_attack_stat_mod_list(&attack);
     let effect = rt::obj(&attack, "PrepareAttack", &[A::H(player)]);
     if effect.is_null() {
-        return;
+        return false;
     }
-    let Some(shared) = rt::call(&effect, "GetSharedData", &[]) else { return };
+    let Some(shared) = rt::call(&effect, "GetSharedData", &[]) else {
+        return false;
+    };
     let defs = super::effect_shared_defs();
     if defs.is_null() {
-        return;
+        return false;
     }
+    let p_pos = crate::mechanics::belt::m::<[f32; 4]>(player, "GetWorldPosition", &[])
+        .map(|p| [p[0], p[1], p[2]])
+        .unwrap_or([0.0; 3]);
+    let t_pos = crate::mechanics::belt::m::<[f32; 4]>(target, "GetWorldPosition", &[])
+        .map(|p| [p[0], p[1], p[2]])
+        .unwrap_or(hit_pos);
+    let mut raw_dir = sub3(t_pos, p_pos);
+    raw_dir[2] = if plunge { -0.35 } else { 0.0 };
+    let dir = if len3(raw_dir) > 0.05 { norm3(raw_dir) } else { [0.0, 1.0, 0.0] };
+    let sweep_start = v3_add(hit_pos, v3_mul(dir, -0.24));
     let sptr = shared.as_ptr().cast();
     super::ed_set_variant(sptr, &defs, "attack", &attack);
+    if let Some(ref arr) = stat_mods_owned {
+        if let (Ok(fid), Some(var)) = (
+            crate::mechanics::boards::field(&defs, "attackStatModList"),
+            r::variant_of(arr),
+        ) {
+            rt::static_call("EffectData", "SetVariant", &[A::P(sptr), A::P(fid), A::P(var.as_ptr().cast())]);
+        }
+    }
     super::ed_set_vec4(sptr, &defs, "box", [0.45, 0.45, 0.45, 0.0]);
     super::ed_set_f32(sptr, &defs, "duration", 0.08);
-    super::ed_set_vec4(sptr, &defs, "position", [hit_pos[0], hit_pos[1], hit_pos[2] + 0.25, 1.0]);
-    super::ed_set_quat_from_dir(sptr, &defs, "rotation", [0.0, 0.0, -1.0]);
-    super::ed_set_vec4(sptr, &defs, "forward", [0.0, 0.0, -1.0, 0.0]);
+    super::ed_set_vec4(sptr, &defs, "position", [sweep_start[0], sweep_start[1], sweep_start[2], 1.0]);
+    super::ed_set_quat_from_dir(sptr, &defs, "rotation", dir);
+    super::ed_set_vec4(sptr, &defs, "forward", [dir[0], dir[1], dir[2], 0.0]);
     super::ed_set_f32(sptr, &defs, "range", 0.90);
+    if let Ok(fid) = crate::mechanics::boards::field(&defs, "attackNumber") {
+        rt::static_call("EffectData", "SetInt", &[A::P(sptr), A::P(fid), A::N(0.0)]);
+    }
+    if let Some(slot_cname) = rt::call(&rec, "ImpactFxSlot", &[]).map(|o| unsafe { *(o.as_ptr() as *const u64) }) {
+        if let Ok(fid) = crate::mechanics::boards::field(&defs, "impactOrientationSlot") {
+            rt::static_call("EffectData", "SetName", &[A::P(sptr), A::P(fid), A::Name(slot_cname)]);
+        }
+    }
     super::ed_set_bool(sptr, &defs, "meleeCleave", false);
+    super::ed_set_bool(sptr, &defs, "ignoreMountedVehicleCollision", true);
     super::ed_set_bool(sptr, &defs, "playerOwnedWeapon", true);
-    let _ = r::b(&attack, "StartAttack", &[]);
+    r::b(&attack, "StartAttack", &[])
 }
 
 // ------------------------------------------------------------------ Script Hooks (`OnAction`, `LocomotionAir`, `FallEvents`)
@@ -2104,10 +3217,29 @@ pub fn on_locomotion_air_update(call: &mut Call) {
     }
     if NO_FALL_FX.load(Ordering::Acquire) && !sc.is_null() && !si.is_null() {
         let this = call.this();
+        r::hset(&this, "m_resetFallingParametersOnExit", 1.0);
         rt::call(&this, "ResetFallingParameters", &[A::H(&sc)]);
         rt::call(&sc, "SetPermanentFloatParameter", &[A::Name(CName::hashed("ImpactSpeed").0), A::N(0.0), A::B(true)]);
         rt::call(&sc, "SetPermanentFloatParameter", &[A::Name(CName::hashed("InAirDuration").0), A::N(0.0), A::B(true)]);
+        rt::call(&sc, "SetPermanentIntParameter", &[A::Name(CName::hashed("LandingType").0), A::N(0.0), A::B(true)]);
         if let Some(owner) = rt::field(&si, "executionOwner").map(|v| v.handle()).filter(|h| !h.is_null()) {
+            // Clear PlayerStateMachine Fall/Landing blackboard ints & audio landing RTPCs (`world_combat.reds:1439-1455`).
+            rt::static_call("GameObject", "SetAudioParameter", &[A::H(&owner), A::Name(CName::hashed("RTPC_Vertical_Velocity").0), A::N(0.0)]);
+            rt::static_call("GameObject", "SetAudioParameter", &[A::H(&owner), A::Name(CName::hashed("RTPC_Landing_Type").0), A::N(0.0)]);
+            if let Some(owner_eid) = crate::mechanics::frame_entity_id(&owner) {
+                if let Ok(def) = crate::mechanics::boards::cached_definition("PlayerStateMachine") {
+                    if let Ok(bb) = crate::mechanics::boards::local_board(owner_eid, &def) {
+                        if !bb.is_null() {
+                            if let Ok(fid) = crate::mechanics::boards::cached_field("PlayerStateMachine", "Fall") {
+                                let _ = crate::mechanics::boards::set_int(&bb, fid, 0, false);
+                            }
+                            if let Ok(fid) = crate::mechanics::boards::cached_field("PlayerStateMachine", "Landing") {
+                                let _ = crate::mechanics::boards::set_int(&bb, fid, 0, false);
+                            }
+                        }
+                    }
+                }
+            }
             rt::static_call("GameObjectEffectHelper", "StopEffectEvent", &[A::H(&owner), A::Name(CName::hashed("falling").0)]);
             rt::static_call("GameObjectEffectHelper", "BreakEffectLoopEvent", &[A::H(&owner), A::Name(CName::hashed("falling").0)]);
             rt::static_call("GameObjectEffectHelper", "StopEffectEvent", &[A::H(&owner), A::Name(CName::hashed("Player_falling_wind_loop").0)]);
@@ -2119,15 +3251,27 @@ pub fn on_locomotion_air_update(call: &mut Call) {
     call.original();
 }
 
-/// `FallEvents.OnEnter` (After): immediately silence falling wind/VFX if climbing/diving.
+/// `FallEvents.OnEnter` (After): immediately silence falling wind/VFX and Fall BB if climbing/diving.
 pub fn on_fall_enter(call: &mut Call) {
     if !NO_FALL_FX.load(Ordering::Acquire) {
         return;
     }
     let si = call.arg_handle(1);
     if let Some(owner) = rt::field(&si, "executionOwner").map(|v| v.handle()).filter(|h| !h.is_null()) {
+        if let Some(owner_eid) = crate::mechanics::frame_entity_id(&owner) {
+            if let Ok(def) = crate::mechanics::boards::cached_definition("PlayerStateMachine") {
+                if let Ok(bb) = crate::mechanics::boards::local_board(owner_eid, &def) {
+                    if !bb.is_null() {
+                        if let Ok(fid) = crate::mechanics::boards::cached_field("PlayerStateMachine", "Fall") {
+                            let _ = crate::mechanics::boards::set_int(&bb, fid, 0, false);
+                        }
+                    }
+                }
+            }
+        }
         rt::static_call("GameObjectEffectHelper", "StopEffectEvent", &[A::H(&owner), A::Name(CName::hashed("falling").0)]);
         rt::static_call("GameObjectEffectHelper", "BreakEffectLoopEvent", &[A::H(&owner), A::Name(CName::hashed("falling").0)]);
+        rt::static_call("GameObjectEffectHelper", "StopEffectEvent", &[A::H(&owner), A::Name(CName::hashed("Player_falling_wind_loop").0)]);
         play_sound(&owner, "lcm_falling_wind_loop_end");
     }
 }
@@ -2179,5 +3323,27 @@ mod tests {
         assert!(TraversalState::dive_score_candidate([0.0, 0.0, 2.5], head, fwd, [0.0, 3.0, 2.0], 2.5).is_none());
         // Looking away -> rejected.
         assert!(TraversalState::dive_score_candidate([0.0, 0.0, 5.0], head, [0.0, -1.0, 0.0], [0.0, 3.0, 2.0], 5.0).is_none());
+    }
+
+    #[test]
+    fn ground_leap_score_and_thrust_tracker_match_bp() {
+        let pos = [0.0, 0.0, 0.0];
+        let eye = [0.0, 0.0, 1.65];
+        let fwd = [0.0, 1.0, 0.0];
+        // Valid 3.5 m straight ahead
+        assert!(TraversalState::ground_score_candidate(pos, eye, fwd, [0.0, 3.5, 0.0], [0.0, 3.5, 1.1], false).is_some());
+        // Too close (< 1.35 m unlocked, valid locked at 1.30 m)
+        assert!(TraversalState::ground_score_candidate(pos, eye, fwd, [0.0, 1.30, 0.0], [0.0, 1.30, 1.1], false).is_none());
+        assert!(TraversalState::ground_score_candidate(pos, eye, fwd, [0.0, 1.30, 0.0], [0.0, 1.30, 1.1], true).is_some());
+        // Height diff > 0.65 m rejected
+        assert!(TraversalState::ground_score_candidate(pos, eye, fwd, [0.0, 3.5, 0.80], [0.0, 3.5, 1.9], false).is_none());
+
+        // Forward thrust >= 7.2 cm within 240 ms triggers until_time
+        let mut tr = HandImpulseTrack::default();
+        let aim = [0.0, 1.0, 0.0];
+        assert!(tr.advance([0.0, 0.00, 0.0], aim, 1.00).is_none());
+        assert!(tr.advance([0.0, 0.04, 0.0], aim, 1.03).is_none());
+        let fired = tr.advance([0.0, 0.09, 0.0], aim, 1.06);
+        assert!(fired.is_some_and(|t| t > 1.20), "9 cm forward thrust should arm leap");
     }
 }

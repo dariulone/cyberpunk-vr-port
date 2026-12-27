@@ -201,7 +201,9 @@ def patch_ir(ir: str) -> str:
         m_pre.group(1)
         + '  %fov.sky_on = icmp sge i32 %fov.mode, 1\n'
         + f'  %fov.sky_bits = and i32 {t1_val}, 31\n'
-        + '  %fov.is_sky = icmp eq i32 %fov.sky_bits, 16\n'
+        + '  %fov.is_noao = icmp eq i32 %fov.sky_bits, 16\n'
+        + '  %fov.is_sky17 = icmp eq i32 %fov.sky_bits, 17\n'
+        + '  %fov.is_sky = or i1 %fov.is_noao, %fov.is_sky17\n'
         + '  %fov.skip_sky = and i1 %fov.sky_on, %fov.is_sky\n'
         + f'  br i1 %fov.skip_sky, label %{exit_lbl}, label %{hdr_lbl}\n',
     )

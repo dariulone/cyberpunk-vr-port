@@ -369,12 +369,14 @@ impl State {
             return slot.1;
         }
         slot.0 = self.gen;
-        let p = nat::<[f32; 4]>("VRBoneModelPos", &[Value::Int32(idx)]);
-        let q = nat::<[f32; 4]>("VRBoneModelRot", &[Value::Int32(idx)]);
-        slot.1 = match (p, q) {
-            (Some(p), Some(q)) if p[3] >= 0.5 => Some((f3(&p), q)),
-            _ => None,
+        // SAFETY: main-thread solved-bone snapshot (same data as VRBoneModelPos/Rot, zero VM round-trip).
+        let (p, q) = unsafe {
+            (
+                cvr_rig::vrik::hand_body::bone_model_pos(idx),
+                cvr_rig::vrik::hand_body::bone_model_rot(idx),
+            )
         };
+        slot.1 = (p[3] >= 0.5).then_some((f3(&p), q));
         slot.1
     }
     /// A capsule's two ends in model space (its bone's frame: the centre c, half its length along the bone's X).
@@ -386,12 +388,18 @@ impl State {
         Some((sub(&centre, &mul(&x, cap.half)), add(&centre, &mul(&x, cap.half))))
     }
     fn pf(&mut self, name: &'static str) {
+        if !dbg_on() {
+            return;
+        }
         let c = clock();
         let spent = c - self.cost.last.unwrap_or(c);
         *self.cost.now.entry(name).or_insert(0.0) += spent;
         self.cost.last = Some(c);
     }
     fn pf_begin(&mut self) {
+        if !dbg_on() {
+            return;
+        }
         let c = clock();
         let total: f64 = self.cost.now.values().sum();
         for (name, spent) in &self.cost.now {

@@ -139,7 +139,25 @@ pub(in crate::mechanics) fn dev(word: &str, arg: &str) -> String {
             unmount(&pl, &car);
             "asked".into()
         }
-        _ => "car [sport|porsche|standard|heavy|truck|<Vehicle.*>] | bike | mount | unmount".into(),
+        "traffic" if car.is_null() => "no car".into(),
+        "traffic" => {
+            // the car drives itself along the streets, with the player in the driver's seat
+            if arg.trim() != "status" {
+                let command = super::lobby_ink::new("AIVehicleJoinTrafficCommand");
+                let event = super::lobby_ink::new("AINPCCommandEvent");
+                if command.is_null() || event.is_null() {
+                    return "no such command in the game".into();
+                }
+                super::menu_rt::hset(&command, "needDriver", 0.0);
+                super::menu_rt::hset(&command, "useKinematic", 1.0);
+                super::menu_main::set_handle_prop(&event, "command", &command);
+                rt::call(&car, "QueueEvent", &[A::H(&event)]);
+            }
+            let at = super::belt::m::<[f32; 4]>(&car, "GetWorldPosition", &[]).unwrap_or([0.0; 4]);
+            let speed = super::belt::m::<f32>(&car, "GetCurrentSpeed", &[]).unwrap_or(-1.0);
+            format!("at {:.1} {:.1} {:.1} speed {speed:.1} m/s", at[0], at[1], at[2])
+        }
+        _ => "car [sport|porsche|standard|heavy|truck|<Vehicle.*>] | bike | mount | unmount | traffic [status]".into(),
     }
 }
 /// One second's look at the hands: wanted, touching, on the world, the body's distance from where it was sent.

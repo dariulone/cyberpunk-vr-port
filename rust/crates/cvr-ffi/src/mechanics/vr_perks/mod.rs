@@ -611,9 +611,12 @@ pub(super) fn remove_status_effect(obj: &Handle, tdb_name: &str) {
     rt::static_call("StatusEffectHelper", "RemoveStatusEffect", &[A::H(obj), A::Name(id)]);
 }
 
+static PERK_DILATION_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(super) fn set_time_dilation(reason: &str, scale: f64) {
     let ts = super::game_system("GetTimeSystem");
     if !ts.is_null() {
+        PERK_DILATION_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         rt::call(&ts, "SetTimeDilation", &[A::Name(cname(reason)), A::N(scale)]);
     }
 }
@@ -621,7 +624,7 @@ pub(super) fn set_time_dilation(reason: &str, scale: f64) {
 pub(super) fn unset_time_dilation(reason: &str) {
     let ts = super::game_system("GetTimeSystem");
     if !ts.is_null() {
-        rt::call(&ts, "UnsetTimeDilation", &[A::Name(cname(reason))]);
+        rt::call(&ts, "UnsetTimeDilation", &[A::Name(cname(reason)), A::Name(0)]);
     }
 }
 
@@ -993,7 +996,8 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         return;
     }
 
-    let t0 = Instant::now();
+    let perf_on = cvr_host::log::verbose();
+    let t0 = perf_on.then(Instant::now);
     let dt64 = f64::from(dt).clamp(0.0, 0.1);
     let player = super::belt::player();
     if player.is_null() {
@@ -1269,28 +1273,29 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         melee_perks::on_menu_or_pause(&ctx);
     }
 
-    let t1 = Instant::now();
+    let t1 = perf_on.then(Instant::now);
     bolt::tick(&ctx);
-    let t2 = Instant::now();
+    let t2 = perf_on.then(Instant::now);
     shooting::tick(&ctx);
-    let t3 = Instant::now();
+    let t3 = perf_on.then(Instant::now);
     reload_cover::tick(&ctx);
-    let t4 = Instant::now();
+    let t4 = perf_on.then(Instant::now);
     finishers::tick(&ctx);
-    let t5 = Instant::now();
+    let t5 = perf_on.then(Instant::now);
     melee_perks::tick(&ctx);
-    let t6 = Instant::now();
-
-    let ns = [
-        t1.duration_since(t0).as_nanos().min(u32::MAX as u128) as u32,
-        t2.duration_since(t1).as_nanos().min(u32::MAX as u128) as u32,
-        t3.duration_since(t2).as_nanos().min(u32::MAX as u128) as u32,
-        t4.duration_since(t3).as_nanos().min(u32::MAX as u128) as u32,
-        t5.duration_since(t4).as_nanos().min(u32::MAX as u128) as u32,
-        t6.duration_since(t5).as_nanos().min(u32::MAX as u128) as u32,
-        t6.duration_since(t0).as_nanos().min(u32::MAX as u128) as u32,
-    ];
-    with_core(|c| c.perf.record(ns));
+    if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) = (t0, t1, t2, t3, t4, t5) {
+        let t6 = Instant::now();
+        let ns = [
+            t1.duration_since(t0).as_nanos().min(u32::MAX as u128) as u32,
+            t2.duration_since(t1).as_nanos().min(u32::MAX as u128) as u32,
+            t3.duration_since(t2).as_nanos().min(u32::MAX as u128) as u32,
+            t4.duration_since(t3).as_nanos().min(u32::MAX as u128) as u32,
+            t5.duration_since(t4).as_nanos().min(u32::MAX as u128) as u32,
+            t6.duration_since(t5).as_nanos().min(u32::MAX as u128) as u32,
+            t6.duration_since(t0).as_nanos().min(u32::MAX as u128) as u32,
+        ];
+        with_core(|c| c.perf.record(ns));
+    }
 }
 
 /// Drop all cached session handles and clear any active TimeSystem dilations BEFORE `gameStatsSystem` tears down.
@@ -1301,11 +1306,13 @@ pub(in crate::mechanics) fn detach() {
     finishers::detach();
     melee_perks::detach();
 
-    unset_time_dilation("VRPerk_DeepBreath");
-    unset_time_dilation("VRPerk_HighNoon");
-    unset_time_dilation("VRPerk_Pounce");
-    unset_time_dilation("VRPerk_FinisherSlow");
-    unset_time_dilation("VRPerk_Hitstop");
+    if PERK_DILATION_ACTIVE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        unset_time_dilation("VRPerk_DeepBreath");
+        unset_time_dilation("VRPerk_HighNoon");
+        unset_time_dilation("VRPerk_Pounce");
+        unset_time_dilation("VRPerk_FinisherSlow");
+        unset_time_dilation("VRPerk_Hitstop");
+    }
 
     cvr_rig::vrik::recoil::set_perk_recoil_scale(0, 1.0);
     cvr_rig::vrik::recoil::set_perk_recoil_scale(1, 1.0);

@@ -1169,6 +1169,7 @@ pub unsafe extern "C" fn VRIK_ApplyHandStop(side: i32, target: *mut f32, handRot
             if super::blade_pose::preserves_combat(s) {
                 super::blade_pose::clear_hold(s, 0);
             }
+            super::blade_pose::clear_constraint(side);
         } else {
             blade_hold_owns = super::blade_pose::apply_hold(side, target, handRot);
         }
@@ -1205,19 +1206,76 @@ pub unsafe extern "C" fn VRIK_ApplyHandStop(side: i32, target: *mut f32, handRot
         // The serial-bound point owns the final wrist even when the ordinary hand readout skips a frame. Raw tracking
         // above still drives PhysX.
         let pinned = !skip_phys && !claimed && super::physhands::blade::apply_blade_attachment(side, &mut t, &r);
-        // Blade Protocol 0.9.33 WipeStop (knife cloth wipe & blade balance palm/fingertip brace):
-        // applied AFTER PhysHands while preserving wall pushback (`climb_bridge.cpp:560-567`).
-        let wiped = !skip_phys && !claimed && !pinned && super::sword_pair::apply_wipe_stop(side, raw_t, &mut t);
+        let now_ms = super::gestures::now_ms();
+        let mut body_pos = [0.0f32; 3];
+        let mut body_rot = [0.0f32; 4];
+        let mut body_yaw = 0.0f32;
+        let has_body = super::body_frame_read(&mut body_pos, &mut body_rot, &mut body_yaw);
+        let mut bp_constrained = false;
+        let mut wiped = false;
+        let mut bp_feedback = false;
+        // Exact `climb_bridge.cpp:515`: `adjust()` returns `true` on every frame PhysHands is enabled (even in
+        // free air), so judge freedom from PhysHands by actual displacement `< 18 mm`, never `!adjusted`.
+        let ph_disp = sub3(&t, &raw_t);
+        let free_of_ph = (ph_disp[0] * ph_disp[0] + ph_disp[1] * ph_disp[1] + ph_disp[2] * ph_disp[2]).sqrt() < 0.018;
+        if blade_hold_owns || pinned {
+            if has_body {
+                super::physhands::bp_blade::publish_hand_target_model(s, t, r, body_pos, body_rot, false, now_ms);
+            }
+        } else if !claimed && !slow_physics {
+            // Exact `climb_bridge.cpp:516-595` priority: BladeConstraint -> WipeStop -> PhysX solid blade feedback.
+            bp_constrained = super::blade_pose::apply_constraint(side, raw_t, t, raw_r, &mut t, &mut r);
+            if bp_constrained {
+                if has_body {
+                    super::physhands::bp_blade::publish_hand_target_model(s, t, r, body_pos, body_rot, false, now_ms);
+                }
+            } else {
+                let impaling = super::physhands::bp_blade::is_impaling(s);
+                wiped = !skip_phys && !impaling && super::sword_pair::apply_wipe_stop(side, raw_t, &mut t);
+                if wiped {
+                    if has_body {
+                        super::physhands::bp_blade::publish_hand_target_model(s, t, raw_r, body_pos, body_rot, false, now_ms);
+                    }
+                } else if has_body {
+                    let pd = sub3(&t, &raw_t);
+                    super::physhands::bp_blade::publish_hand_target_model(s, raw_t, raw_r, body_pos, body_rot, free_of_ph, now_ms);
+                    if let Some((mut wrist, rot)) = super::physhands::bp_blade::apply_hand_feedback_model(
+                        s, raw_t, raw_r, body_pos, body_rot, now_ms,
+                    ) {
+                        if !impaling {
+                            let ph_len = (pd[0] * pd[0] + pd[1] * pd[1] + pd[2] * pd[2]).sqrt();
+                            if ph_len > 0.008 {
+                                let ph_out = [pd[0] / ph_len, pd[1] / ph_len, pd[2] / ph_len];
+                                let deeper = (wrist[0] - t[0]) * ph_out[0]
+                                    + (wrist[1] - t[1]) * ph_out[1]
+                                    + (wrist[2] - t[2]) * ph_out[2];
+                                if deeper < 0.0 {
+                                    wrist[0] -= ph_out[0] * deeper;
+                                    wrist[1] -= ph_out[1] * deeper;
+                                    wrist[2] -= ph_out[2] * deeper;
+                                }
+                            }
+                        }
+                        let off = sub3(&wrist, &raw_t);
+                        if (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt() <= 0.90 {
+                            t = wrist;
+                            r = rot;
+                            bp_feedback = true;
+                        }
+                    }
+                }
+            }
+        }
         super::mantis_playback::publish_raw_hand_model(
             s,
             raw_t,
             raw_r,
-            !adjusted && !pinned && !wiped && !blade_hold_owns,
-            super::gestures::now_ms(),
+            free_of_ph && !pinned && !wiped && !blade_hold_owns && !bp_constrained && !bp_feedback,
+            now_ms,
         );
         put3(target, &t);
         put4(handRot, &r);
-        if adjusted || pinned || wiped {
+        if adjusted || pinned || wiped || bp_constrained || bp_feedback {
             if !(claimed && g_VRHandStopValid[s] != 0) {
                 debug[4..7].copy_from_slice(&t);
                 debug[3] = if g_VRHandStopValid[s] != 0 { 1.0 } else { 0.0 };

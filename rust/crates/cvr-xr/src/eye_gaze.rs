@@ -146,9 +146,12 @@ pub struct XrGazeSnapshot {
     pub duplicate_sample: bool,
     pub test_active: bool,
     pub sample_seq: u64,
+    /// When the sample was read.
     pub sample_us: u64,
     /// Hardware `XrEyeGazeSampleTimeEXT` timestamp in nanoseconds (`0` when unsupported/synthetic).
     pub sample_time_ns: i64,
+    /// When the tracker's last new one was: a tracker that gives the same sample again and again grows old by this.
+    pub new_us: u64,
     pub origin: [f32; 3],
     pub dir: [f32; 3],
     pub valid_samples: u64,
@@ -167,6 +170,7 @@ static SNAPSHOT: Guarded<XrGazeSnapshot> = Guarded::new(XrGazeSnapshot {
     sample_seq: 0,
     sample_us: 0,
     sample_time_ns: 0,
+    new_us: 0,
     origin: [0.0, 0.0, 0.0],
     dir: [0.0, 0.0, -1.0],
     valid_samples: 0,
@@ -196,7 +200,8 @@ pub fn begin_sync_actions() -> SyncActionsGuard {
     SyncActionsGuard
 }
 
-/// Test override mode: 0 = real OpenXR gaze; 1 = inject valid ray (tan_x, tan_y, -1); 2 = simulate blink/dropout.
+/// Test override mode: 0 = real OpenXR gaze; 1 = inject valid ray (tan_x, tan_y, -1); 2 = simulate blink/dropout;
+/// 3 = the tracker is stuck: the runtime gives its last sample again, valid and with the same time.
 pub static TEST_MODE: AtomicI32 = AtomicI32::new(0);
 pub static TEST_TAN_X: AtomicU32 = AtomicU32::new(0);
 pub static TEST_TAN_Y: AtomicU32 = AtomicU32::new(0);
@@ -226,6 +231,7 @@ struct EyeGazeState {
     sample_seq: u64,
     sample_us: u64,
     sample_time_ns: i64,
+    new_us: u64,
     origin: [f32; 3],
     dir: [f32; 3],
     valid_samples: u64,
@@ -254,6 +260,7 @@ impl EyeGazeState {
             sample_seq: 0,
             sample_us: 0,
             sample_time_ns: 0,
+            new_us: 0,
             origin: [0.0, 0.0, 0.0],
             dir: [0.0, 0.0, -1.0],
             valid_samples: 0,
@@ -263,6 +270,20 @@ impl EyeGazeState {
         }
     }
 
+    /// What the runtime gave: published, and counted as new when it is.
+    fn take(&mut self, sample: Option<([f32; 3], [f32; 3])>, duplicate_sample: bool, now_us: u64) {
+        if let Some((origin, dir)) = sample {
+            self.origin = origin;
+            self.dir = dir;
+            self.sample_us = now_us;
+            if !duplicate_sample {
+                self.new_us = now_us;
+                self.sample_seq += 1;
+                self.valid_samples += 1;
+            }
+        }
+        self.publish(sample.is_some(), duplicate_sample);
+    }
     fn publish(&self, sample_valid: bool, duplicate_sample: bool) {
         let snap = XrGazeSnapshot {
             extension_enabled: self.extension_enabled,
@@ -276,6 +297,7 @@ impl EyeGazeState {
             sample_seq: self.sample_seq,
             sample_us: self.sample_us,
             sample_time_ns: self.sample_time_ns,
+            new_us: self.new_us,
             origin: self.origin,
             dir: self.dir,
             valid_samples: self.valid_samples,
@@ -549,6 +571,7 @@ pub fn shutdown() {
     st.sample_seq = 0;
     st.sample_us = 0;
     st.sample_time_ns = 0;
+    st.new_us = 0;
     st.origin = [0.0, 0.0, 0.0];
     st.dir = [0.0, 0.0, -1.0];
     st.valid_samples = 0;
@@ -692,6 +715,7 @@ fn apply_xr_sample_locked(
 ) {
     st.sample_us = now_us;
     if !duplicate_sample {
+        st.new_us = now_us;
         st.origin = origin;
         st.dir = dir;
         st.sample_time_ns = sample_time_ns;
@@ -729,15 +753,13 @@ fn sample_openxr_at(session: u64, view_space: u64, display_time: i64, sync_ok: b
         if test_mode == 1 {
             let tan_x = f32::from_bits(TEST_TAN_X.load(Ordering::Relaxed));
             let tan_y = f32::from_bits(TEST_TAN_Y.load(Ordering::Relaxed));
-            st.origin = [0.0, 0.0, 0.0];
-            st.dir = normalize_dir([tan_x, tan_y, -1.0]).unwrap_or([0.0, 0.0, -1.0]);
-            st.sample_us = now_us;
             st.sample_time_ns = 0;
-            st.sample_seq += 1;
-            st.valid_samples += 1;
-            st.publish(true, false);
+            st.take(Some(([0.0; 3], normalize_dir([tan_x, tan_y, -1.0]).unwrap_or([0.0, 0.0, -1.0]))), false, now_us);
+        } else if test_mode == 3 && st.valid_samples != 0 {
+            let again = (st.origin, st.dir);
+            st.take(Some(again), true, now_us);
         } else {
-            st.publish(false, false);
+            st.take(None, false, now_us);
         }
         return;
     }
@@ -916,6 +938,7 @@ fn poll_latest_at_inner(now_us: u64, override_space_time: Option<(u64, i64)>) {
             st.origin = origin;
             st.dir = dir;
             st.sample_us = now_us;
+            st.new_us = now_us;
             st.sample_time_ns = sample_time_ns;
             st.sample_seq += 1;
             st.valid_samples += 1;
@@ -1000,6 +1023,15 @@ mod tests {
         assert!(s1.dir[0] > 0.0 && s1.dir[1] < 0.0 && s1.dir[2] < 0.0);
         let len = (s1.dir[0] * s1.dir[0] + s1.dir[1] * s1.dir[1] + s1.dir[2] * s1.dir[2]).sqrt();
         assert!((len - 1.0).abs() < 1e-5);
+
+        // stuck: read again and again, and never new
+        set_test_gaze(3, 0.0, 0.0);
+        for now in [12_000, 14_000] {
+            sample_openxr_at(0, 0, 0, false, now);
+            let s = snapshot();
+            assert!(s.sample_valid && s.duplicate_sample);
+            assert_eq!((s.sample_us, s.new_us, s.sample_seq, s.valid_samples, s.dir), (now, 10_000, 1, 1, s1.dir));
+        }
 
         set_test_gaze(2, 0.0, 0.0);
         sample_openxr_at(0, 0, 0, false, 20_000);

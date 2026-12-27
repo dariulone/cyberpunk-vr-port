@@ -151,9 +151,7 @@ extern "C" fn want_native_source_srv() -> bool {
 unsafe extern "system" fn render_packets_probe(renderer: *mut c_void, arguments: *const c_void, span: *const c_void) -> i64 {
     // 2.51 inlined draw_list inside CRenderNode_RenderDebugFragments, calling sub_1434EF0C0 directly.
     // SAFETY: the engine's arguments; only splits when DebugDraw's node is active on this thread.
-    if let Some(r) = unsafe {
-        crate::debug_draw_stereo::draw_span_if_active(|| render_packets_recorded(renderer, arguments, span))
-    } {
+    if let Some(r) = unsafe { crate::debug_draw_stereo::draw_span_if_active(|| whole(arguments, span, |span| render_packets_recorded(renderer, arguments, span))) } {
         return r;
     }
     // A scene pass driver's record of a chunk split over jobs (engine_single_pass.rs): once for both eyes, skipped,
@@ -164,8 +162,116 @@ unsafe extern "system" fn render_packets_probe(renderer: *mut c_void, arguments:
     if record == esp::Record::Skip {
         return 0;
     }
+    // SAFETY: as above.
+    unsafe { whole(arguments, span, |span| render_packets_whole(renderer, arguments, span, record)) }
+}
+/// With the packets the engine did not make behind those that lead them (virtual_geometry/groups/early.rs), whatever becomes of
+/// them from here on.
+unsafe fn whole(arguments: *const c_void, span: *const c_void, record: impl FnOnce(*const c_void) -> i64) -> i64 {
+    #[cfg(feature = "rust-build")]
+    // SAFETY: the caller's.
+    return unsafe { crate::virtual_geometry::groups::early::whole(span, record) };
+    #[cfg(not(feature = "rust-build"))]
+    {
+        let _ = arguments;
+        record(span)
+    }
+}
+unsafe fn render_packets_whole(renderer: *mut c_void, arguments: *const c_void, span: *const c_void, record: crate::engine_single_pass::Record) -> i64 {
+    use crate::engine_single_pass as esp;
+    // A stage whose eyes are recorded one after the other is the engine's own: the groups have to know what it draws.
+    #[cfg(feature = "rust-build")]
+    if esp::learning_any() && !span.is_null() && crate::virtual_geometry::groups::on() {
+        // (a frame that records every stage so, to compare them, has no groups in it)
+        let now = esp::frame();
+        if !crate::engine_single_pass_rules::revalidation(now) {
+            // SAFETY: the engine's span: its packets' first and the one behind the last, 16 bytes each.
+            unsafe {
+                let [begin, end] = core::ptr::read_unaligned(span.cast::<[usize; 2]>());
+                let packets = if begin == 0 { &[] } else { core::slice::from_raw_parts(begin as *const [u64; 2], end.saturating_sub(begin) / 16) };
+                crate::virtual_geometry::groups::recorded_twice(esp::scene_stage().unwrap_or(u32::MAX), packets);
+            }
+        }
+    }
+    // Rows of packets that differ only in the chunk go to the GPU as one command (virtual_geometry/groups).
+    // (A stage that sorts its packets first is recorded from sub_1434EEE80, which has begun the record already.)
+    #[cfg(feature = "rust-build")]
+    if (crate::virtual_geometry::groups::on() || crate::virtual_geometry::groups::timing() || crate::virtual_geometry::frames::on() || crate::virtual_geometry::groups::pictures::on()) && esp::broadcast() && !span.is_null() {
+        if let Ok(stage) = esp::scene_stage() {
+            // SAFETY: the engine's span: its packets' first and the one behind the last, 16 bytes each.
+            let r = unsafe {
+                let [begin, end] = core::ptr::read_unaligned(span.cast::<[usize; 2]>());
+                let packets = if begin == 0 { &[] } else { core::slice::from_raw_parts(begin as *const [u64; 2], end.saturating_sub(begin) / 16) };
+                let record = |packets: &[[u64; 2]]| {
+                    let range = packets.as_ptr_range();
+                    let span = [range.start as usize, range.end as usize];
+                    render_packets_recorded(renderer, arguments, span.as_ptr().cast())
+                };
+                use crate::virtual_geometry::{frames, groups};
+                groups::early::recorded(arguments, stage);
+                if frames::on() {
+                    frames::count(packets);
+                }
+                let r = match (groups::on(), groups::timing()) {
+                    (true, false) => groups::span(stage, packets, record),
+                    (true, true) => groups::timed(stage, || groups::span(stage, packets, record)),
+                    _ => groups::timed(stage, || render_packets_recorded(renderer, arguments, span)),
+                };
+                groups::pictures::over(stage, groups::now());
+                r
+            };
+            esp::record_end(record);
+            return r;
+        }
+    }
     // SAFETY: as the engine's own call.
-    let r = unsafe { render_packets_recorded(renderer, arguments, span) };
+    let vg_on = crate::virtual_geometry::active();
+    let mut filtered_storage: Option<Vec<[u64; 2]>> = None;
+    let mut filtered_span_pair: [u64; 2] = [0, 0];
+    let mut eff_span = span;
+    let rp_t0 = if vg_on { crate::virtual_geometry::upstream::qpc_now() } else { 0 };
+    if vg_on {
+        let t = tls();
+        let b = base();
+        let node = if b != 0 && t.current_node_work > b { (t.current_node_work - b) as u32 } else { 0 };
+        let stage_id = if !arguments.is_null() {
+            cvr_engine::code::read::<u32>((arguments as usize).wrapping_add(16)).unwrap_or(0)
+        } else {
+            0
+        };
+        let (sb, se) = if !span.is_null() {
+            (
+                cvr_engine::code::read::<u64>(span as usize).unwrap_or(0),
+                cvr_engine::code::read::<u64>((span as usize).wrapping_add(8)).unwrap_or(0),
+            )
+        } else {
+            (0, 0)
+        };
+        crate::virtual_geometry::on_packets_enter(node, stage_id, t.view_side, sb, se, record == esp::Record::Broadcast);
+        #[cfg(feature = "rust-build")]
+        if let Some(fvec) = unsafe {
+            crate::virtual_geometry::upstream::enter_render_packets_upstream(
+                node,
+                stage_id,
+                sb,
+                se,
+                record == esp::Record::Broadcast,
+            )
+        } {
+            let bp = fvec.as_ptr() as u64;
+            let ep = bp + (fvec.len() as u64) * 16;
+            filtered_span_pair = [bp, ep];
+            filtered_storage = Some(fvec);
+            eff_span = (&raw const filtered_span_pair).cast();
+        }
+    }
+    let r = unsafe { render_packets_recorded(renderer, arguments, eff_span) };
+    drop(filtered_storage);
+    if vg_on {
+        crate::virtual_geometry::upstream::leave_render_packets_upstream();
+        crate::virtual_geometry::upstream::note_render_packets_duration(rp_t0);
+        crate::virtual_geometry::on_packets_leave();
+    }
     esp::record_end(record);
     r
 }

@@ -392,6 +392,9 @@ pub unsafe extern "C" fn cvr_nd_pass_driver(node: usize, work: usize, args: usiz
             base + (r.render_mask_desc)(MASK_WEAPON_PLANE) as usize,
         ) != 0
     {
+        #[cfg(feature = "rust-build")]
+        crate::scene_velocity::once(crate::scene_velocity::early(node, work, base), || original(node, work, args));
+        #[cfg(not(feature = "rust-build"))]
         original(node, work, args);
         return;
     }

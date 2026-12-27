@@ -37,6 +37,9 @@ pub unsafe extern "system" fn topology(list: List, value: i32) {
         if recording() {
             cvr_scene_topology(list as usize, value);
         }
+        if crate::virtual_geometry::active() && !internal() {
+            crate::virtual_geometry::capture::note_topology(list as usize, value);
+        }
     }
 }
 pub unsafe extern "system" fn stencil(list: List, value: u32) {
@@ -68,6 +71,9 @@ pub unsafe extern "system" fn graphics_root(list: List, root: *mut c_void) {
     unsafe {
         original(list, root);
         cvr_lh_probe(3, list, root as u64, 0, 0);
+        if crate::virtual_geometry::active() && !internal() {
+            crate::virtual_geometry::capture::note_root_sig(list as usize, root as usize);
+        }
     }
 }
 pub unsafe extern "system" fn graphics_table(list: List, index: u32, table: u64) {
@@ -77,6 +83,9 @@ pub unsafe extern "system" fn graphics_table(list: List, index: u32, table: u64)
     unsafe {
         original(list, index, table);
         cvr_lh_probe(4, list, index as u64, table, 0);
+        if crate::virtual_geometry::active() && !internal() {
+            crate::virtual_geometry::capture::note_root_table(list as usize, index, table);
+        }
     }
 }
 pub unsafe extern "system" fn graphics_cbv(list: List, index: u32, address: u64) {
@@ -95,6 +104,13 @@ pub unsafe extern "system" fn index_buffer(list: List, view: *const c_void) {
     unsafe {
         original(list, view);
         cvr_lh_probe(6, list, view as u64, 0, 0);
+        if crate::virtual_geometry::active() && !internal() {
+            if let Some(v) = (view as *const D3D12_INDEX_BUFFER_VIEW).as_ref() {
+                crate::virtual_geometry::capture::note_index_buffer(list as usize, v.BufferLocation, v.SizeInBytes, v.Format.0 as u32);
+            } else {
+                crate::virtual_geometry::capture::note_index_buffer(list as usize, 0, 0, 0);
+            }
+        }
     }
 }
 pub unsafe extern "system" fn predication(list: List, buffer: *mut c_void, offset: u64, operation: i32) {
@@ -107,6 +123,9 @@ pub unsafe extern "system" fn predication(list: List, buffer: *mut c_void, offse
     unsafe {
         original(list, buffer, offset, operation);
         cvr_lh_probe(7, list, buffer as u64, 0, 0);
+        if crate::virtual_geometry::active() && !internal() {
+            crate::virtual_geometry::capture::note_predication(list as usize, !buffer.is_null());
+        }
     }
 }
 pub unsafe extern "system" fn shading_rate(list: List, rate: i32, combiners: *const i32) {
@@ -215,6 +234,7 @@ pub unsafe extern "system" fn close(list: List) -> i32 {
         crate::hud_frame::before_close(list);
         cvr_mono_cascades_close(list);
         cvr_scene_profile_close(list);
+        draws::LAST_LIGHT_MERGE_EI.with(|c| c.set((0, 0, 0, 0)));
         let result = original(list);
         if result >= 0 {
             cvr_lh_list(2, list, null_mut());
@@ -223,6 +243,10 @@ pub unsafe extern "system" fn close(list: List) -> i32 {
         access_close(list, result);
         if result >= 0 {
             cvr_lh_list(3, list, null_mut());
+            crate::virtual_geometry::lod::ledger::closed(list as usize);
+            if crate::virtual_geometry::active() {
+                crate::virtual_geometry::capture::note_list_close(list as usize);
+            }
         }
         result
     }
@@ -532,6 +556,7 @@ pub unsafe extern "system" fn copy_ray(list: List, to: u64, from: u64, mode: i32
 pub unsafe extern "system" fn dispatch_rays(list: List, desc: *const D3D12_DISPATCH_RAYS_DESC) {
     let Some(e) = entry(list) else { return };
     let Some(original) = original!(e.tail[tail::DISPATCH_RAY], fn(List, *const D3D12_DISPATCH_RAYS_DESC)) else { return };
+    crate::virtual_geometry::note_dispatch_rays();
     draws::census_dispatch_rays(desc);
     draws::ray_profile_mark(list);
     access_unknown(list, 21);
@@ -543,6 +568,7 @@ pub unsafe extern "system" fn dispatch_rays(list: List, desc: *const D3D12_DISPA
 pub unsafe extern "system" fn census_rays(list: List, desc: *const D3D12_DISPATCH_RAYS_DESC) {
     let Some(e) = entry(list) else { return };
     let Some(original) = original!(e.tail[tail::DISPATCH_RAY], fn(List, *const D3D12_DISPATCH_RAYS_DESC)) else { return };
+    crate::virtual_geometry::note_dispatch_rays();
     draws::census_dispatch_rays(desc);
     draws::ray_profile_mark(list);
     // SAFETY: the engine's arguments.

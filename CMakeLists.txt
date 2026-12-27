@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(CyberpunkVRPort VERSION 0.3.2 LANGUAGES CXX C ASM_MASM)
+project(CyberpunkVRPort VERSION 0.3.3 LANGUAGES CXX C ASM_MASM)
 
 # One compiler process per core inside every target, the fetched and bundled libraries included: `cmake --build
 # --parallel` only spreads whole projects, and a full rebuild otherwise compiles each target one file at a time.
@@ -131,6 +131,30 @@ add_subdirectory(${CVR_RED4EXT_SDK_DIR} ${CMAKE_BINARY_DIR}/externals/RED4ext.SD
 set(CVR_FBT_IK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/externals/wrpuppets-fbt-ik" CACHE PATH "wrpuppets-fbt-ik source tree")
 add_subdirectory(${CVR_FBT_IK_DIR} ${CMAKE_BINARY_DIR}/externals/wrpuppets-fbt-ik)
 
+# Compiled C++20 Virtual Geometry builder & .cvg cache library linked directly into the plugin.
+add_library(cvr_vg_core STATIC
+    tools/virtual_geometry/src/vg_builder.cpp
+    tools/virtual_geometry/src/vg_c_api.cpp
+    tools/virtual_geometry/src/vg_lod_chain.cpp
+    tools/virtual_geometry/src/vg_hierarchy.cpp
+    tools/virtual_geometry/src/vg_giant_api.cpp
+    externals/meshoptimizer/src/allocator.cpp
+    externals/meshoptimizer/src/clusterizer.cpp
+    externals/meshoptimizer/src/indexgenerator.cpp
+    externals/meshoptimizer/src/meshletutils.cpp
+    externals/meshoptimizer/src/meshletcodec.cpp
+    externals/meshoptimizer/src/vertexcodec.cpp
+    externals/meshoptimizer/src/partition.cpp
+    externals/meshoptimizer/src/simplifier.cpp
+    externals/meshoptimizer/src/spatialorder.cpp
+    externals/meshoptimizer/src/vcacheoptimizer.cpp
+)
+target_include_directories(cvr_vg_core PUBLIC tools/virtual_geometry/include)
+target_compile_features(cvr_vg_core PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(cvr_vg_core PRIVATE /W3 /O2 /EHsc)
+endif()
+
 # ============================================================================================
 # cyberpunkvrport.dll (target cyberpunkvrport_stereo; CyberpunkVR_Stereo.dll up to 0.1.9) -- the RED4ext
 # plugin. This is the whole mod.
@@ -253,18 +277,23 @@ include(cmake/RustStaticlib.cmake)
 cvr_link_rust(cyberpunkvrport_stereo)
 target_link_options(cyberpunkvrport_stereo PRIVATE /EXPORT:Main /EXPORT:Query /EXPORT:Supports)
 if(CVR_RUST_VRIK)
-    # The exported variables Rust defines: the tools read them by name, as they read the C++ ones (rust/exported-data.txt).
+    # The exported variables and functions Rust defines (rust/exported-data.txt, rust/exported-functions.txt).
+    # Emitted to a Windows Module-Definition (.def) file so link.exe never hits LNK1170 (>131072-char single line).
     file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/rust/exported-data.txt CVR_RUST_EXPORTED_DATA REGEX "^[A-Za-z_][A-Za-z0-9_]*$")
-    foreach(name IN LISTS CVR_RUST_EXPORTED_DATA)
-        target_link_options(cyberpunkvrport_stereo PRIVATE /EXPORT:${name},DATA)
-    endforeach()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/rust/exported-data.txt)
-    # The exported functions Rust defines (rust/crates/cvr-render/src/api_exports.rs).
     file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/rust/exported-functions.txt CVR_RUST_EXPORTED_FUNCTIONS REGEX "^[A-Za-z_][A-Za-z0-9_]*$")
-    foreach(name IN LISTS CVR_RUST_EXPORTED_FUNCTIONS)
-        target_link_options(cyberpunkvrport_stereo PRIVATE /EXPORT:${name})
+    set(CVR_RUST_EXPORTS_DEF "${CMAKE_BINARY_DIR}/cvr_rust_exports.def")
+    set(CVR_RUST_EXPORTS_CONTENT "EXPORTS\n  Main\n  Query\n  Supports\n")
+    foreach(name IN LISTS CVR_RUST_EXPORTED_DATA)
+        string(APPEND CVR_RUST_EXPORTS_CONTENT "  ${name} DATA\n")
     endforeach()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/rust/exported-functions.txt)
+    foreach(name IN LISTS CVR_RUST_EXPORTED_FUNCTIONS)
+        string(APPEND CVR_RUST_EXPORTS_CONTENT "  ${name}\n")
+    endforeach()
+    file(WRITE "${CVR_RUST_EXPORTS_DEF}" "${CVR_RUST_EXPORTS_CONTENT}")
+    target_link_options(cyberpunkvrport_stereo PRIVATE "/DEF:${CVR_RUST_EXPORTS_DEF}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/rust/exported-data.txt
+        ${CMAKE_CURRENT_SOURCE_DIR}/rust/exported-functions.txt)
 endif()
 # The C++ headers whose logic Rust has taken over call it (each matched bit for bit by its test suite's trace case):
 # the body's turn and bend (tools/body_rotation_tests), roomscale, the crouch, the view's anchor and the scene and input
@@ -302,6 +331,7 @@ target_link_libraries(cyberpunkvrport_stereo PRIVATE
     yaml-cpp::yaml-cpp
     RED4ext::SDK
     cvr_lua
+    cvr_vg_core
 )
 # Use the JSON parser already selected for the statically linked OpenXR loader.
 if(BUILD_WITH_SYSTEM_JSONCPP)

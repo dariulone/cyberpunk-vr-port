@@ -677,6 +677,10 @@ pub unsafe extern "C" fn cvr_asym_view_prepare(
             crate::eye_gaze::latch_frame_for_view(0);
         }
         publish_main_zoom(view as usize);
+        crate::virtual_geometry::lod::begin_frame(view as usize + DESC);
+        if crate::virtual_geometry::active() {
+            crate::virtual_geometry::frame::latch_live_world_plane(view as usize + DESC);
+        }
     } else if side == 1 && !engine_stereo::enabled() {
         // 2-view stereo: VRCAM prepares before MAIN, so latch once here and share with MAIN.
         crate::eye_gaze::latch_frame_for_view(1);

@@ -21,6 +21,8 @@ pub mod blade;
 pub mod blade_contact;
 pub mod blade_mesh_blob;
 pub mod blade_mesh_cut;
+pub mod bp_blade_math;
+pub mod bp_body_pose;
 pub mod climb_support;
 pub mod hand_skin;
 pub mod handspace;

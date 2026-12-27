@@ -45,7 +45,9 @@ const CASCADE_NODE_RVA: u32 = 0x355_4200;
 const CASCADE_CLEAR_NODE_RVA: u32 = 0x355_3FE0;
 /// include/Stereo/StereoInternal.hpp.
 const CLUSTERED_LIGHTS_CULL_RVA: u32 = 0x33F_7230;
+const APPLY_DLSS_RVA: u32 = 0x33E_E3E0;
 const RENDER_LIGHT_BUFFERS_RVA: u32 = 0x357_2360;
+const DECOUPLED_PARTICLE_LIGHTING_RVA: u32 = 0x357_5410;
 const LIGHT_SNAP_MAX: u64 = 64 * 1024;
 /// hidden_area::shaders::Kind.
 const KIND_DISPATCH: u32 = 1;
@@ -57,6 +59,13 @@ const KIND_DISPATCH_RAYS: u32 = 5;
 thread_local! {
     /// t_current_pso: the engine's last pipeline on this recording thread.
     pub(super) static CURRENT_PSO: Cell<*mut c_void> = const { Cell::new(null_mut()) };
+    /// True when the last SetPipelineState on this thread actually bound an active LIGHT_MERGE twin.
+    pub(super) static CURRENT_PSO_LIGHT_MERGE: Cell<bool> = const { Cell::new(false) };
+    /// True when the last SetPipelineState on this thread actually bound the DPL `ClearDplTexture` twin.
+    pub(super) static CURRENT_PSO_DPL_CLEAR: Cell<bool> = const { Cell::new(false) };
+    /// Last (list, original_pso, arguments, offset) Compute ExecuteIndirect forwarded in RenderLightBuffers while
+    /// a LIGHT_MERGE twin was bound; an identical immediate second call is the redundant right-eye dispatch.
+    pub(super) static LAST_LIGHT_MERGE_EI: Cell<(usize, usize, usize, u64)> = const { Cell::new((0, 0, 0, 0)) };
     /// t_vis_swap_node, t_vis_swap_ord.
     pub(super) static VIS_SWAP: Cell<(usize, i32)> = const { Cell::new((0, 0)) };
     /// t_inst_va, t_inst_stride: slot 7's instance stream.
@@ -450,6 +459,10 @@ pub unsafe extern "system" fn vertex_buffers(list: List, start: u32, count: u32,
         if get(addr_of!(used::CyberpunkVR_SightAxisProbe)) != 0 && !views.is_null() && count >= 1 && start == 7 {
             INSTANCE.with(|i| i.set(((*views).BufferLocation, (*views).StrideInBytes)));
         }
+        if crate::virtual_geometry::active() && !crate::single_pass::is_active() && !internal() && !views.is_null() && start == 0 && count >= 1 {
+            let v0 = &*views;
+            crate::virtual_geometry::capture::note_vertex_buffer0(list as usize, v0.BufferLocation, v0.SizeInBytes, v0.StrideInBytes);
+        }
         if !cvr_lh_single_pass(0, list, start as u64, count as u64, views.cast()) {
             original(list, start, count, views);
         }
@@ -496,6 +509,9 @@ pub unsafe extern "system" fn set_pipeline(list: List, pso: *mut c_void) {
             return;
         }
         CURRENT_PSO.with(|c| c.set(pso));
+        if crate::virtual_geometry::active() && !crate::single_pass::is_active() {
+            crate::virtual_geometry::capture::note_pso(list as usize, pso as usize);
+        }
         cvr_lh_families(0, list, pso, 0, 0);
         cvr_vrs_pipeline(list, pso);
         if probe_state_on() {
@@ -503,7 +519,12 @@ pub unsafe extern "system" fn set_pipeline(list: List, pso: *mut c_void) {
         }
         let ctx = Context::read();
         crate::shader_patches::note_pipeline_node(ctx.node());
-        let bound = crate::pso_hooks::sight_twin(0, cvr_shader_patches_bind(pso, ctx.side));
+        let raw_twin = cvr_shader_patches_bind(pso, ctx.side);
+        let is_lm = crate::shader_patches::last_bind_was_light_merge() && !raw_twin.is_null() && raw_twin != pso;
+        CURRENT_PSO_LIGHT_MERGE.with(|c| c.set(is_lm));
+        let is_dpl_clear = crate::shader_patches::last_bind_was_dpl_clear() && !raw_twin.is_null() && raw_twin != pso;
+        CURRENT_PSO_DPL_CLEAR.with(|c| c.set(is_dpl_clear));
+        let bound = crate::pso_hooks::sight_twin(0, raw_twin);
         if !cvr_lh_single_pass(1, list, pso as u64, bound as u64, null()) {
             original(list, bound);
         }
@@ -685,8 +706,43 @@ fn lens_mask(list: List, e: &Entry, ctx: &Context, draw: DrawIndexed, args: (u32
         cvr_optics_mask_drawn(ctx.side);
     }
 }
-/// hk_DrawIndexedInstanced.
+/// hk_DrawIndexedInstanced, with virtual geometry's index lists in place of the engine's where a batch was planned
+/// (virtual_geometry/lod): the same draw state, one draw a level.
 pub unsafe extern "system" fn draw_indexed(list: List, indices: u32, instances: u32, first: u32, base_vertex: i32, start_instance: u32) {
+    #[cfg(feature = "rust-build")]
+    if crate::virtual_geometry::lod::armed() && !internal() {
+        thread_local! {
+            static DRAWS: Cell<Vec<crate::virtual_geometry::lod::Replacement>> = const { Cell::new(Vec::new()) };
+        }
+        let planned = crate::virtual_geometry::lod::timed(|| {
+            // SAFETY: a list this thread records.
+            let Some(view) = (unsafe { crate::single_pass::engine_index_view(list) }) else { return false };
+            let mut draws = DRAWS.with(Cell::take);
+            // SAFETY: the pipeline bound to the list, or null.
+            let motion = unsafe { crate::single_pass_pipelines::motion_of(crate::single_pass_pipelines::cvr_single_pass_find(current_pso())) };
+            let planned = crate::virtual_geometry::lod::take(list as usize, indices, instances, first, &view, motion, &mut draws);
+            if planned {
+                // SAFETY: the list's own IASetIndexBuffer, through the hooks that follow the engine's bindings.
+                unsafe {
+                    let bind: unsafe extern "system" fn(List, *const D3D12_INDEX_BUFFER_VIEW) = core::mem::transmute(*(*(list as *const *const usize)).add(43));
+                    for (level, count, offset, n) in &draws {
+                        bind(list, level);
+                        engine_draw_indexed(list, *count, *n, 0, base_vertex, start_instance + offset);
+                    }
+                    bind(list, &view);
+                }
+            }
+            DRAWS.with(|d| d.set(draws));
+            planned
+        });
+        if planned {
+            return;
+        }
+    }
+    // SAFETY: the engine's own call.
+    unsafe { engine_draw_indexed(list, indices, instances, first, base_vertex, start_instance) };
+}
+unsafe fn engine_draw_indexed(list: List, indices: u32, instances: u32, first: u32, base_vertex: i32, start_instance: u32) {
     let Some(e) = entry(list) else { return };
     let Some(original) = original!(e.head[head::DRAW_INDEXED], fn(List, u32, u32, u32, i32, u32)) else { return };
     // SAFETY: the engine's arguments throughout.
@@ -867,6 +923,30 @@ pub unsafe extern "system" fn execute_indirect(list: List, signature: *mut c_voi
         }
         early_unsupported(list, 3);
         {
+            let skip_right_light_merge = if ctx.node() == RENDER_LIGHT_BUFFERS_RVA
+                && CURRENT_PSO_LIGHT_MERGE.with(Cell::get)
+                && max == 1
+                && counter.is_null()
+                && crate::shader_patch_exports::CyberpunkVR_StereoLightMergeSkipRight.load(Relaxed) != 0
+            {
+                let key = (list as usize, current_pso() as usize, arguments as usize, offset);
+                if LAST_LIGHT_MERGE_EI.with(Cell::get) == key {
+                    LAST_LIGHT_MERGE_EI.with(|c| c.set((0, 0, 0, 0)));
+                    crate::shader_patch_exports::CyberpunkVR_DebugLightMergeSkipped.fetch_add(1, Relaxed);
+                    true
+                } else {
+                    LAST_LIGHT_MERGE_EI.with(|c| c.set(key));
+                    false
+                }
+            } else {
+                if ctx.node() != RENDER_LIGHT_BUFFERS_RVA {
+                    LAST_LIGHT_MERGE_EI.with(|c| c.set((0, 0, 0, 0)));
+                }
+                false
+            };
+            if skip_right_light_merge {
+                return;
+            }
             cvr_vrs_prepare_draw(list, ctx.node(), ctx.side, e.head[head::SHADING_RATE], e.head[head::SHADING_IMAGE]);
             crate::rate_foveation::note_draw(list);
             if !cvr_mono_cascades_skip_indirect(list, signature) {
@@ -1009,8 +1089,31 @@ pub unsafe extern "system" fn dispatch(list: List, x: u32, y: u32, z: u32) {
         }
         handoff_unknown(list, 10);
         access_shader(list, false);
-        if ctx.side != 0 || !crate::rate_foveation::should_skip_dispatch(list, ctx.node()) {
-            original(list, x, y, z);
+        // ClearDplTexture dispatches 128x128x1 (16,384 CTAs) to zero the full 2048x2048x2 atlas,
+        // even though Stage 5 overwrites every LOD 0..5 tile and only the 128x128x2 LOD-6 fallback
+        // origin (8x8x1 = 64 CTAs) can ever be sampled uncleared. Clamp when our twin is active.
+        let (dx, dy) = if ctx.node() == DECOUPLED_PARTICLE_LIGHTING_RVA
+            && x == 128
+            && y == 128
+            && z == 1
+            && CURRENT_PSO_DPL_CLEAR.with(Cell::get)
+        {
+            (8, 8)
+        } else {
+            (x, y)
+        };
+        #[cfg(feature = "rust-build")]
+        let rr_prep_dead = crate::foveated_rr::dlss_rr_prep_is_dead();
+        #[cfg(not(feature = "rust-build"))]
+        let rr_prep_dead = false;
+        let skip_dlss_rr_prep = ctx.node() == APPLY_DLSS_RVA
+            && crate::shader_patches::CyberpunkVR_SkipUnusedDlssRrPrep.load(Relaxed) != 0
+            && crate::shader_patches::is_dlss_rr_prep_pso(previous)
+            && rr_prep_dead;
+        if skip_dlss_rr_prep {
+            crate::shader_patches::CyberpunkVR_DebugDlssRrPrepSkips.fetch_add(1, Relaxed);
+        } else if ctx.side != 0 || !crate::rate_foveation::should_skip_dispatch(list, ctx.node()) {
+            original(list, dx, dy, z);
         }
         capture_native_inputs(list);
         if swapped && !previous.is_null() {

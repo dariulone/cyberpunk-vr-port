@@ -30,9 +30,12 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
-const RECORDS: u32 = 16384;
-/// Timed submissions per queue type.
+const RECORDS: u32 = 65536;
+/// Submissions per queue type whose stamps there is room for at a time: a ring of slices, each read back and used anew once
+/// every queue is past it. A capture may be of many times as many.
 const PAIRS: u32 = 4096;
+const SLICE: u32 = 512;
+const SLICES: usize = (PAIRS / SLICE) as usize;
 /// Distinct queues per type.
 const QUEUES: usize = 8;
 
@@ -70,7 +73,7 @@ mod plugin {
         static CyberpunkVR_GpuTimelineState: AtomicU32;
         static CyberpunkVR_GpuTimelineCount: AtomicU32;
         static mut CyberpunkVR_GpuTimelineCalib: [u64; 8];
-        static mut CyberpunkVR_GpuTimelineRecords: [u64; 16384 * 6];
+        static mut CyberpunkVR_GpuTimelineRecords: [u64; 65536 * 6];
         fn cvr_image_submission_lock();
         fn cvr_image_submission_unlock();
         /// std::atomic<void*> g_presentQueue (src/Hooks/SwapChain.cpp).
@@ -137,8 +140,27 @@ fn record_slot(r: &Runtime, record: u32) -> *mut u64 {
 type ExecuteFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
 type SignalFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> HRESULT;
 
+/// What became of a slice's stamps: being written; the last one given to a queue; on their way to the readback.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Of {
+    #[default]
+    Writing,
+    Closed,
+    Resolving,
+}
+#[derive(Default)]
+struct Slice {
+    of: Of,
+    /// What each queue's fence says when it is past the slice, and the resolver's when it is resolved.
+    marks: [u64; QUEUES],
+    done: u64,
+    /// The records whose stamps are in it.
+    records: Vec<u32>,
+}
 #[derive(Default)]
 struct TypeState {
+    slices: [Slice; SLICES],
+    resolve_slice: Vec<ID3D12GraphicsCommandList>,
     heap: Option<ID3D12QueryHeap>,
     readback: Option<ID3D12Resource>,
     allocator: Option<ID3D12CommandAllocator>,
@@ -419,6 +441,13 @@ unsafe fn prepare(device: &ID3D12Device) -> windows::core::Result<()> {
             list.Close()?;
             s.lists.push(list);
         }
+        s.resolve_slice.clear();
+        for k in 0..SLICES as u32 {
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
+            list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, k * SLICE * 2, SLICE * 2, &target, u64::from(k * SLICE) * 16);
+            list.Close()?;
+            s.resolve_slice.push(list);
+        }
         let resolve: ID3D12GraphicsCommandList =
             device.CreateCommandList(0, kind, &allocator, None)?;
         resolve.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, PAIRS * 2, &target, 0);
@@ -429,6 +458,61 @@ unsafe fn prepare(device: &ID3D12Device) -> windows::core::Result<()> {
         s.resolve = Some(resolve);
     }
     Ok(())
+}
+/// The queues' own ExecuteCommandLists, as the last timed submission had it.
+static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// Under the submission mutex, once a Present while a capture is on: slices every queue is past are resolved, resolved ones
+/// read, and free again. Nothing waits for the GPU here, and no queue for another.
+unsafe fn pump(r: &Runtime) {
+    let original = ORIGINAL.load(Ordering::Relaxed);
+    if original == 0 {
+        return;
+    }
+    let original: ExecuteFn = core::mem::transmute(original);
+    for (t, s) in types().iter_mut().enumerate() {
+        for k in 0..SLICES {
+            match s.slices[k].of {
+                Of::Writing => {}
+                Of::Closed => {
+                    let past = s.queue_fences.iter().zip(&s.slices[k].marks).all(|(f, mark)| *mark == 0 || f.GetCompletedValue() >= *mark);
+                    let first = s.queues[0] as *mut c_void;
+                    let (Some(queue), Some(done)) = (ID3D12CommandQueue::from_raw_borrowed(&first), s.done.as_ref()) else { continue };
+                    if past {
+                        original(first, 1, [s.resolve_slice[k].as_raw()].as_ptr());
+                        s.done_value += 1;
+                        let _ = queue.Signal(done, s.done_value);
+                        s.slices[k].done = s.done_value;
+                        s.slices[k].of = Of::Resolving;
+                    }
+                }
+                Of::Resolving => {
+                    let (Some(done), Some(back)) = (s.done.as_ref(), s.readback.as_ref()) else { continue };
+                    if done.GetCompletedValue() < s.slices[k].done {
+                        continue;
+                    }
+                    let begin = k * SLICE as usize * 16;
+                    let mut data: *mut c_void = core::ptr::null_mut();
+                    if back.Map(0, Some(&D3D12_RANGE { Begin: begin, End: begin + SLICE as usize * 16 }), Some(&mut data)).is_ok() {
+                        for record in s.slices[k].records.drain(..) {
+                            fill(r, record, data as *const u64, t);
+                        }
+                        back.Unmap(0, Some(&D3D12_RANGE::default()));
+                        s.slices[k].of = Of::Writing;
+                    }
+                }
+            }
+        }
+    }
+}
+/// A record gets its stamps out of the readback; once.
+unsafe fn fill(r: &Runtime, record: u32, stamps: *const u64, kind: usize) {
+    let (rec, slot) = (record_slot(r, record), slots()[record as usize]);
+    if slot == u32::MAX || (*rec & 0xFF) as usize != kind {
+        return;
+    }
+    *rec.add(4) = *stamps.add(slot as usize * 2);
+    *rec.add(5) = *stamps.add(slot as usize * 2 + 1);
+    slots()[record as usize] = u32::MAX;
 }
 /// Under the submission mutex, the capture over: the first queue of each type waits for the others and resolves.
 unsafe fn finish(r: &Runtime, original: ExecuteFn) {
@@ -491,7 +575,10 @@ pub unsafe extern "C" fn cvr_queue_timeline_execute(
     let q = (0..s.used)
         .find(|&q| s.queues[q] == queue as usize)
         .unwrap_or(s.used);
-    if s.next >= PAIRS
+    let pair = s.next % PAIRS;
+    let slice = (pair / SLICE) as usize;
+    ORIGINAL.store(original as usize, Ordering::Relaxed);
+    if (pair % SLICE == 0 && s.slices[slice].of != Of::Writing)
         || count(r).load(Ordering::SeqCst) + 8 >= RECORDS
         || (q == s.used && q == QUEUES)
     {
@@ -517,7 +604,6 @@ pub unsafe extern "C" fn cvr_queue_timeline_execute(
         }
         s.calibrated = true;
     }
-    let pair = s.next;
     s.next += 1;
     // One call as the game made it, with the two stamps around its lists.
     let mut all = Vec::with_capacity(n as usize + 2);
@@ -536,6 +622,19 @@ pub unsafe extern "C" fn cvr_queue_timeline_execute(
             6,
         );
         slots()[record as usize] = pair;
+        s.slices[slice].records.push(record);
+    }
+    if pair % SLICE == SLICE - 1 {
+        s.slices[slice].marks = [0; QUEUES];
+        for q in 0..s.used {
+            let raw = s.queues[q] as *mut c_void;
+            s.queue_fence_value[q] += 1;
+            if let Some(other) = ID3D12CommandQueue::from_raw_borrowed(&raw) {
+                let _ = other.Signal(&s.queue_fences[q], s.queue_fence_value[q]);
+                s.slices[slice].marks[q] = s.queue_fence_value[q];
+            }
+        }
+        s.slices[slice].of = Of::Closed;
     }
     if CAPTURE.fetch_sub(1, Ordering::SeqCst) == 1 {
         finish(r, original);
@@ -559,8 +658,9 @@ pub extern "C" fn cvr_queue_timeline_present() {
                         record_slot(r, record),
                         6,
                     );
-                    slots()[record as usize] = 0;
+                    slots()[record as usize] = u32::MAX;
                 }
+                pump(r);
             }
             return;
         }
@@ -606,9 +706,7 @@ pub extern "C" fn cvr_queue_timeline_present() {
                 if kind > 1 || stamps[kind].is_null() {
                     continue;
                 }
-                let slot = slots()[i as usize] as usize;
-                *rec.add(4) = *stamps[kind].add(slot * 2);
-                *rec.add(5) = *stamps[kind].add(slot * 2 + 1);
+                fill(r, i, stamps[kind], kind);
             }
             for (t, s) in types().iter().enumerate() {
                 if !stamps[t].is_null() {
@@ -652,6 +750,7 @@ pub extern "C" fn cvr_queue_timeline_present() {
         for s in types().iter_mut() {
             s.next = 0;
             s.used = 0;
+            s.slices = Default::default();
             s.calibrated = false;
             s.callers = [[0; 4]; QUEUES];
         }

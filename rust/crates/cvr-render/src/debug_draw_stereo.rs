@@ -209,6 +209,11 @@ pub unsafe extern "C" fn draw_list(drawer: *mut c_void, draw_ctx: *mut c_void, l
     let (Some(viewport), Some(camera)) = (state.and_then(|s| s.viewport), state.and_then(|s| s.camera)) else {
         // A scene pass driver's record (engine_single_pass.rs): once for both eyes, skipped, or as the engine sends it.
         use crate::engine_single_pass as esp;
+        #[cfg(feature = "rust-build")]
+        // SAFETY: as below.
+        unsafe {
+            crate::virtual_geometry::flight::listed(draw_ctx as *const u8, list)
+        };
         // SAFETY: the engine's record arguments.
         let record = unsafe { esp::record_begin(draw_ctx as *const u8) };
         if record == esp::Record::Skip {

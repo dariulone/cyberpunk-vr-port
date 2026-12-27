@@ -181,6 +181,69 @@ pub unsafe extern "C" fn cvr_pipeline_stream_walk(
     })
 }
 
+pub(crate) unsafe fn stream_front_ccw(source: &D3D12_PIPELINE_STATE_STREAM_DESC) -> bool {
+    let mut ccw = false;
+    let _ = walk(source, |ty, _, value| {
+        if D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(ty) == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER {
+            let raster: D3D12_RASTERIZER_DESC = get(value);
+            ccw = raster.FrontCounterClockwise.0 != 0;
+        }
+        true
+    });
+    ccw
+}
+
+/// Which side of a triangle is drawn: 1 the one it goes round counterclockwise on, -1 the other, 0 both.
+pub(crate) fn facing(r: &D3D12_RASTERIZER_DESC) -> i32 {
+    let front = if r.FrontCounterClockwise.0 != 0 { 1 } else { -1 };
+    match r.CullMode {
+        D3D12_CULL_MODE_BACK => front,
+        D3D12_CULL_MODE_FRONT => -front,
+        _ => 0,
+    }
+}
+/// The same of a stream (without a rasterizer the default: backs are left out, fronts go round clockwise).
+pub(crate) unsafe fn stream_facing(source: &D3D12_PIPELINE_STATE_STREAM_DESC) -> i32 {
+    let mut is = -1;
+    let _ = walk(source, |ty, _, value| {
+        if D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(ty) == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER {
+            is = facing(&get(value));
+        }
+        true
+    });
+    is
+}
+
+/// Where it draws, nothing is left of what was there: every channel of every target, the depth and the stencil are its own,
+/// and the same surface once more changes nothing.
+pub(crate) fn whole(p: &PipelineStreamInfo) -> bool {
+    let n = p.targets.NumRenderTargets as usize;
+    let blended = (0..n.min(8)).any(|i| {
+        let t = &p.blend.RenderTarget[if p.blend.IndependentBlendEnable.as_bool() { i } else { 0 }];
+        t.BlendEnable.as_bool() || t.LogicOpEnable.as_bool() || t.RenderTargetWriteMask != 0xF
+    });
+    let d = &p.depth;
+    let stencil = |f: &D3D12_DEPTH_STENCILOP_DESC| f.StencilFunc == D3D12_COMPARISON_FUNC_ALWAYS && f.StencilPassOp == D3D12_STENCIL_OP_REPLACE;
+    n != 0
+        && p.have_blend
+        && !blended
+        && !p.blend.AlphaToCoverageEnable.as_bool()
+        && p.have_depth
+        && !p.depth_bounds
+        && d.DepthEnable.as_bool()
+        && (d.DepthFunc == D3D12_COMPARISON_FUNC_EQUAL
+            || d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL && [D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_COMPARISON_FUNC_GREATER_EQUAL].contains(&d.DepthFunc))
+        && d.StencilEnable.as_bool()
+        && d.StencilWriteMask == 0xFF
+        && stencil(&d.FrontFace)
+        && stencil(&d.BackFace)
+}
+/// The same of a stream.
+pub(crate) unsafe fn stream_whole(source: &D3D12_PIPELINE_STATE_STREAM_DESC) -> bool {
+    let mut p: PipelineStreamInfo = core::mem::zeroed();
+    cvr_pipeline_stream_read(source, &mut p) && whole(&p)
+}
+
 /// ReadPipelineStream: the parts a pipeline is judged by; `output` is left alone on a malformed stream or more than
 /// eight render targets.
 #[no_mangle]

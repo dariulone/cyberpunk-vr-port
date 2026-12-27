@@ -41,7 +41,7 @@ def _post(method, fields, files=None, timeout=60):
     temporary = None
     if files:
         for key, value in fields.items():
-            text = str(value).replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
+            text = str(value).replace('\r\n', '\n').replace('\r', '\n').replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
             config.append(f'form-string = "{key}={text}"')
         for key, path in files.items():
             config.append(f'form = "{key}=@{Path(path).resolve().as_posix()}"')

@@ -182,30 +182,42 @@ pub unsafe extern "C" fn cvr_grading_buf_direct(
     if handle_ptr.is_null() || src.is_null() || offset != 0 || size == 0 {
         return original(handle_ptr, offset, size, src);
     }
+    if can_bypass_scene_geometry_commit(size) {
+        return original(handle_ptr, offset, size, src);
+    }
     let handle = *handle_ptr;
     let prev = IN_DIRECT_UPLOAD.with(|c| c.replace(true));
     let mut result = 0u8;
     process_buf_upload(handle, size, src, |idx, ship, out_src| {
         cvr_grading_optics_shadow_snapshot(ship, out_src);
         cvr_grading_optics_material_snapshot(ship, out_src);
+        let capture_rc = crate::registered_copies::entries::is_capture_enabled();
         let mut constants = RegisteredUploadScope(false);
-        registered_upload_scope_enter(&mut constants, idx, ship, out_src);
+        if capture_rc {
+            registered_upload_scope_enter(&mut constants, idx, ship, out_src);
+        }
         if is_camera_block_size(ship) || ship == 1584 {
             crate::render_parity::cvr_rp_observe_fog_constants(ship, out_src);
+            crate::peer_camera::cvr_pcam_trace(idx, ship, out_src);
         }
-        crate::peer_camera::cvr_pcam_trace(idx, ship, out_src);
         let actual_ship = if ship > size && !crate::upload_registry::registered_cbv_fits(idx, ship) {
             size
         } else {
             ship
         };
-        let mut writer = crate::source_cbv_binding::UploadWriterStamp::default();
-        crate::source_cbv_observe::cvr_scbo_writer_enter(idx, actual_ship, &mut writer);
         let h = idx;
-        result = original(&h, offset, actual_ship, out_src);
-        crate::source_cbv_observe::cvr_scbo_writer_complete(&mut writer);
-        crate::source_cbv_observe::cvr_scbo_writer_exit(&writer);
-        registered_upload_scope_leave(&mut constants);
+        if crate::source_cbv_observe::is_active() {
+            let mut writer = crate::source_cbv_binding::UploadWriterStamp::default();
+            crate::source_cbv_observe::cvr_scbo_writer_enter(idx, actual_ship, &mut writer);
+            result = original(&h, offset, actual_ship, out_src);
+            crate::source_cbv_observe::cvr_scbo_writer_complete(&mut writer);
+            crate::source_cbv_observe::cvr_scbo_writer_exit(&writer);
+        } else {
+            result = original(&h, offset, actual_ship, out_src);
+        }
+        if capture_rc {
+            registered_upload_scope_leave(&mut constants);
+        }
         0
     });
     IN_DIRECT_UPLOAD.with(|c| c.set(prev));
@@ -759,6 +771,12 @@ unsafe fn process_buf_upload<F: FnMut(u32, u32, *mut c_void) -> i64>(
 ) -> i64 {
     let t = Thread::now();
     let csrc = src as *const c_void;
+    if size == crate::block_rewrites::SHARED_PIXEL_CONSTS_BYTES
+        && t.side == 0
+        && crate::engine_stereo::enabled()
+    {
+        crate::block_rewrites::observe_shared_pixel_consts(size, csrc.cast());
+    }
     cam_block_note(&t, size, csrc);
     ssr_upload_note(&t, size, false);
     if t.at(CONE_AO_NODE_RVA) {
@@ -796,22 +814,38 @@ unsafe fn process_buf_upload<F: FnMut(u32, u32, *mut c_void) -> i64>(
             return forward(idx, ship, extended.0.as_mut_ptr().cast());
         }
     }
-    if t.at(SSR_NODE_RVA)
-        && size == SSR_ENGINE_BLOCK
-        && crate::block_rewrites::ssr_foveation_active()
-        && crate::upload_registry::registered_cbv_fits(
-            idx,
-            crate::block_rewrites::SSR_FOVEATED_BYTES,
-        )
-    {
-        let mut extended = Aligned([0u8; SSR_BLOCK]);
-        if let Some(ship) = crate::block_rewrites::ssr_foveation_write(
-            size,
-            src.cast(),
-            extended.0.as_mut_ptr(),
-            t.side,
-        ) {
-            return forward(idx, ship, extended.0.as_mut_ptr().cast());
+    if t.at(SSR_NODE_RVA) && size == SSR_ENGINE_BLOCK {
+        let es = crate::engine_stereo::enabled();
+        let fov = crate::block_rewrites::ssr_foveation_active();
+        if es || fov {
+            let want = if es {
+                crate::block_rewrites::SSR_CROSS_BYTES
+            } else {
+                crate::block_rewrites::SSR_FOVEATED_BYTES
+            };
+            if crate::upload_registry::registered_cbv_fits(idx, want) {
+                let mut extended = Aligned([0u8; SSR_BLOCK]);
+                if code::read_bytes(src as usize, &mut extended.0[..SSR_ENGINE_BLOCK as usize]) {
+                    let mut ship = size;
+                    if fov {
+                        ship = crate::block_rewrites::ssr_foveation_extend(
+                            extended.0.as_mut_ptr(),
+                            ship,
+                            t.side,
+                        );
+                    }
+                    if es {
+                        ship = crate::block_rewrites::ssr_cross_extend(
+                            extended.0.as_mut_ptr(),
+                            ship,
+                            t.side,
+                        );
+                    }
+                    if ship != size {
+                        return forward(idx, ship, extended.0.as_mut_ptr().cast());
+                    }
+                }
+            }
         }
     }
     if t.at(VOLUMETRIC_FOG_NODE_RVA)
@@ -1180,9 +1214,9 @@ fn log(text: &str) {
 /// The grading block GenerateTonemappingLUT uploads (688 bytes), and its node.
 const GRADE_CB_BYTES: usize = 0x2B0;
 const TONEMAP_LUT_NODE_RVA: u32 = 0x358_0B40;
-/// The SSR raymarch block (the engine's 656 bytes, grown to 704 for the merge, 720 for foveation).
+/// The SSR raymarch block (the engine's 656 bytes, grown to 704 for the merge, 720 for foveation, 768 for cross-eye M).
 const SSR_ENGINE_BLOCK: u32 = 656;
-const SSR_BLOCK: usize = 720;
+const SSR_BLOCK: usize = crate::block_rewrites::SSR_CROSS_BYTES as usize;
 /// The fields mirrored MAIN -> the second view, one bit of CyberpunkVR_GradeMirrorMask each (bits 17-18: the LUT's
 /// scale and bias; 19-25: the descriptor indices).
 const GRADE_MIRROR_OFF: [usize; 26] = [
@@ -1324,23 +1358,48 @@ pub unsafe extern "C" fn cvr_grading_cb_upload(size: u32, src: *mut c_void) -> i
                 grown.0.as_mut_ptr(),
                 &mut ship,
             ) {
-                if node == SSR_NODE_RVA && crate::block_rewrites::ssr_foveation_active() {
-                    ship = crate::block_rewrites::ssr_foveation_extend(
-                        grown.0.as_mut_ptr(),
-                        ship,
-                        t.side,
-                    );
+                if node == SSR_NODE_RVA {
+                    if crate::block_rewrites::ssr_foveation_active() {
+                        ship = crate::block_rewrites::ssr_foveation_extend(
+                            grown.0.as_mut_ptr(),
+                            ship,
+                            t.side,
+                        );
+                    }
+                    if crate::engine_stereo::enabled() {
+                        ship = crate::block_rewrites::ssr_cross_extend(
+                            grown.0.as_mut_ptr(),
+                            ship,
+                            t.side,
+                        );
+                    }
                 }
                 return forward(ship, grown.0.as_mut_ptr().cast());
             }
-            if node == SSR_NODE_RVA && crate::block_rewrites::ssr_foveation_active() {
-                if let Some(fov_ship) = crate::block_rewrites::ssr_foveation_write(
-                    size,
-                    src.cast(),
-                    grown.0.as_mut_ptr(),
-                    t.side,
-                ) {
-                    return forward(fov_ship, grown.0.as_mut_ptr().cast());
+            if node == SSR_NODE_RVA {
+                let es = crate::engine_stereo::enabled();
+                let fov = crate::block_rewrites::ssr_foveation_active();
+                if (es || fov)
+                    && code::read_bytes(src as usize, &mut grown.0[..SSR_ENGINE_BLOCK as usize])
+                {
+                    let mut ship = size;
+                    if fov {
+                        ship = crate::block_rewrites::ssr_foveation_extend(
+                            grown.0.as_mut_ptr(),
+                            ship,
+                            t.side,
+                        );
+                    }
+                    if es {
+                        ship = crate::block_rewrites::ssr_cross_extend(
+                            grown.0.as_mut_ptr(),
+                            ship,
+                            t.side,
+                        );
+                    }
+                    if ship != size {
+                        return forward(ship, grown.0.as_mut_ptr().cast());
+                    }
                 }
             }
         }

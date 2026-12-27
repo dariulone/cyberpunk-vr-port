@@ -836,8 +836,8 @@ fn pause_time(on: bool) {
         cvr_host::log!("[VRMap] time paused (TimeDilation=0.0 + Invulnerable)\n");
     } else {
         if !ts.is_null() {
-            rt::call(&ts, "UnsetTimeDilation", &[A::Name(tag)]);
-            rt::call(&ts, "UnsetTimeDilation", &[A::Name(cname("WorldMap"))]);
+            rt::call(&ts, "UnsetTimeDilation", &[A::Name(tag), A::Name(0)]);
+            rt::call(&ts, "UnsetTimeDilation", &[A::Name(cname("WorldMap")), A::Name(0)]);
         }
         if !god.is_null() {
             if let Some(id) = eid.as_ref() {

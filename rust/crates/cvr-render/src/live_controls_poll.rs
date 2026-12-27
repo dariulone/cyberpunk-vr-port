@@ -639,7 +639,19 @@ fn seed(v: &mut LiveControlsValues) {
     v.xrVehHeadOffsetZ = lc!(xrVehHeadOffsetZ);
     v.xrWheelGrab = lc!(xrWheelGrab);
     v.xrMenuGesture = lc!(xrMenuGesture);
+    v.xrShardNeckSide = lc!(xrShardNeckSide);
+    v.xrShardGuide = lc!(xrShardGuide);
+    v.xrShardReadRange = lc!(xrShardReadRange);
+    v.xrShardGuideRange = lc!(xrShardGuideRange);
     v.xrVrWeaponWheel = lc!(xrVrWeaponWheel);
+    v.xrShardPlace = lc!(xrShardPlace);
+    v.xrShardFollowAngle = lc!(xrShardFollowAngle);
+    v.xrShardDistance = lc!(xrShardDistance);
+    v.xrShardDrop = lc!(xrShardDrop);
+    v.xrShardTextSize = lc!(xrShardTextSize);
+    v.xrShardFling = lc!(xrShardFling);
+    v.xrShardFlingSpeed = lc!(xrShardFlingSpeed);
+    v.xrShardFlingDistance = lc!(xrShardFlingDistance);
     v.xrScopeRrFullResolution = b(crate::scope_resolution::FULL_RESOLUTION.load(Relaxed));
     v.xrPsvr2HapticBackend = 2; // Auto: native unless a compatible bridge is running.
     v.xrOpenXrHapticGain = haptic_route::legacy_gain();
@@ -665,6 +677,32 @@ fn seed(v: &mut LiveControlsValues) {
     v.xrWeaponGripHold = lc!(xrWeaponGripHold);
     v.xrMeleePierce = lc!(xrMeleePierce);
     v.xrMeleePierceDrop = lc!(xrMeleePierceDrop);
+    v.bpEnabled = lc!(bpEnabled);
+    v.bpPhysx = lc!(bpPhysx);
+    v.bpWallStop = lc!(bpWallStop);
+    v.bpHybrid = lc!(bpHybrid);
+    v.bpDynamicBlades = lc!(bpDynamicBlades);
+    v.bpBladeAmplitude = lc!(bpBladeAmplitude);
+    v.bpBladeResponse = lc!(bpBladeResponse);
+    v.bpOpenSensitivity = lc!(bpOpenSensitivity);
+    v.bpCloseSensitivity = lc!(bpCloseSensitivity);
+    v.bpClimb = lc!(bpClimb);
+    v.bpClimbSlideSpeed = lc!(bpClimbSlideSpeed);
+    v.bpClimbBackflip = lc!(bpClimbBackflip);
+    v.bpAirDive = lc!(bpAirDive);
+    v.bpChargedLeap = lc!(bpChargedLeap);
+    v.bpParry = lc!(bpParry);
+    v.bpParryStamina = lc!(bpParryStamina);
+    v.bpBulletDeflect = lc!(bpBulletDeflect);
+    v.bpBulletAimMode = lc!(bpBulletAimMode);
+    v.bpBulletRequirePerk = lc!(bpBulletRequirePerk);
+    v.bpSurfaceScratch = lc!(bpSurfaceScratch);
+    v.bpHeat = lc!(bpHeat);
+    v.bpBlood = lc!(bpBlood);
+    v.bpCorpseDismember = lc!(bpCorpseDismember);
+    v.bpFinisherResistance = lc!(bpFinisherResistance);
+    v.bpDropKatana = lc!(bpDropKatana);
+    v.xrSmartLinkEyes = lc!(xrSmartLinkEyes);
     v.xrBikeBarLockDeg = bike_bar_lock_degrees(lc!(xrBikeBarLockDeg));
     v.xrBikeBodyLean = bike_body_lean_share(lc!(xrBikeBodyLean));
     v.savedPlaneAsScene = -1;
@@ -922,6 +960,7 @@ pub extern "C" fn cvr_poll_live_controls() {
     // a key of its own module (not in the values the C++ half shares)
     crate::dlss_presets::read_ini(r.live_control_path);
     crate::engine_vrs::read_ini(r.live_control_path);
+    crate::virtual_geometry::lod::settings::read_ini(r.live_control_path);
     crate::world_ui_atlas::reload();
 }
 
@@ -1331,7 +1370,21 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
     lc_set!(xrBikeHeadOffsetZ, clamp_veh_off(v.xrBikeHeadOffsetZ));
     lc_set!(xrWheelGrab, b(v.xrWheelGrab != 0));
     lc_set!(xrMenuGesture, b(v.xrMenuGesture != 0));
+    // held data shards (cvr-ffi shard_hold.rs), clamped to the settings page's ranges
+    lc_set!(xrShardNeckSide, v.xrShardNeckSide.clamp(0, 2));
+    lc_set!(xrShardGuide, b(v.xrShardGuide != 0));
+    lc_set!(xrShardReadRange, v.xrShardReadRange.clamp(0.05, 0.20));
+    lc_set!(xrShardGuideRange, v.xrShardGuideRange.clamp(0.10, 0.40));
     lc_set!(xrVrWeaponWheel, b(v.xrVrWeaponWheel != 0));
+    // the shard reader's (menu_shard.rs), clamped to the settings page's ranges
+    lc_set!(xrShardPlace, v.xrShardPlace.clamp(0, 2));
+    lc_set!(xrShardFollowAngle, v.xrShardFollowAngle.clamp(10.0, 60.0));
+    lc_set!(xrShardDistance, v.xrShardDistance.clamp(0.35, 0.80));
+    lc_set!(xrShardDrop, v.xrShardDrop.clamp(0.0, 0.35));
+    lc_set!(xrShardTextSize, v.xrShardTextSize.clamp(26, 44));
+    lc_set!(xrShardFling, b(v.xrShardFling != 0));
+    lc_set!(xrShardFlingSpeed, v.xrShardFlingSpeed.clamp(0.6, 3.0));
+    lc_set!(xrShardFlingDistance, v.xrShardFlingDistance.clamp(0.03, 0.15));
     lc_set!(xrVrInterface, b(v.xrVrInterface != 0));
     lc_set!(xrHandPhysics, b(v.xrHandPhysics != 0));
     lc_set!(xrHandCollision, b(v.xrHandCollision != 0));
@@ -1346,6 +1399,32 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
     lc_set!(xrWeaponGripHold, b(v.xrWeaponGripHold != 0));
     lc_set!(xrMeleePierce, b(v.xrMeleePierce != 0));
     lc_set!(xrMeleePierceDrop, b(v.xrMeleePierceDrop != 0));
+    lc_set!(bpEnabled, b(v.bpEnabled != 0));
+    lc_set!(bpPhysx, b(v.bpPhysx != 0));
+    lc_set!(bpWallStop, b(v.bpWallStop != 0));
+    lc_set!(bpHybrid, b(v.bpHybrid != 0));
+    lc_set!(bpDynamicBlades, b(v.bpDynamicBlades != 0));
+    lc_set!(bpBladeAmplitude, v.bpBladeAmplitude.clamp(0, 100));
+    lc_set!(bpBladeResponse, v.bpBladeResponse.clamp(0, 100));
+    lc_set!(bpOpenSensitivity, v.bpOpenSensitivity.clamp(0, 100));
+    lc_set!(bpCloseSensitivity, v.bpCloseSensitivity.clamp(0, 100));
+    lc_set!(bpClimb, b(v.bpClimb != 0));
+    lc_set!(bpClimbSlideSpeed, v.bpClimbSlideSpeed.clamp(25, 100));
+    lc_set!(bpClimbBackflip, b(v.bpClimbBackflip != 0));
+    lc_set!(bpAirDive, b(v.bpAirDive != 0));
+    lc_set!(bpChargedLeap, b(v.bpChargedLeap != 0));
+    lc_set!(bpParry, b(v.bpParry != 0));
+    lc_set!(bpParryStamina, b(v.bpParryStamina != 0));
+    lc_set!(bpBulletDeflect, b(v.bpBulletDeflect != 0));
+    lc_set!(bpBulletAimMode, v.bpBulletAimMode.clamp(0, 2));
+    lc_set!(bpBulletRequirePerk, b(v.bpBulletRequirePerk != 0));
+    lc_set!(bpSurfaceScratch, b(v.bpSurfaceScratch != 0));
+    lc_set!(bpHeat, b(v.bpHeat != 0));
+    lc_set!(bpBlood, b(v.bpBlood != 0));
+    lc_set!(bpCorpseDismember, b(v.bpCorpseDismember != 0));
+    lc_set!(bpFinisherResistance, b(v.bpFinisherResistance != 0));
+    lc_set!(bpDropKatana, b(v.bpDropKatana != 0));
+    lc_set!(xrSmartLinkEyes, b(v.xrSmartLinkEyes != 0));
     // Clamped, not trusted: below ~5 cm the grab is unreachable; above 60 cm every grip in a car is a grab.
     lc_set!(
         xrWheelRadius,

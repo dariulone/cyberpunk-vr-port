@@ -178,7 +178,7 @@ pub unsafe fn sample(a: P, mut kind_of: i32) {
     if !(d2 <= CENSUS_RADIUS * CENSUS_RADIUS) {
         return;
     }
-    if a == actor[0] || a == actor[1] || super::people::own_body(a) || super::cabin::own_cabin(a) {
+    if a == actor[0] || a == actor[1] || super::people::own_body(a) || super::cabin::own_cabin(a) || super::bp_blade::is_own_actor(a) {
         return;
     }
     // a body in the player's own column (half a metre round the feet point, from the feet to over the head): the

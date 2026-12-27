@@ -20,7 +20,7 @@ use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use cvr_engine::code::{guarded_call4, in_image, peek, read};
+use cvr_engine::code::{guarded_call4, in_image, peek, read, read_bytes};
 use red4ext_abi::cname::CName;
 use red4ext_abi::fnv::fnv1a64;
 use red4ext_abi::handle::Handle;
@@ -620,6 +620,88 @@ fn component_name(component: usize) -> Option<CName> {
         .flatten()
 }
 
+/// Scan every update bucket for entries belonging to `target_entity` using bulk chunked `read_bytes` on the
+/// contiguous `StaticArray<Handle<Entity>, 2048>` — only reading `component` and `object` on matching entries.
+fn for_each_entity_entry(
+    system: usize,
+    target_entity: usize,
+    mut f: impl FnMut(u32, u32, &Entry) -> bool,
+) {
+    let l = layout();
+    let mut chunk = [[0usize; 2]; 256];
+    for bucket_index in 0..l.bucket_count {
+        let bucket = system + l.buckets as usize + bucket_index as usize * l.bucket_stride as usize;
+        let Some(raw_count) = read::<u32>(bucket + l.entities_size as usize) else {
+            continue;
+        };
+        let count = raw_count.min(2048) as usize;
+        let entities_base = bucket + l.entities as usize;
+        let mut base = 0usize;
+        while base < count {
+            let take = (count - base).min(chunk.len());
+            // SAFETY: `[usize; 2]` is plain old data; bulk copy uses 1 SEH frame per 256 entries instead of 768.
+            let bytes = unsafe {
+                core::slice::from_raw_parts_mut(chunk.as_mut_ptr().cast::<u8>(), take * 16)
+            };
+            if read_bytes(entities_base + base * 16, bytes) {
+                for (k, slot) in chunk[..take].iter().enumerate() {
+                    if slot[0] != target_entity {
+                        continue;
+                    }
+                    let i = base + k;
+                    let (Some(component), Some(object)) = (
+                        read::<usize>(bucket + l.components as usize + i * 8),
+                        read::<usize>(bucket + l.objects as usize + i * 8),
+                    ) else {
+                        return;
+                    };
+                    if !f(
+                        bucket_index,
+                        i as u32,
+                        &Entry {
+                            entity: target_entity,
+                            component,
+                            object,
+                        },
+                    ) {
+                        return;
+                    }
+                }
+            } else {
+                // Rare page-boundary fallback: read entry-by-entry until the faulting slot.
+                for k in 0..take {
+                    let i = base + k;
+                    let Some(entity) = read::<usize>(entities_base + i * 16) else {
+                        break;
+                    };
+                    if entity != target_entity {
+                        continue;
+                    }
+                    let (Some(component), Some(object)) = (
+                        read::<usize>(bucket + l.components as usize + i * 8),
+                        read::<usize>(bucket + l.objects as usize + i * 8),
+                    ) else {
+                        break;
+                    };
+                    if !f(
+                        bucket_index,
+                        i as u32,
+                        &Entry {
+                            entity,
+                            component,
+                            object,
+                        },
+                    ) {
+                        return;
+                    }
+                }
+                break;
+            }
+            base += take;
+        }
+    }
+}
+
 /// FindAnimatedObjectForEntity: the animated object of an entity's component by name, or of any of its components.
 /// Uses a small verified cache to avoid walking every scene animation bucket on repeated NPC grip/pierce lookups.
 pub(crate) fn animated_object_for_entity(
@@ -648,10 +730,7 @@ pub(crate) fn animated_object_for_entity(
     }
     let mut found = 0;
     let mut found_loc = (0u32, 0u32);
-    for_each_entry(system, |b, i, e| {
-        if e.entity != entity {
-            return true;
-        }
+    for_each_entity_entry(system, entity, |b, i, e| {
         if any || (wanted.is_some() && component_name(e.component) == wanted) {
             found = e.object;
             found_loc = (b, i);

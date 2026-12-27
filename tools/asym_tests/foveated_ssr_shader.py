@@ -80,9 +80,10 @@ def grow_cb6_metadata(ir: str, target_bytes: int = FOV_BLOCK_BYTES) -> str:
         raise ValueError(f'expected 1 cb6 metadata entry, found {len(matches)}')
     m = matches[0]
     cur = int(m.group(2))
-    if cur < 656 or cur > target_bytes:
-        raise ValueError(f'unexpected cb6 size {cur} (expected 656..{target_bytes})')
-    return ir[:m.start()] + m.group(1) + str(target_bytes) + m.group(3) + ir[m.end():]
+    if cur < 656 or cur > 768:
+        raise ValueError(f'unexpected cb6 size {cur} (expected 656..768)')
+    new_size = max(cur, target_bytes)
+    return ir[:m.start()] + m.group(1) + str(new_size) + m.group(3) + ir[m.end():]
 
 
 def ensure_dot2_decl(ir: str) -> str:
@@ -357,6 +358,10 @@ def patch_ir(ir: str) -> tuple[str, dict]:
         ir, n = re.subn(r'(?m)^' + re.escape(old_cmp) + r'$', lambda _: new_cmp, ir, count=1)
         if n != 1:
             raise ValueError('failed to rewrite constant-step loop bound')
+        # Also cap two-phase stereo_cross Phase 2 latch when present
+        old_p2 = f'  %asym.ssx.p2.has = icmp ult i32 %asym.ssx.p2.inc, {orig_steps}'
+        new_p2 = '  %asym.ssx.p2.has = icmp ult i32 %asym.ssx.p2.inc, %fov.ssr.steps'
+        ir = ir.replace(old_p2, new_p2)
 
     # 9. Patch outer ray loop bound + Hammersley 1/N + final 4-channel average 1/N
     if orig_rays > 1:

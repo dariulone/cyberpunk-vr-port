@@ -116,6 +116,30 @@ unsafe fn table_is_camera_block(
         && r.NumDescriptors == 4
         && r.RegisterSpace == 0
 }
+/// Where a material root has the vertex stage's t10, the joints' matrices: its table and the place in it.
+static POSE_PLACE: Mutex<Vec<(usize, u32, u32)>> = Mutex::new(Vec::new());
+pub(crate) fn pose_place(root: usize) -> Option<(usize, u64)> {
+    let places = POSE_PLACE.lock().unwrap_or_else(|e| e.into_inner());
+    places.iter().rev().find(|p| p.0 == root).map(|p| (p.1 as usize, u64::from(p.2)))
+}
+unsafe fn note_pose_place(root: usize, params: &[D3D12_ROOT_PARAMETER1]) {
+    for (i, p) in params.iter().enumerate().filter(|(_, p)| p.ShaderVisibility == D3D12_SHADER_VISIBILITY_VERTEX) {
+        let t = &p.Anonymous.DescriptorTable;
+        let mut next = 0;
+        for r in core::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize) {
+            let at = if r.OffsetInDescriptorsFromTableStart == u32::MAX { next } else { r.OffsetInDescriptorsFromTableStart };
+            next = at.wrapping_add(r.NumDescriptors);
+            if r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && r.RegisterSpace == 0 && (r.BaseShaderRegister..r.BaseShaderRegister.saturating_add(r.NumDescriptors)).contains(&10) {
+                let place = (root, i as u32, at + 10 - r.BaseShaderRegister);
+                let mut places = POSE_PLACE.lock().unwrap_or_else(|e| e.into_inner());
+                if !places.contains(&place) {
+                    log(&format!("[single-pass] root {root:X}: t10 of the vertex stage is number {} of table {i}, range flags {:X}\n", place.2, r.Flags.0));
+                    places.push(place);
+                }
+            }
+        }
+    }
+}
 fn wanted() -> bool {
     // SAFETY: an export of the C++ half.
     unsafe { CyberpunkVR_SinglePassPipelines.load(Relaxed) != 0 }
@@ -200,6 +224,7 @@ pub unsafe extern "C" fn cvr_single_pass_root_created(
     {
         return;
     }
+    note_pose_place(root as usize, params_in);
     if TWINS_ALLOWED.load(Acquire) == 0 {
         // Keep engine single-pass (C_TWICE broadcast) active on Radeon without creating view-instanced twin roots (#463).
         crate::single_pass::cvr_single_pass_activate();
@@ -261,6 +286,12 @@ pub unsafe extern "C" fn cvr_single_pass_root_created(
         error("twin root: creation failed");
         return;
     };
+    match group_root(device, &params, d) {
+        Some(group) => {
+            GROUP_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(root as usize, group);
+        }
+        None => log(&format!("[single-pass] material root {:016X}: no root for groups of draws\n", root as usize)),
+    }
     let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
     let twin_raw = twin.as_raw() as usize;
     roots.insert(root as usize, twin);
@@ -271,6 +302,94 @@ pub unsafe extern "C" fn cvr_single_pass_root_created(
         "[single-pass] material root {:016X}: twin {:016X} (38 tables)\n",
         root as usize, twin_raw
     );
+}
+
+// ---- the root groups of draws are drawn with (virtual_geometry/groups)
+
+/// The chunk's constants (its quantization) in the vertex stage.
+const CHUNK_CONSTANTS: u32 = 5;
+/// The twin root with the chunk's constants taken out of their table and made a root descriptor, which one command after
+/// another can change, and what such a command is made of (virtual_geometry/groups/gpu.rs `signature`).
+pub(crate) struct GroupRoot {
+    root: ID3D12RootSignature,
+    commands: ID3D12CommandSignature,
+}
+static GROUP_ROOTS: LazyLock<Mutex<FastMap<usize, GroupRoot>>> = LazyLock::new(|| Mutex::new(cvr_host::fast::fast_map()));
+
+/// The ranges of a table without one register of its constant buffers; None when it has not got it.
+unsafe fn without_constants(p: &D3D12_ROOT_PARAMETER1, register: u32) -> Option<Vec<D3D12_DESCRIPTOR_RANGE1>> {
+    if p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || p.ShaderVisibility != D3D12_SHADER_VISIBILITY_VERTEX {
+        return None;
+    }
+    let t = &p.Anonymous.DescriptorTable;
+    let (mut next, mut found, mut ranges) = (0u32, false, Vec::new());
+    for r in core::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize) {
+        let mut r = *r;
+        if r.OffsetInDescriptorsFromTableStart == u32::MAX {
+            r.OffsetInDescriptorsFromTableStart = next;
+        }
+        if r.NumDescriptors == u32::MAX {
+            return None;
+        }
+        next = r.OffsetInDescriptorsFromTableStart + r.NumDescriptors;
+        let end = r.BaseShaderRegister + r.NumDescriptors;
+        if r.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || r.RegisterSpace != 0 || !(r.BaseShaderRegister..end).contains(&register) {
+            ranges.push(r);
+            continue;
+        }
+        found = true;
+        let before = register - r.BaseShaderRegister;
+        if before != 0 {
+            ranges.push(D3D12_DESCRIPTOR_RANGE1 { NumDescriptors: before, ..r });
+        }
+        if register + 1 != end {
+            ranges.push(D3D12_DESCRIPTOR_RANGE1 {
+                NumDescriptors: end - register - 1,
+                BaseShaderRegister: register + 1,
+                OffsetInDescriptorsFromTableStart: r.OffsetInDescriptorsFromTableStart + before + 1,
+                ..r
+            });
+        }
+    }
+    (found && !ranges.is_empty()).then_some(ranges)
+}
+/// `params`: the twin root's.
+unsafe fn group_root(device: &ID3D12Device, params: &[D3D12_ROOT_PARAMETER1], d: &D3D12_ROOT_SIGNATURE_DESC1) -> Option<GroupRoot> {
+    let (at, ranges) = params.iter().enumerate().find_map(|(i, p)| Some((i, without_constants(p, CHUNK_CONSTANTS)?)))?;
+    let mut params = params.to_vec();
+    params[at].Anonymous.DescriptorTable = D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: ranges.len() as u32, pDescriptorRanges: ranges.as_ptr() };
+    params.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: CHUNK_CONSTANTS, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+    });
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: d.NumStaticSamplers,
+                pStaticSamplers: d.pStaticSamplers,
+                Flags: d.Flags,
+            },
+        },
+    };
+    let mut serialized: Option<ID3DBlob> = None;
+    D3D12SerializeVersionedRootSignature(&desc, &mut serialized, None).ok()?;
+    let serialized = serialized?;
+    let root: ID3D12RootSignature = device.CreateRootSignature(0, core::slice::from_raw_parts(serialized.GetBufferPointer().cast::<u8>(), serialized.GetBufferSize())).ok()?;
+    let _ = root.SetName(w!("CVR VG group root"));
+    let commands = crate::virtual_geometry::groups::gpu::signature(device, &root, params.len() as u32 - 1)?;
+    log(&format!("[single-pass] group root {:016X}: the chunk's constants out of table {at}\n", root.as_raw() as usize));
+    Some(GroupRoot { root, commands })
+}
+/// The root and the command signature (they live as long as the process) for groups of draws under a material root.
+pub(crate) fn group_root_of(root: usize) -> Option<(usize, usize)> {
+    let roots = GROUP_ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    roots.get(&root).map(|g| (g.root.as_raw() as usize, g.commands.as_raw() as usize))
 }
 
 // The last roots each thread asked for (root, twin, the root count when looked up): the draw hook asks once or twice
@@ -541,12 +660,25 @@ struct Pipeline {
     slots: u32,
     /// Slots every element of which is per-instance data with step rate 1 (engine single pass compares the instances a draw reads).
     instance_slots: u32,
-    /// [0] the engine's shaders, [1] their hidden-area replacements: 0 idle, 1 queued, 2 ready, 3 failed.
-    state: [AtomicI32; 2],
+    /// POSITION0 DXGI_FORMAT & byte offset in slot 0 (used by Virtual Geometry mesh builder).
+    pos_format: u32,
+    pos_offset: u32,
+    /// What its vertex shader moves vertices by (virtual_geometry/lod/motion.rs).
+    motion: crate::virtual_geometry::lod::motion::Motion,
+    front_ccw: bool,
+    /// pipeline_stream.rs `facing`.
+    facing: i32,
+    /// pipeline_stream.rs `whole`.
+    whole: bool,
+    /// [0] the engine's shaders, [1] their hidden-area replacements, [2], [3] the same for groups of draws (`GroupRoot`):
+    /// 0 idle, 1 queued, 2 ready, 3 failed.
+    state: [AtomicI32; 4],
     /// Whether a hidden-area twin replaces a stage (asked once, not per draw).
     replaced: AtomicI32,
-    twin: [OnceLock<ID3D12PipelineState>; 2],
+    twin: [OnceLock<ID3D12PipelineState>; 4],
 }
+/// The variants for groups of draws.
+const GROUPED: usize = 2;
 impl Pipeline {
     fn desc(&self) -> D3D12_PIPELINE_STATE_STREAM_DESC {
         let bytes = if self.converted.is_empty() {
@@ -639,13 +771,14 @@ static COMPILER_STATE: AtomicI32 = AtomicI32::new(0);
 
 unsafe fn build_pipeline(compiler: &Compiler, p: &Pipeline, variant: usize) {
     let t0 = Instant::now();
-    let vs = if variant != 0 {
+    let (variant_root, replaced) = (variant & GROUPED != 0, variant & 1 != 0);
+    let vs = if replaced {
         bound_code(&p.vs)
     } else {
         p.vs
     };
     let ps_code = if p.ps.BytecodeLength != 0 {
-        if variant != 0 {
+        if replaced {
             bound_code(&p.ps)
         } else {
             p.ps
@@ -656,7 +789,11 @@ unsafe fn build_pipeline(compiler: &Compiler, p: &Pipeline, variant: usize) {
     let vs_twin = build_shader(compiler, &vs, None);
     let ps_twin =
         (ps_code.BytecodeLength != 0).then(|| build_shader(compiler, &ps_code, Some(&vs)));
-    let twin_root = cvr_single_pass_twin_root(p.root as *mut c_void);
+    let twin_root = if variant_root {
+        group_root_of(p.root).map_or(core::ptr::null_mut(), |g| g.0 as *mut c_void)
+    } else {
+        cvr_single_pass_twin_root(p.root as *mut c_void)
+    };
     let mut result = 3;
     if vs_twin.ok && ps_twin.as_ref().is_none_or(|t| t.ok) && !twin_root.is_null() {
         let v = if vs_twin.unchanged {
@@ -1077,7 +1214,7 @@ unsafe fn shared(code: &D3D12_SHADER_BYTECODE) -> Option<Arc<Vec<u8>>> {
 /// Never acquired by `pipeline_release`, so lock order is strictly `REGISTER_MUTEX -> PIPELINES`.
 static REGISTER_MUTEX: Mutex<()> = Mutex::new(());
 
-unsafe fn register(pso: &ID3D12PipelineState, p: Pipeline) {
+unsafe fn register(pso: &ID3D12PipelineState, mut p: Pipeline) {
     let bytes = (p.stream.stream.len() + p.converted.len()) as u64;
     let pso_key = pso.as_raw() as usize;
     // Fast-path check before serializing registration on deduplicated PSOs.
@@ -1098,6 +1235,8 @@ unsafe fn register(pso: &ID3D12PipelineState, p: Pipeline) {
     {
         return;
     }
+    p.motion = crate::virtual_geometry::lod::motion::Motion::of(fnv(bytes_of(&p.vs)));
+    p.whole = ps::stream_whole(&p.desc());
     let raw = Box::into_raw(Box::new(PipelineCom {
         vtbl: &PIPELINE_VTBL,
         refs: AtomicU32::new(1),
@@ -1133,9 +1272,15 @@ fn new_pipeline(device: *mut c_void, create: CreateStreamFn, root: usize) -> Pip
         _ps_blob: None,
         slots: 0,
         instance_slots: 0,
-        state: [AtomicI32::new(0), AtomicI32::new(0)],
+        pos_format: 0,
+        pos_offset: 0,
+        motion: crate::virtual_geometry::lod::motion::Motion::Unknown,
+        front_ccw: false,
+        facing: 0,
+        whole: false,
+        state: [const { AtomicI32::new(0) }; 4],
         replaced: AtomicI32::new(-1),
-        twin: [OnceLock::new(), OnceLock::new()],
+        twin: [const { OnceLock::new() }; 4],
     }
 }
 /// The slots whose every element is per-instance data with step rate 1.
@@ -1163,6 +1308,21 @@ unsafe fn input_slots(input: &D3D12_INPUT_LAYOUT_DESC) -> u32 {
         }
     }
     slots
+}
+unsafe fn pos0_layout(input: &D3D12_INPUT_LAYOUT_DESC) -> (u32, u32) {
+    if !input.pInputElementDescs.is_null() {
+        for i in 0..input.NumElements as usize {
+            let e = &*input.pInputElementDescs.add(i);
+            if e.InputSlot == 0 && e.SemanticIndex == 0 && !e.SemanticName.is_null() {
+                let s = core::ffi::CStr::from_ptr(e.SemanticName.0 as *const core::ffi::c_char);
+                if s.to_bytes().eq_ignore_ascii_case(b"POSITION") {
+                    let off = if e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT { 0 } else { e.AlignedByteOffset };
+                    return (e.Format.0 as u32, off);
+                }
+            }
+        }
+    }
+    (0, 0)
 }
 
 /// GraphicsCreated: a classic description's material pipeline registered (converted to an owned stream).
@@ -1214,6 +1374,11 @@ pub unsafe extern "C" fn cvr_single_pass_graphics_created(
     p._ps_blob = ps_blob;
     p.slots = input_slots(&desc.InputLayout);
     p.instance_slots = instance_slots(&desc.InputLayout);
+    let (pf, po) = pos0_layout(&desc.InputLayout);
+    p.pos_format = pf;
+    p.pos_offset = po;
+    p.front_ccw = desc.RasterizerState.FrontCounterClockwise.0 != 0;
+    p.facing = ps::facing(&desc.RasterizerState);
     p.graphics = Some(graphics);
     register(pso, p);
 }
@@ -1281,6 +1446,11 @@ pub unsafe extern "C" fn cvr_single_pass_stream_created(
     stream.parts.shaders = Vec::new();
     p.slots = input_slots(&info.input);
     p.instance_slots = instance_slots(&info.input);
+    let (pf, po) = pos0_layout(&info.input);
+    p.pos_format = pf;
+    p.pos_offset = po;
+    p.front_ccw = ps::stream_front_ccw(desc);
+    p.facing = ps::stream_facing(desc);
     if ps_at != usize::MAX {
         p.ps = core::ptr::read_unaligned(base.add(ps_at) as *const D3D12_SHADER_BYTECODE);
     }
@@ -1336,6 +1506,62 @@ pub unsafe extern "C" fn cvr_single_pass_input_slots(p: *const c_void) -> u32 {
         .as_ref()
         .map_or(!0u32, |c| c.p.slots)
 }
+pub(crate) unsafe fn pos0_layout_of(p: *const c_void) -> (u32, u32) {
+    (p as *const PipelineCom)
+        .as_ref()
+        .map_or((0, 0), |c| (c.p.pos_format, c.p.pos_offset))
+}
+pub(crate) unsafe fn motion_of(p: *const c_void) -> crate::virtual_geometry::lod::motion::Motion {
+    (p as *const PipelineCom).as_ref().map_or(crate::virtual_geometry::lod::motion::Motion::Unknown, |c| c.p.motion)
+}
+/// A material pipeline's shaders by the names their twins have in the cache folder, and what became of its twins.
+pub(crate) fn shaders_of(pso: usize) -> String {
+    let map = PIPELINES.read().unwrap_or_else(|e| e.into_inner());
+    let Some(record) = map.get(&pso).copied().filter(|r| *r != 0) else { return "no material pipeline".into() };
+    // SAFETY: a record in the map lives as long as its pipeline, which leaves the map first.
+    unsafe {
+        let p = &*(*(record as *const PipelineCom)).p;
+        let name = |code: &D3D12_SHADER_BYTECODE| if code.BytecodeLength == 0 { "none".into() } else { format!("{:016x} ({} bytes)", fnv(bytes_of(code)), code.BytecodeLength) };
+        format!("vs {} {:?} ps {} twins {:?} replaced {}", name(&p.vs), p.motion, name(&p.ps), [p.state[0].load(Relaxed), p.state[1].load(Relaxed)], p.replaced.load(Relaxed))
+    }
+}
+/// The driver's own binaries of every material pipeline and its twins, a file each: <vs>_<ps>_<pso>.<engine|twin0|twin1>.
+pub(crate) fn write_driver_blobs(folder: &std::path::Path) -> usize {
+    let _ = std::fs::create_dir_all(folder);
+    let map = PIPELINES.read().unwrap_or_else(|e| e.into_inner());
+    let mut written = 0;
+    for (&pso, &record) in map.iter().filter(|(_, r)| **r != 0) {
+        // SAFETY: a record in the map lives as long as its pipeline, which leaves the map first.
+        unsafe {
+            let p = &*(*(record as *const PipelineCom)).p;
+            if p.twin.iter().all(|t| t.get().is_none()) {
+                continue;
+            }
+            let name = format!("{:016x}_{:016x}_{pso:X}", fnv(bytes_of(&p.vs)), if p.ps.BytecodeLength == 0 { 0 } else { fnv(bytes_of(&p.ps)) });
+            let raw = pso as *mut c_void;
+            let engine = ID3D12PipelineState::from_raw_borrowed(&raw);
+            for (pipeline, kind) in [(engine, "engine"), (p.twin[0].get(), "twin0"), (p.twin[1].get(), "twin1")] {
+                let Some(Ok(blob)) = pipeline.map(|x| x.GetCachedBlob()) else { continue };
+                let bytes = core::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                written += usize::from(std::fs::write(folder.join(format!("{name}.{kind}")), bytes).is_ok());
+            }
+        }
+    }
+    written
+}
+pub(crate) unsafe fn front_ccw_of(p: *const c_void) -> bool {
+    (p as *const PipelineCom)
+        .as_ref()
+        .is_some_and(|c| c.p.front_ccw)
+}
+/// Which side of a triangle it draws (pipeline_stream.rs `facing`); 0 where it is not known.
+pub(crate) unsafe fn facing_of(p: *const c_void) -> i32 {
+    (p as *const PipelineCom).as_ref().map_or(0, |c| c.p.facing)
+}
+/// Nothing of what was there is left where it draws (pipeline_stream.rs `whole`).
+pub(crate) unsafe fn whole_of(p: *const c_void) -> bool {
+    (p as *const PipelineCom).as_ref().is_some_and(|c| c.p.whole)
+}
 /// Twin: the view-instanced twin for a draw bound with `bound` (the engine's pipeline or its hidden-area replacement):
 /// null until built -- the first call queues the build -- or when it cannot be built.
 #[no_mangle]
@@ -1344,6 +1570,13 @@ pub unsafe extern "C" fn cvr_single_pass_twin(
     engine: *mut c_void,
     bound: *mut c_void,
 ) -> *mut c_void {
+    twin_of(p, engine, bound, 0)
+}
+/// The same for a group of draws: with `group_root_of` its root.
+pub(crate) unsafe fn group_twin(p: *mut c_void, engine: *mut c_void, bound: *mut c_void) -> *mut c_void {
+    twin_of(p, engine, bound, GROUPED)
+}
+unsafe fn twin_of(p: *mut c_void, engine: *mut c_void, bound: *mut c_void, kind: usize) -> *mut c_void {
     let raw = p as *mut PipelineCom;
     let Some(record) = raw.as_ref() else {
         return core::ptr::null_mut();
@@ -1370,6 +1603,7 @@ pub unsafe extern "C" fn cvr_single_pass_twin(
         }
         variant = 1;
     }
+    let variant = variant | kind;
     let s = p.state[variant].load(Acquire);
     if s == 2 {
         return p.twin[variant]

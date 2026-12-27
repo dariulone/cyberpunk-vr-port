@@ -133,6 +133,7 @@ pub const SHAPE_GET_FLAGS: usize = 34;
 /// PxMaterial (NpMaterial's table, found by the one function holding "PxMaterial::setRestitution", slot 11; the 3.4
 /// header's order from there: get/set friction, restitution, flags, then the combine modes).
 pub const MATERIAL_SET_FRICTION_COMBINE: usize = 16;
+pub const MATERIAL_SET_RESTITUTION_COMBINE: usize = 18;
 /// PxCombineMode::eMIN.
 pub const COMBINE_MIN: i32 = 1;
 pub const GEOM_SPHERE: i32 = 0;
@@ -222,6 +223,7 @@ const CHECKS: &[SlotCheck] = &[
     c(DYNAMIC_TABLE, IS_SLEEPING, 0x4c090),
     c(DYNAMIC_TABLE, PUT_TO_SLEEP, 0x4c2f0),
     c(MATERIAL_TABLE, MATERIAL_SET_FRICTION_COMBINE, 0x42da0),
+    c(MATERIAL_TABLE, MATERIAL_SET_RESTITUTION_COMBINE, 0x42dd0),
     c(SCENE_TABLE, SCENE_RESET_FILTERING, 0x53530),
 ];
 

@@ -253,6 +253,8 @@ struct EyeCopy {
     logged: bool,
     /// A depth-stencil source copied whole first (it cannot be copied in part).
     staging: Option<*mut c_void>,
+    /// True when this depth input is copied via the 1-pass compute SRV->UAV shader (zero decompress, no staging).
+    compute_depth: bool,
     /// The copy's and its staging's allocation (main's 8255f379b memory diagnostic).
     cache_bytes: u64,
     /// Tagged in this evaluate (the diagnostic's).
@@ -323,6 +325,7 @@ const NO_COPY: EyeCopy = EyeCopy {
     output: false,
     logged: false,
     staging: None,
+    compute_depth: false,
     cache_bytes: 0,
     used: false,
     release_after_evaluate: true,
@@ -505,6 +508,12 @@ fn find_viewport(inputs: *const *const BaseStructure, count: u32) -> Option<(usi
     }
     None
 }
+pub(crate) fn is_scope_eval(inputs: *const *const BaseStructure, count: u32) -> bool {
+    !inputs.is_null()
+        && count > 0
+        && count <= 15
+        && find_viewport(inputs, count).is_some_and(|(_, v)| v == crate::scope_dlss::VIEWPORT)
+}
 pub(crate) fn frame_value(frame: *const c_void) -> u32 {
     // SAFETY: sl::FrameToken's `operator uint32_t`, its first virtual function.
     unsafe {
@@ -653,9 +662,7 @@ unsafe extern "C" fn hooked_set_rr_options(
         copy_rr_options(s, options, v);
         if !options.is_null() {
             // SAFETY: non-null DlssdOptions passed by the engine.
-            if unsafe { (*options).mode } != 0 {
-                crate::foveated_rr::note_rr_active();
-            }
+            crate::foveated_rr::note_rr_mode(unsafe { (*options).mode } != 0);
         }
         debug_rr()[3] += 1;
     }
@@ -1017,18 +1024,27 @@ fn own_copy(
         c.logged = true;
         return None;
     }
-    let format = typed(d.Format);
+    let use_compute_depth = depth
+        && (d.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0) == 0
+        && cvr_gpu::input_copy::can_compute_copy_depth(d.Format);
+    let format = if use_compute_depth {
+        DXGI_FORMAT_R32_FLOAT
+    } else {
+        typed(d.Format)
+    };
     if c.resource.is_some()
         && c.width == width
         && c.height == height
         && c.format == format
         && c.output == output
-        && c.staging.is_some() == depth
+        && c.compute_depth == use_compute_depth
+        && c.staging.is_some() == (depth && !use_compute_depth)
     {
         return Some(slot);
     }
     release(c.resource.take());
     release(c.staging.take());
+    c.compute_depth = false;
     c.cache_bytes = 0;
     c.release_after_evaluate = true;
     let mut device: Option<ID3D12Device> = None;
@@ -1043,7 +1059,7 @@ fn own_copy(
         u64::MAX => 0,
         n => n,
     };
-    if depth {
+    if depth && !use_compute_depth {
         let mut whole = d;
         whole.Flags = D3D12_RESOURCE_FLAG_NONE;
         whole.Alignment = 0;
@@ -1093,7 +1109,7 @@ fn own_copy(
         Quality: 0,
     };
     d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    d.Flags = if output {
+    d.Flags = if output || use_compute_depth {
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
     } else {
         D3D12_RESOURCE_FLAG_NONE
@@ -1138,6 +1154,7 @@ fn own_copy(
     let raw = resource.into_raw();
     c.resource = Some(raw);
     c.staging = staging.map(|s| s.into_raw());
+    c.compute_depth = use_compute_depth;
     c.cache_bytes = staging_bytes + resource_bytes;
     CyberpunkVR_EngineStereoCopyMemory[6 + eye].fetch_add(c.cache_bytes, Ordering::Relaxed);
     c.tag = Resource::tex2d(raw, state.0 as u32);
@@ -1212,16 +1229,41 @@ fn run_copies(list: *mut c_void, jobs: &[CopyJob], into_engine: bool) {
     let own = |j: &CopyJob| j.own.resource.unwrap_or(core::ptr::null_mut());
     let mut b: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(3 * MAX_TAGS);
     for j in jobs {
+        if !into_engine && j.own.compute_depth {
+            if let (Some(src), Some(dst)) = (resource_of(j.engine), resource_of(own(j))) {
+                // SAFETY: `list` is immediately followed by DLSS `slEvaluateFeature` which rebinds compute state.
+                unsafe {
+                    cvr_gpu::input_copy::copy_depth_subrect_compute(
+                        l,
+                        &src,
+                        j.engine_state,
+                        j.half.left,
+                        j.half.top,
+                        j.half.width,
+                        j.half.height,
+                        &dst,
+                        j.own.state,
+                    );
+                }
+            }
+            continue;
+        }
         if j.engine_state != engine_to {
             b.push(transition(j.engine, j.engine_state, engine_to));
         }
         b.push(transition(own(j), j.own.state, own_to));
+    }
+    if b.is_empty() {
+        return;
     }
     // SAFETY: the evaluate's recording list and the resources above.
     unsafe { l.ResourceBarrier(&b) };
     // depth: the whole resource into its staging copy first, which the half is then taken from
     b.clear();
     for j in jobs {
+        if !into_engine && j.own.compute_depth {
+            continue;
+        }
         let Some(staging) = j.own.staging.filter(|_| !into_engine) else {
             continue;
         };
@@ -1239,6 +1281,9 @@ fn run_copies(list: *mut c_void, jobs: &[CopyJob], into_engine: bool) {
         unsafe { l.ResourceBarrier(&b) };
     }
     for j in jobs {
+        if !into_engine && j.own.compute_depth {
+            continue;
+        }
         let engine = location(match j.own.staging {
             Some(s) if !into_engine => s,
             _ => j.engine,
@@ -1272,6 +1317,9 @@ fn run_copies(list: *mut c_void, jobs: &[CopyJob], into_engine: bool) {
     }
     b.clear();
     for j in jobs {
+        if !into_engine && j.own.compute_depth {
+            continue;
+        }
         if j.engine_state != engine_to {
             b.push(transition(j.engine, engine_to, j.engine_state));
         }
@@ -1284,8 +1332,10 @@ fn run_copies(list: *mut c_void, jobs: &[CopyJob], into_engine: bool) {
             ));
         }
     }
-    // SAFETY: as above.
-    unsafe { l.ResourceBarrier(&b) };
+    if !b.is_empty() {
+        // SAFETY: as above.
+        unsafe { l.ResourceBarrier(&b) };
+    }
 }
 
 // ---- the split
@@ -1637,8 +1687,18 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
 ) -> bool {
     // SAFETY: exports of the C++ half.
     let rr = feature == FEATURE_DLSS_RR;
-    if rr {
-        crate::foveated_rr::note_rr_active();
+    let found_early = if !inputs.is_null() && count > 0 && count <= 15 {
+        find_viewport(inputs, count)
+    } else {
+        None
+    };
+    let is_scope = found_early.is_some_and(|(_, v)| v == crate::scope_dlss::VIEWPORT);
+    if !is_scope {
+        if rr {
+            crate::foveated_rr::note_rr_active();
+        } else if feature == FEATURE_DLSS {
+            crate::foveated_rr::note_dlss_sr_evaluated();
+        }
     }
     let per_eye = unsafe {
         if rr {
@@ -1994,6 +2054,9 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             let mut after: Vec<CopyJob> = Vec::with_capacity(cap);
             // The eye copies' tags must stay where the tag list points while Streamline reads it.
             let mut own_tags: [Option<usize>; MAX_TAGS] = [None; MAX_TAGS];
+            // Reused half-eye R32_FLOAT depth freshly computed by `framegen_inputs` on this same command list.
+            let mut reused_depth: Option<(ID3D12Resource, Resource)> = None;
+            let mut reused_depth_slots: [bool; MAX_TAGS] = [false; MAX_TAGS];
             // Tracks (native, is_output, half_extent, slot) for tags copied in this pass so aliasing
             // tags reuse the same own_copy slot and emit only one CopyJob / barrier per direction,
             // while uncopied aliases (e.g. HUDLESS_COLOR sharing SCALING_OUTPUT_COLOR) never block copying.
@@ -2024,6 +2087,38 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                 }
                 let native = native_of(&tag);
                 let h = eye_tags[i].extent;
+                if is_input && tag.ty == BUFFER_DEPTH {
+                    if let Some(shared) = reused_depth
+                        .as_ref()
+                        .map(|(r, _)| r.clone())
+                        .or_else(|| crate::framegen_inputs::reuse_eye_depth(eye, list, native, h.width, h.height))
+                    {
+                        let kept = list_of(list).is_some_and(|l| {
+                            cvr_gpu::command_resources::has(&l, shared.as_raw())
+                                || cvr_gpu::command_resources::keep(&l, &[shared.as_raw()])
+                        });
+                        if kept {
+                            if reused_depth.is_none() {
+                                let raw = shared.as_raw();
+                                reused_depth = Some((
+                                    shared,
+                                    Resource::tex2d(
+                                        raw,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32,
+                                    ),
+                                ));
+                            }
+                            reused_depth_slots[i] = true;
+                            eye_tags[i].extent = Extent {
+                                top: 0,
+                                left: 0,
+                                width: h.width,
+                                height: h.height,
+                            };
+                            continue;
+                        }
+                    }
+                }
                 let need_eye1_output = is_output && eye == 1 && !use_zero_copy && mode & 18 == 0;
                 match plan_tag_copy(&copied_tags, native, is_output, h) {
                     CopyPlan::Skip => {
@@ -2109,7 +2204,11 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                 break;
             }
             for i in 0..s.tags.count {
-                if let Some(slot) = own_tags[i] {
+                if reused_depth_slots[i] {
+                    if let Some((_, ref mut res)) = reused_depth {
+                        eye_tags[i].resource = res;
+                    }
+                } else if let Some(slot) = own_tags[i] {
                     eye_tags[i].resource = &mut s.copies[eye][slot].tag;
                 }
             }

@@ -263,6 +263,8 @@ pub extern "C" fn cvr_ensure_live_control_file_exists() {
     w(c"xr_dlss_preset=0\n");
     // the engine's adaptive VRS luminance cutoff (engine_vrs.rs); 0 off (every tile 1x1)
     w(c"xr_vrs_adaptive_cutoff=0\n");
+    // virtual geometry (virtual_geometry/lod/settings.rs): 0 off, 1 on
+    w(c"xr_virtual_geometry=1\n");
     (r.write_default_subsystems)(file.as_ptr());
     let mut w = |text: &core::ffi::CStr| file.puts(text);
     w(c"xr_mono_cascades=1\n");

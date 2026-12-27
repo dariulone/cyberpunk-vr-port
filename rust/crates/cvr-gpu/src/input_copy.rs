@@ -73,7 +73,7 @@ void main(uint3 id:SV_DispatchThreadID){
 }
 "#;
 /// SRV/UAV pairs handed out in turn: a pair is rewritten only after RING more depth copies, long after its list ran.
-const RING: u32 = 64;
+const RING: u32 = 128;
 
 struct Compute {
     device: usize,
@@ -384,6 +384,111 @@ unsafe fn staging(device: &ID3D12Device, width: u64, height: u32) -> Option<ID3D
         resource: resource.clone(),
     });
     Some(resource)
+}
+
+/// True when `format` can be read through an SRV by the 1-pass depth compute copy shader (zero HTILE decompress).
+pub fn can_compute_copy_depth(format: DXGI_FORMAT) -> bool {
+    depth_view(format).is_some()
+}
+
+/// Copies a sub-rectangle of a typeless depth texture `source` into an `R32_FLOAT` `ALLOW_UNORDERED_ACCESS` target
+/// via the 1-pass compute shader (zero depth decompress, zero full-frame staging), leaving `source` in `source_state`
+/// and `dst` in `dst_state`.
+///
+/// # Safety
+/// `list` is an open direct command list whose compute bindings may be clobbered (e.g. immediately before DLSS);
+/// `source` is in `source_state` and `dst` is in `dst_state`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn copy_depth_subrect_compute(
+    list: &ID3D12GraphicsCommandList,
+    source: &ID3D12Resource,
+    source_state: D3D12_RESOURCE_STATES,
+    src_x: u32,
+    src_y: u32,
+    width: u32,
+    height: u32,
+    dst: &ID3D12Resource,
+    dst_state: D3D12_RESOURCE_STATES,
+) -> bool {
+    let desc = source.GetDesc();
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.SampleDesc.Count != 1
+        || desc.DepthOrArraySize != 1
+        || (desc.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0) != 0
+        || width == 0
+        || height == 0
+        || width > 16384
+        || height > 16384
+        || src_x as u64 + width as u64 > desc.Width
+        || src_y as u64 + height as u64 > desc.Height as u64
+    {
+        return false;
+    }
+    let Some(view) = depth_view(desc.Format) else {
+        return false;
+    };
+    let Some(device) = device_of(list) else {
+        return false;
+    };
+    let Some((root, pso, heap, step, pair)) = compute_pipeline(&device) else {
+        return false;
+    };
+    let read = shader_read_state(source_state);
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    let mut pre = Vec::with_capacity(2);
+    if dst_state != uav {
+        pre.push(transition_barrier(dst, dst_state, uav, all));
+    }
+    if read != source_state {
+        pre.push(transition_barrier(source, source_state, read, 0));
+    }
+    if !pre.is_empty() {
+        list.ResourceBarrier(&pre);
+    }
+    let mut cpu = heap.GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += (2 * pair * step) as usize;
+    let mut gpu = heap.GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += (2 * pair * step) as u64;
+    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: view,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+    };
+    device.CreateShaderResourceView(source, Some(&srv), cpu);
+    cpu.ptr += step as usize;
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_FLOAT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    device.CreateUnorderedAccessView(dst, None, Some(&uav_desc), cpu);
+    list.SetDescriptorHeaps(&[Some(heap.clone())]);
+    list.SetComputeRootSignature(&root);
+    list.SetPipelineState(&pso);
+    list.SetComputeRootDescriptorTable(0, gpu);
+    let constants = [src_x, src_y, width, height];
+    list.SetComputeRoot32BitConstants(1, 4, constants.as_ptr().cast(), 0);
+    list.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+    let _ = crate::command_resources::keep(list, &[root.as_raw(), pso.as_raw(), heap.as_raw()]);
+    took(Path::Shader);
+    let mut post = Vec::with_capacity(2);
+    if dst_state != uav {
+        post.push(transition_barrier(dst, uav, dst_state, all));
+    }
+    if read != source_state {
+        post.push(transition_barrier(source, read, source_state, 0));
+    }
+    if !post.is_empty() {
+        list.ResourceBarrier(&post);
+    }
+    true
 }
 
 /// One tagged input copied on `list` into `out`'s depth (kind 0) or motion (kind 1) texture; depth by the copy path.

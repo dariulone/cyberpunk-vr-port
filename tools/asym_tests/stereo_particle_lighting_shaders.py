@@ -1,6 +1,6 @@
-"""DPL (Decoupled Particle Lighting) stereo & eye-facing billboard fixes (runtime group 11).
+"""DPL (Decoupled Particle Lighting) stereo, eye-facing billboard, & perf optimizations (runtime group 11).
 
-Three compute shaders in engine/staticshader_final.cache run the DPL pass:
+Four compute shaders in engine/staticshader_final.cache run the DPL pass:
 
 1. DPL Stage 1 — Cull, Stereo Hi-Z Visibility & LOD Allocation (106f7eabf46d2ee7):
    - (a) Stereo visibility loop (ParticleTriangles.rdc, 2026-10-23): the native stereo Hi-Z
@@ -19,20 +19,18 @@ Three compute shaders in engine/staticshader_final.cache run the DPL pass:
      corners into SDPLTileData, so DPL lighting evaluates on the actual eye-facing quad
      rather than a screen-plane quad.
 
-3. DPL Stage 5 — SDPLComputeLighting (f6683cdf6641e03e):
-   - Near-plane frustum clamp bug (ManualSave-542, 2026-12-12): the native shader clamps
-     projected texel NDC to [-mx, +mx] x [-my, +my] x [-1, +1], multiplies back by clip.w,
-     and multiplies by InvViewProj rows 0..2 WITHOUT dividing by w_out = dot(InvViewProj[3],
-     cclip) and without guarding clip.w <= z_near. Whenever any quad texel has z_view < z_near
-     (0 < z_view < 0.02 m, or z_view <= 0 on the rear half of a large billboard straddling
-     the camera plane), ndc.z > 1 gets clamped to 1.0, making w_out = z_view / z_near < 1.0
-     (or 0 at z_view = 0). Omitting / w_out scales the lighting sample position toward world
-     origin (0, 0, 0) — hundreds of meters outside all CSM shadow cascades — filling the DPL
-     tile with unshadowed daylight sun (~330 HDR blinding white).
-   - Fix: clamp denominator to denom = max(clip.w, max(clip.z, 1e-4)), clamp ndc.z to [0, 1],
-     load InvViewProj row 3 (b1[7]), and divide the unprojected world position by
-     max(w_out, 1e-6). Bit-identical for z_view >= z_near; clamps near/behind-camera texels
-     cleanly onto the camera's own near plane.
+3. DPL Stage 4 — ClearDplTexture (59fd6d656dc8f302):
+   - Early-exits groups outside the 128x128x2 LOD-6 fallback region at (0, 0) instead of
+     clearing the entire 2048x2048x2 (32 MB) atlas every frame (all LOD 0..5 tiles are fully
+     overwritten by Stage 5). Implemented in tools/asym_tests/dpl_lighting_opt.py.
+
+4. DPL Stage 5 — SDPLComputeLighting (f6683cdf6641e03e):
+   - Preserves the near-plane frustum clamp + /w4 perspective-divide fix (ManualSave-542) and
+     applies lossless DXIL optimizations (uniform sun early-out before CSM/distant/cloud
+     shadows, alloca elimination, in-frustum InvVP fast-path + VP*InvVP roundtrip removal,
+     lazy LightParams loading & fast range/BRDF culling, hardware Rsqrt, direct-wpos unified
+     env-probe loop) plus binocular stereo reuse (Pass 1 mirrors in-Left-frustum texels to
+     slice 1; Pass 2 early-exits). Implemented in tools/asym_tests/dpl_lighting_opt.py.
 
 Originals come from engine/staticshader_final.cache (extract_shader_cache.py). Output belongs
 in src/Shaders/stereo_particle_lighting (runtime group 11).
@@ -45,12 +43,15 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'hidden_area_tests'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ham_shaders as ham
 import dxil_container as dc
+import dpl_lighting_opt as dpl_opt
 
 KEY_CULL = 0x106f7eabf46d2ee7
 KEY_BUILD = 0xe70958d5e5562506
-KEY_LIGHT = 0xf6683cdf6641e03e
+KEY_CLEAR = dpl_opt.KEY_CLEAR
+KEY_LIGHT = dpl_opt.KEY_LIGHT
 KEY = KEY_CULL  # backward-compatible alias
 
 
@@ -305,17 +306,21 @@ RECIPES = {
                lambda ir: eye_facing_mode0(either_eye(ir))),
     KEY_BUILD: ('DPL stage 3 tile builder (eye-facing mode-0)',
                 eye_facing_mode0),
-    KEY_LIGHT: ('DPL stage 5 lighting (near-plane clamp + /w4 perspective divide)',
-                fix_lighting_near_clamp),
+    KEY_CLEAR: ('DPL stage 4 clear texture (128x128x2 LOD-6 fallback only)',
+                dpl_opt.optimize_clear_dpl),
+    KEY_LIGHT: ('DPL stage 5 lighting (near-plane clamp + lossless opt + binocular reuse)',
+                lambda ir: dpl_opt.optimize_lighting(ir, binocular=True)),
 }
 
 
-def build(original):
+def build(original, *, binocular=True):
     key = ham.fnv1a(original)
     if key not in RECIPES:
         raise ValueError('Unsupported DPL shader %016x; expected one of %s' % (
             key, ', '.join('%016x' % k for k in RECIPES)))
     _, transform = RECIPES[key]
+    if key == KEY_LIGHT and not binocular:
+        transform = lambda ir: dpl_opt.optimize_lighting(ir, binocular=False)
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         container = ham.assemble(transform(ham.disassemble(original, work)), work)
@@ -328,11 +333,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--shaders', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--no-binocular', action='store_true',
+                        help='Build Stage 5 lighting with Level 1 lossless opts only (no eye 1->2 reuse)')
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     for key, (desc, _) in RECIPES.items():
         original = (args.shaders / ('%016x.dxil' % key)).read_bytes()
-        container = build(original)
+        container = build(original, binocular=not args.no_binocular)
         (args.out / ('%016x.dxil' % key)).write_bytes(container)
         print('Validated %016x (%s): %d -> %d bytes' % (key, desc, len(original), len(container)))
 

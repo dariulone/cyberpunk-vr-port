@@ -911,7 +911,7 @@ fn pause_time(on: bool) {
         shared_lock().time_paused = true;
     } else {
         if !ts.is_null() {
-            rt::call(&ts, "UnsetTimeDilation", &[A::Name(tag)]);
+            rt::call(&ts, "UnsetTimeDilation", &[A::Name(tag), A::Name(0)]);
         }
         if !god.is_null() {
             if let Some(id_val) = eid.as_ref() {

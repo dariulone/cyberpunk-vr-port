@@ -684,6 +684,10 @@ pub(super) fn install_all() {
     hooks.extend_from_slice(&super::aim_threat::HOOKS);
     hooks.extend_from_slice(&super::camera_assist_guard::HOOKS);
     hooks.extend_from_slice(&super::left_handed::HOOKS);
+    // Blade Protocol hooks must register before `melee::HOOKS` so `parry::on_modify_hit_data` sets `WasDeflected`
+    // before `melee::deflect_tutorial` inspects the hit.
+    hooks.extend_from_slice(&super::blade_protocol::HOOKS);
+    hooks.extend_from_slice(&super::blade_protocol::EXTRA_HOOKS);
     hooks.extend_from_slice(&super::melee::HOOKS);
     hooks.extend_from_slice(&super::blade::HOOKS);
     hooks.extend_from_slice(&super::melee_throw::HOOKS);
@@ -693,8 +697,6 @@ pub(super) fn install_all() {
     hooks.extend_from_slice(&super::wilson_range::HOOKS);
     hooks.extend_from_slice(&super::shooting_range::HOOKS);
     hooks.extend_from_slice(&super::vr_perks::HOOKS);
-    hooks.extend_from_slice(&super::blade_protocol::HOOKS);
-    hooks.extend_from_slice(&super::blade_protocol::EXTRA_HOOKS);
     // a deferred one (NightCoop wraps it later: coop_gate.rs) counts as placed; it goes in from coop_gate::tick
     let mut ok = hooks
         .iter()

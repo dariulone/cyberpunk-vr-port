@@ -1860,6 +1860,16 @@ const DEFAULT_OPEN: i32 = 1 << 5;
 /// ImGuiHoveredFlags_AllowWhenDisabled.
 const ALLOW_WHEN_DISABLED: i32 = 1 << 10;
 
+/// An eye tracker the port can read: OpenXR eye gaze enabled, the system supports it and it is bound (the eye-gaze
+/// status's own test for "unavailable" and "unbound").
+fn smart_link_eye_tracker() -> bool {
+    let s = cvr_xr::eye_gaze::snapshot();
+    s.extension_enabled
+        && s.instance_ready
+        && (s.system_supported || s.bound_any)
+        && !(s.system_supported && s.bound_checked && !s.bound_any)
+}
+
 fn eye_gaze_status_text(state: crate::eye_gaze::TrackingState) -> &'static core::ffi::CStr {
     match state {
         crate::eye_gaze::TrackingState::Active => c"Eye gaze: Active (OpenXR)",
@@ -1955,6 +1965,12 @@ fn draw_live_controls_foveated(
                 _ => ui::text_disabled(c"Preparing", &[]),
             }
         }
+        let mut geometry = i32::from(crate::virtual_geometry::lod::settings::setting());
+        if checkbox_int(c"Virtual geometry", &mut geometry) {
+            crate::virtual_geometry::lod::settings::set(geometry != 0);
+            changed = true;
+        }
+        ui::tooltip(c"Static meshes are drawn by the GPU's own lists: once for both eyes, thinned out where the difference is under half a pixel. Off: the game's own draws. Experimental.");
         let prev_fl_preset = fl.preset;
         if ui::combo_z(
             c"Foveated lighting",
@@ -3047,6 +3063,13 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         ui::tooltip(
             c"ON: opening grip while a knife or sword is buried deep leaves it sticking out of the enemy so you can re-grab and pull it out (auto-returns safely if too far).\nOFF: blades stay in hand until pulled free.",
         );
+        // greyed out without an eye tracker (the same test as the eye-gaze status: unavailable or unbound)
+        ui::begin_disabled(!smart_link_eye_tracker());
+        changed |= ui::combo(c"Smart guns follow", &mut st.xrSmartLinkEyes, &[c"Head", c"Eyes"]);
+        tooltip_allow_disabled(
+            c"Where a smart gun notices targets and draws its targeting frame in your vision.\nHead: where your head looks. Eyes: where your eyes look (eye tracking); back to the head while the tracker loses your eyes.\nEither way, only the barrel decides which target may lock.",
+        );
+        ui::end_disabled();
         changed |= checkbox_int(c"Reload highlight", &mut st.xrReloadGlow);
         ui::tooltip(c"On: highlights empty magazines, magwells, bolts and slides during physical reload.\nOff: no highlight; physical reload works the same.");
         changed |= slider_int_clamped(c"Scope lens stabilization", &mut st.scopeStabilize, 0, 100);
@@ -3059,6 +3082,114 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         ui::tooltip(
             c"Hold Y: opens the real-time VR wheel in front of you to pick weapons, arm cyberware, grenades or healing items.\nOff: uses the game's built-in slow-motion wheel.",
         );
+        // held data shards (cvr-ffi shard_hold.rs): the neck slot they are read at, and the buzz that guides the hand
+        changed |= ui::combo(c"Data shard neck slot", &mut st.xrShardNeckSide, &[c"Left ear (default)", c"Right ear", c"Either ear"]);
+        ui::tooltip(c"Take a data shard from its case or where it lies, and put it to this side of your neck to read it.");
+        let mut read_cm = st.xrShardReadRange * 100.0;
+        if ui::slider_float(c"Data shard read range", &mut read_cm, 5.0, 20.0, c"%.0f cm") {
+            st.xrShardReadRange = read_cm * 0.01;
+            changed = true;
+        }
+        ui::tooltip(c"How near the neck slot a held shard has to come to be read.");
+        changed |= checkbox_int(c"Data shard guidance buzz", &mut st.xrShardGuide);
+        ui::tooltip(c"A buzz that quickens as the hand holding a shard nears the neck slot.");
+        if st.xrShardGuide != 0 {
+            let mut guide_cm = st.xrShardGuideRange * 100.0;
+            if ui::slider_float(c"Data shard guidance range", &mut guide_cm, 10.0, 40.0, c"%.0f cm") {
+                st.xrShardGuideRange = guide_cm * 0.01;
+                changed = true;
+            }
+            ui::tooltip(c"How near the neck slot the buzz starts.");
+        }
+        // the VR shard reader (cvr-ffi menu_shard.rs): its place, its text, the fling that closes it
+        changed |= ui::combo(
+            c"Shard reader placement",
+            &mut st.xrShardPlace,
+            &[c"Follows lazily (default)", c"Always facing you", c"Stays where it opened"],
+        );
+        ui::tooltip(
+            c"Where a read shard's panel stays.\nFollows lazily: it keeps before your eyes as you walk, and turns once your head has turned the follow angle away.\nAlways facing you: it turns with your head at once.\nStays where it opened: it stays put and closes when you walk away.",
+        );
+        if st.xrShardPlace == 0 {
+            changed |= ui::slider_float(c"Shard reader follow angle", &mut st.xrShardFollowAngle, 10.0, 60.0, c"%.0f deg");
+            ui::tooltip(c"How far your head turns away before the panel turns to face you again.");
+        }
+        let mut shard_cm = st.xrShardDistance * 100.0;
+        if ui::slider_float(c"Shard reader distance", &mut shard_cm, 35.0, 80.0, c"%.0f cm") {
+            st.xrShardDistance = shard_cm * 0.01;
+            changed = true;
+        }
+        ui::tooltip(c"How far before your eyes the panel opens.");
+        let mut shard_drop_cm = st.xrShardDrop * 100.0;
+        if ui::slider_float(c"Shard reader height below the eyes", &mut shard_drop_cm, 0.0, 35.0, c"%.0f cm") {
+            st.xrShardDrop = shard_drop_cm * 0.01;
+            changed = true;
+        }
+        ui::tooltip(c"How far below your eyes the panel's centre sits.");
+        changed |= slider_int_clamped(c"Shard reader text size", &mut st.xrShardTextSize, 26, 44);
+        ui::tooltip(c"The size of a shard's text (the next shard you open).");
+        changed |= checkbox_int(c"Fling the shard reader to close", &mut st.xrShardFling);
+        ui::tooltip(c"A fast sideways swipe of a fingertip pressed on the panel flings it away and closes it.");
+        if st.xrShardFling != 0 {
+            changed |= ui::slider_float(c"Shard reader fling speed", &mut st.xrShardFlingSpeed, 0.6, 3.0, c"%.1f m/s");
+            ui::tooltip(c"How fast the fingertip must move sideways to fling. Higher: harder to fling by accident.");
+            let mut fling_cm = st.xrShardFlingDistance * 100.0;
+            if ui::slider_float(c"Shard reader fling distance", &mut fling_cm, 3.0, 15.0, c"%.0f cm") {
+                st.xrShardFlingDistance = fling_cm * 0.01;
+                changed = true;
+            }
+            ui::tooltip(c"How far the fingertip must move sideways from where it pressed to fling.");
+        }
+        ui::rec_section_end();
+    }
+
+    if ui::collapsing_header(c"BLADE PROTOCOL (MANTIS / KATANA / KNIFE)", 0) {
+        changed |= checkbox_int(c"Enable Blade Protocol", &mut st.bpEnabled);
+        ui::tooltip(c"Master switch for native Blade Protocol mechanics (Mantis deploy/climb/backflip, Hybrid blade, 3D parry/deflect, heat, blood, Chiburi, world scratching, solid PhysX blades).");
+        ui::begin_disabled(st.bpEnabled == 0);
+        changed |= checkbox_int(c"Solid PhysX blades", &mut st.bpPhysx);
+        tooltip_allow_disabled(c"Simulate physical blade collision against world geometry and enemies via native PhysX.");
+        changed |= checkbox_int(c"Wall stop fallback", &mut st.bpWallStop);
+        tooltip_allow_disabled(c"Stop blade penetration at walls when native PhysX walls are inactive or holding a katana/knife.");
+        changed |= checkbox_int(c"Hybrid free-arm Mantis Blade", &mut st.bpHybrid);
+        tooltip_allow_disabled(c"Deploy a Mantis Blade on your free arm while holding a firearm, katana, or knife.");
+        changed |= checkbox_int(c"Dynamic wrist-inertia blade flex", &mut st.bpDynamicBlades);
+        tooltip_allow_disabled(c"Subtle spring deflection of Mantis Blades with wrist swing velocity.");
+        if st.bpDynamicBlades != 0 {
+            changed |= slider_int_clamped(c"Blade flex amplitude", &mut st.bpBladeAmplitude, 0, 100);
+            changed |= slider_int_clamped(c"Blade flex response", &mut st.bpBladeResponse, 0, 100);
+        }
+        changed |= slider_int_clamped(c"Mantis open sensitivity", &mut st.bpOpenSensitivity, 0, 100);
+        changed |= slider_int_clamped(c"Mantis close sensitivity", &mut st.bpCloseSensitivity, 0, 100);
+        changed |= checkbox_int(c"Wall climbing & sliding", &mut st.bpClimb);
+        tooltip_allow_disabled(c"Anchor deployed Mantis Blades into walls to climb, wall-run, mantle ledges, and slide.");
+        if st.bpClimb != 0 {
+            changed |= slider_int_clamped(c"Wall slide speed", &mut st.bpClimbSlideSpeed, 25, 100);
+            changed |= checkbox_int(c"Wall jump 360 backflip", &mut st.bpClimbBackflip);
+        }
+        changed |= checkbox_int(c"Aerial dive strike", &mut st.bpAirDive);
+        changed |= checkbox_int(c"Charged ground leap / dash", &mut st.bpChargedLeap);
+        changed |= checkbox_int(c"3D melee parry & cross-guard", &mut st.bpParry);
+        if st.bpParry != 0 {
+            changed |= checkbox_int(c"Parry consumes stamina", &mut st.bpParryStamina);
+        }
+        changed |= checkbox_int(c"3D bullet deflection", &mut st.bpBulletDeflect);
+        if st.bpBulletDeflect != 0 {
+            changed |= ui::combo(
+                c"Bullet reflect aim mode",
+                &mut st.bpBulletAimMode,
+                &[c"Hybrid (angle + shooter assist)", c"Pure blade angle", c"Auto return to shooter"],
+            );
+            changed |= checkbox_int(c"Require Lead & Steel perk for bullets", &mut st.bpBulletRequirePerk);
+        }
+        changed |= checkbox_int(c"Surface scratching & destructibles", &mut st.bpSurfaceScratch);
+        changed |= checkbox_int(c"Blade friction heat & thermal burn", &mut st.bpHeat);
+        changed |= checkbox_int(c"Arterial blood, Chiburi & cloth wipe", &mut st.bpBlood);
+        changed |= checkbox_int(c"Post-mortem corpse dismemberment", &mut st.bpCorpseDismember);
+        changed |= checkbox_int(c"Finisher physical resistance", &mut st.bpFinisherResistance);
+        changed |= checkbox_int(c"Free-drop katana / knife in grip-hold mode", &mut st.bpDropKatana);
+        tooltip_allow_disabled(c"When 'Hold the gun by the grip' is ON, releasing grip drops/balances katanas and knives physically.");
+        ui::end_disabled();
         ui::rec_section_end();
     }
 

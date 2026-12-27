@@ -306,7 +306,7 @@ pub static mut CyberpunkVR_GpuTimelineCalib: [u64; 8] = [0; 8];
 /// call came in, QPC when the original returned, GPU timestamp before the lists, GPU timestamp after them.
 /// Kinds 3 (queue Signal) and 4 (queue Wait): queue pointer, QPC, fence pointer, fence value, 0.
 #[no_mangle]
-pub static mut CyberpunkVR_GpuTimelineRecords: [u64; 98304] = [0; 98304];
+pub static mut CyberpunkVR_GpuTimelineRecords: [u64; 65536 * 6] = [0; 65536 * 6];
 
 // ---- src/Render/GpuStageProfile.cpp
 

@@ -13,6 +13,9 @@ pub static CyberpunkVR_EngineSinglePassRevalidate: AtomicU32 = AtomicU32::new(90
 /// Frames a stage stays recorded twice after a difference.
 #[no_mangle]
 pub static CyberpunkVR_EngineSinglePassBanFrames: AtomicU32 = AtomicU32::new(1800);
+/// A fault on purpose: the next pair of records of this stage (its number and 1) is taken for one that differs, once.
+#[no_mangle]
+pub static CyberpunkVR_EngineSinglePassFault: AtomicU32 = AtomicU32::new(0);
 /// [0] chunks broadcast, [1] chunks learned (recorded twice), [2] right switches swallowed, [3] right records
 /// skipped, [4] right camera tables made, [5] heap changes under them, [6] broadcast draws as one view-instanced draw,
 /// [7] broadcast draws sent twice, [8] hazards in a broadcast (dispatch, indirect, clear: the stage banned), [9] stage
@@ -123,10 +126,32 @@ struct Stage {
 }
 static STAGE_TABLE: [Stage; STAGES] = [const { Stage { seen: AtomicU64::new(u64::MAX), clean: AtomicU32::new(0), banned_until: AtomicU64::new(0) } }; STAGES];
 
+/// The next one of these frames that is passed over, and how many in a row were.
+static POSTPONED: AtomicU64 = AtomicU64::new(u64::MAX);
+static POSTPONED_TIMES: AtomicU32 = AtomicU32::new(0);
+/// One in so many comes nevertheless.
+const POSTPONED_MOST: u32 = 20;
 /// A frame on which every chunk is recorded twice and its pairs checked.
 pub fn revalidation(now: u64) -> bool {
     let every = CyberpunkVR_EngineSinglePassRevalidate.load(Relaxed) as u64;
-    every != 0 && now % every == 0
+    every != 0 && now % every == 0 && POSTPONED.load(Relaxed) != now
+}
+/// In frame `now` something is drawn that such a frame would show otherwise (virtual_geometry/groups/giant.rs): the next one is
+/// passed over, said well before it begins, for all of its threads to see the same.
+pub fn postpone(now: u64) {
+    let every = CyberpunkVR_EngineSinglePassRevalidate.load(Relaxed) as u64;
+    if every < 8 {
+        return;
+    }
+    let next = (now / every + 1) * every;
+    let was = POSTPONED.load(Relaxed);
+    if was == next || next - now < 4 {
+        return;
+    }
+    let times = if was.wrapping_add(every) == next { POSTPONED_TIMES.load(Relaxed) + 1 } else { 1 };
+    if times <= POSTPONED_MOST && POSTPONED.compare_exchange(was, next, Relaxed, Relaxed).is_ok() {
+        POSTPONED_TIMES.store(times, Relaxed);
+    }
 }
 /// Whether the stage's chunks are recorded once on this frame (its state published either way).
 pub fn eligible(stage: u32, now: u64) -> bool {
@@ -147,6 +172,7 @@ pub fn banned(stage: u32, now: u64) -> bool {
 /// A learned chunk of the stage ended clean or not; returns true when this difference started a ban.
 pub fn learned(stage: u32, now: u64, clean: bool) -> bool {
     let Some(s) = STAGE_TABLE.get(stage as usize) else { return false };
+    let clean = clean && CyberpunkVR_EngineSinglePassFault.compare_exchange(stage + 1, 0, Relaxed, Relaxed).is_err();
     if !clean {
         let until = now + CyberpunkVR_EngineSinglePassBanFrames.load(Relaxed) as u64;
         let started = s.banned_until.swap(until, Relaxed) <= now;
@@ -263,7 +289,23 @@ mod tests {
         CyberpunkVR_EngineSinglePassRevalidate.store(9, Relaxed);
         assert!(!eligible(stage, 18));
         assert!(eligible(stage, 19));
+        // passed over while somebody asks for that in time, but not for ever
+        postpone(24);
+        assert!(revalidation(27), "too late for it");
+        let mut came = Vec::new();
+        for now in 28..28 + 9 * 60 {
+            if revalidation(now) {
+                came.push(now);
+            }
+            postpone(now);
+        }
+        assert_eq!(came, [36 + 9 * 20, 36 + 9 * 41], "one in twenty-one");
         CyberpunkVR_EngineSinglePassRevalidate.store(0, Relaxed);
+        // a pair of its own is spoilt on purpose, once
+        CyberpunkVR_EngineSinglePassFault.store(stage + 1, Relaxed);
+        assert!(!learned(stage + 1, 20, true) && eligible(stage, 20));
+        assert!(learned(stage, 20, true) && banned(stage, 21));
+        assert!(!learned(stage, 40, true) && !banned(stage, 40), "once");
     }
     #[test]
     fn draw_count_batching_flushes_at_64_and_on_flush_counts() {

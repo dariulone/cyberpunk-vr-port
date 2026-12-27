@@ -141,6 +141,20 @@ fn shard_read(call: &mut Call) {
         call.set_result_bool(true);
     }
 }
+/// ShardCollectedInventoryCallback.OnItemQuantityChanged(item, diff, total, flaggedAsSilent): a data shard read at the
+/// neck slot (shard_hold.rs) skips the game's "new shard, press to read" notification -- it is being read already; any
+/// other shard collected keeps it.
+fn shard_collected(call: &mut Call) {
+    let Some((p, ty)) = call.arg(0) else { return };
+    if ty.size() < 8 || p.is_null() {
+        return;
+    }
+    // SAFETY: an ItemID, its TweakDBID first.
+    let tdb = unsafe { *(p as *const u64) };
+    if super::shard_hold::quiet_collected(tdb) {
+        call.skip();
+    }
+}
 /// GalleryMenuGameController.OnScreenshotsForLoadReady for the switcher's own listener: the gallery's photos (the
 /// listener is a bare controller: the original would read its missing widgets).
 fn frame_shots(call: &mut Call) {
@@ -444,6 +458,7 @@ pub(super) fn install_all() {
         ("LoadGameMenuGameController", "OnSavesForLoadReady", Kind::Override, saves_ready),
         ("PopupsManager", "OnFrameSwitcherEvent", Kind::Override, frame_switcher),
         ("PopupsManager", "OnShardRead", Kind::Override, shard_read),
+        ("ShardCollectedInventoryCallback", "OnItemQuantityChanged", Kind::Override, shard_collected),
         ("PhoneHotkeyController", "UpdateData", Kind::After, phone_badge),
         ("MenuScenario_Wardrobe", "OnEnterScenario", Kind::Override, open_wardrobe),
         ("LevelUpNotification", "SetNotificationData", Kind::After, level_up_banner),

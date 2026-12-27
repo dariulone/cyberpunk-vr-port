@@ -159,15 +159,15 @@ pub fn constants_with_gaze(
 
 /// The engine's rate state per tile as the shader combines it: each axis' log2 the coarser of the two.
 /// Whether MAIN's rate image is computed under engine stereo (frame_graph.rs keeps feature 87 for it): for fixed VRS,
-/// the adaptive cutoff, or foveated lighting VRS while the hidden area is active. The hidden area alone does not keep
-/// it -- ComputeShadingRateImage cost more on RDNA 3 than the coarse hidden tiles saved, and the side-by-side shader
-/// patches skip those pixels without it.
-pub fn rate_image_used(vrs_mode: i32, adaptive_cutoff: f32, hidden: bool, lights_mode: u32) -> bool {
-    vrs_mode != 0 || adaptive_cutoff > 0.0 || (lights_mode != 0 && hidden)
+/// the adaptive cutoff, foveated lighting VRS while the hidden area is active, or hidden-area-only VRS when engine
+/// shading-rate compute skipping is active (`skip_compute` replaces the 0.265 ms ComputeShadingRateImage with our
+/// ~0.01 ms RATE_FOVEATION_CS overwrite: 1x1 everywhere visible, 4x4/2x2 strictly in invisible lens-mask corners).
+pub fn rate_image_used(vrs_mode: i32, adaptive_cutoff: f32, hidden: bool, lights_mode: u32, skip_compute: bool) -> bool {
+    vrs_mode != 0 || adaptive_cutoff > 0.0 || (hidden && (lights_mode != 0 || skip_compute))
 }
 /// Whether this pass writes into the image: the image is computed, and there is something to coarsen.
-pub fn pass_wanted(vrs_mode: i32, adaptive_cutoff: f32, hidden: bool, lights_mode: u32) -> bool {
-    rate_image_used(vrs_mode, adaptive_cutoff, hidden, lights_mode) && (vrs_mode != 0 || hidden)
+pub fn pass_wanted(vrs_mode: i32, adaptive_cutoff: f32, hidden: bool, lights_mode: u32, skip_compute: bool) -> bool {
+    rate_image_used(vrs_mode, adaptive_cutoff, hidden, lights_mode, skip_compute) && (vrs_mode != 0 || hidden)
 }
 pub fn combine(engine: u8, level: u32) -> u8 {
     let (x, y) = ((engine >> 2) as u32, (engine & 3) as u32);
@@ -575,6 +575,10 @@ pub fn lights_mode() -> u32 {
     STUB_LIGHTS_MODE.load(core::sync::atomic::Ordering::Relaxed)
 }
 #[cfg(not(feature = "rust-build"))]
+pub fn hidden_skip_compute_active() -> bool {
+    false
+}
+#[cfg(not(feature = "rust-build"))]
 pub fn shutdown() {}
 
 #[cfg(feature = "rust-build")]
@@ -611,6 +615,14 @@ mod frame {
     }
     pub fn lights_mode() -> u32 {
         CyberpunkVR_RateFoveationLights.load(Relaxed)
+    }
+    /// Whether `RATE_FOVEATION_CS` can skip the engine's shading-rate compute dispatches so hidden-area-only VRS
+    /// (`xr_vrs=0`, `xr_hidden_area!=0`) stays net-positive without paying for `ComputeShadingRateImage`.
+    pub fn hidden_skip_compute_active() -> bool {
+        CyberpunkVR_RateFoveation.load(Relaxed) != 0
+            && CyberpunkVR_RateFoveationSkipCompute.load(Relaxed) != 0
+            && cvr_gpu::dxil::hlsl_for(cvr_gpu::dxil::RATE_FOVEATION_CS)
+            && PASS_STATE.load(Acquire) <= 1
     }
     /// Live switch: 1 skips the engine's FidelityFX ComputeShadingRateImage / PrepareShadingRateImage dispatches when
     /// `xr_vrs_adaptive_cutoff == 0` and overwrites every tile directly in `RATE_FOVEATION_CS`.
@@ -1462,7 +1474,7 @@ mod frame {
         let menu = unsafe { GetMenuMode() } != 0 && !crate::menu_lobby::cvr_menu_lobby_world_shown();
         let wanted = CyberpunkVR_RateFoveation.load(Relaxed) != 0
             && crate::engine_stereo::enabled()
-            && pass_wanted(vrs_mode, crate::engine_vrs::cutoff(), hidden, lights_mode())
+            && pass_wanted(vrs_mode, crate::engine_vrs::cutoff(), hidden, lights_mode(), hidden_skip_compute_active())
             && !menu;
         WANTED.store(wanted, Release);
         if !wanted {
@@ -2100,17 +2112,21 @@ mod tests {
 
     #[test]
     fn the_hidden_area_alone_keeps_no_rate_image() {
-        // xr_vrs=0, no adaptive cutoff, no lights VRS: no image and no pass, whatever xr_hidden_area says
-        assert!(!rate_image_used(0, 0.0, true, 0) && !rate_image_used(0, f32::NAN, true, 0) && !rate_image_used(0, -1.0, true, 0));
-        assert!(!pass_wanted(0, 0.0, true, 0) && !pass_wanted(0, 0.0, false, 0));
+        // xr_vrs=0, no adaptive cutoff, no lights VRS, skip_compute=false: no image and no pass, whatever xr_hidden_area says
+        assert!(!rate_image_used(0, 0.0, true, 0, false) && !rate_image_used(0, f32::NAN, true, 0, false) && !rate_image_used(0, -1.0, true, 0, false));
+        assert!(!pass_wanted(0, 0.0, true, 0, false) && !pass_wanted(0, 0.0, false, 0, false));
+        // skip_compute=true with hidden area on: keeps the rate image for lossless 1x1-visible / 4x4-hidden VRS
+        // without paying ComputeShadingRateImage; with hidden area off, still drops the rate image.
+        assert!(rate_image_used(0, 0.0, true, 0, true) && pass_wanted(0, 0.0, true, 0, true));
+        assert!(!rate_image_used(0, 0.0, false, 0, true) && !pass_wanted(0, 0.0, false, 0, true));
         // fixed VRS: the image and the pass, hidden tiles included
-        assert!(rate_image_used(1, 0.0, true, 0) && pass_wanted(1, 0.0, true, 0) && pass_wanted(2, 0.0, false, 0));
+        assert!(rate_image_used(1, 0.0, true, 0, false) && pass_wanted(1, 0.0, true, 0, false) && pass_wanted(2, 0.0, false, 0, false));
         // the adaptive cutoff computes the image anyway: the hidden tiles go into it, nothing else
-        assert!(rate_image_used(0, 0.1, true, 0) && pass_wanted(0, 0.1, true, 0) && !pass_wanted(0, 0.1, false, 0));
+        assert!(rate_image_used(0, 0.1, true, 0, false) && pass_wanted(0, 0.1, true, 0, false) && !pass_wanted(0, 0.1, false, 0, false));
         // lights VRS with hidden area on: keeps the rate image so RenderLightsIntegrate gets hidden/adaptive VRS;
         // without hidden area or fixed VRS, constants() would return None anyway so the image stays dropped.
-        assert!(rate_image_used(0, 0.0, true, 1) && pass_wanted(0, 0.0, true, 1));
-        assert!(!rate_image_used(0, 0.0, false, 1) && !pass_wanted(0, 0.0, false, 1));
+        assert!(rate_image_used(0, 0.0, true, 1, false) && pass_wanted(0, 0.0, true, 1, false));
+        assert!(!rate_image_used(0, 0.0, false, 1, false) && !pass_wanted(0, 0.0, false, 1, false));
     }
 
     fn quest3_left() -> (Fov, Fov) {

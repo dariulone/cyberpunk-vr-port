@@ -17,13 +17,20 @@
 //! (with added police revive guard, combo voice mute & BreachExplosion protection), and `vr_healing.rs`.
 
 pub mod balance;
+pub mod blade_push;
+pub mod body_lean;
+pub mod combat_guards;
 pub mod deploy;
 pub mod effects;
 pub mod hybrid;
+pub mod impact;
 pub mod katana;
 pub mod parry;
+pub mod planted_blade;
 pub mod posture;
+pub mod surface_stab;
 pub mod traversal;
+pub mod wall_struggle;
 
 use crate::mechanics::lobby_rtti::{self as rt, Val, A};
 use crate::mechanics::menu_rt as r;
@@ -61,7 +68,9 @@ pub struct Config {
     pub climb_slide_speed: AtomicI32,
     pub climb_backflip: AtomicBool,
     pub air_dive_enabled: AtomicBool,
+    pub charged_leap: AtomicBool,
     pub parry_enabled: AtomicBool,
+    pub parry_stamina_enabled: AtomicBool,
     pub bullet_deflect_enabled: AtomicBool,
     pub bullet_aim_mode: AtomicI32, // 0=Hybrid, 1=PureAngle, 2=AutoToShooter
     pub bullet_require_perk: AtomicBool,
@@ -70,6 +79,9 @@ pub struct Config {
     pub blood_enabled: AtomicBool,
     pub corpse_dismember_enabled: AtomicBool,
     pub finisher_resistance: AtomicBool,
+    pub physx_enabled: AtomicBool,
+    pub wall_stop: AtomicBool,
+    pub drop_katana: AtomicBool,
 }
 
 impl Config {
@@ -86,7 +98,9 @@ impl Config {
             climb_slide_speed: AtomicI32::new(55),
             climb_backflip: AtomicBool::new(true),
             air_dive_enabled: AtomicBool::new(true),
+            charged_leap: AtomicBool::new(true),
             parry_enabled: AtomicBool::new(true),
+            parry_stamina_enabled: AtomicBool::new(true),
             bullet_deflect_enabled: AtomicBool::new(true),
             bullet_aim_mode: AtomicI32::new(0),
             bullet_require_perk: AtomicBool::new(false),
@@ -95,11 +109,53 @@ impl Config {
             blood_enabled: AtomicBool::new(true),
             corpse_dismember_enabled: AtomicBool::new(true),
             finisher_resistance: AtomicBool::new(true),
+            physx_enabled: AtomicBool::new(true),
+            wall_stop: AtomicBool::new(true),
+            drop_katana: AtomicBool::new(true),
         }
     }
 }
 
 pub static CFG: Config = Config::defaults();
+static LAST_LC_BP_ENABLED: AtomicI32 = AtomicI32::new(-1);
+
+fn sync_cfg_from_live_controls() {
+    if cvr_settings::live_controls_block::block().is_null() {
+        return;
+    }
+    let lc_en = i32::from(cvr_settings::lc!(bpEnabled) != 0);
+    let prev_en = LAST_LC_BP_ENABLED.swap(lc_en, Ordering::Relaxed);
+    if prev_en != lc_en {
+        CFG.enabled.store(lc_en != 0, Ordering::Relaxed);
+        if prev_en == 1 && lc_en == 0 {
+            detach();
+        }
+    }
+    CFG.physx_enabled.store(cvr_settings::lc!(bpPhysx) != 0, Ordering::Relaxed);
+    CFG.wall_stop.store(cvr_settings::lc!(bpWallStop) != 0, Ordering::Relaxed);
+    CFG.hybrid_enabled.store(cvr_settings::lc!(bpHybrid) != 0, Ordering::Relaxed);
+    CFG.dynamic_blades.store(cvr_settings::lc!(bpDynamicBlades) != 0, Ordering::Relaxed);
+    CFG.blade_amplitude.store(cvr_settings::lc!(bpBladeAmplitude).clamp(0, 100), Ordering::Relaxed);
+    CFG.blade_response.store(cvr_settings::lc!(bpBladeResponse).clamp(0, 100), Ordering::Relaxed);
+    CFG.open_sensitivity.store(cvr_settings::lc!(bpOpenSensitivity).clamp(0, 100), Ordering::Relaxed);
+    CFG.close_sensitivity.store(cvr_settings::lc!(bpCloseSensitivity).clamp(0, 100), Ordering::Relaxed);
+    CFG.climb_enabled.store(cvr_settings::lc!(bpClimb) != 0, Ordering::Relaxed);
+    CFG.climb_slide_speed.store(cvr_settings::lc!(bpClimbSlideSpeed).clamp(25, 100), Ordering::Relaxed);
+    CFG.climb_backflip.store(cvr_settings::lc!(bpClimbBackflip) != 0, Ordering::Relaxed);
+    CFG.air_dive_enabled.store(cvr_settings::lc!(bpAirDive) != 0, Ordering::Relaxed);
+    CFG.charged_leap.store(cvr_settings::lc!(bpChargedLeap) != 0, Ordering::Relaxed);
+    CFG.parry_enabled.store(cvr_settings::lc!(bpParry) != 0, Ordering::Relaxed);
+    CFG.parry_stamina_enabled.store(cvr_settings::lc!(bpParryStamina) != 0, Ordering::Relaxed);
+    CFG.bullet_deflect_enabled.store(cvr_settings::lc!(bpBulletDeflect) != 0, Ordering::Relaxed);
+    CFG.bullet_aim_mode.store(cvr_settings::lc!(bpBulletAimMode).clamp(0, 2), Ordering::Relaxed);
+    CFG.bullet_require_perk.store(cvr_settings::lc!(bpBulletRequirePerk) != 0, Ordering::Relaxed);
+    CFG.surface_scratch_enabled.store(cvr_settings::lc!(bpSurfaceScratch) != 0, Ordering::Relaxed);
+    CFG.heat_enabled.store(cvr_settings::lc!(bpHeat) != 0, Ordering::Relaxed);
+    CFG.blood_enabled.store(cvr_settings::lc!(bpBlood) != 0, Ordering::Relaxed);
+    CFG.corpse_dismember_enabled.store(cvr_settings::lc!(bpCorpseDismember) != 0, Ordering::Relaxed);
+    CFG.finisher_resistance.store(cvr_settings::lc!(bpFinisherResistance) != 0, Ordering::Relaxed);
+    CFG.drop_katana.store(cvr_settings::lc!(bpDropKatana) != 0, Ordering::Relaxed);
+}
 
 // ------------------------------------------------------------------ Shared Geometry & Math
 
@@ -196,8 +252,8 @@ pub fn qrot(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     v3_add(v3_add(v, v3_mul(t, q[3])), cross3(u, t))
 }
 
-/// Ericson §5.1.9 exact closest distance and points between 3D segments `[p1, q1]` and `[p2, q2]`.
-pub fn closest_segments(p1: [f32; 3], q1: [f32; 3], p2: [f32; 3], q2: [f32; 3]) -> (f32, [f32; 3], [f32; 3]) {
+/// Ericson §5.1.9 exact closest distance, points, and normalized segment parameters `(s, t)` in `[0, 1]`.
+pub fn closest_segments_st(p1: [f32; 3], q1: [f32; 3], p2: [f32; 3], q2: [f32; 3]) -> (f32, [f32; 3], [f32; 3], f32, f32) {
     let d1 = sub3(q1, p1);
     let d2 = sub3(q2, p2);
     let r = sub3(p1, p2);
@@ -206,7 +262,7 @@ pub fn closest_segments(p1: [f32; 3], q1: [f32; 3], p2: [f32; 3], q2: [f32; 3]) 
     let f = dot3(d2, r);
     let (mut s, mut t) = (0.0f32, 0.0f32);
     if a <= 1e-6 && e <= 1e-6 {
-        return (len3(sub3(p1, p2)), p1, p2);
+        return (len3(sub3(p1, p2)), p1, p2, 0.0, 0.0);
     }
     if a <= 1e-6 {
         t = (f / e).clamp(0.0, 1.0);
@@ -232,7 +288,13 @@ pub fn closest_segments(p1: [f32; 3], q1: [f32; 3], p2: [f32; 3], q2: [f32; 3]) 
     }
     let c1 = v3_add(p1, v3_mul(d1, s));
     let c2 = v3_add(p2, v3_mul(d2, t));
-    (len3(sub3(c1, c2)), c1, c2)
+    (len3(sub3(c1, c2)), c1, c2, s, t)
+}
+
+/// Ericson §5.1.9 exact closest distance and points between 3D segments `[p1, q1]` and `[p2, q2]`.
+pub fn closest_segments(p1: [f32; 3], q1: [f32; 3], p2: [f32; 3], q2: [f32; 3]) -> (f32, [f32; 3], [f32; 3]) {
+    let (d, c1, c2, _, _) = closest_segments_st(p1, q1, p2, q2);
+    (d, c1, c2)
 }
 
 /// Orthonormal quaternion aligning +Y to `dir` and +Z to `up` (matching REDengine decal projection).
@@ -323,16 +385,38 @@ pub fn set_obj_f32(obj: &Handle, field: &str, val: f32) {
     }
 }
 
+fn depot_has_hash(hash: u64) -> bool {
+    static CACHE: Mutex<Option<std::collections::HashMap<u64, bool>>> = Mutex::new(None);
+    if hash == 0 {
+        return false;
+    }
+    if let Ok(g) = CACHE.lock() {
+        if let Some(hit) = g.as_ref().and_then(|m| m.get(&hash).copied()) {
+            return hit;
+        }
+    }
+    // SAFETY: read-only depot presence check (mounted archives are static after boot).
+    let exists = unsafe {
+        let depot = crate::archive_ext::rt_depot_get();
+        !depot.is_null() && crate::archive_ext::rt_depot_exists(depot, hash)
+    };
+    if let Ok(mut g) = CACHE.lock() {
+        let map = g.get_or_insert_with(std::collections::HashMap::new);
+        if map.len() < 512 {
+            map.insert(hash, exists);
+        }
+    }
+    exists
+}
+
 pub fn depot_has(path: &str) -> bool {
-    // SAFETY: read-only depot presence check.
-    unsafe { crate::archive_ext::rt_depot_exists(crate::archive_ext::rt_depot_get(), resource_path(path)) }
+    depot_has_hash(resource_path(path))
 }
 
 /// Spawn any `.effect` via `FxSystem.SpawnEffect` using a stack-allocated `gameFxResource` hash.
 pub fn spawn_fx_oriented(path: &str, pos: [f32; 3], dir: [f32; 3], up: [f32; 3]) -> Option<Handle> {
     let hash = resource_path(path);
-    // SAFETY: check depot before asking FxSystem so missing optional assets fail silently.
-    if unsafe { !crate::archive_ext::rt_depot_exists(crate::archive_ext::rt_depot_get(), hash) } {
+    if !depot_has_hash(hash) {
         return None;
     }
     let fx_sys = crate::mechanics::game_system("GetFxSystem");
@@ -341,6 +425,26 @@ pub fn spawn_fx_oriented(path: &str, pos: [f32; 3], dir: [f32; 3], up: [f32; 3])
     }
     let fx_res: [u64; 1] = [hash];
     let q = quat_from_dir_up(dir, up);
+    let xf = crate::mechanics::reload_core::world_bytes(
+        [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
+        [f64::from(q[0]), f64::from(q[1]), f64::from(q[2]), f64::from(q[3])],
+    );
+    let h = rt::call(&fx_sys, "SpawnEffect", &[A::P(fx_res.as_ptr().cast()), A::P(xf.as_ptr().cast())])
+        .map(|o| Val::of(&o).handle())
+        .unwrap_or_else(Handle::null);
+    (!h.is_null()).then_some(h)
+}
+
+pub fn spawn_fx_quat(path: &str, pos: [f32; 3], q: [f32; 4]) -> Option<Handle> {
+    let hash = resource_path(path);
+    if !depot_has_hash(hash) {
+        return None;
+    }
+    let fx_sys = crate::mechanics::game_system("GetFxSystem");
+    if fx_sys.is_null() {
+        return None;
+    }
+    let fx_res: [u64; 1] = [hash];
     let xf = crate::mechanics::reload_core::world_bytes(
         [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
         [f64::from(q[0]), f64::from(q[1]), f64::from(q[2]), f64::from(q[3])],
@@ -614,6 +718,48 @@ pub fn ed_set_fx_package(shared: *const core::ffi::c_void, defs: &Handle, weapon
     }
 }
 
+/// Safely read `attack.GetStatModList(out statMods)` using the RTTI method's own parameter type
+/// (`array:handle:gameStatModifierData_Deprecated`) and `Value::Out`.
+pub(super) fn get_attack_stat_mod_list(attack: &Handle) -> Option<crate::script_call::Owned> {
+    rt::call_outs(attack, "GetStatModList", &[], 1)
+        .and_then(|(_, mut outs)| outs.pop())
+}
+
+/// Disambiguate `StatusEffectHelper.ApplyStatusEffect(target, statusEffectID, instigatorEntityID)` so
+/// `entEntityID` can never accidentally bind to the `(GameObject, TweakDBID, TweakDBID)` overload.
+pub fn apply_status_effect_with_instigator(target: &Handle, status_id: u64, instigator_eid: u64) {
+    if target.is_null() || status_id == 0 {
+        return;
+    }
+    if instigator_eid != 0 {
+        if let Some(f) = crate::script_call::static_overloads("StatusEffectHelper", "ApplyStatusEffect")
+            .into_iter()
+            .find(|f| {
+                let ps = f.params.as_slice();
+                ps.len() >= 3
+                    && unsafe { ps[2].as_ref().and_then(|p| p.ty.as_ref()) }
+                        .is_some_and(|t| t.name().text() == "entEntityID")
+            })
+        {
+            let tid_val = status_id;
+            let eid_val = [instigator_eid, 0u64];
+            let _ = unsafe {
+                crate::script_call::invoke_void(
+                    core::ptr::null_mut(),
+                    f,
+                    &[
+                        crate::script_call::Value::Handle(target),
+                        crate::script_call::Value::Ptr((&tid_val as *const u64).cast()),
+                        crate::script_call::Value::Ptr(eid_val.as_ptr().cast()),
+                    ],
+                )
+            };
+            return;
+        }
+    }
+    rt::static_call("StatusEffectHelper", "ApplyStatusEffect", &[A::H(target), A::Name(status_id)]);
+}
+
 // ------------------------------------------------------------------ Finisher Guards (Police Revive, Voice Mute, Breach Guard)
 
 #[derive(Default)]
@@ -630,13 +776,19 @@ pub fn register_finisher_execution(tid: u64, active: bool) {
         return;
     }
     let now = crate::mechanics::melee::real_time();
-    let mut g = FIN_GUARDS.lock().unwrap_or_else(|e| e.into_inner());
-    let fg = g.get_or_insert_with(FinisherGuards::default);
+    {
+        let mut g = FIN_GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+        let fg = g.get_or_insert_with(FinisherGuards::default);
+        if active {
+            fg.exec_guarded.insert(tid, now + 5.5);
+            fg.police_finish.insert(tid, now + 45.0);
+        } else {
+            fg.exec_guarded.remove(&tid);
+        }
+    }
+    combat_guards::set_combo_voice_by_tid(tid, active);
     if active {
-        fg.exec_guarded.insert(tid, now + 5.5);
-        fg.police_finish.insert(tid, now + 45.0);
-    } else {
-        fg.exec_guarded.remove(&tid);
+        combat_guards::keep_body_by_tid(tid);
     }
 }
 
@@ -731,12 +883,12 @@ fn on_melee_hit_event(call: &mut Call) {
 /// `GameObject.PlayVoiceOver` (Static Override): mute chatter on NPCs inside an active finisher execution combo.
 fn on_play_vo(call: &mut Call) {
     let target = call.arg_handle(0);
-    if !target.is_null()
-        && r::is_a(&target, "NPCPuppet")
-        && is_combo_guarded(crate::mechanics::melee::entity_id(&target), crate::mechanics::melee::real_time())
-    {
-        call.skip();
-        return;
+    if !target.is_null() && r::is_a(&target, "NPCPuppet") {
+        let tid = crate::mechanics::melee::entity_id(&target);
+        if is_combo_guarded(tid, crate::mechanics::melee::real_time()) || combat_guards::is_voice_held(tid) {
+            call.skip();
+            return;
+        }
     }
     call.original();
 }
@@ -785,11 +937,16 @@ pub fn filter_process_pipeline(hit: &Handle, attack: &Handle) -> bool {
     false
 }
 
-/// Called by `vr_healing.rs::left_hand_free()`: prevent grabbing an inhaler into an open left Hybrid
-/// blade or while wall-climbing with the left hand!
+/// Called by `vr_healing.rs::hand_free()`: prevent grabbing an inhaler into an open Hybrid blade or while
+/// wall-climbing with the healing hand (`side`: 0 left, 1 right -- the right in left-handed mode)!
 #[inline]
-pub fn left_blade_blocks_heal() -> bool {
-    CFG.enabled.load(Ordering::Relaxed) && (hybrid::left_hybrid_open() || traversal::left_climbing())
+pub fn blade_blocks_heal(side: usize) -> bool {
+    CFG.enabled.load(Ordering::Relaxed)
+        && if side == 1 {
+            hybrid::right_hybrid_open() || traversal::right_climbing()
+        } else {
+            hybrid::left_hybrid_open() || traversal::left_climbing()
+        }
 }
 
 /// Called by `weapon_combat.rs`: deployment fraction `0.0..1.0` for native Mantis hand (1.0 when disabled).
@@ -855,7 +1012,7 @@ pub fn hybrid_blade_segment(side: usize) -> Option<([f32; 3], [f32; 3], [f32; 3]
 // ------------------------------------------------------------------ Built-In QPC Profiler
 
 const PERF_RING: usize = 256;
-const PERF_STAGES: usize = 6; // deploy, hybrid, raycast, traversal, parry+effects, total
+const PERF_STAGES: usize = 8; // deploy, hybrid, raycast, traversal, parry+effects, physx, lean+wall, total
 
 struct PerfStats {
     ring: [[u32; PERF_STAGES]; PERF_RING],
@@ -895,6 +1052,19 @@ impl PerfStats {
                 self.max_ns[i] = ns[i];
             }
         }
+        if ns[PERF_STAGES - 1] >= 3_000_000 {
+            cvr_host::log!(
+                "[bp-perf] spike total={:.1}us (deploy={:.1} hybrid={:.1} ray={:.1} trav={:.1} fx={:.1} physx={:.1} lean={:.1})\n",
+                ns[7] as f64 / 1000.0,
+                ns[0] as f64 / 1000.0,
+                ns[1] as f64 / 1000.0,
+                ns[2] as f64 / 1000.0,
+                ns[3] as f64 / 1000.0,
+                ns[4] as f64 / 1000.0,
+                ns[5] as f64 / 1000.0,
+                ns[6] as f64 / 1000.0,
+            );
+        }
         if ns[PERF_STAGES - 1] >= 500_000 {
             self.over_500us += 1;
         }
@@ -912,7 +1082,7 @@ impl PerfStats {
         let avg = (self.sum_ns[PERF_STAGES - 1] as f64 / self.frames as f64) / 1000.0;
         let max = self.max_ns[PERF_STAGES - 1] as f64 / 1000.0;
         format!(
-            "frames={} avg={avg:.1}us p50={p50:.1}us p99={p99:.1}us max={max:.1}us >500us={} (deploy={:.1}us hybrid={:.1}us ray={:.1}us trav={:.1}us fx={:.1}us)",
+            "frames={} avg={avg:.1}us p50={p50:.1}us p99={p99:.1}us max={max:.1}us >500us={} (deploy={:.1}us hybrid={:.1}us ray={:.1}us trav={:.1}us fx={:.1}us physx={:.1}us lean={:.1}us max=[{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0}])",
             self.frames,
             self.over_500us,
             (self.sum_ns[0] as f64 / self.frames as f64) / 1000.0,
@@ -920,11 +1090,27 @@ impl PerfStats {
             (self.sum_ns[2] as f64 / self.frames as f64) / 1000.0,
             (self.sum_ns[3] as f64 / self.frames as f64) / 1000.0,
             (self.sum_ns[4] as f64 / self.frames as f64) / 1000.0,
+            (self.sum_ns[5] as f64 / self.frames as f64) / 1000.0,
+            (self.sum_ns[6] as f64 / self.frames as f64) / 1000.0,
+            self.max_ns[0] as f64 / 1000.0,
+            self.max_ns[1] as f64 / 1000.0,
+            self.max_ns[2] as f64 / 1000.0,
+            self.max_ns[3] as f64 / 1000.0,
+            self.max_ns[4] as f64 / 1000.0,
+            self.max_ns[5] as f64 / 1000.0,
+            self.max_ns[6] as f64 / 1000.0,
         )
     }
 }
 
 // ------------------------------------------------------------------ Master Orchestrator State
+
+#[derive(Clone, Copy)]
+struct WallPlane {
+    point: [f32; 3],
+    normal: [f32; 3],
+    at: f64,
+}
 
 struct State {
     deploy: deploy::DeployState,
@@ -932,6 +1118,10 @@ struct State {
     traversal: traversal::TraversalState,
     effects: effects::EffectsState,
     katana: katana::KatanaState,
+    body_lean: body_lean::BodyLeanState,
+    wall_struggle: wall_struggle::WallStruggleManager,
+    surface_stab: surface_stab::SurfaceStabState,
+    planted_blade: planted_blade::PlantedBladeState,
     perf: PerfStats,
     prev_blade_tips: [Option<[f32; 3]>; 2],
     prev_raw_hands: [Option<[f32; 3]>; 2],
@@ -940,8 +1130,18 @@ struct State {
     last_contacts: [Option<WorldContact>; 2],
     near_npc_poll_at: f64,
     near_npcs: Vec<[f32; 3]>,
+    physx_npc_poll_at: f64,
+    physx_npcs: Vec<(u64, WeakHandle)>,
+    physx_people_active: bool,
+    physx_fast_slash: [f64; 2],
+    physx_logged_ready: bool,
+    physx_logged_census: bool,
+    wall_hold: [bool; 2],
+    wall_plane: [Option<WallPlane>; 2],
+    wall_cue: [f64; 2],
     cached_weapon_eid: u64,
     cached_weapon_flags: (bool, bool, bool, bool, bool),
+    last_player_eid: u64,
     logged_init: bool,
 }
 
@@ -953,6 +1153,10 @@ impl Default for State {
             traversal: traversal::TraversalState::default(),
             effects: effects::EffectsState::default(),
             katana: katana::KatanaState::default(),
+            body_lean: body_lean::BodyLeanState::default(),
+            wall_struggle: wall_struggle::WallStruggleManager::default(),
+            surface_stab: surface_stab::SurfaceStabState::default(),
+            planted_blade: planted_blade::PlantedBladeState::default(),
             perf: PerfStats::default(),
             prev_blade_tips: [None, None],
             prev_raw_hands: [None, None],
@@ -961,8 +1165,18 @@ impl Default for State {
             last_contacts: [None, None],
             near_npc_poll_at: 0.0,
             near_npcs: Vec::new(),
+            physx_npc_poll_at: 0.0,
+            physx_npcs: Vec::new(),
+            physx_people_active: false,
+            physx_fast_slash: [0.0; 2],
+            physx_logged_ready: false,
+            physx_logged_census: false,
+            wall_hold: [false; 2],
+            wall_plane: [None, None],
+            wall_cue: [0.0; 2],
             cached_weapon_eid: 0,
             cached_weapon_flags: (false, false, false, false, false),
+            last_player_eid: 0,
             logged_init: false,
         }
     }
@@ -978,7 +1192,7 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 /// Hook table installed once by `reds_hooks::install_all()`.
-pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 13] = [
+pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 18] = [
     ("MeleeBlockDecisions", "EnterCondition", Kind::Override, parry::on_flat_block_decision),
     ("MeleeDeflectDecisions", "EnterCondition", Kind::Override, parry::on_flat_block_decision),
     ("DamageSystem", "ModifyHitData", Kind::After, parry::on_modify_hit_data),
@@ -992,14 +1206,20 @@ pub(super) const HOOKS: [(&str, &str, Kind, HookFn); 13] = [
     ("WeaponObject", "OnMeleeHitEvent", Kind::Override, on_melee_hit_event),
     ("HitReactionComponent", "SendDataToAIBehavior", Kind::Override, posture::on_send_data_to_ai_behavior),
     ("HitReactionComponent", "OnForcedHitReaction", Kind::Override, posture::on_forced_hit_reaction),
+    ("MeleeTransition", "ShouldHold", Kind::Override, combat_guards::on_melee_transition_should_hold),
+    ("StimBroadcasterComponent", "TriggerSingleBroadcast", Kind::Override, combat_guards::on_stim_dying_guard),
+    ("StimBroadcasterComponent", "AddActiveStimuli", Kind::Override, combat_guards::on_stim_dying_guard),
+    ("MeleeHitAnimEventExecutor", "IsMuted", Kind::Override, combat_guards::on_melee_hit_anim_is_muted),
+    ("NPCPuppet", "OnHit", Kind::Override, combat_guards::on_npc_hit),
 ];
 
 pub(super) const EXTRA_HOOKS: [(&str, &str, Kind, HookFn); 1] = [
     ("NPCPuppet", "OnResurrected", Kind::After, on_npc_resurrected),
 ];
 
-pub(super) const STATIC_HOOKS: [(&str, &str, Kind, HookFn); 1] = [
+pub(super) const STATIC_HOOKS: [(&str, &str, Kind, HookFn); 2] = [
     ("GameObject", "PlayVoiceOver", Kind::Override, on_play_vo),
+    ("DismembermentComponent", "RequestDismemberment", Kind::Override, combat_guards::on_request_dismemberment),
 ];
 
 pub(in crate::mechanics) fn detach() {
@@ -1010,6 +1230,10 @@ pub(in crate::mechanics) fn detach() {
             st.traversal.reset();
             st.effects.reset();
             st.katana.reset();
+            st.body_lean.reset();
+            st.wall_struggle.reset();
+            st.surface_stab.reset();
+            st.planted_blade.reset();
             st.prev_blade_tips = [None, None];
             st.prev_raw_hands = [None, None];
             st.prev_body_origin = None;
@@ -1017,29 +1241,88 @@ pub(in crate::mechanics) fn detach() {
             st.last_contacts = [None, None];
             st.near_npcs.clear();
             st.near_npc_poll_at = 0.0;
+            st.physx_npcs.clear();
+            st.physx_npc_poll_at = 0.0;
+            st.physx_people_active = false;
+            st.physx_fast_slash = [0.0; 2];
+            st.wall_hold = [false; 2];
+            st.wall_plane = [None, None];
             st.cached_weapon_eid = 0;
             st.cached_weapon_flags = (false, false, false, false, false);
         }
     }
     parry::reset();
     posture::clear_all();
+    combat_guards::clear_all();
+    impact::reset_all();
     cvr_rig::vrik::sword_pair::reset_all();
+    cvr_rig::vrik::blade_pose::clear_constraint(-1);
+    cvr_rig::vrik::physhands::bp_blade::sync_state(false, false, [0.0; 3], 1.0, -1);
+    cvr_rig::vrik::physhands::bp_blade::push_npc_capsules_raw(&[]);
+    cvr_rig::vrik::physhands::bp_blade::set_enabled(false);
     if let Ok(mut g) = FIN_GUARDS.lock() {
         *g = None;
     }
 }
 
+/// Suspend active traversal, backflip, parry, and cloth-wipe state on menu/overlay/scene/vehicle/BD/gap (`init.lua:72-95,8827-8840`).
+fn suspend_active_state() {
+    if let Ok(mut g) = STATE.lock() {
+        if let Some(st) = g.as_mut() {
+            st.traversal.cancel_active();
+            st.effects.release_cloth(0);
+            st.effects.release_cloth(1);
+            st.body_lean.release_free(false);
+            st.wall_struggle.reset();
+            st.surface_stab.reset();
+            st.prev_blade_tips = [None, None];
+            st.prev_raw_hands = [None, None];
+            st.prev_body_origin = None;
+            st.last_blades = [None, None];
+            st.last_contacts = [None, None];
+            st.physx_people_active = false;
+            st.wall_hold = [false; 2];
+            st.wall_plane = [None, None];
+        }
+    }
+    parry::clear_guard_and_sparks();
+    cvr_rig::vrik::blade_pose::clear_constraint(-1);
+    cvr_rig::vrik::physhands::bp_blade::sync_state(false, false, [0.0; 3], 1.0, -1);
+    cvr_rig::vrik::physhands::bp_blade::push_npc_capsules_raw(&[]);
+}
+
+static PERF_ENABLED: AtomicBool = AtomicBool::new(false);
+
+fn perf_enabled() -> bool {
+    cvr_host::log::verbose() || PERF_ENABLED.load(Ordering::Relaxed)
+}
+
 /// Main per-frame update called from `mechanics::update_frame`.
 pub(in crate::mechanics) fn tick(dt: f32) {
-    if !CFG.enabled.load(Ordering::Relaxed) || dt <= 0.0 || dt > 0.2 {
+    sync_cfg_from_live_controls();
+    if !CFG.enabled.load(Ordering::Relaxed) || dt <= 0.0 {
         return;
     }
-    let t_start = Instant::now();
+    if dt > 0.12 {
+        suspend_active_state();
+        return;
+    }
+    let perf_on = perf_enabled();
+    let t_start = perf_on.then(Instant::now);
     let player = crate::mechanics::belt::player();
     if player.is_null() {
+        suspend_active_state();
         return;
     }
-    if shared(31) > 0.5 || crate::mechanics::is_lobby_active() {
+    let in_vehicle = unsafe { cvr_rig::vrik::env::g_isInVehicle };
+    let in_bd = cvr_rig::vrik::patch_camera::bd_active();
+    let scene_tier = cvr_rig::vrik::patch_camera::scene_tier();
+    let remote_ctrl = {
+        let tc = crate::mechanics::game_system("GetTakeOverControlSystem");
+        !tc.is_null() && r::b(&tc, "IsDeviceControlled", &[])
+    };
+    if shared(31) > 0.5 || crate::mechanics::is_lobby_active() || in_vehicle || in_bd || scene_tier >= 3 || remote_ctrl {
+        suspend_active_state();
         return;
     }
     let player_eid = crate::mechanics::frame_entity_id(&player).unwrap_or(0);
@@ -1056,6 +1339,16 @@ pub(in crate::mechanics) fn tick(dt: f32) {
 
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = g.get_or_insert_with(State::default);
+    if st.last_player_eid != 0 && player_eid != 0 && st.last_player_eid != player_eid {
+        st.traversal.cancel_active();
+        st.deploy.reset();
+        st.hybrid.reset();
+        st.katana.reset();
+        st.effects.release_cloth(0);
+        st.effects.release_cloth(1);
+        parry::clear_guard_and_sparks();
+    }
+    st.last_player_eid = player_eid;
     let (is_mantis, is_katana, is_knife, is_fists, heat_exempt) = if weapon_eid == 0 {
         st.cached_weapon_eid = 0;
         st.cached_weapon_flags = (false, false, false, false, false);
@@ -1081,12 +1374,38 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     };
     let prev_blades = st.last_blades;
 
+    let raw_hands: [Option<[f32; 3]>; 2] = [0usize, 1].map(|s| {
+        // SAFETY: main-thread raw hand pose (same as VRHandRawWorld, zero script VM round-trip).
+        let v = unsafe { cvr_rig::vrik::hand_body::hand_raw_world(s != 0) };
+        (v[3] >= 0.5 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite())
+            .then_some([v[0], v[1], v[2]])
+    });
+
+    // Stage 0: Hybrid <-> Native seamless handoff (`init.lua:8935-8950`) before Deploy ticks!
+    let free_side_for_handoff = if weapon_in_left { 1 } else { 0 };
+    if !is_mantis
+        && st.deploy.was_mantis_equipped()
+        && other_weapon
+        && CFG.hybrid_enabled.load(Ordering::Relaxed)
+        && st.deploy.is_open(free_side_for_handoff)
+        && !st.hybrid.is_active()
+    {
+        st.hybrid.handoff_from_native(free_side_for_handoff, &player, player_eid);
+    }
+
     // Stage 0: Per-hand Mantis Deploy / Retract (real CDPR tracks + BladeSpring) + Stowed Sleeves + Left-Ear Scanner.
-    let t0 = Instant::now();
+    let t0 = perf_on.then(Instant::now);
+    let carried_hybrid_side = if unarmed && st.hybrid.is_active() {
+        st.hybrid.active_side()
+    } else {
+        None
+    };
     let deploy_ctx = deploy::DeployContext {
         unarmed,
         mantis_equipped: is_mantis,
+        weapon_is_thermal: is_mantis && st.traversal.cached_element_str() == "thermal",
         fists_selected: is_fists,
+        carried_hybrid_side,
         climbing_sides: st.traversal.anchored_sides(),
         mounting: st.traversal.is_mounting(),
         was_gripping: st.traversal.was_gripping_sides(),
@@ -1100,18 +1419,44 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             crate::mechanics::blade::pierce::is_pierce_or_lodged(1),
         ],
         dive_active: st.traversal.is_dive_active(),
+        leap_owns_trigger: [st.traversal.owns_trigger(0), st.traversal.owns_trigger(1)],
+        leap_owns_grip: [st.traversal.owns_grip(0), st.traversal.owns_grip(1)],
         airborne,
         dodge_active: traversal::is_dodge_active(now),
     };
-    st.deploy.tick(&CFG, &player, player_eid, &deploy_ctx, &snap, triggers, grips, dt, now);
-    let ns_deploy = t0.elapsed().as_nanos().min(u32::MAX as u128) as u32;
+    let charged_leap_on = CFG.charged_leap.load(Ordering::Relaxed);
+    let trav_ref = &mut st.traversal;
+    st.deploy.tick(
+        &CFG,
+        &player,
+        player_eid,
+        &deploy_ctx,
+        &snap,
+        triggers,
+        grips,
+        dt,
+        now,
+        |s, want_ret, fdt| {
+            if charged_leap_on {
+                trav_ref.filter_fold(s, want_ret, fdt)
+            } else {
+                want_ret
+            }
+        },
+    );
+    let ns_deploy = t0.map_or(0, |t| t.elapsed().as_nanos().min(u32::MAX as u128) as u32);
 
     // Stage 1: Resolve live blade geometries (Native Mantis, Katana, Knife, or Hybrid free arm).
-    let t1 = Instant::now();
+    let t1 = perf_on.then(Instant::now);
     let mut blades: [Option<BladeGeom>; 2] = [None, None];
+    let mut native_mantis_wrists: [Option<[f32; 3]>; 2] = [None, None];
+    let mut katana_rig_info: Option<(usize, [f32; 3], [f32; 4], [f32; 3], [f32; 3])> = None;
     if is_mantis {
         if let Some(frame) = read_cyberware_frame_data(false).filter(|f| f.family == 2) {
             for side in 0..2 {
+                if frame.wrists[side].iter().all(|v| v.is_finite()) {
+                    native_mantis_wrists[side] = Some(frame.wrists[side]);
+                }
                 if st.deploy.is_open(side) && frame.points[side].len() >= 2 {
                     let pts = &frame.points[side];
                     let base = [pts[0][0], pts[0][1], pts[0][2]];
@@ -1146,21 +1491,17 @@ pub(in crate::mechanics) fn tick(dt: f32) {
                 }
             }
         }
-    } else if (is_katana || is_knife) && !weapon.is_null() {
+    } else if (is_katana || is_knife) && !weapon.is_null() && !st.planted_blade.is_embedded() {
         let k_side = if weapon_in_left { 0usize } else { 1usize };
-        if let Some((base, tip)) = read_katana_segment(&weapon, &snap, k_side) {
+        if let Some((base, tip, wq, wp, origin_local, tip_local)) =
+            read_katana_segment(&weapon, &snap, k_side, is_knife)
+        {
+            katana_rig_info = Some((k_side, wp, wq, origin_local, tip_local));
             let prev_tip = st.prev_blade_tips[k_side].replace(tip).unwrap_or(tip);
             let vel = v3_mul(sub3(tip, prev_tip), 1.0 / dt);
-            let normal = if snap.valid && snap.hand_valid[k_side] {
-                norm3(snap.hand_right[k_side])
-            } else {
-                [1.0, 0.0, 0.0]
-            };
-            let edge = if snap.valid && snap.hand_valid[k_side] {
-                norm3(snap.hand_up[k_side])
-            } else {
-                [0.0, 0.0, 1.0]
-            };
+            // Exact `katana.lua:542`: weapon flat normal = `rot(weapon_q, (1, 0, 0))` (flips cleanly with reversed knife!).
+            let normal = norm3(qrot(wq, [1.0, 0.0, 0.0]));
+            let edge = norm3(qrot(wq, [0.0, 1.0, 0.0]));
             blades[k_side] = Some(BladeGeom {
                 base,
                 tip,
@@ -1178,25 +1519,79 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         st.prev_blade_tips[1 - k_side] = None;
     }
 
-    // Hybrid free-arm Mantis (runs ONLY while holding another non-fists weapon AND optional hybrid visuals exist).
-    let free_side = if weapon_in_left { 1 } else { 0 };
-    let hybrid_heat_stage = ((st.effects.heat(free_side) * 30.0).round() as u32).clamp(0, 30);
+    // Hybrid free-arm Mantis (1:1 `hybrid_visual.lua` + `hybrid_combat.reds`, yields cleanly to dual-wield/reload/healing).
+    let free_side = if unarmed {
+        st.hybrid.active_side().unwrap_or(if weapon_in_left { 1 } else { 0 })
+    } else if weapon_in_left {
+        1
+    } else {
+        0
+    };
+    let k_side = if weapon_in_left { 0usize } else { 1usize };
+    let hybrid_heat_f32 = st.effects.heat(free_side);
     let hybrid_bloody = st.effects.blood(free_side) >= 0.12;
-    if let Some((h_side, h_geom)) = st.hybrid.tick(
-        &CFG,
-        &player,
+    let climbing_any_pre = {
+        let c = st.traversal.anchored_sides();
+        c[0] || c[1]
+    };
+    let hybrid_dash_protected = traversal::is_dodge_active(now)
+        || (climbing_any_pre && grips[free_side] >= 0.42)
+        || st.traversal.hand_anchored(free_side)
+        || (airborne && CFG.air_dive_enabled.load(Ordering::Relaxed))
+        || st.traversal.is_dive_active()
+        || st.traversal.owns_grip(free_side)
+        || st.traversal.owns_trigger(free_side);
+    let sword_dash_busy = is_katana
+        && !is_knife
+        && charged_leap_on
+        && st.traversal.is_grounded_for_leap()
+        && triggers[k_side] >= 0.55;
+    let throwing_held = if weapon.is_null() {
+        false
+    } else {
+        let has_tag = r::b(&weapon, "WeaponHasTag", &[A::Name(CName::hashed("Throwable").0)]);
+        if has_tag {
+            rt::static_call("MeleeTransition", "CanThrowWeaponObject", &[A::H(&player), A::H(&weapon)])
+                .map_or(true, |o| Val::of(&o).bool())
+        } else {
+            false
+        }
+    };
+    let scanner_passive = deploy::DeployState::is_ui_scanner_open();
+    let hybrid_ctx = hybrid::HybridTickCtx {
+        cfg: &CFG,
+        player: &player,
         player_eid,
         other_weapon,
-        is_mantis,
+        unarmed,
+        mantis_equipped: is_mantis,
+        throwing_held,
         weapon_in_left,
-        &snap,
+        snap: &snap,
+        raw_hands,
         triggers,
         shared_162,
-        hybrid_heat_stage,
-        hybrid_bloody,
+        shared_165: shared(165),
+        heat_f32: hybrid_heat_f32,
+        bloody: hybrid_bloody,
+        passive: scanner_passive,
+        climbing: climbing_any_pre,
+        parrying: parry::is_parrying(now)[free_side],
+        dive_active: st.traversal.is_dive_active(),
+        touching_world: st.last_contacts[free_side].as_ref().is_some_and(|c| !c.is_flesh),
+        dash_protected: hybrid_dash_protected,
+        sword_dash_busy,
         dt,
         now,
-    ) {
+    };
+    let trav_for_h = &mut st.traversal;
+    if let Some((h_side, h_geom)) = st.hybrid.tick(&hybrid_ctx, |s, want_ret, fdt| {
+        if charged_leap_on && (!is_katana || is_knife) {
+            trav_for_h.filter_fold(s, want_ret, fdt)
+        } else {
+            want_ret
+        }
+    }) {
         blades[h_side] = Some(h_geom);
     }
     let pending_hybrid_hit = st.hybrid.take_pending_hit();
@@ -1205,9 +1600,11 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             st.effects.add_flesh_blood(hit.side, hit.blood_amount);
         }
     }
-    // Stage 1b: Katana / Knife 0.9.33 controller (SwordPair 2H, hilt guard clearance, continuous slide,
-    // 1H home_grip, seamless 2H pass, knife trigger reversal, palm/index balance + pop, free-drop).
-    let hybrid_side = if st.hybrid.open { Some(free_side) } else { None };
+    // Stage 1b: Katana / Knife 0.9.33 controller (knife reversal, palm/index balance + pop, free-drop; native 1H/2H grips preserved).
+    let hybrid_side = st.hybrid.active_side().filter(|_| st.hybrid.open);
+    // Exact `init.lua:8590-8642`: left-ear Kiroshi scanner works in BOTH native Mantis AND Hybrid Mode (and while scanner is open).
+    let scanner_armed = is_mantis && (st.deploy.is_open(0) || st.deploy.is_open(1)) || hybrid_side.is_some();
+    st.deploy.tick_ear_scanner_public(&player, &snap, grips[0], dt, scanner_armed);
     let climbing_any = {
         let c = st.traversal.anchored_sides();
         c[0] || c[1]
@@ -1226,11 +1623,46 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         cloth_active: [st.effects.cloth_active(0), st.effects.cloth_active(1)],
         climbing: climbing_any,
         air_dive: st.traversal.is_dive_active(),
+        surface_stab_can_leave: [
+            st.surface_stab.can_leave(0).is_some(),
+            st.surface_stab.can_leave(1).is_some(),
+        ],
+        planted_embedded: st.planted_blade.is_embedded(),
         hybrid_side,
         dt,
         now,
     };
     let k_out = st.katana.tick(&k_ctx);
+    if let Some((l_side, wp, item_id, item_key, shape, home_side, home_local)) = k_out.leave_surface {
+        if let Some(spec) = st.surface_stab.can_leave(l_side) {
+            if st.surface_stab.leave(&player, l_side, now) {
+                let _ = st.planted_blade.plant_in_surface(
+                    &weapon,
+                    wp,
+                    item_id,
+                    item_key,
+                    shape,
+                    home_side,
+                    home_local,
+                    l_side,
+                    spec,
+                );
+            }
+        }
+    }
+    if weapon_eid != 0 && (is_katana || is_knife) && !k_out.loose_active && !st.planted_blade.is_embedded() {
+        let ik = crate::mechanics::belt::m::<[u64; 2]>(&weapon, "GetItemID", &[])
+            .ok()
+            .map(|id| crate::mechanics::holster::item_key(&id))
+            .unwrap_or(0);
+        let echo_copy = crate::mechanics::holster::copy_entity_for(ik);
+        let _ = st.planted_blade.remember_drawn(weapon_eid, &weapon, echo_copy.as_ref());
+        if katana::vetoes_stow(k_side) {
+            let _ = st.planted_blade.veto_stow(weapon_eid, now);
+        } else {
+            let _ = st.planted_blade.restore_drawn(weapon_eid, now);
+        }
+    }
     if let Some((from, to)) = k_out.blood_pass {
         st.effects.transfer_blood_pass(from, to, now);
     }
@@ -1248,15 +1680,18 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         }
     }
 
-    let ns_hybrid = t1.elapsed().as_nanos().min(u32::MAX as u128) as u32;
+    let ns_hybrid = t1.map_or(0, |t| t.elapsed().as_nanos().min(u32::MAX as u128) as u32);
 
     // Stage 2: SINGLE shared per-hand world contact raycast (fed to BOTH traversal & effects!).
-    let t2 = Instant::now();
+    let t2 = perf_on.then(Instant::now);
     let mut contacts: [Option<WorldContact>; 2] = [None, None];
     if blades[0].is_some() || blades[1].is_some() {
         let sq = crate::mechanics::game_system("GetSpatialQueriesSystem");
         if !sq.is_null() {
             for side in 0..2 {
+                if crate::mechanics::blade::pierce::is_pierce_or_lodged(side) {
+                    continue;
+                }
                 if let Some(b) = blades[side] {
                     let mut tr = TraceHit::default();
                     let ext = if !b.is_katana && grips[side] >= 0.42 { 0.14 } else { 0.06 };
@@ -1281,10 +1716,10 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             }
         }
     }
-    let ns_ray = t2.elapsed().as_nanos().min(u32::MAX as u128) as u32;
+    let ns_ray = t2.map_or(0, |t| t.elapsed().as_nanos().min(u32::MAX as u128) as u32);
 
     // Stage 3: Traversal (Wall Cling / Climb / Slide / Wall Run / Mantle / Wall Jump / Backflip / Single-Target AirDive).
-    let t3 = Instant::now();
+    let t3 = perf_on.then(Instant::now);
     let deploy_ready = [st.deploy.is_climb_ready(0), st.deploy.is_climb_ready(1)];
     let cur_heat = [st.effects.heat(0), st.effects.heat(1)];
     let trav_out = st.traversal.tick(
@@ -1307,10 +1742,15 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             st.effects.add_flesh_blood(side, trav_out.dive_blood[side]);
         }
     }
-    let ns_trav = t3.elapsed().as_nanos().min(u32::MAX as u128) as u32;
+    let ns_trav = t3.map_or(0, |t| t.elapsed().as_nanos().min(u32::MAX as u128) as u32);
 
     // Stage 4: 3D Parry/Deflect Guard Sync + Physical Effects (Surface Scratch, Clash/Rub, Heat, Blood/Chiburi/Wipe, Corpse Dismember).
-    let t4 = Instant::now();
+    let t4 = perf_on.then(Instant::now);
+    let cur_elem = st.traversal.cached_element_str();
+    let parry_elems = [
+        if hybrid_side == Some(0) { st.hybrid.element_str() } else { cur_elem },
+        if hybrid_side == Some(1) { st.hybrid.element_str() } else { cur_elem },
+    ];
     parry::update_guard_state(
         &CFG,
         &blades,
@@ -1319,20 +1759,12 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         snap.body_origin,
         snap.head_world,
         snap.head_fwd,
+        parry_elems,
         dt,
         now,
     );
     let parry_heat = parry::take_heat_bumps();
-    let raw_hands: [Option<[f32; 3]>; 2] = [0usize, 1].map(|s| {
-        unsafe {
-            crate::script_call::call_native::<[f32; 4]>(
-                "VRHandRawWorld",
-                &[crate::script_call::Value::Int32(s as i32)],
-            )
-        }
-        .filter(|v| v[3] >= 0.5 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite())
-        .map(|v| [v[0], v[1], v[2]])
-    });
+    combat_guards::tick(now);
     let bloody_sword = blades.iter().enumerate().any(|(s, b)| {
         b.is_some_and(|bl| bl.is_katana || bl.is_knife) && st.effects.blood(s) > 0.04
     });
@@ -1344,15 +1776,84 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         st.near_npcs.clear();
     }
     let climb_sides = st.traversal.anchored_sides();
+    let climbing_any = climb_sides[0] || climb_sides[1];
+    // CRITICAL: `blade_wrists` MUST be the SOLVED wrist world position (`VRPalmWorldPos` / native `frame.wrists`),
+    // NOT raw `snap.hand_world_pos` (which equals `raw_hands`), so `raw_hands - blade_wrists` captures wall-stop / PhysX compliance!
+    let blade_wrists: [Option<[f32; 3]>; 2] = [0usize, 1].map(|s| {
+        if let Some(mw) = native_mantis_wrists[s] {
+            return Some(mw);
+        }
+        let p = unsafe { cvr_rig::vrik::hand_body::palm_world_pos(s != 0) };
+        if p[3] >= 0.5 && p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            Some([p[0], p[1], p[2]])
+        } else {
+            (snap.valid && snap.hand_valid[s]).then_some(snap.hand_world_pos[s])
+        }
+    });
+    let physx_touch = [
+        cvr_rig::vrik::physhands::bp_blade::is_touching_world(0),
+        cvr_rig::vrik::physhands::bp_blade::is_touching_world(1),
+    ];
+
+    // Direct world-surface stabbing (`surface_stab.lua` + `planted_blade.lua` + `blade_push.lua`)
+    for side in 0..2 {
+        let b_opt = blades[side].as_ref();
+        if st.surface_stab.is_active(side) {
+            st.surface_stab.tick(&player, side, weapon_eid, b_opt, now);
+        } else {
+            st.surface_stab.record(side, b_opt, blade_wrists[side], raw_hands[side], snap.body_origin, now);
+            if let Some(b) = b_opt {
+                if !climbing_any
+                    && !st.traversal.is_dive_active()
+                    && !crate::mechanics::blade::pierce::is_pierce_or_lodged(side)
+                {
+                    if let Some((hit_pos, hit_norm, mat_name)) =
+                        st.surface_stab.scan(&player, side, weapon_eid, b, blade_wrists[side], raw_hands[side], now)
+                    {
+                        st.effects.spawn_surface_stab_fx(&player, hit_pos, hit_norm, &mat_name);
+                    }
+                }
+            }
+        }
+    }
+    let cur_weapon_ik = if weapon.is_null() {
+        0
+    } else {
+        crate::mechanics::belt::m::<[u64; 2]>(&weapon, "GetItemID", &[])
+            .ok()
+            .map(|id| crate::mechanics::holster::item_key(&id))
+            .unwrap_or(0)
+    };
+    let embedded_active = st.planted_blade.tick_embedded(
+        &player,
+        snap.body_origin,
+        cur_weapon_ik,
+        &snap,
+        grips,
+        &mut st.surface_stab,
+        dt,
+        now,
+    );
+    if embedded_active {
+        for side in 0..2 {
+            if blades[side].is_some_and(|b| b.is_katana || b.is_knife) {
+                blades[side] = None;
+            }
+        }
+    }
+
     let blood_ctx = effects::BloodTickCtx {
         raw_hands,
         prev_raw_hands: st.prev_raw_hands,
+        blade_wrists,
+        physx_touch,
         blocked: [
-            climb_sides[0] || crate::mechanics::blade::pierce::is_pierce_or_lodged(0),
-            climb_sides[1] || crate::mechanics::blade::pierce::is_pierce_or_lodged(1),
+            climb_sides[0] || st.surface_stab.is_active(0) || crate::mechanics::blade::pierce::is_pierce_or_lodged(0),
+            climb_sides[1] || st.surface_stab.is_active(1) || crate::mechanics::blade::pierce::is_pierce_or_lodged(1),
         ],
-        katana_busy: [k_out.suppress_blade; 2],
+        katana_busy: k_out.busy_for_blood,
         near_npcs: &st.near_npcs,
+        element: cur_elem,
     };
     st.effects.tick(
         &CFG,
@@ -1368,17 +1869,117 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         dt,
         now,
     );
+
+    let ns_fx = t4.map_or(0, |t| t.elapsed().as_nanos().min(u32::MAX as u128) as u32);
+
+    // Stage 5: Native PhysX solid blade engine sync + living-NPC kinematic capsules + WallStop fallback.
+    let t5 = perf_on.then(Instant::now);
+    sync_physx_and_wall_stop(
+        st,
+        &player,
+        &snap,
+        &blades,
+        blade_wrists,
+        raw_hands,
+        grips,
+        is_mantis,
+        is_katana,
+        is_knife,
+        hybrid_side,
+        katana_rig_info,
+        k_out.suppress_blade,
+        climbing_any,
+        dt,
+        now,
+    );
+    let ns_physx = t5.map_or(0, |t| t.elapsed().as_nanos().min(u32::MAX as u128) as u32);
+
+    // Stage 6: Enemy hips/knees/steps (`body_lean`) + 35-bone wall struggle IK + corpse wall-nailing (`wall_struggle`).
+    let t6 = perf_on.then(Instant::now);
+    let pierce_snaps = crate::mechanics::blade::pierce::active_pierce_snapshots();
+    let ns_s6_snaps = t6.map_or(0, |t| t.elapsed().as_nanos().min(u32::MAX as u128) as u32);
+    st.wall_struggle.tick(&pierce_snaps, now);
+    let ns_s6_wall = t6.map_or(0, |t| t.elapsed().as_nanos().min(u32::MAX as u128) as u32).saturating_sub(ns_s6_snaps);
+    st.body_lean.tick_pierced(&pierce_snaps, &st.wall_struggle, now, perf_on);
+    let ns_s6_after_lean = t6.map_or(0, |t| t.elapsed().as_nanos().min(u32::MAX as u128) as u32);
+    let player_pos = if snap.valid && snap.body_origin.iter().all(|v| v.is_finite()) {
+        snap.body_origin
+    } else {
+        crate::mechanics::belt::m::<[f32; 4]>(&player, "GetWorldPosition", &[])
+            .map(|p| [p[0], p[1], p[2]])
+            .unwrap_or([0.0; 3])
+    };
+    if is_knife && (now - st.physx_npc_poll_at) >= 0.12 {
+        st.physx_npc_poll_at = now;
+        st.physx_npcs.clear();
+        collect_nearby_npc_handles(&player, 2.4, 4, &mut st.physx_npcs);
+    }
+    st.body_lean.knife_watch.update(&player, weapon_eid, player_pos, is_knife, &st.physx_npcs, now);
+    let free_grab_allowed = (is_katana || is_knife)
+        && hybrid_side.is_none()
+        && !climbing_any
+        && !st.traversal.is_dive_active()
+        && !st.effects.cloth_active(free_side);
+    if free_grab_allowed && grips[free_side] >= 0.36 && (now - st.physx_npc_poll_at) >= 0.12 {
+        st.physx_npc_poll_at = now;
+        st.physx_npcs.clear();
+        collect_nearby_npc_handles(&player, 2.2, 4, &mut st.physx_npcs);
+    }
+    let _ = st.body_lean.tick_free_hand(
+        free_side,
+        grips[free_side],
+        &snap,
+        free_grab_allowed,
+        &st.physx_npcs,
+        now,
+    );
+    let ns_s6_after_free = t6.map_or(0, |t| t.elapsed().as_nanos().min(u32::MAX as u128) as u32);
+
+    // Stage 6b: Per-NPC hit-stop & deferred corpse/downed ragdoll impulses (`impact.lua`).
+    impact::tick(now);
+
     st.prev_raw_hands = raw_hands;
     st.last_blades = blades;
     st.last_contacts = contacts;
-    let ns_fx = t4.elapsed().as_nanos().min(u32::MAX as u128) as u32;
-
-    let ns_tot = t_start.elapsed().as_nanos().min(u32::MAX as u128) as u32;
-    st.perf.record([ns_deploy, ns_hybrid, ns_ray, ns_trav, ns_fx, ns_tot]);
+    if perf_on {
+        let ns_lean = t6.map_or(0, |t| t.elapsed().as_nanos().min(u32::MAX as u128) as u32);
+        let ns_tot = t_start.map_or(0, |t| t.elapsed().as_nanos().min(u32::MAX as u128) as u32);
+        if ns_lean >= 2_000_000 {
+            let sp = st.body_lean.last_sub_perf;
+            let ns_free = ns_s6_after_free.saturating_sub(ns_s6_after_lean);
+            let ns_imp = ns_lean.saturating_sub(ns_s6_after_free);
+            cvr_host::log!(
+                "[bp-perf] lean-detail snaps={:.1} wall={:.1} init={:.1} sup={:.1} pelv={:.1} leave={:.1} free={:.1} imp={:.1}\n",
+                f64::from(ns_s6_snaps) / 1000.0,
+                f64::from(ns_s6_wall) / 1000.0,
+                f64::from(sp.init_ns) / 1000.0,
+                f64::from(sp.support_ns) / 1000.0,
+                f64::from(sp.pelvis_ns) / 1000.0,
+                f64::from(sp.leaving_ns) / 1000.0,
+                f64::from(ns_free) / 1000.0,
+                f64::from(ns_imp) / 1000.0,
+            );
+        }
+        st.perf.record([ns_deploy, ns_hybrid, ns_ray, ns_trav, ns_fx, ns_physx, ns_lean, ns_tot]);
+    }
     drop(g);
 
-    // Dispatch Hybrid Mantis hit to piercing engine AFTER releasing `STATE` mutex (lock-order safe!).
+    // Dispatch Hybrid Mantis hit to piercing + `impact.lua` reaction/hit-stop + wound decal AFTER releasing `STATE` mutex!
     if let Some(hit) = pending_hybrid_hit {
+        let tid = crate::mechanics::melee::entity_id(&hit.npc);
+        if tid != 0 && !crate::mechanics::vr_perks::is_execution_target(tid) {
+            let speed = len3(hit.tip_vel);
+            let dir_n = norm3(hit.tip_vel);
+            if crate::mechanics::blade::vfx::is_flesh_npc(&hit.npc) {
+                let fwd = norm3(sub3(hit.tip, hit.base));
+                effects::spawn_surface_wound(tid, hit.hit_pos, dir_n, [-fwd[0], -fwd[1], -fwd[2]], false, false);
+            }
+            if impact::is_downed(&hit.npc) {
+                let _ = impact::hit_downed(&hit.npc, hit.hit_pos, dir_n, speed, now);
+            } else if impact::accept(tid, hit.side, now, Some(dir_n), speed) {
+                let _ = impact::hit(&hit.npc, tid, hit.hit_pos, speed, false, now);
+            }
+        }
         crate::mechanics::blade::pierce::on_confirmed_hybrid_hit(
             &player,
             &hit.npc,
@@ -1462,24 +2063,405 @@ fn classify_active_weapon(weapon: &Handle) -> (bool, bool, bool, bool, bool) {
     (is_mantis, is_katana, is_knife, is_fists, heat_exempt)
 }
 
-fn read_katana_segment(weapon: &Handle, snap: &HandWorldSnapshot, side: usize) -> Option<([f32; 3], [f32; 3])> {
-    let base = crate::mechanics::belt::m::<[f32; 4]>(weapon, "GetWorldPosition", &[])
+/// Exact `katana.lua:510-544` weapon segment & world orientation:
+/// base offset (`0.03` knife / `0.025` katana), chef-knife false-marker clamp (`z > 0.30 -> 0.241`),
+/// katana common-tip fix (`|z - 0.75| < 0.025 -> y=-0.0382, z=0.878286`), and knife-safe fallback (`0.22 m` vs `0.878 m`).
+fn read_katana_segment(
+    weapon: &Handle,
+    snap: &HandWorldSnapshot,
+    side: usize,
+    is_knife: bool,
+) -> Option<([f32; 3], [f32; 3], [f32; 4], [f32; 3], [f32; 3], [f32; 3])> {
+    let p = crate::mechanics::belt::m::<[f32; 4]>(weapon, "GetWorldPosition", &[])
         .ok()
         .map(|v| [v[0], v[1], v[2]])
         .or_else(|| (snap.valid && snap.hand_valid[side]).then_some(snap.hand_world_pos[side]))?;
-    let local = crate::mechanics::blade::local_end(weapon);
     let q = crate::mechanics::belt::m::<[f32; 4]>(weapon, "GetWorldOrientation", &[])
+        .ok()
+        .filter(|q| q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] > 0.25)
         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-    let tip_off = qrot(q, [local[0], local[1], local[2]]);
-    let tip_len = len3(tip_off);
-    if tip_len >= 0.15 {
-        Some((base, v3_add(base, tip_off)))
+    let raw = crate::mechanics::blade::local_end(weapon);
+    let raw_len = len3([raw[0], raw[1], raw[2]]);
+    let tip_local = if is_knife {
+        if raw_len >= 0.08 && raw[2] > 0.05 {
+            let z = if raw[2] > 0.30 { 0.241 } else { raw[2] };
+            [0.0, raw[1], z]
+        } else {
+            [0.0, 0.0, 0.22]
+        }
+    } else if raw_len >= 0.25 {
+        let z = if (raw[2] - 0.75).abs() < 0.025 { 0.878286 } else { raw[2] };
+        let y = if raw[1].abs() < 0.005 { -0.0382 * z / 0.878286 } else { raw[1] };
+        [0.0, y, z]
     } else {
-        let fwd = crate::mechanics::belt::m::<[f32; 4]>(weapon, "GetWorldUp", &[])
-            .ok()
-            .map(|v| norm3([v[0], v[1], v[2]]))
-            .or_else(|| (snap.valid && snap.hand_valid[side]).then_some(norm3(snap.hand_fwd[side])))?;
-        Some((base, v3_add(base, v3_mul(fwd, 0.84))))
+        [0.0, -0.0382, 0.878286]
+    };
+    let origin_local = [0.0, 0.0, if is_knife { 0.03 } else { 0.025 }];
+    let base = v3_add(p, qrot(q, origin_local));
+    let tip = v3_add(p, qrot(q, tip_local));
+    Some((base, tip, q, p, origin_local, tip_local))
+}
+
+/// 1:1 `init.lua:5013-5200` + `katana.lua:530-541` + `init.lua:4401-4489`:
+/// Synchronize native PhysX solid blade engine (`bp_blade`), 32 living-NPC kinematic capsules,
+/// Katana/Knife PhysX rig anchor, and WallStop fallback (`BladeConstraint::WallStop`).
+#[allow(clippy::too_many_arguments)]
+fn sync_physx_and_wall_stop(
+    st: &mut State,
+    player: &Handle,
+    snap: &HandWorldSnapshot,
+    blades: &[Option<BladeGeom>; 2],
+    blade_wrists: [Option<[f32; 3]>; 2],
+    raw_hands: [Option<[f32; 3]>; 2],
+    grips: [f32; 2],
+    is_mantis: bool,
+    is_katana: bool,
+    is_knife: bool,
+    hybrid_side: Option<usize>,
+    katana_rig_info: Option<(usize, [f32; 3], [f32; 4], [f32; 3], [f32; 3])>,
+    katana_suppressed: bool,
+    climbing_any: bool,
+    dt: f32,
+    now: f64,
+) {
+    use cvr_rig::vrik::blade_pose::{clear_constraint, configure_constraint, ConstraintMode};
+    use cvr_rig::vrik::physhands::bp_blade;
+
+    let want_physx = CFG.physx_enabled.load(Ordering::Relaxed);
+    let physx_avail = bp_blade::available();
+    if physx_avail {
+        if bp_blade::is_enabled() != want_physx {
+            bp_blade::set_enabled(want_physx);
+        }
+        if !st.physx_logged_ready {
+            st.physx_logged_ready = true;
+            cvr_host::log!("[blade_protocol] PhysX solid blade engine ready (enabled={want_physx})\n");
+        }
+    }
+
+    let mut left_sim = false;
+    let mut right_sim = false;
+    let census_ok = physx_avail && want_physx && bp_blade::census_ready();
+    if census_ok && !st.physx_logged_census {
+        st.physx_logged_census = true;
+        let s = bp_blade::stats();
+        cvr_host::log!(
+            "[blade_protocol] PhysX census ready: actors={} bits=({},{}) statics={}\n",
+            s.active_actors,
+            s.filter_group_bit_l,
+            s.filter_group_bit_r,
+            s.census_statics
+        );
+    }
+
+    if physx_avail {
+        let player_pos = if snap.valid && snap.body_origin.iter().all(|v| v.is_finite()) {
+            snap.body_origin
+        } else {
+            crate::mechanics::belt::m::<[f32; 4]>(player, "GetWorldPosition", &[])
+                .map(|p| [p[0], p[1], p[2]])
+                .unwrap_or([0.0; 3])
+        };
+        let time_scale = {
+            let ts = crate::mechanics::game_system("GetTimeSystem");
+            let v = if !ts.is_null() {
+                crate::mechanics::belt::m::<f32>(&ts, "GetActiveTimeDilation", &[]).unwrap_or(1.0)
+            } else {
+                1.0
+            };
+            if v.is_finite() && v > 0.0 { v } else { 1.0 }
+        };
+        let blade_sim = want_physx
+            && !climbing_any
+            && !st.traversal.is_dive_active()
+            && !crate::mechanics::vr_perks::finisher_action_active()
+            && time_scale >= 0.95;
+
+        let pierce_l = crate::mechanics::blade::pierce::is_pierce_or_lodged(0) || st.surface_stab.is_active(0);
+        let pierce_r = crate::mechanics::blade::pierce::is_pierce_or_lodged(1) || st.surface_stab.is_active(1);
+        if blade_sim && is_mantis {
+            left_sim = st.deploy.is_open(0) && grips[0] < 0.42 && !pierce_l;
+            right_sim = st.deploy.is_open(1) && grips[1] < 0.42 && !pierce_r;
+        } else if blade_sim {
+            if let Some(hs) = hybrid_side {
+                left_sim = hs == 0 && !pierce_l;
+                right_sim = hs == 1 && !pierce_r;
+            }
+        }
+        let mut mode: i32 = hybrid_side.map_or(-1, |hs| hs as i32);
+
+        // Exact `katana.lua:530-541`: Katana/Knife PhysX anchor & basis quaternion (disabled while piercing or surface-stabbing).
+        if blade_sim && (is_katana || is_knife) && !katana_suppressed {
+            if let Some((k_side, wp, wq, origin_local, tip_local)) = katana_rig_info {
+                let busy_pierce = crate::mechanics::blade::pierce::is_pierce_or_lodged(k_side)
+                    || st.surface_stab.is_active(k_side);
+                let axis = sub3(tip_local, origin_local);
+                let length = len3(axis);
+                let min_len = if is_knife { 0.08 } else { 0.45 };
+                if !busy_pierce && length >= min_len && length <= 1.20 && axis[2].abs() > 1e-4 && snap.valid && snap.hand_valid[k_side] {
+                    let angle = -(axis[1] / axis[2]).atan() * 0.5;
+                    let s = 0.5f32.sqrt();
+                    let qx = [angle.sin(), 0.0, 0.0, angle.cos()];
+                    let qy = [0.0, if k_side == 0 { -s } else { s }, 0.0, s];
+                    let basis = qmul(qx, qy);
+                    let frac = 0.235 / 0.643;
+                    let local_anchor = [
+                        origin_local[0],
+                        origin_local[1] + axis[1] * frac,
+                        origin_local[2] + axis[2] * frac,
+                    ];
+                    let anchor = v3_add(wp, qrot(wq, local_anchor));
+                    let aq = qmul(wq, basis);
+                    let solved_wrist = blade_wrists[k_side].unwrap_or(snap.hand_world_pos[k_side]);
+                    if bp_blade::push_katana_target(k_side, solved_wrist, anchor, aq, length) {
+                        if k_side == 0 {
+                            left_sim = true;
+                        } else {
+                            right_sim = true;
+                        }
+                        mode = k_side as i32 + 2;
+                    }
+                }
+            }
+        }
+
+        bp_blade::sync_state(left_sim, right_sim, player_pos, time_scale.max(0.0001), mode);
+
+        // Exact `init.lua:5013-5100`: Living NPC kinematic capsules (top 3 living NPCs <= 2.2 m).
+        if census_ok && (left_sim || right_sim) {
+            // Yield capsule immediately when raw hand speed reaches real slash speed (1.55 m/s).
+            const MIN_HIT_SPEED: f32 = 1.55;
+            if dt > 1e-4 {
+                for s in 0..2 {
+                    if let (Some(cur), Some(prev)) = (raw_hands[s], st.prev_raw_hands[s]) {
+                        let d = sub3(cur, prev);
+                        let spd = len3(d) / dt;
+                        if spd >= MIN_HIT_SPEED {
+                            st.physx_fast_slash[s] = now + 0.14;
+                        }
+                    }
+                }
+            }
+            if (now - st.physx_npc_poll_at) >= 0.12 {
+                st.physx_npc_poll_at = now;
+                st.physx_npcs.clear();
+                collect_nearby_npc_handles(player, 2.2, 3, &mut st.physx_npcs);
+            }
+            let solid_l = left_sim && now >= st.physx_fast_slash[0];
+            let solid_r = right_sim && now >= st.physx_fast_slash[1];
+            let mut caps: Vec<([f32; 3], [f32; 3], f32, u32)> = Vec::with_capacity(32);
+            const SLOT_NAMES: [&str; 11] = [
+                "Head", "Chest", "Hips", "LeftArm", "RightArm",
+                "LeftForeArm", "RightForeArm", "LeftHand", "RightHand",
+                "LegLeft", "LegRight",
+            ];
+            const BONES: [(usize, usize, f32, f32); 9] = [
+                (2, 1, 0.145, 0.0),
+                (1, 0, 0.085, 0.0),
+                (0, 0, 0.105, 0.08),
+                (3, 5, 0.062, 0.0),
+                (4, 6, 0.062, 0.0),
+                (5, 7, 0.052, 0.0),
+                (6, 8, 0.052, 0.0),
+                (2, 9, 0.105, 0.0),
+                (2, 10, 0.105, 0.0),
+            ];
+            for &(_, ref wh) in &st.physx_npcs {
+                if caps.len() >= 31 {
+                    break;
+                }
+                let npc = wh.lock();
+                if npc.is_null() || r::b(&npc, "IsDead", &[]) || r::b(&npc, "IsRagdolling", &[]) || !r::b(&npc, "IsActive", &[]) {
+                    continue;
+                }
+                let imp_l = crate::mechanics::blade::pierce::is_pierce_or_lodged(0);
+                let imp_r = crate::mechanics::blade::pierce::is_pierce_or_lodged(1);
+                let mask = (if solid_l && !imp_l { 1u32 } else { 0 }) | (if solid_r && !imp_r { 2u32 } else { 0 });
+                if mask == 0 {
+                    continue;
+                }
+                let mut added = 0usize;
+                let slots = r::o(&npc, "GetSlotComponent", &[]);
+                if !slots.is_null() {
+                    let mut pts: [Option<[f32; 3]>; 11] = [None; 11];
+                    for (idx, name) in SLOT_NAMES.iter().enumerate() {
+                        if let Some(wt) = crate::blade_natives::slot_frame(slots.instance, CName::hashed(name).0) {
+                            let p = wt.position();
+                            if p.iter().all(|v| v.is_finite()) {
+                                pts[idx] = Some(p);
+                            }
+                        }
+                    }
+                    for &(ia, ib, rad, z_add) in &BONES {
+                        if caps.len() >= 31 {
+                            break;
+                        }
+                        if let (Some(pa), Some(mut pb)) = (pts[ia], pts[ib]) {
+                            pb[2] += z_add;
+                            caps.push((pa, pb, rad, mask));
+                            added += 1;
+                        }
+                    }
+                }
+                if added == 0 && caps.len() <= 30 {
+                    if let Ok(pos) = crate::mechanics::belt::m::<[f32; 4]>(&npc, "GetWorldPosition", &[]) {
+                        if pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite() {
+                            caps.push(([pos[0], pos[1], pos[2] + 0.30], [pos[0], pos[1], pos[2] + 1.32], 0.155, mask));
+                            caps.push(([pos[0], pos[1], pos[2] + 1.48], [pos[0], pos[1], pos[2] + 1.66], 0.105, mask));
+                        }
+                    }
+                }
+            }
+            bp_blade::push_npc_capsules_raw(&caps);
+            st.physx_people_active = !caps.is_empty();
+        } else if st.physx_people_active {
+            bp_blade::push_npc_capsules_raw(&[]);
+            st.physx_people_active = false;
+        }
+    }
+
+    // Exact `init.lua:4401-4489`: WallStop fallback when native PhysX walls are unavailable/disabled (or Katana).
+    let native_walls = census_ok;
+    let wall_stop_on = CFG.wall_stop.load(Ordering::Relaxed);
+    if (native_walls && !is_katana && !is_knife) || !wall_stop_on {
+        for s in 0..2 {
+            if st.wall_hold[s] {
+                st.wall_hold[s] = false;
+                clear_constraint(s as i32);
+            }
+            st.wall_plane[s] = None;
+        }
+        return;
+    }
+    let sq = crate::mechanics::game_system("GetSpatialQueriesSystem");
+    if sq.is_null() {
+        return;
+    }
+    for side in 0..2 {
+        let mut blade = blades[side];
+        if native_walls && blade.is_none_or(|b| !b.is_katana && !b.is_knife) {
+            blade = None;
+        }
+        let gripping = grips[side] >= 0.42;
+        let active_blade = blade.filter(|b| {
+            (b.is_katana || b.is_knife || !gripping)
+                && snap.valid
+                && snap.hand_valid[side]
+                && !st.surface_stab.is_active(side)
+                && !crate::mechanics::blade::pierce::is_pierce_or_lodged(side)
+        });
+        if st.surface_stab.is_active(side) {
+            st.wall_hold[side] = false;
+            st.wall_plane[side] = None;
+            continue;
+        }
+        if let Some(b) = active_blade {
+            let tracked_wrist = blade_wrists[side].unwrap_or(snap.hand_world_pos[side]);
+            let wrist = raw_hands[side].unwrap_or(tracked_wrist);
+            let shift = sub3(wrist, tracked_wrist);
+            let free_base = v3_add(b.base, shift);
+            let free_tip = v3_add(b.tip, shift);
+            let prev = st.wall_plane[side];
+            let mut tr = TraceHit::default();
+            let mut hit = false;
+            if let Some(pp) = prev {
+                let depth = dot3(sub3(free_tip, pp.point), pp.normal);
+                let contact_tip = v3_add(free_tip, v3_mul(pp.normal, -depth));
+                let s0 = v3_add(contact_tip, v3_mul(pp.normal, 0.035));
+                let s1 = v3_add(contact_tip, v3_mul(pp.normal, -0.035));
+                hit = raycast_group(&sq, s0, s1, "Static", false, false, &mut tr);
+            }
+            if !hit {
+                let axis = norm3(sub3(free_tip, free_base));
+                let ext = v3_add(free_tip, v3_mul(axis, 0.012));
+                hit = raycast_group(&sq, free_base, ext, "Static", false, false, &mut tr);
+            }
+            let plane = if hit && tr.pos.iter().all(|v| v.is_finite()) && len3(tr.normal) > 0.5 {
+                let (p, n) = if let Some(pp) = prev {
+                    if dot3(pp.normal, tr.normal) >= 0.98 && dot3(sub3(tr.pos, pp.point), tr.normal).abs() <= 0.012 {
+                        (pp.point, pp.normal)
+                    } else {
+                        (tr.pos, tr.normal)
+                    }
+                } else {
+                    (tr.pos, tr.normal)
+                };
+                let wp = WallPlane { point: p, normal: n, at: now };
+                st.wall_plane[side] = Some(wp);
+                Some(wp)
+            } else if let Some(pp) = prev.filter(|pp| now - pp.at <= 0.035) {
+                Some(pp)
+            } else {
+                st.wall_plane[side] = None;
+                None
+            };
+            if let Some(wp) = plane {
+                let pen = dot3(sub3(free_tip, wp.point), wp.normal)
+                    .min(dot3(sub3(free_base, wp.point), wp.normal));
+                if (-0.42..=0.006).contains(&pen) {
+                    let plane_wrist = v3_add(wrist, v3_mul(wp.normal, 0.003 - pen));
+                    configure_constraint(side as i32, ConstraintMode::WallStop, Some(plane_wrist), wp.normal, 0.14);
+                    if !st.wall_hold[side] && now - st.wall_cue[side] >= 0.28 {
+                        st.wall_cue[side] = now;
+                        play_haptic(if side == 0 { 1 } else { 2 }, 0.30, 32.0);
+                        play_sound(player, "w_cyb_mantis_scrape_medium");
+                    }
+                    st.wall_hold[side] = true;
+                } else if st.wall_hold[side] {
+                    st.wall_hold[side] = false;
+                    clear_constraint(side as i32);
+                }
+            } else if st.wall_hold[side] {
+                st.wall_hold[side] = false;
+                clear_constraint(side as i32);
+            }
+        } else if st.wall_hold[side] {
+            st.wall_hold[side] = false;
+            st.wall_plane[side] = None;
+            clear_constraint(side as i32);
+        }
+    }
+}
+
+fn collect_nearby_npc_handles(player: &Handle, max_dist: f32, limit: usize, out: &mut Vec<(u64, WeakHandle)>) {
+    let ts = crate::mechanics::game_system("GetTargetingSystem");
+    if ts.is_null() {
+        return;
+    }
+    let Some(mut qs) = r::new_struct("TargetSearchQuery") else { return };
+    let qv = r::val(&qs);
+    r::set(&qv, "testedSet", r::ev("TargetingSet", "Complete"));
+    r::set(&qv, "maxDistance", f64::from(max_dist));
+    r::set(&qv, "filterObjectByDistance", 1.0);
+    r::set(&qv, "ignoreInstigator", 1.0);
+    if let (Some(filter), Some(sf)) = (rt::global_call("TSF_NPC", &[]), qv.f("searchFilter")) {
+        // SAFETY: filter value matches `searchFilter` field type.
+        unsafe { sf.ty.assign(sf.ptr, filter.as_ptr().cast()) };
+    }
+    let Some((_, outs)) = rt::call_outs(
+        &ts,
+        "GetTargetParts",
+        &[A::H(player), A::P(qs.as_mut_ptr().cast_const().cast())],
+        1,
+    ) else {
+        return;
+    };
+    let Some(parts) = outs.first() else { return };
+    for part in r::items(&Val::of(parts)).into_iter().take(24) {
+        if out.len() >= limit {
+            break;
+        }
+        let comp = rt::static_call("TS_TargetPartInfo", "GetComponent", &[A::P(part.ptr.cast_const())])
+            .map(|o| Val::of(&o).handle())
+            .unwrap_or_else(Handle::null);
+        let ent = r::o(&comp, "GetEntity", &[]);
+        if ent.is_null() || !r::is_a(&ent, "NPCPuppet") || r::b(&ent, "IsDead", &[]) {
+            continue;
+        }
+        let eid = crate::mechanics::melee::entity_id(&ent);
+        if eid != 0 && !out.iter().any(|(k, _)| *k == eid) {
+            out.push((eid, WeakHandle::from_handle(&ent)));
+        }
     }
 }
 
@@ -1496,7 +2478,7 @@ pub(in crate::mechanics) fn dev_cmd(args: &str) -> String {
             with_state(|st| {
                 let (mp, mb, bd, cg) = parry::stats();
                 format!(
-                    "enabled={} deploy=({:.2},{:.2},inst={}) hybrid(installed={},open={},prog={:.2},strikes={}) mode={:?} heat=({:.2},{:.2}) blood=({:.2},{:.2}) parry(m={},blk={},bul={},xg={}) scratches={} tires={} clashes={} chiburi={} drips={} quenches={} corpseDism={} climbs={} backflips={} dives={} katana({})",
+                    "enabled={} deploy=({:.2},{:.2},inst={}) hybrid(installed={},open={},prog={:.2},strikes={}) mode={:?} heat=({:.2},{:.2}) blood=({:.2},{:.2}) parry(m={},blk={},bul={},xg={}) scratches={} stabs={} planted={} tires={} clashes={} chiburi={} drips={} quenches={} corpseDism={} climbs={} backflips={} dives={} lean(hips={},steps={},wall={},pins={}) katana({})",
                     CFG.enabled.load(Ordering::Relaxed),
                     st.deploy.progress(0),
                     st.deploy.progress(1),
@@ -1512,6 +2494,8 @@ pub(in crate::mechanics) fn dev_cmd(args: &str) -> String {
                     st.effects.blood(1),
                     mp, mb, bd, cg,
                     st.effects.scratch_count,
+                    st.surface_stab.stab_count,
+                    st.planted_blade.embedded_count,
                     st.effects.tire_pop_count,
                     st.effects.clash_count,
                     st.effects.chiburi_count,
@@ -1521,11 +2505,120 @@ pub(in crate::mechanics) fn dev_cmd(args: &str) -> String {
                     st.traversal.climb_count,
                     st.traversal.backflip_count,
                     st.traversal.dive_count,
+                    st.body_lean.pelvis_active_count,
+                    st.body_lean.steps_taken_total,
+                    st.wall_struggle.struggle_count,
+                    st.wall_struggle.corpse_pin_count,
                     st.katana.summary(),
                 )
             })
         }
-        "perf" => with_state(|st| st.perf.report()),
+        "perf" => {
+            if let Some(arg) = parts.get(1).copied() {
+                if arg == "on" || arg == "1" {
+                    PERF_ENABLED.store(true, Ordering::Relaxed);
+                    with_state(|st| st.perf = PerfStats::default());
+                    return "bp perf sampling enabled".to_string();
+                } else if arg == "off" || arg == "0" {
+                    PERF_ENABLED.store(false, Ordering::Relaxed);
+                    return "bp perf sampling disabled".to_string();
+                } else if arg == "reset" {
+                    with_state(|st| st.perf = PerfStats::default());
+                    return "bp perf counters reset".to_string();
+                }
+            }
+            with_state(|st| st.perf.report())
+        }
+        "inspect" => {
+            let p_names = [
+                "pco_mantis_stowed_left",
+                "pco_mantis_stowed_right",
+                "pco_mantis_hybrid_slots",
+                "pco_mantis_hybrid_edge_left",
+                "pco_mantis_hybrid_mech_left",
+                "pco_mantis_hybrid_skin_left",
+                "pco_mantis_hybrid_edge_right",
+                "pco_mantis_hybrid_mech_right",
+                "pco_mantis_hybrid_skin_right",
+            ];
+            let mut p_found = 0usize;
+            let mut p_missing = Vec::new();
+            let mut stowed_masks = [0u64; 2];
+            for (idx, name) in p_names.iter().enumerate() {
+                let c = r::o(&player, "FindComponentByName", &[A::Name(CName::hashed(name).0)]);
+                if !c.is_null() {
+                    p_found += 1;
+                    if idx < 2 {
+                        stowed_masks[idx] = rt::field(&c, "chunkMask")
+                            .map(|f| unsafe { *(f.ptr as *const u64) })
+                            .unwrap_or(0);
+                    }
+                } else {
+                    p_missing.push(*name);
+                }
+            }
+            let w = crate::mechanics::frame_active_weapon(&player).unwrap_or_else(|_| Handle::null());
+            let (w_root, w_fin, w_fin_mask) = if w.is_null() {
+                (false, false, 0u64)
+            } else {
+                let cr = r::o(&w, "FindComponentByName", &[A::Name(CName::hashed("pco_katana_root").0)]);
+                let cf = r::o(&w, "FindComponentByName", &[A::Name(CName::hashed("pco_katana_finish").0)]);
+                let fm = if cf.is_null() {
+                    0
+                } else {
+                    rt::field(&cf, "chunkMask")
+                        .map(|f| unsafe { *(f.ptr as *const u64) })
+                        .unwrap_or(0)
+                };
+                (!cr.is_null(), !cf.is_null(), fm)
+            };
+            let ov = with_state(|st| st.effects.overlay_summary());
+            format!(
+                "player_pco={p_found}/9 missing={:?} stowed_masks=({:#x},{:#x}) weapon_pco(root={w_root},finish={w_fin},mask={w_fin_mask:#x}) {ov}",
+                p_missing, stowed_masks[0], stowed_masks[1]
+            )
+        }
+        "physx" => {
+            let s = cvr_rig::vrik::physhands::bp_blade::stats();
+            let touch = (
+                cvr_rig::vrik::physhands::bp_blade::is_touching_world(0),
+                cvr_rig::vrik::physhands::bp_blade::is_touching_world(1),
+            );
+            let imp = (
+                cvr_rig::vrik::physhands::bp_blade::impale_count(0),
+                cvr_rig::vrik::physhands::bp_blade::impale_count(1),
+            );
+            let cm = (
+                cvr_rig::vrik::blade_pose::constraint_mode(0),
+                cvr_rig::vrik::blade_pose::constraint_mode(1),
+            );
+            format!(
+                "physx avail={} enabled={} census={} sim={} fetch={} scenes={} actors={} npcs={} bits=({},{}) statics={} contacts=({},{}) touch=({},{}) impale=({},{}) off=({:.3}m,{:.3}m) ang=({:.1}d,{:.1}d) constraint=({:?},{:?})",
+                cvr_rig::vrik::physhands::bp_blade::available(),
+                s.enabled,
+                s.census_ready,
+                s.sim_steps,
+                s.fetch_steps,
+                s.world_scene_changes,
+                s.active_actors,
+                s.active_npc_capsules,
+                s.filter_group_bit_l,
+                s.filter_group_bit_r,
+                s.census_statics,
+                s.contacts_l,
+                s.contacts_r,
+                touch.0,
+                touch.1,
+                imp.0,
+                imp.1,
+                s.feedback_off_l,
+                s.feedback_off_r,
+                s.feedback_ang_l,
+                s.feedback_ang_r,
+                cm.0,
+                cm.1,
+            )
+        }
         "deploy" | "retract" => {
             let open = sub == "deploy";
             let which = parts.get(1).copied().unwrap_or("both");

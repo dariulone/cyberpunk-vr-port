@@ -499,21 +499,29 @@ unsafe fn palm(right: bool) -> [f32; 3] {
         g_VRPalmModelL
     }
 }
+/// Direct Rust getter for `VRPalmWorldPos(right)` (avoids RED4ext script VM round-trip).
+///
+/// # Safety
+/// Reads the same frame globals as `VRPalmWorldPos` on the main thread.
+pub unsafe fn palm_world_pos(right: bool) -> [f32; 4] {
+    if g_VRPalmModelValid == 0 || g_VRViewWorldValid == 0 {
+        return [0.0; 4];
+    }
+    let idx = if right { g_VRPalmRIdx } else { g_VRPalmLIdx };
+    if idx < 0 {
+        return [0.0; 4];
+    }
+    let w = world_of(palm(right));
+    [w.x, w.y, w.z, w.w]
+}
 /// VRPalmWorldPos(right) -> Vector4: the solved palm in world space (W = 1 once the skeleton was solved).
 #[no_mangle]
 pub unsafe extern "C" fn VRPalmWorldPos(_this: *mut c_void, frame: *mut Frame, out: *mut Vector4, _unused: i64) {
     let mut right = 1i32;
     params!(frame, right);
     let Some(out) = out.as_mut() else { return };
-    *out = ZERO4;
-    if g_VRPalmModelValid == 0 || g_VRViewWorldValid == 0 {
-        return;
-    }
-    let idx = if right != 0 { g_VRPalmRIdx } else { g_VRPalmLIdx };
-    if idx < 0 {
-        return;
-    }
-    *out = world_of(palm(right != 0));
+    let w = palm_world_pos(right != 0);
+    *out = v4(w[0], w[1], w[2], w[3]);
 }
 /// VRHandStop(right, active, world) -> Bool: a physics-resolved hand position (world) for the arm solve to stop at.
 #[no_mangle]
@@ -560,16 +568,51 @@ pub(super) unsafe fn world_delta_to_model_rot(delta_world: [f32; 4]) -> Option<[
     let tmp = mul(&w2m, &delta_world);
     Some(norm(mul(&tmp, &m2w)))
 }
+/// Direct Rust getter for `VRWorldToModel(world)`.
+///
+/// # Safety
+/// Main-thread frame globals read.
+pub unsafe fn world_to_model_v4(world: [f32; 4]) -> [f32; 4] {
+    let Some((w2m, aw, am)) = world_model_frame() else { return [0.0; 4] };
+    let m = rotate(&w2m, &[world[0] - aw[0], world[1] - aw[1], world[2] - aw[2]]);
+    [am[0] + m[0], am[1] + m[1], am[2] + m[2], 1.0]
+}
+/// Direct Rust getter for `VRWorldDirToModel(dir)`.
+///
+/// # Safety
+/// Main-thread frame globals read.
+pub unsafe fn world_dir_to_model_v4(dir: [f32; 4]) -> [f32; 4] {
+    let Some((w2m, _, _)) = world_model_frame() else { return [0.0; 4] };
+    let m = rotate(&w2m, &[dir[0], dir[1], dir[2]]);
+    [m[0], m[1], m[2], 1.0]
+}
+/// Direct Rust getter for `VRHandRawModel(right)`.
+///
+/// # Safety
+/// Main-thread frame globals read.
+pub unsafe fn hand_raw_model(right: bool) -> [f32; 4] {
+    let side = usize::from(right);
+    if g_VRHandRawValid[side] == 0 {
+        return [0.0; 4];
+    }
+    let p = g_VRHandRawModel[side];
+    [p[0], p[1], p[2], 1.0]
+}
+/// Direct Rust getter for `VRHandRawRot(right)`.
+///
+/// # Safety
+/// Main-thread frame globals read.
+pub unsafe fn hand_raw_rot(right: bool) -> [f32; 4] {
+    g_VRHandRawRot[usize::from(right)]
+}
 /// VRWorldToModel(world) -> Vector4 (W = 1 when the frame pair is ready).
 #[no_mangle]
 pub unsafe extern "C" fn VRWorldToModel(_this: *mut c_void, frame: *mut Frame, out: *mut Vector4, _unused: i64) {
     let mut world = Vector4::default();
     params!(frame, world);
     let Some(out) = out.as_mut() else { return };
-    *out = ZERO4;
-    let Some((w2m, aw, am)) = world_model_frame() else { return };
-    let m = rotate(&w2m, &[world.x - aw[0], world.y - aw[1], world.z - aw[2]]);
-    *out = v4(am[0] + m[0], am[1] + m[1], am[2] + m[2], 1.0);
+    let m = world_to_model_v4([world.x, world.y, world.z, world.w]);
+    *out = v4(m[0], m[1], m[2], m[3]);
 }
 /// VRWorldDirToModel(dir) -> Vector4: a direction, rotation only.
 #[no_mangle]
@@ -577,10 +620,8 @@ pub unsafe extern "C" fn VRWorldDirToModel(_this: *mut c_void, frame: *mut Frame
     let mut dir = Vector4::default();
     params!(frame, dir);
     let Some(out) = out.as_mut() else { return };
-    *out = ZERO4;
-    let Some((w2m, _, _)) = world_model_frame() else { return };
-    let m = rotate(&w2m, &[dir.x, dir.y, dir.z]);
-    *out = v4(m[0], m[1], m[2], 1.0);
+    let m = world_dir_to_model_v4([dir.x, dir.y, dir.z, dir.w]);
+    *out = v4(m[0], m[1], m[2], m[3]);
 }
 /// VRHandRawModel(right) -> Vector4: where tracking alone puts the hand, model space.
 #[no_mangle]
@@ -588,21 +629,15 @@ pub unsafe extern "C" fn VRHandRawModel(_this: *mut c_void, frame: *mut Frame, o
     let mut right = 1i32;
     params!(frame, right);
     let Some(out) = out.as_mut() else { return };
-    *out = ZERO4;
-    let side = if right != 0 { 1 } else { 0 };
-    if g_VRHandRawValid[side] == 0 {
-        return;
-    }
-    let p = g_VRHandRawModel[side];
-    *out = v4(p[0], p[1], p[2], 1.0);
+    let p = hand_raw_model(right != 0);
+    *out = v4(p[0], p[1], p[2], p[3]);
 }
 /// VRHandRawRot(right) -> Quaternion: the tracked hand rotation, model space.
 #[no_mangle]
 pub unsafe extern "C" fn VRHandRawRot(_this: *mut c_void, frame: *mut Frame, out: *mut Quaternion, _unused: i64) {
     let mut right = 1i32;
     params!(frame, right);
-    let side = if right != 0 { 1 } else { 0 };
-    put(out, q4(g_VRHandRawRot[side]));
+    put(out, q4(hand_raw_rot(right != 0)));
 }
 /// VRHandMotion(right, spin) -> Vector4: the controller's velocity (m/s at the hand's scale) or angular velocity
 /// (rad/s) as the runtime measures it, in the model's axes (W = 1 when valid).
@@ -628,22 +663,49 @@ pub unsafe extern "C" fn VRHandMotion(_this: *mut c_void, frame: *mut Frame, out
     let m = rotate(&g_VRCamModelRot, &game);
     *out = v4(m[0], m[1], m[2], 1.0);
 }
-/// VRHandStopModel(right, active, model) -> Bool: hold the hand at a model-space position.
-#[no_mangle]
-pub unsafe extern "C" fn VRHandStopModel(_this: *mut c_void, frame: *mut Frame, out: *mut bool, _unused: i64) {
-    let (mut right, mut active, mut model) = (1i32, false, Vector4::default());
-    params!(frame, right, active, model);
+/// Direct Rust helper for `VRHandStopModel(right, active, model)`.
+///
+/// # Safety
+/// Mutates main-thread hand-stop globals (same as `VRHandStopModel`).
+pub unsafe fn hand_stop_model(right: i32, active: bool, model: [f32; 4]) -> bool {
     let side = if right != 0 { 1 } else { 0 };
     if !active {
         g_VRHandStopValid[side] = 0;
         g_VRHandRotLockOn[side] = 0;
         super::arm::set_rel_stop(side, None);
-        put(out, true);
-        return;
+        return true;
     }
-    g_VRHandStopModel[side] = [model.x, model.y, model.z];
+    g_VRHandStopModel[side] = [model[0], model[1], model[2]];
     g_VRHandStopValid[side] = 1;
-    put(out, true);
+    true
+}
+/// Direct Rust helper for `VRHandStopRot(side, active, qi, qj, qk, qr)`.
+///
+/// # Safety
+/// Mutates main-thread hand-rotation-lock globals (same as `VRHandStopRot`).
+pub unsafe fn hand_stop_rot(side: i32, active: i32, qi: f32, qj: f32, qk: f32, qr: f32) -> bool {
+    if !(0..=1).contains(&side) {
+        return false;
+    }
+    let s = side as usize;
+    if active == 0 {
+        g_VRHandRotLockOn[s] = 0;
+        return true;
+    }
+    let len = sqrt(qi * qi + qj * qj + qk * qk + qr * qr);
+    if len < 1e-4 {
+        return false;
+    }
+    g_VRHandRotLock[s] = [qi / len, qj / len, qk / len, qr / len];
+    g_VRHandRotLockOn[s] = 1;
+    true
+}
+/// VRHandStopModel(right, active, model) -> Bool: hold the hand at a model-space position.
+#[no_mangle]
+pub unsafe extern "C" fn VRHandStopModel(_this: *mut c_void, frame: *mut Frame, out: *mut bool, _unused: i64) {
+    let (mut right, mut active, mut model) = (1i32, false, Vector4::default());
+    params!(frame, right, active, model);
+    put(out, hand_stop_model(right, active, [model.x, model.y, model.z, model.w]));
 }
 /// VRHandStopRot(side, active, qi, qj, qk, qr) -> Bool: the wrist rotation lock (model space) the arm solve takes
 /// instead of the controller's twist.
@@ -652,23 +714,19 @@ pub unsafe extern "C" fn VRHandStopRot(_this: *mut c_void, frame: *mut Frame, ou
     let (mut side, mut active) = (0i32, 0i32);
     let (mut qi, mut qj, mut qk, mut qr) = (0.0f32, 0.0f32, 0.0f32, 1.0f32);
     params!(frame, side, active, qi, qj, qk, qr);
-    put(out, false);
-    if !(0..=1).contains(&side) {
-        return;
+    put(out, hand_stop_rot(side, active, qi, qj, qk, qr));
+}
+/// Direct Rust getter for `VRHandRawWorld(right)` (avoids RED4ext script VM round-trip).
+///
+/// # Safety
+/// Reads the same frame globals as `VRHandRawWorld` on the main thread.
+pub unsafe fn hand_raw_world(right: bool) -> [f32; 4] {
+    let side = usize::from(right);
+    if g_VRHandRawValid[side] == 0 || g_VRPalmModelValid == 0 || g_VRViewWorldValid == 0 {
+        return [0.0; 4];
     }
-    let s = side as usize;
-    if active == 0 {
-        g_VRHandRotLockOn[s] = 0;
-        put(out, true);
-        return;
-    }
-    let len = sqrt(qi * qi + qj * qj + qk * qk + qr * qr);
-    if len < 1e-4 {
-        return;
-    }
-    g_VRHandRotLock[s] = [qi / len, qj / len, qk / len, qr / len];
-    g_VRHandRotLockOn[s] = 1;
-    put(out, true);
+    let w = world_of(g_VRHandRawModel[side]);
+    [w.x, w.y, w.z, w.w]
 }
 /// VRHandRawWorld(right) -> Vector4: where tracking alone would put the hand, world space (W = 0 before the frame
 /// pair is ready).
@@ -677,12 +735,8 @@ pub unsafe extern "C" fn VRHandRawWorld(_this: *mut c_void, frame: *mut Frame, o
     let mut right = 1i32;
     params!(frame, right);
     let Some(out) = out.as_mut() else { return };
-    *out = ZERO4;
-    let side = if right != 0 { 1 } else { 0 };
-    if g_VRHandRawValid[side] == 0 || g_VRPalmModelValid == 0 || g_VRViewWorldValid == 0 {
-        return;
-    }
-    *out = world_of(g_VRHandRawModel[side]);
+    let v = hand_raw_world(right != 0);
+    *out = v4(v[0], v[1], v[2], v[3]);
 }
 /// VRHandStopDeadband(metres) -> Bool (0..0.30).
 #[no_mangle]
@@ -726,18 +780,35 @@ pub unsafe extern "C" fn VRBoneSnapCount(_this: *mut c_void, frame: *mut Frame, 
     params!(frame);
     put(out, g_VRFKSnapCount);
 }
+/// Direct Rust getter for `VRBoneModelPos(idx)` (avoids RED4ext script VM round-trip).
+///
+/// # Safety
+/// Reads the same solved-bone snapshot as `VRBoneModelPos` on the main thread.
+pub unsafe fn bone_model_pos(idx: i32) -> [f32; 4] {
+    if idx < 0 || idx >= g_VRFKSnapCount || idx as usize >= super::MAX_BONES {
+        return [0.0; 4];
+    }
+    let p = g_VRFKSnapPos[idx as usize];
+    [p[0], p[1], p[2], 1.0]
+}
+/// Direct Rust getter for `VRBoneModelRot(idx)` (avoids RED4ext script VM round-trip).
+///
+/// # Safety
+/// Reads the same solved-bone snapshot as `VRBoneModelRot` on the main thread.
+pub unsafe fn bone_model_rot(idx: i32) -> [f32; 4] {
+    if idx < 0 || idx >= g_VRFKSnapCount || idx as usize >= super::MAX_BONES {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    g_VRFKSnapRot[idx as usize]
+}
 /// VRBoneModelPos(index) -> Vector4: a solved bone, model space (only while SetVRDiagCapture(1) is on).
 #[no_mangle]
 pub unsafe extern "C" fn VRBoneModelPos(_this: *mut c_void, frame: *mut Frame, out: *mut Vector4, _unused: i64) {
     let mut idx = -1i32;
     params!(frame, idx);
     let Some(out) = out.as_mut() else { return };
-    *out = ZERO4;
-    if idx < 0 || idx >= g_VRFKSnapCount || idx as usize >= super::MAX_BONES {
-        return;
-    }
-    let p = g_VRFKSnapPos[idx as usize];
-    *out = v4(p[0], p[1], p[2], 1.0);
+    let v = bone_model_pos(idx);
+    *out = v4(v[0], v[1], v[2], v[3]);
 }
 /// VRBoneModelRot(index) -> Quaternion (identity when out of range).
 #[no_mangle]
@@ -745,16 +816,7 @@ pub unsafe extern "C" fn VRBoneModelRot(_this: *mut c_void, frame: *mut Frame, o
     let mut idx = -1i32;
     params!(frame, idx);
     let Some(out) = out.as_mut() else { return };
-    *out = Quaternion {
-        i: 0.0,
-        j: 0.0,
-        k: 0.0,
-        r: 1.0,
-    };
-    if idx < 0 || idx >= g_VRFKSnapCount || idx as usize >= super::MAX_BONES {
-        return;
-    }
-    *out = q4(g_VRFKSnapRot[idx as usize]);
+    *out = q4(bone_model_rot(idx));
 }
 /// VRPalmModelPos's answer: the raw model-space palm (W = valid).
 ///
@@ -790,32 +852,44 @@ pub unsafe extern "C" fn VRPalmModelRot(_this: *mut c_void, frame: *mut Frame, o
     params!(frame, right);
     put(out, q4(if right != 0 { g_VRPalmModelRotR } else { g_VRPalmModelRotL }));
 }
+/// Direct Rust getter for `VRBodyBonePos(slot)`.
+///
+/// # Safety
+/// Main-thread frame globals read.
+pub unsafe fn body_bone_pos(slot: i32) -> [f32; 4] {
+    if !(0..=10).contains(&slot) || g_VRBodyBoneOk[slot as usize] == 0 {
+        return [0.0; 4];
+    }
+    let p = g_VRBodyBone[slot as usize];
+    [p[0], p[1], p[2], 1.0]
+}
+/// Direct Rust getter for `VRCamModelPos()`.
+///
+/// # Safety
+/// Main-thread frame globals read.
+pub unsafe fn cam_model_pos() -> [f32; 4] {
+    [
+        g_VRCamModelPos[0],
+        g_VRCamModelPos[1],
+        g_VRCamModelPos[2],
+        if g_VRPalmModelValid != 0 { 1.0 } else { 0.0 },
+    ]
+}
 /// VRBodyBonePos(slot) -> Vector4: 0 hips, 1 spine, 2 chest, 3 neck, 4 head, 5-7 left leg, 8-10 right leg.
 #[no_mangle]
 pub unsafe extern "C" fn VRBodyBonePos(_this: *mut c_void, frame: *mut Frame, out: *mut Vector4, _unused: i64) {
     let mut slot = 0i32;
     params!(frame, slot);
     let Some(out) = out.as_mut() else { return };
-    *out = ZERO4;
-    if !(0..=10).contains(&slot) || g_VRBodyBoneOk[slot as usize] == 0 {
-        return;
-    }
-    let p = g_VRBodyBone[slot as usize];
-    *out = v4(p[0], p[1], p[2], 1.0);
+    let p = body_bone_pos(slot);
+    *out = v4(p[0], p[1], p[2], p[3]);
 }
 /// VRCamModelPos() -> Vector4 (W = the palm model is valid).
 #[no_mangle]
 pub unsafe extern "C" fn VRCamModelPos(_this: *mut c_void, frame: *mut Frame, out: *mut Vector4, _unused: i64) {
     params!(frame);
-    put(
-        out,
-        v4(
-            g_VRCamModelPos[0],
-            g_VRCamModelPos[1],
-            g_VRCamModelPos[2],
-            if g_VRPalmModelValid != 0 { 1.0 } else { 0.0 },
-        ),
-    );
+    let p = cam_model_pos();
+    put(out, v4(p[0], p[1], p[2], p[3]));
 }
 
 // ---- the player's own transform, as the engine has it this frame ---------------------------------------------

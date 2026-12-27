@@ -257,6 +257,13 @@ pub(super) fn get<R: crate::script_call::Ret>(board: &Handle, getter: &str, id: 
     unsafe { method::<R>(board.instance, getter, &[Value::Ptr(id)]) }.ok_or_else(|| format!("{getter} failed"))
 }
 
+/// `board:SetInt(id, value, force)` on a live blackboard.
+pub(super) fn set_int(board: &Handle, id: *mut c_void, value: i32, force: bool) -> Result<(), String> {
+    // SAFETY: the caller's board, held; the id in place in its definition.
+    unsafe { method::<()>(board.instance, "SetInt", &[Value::Ptr(id), Value::Int32(value), Value::Bool(force)]) }
+        .ok_or_else(|| "SetInt failed".into())
+}
+
 /// UI_System.IsInMenu, as the modules read it: None when the board is not there.
 pub(super) fn in_menu(defs: &Handle) -> Result<Option<bool>, String> {
     let ui = definition(defs, "UI_System")?;

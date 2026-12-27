@@ -256,6 +256,11 @@ pub unsafe extern "system" fn reset(list: List, allocator: *mut c_void, pso: *mu
             cvr_optics_source_list_reset(list);
             cvr_optics_camera_list_reset(list);
             cvr_lh_list_reset(5, list, allocator, pso, caller, false);
+            crate::virtual_geometry::lod::ledger::reset(list as usize);
+            crate::virtual_geometry::groups::list_reset(list as usize);
+            if crate::virtual_geometry::active() {
+                crate::virtual_geometry::capture::note_list_reset(list as usize);
+            }
         }
         result
     }

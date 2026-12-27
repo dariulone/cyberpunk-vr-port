@@ -358,3 +358,43 @@ pub unsafe extern "C" fn cvr_view_twin_shader_free(shader: *mut TwinShader) {
         drop(unsafe { Box::from_raw(shader) });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_dxc_builds_and_validates_twin_cases() {
+        let Ok(dxc_dir) = std::env::var("CVR_TEST_DXC_DIR") else { return };
+        let Ok(dxil_dir) = std::env::var("CVR_TEST_DXIL_DIR") else { return };
+        let dir_u16: Vec<u16> = dxc_dir.encode_utf16().collect();
+        let mut comp = Compiler::default();
+        assert!(comp.load(&dir_u16), "load failed: {}", String::from_utf8_lossy(&comp.error));
+
+        let dir = std::path::Path::new(&dxil_dir);
+        let vs = std::fs::read(dir.join("vs_b1.dxil")).expect("vs_b1.dxil");
+        let ps_sig = std::fs::read(dir.join("ps_sig_only.dxil")).expect("ps_sig_only.dxil");
+        let ps_b0_b2 = std::fs::read(dir.join("ps_b0_b2.dxil")).expect("ps_b0_b2.dxil");
+        let ps_b1_b3 = std::fs::read(dir.join("ps_b1_b3.dxil")).expect("ps_b1_b3.dxil");
+
+        let r_vs = comp.build(&vs, &[]);
+        assert!(r_vs.ok && !r_vs.unchanged, "vs_b1 failed: {}", String::from_utf8_lossy(&r_vs.error));
+        assert!(r_vs.loads > 0 && r_vs.extracts > 0);
+
+        let r_b0_b2 = comp.build(&ps_b0_b2, &vs);
+        assert!(r_b0_b2.ok && r_b0_b2.unchanged, "ps_b0_b2 failed: {}", String::from_utf8_lossy(&r_b0_b2.error));
+
+        let r_sig = comp.build(&ps_sig, &vs);
+        assert!(r_sig.ok && !r_sig.unchanged && r_sig.linked, "ps_sig_only failed: {}", String::from_utf8_lossy(&r_sig.error));
+        assert_eq!(r_sig.loads, 0);
+
+        let r_b1_b3 = comp.build(&ps_b1_b3, &vs);
+        assert!(r_b1_b3.ok && !r_b1_b3.unchanged, "ps_b1_b3 failed: {}", String::from_utf8_lossy(&r_b1_b3.error));
+        assert_eq!(r_b1_b3.loads, 2, "only b1 and b3 should be twinned, not b0/b2");
+
+        // Write outputs so we can inspect disassembly if needed.
+        let _ = std::fs::write(dir.join("vs_b1.twin.dxil"), &r_vs.container);
+        let _ = std::fs::write(dir.join("ps_sig_only.twin.dxil"), &r_sig.container);
+        let _ = std::fs::write(dir.join("ps_b1_b3.twin.dxil"), &r_b1_b3.container);
+    }
+}

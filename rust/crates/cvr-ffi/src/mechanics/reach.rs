@@ -468,6 +468,13 @@ impl Edible {
         }
     }
 }
+/// A data shard (shard_hold.rs): in a shard case (a loot container with a "shard" mesh; its item as the case names
+/// it), or lying about (its own item).
+#[derive(Clone, Copy)]
+struct Shard {
+    item: Option<[u8; 16]>,
+    case: bool,
+}
 #[derive(Clone)]
 struct Thing {
     id: u64,
@@ -475,7 +482,25 @@ struct Thing {
     item: bool,
     pos: Option<V3>,
     edible: Option<Edible>,
+    shard: Option<Shard>,
     far: bool,
+}
+/// A shard held to be read (S.holding): taken by the hand from its case (a prop in the hand, the case's mesh hidden) or
+/// from where it lay (the thing itself in the hand, as food is held).
+struct Holding {
+    hand: usize,
+    thing: Thing,
+    shard: Shard,
+    start: V3,
+    q: Q,
+    since: f64,
+    prop: Option<super::shard_hold::Prop>,
+    attached: bool,
+    buzz_at: f64,
+    /// in the neck slot (letting go reads it)
+    near: bool,
+    /// the nearest it came to the neck slot (m), logged when it is let go elsewhere
+    closest: f64,
 }
 /// What a hand holds to eat (S.eating).
 struct Eating {
@@ -556,6 +581,8 @@ struct World {
     edible: std::collections::HashMap<u64, Option<Edible>>,
     eating: Option<Eating>,
     swallow: Option<Swallow>,
+    shards: std::collections::HashMap<u64, Option<Shard>>,
+    holding: Option<Holding>,
     lit: Option<(Thing, i32)>,
     said_outline: bool,
 }
@@ -593,6 +620,8 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
             edible: Default::default(),
             eating: None,
             swallow: None,
+            shards: Default::default(),
+            holding: None,
             lit: None,
             said_outline: false,
         },
@@ -859,7 +888,7 @@ fn refresh(w: &mut World, pl: &Handle) {
                 let id = entity_id(&e)?;
                 if seen.insert(id) && usable(&e) {
                     let item = is_a(&e, "gameItemDropObject") || is_a(&e, "gameItemObject");
-                    let mut thing = Thing { id, entity: e, item, pos: None, edible: None, far: false };
+                    let mut thing = Thing { id, entity: e, item, pos: None, edible: None, shard: None, far: false };
                     if item {
                         if !w.edible.contains_key(&id) {
                             if let Some(e) = edible_of(&thing.entity) {
@@ -869,6 +898,12 @@ fn refresh(w: &mut World, pl: &Handle) {
                         thing.edible = w.edible.get(&id).copied().flatten();
                         thing.far = thing.edible.is_some() || is_a(&thing.entity, "gameItemDropObject");
                     }
+                    if !w.shards.contains_key(&id) {
+                        if let Some(s) = shard_of(&thing.entity, item) {
+                            w.shards.insert(id, s);
+                        }
+                    }
+                    thing.shard = w.shards.get(&id).copied().flatten();
                     list.push(thing);
                 }
             }
@@ -914,6 +949,80 @@ fn edible_of(e: &Handle) -> Option<Option<Edible>> {
     let drink = action("GetDrinkAction").is_some_and(|a| !a.is_null());
     let eat = action("GetEatAction").is_some_and(|a| !a.is_null());
     Some((drink || eat).then_some(Edible { item, drink }))
+}
+/// The data shard a thing is (shard_hold.rs): None before it answers, Some(None) for none. A shard case is a loot
+/// container with a "shard" mesh (ShardCaseContainer), its item the one it names (itemTDBID; the exact one, seed and
+/// all, is read from the case as it is taken); a shard lying about is an item with a read action, or an encrypted one's
+/// crack.
+fn shard_of(e: &Handle, item: bool) -> Option<Option<Shard>> {
+    if !item {
+        if !is_a(e, "gameLootContainerBase") {
+            return Some(None);
+        }
+        let mesh = super::lobby_spawn::find_comp(e, "shard");
+        if mesh.is_null() {
+            return Some(None);
+        }
+        let tdb = super::menu_rt::pf(e, "itemTDBID").filter(|v| v.ty.size() >= 8).map_or(0u64, |v| {
+            // SAFETY: a TweakDBID, 8 bytes.
+            unsafe { *(v.ptr as *const u64) }
+        });
+        let item = (tdb != 0)
+            .then(|| super::belt::st::<[u64; 2]>("ItemID", "FromTDBID", &[Value::U64(tdb)]))
+            .flatten()
+            // SAFETY: an ItemID's 16 bytes.
+            .map(|id| unsafe { core::mem::transmute::<[u64; 2], [u8; 16]>(id) });
+        return Some(Some(Shard { item, case: true }));
+    }
+    let io = if is_a(e, "gameItemDropObject") { h(e, "GetItemObject", &[]).ok()? } else { e.clone() };
+    if !is_a(&io, "gameItemObject") {
+        return None;
+    }
+    let item = item_id(&io).ok()?;
+    let action = |name: &str| {
+        let values = [Value::Ptr(item.as_ptr().cast())];
+        let f = crate::script_call::static_function_for("ItemActionsHelper", name, &values)?;
+        // SAFETY: a static with the ItemID in place.
+        unsafe { crate::script_call::invoke_handle(core::ptr::null_mut(), f, &values) }
+    };
+    let shard = action("GetReadAction").is_some_and(|a| !a.is_null()) || action("GetCrackAction").is_some_and(|a| !a.is_null());
+    Some(shard.then_some(Shard { item: Some(item), case: false }))
+}
+/// The item a shard case holds (its first, with its seed): TransactionSystem.GetItemList on the case.
+fn case_item(case: &Handle) -> Option<[u8; 16]> {
+    use super::lobby_rtti::{self as rt, A};
+    let ts = super::game_system("GetTransactionSystem");
+    if ts.is_null() {
+        return None;
+    }
+    let (_, outs) = rt::call_outs(&ts, "GetItemList", &[A::H(case)], 1)?;
+    let list = super::menu_rt::items(&super::lobby_rtti::Val::of(outs.first()?));
+    let data = list.first()?.handle();
+    let id = super::menu_rt::id16(&data, "GetID", &[]);
+    // SAFETY: an ItemID's 16 bytes.
+    (id.tdbid() != 0).then(|| unsafe { core::mem::transmute::<[u64; 2], [u8; 16]>(id.0) })
+}
+/// The item the game's loot prompt offers now (LootData.itemIDs[0]), when it is on the thing `owner`.
+fn offered_item(owner: u64) -> Option<[u8; 16]> {
+    let defs = super::boards::defs().ok()?;
+    let d = super::boards::definition(&defs, "UIInteractions").ok()?;
+    let board = super::boards::system_board(d).ok()?;
+    if board.is_null() {
+        return None;
+    }
+    super::boards::variant_struct(&board, super::boards::field(d, "LootData").ok()?, |data, class| {
+        // SAFETY: the LootData value's fields; itemIDs is a DynArray<ItemID> (its entries first, its size at 0x0C).
+        unsafe {
+            let active = *(field_in(data, class, "isActive").ok()?.0 as *const bool);
+            let id = *(field_in(data, class, "ownerId").ok()?.0 as *const u64);
+            let arr = field_in(data, class, "itemIDs").ok()?.0 as *const u8;
+            let entries = *(arr as *const *const [u8; 16]);
+            let size = *(arr.add(0x0C) as *const u32);
+            (active && id == owner && size > 0 && !entries.is_null()).then(|| *entries)
+        }
+    })
+    .ok()
+    .flatten()
 }
 /// Where a thing is this frame: its origin, nudged up a little for loot (a drop's origin is its bottom).
 fn where_of(t: &Thing) -> Option<V3> {
@@ -1306,6 +1415,196 @@ fn swallow_frame(w: &mut World, pl: &Handle) {
     }
 }
 
+// ---- data shards in the hand (shard_hold.rs): held in the pinch, taken and read at the neck slot
+/// The grip takes a shard: a case's opens and its shard comes to the hand as the prop; one lying about comes itself.
+/// Nothing is taken yet.
+fn hold_shard(w: &mut World, pl: &Handle, hand: usize, t: &Thing) {
+    let Some(mut shard) = t.shard else { return };
+    if w.holding.is_some() {
+        return;
+    }
+    let (start, q) = placed_now(t).unwrap_or(([0.0; 3], [0.0, 0.0, 0.0, 1.0]));
+    let mut prop = None;
+    if shard.case {
+        // a case read before is empty: nothing to take
+        if super::menu_rt::b(&t.entity, "IsEmpty", &[]) {
+            log!("[VRShard] the case {} is empty (from Rust)\n", t.id);
+            w.snubbed.insert(t.id, w.time + SNUB);
+            return;
+        }
+        // the exact item, seed and all: the case's own, else the game's prompt's
+        if let Some(item) = case_item(&t.entity).or_else(|| offered_item(t.id)) {
+            shard.item = Some(item);
+        }
+        super::shard_hold::open_case(&t.entity);
+        super::shard_hold::case_shard_shown(&t.entity, false);
+        let at = super::shard_hold::pinch_world(pl, hand).map_or(w.hands[hand - 1].pos.unwrap_or(start), |(p, _)| p);
+        prop = Some(super::shard_hold::Prop::spawn(hand, at, q));
+    }
+    w.holding = Some(Holding { hand, thing: t.clone(), shard, start, q, since: w.time, prop, attached: false, buzz_at: 0.0, near: false, closest: f64::INFINITY });
+    log!("[VRShard] holding the shard {} from {} in the {} hand (from Rust)\n", t.id, if shard.case { "its case" } else { "where it lay" }, if hand == 1 { "left" } else { "right" });
+    haptic(hand);
+}
+/// The shard let go: a case's comes back into its case (the prop gone), one lying about back where it lay.
+fn let_shard_go(w: &mut World, back: bool) {
+    let Some(hd) = w.holding.take() else { return };
+    super::shard_hold::pinch(hd.hand, false);
+    if let Some(prop) = hd.prop {
+        prop.remove();
+    }
+    if hd.shard.case {
+        if back {
+            super::shard_hold::case_shard_shown(&hd.thing.entity, true);
+            super::shard_hold::close_case(&hd.thing.entity);
+        }
+    } else {
+        if hd.attached {
+            detach(&hd.thing.entity);
+        }
+        if back && alive(&hd.thing.entity) {
+            place(&hd.thing.entity, hd.start, hd.q);
+        }
+    }
+    w.snubbed.insert(hd.thing.id, w.time + SNUB);
+}
+/// A frame of the hold: in the pinch while the grip stays closed. At the neck slot it clicks in; letting go there takes it
+/// and reads it, letting go anywhere else puts it back.
+fn shard_frame(w: &mut World, pl: &Handle) {
+    let Some(hd) = w.holding.as_ref() else { return };
+    let (hand, e, case) = (hd.hand, hd.thing.entity.clone(), hd.shard.case);
+    if !alive(&e) {
+        let_shard_go(w, false);
+        return;
+    }
+    let (grip, pos) = (w.hands[hand - 1].grip, w.hands[hand - 1].pos);
+    let Some(pos) = pos.filter(|_| grip) else {
+        if w.holding.as_ref().is_some_and(|hd| hd.near) {
+            take_and_read(w, pl);
+        } else {
+            let closest = w.holding.as_ref().map_or(f64::INFINITY, |hd| hd.closest);
+            log!("[VRShard] let go away from the neck: back; it came within {:.3} m of the slot (read within {:.3}) (from Rust)\n", closest, super::shard_hold::read_range());
+            let_shard_go(w, true);
+        }
+        return;
+    };
+    let time = w.time;
+    super::shard_hold::pinch(hand, true);
+    let hd = w.holding.as_mut().expect("checked");
+    if case {
+        if let Some(prop) = hd.prop.as_mut() {
+            prop.frame(pl);
+        }
+    } else if !hd.attached {
+        // in the pinch, then on the hand's slot (as food is held)
+        let (p, q) = super::shard_hold::pinch_world(pl, hand).unwrap_or((pos, hd.q));
+        place(&e, p, q);
+        if time - hd.since > 0.03 {
+            let slots = h(pl, "FindComponentByName", &[Value::U64(CName::hashed("ItemAttachmentSlots").0)]).unwrap_or_else(|_| Handle::null());
+            // SAFETY: the plugin's own native.
+            hd.attached = !slots.is_null() && unsafe { crate::script_call::call_native::<bool>("VRAttachToSlot", &[Value::Handle(&e), Value::Handle(&slots), Value::U64(CName::hashed(HAND_SLOTS[hand - 1]).0)]) } == Some(true);
+        }
+    }
+    // the nearer of the shard and the palm (as the mod measured it): the shard reaches past the fingers, and at the neck
+    // the palm is what the player aims
+    let shard_at = if case { hd.prop.as_ref().and_then(|p| p.world_pos()) } else { where_of(&hd.thing) };
+    let d = [Some(pos), shard_at].into_iter().flatten().filter_map(super::shard_hold::neck_distance).reduce(f64::min);
+    let Some(d) = d else { return };
+    hd.closest = hd.closest.min(d);
+    let near = d <= super::shard_hold::read_range();
+    if near {
+        if !hd.near {
+            // in the slot: a click; letting go here reads it
+            log!("[VRShard] in the neck slot (from Rust)\n");
+            super::shard_hold::slotted(hand);
+        }
+    } else {
+        super::shard_hold::guide(hand, d, time, &mut hd.buzz_at);
+    }
+    hd.near = near;
+}
+/// Let go in the neck slot: the shard moved into the inventory (a case's from the case, one lying about by its item
+/// object -- wherever the thing is), then read. If the game refuses it, the shard goes back.
+fn take_and_read(w: &mut World, pl: &Handle) {
+    use super::lobby_rtti::{self as rt, A};
+    let Some(hd) = w.holding.take() else { return };
+    let (hand, e, time) = (hd.hand, hd.thing.entity.clone(), w.time);
+    super::shard_hold::pinch(hand, false);
+    if let Some(prop) = hd.prop {
+        prop.remove();
+    }
+    let ts = super::game_system("GetTransactionSystem");
+    // the game's "new shard, press to read" notification skipped for this one: it is read at once
+    let expect = |item: &Option<[u8; 16]>| {
+        if let Some(it) = item {
+            super::shard_hold::expect_neck_read(u64::from_le_bytes(it[..8].try_into().expect("8 bytes")));
+        }
+    };
+    let (taken, item) = if hd.shard.case {
+        // the item the case holds now (with its seed), else the one it named
+        let item = case_item(&e).or(hd.shard.item);
+        expect(&item);
+        (item.is_some_and(|it| transfer_to(&e, pl, &it)), item)
+    } else {
+        if hd.attached {
+            detach(&e);
+        }
+        expect(&hd.shard.item);
+        let io = h(&e, "GetItemObject", &[]).unwrap_or_else(|_| Handle::null());
+        (!ts.is_null() && !io.is_null() && rt::call(&ts, "TakeItem", &[A::H(pl), A::H(&io)]).is_some_and(|r| super::lobby_rtti::Val::of(&r).bool()), hd.shard.item)
+    };
+    log!("[VRShard] let go in the neck slot: {} (from Rust)\n", if taken { "taken" } else { "the game refused it: back" });
+    if !taken {
+        if hd.shard.case {
+            super::shard_hold::case_shard_shown(&e, true);
+            super::shard_hold::close_case(&e);
+        } else if alive(&e) {
+            place(&e, hd.start, hd.q);
+        }
+        w.snubbed.insert(hd.thing.id, time + SNUB);
+        return;
+    }
+    haptic(hand);
+    match item {
+        Some(item) => read_now(pl, &item),
+        None => log!("[VRShard] the shard's item is unknown; the game's own notification is all there is (from Rust)\n"),
+    }
+}
+/// An item moved from `from` (a shard case) into the player's inventory: TransactionSystem.TransferItem, forced.
+fn transfer_to(from: &Handle, pl: &Handle, item: &[u8; 16]) -> bool {
+    use super::lobby_rtti::{self as rt, A};
+    let ts = super::game_system("GetTransactionSystem");
+    if ts.is_null() {
+        return false;
+    }
+    rt::call(&ts, "TransferItem", &[A::H(from), A::H(pl), A::P(item.as_ptr().cast()), A::N(1.0), A::D, A::B(true), A::B(false)])
+        .is_some_and(|r| super::lobby_rtti::Val::of(&r).bool())
+}
+/// The shard read as soon as it is taken, with the ID it was taken with: by the game's read, or an encrypted one opened on
+/// the reader with its crack. If the reader is open already, it is left as it is.
+fn read_now(pl: &Handle, item: &[u8; 16]) {
+    if super::menu_shard::current() {
+        log!("[VRShard] the reader is open already (from Rust)\n");
+        return;
+    }
+    let values = [Value::Ptr(item.as_ptr().cast())];
+    let readable = crate::script_call::static_function_for("ItemActionsHelper", "GetReadAction", &values)
+        // SAFETY: a static with the ItemID in place.
+        .and_then(|f| unsafe { crate::script_call::invoke_handle(core::ptr::null_mut(), f, &values) })
+        .is_some_and(|a| !a.is_null());
+    if readable {
+        let values = [Value::Handle(pl), Value::Ptr(item.as_ptr().cast())];
+        let ok = crate::script_call::static_function_for("ItemActionsHelper", "ReadItem", &values)
+            // SAFETY: the static with the player and the ItemID.
+            .and_then(|f| unsafe { crate::script_call::invoke::<()>(core::ptr::null_mut(), f, &values) })
+            .is_some();
+        log!("[VRShard] read: {} (from Rust)\n", if ok { "done" } else { "failed" });
+    } else {
+        // SAFETY: an ItemID's 16 bytes.
+        let id = super::menu_rt::Id16(unsafe { core::mem::transmute::<[u8; 16], [u64; 2]>(*item) });
+        let ok = super::menu_shard::open_encrypted(&id);
+        log!("[VRShard] encrypted: {} on the reader (from Rust)\n", if ok { "opened" } else { "not opened" });
+    }
+}
 // ---- the outline
 fn outline(w: &mut World, t: &Thing, index: i32) {
     let on = |e: &Handle| -> bool {
@@ -1375,6 +1674,11 @@ fn world_update(w: &mut World, dt: f64, marks: &mut [Option<Mark>; 2]) {
     if pl.is_null() || blocked_now(&pl).unwrap_or(false) {
         aim(w, None);
         w.target = None;
+        // a shard held as the reach pauses (a menu, a scene) goes back
+        if w.holding.is_some() {
+            log!("[VRShard] the reach paused: the held shard back (from Rust)\n");
+            let_shard_go(w, true);
+        }
         return;
     }
     if w.time - w.list_at >= LIST_EVERY {
@@ -1391,6 +1695,19 @@ fn world_update(w: &mut World, dt: f64, marks: &mut [Option<Mark>; 2]) {
     }
     if hands(w, &pl, dt).is_err() {
         return;
+    }
+    // data shards (shard_hold.rs): near a shard case the hand's climb is held off; a held one carried to the neck slot
+    for hand in 1..=2 {
+        if let Some(hp) = w.hands[hand - 1].pos {
+            let near_case = w.things.iter().any(|t| t.shard.is_some_and(|s| s.case) && t.pos.is_some_and(|p| len(sub(p, hp)) <= super::shard_hold::CASE_CLIMB));
+            if near_case {
+                super::shard_hold::no_climb(hand);
+            }
+        }
+    }
+    // the hand holding a shard keeps its grip closed, so it chooses nothing below; the other hand goes on
+    if w.holding.is_some() {
+        shard_frame(w, &pl);
     }
     if w.eating.is_some() {
         eat_frame(w, &pl);
@@ -1472,7 +1789,8 @@ fn world_update(w: &mut World, dt: f64, marks: &mut [Option<Mark>; 2]) {
         None
     };
     // food and far loot: the game's word waits for the take
-    let offered = offered.or_else(|| (thing.edible.is_some() || (thing.far && how != Kind::Near)).then(|| thing.clone()));
+    // a data shard: the hand takes it itself, the game's word waits for the neck
+    let offered = offered.or_else(|| (thing.edible.is_some() || thing.shard.is_some() || (thing.far && how != Kind::Near)).then(|| thing.clone()));
     let t = w.target.as_mut().expect("set above");
     t.offered = offered.clone();
     t.confirmed = offered.is_some();
@@ -1488,6 +1806,12 @@ fn world_update(w: &mut World, dt: f64, marks: &mut [Option<Mark>; 2]) {
     if how == Kind::Near {
         // In reach: the grip closing on it takes it.
         if hd_grip && !hd_prev {
+            // a data shard: the one gripped (not a neighbour the game's prompt is on) comes to the hand
+            if thing.shard.is_some() {
+                hold_shard(w, &pl, hand, &thing);
+                w.target = None;
+                return;
+            }
             if offered.edible.is_some() {
                 hold_food(w, hand, &offered, None);
                 w.target = None;
@@ -1514,6 +1838,11 @@ fn world_update(w: &mut World, dt: f64, marks: &mut [Option<Mark>; 2]) {
             if speed >= FLICK {
                 t.locked = false;
                 w.target = None;
+                // a data shard held from afar and snatched: it comes to the hand at once
+                if thing.shard.is_some() {
+                    hold_shard(w, &pl, hand, &thing);
+                    return;
+                }
                 if let Some(e) = offered.edible {
                     log!("[VRReach] pulled {} {} (from Rust)\n", e.how(), offered.id);
                 }
@@ -1556,6 +1885,10 @@ pub(in crate::mechanics) fn tick(dt: f32) {
 /// Drop cached world item/entity and marker handles before world teardown.
 pub(in crate::mechanics) fn detach_session() {
     let old = STATE.lock().unwrap_or_else(|p| p.into_inner()).take();
+    // a shard held as the world goes: its hand's pinch let go (the plugin's finger layer outlives the world)
+    if let Some(hd) = old.as_ref().and_then(|s| s.world.holding.as_ref()) {
+        super::shard_hold::pinch(hd.hand, false);
+    }
     drop(old);
 }
 /// Another mod's mark (the Lua host's shim of M.mark): a hand's mark for this frame.
@@ -1584,7 +1917,7 @@ pub(in crate::mechanics) fn hold(point: V3, seconds: f64) {
 pub(in crate::mechanics) fn hand_busy(hand: usize, near_pickup: bool) -> bool {
     with(|s| {
         let w = &s.world;
-        if w.flight.as_ref().is_some_and(|f| f.hand == hand) {
+        if w.flight.as_ref().is_some_and(|f| f.hand == hand) || w.holding.as_ref().is_some_and(|s| s.hand == hand) {
             return true;
         }
         let Some(t) = w.target.as_ref().filter(|t| t.hand == hand) else { return false };

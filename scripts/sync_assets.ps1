@@ -93,6 +93,9 @@ if (!$Push -and ($sidecarPaths | Where-Object { Test-Path -LiteralPath $_ })) {
 $Retired = @("!vrport_optics_catalog_probe.archive", "VRCigarette.archive.xl", "vrport_basketball.archive",
              "vrport_mag.archive", "vrport_cyberware_visuals.archive", "vrport_physical_crouch_camera.archive",
              "vrport_menu_native.archive", "vrport_menu_panels.archive",
+             "PhysicalCombatOverhaulVRMantisAssets.archive", "PhysicalCombatOverhaulVRMantisAssets.archive.xl",
+             "PhysicalCombatOverhaulVRMantisHybrid.archive", "PhysicalCombatOverhaulVRMantisHybrid.archive.xl",
+             "PhysicalCombatOverhaulVRMantisKatana.archive", "PhysicalCombatOverhaulVRMantisKatana.archive.xl",
              "cyberpunkvrport.archive", "cyberpunkvrport.archive.xl")
 if ($Push) {
     foreach ($name in $Retired) {

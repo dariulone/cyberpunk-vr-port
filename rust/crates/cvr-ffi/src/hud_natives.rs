@@ -337,6 +337,11 @@ fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
         v
     }
 }
+#[inline]
+fn diag_on() -> bool {
+    // SAFETY: exported C++ atomic/i32 flag.
+    unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_RuntimeDiagnostics) != 0 }
+}
 fn now_qpc() -> i64 {
     let mut t = 0i64;
     // SAFETY: plain Win32 call.
@@ -1289,9 +1294,11 @@ fn repaint(s: &mut State, widget: &Handle) {
         unsafe { invalidate(widget.instance as usize) };
         return;
     }
-    s.repaints.push(widget.clone());
-    // SAFETY: as above.
-    unsafe { CyberpunkVR_HudRepaintStats[0].fetch_add(1, Relaxed) };
+    if !s.repaints.iter().any(|w| w.instance == widget.instance) {
+        s.repaints.push(widget.clone());
+        // SAFETY: as above.
+        unsafe { CyberpunkVR_HudRepaintStats[0].fetch_add(1, Relaxed) };
+    }
 }
 fn flush_repaints(s: &mut State, stat: usize) {
     for widget in &s.repaints {
@@ -1325,7 +1332,17 @@ fn commit_scan(s: &mut State) {
         return;
     }
     s.pending_scan = false;
-    // A subtitle root seen in the previous scan keeps its first authored crop, as the script's did.
+    // Preserve `was_active` across 1 Hz rescans so already-hidden panels do not trigger a redundant
+    // `FlagForVisualInvalidation` burst on every rescan, and keep subtitle roots' first authored crop.
+    for next in s.pending_roots.iter_mut() {
+        if let Some(old) = s
+            .upkeep_roots
+            .iter()
+            .find(|o| o.root.instance == next.root.instance)
+        {
+            next.was_active = old.was_active;
+        }
+    }
     for next in s.pending_subtitles.iter_mut() {
         if let Some(old) = s
             .upkeep_subtitles
@@ -1336,6 +1353,7 @@ fn commit_scan(s: &mut State) {
             next.y = old.y;
             next.width = old.width;
             next.height = old.height;
+            next.was_active = old.was_active;
         }
     }
     core::mem::swap(&mut s.upkeep_roots, &mut s.pending_roots);
@@ -1825,10 +1843,18 @@ fn geometry(
 }
 
 struct CallTimer(i64);
+impl CallTimer {
+    #[inline]
+    fn start() -> Self {
+        CallTimer(if diag_on() { now_qpc() } else { 0 })
+    }
+}
 impl Drop for CallTimer {
     fn drop(&mut self) {
-        timing(0, 1);
-        timing(1, now_qpc() - self.0);
+        if self.0 != 0 {
+            timing(0, 1);
+            timing(1, now_qpc() - self.0);
+        }
     }
 }
 
@@ -1844,7 +1870,7 @@ pub unsafe extern "C" fn VRHudPanelUpdate(
     out: *mut c_void,
     _a4: i64,
 ) {
-    let _timer = CallTimer(now_qpc());
+    let _timer = CallTimer::start();
     let mut a = args(frame);
     let root = a.get::<Handle>();
     let loot_visible = a.get::<bool>();
@@ -1860,7 +1886,7 @@ pub unsafe extern "C" fn VRHudPanelUpdate(
 /// # Safety
 /// On the game's main thread; `root` is null or a live inkWidget's handle.
 pub(crate) unsafe fn panel_update(root: Handle, loot_visible: bool) -> i32 {
-    let _timer = CallTimer(now_qpc());
+    let _timer = CallTimer::start();
     panel_update_untimed(root, loot_visible)
 }
 unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
@@ -2005,18 +2031,25 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
                 let slot = handle_at(e, ENTRY_SLOT_WIDGET);
                 let mut sprite = Sprite::default();
                 let mut dirty = false;
-                timing(5, 1);
-                let t_geometry = now_qpc();
+                let diag = diag_on();
+                let t_geometry = if diag { timing(5, 1); now_qpc() } else { 0 };
                 let placed = geometry(s, slot.clone(), r, &mut sprite, &mut dirty);
-                let t_texture = now_qpc();
-                timing(2, t_texture - t_geometry);
+                let t_texture = if diag {
+                    let t = now_qpc();
+                    timing(2, t - t_geometry);
+                    t
+                } else {
+                    0
+                };
                 if !placed {
                     continue;
                 }
                 let mut resource: *mut c_void = core::ptr::null_mut();
                 sprite.lease = cvr_cpp_hud_lease(slot_texture as *mut c_void, false, &mut resource);
                 sprite.resource = resource;
-                timing(3, now_qpc() - t_texture);
+                if diag {
+                    timing(3, now_qpc() - t_texture);
+                }
                 if sprite.lease.is_null()
                     || snapshots[group].sprites.len() >= hud_panel::MAX_SPRITES
                 {
@@ -2125,10 +2158,12 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
                     sprite.height = map.height as f32;
                 }
                 // A window with nothing visible contributes only zeros: keep its slot (masked), skip its draw.
-                let t_content = now_qpc();
+                let t_content = if diag { now_qpc() } else { 0 };
                 let content = CyberpunkVR_HudSkipEmpty.load(Relaxed) == 0
                     || has_visible_content(at::<usize>(e, ENTRY_ROOT_WIDGET), 0);
-                timing(4, now_qpc() - t_content);
+                if diag {
+                    timing(4, now_qpc() - t_content);
+                }
                 if content {
                     snapshots[group].sprites.push(sprite);
                     timing(7, 1);
@@ -2207,7 +2242,8 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
                 }
             }
         }
-        let t_tail = now_qpc();
+        let diag_tail = diag_on();
+        let t_tail = if diag_tail { now_qpc() } else { 0 };
         cvr_settings::hud_layout::set_status(&status);
         // Each XR consumer acknowledges only its own group. A missing dialogue texture must not hide ordinary HUD, or
         // mask a native prompt without a copy.
@@ -2289,7 +2325,9 @@ unsafe fn panel_update_untimed(root: Handle, mut loot_visible: bool) -> i32 {
             }
         }
         publish_all(&mut snapshots);
-        timing(6, now_qpc() - t_tail);
+        if diag_tail {
+            timing(6, now_qpc() - t_tail);
+        }
         current
     });
     result
@@ -2401,7 +2439,7 @@ pub(crate) fn panel_root(root: Handle, window: Handle, data: Handle, flags: i32,
             info,
             padding,
             flags: flags as u32,
-            was_active: -1,
+            was_active: 0,
         });
     });
     true
@@ -2454,7 +2492,7 @@ pub(crate) fn panel_subtitle(root: Handle, window: Handle, data: Handle, panel: 
             y: offset[1],
             width: size[0],
             height: size[1],
-            was_active: -1,
+            was_active: 0,
         });
     });
     true

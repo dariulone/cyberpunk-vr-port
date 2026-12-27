@@ -422,6 +422,15 @@ fn download_and_run(tag: &str, url: &str, size: u64) -> Result<(), String> {
     let _ = std::fs::remove_file(&zip);
     std::fs::rename(&part, &zip).map_err(|e| format!("cannot keep the download: {e}"))?;
     set(State::Downloading { tag: tag.to_string(), got, size: got });
+    // under Wine the script has no tool to unpack with: done here, and it copies the folder's content into the game
+    if cvr_engine::code::running_under_wine() {
+        let unpacked = dir.join("unpacked");
+        let _ = std::fs::remove_dir_all(&unpacked);
+        std::fs::File::open(&zip)
+            .map_err(zip::result::ZipError::from)
+            .and_then(|file| zip::ZipArchive::new(file)?.extract(&unpacked))
+            .map_err(|e| format!("cannot unpack {}: {e}", zip.display()))?;
+    }
     // the script, with Windows line ends (cmd reads a batch file by byte offsets: LF alone breaks its labels)
     let script = dir.join("autoupdate.bat");
     let text = SCRIPT.replace("\r\n", "\n").replace('\n', "\r\n");

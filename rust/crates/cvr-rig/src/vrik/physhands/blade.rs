@@ -62,15 +62,15 @@ pub unsafe fn held_pose(a: P) -> Option<PxTransform> {
     (out.p[0] + out.p[1] + out.p[2] + out.q[0] + out.q[1] + out.q[2] + out.q[3]).is_finite().then_some(out)
 }
 
-/// The game's own D6 factory, checked to be the one read: the image's stamp and size, the joint's table's slots, and the
-/// create call's bytes (Cyberpunk2077.exe 2.5).
+/// The game's own D6 factory, checked to be the one read: the image's stamp and size, all 14 joint table slots, and
+/// the create call's bytes (Cyberpunk2077.exe 2.51).
 fn retail_d6() -> usize {
     static EXE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *EXE.get_or_init(|| {
         let base = cvr_engine::code::image_base();
         let Some(lfanew) = read::<u32>(base + 0x3c) else { return 0 };
         let nt = base + lfanew as usize;
-        if read::<u32>(nt + 8) != Some(0x6AD5_5DAF) || read::<u32>(nt + 24 + 56) != Some(0x0581_B000) {
+        if read::<u32>(nt + 8) != Some(0x6B0D_CF48) || read::<u32>(nt + 24 + 56) != Some(0x06BB_F000) {
             return 0;
         }
         let slots = base + 0x42c_4b58;
@@ -78,10 +78,17 @@ fn retail_d6() -> usize {
         if slot(0) != Some(base + 0x3bd_6590)
             || slot(6) != Some(base + 0x3bd_49b0)
             || slot(12) != Some(base + 0x3bd_69b0)
+            || slot(15) != Some(base + 0x3bd_69c0)
             || slot(16) != Some(base + 0x3bd_4c50)
+            || slot(17) != Some(base + 0x3bd_6a30)
+            || slot(19) != Some(base + 0x3bd_69f0)
             || slot(28) != Some(base + 0x3bd_5ad0)
             || slot(29) != Some(base + 0x3bd_23c0)
             || slot(30) != Some(base + 0x3bd_23a0)
+            || slot(34) != Some(base + 0x3bd_24a0)
+            || slot(35) != Some(base + 0x3bd_2480)
+            || slot(46) != Some(base + 0x3bd_27c0)
+            || slot(48) != Some(base + 0x3bd_2780)
         {
             return 0;
         }
@@ -91,6 +98,18 @@ fn retail_d6() -> usize {
         }
         base
     })
+}
+
+/// Verified `PxD6JointCreate` function pointer shared by `blade.rs` and `bp_blade.rs` (Blade Protocol 0.9.33).
+pub type PxD6JointCreateFn = unsafe extern "C" fn(P, P, *const PxTransform, P, *const PxTransform) -> P;
+
+pub(super) fn d6_factory_fn() -> Option<PxD6JointCreateFn> {
+    let factory = retail_d6();
+    if factory == 0 {
+        return None;
+    }
+    // SAFETY: `retail_d6()` verified PE header, create call site, and all 14 D6Joint vtable slots.
+    Some(unsafe { core::mem::transmute::<usize, PxD6JointCreateFn>(factory + 0x3bd_1c20) })
 }
 
 unsafe fn find_blade_body(sc: P, request: &BladeRequest) -> P {

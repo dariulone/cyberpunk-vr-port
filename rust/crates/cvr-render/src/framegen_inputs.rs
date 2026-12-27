@@ -93,6 +93,11 @@ fn capture_inputs_enabled() -> bool {
     framegen_core::cvr_framegen_capture_inputs_enabled()
 }
 fn motion_wanted() -> bool {
+    // (while the scene's pictures are asked for, a capture has the motion too: tools/virtual_geometry/quality.py)
+    #[cfg(feature = "rust-build")]
+    if crate::virtual_geometry::groups::pictures::on() {
+        return true;
+    }
     framegen_core::cvr_framegen_motion_wanted()
 }
 
@@ -194,6 +199,13 @@ struct Link {
     generation: u64,
     mask: u8,
 }
+struct SharedEyeDepth {
+    list: usize,
+    source: usize,
+    width: u32,
+    height: u32,
+    resource: ID3D12Resource,
+}
 struct State {
     cameras: [[Constants; 8]; 2],
     // The native consumers' camera (TAA and the upscaler nodes), read from the view itself.
@@ -203,7 +215,16 @@ struct State {
     pools: [[Option<Arc<Record>>; 6]; 2],
     pending: FastMap<usize, Vec<Link>>,
     next_generation: u64,
+    /// Deferred `slSetTag` inputs waiting for `slEvaluateFeature` on the same command list so depth capture can run
+    /// on the 1-pass compute SRV->UAV path (zero HTILE decompress) right before DLSS rebinds compute state.
+    deferred_list: usize,
+    deferred_tags: Vec<InputTag>,
+    /// Freshly captured half-eye `R32_FLOAT` depth textures (resting in `NON_PIXEL_SHADER_RESOURCE`) available for
+    /// `engine_stereo_dlss` to reuse on the same command list without duplicating Eye 1's depth copy.
+    shared_depth: [Option<SharedEyeDepth>; 2],
 }
+// SAFETY: `deferred_tags` holds engine D3D12 `ID3D12Resource*` pointers for a recording list under `STATE`'s lock.
+unsafe impl Send for State {}
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     Mutex::new(State {
         cameras: Default::default(),
@@ -211,6 +232,9 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         pools: Default::default(),
         pending: cvr_host::fast::fast_map(),
         next_generation: 0,
+        deferred_list: 0,
+        deferred_tags: Vec::new(),
+        shared_depth: [None, None],
     })
 });
 fn lock() -> MutexGuard<'static, State> {
@@ -221,6 +245,38 @@ static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static LOGGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static ORIGINAL_CONSTANTS: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_EVALUATE: AtomicUsize = AtomicUsize::new(0);
+/// Tick (ms) of the last non-scope DLSS / DLSS-RR `slEvaluateFeature` call; gates deferred compute depth capture.
+static DLSS_EVAL_SEEN_MS: AtomicU64 = AtomicU64::new(0);
+/// Live switch: 1 = defer `slSetTag` depth capture to `slEvaluateFeature` (`compute=true`, zero decompress, shared
+/// with Eye 1 DLSS); 0 = copy immediately in `slSetTag` (legacy staged path).
+#[no_mangle]
+pub static CyberpunkVR_DeferFramegenDepth: AtomicU32 = AtomicU32::new(1);
+
+fn tick_ms() -> u64 {
+    // SAFETY: plain monotonic tick read.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// Returns a cloned handle to the freshly-captured `R32_FLOAT` half-eye depth texture (resting in
+/// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`) if it was just produced on `list` from `source` at `width x height`.
+pub fn reuse_eye_depth(
+    side: usize,
+    list: *mut c_void,
+    source: *mut c_void,
+    width: u32,
+    height: u32,
+) -> Option<ID3D12Resource> {
+    if side >= 2 || list.is_null() || source.is_null() {
+        return None;
+    }
+    let s = lock();
+    let e = s.shared_depth[side].as_ref()?;
+    (e.list == list as usize
+        && e.source == source as usize
+        && e.width == width
+        && e.height == height)
+        .then(|| e.resource.clone())
+}
 
 fn valid_camera(c: &CameraData) -> bool {
     if !c.camera_motion
@@ -395,6 +451,24 @@ unsafe extern "C" fn evaluate(
 ) -> SlResult {
     let original_evaluate: EvaluateFn = core::mem::transmute(ORIGINAL_EVALUATE.load(Acquire));
     let original_constants: ConstantsFn = core::mem::transmute(ORIGINAL_CONSTANTS.load(Acquire));
+    if (feature == sl::FEATURE_DLSS || feature == sl::FEATURE_DLSS_RR)
+        && !list.is_null()
+        && !engine_stereo_dlss::is_scope_eval(inputs, count)
+    {
+        DLSS_EVAL_SEEN_MS.store(tick_ms(), Release);
+        let deferred = {
+            let mut s = lock();
+            if s.deferred_list == list as usize && !s.deferred_tags.is_empty() {
+                s.deferred_list = 0;
+                core::mem::take(&mut s.deferred_tags)
+            } else {
+                Vec::new()
+            }
+        };
+        if !deferred.is_empty() {
+            record_inputs(&deferred, list, false, true);
+        }
+    }
     // Engine stereo: DLSS per eye (cvr-render engine_stereo_dlss) instead of one evaluate over both eyes.
     let mut result: SlResult = 0;
     if !engine_stereo_dlss::cvr_engine_stereo_dlss_evaluate(
@@ -465,8 +539,8 @@ unsafe extern "C" fn evaluate(
     result
 }
 
-/// A Streamline tag as framegen's input tag: a 2D texture's depth (0) or motion (1), its state and rectangle.
-fn read_tag(p: usize) -> Option<InputTag> {
+/// A Streamline tag as framegen's input tag and lifecycle: a 2D texture's depth (0) or motion (1), its state and rectangle.
+fn read_tag(p: usize) -> Option<(InputTag, u32)> {
     let tag = code::read::<sl::ResourceTag>(p)?;
     if tag.base.struct_type != sl::RESOURCE_TAG
         || tag.base.struct_version != 1
@@ -491,7 +565,7 @@ fn read_tag(p: usize) -> Option<InputTag> {
         height: tag.extent.height,
     };
     (!out.resource.is_null() && (out.kind == 0 || out.kind == 1) && out.state != u32::MAX)
-        .then_some(out)
+        .then_some((out, tag.lifecycle))
 }
 fn empty_tag() -> InputTag {
     InputTag {
@@ -837,6 +911,7 @@ unsafe fn record_side(
     let mut copy = record.get().data.clone();
     drop(guard);
     let mut copied = 0u8;
+    let mut depth_source = 0usize;
     for tag in tags {
         if tag.resource.is_null() {
             continue;
@@ -862,7 +937,12 @@ unsafe fn record_side(
         };
         if copy_input(list.as_raw(), tag, &slots, depth) {
             stage(6);
-            copied |= if tag.kind == 0 { 1 } else { 2 };
+            if tag.kind == 0 {
+                copied |= 1;
+                depth_source = tag.resource as usize;
+            } else {
+                copied |= 2;
+            }
         }
     }
     let mut guard = lock();
@@ -879,6 +959,17 @@ unsafe fn record_side(
         data.has_depth = copy.has_depth;
         data.has_motion = copy.has_motion;
         data.bytes = copy.bytes;
+        if copied & 1 != 0 && depth_source != 0 {
+            if let Some(res) = data.depth.as_ref() {
+                s.shared_depth[side] = Some(SharedEyeDepth {
+                    list: list.as_raw() as usize,
+                    source: depth_source,
+                    width: data.width,
+                    height: data.height,
+                    resource: res.clone(),
+                });
+            }
+        }
         if data.ready_fence.is_none() {
             data.ready_fence = copy.ready_fence.take();
         }
@@ -993,7 +1084,8 @@ pub unsafe extern "C" fn cvr_framegen_record_tags(
     // Scope lenses write their velocity into this target (independent of framegen).
     if !tags.is_null() && count <= 32 {
         for i in 0..count as usize {
-            if let Some(tag) = read_tag(tags as usize + i * core::mem::size_of::<sl::ResourceTag>())
+            if let Some((tag, _)) =
+                read_tag(tags as usize + i * core::mem::size_of::<sl::ResourceTag>())
             {
                 if tag.kind == 1 {
                     cvr_gpu::optics::cvr_optics_motion_vectors_tagged(
@@ -1010,13 +1102,39 @@ pub unsafe extern "C" fn cvr_framegen_record_tags(
     if !capture_inputs_enabled() || tags.is_null() || count > 32 {
         return;
     }
-    let decoded: Vec<InputTag> = (0..count as usize)
-        .map(|i| {
-            read_tag(tags as usize + i * core::mem::size_of::<sl::ResourceTag>())
-                .unwrap_or_else(empty_tag)
-        })
-        .collect();
-    record_inputs(&decoded, command_list, false, false);
+    let last_eval = DLSS_EVAL_SEEN_MS.load(Acquire);
+    let defer_ok = CyberpunkVR_DeferFramegenDepth.load(Relaxed) != 0
+        && engine_stereo::enabled()
+        && engine_stereo::rendering()
+        && last_eval != 0
+        && tick_ms().saturating_sub(last_eval) < 2000
+        && !command_list.is_null();
+    let mut immediate: Vec<InputTag> = Vec::new();
+    let mut deferred: Vec<InputTag> = Vec::new();
+    for i in 0..count as usize {
+        match read_tag(tags as usize + i * core::mem::size_of::<sl::ResourceTag>()) {
+            Some((tag, lifecycle)) if defer_ok && lifecycle != 0 => deferred.push(tag),
+            Some((tag, _)) => immediate.push(tag),
+            None => {}
+        }
+    }
+    if !deferred.is_empty() {
+        let mut s = lock();
+        if s.deferred_list != command_list as usize {
+            s.deferred_list = command_list as usize;
+            s.deferred_tags.clear();
+        }
+        for tag in deferred {
+            if let Some(existing) = s.deferred_tags.iter_mut().find(|t| t.kind == tag.kind) {
+                *existing = tag;
+            } else {
+                s.deferred_tags.push(tag);
+            }
+        }
+    }
+    if !immediate.is_empty() {
+        record_inputs(&immediate, command_list, false, false);
+    }
 }
 /// RecordNativeInputs: a native consumer's depth and motion (two tags).
 ///
@@ -1105,7 +1223,17 @@ pub unsafe extern "C" fn cvr_framegen_inputs_submitted(
         return;
     };
     for i in 0..count as usize {
-        let Some(links) = s.pending.remove(&(*lists.add(i) as usize)) else {
+        let raw_list = *lists.add(i) as usize;
+        if s.deferred_list == raw_list {
+            s.deferred_list = 0;
+            s.deferred_tags.clear();
+        }
+        for slot in &mut s.shared_depth {
+            if slot.as_ref().is_some_and(|e| e.list == raw_list) {
+                *slot = None;
+            }
+        }
+        let Some(links) = s.pending.remove(&raw_list) else {
             continue;
         };
         for link in &links {
@@ -1171,7 +1299,17 @@ pub extern "C" fn cvr_framegen_reset_list(list: *mut c_void) {
     }
     let mut guard = lock();
     let s = &mut *guard;
-    let Some(links) = s.pending.remove(&(list as usize)) else {
+    let raw_list = list as usize;
+    if s.deferred_list == raw_list {
+        s.deferred_list = 0;
+        s.deferred_tags.clear();
+    }
+    for slot in &mut s.shared_depth {
+        if slot.as_ref().is_some_and(|e| e.list == raw_list) {
+            *slot = None;
+        }
+    }
+    let Some(links) = s.pending.remove(&raw_list) else {
         return;
     };
     for link in &links {

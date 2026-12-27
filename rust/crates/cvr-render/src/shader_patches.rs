@@ -227,9 +227,121 @@ pub unsafe extern "C" fn cvr_shader_patches_attach(
 // ---- the groups
 
 const GROUPS: usize = 18;
+const ASYM_SSR: usize = 1;
+const ASYM_AO: usize = 2;
+const DPL_GROUP: usize = 11;
 const STEREO_RT: usize = 15;
 const LIGHT_MERGE: usize = 16;
 const AMBIENT_EYE: usize = 17;
+/// ScreenSpaceReflections empty-tile fill (2.51): its fixed twin only adds wide_merge, which engine stereo never enables.
+const SSR_FILL_KEY: u64 = 0x6400_b9e5_d866_0cec;
+/// DecoupledParticleLighting Stage 4 (`ClearDplTexture`): draws.rs clamps Dispatch(128,128,1) -> (8,8,1) when bound.
+const DPL_CLEAR_KEY: u64 = 0x59fd_6d65_6dc8_f302;
+static DPL_CLEAR_PSO: AtomicUsize = AtomicUsize::new(0);
+/// Live switch: 1 = skip the dead DLSS-RR G-buffer guide prep dispatch inside `ApplyDLSS` when DLSS-RR is off.
+#[no_mangle]
+pub static CyberpunkVR_SkipUnusedDlssRrPrep: AtomicU32 = AtomicU32::new(1);
+/// Number of dead `ApplyDLSS` RR guide prep dispatches skipped.
+#[no_mangle]
+pub static CyberpunkVR_DebugDlssRrPrepSkips: AtomicU64 = AtomicU64::new(0);
+/// Compute PSOs whose DXBC `PSV0` resource signature matches CP2077's `ApplyDLSS` DLSS-RR guide prep shader
+/// (`0x4d3bfe15a052722c`: Compute stage, space 0 only: CBVs b0+b6+b12, SRVs t0..t6 with t6=SRVStructured, UAVs u0..u2).
+static DLSS_RR_PREP_PSOS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static DLSS_RR_PREP_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Inspects a DXBC container's `PSV0` chunk and returns true iff it is a Compute shader whose
+/// space-0 bindings match CP2077's `ApplyDLSS` RR guide prep shader (b0+b6+b12, t0..t6 with t6 structured, u0..u2).
+pub(crate) fn is_dlss_rr_prep_cs(cs: &[u8]) -> bool {
+    const WANT_CBV: u64 = (1 << 0) | (1 << 6) | (1 << 12);
+    const WANT_SRV: u64 = 0x7F; // t0..=t6
+    const WANT_UAV: u64 = 0x07; // u0..=u2
+    if cs.len() < 36 || &cs[..4] != b"DXBC" {
+        return false;
+    }
+    let u32_at = |buf: &[u8], off: usize| -> Option<u32> {
+        let s = buf.get(off..off.checked_add(4)?)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let Some(parts) = u32_at(cs, 28) else { return false };
+    if parts == 0 || parts > 64 {
+        return false;
+    }
+    for i in 0..parts as usize {
+        let Some(off) = u32_at(cs, 32 + i * 4).map(|v| v as usize) else { return false };
+        let Some(fourcc) = cs.get(off..off.saturating_add(4)) else { return false };
+        if fourcc != b"PSV0" {
+            continue;
+        }
+        let Some(sz) = u32_at(cs, off + 4).map(|v| v as usize) else { return false };
+        let Some(d) = cs.get(off + 8..off + 8 + sz) else { return false };
+        let Some(ri_sz) = u32_at(d, 0).map(|v| v as usize) else { return false };
+        if ri_sz >= 25 && *d.get(4 + 24).unwrap_or(&0) != 5 {
+            // PSV1+ ShaderStage != Compute (5).
+            return false;
+        }
+        let pos = match 4usize.checked_add(ri_sz) {
+            Some(p) => p,
+            None => return false,
+        };
+        let Some(res_count) = u32_at(d, pos).map(|v| v as usize) else { return false };
+        if res_count == 0 || res_count > 128 {
+            return false;
+        }
+        let Some(bind_sz) = u32_at(d, pos + 4).map(|v| v as usize) else { return false };
+        if bind_sz < 16 {
+            return false;
+        }
+        let table = pos + 8;
+        let (mut cbv, mut srv, mut uav) = (0u64, 0u64, 0u64);
+        let mut t6_structured = false;
+        for r in 0..res_count {
+            let base = match table.checked_add(r * bind_sz) {
+                Some(b) => b,
+                None => return false,
+            };
+            let (Some(ty), Some(space), Some(lo), Some(hi)) = (
+                u32_at(d, base),
+                u32_at(d, base + 4),
+                u32_at(d, base + 8),
+                u32_at(d, base + 12),
+            ) else {
+                return false;
+            };
+            if ty == 1 {
+                // Sampler: ignore static/dynamic root samplers.
+                continue;
+            }
+            if space != 0 || hi < lo || hi >= 64 {
+                return false;
+            }
+            let width = hi - lo + 1;
+            let mask = if width >= 64 { u64::MAX } else { ((1u64 << width) - 1) << lo };
+            match ty {
+                2 => cbv |= mask,
+                3..=5 => {
+                    srv |= mask;
+                    if ty == 5 && lo == 6 && hi == 6 {
+                        t6_structured = true;
+                    }
+                }
+                6..=9 => uav |= mask,
+                _ => return false,
+            }
+        }
+        return cbv == WANT_CBV && srv == WANT_SRV && uav == WANT_UAV && t6_structured;
+    }
+    false
+}
+
+/// Fast lock-free check used only inside `ApplyDLSS` (`0x33EE3E0`).
+#[inline]
+pub fn is_dlss_rr_prep_pso(pso: *mut c_void) -> bool {
+    if pso.is_null() || DLSS_RR_PREP_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let addr = pso as usize;
+    DLSS_RR_PREP_PSOS.iter().any(|s| s.load(Ordering::Relaxed) == addr)
+}
 /// Each fixed group's folder, and whether its twin is created with the original pipeline (eager) instead of at its
 /// first bind. 16 and 17 are alternates: a second twin of a shader another group already twins.
 const FOLDERS: [(&str, bool); GROUPS] = [
@@ -263,6 +375,48 @@ fn is_alternate(group: usize) -> bool {
 fn alternate_wanted(group: usize) -> bool {
     group_enabled(group) && engine_stereo() && (group != AMBIENT_EYE || !ssr_running())
 }
+/// Optional foveated variants of alternates (`stereo_light_merge_fov` for LIGHT_MERGE, `asym_ssr_es_fov` for ASYM_SSR,
+/// `asym_ao_es_fov` for ASYM_AO), bound only while their foveation switch is active so mode 0 runs clean twins with
+/// zero foveation ALU/VGPR cost.
+const ALT_FOV_FOLDERS: [(&str, usize); 3] = [
+    ("stereo_light_merge_fov", LIGHT_MERGE),
+    ("asym_ssr_es_fov", ASYM_SSR),
+    ("asym_ao_es_fov", ASYM_AO),
+];
+fn alternate_fov_wanted(group: usize) -> bool {
+    #[cfg(feature = "rust-build")]
+    match group {
+        LIGHT_MERGE => crate::block_rewrites::light_buffers_foveation_enabled(),
+        ASYM_SSR => crate::block_rewrites::ssr_foveation_enabled(),
+        ASYM_AO => crate::block_rewrites::ao_foveation_cones_enabled(),
+        _ => false,
+    }
+    #[cfg(not(feature = "rust-build"))]
+    {
+        let _ = group;
+        false
+    }
+}
+/// Under engine stereo, SSR empty-tile fill (`6400b9e5d8660cec`) only carries wide_merge, which engine stereo never turns
+/// on; keeping the original 37-inst shader avoids binding the dead 544-inst twin.
+fn skip_fixed_under_es(group: usize, key: u64) -> bool {
+    group == ASYM_SSR && key == SSR_FILL_KEY && engine_stereo()
+}
+thread_local! {
+    /// Set by `bind()` when the returned pipeline is an active LIGHT_MERGE twin (clean, fov, or HAM2 on top of either).
+    static LAST_BIND_LIGHT_MERGE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// Set by `bind()` when the returned pipeline is an active DPL `ClearDplTexture` (`59fd6d656dc8f302`) twin.
+    static LAST_BIND_DPL_CLEAR: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+/// True when the last `shader_patches::bind` call on this thread returned a LIGHT_MERGE twin.
+pub fn last_bind_was_light_merge() -> bool {
+    LAST_BIND_LIGHT_MERGE.get()
+}
+/// True when the last `shader_patches::bind` call on this thread returned the DPL `ClearDplTexture` twin.
+pub fn last_bind_was_dpl_clear() -> bool {
+    LAST_BIND_DPL_CLEAR.get()
+}
+
 /// Engine-stereo twins of fixed groups, loaded as those groups' alternates: the twin without the wide merge, which
 /// engine stereo never turns on (ssr_merge.rs). Folder, group.
 const ES_FOLDERS: [(&str, usize); 2] = [("asym_ssr_es", 1), ("asym_ao_es", 2)];
@@ -345,6 +499,16 @@ mod ssr_tests {
             assert_eq!(format!("{}_es", FOLDERS[group].0), folder);
             assert!(!is_alternate(group) && !stereo_only(group));
         }
+        assert_eq!(
+            ALT_FOV_FOLDERS,
+            [
+                ("stereo_light_merge_fov", LIGHT_MERGE),
+                ("asym_ssr_es_fov", ASYM_SSR),
+                ("asym_ao_es_fov", ASYM_AO),
+            ]
+        );
+        assert_eq!(FOLDERS[ASYM_SSR].0, "asym_ssr");
+        assert_eq!(FOLDERS[ASYM_AO].0, "asym_ao");
     }
 }
 /// Groups 10 and 12..=14 only make sense under engine stereo. Group 11 (`stereo_particle_lighting`)
@@ -369,8 +533,14 @@ struct Patch {
     alternate_group: Option<usize>,
     /// The set the alternate came from.
     alternate_folder: &'static str,
-    /// Side-by-side hidden-area patches of the fixed twin (ES_ON_FIXED) and of the alternate (ES_ON_ALTERNATE).
-    es_ham: [Option<EsHam>; 2],
+    /// Optional foveated variant of the alternate (`stereo_light_merge_fov\` or `asym_ssr_es_fov\`), bound only when
+    /// that pass's foveation switch is non-zero so mode 0 pays zero foveation ALU/VGPR cost.
+    alternate_fov: Vec<u8>,
+    /// The set `alternate_fov` came from.
+    alternate_fov_folder: &'static str,
+    /// Side-by-side hidden-area patches of the fixed twin (ES_ON_FIXED), alternate (ES_ON_ALTERNATE),
+    /// and foveated alternate (ES_ON_ALTERNATE_FOV).
+    es_ham: [Option<EsHam>; 3],
 }
 /// A side-by-side hidden-area patch: the twin it was built on, each eye's ellipse in eight placeholders.
 struct EsHam {
@@ -379,6 +549,7 @@ struct EsHam {
 }
 const ES_ON_FIXED: usize = 0;
 const ES_ON_ALTERNATE: usize = 1;
+const ES_ON_ALTERNATE_FOV: usize = 2;
 const ES_HAM_FOLDER: &str = "hidden_area_es";
 impl Patch {
     fn new(container: Vec<u8>) -> Self {
@@ -393,7 +564,9 @@ impl Patch {
             alternate: Vec::new(),
             alternate_group: None,
             alternate_folder: "",
-            es_ham: [None, None],
+            alternate_fov: Vec::new(),
+            alternate_fov_folder: "",
+            es_ham: [None, None, None],
         }
     }
     fn has_es_ham(&self) -> bool {
@@ -519,9 +692,25 @@ fn library() -> &'static FastMap<u64, Patch> {
                 }
             }
         }
+        // Optional foveated variants of alternates (`stereo_light_merge_fov\`, `asym_ssr_es_fov\`), attached alongside the clean alternate.
+        for (folder, group) in ALT_FOV_FOLDERS {
+            for (name, bytes) in dxil_files(&root.join(folder)) {
+                if bytes.len() < 32 || &bytes[..4] != b"DXBC" || word(&bytes, 24) as usize != bytes.len() || !signed(&bytes) {
+                    continue;
+                }
+                if let Some(p) = l.get_mut(&hex_key(&name)).filter(|p| p.alternate_group == Some(group) && p.alternate_fov.is_empty()) {
+                    p.alternate_fov = bytes;
+                    p.alternate_fov_folder = folder;
+                }
+            }
+        }
         // Side-by-side hidden-area patches, each kept only beside the twin it was built on.
         let mut es = 0u32;
-        let sets = FOLDERS.iter().map(|f| f.0).chain(ES_FOLDERS.iter().map(|f| f.0));
+        let sets = FOLDERS
+            .iter()
+            .map(|f| f.0)
+            .chain(ES_FOLDERS.iter().map(|f| f.0))
+            .chain(ALT_FOV_FOLDERS.iter().map(|f| f.0));
         for set in sets {
             for (name, mut bytes) in dxil_files(&root.join(ES_HAM_FOLDER).join(set)) {
                 let Some((size, found)) = dxil_patch::ham_trailer(&bytes, dxil_patch::HAM2, 8) else { continue };
@@ -532,6 +721,8 @@ fn library() -> &'static FastMap<u64, Patch> {
                     ES_ON_FIXED
                 } else if !p.alternate.is_empty() && p.alternate_folder == set {
                     ES_ON_ALTERNATE
+                } else if !p.alternate_fov.is_empty() && p.alternate_fov_folder == set {
+                    ES_ON_ALTERNATE_FOV
                 } else {
                     continue;
                 };
@@ -696,10 +887,12 @@ struct Entry {
     fixed_twin: AtomicPtr<c_void>,
     alternate_done: AtomicU32,
     alternate_twin: AtomicPtr<c_void>,
+    alternate_fov_done: AtomicU32,
+    alternate_fov_twin: AtomicPtr<c_void>,
     /// Per ES_ON_*: the stereo generation the side-by-side twin is for, the twin, and the generation last queued.
-    es_generation: [AtomicU64; 2],
-    es_twin: [AtomicPtr<c_void>; 2],
-    es_queued: [AtomicU64; 2],
+    es_generation: [AtomicU64; 3],
+    es_twin: [AtomicPtr<c_void>; 3],
+    es_queued: [AtomicU64; 3],
 }
 // SAFETY: the raw twins are owned references to free-threaded pipelines; the rest is atomics and a mutex.
 unsafe impl Sync for Entry {}
@@ -860,7 +1053,9 @@ static FAST_FIXED: FastFixedTable = FastFixedTable::new();
 /// Clears any stale cached twin for `pso` (called on every hooked PSO creation path before returning the PSO).
 pub fn invalidate_address(pso: *mut c_void) {
     if !pso.is_null() {
-        FAST_FIXED.remove(pso as usize);
+        let addr = pso as usize;
+        FAST_FIXED.remove(addr);
+        let _ = DPL_CLEAR_PSO.compare_exchange(addr, 0, Ordering::Relaxed, Ordering::Relaxed);
     }
 }
 
@@ -874,6 +1069,7 @@ fn release(pipeline: *mut c_void) {
 impl Drop for Entry {
     fn drop(&mut self) {
         FAST_FIXED.remove(self.original);
+        let _ = DPL_CLEAR_PSO.compare_exchange(self.original, 0, Ordering::Relaxed, Ordering::Relaxed);
         let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
         for &(_, twin) in &inner.built {
             release(twin);
@@ -883,6 +1079,7 @@ impl Drop for Entry {
         }
         release(*self.fixed_twin.get_mut());
         release(*self.alternate_twin.get_mut());
+        release(*self.alternate_fov_twin.get_mut());
     }
 }
 unsafe extern "system" fn entry_query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
@@ -940,9 +1137,11 @@ impl EntryRef {
             fixed_twin: AtomicPtr::new(core::ptr::null_mut()),
             alternate_done: AtomicU32::new(0),
             alternate_twin: AtomicPtr::new(core::ptr::null_mut()),
-            es_generation: [AtomicU64::new(0), AtomicU64::new(0)],
-            es_twin: [AtomicPtr::new(core::ptr::null_mut()), AtomicPtr::new(core::ptr::null_mut())],
-            es_queued: [AtomicU64::new(0), AtomicU64::new(0)],
+            alternate_fov_done: AtomicU32::new(0),
+            alternate_fov_twin: AtomicPtr::new(core::ptr::null_mut()),
+            es_generation: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            es_twin: [AtomicPtr::new(core::ptr::null_mut()), AtomicPtr::new(core::ptr::null_mut()), AtomicPtr::new(core::ptr::null_mut())],
+            es_queued: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
         })))
     }
 }
@@ -1061,33 +1260,71 @@ fn create_alternate(e: &Entry) -> *mut c_void {
     e.alternate_done.store(1, Ordering::Release);
     e.alternate_twin.load(Ordering::Acquire)
 }
+/// The foveated alternate twin (`stereo_light_merge_fov` or `asym_ssr_es_fov`), created lazily on first foveated bind
+/// (or queued at registration when that pass's foveation mode is already enabled).
+fn create_alternate_fov(e: &Entry) -> *mut c_void {
+    let twin = e.alternate_fov_twin.load(Ordering::Acquire);
+    if !twin.is_null() || e.alternate_fov_done.load(Ordering::Acquire) != 0 {
+        return twin;
+    }
+    let Some(group) = e.patch.alternate_group else { return core::ptr::null_mut() };
+    if e.patch.alternate_fov.is_empty() {
+        e.alternate_fov_done.store(1, Ordering::Release);
+        return core::ptr::null_mut();
+    }
+    let inner = lock(&e.inner);
+    if e.alternate_fov_done.load(Ordering::Relaxed) == 0 {
+        if let Some(create) = inner.create.as_ref() {
+            TWIN_HR.set(None);
+            let twin = create.create(&e.patch.alternate_fov);
+            count_twin(group, twin);
+            e.alternate_fov_twin.store(twin, Ordering::Release);
+        }
+    }
+    e.alternate_fov_done.store(1, Ordering::Release);
+    e.alternate_fov_twin.load(Ordering::Acquire)
+}
 /// One twin for every view: the shader reads the view's own shift.
 fn bind_fixed(e: &Entry, container: &[u8], group: usize, pso: *mut c_void) -> *mut c_void {
-    if !group_enabled(group) || (stereo_only(group) && !engine_stereo()) {
+    if !group_enabled(group) || (stereo_only(group) && !engine_stereo()) || skip_fixed_under_es(group, e.patch.key) {
         return pso;
     }
     let twin = fixed_twin(e, container, group);
     if twin.is_null() {
         return pso;
     }
-    // (the fast path would hide a side-by-side hidden-area twin)
-    if e.patch.fixed && e.patch.alternate_group.is_none() && !e.patch.has_es_ham() {
+    if group == DPL_GROUP && e.patch.key == DPL_CLEAR_KEY {
+        DPL_CLEAR_PSO.store(pso as usize, Ordering::Relaxed);
+        LAST_BIND_DPL_CLEAR.set(true);
+    }
+    // (the fast path would hide a side-by-side hidden-area twin or an ES-skipped fixed twin)
+    if e.patch.fixed && e.patch.alternate_group.is_none() && !e.patch.has_es_ham() && !(group == ASYM_SSR && e.patch.key == SSR_FILL_KEY) {
         FAST_FIXED.insert(pso as usize, twin, group);
     }
     a64(counters().groups[group].binds).fetch_add(1, Ordering::Relaxed);
     twin
 }
-fn bind_alternate(e: &Entry) -> Option<*mut c_void> {
+/// Returns `(twin, group, es_ham_slot)` when an alternate twin is wanted and built.
+fn bind_alternate(e: &Entry) -> Option<(*mut c_void, usize, usize)> {
     let group = e.patch.alternate_group?;
     if !alternate_wanted(group) {
         return None;
     }
-    let twin = create_alternate(e);
+    let (twin, es_slot) = if alternate_fov_wanted(group) && !e.patch.alternate_fov.is_empty() {
+        let fov_twin = create_alternate_fov(e);
+        if !fov_twin.is_null() {
+            (fov_twin, ES_ON_ALTERNATE_FOV)
+        } else {
+            (create_alternate(e), ES_ON_ALTERNATE)
+        }
+    } else {
+        (create_alternate(e), ES_ON_ALTERNATE)
+    };
     if twin.is_null() {
         return None;
     }
     a64(counters().groups[group].binds).fetch_add(1, Ordering::Relaxed);
-    Some(twin)
+    Some((twin, group, es_slot))
 }
 /// The side-by-side hidden-area twin in place of the twin `on` (ES_ON_*) about to be bound, for the published pair of
 /// ellipses: made on a twin worker, the twin it replaces is bound until it is there.
@@ -1149,8 +1386,11 @@ fn make_es_ham(e: &Entry, on: usize) {
 }
 fn fallback(e: Option<&Entry>, pso: *mut c_void) -> *mut c_void {
     let Some(e) = e else { return pso };
-    if let Some(alternate) = bind_alternate(e) {
-        return bind_es_ham(e, ES_ON_ALTERNATE).unwrap_or(alternate);
+    if let Some((alternate, group, es_slot)) = bind_alternate(e) {
+        if group == LIGHT_MERGE {
+            LAST_BIND_LIGHT_MERGE.set(true);
+        }
+        return bind_es_ham(e, es_slot).unwrap_or(alternate);
     }
     if let Some(group) = e.patch.fallback_group.filter(|_| !e.patch.fallback.is_empty()) {
         let twin = bind_fixed(e, &e.patch.fallback, group, pso);
@@ -1169,6 +1409,7 @@ fn fallback(e: Option<&Entry>, pso: *mut c_void) -> *mut c_void {
 enum TwinJob {
     Fixed { entry: EntryRef, container: &'static [u8], group: usize, drop_description: bool },
     Alternate(EntryRef),
+    AlternateFov(EntryRef),
     EsHam { entry: EntryRef, on: usize },
 }
 // SAFETY: an EntryRef counts a reference to an entry that is Send and Sync.
@@ -1194,7 +1435,7 @@ fn queue_twin(job: TwinJob) {
 /// With two jobs on one entry neither is skipped (two references): a compile more, never one less.
 fn orphaned(job: &TwinJob) -> bool {
     let entry = match job {
-        TwinJob::Fixed { entry, .. } | TwinJob::Alternate(entry) | TwinJob::EsHam { entry, .. } => entry,
+        TwinJob::Fixed { entry, .. } | TwinJob::Alternate(entry) | TwinJob::AlternateFov(entry) | TwinJob::EsHam { entry, .. } => entry,
     };
     entry.refs.load(Ordering::Acquire) == 1
 }
@@ -1222,12 +1463,16 @@ fn twin_worker() {
                 if drop_description
                     && !entry.patch.has_es_ham()
                     && (entry.patch.alternate_group.is_none() || entry.alternate_done.load(Ordering::Acquire) != 0)
+                    && (entry.patch.alternate_fov.is_empty() || entry.alternate_fov_done.load(Ordering::Acquire) != 0)
                 {
                     lock(&entry.inner).create = None; // done for good: drop the owned description
                 }
             }
             TwinJob::Alternate(entry) => {
                 create_alternate(&entry);
+            }
+            TwinJob::AlternateFov(entry) => {
+                create_alternate_fov(&entry);
             }
             TwinJob::EsHam { entry, on } => make_es_ham(&entry, on),
         }
@@ -1334,19 +1579,26 @@ pub fn library_twin_created(ok: bool, libraries: u32) {
 pub fn bound_code(code: &[u8]) -> Option<&'static [u8]> {
     let p = patch_for(code)?;
     let on = |group: Option<usize>| group.is_some_and(|g| group_enabled(g) && (!stereo_only(g) || engine_stereo()));
+    let alt_bytes = |p: &'static Patch| -> &'static [u8] {
+        if p.alternate_group.is_some_and(alternate_fov_wanted) && !p.alternate_fov.is_empty() {
+            &p.alternate_fov
+        } else {
+            &p.alternate
+        }
+    };
     if p.fixed {
         if p.alternate_group.is_some_and(alternate_wanted) {
-            return Some(&p.alternate);
+            return Some(alt_bytes(p));
         }
-        return on(Some(p.group)).then_some(&p.container[..]);
+        return (on(Some(p.group)) && !skip_fixed_under_es(p.group, p.key)).then_some(&p.container[..]);
     }
     // A mask-parameterised twin is never bound under engine stereo: its alternate or fallback is. (A side-by-side
     // hidden-area twin replaces the one answered here only at its bind; its bytecode varies with the ellipses.)
     if engine_stereo() {
         if p.alternate_group.is_some_and(alternate_wanted) {
-            return Some(&p.alternate);
+            return Some(alt_bytes(p));
         }
-        if !p.fallback.is_empty() && on(p.fallback_group) {
+        if !p.fallback.is_empty() && on(p.fallback_group) && !p.fallback_group.is_some_and(|g| skip_fixed_under_es(g, p.key)) {
             return Some(&p.fallback);
         }
     }
@@ -1389,13 +1641,16 @@ pub(crate) fn register_patch(original: &ID3D12PipelineState, patch: PatchRef, cr
     let alt_wanted = patch.alternate_group.is_some_and(alternate_wanted);
     if alt_wanted {
         queue_twin(TwinJob::Alternate(entry.new_ref()));
+        if patch.alternate_group.is_some_and(alternate_fov_wanted) && !patch.alternate_fov.is_empty() {
+            queue_twin(TwinJob::AlternateFov(entry.new_ref()));
+        }
     }
     let alt_replaces_fixed = alt_wanted && patch.alternate_group == Some(patch.group);
-    if patch.fixed && on(patch.group) && !alt_replaces_fixed {
+    if patch.fixed && on(patch.group) && !alt_replaces_fixed && !skip_fixed_under_es(patch.group, patch.key) {
         // the eager groups' description is dropped once their twin is made
         let drop_description = FOLDERS[patch.group].1;
         queue_twin(TwinJob::Fixed { entry: entry.new_ref(), container: &patch.container, group: patch.group, drop_description });
-    } else if let Some(group) = patch.fallback_group.filter(|&g| !patch.fixed && !patch.fallback.is_empty() && on(g) && !(alt_wanted && patch.alternate_group == Some(g))) {
+    } else if let Some(group) = patch.fallback_group.filter(|&g| !patch.fixed && !patch.fallback.is_empty() && on(g) && !(alt_wanted && patch.alternate_group == Some(g)) && !skip_fixed_under_es(g, patch.key)) {
         queue_twin(TwinJob::Fixed { entry: entry.new_ref(), container: &patch.fallback, group, drop_description: false });
     }
 }
@@ -1406,6 +1661,8 @@ static TEST_GLOBALS: Mutex<()> = Mutex::new(());
 /// Bind: the pipeline to bind for `pso` in view `side`. Neither eye (e.g. the scope's `vr_optics_feed`) keeps the
 /// original: every twin assumes an eye's projection or the side-by-side frame.
 pub fn bind(pso: &ID3D12PipelineState, side: i32) -> *mut c_void {
+    LAST_BIND_LIGHT_MERGE.set(false);
+    LAST_BIND_DPL_CLEAR.set(false);
     let raw = pso.as_raw();
     if side < 0 || REGISTERED.load(Ordering::Relaxed) == 0 {
         return raw;
@@ -1418,14 +1675,20 @@ pub fn bind(pso: &ID3D12PipelineState, side: i32) -> *mut c_void {
         if !group_enabled(group) || (stereo_only(group) && !engine_stereo()) {
             return raw;
         }
+        if group == DPL_GROUP && addr == DPL_CLEAR_PSO.load(Ordering::Relaxed) {
+            LAST_BIND_DPL_CLEAR.set(true);
+        }
         a64(counters().groups[group].binds).fetch_add(1, Ordering::Relaxed);
         return twin;
     }
     let owner = find(pso);
     let e = owner.as_deref();
     if let Some(e) = e.filter(|e| e.patch.fixed) {
-        if let Some(alternate) = bind_alternate(e) {
-            return bind_es_ham(e, ES_ON_ALTERNATE).unwrap_or(alternate);
+        if let Some((alternate, group, es_slot)) = bind_alternate(e) {
+            if group == LIGHT_MERGE {
+                LAST_BIND_LIGHT_MERGE.set(true);
+            }
+            return bind_es_ham(e, es_slot).unwrap_or(alternate);
         }
         let twin = bind_fixed(e, &e.patch.container, e.patch.group, raw);
         if twin != raw {
@@ -1498,7 +1761,23 @@ pub fn pipeline_created(pso: *mut c_void, cs: &[u8], ps: &[u8], vs: &[u8]) {
     if pso.is_null() {
         return;
     }
-    FAST_FIXED.remove(pso as usize);
+    let addr = pso as usize;
+    FAST_FIXED.remove(addr);
+    let _ = DPL_CLEAR_PSO.compare_exchange(addr, 0, Ordering::Relaxed, Ordering::Relaxed);
+    for slot in &DLSS_RR_PREP_PSOS {
+        if slot.compare_exchange(addr, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            DLSS_RR_PREP_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    if !cs.is_empty() && is_dlss_rr_prep_cs(cs) {
+        for slot in &DLSS_RR_PREP_PSOS {
+            if slot.compare_exchange(0, addr, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                let n = DLSS_RR_PREP_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                cvr_host::vlog!("[pso] tagged ApplyDLSS RR guide prep CS pso={addr:016X} (count={n})\n");
+                break;
+            }
+        }
+    }
     if !recording() {
         return;
     }
@@ -1690,7 +1969,11 @@ pub unsafe extern "C" fn cvr_shader_patches_bind(pso: *mut c_void, side: i32) ->
     // SAFETY: the caller's pipeline.
     match unsafe { ID3D12PipelineState::from_raw_borrowed(&pso) } {
         Some(p) => bind(p, side),
-        None => pso,
+        None => {
+            LAST_BIND_LIGHT_MERGE.set(false);
+            LAST_BIND_DPL_CLEAR.set(false);
+            pso
+        }
     }
 }
 /// # Safety
@@ -1888,5 +2171,63 @@ mod tests {
         assert!(PENDING_RT_TRACE_LIB.get());
         library_twin_created(true, 1);
         assert!(STEREO_RT_TRACE_BUILT.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dlss_rr_prep_psv0_signature_matches_only_rr_guide_prep() {
+        fn synth_dxbc(stage: u8, bindings: &[(u32, u32, u32, u32)]) -> Vec<u8> {
+            let ri_sz = 52u32;
+            let bind_sz = 24u32;
+            let mut psv = Vec::new();
+            psv.extend_from_slice(&ri_sz.to_le_bytes());
+            let mut ri = vec![0u8; ri_sz as usize];
+            ri[24] = stage;
+            psv.extend_from_slice(&ri);
+            psv.extend_from_slice(&(bindings.len() as u32).to_le_bytes());
+            psv.extend_from_slice(&bind_sz.to_le_bytes());
+            for &(ty, space, lo, hi) in bindings {
+                psv.extend_from_slice(&ty.to_le_bytes());
+                psv.extend_from_slice(&space.to_le_bytes());
+                psv.extend_from_slice(&lo.to_le_bytes());
+                psv.extend_from_slice(&hi.to_le_bytes());
+                psv.extend_from_slice(&0u64.to_le_bytes());
+            }
+            let mut out = Vec::new();
+            out.extend_from_slice(b"DXBC");
+            out.extend_from_slice(&[0u8; 16]); // hash
+            out.extend_from_slice(&1u32.to_le_bytes()); // version
+            let part_off = 36u32;
+            let total = part_off + 8 + psv.len() as u32;
+            out.extend_from_slice(&total.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes()); // 1 part
+            out.extend_from_slice(&part_off.to_le_bytes());
+            out.extend_from_slice(b"PSV0");
+            out.extend_from_slice(&(psv.len() as u32).to_le_bytes());
+            out.extend_from_slice(&psv);
+            out
+        }
+        let rr_prep = synth_dxbc(
+            5,
+            &[
+                (2, 0, 0, 0),
+                (2, 0, 6, 6),
+                (2, 0, 12, 12),
+                (3, 0, 0, 5),
+                (5, 0, 6, 6),
+                (6, 0, 0, 2),
+                (1, 0, 0, 15),
+            ],
+        );
+        assert!(is_dlss_rr_prep_cs(&rr_prep));
+        // Pixel shader with same bindings must not match.
+        let as_ps = synth_dxbc(
+            0,
+            &[(2, 0, 0, 0), (2, 0, 6, 6), (2, 0, 12, 12), (3, 0, 0, 5), (5, 0, 6, 6), (6, 0, 0, 2)],
+        );
+        assert!(!is_dlss_rr_prep_cs(&as_ps));
+        // Reactive mask shader (shader 63: b6, t0, u0) must not match.
+        let reactive = synth_dxbc(5, &[(2, 0, 6, 6), (3, 0, 0, 0), (6, 0, 0, 0)]);
+        assert!(!is_dlss_rr_prep_cs(&reactive));
+        assert!(!is_dlss_rr_prep_cs(b"not dxbc"));
     }
 }

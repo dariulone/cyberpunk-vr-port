@@ -65,7 +65,9 @@ const RETURN_WAIT: f64 = 2.0;
 
 static LOOSE_ITEM_KEY: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_LOOSE: AtomicBool = AtomicBool::new(false);
+static REAL_WEAPON_LOOSE: AtomicBool = AtomicBool::new(false);
 static KNIFE_TURNING: AtomicBool = AtomicBool::new(false);
+static KNIFE_OWNS_TRIGGER: AtomicBool = AtomicBool::new(false);
 static CLAIM_GRIP: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static VETO_STOW: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static LOOSE_POSE: Mutex<Option<(u64, [f64; 3], [f64; 4])>> = Mutex::new(None);
@@ -85,18 +87,33 @@ static HANDOFF_ABORT_KEY: AtomicU64 = AtomicU64::new(0);
 #[inline]
 pub fn loose_item_key() -> Option<u64> {
     let k = LOOSE_ITEM_KEY.load(Relaxed);
-    (k != 0).then_some(k)
+    if k != 0 {
+        Some(k)
+    } else {
+        super::planted_blade::embedded_item_key()
+    }
 }
 
 #[inline]
 pub fn is_active_loose() -> bool {
-    ACTIVE_LOOSE.load(Relaxed)
+    ACTIVE_LOOSE.load(Relaxed) || super::planted_blade::is_embedded_active()
+}
+
+/// True ONLY while the currently equipped real `WeaponObject` is detached/loose or planted in a wall
+/// (false once transferred to a holster visual copy).
+#[inline]
+pub fn is_real_weapon_loose() -> bool {
+    REAL_WEAPON_LOOSE.load(Relaxed) || super::planted_blade::is_embedded_real()
 }
 
 #[inline]
-#[allow(dead_code)]
 pub fn is_knife_turning() -> bool {
     KNIFE_TURNING.load(Relaxed)
+}
+
+#[inline]
+pub fn knife_owns_trigger() -> bool {
+    KNIFE_OWNS_TRIGGER.load(Relaxed)
 }
 
 #[inline]
@@ -110,23 +127,35 @@ pub fn vetoes_stow(side: usize) -> bool {
 }
 
 pub fn loose_world_pose() -> Option<([f64; 3], [f64; 4])> {
-    LOOSE_POSE.lock().ok().and_then(|g| g.map(|(_, p, q)| (p, q)))
+    LOOSE_POSE
+        .lock()
+        .ok()
+        .and_then(|g| g.map(|(_, p, q)| (p, q)))
+        .or_else(super::planted_blade::embedded_world_pose)
 }
 
 /// Called by `holster.rs::handoff_flying_copy` right before `DrawItemRequest` for another weapon
-/// while a melee weapon is detached/flying/resting: transfers visual tracking to its holster copy
+/// while a melee weapon is detached/flying/resting/planted: transfers visual tracking to its holster copy
 /// and returns the real detached `WeaponObject` + saved `home` local transform for synchronous restore.
 pub fn handoff_visual_copy(item_key: u64, copy_ent: Handle) -> Option<(Handle, ([f64; 3], [f64; 4]))> {
-    if let Ok(mut g) = HANDOFF_COPY.lock() {
-        g.0 = Some((item_key, copy_ent));
+    if LOOSE_ITEM_KEY.load(Relaxed) == item_key && item_key != 0 {
+        if let Ok(mut g) = HANDOFF_COPY.lock() {
+            g.0 = Some((item_key, copy_ent));
+        }
+        REAL_WEAPON_LOOSE.store(false, Relaxed);
+        return take_loose_real(item_key);
     }
-    take_loose_real(item_key)
+    super::planted_blade::handoff_visual_copy(item_key, copy_ent)
 }
 
 /// Called by `holster.rs::handoff_flying_copy` when no holster copy exists for the detached melee weapon.
 pub fn abort_visual_for_swap(item_key: u64) -> Option<(Handle, ([f64; 3], [f64; 4]))> {
-    HANDOFF_ABORT_KEY.store(item_key, Relaxed);
-    take_loose_real(item_key)
+    if LOOSE_ITEM_KEY.load(Relaxed) == item_key && item_key != 0 {
+        HANDOFF_ABORT_KEY.store(item_key, Relaxed);
+        REAL_WEAPON_LOOSE.store(false, Relaxed);
+        return take_loose_real(item_key);
+    }
+    super::planted_blade::abort_visual_for_swap(item_key)
 }
 
 fn record_loose_real(ik: u64, weapon: &Handle, home: Pose) {
@@ -194,6 +223,7 @@ fn publish_loose_bridge(ik: u64, pose: Option<Pose>) {
 
 fn clear_leaf_flags() {
     KNIFE_TURNING.store(false, Relaxed);
+    KNIFE_OWNS_TRIGGER.store(false, Relaxed);
     CLAIM_GRIP[0].store(false, Relaxed);
     CLAIM_GRIP[1].store(false, Relaxed);
     VETO_STOW[0].store(false, Relaxed);
@@ -402,6 +432,7 @@ enum LooseMode {
 struct LooseState {
     weapon: WeakHandle,
     visual_copy: Option<Handle>,
+    item_id: [u64; 2],
     item_key: u64,
     side: usize,
     owner: usize,
@@ -426,6 +457,7 @@ struct LooseState {
     taken: bool,
     returned: bool,
     handoff_left_hand: bool,
+    pickup_asked_at: Option<f64>,
 }
 
 /// Output consumed by `blade_protocol/mod.rs` every frame.
@@ -439,6 +471,10 @@ pub struct KatanaTickOut {
     pub blood_pass: Option<(usize, usize)>,
     /// True if loose blade is currently active (flying / resting / balancing / seating).
     pub loose_active: bool,
+    /// If player released grip while stabbed into a surface (`surface_stab::can_leave`), requests planting into `planted_blade`.
+    pub leave_surface: Option<(usize, Pose, [u64; 2], u64, DropShape, usize, Pose)>,
+    /// Exact `init.lua:4982-4984` per-hand busy state for `blade_blood` / `blade_wipe` (kept even when blade stays active!).
+    pub busy_for_blood: [bool; 2],
 }
 
 /// Per-frame input context from `blade_protocol/mod.rs`.
@@ -456,6 +492,8 @@ pub struct KatanaTickCtx<'a> {
     pub cloth_active: [bool; 2],
     pub climbing: bool,
     pub air_dive: bool,
+    pub surface_stab_can_leave: [bool; 2],
+    pub planted_embedded: bool,
     pub hybrid_side: Option<usize>,
     pub dt: f32,
     pub now: f64,
@@ -463,6 +501,7 @@ pub struct KatanaTickCtx<'a> {
 
 pub struct KatanaState {
     weapon_eid: u64,
+    item_id: [u64; 2],
     item_key: u64,
     side: usize,
     home_side: usize,
@@ -489,6 +528,7 @@ impl Default for KatanaState {
     fn default() -> Self {
         Self {
             weapon_eid: 0,
+            item_id: [0, 0],
             item_key: 0,
             side: 1,
             home_side: 1,
@@ -536,6 +576,7 @@ impl KatanaState {
         }
         self.turn = KnifeTurn::default();
         self.weapon_eid = 0;
+        self.item_id = [0, 0];
         self.item_key = 0;
         self.armed = false;
         self.open = None;
@@ -714,14 +755,14 @@ impl KatanaState {
             self.reset_knife_turn(weapon, side, false);
             return true;
         }
-        // Temporarily open fingers around grip cylinder only during the 0.40 s flip animation.
-        let half = [0.014f32, 0.014, 0.050];
+        // Temporarily open fingers around grip box only during the 0.40 s flip animation (`katana.lua` 0.9.33).
+        let half = [0.009 + 0.0185 * open, 0.016 + 0.012 * open, 0.050];
         let ok = unsafe {
-            cvr_rig::vrik::grasp::cvr_grasp_set(side as i32, 2, half.as_ptr(), grip_pt.as_ptr(), h.q.as_ptr())
+            cvr_rig::vrik::grasp::cvr_grasp_set(side as i32, 0, half.as_ptr(), grip_pt.as_ptr(), h.q.as_ptr())
         };
         if ok {
             cvr_rig::vrik::grasp::cvr_grasp_pin(side as i32, false);
-            cvr_rig::vrik::grasp::cvr_grasp_blend(side as i32, (1.0 - open * 0.75).clamp(0.0, 1.0));
+            cvr_rig::vrik::grasp::cvr_grasp_blend(side as i32, (0.85 * open * open).clamp(0.0, 1.0));
             self.turn.fingers = true;
         }
         if t >= 1.0 {
@@ -849,12 +890,18 @@ impl KatanaState {
             }
         }
         let ik = self.item_key;
+        let item_id = if self.item_id != [0, 0] {
+            self.item_id
+        } else {
+            crate::mechanics::belt::m::<[u64; 2]>(weapon, "GetItemID", &[]).unwrap_or([0, 0])
+        };
         record_loose_real(ik, weapon, self.home);
         publish_loose_bridge(ik, Some(wp));
         self.drop_count += 1;
         self.loose = Some(LooseState {
             weapon: WeakHandle::from_handle(weapon),
             visual_copy: None,
+            item_id,
             item_key: ik,
             side,
             owner: side,
@@ -882,6 +929,7 @@ impl KatanaState {
             taken: false,
             returned: false,
             handoff_left_hand: false,
+            pickup_asked_at: None,
         });
         true
     }
@@ -912,28 +960,74 @@ impl KatanaState {
             publish_loose_bridge(0, None);
             return;
         };
+        let cur_ik = if ctx.weapon.is_null() {
+            0
+        } else {
+            crate::mechanics::belt::m::<[u64; 2]>(ctx.weapon, "GetItemID", &[])
+                .ok()
+                .map(|id| holster::item_key(&id))
+                .unwrap_or(0)
+        };
+        // Non-holster weapon swap (weapon wheel / hotkeys) while real weapon is loose: hand off to holster copy!
+        if s.visual_copy.is_none() && s.item_key != 0 && cur_ik != s.item_key {
+            if let Some(copy_ent) = holster::handoff_copy_for(
+                s.item_key,
+                [f64::from(s.p[0]), f64::from(s.p[1]), f64::from(s.p[2])],
+                [f64::from(s.q[0]), f64::from(s.q[1]), f64::from(s.q[2]), f64::from(s.q[3])],
+            ) {
+                if let Some((fw, hold)) = take_loose_real(s.item_key) {
+                    gun_flight::restore_real_weapon(&fw, ctx.player, hold);
+                }
+                s.visual_copy = Some(copy_ent);
+                s.handoff_left_hand = true;
+            } else {
+                if let Some((fw, hold)) = take_loose_real(s.item_key) {
+                    gun_flight::restore_real_weapon(&fw, ctx.player, hold);
+                }
+                REAL_WEAPON_LOOSE.store(false, Relaxed);
+                publish_loose_bridge(0, None);
+                return;
+            }
+        }
         let active_ent = if let Some(ref copy) = s.visual_copy {
             copy.clone()
         } else {
             s.weapon.lock()
         };
         if active_ent.is_null() {
+            if s.visual_copy.is_some() && s.item_id != [0, 0] {
+                holster::abort_flight(&s.item_id);
+            }
+            REAL_WEAPON_LOOSE.store(false, Relaxed);
             publish_loose_bridge(0, None);
             return;
         }
         if s.visual_copy.is_some() {
-            let cur_ik = if ctx.weapon.is_null() {
-                0
-            } else {
-                crate::mechanics::belt::m::<[u64; 2]>(ctx.weapon, "GetItemID", &[])
-                    .ok()
-                    .map(|id| holster::item_key(&id))
-                    .unwrap_or(0)
-            };
             if cur_ik != s.item_key {
                 s.handoff_left_hand = true;
-            } else if s.handoff_left_hand {
+            } else if s.pickup_asked_at.is_some() || s.handoff_left_hand {
+                if s.item_id != [0, 0] {
+                    holster::abort_flight(&s.item_id);
+                }
+                REAL_WEAPON_LOOSE.store(false, Relaxed);
                 publish_loose_bridge(0, None);
+                return;
+            }
+            if s.pickup_asked_at.is_some_and(|at| (ctx.now - at) > 2.5) {
+                if s.item_id != [0, 0] {
+                    holster::abort_flight(&s.item_id);
+                }
+                REAL_WEAPON_LOOSE.store(false, Relaxed);
+                publish_loose_bridge(0, None);
+                return;
+            }
+            if s.pickup_asked_at.is_some() {
+                let _ = place_world_pose(&active_ent, Pose { p: s.p, q: s.q });
+                REAL_WEAPON_LOOSE.store(false, Relaxed);
+                publish_loose_bridge(s.item_key, Some(Pose { p: s.p, q: s.q }));
+                self.loose = Some(s);
+                out.suppress_blade = true;
+                out.loose_active = true;
                 return;
             }
         }
@@ -977,6 +1071,9 @@ impl KatanaState {
                 let _ = place_world_pose(&active_ent, Pose { p: s.p, q: s.q });
                 if (ctx.now - s.since) > RETURN_WAIT {
                     if s.visual_copy.is_some() {
+                        if s.item_id != [0, 0] {
+                            holster::abort_flight(&s.item_id);
+                        }
                         publish_loose_bridge(0, None);
                         return;
                     }
@@ -1175,6 +1272,9 @@ impl KatanaState {
             let away = sub3(s.p, [pp[0], pp[1], pp[2]]);
             if len3(away) > FAR || away[2] < -MAX_FALL {
                 if s.visual_copy.is_some() {
+                    if s.item_id != [0, 0] {
+                        holster::abort_flight(&s.item_id);
+                    }
                     publish_loose_bridge(0, None);
                     return;
                 }
@@ -1255,7 +1355,24 @@ impl KatanaState {
 
         if let Some((pick_side, gap, catch)) = best {
             if s.visual_copy.is_some() {
+                // Exact `planted_blade.lua:273`: re-grabbing a detached copy after weapon swap uses the
+                // saved `s.item_id` (NEVER `GetItemID` on `vrp_holster_weapon.ent`) and keeps the copy
+                // visible until `cur_ik == s.item_key` (or 2.5 s timeout).
+                if s.item_id != [0, 0] {
+                    let _ = holster::request_draw_item_id(ctx.player, s.item_id);
+                    s.pickup_asked_at = Some(ctx.now);
+                    play_haptic(if pick_side == 0 { 1 } else { 2 }, 0.55, 45.0);
+                    let _ = place_world_pose(&active_ent, Pose { p: s.p, q: s.q });
+                    REAL_WEAPON_LOOSE.store(false, Relaxed);
+                    publish_loose_bridge(s.item_key, Some(Pose { p: s.p, q: s.q }));
+                    self.loose = Some(s);
+                    out.suppress_blade = true;
+                    out.loose_active = true;
+                    return;
+                }
+                play_haptic(if pick_side == 0 { 1 } else { 2 }, 0.55, 45.0);
                 publish_loose_bridge(0, None);
+                REAL_WEAPON_LOOSE.store(false, Relaxed);
                 return;
             }
             s.side = self.home_side;
@@ -1279,10 +1396,12 @@ impl KatanaState {
             }
         }
 
+        REAL_WEAPON_LOOSE.store(s.visual_copy.is_none(), Relaxed);
         publish_loose_bridge(s.item_key, Some(Pose { p: s.p, q: s.q }));
         self.loose = Some(s);
         out.suppress_blade = true;
         out.loose_active = true;
+        out.busy_for_blood = [true, true];
     }
 
     /// Main per-frame Katana & Knife controller (preserves native game 1H & `two_hand.rs` 2H grips!).
@@ -1297,20 +1416,31 @@ impl KatanaState {
 
         // 1. Active loose weapon (flying / balancing / resting / seating / returning).
         if self.loose.is_some() {
+            KNIFE_OWNS_TRIGGER.store(false, Relaxed);
             sword_pair::set_two_hand_suppress(true);
             self.tick_loose(ctx, &mut out);
             return out;
         }
 
         // Always leave native `two_hand.rs` 100% active while any weapon is held in hand.
+        REAL_WEAPON_LOOSE.store(false, Relaxed);
         sword_pair::set_two_hand_suppress(false);
+
+        // If the real weapon is currently left planted in a surface, suppress katana drop/spin/flip on it.
+        if ctx.planted_embedded {
+            KNIFE_OWNS_TRIGGER.store(false, Relaxed);
+            out.suppress_blade = true;
+            return out;
+        }
 
         // 2. No katana or knife equipped: clear state.
         if !(ctx.is_katana || ctx.is_knife) || ctx.weapon.is_null() {
+            KNIFE_OWNS_TRIGGER.store(false, Relaxed);
             if self.weapon_eid != 0 {
                 self.forget();
                 self.turn = KnifeTurn::default();
                 self.weapon_eid = 0;
+                self.item_id = [0, 0];
                 self.item_key = 0;
                 KNIFE_TURNING.store(false, Relaxed);
             }
@@ -1330,10 +1460,9 @@ impl KatanaState {
             self.side = ctx.native_side;
             self.home_side = ctx.native_side;
             self.shape = shape;
-            self.item_key = crate::mechanics::belt::m::<[u64; 2]>(ctx.weapon, "GetItemID", &[])
-                .ok()
-                .map(|id| holster::item_key(&id))
-                .unwrap_or(0);
+            let raw_id = crate::mechanics::belt::m::<[u64; 2]>(ctx.weapon, "GetItemID", &[]).unwrap_or([0, 0]);
+            self.item_id = raw_id;
+            self.item_key = if raw_id != [0, 0] { holster::item_key(&raw_id) } else { 0 };
             if let Some(lp) = read_local_pose(ctx.weapon) {
                 if len3(lp.p) <= 1.5 {
                     self.home = lp;
@@ -1365,6 +1494,7 @@ impl KatanaState {
         // 4. Knife trigger short-click reversal (`init.lua:6792-6826`).
         if ctx.is_knife {
             let aiming_throw = crate::mechanics::melee_throw::ready(ctx.player, ctx.weapon);
+            KNIFE_OWNS_TRIGGER.store(!aiming_throw, Relaxed);
             if aiming_throw {
                 self.aim_at = ctx.now;
             }
@@ -1395,12 +1525,15 @@ impl KatanaState {
                 || hand_speed > 2.4;
             let clicked = ctx.triggers[side] >= 0.60;
             self.turn.refused = clicked && (self.turn.refused || turn_busy);
-            if self.tick_knife_turn(ctx.weapon, side, ctx.now, ctx.triggers[side], turn_busy) {
+            if self.tick_knife_turn(ctx.weapon, side, ctx.now, ctx.triggers[side], self.turn.refused || turn_busy) {
                 VETO_STOW[side].store(true, Relaxed);
                 self.stop_spin();
                 out.suppress_blade = true;
+                out.busy_for_blood[side] = true;
                 return out;
             }
+        } else {
+            KNIFE_OWNS_TRIGGER.store(false, Relaxed);
         }
 
         // 5. Watch grip trail, pre-release balance brace, and free-drop (hold-grip mode only).
@@ -1442,7 +1575,9 @@ impl KatanaState {
                     }
                     if pads.palm.is_some() || pads.index.is_some() {
                         let raw = raw_controller_world(side);
-                        if let Some(mut c) = balance_brace(&shape, wp.p, wp.q, pads, None, old_pad.as_ref(), raw) {
+                        let loc = crate::mechanics::blade::local_end(ctx.weapon);
+                        let measured_tip = (len3([loc[0], loc[1], loc[2]]) >= 0.12).then_some([loc[0], loc[1], loc[2]]);
+                        if let Some(mut c) = balance_brace(&shape, wp.p, wp.q, pads, measured_tip, old_pad.as_ref(), raw) {
                             let (v, w) = throw_of(&self.trail, &shape);
                             if balance_slow(v, w, wp.q, &c) {
                                 c.side = free;
@@ -1471,9 +1606,16 @@ impl KatanaState {
                     sword_pair::set_wipe_offset((1 - o.side) as i32, None);
                 }
             }
+            // Exact `init.lua:4982-4984`: report sword/knife busy to blood/wipe (turn, pad, trigger>=0.35, pierce, dive).
+            out.busy_for_blood[side] = self.turn.at.is_some()
+                || self.pad.is_some()
+                || ctx.triggers[side] >= 0.35
+                || crate::mechanics::blade::pierce::is_pierce_or_lodged(side)
+                || ctx.air_dive;
 
             // Free-drop on grip release in weapon-grip-hold mode (never while 2H held or near holster).
-            let hold_mode = cvr_settings::lc!(xrWeaponGripHold) != 0;
+            let hold_mode = cvr_settings::lc!(xrWeaponGripHold) != 0
+                && super::CFG.drop_katana.load(Relaxed);
             if hold_mode && self.armed && grip < GRIP_OFF && !native_2h {
                 let throwing_knife = ctx.is_knife
                     && side == ctx.native_side
@@ -1514,6 +1656,25 @@ impl KatanaState {
                             }
                         } else if self.pad.is_none() && holster::release_into(side, ctx.weapon) {
                             self.forget();
+                        } else if ctx.surface_stab_can_leave[side] {
+                            // 1:1 `surface_stab.lua:232-246`: leave blade embedded in wall/surface instead of dropping!
+                            if let (Some(wp), Some(lp)) = (read_world_pose(ctx.weapon), read_local_pose(ctx.weapon)) {
+                                if len3(lp.p) <= 1.5 && detach_slot(ctx.weapon) {
+                                    let home = if !self.turn.reversed {
+                                        self.home = lp;
+                                        self.home_side = side;
+                                        lp
+                                    } else {
+                                        self.turn.home.unwrap_or(self.home)
+                                    };
+                                    let item_id = crate::mechanics::belt::m::<[u64; 2]>(ctx.weapon, "GetItemID", &[])
+                                        .unwrap_or([0, 0]);
+                                    self.forget();
+                                    out.leave_surface = Some((side, wp, item_id, self.item_key, shape, self.home_side, home));
+                                    out.suppress_blade = true;
+                                    return out;
+                                }
+                            }
                         } else if self.start_drop(ctx.player, ctx.weapon, side, ctx.now) {
                             out.suppress_blade = true;
                             out.loose_active = true;

@@ -1,6 +1,6 @@
 //! Native VR shoulder healing (inhaler / syringe / Blood Pump) in Rust.
 //!
-//! Gesture flow (always on the left hand behind the left shoulder):
+//! Gesture flow (off hand behind its own shoulder; written for the left hand):
 //! - **Grab zone**: left hand behind the left shoulder (`Left Grip`, `shared[155]`). A subtle
 //!   touch tick plays when entering the zone with a free left hand and an equipped healing item.
 //! - **Blood Pump (`Cyb_HealingAbility`)**: pressing Left Grip behind the left shoulder activates
@@ -15,6 +15,10 @@
 //!   Press Left Trigger (`shared[154]`) to prime/activate (thumb-down pose, latched until jab or
 //!   grip release), then jab into any part of the player's body (chest, belly, hips, right arm /
 //!   forearm, thighs, shins — excluding the holding left arm and head) to heal directly.
+//! - **Left-handed controls (`VRLeftHanded`)**: the same on the right hand (`shared[49]` / `[160]`,
+//!   behind the right shoulder, `AttachmentSlots.RightHand`), jabbing the left arm instead of the
+//!   right. Finger poses go by the right bone names (`reload_core::for_hand`), the item is mirrored
+//!   as `belt_grenade.rs` mirrors its hold. Switching hands while holding stows the item.
 use super::belt::{conj, f3, f4, native, player, qmul, qrot, shared, V3, Q};
 use super::lobby_ink as ink;
 use super::lobby_rtti::{self as rt, Val, A};
@@ -23,13 +27,18 @@ use crate::script_call::{call_handle, method, Value};
 use cvr_host::log;
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::Handle;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
 
-const HAND: usize = 0; // Always left hand
-const GRIP_SLOT: i32 = 155; // Left grip
-const TRIGGER_SLOT: i32 = 154; // Left trigger
+/// Per physical hand (0 left, 1 right): grip and trigger shared slots, as belt_grenade.rs.
+const GRIP_SLOT: [i32; 2] = [155, 49];
+const TRIGGER_SLOT: [i32; 2] = [154, 160];
 const MENU_OPEN_SLOT: i32 = 81;
+
+/// The hand that heals: the off hand, the right one with the left-handed controls.
+fn off_hand() -> usize {
+    usize::from(super::belt::left_handed())
+}
 
 const TRIGGER_ON: f64 = 0.60;
 const TRIGGER_OFF: f64 = 0.40;
@@ -55,7 +64,7 @@ const MOUTH_EXIT_HYST: f64 = 0.03;
 // Syringe body-contact thresholds (model space, metres).
 const SYRINGE_PROBE_RADIUS: f64 = 0.038;
 const SYRINGE_CLEAR_MARGIN: f64 = 0.045;
-const SYRINGE_TIP_LOCAL: V3 = [0.095, -0.030, -0.024]; // approx needle tip in LeftHand bone frame
+const SYRINGE_TIP_LOCAL: V3 = [0.095, -0.030, -0.024]; // approx needle tip in LeftHand bone frame (negated on the right)
 
 // Head-relative torso cylinder fallback (covers chest + abdomen even when leaning/crouching).
 const TORSO_CYL_F: f64 = 0.02;
@@ -73,11 +82,19 @@ const HAPTIC_SUCCESS: i32 = 14; // solid heal confirmation thump
 const HAPTIC_GRAB: i32 = 20; // crisp grab click
 const FAIL_GAP: f64 = 0.18;
 
-/// Attachment slots tried in order for holding the real equipped healing item on the left hand.
-const HOLD_SLOTS: [(&str, &str); 3] = [
-    ("LeftHand", "AttachmentSlots.LeftHand"),
-    ("WeaponLeft", "AttachmentSlots.WeaponLeft"),
-    ("WeaponRight", "AttachmentSlots.WeaponRight"),
+/// Attachment slots tried in order for holding the real equipped healing item, per hand (0 left, 1 right): the
+/// hand's own slot first, then its weapon slot, then the other weapon slot.
+const HOLD_SLOTS: [[(&str, &str); 3]; 2] = [
+    [
+        ("LeftHand", "AttachmentSlots.LeftHand"),
+        ("WeaponLeft", "AttachmentSlots.WeaponLeft"),
+        ("WeaponRight", "AttachmentSlots.WeaponRight"),
+    ],
+    [
+        ("RightHand", "AttachmentSlots.RightHand"),
+        ("WeaponRight", "AttachmentSlots.WeaponRight"),
+        ("WeaponLeft", "AttachmentSlots.WeaponLeft"),
+    ],
 ];
 
 // ---------------------------------------------------------------- game-extracted poses (pma_consumables.anims)
@@ -86,6 +103,19 @@ const HOLD_SLOTS: [(&str, &str); 3] = [
 struct ItemPlace {
     pos: V3,
     rot: Q,
+}
+
+impl ItemPlace {
+    /// The place in hand `side`'s slot. The places below are the left hand's; behaviour-mirrored wrists have opposite
+    /// local translations, and the item takes a half-turn about its own X to keep its visible orientation
+    /// (q x (1, 0, 0, 0) = (w, z, -y, -x), as belt_grenade.rs's grenade hold).
+    fn for_hand(self, side: usize) -> Self {
+        if side != 1 {
+            return self;
+        }
+        let [x, y, z, w] = self.rot;
+        Self { pos: scale(self.pos, -1.0), rot: [w, z, -y, -x] }
+    }
 }
 
 const INHALER_ITEM: ItemPlace = ItemPlace {
@@ -187,7 +217,22 @@ const BODY_CAPS: [BodyCapDef; 14] = [
     BodyCapDef { name: "shin_l", bone: 8, r: 0.065, half: 0.1525, c: [0.2125, 0.0, 0.0] },
 ];
 const EXTRA_SHIN_R: BodyCapDef = BodyCapDef { name: "shin_r", bone: 9, r: 0.065, half: 0.1525, c: [-0.2125, 0.0, 0.0] };
-const LEFT_HAND_BONE: i32 = 23;
+/// The left arm (the right one's capsules mirrored), jabbed by the right hand instead of its own arm.
+const LEFT_ARM_CAPS: [BodyCapDef; 2] = [
+    BodyCapDef { name: "arm_l", bone: 17, r: 0.07, half: 0.0752, c: [0.1452, 0.0, 0.0] },
+    BodyCapDef { name: "forearm_l", bone: 20, r: 0.052, half: 0.0916, c: [0.1376, 0.007, 0.003] },
+];
+const HAND_BONE: [i32; 2] = [23, 24];
+
+/// The capsules a syringe held in hand `side` may jab: never the arm that holds it.
+fn jab_caps(side: usize) -> impl Iterator<Item = &'static BodyCapDef> {
+    let left_arm: &'static [BodyCapDef] = if side == 1 { &LEFT_ARM_CAPS } else { &[] };
+    BODY_CAPS
+        .iter()
+        .chain(std::iter::once(&EXTRA_SHIN_R))
+        .filter(move |cap| side != 1 || !matches!(cap.bone, 18 | 21))
+        .chain(left_arm)
+}
 
 // ---------------------------------------------------------------- pure math helpers
 
@@ -264,6 +309,17 @@ impl HeadFrame {
         (inside, d)
     }
 
+    /// The shoulder grab zone of hand `side` (0 left, 1 right): for the right hand, the left zone mirrored across the
+    /// body's middle -- the point reflected over the plane through the pivot normal to `r`, then tested as the left.
+    fn in_shoulder_zone(&self, p: V3, radius: f64, side: usize) -> (bool, f64) {
+        if side == 1 {
+            let across = dot(sub(p, self.pivot), self.r);
+            self.in_left_shoulder_zone(sub(p, scale(self.r, 2.0 * across)), radius)
+        } else {
+            self.in_left_shoulder_zone(p, radius)
+        }
+    }
+
     /// Signed clearance from point `p` to the head-derived torso cylinder (<= 0 means touching/inside).
     fn torso_cylinder_clearance(&self, p: V3, probe_r: f64) -> f64 {
         let (rf, rr, ru) = self.rel_pivot(p);
@@ -316,6 +372,8 @@ struct State {
     time: f64,
     phase: Phase,
     kind: HealKind,
+    /// The healing hand (0 left, 1 right): the off hand, chosen while idle and kept while holding.
+    side: usize,
     slot_name: Option<&'static str>,
     slot_tdb: Option<&'static str>,
     present: bool,
@@ -347,6 +405,7 @@ impl Default for State {
             time: 0.0,
             phase: Phase::Idle,
             kind: HealKind::None,
+            side: 0,
             slot_name: None,
             slot_tdb: None,
             present: false,
@@ -368,16 +427,17 @@ impl Default for State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-static HOLDING_LEFT: AtomicBool = AtomicBool::new(false);
+/// The hand holding an inhaler or syringe (0 left, 1 right), -1 for none.
+static HOLDING: AtomicI32 = AtomicI32::new(-1);
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
     f(g.get_or_insert_with(State::default))
 }
 
-/// True while `vr_healing` is actively holding an inhaler or syringe in `side` (0 = Left).
+/// True while `vr_healing` is actively holding an inhaler or syringe in `side` (0 = Left, 1 = Right).
 pub(super) fn holding_hand(side: usize) -> bool {
-    side == HAND && HOLDING_LEFT.load(Ordering::Acquire)
+    HOLDING.load(Ordering::Acquire) == side as i32
 }
 
 // ---------------------------------------------------------------- engine / RTTI helpers
@@ -410,13 +470,13 @@ fn head_frame() -> Option<HeadFrame> {
     Some(HeadFrame::from_parts(o_m, f_m, r_m, u_m, pitch))
 }
 
-fn left_palm_model() -> Option<V3> {
-    let p = native::<[f32; 4]>("VRPalmModelPos", &[Value::Int32(HAND as i32)])?;
+fn palm_model(side: usize) -> Option<V3> {
+    let p = native::<[f32; 4]>("VRPalmModelPos", &[Value::Int32(side as i32)])?;
     (p[3] >= 0.5).then(|| f3(p))
 }
 
-fn left_palm_world() -> Option<V3> {
-    let p = native::<[f32; 4]>("VRPalmWorldPos", &[Value::Int32(HAND as i32)])?;
+fn palm_world(side: usize) -> Option<V3> {
+    let p = native::<[f32; 4]>("VRPalmWorldPos", &[Value::Int32(side as i32)])?;
     (p[3] >= 0.5).then(|| f3(p))
 }
 
@@ -444,21 +504,22 @@ fn body_bone_pos(slot: i32) -> Option<V3> {
     (p[3] >= 0.5).then(|| f3(p))
 }
 
-/// Probe syringe tip + left palm against all non-left-arm body capsules (and head-derived torso cylinder).
-/// Returns `(min_clearance_m, closest_part_name)` where `clearance <= 0.0` means contact.
-fn syringe_body_clearance(frame: Option<&HeadFrame>) -> Option<(f64, &'static str)> {
-    let palm = left_palm_model()?;
-    let tip = bone_pose(LEFT_HAND_BONE)
-        .map(|(bp, bq)| add(bp, qrot(bq, SYRINGE_TIP_LOCAL)))
+/// Probe syringe tip + palm of hand `side` against the body capsules other than that arm's (and head-derived torso
+/// cylinder). Returns `(min_clearance_m, closest_part_name)` where `clearance <= 0.0` means contact.
+fn syringe_body_clearance(frame: Option<&HeadFrame>, side: usize) -> Option<(f64, &'static str)> {
+    let palm = palm_model(side)?;
+    let tip_local = if side == 1 { scale(SYRINGE_TIP_LOCAL, -1.0) } else { SYRINGE_TIP_LOCAL };
+    let tip = bone_pose(HAND_BONE[side.min(1)])
+        .map(|(bp, bq)| add(bp, qrot(bq, tip_local)))
         .unwrap_or(palm);
     let probes = [palm, tip];
 
     let mut best = f64::INFINITY;
     let mut part = "none";
 
-    // 1. Live solved FK capsules (torso, hips, neck, right arm/forearm, thighs, shins).
+    // 1. Live solved FK capsules (torso, hips, neck, the other arm/forearm, thighs, shins).
     let mut any_fk = false;
-    for cap in BODY_CAPS.iter().chain(std::iter::once(&EXTRA_SHIN_R)) {
+    for cap in jab_caps(side) {
         let Some((bp, bq)) = bone_pose(cap.bone) else { continue };
         any_fk = true;
         for &pr in &probes {
@@ -507,21 +568,22 @@ fn syringe_body_clearance(frame: Option<&HeadFrame>) -> Option<(f64, &'static st
     best.is_finite().then_some((best, part))
 }
 
-fn haptic(kind: i32) {
+fn haptic(kind: i32, side: usize) {
     // VRHapticEvent(kind, hands): 1 = left, 2 = right.
-    native::<()>("VRHapticEvent", &[Value::Int32(kind), Value::Int32(1)]);
+    native::<()>("VRHapticEvent", &[Value::Int32(kind), Value::Int32(if side == 1 { 2 } else { 1 })]);
 }
 
 fn play_fail_buzz(s: &mut State) {
-    haptic(HAPTIC_FAIL);
+    haptic(HAPTIC_FAIL, s.side);
     s.fail_knock_at = Some(s.time + FAIL_GAP);
 }
 
 fn set_trigger_block(s: &mut State, on: bool) {
     let writer = on.then(|| {
-        // In left-handed mode physical left hand (0) is the primary hand (SetVRTriggerMode),
-        // while in right-handed mode it is the off-hand (SetVRLeftTriggerBlock).
-        if super::belt::left_handed() {
+        // The primary hand's trigger is SetVRTriggerMode's, the other hand's SetVRLeftTriggerBlock's (as
+        // belt_grenade.rs): the primary is the left hand (0) in left-handed mode, else the right (1).
+        let primary = usize::from(!super::belt::left_handed());
+        if s.side == primary {
             "SetVRTriggerMode"
         } else {
             "SetVRLeftTriggerBlock"
@@ -536,10 +598,10 @@ fn set_trigger_block(s: &mut State, on: bool) {
     }
 }
 
-fn claim_left_hand(on: bool) {
+fn claim_hand(side: usize, on: bool) {
     if on {
-        native::<()>("SetVRReloadOwnedHand", &[Value::Int32(HAND as i32)]);
-    } else if (shared(162) - HAND as f32).abs() < 0.25 {
+        native::<()>("SetVRReloadOwnedHand", &[Value::Int32(side as i32)]);
+    } else if (shared(162) - side as f32).abs() < 0.25 {
         native::<()>("SetVRReloadOwnedHand", &[Value::Int32(-1)]);
     }
 }
@@ -552,14 +614,16 @@ fn apply_finger_pose(s: &mut State, kind: HealKind, pressed: bool) {
         (HealKind::Injector, true) => (&INJECTOR_GRIP, &INJECTOR_THUMB_DOWN),
         _ => return,
     };
+    let hand = s.side as i32;
     if s.pose_applied != Some((kind, pressed)) {
-        native::<i32>("VRReloadFingerClear", &[Value::Int32(HAND as i32)]);
+        native::<i32>("VRReloadFingerClear", &[Value::Int32(hand)]);
         for &(name, q) in grip.iter().chain(thumb.iter()) {
-            let bone = super::belt::tdb_str(name);
+            // The poses are the left hand's; the right hand takes the same rotations under its own bone names.
+            let bone = super::belt::tdb_str(&super::reload_core::for_hand(s.side, name));
             native::<i32>(
                 "VRReloadFingerSet",
                 &[
-                    Value::Int32(HAND as i32),
+                    Value::Int32(hand),
                     bone.value(),
                     Value::Float(q[0] as f32),
                     Value::Float(q[1] as f32),
@@ -570,14 +634,14 @@ fn apply_finger_pose(s: &mut State, kind: HealKind, pressed: bool) {
         }
         s.pose_applied = Some((kind, pressed));
     }
-    native::<i32>("VRReloadFingerBlend", &[Value::Int32(HAND as i32), Value::Float(1.0)]);
-    native::<i32>("VRReloadFingerApply", &[Value::Int32(HAND as i32), Value::Int32(1)]);
+    native::<i32>("VRReloadFingerBlend", &[Value::Int32(hand), Value::Float(1.0)]);
+    native::<i32>("VRReloadFingerApply", &[Value::Int32(hand), Value::Int32(1)]);
 }
 
 fn release_finger_pose(s: &mut State) {
     if s.pose_applied.take().is_some() {
-        native::<i32>("VRReloadFingerApply", &[Value::Int32(HAND as i32), Value::Int32(0)]);
-        native::<i32>("VRReloadFingerClear", &[Value::Int32(HAND as i32)]);
+        native::<i32>("VRReloadFingerApply", &[Value::Int32(s.side as i32), Value::Int32(0)]);
+        native::<i32>("VRReloadFingerClear", &[Value::Int32(s.side as i32)]);
     }
 }
 
@@ -652,32 +716,34 @@ fn is_bare_hand_item(item: &Handle) -> bool {
         || name.contains("BareHands")
 }
 
-/// True when the left hand is currently free to reach behind the left shoulder and grab a heal.
-fn left_hand_free(pl: &Handle) -> bool {
+/// True when hand `side` (the off hand) is currently free to reach its grab zone and grab a heal.
+fn hand_free(pl: &Handle, side: usize) -> bool {
     if shared(162) >= -0.5 {
         return false;
     }
-    if cvr_rig::vrik::reach::hand_holds(HAND as i32) {
+    if cvr_rig::vrik::reach::hand_holds(side as i32) {
         return false;
     }
-    if super::hand_collision::holding(HAND) {
+    if super::hand_collision::holding(side) {
         return false;
     }
-    if super::holster::grip_consumed(HAND) {
+    if super::holster::grip_consumed(side) {
         return false;
     }
-    if super::smoke::hand_owns_grip(pl, true) {
+    if super::smoke::hand_owns_grip(pl, side == 0) {
         return false;
     }
-    if super::reload::mag_held_by(HAND) {
+    if super::reload::mag_held_by(side) {
         return false;
     }
-    if super::blade_protocol::left_blade_blocks_heal() {
+    if super::blade_protocol::blade_blocks_heal(side) {
         return false;
     }
     let ts = super::game_system("GetTransactionSystem");
     if !ts.is_null() {
-        let wl = tdb("AttachmentSlots.WeaponLeft");
+        // The hand's own weapon slot: left-handed mode puts a lone weapon in the game's left hand (left_handed.rs),
+        // so the game's sides are the physical ones.
+        let wl = tdb(if side == 1 { "AttachmentSlots.WeaponRight" } else { "AttachmentSlots.WeaponLeft" });
         // SAFETY: TransactionSystem.GetItemInSlot(object, TweakDBID).
         if let Some(item) = unsafe { call_handle(ts.instance, "GetItemInSlot", &[Value::Handle(pl), Value::U64(wl)]) } {
             if !item.is_null() && !is_bare_hand_item(&item) {
@@ -805,7 +871,7 @@ fn trigger_heal(s: &mut State, pl: &Handle, what: &str) -> bool {
     if heal_direct(pl) {
         s.heals_ok += 1;
         s.fail_knock_at = None;
-        haptic(HAPTIC_SUCCESS);
+        haptic(HAPTIC_SUCCESS, s.side);
         log!("[VRHeal] {what} healed (route B, ok={})\n", s.heals_ok);
         true
     } else {
@@ -818,7 +884,7 @@ fn trigger_heal(s: &mut State, pl: &Handle, what: &str) -> bool {
 
 // ---------------------------------------------------------------- slot attachment & placement
 
-fn attach_held_item(pl: &Handle, item: &Id16) -> Option<(&'static str, &'static str)> {
+fn attach_held_item(pl: &Handle, item: &Id16, side: usize) -> Option<(&'static str, &'static str)> {
     let ts = super::game_system("GetTransactionSystem");
     if ts.is_null() {
         return None;
@@ -828,7 +894,7 @@ fn attach_held_item(pl: &Handle, item: &Id16) -> Option<(&'static str, &'static 
     }
     let plane = ev("ERenderingPlane", "RPl_Weapon");
     let null = Handle::null();
-    for &(slot_name, slot_tdb) in &HOLD_SLOTS {
+    for &(slot_name, slot_tdb) in &HOLD_SLOTS[side.min(1)] {
         let tid = tdb(slot_tdb);
         let occ = rt::obj(&ts, "GetItemInSlot", &[A::H(pl), A::Name(tid)]);
         if !occ.is_null() {
@@ -894,13 +960,16 @@ fn slot_world_transform(pl: &Handle, slot_name: &str) -> Option<(V3, Q)> {
     Some((p, q))
 }
 
-fn place_held_item(pl: &Handle, obj: &Handle, slot_name: &str, place: ItemPlace) {
+/// `place` is relative to hand `side`'s own slot (LeftHand / RightHand, already mirrored for the right hand); in a
+/// fallback weapon slot it is carried over through the two slots' world transforms.
+fn place_held_item(pl: &Handle, obj: &Handle, slot_name: &str, place: ItemPlace, side: usize) {
     let root = unsafe { call_handle(obj.instance, "FindComponentByName", &[Value::U64(CName::hashed("root").0)]) };
     let Some(root) = root.filter(|r| !r.is_null()) else { return };
 
-    let (lp, lq) = if slot_name == "LeftHand" {
+    let hand_slot = HOLD_SLOTS[side.min(1)][0].0;
+    let (lp, lq) = if slot_name == hand_slot {
         (place.pos, place.rot)
-    } else if let (Some((hp, hq)), Some((sp, sq))) = (slot_world_transform(pl, "LeftHand"), slot_world_transform(pl, slot_name)) {
+    } else if let (Some((hp, hq)), Some((sp, sq))) = (slot_world_transform(pl, hand_slot), slot_world_transform(pl, slot_name)) {
         let want_p = add(hp, qrot(hq, place.pos));
         let want_q = qmul(hq, place.rot);
         let inv = conj(sq);
@@ -930,10 +999,10 @@ fn stow(s: &mut State, pl: Option<&Handle>, why: &str) {
     s.waited = 0.0;
     s.primed = false;
     s.need_clear = false;
-    HOLDING_LEFT.store(false, Ordering::Release);
+    HOLDING.store(-1, Ordering::Release);
     release_finger_pose(s);
     set_trigger_block(s, false);
-    claim_left_hand(false);
+    claim_hand(s.side, false);
 }
 
 // ---------------------------------------------------------------- per-frame tick
@@ -953,7 +1022,7 @@ pub(super) fn tick(dt: f32) {
         if let Some(at) = s.fail_knock_at {
             if s.time >= at {
                 s.fail_knock_at = None;
-                haptic(HAPTIC_FAIL);
+                haptic(HAPTIC_FAIL, s.side);
             }
         }
 
@@ -972,9 +1041,22 @@ pub(super) fn tick(dt: f32) {
             return;
         }
 
-        // Edge-detect left grip & left trigger (with trigger hysteresis).
-        let grip = shared(GRIP_SLOT) > 0.5;
-        let trig_val = f64::from(shared(TRIGGER_SLOT));
+        // The healing hand is the off hand: chosen while idle, kept while holding; a held item goes back if the
+        // left-handed controls are switched meanwhile. A new hand starts from its own grip and trigger (no false edge).
+        let off = off_hand();
+        if s.phase == Phase::Holding && s.side != off {
+            stow(s, Some(&pl), "handedness changed");
+        }
+        if s.phase == Phase::Idle && s.side != off {
+            s.side = off;
+            s.grip = shared(GRIP_SLOT[off]) > 0.5;
+            s.trigger = f64::from(shared(TRIGGER_SLOT[off])) >= TRIGGER_ON;
+            s.in_shoulder = false;
+        }
+
+        // Edge-detect the off hand's grip & trigger (with trigger hysteresis).
+        let grip = shared(GRIP_SLOT[s.side]) > 0.5;
+        let trig_val = f64::from(shared(TRIGGER_SLOT[s.side]));
         let trig = if trig_val >= TRIGGER_ON {
             true
         } else if trig_val <= TRIGGER_OFF {
@@ -989,19 +1071,19 @@ pub(super) fn tick(dt: f32) {
         s.trigger = trig;
 
         let hf = head_frame();
-        let palm_m = left_palm_model();
+        let palm_m = palm_model(s.side);
 
         // Update shoulder-zone hover feedback while idle.
         let mut inside_shoulder = false;
         if s.phase == Phase::Idle {
             if let (Some(frame), Some(palm)) = (hf.as_ref(), palm_m) {
                 let rad = if s.in_shoulder { SHOULDER_RADIUS + SHOULDER_EXIT_HYST } else { SHOULDER_RADIUS };
-                let (in_z, _dist) = frame.in_left_shoulder_zone(palm, rad);
+                let (in_z, _dist) = frame.in_shoulder_zone(palm, rad, s.side);
                 inside_shoulder = in_z;
-                if in_z && !s.in_shoulder && left_hand_free(&pl) {
+                if in_z && !s.in_shoulder && hand_free(&pl, s.side) {
                     if let Some((_, k)) = active_consumable(&pl) {
                         if k != HealKind::None {
-                            haptic(HAPTIC_TOUCH);
+                            haptic(HAPTIC_TOUCH, s.side);
                         }
                     }
                 }
@@ -1013,9 +1095,9 @@ pub(super) fn tick(dt: f32) {
             s.in_shoulder = false;
         }
 
-        // ---- IDLE: grab behind left shoulder on Left Grip press
+        // ---- IDLE: grab behind the off hand's shoulder on its grip press
         if s.phase == Phase::Idle && grip_down && inside_shoulder {
-            if !left_hand_free(&pl) {
+            if !hand_free(&pl, s.side) {
                 return;
             }
             let Some((item, kind)) = active_consumable(&pl) else { return };
@@ -1027,7 +1109,7 @@ pub(super) fn tick(dt: f32) {
                     }
                 }
                 HealKind::Inhaler | HealKind::Injector => {
-                    if let Some((slot_name, slot_tdb)) = attach_held_item(&pl, &item) {
+                    if let Some((slot_name, slot_tdb)) = attach_held_item(&pl, &item, s.side) {
                         s.phase = Phase::Holding;
                         s.kind = kind;
                         s.slot_name = Some(slot_name);
@@ -1036,14 +1118,14 @@ pub(super) fn tick(dt: f32) {
                         s.waited = 0.0;
                         s.primed = false;
                         s.need_clear = false;
-                        HOLDING_LEFT.store(true, Ordering::Release);
-                        claim_left_hand(true);
+                        HOLDING.store(s.side as i32, Ordering::Release);
+                        claim_hand(s.side, true);
                         set_trigger_block(s, true);
                         apply_finger_pose(s, kind, false);
-                        haptic(HAPTIC_GRAB);
+                        haptic(HAPTIC_GRAB, s.side);
                         log!("[VRHeal] grabbed {} into {slot_name}\n", kind.as_str());
                     } else {
-                        log!("[VRHeal] could not attach {} to any left-hand slot\n", kind.as_str());
+                        log!("[VRHeal] could not attach {} to any slot of hand {}\n", kind.as_str(), s.side);
                     }
                 }
                 HealKind::None => {}
@@ -1062,7 +1144,7 @@ pub(super) fn tick(dt: f32) {
         }
 
         // Maintain trigger block & hand claim every frame while held.
-        claim_left_hand(true);
+        claim_hand(s.side, true);
         set_trigger_block(s, true);
 
         // Track item entity presence & apply root local transform.
@@ -1092,17 +1174,17 @@ pub(super) fn tick(dt: f32) {
                 log!("[VRHeal] {} appeared in {slot_name} after {:.2}s\n", s.kind.as_str(), s.waited);
             }
             let place = if s.kind == HealKind::Inhaler { INHALER_ITEM } else { INJECTOR_ITEM };
-            place_held_item(&pl, &obj, slot_name, place);
+            place_held_item(&pl, &obj, slot_name, place.for_hand(s.side), s.side);
         }
 
         match s.kind {
             HealKind::Inhaler => {
                 // Mouth / face proximity with hysteresis.
-                if let (Some(pw), Some(mw)) = (left_palm_world(), mouth_world()) {
+                if let (Some(pw), Some(mw)) = (palm_world(s.side), mouth_world()) {
                     let md = len(sub(pw, mw));
                     if !s.primed && md <= MOUTH_NEAR {
                         s.primed = true;
-                        haptic(HAPTIC_PRIME);
+                        haptic(HAPTIC_PRIME, s.side);
                     } else if s.primed && md > MOUTH_NEAR + MOUTH_EXIT_HYST {
                         s.primed = false;
                     }
@@ -1114,13 +1196,13 @@ pub(super) fn tick(dt: f32) {
                         play_fail_buzz(s);
                         log!("[VRHeal] inhaler check away from mouth: {reason}\n");
                     } else {
-                        haptic(HAPTIC_PRIME);
+                        haptic(HAPTIC_PRIME, s.side);
                     }
                 }
                 apply_finger_pose(s, HealKind::Inhaler, s.trigger);
             }
             HealKind::Injector => {
-                let body_hit = syringe_body_clearance(hf.as_ref());
+                let body_hit = syringe_body_clearance(hf.as_ref(), s.side);
                 let touching = body_hit.is_some_and(|(c, _)| c <= 0.0);
                 let cleared = body_hit.is_none_or(|(c, _)| c > SYRINGE_CLEAR_MARGIN);
 
@@ -1133,7 +1215,7 @@ pub(super) fn tick(dt: f32) {
                         // If player activated the syringe while already resting against their body,
                         // wait for a brief pull-away before contact triggers the jab.
                         s.need_clear = touching;
-                        haptic(HAPTIC_PRIME);
+                        haptic(HAPTIC_PRIME, s.side);
                         log!("[VRHeal] injector primed (need_clear={})\n", s.need_clear);
                     }
                 }
@@ -1175,10 +1257,10 @@ pub(super) fn detach() {
         s.need_clear = false;
         s.in_shoulder = false;
         s.fail_knock_at = None;
-        HOLDING_LEFT.store(false, Ordering::Release);
+        HOLDING.store(-1, Ordering::Release);
         release_finger_pose(s);
         set_trigger_block(s, false);
-        claim_left_hand(false);
+        claim_hand(s.side, false);
     });
 }
 
@@ -1257,20 +1339,21 @@ pub(super) fn dev(arg: &str) -> String {
     let sid = [eid, 0u64];
     let hp_pct = rt::num(&sps, "GetStatPoolValue", &[A::P(sid.as_ptr().cast()), A::N(ev("gamedataStatPoolType", "Health")), A::B(true)]).unwrap_or(-1.0);
     let hf = head_frame();
-    let palm_m = left_palm_model();
+    let side = off_hand();
+    let palm_m = palm_model(side);
     let sh_info = match (hf.as_ref(), palm_m) {
         (Some(f), Some(p)) => {
-            let (in_z, d) = f.in_left_shoulder_zone(p, SHOULDER_RADIUS);
+            let (in_z, d) = f.in_shoulder_zone(p, SHOULDER_RADIUS, side);
             let (rf, rr, ru) = f.rel_pivot(p);
-            format!("in={in_z} d={d:.3} (f={rf:.2},r={rr:.2},u={ru:.2})")
+            format!("hand={side} in={in_z} d={d:.3} (f={rf:.2},r={rr:.2},u={ru:.2})")
         }
         _ => "n/a".into(),
     };
-    let mouth_d = match (left_palm_world(), mouth_world()) {
+    let mouth_d = match (palm_world(side), mouth_world()) {
         (Some(pw), Some(mw)) => format!("{:.3}m", len(sub(pw, mw))),
         _ => "n/a".into(),
     };
-    let body_info = match syringe_body_clearance(hf.as_ref()) {
+    let body_info = match syringe_body_clearance(hf.as_ref(), side) {
         Some((c, part)) => format!("{part} ({c:+.3}m)"),
         None => "n/a".into(),
     };
@@ -1369,6 +1452,68 @@ mod tests {
     fn body_capsules_exclude_left_arm_and_head() {
         for cap in BODY_CAPS.iter().chain(std::iter::once(&EXTRA_SHIN_R)) {
             assert!(!matches!(cap.bone, 17 | 20 | 22 | 23), "left arm or head bone {} must not be a syringe target", cap.bone);
+        }
+    }
+
+    #[test]
+    fn right_hand_jabs_the_left_arm_and_never_its_own() {
+        let names: Vec<&str> = jab_caps(1).map(|c| c.name).collect();
+        for cap in jab_caps(1) {
+            assert!(!matches!(cap.bone, 18 | 21 | 22 | 24), "right arm or head bone {} must not be a right-hand target", cap.bone);
+        }
+        assert!(names.contains(&"arm_l") && names.contains(&"forearm_l"));
+        // Left hand: exactly the body table. Right hand: the same body and legs, only the arm differs.
+        assert!(jab_caps(0).map(|c| c.name).eq(BODY_CAPS.iter().chain(std::iter::once(&EXTRA_SHIN_R)).map(|c| c.name)));
+        assert_eq!(jab_caps(0).count(), jab_caps(1).count());
+        // The left arm's capsules are the right's mirrored (centre negated, same size).
+        for (l, r) in LEFT_ARM_CAPS.iter().zip(BODY_CAPS.iter().filter(|c| matches!(c.bone, 18 | 21))) {
+            assert_eq!((l.r, l.half), (r.r, r.half));
+            assert_eq!(l.c, scale(r.c, -1.0));
+        }
+    }
+
+    #[test]
+    fn right_shoulder_zone_is_the_left_one_mirrored() {
+        let hf = level_head_frame();
+        // Behind & over the RIGHT shoulder -> inside for the right hand, outside for the left
+        let over_right = add(hf.pivot, [0.15, -0.20, 0.08]);
+        assert!(hf.in_shoulder_zone(over_right, SHOULDER_RADIUS, 1).0);
+        assert!(!hf.in_shoulder_zone(over_right, SHOULDER_RADIUS, 0).0);
+        // Behind the LEFT shoulder -> inside for the left hand only
+        let over_left = add(hf.pivot, [-0.15, -0.20, 0.08]);
+        assert!(hf.in_shoulder_zone(over_left, SHOULDER_RADIUS, 0).0);
+        assert!(!hf.in_shoulder_zone(over_left, SHOULDER_RADIUS, 1).0);
+        // In front of the chest -> outside for both
+        let front_chest = add(hf.pivot, [0.10, 0.14, -0.10]);
+        assert!(!hf.in_shoulder_zone(front_chest, SHOULDER_RADIUS, 1).0);
+        // Side 0 is exactly the existing left zone
+        for p in [over_right, over_left, front_chest] {
+            assert_eq!(hf.in_shoulder_zone(p, SHOULDER_RADIUS, 0), hf.in_left_shoulder_zone(p, SHOULDER_RADIUS));
+        }
+        // Mirrored points get the same answer and distance
+        let (a, da) = hf.in_shoulder_zone(over_left, SHOULDER_RADIUS, 0);
+        let (b, db) = hf.in_shoulder_zone(over_right, SHOULDER_RADIUS, 1);
+        assert_eq!(a, b);
+        assert!((da - db).abs() < 1e-12);
+    }
+
+    #[test]
+    fn right_hand_item_place_is_mirrored_with_a_half_turn_about_x() {
+        for place in [INHALER_ITEM, INJECTOR_ITEM] {
+            // The left hand keeps the game's place.
+            let left = place.for_hand(0);
+            assert_eq!((left.pos, left.rot), (place.pos, place.rot));
+            // The right hand: position negated, rotation q x (half-turn about X), still a unit quaternion.
+            let right = place.for_hand(1);
+            assert_eq!(right.pos, scale(place.pos, -1.0));
+            assert!((qmul(place.rot, [1.0, 0.0, 0.0, 0.0])
+                .iter()
+                .zip(right.rot.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max))
+                < 1e-12);
+            let n: f64 = right.rot.iter().map(|c| c * c).sum();
+            assert!((n - 1.0).abs() < 1e-4);
         }
     }
 }

@@ -718,8 +718,15 @@ pub fn read_balance_pads(side: usize, pointing: bool) -> Option<BalancePads> {
     let idx_a = to_world(cvr_rig::vrik::fk_bone_model_pos(46 + i)?);
     let pinky = to_world(cvr_rig::vrik::fk_bone_model_pos(49 + i)?);
     let (idx_d_m, idx_d_q) = cvr_rig::vrik::fk_bone_model_pose(65 + j)?;
-    let tip_dx = if side == 0 { -0.0175f32 } else { 0.0175f32 };
+    // Exact `blade_push.lua:246`: side 0 (Lua 1, Left) = +0.0175, side 1 (Lua 2, Right) = -0.0175.
+    let tip_dx = if side == 0 { 0.0175f32 } else { -0.0175f32 };
     let idx_b = to_world(v3_add(idx_d_m, qrot(idx_d_q, [tip_dx, 0.0, 0.0])));
+
+    // Exact `blade_push.lua:237` (`WRIST_GAP = 0.06`): reject stale/unmatched FK bone if wrist drifted far from hand.
+    let raw_w = unsafe { cvr_rig::vrik::hand_body::hand_raw_world(side != 0) };
+    if raw_w[3] >= 0.5 && len3(sub3(wrist, [raw_w[0], raw_w[1], raw_w[2]])) > 0.06 {
+        return None;
+    }
 
     let fwd_v = sub3(mid_b, wrist);
     let fl = len3(fwd_v);
@@ -738,7 +745,12 @@ pub fn read_balance_pads(side: usize, pointing: bool) -> Option<BalancePads> {
     }
     let mut pads = BalancePads::default();
     if !pointing && n[2] > 0.48 {
-        pads.palm = Some(v3_add(v3_add(wrist, v3_mul(fwd_v, 0.25)), v3_mul(n, 0.015)));
+        // Exact `blade_push.lua:249` + `blade_balance.lua:26`:
+        // `mid.a = wrist + 0.45 * (mid_b - wrist)`, `palm = mid.a + 0.25 * (mid_b - mid.a) + 0.015 * n`
+        // = `wrist + 0.5875 * (mid_b - wrist) + 0.015 * n`.
+        let mid_a = v3_add(wrist, v3_mul(fwd_v, 0.45));
+        let palm_base = v3_add(mid_a, v3_mul(sub3(mid_b, mid_a), 0.25));
+        pads.palm = Some(v3_add(palm_base, v3_mul(n, 0.015)));
     }
     let finger = sub3(idx_b, idx_a);
     let min_len = if pointing { 0.052 } else { 0.045 };

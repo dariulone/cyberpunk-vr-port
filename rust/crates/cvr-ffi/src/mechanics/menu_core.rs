@@ -434,6 +434,8 @@ pub(super) struct Menu {
     pub modsettings: super::menu_modsettings::ModSettingsState,
     pub menu_back_seen: u32,
     pub pointer_xy: [Option<(f64, f64)>; 2],
+    /// The shard reader following V and its fling (menu_shard.rs).
+    pub shard_follow: super::menu_shard::Follow,
 }
 // SAFETY: the handles are made, used and dropped on the game's main thread, where the mechanics tick.
 unsafe impl Send for Menu {}

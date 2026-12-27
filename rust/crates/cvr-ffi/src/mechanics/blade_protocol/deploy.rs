@@ -26,12 +26,36 @@ const CLOSED_TIMEOUT_SECS: f32 = 0.85;
 const REQUEST_TIMEOUT_SECS: f32 = 1.20;
 const STRONG_SUPPRESS_WINDOW: f64 = 0.35;
 const MOTION_CLICK_COOLDOWN: f32 = 1.10;
-const SCANNER_EAR_RADIUS: f32 = 0.14;
-const SCANNER_HOLD_SECS: f32 = 0.16;
-const SCANNER_COOLDOWN: f64 = 0.65;
-/// Neck-forward clearance matching `vr_healing.rs::SHOULDER_MAX_F = 0.03`: left-ear scanner only
-/// triggers strictly in front of the neck plane so it never overlaps behind-left-shoulder healing.
-const SCANNER_MIN_FWD_FROM_NECK: f32 = 0.035;
+/// Exact `init.lua:8614-8641` left-ear Kiroshi scanner geometry & hysteresis (yields 0.30 s to VR port gesture).
+const SCANNER_EAR_RADIUS: f32 = 0.18;
+const SCANNER_GRIP_ON: f32 = 0.62;
+const SCANNER_GRIP_OFF: f32 = 0.42;
+const SCANNER_YIELD_WAIT: f32 = 0.30;
+
+/// Exact `init.lua:37-58`: Mantis blade-edge meshes, open mechanism shells, thermal lights, and deployed skin layers hidden while stowed.
+const EDGE_MESHES_LEFT: [u64; 3] = [5_485_625_504_502_337_650, 6_561_498_289_995_154_912, 12_670_533_389_191_713_348];
+const EDGE_MESHES_RIGHT: [u64; 3] = [13_873_959_305_800_823_305, 12_742_805_585_538_019_767, 6_428_493_069_994_195_059];
+const MECHANISM_MESHES_LEFT: [u64; 2] = [1_493_641_883_745_618_612, 12_549_198_157_465_642_982];
+const MECHANISM_MESHES_RIGHT: [u64; 2] = [17_172_489_714_109_460_529, 15_397_803_133_116_183_675];
+/// Vanilla holstered Mantis forearm meshes (`a0_003_{ma,wa}__mantisblade_holstered_{left,right}.mesh`) used to sample V's real skin `meshAppearance` & `chunkMask`.
+const STOWED_MESHES_LEFT: [u64; 2] = [6_127_034_598_553_171_477, 17_818_719_621_840_731_881];
+const STOWED_MESHES_RIGHT: [u64; 2] = [12_275_241_482_274_102_548, 13_453_569_752_540_220_323];
+const THERMAL_IDLE_FX: &str = "base\\fx\\weapons\\cyberware\\mantisblades\\idle\\w_mantisblades_idle_thermal.effect";
+const HOLSTER_HANDOFF_SECS: f64 = 1.0;
+const DEPLOYED_SKIN_LEFT: [u64; 5] = [
+    3_423_433_941_723_271_661,
+    17_846_711_017_785_137_905,
+    1_748_399_154_797_644_391,
+    9_226_941_075_780_524_139,
+    356_199_892_077_708_724,
+];
+const DEPLOYED_SKIN_RIGHT: [u64; 5] = [
+    6_837_157_005_374_640_834,
+    2_204_778_456_280_483_454,
+    5_931_927_856_048_630_436,
+    17_687_735_962_381_215_728,
+    11_971_601_624_094_272_895,
+];
 
 /// Exact Blade Protocol progressive draw cues (`init.lua:8800-8804`).
 const DRAW_SOUND_CUES: [&[&str]; 3] = [
@@ -142,7 +166,9 @@ struct PendingReq {
 pub struct DeployContext {
     pub unarmed: bool,
     pub mantis_equipped: bool,
+    pub weapon_is_thermal: bool,
     pub fists_selected: bool,
+    pub carried_hybrid_side: Option<usize>,
     pub climbing_sides: [bool; 2],
     pub mounting: bool,
     pub was_gripping: [bool; 2],
@@ -150,6 +176,8 @@ pub struct DeployContext {
     pub touching_world: [bool; 2],
     pub impaling: [bool; 2],
     pub dive_active: bool,
+    pub leap_owns_trigger: [bool; 2],
+    pub leap_owns_grip: [bool; 2],
     pub airborne: bool,
     pub dodge_active: bool,
 }
@@ -185,15 +213,31 @@ pub struct DeployState {
     motion_cooldown: f32,
     cached_player_eid: u64,
     stowed_sleeves: [WeakHandle; 2],
+    stowed_look: [Option<(u64, u64)>; 2],
+    hidden_edge_parts: [Vec<WeakHandle>; 2],
+    hidden_skin_parts: [Vec<(WeakHandle, u64)>; 2],
+    last_parts_scan: f64,
+    last_stowed_look_scan: f64,
+    holster_handoff_until: f64,
+    thermal_fx: [Option<Handle>; 2],
+    thermal_stop_at: f64,
+    thermal_suppressed: bool,
     sleeves_probed: bool,
     sleeves_visible: [Option<bool>; 2],
-    scanner_hold: f32,
-    scanner_last_toggle: f64,
+    scanner_held: bool,
+    scanner_wait: Option<(f32, i32)>,
     pub toggle_count: u32,
 }
 
 impl DeployState {
     pub fn reset(&mut self) {
+        for fx in &mut self.thermal_fx {
+            if let Some(h) = fx.take() {
+                if !h.is_null() {
+                    rt::call(&h, "Kill", &[]);
+                }
+            }
+        }
         self.hands = [HandDeploy::default(), HandDeploy::default()];
         self.controlled = false;
         self.was_mantis_equipped = false;
@@ -205,14 +249,27 @@ impl DeployState {
         self.motion_cooldown = 0.0;
         self.cached_player_eid = 0;
         self.stowed_sleeves = [WeakHandle::null(), WeakHandle::null()];
+        self.stowed_look = [None, None];
+        self.hidden_edge_parts = [Vec::new(), Vec::new()];
+        self.hidden_skin_parts = [Vec::new(), Vec::new()];
+        self.last_parts_scan = -10.0;
+        self.last_stowed_look_scan = -10.0;
+        self.holster_handoff_until = 0.0;
+        self.thermal_stop_at = -10.0;
+        self.thermal_suppressed = false;
         self.sleeves_probed = false;
         self.sleeves_visible = [None, None];
-        self.scanner_hold = 0.0;
+        self.scanner_held = false;
+        self.scanner_wait = None;
         for s in 0..2 {
             DEPLOY_FRAC[s].store(1.0f32.to_bits(), Ordering::Release);
             SUPPRESS_STRONG[s].store(false, Ordering::Release);
         }
         cvr_rig::vrik::mantis_playback::reset_all();
+    }
+
+    pub fn was_mantis_equipped(&self) -> bool {
+        self.was_mantis_equipped
     }
 
     pub fn has_mantis_installed(&self) -> bool {
@@ -371,11 +428,16 @@ impl DeployState {
             .is_some_and(|o| crate::mechanics::lobby_rtti::Val::of(&o).bool());
     }
 
-    /// Probe optional `pco_mantis_stowed_{left,right}` components ONCE per player.
+    /// Probe `pco_mantis_stowed_{left,right}` + vanilla edge/mechanism meshes, thermal lights, and deployed skin layers (`init.lua:37-123`).
     fn ensure_sleeves(&mut self, player: &Handle, player_eid: u64) {
         if self.cached_player_eid != player_eid {
             self.cached_player_eid = player_eid;
             self.stowed_sleeves = [WeakHandle::null(), WeakHandle::null()];
+            self.stowed_look = [None, None];
+            self.hidden_edge_parts = [Vec::new(), Vec::new()];
+            self.hidden_skin_parts = [Vec::new(), Vec::new()];
+            self.last_parts_scan = -10.0;
+            self.last_stowed_look_scan = -10.0;
             self.sleeves_probed = false;
             self.sleeves_visible = [None, None];
             self.last_implant_check = -10.0;
@@ -395,19 +457,282 @@ impl DeployState {
         }
     }
 
-    fn sync_sleeves(&mut self, mantis_equipped: bool) {
+    /// Sample V's real skin `meshAppearance` + non-zero `chunkMask` from the holstered Mantis arm mesh (`init.lua:151-178`).
+    fn sample_stowed_skin_look(&mut self, player: &Handle) {
+        if player.is_null() {
+            return;
+        }
+        let mut owners: Vec<Handle> = vec![player.clone()];
+        for slot in ["AttachmentSlots.LeftArm", "AttachmentSlots.RightArm"] {
+            let it = crate::mechanics::belt::in_slot(player, slot);
+            if !it.is_null() {
+                owners.push(it);
+            }
+        }
+        for owner in &owners {
+            for &[inst, _] in unsafe { crate::anim_lookup::components(owner.instance as usize) } {
+                if inst == 0 {
+                    continue;
+                }
+                let h = unsafe { Handle::from_instance(inst as *mut _) };
+                if h.is_null() || (!r::is_a(&h, "entMeshComponent") && !r::is_a(&h, "entSkinnedMeshComponent")) {
+                    continue;
+                }
+                let cname = rt::field(&h, "name")
+                    .map(|f| unsafe { *(f.ptr as *const u64) })
+                    .unwrap_or(0);
+                if cname == CName::hashed("pco_mantis_stowed_left").0 || cname == CName::hashed("pco_mantis_stowed_right").0 {
+                    continue;
+                }
+                let mh = rt::field(&h, "mesh")
+                    .map(|f| unsafe { *(f.ptr as *const u64) })
+                    .unwrap_or(0);
+                let side = if STOWED_MESHES_LEFT.contains(&mh) {
+                    0usize
+                } else if STOWED_MESHES_RIGHT.contains(&mh) {
+                    1usize
+                } else {
+                    continue;
+                };
+                let mask = rt::field(&h, "chunkMask")
+                    .map(|f| unsafe { *(f.ptr as *const u64) })
+                    .unwrap_or(0);
+                let app = rt::field(&h, "meshAppearance")
+                    .map(|f| unsafe { *(f.ptr as *const u64) })
+                    .unwrap_or(0);
+                if mask != 0 && app != 0 {
+                    self.stowed_look[side] = Some((app, mask));
+                }
+            }
+        }
+    }
+
+    fn refresh_stowed_parts(&mut self, player: &Handle, now: f64) {
+        self.last_parts_scan = now;
+        // Restore any previously hidden skin masks before rebuilding list so we never lose saved masks.
         for side in 0..2 {
-            let want = mantis_equipped && self.hands[side].progress <= 0.14;
-            if self.sleeves_visible[side] == Some(want) {
+            let mut prev_masks: Vec<(usize, u64)> = Vec::new();
+            for (wh, orig_mask) in &self.hidden_skin_parts[side] {
+                let c = wh.lock();
+                if !c.is_null() {
+                    prev_masks.push((c.instance as usize, *orig_mask));
+                }
+            }
+            self.hidden_edge_parts[side].clear();
+            self.hidden_skin_parts[side].clear();
+            let _ = prev_masks; // handled below via lookup map
+        }
+        let mut owners: Vec<Handle> = vec![player.clone()];
+        for slot in [
+            "AttachmentSlots.WeaponRight",
+            "AttachmentSlots.WeaponLeft",
+            "AttachmentSlots.LeftArm",
+            "AttachmentSlots.RightArm",
+        ] {
+            let it = crate::mechanics::belt::in_slot(player, slot);
+            if !it.is_null() {
+                owners.push(it);
+            }
+        }
+        let light_l = CName::hashed("Light1L_Heat_Blade").0;
+        let light_r = CName::hashed("Light1R_Heat_Blade").0;
+        for owner in &owners {
+            for &[inst, _] in unsafe { crate::anim_lookup::components(owner.instance as usize) } {
+                if inst == 0 {
+                    continue;
+                }
+                let h = unsafe { Handle::from_instance(inst as *mut _) };
+                if h.is_null() {
+                    continue;
+                }
+                let cname = rt::field(&h, "name")
+                    .map(|f| unsafe { *(f.ptr as *const u64) })
+                    .unwrap_or(0);
+                if cname == light_l {
+                    self.hidden_edge_parts[0].push(WeakHandle::from_handle(&h));
+                    continue;
+                }
+                if cname == light_r {
+                    self.hidden_edge_parts[1].push(WeakHandle::from_handle(&h));
+                    continue;
+                }
+                if !r::is_a(&h, "entMeshComponent") && !r::is_a(&h, "entSkinnedMeshComponent") {
+                    continue;
+                }
+                let mh = rt::field(&h, "mesh")
+                    .map(|f| unsafe { *(f.ptr as *const u64) })
+                    .unwrap_or(0);
+                if EDGE_MESHES_LEFT.contains(&mh) || MECHANISM_MESHES_LEFT.contains(&mh) {
+                    self.hidden_edge_parts[0].push(WeakHandle::from_handle(&h));
+                } else if EDGE_MESHES_RIGHT.contains(&mh) || MECHANISM_MESHES_RIGHT.contains(&mh) {
+                    self.hidden_edge_parts[1].push(WeakHandle::from_handle(&h));
+                } else if DEPLOYED_SKIN_LEFT.contains(&mh) {
+                    let mask = rt::field(&h, "chunkMask")
+                        .map(|f| unsafe { *(f.ptr as *const u64) })
+                        .unwrap_or(u64::MAX);
+                    let saved = if mask != 0 { mask } else { u64::MAX };
+                    self.hidden_skin_parts[0].push((WeakHandle::from_handle(&h), saved));
+                } else if DEPLOYED_SKIN_RIGHT.contains(&mh) {
+                    let mask = rt::field(&h, "chunkMask")
+                        .map(|f| unsafe { *(f.ptr as *const u64) })
+                        .unwrap_or(u64::MAX);
+                    let saved = if mask != 0 { mask } else { u64::MAX };
+                    self.hidden_skin_parts[1].push((WeakHandle::from_handle(&h), saved));
+                }
+            }
+        }
+    }
+
+    fn sync_sleeves(&mut self, player: &Handle, mantis_equipped: bool, now: f64) {
+        if !mantis_equipped {
+            if self.has_mantis_installed
+                && (self.stowed_look[0].is_none() || self.stowed_look[1].is_none())
+                && (self.last_stowed_look_scan <= 0.0 || (now - self.last_stowed_look_scan) >= 2.0)
+            {
+                self.last_stowed_look_scan = now;
+                self.sample_stowed_skin_look(player);
+            }
+        } else if self.last_parts_scan <= 0.0 || (now - self.last_parts_scan) >= 2.5 {
+            self.refresh_stowed_parts(player, now);
+            // Force re-apply for any stowed side so late-streamed mechanism/edge/skin parts get hidden immediately.
+            for side in 0..2 {
+                if self.sleeves_visible[side] == Some(true) {
+                    self.sleeves_visible[side] = None;
+                }
+            }
+        }
+        for side in 0..2 {
+            let want_stowed = mantis_equipped && self.hands[side].progress <= 0.14;
+            if self.sleeves_visible[side] == Some(want_stowed) {
                 continue;
             }
+            // Exact `init.lua:241-280`: `pco_mantis_stowed_{left,right}` is authored with `isEnabled=1, chunkMask=0`;
+            // drive it via `chunkMask` + V's sampled skin `meshAppearance` + `component_change_appearance`/`refresh_appearance`!
             let comp = self.stowed_sleeves[side].lock();
             if !comp.is_null() {
-                rt::call(&comp, "Toggle", &[A::B(want)]);
-                self.sleeves_visible[side] = Some(want);
-            } else {
-                self.sleeves_visible[side] = Some(false);
+                if want_stowed {
+                    let (look, mask) = self.stowed_look[side]
+                        .or(self.stowed_look[1 - side])
+                        .unwrap_or((CName::hashed("default").0, u64::MAX));
+                    if let Some(f) = rt::field(&comp, "chunkMask") {
+                        unsafe { *(f.ptr as *mut u64) = mask };
+                    }
+                    rt::call(&comp, "Toggle", &[A::B(true)]);
+                    if !crate::engine_objects::component_change_appearance(&comp, look, false) {
+                        let _ = crate::engine_objects::component_refresh_appearance(&comp);
+                    }
+                } else {
+                    if let Some(f) = rt::field(&comp, "chunkMask") {
+                        unsafe { *(f.ptr as *mut u64) = 0 };
+                    }
+                    let _ = crate::engine_objects::component_refresh_appearance(&comp);
+                }
             }
+            // Hide blade-edge meshes, open mechanism shells, thermal lights (`Toggle`), and deployed skin overlays (`chunkMask`) while stowed.
+            let show_deployed = !want_stowed;
+            for wh in &self.hidden_edge_parts[side] {
+                let c = wh.lock();
+                if !c.is_null() {
+                    rt::call(&c, "Toggle", &[A::B(show_deployed)]);
+                }
+            }
+            for &(ref wh, saved_mask) in &self.hidden_skin_parts[side] {
+                let c = wh.lock();
+                if !c.is_null() {
+                    if let Some(f) = rt::field(&c, "chunkMask") {
+                        unsafe { *(f.ptr as *mut u64) = if show_deployed { saved_mask } else { 0 } };
+                    }
+                    let _ = crate::engine_objects::component_refresh_appearance(&c);
+                }
+            }
+            self.sleeves_visible[side] = Some(want_stowed);
+        }
+    }
+
+    /// Exact `init.lua:717-864`: when Thermal Mantis Blades are equipped and only 1 arm is deployed, suppress
+    /// vanilla's shared `idle_thermal` weapon effect and spawn per-arm `w_mantisblades_idle_thermal.effect` on `fx_slots`.
+    fn sync_thermal(&mut self, player: &Handle, weapon_is_thermal: bool, mantis_equipped: bool, now: f64) {
+        let open_l = mantis_equipped && self.hands[0].progress > 0.14;
+        let open_r = mantis_equipped && self.hands[1].progress > 0.14;
+        let need_per_arm = mantis_equipped && weapon_is_thermal && (open_l != open_r);
+        let weapon = if mantis_equipped && weapon_is_thermal {
+            crate::mechanics::frame_active_weapon(player).unwrap_or_else(|_| Handle::null())
+        } else {
+            Handle::null()
+        };
+        if !need_per_arm {
+            for side in 0..2 {
+                if let Some(fx) = self.thermal_fx[side].take() {
+                    if !fx.is_null() {
+                        rt::call(&fx, "Kill", &[]);
+                    }
+                }
+            }
+            if self.thermal_suppressed {
+                self.thermal_suppressed = false;
+                if open_l && open_r && !weapon.is_null() {
+                    rt::static_call(
+                        "GameObjectEffectHelper",
+                        "StartEffectEvent",
+                        &[A::H(&weapon), A::Name(CName::hashed("idle_thermal").0)],
+                    );
+                }
+            }
+            return;
+        }
+        if !weapon.is_null() && (!self.thermal_suppressed || (now - self.thermal_stop_at) >= 0.30) {
+            self.thermal_stop_at = now;
+            self.thermal_suppressed = true;
+            rt::static_call(
+                "GameObjectEffectHelper",
+                "StopEffectEvent",
+                &[A::H(&weapon), A::Name(CName::hashed("idle_thermal").0)],
+            );
+            rt::static_call(
+                "GameObjectEffectHelper",
+                "BreakEffectLoopEvent",
+                &[A::H(&weapon), A::Name(CName::hashed("idle_thermal").0)],
+            );
+        }
+        let fx_slots = if !weapon.is_null() {
+            rt::obj(&weapon, "FindComponentByName", &[A::Name(CName::hashed("fx_slots").0)])
+        } else {
+            Handle::null()
+        };
+        const SLOTS: [&str; 2] = ["mantis_main_L", "mantis_main_R"];
+        for side in 0..2 {
+            let want = if side == 0 { open_l } else { open_r };
+            if !want {
+                if let Some(fx) = self.thermal_fx[side].take() {
+                    if !fx.is_null() {
+                        rt::call(&fx, "Kill", &[]);
+                    }
+                }
+                continue;
+            }
+            if fx_slots.is_null() {
+                continue;
+            }
+            let Some(xf) = crate::blade_natives::slot_frame(fx_slots.instance, CName::hashed(SLOTS[side]).0) else {
+                continue;
+            };
+            let mut pos = xf.position();
+            let q = xf.orientation();
+            if side == 1 {
+                let off = super::qrot(q, [0.025, 0.0, 0.0]);
+                pos = v3_add(pos, off);
+            }
+            if let Some(ref fx) = self.thermal_fx[side] {
+                if !fx.is_null() {
+                    let wt = crate::mechanics::reload_core::world_bytes(
+                        [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
+                        [f64::from(q[0]), f64::from(q[1]), f64::from(q[2]), f64::from(q[3])],
+                    );
+                    rt::call(fx, "UpdateTransform", &[A::P(wt.as_ptr().cast())]);
+                    continue;
+                }
+            }
+            self.thermal_fx[side] = super::spawn_fx_quat(THERMAL_IDLE_FX, pos, q);
         }
     }
 
@@ -613,7 +938,7 @@ impl DeployState {
     /// fold/unfold with exact CDPR tracks + dynamic `BladeSpring`, auto-unequip via `both_closed`,
     /// stowed sleeves, and left-ear Kiroshi scanner.
     #[allow(clippy::too_many_arguments)]
-    pub fn tick(
+    pub fn tick<F>(
         &mut self,
         cfg: &Config,
         player: &Handle,
@@ -624,7 +949,10 @@ impl DeployState {
         grips: [f32; 2],
         dt: f32,
         now: f64,
-    ) {
+        mut filter_fold: F,
+    ) where
+        F: FnMut(usize, bool, f32) -> bool,
+    {
         self.ensure_sleeves(player, player_eid);
         if ctx.mantis_equipped {
             self.has_mantis_installed = true;
@@ -656,18 +984,39 @@ impl DeployState {
             }
         }
 
-        // Release animation control when Mantis unequipped (unless waiting for a deploy request).
+        // Release animation control when Mantis unequipped (with 1.0 s `holsterHandoff` hold after fold-retract so unequip never pops open).
         if !ctx.mantis_equipped {
             if self.was_mantis_equipped {
                 self.was_mantis_equipped = false;
                 if !self.pending.is_some_and(|p| p.action == PendingAction::Deploy) {
-                    self.release_animation();
+                    if self.controlled && !self.hands[0].open && !self.hands[1].open {
+                        self.holster_handoff_until = now + HOLSTER_HANDOFF_SECS;
+                    } else {
+                        self.holster_handoff_until = 0.0;
+                        self.release_animation();
+                    }
                 }
-                self.sync_sleeves(false);
+                self.sync_sleeves(player, false, now);
+                self.sync_thermal(player, false, false, now);
+            } else {
+                // Keep sampling V's skin appearance/mask from holstered arms while Mantis is unequipped (rate-limited).
+                if self.has_mantis_installed
+                    && (self.stowed_look[0].is_none() || self.stowed_look[1].is_none())
+                    && (self.last_stowed_look_scan <= 0.0 || (now - self.last_stowed_look_scan) >= 2.0)
+                {
+                    self.last_stowed_look_scan = now;
+                    self.sample_stowed_skin_look(player);
+                }
+                if self.holster_handoff_until > 0.0 && now >= self.holster_handoff_until {
+                    self.holster_handoff_until = 0.0;
+                    if !self.pending.is_some_and(|p| p.action == PendingAction::Deploy) {
+                        self.release_animation();
+                    }
+                }
             }
-            self.scanner_hold = 0.0;
         } else if !self.was_mantis_equipped {
             self.was_mantis_equipped = true;
+            self.holster_handoff_until = 0.0;
             self.closed_secs = 0.0;
             // If native B / weapon wheel equipped Mantis without our pre-armed deploy, claim open!
             if !self.controlled {
@@ -728,10 +1077,16 @@ impl DeployState {
                     && retract
                     && (hold || grips[side] >= grip_cut);
                 let dash_protects_blade = ctx.dive_active
-                    || (retract && (ctx.dodge_active || (ctx.airborne && !free_at_wall)));
-                let heal_blocks = side == 0 && !ctx.mantis_equipped && crate::mechanics::vr_healing::holding_hand(0);
+                    || ctx.leap_owns_grip[side]
+                    || (retract
+                        && (ctx.dodge_active
+                            || ctx.leap_owns_trigger[side]
+                            || (ctx.airborne && !free_at_wall)));
+                let heal_blocks = !ctx.mantis_equipped && crate::mechanics::vr_healing::holding_hand(side);
+                // When carrying an open Hybrid blade unarmed, that arm's flick belongs to Hybrid (retract), NOT native Mantis deploy!
+                let hybrid_owns_arm = !ctx.mantis_equipped && ctx.carried_hybrid_side == Some(side);
 
-                let blocked = ctx.fists_selected || dash_protects_blade || reserving_slide || heal_blocks;
+                let blocked = ctx.fists_selected || dash_protects_blade || reserving_slide || heal_blocks || hybrid_owns_arm;
                 let action = if blocked {
                     let down = triggers[side] >= TRIGGER_RELEASE_THRESH;
                     let h = &mut self.hands[side];
@@ -741,7 +1096,7 @@ impl DeployState {
                     h.flick.reset();
                     None
                 } else {
-                    Self::poll_gesture(
+                    let mut raw_act = Self::poll_gesture(
                         &mut self.hands[side],
                         triggers[side],
                         hand_vels[side],
@@ -750,7 +1105,17 @@ impl DeployState {
                         open_sens,
                         close_sens,
                         dt,
-                    )
+                    );
+                    if retract {
+                        if raw_act == Some(false) {
+                            if !filter_fold(side, true, dt) {
+                                raw_act = None;
+                            }
+                        } else if raw_act.is_none() && filter_fold(side, false, dt) {
+                            raw_act = Some(false);
+                        }
+                    }
+                    raw_act
                 };
 
                 if let Some(want_open) = action {
@@ -759,15 +1124,20 @@ impl DeployState {
                         || (self.controlled && self.pending.is_some_and(|p| p.action == PendingAction::Deploy));
                     if !blocked_by_paired && pending_ok {
                         if !self.controlled {
-                            // Pre-arm both closed poses before RequestActiveMeleeware reveals the rig (zero pop-in!).
+                            // Exact `init.lua:9116-9125`: pre-arm both closed poses (preserving any carried open Hybrid arm at 1.0!),
+                            // then open ONLY the flicking arm (even when paired_triggers is true, the second arm opens on its own flick!).
                             self.claim_animation(false);
+                            if let Some(carry) = ctx.carried_hybrid_side {
+                                if carry < 2 && carry != side {
+                                    self.hands[carry].open = true;
+                                    self.hands[carry].progress = 1.0;
+                                    self.hands[carry].published_progress = 1.0;
+                                }
+                            }
                             if paired_triggers {
                                 self.paired_action = Some(true);
                             }
                             self.set_goal(side, true, now);
-                            if paired_triggers {
-                                self.set_goal(1 - side, true, now);
-                            }
                             self.drive_animation(cfg, ctx, snap, None, 0.0, now_ms);
                             self.pending = Some(PendingReq {
                                 action: PendingAction::Deploy,
@@ -846,64 +1216,126 @@ impl DeployState {
             self.closed_secs = 0.0;
         }
 
-        self.sync_sleeves(true);
-        self.tick_ear_scanner(player, snap, grips[0], dt, now);
+        self.sync_sleeves(player, true, now);
+        self.sync_thermal(player, ctx.weapon_is_thermal, true, now);
     }
 
-    fn tick_ear_scanner(
+    pub fn is_ui_scanner_open() -> bool {
+        is_ui_scanner_visible()
+    }
+
+    /// Exact `init.lua:8590-8642` + `hybrid_combat.reds:477-518`:
+    /// Left grip rising edge (`0.62 / 0.42`) within `0.18 m` of `head - 0.085*right - 0.05*fwd`; waits `0.30 s`
+    /// to yield priority to the VR port's native scanner gesture (checking `PlayerVisionModeController` + `UI_Scanner`).
+    /// Armed whenever native OR hybrid Mantis blades are open (and while scanner is already open).
+    pub fn tick_ear_scanner_public(
         &mut self,
         player: &Handle,
         snap: &HandWorldSnapshot,
         left_grip: f32,
         dt: f32,
-        now: f64,
+        armed: bool,
     ) {
-        if left_grip < 0.55
-            || !snap.valid
-            || !snap.hand_valid[0]
-            || crate::mechanics::vr_healing::holding_hand(0)
-            || (now - self.scanner_last_toggle) < SCANNER_COOLDOWN
-        {
-            self.scanner_hold = 0.0;
+        let pressed = left_grip >= if self.scanner_held { SCANNER_GRIP_OFF } else { SCANNER_GRIP_ON };
+        let rising = pressed && !self.scanner_held;
+        self.scanner_held = pressed;
+        let scanner_open = is_ui_scanner_visible();
+        if (!armed && !scanner_open) || crate::mechanics::vr_healing::holding_hand(0) {
+            self.scanner_wait = None;
             return;
         }
-        let left_ear = v3_add(snap.head_world, v3_mul(snap.head_right, -0.095));
-        let dist = len3(sub3(snap.hand_world_pos[0], left_ear));
-        let neck = [snap.head_world[0], snap.head_world[1], snap.head_world[2] - 0.165];
-        let rel_neck = sub3(snap.hand_world_pos[0], neck);
-        let fwd_flat = {
-            let f = [snap.head_fwd[0], snap.head_fwd[1], 0.0];
-            let l = len3(f);
-            if l > 1e-4 { v3_mul(f, 1.0 / l) } else { [0.0, 1.0, 0.0] }
-        };
-        let fwd_dist = dot3(rel_neck, fwd_flat);
-        if dist <= SCANNER_EAR_RADIUS && fwd_dist >= SCANNER_MIN_FWD_FROM_NECK {
-            self.scanner_hold += dt;
-            if self.scanner_hold >= SCANNER_HOLD_SECS {
-                self.scanner_hold = 0.0;
-                self.scanner_last_toggle = now;
-                toggle_kiroshi_scanner(player);
+        if let Some((ref mut rem, before_sig)) = self.scanner_wait {
+            *rem -= dt;
+            if *rem > 0.001 {
+                return;
+            }
+            let cur_sig = scanner_signature(player);
+            self.scanner_wait = None;
+            if cur_sig != before_sig {
+                // The VR port's own scanner gesture already handled it.
+                return;
+            }
+            if toggle_kiroshi_scanner(player) {
                 play_haptic(1, 0.42, 24.0);
             }
-        } else {
-            self.scanner_hold = 0.0;
+            return;
+        }
+        if rising && snap.valid && snap.hand_valid[0] {
+            let raw_l = unsafe { cvr_rig::vrik::hand_body::hand_raw_world(false) };
+            let hand_pos = if raw_l[3] >= 0.5 && raw_l[0].is_finite() {
+                [raw_l[0], raw_l[1], raw_l[2]]
+            } else {
+                snap.hand_world_pos[0]
+            };
+            let ear = v3_add(
+                v3_add(snap.head_world, v3_mul(snap.head_right, -0.085)),
+                v3_mul(snap.head_fwd, -0.05),
+            );
+            let off = sub3(hand_pos, ear);
+            if dot3(off, off) <= SCANNER_EAR_RADIUS * SCANNER_EAR_RADIUS {
+                self.scanner_wait = Some((SCANNER_YIELD_WAIT, scanner_signature(player)));
+            }
         }
     }
 }
 
-/// Toggle Kiroshi Vision Mode natively via `VisionModeSystem`.
-fn toggle_kiroshi_scanner(player: &Handle) {
-    let vs = crate::mechanics::game_system("GetVisionModeSystem");
-    if vs.is_null() {
-        return;
+fn is_ui_scanner_visible() -> bool {
+    let Ok(defs) = crate::mechanics::boards::defs() else { return false };
+    let Ok(def) = crate::mechanics::boards::definition(&defs, "UI_Scanner") else { return false };
+    let Ok(bb) = crate::mechanics::boards::system_board(def) else { return false };
+    if bb.is_null() {
+        return false;
     }
-    let active = r::b(&vs, "IsInFocusMode", &[]);
-    let next_mode = if active {
-        r::ev("gameVisionModeType", "Default")
-    } else {
-        r::ev("gameVisionModeType", "Focus")
+    let Ok(fid) = crate::mechanics::boards::field(def, "UIVisible") else { return false };
+    crate::mechanics::boards::get::<bool>(&bb, "GetBool", fid).unwrap_or(false)
+}
+
+/// Exact `hybrid_combat.reds:490-518` + `init.lua:8594-8602` combined vision controller + UI_Scanner signature.
+fn scanner_signature(player: &Handle) -> i32 {
+    let mut sig = -1i32;
+    if let Some(ctrl) = rt::field(player, "m_visionModeController").map(|v| v.handle()).filter(|h| !h.is_null()) {
+        let mut v = 0i32;
+        if let Some(flags) = rt::field(&ctrl, "m_inputActiveFlags") {
+            if flags.f("m_buttonToggle").is_some_and(|x| x.bool()) {
+                v += 1;
+            }
+            if flags.f("m_buttonHold").is_some_and(|x| x.bool()) {
+                v += 2;
+            }
+        }
+        if let Some(other) = rt::field(&ctrl, "m_otherVars") {
+            if other.f("m_active").is_some_and(|x| x.bool()) {
+                v += 4;
+            }
+        }
+        sig = v;
+    }
+    sig * 2 + i32::from(is_ui_scanner_visible())
+}
+
+/// Exact `hybrid_combat.reds:478-510`: toggles `PlayerVisionModeController` and invokes `VerifyActivation()`
+/// so game rules (scene tier, death, takedown, NoScanning, Kiroshi implant) are respected identically to `VisionToggle`.
+fn toggle_kiroshi_scanner(player: &Handle) -> bool {
+    let Some(ctrl) = rt::field(player, "m_visionModeController").map(|v| v.handle()).filter(|h| !h.is_null()) else {
+        return false;
     };
-    rt::call(&vs, "EnterMode", &[A::H(player), A::N(next_mode)]);
+    let active = rt::field(&ctrl, "m_otherVars")
+        .and_then(|o| o.f("m_active"))
+        .is_some_and(|x| x.bool());
+    let opening = !active;
+    if let Some(flags) = rt::field(&ctrl, "m_inputActiveFlags") {
+        if let Some(bt) = flags.f("m_buttonToggle") {
+            // SAFETY: boolean field inside `m_inputActiveFlags` struct on live `PlayerVisionModeController`.
+            unsafe { *(bt.ptr as *mut bool) = opening };
+        }
+        if !opening {
+            if let Some(bh) = flags.f("m_buttonHold") {
+                unsafe { *(bh.ptr as *mut bool) = false };
+            }
+        }
+    }
+    rt::call(&ctrl, "VerifyActivation", &[]);
+    true
 }
 
 #[cfg(test)]

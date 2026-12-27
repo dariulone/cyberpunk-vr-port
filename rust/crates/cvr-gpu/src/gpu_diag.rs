@@ -61,6 +61,11 @@ pub extern "C" fn cvr_gpu_diag_note_device_created() {
     DEVICE_CREATED.store(true, Ordering::Release);
 }
 
+/// A D3D12 device was made (its creation's hook): the Aftermath library's switches, when they are asked for.
+pub unsafe fn aftermath_device_created(device: *mut c_void) {
+    library::device_created(device);
+}
+
 /// Human-readable DXGI/D3D12 HRESULT name for common device-removal and access-violation codes.
 pub fn hr_name(hr: i32) -> &'static str {
     match hr as u32 {
@@ -795,7 +800,8 @@ pub unsafe extern "C" fn cvr_list_audit_execute(queue: *mut c_void, count: u32, 
 
 // ---------------------------------------------------------------- the engine's Aftermath, on request
 
-/// The diagnostic mode vrport_aftermath_debug.txt asks for (1, or 2 for the debug flag), and the resource trace.
+/// The diagnostic mode vrport_aftermath_debug.txt asks for (1; 2 for the debug flag; 3, on any build of the game: the
+/// library's own switches, see `library`), and the resource trace.
 static AFTERMATH_MODE: AtomicI32 = AtomicI32::new(1);
 static RESOURCE_TRACE: AtomicBool = AtomicBool::new(false);
 static mut AFTERMATH_INITIALIZE: *mut c_void = core::ptr::null_mut();
@@ -808,7 +814,13 @@ pub extern "C" fn cvr_hook_aftermath_wanted() -> bool {
     let path = cvr_host::paths::file(cvr_host::paths::Folder::Config, "vrport_aftermath_debug.txt");
     let Ok(text) = std::fs::read_to_string(path) else { return false };
     let mode = text.split_whitespace().next().and_then(|t| t.parse::<i32>().ok()).unwrap_or(1);
-    AFTERMATH_MODE.store(if mode == 2 { 2 } else { 1 }, Ordering::SeqCst);
+    AFTERMATH_MODE.store(if matches!(mode, 2 | 3) { mode } else { 1 }, Ordering::SeqCst);
+    if mode == 3 {
+        if let Some(flags) = text.split_whitespace().nth(1).and_then(|t| u32::from_str_radix(t.trim_start_matches("0x"), 16).ok()) {
+            library::ADDED.store(flags, Ordering::SeqCst);
+        }
+        return true;
+    }
     RESOURCE_TRACE.store(true, Ordering::Relaxed);
     true
 }
@@ -831,10 +843,80 @@ unsafe extern "C" fn aftermath_configure(device: *mut c_void, requested: *const 
     log!("[aftermath-debug] native device setup enable={a} debug={b} -> 1,{} complete\n", options[1]);
     result
 }
+/// The game's GFSDK_Aftermath_Lib.x64.dll (2.8): its device initialisation gets more flags, and the debug information of
+/// the shaders in a crash dump is written to log/aftermath, so that Nsight can name the instruction that failed.
+mod library {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    /// GenerateShaderDebugInfo and EnableShaderErrorReporting: the GPU then reports what it silently ignores otherwise
+    /// (misaligned addresses, constants read out of bounds).
+    pub(super) static ADDED: AtomicU32 = AtomicU32::new(0x18);
+    static mut INITIALIZE: *mut c_void = core::ptr::null_mut();
+    static mut ENABLE: *mut c_void = core::ptr::null_mut();
+    static IDENTIFY: AtomicUsize = AtomicUsize::new(0);
+    const DEFER_DEBUG_INFO: u32 = 1;
+
+    unsafe extern "C" fn initialize(version: u32, flags: u32, device: *mut c_void) -> u32 {
+        type F = unsafe extern "C" fn(u32, u32, *mut c_void) -> u32;
+        let original = core::mem::transmute::<*mut c_void, F>(INITIALIZE);
+        let wanted = flags | ADDED.load(Ordering::SeqCst);
+        let mut result = original(version, wanted, device);
+        log!("[aftermath] device initialised, version {version:X}, flags {flags:X} -> {wanted:X}: {result:X}\n");
+        if result != 1 {
+            result = original(version, flags, device);
+            log!("[aftermath] with the engine's own flags: {result:X}\n");
+        }
+        result
+    }
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "C" fn enable(version: u32, apis: u32, flags: u32, dump: *mut c_void, debug_info: *mut c_void, description: *mut c_void, marker: *mut c_void, user: *mut c_void) -> u32 {
+        VERSION.store(version, Ordering::SeqCst);
+        type F = unsafe extern "C" fn(u32, u32, u32, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u32;
+        let result = core::mem::transmute::<*mut c_void, F>(ENABLE)(version, apis, flags | DEFER_DEBUG_INFO, dump, on_debug_info as *mut c_void, description, marker, user);
+        log!("[aftermath] crash dumps enabled, version {version:X}, flags {flags:X}, the engine's debug information callback {debug_info:p}: {result:X}\n");
+        result
+    }
+    /// The debug information of a shader that is in a crash dump.
+    unsafe extern "C" fn on_debug_info(data: *const c_void, size: u32, _user: *mut c_void) {
+        type Identify = unsafe extern "C" fn(u32, *const c_void, u32, *mut [u64; 2]) -> u32;
+        let mut id = [0u64; 2];
+        let identify = IDENTIFY.load(Ordering::SeqCst);
+        if identify != 0 {
+            core::mem::transmute::<usize, Identify>(identify)(VERSION.load(Ordering::SeqCst), data, size, &mut id);
+        }
+        let folder = cvr_host::paths::file(cvr_host::paths::Folder::Log, "aftermath");
+        let _ = std::fs::create_dir_all(&folder);
+        let _ = std::fs::write(std::path::Path::new(&folder).join(format!("shader-{:016X}-{:016X}.nvdbg", id[0], id[1])), core::slice::from_raw_parts(data.cast::<u8>(), size as usize));
+    }
+    /// The engine asks for crash dumps alone (2.51): its devices get the flags here, right after their creation.
+    pub(super) unsafe fn device_created(device: *mut c_void) {
+        if !INITIALIZE.is_null() && !device.is_null() {
+            initialize(VERSION.load(Ordering::SeqCst), 0, device);
+        }
+    }
+    /// The API version the engine names.
+    static VERSION: AtomicU32 = AtomicU32::new(0x209);
+    pub(super) unsafe fn install() -> bool {
+        use windows::core::{s, w};
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let Ok(module) = LoadLibraryW(w!("GFSDK_Aftermath_Lib.x64.dll")) else { return false };
+        let (Some(initialize_at), Some(enable_at)) = (GetProcAddress(module, s!("GFSDK_Aftermath_DX12_Initialize")), GetProcAddress(module, s!("GFSDK_Aftermath_EnableGpuCrashDumps"))) else { return false };
+        IDENTIFY.store(GetProcAddress(module, s!("GFSDK_Aftermath_GetShaderDebugInfoIdentifier")).map_or(0, |f| f as usize), Ordering::SeqCst);
+        let detours = [
+            cvr_engine::hooks::Detour { name: "GFSDK_Aftermath_DX12_Initialize", target: initialize_at as usize, absolute: true, detour: initialize as *const c_void, original: core::ptr::addr_of_mut!(INITIALIZE), expect: None },
+            cvr_engine::hooks::Detour { name: "GFSDK_Aftermath_EnableGpuCrashDumps", target: enable_at as usize, absolute: true, detour: enable as *const c_void, original: core::ptr::addr_of_mut!(ENABLE), expect: None },
+        ];
+        cvr_engine::hooks::install_chain_on_any_build("aftermath-library", &detours).is_ok()
+    }
+}
+
 /// The engine's Aftermath initialisation (0x2FA9008) and device setup (0x688D5C): the setup always enables it, with
 /// the debug flag in mode 2.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_hook_aftermath_install() -> bool {
+    if AFTERMATH_MODE.load(Ordering::SeqCst) == 3 {
+        return library::install();
+    }
     let detours = [
         cvr_engine::hooks::Detour {
             name: "Aftermath initialisation sub_142FA9008",

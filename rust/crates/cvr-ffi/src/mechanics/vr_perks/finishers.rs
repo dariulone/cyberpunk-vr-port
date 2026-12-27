@@ -719,6 +719,7 @@ fn play_directional_hit_reaction(
 }
 
 fn request_dismember_part(target: &Handle, part_name: &str, wound_name: &str, hit_pos: V3) {
+    super::super::blade_protocol::combat_guards::allow_cut(super::super::melee::entity_id(target));
     let hp4 = [hit_pos[0] as f32, hit_pos[1] as f32, hit_pos[2] as f32, 1.0];
     rt::static_call(
         "DismembermentComponent",

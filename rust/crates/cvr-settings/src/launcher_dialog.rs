@@ -1,6 +1,6 @@
 //! The launcher window (formerly src/Overlay/LauncherDialog.cpp, main's since 2026-11): the headset, the runtime,
 //! one eye's render size (the ladder, a slider, - / + and typed fields), the VR features (the lobby, the interface,
-//! hand physics, the weapon plane), the monitor's eye (including windowed output), the VR menu call, the debug
+//! hand physics, the weapon plane, GPU Geometry), the monitor's eye (including windowed output), the VR menu call, the debug
 //! switch and the update check, picked before the game starts. Start in VR saves them through the C++ half's setters
 //! (src/Core/VrCore.cpp) and enables VR; Start Desktop launches flat play without overwriting VR settings. The ladders
 //! are [`crate::launcher_presets`].
@@ -65,13 +65,15 @@ pub struct Runtime {
     /// The saved pick is the player's own size, not a ladder entry (custom_res in vrport-launcher.ini).
     custom_resolution: extern "C" fn() -> i32,
     set_custom_resolution: extern "C" fn(i32),
-    /// The VR lobby (xr_lobby), the VR interface (xr_vr_interface), hand physics (xr_hand_physics).
+    /// The VR lobby (xr_lobby), the VR interface (xr_vr_interface), hand physics (xr_hand_physics), GPU Geometry (xr_virtual_geometry).
     lobby: extern "C" fn() -> i32,
     set_lobby: extern "C" fn(i32),
     interface: extern "C" fn() -> i32,
     set_interface: extern "C" fn(i32),
     hand_physics: extern "C" fn() -> i32,
     set_hand_physics: extern "C" fn(i32),
+    gpu_geometry: extern "C" fn() -> i32,
+    set_gpu_geometry: extern "C" fn(i32),
     /// Desktop or VR, and the weapon plane; set together at Start.
     #[allow(dead_code)]
     vr_enabled: extern "C" fn() -> i32,
@@ -104,6 +106,8 @@ mod plugin {
         safe fn SetLauncherInterfaceAndPersist(on: i32);
         safe fn GetLauncherHandPhysics() -> i32;
         safe fn SetLauncherHandPhysicsAndPersist(on: i32);
+        safe fn GetLauncherGpuGeometry() -> i32;
+        safe fn SetLauncherGpuGeometryAndPersist(on: i32);
         safe fn GetLauncherVrEnabled() -> i32;
         safe fn GetLauncherWeaponPlane() -> i32;
         safe fn SetLauncherModes(vr: i32, plane: i32);
@@ -130,6 +134,8 @@ mod plugin {
         set_interface: SetLauncherInterfaceAndPersist,
         hand_physics: GetLauncherHandPhysics,
         set_hand_physics: SetLauncherHandPhysicsAndPersist,
+        gpu_geometry: GetLauncherGpuGeometry,
+        set_gpu_geometry: SetLauncherGpuGeometryAndPersist,
         vr_enabled: GetLauncherVrEnabled,
         weapon_plane: GetLauncherWeaponPlane,
         set_modes: SetLauncherModes,
@@ -236,10 +242,12 @@ static H_EDIT_ASPECT: Ui<HWND> = Ui::new(null_mut());
 static H_LOBBY: Ui<HWND> = Ui::new(null_mut());
 static H_INTERFACE: Ui<HWND> = Ui::new(null_mut());
 static H_PHYSICS: Ui<HWND> = Ui::new(null_mut());
+static H_GPU_GEOMETRY: Ui<HWND> = Ui::new(null_mut());
 static LOBBY_ON: Ui<bool> = Ui::new(true);
 static INTERFACE_ON: Ui<bool> = Ui::new(true);
 static PHYSICS_ON: Ui<bool> = Ui::new(true);
 static PLANE_ON: Ui<bool> = Ui::new(false);
+static GPU_GEOMETRY_ON: Ui<bool> = Ui::new(true);
 static RC_FEATURES: Ui<RECT> = Ui::new(NO_RECT);
 /// The pick the controls show.
 static RES_W: Ui<i32> = Ui::new(0);
@@ -288,6 +296,7 @@ const ID_CHECK_UPDATES: i32 = 119;
 const ID_BUTTON_UPDATE: i32 = 120;
 const ID_BUTTON_LATER: i32 = 121;
 const ID_BUTTON_START_DESKTOP: i32 = 122;
+const ID_CHECK_GPU_GEOMETRY: i32 = 123;
 
 /// The on / off switches' own check state (an owner-drawn button keeps none).
 fn switch_state(id: i32) -> Option<&'static Ui<bool>> {
@@ -297,6 +306,7 @@ fn switch_state(id: i32) -> Option<&'static Ui<bool>> {
         ID_CHECK_INTERFACE => Some(&INTERFACE_ON),
         ID_CHECK_PHYSICS => Some(&PHYSICS_ON),
         ID_CHECK_PLANE => Some(&PLANE_ON),
+        ID_CHECK_GPU_GEOMETRY => Some(&GPU_GEOMETRY_ON),
         ID_CHECK_UPDATES => Some(&UPDATES_ON),
         _ => None,
     }
@@ -1915,6 +1925,7 @@ unsafe fn start_vr(hwnd: HWND) {
         (rt.set_lobby)(checked(H_LOBBY.get()));
         (rt.set_interface)(checked(H_INTERFACE.get()));
         (rt.set_hand_physics)(checked(H_PHYSICS.get()));
+        (rt.set_gpu_geometry)(checked(H_GPU_GEOMETRY.get()));
         if let Some(hmd) = selected_hmd() {
             (rt.set_hmd_type)(hmd.mhd_type);
         }
@@ -2094,6 +2105,7 @@ unsafe fn create(hwnd: HWND) {
         INTERFACE_ON.set((rt.interface)() != 0);
         PHYSICS_ON.set((rt.hand_physics)() != 0);
         PLANE_ON.set((rt.weapon_plane)() != 0);
+        GPU_GEOMETRY_ON.set((rt.gpu_geometry)() != 0);
         let feature = |id: i32, label: &str, fy: i32| {
             make_button(hwnd, id, label, RECT { left: feature_left, top: fy, right: feature_right, bottom: fy + px(48) })
         };
@@ -2104,6 +2116,8 @@ unsafe fn create(hwnd: HWND) {
         H_PHYSICS.set(feature(ID_CHECK_PHYSICS, "Hand physics", fy));
         fy += px(58);
         feature(ID_CHECK_PLANE, "Weapon plane", fy);
+        fy += px(58);
+        H_GPU_GEOMETRY.set(feature(ID_CHECK_GPU_GEOMETRY, "GPU Geometry", fy));
         fy += px(64);
         RC_LABEL_MONITOR.set(RECT { left: feature_left, top: fy, right: feature_right, bottom: fy + px(18) });
         H_MONITOR.set(make_combo(hwnd, ID_COMBO_MONITOR, feature_left, fy + px(26), feature_right - feature_left));
@@ -2197,6 +2211,7 @@ unsafe extern "system" fn launcher_wnd_proc(
                     match d.CtlID as i32 {
                         ID_CHECK_DEBUG => draw_switch(d, on(&DEBUG_ON), "Debug mode", "Probes and a verbose log. Slower; for bug reports."),
                         ID_CHECK_PLANE => draw_switch(d, on(&PLANE_ON), "Weapon plane", "Draw equipped weapons in a separate plane."),
+                        ID_CHECK_GPU_GEOMETRY => draw_switch(d, on(&GPU_GEOMETRY_ON), "GPU Geometry", "GPU-driven mesh batching and culling."),
                         ID_CHECK_LOBBY => draw_switch(d, on(&LOBBY_ON), "VR Lobby", "The main menu in its own VR world."),
                         ID_CHECK_INTERFACE => draw_switch(d, on(&INTERFACE_ON), "VR Interface", "SAO menu, shops and storage in VR."),
                         ID_CHECK_PHYSICS => draw_switch(d, on(&PHYSICS_ON), "Hand physics", "Collisions, object/NPC grabs and climbing."),
@@ -2268,7 +2283,7 @@ unsafe extern "system" fn launcher_wnd_proc(
                 for h in [
                     &H_HMD, &H_RUNTIME, &H_MONITOR, &H_MENU_CALL, &H_RES, &H_DEBUG, &H_START, &H_START_DESKTOP, &HOT,
                     &H_RES_DOWN, &H_RES_UP, &H_SLIDER, &H_EDIT_W, &H_EDIT_H, &H_EDIT_ASPECT, &H_LOBBY, &H_INTERFACE,
-                    &H_PHYSICS, &H_UPDATES, &H_UPDATE_INSTALL, &H_UPDATE_LATER,
+                    &H_PHYSICS, &H_GPU_GEOMETRY, &H_UPDATES, &H_UPDATE_INSTALL, &H_UPDATE_LATER,
                 ] {
                     h.set(null_mut());
                 }
@@ -2315,6 +2330,9 @@ unsafe fn command(hwnd: HWND, notif: u32, id: i32, lparam: LPARAM) {
         } else if id == ID_CHECK_PHYSICS && notif == BN_CLICKED {
             PHYSICS_ON.set(!PHYSICS_ON.get());
             InvalidateRect(H_PHYSICS.get(), core::ptr::null(), 0);
+        } else if id == ID_CHECK_GPU_GEOMETRY && notif == BN_CLICKED {
+            GPU_GEOMETRY_ON.set(!GPU_GEOMETRY_ON.get());
+            InvalidateRect(H_GPU_GEOMETRY.get(), core::ptr::null(), 0);
         } else if id == ID_CHECK_DEBUG && notif == BN_CLICKED {
             DEBUG_ON.set(!DEBUG_ON.get());
             InvalidateRect(H_DEBUG.get(), core::ptr::null(), 0);
@@ -2725,6 +2743,7 @@ mod window_tests {
     static LOBBY: AtomicI32 = AtomicI32::new(1);
     static INTERFACE: AtomicI32 = AtomicI32::new(1);
     static PHYSICS: AtomicI32 = AtomicI32::new(1);
+    static GPU_GEOMETRY: AtomicI32 = AtomicI32::new(1);
     static VR: AtomicI32 = AtomicI32::new(1);
     static PLANE: AtomicI32 = AtomicI32::new(0);
     static MODE: AtomicI32 = AtomicI32::new(0);
@@ -2761,6 +2780,8 @@ mod window_tests {
     extern "C" fn set_interface(v: i32) { s(&INTERFACE, v) }
     extern "C" fn physics() -> i32 { g(&PHYSICS) }
     extern "C" fn set_physics(v: i32) { s(&PHYSICS, v) }
+    extern "C" fn gpu_geometry() -> i32 { g(&GPU_GEOMETRY) }
+    extern "C" fn set_gpu_geometry(v: i32) { s(&GPU_GEOMETRY, v) }
     extern "C" fn vr_enabled() -> i32 { g(&VR) }
     extern "C" fn weapon_plane() -> i32 { g(&PLANE) }
     extern "C" fn set_modes(vr: i32, plane: i32) {
@@ -2790,6 +2811,8 @@ mod window_tests {
         set_interface,
         hand_physics: physics,
         set_hand_physics: set_physics,
+        gpu_geometry,
+        set_gpu_geometry,
         vr_enabled,
         weapon_plane,
         set_modes,
@@ -2945,7 +2968,7 @@ mod window_tests {
                     send(item(window, ID_CHECK_LOBBY), BM_SETCHECK, BST_UNCHECKED as WPARAM, 0);
                     let mut left = NO_RECT;
                     GetWindowRect(item(window, ID_COMBO_HMD), &mut left);
-                    for id in [ID_CHECK_LOBBY, ID_CHECK_INTERFACE, ID_CHECK_PHYSICS, ID_CHECK_PLANE] {
+                    for id in [ID_CHECK_LOBBY, ID_CHECK_INTERFACE, ID_CHECK_PHYSICS, ID_CHECK_PLANE, ID_CHECK_GPU_GEOMETRY] {
                         let toggle = item(window, id);
                         check(!toggle.is_null(), "feature toggle missing")?;
                         let mut right_column = NO_RECT;
@@ -2956,9 +2979,11 @@ mod window_tests {
                     click(window, ID_CHECK_PHYSICS);
                     check(!checked(window, ID_CHECK_PLANE), "new installation enabled the weapon plane")?;
                     click(window, ID_CHECK_PLANE);
+                    check(checked(window, ID_CHECK_GPU_GEOMETRY), "new installation disabled GPU Geometry")?;
+                    click(window, ID_CHECK_GPU_GEOMETRY);
                     click(window, ID_BUTTON_START);
                     check(g(&SAVED_HMD) == 2 && g(&SAVED_W) == 2648 && g(&SAVED_H) == 2400 && g(&CUSTOM) == 1, "an own size was not saved as custom")?;
-                    check(g(&LOBBY) == 0 && g(&INTERFACE) == 0 && g(&PHYSICS) == 0, "feature switches were not saved")?;
+                    check(g(&LOBBY) == 0 && g(&INTERFACE) == 0 && g(&PHYSICS) == 0 && g(&GPU_GEOMETRY) == 0, "feature switches were not saved")?;
                     check(g(&VR) == 1 && g(&PLANE) == 1, "VR or weapon-plane selection lost")?;
                 }
                 7 => {
@@ -2968,7 +2993,7 @@ mod window_tests {
                     let combo = item(window, ID_COMBO_RES);
                     let count = send(combo, CB_GETCOUNT, 0, 0);
                     check(combo_text(combo, send(combo, CB_GETCURSEL, 0, 0) as i32) == "Custom  2648 x 2400" && count == 11, "the own size did not reload")?;
-                    for id in [ID_CHECK_LOBBY, ID_CHECK_INTERFACE, ID_CHECK_PHYSICS] {
+                    for id in [ID_CHECK_LOBBY, ID_CHECK_INTERFACE, ID_CHECK_PHYSICS, ID_CHECK_GPU_GEOMETRY] {
                         check(!checked(window, id), "feature switch did not reload")?;
                     }
                     s(&STEREO, 0);
@@ -2977,19 +3002,20 @@ mod window_tests {
                     let (w, h) = (field_int(window, ID_EDIT_WIDTH), field_int(window, ID_EDIT_HEIGHT));
                     check(presets::snap(2, w, h, false).is_none(), "without engine stereo a typed size left the ladder")?;
                     s(&STEREO, 1);
-                    for id in [ID_CHECK_LOBBY, ID_CHECK_INTERFACE, ID_CHECK_PHYSICS] {
+                    for id in [ID_CHECK_LOBBY, ID_CHECK_INTERFACE, ID_CHECK_PHYSICS, ID_CHECK_GPU_GEOMETRY] {
                         send(item(window, id), BM_SETCHECK, BST_CHECKED as WPARAM, 0);
                     }
                     click(window, ID_BUTTON_START);
-                    check(g(&CUSTOM) == 0 && g(&LOBBY) == 1 && g(&INTERFACE) == 1 && g(&PHYSICS) == 1, "feature re-enable was not saved")?;
+                    check(g(&CUSTOM) == 0 && g(&LOBBY) == 1 && g(&INTERFACE) == 1 && g(&PHYSICS) == 1 && g(&GPU_GEOMETRY) == 1, "feature re-enable was not saved")?;
                 }
                 8 => {
                     check(send(item(window, ID_COMBO_MONITOR), CB_GETCURSEL, 0, 0) == 2, "right eye did not reload")?;
                     send(item(window, ID_COMBO_MONITOR), CB_SETCURSEL, 0, 0);
                     check(checked(window, ID_CHECK_PLANE), "weapon plane choice did not reload")?;
+                    check(checked(window, ID_CHECK_GPU_GEOMETRY), "GPU Geometry choice did not reload")?;
                     click(window, ID_BUTTON_START_DESKTOP);
                     check(g(&VR) == 0, "desktop selection was not saved")?;
-                    check(g(&PLANE) == 1, "desktop launch altered saved weapon plane")?;
+                    check(g(&PLANE) == 1 && g(&GPU_GEOMETRY) == 1, "desktop launch altered saved VR features")?;
                     check(crate::launcher::MONITOR_OUTPUT.load(Ordering::Relaxed) == 2, "desktop launch replaced VR mirror choice")?;
                 }
                 _ => {

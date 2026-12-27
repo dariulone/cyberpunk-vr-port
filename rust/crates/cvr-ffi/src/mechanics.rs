@@ -205,6 +205,7 @@ mod menu_appearance;
 mod menu_frame;
 #[allow(dead_code)]
 mod menu_shard;
+mod shard_hold;
 mod menu_wardrobe;
 mod phone_badge;
 pub(crate) mod menu_tooltip;
@@ -697,6 +698,7 @@ fn update_frame() -> bool {
 /// `Handle<gameItemData>` / `Handle<gameItemObject>` / `InventoryDataManagerV2` is ever dropped
 /// after `gameStatsSystem` has cleared (which NULL-derefs at `Cyberpunk2077.exe+0x196725`).
 pub(in crate::mechanics) fn detach_session_handles() {
+    clear_weapon_frame();
     crate::anim_lookup::clear_frame_player();
     crate::anim_lookup::clear_animation_system_cache();
     coop_props::forget();
@@ -3083,32 +3085,85 @@ mod driving {
 }
 
 /// Game.GetSystemRequestsHandler():IsGamePaused() -- CET's alias of the static inkMenuScenario.GetSystemRequestsHandler,
-/// a weak handle locked for the call.
+/// cached per `update_frame` tick on the main thread.
 fn game_paused() -> Result<bool, String> {
+    if let Some(cached) = FRAME_WEAPON
+        .try_with(|c| {
+            c.try_borrow()
+                .ok()
+                .and_then(|f| f.paused.filter(|(at, _)| f.open && *at == f.frame).map(|(_, v)| v))
+        })
+        .ok()
+        .flatten()
+    {
+        return Ok(cached);
+    }
     let handler = requests_handler()?;
     if handler.is_null() {
         return Err("GetSystemRequestsHandler failed".into());
     }
     // SAFETY: the handler, held for the call.
-    unsafe { crate::script_call::method::<bool>(handler.instance, "IsGamePaused", &[]) }.ok_or_else(|| "IsGamePaused failed".into())
+    let v = unsafe { crate::script_call::method::<bool>(handler.instance, "IsGamePaused", &[]) }
+        .ok_or_else(|| "IsGamePaused failed".to_string())?;
+    let _ = FRAME_WEAPON.try_with(|c| {
+        if let Ok(mut f) = c.try_borrow_mut() {
+            if f.open {
+                let frame = f.frame;
+                f.paused = Some((frame, v));
+            }
+        }
+    });
+    Ok(v)
 }
 /// Game.Get<X>System() as CET answers it: the ScriptGameInstance static getter called with the game instance -- the
 /// system the scripts get (a class name looked up in the game's system map can miss it: gameTargetingSystem is kept
-/// under its interface). Null when the game has none.
+/// under its interface). Cached per `update_frame` tick (all handles dropped on scope exit). Null when the game has none.
 pub(crate) fn game_system(getter: &str) -> red4ext_abi::handle::Handle {
+    let key = red4ext_abi::cname::CName::hashed(getter).0;
+    if let Some(cached) = FRAME_WEAPON
+        .try_with(|c| {
+            c.try_borrow().ok().and_then(|f| {
+                if !f.open {
+                    return None;
+                }
+                let frame = f.frame;
+                f.systems
+                    .iter()
+                    .find(|(at, k, _)| *at == frame && *k == key)
+                    .map(|(_, _, h)| h.clone())
+            })
+        })
+        .ok()
+        .flatten()
+    {
+        return cached;
+    }
     let Some(f) = crate::script_call::native_class_function("ScriptGameInstance", getter) else {
         return red4ext_abi::handle::Handle::null();
     };
     let g = crate::script_call::game_instance();
     // SAFETY: the game instance's static getter.
-    unsafe {
+    let h = unsafe {
         crate::script_call::invoke_handle(
             core::ptr::null_mut(),
             f,
             &[crate::script_call::Value::Ptr((&g as *const crate::script_call::GameInstance).cast())],
         )
     }
-    .unwrap_or_else(red4ext_abi::handle::Handle::null)
+    .unwrap_or_else(red4ext_abi::handle::Handle::null);
+    if !h.is_null() {
+        let _ = FRAME_WEAPON.try_with(|c| {
+            if let Ok(mut wf) = c.try_borrow_mut() {
+                if wf.open && wf.systems.len() < 32 {
+                    let frame = wf.frame;
+                    if !wf.systems.iter().any(|(at, k, _)| *at == frame && *k == key) {
+                        wf.systems.push((frame, key, h.clone()));
+                    }
+                }
+            }
+        });
+    }
+    h
 }
 
 // ---------------------------------------------------------------- the frame's active weapon
@@ -3140,12 +3195,28 @@ struct WeaponFrame {
     weapon: Option<(u64, usize, red4ext_abi::handle::Handle)>,
     /// GetEntityID's answers this frame: the frame, the handle read and its id.
     ids: Vec<(u64, red4ext_abi::handle::Handle, u64)>,
+    /// Per-frame `game_system(getter)` handles (keyed by CName hash), dropped at the end of `update_frame`.
+    systems: Vec<(u64, u64, red4ext_abi::handle::Handle)>,
+    /// Per-frame `IsGamePaused` result.
+    paused: Option<(u64, bool)>,
 }
 thread_local! {
     static FRAME_WEAPON: core::cell::RefCell<WeaponFrame> = core::cell::RefCell::new(WeaponFrame::default());
 }
 /// The ids kept a frame: the player, active/last weapons, blades, hand slots, and nearby combat NPCs.
 const WEAPON_FRAME_IDS: usize = 32;
+fn clear_weapon_frame() {
+    let kept = FRAME_WEAPON
+        .try_with(|c| {
+            c.try_borrow_mut().ok().map(|mut f| {
+                f.paused = None;
+                (f.weapon.take(), std::mem::take(&mut f.ids), std::mem::take(&mut f.systems))
+            })
+        })
+        .ok()
+        .flatten();
+    drop(kept);
+}
 /// update_frame's hold on the frame's weapon answers: dropped when it returns (an early return or a panic included),
 /// letting go of every handle kept.
 struct WeaponFrameScope;
@@ -3155,7 +3226,8 @@ impl Drop for WeaponFrameScope {
             .try_with(|c| {
                 c.try_borrow_mut().ok().map(|mut f| {
                     f.open = false;
-                    (f.weapon.take(), std::mem::take(&mut f.ids))
+                    f.paused = None;
+                    (f.weapon.take(), std::mem::take(&mut f.ids), std::mem::take(&mut f.systems))
                 })
             })
             .ok()

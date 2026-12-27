@@ -202,6 +202,7 @@ unsafe extern "system" fn hook_d3d12_create_device(adapter: *mut c_void, level: 
         cvr_gpu::gpu_diag::cvr_gpu_diag_note_device_created();
         // SAFETY: a live device.
         unsafe {
+            cvr_gpu::gpu_diag::aftermath_device_created(device);
             crate::cpp_services::CyberpunkVRPort_GpuDiagDevice(device);
             cvr_cpp_capture_game_device(device);
         }

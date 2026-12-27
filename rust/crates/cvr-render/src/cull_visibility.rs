@@ -201,6 +201,9 @@ pub unsafe extern "C" fn cvr_cull_visquery_prepare(tester: *mut c_void, job: *mu
             None => {}
         }
     }
+    if !tester.is_null() {
+        crate::occlusion_stability::upgrade_occlusion_dims(tester as usize);
+    }
     let original: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i64 =
         core::mem::transmute(cvr_cull_originals[1].load(Acquire));
     original(tester, job)

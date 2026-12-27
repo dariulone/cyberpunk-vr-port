@@ -21,6 +21,7 @@ pub mod adjust;
 pub mod api;
 pub mod blade;
 pub mod body;
+pub mod bp_blade;
 pub mod cabin;
 pub mod census;
 pub mod fingers;

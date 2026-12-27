@@ -459,6 +459,10 @@ pub unsafe extern "C" fn cvr_scope_rr_options(viewport: *const ViewportHandle, o
     // SAFETY (whole body): the trampoline and the engine's live arguments.
     unsafe {
         let original: RrOptionsFn = core::mem::transmute(cvr_scope_rr_options_original.load(Acquire));
+        #[cfg(feature = "rust-build")]
+        if !viewport.is_null() && !options.is_null() && (*viewport).value != VIEWPORT {
+            crate::foveated_rr::note_rr_mode((*options).mode != 0);
+        }
         let p = SCOPE_EVALUATION.with(|c| c.get());
         if p == 0 || viewport.is_null() || options.is_null() {
             return original(viewport, options);

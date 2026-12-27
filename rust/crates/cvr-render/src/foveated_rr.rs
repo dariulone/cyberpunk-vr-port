@@ -327,12 +327,38 @@ static RETIRED: Mutex<Vec<(usize, usize, u64, u64)>> = Mutex::new(Vec::new());
 static HAS_RETIRED: AtomicBool = AtomicBool::new(false);
 static HAS_VIEWS: AtomicBool = AtomicBool::new(false);
 static RR_ACTIVE_SEEN: AtomicBool = AtomicBool::new(false);
+static RR_CURRENTLY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DLSS_SR_CONFIRMED: AtomicBool = AtomicBool::new(false);
 static EYE_READY: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 const ZERO_COPY_FAULT_LIMIT: u32 = 3;
 static ZERO_COPY_FAULTS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 pub fn note_rr_active() {
     RR_ACTIVE_SEEN.store(true, Ordering::Release);
+    RR_CURRENTLY_ACTIVE.store(true, Ordering::Release);
+    DLSS_SR_CONFIRMED.store(false, Ordering::Release);
+}
+
+/// Update live RR state from `slDLSSDSetOptions(mode)` on the main viewport.
+pub fn note_rr_mode(enabled: bool) {
+    if enabled {
+        note_rr_active();
+    } else {
+        RR_CURRENTLY_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Note that standard non-RR DLSS-SR (`FEATURE_DLSS`) evaluated on the main viewport.
+pub fn note_dlss_sr_evaluated() {
+    RR_CURRENTLY_ACTIVE.store(false, Ordering::Release);
+    DLSS_SR_CONFIRMED.store(true, Ordering::Release);
+}
+
+/// True only once non-RR DLSS-SR is confirmed active and DLSS-RR is not active, so the engine's
+/// unconditional `ApplyDLSS` RR G-buffer guide prep dispatch has zero readers.
+#[inline]
+pub fn dlss_rr_prep_is_dead() -> bool {
+    DLSS_SR_CONFIRMED.load(Ordering::Acquire) && !RR_CURRENTLY_ACTIVE.load(Ordering::Acquire)
 }
 
 struct State {

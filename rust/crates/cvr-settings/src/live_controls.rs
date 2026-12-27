@@ -272,8 +272,63 @@ pub struct LiveControlsValues {
     pub xrMeleePierce: i32,
     /// xr_melee_pierce_drop (2026-12-17): 1 = leave deeply pierced knives/swords lodged on grip release, 0 = hold (default)
     pub xrMeleePierceDrop: i32,
+    // Blade Protocol VR 0.9.33 native settings (Rust only, 2026-12-27)
+    pub bpEnabled: i32,
+    pub bpPhysx: i32,
+    pub bpWallStop: i32,
+    pub bpHybrid: i32,
+    pub bpDynamicBlades: i32,
+    pub bpBladeAmplitude: i32,
+    pub bpBladeResponse: i32,
+    pub bpOpenSensitivity: i32,
+    pub bpCloseSensitivity: i32,
+    pub bpClimb: i32,
+    pub bpClimbSlideSpeed: i32,
+    pub bpClimbBackflip: i32,
+    pub bpAirDive: i32,
+    pub bpChargedLeap: i32,
+    pub bpParry: i32,
+    pub bpParryStamina: i32,
+    pub bpBulletDeflect: i32,
+    pub bpBulletAimMode: i32,
+    pub bpBulletRequirePerk: i32,
+    pub bpSurfaceScratch: i32,
+    pub bpHeat: i32,
+    pub bpBlood: i32,
+    pub bpCorpseDismember: i32,
+    pub bpFinisherResistance: i32,
+    pub bpDropKatana: i32,
+    /// xr_shard_place (2026-12-18): the VR shard reader's place -- 0 = follows lazily (default), 1 = always facing,
+    /// 2 = stays where it opened (closes when V walks away)
+    pub xrShardPlace: i32,
+    /// xr_shard_follow_angle (2026-12-18): degrees the head turns away before the lazily following reader turns (25)
+    pub xrShardFollowAngle: f32,
+    /// xr_shard_distance (2026-12-18): the reader's distance before the eyes, metres (0.50)
+    pub xrShardDistance: f32,
+    /// xr_shard_drop (2026-12-18): the reader's height below the eyes, metres (0.18)
+    pub xrShardDrop: f32,
+    /// xr_shard_text_size (2026-12-18): the reader's text size, canvas px (34)
+    pub xrShardTextSize: i32,
+    /// xr_shard_fling (2026-12-18): 1 = a fast sideways fingertip swipe flings the reader away to close it (default)
+    pub xrShardFling: i32,
+    /// xr_shard_fling_speed (2026-12-18): the sideways fingertip speed that flings, m/s (1.2)
+    pub xrShardFlingSpeed: f32,
+    /// xr_shard_fling_distance (2026-12-18): the sideways travel since the press that a fling needs, metres (0.07)
+    pub xrShardFlingDistance: f32,
+    /// xr_shard_neck_side (2026-12-21): the neck slot a held data shard is read at -- 0 = under the left ear (default),
+    /// 1 = the right, 2 = either
+    pub xrShardNeckSide: i32,
+    /// xr_shard_guide (2026-12-21): 1 = a buzz guides the hand holding a shard to the neck slot (default), 0 = none
+    pub xrShardGuide: i32,
+    /// xr_shard_read_range (2026-12-21): how near the neck slot a held shard is read, metres (0.12)
+    pub xrShardReadRange: f32,
+    /// xr_shard_guide_range (2026-12-21): how near the neck slot the guidance buzz starts, metres (0.22)
+    pub xrShardGuideRange: f32,
+    /// xr_smart_link_eyes (2026-12-19): smart guns notice targets and draw their targeting frame where 0 = the head looks
+    /// (default), 1 = the eyes look (eye tracking; the head when there is none)
+    pub xrSmartLinkEyes: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1104); // 1088 in src/Core/LiveControlsPoll.cpp, + 4 Rust-only i32 fields
+const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1256); // 1088 in src/Core/LiveControlsPoll.cpp, + 42 Rust-only 4-byte fields
 
 extern "C" {
     fn cvr_cpp_settings_parse_subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool;
@@ -1238,8 +1293,56 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
                 v.xrMenuGesture = intValue;
                 break 'line;
             }
+            if ((scan(line, c"xr_shard_neck_side=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_shard_neck_side = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrShardNeckSide = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_guide_range=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_guide_range = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardGuideRange = value;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_guide=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_shard_guide = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrShardGuide = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_read_range=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_read_range = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardReadRange = value;
+                break 'line;
+            }
             if ((scan(line, c"xr_vr_weapon_wheel=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_vr_weapon_wheel = %d", &[ptr(&mut intValue)]) == 1i32)) {
                 v.xrVrWeaponWheel = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_place=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_shard_place = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrShardPlace = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_follow_angle=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_follow_angle = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardFollowAngle = value;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_distance=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_distance = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardDistance = value;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_drop=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_drop = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardDrop = value;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_text_size=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_shard_text_size = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrShardTextSize = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_fling_speed=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_fling_speed = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardFlingSpeed = value;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_fling_distance=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_shard_fling_distance = %f", &[ptr(&mut value)]) == 1i32)) {
+                v.xrShardFlingDistance = value;
+                break 'line;
+            }
+            if ((scan(line, c"xr_shard_fling=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_shard_fling = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrShardFling = intValue;
                 break 'line;
             }
             if ((scan(line, c"xr_hand_collision=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_hand_collision = %d", &[ptr(&mut intValue)]) == 1i32)) {
@@ -1288,6 +1391,110 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
             }
             if ((scan(line, c"xr_melee_pierce_drop=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_melee_pierce_drop = %d", &[ptr(&mut intValue)]) == 1i32)) {
                 v.xrMeleePierceDrop = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_smart_link_eyes=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_smart_link_eyes = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrSmartLinkEyes = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_enabled=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_enabled = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpEnabled = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_physx=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_physx = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpPhysx = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_wall_stop=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_wall_stop = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpWallStop = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_hybrid=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_hybrid = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpHybrid = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_dynamic_blades=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_dynamic_blades = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpDynamicBlades = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_blade_amplitude=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_blade_amplitude = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpBladeAmplitude = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_blade_response=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_blade_response = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpBladeResponse = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_open_sensitivity=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_open_sensitivity = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpOpenSensitivity = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_close_sensitivity=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_close_sensitivity = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpCloseSensitivity = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_climb=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_climb = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpClimb = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_climb_slide_speed=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_climb_slide_speed = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpClimbSlideSpeed = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_climb_backflip=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_climb_backflip = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpClimbBackflip = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_air_dive=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_air_dive = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpAirDive = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_charged_leap=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_charged_leap = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpChargedLeap = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_parry=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_parry = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpParry = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_parry_stamina=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_parry_stamina = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpParryStamina = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_bullet_deflect=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_bullet_deflect = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpBulletDeflect = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_bullet_aim_mode=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_bullet_aim_mode = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpBulletAimMode = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_bullet_require_perk=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_bullet_require_perk = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpBulletRequirePerk = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_surface_scratch=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_surface_scratch = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpSurfaceScratch = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_heat=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_heat = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpHeat = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_blood=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_blood = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpBlood = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_corpse_dismember=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_corpse_dismember = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpCorpseDismember = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_finisher_resistance=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_finisher_resistance = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpFinisherResistance = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"bp_drop_katana=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_drop_katana = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpDropKatana = intValue;
                 break 'line;
             }
             if ((scan(line, c"xr_wheel_radius2=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_wheel_radius2 = %f", &[ptr(&mut value)]) == 1i32)) {

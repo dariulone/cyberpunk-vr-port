@@ -8,8 +8,8 @@ use core::ffi::c_void;
 unsafe extern "C" {
     /// The optics probe's capture (cvr-gpu's optics_probe.rs).
     fn cvr_optics_probe_capture(device: *mut c_void, queue: *mut c_void);
-    /// A HUD channel's capture with its brightness, shadow and glow (cvr-gpu's hud_panel.rs).
-    fn cvr_hud_panel_capture(device: *mut c_void, queue: *mut c_void, channel: u32, style: *const [f32; 3]);
+    /// Record and submit all active HUD channels in a single batched `ExecuteCommandLists` (cvr-gpu's hud_panel.rs).
+    fn cvr_hud_panel_capture_all(device: *mut c_void, queue: *mut c_void, style: *const [f32; 3]);
     /// A HUD channel's slots released once the GPU passed them (cvr-gpu's hud_panel.rs).
     fn cvr_hud_panel_shutdown(channel: u32);
 }
@@ -64,10 +64,8 @@ pub unsafe extern "C" fn cvr_cpp_xr_hud_capture(device: *mut c_void, queue: *mut
         OFF_FRAMES.store(0, Relaxed);
     }
     let style = [controls.xrHudBrightness, controls.xrHudShadow, controls.xrHudGlow];
-    for channel in 0..6u32 {
-        // SAFETY: the game's device and queue.
-        unsafe { cvr_hud_panel_capture(device, queue, channel, &style) };
-    }
+    // SAFETY: the game's device and queue; batches all active channels into 1 ExecuteCommandLists.
+    unsafe { cvr_hud_panel_capture_all(device, queue, &style) };
 }
 
 /// g_hmdTrackingSmooth (formerly include/Runtimes/OpenXRInternal.hpp's inline atomic, 0.35): the HMD tracking's

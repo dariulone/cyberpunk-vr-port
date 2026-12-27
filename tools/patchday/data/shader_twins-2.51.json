@@ -17,6 +17,14 @@
     "stereo_merge"
    ]
   },
+  "02b336c5a0af0af2": {
+   "cache": "staticshader_final.cache",
+   "size": 8503,
+   "digest": "d215c58a13eda3b3a9726a1f678183fa",
+   "folders": [
+    "stereo_bloom"
+   ]
+  },
   "02b5f0222ec16aee": {
    "cache": "shader_final.cache",
    "size": 26088,
@@ -72,7 +80,9 @@
    "digest": "81b5e2033a52f85d562a824023cf2cab",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -253,7 +263,9 @@
    "digest": "f81ef1d2852895c377e3785462c582dd",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -319,7 +331,9 @@
    "digest": "65631cf742f556124625f9400ec3a0d3",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -345,7 +359,9 @@
    "digest": "b251959929734e4af7b41018ee1dc3d3",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -363,7 +379,9 @@
    "digest": "e0b575341dd149860bb21dc74742a2ad",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -587,6 +605,18 @@
     "stereo_merge"
    ]
   },
+  "203f1fde9d1ad2ce": {
+   "cache": "staticshader_final.cache",
+   "size": 10616,
+   "digest": "5f0cfe330a44042c51b64aee9f24be25",
+   "folders": [
+    "asym_ssr",
+    "asym_ssr_es",
+    "asym_ssr_es_fov",
+    "hidden_area_es/asym_ssr_es",
+    "hidden_area_es/asym_ssr_es_fov"
+   ]
+  },
   "20b878e40f352534": {
    "cache": "shader_final.cache",
    "size": 4422,
@@ -617,7 +647,9 @@
    "digest": "f75a61753b6926577fdc9ad67e256972",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -636,6 +668,14 @@
    "folders": [
     "asym_particles",
     "stereo_merge"
+   ]
+  },
+  "229aa373f5d8a2b2": {
+   "cache": "staticshader_final.cache",
+   "size": 8631,
+   "digest": "c44ed21451f8c1ad06c9b9d29dede130",
+   "folders": [
+    "stereo_bloom"
    ]
   },
   "22bbb7b4da6f81fa": {
@@ -685,7 +725,9 @@
    "digest": "5ca262721a07fbd8c7508acaee74ea05",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -703,7 +745,9 @@
    "digest": "f437e4386ef979354b0b2de87aa69088",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -720,7 +764,8 @@
    "size": 9176,
    "digest": "c839e0774e9cafd79499dc4ab72dbb7d",
    "folders": [
-    "asym_ssr"
+    "asym_ssr",
+    "hidden_area_es/asym_ssr"
    ]
   },
   "297b643d148f6872": {
@@ -769,7 +814,9 @@
    "digest": "a8378fc21604e6174c80608bf86cfa36",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -924,7 +971,9 @@
    "digest": "edd0909507447ec027a72eccfd4cd234",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -934,8 +983,18 @@
    "digest": "6c6ba444e18cebec8ea78dff3cdee93d",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
+   ]
+  },
+  "31278b0119a842bd": {
+   "cache": "staticshader_final.cache",
+   "size": 7723,
+   "digest": "ed5400b0ce1b104b830570f6cafea1f9",
+   "folders": [
+    "stereo_bloom"
    ]
   },
   "3234e33fd20198c2": {
@@ -952,7 +1011,9 @@
    "digest": "c27246eaabae2c477a15599d990bc5c4",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1146,7 +1207,9 @@
    "digest": "113cfc9b188d83a7432f433d228dd068",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1181,7 +1244,9 @@
    "folders": [
     "asym_ao",
     "asym_ao_es",
-    "hidden_area_es/asym_ao_es"
+    "asym_ao_es_fov",
+    "hidden_area_es/asym_ao_es",
+    "hidden_area_es/asym_ao_es_fov"
    ]
   },
   "4165da60eaba4e92": {
@@ -1209,7 +1274,9 @@
    "digest": "dd9c35050fb009e8b9fb83c87974ba7b",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1227,7 +1294,9 @@
    "digest": "1b5da23936e7fc97e2403ac1ebe9bf5d",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1237,7 +1306,9 @@
    "digest": "cbc71fd0e159aedd21845319ec98af02",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1384,7 +1455,9 @@
    "folders": [
     "asym_ssr",
     "asym_ssr_es",
-    "hidden_area_es/asym_ssr_es"
+    "asym_ssr_es_fov",
+    "hidden_area_es/asym_ssr_es",
+    "hidden_area_es/asym_ssr_es_fov"
    ]
   },
   "4afe5a4f822178c6": {
@@ -1425,7 +1498,9 @@
    "digest": "c8f95f09081b8de17036cc54f1afde63",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1435,6 +1510,15 @@
    "digest": "849ce2c7a6059832560835dea8c3d234",
    "folders": [
     "stereo_merge"
+   ]
+  },
+  "4cbc6266f5be1663": {
+   "cache": "staticshader_final.cache",
+   "size": 3372,
+   "digest": "d500922b14341c85c163ca24615cd547",
+   "folders": [
+    "asym_ao",
+    "hidden_area_es/asym_ao"
    ]
   },
   "4cc26b45bf7b52eb": {
@@ -1486,7 +1570,9 @@
    "digest": "a434a347bfbd21127a2e015d581a2a94",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1496,7 +1582,9 @@
    "digest": "0ae7ac1453beff678c1e7cc521e8d086",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1507,7 +1595,9 @@
    "folders": [
     "asym_ssr",
     "asym_ssr_es",
-    "hidden_area_es/asym_ssr_es"
+    "asym_ssr_es_fov",
+    "hidden_area_es/asym_ssr_es",
+    "hidden_area_es/asym_ssr_es_fov"
    ]
   },
   "50e65fce5eb4d07f": {
@@ -1516,7 +1606,9 @@
    "digest": "74f21eb2b9f1bdac70eb07e85c3a436f",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1543,7 +1635,9 @@
    "folders": [
     "asym_ao",
     "asym_ao_es",
-    "hidden_area_es/asym_ao_es"
+    "asym_ao_es_fov",
+    "hidden_area_es/asym_ao_es",
+    "hidden_area_es/asym_ao_es_fov"
    ]
   },
   "519adf36ee7bdb12": {
@@ -1560,7 +1654,9 @@
    "digest": "18196faf699c8e2227af176b466ac8de",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1610,7 +1706,9 @@
    "digest": "f0d95fb0f1837ab54a954f1d0956d569",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1636,7 +1734,9 @@
    "digest": "f5f6a0b0576a5556eea837257cbc6812",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1646,7 +1746,9 @@
    "digest": "b3076d210bb4ee2d8ed24c35e032a0e5",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1664,7 +1766,9 @@
    "digest": "562c5702ddd620178a9dbebf76ba1c6a",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1674,7 +1778,9 @@
    "digest": "9ca3cc7759e238f36c29a9170774f54f",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1684,6 +1790,14 @@
    "digest": "4ace63fa0f0de37851f8ecdee0f62959",
    "folders": [
     "stereo_rt"
+   ]
+  },
+  "56c5a2fab6a9ef70": {
+   "cache": "staticshader_final.cache",
+   "size": 6743,
+   "digest": "20e0b5ec5ced5fc85a8e3a30616e4914",
+   "folders": [
+    "stereo_bloom"
    ]
   },
   "5716e83672ed5422": {
@@ -1700,7 +1814,9 @@
    "digest": "1835749510d8d3592970eab84afd3373",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1710,7 +1826,9 @@
    "digest": "db7e816242dac63e8071552bdf54657d",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1720,7 +1838,9 @@
    "digest": "bf3681a7358081555195c8dc49584cfc",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1732,12 +1852,28 @@
     "view_dir"
    ]
   },
+  "59fd6d656dc8f302": {
+   "cache": "staticshader_final.cache",
+   "size": 1692,
+   "digest": "e2370cc6ee5fb48bb454a860c7cd49f4",
+   "folders": [
+    "stereo_particle_lighting"
+   ]
+  },
   "5a32d95e3270cb6f": {
    "cache": "shader_final.cache",
    "size": 35357,
    "digest": "3c976742d9725a961217099f56196a2b",
    "folders": [
     "stereo_merge"
+   ]
+  },
+  "5ab71b242c9643f0": {
+   "cache": "staticshader_final.cache",
+   "size": 3130,
+   "digest": "e06807a9ae99544a3ed578169540c7d0",
+   "folders": [
+    "stereo_bloom"
    ]
   },
   "5ac610046db57735": {
@@ -1756,6 +1892,14 @@
     "stereo_merge"
    ]
   },
+  "5c72569ff5163ba7": {
+   "cache": "staticshader_final.cache",
+   "size": 7667,
+   "digest": "ad121928144593320a5760c199c3b65c",
+   "folders": [
+    "stereo_bloom"
+   ]
+  },
   "5c8803bb8125c55a": {
    "cache": "shader_final.cache",
    "size": 35364,
@@ -1771,7 +1915,9 @@
    "folders": [
     "asym_ssr",
     "asym_ssr_es",
-    "hidden_area_es/asym_ssr_es"
+    "asym_ssr_es_fov",
+    "hidden_area_es/asym_ssr_es",
+    "hidden_area_es/asym_ssr_es_fov"
    ]
   },
   "5db38c7dc720cd09": {
@@ -1820,7 +1966,9 @@
    "digest": "ffd693f10bfa4d38a1520dc697d5c615",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1878,7 +2026,9 @@
    "digest": "8a5f593bf3ffb16566bd88d91e3cb5f0",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1896,7 +2046,9 @@
    "digest": "1647ae59ccac2352bdbb5f9217ca5bf0",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -1938,8 +2090,18 @@
    "digest": "e78d8b6c54fea36410e84865249d7f64",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
+   ]
+  },
+  "63e78b3a4782aa66": {
+   "cache": "staticshader_final.cache",
+   "size": 5967,
+   "digest": "8b52918bd09bd8010ca4360b876a7e0f",
+   "folders": [
+    "stereo_bloom"
    ]
   },
   "6400b9e5d8660cec": {
@@ -2031,8 +2193,19 @@
    "digest": "dce5d01c60abffd3aeb546a2614e1728",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
+   ]
+  },
+  "65e542c0719b464d": {
+   "cache": "staticshader_final.cache",
+   "size": 10028,
+   "digest": "ffb8c7419f3d9e9a1e2feecdcc0993f6",
+   "folders": [
+    "asym_ao",
+    "hidden_area_es/asym_ao"
    ]
   },
   "6600bf7e1ea1e2ba": {
@@ -2121,7 +2294,9 @@
    "digest": "2cbb0127e09d479dad775db5240f50d8",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -2156,7 +2331,9 @@
    "digest": "7351ca8e06926653958c6305524492b1",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -2246,7 +2423,9 @@
    "digest": "69444a753dcabd15a19346dd7e013ca7",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -2272,7 +2451,9 @@
    "digest": "c7be70bc1d4d227df7c557a6f7dad5dc",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -2282,7 +2463,9 @@
    "digest": "6e35fa6ed3b2204e5b87fb84aa1edda9",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -2332,8 +2515,18 @@
    "digest": "9ef6f5bedd0f75e44fbccb9c7bd73beb",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
+   ]
+  },
+  "7747a784d280c474": {
+   "cache": "staticshader_final.cache",
+   "size": 8687,
+   "digest": "55aeed50358f1a0ef5d25f90579b507a",
+   "folders": [
+    "stereo_bloom"
    ]
   },
   "7779b3dbb4285f58": {
@@ -2366,7 +2559,9 @@
    "digest": "903dbc3edb172e9ab3f0d95764dc8ec4",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -2435,7 +2630,9 @@
    "digest": "b0791ad6e0fd7450d6586a943fd1787f",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -2493,7 +2690,9 @@
    "digest": "dda2f54508af631e23484c9a7c68db33",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -2521,6 +2720,14 @@
     "asym_particles"
    ]
   },
+  "7ed610db91b7da99": {
+   "cache": "staticshader_final.cache",
+   "size": 5999,
+   "digest": "9192aa45786bc8e4d73a6acab7f1cc1d",
+   "folders": [
+    "stereo_bloom"
+   ]
+  },
   "7eff9e6d4799bbe6": {
    "cache": "shader_final.cache",
    "size": 36947,
@@ -2536,7 +2743,9 @@
    "folders": [
     "asym_ssr",
     "asym_ssr_es",
-    "hidden_area_es/asym_ssr_es"
+    "asym_ssr_es_fov",
+    "hidden_area_es/asym_ssr_es",
+    "hidden_area_es/asym_ssr_es_fov"
    ]
   },
   "7fec4fb5202dad49": {
@@ -2568,6 +2777,7 @@
    "size": 17334,
    "digest": "a05fc3b75cae4bede91dd3c95a0cfec2",
    "folders": [
+    "hidden_area_es/stereo_eye",
     "stereo_eye"
    ]
   },
@@ -2657,6 +2867,7 @@
    "size": 3254,
    "digest": "6b3366be316e49c8e9de7a20a0d1aab3",
    "folders": [
+    "hidden_area_es/stereo_bloom",
     "stereo_bloom"
    ]
   },
@@ -2674,7 +2885,9 @@
    "digest": "f9ccb164bd7b995037ed3d1b6de1498b",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -2744,7 +2957,9 @@
    "digest": "7b1b53dd1cc430e7bb3dfbfa5a3e92ae",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -2786,7 +3001,9 @@
    "digest": "a4544ccbb31a18433dff5ed6279d6dfb",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -2852,7 +3069,9 @@
    "digest": "fe9b71687e2eddc04263825fa7e384eb",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -2960,6 +3179,14 @@
     "asym_particles"
    ]
   },
+  "9487cc6fab9a6e76": {
+   "cache": "staticshader_final.cache",
+   "size": 14708,
+   "digest": "b6897757ae9752be68ef48643e4df23d",
+   "folders": [
+    "stereo_rt"
+   ]
+  },
   "94ad9a9e3e0012a3": {
    "cache": "shader_final.cache",
    "size": 34898,
@@ -2974,7 +3201,9 @@
    "digest": "5a391c856d28794f7041add8772bc29b",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3056,7 +3285,9 @@
    "digest": "61d5f0c97d54f1ee426c54da6a8f3284",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3098,7 +3329,9 @@
    "digest": "e3ac5223898e231245c717bcdc2f6766",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3116,7 +3349,9 @@
    "digest": "82c3e05713159b37351a52e09206ab59",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3206,6 +3441,7 @@
    "size": 17286,
    "digest": "9d6a86bcc1f2d052272c4b8c559e7774",
    "folders": [
+    "hidden_area_es/stereo_eye",
     "stereo_eye"
    ]
   },
@@ -3247,6 +3483,14 @@
    "digest": "e04d2a17d9ff0d329e8a01ced5fd7147",
    "folders": [
     "view_dir"
+   ]
+  },
+  "a0bbeb2ca8b91a86": {
+   "cache": "staticshader_final.cache",
+   "size": 8447,
+   "digest": "2b8ccd7cef543154c623ac3db9d4e84e",
+   "folders": [
+    "stereo_bloom"
    ]
   },
   "a14b888c93e77fe4": {
@@ -3360,7 +3604,9 @@
    "digest": "a63957f27b0657222f383c85a4ef79c5",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3370,7 +3616,9 @@
    "digest": "064521a5b7ad877bd674d4b00f1914de",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3396,7 +3644,9 @@
    "digest": "5354552d9630231a680f29ee79a819f2",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3470,7 +3720,9 @@
    "digest": "bd54972864ddc7546c12cbb7c2a1f01b",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3488,7 +3740,9 @@
    "digest": "9689eac523e89cf34d98b7774b4da0b2",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3570,7 +3824,9 @@
    "digest": "54da9b5810158a41ef36ad6e7c55ce50",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3596,7 +3852,9 @@
    "digest": "affd79d08a412bab32c8a8584f5454aa",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3808,7 +4066,9 @@
    "folders": [
     "asym_ao",
     "asym_ao_es",
-    "hidden_area_es/asym_ao_es"
+    "asym_ao_es_fov",
+    "hidden_area_es/asym_ao_es",
+    "hidden_area_es/asym_ao_es_fov"
    ]
   },
   "bde3430d72e51886": {
@@ -3817,7 +4077,9 @@
    "digest": "7502593d5f2fa25242a142a16a3d5d34",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3860,7 +4122,9 @@
    "digest": "b04fe25993fac6e7c101f2f877533f35",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3903,8 +4167,18 @@
    "digest": "90ff67be29ec256967bc0d4bae3ddcc5",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
+   ]
+  },
+  "c16c62053bea3426": {
+   "cache": "staticshader_final.cache",
+   "size": 6955,
+   "digest": "da853a290262c6caf709b588cb02e147",
+   "folders": [
+    "stereo_bloom"
    ]
   },
   "c2651234b989d0ef": {
@@ -3945,7 +4219,9 @@
    "digest": "c089b03c172f40024e7fdd13f6c5f160",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3955,7 +4231,9 @@
    "digest": "b0ff9dc24dfaedac250da6e611dc0583",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3966,7 +4244,9 @@
    "folders": [
     "asym_ssr",
     "asym_ssr_es",
-    "hidden_area_es/asym_ssr_es"
+    "asym_ssr_es_fov",
+    "hidden_area_es/asym_ssr_es",
+    "hidden_area_es/asym_ssr_es_fov"
    ]
   },
   "c7d5a593fb9d3665": {
@@ -3975,7 +4255,9 @@
    "digest": "1fc7fcfde8ca6696fce118dfb11eee37",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -3985,7 +4267,9 @@
    "digest": "502dadde16887a52f463be4e9fe79269",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -4027,7 +4311,9 @@
    "digest": "faf51aa5b4469cc8e2cae688eb8339b7",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -4120,7 +4406,9 @@
    "folders": [
     "asym_ssr",
     "asym_ssr_es",
-    "hidden_area_es/asym_ssr_es"
+    "asym_ssr_es_fov",
+    "hidden_area_es/asym_ssr_es",
+    "hidden_area_es/asym_ssr_es_fov"
    ]
   },
   "cd96d714576609d2": {
@@ -4161,7 +4449,9 @@
    "digest": "788276393510e96e02c83200a6c0e787",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -4179,7 +4469,9 @@
    "digest": "740964eaaca8c31c39e418fb97ae22bc",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -4246,7 +4538,9 @@
    "digest": "fb117c2aeb7209ff68d9582a8e535fc7",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -4304,7 +4598,9 @@
    "digest": "e54f4d3c17b8dbd7d755504f76788309",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -4338,7 +4634,9 @@
    "digest": "bdd1812c5bd59f093097d8e36e50dc27",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -4445,6 +4743,14 @@
    "digest": "bc7893420a20d7c1fc59583543afb11f",
    "folders": [
     "stereo_merge"
+   ]
+  },
+  "da72759849b8e1b9": {
+   "cache": "staticshader_final.cache",
+   "size": 4384,
+   "digest": "28b515bad787ba119d03479900210473",
+   "folders": [
+    "asym_ao"
    ]
   },
   "daaa30290bfe1178": {
@@ -4591,6 +4897,14 @@
     "stereo_eye"
    ]
   },
+  "e21974b3cec85c94": {
+   "cache": "staticshader_final.cache",
+   "size": 6771,
+   "digest": "2d0918cd22651f62473d95f808144103",
+   "folders": [
+    "stereo_bloom"
+   ]
+  },
   "e3087ce3afb05610": {
    "cache": "shader_final.cache",
    "size": 4326,
@@ -4690,7 +5004,9 @@
    "folders": [
     "asym_ssr",
     "asym_ssr_es",
-    "hidden_area_es/asym_ssr_es"
+    "asym_ssr_es_fov",
+    "hidden_area_es/asym_ssr_es",
+    "hidden_area_es/asym_ssr_es_fov"
    ]
   },
   "e69dc0ce1336b590": {
@@ -4797,6 +5113,14 @@
     "asym_particles"
    ]
   },
+  "eb75c9c339771afe": {
+   "cache": "staticshader_final.cache",
+   "size": 6927,
+   "digest": "36848156e640c44607568adeb40710e7",
+   "folders": [
+    "stereo_bloom"
+   ]
+  },
   "eb78e9fb815fc406": {
    "cache": "shader_final.cache",
    "size": 8816,
@@ -4884,7 +5208,9 @@
    "digest": "42bd0715c5559caaeb52e70d09bb5982",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -4909,7 +5235,8 @@
    "size": 9320,
    "digest": "71d46b5c99f817d3948c94f284347910",
    "folders": [
-    "asym_ssr"
+    "asym_ssr",
+    "hidden_area_es/asym_ssr"
    ]
   },
   "efd1f90b3545db29": {
@@ -4925,7 +5252,8 @@
    "size": 9320,
    "digest": "f26c96f72d307863cd2a19c7227ddd07",
    "folders": [
-    "asym_ssr"
+    "asym_ssr",
+    "hidden_area_es/asym_ssr"
    ]
   },
   "f0115a0f39137b5c": {
@@ -4950,7 +5278,9 @@
    "digest": "ed9e4c7074182f2f722db405e57f631b",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -4960,7 +5290,9 @@
    "digest": "83efc28f930a091d1f032cfd957929f6",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -4978,7 +5310,9 @@
    "digest": "bf246c1d5d64cecd5377c526c06e2a41",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -5020,7 +5354,9 @@
    "digest": "8691332ed41bca16732eb47184b5e690",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -5080,6 +5416,14 @@
     "stereo_merge"
    ]
   },
+  "f985a6fa24b26525": {
+   "cache": "staticshader_final.cache",
+   "size": 3162,
+   "digest": "de302f2c065d5f58408aca0c6ae325e3",
+   "folders": [
+    "stereo_bloom"
+   ]
+  },
   "f99f3eeb944c002b": {
    "cache": "shader_final.cache",
    "size": 35157,
@@ -5102,7 +5446,9 @@
    "digest": "432de628bbaf3bca20309b9dbc7972fe",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },
@@ -5120,7 +5466,9 @@
    "digest": "ece721ec1eff5f327a4a24923d94d84f",
    "folders": [
     "hidden_area_es/stereo_light_merge",
+    "hidden_area_es/stereo_light_merge_fov",
     "stereo_light_merge",
+    "stereo_light_merge_fov",
     "stereo_merge"
    ]
   },

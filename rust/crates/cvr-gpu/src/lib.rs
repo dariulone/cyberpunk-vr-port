@@ -128,4 +128,5 @@ pub mod stage_profile;
 pub mod stereo_depth;
 pub mod target_array;
 pub mod texture_lease;
+pub mod virtual_geometry;
 pub mod vrs_snapshot;

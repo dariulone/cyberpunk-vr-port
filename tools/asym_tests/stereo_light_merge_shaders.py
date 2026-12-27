@@ -77,19 +77,17 @@ def return_block(ir):
     return found[0]
 
 
-def pixel_eye(tag, x, original):
-    """Lines that make %<tag>.e: 0 when the dispatch's eye is 0 (mono), else the pixel's own eye."""
+def pixel_eye(tag, x):
+    """Lines that make %<tag>.e: 0 when the dispatch's eye (%lm.dv) is 0 (mono), else the pixel's own eye."""
     return ['  %%%s.w = load i32, i32 addrspace(3)* %s, align 4' % (tag, LEFT_WIDTH),
             '  %%%s.l = icmp ult i32 %s, %%%s.w' % (tag, x, tag),
             '  %%%s.p = select i1 %%%s.l, i32 1, i32 2' % (tag, tag),
-            '  %%%s.z = icmp eq i32 %s, 0' % (tag, original),
+            '  %%%s.z = icmp eq i32 %%lm.dv, 0' % tag,
             '  %%%s.e = select i1 %%%s.z, i32 0, i32 %%%s.p' % (tag, tag, tag)]
 
 
 def eye_of_pixel(ir, b1, x):
-    """Every b1 row 53.x extract becomes the pixel's eye (its uses after it, not the extract)."""
-    # The engine's own reads (numbered values); the origin's %ev.kind only tells mono from stereo, as the dispatch's
-    # eye does.
+    """Every b1 row 53.x extract becomes the pixel's eye (%lm0.e, computed once in lm.go and reused everywhere)."""
     loads = [v for v in re.findall(cb_load(I, b1, EYE_ROW), ir) if re.fullmatch(r'%\d+', v)]
     if len(loads) < 2:
         raise ValueError('b1 row %d is read %d times (expected the early-out and the inverse choice)' % (EYE_ROW, len(loads)))
@@ -99,36 +97,55 @@ def eye_of_pixel(ir, b1, x):
         if ir.index(x + ' = ') > line.start():
             raise ValueError('the pixel column is defined after the eye is read')
         head, tail = ir[:line.end()], ir[line.end():]
-        tail, n = re.subn(re.escape(value) + r'\b', '%%lm%d.e' % k, tail)
+        tail, n = re.subn(re.escape(value) + r'\b', '%lm0.e', tail)
         if not n:
             raise ValueError('eye value %s has no uses' % value)
-        ir = head + '\n' + '\n'.join(pixel_eye('lm%d' % k, x, value)) + tail
+        if k == 0:
+            ir = head + '\n' + '\n'.join(pixel_eye('lm0', x)) + tail
+        else:
+            ir = head + tail
     return ir
 
 
 def right_dispatch_returns(ir, b1, ret):
-    """After the first group barrier: the right eye's dispatch (b1 row 53.x == 2) goes to the return block."""
+    """Exit the right eye's dispatch (b1 row 53.y == 2) BEFORE thread-0 exposure load, LDS writes and barrier(80).
+    Also keeps `lm.go:` right after the barrier for downstream foveation and HAM2 patches."""
+    m_flat = re.search(
+        r'(?m)^  (%\d+) = call i32 @dx\.op\.flattenedThreadIdInGroup\.i32\(i32 96\)[^\n]*\n'
+        r'  (%\d+) = icmp eq i32 \1, 0\n'
+        r'  br i1 \2, label %(\d+), label %(\d+)\n',
+        ir,
+    )
+    if not m_flat:
+        raise ValueError('no flattenedThreadIdInGroup tid==0 branch')
+    tid0_lbl, bar_lbl = m_flat.group(3), m_flat.group(4)
+    # 1. Insert the dispatch-uniform right-eye exit right before flattenedThreadIdInGroup (after all createHandle calls).
+    entry_insert = '\n'.join([
+        '  %%lm.d = call %s @dx.op.cbufferLoadLegacy.i32(i32 59, %%dx.types.Handle %s, i32 %d)' % (I, b1, EYE_ROW),
+        '  %%lm.dv = extractvalue %s %%lm.d, %d' % (I, EYE_LANE),
+        '  %lm.right = icmp eq i32 %lm.dv, 2',
+        '  br i1 %%lm.right, label %%%s, label %%lm.entry' % ret,
+        '',
+        'lm.entry:                                         ; preds = %0',
+    ]) + '\n'
+    ir = ir[:m_flat.start()] + entry_insert + ir[m_flat.start():]
+    # 2. Split right after the group barrier into `lm.go:` (zero-cost fallthrough; keeps anchor for fov/HAM2).
     barrier = re.search(r'(?m)^  call void @dx\.op\.barrier\(i32 80, i32 \d+\).*$', ir)
     if not barrier:
         raise ValueError('no group barrier')
-    label = re.findall(r'(?m)^; <label>:(\d+) ', ir[:barrier.start()])
-    if not label:
-        raise ValueError('the barrier is in the entry block')
-    block = label[-1]
     head, tail = ir[:barrier.end()], ir[barrier.end():]
-    # Successors of the split block now come from lm.go: their phis' incoming label changes.
-    tail = re.sub(r', %' + block + r' \]', ', %lm.go ]', tail)
-    insert = ['  %%lm.d = call %s @dx.op.cbufferLoadLegacy.i32(i32 59, %%dx.types.Handle %s, i32 %d)' % (I, b1, EYE_ROW),
-              '  %%lm.dv = extractvalue %s %%lm.d, %d' % (I, EYE_LANE),
-              '  %lm.right = icmp eq i32 %lm.dv, 2',
-              '  br i1 %%lm.right, label %%%s, label %%lm.go' % ret,
-              '',
-              'lm.go:                                            ; preds = %' + block]
-    return head + '\n' + '\n'.join(insert) + tail
+    tail = re.sub(r', %' + bar_lbl + r' \]', ', %lm.go ]', tail)
+    go_insert = [
+        '  br label %lm.go',
+        '',
+        'lm.go:                                            ; preds = %' + bar_lbl,
+    ]
+    return head + '\n' + '\n'.join(go_insert) + tail, tid0_lbl, bar_lbl
 
 
-def eye_origin(ir, b0, b1, b12, x):
-    """The view origin: the engine's b12 row 0 (stereo centre) becomes the pixel's eye position in the stereo frame."""
+def eye_origin(ir, b0, b12, tid0_lbl, bar_lbl):
+    """Precompute left/right world-space eye origin ONCE in thread 0 into LDS before the existing barrier,
+    then select per-pixel from LDS using %lm0.l (zero per-pixel fdiv / CBV loads)."""
     load = re.search(cb_load(F, b12, 0), ir)
     if not load:
         raise ValueError('b12 row 0 is not read')
@@ -137,30 +154,65 @@ def eye_origin(ir, b0, b1, b12, x):
         if not re.search(r'(?m)^  %\d+ = fsub fast float ' + re.escape(value) + r', %\d+$', ir):
             raise ValueError('b12 row 0 is not used as an origin (%s)' % value)
     last = re.search(r'(?m)^  ' + re.escape(origin[2]) + r' = .*$', ir)
-    if ir.index(x + ' = ') > last.start():
-        raise ValueError('the pixel column is defined after the origin')
-    insert = [
+    if ir.index('%lm0.l = ') > last.start():
+        raise ValueError('%lm0.l is defined after the origin')
+
+    # 1. Declare 6 scalar LDS floats (24 B) right beside leftWidth.
+    lw_decl = re.search(r'(?m)^' + re.escape(LEFT_WIDTH) + r' = external addrspace\(3\) global i32, align 4$', ir)
+    if not lw_decl:
+        raise ValueError('no leftWidth LDS declaration')
+    lds_decls = '\n'.join(
+        '@cvr.%s%d = internal addrspace(3) global float undef, align 4' % (side, c)
+        for side in ('el', 'er') for c in range(3)
+    )
+    ir = ir[:lw_decl.end()] + '\n' + lds_decls + ir[lw_decl.end():]
+
+    # 2. Compute left & right origins once in thread 0, right before `br label %<bar_lbl>` (covered by existing barrier).
+    tid0_end = re.search(
+        rf'(?m)^  br label %{bar_lbl}\n\n; <label>:{bar_lbl}[^\n]*\n  call void @dx\.op\.barrier\(i32 80, i32 \d+\)',
+        ir,
+    )
+    if not tid0_end:
+        raise ValueError('no tid0 branch to barrier block %s' % bar_lbl)
+    t0_lines = [
         '  %%ev.flag = call %s @dx.op.cbufferLoadLegacy.i32(i32 59, %%dx.types.Handle %s, i32 32)' % (I, b0),
-        '  %%ev.flagx = extractvalue %s %%ev.flag, 0' % I,
-        '  %%ev.kind = call %s @dx.op.cbufferLoadLegacy.i32(i32 59, %%dx.types.Handle %s, i32 %d)' % (I, b1, EYE_ROW),
-        '  %%ev.kindx = extractvalue %s %%ev.kind, %d' % (I, EYE_LANE),
+        '  %ev.flagx = extractvalue %dx.types.CBufRet.i32 %ev.flag, 0',
         '  %ev.two = icmp ne i32 %ev.flagx, 0',
-        '  %ev.eye = icmp ne i32 %ev.kindx, 0',
+        '  %ev.eye = icmp ne i32 %lm.dv, 0',
         '  %ev.stereo = and i1 %ev.two, %ev.eye',
-        '  %%ev.w = load i32, i32 addrspace(3)* %s, align 4' % LEFT_WIDTH,
-        '  %%ev.l = icmp ult i32 %s, %%ev.w' % x,
+        '  %%ev.mono = call %s @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 0)' % (F, b12),
+        '  %%ev.ma = call %s @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 %d)' % (F, b12, DEPTH_COLUMN[1]),
+        '  %%ev.mb = call %s @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 %d)' % (F, b12, DEPTH_COLUMN[2]),
+        '  %ev.maw0 = extractvalue %dx.types.CBufRet.f32 %ev.ma, 3',
+        '  %ev.mbw0 = extractvalue %dx.types.CBufRet.f32 %ev.mb, 3',
+        '  %ev.maw = select i1 %ev.stereo, float %ev.maw0, float 1.000000e+00',
+        '  %ev.mbw = select i1 %ev.stereo, float %ev.mbw0, float 1.000000e+00',
+        '  %ev.iwa = fdiv fast float 1.000000e+00, %ev.maw',
+        '  %ev.iwb = fdiv fast float 1.000000e+00, %ev.mbw',
     ]
-    # both eyes' rows at constant indices, then a per-pixel pick: an index that varies per thread is not a scalar load
-    rows = {1: 'ma', 2: 'mb'}
-    insert += ['  %%ev.%s = call %s @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 %d)' % (n, F, b12, DEPTH_COLUMN[e])
-               for e, n in rows.items()]
-    for c in range(4):
-        insert += ['  %%ev.%s%d = extractvalue %s %%ev.%s, %d' % (n, c, F, n, c) for n in rows.values()]
-        insert += ['  %%ev.m%s = select i1 %%ev.l, float %%ev.ma%d, float %%ev.mb%d' % ('w' if c == 3 else c, c, c)]
-    insert += ['  %ev.iw = fdiv fast float 1.000000e+00, %ev.mw']
-    for c, value in enumerate(origin):
-        insert += ['  %%ev.p%d = fmul fast float %%ev.m%d, %%ev.iw' % (c, c),
-                   '  %%ev.o%d = select i1 %%ev.stereo, float %%ev.p%d, float %s' % (c, c, value)]
+    for c in range(3):
+        t0_lines += [
+            '  %%ev.mc%d = extractvalue %s %%ev.mono, %d' % (c, F, c),
+            '  %%ev.ma%d = extractvalue %s %%ev.ma, %d' % (c, F, c),
+            '  %%ev.pa%d = fmul fast float %%ev.ma%d, %%ev.iwa' % (c, c),
+            '  %%ev.la%d = select i1 %%ev.stereo, float %%ev.pa%d, float %%ev.mc%d' % (c, c, c),
+            '  store float %%ev.la%d, float addrspace(3)* @cvr.el%d, align 4' % (c, c),
+            '  %%ev.mb%d = extractvalue %s %%ev.mb, %d' % (c, F, c),
+            '  %%ev.pb%d = fmul fast float %%ev.mb%d, %%ev.iwb' % (c, c),
+            '  %%ev.lb%d = select i1 %%ev.stereo, float %%ev.pb%d, float %%ev.mc%d' % (c, c, c),
+            '  store float %%ev.lb%d, float addrspace(3)* @cvr.er%d, align 4' % (c, c),
+        ]
+    ir = ir[:tid0_end.start()] + '\n'.join(t0_lines) + '\n' + ir[tid0_end.start():]
+
+    # 3. At the pixel origin site, read precomputed origins from LDS and select by %lm0.l.
+    last = re.search(r'(?m)^  ' + re.escape(origin[2]) + r' = .*$', ir)
+    px_lines = []
+    for c in range(3):
+        px_lines += [
+            '  %%ev.ol%d = load float, float addrspace(3)* @cvr.el%d, align 4' % (c, c),
+            '  %%ev.or%d = load float, float addrspace(3)* @cvr.er%d, align 4' % (c, c),
+            '  %%ev.o%d = select i1 %%lm0.l, float %%ev.ol%d, float %%ev.or%d' % (c, c, c),
+        ]
     head, tail = ir[:last.end()], ir[last.end():]
     uses = 0
     for c, value in enumerate(origin):
@@ -168,7 +220,7 @@ def eye_origin(ir, b0, b1, b12, x):
         uses += n
     if not uses:
         raise ValueError('b12 row 0 has no uses after its load')
-    return head + '\n' + '\n'.join(insert) + tail
+    return head + '\n' + '\n'.join(px_lines) + tail
 
 
 def light_merge(ir):
@@ -176,9 +228,9 @@ def light_merge(ir):
     check(ir, b1, b12)
     x = pixel_x(ir)
     ret = return_block(ir)
-    ir = eye_origin(ir, b0, b1, b12, x)          # before the eye rewrite: it reads the dispatch's own eye
+    ir, tid0_lbl, bar_lbl = right_dispatch_returns(ir, b1, ret)
     ir = eye_of_pixel(ir, b1, x)
-    return right_dispatch_returns(ir, b1, ret)
+    return eye_origin(ir, b0, b12, tid0_lbl, bar_lbl)
 
 
 def build(original):
@@ -194,10 +246,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--shaders', type=Path, required=True, help='original shaders named <fnv1a>.dxil')
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--keys-from', type=Path, help='optional folder whose *.dxil filenames supply the target hashes')
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
+    if args.keys_from is not None:
+        keys = sorted(int(p.stem, 16) for p in args.keys_from.glob('*.dxil') if len(p.stem) == 16)
+    else:
+        keys = sorted(sm.LIGHT_PASS)
     built = skipped = 0
-    for key in sorted(sm.LIGHT_PASS):
+    for key in keys:
         source = args.shaders / ('%016x.dxil' % key)
         if not source.exists():
             print('MISSING %016x' % key); skipped += 1; continue

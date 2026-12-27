@@ -1308,10 +1308,24 @@ pub trait Ret: Sized {
     fn from_number(_: Number) -> Option<Self> {
         None
     }
+    /// Compile-time fast-path constructor for direct Rust `[f32; 4]` (Vector4 / Quaternion) native getters.
+    #[inline(always)]
+    fn from_vec4(_: [f32; 4]) -> Option<Self> {
+        None
+    }
+    /// Compile-time fast-path constructor for direct Rust `bool` / `()` native helpers.
+    #[inline(always)]
+    fn from_bool_ret(_: bool) -> Option<Self> {
+        None
+    }
 }
 impl Ret for () {
     const READS: bool = false;
     fn read(_: &[u64; 8]) {}
+    #[inline(always)]
+    fn from_bool_ret(_: bool) -> Option<Self> {
+        Some(())
+    }
 }
 impl Ret for bool {
     const NUMBER: Option<CName> = Some(CName::hashed("Bool"));
@@ -1323,6 +1337,10 @@ impl Ret for bool {
             Number::Int(i) => i != 0,
             Number::Real(r) => r != 0.0,
         })
+    }
+    #[inline(always)]
+    fn from_bool_ret(v: bool) -> Option<Self> {
+        Some(v)
     }
 }
 impl Ret for i32 {
@@ -1410,6 +1428,10 @@ impl Ret for [f32; 4] {
             *out = f32::from_bits((s[i / 2] >> ((i % 2) * 32)) as u32);
         }
         v
+    }
+    #[inline(always)]
+    fn from_vec4(v: [f32; 4]) -> Option<Self> {
+        Some(v)
     }
 }
 /// Three Int32 (a WorldPosition's fixed-point coordinates).
@@ -1627,12 +1649,122 @@ pub unsafe fn method<R: Ret>(object: *mut c_void, name: &str, values: &[Value]) 
     }
 }
 
+/// Direct zero-VM fast path for the port's own pure main-thread VRIK natives (identical behavior to invoking the
+/// registered `extern "C" fn VR*` through RED4ext's script VM, eliminating ~50-100 VM stack frames per GameThread tick).
+#[inline]
+unsafe fn fast_vrik_native<R: Ret>(name: &str, values: &[Value]) -> Option<R> {
+    if !name.starts_with("VR") {
+        return None;
+    }
+    use cvr_rig::vrik::hand_body;
+    // SAFETY: caller upholds main-thread invariant of `call_native`, pointers checked non-null before read_unaligned.
+    unsafe {
+        match name {
+            "VRHandRawRot" => {
+                let right = match values {
+                    [Value::Int32(r)] => *r != 0,
+                    [] => true,
+                    _ => return None,
+                };
+                R::from_vec4(hand_body::hand_raw_rot(right))
+            }
+            "VRHandRawModel" => {
+                let right = match values {
+                    [Value::Int32(r)] => *r != 0,
+                    [] => true,
+                    _ => return None,
+                };
+                R::from_vec4(hand_body::hand_raw_model(right))
+            }
+            "VRHandRawWorld" => {
+                let right = match values {
+                    [Value::Int32(r)] => *r != 0,
+                    [] => true,
+                    _ => return None,
+                };
+                R::from_vec4(hand_body::hand_raw_world(right))
+            }
+            "VRBoneModelPos" => match values {
+                [Value::Int32(idx)] => R::from_vec4(hand_body::bone_model_pos(*idx)),
+                _ => None,
+            },
+            "VRBoneModelRot" => match values {
+                [Value::Int32(idx)] => R::from_vec4(hand_body::bone_model_rot(*idx)),
+                _ => None,
+            },
+            "VRPalmModelPos" => {
+                let right = match values {
+                    [Value::Int32(r)] => *r != 0,
+                    [] => true,
+                    _ => return None,
+                };
+                R::from_vec4(hand_body::palm_model_pos(right))
+            }
+            "VRPalmModelRot" => {
+                let right = match values {
+                    [Value::Int32(r)] => *r != 0,
+                    [] => true,
+                    _ => return None,
+                };
+                R::from_vec4(hand_body::palm_model_rot(right))
+            }
+            "VRPalmWorldPos" => {
+                let right = match values {
+                    [Value::Int32(r)] => *r != 0,
+                    [] => true,
+                    _ => return None,
+                };
+                R::from_vec4(hand_body::palm_world_pos(right))
+            }
+            "VRBodyBonePos" => match values {
+                [Value::Int32(slot)] => R::from_vec4(hand_body::body_bone_pos(*slot)),
+                _ => None,
+            },
+            "VRCamModelPos" if values.is_empty() => R::from_vec4(hand_body::cam_model_pos()),
+            "VRViewWorldPos" if values.is_empty() => R::from_vec4(hand_body::view_world_pos()),
+            "VRViewWorldRot" if values.is_empty() => R::from_vec4(hand_body::view_world_rot()),
+            "VRWorldToModel" => match values {
+                [Value::Ptr(p)] if !p.is_null() => {
+                    let v = core::ptr::read_unaligned((*p) as *const [f32; 4]);
+                    R::from_vec4(hand_body::world_to_model_v4(v))
+                }
+                _ => None,
+            },
+            "VRWorldDirToModel" => match values {
+                [Value::Ptr(p)] if !p.is_null() => {
+                    let v = core::ptr::read_unaligned((*p) as *const [f32; 4]);
+                    R::from_vec4(hand_body::world_dir_to_model_v4(v))
+                }
+                _ => None,
+            },
+            "VRHandStopModel" => match values {
+                [Value::Int32(right), Value::Bool(active), Value::Ptr(p)] if !p.is_null() => {
+                    let v = core::ptr::read_unaligned((*p) as *const [f32; 4]);
+                    R::from_bool_ret(hand_body::hand_stop_model(*right, *active, v))
+                }
+                _ => None,
+            },
+            "VRHandStopRot" => match values {
+                [Value::Int32(side), Value::Int32(active), Value::Float(qi), Value::Float(qj), Value::Float(qk), Value::Float(qr)] => {
+                    R::from_bool_ret(hand_body::hand_stop_rot(*side, *active, *qi, *qj, *qk, *qr))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 /// A global function by its full name -- the plugin's own natives, whose full name is their short name -- called with
 /// `values` as the script VM calls it (CET's `Name(...)`), its plain result read as `R`.
 ///
 /// # Safety
 /// On the game's main thread.
 pub unsafe fn call_native<R: Ret>(name: &str, values: &[Value]) -> Option<R> {
+    // SAFETY: main-thread invariant guaranteed by caller.
+    if let Some(fast) = unsafe { fast_vrik_native::<R>(name, values) } {
+        return Some(fast);
+    }
     let Some(f) = global_function_cached(name) else {
         if cvr_host::log::verbose() {
             crate::audit::once(crate::audit::key(&[0x4e41_54, CName::hashed(name).0]), || {

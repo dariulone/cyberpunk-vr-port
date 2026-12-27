@@ -595,16 +595,19 @@ def emit_store_entry(m, h_own, px, py, width, height, stamp, r, g, b, conf, vz):
 
 def add_declarations(ir):
     def attr(fn):
-        a = re.search(r'(?m)^declare .*@dx\.op\.%s\.[\w.]*\(.*\) (#\d+)$' % fn, ir)
+        a = re.search(r'(?m)^declare .*@dx\.op\.%s(?:\.[\w.]*)?\(.*\) (#\d+)$' % fn, ir)
         return a.group(1) if a else None
     readnone = attr('unary') or attr('threadId') or attr('groupId')
-    writes = attr('textureStore') or attr('storeOutput')
+    writes = attr('textureStore') or attr('storeOutput') or attr('bufferStore') or attr('barrier') or attr('atomicBinOp')
     if not readnone or not writes:
         raise ValueError('no attribute groups to reuse')
     decls = []
     if '@dx.op.bufferStore.i32(' not in ir.split('\ndefine ')[0] and not re.search(r'(?m)^declare void @dx\.op\.bufferStore\.i32', ir):
         decls.append('declare void @dx.op.bufferStore.i32(i32, %%dx.types.Handle, i32, i32, i32, i32, i32, i32, i8) %s' % writes)
-    for line in ('declare i32 @dx.op.legacyF32ToF16(i32, float) %s' % readnone,
+    if not re.search(r'(?m)^declare void @dx\.op\.barrier\(', ir):
+        decls.append('declare void @dx.op.barrier(i32, i32) %s' % writes)
+    for line in ('declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) %s' % readnone,
+                 'declare i32 @dx.op.legacyF32ToF16(i32, float) %s' % readnone,
                  'declare float @dx.op.legacyF16ToF32(i32, i32) %s' % readnone,
                  'declare float @dx.op.binary.f32(i32, float, float) %s' % readnone,
                  'declare float @dx.op.tertiary.f32(i32, float, float, float) %s' % readnone,
@@ -680,6 +683,23 @@ def store_metadata(ir):
                          ', i32 1, i32 12, i1 false, i1 false, i1 false, ' + stride + '}}')
     ir, ids = add_resources(ir, 1, [node(OWN_SLOT), node(OTHER_SLOT)])
     return add_types(ir, [(STORE_TYPE, '{ <3 x i32> }')]), ids
+
+
+def grow_b6_to(ir, target_bytes):
+    _, lists = metadata_lists(ir)
+    grown = 0
+    for x in entries_of(ir, lists[2]):
+        mm = re.search(r'(?m)^(%s = !\{i32 \d+, [^,]+\* undef, !"", i32 0, i32 6, i32 1, i32 )(\d+)(, null\})$' % re.escape(x), ir)
+        if mm:
+            cur = int(mm.group(2))
+            if cur < 384 or cur > target_bytes:
+                raise ValueError('b6 is %d bytes (expected <= %d)' % (cur, target_bytes))
+            new_sz = max(cur, target_bytes)
+            ir = ir[:mm.start()] + mm.group(1) + str(new_sz) + mm.group(3) + ir[mm.end():]
+            grown += 1
+    if grown != 1:
+        raise ValueError('b6 metadata entries: %d' % grown)
+    return ir
 
 
 def grow_b6(ir):
@@ -1214,129 +1234,355 @@ def stereo_cross(ir):
         raise ValueError('hit exit branch')
     after_label = xm.group(3)                          # the ray loop's latch: the post-hit code ends there
     q = '%asym.ssx.'
-    # per ray, before the march: the other eye's clip (x, y, w) at the start and per step
-    p = Emit(q)
-    ok = p.both('ok', two, p('nf', 'xor i1 %s, true' % fpp))
-    inv = p.sel('inv', right, str(EYE_INVERSE_ROWS[1]), str(EYE_INVERSE_ROWS[0]), 'i32')
-    fwd = p.sel('fwd', right, str(EYE_FORWARD_ROWS[0]), str(EYE_FORWARD_ROWS[1]), 'i32')
-    size = p.cb('size', b0, 2)
-    W, H = p.ex('W', size, 0), p.ex('H', size, 1)
+    # Two-phase lazy stereo_cross:
+    #   Phase 1 stays the original 4-sample inner loop while all 4 samples are strictly inside this eye's inner border
+    #   (zero cb12 matrix loads, zero fdiv, zero extra VGPRs for the ~85-90% of rays that never cross).
+    #   Phase 2 (cold path) loads the cb12 eye matrices and continues only for rays that actually cross the inner edge.
+    #   Post-hit edge fade (vis = max(fm, fo)) only projects a Phase-1 hit into the other eye when fm < 1.0 (<10% hits).
+    ks_sorted = sorted(ks)
+    u3_val = ks_sorted[3][5]
+    sample_block = block_of(line_of(ks_sorted[0][1]))
+    latch_block = block_of(line_of(nxt))
+    latch_line = line_of(nxt)
+    while not lines[latch_line].startswith('  br '):
+        latch_line += 1
+    lm = re.fullmatch(r'  br i1 %s, label %s, label (%%\d+)(, !llvm\.loop ![\d]+)?' % (re.escape(nxt), re.escape(header)), lines[latch_line])
+    if not lm:
+        raise ValueError('march latch branch: %s' % lines[latch_line])
+    miss_exit = lm.group(1)
+    loop_md = lm.group(2) or ''
+    # Phase 1 step-limit operand from `icmp ult i32 <inc>, <limit>` and `<has_steps>` bool from `and i1 <has_steps>, <inb>`
+    has_steps_var, _inb_var = op(nxt, r'and i1 %s, %s' % (V, V))
+    step_limit = op(has_steps_var, r'icmp ult i32 %s, (%s|\d+)' % (re.escape(inc[0]), V))[0]
+    # Phase 1 pm_block entry branch: `br i1 <in_start>, label <pre>, label <xblock>`
+    pt = line_of(dz)
+    while not lines[pt].startswith('  br '):
+        pt += 1
+    pm_block = block_of(pt)
+    pm = re.fullmatch(r'  br i1 %s, label (%%\d+), label (%%\d+)' % V, lines[pt])
+    if not pm or pm.group(2) != pre or pm.group(3) != xblock:
+        raise ValueError('march entry branch: %s (expected pre=%s xblock=%s)' % (lines[pt], pre, xblock))
+    in_start_var = pm.group(1)
 
-    def row(name, base, k):
-        idx = p.i(name + 'i', 'add', base, str(k)) if k else base
-        r = p(name, 'call %%dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %%dx.types.Handle %s, i32 %s)' % (b12, idx))
-        return [p.ex('%s%d' % (name, j), r, j) for j in range(4)]
-    I = [row('I%d' % k, inv, k) for k in range(4)]
-    F = {n: row('F' + n, fwd, k) for n, k in (('x', 0), ('y', 1), ('w', 3))}
-    pu = p.f('pu', 'fmul', u0, W); pv = p.f('pv', 'fmul', v0, H)
-    gu = p.f('gu', 'fmul', du, W); gv = p.f('gv', 'fmul', dv, H)
-    G0 = []; Gd = []
-    for j in range(4):
-        t = p.mad('g0%da' % j, pu, I[0][j], p.f('g0%dz' % j, 'fmul', z0, I[2][j]))
-        t = p.mad('g0%db' % j, pv, I[1][j], t)
-        G0.append(p.f('g0%d' % j, 'fadd', t, I[3][j]))
-        t = p.mad('gd%da' % j, gu, I[0][j], p.f('gd%dz' % j, 'fmul', dz, I[2][j]))
-        Gd.append(p.mad('gd%d' % j, gv, I[1][j], t))
+    def load_cross_row(e, name_prefix, cb6_row):
+        ld = e.cb(name_prefix + 'l', b6, cb6_row)
+        return [e.ex('%s%d' % (name_prefix, j), ld, j) for j in range(4)]
 
-    def dot(name, r, g):
-        t = p.f(name + 'a', 'fmul', r[0], g[0])
-        t = p.mad(name + 'b', r[1], g[1], t)
-        t = p.mad(name + 'c', r[2], g[2], t)
-        return p.mad(name, r[3], g[3], t)
-    C0 = {n: dot('c0' + n, F[n], G0) for n in 'xyw'}
-    Cd = {n: dot('cd' + n, F[n], Gd) for n in 'xyw'}
-    left = p.sel('left', right, '0.000000e+00', '1.000000e+00')
-
-    def other(e, s, u):
+    def emit_other(e, s, u, C0, Cd, ok_var):
         """The other eye's (u, v) at march parameter s, and whether the sample at this eye's u crossed into it."""
         cw = e.mad('w', s, Cd['w'], C0['w'])
         rw = e.f('rw', 'fdiv', '1.000000e+00', cw)
         ub = e.mad('ub', e.f('nx', 'fmul', e.mad('cx', s, Cd['x'], C0['x']), rw), '5.000000e-01', '5.000000e-01')
         vb = e.mad('vb', e.f('ny', 'fmul', e.mad('cy', s, Cd['y'], C0['y']), rw), '-5.000000e-01', '5.000000e-01')
-        su = e.f('su', 'fadd', u, '-5.000000e-01')
-        inner = e('in', 'select i1 %s, i1 %s, i1 %s' % (right, e('lo', 'fcmp fast ole float %s, -5.000000e-01' % su),
-                                                       e('hi', 'fcmp fast oge float %s, 5.000000e-01' % su)))
+        inner = e('in', 'select i1 %s, i1 %s, i1 %s' % (right, e('lo', 'fcmp fast ole float %s, 0.000000e+00' % u),
+                                                        e('hi', 'fcmp fast oge float %s, 1.000000e+00' % u)))
         au = e.un('au', 6, e.f('bu', 'fadd', ub, '-5.000000e-01'))
         av = e.un('av', 6, e.f('bv', 'fadd', vb, '-5.000000e-01'))
         inb = e.both('inb', e('iu', 'fcmp fast olt float %s, 5.000000e-01' % au), e('iv', 'fcmp fast olt float %s, 5.000000e-01' % av))
-        valid = e.both('ok', ok, e('wp', 'fcmp fast ogt float %s, 0.000000e+00' % cw))
+        valid = e.both('ok', ok_var, e('wp', 'fcmp fast ogt float %s, 0.000000e+00' % cw))
         c = e.both('x', e.both('c', inner, inb), valid)
         return ub, vb, c, valid
-    sb = Emit(q + 'st.')
-    ubs, vbs, cs, _ = other(sb, s0, inits[uphi])
-    p.lines += sb.lines
-    # per ray, before the branch that starts the march (the block that computes the step): the exit block
-    # after the march is also reached from there. Also enter the march when the first jittered step (s0)
-    # already crossed past this eye's inner edge into the other eye (critical for the 16-step classifier
-    # whose single step is ~1/17 of the screen width).
-    pt = line_of(dz)
-    while not lines[pt].startswith('  br '):
-        pt += 1
-    pm = re.fullmatch(r'  br i1 %s, label (%%\d+), label (%%\d+)' % V, lines[pt])
-    if not pm or pm.group(3) != xblock:
-        raise ValueError('march entry branch: %s' % lines[pt])
-    p('st.go', 'or i1 %s, %s' % (pm.group(1), cs))
-    lines[pt] = '  br i1 %sst.go, label %s, label %s' % (q, pm.group(2), pm.group(3))
-    lines[pt:pt] = p.lines
-    # the samples: their parameter s = s0 + counter + k, the crossed ones read the other eye's half
-    D = dict(re.findall(r'(?m)^  (%[\w.]+) = (.*)$', '\n'.join(lines)))
-    e = Emit(q + 'm.')
-    base = e.f('s', 'fadd', s0, e('cf', 'uitofp i32 %s to float' % counter))
-    repl = []
-    for k, smp, cu, cv, ph, uk, vk in sorted(ks):
-        g = Emit(q + 'm%d.' % k)
-        s = g.f('s', 'fadd', base, '%d.000000e+00' % k) if k else base
-        ub, vb, c, _ = other(g, s, uk)
-        sbs = g.f('h', 'fmul', g.f('o', 'fadd', ub, left), '5.000000e-01')
-        repl.append((cu, ph, '  %sm%d.U = select i1 %s, float %s, float %s' % (q, k, c, sbs, ph), q + 'm%d.U' % k))
-        repl.append((cv, vk, '  %sm%d.V = select i1 %s, float %s, float %s' % (q, k, c, vb, vk), q + 'm%d.V' % k))
-        e.lines += g.lines
-    # after the last sample position in the header
-    last = max(line_of(x[5]) for x in ks)
-    last = max(last, max(line_of(x[6]) for x in ks))
-    lines[last + 1:last + 1] = e.lines
-    for cu, old, text, new in repl:
-        i = line_of(cu)
-        sub(i, old, new)
-        lines[i:i] = [text]
-    # the latch: continue while inside this eye, or past its inner edge inside the other one
-    g = Emit(q + 'n.')
-    s = g.f('s', 'fadd', base, '%d.000000e+00' % int(per))
-    _, _, cn, _ = other(g, s, nxu[0])
-    i = line_of(nxt)
-    a, b = re.fullmatch(r'  %s = and i1 %s, %s' % (re.escape(nxt), V, V), lines[i]).groups()
-    g('go', 'or i1 %s, %s' % (b, cn))
-    lines[i] = '  %s = and i1 %s, %sn.go' % (nxt, a, q)
-    lines[i:i] = g.lines
-    # the hit: its parameter and the other eye's position, through the exit phis
-    D = dict(re.findall(r'(?m)^  (%[\w.]+) = (.*)$', '\n'.join(lines)))
-    g = Emit(q + 'h.')
-    s = g.f('s', 'fadd', base, hidx)
-    hub, hvb, hc, hval = other(g, s, hu)
-    i = line_of(hv) + 1 if line_of(hv) > line_of(hu) else line_of(hu) + 1
-    lines[i:i] = g.lines
+
+    # Snapshot the original sample_block body (post-PHI -> br hit_any) and hblock body BEFORE mutating `lines`.
+    sb_start = label_line(sample_block) + 1
+    while ' = phi ' in lines[sb_start]:
+        sb_start += 1
+    sb_end = sb_start
+    while not lines[sb_end].startswith('  br '):
+        sb_end += 1
+    sb_orig_lines = list(lines[sb_start:sb_end + 1])
+    sbm = re.fullmatch(r'  br i1 %s, label %s, label %s(.*)' % (V, re.escape(hblock), re.escape(latch_block)), sb_orig_lines[-1])
+    if not sbm:
+        raise ValueError('sample block branch: %s' % sb_orig_lines[-1])
+
+    hb_start = label_line(hblock) + 1
+    hb_end = hb_start
+    while not lines[hb_end].startswith('  br '):
+        hb_end += 1
+    hb_orig_lines = list(lines[hb_start:hb_end])
+    if lines[hb_end] != '  br label %s' % xblock:
+        raise ValueError('hblock branch: %s' % lines[hb_end])
+
+    # Snapshot post-hit start-UV usage before modifying anything
+    want_start = bool(uses(inits[uphi], xt + 1, label_line(after_label)) or uses(inits[vphi], xt + 1, label_line(after_label)))
+
+    # 1. pm_block: lightweight 5-op check; only jump to Phase 2 if first jittered sample already crossed inner border
+    p_pm = Emit(q)
+    ok_var = p_pm.both('ok', two, p_pm('nf', 'xor i1 %s, true' % fpp))
+    st_in = p_pm('st.in', 'select i1 %s, i1 %s, i1 %s' % (
+        right,
+        p_pm('st.lo', 'fcmp fast ole float %s, 0.000000e+00' % inits[uphi]),
+        p_pm('st.hi', 'fcmp fast oge float %s, 1.000000e+00' % inits[uphi]),
+    ))
+    st_try = p_pm.both('st.try', ok_var, st_in)
+    pm_patch = p_pm.lines + [
+        '  br i1 %s, label %s, label %sst.chk' % (in_start_var, pre, q),
+        '',
+        'asym.ssx.st.chk:',
+        '  br i1 %s, label %sp2.from_st, label %s' % (st_try, q, xblock),
+        '',
+        'asym.ssx.p2.from_st:',
+        '  %sst.z0 = fmul fast float %s, %s' % (q, dz, s0),
+        '  %sst.zi = fadd fast float %sst.z0, %s' % (q, q, z0),
+        '  br label %sp2.prep' % q,
+    ]
+
+    # 2. Phase 1 header split right after last sample coord (u_3, v_3): exit to Phase 2 iff u_3 crossed inner border
+    last_coord = max(max(line_of(x[5]) for x in ks_sorted), max(line_of(x[6]) for x in ks_sorted))
+    p_hdr = Emit(q + 'b3.')
+    b3_in = p_hdr('in', 'select i1 %s, i1 %s, i1 %s' % (
+        right,
+        p_hdr('lo', 'fcmp fast ole float %s, 0.000000e+00' % u3_val),
+        p_hdr('hi', 'fcmp fast oge float %s, 1.000000e+00' % u3_val),
+    ))
+    b3_go = p_hdr.both('go', ok_var, b3_in)
+    hdr_split = p_hdr.lines + [
+        '  br i1 %s, label %sp2.prep, label %sp1.cont' % (b3_go, q, q),
+        '',
+        'asym.ssx.p1.cont:',
+    ]
+
+    # 3. Phase 1 hblock: add 1 FMA for hit depth `p1.hz = fma(hidx, dz, zphi)` (used only if fm < 1.0)
+    p1_hz_line = '  %sp1.hz = call float @dx.op.tertiary.f32(i32 46, float %s, float %s, float %s)' % (q, hidx, dz, zphi)
+
+    # 4. Phase 1 latch exit block (outside the Phase 1 loop!): enter Phase 2 iff has_steps && ok && nxu crossed inner
+    p_ex = Emit(q + 'nx.')
+    nx_in = p_ex('in', 'select i1 %s, i1 %s, i1 %s' % (
+        right,
+        p_ex('lo', 'fcmp fast ole float %s, 0.000000e+00' % nxu[0]),
+        p_ex('hi', 'fcmp fast oge float %s, 1.000000e+00' % nxu[0]),
+    ))
+    nx_go = p_ex.both('go', p_ex.both('c1', has_steps_var, nx_in), ok_var)
+    p1_exit_block = [
+        '',
+        'asym.ssx.p1.exit:',
+    ] + p_ex.lines + [
+        '  br i1 %s, label %sp2.prep, label %s' % (nx_go, q, miss_exit),
+    ]
+
+    # 5. Cold Phase 2 blocks (inserted right before xblock): prep -> hdr -> hit / latch -> miss
+    p2_prep = Emit(q + 'p2.')
+    p2_cnt0 = '%sp2.cnt0' % q
+    p2_u0   = '%sp2.u0' % q
+    p2_v0   = '%sp2.v0' % q
+    p2_z0   = '%sp2.z0' % q
+    p2_chk  = '%sp2.nchk' % q
+    z_latch_m = re.search(r'\[ (%[\w.]+), ' + re.escape(latch_block) + r' \]', D[zphi])
+    if not z_latch_m:
+        raise ValueError('zphi latch incoming: %s' % D[zphi])
+    p2_prep.lines += [
+        '  %s = phi i32 [ 0, %sp2.from_st ], [ %s, %s ], [ %s, %sp1.exit ]' % (p2_cnt0, q, counter, header, inc[0], q),
+        '  %s = phi float [ %s, %sp2.from_st ], [ %s, %s ], [ %s, %sp1.exit ]' % (p2_u0, inits[uphi], q, uphi, header, nxu[0], q),
+        '  %s = phi float [ %s, %sp2.from_st ], [ %s, %s ], [ %s, %sp1.exit ]' % (p2_v0, inits[vphi], q, vphi, header, nxv[0], q),
+        '  %s = phi float [ %sst.zi, %sp2.from_st ], [ %s, %s ], [ %s, %sp1.exit ]' % (p2_z0, q, q, zphi, header, z_latch_m.group(1), q),
+        '  %s = phi i1 [ true, %sp2.from_st ], [ false, %s ], [ true, %sp1.exit ]' % (p2_chk, q, header, q),
+    ]
+    C0_2, Cd_2 = {}, {}
+    for cb6_row, n in ((45, 'x'), (46, 'y'), (47, 'w')):
+        mr = load_cross_row(p2_prep, 'm' + n, cb6_row)
+        t0 = p2_prep.mad('c0%sa' % n, u0, mr[0], mr[3])
+        t0 = p2_prep.mad('c0%sb' % n, v0, mr[1], t0)
+        C0_2[n] = p2_prep.mad('c0%s' % n, z0, mr[2], t0)
+        td = p2_prep.f('cd%sa' % n, 'fmul', du, mr[0])
+        td = p2_prep.mad('cd%sb' % n, dv, mr[1], td)
+        Cd_2[n] = p2_prep.mad('cd%s' % n, dz, mr[2], td)
+    left2 = p2_prep.sel('left', right, '0.000000e+00', '1.000000e+00')
+    this_off2 = p2_prep.sel('toff', right, '1.000000e+00', '0.000000e+00')
+    # When need_chk is true (came from from_st or p1.exit), verify the entry sample actually lands inside the other eye
+    p2_chk_s = p2_prep.f('chks', 'fadd', s0, p2_prep('chkf', 'uitofp i32 %s to float' % p2_cnt0))
+    p2_ce = Emit(q + 'p2.chk.')
+    _, _, p2_chk_c, _ = emit_other(p2_ce, p2_chk_s, p2_u0, C0_2, Cd_2, ok_var)
+    p2_prep.lines += p2_ce.lines
+    p2_enter = p2_prep('enter', 'select i1 %s, i1 %s, i1 true' % (p2_chk, p2_chk_c))
+    p2_prep.lines.append('  br i1 %s, label %sp2.hdr, label %s' % (p2_enter, q, xblock))
+
+    # Phase 2 loop header (evaluates 4 samples with other-eye crossing + cloned depth test)
+    p2_hdr = Emit(q + 'p2.m.')
+    p2_cnt = '%sp2.cnt' % q
+    p2_u   = '%sp2.u' % q
+    p2_v   = '%sp2.v' % q
+    p2_z   = '%sp2.z' % q
+    p2_hdr.lines += [
+        '  %s = phi i32 [ %s, %sp2.prep ], [ %sp2.inc, %sp2.latch ]' % (p2_cnt, p2_cnt0, q, q, q),
+        '  %s = phi float [ %s, %sp2.prep ], [ %sp2.nxu, %sp2.latch ]' % (p2_u, p2_u0, q, q, q),
+        '  %s = phi float [ %s, %sp2.prep ], [ %sp2.nxv, %sp2.latch ]' % (p2_v, p2_v0, q, q, q),
+        '  %s = phi float [ %s, %sp2.prep ], [ %sp2.nxz, %sp2.latch ]' % (p2_z, p2_z0, q, q, q),
+    ]
+    p2_base = p2_hdr.f('s', 'fadd', s0, p2_hdr('cf', 'uitofp i32 %s to float' % p2_cnt))
+    p2_uk = [p2_u]
+    p2_vk = [p2_v]
+    for k in (1, 2, 3):
+        if k == 1:
+            p2_uk.append(p2_hdr.f('u1', 'fadd', p2_u, du))
+            p2_vk.append(p2_hdr.f('v1', 'fadd', p2_v, dv))
+        else:
+            kf = '%d.000000e+00' % k
+            p2_uk.append(p2_hdr.mad('u%d' % k, du, kf, p2_u))
+            p2_vk.append(p2_hdr.mad('v%d' % k, dv, kf, p2_v))
+    p2_U, p2_V = [], []
+    for k in range(4):
+        gk = Emit(q + 'p2.m%d.' % k)
+        sk = gk.f('s', 'fadd', p2_base, '%d.000000e+00' % k) if k else p2_base
+        ub, vb, ck, _ = emit_other(gk, sk, p2_uk[k], C0_2, Cd_2, ok_var)
+        other_sbs = gk.f('h', 'fmul', gk.f('o', 'fadd', ub, left2), '5.000000e-01')
+        this_sbs  = gk.f('th', 'fmul', gk.f('to', 'fadd', p2_uk[k], this_off2), '5.000000e-01')
+        p2_U.append(gk.sel('U', ck, other_sbs, this_sbs))
+        p2_V.append(gk.sel('V', ck, vb, p2_vk[k]))
+        p2_hdr.lines += gk.lines
+
+    # Clone sample_block body (post-PHI -> br hit_any) with SSA renaming
+    sb_defs = set()
+    for l in sb_orig_lines[:-1]:
+        mdef = re.match(r'  (%[\w.]+) = ', l)
+        if mdef:
+            sb_defs.add(mdef.group(1))
+    sb_sub_map = {zphi: p2_z}
+    for k, (_off, _smp, _cu, _cv, ph_u, _uk, vk_orig) in enumerate(ks_sorted):
+        sb_sub_map[ph_u] = p2_U[k]
+        sb_sub_map[vk_orig] = p2_V[k]
+    for dvar in sb_defs:
+        sb_sub_map[dvar] = q + 'p2.s.' + dvar.lstrip('%')
+
+    def apply_map(text, mp):
+        return re.sub(r'%[\w.]+', lambda m: mp.get(m.group(0), m.group(0)), text)
+
+    for l in sb_orig_lines[:-1]:
+        p2_hdr.lines.append(apply_map(l, sb_sub_map))
+    p2_hit_any = apply_map(sbm.group(1), sb_sub_map)
+    p2_hdr.lines.append('  br i1 %s, label %sp2.hit, label %sp2.latch%s' % (p2_hit_any, q, q, sbm.group(2)))
+
+    # Clone hblock into asym.ssx.p2.hit + compute other-eye hit (hc, hv, hub, hvb) and start UV if needed
+    hb_defs = set()
+    for l in hb_orig_lines:
+        mdef = re.match(r'  (%[\w.]+) = ', l)
+        if mdef:
+            hb_defs.add(mdef.group(1))
+    hb_sub_map = dict(sb_sub_map)
+    hb_sub_map[uphi] = p2_u
+    hb_sub_map[vphi] = p2_v
+    for dvar in hb_defs:
+        hb_sub_map[dvar] = q + 'p2.h.' + dvar.lstrip('%')
+    p2_hit_lines = ['  ' + apply_map(l[2:], hb_sub_map) for l in hb_orig_lines]
+    p2_hidx = hb_sub_map[hidx]
+    p2_hu_self = hb_sub_map[hu]
+    p2_hv_self = hb_sub_map[hv]
+    p2_he = Emit(q + 'p2.hx.')
+    p2_hs = p2_he.f('s', 'fadd', p2_base, p2_hidx)
+    p2_hub, p2_hvb, p2_hc, p2_hval = emit_other(p2_he, p2_hs, p2_hu_self, C0_2, Cd_2, ok_var)
+    if want_start:
+        p2_se = Emit(q + 'p2.st.')
+        p2_sub, p2_svb, _, _ = emit_other(p2_se, s0, inits[uphi], C0_2, Cd_2, ok_var)
+        p2_he.lines += p2_se.lines
+    p2_hit_lines += p2_he.lines + ['  br label %s' % xblock]
+
+    # Phase 2 latch
+    p2_le = Emit(q + 'p2.')
+    p2_le.lines += [
+        '  %sp2.du4 = fmul fast float %s, %s.000000e+00' % (q, du, per),
+        '  %sp2.dv4 = fmul fast float %s, %s.000000e+00' % (q, dv, per),
+        '  %sp2.dz4 = fmul fast float %s, %s.000000e+00' % (q, dz, per),
+        '  %sp2.nxu = fadd fast float %s, %sp2.du4' % (q, p2_u, q),
+        '  %sp2.nxv = fadd fast float %s, %sp2.dv4' % (q, p2_v, q),
+        '  %sp2.nxz = fadd fast float %s, %sp2.dz4' % (q, p2_z, q),
+        '  %sp2.inc = add i32 %s, %s' % (q, p2_cnt, per),
+        '  %sp2.has = icmp ult i32 %sp2.inc, %s' % (q, q, step_limit),
+    ]
+    p2_nu = p2_le.un('nu', 6, p2_le.f('du0', 'fadd', '%sp2.nxu' % q, '-5.000000e-01'))
+    p2_nv = p2_le.un('nv', 6, p2_le.f('dv0', 'fadd', '%sp2.nxv' % q, '-5.000000e-01'))
+    p2_in_self = p2_le.both('inself', p2_le('iu', 'fcmp fast olt float %s, 5.000000e-01' % p2_nu),
+                            p2_le('iv', 'fcmp fast olt float %s, 5.000000e-01' % p2_nv))
+    p2_ne = Emit(q + 'p2.n.')
+    p2_ns = p2_ne.f('s', 'fadd', p2_base, '%d.000000e+00' % int(per))
+    _, _, p2_cn, _ = emit_other(p2_ne, p2_ns, '%sp2.nxu' % q, C0_2, Cd_2, ok_var)
+    p2_le.lines += p2_ne.lines
+    p2_go = p2_le.both('cont', '%sp2.has' % q, p2_le('any', 'or i1 %s, %s' % (p2_in_self, p2_cn)))
+    p2_le.lines += [
+        '  br i1 %s, label %sp2.hdr, label %sp2.miss%s' % (p2_go, q, q, loop_md),
+        '',
+        'asym.ssx.p2.miss:',
+        '  br label %s' % xblock,
+    ]
+
+    p2_blocks = (
+        ['', 'asym.ssx.p2.prep:'] + p2_prep.lines +
+        ['', 'asym.ssx.p2.hdr:'] + p2_hdr.lines +
+        ['', 'asym.ssx.p2.hit:'] + p2_hit_lines +
+        ['', 'asym.ssx.p2.latch:'] + p2_le.lines
+    )
+
+    # Apply edits to `lines` from bottom to top so earlier line indices stay valid!
+    # A. xblock existing PHIs: rename pm_block -> asym.ssx.st.chk and append p2.hit / p2.prep / p2.miss
     xl = label_line(xblock) + 1
-    preds = [x for x in xpreds]
-    phis = []
-    for name, val, zero, ty in (('hc', hc, 'false', 'i1'), ('hv', hval, 'false', 'i1'), ('hu', hub, '0.000000e+00', 'float'), ('hb', hvb, '0.000000e+00', 'float')):
-        inc_ = ', '.join('[ %s, %s ]' % (val if pr == hblock else zero, pr) for pr in preds)
-        phis.append('  %sx.%s = phi %s %s' % (q, name, ty, inc_))
-    lines[xl:xl] = phis
+    xphi_end = xl
+    while ' = phi ' in lines[xphi_end]:
+        xphi_end += 1
+    hit_phi_var = xm.group(1)
+    for i in range(xl, xphi_end):
+        l = lines[i].replace(', %s ]' % pm_block, ', %sst.chk ]' % q)
+        var = re.match(r'  (%[\w.]+) = phi ', l).group(1)
+        m_miss = re.search(r'\[ ([^,]+), %s \]' % re.escape(miss_exit), l)
+        miss_val = m_miss.group(1)
+        if var == hit_phi_var:
+            p2_val = 'true'
+        elif var == eu:
+            p2_val = p2_hu_self
+        elif var == ev:
+            p2_val = p2_hv_self
+        else:
+            raise ValueError('unexpected xblock phi %s: %s' % (var, l))
+        lines[i] = l + ', [ %s, %sp2.hit ], [ %s, %sp2.prep ], [ %s, %sp2.miss ]' % (p2_val, q, miss_val, q, miss_val, q)
+
+    all_xpreds = [('%sst.chk' % q if pr == pm_block else pr) for pr in xpreds] + ['%sp2.hit' % q, '%sp2.prep' % q, '%sp2.miss' % q]
     X = q + 'x.'
-    xt = xl
-    while not lines[xt].startswith('  br '):
-        xt += 1
+    new_xphis = []
+    phi_specs = [
+        ('p2hit', 'i1',    {'%sp2.hit' % q: 'true'}, 'false'),
+        ('hc',    'i1',    {'%sp2.hit' % q: p2_hc},  'false'),
+        ('hv',    'i1',    {'%sp2.hit' % q: p2_hval}, 'false'),
+        ('hu',    'float', {'%sp2.hit' % q: p2_hub}, '0.000000e+00'),
+        ('hb',    'float', {'%sp2.hit' % q: p2_hvb}, '0.000000e+00'),
+        ('hz',    'float', {hblock: '%sp1.hz' % q},  '0.000000e+00'),
+    ]
+    if want_start:
+        phi_specs += [
+            ('su', 'float', {'%sp2.hit' % q: p2_sub}, inits[uphi]),
+            ('sv', 'float', {'%sp2.hit' % q: p2_svb}, inits[vphi]),
+        ]
+    for name, ty, ov_map, default_v in phi_specs:
+        inc_ = ', '.join('[ %s, %s ]' % (ov_map.get(pr, default_v), pr) for pr in all_xpreds)
+        new_xphis.append('  %s%s = phi %s %s' % (X, name, ty, inc_))
+
+    # Insert select effu/effv (and effsu/effsv) before xblock's branch, and insert new_xphis at xl
     pe = Emit(X)
     effu = pe.sel('u', X + 'hc', X + 'hu', eu)
     effv = pe.sel('v', X + 'hc', X + 'hb', ev)
-    lo0 = xt + 1
-    hi0 = label_line(after_label)
-    want_start = bool(uses(inits[uphi], lo0, hi0) or uses(inits[vphi], lo0, hi0))
     if want_start:
-        effsu = pe.sel('su', X + 'hc', ubs, inits[uphi])
-        effsv = pe.sel('sv', X + 'hc', vbs, inits[vphi])
+        effsu = pe.sel('esu', X + 'hc', X + 'su', inits[uphi])
+        effsv = pe.sel('esv', X + 'hc', X + 'sv', inits[vphi])
     lines[xt:xt] = pe.lines
-    lo = xt + len(pe.lines) + 1
+    lines[xl:xl] = new_xphis
+    # Insert Cold Phase 2 blocks right before xblock label
+    xblock_lbl_i = label_line(xblock)
+    lines[xblock_lbl_i:xblock_lbl_i] = p2_blocks
+    # B. Phase 1 latch branch -> asym.ssx.p1.exit + append p1_exit_block right after latch
+    lines[latch_line] = '  br i1 %s, label %s, label %sp1.exit%s' % (nxt, header, q, loop_md)
+    lines[latch_line + 1:latch_line + 1] = p1_exit_block
+    # C. Phase 1 hblock: insert p1.hz right before `br label <xblock>`
+    lines[hb_end:hb_end] = [p1_hz_line]
+    # D. Update PHIs between `last_coord` and `latch_line` that came from `header` -> `%asym.ssx.p1.cont`
+    for i in range(last_coord + 1, latch_line):
+        if ' = phi ' in lines[i]:
+            lines[i] = lines[i].replace(', %s ]' % header, ', %sp1.cont ]' % q)
+    # E. Split Phase 1 header right after `last_coord`
+    lines[last_coord + 1:last_coord + 1] = hdr_split
+    # F. Replace pm_block entry branch with lightweight check
+    lines[pt:pt + 1] = pm_patch
+
+    # Recompute post-hit range [lo, hi)
+    xt_new = label_line(xblock) + 1
+    while not lines[xt_new].startswith('  br '):
+        xt_new += 1
+    lo = xt_new + 1
     hi = label_line(after_label)
     rewrites = [(eu, effu), (ev, effv)] + ([(inits[uphi], effsu), (inits[vphi], effsv)] if want_start else [])
     for old, new in rewrites:
@@ -1363,8 +1609,6 @@ def stereo_cross(ir):
     if flips != expected_flips:
         raise ValueError('post-hit eye halves: %d (expected %d)' % (flips, expected_flips))
     # 2.51's post-hit scene-colour half-frame UV clamp uses b6[40].w arithmetically ((k - 1)*0.5 + eps .. k*0.5 - eps)
-    # without an `icmp eq ..., 2`. Flip k between 1 (left) and 2 (right) when crossed (keep 0 = mono unchanged) so
-    # crossed hits clamp inside the other eye's half instead of pinning to this eye's inner border (u = 0.5 +/- eps).
     D = dict(re.findall(r'(?m)^  (%[\w.]+) = (.*)$', '\n'.join(lines)))
     clamps = 0
     for r in cbrow(b6, 40, 'i32'):
@@ -1390,8 +1634,10 @@ def stereo_cross(ir):
     expected_clamps = 0 if is_classifier else 1
     if clamps != expected_clamps:
         raise ValueError('post-hit clamp eye halves: %d (expected %d)' % (clamps, expected_clamps))
-    # the edge fade: min(sat(bias - scale |u - 0.5|), same v) of the hit, the better of it and the other eye's
-    # (traces use 10 - 20 |u - 0.5|; tile classifiers use 50 - 100 |u - 0.5|)
+    # Lazy post-hit edge fade: vis = max(fm, fo)
+    #   - If p2hit: reuse (hc, hv, hu, hb) already computed in Phase 2.
+    #   - Else if fm < 1.0 && ok: project the single Phase-1 hit point (eu, ev, hz) into the other eye.
+    #   - Else (~85% of all hits!): fm == 1.0 (or !ok), so vis = fm with ZERO cb12 loads and ZERO fdiv!
     D = dict(re.findall(r'(?m)^  (%[\w.]+) = (.*)$', '\n'.join(lines)))
     scale, bias = ('1.000000e+02', '5.000000e+01') if is_classifier else ('2.000000e+01', '1.000000e+01')
 
@@ -1401,26 +1647,84 @@ def stereo_cross(ir):
         c = next(k for k, v in D.items() if v == 'fmul fast float %s, %s' % (b, scale))
         d = next(k for k, v in D.items() if v == 'fsub fast float %s, %s' % (bias, c))
         return next(k for k, v in D.items() if re.fullmatch(r'call float @dx\.op\.unary\.f32\(i32 7, float %s\).*' % re.escape(d), v))
+
     fu, fv = chain(effu), chain(effv)
     fm = [k for k, v in D.items() if re.fullmatch(r'call float @dx\.op\.binary\.f32\(i32 36, float %s, float %s\).*' % (re.escape(fu), re.escape(fv)), v)]
     if len(fm) != 1:
         raise ValueError('hit edge fade')
     fm = fm[0]
-    fe = Emit(X + 'e.')
-    fades = []
-    for ax, (a, b) in enumerate(((eu, X + 'hu'), (ev, X + 'hb'))):
-        o = fe.sel('o%d' % ax, X + 'hc', a, b)
-        t = fe.un('a%d' % ax, 6, fe.f('d%d' % ax, 'fadd', o, '-5.000000e-01'))
-        fades.append(fe.un('s%d' % ax, 7, fe.f('f%d' % ax, 'fsub', bias, fe.f('m%d' % ax, 'fmul', t, scale))))
-    fo = fe.sel('ov', X + 'hv', fe.bin('om', 36, fades[0], fades[1]), '0.000000e+00')
-    vis = fe.bin('vis', 35, fm, fo)
     fl = line_of(fm)
+    fblock = block_of(fl)
     use = uses(fm, fl + 1, hi)
     if len(use) != 1:
         raise ValueError('hit edge fade used %d times' % len(use))
-    sub(use[0], fm, vis)
-    lines[fl + 1:fl + 1] = fe.lines
-    return '\n'.join(lines), 1
+
+    # Branch 1: p2hit -> reuse X.hc / X.hv / X.hu / X.hb
+    fe2 = Emit(X + 'e2.')
+    fades2 = []
+    for ax, (a, b) in enumerate(((eu, X + 'hu'), (ev, X + 'hb'))):
+        o = fe2.sel('o%d' % ax, X + 'hc', a, b)
+        t = fe2.un('a%d' % ax, 6, fe2.f('d%d' % ax, 'fadd', o, '-5.000000e-01'))
+        fades2.append(fe2.un('s%d' % ax, 7, fe2.f('f%d' % ax, 'fsub', bias, fe2.f('m%d' % ax, 'fmul', t, scale))))
+    fo2 = fe2.sel('ov', X + 'hv', fe2.bin('om', 36, fades2[0], fades2[1]), '0.000000e+00')
+    vis2 = fe2.bin('vis', 35, fm, fo2)
+
+    # Branch 2: !p2hit && fu < 1.0 && inner_half && ok -> project single hit point (eu, ev, X.hz) to other eye via cb6[45..47]
+    fe1 = Emit(X + 'e1.')
+    ch = {}
+    for cb6_row, n in ((45, 'x'), (46, 'y'), (47, 'w')):
+        mr = load_cross_row(fe1, 'm' + n, cb6_row)
+        t = fe1.mad('c%sa' % n, eu, mr[0], mr[3])
+        t = fe1.mad('c%sb' % n, ev, mr[1], t)
+        ch[n] = fe1.mad('c%s' % n, X + 'hz', mr[2], t)
+    chx, chy, chw = ch['x'], ch['y'], ch['w']
+    rw1 = fe1.f('rw', 'fdiv', '1.000000e+00', chw)
+    ub1 = fe1.mad('ub', fe1.f('nx', 'fmul', chx, rw1), '5.000000e-01', '5.000000e-01')
+    vb1 = fe1.mad('vb', fe1.f('ny', 'fmul', chy, rw1), '-5.000000e-01', '5.000000e-01')
+    wp1 = fe1('wp', 'fcmp fast ogt float %s, 0.000000e+00' % chw)
+    fades1 = []
+    for ax, cval in enumerate((ub1, vb1)):
+        t = fe1.un('a%d' % ax, 6, fe1.f('d%d' % ax, 'fadd', cval, '-5.000000e-01'))
+        fades1.append(fe1.un('s%d' % ax, 7, fe1.f('f%d' % ax, 'fsub', bias, fe1.f('m%d' % ax, 'fmul', t, scale))))
+    fo1 = fe1.sel('ov', wp1, fe1.bin('om', 36, fades1[0], fades1[1]), '0.000000e+00')
+    vis1 = fe1.bin('vis', 35, fm, fo1)
+
+    vis_final = X + 'e.vis'
+    # Only the inner horizontal fade strip (fu < 1.0 && inner_half) can ever have fo > fm:
+    # vertical FOV matches between eyes (fv_other == fv), and outer-edge hits shift further off-screen in the other eye.
+    ef_blocks = [
+        '  %sef.fult = fcmp fast olt float %s, 1.000000e+00' % (q, fu),
+        '  %sef.lt5 = fcmp fast olt float %s, 5.000000e-01' % (q, eu),
+        '  %sef.gt5 = fcmp fast ogt float %s, 5.000000e-01' % (q, eu),
+        '  %sef.in = select i1 %s, i1 %sef.lt5, i1 %sef.gt5' % (q, right, q, q),
+        '  %sef.c0 = and i1 %sef.fult, %sef.in' % (q, q, q),
+        '  %sef.need1 = and i1 %sef.c0, %s' % (q, q, ok_var),
+        '  br i1 %sp2hit, label %sef.p2, label %sef.chk1' % (X, q, q),
+        '',
+        'asym.ssx.ef.p2:',
+    ] + fe2.lines + [
+        '  br label %sef.done' % q,
+        '',
+        'asym.ssx.ef.chk1:',
+        '  br i1 %sef.need1, label %sef.p1, label %sef.done' % (q, q, q),
+        '',
+        'asym.ssx.ef.p1:',
+    ] + fe1.lines + [
+        '  br label %sef.done' % q,
+        '',
+        'asym.ssx.ef.done:',
+        '  %s = phi float [ %s, %sef.p2 ], [ %s, %sef.p1 ], [ %s, %sef.chk1 ]' % (vis_final, vis2, q, vis1, q, fm, q),
+    ]
+    sub(use[0], fm, vis_final)
+    lines[fl + 1:fl + 1] = ef_blocks
+    # Update any PHI in after_label whose predecessor was fblock -> %asym.ssx.ef.done
+    al = label_line(after_label) + 1
+    while al < len(lines) and ' = phi ' in lines[al]:
+        lines[al] = lines[al].replace(', %s ]' % fblock, ', %sef.done ]' % q)
+        al += 1
+
+    # Grow cb6 metadata to 768 bytes (3x256B page) for CPU-precomputed cross-eye 3x4 matrix M in cb6[45..47].
+    return grow_b6_to(add_declarations('\n'.join(lines)), 768), 1
 
 
 def build(original, key=None, merge=True):

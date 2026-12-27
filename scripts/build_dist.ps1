@@ -125,7 +125,7 @@ foreach ($hash in @('22bbb7b4da6f81fa', '3d42f3c938ca8f68', '87e898b12dbb807a', 
 # The screen-space and planar reflection twins, same reason: without them reflections are traced from the
 # wrong points. One per SSR quality's trace (tools/asym_tests/asym_ssr_shaders.py); the traces and the clear of
 # the tiles without coarse hits (c36da...) also merge the two eyes' reflections (Render/SsrWideMerge.cpp).
-foreach ($hash in @('295be0a35f1c0e1e', '4a9d608e972b9bcc', '506cb7760c1bbf74', '5d31858a190266e7', '6400b9e5d8660cec', '7fd5afac782514d0', 'c754b6136a31c3cf', 'cb4bd9bfac1b636f', 'cd8a499553e5dc2c', 'e634d60535043aa0')) {
+foreach ($hash in @('203f1fde9d1ad2ce', '295be0a35f1c0e1e', '4a9d608e972b9bcc', '506cb7760c1bbf74', '5d31858a190266e7', '6400b9e5d8660cec', '7fd5afac782514d0', 'c754b6136a31c3cf', 'cb4bd9bfac1b636f', 'cd8a499553e5dc2c', 'e634d60535043aa0', 'ef84745fb84d82d8', 'efea7f7b447671de')) {
     Add-File (Need (Join-Path $RepoRoot "src\Shaders\asym_ssr\$hash.dxil") "SSR shift twin $hash") "red4ext\plugins\cyberpunkvrport\shaders\asym_ssr\$hash.dxil"
 }
 # The shadow-mask twin: merges the two eyes' sun contact shadows as one wide display (Render/SsrWideMerge.cpp).
@@ -135,11 +135,11 @@ Add-File (Need (Join-Path $RepoRoot "src\Shaders\asym_shadow\7d99fd84941ff6af.dx
 Get-ChildItem (Join-Path $RepoRoot "src\Shaders\view_dir") -Filter *.dxil | ForEach-Object { Add-File $_.FullName "red4ext\plugins\cyberpunkvrport\shaders\view_dir\$($_.Name)" }
 # The cone-AO twins: without them the occlusion in corners differs between the eyes; the traces also merge the
 # two eyes' AO at their inner edges (Render/SsrWideMerge.cpp, kConeAo).
-foreach ($hash in @('3f10801f9e10a7be', '518f4a6989d69d48', '5db38c7dc720cd09', 'bd244a4f6c553a6d')) {
-    Add-File (Need (Join-Path $RepoRoot "src\Shaders\asym_ao\$hash.dxil") "cone-AO shift twin $hash") "red4ext\plugins\cyberpunkvrport\shaders\asym_ao\$hash.dxil"
+foreach ($hash in @('3f10801f9e10a7be', '4cbc6266f5be1663', '518f4a6989d69d48', '5db38c7dc720cd09', '65e542c0719b464d', 'bd244a4f6c553a6d', 'da72759849b8e1b9')) {
+    Add-File (Need (Join-Path $RepoRoot "src\Shaders\asym_ao\$hash.dxil") "cone-AO twin $hash") "red4ext\plugins\cyberpunkvrport\shaders\asym_ao\$hash.dxil"
 }
 # Engine-stereo SSR / cone-AO twins without the wide merge (bound in place of asym_ssr / asym_ao under engine stereo).
-foreach ($set in @(@('asym_ssr_es', 7), @('asym_ao_es', 3))) {
+foreach ($set in @(@('asym_ssr_es', 9), @('asym_ssr_es_fov', 8), @('asym_ao_es', 3), @('asym_ao_es_fov', 3))) {
     $dir = $set[0]; $min = $set[1]
     $twins = @(Get-ChildItem -LiteralPath (Need (Join-Path $RepoRoot "src\Shaders\$dir") "engine-stereo $dir twins") -Filter *.dxil)
     if ($twins.Count -lt $min) { throw "engine-stereo $dir twins: $($twins.Count) of $min in src\Shaders\$dir" }
@@ -150,7 +150,7 @@ foreach ($set in @(@('asym_ssr_es', 7), @('asym_ao_es', 3))) {
 # Engine-stereo side-by-side hidden-area twins (HAM2, tools/hidden_area_tests/ham_es_shaders.py).
 $hamEsDir = Need (Join-Path $RepoRoot "src\Shaders\hidden_area_es") "engine-stereo hidden-area twins"
 $hamEsTwins = @(Get-ChildItem -LiteralPath $hamEsDir -Recurse -File -Filter *.dxil)
-if ($hamEsTwins.Count -lt 116) { throw "engine-stereo hidden-area twins: $($hamEsTwins.Count) of 116 in src\Shaders\hidden_area_es" }
+if ($hamEsTwins.Count -lt 215) { throw "engine-stereo hidden-area twins: $($hamEsTwins.Count) of 215 in src\Shaders\hidden_area_es" }
 foreach ($twin in $hamEsTwins) {
     Add-File $twin.FullName ("red4ext\plugins\cyberpunkvrport\shaders\hidden_area_es\" + $twin.FullName.Substring($hamEsDir.Length + 1))
 }
@@ -207,10 +207,14 @@ if ($eyeTwins.Count -lt 75) { throw "engine-stereo eye twins: $($eyeTwins.Count)
 foreach ($twin in $eyeTwins) {
     Add-File $twin.FullName "red4ext\plugins\cyberpunkvrport\shaders\stereo_eye\$($twin.Name)"
 }
-# First stereo bloom downsample; enabled separately from the other stereo patches.
-Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_bloom\83848f96b80814d5.dxil") "stereo bloom prefilter") "red4ext\plugins\cyberpunkvrport\shaders\stereo_bloom\83848f96b80814d5.dxil"
-# DPL particle lighting: either-eye visibility + eye-facing mode-0 geometry (stage 1 & 3) and near-plane clamp fix (stage 5).
-foreach ($name in @("106f7eabf46d2ee7.dxil", "e70958d5e5562506.dxil", "f6683cdf6641e03e.dxil")) {
+# Stereo bloom & tonemapping twins (tools/asym_tests/bloom_tonemap_opt.py); enabled via CyberpunkVR_StereoBloomPatch.
+$bloomTwins = @(Get-ChildItem -LiteralPath (Need (Join-Path $RepoRoot "src\Shaders\stereo_bloom") "stereo bloom & tonemapping twins") -Filter *.dxil)
+if ($bloomTwins.Count -lt 15) { throw "stereo bloom & tonemapping twins: $($bloomTwins.Count) of 15 in src\Shaders\stereo_bloom" }
+foreach ($twin in $bloomTwins) {
+    Add-File $twin.FullName "red4ext\plugins\cyberpunkvrport\shaders\stereo_bloom\$($twin.Name)"
+}
+# DPL particle lighting: either-eye visibility + eye-facing mode-0 geometry (stage 1 & 3), 128x128 clear (stage 4), and optimized lighting (stage 5).
+foreach ($name in @("106f7eabf46d2ee7.dxil", "e70958d5e5562506.dxil", "59fd6d656dc8f302.dxil", "f6683cdf6641e03e.dxil")) {
     Add-File (Need (Join-Path $RepoRoot "src\Shaders\stereo_particle_lighting\$name") "DPL particle-lighting twin $name") "red4ext\plugins\cyberpunkvrport\shaders\stereo_particle_lighting\$name"
 }
 # Clustered-light bounds agree with the per-eye projection used by their planes.

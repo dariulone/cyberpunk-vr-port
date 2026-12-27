@@ -258,7 +258,7 @@ const GIT: &str = "$(git -C $RepoRoot rev-parse --short HEAD 2>$null)";
 const DATE: &str = "$(Get-Date -Format \"yyyy-MM-dd\")";
 
 fn dist(args: &[String]) -> R<()> {
-    let mut version = "0.3.2".to_string();
+    let mut version = "0.3.3".to_string();
     let mut build_dir = release::DEFAULT_BUILD_DIR.to_string();
     let (mut zip, mut force) = (false, false);
     let mut it = args.iter();
@@ -355,7 +355,7 @@ fn dist(args: &[String]) -> R<()> {
         (
             "asym_ssr",
             "asym_ssr",
-            &["295be0a35f1c0e1e", "4a9d608e972b9bcc", "506cb7760c1bbf74", "5d31858a190266e7", "6400b9e5d8660cec", "7fd5afac782514d0", "c754b6136a31c3cf", "cb4bd9bfac1b636f", "cd8a499553e5dc2c", "e634d60535043aa0", "ef84745fb84d82d8", "efea7f7b447671de"],
+            &["203f1fde9d1ad2ce", "295be0a35f1c0e1e", "4a9d608e972b9bcc", "506cb7760c1bbf74", "5d31858a190266e7", "6400b9e5d8660cec", "7fd5afac782514d0", "c754b6136a31c3cf", "cb4bd9bfac1b636f", "cd8a499553e5dc2c", "e634d60535043aa0", "ef84745fb84d82d8", "efea7f7b447671de"],
         ),
         ("asym_shadow", "asym_shadow", &["7d99fd84941ff6af"]),
     ];
@@ -368,8 +368,16 @@ fn dist(args: &[String]) -> R<()> {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\view_dir\\{name}"))?;
     }
-    for h in ["3f10801f9e10a7be", "518f4a6989d69d48", "5db38c7dc720cd09", "bd244a4f6c553a6d"] {
-        p.add(&need(shaders.join("asym_ao").join(format!("{h}.dxil")), &format!("cone-AO shift twin {h}"))?, &format!("{plugin}\\shaders\\asym_ao\\{h}.dxil"))?;
+    for h in [
+        "3f10801f9e10a7be",
+        "4cbc6266f5be1663",
+        "518f4a6989d69d48",
+        "5db38c7dc720cd09",
+        "65e542c0719b464d",
+        "bd244a4f6c553a6d",
+        "da72759849b8e1b9",
+    ] {
+        p.add(&need(shaders.join("asym_ao").join(format!("{h}.dxil")), &format!("cone-AO twin {h}"))?, &format!("{plugin}\\shaders\\asym_ao\\{h}.dxil"))?;
     }
     let counted = |dir: &str, at_least: usize, what: &str| -> R<Vec<PathBuf>> {
         let d = need(shaders.join(dir), what)?;
@@ -379,18 +387,26 @@ fn dist(args: &[String]) -> R<()> {
         }
         Ok(v)
     };
-    for f in counted("asym_ssr_es", 8, "engine-stereo SSR twins without wide merge")? {
+    for f in counted("asym_ssr_es", 9, "engine-stereo SSR twins without wide merge")? {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\asym_ssr_es\\{name}"))?;
+    }
+    for f in counted("asym_ssr_es_fov", 8, "foveated engine-stereo SSR twins")? {
+        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        p.add(&f, &format!("{plugin}\\shaders\\asym_ssr_es_fov\\{name}"))?;
     }
     for f in counted("asym_ao_es", 3, "engine-stereo cone-AO twins without wide merge")? {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\asym_ao_es\\{name}"))?;
     }
+    for f in counted("asym_ao_es_fov", 3, "foveated engine-stereo cone-AO twins")? {
+        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        p.add(&f, &format!("{plugin}\\shaders\\asym_ao_es_fov\\{name}"))?;
+    }
     let ham_es_rel = format!("{plugin}\\shaders\\hidden_area_es");
     let ham_es_files = p.tree(&need(shaders.join("hidden_area_es"), "engine-stereo hidden-area twins")?, &ham_es_rel)?;
-    if ham_es_files < 117 {
-        return Err(format!("engine-stereo hidden-area twins: {ham_es_files} of 117 in src\\Shaders\\hidden_area_es"));
+    if ham_es_files < 215 {
+        return Err(format!("engine-stereo hidden-area twins: {ham_es_files} of 215 in src\\Shaders\\hidden_area_es"));
     }
     p.folder(&ham_es_rel, ham_es_files);
     for f in counted("asym_particles", 106, "particle-facing twins")? {
@@ -404,6 +420,10 @@ fn dist(args: &[String]) -> R<()> {
     for f in dxil_in(&need(shaders.join("stereo_light_merge"), "merged tiled-light twins")?)? {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_light_merge\\{name}"))?;
+    }
+    for f in dxil_in(&need(shaders.join("stereo_light_merge_fov"), "foveated merged tiled-light twins")?)? {
+        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        p.add(&f, &format!("{plugin}\\shaders\\stereo_light_merge_fov\\{name}"))?;
     }
     // the DirectX shader compiler single-pass stereo rewrites the engine's shaders with, from the Windows SDK
     let dxc = PathBuf::from("C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64");
@@ -427,10 +447,14 @@ fn dist(args: &[String]) -> R<()> {
         let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         p.add(&f, &format!("{plugin}\\shaders\\stereo_eye\\{name}"))?;
     }
+    for f in counted("stereo_bloom", 15, "stereo bloom and tonemapping twins")? {
+        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        p.add(&f, &format!("{plugin}\\shaders\\stereo_bloom\\{name}"))?;
+    }
     for (dir, h, what) in [
-        ("stereo_bloom", "83848f96b80814d5", "stereo bloom prefilter"),
         ("stereo_particle_lighting", "106f7eabf46d2ee7", "DPL stage 1 allocator twin"),
         ("stereo_particle_lighting", "e70958d5e5562506", "DPL stage 3 tile-builder twin"),
+        ("stereo_particle_lighting", "59fd6d656dc8f302", "DPL stage 4 clear-texture twin"),
         ("stereo_particle_lighting", "f6683cdf6641e03e", "DPL stage 5 lighting twin"),
         ("stereo_light_cull", "37851ec24d58e673", "stereo light-culling twin"),
         ("stereo_distant_light", "b1b3bbb47d9d5778", "stereo distant-light culler"),

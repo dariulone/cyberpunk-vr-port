@@ -77,10 +77,11 @@ pub unsafe extern "C" fn VRIK_BuildViewHandTarget(
 pub unsafe extern "C" fn VRIK_SyncShadowUpper(boneBuf: *mut u8, preserveLowerBody: bool) {
     let count = VRIK_FKCount().min(MAXB);
     VRIK_ComputeFK(boneBuf, count);
+    let mut updated = super::sword_pair::apply_support(boneBuf, count);
     if !preserveLowerBody && super::climb_traversal::apply_feet(boneBuf, count) {
-        VRIK_ComputeFK(boneBuf, count);
+        updated = true;
     }
-    if super::sword_pair::apply_support(boneBuf, count) {
+    if updated {
         VRIK_ComputeFK(boneBuf, count);
     }
     for bone in 0..count {

@@ -1397,32 +1397,48 @@ pub fn mask_native(channel: u32) -> bool {
 ///
 /// # Safety
 /// `device` and `queue` are live or null.
-#[no_mangle]
-pub unsafe extern "C" fn cvr_hud_panel_capture(
-    device: *mut c_void,
-    queue: *mut c_void,
-    channel: u32,
-    style: *const [f32; 3],
-) {
-    let Some(p) = pipeline(channel) else { return };
-    let (Some(device), Some(queue)) = (
-        ID3D12Device::from_raw_borrowed(&device),
-        ID3D12CommandQueue::from_raw_borrowed(&queue),
-    ) else {
+struct RecordedCapture {
+    cmd: ID3D12CommandList,
+    fence: ID3D12Fence,
+    fence_value: u64,
+    profile: Option<Arc<stage_profile::Batch>>,
+}
+
+/// Submit one or more recorded HUD channel captures in a single `ExecuteCommandLists` call on `queue`,
+/// preserving strict sequential execution order on the shared `Scratch` textures while collapsing
+/// multiple active channels into one WDDM kernel submit.
+unsafe fn submit_recorded(queue: &ID3D12CommandQueue, recorded: &[RecordedCapture]) {
+    if recorded.is_empty() {
         return;
-    };
-    // The slots' blit pipelines, shared by every slot of every channel, made at the first call (the boot's frames): built
-    // at a channel's first show they froze that frame for ~50 ms.
-    static WARMED: AtomicBool = AtomicBool::new(false);
-    if !WARMED.swap(true, AcqRel) {
-        crate::color_blit::prewarm(device, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
     }
-    maybe_poll_vram(device);
-    let policy = current_vram_policy();
-    let now_ms = now();
+    let mut cmds: [Option<ID3D12CommandList>; CHANNELS] = Default::default();
+    let count = recorded.len().min(CHANNELS);
+    for i in 0..count {
+        cmds[i] = Some(recorded[i].cmd.clone());
+    }
+    // SAFETY: valid live queue and closed direct command lists.
+    unsafe { queue.ExecuteCommandLists(&cmds[..count]) };
+    for rec in &recorded[..count] {
+        // SAFETY: valid live queue and per-channel fence.
+        if unsafe { queue.Signal(&rec.fence, rec.fence_value) }.is_ok() {
+            if let Some(b) = rec.profile.as_ref() {
+                stage_profile::submitted(b, queue, &rec.fence, rec.fence_value);
+            }
+        }
+    }
+}
+
+unsafe fn record_channel(
+    device: &ID3D12Device,
+    channel: u32,
+    style: [f32; 3],
+    policy: &VramPolicy,
+    now_ms: u64,
+) -> Option<RecordedCapture> {
+    let p = pipeline(channel)?;
     let source = p.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut retire_out: Vec<RetiredItem> = Vec::new();
-    {
+    let result = {
         let mut guard = p.render.lock().unwrap_or_else(|e| e.into_inner());
         let r = &mut *guard;
         // Retire GPU-completed transient bindings (source leases, scratch ref, constants) before any early return.
@@ -1455,390 +1471,446 @@ pub unsafe extern "C" fn cvr_hud_panel_capture(
                 loot_visible: s.loot_visible,
                 ..Default::default()
             }));
-            release_idle(r, p, channel, &policy, now_ms, &mut retire_out);
-            drop(guard);
-            retire_items(retire_out);
-            return;
-        }
-        let Some(source) =
+            release_idle(r, p, channel, policy, now_ms, &mut retire_out);
+            None
+        } else if let Some(source) =
             source.filter(|s| !s.sprites.is_empty() && now_ms.wrapping_sub(s.stamp) <= 300)
-        else {
-            r.latest = None;
-            release_idle(r, p, channel, &policy, now_ms, &mut retire_out);
-            drop(guard);
-            retire_items(retire_out);
-            return;
-        };
-        r.last_content = now_ms;
-        if r.fence.is_none() {
-            match device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) {
-                Ok(f) => r.fence = Some(f),
-                Err(_) => {
-                    drop(guard);
-                    retire_items(retire_out);
-                    return;
-                }
-            }
-            r.device_owner = Some(device.clone());
-        }
-        if r.device_owner.as_ref().map(|d| d.as_raw()) != Some(device.as_raw()) {
-            cvr_hud_panel_drop_consumer(channel);
-            drop(guard);
-            retire_items(retire_out);
-            return;
-        }
-        let Some(fence) = r.fence.clone() else {
-            drop(guard);
-            retire_items(retire_out);
-            return;
-        };
-        let completed = fence.GetCompletedValue();
-        let style = style.as_ref().copied().unwrap_or([1.0; 3]);
-        let high_priority = channel == 0 || channel == VEHICLE_MINIMAP;
-        let desired_active = policy.target_active_slots(channel);
-
-        // Pass 1: Harvest any finished background canvas jobs on free slots.
-        for slot in r.slots.iter_mut() {
-            let is_free = slot.fence_value <= completed
-                && slot
-                    .frame
-                    .as_ref()
-                    .is_none_or(|f| Arc::strong_count(f) == 1);
-            if !is_free {
-                continue;
-            }
-            if let Some(false) =
-                harvest_slot_canvas(slot, device, source.width, source.height, &mut retire_out)
-            {
-                cvr_hud_panel_drop_consumer(channel);
-                drop(guard);
-                retire_items(retire_out);
-                return;
-            }
-        }
-        p.has_ready_slot.store(count_ready_slots(r) > 0, Release);
-
-        // Acquire the shared Scratch (`raw + blur + blur_temp + rtv`) for this size.
-        let scratch = match acquire_scratch(device, source.width, source.height, &mut retire_out) {
-            ScratchInit::Ready(sc) => sc,
-            ScratchInit::Pending => {
-                // Pipeline slot 0's Canvas right behind Scratch on the serialized worker so both are ready together.
-                let has_any_ready = r
-                    .slots
-                    .iter()
-                    .any(|s| slot_canvas_matches(s, source.width, source.height));
-                let has_pending = r.slots.iter().any(|s| s.pending.is_some());
-                if !has_any_ready && !has_pending {
-                    if let Some(free_slot) = r.slots.iter_mut().find(|s| {
-                        s.fence_value <= completed
-                            && s.frame.as_ref().is_none_or(|f| Arc::strong_count(f) == 1)
-                    }) {
-                        let _ = kick_slot_canvas(
-                            free_slot,
-                            device,
-                            source.width,
-                            source.height,
-                            high_priority,
-                            &mut retire_out,
-                        );
+        {
+            r.last_content = now_ms;
+            if r.fence.is_none() {
+                match device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) {
+                    Ok(f) => r.fence = Some(f),
+                    Err(_) => {
+                        drop(guard);
+                        retire_items(retire_out);
+                        return None;
                     }
                 }
-                CyberpunkVR_HudPendingSkips.fetch_add(1, Relaxed);
-                drop(guard);
-                retire_items(retire_out);
-                return;
+                r.device_owner = Some(device.clone());
             }
-            ScratchInit::Failed => {
+            if r.device_owner.as_ref().map(|d| d.as_raw()) != Some(device.as_raw()) {
                 cvr_hud_panel_drop_consumer(channel);
                 drop(guard);
                 retire_items(retire_out);
-                return;
+                return None;
             }
-        };
+            let Some(fence) = r.fence.clone() else {
+                drop(guard);
+                retire_items(retire_out);
+                return None;
+            };
+            let completed = fence.GetCompletedValue();
+            let high_priority = channel == 0 || channel == VEHICLE_MINIMAP;
+            let desired_active = policy.target_active_slots(channel);
 
-        // Pass 2: Pick an already-ready free slot of matching size.
-        let mut chosen_idx: Option<usize> = None;
-        let mut ready_matching = 0usize;
-        let mut pending_matching = 0usize;
-        let mut first_unready_free: Option<usize> = None;
-        for (idx, slot) in r.slots.iter().enumerate() {
-            let matches = slot_canvas_matches(slot, source.width, source.height);
-            if matches {
-                ready_matching += 1;
-            }
-            if slot
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.width == source.width && p.height == source.height)
-            {
-                pending_matching += 1;
-            }
-            let is_free = slot.fence_value <= completed
-                && slot
-                    .frame
-                    .as_ref()
-                    .is_none_or(|f| Arc::strong_count(f) == 1);
-            if is_free {
-                if matches && chosen_idx.is_none() {
-                    chosen_idx = Some(idx);
-                } else if !matches && first_unready_free.is_none() {
-                    first_unready_free = Some(idx);
+            // Pass 1: Harvest any finished background canvas jobs on free slots.
+            for slot in r.slots.iter_mut() {
+                let is_free = slot.fence_value <= completed
+                    && slot
+                        .frame
+                        .as_ref()
+                        .is_none_or(|f| Arc::strong_count(f) == 1);
+                if !is_free {
+                    continue;
                 }
-            }
-        }
-
-        // Proactively warm up at most 1 additional slot in the background (never 3 threads at once!).
-        if pending_matching == 0 && ready_matching < desired_active {
-            if let Some(warm_idx) = first_unready_free {
-                let res = kick_slot_canvas(
-                    &mut r.slots[warm_idx],
-                    device,
-                    source.width,
-                    source.height,
-                    high_priority,
-                    &mut retire_out,
-                );
-                if res == Init::Ready && chosen_idx.is_none() {
-                    chosen_idx = Some(warm_idx);
-                } else if res == Init::Failed && chosen_idx.is_none() {
+                if let Some(false) =
+                    harvest_slot_canvas(slot, device, source.width, source.height, &mut retire_out)
+                {
                     cvr_hud_panel_drop_consumer(channel);
                     drop(guard);
                     retire_items(retire_out);
-                    return;
+                    return None;
                 }
             }
-        }
-
-        let Some(chosen_idx) = chosen_idx else {
             p.has_ready_slot.store(count_ready_slots(r) > 0, Release);
-            CyberpunkVR_HudPendingSkips.fetch_add(1, Relaxed);
-            drop(guard);
-            retire_items(retire_out);
-            return;
-        };
 
-        let Render {
-            latest,
-            slots,
-            submitted,
-            ..
-        } = r;
-        let slot = &mut slots[chosen_idx];
-        slot.sources = None;
-        slot.frame_constants = None;
-        slot.hud_constants = None;
-        slot.exposure = None;
-        if !ensure_slot_infra(slot, device, source.width, source.height) {
-            cvr_hud_panel_drop_consumer(channel);
-            drop(guard);
-            retire_items(retire_out);
-            return;
-        }
-        let (Some(allocator), Some(cmd)) = (slot.allocator.clone(), slot.commands.clone()) else {
-            drop(guard);
-            retire_items(retire_out);
-            return;
-        };
-        if allocator.Reset().is_err() || cmd.Reset(&allocator, None).is_err() {
-            drop(guard);
-            retire_items(retire_out);
-            return;
-        }
-        let Some(canvas) = slot.frame.as_ref().and_then(|f| f.canvas.clone()) else {
-            drop(guard);
-            retire_items(retire_out);
-            return;
-        };
-        let raw = &scratch.raw;
-        let blur = &scratch.blur;
-        let blur_temp = &scratch.blur_temp;
-        let rtv = &scratch.rtv;
-        let profile = stage_profile::begin(&cmd);
-        let scope = |stage: u32| {
-            profile
-                .as_ref()
-                .and_then(|b| stage_profile::scope_begin(b, stage))
-        };
-        let end = |index: Option<usize>| {
-            if let (Some(b), Some(i)) = (profile.as_ref(), index) {
-                stage_profile::scope_end(b, i);
+            // Acquire the shared Scratch (`raw + blur + blur_temp + rtv`) for this size.
+            let scratch = match acquire_scratch(device, source.width, source.height, &mut retire_out) {
+                ScratchInit::Ready(sc) => sc,
+                ScratchInit::Pending => {
+                    // Pipeline slot 0's Canvas right behind Scratch on the serialized worker so both are ready together.
+                    let has_any_ready = r
+                        .slots
+                        .iter()
+                        .any(|s| slot_canvas_matches(s, source.width, source.height));
+                    let has_pending = r.slots.iter().any(|s| s.pending.is_some());
+                    if !has_any_ready && !has_pending {
+                        if let Some(free_slot) = r.slots.iter_mut().find(|s| {
+                            s.fence_value <= completed
+                                && s.frame.as_ref().is_none_or(|f| Arc::strong_count(f) == 1)
+                        }) {
+                            let _ = kick_slot_canvas(
+                                free_slot,
+                                device,
+                                source.width,
+                                source.height,
+                                high_priority,
+                                &mut retire_out,
+                            );
+                        }
+                    }
+                    CyberpunkVR_HudPendingSkips.fetch_add(1, Relaxed);
+                    drop(guard);
+                    retire_items(retire_out);
+                    return None;
+                }
+                ScratchInit::Failed => {
+                    cvr_hud_panel_drop_consumer(channel);
+                    drop(guard);
+                    retire_items(retire_out);
+                    return None;
+                }
+            };
+
+            // Pass 2: Pick an already-ready free slot of matching size.
+            let mut chosen_idx: Option<usize> = None;
+            let mut ready_matching = 0usize;
+            let mut pending_matching = 0usize;
+            let mut first_unready_free: Option<usize> = None;
+            for (idx, slot) in r.slots.iter().enumerate() {
+                let matches = slot_canvas_matches(slot, source.width, source.height);
+                if matches {
+                    ready_matching += 1;
+                }
+                if slot
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.width == source.width && p.height == source.height)
+                {
+                    pending_matching += 1;
+                }
+                let is_free = slot.fence_value <= completed
+                    && slot
+                        .frame
+                        .as_ref()
+                        .is_none_or(|f| Arc::strong_count(f) == 1);
+                if is_free {
+                    if matches && chosen_idx.is_none() {
+                        chosen_idx = Some(idx);
+                    } else if !matches && first_unready_free.is_none() {
+                        first_unready_free = Some(idx);
+                    }
+                }
             }
-        };
-        let psr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        let mut ok = true;
-        {
-            let sprites = scope(STAGE_HUD_SPRITES);
-            transition(&cmd, raw, psr, rt, 0);
-            cmd.ClearRenderTargetView(rtv.GetCPUDescriptorHandleForHeapStart(), &[0.0; 4], None);
-            for sprite in &source.sprites {
-                // Native separate-window textures rest in PIXEL|NON_PIXEL_SHADER_RESOURCE. Sampling needs no
-                // transition and leaves the game's resource-state tracker intact.
-                let resource = ID3D12Resource::from_raw_borrowed(&sprite.resource);
-                ok &= resource.is_some_and(|src| {
-                    slot.blit.record_overlay(
+
+            // Proactively warm up at most 1 additional slot in the background (never 3 threads at once!).
+            if pending_matching == 0 && ready_matching < desired_active {
+                if let Some(warm_idx) = first_unready_free {
+                    let res = kick_slot_canvas(
+                        &mut r.slots[warm_idx],
+                        device,
+                        source.width,
+                        source.height,
+                        high_priority,
+                        &mut retire_out,
+                    );
+                    if res == Init::Ready && chosen_idx.is_none() {
+                        chosen_idx = Some(warm_idx);
+                    } else if res == Init::Failed && chosen_idx.is_none() {
+                        cvr_hud_panel_drop_consumer(channel);
+                        drop(guard);
+                        retire_items(retire_out);
+                        return None;
+                    }
+                }
+            }
+
+            let Some(chosen_idx) = chosen_idx else {
+                p.has_ready_slot.store(count_ready_slots(r) > 0, Release);
+                CyberpunkVR_HudPendingSkips.fetch_add(1, Relaxed);
+                drop(guard);
+                retire_items(retire_out);
+                return None;
+            };
+
+            let Render {
+                latest,
+                slots,
+                submitted,
+                ..
+            } = r;
+            let slot = &mut slots[chosen_idx];
+            slot.sources = None;
+            slot.frame_constants = None;
+            slot.hud_constants = None;
+            slot.exposure = None;
+            if !ensure_slot_infra(slot, device, source.width, source.height) {
+                cvr_hud_panel_drop_consumer(channel);
+                drop(guard);
+                retire_items(retire_out);
+                return None;
+            }
+            let (Some(allocator), Some(cmd)) = (slot.allocator.clone(), slot.commands.clone()) else {
+                drop(guard);
+                retire_items(retire_out);
+                return None;
+            };
+            if allocator.Reset().is_err() || cmd.Reset(&allocator, None).is_err() {
+                drop(guard);
+                retire_items(retire_out);
+                return None;
+            }
+            let Some(canvas) = slot.frame.as_ref().and_then(|f| f.canvas.clone()) else {
+                drop(guard);
+                retire_items(retire_out);
+                return None;
+            };
+            let raw = &scratch.raw;
+            let blur = &scratch.blur;
+            let blur_temp = &scratch.blur_temp;
+            let rtv = &scratch.rtv;
+            let profile = stage_profile::begin(&cmd);
+            let scope = |stage: u32| {
+                profile
+                    .as_ref()
+                    .and_then(|b| stage_profile::scope_begin(b, stage))
+            };
+            let end = |index: Option<usize>| {
+                if let (Some(b), Some(i)) = (profile.as_ref(), index) {
+                    stage_profile::scope_end(b, i);
+                }
+            };
+            let psr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            let mut ok = true;
+            {
+                let sprites = scope(STAGE_HUD_SPRITES);
+                transition(&cmd, raw, psr, rt, 0);
+                cmd.ClearRenderTargetView(rtv.GetCPUDescriptorHandleForHeapStart(), &[0.0; 4], None);
+                for sprite in &source.sprites {
+                    // Native separate-window textures rest in PIXEL|NON_PIXEL_SHADER_RESOURCE. Sampling needs no
+                    // transition and leaves the game's resource-state tracker intact.
+                    let resource = ID3D12Resource::from_raw_borrowed(&sprite.resource);
+                    ok &= resource.is_some_and(|src| {
+                        slot.blit.record_overlay(
+                            &cmd,
+                            src,
+                            raw,
+                            0,
+                            true,
+                            [sprite.x, sprite.y],
+                            [sprite.width, sprite.height],
+                            Some(sprite.tint),
+                            0,
+                            0,
+                            0,
+                            0.0,
+                        )
+                    });
+                }
+                transition(&cmd, raw, rt, psr, 0);
+                end(sprites);
+            }
+            let need_blur = !source.windshield_map && (style[1] > 0.0 || style[2] > 0.0);
+            let need_glow = !source.windshield_map && style[2] > 0.0;
+            if need_blur {
+                let blurring = scope(STAGE_HUD_BLUR);
+                let mut pass = |src: &ID3D12Resource,
+                                src_mip: u32,
+                                dst: &ID3D12Resource,
+                                dst_mip: u32,
+                                axis: i32| {
+                    let d = dst.GetDesc();
+                    transition(&cmd, dst, psr, rt, dst_mip);
+                    ok &= slot.blit.record_overlay(
                         &cmd,
                         src,
-                        raw,
-                        0,
+                        dst,
+                        4,
                         true,
-                        [sprite.x, sprite.y],
-                        [sprite.width, sprite.height],
-                        Some(sprite.tint),
-                        0,
-                        0,
+                        [0.0, 0.0],
+                        [
+                            (d.Width >> dst_mip).max(1) as f32,
+                            (d.Height >> dst_mip).max(1) as f32,
+                        ],
+                        None,
+                        src_mip,
+                        dst_mip,
+                        axis,
+                        0.0,
+                    );
+                    transition(&cmd, dst, rt, psr, dst_mip);
+                };
+                // Mip 1 feeds the separable blur for shadow; mips 2..4 of `raw` and mips 1..3 of `blur`
+                // are only sampled when `panelGlow > 0` (glow G1/G2/G4 and wide bloom halo).
+                let raw_mips = if need_glow { 5 } else { 2 };
+                for mip in 1..raw_mips {
+                    pass(raw, mip - 1, raw, mip, 0);
+                }
+                pass(raw, 1, blur_temp, 0, 1);
+                pass(blur_temp, 0, blur, 0, 2);
+                if need_glow {
+                    for mip in 1..4 {
+                        pass(blur, mip - 1, blur, mip, 0);
+                    }
+                }
+                end(blurring);
+            }
+            {
+                let styling = scope(STAGE_HUD_STYLE);
+                transition(&cmd, &canvas, psr, rt, 0);
+                let held = |f: Option<unsafe extern "C" fn() -> *mut c_void>| {
+                    f.and_then(|f| {
+                        let p = f();
+                        ID3D12Resource::from_raw_borrowed(&p).cloned()
+                    })
+                };
+                let rt_ = runtime();
+                slot.frame_constants = held(rt_.map(|r| r.frame_constants));
+                slot.hud_constants = held(rt_.map(|r| r.hud_constants));
+                slot.exposure = held(rt_.map(|r| r.exposure));
+                // Defaults remain immutable while this slot is in flight. A missing optional native buffer cannot prevent
+                // the HUD from appearing after a cold start.
+                if slot.default_data != 0 {
+                    *(slot.default_data as *mut f32) = (now_ms % 100000) as f32 * 0.001;
+                }
+                let mut params = hud_defaults();
+                params[LAYER_ONLY] = 1.0;
+                let curvature = rt_
+                    .and_then(|r| r.curvature.as_ref())
+                    .map(|c| core::ptr::read_volatile(c))
+                    .unwrap_or([0.0; 2]);
+                if core::ptr::read_volatile(&raw const CyberpunkVR_HudPanelCurve) != 0 && curvature[1] != 0.0 {
+                    params[0] = curvature[0];
+                    params[1] = curvature[1];
+                    params[PANEL_ENGINE_CURVE] = 1.0;
+                }
+                params[WINDSHIELD_MAP] = if source.windshield_map { 1.0 } else { 0.0 };
+                params[WINDSHIELD_SPLIT] = source.windshield_split;
+                params[PANEL_BRIGHTNESS] = style[0];
+                params[PANEL_SHADOW] = style[1];
+                params[PANEL_GLOW] = style[2];
+                let defaults = slot.defaults.clone();
+                let pick = |r: &Option<ID3D12Resource>| r.clone().or_else(|| defaults.clone());
+                match (
+                    pick(&slot.exposure),
+                    pick(&slot.frame_constants),
+                    pick(&slot.hud_constants),
+                ) {
+                    (Some(e), Some(f), Some(h)) => {
+                        ok &= slot.blit.record_hud_composite(
+                            &cmd, raw, raw, blur, &e, &f, &h, &canvas, &params,
+                        );
+                    }
+                    _ => ok = false,
+                }
+                transition(&cmd, &canvas, rt, psr, 0);
+                for mip in 1..CANVAS_MIPS as u32 {
+                    transition(&cmd, &canvas, psr, rt, mip);
+                    ok &= slot.blit.record_overlay(
+                        &cmd,
+                        &canvas,
+                        &canvas,
+                        4,
+                        true,
+                        [0.0, 0.0],
+                        [(source.width >> mip).max(1) as f32, (source.height >> mip).max(1) as f32],
+                        None,
+                        mip - 1,
+                        mip,
                         0,
                         0.0,
-                    )
-                });
-            }
-            transition(&cmd, raw, rt, psr, 0);
-            end(sprites);
-        }
-        {
-            let blurring = scope(STAGE_HUD_BLUR);
-            let mut pass = |src: &ID3D12Resource,
-                            src_mip: u32,
-                            dst: &ID3D12Resource,
-                            dst_mip: u32,
-                            axis: i32| {
-                let d = dst.GetDesc();
-                transition(&cmd, dst, psr, rt, dst_mip);
-                ok &= slot.blit.record_overlay(
-                    &cmd,
-                    src,
-                    dst,
-                    4,
-                    true,
-                    [0.0, 0.0],
-                    [
-                        (d.Width >> dst_mip).max(1) as f32,
-                        (d.Height >> dst_mip).max(1) as f32,
-                    ],
-                    None,
-                    src_mip,
-                    dst_mip,
-                    axis,
-                    0.0,
-                );
-                transition(&cmd, dst, rt, psr, dst_mip);
-            };
-            for mip in 1..5 {
-                pass(raw, mip - 1, raw, mip, 0);
-            }
-            pass(raw, 1, blur_temp, 0, 1);
-            pass(blur_temp, 0, blur, 0, 2);
-            for mip in 1..4 {
-                pass(blur, mip - 1, blur, mip, 0);
-            }
-            end(blurring);
-        }
-        {
-            let styling = scope(STAGE_HUD_STYLE);
-            transition(&cmd, &canvas, psr, rt, 0);
-            let held = |f: Option<unsafe extern "C" fn() -> *mut c_void>| {
-                f.and_then(|f| {
-                    let p = f();
-                    ID3D12Resource::from_raw_borrowed(&p).cloned()
-                })
-            };
-            let rt_ = runtime();
-            slot.frame_constants = held(rt_.map(|r| r.frame_constants));
-            slot.hud_constants = held(rt_.map(|r| r.hud_constants));
-            slot.exposure = held(rt_.map(|r| r.exposure));
-            // Defaults remain immutable while this slot is in flight. A missing optional native buffer cannot prevent
-            // the HUD from appearing after a cold start.
-            if slot.default_data != 0 {
-                *(slot.default_data as *mut f32) = (now_ms % 100000) as f32 * 0.001;
-            }
-            let mut params = hud_defaults();
-            params[LAYER_ONLY] = 1.0;
-            let curvature = rt_
-                .and_then(|r| r.curvature.as_ref())
-                .map(|c| core::ptr::read_volatile(c))
-                .unwrap_or([0.0; 2]);
-            if core::ptr::read_volatile(&raw const CyberpunkVR_HudPanelCurve) != 0 && curvature[1] != 0.0 {
-                params[0] = curvature[0];
-                params[1] = curvature[1];
-                params[PANEL_ENGINE_CURVE] = 1.0;
-            }
-            params[WINDSHIELD_MAP] = if source.windshield_map { 1.0 } else { 0.0 };
-            params[WINDSHIELD_SPLIT] = source.windshield_split;
-            params[PANEL_BRIGHTNESS] = style[0];
-            params[PANEL_SHADOW] = style[1];
-            params[PANEL_GLOW] = style[2];
-            let defaults = slot.defaults.clone();
-            let pick = |r: &Option<ID3D12Resource>| r.clone().or_else(|| defaults.clone());
-            match (
-                pick(&slot.exposure),
-                pick(&slot.frame_constants),
-                pick(&slot.hud_constants),
-            ) {
-                (Some(e), Some(f), Some(h)) => {
-                    ok &= slot.blit.record_hud_composite(
-                        &cmd, raw, raw, blur, &e, &f, &h, &canvas, &params,
                     );
+                    transition(&cmd, &canvas, rt, psr, mip);
                 }
-                _ => ok = false,
+                end(styling);
             }
-            transition(&cmd, &canvas, rt, psr, 0);
-            for mip in 1..CANVAS_MIPS as u32 {
-                transition(&cmd, &canvas, psr, rt, mip);
-                ok &= slot.blit.record_overlay(
-                    &cmd,
-                    &canvas,
-                    &canvas,
-                    4,
-                    true,
-                    [0.0, 0.0],
-                    [(source.width >> mip).max(1) as f32, (source.height >> mip).max(1) as f32],
-                    None,
-                    mip - 1,
-                    mip,
-                    0,
-                    0.0,
-                );
-                transition(&cmd, &canvas, rt, psr, mip);
+            if cmd.Close().is_err() {
+                drop(guard);
+                retire_items(retire_out);
+                return None;
             }
-            end(styling);
-        }
-        if cmd.Close().is_err() {
-            drop(guard);
-            retire_items(retire_out);
-            return;
-        }
-        queue.ExecuteCommandLists(&[Some(
-            cmd.cast::<ID3D12CommandList>()
-                .unwrap_or_else(|_| unreachable!()),
-        )]);
-        *submitted += 1;
-        slot.fence_value = *submitted;
-        if queue.Signal(&fence, *submitted).is_ok() {
-            if let Some(b) = profile.as_ref() {
-                stage_profile::submitted(b, queue, &fence, *submitted);
+            *submitted += 1;
+            let fence_value = *submitted;
+            slot.fence_value = fence_value;
+            slot.sources = Some(source.clone());
+            slot.scratch = Some(scratch);
+            if let Some(frame) = slot.frame.as_mut().and_then(Arc::get_mut) {
+                frame.stamp = source.stamp;
+                frame.generation = source.generation;
+                frame.serial = fence_value;
+                frame.masked = source.masked;
+                frame.loot_visible = source.loot_visible;
+                frame.fence = Some(fence.clone());
+                frame.hud_rect = source.hud_rect;
+                frame.windshield_map = source.windshield_map;
+                frame.windshield_split = source.windshield_split;
             }
-        }
-        slot.sources = Some(source.clone());
-        slot.scratch = Some(scratch);
-        if let Some(frame) = slot.frame.as_mut().and_then(Arc::get_mut) {
-            frame.stamp = source.stamp;
-            frame.generation = source.generation;
-            frame.serial = *submitted;
-            frame.masked = source.masked;
-            frame.loot_visible = source.loot_visible;
-            frame.fence = Some(fence.clone());
-            frame.hud_rect = source.hud_rect;
-            frame.windshield_map = source.windshield_map;
-            frame.windshield_split = source.windshield_split;
-        }
-        p.has_ready_slot.store(true, Release);
-        if ok {
-            *latest = slot.frame.clone();
+            p.has_ready_slot.store(true, Release);
+            if ok {
+                *latest = slot.frame.clone();
+            } else {
+                cvr_hud_panel_set_consumer_ready(false, channel);
+            }
+            Some(RecordedCapture {
+                cmd: cmd.cast::<ID3D12CommandList>().unwrap_or_else(|_| unreachable!()),
+                fence,
+                fence_value,
+                profile,
+            })
         } else {
-            cvr_hud_panel_set_consumer_ready(false, channel);
+            r.latest = None;
+            release_idle(r, p, channel, policy, now_ms, &mut retire_out);
+            None
+        }
+    };
+    retire_items(retire_out);
+    result
+}
+
+fn prewarm_and_policy(device: &ID3D12Device) -> (VramPolicy, u64) {
+    // The slots' blit pipelines, shared by every slot of every channel, made at the first call (the boot's frames): built
+    // at a channel's first show they froze that frame for ~50 ms.
+    static WARMED: AtomicBool = AtomicBool::new(false);
+    if !WARMED.swap(true, AcqRel) {
+        crate::color_blit::prewarm(device, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    }
+    maybe_poll_vram(device);
+    (current_vram_policy(), now())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cvr_hud_panel_capture(
+    device: *mut c_void,
+    queue: *mut c_void,
+    channel: u32,
+    style: *const [f32; 3],
+) {
+    let (Some(device), Some(queue)) = (
+        ID3D12Device::from_raw_borrowed(&device),
+        ID3D12CommandQueue::from_raw_borrowed(&queue),
+    ) else {
+        return;
+    };
+    let (policy, now_ms) = prewarm_and_policy(device);
+    let style = style.as_ref().copied().unwrap_or([1.0; 3]);
+    if let Some(rec) = record_channel(device, channel, style, &policy, now_ms) {
+        submit_recorded(queue, &[rec]);
+    }
+}
+
+/// Record all active HUD channels (0..CHANNELS) and execute them in one batched `ExecuteCommandLists` submission.
+#[no_mangle]
+pub unsafe extern "C" fn cvr_hud_panel_capture_all(
+    device: *mut c_void,
+    queue: *mut c_void,
+    style: *const [f32; 3],
+) {
+    let (Some(device), Some(queue)) = (
+        ID3D12Device::from_raw_borrowed(&device),
+        ID3D12CommandQueue::from_raw_borrowed(&queue),
+    ) else {
+        return;
+    };
+    let (policy, now_ms) = prewarm_and_policy(device);
+    let style = style.as_ref().copied().unwrap_or([1.0; 3]);
+    let mut batch: Vec<RecordedCapture> = Vec::with_capacity(CHANNELS);
+    for channel in 0..CHANNELS as u32 {
+        if let Some(rec) = record_channel(device, channel, style, &policy, now_ms) {
+            batch.push(rec);
         }
     }
-    retire_items(retire_out);
+    submit_recorded(queue, &batch);
 }
 
 /// Latest: the channel's newest frame if under 300 ms old; `completed_only` the newest one its queue has finished (a
@@ -2210,14 +2282,12 @@ mod tests {
                 cvr_hud_panel_publish(&view, ch);
             };
 
-            // Warm up all 3 channels (Main=0, Interaction=1, Surveillance=3) sequentially on the single queue.
+            // Warm up all 3 channels (Main=0, Interaction=1, Surveillance=3) in a single batched submit.
             for frame_idx in 1..=12u64 {
                 publish_solid(0, &red, frame_idx);
                 publish_solid(INTERACTION, &green, frame_idx);
                 publish_solid(SURVEILLANCE, &blue, frame_idx);
-                for ch in [0u32, INTERACTION, SURVEILLANCE] {
-                    cvr_hud_panel_capture(device.as_raw(), queue.as_raw(), ch, &style);
-                }
+                cvr_hud_panel_capture_all(device.as_raw(), queue.as_raw(), &style);
                 wait_queue();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }

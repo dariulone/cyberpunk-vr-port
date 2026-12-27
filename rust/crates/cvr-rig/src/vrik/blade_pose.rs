@@ -5,6 +5,8 @@
 //!    (`PierceRail`), with smooth 110 ms release blending, automatic staleness expiry, and `preserves_combat`
 //!    so `VRIK_SolveArm` never collapses combat elbow swivel into relaxed mode while piercing or climbing!
 use core::sync::atomic::{AtomicBool, Ordering::*};
+pub use cvr_physhands::bp_blade_math::{ConstraintMode, PenetrationEnd, PenetrationTelemetry};
+use cvr_physhands::bp_blade_math::{BladeConstraint, Quat as BpQuat, Vec3 as BpVec3};
 use red4ext_abi::stack::StackFrame;
 use std::sync::Mutex;
 
@@ -90,6 +92,198 @@ const WALL_PIN_NONE: WallPinSlot = WallPinSlot {
 };
 static WALL_PINS: Mutex<[WallPinSlot; 2]> = Mutex::new([WALL_PIN_NONE; 2]);
 static WALL_PIN_ACTIVE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// Exact 1-to-1 Blade Protocol 0.9.33 5-mode `BladeConstraint` (`WallStop`, `ImpactDrag`, `FreeDrag`,
+/// `FleshPin`, `Penetration` + 45 ms release blend), cooperating alongside `HoldSlot` (`pierce.rs`).
+static CONSTRAINTS: Mutex<[BladeConstraint; 2]> = Mutex::new([BladeConstraint::new(), BladeConstraint::new()]);
+static CONSTRAINT_ACTIVE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// Configure a Blade Protocol `BladeConstraint` on `side` (`-1` clears both hands).
+pub fn configure_constraint(
+    side: i32,
+    mode: ConstraintMode,
+    explicit_point_world: Option<[f32; 3]>,
+    axis_world: [f32; 3],
+    duration_sec: f32,
+) -> bool {
+    let now = tick_ms();
+    let mut g = CONSTRAINTS.lock().unwrap_or_else(|e| e.into_inner());
+    if side < 0 {
+        g[0].clear(now, true);
+        g[1].clear(now, true);
+        CONSTRAINT_ACTIVE[0].store(false, Release);
+        CONSTRAINT_ACTIVE[1].store(false, Release);
+        return true;
+    }
+    if side > 1 {
+        return false;
+    }
+    let s = side as usize;
+    let ok = g[s].configure(
+        mode,
+        explicit_point_world.map(BpVec3::from_arr),
+        BpVec3::from_arr(axis_world),
+        duration_sec,
+        now,
+    );
+    if ok {
+        CONSTRAINT_ACTIVE[s].store(true, Release);
+    }
+    ok
+}
+
+/// Clear active `BladeConstraint` on `side` (`-1` clears both) with 45 ms release ease where applicable.
+pub fn clear_constraint(side: i32) {
+    let now = tick_ms();
+    let mut g = CONSTRAINTS.lock().unwrap_or_else(|e| e.into_inner());
+    if side < 0 {
+        g[0].clear(now, true);
+        g[1].clear(now, true);
+    } else if (0..=1).contains(&side) {
+        g[side as usize].clear(now, true);
+    }
+}
+
+/// Peak FreeDrag displacement applied on `side` (`-1.0` when inactive or unsampled).
+pub fn applied_drag_peak(side: usize) -> f32 {
+    if side >= 2 {
+        return -1.0;
+    }
+    let g = CONSTRAINTS.lock().unwrap_or_else(|e| e.into_inner());
+    if g[side].current_mode() == ConstraintMode::FreeDrag {
+        g[side].applied_drag_peak()
+    } else {
+        -1.0
+    }
+}
+
+/// Configure a Blade Protocol `Penetration` rail constraint on `side` (`surface_stab.lua` / `katana_penetration.lua`).
+#[allow(clippy::too_many_arguments)]
+pub fn configure_penetration(
+    side: i32,
+    anchor_or_shift_world: [f32; 3],
+    axis_world: [f32; 3],
+    initial_depth: f32,
+    hardness: f32,
+    max_depth: f32,
+    duration_sec: f32,
+    relative_shift: bool,
+) -> bool {
+    if !(0..=1).contains(&side) {
+        return false;
+    }
+    let now = tick_ms();
+    let s = side as usize;
+    let mut g = CONSTRAINTS.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = g[s].configure_penetration(
+        BpVec3::from_arr(anchor_or_shift_world),
+        BpVec3::from_arr(axis_world),
+        initial_depth,
+        hardness,
+        max_depth,
+        duration_sec,
+        now,
+        relative_shift,
+    );
+    if ok {
+        CONSTRAINT_ACTIVE[s].store(true, Release);
+    }
+    ok
+}
+
+/// Read live penetration rail telemetry (`depth`, `slip_speed`, `tension`, `active`, `end`, `twist`, `pull`) on `side`.
+pub fn penetration_telemetry(side: usize) -> PenetrationTelemetry {
+    if side >= 2 {
+        return PenetrationTelemetry::default();
+    }
+    let now = tick_ms();
+    CONSTRAINTS.lock().unwrap_or_else(|e| e.into_inner())[side].penetration_telemetry(now)
+}
+
+/// Current `ConstraintMode` active on `side`.
+pub fn constraint_mode(side: usize) -> ConstraintMode {
+    if side >= 2 {
+        return ConstraintMode::Off;
+    }
+    CONSTRAINTS.lock().unwrap_or_else(|e| e.into_inner())[side].current_mode()
+}
+
+/// Apply Blade Protocol `BladeConstraint` in `VRIK_ApplyHandStop` (`climb_bridge.cpp:516-558`).
+/// Uses `raw_model` for `FleshPin`/`FreeDrag`/`Penetration` and `post_model` (post-PhysHands) for `WallStop`/`ImpactDrag`.
+pub unsafe fn apply_constraint(
+    side: i32,
+    raw_model: [f32; 3],
+    post_model: [f32; 3],
+    raw_rot_model: [f32; 4],
+    out_target: &mut [f32; 3],
+    out_rot: &mut [f32; 4],
+) -> bool {
+    if !(0..=1).contains(&side) {
+        return false;
+    }
+    let s = side as usize;
+    if !CONSTRAINT_ACTIVE[s].load(Acquire) {
+        return false;
+    }
+    if g_isInVehicle || g_menuModeValue != 0 {
+        clear_constraint(side);
+        CONSTRAINT_ACTIVE[s].store(false, Release);
+        return false;
+    }
+    let mut body_pos = [0.0f32; 3];
+    let mut body_rot = [0.0f32; 4];
+    let mut yaw = 0.0f32;
+    if !VRIK_ReadCurrentBodyFrame(body_pos.as_mut_ptr(), body_rot.as_mut_ptr(), &mut yaw) {
+        return false;
+    }
+    let now = tick_ms();
+    let raw_off = crate::math::quat_rotate_vec(&body_rot, &raw_model);
+    let post_off = crate::math::quat_rotate_vec(&body_rot, &post_model);
+    let raw_world = BpVec3::new(body_pos[0] + raw_off[0], body_pos[1] + raw_off[1], body_pos[2] + raw_off[2]);
+    let post_world = BpVec3::new(body_pos[0] + post_off[0], body_pos[1] + post_off[1], body_pos[2] + post_off[2]);
+    let raw_world_rot = Some(BpQuat::from_arr(qmul_xyzw(body_rot, raw_rot_model)));
+
+    let pose = {
+        let mut g = CONSTRAINTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = g[s].current_mode();
+        let input = match mode {
+            ConstraintMode::FleshPin | ConstraintMode::FreeDrag | ConstraintMode::Penetration => raw_world,
+            _ => post_world,
+        };
+        let ext = if mode == ConstraintMode::FreeDrag {
+            super::mantis_playback::arm_extension(s, now)
+        } else {
+            0.0
+        };
+        let res = g[s].apply_pose(input, raw_world_rot, now, ext);
+        if res.is_none() && g[s].current_mode() == ConstraintMode::Off {
+            CONSTRAINT_ACTIVE[s].store(false, Release);
+        }
+        res
+    };
+    let Some(constrained) = pose else { return false };
+    let inv_body = [-body_rot[0], -body_rot[1], -body_rot[2], body_rot[3]];
+    let rel_w = [
+        constrained.position.x - body_pos[0],
+        constrained.position.y - body_pos[1],
+        constrained.position.z - body_pos[2],
+    ];
+    let wrist_m = crate::math::quat_rotate_vec(&inv_body, &rel_w);
+    if !finite3(wrist_m) {
+        return false;
+    }
+    let dx = wrist_m[0] - raw_model[0];
+    let dy = wrist_m[1] - raw_model[1];
+    let dz = wrist_m[2] - raw_model[2];
+    if (dx * dx + dy * dy + dz * dz).sqrt() > BladeConstraint::MAX_PULL_OFF {
+        return false;
+    }
+    *out_target = wrist_m;
+    if let Some(rq) = constrained.rotation {
+        *out_rot = qmul_xyzw(inv_body, rq.to_arr());
+    }
+    true
+}
 
 /// Set a world-space Blade Protocol wall pin (`anchor - pin.offset + pin.correction`, `pin.rotation`).
 /// Transformed to live model space inside `VRIK_ApplyHandStop` with zero entry lag.
@@ -405,10 +599,13 @@ pub fn clear_all_holds() {
     *g = [HOLD_NONE; 2];
     let mut wp = WALL_PINS.lock().unwrap_or_else(|e| e.into_inner());
     *wp = [WALL_PIN_NONE; 2];
+    let mut cs = CONSTRAINTS.lock().unwrap_or_else(|e| e.into_inner());
+    *cs = [BladeConstraint::new(), BladeConstraint::new()];
     for s in 0..2 {
         HOLD_ACTIVE[s].store(false, Release);
         HOLD_COMBAT[s].store(false, Release);
         WALL_PIN_ACTIVE[s].store(false, Release);
+        CONSTRAINT_ACTIVE[s].store(false, Release);
     }
 }
 

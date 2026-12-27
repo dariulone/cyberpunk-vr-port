@@ -178,12 +178,13 @@ struct LauncherPicks {
     lobby: i32,
     interface_on: i32,
     physics: i32,
+    gpu_geometry: i32,
     runtime: i32,
     preview: bool,
     submitted: bool,
 }
 static PICKS: std::sync::Mutex<LauncherPicks> =
-    std::sync::Mutex::new(LauncherPicks { lobby: 1, interface_on: 1, physics: 1, runtime: 0, preview: false, submitted: false });
+    std::sync::Mutex::new(LauncherPicks { lobby: 1, interface_on: 1, physics: 1, gpu_geometry: 1, runtime: 0, preview: false, submitted: false });
 fn picks() -> std::sync::MutexGuard<'static, LauncherPicks> {
     PICKS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -275,6 +276,9 @@ pub fn choose_vr_launch_detailed() -> LaunchChoice {
             if let Some(v) = key(c"xr_hand_physics = %d") {
                 p.physics = (v != 0) as i32;
             }
+            if let Some(v) = key(c"xr_virtual_geometry = %d") {
+                p.gpu_geometry = (v > 0) as i32;
+            }
             if let Some(v) = key(c"xr_runtime = %d") {
                 p.runtime = clamp_runtime_mode(v);
             }
@@ -315,12 +319,13 @@ pub extern "C" fn PrepareStartupLiveControls() {
     }
     let submitted = {
         let p = picks();
-        p.submitted.then_some((p.lobby, p.interface_on, p.physics, p.runtime))
+        p.submitted.then_some((p.lobby, p.interface_on, p.physics, p.gpu_geometry, p.runtime))
     };
-    if let Some((lobby, interface_on, physics, runtime)) = submitted {
+    if let Some((lobby, interface_on, physics, gpu_geometry, runtime)) = submitted {
         crate::menu_lobby::set_enabled(lobby != 0);
         lc_set!(xrVrInterface, interface_on);
         lc_set!(xrHandPhysics, physics);
+        crate::virtual_geometry::lod::settings::set(gpu_geometry != 0);
         lc_set!(xrRuntime, runtime);
         (r.persist_live_controls)();
         picks().submitted = false;
@@ -499,6 +504,23 @@ pub extern "C" fn SetLauncherLobbyAndPersist(on: i32) {
         }
     }
     crate::menu_lobby::set_enabled(on != 0);
+    (rt().persist_live_controls)();
+}
+#[no_mangle]
+pub extern "C" fn GetLauncherGpuGeometry() -> i32 {
+    let p = picks();
+    if p.preview { p.gpu_geometry } else { crate::virtual_geometry::lod::settings::setting() as i32 }
+}
+#[no_mangle]
+pub extern "C" fn SetLauncherGpuGeometryAndPersist(on: i32) {
+    {
+        let mut p = picks();
+        if p.preview {
+            p.gpu_geometry = (on != 0) as i32;
+            return;
+        }
+    }
+    crate::virtual_geometry::lod::settings::set(on != 0);
     (rt().persist_live_controls)();
 }
 #[no_mangle]

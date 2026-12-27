@@ -25,7 +25,8 @@ use red4ext_abi::handle::Handle;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 // ---- Full-window canvas geometry (inside m.layer_panel, 3200 x 1600)
 const WX: f64 = 64.0;
@@ -81,7 +82,13 @@ struct SharedGSettings {
     pending_tab: Option<usize>,
     pending_refresh: bool,
     pending_save_after_confirm: bool,
+    pending_save_after_restart: bool,
     pending_save_ticks: u8,
+    /// Async LoadLastCheckpoint commit state machine (survives menu close):
+    /// 0 = idle, 1 = waiting for `inGameConfigUserSettings::Update()` to commit pending checkpoint vars
+    /// (`!NeedsLoadLastCheckpoint()`), 2 = post-`RequestSaveUserSettings()` countdown before `LoadLastCheckpoint(true)`.
+    pending_checkpoint_stage: u8,
+    pending_checkpoint_ticks: u8,
     pending_action: Option<PendingAction>,
 }
 
@@ -91,6 +98,8 @@ enum PendingAction {
     Reset,
     Defaults,
 }
+
+static HAS_PENDING_ASYNC: AtomicBool = AtomicBool::new(false);
 
 static GS_SHARED: Mutex<SharedGSettings> = Mutex::new(SharedGSettings {
     active: false,
@@ -102,9 +111,20 @@ static GS_SHARED: Mutex<SharedGSettings> = Mutex::new(SharedGSettings {
     pending_tab: None,
     pending_refresh: false,
     pending_save_after_confirm: false,
+    pending_save_after_restart: false,
     pending_save_ticks: 0,
+    pending_checkpoint_stage: 0,
+    pending_checkpoint_ticks: 0,
     pending_action: None,
 });
+
+fn refresh_pending_async_flag(s: &SharedGSettings) {
+    let any = s.pending_save_after_confirm
+        || s.pending_save_after_restart
+        || s.pending_save_ticks > 0
+        || s.pending_checkpoint_stage > 0;
+    HAS_PENDING_ASYNC.store(any, Ordering::Release);
+}
 
 fn shared_lock() -> std::sync::MutexGuard<'static, SharedGSettings> {
     GS_SHARED.lock().unwrap_or_else(|p| p.into_inner())
@@ -131,7 +151,7 @@ fn pause_time(on: bool) {
         cvr_host::log!("[VRGameSettings] time paused (TimeDilation=0.0 + Invulnerable)\n");
     } else {
         if !ts.is_null() {
-            rt::call(&ts, "UnsetTimeDilation", &[A::Name(tag)]);
+            rt::call(&ts, "UnsetTimeDilation", &[A::Name(tag), A::Name(0)]);
         }
         if !god.is_null() {
             if let Some(id_val) = eid.as_ref() {
@@ -791,6 +811,7 @@ fn save_if_immediate() -> bool {
     if !needs_gate {
         let mut s = shared_lock();
         s.pending_save_ticks = s.pending_save_ticks.max(3);
+        refresh_pending_async_flag(&s);
         return true;
     }
     false
@@ -907,10 +928,132 @@ fn read_pending_flags() -> PendingFlags {
     }
 }
 
+// ---- Native `inGameConfigUserSettings` confirm flags for RestartRequired (+632) & LoadLastCheckpointRequired (+640)
+// CDPR exposes `ConfirmChanges` (+624) and `Reject*` (+628/+636/+644) to scripts, while the `RestartRequired` (+632)
+// and `LoadLastCheckpointRequired` (+640) confirm flags are only set inside the native flatscreen popup callbacks
+// (`RequestNeedsRestartDialog` / `RequestLoadLastCheckpointDialog`). Without setting `+640` before `LoadLastCheckpoint(true)`,
+// `inGameConfigUserSettings::ProcessLoadLastCheckpointChanges` never commits `pendingLoadLastCheckpointVars` (e.g.
+// `/gameplay/difficulty::GameDifficulty`), so reloading the checkpoint reverts to the previous difficulty (issue #596).
+//
+// We resolve the singleton getter and exact confirm offsets dynamically from RTTI + `CBaseFunction_Handlers` by decoding
+// the 28-byte native thunks of `ConfirmChanges`, `RejectChanges`, `RejectRestartToApply`, and
+// `RejectLoadLastCheckpointChanges`, and cross-checking their `(confirm, reject)` pair invariant before writing.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UserSettingsConfirmOffsets {
+    singleton_getter: usize,
+    confirm_restart: usize,
+    confirm_checkpoint: usize,
+}
+
+/// Decode a 28-byte `UserSettings::Confirm*/Reject*` native script thunk:
+/// `sub rsp, 28h; inc qword ptr [rdx]; call <get_singleton>; mov ecx, 1; xchg ecx, [rax + disp32]; add rsp, 28h; ret`.
+/// Returns `(singleton_getter_addr, flag_byte_offset)`.
+fn parse_atomic_flag_setter(bytes: &[u8; 28], handler_addr: usize) -> Option<(usize, usize)> {
+    const PROLOGUE: [u8; 8] = [0x48, 0x83, 0xEC, 0x28, 0x48, 0xFF, 0x02, 0xE8];
+    const SET_XCHG: [u8; 7] = [0xB9, 0x01, 0x00, 0x00, 0x00, 0x87, 0x88];
+    const EPILOGUE: [u8; 5] = [0x48, 0x83, 0xC4, 0x28, 0xC3];
+    if bytes[0..8] != PROLOGUE || bytes[12..19] != SET_XCHG || bytes[23..28] != EPILOGUE {
+        return None;
+    }
+    let rel = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let getter = handler_addr.wrapping_add(12).wrapping_add_signed(rel as isize);
+    let offset = u32::from_le_bytes([bytes[19], bytes[20], bytes[21], bytes[22]]) as usize;
+    if getter == 0 || offset < 8 || offset > 0x2000 {
+        return None;
+    }
+    Some((getter, offset))
+}
+
+fn validate_confirm_pairs(
+    confirm_changes: (usize, usize),
+    reject_changes: (usize, usize),
+    reject_restart: (usize, usize),
+    reject_checkpoint: (usize, usize),
+) -> Option<UserSettingsConfirmOffsets> {
+    let (g, off_cc) = confirm_changes;
+    if reject_changes.0 != g || reject_restart.0 != g || reject_checkpoint.0 != g {
+        return None;
+    }
+    if reject_changes.1 != off_cc + 4 {
+        return None;
+    }
+    let (off_rr, off_rc) = (reject_restart.1, reject_checkpoint.1);
+    if off_rr <= reject_changes.1 || off_rc <= off_rr {
+        return None;
+    }
+    if (off_rr - reject_changes.1) % 8 != 0 || (off_rc - reject_changes.1) % 8 != 0 {
+        return None;
+    }
+    Some(UserSettingsConfirmOffsets {
+        singleton_getter: g,
+        confirm_restart: off_rr - 4,
+        confirm_checkpoint: off_rc - 4,
+    })
+}
+
+fn resolve_user_settings_confirm_offsets(us: &Handle) -> Option<UserSettingsConfirmOffsets> {
+    static CACHED: OnceLock<Option<UserSettingsConfirmOffsets>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if us.is_null() {
+            return None;
+        }
+        let handlers = red4ext_abi::reloc::resolve(red4ext_abi::hashes::CBaseFunction_Handlers)?;
+        let decode_method = |name: &str| -> Option<(usize, usize)> {
+            // SAFETY: `us.instance` is a live `UserSettings` RTTI object.
+            let func = unsafe { crate::script_call::find_function(us.instance, name, 0) }?;
+            let reg = func.reg_index() as usize;
+            let handler_addr = cvr_engine::code::read::<usize>(handlers + reg * core::mem::size_of::<usize>())?;
+            if handler_addr < 0x10000 {
+                return None;
+            }
+            let bytes = cvr_engine::code::read::<[u8; 28]>(handler_addr)?;
+            parse_atomic_flag_setter(&bytes, handler_addr)
+        };
+        let cc = decode_method("ConfirmChanges")?;
+        let rc = decode_method("RejectChanges")?;
+        let rr = decode_method("RejectRestartToApply")?;
+        let rl = decode_method("RejectLoadLastCheckpointChanges")?;
+        let resolved = validate_confirm_pairs(cc, rc, rr, rl);
+        if let Some(off) = resolved {
+            cvr_host::log!(
+                "[VRGameSettings] resolved native UserSettings confirm flags: restart=+{:#x} checkpoint=+{:#x}\n",
+                off.confirm_restart,
+                off.confirm_checkpoint
+            );
+        } else {
+            cvr_host::log!("[VRGameSettings] WARNING: failed to validate native UserSettings confirm flag layout\n");
+        }
+        resolved
+    })
+}
+
+fn trigger_native_confirm_flag(us: &Handle, checkpoint: bool) -> bool {
+    let Some(off) = resolve_user_settings_confirm_offsets(us) else {
+        return false;
+    };
+    type GetSingletonFn = unsafe extern "C" fn() -> usize;
+    // SAFETY: `singleton_getter` was decoded from `UserSettings::ConfirmChanges` and verified identical across all four thunks.
+    let singleton = unsafe {
+        let getter: GetSingletonFn = core::mem::transmute(off.singleton_getter);
+        getter()
+    };
+    if singleton < 0x10000 {
+        return false;
+    }
+    let byte_off = if checkpoint { off.confirm_checkpoint } else { off.confirm_restart };
+    // SAFETY: verified atomic 32-bit flag inside `inGameConfigUserSettings`, written with the exact same atomic exchange
+    // as `sub_140B81DC0` (LoadLastCheckpoint dialog confirm callback) / `inGameConfigUserSettings::Process*Changes`.
+    unsafe {
+        let flag = AtomicI32::from_ptr((singleton + byte_off) as *mut i32);
+        flag.swap(1, Ordering::AcqRel);
+    }
+    true
+}
+
 fn do_apply(m: &mut Menu) {
     flush_all_sliders(m);
     let us = user_settings();
-    let rh = req_handler();
     if us.is_null() {
         return;
     }
@@ -927,9 +1070,17 @@ fn do_apply(m: &mut Menu) {
             return;
         }
         m.gsettings.confirm_checkpoint_until = 0.0;
-        if !rh.is_null() {
-            rt::call(&rh, "RequestSaveUserSettings", &[]);
-            rt::call(&rh, "LoadLastCheckpoint", &[A::B(true)]);
+        let committed = trigger_native_confirm_flag(&us, true);
+        if committed {
+            let mut s = shared_lock();
+            s.pending_checkpoint_stage = 1;
+            s.pending_checkpoint_ticks = 60;
+            refresh_pending_async_flag(&s);
+            cvr_host::log!("[VRGameSettings] Confirmed LoadLastCheckpoint changes; waiting for engine commit before save & reload\n");
+        } else {
+            // Fallback if thunk layout changed in a future patch: still try native dialog so changes are not silently dropped.
+            cvr_host::log!("[VRGameSettings] WARNING: native checkpoint confirm unavailable; falling back to RequestLoadLastCheckpointDialog\n");
+            rt::call(&us, "RequestLoadLastCheckpointDialog", &[]);
         }
         let msg = loc::tr("Загрузка контрольной точки…", "Loading last checkpoint…");
         toast(m, &msg);
@@ -943,13 +1094,31 @@ fn do_apply(m: &mut Menu) {
         rt::call(&us, "ConfirmChanges", &[]);
         // ConfirmChanges applies asynchronously on the next engine tick; schedule RequestSaveUserSettings once NeedsConfirmation clears!
         m.gsettings.pending_save_after_confirm = true;
+        let mut s = shared_lock();
+        s.pending_save_after_confirm = true;
+        refresh_pending_async_flag(&s);
         applied = true;
-    } else if f.modified || f.needs_restart {
+    } else if f.needs_restart {
+        if trigger_native_confirm_flag(&us, false) {
+            let mut s = shared_lock();
+            s.pending_save_after_restart = true;
+            refresh_pending_async_flag(&s);
+        } else {
+            m.gsettings.pending_save_ticks = m.gsettings.pending_save_ticks.max(3);
+            let mut s = shared_lock();
+            s.pending_save_ticks = s.pending_save_ticks.max(3);
+            refresh_pending_async_flag(&s);
+        }
+        applied = true;
+    } else if f.modified {
         m.gsettings.pending_save_ticks = m.gsettings.pending_save_ticks.max(3);
+        let mut s = shared_lock();
+        s.pending_save_ticks = s.pending_save_ticks.max(3);
+        refresh_pending_async_flag(&s);
         applied = true;
     }
     let f_after = read_pending_flags();
-    if f_after.needs_restart {
+    if f_after.needs_restart || f.needs_restart {
         let msg = game_loc_key("LocKey#76948", &loc::tr("Сохранено — требуется перезапуск игры", "Saved — restart required"));
         toast(m, &msg);
     } else if f_after.needs_checkpoint {
@@ -1189,15 +1358,27 @@ pub(super) fn leave(m: &mut Menu) {
     flush_all_sliders(m);
     let us = user_settings();
     if !us.is_null() {
-        let s = shared_lock();
-        let wants_save = m.gsettings.pending_save_after_confirm
-            || m.gsettings.pending_save_ticks > 0
-            || s.pending_save_after_confirm
-            || s.pending_save_ticks > 0;
-        drop(s);
+        let (wants_save, wants_restart, wants_checkpoint) = {
+            let s = shared_lock();
+            (
+                m.gsettings.pending_save_after_confirm
+                    || m.gsettings.pending_save_ticks > 0
+                    || s.pending_save_after_confirm
+                    || s.pending_save_ticks > 0,
+                s.pending_save_after_restart,
+                s.pending_checkpoint_stage > 0,
+            )
+        };
         if b(&us, "NeedsConfirmation", &[]) && !wants_save {
             rt::call(&us, "RejectChanges", &[]);
-        } else {
+        }
+        if b(&us, "NeedsRestartToApply", &[]) && !wants_restart {
+            rt::call(&us, "RejectRestartToApply", &[]);
+        }
+        if b(&us, "NeedsLoadLastCheckpoint", &[]) && !wants_checkpoint {
+            rt::call(&us, "RejectLoadLastCheckpointChanges", &[]);
+        }
+        if !wants_checkpoint && !wants_restart {
             let rh = req_handler();
             if !rh.is_null() && (wants_save || b(&us, "WasModifiedSinceLastSave", &[])) {
                 rt::call(&rh, "RequestSaveUserSettings", &[]);
@@ -1213,7 +1394,18 @@ pub(super) fn leave(m: &mut Menu) {
     pause_time(false);
     {
         let mut s = shared_lock();
-        *s = SharedGSettings::default();
+        let keep_restart = s.pending_save_after_restart;
+        let keep_ckpt_stage = s.pending_checkpoint_stage;
+        let keep_ckpt_ticks = s.pending_checkpoint_ticks;
+        let keep_save_ticks = if keep_restart || keep_ckpt_stage > 0 { s.pending_save_ticks } else { 0 };
+        *s = SharedGSettings {
+            pending_save_after_restart: keep_restart,
+            pending_checkpoint_stage: keep_ckpt_stage,
+            pending_checkpoint_ticks: keep_ckpt_ticks,
+            pending_save_ticks: keep_save_ticks,
+            ..SharedGSettings::default()
+        };
+        refresh_pending_async_flag(&s);
     }
     m.gsettings = GSettingsState::default();
     cvr_host::log!("[VRGameSettings] left native VR Game Settings menu cleanly\n");
@@ -1222,6 +1414,85 @@ pub(super) fn leave(m: &mut Menu) {
 pub(super) fn detach() {
     let mut s = shared_lock();
     *s = SharedGSettings::default();
+    refresh_pending_async_flag(&s);
+}
+
+/// Complete deferred settings commits/saves/checkpoint reloads even if the VR menu closes while waiting for
+/// `inGameConfigUserSettings::Update()` to drain pending changes. Zero-cost atomic check when idle.
+pub(super) fn tick_pending(m: &mut Menu) {
+    if !HAS_PENDING_ASYNC.load(Ordering::Acquire) {
+        return;
+    }
+    let f = read_pending_flags();
+    let mut do_save_now = false;
+    let mut do_load_checkpoint = false;
+    let mut dirty = false;
+    {
+        let mut s = shared_lock();
+        if s.pending_save_after_confirm && !f.needs_confirm {
+            s.pending_save_after_confirm = false;
+            s.pending_save_ticks = s.pending_save_ticks.max(2);
+            dirty = true;
+        }
+        if s.pending_save_after_restart && !f.needs_restart {
+            s.pending_save_after_restart = false;
+            s.pending_save_ticks = s.pending_save_ticks.max(2);
+            dirty = true;
+        }
+        if s.pending_checkpoint_stage == 1 {
+            if !f.needs_checkpoint {
+                // `inGameConfigUserSettings::ProcessLoadLastCheckpointChanges` committed the pending var(s)
+                // (e.g. Difficulty); persist UserSettings.json and wait 3 frames before reloading checkpoint.
+                do_save_now = true;
+                s.pending_checkpoint_stage = 2;
+                s.pending_checkpoint_ticks = 3;
+                dirty = true;
+            } else if s.pending_checkpoint_ticks > 1 {
+                s.pending_checkpoint_ticks -= 1;
+            } else {
+                cvr_host::log!("[VRGameSettings] WARNING: LoadLastCheckpoint commit timed out; proceeding with save & reload\n");
+                do_save_now = true;
+                s.pending_checkpoint_stage = 2;
+                s.pending_checkpoint_ticks = 2;
+            }
+        } else if s.pending_checkpoint_stage == 2 {
+            if s.pending_checkpoint_ticks > 1 {
+                s.pending_checkpoint_ticks -= 1;
+            } else {
+                s.pending_checkpoint_stage = 0;
+                s.pending_checkpoint_ticks = 0;
+                do_load_checkpoint = true;
+            }
+        }
+        if s.pending_save_ticks > 0 {
+            s.pending_save_ticks -= 1;
+            if s.pending_save_ticks == 0 && !f.needs_confirm && !f.needs_checkpoint && !f.needs_restart {
+                do_save_now = true;
+                dirty = true;
+            }
+        }
+        refresh_pending_async_flag(&s);
+    }
+    if do_save_now {
+        let rh = req_handler();
+        if !rh.is_null() {
+            rt::call(&rh, "RequestSaveUserSettings", &[]);
+            cvr_host::log!("[VRGameSettings] RequestSaveUserSettings flushed (modified={}, restart={}, ckpt={})\n", f.modified, f.needs_restart, f.needs_checkpoint);
+        }
+    }
+    if dirty && m.gsettings.active {
+        m.gsettings.dirty_scan = true;
+    }
+    if do_load_checkpoint {
+        if m.open {
+            super::menu_main::close(m);
+        }
+        let rh = req_handler();
+        if !rh.is_null() {
+            cvr_host::log!("[VRGameSettings] Dispatching LoadLastCheckpoint(true) after committed settings save\n");
+            rt::call(&rh, "LoadLastCheckpoint", &[A::B(true)]);
+        }
+    }
 }
 
 // ---- Row widget builders (matching menu_setview.rs VR holo style)
@@ -2236,24 +2507,10 @@ pub(super) fn update(m: &mut Menu, dt: f64, _c: V3, _r: V3, _u: V3, _moving: boo
     flush_due_sliders(m, now);
 
     // Handle any pending dev commands targeting the live VR settings UI
-    let (want_tab, want_refresh, want_action, want_deferred_save, want_save_ticks) = {
+    let (want_tab, want_refresh, want_action) = {
         let mut s = shared_lock();
-        let ticks = s.pending_save_ticks;
-        s.pending_save_ticks = 0;
-        (
-            s.pending_tab.take(),
-            std::mem::take(&mut s.pending_refresh),
-            s.pending_action.take(),
-            std::mem::take(&mut s.pending_save_after_confirm),
-            ticks,
-        )
+        (s.pending_tab.take(), std::mem::take(&mut s.pending_refresh), s.pending_action.take())
     };
-    if want_deferred_save {
-        m.gsettings.pending_save_after_confirm = true;
-    }
-    if want_save_ticks > 0 {
-        m.gsettings.pending_save_ticks = m.gsettings.pending_save_ticks.max(want_save_ticks);
-    }
     if let Some(ti) = want_tab {
         switch_tab(m, ti);
     }
@@ -2281,7 +2538,7 @@ pub(super) fn update(m: &mut Menu, dt: f64, _c: V3, _r: V3, _u: V3, _moving: boo
         m.gsettings.pending_save_ticks -= 1;
         if m.gsettings.pending_save_ticks == 0 {
             let f = read_pending_flags();
-            if !f.needs_confirm && !f.needs_checkpoint && (f.modified || f.needs_restart) {
+            if !f.needs_confirm && !f.needs_checkpoint && !f.needs_restart && f.modified {
                 let rh = req_handler();
                 if !rh.is_null() {
                     rt::call(&rh, "RequestSaveUserSettings", &[]);
@@ -2456,13 +2713,36 @@ pub(super) fn dev(arg: &str) -> String {
                 let mut s = shared_lock();
                 s.pending_save_after_confirm = true;
                 s.pending_refresh = true;
+                refresh_pending_async_flag(&s);
+            } else if f0.needs_checkpoint {
+                let ok = trigger_native_confirm_flag(&us, true);
+                if ok {
+                    let mut s = shared_lock();
+                    s.pending_checkpoint_stage = 1;
+                    s.pending_checkpoint_ticks = 60;
+                    s.pending_refresh = true;
+                    refresh_pending_async_flag(&s);
+                } else {
+                    rt::call(&us, "RequestLoadLastCheckpointDialog", &[]);
+                }
+            } else if f0.needs_restart {
+                let ok = trigger_native_confirm_flag(&us, false);
+                let mut s = shared_lock();
+                if ok {
+                    s.pending_save_after_restart = true;
+                } else {
+                    s.pending_save_ticks = s.pending_save_ticks.max(2);
+                }
+                s.pending_refresh = true;
+                refresh_pending_async_flag(&s);
             } else {
                 let mut s = shared_lock();
                 s.pending_save_ticks = s.pending_save_ticks.max(2);
                 s.pending_refresh = true;
+                refresh_pending_async_flag(&s);
             }
             let f1 = read_pending_flags();
-            format!("apply ok: confirm {}->{}, restart={}, modified={} (deferred_save=true)", f0.needs_confirm, f1.needs_confirm, f1.needs_restart, f1.modified)
+            format!("apply ok: confirm {}->{}, restart={}, ckpt={}, modified={} (async=true)", f0.needs_confirm, f1.needs_confirm, f1.needs_restart, f1.needs_checkpoint, f1.modified)
         }
         "reset" => {
             let us = user_settings();
@@ -2667,5 +2947,38 @@ mod tests {
         assert_eq!(format_key_binding("IK_LeftMouse"), "LMB");
         assert_eq!(format_key_binding("IK_None"), "—");
         assert_eq!(format_key_binding("IK_LShift"), "LShift");
+    }
+
+    #[test]
+    fn native_confirm_flag_decoder_matches_251_thunks() {
+        // Exact 28-byte thunks verified in Cyberpunk2077.exe 2.51:
+        // ConfirmChanges @ 0x140b81490 -> getter 0x1437eed80, offset +0x270 (624)
+        // RejectChanges  @ 0x140b814b0 -> getter 0x1437eed80, offset +0x274 (628)
+        // RejectRestart  @ 0x140b81500 -> getter 0x1437eed80, offset +0x27c (636)
+        // RejectCkpt     @ 0x140b81550 -> getter 0x1437eed80, offset +0x284 (644)
+        let reject_restart: [u8; 28] = [
+            0x48, 0x83, 0xec, 0x28, 0x48, 0xff, 0x02, 0xe8, 0x74, 0xd8, 0xc6, 0x02, 0xb9, 0x01, 0x00, 0x00, 0x00, 0x87,
+            0x88, 0x7c, 0x02, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ];
+        let reject_ckpt: [u8; 28] = [
+            0x48, 0x83, 0xec, 0x28, 0x48, 0xff, 0x02, 0xe8, 0x24, 0xd8, 0xc6, 0x02, 0xb9, 0x01, 0x00, 0x00, 0x00, 0x87,
+            0x88, 0x84, 0x02, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ];
+        let rr = parse_atomic_flag_setter(&reject_restart, 0x140b81500).unwrap();
+        let rl = parse_atomic_flag_setter(&reject_ckpt, 0x140b81550).unwrap();
+        assert_eq!(rr, (0x1437eed80, 636));
+        assert_eq!(rl, (0x1437eed80, 644));
+
+        let validated = validate_confirm_pairs((0x1437eed80, 624), (0x1437eed80, 628), rr, rl).unwrap();
+        assert_eq!(validated.singleton_getter, 0x1437eed80);
+        assert_eq!(validated.confirm_restart, 632);
+        assert_eq!(validated.confirm_checkpoint, 640);
+
+        // Corrupted opcode must fail safely instead of writing to an unknown offset.
+        let mut bad = reject_ckpt;
+        bad[17] = 0x90;
+        assert_eq!(parse_atomic_flag_setter(&bad, 0x140b81550), None);
+        // Mismatched singleton getter must fail validation.
+        assert_eq!(validate_confirm_pairs((0x1437eed80, 624), (0x1437eed80, 628), rr, (0x140000000, 644)), None);
     }
 }

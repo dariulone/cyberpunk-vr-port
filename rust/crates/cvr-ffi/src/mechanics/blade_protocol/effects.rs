@@ -27,10 +27,15 @@ use std::sync::Mutex;
 
 // Exact `world_surface.lua` constants
 const MAX_SCRATCH_MARKS: usize = 256;
+const MAX_SPARKS: usize = 2;
+const SPARK_LIFE: f32 = 0.20;
 const MARK_SPACING: f32 = 0.032;
 const START_TRAVEL: f32 = 0.032;
 const SAME_FACE_DOT: f32 = 0.90;
 const SAME_FACE_PLANE: f32 = 0.055;
+const CONTACT_REACH: f32 = 0.095;
+const HAND_RELEASE: f32 = 0.016;
+const HAND_RELEASE_TOUCH: f32 = 0.028;
 const SCRAPE_MIN_SPEED: f32 = 0.20;
 const SCRAPE_STOP_SPEED: f32 = 0.11;
 const SCRAPE_STOP_HOLD: f32 = 0.09;
@@ -52,6 +57,16 @@ const HEAT_GRACE_RESET: f32 = 0.35;
 const COOL_DURATION: f32 = 66.0;
 const WATER_COOL_RATE: f32 = 4.0;
 const HEAT_BURN_MIN: f32 = 0.32;
+const MAX_GLOW: f32 = 0.28;
+const MATERIAL_RESUME_TIME: f64 = 0.18;
+const DROP_MESH_ENT: &str = "pco_vr\\mantis\\blood_drop_red.ent";
+const FLICK_MESH_ENT: &str = "pco_vr\\mantis\\blood_flick_red.ent";
+const HEAT_SMOKE_MANTIS: &str = "pco_vr\\mantis\\pco_mantis_wall_smoke.effect";
+const HEAT_SMOKE_KATANA: [&str; 3] = [
+    "pco_vr\\katana\\tip_smoke.effect",
+    "pco_vr\\katana\\mid_smoke.effect",
+    "pco_vr\\katana\\edge_smoke.effect",
+];
 
 // Exact `blade_blood.lua` 0.9.33 (d0aad66) constants
 const MAX_BLOOD_DECALS: usize = 36;
@@ -110,6 +125,8 @@ const CORPSE_COOLDOWN: f64 = 0.28;
 
 /// Active `world_only` destructible attack filters (`attack_ptr -> (target_eid, created_at)`).
 static WORLD_ATTACKS: Mutex<Option<HashMap<usize, (u64, f64)>>> = Mutex::new(None);
+/// Per-`gameHitEvent` dedup (`hybrid_combat.reds:146 pcoMantisHeatApplied`) so thermal bonus never double-applies.
+static APPLIED_HEAT_HITS: Mutex<Option<HashMap<usize, f64>>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Default)]
 struct StrikeHeatSample {
@@ -117,13 +134,114 @@ struct StrikeHeatSample {
     base: [f32; 3],
     tip: [f32; 3],
     sampled_at: f64,
+    weapon_eid: u64,
+    is_hybrid: bool,
+    heat_exempt: bool,
     active: bool,
 }
 
 static STRIKE_HEAT: Mutex<[StrikeHeatSample; 2]> = Mutex::new([
-    StrikeHeatSample { heat: 0.0, base: [0.0; 3], tip: [0.0; 3], sampled_at: -10.0, active: false },
-    StrikeHeatSample { heat: 0.0, base: [0.0; 3], tip: [0.0; 3], sampled_at: -10.0, active: false },
+    StrikeHeatSample { heat: 0.0, base: [0.0; 3], tip: [0.0; 3], sampled_at: -10.0, weapon_eid: 0, is_hybrid: false, heat_exempt: false, active: false },
+    StrikeHeatSample { heat: 0.0, base: [0.0; 3], tip: [0.0; 3], sampled_at: -10.0, weapon_eid: 0, is_hybrid: false, heat_exempt: false, active: false },
 ]);
+
+const MAX_WOUNDS_PER_NPC: usize = 8;
+const MAX_WOUNDS_GLOBAL: usize = 16;
+const WOUND_TTL_SECS: f32 = 16.0;
+
+struct ActiveWound {
+    npc_eid: u64,
+    handle: Handle,
+    ttl: f32,
+}
+// SAFETY: FxInstance handles are created/killed strictly on game main thread.
+unsafe impl Send for ActiveWound {}
+static ACTIVE_WOUNDS: Mutex<VecDeque<ActiveWound>> = Mutex::new(VecDeque::new());
+
+/// Spawn a directional surface wound decal (`pco_vr\mantis\wound_{slash,thrust}{,_short}.effect`,
+/// matching `finisher_wounds.lua`, capped at 8/NPC, 16 global, 16 s TTL).
+pub fn spawn_surface_wound(
+    npc_eid: u64,
+    pos: [f32; 3],
+    dir: [f32; 3],
+    normal: [f32; 3],
+    is_thrust: bool,
+    is_short: bool,
+) {
+    if npc_eid == 0 || !super::CFG.blood_enabled.load(Ordering::Relaxed) {
+        return;
+    }
+    let path = match (is_thrust, is_short) {
+        (true, true) => "pco_vr\\mantis\\wound_thrust_short.effect",
+        (true, false) => "pco_vr\\mantis\\wound_thrust.effect",
+        (false, true) => "pco_vr\\mantis\\wound_slash_short.effect",
+        (false, false) => "pco_vr\\mantis\\wound_slash.effect",
+    };
+    if !super::depot_has(path) {
+        return;
+    }
+    let n = if len3(normal) > 0.1 { norm3(normal) } else { [0.0, 1.0, 0.0] };
+    let proj = sub3(dir, v3_mul(n, dot3(dir, n)));
+    let tangent = if len3(proj) > 0.05 {
+        norm3(proj)
+    } else if n[2].abs() < 0.9 {
+        norm3(cross3(n, [0.0, 0.0, 1.0]))
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let placed = v3_add(pos, v3_mul(n, 0.008));
+    let Some(fx) = spawn_fx_oriented(path, placed, tangent, n) else {
+        return;
+    };
+    if let Ok(mut list) = ACTIVE_WOUNDS.lock() {
+        let npc_cnt = list.iter().filter(|w| w.npc_eid == npc_eid).count();
+        if npc_cnt >= MAX_WOUNDS_PER_NPC {
+            if let Some(idx) = list.iter().position(|w| w.npc_eid == npc_eid) {
+                if let Some(old) = list.remove(idx) {
+                    if !old.handle.is_null() {
+                        rt::call(&old.handle, "Kill", &[]);
+                    }
+                }
+            }
+        }
+        while list.len() >= MAX_WOUNDS_GLOBAL {
+            if let Some(old) = list.pop_front() {
+                if !old.handle.is_null() {
+                    rt::call(&old.handle, "Kill", &[]);
+                }
+            }
+        }
+        list.push_back(ActiveWound { npc_eid, handle: fx, ttl: WOUND_TTL_SECS });
+    }
+}
+
+fn tick_active_wounds(dt: f32) {
+    if let Ok(mut list) = ACTIVE_WOUNDS.lock() {
+        let mut i = 0;
+        while i < list.len() {
+            list[i].ttl -= dt;
+            if list[i].ttl <= 0.0 {
+                if let Some(old) = list.remove(i) {
+                    if !old.handle.is_null() {
+                        rt::call(&old.handle, "Kill", &[]);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+fn clear_active_wounds() {
+    if let Ok(mut list) = ACTIVE_WOUNDS.lock() {
+        for old in list.drain(..) {
+            if !old.handle.is_null() {
+                rt::call(&old.handle, "Kill", &[]);
+            }
+        }
+    }
+}
 
 pub fn register_world_attack(attack_ptr: usize, target_eid: u64, now: f64) {
     let mut g = WORLD_ATTACKS.lock().unwrap_or_else(|p| p.into_inner());
@@ -143,9 +261,15 @@ pub fn clear_world_attacks() {
             m.clear();
         }
     }
+    if let Ok(mut g) = APPLIED_HEAT_HITS.lock() {
+        if let Some(m) = g.as_mut() {
+            m.clear();
+        }
+    }
     if let Ok(mut sh) = STRIKE_HEAT.lock() {
         *sh = [StrikeHeatSample::default(); 2];
     }
+    clear_active_wounds();
 }
 
 /// Vanilla memory-resident scratch decals verified in CP2077 2.50/2.51 (`world_surface.lua:29-66`).
@@ -193,8 +317,24 @@ pub fn thermal_ignite_chance(heat: f32) -> f32 {
 
 /// Applied inside `DamageSystem.DealDamages` (Before) — strictly hardened (`AIA_Hostile` + guard/immortal flags).
 pub fn apply_friction_heat_damage(hit: &Handle) {
-    if hit.is_null() || rt::field(hit, "projectionPipeline").is_some_and(|v| v.bool()) {
+    if hit.is_null() {
         return;
+    }
+    // Fast lock-only exit (~10 ns): skip ~25 RTTI queries on every melee hit whenever neither blade is hot!
+    let any_hot = STRIKE_HEAT
+        .lock()
+        .map(|sh| sh.iter().any(|s| s.active && !s.heat_exempt && s.heat > HEAT_BURN_MIN))
+        .unwrap_or(false);
+    if !any_hot || rt::field(hit, "projectionPipeline").is_some_and(|v| v.bool()) {
+        return;
+    }
+    let hit_ptr = hit.instance as usize;
+    let now = crate::mechanics::melee::real_time();
+    {
+        let g = APPLIED_HEAT_HITS.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().and_then(|m| m.get(&hit_ptr)).is_some_and(|&at| (now - at) < 1.5) {
+            return;
+        }
     }
     let target = rt::field(hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);
     if target.is_null() || !r::is_a(&target, "NPCPuppet") || r::b(&target, "IsDead", &[]) {
@@ -213,8 +353,18 @@ pub fn apply_friction_heat_damage(hit: &Handle) {
     if !rt::static_call("AttackData", "IsMelee", &[A::N(atk_ty)]).is_some_and(|o| Val::of(&o).bool()) {
         return;
     }
+    let atk_def = r::o(&data, "GetAttackDefinition", &[]);
+    if atk_def.is_null() || !r::is_a(&atk_def, "Attack_GameEffect") {
+        return;
+    }
     let instigator = r::o(&data, "GetInstigator", &[]);
     if instigator.is_null() || !r::is_a(&instigator, "PlayerPuppet") {
+        return;
+    }
+    let rinfo = r::static_gi("GameInstance", "GetRuntimeInfo", &[])
+        .map(|o| Val::of(&o).handle())
+        .unwrap_or_else(Handle::null);
+    if !rinfo.is_null() && r::b(&rinfo, "IsClient", &[]) {
         return;
     }
     let hostile = r::ev("EAIAttitude", "AIA_Hostile");
@@ -222,6 +372,9 @@ pub fn apply_friction_heat_damage(hit: &Handle) {
         .and_then(|o| Val::of(&o).num())
         .is_some_and(|att| (att - hostile).abs() < 0.5);
     if !is_hostile {
+        return;
+    }
+    if r::b(&data, "WasBlocked", &[]) || r::b(&data, "WasDeflectedAny", &[]) {
         return;
     }
     for flag in [
@@ -233,13 +386,30 @@ pub fn apply_friction_heat_damage(hit: &Handle) {
         "WasDeflected",
         "WasBulletDeflected",
         "CannotModifyDamage",
+        "DeterministicDamage",
         "ImmortalTarget",
         "FriendlyFireIgnored",
+        "TargetWasAlreadyDeadNoStatPool",
     ] {
         let fv = r::ev("hitFlag", flag);
         if fv >= 0.0 && rt::call(&data, "HasFlag", &[A::N(fv)]).is_some_and(|o| Val::of(&o).bool()) {
             return;
         }
+    }
+    let hit_weapon = r::o(&data, "GetWeapon", &[]);
+    let hit_weapon_eid = if hit_weapon.is_null() { 0 } else { crate::mechanics::melee::entity_id(&hit_weapon) };
+    let weapon_eligible = if hit_weapon.is_null() {
+        // Hybrid Mantis strikes fire `Attack_GameEffect` without a weapon handle (verified against `is_hybrid` sample below).
+        true
+    } else {
+        let id = r::id16(&hit_weapon, "GetItemID", &[]);
+        let mantis_ty = r::ev("gamedataItemType", "Cyb_MantisBlades");
+        let katana_ty = r::ev("gamedataItemType", "Wea_Katana");
+        rt::static_call("WeaponObject", "IsOfType", &[id.a(), A::N(mantis_ty)]).is_some_and(|o| Val::of(&o).bool())
+            || rt::static_call("WeaponObject", "IsOfType", &[id.a(), A::N(katana_ty)]).is_some_and(|o| Val::of(&o).bool())
+    };
+    if !weapon_eligible {
+        return;
     }
     let hit_pos = rt::field(hit, "hitPosition")
         .map(|v| {
@@ -247,22 +417,45 @@ pub fn apply_friction_heat_damage(hit: &Handle) {
             [a[0], a[1], a[2]]
         })
         .unwrap_or([0.0; 3]);
-    let now = crate::mechanics::melee::real_time();
+    // Exact `hybrid_combat.reds:123-163`: pick the CLOSEST deployed blade (including cold blades!), with a 0.055 m
+    // margin when 2 blades are deployed, so a cold right blade never steals a hot left blade's burn!
     let heat = {
         let sh = STRIKE_HEAT.lock().unwrap_or_else(|e| e.into_inner());
-        let active_count = sh.iter().filter(|s| s.active && (now - s.sampled_at) <= 0.18).count();
-        let max_d = if active_count >= 2 { 0.28 + 0.055 } else { 0.60 };
-        let mut best_heat = 0.0f32;
-        for s in sh.iter() {
-            if !s.active || (now - s.sampled_at) > 0.18 || s.heat <= HEAT_BURN_MIN {
+        let mut cands: [(f32, f32); 2] = [(999.0, 0.0); 2];
+        let mut active_count = 0usize;
+        for (i, s) in sh.iter().enumerate() {
+            if !s.active || (now - s.sampled_at) > 0.18 {
                 continue;
             }
-            let (d, _, _) = closest_segments(hit_pos, hit_pos, s.base, s.tip);
-            if d <= max_d && s.heat > best_heat {
-                best_heat = s.heat;
+            if hit_weapon.is_null() && !s.is_hybrid {
+                continue;
             }
+            if !hit_weapon.is_null() && s.weapon_eid != 0 && s.weapon_eid != hit_weapon_eid && !s.is_hybrid {
+                continue;
+            }
+            active_count += 1;
+            let (d, _, _) = closest_segments(hit_pos, hit_pos, s.base, s.tip);
+            let h = if s.heat_exempt { 0.0 } else { s.heat };
+            cands[i] = (d, h);
         }
-        best_heat
+        if active_count >= 2 {
+            let (dl, hl) = cands[0];
+            let (dr, hr) = cands[1];
+            if dl <= 0.28 && dl + 0.055 < dr {
+                hl
+            } else if dr <= 0.28 && dr + 0.055 < dl {
+                hr
+            } else if dl.min(dr) <= 0.28 {
+                if dl <= dr { hl } else { hr }
+            } else {
+                0.0
+            }
+        } else if active_count == 1 {
+            let (d, h) = if cands[0].0 < cands[1].0 { cands[0] } else { cands[1] };
+            if d <= 0.60 { h } else { 0.0 }
+        } else {
+            0.0
+        }
     };
     if heat <= HEAT_BURN_MIN {
         return;
@@ -271,6 +464,14 @@ pub fn apply_friction_heat_damage(hit: &Handle) {
     let total = rt::num(&computed, "GetTotalAttackValue", &[A::N(health_enum)]).unwrap_or(0.0) as f32;
     let bonus = thermal_bonus_damage(total, heat);
     if bonus >= 0.05 {
+        {
+            let mut g = APPLIED_HEAT_HITS.lock().unwrap_or_else(|e| e.into_inner());
+            let map = g.get_or_insert_with(HashMap::new);
+            if map.len() > 64 {
+                map.retain(|_, &mut at| (now - at) < 1.5);
+            }
+            map.insert(hit_ptr, now);
+        }
         let therm_enum = r::ev("gamedataDamageType", "Thermal");
         rt::call(&computed, "AddAttackValue", &[A::N(f64::from(bonus)), A::N(therm_enum)]);
         let chance = thermal_ignite_chance(heat);
@@ -282,12 +483,7 @@ pub fn apply_friction_heat_damage(hit: &Handle) {
                     .is_some_and(|o| Val::of(&o).bool());
                 if !has_burn {
                     let pid = crate::mechanics::melee::entity_id(&instigator);
-                    let pid_buf = [pid, 0u64];
-                    rt::static_call(
-                        "StatusEffectHelper",
-                        "ApplyStatusEffect",
-                        &[A::H(&target), A::Name(burn_id), A::P(pid_buf.as_ptr().cast())],
-                    );
+                    super::apply_status_effect_with_instigator(&target, burn_id, pid);
                 }
             }
         }
@@ -349,20 +545,35 @@ struct SurfaceHit {
 }
 
 struct FallingDrop {
+    mesh_id: Option<u64>,
+    mesh_ent: WeakHandle,
+    fx: Option<Handle>,
+    origin: [f32; 3],
+    elapsed: f32,
     remaining: f32,
     hit: Option<SurfaceHit>,
     side: usize,
 }
 
+struct TrailParticle {
+    mesh_id: u64,
+    entity: WeakHandle,
+    delay: f32,
+}
+
 struct BloodTrail {
     origin: [f32; 3],
     velocity: [f32; 3],
+    rotation: [f32; 4],
     duration: f32,
     elapsed: f32,
     hit: Option<SurfaceHit>,
     spawned: usize,
+    particles: Vec<TrailParticle>,
+    spawn_failed: bool,
     fx: Option<Handle>,
     fx_active: bool,
+    fx_checked: bool,
     side: usize,
 }
 
@@ -370,9 +581,12 @@ struct BloodTrail {
 pub struct BloodTickCtx<'a> {
     pub raw_hands: [Option<[f32; 3]>; 2],
     pub prev_raw_hands: [Option<[f32; 3]>; 2],
+    pub blade_wrists: [Option<[f32; 3]>; 2],
+    pub physx_touch: [bool; 2],
     pub blocked: [bool; 2],
     pub katana_busy: [bool; 2],
     pub near_npcs: &'a [[f32; 3]],
+    pub element: &'a str,
 }
 
 impl Default for BloodTickCtx<'static> {
@@ -380,9 +594,12 @@ impl Default for BloodTickCtx<'static> {
         Self {
             raw_hands: [None, None],
             prev_raw_hands: [None, None],
+            blade_wrists: [None, None],
+            physx_touch: [false, false],
             blocked: [false, false],
             katana_busy: [false, false],
             near_npcs: &[],
+            element: "physical",
         }
     }
 }
@@ -399,6 +616,7 @@ struct HandSurfaceState {
     rev_dist: f32,
     rev_count: u32,
     normal: [f32; 3],
+    point: Option<[f32; 3]>,
     material_fam: Option<SurfaceFamily>,
     last_tip: Option<[f32; 3]>,
     mark_anchor: Option<[f32; 3]>,
@@ -422,6 +640,7 @@ impl HandSurfaceState {
         self.rev_dist = 0.0;
         self.rev_count = 0;
         self.last_tip = None;
+        self.point = None;
         self.mark_anchor = None;
         self.friction_speed = 0.0;
     }
@@ -442,6 +661,7 @@ struct HandThermalBlood {
     drip_at: f64,
     drip_step: u32,
     last_blood_at: f64,
+    last_flesh_hit: f64,
     unblocked_at: f64,
     draw_at: Option<f64>,
     busy_until: f64,
@@ -452,10 +672,77 @@ struct HandThermalBlood {
     cloth: Option<ClothContact>,
     approach: Option<ApproachCache>,
     cloth_pulse_at: f64,
+    last_was_sword: bool,
     last_stage_applied: i32,
-    last_blood_applied: bool,
+    last_blood_tier: u8,
     last_faces_applied: u8,
+    mantis_next_at: f64,
     base_appearance: Option<String>,
+    smoke_fx: Option<Handle>,
+    smoke_path: &'static str,
+    smoke_age: f32,
+    smoke_retry: f32,
+    glow_light: WeakHandle,
+    glow_owner: u64,
+    glow_base: f32,
+    glow_last: Option<f32>,
+    glow_retry: f32,
+    friction_board: Option<Handle>,
+    friction_owner: WeakHandle,
+    friction_heat: f32,
+    friction_start: Option<f64>,
+    friction_ready_at: f64,
+}
+
+/// Independent overlay entity lifecycle for knives (`pco_vr\katana\knife_*.ent`) and custom/unready katanas
+/// (`pco_vr\katana\surface.ent`), matching `katana.lua:449-672`.
+struct BladeSurfaceOverlay {
+    owner_eid: u64,
+    spawn_id: Option<u64>,
+    entity: WeakHandle,
+    created_at: f64,
+    spawns: u8,
+    asset: &'static str,
+    finish_ready: bool,
+    verify_at: f64,
+    next_finish: f64,
+    applied_mask: u64,
+    use_fallback: bool,
+}
+
+impl Default for BladeSurfaceOverlay {
+    fn default() -> Self {
+        Self {
+            owner_eid: 0,
+            spawn_id: None,
+            entity: WeakHandle::null(),
+            created_at: 0.0,
+            spawns: 0,
+            asset: "",
+            finish_ready: false,
+            verify_at: 0.0,
+            next_finish: 0.0,
+            applied_mask: 0,
+            use_fallback: false,
+        }
+    }
+}
+
+impl BladeSurfaceOverlay {
+    fn drop_entity(&mut self) {
+        if let Some(id) = self.spawn_id.take() {
+            crate::mechanics::lobby_spawn::delete(Some(id));
+        }
+        self.entity = WeakHandle::null();
+        self.finish_ready = false;
+        self.verify_at = 0.0;
+        self.applied_mask = 0;
+    }
+
+    fn reset(&mut self) {
+        self.drop_entity();
+        *self = Self::default();
+    }
 }
 
 struct TimedFx {
@@ -476,24 +763,38 @@ pub struct EffectsState {
     surface: [HandSurfaceState; 2],
     tb: [HandThermalBlood; 2],
     scratch_marks: VecDeque<Handle>,
+    sparks: VecDeque<TimedFx>,
     blood_decals: VecDeque<TimedFx>,
     pending_drops: Vec<FallingDrop>,
     trails: [Option<BloodTrail>; 2],
     detached_trails: [Option<BloodTrail>; 2],
+    slot_weapon_eid: u64,
+    slot_comp: WeakHandle,
     step_seq: u32,
     holster_store: HashMap<u64, (f32, f32, f32, u8, f64)>, // tdbid -> (heat, blood, wet, faces, saved_at)
     corpse_severed: HashMap<u64, (u32, f64)>,              // npc_eid -> (part_mask, last_at)
+    recent_severs: HashMap<u64, f64>,                      // npc_eid -> last sever timestamp (14 s window)
     active_weapon_tdbid: u64,
+    active_weapon_side: usize,
+    active_weapon_is_blade: bool,
     clash_touching: bool,
     clash_at: f64,
+    rub_prev_dist: Option<f32>,
+    rub_prev_bl: Option<([f32; 3], [f32; 3])>,
+    rub_prev_br: Option<([f32; 3], [f32; 3])>,
+    rub_near_at: f64,
     rub_spark_at: f64,
     rub_haptic_at: f64,
     rub_sound_at: f64,
+    gore_runners_checked: bool,
+    has_gore_runners: bool,
     corpse_retries: Vec<CorpseDismRetry>,
     cached_katana_overlay: WeakHandle,
     cached_katana_eid: u64,
+    katana_surface: BladeSurfaceOverlay,
     cached_mantis_edges: [WeakHandle; 2],
     cached_mantis_eid: u64,
+    cached_mantis_scan_at: f64,
     pub scratch_count: u32,
     pub tire_pop_count: u32,
     pub clash_count: u32,
@@ -508,28 +809,42 @@ impl Default for EffectsState {
         Self {
             surface: [HandSurfaceState::default(), HandSurfaceState::default()],
             tb: [
-                HandThermalBlood { faces: 3, last_blood_at: -10.0, unblocked_at: -10.0, chiburi_at: -10.0, ..Default::default() },
-                HandThermalBlood { faces: 3, last_blood_at: -10.0, unblocked_at: -10.0, chiburi_at: -10.0, ..Default::default() },
+                HandThermalBlood { faces: 3, last_stage_applied: -1, last_blood_tier: 255, last_faces_applied: 255, last_blood_at: -10.0, last_flesh_hit: -10.0, unblocked_at: -10.0, chiburi_at: -10.0, ..Default::default() },
+                HandThermalBlood { faces: 3, last_stage_applied: -1, last_blood_tier: 255, last_faces_applied: 255, last_blood_at: -10.0, last_flesh_hit: -10.0, unblocked_at: -10.0, chiburi_at: -10.0, ..Default::default() },
             ],
             scratch_marks: VecDeque::with_capacity(MAX_SCRATCH_MARKS + 4),
+            sparks: VecDeque::with_capacity(MAX_SPARKS + 2),
             blood_decals: VecDeque::with_capacity(MAX_BLOOD_DECALS + 4),
             pending_drops: Vec::new(),
             trails: [None, None],
             detached_trails: [None, None],
+            slot_weapon_eid: 0,
+            slot_comp: WeakHandle::null(),
             step_seq: 0,
             holster_store: HashMap::new(),
             corpse_severed: HashMap::new(),
+            recent_severs: HashMap::new(),
             active_weapon_tdbid: 0,
+            active_weapon_side: 1,
+            active_weapon_is_blade: false,
             clash_touching: false,
             clash_at: -10.0,
+            rub_prev_dist: None,
+            rub_prev_bl: None,
+            rub_prev_br: None,
+            rub_near_at: -10.0,
             rub_spark_at: -10.0,
             rub_haptic_at: -10.0,
             rub_sound_at: -10.0,
+            gore_runners_checked: false,
+            has_gore_runners: false,
             corpse_retries: Vec::new(),
             cached_katana_overlay: WeakHandle::null(),
             cached_katana_eid: 0,
+            katana_surface: BladeSurfaceOverlay::default(),
             cached_mantis_edges: [WeakHandle::null(), WeakHandle::null()],
             cached_mantis_eid: 0,
+            cached_mantis_scan_at: -10.0,
             scratch_count: 0,
             tire_pop_count: 0,
             clash_count: 0,
@@ -545,6 +860,9 @@ impl EffectsState {
     pub fn reset(&mut self) {
         for side in 0..2 {
             release_cloth_contact(&mut self.tb[side], side);
+            stop_heat_smoke(&mut self.tb[side]);
+            restore_heat_light(&mut self.tb[side]);
+            stop_friction_effect(&mut self.tb[side], side);
             if let Some(t) = self.trails[side].take() {
                 clear_blood_trail(t);
             }
@@ -552,7 +870,14 @@ impl EffectsState {
                 clear_blood_trail(t);
             }
         }
-        self.pending_drops.clear();
+        for drop in self.pending_drops.drain(..) {
+            clear_falling_drop(drop);
+        }
+        for fx in self.sparks.drain(..) {
+            if !fx.handle.is_null() {
+                rt::call(&fx.handle, "Kill", &[]);
+            }
+        }
         for fx in self.scratch_marks.drain(..) {
             if !fx.is_null() {
                 rt::call(&fx, "Kill", &[]);
@@ -563,6 +888,7 @@ impl EffectsState {
                 rt::call(&fx.handle, "Kill", &[]);
             }
         }
+        self.katana_surface.reset();
         clear_world_attacks();
         *self = Self::default();
     }
@@ -669,6 +995,18 @@ impl EffectsState {
         self.tb[side.min(1)].blood
     }
 
+    pub fn overlay_summary(&self) -> String {
+        let ov = &self.katana_surface;
+        let ent_ok = !ov.entity.lock().is_null();
+        let baked_ok = !self.cached_katana_overlay.lock().is_null();
+        let m_l = !self.cached_mantis_edges[0].lock().is_null();
+        let m_r = !self.cached_mantis_edges[1].lock().is_null();
+        format!(
+            "baked_katana={baked_ok} mantis_edges=({m_l},{m_r}) dyn_overlay(asset='{}',live={ent_ok},ready={},mask={:#x},fallback={})",
+            ov.asset, ov.finish_ready, ov.applied_mask, ov.use_fallback
+        )
+    }
+
     pub fn set_heat(&mut self, side: usize, val: f32) {
         if side < 2 {
             self.tb[side].heat = val.clamp(0.0, 1.0);
@@ -688,11 +1026,16 @@ impl EffectsState {
         if side < 2 && amount > 0.0 {
             let now = crate::mechanics::melee::real_time();
             let tb = &mut self.tb[side];
+            let was = tb.blood;
             tb.blood = (tb.blood + amount).clamp(0.0, 1.0);
             tb.wet = tb.blood;
             tb.faces = 3;
             tb.wipe = None;
             tb.last_blood_at = now;
+            tb.last_flesh_hit = now;
+            if was <= DRIP_MIN_LEVEL && tb.blood >= DRIP_MIN_LEVEL {
+                tb.drip_at = now + 0.45;
+            }
         }
     }
 
@@ -722,8 +1065,8 @@ impl EffectsState {
             let t = cross3(contact.normal, [0.0, 0.0, 1.0]);
             if len3(t) > 0.05 { norm3(t) } else { [1.0, 0.0, 0.0] }
         };
-        self.spawn_scratch_decal(contact.family, contact.pos, contact.normal, tangent);
-        self.spawn_spark_if_applicable(contact.family, contact.pos, contact.normal, tangent, 2.8);
+        self.spawn_scratch_decal(contact.family, contact.pos, contact.normal, tangent, None);
+        self.spawn_spark_if_applicable(contact.family, contact.pos, contact.normal, tangent, 2.8, "physical");
         play_sound(player, "w_cyb_mantis_scrape_fast");
         play_haptic(if side == 0 { 1 } else { 2 }, 0.55, 25.0);
         self.surface[side].mark_anchor = Some(contact.pos);
@@ -731,40 +1074,95 @@ impl EffectsState {
         self.surface[side].sound_at = now;
     }
 
-    pub fn sync_weapon_persistence(&mut self, weapon: &Handle, now: f64) {
-        let cur_tdb = if weapon.is_null() {
-            0
+    /// 1:1 `world_surface.lua:311-329` (`Surface:stab`): spawn material-specific burst, decal, and cue on surface stab!
+    pub fn spawn_surface_stab_fx(&mut self, player: &Handle, point: [f32; 3], normal: [f32; 3], raw_mat: &str) {
+        let spec = super::surface_stab::stab_material_of(raw_mat);
+        if spec.depth <= 0.0 {
+            return;
+        }
+        let n = norm3(normal);
+        if let Some(burst) = spec.burst {
+            let _ = spawn_fx_simple(burst, v3_add(point, v3_mul(n, 0.01)), n);
+        }
+        let up = if n[2].abs() > 0.9 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        self.spawn_scratch_decal(spec.like_family, point, n, up, spec.mark);
+        if let Some(cue) = spec.cue {
+            play_sound(player, cue);
         } else {
-            r::id16(weapon, "GetItemID", &[]).tdbid()
+            play_surface_cue(player, spec.like_family, 1.0);
+        }
+    }
+
+    pub fn sync_weapon_persistence(&mut self, weapon: &Handle, now: f64) {
+        let (cur_tdb, cur_is_blade) = if weapon.is_null() {
+            (0u64, false)
+        } else {
+            let id = r::id16(weapon, "GetItemID", &[]);
+            let tdb = id.tdbid();
+            let mantis_ty = r::ev("gamedataItemType", "Cyb_MantisBlades");
+            let katana_ty = r::ev("gamedataItemType", "Wea_Katana");
+            let knife_ty = r::ev("gamedataItemType", "Wea_Knife");
+            let short_ty = r::ev("gamedataItemType", "Wea_ShortBlade");
+            let is_b = rt::static_call("WeaponObject", "IsOfType", &[id.a(), A::N(mantis_ty)]).is_some_and(|o| Val::of(&o).bool())
+                || rt::static_call("WeaponObject", "IsOfType", &[id.a(), A::N(katana_ty)]).is_some_and(|o| Val::of(&o).bool())
+                || rt::static_call("WeaponObject", "IsOfType", &[id.a(), A::N(knife_ty)]).is_some_and(|o| Val::of(&o).bool())
+                || (short_ty >= 0.0
+                    && rt::static_call("WeaponObject", "IsOfType", &[id.a(), A::N(short_ty)]).is_some_and(|o| Val::of(&o).bool()));
+            (tdb, is_b)
         };
         if cur_tdb == self.active_weapon_tdbid {
             return;
         }
-        if self.active_weapon_tdbid != 0 {
-            for side in 0..2 {
-                self.detach_trail(side);
-                release_cloth_contact(&mut self.tb[side], side);
-            }
-            let h = self.tb[0].heat.max(self.tb[1].heat);
-            let b = self.tb[0].blood.max(self.tb[1].blood);
-            let w = self.tb[0].wet.max(self.tb[1].wet);
-            let f = self.tb[0].faces | self.tb[1].faces;
+        // Save ONLY the previous blade weapon's own hand (never mixing Hybrid side or saving firearm TweakDBIDs!).
+        if self.active_weapon_tdbid != 0 && self.active_weapon_is_blade {
+            let prev_side = self.active_weapon_side.min(1);
+            self.detach_trail(prev_side);
+            release_cloth_contact(&mut self.tb[prev_side], prev_side);
+            let h = self.tb[prev_side].heat;
+            let b = self.tb[prev_side].blood;
+            let w = self.tb[prev_side].wet;
+            let f = self.tb[prev_side].faces;
             if h > 0.005 || b > 0.005 {
                 self.holster_store.insert(self.active_weapon_tdbid, (h, b, w, f, now));
+            } else {
+                self.holster_store.remove(&self.active_weapon_tdbid);
             }
         }
+        let draw_side = if crate::mechanics::weapon_in_left_hand() { 0 } else { 1 };
         self.active_weapon_tdbid = cur_tdb;
-        if let Some(&(saved_h, saved_b, saved_w, saved_f, saved_at)) = self.holster_store.get(&cur_tdb) {
-            let elapsed = (now - saved_at).max(0.0) as f32;
-            let cooled = (saved_h - elapsed * (0.65 + 0.70 * saved_h * 0.5) / COOL_DURATION).max(0.0);
-            let dried_w = (saved_w - elapsed * BLOOD_DRY_RATE * 0.35).max(0.0);
-            let draw_side = if crate::mechanics::weapon_in_left_hand() { 0 } else { 1 };
-            self.tb[draw_side].heat = cooled;
-            self.set_blood_level(draw_side, saved_b, now, saved_f, dried_w, false);
-        } else if cur_tdb != 0 {
-            let draw_side = if crate::mechanics::weapon_in_left_hand() { 0 } else { 1 };
-            self.tb[draw_side].draw_at = Some(now);
-            self.tb[draw_side].unblocked_at = now;
+        self.active_weapon_side = draw_side;
+        self.active_weapon_is_blade = cur_is_blade;
+
+        // Always reset visual caches & drop any previous knife/katana surface overlay on weapon change!
+        self.cached_katana_eid = 0;
+        self.cached_katana_overlay = WeakHandle::null();
+        self.katana_surface.reset();
+        self.cached_mantis_eid = 0;
+        for s in 0..2 {
+            self.tb[s].last_stage_applied = -1;
+            self.tb[s].last_blood_tier = 255;
+            self.tb[s].last_faces_applied = 255;
+        }
+        // Clear the weapon hand's previous blade state so Katana A never leaks onto Katana B or retracted Mantis.
+        self.tb[draw_side].heat = 0.0;
+        self.tb[draw_side].blood = 0.0;
+        self.tb[draw_side].wet = 0.0;
+        self.tb[draw_side].faces = 3;
+        self.tb[draw_side].last_was_sword = false;
+        self.tb[draw_side].wipe = None;
+        self.tb[draw_side].chiburi = ChiburiTrack::default();
+
+        if cur_is_blade {
+            if let Some(&(saved_h, saved_b, saved_w, saved_f, saved_at)) = self.holster_store.get(&cur_tdb) {
+                let elapsed = (now - saved_at).max(0.0) as f32;
+                let cooled = (saved_h - elapsed * (0.65 + 0.70 * saved_h * 0.5) / COOL_DURATION).max(0.0);
+                let dried_w = (saved_w - elapsed * BLOOD_DRY_RATE * 0.35).max(0.0);
+                self.tb[draw_side].heat = cooled;
+                self.set_blood_level(draw_side, saved_b, now, saved_f, dried_w, false);
+            } else {
+                self.tb[draw_side].draw_at = Some(now);
+                self.tb[draw_side].unblocked_at = now;
+            }
         }
     }
 
@@ -785,6 +1183,7 @@ impl EffectsState {
         now: f64,
     ) {
         self.sync_weapon_persistence(weapon, now);
+        self.age_sparks(dt);
         self.tick_blood_decal_ttl(dt);
         self.tick_falling_drops(dt);
         self.tick_detached_trails(dt, true);
@@ -795,84 +1194,150 @@ impl EffectsState {
         let blood_on = cfg.blood_enabled.load(Ordering::Relaxed);
         let corpse_on = cfg.corpse_dismember_enabled.load(Ordering::Relaxed);
 
-        // 1. Blade-to-Blade Clash & Sustained Rub (0.036 m enter / 0.052 m exit hysteresis!).
+        // 1. Exact `init.lua:4567-4656` Blade-to-Blade Clash & Sustained Rub (0.036 m enter / 0.052 m exit):
+        // locomotion-invariant 3D relative velocity at exact contact points `(s, t)` projected into the two-blade plane.
         let mut clash_active = false;
         if let (Some(bl), Some(br)) = (blades[0], blades[1]) {
-            let (dist, c1, c2) = closest_segments(bl.base, bl.tip, br.base, br.tip);
-            let rel_v = sub3(bl.vel, br.vel);
-            let rel_speed = len3(rel_v);
-            let mid = v3_mul(v3_add(c1, c2), 0.5);
-            let dir = norm3(v3_add(bl.normal, br.normal));
-            if !self.clash_touching && dist <= CLASH_ENTER_DIST {
-                self.clash_touching = true;
+            let dl0 = sub3(bl.tip, bl.base);
+            let dr0 = sub3(br.tip, br.base);
+            let (dist, p_l, p_r, s_param, t_param) = super::closest_segments_st(bl.base, bl.tip, br.base, br.tip);
+            let closing_speed = match self.rub_prev_dist {
+                Some(prev_d) if dt > 1e-4 => (prev_d - dist) / dt,
+                _ => 0.0,
+            };
+            let rub_speed = match (self.rub_prev_bl, self.rub_prev_br) {
+                (Some((pbl_b, pbl_seg)), Some((pbr_b, pbr_seg))) if dt > 1e-4 => {
+                    let prev_pl = v3_add(pbl_b, v3_mul(pbl_seg, s_param));
+                    let prev_pr = v3_add(pbr_b, v3_mul(pbr_seg, t_param));
+                    let mut v_rel = v3_mul(sub3(sub3(p_l, prev_pl), sub3(p_r, prev_pr)), 1.0 / dt);
+                    let pn = cross3(dl0, dr0);
+                    let pnl = len3(pn);
+                    if pnl > 1e-4 {
+                        let plane_n = v3_mul(pn, 1.0 / pnl);
+                        v_rel = sub3(v_rel, v3_mul(plane_n, dot3(v_rel, plane_n)));
+                    } else if len3(dl0) > 1e-4 {
+                        let ul = norm3(dl0);
+                        v_rel = v3_mul(ul, dot3(v_rel, ul));
+                    } else if len3(dr0) > 1e-4 {
+                        let ur = norm3(dr0);
+                        v_rel = v3_mul(ur, dot3(v_rel, ur));
+                    }
+                    len3(v_rel)
+                }
+                _ => 0.0,
+            };
+            self.rub_prev_dist = Some(dist);
+            self.rub_prev_bl = Some((bl.base, dl0));
+            self.rub_prev_br = Some((br.base, dr0));
+
+            if dist > CLASH_EXIT_DIST {
+                self.clash_touching = false;
+            } else if self.clash_touching || dist <= CLASH_ENTER_DIST {
                 clash_active = true;
-                if (now - self.clash_at) >= CLASH_COOLDOWN {
-                    self.clash_at = now;
+                self.rub_near_at = now;
+                let contact = v3_mul(v3_add(p_l, p_r), 0.5);
+                let mut spray = {
+                    let c = cross3(dl0, dr0);
+                    if len3(c) > 1e-4 { norm3(c) } else { [0.0, 0.0, 1.0] }
+                };
+                if spray[2] < -0.35 {
+                    spray = v3_mul(spray, -1.0);
+                }
+                if !self.clash_touching {
+                    self.clash_touching = true;
                     self.clash_count += 1;
-                    if rel_speed >= CLASH_HARD_SPEED {
-                        let fx = if rel_speed >= 2.60 {
+                    let impact_speed = closing_speed.max(rub_speed);
+                    if impact_speed >= CLASH_HARD_SPEED && (now - self.rub_spark_at) >= 0.18 {
+                        self.rub_spark_at = now;
+                        let fx = if impact_speed >= 2.60 {
                             "base\\fx\\weapons\\impacts\\metal\\melee\\imp_metal_refl_chainsword.effect"
                         } else {
                             "base\\fx\\weapons\\impacts\\metal\\melee\\imp_metal_refl_katana.effect"
                         };
-                        spawn_fx_simple(fx, mid, dir);
-                        play_sound(player, "w_cyb_mantis_ring");
-                        play_sound(player, "w_melee_katana_bending_sparks");
-                        play_haptic(3, (0.44 + rel_speed * 0.12).min(0.95), 38.0);
-                        if heat_on {
-                            if !bl.heat_exempt {
-                                self.tb[0].heat = (self.tb[0].heat + 0.08).min(1.0);
-                            }
-                            if !br.heat_exempt {
-                                self.tb[1].heat = (self.tb[1].heat + 0.08).min(1.0);
-                            }
-                        }
-                    } else {
-                        // Gentle touch: quiet click + light haptic, NO sparks!
-                        play_sound(player, "w_cyb_mantis_mechanical");
-                        play_haptic(3, 0.20, 20.0);
+                        spawn_fx_simple(fx, contact, spray);
                     }
-                }
-            } else if self.clash_touching {
-                if dist > CLASH_EXIT_DIST {
-                    self.clash_touching = false;
-                } else {
-                    clash_active = true;
-                    // Sustained blade-on-blade rub (>= 0.65 m/s relative motion).
-                    if rel_speed >= CLASH_RUB_SPEED {
-                        if (now - self.rub_spark_at) >= 0.18 {
-                            self.rub_spark_at = now;
-                            spawn_fx_simple(
-                                "base\\fx\\weapons\\impacts\\metal\\melee\\imp_metal_refl_katana.effect",
-                                mid,
-                                dir,
-                            );
-                        }
-                        if (now - self.rub_haptic_at) >= 0.10 {
-                            self.rub_haptic_at = now;
-                            play_haptic(3, (0.12 + 0.08 * rel_speed).min(0.28), 20.0);
-                        }
-                        if (now - self.rub_sound_at) >= 0.30 {
-                            self.rub_sound_at = now;
-                            play_sound(player, "w_cyb_mantis_scrape_medium");
-                        }
+                    if (now - self.rub_sound_at) >= 0.22 {
+                        self.rub_sound_at = now;
+                        play_sound(player, "w_cyb_mantis_scrape_medium");
+                    }
+                    if (now - self.rub_haptic_at) >= 0.14 {
+                        self.rub_haptic_at = now;
+                        let (amp, ms) = if impact_speed >= CLASH_HARD_SPEED { (0.44, 38.0) } else { (0.20, 20.0) };
+                        play_haptic(3, amp, ms);
+                    }
+                } else if rub_speed >= CLASH_RUB_SPEED {
+                    if (now - self.rub_spark_at) >= 0.18 {
+                        self.rub_spark_at = now;
+                        spawn_fx_simple(
+                            "base\\fx\\weapons\\impacts\\metal\\melee\\imp_metal_refl_katana.effect",
+                            contact,
+                            spray,
+                        );
+                    }
+                    if (now - self.rub_haptic_at) >= 0.10 {
+                        self.rub_haptic_at = now;
+                        play_haptic(3, (0.12 + 0.08 * rub_speed).min(0.28), 20.0);
+                    }
+                    if (now - self.rub_sound_at) >= 0.30 {
+                        self.rub_sound_at = now;
+                        let cue = if rub_speed >= 1.45 {
+                            "w_cyb_mantis_scrape_fast"
+                        } else {
+                            "w_cyb_mantis_scrape_medium"
+                        };
+                        play_sound(player, cue);
                     }
                 }
             }
         } else {
             self.clash_touching = false;
+            self.rub_prev_dist = None;
+            self.rub_prev_bl = None;
+            self.rub_prev_br = None;
         }
+        let rub_grace = clash_active || (now - self.rub_near_at) < 0.18;
 
         // 2. Per-hand world surface scratching, destructibles, tire popping, corpse dismemberment, heat, and blood!
         for side in 0..2 {
             self.surface[side].friction_speed = 0.0;
-            let direct_heat_add = slide_heat[side] + parry_heat[side];
+            let direct_heat_add = parry_heat[side];
 
             if let Some(blade) = blades[side] {
-                if let Some(contact) = contacts[side].as_ref() {
+                self.tb[side].last_was_sword = blade.is_katana || blade.is_knife;
+                let blocked_surface = blood_ctx.blocked[side]
+                    || rub_grace
+                    || (now - self.tb[side].last_flesh_hit) < 0.35;
+                let raw_tip = match (blood_ctx.raw_hands[side], blood_ctx.blade_wrists[side]) {
+                    (Some(rh), Some(bw)) => {
+                        let sh = sub3(rh, bw);
+                        if len3(sh) <= 0.55 { Some(v3_add(blade.tip, sh)) } else { None }
+                    }
+                    _ => None,
+                };
+                let physx_touch = blood_ctx.physx_touch[side];
+                // Exact `world_surface.lua:362-415`: run 5-stage probe (retained face + `raw_tip` push vector) BEFORE
+                // falling back to Stage 2's generic raycast so adjacent faces/NPCs never bypass retained surface tracking!
+                let effective_contact = if contacts[side].as_ref().is_some_and(|c| c.is_flesh) {
+                    contacts[side].clone()
+                } else if scratch_on && !blocked_surface {
+                    self.probe_world_surface(side, &blade, prev_blades[side].as_ref(), raw_tip, physx_touch, dt)
+                        .or_else(|| contacts[side].clone())
+                } else {
+                    contacts[side].clone()
+                };
+                if let Some(contact) = effective_contact.as_ref() {
                     if contact.is_flesh {
                         self.surface[side].reset_contact();
+                        // Corpse ragdoll impulse (`impact.lua`) + post-mortem dismemberment (`impale.lua`).
+                        let corpse_ent = contact.entity.lock();
+                        if !corpse_ent.is_null() && r::b(&corpse_ent, "IsDead", &[]) {
+                            let ceid = crate::mechanics::melee::entity_id(&corpse_ent);
+                            if ceid != 0 && blade.speed >= 1.4 {
+                                let _ = super::impact::hit_corpse(&corpse_ent, contact.pos, blade.vel, blade.speed);
+                            }
+                        }
                         if corpse_on
+                            && !blade.is_knife
                             && transverse_blade_speed(&blade) >= CORPSE_SLASH_SPEED
                             && (now - self.surface[side].corpse_at) >= CORPSE_COOLDOWN
                         {
@@ -884,8 +1349,20 @@ impl EffectsState {
                                 play_haptic(if side == 0 { 1 } else { 2 }, 0.72, 55.0);
                             }
                         }
-                    } else if scratch_on && !clash_active {
-                        self.tick_world_surface(player, weapon, side, &blade, contact, body_delta, dt, now);
+                    } else if scratch_on && !blocked_surface {
+                        self.tick_world_surface(
+                            player,
+                            weapon,
+                            side,
+                            &blade,
+                            contact,
+                            raw_tip,
+                            physx_touch,
+                            blood_ctx.element,
+                            body_delta,
+                            dt,
+                            now,
+                        );
                     } else {
                         self.surface[side].reset_contact();
                     }
@@ -893,14 +1370,16 @@ impl EffectsState {
                     self.surface[side].reset_contact();
                 }
 
-                // Exact `blade_heat.lua` warmup, nonlinear cooling, water quench, blood boil!
-                let friction_spd = self.surface[side].friction_speed
-                    .max(if slide_heat[side] > 0.0 { 5.5 } else { 0.0 });
+                // Exact `blade_heat.lua` warmup, nonlinear cooling, water quench, blood boil, smoke plume & glow light!
+                let friction_spd = self.surface[side].friction_speed.max(slide_heat[side]);
                 if heat_on && !blade.heat_exempt {
-                    self.tick_hand_heat(player, side, &blade, friction_spd, direct_heat_add, dt, now);
+                    self.tick_hand_heat(player, weapon, side, &blade, friction_spd, direct_heat_add, dt, now);
                 } else {
                     self.tb[side].heat = 0.0;
                     self.tb[side].slide_time = 0.0;
+                    stop_heat_smoke(&mut self.tb[side]);
+                    restore_heat_light(&mut self.tb[side]);
+                    stop_friction_effect(&mut self.tb[side], side);
                 }
 
                 // Exact `blade_blood.lua` 0.9.33 + `blade_wipe.lua` 0.9.33!
@@ -925,17 +1404,23 @@ impl EffectsState {
                     stop_vanilla_melee_blood(player, weapon);
                 }
 
-                self.sync_visual_overlays(player, weapon, side, &blade);
+                self.sync_visual_overlays(player, weapon, side, &blade, now);
             } else {
-                // Blade stowed: advance active trails, release cloth stop, nonlinear cooling + gentle drying.
+                // Blade stowed: advance active trails, release cloth stop, stop smoke/light/friction, nonlinear cooling + gentle drying.
+                // Exact `blade_blood.lua:496,813`: katanas/knives dry ONLY `wet` (stain persists until wiped/washed!).
                 self.advance_trail_slot(side, dt, false);
                 release_cloth_contact(&mut self.tb[side], side);
+                stop_heat_smoke(&mut self.tb[side]);
+                restore_heat_light(&mut self.tb[side]);
+                stop_friction_effect(&mut self.tb[side], side);
                 let h = self.tb[side].heat;
                 if h > 0.0 {
                     self.tb[side].heat = (h - dt * (0.65 + 0.70 * h) / COOL_DURATION).max(0.0);
                 }
                 self.tb[side].slide_time = 0.0;
-                self.tb[side].blood = (self.tb[side].blood - dt * BLOOD_DRY_RATE * 0.5).max(0.0);
+                if !self.tb[side].last_was_sword {
+                    self.tb[side].blood = (self.tb[side].blood - dt * BLOOD_DRY_RATE * 0.5).max(0.0);
+                }
                 self.tb[side].wet = (self.tb[side].wet - dt * BLOOD_DRY_RATE * 0.5).max(0.0);
                 self.tb[side].chiburi = ChiburiTrack::default();
                 self.tb[side].wait_stop_until = None;
@@ -944,7 +1429,11 @@ impl EffectsState {
             }
         }
 
-        // 3. Publish current strike heat snapshot for `DamageSystem.DealDamages`.
+        tick_active_wounds(dt);
+
+        // 3. Publish current strike heat snapshot for `DamageSystem.DealDamages` (mark ALL deployed blades active
+        //    so `apply_friction_heat_damage` knows when a cold blade is closer than a hot blade!).
+        let active_wid = if weapon.is_null() { 0 } else { crate::mechanics::melee::entity_id(weapon) };
         if let Ok(mut sh) = STRIKE_HEAT.lock() {
             for side in 0..2 {
                 if let Some(blade) = blades[side] {
@@ -953,7 +1442,10 @@ impl EffectsState {
                         base: blade.base,
                         tip: blade.tip,
                         sampled_at: now,
-                        active: !blade.heat_exempt && self.tb[side].heat > HEAT_BURN_MIN,
+                        weapon_eid: if blade.is_hybrid { 0 } else { active_wid },
+                        is_hybrid: blade.is_hybrid,
+                        heat_exempt: blade.heat_exempt,
+                        active: true,
                     };
                 } else {
                     sh[side].active = false;
@@ -962,8 +1454,140 @@ impl EffectsState {
         }
     }
 
-    /// Exact `world_surface.lua:515-690`: vector EMA, tremor rejection, reversal detector, 6-decal gap fill,
-    /// per-material audio cues, and per-face `struck_face` latch.
+    /// 1:1 `world_surface.lua:436-490`: 5-stage surface probe (retained face plane, `rawTip` push vector + mid70%,
+    /// blade base->endPt, `prev.tip -> endPt` sweep, and orthogonal 4-ray probe when PhysX confirms wall contact).
+    fn probe_world_surface(
+        &self,
+        side: usize,
+        blade: &BladeGeom,
+        prev_blade: Option<&BladeGeom>,
+        raw_tip: Option<[f32; 3]>,
+        physx_touch: bool,
+        dt: f32,
+    ) -> Option<WorldContact> {
+        let axis_raw = sub3(blade.tip, blade.base);
+        let blade_len = len3(axis_raw);
+        if blade_len < 1e-4 {
+            return None;
+        }
+        let axis = v3_mul(axis_raw, 1.0 / blade_len);
+        let tip_speed = prev_blade
+            .filter(|_| dt > 1e-4)
+            .map_or(blade.speed, |pb| len3(sub3(blade.tip, pb.tip)) / dt);
+        let h = &self.surface[side];
+        if !(physx_touch || tip_speed >= 0.55 || h.active) {
+            return None;
+        }
+        let sq = crate::mechanics::game_system("GetSpatialQueriesSystem");
+        if sq.is_null() {
+            return None;
+        }
+        let ray_non_puppet = |a: [f32; 3], b: [f32; 3]| -> Option<WorldContact> {
+            let mut tr = TraceHit::default();
+            if raycast_preset(&sq, a, b, "Bullet logic", false, &mut tr)
+                && !tr.is_flesh
+                && (tr.entity.is_null() || !r::is_a(&tr.entity, "ScriptedPuppet"))
+            {
+                return Some(WorldContact {
+                    pos: tr.pos,
+                    normal: tr.normal,
+                    family: tr.family,
+                    is_flesh: false,
+                    entity: if tr.entity.is_null() { WeakHandle::null() } else { WeakHandle::from_handle(&tr.entity) },
+                });
+            }
+            tr = TraceHit::default();
+            if raycast_group(&sq, a, b, "Static", false, false, &mut tr)
+                && !tr.is_flesh
+                && (tr.entity.is_null() || !r::is_a(&tr.entity, "ScriptedPuppet"))
+            {
+                return Some(WorldContact {
+                    pos: tr.pos,
+                    normal: tr.normal,
+                    family: tr.family,
+                    is_flesh: false,
+                    entity: if tr.entity.is_null() { WeakHandle::null() } else { WeakHandle::from_handle(&tr.entity) },
+                });
+            }
+            None
+        };
+
+        let release_limit = if physx_touch { HAND_RELEASE_TOUCH } else { HAND_RELEASE };
+        let mut hit: Option<WorldContact> = None;
+        if h.active {
+            if let Some(hp) = h.point {
+                let solved_depth = dot3(sub3(blade.tip, hp), h.normal);
+                if let Some(rt) = raw_tip {
+                    let raw_depth = dot3(sub3(rt, hp), h.normal);
+                    if raw_depth <= release_limit && solved_depth.abs() <= CONTACT_REACH {
+                        let center = v3_add(rt, v3_mul(h.normal, -raw_depth));
+                        hit = ray_non_puppet(
+                            v3_add(center, v3_mul(h.normal, 0.035)),
+                            v3_add(center, v3_mul(h.normal, -0.035)),
+                        );
+                    }
+                }
+                if hit.is_none() {
+                    hit = ray_non_puppet(
+                        v3_add(blade.tip, v3_mul(h.normal, 0.035)),
+                        v3_add(blade.tip, v3_mul(h.normal, -0.035)),
+                    );
+                }
+            }
+        }
+        if hit.is_none() {
+            if let Some(rt) = raw_tip {
+                let pv = sub3(rt, blade.tip);
+                let pl = len3(pv);
+                if pl >= 0.004 {
+                    let pd = v3_mul(pv, 1.0 / pl);
+                    hit = ray_non_puppet(v3_add(blade.tip, v3_mul(pd, -0.045)), v3_add(blade.tip, v3_mul(pd, 0.095)));
+                    if hit.is_none() && blade_len > 0.12 {
+                        let mid70 = v3_add(blade.base, v3_mul(axis, blade_len * 0.72));
+                        hit = ray_non_puppet(v3_add(mid70, v3_mul(pd, -0.045)), v3_add(mid70, v3_mul(pd, 0.095)));
+                    }
+                }
+            }
+        }
+        let end_pt = v3_add(blade.tip, v3_mul(axis, 0.045));
+        if hit.is_none() {
+            hit = ray_non_puppet(blade.base, end_pt);
+        }
+        if hit.is_none() && tip_speed >= 0.60 {
+            if let Some(pb) = prev_blade {
+                hit = ray_non_puppet(pb.tip, end_pt);
+            }
+        }
+        if hit.is_none() && physx_touch {
+            let ref_v = if axis[2].abs() < 0.85 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+            let u1 = norm3(cross3(axis, ref_v));
+            let u2 = norm3(cross3(axis, u1));
+            for d in [u1, v3_mul(u1, -1.0), u2, v3_mul(u2, -1.0)] {
+                if let Some(c) = ray_non_puppet(v3_add(blade.tip, v3_mul(d, -0.03)), v3_add(blade.tip, v3_mul(d, 0.075))) {
+                    hit = Some(c);
+                    break;
+                }
+            }
+        }
+        hit
+    }
+
+    fn age_sparks(&mut self, dt: f32) {
+        let mut i = 0;
+        while i < self.sparks.len() {
+            self.sparks[i].ttl -= dt;
+            if self.sparks[i].ttl <= 0.0 {
+                if let Some(old) = self.sparks.remove(i) {
+                    rt::call(&old.handle, "Kill", &[]);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Exact `world_surface.lua:495-690`: front-edge projection, `rawTip` hold gating, vector EMA, tremor rejection,
+    /// reversal detector, 6-decal gap fill, elemental/steel sparks (capped at 2), per-material audio cues, and strike latch.
     #[allow(clippy::too_many_arguments)]
     fn tick_world_surface(
         &mut self,
@@ -972,12 +1596,44 @@ impl EffectsState {
         side: usize,
         blade: &BladeGeom,
         contact: &WorldContact,
+        raw_tip: Option<[f32; 3]>,
+        physx_touch: bool,
+        element: &str,
         body_delta: [f32; 3],
         dt: f32,
         now: f64,
     ) {
         let n = contact.normal;
-        let projected = v3_add(blade.tip, v3_mul(n, -dot3(sub3(blade.tip, contact.pos), n)));
+        let axis_raw = sub3(blade.tip, blade.base);
+        let blade_len = len3(axis_raw);
+        let mut tip_solved = blade.tip;
+        let mut tip_raw = raw_tip;
+        let mut depth = dot3(sub3(tip_solved, contact.pos), n);
+        if depth.abs() > SAME_FACE_PLANE && blade_len > 0.12 {
+            let axis = v3_mul(axis_raw, 1.0 / blade_len);
+            let proj_t = (dot3(sub3(contact.pos, blade.base), axis) / blade_len).clamp(0.25, 1.0);
+            let blade_pt = v3_add(blade.base, v3_mul(axis, proj_t * blade_len));
+            let blade_depth = dot3(sub3(blade_pt, contact.pos), n);
+            if blade_depth.abs() < depth.abs() {
+                tip_solved = blade_pt;
+                depth = blade_depth;
+                if let Some(rt) = raw_tip {
+                    tip_raw = Some(v3_add(blade_pt, sub3(rt, blade.tip)));
+                }
+            }
+        }
+        let release_limit = if physx_touch { HAND_RELEASE_TOUCH } else { HAND_RELEASE };
+        let raw_depth = tip_raw.map(|rt| dot3(sub3(rt, contact.pos), n));
+        let use_raw = raw_depth.is_some_and(|rd| rd <= release_limit);
+        let h_prev_supported = self.surface[side].active
+            && self.surface[side].point.is_some_and(|hp| {
+                dot3(self.surface[side].normal, n) >= SAME_FACE_DOT
+                    && dot3(sub3(contact.pos, hp), self.surface[side].normal).abs() <= SAME_FACE_PLANE
+            });
+        let close = depth.abs() <= if h_prev_supported { CONTACT_REACH } else { SAME_FACE_PLANE };
+        let held = close && (raw_depth.is_none() || use_raw);
+        let tip_use = if use_raw { tip_raw.unwrap_or(tip_solved) } else { tip_solved };
+        let projected = v3_add(tip_use, v3_mul(n, -dot3(sub3(tip_use, contact.pos), n)));
         let h = &mut self.surface[side];
 
         let same_face = h.active
@@ -999,8 +1655,8 @@ impl EffectsState {
         let mut smooth_speed = 0.0f32;
         let mut active_tangent: Option<[f32; 3]> = None;
 
-        if !same_face || step_dist > 0.22 {
-            h.mark_anchor = Some(projected);
+        if !same_face || !held || step_dist > 0.22 {
+            h.mark_anchor = held.then_some(projected);
             h.scratching = false;
             if !same_face {
                 h.struck_face = false;
@@ -1101,19 +1757,20 @@ impl EffectsState {
                 active_tangent = Some(norm3(h.smooth_vel));
             }
         }
-        h.last_tip = Some(projected);
-        h.active = true;
+        h.last_tip = held.then_some(projected);
+        h.active = held;
         h.normal = n;
+        h.point = Some(contact.pos);
         h.material_fam = Some(contact.family);
 
         // Friction speed feeding `tick_hand_heat` (exact `world_surface.lua:628-633`).
-        if same_face && step_dist <= 0.22 && contact.family != SurfaceFamily::Rubber {
+        if same_face && held && step_dist <= 0.22 && contact.family != SurfaceFamily::Rubber {
             if blade.is_katana || (h.scratching && smooth_speed >= AUDIO_MIN_SPEED) {
                 h.friction_speed = smooth_speed;
             }
         }
 
-        let do_scrape_fx = same_face && h.scratching && smooth_speed >= AUDIO_MIN_SPEED && step_dist <= 0.22;
+        let do_scrape_fx = same_face && held && h.scratching && smooth_speed >= AUDIO_MIN_SPEED && step_dist <= 0.22;
         let spark_due = do_scrape_fx && (now - h.spark_at) >= SPARK_COOLDOWN;
         let haptic_due = do_scrape_fx && (now - h.haptic_at) >= HAPTIC_COOLDOWN;
         let sound_due = do_scrape_fx && (now - h.sound_at) >= SOUND_COOLDOWN;
@@ -1148,10 +1805,10 @@ impl EffectsState {
 
         // Release borrow on `self.surface[side]` before calling `&mut self` helpers.
         for (pt, tan) in decals_to_spawn {
-            self.spawn_scratch_decal(contact.family, pt, n, tan);
+            self.spawn_scratch_decal(contact.family, pt, n, tan, None);
         }
         if spark_due {
-            if self.spawn_spark_if_applicable(contact.family, contact.pos, n, tan_for_fx, smooth_speed) {
+            if self.spawn_spark_if_applicable(contact.family, contact.pos, n, tan_for_fx, smooth_speed, element) {
                 self.surface[side].spark_at = now;
             }
         }
@@ -1170,16 +1827,25 @@ impl EffectsState {
         }
     }
 
-    fn spawn_scratch_decal(&mut self, fam: SurfaceFamily, point: [f32; 3], normal: [f32; 3], tangent: [f32; 3]) {
-        let mut across = norm3(cross3(normal, tangent));
-        if len3(across) < 0.01 {
+    fn spawn_scratch_decal(
+        &mut self,
+        fam: SurfaceFamily,
+        point: [f32; 3],
+        normal: [f32; 3],
+        tangent: [f32; 3],
+        override_path: Option<&str>,
+    ) {
+        let raw_across = cross3(normal, tangent);
+        if len3(raw_across) < 0.01 {
             return;
         }
+        let mut across = norm3(raw_across);
         if across[2] < -0.15 {
             across = [-across[0], -across[1], -across[2]];
         }
         let placed = v3_add(point, v3_mul(normal, 0.009));
-        if let Some(inst) = spawn_fx_oriented(scratch_decal_path(fam), placed, across, normal) {
+        let path = override_path.unwrap_or_else(|| scratch_decal_path(fam));
+        if let Some(inst) = spawn_fx_oriented(path, placed, across, normal) {
             if self.scratch_marks.len() >= MAX_SCRATCH_MARKS {
                 if let Some(old) = self.scratch_marks.pop_front() {
                     rt::call(&old, "Kill", &[]);
@@ -1190,25 +1856,45 @@ impl EffectsState {
         }
     }
 
+    /// 1:1 `world_surface.lua:275-294`: elemental sparks (`speed >= 0.70 m/s`) or steel sparks, capped at `MAX_SPARKS = 2` (`0.20 s` TTL).
     fn spawn_spark_if_applicable(
-        &self,
+        &mut self,
         fam: SurfaceFamily,
         point: [f32; 3],
         normal: [f32; 3],
         tangent: [f32; 3],
         speed: f32,
+        element: &str,
     ) -> bool {
-        let Some(min_spd) = spark_min_speed(fam) else { return false };
-        if speed < min_spd {
-            return false;
-        }
-        let path = if speed >= 2.6 {
-            "base\\fx\\weapons\\impacts\\metal\\melee\\imp_metal_refl_chainsword.effect"
+        let elem_path = match element {
+            "thermal" => Some("base\\fx\\weapons\\cyberware\\mantisblades\\trail\\w_mantis_blade_thermal_trail.effect"),
+            "electric" => Some("base\\fx\\weapons\\cyberware\\mantisblades\\trail\\w_mantis_blade_electric_trail.effect"),
+            "chemical" => Some("base\\fx\\weapons\\cyberware\\mantisblades\\trail\\w_mantis_blade_chemical_trail.effect"),
+            _ => None,
+        };
+        let path = if let Some(ep) = elem_path.filter(|_| speed >= 0.70) {
+            ep
+        } else if let Some(min_spd) = spark_min_speed(fam).filter(|&m| speed >= m) {
+            let _ = min_spd;
+            if speed >= 2.6 {
+                "base\\fx\\weapons\\impacts\\metal\\melee\\imp_metal_refl_chainsword.effect"
+            } else {
+                "base\\fx\\weapons\\impacts\\metal\\melee\\imp_metal_refl_katana.effect"
+            }
         } else {
-            "base\\fx\\weapons\\impacts\\metal\\melee\\imp_metal_refl_katana.effect"
+            return false;
         };
         let dir = norm3(v3_add(normal, v3_mul(tangent, 1.1)));
-        spawn_fx_simple(path, v3_add(point, v3_mul(normal, 0.02)), dir).is_some()
+        let Some(inst) = spawn_fx_simple(path, v3_add(point, v3_mul(normal, 0.02)), dir) else {
+            return false;
+        };
+        if self.sparks.len() >= MAX_SPARKS {
+            if let Some(old) = self.sparks.pop_front() {
+                rt::call(&old.handle, "Kill", &[]);
+            }
+        }
+        self.sparks.push_back(TimedFx { handle: inst, ttl: SPARK_LIFE });
+        true
     }
 
     /// Returns 3 if a tire was popped, 2 if a destructible/prop was hit, 0 otherwise.
@@ -1296,11 +1982,13 @@ impl EffectsState {
         if r::b(&attack, "StartAttack", &[]) { 2 } else { 0 }
     }
 
-    /// Exact `blade_heat.lua:398-476`: warmup delay, nonlinear cooling, exponential water quench, blood boil!
+    /// Exact `blade_heat.lua:307-476`: warmup delay, nonlinear cooling, exponential water quench, blood boil,
+    /// dynamic glow light (`Light1L_Heat_Blade` / `Light1R_Heat_Blade`), and continuous smoke plumes (`UpdateTransform`).
     #[allow(clippy::too_many_arguments)]
     fn tick_hand_heat(
         &mut self,
         player: &Handle,
+        weapon: &Handle,
         side: usize,
         blade: &BladeGeom,
         friction_speed: f32,
@@ -1308,80 +1996,153 @@ impl EffectsState {
         dt: f32,
         now: f64,
     ) {
-        let tb = &mut self.tb[side];
         let sword = blade.is_katana;
         let min_spd = if sword { HEAT_MIN_SPEED_KATANA } else { HEAT_MIN_SPEED_MANTIS };
         let warmup = if sword { HEAT_WARMUP_KATANA } else { HEAT_WARMUP_MANTIS };
         let sliding = friction_speed >= min_spd;
 
         // Water quenching poll every 70 ms (with Katana mid-blade check at 60%, exact `blade_heat.lua:261-284`).
-        if (tb.heat > 0.0 || sliding) && now >= tb.water_poll_at {
-            tb.water_poll_at = now + 0.07;
-            let mut wet = is_point_underwater(blade.tip);
-            if !wet && sword {
-                let mid = v3_add(blade.base, v3_mul(sub3(blade.tip, blade.base), 0.60));
-                wet = is_point_underwater(mid);
-            }
-            if wet && !tb.submerged && tb.heat >= 0.08 && now >= tb.steam_at {
-                tb.steam_at = now + 0.24;
-                self.quench_count += 1;
-                play_sound(player, "w_gun_warden_mag_in_steam");
-                play_haptic(if side == 0 { 1 } else { 2 }, 0.48, 28.0);
-                if super::depot_has("pco_vr\\mantis\\pco_mantis_wall_smoke.effect") {
-                    spawn_fx_simple("pco_vr\\mantis\\pco_mantis_wall_smoke.effect", blade.tip, [0.0, 0.0, 1.0]);
+        {
+            let tb = &mut self.tb[side];
+            if (tb.heat > 0.0 || sliding) && now >= tb.water_poll_at {
+                tb.water_poll_at = now + 0.07;
+                let mut wet = is_point_underwater(blade.tip);
+                if !wet && sword {
+                    let mid = v3_add(blade.base, v3_mul(sub3(blade.tip, blade.base), 0.60));
+                    wet = is_point_underwater(mid);
                 }
+                if wet && !tb.submerged && tb.heat >= 0.08 && now >= tb.steam_at {
+                    tb.steam_at = now + 0.24;
+                    self.quench_count += 1;
+                    play_sound(player, "w_gun_warden_mag_in_steam");
+                    play_haptic(if side == 0 { 1 } else { 2 }, 0.48, 28.0);
+                    if super::depot_has(HEAT_SMOKE_MANTIS) {
+                        spawn_fx_simple(HEAT_SMOKE_MANTIS, blade.tip, [0.0, 0.0, 1.0]);
+                    }
+                }
+                tb.submerged = wet;
+            } else if tb.heat <= 0.0 && !sliding {
+                tb.submerged = false;
             }
-            tb.submerged = wet;
-        } else if tb.heat <= 0.0 && !sliding {
-            tb.submerged = false;
-        }
 
-        if tb.submerged {
-            tb.slide_time = 0.0;
-            tb.idle_since = 0.0;
-            tb.heat *= (-dt * WATER_COOL_RATE).exp();
-        } else if sliding {
-            tb.idle_since = 0.0;
-            tb.slide_time += dt;
-            if tb.slide_time >= warmup {
-                let speed_scale = (friction_speed / if sword { 1.8 } else { 5.5 }).clamp(0.55, 1.50);
-                tb.heat = (tb.heat + dt * HEAT_RATE_BASE * speed_scale).clamp(0.0, 1.0);
-            }
-        } else {
-            tb.idle_since += dt;
-            if tb.idle_since > HEAT_GRACE_RESET {
+            if tb.submerged {
                 tb.slide_time = 0.0;
+                tb.idle_since = 0.0;
+                tb.heat *= (-dt * WATER_COOL_RATE).exp();
+            } else if sliding {
+                tb.idle_since = 0.0;
+                tb.slide_time += dt;
+                if tb.slide_time >= warmup {
+                    let speed_scale = (friction_speed / if sword { 1.8 } else { 5.5 }).clamp(0.55, 1.50);
+                    tb.heat = (tb.heat + dt * HEAT_RATE_BASE * speed_scale).clamp(0.0, 1.0);
+                }
+            } else {
+                tb.idle_since += dt;
+                if tb.idle_since > HEAT_GRACE_RESET {
+                    tb.slide_time = 0.0;
+                }
+                if tb.heat > 0.0 {
+                    tb.heat = (tb.heat - dt * (0.65 + 0.70 * tb.heat) / COOL_DURATION).max(0.0);
+                }
             }
-            if tb.heat > 0.0 {
-                tb.heat = (tb.heat - dt * (0.65 + 0.70 * tb.heat) / COOL_DURATION).max(0.0);
+            if direct_heat_add > 0.0 && !tb.submerged {
+                tb.heat = (tb.heat + direct_heat_add).clamp(0.0, 1.0);
             }
-        }
-        if direct_heat_add > 0.0 && !tb.submerged {
-            tb.heat = (tb.heat + direct_heat_add).clamp(0.0, 1.0);
-        }
-        if tb.heat <= 0.001 {
-            tb.heat = 0.0;
-            return;
+            if tb.heat <= 0.001 {
+                tb.heat = 0.0;
+            }
+
+            // Boil blood off blade (`blade_heat.lua:453-462`): dry-only on Katana/Knife!
+            if tb.heat >= 0.35 {
+                let bl = if sword || blade.is_knife { tb.wet } else { tb.blood };
+                if bl >= 0.12 && tb.heat >= 0.45 && !tb.submerged && now >= tb.boil_sound_at {
+                    tb.boil_sound_at = now + 4.0;
+                    play_sound(player, "w_gun_warden_mag_in_steam");
+                }
+                let evap = dt * 0.18 * tb.heat;
+                if sword || blade.is_knife {
+                    tb.wet = (tb.wet - evap).max(0.0);
+                } else {
+                    tb.blood = (tb.blood - evap).max(0.0);
+                    if tb.blood < DRIP_MIN_LEVEL {
+                        tb.blood = 0.0;
+                    }
+                    tb.wet = tb.blood;
+                }
+            }
         }
 
-        // Boil blood off blade (`blade_heat.lua:453-462`): dry-only on Katana/Knife!
-        if tb.heat >= 0.35 {
-            let bl = if sword || blade.is_knife { tb.wet } else { tb.blood };
-            if bl >= 0.12 && tb.heat >= 0.45 && !tb.submerged && now >= tb.boil_sound_at {
-                tb.boil_sound_at = now + 4.0;
-                play_sound(player, "w_gun_warden_mag_in_steam");
-            }
-            let evap = dt * 0.18 * tb.heat;
-            if sword || blade.is_knife {
-                tb.wet = (tb.wet - evap).max(0.0);
-            } else {
-                tb.blood = (tb.blood - evap).max(0.0);
-                if tb.blood < DRIP_MIN_LEVEL {
-                    tb.blood = 0.0;
+        // Dynamic weapon glow light (`blade_heat.lua:307-339`: `Light1L_Heat_Blade` / `Light1R_Heat_Blade`).
+        let heat_now = self.tb[side].heat;
+        let wet_now = self.tb[side].submerged;
+        update_heat_light(&mut self.tb[side], player, weapon, side, heat_now, dt);
+
+        // Continuous heat smoke plume (`blade_heat.lua:360-396, 466-475`) with 0.25 start / 0.16 stop hysteresis.
+        let (along, res_path) = if sword {
+            let stage = if heat_now >= 0.81 { 2 } else if heat_now >= 0.56 { 1 } else { 0 };
+            let a = match stage {
+                2 => 0.74,
+                1 => 0.82,
+                _ => 0.88,
+            };
+            (Some(a), HEAT_SMOKE_KATANA[stage])
+        } else {
+            (None, HEAT_SMOKE_MANTIS)
+        };
+        let threshold = if self.tb[side].smoke_fx.is_some() { 0.16 } else { 0.25 };
+        let smoke_pose = if !wet_now && heat_now >= threshold {
+            self.resolve_heat_smoke_pose(weapon, side, blade, along)
+        } else {
+            None
+        };
+        update_heat_smoke(&mut self.tb[side], smoke_pose, res_path, dt);
+    }
+
+    fn resolve_heat_smoke_pose(
+        &mut self,
+        weapon: &Handle,
+        side: usize,
+        blade: &BladeGeom,
+        along: Option<f32>,
+    ) -> Option<([f32; 3], [f32; 4])> {
+        if along.is_none() && !weapon.is_null() && !blade.is_hybrid {
+            let wid = crate::mechanics::melee::entity_id(weapon);
+            if wid != 0 {
+                if self.slot_weapon_eid != wid {
+                    self.slot_weapon_eid = wid;
+                    self.slot_comp = WeakHandle::null();
                 }
-                tb.wet = tb.blood;
+                if self.slot_comp.lock().is_null() {
+                    let sc = rt::obj(weapon, "FindComponentByName", &[A::Name(CName::hashed("fx_slots").0)]);
+                    if !sc.is_null() {
+                        self.slot_comp = WeakHandle::from_handle(&sc);
+                    }
+                }
+                let sc = self.slot_comp.lock();
+                if !sc.is_null() {
+                    let slot = if side == 0 { "mantis_main_L" } else { "mantis_main_R" };
+                    if let Some(wt) = crate::blade_natives::slot_frame(sc.instance, CName::hashed(slot).0) {
+                        let mut p = wt.position();
+                        let q = wt.orientation();
+                        if side == 1 {
+                            p = v3_add(p, super::qrot(q, [0.025, 0.0, 0.0]));
+                        }
+                        if p.iter().all(|v| v.is_finite()) {
+                            return Some((p, q));
+                        }
+                    }
+                }
             }
         }
+        let d = sub3(blade.tip, blade.base);
+        if len3(d) < 1e-4 {
+            return None;
+        }
+        let axis = norm3(d);
+        let t = along.unwrap_or(0.62);
+        let mid = v3_add(blade.base, v3_mul(d, t));
+        let up = if axis[2].abs() > 0.9 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        Some((mid, super::quat_from_dir_up(axis, up)))
     }
 
     /// Exact `blade_blood.lua` 0.9.33 (`d0aad66`) + `blade_wipe.lua` 0.9.33!
@@ -1663,13 +2424,41 @@ impl EffectsState {
                 let depth = (origin[2] - h.pos[2]).max(0.0);
                 (2.0 * depth / DROP_GRAVITY).sqrt()
             }
-            None => 0.75,
+            None => 0.80,
         };
-        if super::depot_has("pco_vr\\mantis\\pco_mantis_blood_drop.effect") {
-            let _ = spawn_fx_simple("pco_vr\\mantis\\pco_mantis_blood_drop.effect", origin, [0.0, 0.0, 1.0]);
-        }
+        // 1:1 `blade_blood.lua:314-321`: spawn 3D world mesh `blood_drop_red.ent`, falling back to `.effect`.
+        let mesh_id = if super::depot_has(DROP_MESH_ENT) {
+            crate::mechanics::lobby_spawn::spawn_tagged(
+                DROP_MESH_ENT,
+                "default",
+                [f64::from(origin[0]), f64::from(origin[1]), f64::from(origin[2])],
+                [0.0, 0.0, 0.0, 1.0],
+                &["PCOMantisBlood"],
+            )
+        } else {
+            None
+        };
+        let fx = if mesh_id.is_none() && super::depot_has("pco_vr\\mantis\\pco_mantis_blood_drop.effect") {
+            super::spawn_fx_quat("pco_vr\\mantis\\pco_mantis_blood_drop.effect", origin, [0.0, 0.0, 0.0, 1.0])
+        } else {
+            None
+        };
         if self.pending_drops.len() < 32 {
-            self.pending_drops.push(FallingDrop { remaining, hit, side });
+            self.pending_drops.push(FallingDrop {
+                mesh_id,
+                mesh_ent: WeakHandle::null(),
+                fx,
+                origin,
+                elapsed: 0.0,
+                remaining,
+                hit,
+                side,
+            });
+        } else {
+            crate::mechanics::lobby_spawn::delete(mesh_id);
+            if let Some(h) = fx {
+                rt::call(&h, "Kill", &[]);
+            }
         }
     }
 
@@ -1677,27 +2466,66 @@ impl EffectsState {
         let mut i = 0;
         while i < self.pending_drops.len() {
             self.pending_drops[i].remaining -= dt;
-            if self.pending_drops[i].remaining <= 0.0 {
+            self.pending_drops[i].elapsed += dt;
+            if self.pending_drops[i].remaining > 0.0 {
+                if let Some(id) = self.pending_drops[i].mesh_id {
+                    let t = self.pending_drops[i].elapsed;
+                    let o = self.pending_drops[i].origin;
+                    let p = [
+                        f64::from(o[0]),
+                        f64::from(o[1]),
+                        f64::from(o[2] - 0.5 * DROP_GRAVITY * t * t),
+                    ];
+                    let mut ent = self.pending_drops[i].mesh_ent.lock();
+                    if ent.is_null() {
+                        ent = crate::mechanics::lobby_spawn::find_entity(Some(id));
+                        if !ent.is_null() {
+                            self.pending_drops[i].mesh_ent = WeakHandle::from_handle(&ent);
+                        }
+                    }
+                    if !ent.is_null() {
+                        let _ = crate::mechanics::lobby_spawn::set_world(&ent, p, [0.0, 0.0, 0.0, 1.0]);
+                    }
+                }
+                i += 1;
+            } else {
                 let drop = self.pending_drops.swap_remove(i);
-                if let Some(hit) = drop.hit {
-                    let _ = drop.side;
+                let hit = drop.hit;
+                let _ = drop.side;
+                clear_falling_drop(drop);
+                if let Some(hit) = hit {
                     self.place_drip_decal(hit.pos, hit.normal);
                 }
-            } else {
-                i += 1;
             }
         }
+    }
+
+    fn detect_gore_runners(&mut self) -> bool {
+        if !self.gore_runners_checked {
+            self.gore_runners_checked = true;
+            self.has_gore_runners = super::depot_has(
+                "base\\fx\\characters\\_damage\\impacts\\gorerunners_droplets_test\\droplet_1.effect",
+            );
+        }
+        self.has_gore_runners
     }
 
     fn place_drip_decal(&mut self, pos: [f32; 3], normal: [f32; 3]) -> bool {
         self.step_seq = self.step_seq.wrapping_add(1);
         let at = v3_add(pos, v3_mul(normal, 0.008));
-        let path = if super::depot_has("pco_vr\\mantis\\pco_mantis_blood_dot.effect") {
+        let roll = (self.step_seq as f32 * 1.17) % std::f32::consts::TAU;
+        let path = if self.detect_gore_runners() {
+            if self.step_seq & 1 == 0 {
+                "base\\fx\\characters\\_damage\\impacts\\gorerunners_droplets_test\\droplet_1.effect"
+            } else {
+                "base\\fx\\characters\\_damage\\impacts\\gorerunners_droplets_test\\droplet_2.effect"
+            }
+        } else if super::depot_has("pco_vr\\mantis\\pco_mantis_blood_dot.effect") {
             "pco_vr\\mantis\\pco_mantis_blood_dot.effect"
         } else {
             "base\\fx\\quest\\q001\\00cc_boss\\boss_blood_ground.effect"
         };
-        if let Some(fx) = spawn_fx_simple(path, at, normal) {
+        if let Some(fx) = spawn_fx_surface(path, at, normal, roll) {
             self.push_blood_decal(fx);
             self.drip_count += 1;
             return true;
@@ -1775,9 +2603,11 @@ impl EffectsState {
             }
         }
 
+        // Exact `blade_blood.lua:757-766`: orient droplets with `surface_quat(dir, 0.0)` (+Z along `dir`), and skip
+        // `pco_mantis_blood_flick.effect` on swords so all 4 ballistic `blood_flick_red.ent` droplets track the arc!
+        let rotation = surface_quat(dir, 0.0);
         let fx = if !sword && duration >= 0.045 && super::depot_has("pco_vr\\mantis\\pco_mantis_blood_flick.effect") {
-            let up = if dir[2].abs() < 0.94 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
-            spawn_fx_oriented("pco_vr\\mantis\\pco_mantis_blood_flick.effect", origin, dir, up)
+            super::spawn_fx_quat("pco_vr\\mantis\\pco_mantis_blood_flick.effect", origin, rotation)
         } else {
             None
         };
@@ -1785,12 +2615,16 @@ impl EffectsState {
         if let Some(old) = self.trails[side].replace(BloodTrail {
             origin,
             velocity,
+            rotation,
             duration,
             elapsed: 0.0,
             hit,
             spawned: 0,
+            particles: Vec::with_capacity(TRAIL_DROPLETS),
+            spawn_failed: false,
             fx,
             fx_active,
+            fx_checked: false,
             side,
         }) {
             clear_blood_trail(old);
@@ -1809,7 +2643,18 @@ impl EffectsState {
         };
         trail.elapsed += dt;
         if trail.elapsed < trail.duration {
-            // Emit ballistic droplets in flight (`blade_blood.lua:391-412`).
+            if trail.fx_active && !trail.fx_checked && trail.elapsed >= 0.06 {
+                trail.fx_checked = true;
+                if let Some(ref fx_h) = trail.fx {
+                    if !r::b(fx_h, "IsValid", &[]) {
+                        rt::call(fx_h, "Kill", &[]);
+                        trail.fx = None;
+                        trail.fx_active = false;
+                        trail.spawn_failed = false;
+                    }
+                }
+            }
+            // 1:1 `blade_blood.lua:391-428`: spawn & move 3D `blood_flick_red.ent` droplets along ballistic arc!
             let limit = if !trail.fx_active {
                 TRAIL_DROPLETS
             } else if trail.duration >= 0.09 {
@@ -1817,20 +2662,83 @@ impl EffectsState {
             } else {
                 0
             };
+            let has_mesh = super::depot_has(FLICK_MESH_ENT);
             let drop_fx = "pco_vr\\mantis\\pco_mantis_blood_drop.effect";
-            let has_drop_fx = super::depot_has(drop_fx);
-            while trail.spawned < limit && trail.elapsed >= trail.spawned as f32 * TRAIL_INTERVAL {
-                let delay = trail.spawned as f32 * TRAIL_INTERVAL;
+            while trail.particles.len() < limit
+                && !trail.spawn_failed
+                && trail.elapsed >= trail.particles.len() as f32 * TRAIL_INTERVAL
+            {
+                let delay = trail.particles.len() as f32 * TRAIL_INTERVAL;
                 let t = (trail.elapsed - delay).max(0.0);
                 let pos = [
                     trail.origin[0] + trail.velocity[0] * t,
                     trail.origin[1] + trail.velocity[1] * t,
                     trail.origin[2] + trail.velocity[2] * t - 0.5 * DROP_GRAVITY * t * t,
                 ];
-                if has_drop_fx {
-                    let _ = spawn_fx_simple(drop_fx, pos, [0.0, 0.0, 1.0]);
+                let spawned_id = if has_mesh {
+                    crate::mechanics::lobby_spawn::spawn_tagged(
+                        FLICK_MESH_ENT,
+                        "default",
+                        [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
+                        [
+                            f64::from(trail.rotation[0]),
+                            f64::from(trail.rotation[1]),
+                            f64::from(trail.rotation[2]),
+                            f64::from(trail.rotation[3]),
+                        ],
+                        &["PCOMantisBlood"],
+                    )
+                } else {
+                    None
+                };
+                if let Some(id) = spawned_id {
+                    trail.particles.push(TrailParticle { mesh_id: id, entity: WeakHandle::null(), delay });
+                    trail.spawned += 1;
+                } else {
+                    trail.spawn_failed = true;
+                    if !trail.fx_active && trail.particles.is_empty() && super::depot_has(drop_fx) {
+                        trail.fx = super::spawn_fx_quat(drop_fx, pos, [0.0, 0.0, 0.0, 1.0]);
+                    }
+                    break;
                 }
-                trail.spawned += 1;
+            }
+            for pt in &mut trail.particles {
+                let t = (trail.elapsed - pt.delay).max(0.0);
+                let pos = [
+                    f64::from(trail.origin[0] + trail.velocity[0] * t),
+                    f64::from(trail.origin[1] + trail.velocity[1] * t),
+                    f64::from(trail.origin[2] + trail.velocity[2] * t - 0.5 * DROP_GRAVITY * t * t),
+                ];
+                let mut ent = pt.entity.lock();
+                if ent.is_null() {
+                    ent = crate::mechanics::lobby_spawn::find_entity(Some(pt.mesh_id));
+                    if !ent.is_null() {
+                        pt.entity = WeakHandle::from_handle(&ent);
+                    }
+                }
+                if !ent.is_null() {
+                    let _ = crate::mechanics::lobby_spawn::set_world(
+                        &ent,
+                        pos,
+                        [
+                            f64::from(trail.rotation[0]),
+                            f64::from(trail.rotation[1]),
+                            f64::from(trail.rotation[2]),
+                            f64::from(trail.rotation[3]),
+                        ],
+                    );
+                }
+            }
+            if !trail.fx_active {
+                if let Some(ref fx_h) = trail.fx {
+                    let p = [
+                        f64::from(trail.origin[0] + trail.velocity[0] * trail.elapsed),
+                        f64::from(trail.origin[1] + trail.velocity[1] * trail.elapsed),
+                        f64::from(trail.origin[2] + trail.velocity[2] * trail.elapsed),
+                    ];
+                    let xf = crate::mechanics::reload_core::world_bytes(p, [0.0, 0.0, 0.0, 1.0]);
+                    rt::call(fx_h, "UpdateTransform", &[A::P(xf.as_ptr().cast())]);
+                }
             }
             return;
         }
@@ -1852,7 +2760,13 @@ impl EffectsState {
         let proj = sub3(incoming, v3_mul(normal, dot3(incoming, normal)));
         let tangent = (len3(proj) > 1e-4).then(|| norm3(proj));
         let is_floor = normal[2] >= 0.65; // strictly >= 0.65 (excludes ceilings!)
-        let primary_path = if is_floor {
+        let primary_path = if self.detect_gore_runners() {
+            if is_floor {
+                "base\\fx\\characters\\_damage\\impacts\\gorerunners_droplets_test\\ch_floor_blades_splatter_01.effect"
+            } else {
+                "base\\fx\\characters\\_damage\\impacts\\gorerunners_droplets_test\\ch_wall_splatter_blades_01.effect"
+            }
+        } else if is_floor {
             "base\\fx\\quest\\q001\\00cc_boss\\boss_blood_ground.effect"
         } else {
             "base\\fx\\quest\\q001\\00cc_boss\\boss_blood_wall.effect"
@@ -1876,7 +2790,7 @@ impl EffectsState {
                     let center = sub3(point, v3_mul(tg, 0.33));
                     let from = v3_add(center, v3_mul(normal, 0.08));
                     let to = sub3(center, v3_mul(normal, 0.12));
-                    if let Some(surf) = ray_world_blood(&sq, from, to, true) {
+                    if let Some(surf) = ray_world_blood(&sq, from, to, false) {
                         if dot3(surf.normal, normal) >= 0.85 {
                             if let Some(fx) = spawn_fx_oriented(
                                 streak_path,
@@ -1916,58 +2830,233 @@ impl EffectsState {
         }
     }
 
-    fn sync_visual_overlays(&mut self, player: &Handle, weapon: &Handle, side: usize, blade: &BladeGeom) {
+    fn sync_visual_overlays(&mut self, player: &Handle, weapon: &Handle, side: usize, blade: &BladeGeom, now: f64) {
         if weapon.is_null() || blade.is_hybrid {
+            stop_friction_effect(&mut self.tb[side], side);
             return;
         }
         let wid = crate::mechanics::melee::entity_id(weapon);
         let stage = if blade.is_katana {
-            ((self.tb[side].heat * 8.0).round() as i32).clamp(0, 8)
+            katana_heat_stage(self.tb[side].heat)
+        } else if blade.is_knife {
+            0
         } else {
             ((self.tb[side].heat * 30.0).round() as i32).clamp(0, 30)
         };
-        let stained = self.tb[side].blood >= 0.12;
+        let blood_tier = if blade.is_katana || blade.is_knife {
+            katana_blood_tier(self.tb[side].blood)
+        } else {
+            u8::from(self.tb[side].blood >= 0.12)
+        };
         let faces = self.tb[side].faces;
-        if self.tb[side].last_stage_applied == stage
-            && self.tb[side].last_blood_applied == stained
-            && self.tb[side].last_faces_applied == faces
-        {
-            return;
+
+        // Continuous native Mantis friction emission track (`pco_friction_left` / `pco_friction_right` via `worldEffectBlackboard("heatValue")`).
+        if !blade.is_katana && !blade.is_knife {
+            let emission = if stage > 0 { self.tb[side].heat } else { 0.0 };
+            update_friction_effect(&mut self.tb[side], weapon, side, emission, now);
+        } else {
+            stop_friction_effect(&mut self.tb[side], side);
         }
-        self.tb[side].last_stage_applied = stage;
-        self.tb[side].last_blood_applied = stained;
-        self.tb[side].last_faces_applied = faces;
 
         if blade.is_katana || blade.is_knife {
+            let mask = blade_finish_chunk_mask(self.tb[side].blood, stage, faces, blade.is_knife);
+            // Reset overlay state if weapon entity changed.
+            if self.katana_surface.owner_eid != wid {
+                self.katana_surface.reset();
+                self.katana_surface.owner_eid = wid;
+                self.cached_katana_eid = 0;
+                self.cached_katana_overlay = WeakHandle::null();
+                self.tb[side].last_stage_applied = -1;
+                self.tb[side].last_blood_tier = 255;
+                self.tb[side].last_faces_applied = 255;
+            }
+
+            // Keep spawned independent surface overlay (knives & fallback katanas) locked to weapon world pose every frame.
+            if self.katana_surface.spawn_id.is_some() {
+                if mask == 0 {
+                    self.katana_surface.drop_entity();
+                    self.katana_surface.spawns = 0;
+                    self.tb[side].last_stage_applied = stage;
+                    self.tb[side].last_blood_tier = blood_tier;
+                    self.tb[side].last_faces_applied = faces;
+                    return;
+                }
+                let mut ent = self.katana_surface.entity.lock();
+                if ent.is_null() {
+                    ent = crate::mechanics::lobby_spawn::find_entity(self.katana_surface.spawn_id);
+                    if !ent.is_null() {
+                        self.katana_surface.entity = WeakHandle::from_handle(&ent);
+                    } else if (now - self.katana_surface.created_at) > 0.65 {
+                        self.katana_surface.drop_entity();
+                        self.katana_surface.next_finish = now + 0.55;
+                        return;
+                    } else {
+                        return;
+                    }
+                }
+                if let (Ok(wp), Ok(wq)) = (
+                    crate::mechanics::belt::m::<[f32; 4]>(weapon, "GetWorldPosition", &[]),
+                    crate::mechanics::belt::m::<[f32; 4]>(weapon, "GetWorldOrientation", &[]),
+                ) {
+                    let _ = crate::mechanics::lobby_spawn::set_world(
+                        &ent,
+                        [f64::from(wp[0]), f64::from(wp[1]), f64::from(wp[2])],
+                        [f64::from(wq[0]), f64::from(wq[1]), f64::from(wq[2]), f64::from(wq[3])],
+                    );
+                }
+                if self.katana_surface.applied_mask != mask && now >= self.katana_surface.next_finish {
+                    let vis = rt::obj(&ent, "FindComponentByName", &[A::Name(CName::hashed("pco_mantis_visual").0)]);
+                    if !vis.is_null() {
+                        if let Some(f) = rt::field(&vis, "chunkMask") {
+                            unsafe { *(f.ptr as *mut u64) = mask };
+                        }
+                        let applied = if !self.katana_surface.finish_ready {
+                            crate::engine_objects::component_change_appearance(&vis, CName::hashed("default").0, false)
+                                || crate::engine_objects::component_refresh_appearance(&vis)
+                        } else {
+                            crate::engine_objects::component_refresh_appearance(&vis)
+                        };
+                        self.katana_surface.next_finish = now + 0.075;
+                        if applied {
+                            self.katana_surface.finish_ready = true;
+                            self.katana_surface.applied_mask = mask;
+                            self.tb[side].last_stage_applied = stage;
+                            self.tb[side].last_blood_tier = blood_tier;
+                            self.tb[side].last_faces_applied = faces;
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Knives ALWAYS use independent `pco_vr\katana\knife_*.ent` overlay (exact `katana.lua:447-488`).
+            let need_independent = blade.is_knife || self.katana_surface.use_fallback;
+            if need_independent {
+                if mask == 0 {
+                    self.tb[side].last_stage_applied = stage;
+                    self.tb[side].last_blood_tier = blood_tier;
+                    self.tb[side].last_faces_applied = faces;
+                    return;
+                }
+                if now >= self.katana_surface.next_finish && self.katana_surface.spawns < 3 {
+                    let asset = if blade.is_knife {
+                        select_knife_overlay_asset(weapon, blade)
+                    } else {
+                        "pco_vr\\katana\\surface.ent"
+                    };
+                    if super::depot_has(asset) {
+                        if let (Ok(wp), Ok(wq)) = (
+                            crate::mechanics::belt::m::<[f32; 4]>(weapon, "GetWorldPosition", &[]),
+                            crate::mechanics::belt::m::<[f32; 4]>(weapon, "GetWorldOrientation", &[]),
+                        ) {
+                            self.katana_surface.spawns += 1;
+                            self.katana_surface.asset = asset;
+                            self.katana_surface.spawn_id = crate::mechanics::lobby_spawn::spawn_tagged(
+                                asset,
+                                "default",
+                                [f64::from(wp[0]), f64::from(wp[1]), f64::from(wp[2])],
+                                [f64::from(wq[0]), f64::from(wq[1]), f64::from(wq[2]), f64::from(wq[3])],
+                                &["PCOKatanaSurface"],
+                            );
+                            self.katana_surface.created_at = now;
+                            self.katana_surface.next_finish = now;
+                            self.katana_surface.finish_ready = false;
+                            self.katana_surface.applied_mask = 0;
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Baked katana component (`pco_katana_root` / `pco_katana_finish`) with render-proxy verification & fallback (`katana.lua:572-665`).
             if self.cached_katana_eid != wid {
                 self.cached_katana_eid = wid;
-                let overlay = rt::obj(weapon, "FindComponentByName", &[A::Name(CName::hashed("pco_katana_finish").0)]);
+                let mut overlay = rt::obj(weapon, "FindComponentByName", &[A::Name(CName::hashed("pco_katana_root").0)]);
+                if overlay.is_null()
+                    || (!r::is_a(&overlay, "entMeshComponent") && !r::is_a(&overlay, "entSkinnedMeshComponent"))
+                {
+                    overlay = rt::obj(weapon, "FindComponentByName", &[A::Name(CName::hashed("pco_katana_finish").0)]);
+                }
                 self.cached_katana_overlay = if overlay.is_null() { WeakHandle::null() } else { WeakHandle::from_handle(&overlay) };
             }
             let ov = self.cached_katana_overlay.lock();
-            if !ov.is_null() {
-                let mask = blade_finish_chunk_mask(self.tb[side].blood, stage, faces, blade.is_knife);
-                rt::call(&ov, "Toggle", &[A::B(mask != 0)]);
-                if let Some(f) = rt::field(&ov, "chunkMask") {
-                    unsafe { *(f.ptr as *mut u64) = mask };
+            if ov.is_null() {
+                if mask != 0 {
+                    self.katana_surface.use_fallback = true;
+                }
+                return;
+            }
+            // Verify baked proxy became resident 0.50 s after first non-zero mask; if not, fall back to `surface.ent`.
+            if mask != 0 && self.katana_surface.finish_ready && self.katana_surface.verify_at > 0.0 && now >= self.katana_surface.verify_at {
+                self.katana_surface.verify_at = 0.0;
+                if !crate::engine_objects::component_dissolve_ready(&ov) {
+                    if let Some(f) = rt::field(&ov, "chunkMask") {
+                        unsafe { *(f.ptr as *mut u64) = 0 };
+                    }
+                    let _ = crate::engine_objects::component_refresh_appearance(&ov);
+                    self.katana_surface.finish_ready = false;
+                    self.katana_surface.use_fallback = true;
+                    return;
                 }
             }
+            if self.tb[side].last_stage_applied == stage
+                && self.tb[side].last_blood_tier == blood_tier
+                && self.tb[side].last_faces_applied == faces
+                && self.katana_surface.applied_mask == mask
+            {
+                return;
+            }
+            if now < self.katana_surface.next_finish {
+                return;
+            }
+            self.katana_surface.next_finish = now + 0.075;
+            if let Some(f) = rt::field(&ov, "chunkMask") {
+                unsafe { *(f.ptr as *mut u64) = mask };
+            }
+            let ok = if mask != 0 && !self.katana_surface.finish_ready {
+                crate::engine_objects::component_change_appearance(&ov, CName::hashed("default").0, false)
+                    || crate::engine_objects::component_refresh_appearance(&ov)
+            } else {
+                crate::engine_objects::component_refresh_appearance(&ov)
+            };
+            if ok {
+                if mask != 0 && !self.katana_surface.finish_ready {
+                    self.katana_surface.verify_at = now + 0.50;
+                }
+                self.katana_surface.finish_ready = mask != 0;
+                self.katana_surface.applied_mask = mask;
+                self.tb[side].last_stage_applied = stage;
+                self.tb[side].last_blood_tier = blood_tier;
+                self.tb[side].last_faces_applied = faces;
+            } else if mask != 0 {
+                if let Some(f) = rt::field(&ov, "chunkMask") {
+                    unsafe { *(f.ptr as *mut u64) = 0 };
+                }
+                self.katana_surface.use_fallback = true;
+            }
         } else {
+            let has_heat_asset = super::depot_has("pco_vr\\mantis\\blade_heat.xbm");
+            let eff_stage = if has_heat_asset { stage } else { 0 };
+            let stained_tier: u8 = if blood_tier > 0 { 1 } else { 0 };
+            if self.tb[side].last_stage_applied == eff_stage
+                && self.tb[side].last_blood_tier == stained_tier
+            {
+                return;
+            }
+            if now < self.tb[side].mantis_next_at {
+                return;
+            }
             const LEFT_EDGE_HASH: u64 = 12_670_533_389_191_713_348;
             const RIGHT_EDGE_HASH: u64 = 6_428_493_069_994_195_059;
-            if self.cached_mantis_eid != wid || (self.cached_mantis_edges[0].lock().is_null() && self.cached_mantis_edges[1].lock().is_null()) {
+            let both_missing = self.cached_mantis_edges[0].lock().is_null() && self.cached_mantis_edges[1].lock().is_null();
+            if self.cached_mantis_eid != wid || (both_missing && (now - self.cached_mantis_scan_at) >= 1.5) {
                 self.cached_mantis_eid = wid;
+                self.cached_mantis_scan_at = now;
                 self.cached_mantis_edges = [WeakHandle::null(), WeakHandle::null()];
                 self.tb[0].base_appearance = None;
                 self.tb[1].base_appearance = None;
-                let mut extra_owners: Vec<Handle> = Vec::new();
-                for slot in ["AttachmentSlots.WeaponRight", "AttachmentSlots.WeaponLeft", "AttachmentSlots.LeftArm", "AttachmentSlots.RightArm"] {
-                    let it = crate::mechanics::belt::in_slot(player, slot);
-                    if !it.is_null() {
-                        extra_owners.push(it);
-                    }
-                }
-                for owner in [weapon, player].into_iter().chain(extra_owners.iter()) {
+                let mut found = [false, false];
+                let scan_owner = |owner: &Handle, edges: &mut [WeakHandle; 2], found: &mut [bool; 2]| {
                     for &[inst, _] in unsafe { crate::anim_lookup::components(owner.instance as usize) } {
                         if inst == 0 {
                             continue;
@@ -1980,15 +3069,35 @@ impl EffectsState {
                             .map(|f| unsafe { *(f.ptr as *const u64) })
                             .unwrap_or(0);
                         if mh == LEFT_EDGE_HASH {
-                            self.cached_mantis_edges[0] = WeakHandle::from_handle(&h);
+                            edges[0] = WeakHandle::from_handle(&h);
+                            found[0] = true;
                         } else if mh == RIGHT_EDGE_HASH {
-                            self.cached_mantis_edges[1] = WeakHandle::from_handle(&h);
+                            edges[1] = WeakHandle::from_handle(&h);
+                            found[1] = true;
+                        }
+                        if found[0] && found[1] {
+                            break;
+                        }
+                    }
+                };
+                scan_owner(weapon, &mut self.cached_mantis_edges, &mut found);
+                if !(found[0] && found[1]) {
+                    for slot in ["AttachmentSlots.WeaponRight", "AttachmentSlots.WeaponLeft", "AttachmentSlots.LeftArm", "AttachmentSlots.RightArm"] {
+                        if found[0] && found[1] {
+                            break;
+                        }
+                        let it = crate::mechanics::belt::in_slot(player, slot);
+                        if !it.is_null() && it.instance != weapon.instance {
+                            scan_owner(&it, &mut self.cached_mantis_edges, &mut found);
                         }
                     }
                 }
+                if !(found[0] && found[1]) {
+                    scan_owner(player, &mut self.cached_mantis_edges, &mut found);
+                }
             }
             let comp = self.cached_mantis_edges[side].lock();
-            if !comp.is_null() && super::depot_has("pco_vr\\mantis\\blade_heat.xbm") {
+            if !comp.is_null() && crate::engine_objects::component_dissolve_ready(&comp) {
                 // Preserve non-default Mantis base appearance (`max_tac`/`electric`/`chemical`) (`blade_heat.lua:207-211`).
                 let cold = self.tb[side].base_appearance.get_or_insert_with(|| {
                     let cur = rt::field(&comp, "meshAppearance")
@@ -1996,18 +3105,31 @@ impl EffectsState {
                         .unwrap_or_default();
                     strip_heat_blood_appearance(&cur)
                 });
-                let app = if stage > 0 {
+                let stained = stained_tier > 0;
+                let app = if eff_stage > 0 {
                     if stained {
-                        format!("pco_heat_{cold}_{stage}_blood")
+                        format!("pco_heat_{cold}_{eff_stage}_blood")
                     } else {
-                        format!("pco_heat_{cold}_{stage}")
+                        format!("pco_heat_{cold}_{eff_stage}")
                     }
                 } else if stained {
                     format!("pco_blood_{cold}")
                 } else {
                     cold.clone()
                 };
-                crate::engine_objects::component_change_appearance(&comp, CName::hashed(&app).0, false);
+                if crate::engine_objects::component_change_appearance(&comp, CName::hashed(&app).0, false) {
+                    self.tb[side].last_stage_applied = eff_stage;
+                    self.tb[side].last_blood_tier = stained_tier;
+                    self.tb[side].last_faces_applied = faces;
+                    self.tb[side].mantis_next_at = now + 0.085;
+                    self.tb[side].friction_ready_at = now + 0.085;
+                } else {
+                    // Back off cleanly on unsupported appearance names so we never retry every frame at 90 Hz.
+                    self.tb[side].mantis_next_at = now + 0.35;
+                }
+            } else {
+                // Back off cleanly while dissolve is not ready or mesh variant lacks custom edge hash.
+                self.tb[side].mantis_next_at = now + 0.25;
             }
         }
     }
@@ -2036,29 +3158,35 @@ impl EffectsState {
             return false;
         }
         let baseline = dismembered_count(&dcomp);
-        let Some((part_idx, part_name)) = closest_corpse_body_part(&npc, contact.pos) else {
-            return false;
-        };
         let eid = crate::mechanics::melee::entity_id(&npc);
         self.corpse_severed.retain(|_, &mut (_, t)| now - t < 60.0);
+        self.recent_severs.retain(|_, &mut t| now - t < 14.0);
+        let severed_mask = self.corpse_severed.get(&eid).map_or(0, |&(m, _)| m);
+        let Some((part_idx, part_name)) = closest_corpse_body_part(&npc, contact.pos, severed_mask) else {
+            return false;
+        };
         let bit = 1u32 << part_idx;
-        if let Some(&(mask, _)) = self.corpse_severed.get(&eid) {
-            if (mask & bit) != 0 {
-                return false;
-            }
-        }
         let entry = self.corpse_severed.entry(eid).or_insert((0, now));
         entry.0 |= bit;
         entry.1 = now;
+        self.recent_severs.insert(eid, now);
 
         let part_enum = r::ev("gameDismBodyPart", part_name);
         let wound_clean = r::ev("gameDismWoundType", "CLEAN");
         let hp4 = [contact.pos[0], contact.pos[1], contact.pos[2], 1.0f32];
+        super::combat_guards::allow_cut(eid);
         rt::static_call(
             "DismembermentComponent",
             "RequestDismemberment",
             &[A::H(&npc), A::N(part_enum), A::N(wound_clean), A::P(hp4.as_ptr().cast()), A::B(true)],
         );
+        // Blood spray FX at sever point (`impale.lua:314`).
+        let spray_fx = if super::depot_has("pco_vr\\mantis\\pco_mantis_blood_flick.effect") {
+            "pco_vr\\mantis\\pco_mantis_blood_flick.effect"
+        } else {
+            "base\\fx\\characters\\_damage\\impacts\\flesh\\imp_flesh_blades_01.effect"
+        };
+        let _ = spawn_fx_simple(spray_fx, contact.pos, contact.normal);
         play_sound(player, if side == 0 { "w_cyb_finisher_mantis01_hit_L" } else { "w_cyb_finisher_mantis01_hit_R" });
         self.corpse_dismember_count += 1;
         self.corpse_retries.push(CorpseDismRetry {
@@ -2173,18 +3301,34 @@ pub fn stop_vanilla_melee_blood(player: &Handle, weapon: &Handle) {
     super::set_obj_handle(weapon, "m_meleeHitEffectBlackboard", &Handle::null());
 }
 
-/// 1:1 `katana.lua:561` + `tests/mantis_blade_wipe.lua:168-174` per-face blood & heat chunkMask.
+/// Exact `katana.lua:559` katana/knife blood stain tier (`0..=3`: `>=0.04 / >=0.22 / >=0.62`).
 #[inline]
-pub fn blade_finish_chunk_mask(blood: f32, heat_stage: i32, faces: u8, is_knife: bool) -> u64 {
-    let blood_tier = if blood >= 0.65 {
+pub fn katana_blood_tier(blood: f32) -> u8 {
+    if blood >= 0.62 {
         3
-    } else if blood >= 0.35 {
+    } else if blood >= 0.22 {
         2
-    } else if blood >= 0.12 {
+    } else if blood >= 0.04 {
         1
     } else {
         0
-    };
+    }
+}
+
+/// Exact `katana.lua:560` katana heat stage (`heat >= 0.025 -> clamp(ceil(heat * 8), 1, 8)`).
+#[inline]
+pub fn katana_heat_stage(heat: f32) -> i32 {
+    if heat >= 0.025 {
+        (heat * 8.0).ceil().clamp(1.0, 8.0) as i32
+    } else {
+        0
+    }
+}
+
+/// 1:1 `katana.lua:559-562` + `tests/mantis_blade_wipe.lua:168-174` per-face blood & heat chunkMask.
+#[inline]
+pub fn blade_finish_chunk_mask(blood: f32, heat_stage: i32, faces: u8, is_knife: bool) -> u64 {
+    let blood_tier = katana_blood_tier(blood);
     let mut mask = 0u64;
     if blood_tier > 0 && faces != 0 {
         let stain = 1u64 << (blood_tier - 1);
@@ -2218,12 +3362,246 @@ pub fn transverse_blade_speed(blade: &BladeGeom) -> f32 {
     spd * (1.0 - along * along).max(0.0).sqrt()
 }
 
+fn clear_falling_drop(drop: FallingDrop) {
+    crate::mechanics::lobby_spawn::delete(drop.mesh_id);
+    if let Some(fx) = drop.fx {
+        if !fx.is_null() {
+            rt::call(&fx, "Kill", &[]);
+        }
+    }
+}
+
 fn clear_blood_trail(trail: BloodTrail) {
+    for pt in trail.particles {
+        crate::mechanics::lobby_spawn::delete(Some(pt.mesh_id));
+    }
     if let Some(fx) = trail.fx {
         if !fx.is_null() {
             rt::call(&fx, "Kill", &[]);
         }
     }
+}
+
+fn stop_heat_smoke(tb: &mut HandThermalBlood) {
+    if let Some(fx) = tb.smoke_fx.take() {
+        if !fx.is_null() {
+            rt::call(&fx, "BreakLoop", &[]);
+        }
+    }
+    tb.smoke_age = 0.0;
+}
+
+fn update_heat_smoke(
+    tb: &mut HandThermalBlood,
+    pose: Option<([f32; 3], [f32; 4])>,
+    res_path: &'static str,
+    dt: f32,
+) {
+    if tb.smoke_path != res_path {
+        stop_heat_smoke(tb);
+        tb.smoke_path = res_path;
+        tb.smoke_retry = 0.0;
+    }
+    let Some((pos, q)) = pose else {
+        stop_heat_smoke(tb);
+        return;
+    };
+    if let Some(ref fx) = tb.smoke_fx {
+        tb.smoke_age += dt;
+        if tb.smoke_age >= 0.20 && !r::b(fx, "IsValid", &[]) {
+            tb.smoke_fx = None;
+        }
+    }
+    if let Some(ref fx) = tb.smoke_fx {
+        let xf = crate::mechanics::reload_core::world_bytes(
+            [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
+            [f64::from(q[0]), f64::from(q[1]), f64::from(q[2]), f64::from(q[3])],
+        );
+        rt::call(fx, "UpdateTransform", &[A::P(xf.as_ptr().cast())]);
+    } else {
+        tb.smoke_retry = (tb.smoke_retry - dt).max(0.0);
+        if tb.smoke_retry <= 0.0 {
+            tb.smoke_retry = 0.25;
+            if let Some(fx) = super::spawn_fx_quat(res_path, pos, q) {
+                tb.smoke_fx = Some(fx);
+                tb.smoke_age = 0.0;
+            }
+        }
+    }
+}
+
+fn restore_heat_light(tb: &mut HandThermalBlood) {
+    let light = tb.glow_light.lock();
+    if !light.is_null() {
+        rt::call(&light, "SetIntensity", &[A::N(f64::from(tb.glow_base))]);
+    }
+    tb.glow_light = WeakHandle::null();
+    tb.glow_owner = 0;
+    tb.glow_last = None;
+}
+
+fn update_heat_light(
+    tb: &mut HandThermalBlood,
+    player: &Handle,
+    weapon: &Handle,
+    side: usize,
+    heat: f32,
+    dt: f32,
+) {
+    let owner_eid = if weapon.is_null() { 0 } else { crate::mechanics::melee::entity_id(weapon) };
+    if !tb.glow_light.lock().is_null() && (owner_eid == 0 || owner_eid != tb.glow_owner || heat <= 0.001) {
+        restore_heat_light(tb);
+    }
+    if owner_eid == 0 || heat <= 0.001 {
+        return;
+    }
+    let mut light = tb.glow_light.lock();
+    if light.is_null() {
+        tb.glow_retry = (tb.glow_retry - dt).max(0.0);
+        if tb.glow_retry > 0.0 {
+            return;
+        }
+        tb.glow_retry = 0.15;
+        let want_name = CName::hashed(if side == 0 { "Light1L_Heat_Blade" } else { "Light1R_Heat_Blade" }).0;
+        let mut found = Handle::null();
+        for owner in [weapon, player] {
+            if owner.is_null() {
+                continue;
+            }
+            for &[inst, _] in unsafe { crate::anim_lookup::components(owner.instance as usize) } {
+                if inst == 0 {
+                    continue;
+                }
+                let h = unsafe { Handle::from_instance(inst as *mut _) };
+                if h.is_null() || !r::is_a(&h, "entLightComponent") || !r::b(&h, "IsEnabled", &[]) {
+                    continue;
+                }
+                let nh = rt::field(&h, "name").map(|f| unsafe { *(f.ptr as *const u64) }).unwrap_or(0);
+                if nh == want_name {
+                    found = h;
+                    break;
+                }
+            }
+            if !found.is_null() {
+                break;
+            }
+        }
+        if found.is_null() {
+            return;
+        }
+        let base = rt::field(&found, "intensity")
+            .and_then(|v| v.num())
+            .unwrap_or(0.0) as f32;
+        tb.glow_light = WeakHandle::from_handle(&found);
+        tb.glow_owner = owner_eid;
+        tb.glow_base = base;
+        light = found;
+    }
+    let glow = tb.glow_base + MAX_GLOW * heat.powf(1.55);
+    if tb.glow_last.is_none_or(|g| (glow - g).abs() >= 0.0006) {
+        rt::call(&light, "SetIntensity", &[A::N(f64::from(glow))]);
+        tb.glow_last = Some(glow);
+    }
+}
+
+fn stop_friction_effect(tb: &mut HandThermalBlood, side: usize) {
+    if let Some(board) = tb.friction_board.take() {
+        if !board.is_null() {
+            rt::call(&board, "SetValue", &[A::Name(CName::hashed("heatValue").0), A::N(0.0)]);
+        }
+        let owner = tb.friction_owner.lock();
+        if !owner.is_null() {
+            let ev = crate::mechanics::lobby_ink::new("entKillEffectEvent");
+            if !ev.is_null() {
+                let name = if side == 0 { "pco_friction_left" } else { "pco_friction_right" };
+                if let Some(f) = rt::field(&ev, "effectName") {
+                    unsafe { *(f.ptr as *mut u64) = CName::hashed(name).0 };
+                }
+                rt::call(&owner, "QueueEvent", &[A::H(&ev)]);
+            }
+        }
+    }
+    tb.friction_owner = WeakHandle::null();
+    tb.friction_heat = 0.0;
+    tb.friction_start = None;
+}
+
+/// Exact `katana.lua:449-463`: pick knife blood overlay profile from component names or blade length.
+fn select_knife_overlay_asset(weapon: &Handle, blade: &BladeGeom) -> &'static str {
+    for &[inst, _] in unsafe { crate::anim_lookup::components(weapon.instance as usize) } {
+        if inst == 0 {
+            continue;
+        }
+        let h = unsafe { Handle::from_instance(inst as *mut _) };
+        if h.is_null() {
+            continue;
+        }
+        let name = rt::field(&h, "name")
+            .map(|f| CName(unsafe { *(f.ptr as *const u64) }).text().to_ascii_lowercase())
+            .unwrap_or_default();
+        if name.contains("tanto") {
+            return "pco_vr\\katana\\knife_tanto.ent";
+        }
+        if name.contains("chef") || name.contains("butcher") {
+            return "pco_vr\\katana\\knife_chef.ent";
+        }
+        if name.contains("toxin") || name.contains("combat__grip1_02") || name.contains("punk") {
+            return "pco_vr\\katana\\knife_toxin.ent";
+        }
+        if name.contains("knife__basic") || name.contains("knife__tw3") {
+            return "pco_vr\\katana\\knife_short.ent";
+        }
+    }
+    let tip_len = len3(sub3(blade.tip, blade.base)) + 0.03;
+    if tip_len > 0.226 {
+        "pco_vr\\katana\\knife_chef.ent"
+    } else if tip_len < 0.193 {
+        "pco_vr\\katana\\knife_short.ent"
+    } else {
+        "pco_vr\\katana\\knife_combat.ent"
+    }
+}
+
+/// 1:1 `hybrid_combat.reds:13-35` (`PCOMantisFrictionEffect`) + `blade_heat.lua:225-252` owner check & resume delay.
+fn update_friction_effect(tb: &mut HandThermalBlood, entity: &Handle, side: usize, emission: f32, now: f64) {
+    if entity.is_null() || emission <= 0.0 {
+        stop_friction_effect(tb, side);
+        return;
+    }
+    if tb.friction_board.is_some() {
+        let cur_owner = tb.friction_owner.lock();
+        if cur_owner.is_null() || cur_owner.instance != entity.instance {
+            stop_friction_effect(tb, side);
+        }
+    }
+    let start = *tb.friction_start.get_or_insert(now);
+    let limit = (0.02 + ((now - start) / MATERIAL_RESUME_TIME) as f32).clamp(0.02, 1.0);
+    let target = emission.min(limit);
+    if let Some(ref board) = tb.friction_board {
+        if (target - tb.friction_heat).abs() >= 0.0005 {
+            rt::call(board, "SetValue", &[A::Name(CName::hashed("heatValue").0), A::N(f64::from(target))]);
+            tb.friction_heat = target;
+        }
+        return;
+    }
+    if now < tb.friction_ready_at {
+        return;
+    }
+    let board = crate::mechanics::lobby_ink::new("worldEffectBlackboard");
+    let ev = crate::mechanics::lobby_ink::new("entSpawnEffectEvent");
+    if board.is_null() || ev.is_null() {
+        return;
+    }
+    rt::call(&board, "SetValue", &[A::Name(CName::hashed("heatValue").0), A::N(f64::from(target))]);
+    let name = if side == 0 { "pco_friction_left" } else { "pco_friction_right" };
+    if let Some(f) = rt::field(&ev, "effectName") {
+        unsafe { *(f.ptr as *mut u64) = CName::hashed(name).0 };
+    }
+    super::set_obj_handle(&ev, "blackboard", &board);
+    rt::call(entity, "QueueEvent", &[A::H(&ev)]);
+    tb.friction_board = Some(board);
+    tb.friction_owner = WeakHandle::from_handle(entity);
+    tb.friction_heat = target;
 }
 
 /// 1:1 `blade_blood.lua:247-290`: 3-tier world raycast (`Static` -> `Terrain` -> `Bullet logic` w/ origin guard).
@@ -2706,10 +4084,80 @@ fn dismembered_count(dcomp: &Handle) -> i32 {
     f + c
 }
 
-/// 0.9.33 (`impale.lua:19, 270`, `world_combat.reds:57`): limbs & head ONLY (`0..=4`, NO `BODY`),
-/// strict `CUT_RADIUS = 0.18 m`, anatomical part bias (`Head +0.03`, `LeftArm/RightArm +0.02`).
-fn closest_corpse_body_part(npc: &Handle, hit_pos: [f32; 3]) -> Option<(usize, &'static str)> {
-    let slots = rt::obj(npc, "FindComponentByName", &[A::Name(CName::hashed("Slots").0)]);
+/// Exact `blade_blood.lua:88-130`: orthonormal quaternion aligning local +Z to outgoing surface `normal`
+/// with optional roll `roll_rad` around `normal`.
+fn surface_quat(normal: [f32; 3], roll_rad: f32) -> [f32; 4] {
+    let n = norm3(normal);
+    let (zx, zy, zz) = (n[0], n[1], n[2]);
+    let (ux, uy, uz) = if zz.abs() > 0.995 { (0.0f32, 1.0, 0.0) } else { (0.0, 0.0, 1.0) };
+    let (mut xx, mut xy, mut xz) = (uy * zz - uz * zy, uz * zx - ux * zz, ux * zy - uy * zx);
+    let xl = (xx * xx + xy * xy + xz * xz).sqrt();
+    if xl < 1e-6 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    xx /= xl; xy /= xl; xz /= xl;
+    let (mut yx, mut yy, mut yz) = (zy * xz - zz * xy, zz * xx - zx * xz, zx * xy - zy * xx);
+    if roll_rad != 0.0 {
+        let (cs, sn) = (roll_rad.cos(), roll_rad.sin());
+        let (nxx, nxy, nxz) = (xx * cs + yx * sn, xy * cs + yy * sn, xz * cs + yz * sn);
+        let (nyx, nyy, nyz) = (yx * cs - xx * sn, yy * cs - xy * sn, yz * cs - xz * sn);
+        xx = nxx; xy = nxy; xz = nxz;
+        yx = nyx; yy = nyy; yz = nyz;
+    }
+    let (m00, m01, m02) = (xx, yx, zx);
+    let (m10, m11, m12) = (xy, yy, zy);
+    let (m20, m21, m22) = (xz, yz, zz);
+    let tr = m00 + m11 + m22;
+    if tr > 0.0 {
+        let s = (tr + 1.0).sqrt() * 2.0;
+        [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s]
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s]
+    }
+}
+
+fn spawn_fx_surface(path: &str, pos: [f32; 3], normal: [f32; 3], roll_rad: f32) -> Option<Handle> {
+    let q = surface_quat(normal, roll_rad);
+    super::spawn_fx_quat(path, pos, q)
+}
+
+/// Pure candidate scoring (`impale.lua:89, 95`): skips already-severed `part_idx` bits and SUBTRACTS `bias`
+/// so Head (`0.03`) and Arms (`0.02`) are preferred over nearby torso/forearm slots.
+fn pick_corpse_body_part_from_positions(
+    hit_pos: [f32; 3],
+    candidates: &[(usize, &'static str, f32, [f32; 3])],
+    severed_mask: u32,
+) -> Option<(usize, &'static str)> {
+    let mut best: Option<(usize, &'static str, f32)> = None;
+    for &(idx, part_name, bias, pos) in candidates {
+        if (severed_mask & (1u32 << idx)) != 0 {
+            continue;
+        }
+        let d = len3(sub3(hit_pos, pos));
+        if d <= CORPSE_CUT_RADIUS {
+            let score = d - bias;
+            if best.is_none_or(|(_, _, bs)| score < bs) {
+                best = Some((idx, part_name, score));
+            }
+        }
+    }
+    best.map(|(idx, name, _)| (idx, name))
+}
+
+/// 0.9.33 (`impale.lua:19, 86-96, 270`, `world_combat.reds:57`): limbs & head ONLY (`0..=4`, NO `BODY`),
+/// strict `CUT_RADIUS = 0.18 m`, skips already-severed parts, subtracts anatomical bias (`Head -0.03`, `Arm -0.02`).
+fn closest_corpse_body_part(npc: &Handle, hit_pos: [f32; 3], severed_mask: u32) -> Option<(usize, &'static str)> {
+    let mut slots = rt::obj(npc, "GetSlotComponent", &[]);
+    if slots.is_null() {
+        slots = rt::obj(npc, "FindComponentByName", &[A::Name(CName::hashed("Slots").0)]);
+    }
     if slots.is_null() {
         return None;
     }
@@ -2722,19 +4170,13 @@ fn closest_corpse_body_part(npc: &Handle, hit_pos: [f32; 3]) -> Option<(usize, &
         ("LegLeft", 2, "LEFT_LEG", 0.00),
         ("LegRight", 3, "RIGHT_LEG", 0.00),
     ];
-    let mut best: Option<(usize, &'static str, f32)> = None;
+    let mut live: Vec<(usize, &'static str, f32, [f32; 3])> = Vec::with_capacity(7);
     for (slot_name, idx, part_name, bias) in CANDIDATES {
         if let Some(frame) = crate::blade_natives::slot_frame(slots.instance, CName::hashed(slot_name).0) {
-            let d = len3(sub3(hit_pos, frame.position()));
-            if d <= CORPSE_CUT_RADIUS {
-                let score = d + bias;
-                if best.is_none_or(|(_, _, bs)| score < bs) {
-                    best = Some((idx, part_name, score));
-                }
-            }
+            live.push((idx, part_name, bias, frame.position()));
         }
     }
-    best.map(|(idx, name, _)| (idx, name))
+    pick_corpse_body_part_from_positions(hit_pos, &live, severed_mask)
 }
 
 /// Exact `world_combat.reds:141-201`: queries TweakDB `VehicleDestruction_Record` wheels first (4/6-wheelers & bikes),
@@ -2818,6 +4260,24 @@ fn is_point_underwater(pt: [f32; 3]) -> bool {
     if pl.is_null() {
         return false;
     }
+    // 1:1 `hybrid_combat.reds:38-41`: `AIScriptUtils.GetWaterLevel(gi, Vector3(tip), out surface)`.
+    let gi = rt::game();
+    let v3 = [pt[0], pt[1], pt[2]];
+    if let Some((ret, outs)) = rt::static_call_outs(
+        "AIScriptUtils",
+        "GetWaterLevel",
+        &[A::P((&gi as *const crate::script_call::GameInstance).cast()), A::P(v3.as_ptr().cast())],
+        1,
+    ) {
+        if ret.as_ref().is_some_and(|o| Val::of(o).bool()) {
+            if let Some(surf_o) = outs.first() {
+                let surface = unsafe { *(surf_o.as_ptr() as *const f32) };
+                if surface.is_finite() {
+                    return pt[2] < surface - 0.015;
+                }
+            }
+        }
+    }
     let eid = crate::mechanics::melee::entity_id(&pl);
     let Ok(def) = crate::mechanics::boards::cached_definition("PlayerStateMachine") else { return false };
     let Ok(bb) = crate::mechanics::boards::local_board(eid, &def) else { return false };
@@ -2873,10 +4333,35 @@ mod tests {
 
     #[test]
     fn knife_chunk_mask_separates_both_faces() {
+        assert_eq!(katana_blood_tier(0.03), 0);
+        assert_eq!(katana_blood_tier(0.04), 1);
+        assert_eq!(katana_blood_tier(0.22), 2);
+        assert_eq!(katana_blood_tier(0.62), 3);
+        assert_eq!(katana_heat_stage(0.02), 0);
+        assert_eq!(katana_heat_stage(0.025), 1);
+        assert_eq!(katana_heat_stage(0.13), 2);
         assert_eq!(blade_finish_chunk_mask(0.80, 0, 3, true), 4 * 9);
         assert_eq!(blade_finish_chunk_mask(0.80, 0, 1, true), 4 * 1);
         assert_eq!(blade_finish_chunk_mask(0.80, 0, 2, true), 4 * 8);
         assert_eq!(blade_finish_chunk_mask(0.40, 3, 3, false), (1 << 1) | (1 << 5));
+    }
+
+    #[test]
+    fn corpse_dismember_prefers_head_bias_and_skips_already_severed() {
+        let cands = [
+            (4usize, "HEAD", 0.03f32, [0.0, 0.0, 0.11]),
+            (0usize, "LEFT_ARM", 0.02f32, [0.0, 0.0, 0.10]),
+        ];
+        // Head is 0.01 m farther (0.11 vs 0.10), but bias 0.03 gives score 0.08 == LEFT_ARM (0.10 - 0.02 = 0.08);
+        // with Head at 0.105 (score 0.075 < 0.080), Head MUST win!
+        let cands2 = [
+            (4usize, "HEAD", 0.03f32, [0.0, 0.0, 0.105]),
+            (0usize, "LEFT_ARM", 0.02f32, [0.0, 0.0, 0.100]),
+        ];
+        assert_eq!(pick_corpse_body_part_from_positions([0.0, 0.0, 0.0], &cands2, 0), Some((4, "HEAD")));
+        // Once Head (bit 4) is already severed, LEFT_ARM must still be selectable!
+        assert_eq!(pick_corpse_body_part_from_positions([0.0, 0.0, 0.0], &cands2, 1 << 4), Some((0, "LEFT_ARM")));
+        let _ = cands;
     }
 
     #[test]

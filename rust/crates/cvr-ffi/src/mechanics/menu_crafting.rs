@@ -224,31 +224,65 @@ struct Quote {
     ingredients: Vec<Ingredient>,
     reason: Option<String>,
 }
+/// Pure decision logic for a crafting quote: computes true ingredient-limited max craftable count
+/// (working around CDPR's `CraftingSystem.GetMaxCraftingAmount` strict `>` off-by-one bug that
+/// returns 0 whenever `have == need`) and determines any blocking reason only when `can_be_crafted`
+/// is false (matching vanilla `craftingPanelController.script` `if (!m_isCraftable) SetNotification(...)`).
+fn resolve_craft_quote(
+    can_be_crafted: bool,
+    raw_max: f64,
+    ingredients: &[Ingredient],
+    is_ammo: bool,
+    is_quickhack: bool,
+    has_enough_ingredients: bool,
+) -> (bool, f64, Option<&'static str>) {
+    let mut ing_max = f64::INFINITY;
+    let mut any_ing = false;
+    for g in ingredients {
+        if g.need > 0.0 {
+            any_ing = true;
+            ing_max = ing_max.min((g.have.max(0.0) / g.need).floor());
+        }
+    }
+    let ing_max = if any_ing && ing_max.is_finite() { ing_max.max(0.0) } else if can_be_crafted { 1.0 } else { 0.0 };
+    let raw_max = if raw_max.is_finite() { raw_max.max(0.0) } else { 0.0 };
+
+    if !can_be_crafted {
+        let reason = if !has_enough_ingredients {
+            Some("LocKey#42797")
+        } else if is_ammo {
+            Some("LocKey#81496")
+        } else if is_quickhack {
+            Some("LocKey#78498")
+        } else {
+            None
+        };
+        return (false, 0.0, reason);
+    }
+
+    // For ammo, `GetMaxCraftingAmount` also caps by remaining ammo capacity; when `raw_max == 0`
+    // despite `CanItemBeCrafted == true`, it hit the `have == need` off-by-one so at least 1 batch fits.
+    let max = if is_ammo {
+        if raw_max > 0.0 { raw_max.min(ing_max.max(1.0)) } else { 1.0 }
+    } else {
+        ing_max.max(raw_max).max(1.0)
+    };
+    (true, max, None)
+}
 /// D.craftQuote: whether it can be crafted now, how many at most, what it costs, and the game's reason when it cannot
 /// (craftingPanelController.swift SetNotification).
-fn craft_quote(d: &Dry) -> Quote {
+fn craft_quote(d: &Dry, is_ammo: bool) -> Quote {
     let cs = system();
     let data = &d.data;
-    let mut q = Quote {
-        can: rt::call_typed(&cs, "CanItemBeCrafted", &["whandle:gameItemData"], &[A::H(data)]).is_some_and(|o| Val::of(&o).bool()),
-        max: n(&cs, "GetMaxCraftingAmount", &[A::H(data)]).max(0.0),
-        ingredients: Vec::new(),
-        reason: None,
-    };
+    let can_be_crafted = rt::call_typed(&cs, "CanItemBeCrafted", &["whandle:gameItemData"], &[A::H(data)]).is_some_and(|o| Val::of(&o).bool());
+    let raw_max = n(&cs, "GetMaxCraftingAmount", &[A::H(data)]).max(0.0);
     // the cost array kept while it is read
     let cost = rt::call_typed(&cs, "GetItemCraftingCost", &["whandle:gameItemData"], &[A::H(data)]);
-    q.ingredients = ingredients(cost.as_ref().map(Val::of));
-    if n(&d.ui, "GetItemType", &[]) == ev("gamedataItemType", "Prt_Program") {
-        q.reason = Some("LocKey#78498".into());
-    } else if !b(&cs, "EnoughIngredientsForCrafting", &[A::H(data)]) {
-        q.reason = Some("LocKey#42797".into());
-    } else if q.max == 0.0 {
-        q.reason = Some("LocKey#81496".into());
-    }
-    if q.reason.is_some() {
-        q.can = false;
-    }
-    q
+    let ing = ingredients(cost.as_ref().map(Val::of));
+    let is_quickhack = n(&d.ui, "GetItemType", &[]) == ev("gamedataItemType", "Prt_Program");
+    let has_enough = b(&cs, "EnoughIngredientsForCrafting", &[A::H(data)]);
+    let (can, max, reason) = resolve_craft_quote(can_be_crafted, raw_max, &ing, is_ammo, is_quickhack, has_enough);
+    Quote { can, max, ingredients: ing, reason: reason.map(str::to_string) }
 }
 /// D.craft: CraftItemRequest queued (the ammo's bullet amount), the recipe marked inspected.
 fn craft(v: &Entry, amount: f64) {
@@ -668,7 +702,7 @@ fn craft_detail(m: &mut Menu, p: &Handle, v: &Entry) {
             d
         }
     };
-    let q = craft_quote(&d);
+    let q = craft_quote(&d, v.ammo);
     let qty = with(|s| {
         s.quantity = s.quantity.min(q.max.max(1.0)).max(1.0);
         s.quantity
@@ -910,4 +944,71 @@ pub(super) fn leave(_m: &mut Menu) {
 pub(super) fn detach() {
     let old = STATE.lock().unwrap_or_else(|p| p.into_inner()).0.take();
     drop(old);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ing(have: f64, need: f64) -> Ingredient {
+        Ingredient { name: String::new(), image: None, need, have }
+    }
+
+    #[test]
+    fn exact_ingredients_mod_remains_craftable_despite_engine_max_zero() {
+        // Issue #601: 2/2 lower-tier weapon mods make CDPR's GetMaxCraftingAmount return 0 (strict `>`),
+        // while CanItemBeCrafted and EnoughIngredientsForCrafting return true.
+        let (can, max, reason) = resolve_craft_quote(true, 0.0, &[ing(2.0, 2.0)], false, false, true);
+        assert!(can);
+        assert_eq!(max, 1.0);
+        assert_eq!(reason, None);
+    }
+
+    #[test]
+    fn surplus_ingredients_computes_true_max_and_respects_ammo_cap() {
+        // Non-ammo: 5/2 -> max 2 even when raw_max is 2.
+        let (can, max, reason) = resolve_craft_quote(true, 2.0, &[ing(5.0, 2.0), ing(10.0, 3.0)], false, false, true);
+        assert!(can);
+        assert_eq!(max, 2.0);
+        assert_eq!(reason, None);
+
+        // Ammo at cap: CanItemBeCrafted is false despite enough ingredients -> LocKey#81496.
+        let (can, max, reason) = resolve_craft_quote(false, 0.0, &[ing(100.0, 5.0)], true, false, true);
+        assert!(!can);
+        assert_eq!(max, 0.0);
+        assert_eq!(reason, Some("LocKey#81496"));
+
+        // Ammo with partial capacity (raw_max=3 < ingredient_max=20): keeps ammo cap 3.
+        let (can, max, reason) = resolve_craft_quote(true, 3.0, &[ing(100.0, 5.0)], true, false, true);
+        assert!(can);
+        assert_eq!(max, 3.0);
+        assert_eq!(reason, None);
+
+        // Ammo with exact ingredients (raw_max=0 from CDPR bug, CanItemBeCrafted=true): allows 1 batch.
+        let (can, max, reason) = resolve_craft_quote(true, 0.0, &[ing(5.0, 5.0)], true, false, true);
+        assert!(can);
+        assert_eq!(max, 1.0);
+        assert_eq!(reason, None);
+    }
+
+    #[test]
+    fn missing_ingredients_and_quickhacks_report_proper_reasons() {
+        // Insufficient ingredients -> LocKey#42797.
+        let (can, max, reason) = resolve_craft_quote(false, 0.0, &[ing(1.0, 2.0)], false, false, false);
+        assert!(!can);
+        assert_eq!(max, 0.0);
+        assert_eq!(reason, Some("LocKey#42797"));
+
+        // Unowned craftable quickhack with exact components -> craftable!
+        let (can, max, reason) = resolve_craft_quote(true, 0.0, &[ing(2.0, 2.0)], false, true, true);
+        assert!(can);
+        assert_eq!(max, 1.0);
+        assert_eq!(reason, None);
+
+        // Blocked quickhack with enough components -> LocKey#78498.
+        let (can, max, reason) = resolve_craft_quote(false, 0.0, &[ing(5.0, 2.0)], false, true, true);
+        assert!(!can);
+        assert_eq!(max, 0.0);
+        assert_eq!(reason, Some("LocKey#78498"));
+    }
 }

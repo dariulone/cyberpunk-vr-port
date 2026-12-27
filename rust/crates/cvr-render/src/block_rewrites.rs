@@ -34,6 +34,8 @@ pub const LIGHT_BUF_FOVEATED_TAG_HI24: u32 = 0x464C_4200; // "FLB\0"
 pub const SSR_BLOCK_BYTES: u32 = 656;
 pub const SSR_MERGE_BYTES: u32 = 704;
 pub const SSR_FOVEATED_BYTES: u32 = 720;
+pub const SSR_CROSS_BYTES: u32 = 768;
+pub const SHARED_PIXEL_CONSTS_BYTES: u32 = 2576;
 pub const SSR_FOVEATED_TAG_HI24: u32 = 0x4653_5200; // "FSR\0"
 pub const FOG_BLOCK_BYTES: u32 = 800;
 /// Unused 4th row of left-eye invProj in SVolFogConstants (bytes 512..527), unread by all 800B fog shaders.
@@ -467,6 +469,11 @@ fn fog_eye_phase_seq_in(state: &[AtomicU64; 2], side: i32, present_seq: u32) -> 
     }
 }
 
+/// True when foveated AO reduces cone counts (mode 2 balanced / mode 3 aggressive). Mode 1 (sky/no-AO early-out)
+/// is built unconditionally into the clean `asym_ao_es` twin so it never needs the dynamic-loop `asym_ao_es_fov` twin.
+pub fn ao_foveation_cones_enabled() -> bool {
+    CyberpunkVR_FoveatedAoMode.load(Ordering::Relaxed) >= 2
+}
 /// True once foveated AO has been enabled in this process (avoids lock + CB growth while default-off, while still
 /// clearing stale magic tags if toggled back to 0 live).
 pub fn ao_foveation_active() -> bool {
@@ -477,6 +484,9 @@ pub fn ao_foveation_active() -> bool {
         AO_FOVEATION_EVER.load(Ordering::Relaxed)
     }
 }
+pub fn light_buffers_foveation_enabled() -> bool {
+    CyberpunkVR_FoveatedLightBuffersMode.load(Ordering::Relaxed) != 0
+}
 pub fn light_buffers_foveation_active() -> bool {
     if CyberpunkVR_FoveatedLightBuffersMode.load(Ordering::Relaxed) != 0 {
         LIGHT_BUF_FOVEATION_EVER.store(true, Ordering::Relaxed);
@@ -484,6 +494,9 @@ pub fn light_buffers_foveation_active() -> bool {
     } else {
         LIGHT_BUF_FOVEATION_EVER.load(Ordering::Relaxed)
     }
+}
+pub fn ssr_foveation_enabled() -> bool {
+    CyberpunkVR_FoveatedSsrMode.load(Ordering::Relaxed) != 0
 }
 pub fn ssr_foveation_active() -> bool {
     if CyberpunkVR_FoveatedSsrMode.load(Ordering::Relaxed) != 0 {
@@ -761,6 +774,184 @@ pub unsafe fn ssr_foveation_write(
     }
     let ship = unsafe { ssr_foveation_extend(out, size, side) };
     (ship == SSR_FOVEATED_BYTES).then_some(ship)
+}
+
+#[derive(Clone, Copy)]
+struct SsrCrossCache {
+    valid: bool,
+    /// Row-major 3x4 (clip x, y, w) mapping Left eye screen -> Right eye clip (unscaled by W, H).
+    l2r: [f32; 12],
+    /// Row-major 3x4 (clip x, y, w) mapping Right eye screen -> Left eye clip (unscaled by W, H).
+    r2l: [f32; 12],
+}
+
+static SSR_CROSS_CACHE: std::sync::Mutex<SsrCrossCache> = std::sync::Mutex::new(SsrCrossCache {
+    valid: false,
+    l2r: [0.0; 12],
+    r2l: [0.0; 12],
+});
+
+const SPC_EYE_START_ROW: usize = 85;
+const SPC_EYE_SLICE_BYTES: usize = 36 * 16; // cb12[85..=120]
+
+/// Computes the two unscaled 3x4 cross-eye reprojection matrices (`F_other * I_this`) from `cb12[85..=120]`:
+///   - `I_L`: rows 85..=88 (rel 0..=3),   `F_L`: rows 97, 98, 100 (rel 12, 13, 15)
+///   - `I_R`: rows 105..=108 (rel 20..=23), `F_R`: rows 117, 118, 120 (rel 32, 33, 35)
+/// Returns `None` if either eye's forward perspective row is zero or non-finite (e.g. mono/blank upload).
+pub(crate) fn compute_ssr_cross_matrices_from_slice(slice: &[u8]) -> Option<([f32; 12], [f32; 12])> {
+    if slice.len() < SPC_EYE_SLICE_BYTES {
+        return None;
+    }
+    let row4 = |rel: usize| -> [f64; 4] {
+        let base = rel * 16;
+        [
+            read_f32_le(slice, base) as f64,
+            read_f32_le(slice, base + 4) as f64,
+            read_f32_le(slice, base + 8) as f64,
+            read_f32_le(slice, base + 12) as f64,
+        ]
+    };
+    let norm2 = |v: [f64; 4]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+    let fl_w = row4(15);
+    let fr_w = row4(35);
+    let il_w = row4(3);
+    let ir_w = row4(23);
+    if !(norm2(fl_w) > 1e-12 && norm2(fr_w) > 1e-12 && norm2(il_w) > 1e-12 && norm2(ir_w) > 1e-12) {
+        return None;
+    }
+    let mul = |inv_rel: usize, fwd_rel: usize| -> Option<[f32; 12]> {
+        let inv = [
+            row4(inv_rel),
+            row4(inv_rel + 1),
+            row4(inv_rel + 2),
+            row4(inv_rel + 3),
+        ];
+        let fwd = [row4(fwd_rel), row4(fwd_rel + 1), row4(fwd_rel + 3)];
+        let mut m = [0.0f32; 12];
+        for r in 0..3 {
+            for c in 0..4 {
+                let d = fwd[r][0] * inv[c][0]
+                    + fwd[r][1] * inv[c][1]
+                    + fwd[r][2] * inv[c][2]
+                    + fwd[r][3] * inv[c][3];
+                let v = d as f32;
+                if !v.is_finite() {
+                    return None;
+                }
+                m[r * 4 + c] = v;
+            }
+        }
+        Some(m)
+    };
+    let l2r = mul(0, 32)?;
+    let r2l = mul(20, 12)?;
+    Some((l2r, r2l))
+}
+
+/// Captures the active frame's per-eye screen-to-world and world-to-clip matrices from the 2576-byte
+/// `SharedPixelConsts` (`cb12`) upload once per frame so SSR compute shaders read the pre-multiplied 3x4
+/// matrix straight from `cb6[45..47]` with zero LDS and zero entry barrier.
+///
+/// # Safety
+/// `src` points to `size` bytes (read guarded via `code::read_bytes`).
+pub unsafe fn observe_shared_pixel_consts(size: u32, src: *const u8) {
+    if size != SHARED_PIXEL_CONSTS_BYTES || src.is_null() {
+        return;
+    }
+    let mut slice = [0u8; SPC_EYE_SLICE_BYTES];
+    if !code::read_bytes(src as usize + SPC_EYE_START_ROW * 16, &mut slice) {
+        return;
+    }
+    let Some((l2r, r2l)) = compute_ssr_cross_matrices_from_slice(&slice) else {
+        return;
+    };
+    let mut cache = SSR_CROSS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    cache.l2r = l2r;
+    cache.r2l = r2l;
+    cache.valid = true;
+}
+
+/// Writes the active eye's pre-multiplied 3x4 cross-eye reprojection matrix `M = F_other * I_this * diag(W, H, 1, 1)`
+/// into `cb6[45..47]` (bytes `720..767`, same 3x256B = 768B D3D12 CBV page as `CB_SSRRaymarch`).
+///
+/// Preserves bytes `0..size` (including `ssr_merge` rows 41..43 and foveation row 44 when present) and zeroes any gap
+/// `size..720`. When stereo is inactive or matrices are unavailable, zeroes `cb6[45..47]` so `cw = 0` cleanly disables
+/// cross-eye reprojection in shaders.
+pub(crate) fn ssr_cross_pack_rows45_47(
+    out: &mut [u8],
+    size: u32,
+    side: i32,
+    engine_stereo_on: bool,
+    engine_stereo_rendering: bool,
+    matrices: Option<([f32; 12], [f32; 12])>,
+) -> u32 {
+    if (size != SSR_BLOCK_BYTES && size != SSR_MERGE_BYTES && size != SSR_FOVEATED_BYTES)
+        || out.len() < SSR_CROSS_BYTES as usize
+    {
+        return size;
+    }
+    let row45 = 45 * 16; // byte 720
+    if (size as usize) < row45 {
+        out[size as usize..row45].fill(0);
+    }
+    let eye = u32::from_le_bytes(out[40 * 16 + 12..40 * 16 + 16].try_into().unwrap_or([0; 4]));
+    let w = read_f32_le(out, 33 * 16);
+    let h = read_f32_le(out, 33 * 16 + 4);
+    let raw = if engine_stereo_on
+        && engine_stereo_rendering
+        && side == 0
+        && w.is_finite()
+        && w > 0.0
+        && h.is_finite()
+        && h > 0.0
+    {
+        matrices.and_then(|(l2r, r2l)| match eye {
+            1 => Some(l2r),
+            2 => Some(r2l),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    if let Some(m) = raw {
+        for r in 0..3 {
+            let base = row45 + r * 16;
+            let vals = [m[r * 4] * w, m[r * 4 + 1] * h, m[r * 4 + 2], m[r * 4 + 3]];
+            for (c, v) in vals.into_iter().enumerate() {
+                out[base + c * 4..base + c * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    } else {
+        out[row45..SSR_CROSS_BYTES as usize].fill(0);
+    }
+    SSR_CROSS_BYTES
+}
+
+/// Extends an already-populated 656-, 704-, or 720-byte SSR `cb6` buffer in `out` to 768 bytes with the pre-multiplied
+/// cross-eye 3x4 reprojection matrix in `cb6[45..47]`.
+///
+/// # Safety
+/// `out` has room for at least `SSR_CROSS_BYTES` (768) bytes, with `out[..size]` already populated.
+pub unsafe fn ssr_cross_extend(out: *mut u8, size: u32, side: i32) -> u32 {
+    if (size != SSR_BLOCK_BYTES && size != SSR_MERGE_BYTES && size != SSR_FOVEATED_BYTES)
+        || out.is_null()
+    {
+        return size;
+    }
+    // SAFETY: caller provides a 768-byte aligned buffer.
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, SSR_CROSS_BYTES as usize) };
+    let matrices = {
+        let cache = SSR_CROSS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        cache.valid.then_some((cache.l2r, cache.r2l))
+    };
+    ssr_cross_pack_rows45_47(
+        buf,
+        size,
+        side,
+        engine_stereo::enabled(),
+        engine_stereo::rendering(),
+        matrices,
+    )
 }
 
 /// Writes VolumetricFog foveation parameters in-place into unused cb6[32] (bytes 512..527) of the 800B SVolFogConstants block.
@@ -2123,6 +2314,120 @@ mod tests {
             ssr_foveation_pack_row44(&mut buf, 512, 0, true, true, true, 2, [0.5, 0.5], [0.5, 0.5], [0.22, 0.36]),
             512
         );
+    }
+
+    #[test]
+    fn ssr_cross_rows45_47_matches_direct_two_step_reprojection() {
+        // Build realistic synthetic I_L, F_L, I_R, F_R matrices in cb12[85..=120] and verify that
+        // M = F_other * I_this * diag(W, H, 1, 1) matches F_other * (I_this * (u*W, v*H, z, 1)).
+        let mut slice = vec![0u8; SPC_EYE_SLICE_BYTES];
+        let write_row = |buf: &mut [u8], rel: usize, v: [f32; 4]| {
+            for (c, f) in v.into_iter().enumerate() {
+                buf[rel * 16 + c * 4..rel * 16 + c * 4 + 4].copy_from_slice(&f.to_le_bytes());
+            }
+        };
+        let i_l: [[f32; 4]; 4] = [
+            [0.0012, 0.0001, -0.0002, 0.0],
+            [-0.0001, -0.0018, 0.0003, 0.0],
+            [0.15, -0.08, 1.0, 0.02],
+            [-1.2, 0.9, 0.05, 1.0],
+        ];
+        let f_l: [[f32; 4]; 4] = [
+            [1.1, 0.05, -0.12, 0.04],
+            [-0.04, 1.25, 0.07, -0.03],
+            [0.0, 0.0, 0.01, 0.5],
+            [0.02, -0.01, 0.98, 0.15],
+        ];
+        let i_r: [[f32; 4]; 4] = [
+            [0.00125, -0.00005, 0.00015, 0.0],
+            [0.00008, -0.00175, -0.0002, 0.0],
+            [-0.14, 0.06, 1.0, 0.018],
+            [-1.1, 0.85, 0.06, 1.0],
+        ];
+        let f_r: [[f32; 4]; 4] = [
+            [1.08, -0.03, 0.14, -0.06],
+            [0.03, 1.24, -0.05, 0.02],
+            [0.0, 0.0, 0.01, 0.5],
+            [-0.015, 0.02, 0.99, 0.18],
+        ];
+        for c in 0..4 {
+            write_row(&mut slice, c, i_l[c]);
+            write_row(&mut slice, 12 + c, f_l[c]);
+            write_row(&mut slice, 20 + c, i_r[c]);
+            write_row(&mut slice, 32 + c, f_r[c]);
+        }
+        let mats = compute_ssr_cross_matrices_from_slice(&slice).expect("valid matrices");
+
+        let (w, h) = (3840.0f32, 2048.0f32);
+        let mut cb6 = vec![0xA5u8; SSR_CROSS_BYTES as usize];
+        cb6[33 * 16..33 * 16 + 4].copy_from_slice(&w.to_le_bytes());
+        cb6[33 * 16 + 4..33 * 16 + 8].copy_from_slice(&h.to_le_bytes());
+
+        // Test Left eye (eye=1 -> L2R) from 656B block: zeroes rows 41..44 and writes rows 45..47.
+        cb6[40 * 16 + 12..40 * 16 + 16].copy_from_slice(&1u32.to_le_bytes());
+        let ship = ssr_cross_pack_rows45_47(&mut cb6, SSR_BLOCK_BYTES, 0, true, true, Some(mats));
+        assert_eq!(ship, SSR_CROSS_BYTES);
+        assert!(cb6[656..720].iter().all(|&b| b == 0));
+
+        let eval_cb6 = |buf: &[u8], u: f32, v: f32, z: f32| -> [f32; 3] {
+            let mut out = [0.0f32; 3];
+            for r in 0..3 {
+                let base = (45 + r) * 16;
+                out[r] = read_f32_le(buf, base) * u
+                    + read_f32_le(buf, base + 4) * v
+                    + read_f32_le(buf, base + 8) * z
+                    + read_f32_le(buf, base + 12);
+            }
+            out
+        };
+        let eval_direct = |inv: &[[f32; 4]; 4], fwd: &[[f32; 4]; 4], u: f32, v: f32, z: f32| -> [f32; 3] {
+            let px = u * w;
+            let py = v * h;
+            let mut world = [0.0f64; 4];
+            for k in 0..4 {
+                world[k] = inv[0][k] as f64 * px as f64
+                    + inv[1][k] as f64 * py as f64
+                    + inv[2][k] as f64 * z as f64
+                    + inv[3][k] as f64;
+            }
+            let dot = |row: &[f32; 4]| -> f32 {
+                (row[0] as f64 * world[0]
+                    + row[1] as f64 * world[1]
+                    + row[2] as f64 * world[2]
+                    + row[3] as f64 * world[3]) as f32
+            };
+            [dot(&fwd[0]), dot(&fwd[1]), dot(&fwd[3])]
+        };
+        for (u, v, z) in [(0.97, 0.42, 0.25), (1.03, 0.71, 0.05), (0.12, 0.88, 0.85)] {
+            let got = eval_cb6(&cb6, u, v, z);
+            let exp = eval_direct(&i_l, &f_r, u, v, z);
+            for k in 0..3 {
+                assert!((got[k] - exp[k]).abs() < 1e-5, "L2R k={k} got={} exp={}", got[k], exp[k]);
+            }
+        }
+
+        // Test Right eye (eye=2 -> R2L) extending a 720B foveated block: preserves row 44 intact.
+        cb6[704..720].fill(0x5C);
+        cb6[40 * 16 + 12..40 * 16 + 16].copy_from_slice(&2u32.to_le_bytes());
+        let ship = ssr_cross_pack_rows45_47(&mut cb6, SSR_FOVEATED_BYTES, 0, true, true, Some(mats));
+        assert_eq!(ship, SSR_CROSS_BYTES);
+        assert!(cb6[704..720].iter().all(|&b| b == 0x5C));
+        for (u, v, z) in [(0.02, 0.55, 0.35), (-0.04, 0.25, 0.12)] {
+            let got = eval_cb6(&cb6, u, v, z);
+            let exp = eval_direct(&i_r, &f_l, u, v, z);
+            for k in 0..3 {
+                assert!((got[k] - exp[k]).abs() < 1e-5, "R2L k={k} got={} exp={}", got[k], exp[k]);
+            }
+        }
+
+        // Inactive stereo / side != 0 / eye == 0 zeroes cb6[45..47] cleanly.
+        let ship = ssr_cross_pack_rows45_47(&mut cb6, SSR_BLOCK_BYTES, -1, true, true, Some(mats));
+        assert_eq!(ship, SSR_CROSS_BYTES);
+        assert!(cb6[720..768].iter().all(|&b| b == 0));
+
+        // Blank SharedPixelConsts slice returns None.
+        let zeros = vec![0u8; SPC_EYE_SLICE_BYTES];
+        assert!(compute_ssr_cross_matrices_from_slice(&zeros).is_none());
     }
 
     #[test]

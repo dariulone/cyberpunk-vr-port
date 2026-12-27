@@ -267,6 +267,25 @@ mod halves {
             crate::native_recording::cvr_native_recording_before_submit(queue, n, lists, caller as usize);
         }
     }
+    /// What the lists' indirect draws read is made by a list of the port's own: it goes right before them, in one call with them
+    /// (null: they need none), and `given` says that it did. When `apart` and some of them read what the first of these lists
+    /// draw, it is made for the first `k` alone, which is returned: they are to be given to the queue, and this asked again for
+    /// the others. 0: it is made for all.
+    pub fn commands(queue: Queue, n: u32, lists: Lists, original: super::Execute, apart: bool) -> (u32, *mut c_void) {
+        // SAFETY: as audit.
+        unsafe {
+            let k = if apart { crate::virtual_geometry::groups::apart(n, lists) } else { 0 };
+            (k, crate::virtual_geometry::groups::before_submit(queue, if k == 0 { n } else { k }, lists, original))
+        }
+    }
+    pub fn given() {
+        crate::virtual_geometry::groups::prepared();
+    }
+    /// The same behind them: what is to be compared.
+    pub fn commands_over(queue: Queue, n: u32, lists: Lists, original: super::Execute) {
+        // SAFETY: as audit.
+        unsafe { crate::virtual_geometry::groups::after_submit(queue, n, lists, original) };
+    }
     /// The texture and buffer reads' and the native recordings' submissions.
     pub fn submitted_reads(queue: Queue, n: u32, lists: Lists) {
         // SAFETY: as audit.
@@ -292,6 +311,11 @@ mod halves {
     pub fn audit(_: Queue, _: u32, _: Lists) {}
     pub fn before(_: Queue, _: u32, _: Lists) {}
     pub fn before_reads(_: Queue, _: u32, _: Lists, _: *mut c_void) {}
+    pub fn commands(_: Queue, _: u32, _: Lists, _: super::Execute, _: bool) -> (u32, *mut core::ffi::c_void) {
+        (0, core::ptr::null_mut())
+    }
+    pub fn given() {}
+    pub fn commands_over(_: Queue, _: u32, _: Lists, _: super::Execute) {}
     pub fn submitted_reads(_: Queue, _: u32, _: Lists) {}
     pub fn after(_: Queue, _: u32, _: Lists) {}
 }
@@ -349,7 +373,31 @@ pub fn execute(queue: Queue, n: u32, lists: Lists, caller: *mut c_void) {
             }
             let prefix = if boundary != 0 { boundary } else { n };
             (r.submit_prefix)(queue, prefix, lists, order.owns);
+            let (first, made) = halves::commands(queue, n, lists, original, !serialize);
+            // lists of the call, with the one that makes their commands before them
+            let give = |made: *mut c_void, from: u32, n: u32| {
+                if made.is_null() {
+                    return (r.camera_execute)(queue, n, offset(lists, from), original);
+                }
+                // SAFETY: within the call's lists.
+                let all: Vec<*mut c_void> = core::iter::once(made).chain((from..from + n).map(|i| unsafe { *lists.add(i as usize) })).collect();
+                (r.camera_execute)(queue, n + 1, all.as_ptr(), original);
+                halves::given();
+            };
+            let submit = || {
+                if first != 0 {
+                    give(made, 0, first);
+                    let (_, made) = halves::commands(queue, n - first, offset(lists, first), original, false);
+                    give(made, first, n - first);
+                } else {
+                    give(made, 0, n);
+                }
+            };
             if serialize && !lists.is_null() {
+                if !made.is_null() {
+                    (r.camera_execute)(queue, 1, &made, original);
+                    halves::given();
+                }
                 for i in 0..n {
                     (r.camera_execute)(queue, 1, offset(lists, i), original);
                     if boundary != 0 && i + 1 == boundary {
@@ -369,13 +417,14 @@ pub fn execute(queue: Queue, n: u32, lists: Lists, caller: *mut c_void) {
             } else if timed {
                 let driver_start = ticks();
                 timing[3].fetch_add(driver_start - start, Relaxed);
-                (r.camera_execute)(queue, n, lists, original);
+                submit();
                 let driver_end = ticks();
                 timing[4].fetch_add(driver_end - driver_start, Relaxed);
                 timing[5].fetch_sub(driver_end, Relaxed);
             } else {
-                (r.camera_execute)(queue, n, lists, original);
+                submit();
             }
+            halves::commands_over(queue, n, lists, original);
             halves::submitted_reads(queue, n - boundary, offset(lists, boundary));
             (r.submitted_reads)(queue, n - boundary, offset(lists, boundary));
         }

@@ -99,15 +99,87 @@ pub unsafe extern "C" fn cvr_scene_velocity_stage_ctor(dst: *mut Pass, flags: u3
     result
 }
 
+/// GBufferEarly_Velocity_Weapon: the first-person geometry of both velocity stages into the targets the late nodes draw it
+/// into once more (`draw`).
+pub fn is_early(passes: &[Pass], solid: u32, discard: u32) -> bool {
+    solid != u32::MAX
+        && discard != u32::MAX
+        && !passes.is_empty()
+        && passes.iter().all(|p| p.bucket == 2 && p.flags & 0x20 != 0 && (p.stage == solid || p.stage == discard) && p.partitions == 0)
+}
+#[cfg(feature = "rust-build")]
+thread_local! {
+    /// The stages (bits) of the node this thread records that the frame draws once more, over what this node draws.
+    static AGAIN: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+/// What was left to the late nodes: draws, triangles.
+#[no_mangle]
+pub static CyberpunkVR_SceneVelocityOnce: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The late nodes add the first-person geometry in this view.
+#[cfg(feature = "rust-build")]
+fn adds() -> bool {
+    crate::render_tls::view_side() >= 0 && crate::plane_patches::cvr_scene_plane_applied() && CyberpunkVR_SceneObjectVelocity.load(Relaxed) != 0
+}
+/// The draw this thread is about to make is made once more by the frame's late node. A pipeline that leaves nothing of what
+/// was there needs only that one. In every mode of virtual geometry, off too: it is the port that adds the late one.
+#[cfg(feature = "rust-build")]
+#[inline]
+pub fn again() -> bool {
+    let stages = AGAIN.get();
+    stages != 0 && crate::engine_single_pass::scene_stage().is_ok_and(|s| s < 64 && stages >> s & 1 != 0)
+}
+#[cfg(feature = "rust-build")]
+pub fn left_out(args: &[u32; 5]) {
+    CyberpunkVR_SceneVelocityOnce[0].fetch_add(1, Relaxed);
+    CyberpunkVR_SceneVelocityOnce[1].fetch_add(u64::from(args[0] / 3) * u64::from(args[1]), Relaxed);
+}
+/// The node is GBufferEarly_Velocity_Weapon and the late ones will be drawn in this view: which stages of it.
+///
+/// # Safety
+/// As `draw`.
+#[cfg(feature = "rust-build")]
+pub unsafe fn early(node: usize, work: usize, base: usize) -> u64 {
+    if !adds() || node == 0 || work == 0 || base == 0 {
+        return 0;
+    }
+    let (Some(count), Some(list)) = (read::<u32>(node + 60).filter(|c| (1..=2).contains(c)), read::<usize>(node + 48).filter(|l| *l != 0)) else { return 0 };
+    let mut raw = [[0u8; 48]; 2];
+    let mut passes = [Pass::default(); 2];
+    for i in 0..count as usize {
+        if !read_bytes(list + i * 48, &mut raw[i]) {
+            return 0;
+        }
+        // SAFETY: 48 bytes read as the descriptor they are.
+        passes[i] = unsafe { core::ptr::read_unaligned(raw[i].as_ptr().cast()) };
+    }
+    let (solid, discard) = (VELOCITY_SOLID.load(Relaxed), VELOCITY_DISCARD.load(Relaxed));
+    if !is_early(&passes[..count as usize], solid, discard) {
+        return 0;
+    }
+    // what the late nodes ask before they draw
+    let allows = |rva: usize| {
+        // SAFETY: the engine's own predicates of a node's work, as the driver calls them.
+        let f: unsafe extern "C" fn(usize) -> u8 = unsafe { core::mem::transmute(base + rva) };
+        unsafe { f(work) != 0 }
+    };
+    let bit = |stage: u32, rva: usize| if stage < 64 && allows(rva) { 1u64 << stage } else { 0 };
+    bit(solid, 0x342_EF40) | bit(discard, 0x342_EF50)
+}
+/// `record` with `stages` left to the late nodes.
+#[cfg(feature = "rust-build")]
+pub fn once(stages: u64, record: impl FnOnce()) {
+    AGAIN.set(stages);
+    record();
+    AGAIN.set(0);
+}
+
 /// draw_scene_object_velocity: the node drawn here with its first-person velocity added (true), or left to the caller.
 ///
 /// # Safety
 /// The pass driver's node, work and args; `original` the driver's trampoline.
 #[cfg(feature = "rust-build")]
 pub unsafe fn draw(node: usize, work: usize, args: usize, base: usize, original: unsafe extern "C" fn(usize, usize, usize)) -> bool {
-    if crate::render_tls::view_side() < 0
-        || !crate::plane_patches::cvr_scene_plane_applied()
-        || CyberpunkVR_SceneObjectVelocity.load(Relaxed) == 0
+    if !adds()
         || node == 0
         || work == 0
         || base == 0
@@ -159,6 +231,15 @@ mod tests {
         assert_eq!((p[0].bucket, p[0].sort_mode, p[1].bucket, p[1].sort_mode, p[1].stage), (0, 1, 2, 0, 7));
         let d = with_object_velocity(&scene(9, 0), 7, 9).expect("discard");
         assert_eq!((d[1].bucket, d[1].sort_mode), (2, 0));
+    }
+    #[test]
+    fn the_early_node_is_known_by_its_passes() {
+        let p = |stage, bucket, flags| Pass { flags, stage, bucket, shared_sort: -1, ..Default::default() };
+        assert!(is_early(&[p(7, 2, 33), p(9, 2, 33)], 7, 9));
+        assert!(!is_early(&[p(7, 2, 33), p(8, 2, 33)], 7, 9), "another stage");
+        assert!(!is_early(&[p(7, 0, 33)], 7, 9), "the scene's plane");
+        assert!(!is_early(&[p(7, 2, 17)], 7, 9), "the late node");
+        assert!(!is_early(&[p(u32::MAX, 2, 33)], u32::MAX, 9) && !is_early(&[], 7, 9));
     }
     #[test]
     fn leaves_every_other_pass_alone() {

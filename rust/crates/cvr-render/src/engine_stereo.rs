@@ -528,6 +528,15 @@ pub unsafe extern "C" fn cvr_engine_stereo_camera_build(camera: *mut u8) -> i64 
                 eye = Some(e);
             }
         }
+        #[cfg(feature = "rust-build")]
+        if !camera.is_null() && crate::virtual_geometry::groups::pictures::held() {
+            // The engine's jitter (peer_camera.rs `peek_r2_jitter`) has no two frames alike: pictures of two modes are to be.
+            let size = camera.add(JITTER_SIZE) as *const u32;
+            if *size > 1 && *size.add(1) > 1 {
+                let f = camera as *mut f32;
+                (*f.add(JITTER / 4), *f.add(JITTER / 4 + 1)) = (0.25, -0.125);
+            }
+        }
         let build: unsafe extern "C" fn(*mut u8) -> i64 =
             core::mem::transmute(original(rt, slot::CAMERA_BUILD));
         let r = build(camera);

@@ -1,0 +1,2233 @@
+{
+ "_": "What deliver_v2.py says of each check; everything that is not here is OPEN. PASS needs rules that hold.",
+ "P00-02": {
+  "status": "PASS",
+  "what": "The stand under the debug layer and GPU-based validation: no message of any severity, none lost; an error put in on purpose ends it with exit code 1. The group tests of mode 7 run under the same layer. (In the game itself they cannot: under that layer the engine's single pass does not come about, and without it there are no groups; the engine's own four messages are the same in modes 0 and 7, stage12/debug-layer-mode0.log and -mode7.log.)",
+  "proof": [
+   "stage1/harness.log"
+  ],
+  "control": [
+   "stage1/neg-error.log"
+  ],
+  "raw": [
+   "stage1/harness/infoqueue.json",
+   "stage1/neg-error/infoqueue.json",
+   "stage1/groups-debug-layer.log",
+   "stage12/debug-layer-mode0.log",
+   "stage12/debug-layer-mode7.log"
+  ],
+  "rules": [
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/harness.log"
+    ],
+    "with": {
+     "needle": "corruptions=0 errors=0 warnings=0 discarded=0"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/neg-error.log"
+    ],
+    "with": {
+     "needle": "InfoQueue captured errors=1"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/groups-debug-layer.log"
+    ],
+    "with": {
+     "needle": "0 failed"
+    }
+   }
+  ],
+  "commands": [
+   "vg_d3d12_harness.exe --dxil rust/crates/cvr-gpu/shaders --out DIR --debug --gbv [--inject-d3d12-error]",
+   "py -3.13 -B tools/virtual_geometry/vg.py test --debug"
+  ]
+ },
+ "P00-03": {
+  "status": "PASS",
+  "what": "32 of 32 fields of a two-element array read back bit for bit; neither message appears; a stride made wrong is found as 1387, a timestamp never written as 1319.",
+  "proof": [
+   "stage1/harness.log"
+  ],
+  "control": [
+   "stage1/neg-stride.log",
+   "stage1/neg-timestamp.log"
+  ],
+  "raw": [
+   "stage1/neg-stride/infoqueue.json",
+   "stage1/harness/results.json"
+  ],
+  "rules": [
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/harness.log"
+    ],
+    "with": {
+     "needle": "32/32 fields bit-exact"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/neg-stride/infoqueue.json"
+    ],
+    "with": {
+     "needle": "\"1387\": 6"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/neg-timestamp.log"
+    ],
+    "with": {
+     "needle": "expected ID 1319"
+    }
+   }
+  ],
+  "commands": [
+   "vg_d3d12_harness.exe ... --inject-bad-stride",
+   "vg_d3d12_harness.exe ... --inject-bad-ts"
+  ]
+ },
+ "V2-06": {
+  "status": "PASS",
+  "what": "11 of 20 for two decisions of their own, 20 of 20 and 2 of 20 for linked ones, singles counted as well (the first test runs both ways); the version of the review fails all of them.",
+  "proof": [
+   "stage0/fixed-version.log"
+  ],
+  "control": [
+   "stage0/old-version-fails.log",
+   "stage0/broken-on-purpose.log"
+  ],
+  "raw": [
+   "stage0/defects.rs",
+   "stage0/old_adaptor.rs",
+   "stage0/old-version-under-test.patch"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/fixed-version.log",
+     "stage0/old-version-fails.log"
+    ],
+    "with": {
+     "passed": [
+      "defect_counted_is_what_was_sent",
+      "defect_linked_passes_are_one_decision"
+     ],
+     "failed": [
+      "defect_counted_is_what_was_sent",
+      "defect_singles_are_counted",
+      "defect_linked_passes_are_one_decision"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-render --lib virtual_geometry"
+  ]
+ },
+ "V2-07": {
+  "status": "PASS",
+  "what": "0, 1, 15, 16, 17, 31, 32 and 33 instances, and the same split 9 + the rest: the level told is the level drawn. With the old limit of 16 runs behind the check the test fails.",
+  "proof": [
+   "stage0/fixed-version.log"
+  ],
+  "control": [
+   "stage0/broken-on-purpose.log"
+  ],
+  "raw": [
+   "stage0/defects.rs",
+   "stage0/mod.before.rs"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/fixed-version.log",
+     "stage0/old-version-fails.log"
+    ],
+    "with": {
+     "passed": [
+      "defect_the_level_told_is_the_level_drawn"
+     ],
+     "failed": [
+      "defect_the_level_told_is_the_level_drawn"
+     ]
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage0/broken-on-purpose.log"
+    ],
+    "with": {
+     "needle": "the old limit of 16 runs, after the check"
+    }
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-render --lib virtual_geometry::lod"
+  ]
+ },
+ "V2-08": {
+  "status": "PASS",
+  "what": "4 mm at 7 m of depth and 1000 px a radian (0.571 px) is refused for 0.5 px, for both eyes and every pose the camera is held for; the distance in place of the depth fails nine tests.",
+  "proof": [
+   "stage0/fixed-version.log"
+  ],
+  "control": [
+   "stage0/broken-on-purpose.log",
+   "stage0/old-version-fails.log"
+  ],
+  "raw": [
+   "stage0/defects.rs",
+   "stage0/mod.before.rs"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/fixed-version.log",
+     "stage0/old-version-fails.log"
+    ],
+    "with": {
+     "passed": [
+      "defect_the_error_is_what_the_projection_makes_of_it",
+      "no_eye_sees_a_level_by_more_than_was_asked_for",
+      "nothing_allowed_is_seen_from_any_pose_the_camera_is_held_for"
+     ],
+     "failed": [
+      "defect_the_error_is_what_the_projection_makes_of_it"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-render --lib virtual_geometry::lod"
+  ]
+ },
+ "V2-18": {
+  "status": "OPEN",
+  "why": "Not built. The vertices belong to the engine, which has them in memory anyway; the port keeps index lists and trees (64 MB at most). Pages of those would save no memory of the engine and no time. Measured first: levels with 16 px of error, 32 times what is allowed, made the GPU frame of AutoSave-4 0.17 ms shorter, and leaving out every draw of the groups, seen or not, 1.0 ms (stage5/ab): fewer triangles alone do not come to the 0.30 ms asked for."
+ },
+ "V2-19": {
+  "status": "OPEN",
+  "why": "As V2-18: there is one fixed pool of 64 MB with places given back by the fence, no budget that could be set and no pages."
+ },
+ "V2-20": {
+  "status": "OPEN",
+  "why": "Not built in the game. Mesh shaders and a visibility buffer need the vertex and pixel stages of the engine's materials written anew (4386 vertex shaders). The stand has all four paths (stage1/harness.log), the game none. Measured first: levels with 16 px of error, 32 times what is allowed, made the GPU frame of AutoSave-4 0.17 ms shorter, and leaving out every draw of the groups, seen or not, 1.0 ms (stage5/ab): fewer triangles alone do not come to the 0.30 ms asked for."
+ },
+ "V2-24": {
+  "status": "FAIL",
+  "why": "The critical path, taken from the scheduler's own events, is no shorter: -0.08 ms (95 % -0.16..+0.03) in AutoSave-4 and -0.07 (-0.14..+0.05) in ManualSave-491, where 0.30 is asked for. Two thirds of it are the game thread, which the groups do not touch; what they save is saved on the recording threads beside it. The work of all threads falls by 2.5 ms a frame in both scenes in the same traces, more than twice the noise; of the four series by the threads' own clocks three say so as well and one falls by 4.1 with a noise of 2.5. There is no final series of 12 blocks in 3 starts.",
+  "proof": [
+   "stage13/path-autosave4.jsonl",
+   "stage13/path-manualsave491.jsonl"
+  ],
+  "control": [
+   "stage13/selftest.log"
+  ],
+  "raw": [
+   "stage13/path-autosave4.jsonl.frames.tsv.gz",
+   "stage13/path-manualsave491.jsonl.frames.tsv.gz",
+   "stage5/cpu-critical-autosave4.jsonl",
+   "stage5/cpu-critical-manualsave491.jsonl"
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/critical_path.py --ways stock,stock2,groups,trees,m6x1,m6x2,m7x2 --rounds 12 --out FILE"
+  ]
+ },
+ "V2-25": {
+  "status": "FAIL",
+  "why": "The GPU frame is no shorter with the groups: 31.81 ms against 31.75 in AutoSave-4 and 36.28 against 36.27 in ManualSave-491 (last build, 36 windows a scene, stock against itself 0.04 and 0.06). With the trees it is longer, by 0.47 and 0.51 ms: the walks cost more than what they leave out. Measured first: levels with 16 px of error, 32 times what is allowed, made the GPU frame of AutoSave-4 0.17 ms shorter, and leaving out every draw of the groups, seen or not, 1.0 ms (stage5/ab): fewer triangles alone do not come to the 0.30 ms asked for. The work of all queues without their gaps was not taken apart for this.",
+  "proof": [
+   "stage5/ab/bound-autosave4.md"
+  ],
+  "raw": [
+   "stage5/ab/final-autosave4.json",
+   "stage5/ab/final-manualsave491.json",
+   "stage5/ab/v2-autosave4-33-of-36.json",
+   "stage5/ab/bound-autosave4.json"
+  ]
+ },
+ "V2-26": {
+  "status": "FAIL",
+  "why": "One profile cannot pass all four comparisons while V2-24 and V2-25 fail. The final series was not run and nothing stands in for it."
+ },
+ "V2-27": {
+  "status": "OPEN",
+  "why": "An independent run on another machine by somebody else is not there."
+ },
+ "V2-28": {
+  "status": "OPEN",
+  "why": "The delivery is whole and checks itself, but verify.py rightly refuses it: not every check is PASS, and there are no windows.csv, ci.json and plan.json."
+ },
+ "P12-04": {
+  "status": "BLOCKED",
+  "why": "A real headset and the person who wears it are needed for what is asked about comfort; everything here was seen in the OpenXR simulator."
+ },
+ "P07-01": {
+  "status": "OPEN",
+  "why": "See V2-18: not in the game."
+ },
+ "P07-02": {
+  "status": "OPEN",
+  "why": "See V2-18: not in the game."
+ },
+ "P07-03": {
+  "status": "OPEN",
+  "why": "See V2-19: not in the game."
+ },
+ "P08-02": {
+  "status": "OPEN",
+  "why": "See V2-18: not in the game."
+ },
+ "P09-01": {
+  "status": "OPEN",
+  "why": "See V2-20: not in the game."
+ },
+ "P10-01": {
+  "status": "OPEN",
+  "why": "See V2-20: not in the game."
+ },
+ "P10-02": {
+  "status": "OPEN",
+  "why": "See V2-20: not in the game."
+ },
+ "P11-01": {
+  "status": "OPEN",
+  "why": "See V2-20: not in the game."
+ },
+ "P11-02": {
+  "status": "OPEN",
+  "why": "See V2-20: not in the game."
+ },
+ "P12-06": {
+  "status": "OPEN",
+  "why": "The final series was not run (V2-26)."
+ },
+ "P08-01": {
+  "status": "PASS",
+  "what": "Mode 7 asks where the eyes look of the place the headset's samples come to (cvr_xr::eye_gaze) and allows larger errors away from there. The looks were put in at that very place, on the OpenXR frame thread, the head held still: another choice of clusters for each direction; a jump from side to side ten times a second is followed; a blink, and a tracker that is stuck and gives the same sample again until it is older than 120 ms and a frame or two, give every place the same tolerance again, the one it has when nobody knows. OpenXR has one ray for both eyes, so an eye that is lost is a sample the runtime calls invalid. No eye was tracked for this: there is no headset with eye tracking here.",
+  "proof": [
+   "stage10/gaze-samples.jsonl"
+  ],
+  "control": [
+   "stage10/gaze-samples.jsonl"
+  ],
+  "raw": [
+   "stage10/gaze-autosave4.txt"
+  ],
+  "rules": [
+   {
+    "name": "by_its_tool",
+    "files": [
+     "stage10/gaze-samples.jsonl"
+    ],
+    "with": {
+     "tool": "gaze"
+    }
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/gaze.py --out FILE"
+  ]
+ },
+ "V2-04": {
+  "status": "PASS",
+  "what": "Mode 6: a range is drawn from the first frame that begins after the GPU wrote it, and written again when every list that drew it was reset or passed by the fence of every queue it was given to. Mode 7: what nobody names any more goes when the queue has passed a signal behind the last list that named it. In the tests the GPU stands still for 100 frames, the queue refuses the signal, the list cannot be closed, and a word comes late. (A lost device is a new epoch in the tests; in the game none was lost.)",
+  "proof": [
+   "stage0/tests-current.log"
+  ],
+  "control": [
+   "stage5/faults-autosave4.jsonl"
+  ],
+  "raw": [
+   "stage1/groups-debug-layer.log"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "a_range_is_given_back_when_its_last_reader_is_through_however_long_that_takes",
+      "what_was_given_up_is_not_shown_by_a_late_word",
+      "what_is_given_up_goes_when_the_queue_has_said_so_and_not_a_frame_before",
+      "commands_and_counts_byte_for_byte"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-render --lib virtual_geometry"
+  ]
+ },
+ "V2-05": {
+  "status": "PASS",
+  "what": "The key takes 0..8 as before and is a multiplier: 7 is seven times the distance in mode 6. Mode 7 is asked for by its own export; the key neither sets it nor, staying as it is, takes it back. Modes 1 to 5 are left alone. In the game 0, 6 and 7 were changed every 7 seconds for 15 minutes.",
+  "proof": [
+   "stage0/tests-current.log"
+  ],
+  "control": [
+   "stage12/soak-toggles.jsonl"
+  ],
+  "raw": [
+   "stage1/groups-debug-layer.log"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "the_key_is_a_multiplier_and_never_another_mode",
+      "a_missing_or_broken_key_is_off"
+     ]
+    }
+   },
+   {
+    "name": "soaks",
+    "files": [
+     "stage12/soak-toggles.jsonl"
+    ],
+    "with": {
+     "minutes": 15
+    }
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-render --lib virtual_geometry::lod::settings",
+   "py -3.13 -B tools/virtual_geometry/soak.py --name toggles --set GroupTrees=23 --swing Mode=0,6,7 --every 7 --minutes 15"
+  ]
+ },
+ "V2-11": {
+  "status": "PASS",
+  "what": "A slot stands for its content; the GPU has its row from when that is first seen until nobody draws it. The whole table was read back again and again while the player went from place to place and never differed from the registry. A row lost on purpose was noticed by its generation, no more groups were made until an audit that began after it was clean, and the row was written again. The processor goes through the packets of the engine, never through clusters: what a walk takes apart is the GPU's.",
+  "proof": [
+   "stage3/audit-autosave4.jsonl"
+  ],
+  "control": [
+   "stage1/groups-debug-layer.log"
+  ],
+  "raw": [
+   "stage0/tests-current.log",
+   "stage3/audit-manualsave491.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "audited",
+    "files": [
+     "stage3/audit-autosave4.jsonl",
+     "stage3/audit-manualsave491.jsonl"
+    ]
+   },
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "an_audit_finds_the_row_that_was_lost_and_a_slot_used_anew",
+      "a_doubt_ends_with_an_audit_that_began_after_it",
+      "a_slot_is_what_it_was_for_everyone_who_names_it"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/audit.py"
+  ]
+ },
+ "V2-12": {
+  "status": "PASS",
+  "what": "What cannot be a group is given back to the engine whole while the list is recorded, and nothing of it is drawn twice. What fails later, when the engine has long left its draws out, is made good without asking the GPU: a walk without room draws its chunk whole (forced in the game, about 23 walks a frame), a list that cannot be made is replaced by one recorded before (every submission, in the game): the picture is the engine's, bit for bit but for the card's own bit. (Room for none, for one less, exactly enough and one more were tried on the stand, with the older index lists: stage1/harness.log. A list of the groups' that is sent twice was not tried in the game.)",
+  "proof": [
+   "stage4/proof-overflow-autosave4.jsonl"
+  ],
+  "control": [
+   "stage4/proof-backup-first-build-FAILED.jsonl"
+  ],
+  "raw": [
+   "stage4/proof-backup-autosave4.jsonl",
+   "stage4/proof-overflow-manualsave491.jsonl",
+   "stage5/faults-autosave4.jsonl",
+   "stage1/harness.log"
+  ],
+  "rules": [
+   {
+    "name": "same_picture",
+    "files": [
+     "stage4/proof-overflow-autosave4.jsonl",
+     "stage4/proof-overflow-manualsave491.jsonl",
+     "stage4/proof-backup-autosave4.jsonl"
+    ]
+   },
+   {
+    "name": "counted",
+    "files": [
+     "stage4/proof-overflow-autosave4.jsonl",
+     "stage4/proof-overflow-manualsave491.jsonl"
+    ],
+    "with": {
+     "more_than_0": [
+      "no_room"
+     ],
+     "inside": "cuts"
+    }
+   },
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "a_walk_without_room_draws_the_chunk_whole",
+      "no_room_is_no_group",
+      "a_group_that_was_not_drawn_goes_back_whole"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/prove_groups.py --overflow --trees 23",
+   "py -3.13 -B tools/virtual_geometry/prove_groups.py --backup --trees 7"
+  ]
+ },
+ "V2-13": {
+  "status": "PASS",
+  "what": "The same geometry, drawn exactly: replacing the engine's draws late, when it has prepared them, costs the recording threads more than the engine alone; taking them out before costs them less, in both scenes and on both builds measured, and a third of the calls to draw is gone. The time of all threads together, which V2-24 asks for, was first a condition here as well: it falls by 1.5 to 4.1 ms a frame in all four series, every interval below zero, but in the last build's series of ManualSave-491 the engine differed from itself by 2.5 ms, so the fall is not twice the noise there. That stands against V2-24, not against this check.",
+  "proof": [
+   "stage5/cpu-work-autosave4.jsonl",
+   "stage5/cpu-work-manualsave491.jsonl",
+   "stage5/cpu-critical-autosave4.jsonl",
+   "stage5/cpu-critical-manualsave491.jsonl"
+  ],
+  "control": [
+   "stage5/record-cost-autosave4-final.jsonl",
+   "stage5/record-cost-manualsave491-final.jsonl",
+   "stage5/record-cost-autosave4-v2.jsonl",
+   "stage5/record-cost-manualsave491.jsonl"
+  ],
+  "raw": [
+   "stage8/proof-final-autosave4.jsonl",
+   "stage8/proof-final-manualsave491.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "fewer_cycles",
+    "files": [
+     "stage5/record-cost-autosave4-v2.jsonl",
+     "stage5/record-cost-manualsave491.jsonl",
+     "stage5/record-cost-autosave4-final.jsonl",
+     "stage5/record-cost-manualsave491-final.jsonl"
+    ]
+   },
+   {
+    "name": "same_picture",
+    "files": [
+     "stage8/proof-final-autosave4.jsonl",
+     "stage8/proof-final-manualsave491.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/cpu_work.py",
+   "py -3.13 -B tools/virtual_geometry/record_cost.py --ways stock,late,groups"
+  ]
+ },
+ "V2-14": {
+  "status": "PASS",
+  "what": "About 590 draws of the depth pass go out in about 20 ExecuteIndirect of up to so many commands each; the GPU counts the commands itself. With room for one command only the picture falls apart in every frame. Every difference in state ends a group.",
+  "proof": [
+   "stage5/proof-one-command-autosave4.jsonl"
+  ],
+  "control": [
+   "stage0/tests-current.log"
+  ],
+  "raw": [
+   "stage5/faults-autosave4.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "same_picture",
+    "files": [
+     "stage5/proof-one-command-autosave4.jsonl"
+    ]
+   },
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "every_difference_in_state_ends_a_group",
+      "a_row_of_one_state_is_one_group_in_order",
+      "commands_and_counts_byte_for_byte"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/prove_groups.py --one"
+  ]
+ },
+ "V2-15": {
+  "status": "PASS",
+  "what": "Trees of made-up meshes and of the game's: no cut, near or far, is open along an edge its source is not (counted by how often an edge is drawn each way round), and the clusters drawn are the ones the rule asks for, one on every way from a row of the source to the root, so nothing of the source is drawn twice; one mesh has several levels of detail in one cut. (A coarse surface may touch another part of itself along some edges. The test once allowed two such edges a cut, which a bigger set of meshes broke: it now counts them and checks the clusters against the rule itself.) The builder of the commits before let the simplifier take a point of an outline into the surface: 69 of 375288 cuts, all of them coarse, had a hole; so had 14 of 5953 levels of mode 6. Both builders now refuse such a result. On made-up trees every control is found: a cluster left out, one drawn twice, a point of a seam stored otherwise on one side, one level for the whole mesh where near and far ask for others, a texture the builder was not told of (it shifts by up to 41 times what is allowed, and by 1.2 times when it was told). On the game's meshes a cluster left out is found in 287660 of 369347 cases: the others lie between points of the mesh's own border, where an edge may be open. Clusters judged each by its own sphere instead of its group's are found to crack.",
+  "proof": [
+   "stage6/trees-game-meshes.log"
+  ],
+  "control": [
+   "stage6/trees-made-up.log",
+   "stage6/trees-outline-before.log",
+   "stage14/clean-vg_tree_tests.log"
+  ],
+  "raw": [
+   "stage1/groups-debug-layer.log",
+   "stage2/levels-in-poses-2.txt",
+   "stage2/levels-outline-before.txt"
+  ],
+  "rules": [
+   {
+    "name": "text_has",
+    "files": [
+     "stage6/trees-made-up.log"
+    ],
+    "with": {
+     "needle": "46 of 46 points of a seam stored otherwise on one side, 14 of 14 meshes at one level"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage6/trees-game-meshes.log",
+     "stage14/clean-vg_tree_tests.log"
+    ],
+    "with": {
+     "needle": "all tree tests passed"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage6/trees-game-meshes.log"
+    ],
+    "with": {
+     "needle": "cuts with an open edge 0, not the clusters the rule asks for 0, groups with two owners 0"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage2/levels-in-poses-2.txt"
+    ],
+    "with": {
+     "needle": "0 levels with an edge open that is not in the chunk"
+    }
+   },
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "a_walk_takes_the_detail_every_cluster_alone_would"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "vg_tree_tests.exe FOLDER (the meshes CyberpunkVR_VirtualGeometryLodRaw=1 writes)"
+  ]
+ },
+ "V2-16": {
+  "status": "PASS",
+  "what": "One walk an instance for both eyes. It takes the detail every cluster alone would, by a reference on the processor; with ten times as many hidden leaves it visits a node more for each copy and level and no cluster more; turned round, they are there.",
+  "proof": [
+   "stage1/groups-debug-layer.log"
+  ],
+  "control": [
+   "stage8/counters-autosave4.jsonl"
+  ],
+  "raw": [
+   "stage0/tests-current.log"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "a_walk_leaves_what_an_eye_sees",
+      "a_walk_takes_the_detail_every_cluster_alone_would",
+      "what_is_out_of_view_costs_a_walk_nothing",
+      "a_walk_leaves_out_what_neither_eye_can_see_for_what_is_before_it"
+     ]
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/groups-debug-layer.log"
+    ],
+    "with": {
+     "needle": "0 failed"
+    }
+   },
+   {
+    "name": "counted",
+    "files": [
+     "stage8/counters-autosave4.jsonl"
+    ],
+    "with": {
+     "more_than_0": [
+      "walks",
+      "nodes_out_of_view",
+      "clusters_out_of_view",
+      "clusters_one_eye"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-render --lib virtual_geometry::groups::cut_tests"
+  ]
+ },
+ "V2-17": {
+  "status": "PASS",
+  "what": "Out of view, turned away and hidden are counted apart. Hidden is only what this frame's own depth hides from both eyes; depth of another frame hides nothing, one eye that sees past the wall is enough, and so is a gap of one pixel in it. (No door of the game was opened for this: in the tests the wall has a hole, in the game the head turns.) With the head turning every frame is the engine's, bit for bit but for the card's own bit, the first one after a turn too. After a journey through 14 districts it still is, and things are still hidden (the build before lost the depth target after 40 minutes: stage0/targets-table.log).",
+  "proof": [
+   "stage8/proof-final-autosave4.jsonl",
+   "stage8/proof-final-manualsave491.jsonl"
+  ],
+  "control": [
+   "stage8/engine-twice-turning-autosave4.jsonl",
+   "stage8/alternating-1.jsonl",
+   "stage8/alternating-2.jsonl",
+   "stage8/alternating-3.jsonl"
+  ],
+  "raw": [
+   "stage8/proof-long-turning-autosave4.jsonl",
+   "stage8/proof-hidden-autosave4.jsonl",
+   "stage8/proof-after-14-districts.jsonl",
+   "stage8/counters-after-14-districts.jsonl",
+   "stage0/targets-table.log"
+  ],
+  "rules": [
+   {
+    "name": "same_picture",
+    "files": [
+     "stage8/proof-final-autosave4.jsonl",
+     "stage8/proof-final-manualsave491.jsonl",
+     "stage8/proof-long-turning-autosave4.jsonl",
+     "stage8/proof-after-14-districts.jsonl"
+    ]
+   },
+   {
+    "name": "alternating",
+    "files": [
+     "stage8/alternating-1.jsonl",
+     "stage8/alternating-2.jsonl",
+     "stage8/alternating-3.jsonl"
+    ]
+   },
+   {
+    "name": "counted",
+    "files": [
+     "stage8/proof-final-autosave4.jsonl",
+     "stage8/proof-final-manualsave491.jsonl",
+     "stage8/proof-after-14-districts.jsonl"
+    ],
+    "with": {
+     "more_than_0": [
+      "nodes_out_of_view",
+      "clusters_turned_away",
+      "clusters_hidden"
+     ],
+     "inside": "cuts"
+    }
+   },
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "a_walk_leaves_out_what_neither_eye_can_see_for_what_is_before_it",
+      "a_target_is_known_for_as_long_as_its_texture_is_there_and_no_longer"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/prove_groups.py --trees 23 --turn"
+  ]
+ },
+ "V2-21": {
+  "status": "PASS",
+  "what": "30 minutes each of modes 0, 6 x2 and 7 with the head always moving, 15 with the mode changed every 7 seconds, 10 launches of each: no hang, no failure counted. That is no proof there will be none: on this card and its former clocks the game hung in mode 0 as well as in 7, about once in 40 minutes (attempts-all.jsonl).",
+  "proof": [
+   "stage12/soak-mode7.jsonl"
+  ],
+  "control": [
+   "stage12/soak-mode0.jsonl"
+  ],
+  "raw": [
+   "stage12/soak-mode6x2.jsonl",
+   "stage12/soak-toggles.jsonl",
+   "stage12/launches-mode7.jsonl",
+   "stage12/launches-mode6x2.jsonl",
+   "stage12/launches-mode0.jsonl",
+   "attempts.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "soaks",
+    "files": [
+     "stage12/soak-mode7.jsonl",
+     "stage12/soak-mode6x2.jsonl",
+     "stage12/soak-mode0.jsonl"
+    ]
+   },
+   {
+    "name": "launches",
+    "files": [
+     "stage12/launches-mode7.jsonl",
+     "stage12/launches-mode6x2.jsonl",
+     "stage12/launches-mode0.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/soak.py --name 7 --set GroupTrees=23 Mode=7",
+   "py -3.13 -B tools/virtual_geometry/survive.py 7 10 --until 110 --set VirtualGeometryGroupTrees=23"
+  ]
+ },
+ "V2-23": {
+  "status": "PASS",
+  "what": "The cohort is every draw of the scene stages that is a rigid mesh with nothing of its object's own, whatever becomes of it, whether it was ready or not. The GPU counts the commands and triangles it drew itself: more than half of the cohort in each of 18 windows of 8 seconds in both scenes, in three groups of six with a census before each. There is little to spare: 56.9 to 58.2 percent of the draws, 50.2 to 52.1 percent of the triangles. (They are windows of this check, for there was no final series to take them from.)",
+  "proof": [
+   "stage5/coverage-autosave4.jsonl"
+  ],
+  "control": [
+   "stage5/coverage-manualsave491.jsonl"
+  ],
+  "raw": [
+   "stage5/census-autosave4-mode0.txt"
+  ],
+  "rules": [
+   {
+    "name": "covered",
+    "files": [
+     "stage5/coverage-autosave4.jsonl",
+     "stage5/coverage-manualsave491.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/groups.py"
+  ]
+ },
+ "P05-02": {
+  "status": "PASS",
+  "what": "A group is a row of draws of one pipeline, material, layout and stencil value; any other ends it.",
+  "proof": [
+   "stage0/tests-current.log"
+  ],
+  "control": [
+   "stage5/proof-one-command-autosave4.jsonl"
+  ],
+  "raw": [
+   "stage5/census-autosave4-mode0.txt"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "every_difference_in_state_ends_a_group",
+      "what_the_scene_does_not_know_stays_with_the_engine",
+      "every_word_of_a_chunk_is_in_its_content"
+     ]
+    }
+   },
+   {
+    "name": "same_picture",
+    "files": [
+     "stage5/proof-one-command-autosave4.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-render --lib virtual_geometry::groups"
+  ]
+ },
+ "P06-01": {
+  "status": "PASS",
+  "what": "Small trees whose clusters go on into several groups: each of the 5632 ways to say of their groups that they will do or not was tried. The 156 that are allowed are whole surfaces, the 5476 others have a hole or something twice, and every one of them shows. For seams, the game's meshes and what is checked there see V2-15.",
+  "proof": [
+   "stage6/trees-made-up.log",
+   "stage6/trees-game-meshes.log"
+  ],
+  "control": [
+   "stage6/trees-outline-before.log",
+   "stage14/clean-vg_tree_tests.log"
+  ],
+  "raw": [
+   "stage1/groups-debug-layer.log"
+  ],
+  "rules": [
+   {
+    "name": "text_has",
+    "files": [
+     "stage6/trees-made-up.log"
+    ],
+    "with": {
+     "needle": "156 of 156 that are allowed are whole, 5476 of 5476 others have a hole or something twice"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage6/trees-made-up.log",
+     "stage6/trees-game-meshes.log",
+     "stage14/clean-vg_tree_tests.log"
+    ],
+    "with": {
+     "needle": "all tree tests passed"
+    }
+   }
+  ],
+  "commands": [
+   "vg_tree_tests.exe",
+   "vg_tree_tests.exe FOLDER"
+  ]
+ },
+ "P06-04": {
+  "status": "PASS",
+  "what": "See V2-16.",
+  "proof": [
+   "stage1/groups-debug-layer.log"
+  ],
+  "control": [
+   "stage8/counters-autosave4.jsonl"
+  ],
+  "raw": [
+   "stage0/tests-current.log"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "a_walk_leaves_what_an_eye_sees",
+      "a_walk_takes_the_detail_every_cluster_alone_would",
+      "what_is_out_of_view_costs_a_walk_nothing",
+      "a_walk_leaves_out_what_neither_eye_can_see_for_what_is_before_it"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-render --lib virtual_geometry::groups::cut_tests"
+  ]
+ },
+ "P00-01": {
+  "status": "PASS",
+  "what": "The commit alone, in a folder of its own: the C++ tools and their tests, the Rust tests and the plugin. (The targets of the virtual geometry and the plugin; not the launcher.) A script taken out or a source git does not know ends `vg.py complete` with 1.",
+  "proof": [
+   "stage14/clean-build.log"
+  ],
+  "control": [
+   "stage14/clean-complete-control.log"
+  ],
+  "raw": [
+   "stage14/clean-complete.log",
+   "stage14/clean-tests.log",
+   "stage14/clean-dll-compare.log"
+  ],
+  "rules": [
+   {
+    "name": "text_has",
+    "files": [
+     "stage14/clean-build.log"
+    ],
+    "with": {
+     "needle": "plugin: exit 0"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage14/clean-build.log"
+    ],
+    "with": {
+     "needle": "cargo test: exit 0"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage14/clean-complete-control.log"
+    ],
+    "with": {
+     "needle": "lost: tools/virtual_geometry/live_vg_verify.py"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage14/clean-complete.log"
+    ],
+    "with": {
+     "needle": "exit code 0"
+    }
+   }
+  ],
+  "commands": [
+   "git clone; git submodule update --init",
+   "py -3.13 -B tools/virtual_geometry/vg.py build",
+   "py -3.13 -B tools/virtual_geometry/vg.py complete"
+  ]
+ },
+ "V2-01": {
+  "status": "PASS",
+  "what": "What was there before the work began is kept (baseline-20261223: HEAD, the uncommitted changes, the untracked files, the hashes of what was installed). At the end nothing is changed or missing from git, and the plugin built, installed and loaded by the running game are one file; a clean copy of the commit builds one of the same sections and sizes.",
+  "proof": [
+   "stage0/complete-final.log"
+  ],
+  "control": [
+   "stage0/complete-control.log"
+  ],
+  "raw": [
+   "baseline-20261223/git-state.txt",
+   "baseline-20261223/binaries.sha256",
+   "baseline-20261223/worktree.patch",
+   "stage14/clean-dll-compare.log"
+  ],
+  "rules": [
+   {
+    "name": "text_has",
+    "files": [
+     "stage0/complete-final.log"
+    ],
+    "with": {
+     "needle": "exit code 0"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage0/complete-final.log"
+    ],
+    "with": {
+     "needle": "the running game has"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage0/complete-control.log"
+    ],
+    "with": {
+     "needle": "exit code 1"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage0/complete-control.log"
+    ],
+    "with": {
+     "needle": "the plugin in the game is another one"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage0/complete-control.log"
+    ],
+    "with": {
+     "needle": "not in git: rust"
+    }
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/vg.py complete"
+  ]
+ },
+ "V2-03": {
+  "status": "PASS",
+  "what": "No status is taken over: everything is OPEN until this delivery's own raw files say otherwise, and they are read again each time. test_deliver_v2.py changes them one way at a time -- the controls taken out, an eye without a picture, part of a window for the whole, a bit elsewhere, a run cut short, the delivery of 33ab47de -- and every change is refused.",
+  "proof": [
+   "stage1/mutations.log"
+  ],
+  "control": [
+   "stage8/proof-final-autosave4.jsonl"
+  ],
+  "raw": [
+   "stage5/cpu-work-autosave4.jsonl",
+   "attempts.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/mutations.log"
+    ],
+    "with": {
+     "needle": "every change was refused, and every file as it is passes"
+    }
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/test_deliver_v2.py --out build/vg-delivery/stage1/mutations.log"
+  ]
+ },
+ "V2-09": {
+  "status": "PASS",
+  "what": "All passes of a chunk have one verdict before the first of them is drawn, whatever order they come in. A second pass that moves its vertices, a material or a shader nobody knows, a pipeline without code yet, a refusal after the plan: the chunk stays the engine's in all of them. In the game no pass chose otherwise than the frame's first.",
+  "proof": [
+   "stage0/tests-current.log"
+  ],
+  "control": [
+   "stage0/broken-on-purpose.log"
+  ],
+  "raw": [
+   "stage2/passes-agree.jsonl",
+   "stage0/defects.rs"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "passes_of_one_chunk_agree_whatever_order_they_come_in",
+      "a_number_has_its_verdict_before_its_packet_and_loses_it_with_it",
+      "defect_linked_passes_are_one_decision",
+      "defect_counted_is_what_was_sent"
+     ]
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage0/broken-on-purpose.log"
+    ],
+    "with": {
+     "needle": "each pass judged by its own shader alone"
+    }
+   },
+   {
+    "name": "agreed",
+    "files": [
+     "stage2/passes-agree.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-render --lib virtual_geometry::lod::contract",
+   "py -3.13 -B tools/virtual_geometry/session.py lod (CyberpunkVR_VirtualGeometryLodCheck=1)"
+  ]
+ },
+ "V2-10": {
+  "status": "PASS",
+  "what": "For x1, x2 and x4 all four combinations of the chains and the culling, each doing what it is asked and nothing else; more detail is drawn the higher the multiplier. x1 without both is the engine's picture; with both the picture of each multiplier stays what it is without them (report, question 4).",
+  "proof": [
+   "stage2/combos-autosave4.jsonl"
+  ],
+  "control": [
+   "stage2/frozen-x1-off-new.jsonl"
+  ],
+  "raw": [
+   "stage2/combos-manualsave491.jsonl",
+   "stage2/frozen-x1-new.jsonl",
+   "stage2/frozen-x2-new.jsonl",
+   "stage2/frozen-x4-new.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "combinations",
+    "files": [
+     "stage2/combos-autosave4.jsonl",
+     "stage2/combos-manualsave491.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/combos.py",
+   "py -3.13 -B tools/virtual_geometry/tour.py --freeze --base Mode=0 --test Detail=100,ErrorPx=0,LodCull=0,Mode=6"
+  ]
+ },
+ "P00-05": {
+  "status": "PASS",
+  "what": "A decision, a recorded draw, a submitted one and one the GPU is through with are four numbers. A list reset before it is sent completes nothing, one sent twice counts twice, one of an old mode counts for its own frame.",
+  "proof": [
+   "stage0/tests-current.log"
+  ],
+  "control": [
+   "stage0/old-version-fails.log"
+  ],
+  "raw": [
+   "stage1/ledger-mode6.txt",
+   "stage5/faults-autosave4.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log",
+     "stage0/old-version-fails.log"
+    ],
+    "with": {
+     "passed": [
+      "a_list_reset_before_it_is_sent_completes_nothing",
+      "a_list_sent_twice_is_drawn_twice_and_read_until_both_are_over",
+      "a_new_epoch_counts_nothing_of_the_old",
+      "p00_05_duplicate_submit_and_mode_switch_in_flight",
+      "p00_05_reset_before_submit_cancels_without_counting_executed"
+     ],
+     "failed": [
+      "defect_counted_is_what_was_sent"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-render --lib virtual_geometry",
+   "py -3.13 -B tools/virtual_geometry/session.py ledger"
+  ]
+ },
+ "P00-06": {
+  "status": "OPEN",
+  "why": "Two scenes, coverage and stock against itself are there (V2-23, report question 4). There is no profile frozen before a final series, for that series was not run (V2-26)."
+ },
+ "P01-02": {
+  "status": "OPEN",
+  "why": "The way of a draw the engine records once for both eyes is written down: its packet's span, the command list and its generation, the frame, both eyes; every one has one owner, and tasks mixed up, a list used anew under its old number and a draw counted for one eye and for both are refused. What the engine records for each eye by itself does not come by the place where this is written, so the change from the one to the other is not shown.",
+  "raw": [
+   "stage1/mapping"
+  ]
+ },
+ "P01-03": {
+  "status": "OPEN",
+  "why": "In modes 6 and 7 a chunk is known by its content, and a slot used anew by its generation (V2-11). The offline builder of modes 3 to 5 has keys of its own; the two were not brought together."
+ },
+ "P01-04": {
+  "status": "OPEN",
+  "why": "Mode 3 says for every draw why it is not its own. Brought about in the game and counted, with nothing of the port's drawn where it is forbidden: another shader, too small, several instances, ForceFallback, not built yet, and ray tracing (the game started with it on). Not brought about: another kind of node (every situation tried had none), predication and queries, a changed device, the main menu; for those there are only the tests of the gate. Modes 6 and 7 count what they leave to the engine by stage, not each reason by itself.",
+  "raw": [
+   "stage1/reasons.jsonl",
+   "stage0/tests-current.log"
+  ]
+ },
+ "P02-01": {
+  "status": "PASS",
+  "what": "Mode 7 is compared with the engine in two private sets of targets, both eyes, every bit of colour, depth and stencil, in both scenes. On purpose in the second set: one triangle of one draw left out, one bit turned over in each target in turn, the right eye moved by a pixel and by two. Each is found, the bit in the target and the word it was put in. (Mode 2 repeats the engine's draw with the index list as it is and with a copy; its own check with a triangle changed is in owned/.)",
+  "proof": [
+   "stage8/proof-final-autosave4.jsonl",
+   "stage8/proof-final-manualsave491.jsonl"
+  ],
+  "control": [
+   "stage4/controls-autosave4.jsonl",
+   "stage4/controls-manualsave491.jsonl"
+  ],
+  "raw": [
+   "owned/autosave4/windows.jsonl",
+   "owned/manualsave491/windows.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "same_picture",
+    "files": [
+     "stage8/proof-final-autosave4.jsonl",
+     "stage8/proof-final-manualsave491.jsonl"
+    ]
+   },
+   {
+    "name": "faults_found",
+    "files": [
+     "stage4/controls-autosave4.jsonl",
+     "stage4/controls-manualsave491.jsonl"
+    ]
+   },
+   {
+    "name": "own_lists",
+    "files": [
+     "owned/autosave4/windows.jsonl",
+     "owned/manualsave491/windows.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/prove_groups.py --controls --frames 150",
+   "py -3.13 -B tools/virtual_geometry/owned_modes.py --out FOLDER"
+  ]
+ },
+ "P02-02": {
+  "status": "PASS",
+  "what": "The last groups of a pass are given back to the engine, so that its own draws come right behind draws of the groups, 150 frames in each stage and scene: nothing differs in any target. With the index buffer of that next draw not bound again, on purpose, it does. A record in the engine's own cache of what is bound is told of everything the groups bind.",
+  "proof": [
+   "stage4/controls-autosave4.jsonl"
+  ],
+  "control": [
+   "stage4/controls-manualsave491.jsonl"
+  ],
+  "raw": [
+   "stage8/proof-final-autosave4.jsonl",
+   "stage8/proof-final-manualsave491.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "faults_found",
+    "files": [
+     "stage4/controls-autosave4.jsonl",
+     "stage4/controls-manualsave491.jsonl"
+    ]
+   },
+   {
+    "name": "same_picture",
+    "files": [
+     "stage8/proof-final-autosave4.jsonl",
+     "stage8/proof-final-manualsave491.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/prove_groups.py --controls --frames 150"
+  ]
+ },
+ "P03-01": {
+  "status": "PASS",
+  "what": "The builder of modes 3 to 5, by the function the plugin calls. Every mesh is built twice into two empty folders: one file, byte for byte. Read back, every triangle is there once, its corners by the engine's own numbers of its vertices, so that everything stored with a vertex is the engine's. Made up: 16 and 32 bits, a base below and above zero, two formats, seams, T-junctions, triangles without a surface, the same ones again, both ways round, wires, mirrored. And the chunks the game was drawing in 14 districts.",
+  "proof": [
+   "stage3/cache-tests.log"
+  ],
+  "control": [
+   "stage3/cache-tests.log"
+  ],
+  "raw": [
+   "stage3/vg_tests.log"
+  ],
+  "rules": [
+   {
+    "name": "text_has",
+    "files": [
+     "stage3/cache-tests.log"
+    ],
+    "with": {
+     "needle": "all cache tests passed"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage3/cache-tests.log"
+    ],
+    "with": {
+     "needle": "made up: 60 meshes, 31440 triangles, all there once and as they were; 720 of 720 spoilt files refused and made again the same; 180 spoilt lists found"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage3/cache-tests.log"
+    ],
+    "with": {
+     "needle": "the game's: "
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage3/vg_tests.log"
+    ],
+    "with": {
+     "needle": "ALL C++ VIRTUAL GEOMETRY TESTS PASSED (0 failures)"
+    }
+   }
+  ],
+  "commands": [
+   "vg_cache_tests.exe FOLDER",
+   "vg_tests.exe"
+  ]
+ },
+ "P03-02": {
+  "status": "PASS",
+  "what": "Three launches. An empty folder: what is not there is asked for, never more than 64 at once, and is the engine's until it is on the card behind the copy queue's fence. The same again: the files are read and none is written. All of them spoilt, a bit, a cut, another version: every one that is asked for is made again, byte for byte what it was. What is built and not published draws nothing. In no frame has a range two owners.",
+  "proof": [
+   "stage3/cache-live.jsonl"
+  ],
+  "control": [
+   "stage3/cache-tests.log"
+  ],
+  "raw": [
+   "owned/autosave4/unpublished.jsonl",
+   "owned/autosave4/published.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "files_kept",
+    "files": [
+     "stage3/cache-live.jsonl"
+    ]
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage3/cache-tests.log"
+    ],
+    "with": {
+     "needle": "all cache tests passed"
+    }
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/cache_live.py --out FILE"
+  ]
+ },
+ "P03-03": {
+  "status": "PASS",
+  "what": "Mode 3 draws every range it is given by a list of its own, triangle for triangle, in frames that follow each other; with the world held still the picture is the engine's. Built and not published, or refused, it draws nothing and the engine everything. With its own draw left out things are missing: the engine does not draw them a second time.",
+  "proof": [
+   "owned/autosave4/windows.jsonl",
+   "owned/pictures-mode3.jsonl"
+  ],
+  "control": [
+   "owned/pictures-suppressed.jsonl",
+   "owned/pictures-refused.jsonl"
+  ],
+  "raw": [
+   "owned/manualsave491/windows.jsonl",
+   "owned/autosave4/unpublished.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "own_lists",
+    "files": [
+     "owned/autosave4/windows.jsonl",
+     "owned/manualsave491/windows.jsonl"
+    ]
+   },
+   {
+    "name": "alike",
+    "files": [
+     "owned/pictures-mode3.jsonl"
+    ]
+   },
+   {
+    "name": "alike",
+    "files": [
+     "owned/pictures-refused.jsonl"
+    ],
+    "with": {
+     "views": 4
+    }
+   },
+   {
+    "name": "alike",
+    "files": [
+     "owned/pictures-suppressed.jsonl"
+    ],
+    "with": {
+     "views": 2,
+     "differ": true
+    }
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/owned_modes.py --out FOLDER",
+   "py -3.13 -B tools/virtual_geometry/compare_views.py --freeze --base Mode=0 --test CompatFlags=1,Mode=3"
+  ]
+ },
+ "P03-04": {
+  "status": "PASS",
+  "what": "One row of frames without a gap: the engine, mode 3, refused, mode 3, the engine, in both scenes with one DLL. Every range of every frame has one owner. Mode 7 is refused and given back while it is compared bit for bit. A list that is reset, one sent twice, one of an epoch that is over: in the tests.",
+  "proof": [
+   "owned/autosave4/cycle.jsonl",
+   "owned/manualsave491/cycle.jsonl"
+  ],
+  "control": [
+   "stage0/tests-current.log"
+  ],
+  "raw": [
+   "stage8/transitions-autosave4.jsonl",
+   "stage8/transitions-manualsave491.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "owner_changes",
+    "files": [
+     "owned/autosave4/cycle.jsonl",
+     "owned/manualsave491/cycle.jsonl"
+    ]
+   },
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "a_list_reset_before_it_is_sent_completes_nothing",
+      "a_list_sent_twice_is_drawn_twice_and_read_until_both_are_over",
+      "a_new_epoch_counts_nothing_of_the_old",
+      "p00_05_reset_before_submit_cancels_without_counting_executed"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/owned_modes.py --cycle --out FOLDER"
+  ]
+ },
+ "P04-01": {
+  "status": "PASS",
+  "what": "All four answers occur, in every frame of the proofs, in the tests and in the game: neither eye, the left one alone, the right one alone, both. In the tests what a walk for two eyes says of every cluster is what a walk for each eye alone says, and each eye's triangles, looked at one by one, are all there: for meshes that lean, mirrored ones that do, around the eyes, at the sides of the view, behind a wall that only one eye sees past. In the game both eyes' pictures are the engine's. (The mirrors of the game are views of their own and stay with the engine.)",
+  "proof": [
+   "stage0/tests-current.log",
+   "stage8/proof-final-autosave4.jsonl"
+  ],
+  "control": [
+   "stage1/groups-debug-layer.log"
+  ],
+  "raw": [
+   "stage8/proof-final-manualsave491.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "the_four_answers_of_two_eyes_are_those_of_each",
+      "a_walk_leaves_what_an_eye_sees"
+     ]
+    }
+   },
+   {
+    "name": "counted",
+    "files": [
+     "stage8/proof-final-autosave4.jsonl",
+     "stage8/proof-final-manualsave491.jsonl"
+    ],
+    "with": {
+     "more_than_0": [
+      "clusters_no_eye",
+      "clusters_left_eye",
+      "clusters_right_eye",
+      "clusters_both_eyes"
+     ],
+     "inside": "cuts"
+    }
+   },
+   {
+    "name": "same_picture",
+    "files": [
+     "stage8/proof-final-autosave4.jsonl",
+     "stage8/proof-final-manualsave491.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-render --lib virtual_geometry::groups::cut_tests",
+   "py -3.13 -B tools/virtual_geometry/prove_groups.py --trees 23 --turn"
+  ]
+ },
+ "P04-02": {
+  "status": "PASS",
+  "what": "Every texel of every level is the processor's, for either eye, 201 by 151 pixels: odd sizes, a hole of one pixel, the last row and column. As far as the picture is not behind it; one eye that sees past is enough; depth with several samples a pixel is not read at all, so that no empty one hides anything. In the game clusters are hidden, and others turned away, in every frame of the proofs, counted apart.",
+  "proof": [
+   "stage0/tests-current.log"
+  ],
+  "control": [
+   "stage8/proof-final-autosave4.jsonl"
+  ],
+  "raw": [
+   "stage8/proof-final-manualsave491.jsonl",
+   "stage1/groups-debug-layer.log"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "a_walk_leaves_out_what_neither_eye_can_see_for_what_is_before_it",
+      "depth_of_many_samples_hides_nothing"
+     ]
+    }
+   },
+   {
+    "name": "counted",
+    "files": [
+     "stage8/proof-final-autosave4.jsonl",
+     "stage8/proof-final-manualsave491.jsonl"
+    ],
+    "with": {
+     "more_than_0": [
+      "clusters_hidden",
+      "clusters_turned_away"
+     ],
+     "inside": "cuts"
+    }
+   },
+   {
+    "name": "same_picture",
+    "files": [
+     "stage8/proof-final-autosave4.jsonl",
+     "stage8/proof-final-manualsave491.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-render --lib virtual_geometry::groups::cut_tests"
+  ]
+ },
+ "P04-03": {
+  "status": "OPEN",
+  "why": "What is left out for good is left out by this frame's own depth. The head turning, the player put elsewhere and back, and away for more than 600 frames: compared without a pause, the first frame after each included, nothing differs. A door was not opened, and a change of resolution did not come about: the game takes the setting, its targets in the simulator stay as they were.",
+  "raw": [
+   "stage8/transitions-autosave4.jsonl",
+   "stage8/transitions-manualsave491.jsonl"
+  ]
+ },
+ "P06-02": {
+  "status": "PASS",
+  "what": "The error a level says is an upper bound: triangles are divided until what may lie between the points looked at is told, and a look 190 points a triangle closer, both ways, finds nothing farther off, narrow peaks and pits included. (It was a sample until this delivery, and said to be one.) It adds up from level to level, grows with the instance, and goes through the projection of the stricter eye; near, turned and leaning ones are in the tests.",
+  "proof": [
+   "stage2/lod-tests.log"
+  ],
+  "control": [
+   "stage0/old-version-fails.log"
+  ],
+  "raw": [
+   "stage0/fixed-version.log",
+   "stage0/tests-current.log"
+  ],
+  "rules": [
+   {
+    "name": "text_has",
+    "files": [
+     "stage2/lod-tests.log"
+    ],
+    "with": {
+     "needle": "0 are farther off somewhere than they say"
+    }
+   },
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log",
+     "stage0/old-version-fails.log"
+    ],
+    "with": {
+     "passed": [
+      "defect_the_error_is_what_the_projection_makes_of_it",
+      "no_eye_sees_a_level_by_more_than_was_asked_for",
+      "nothing_allowed_is_seen_from_any_pose_the_camera_is_held_for"
+     ],
+     "failed": [
+      "defect_the_error_is_what_the_projection_makes_of_it"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "vg_lod_tests.exe"
+  ]
+ },
+ "P06-03": {
+  "status": "PASS",
+  "what": "The cuts the GPU chose in the game were read back with what it was given, and the processor chose them again by looking at every cluster alone: the same ones, at 0.5 px, at 2 px, and at 0, where every cut is the source. Coarser ones are among them. All passes of a chunk have one verdict (V2-09). (These are mode 7's; mode 5 draws fewer triangles than its source and was not read back.)",
+  "proof": [
+   "stage7/cuts-autosave4.log",
+   "stage7/cuts-manualsave491.log"
+  ],
+  "control": [
+   "stage0/tests-current.log"
+  ],
+  "raw": [
+   "owned/autosave4/windows.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "text_has",
+    "files": [
+     "stage7/cuts-autosave4.log",
+     "stage7/cuts-manualsave491.log"
+    ],
+    "with": {
+     "needle": "test result: ok. 1 passed; 0 failed"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage7/cuts-autosave4.log",
+     "stage7/cuts-manualsave491.log"
+    ],
+    "with": {
+     "needle": "walks of the game"
+    }
+   },
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "a_walk_takes_the_detail_every_cluster_alone_would",
+      "passes_of_one_chunk_agree_whatever_order_they_come_in"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "CVR_VG_CUTS=FOLDER cargo test -p cvr-render --lib the_games_cuts"
+  ]
+ },
+ "P06-05": {
+  "status": "PASS",
+  "what": "The better source is the game's own: mode 6 with x2 and x4 draws the finer levels of the same objects that the game has loaded and keeps for nearer ones. Held against the finest it has (x8), 8 views, both eyes, the engine's own depth: x2 and x4 come nearer to it than the game itself, in outlines and in depths, by more than the game differs from itself. x1 with the port's chains, which only make simpler what is drawn already, does not. Where the game draws its finest level already there is nothing finer, and none is claimed.",
+  "proof": [
+   "stage2/finer-autosave4.jsonl"
+  ],
+  "control": [
+   "stage2/finer-autosave4.jsonl"
+  ],
+  "raw": [
+   "stage2/combos-autosave4.jsonl",
+   "stage2/combos-manualsave491.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "by_its_tool",
+    "files": [
+     "stage2/finer-autosave4.jsonl"
+    ],
+    "with": {
+     "tool": "finer"
+    }
+   },
+   {
+    "name": "combinations",
+    "files": [
+     "stage2/combos-autosave4.jsonl",
+     "stage2/combos-manualsave491.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/finer.py --out FILE"
+  ]
+ },
+ "P12-01": {
+  "status": "OPEN",
+  "why": "The shares of what stays with the engine are there for each stage (stage5/census-autosave4-mode0.txt), not for each kind of thing. Weapons, scopes, mirrors and ray tracing were not each looked at."
+ },
+ "P12-02": {
+  "status": "OPEN",
+  "why": "Loading a save, changing the mode, being put elsewhere and going from district to district are in the runs (V2-21, stage8/transitions-*). Resizing, a lost device and a new one were not brought about in the game; a new epoch is in the tests only.",
+  "raw": [
+   "stage8/transitions-autosave4.jsonl",
+   "stage8/transitions-manualsave491.jsonl"
+  ]
+ },
+ "P12-03": {
+  "status": "PASS",
+  "what": "The preparation was moved before the recording, and costs less there than late (V2-13). The order and the states are the engine's: what it draws right behind the groups is as it was (P02-02). The player is taken away for more than 600 frames, until what was seen is given up, and put back: the things are registered anew, their places written again, and no frame of the way there and back differs. Everything is given back to the engine and taken again in the same row. This check found a defect: a thing that had just come was judged for one frame by the place of what had its number before, and clusters of it were missing; repaired: such a thing is drawn whole, nothing is chosen before the engine has given its queue of places to the GPU for the view, and no place was changed for the same frame after it had been chosen by. With the old behaviour put back on purpose a frame differs again.",
+  "proof": [
+   "stage8/transitions-autosave4.jsonl",
+   "stage8/transitions-manualsave491.jsonl",
+   "stage8/arrivals-autosave4.jsonl"
+  ],
+  "control": [
+   "stage4/controls-autosave4.jsonl",
+   "stage4/controls-manualsave491.jsonl",
+   "stage8/arrivals-manualsave491.jsonl",
+   "stage8/transitions-manualsave491-first-frame-defect-FAILED.jsonl"
+  ],
+  "raw": [
+   "stage5/record-cost-autosave4-final.jsonl",
+   "stage5/record-cost-manualsave491-final.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "over_changes",
+    "files": [
+     "stage8/transitions-autosave4.jsonl",
+     "stage8/transitions-manualsave491.jsonl"
+    ]
+   },
+   {
+    "name": "things_that_come",
+    "files": [
+     "stage8/arrivals-autosave4.jsonl",
+     "stage8/arrivals-manualsave491.jsonl"
+    ]
+   },
+   {
+    "name": "faults_found",
+    "files": [
+     "stage4/controls-autosave4.jsonl",
+     "stage4/controls-manualsave491.jsonl"
+    ]
+   },
+   {
+    "name": "fewer_cycles",
+    "files": [
+     "stage5/record-cost-autosave4-final.jsonl",
+     "stage5/record-cost-manualsave491-final.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/transitions.py --out FILE"
+  ]
+ },
+ "P12-05": {
+  "status": "PASS",
+  "what": "Within one frame and with one camera the depth of a span is drawn twice, by the engine's draws and by the groups with errors of 0.5 px allowed, and both are held to the limits in each eye, nothing packed, filtered or left out: 8 views at rest, the head turning, the first frames after mode 0 and after no error was allowed, the player put from place to place; in both scenes and in the 8 views of 14 districts where the most is made coarser (chosen by that number, before anything was compared). In the scenes hardly a pixel is another than the engine's, in the districts some are. Outlines, disparity, holes and thin things keep to the limits in every pair. Normals and motion vectors come from quality.py, which compares frames of different moments: its normals and vectors hold in every frame, its outlines do not and are not used. An eye moved by a pixel and by two, a wire taken out, a hole, errors of 16 px, turned normals, and motion that is slower, none at all or jumps: each is refused. Two ways of judging were tried before and failed: they held frames of different moments against each other, where the scene blinks and the engine fails against itself (stage7/quality-*, superseded, attempts-all.jsonl). The limits are the same in all three.",
+  "proof": [
+   "stage7/within-autosave4.jsonl",
+   "stage7/within-manualsave491.jsonl",
+   "stage7/within-districts.jsonl",
+   "stage7/quality-autosave4.jsonl",
+   "stage7/quality-manualsave491.jsonl"
+  ],
+  "control": [
+   "stage7/within-autosave4.jsonl",
+   "stage7/within-manualsave491.jsonl",
+   "stage7/within-districts.jsonl",
+   "stage7/quality-autosave4.jsonl",
+   "stage7/quality-manualsave491.jsonl"
+  ],
+  "raw": [
+   "stage8/proof-final-autosave4.jsonl",
+   "stage8/proof-final-manualsave491.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "by_its_tool",
+    "files": [
+     "stage7/within-autosave4.jsonl",
+     "stage7/within-manualsave491.jsonl",
+     "stage7/within-districts.jsonl"
+    ],
+    "with": {
+     "tool": "within_frame"
+    }
+   },
+   {
+    "name": "normals_and_motion",
+    "files": [
+     "stage7/quality-autosave4.jsonl",
+     "stage7/quality-manualsave491.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/within_frame.py [--districts] --out FILE",
+   "py -3.13 -B tools/virtual_geometry/quality.py --out FILE"
+  ]
+ },
+ "P12-07": {
+  "status": "OPEN",
+  "why": "The commit alone builds, passes its tests and checks itself (P00-01), and a file taken out or changed is refused (V2-03). There was no blind scene."
+ },
+ "V2-02": {
+  "status": "PASS",
+  "what": "Decided, recorded, submitted and finished are told apart by the frame they belong to (P00-05), and the benchmark's own reader is given what must not count: a timestamp seen twice, a list that was reset, a report of before the mode was changed, a frame missing in the row. It takes none of them. In the game the owners' own ledger has nothing left over at the end.",
+  "proof": [
+   "stage1/final-series-reader.log"
+  ],
+  "control": [
+   "stage0/tests-current.log"
+  ],
+  "raw": [
+   "stage1/ledger-mode6.txt"
+  ],
+  "rules": [
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/final-series-reader.log"
+    ],
+    "with": {
+     "needle": "the reader takes the windows that are whole and none of the others"
+    }
+   },
+   {
+    "name": "tests",
+    "files": [
+     "stage0/tests-current.log"
+    ],
+    "with": {
+     "passed": [
+      "a_frame_has_its_own_numbers_and_the_next_begins_with_none",
+      "a_new_epoch_counts_nothing_of_the_old",
+      "p00_05_duplicate_submit_and_mode_switch_in_flight"
+     ]
+    }
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/test_final_series.py --out FILE"
+  ]
+ },
+ "V2-22": {
+  "status": "PASS",
+  "what": "Within one frame and with one camera the depth of a span is drawn twice, by the engine's draws and by the groups with errors of 0.5 px allowed, and both are held to the limits in each eye, nothing packed, filtered or left out: 8 views at rest, the head turning, the first frames after mode 0 and after no error was allowed, the player put from place to place; in both scenes and in the 8 views of 14 districts where the most is made coarser (chosen by that number, before anything was compared). In the scenes hardly a pixel is another than the engine's, in the districts some are. Of every pixel of a thing no wider than a pixel is asked whether it is still there: none is lost. One eye moved by one pixel and by two, a wire that is not there and spoilt motion vectors are refused. Bit for bit, with no error allowed: V2-17, with the head turning and after jumps. Two ways of judging were tried before and failed: they held frames of different moments against each other, where the scene blinks and the engine fails against itself (stage7/quality-*, superseded, attempts-all.jsonl). The limits are the same in all three.",
+  "proof": [
+   "stage7/within-autosave4.jsonl",
+   "stage7/within-manualsave491.jsonl",
+   "stage7/within-districts.jsonl"
+  ],
+  "control": [
+   "stage7/lines-selftest.log",
+   "stage7/within-autosave4.jsonl",
+   "stage7/within-manualsave491.jsonl",
+   "stage7/within-districts.jsonl"
+  ],
+  "raw": [
+   "stage8/transitions-autosave4.jsonl",
+   "stage8/transitions-manualsave491.jsonl",
+   "stage7/quality-autosave4.jsonl",
+   "stage7/quality-manualsave491.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "by_its_tool",
+    "files": [
+     "stage7/within-autosave4.jsonl",
+     "stage7/within-manualsave491.jsonl",
+     "stage7/within-districts.jsonl"
+    ],
+    "with": {
+     "tool": "within_frame"
+    }
+   },
+   {
+    "name": "over_changes",
+    "files": [
+     "stage8/transitions-autosave4.jsonl",
+     "stage8/transitions-manualsave491.jsonl"
+    ]
+   },
+   {
+    "name": "normals_and_motion",
+    "files": [
+     "stage7/quality-autosave4.jsonl",
+     "stage7/quality-manualsave491.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/within_frame.py [--districts] --out FILE",
+   "py -3.13 -B tools/virtual_geometry/transitions.py --out FILE"
+  ]
+ },
+ "P00-04": {
+  "status": "PASS",
+  "what": "On the stand, both eyes: room for 32 indices with a clean and with a stale list, for none, for one less than is needed, exactly enough and one more. No pixel differs, and where there was no room the 98304 indices of the source are drawn. With the layout of 465afcd1, where the culling writes over the list the reserve is drawn from, all four cases without room are wrong in 409739 pixels and the stand ends with 1.",
+  "proof": [
+   "stage1/harness.log"
+  ],
+  "control": [
+   "stage1/old-fallback.log"
+  ],
+  "raw": [
+   "stage1/harness/results.json"
+  ],
+  "rules": [
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/harness.log"
+    ],
+    "with": {
+     "needle": "limit=32 (zero scratch) : cap=   32 ovf=1 startIdx=    0 idxCnt=98304 diff_px=0\n"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/harness.log"
+    ],
+    "with": {
+     "needle": "limit=32 (stale garbage): cap=   32 ovf=1 startIdx=    0 idxCnt=98304 diff_px=0\n"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/harness.log"
+    ],
+    "with": {
+     "needle": "cap=88352 ovf=1 startIdx=    0 idxCnt=98304 diff_px=0\n"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/harness.log"
+    ],
+    "with": {
+     "needle": "cap=88353 ovf=0 startIdx=98304 idxCnt=88353 diff_px=0\n"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/harness.log"
+    ],
+    "with": {
+     "needle": "cap=88354 ovf=0 startIdx=98304 idxCnt=88353 diff_px=0\n"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/harness.log"
+    ],
+    "with": {
+     "needle": "cap=    0 ovf=1 startIdx=    0 idxCnt=98304 diff_px=0\n"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/old-fallback.log"
+    ],
+    "with": {
+     "needle": "exit 1"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage1/old-fallback.log"
+    ],
+    "with": {
+     "needle": "cap=88352 ovf=1 startIdx=    0 idxCnt=98304 diff_px=409739"
+    }
+   }
+  ],
+  "commands": [
+   "vg_d3d12_harness.exe --debug --out DIR",
+   "vg_d3d12_harness.exe --old-fallback --out DIR"
+  ]
+ },
+ "P01-01": {
+  "status": "PASS",
+  "what": "Every address belongs to one build of the game: the header of the exe (its time and its size) has to be that of 2.51, and the bytes at the row of packets those that were read, before anything is hooked. Another time, another size and one changed byte are refused in the tests; and the game itself, started as if it were another build, says so, hooks nothing and runs on by itself.",
+  "proof": [
+   "stage0/version-tests.log"
+  ],
+  "control": [
+   "stage0/stranger-build.log"
+  ],
+  "raw": [
+   "final/log-of-a-launch.txt"
+  ],
+  "rules": [
+   {
+    "name": "tests",
+    "files": [
+     "stage0/version-tests.log"
+    ],
+    "with": {
+     "passed": [
+      "game_build::tests::gate",
+      "code_tables::tests::prologues"
+     ]
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage0/stranger-build.log"
+    ],
+    "with": {
+     "needle": "NOT the same build -- VR off, nothing installed"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage0/stranger-build.log"
+    ],
+    "with": {
+     "needle": "responding True"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage0/stranger-build.log"
+    ],
+    "with": {
+     "needle": "detours installed: 0"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "stage0/stranger-build.log"
+    ],
+    "with": {
+     "needle": "lines of the virtual geometry: 0"
+    }
+   },
+   {
+    "name": "text_has",
+    "files": [
+     "final/log-of-a-launch.txt"
+    ],
+    "with": {
+     "needle": "matches the port"
+    }
+   }
+  ],
+  "commands": [
+   "cargo test -p cvr-engine --lib game_build",
+   "CVR_PRETEND_UNKNOWN_BUILD=1 and py -3.13 -B tools/virtual_geometry/session.py launch"
+  ]
+ },
+ "P05-01": {
+  "status": "PASS",
+  "what": "Mode 4 writes an index list on the GPU and ExecuteIndirect draws it with the engine's material. With nothing left out it has every index of the source and the picture is the engine's; with the leaving out on, ranges come out empty and the picture stays. (Its early way, which left things out by the depth of a frame before, was wrong in some views; it is off and is not what is shown here.) Mode 7 does the same for whole groups of draws.",
+  "proof": [
+   "owned/autosave4/windows.jsonl",
+   "owned/pictures-mode4.jsonl"
+  ],
+  "control": [
+   "owned/pictures-mode4-whole.jsonl",
+   "owned/pictures-suppressed.jsonl"
+  ],
+  "raw": [
+   "owned/manualsave491/windows.jsonl",
+   "owned/pictures-mode4-early.jsonl",
+   "stage7/proof-whole-autosave4.jsonl",
+   "stage7/proof-whole-manualsave491.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "own_lists",
+    "files": [
+     "owned/autosave4/windows.jsonl",
+     "owned/manualsave491/windows.jsonl"
+    ]
+   },
+   {
+    "name": "alike",
+    "files": [
+     "owned/pictures-mode4.jsonl",
+     "owned/pictures-mode4-whole.jsonl"
+    ]
+   },
+   {
+    "name": "alike",
+    "files": [
+     "owned/pictures-suppressed.jsonl"
+    ],
+    "with": {
+     "views": 2,
+     "differ": true
+    }
+   },
+   {
+    "name": "same_picture",
+    "files": [
+     "stage7/proof-whole-autosave4.jsonl",
+     "stage7/proof-whole-manualsave491.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/owned_modes.py --out FOLDER",
+   "py -3.13 -B tools/virtual_geometry/prove_groups.py --trees 1"
+  ]
+ },
+ "P05-03": {
+  "status": "PASS",
+  "what": "No triangle is made coarser here (GroupTrees=23): only what neither eye can see is left out, and the picture is the engine's. The groups have more than half of the cohort in both scenes.",
+  "proof": [
+   "stage8/proof-final-autosave4.jsonl",
+   "stage8/proof-final-manualsave491.jsonl"
+  ],
+  "control": [
+   "stage1/mutations.log"
+  ],
+  "raw": [
+   "stage5/coverage-autosave4.jsonl",
+   "stage5/coverage-manualsave491.jsonl"
+  ],
+  "rules": [
+   {
+    "name": "fewer_triangles",
+    "files": [
+     "stage8/proof-final-autosave4.jsonl",
+     "stage8/proof-final-manualsave491.jsonl"
+    ]
+   },
+   {
+    "name": "covered",
+    "files": [
+     "stage5/coverage-autosave4.jsonl",
+     "stage5/coverage-manualsave491.jsonl"
+    ]
+   },
+   {
+    "name": "same_picture",
+    "files": [
+     "stage8/proof-final-autosave4.jsonl",
+     "stage8/proof-final-manualsave491.jsonl"
+    ]
+   }
+  ],
+  "commands": [
+   "py -3.13 -B tools/virtual_geometry/prove_groups.py --trees 23 --turn",
+   "py -3.13 -B tools/virtual_geometry/groups.py --executed"
+  ]
+ }
+}

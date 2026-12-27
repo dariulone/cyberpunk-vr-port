@@ -8,7 +8,7 @@
 //! marker still open gets the fence signalled and the timer is dropped once the GPU passed it.
 #![allow(unsafe_op_in_unsafe_fn)]
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
 use std::cell::Cell;
 use std::sync::Mutex;
 use windows::core::Interface;
@@ -22,6 +22,26 @@ pub type OnGpuFrame = unsafe extern "C" fn(f64);
 
 const SLOTS: usize = 8;
 
+/// The Present (its QPC) that ends the frame whose end marker comes next: frame_profiler.rs writes it down.
+pub static FRAME: AtomicI64 = AtomicI64::new(0);
+const RING: usize = 4096;
+/// Every frame's own time, whenever the GPU was through with it: the QPC of its Present, and its microseconds with the number
+/// of the timer (another queue, or the metrics on again) from bit 32 on. The place of a frame's is not that of its Present's
+/// record: it is looked for by the QPC.
+#[no_mangle]
+pub static CyberpunkVR_GpuFrameRing: [[AtomicU64; 2]; RING] = [const { [const { AtomicU64::new(0) }; 2] }; RING];
+/// Times in the ring since the start; frames that were presented without a begin marker, and so have none; timers made.
+#[no_mangle]
+pub static CyberpunkVR_GpuFrameCount: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+fn note(frame: i64, us: u64) {
+    let n = CyberpunkVR_GpuFrameCount[0].load(Relaxed);
+    let row = &CyberpunkVR_GpuFrameRing[n as usize % RING];
+    row[0].store(0, Release);
+    row[1].store(CyberpunkVR_GpuFrameCount[2].load(Relaxed) << 32 | us.min(u32::MAX.into()), Release);
+    row[0].store(frame as u64, Release);
+    CyberpunkVR_GpuFrameCount[0].store(n + 1, Release);
+}
+
 struct Slot {
     begin_allocator: ID3D12CommandAllocator,
     end_allocator: ID3D12CommandAllocator,
@@ -29,6 +49,8 @@ struct Slot {
     end: ID3D12GraphicsCommandList,
     value: u64,
     pending: bool,
+    /// `FRAME` when its end marker was given.
+    frame: i64,
 }
 struct Timer {
     queue: ID3D12CommandQueue,
@@ -111,6 +133,7 @@ impl Timer {
                 end,
                 value: 0,
                 pending: false,
+                frame: 0,
             });
         }
         Some(Timer {
@@ -141,7 +164,9 @@ impl Timer {
                 let ticks = (data as *const u8).add(i * 16) as *const u64;
                 let (t0, t1) = (*ticks, *ticks.add(1));
                 if t1 >= t0 {
-                    on_frame((t1 - t0) as f64 * 1000.0 / self.frequency as f64);
+                    let ms = (t1 - t0) as f64 * 1000.0 / self.frequency as f64;
+                    on_frame(ms);
+                    note(self.slots[i].frame, (ms * 1000.0) as u64);
                 }
                 let none = D3D12_RANGE { Begin: 0, End: 0 };
                 self.readback.Unmap(0, Some(&none));
@@ -176,6 +201,7 @@ impl Timer {
     }
     unsafe fn end(&mut self, on_frame: OnGpuFrame) {
         if !self.opened {
+            CyberpunkVR_GpuFrameCount[1].fetch_add(1, Relaxed);
             self.poll(on_frame);
             return;
         }
@@ -208,6 +234,7 @@ impl Timer {
         let slot = &mut self.slots[cursor];
         slot.value = self.value;
         slot.pending = true;
+        slot.frame = FRAME.load(Relaxed);
         self.opened = false;
         OPENED_QUEUE.store(0, Release);
         self.cursor = (cursor + 1) % SLOTS;
@@ -275,6 +302,7 @@ pub unsafe extern "C" fn cvr_gpu_frame_timer_before(
     if timer.is_none() {
         if let Some(t) = Timer::create(queue, metrics) {
             *timer = Some(t);
+            CyberpunkVR_GpuFrameCount[2].fetch_add(1, Relaxed);
             TIMER_EXISTS.store(true, Relaxed);
         }
     }

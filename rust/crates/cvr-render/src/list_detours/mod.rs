@@ -656,6 +656,8 @@ pub(crate) fn depth_stencil(resource: *mut c_void) -> bool {
 pub(crate) fn pipeline_reset(pso: *mut c_void) {
     if !internal() {
         draws::CURRENT_PSO.with(|c| c.set(pso));
+        draws::CURRENT_PSO_LIGHT_MERGE.with(|c| c.set(false));
+        draws::LAST_LIGHT_MERGE_EI.with(|c| c.set((0, 0, 0, 0)));
     }
 }
 /// The .cpp's census_pipeline_reset (Dlss.cpp's list reset).

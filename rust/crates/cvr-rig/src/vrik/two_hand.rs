@@ -170,11 +170,17 @@ static mut REF_HAVE: bool = false;
 /// VR Two-Hand "Steady Aim / Focus" rotational One-Euro filter (0.2 Hz / 0.02 / 1 Hz d-cutoff).
 static mut FOCUS_FILTER: OneEuroQuatFilter = OneEuroQuatFilter::new();
 static PERK_STEADY_AIM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static HYBRID_TWO_HAND_SUPPRESS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Engage or release VR perk steady-aim smoothing (e.g. LT Focus / Sharpshooter) reusing the existing
 /// single `FOCUS_FILTER` One-Euro quaternion stabilizer so no second filter latency is ever stacked.
 pub fn set_perk_steady_aim(on: bool) {
     PERK_STEADY_AIM.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Independent lock-free two-hand grip suppression for Blade Protocol Hybrid Mode (never clobbers reload_core).
+pub fn set_hybrid_two_hand_suppress(on: bool) {
+    HYBRID_TWO_HAND_SUPPRESS.store(on, core::sync::atomic::Ordering::Release);
 }
 
 #[inline]
@@ -859,6 +865,7 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
     // so `reload_frame::slide_free` can yield to 2H grip (e.g. Liberty slide vs 2H grip) without deadlocking.
     let weapon_loose = super::xinput::WEAPON_LOOSE.load(core::sync::atomic::Ordering::Relaxed) && CyberpunkVR_CarryLeft == 0;
     let two_hand_blocked = (CyberpunkVR_TwoHandSuppress & 1) != 0
+        || HYBRID_TWO_HAND_SUPPRESS.load(core::sync::atomic::Ordering::Acquire)
         || should_hand_left_arm_to_body_carry(g_VRBodyCarryingState, CyberpunkVR_VrikBodyCarryHandOff)
         || weapon_loose
         || CyberpunkVR_CarryLeft != 0
@@ -912,6 +919,7 @@ unsafe fn update_support(targetR: *const f32, hm: *mut f32, wristR: *const f32, 
         return None;
     }
     if (CyberpunkVR_TwoHandSuppress & 1) != 0
+        || HYBRID_TWO_HAND_SUPPRESS.load(core::sync::atomic::Ordering::Acquire)
         || super::sword_pair::is_active()
         || super::sword_pair::two_hand_suppressed()
         || should_hand_left_arm_to_body_carry(g_VRBodyCarryingState, CyberpunkVR_VrikBodyCarryHandOff)

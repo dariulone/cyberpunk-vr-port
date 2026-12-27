@@ -30,9 +30,9 @@ pub struct FrameRecord {
 const _: () = assert!(core::mem::size_of::<FrameRecord>() == 40);
 pub const RING: usize = 4096;
 
-/// 1: frames are recorded (live).
+/// 1: frames are recorded (live); 0 by default so normal VR play avoids per-frame GPU timestamp submits and node QPCs.
 #[no_mangle]
-pub static CyberpunkVR_FrameProfile: AtomicU32 = AtomicU32::new(1);
+pub static CyberpunkVR_FrameProfile: AtomicU32 = AtomicU32::new(0);
 /// Records written since start (the ring holds the last RING).
 #[no_mangle]
 pub static CyberpunkVR_FrameProfileCount: AtomicU64 = AtomicU64::new(0);
@@ -62,7 +62,9 @@ static TWICE_SEEN: AtomicU64 = AtomicU64::new(0);
 static FREQUENCY: AtomicI64 = AtomicI64::new(0);
 
 pub fn on() -> bool {
-    CyberpunkVR_FrameProfile.load(Relaxed) != 0
+    static ENV_COST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let force = *ENV_COST.get_or_init(|| std::env::var("CVR_FRAME_COST").is_ok_and(|v| v == "1"));
+    force || CyberpunkVR_FrameProfile.load(Relaxed) != 0
 }
 fn frequency() -> i64 {
     let f = FREQUENCY.load(Relaxed);
@@ -89,7 +91,8 @@ pub fn node(t0: i64, t1: i64) {
 pub fn game_frame(t0: i64, t1: i64) {
     GAME_TICKS.store((t1 - t0).max(0), Relaxed);
 }
-/// The GPU frame timer's last frame, in milliseconds.
+/// The GPU frame timer's last frame, in milliseconds. (Of an earlier frame than the one it is written down with: a frame's own
+/// is in cvr-gpu's `CyberpunkVR_GpuFrameRing`.)
 pub fn gpu_frame(ms: f64) {
     if ms.is_finite() && ms >= 0.0 {
         GPU_US.store((ms * 1000.0).min(u32::MAX as f64) as u32, Relaxed);
@@ -97,6 +100,7 @@ pub fn gpu_frame(ms: f64) {
 }
 /// The game presents (QPC of the call): the frame's record.
 pub fn present(now: i64) {
+    cvr_gpu::frame_timer::FRAME.store(now, Relaxed);
     let last = LAST_PRESENT.swap(now, Relaxed);
     let render = RENDER_TICKS.swap(0, Relaxed);
     let first = FIRST_NODE.swap(i64::MAX, Relaxed);
@@ -218,12 +222,14 @@ mod tests {
     use super::*;
     #[test]
     fn a_frame_sums_its_nodes_and_spans_from_the_first() {
+        let prev = CyberpunkVR_FrameProfile.swap(1, Relaxed);
         let f = frequency();
         present(1_000);
         node(1_000 + f / 1000, 1_000 + 3 * f / 1000); // 2 ms
         node(1_000 + 2 * f / 1000, 1_000 + 5 * f / 1000); // 3 ms, overlapping
         game_frame(0, 4 * f / 1000);
         present(1_000 + 10 * f / 1000);
+        CyberpunkVR_FrameProfile.store(prev, Relaxed);
         let n = CyberpunkVR_FrameProfileCount.load(Relaxed);
         // SAFETY: the test's own ring entry.
         let r = unsafe { (*(&raw const CyberpunkVR_FrameProfileRing))[((n - 1) % RING as u64) as usize] };

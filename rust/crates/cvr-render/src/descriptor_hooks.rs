@@ -151,6 +151,12 @@ unsafe fn copies(device: *mut c_void, n: u32, dest: *const Handle, sizes: *const
             cvr_mono_cascades_copy_descriptors(device, n, dest, sizes, m, source, counts, kind.0);
             cvr_hidden_area_copy_descriptors(device, n, dest, sizes, m, source, counts, kind.0);
         }
+        #[cfg(feature = "rust-build")]
+        crate::virtual_geometry::targets::copied(device, n, dest, sizes, m, source, counts, kind);
+        #[cfg(feature = "rust-build")]
+        if kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+            crate::virtual_geometry::heap_shadow::copied(n, dest, sizes, m, source, counts);
+        }
         if !audit_idle() {
             cvr_sda_audit_copy(device, n, dest, sizes, m, source, counts, kind.0);
         }

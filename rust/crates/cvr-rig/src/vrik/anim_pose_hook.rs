@@ -100,6 +100,7 @@ unsafe extern "C" fn pose_local_to_model(descriptor: *mut c_void, rig: *mut c_vo
         && descriptor as usize == scope_descriptor
         && returns_to == COMPLETED_CONVERSION_RETURN.load(core::sync::atomic::Ordering::Relaxed)
     {
+        super::body_pose::before_conversion(descriptor as usize, rig as usize);
         super::npc_grip::pose_completed(descriptor as usize, true);
         super::vehicle_doors::pose_completed(descriptor as usize);
         super::sling_carry::pose_completed(descriptor as usize, true);

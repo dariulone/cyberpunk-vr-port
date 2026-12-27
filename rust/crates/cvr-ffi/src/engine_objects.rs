@@ -670,6 +670,50 @@ pub(crate) fn component_refresh_appearance(component: &Handle) -> bool {
     done
 }
 
+/// Game.VRComponentDissolve(component, hidden, mode) for Rust (`entIVisualComponent`, reason 6).
+pub(crate) fn component_dissolve(component: &Handle, hidden: bool, mode: u8) -> bool {
+    type DissolveFn =
+        unsafe extern "C" fn(component: *mut c_void, hidden: bool, reason: u8, mode: u8) -> u8;
+    let Some(dissolve) = reloc::resolve(VISUAL_DISSOLVE_HASH) else {
+        return false;
+    };
+    if !has_owner(component.instance)
+        || !is_a(component.instance, "entIVisualComponent")
+        || mode > 2
+    {
+        return false;
+    }
+    // SAFETY: the engine's dissolve of a live visual component with our isolated reason bit.
+    unsafe {
+        core::mem::transmute::<usize, DissolveFn>(dissolve)(
+            component.instance,
+            hidden,
+            PORT_DISSOLVE_REASON,
+            mode,
+        )
+    };
+    true
+}
+
+/// Game.VRComponentDissolveReady(component) for Rust: true when the visual component is attached.
+pub(crate) fn component_dissolve_ready(component: &Handle) -> bool {
+    if !has_owner(component.instance) || !is_a(component.instance, "entIVisualComponent") {
+        return false;
+    }
+    // SAFETY: the visual component's attachment flags byte.
+    unsafe { *field::<u8>(component.instance, VISUAL_ATTACHED) & 2 != 0 }
+}
+
+/// Game.VRComponentKey(component) for Rust: address mixed with component CName.
+pub(crate) fn component_key(component: &Handle) -> u64 {
+    if component.is_null() {
+        0
+    } else {
+        // SAFETY: live component's name field.
+        component.instance as u64 ^ unsafe { *field::<u64>(component.instance, COMPONENT_NAME) }
+    }
+}
+
 /// VRComponentRefreshAppearance(component).
 ///
 /// # Safety

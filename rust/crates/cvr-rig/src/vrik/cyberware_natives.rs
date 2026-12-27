@@ -231,6 +231,35 @@ pub unsafe extern "C" fn VRPhysicalMelee(_this: *mut c_void, frame: *mut StackFr
     let kind = cvr_cyberware_selected_kind();
     put(out, ((1..=3).contains(&kind) || kind == 5) && menu_mode() == 0 && !head_aim());
 }
+/// Exact 1:1 `native/mantis/throw_grip.hpp`: in Hold-Grip mode a knife is already gripped (> 0.35) when throw-aim
+/// starts, so `throw_update` would never see a rising edge. Emit one open frame (0.0) on session begin, then keep
+/// returning `max(grip, 0.70)` while held so `throw_update` arms immediately and releases on grip open.
+struct ThrowGripFilter {
+    last_ms: u64,
+    carried: bool,
+}
+impl ThrowGripFilter {
+    const OPEN: f32 = 0.35;
+    const PRESSED: f32 = 0.70;
+    const GAP_MS: u64 = 100;
+    fn filter(&mut self, now_ms: u64, grip: f32) -> f32 {
+        let begins = self.last_ms == 0 || now_ms.saturating_sub(self.last_ms) > Self::GAP_MS;
+        self.last_ms = now_ms;
+        if begins {
+            self.carried = grip > Self::OPEN;
+            return if self.carried { 0.0 } else { grip };
+        }
+        self.carried = self.carried && grip > Self::OPEN;
+        if self.carried { grip.max(Self::PRESSED) } else { grip }
+    }
+    fn lost(&mut self) {
+        self.last_ms = 0;
+        self.carried = false;
+    }
+}
+static THROW_GRIP: std::sync::Mutex<ThrowGripFilter> =
+    std::sync::Mutex::new(ThrowGripFilter { last_ms: 0, carried: false });
+
 /// VRMeleeThrowFrame() -> array<Vector4>: the throwing hand in tracking space, measured in metres; the velocity maps
 /// to game axes only at release, so camera and body turns never create throwing energy.
 #[no_mangle]
@@ -238,6 +267,7 @@ pub unsafe extern "C" fn VRMeleeThrowFrame(_this: *mut c_void, frame: *mut Stack
     skip_params(frame);
     let Some(out) = cleared(out) else { return };
     if bind() != 4 || menu_mode() != 0 || g_isInVehicle || CyberpunkVR_CarryLeft != 0 || head_aim() {
+        if let Ok(mut tg) = THROW_GRIP.lock() { tg.lost(); }
         return;
     }
     let mut head = HeadPose::default();
@@ -254,8 +284,15 @@ pub unsafe extern "C" fn VRMeleeThrowFrame(_this: *mut c_void, frame: *mut Stack
         || !(if left { input.left_hand_valid } else { input.right_hand_valid })
         || !VRIK_ReadCurrentBodyFrame(p.as_mut_ptr(), q.as_mut_ptr(), &mut yaw)
     {
+        if let Ok(mut tg) = THROW_GRIP.lock() { tg.lost(); }
         return;
     }
+    let raw_grip = if left { input.left_grip } else { input.right_grip };
+    let now_ms = GetTickCount64().max(1);
+    let filtered_grip = THROW_GRIP
+        .lock()
+        .map(|mut tg| tg.filter(now_ms, raw_grip))
+        .unwrap_or(raw_grip);
     let head_q = head.ori;
     let tracking = rotate(&head_q, &hands[hand].pos);
     out.push(v4(
@@ -265,12 +302,12 @@ pub unsafe extern "C" fn VRMeleeThrowFrame(_this: *mut c_void, frame: *mut Stack
         0.0,
     ));
     out.push(v4(tracking[0] + head.pos[0], tracking[1] + head.pos[1], tracking[2] + head.pos[2], 1.0));
-    // The other hand's trigger and the throwing hand's grip.
+    // The other hand's trigger and the throwing hand's grip (filtered via `throw_grip.hpp`).
     out.push(v4(
         cos(yaw),
         sin(yaw),
         if left { input.right_trigger } else { input.left_trigger },
-        if left { input.left_grip } else { input.right_grip },
+        filtered_grip,
     ));
     let ray = [0.0f32, 0.0, -1.0];
     let full_q = mul(&head_q, &hands[hand].ori);

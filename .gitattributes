@@ -5,6 +5,7 @@
 *.dtex      binary
 *.ent       binary
 *.dxil      binary
+*.vgtree    binary
 
 # Patches for the RED4ext SDK (cargo xtask sdk applies them with git am): byte for byte as format-patch wrote them --
 # a CRLF checkout would make every context line miss its LF source line.

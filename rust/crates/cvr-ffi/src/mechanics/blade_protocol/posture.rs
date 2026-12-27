@@ -195,6 +195,7 @@ pub(super) fn on_send_data_to_ai_behavior(call: &mut Call) {
     }
     // Keep NPC in-place with animation-graph twitch instead of snapping upright in AI behavior.
     rt::call(&hrc, "SendTwitchDataToAnimationGraph", &[]);
+    call.skip();
 }
 
 /// 1:1 `@wrapMethod(HitReactionComponent) OnForcedHitReaction(forcedHitReaction: ref<ForcedHitReactionEvent>) -> Bool`
@@ -246,9 +247,38 @@ pub(super) fn on_forced_hit_reaction(call: &mut Call) {
         }
     }
     rt::call(&hrc, "SendTwitchDataToAnimationGraph", &[]);
-    if let Some((ptr, _)) = call.result() {
-        unsafe { *(ptr as *mut bool) = true };
+    call.set_result_bool(true);
+}
+
+/// Queue a directional stagger hit reaction on a living NPC (`init.lua:7337` `bodyReact(npc, 3, 4, dir)`).
+pub fn trigger_stumble(npc: &Handle, dir_world: [f32; 3]) -> bool {
+    if npc.is_null() || r::b(npc, "IsDead", &[]) || r::b(npc, "IsBoss", &[]) {
+        return false;
     }
+    let evt = crate::mechanics::lobby_ink::new("ForcedHitReactionEvent");
+    if evt.is_null() {
+        return false;
+    }
+    r::hset(&evt, "hitType", 3.0);
+    r::hset(&evt, "hitBodyPart", 4.0);
+    let mut hit_dir = 1.0f64;
+    if let (Ok(fwd), Ok(right)) = (
+        crate::mechanics::belt::m::<[f32; 4]>(npc, "GetWorldForward", &[]),
+        crate::mechanics::belt::m::<[f32; 4]>(npc, "GetWorldRight", &[]),
+    ) {
+        let df = dir_world[0] * fwd[0] + dir_world[1] * fwd[1];
+        let dr = dir_world[0] * right[0] + dir_world[1] * right[1];
+        hit_dir = if df.abs() >= dr.abs() {
+            if df >= 0.0 { 1.0 } else { 3.0 }
+        } else if dr >= 0.0 {
+            2.0
+        } else {
+            4.0
+        };
+    }
+    r::hset(&evt, "hitDirection", hit_dir);
+    rt::call(npc, "QueueEvent", &[A::H(&evt)]);
+    true
 }
 
 #[cfg(test)]

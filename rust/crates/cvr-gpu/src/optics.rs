@@ -260,6 +260,9 @@ pub unsafe extern "C" fn cvr_optics_shading_rate_set(
     value: i32,
     combiners: *const i32,
 ) {
+    if GLASS_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let rate = Rate {
         value,
         combiners: if combiners.is_null() {

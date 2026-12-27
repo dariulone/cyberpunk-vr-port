@@ -177,6 +177,7 @@ pub(super) fn npcs(pl: &Handle, max: f64) -> Vec<Handle> {
 struct Enhanced {
     attack: Handle,
     weapon: Item,
+    side: usize,
     target: u64,
     created: f64,
     created_sim: f64,
@@ -679,7 +680,14 @@ fn attack(pl: &Handle, side: i32, contact: V3, target: V3, target_id: u64, radiu
         c.last_geometry = geometry;
         c.tickets.push(AttackTicket { attack: att.clone(), time: now, targets: Vec::new(), intended: target_id, weapon: wid });
     });
-    let serial = register_attack(pl, &att, &swing.weapon, target_id, swing.peak_speed, dir);
+    let hand_side = if side == 0 {
+        0usize
+    } else if super::weapon_in_left_hand() && !is_type(&wid, "Cyb_MantisBlades") {
+        0usize
+    } else {
+        1usize
+    };
+    let serial = register_attack(pl, &att, &swing.weapon, hand_side, target_id, swing.peak_speed, dir);
     let started = r::b(&att, "StartAttack", &[]);
     if impact.is_some() && blade_combat_test_on() {
         cvr_host::log!(
@@ -820,7 +828,12 @@ pub(super) fn sweep_hit(pl: &Handle, weapon: &Handle, start: [f32; 4], end: [f32
 /// beginning the stroke on that contact when asked.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], previous: &[V3], radius: f64, passive: bool, mut begin_on_contact: bool, strong: bool, speed: f64) -> i32 {
-    if !(0..=1).contains(&side) || super::blade::pierce::is_pierce_or_lodged(side as usize) {
+    if !(0..=1).contains(&side)
+        || super::blade::pierce::is_pierce_or_lodged(side as usize)
+        || super::blade_protocol::katana::is_real_weapon_loose()
+        || super::blade_protocol::katana::is_knife_turning()
+        || super::blade_protocol::combat_guards::is_surface_muted()
+    {
         return 0;
     }
     let sq = super::game_system("GetSpatialQueriesSystem");
@@ -963,7 +976,7 @@ fn multiplier(hit: i32, speed: f64, fast: f64, two_handed: bool) -> f64 {
     combo * if two_handed { 2.0 } else { 1.0 } * if speed >= fast { 1.5 } else { 1.0 }
 }
 /// VRMeleeRegisterAttack: the ticket the hit will be matched to (its serial; 0 for none).
-fn register_attack(pl: &Handle, att: &Handle, weapon: &Handle, target: u64, speed: f64, swing_dir: V3) -> u64 {
+fn register_attack(pl: &Handle, att: &Handle, weapon: &Handle, side: usize, target: u64, speed: f64, swing_dir: V3) -> u64 {
     let (now, sim) = (real_time(), sim_time());
     let two = two_hand_eligible(weapon) && native::<bool>("VRMeleeTwoHandedActive", &[]) == Some(true);
     let finisher_armed = super::vr_perks::is_finisher_trigger_held();
@@ -987,6 +1000,7 @@ fn register_attack(pl: &Handle, att: &Handle, weapon: &Handle, target: u64, spee
         c.enhanced.push(Enhanced {
             attack: att.clone(),
             weapon: wid,
+            side: side.min(1),
             target,
             created: now,
             created_sim: sim,
@@ -1151,6 +1165,7 @@ fn deal_damages(call: &mut Call) {
     // Blade Protocol 1.5.1 thermal friction bonus damage & Burning ignition (applied BEFORE the execution
     // HP floor clamp below and strictly skipped on active VR finisher execution targets).
     super::blade_protocol::effects::apply_friction_heat_damage(&hit);
+    super::blade_protocol::combat_guards::apply_lodged_health_floor(&hit);
     let target = rt::field(&hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);
     if target.is_null() {
         return;
@@ -1341,7 +1356,7 @@ fn confirm_enhanced(pl: &Handle, hit: &Handle, damage: f64) {
     if let Some(data) = rt::field(hit, "attackData").map(|v| v.handle()).filter(|h| !h.is_null()) {
         let w = r::o(&data, "GetWeapon", &[]);
         let target = rt::field(hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);
-        let side = if super::weapon_in_left_hand() { 0 } else { 1 };
+        let side = view.side.min(1);
         if !w.is_null() && !target.is_null() && r::is_a(&target, "NPCPuppet") {
             let hp = rt::field(hit, "hitPosition")
                 .map(|v| [v.f("X").and_then(|x| x.num()).unwrap_or(0.0) as f32,
@@ -1384,6 +1399,7 @@ pub(super) struct TicketView {
     pub serial: u64,
     pub attack: Handle,
     pub weapon: Item,
+    pub side: usize,
     pub target: u64,
     pub speed: f64,
     pub confirmed: bool,
@@ -1399,7 +1415,7 @@ pub(super) fn ticket_view(hit: &Handle) -> Option<TicketView> {
     if let Some(view) = with(&pl, |c| {
         let &(serial, _) = c.hit_ticket.get(&key)?;
         let t = c.enhanced.iter().find(|t| t.serial == serial)?;
-        Some(TicketView { serial, attack: t.attack.clone(), weapon: t.weapon, target: t.target, speed: t.speed, confirmed: t.confirmed })
+        Some(TicketView { serial, attack: t.attack.clone(), weapon: t.weapon, side: t.side, target: t.target, speed: t.speed, confirmed: t.confirmed })
     }) {
         return Some(view);
     }
@@ -1417,7 +1433,7 @@ pub(super) fn ticket_view(hit: &Handle) -> Option<TicketView> {
             .iter()
             .rev()
             .filter(|t| t.claimed && t.target == tid && same_item(&t.weapon, &wid))
-            .map(|t| TicketView { serial: t.serial, attack: t.attack.clone(), weapon: t.weapon, target: t.target, speed: t.speed, confirmed: t.confirmed })
+            .map(|t| TicketView { serial: t.serial, attack: t.attack.clone(), weapon: t.weapon, side: t.side, target: t.target, speed: t.speed, confirmed: t.confirmed })
             .collect()
     });
     candidates.into_iter().find(|t| super::blade::same_attack(&t.attack, &definition))
@@ -2765,6 +2781,7 @@ mod firearm_impact_tests {
         c.enhanced.push(Enhanced {
             attack: Handle::null(),
             weapon: [1, 2],
+            side: 1,
             target: 99,
             created: 10.0,
             created_sim: 10.0,

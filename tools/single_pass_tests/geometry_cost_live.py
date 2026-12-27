@@ -79,6 +79,7 @@ def launch(args):
     import subprocess
     command = [sys.executable, '-B', str(ROOT / 'tools/quickboot_tests/launch_to_save.py'), '--timeout', str(args.timeout), '--pause-at-continue']
     if getattr(args, 'save', None): command += ['--save', args.save]
+    if getattr(args, 'simulator', None): command += ['--simulator', str(Path(args.simulator).resolve()), '--no-focus']
     if getattr(args, 'hold_file', None): command += ['--hold-file', str(args.hold_file)]
     if getattr(args, 'launcher_hold', None): command += ['--launcher-hold', str(args.launcher_hold)]
     process = subprocess.run(command,
@@ -97,7 +98,8 @@ def launch(args):
     args.state.write_text(json.dumps(state, indent=2), encoding='utf-8')
     if 'pid' not in state:
         raise RuntimeError('Game was not launched')
-    if not ready or ready.get('pid') != state['pid'] or not ready.get('focusSequence', {}).get('verified'):
+    focus_seq = ready.get('focusSequence', {}) if ready else {}
+    if not ready or ready.get('pid') != state['pid'] or not (focus_seq.get('verified') or focus_seq.get('skipped')):
         raise RuntimeError('Startup did not verify the launched game; close this launch')
     # The launcher stops on the loaded save's Continue (awaitingContinue) and presses nothing: the scene behind
     # the button is left on screen for inspection; the `continue` step presses it.
@@ -224,6 +226,7 @@ def main():
             step.add_argument('--timeout', type=float, default=180 if name == 'launch' else 60)
         if name == 'launch':
             step.add_argument('--save', help='load this save folder instead of the latest one')
+            step.add_argument('--simulator', type=Path, help='absolute path to the registered openxr_simulator.dll')
             step.add_argument('--hold-file', type=Path, help='stay in the main menu while this file exists')
             step.add_argument('--launcher-hold', type=Path, help='keep the resolution launcher open while this file exists (inject a capture layer before the D3D12 device)')
         if name == 'measure':

@@ -268,7 +268,10 @@ struct Dsv {
     width: u32,
     height: u32,
 }
-static DSVS: Mutex<Option<FastMap<usize, Dsv>>> = Mutex::new(None);
+static DSVS: std::sync::RwLock<Option<FastMap<usize, Dsv>>> = std::sync::RwLock::new(None);
+static LAST_DEPTH_DSV: AtomicUsize = AtomicUsize::new(0);
+static LAST_DEPTH_RES: AtomicUsize = AtomicUsize::new(0);
+static MAX_DSV_AREA: AtomicU64 = AtomicU64::new(0);
 static DSV_COUNT: AtomicU32 = AtomicU32::new(0);
 
 static DEPTH: AtomicUsize = AtomicUsize::new(0);
@@ -388,13 +391,19 @@ pub unsafe extern "system" fn cvr_depth_create_dsv(
             width: rd.Width as u32,
             height: rd.Height,
         };
-        let mut map = lock(&DSVS);
-        if map
+        let mut map = DSVS.write().unwrap_or_else(|p| p.into_inner());
+        let existed = map
             .get_or_insert_with(cvr_host::fast::fast_map)
             .insert(dest, dsv)
-            .is_none()
-        {
+            .is_some();
+        if !existed {
             DSV_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        if resolvable_depth(format) {
+            MAX_DSV_AREA.fetch_max(rd.Width * rd.Height as u64, Ordering::Release);
+        }
+        if LAST_DEPTH_DSV.load(Ordering::Relaxed) == dest {
+            LAST_DEPTH_DSV.store(0, Ordering::Release);
         }
     }
 }
@@ -426,13 +435,31 @@ pub unsafe extern "system" fn cvr_depth_om_set_render_targets(
         if (rt.internal_commands)() || dsv.is_null() || *dsv == 0 {
             return;
         }
-        let Some(info) = lock(&DSVS).as_ref().and_then(|m| m.get(&*dsv).copied()) else {
+        let handle = *dsv;
+        let cur_depth = DEPTH.load(Ordering::Relaxed);
+        if cur_depth != 0
+            && handle == LAST_DEPTH_DSV.load(Ordering::Acquire)
+            && LAST_DEPTH_RES.load(Ordering::Acquire) == cur_depth
+            && DEPTH_AREA.load(Ordering::Relaxed) >= MAX_DSV_AREA.load(Ordering::Acquire)
+        {
+            BINDER_LIST.store(list as usize, Ordering::Relaxed);
+            DEPTH_SEEN.store(true, Ordering::Relaxed);
+            return;
+        }
+        let Some(info) = DSVS
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&handle).copied())
+        else {
             return;
         };
-        if info.resource != 0 && info.resource == DEPTH.load(Ordering::Relaxed) {
+        if info.resource != 0 && info.resource == cur_depth {
             // Still in use: keep it, and remember the list (its queue is the depth writer's).
             BINDER_LIST.store(list as usize, Ordering::Relaxed);
             DEPTH_SEEN.store(true, Ordering::Relaxed);
+            LAST_DEPTH_RES.store(info.resource, Ordering::Release);
+            LAST_DEPTH_DSV.store(handle, Ordering::Release);
         }
         let present = (
             PRESENT_WIDTH.load(Ordering::Relaxed),
@@ -605,11 +632,12 @@ pub unsafe extern "system" fn cvr_depth_execute_command_lists(
     count: u32,
     lists: *const *mut c_void,
 ) {
-    let start = qpc();
     let Some(rt) = runtime() else { return };
+    let diag = diagnostics(rt);
+    let start = if diag { qpc() } else { 0 };
     // SAFETY: the C++ half's counters, the caller's lists, the queue's own method.
     unsafe {
-        if diagnostics(rt) {
+        if diag {
             (*rt.ecl_total_calls).fetch_add(1, Ordering::Relaxed);
             (*rt.ecl_total_lists).fetch_add(count as u64, Ordering::Relaxed);
         }
@@ -646,7 +674,9 @@ pub unsafe extern "system" fn cvr_depth_execute_command_lists(
             (*rt.ecl_present_lists).fetch_add(count as u64, Ordering::Relaxed);
         }
         let original = original::<ExecuteFn>(queue, EXECUTE_COMMAND_LISTS_SLOT);
-        (*rt.ecl_timing.add(2)).fetch_add((qpc() - start) as u64, Ordering::Relaxed);
+        if diag {
+            (*rt.ecl_timing.add(2)).fetch_add((qpc() - start) as u64, Ordering::Relaxed);
+        }
         if let Some(f) = original {
             if !crate::queue_timeline::cvr_queue_timeline_execute(queue, count, lists, Some(f)) {
                 f(queue, count, lists);

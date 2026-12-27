@@ -214,6 +214,17 @@ static STATIC_REGISTRATIONS: extern "C" fn() = cvr_static_registrations;
 pub extern "C" fn cvr_engine_detours_attach() {
     // The single-pass probes (formerly Grading.cpp's CVR_DETOUR_IF lines).
     crate::single_pass_probes::register(detour);
+    use crate::virtual_geometry::lod;
+    detour("[virtual-geometry] persistent transforms sub_1434EE170", lod::PERSISTENT_UPLOAD_RVA, lod::persistent_upload as *const (), lod::PERSISTENT_UPLOAD_ORIGINAL.as_ptr().cast(), None);
+    detour("[virtual-geometry] persistent transforms given sub_1434EE2C0", lod::PERSISTENT_GIVE_RVA, lod::persistent_give as *const (), lod::PERSISTENT_GIVE_ORIGINAL.as_ptr().cast(), None);
+    detour("[virtual-geometry] a view begins sub_14354D2B0", lod::VIEW_BEGINS_RVA, lod::view_begins as *const (), lod::VIEW_BEGINS_ORIGINAL.as_ptr().cast(), None);
+    detour("[virtual-geometry] a chunk's packets sub_14351FC60", lod::contract::REGISTER_CHUNK_RVA, lod::contract::register_chunk as *const (), lod::contract::REGISTER_CHUNK_ORIGINAL.as_ptr().cast(), None);
+    use crate::virtual_geometry::groups::early;
+    detour("[virtual-geometry] a chunk's packets are appended sub_14344B170", early::EMIT_RVA, early::emit as *const (), early::EMIT_ORIGINAL.as_ptr().cast(), None);
+    detour("[virtual-geometry] the frame's numbers are given up sub_1433E0D90", early::RESET_RVA, early::reset as *const (), early::RESET_ORIGINAL.as_ptr().cast(), None);
+    detour("[virtual-geometry] instance batch sub_1434EC880", lod::FLUSH_BATCH_RVA, lod::flush_batch as *const (), lod::FLUSH_BATCH_ORIGINAL.as_ptr().cast(), None);
+    detour("[virtual-geometry] single instances sub_1434ED6E0", lod::SINGLE_DRAWS_RVA, lod::single_draws as *const (), lod::SINGLE_DRAWS_ORIGINAL.as_ptr().cast(), None);
+    detour("[virtual-geometry] a proxy's LOD sub_14354C730", lod::PICK_LEVEL_RVA, lod::pick_level as *const (), lod::PICK_LEVEL_ORIGINAL.as_ptr().cast(), None);
     // The slots are the Rust hooks' own originals, written by the install pass.
     detour("[submit-chain] submission point sub_1438F0310", 0x38F_0310, submit::cvr_submit_point as *const (), addr_of_mut!(submit::cvr_submit_point_original).cast(), None);
     detour("[submit-chain] Present node sub_1433F26A0", 0x33F_26A0, submit::cvr_present_node as *const (), addr_of_mut!(submit::cvr_present_node_original).cast(), None);
@@ -221,6 +232,10 @@ pub extern "C" fn cvr_engine_detours_attach() {
     detour("[framegen-pace] game-thread sleep sub_1433E0990", 0x33E_0990, crate::swapchain::cvr_framegen_gt_sleep as *const (), addr_of_mut!(crate::swapchain::cvr_framegen_gt_sleep_original).cast(), None);
     detour("[gt-queues] game thread dequeue sub_143811B10", 0x381_1B10, gt::cvr_stereo_gt_dequeue as *const (), addr_of_mut!(gt::cvr_stereo_gt_dequeue_original).cast(), None);
     detour("[gt-queues] game thread counter wait sub_143810460", 0x381_0460, gt::cvr_stereo_world_tick_wait as *const (), addr_of_mut!(gt::cvr_stereo_world_tick_wait_original).cast(), None);
+    detour("[gt-queues] a job is over sub_14380FD20", 0x380_FD20, gt::cvr_stereo_job_over as *const (), addr_of_mut!(gt::cvr_stereo_job_over_original).cast(), None);
+    use crate::monitors;
+    detour("[monitors] the desktop's size sub_1433D4520", monitors::DESKTOP_RVA, monitors::desktop as *const (), monitors::DESKTOP_ORIGINAL.as_ptr().cast(), None);
+    detour("[monitors] a monitor's frequency sub_1438E30E0", monitors::FREQUENCY_RVA, monitors::frequency as *const (), monitors::FREQUENCY_ORIGINAL.as_ptr().cast(), None);
     detour("[loading] initial loading can finish sub_14326B5A0", 0x326_B5A0, cvr_seamless_can_finish as *const (), addr_of_mut!(cvr_seamless_can_finish_original).cast(), None);
     detour("[loading] initial loading can finish iface sub_14326B960", 0x326_B960, cvr_seamless_can_finish_iface as *const (), addr_of_mut!(cvr_seamless_can_finish_iface_original).cast(), None);
     detour("[loading] initial loading world loaded iface sub_14326B940", 0x326_B940, cvr_seamless_world_loaded_iface as *const (), addr_of_mut!(cvr_seamless_world_loaded_iface_original).cast(), None);
@@ -311,6 +326,10 @@ pub extern "C" fn cvr_engine_detours_attach() {
     detour("[cull] FineMaterialize sub_143607790", 0x360_7790, cull::cvr_cull_fine_materialize as *const (), staged[3].as_ptr().cast(), second);
     // 2.51 inlined MainCullTest (0xC651C4) & MainCullPrepare (0xC65218) into sub_143400430, and PrepareGather (0x4EE6BC) into sub_1434EEF50.
     detour("[cull] GatherCtxInit sub_143467B10 (LOD-thresh sweep)", 0x346_7B10, cull::cvr_cull_gather_ctx_init as *const (), culled[0].as_ptr().cast(), None);
+    {
+        use crate::occlusion_stability as occ;
+        detour("[cull] OcclusionTestAabb sub_1439634A0 (VR guard band)", occ::OCCLUSION_TEST_AABB_RVA, occ::cvr_occlusion_test_aabb as *const (), occ::cvr_occlusion_test_aabb_original.as_ptr().cast(), Some(occ::occlusion_test_aabb_wanted));
+    }
     detour("[cull] VisQueryPrepare sub_143606F40 (occlusion gate)", 0x360_6F40, cull::cvr_cull_visquery_prepare as *const (), culled[1].as_ptr().cast(), None);
     detour("[cull] QueryWork sub_14360E0A0", 0x360_E0A0, cull::cvr_cull_querywork as *const (), culled[2].as_ptr().cast(), second);
     detour("[cull] GraphContextReset sub_143539C50", 0x353_9C50, cull::cvr_cull_graph_context_reset as *const (), culled[3].as_ptr().cast(), second);

@@ -530,9 +530,29 @@ pub unsafe extern "C" fn cvr_roomscale_move(backend: *mut c_void, displacement: 
                 redirected[2] += tr.vel[2] * dt;
             }
         } else {
-            if let Some(push) = super::physhands::api::body_push().filter(|p| (p[0] + p[1]).is_finite()) {
-                redirected[0] += push[0] * dt;
-                redirected[1] += push[1] * dt;
+            // Blade Protocol solid blade wall joystick block + smooth wall body push (`climb_bridge.cpp:220-237`).
+            let mut bp_pushed = false;
+            if let Some((push_vel, block_normals, block_count)) =
+                super::physhands::bp_blade::read_body_push_world(super::gestures::now_ms())
+            {
+                let mut dx = redirected[0];
+                let mut dy = redirected[1];
+                for n in &block_normals[..block_count] {
+                    let into = dx * n[0] + dy * n[1];
+                    if into < 0.0 {
+                        dx -= n[0] * into;
+                        dy -= n[1] * into;
+                    }
+                }
+                redirected[0] = dx + push_vel[0] * dt;
+                redirected[1] = dy + push_vel[1] * dt;
+                bp_pushed = (push_vel[0] * push_vel[0] + push_vel[1] * push_vel[1]) > 1e-4;
+            }
+            if !bp_pushed {
+                if let Some(push) = super::physhands::api::body_push().filter(|p| (p[0] + p[1]).is_finite()) {
+                    redirected[0] += push[0] * dt;
+                    redirected[1] += push[1] * dt;
+                }
             }
             // ...and the hands that hold on pull it after them, up as well (body_pull: climbing onto a railing, up out of a
             // crouch); holding on, the hands carry the body: the game's own fall is left out
@@ -571,7 +591,7 @@ pub unsafe extern "C" fn cvr_roomscale_move(backend: *mut c_void, displacement: 
         }
         // What the controller did with the headset's part; the stick's and the swim redirect's are the rest.
         let accepted = if result_ok && head_leads {
-            accepted_displacement(v2(redirected[0], redirected[1]), step.world, v2(after.velocity[0] * dt, after.velocity[1] * dt))
+            accepted_displacement(v2(redirected[0], redirected[1]), step.world, v2(after.velocity[0] * effective_dt, after.velocity[1] * effective_dt))
         } else {
             step.world
         };

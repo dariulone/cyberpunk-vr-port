@@ -292,6 +292,13 @@ pub static CyberpunkVR_StereoLightMergePatchBuilt: AtomicU32 = AtomicU32::new(0)
 pub static CyberpunkVR_StereoLightMergePatchFailed: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 pub static CyberpunkVR_StereoLightMergePatchBinds: AtomicU64 = AtomicU64::new(0);
+/// Skip the redundant right-eye ExecuteIndirect in RenderLightBuffers on CPU while a LIGHT_MERGE twin is bound
+/// (1 = on, 0 = off for live A/B).
+#[no_mangle]
+pub static CyberpunkVR_StereoLightMergeSkipRight: AtomicU32 = AtomicU32::new(1);
+/// Count of redundant right-eye ExecuteIndirect dispatches skipped on CPU in RenderLightBuffers.
+#[no_mangle]
+pub static CyberpunkVR_DebugLightMergeSkipped: AtomicU64 = AtomicU64::new(0);
 /// Group 17 (stereo_ambient_eye\, tools/asym_tests/stereo_ssr_merge_shaders.py --ambient-eye-out): 2.5 engine stereo
 /// only. The deferred ambient pass's SSR-composite permutations with their eye's view direction but without the
 /// stereo_merge twin's cross-eye SSR merge -- an ALTERNATE of that twin, bound instead of it while no SSR pass ran in

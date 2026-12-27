@@ -200,28 +200,13 @@ float4 PSMain(VSOut input) : SV_Target {
 
     // _1531 and _2347: the scanline flicker. Its mean is about 0.66 and it gates the glow, so
     // holding it at 1 is not neutral -- it makes the halo half again too strong.
-    float t   = frameConst[0].x;
-    float k   = t * 0.005;
-    float st  = sin(t);
-    float x1  = saturate(d.x) + 1.0;
-    float yy  = (saturate(d.y) + 1.0) - k;
-    float cy  = saturate(abs(cos(yy * 650.0)));
-    float f   = saturate(((st * 0.2 + 0.54)
-              + (saturate(abs(cos((x1 + k) * 550.0))) + saturate(abs(cos((x1 - k) * 250.0)))) * 0.18)
-              * (cy * 0.4 + 0.6));
-    f = lerp(1.0, f, flicker);
-    float s2   = st * 0.01;
-    float scan = (saturate((cos((s2 + d.y) * 1700.0) + 1.0) * 0.75) * 0.0085 + 0.0015)
-               * ((s2 + 0.54 + st * 0.1)
-                  + (saturate(abs(cos((x1 + k) * 350.0))) + saturate(abs(cos((x1 - k) * 350.0)))) * 0.18)
-               + 0.99;
-    scan = lerp(1.0, scan, flicker);
+    bool wantGlow = (kGlow > 0.0) && (kW1 != 0.0 || kW2 != 0.0 || kW4 != 0.0);
+    bool wantShadow = kShadowS > 0.0;
+    bool wantHalo = kBloomG > 0.0;
 
-    // GIVE THE HUD A DISTANCE. Applied here, AFTER the flicker and scanline terms are derived
-    // from the unshifted d: those are a screen-space pattern the engine lays over both eyes
-    // alike, so moving them would only make the two eyes disagree pixel by pixel. Only what is
-    // sampled OUT of the HUD surface moves.
-    // su (the shadow tap) is derived from d further down, so it follows without a second shift.
+    // GIVE THE HUD A DISTANCE. Applied here, AFTER the flicker and scanline coordinates are saved
+    // in d0: those are a screen-space pattern the engine lays over both eyes alike.
+    float2 d0 = d;
     d.x += hudShiftU;
 
     // Chromatic aberration: R, G and B come from three different taps.
@@ -230,35 +215,64 @@ float4 PSMain(VSOut input) : SV_Target {
     float4 B = g_hud.SampleLevel(g_linear, d,      0.0);
     float4 C = g_hud.SampleLevel(g_linear, d - ao, 0.0);
 
-    float4 G1 = g_hud.SampleLevel(g_linear, d + kOff1 * c2, 1.0);
-    float4 G2 = g_hud.SampleLevel(g_linear, d + kOff2 * c2, 2.0);
-    float4 G4 = g_hud.SampleLevel(g_linear, d + kOff4 * c2, 4.0);
-
     float cover = 1.0 - (A.w + B.w + C.w) * 0.3333333333;   // _2175
-    float3 glow = saturate(f * (kW2 * G2.rgb + kW1 * G1.rgb + kW4 * G4.rgb)) * cover;
-    float3 hud  = float3(A.x, B.y, C.z) * hudGain * scan;
 
+    // Fast path for empty transparent HUD canvas texels when glow/halo are disabled (~90% of pixels).
+    float sh = 1.0;
+    if (wantShadow) {
+        float2 su = d - kShadow;
+        float aSharp = g_hud.SampleLevel(g_linear, su, 0.0).w;
+        float aBlur  = g_hudBlur.SampleLevel(g_linear, su, max(kShadowM - 1.0, 0.0)).w;
+        float aMix   = lerp(aSharp, aBlur, saturate(kShadowM));
+        if (aMix > 0.0) {
+            sh = 1.0 - kShadowS * saturate(pow(saturate(aMix), 0.82));
+        }
+    }
+    if (layerOnly > 0.5 && !wantGlow && !wantHalo && max(A.x, max(B.y, C.z)) <= 0.0 && cover >= 1.0) {
+        float transmission = saturate(sh);
+        return float4(0.0, 0.0, 0.0, 1.0 - transmission);
+    }
+
+    float t  = frameConst[0].x;
+    float k  = t * 0.005;
+    float st = sin(t);
+    float x1 = saturate(d0.x) + 1.0;
+    float s2 = st * 0.01;
+    float scan = (saturate((cos((s2 + d0.y) * 1700.0) + 1.0) * 0.75) * 0.0085 + 0.0015)
+               * ((s2 + 0.54 + st * 0.1)
+                  + (saturate(abs(cos((x1 + k) * 350.0))) + saturate(abs(cos((x1 - k) * 350.0)))) * 0.18)
+               + 0.99;
+    scan = lerp(1.0, scan, flicker);
+
+    float3 hud  = float3(A.x, B.y, C.z) * hudGain * scan;
     // _1472: the frame exposure every HUD term is scaled by.
     float expo = (kVideo * (asfloat(g_expo.Load(24)) - 1.0)) + 1.0;
 
-    // _2318: the shadow the HUD casts, mixing its own alpha with the pyramid's.
-    float2 su = d - kShadow;
-    float aSharp = g_hud.SampleLevel(g_linear, su, 0.0).w;
-    float aBlur  = g_hudBlur.SampleLevel(g_linear, su, max(kShadowM - 1.0, 0.0)).w;
-    float aMix   = lerp(aSharp, aBlur, saturate(kShadowM));
-    float sh = 1.0 - kShadowS * saturate(pow(saturate(aMix), 0.82));
-
     // Scene is loaded undistorted, exactly as the engine does (_8.Load at the raw pixel).
     float3 scene = layerOnly > 0.5 ? float3(0,0,0) : g_scene.SampleLevel(g_linear, uv, 0.0).rgb;
-    glow *= 1.0 - dot(scene, float3(0.2126, 0.7152, 0.0722)) * 0.7;   // _2263
 
-    float hudL  = dot(hud,  float3(0.2126, 0.7152, 0.0722));
-    float glowL = dot(glow, float3(0.2126, 0.7152, 0.0722));
-    hud  = (hud  - hudL)  * kSat + hudL;
-    glow = (glow - glowL) * kSat + glowL;
+    float3 glow = float3(0.0, 0.0, 0.0);
+    if (wantGlow) {
+        float yy = (saturate(d0.y) + 1.0) - k;
+        float cy = saturate(abs(cos(yy * 650.0)));
+        float f  = saturate(((st * 0.2 + 0.54)
+                  + (saturate(abs(cos((x1 + k) * 550.0))) + saturate(abs(cos((x1 - k) * 250.0)))) * 0.18)
+                  * (cy * 0.4 + 0.6));
+        f = lerp(1.0, f, flicker);
+        float4 G1 = g_hud.SampleLevel(g_linear, d + kOff1 * c2, 1.0);
+        float4 G2 = g_hud.SampleLevel(g_linear, d + kOff2 * c2, 2.0);
+        float4 G4 = g_hud.SampleLevel(g_linear, d + kOff4 * c2, 4.0);
+        glow = saturate(f * (kW2 * G2.rgb + kW1 * G1.rgb + kW4 * G4.rgb)) * cover;
+        glow *= 1.0 - dot(scene, float3(0.2126, 0.7152, 0.0722)) * 0.7;   // _2263
+        float glowL = dot(glow, float3(0.2126, 0.7152, 0.0722));
+        glow = (glow - glowL) * kSat + glowL;
+    }
+
+    float hudL = dot(hud, float3(0.2126, 0.7152, 0.0722));
+    hud = (hud - hudL) * kSat + hudL;
 
     // _2381 * _2379: the wide HUD halo, added outside the coverage/shadow attenuation.
-    float3 halo = g_hudBlur.SampleLevel(g_linear, d, kBloomL).rgb * (kBloomG * expo);
+    float3 halo = wantHalo ? g_hudBlur.SampleLevel(g_linear, d, kBloomL).rgb * (kBloomG * expo) : float3(0.0, 0.0, 0.0);
 
     hud *= expo;
     if(layerOnly > 0.5) {

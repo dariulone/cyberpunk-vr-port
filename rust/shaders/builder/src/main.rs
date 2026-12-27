@@ -272,17 +272,17 @@ const SHADERS: &[Shader] = &[
     Shader {
         entry: "world_markers::sprite_stereo_main",
         out: "world_marker_sprite_stereo_vs",
-        bindings: &[(1, Reg::B(1)), (5, Reg::B(5)), (7, Reg::B(7))],
+        bindings: &[(0, Reg::B(0)), (1, Reg::B(1)), (5, Reg::B(5)), (7, Reg::B(7))],
     },
     Shader {
         entry: "world_markers::text_stereo_main",
         out: "world_marker_text_stereo_vs",
-        bindings: &[(1, Reg::B(1)), (5, Reg::B(5)), (7, Reg::B(7))],
+        bindings: &[(0, Reg::B(0)), (1, Reg::B(1)), (5, Reg::B(5)), (7, Reg::B(7))],
     },
     Shader {
         entry: "world_markers::sprite_stereo_z_main",
         out: "world_marker_sprite_stereo_z_vs",
-        bindings: &[(1, Reg::B(1)), (5, Reg::B(5)), (7, Reg::B(7))],
+        bindings: &[(0, Reg::B(0)), (1, Reg::B(1)), (5, Reg::B(5)), (7, Reg::B(7))],
     },
     Shader {
         entry: "world_markers::sprite_stereo_one_main",
@@ -1246,6 +1246,72 @@ fn main() {
             println!("[dxil] {}.dxil {profile} {} bytes, bindings {:?}", shader.out, bytes.len(), expected);
         }
     }
+
+    // 5. Virtual Geometry HLSL SM 6.5 / 6.6 shaders (Compute, Mesh, Amplification, Visibility Buffer HW+SW)
+    // Compiled directly with DXC (validated & signed DXIL) because rust-gpu/naga do not target ms_6_5/as_6_5/SM 6.6 uint64_t atomics.
+    const HLSL_VG_SHADERS: &[(&str, &str, &str, &str)] = &[
+        ("vg_hiz_reduce.hlsl",       "hiz_copy_mip0",            "cs_6_6", "vg_hiz_copy_mip0_cs"),
+        ("vg_hiz_reduce.hlsl",       "hiz_reduce_mip",           "cs_6_6", "vg_hiz_reduce_mip_cs"),
+        ("vg_dag_lod_cut.hlsl",      "dag_eval_level",           "cs_6_6", "vg_dag_eval_level_cs"),
+        ("vg_bvh_traverse.hlsl",     "bvh_traverse_instances",   "cs_6_6", "vg_bvh_traverse_cs"),
+        ("vg_scene_vis.hlsl",        "scene_vis_and_cmdgen",     "cs_6_6", "vg_scene_vis_cs"),
+        ("vg_global_scene.hlsl",     "global_dag_eval",          "cs_6_6", "vg_global_dag_eval_cs"),
+        ("vg_global_scene.hlsl",     "global_cull_and_scatter",  "cs_6_6", "vg_global_cull_scatter_cs"),
+        ("vg_global_scene.hlsl",     "global_publish_args",      "cs_6_6", "vg_global_publish_args_cs"),
+        ("vg_depth_only.hlsl",       "vs_depth_only",            "vs_6_6", "vg_depth_only_vs"),
+        ("vg_abi_verify.hlsl",       "abi_verify_structs",       "cs_6_6", "vg_abi_verify_cs"),
+        ("vg_replay_compare.hlsl",   "replay_compare",           "cs_6_6", "vg_replay_compare_cs"),
+        ("vg_cull_and_compact.hlsl", "cull_clusters",            "cs_6_6", "vg_cull_clusters_cs"),
+        ("vg_cull_and_compact.hlsl", "scatter_compact_ib",       "cs_6_6", "vg_scatter_compact_ib_cs"),
+        ("vg_cull_and_compact.hlsl", "publish_indirect_args",    "cs_6_6", "vg_publish_indirect_args_cs"),
+        ("vg_indexed_gbuffer.hlsl",  "vs_gbuffer",               "vs_6_5", "vg_indexed_gbuffer_vs"),
+        ("vg_indexed_gbuffer.hlsl",  "ps_gbuffer",               "ps_6_5", "vg_indexed_gbuffer_ps"),
+        ("vg_mesh_shader.hlsl",      "amp_main",                 "as_6_5", "vg_amp_as"),
+        ("vg_mesh_shader.hlsl",      "mesh_main",                "ms_6_5", "vg_mesh_ms"),
+        ("vg_mesh_shader.hlsl",      "mesh_from_amp",            "ms_6_5", "vg_mesh_from_amp_ms"),
+        ("vg_mesh_shader.hlsl",      "ps_gbuffer",               "ps_6_5", "vg_mesh_gbuffer_ps"),
+        ("vg_visbuffer_hw.hlsl",     "vs_visbuffer",             "vs_6_6", "vg_visbuffer_hw_vs"),
+        ("vg_visbuffer_hw.hlsl",     "ps_visbuffer",             "ps_6_6", "vg_visbuffer_hw_ps"),
+        ("vg_visbuffer_sw.hlsl",     "sw_raster_micro_tris",     "cs_6_6", "vg_visbuffer_sw_cs"),
+        ("vg_material_resolve.hlsl", "classify_material_pixels", "cs_6_6", "vg_mat_classify_cs"),
+        ("vg_material_resolve.hlsl", "build_material_dispatch",  "cs_6_6", "vg_mat_dispatch_cs"),
+        ("vg_material_resolve.hlsl", "resolve_gbuffer_full",     "cs_6_6", "vg_mat_resolve_full_cs"),
+        ("vg_material_resolve.hlsl", "resolve_gbuffer_binned",   "cs_6_6", "vg_mat_resolve_binned_cs"),
+    ];
+    let hlsl_dir = shaders_root.join("hlsl");
+    for &(file, entry, profile, out) in HLSL_VG_SHADERS {
+        let src = hlsl_dir.join(file);
+        let binary = out_dir.join(format!("{out}.dxil"));
+        let listing = work.join(format!("{out}.lst"));
+        let o = Command::new(&dxc)
+            .args(["-T", profile, "-E", entry, "-HV", "2021", "-O3", "-WX", "-I"])
+            .arg(&hlsl_dir)
+            .arg("-Fo")
+            .arg(&binary)
+            .arg("-Fc")
+            .arg(&listing)
+            .arg(&src)
+            .output()
+            .expect("dxc could not be started for HLSL VG shader");
+        if !o.status.success() {
+            panic!("{file}:{entry}: DXC failed:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        }
+        let declared = listed_bindings(&std::fs::read_to_string(&listing).unwrap());
+        let bytes = std::fs::read(&binary).unwrap();
+        if bytes.get(..4) != Some(b"DXBC") || bytes.get(4..20).is_some_and(|d| d.iter().all(|&b| b == 0)) {
+            panic!("{out}: the DXIL container is not signed (no validator digest)");
+        }
+        writeln!(manifest, "{out}.dxil  {profile}  {} bytes  hlsl::{file}::{entry}  {declared:?}", bytes.len()).unwrap();
+        if check {
+            let mine = committed.join(format!("{out}.dxil"));
+            let same = std::fs::read(&mine).is_ok_and(|c| c == bytes);
+            println!("[check] {out}.dxil {}", if same { "the same" } else { "DIFFERS from the committed file" });
+            failures += usize::from(!same);
+        } else {
+            println!("[dxil] {out}.dxil {profile} {} bytes, bindings {declared:?}", bytes.len());
+        }
+    }
+
     if check {
         let same = std::fs::read_to_string(committed.join("MANIFEST.txt")).is_ok_and(|m| m == manifest);
         println!("[check] MANIFEST.txt {}", if same { "the same" } else { "DIFFERS" });

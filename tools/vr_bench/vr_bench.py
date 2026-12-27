@@ -84,9 +84,10 @@ SYMBOLS = ['CyberpunkVR_FrameRingCount', 'CyberpunkVR_FrameRingCpu', 'CyberpunkV
            'CyberpunkVR_GpuTimelineCalib', 'CyberpunkVR_GpuTimelineRecords', 'CyberpunkVR_ShaderCensus',
            'CyberpunkVR_ShaderCensusLog', 'CyberpunkVR_ShaderCensusRecording', 'CyberpunkVR_NodeTimeline',
            'CyberpunkVR_NodeTimelineRing', 'CyberpunkVR_NodeTimelineCursor',
-           # the frame profiler, engine single pass, and foveation reports (wildcards find none on older builds, no error)
+           # the frame profiler, engine single pass, foveation, and virtual geometry reports
            'CyberpunkVR_FrameProfile*', 'CyberpunkVR_EngineSinglePass*',
-           'CyberpunkVR_FoveatedReport*', 'CyberpunkVR_RateFoveationCounts*']
+           'CyberpunkVR_FoveatedReport*', 'CyberpunkVR_RateFoveationCounts*',
+           'CyberpunkVR_VirtualGeometry*']
 # cvr-render frame_profiler.rs FrameRecord: present QPC, interval, render CPU, render span, nodes, game, GPU (us),
 # engine single pass chunks once / twice
 PROFILE_RECORD, PROFILE_RING = struct.Struct('<qIIIIIIII'), 4096
@@ -111,6 +112,15 @@ class Game:
         self.h = self.k.OpenProcess(0x0008 | 0x0010 | 0x0020 | 0x1000, False, pid)
         if not self.h:
             raise c.WinError(c.get_last_error())
+        self._saved_frame_profile = None
+        if 'CyberpunkVR_FrameProfile' in self.symbols:
+            try:
+                prev = self.u32('CyberpunkVR_FrameProfile')
+                if prev == 0:
+                    self.set32('CyberpunkVR_FrameProfile', 1)
+                    self._saved_frame_profile = 0
+            except OSError:
+                pass
 
     def addr(self, name):
         return int(self.symbols[name], 16)
@@ -203,6 +213,12 @@ class Game:
 
     def close(self):
         if self.h:
+            if self._saved_frame_profile is not None and 'CyberpunkVR_FrameProfile' in self.symbols:
+                try:
+                    self.set32('CyberpunkVR_FrameProfile', self._saved_frame_profile)
+                except OSError:
+                    pass
+                self._saved_frame_profile = None
             self.k.CloseHandle(self.h)
             self.h = None
 
@@ -1229,7 +1245,8 @@ def run(args):
     for t in traj:
         if t not in trajectories.TRAJECTORIES:
             raise SystemExit(f'unknown trajectory {t}')
-    meta = dict(label=args.label, stamp=stamp, save=args.save, dll=sha(DLL), simulator=sha(SIM_DLL),
+    meta = dict(label=args.label, stamp=stamp, save=args.save, dll=sha(DLL), dllPath=str(DLL.resolve()),
+                exe=sha(EXE), simulator=sha(SIM_DLL), simulatorPath=str(SIM_DLL.resolve()),
                 ini=ini_values({'xr_engine_stereo', 'xr_afw', 'xr_osr', 'xr_framegen', 'xr_foveated_dlss',
                                 'xr_foveated_fsr', 'xr_eye_tracked_foveation', 'xr_vrs', 'xr_hidden_area',
                                 'xr_fps_cap', 'xr_depth_submit'}),
@@ -1246,16 +1263,28 @@ def run(args):
     settings_original = apply_settings(args.setting)
     try:
         if args.census:
+            CENSUS_MARKER.parent.mkdir(parents=True, exist_ok=True)
             CENSUS_MARKER.write_text('vr_bench census\n', encoding='ascii')
         if args.pairs:
+            PAIR_MARKER.parent.mkdir(parents=True, exist_ok=True)
             PAIR_MARKER.write_text('vr_bench pairs\n', encoding='ascii')
-        launch_args = ['--timeout', '300'] + (['--save', args.save] if args.save else [])
+        launch_args = ['--timeout', '300', '--simulator', str(SIM_DLL.resolve())] + (['--save', args.save] if args.save else [])
         live('launch', state, *launch_args, timeout=420)
         launched = True
         launch_state = json.loads(state.read_text(encoding='utf-8'))
         if launch_state.get('startup', {}).get('awaitingContinue'):
             live('continue', state, '--timeout', '90', timeout=150)
         pid = json.loads(state.read_text(encoding='utf-8'))['pid']
+        from live_symbols import loaded_module
+        loaded_sim = loaded_module(pid, 'openxr_simulator.dll')
+        if not loaded_sim:
+            raise RuntimeError('openxr_simulator.dll is not loaded in the launched game process')
+        loaded_sim_path = Path(loaded_sim).resolve()
+        loaded_sim_sha = sha(loaded_sim_path)
+        meta['simulatorLoadedPath'] = str(loaded_sim_path)
+        meta['simulatorLoadedSha256'] = loaded_sim_sha
+        if loaded_sim_sha != meta['simulator']:
+            raise RuntimeError(f'loaded simulator mismatch: expected {SIM_DLL.resolve()} ({meta["simulator"][:12]}), got {loaded_sim_path} ({loaded_sim_sha[:12]})')
         game = Game(pid)
         if args.diagnostics:   # the frame report (repeat rate) needs it; it also turns on per-draw diagnostics
             game.set32('CyberpunkVR_RuntimeDiagnostics', 1)
@@ -1604,8 +1633,9 @@ def ab(args):
     out.mkdir(parents=True, exist_ok=True)
     state = out / 'launch-state.json'
     labels = [args.labels[i] if args.labels and i < len(args.labels) else f'v{i}' for i in range(len(variants))]
-    result = dict(meta=dict(label=args.label, stamp=stamp, save=args.save, dll=sha(DLL), variants=variants,
-                            labels=labels, traj=args.traj, reps=args.reps, note=args.note), rows=[])
+    result = dict(meta=dict(label=args.label, stamp=stamp, save=args.save, dll=sha(DLL), dllPath=str(DLL.resolve()),
+                            exe=sha(EXE), simulator=sha(SIM_DLL), simulatorPath=str(SIM_DLL.resolve()),
+                            variants=variants, labels=labels, traj=args.traj, reps=args.reps, note=args.note), rows=[])
     if args.telegram:
         telegram.send(f'vr_bench A/B "{args.label}": ' + ' vs '.join(f'{l}: {v}' for l, v in zip(labels, variants)))
     game = None
@@ -1615,12 +1645,23 @@ def ab(args):
     settings_original = apply_settings(args.setting)
     try:
         if args.pairs:
+            PAIR_MARKER.parent.mkdir(parents=True, exist_ok=True)
             PAIR_MARKER.write_text('vr_bench pairs\n', encoding='ascii')
-        live('launch', state, '--timeout', '300', *(['--save', args.save] if args.save else []), timeout=420)
+        live('launch', state, '--timeout', '300', '--simulator', str(SIM_DLL.resolve()), *(['--save', args.save] if args.save else []), timeout=420)
         launched = True
         if json.loads(state.read_text(encoding='utf-8')).get('startup', {}).get('awaitingContinue'):
             live('continue', state, '--timeout', '90', timeout=150)
         pid = json.loads(state.read_text(encoding='utf-8'))['pid']
+        from live_symbols import loaded_module
+        loaded_sim = loaded_module(pid, 'openxr_simulator.dll')
+        if not loaded_sim:
+            raise RuntimeError('openxr_simulator.dll is not loaded in the launched game process')
+        loaded_sim_path = Path(loaded_sim).resolve()
+        loaded_sim_sha = sha(loaded_sim_path)
+        result['meta']['simulatorLoadedPath'] = str(loaded_sim_path)
+        result['meta']['simulatorLoadedSha256'] = loaded_sim_sha
+        if loaded_sim_sha != result['meta']['simulator']:
+            raise RuntimeError(f'loaded simulator mismatch: expected {SIM_DLL.resolve()} ({result["meta"]["simulator"][:12]}), got {loaded_sim_path} ({loaded_sim_sha[:12]})')
         global SYMBOLS
         primes = parse_variant(args.prime) if args.prime else {}
         counter_names = [counter_symbol(n)[0] for n in args.counters]

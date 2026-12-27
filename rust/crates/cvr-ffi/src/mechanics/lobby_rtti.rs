@@ -318,6 +318,28 @@ pub(super) fn static_call(class: &str, name: &str, args: &[A]) -> Option<Owned> 
     let f = resolve_static(class, name, args)?;
     run(core::ptr::null_mut(), f, args, &mut [])
 }
+pub(super) fn static_call_outs(
+    class: &str,
+    name: &str,
+    args: &[A],
+    n_out: usize,
+) -> Option<(Option<Owned>, Vec<Owned>)> {
+    breadcrumb(|| format!("{class}.{name}/{}", args.len() + n_out));
+    let mut padded = Vec::with_capacity(args.len() + n_out);
+    padded.extend_from_slice(args);
+    for _ in 0..n_out {
+        padded.push(A::D);
+    }
+    let f = resolve_static(class, name, &padded)?;
+    let mut outs: Vec<Owned> = Vec::new();
+    for i in args.len()..args.len() + n_out {
+        // SAFETY: the function's own parameter types.
+        let ty: &'static IType = unsafe { &*(**f.params.as_slice().get(i)?).ty };
+        outs.push(Owned::of_type(ty)?);
+    }
+    let r = run(core::ptr::null_mut(), f, args, &mut outs);
+    Some((r, outs))
+}
 /// An input listener's argument (ListenerAction, ListenerActionConsumer): native STRUCTS passed in place, so an
 /// OnAction's argument `i` is its storage -- read as a handle it is no object (null from a hooked game function, a
 /// reference count taken at one of the struct's words in a function the port defines).

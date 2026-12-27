@@ -11,6 +11,8 @@
 //!   equip <record>            give the item and ask the equipment system to equip it (cyberware into its area)
 //!   car | mount | unmount     an Archer spawned beside the player; the player put in its driver's seat; out again
 //!   teleport <x> <y> <z> [yaw] the player put there (facing yaw degrees, 0 = +Y)
+//!   freeze <1|0>              the world stands still (its time, not the player's view), or goes on
+//!   clock <hour> [minute]     the time of day in the game
 //!   screen <class> [n]        before the n-th nearest loaded world screen whose owner is a <class> (Computer ...),
 //!                             facing it (dev_devices.rs)
 //!   roof [x y]                an open City Center roof; with a point, the highest flat roof round it
@@ -302,7 +304,7 @@ fn help_text() -> String {
         "  npc <record> [dist] | npc hostile | npc clear",
         "  vrperks [status|perf|perf reset|enable 0|1|grant_all|finisher force on/off/exec/sling/pounce|bolt ...|cover ...|quake ...]",
         "  perk <NewPerkEnum> [level] | xp [Proficiency] [amount] | levelup [Proficiency] [level]",
-        "  car [sport|porsche|standard|heavy|truck|<Vehicle.*>] | bike | mount | unmount | steer",
+        "  car [sport|porsche|standard|heavy|truck|<Vehicle.*>] | bike | mount | unmount | traffic [status] | freeze <1|0> | steer",
         "  shard [long|real|crypted|status|scroll <dy>|close] | menu [inventory|character|map|settings] | lobby <row>",
         "  vendor <name> | trade | screen <class> [n] | activator <1|0> | hub <1|0>",
         "  gun [throw|catch|mode] | holsters [drawn] | magwell [state|base|drop|oldpush]",
@@ -347,9 +349,30 @@ fn run(line: &str) -> (String, bool) {
             super::reload_probe::dev_weapon(rest);
             (format!("weapon '{rest}': giving"), false)
         }
-        "car" | "bike" | "mount" | "unmount" => {
+        "car" | "bike" | "mount" | "unmount" | "traffic" => {
             let said = super::car_hands_probe::dev(cmd, rest);
             (format!("{cmd}: {said}"), false)
+        }
+        "freeze" => {
+            // the world stands still, the camera does not: the same picture can be taken with two settings
+            use super::lobby_rtti::{self as rt, A};
+            let ts = super::game_system("GetTimeSystem");
+            let name = || A::Name(super::menu_rt::cname("CvrDevFreeze"));
+            let on = rest != "0";
+            if on {
+                rt::call(&ts, "SetTimeDilation", &[name(), A::N(0.0)]);
+            } else {
+                rt::call(&ts, "UnsetTimeDilation", &[name(), A::Name(0)]);
+            }
+            (format!("freeze: {}", if on { "the world stands" } else { "it goes on" }), ts.is_null())
+        }
+        "clock" => {
+            use super::lobby_rtti::{self as rt, A};
+            let v: Vec<f64> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            let (hour, minute) = (v.first().copied().unwrap_or(12.0), v.get(1).copied().unwrap_or(0.0));
+            let ts = super::game_system("GetTimeSystem");
+            rt::call(&ts, "SetGameTimeByHMS", &[A::N(hour), A::N(minute), A::N(0.0)]);
+            (format!("clock: {hour}:{minute:02}"), ts.is_null())
         }
         "steer" => (format!("steer: {}", super::driving::dev_status()), false),
         "shard" => (format!("shard: {}", super::menu_shard::dev(rest)), false),
@@ -1046,7 +1069,7 @@ const COMMAND_DOCS: &[CmdDoc] = &[
     CmdDoc { template: "vrperks enable 1", desc: "Enable/disable VR Perks (1/0) for ABBA profiling", run_immediately: false },
     CmdDoc { template: "perk Reflexes_Right_Milestone_3 3", desc: "Force-buy a specific NewPerk to level", run_immediately: false },
     CmdDoc { template: "xp StreetCred 10000", desc: "Grant proficiency XP (StreetCred, Level, ...)", run_immediately: false },
-    CmdDoc { template: "car", desc: "Spawn car beside player ('car sport|porsche|standard|heavy|truck|<Vehicle.*>', 'mount', 'unmount')", run_immediately: true },
+    CmdDoc { template: "car", desc: "Spawn car beside player ('car sport|porsche|standard|heavy|truck|<Vehicle.*>', 'mount', 'unmount', 'traffic [status]')", run_immediately: true },
     CmdDoc { template: "steer", desc: "Inspect mounted vehicle steer class & live WheelRoadDebug", run_immediately: true },
     CmdDoc { template: "shard long", desc: "Test 3D VR Shard Reader ('shard long|real|crypted|status|scroll <dy>|close')", run_immediately: true },
     CmdDoc { template: "menu character", desc: "Open VR menu section (inventory, character, map, settings)", run_immediately: false },

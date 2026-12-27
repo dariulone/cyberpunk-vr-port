@@ -212,6 +212,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
         drop_step(sc, step_dt);
         test_stack_step(sc, &origin, step_dt);
         super::blade::step_blade_joint(sc, &origin, dt, false, super::heldbody::holding_mask());
+        super::bp_blade::before_simulate(sc, &origin, dt);
         charge(&BEFORE_US, &BEFORE_MOST_US, t0);
         return;
     }
@@ -517,8 +518,14 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
         WORLD_WAS[side] = on_world[side];
         let two_hand = two_hand_active();
         let blade_trav = crate::vrik::roomscale_move::blade_traversal_active();
-        let script_owned = super::body::placed_by_script(side) || super::body::holster_grip_active(side) || blade_trav;
-        let climb_blocked = two_hand || script_owned || super::body::holster_near(side);
+        static mut BLADE_TRAV_LAST: u64 = 0;
+        if blade_trav {
+            BLADE_TRAV_LAST = tick;
+        }
+        let blade_trav_grace = blade_trav || (BLADE_TRAV_LAST != 0 && tick.wrapping_sub(BLADE_TRAV_LAST) < 120);
+        let blade_armed = super::bp_blade::is_active_side(side);
+        let script_owned = super::body::placed_by_script(side) || super::body::holster_grip_active(side) || blade_trav_grace;
+        let climb_blocked = two_hand || script_owned || blade_armed || super::body::holster_near(side);
         let press_fresh = !climb_blocked && grip && !grip_spent[side] && tick.wrapping_sub(GRIP_PRESS_AT[side]) < 600;
         let caught = !climb_blocked && grip && !grip_spent[side] && !weapon_equipped() && on_world[side] && CATCHABLE[side] && tick - WORLD_FROM[side] < 150 && GRIP_PRESS_AT[side] + 150 < WORLD_FROM[side];
         let body_now = global_pose(actor[side]);
@@ -883,6 +890,7 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
     }
     let allowed = fresh && !scanner_reset && tick >= PUT_UNTIL && weapon_equipped() && !core::ptr::read_volatile(&raw const g_isInVehicle) && super::census::menu_mode() == 0 && cvr_input::scanner::SCANNER_HAND_PHYSICS.accepts(scanner_epoch);
     super::blade::step_blade_joint(sc, &origin, dt, allowed, holding);
+    super::bp_blade::before_simulate(sc, &origin, dt);
     OFF_PARKED = hands_off && !grasp_given[0] && !grasp_given[1];
     charge(&BEFORE_US, &BEFORE_MOST_US, t0);
 }
@@ -1110,6 +1118,7 @@ pub unsafe fn after_fetch(sc: P) {
         let world = px::world_scene(&mut o);
         if world != scene {
             super::blade::release_blade_joint();
+            super::bp_blade::on_scene_change(world);
             if !scene.is_null() {
                 cvr_host::vlog!("[physhands] the world scene changed ({:p} -> {:p}): the hands start again\n", scene, world);
             }
@@ -1147,6 +1156,7 @@ pub unsafe fn after_fetch(sc: P) {
         }
     }
     let Some(origin) = super::scene_origin_of(sc) else { return };
+    super::bp_blade::after_fetch(sc);
     super::hold::publish_held_wrists(now, &origin, &contact);
     // Hand physics off: after one full pass (which clears the near list) the census, steps and slices wait.
     let hands_off = settings::current().enabled == 0 || lc!(xrHandPhysics) == 0 || lc!(xrHandCollision) == 0;

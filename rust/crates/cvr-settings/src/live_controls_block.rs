@@ -168,8 +168,60 @@ pub struct LiveControls {
     pub xrMeleePierce: i32,
     /// Drop-lodging mode — opening grip while deeply impaled leaves knives/swords lodged in enemies (0 = off)
     pub xrMeleePierceDrop: i32,
+    // Blade Protocol VR 0.9.33 native Rust settings (Rust only, 2026-12-27)
+    pub bpEnabled: i32,
+    pub bpPhysx: i32,
+    pub bpWallStop: i32,
+    pub bpHybrid: i32,
+    pub bpDynamicBlades: i32,
+    pub bpBladeAmplitude: i32,
+    pub bpBladeResponse: i32,
+    pub bpOpenSensitivity: i32,
+    pub bpCloseSensitivity: i32,
+    pub bpClimb: i32,
+    pub bpClimbSlideSpeed: i32,
+    pub bpClimbBackflip: i32,
+    pub bpAirDive: i32,
+    pub bpChargedLeap: i32,
+    pub bpParry: i32,
+    pub bpParryStamina: i32,
+    pub bpBulletDeflect: i32,
+    pub bpBulletAimMode: i32,
+    pub bpBulletRequirePerk: i32,
+    pub bpSurfaceScratch: i32,
+    pub bpHeat: i32,
+    pub bpBlood: i32,
+    pub bpCorpseDismember: i32,
+    pub bpFinisherResistance: i32,
+    pub bpDropKatana: i32,
+    /// The VR shard reader's place (menu_shard.rs) — 0 = follows lazily (default), 1 = always facing, 2 = stays put
+    pub xrShardPlace: i32,
+    /// Degrees the head turns away before the lazily following shard reader turns (25)
+    pub xrShardFollowAngle: f32,
+    /// The shard reader's distance before the eyes, metres (0.50)
+    pub xrShardDistance: f32,
+    /// The shard reader's height below the eyes, metres (0.18)
+    pub xrShardDrop: f32,
+    /// The shard reader's text size, canvas px (34)
+    pub xrShardTextSize: i32,
+    /// A fast sideways fingertip swipe flings the shard reader away to close it (1 = on by default)
+    pub xrShardFling: i32,
+    /// The sideways fingertip speed that flings the shard reader, m/s (1.2)
+    pub xrShardFlingSpeed: f32,
+    /// The sideways travel since the press that a fling needs, metres (0.07)
+    pub xrShardFlingDistance: f32,
+    /// The neck slot a held data shard is read at (shard_hold.rs) — 0 = under the left ear (default), 1 = right, 2 = either
+    pub xrShardNeckSide: i32,
+    /// A buzz guides the hand holding a shard to the neck slot (1 = on by default)
+    pub xrShardGuide: i32,
+    /// How near the neck slot a held shard is read, metres (0.12)
+    pub xrShardReadRange: f32,
+    /// How near the neck slot the guidance buzz starts, metres (0.22)
+    pub xrShardGuideRange: f32,
+    /// Smart guns notice targets and draw their targeting frame where 0 = the head looks (default), 1 = the eyes look
+    pub xrSmartLinkEyes: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControls>() == 452);
+const _: () = assert!(core::mem::size_of::<LiveControls>() == 604);
 
 impl LiveControls {
     /// `LiveControls{}`: the default member initializers of include/Core/LiveControls.hpp, zero elsewhere.
@@ -287,6 +339,44 @@ impl LiveControls {
             xrWeaponGripHold: 1,
             xrMeleePierce: 1,
             xrMeleePierceDrop: 0,
+            bpEnabled: 1,
+            bpPhysx: 1,
+            bpWallStop: 1,
+            bpHybrid: 1,
+            bpDynamicBlades: 1,
+            bpBladeAmplitude: 65,
+            bpBladeResponse: 50,
+            bpOpenSensitivity: 50,
+            bpCloseSensitivity: 50,
+            bpClimb: 1,
+            bpClimbSlideSpeed: 55,
+            bpClimbBackflip: 1,
+            bpAirDive: 1,
+            bpChargedLeap: 1,
+            bpParry: 1,
+            bpParryStamina: 1,
+            bpBulletDeflect: 1,
+            bpBulletAimMode: 0,
+            bpBulletRequirePerk: 0,
+            bpSurfaceScratch: 1,
+            bpHeat: 1,
+            bpBlood: 1,
+            bpCorpseDismember: 1,
+            bpFinisherResistance: 1,
+            bpDropKatana: 1,
+            xrShardPlace: 0,
+            xrShardFollowAngle: 25.0,
+            xrShardDistance: 0.50,
+            xrShardDrop: 0.18,
+            xrShardTextSize: 34,
+            xrShardFling: 1,
+            xrShardFlingSpeed: 1.2,
+            xrShardFlingDistance: 0.07,
+            xrShardNeckSide: 0,
+            xrShardGuide: 1,
+            xrShardReadRange: 0.12,
+            xrShardGuideRange: 0.22,
+            xrSmartLinkEyes: 0,
     };
 }
 
@@ -337,7 +427,7 @@ mod default_tests {
     /// include/Core/LiveControls.hpp).
     #[test]
     fn default_is_the_cpp_value() {
-        const CPP: [&str; 12] = [
+        const CPP: [&str; 16] = [
             "000000000000000000000000000000000000000000000000000000000000000000000000010000000000704201000000",
             "0000000000000000000000400000964200008c420000c03f00000000010000000000803f0000803f0000000000000000",
             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -352,6 +442,17 @@ mod default_tests {
             "01000000",
             // xrMeleePierce (1) + xrMeleePierceDrop (0) (Rust only, 2026-12-17)
             "0100000000000000",
+            // Blade Protocol VR 25 i32 fields (Rust only, 2026-12-27)
+            "01000000010000000100000001000000010000004100000032000000320000003200000001000000370000000100000001000000010000000100000001000000010000000000000000000000010000000100000001000000010000000100000001000000",
+            // xrShardPlace (0) + xrShardFollowAngle (25.0) + xrShardDistance (0.50) + xrShardDrop (0.18) +
+            // xrShardTextSize (34) + xrShardFling (1) + xrShardFlingSpeed (1.2) + xrShardFlingDistance (0.07)
+            // (Rust only, 2026-12-18)
+            "000000000000c8410000003fec51383e22000000010000009a99993f295c8f3d",
+            // xrShardNeckSide (0) + xrShardGuide (1) + xrShardReadRange (0.12) + xrShardGuideRange (0.22)
+            // (Rust only, 2026-12-21)
+            "00000000010000008fc2f53dae47613e",
+            // xrSmartLinkEyes (0) (Rust only, 2026-12-19)
+            "00000000",
         ];
         let expected: Vec<u8> = CPP
             .concat()

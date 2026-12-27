@@ -816,7 +816,11 @@ pub(super) fn hand_side(_pl: &Handle) -> i32 {
 /// WeaponObject.VRBladeEntryBlocked: no new entry while the blade is just lodged, held by its joint, or a
 /// follow-through is in flight.
 pub(super) fn entry_blocked(w: &Handle) -> bool {
-    if pierce::is_pierce_or_lodged(if super::weapon_in_left_hand() { 0 } else { 1 }) {
+    if pierce::is_pierce_or_lodged(if super::weapon_in_left_hand() { 0 } else { 1 })
+        || super::blade_protocol::katana::is_real_weapon_loose()
+        || super::blade_protocol::katana::is_knife_turning()
+        || super::blade_protocol::combat_guards::is_surface_muted()
+    {
         return true;
     }
     let _g = lock();

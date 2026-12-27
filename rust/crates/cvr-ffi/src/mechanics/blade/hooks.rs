@@ -270,6 +270,10 @@ fn owner_id(hrc: &Handle) -> u64 {
 fn dismemberment(call: &mut Call) {
     let _g = lock();
     let hrc = call.this();
+    if crate::mechanics::blade_protocol::combat_guards::limbs_spared(owner_id(&hrc)) {
+        call.set_result_bool(false);
+        return;
+    }
     let Some(impact) = local_impact(&hrc) else { return };
     let i = impact.borrow();
     if i.no_dismember {
@@ -435,6 +439,8 @@ fn npc_detach(call: &mut Call) {
     let tid = eid(&npc);
     pierce::on_npc_detached(tid);
     crate::mechanics::blade_protocol::posture::clear_npc(tid);
+    crate::mechanics::blade_protocol::combat_guards::on_npc_detached(&npc, tid);
+    crate::mechanics::blade_protocol::impact::forget(&npc);
     hold::npc_detached(&npc);
 }
 /// WeaponObject.OnDetach (before): the receipt's contact released.

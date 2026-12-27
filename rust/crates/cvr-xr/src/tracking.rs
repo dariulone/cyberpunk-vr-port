@@ -260,7 +260,22 @@ pub fn now_us() -> u64 {
     if f == 0 {
         return 0;
     }
-    (t.wrapping_mul(1_000_000) / f) as u64
+    micros(t, f)
+}
+/// `t` ticks of `f` a second in microseconds. (Times a million first, 10 MHz run over after 10.7 days without a restart:
+/// every sample of eye_gaze.rs, whose clock does not, was then taken for an old one.)
+fn micros(t: i64, f: i64) -> u64 {
+    ((t / f).wrapping_mul(1_000_000) + (t % f) * 1_000_000 / f) as u64
+}
+#[cfg(test)]
+#[test]
+fn microseconds_go_on_after_eleven_days() {
+    let f = 10_000_000;
+    for t in [0, 1, 9, 10, 9_999_999, 123_456_789_012, 9_223_372_036_854] {
+        assert_eq!(micros(t, f), (t * 1_000_000 / f) as u64);
+    }
+    assert_eq!(micros(10_357_602_592_646, f), 1_035_760_259_264);
+    assert!(micros(9_223_372_036_860, f) > micros(9_223_372_036_850, f));
 }
 
 #[cfg(not(test))]

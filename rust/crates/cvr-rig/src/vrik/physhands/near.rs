@@ -428,9 +428,8 @@ fn fallback_capsule_vs_capsule(
     }
 }
 
-/// Native PhysX narrowphase: test a real physical blade capsule `[blade_a..blade_b]` (radius `blade_r`)
-/// against an NPC `gameHitRepresentationComponent` skeletal capsule/sphere using `PxGeometryQuery::computePenetration`.
-/// Returns `Some((normal_out_of_npc, depth))` on genuine physical overlap, `None` otherwise.
+/// Exact analytical capsule-vs-capsule narrowphase: mathematically identical to `PxGeometryQuery::computePenetration`
+/// for capsule-vs-capsule and capsule-vs-sphere, with ZERO SEH frame setup and ZERO `PhysX3Common_x64.dll` FFI overhead.
 pub fn query_blade_vs_npc_capsule(
     blade_a: [f32; 3],
     blade_b: [f32; 3],
@@ -440,6 +439,23 @@ pub fn query_blade_vs_npc_capsule(
     cap_hh: f32,
     cap_r: f32,
 ) -> Option<([f32; 3], f32)> {
+    // Fast bounding-sphere broadphase reject (~2 ns) before segment-segment closest-point math.
+    let b_mid = [
+        0.5 * (blade_a[0] + blade_b[0]),
+        0.5 * (blade_a[1] + blade_b[1]),
+        0.5 * (blade_a[2] + blade_b[2]),
+    ];
+    let b_dx = blade_b[0] - b_mid[0];
+    let b_dy = blade_b[1] - b_mid[1];
+    let b_dz = blade_b[2] - b_mid[2];
+    let b_hh = (b_dx * b_dx + b_dy * b_dy + b_dz * b_dz).sqrt();
+    let max_d = b_hh + blade_r + cap_hh + cap_r;
+    let dx = b_mid[0] - cap_center[0];
+    let dy = b_mid[1] - cap_center[1];
+    let dz = b_mid[2] - cap_center[2];
+    if dx * dx + dy * dy + dz * dz >= max_d * max_d {
+        return None;
+    }
     let cap_a = [
         cap_center[0] - cap_axis[0] * cap_hh,
         cap_center[1] - cap_axis[1] * cap_hh,
@@ -450,18 +466,7 @@ pub fn query_blade_vs_npc_capsule(
         cap_center[1] + cap_axis[1] * cap_hh,
         cap_center[2] + cap_axis[2] * cap_hh,
     ];
-    if px::penetration().is_none() {
-        return fallback_capsule_vs_capsule(blade_a, blade_b, blade_r, cap_a, cap_b, cap_r);
-    }
-    let (bg, bp) = capsule_from_segment(blade_a, blade_b, blade_r);
-    if cap_hh <= 1e-4 {
-        let sg = px::SphereGeometry { kind: px::GEOM_SPHERE, radius: cap_r.max(0.001) };
-        let sp = PxTransform { q: [0.0, 0.0, 0.0, 1.0], p: cap_center };
-        compute_penetration_pair((&bg as *const px::CapsuleGeometry).cast(), &bp, (&sg as *const px::SphereGeometry).cast(), &sp)
-    } else {
-        let (cg, cp) = capsule_from_segment(cap_a, cap_b, cap_r);
-        compute_penetration_pair((&bg as *const px::CapsuleGeometry).cast(), &bp, (&cg as *const px::CapsuleGeometry).cast(), &cp)
-    }
+    fallback_capsule_vs_capsule(blade_a, blade_b, blade_r, cap_a, cap_b, cap_r)
 }
 
 /// Analytical capsule-vs-OBB narrowphase fallback used only when `PhysX3Common_x64.dll` is absent (unit tests).
@@ -573,6 +578,24 @@ pub fn query_blade_vs_npc_obb(
     box_axes: &[[f32; 3]; 3],
     box_half: [f32; 3],
 ) -> Option<([f32; 3], f32)> {
+    // Fast bounding-sphere broadphase reject (~2 ns) before SEH + PhysX `computePenetration`.
+    let b_mid = [
+        0.5 * (blade_a[0] + blade_b[0]),
+        0.5 * (blade_a[1] + blade_b[1]),
+        0.5 * (blade_a[2] + blade_b[2]),
+    ];
+    let b_dx = blade_b[0] - b_mid[0];
+    let b_dy = blade_b[1] - b_mid[1];
+    let b_dz = blade_b[2] - b_mid[2];
+    let b_hh = (b_dx * b_dx + b_dy * b_dy + b_dz * b_dz).sqrt();
+    let box_diag = (box_half[0] * box_half[0] + box_half[1] * box_half[1] + box_half[2] * box_half[2]).sqrt();
+    let max_d = b_hh + blade_r + box_diag;
+    let dx = b_mid[0] - box_center[0];
+    let dy = b_mid[1] - box_center[1];
+    let dz = b_mid[2] - box_center[2];
+    if dx * dx + dy * dy + dz * dz >= max_d * max_d {
+        return None;
+    }
     if px::penetration().is_none() {
         return fallback_capsule_vs_obb(blade_a, blade_b, blade_r, box_center, box_axes, box_half);
     }

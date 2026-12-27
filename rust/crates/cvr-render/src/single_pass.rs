@@ -259,6 +259,11 @@ struct List {
     // at i since.
     right: RightTables,
     right_mask: u64,
+    // Virtual Geometry command-list generation, predication & active descriptor heaps for exact state restoration.
+    generation: u64,
+    predication_active: bool,
+    heaps: [usize; 2],
+    heap_count: u32,
 }
 #[derive(Clone, Copy)]
 struct RightTables([u64; TABLES]);
@@ -306,6 +311,74 @@ fn of<'a>(list: L) -> &'a mut List {
     // SAFETY: as above.
     unsafe { &mut *p }
 }
+/// The index buffer the engine bound on the list; None while single pass does not follow it.
+///
+/// # Safety
+/// A list this thread records.
+pub(crate) unsafe fn engine_index_view(list: *mut c_void) -> Option<D3D12_INDEX_BUFFER_VIEW> {
+    active().then(|| of(list).eng.i.ib)
+}
+/// Lock-free snapshot of the recording thread's current list bindings for Virtual Geometry Stage 1–5.
+///
+/// # Safety
+/// Must be called on the thread currently recording `list` while `single_pass::is_active()`.
+pub(crate) unsafe fn snapshot_for_vg(list: *mut c_void) -> Option<crate::virtual_geometry::capture::ListBindingState> {
+    if list.is_null() || !is_active() {
+        return None;
+    }
+    let l = of(list);
+    let i = &l.eng.i;
+    Some(crate::virtual_geometry::capture::ListBindingState {
+        generation: l.generation.max(1),
+        pso: if l.eng_pso != 0 { l.eng_pso } else { i.pso },
+        root_sig: i.root,
+        topology: i.topo,
+        predication_active: l.predication_active,
+        ib_gpu_va: i.ib.BufferLocation,
+        ib_size_bytes: i.ib.SizeInBytes,
+        ib_format: i.ib.Format.0 as u32,
+        vb0_gpu_va: i.vb[0].BufferLocation,
+        vb0_size_bytes: i.vb[0].SizeInBytes,
+        vb0_stride: i.vb[0].StrideInBytes,
+        table0_gpu: i.tables[0],
+        table18_gpu: i.tables[18],
+        rtv_count: l.target_count,
+        has_dsv: l.depth_target != 0,
+    })
+}
+
+/// The colour targets and the depth target the engine bound to the list, each by its own descriptor.
+///
+/// # Safety
+/// A list this thread records.
+#[cfg(feature = "rust-build")]
+pub(crate) unsafe fn targets_of(list: *mut c_void) -> (Vec<usize>, usize) {
+    let l = of(list);
+    let n = (l.target_count as usize).min(8);
+    let raw = crate::device_creation::game_objects::game_device();
+    let step = ID3D12Device::from_raw_borrowed(&raw).map_or(0, |d| d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize);
+    let targets = (0..n).map(|i| if l.targets_contiguous != 0 { l.targets[0] + i * step } else { l.targets[i] }).collect();
+    (targets, l.depth_target)
+}
+/// The stencil reference the engine set; `u32::MAX`: none.
+///
+/// # Safety
+/// A list this thread records.
+#[cfg(feature = "rust-build")]
+pub(crate) unsafe fn stencil_of(list: *mut c_void) -> u32 {
+    let l = of(list);
+    if l.eng.i.stencil_known { l.eng.i.stencil } else { u32::MAX }
+}
+/// Either eye's viewport on the list: left, top, width, height in pixels; None: not whole ones.
+pub(crate) unsafe fn eye_views(list: *mut c_void) -> Option<[[u32; 4]; 2]> {
+    let l = of(list);
+    let whole = |v: &D3D12_VIEWPORT| {
+        let all = [v.TopLeftX, v.TopLeftY, v.Width, v.Height];
+        all.iter().all(|x| *x >= 0.0 && x.fract() == 0.0 && *x <= 32_768.0).then(|| all.map(|x| x as u32))
+    };
+    (l.eng.vp_count != 0 && (l.eng.vp[0].MinDepth, l.eng.vp[0].MaxDepth) == (0.0, 1.0)).then_some(())?;
+    Some([whole(&l.eng.vp[0])?, whole(&right_views(l, esp::right_dx()).0[0])?])
+}
 fn hold(l: &List) -> bool {
     // SAFETY: exports of the C++ half.
     (l.unsent != 0 || esp::broadcast())
@@ -316,37 +389,57 @@ fn hold(l: &List) -> bool {
 }
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 fn active() -> bool {
-    ACTIVE.load(Relaxed)
+    ACTIVE.load(Relaxed) && !cvr_host::probe::internal()
 }
 /// The first material root exists (the lists' state is kept).
 pub(crate) fn is_active() -> bool {
-    active()
+    ACTIVE.load(Relaxed)
 }
 use crate::engine_single_pass as esp;
 
 // ---- applying state
 
-unsafe fn apply_root(
+fn vb_diff_range(
+    act: &[D3D12_VERTEX_BUFFER_VIEW],
+    target: &[D3D12_VERTEX_BUFFER_VIEW],
+) -> Option<(usize, usize)> {
+    debug_assert_eq!(act.len(), target.len());
+    let mut first = None;
+    let mut last = 0usize;
+    for i in 0..act.len() {
+        if !same(&act[i], &target[i]) {
+            if first.is_none() {
+                first = Some(i);
+            }
+            last = i;
+        }
+    }
+    first.map(|f| (f, last))
+}
+
+unsafe fn apply_root_state(
     list: L,
     e: &Hook,
-    l: &mut List,
+    act: &mut Input,
     root: usize,
     tables: &[u64; ALL],
     mask: u64,
     n: usize,
 ) {
-    if l.act.i.root != root {
+    if act.root != root {
         if let Some(f) = e.groot_original {
             f(list, root as *mut c_void);
         }
-        l.act.i.root = root;
-        l.act.i.mask = 0;
+        act.root = root;
+        act.mask = 0;
     }
-    for i in 0..n {
-        if (mask >> i) & 1 == 0 {
-            continue;
-        }
-        if (l.act.i.mask >> i) & 1 != 0 && l.act.i.tables[i] == tables[i] {
+    let limit = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let mut rem = mask & limit;
+    while rem != 0 {
+        let i = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let bit = 1u64 << i;
+        if act.mask & bit != 0 && act.tables[i] == tables[i] {
             continue;
         }
         if let Some(f) = e.grootdt_original {
@@ -356,85 +449,156 @@ unsafe fn apply_root(
                 D3D12_GPU_DESCRIPTOR_HANDLE { ptr: tables[i] },
             );
         }
-        l.act.i.tables[i] = tables[i];
-        l.act.i.mask |= 1u64 << i;
+        act.tables[i] = tables[i];
+        act.mask |= bit;
     }
 }
-unsafe fn apply_input(list: L, e: &Hook, l: &mut List, t: &Input) {
-    if t.pso != 0 && l.act.i.pso != t.pso {
-        if let Some(f) = e.setpso_original {
-            f(list, t.pso as *mut c_void);
+unsafe fn apply_root(
+    list: L,
+    e: &Hook,
+    l: &mut List,
+    root: usize,
+    tables: &[u64; ALL],
+    mask: u64,
+    n: usize,
+) {
+    apply_root_state(list, e, &mut l.act.i, root, tables, mask, n);
+}
+/// Applies the twin root signature directly from `l.eng.i.tables` with slots 0/18/36/37 overridden
+/// in place (zero 304 B stack copy, bit-iteration over set mask bits only).
+unsafe fn apply_root_twin(
+    list: L,
+    e: &Hook,
+    l: &mut List,
+    twin_root: usize,
+    t0: u64,
+    t18: u64,
+    t36: u64,
+    t37: u64,
+) {
+    let act = &mut l.act.i;
+    let eng_tables = &l.eng.i.tables;
+    if act.root != twin_root {
+        if let Some(f) = e.groot_original {
+            f(list, twin_root as *mut c_void);
         }
-        l.act.i.pso = t.pso;
+        act.root = twin_root;
+        act.mask = 0;
     }
-    if !same(&l.act.i.ib, &t.ib) {
-        if let Some(f) = e.iaib_original {
+    let limit = (1u64 << ALL) - 1;
+    let mut rem = (l.eng.i.mask | (3u64 << 36)) & limit;
+    while rem != 0 {
+        let i = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let val = match i {
+            0 => t0,
+            18 => t18,
+            36 => t36,
+            37 => t37,
+            _ => eng_tables[i],
+        };
+        let bit = 1u64 << i;
+        if act.mask & bit != 0 && act.tables[i] == val {
+            continue;
+        }
+        if let Some(f) = e.grootdt_original {
+            f(list, i as u32, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val });
+        }
+        act.tables[i] = val;
+        act.mask |= bit;
+    }
+}
+unsafe fn apply_input_state(
+    list: L,
+    e: &Hook,
+    act: &mut Input,
+    t: &Input,
+    pso: usize,
+    rate: i32,
+    combiners: [i32; 2],
+) {
+    if pso != 0 && act.pso != pso {
+        if let Some(f) = e.setpso_original {
+            f(list, pso as *mut c_void);
+        }
+        act.pso = pso;
+    }
+    if !same(&act.ib, &t.ib) {
+        if let Some(f) = e.iaib_original.filter(|_| !crate::virtual_geometry::groups::binding_lost()) {
             f(list, &t.ib);
         }
-        l.act.i.ib = t.ib;
+        act.ib = t.ib;
     }
-    let n = l.act.i.vb_used.max(t.vb_used) as usize;
-    if n != 0 && !same_n(&l.act.i.vb, &t.vb, n) {
-        if let Some(f) = e.iavb_original {
-            f(list, 0, n as u32, t.vb.as_ptr());
+    let n = act.vb_used.max(t.vb_used) as usize;
+    if n != 0 {
+        if let Some((first, last)) = vb_diff_range(&act.vb[..n], &t.vb[..n]) {
+            let count = last - first + 1;
+            if let Some(f) = e.iavb_original {
+                f(list, first as u32, count as u32, t.vb.as_ptr().add(first));
+            }
+            act.vb[first..=last].copy_from_slice(&t.vb[first..=last]);
+            act.vb_used = n as u32;
         }
-        l.act.i.vb[..n].copy_from_slice(&t.vb[..n]);
-        l.act.i.vb_used = n as u32;
     }
-    if l.act.i.topo != t.topo && t.topo != 0 {
+    if act.topo != t.topo && t.topo != 0 {
         if let Some(f) = e.topology_original {
             f(list, t.topo);
         }
-        l.act.i.topo = t.topo;
+        act.topo = t.topo;
     }
-    if t.stencil_known && (!l.act.i.stencil_known || l.act.i.stencil != t.stencil) {
+    if t.stencil_known && (!act.stencil_known || act.stencil != t.stencil) {
         if let Some(f) = e.stencil_original {
             f(list, t.stencil);
-            l.act.i.stencil = t.stencil;
-            l.act.i.stencil_known = true;
+            act.stencil = t.stencil;
+            act.stencil_known = true;
         }
     }
-    if t.blend_known && (!l.act.i.blend_known || !same(&l.act.i.blend, &t.blend)) {
+    if t.blend_known && (!act.blend_known || !same(&act.blend, &t.blend)) {
         if let Some(f) = e.blend_factor_original {
             f(list, t.blend.as_ptr());
-            l.act.i.blend = t.blend;
-            l.act.i.blend_known = true;
+            act.blend = t.blend;
+            act.blend_known = true;
         }
     }
-    if t.rate_known
-        && (!l.act.i.rate_known || l.act.i.rate != t.rate || l.act.i.combiners != t.combiners)
-    {
+    if t.rate_known && (!act.rate_known || act.rate != rate || act.combiners != combiners) {
         if let Some(f) = e.shading_rate_original {
-            f(list, t.rate, t.combiners.as_ptr());
-            l.act.i.rate = t.rate;
-            l.act.i.combiners = t.combiners;
-            l.act.i.rate_known = true;
+            f(list, rate, combiners.as_ptr());
+            act.rate = rate;
+            act.combiners = combiners;
+            act.rate_known = true;
         }
     }
-    if t.image_known && (!l.act.i.image_known || l.act.i.image != t.image) {
+    if t.image_known && (!act.image_known || act.image != t.image) {
         if let Some(f) = e.shading_image_original {
             f(list, t.image as *mut c_void);
-            l.act.i.image = t.image;
-            l.act.i.image_known = true;
+            act.image = t.image;
+            act.image_known = true;
         }
     }
 }
-unsafe fn apply_views(list: L, e: &Hook, l: &mut List, vp: &[D3D12_VIEWPORT], sc: &[RECT]) {
+#[allow(dead_code)]
+unsafe fn apply_input(list: L, e: &Hook, l: &mut List, t: &Input) {
+    apply_input_state(list, e, &mut l.act.i, t, t.pso, t.rate, t.combiners);
+}
+unsafe fn apply_views_state(list: L, e: &Hook, act: &mut Gfx, vp: &[D3D12_VIEWPORT], sc: &[RECT]) {
     let (vn, sn) = (vp.len(), sc.len());
-    if vn != 0 && (l.act.vp_count as usize != vn || !same_n(&l.act.vp, vp, vn)) {
+    if vn != 0 && (act.vp_count as usize != vn || !same_n(&act.vp, vp, vn)) {
         if let Some(f) = e.viewports_original {
             f(list, vn as u32, vp.as_ptr());
         }
-        l.act.vp_count = vn as u32;
-        l.act.vp[..vn].copy_from_slice(vp);
+        act.vp_count = vn as u32;
+        act.vp[..vn].copy_from_slice(vp);
     }
-    if sn != 0 && (l.act.sc_count as usize != sn || !same_n(&l.act.sc, sc, sn)) {
+    if sn != 0 && (act.sc_count as usize != sn || !same_n(&act.sc, sc, sn)) {
         if let Some(f) = e.scissor_original {
             f(list, sn as u32, sc.as_ptr());
         }
-        l.act.sc_count = sn as u32;
-        l.act.sc[..sn].copy_from_slice(sc);
+        act.sc_count = sn as u32;
+        act.sc[..sn].copy_from_slice(sc);
     }
+}
+unsafe fn apply_views(list: L, e: &Hook, l: &mut List, vp: &[D3D12_VIEWPORT], sc: &[RECT]) {
+    apply_views_state(list, e, &mut l.act, vp, sc);
 }
 /// The engine's state back on the list.
 unsafe fn restore(list: L, l: &mut List) {
@@ -442,17 +606,32 @@ unsafe fn restore(list: L, l: &mut List) {
         return;
     }
     let Some(e) = originals(list) else { return };
-    let eng = l.eng;
-    if eng.i.root != 0 {
-        apply_root(list, e, l, eng.i.root, &eng.i.tables, eng.i.mask, TABLES);
+    if l.eng.i.root != 0 {
+        apply_root_state(
+            list,
+            e,
+            &mut l.act.i,
+            l.eng.i.root,
+            &l.eng.i.tables,
+            l.eng.i.mask,
+            TABLES,
+        );
     }
-    apply_input(list, e, l, &eng.i);
-    apply_views(
+    apply_input_state(
         list,
         e,
-        l,
-        &eng.vp[..eng.vp_count as usize],
-        &eng.sc[..eng.sc_count as usize],
+        &mut l.act.i,
+        &l.eng.i,
+        l.eng.i.pso,
+        l.eng.i.rate,
+        l.eng.i.combiners,
+    );
+    apply_views_state(
+        list,
+        e,
+        &mut l.act,
+        &l.eng.vp[..l.eng.vp_count as usize],
+        &l.eng.sc[..l.eng.sc_count as usize],
     );
     l.dirty = false;
 }
@@ -465,25 +644,21 @@ unsafe fn send(list: L, e: &Hook, kind: u32, a: &[u32; 5]) {
         f(list, a[0], a[1], a[2], a[3]);
     }
 }
-/// Sanitizes per-draw VRS state before `apply_input` so `l.act.i` stays in sync with GPU state and
-/// `restore()` automatically puts back the engine's exact state afterward:
+/// Computes sanitized per-draw VRS `(rate, combiners)` without copying `Input`:
 /// - Scope glass pipelines (`cvr_optics_glass_pipeline`) always shade at 1x1 (`[PASSTHROUGH, PASSTHROUGH]`).
 /// - Draws binding the foveated pre-DLSS shading-rate image to mismatched viewports (e.g. post-DLSS
 ///   full-res apartment mirrors) neutralize the image contribution via `sanitized_vrs_state`.
-fn sanitize_vrs(input: &mut Input, eng_pso: usize, vp: &[D3D12_VIEWPORT]) {
+fn sanitized_vrs_for(input: &Input, eng_pso: usize, vp: &[D3D12_VIEWPORT]) -> (i32, [i32; 2]) {
     if !input.rate_known {
-        return;
+        return (input.rate, input.combiners);
     }
     if cvr_gpu::optics::cvr_optics_glass_pipeline(eng_pso) {
-        input.rate = 0;
-        input.combiners = [0, 0];
-        return;
+        return (0, [0, 0]);
     }
     if input.image_known && crate::rate_foveation::mismatched_d3d_viewports(input.image, input.combiners, vp) {
-        let (rate, combiners) = crate::rate_foveation::sanitized_vrs_state(input.rate, input.combiners);
-        input.rate = rate;
-        input.combiners = combiners;
+        return crate::rate_foveation::sanitized_vrs_state(input.rate, input.combiners);
     }
+    (input.rate, input.combiners)
 }
 /// A kept left draw, as the engine would have sent it.
 unsafe fn emit(list: L, e: &Hook, l: &mut List, index: usize) {
@@ -498,9 +673,8 @@ unsafe fn emit(list: L, e: &Hook, l: &mut List, index: usize) {
         p.input.mask,
         TABLES,
     );
-    let mut input = p.input;
-    sanitize_vrs(&mut input, p.engine, &[p.vp]);
-    apply_input(list, e, l, &input);
+    let (rate, combiners) = sanitized_vrs_for(&p.input, p.engine, &[p.vp]);
+    apply_input_state(list, e, &mut l.act.i, &p.input, p.input.pso, rate, combiners);
     apply_views(list, e, l, &[p.vp], &[p.sc]);
     send(list, e, p.kind, &p.args);
     l.pending[index].sent = true;
@@ -521,28 +695,163 @@ unsafe fn flush_list(list: L, l: &mut List) {
     }
     restore(list, l);
 }
+/// Shared final emission-point Virtual Geometry bridge for view-instanced stereo draws (`broadcast_draw` & `instanced`).
+#[cfg(feature = "rust-build")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_vg_twin_draw(
+    list: L,
+    e: &Hook,
+    l: &mut List,
+    node_rva: u32,
+    twin_root: usize,
+    tables: &[u64; ALL],
+    mask: u64,
+    input: &Input,
+    vp: &[D3D12_VIEWPORT; 2],
+    sc: &[RECT; 2],
+    args: &[u32; 5],
+) -> bool {
+    if !crate::virtual_geometry::active() {
+        return false;
+    }
+    let mut rtv_expanded = [0usize; 8];
+    let rtv_n = (l.target_count as usize).min(8);
+    if l.targets_contiguous != 0 && rtv_n > 0 && l.targets[0] != 0 {
+        let raw_dev = crate::device_creation::game_objects::game_device();
+        let rtv_inc = if !raw_dev.is_null() {
+            ID3D12Device::from_raw_borrowed(&raw_dev)
+                .map_or(32usize, |d| d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize)
+        } else {
+            32usize
+        };
+        for (idx, dst) in rtv_expanded.iter_mut().take(rtv_n).enumerate() {
+            *dst = l.targets[0] + idx * rtv_inc;
+        }
+    } else {
+        rtv_expanded[..rtv_n].copy_from_slice(&l.targets[..rtv_n]);
+    }
+    let (pos_fmt, pos_off) = pipelines::pos0_layout_of(l.rec as *const c_void);
+    let front_ccw = pipelines::front_ccw_of(l.rec as *const c_void);
+    let vb0 = if l.eng.i.vb_used > 0 { l.eng.i.vb[0] } else { D3D12_VERTEX_BUFFER_VIEW::default() };
+    let inst_mask = pipelines::cvr_single_pass_instance_slots(l.rec as *const c_void);
+    let inst_slot = if inst_mask != 0 { inst_mask.trailing_zeros() as usize } else { 7usize };
+    let vb7 = if inst_slot < VB && (inst_slot as u32) < l.eng.i.vb_used && l.eng.i.vb[inst_slot].StrideInBytes >= 48 {
+        l.eng.i.vb[inst_slot]
+    } else if l.eng.i.vb_used > 7 {
+        l.eng.i.vb[7]
+    } else {
+        D3D12_VERTEX_BUFFER_VIEW::default()
+    };
+    let saved_heaps = l.heaps;
+    let saved_heap_cnt = l.heap_count;
+    let saved_targets = l.targets;
+    let saved_target_cnt = l.target_count;
+    let saved_targets_contig = l.targets_contiguous;
+    let saved_depth = l.depth_target;
+    let saved_targets_known = l.targets_known;
+    let list_gen = l.generation.max(1);
+    let eng_pso = l.eng_pso;
+    let root_sig = l.eng.i.root;
+    let topo = l.eng.i.topo;
+    let pred_active = l.predication_active;
+    let ib = l.eng.i.ib;
+    let t0 = l.eng.i.tables[0];
+    let t1 = l.eng.i.tables[1];
+    let t18 = l.eng.i.tables[18];
+    let bound_heaps = [
+        if saved_heap_cnt > 0 { saved_heaps[0] } else { 0 },
+        if saved_heap_cnt > 1 { saved_heaps[1] } else { 0 },
+    ];
+
+    crate::virtual_geometry::execute_broadcast_draw(
+        list,
+        list_gen,
+        node_rva,
+        eng_pso,
+        root_sig,
+        topo,
+        pred_active,
+        &ib,
+        &vb0,
+        &vb7,
+        t0,
+        t18,
+        t1,
+        bound_heaps,
+        &rtv_expanded[..rtv_n],
+        saved_depth,
+        pos_fmt,
+        pos_off,
+        front_ccw,
+        args,
+        true,
+        e.cbr_original,
+        e.indirect_original,
+        e.iaib_original,
+        e.drawidx_original,
+        || {
+            let _internal = cvr_host::probe::Internal::new();
+            if saved_heap_cnt > 0 {
+                let hfn = next(list, 28);
+                if hfn != 0 {
+                    let f: unsafe extern "system" fn(L, u32, *const P) = core::mem::transmute(hfn);
+                    let hp = [saved_heaps[0] as P, saved_heaps[1] as P];
+                    f(list, saved_heap_cnt, hp.as_ptr());
+                }
+            }
+            if saved_targets_known || saved_depth != 0 {
+                let tfn = next(list, 46);
+                if tfn != 0 {
+                    let f: unsafe extern "system" fn(L, u32, *const usize, i32, *const usize) = core::mem::transmute(tfn);
+                    let rt_ptr = if saved_target_cnt > 0 { saved_targets.as_ptr() } else { core::ptr::null() };
+                    let ds_ptr = if saved_depth != 0 { &saved_depth as *const usize } else { core::ptr::null() };
+                    f(list, saved_target_cnt, rt_ptr, saved_targets_contig, ds_ptr);
+                }
+            }
+            l.act.i.root = 0;
+            l.act.i.mask = 0;
+            l.act.i.pso = 0;
+            l.act.i.topo = 0;
+            l.act.vp_count = 0;
+            l.act.sc_count = 0;
+            apply_root(list, e, l, twin_root, tables, mask, ALL);
+            apply_input(list, e, l, input);
+            apply_views(list, e, l, vp, sc);
+        },
+    )
+}
 /// Both eyes in one draw: the right eye's state as the engine bound it, the left eye's camera tables in 36/37.
 unsafe fn instanced(list: L, e: &Hook, l: &mut List, index: usize, kind: u32, args: &[u32; 5]) {
-    let p = l.pending[index];
+    let p = &l.pending[index];
+    let (p_twin, p_vp, p_sc, p_t0, p_t18) = (p.twin, p.vp, p.sc, p.input.tables[0], p.input.tables[18]);
     let twin_root = pipelines::cvr_single_pass_twin_root(l.eng.i.root as *mut c_void) as usize;
     l.dirty = true;
-    let mut tables = [0u64; ALL];
-    tables[..TABLES].copy_from_slice(&l.eng.i.tables[..TABLES]);
-    tables[36] = p.input.tables[0];
-    tables[37] = p.input.tables[18];
     if l.act.i.root != twin_root {
         bump(9);
     }
-    let mask = l.eng.i.mask | (3u64 << 36);
-    apply_root(list, e, l, twin_root, &tables, mask, ALL);
-    let mut input = l.eng.i;
-    input.pso = p.twin;
-    let vp = [p.vp, l.eng.vp[0]];
-    let sc = [p.sc, l.eng.sc[0]];
-    sanitize_vrs(&mut input, l.eng_pso, &vp);
-    apply_input(list, e, l, &input);
+    let (t0, t18) = (l.eng.i.tables[0], l.eng.i.tables[18]);
+    apply_root_twin(list, e, l, twin_root, t0, t18, p_t0, p_t18);
+    let vp = [p_vp, l.eng.vp[0]];
+    let sc = [p_sc, l.eng.sc[0]];
+    let (rate, combiners) = sanitized_vrs_for(&l.eng.i, l.eng_pso, &vp);
+    apply_input_state(list, e, &mut l.act.i, &l.eng.i, p_twin, rate, combiners);
     apply_views(list, e, l, &vp, &sc);
-    occ::draw(list, e, l, kind, args);
+    #[cfg(feature = "rust-build")]
+    let vg_owned = kind == 2 && crate::virtual_geometry::active() && {
+        let mut tables = [0u64; ALL];
+        tables[..TABLES].copy_from_slice(&l.eng.i.tables);
+        tables[36] = p_t0;
+        tables[37] = p_t18;
+        let mask = l.eng.i.mask | (3u64 << 36);
+        let mut input = l.eng.i;
+        input.pso = p_twin;
+        try_vg_twin_draw(list, e, l, l.node, twin_root, &tables, mask, &input, &vp, &sc, args)
+    };
+    #[cfg(not(feature = "rust-build"))]
+    let vg_owned = false;
+    if !vg_owned {
+        occ::draw(list, e, l, kind, args);
+    }
     l.pending[index].sent = true;
     l.unsent -= 1;
 }
@@ -574,11 +883,11 @@ fn right_views(l: &List, dx: i32) -> ([D3D12_VIEWPORT; VIEWS], [RECT; VIEWS]) {
 /// The engine's tables with the right eye's in the parameters it has them for.
 fn right_tables(l: &List) -> [u64; ALL] {
     let mut tables = l.eng.i.tables;
-    let camera = l.right_mask & l.eng.i.mask;
-    for (i, t) in tables.iter_mut().enumerate().take(TABLES) {
-        if (camera >> i) & 1 != 0 {
-            *t = l.right.0[i];
-        }
+    let mut rem = l.right_mask & l.eng.i.mask & ((1u64 << TABLES) - 1);
+    while rem != 0 {
+        let i = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        tables[i] = l.right.0[i];
     }
     tables
 }
@@ -590,14 +899,13 @@ unsafe fn apply_right(list: L, e: &Hook, l: &mut List) {
     if root != 0 {
         apply_root(list, e, l, root, &tables, mask, TABLES);
     }
-    let mut input = l.eng.i;
-    sanitize_vrs(&mut input, l.eng_pso, &vp[..vn]);
-    apply_input(list, e, l, &input);
+    let (rate, combiners) = sanitized_vrs_for(&l.eng.i, l.eng_pso, &vp[..vn]);
+    apply_input_state(list, e, &mut l.act.i, &l.eng.i, l.eng.i.pso, rate, combiners);
     apply_views(list, e, l, &vp[..vn], &sc[..sn]);
     l.dirty = true;
 }
 /// A draw of a broadcast record: one draw of the pipeline's view-instanced twin, or the draw for each eye.
-unsafe fn broadcast_draw(list: L, l: &mut List, kind: u32, args: &[u32; 5]) -> bool {
+unsafe fn broadcast_draw(list: L, l: &mut List, node: u32, kind: u32, args: &[u32; 5]) -> bool {
     let Some(e) = originals(list) else { return false };
     if e.groot_original.is_none() || e.grootdt_original.is_none() || e.viewports_original.is_none() || e.scissor_original.is_none() || l.eng.i.root == 0 {
         restore(list, l);
@@ -609,6 +917,12 @@ unsafe fn broadcast_draw(list: L, l: &mut List, kind: u32, args: &[u32; 5]) -> b
         flush_list(list, l);
     }
     l.phase = 0;
+    #[cfg(feature = "rust-build")]
+    crate::virtual_geometry::groups::pictures::drawn(list as usize);
+    #[cfg(feature = "rust-build")]
+    if kind == 2 && crate::virtual_geometry::flight::on() {
+        crate::virtual_geometry::flight::draw(list, l.eng_pso, args, &l.eng.i.ib, &l.eng.i.vb[..l.eng.i.vb_used as usize], &l.eng.i.tables, next(list, 26) as usize, l.eng.i.root, &l.heaps[..l.heap_count as usize]);
+    }
     if l.right_mask & l.eng.i.mask == 0 {
         // No right eye's camera for this draw (its tables never held the captured one): the stage goes back to two
         // records; this frame the right eye's draw has the left eye's tables.
@@ -618,10 +932,21 @@ unsafe fn broadcast_draw(list: L, l: &mut List, kind: u32, args: &[u32; 5]) -> b
         l.rec = pipelines::cvr_single_pass_find(l.eng_pso as *mut c_void) as usize;
         l.rec_pso = l.eng_pso;
     }
+    // the frame draws it once more, over this
+    #[cfg(feature = "rust-build")]
+    if kind == 2 && crate::scene_velocity::again() && pipelines::whole_of(l.rec as *const c_void) {
+        crate::scene_velocity::left_out(args);
+        return true;
+    }
     let camera = l.right_mask & l.eng.i.mask;
-    let material = l.rec != 0
+    let twin_root = if l.rec != 0
         && pipelines::cvr_single_pass_root_of(l.rec as *const c_void) as usize == l.eng.i.root
-        && !pipelines::cvr_single_pass_twin_root(l.eng.i.root as *mut c_void).is_null()
+    {
+        pipelines::cvr_single_pass_twin_root(l.eng.i.root as *mut c_void) as usize
+    } else {
+        0
+    };
+    let material = twin_root != 0
         && l.eng.i.mask & 1 != 0
         && (l.eng.i.mask >> 18) & 1 != 0
         && camera & !(1u64 | 1u64 << 18) == 0
@@ -635,36 +960,143 @@ unsafe fn broadcast_draw(list: L, l: &mut List, kind: u32, args: &[u32; 5]) -> b
         0
     };
     l.dirty = true;
+    #[cfg(feature = "rust-build")]
+    if crate::virtual_geometry::groups::timing() {
+        crate::virtual_geometry::groups::count_draw(esp::scene_stage().unwrap_or(u32::MAX));
+    }
+    #[cfg(feature = "rust-build")]
+    if kind == 2 && crate::virtual_geometry::groups::asked() && draw_group(list, e, l, twin != 0) {
+        esp::count(esp::C_TWIN);
+        return true;
+    }
+    // the frame has other index lists for its instances (virtual_geometry/groups)
+    #[cfg(feature = "rust-build")]
+    let late = if kind == 2 && crate::virtual_geometry::groups::recording() && !l.predication_active && e.indirect_original != 0 {
+        let rec = l.rec as *const c_void;
+        crate::virtual_geometry::groups::late(list as usize, args, pipelines::facing_of(rec), pipelines::motion_of(rec))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "rust-build"))]
+    let late: Option<Late> = None;
     if twin != 0 {
-        let twin_root = pipelines::cvr_single_pass_twin_root(l.eng.i.root as *mut c_void) as usize;
-        let mut tables = right_tables(l);
-        tables[36] = l.eng.i.tables[0];
-        tables[37] = l.eng.i.tables[18];
-        let mask = l.eng.i.mask | (3u64 << 36);
-        apply_root(list, e, l, twin_root, &tables, mask, ALL);
-        let mut input = l.eng.i;
-        input.pso = twin;
-        let (rvp, rsc) = right_views(l, esp::right_dx());
-        let vp = [l.eng.vp[0], rvp[0]];
-        let sc = [l.eng.sc[0], rsc[0]];
-        sanitize_vrs(&mut input, l.eng_pso, &vp);
-        apply_input(list, e, l, &input);
+        let t0 = if camera & 1 != 0 { l.right.0[0] } else { l.eng.i.tables[0] };
+        let t18 = if (camera >> 18) & 1 != 0 { l.right.0[18] } else { l.eng.i.tables[18] };
+        let t36 = l.eng.i.tables[0];
+        let t37 = l.eng.i.tables[18];
+        #[cfg(feature = "rust-build")]
+        if crate::virtual_geometry::flight::on() {
+            let mut tables = right_tables(l);
+            tables[36] = t36;
+            tables[37] = t37;
+            let mask = l.eng.i.mask | (3u64 << 36);
+            crate::virtual_geometry::flight::check_tables(&l.heaps[..l.heap_count as usize], &tables, mask, l.eng_pso);
+        }
+        apply_root_twin(list, e, l, twin_root, t0, t18, t36, t37);
+        let dx = esp::right_dx();
+        let mut rvp0 = l.eng.vp[0];
+        rvp0.TopLeftX += dx as f32;
+        let mut rsc0 = l.eng.sc[0];
+        rsc0.left += dx;
+        rsc0.right += dx;
+        let vp = [l.eng.vp[0], rvp0];
+        let sc = [l.eng.sc[0], rsc0];
+        let (rate, combiners) = sanitized_vrs_for(&l.eng.i, l.eng_pso, &vp);
+        apply_input_state(list, e, &mut l.act.i, &l.eng.i, twin, rate, combiners);
         apply_views(list, e, l, &vp, &sc);
-        occ::draw(list, e, l, kind, args);
+        #[cfg(feature = "rust-build")]
+        let vg_owned = kind == 2 && crate::virtual_geometry::active() && {
+            let mut tables = right_tables(l);
+            tables[36] = t36;
+            tables[37] = t37;
+            let mask = l.eng.i.mask | (3u64 << 36);
+            let mut input = l.eng.i;
+            input.pso = twin;
+            try_vg_twin_draw(list, e, l, node, twin_root, &tables, mask, &input, &vp, &sc, args)
+        };
+        #[cfg(not(feature = "rust-build"))]
+        let vg_owned = false;
+        match late {
+            Some(late) => send_late(list, e, l, &late),
+            None if !vg_owned => occ::draw(list, e, l, kind, args),
+            None => {}
+        }
         esp::count(esp::C_TWIN);
         return true;
     }
     // the left eye as the engine bound it, then the right eye
-    let eng = l.eng;
-    apply_root(list, e, l, eng.i.root, &eng.i.tables, eng.i.mask, TABLES);
-    let mut left_input = eng.i;
-    sanitize_vrs(&mut left_input, l.eng_pso, &eng.vp[..eng.vp_count as usize]);
-    apply_input(list, e, l, &left_input);
-    apply_views(list, e, l, &eng.vp[..eng.vp_count as usize], &eng.sc[..eng.sc_count as usize]);
-    send(list, e, kind, args);
-    apply_right(list, e, l);
-    send(list, e, kind, args);
+    apply_root_state(
+        list,
+        e,
+        &mut l.act.i,
+        l.eng.i.root,
+        &l.eng.i.tables,
+        l.eng.i.mask,
+        TABLES,
+    );
+    let vn = l.eng.vp_count as usize;
+    let sn = l.eng.sc_count as usize;
+    let (rate, combiners) = sanitized_vrs_for(&l.eng.i, l.eng_pso, &l.eng.vp[..vn]);
+    apply_input_state(list, e, &mut l.act.i, &l.eng.i, l.eng.i.pso, rate, combiners);
+    apply_views_state(list, e, &mut l.act, &l.eng.vp[..vn], &l.eng.sc[..sn]);
+    if let Some(late) = late {
+        send_late(list, e, l, &late);
+        apply_right(list, e, l);
+        send_late(list, e, l, &late);
+    } else {
+        send(list, e, kind, args);
+        apply_right(list, e, l);
+        send(list, e, kind, args);
+    }
     esp::count(esp::C_TWICE);
+    true
+}
+/// Commands in place of a draw: their signature, their buffer, the first one's place, how many.
+type Late = (usize, usize, u64, u32);
+/// They change the index buffer and vertex buffers 0..3, and nothing else that is bound.
+unsafe fn send_late(list: L, e: &Hook, l: &mut List, late: &Late) {
+    type ExecuteIndirect = unsafe extern "system" fn(L, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64);
+    // SAFETY: the list's own ExecuteIndirect, which was asked for before.
+    let f: ExecuteIndirect = core::mem::transmute(e.indirect_original);
+    f(list, late.0 as *mut c_void, late.3, late.1 as *mut c_void, late.2, core::ptr::null_mut(), 0);
+    l.act.i.ib.BufferLocation = u64::MAX;
+    l.act.i.vb[..4].iter_mut().for_each(|v| v.BufferLocation = u64::MAX);
+    l.act.i.vb_used = l.act.i.vb_used.max(4);
+}
+/// The draw is the first of a group (virtual_geometry/groups): all of it in one command, with everything the engine bound
+/// for the first; what differs is in the commands. False: the engine's draw is to be made.
+#[cfg(feature = "rust-build")]
+unsafe fn draw_group(list: L, e: &Hook, l: &mut List, twin: bool) -> bool {
+    use crate::virtual_geometry::groups;
+    let bound = l.eng.i;
+    /// Where the pipelines have the instances' transforms.
+    const INSTANCES: usize = 7;
+    let instances = groups::instances();
+    let twin = twin && (instances.is_none() || pipelines::cvr_single_pass_instance_slots(l.rec as *const c_void) >> INSTANCES & 1 != 0);
+    let group = if twin && !l.predication_active && e.indirect_original != 0 { pipelines::group_root_of(bound.root) } else { None };
+    let pipeline = if group.is_some() { pipelines::group_twin(l.rec as *mut c_void, l.eng_pso as *mut c_void, bound.pso as *mut c_void) as usize } else { 0 };
+    let Some((root, signature)) = group.filter(|_| groups::pipeline(pipeline != 0, pipelines::facing_of(l.rec as *const c_void))) else { return false };
+    let mut tables = right_tables(l);
+    tables[36] = bound.tables[0];
+    tables[37] = bound.tables[18];
+    apply_root(list, e, l, root, &tables, bound.mask | (3u64 << 36), ALL);
+    let mut input = bound;
+    input.pso = pipeline;
+    if let Some((at, bytes, stride)) = instances {
+        input.vb[INSTANCES] = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: bytes, StrideInBytes: stride };
+        input.vb_used = input.vb_used.max(INSTANCES as u32 + 1);
+    }
+    apply_input(list, e, l, &input);
+    let (rvp, rsc) = right_views(l, esp::right_dx());
+    let (vp, sc) = ([l.eng.vp[0], rvp[0]], [l.eng.sc[0], rsc[0]]);
+    apply_views(list, e, l, &vp, &sc);
+    if !groups::draw(list, e.indirect_original, signature) {
+        return false;
+    }
+    // what the commands bound is not bound behind them
+    l.act.i.ib.BufferLocation = u64::MAX;
+    l.act.i.vb[..4].iter_mut().for_each(|v| v.BufferLocation = u64::MAX);
+    l.act.i.vb_used = l.act.i.vb_used.max(4);
     true
 }
 /// A broadcast record returned: the list gets the engine's state back.
@@ -1358,7 +1790,21 @@ flushing!(copy_tiles, 18, (a: P, b: P, c: P, d: P, e: u64, f: i32));
 flushing!(resolve_subresource, 19, (a: P, b: u32, c: P, d: u32, e: i32));
 flushing!(resource_barrier, 26, (a: u32, b: P));
 flushing!(execute_bundle, 27, (a: P));
-flushing!(set_descriptor_heaps, 28, (a: u32, b: P));
+unsafe extern "system" fn set_descriptor_heaps(this: L, a: u32, b: P) {
+    flush_for(this, 28);
+    if active() {
+        let l = of(this);
+        let n = if b.is_null() { 0 } else { (a as usize).min(2) };
+        l.heap_count = n as u32;
+        l.heaps = [0, 0];
+        let src = b as *const usize;
+        for i in 0..n {
+            l.heaps[i] = *src.add(i);
+        }
+    }
+    let f: unsafe extern "system" fn(L, u32, P) = core::mem::transmute(next(this, 28));
+    f(this, a, b);
+}
 flushing!(root_constant, 34, (a: u32, b: u32, c: u32));
 flushing!(root_constants, 36, (a: u32, b: u32, c: P, d: u32));
 flushing!(root_cbv, 38, (a: u32, b: u64));
@@ -1373,7 +1819,14 @@ flushing!(discard_resource, 51, (a: P, b: P));
 flushing!(begin_query, 52, (a: P, b: i32, c: u32));
 flushing!(end_query, 53, (a: P, b: i32, c: u32));
 flushing!(resolve_query, 54, (a: P, b: i32, c: u32, d: u32, e: P, f: u64));
-flushing!(set_predication, 55, (a: P, b: u64, c: i32));
+unsafe extern "system" fn set_predication(this: L, a: P, b: u64, c: i32) {
+    flush_for(this, 55);
+    if active() {
+        of(this).predication_active = !a.is_null();
+    }
+    let f: unsafe extern "system" fn(L, P, u64, i32) = core::mem::transmute(next(this, 55));
+    f(this, a, b, c);
+}
 /// ExecuteIndirect: in a broadcast record (engine_single_pass.rs) the right eye's draws again, with its tables and
 /// views.
 unsafe extern "system" fn execute_indirect(this: L, a: P, b: u32, c: P, d: u64, e: P, f: u64) {
@@ -1616,8 +2069,6 @@ unsafe extern "system" fn stencil_ref(this: L, value: u32) {
     f(this, value);
 }
 unsafe extern "system" fn blend_factor(this: L, factor: *const f32) {
-    let f: unsafe extern "system" fn(L, *const f32) = core::mem::transmute(next(this, 23));
-    f(this, factor);
     if active() {
         let l = of(this);
         let v = if factor.is_null() {
@@ -1626,14 +2077,18 @@ unsafe extern "system" fn blend_factor(this: L, factor: *const f32) {
             *(factor as *const [f32; 4])
         };
         l.eng.i.blend = v;
-        l.act.i.blend = v;
         l.eng.i.blend_known = true;
+        if hold(l) {
+            l.dirty = true;
+            return;
+        }
+        l.act.i.blend = v;
         l.act.i.blend_known = true;
     }
+    let f: unsafe extern "system" fn(L, *const f32) = core::mem::transmute(next(this, 23));
+    f(this, factor);
 }
 unsafe extern "system" fn shading_rate(this: L, rate: i32, combiners: *const i32) {
-    let f: unsafe extern "system" fn(L, i32, *const i32) = core::mem::transmute(next(this, 77));
-    f(this, rate, combiners);
     if active() {
         let l = of(this);
         let passthrough = D3D12_SHADING_RATE_COMBINER_PASSTHROUGH.0;
@@ -1643,23 +2098,33 @@ unsafe extern "system" fn shading_rate(this: L, rate: i32, combiners: *const i32
             [*combiners, *combiners.add(1)]
         };
         l.eng.i.rate = rate;
-        l.act.i.rate = rate;
         l.eng.i.combiners = c;
-        l.act.i.combiners = c;
         l.eng.i.rate_known = true;
+        if hold(l) {
+            l.dirty = true;
+            return;
+        }
+        l.act.i.rate = rate;
+        l.act.i.combiners = c;
         l.act.i.rate_known = true;
     }
+    let f: unsafe extern "system" fn(L, i32, *const i32) = core::mem::transmute(next(this, 77));
+    f(this, rate, combiners);
 }
 unsafe extern "system" fn shading_image(this: L, image: P) {
-    let f: unsafe extern "system" fn(L, P) = core::mem::transmute(next(this, 78));
-    f(this, image);
     if active() {
         let l = of(this);
         l.eng.i.image = image as usize;
-        l.act.i.image = image as usize;
         l.eng.i.image_known = true;
+        if hold(l) {
+            l.dirty = true;
+            return;
+        }
+        l.act.i.image = image as usize;
         l.act.i.image_known = true;
     }
+    let f: unsafe extern "system" fn(L, P) = core::mem::transmute(next(this, 78));
+    f(this, image);
 }
 unsafe extern "system" fn index_buffer(this: L, view: *const D3D12_INDEX_BUFFER_VIEW) {
     if active() {
@@ -1723,6 +2188,11 @@ fn adapter_vendor(list: *mut c_void) -> Option<u32> {
     };
     Some(desc.VendorId)
 }
+/// What stood in a slot of a chained table before; None: the table is not chained, or not that far.
+pub(crate) fn before(vtable: usize, slot: usize) -> Option<usize> {
+    let c = CHAINS[..(CHAIN_COUNT.load(Acquire) as usize).min(CHAINS.len())].iter().find(|c| c.vtable.load(Relaxed) == vtable)?;
+    c.next.get(slot).map(|n| n.load(Relaxed)).filter(|n| *n != 0)
+}
 /// Install: chains the detours over slots 9..last_slot of a command-list vtable (Stereo/DeviceHooks.cpp, after its own
 /// slots are written and while they are writable).
 #[no_mangle]
@@ -1776,17 +2246,22 @@ pub extern "C" fn cvr_single_pass_activate() {
 }
 #[no_mangle]
 pub unsafe extern "C" fn cvr_single_pass_reset(list: L) {
+    if !cvr_host::probe::internal() {
+        crate::virtual_geometry::on_list_reset(list as usize);
+    }
     // Occlusion state only fills while active.
     if !active() {
         return;
     }
     occ::reset(list);
     let l = of(list);
+    let next_gen = l.generation.wrapping_add(1).max(1);
     // Keep the allocation.
     let mut pending = core::mem::take(&mut l.pending);
     pending.clear();
     *l = List {
         pending,
+        generation: next_gen,
         ..Default::default()
     };
 }
@@ -1987,7 +2462,7 @@ pub unsafe extern "C" fn cvr_single_pass_draw(
         esp::learned_draw(list as usize, s);
     }
     if esp::broadcast() && (1..=2).contains(&kind) {
-        return broadcast_draw(list, l, kind, args);
+        return broadcast_draw(list, l, node, kind, args);
     }
     let mode = CyberpunkVR_SinglePass.load(Relaxed);
     let native = |l: &mut List, why: usize| -> bool {
@@ -2140,4 +2615,37 @@ pub unsafe extern "C" fn cvr_single_pass_draw(
     instanced(list, e, l, index, kind, args);
     bump(1);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vb(addr: u64, size: u32, stride: u32) -> D3D12_VERTEX_BUFFER_VIEW {
+        D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: addr,
+            SizeInBytes: size,
+            StrideInBytes: stride,
+        }
+    }
+
+    #[test]
+    fn vb_diff_range_finds_minimal_changed_span() {
+        let a = [vb(1, 16, 4), vb(2, 32, 8), vb(3, 48, 12), vb(4, 64, 16)];
+        assert_eq!(vb_diff_range(&a, &a), None);
+        assert_eq!(vb_diff_range(&[], &[]), None);
+
+        let mut b = a;
+        b[0] = vb(10, 16, 4);
+        assert_eq!(vb_diff_range(&a, &b), Some((0, 0)));
+
+        let mut c = a;
+        c[2] = vb(30, 48, 12);
+        assert_eq!(vb_diff_range(&a, &c), Some((2, 2)));
+
+        let mut d = a;
+        d[1] = vb(20, 32, 8);
+        d[3] = vb(40, 64, 16);
+        assert_eq!(vb_diff_range(&a, &d), Some((1, 3)));
+    }
 }

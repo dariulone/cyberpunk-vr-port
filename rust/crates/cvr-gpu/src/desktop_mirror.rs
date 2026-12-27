@@ -888,6 +888,11 @@ pub unsafe fn record_captured_eye(device: &ID3D12Device, clear_heap: &mut Option
 
 /// DesktopMirrorPackedEye using the pre-resolved `PresentContext`.
 pub fn packed_eye_with_context(ctx: &MirrorPresentCtx<'_>, eye_index: u32) {
+    if !ctx.hwnd.0.is_null()
+        && unsafe { IsIconic(ctx.hwnd).as_bool() || !IsWindowVisible(ctx.hwnd).as_bool() }
+    {
+        return;
+    }
     // SAFETY (whole block): the live swapchain backbuffer, the state's objects, the recording list.
     unsafe {
         let mut desc = ctx.back_buffer.GetDesc();

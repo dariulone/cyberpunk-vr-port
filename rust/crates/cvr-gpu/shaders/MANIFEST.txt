@@ -18,7 +18,7 @@ group_resolve_depth_ps.dxil  ps_6_0  4972 bytes  group_resolve::depth_ps  {"cb0"
 color_blit_vs.dxil  vs_6_0  3072 bytes  color_blit::vs  {}
 color_blit_ps.dxil  ps_6_0  4172 bytes  color_blit::blit_ps  {"cb0", "s0", "t0"}
 color_blit_overlay_ps.dxil  ps_6_0  5240 bytes  color_blit::overlay_ps  {"cb0", "cb1", "s0", "t0"}
-color_blit_hud_ps.dxil  ps_6_0  11444 bytes  color_blit::hud_ps  {"cb0", "cb1", "cb2", "s0", "t0", "t1", "t2", "t3"}
+color_blit_hud_ps.dxil  ps_6_0  11788 bytes  color_blit::hud_ps  {"cb0", "cb1", "cb2", "s0", "t0", "t1", "t2", "t3"}
 color_blit_dot_vs.dxil  vs_6_0  3808 bytes  color_blit::dot_vs  {"cb0"}
 color_blit_dot_ps.dxil  ps_6_0  3916 bytes  color_blit::dot_ps  {"cb0"}
 foveated_prepare_cs.dxil  cs_6_0  6880 bytes  foveated::prepare  {"cb0", "s0", "t0", "t1", "t2", "u0", "u1", "u2"}
@@ -64,3 +64,30 @@ vision_highlight_cs.dxil  cs_6_0  36588 bytes  vision::main  {"cb0", "cb1", "cb1
 sight_reflex_vs.dxil  vs_6_0  12284 bytes  sight::reflex_vs  {"cb0", "cb1", "cb5", "cb7", "t10"}
 sight_reflex_ps.dxil  ps_6_0  25996 bytes  sight_ps::reflex_ps  {"cb0", "cb4", "s0", "t0", "t0,space1"}
 sight_reflex_ps_scope.dxil  ps_6_0  24716 bytes  sight_ps::reflex_ps_scope  {"cb0", "cb4", "s0", "t0", "t0,space1"}
+vg_hiz_copy_mip0_cs.dxil  cs_6_6  4236 bytes  hlsl::vg_hiz_reduce.hlsl::hiz_copy_mip0  {"cb0", "t0", "u0"}
+vg_hiz_reduce_mip_cs.dxil  cs_6_6  5000 bytes  hlsl::vg_hiz_reduce.hlsl::hiz_reduce_mip  {"cb0", "t0", "u0"}
+vg_dag_eval_level_cs.dxil  cs_6_6  17664 bytes  hlsl::vg_dag_lod_cut.hlsl::dag_eval_level  {"cb0", "t0", "t1", "t2", "t3", "u0", "u1", "u2", "u3"}
+vg_bvh_traverse_cs.dxil  cs_6_6  28524 bytes  hlsl::vg_bvh_traverse.hlsl::bvh_traverse_instances  {"cb0", "cb1", "t0", "t1", "t2", "t6", "t7", "u0", "u1"}
+vg_scene_vis_cs.dxil  cs_6_6  21896 bytes  hlsl::vg_scene_vis.hlsl::scene_vis_and_cmdgen  {"cb0", "cb1", "t0", "t6", "t7", "u0", "u1", "u2"}
+vg_global_dag_eval_cs.dxil  cs_6_6  13196 bytes  hlsl::vg_global_scene.hlsl::global_dag_eval  {"cb0", "cb1", "t0", "t1", "t2", "t3", "u0", "u1"}
+vg_global_cull_scatter_cs.dxil  cs_6_6  23196 bytes  hlsl::vg_global_scene.hlsl::global_cull_and_scatter  {"cb0", "cb1", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "u0", "u1"}
+vg_global_publish_args_cs.dxil  cs_6_6  5932 bytes  hlsl::vg_global_scene.hlsl::global_publish_args  {"cb1", "t0", "u1", "u2"}
+vg_depth_only_vs.dxil  vs_6_6  7164 bytes  hlsl::vg_depth_only.hlsl::vs_depth_only  {"cb0", "cb1", "t0", "t1"}
+vg_abi_verify_cs.dxil  cs_6_6  11112 bytes  hlsl::vg_abi_verify.hlsl::abi_verify_structs  {"cb0", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "u0"}
+vg_replay_compare_cs.dxil  cs_6_6  7548 bytes  hlsl::vg_replay_compare.hlsl::replay_compare  {"cb0", "t0", "t1", "t10", "t11", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "u0"}
+vg_cull_clusters_cs.dxil  cs_6_6  25116 bytes  hlsl::vg_cull_and_compact.hlsl::cull_clusters  {"cb0", "t0", "t1", "t2", "t3", "t6", "t7", "u0", "u2", "u5"}
+vg_scatter_compact_ib_cs.dxil  cs_6_6  7220 bytes  hlsl::vg_cull_and_compact.hlsl::scatter_compact_ib  {"cb0", "t1", "t4", "t5", "u0", "u1", "u2"}
+vg_publish_indirect_args_cs.dxil  cs_6_6  5860 bytes  hlsl::vg_cull_and_compact.hlsl::publish_indirect_args  {"cb0", "u2", "u3", "u4"}
+vg_indexed_gbuffer_vs.dxil  vs_6_5  8856 bytes  hlsl::vg_indexed_gbuffer.hlsl::vs_gbuffer  {"cb0", "cb1", "t0"}
+vg_indexed_gbuffer_ps.dxil  ps_6_5  5008 bytes  hlsl::vg_indexed_gbuffer.hlsl::ps_gbuffer  {}
+vg_amp_as.dxil  as_6_5  4228 bytes  hlsl::vg_mesh_shader.hlsl::amp_main  {"cb1", "t2"}
+vg_mesh_ms.dxil  ms_6_5  11492 bytes  hlsl::vg_mesh_shader.hlsl::mesh_main  {"cb0", "t0", "t1", "t2", "t3", "t4", "t5"}
+vg_mesh_from_amp_ms.dxil  ms_6_5  11800 bytes  hlsl::vg_mesh_shader.hlsl::mesh_from_amp  {"cb0", "t0", "t1", "t2", "t3", "t4", "t5"}
+vg_mesh_gbuffer_ps.dxil  ps_6_5  5008 bytes  hlsl::vg_mesh_shader.hlsl::ps_gbuffer  {}
+vg_visbuffer_hw_vs.dxil  vs_6_6  10304 bytes  hlsl::vg_visbuffer_hw.hlsl::vs_visbuffer  {"cb0", "cb1", "t0", "t1", "t2", "t3", "t4", "t5"}
+vg_visbuffer_hw_ps.dxil  ps_6_6  4296 bytes  hlsl::vg_visbuffer_hw.hlsl::ps_visbuffer  {"cb1", "u0"}
+vg_visbuffer_sw_cs.dxil  cs_6_6  12024 bytes  hlsl::vg_visbuffer_sw.hlsl::sw_raster_micro_tris  {"cb0", "cb1", "t0", "t1", "t2", "t3", "t4", "t5", "u0", "u1"}
+vg_mat_classify_cs.dxil  cs_6_6  5296 bytes  hlsl::vg_material_resolve.hlsl::classify_material_pixels  {"cb1", "t2", "t6", "u0", "u1"}
+vg_mat_dispatch_cs.dxil  cs_6_6  3720 bytes  hlsl::vg_material_resolve.hlsl::build_material_dispatch  {"u0", "u2"}
+vg_mat_resolve_full_cs.dxil  cs_6_6  13552 bytes  hlsl::vg_material_resolve.hlsl::resolve_gbuffer_full  {"cb0", "cb1", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "u3", "u4", "u5", "u6", "u7"}
+vg_mat_resolve_binned_cs.dxil  cs_6_6  13944 bytes  hlsl::vg_material_resolve.hlsl::resolve_gbuffer_binned  {"cb0", "cb1", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "u0", "u1", "u3", "u4", "u5", "u6", "u7"}

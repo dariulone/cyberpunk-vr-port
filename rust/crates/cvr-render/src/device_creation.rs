@@ -1943,18 +1943,24 @@ mod table {
             crate::single_pass_pipelines::cvr_single_pass_root_created(device, rs, blob, len);
         }
     }
-    /// A large buffer's GPU range noted for the census (instance and vertex streams, not small scratch).
+    /// A buffer's GPU range noted for Virtual Geometry (any buffer >= 64B) and the census (>= 4096B).
     fn buf_note_created(resource: *mut c_void, desc: *const D3D12_RESOURCE_DESC) {
         // SAFETY: the creation's description or null.
         let Some(d) = (unsafe { desc.as_ref() }) else { return };
-        if resource.is_null() || d.Dimension != windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_BUFFER || d.Width < 4096 {
+        if resource.is_null() || d.Dimension != windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_BUFFER || d.Width < 64 {
             return;
         }
         // SAFETY: the resource the device just created.
         let Some(r) = (unsafe { windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(&resource) }) else { return };
         // SAFETY: as above.
         let va = unsafe { r.GetGPUVirtualAddress() };
-        crate::census_pso::cvr_census_buf_note(resource, va, d.Width);
+        if !cvr_host::probe::internal() {
+            // SAFETY: engine-created D3D12 buffer with valid GPU VA.
+            unsafe { crate::virtual_geometry::buffers::note_engine_buffer(resource, va, d.Width) };
+        }
+        if d.Width >= 4096 {
+            crate::census_pso::cvr_census_buf_note(resource, va, d.Width);
+        }
     }
     /// constants::RegisteredResourceCreated: the creation's receipt, while the families' bindings are observed.
     fn registered_resource_created(resource: *mut c_void, placed: bool, heap: *mut c_void, offset: u64, bytes: u64, state: u32) {
@@ -2044,6 +2050,7 @@ mod table {
                     .map_or(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN, |r| r.GetDesc().Format),
             };
             crate::capture_rtv::cvr_capture_mirror_register_rtv(resource, format, handle);
+            crate::virtual_geometry::live_gpu::note_rtv_created(resource, format.0 as u32, handle);
         }
     }
     unsafe extern "C-unwind" {
@@ -2118,6 +2125,8 @@ mod table {
                         crate::grading_uploads::cvr_grading_optics_material_snapshot(324, material.cast());
                     }
                 }
+                // Note: Virtual Geometry reads FrequentVertex b5 directly from REDengine 2.51's TLS shadow buffer
+                // (sub_1438FB600 @ 0x1438FB600), eliminating all CreateConstantBufferView hot-path lock overhead!
                 // Only the port's scoped camera uploads can publish a result for this descriptor.
                 if d.SizeInBytes == 2048 {
                     crate::camera_upload::cvr_ncu_created_cbv(desc, handle as u64);

@@ -884,6 +884,7 @@ unsafe extern "system" fn hooked_present(
     static PRESENT_LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
     // Advance StreamingHeapCache frame epoch strictly once per presented frame (never per ExecuteCommandLists).
     crate::device_creation::on_frame_present();
+    crate::virtual_geometry::on_frame_present();
     // a failed Present always, the first one, and every 600th only with the verbose diagnostics
     let n = PRESENT_LOG_COUNTER.fetch_add(1, Relaxed).wrapping_add(1);
     if hr.0 != 0 || n == 1 || (cvr_host::log::verbose() && n % 600 == 1) {
@@ -1029,6 +1030,7 @@ fn invalidate_swapchain_caches() {
     overlay_invalidate_swapchain_resources();
     (r.desktop_mirror_invalidate)();
     cvr_xr::presented::cvr_xr_presented_release();
+    crate::virtual_geometry::on_device_lost_or_resize();
 }
 unsafe extern "system" fn hooked_resize_buffers(
     swapchain: *mut c_void,
@@ -1990,7 +1992,7 @@ pub unsafe extern "C" fn cvr_framegen_gt_sleep(device: *mut c_void, frame_id: u3
         let orig = cvr_framegen_gt_sleep_original;
         if orig != 0 {
             let f: unsafe extern "C" fn(*mut c_void, u32) = core::mem::transmute(orig);
-            f(device, frame_id);
+            crate::game_thread_queues::sleeps(|| f(device, frame_id));
         }
     }
     cvr_gpu::framegen_core::pace_game_thread(tick_end);

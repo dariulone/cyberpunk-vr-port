@@ -220,8 +220,6 @@ static mut PASS_IN_BATCH: i32 = 0;
 static mut WHEEL_LAST_QPC: i64 = 0;
 static mut HEAD_OFF_B: V3 = [0.0; 3];
 static mut HEAD_OFF_N: i32 = 0;
-static mut SHAKE_HIST: [[[f32; 2]; 3]; 5] = [[[0.0; 2]; 3]; 5];
-static mut SHAKE_N: i32 = 0;
 
 #[inline(always)]
 unsafe fn sp(i: i32) -> f32 {
@@ -1434,35 +1432,6 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
                 CyberpunkVR_DebugHandMissMm = sqrt(sx * sx + sy * sy + sz * sz) * 1000.0;
             }
             rh_wrist_model = target;
-            // SHAKE, MEASURED AT FIVE LEVELS (second differences of consecutive fresh solves).
-            {
-                let mut av: V3 = [0.0; 3];
-                VRIK_ResolveViewPos(av.as_mut_ptr());
-                let lv: [V3; 5] = [vr_pos, av, target, shoulder_model_r, cam_model_pos];
-                if SHAKE_N >= 2 {
-                    for l in 0..5usize {
-                        let mut a2 = 0.0f32;
-                        for k in 0..3 {
-                            let d = lv[l][k] - 2.0 * SHAKE_HIST[l][k][0] + SHAKE_HIST[l][k][1];
-                            a2 += d * d;
-                        }
-                        let mm = sqrt(a2) * 1000.0;
-                        let slot = if l < 3 { 224 + l } else { 231 + (l - 3) };
-                        if mm < 500.0 && mm > *g_pSharedHands.add(slot) {
-                            *g_pSharedHands.add(slot) = mm;
-                        }
-                    }
-                }
-                for l in 0..5usize {
-                    for k in 0..3 {
-                        SHAKE_HIST[l][k][1] = SHAKE_HIST[l][k][0];
-                        SHAKE_HIST[l][k][0] = lv[l][k];
-                    }
-                }
-                if SHAKE_N < 2 {
-                    SHAKE_N += 1;
-                }
-            }
             rh_wrist_valid = true;
             if CyberpunkVR_XrDeepDiag != 0 {
                 VRIK_NoteShake(1, 2, target.as_ptr());

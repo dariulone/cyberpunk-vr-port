@@ -1192,7 +1192,11 @@ struct MantisRuntime {
     rigs: [ForearmRigSlot; 2],
     raw_hands: [RawHandSlot; 2],
     visual_poses: [BladeVisualPose; 2],
+    feedback_active: [bool; 2],
+    last_feedback_end_ms: [u64; 2],
 }
+
+const RECALIBRATE_CALM_MS: u64 = 350;
 
 impl Default for MantisRuntime {
     fn default() -> Self {
@@ -1204,6 +1208,8 @@ impl Default for MantisRuntime {
             rigs: [ForearmRigSlot::default(); 2],
             raw_hands: [RawHandSlot::default(); 2],
             visual_poses: [BladeVisualPose::default(); 2],
+            feedback_active: [false; 2],
+            last_feedback_end_ms: [0; 2],
         }
     }
 }
@@ -1289,7 +1295,23 @@ static STATE: Mutex<MantisRuntime> = Mutex::new(MantisRuntime {
         BladeVisualPose { position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], stamp_ms: 0 },
         BladeVisualPose { position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], stamp_ms: 0 },
     ],
+    feedback_active: [false; 2],
+    last_feedback_end_ms: [0; 2],
 });
+
+/// Record active blade contact feedback (exact `physx_probe.cpp:43,2866-2868` `RecalibrateCalmMs = 350` guard).
+pub fn set_contact_feedback_active(side: usize, active: bool, now_ms: u64) {
+    if side >= 2 {
+        return;
+    }
+    if let Ok(mut st) = STATE.lock() {
+        let was = st.feedback_active[side];
+        st.feedback_active[side] = active;
+        if was && !active {
+            st.last_feedback_end_ms[side] = now_ms;
+        }
+    }
+}
 
 static CLOSED_FRAME_TIME_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -1340,35 +1362,63 @@ pub fn publish_forearm_calibration_and_visual(
     } else {
         st.visual_poses[side].stamp_ms = 0;
     }
-    if !fully_open {
-        return;
-    }
-    let raw = st.raw_hands[side];
-    let raw_fresh = raw.valid && (now_ms < raw.stamp_ms || now_ms - raw.stamp_ms <= 120);
-    if !raw_fresh || (!raw.free_of_phys_hands && st.rigs[side].rig.calibrated) {
-        return;
-    }
     let mut neutral_p = blade3_pos_model;
     let mut neutral_q = blade3_rot_model;
     if let Some(m) = motion_applied {
         m.transform(side, deploy_scale, &mut neutral_p, &mut neutral_q, true);
     }
-    let mut calibrated = st.rigs[side].rig;
-    if calibrate_forearm_blade_rig(
+    super::physhands::bp_blade::publish_forearm_calibration(
         side,
-        &shoulder_model,
-        &forearm_model,
-        &raw.wrist_model,
-        &raw.hand_rot_model,
-        &neutral_p,
-        &neutral_q,
+        shoulder_model,
+        forearm_model,
+        neutral_p,
+        neutral_q,
         deploy_scale,
-        &mut calibrated,
-    ) {
-        st.rigs[side] = ForearmRigSlot {
-            rig: calibrated,
-            stamp_ms: now_ms,
-        };
+        fully_open,
+        now_ms,
+    );
+    let end_ms = st.last_feedback_end_ms[side];
+    let calm_after_contact = !st.feedback_active[side]
+        && (end_ms == 0 || (now_ms >= end_ms && now_ms - end_ms >= RECALIBRATE_CALM_MS));
+    if fully_open && calm_after_contact {
+        let raw = st.raw_hands[side];
+        let raw_fresh = raw.valid && (now_ms < raw.stamp_ms || now_ms - raw.stamp_ms <= 120);
+        if raw_fresh && (raw.free_of_phys_hands || !st.rigs[side].rig.calibrated) {
+            let mut calibrated = st.rigs[side].rig;
+            if calibrate_forearm_blade_rig(
+                side,
+                &shoulder_model,
+                &forearm_model,
+                &raw.wrist_model,
+                &raw.hand_rot_model,
+                &neutral_p,
+                &neutral_q,
+                deploy_scale,
+                &mut calibrated,
+            ) {
+                st.rigs[side] = ForearmRigSlot {
+                    rig: calibrated,
+                    stamp_ms: now_ms,
+                };
+                return;
+            }
+        }
+        // Exact `physx_probe.cpp:2903-2911`: in free air (even while PhysHands shifts the palm), keep elbow,
+        // shoulder, and stamp_ms fresh so articulation never freezes after 120 ms!
+        if st.rigs[side].rig.calibrated {
+            st.rigs[side].rig.forearm_model = forearm_model;
+            if finite3(&shoulder_model) {
+                st.rigs[side].rig.shoulder_model = shoulder_model;
+            }
+            st.rigs[side].stamp_ms = now_ms;
+            return;
+        }
+    }
+    // Exact `physx_probe.cpp:2913-2920`: during active contact feedback, never re-inject the displaced elbow;
+    // refresh only the fixed shoulder and stamp_ms to reconstruct the raw elbow analytically without oscillation.
+    if st.rigs[side].rig.calibrated && finite3(&shoulder_model) {
+        st.rigs[side].rig.shoulder_model = shoulder_model;
+        st.rigs[side].stamp_ms = now_ms;
     }
 }
 
@@ -1429,12 +1479,13 @@ pub fn commit_pose(
                 yaw: spring_pose.yaw * f,
                 travel: spring_pose.travel * f,
             };
+            super::physhands::bp_blade::publish_articulation(side, Articulation::default(), now_ms);
             continue;
         }
         if extension != 1.0 || amount == 0.0 {
             mode = MotionMode::Off;
         }
-        if mode != MotionMode::Off && impaling[side] {
+        if mode != MotionMode::Off && (impaling[side] || super::physhands::bp_blade::is_impaling(side)) {
             mode = MotionMode::Hold;
         }
         let sample = if mode == MotionMode::Off || mode == MotionMode::Hold {
@@ -1453,6 +1504,7 @@ pub fn commit_pose(
             status |= 1 << side;
         }
         blades[side].motion = st.springs[side].pose;
+        super::physhands::bp_blade::publish_articulation(side, blades[side].motion, now_ms);
         if st.springs[side].pose.active() {
             status |= 4 << side;
         }

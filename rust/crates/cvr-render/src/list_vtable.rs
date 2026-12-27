@@ -172,6 +172,37 @@ pub fn entry(list: *mut c_void) -> Option<&'static Entry> {
     entries().iter().find(|e| e.head[0] == table)
 }
 
+/// A list of the port's own, which the engine never gets: its methods are the runtime's from now on. The detours are there to
+/// follow what the engine records; for a list they have nothing to say about they cost more than the driver does. (A
+/// submission's own list of virtual geometry: 26 us for two barriers and a copy.)
+///
+/// The list gets a copy of its class' table, with what stood in the hooked slots before; other lists keep theirs.
+pub fn plain(list: *mut c_void) {
+    /// As many as there are methods in the newest version, or more: what lies behind them is never called.
+    const SLOTS: usize = 96;
+    static PLAIN: Mutex<Vec<(usize, &'static [usize])>> = Mutex::new(Vec::new());
+    let Some(e) = entry(list) else { return };
+    let mut known = PLAIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let table = known.iter().find(|p| p.0 == e.head[0]).map(|p| p.1).unwrap_or_else(|| {
+        // SAFETY: the class' table with the word before it, in the runtime's read-only data, which goes on behind it.
+        let mut all = unsafe { core::slice::from_raw_parts((e.head[0] as *const usize).sub(1), SLOTS + 1) }.to_vec();
+        for slot in 0..SLOTS {
+            if let Some(before) = crate::single_pass::before(e.head[0], slot) {
+                all[slot + 1] = before;
+            }
+        }
+        let slots = HEAD_SLOTS.iter().zip(&e.head[1..]).chain(TAIL_SLOTS.iter().map(|(s, _)| s).zip(&e.tail));
+        for (&slot, &original) in slots.filter(|(_, o)| **o != 0) {
+            all[slot + 1] = original;
+        }
+        let all: &'static [usize] = all.leak();
+        known.push((e.head[0], all));
+        all
+    });
+    // SAFETY: the caller's own list, which nobody else uses yet: the first word of the object is its table.
+    unsafe { *list.cast::<*const usize>() = table.as_ptr().add(1) };
+}
+
 /// The interface version's QueryInterface result and whether it is the same object and table.
 fn version<T: Interface>(list: &ID3D12GraphicsCommandList, table: usize) -> (HRESULT, bool) {
     match list.cast::<T>() {

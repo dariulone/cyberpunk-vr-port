@@ -1373,7 +1373,18 @@ fn retire_legacy_copies() {
     let archive_dir = paths::dir(Folder::Archive);
     if archive_dir.join("cyberpunkvrport.archive").is_file() {
         for dir in [archive_dir.to_path_buf(), legacy.clone()] {
-            for name in ["cpvr_blade_mark.archive", "cpvr_scope_housings.archive", "cpvr_lobby_controls.archive", "cpvr_hud_hints.archive"] {
+            for name in [
+                "cpvr_blade_mark.archive",
+                "cpvr_scope_housings.archive",
+                "cpvr_lobby_controls.archive",
+                "cpvr_hud_hints.archive",
+                "PhysicalCombatOverhaulVRMantisAssets.archive",
+                "PhysicalCombatOverhaulVRMantisAssets.archive.xl",
+                "PhysicalCombatOverhaulVRMantisHybrid.archive",
+                "PhysicalCombatOverhaulVRMantisHybrid.archive.xl",
+                "PhysicalCombatOverhaulVRMantisKatana.archive",
+                "PhysicalCombatOverhaulVRMantisKatana.archive.xl",
+            ] {
                 let old = dir.join(name);
                 if !old.is_file() {
                     continue;

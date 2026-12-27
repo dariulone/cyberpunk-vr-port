@@ -1,0 +1,1 @@
+meshoptimizer 1.3, commit 67a14bf4845963b35b67f857234ab3baf62260d9 (https://github.com/zeux/meshoptimizer); only the files the virtual geometry builder uses.

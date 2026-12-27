@@ -101,6 +101,7 @@
 //!   cascade_sampling  the cascades' active prefix and layout match, the gap along the light (CascadeSampling.hpp)
 //!   node_dispatch  the node dispatcher, once per node per view: attribution, the thread's node and view, the view
 //!              side, the grants and probes, the profiler, the epilogue snapshots (formerly NodeDispatch.cpp's hub)
+//!   monitors   what Windows says of the monitors, asked once a second (docs/cpu-economy-20261226.md)
 //!   mirror     the desktop mirror: the game-side copy or HUD composite with the readback probes on its fence,
 //!              and the present thread with its own queue, window and converting pass (formerly src/Stereo/Mirror.cpp)
 //!   stereo_dlss  Streamline and DLSS made to agree about two views: MAIN's ctx pinned, the history fix, VRCAM's camera
@@ -526,6 +527,7 @@ pub mod cascade_sampling;
 pub mod node_dispatch;
 #[cfg(feature = "rust-build")]
 pub mod mirror;
+pub mod monitors;
 pub(crate) mod mirror_shaders;
 #[cfg(feature = "rust-build")]
 pub mod single_pass_pipelines;
@@ -941,4 +943,6 @@ pub mod world_markers;
 #[cfg(feature = "rust-build")]
 pub mod ink_vram;
 pub mod streaming_heap_cache;
+pub mod occlusion_stability;
+pub mod virtual_geometry;
 pub mod vrs;

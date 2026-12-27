@@ -186,8 +186,16 @@ const DISTANT_SHADOW_BIT: u64 = 1 << 11;
 const GI_FEATURE_BIT: u64 = 1 << 31;
 /// The scope view's screen-space passes: AO (15), SSR (21) and planar SSR (22).
 const SCOPE_SCREEN_SPACE_BITS: u64 = (1 << 15) | (1 << 21) | (1 << 22);
-/// Render features 98 (both eyes in one frame) and 99, f1 bits 34/35: the scope view is one eye.
+/// Render features 98 (both eyes in one frame) and 99 (DynamicStereoController auto-convergence for Odyssey 3D
+/// stereo monitors), f1 bits 34/35: the scope view is one eye.
 const SCOPE_STEREO_BITS_F1: u64 = (1 << (98 - 64)) | (1 << (99 - 64));
+/// Feature 99 (`f1` bit 35): enables `CRenderNode_DynamicStereoController` (0x345E860, ~0.30 ms GPU + CPU readback).
+/// FlagCompute auto-sets 99 whenever 98 is set, and zero other render nodes read `f1` bit 35; VR drives its own
+/// OpenXR stereo convergence directly, so clearing 99 under engine stereo is 100% lossless.
+const DYNAMIC_STEREO_CONTROLLER_FLAG_F1: u64 = 1 << (99 - 64);
+/// Live switch: 1 = clear unused Feature 99 (`CRenderNode_DynamicStereoController`) under engine stereo (default).
+#[no_mangle]
+pub static CyberpunkVR_SkipDynamicStereo: AtomicU32 = AtomicU32::new(1);
 /// Graph feature 84, the shading-rate image.
 const SHADING_RATE_IMAGE_FLAG_F1: u64 = 1 << 20;
 /// Feature 87, tested per work (sub_1433E75A0 on view + 0x25B0, which +424531 copies from FlagCompute's result):
@@ -291,15 +299,39 @@ fn supported_hardware_flags(flags: u64) -> u64 {
 /// MAIN's f1 under engine stereo: feature 87 dropped while the port asks for no VRS (fixed VRS and adaptive cutoff
 /// off), the engine's own no-VRS state; dropping 84 leaves both nodes dispatching. Not pixel-identical in motion: at
 /// cutoff 0 the engine's node still coarsens some moving tiles (measured 2026-12-02: 4-32 % while yawing). Only
-/// cleared, so the engine's next FlagCompute restores it once one is back on. The hidden area alone does not keep it:
-/// on RDNA 3 ComputeShadingRateImage cost 0.265 ms for ~0.08 ms of coarse hidden tiles, and the side-by-side shader
-/// patches skip those pixels without it.
-fn main_f1_without_unused_rate_image(f1: u64, engine_stereo: bool, vrs_mode: i32, adaptive_cutoff: f32, hidden: bool, lights_mode: u32) -> u64 {
-    if engine_stereo && !crate::rate_foveation::rate_image_used(vrs_mode, adaptive_cutoff, hidden, lights_mode) {
+/// cleared, so the engine's next FlagCompute restores it once one is back on. When `skip_compute` is active, hidden
+/// area alone keeps feature 87 because `ComputeShadingRateImage` is skipped and `RATE_FOVEATION_CS` writes lossless
+/// 1x1-visible / 4x4-hidden tiles directly (~0.01 ms).
+fn main_f1_without_unused_rate_image(
+    f1: u64,
+    engine_stereo: bool,
+    vrs_mode: i32,
+    adaptive_cutoff: f32,
+    hidden: bool,
+    lights_mode: u32,
+    skip_compute: bool,
+) -> u64 {
+    if engine_stereo && !crate::rate_foveation::rate_image_used(vrs_mode, adaptive_cutoff, hidden, lights_mode, skip_compute) {
         f1 & !SHADING_RATE_USE_FLAG_F1
     } else {
         f1
     }
+}
+/// MAIN's f1 under engine stereo: Feature 99 (`CRenderNode_DynamicStereoController`, 0x345E860) is only for
+/// Odyssey 3D auto-convergence displays and has zero other readers in the frame graph.
+fn main_f1_without_unused_dynamic_stereo(f1: u64, engine_stereo: bool, skip: bool) -> u64 {
+    if engine_stereo && skip {
+        f1 & !DYNAMIC_STEREO_CONTROLLER_FLAG_F1
+    } else {
+        f1
+    }
+}
+fn skip_main_dynamic_stereo(f1: u64) -> u64 {
+    main_f1_without_unused_dynamic_stereo(
+        f1,
+        crate::engine_stereo::enabled(),
+        CyberpunkVR_SkipDynamicStereo.load(Relaxed) != 0,
+    )
 }
 /// The live inputs of main_f1_without_unused_rate_image.
 fn skip_main_rate_image(f1: u64) -> u64 {
@@ -312,6 +344,7 @@ fn skip_main_rate_image(f1: u64) -> u64 {
         crate::engine_vrs::cutoff(),
         hidden,
         crate::rate_foveation::lights_mode(),
+        crate::rate_foveation::hidden_skip_compute_active(),
     )
 }
 fn qword_is_pointer(q: u64) -> bool {
@@ -707,7 +740,7 @@ pub unsafe extern "C" fn cvr_fg_flag_compute(a1: *mut c_void, a2: i64, a3: i64, 
     if res != 0 && ctx != 0 && ctx == MAIN_CTX.load(Acquire) && read::<u64>(ctx + 0x28) == Some(0) {
         let out = res as usize;
         if let Some(f1) = read::<u64>(out + 8) {
-            let nf1 = skip_main_rate_image(f1);
+            let nf1 = skip_main_dynamic_stereo(skip_main_rate_image(f1));
             if nf1 != f1 {
                 write(out + 8, nf1);
             }
@@ -909,6 +942,11 @@ pub extern "C" fn cvr_fg_main_ctx() -> usize {
 #[no_mangle]
 pub extern "C" fn cvr_fg_vrcam_view() -> usize {
     VRCAM_VIEW.load(Acquire)
+}
+/// True once a PIP optics camera (`vr_optics_feed`) has been set up in `FlagCompute`.
+#[inline]
+pub fn optics_view_active() -> bool {
+    OPTICS_VIEW.load(Relaxed) != 0
 }
 /// PhysicalOpticsStereoReady (formerly Stereo/FrameGraph.cpp's, for the rig's provider natives): the auxiliary camera
 /// may start once the right eye has produced a fresh frame -- MAIN's view and the second view's distinct, keyed as the
@@ -1228,18 +1266,27 @@ mod tests {
         let f1 = BOOTSTRAP_MAIN_FLAGS[1] | SHADING_RATE_IMAGE_FLAG_F1 | SHADING_RATE_USE_FLAG_F1;
         let without = f1 & !SHADING_RATE_USE_FLAG_F1;
         assert_ne!(without & SHADING_RATE_IMAGE_FLAG_F1, 0, "84 stays as the engine set it");
-        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.0, true, 0), without);
-        assert_eq!(main_f1_without_unused_rate_image(f1, true, 1, 0.0, false, 0), f1);
-        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.1, false, 0), f1);
-        assert_eq!(main_f1_without_unused_rate_image(f1, false, 0, 0.0, true, 0), f1);
-        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, f32::NAN, true, 0), without);
-        assert_eq!(main_f1_without_unused_rate_image(without, true, 1, 0.0, false, 0), without);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.0, true, 0, false), without);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.0, true, 0, true), f1);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.0, false, 0, true), without);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 1, 0.0, false, 0, false), f1);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.1, false, 0, false), f1);
+        assert_eq!(main_f1_without_unused_rate_image(f1, false, 0, 0.0, true, 0, false), f1);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, f32::NAN, true, 0, false), without);
+        assert_eq!(main_f1_without_unused_rate_image(without, true, 1, 0.0, false, 0, false), without);
         // Foveated lighting VRS keeps feature 87 when hidden area is on, drops it when neither VRS nor hidden area is on.
-        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.0, true, 1), f1);
-        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.0, false, 1), without);
-        // An engine-stereo MAIN f1 from a live log: only bit 87 (f1 bit 23) goes.
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.0, true, 1, false), f1);
+        assert_eq!(main_f1_without_unused_rate_image(f1, true, 0, 0.0, false, 1, false), without);
+        // An engine-stereo MAIN f1 from a live log: only bit 87 (f1 bit 23) goes here.
         let live = 0x0000_000C_A0BF_8210u64;
         assert_ne!(live & SHADING_RATE_USE_FLAG_F1, 0);
-        assert_eq!(main_f1_without_unused_rate_image(live, true, 0, 0.0, true, 0), 0x0000_000C_A03F_8210);
+        assert_eq!(main_f1_without_unused_rate_image(live, true, 0, 0.0, true, 0, false), 0x0000_000C_A03F_8210);
+        // Feature 99 (f1 bit 35) clears cleanly under engine stereo while preserving Feature 98 (f1 bit 34).
+        let no_dyn = main_f1_without_unused_dynamic_stereo(live, true, true);
+        assert_eq!(no_dyn, 0x0000_0004_A0BF_8210);
+        assert_ne!(no_dyn & (1 << (98 - 64)), 0, "Feature 98 (engine stereo) stays set");
+        assert_eq!(no_dyn & DYNAMIC_STEREO_CONTROLLER_FLAG_F1, 0, "Feature 99 cleared");
+        assert_eq!(main_f1_without_unused_dynamic_stereo(live, false, true), live);
+        assert_eq!(main_f1_without_unused_dynamic_stereo(live, true, false), live);
     }
 }

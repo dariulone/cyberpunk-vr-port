@@ -26,7 +26,7 @@ pub mod limits;
 
 use self::limits as jl;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use cvr_engine::code::{read, readable_range};
+use cvr_engine::code::{read, read_bytes};
 use cvr_host::log;
 use cvr_physhands::person::{limit_grip_reach, GripControl, PersonAttachment, PersonContact};
 use red4ext_abi::handle::{Handle, WeakHandle};
@@ -344,6 +344,8 @@ struct State {
     entities: [WeakHandle; 2],
     native: Vec<NativePose>,
     next_native: usize,
+    verified_bufs: [(usize, usize, u32); 4],
+    verified_next: usize,
 }
 // SAFETY: the weak handles are only locked, compared and reset under the state's lock.
 unsafe impl Send for State {}
@@ -357,7 +359,14 @@ static NEXT_CLEANUP_AT: AtomicU64 = AtomicU64::new(0);
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
     let s = guard.get_or_insert_with(|| {
-        Box::new(State { grips: [Grip::new(), Grip::new()], entities: [WeakHandle::null(), WeakHandle::null()], native: (0..8).map(|_| NativePose::new()).collect(), next_native: 0 })
+        Box::new(State {
+            grips: [Grip::new(), Grip::new()],
+            entities: [WeakHandle::null(), WeakHandle::null()],
+            native: (0..8).map(|_| NativePose::new()).collect(),
+            next_native: 0,
+            verified_bufs: [(0, 0, 0); 4],
+            verified_next: 0,
+        })
     });
     f(s)
 }
@@ -1389,14 +1398,9 @@ unsafe fn apply_inner(st: &mut State, owner: usize, buf: usize, slots: u32) {
         }
     }
 }
-fn bone_named(names: usize, count: u32, name: &str) -> i32 {
+fn bone_named_in(names: &[u64], name: &str) -> i32 {
     let wanted = red4ext_abi::cname::CName::hashed(name).0;
-    for i in 0..count as usize {
-        if read::<u64>(names + i * 8) == Some(wanted) {
-            return i as i32;
-        }
-    }
-    -1
+    names.iter().position(|&h| h == wanted).map_or(-1, |i| i as i32)
 }
 fn begin(st: &mut State, side: usize, part: usize, entity: usize, object: usize, target: &V3) -> bool {
     if object == 0 {
@@ -1408,11 +1412,18 @@ fn begin(st: &mut State, side: usize, part: usize, entity: usize, object: usize,
     else {
         return false;
     };
-    if parents_n != names_n || names_n as usize > MAX_BONES {
+    if parents_n != names_n || names_n as usize > MAX_BONES || parents_at == 0 || names_at == 0 {
         return false;
     }
     let owner_a = rig;
     let Some(owner_b) = read::<usize>(object + 0x18) else { return false };
+    let n = names_n as usize;
+    let mut name_hashes = vec![0u64; n];
+    // SAFETY: `u64` is plain old data; 1 bulk SEH copy replaces ~2,500 individual SEH `read::<u64>` calls!
+    let names_bytes = unsafe { core::slice::from_raw_parts_mut(name_hashes.as_mut_ptr().cast::<u8>(), n * 8) };
+    if !read_bytes(names_at, names_bytes) {
+        return false;
+    }
     let g = &mut st.grips[side];
     if g.on {
         return false;
@@ -1426,10 +1437,13 @@ fn begin(st: &mut State, side: usize, part: usize, entity: usize, object: usize,
         return false;
     }
     g.bones = names_n;
-    for i in 0..names_n as usize {
-        let Some(p) = read::<i16>(parents_at + i * 2) else { return false };
-        g.parents[i] = p;
+    // SAFETY: `i16` is plain old data; 1 bulk SEH copy replaces `names_n` individual SEH `read::<i16>` calls.
+    let parents_bytes = unsafe { core::slice::from_raw_parts_mut(g.parents.as_mut_ptr().cast::<u8>(), n * 2) };
+    if !read_bytes(parents_at, parents_bytes) {
+        return false;
     }
+    st.verified_bufs = [(0, 0, 0); 4];
+    st.verified_next = 0;
     g.part = part;
     g.bounded = false;
     g.solved = GripPose::default();
@@ -1445,7 +1459,7 @@ fn begin(st: &mut State, side: usize, part: usize, entity: usize, object: usize,
     g.done_next = 0;
     g.again = 0;
     let add = |g: &mut Grip, name: &str, share: f32, most: f32| {
-        let b = bone_named(names_at, names_n, name);
+        let b = bone_named_in(&name_hashes, name);
         if b >= 0 && g.joint_count < MOST_JOINTS {
             g.joints[g.joint_count] = Joint { bone: b, share, most };
             g.joint_count += 1;
@@ -1454,9 +1468,9 @@ fn begin(st: &mut State, side: usize, part: usize, entity: usize, object: usize,
     if part <= LEG_R {
         const NAMES: [[&str; 3]; 4] =
             [["LeftArm", "LeftForeArm", "LeftHand"], ["RightArm", "RightForeArm", "RightHand"], ["LeftUpLeg", "LeftLeg", "LeftFoot"], ["RightUpLeg", "RightLeg", "RightFoot"]];
-        g.upper = bone_named(names_at, names_n, NAMES[part][0]);
-        g.mid = bone_named(names_at, names_n, NAMES[part][1]);
-        g.end = bone_named(names_at, names_n, NAMES[part][2]);
+        g.upper = bone_named_in(&name_hashes, NAMES[part][0]);
+        g.mid = bone_named_in(&name_hashes, NAMES[part][1]);
+        g.end = bone_named_in(&name_hashes, NAMES[part][2]);
         if g.upper < 0 || g.mid < 0 || g.end < 0 {
             log!("[npcgrip] this rig has no {} ({} {} {} of {} bones)\n", PART_NAMES[part], g.upper, g.mid, g.end, g.bones);
             return false;
@@ -1507,16 +1521,16 @@ fn begin(st: &mut State, side: usize, part: usize, entity: usize, object: usize,
             add(g, if part == ARM_L { "LeftShoulder" } else { "RightShoulder" }, 0.6, 0.45);
         }
     } else if part == PART_HEAD {
-        g.end = bone_named(names_at, names_n, "Head");
+        g.end = bone_named_in(&name_hashes, "Head");
         add(g, "Spine", 0.02, 0.02);
         add(g, "Spine1", 0.03, 0.03);
         add(g, "Spine2", 0.05, 0.05);
         add(g, "Spine3", 0.08, 0.07);
         add(g, "Neck", 0.5, 0.25);
         add(g, "Neck1", 0.7, 0.3);
-        g.chest = bone_named(names_at, names_n, "Spine3");
+        g.chest = bone_named_in(&name_hashes, "Spine3");
     } else {
-        g.end = bone_named(names_at, names_n, "Spine3");
+        g.end = bone_named_in(&name_hashes, "Spine3");
         add(g, "Spine", 0.3, 0.3);
         add(g, "Spine1", 0.5, 0.35);
         add(g, "Spine2", 0.7, 0.4);
@@ -1577,9 +1591,33 @@ fn apply(desc: usize) {
         return;
     }
     let (buf, track, slots) = args.unwrap_or((0, 0, 0));
-    // the buffer as the pass has it, all of it, or nothing is touched
-    let readable = buf != 0 && readable_range(buf, slots as usize * BONE);
     with(|st| {
+        // Validate buffer range under SEH (first + last qword), NEVER `VirtualQuery` (a page-table walk on
+        // CP2077's huge heap region costs 7-13 ms per call while holding `STATE.lock()` on worker threads!).
+        let readable = if buf >= 0x10000
+            && buf < 0x0000_7FFF_FFFF_FFFF
+            && (buf & 7) == 0
+            && owner != 0
+            && slots > 0
+            && slots as usize <= MAX_BONES * 2
+        {
+            let key = (owner, buf, slots);
+            if st.verified_bufs.contains(&key) {
+                true
+            } else {
+                let last_off = (slots as usize) * BONE - 8;
+                if read::<u64>(buf).is_some() && read::<u64>(buf + last_off).is_some() {
+                    let idx = st.verified_next & 3;
+                    st.verified_bufs[idx] = key;
+                    st.verified_next = st.verified_next.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            }
+        } else {
+            false
+        };
         if !interested && crate::vrik::physhands::api::tracing() {
             static REPORTED: AtomicUsize = AtomicUsize::new(0);
             for g in &st.grips {
@@ -1654,26 +1692,46 @@ pub fn grip(entity: &Handle, side: i32, part: i32, target: &[f32; 4], turn: &[f3
         return -1.0;
     }
     let (side, part) = (side as usize, part as usize);
-    with(|st| {
+    // Check under lock whether we need to call `object()` (heavy `worldAnimationSystem` scan) OUTSIDE `STATE.lock()`,
+    // so `redDispatcher` animation worker threads never stall waiting on GameThread!
+    let fast = with(|st| {
         reap_grips(st, 0, 0);
-        let mut answer = -1.0;
         let g = &mut st.grips[side];
         if target[3] < 0.5 {
             if g.on {
                 stop_anchor(g, &mut st.entities);
                 st.grips[side].letting = true;
             }
-            answer = 0.0;
+            publish_activity(st);
+            Some(0.0)
         } else if g.on && !g.letting && g.part == part {
             g.target = t;
             g.turn = rotation;
             g.asked = tick();
-            answer = g.miss;
-        } else if !entity.is_null() && !g.on {
-            if begin(st, side, part, entity.instance as usize, object(), &t) {
-                st.entities[side] = WeakHandle::from_handle(entity);
-                answer = 0.0;
-            }
+            let answer = g.miss;
+            publish_activity(st);
+            Some(answer)
+        } else if entity.is_null() || g.on {
+            publish_activity(st);
+            Some(-1.0)
+        } else {
+            None
+        }
+    });
+    if let Some(ans) = fast {
+        return ans;
+    }
+    let anim_obj = object();
+    if anim_obj == 0 {
+        return -1.0;
+    }
+    with(|st| {
+        reap_grips(st, 0, 0);
+        let mut answer = -1.0;
+        let g = &mut st.grips[side];
+        if !g.on && begin(st, side, part, entity.instance as usize, anim_obj, &t) {
+            st.entities[side] = WeakHandle::from_handle(entity);
+            answer = 0.0;
         }
         publish_activity(st);
         answer
@@ -1686,15 +1744,33 @@ pub fn grip_bind(entity: &Handle, side: i32, part: i32, segment: i32, owner: i32
         return -1.0;
     }
     let (side, part) = (side as usize, part as usize);
-    with(|st| {
+    let fast = with(|st| {
         reap_grips(st, 0, 0);
-        let mut answer = -1.0;
         let current = st.entities[side].lock();
         let g = &mut st.grips[side];
         if g.on && !g.letting && g.anchor.live && g.anchor.owner == owner && g.part == part && current.instance == entity.instance {
             g.asked = tick();
-            answer = g.miss;
-        } else if !g.on && begin(st, side, part, entity.instance as usize, object(), &[0.0; 3]) {
+            let answer = g.miss;
+            publish_activity(st);
+            Some(answer)
+        } else if g.on {
+            publish_activity(st);
+            Some(-1.0)
+        } else {
+            None
+        }
+    });
+    if let Some(ans) = fast {
+        return ans;
+    }
+    let anim_obj = object();
+    if anim_obj == 0 {
+        return -1.0;
+    }
+    with(|st| {
+        reap_grips(st, 0, 0);
+        let mut answer = -1.0;
+        if !st.grips[side].on && begin(st, side, part, entity.instance as usize, anim_obj, &[0.0; 3]) {
             let g = &mut st.grips[side];
             g.anchor.on = true;
             g.anchor.live = true;

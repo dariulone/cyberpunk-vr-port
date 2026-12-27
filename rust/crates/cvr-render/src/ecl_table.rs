@@ -234,7 +234,14 @@ extern "C" fn after(queue: Queue, count: u32, lists: Lists, boundary: u32, resou
     }
     crate::early_depth_native::cvr_ned_submitted(queue, count, lists);
     // SAFETY: the submission's queue and lists.
-    unsafe { cvr_image_pose_commit(queue, count, lists.cast_mut().cast()) };
+    unsafe {
+        cvr_image_pose_commit(queue, count, lists.cast_mut().cast());
+        #[cfg(feature = "rust-build")]
+        crate::virtual_geometry::lod::fences::executed(queue, count, lists.cast());
+        if !internal() {
+            crate::virtual_geometry::on_execute_command_lists(queue, count, lists);
+        }
+    }
 }
 unsafe extern "C" {
     /// camera::CommitImagePoseLists (cvr-rig's image_pose.rs).

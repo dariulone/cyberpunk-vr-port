@@ -454,6 +454,291 @@ def cell_side(ir):
 CELL_SIDE_BITS = struct.unpack('<Q', struct.pack('<d', struct.unpack('<f', struct.pack('<f', CELL_SIDE))[0]))[0]
 
 
+def _renumber_unnamed(ir):
+    start, end = ham.function_body(ir)
+    body = ir[start:end]
+    lines = body.splitlines()
+    old_to_new = {'0': '0'}
+    nxt = 1
+    for line in lines:
+        m = re.match(r'^; <label>:(\d+)', line)
+        if m:
+            old_to_new[m.group(1)] = str(nxt)
+            nxt += 1
+            continue
+        m = re.match(r'^  %(\d+) = ', line)
+        if m:
+            old_to_new[m.group(1)] = str(nxt)
+            nxt += 1
+    def repl(m):
+        return '%' + old_to_new.get(m.group(1), m.group(1))
+    out = []
+    for line in lines:
+        m = re.match(r'^(; <label>:)(\d+)(.*)$', line)
+        if m:
+            out.append(m.group(1) + old_to_new.get(m.group(2), m.group(2)) + re.sub(r'(?<![\w.])%(\d+)\b', repl, m.group(3)))
+        else:
+            out.append(re.sub(r'(?<![\w.])%(\d+)\b', repl, line))
+    return ir[:start] + '\n'.join(out) + ir[end:]
+
+
+def opt_tetra_probes(ir):
+    """Lossless optimizations for the GI tetrahedral light-probe gather (9f2bc696899b39a7 checkerboard and
+    812d405a279b6e85 full-res):
+    1. Replace the 2-element stack alloca [2 x i32] with a 1-bit select.
+    2. Vectorize the 9 scalar 4-byte Tetra [9 x float] bufferLoads inside the walk loop into 3 loads (4+4+1).
+    3. Fuse the 4x duplicate sqrt(dot(P-v)) + rsqrt(dot(v-P)) into 4x single NaN-safe rsqrt (dist = d2 * rsqrt).
+    4. Cut LitProbe ambient-cube bufferLoads in half (24 -> 12 max) by selecting the 3 active axis faces (+/-X,
+       +/-Y, +/-Z) via runtime byte offset from normal sign (the other 3 faces always had weight 0.0), and skip
+       all 3 loads for any tetrahedron vertex whose visibility/barycentric weight is 0.0."""
+    if '%struct.LitProbe' not in ir or '%struct.Tetra' not in ir:
+        return ir, 0
+    changed = 0
+
+    # 1. Eliminate alloca [2 x i32] -> 1-bit select
+    m_alloca = re.search(r'(?m)^  (%\d+) = alloca \[2 x i32\], align 4\n', ir)
+    if m_alloca:
+        av = m_alloca.group(1)
+        m_st = re.search(
+            r'(?m)^  (%\d+) = getelementptr inbounds \[2 x i32\], \[2 x i32\]\* ' + re.escape(av) + r', i32 0, i32 0\n'
+            r'  store i32 (%\d+), i32\* \1, align 4\n'
+            r'  (%\d+) = getelementptr inbounds \[2 x i32\], \[2 x i32\]\* ' + re.escape(av) + r', i32 0, i32 1\n'
+            r'  store i32 (%\d+), i32\* \3, align 4\n', ir)
+        m_ld = re.search(
+            r'(?m)^  (%\d+) = getelementptr \[2 x i32\], \[2 x i32\]\* ' + re.escape(av) + r', i32 0, i32 (%\d+)\n'
+            r'  (%\d+) = load i32, i32\* \1, align 4[^\n]*\n', ir)
+        if m_st and m_ld:
+            v0, v1, idx, dst = m_st.group(2), m_st.group(4), m_ld.group(2), m_ld.group(3)
+            ir = ir.replace(m_ld.group(0), f'  %gi.hi = icmp ne i32 {idx}, 0\n  {dst} = select i1 %gi.hi, i32 {v1}, i32 {v0}\n', 1)
+            ir = ir.replace(m_st.group(0), '', 1)
+            ir = ir.replace(m_alloca.group(0), '', 1)
+            changed += 1
+
+    # 2. Vectorize 9 scalar bufferLoad.f32 on Tetra [9 x float] -> 3 loads (offsets 0, 16, 32)
+    pat9 = ''
+    for off in range(0, 36, 4):
+        if off == 0:
+            pat9 += (r'(?m)^  (%\d+) = call %dx\.types\.ResRet\.f32 @dx\.op\.bufferLoad\.f32\(i32 68, '
+                     r'%dx\.types\.Handle (%\d+), i32 (%\d+), i32 0\)[^\n]*\n'
+                     r'  (%\d+) = extractvalue %dx\.types\.ResRet\.f32 \1, 0\n')
+        else:
+            pat9 += (r'  (%\d+) = call %dx\.types\.ResRet\.f32 @dx\.op\.bufferLoad\.f32\(i32 68, '
+                     r'%dx\.types\.Handle \2, i32 \3, i32 ' + str(off) + r'\)[^\n]*\n'
+                     r'  (%\d+) = extractvalue %dx\.types\.ResRet\.f32 %\d+, 0\n')
+    m9 = re.search(pat9, ir)
+    if m9:
+        th, tidx = m9.group(2), m9.group(3)
+        vals = [m9.group(4)] + [m9.group(4 + 2 * k) for k in range(1, 9)]
+        vec3 = '\n'.join([
+            f'  %tet.m0 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle {th}, i32 {tidx}, i32 0)',
+            f'  {vals[0]} = extractvalue %dx.types.ResRet.f32 %tet.m0, 0',
+            f'  {vals[1]} = extractvalue %dx.types.ResRet.f32 %tet.m0, 1',
+            f'  {vals[2]} = extractvalue %dx.types.ResRet.f32 %tet.m0, 2',
+            f'  {vals[3]} = extractvalue %dx.types.ResRet.f32 %tet.m0, 3',
+            f'  %tet.m1 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle {th}, i32 {tidx}, i32 16)',
+            f'  {vals[4]} = extractvalue %dx.types.ResRet.f32 %tet.m1, 0',
+            f'  {vals[5]} = extractvalue %dx.types.ResRet.f32 %tet.m1, 1',
+            f'  {vals[6]} = extractvalue %dx.types.ResRet.f32 %tet.m1, 2',
+            f'  {vals[7]} = extractvalue %dx.types.ResRet.f32 %tet.m1, 3',
+            f'  %tet.m2 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle {th}, i32 {tidx}, i32 32)',
+            f'  {vals[8]} = extractvalue %dx.types.ResRet.f32 %tet.m2, 0',
+        ]) + '\n'
+        ir = ir[:m9.start()] + vec3 + ir[m9.end():]
+        changed += 1
+
+    # 3. Fuse 4x sqrt(dot(P - v)) + 4x rsqrt(dot(v - P)) into 4x single NaN-safe rsqrt
+    # Match the 4 consecutive length blocks followed by 4 consecutive normalize+dot(N, dir) blocks
+    sq_pat = (
+        r'  (%\d+) = fsub fast float (%\d+), (%\d+)\n'
+        r'  (%\d+) = fsub fast float (%\d+), (%\d+)\n'
+        r'  (%\d+) = fsub fast float (%\d+), (%\d+)\n'
+        r'  (%\d+) = fmul fast float \1, \1\n'
+        r'  (%\d+) = fmul fast float \4, \4\n'
+        r'  (%\d+) = fadd fast float \11, \10\n'
+        r'  (%\d+) = fmul fast float \7, \7\n'
+        r'  (%\d+) = fadd fast float \12, \13\n'
+        r'  (%\d+) = call float @dx\.op\.unary\.f32\(i32 24, float \14\)[^\n]*\n'
+    )
+    rsq_pat = (
+        r'  (%\d+) = fsub fast float (%\d+), (%\d+)\n'
+        r'  (%\d+) = fsub fast float (%\d+), (%\d+)\n'
+        r'  (%\d+) = fsub fast float (%\d+), (%\d+)\n'
+        r'  (%\d+) = call float @dx\.op\.dot3\.f32\(i32 55, float \1, float \4, float \7, float \1, float \4, float \7\)[^\n]*\n'
+        r'  (%\d+) = call float @dx\.op\.unary\.f32\(i32 25, float \10\)[^\n]*\n'
+        r'  (%\d+) = fmul fast float \11, \1\n'
+        r'  (%\d+) = fmul fast float \11, \4\n'
+        r'  (%\d+) = fmul fast float \11, \7\n'
+        r'  (%\d+) = call float @dx\.op\.dot3\.f32\(i32 55, float (%\d+), float (%\d+), float (%\d+), float \12, float \13, float \14\)[^\n]*\n'
+    )
+    sq_matches = list(re.finditer(r'(?m)^' + sq_pat, ir))
+    rsq_matches = list(re.finditer(r'(?m)^' + rsq_pat, ir))
+    if len(sq_matches) >= 4 and len(rsq_matches) == 4 and sq_matches[-1].end() == rsq_matches[0].start():
+        sq4 = sq_matches[-4:]
+        eps = ham.lit(1e-12)
+        fused = []
+        for k, (sm, rm) in enumerate(zip(sq4, rsq_matches)):
+            # Verify P and v match
+            px, py, pz = sm.group(2), sm.group(5), sm.group(8)
+            vx, vy, vz = sm.group(3), sm.group(6), sm.group(9)
+            dist_v = sm.group(15)
+            ndot_v, nx, ny, nz = rm.group(15), rm.group(16), rm.group(17), rm.group(18)
+            if (rm.group(2), rm.group(5), rm.group(8)) != (vx, vy, vz) or (rm.group(3), rm.group(6), rm.group(9)) != (px, py, pz):
+                fused = None
+                break
+            fused += [
+                f'  %fd.ux{k} = fsub fast float {vx}, {px}',
+                f'  %fd.uy{k} = fsub fast float {vy}, {py}',
+                f'  %fd.uz{k} = fsub fast float {vz}, {pz}',
+                f'  %fd.d2_{k} = call float @dx.op.dot3.f32(i32 55, float %fd.ux{k}, float %fd.uy{k}, float %fd.uz{k}, float %fd.ux{k}, float %fd.uy{k}, float %fd.uz{k})',
+                f'  %fd.ds{k} = call float @dx.op.binary.f32(i32 35, float %fd.d2_{k}, float {eps})',
+                f'  %fd.inv{k} = call float @dx.op.unary.f32(i32 25, float %fd.ds{k})',
+                f'  {dist_v} = fmul fast float %fd.d2_{k}, %fd.inv{k}',
+                f'  %fd.dx{k} = fmul fast float %fd.inv{k}, %fd.ux{k}',
+                f'  %fd.dy{k} = fmul fast float %fd.inv{k}, %fd.uy{k}',
+                f'  %fd.dz{k} = fmul fast float %fd.inv{k}, %fd.uz{k}',
+                f'  {ndot_v} = call float @dx.op.dot3.f32(i32 55, float {nx}, float {ny}, float {nz}, float %fd.dx{k}, float %fd.dy{k}, float %fd.dz{k})',
+            ]
+        if fused:
+            ir = ir[:sq4[0].start()] + '\n'.join(fused) + '\n' + ir[rsq_matches[3].end():]
+            changed += 1
+
+    # 4. Cut LitProbe 6-face ambient-cube loads in half (24 -> 12 max) + weight > 0 early skip per vertex
+    m_nw = re.search(
+        r'(?m)^  (%\d+) = call float @dx\.op\.binary\.f32\(i32 35, float (%\d+), float 0\.000000e\+00\)[^\n]*\n'
+        r'  (%\d+) = call float @dx\.op\.binary\.f32\(i32 35, float (%\d+), float 0\.000000e\+00\)[^\n]*\n'
+        r'  (%\d+) = call float @dx\.op\.binary\.f32\(i32 35, float (%\d+), float 0\.000000e\+00\)[^\n]*\n'
+        r'  (%\d+) = fmul fast float \1, \1\n'
+        r'  (%\d+) = fmul fast float \3, \3\n'
+        r'  (%\d+) = fmul fast float \5, \5\n'
+        r'  (%\d+) = fsub fast float -0\.000000e\+00, \2\n'
+        r'  (%\d+) = fsub fast float -0\.000000e\+00, \4\n'
+        r'  (%\d+) = fsub fast float -0\.000000e\+00, \6\n'
+        r'  (%\d+) = call float @dx\.op\.binary\.f32\(i32 35, float \10, float 0\.000000e\+00\)[^\n]*\n'
+        r'  (%\d+) = call float @dx\.op\.binary\.f32\(i32 35, float \11, float 0\.000000e\+00\)[^\n]*\n'
+        r'  (%\d+) = call float @dx\.op\.binary\.f32\(i32 35, float \12, float 0\.000000e\+00\)[^\n]*\n'
+        r'  (%\d+) = fmul fast float \13, \13\n'
+        r'  (%\d+) = fmul fast float \14, \14\n'
+        r'  (%\d+) = fmul fast float \15, \15\n', ir)
+    if m_nw:
+        nx, ny, nz = m_nw.group(2), m_nw.group(4), m_nw.group(6)
+        # Find the enclosing block label (e.g. %1723)
+        pre_lbls = re.findall(r'(?m)^(?:; <label>:(\d+)|([A-Za-z_.$][\w.$]*):)', ir[:m_nw.start()])
+        eval_blk = pre_lbls[-1][0] or pre_lbls[-1][1]
+        # Match each of the 4 6-face LitProbe blocks right after m_nw
+        # Each probe block starts with bufferLoad(..., offset 0) and ends with 3 fmuls by wk (+ 3 fadds for k>0)
+        lp_face_re = re.compile(
+            r'(?m)^  %\d+ = call %dx\.types\.ResRet\.i32 @dx\.op\.bufferLoad\.i32\(i32 68, %dx\.types\.Handle (%\d+), i32 (%\d+), i32 0\)[^\n]*\n'
+            r'(?:  [^\n]+\n){70,82}?'
+            r'  (%\d+) = fmul fast float %\d+, (%\d+)\n'
+            r'  (%\d+) = fmul fast float %\d+, \4\n'
+            r'  (%\d+) = fmul fast float %\d+, \4\n'
+            r'(?:  (%\d+) = fadd fast float (?:\3, (%\d+)|(%\d+), \3)\n'
+            r'  (%\d+) = fadd fast float (?:\5, (%\d+)|(%\d+), \5)\n'
+            r'  (%\d+) = fadd fast float (?:\6, (%\d+)|(%\d+), \6)\n)?')
+        tail_txt = ir[m_nw.end():]
+        p_matches = list(lp_face_re.finditer(tail_txt))
+        if len(p_matches) == 4:
+            # Verify all 4 are in the same block (no labels between them)
+            span_end = p_matches[3].end()
+            if '\n; <label>:' not in tail_txt[:span_end]:
+                axis_setup = '\n'.join([
+                    f'  %lp.wx = fmul fast float {nx}, {nx}',
+                    f'  %lp.wy = fmul fast float {ny}, {ny}',
+                    f'  %lp.wz = fmul fast float {nz}, {nz}',
+                    f'  %lp.nx = fcmp fast olt float {nx}, 0.000000e+00',
+                    f'  %lp.ny = fcmp fast olt float {ny}, 0.000000e+00',
+                    f'  %lp.nz = fcmp fast olt float {nz}, 0.000000e+00',
+                    '  %lp.ox = select i1 %lp.nx, i32 8, i32 0',
+                    '  %lp.oy = select i1 %lp.ny, i32 24, i32 16',
+                    '  %lp.oz = select i1 %lp.nz, i32 40, i32 32',
+                ]) + '\n'
+                rebuilt = []
+                cur = 0
+                prev_blk = f'%{eval_blk}'
+                for k, pm in enumerate(p_matches):
+                    rebuilt.append(tail_txt[cur:pm.start()])
+                    lp_h, probe_idx, wk = pm.group(1), pm.group(2), pm.group(4)
+                    if k == 0:
+                        out_rgb = (pm.group(3), pm.group(5), pm.group(6))
+                        in_rgb = ('0.000000e+00', '0.000000e+00', '0.000000e+00')
+                    else:
+                        out_rgb = (pm.group(7), pm.group(10), pm.group(13))
+                        in_rgb = (pm.group(8) or pm.group(9), pm.group(11) or pm.group(12), pm.group(14) or pm.group(15))
+                        if not all(out_rgb) or not all(in_rgb):
+                            raise ValueError('LitProbe accumulate match failed for vertex %d' % k)
+                    blk_lines = [
+                        f'  %lp.on{k} = fcmp fast ogt float {wk}, 0.000000e+00',
+                        f'  br i1 %lp.on{k}, label %lp.ld{k}, label %lp.jn{k}',
+                        '',
+                        f'lp.ld{k}:',
+                        # X face
+                        f'  %lp.lx{k} = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle {lp_h}, i32 {probe_idx}, i32 %lp.ox)',
+                        f'  %lp.lx{k}0 = extractvalue %dx.types.ResRet.i32 %lp.lx{k}, 0',
+                        f'  %lp.lx{k}1 = extractvalue %dx.types.ResRet.i32 %lp.lx{k}, 1',
+                        f'  %lp.xr{k} = call float @dx.op.legacyF16ToF32(i32 131, i32 %lp.lx{k}0)',
+                        f'  %lp.xhi{k} = lshr i32 %lp.lx{k}0, 16',
+                        f'  %lp.xg{k} = call float @dx.op.legacyF16ToF32(i32 131, i32 %lp.xhi{k})',
+                        f'  %lp.xb{k} = call float @dx.op.legacyF16ToF32(i32 131, i32 %lp.lx{k}1)',
+                        f'  %lp.axr{k} = fmul fast float %lp.xr{k}, %lp.wx',
+                        f'  %lp.axg{k} = fmul fast float %lp.xg{k}, %lp.wx',
+                        f'  %lp.axb{k} = fmul fast float %lp.xb{k}, %lp.wx',
+                        # Y face
+                        f'  %lp.ly{k} = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle {lp_h}, i32 {probe_idx}, i32 %lp.oy)',
+                        f'  %lp.ly{k}0 = extractvalue %dx.types.ResRet.i32 %lp.ly{k}, 0',
+                        f'  %lp.ly{k}1 = extractvalue %dx.types.ResRet.i32 %lp.ly{k}, 1',
+                        f'  %lp.yr{k} = call float @dx.op.legacyF16ToF32(i32 131, i32 %lp.ly{k}0)',
+                        f'  %lp.yhi{k} = lshr i32 %lp.ly{k}0, 16',
+                        f'  %lp.yg{k} = call float @dx.op.legacyF16ToF32(i32 131, i32 %lp.yhi{k})',
+                        f'  %lp.yb{k} = call float @dx.op.legacyF16ToF32(i32 131, i32 %lp.ly{k}1)',
+                        f'  %lp.syr{k} = call float @dx.op.tertiary.f32(i32 46, float %lp.yr{k}, float %lp.wy, float %lp.axr{k})',
+                        f'  %lp.syg{k} = call float @dx.op.tertiary.f32(i32 46, float %lp.yg{k}, float %lp.wy, float %lp.axg{k})',
+                        f'  %lp.syb{k} = call float @dx.op.tertiary.f32(i32 46, float %lp.yb{k}, float %lp.wy, float %lp.axb{k})',
+                        # Z face
+                        f'  %lp.lz{k} = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle {lp_h}, i32 {probe_idx}, i32 %lp.oz)',
+                        f'  %lp.lz{k}0 = extractvalue %dx.types.ResRet.i32 %lp.lz{k}, 0',
+                        f'  %lp.lz{k}1 = extractvalue %dx.types.ResRet.i32 %lp.lz{k}, 1',
+                        f'  %lp.zr{k} = call float @dx.op.legacyF16ToF32(i32 131, i32 %lp.lz{k}0)',
+                        f'  %lp.zhi{k} = lshr i32 %lp.lz{k}0, 16',
+                        f'  %lp.zg{k} = call float @dx.op.legacyF16ToF32(i32 131, i32 %lp.zhi{k})',
+                        f'  %lp.zb{k} = call float @dx.op.legacyF16ToF32(i32 131, i32 %lp.lz{k}1)',
+                        f'  %lp.szr{k} = call float @dx.op.tertiary.f32(i32 46, float %lp.zr{k}, float %lp.wz, float %lp.syr{k})',
+                        f'  %lp.szg{k} = call float @dx.op.tertiary.f32(i32 46, float %lp.zg{k}, float %lp.wz, float %lp.syg{k})',
+                        f'  %lp.szb{k} = call float @dx.op.tertiary.f32(i32 46, float %lp.zb{k}, float %lp.wz, float %lp.syb{k})',
+                    ]
+                    if k == 0:
+                        blk_lines += [
+                            f'  %lp.cr{k} = fmul fast float %lp.szr{k}, {wk}',
+                            f'  %lp.cg{k} = fmul fast float %lp.szg{k}, {wk}',
+                            f'  %lp.cb{k} = fmul fast float %lp.szb{k}, {wk}',
+                        ]
+                    else:
+                        blk_lines += [
+                            f'  %lp.cr{k} = call float @dx.op.tertiary.f32(i32 46, float %lp.szr{k}, float {wk}, float {in_rgb[0]})',
+                            f'  %lp.cg{k} = call float @dx.op.tertiary.f32(i32 46, float %lp.szg{k}, float {wk}, float {in_rgb[1]})',
+                            f'  %lp.cb{k} = call float @dx.op.tertiary.f32(i32 46, float %lp.szb{k}, float {wk}, float {in_rgb[2]})',
+                        ]
+                    blk_lines += [
+                        f'  br label %lp.jn{k}',
+                        '',
+                        f'lp.jn{k}:',
+                        f'  {out_rgb[0]} = phi float [ %lp.cr{k}, %lp.ld{k} ], [ {in_rgb[0]}, {prev_blk} ]',
+                        f'  {out_rgb[1]} = phi float [ %lp.cg{k}, %lp.ld{k} ], [ {in_rgb[1]}, {prev_blk} ]',
+                        f'  {out_rgb[2]} = phi float [ %lp.cb{k}, %lp.ld{k} ], [ {in_rgb[2]}, {prev_blk} ]',
+                    ]
+                    rebuilt.append('\n'.join(blk_lines) + '\n')
+                    cur = pm.end()
+                    prev_blk = f'%lp.jn{k}'
+                rest = tail_txt[cur:]
+                # Update downstream PHIs referencing %eval_blk -> %lp.jn3
+                rest = re.sub(r', %' + re.escape(eval_blk) + r' \]', ', %lp.jn3 ]', rest)
+                ir = ir[:m_nw.start()] + axis_setup + ''.join(rebuilt) + rest
+                changed += 1
+
+    if changed:
+        ir = _renumber_unnamed(ir)
+    return ir, changed
+
+
 def _built_from(ir, value, leaf, depth=6):
     """`value` uses `leaf` within a few definitions."""
     frontier, seen = [value], set()
@@ -1452,6 +1737,8 @@ def build(original):
         sites += wet
         ir, cells = cell_side(ir)
         sites += cells
+        ir, tetra_opt = opt_tetra_probes(ir)
+        sites += tetra_opt
         ir, ccomp = cloud_composite_eye(ir)
         sites += ccomp
         ir, ctile = cloud_tile_classifier_eye(ir)

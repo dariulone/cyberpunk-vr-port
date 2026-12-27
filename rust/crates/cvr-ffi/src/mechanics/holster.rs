@@ -758,6 +758,11 @@ fn slot_in_wrist(pl: &Handle, side: i32, slot: Option<&str>) -> Option<Pose> {
     let wp = f3(native::<[f32; 4]>("VRBoneModelPos", &[Value::Int32(WRIST[side as usize])])?);
     let wq = qnorm(f4(native::<[f32; 4]>("VRBoneModelRot", &[Value::Int32(WRIST[side as usize])])?));
     let mp = world_to_model(sp)?;
+    // Exact `native/mantis/hold_guard.hpp` (`Reach = 2.5f`): refuse out-of-reach post-load/detached weapon poses
+    // so `learn_holds` never corrupts the saved wrist hold.
+    if dist(mp, [0.0; 3]) > 2.5 {
+        return None;
+    }
     let smq = model_q(sq)?;
     Some(Pose { p: qrot(qconj(wq), sub(mp, wp)), q: qmul(qconj(wq), smq) })
 }
@@ -2169,6 +2174,27 @@ fn span_dist(p: V3, a: V3, b: Option<V3>) -> f64 {
     }
     dist(p, add(a, scale(ab, t)))
 }
+/// Request the game's `EquipmentSystem` to draw `item_id` directly (used by `blade_protocol` when re-grabbing a detached copy).
+pub(super) fn request_draw_item_id(pl: &Handle, item_id: [u64; 2]) -> bool {
+    if pl.is_null() || (item_id[0] == 0 && item_id[1] == 0) {
+        return false;
+    }
+    let es = h(&super::game_system("GetScriptableSystemsContainer"), "Get", &[cn("EquipmentSystem")]);
+    let Some(class) = crate::script_call::class_any("DrawItemRequest") else { return false };
+    let r = unsafe { Handle::from_instance(class.create_instance()) };
+    unsafe {
+        if let Some(p) = crate::script_call::property(r.instance, "owner") {
+            let old = std::ptr::replace(p as *mut WeakHandle, WeakHandle::from_handle(pl));
+            drop(old);
+        }
+        if let Some(p) = crate::script_call::property(r.instance, "itemID") {
+            *(p as *mut [u64; 2]) = item_id;
+        }
+    }
+    let _ = m::<()>(&es, "QueueRequest", &[Value::Handle(&r)]);
+    true
+}
+
 fn draw(pl: &Handle, c: &Copy) {
     let es = h(&super::game_system("GetScriptableSystemsContainer"), "Get", &[cn("EquipmentSystem")]);
     let Some(class) = crate::script_call::class_any("DrawItemRequest") else { return };
@@ -2573,7 +2599,7 @@ fn hand(s: &mut State, pl: &Handle, held: &HashSet<u64>, real: &HashMap<u64, Han
         }
         if s.pull.is_some()
             || super::gun_flight::loose().is_some()
-            || super::blade_protocol::katana::is_active_loose()
+            || super::blade_protocol::katana::is_real_weapon_loose()
             || super::blade_protocol::katana::vetoes_stow(side as usize)
             || grip_owned_elsewhere(pl, side == 0)
         {
@@ -2759,7 +2785,11 @@ pub(super) fn nearest_reach_dist(side: usize) -> Option<f64> {
     let draw_side = if draw_left() { 0 } else { 1 };
     let mut best: Option<f64> = None;
     for c in s.copies.values() {
-        if !reachable(c) || side_of_copy(c, draw_side) != side as i32 || super::gun_flight::loose_item_key() == Some(c.key) {
+        if !reachable(c)
+            || side_of_copy(c, draw_side) != side as i32
+            || super::gun_flight::loose_item_key() == Some(c.key)
+            || super::blade_protocol::katana::loose_item_key() == Some(c.key)
+        {
             continue;
         }
         if let Some((a, b)) = grab_span(&pl, c) {
@@ -2850,6 +2880,18 @@ fn handoff_flying_copy(s: &mut State, pl: &Handle, draw_key: u64) {
         }
         super::gun_flight::restore_real_weapon(&fw, pl, hold);
     }
+}
+/// Look up the spawned holster visual copy entity for `item_key` (used by `planted_blade::remember_drawn`).
+pub(super) fn copy_entity_for(item_key: u64) -> Option<Handle> {
+    if item_key == 0 {
+        return None;
+    }
+    let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = g.as_ref()?;
+    s.copies
+        .get(&item_key)
+        .filter(|c| !c.entity.is_null())
+        .map(|c| c.entity.clone())
 }
 /// Called from `gun_flight` when a non-holster swap (weapon wheel / hotkeys) put another weapon into the hand
 /// while item `lk` was flying: detaches `lk`'s holster copy into `Mode::Flight` at `(p, q)` so it can finish
