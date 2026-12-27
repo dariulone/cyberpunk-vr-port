@@ -16,7 +16,7 @@
 //! (fixed_vrs's applied settings), the hidden area's visible ellipse and FOV in the eye's pixels.
 //!
 //! Live switches: `CyberpunkVR_RateFoveation` (1), `CyberpunkVR_RateFoveationLights` (0..2),
-//! `CyberpunkVR_RateFoveationSkipCompute` (1), `CyberpunkVR_RateFoveationScreenPasses` (0x37),
+//! `CyberpunkVR_RateFoveationSkipCompute` (1), `CyberpunkVR_RateFoveationScreenPasses` (0x17),
 //! `CyberpunkVR_RateFoveationViewportGuard` (1); counters:
 //! `CyberpunkVR_RateFoveationCounts` (passes, blocked, failures, images, draws-after),
 //! `CyberpunkVR_RateFoveationSkippedDispatches`, `CyberpunkVR_RateFoveationLightsDraws`,
@@ -402,16 +402,12 @@ pub const SCREEN_PASS_HEAT_HAZE: u32 = 1 << 2;
 pub const SCREEN_PASS_RAIN_4X4: u32 = 1 << 3;
 /// Post-DLSS `ApplyBloomAndTonemapping` (`0x3583490`) VRS: `2x2` MIN cap (uses dedicated output-res rate image).
 pub const SCREEN_PASS_BLOOM_TONEMAP: u32 = 1 << 4;
-/// Modifier: allow `4x4` outer-ring OVERRIDE on `ApplyBloomAndTonemapping` when bit 4 is set.
+/// Optional modifier: allow `4x4` outer-ring OVERRIDE on `ApplyBloomAndTonemapping` when bit 4 is set (default is `2x2` MIN cap).
 pub const SCREEN_PASS_BLOOM_TONEMAP_4X4: u32 = 1 << 5;
 const SCREEN_PASS_ENABLE_MASK: u32 =
     SCREEN_PASS_RAIN | SCREEN_PASS_SHADOWMASK | SCREEN_PASS_HEAT_HAZE | SCREEN_PASS_BLOOM_TONEMAP;
 pub const SCREEN_PASS_DEFAULT_MASK: u32 =
-    SCREEN_PASS_RAIN
-        | SCREEN_PASS_SHADOWMASK
-        | SCREEN_PASS_HEAT_HAZE
-        | SCREEN_PASS_BLOOM_TONEMAP
-        | SCREEN_PASS_BLOOM_TONEMAP_4X4;
+    SCREEN_PASS_RAIN | SCREEN_PASS_SHADOWMASK | SCREEN_PASS_HEAT_HAZE | SCREEN_PASS_BLOOM_TONEMAP;
 
 /// Whether any pre-DLSS or post-DLSS fullscreen VRS pass is enabled (modifier bits alone do not activate).
 pub fn screen_vrs_active(lights_mode: u32, screen_mask: u32) -> bool {
@@ -695,7 +691,7 @@ mod frame {
     /// (decoupled from `CyberpunkVR_RateFoveationLights` so disabling `RenderLightsIntegrate` VRS keeps these passes):
     /// bit 0 = ScreenSpaceRain, bit 1 = RenderShadowmask, bit 2 = ScreenSpaceHeatHaze,
     /// bit 3 = allow 4x4 outer ring on ScreenSpaceRain,
-    /// bit 4 = ApplyBloomAndTonemapping 2x2 MIN, bit 5 = 4x4 OVERRIDE outer ring (default 0x37).
+    /// bit 4 = ApplyBloomAndTonemapping 2x2 MIN, bit 5 = 4x4 OVERRIDE outer ring (default 0x17).
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveationScreenPasses: AtomicU32 = AtomicU32::new(SCREEN_PASS_DEFAULT_MASK);
     /// Live switch: 1 disables screen-space VRS image lookup on draws whose viewport does not match
@@ -1279,6 +1275,9 @@ mod frame {
         if !active {
             return guard;
         }
+        if instances != 1 || !matches!(count, 3 | 4 | 6) {
+            return guard;
+        }
         let render_eye = crate::engine_stereo::eye_size();
         let (lw, lh) = crate::engine_stereo::launcher_size();
         let launcher_eye = if lw > 0 && lh > 0 { (lw as u32, lh as u32) } else { (0, 0) };
@@ -1290,9 +1289,6 @@ mod frame {
             if (launcher_eye.0 > 0 && launcher_eye.1 > 0) || (cand.0 >= cur_w && cand.1 >= cur_h) {
                 OBSERVED_POST_EYE.store(packed, Relaxed);
             }
-        }
-        if instances != 1 || !matches!(count, 3 | 4 | 6) {
-            return guard;
         }
         let Some((resource, out_eye)) = ({
             let g = POST_IMAGE.lock().unwrap_or_else(|p| p.into_inner());
@@ -2316,6 +2312,7 @@ mod frame {
             // SAFETY: querying immutable command-list type on the live recording list.
             && unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT
         {
+            // Always use a dedicated SHADING_RATE_SOURCE ring (even when out_eye == eye at native/DLAA) so we never alias the game-owned pre-DLSS rate image across post-DLSS barriers.
             resolve_post_eye().and_then(|out_eye| {
                 let post_tiles = ((out_eye.0.saturating_mul(2)).div_ceil(pass.tile), out_eye.1.div_ceil(pass.tile));
                 let (post_axes, post_hidden) = eyes(out_eye);
@@ -2804,10 +2801,10 @@ mod tests {
         assert!(!screen_vrs_active(0, 0));
         assert!(!screen_vrs_active(0, SCREEN_PASS_BLOOM_TONEMAP_4X4));
         assert!(screen_vrs_active(0, SCREEN_PASS_BLOOM_TONEMAP));
-        // Off without bit 4; enabled at 4x4 OVERRIDE in default mask (0x37).
+        // Off without bit 4; enabled at 2x2 MIN in default mask (0x17).
         let pre_only = SCREEN_PASS_RAIN | SCREEN_PASS_SHADOWMASK | SCREEN_PASS_HEAT_HAZE;
         assert_eq!(bloom_vrs_params(pre_only, 0, 0, 6128, 3080, out_eye), None);
-        assert_eq!(bloom_vrs_params(SCREEN_PASS_DEFAULT_MASK, 0, 0, 6128, 3080, out_eye), Some((0, [0, 1])));
+        assert_eq!(bloom_vrs_params(SCREEN_PASS_DEFAULT_MASK, 0, 0, 6128, 3080, out_eye), Some((5, [0, 2])));
         assert_eq!(bloom_vrs_params(SCREEN_PASS_BLOOM_TONEMAP_4X4, 0, 0, 6128, 3080, out_eye), None);
         // 2x2 MIN on SBS and single-eye full-output viewports.
         assert_eq!(bloom_vrs_params(SCREEN_PASS_BLOOM_TONEMAP, 0, 0, 6128, 3080, out_eye), Some((5, [0, 2])));
