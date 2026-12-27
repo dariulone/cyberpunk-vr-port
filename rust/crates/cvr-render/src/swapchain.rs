@@ -1027,6 +1027,7 @@ fn forced_size(name: &str, width: u32, height: u32) -> (u32, u32) {
 fn invalidate_swapchain_caches() {
     let r = rt();
     crate::hud_frame::invalidate();
+    crate::rate_foveation::invalidate_output_size();
     overlay_invalidate_swapchain_resources();
     (r.desktop_mirror_invalidate)();
     cvr_xr::presented::cvr_xr_presented_release();

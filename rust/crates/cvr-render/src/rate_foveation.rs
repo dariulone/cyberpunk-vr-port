@@ -16,11 +16,12 @@
 //! (fixed_vrs's applied settings), the hidden area's visible ellipse and FOV in the eye's pixels.
 //!
 //! Live switches: `CyberpunkVR_RateFoveation` (1), `CyberpunkVR_RateFoveationLights` (0..2),
-//! `CyberpunkVR_RateFoveationSkipCompute` (1), `CyberpunkVR_RateFoveationScreenPasses` (0x7),
+//! `CyberpunkVR_RateFoveationSkipCompute` (1), `CyberpunkVR_RateFoveationScreenPasses` (0x37),
 //! `CyberpunkVR_RateFoveationViewportGuard` (1); counters:
 //! `CyberpunkVR_RateFoveationCounts` (passes, blocked, failures, images, draws-after),
 //! `CyberpunkVR_RateFoveationSkippedDispatches`, `CyberpunkVR_RateFoveationLightsDraws`,
 //! `CyberpunkVR_RateFoveationScreenDraws` (`[Rain, Shadowmask, HeatHaze]`),
+//! `CyberpunkVR_RateFoveationBloomDraws` (`[DrawInstanced, DrawIndexedInstanced]`),
 //! `CyberpunkVR_RateFoveationMismatchGuards`.
 
 
@@ -389,6 +390,8 @@ pub const RENDER_LIGHTS_INTEGRATE_NODE: u32 = 0x357_23C0;
 pub const SCREEN_SPACE_RAIN_NODE: u32 = 0x358_E020;
 pub const RENDER_SHADOWMASK_NODE: u32 = 0x355_4D80;
 pub const SCREEN_SPACE_HEAT_HAZE_NODE: u32 = 0x358_FB30;
+/// Post-DLSS fullscreen pixel-shader node RVA eligible for dedicated output-res eye-tracked VRS.
+pub const APPLY_BLOOM_AND_TONEMAPPING_NODE: u32 = 0x358_3490;
 
 /// Bitmask flags for `CyberpunkVR_RateFoveationScreenPasses` (active whenever eye-tracked VRS is wanted,
 /// independent of `RenderLightsIntegrate` `lights_mode`).
@@ -397,12 +400,69 @@ pub const SCREEN_PASS_SHADOWMASK: u32 = 1 << 1;
 pub const SCREEN_PASS_HEAT_HAZE: u32 = 1 << 2;
 /// Optional modifier: allow `4x4` outer-ring OVERRIDE on `ScreenSpaceRain` (default is `2x2` MIN cap).
 pub const SCREEN_PASS_RAIN_4X4: u32 = 1 << 3;
+/// Post-DLSS `ApplyBloomAndTonemapping` (`0x3583490`) VRS: `2x2` MIN cap (uses dedicated output-res rate image).
+pub const SCREEN_PASS_BLOOM_TONEMAP: u32 = 1 << 4;
+/// Modifier: allow `4x4` outer-ring OVERRIDE on `ApplyBloomAndTonemapping` when bit 4 is set.
+pub const SCREEN_PASS_BLOOM_TONEMAP_4X4: u32 = 1 << 5;
+const SCREEN_PASS_ENABLE_MASK: u32 =
+    SCREEN_PASS_RAIN | SCREEN_PASS_SHADOWMASK | SCREEN_PASS_HEAT_HAZE | SCREEN_PASS_BLOOM_TONEMAP;
 pub const SCREEN_PASS_DEFAULT_MASK: u32 =
-    SCREEN_PASS_RAIN | SCREEN_PASS_SHADOWMASK | SCREEN_PASS_HEAT_HAZE;
+    SCREEN_PASS_RAIN
+        | SCREEN_PASS_SHADOWMASK
+        | SCREEN_PASS_HEAT_HAZE
+        | SCREEN_PASS_BLOOM_TONEMAP
+        | SCREEN_PASS_BLOOM_TONEMAP_4X4;
 
-/// Whether any pre-DLSS fullscreen VRS pass (`RenderLightsIntegrate` or the decoupled screen passes) is enabled.
+/// Whether any pre-DLSS or post-DLSS fullscreen VRS pass is enabled (modifier bits alone do not activate).
 pub fn screen_vrs_active(lights_mode: u32, screen_mask: u32) -> bool {
-    lights_mode != 0 || (screen_mask & SCREEN_PASS_DEFAULT_MASK) != 0
+    lights_mode != 0 || (screen_mask & SCREEN_PASS_ENABLE_MASK) != 0
+}
+
+/// Validates a viewport observed in `ApplyBloomAndTonemapping` (`0x3583490`) as a full-output SBS target.
+/// Under DLSS/FSR Performance or Ultra Performance, padded half-res bloom mip 0 (`3072x1664` for `6128x3080`
+/// output) exceeds `2 * render_eye` — so when `launcher_eye` is known we anchor against output size instead.
+pub fn observe_post_eye_candidate(
+    vp_x: u32,
+    vp_y: u32,
+    vp_w: u32,
+    vp_h: u32,
+    render_eye: (u32, u32),
+    launcher_eye: (u32, u32),
+) -> Option<(u32, u32)> {
+    if vp_x != 0
+        || vp_y != 0
+        || vp_w % 2 != 0
+        || vp_w > 16384
+        || vp_h > 8192
+        || render_eye.0 == 0
+        || render_eye.1 == 0
+    {
+        return None;
+    }
+    let min_ok = if launcher_eye.0 > 0 && launcher_eye.1 > 0 {
+        vp_w >= launcher_eye.0.saturating_mul(2).saturating_sub(16)
+            && vp_h >= launcher_eye.1.saturating_sub(16)
+    } else {
+        vp_w >= render_eye.0.saturating_mul(2) && vp_h >= render_eye.1
+    };
+    min_ok.then_some((vp_w / 2, vp_h))
+}
+
+/// Decides `(rate, combiners)` for a full-output `ApplyBloomAndTonemapping` (`0x3583490`) draw.
+/// Uses the dedicated post-DLSS output-resolution eye size `out_eye`.
+pub fn bloom_vrs_params(
+    screen_mask: u32,
+    vp_x: u32,
+    vp_y: u32,
+    vp_w: u32,
+    vp_h: u32,
+    out_eye: (u32, u32),
+) -> Option<(i32, [i32; 2])> {
+    if screen_mask & SCREEN_PASS_BLOOM_TONEMAP == 0 {
+        return None;
+    }
+    let effective_mode = if screen_mask & SCREEN_PASS_BLOOM_TONEMAP_4X4 != 0 { 2 } else { 1 };
+    lights_vrs_params(effective_mode, vp_x, vp_y, vp_w, vp_h, out_eye)
 }
 
 /// Decides the per-draw shading rate and combiners for a fullscreen `RenderLightsIntegrate` draw.
@@ -631,10 +691,11 @@ mod frame {
     /// Number of skipped engine shading-rate compute dispatches.
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveationSkippedDispatches: AtomicU64 = AtomicU64::new(0);
-    /// Live bitmask for additional pre-DLSS fullscreen PS passes wrapped with eye-tracked VRS whenever VRS is wanted
+    /// Live bitmask for additional pre- and post-DLSS fullscreen PS passes wrapped with eye-tracked VRS whenever VRS is wanted
     /// (decoupled from `CyberpunkVR_RateFoveationLights` so disabling `RenderLightsIntegrate` VRS keeps these passes):
     /// bit 0 = ScreenSpaceRain, bit 1 = RenderShadowmask, bit 2 = ScreenSpaceHeatHaze,
-    /// bit 3 = allow 4x4 outer ring on ScreenSpaceRain.
+    /// bit 3 = allow 4x4 outer ring on ScreenSpaceRain,
+    /// bit 4 = ApplyBloomAndTonemapping 2x2 MIN, bit 5 = 4x4 OVERRIDE outer ring (default 0x37).
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveationScreenPasses: AtomicU32 = AtomicU32::new(SCREEN_PASS_DEFAULT_MASK);
     /// Live switch: 1 disables screen-space VRS image lookup on draws whose viewport does not match
@@ -644,6 +705,9 @@ mod frame {
     /// Full-res wrapped draw counts for `[ScreenSpaceRain, RenderShadowmask, ScreenSpaceHeatHaze]`.
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveationScreenDraws: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// Wrapped full-output `ApplyBloomAndTonemapping` (`0x3583490`) draw counts: `[DrawInstanced, DrawIndexedInstanced]`.
+    #[unsafe(no_mangle)]
+    pub static CyberpunkVR_RateFoveationBloomDraws: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     /// Full-res RenderLightsIntegrate draws wrapped with eye-tracked VRS.
     #[unsafe(no_mangle)]
     pub static CyberpunkVR_RateFoveationLightsDraws: AtomicU64 = AtomicU64::new(0);
@@ -827,6 +891,25 @@ mod frame {
     // SAFETY: free-threaded COM object, accessed under the mutex.
     unsafe impl Send for FoveatedImage {}
     static LAST_IMAGE: Mutex<Option<FoveatedImage>> = Mutex::new(None);
+    /// Dedicated post-DLSS output-resolution shading-rate image for `ApplyBloomAndTonemapping` (`0x3583490`).
+    static POST_IMAGE: Mutex<Option<FoveatedImage>> = Mutex::new(None);
+    /// Packed `(out_eye_w << 32) | out_eye_h` observed from full-output SBS `0x3583490` draws.
+    static OBSERVED_POST_EYE: AtomicU64 = AtomicU64::new(0);
+    /// Distinct `(vp_x, vp_y, vp_w, vp_h, count, indexed)` logged once under probe mode 3.
+    static BLOOM_LOGGED: Mutex<Vec<(u32, u32, u32, u32, u32, bool)>> = Mutex::new(Vec::new());
+    fn post_vrs_wanted() -> bool {
+        WANTED.load(Relaxed) && (CyberpunkVR_RateFoveationScreenPasses.load(Relaxed) & SCREEN_PASS_BLOOM_TONEMAP) != 0
+    }
+    fn resolve_post_eye() -> Option<(u32, u32)> {
+        let packed = OBSERVED_POST_EYE.load(Relaxed);
+        let eye = if packed != 0 {
+            ((packed >> 32) as u32, packed as u32)
+        } else {
+            let (lw, lh) = crate::engine_stereo::launcher_size();
+            if lw > 0 && lh > 0 { (lw as u32, lh as u32) } else { return None }
+        };
+        (eye.0 >= 1 && eye.0 <= 8192 && eye.1 >= 1 && eye.1 <= 8192).then_some(eye)
+    }
     /// Maximum D3D12 viewports per pipeline (`D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE`).
     const MAX_LIST_VIEWPORTS: usize = 16;
     /// Per-list engine-side viewport & VRS state for `RenderLightsIntegrate` VRS and mismatched-viewport guarding.
@@ -998,9 +1081,9 @@ mod frame {
     type SetRateFn = unsafe extern "system" fn(*mut c_void, i32, *const i32);
     type SetImageFn = unsafe extern "system" fn(*mut c_void, *mut c_void);
 
-    /// Scoped RAII guard that binds the eye-tracked shading-rate image for a single pre-DLSS fullscreen draw
-    /// (`RenderLightsIntegrate`, `ScreenSpaceRain`, `RenderShadowmask`, `ScreenSpaceHeatHaze`) and restores
-    /// the list's exact engine-side shading rate and image on drop.
+    /// Scoped RAII guard that binds the eye-tracked shading-rate image for a single fullscreen draw
+    /// (`RenderLightsIntegrate`, `ScreenSpaceRain`, `RenderShadowmask`, `ScreenSpaceHeatHaze`,
+    /// `ApplyBloomAndTonemapping`) and restores the list's exact engine-side shading rate and image on drop.
     pub struct LightsVrsGuard {
         list: *mut c_void,
         set_rate: Option<SetRateFn>,
@@ -1128,6 +1211,119 @@ mod frame {
                 );
             }
         }
+        guard
+    }
+
+    /// Wraps eligible full-output `ApplyBloomAndTonemapping` (`0x3583490`) fullscreen draws with the dedicated
+    /// post-DLSS output-resolution eye-tracked shading-rate image.
+    ///
+    /// # Safety
+    /// `list` is a live graphics command list being recorded on this thread; `set_rate_addr` and `set_image_addr`
+    /// are its original `RSSetShadingRate` / `RSSetShadingRateImage` vtable addresses.
+    pub unsafe fn begin_bloom_draw(
+        list: *mut c_void,
+        node: u32,
+        count: u32,
+        instances: u32,
+        indexed: bool,
+        set_rate_addr: usize,
+        set_image_addr: usize,
+    ) -> LightsVrsGuard {
+        let mut guard = LightsVrsGuard {
+            list,
+            set_rate: None,
+            set_image: None,
+            saved_rate: 0,
+            saved_combiners: [0, 0],
+            saved_image: core::ptr::null_mut(),
+        };
+        if node != APPLY_BLOOM_AND_TONEMAPPING_NODE
+            || list.is_null()
+            || set_rate_addr == 0
+            || set_image_addr == 0
+            || internal()
+        {
+            return guard;
+        }
+        let probe = CyberpunkVR_RateFoveationProbe.load(Relaxed) == 3;
+        let screen_mask = CyberpunkVR_RateFoveationScreenPasses.load(Relaxed);
+        let active = WANTED.load(Relaxed)
+            && PASS_STATE.load(Acquire) == 1
+            && (screen_mask & SCREEN_PASS_BLOOM_TONEMAP) != 0;
+        if !probe && !active {
+            return guard;
+        }
+        let Some((vp0, saved_rate, saved_combiners, saved_image)) = find_list_vrs(list, false)
+            .filter(|s| s.active && s.known && s.vp_count == 1)
+            .and_then(|s| viewport_to_u32(s.vp[0]).map(|vp0| (vp0, s.rate, s.combiners, s.image)))
+        else {
+            return guard;
+        };
+        let [vp_x, vp_y, vp_w, vp_h] = vp0;
+        if probe {
+            let key = (vp_x, vp_y, vp_w, vp_h, count, indexed);
+            let mut logged = BLOOM_LOGGED.lock().unwrap_or_else(|p| p.into_inner());
+            if logged.len() < 32 && !logged.contains(&key) {
+                logged.push(key);
+                cvr_host::log!(
+                    "[rate-foveation] bloom draw vp=({},{},{}x{}) count={} indexed={}\n",
+                    vp_x,
+                    vp_y,
+                    vp_w,
+                    vp_h,
+                    count,
+                    indexed as i32
+                );
+            }
+        }
+        if !active {
+            return guard;
+        }
+        let render_eye = crate::engine_stereo::eye_size();
+        let (lw, lh) = crate::engine_stereo::launcher_size();
+        let launcher_eye = if lw > 0 && lh > 0 { (lw as u32, lh as u32) } else { (0, 0) };
+        if let Some(cand) = observe_post_eye_candidate(vp_x, vp_y, vp_w, vp_h, render_eye, launcher_eye) {
+            // Monotonic max when launcher_eye is unknown so smaller mips never clobber the full-output eye size.
+            let packed = pack_eye(cand);
+            let cur = OBSERVED_POST_EYE.load(Relaxed);
+            let (cur_w, cur_h) = if cur != 0 { ((cur >> 32) as u32, cur as u32) } else { (0, 0) };
+            if (launcher_eye.0 > 0 && launcher_eye.1 > 0) || (cand.0 >= cur_w && cand.1 >= cur_h) {
+                OBSERVED_POST_EYE.store(packed, Relaxed);
+            }
+        }
+        if instances != 1 || !matches!(count, 3 | 4 | 6) {
+            return guard;
+        }
+        let Some((resource, out_eye)) = ({
+            let g = POST_IMAGE.lock().unwrap_or_else(|p| p.into_inner());
+            g.as_ref().map(|f| (f.resource.clone(), f.eye))
+        }) else {
+            return guard;
+        };
+        let Some((rate, combiners)) = bloom_vrs_params(screen_mask, vp_x, vp_y, vp_w, vp_h, out_eye) else {
+            return guard;
+        };
+        let raw = resource.as_raw();
+        // SAFETY: live command list; retain the dedicated post-DLSS shading-rate image for GPU lifetime.
+        let kept = unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list) }
+            .is_some_and(|l| cvr_gpu::command_resources::keep(l, &[raw]));
+        if !kept {
+            return guard;
+        }
+        // SAFETY: validated non-zero original vtable pointers for this command list.
+        let set_rate: SetRateFn = unsafe { core::mem::transmute(set_rate_addr) };
+        let set_image: SetImageFn = unsafe { core::mem::transmute(set_image_addr) };
+        guard.set_rate = Some(set_rate);
+        guard.set_image = Some(set_image);
+        guard.saved_rate = saved_rate;
+        guard.saved_combiners = saved_combiners;
+        guard.saved_image = saved_image as *mut c_void;
+        // SAFETY: original setters with retained shading-rate image and valid rate/combiners.
+        unsafe {
+            set_image(list, raw);
+            set_rate(list, rate, combiners.as_ptr());
+        }
+        CyberpunkVR_RateFoveationBloomDraws[indexed as usize].fetch_add(1, Relaxed);
         guard
     }
 
@@ -1429,6 +1625,8 @@ mod frame {
 
     /// UAV slots for the engine's images: one is rewritten only when a sixteenth new image arrives.
     const SLOTS: usize = 16;
+    const POST_RING: usize = 8;
+    const POST_UAV_SLOTS: usize = 16;
     struct Pass {
         root: ID3D12RootSignature,
         pso: ID3D12PipelineState,
@@ -1436,6 +1634,11 @@ mod frame {
         /// The images given a UAV (slot i of the heap), oldest replaced first.
         images: [Option<ID3D12Resource>; SLOTS],
         next: usize,
+        /// Dedicated ring of post-DLSS output-res shading-rate images: `(resource, tiles, heap_uav_slot)`.
+        post_images: [Option<(ID3D12Resource, (u32, u32), usize)>; POST_RING],
+        post_next: usize,
+        /// Rotating UAV descriptor slot cursor within `SLOTS..SLOTS + POST_UAV_SLOTS` so resize never overwrites a live descriptor.
+        post_uav_next: usize,
         stride: u32,
         tile: u32,
         additional: bool,
@@ -1485,6 +1688,10 @@ mod frame {
         let _ = SKIP_STATE.fetch_update(AcqRel, Acquire, |cur| Some(advance_skip_state(cur, eligible)));
         if !wanted || !lights_tracking() {
             let mut g = LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner());
+            *g = None;
+        }
+        if !wanted || !post_vrs_wanted() {
+            let mut g = POST_IMAGE.lock().unwrap_or_else(|p| p.into_inner());
             *g = None;
         }
         probe_tick();
@@ -1713,6 +1920,7 @@ mod frame {
             disarm_skip();
             clear_foveated_image();
             *LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *POST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
             count(1);
             return;
         }
@@ -1722,8 +1930,15 @@ mod frame {
             disarm_skip();
             clear_foveated_image();
             *LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *POST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
             count(2);
         }
+    }
+
+    /// Clears cached post-DLSS output-resolution shading-rate state on swapchain resize / recreation.
+    pub fn invalidate_output_size() {
+        OBSERVED_POST_EYE.store(0, Relaxed);
+        *POST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// Release D3D12 COM objects (PSO, root signature, descriptor heap, cached rate images, readback probe)
@@ -1742,6 +1957,9 @@ mod frame {
         }
         *PROBE.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *PASS.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *POST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        OBSERVED_POST_EYE.store(0, Relaxed);
+        BLOOM_LOGGED.lock().unwrap_or_else(|p| p.into_inner()).clear();
         clear_foveated_image();
         MISMATCH_LOGGED.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
@@ -1813,7 +2031,7 @@ mod frame {
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: SLOTS as u32,
+                    NumDescriptors: (SLOTS + POST_UAV_SLOTS) as u32,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     ..Default::default()
                 })
@@ -1830,6 +2048,9 @@ mod frame {
                 heap,
                 images: Default::default(),
                 next: 0,
+                post_images: Default::default(),
+                post_next: 0,
+                post_uav_next: 0,
                 stride: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 tile: options.ShadingRateImageTileSize,
                 additional: options.AdditionalShadingRatesSupported.as_bool(),
@@ -1974,6 +2195,7 @@ mod frame {
                     disarm_skip();
                     clear_foveated_image();
                     *LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    *POST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     return true;
                 }
             }
@@ -2084,6 +2306,111 @@ mod frame {
                 transition(image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, state)
             }]);
         }
+        // Build dedicated post-DLSS output-res rate image in the same pass while root/PSO/heap remain bound.
+        // Requires HLSL shader (mode.w overwrite) and DIRECT command list (SHADING_RATE_SOURCE barrier).
+        // TODO: remove `hlsl_for(...)` guard once `rate_foveation_cs.dxil` is rebuilt via `cargo xtask shaders`.
+        let post_built: Option<(ID3D12Resource, (u32, u32))> = if !force_1x1
+            && valid_eye
+            && post_vrs_wanted()
+            && cvr_gpu::dxil::hlsl_for(cvr_gpu::dxil::RATE_FOVEATION_CS)
+            // SAFETY: querying immutable command-list type on the live recording list.
+            && unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT
+        {
+            resolve_post_eye().and_then(|out_eye| {
+                let post_tiles = ((out_eye.0.saturating_mul(2)).div_ceil(pass.tile), out_eye.1.div_ceil(pass.tile));
+                let (post_axes, post_hidden) = eyes(out_eye);
+                let mut post_k = constants_with_gaze(
+                    post_tiles,
+                    pass.tile,
+                    out_eye,
+                    &vrs,
+                    pass.additional,
+                    post_axes,
+                    gaze,
+                    post_hidden,
+                )?;
+                post_k.mode[3] = 1; // forced overwrite (no engine image to merge)
+                let idx = pass.post_next;
+                let need_alloc = pass.post_images[idx]
+                    .as_ref()
+                    .is_none_or(|(_, dims, _)| *dims != post_tiles);
+                if need_alloc {
+                    let mut device: Option<ID3D12Device> = None;
+                    // SAFETY: the live list.
+                    let device = unsafe { list.GetDevice(&mut device) }.ok().and(device)?;
+                    let tex_desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: post_tiles.0 as u64,
+                        Height: post_tiles.1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8_UINT,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    };
+                    let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                    let mut res: Option<ID3D12Resource> = None;
+                    // SAFETY: local descriptors outlive call; created directly in SHADING_RATE_SOURCE.
+                    unsafe {
+                        device
+                            .CreateCommittedResource(
+                                &heap_props,
+                                D3D12_HEAP_FLAG_NONE,
+                                &tex_desc,
+                                D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE,
+                                None,
+                                &mut res,
+                            )
+                            .ok()?;
+                    }
+                    let res = res?;
+                    let uav_slot = SLOTS + pass.post_uav_next;
+                    pass.post_uav_next = (pass.post_uav_next + 1) % POST_UAV_SLOTS;
+                    // SAFETY: heap has SLOTS + POST_UAV_SLOTS descriptors.
+                    let cpu = unsafe {
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: pass.heap.GetCPUDescriptorHandleForHeapStart().ptr + uav_slot * pass.stride as usize,
+                        }
+                    };
+                    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R8_UINT,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    };
+                    // SAFETY: valid default-heap R8_UINT UAV texture and rotated descriptor slot.
+                    unsafe { device.CreateUnorderedAccessView(&res, None, Some(&uav), cpu) };
+                    pass.post_images[idx] = Some((res, post_tiles, uav_slot));
+                }
+                let (post_res, uav_slot) = pass.post_images[idx].as_ref().map(|(r, _, s)| (r.clone(), *s))?;
+                if !cvr_gpu::command_resources::keep(list, &[post_res.as_raw()]) {
+                    return None;
+                }
+                // SAFETY: valid live list, bound heap/root/pso, and retained resource.
+                unsafe {
+                    let post_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                        ptr: pass.heap.GetGPUDescriptorHandleForHeapStart().ptr + (uav_slot * pass.stride as usize) as u64,
+                    };
+                    list.ResourceBarrier(&[transition(
+                        &post_res,
+                        D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                    list.SetComputeRoot32BitConstants(0, 48, &post_k as *const Constants as *const c_void, 0);
+                    list.SetComputeRootDescriptorTable(1, post_gpu);
+                    list.Dispatch(post_tiles.0.div_ceil(8), post_tiles.1.div_ceil(8), 1);
+                    list.ResourceBarrier(&[transition(
+                        &post_res,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE,
+                    )]);
+                }
+                pass.post_next = (idx + 1) % POST_RING;
+                Some((post_res, out_eye))
+            })
+        } else {
+            None
+        };
         let cloned = (valid_eye && lights_tracking()).then(|| image.clone());
         if valid_eye {
             LAST_RECORDED_EYE.store(pack_eye(eye), Relaxed);
@@ -2095,10 +2422,23 @@ mod frame {
         drop(guard);
         if valid_eye {
             if let Some(resource) = cloned {
-                *LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = Some(FoveatedImage { resource, eye });
+                let mut g = LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner());
+                *g = if WANTED.load(Acquire) {
+                    Some(FoveatedImage { resource, eye })
+                } else {
+                    None
+                };
             }
         } else {
             *LAST_IMAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+        {
+            let mut g = POST_IMAGE.lock().unwrap_or_else(|p| p.into_inner());
+            *g = if WANTED.load(Acquire) {
+                post_built.map(|(resource, eye)| FoveatedImage { resource, eye })
+            } else {
+                None
+            };
         }
         count(0);
         true
@@ -2455,6 +2795,34 @@ mod tests {
         assert_eq!(screen_vrs_params(SCREEN_SPACE_RAIN_NODE, 1, all, 0, 0, 3064, 1540, (0, 0)), None);
         assert_eq!(screen_vrs_params(0x357_4CC0, 1, all, 0, 0, 1532, 1540, eye), None);
         assert_eq!(screen_vrs_params(0x1234_5678, 1, all, 0, 0, 1532, 1540, eye), None);
+    }
+
+    #[test]
+    fn bloom_tonemap_vrs_params_match_output_eye_and_gate_on_mask() {
+        let out_eye = (3064, 3080);
+        // Bit 4 activates screen_vrs_active; modifier bit 5 alone must NOT activate it.
+        assert!(!screen_vrs_active(0, 0));
+        assert!(!screen_vrs_active(0, SCREEN_PASS_BLOOM_TONEMAP_4X4));
+        assert!(screen_vrs_active(0, SCREEN_PASS_BLOOM_TONEMAP));
+        // Off without bit 4; enabled at 4x4 OVERRIDE in default mask (0x37).
+        let pre_only = SCREEN_PASS_RAIN | SCREEN_PASS_SHADOWMASK | SCREEN_PASS_HEAT_HAZE;
+        assert_eq!(bloom_vrs_params(pre_only, 0, 0, 6128, 3080, out_eye), None);
+        assert_eq!(bloom_vrs_params(SCREEN_PASS_DEFAULT_MASK, 0, 0, 6128, 3080, out_eye), Some((0, [0, 1])));
+        assert_eq!(bloom_vrs_params(SCREEN_PASS_BLOOM_TONEMAP_4X4, 0, 0, 6128, 3080, out_eye), None);
+        // 2x2 MIN on SBS and single-eye full-output viewports.
+        assert_eq!(bloom_vrs_params(SCREEN_PASS_BLOOM_TONEMAP, 0, 0, 6128, 3080, out_eye), Some((5, [0, 2])));
+        assert_eq!(bloom_vrs_params(SCREEN_PASS_BLOOM_TONEMAP, 0, 0, 3064, 3080, out_eye), Some((5, [0, 2])));
+        assert_eq!(bloom_vrs_params(SCREEN_PASS_BLOOM_TONEMAP, 3064, 0, 3064, 3080, out_eye), Some((5, [0, 2])));
+        // 4x4 OVERRIDE with bit 5.
+        let m4 = SCREEN_PASS_BLOOM_TONEMAP | SCREEN_PASS_BLOOM_TONEMAP_4X4;
+        assert_eq!(bloom_vrs_params(m4, 0, 0, 6128, 3080, out_eye), Some((0, [0, 1])));
+        // Half-res bloom mip and pre-DLSS render-res viewports are skipped.
+        assert_eq!(bloom_vrs_params(m4, 0, 0, 3064, 1540, out_eye), None);
+        assert_eq!(bloom_vrs_params(m4, 0, 0, 1532, 1540, out_eye), None);
+        assert_eq!(bloom_vrs_params(m4, 0, 0, 6128, 3080, (0, 0)), None);
+        // Padded half-res bloom mip 0 (3072x1664) must NOT corrupt OBSERVED_POST_EYE under DLSS Perf.
+        assert_eq!(observe_post_eye_candidate(0, 0, 3072, 1664, (1532, 1540), (3064, 3080)), None);
+        assert_eq!(observe_post_eye_candidate(0, 0, 6128, 3080, (1532, 1540), (3064, 3080)), Some((3064, 3080)));
     }
 
     #[test]
