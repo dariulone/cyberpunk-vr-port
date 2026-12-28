@@ -223,6 +223,18 @@ pub struct LaunchChoice {
 
 static DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
 
+/// The launcher was closed without a start button: the game ends here, before the port registers or hooks anything or
+/// applies a launch profile. Not ExitProcess: the plugin is still loading.
+fn end_game() -> ! {
+    log("[launcher] Closed without starting: the game ends.\n");
+    cvr_host::log::flush();
+    // SAFETY: the process ends here.
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), 0);
+    }
+    std::process::abort()
+}
+
 /// ChooseVRLaunch, at the plugin's Load before it registers or hooks anything: the launcher's file, optional CLI/env
 /// overrides, then the dialog (when shown) over the few live keys it displays.
 pub fn choose_vr_launch_detailed() -> LaunchChoice {
@@ -286,6 +298,9 @@ pub fn choose_vr_launch_detailed() -> LaunchChoice {
     }
     picks().preview = true;
     cvr_settings::launcher_dialog::cvr_launcher_show();
+    if cvr_settings::launcher_dialog::closed_by_player() {
+        end_game();
+    }
     DIALOG_SHOWN.store(true, Release);
     picks().preview = false;
     let vr = launcher::VR_ENABLED.load(Relaxed) != 0;
