@@ -737,4 +737,33 @@ mod tests {
         assert!((step(&mut w, 45.0) - 0.5).abs() < 1e-2);
         assert!(step(&mut w, 0.0).abs() < 1e-3);
     }
+
+    #[test]
+    fn wheel_steering_survives_uptime_past_ten_days() {
+        let freq = 10_000_000i64;
+        let t0 = 14_595_460_000_000i64; // ~16.89 days at 10 MHz (past i64::MAX / 1_000_000)
+        let t1 = 14_595_460_100_000i64; // +10 ms later
+        let (r0, l0) = pair(0.0);
+        let (r1, l1) = pair(30.0);
+
+        let mut f0 = frame(r0, l0, 3, 1);
+        f0.stamp_us = cvr_host::qpc_to_us(t0, freq);
+        let mut f1 = frame(r1, l1, 3, 2);
+        f1.stamp_us = cvr_host::qpc_to_us(t1, freq);
+
+        // Overflow-free producer + consumer clocks accept samples and steer normally.
+        let mut ok = TrackedWheelSteering::default();
+        assert_eq!(ok.update(3, &f0, cvr_host::qpc_to_us(t0, freq), 0.19, 90.0, 0.0, 0.0, f32::NAN, f32::NAN, false, 0.0), 0.0);
+        let out = ok.update(3, &f1, cvr_host::qpc_to_us(t1, freq), 0.19, 90.0, 0.0, 0.0, f32::NAN, f32::NAN, false, 0.0);
+        assert!((ok.angle() - 30.0).abs() < 1e-2, "angle={}", ok.angle());
+        assert!(out > 0.1, "out={out}");
+
+        // Reproduce 0.3.3 mismatch: start from the same valid baseline f0, then feed f1 with a wrapped consumer
+        // now_us. It must reject f1 as stale (0.0 steering, 0.0 deg) instead of turning 30 deg like `ok`.
+        let mut broken = TrackedWheelSteering::default();
+        assert_eq!(broken.update(3, &f0, cvr_host::qpc_to_us(t0, freq), 0.19, 90.0, 0.0, 0.0, f32::NAN, f32::NAN, false, 0.0), 0.0);
+        let wrapped_now = (t1.wrapping_mul(1_000_000) / freq) as u64;
+        assert_eq!(broken.update(3, &f1, wrapped_now, 0.19, 90.0, 0.0, 0.0, f32::NAN, f32::NAN, false, 0.0), 0.0);
+        assert_eq!(broken.angle(), 0.0);
+    }
 }

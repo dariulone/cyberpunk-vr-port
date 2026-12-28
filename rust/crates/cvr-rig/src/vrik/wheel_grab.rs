@@ -483,19 +483,12 @@ unsafe fn controls() -> WheelControls {
     c
 }
 
-/// XrDiagNowUs (QPC microseconds), or the test clock.
+/// XrDiagNowUs (overflow-free QPC microseconds), or the test clock.
 unsafe fn now_us() -> u64 {
     if let Some(clock) = g_VRIKClockUs {
         return clock();
     }
-    let mut f = 0i64;
-    QueryPerformanceFrequency(&mut f);
-    if f == 0 {
-        return 0;
-    }
-    let mut t = 0i64;
-    QueryPerformanceCounter(&mut t);
-    (t.wrapping_mul(1_000_000) / f) as u64
+    cvr_host::qpc_now_us()
 }
 
 unsafe fn tracking_frame(out: &mut WheelTrackingFrame) -> bool {

@@ -135,10 +135,13 @@ extern "C" __declspec(dllexport) int CyberpunkVR_ThreadedMonoSubmit;
 inline uint64_t XrDiagNowUs() {
     static LARGE_INTEGER s_freq = {};
     if (s_freq.QuadPart == 0) QueryPerformanceFrequency(&s_freq);
-    if (s_freq.QuadPart == 0) return 0;
+    if (s_freq.QuadPart <= 0) return 0;
     LARGE_INTEGER t{};
     QueryPerformanceCounter(&t);
-    return static_cast<uint64_t>(t.QuadPart * 1000000ll / s_freq.QuadPart);
+    if (t.QuadPart <= 0) return 0;
+    const uint64_t ticks = static_cast<uint64_t>(t.QuadPart);
+    const uint64_t freq = static_cast<uint64_t>(s_freq.QuadPart);
+    return (ticks / freq) * 1000000ull + (ticks % freq) * 1000000ull / freq;
 }
 
 #if CVR_RUST_VRIK

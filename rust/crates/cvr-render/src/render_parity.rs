@@ -147,22 +147,9 @@ fn node_pose() -> NodePose {
     (rt().node_pose)(&mut pose);
     pose
 }
-/// QPC microseconds (XrDiagNowUs).
+/// QPC microseconds (XrDiagNowUs, overflow-free).
 fn now_us() -> u64 {
-    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    static FREQUENCY: LazyLock<i64> = LazyLock::new(|| {
-        let mut f = 0i64;
-        // SAFETY: an out parameter.
-        let _ = unsafe { QueryPerformanceFrequency(&mut f) };
-        f
-    });
-    if *FREQUENCY == 0 {
-        return 0;
-    }
-    let mut t = 0i64;
-    // SAFETY: an out parameter.
-    let _ = unsafe { QueryPerformanceCounter(&mut t) };
-    (t * 1_000_000 / *FREQUENCY) as u64
+    cvr_host::qpc_now_us()
 }
 static OPTICS_FEED: LazyLock<u64> =
     LazyLock::new(|| crate::vrcam_config::cname_hash(b"vr_optics_feed"));
