@@ -42,6 +42,12 @@ pub const PROXY_FMT_RGBA16F: i32 = 1;
 pub const MAX_SCALE_MODE: i32 = 3;
 pub const WORK_SCALES: [f32; 4] = [1.0, 0.75, 0.50, 0.25];
 
+/// Eye cadence modes (`xr_foveated_nr_alt_eyes`): 0 = Both eyes, 1 = Alternating (Hybrid Cross-Eye), 2 = Alternating (Skip/Debug), 3 = Alternating (Temporal, debug/INI).
+pub const ALT_EYES_OFF: i32 = 0;
+pub const ALT_EYES_REPROJECT: i32 = 1;
+pub const ALT_EYES_SKIP: i32 = 2;
+pub const ALT_EYES_TEMPORAL: i32 = 3;
+
 /// Persisted settings for Foveated Neural Rendering (`vrport.ini` keys `xr_foveated_nr*`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -67,6 +73,8 @@ pub struct Settings {
     pub proxy_format: i32,
     /// 1 = draw a crisp 2 px debug border on interior crop edges.
     pub show_boundary: i32,
+    /// Eye cadence: 0 = Both eyes, 1 = Alternating (Hybrid Cross-Eye), 2 = Alternating (Skip/Debug), 3 = Alternating (Temporal, debug/INI).
+    pub alt_eyes: i32,
 }
 
 pub const DEFAULTS: Settings = Settings {
@@ -81,6 +89,7 @@ pub const DEFAULTS: Settings = Settings {
     codec_mode: CODEC_RATIO_RESOLVE,
     proxy_format: PROXY_FMT_RGBA8,
     show_boundary: 0,
+    alt_eyes: ALT_EYES_OFF,
 };
 
 impl Default for Settings {
@@ -117,6 +126,7 @@ pub fn normalize(mut s: Settings) -> Settings {
     s.codec_mode = s.codec_mode.clamp(CODEC_RATIO_RESOLVE, CODEC_LEGACY_REINHARD);
     s.proxy_format = s.proxy_format.clamp(PROXY_FMT_RGBA8, PROXY_FMT_RGBA16F);
     s.show_boundary = i32::from(s.show_boundary != 0);
+    s.alt_eyes = s.alt_eyes.clamp(ALT_EYES_OFF, ALT_EYES_TEMPORAL);
     s
 }
 
@@ -302,16 +312,33 @@ pub fn get_settings() -> Settings {
     STORE.lock().unwrap_or_else(|e| e.into_inner()).settings
 }
 
+fn sync_alt_eyes_global(mode: i32) {
+    let clamped = mode.clamp(ALT_EYES_OFF, ALT_EYES_TEMPORAL);
+    #[cfg(feature = "rust-build")]
+    {
+        // SAFETY: plain exported i32 global alive for process lifetime.
+        unsafe { core::ptr::write_volatile(&raw mut crate::neural_render::CyberpunkVR_NrAlternateEyes, clamped) };
+    }
+    #[cfg(not(feature = "rust-build"))]
+    {
+        let _ = clamped;
+    }
+}
+
 pub fn set_settings(s: Settings) {
+    let norm = normalize(s);
     let mut g = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    g.settings = normalize(s);
+    g.settings = norm;
+    sync_alt_eyes_global(norm.alt_eyes);
 }
 
 /// Apply immediately (bypasses 1 s UI drag debounce; used on INI load and `dev_cmd nr`).
 pub fn set_settings_immediate(s: Settings) {
+    let norm = normalize(s);
     let mut g = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    g.settings = normalize(s);
+    g.settings = norm;
     g.immediate_gen = g.immediate_gen.wrapping_add(1);
+    sync_alt_eyes_global(norm.alt_eyes);
 }
 
 pub fn immediate_generation() -> u64 {
@@ -325,8 +352,10 @@ pub fn clear_pending() {
 pub fn apply_pending() {
     let mut g = STORE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(p) = g.pending.take() {
-        g.settings = normalize(p);
+        let norm = normalize(p);
+        g.settings = norm;
         g.immediate_gen = g.immediate_gen.wrapping_add(1);
+        sync_alt_eyes_global(norm.alt_eyes);
     }
 }
 
@@ -377,6 +406,9 @@ pub unsafe fn parse_setting(line: *const c_char) -> bool {
         if scan(line, c"xr_foveated_nr_boundary = %d", &[ptr(&mut iv)]) == 1 {
             return apply(|s, i, _| s.show_boundary = i, iv, 0.0);
         }
+        if scan(line, c"xr_foveated_nr_alt_eyes = %d", &[ptr(&mut iv)]) == 1 {
+            return apply(|s, i, _| s.alt_eyes = i, iv, 0.0);
+        }
     }
     false
 }
@@ -395,6 +427,7 @@ pub fn format_settings(s: Settings) -> String {
     let _ = writeln!(out, "xr_foveated_nr_codec={}", s.codec_mode);
     let _ = writeln!(out, "xr_foveated_nr_proxy_fmt={}", s.proxy_format);
     let _ = writeln!(out, "xr_foveated_nr_boundary={}", s.show_boundary);
+    let _ = writeln!(out, "xr_foveated_nr_alt_eyes={}", s.alt_eyes);
     out
 }
 
@@ -415,6 +448,184 @@ pub unsafe fn write_settings(file: *mut c_void, s: Settings) {
 pub unsafe fn write_current_settings(file: *mut c_void) {
     // SAFETY: valid open FILE*.
     unsafe { write_settings(file, get_settings()) };
+}
+
+/// Maps a depth resource DXGI format to an SRV-compatible format (rejecting typed `D*` depth-stencil formats).
+pub(crate) fn depth_srv_format(fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    match fmt {
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => Some(DXGI_FORMAT_R32_FLOAT),
+        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS => {
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        }
+        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_R24_UNORM_X8_TYPELESS => {
+            Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn depth_linear_params(camera_near: f32, camera_far: f32, depth_inverted: bool) -> Option<(f32, f32)> {
+    if !camera_near.is_finite() || camera_near <= 1e-4 {
+        return None;
+    }
+    let inv_n = 1.0 / camera_near;
+    let inv_f = if camera_far.is_finite() && camera_far > camera_near * 1.01 {
+        1.0 / camera_far
+    } else {
+        0.0
+    };
+    let (depth_a, depth_b) = if depth_inverted {
+        (inv_n - inv_f, inv_f)
+    } else {
+        (-(inv_n - inv_f), inv_n)
+    };
+    (depth_a.is_finite() && depth_b.is_finite()).then_some((depth_a, depth_b))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CrossEyeParams {
+    pub depth_a: f32,
+    pub depth_b: f32,
+    pub cross_ax: f32,
+    pub cross_bx: f32,
+    pub cross_cx: f32,
+    pub cross_ay: f32,
+    pub cross_by: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cross_eye_params(
+    windows: [[f32; 4]; 2],
+    eye_sep: f32,
+    camera_near: f32,
+    camera_far: f32,
+    depth_inverted: bool,
+    dst_eye: usize,
+    dst_output_span: [u32; 2],
+    dst_origin: [u32; 2],
+    dst_crop: [u32; 2],
+    src_output_span: [u32; 2],
+    src_origin: [u32; 2],
+    src_crop: [u32; 2],
+) -> Option<CrossEyeParams> {
+    if dst_eye > 1
+        || !eye_sep.is_finite()
+        || !(0.001..=0.25).contains(&eye_sep)
+        || !camera_near.is_finite()
+        || camera_near <= 1e-4
+        || dst_output_span[0] == 0
+        || dst_output_span[1] == 0
+        || dst_crop[0] == 0
+        || dst_crop[1] == 0
+        || src_output_span[0] == 0
+        || src_output_span[1] == 0
+        || src_crop[0] == 0
+        || src_crop[1] == 0
+    {
+        return None;
+    }
+    let src_eye = 1 - dst_eye;
+    let [l_d, r_d, d_d, u_d] = windows[dst_eye];
+    let [l_o, r_o, d_o, u_o] = windows[src_eye];
+    let (sx_d, sx_o) = (r_d - l_d, r_o - l_o);
+    let (sy_d, sy_o) = (d_d - u_d, d_o - u_o);
+    if !(sx_d > 1e-4 && sx_o > 1e-4 && sy_d.abs() > 1e-4 && sy_o.abs() > 1e-4) {
+        return None;
+    }
+
+    let (depth_a, depth_b) = depth_linear_params(camera_near, camera_far, depth_inverted)?;
+
+    let dx = if dst_eye == 0 { -eye_sep } else { eye_sep };
+    let a_u_d = dst_crop[0] as f32 / dst_output_span[0] as f32;
+    let b_u_d = dst_origin[0] as f32 / dst_output_span[0] as f32;
+    let inv_a_u_o = src_output_span[0] as f32 / src_crop[0] as f32;
+    let b_u_o = src_origin[0] as f32 / src_output_span[0] as f32;
+
+    let a_v_d = dst_crop[1] as f32 / dst_output_span[1] as f32;
+    let b_v_d = dst_origin[1] as f32 / dst_output_span[1] as f32;
+    let inv_a_v_o = src_output_span[1] as f32 / src_crop[1] as f32;
+    let b_v_o = src_origin[1] as f32 / src_output_span[1] as f32;
+
+    let cross_ax = (a_u_d * sx_d / sx_o) * inv_a_u_o;
+    let cross_bx = ((l_d + b_u_d * sx_d - l_o) / sx_o - b_u_o) * inv_a_u_o;
+    let cross_cx = (dx / sx_o) * inv_a_u_o;
+    let cross_ay = (a_v_d * sy_d / sy_o) * inv_a_v_o;
+    let cross_by = ((u_d + b_v_d * sy_d - u_o) / sy_o - b_v_o) * inv_a_v_o;
+
+    if ![depth_a, depth_b, cross_ax, cross_bx, cross_cx, cross_ay, cross_by].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(CrossEyeParams { depth_a, depth_b, cross_ax, cross_bx, cross_cx, cross_ay, cross_by })
+}
+
+/// Returns `Some(temporal_valid)` when this off-eye pass should run reprojection instead of full NGX DLSS 5.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_reproject_alt_eye(
+    alt_mode: i32,
+    per_eye: bool,
+    is_off_eye: bool,
+    reinhard: bool,
+    reset_forced: bool,
+    evals: u32,
+    fresh: bool,
+    frame: u32,
+    last_eval: u32,
+    moved: [i32; 2],
+    crop: [u32; 2],
+) -> Option<bool> {
+    let is_hybrid = alt_mode == ALT_EYES_REPROJECT;
+    let is_temporal = alt_mode == ALT_EYES_TEMPORAL;
+    if (!is_hybrid && !is_temporal)
+        || !per_eye
+        || !is_off_eye
+        || reinhard
+        || reset_forced
+        || evals == 0
+        || fresh
+        || crop[0] == 0
+        || crop[1] == 0
+    {
+        return None;
+    }
+    let temporal_valid = frame.wrapping_sub(last_eval) == 1
+        && (moved[0].unsigned_abs() as f32) <= crop[0] as f32 * 0.35
+        && (moved[1].unsigned_abs() as f32) <= crop[1] as f32 * 0.35;
+    if is_temporal && !temporal_valid {
+        return None;
+    }
+    Some(temporal_valid)
+}
+
+pub(crate) fn reproject_motion_params(
+    mv_mode: i32,
+    motion_scale: [f32; 2],
+    motion_span: [u32; 2],
+    output_span: [u32; 2],
+    crop: [u32; 2],
+    user_scale: [f32; 2],
+    moved: [i32; 2],
+) -> ([f32; 2], [f32; 2]) {
+    let cw = crop[0].max(1) as f32;
+    let ch = crop[1].max(1) as f32;
+    let out_over_crop = [output_span[0] as f32 / cw, output_span[1] as f32 / ch];
+    let mv_to_crop_uv = match mv_mode {
+        1 => [
+            motion_scale[0] * user_scale[0] * out_over_crop[0],
+            motion_scale[1] * user_scale[1] * out_over_crop[1],
+        ],
+        2 => [
+            -motion_scale[0] * user_scale[0] * out_over_crop[0],
+            -motion_scale[1] * user_scale[1] * out_over_crop[1],
+        ],
+        3 => [user_scale[0] * out_over_crop[0], user_scale[1] * out_over_crop[1]],
+        _ => [
+            user_scale[0] * out_over_crop[0] / motion_span[0].max(1) as f32,
+            user_scale[1] * out_over_crop[1] / motion_span[1].max(1) as f32,
+        ],
+    };
+    let origin_delta_uv = [moved[0] as f32 / cw, moved[1] as f32 / ch];
+    (mv_to_crop_uv, origin_delta_uv)
 }
 
 #[cfg(test)]
@@ -475,5 +686,167 @@ mod tests {
         assert_eq!(s.update((60.0, 50.0, 1), 1499, false), (50.0, 50.0, 1));
         assert_eq!(s.update((60.0, 50.0, 1), 1500, false), (60.0, 50.0, 1));
         assert_eq!(s.update((40.0, 40.0, 2), 1510, true), (40.0, 40.0, 2));
+    }
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn alt_eyes_parses_clamps_and_round_trips() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(normalize(Settings { alt_eyes: -1, ..DEFAULTS }).alt_eyes, ALT_EYES_OFF);
+        assert_eq!(normalize(Settings { alt_eyes: 9, ..DEFAULTS }).alt_eyes, ALT_EYES_TEMPORAL);
+        let text = format_settings(Settings { alt_eyes: ALT_EYES_REPROJECT, ..DEFAULTS });
+        assert!(text.contains("xr_foveated_nr_alt_eyes=1"));
+        clear_pending();
+        unsafe {
+            assert!(parse_setting(c"xr_foveated_nr_alt_eyes=2".as_ptr()));
+        }
+        apply_pending();
+        assert_eq!(get_settings().alt_eyes, ALT_EYES_SKIP);
+        clear_pending();
+        unsafe {
+            assert!(parse_setting(c"xr_foveated_nr_alt_eyes=3".as_ptr()));
+        }
+        apply_pending();
+        assert_eq!(get_settings().alt_eyes, ALT_EYES_TEMPORAL);
+        set_settings_immediate(DEFAULTS);
+        assert_eq!(get_settings().alt_eyes, ALT_EYES_OFF);
+    }
+
+    #[test]
+    fn can_reproject_alt_eye_guards() {
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, true, false, false, 1, false, 10, 9, [20, -10], [1000, 1000]), Some(true));
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, true, false, false, 5, false, 0, u32::MAX, [0, 0], [1000, 1000]), Some(true));
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, true, false, false, 1, false, 10, 8, [0, 0], [1000, 1000]), Some(false));
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, true, false, false, 1, false, 10, 9, [350, 0], [1000, 1000]), Some(true));
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, true, false, false, 1, false, 10, 9, [351, 0], [1000, 1000]), Some(false));
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, true, false, false, 1, false, 10, 9, [0, 351], [1000, 1000]), Some(false));
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, true, false, false, 1, false, 10, 10, [0, 0], [1000, 1000]), Some(false));
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, true, false, false, 1, false, 10, 9, [0, 0], [0, 0]), None);
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_TEMPORAL, true, true, false, false, 1, false, 10, 9, [20, -10], [1000, 1000]), Some(true));
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_TEMPORAL, true, true, false, false, 1, false, 10, 8, [0, 0], [1000, 1000]), None);
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_TEMPORAL, true, true, false, false, 1, false, 10, 9, [351, 0], [1000, 1000]), None);
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_TEMPORAL, true, true, false, false, 1, false, 10, 9, [0, 351], [1000, 1000]), None);
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_OFF, true, true, false, false, 1, false, 10, 9, [0, 0], [1000, 1000]), None);
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_SKIP, true, true, false, false, 1, false, 10, 9, [0, 0], [1000, 1000]), None);
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, false, true, false, false, 1, false, 10, 9, [0, 0], [1000, 1000]), None);
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, false, false, false, 1, false, 10, 9, [0, 0], [1000, 1000]), None);
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, true, true, false, 1, false, 10, 9, [0, 0], [1000, 1000]), None);
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, true, false, true, 1, false, 10, 9, [0, 0], [1000, 1000]), None);
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, true, false, false, 0, false, 10, 9, [0, 0], [1000, 1000]), None);
+        assert_eq!(can_reproject_alt_eye(ALT_EYES_REPROJECT, true, true, false, false, 1, true, 10, 9, [0, 0], [1000, 1000]), None);
+    }
+
+    #[test]
+    fn cross_eye_params_geometry_and_signs() {
+        let sym = [[-1.0, 1.0, -1.0, 1.0], [-1.0, 1.0, -1.0, 1.0]];
+        // Symmetric, full eye, inverted infinite depth (near=0.1).
+        let lr = cross_eye_params(sym, 0.064, 0.1, f32::INFINITY, true, 0, [1000, 1000], [0, 0], [1000, 1000], [1000, 1000], [0, 0], [1000, 1000]).unwrap();
+        // Infinity (d=0 -> inv_z=0): center maps to center.
+        let inv_z_inf = lr.depth_a * 0.0 + lr.depth_b;
+        assert!((inv_z_inf).abs() < 1e-6);
+        let u_inf = lr.cross_ax * 0.5 + lr.cross_bx + lr.cross_cx * inv_z_inf;
+        assert!((u_inf - 0.5).abs() < 1e-5);
+        // z = 1.0 m (d = 0.1 -> inv_z = 1.0): point straight ahead of Left shifts LEFT in Right (< 0.5).
+        let inv_z_1m = lr.depth_a * 0.1 + lr.depth_b;
+        assert!((inv_z_1m - 1.0).abs() < 1e-5);
+        let u_1m = lr.cross_ax * 0.5 + lr.cross_bx + lr.cross_cx * inv_z_1m;
+        assert!((u_1m - (0.5 - 0.032)).abs() < 1e-5);
+        // Opposite eye (Right -> Left): point straight ahead of Right shifts RIGHT in Left (> 0.5).
+        let rl = cross_eye_params(sym, 0.064, 0.1, f32::INFINITY, true, 1, [1000, 1000], [0, 0], [1000, 1000], [1000, 1000], [0, 0], [1000, 1000]).unwrap();
+        let u_rl = rl.cross_ax * 0.5 + rl.cross_bx + rl.cross_cx * inv_z_1m;
+        assert!((u_rl - (0.5 + 0.032)).abs() < 1e-5);
+        // Finite far plane & non-inverted depth endpoints (near=0.1, far=10.0).
+        let fin = cross_eye_params(sym, 0.064, 0.1, 10.0, false, 0, [1000, 1000], [0, 0], [1000, 1000], [1000, 1000], [0, 0], [1000, 1000]).unwrap();
+        assert!((fin.depth_a * 0.0 + fin.depth_b - 10.0).abs() < 1e-4);
+        assert!((fin.depth_a * 1.0 + fin.depth_b - 0.1).abs() < 1e-4);
+        // Asymmetric mirrored eye windows (like Steam Frame): straight ahead (tx=0, ty=0) at infinity maps to straight ahead in other eye!
+        let asym = [[-1.677, 1.207, -1.720, 1.179], [-1.207, 1.677, -1.720, 1.179]];
+        let ax = cross_eye_params(asym, 0.064, 0.1, 1000.0, true, 0, [3064, 3080], [0, 0], [3064, 3080], [3064, 3080], [0, 0], [3064, 3080]).unwrap();
+        let u_l_zero = (0.0 - asym[0][0]) / (asym[0][1] - asym[0][0]);
+        let u_r_zero = (0.0 - asym[1][0]) / (asym[1][1] - asym[1][0]);
+        let u_mapped = ax.cross_ax * u_l_zero + ax.cross_bx;
+        assert!((u_mapped - u_r_zero).abs() < 1e-4);
+        // Y coordinate invariant for equal vertical windows.
+        assert!((ax.cross_ay - 1.0).abs() < 1e-5);
+        assert!(ax.cross_by.abs() < 1e-5);
+        // Unequal/non-zero foveated crops + asymmetric vertical eye windows + z = 1.0 m.
+        let asym_v = [[-1.6, 1.2, -1.8, 1.0], [-1.2, 1.6, -1.5, 1.3]];
+        let crop_p = cross_eye_params(asym_v, 0.064, 0.1, f32::INFINITY, true, 0, [3000, 3000], [900, 800], [1000, 1200], [3000, 3000], [1000, 900], [900, 1000]).unwrap();
+        let (tx_0, ty_0) = (0.0f32, 0.0f32);
+        let u_dst_full = (tx_0 - asym_v[0][0]) / (asym_v[0][1] - asym_v[0][0]);
+        let v_dst_full = (asym_v[0][3] - ty_0) / (asym_v[0][3] - asym_v[0][2]);
+        let u_dst = (u_dst_full * 3000.0 - 900.0) / 1000.0;
+        let v_dst = (v_dst_full * 3000.0 - 800.0) / 1200.0;
+        let u_src_exp = (((tx_0 - 0.064) - asym_v[1][0]) / (asym_v[1][1] - asym_v[1][0]) * 3000.0 - 1000.0) / 900.0;
+        let v_src_exp = ((asym_v[1][3] - ty_0) / (asym_v[1][3] - asym_v[1][2]) * 3000.0 - 900.0) / 1000.0;
+        assert!((crop_p.cross_ax * u_dst + crop_p.cross_bx + crop_p.cross_cx * 1.0 - u_src_exp).abs() < 1e-4);
+        assert!((crop_p.cross_ay * v_dst + crop_p.cross_by - v_src_exp).abs() < 1e-4);
+        // Rejection guards.
+        assert!(cross_eye_params(sym, 0.0, 0.1, 100.0, true, 0, [1000, 1000], [0, 0], [1000, 1000], [1000, 1000], [0, 0], [1000, 1000]).is_none());
+        assert!(cross_eye_params(sym, f32::NAN, 0.1, 100.0, true, 0, [1000, 1000], [0, 0], [1000, 1000], [1000, 1000], [0, 0], [1000, 1000]).is_none());
+        assert!(cross_eye_params(sym, 0.5, 0.1, 100.0, true, 0, [1000, 1000], [0, 0], [1000, 1000], [1000, 1000], [0, 0], [1000, 1000]).is_none());
+        assert!(cross_eye_params(sym, 0.064, 0.0, 100.0, true, 0, [1000, 1000], [0, 0], [1000, 1000], [1000, 1000], [0, 0], [1000, 1000]).is_none());
+        assert!(cross_eye_params(sym, 0.064, 0.1, 100.0, true, 0, [1000, 1000], [0, 0], [0, 1000], [1000, 1000], [0, 0], [1000, 1000]).is_none());
+    }
+
+    #[test]
+    fn reproject_motion_params_scales_correctly() {
+        let (mv, od) = reproject_motion_params(1, [2.0, -1.0], [1500, 1500], [3000, 3000], [1000, 1200], [1.0, 1.0], [100, -60]);
+        assert!((mv[0] - 6.0).abs() < 1e-5);
+        assert!((mv[1] - -2.5).abs() < 1e-5);
+        assert!((od[0] - 0.1).abs() < 1e-5);
+        assert!((od[1] - -0.05).abs() < 1e-5);
+
+        let (mv2, _) = reproject_motion_params(2, [2.0, -1.0], [1500, 1500], [3000, 3000], [1000, 1200], [1.0, 1.0], [0, 0]);
+        assert!((mv2[0] + 6.0).abs() < 1e-5);
+        assert!((mv2[1] - 2.5).abs() < 1e-5);
+
+        // Mode 0 ("As given"): divides by motion_span, then scales by user_scale * (output_span / crop).
+        let (mv0, _) = reproject_motion_params(0, [999.0, 999.0], [1500, 1500], [3000, 3000], [1000, 1200], [0.5, 2.0], [0, 0]);
+        assert!((mv0[0] - 0.001).abs() < 1e-6);
+        assert!((mv0[1] - (5.0 / 1500.0)).abs() < 1e-6);
+
+        // Mode 3 ("Output size"): scales by user_scale * (output_span / crop).
+        let (mv3, _) = reproject_motion_params(3, [999.0, -999.0], [1500, 1500], [3000, 3000], [1000, 1200], [2.0, 0.5], [0, 0]);
+        assert!((mv3[0] - 6.0).abs() < 1e-5);
+        assert!((mv3[1] - 1.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn depth_srv_format_rejects_typed_depth_stencil() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R32_TYPELESS), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R32_FLOAT), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R32G8X24_TYPELESS), Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS));
+        assert_eq!(depth_srv_format(DXGI_FORMAT_R24G8_TYPELESS), Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS));
+        assert_eq!(depth_srv_format(DXGI_FORMAT_D32_FLOAT), None);
+        assert_eq!(depth_srv_format(DXGI_FORMAT_D32_FLOAT_S8X24_UINT), None);
+        assert_eq!(depth_srv_format(DXGI_FORMAT_D24_UNORM_S8_UINT), None);
+        assert_eq!(depth_srv_format(DXGI_FORMAT_UNKNOWN), None);
+    }
+
+    #[test]
+    fn depth_linear_params_endpoints() {
+        assert_eq!(depth_linear_params(0.0, 100.0, true), None);
+        assert_eq!(depth_linear_params(f32::NAN, 100.0, true), None);
+        let (a, b) = depth_linear_params(0.1, f32::INFINITY, true).unwrap();
+        assert!((a * 0.0 + b).abs() < 1e-6);
+        assert!((a * 1.0 + b - 10.0).abs() < 1e-5);
+        let (af, bf) = depth_linear_params(0.1, 10.0, false).unwrap();
+        assert!((af * 0.0 + bf - 10.0).abs() < 1e-5);
+        assert!((af * 1.0 + bf - 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn compile_nr_reproject_shader() {
+        let blob = crate::fsr3_shaders::compile_cs(crate::fsr3_shaders::NR_REPROJECT, "Reproject", "nr");
+        assert!(blob.is_some(), "NR_REPROJECT must compile cleanly under FXC cs_5_0");
+    }
+
+    #[test]
+    fn compile_nr_depth_copy_shader() {
+        let blob = crate::fsr3_shaders::compile_cs(crate::fsr3_shaders::NR_DEPTH_COPY, "DepthCopy", "nr");
+        assert!(blob.is_some(), "NR_DEPTH_COPY must compile cleanly under FXC cs_5_0");
     }
 }
