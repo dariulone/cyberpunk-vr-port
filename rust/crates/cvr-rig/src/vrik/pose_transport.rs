@@ -1001,3 +1001,10 @@ pub unsafe extern "C" fn cvr_hook_pose_transport_install() -> bool {
     }
     true
 }
+
+
+#[no_mangle]
+pub extern "C" fn cvr_pose_is_external_view() -> bool {
+    read_external_main()
+        .is_some_and(|selection| selection.external_view)
+}

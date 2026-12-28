@@ -272,6 +272,11 @@ pub static g_wheelSteer: AtomicU32 = AtomicU32::new(0);
 pub static g_wheelSteerDeg: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 pub static g_wheelHornMask: AtomicI32 = AtomicI32::new(0);
+pub static g_bikeHeadQuatX: AtomicU32 = AtomicU32::new(0);
+pub static g_bikeHeadQuatY: AtomicU32 = AtomicU32::new(0);
+pub static g_bikeHeadQuatZ: AtomicU32 = AtomicU32::new(0);
+pub static g_bikeHeadQuatW: AtomicU32 = AtomicU32::new(0x3f800000);
+pub static g_bikeHeadQuatValid: AtomicI32 = AtomicI32::new(0);
 #[no_mangle]
 pub static mut CyberpunkVR_HandRecoil: i32 = 1;
 #[no_mangle]

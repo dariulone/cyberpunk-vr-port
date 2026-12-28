@@ -188,6 +188,7 @@ extern "C" {
     fn cvr_cpp_roomscale_camera_consumed(out: *mut f32);
     fn cvr_cpp_roomscale_camera_rest_neck(out: *mut f32) -> bool;
     fn cvr_cpp_body_yaw_follow_active() -> bool;
+    fn cvr_pose_is_external_view() -> bool;
 }
 
 // The solve's own exports this file calls (rust/crates/cvr-rig/src/vrik).
@@ -884,9 +885,14 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
         WHEEL_LAST_QPC = qc;
         cvr_anim_wheel_update(dt);
     }
-    // AN ARM HANDED TO THE ANIMATION: a hand on the wheel, or an arm holding a carried body.
-    let arm_to_anim_r = cvr_anim_wheel_hands_off(0) || carry_right_arm;
-    let arm_to_anim_l = cvr_anim_wheel_hands_off(1) || carry_left_arm;
+    // Hand both arms to the native motorcycle animation only in the external bike camera.
+    let bike_native_arms =
+        super::wheel_grab::cvr_anim_wheel_mounted_bike() && cvr_pose_is_external_view();
+
+    let arm_to_anim_r =
+        bike_native_arms || cvr_anim_wheel_hands_off(0) || carry_right_arm;
+    let arm_to_anim_l =
+        bike_native_arms || cvr_anim_wheel_hands_off(1) || carry_left_arm;
     VRIK_BeginBodySolve(bone_buf);
     if !vrik_in_vehicle && !pose_ladder {
         VRIK_DampenTorsoWeaponPose(bone_buf);
@@ -1225,7 +1231,37 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
                 VRIK_WorldToModelRotation(0.0, cam_model_entity_quat.as_ptr(), inverse.as_mut_ptr());
                 upper_head = qmul_n(&inverse, &aligned);
             }
-            vehicle_upper_solved = if vrik_window_combat {
+                // On a motorcycle, express the head rotation relative to the bike's heading.
+                if super::wheel_grab::cvr_anim_wheel_mounted_bike()
+            && !cvr_pose_is_external_view()
+            && super::shared_globals::g_bikeHeadQuatValid.load(Ordering::Acquire) != 0
+        {
+            let bike_q = [
+                f32::from_bits(super::shared_globals::g_bikeHeadQuatX.load(Ordering::Relaxed)),
+                f32::from_bits(super::shared_globals::g_bikeHeadQuatY.load(Ordering::Relaxed)),
+                f32::from_bits(super::shared_globals::g_bikeHeadQuatZ.load(Ordering::Relaxed)),
+                f32::from_bits(super::shared_globals::g_bikeHeadQuatW.load(Ordering::Relaxed)),
+            ];
+
+            let player_yaw = atan2(
+                2.0 * (cam_model_entity_quat[3] * cam_model_entity_quat[2]
+                    + cam_model_entity_quat[0] * cam_model_entity_quat[1]),
+                1.0 - 2.0 * (cam_model_entity_quat[1] * cam_model_entity_quat[1]
+                    + cam_model_entity_quat[2] * cam_model_entity_quat[2]),
+            );
+
+            let bike_yaw = atan2(
+                2.0 * (bike_q[3] * bike_q[2] + bike_q[0] * bike_q[1]),
+                1.0 - 2.0 * (bike_q[1] * bike_q[1] + bike_q[2] * bike_q[2]),
+            );
+
+            let yaw_delta = bike_yaw - player_yaw;
+            let correction = [0.0, 0.0, sin(yaw_delta * 0.5), cos(yaw_delta * 0.5)];
+            upper_head = qmul_n(&correction, &upper_head);
+            }
+            vehicle_upper_solved = if bike_native_arms {
+                false
+            } else if vrik_window_combat {
                 VRIK_PlaceVehicleCombatUpper(bone_buf, cam_model_pos.as_ptr(), upper_head.as_ptr(), h_idx)
             } else {
                 VRIK_PlaceSeatedUpper(bone_buf, cam_model_pos.as_ptr(), paired_body_base.as_ptr(), upper_head.as_ptr(), h_idx, arm_to_anim_r,

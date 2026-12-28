@@ -133,24 +133,54 @@ pub extern "C" fn cvr_cpp_refresh_player_camera_state() {
         if crate::anim_lookup::get_player(&mut player) {
             cvr_rig::vrik::roomscale_move::cvr_roomscale_set_player(player.instance as usize);
         }
+
         let p = player.instance;
         let mut in_vehicle = false;
         let mut mounted_car = false;
         let mut mounted_bike = false;
         let mut mounted_identity = 0usize;
+
+        // Reset first; only a successful motorcycle orientation read makes it valid.
+        cvr_rig::vrik::shared_globals::g_bikeHeadQuatValid.store(0, Release);
+
         if !p.is_null() {
             if let Some(prop) = c.mounted_vehicle {
                 let weak = &*prop.value_ptr::<WeakHandle>(p);
                 let mounted = weak.lock();
                 mounted_identity = mounted.instance as usize;
                 in_vehicle = mounted_identity != 0;
+
                 if !mounted.is_null() {
                     let class = object_class(mounted.instance as *const c_void);
                     mounted_car = class.is_some_and(|k| k.is_a(CName::hashed("vehicleCarBaseObject")));
                     mounted_bike = class.is_some_and(|k| k.is_a(CName::hashed("vehicleBikeBaseObject")));
+
+                    if mounted_bike {
+                        if let Some(mut q) = crate::script_call::method::<[f32; 4]>(
+                            mounted.instance,
+                            "GetWorldOrientation",
+                            &[],
+                        ) {
+                            let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+
+                            if n > 1.0e-6 {
+                                let inv = 1.0 / n;
+                                for v in &mut q {
+                                    *v *= inv;
+                                }
+                                use cvr_rig::vrik::shared_globals as bike_head;
+                                bike_head::g_bikeHeadQuatX.store(q[0].to_bits(), Relaxed);
+                                bike_head::g_bikeHeadQuatY.store(q[1].to_bits(), Relaxed);
+                                bike_head::g_bikeHeadQuatZ.store(q[2].to_bits(), Relaxed);
+                                bike_head::g_bikeHeadQuatW.store(q[3].to_bits(), Relaxed);
+                                bike_head::g_bikeHeadQuatValid.store(1, Release);
+                            }
+                        }
+                    }
                 }
             }
         }
+
         core::ptr::write_volatile(&raw mut g_isInVehicle, in_vehicle);
         cvr_rig::vrik::wheel_grab::cvr_anim_wheel_set_mounted_car(mounted_car);
         cvr_rig::vrik::wheel_grab::cvr_anim_wheel_set_mounted_bike(mounted_bike);
