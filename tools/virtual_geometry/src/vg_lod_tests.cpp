@@ -242,6 +242,21 @@ void bad_input() {
     CHECK(status([](Mesh& m) { m.chunks[0].wanted = 0; }) == 0, "a chunk nobody asked for");
 }
 
+// Every triangle is a point: the simplifier leaves none of them.
+void triangles_without_an_area() {
+    std::vector<Point> points;
+    std::vector<uint16_t> indices;
+    for (int t = 0; t < 32; ++t)
+        for (int k = 0; k < 3; ++k) {
+            indices.push_back(uint16_t(points.size()));
+            points.push_back({0, t * 0.1f, 1});
+        }
+    Mesh m;
+    m.add(points, indices);
+    const Built b(m);
+    CHECK(b.r.chains[0].status == 2 && b.r.chains[0].level_count == 0, "nothing to gain where nothing has an area");
+}
+
 void joints_hold_their_vertices() {
     std::vector<Point> points;
     std::vector<uint16_t> indices;
@@ -549,6 +564,7 @@ int main() {
     two_sided_halves();
     replaced_lists();
     bad_input();
+    triangles_without_an_area();
     joints_hold_their_vertices();
     garments_are_held_where_they_are_pushed();
     garments_count_what_pushes_them();

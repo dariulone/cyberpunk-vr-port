@@ -503,6 +503,7 @@ inline float deviation(const Source& source, const uint32_t* level, size_t count
         }
     }
     if (strays) return farthest;
+    if (count == 0) return std::numeric_limits<float>::max();    // no triangle has an area: the level is empty, `bound` has nothing to measure to
     std::unordered_set<uint64_t> left;
     for (size_t t = 0; t < count; t += 3) left.insert(Source::key(level + t));
     farthest = bound(level, count, positions, source.surface, source.triangles, Source::key, farthest, allowed);
