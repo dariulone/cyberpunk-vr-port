@@ -541,7 +541,8 @@ fn apply(w: &mut Wheel, hover: Option<Hover>) -> bool {
         }
         let consumable = hk == "DPAD_UP";
         let Some(it) = c.item.clone() else { return false };
-        if e.item.as_ref().is_none_or(|cur| c.key != cur.key) {
+        let switched = e.item.as_ref().is_none_or(|cur| c.key != cur.key);
+        if switched {
             let r = so("HotkeyAssignmentRequest", "Construct", &[it.id.a(), A::N(e.hotkey), A::H(&pl), A::N(ev("EHotkeyRequestType", "Assign"))]);
             if r.is_null() || !b(&r, "IsValid", &[]) {
                 return false;
@@ -550,7 +551,8 @@ fn apply(w: &mut Wheel, hover: Option<Hover>) -> bool {
         } else if !consumable {
             return false;
         }
-        if consumable {
+        // the item already on D-pad up is the quick heal; another one only switches with xr_wheel_switch_heals = 0
+        if consumable && (!switched || cvr_settings::lc!(xrWheelSwitchHeals) != 0) {
             w.consume_at = Some((w.time, idt::key_of(&it.id)));
         }
         return true;

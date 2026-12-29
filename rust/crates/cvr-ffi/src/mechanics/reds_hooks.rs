@@ -697,6 +697,7 @@ pub(super) fn install_all() {
     hooks.extend_from_slice(&super::wilson_range::HOOKS);
     hooks.extend_from_slice(&super::shooting_range::HOOKS);
     hooks.extend_from_slice(&super::vr_perks::HOOKS);
+    hooks.extend_from_slice(&super::vr_healing::HOOKS);
     // a deferred one (NightCoop wraps it later: coop_gate.rs) counts as placed; it goes in from coop_gate::tick
     let mut ok = hooks
         .iter()
