@@ -27,6 +27,9 @@ pub mod look_down;
 pub mod native_heading;
 pub mod policy;
 pub mod prediction;
+/// Where the game's interaction prompt hangs at its object, and when it goes back to the panel (cvr-ffi
+/// mechanics/prompts.rs).
+pub mod prompt_math;
 pub mod reacquire;
 pub mod roomscale;
 pub mod swim;

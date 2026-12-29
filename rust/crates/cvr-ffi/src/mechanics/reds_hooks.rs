@@ -688,6 +688,7 @@ pub(super) fn install_all() {
     // before `melee::deflect_tutorial` inspects the hit.
     hooks.extend_from_slice(&super::blade_protocol::HOOKS);
     hooks.extend_from_slice(&super::blade_protocol::EXTRA_HOOKS);
+    hooks.extend_from_slice(&super::prompts::HOOKS);
     hooks.extend_from_slice(&super::melee::HOOKS);
     hooks.extend_from_slice(&super::blade::HOOKS);
     hooks.extend_from_slice(&super::melee_throw::HOOKS);

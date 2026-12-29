@@ -575,6 +575,7 @@ pub unsafe extern "C" fn cvr_make_live_controls_ui_state(state: *mut LiveControl
     st.bpDropKatana = lc!(bpDropKatana);
     st.bpTriggerDeploy = lc!(bpTriggerDeploy);
     st.xrSmartLinkEyes = lc!(xrSmartLinkEyes);
+    st.xrPromptsAtObjects = lc!(xrPromptsAtObjects);
     st.xrBikeBarLockDeg = lc!(xrBikeBarLockDeg);
     st.xrBikeBodyLean = lc!(xrBikeBodyLean);
 }
@@ -1213,6 +1214,7 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     o.i(c"bp_drop_katana=%d\n", b(st.bpDropKatana != 0));
     o.i(c"bp_trigger_deploy=%d\n", b(st.bpTriggerDeploy != 0));
     o.i(c"xr_smart_link_eyes=%d\n", b(st.xrSmartLinkEyes != 0));
+    o.i(c"xr_prompts_at_objects=%d\n", b(st.xrPromptsAtObjects != 0));
     o.f(
         c"xr_wheel_radius2=%.3f\n",
         if st.xrWheelRadius > 0.0 {
@@ -1769,6 +1771,7 @@ pub unsafe extern "C" fn SetLiveControlsUiState(
     lc_set!(bpDropKatana, b(st.bpDropKatana != 0));
     lc_set!(bpTriggerDeploy, b(st.bpTriggerDeploy != 0));
     lc_set!(xrSmartLinkEyes, b(st.xrSmartLinkEyes != 0));
+    lc_set!(xrPromptsAtObjects, b(st.xrPromptsAtObjects != 0));
     lc_set!(xrWheelHorn, b(st.xrWheelHorn != 0));
     lc_set!(xrVehicleGunTrigger, b(st.xrVehicleGunTrigger != 0));
     let rr = st.xrWheelRadius;
