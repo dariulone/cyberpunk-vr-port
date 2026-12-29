@@ -184,6 +184,8 @@ const NO_RECT: RECT = RECT {
 
 static OPEN: AtomicBool = AtomicBool::new(false);
 static RESTORE_GAME_FOCUS: Ui<bool> = Ui::new(false);
+/// The player closed the window (its X, Alt+F4 or Escape) instead of starting the game with one of its buttons.
+static CLOSED_BY_PLAYER: Ui<bool> = Ui::new(false);
 static DPI: Ui<u32> = Ui::new(96);
 static GDIPLUS: Ui<usize> = Ui::new(0);
 static FONT_TITLE: Ui<HFONT> = Ui::new(null_mut());
@@ -2258,7 +2260,7 @@ unsafe extern "system" fn launcher_wnd_proc(
                 lparam,
             ),
             WM_CLOSE => {
-                RESTORE_GAME_FOCUS.set(GetForegroundWindow() == hwnd);
+                CLOSED_BY_PLAYER.set(true);
                 DestroyWindow(hwnd);
                 return 0;
             }
@@ -2372,10 +2374,16 @@ unsafe fn command(hwnd: HWND, notif: u32, id: i32, lparam: LPARAM) {
                 start_vr(hwnd);
             }
         } else if id == IDCANCEL {
-            RESTORE_GAME_FOCUS.set(GetForegroundWindow() == hwnd);
+            CLOSED_BY_PLAYER.set(true);
             DestroyWindow(hwnd);
         }
     }
+}
+
+/// Whether the last launcher window was closed by the player rather than by a start button: the game is not wanted.
+/// False when the window could not be made or an application quit took it down.
+pub fn closed_by_player() -> bool {
+    CLOSED_BY_PLAYER.get()
 }
 
 // ---- the C API (include/Overlay/LauncherDialog.hpp) ------------------------------------------------------------
@@ -2434,7 +2442,7 @@ pub extern "C" fn cvr_launcher_wait_startup(milliseconds: u32) {
 
 /// While the window is up: the game's window unmapped (hiding keeps its size, unlike minimizing, and releases
 /// Wine/X11 fullscreen grabs), the pointer free and shown. Undone when the window goes, the game's window shown
-/// again and given the focus back if the launcher had it.
+/// again and, after a start button, given the focus back if the launcher had it.
 struct StartupWindow {
     game: HWND,
     visible: bool,
@@ -2528,6 +2536,7 @@ pub extern "C" fn cvr_launcher_show() {
         return;
     }
     RESTORE_GAME_FOCUS.set(false);
+    CLOSED_BY_PLAYER.set(false);
     // SAFETY: null or the C++ half's global, read on the thread that owns the game's window.
     let game_hwnd = rt().map_or(null_mut(), |r| unsafe { *r.game_hwnd });
     // SAFETY: Win32 on this thread; every object made here is released before returning.
@@ -2731,6 +2740,7 @@ mod window_tests {
     use std::sync::Mutex;
     use windows_sys::Win32::Foundation::GENERIC_ALL;
     use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, GetThreadDesktop, SetThreadDesktop};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
     static SAVED_W: AtomicI32 = AtomicI32::new(2048);
     static SAVED_H: AtomicI32 = AtomicI32::new(2048);
@@ -3019,7 +3029,7 @@ mod window_tests {
                     check(g(&PLANE) == 1 && g(&GPU_GEOMETRY) == 1, "desktop launch altered saved VR features")?;
                     check(crate::launcher::MONITOR_OUTPUT.load(Ordering::Relaxed) == 2, "desktop launch replaced VR mirror choice")?;
                 }
-                _ => {
+                9 => {
                     check(IsWindowEnabled(item(window, ID_COMBO_MONITOR)) != 0, "VR monitor combo should stay enabled")?;
                     check(IsWindowEnabled(item(window, ID_COMBO_MENU_CALL)) != 0, "VR menu call combo should stay enabled")?;
                     check(GetFocus() == item(window, ID_COMBO_HMD), "launcher did not focus headset combo on open")?;
@@ -3027,6 +3037,18 @@ mod window_tests {
                     s(&VR, 1);
                     send(window, WM_COMMAND, IDOK as usize, 0);
                     check(g(&VR) == 0, "keyboard IDOK on Start Desktop did not launch desktop")?;
+                }
+                _ => {
+                    // Escape puts an open list away first, then closes the launcher
+                    let headset = item(window, ID_COMBO_HMD);
+                    check(GetFocus() == headset, "launcher did not focus headset combo on open")?;
+                    let escape = MSG { hwnd: headset, message: WM_KEYDOWN, wParam: VK_ESCAPE as WPARAM, ..core::mem::zeroed() };
+                    send(headset, CB_SHOWDROPDOWN, 1, 0);
+                    check(send(headset, CB_GETDROPPEDSTATE, 0, 0) != 0, "headset list did not open")?;
+                    IsDialogMessageW(window, &escape);
+                    check(IsWindow(window) != 0 && send(headset, CB_GETDROPPEDSTATE, 0, 0) == 0, "Escape on an open list closed the launcher")?;
+                    IsDialogMessageW(window, &escape);
+                    check(IsWindow(window) == 0, "Escape did not close the launcher")?;
                 }
             }
             Ok(())
@@ -3066,7 +3088,7 @@ mod window_tests {
             let name = wide(&format!("CVRLauncherTests-{}", GetCurrentProcessId()));
             let desktop = CreateDesktopW(name.as_ptr(), core::ptr::null(), core::ptr::null(), 0, GENERIC_ALL, core::ptr::null());
             assert!(!desktop.is_null() && SetThreadDesktop(desktop) != 0, "cannot create isolated test desktop");
-            for mode in 0..10 {
+            for mode in 0..11 {
                 s(&MODE, mode);
                 DEADLINE.store(GetTickCount64() + 3000, Ordering::Relaxed);
                 let timer = SetTimer(null_mut(), 0, 20, Some(inspect));
@@ -3077,6 +3099,8 @@ mod window_tests {
                 let failure = FAILURE.lock().unwrap().clone();
                 assert!(failure.is_empty(), "mode {mode}: {failure}");
                 assert_eq!(cvr_launcher_is_open(), 0, "mode {mode}: the launcher stayed open");
+                // a close (1, 5) and Escape (10) end the game; the start buttons and an application quit (2) do not
+                assert_eq!(closed_by_player(), matches!(mode, 1 | 5 | 10), "mode {mode}: wrong answer to who closed the launcher");
                 let class = wide(CLASS_NAME);
                 assert!(FindWindowW(class.as_ptr(), core::ptr::null()).is_null(), "mode {mode}: launcher window leaked");
                 let mut message = core::mem::zeroed::<MSG>();
