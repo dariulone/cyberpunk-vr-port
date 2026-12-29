@@ -139,8 +139,9 @@ bool over(float4 sphere, float error, float4 place)
     precise float depth = dot(Ahead.xyz, to) - at.w - off;
     if (!(depth > Eye[1].w))
         return true;
-    precise const float moved = Eye[0].w * depth;
-    depth -= moved;
+    precise const float depth_new = depth / (1.0f + Eye[0].w);
+    precise const float moved = depth - depth_new;
+    depth = depth_new;
     precise const float2 across = float2(abs(dot(Right.xyz, to)), abs(dot(Up.xyz, to))) + at.w;
     precise const float2 t = min((across + off + moved) / depth, float2(Right.w, Up.w));
     precise const float is = error * place.w;
@@ -313,9 +314,12 @@ void draws()
 // `word`: of the pool; `at`: bits from there on (the pool has more of them than fit into 32).
 uint field(uint word, uint at, uint bits)
 {
-    const uint2 w = Pool.Load2((word + (at >> 5)) * 4);
-    const uint by = at & 31;
-    return bits ? (by ? w.x >> by | w.y << (32 - by) : w.x) & ~0u >> (32 - bits) : 0;
+    if (!bits)
+        return 0;
+    const uint by = at & 31, addr = (word + (at >> 5)) * 4;
+    const uint lo = Pool.Load(addr);
+    const uint hi = by + bits > 32 ? Pool.Load(addr + 4) : 0;
+    return (by ? lo >> by | hi << (32 - by) : lo) & (~0u >> (32 - bits));
 }
 // The normal as the page has it, and two axes across it (src/vg_giant.cpp `basis`).
 void basis(uint packed, out float3 n, out float3 a, out float3 b)
@@ -389,7 +393,7 @@ void place()
         const bool whole = is.w || !fits || (!is.y && is.z);
         if (!fits)
             Counters.InterlockedOr(LOST, 8);
-        Results.Store4(of.x * 32, whole ? uint4(0, of.y, 0, 1) : uint4(FirstIndex + used.y, is.y, FirstVertex + used.x, 2));
+        Results.Store4(of.x * 32, whole ? uint4(0, of.y, 0, 1) : is.y == 0 ? uint4(FirstIndex, 0, FirstVertex, 2) : uint4(FirstIndex + used.y, is.y, FirstVertex + used.x, 2));
         Results.Store4(of.x * 32 + 16, middle);
         Counters.Store4(OWN + i * 16, uint4(FirstVertex + used.x, FirstIndex + used.y, !whole, 0));
         all += is.xy;

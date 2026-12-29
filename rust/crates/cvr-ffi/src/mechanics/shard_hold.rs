@@ -1,12 +1,14 @@
 //! Physical data shards (the Immersive VR Data Shard mod's, natively): a shard taken by hand from its case or from
 //! where it lies, held in a thumb-to-index pinch, and read by putting it to the neck slot under the ear -- where the
-//! game takes it into the inventory and reads it, so the VR Shard Reader shows it. Let go anywhere else, it goes back.
+//! game takes it into the inventory and reads it, so the VR Shard Reader shows it. Let go anywhere else, it
+//! goes into the inventory to be read later.
 //!
 //! Reach (reach.rs) finds the shards and owns the grip, the take and the read, as it does food's; this file holds what
 //! is the shard's own:
 //! - the prop a shard case's shard becomes in the hand (the port's engram, `vrport\engram\vr_engram_default.ent`, the
 //!   lobby's), on the hand bone's slot at the pinch place, while the case's own "shard" mesh is hidden; the case's lid
-//!   opened by its own animation, and closed again (the animation reset) if the shard goes back;
+//!   opened by its own animation, and closed again (the animation reset) if the shard goes back (the reach
+//!   paused, its hand lost, or the game refusing the take);
 //! - the pinch: the game's finger pose of V taking a shard (mq061_00__stand__2h_on_sides__01__take_shard__01, 3.00 s),
 //!   through the reload finger layer as the VR healing poses its hand, and the place on the hand bone the shard was
 //!   fitted at on the game's skinned first-person arm (the mod's GAME_PLACE: the card slid 2.7 mm, the thumb opened
@@ -139,6 +141,26 @@ pub(super) fn guide_at(d: f64, read: f64, guide: f64) -> Option<(f64, f32)> {
     Some((GUIDE_GAP_FAR + (GUIDE_GAP_NEAR - GUIDE_GAP_FAR) * k, GUIDE_AMP_FAR + (GUIDE_AMP_NEAR - GUIDE_AMP_FAR) * k as f32))
 }
 
+/// How long the hand holding a shard may go unread before the shard goes back (s).
+const LOST_FOR: f64 = 2.0;
+/// What the hand holding a shard does this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Hold {
+    Held,
+    LetGo,
+    Lost,
+}
+/// Held while the grip is closed. A hand that can't be read (`read` false: untracked) says nothing of its grip, so it
+/// still holds, until it has gone unread for LOST_FOR.
+pub(super) fn hold_of(grip: bool, read: bool, lost_for: f64) -> Hold {
+    match (read, grip) {
+        (true, false) => Hold::LetGo,
+        (true, true) => Hold::Held,
+        (false, _) if lost_for > LOST_FOR => Hold::Lost,
+        (false, _) => Hold::Held,
+    }
+}
+
 // ---------------------------------------------------------------- the neck
 /// The eyes and the level heading they face, in the world.
 fn eyes_level() -> Option<(V3, V3)> {
@@ -242,6 +264,23 @@ pub(super) fn case_shard_shown(case: &Handle, on: bool) {
     if !c.is_null() {
         super::belt::toggle(&c, on);
     }
+}
+/// Whether the game offers a thing (its Take and Read): off while its shard is in the hand, on again after. That prompt is
+/// the "Loot" layer of a container's and a drop's interactions (generic_container_interaction.interaction, a shard case's,
+/// and the loot drops'); the others there, its icon's ranges, are the game's to switch.
+pub(super) fn offered_by_game(thing: &Handle, on: bool) {
+    use super::lobby_rtti::{self as rt, A};
+    let ev = super::lobby_ink::new("InteractionSetEnableEvent");
+    if ev.is_null() {
+        log!("[VRShard] the game's prompt can't be switched: no such event (from Rust)\n");
+        return;
+    }
+    super::menu_rt::hset(&ev, "enable", if on { 1.0 } else { 0.0 });
+    if let Some(f) = rt::field(&ev, "layer") {
+        // SAFETY: a CName field.
+        unsafe { *(f.ptr as *mut u64) = red4ext_abi::cname::CName::hashed("Loot").0 };
+    }
+    rt::call(thing, "QueueEvent", &[A::H(&ev)]);
 }
 /// The case's lid opened: by the container's own (OpenContainerWithTransformAnimation, what the game's Take plays), else
 /// by its "Open" transform animation as an event (the mod's way).
@@ -408,6 +447,16 @@ mod tests {
         // the same record, its table offset left 0 in this copy of the ID
         assert!(quiet_collected(shard & 0xFF_FFFF_FFFF));
         assert!(!quiet_collected(shard), "once");
+    }
+
+    #[test]
+    fn an_untracked_hand_does_not_let_go() {
+        assert_eq!(hold_of(true, true, 0.0), Hold::Held);
+        assert_eq!(hold_of(false, true, 0.0), Hold::LetGo);
+        // untracked, the grip reads open: not a release, whatever it says
+        assert_eq!(hold_of(false, false, 0.5), Hold::Held);
+        assert_eq!(hold_of(true, false, LOST_FOR), Hold::Held);
+        assert_eq!(hold_of(false, false, LOST_FOR + 0.1), Hold::Lost);
     }
 
     #[test]

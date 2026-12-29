@@ -327,8 +327,10 @@ pub struct LiveControlsValues {
     /// xr_smart_link_eyes (2026-12-19): smart guns notice targets and draw their targeting frame where 0 = the head looks
     /// (default), 1 = the eyes look (eye tracking; the head when there is none)
     pub xrSmartLinkEyes: i32,
+    /// bp_trigger_deploy (2026-12-29): 1 = trigger + wrist flick deploys/folds Mantis Blades (default), 0 = off
+    pub bpTriggerDeploy: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1256); // 1088 in src/Core/LiveControlsPoll.cpp, + 42 Rust-only 4-byte fields
+const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1260); // 1088 in src/Core/LiveControlsPoll.cpp, + 43 Rust-only 4-byte fields
 
 extern "C" {
     fn cvr_cpp_settings_parse_subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool;
@@ -1497,6 +1499,10 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
                 v.bpDropKatana = intValue;
                 break 'line;
             }
+            if ((scan(line, c"bp_trigger_deploy=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_trigger_deploy = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpTriggerDeploy = intValue;
+                break 'line;
+            }
             if ((scan(line, c"xr_wheel_radius2=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_wheel_radius2 = %f", &[ptr(&mut value)]) == 1i32)) {
                 v.xrWheelRadius = value;
                 break 'line;
@@ -1548,14 +1554,18 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
 }
 
 /// The revision of the submit chain's / defaults an ini has (matches `kSubmitChainRev` in C++).
-pub const SUBMIT_CHAIN_REV: i32 = 4;
+pub const SUBMIT_CHAIN_REV: i32 = 5;
+/// First revision where GPU Geometry (`xr_virtual_geometry`) defaults to off (0).
+pub const GPU_GEOMETRY_OFF_DEFAULT_REV: i32 = 5;
 
 /// One-shot migration for `vrport.ini` written before `SUBMIT_CHAIN_REV`:
 /// - rev < 2 (pre-0.3.0): forces `xr_submit_chain=1` and `xr_defer_present=0`, and promotes `xr_nvidia_reflex=0` to `1`;
 /// - rev < 3: updates the prior default `xr_physical_crouch_depth` (`0.45` in 0.2.9 or `0.35` in 0.3.0) to `0.40`,
 ///   preserving any custom user depth;
 /// - rev < 4: promotes the old default `xr_streaming_placed=1` (D3D12MA) to `2` (`StreamingHeapCache`),
-///   preserving explicit `0` (Vanilla).
+///   preserving explicit `0` (Vanilla);
+/// - rev < 5: disables GPU Geometry (`xr_virtual_geometry=0`) for ini files written while 0.3.3 defaulted it on
+///   (handled in `live_controls_poll` and `vr_core_settings` alongside `SUBMIT_CHAIN_REV`), preserving opt-ins at rev >= 5.
 pub fn migrate_defaults(v: &mut LiveControlsValues) -> bool {
     if v.xrSubmitChainRev >= SUBMIT_CHAIN_REV {
         return false;
@@ -1686,5 +1696,20 @@ mod migration_tests {
         v0.xrStreamingPlaced = 0;
         assert!(migrate_defaults(&mut v0));
         assert_eq!(v0.xrStreamingPlaced, 0);
+    }
+
+    #[test]
+    fn migrates_rev4_to_rev5_for_gpu_geometry_without_touching_earlier_fields() {
+        let mut v = zeroed_values();
+        v.xrSubmitChainRev = 4;
+        v.xrStreamingPlaced = 1;
+        v.xrPhysicalCrouchDepth = 0.35;
+        v.nvidiaReflex = 0;
+        assert!(migrate_defaults(&mut v));
+        // rev >= 4 overrides remain untouched while signaling rev 4 -> 5 migration for xr_virtual_geometry=0
+        assert_eq!(v.xrStreamingPlaced, 1);
+        assert!((v.xrPhysicalCrouchDepth - 0.35).abs() < 1e-6);
+        assert_eq!(v.nvidiaReflex, 0);
+        assert!(v.xrSubmitChainRev < GPU_GEOMETRY_OFF_DEFAULT_REV);
     }
 }

@@ -129,6 +129,7 @@ unsafe impl Send for Boards {}
 static BOARDS: Mutex<Option<Boards>> = Mutex::new(None);
 /// PlayerPuppet.OnDetach: drop cached session blackboards before the old world tears down.
 pub(in crate::mechanics) fn detach() {
+    super::vrik::clear_remote_vehicle_control();
     let old = BOARDS.lock().unwrap_or_else(|p| p.into_inner()).take();
     drop(old);
 }

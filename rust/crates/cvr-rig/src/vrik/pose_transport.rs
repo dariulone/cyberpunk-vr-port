@@ -32,7 +32,7 @@ use cvr_body::xr::{Quat, Vec3};
 use cvr_camera::external_view::{compose_external, external_eye, normalize_external, planar_external_forward, ExternalViewKey, ExternalViewLease, ExternalViewPose};
 use cvr_camera::pose_ledger::Fingerprint;
 use cvr_engine::code::{image_base, read, read_bytes, write};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// The last blend finalize, for the diagnostics overlay (CyberpunkVR_PoseBlendDebug).
@@ -176,7 +176,14 @@ thread_local! {
     static T_EXTERNAL_HEAD: Cell<ExternalHead> = Cell::new(ExternalHead::default());
     static T_EXTERNAL_RTT: Cell<*const ExternalSelection> = const { Cell::new(core::ptr::null()) };
     static T_PUSHING: Cell<bool> = const { Cell::new(false) };
+    static T_BLEND_HAD_SERIALIZE: Cell<bool> = const { Cell::new(false) };
+    static T_BLEND_HAD_GENERIC: Cell<bool> = const { Cell::new(false) };
+    static T_BLEND_FINALIZED: Cell<Option<bool>> = const { Cell::new(None) };
 }
+/// Lock-free signal for the animation thread: true while the CameraDirector's active MAIN view
+/// includes an external/detached camera (`vehicleTPPCameraComponent` for all TPP perspectives on
+/// cars/bikes/tanks, or `vehicleCinematicCameraComponent`), unaffected by recenter or pause menus.
+static EXTERNAL_VIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
 struct Leases {
     main: ExternalViewLease<ExternalSelection>,
     aim: ExternalViewLease<ExternalSelection>,
@@ -344,6 +351,7 @@ fn publish_external_main(address: usize, receipt: &PoseReceipt) {
     if !receipt.valid() {
         return; // missing observation does not mean an FPP transition
     }
+    EXTERNAL_VIEW_ACTIVE.store(receipt.payload.external_view, Ordering::Release);
     let key = external_key();
     if !external_allowed() {
         let mut l = lock(&LEASES);
@@ -428,11 +436,26 @@ unsafe fn call3(k: usize, a: usize, b: usize, c: usize) -> usize {
 pub unsafe extern "C" fn CvrPtBlend(director: usize) -> usize {
     let previous = T_BLEND_DIRECTOR.with(|t| t.get());
     let previous_head = T_EXTERNAL_HEAD.with(|t| t.replace(ExternalHead::default()));
+    let previous_had_serialize = T_BLEND_HAD_SERIALIZE.with(|t| t.replace(false));
+    let previous_had_generic = T_BLEND_HAD_GENERIC.with(|t| t.replace(false));
+    let previous_finalized = T_BLEND_FINALIZED.with(|t| t.replace(None));
     T_BLEND_DIRECTOR.with(|t| t.set(director));
     // SAFETY: the engine's blend.
     let result = unsafe { call1(O_BLEND, director) };
+    let finalized = T_BLEND_FINALIZED.with(|t| t.replace(previous_finalized));
+    let had_serialize = T_BLEND_HAD_SERIALIZE.with(|t| t.replace(previous_had_serialize));
+    let had_generic = T_BLEND_HAD_GENERIC.with(|t| t.replace(previous_had_generic));
     T_BLEND_DIRECTOR.with(|t| t.set(previous));
     T_EXTERNAL_HEAD.with(|t| t.set(previous_head));
+    if previous == 0 {
+        if let Some(ext) = finalized {
+            EXTERNAL_VIEW_ACTIVE.store(ext, Ordering::Release);
+        } else if had_serialize {
+            // Fallback when receipts were skipped (e.g. native pause menu / !external_allowed()):
+            // preserve external-view detection directly from whether GenericSerialize ran in this blend.
+            EXTERNAL_VIEW_ACTIVE.store(had_generic, Ordering::Release);
+        }
+    }
     result
 }
 /// The native blend is finished, but its serialized inputs still exist. This call site is under our Blend scope;
@@ -486,7 +509,11 @@ fn blend_finalize_body(array: usize) {
         }
     }
     if accepted {
-        publish_external_main(output, &capture(output));
+        let receipt = capture(output);
+        if receipt.valid() {
+            T_BLEND_FINALIZED.with(|f| f.set(Some(receipt.payload.external_view)));
+        }
+        publish_external_main(output, &receipt);
     }
     if diagnostic_on {
         diagnostic.count = n;
@@ -526,6 +553,9 @@ pub unsafe extern "C" fn CvrPtBlendFinalizeInline(array: usize) {
 }
 #[no_mangle]
 pub unsafe extern "C" fn CvrPtSerialize(interface: usize, destination: usize) {
+    if T_BLEND_DIRECTOR.with(|t| t.get()) != 0 {
+        T_BLEND_HAD_SERIALIZE.with(|s| s.set(true));
+    }
     let component = interface.wrapping_sub(0x120);
     let source = capture(component.wrapping_add(0xE0));
     cvr_pose_invalidate(destination);
@@ -547,7 +577,12 @@ pub unsafe extern "C" fn CvrPtGenericSerialize(interface: usize, destination: us
     // SAFETY: the engine's serializer.
     unsafe { call2(O_GENERIC_SERIALIZE, interface, destination) };
     let director = T_BLEND_DIRECTOR.with(|t| t.get());
-    if director == 0 || !external_allowed() {
+    if director == 0 {
+        return;
+    }
+    T_BLEND_HAD_SERIALIZE.with(|s| s.set(true));
+    T_BLEND_HAD_GENERIC.with(|g| g.set(true));
+    if !external_allowed() {
         return;
     }
     // SAFETY: a C++ service.
@@ -864,6 +899,15 @@ pub unsafe extern "C" fn CvrPoseSetupCopyAfter(receipt: *const PoseReceipt, dest
 }
 
 // ---- the readers ----
+/// Lock-free check for the animation thread: true while an external/detached camera
+/// (`vehicleTPPCameraComponent` / `vehicleCinematicCameraComponent`) drives the MAIN view.
+pub fn external_view_active() -> bool {
+    EXTERNAL_VIEW_ACTIVE.load(Ordering::Acquire)
+}
+#[no_mangle]
+pub extern "C" fn cvr_pose_transport_external_view_active() -> bool {
+    external_view_active()
+}
 #[no_mangle]
 pub extern "C" fn cvr_pose_transport_serialized_component() -> usize {
     T_SERIALIZING_COMPONENT.with(|t| t.get())

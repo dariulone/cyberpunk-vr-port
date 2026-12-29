@@ -1045,6 +1045,13 @@ fn combat_frame(s: &mut State, dt: f64) -> R<()> {
     if !pl.is_null() && !paused() && native::<bool>("VRCyberwareChordTake", &[]) == Some(true) {
         super::cyberware::activate_iconic(&pl);
     }
+    if super::vrik::remote_vehicle_control() {
+        cvr_rig::vrik::cyberware::set_fists_equipped(false);
+        native::<()>("VRCyberwareSelect", &[Value::Int32(0)]);
+        s.firearm_bash = None;
+        super::blade::pose_reset();
+        return Ok(());
+    }
     let k = kind(s, &wpn, &pl);
     cvr_rig::vrik::cyberware::set_fists_equipped(s.cached_fists && !pl.is_null());
     native::<()>("VRCyberwareSelect", &[Value::Int32(input_kind(s))]);

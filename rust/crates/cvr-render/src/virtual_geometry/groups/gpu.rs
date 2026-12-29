@@ -66,6 +66,8 @@ pub struct Depth {
     pub eyes: [[u32; 4]; 2],
     /// The frame of lod/mod.rs it is of.
     pub frame: u64,
+    /// Monotonic serial for same-frame depth copies (a later copy within the same frame supersedes an earlier one).
+    pub serial: u64,
 }
 /// Where a copy of such a target's depth is in a buffer, and the buffer's bytes; None: it is no depth of 32 bits with one
 /// sample a pixel, and hides nothing.
@@ -173,10 +175,11 @@ pub struct Trees {
     pub output: ID3D12Resource,
     copies: ID3D12Resource,
     depths: (ID3D12RootSignature, ID3D12PipelineState),
-    /// Both eyes' levels of depth and the room there is for them, in bytes; the frame they are of. (Always there: the
-    /// walks' root names it.)
+    /// Both eyes' levels of depth and the room there is for them, in bytes; the frame and copy serial they are of. (Always
+    /// there: the walks' root names it.)
     pub pyramid: (ID3D12Resource, u32),
     pub built: u64,
+    pub built_serial: u64,
     /// Those that were too small.
     outgrown: Retired<ID3D12Resource>,
     /// The trees (lod/service.rs), and their pages.
@@ -192,6 +195,7 @@ pub struct Trees {
 /// Walks a submission is the first to need: of a book, in an order of their own.
 struct Walks {
     book: usize,
+    serial: u64,
     jobs: Vec<Job>,
 }
 
@@ -220,6 +224,8 @@ struct Prelude {
     draws: u64,
     /// The depth its walks read.
     depth: Option<ID3D12Resource>,
+    /// Spans whose instance/tree/slot ranges this prelude's commands reference, kept alive until the fence completes.
+    items: Vec<Arc<Item>>,
     /// When its parts were over on the GPU, while that is asked (`super::timing`).
     clock: Option<Clock>,
     /// The list is open, and nothing is in it (`Tidy`).
@@ -351,6 +357,8 @@ struct Reserve {
     lists: Vec<(ID3D12GraphicsCommandList, u64)>,
     /// Spans that were written into it, until the GPU has copied them: their ranges and slots are nobody else's before.
     held: std::collections::VecDeque<(u64, Vec<Arc<Item>>)>,
+    /// Generation of each slot last written into `RESERVE_CONSTANTS` (avoids rewriting live identical constants while GPU copies).
+    slot_gen: Vec<u32>,
 }
 // SAFETY: as `Prelude`.
 unsafe impl Send for Reserve {}
@@ -395,7 +403,7 @@ pub struct Gpu {
     spare: Tidy,
     /// For a list that cannot be made: there before any group is.
     reserve: Reserve,
-    pub queue: usize,
+    pub queue: Option<ID3D12CommandQueue>,
     /// A list that is on its way to the queue (`prepare`): nothing of it is over before `given` has said that it is there.
     open: Option<Open>,
     /// The queue was given lists whose end it was not asked to tell of.
@@ -404,8 +412,8 @@ pub struct Gpu {
     pub given_by: Option<Execute>,
     pub audit: Option<super::audit::Audit>,
     pub trees: Option<Trees>,
-    /// Walks of the submission through a file of their own, and their books.
-    giants: Vec<(Job, usize)>,
+    /// Walks of the submission through a file of their own, their books, and those books' serials.
+    giants: Vec<(Job, usize, u64)>,
     pub late: ID3D12CommandSignature,
     dispatch: ID3D12CommandSignature,
     /// The engine's persistent instances, once a frame asked about whole draws.
@@ -598,7 +606,7 @@ impl Reserve {
             list.Close().ok()?;
             lists.push((list, 0));
         }
-        Some(Reserve { data: data.cast(), _upload: upload, constants, _allocator: allocator, lists, held: Default::default() })
+        Some(Reserve { data: data.cast(), _upload: upload, constants, _allocator: allocator, lists, held: Default::default(), slot_gen: vec![u32::MAX; scene::SLOTS] })
     }
     /// The queue is through with everything up to here.
     fn over(&mut self, done: u64) {
@@ -610,14 +618,14 @@ impl Reserve {
         let at = self.constants.GetGPUVirtualAddress();
         // (written alone and never read: it is no memory to be read from)
         let put = |to: usize, bytes: &[u8]| core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(to), bytes.len());
-        let mut written = vec![false; scene::SLOTS];
         scene::contents(|contents| {
             for item in items {
                 for (k, m) in item.members.iter().enumerate() {
                     let slot = m.slot() as usize;
                     let (generation, p) = &contents[slot];
                     let constants = slot * scene::CONSTANT_BYTES;
-                    if !core::mem::replace(&mut written[slot], true) {
+                    if self.slot_gen[slot] != *generation {
+                        self.slot_gen[slot] = *generation;
                         put(RESERVE_CONSTANTS + constants, &scene::constant_bytes(p));
                     }
                     let command = made_here(p, m, *generation, at + constants as u64);
@@ -673,7 +681,7 @@ impl Gpu {
             flying: Default::default(),
             spare: Tidy::new(&pipeline),
             reserve,
-            queue: 0,
+            queue: None,
             open: None,
             untold: false,
             given_by: None,
@@ -750,6 +758,7 @@ impl Gpu {
                 depths: compute(device, DEPTHS, 8, 0, 1, 1)?,
                 pyramid: (open(256, w!("CVR VG depths"))?, 256),
                 built: 0,
+                built_serial: 0,
                 outgrown: Retired::default(),
                 copy: compute(device, COPY, 1, 0, 1, 2)?,
                 dispatch: self.dispatch.clone(),
@@ -806,6 +815,7 @@ impl Gpu {
             fence: 0,
             draws: 0,
             depth: None,
+            items: Vec::new(),
             clock: None,
             fresh: false,
         })
@@ -819,6 +829,7 @@ impl Gpu {
         while done != u64::MAX && self.flying.front().is_some_and(|p| p.fence <= done) {
             let Some(mut p) = self.flying.pop_front() else { break };
             p.depth = None;
+            p.items.clear();
             if let Some(c) = &p.clock {
                 c.heard();
             }
@@ -839,9 +850,12 @@ impl Gpu {
     }
     /// A value the fence reaches when everything is over that the queue was given until now, the engine's lists too.
     pub unsafe fn mark(&mut self) -> Option<u64> {
-        let queue = self.queue as *mut c_void;
+        if self.preparing() {
+            return None;
+        }
+        let queue = self.queue.as_ref()?;
         let at = self.next;
-        if !ID3D12CommandQueue::from_raw_borrowed(&queue)?.Signal(&self.fence, at).is_ok() {
+        if !queue.Signal(&self.fence, at).is_ok() {
             return None;
         }
         self.next += 1;
@@ -893,13 +907,17 @@ impl Gpu {
         let need = new.len() * (scene::CONSTANT_BYTES + scene::CHUNK_BYTES)
             + draws * core::mem::size_of::<Draw>()
             + walks.iter().map(|w| w.jobs.len() * core::mem::size_of::<Job>()).sum::<usize>()
-            // (a round of walks takes in more than half of what there is room for, or is the last)
-            + walks.len() * (2 + walks.iter().flat_map(|w| &w.jobs).map(|j| j.cluster_count as usize).sum::<usize>() / (CLUSTERS as usize / 2)) * (SEEN_BYTES + PLACE)
+            // (a round of walks takes in up to 65535 clusters per book and CLUSTERS overall)
+            + walks.len() * (2 + walks.iter().flat_map(|w| &w.jobs).map(|j| j.cluster_count as usize).sum::<usize>() / 32_767) * (SEEN_BYTES + PLACE)
             + HEAD_BYTES + PLACE
             + COPIES_BYTES
             + pages::upload_bytes(&step);
         let ready = self.spare.take(need).or_else(|| self.prelude(need));
-        self.queue = queue as usize;
+        if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
+            if self.queue.as_ref().is_none_or(|old| old.as_raw() != queue) {
+                self.queue = Some(q.clone());
+            }
+        }
         self.given_by = Some(original);
         watch.part(2);
         // (nothing but commands: they are recorded already)
@@ -910,6 +928,7 @@ impl Gpu {
                 self.head(&p, 0, items, super::giant::lists(), None);
                 watch.part(8);
                 (p.kept, p.draws, p.touched_pages, p.depth, p.clock) = (true, draws as u64, 0, None, None);
+                p.items = items.to_vec();
                 let list = p.again.1.as_raw();
                 self.open = Some(Open::Prelude(p));
                 return (list, Made::ByTheGpu);
@@ -926,6 +945,7 @@ impl Gpu {
                 // the levels are there for the frame's next submission
                 if recorded && levels(d.eyes[0][2], d.eyes[0][3]).1 * 2 <= t.pyramid.1 {
                     t.built = d.frame;
+                    t.built_serial = d.serial;
                 }
             }
             if recorded {
@@ -933,6 +953,7 @@ impl Gpu {
                     walks.iter().for_each(|w| t.books[w.book].1 = false);
                 }
                 p.depth = depth.map(|d| d.pixels.clone());
+                p.items = items.to_vec();
                 if let Some(t) = self.trees.as_ref() {
                     t.paging.map(queue, &step);
                 }
@@ -980,14 +1001,14 @@ impl Gpu {
                 let (word, bit) = (cut as usize / 64, 1u64 << (cut % 64));
                 if t.walked[word] & bit == 0 {
                     t.walked[word] |= bit;
-                    let job = book.job(cut);
+                    let job = book.job_for(serial, cut)?;
                     if super::giant::takes(&job, self.giants.len()) && *files.get_or_insert_with(|| super::giant::ready(&self.device, done)) {
-                        self.giants.push((job, place));
+                        self.giants.push((job, place, serial));
                         continue;
                     }
                     match walks.iter_mut().find(|w| w.book == place) {
                         Some(w) => w.jobs.push(job),
-                        None => walks.push(Walks { book: place, jobs: vec![job] }),
+                        None => walks.push(Walks { book: place, serial, jobs: vec![job] }),
                     }
                 }
             }
@@ -1043,7 +1064,7 @@ impl Gpu {
         // what this frame has drawn already, for those that ask for it
         let hides = items.iter().any(|i| depth.is_some_and(|d| self.table.is_some() && i.asks.frame == d.frame));
         let of_depth = self.trees.as_ref().zip(depth.filter(|d| hides || asks_walks(walks, d).is_some())).map(|(t, d)| (t, d, levels(d.eyes[0][2], d.eyes[0][3]))).filter(|(t, _, l)| l.1 * 2 <= t.pyramid.1);
-        if let Some((t, d, l)) = of_depth.as_ref().filter(|(t, d, _)| t.built != d.frame) {
+        if let Some((t, d, l)) = of_depth.as_ref().filter(|(t, d, _)| t.built != d.frame || t.built_serial != d.serial) {
             self.farthest(list, t, d, l);
         }
         // the walks first: the commands are made of what they leave
@@ -1053,14 +1074,15 @@ impl Gpu {
             self.walk(p, &mut at, walks, depth)?;
         }
         let mut large = super::giant::lists();
-        let mut books: Vec<usize> = self.giants.iter().map(|g| g.1).collect();
+        let mut books: Vec<(usize, u64)> = self.giants.iter().map(|g| (g.1, g.2)).collect();
         books.sort_unstable();
         books.dedup();
-        for (k, &place) in books.iter().enumerate() {
+        for (k, &(place, serial)) in books.iter().enumerate() {
             let state = if walks.is_empty() && k == 0 { COMMON } else { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
-            let (book, serial) = once::at(place);
-            let jobs: Vec<Job> = self.giants.iter().filter(|g| g.1 == place).map(|g| g.0).collect();
-            let made = self.trees.as_ref().and_then(|t| super::giant::record(&self.device, list, &t.dispatch, (&self.results, state), &jobs, &book.seen(), (place, serial), self.next, self.done()));
+            let (book, current) = once::at(place);
+            let seen = (current == serial).then(|| book.seen_for(serial)).flatten();
+            let jobs: Vec<Job> = self.giants.iter().filter(|g| g.1 == place && g.2 == serial).map(|g| g.0).collect();
+            let made = self.trees.as_ref().zip(seen.as_ref()).and_then(|(t, seen)| super::giant::record(&self.device, list, &t.dispatch, (&self.results, state), &jobs, seen, (place, serial), self.next, self.done(), k == 0));
             let Some(made) = made else {
                 // (this list has a walk nobody makes: the commands come from the processor, and the next one has no such walk)
                 super::giant::give_up();
@@ -1082,11 +1104,17 @@ impl Gpu {
             list.ResolveQueryData(&c.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, PARTS as u32 + 1, &c.back, 0);
         }
         if super::fault(super::FAULT_CLOSE) || super::fault(super::FAULT_CLOSE_ALL) {
+            if !books.is_empty() {
+                super::giant::give_up();
+            }
             let _ = list.Close();
             return Err(windows::Win32::Foundation::E_FAIL.into());
         }
         watch.part(9);
         let closed = list.Close();
+        if closed.is_err() && !books.is_empty() {
+            super::giant::give_up();
+        }
         watch.part(10);
         closed
     }
@@ -1101,7 +1129,7 @@ impl Gpu {
             if seen.len() == VIEWS || seen.iter().any(|s| s.0 == serial) {
                 continue;
             }
-            let mut view = once::book(serial, true).map(|b| b.seen()).unwrap_or_default();
+            let mut view = once::book(serial, true).and_then(|b| b.seen_for(serial)).unwrap_or_default();
             view.depths = [0; 2];
             let hides = known.filter(|(d, _)| serial != 0 && d.frame == serial && view.how & super::HIDDEN != 0);
             if let Some((d, (levels, bytes))) = hides {
@@ -1149,11 +1177,11 @@ impl Gpu {
         list.SetComputeRootShaderResourceView(4, at + table as u64);
         list.SetComputeRootShaderResourceView(5, self.results.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(6, self.constants.GetGPUVirtualAddress());
-        // (a list that asks about no draw reads none of these)
-        list.SetComputeRootShaderResourceView(7, self.table.as_ref().map_or(&self.instances, |t| &t.rows).GetGPUVirtualAddress());
+        // (a list that asks about no draw reads none of these; never bake a retirable table buffer into reusable lists)
+        list.SetComputeRootShaderResourceView(7, self.table.as_ref().filter(|_| hides).map_or(&self.instances, |t| &t.rows).GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(8, self.instances.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(9, depths.GetGPUVirtualAddress());
-        list.SetComputeRootShaderResourceView(10, self.table.as_ref().map_or(&self.instances, |t| &t.cells.boxes).GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(10, self.table.as_ref().filter(|_| hides).map_or(&self.instances, |t| &t.cells.boxes).GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(11, self.commands.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(12, self.counts.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(13, self.totals.GetGPUVirtualAddress());
@@ -1184,10 +1212,16 @@ impl Gpu {
     }
     /// The farthest depth in every square of both eyes' pictures, level by level (vg_group_depths.hlsl).
     unsafe fn farthest(&self, list: &ID3D12GraphicsCommandList, t: &Trees, d: &Depth, (levels, bytes): &(Vec<[u32; 4]>, u32)) {
-        let (of, open) = (&t.pyramid.0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let (of, open, read) = (&t.pyramid.0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        let transition_pixels = d.pixels.GetHeapProperties(Some(&mut heap), None).is_ok() && heap.Type == D3D12_HEAP_TYPE_DEFAULT;
         list.SetPipelineState(&t.depths.1);
         list.SetComputeRootSignature(&t.depths.0);
-        list.ResourceBarrier(&[transition(of, D3D12_RESOURCE_STATE_COMMON, open)]);
+        if transition_pixels {
+            list.ResourceBarrier(&[transition(of, D3D12_RESOURCE_STATE_COMMON, open), transition(&d.pixels, D3D12_RESOURCE_STATE_COMMON, read)]);
+        } else {
+            list.ResourceBarrier(&[transition(of, D3D12_RESOURCE_STATE_COMMON, open)]);
+        }
         list.SetComputeRootShaderResourceView(1, d.pixels.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(2, of.GetGPUVirtualAddress());
         for (n, made) in levels.chunks(LEVELS_AT_ONCE).enumerate() {
@@ -1202,7 +1236,11 @@ impl Gpu {
             list.Dispatch(made[0][1].div_ceil(32), made[0][2].div_ceil(32), 2);
             list.ResourceBarrier(&[written(of)]);
         }
-        list.ResourceBarrier(&[transition(of, open, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+        if transition_pixels {
+            list.ResourceBarrier(&[transition(of, open, read), transition(&d.pixels, read, D3D12_RESOURCE_STATE_COMMON)]);
+        } else {
+            list.ResourceBarrier(&[transition(of, open, read)]);
+        }
     }
     /// These walks into the list, and the copies of what they leave; `at`: the first free byte of its upload.
     unsafe fn walk(&self, p: &Prelude, at: &mut usize, walks: &[Walks], depth: Option<&Depth>) -> windows::core::Result<()> {
@@ -1230,15 +1268,24 @@ impl Gpu {
             list.CopyBufferRegion(&t.copies, used_at(w.book) as u64, &p.upload, zero, 4);
         }
         list.ResourceBarrier(&[transition(&t.copies, D3D12_RESOURCE_STATE_COPY_DEST, open), transition(&t.visible, COMMON, open), transition(&t.output, COMMON, open), transition(&self.results, COMMON, open), transition(&t.paging.touched, COMMON, open)]);
-        // (as many at a time as there is room for what they may leave: nearly always all of them)
+        // (as many at a time as there is room for what they may leave, and within D3D12's 65535 dispatch limit per book)
+        const MAX_BOOK_CLUSTERS: u32 = 65_535;
         let mut rounds: Vec<Vec<(usize, core::ops::Range<usize>, u32)>> = vec![Vec::new()];
-        let mut room = 0;
+        let mut room = 0u32;
         for (k, w) in walks.iter().enumerate() {
             let mut from = 0;
             while from < w.jobs.len() {
-                let (mut to, first) = (from, room);
-                while to < w.jobs.len() && room + w.jobs[to].cluster_count <= CLUSTERS {
-                    room += w.jobs[to].cluster_count;
+                let (mut to, first, mut book_clusters) = (from, room, 0u32);
+                while to < w.jobs.len() {
+                    let c = w.jobs[to].cluster_count;
+                    if c > MAX_BOOK_CLUSTERS || c > CLUSTERS {
+                        return Err(windows::Win32::Foundation::E_FAIL.into());
+                    }
+                    if room + c > CLUSTERS || book_clusters + c > MAX_BOOK_CLUSTERS {
+                        break;
+                    }
+                    room += c;
+                    book_clusters += c;
                     to += 1;
                 }
                 if to > from {
@@ -1269,7 +1316,9 @@ impl Gpu {
             list.SetComputeRootUnorderedAccessView(10, t.paging.touched.GetGPUVirtualAddress());
             for (k, jobs, first) in round {
                 let w = &walks[*k];
-                let mut seen = once::at(w.book).0.seen();
+                let Some(mut seen) = once::at(w.book).0.seen_for(w.serial) else {
+                    return Err(windows::Win32::Foundation::E_FAIL.into());
+                };
                 let hides = seen.how & super::HIDDEN != 0;
                 seen.how &= !super::HIDDEN;
                 seen.how |= if super::fault(super::FAULT_ROOM) { 32 } else { 0 };
@@ -1315,7 +1364,10 @@ impl Gpu {
     /// engine's lists that read what is here, which come behind the preludes' own signals. `asked` is whose question it is:
     /// 0 begins it, and the queue is told to say so; what it is given later does not count.
     pub unsafe fn over(&mut self, asked: &AtomicU64) -> bool {
-        if self.queue == 0 || self.device.GetDeviceRemovedReason().is_err() {
+        if self.preparing() {
+            return false;
+        }
+        if self.queue.is_none() || self.device.GetDeviceRemovedReason().is_err() {
             return true;
         }
         match asked.load(Relaxed) {

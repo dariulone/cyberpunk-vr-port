@@ -584,14 +584,26 @@ pub unsafe extern "system" fn draw_instanced(list: List, vertices: u32, instance
         if action != CostAction::Skip && !cvr_lh_single_pass(2, list, node as u64, 1, single.as_ptr().cast()) {
             let _cost = CostScissor::new(list, e, action);
             let _lights_vrs = (ctx.side == 0).then(|| {
-                crate::rate_foveation::begin_lights_draw(
-                    list,
-                    node,
-                    vertices,
-                    instances,
-                    e.head[head::SHADING_RATE],
-                    e.head[head::SHADING_IMAGE],
-                )
+                if node == crate::rate_foveation::APPLY_BLOOM_AND_TONEMAPPING_NODE {
+                    crate::rate_foveation::begin_bloom_draw(
+                        list,
+                        node,
+                        vertices,
+                        instances,
+                        false,
+                        e.head[head::SHADING_RATE],
+                        e.head[head::SHADING_IMAGE],
+                    )
+                } else {
+                    crate::rate_foveation::begin_lights_draw(
+                        list,
+                        node,
+                        vertices,
+                        instances,
+                        e.head[head::SHADING_RATE],
+                        e.head[head::SHADING_IMAGE],
+                    )
+                }
             });
             let _mismatch_vrs = (!_lights_vrs.as_ref().is_some_and(crate::rate_foveation::LightsVrsGuard::active))
                 .then(|| crate::rate_foveation::begin_mismatch_guard(list, node, e.head[head::SHADING_RATE]));
@@ -819,9 +831,26 @@ unsafe fn engine_draw_indexed(list: List, indices: u32, instances: u32, first: u
             let single = [indices, instances, first, base_vertex as u32, start_instance];
             if action != CostAction::Skip && !cvr_lh_single_pass(2, list, node as u64, 2, single.as_ptr().cast()) {
                 let _full_rate = FullRate::new(list, current_pso(), e.head[head::SHADING_RATE]);
-                let _mismatch_vrs = (!_full_rate.active())
+                let is_bloom = node == crate::rate_foveation::APPLY_BLOOM_AND_TONEMAPPING_NODE;
+                let _mismatch_vrs = (!is_bloom && !_full_rate.active())
                     .then(|| crate::rate_foveation::begin_mismatch_guard(list, node, e.head[head::SHADING_RATE]));
                 {
+                    let _bloom_vrs = (ctx.side == 0 && is_bloom && !_full_rate.active())
+                        .then(|| {
+                            crate::rate_foveation::begin_bloom_draw(
+                                list,
+                                node,
+                                indices,
+                                instances,
+                                true,
+                                e.head[head::SHADING_RATE],
+                                e.head[head::SHADING_IMAGE],
+                            )
+                        });
+                    let _bloom_mismatch_vrs = (is_bloom
+                        && !_full_rate.active()
+                        && !_bloom_vrs.as_ref().is_some_and(crate::rate_foveation::LightsVrsGuard::active))
+                        .then(|| crate::rate_foveation::begin_mismatch_guard(list, node, e.head[head::SHADING_RATE]));
                     let _cost = CostScissor::new(list, e, action);
                     cvr_scene_profile_draw_begin(list);
                     original(list, indices, instances, first, base_vertex, start_instance);

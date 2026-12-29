@@ -361,13 +361,14 @@ unsafe fn like_targets<'a>(rig: &'a mut Option<Rig>, targets: &[usize], depth: u
     }
     let raw = crate::device_creation::game_objects::game_device();
     let device = ID3D12Device::from_raw_borrowed(&raw)?;
-    if let Some(old) = rig.as_mut().filter(|r| r.device.as_raw() != raw || r.like != likeness(&depth, &colours)) {
-        // (other targets: the old ones may still be drawn to)
+    if let Some(old) = rig.as_mut() {
         old.harvest();
-        if !old.flying.is_empty() || !old.waiting.is_empty() {
+        if !old.waiting.is_empty() || !old.flying.is_empty() {
             return None;
         }
-        *rig = None;
+        if old.device.as_raw() != raw || old.like != likeness(&depth, &colours) {
+            *rig = None;
+        }
     }
     if rig.is_none() {
         *rig = Rig::new(device, &depth, &colours);

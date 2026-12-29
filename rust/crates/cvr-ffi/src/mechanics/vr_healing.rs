@@ -1027,7 +1027,8 @@ pub(super) fn tick(dt: f32) {
         }
 
         let session_ok = cvr_xr::events::session_running()
-            && shared(MENU_OPEN_SLOT) < 0.5
+            && !super::world_map_open()
+            && !super::vrik::remote_vehicle_control()
             && native::<bool>("VRSceneOwnsBody", &[]) != Some(true)
             && !in_vehicle();
 

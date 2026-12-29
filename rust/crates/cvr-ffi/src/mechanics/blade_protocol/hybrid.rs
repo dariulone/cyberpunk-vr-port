@@ -37,6 +37,7 @@ const FOREARM_FALLBACK_M: f32 = 0.265;
 const FOLD_ANGLE_RAD: f32 = 108.0 * std::f32::consts::PI / 180.0;
 const TRIGGER_PRESS_THRESH: f32 = 0.55;
 const TRIGGER_RELEASE_THRESH: f32 = 0.35;
+const MAX_STROKE_HOLD_SECS: f32 = 0.85;
 
 /// Exact blade endpoints in `blade03_JNT` (`hybrid_visual.lua:50-57`).
 pub const BASE_LOCAL: [[f32; 3]; 2] = [[-0.180, 0.0, -0.041], [0.180, 0.0, 0.041]];
@@ -470,6 +471,9 @@ pub struct HybridTickCtx<'a> {
     pub touching_world: bool,
     pub dash_protected: bool,
     pub sword_dash_busy: bool,
+    pub hand_busy: bool,
+    pub two_hand_active: bool,
+    pub weapons_forbidden: bool,
     pub dt: f32,
     pub now: f64,
 }
@@ -489,6 +493,7 @@ pub struct HybridState {
     trig_blocked: bool,
     stroke_active: bool,
     stroke_retract: bool,
+    stroke_elapsed: f32,
     rearm_wait: f32,
     lt_block_until: f64,
     reload_slot_live: bool,
@@ -525,6 +530,7 @@ impl Default for HybridState {
             trig_blocked: false,
             stroke_active: false,
             stroke_retract: false,
+            stroke_elapsed: 0.0,
             rearm_wait: 0.0,
             lt_block_until: -10.0,
             reload_slot_live: false,
@@ -547,6 +553,19 @@ impl Default for HybridState {
 }
 
 impl HybridState {
+    /// Called on menu/map/overlay/pause/vehicle/cutscene suspend so stale pre-menu positions and carried-over
+    /// held triggers never fire Hybrid Mantis Blade on the first frame back in gameplay.
+    pub fn suspend_input(&mut self) {
+        self.prev_track_pos = None;
+        self.stroke_active = false;
+        self.stroke_elapsed = 0.0;
+        self.rearm_wait = 0.0;
+        self.lt_block_until = -10.0;
+        self.trig_down = true;
+        self.trig_blocked = true;
+        self.flick.reset();
+    }
+
     pub fn take_pending_hit(&mut self) -> Option<HybridHitEvent> {
         self.pending_hit.take()
     }
@@ -1167,14 +1186,9 @@ impl HybridState {
         }
         self.active_side = Some(free_side);
 
-        // Reload slot latch (`hybrid_visual.lua:981-990`).
-        if ctx.shared_162 < -0.5 || ctx.shared_162 >= 0.5 {
-            self.reload_slot_live = true;
-        }
         let claimed_by_reload = !ctx.passive
             && !ctx.unarmed
-            && self.reload_slot_live
-            && ctx.shared_162 > -0.5
+            && ctx.shared_162 >= -0.5
             && (ctx.shared_162.round() as i32) == free_side as i32;
         let heal_busy = crate::mechanics::vr_healing::holding_hand(free_side);
         let throwing = !self.open && !ctx.unarmed && ctx.throwing_held;
@@ -1198,12 +1212,22 @@ impl HybridState {
             [0.0; 3]
         };
 
-        // Gesture recognition (`hybrid_visual.lua:1024-1074`).
-        let suppress_input = ctx.passive || claimed_by_reload || heal_busy || throwing || ctx.sword_dash_busy;
+        // Gesture recognition (hardened against two-hand rifle focus, busy hands, safe zones, and long trigger holds).
+        let trigger_deploy_off = !ctx.cfg.trigger_deploy.load(Ordering::Relaxed);
+        let suppress_input = trigger_deploy_off
+            || ctx.passive
+            || ctx.hand_busy
+            || (!self.open && (ctx.two_hand_active || ctx.weapons_forbidden))
+            || claimed_by_reload
+            || heal_busy
+            || throwing
+            || ctx.sword_dash_busy;
         if suppress_input {
             self.trig_down = true;
             self.trig_blocked = true;
             self.stroke_active = false;
+            self.stroke_elapsed = 0.0;
+            self.lt_block_until = -10.0;
             self.flick.reset();
             if heal_busy && self.open {
                 self.open = false;
@@ -1216,12 +1240,14 @@ impl HybridState {
                 self.trig_down = true;
                 self.trig_blocked = true;
                 self.stroke_active = false;
+                self.stroke_elapsed = 0.0;
                 self.rearm_wait = 0.0;
                 self.flick.reset();
             } else if trig < TRIGGER_RELEASE_THRESH {
                 self.trig_down = false;
                 self.trig_blocked = false;
                 self.stroke_active = false;
+                self.stroke_elapsed = 0.0;
                 self.rearm_wait = 0.0;
                 self.flick.reset();
                 if retract && filter_fold(free_side, false, ctx.dt) {
@@ -1233,6 +1259,7 @@ impl HybridState {
                 self.trig_down = true;
                 self.trig_blocked = true;
                 self.stroke_active = false;
+                self.stroke_elapsed = 0.0;
                 self.flick.reset();
             } else {
                 let mut late_retract = false;
@@ -1245,9 +1272,6 @@ impl HybridState {
                     self.play_cue(ctx.player, free_side, false);
                 } else {
                     let spd = len3(vel);
-                    if spd.is_finite() && spd < 0.25 {
-                        self.rearm_wait = (self.rearm_wait - ctx.dt).max(0.0);
-                    }
                     let hands_too_close = match (ctx.raw_hands[0], ctx.raw_hands[1]) {
                         (Some(a), Some(b)) => len3(sub3(a, b)) < TWO_HAND_GUARD_M,
                         _ => false,
@@ -1255,19 +1279,21 @@ impl HybridState {
                     if trig >= TRIGGER_PRESS_THRESH
                         && !self.trig_blocked
                         && !self.stroke_active
-                        && (!self.trig_down || self.rearm_wait <= 0.0)
+                        && !self.trig_down
                         && (retract || !hands_too_close)
                     {
                         self.trig_down = true;
                         self.stroke_active = true;
                         self.stroke_retract = retract;
+                        self.stroke_elapsed = 0.0;
                         self.flick.reset();
                     }
                     if self.stroke_active {
-                        if self.stroke_retract != retract {
+                        self.stroke_elapsed += ctx.dt.max(0.0);
+                        if self.stroke_elapsed > MAX_STROKE_HOLD_SECS || self.stroke_retract != retract {
                             self.stroke_active = false;
+                            self.trig_blocked = true;
                             self.flick.reset();
-                            self.rearm_wait = 0.18;
                         } else {
                             if spd.is_finite() && spd >= 0.35 {
                                 self.lt_block_until = self.lt_block_until.max(ctx.now + 0.20);
@@ -1279,10 +1305,10 @@ impl HybridState {
                             };
                             if self.flick.advance(vel, ctx.dt, sens) {
                                 self.stroke_active = false;
+                                self.trig_blocked = true;
                                 self.flick.reset();
-                                self.rearm_wait = HYBRID_REARM_WAIT;
                                 self.lt_block_until = self.lt_block_until.max(ctx.now + 0.25);
-                                if !retract && !ctx.unarmed {
+                                if !retract && !ctx.unarmed && crate::mechanics::arm_b::melee_arm_allowed(ctx.player) {
                                     self.open = true;
                                     self.pending_draw = true;
                                     self.toggle_count += 1;

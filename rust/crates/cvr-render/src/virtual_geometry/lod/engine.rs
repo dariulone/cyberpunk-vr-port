@@ -82,7 +82,7 @@ pub unsafe fn chunk(record: *const u8) -> Option<Chunk> {
     if mesh == 0 || u32::from(sub) >= chunk_count(mesh) {
         return None;
     }
-    let binding = binding(mesh, sub) as usize;
+    let binding = binding(mesh, sub)? as usize;
     let own_indices = read::<u32>(r + 16).wrapping_sub(1) > 0x7FFF_FFFE;
     let (index_buffer, index_offset) = if own_indices { (read::<u32>(binding + 116), read::<u32>(binding + 120)) } else { (read::<u32>(r + 16), read::<u32>(r + 28)) };
     Some(Chunk { mesh, sub, indices: read::<u32>(r + 32), two_sided: two_sided(record), index_buffer, index_offset, own_indices, tree: false })
@@ -104,28 +104,30 @@ pub unsafe fn mesh(mesh: usize) -> (u32, usize) {
 /// The levels of detail a chunk is drawn in, a bit each.
 #[inline]
 pub unsafe fn lod_mask(mesh: usize, sub: u16) -> u32 {
-    u32::from(*description(mesh, sub).add(245))
+    description(mesh, sub).map_or(0, |d| u32::from(*d.add(245)))
 }
 /// The vertex factory a chunk of a mesh asks for; `RIGID`: that of what neither bends nor is a vehicle's.
 #[inline]
 pub unsafe fn factory(mesh: usize, sub: u16) -> u8 {
-    *description(mesh, sub).add(244)
+    description(mesh, sub).map_or(0, |d| *d.add(244))
 }
 pub const RIGID: u8 = 2;
 /// A chunk of a mesh that need not be drawn: with its own index list, for its tree.
-pub unsafe fn of_mesh(mesh: usize, sub: u16) -> Chunk {
-    let (d, b) = (description(mesh, sub) as usize, binding(mesh, sub) as usize);
-    Chunk { mesh, sub, indices: read::<u32>(d + 232), two_sided: read::<u8>(d + 242) & CHUNK_TWO_SIDED != 0, index_buffer: read::<u32>(b + 116), index_offset: read::<u32>(b + 120), own_indices: true, tree: true }
+pub unsafe fn of_mesh(mesh: usize, sub: u16) -> Option<Chunk> {
+    let (d, b) = (description(mesh, sub)? as usize, binding(mesh, sub)? as usize);
+    Some(Chunk { mesh, sub, indices: read::<u32>(d + 232), two_sided: read::<u8>(d + 242) & CHUNK_TWO_SIDED != 0, index_buffer: read::<u32>(b + 116), index_offset: read::<u32>(b + 120), own_indices: true, tree: true })
 }
 /// The chunk's 248-byte record: vertex elements, strides, index and vertex counts, LOD mask, vertex factory.
 #[inline]
-pub unsafe fn description(mesh: usize, sub: u16) -> *const u8 {
-    (read::<usize>(mesh + 0xA0) + CHUNK_BYTES * sub as usize) as *const u8
+pub unsafe fn description(mesh: usize, sub: u16) -> Option<*const u8> {
+    let base = read::<usize>(mesh + 0xA0);
+    (base >= 0x10000).then(|| (base + CHUNK_BYTES * sub as usize) as *const u8)
 }
 /// The chunk's 144-byte binding record: stream offsets, quantization, buffer handle, index offset.
 #[inline]
-pub unsafe fn binding(mesh: usize, sub: u16) -> *const u8 {
-    (read::<usize>(mesh + 0xC0) + BINDING_BYTES * sub as usize) as *const u8
+pub unsafe fn binding(mesh: usize, sub: u16) -> Option<*const u8> {
+    let base = read::<usize>(mesh + 0xC0);
+    (base >= 0x10000).then(|| (base + BINDING_BYTES * sub as usize) as *const u8)
 }
 /// The GPU address and size of the engine's buffer behind a resource handle.
 #[inline]
@@ -194,7 +196,7 @@ pub unsafe fn placed_soon(manager: usize, chunks: &[usize]) {
         let record = manager + CHUNK_RECORDS + 64 * chunk;
         (read::<u8>(record) == 0).then(|| (read::<usize>(record + 8), read::<u16>(record + 42))).filter(|m| m.0 != 0)
     };
-    let bound = |chunk: usize| mesh(chunk).filter(|(mesh, sub)| u32::from(*sub) < chunk_count(*mesh)).map(|(mesh, sub)| binding(mesh, sub) as usize);
+    let bound = |chunk: usize| mesh(chunk).filter(|(mesh, sub)| u32::from(*sub) < chunk_count(*mesh)).and_then(|(mesh, sub)| binding(mesh, sub).map(|b| b as usize));
     for &chunk in chunks {
         if let Some((mesh, _)) = mesh(chunk) {
             ask(mesh + 0xA8);
@@ -247,7 +249,7 @@ pub unsafe fn placed(manager: usize, chunk: usize) -> Option<Placed> {
     if made != 0 && is_handle(read::<u32>(made + 8 * sub as usize)) {
         return None;
     }
-    let b = binding(mesh, sub) as usize;
+    let b = binding(mesh, sub)? as usize;
     let flags = read::<u8>(b + 141);
     let (streams, one_buffer) = (usize::from(flags >> 2 & 0xF), flags & 2 != 0);
     let (layout, own, index_offset) = (read::<u32>(b + 112), read::<u32>(b + 116), read::<u32>(b + 120));
@@ -397,11 +399,31 @@ pub fn persistent_given(by_view: bool) {
         GIVEN.store(FRAME.load(SeqCst), SeqCst);
     }
 }
+const ROW_SEQS: usize = 4096;
+static ROW_SEQ: [AtomicU32; ROW_SEQS] = [const { AtomicU32::new(0) }; ROW_SEQS];
+
 fn persistent_write(first: usize, words: impl ExactSizeIterator<Item = u32>) {
-    let rows = first / 12..(first + words.len()).div_ceil(12);
-    for (i, word) in words.enumerate() {
-        let Some(row) = PERSISTENT_COPY.get((first + i) / 12) else { break };
-        row[(first + i) % 12].store(word, Relaxed);
+    let len = words.len();
+    let rows = (first / 12)..((first + len).div_ceil(12)).min(PERSISTENT);
+    let mut at = first;
+    let mut it = words;
+    while let Some(word) = it.next() {
+        let r = at / 12;
+        if r >= PERSISTENT {
+            break;
+        }
+        let seq = &ROW_SEQ[r & (ROW_SEQS - 1)];
+        let s = seq.load(Relaxed);
+        seq.store(s.wrapping_add(1), Relaxed);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        PERSISTENT_COPY[r][at % 12].store(word, Relaxed);
+        at += 1;
+        while at / 12 == r {
+            let Some(next) = it.next() else { break };
+            PERSISTENT_COPY[r][at % 12].store(next, Relaxed);
+            at += 1;
+        }
+        seq.store(s.wrapping_add(2), core::sync::atomic::Ordering::Release);
     }
     super::super::groups::table::changed(rows);
 }
@@ -410,9 +432,35 @@ pub fn persistent_still<R>(then: impl FnOnce() -> R) -> R {
     let _waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
     then()
 }
-/// A row of the copy (within `persistent_still`).
+/// Atomically reads row `row` (12 words) without torn 3x4 transforms.
+#[inline]
+pub fn persistent_words(row: usize) -> Option<[u32; 12]> {
+    let copy = PERSISTENT_COPY.get(row)?;
+    let seq = &ROW_SEQ[row & (ROW_SEQS - 1)];
+    for _ in 0..64 {
+        let s = seq.load(core::sync::atomic::Ordering::Acquire);
+        if s & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let words: [u32; 12] = core::array::from_fn(|i| copy[i].load(Relaxed));
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        if seq.load(Relaxed) == s {
+            return Some(words);
+        }
+    }
+    Some(core::array::from_fn(|i| copy[i].load(Relaxed)))
+}
+/// Atomically reads the `i`th persistent transform from the one a packet names on, if in range.
+#[inline]
+pub fn persistent_words_of(packet_word: u64, i: u32) -> Option<[u32; 12]> {
+    let index = ((packet_word >> 33) as usize & (PERSISTENT - 1)) + i as usize;
+    persistent_words(index)
+}
+/// A row of the copy (safe both inside and outside `persistent_still`).
+#[inline]
 pub fn persistent_row(row: usize) -> [u8; 48] {
-    let words: [u32; 12] = core::array::from_fn(|i| PERSISTENT_COPY[row][i].load(Relaxed));
+    let words = persistent_words(row).unwrap_or([0; 12]);
     // SAFETY: numbers.
     unsafe { core::mem::transmute(words) }
 }

@@ -1075,7 +1075,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     } else {
         cached_paused
     };
-    let in_menu = fast_menu || paused_or_scene;
+    let in_menu = fast_menu || paused_or_scene || super::vrik::remote_vehicle_control();
 
     let new_weapon_info = if weapon_changed {
         let item_id = if weapon.is_null() {

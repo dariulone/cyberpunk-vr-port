@@ -118,12 +118,12 @@ struct Requests {
 }
 static REQUESTS: Mutex<Option<Requests>> = Mutex::new(None);
 
-unsafe fn describe(mesh: usize, sub: u16) -> BuildChunk {
-    let d = core::slice::from_raw_parts(engine::description(mesh, sub), CHUNK_BYTES);
-    let b = core::slice::from_raw_parts(engine::binding(mesh, sub), BINDING_BYTES);
+unsafe fn describe(mesh: usize, sub: u16) -> Option<BuildChunk> {
+    let d = core::slice::from_raw_parts(engine::description(mesh, sub)?, CHUNK_BYTES);
+    let b = core::slice::from_raw_parts(engine::binding(mesh, sub)?, BINDING_BYTES);
     let u = |s: &[u8], at: usize| u32::from_le_bytes(s[at..at + 4].try_into().unwrap());
     let f = |s: &[u8], at: usize| f32::from_bits(u32::from_le_bytes(s[at..at + 4].try_into().unwrap()));
-    BuildChunk {
+    Some(BuildChunk {
         index_offset: u(b, 120),
         index_count: u(d, 232),
         stream_offset: core::array::from_fn(|i| u(b, 28 + 4 * i)),
@@ -136,11 +136,12 @@ unsafe fn describe(mesh: usize, sub: u16) -> BuildChunk {
         two_sided: u32::from(d[242] & engine::CHUNK_TWO_SIDED != 0),
         replaces: 0,
         wanted: 0,
-    }
+    })
 }
 /// The vertex buffers of a chunk as engine.rs' `placed` has them, where all of them are in the mesh's own buffer.
 unsafe fn streams(mesh: usize, sub: u16) -> Streams {
-    let b = core::slice::from_raw_parts(engine::binding(mesh, sub), BINDING_BYTES);
+    let Some(ptr) = engine::binding(mesh, sub) else { return Streams::default() };
+    let b = core::slice::from_raw_parts(ptr, BINDING_BYTES);
     let u = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
     let (n, one_buffer) = (usize::from(b[141] >> 2 & 0xF), b[141] & 2 != 0);
     if n > 4 || !(one_buffer || (0..n).all(|i| u(4 * i) == u(116) || u(4 * i).wrapping_sub(1) > 0x7FFF_FFFE)) {
@@ -159,26 +160,40 @@ pub unsafe fn request(c: &Chunk, binding: *const u8, frame: u64) {
     if engine::buffer(handle).is_none() || engine::buffer(c.index_buffer).is_none() {
         return entry.nothing(table::REASON_BUFFER);
     }
-    if c.own_indices && describe(c.mesh, c.sub).index_count != c.indices {
+    let Some(own_desc) = describe(c.mesh, c.sub) else {
+        return entry.nothing(table::REASON_INPUT);
+    };
+    if c.own_indices && own_desc.index_count != c.indices {
         return entry.nothing(table::REASON_COUNT);
     }
     let mut guard = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
     let requests = guard.get_or_insert_with(Requests::default);
     let key = c.mesh + usize::from(c.tree);
     if requests.by_mesh.get(&key).is_some_and(|r| r.handle != handle) {
-        requests.by_mesh.remove(&key);
+        if let Some(old) = requests.by_mesh.remove(&key) {
+            for (_, _, e) in old.wanted {
+                e.give_up(table::CANCELLED, frame);
+            }
+        }
         requests.order.retain(|m| *m != key);
     }
-    let r = requests.by_mesh.entry(key).or_insert_with(|| {
-        requests.order.push_back(key);
-        let count = engine::chunk_count(c.mesh).min(4096) as u16;
-        let chunks = (0..count).map(|i| describe(c.mesh, i)).collect();
+    let count = engine::chunk_count(c.mesh).min(4096) as u16;
+    if !requests.by_mesh.contains_key(&key) {
+        let Some(chunks) = (0..count).map(|i| describe(c.mesh, i)).collect::<Option<Vec<_>>>() else {
+            return entry.nothing(table::REASON_INPUT);
+        };
         let streams = if c.tree { (0..count).map(|i| streams(c.mesh, i)).collect() } else { Vec::new() };
-        Request { handle, chunks, streams, of: engine::mesh(c.mesh), wanted: Vec::new() }
-    });
+        requests.order.push_back(key);
+        requests.by_mesh.insert(key, Request { handle, chunks, streams, of: engine::mesh(c.mesh), wanted: Vec::new() });
+    }
+    let Some(r) = requests.by_mesh.get_mut(&key) else {
+        return entry.nothing(table::REASON_INPUT);
+    };
     if (c.sub as usize) < r.chunks.len() {
         let own = c.own_indices.then_some(c.sub as usize);
         r.wanted.push((own, c.sub, entry));
+    } else {
+        entry.nothing(table::REASON_INPUT);
     }
 }
 
@@ -743,10 +758,16 @@ fn cancel_requests(now: u64) {
 /// What was made for a device that is not the game's any more, and the frame it was left in: lists written before may still
 /// be read by it.
 static LEFT: Mutex<Vec<(u64, Gpu)>> = Mutex::new(Vec::new());
+fn clear_orphans() {
+    for e in table::ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        e.give_up(table::CANCELLED, 0);
+    }
+}
 /// The device is another one, or gone: nothing made for it is drawn from now on.
 unsafe fn leave_device(gpu: Gpu) {
     DEVICE_EPOCH.fetch_add(1, AcqRel);
     table::clear(frame());
+    clear_orphans();
     life::forget();
     cancel_requests(0);
     let gone = gpu.device.GetDeviceRemovedReason().is_err();
@@ -767,9 +788,17 @@ unsafe fn free_left() {
         return;
     }
     let (now, oldest) = (frame(), ledger::oldest_frame());
-    left.retain(|(at, gpu)| {
+    left.retain_mut(|(at, gpu)| {
         let gone = gpu.device.GetDeviceRemovedReason().is_err();
-        let over = gone || (gpu.lost.is_empty() && gpu.fence.GetCompletedValue() + 1 >= gpu.next_fence);
+        if !gone && !gpu.lost.is_empty() {
+            let f = gpu.next_fence;
+            if gpu.queue.Signal(&gpu.fence, f).is_ok() {
+                gpu.next_fence += 1;
+                gpu.lost.clear();
+            }
+        }
+        let done = gpu.fence.GetCompletedValue();
+        let over = gone || done == u64::MAX || (gpu.lost.is_empty() && done.saturating_add(1) >= gpu.next_fence);
         !(over && (now > *at || snapshot().enabled == 0) && oldest > *at)
     });
 }
@@ -806,10 +835,21 @@ pub fn tick(on: bool) {
                 }
             }
         } else {
+            if !gpu.lost.is_empty() {
+                let f = gpu.next_fence;
+                if gpu.queue.Signal(&gpu.fence, f).is_ok() {
+                    gpu.next_fence += 1;
+                    for mut l in gpu.lost.drain(..) {
+                        l.fence = f;
+                        gpu.submitted.push_back(l);
+                    }
+                }
+            }
             gpu.idle = gpu.idle.saturating_add(1);
             if gpu.idle > LEFT_FRAMES && gpu.submitted.is_empty() && gpu.lost.is_empty() && ledger::oldest_frame() == u64::MAX {
                 // nobody draws, nobody reads: the memory goes back
                 table::clear(frame());
+                clear_orphans();
                 life::forget();
                 *guard = None;
                 put(STAT_POOL_BYTES, 0);
@@ -853,18 +893,25 @@ impl Gpu {
         let ranges = &mut self.ranges;
         self.leaving.free(now, oldest, |first, count| ranges.give(first, count));
         table::free(oldest.min(now));
+        let epoch = device_epoch();
         let mut orphans = table::ORPHANS.lock().unwrap_or_else(|e| e.into_inner());
-        orphans.retain(|e| match e.state.load(Acquire) {
-            table::BUILDING => {
-                e.give_up(table::CANCELLED, now);
-                false
+        orphans.retain(|e| {
+            if e.device != epoch {
+                e.give_up(table::CANCELLED, 0);
+                return false;
             }
-            table::UPLOADING => true,
-            table::RESIDENT => {
-                self.leaving.retire(e.clone());
-                false
+            match e.state.load(Acquire) {
+                table::BUILDING => {
+                    e.give_up(table::CANCELLED, now);
+                    false
+                }
+                table::UPLOADING => true,
+                table::RESIDENT => {
+                    self.leaving.retire(e.clone());
+                    false
+                }
+                _ => false,
             }
-            _ => false,
         });
         drop(orphans);
         self.ticks += 1;
@@ -951,8 +998,9 @@ impl Gpu {
     unsafe fn record(&mut self, list: &ID3D12GraphicsCommandList, now: u64, s: &mut Submission, recording: &mut bool, taken_ranges: &mut Vec<(u32, u32)>) -> windows::core::Result<()> {
         let allocator = s.allocator.clone();
         let mut begin = || -> windows::core::Result<()> {
-            if !core::mem::replace(recording, true) {
+            if !*recording {
                 list.Reset(&allocator, None)?;
+                *recording = true;
             }
             Ok(())
         };
@@ -989,7 +1037,11 @@ impl Gpu {
                     ready.iter().for_each(|b| b.entry.give_up(table::FAILED, now + IDLE_FRAMES));
                 }
                 Some(upload) => {
-                    begin()?;
+                    if let Err(e) = begin() {
+                        upload.Unmap(0, None);
+                        ready.iter().for_each(|b| b.entry.give_up(table::FAILED, now + IDLE_FRAMES));
+                        return Err(e);
+                    }
                     let mut offset = 0;
                     for b in ready {
                         let n = b.indices.len() as u32;
@@ -1106,7 +1158,10 @@ impl Gpu {
                     taken.iter().flat_map(|t| &t.3).filter(|(_, e)| awaited(e)).for_each(|(_, e)| e.give_up(table::FAILED, now + IDLE_FRAMES));
                 }
                 if let Some(target) = target {
-                    begin()?;
+                    if let Err(e) = begin() {
+                        taken.iter().flat_map(|t| &t.3).filter(|(_, e)| awaited(e)).for_each(|(_, e)| e.give_up(table::FAILED, now + IDLE_FRAMES));
+                        return Err(e);
+                    }
                     let memory = Arc::new(Readback { _resource: target.clone(), data: data.cast() });
                     for (chunks, streams, of, wanted, copies, size, offset, handle, before) in taken {
                         for (resource, at, to, n) in copies {

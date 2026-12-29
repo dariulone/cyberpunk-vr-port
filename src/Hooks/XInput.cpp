@@ -506,8 +506,10 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
     // the game as Exit_Button, and the magazine drop is held back instead (see the publish below), so
     // the press that closes a popup cannot also eject a magazine.
     const bool uiPopupOpen = g_uiPopupOpen.load(std::memory_order_relaxed) != 0;
+    const bool remoteVeh = g_isRemoteControllingVehicle;
+    const bool vehicleControls = g_isInVehicle || remoteVeh;
     const uint16_t kPortOwnedButtons =
-        static_cast<uint16_t>(0x0080 | ((g_hasWeaponEquipped && !uiPopupOpen) ? 0x2000 : 0x0000));
+        static_cast<uint16_t>(0x0080 | ((g_hasWeaponEquipped && !uiPopupOpen && !remoteVeh) ? 0x2000 : 0x0000));
     // X AND B BOTH, and B is the correction: letting the raw B through in a car looked more
     // forgiving and was the opposite. B is ExitVehicle_Button, so a stray press ejects the
     // player from a moving car -- which reads as being thrown across the street, not as a
@@ -660,13 +662,13 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
     // maintain for VRIK settles it. xr_lt_needs_weapon=0 drops the gate entirely for anyone who
     // does not use the smoking mod and would rather have vanilla LT everywhere.
     const bool ltClaimedByLighter =
-        CyberpunkVR_LtLighterGate != 0 && !g_hasWeaponEquipped && !g_isInVehicle;
+        CyberpunkVR_LtLighterGate != 0 && !g_hasWeaponEquipped && !vehicleControls && !DeviceCamActive();
     if (!ltClaimedByLighter && lt > pState->Gamepad.bLeftTrigger)  pState->Gamepad.bLeftTrigger  = lt;
     // ...and not while that trigger is working a pump's fore-end: grip + trigger on the fore-end is the rack, and
     // the same squeeze reaching the game would aim down the sights halfway through it. The reload mod holds the
     // deadline up for as long as the hand is on the fore-end (SetVRLeftTriggerBlock); the raw value above is
     // still published, which is what it reads.
-    if (VRIK_ClockMs() < CyberpunkVR_LeftTriggerBlockUntil) pState->Gamepad.bLeftTrigger = 0;
+    if (!remoteVeh && VRIK_ClockMs() < CyberpunkVR_LeftTriggerBlockUntil) pState->Gamepad.bLeftTrigger = 0;
 
     // ---- SCANNER: left hand to the left ear + left grip -----------------------------------------
     //
@@ -677,9 +679,9 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
     // The hand arms the zone on its own and the grip gates the output, so a squeeze with the hand
     // already at the ear takes effect on the same frame.
     const int cyberwareKind=cvr::cyberware::SelectedKind();
-    const bool physicalCyberware=((cyberwareKind>=1 && cyberwareKind<=3) || cyberwareKind==5) && g_menuModeValue==0 && !cvr::anim::IsHeadAimWeaponActive();
+    const bool physicalCyberware=((cyberwareKind>=1 && cyberwareKind<=3) || cyberwareKind==5) && g_menuModeValue==0 && !cvr::anim::IsHeadAimWeaponActive() && !remoteVeh;
     const bool wireOwnsGrip=physicalCyberware && cyberwareKind==3 && !onLadder;
-    const bool firearmTrigger=g_VRBind==4 && gameplayScreen && !uiPopupOpen && !g_isInVehicle &&
+    const bool firearmTrigger=g_VRBind==4 && gameplayScreen && !uiPopupOpen && !vehicleControls &&
         g_hasWeaponEquipped && CyberpunkVR_WeaponClass>=1 && CyberpunkVR_WeaponClass<=4 && cyberwareKind!=4 &&
         !cvr::anim::IsHeadAimWeaponActive();
     static cvr::input::WeaponTrigger weaponTrigger;
@@ -930,7 +932,7 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
         const int32_t blockMs = (CyberpunkVR_PopupMagBlockMs > 0) ? CyberpunkVR_PopupMagBlockMs : 0;
         const bool justClosed = closedMs != 0ull &&
                                 (VRIK_ClockMs() - closedMs) < static_cast<unsigned long long>(blockMs);
-        const bool magBlocked = uiPopupOpen || justClosed;
+        const bool magBlocked = uiPopupOpen || justClosed || remoteVeh || menuOpenForGripShoulders || menuCapture;
         OpenXRManager::Get().SetSharedSlot(vrshared::kRightSecondaryBtn,
                                            (!magBlocked && (vr.buttons & 0x2000)) ? 1.0f : 0.0f);
     }
@@ -949,45 +951,28 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
     // so the game enters its NATIVE melee-attack state (full native damage/combo/numbers/markers), then
     // count it down. Otherwise merge the physical trigger into RT normally (guns shooting / held attack).
     float meleeImpulse = OpenXRManager::Get().GetSharedSlot(29);
-    if (meleeImpulse > 0.5f) {
+    if (!remoteVeh && meleeImpulse > 0.5f) {
         pState->Gamepad.bRightTrigger = 255;
         OpenXRManager::Get().SetSharedSlot(29, meleeImpulse - 1.0f);
     } else {
         if (rt > pState->Gamepad.bRightTrigger) pState->Gamepad.bRightTrigger = rt;
     }
-    // THE PORT'S OWN SAY OVER THE TRIGGER, last, so it beats both the physical pad and the merge above.
-    //   1 = SWALLOW it. A revolver with its cylinder swung out has nothing under the hammer and must not fire, and
-    //       this is the only honest way to say so: the alternative tried first was emptying the magazine behind the
-    //       game's back, and putting it back cost the player real ammunition out of the reserve every time.
-    //   2 = PRESS it fully. A hammer already cocked lets go under a touch -- single action -- so the port decides
-    //       where in the travel the shot falls instead of the game's own threshold.
     const float trgMode = OpenXRManager::Get().GetSharedSlot(vrshared::kTriggerOverride);
-    if (trgMode > 1.5f)      pState->Gamepad.bRightTrigger = (!firearmTrigger || fireHeld)?255:0;
-    else if (trgMode > 0.5f) pState->Gamepad.bRightTrigger = 0;
+    if (!remoteVeh) {
+        if (trgMode > 1.5f)      pState->Gamepad.bRightTrigger = (!firearmTrigger || fireHeld)?255:0;
+        else if (trgMode > 0.5f) pState->Gamepad.bRightTrigger = 0;
 
-    // AND NOTHING FIRES WHILE THE WEAPON IS IN THE LEFT HAND. Part of the feature: the right
-    // hand has let go of the gun, so a trigger under that finger is pulling on nothing. Placed after
-    // the override above because "cannot fire at all" outranks a cocked hammer's early break.
-    if (CyberpunkVR_CarryLeft != 0) pState->Gamepad.bRightTrigger = 0;
-    // Raw triggers were published above for strong VR swings. Do not also
-    // launch a vanilla melee animation/attack from the same held trigger.
-    // The selected left-arm launcher uses LT to enter its native firing state.
-    // Publish raw RT above for free-hand gestures; it must not fire the launcher.
-    if(physicalCyberware)pState->Gamepad.bRightTrigger=0;
-    if(cyberwareKind==4 && gameplayScreen && !g_isInVehicle) {
-        pState->Gamepad.bRightTrigger=FloatToBYTE(vr.leftTrigger);
-        pState->Gamepad.bLeftTrigger=0;
-    } else if(g_VRBind==4 && gameplayScreen && !g_isInVehicle && !g_hasWeaponEquipped) {
-        // Empty-hand RT is a finger gesture, never the game's draw-weapon action.
-        pState->Gamepad.bRightTrigger=0;
+        if (CyberpunkVR_CarryLeft != 0) pState->Gamepad.bRightTrigger = 0;
+        if(physicalCyberware)pState->Gamepad.bRightTrigger=0;
+        if(cyberwareKind==4 && gameplayScreen && !vehicleControls) {
+            pState->Gamepad.bRightTrigger=FloatToBYTE(vr.leftTrigger);
+            pState->Gamepad.bLeftTrigger=0;
+        } else if(g_VRBind==4 && gameplayScreen && !vehicleControls && !g_hasWeaponEquipped && !DeviceCamActive()) {
+            // Empty-hand RT is a finger gesture, never the game's draw-weapon action.
+            pState->Gamepad.bRightTrigger=0;
+        }
+        if (scannerActive && CyberpunkVR_ScannerTriggerTag != 0 && !vehicleControls) pState->Gamepad.bRightTrigger = 0;
     }
-
-    // THE SCANNER'S TRIGGER IS A TAG AND NOT A SHOT. While the gesture is held the trigger marks the
-    // target (Tag_Button, emitted further down), and a tag that also fires a round is a tag nobody can
-    // use where tagging matters: it spends real ammunition and announces the player. Zeroed AFTER the
-    // override above so the scanner wins over a cocked hammer, which costs nothing -- one of them wants
-    // the left hand at the ear and the other wants it at the weapon, so they cannot both be true.
-    if (scannerActive && CyberpunkVR_ScannerTriggerTag != 0) pState->Gamepad.bRightTrigger = 0;
 
     // DUAL WIELDING: the left trigger fires the left gun. The game has ONE fire action for both guns and
     // picks the gun through its ShootState machine (alternating on release, both while aiming); the
@@ -1000,7 +985,7 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
     // press edge does: a semi-automatic fires on the edge, and the gun that sees it while the other hand still
     // owns the shot never fires. With the other trigger already held there would be no edge at all.
     const bool dualWield = CyberpunkVR_DualWieldInput != 0 && VRIK_ClockMs() < CyberpunkVR_DualWieldUntil &&
-        gameplayScreen && !uiPopupOpen && !g_isInVehicle && g_hasWeaponEquipped && !menuCapture && !scannerActive;
+        gameplayScreen && !uiPopupOpen && !vehicleControls && g_hasWeaponEquipped && !menuCapture && !scannerActive;
     {
         static bool s_dualLeft = false, s_dualRight = false;
         static uint64_t s_dualHoldUntil = 0;
@@ -1022,7 +1007,7 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
 
     // Left stick = locomotion (always merged when magnitude exceeds the
     // physical pad's so the game uses our values).
-    const bool analogMovement=cvr::input::UseAnalogMovement(g_liveControls.xrMovementSpeedMode,g_isInVehicle);
+    const bool analogMovement=cvr::input::UseAnalogMovement(g_liveControls.xrMovementSpeedMode,vehicleControls);
     const float fullInput=cvr::input::StickFullInput(g_liveControls.xrMaxInputThreshold);
     const float scannerLy=ApplyStickDeadzone(vr.leftThumbY,0.12f);
     float lx=analogMovement?cvr::input::AnalogAxis(vr.leftThumbX,g_liveControls.xrLeftStickDeadzone,fullInput)
@@ -1093,7 +1078,7 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
     {
         static bool s_walking = false;
         const float mag = sqrtf(lx * lx + ly * ly);
-        if (!analogMovement && CyberpunkVR_MoveTiers != 0 && !g_isInVehicle && mag > 1e-4f) {
+        if (!analogMovement && CyberpunkVR_MoveTiers != 0 && !vehicleControls && mag > 1e-4f) {
             float outMag = 1.0f;
             float walkMax = CyberpunkVR_MoveWalkMax;
             if (!(walkMax > 0.0f) || walkMax > 0.95f) walkMax = 0.0f;   // 0 = no band
@@ -1277,7 +1262,7 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
             OpenXRManager::Get().PhysicalCrouchRequested();
 
         const bool fullForward=cvr::input::AtFullTravel(lyDetent,analogMovement,fullInput);
-        const bool detent = fullForward && !g_isInVehicle && !crouchBlocks;
+        const bool detent = fullForward && !vehicleControls && !crouchBlocks;
         if (detent) s_detentMs += dtMs; else s_detentMs = 0.0;
         const double holdMs = (CyberpunkVR_SprintHoldMs >= 0) ? CyberpunkVR_SprintHoldMs : 200;
         bool want = detent && (s_detentMs >= holdMs);
@@ -1314,7 +1299,7 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
                 } else {
                     s_restMs += dtMs;
                 }
-                if (g_isInVehicle || crouchBlocks || s_restMs > (s_pushedSinceClick ? CLICK_REST_MS : CLICK_WAIT_MS))
+                if (vehicleControls || crouchBlocks || s_restMs > (s_pushedSinceClick ? CLICK_REST_MS : CLICK_WAIT_MS))
                     s_clickSprint = false;
                 want = s_clickSprint && pushed;
             } else {
@@ -1460,7 +1445,7 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
 
     const bool fullDown=cvr::input::AtFullTravel(analogMovement?vr.rightThumbY:ry,analogMovement,fullInput,true);
     const bool fullUp=cvr::input::AtFullTravel(analogMovement?vr.rightThumbY:ry,analogMovement,fullInput);
-    const bool wantCrouch = fullDown && !inWater && !g_isInVehicle && !deviceScreen && !scannerActive
+    const bool wantCrouch = fullDown && !inWater && !vehicleControls && !deviceScreen && !scannerActive
                             && !DeviceCamActive();   // in a camera the stick aims the camera
     if (wantCrouch) ry = 0.0f;
 
@@ -1486,7 +1471,7 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
                                && !scannerActive        // the scanner owns this stick
                                && !deviceScreen         // the stick is scrolling a screen
                                && !DeviceCamActive()    // in a camera it is aiming the camera
-                               && !g_isInVehicle            // in a car the right stick is free look
+                               && !vehicleControls      // in a car or remote vehicle control the right stick is free look
                                && (g_menuModeValue == 0);    // in menus it navigates
         if (allowDash) {
             const uint64_t now = VRIK_ClockMs();
@@ -1505,12 +1490,11 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
             s_dashUntilMs = 0;
         }
     }
-    if (fullUp && !deviceScreen) ry = 0.0f;   // consumed, exactly as the crouch half is
+    if (fullUp && !deviceScreen && !remoteVeh) ry = 0.0f;   // consumed, exactly as the crouch half is
 
     // Suppress pitch from the stick if HMD-only pitch is selected.
-    // ...but never on a device screen: there this axis is not camera pitch at all, it is the
-    // game's own list navigation, and zeroing it there is what made a computer unreadable.
-    if (g_liveControls.xrDisableMouseY != 0 && !deviceScreen) ry = 0.0f;
+    // ...but never on a device screen or remote vehicle control.
+    if (g_liveControls.xrDisableMouseY != 0 && !deviceScreen && !remoteVeh) ry = 0.0f;
 
     // NOT INSIDE A SURVEILLANCE CAMERA. The block below consumes stick X and turns the PLAYER's
     // on-foot heading instead, so in a camera it turned a body nobody can see while the view -- composed
@@ -1523,7 +1507,7 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
     // the camera does not turn.
     // Vehicles and attached ladders use the game's continuous camera turn.
     // Clear queued snaps and require stick release before snapping on exit.
-    const bool snapEnabled=g_liveControls.xrSnapTurn != 0 && !DeviceCamActive() &&
+    const bool snapEnabled=g_liveControls.xrSnapTurn != 0 && !DeviceCamActive() && !remoteVeh &&
         !SceneStickYawArmed() && !cvr::input::NativeOwnsTurn(
             g_isInVehicle,g_vehicleState.load(std::memory_order_relaxed),cvr::ladder::Active());
     const auto turn=cvr::input::RouteTurn(rx,snapEnabled,g_xinputSnapArmedDir,
@@ -1652,7 +1636,7 @@ extern "C" DWORD cvr_xinput_merge(DWORD dwUserIndex, XINPUT_STATE* pState, DWORD
         static cvr::input::WheelHold s_wheelHold;
         const uint64_t now = VRIK_ClockMs();
         const bool armed = cvr::vrmenu::WheelArmed(now) && gameplayScreen && !uiPopupOpen && !menuCapture &&
-                           !scannerActive && g_bdActive.load(std::memory_order_relaxed) == 0;
+                           !scannerActive && !remoteVeh && g_bdActive.load(std::memory_order_relaxed) == 0;
         const auto wheel = s_wheelHold.Step((pState->Gamepad.wButtons & 0x8000) != 0, armed, now);
         pState->Gamepad.wButtons = static_cast<uint16_t>((pState->Gamepad.wButtons & ~0x8000) |
                                                          (wheel.gameY ? 0x8000 : 0));

@@ -273,7 +273,7 @@ impl Slot {
         }
         let mut c = engine::chunk(engine::record(manager, chunk)).filter(|c| c.own_indices)?;
         c.tree = true;
-        let binding = engine::binding(c.mesh, c.sub);
+        let binding = engine::binding(c.mesh, c.sub)?;
         #[cfg(feature = "rust-build")]
         if lod::table::find(&c, binding, frame).is_none() {
             lod::service::request(&c, binding, frame);
@@ -478,10 +478,10 @@ fn give_up(which: impl Fn(u32) -> bool) {
         if old.is_empty() {
             return;
         }
-        s.known.retain(|_, k| !which(k.slot));
-        // (whoever has just read a row finds the slot's generation changed: `hold`)
         let mut gone = vec![false; SLOTS];
         old.iter().for_each(|slot| gone[*slot as usize] = true);
+        s.known.retain(|_, k| !gone[k.slot as usize]);
+        // (whoever has just read a row finds the slot's generation changed: `hold`)
         ROWS.iter().filter(|r| gone.get(r.slot.load(SeqCst) as usize) == Some(&true)).for_each(|r| r.put(0, NONE));
         old.into_iter().for_each(|slot| s.retire(slot));
     });

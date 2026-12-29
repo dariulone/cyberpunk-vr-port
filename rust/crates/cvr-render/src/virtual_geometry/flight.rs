@@ -88,10 +88,10 @@ pub unsafe fn given(count: u32, lists: *const *mut c_void) {
 struct Recorder {
     va: u64,
     data: *const AtomicU32,
-    draws: Box<[Cell<Option<Draw>>]>,
+    draws: Box<[std::sync::Mutex<Option<Draw>>]>,
     _resource: ID3D12Resource,
 }
-// SAFETY: a draw's cell is written by the one thread that got its number; the readers come after the device is lost.
+// SAFETY: `data` points to mapped readback memory alive as long as `_resource`, and each `draws` slot is synchronized by its Mutex.
 unsafe impl Send for Recorder {}
 // SAFETY: as above.
 unsafe impl Sync for Recorder {}
@@ -153,7 +153,7 @@ unsafe fn create() -> Option<Recorder> {
     Some(Recorder {
         va: resource.GetGPUVirtualAddress(),
         data: data.cast(),
-        draws: (0..DRAWS).map(|_| Cell::new(None)).collect(),
+        draws: (0..DRAWS).map(|_| std::sync::Mutex::new(None)).collect(),
         _resource: resource,
     })
 }
@@ -192,7 +192,7 @@ pub unsafe fn draw(list: *mut c_void, pso: usize, args: &[u32; 5], ib: &D3D12_IN
     super::heap_shadow::follow(heaps);
     if d.batch.skinned != 0 {
         if let Some((table, at)) = pose_place(root) {
-            let handle = tables.get(table).map_or(0, |t| t + at * 32);
+            let handle = tables.get(table).map_or(0, |t| t + at * super::heap_shadow::descriptor_stride());
             if let Some(source) = super::heap_shadow::uses(handle, id, slot) {
                 d.poses = (handle, source);
             }
@@ -204,7 +204,7 @@ pub unsafe fn draw(list: *mut c_void, pso: usize, args: &[u32; 5], ib: &D3D12_IN
     }
     let n = vb.len().min(8);
     d.vb[..n].copy_from_slice(&vb[..n]);
-    r.draws[id as usize % DRAWS].set(Some(d));
+    *r.draws[id as usize % DRAWS].lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
     for v in d.vb[4..n.max(4)].iter().filter(|v| v.BufferLocation != 0 && v.SizeInBytes >= 1 << 21) {
         reused(r, v.BufferLocation, slot, id);
     }
@@ -240,7 +240,7 @@ fn write(r: &Recorder, why: &str) {
         }
         let _ = writeln!(out, "\nlist {list:X}: started {started}, everything before {through} is through");
         for id in through..=started {
-            let Some(d) = r.draws[id as usize % DRAWS].get().filter(|d| d.id == id && d.list == list) else { continue };
+            let Some(d) = r.draws[id as usize % DRAWS].try_lock().ok().and_then(|g| *g).filter(|d| d.id == id && d.list == list) else { continue };
             let b = &d.batch;
             let _ = writeln!(
                 out,
@@ -260,7 +260,7 @@ fn write(r: &Recorder, why: &str) {
     }
     // Every frame's tables have the descriptor anew: is it one and the same?
     let mut poses = std::collections::BTreeMap::<u64, (u32, u32, u32)>::new();
-    for d in r.draws.iter().filter_map(Cell::get).filter(|d| d.poses.0 != 0) {
+    for d in r.draws.iter().filter_map(|m| m.try_lock().ok().and_then(|g| *g)).filter(|d| d.poses.0 != 0) {
         let e = poses.entry(d.poses.1).or_insert((0, d.id, d.id));
         *e = (e.0 + 1, e.1.min(d.id), e.2.max(d.id));
     }
@@ -274,7 +274,7 @@ fn write(r: &Recorder, why: &str) {
     // What had no pose lately, whether the GPU is through with it or not: is it usual?
     let mut without = std::collections::BTreeMap::<(usize, u64, u32, u32), (u32, u32, u32)>::new();
     let (mut skinned, mut oldest) = (0, u32::MAX);
-    for d in r.draws.iter().filter_map(Cell::get) {
+    for d in r.draws.iter().filter_map(|m| m.try_lock().ok().and_then(|g| *g)) {
         oldest = oldest.min(d.id);
         skinned += u32::from(d.batch.skinned != 0);
         if d.batch.bad.is_some() {
@@ -324,14 +324,14 @@ fn write(r: &Recorder, why: &str) {
     let _ = std::fs::write(&path, &out);
     // Last, for the crash handler may end the game any time. Where every draw's instances were: draw, frame, buffer, stride, first, number, whether it is through.
     let mut ring = String::new();
-    for d in r.draws.iter().filter_map(Cell::get) {
+    for d in r.draws.iter().filter_map(|m| m.try_lock().ok().and_then(|g| *g)) {
         if let Some(v) = d.vb[4..].iter().find(|v| v.BufferLocation != 0 && v.SizeInBytes >= 1 << 21) {
             let _ = writeln!(ring, "{},{},{:X},{},{},{},{:X}", d.id, d.frame, v.BufferLocation, v.StrideInBytes, d.args[4], d.args[1], d.list);
         }
     }
     let _ = std::fs::write(path.with_file_name("vg_flight_ring.csv"), ring);
     let mut tables = String::new();
-    for d in r.draws.iter().filter_map(Cell::get) {
+    for d in r.draws.iter().filter_map(|m| m.try_lock().ok().and_then(|g| *g)) {
         let _ = write!(tables, "{},{},{:X},{}", d.id, d.frame, d.list, d.batch.skinned);
         for t in &d.tables[..18] {
             let _ = write!(tables, ",{t:X}");
@@ -343,7 +343,7 @@ fn write(r: &Recorder, why: &str) {
         // Everything a draw was made with, frame by frame: what could share one command (tools/virtual_geometry/groups.py).
         let mut draws = String::from("draw,frame,list,stage,pso,packet0,packet1,record0,mesh,indices,plain,skinned,instances,first,ib,targets,depth,views,node,of,flags,stencil,order,vbs,tables\n");
         let given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
-        for d in r.draws.iter().filter_map(Cell::get) {
+        for d in r.draws.iter().filter_map(|m| m.try_lock().ok().and_then(|g| *g)) {
             let _ = write!(draws, "{},{},{:X},{},{:X},{:X},{:X},{:X},{:X},{},{},{},{},{},{:X},", d.id, d.frame, d.list, d.batch.stage, d.pso, d.batch.packet[0], d.batch.packet[1], d.batch.record[0], d.batch.record[1], d.args[0], d.batch.plain, d.batch.skinned, d.args[1], d.args[4], d.ib.BufferLocation);
             d.targets.0.iter().for_each(|t| {
                 let _ = write!(draws, "{t:X}|");

@@ -1080,15 +1080,16 @@ unsafe fn draw_group(list: L, e: &Hook, l: &mut List, twin: bool) -> bool {
     tables[36] = bound.tables[0];
     tables[37] = bound.tables[18];
     apply_root(list, e, l, root, &tables, bound.mask | (3u64 << 36), ALL);
+    let (rvp, rsc) = right_views(l, esp::right_dx());
+    let (vp, sc) = ([l.eng.vp[0], rvp[0]], [l.eng.sc[0], rsc[0]]);
     let mut input = bound;
     input.pso = pipeline;
     if let Some((at, bytes, stride)) = instances {
         input.vb[INSTANCES] = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: bytes, StrideInBytes: stride };
         input.vb_used = input.vb_used.max(INSTANCES as u32 + 1);
     }
-    apply_input(list, e, l, &input);
-    let (rvp, rsc) = right_views(l, esp::right_dx());
-    let (vp, sc) = ([l.eng.vp[0], rvp[0]], [l.eng.sc[0], rsc[0]]);
+    let (rate, combiners) = sanitized_vrs_for(&input, l.eng_pso, &vp);
+    apply_input_state(list, e, &mut l.act.i, &input, input.pso, rate, combiners);
     apply_views(list, e, l, &vp, &sc);
     if !groups::draw(list, e.indirect_original, signature) {
         return false;

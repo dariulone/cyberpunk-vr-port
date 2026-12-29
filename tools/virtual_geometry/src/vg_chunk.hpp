@@ -59,12 +59,15 @@ inline uint32_t packing_size(uint8_t type) {
 
 inline Element find_element(const CvrVgLodChunk& c, uint8_t usage, uint8_t index) {
     uint32_t offsets[8] = {};
+    bool invalid[8] = {};
     for (int i = 0; i < 32; ++i) {
         const uint8_t* e = c.elements + i * 5;
         if (e[0] == 0 || e[0] == 255) break;
         if (e[4] != 0 || e[3] >= 5) continue;
-        if (e[1] == usage && e[2] == index) return Element{offsets[e[3]], e[0], e[3], true};
-        offsets[e[3]] += packing_size(e[0]);
+        if (e[1] == usage && e[2] == index) return invalid[e[3]] ? Element{} : Element{offsets[e[3]], e[0], e[3], true};
+        const uint32_t sz = packing_size(e[0]);
+        if (sz == 0) invalid[e[3]] = true;
+        else offsets[e[3]] += sz;
     }
     return {};
 }
@@ -136,7 +139,7 @@ inline Decoded decode(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk
     d.indices.resize(c.index_count);
     for (uint32_t i = 0; i < c.index_count; ++i) {
         uint16_t v;
-        std::memcpy(&v, buffer + c.index_offset + i * 2, 2);
+        std::memcpy(&v, buffer + c.index_offset + size_t(i) * 2, 2);
         d.vertices = std::max<uint32_t>(d.vertices, v + 1u);
         d.indices[i] = v;
     }
@@ -153,7 +156,7 @@ inline Decoded decode(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk
         const int16_t raw[3] = {k.x, k.y, k.z};
         for (int a = 0; a < 3; ++a) {
             const float value = std::max(float(raw[a]) / 32767.0f, -1.0f) * c.quant_scale[a] + c.quant_offset[a];
-            if (!std::isfinite(value)) return d;
+            if (!std::isfinite(value) || std::fabs(value) > 1e8f) return d;
             d.positions[size_t(v) * 3 + a] = value;
         }
         d.weld[v] = seen.emplace(k, v).first->second;
@@ -292,7 +295,11 @@ public:
         }
         return std::sqrt(best);
     }
-    float distance_to(uint32_t triangle, const float* q) const { return std::sqrt(triangle2(triangles_[triangle], q)); }
+    bool empty() const { return triangles_.empty(); }
+    float distance_to(uint32_t triangle, const float* q) const {
+        if (triangle >= triangles_.size()) return std::numeric_limits<float>::max();
+        return std::sqrt(triangle2(triangles_[triangle], q));
+    }
     // The root of a triangle's area.
     static float size(const float* a, const float* b, const float* c) {
         const float x[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, y[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
@@ -332,7 +339,8 @@ private:
                 if (n.hi[a] - n.lo[a] > n.hi[axis] - n.lo[axis]) axis = a;
             const auto begin = triangles_.begin() + first;
             std::nth_element(begin, begin + count / 2, begin + count, [axis](const Triangle& a, const Triangle& b) {
-                return a.p[0][axis] + a.p[1][axis] + a.p[2][axis] < b.p[0][axis] + b.p[1][axis] + b.p[2][axis];
+                return a.p[0][axis] / 3.0f + a.p[1][axis] / 3.0f + a.p[2][axis] / 3.0f <
+                       b.p[0][axis] / 3.0f + b.p[1][axis] / 3.0f + b.p[2][axis] / 3.0f;
             });
             n.left = split(first, count / 2);
             n.right = split(first + count / 2, count - count / 2);
@@ -415,14 +423,16 @@ struct Source {
 // apart. (Nor is a point farther off than a corner is and that corner from it.)
 inline float bound(const uint32_t* from, size_t count, const std::vector<float>& positions, const Surface& to, const std::unordered_set<uint64_t>& same, uint64_t (*key)(const uint32_t*), float known,
                    float useless) {
+    if (count < 3) return known;
     constexpr int kDeepest = 7;
     struct Corner { float at[3], off; uint32_t nearest; };
     const auto look = [&](Corner& c) { c.nearest = 0, c.off = to.distance(c.at, c.nearest); };
     const auto apart = [](const Corner& a, const Corner& b) { return std::sqrt((a.at[0] - b.at[0]) * (a.at[0] - b.at[0]) + (a.at[1] - b.at[1]) * (a.at[1] - b.at[1]) + (a.at[2] - b.at[2]) * (a.at[2] - b.at[2])); };
     struct Part { Corner c[3]; int depth; };
     std::vector<Part> parts;
-    for (size_t t = 0; t < count; t += 3) {
+    for (size_t t = 0; t + 2 < count; t += 3) {
         if (same.count(key(from + t))) continue;
+        if (to.empty()) return std::numeric_limits<float>::max();
         Part whole{};
         for (int k = 0; k < 3; ++k) {
             std::memcpy(whole.c[k].at, &positions[size_t(from[t + k]) * 3], 12);
@@ -465,9 +475,15 @@ inline float bound(const uint32_t* from, size_t count, const std::vector<float>&
 // place where it does not are marked there. Without: `allowed` is where a level is of no use any more, and the first place
 // past it ends the search.
 inline float deviation(const Source& source, const uint32_t* level, size_t count, float allowed, std::vector<uint8_t>* strays = nullptr) {
+    if (source.surface.empty()) return 0.0f;
     const std::vector<float>& positions = source.positions;
     const Attributes& attributes = source.attributes;
     const Surface surface(level, count, positions);
+    if (count < 3 || surface.empty()) {
+        if (strays)
+            for (uint32_t v : source.drawn) (*strays)[v] = 1;
+        return std::numeric_limits<float>::max();
+    }
     std::vector<uint8_t> kept(attributes.values.size() / kMaxAttributes, 0);
     for (size_t i = 0; i < count; ++i) kept[level[i]] = 1;
     float farthest = 0;
@@ -523,20 +539,24 @@ inline bool reversed_halves(const std::vector<uint32_t>& indices) {
 
 // The joints and weights of a skinned chunk's vertices; empty for any other.
 struct Skin {
-    std::vector<std::pair<const uint8_t*, const uint8_t*>> sets;
-    uint32_t stride = 0;
+    struct Set {
+        const uint8_t* pi;
+        const uint8_t* pw;
+        uint32_t stride;
+    };
+    std::vector<Set> sets;
     Skin(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk& c, uint32_t vertices) {
         for (uint8_t set = 0; set < 2; ++set) {
             const Element ei = find_element(c, kSkinIndices, set), ew = find_element(c, kSkinWeights, set);
             if (ei.type != kUByte4 || ew.type != kUByte4N || ei.stream != ew.stream) continue;
             const uint8_t *pi = stream_data(buffer, bytes, c, vertices, ei, 4), *pw = stream_data(buffer, bytes, c, vertices, ew, 4);
-            if (pi && pw) sets.emplace_back(pi, pw), stride = c.stream_stride[ei.stream];
+            if (pi && pw) sets.push_back(Set{pi, pw, c.stream_stride[ei.stream]});
         }
     }
     template <class F> void each(uint32_t v, F&& f) const {
-        for (const auto& [pi, pw] : sets)
+        for (const Set& s : sets)
             for (int k = 0; k < 4; ++k)
-                if (const uint8_t w = pw[size_t(v) * stride + k]) f(pi[size_t(v) * stride + k], float(w) / 255.0f);
+                if (const uint8_t w = s.pw[size_t(v) * s.stride + k]) f(s.pi[size_t(v) * s.stride + k], float(w) / 255.0f);
     }
 };
 

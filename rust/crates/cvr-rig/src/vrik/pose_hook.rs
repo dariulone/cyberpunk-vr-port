@@ -28,7 +28,7 @@ use super::weapon_rig::{cvr_anim_weapon_rig_capture_parts, cvr_anim_weapon_rig_c
                         cvr_anim_weapon_rig_identify_and_write};
 use super::wheel_grab::{cvr_anim_wheel_blend_target, cvr_anim_wheel_capture_anim, cvr_anim_wheel_fingers,
                         cvr_anim_wheel_hands_off, cvr_anim_wheel_maintain_grab, cvr_anim_wheel_publish_grab,
-                        cvr_anim_wheel_store_target, cvr_anim_wheel_update};
+                        cvr_anim_wheel_reset, cvr_anim_wheel_store_target, cvr_anim_wheel_update};
 use super::*;
 use crate::math::{quat_conj, quat_mul, quat_norm, quat_rotate_vec};
 use core::ffi::c_void;
@@ -368,9 +368,11 @@ unsafe fn player_pass_work(a1: *mut u8, pose_desc: *mut u8, bone_buf: *mut u8, t
         let graph = rd::<usize>(a1, 0x20);
         let path: u64 = if graph != 0 { rd::<u64>(graph as *const u8, 0x30) } else { 0 };
         if VRIK_UsesNativeCyberware() && path != PLAYER_BASE_GRAPH {
-            let mounted = sp(31) > 0.5;
+            let mounted = core::ptr::read_volatile(&raw const g_isInVehicle) || sp(31) > 0.5;
+            let external_vehicle = mounted && super::pose_transport::external_view_active();
             let c = controls();
-            let suspended = should_suspend_vrik_in(cvr_cpp_pose_scene_tier(), mounted, cvr_cpp_pose_effective_cutscene_tier(), c[0])
+            let suspended = external_vehicle
+                || should_suspend_vrik_in(cvr_cpp_pose_scene_tier(), mounted, cvr_cpp_pose_effective_cutscene_tier(), c[0])
                 || should_suspend_vrik_for_takedown(g_VRTakedownState, CyberpunkVR_VrikTakedownSuspend)
                 || (!super::sling_carry::is_active()
                     && should_suspend_vrik_for_body_carry(g_VRBodyCarryingState, g_VRBodyDisposalState, g_VRLocomotionState,
@@ -401,6 +403,9 @@ unsafe fn player_pass_work(a1: *mut u8, pose_desc: *mut u8, bone_buf: *mut u8, t
     let pose_vehicle_transition = pose_vehicle_state == 4
         || pose_vehicle_state == 7
         || (pose_mounted && !pose_seated && !pose_window_combat && pose_vehicle_state != 5);
+    // External vehicle view (all 3rd-person perspectives + driver combat TPP + cinematic camera, on cars, bikes, and tanks):
+    // suspend VRIK completely so native 3rd-person head, torso, arm, and finger animations drive the character naturally.
+    let pose_vehicle_external = pose_mounted && super::pose_transport::external_view_active();
     let pose_unmounted_workspot = !pose_mounted && g_VRLocomotionState == 9;
     let pose_scene_camera = g_bdActive.load(Ordering::Relaxed) != 0 && !pose_mounted;
     let pose_ladder = !pose_mounted && cvr_cpp_ladder_active();
@@ -442,26 +447,45 @@ unsafe fn player_pass_work(a1: *mut u8, pose_desc: *mut u8, bone_buf: *mut u8, t
         + if pose_unmounted_workspot { 16384 } else { 0 }
         + if pose_scene_camera { 32768 } else { 0 }
         + if pose_cutscene_suspend { 65536 } else { 0 }
-        + if sling_active { 131072 } else { 0 };
-    if PREVIOUS_POSE_POLICY != pose_policy {
+        + if sling_active { 131072 } else { 0 }
+        + if pose_vehicle_external { 262144 } else { 0 };
+    let policy_changed = PREVIOUS_POSE_POLICY != pose_policy;
+    if policy_changed {
         g_solveCacheN = 0;
         g_solveCacheModel = false;
         g_solveCacheTick = 0xFFFF_FFFF;
         PREVIOUS_POSE_POLICY = pose_policy;
     }
-    // CUTSCENE FULL-SUSPEND, vehicle enter/exit transitions, unmounted workspots, scene cameras, surveillance
-    // cameras, and paired animations: the engine's own pose stands and VRIK posture state resets cleanly.
-    if pose_cutscene_suspend
+    // CUTSCENE FULL-SUSPEND, vehicle enter/exit transitions, external vehicle TPP/cinematic views,
+    // unmounted workspots, scene cameras, surveillance cameras, and paired animations: the engine's
+    // own pose stands and VRIK posture state resets cleanly.
+    let pose_hard_suspend = pose_cutscene_suspend
         || pose_vehicle_transition
         || pose_unmounted_workspot
         || pose_scene_camera
         || cvr_cpp_pose_device_cam_active()
-        || pose_paired_animation
-    {
+        || pose_paired_animation;
+    if pose_hard_suspend || pose_vehicle_external {
+        if pose_vehicle_external {
+            // Undo any FPP seated upper-body edits still in this engine bone buffer and restore
+            // calibrated arm translations so native TPP driving/combat animations own the skeleton cleanly.
+            VRIK_BeginBodySolve(bone_buf);
+            VRIK_RestoreArmRestTrans(bone_buf, track_buf, g_VRBoneCount, g_VRRightUpperArmIdx, g_VRRightForeArmIdx,
+                                     g_VRRightBoneIdx, false);
+            VRIK_RestoreArmRestTrans(bone_buf, track_buf, g_VRBoneCount, g_VRLeftUpperArmIdx, g_VRLeftForeArmIdx,
+                                     g_VRLeftBoneIdx, true);
+            if policy_changed {
+                cvr_anim_wheel_reset();
+            }
+        }
         g_solveCacheN = 0;
         g_solveCacheModel = false;
         g_solveCacheTick = 0xFFFF_FFFF;
-        super::body::reset_cutscene_posture();
+        // Keep s_seatedRestore alive across all double/shadow engine bone buffers while only
+        // pose_vehicle_external is active; hard suspends (exit/cutscene/workspot) wipe everything.
+        if pose_hard_suspend {
+            super::body::reset_cutscene_posture();
+        }
         return;
     }
     // THE TWO-HAND CAPTURE READS FIRST, BEFORE ANY LAYER OF OURS WRITES.

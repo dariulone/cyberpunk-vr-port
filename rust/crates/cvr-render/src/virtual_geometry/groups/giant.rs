@@ -151,7 +151,9 @@ fn head(file: &std::fs::File) -> std::io::Result<Head> {
     let on = words(read(long(88), u64::from(dependencies) * 4)?);
     let sound = pages != 0
         && (1..=nodes.min(ROOTS)).contains(&roots)
-        && begins.windows(2).all(|w| w[0] < w[1])
+        && begins.last().is_some_and(|&end| end <= size)
+        && begins.windows(2).all(|w| w[0] < w[1] && w[1] - w[0] <= (PAGE as u64) * 4)
+        && first.first() == Some(&0)
         && first.windows(2).all(|w| w[0] <= w[1])
         && first.last() == Some(&dependencies)
         && on.iter().all(|p| *p < pages)
@@ -353,7 +355,7 @@ fn even(transform: &[u32; 12]) -> bool {
     let (a, b, c) = (column(0), column(1), column(2));
     let long = [dot(a, a), dot(b, b), dot(c, c)];
     let most = long[0].max(long[1]).max(long[2]);
-    most > 1e-9 && most < 1e9 && long[0].min(long[1]).min(long[2]) >= most * 0.998 && [dot(a, b), dot(b, c), dot(c, a)].iter().all(|d| d.abs() <= most * 0.001)
+    most.is_finite() && most > 1.1e-8 && most < 1e9 && long[0].min(long[1]).min(long[2]) >= most * 0.998 && [dot(a, b), dot(b, c), dot(c, a)].iter().all(|d| d.abs() <= most * 0.001)
 }
 
 // ---- where it is seen from, in its own space
@@ -828,36 +830,49 @@ impl Live {
         say(17, self.slots.len() as u64);
         true
     }
-    /// `jobs`: `MOST` at most; `book`: the one they are of, and its serial.
+    /// `jobs`: `MOST` at most; `book`: the one they are of, and its serial. `first_walk`: true on the first giant walk
+    /// recorded into `list` (resources start in `COMMON`), false on subsequent walks in the same list.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn record(&mut self, list: &ID3D12GraphicsCommandList, dispatch: &ID3D12CommandSignature, results: (&ID3D12Resource, D3D12_RESOURCE_STATES), jobs: &[Job], seen: &Seen, book: (usize, u64), fence: u64, done: u64) -> Option<Lists> {
+    unsafe fn record(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, dispatch: &ID3D12CommandSignature, results: (&ID3D12Resource, D3D12_RESOURCE_STATES), jobs: &[Job], seen: &Seen, book: (usize, u64), fence: u64, done: u64, first_walk: bool) -> Option<Lists> {
         use D3D12_RESOURCE_STATE_COMMON as COMMON;
         use D3D12_RESOURCE_STATE_COPY_DEST as WRITTEN;
         use D3D12_RESOURCE_STATE_COPY_SOURCE as COPIED;
         use D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT as ARGUMENT;
         use D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE as READ;
         use D3D12_RESOURCE_STATE_UNORDERED_ACCESS as OPEN;
-        self.stamp += 1;
         let source = self.source.clone();
         let mut instances = Vec::with_capacity(jobs.len());
         let mut roots: Vec<u32> = Vec::new();
+        let mut touched_dense: Vec<usize> = Vec::with_capacity(jobs.len());
         {
             let targets = TARGETS.read().unwrap_or_else(|e| e.into_inner());
             for job in jobs {
                 let target = targets.get((job.large as usize).checked_sub(1)?)?;
                 let d = &source.dense[target.dense as usize];
-                self.drawn[target.dense as usize] = self.stamp;
-                roots.extend((0..d.roots).flat_map(|r| [instances.len() as u32, d.base[0] + r]));
                 let i = instance(job, target, d, seen, self.residency.pressure)?;
-                if let Some(to) = CyberpunkVR_VirtualGeometryGiantWhere.get(4 * instances.len()..4 * instances.len() + 4) {
-                    (0..3).for_each(|k| to[k].store((f64::from(i.middle[k]) * f64::from(UNIT) * 1000.0) as i64, Relaxed));
-                    to[3].store(target.dense.into(), Relaxed);
-                }
+                roots.extend((0..d.roots).flat_map(|r| [instances.len() as u32, d.base[0] + r]));
+                touched_dense.push(target.dense as usize);
                 instances.push(i);
             }
         }
         self.hear(done);
-        let slot = self.slots.iter().position(|s| s.fence == 0)?;
+        let slot = match self.slots.iter().position(|s| s.fence == 0) {
+            Some(slot) => slot,
+            None if self.slots.len() < MOST_SLOTS => {
+                self.slots.push(Slot::new(device)?);
+                say(17, self.slots.len() as u64);
+                self.slots.len() - 1
+            }
+            None => return None,
+        };
+        self.stamp += 1;
+        for (idx, (&dense_idx, i)) in touched_dense.iter().zip(&instances).enumerate() {
+            self.drawn[dense_idx] = self.stamp;
+            if let Some(to) = CyberpunkVR_VirtualGeometryGiantWhere.get(4 * idx..4 * idx + 4) {
+                (0..3).for_each(|k| to[k].store((f64::from(i.middle[k]) * f64::from(UNIT) * 1000.0) as i64, Relaxed));
+                to[3].store(dense_idx as i64, Relaxed);
+            }
+        }
         let held: Vec<u32> = source.dense.iter().zip(&self.drawn).filter(|d| *d.1 != 0 && d.1 + 600 > self.stamp).map(|d| d.0.last).collect();
         let step = self.residency.step(&source, &held, self.stamp);
         let s = &mut self.slots[slot];
@@ -871,7 +886,8 @@ impl Live {
             if *until == 0 {
                 *until = fence;
                 let all = [(&self.nodes, 0, source.groups_at), (&self.groups, source.groups_at, source.tables.len() - source.groups_at)];
-                list.ResourceBarrier(&all.map(|(to, ..)| transition(to, COMMON, WRITTEN)));
+                let before = if first_walk { COMMON } else { READ };
+                list.ResourceBarrier(&all.map(|(to, ..)| transition(to, before, WRITTEN)));
                 for (to, from, bytes) in all {
                     list.CopyBufferRegion(to, 0, &*tables, from as u64, bytes as u64);
                 }
@@ -882,7 +898,8 @@ impl Live {
             self.tables = None;
         }
         if !step.table.is_empty() {
-            list.ResourceBarrier(&[transition(&self.pool, COMMON, WRITTEN), transition(&self.resident, COMMON, WRITTEN)]);
+            let before = if first_walk { COMMON } else { READ };
+            list.ResourceBarrier(&[transition(&self.pool, before, WRITTEN), transition(&self.resident, before, WRITTEN)]);
             for (k, (to, bytes)) in step.load.iter().enumerate() {
                 put(PAGES_AT + k * PAGE, words(bytes));
                 list.CopyBufferRegion(&self.pool, u64::from(*to) * PAGE as u64, &s.upload, (PAGES_AT + k * PAGE) as u64, PAGE as u64);
@@ -924,24 +941,31 @@ impl Live {
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: core::mem::transmute_copy(r) }) },
         };
-        list.ResourceBarrier(&[transition(count, COMMON, WRITTEN), transition(args, COMMON, WRITTEN), transition(queue, COMMON, WRITTEN), transition(&self.each, COMMON, WRITTEN)]);
+        list.ResourceBarrier(&[
+            transition(count, if first_walk { COMMON } else { COPIED }, WRITTEN),
+            transition(args, if first_walk { COMMON } else { ARGUMENT }, WRITTEN),
+            transition(queue, if first_walk { COMMON } else { OPEN }, WRITTEN),
+            transition(&self.each, if first_walk { COMMON } else { READ }, WRITTEN),
+        ]);
         list.CopyBufferRegion(queue, 0, &s.upload, QUEUE_AT as u64, size_of_val(&roots[..]) as u64);
         list.CopyBufferRegion(&self.each, 0, &s.upload, EACH_AT as u64, size_of_val(&instances[..]) as u64);
         list.CopyBufferRegion(count, 0, &s.upload, COUNTERS_AT as u64, COUNTERS as u64);
         list.CopyBufferRegion(args, 0, &s.upload, ARGS_AT as u64, 12);
-        list.ResourceBarrier(&[
+        let mut begin = [
             transition(count, WRITTEN, OPEN),
             transition(args, WRITTEN, ARGUMENT),
             transition(queue, WRITTEN, OPEN),
             transition(&self.each, WRITTEN, READ),
-            transition(wanted, COMMON, OPEN),
-            transition(visible, COMMON, OPEN),
-            transition(stamps, COMMON, OPEN),
-            transition(feedback, COMMON, OPEN),
-            transition(&self.vertices, COMMON, OPEN),
-            transition(&self.indices, COMMON, OPEN),
+            if first_walk { transition(wanted, COMMON, OPEN) } else { written(wanted) },
+            if first_walk { transition(visible, COMMON, OPEN) } else { written(visible) },
+            if first_walk { transition(stamps, COMMON, OPEN) } else { written(stamps) },
+            transition(feedback, if first_walk { COMMON } else { COPIED }, OPEN),
+            transition(&self.vertices, if first_walk { COMMON } else { D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER }, OPEN),
+            transition(&self.indices, if first_walk { COMMON } else { D3D12_RESOURCE_STATE_INDEX_BUFFER }, OPEN),
             transition(results.0, results.1, OPEN),
-        ]);
+        ];
+        list.ResourceBarrier(&begin);
+        let _ = &mut begin;
         list.SetComputeRootSignature(&self.root);
         list.SetComputeRootConstantBufferView(1, s.upload.GetGPUVirtualAddress());
         for (i, r) in [&self.pool, &self.nodes, &self.groups, &self.each, &self.resident].into_iter().enumerate() {
@@ -1059,14 +1083,14 @@ fn instance(job: &Job, target: &Target, d: &Dense, seen: &Seen, pressure: f32) -
 /// # Safety
 /// An open list of the device's, without a compute root of its own any more.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, dispatch: &ID3D12CommandSignature, results: (&ID3D12Resource, D3D12_RESOURCE_STATES), jobs: &[Job], seen: &Seen, book: (usize, u64), fence: u64, done: u64) -> Option<Lists> {
+pub unsafe fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, dispatch: &ID3D12CommandSignature, results: (&ID3D12Resource, D3D12_RESOURCE_STATES), jobs: &[Job], seen: &Seen, book: (usize, u64), fence: u64, done: u64, first_walk: bool) -> Option<Lists> {
     use windows::core::Interface;
     GONE.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.last > done);
     let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     if live.as_ref().is_none_or(|l| l.device != device.as_raw() as usize) {
         *live = Some(Live::create(device, library()?.clone())?);
     }
-    live.as_mut()?.record(list, dispatch, results, jobs, seen, book, fence, done)
+    live.as_mut()?.record(device, list, dispatch, results, jobs, seen, book, fence, done, first_walk)
 }
 /// Whether a submission's walks can be recorded, asked before any of them is: `done` is what the queue's fence is at. When they
 /// cannot, for this once the chunks' own trees are what is drawn.

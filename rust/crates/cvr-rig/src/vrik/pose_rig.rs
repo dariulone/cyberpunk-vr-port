@@ -218,6 +218,14 @@ pub fn set_vr_menu_open(open: bool) {
     // SAFETY: the shared slot write SetVRMenuOpen makes.
     unsafe { shared_flag(SLOT_MENU_OPEN, open) };
 }
+/// Reads `SLOT_MENU_OPEN` (slot 81) as `u32 != 0` — matching `shared_flag()` which writes integer `0`/`1` bits, NOT `f32`.
+pub fn vr_menu_open() -> bool {
+    // SAFETY: g_pSharedHands is either null or the mapped shared-hands block.
+    unsafe {
+        !g_pSharedHands.is_null()
+            && core::ptr::read_volatile((g_pSharedHands as *const u32).add(SLOT_MENU_OPEN)) != 0
+    }
+}
 /// VRScannerSlotGet(idx, comp) -> Float: 0 x, 1 y, 2 scale (out of range: 1 for the scale, 0 otherwise).
 #[no_mangle]
 pub unsafe extern "C" fn VRScannerSlotGet(_this: *mut c_void, frame: *mut Frame, out: *mut f32, _unused: i64) {

@@ -598,7 +598,7 @@ unsafe fn picture(device: &ID3D12Device, size: [u32; 2], frame: u64, depth: impl
             words[(y * pitch / 4 + x) as usize] = depth((x / size[0]) as usize, x % size[0], y);
         }
     }
-    gpu::Depth { pixels, pitch, eyes: [[0, 0, size[0], size[1]], [size[0], 0, size[0], size[1]]], frame }
+    gpu::Depth { pixels, pitch, eyes: [[0, 0, size[0], size[1]], [size[0], 0, size[0], size[1]]], frame, serial: frame }
 }
 
 #[test]

@@ -1941,6 +1941,8 @@ uint64_t g_locateCameraHits = 0;
 #endif
 #if !CVR_RUST_VRIK   // defined in Rust: rust/crates/cvr-ffi/src/vrcore_exports.rs
 bool g_isInVehicle = false;
+bool g_isRemoteControllingVehicle = false;
+bool g_isRemoteVehicleCameraTpp = false;
 #endif
 #if !CVR_RUST_VRIK   // defined in Rust: rust/crates/cvr-ffi/src/vrcore_exports.rs
 std::atomic<bool> g_isDriving{false};

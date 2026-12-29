@@ -52,7 +52,8 @@ extern "C" void __fastcall OnOnFootDeltaHeadCallback(float* deltaHead) {
     }
     if (!deltaHead || !cvr::roomscale::IsPlayerProvider(
             reinterpret_cast<const uint8_t*>(deltaHead) - 0x9C)) return;
-    if (cvr::input::NativeOwnsTurn(g_isInVehicle,g_vehicleState.load(std::memory_order_relaxed),cvr::ladder::Active())) {
+    if (cvr::input::NativeOwnsTurn(g_isInVehicle,g_vehicleState.load(std::memory_order_relaxed),cvr::ladder::Active())
+        || g_isRemoteControllingVehicle) {
         InterlockedExchange(&g_pendingSnapYawDeltaBits,0);
         // Native vehicle/ladder heading must not inherit a pending on-foot snap
         // or the physical follower's previous realign offset.

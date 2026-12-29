@@ -247,7 +247,7 @@ static LOBBY_ON: Ui<bool> = Ui::new(true);
 static INTERFACE_ON: Ui<bool> = Ui::new(true);
 static PHYSICS_ON: Ui<bool> = Ui::new(true);
 static PLANE_ON: Ui<bool> = Ui::new(false);
-static GPU_GEOMETRY_ON: Ui<bool> = Ui::new(true);
+static GPU_GEOMETRY_ON: Ui<bool> = Ui::new(false);
 static RC_FEATURES: Ui<RECT> = Ui::new(NO_RECT);
 /// The pick the controls show.
 static RES_W: Ui<i32> = Ui::new(0);
@@ -2743,7 +2743,7 @@ mod window_tests {
     static LOBBY: AtomicI32 = AtomicI32::new(1);
     static INTERFACE: AtomicI32 = AtomicI32::new(1);
     static PHYSICS: AtomicI32 = AtomicI32::new(1);
-    static GPU_GEOMETRY: AtomicI32 = AtomicI32::new(1);
+    static GPU_GEOMETRY: AtomicI32 = AtomicI32::new(0);
     static VR: AtomicI32 = AtomicI32::new(1);
     static PLANE: AtomicI32 = AtomicI32::new(0);
     static MODE: AtomicI32 = AtomicI32::new(0);
@@ -2979,11 +2979,11 @@ mod window_tests {
                     click(window, ID_CHECK_PHYSICS);
                     check(!checked(window, ID_CHECK_PLANE), "new installation enabled the weapon plane")?;
                     click(window, ID_CHECK_PLANE);
-                    check(checked(window, ID_CHECK_GPU_GEOMETRY), "new installation disabled GPU Geometry")?;
+                    check(!checked(window, ID_CHECK_GPU_GEOMETRY), "new installation enabled GPU Geometry")?;
                     click(window, ID_CHECK_GPU_GEOMETRY);
                     click(window, ID_BUTTON_START);
                     check(g(&SAVED_HMD) == 2 && g(&SAVED_W) == 2648 && g(&SAVED_H) == 2400 && g(&CUSTOM) == 1, "an own size was not saved as custom")?;
-                    check(g(&LOBBY) == 0 && g(&INTERFACE) == 0 && g(&PHYSICS) == 0 && g(&GPU_GEOMETRY) == 0, "feature switches were not saved")?;
+                    check(g(&LOBBY) == 0 && g(&INTERFACE) == 0 && g(&PHYSICS) == 0 && g(&GPU_GEOMETRY) == 1, "feature switches were not saved")?;
                     check(g(&VR) == 1 && g(&PLANE) == 1, "VR or weapon-plane selection lost")?;
                 }
                 7 => {
@@ -2993,9 +2993,10 @@ mod window_tests {
                     let combo = item(window, ID_COMBO_RES);
                     let count = send(combo, CB_GETCOUNT, 0, 0);
                     check(combo_text(combo, send(combo, CB_GETCURSEL, 0, 0) as i32) == "Custom  2648 x 2400" && count == 11, "the own size did not reload")?;
-                    for id in [ID_CHECK_LOBBY, ID_CHECK_INTERFACE, ID_CHECK_PHYSICS, ID_CHECK_GPU_GEOMETRY] {
+                    for id in [ID_CHECK_LOBBY, ID_CHECK_INTERFACE, ID_CHECK_PHYSICS] {
                         check(!checked(window, id), "feature switch did not reload")?;
                     }
+                    check(checked(window, ID_CHECK_GPU_GEOMETRY), "GPU Geometry opt-in did not reload")?;
                     s(&STEREO, 0);
                     select_hmd(window, 2);
                     type_field(window, ID_EDIT_WIDTH, "3000");

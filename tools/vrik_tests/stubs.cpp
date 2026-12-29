@@ -159,6 +159,8 @@ volatile float g_VRIKDbgTargetL[3]{},g_VRIKDbgShoulderL[3]{},g_VRIKDbgElbowL[3]{
 volatile float g_headingPitchS=0,g_headingPitchC=1;
 volatile uint32_t g_headingValid=0;
 extern "C" bool g_isInVehicle=false;   // C linkage, as Core/VrCoreShared.hpp declares it
+extern "C" bool g_isRemoteControllingVehicle=false;
+extern "C" bool g_isRemoteVehicleCameraTpp=false;
 extern "C" bool g_hasWeaponEquipped=false;
 volatile int g_VRSmokeFingerCount=0,g_VRSmokeFingerCountL=0;
 int g_VRSmokeFingerIdx[32]{},g_VRSmokeFingerIdxL[32]{};

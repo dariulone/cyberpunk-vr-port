@@ -86,6 +86,8 @@ extern volatile float g_dbgLastOriginalFov;
 
 // Player state the hub refreshes from RTTI once per frame.
 extern "C" bool g_isInVehicle;   // C linkage: the Rust VRIK solve reads it
+extern "C" bool g_isRemoteControllingVehicle;  // Carhacker / quest Take Control (`EntityIDVehicleRemoteControlled != 0`)
+extern "C" bool g_isRemoteVehicleCameraTpp;    // Remote vehicle TPP chase camera (`IsVehicleRemoteControlCameraTPP`)
 // MOUNTED IS NOT DRIVING. g_isInVehicle (and shared[31]) mean "mounted to anything", passenger seats
 // included; this one means the DRIVER seat, from VehicleComponent::IsDriver. The wheel grab needs the
 // distinction because it hands the arms back to the DRIVING animation, which is the wrong pose in

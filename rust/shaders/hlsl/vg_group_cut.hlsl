@@ -86,8 +86,9 @@ float allowed(float3 to, float radius)
     float depth = depth_there - off;
     if (!(depth > 0.02f))
         return 0;
-    const float moved = Ahead.w * depth;
-    depth -= moved;
+    const float depth_new = depth / (1.0f + Ahead.w);
+    const float moved = depth - depth_new;
+    depth = depth_new;
     const float2 t = min((across + off + moved) / depth, float2(Right.w, Up.w));
     return Ahead.w * depth / sqrt(1 + dot(t, t));
 }
@@ -288,12 +289,13 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
     uint w;
     for (w = t; w < WORDS; w += THREADS)
         Bits[w] = 0, Before[w] = 0, IndicesBefore[w] = 0;
-    if (t < j.roots)
-        Queue[t] = t;
+    const uint roots_fit = min(j.roots, room());
+    for (uint r = t; r < roots_fit; r += THREADS)
+        Queue[r] = r;
     if (t < 9)
         Count[t] = 0;
     if (t == 0)
-        Begin = 0, End = j.flags & 4 ? 0 : j.roots, Tail = End, Base = 0, Missing = 0;
+        Begin = 0, Tail = j.flags & 4 ? 0 : j.roots, End = min(Tail, room()), Base = 0, Missing = 0;
     GroupMemoryBarrierWithGroupSync();
     for (uint round = 0; round < ROUNDS; ++round)
     {
@@ -362,7 +364,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
         if (!whole && indices)
         {
             Copies.InterlockedAdd(UsedAt, indices, first);
-            whole = first + indices > Room;
+            whole = first > Room || indices > Room - first;
         }
         if (whole)
             clusters = 0, indices = j.whole;

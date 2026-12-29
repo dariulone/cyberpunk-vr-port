@@ -2,6 +2,8 @@
 
 #include "vg_chunk.hpp"
 
+#include <memory>
+
 namespace {
 using namespace vg_chunk;
 
@@ -185,7 +187,7 @@ Tree make(const Decoded& d, const std::vector<uint32_t>& source, std::vector<uin
 
             std::vector<uint32_t> coarse(merged.size());
             bool closed = false;
-            if (open.size() > 1) {
+            if (open.size() > 1 && tree.levels + 1 < CVR_VG_TREE_ROOTS) {
                 const size_t target = size_t(float(merged.size() / 3) * kReduction) * 3;
                 // Seams and hard edges hold many a group together: only where they do, collapses across them are allowed. (What
                 // that does to the light and to the textures is in the deviation measured below.)
@@ -193,14 +195,14 @@ Tree make(const Decoded& d, const std::vector<uint32_t>& source, std::vector<uin
                     coarse.resize(merged.size());
                     coarse.resize(meshopt_simplifyWithAttributes(coarse.data(), merged.data(), merged.size(), d.positions.data(), d.vertices, 12, attributes.values.data(),
                                                                  sizeof(float) * kMaxAttributes, weights.data(), attributes.used, held.data(), target, kLoosest, options, nullptr));
-                    closed = !coarse.empty() && float(coarse.size()) <= float(merged.size()) * kStuck && outline_kept(merged, coarse.data(), coarse.size(), d.weld, d.border);
+                    closed = coarse.size() >= 3 && float(coarse.size()) <= float(merged.size()) * kStuck && outline_kept(merged, coarse.data(), coarse.size(), d.weld, d.border);
                     if (closed) break;
                 }
                 if (closed) {
                     // How far it is from what it is made of, measured both ways, and how far that is from the source: together
                     // no less than from the source itself.
                     const float measured = finer + deviation(Source(merged, d.positions, attributes), coarse.data(), coarse.size(), extent * kLoosest);
-                    if (measured <= extent * kLoosest) {
+                    if (std::isfinite(measured) && measured <= extent * kLoosest) {
                         // (and by more than what rounding does to either: who is asked whether one will do gets the same
                         // answer for the other)
                         g.error = std::max(measured, finer * 1.0001f);
@@ -300,12 +302,12 @@ void write(const Tree& tree, const std::vector<uint32_t>& source, CvrVgTree& out
 // The tree's clusters with their vertices, whole ones into every page: the coarsest first, and what is taken apart together
 // side by side. False: a stream is not where it is said to be; the tree has no pages then.
 bool put_in_pages(const uint8_t* buffer, uint64_t bytes, const Tree& tree, uint32_t vertices, const CvrVgStreams& s, CvrVgTree& out, Result& result) {
-    uint32_t size = 0;
+    uint64_t size = 0;
     for (int i = 0; i < 4; ++i) {
-        if (s.stride[i] % 4 != 0 || s.offset[i] % 4 != 0 || (s.stride[i] && s.offset[i] + uint64_t(s.stride[i]) * vertices > bytes)) return false;
+        if (s.stride[i] % 4 != 0 || s.offset[i] % 4 != 0 || (s.stride[i] && uint64_t(s.offset[i]) + uint64_t(s.stride[i]) * vertices > bytes)) return false;
         size += s.stride[i];
     }
-    if (size == 0) return false;
+    if (size == 0 || size > CVR_VG_PAGE) return false;
     std::vector<uint32_t> order;
     for (uint32_t level = tree.levels; level-- > 0;)
         for (const Group& g : tree.groups)
@@ -325,16 +327,20 @@ bool put_in_pages(const uint8_t* buffer, uint64_t bytes, const Tree& tree, uint3
             for (uint32_t i : c.indices)
                 if (mark[i] != k) mark[i] = k, number[i] = uint32_t(used.size()), used.push_back(i);
             const uint64_t need = uint64_t(used.size()) * size + (c.indices.size() + 3) / 4 * 4;
-            if (used.size() > 256 || need > CVR_VG_PAGE) return false;
+            if (used.size() > 256 || need == 0 || need > CVR_VG_PAGE) return false;
             const auto aligned = [&](uint64_t a) { return (a + size - 1) / size * size; };
             at = aligned(at);
-            if (way == 1 && at / CVR_VG_PAGE != (at + need - 1) / CVR_VG_PAGE) at = aligned((at / CVR_VG_PAGE + 1) * CVR_VG_PAGE);
+            if (way == 1 && at / CVR_VG_PAGE != (at + need - 1) / CVR_VG_PAGE) {
+                at = aligned((at / CVR_VG_PAGE + 1) * CVR_VG_PAGE);
+                if (at / CVR_VG_PAGE != (at + need - 1) / CVR_VG_PAGE) return false;
+            }
             if (at + need > (1u << 30)) return false;
             places[k] = {uint32_t(at), uint32_t(used.size())};
             data.resize(size_t(at + need), 0);
             uint8_t* to = data.data() + at;
             for (uint32_t v : used)
                 for (int i = 0; i < 4; ++i) {
+                    if (!s.stride[i]) continue;
                     std::memcpy(to, buffer + s.offset[i] + size_t(v) * s.stride[i], s.stride[i]);
                     to += s.stride[i];
                 }
@@ -343,10 +349,11 @@ bool put_in_pages(const uint8_t* buffer, uint64_t bytes, const Tree& tree, uint3
         }
         if (data.size() <= CVR_VG_PAGE) break;
     }
+    const uint64_t source_bytes = uint64_t(vertices) * size + uint64_t(tree.own_indices) * 2;
     out.page_offset = result.pages.size();
     out.page_bytes = uint32_t(data.size());
-    out.vertex_bytes = size;
-    out.source_bytes = vertices * size + tree.own_indices * 2;
+    out.vertex_bytes = uint32_t(size);
+    out.source_bytes = uint32_t(std::min<uint64_t>(source_bytes, UINT32_MAX));
     result.pages.insert(result.pages.end(), data.begin(), data.end());
     std::copy(places.begin(), places.end(), result.places.begin() + out.cluster_offset);
     return true;
@@ -371,11 +378,11 @@ void build_chunk(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk& c, 
     }
     if (d.indices.size() / 3 >= CVR_VG_TREE_CLUSTERS * 60) return;    // (more than the GPU's walk has room for)
     // (a list with both windings one after another would have to be cut twice)
-    if (!(extent > 0) || c.two_sided || reversed_halves(d.indices)) return;
+    if (!std::isfinite(extent) || !(extent > 0.0f) || c.two_sided || reversed_halves(d.indices)) return;
     std::array<float, kMaxAttributes> weights{};
     const Attributes attributes = read_attributes(buffer, bytes, c, d, d.indices, extent, weights);
     Tree tree = make(d, d.indices, locks, attributes, weights, extent);
-    if (tree.own < kMinClusters || tree.clusters.size() > CVR_VG_TREE_CLUSTERS) return;
+    if (tree.own < kMinClusters || tree.clusters.size() > CVR_VG_TREE_CLUSTERS || tree.levels == 0 || tree.levels > CVR_VG_TREE_ROOTS) return;
     write(tree, d.indices, out, result);
     result.places.resize(result.clusters.size());
     if (streams) put_in_pages(buffer, bytes, tree, d.vertices, *streams, out, result);
@@ -386,76 +393,86 @@ void build_chunk(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk& c, 
 
 extern "C" int cvr_vg_tree_build(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk* chunks, uint32_t chunk_count, const CvrVgStreams* streams, CvrVgTreeResult* out) {
     if (!buffer || !chunks || !out || chunk_count == 0) return 0;
-    const auto begin = std::chrono::steady_clock::now();
-    auto* result = new Result;
-    result->trees.resize(chunk_count);
-    std::vector<Decoded> decoded(chunk_count);
-    uint32_t wanted_mask = 0;
-    for (uint32_t i = 0; i < chunk_count; ++i)
-        if (chunks[i].wanted) wanted_mask |= chunks[i].lod_mask;
-    for (uint32_t i = 0; i < chunk_count; ++i)
-        if (chunks[i].wanted || (chunks[i].lod_mask & wanted_mask)) decoded[i] = decode(buffer, bytes, chunks[i]);
-    for (uint32_t i = 0; i < chunk_count; ++i) {
-        if (!chunks[i].wanted) continue;
-        if (!decoded[i].valid || chunks[i].replaces) {
-            result->trees[i].status = 3;
-            continue;
+    try {
+        const auto begin = std::chrono::steady_clock::now();
+        auto result = std::make_unique<Result>();
+        result->trees.resize(chunk_count);
+        std::vector<Decoded> decoded(chunk_count);
+        uint32_t wanted_mask = 0;
+        for (uint32_t i = 0; i < chunk_count; ++i)
+            if (chunks[i].wanted) wanted_mask |= chunks[i].lod_mask;
+        for (uint32_t i = 0; i < chunk_count; ++i)
+            if (chunks[i].wanted || (chunks[i].lod_mask & wanted_mask)) decoded[i] = decode(buffer, bytes, chunks[i]);
+        for (uint32_t i = 0; i < chunk_count; ++i) {
+            if (!chunks[i].wanted) continue;
+            if (!decoded[i].valid || chunks[i].replaces) {
+                result->trees[i].status = 3;
+                continue;
+            }
+            build_chunk(buffer, bytes, chunks[i], decoded[i], border_locks(buffer, bytes, chunks, decoded, i), streams ? &streams[i] : nullptr, result->trees[i], *result);
         }
-        build_chunk(buffer, bytes, chunks[i], decoded[i], border_locks(buffer, bytes, chunks, decoded, i), streams ? &streams[i] : nullptr, result->trees[i], *result);
+        *out = CvrVgTreeResult{};
+        out->trees = result->trees.data();
+        out->nodes = result->nodes.data();
+        out->clusters = result->clusters.data();
+        out->members = result->members.data();
+        out->indices = result->indices.data();
+        out->tree_count = chunk_count;
+        out->node_count = uint32_t(result->nodes.size());
+        out->cluster_count = uint32_t(result->clusters.size());
+        out->member_count = uint32_t(result->members.size());
+        out->index_count = uint32_t(result->indices.size());
+        out->places = result->places.data();
+        out->pages = result->pages.data();
+        out->page_bytes = result->pages.size();
+        out->milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        out->handle = result.release();
+        return 1;
+    } catch (...) {
+        return 0;
     }
-    *out = CvrVgTreeResult{};
-    out->handle = result;
-    out->trees = result->trees.data();
-    out->nodes = result->nodes.data();
-    out->clusters = result->clusters.data();
-    out->members = result->members.data();
-    out->indices = result->indices.data();
-    out->tree_count = chunk_count;
-    out->node_count = uint32_t(result->nodes.size());
-    out->cluster_count = uint32_t(result->clusters.size());
-    out->member_count = uint32_t(result->members.size());
-    out->index_count = uint32_t(result->indices.size());
-    out->places = result->places.data();
-    out->pages = result->pages.data();
-    out->page_bytes = result->pages.size();
-    out->milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-    return 1;
 }
 
 extern "C" void cvr_vg_tree_free(void* handle) { delete static_cast<Result*>(handle); }
 
 extern "C" uint32_t cvr_vg_tree_cut(const CvrVgTreeResult* result, uint32_t tree, const CvrVgView* view, uint8_t* selected, uint32_t* visited) {
-    const CvrVgTree& t = result->trees[tree];
-    const CvrVgNode* nodes = result->nodes + t.node_offset;
-    const CvrVgCluster* clusters = result->clusters + t.cluster_offset;
-    const auto over = [&](const float* c, float r, float error) {
-        if (error < 0 || error >= CVR_VG_NEVER) return error >= 0;
-        if (view->scale == 0) return error > view->allowed;
-        const float d[3] = {c[0] - view->eye[0], c[1] - view->eye[1], c[2] - view->eye[2]};
-        const float distance = std::max(std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) - r, view->near_plane);
-        return error * view->scale > view->allowed * distance;
-    };
-    std::fill(selected, selected + t.cluster_count, uint8_t(0));
-    std::vector<uint32_t> stack;
-    for (uint32_t i = 0; i < t.root_count; ++i) stack.push_back(i);
-    uint32_t triangles = 0;
-    if (visited) *visited = 0;
-    while (!stack.empty()) {
-        const CvrVgNode n = nodes[stack.back()];
-        stack.pop_back();
-        if (visited) ++*visited;
-        if (!over(n.center, n.radius, n.error)) continue;
-        const uint32_t count = n.count & ~CVR_VG_GROUP;
-        for (uint32_t i = 0; i < count; ++i) {
-            if (!(n.count & CVR_VG_GROUP)) {
-                stack.push_back(n.first + i);
-                continue;
+    if (!result || !result->trees || !view || !selected || tree >= result->tree_count) return 0;
+    try {
+        const CvrVgTree& t = result->trees[tree];
+        if (t.status != 1 || t.root_count == 0 || t.cluster_count == 0) return 0;
+        const CvrVgNode* nodes = result->nodes + t.node_offset;
+        const CvrVgCluster* clusters = result->clusters + t.cluster_offset;
+        const auto over = [&](const float* c, float r, float error) {
+            if (error < 0 || error >= CVR_VG_NEVER) return error >= 0;
+            if (view->scale == 0) return error > view->allowed;
+            const float d[3] = {c[0] - view->eye[0], c[1] - view->eye[1], c[2] - view->eye[2]};
+            const float distance = std::max(std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) - r, view->near_plane);
+            return error * view->scale > view->allowed * distance;
+        };
+        std::fill(selected, selected + t.cluster_count, uint8_t(0));
+        std::vector<uint32_t> stack;
+        for (uint32_t i = 0; i < t.root_count; ++i) stack.push_back(i);
+        uint32_t triangles = 0;
+        if (visited) *visited = 0;
+        while (!stack.empty()) {
+            const CvrVgNode n = nodes[stack.back()];
+            stack.pop_back();
+            if (visited) ++*visited;
+            if (!over(n.center, n.radius, n.error)) continue;
+            const uint32_t count = n.count & ~CVR_VG_GROUP;
+            for (uint32_t i = 0; i < count; ++i) {
+                if (!(n.count & CVR_VG_GROUP)) {
+                    stack.push_back(n.first + i);
+                    continue;
+                }
+                const uint32_t c = result->members[t.member_offset + n.first + i];
+                if (over(clusters[c].finer_center, clusters[c].finer_radius, clusters[c].finer_error)) continue;
+                selected[c] = 1;
+                triangles += clusters[c].index_count / 3;
             }
-            const uint32_t c = result->members[t.member_offset + n.first + i];
-            if (over(clusters[c].finer_center, clusters[c].finer_radius, clusters[c].finer_error)) continue;
-            selected[c] = 1;
-            triangles += clusters[c].index_count / 3;
         }
+        return triangles;
+    } catch (...) {
+        return 0;
     }
-    return triangles;
 }

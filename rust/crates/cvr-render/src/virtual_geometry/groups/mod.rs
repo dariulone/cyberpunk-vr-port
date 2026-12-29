@@ -134,17 +134,23 @@ fn fault(which: u32) -> bool {
 pub static CyberpunkVR_VirtualGeometryGroupAudit: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 #[cfg(feature = "rust-build")]
 static TRUST: Mutex<audit::Trust> = Mutex::new(audit::Trust::Whole);
+#[cfg(feature = "rust-build")]
+static TRUST_STALE: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "rust-build")]
+fn reset_trust() {
+    *TRUST.lock().unwrap_or_else(|e| e.into_inner()) = audit::Trust::Whole;
+    TRUST_STALE.store(0, Relaxed);
+}
 /// Once a frame: what the GPU said of its table. Whether groups are to be made by it.
 ///
 /// # Safety
 /// The groups' own device and queue.
 #[cfg(feature = "rust-build")]
 unsafe fn trust(g: &mut gpu::Gpu, stale: Option<u32>) -> bool {
-    static STALE: AtomicU32 = AtomicU32::new(0);
     let stats = &CyberpunkVR_VirtualGeometryGroupAudit;
     let mut trust = TRUST.lock().unwrap_or_else(|e| e.into_inner());
     let was = *trust;
-    if stale.is_some_and(|n| STALE.swap(n, Relaxed) < n) {
+    if stale.is_some_and(|n| TRUST_STALE.swap(n, Relaxed) < n) {
         trust.stale();
     }
     if let Some(found) = g.answer() {
@@ -433,7 +439,7 @@ impl Item {
         // which part of the world each is in, of those that stay where they are from frame to frame
         let members = &self.members;
         let of = |a: &mut cells::Asking| members.iter().map(|m| match m.slot & (plan::ASKED | plan::FRAMES) {
-            plan::ASKED => a.of(m.slot(), m.generation & !plan::LAST, m.first() as usize, m.count() as usize, || scene::placed_in(m.slot(), m.generation & !plan::LAST)),
+            plan::ASKED => a.of_asked(m.slot(), m.generation & !plan::LAST, m.first() as usize, m.count() as usize, || scene::placed_in(m.slot(), m.generation & !plan::LAST)),
             _ => 0,
         }).collect();
         if let Some((epoch, cells)) = (self.asks.frame == frame).then(|| cells::asking(of)).flatten() {
@@ -489,8 +495,8 @@ struct Thin {
     books: once::Pair,
     held: &'static once::Book,
     own: &'static once::Book,
-    /// The frame's view.
-    seen: &'static Seen,
+    /// Snapshot of the frame's view.
+    seen: Seen,
     /// Indices a chunk has at least to be drawn by its tree.
     least: u32,
     /// Nothing is thinned out in this frame: only what is drawn from a file has a walk.
@@ -509,9 +515,10 @@ impl Thin {
         }
         let (frame, books) = lod::seen_by_groups()?;
         let (held, own) = (once::book(books.held, false)?, once::book(books.own, true)?);
+        let seen = own.seen_for(books.own)?;
         let least = CyberpunkVR_VirtualGeometryGroupTreeLeast.load(Relaxed).saturating_mul(3);
         let exact = once::exact(frame);
-        (!exact || giant::any() && !once::exact_all(frame)).then(|| Thin { frame, books, held, own, seen: own.view(), least, exact })
+        (!exact || giant::any() && !once::exact_all(frame)).then(|| Thin { frame, books, held, own, seen, least, exact })
     }
     /// The walk an instance of a chunk with a tree is drawn by, and whether that may draw it coarser than it is; None: it is
     /// drawn whole, by every pass of the frame. `allowed`: this pass can draw it by one; `facing`: the side of a triangle its
@@ -524,11 +531,11 @@ impl Thin {
         if self.exact && large == 0 {
             return None;
         }
-        let m = Measure::of(t, &transform, self.seen).filter(|_| !late)?;
+        let m = Measure::of(t, &transform, &self.seen).filter(|_| !late)?;
         // (what is drawn from a file is not the chunk, however near it is)
         let coarser = (m.coarser || large != 0) && !exact;
         // (where one of the eyes has all of it in view nothing is left out for being outside)
-        let closely = large != 0 || e.indices / 3 >= CyberpunkVR_VirtualGeometryGroupClosely.load(Relaxed) && (self.seen.how & HIDDEN != 0 || !Measure::inside(t, &transform, m.stretch, self.seen));
+        let closely = large != 0 || e.indices / 3 >= CyberpunkVR_VirtualGeometryGroupClosely.load(Relaxed) && (self.seen.how & HIDDEN != 0 || !Measure::inside(t, &transform, m.stretch, &self.seen));
         if !coarser && !closely {
             once::count(once::O_DIRECT, 1);
             return None;
@@ -545,25 +552,27 @@ impl Thin {
             once::count(once::O_FRAME, u64::from(closely));
             Job { transform, nodes: t.nodes, clusters: t.clusters, members: t.members, pages: t.pages, roots: t.roots, cluster_count: t.cluster_count, cut: 0, whole: e.indices, stretch: m.stretch, flags, vertex: t.vertex, large }
         };
-        let book = if closely { self.own } else { self.held };
+        let (book, serial) = if closely { (self.own, self.books.own) } else { (self.held, self.books.held) };
         scene::reuse(scene::R_TREES, 1);
         let made = || {
             scene::reuse(scene::R_TREES_MADE, 1);
             allowed.then(make)
         };
-        match book.decide(&once::Key { slot, generation, transform }, made) {
+        match book.decide_for(serial, &once::Key { slot, generation, transform }, made) {
             Decision::Whole => None,
             Decision::Cut(n) => {
                 // (what was left out was left out for a pipeline that draws one side of a triangle: this one draws another)
                 if closely && allowed && !one_side && self.seen.how & FACING != 0 {
-                    let of = book.job(n).flags;
-                    let drawn = match facing {
-                        1 => 0,
-                        -1 => JOB_OTHER_SIDE,
-                        _ => JOB_BOTH_SIDES,
-                    };
-                    if of & JOB_BOTH_SIDES == 0 && of & JOB_OTHER_SIDE != drawn {
-                        once::other_way(self.frame, u32::MAX);
+                    if let Some(job) = book.job_for(serial, n) {
+                        let of = job.flags;
+                        let drawn = match facing {
+                            1 => 0,
+                            -1 => JOB_OTHER_SIDE,
+                            _ => JOB_BOTH_SIDES,
+                        };
+                        if of & JOB_BOTH_SIDES == 0 && of & JOB_OTHER_SIDE != drawn {
+                            once::other_way(self.frame, u32::MAX);
+                        }
                     }
                 }
                 Some((n, coarser))
@@ -700,13 +709,27 @@ enum Now {
     /// Its draw shows the pipeline of this key.
     Ask(Key),
 }
+#[derive(Clone, Copy)]
+enum Transforms {
+    Persistent(u64),
+    Frame(*const [u8; 48]),
+}
+impl Transforms {
+    #[inline]
+    unsafe fn get(self, i: u32) -> Option<[u32; 12]> {
+        match self {
+            Self::Persistent(second) => engine::persistent_words_of(second, i),
+            Self::Frame(at) => Some(core::ptr::read_unaligned(at.add(i as usize).cast())),
+        }
+    }
+}
 thread_local! {
     static SPAN: Cell<Option<Box<Span>>> = const { Cell::new(None) };
     static SPARE: Cell<Option<Box<Span>>> = const { Cell::new(None) };
     static NOW: Cell<Now> = const { Cell::new(Now::Nothing) };
     static RECORDING: Cell<bool> = const { Cell::new(false) };
     /// The engine's batch that is about to be drawn: its packet, its instances' transforms, their number.
-    static ENGINES: Cell<Option<(Packet, *const [u8; 48], u32)>> = const { Cell::new(None) };
+    static ENGINES: Cell<Option<(Packet, Transforms, u32)>> = const { Cell::new(None) };
     /// The next index buffer this thread binds is not bound (`FAULT_BINDING`).
     static UNBOUND: Cell<bool> = const { Cell::new(false) };
 }
@@ -762,10 +785,12 @@ pub unsafe fn recorded_twice(stage: u32, packets: &[Packet]) {
             for p in packets {
                 let n = plan::instances(p);
                 let first = plan::first_instance(p) as usize;
-                let at = if plan::persistent(p) { engine::persistent_transforms(p[1], n) } else { Some(engine::frame_instances(manager, first)) };
-                if let Some(at) = at {
-                    as_it_is(&thin, stage, manager, p, at, n);
-                }
+                let at = if plan::persistent(p) {
+                    Transforms::Persistent(p[1])
+                } else {
+                    Transforms::Frame(engine::frame_instances(manager, first))
+                };
+                as_it_is(&thin, stage, manager, p, at, n);
             }
         }
     }
@@ -776,14 +801,14 @@ pub unsafe fn recorded_twice(stage: u32, packets: &[Packet]) {
 ///
 /// # Safety
 /// As `span`; `at`: their transforms.
-unsafe fn as_it_is(thin: &Thin, stage: u32, manager: usize, p: &Packet, at: *const [u8; 48], n: u32) {
+unsafe fn as_it_is(thin: &Thin, stage: u32, manager: usize, p: &Packet, at: Transforms, n: u32) {
     if engine::count(manager, plan::chunk(p)) < thin.least {
         return; // (it has no tree)
     }
     let Some(c) = scene::look(manager, plan::chunk(p), now(), Some((thin.frame, thin.least))) else { return };
     let Some(tree) = c.tree else { return };
     for i in 0..n {
-        let transform = core::ptr::read_unaligned(at.add(i as usize).cast());
+        let Some(transform) = at.get(i) else { continue };
         let late = plan::persistent(p) && engine::persistent_late(p[1], i) && !late_ignored();
         if let Some((_, true)) = thin.decide(c.slot, c.generation, tree, transform, late, 0, false) {
             once::other_way(thin.frame, stage);
@@ -809,7 +834,7 @@ pub unsafe fn singles(stage: u32, packet: *const u64, transforms: *const u8, n: 
         SPAN.set(Some(s));
         thin
     }).flatten() else { return };
-    as_it_is(&thin, stage, engine::element_manager(), &core::ptr::read_unaligned(packet.cast()), transforms.cast(), n);
+    as_it_is(&thin, stage, engine::element_manager(), &core::ptr::read_unaligned(packet.cast()), Transforms::Frame(transforms.cast()), n);
 }
 /// The span this thread records has announced its frame (`lod::ledger::making`).
 pub fn announced() -> bool {
@@ -839,6 +864,7 @@ pub unsafe fn span(stage: u32, packets: &[Packet], mut record: impl FnMut(&[Pack
     }
     scene::counting(if timing() { stage } else { u32::MAX });
     let thin = Thin::now();
+    let span_frame = thin.as_ref().map_or_else(lod::frame, |t| t.frame);
     if packets.len() < least && thin.is_none() {
         lod::ledger::made();
         return record(packets);
@@ -905,12 +931,12 @@ pub unsafe fn span(stage: u32, packets: &[Packet], mut record: impl FnMut(&[Pack
         |p, i, f, facing| {
             let thin = thin.as_ref()?;
             let tree = *trees.borrow().get(f.tree as usize - 1)?;
-            let (at, late) = if plan::persistent(p) {
-                (engine::persistent_transforms(p[1], plan::instances(p))?, engine::persistent_late(p[1], i) && !late_ignored())
+            let (transform, late) = if plan::persistent(p) {
+                (engine::persistent_words_of(p[1], i)?, engine::persistent_late(p[1], i) && !late_ignored())
             } else {
-                (engine::frame_instances(manager, plan::first_instance(p) as usize), false)
+                (core::ptr::read_unaligned(engine::frame_instances(manager, plan::first_instance(p) as usize).add(i as usize).cast()), false)
             };
-            let (cut, _) = thin.decide(f.slot, f.generation, tree, core::ptr::read_unaligned(at.add(i as usize).cast()), late, facing, true)?;
+            let (cut, _) = thin.decide(f.slot, f.generation, tree, transform, late, facing, true)?;
             if !used.last().is_some_and(|l| core::ptr::eq(&**l, tree.0)) {
                 used.push(lod::table::share(tree.0));
             }
@@ -933,9 +959,8 @@ pub unsafe fn span(stage: u32, packets: &[Packet], mut record: impl FnMut(&[Pack
         match Item::new(&s.plan, cuts) {
             Some(mut item) => {
                 item.place(s.plan.instances.iter().map(|&(first, n)| (engine::frame_instances(manager, first as usize), n)));
-                let frame = lod::frame();
-                if stage == ASKED_STAGE && HIDES.load(Acquire) == frame && s.item.is_none() {
-                    item.ask(&s.plan.groups, frame);
+                if stage == ASKED_STAGE && HIDES.load(Acquire) == span_frame && s.item.is_none() {
+                    item.ask(&s.plan.groups, span_frame);
                 }
                 if fault(FAULT_STALE) {
                     item.members.iter_mut().for_each(|m| m.generation ^= 1);
@@ -1002,21 +1027,22 @@ pub unsafe fn span(stage: u32, packets: &[Packet], mut record: impl FnMut(&[Pack
     lod::ledger::made();
     once::counted();
     #[cfg(feature = "rust-build")]
-    if stage == DEPTH_STAGE && s.list != 0 {
-        let frame = lod::frame();
-        if HIDES.load(Acquire) == frame {
-            depth::copy(s.list, frame);
-        }
+    if stage == DEPTH_STAGE && s.list != 0 && HIDES.load(Acquire) == span_frame {
+        depth::copy(s.list, span_frame);
     }
     // before the list can be closed: it goes to the queue with what makes its commands
-    if !s.late.is_empty() {
+    if !s.late.is_empty() && s.list != 0 {
         #[cfg(feature = "rust-build")]
         super::lod::fences::mark(s.list);
-        let items = s.late.drain(..).map(Held::shared);
-        let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
-        let lists = lists.get_or_insert_with(HashMap::new);
-        lists.entry(s.list).or_default().extend(items);
-        ANY.store(lists.len(), Release);
+        let items: Vec<Arc<Item>> = s.late.drain(..).map(Held::shared).filter(|i| !i.members.is_empty()).collect();
+        if !items.is_empty() {
+            let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            let lists = lists.get_or_insert_with(HashMap::new);
+            lists.entry(s.list).or_default().extend(items);
+            ANY.store(lists.len(), Release);
+        }
+    } else {
+        s.late.clear();
     }
     #[cfg(feature = "rust-build")]
     if let Some((item, refused)) = proved {
@@ -1051,13 +1077,18 @@ unsafe fn prove(s: Box<Span>, stage: u32, now: u32, item: Option<Arc<Item>>, bac
             let behind = last.map(|at| span.plan.taken[at..].to_vec());
             span.drawn.fill(false);
             span.next = 0;
+            span.thin = None;
+            span.late.clear();
             span.item = item.clone();
             SPAN.set(Some(span));
             RECORDING.set(true);
             record(&heads[..if behind.is_some() { own } else { heads.len() }]);
             RECORDING.set(false);
             NOW.set(Now::Nothing);
-            let drew = SPAN.take();
+            let mut drew = SPAN.take();
+            if let Some(d) = drew.as_mut() {
+                d.late.clear();
+            }
             if let Some(behind) = behind {
                 UNBOUND.set(true);
                 record(&behind);
@@ -1075,6 +1106,25 @@ unsafe fn prove(s: Box<Span>, stage: u32, now: u32, item: Option<Arc<Item>>, bac
     s.unwrap_or_default()
 }
 
+/// Advances the group cursor when a skinned batch skips over a group head packet.
+///
+/// # Safety
+/// `packet` points to a readable engine `Packet`.
+pub unsafe fn flush_mixed(packet: *const u64) {
+    if !RECORDING.get() || packet.is_null() {
+        return;
+    }
+    let p: Packet = core::ptr::read_unaligned(packet.cast());
+    if let Some(mut s) = SPAN.take() {
+        if s.item.is_some() {
+            if let Some(rel) = s.plan.groups[s.next..].iter().position(|g| g.head == p) {
+                s.next += rel + 1;
+            }
+        }
+        SPAN.set(Some(s));
+    }
+}
+
 /// sub_1434EC880, while `recording`: the engine draws what it collected of `packet`.
 ///
 /// # Safety
@@ -1084,9 +1134,8 @@ pub unsafe fn flush(packet: *const u64, batch: engine::Batch, draw: impl FnOnce(
     let (transforms, collected) = batch.plain();
     let p: Packet = core::ptr::read_unaligned(packet.cast());
     if let Some(mut s) = SPAN.take() {
-        if s.item.is_some() && s.plan.groups.get(s.next).is_some_and(|g| g.head == p) {
-            let i = s.next;
-            s.next += 1;
+        if let Some(i) = s.item.is_some().then(|| s.plan.groups[s.next..].iter().position(|g| g.head == p).map(|rel| s.next + rel)).flatten() {
+            s.next = i + 1;
             // (with another packet's instances among them it is more than the group's first draw: the engine's)
             what = if collected == plan::instances(&p) { Now::Group(i) } else { Now::Nothing };
             if let Some(engine) = use_buffers() {
@@ -1115,8 +1164,12 @@ pub unsafe fn flush(packet: *const u64, batch: engine::Batch, draw: impl FnOnce(
         let thinned = s.thin.is_some() && collected != 0;
         SPAN.set(Some(s));
         if thinned {
-            let at = if plan::persistent(&p) { engine::persistent_transforms(p[1], collected) } else { Some(transforms.cast_const()) };
-            ENGINES.set(at.map(|at| (p, at, collected)));
+            let at = if plan::persistent(&p) {
+                Transforms::Persistent(p[1])
+            } else {
+                Transforms::Frame(transforms.cast_const())
+            };
+            ENGINES.set(Some((p, at, collected)));
         }
     }
     NOW.set(what);
@@ -1140,7 +1193,7 @@ pub unsafe fn late(list: usize, args: &[u32; 5], facing: i32, motion: Motion) ->
     Some((signature, COMMANDS.load(Relaxed), u64::from(first) * u64::from(gpu::COMMAND_BYTES) + u64::from(gpu::LATE_AT), n))
 }
 #[allow(clippy::too_many_arguments)]
-unsafe fn in_place(s: &mut Span, list: usize, p: &Packet, at: *const [u8; 48], n: u32, args: &[u32; 5], facing: i32, motion: Motion) -> Option<(u32, u32)> {
+unsafe fn in_place(s: &mut Span, list: usize, p: &Packet, at: Transforms, n: u32, args: &[u32; 5], facing: i32, motion: Motion) -> Option<(u32, u32)> {
     /// Commands a span takes room for at a time.
     const ROOM: u32 = 128;
     let thin = s.thin?;
@@ -1155,7 +1208,7 @@ unsafe fn in_place(s: &mut Span, list: usize, p: &Packet, at: *const [u8; 48], n
     let mut members: Vec<Member> = Vec::new();
     let (mut cuts, mut coarser) = (Vec::new(), false);
     for i in 0..n {
-        let transform = core::ptr::read_unaligned(at.add(i as usize).cast());
+        let Some(transform) = at.get(i) else { return None };
         let late = plan::persistent(p) && engine::persistent_late(p[1], i) && !late_ignored();
         let by = thin.decide(c.slot, c.generation, tree, transform, late, facing, allowed);
         coarser |= by.is_some_and(|b| b.1);
@@ -1178,17 +1231,24 @@ unsafe fn in_place(s: &mut Span, list: usize, p: &Packet, at: *const [u8; 48], n
     if !allowed {
         return refused(&thin, s);
     }
+    let held = members.iter().take_while(|m| scene::hold(m.slot(), m.generation)).count();
+    if held != members.len() {
+        members[..held].iter().for_each(|m| scene::release(m.slot()));
+        return refused(&thin, s);
+    }
     let more = members.len() as u32;
     let room = matches!(s.late.last(), Some(Held::Open(i)) if i.members.len() as u32 + more <= i.commands.1);
     if !room {
         match Item::late(more.max(ROOM)) {
             Some(item) => s.late.push(Held::Open(item)),
-            None => return refused(&thin, s),
+            None => {
+                members.iter().for_each(|m| scene::release(m.slot()));
+                return refused(&thin, s);
+            }
         }
     }
-    let held = members.iter().take_while(|m| scene::hold(m.slot(), m.generation)).count();
-    let Some(Held::Open(item)) = s.late.last_mut().filter(|_| held == members.len()) else {
-        members[..held].iter().for_each(|m| scene::release(m.slot()));
+    let Some(Held::Open(item)) = s.late.last_mut() else {
+        members.iter().for_each(|m| scene::release(m.slot()));
         return refused(&thin, s);
     };
     s.list = list;
@@ -1426,12 +1486,21 @@ pub fn present(mode: u32) {
     let alive = device.is_some_and(|d| unsafe { d.GetDeviceRemovedReason() }.is_ok());
     let mut trusted = true;
     if let Some(g) = guard.as_mut() {
-        // SAFETY: its own objects.
-        unsafe { g.tell() };
+        let same_device = alive && g.device.as_raw() == raw;
+        if same_device && !g.preparing() {
+            // SAFETY: its own objects.
+            unsafe { g.tell() };
+        }
         // SAFETY: as above.
         let (draws, totals) = unsafe { g.harvest() };
         // SAFETY: as above.
-        trusted = !alive || g.device.as_raw() != raw || unsafe { trust(g, totals.map(|t| t[1])) };
+        trusted = if !same_device {
+            true
+        } else if g.preparing() {
+            *TRUST.lock().unwrap_or_else(|e| e.into_inner()) == audit::Trust::Whole
+        } else {
+            unsafe { trust(g, totals.map(|t| t[1])) }
+        };
         add(S_OVER, draws);
         for (to, n) in CyberpunkVR_VirtualGeometryGroupStats[S_GPU..S_NOW].iter().zip(totals.iter().flatten()) {
             to.store(u64::from(*n), Relaxed);
@@ -1439,7 +1508,7 @@ pub fn present(mode: u32) {
         for (to, n) in CyberpunkVR_VirtualGeometryGroupCuts.iter().zip(totals.iter().flatten().skip(gpu::CUTS_AT)) {
             to.store(u64::from(*n), Relaxed);
         }
-        if CyberpunkVR_VirtualGeometryGroupTrees.load(Relaxed) & HIDDEN << 1 != 0 && wanted && alive && g.device.as_raw() == raw {
+        if CyberpunkVR_VirtualGeometryGroupTrees.load(Relaxed) & HIDDEN << 1 != 0 && wanted && same_device && !g.preparing() {
             // SAFETY: as above.
             unsafe { g.follow() };
         }
@@ -1454,15 +1523,16 @@ pub fn present(mode: u32) {
             put_count(N_DRAWN, c[1].into());
             put_count(N_DRAWN_BYTES, u64::from(c[2]) | u64::from(c[3]) << 32);
         }
-        if g.device.as_raw() != raw || !alive {
+        if !same_device {
             ON.store(false, SeqCst);
             // lists of the other device may still name it
             // SAFETY: as above.
             static ASKED: AtomicU64 = AtomicU64::new(0);
-            if ANY.load(Acquire) == 0 && unsafe { g.over(&ASKED) } {
+            if !g.preparing() && ANY.load(Acquire) == 0 && unsafe { g.over(&ASKED) } {
                 ASKED.store(0, Relaxed);
                 scene::forget();
                 depth::forget();
+                reset_trust();
                 *READY.write().unwrap_or_else(|e| e.into_inner()) = None;
                 *guard = None;
             }
@@ -1480,6 +1550,7 @@ pub fn present(mode: u32) {
                 INSTANCE_DATA.store(g.instance_data, SeqCst);
                 LATE.store(g.late.as_raw() as usize, SeqCst);
                 scene::forget();
+                reset_trust();
                 cvr_host::log!("[virtual-geometry] mode 7: ready; the engine's own bookkeeping of buffers {}\n", if use_buffers().is_some() { "found" } else { "NOT FOUND: no groups" });
             }
             None => {
@@ -1488,7 +1559,7 @@ pub fn present(mode: u32) {
             }
         }
     }
-    if let Some(g) = guard.as_mut().filter(|_| alive) {
+    if let Some(g) = guard.as_mut().filter(|g| alive && g.device.as_raw() == raw && !g.preparing()) {
         // SAFETY: a live device's.
         unsafe {
             depth::present(g, false);
@@ -1510,8 +1581,12 @@ pub fn present(mode: u32) {
                     ASKED.store(0, Relaxed);
                     scene::uproot();
                 }
+                let has_tree_lists = || {
+                    let lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+                    lists.as_ref().is_some_and(|m| m.values().flatten().any(|i| !i.cuts.numbers.is_empty() || !i.cuts.trees.is_empty()))
+                };
                 // SAFETY: as above.
-                let through = waited >= SETTLED && (ASKED.load(Relaxed) != 0 || ANY.load(Acquire) == 0) && unsafe { g.over(&ASKED) };
+                let through = !g.preparing() && waited >= SETTLED && (ASKED.load(Relaxed) != 0 || !has_tree_lists()) && unsafe { g.over(&ASKED) };
                 if through {
                     OTHER.store(0, Relaxed);
                     // SAFETY: as above.
@@ -1535,10 +1610,11 @@ pub fn present(mode: u32) {
         if now % 256 == 0 {
             scene::collect(now, UNSEEN);
         }
-    } else if guard.is_some() && IDLE.fetch_add(1, Relaxed) > KEPT && ANY.load(Acquire) == 0 {
+    } else if guard.as_ref().is_some_and(|g| !g.preparing()) && IDLE.fetch_add(1, Relaxed) > KEPT && ANY.load(Acquire) == 0 {
         // SAFETY: its own objects.
         if guard.as_mut().is_some_and(|g| unsafe { depth::present(g, true) && g.over(&IDLE_ASKED) }) {
             scene::forget();
+            reset_trust();
             *guard = None;
         }
     }
@@ -1567,8 +1643,8 @@ pub mod tests {
         // (this view's depth does not fall with the distance: nothing is hidden by it)
         let want = CyberpunkVR_VirtualGeometryGroupTrees.load(Relaxed) >> 1 & (IN_VIEW | FACING | ERRORS);
         assert_eq!(want, IN_VIEW | FACING | ERRORS);
-        assert_eq!(once::book(books.own, true).unwrap().view().how, want, "the frame's own walks leave out what neither eye sees");
-        assert_eq!(once::book(books.held, false).unwrap().view().how, ERRORS, "those that are kept over frames must not");
+        assert_eq!(once::book(books.own, true).unwrap().seen().how, want, "the frame's own walks leave out what neither eye sees");
+        assert_eq!(once::book(books.held, false).unwrap().seen().how, ERRORS, "those that are kept over frames must not");
     }
 
     #[test]

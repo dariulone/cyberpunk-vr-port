@@ -573,6 +573,7 @@ pub unsafe extern "C" fn cvr_make_live_controls_ui_state(state: *mut LiveControl
     st.bpCorpseDismember = lc!(bpCorpseDismember);
     st.bpFinisherResistance = lc!(bpFinisherResistance);
     st.bpDropKatana = lc!(bpDropKatana);
+    st.bpTriggerDeploy = lc!(bpTriggerDeploy);
     st.xrSmartLinkEyes = lc!(xrSmartLinkEyes);
     st.xrBikeBarLockDeg = lc!(xrBikeBarLockDeg);
     st.xrBikeBodyLean = lc!(xrBikeBodyLean);
@@ -1210,6 +1211,7 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     o.i(c"bp_corpse_dismember=%d\n", b(st.bpCorpseDismember != 0));
     o.i(c"bp_finisher_resistance=%d\n", b(st.bpFinisherResistance != 0));
     o.i(c"bp_drop_katana=%d\n", b(st.bpDropKatana != 0));
+    o.i(c"bp_trigger_deploy=%d\n", b(st.bpTriggerDeploy != 0));
     o.i(c"xr_smart_link_eyes=%d\n", b(st.xrSmartLinkEyes != 0));
     o.f(
         c"xr_wheel_radius2=%.3f\n",
@@ -1765,6 +1767,7 @@ pub unsafe extern "C" fn SetLiveControlsUiState(
     lc_set!(bpCorpseDismember, b(st.bpCorpseDismember != 0));
     lc_set!(bpFinisherResistance, b(st.bpFinisherResistance != 0));
     lc_set!(bpDropKatana, b(st.bpDropKatana != 0));
+    lc_set!(bpTriggerDeploy, b(st.bpTriggerDeploy != 0));
     lc_set!(xrSmartLinkEyes, b(st.xrSmartLinkEyes != 0));
     lc_set!(xrWheelHorn, b(st.xrWheelHorn != 0));
     lc_set!(xrVehicleGunTrigger, b(st.xrVehicleGunTrigger != 0));

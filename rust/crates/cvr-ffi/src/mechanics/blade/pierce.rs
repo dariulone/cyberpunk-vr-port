@@ -1953,7 +1953,7 @@ pub fn tick(dt: f32) {
     let now = crate::mechanics::melee::real_time();
 
     // Context-exit hardening: only pay RTTI `IsDead`/`in_menu` checks when active/lodged state exists OR menu is open!
-    let in_vehicle = crate::mechanics::belt::shared(31) > 0.5;
+    let in_vehicle = crate::mechanics::belt::shared(31) > 0.5 || crate::mechanics::vrik::remote_vehicle_control();
     let in_menu = crate::mechanics::menu_main::is_open()
         || (has_active_state && crate::mechanics::boards::in_menu_cached(&player) == Ok(Some(true)));
     let player_dead = has_active_state && r::b(&player, "IsDead", &[]);

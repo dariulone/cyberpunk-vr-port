@@ -430,6 +430,7 @@ extern "C" {
     fn cvr_vrmenu_captures_buttons() -> bool;
     /// Mounted in a vehicle (cvr-render vrcore_exports): a hand on the wheel, RB the radio's.
     static g_isInVehicle: bool;
+    static g_isRemoteControllingVehicle: bool;
     /// The scanner gesture's switch and its ear zone (cvr-render input_exports.rs).
     static CyberpunkVR_ScannerGesture: i32;
     static CyberpunkVR_ScannerEarX: f32;
@@ -728,7 +729,8 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
                 // L3 + R3 (the overlay) and PSVR2's Triangle + R3 are their own chords
                 && !other_stick
                 && !chord.triangle_shift
-                && !core::ptr::read_volatile(&raw const g_isInVehicle);
+                && !core::ptr::read_volatile(&raw const g_isInVehicle)
+                && !core::ptr::read_volatile(&raw const g_isRemoteControllingVehicle);
             let mut gadget = GADGET.lock().unwrap_or_else(|p| p.into_inner());
             let g = gadget.step(weapon_stick, weapon_grip, allowed, tick);
             if g.claimed {

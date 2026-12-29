@@ -1,6 +1,8 @@
 // Tests of the LOD chain builder (vg_lod_chain.cpp) on meshes in the engine's own layout.
 #include "vg_lod_chain.h"
 
+extern "C" int cvr_vgg_unpack(const uint8_t* packed, uint64_t bytes, uint32_t* page);
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -240,6 +242,21 @@ void bad_input() {
     CHECK(status([](Mesh& m) { m.chunks[0].elements[0] = 1; }) == 3, "another position format");
     CHECK(status([](Mesh& m) { m.chunks[0].quant_scale[1] = INFINITY; }) == 3, "positions that are not numbers");
     CHECK(status([](Mesh& m) { m.chunks[0].wanted = 0; }) == 0, "a chunk nobody asked for");
+}
+
+// Every triangle is a point: the simplifier leaves none of them.
+void triangles_without_an_area() {
+    std::vector<Point> points;
+    std::vector<uint16_t> indices;
+    for (int t = 0; t < 32; ++t)
+        for (int k = 0; k < 3; ++k) {
+            indices.push_back(uint16_t(points.size()));
+            points.push_back({0, t * 0.1f, 1});
+        }
+    Mesh m;
+    m.add(points, indices);
+    const Built b(m);
+    CHECK(b.r.chains[0].status == 2 && b.r.chains[0].level_count == 0, "nothing to gain where nothing has an area");
 }
 
 void joints_hold_their_vertices() {
@@ -540,6 +557,114 @@ void a_closer_look_at_what_was_sampled() {
     CHECK(one_way(plate, with, flat, 19) > 0.299 && one_way(plate, flat, with, 19) < 1e-6, "a peak between the middles is found from the side it is on");
 }
 
+// Regression tests for the 0.3.3 crash dump (empty Surface after SimplifyPrune / degenerate chunks),
+// extreme/subnormal quantization scales, multi-stride skinning sets, lod_errors ULP stagnation, and cvr_vgg_unpack bounds.
+void regression_degenerate_extreme_and_skin_strides() {
+    // 1. All-degenerate chunk with 36 triangles and non-zero vertex extent (reproduces Surface::triangle2 null deref).
+    {
+        std::vector<Point> points(40);
+        for (size_t i = 0; i < points.size(); ++i) points[i] = {float(i) * 0.1f, 0.0f, 0.0f};
+        std::vector<uint16_t> indices;
+        for (uint16_t i = 0; i < 36; ++i) {
+            indices.push_back(i);
+            indices.push_back(uint16_t(i + 1));
+            indices.push_back(uint16_t(i + 2));  // collinear => zero-area triangles
+        }
+        Mesh m;
+        m.add(points, indices);
+        const Built b(m);
+        CHECK(b.r.chains[0].status == 2 && b.r.chains[0].level_count == 0, "all-degenerate chunk returns cleanly with status 2");
+    }
+    // 2. Chunk with tiny triangles pruned completely by SimplifyPrune while having non-zero extent.
+    {
+        std::vector<Point> points;
+        std::vector<uint16_t> indices;
+        for (uint16_t i = 0; i < 30; ++i) {
+            const float x = float(i) * 0.2f;
+            const auto base = uint16_t(points.size());
+            points.push_back({x, 0.0f, 0.0f});
+            points.push_back({x + 0.0005f, 0.0f, 0.0f});
+            points.push_back({x, 0.0005f, 0.0f});
+            indices.insert(indices.end(), {base, uint16_t(base + 1), uint16_t(base + 2)});
+        }
+        Mesh m;
+        m.add(points, indices);
+        const Built b(m);
+        CHECK(b.r.chains[0].status == 1 || b.r.chains[0].status == 2, "tiny disjoint triangles never crash when SimplifyPrune returns 0");
+    }
+    // 3. Subnormal and extreme quantization scales terminate cleanly without infinite loop or NaN sort crash.
+    {
+        std::vector<Point> points;
+        std::vector<uint16_t> indices;
+        grid(8, -1, [](float x, float y) { return 0.1f * x * y; }, points, indices);
+        Mesh tiny;
+        CvrVgLodChunk& ct = tiny.add(points, indices);
+        for (int a = 0; a < 4; ++a) ct.quant_scale[a] = 1e-42f;
+        const Built bt(tiny);
+        CHECK(bt.r.chains[0].status == 2 || bt.r.chains[0].status == 3, "subnormal extent does not infinite-loop");
+
+        Mesh huge;
+        CvrVgLodChunk& ch = huge.add(points, indices);
+        for (int a = 0; a < 4; ++a) ch.quant_scale[a] = 1e38f;
+        const Built bh(huge);
+        CHECK(bh.r.chains[0].status == 3, "extreme 1e38 positions are rejected cleanly");
+    }
+    // 4. Two skinning sets in different streams with DIFFERENT strides (stream 1 = 8B, stream 2 = 16B).
+    {
+        std::vector<Point> points;
+        std::vector<uint16_t> indices;
+        grid(8, -1, [](float x, float y) { return 0.05f * x * y; }, points, indices);
+        std::vector<std::array<uint8_t, 8>> skin0(points.size(), {2, 0, 0, 0, 128, 0, 0, 0});
+        std::vector<std::array<uint8_t, 16>> skin1(points.size(), {0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 127, 0, 0, 0});
+        Mesh m;
+        CvrVgLodChunk& c = m.add(points, indices, skin0);
+        c.stream_offset[2] = uint32_t(m.bytes.size());
+        c.stream_stride[2] = 16;
+        m.append(skin1.data(), skin1.size() * 16);
+        // Set 1: pad 8 bytes (element packing 13 at stream 2), then indices(25,7,1,2,0) and weights(26,8,1,2,0)
+        const uint8_t extra[15] = {13, 0, 0, 2, 0, 25, 7, 1, 2, 0, 26, 8, 1, 2, 0};
+        std::memcpy(c.elements + 15, extra, 15);
+        const Built b(m);
+        CHECK(b.r.chains[0].joint_count == 2, "both skin sets with distinct strides are decoded accurately");
+        if (b.r.chains[0].joint_count == 2) {
+            const uint16_t j0 = b.r.joints[b.r.chains[0].joint_offset].joint;
+            const uint16_t j1 = b.r.joints[b.r.chains[0].joint_offset + 1].joint;
+            CHECK((j0 == 2 && j1 == 5) || (j0 == 5 && j1 == 2), "exact joints 2 and 5 from different-stride sets");
+        }
+    }
+    // 5. cvr_vg_lod_errors terminates cleanly under float32 ULP stagnation (large offset + tiny radius).
+    {
+        const std::vector<Point> tri0 = {{0, 0, 0}, {0.01f, 0, 0}, {0, 0.01f, 0}};
+        const std::vector<Point> tri1 = {{0, 0, 0.002f}, {0.01f, 0, 0.002f}, {0, 0.01f, 0.002f}};
+        Mesh m;
+        CvrVgLodChunk& c0 = m.add(tri0, {0, 1, 2});
+        c0.lod_mask = 1;
+        c0.quant_offset[0] = 1e6f;
+        c0.quant_scale[0] = c0.quant_scale[1] = c0.quant_scale[2] = 1.0f;
+        CvrVgLodChunk& c1 = m.add(tri1, {0, 1, 2});
+        c1.lod_mask = 2;
+        c1.quant_offset[0] = 1e6f;
+        c1.quant_scale[0] = c1.quant_scale[1] = c1.quant_scale[2] = 1.0f;
+        float e[8] = {};
+        CHECK(cvr_vg_lod_errors(m.bytes.data(), m.bytes.size(), m.chunks.data(), uint32_t(m.chunks.size()), e) == 0, "lod_errors terminates under ULP stagnation");
+        CHECK(std::isfinite(e[1]) && e[1] >= 0.0f, "lod_errors returns finite non-negative error");
+    }
+    // 6. cvr_vgg_unpack rejects null/empty/malformed inputs safely.
+    {
+        std::vector<uint32_t> page(16384, 0);
+        uint8_t bad[32] = {};
+        CHECK(cvr_vgg_unpack(nullptr, 16, page.data()) == 0, "vgg_unpack rejects null input");
+        CHECK(cvr_vgg_unpack(bad, 16, nullptr) == 0, "vgg_unpack rejects null output");
+        CHECK(cvr_vgg_unpack(bad, 2, page.data()) == 0, "vgg_unpack rejects truncated header");
+        // Malformed cluster with vcount = 200 (> 64) and n = 200 (> 124)
+        bad[0] = 1;  // 1 cluster
+        bad[1] = 0;
+        bad[2] = 200;  // vcount > 64
+        bad[3] = 200;  // n > 124
+        CHECK(cvr_vgg_unpack(bad, sizeof(bad), page.data()) == 0, "vgg_unpack rejects out-of-range cluster counts");
+    }
+}
+
 int main() {
     the_engines_levels_say_what_they_lost();
     levels_shrink_and_keep_their_error();
@@ -549,10 +674,12 @@ int main() {
     two_sided_halves();
     replaced_lists();
     bad_input();
+    triangles_without_an_area();
     joints_hold_their_vertices();
     garments_are_held_where_they_are_pushed();
     garments_count_what_pushes_them();
     joints_keep_a_bend();
+    regression_degenerate_extreme_and_skin_strides();
     std::printf(failures ? "%d failures\n" : "all LOD chain tests passed\n", failures);
     return failures != 0;
 }

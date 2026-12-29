@@ -91,6 +91,8 @@ extern "C" {
     pub static mut g_headingPitchC: f32;
     pub static mut g_headingValid: u32;
     pub static mut g_isInVehicle: bool;
+    pub static mut g_isRemoteControllingVehicle: bool;
+    pub static mut g_isRemoteVehicleCameraTpp: bool;
 
     // ---- probes the natives read
     pub static mut g_VRBodyBone: [[f32; 3]; 11];

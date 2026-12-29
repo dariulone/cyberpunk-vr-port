@@ -325,17 +325,14 @@ fn diagnostics() -> bool {
     unsafe { CyberpunkVR_RuntimeDiagnostics != 0 }
 }
 
-/// XrDiagNowUs (QPC in microseconds, the multiplication wrapping as MSVC's does), or the tests' counter (1 MHz).
+/// XrDiagNowUs (overflow-free QPC microseconds), or the tests' counter (1 MHz).
 pub fn now_us() -> u64 {
     // SAFETY: a function pointer the tests set before a trace and clear after it.
     if let Some(clock) = unsafe { g_VRIKClockQpc } {
         return unsafe { clock() } as u64;
     }
     let (t, f) = super::env::qpc();
-    if f == 0 {
-        return 0;
-    }
-    (t.wrapping_mul(1_000_000) / f) as u64
+    cvr_host::qpc_to_us(t, f)
 }
 
 fn rd<T: Copy>(address: usize, offset: usize) -> Option<T> {

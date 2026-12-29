@@ -225,7 +225,7 @@ pub extern "C" fn cvr_ensure_live_control_file_exists() {
     // Who owns the XR frame loop: -1 auto (the submit thread on SteamVR, the inline pump on Virtual Desktop), 0 force
     // inline, 1 force the thread.
     w(c"xr_threaded_submit=-1\n");
-    w(c"xr_stage_replay=0\nxr_submit_chain=1\nxr_defer_present=0\nxr_gt_skip_render_queue=0\nxr_submit_chain_rev=4\nxr_streaming_placed=2\n");
+    w(c"xr_stage_replay=0\nxr_submit_chain=1\nxr_defer_present=0\nxr_gt_skip_render_queue=0\nxr_submit_chain_rev=5\nxr_streaming_placed=2\n");
     w(c"xr_force_fov=0\n");
     // The game pinned to the 3D V-Cache die at Load (cvr-ffi vcache_affinity.rs); 0 leaves the affinity alone.
     w(c"xr_vcache_affinity=1\n");
@@ -263,8 +263,8 @@ pub extern "C" fn cvr_ensure_live_control_file_exists() {
     w(c"xr_dlss_preset=0\n");
     // the engine's adaptive VRS luminance cutoff (engine_vrs.rs); 0 off (every tile 1x1)
     w(c"xr_vrs_adaptive_cutoff=0\n");
-    // virtual geometry (virtual_geometry/lod/settings.rs): 0 off, 1 on
-    w(c"xr_virtual_geometry=1\n");
+    // virtual geometry (virtual_geometry/lod/settings.rs): 0 off (default), 1 on
+    w(c"xr_virtual_geometry=0\n");
     (r.write_default_subsystems)(file.as_ptr());
     let mut w = |text: &core::ffi::CStr| file.puts(text);
     w(c"xr_mono_cascades=1\n");

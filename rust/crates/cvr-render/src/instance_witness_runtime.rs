@@ -11,6 +11,8 @@
 //! XSAVE mask, mode and readiness defined here. The unit tests below check the thread inventory and a suspended
 //! thread's context.
 
+use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock, HeapUnlock};
+
 /// The process's other threads' ids, sorted (`ids` bounds their number); None when the snapshot fails, is cut short
 /// or there are more threads than `ids` holds.
 pub fn thread_inventory(ids: &mut [u32], process: u32, current: u32) -> Option<usize> {
@@ -76,6 +78,23 @@ pub fn thread_inventory(ids: &mut [u32], process: u32, current: u32) -> Option<u
     ids[..count].sort_unstable();
     Some(count)
 }
+/// The process heap's lock, held until dropped. Taken before other threads are suspended, so that none is suspended
+/// while holding it: Wine's CreateToolhelp32Snapshot allocates from this heap (Windows' does not) and would wait forever.
+pub struct HeapHeld(bool);
+impl HeapHeld {
+    pub fn take() -> Self {
+        // SAFETY: plain Win32 calls on the process heap.
+        HeapHeld(unsafe { HeapLock(GetProcessHeap()) } != 0)
+    }
+}
+impl Drop for HeapHeld {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: as above; locked by this thread in `take`.
+            unsafe { HeapUnlock(GetProcessHeap()) };
+        }
+    }
+}
 /// A thread context at the alignment GetThreadContext requires: C++'s CONTEXT declares DECLSPEC_ALIGN(16),
 /// windows-sys' does not, and at an 8-byte address the call fails with ERROR_NOACCESS.
 #[repr(C, align(16))]
@@ -97,7 +116,7 @@ pub unsafe fn thread_instruction(handle: *mut core::ffi::c_void) -> Option<usize
 #[cfg(any(feature = "rust-build", feature = "probe-exports"))]
 #[allow(non_upper_case_globals)]
 mod abi {
-    use super::{thread_inventory, thread_instruction};
+    use super::{thread_inventory, thread_instruction, HeapHeld};
     use crate::instance_witness::{body, call_patch, patch_boundary, ALLOCATOR_BYTES, ALLOCATOR_RVA, ORIGINAL_SITE, SITE_RVA};
     use crate::upload_reservation_runtime::{allocate_relay, cpu_xstate, relay_code, Xstate};
     use core::ffi::c_void;
@@ -286,10 +305,11 @@ mod abi {
     /// The suspended threads (their storage taken before any suspension: nothing allocates while they are held).
     struct Frozen {
         threads: Vec<Thread>,
+        _heap: HeapHeld,
     }
     impl Frozen {
         fn new() -> Self {
-            Frozen { threads: Vec::with_capacity(MAX_THREADS) }
+            Frozen { threads: Vec::with_capacity(MAX_THREADS), _heap: HeapHeld::take() }
         }
         fn freeze(&mut self, site: usize) -> bool {
             // SAFETY: plain Win32 calls.
@@ -561,6 +581,80 @@ mod tests {
         assert_eq!(thread_inventory(&mut ids, u32::MAX - 3, current), Some(0));
         stop.send(()).unwrap();
         worker.join().unwrap();
+    }
+    /// The inventory runs while other threads are suspended (Frozen::freeze), one of them possibly inside the
+    /// allocator: with the heap held it must not wait for a lock that thread holds.
+    #[test]
+    fn inventory_while_an_allocating_thread_is_suspended() {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+        let stop = Arc::new(AtomicBool::new(false));
+        let rounds = Arc::new(AtomicU32::new(0));
+        // Large blocks: the heap maps and unmaps memory for them while holding its lock.
+        let stop_w = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop_w.load(Relaxed) {
+                n = n.wrapping_add(1);
+                std::hint::black_box(vec![0u8; (1 << 20) + (n % 64) * 4096]);
+            }
+        });
+        let handle = worker.as_raw_handle() as usize;
+        let stop_t = Arc::clone(&stop);
+        let rounds_t = Arc::clone(&rounds);
+        let (done, finished) = std::sync::mpsc::channel();
+        let tester = std::thread::spawn(move || {
+            // SAFETY: plain Win32 calls; the worker's live handle, resumed after every inventory.
+            let (process, current) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+            let mut ids = [0u32; 4096];
+            let started = Instant::now();
+            for r in 0..3000u32 {
+                if stop_t.load(Relaxed) || (r >= 200 && started.elapsed() >= Duration::from_secs(12)) {
+                    break;
+                }
+                let _heap = HeapHeld::take();
+                unsafe { assert_ne!(SuspendThread(handle as _), u32::MAX) };
+                let ok = thread_inventory(&mut ids, process, current).is_some();
+                unsafe { assert_ne!(ResumeThread(handle as _), u32::MAX) };
+                assert!(ok);
+                rounds_t.store(r + 1, Relaxed);
+            }
+            let _ = done.send(());
+        });
+        // Progress-based deadlock watchdog: a real deadlock stalls progress completely, while full-OS
+        // Toolhelp32 snapshots on Windows simply take longer per round than under Wine.
+        let mut last = 0u32;
+        let mut stalled_since = Instant::now();
+        let mut deadlocked = false;
+        loop {
+            match finished.recv_timeout(Duration::from_millis(250)) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let cur = rounds.load(Relaxed);
+                    if cur != last {
+                        last = cur;
+                        stalled_since = Instant::now();
+                    } else if stalled_since.elapsed() >= Duration::from_secs(10) {
+                        deadlocked = true;
+                        break;
+                    }
+                }
+            }
+        }
+        stop.store(true, Relaxed);
+        if deadlocked {
+            // Resumed first: reporting the failure allocates too.
+            // SAFETY: the worker's live handle (worker is still alive until after this).
+            unsafe { ResumeThread(handle as _) };
+            panic!("deadlock: the inventory waited for a lock the suspended thread holds (after {last} rounds)");
+        }
+        tester.join().unwrap();
+        worker.join().unwrap();
+        assert!(rounds.load(Relaxed) >= 200);
     }
     #[test]
     fn context() {

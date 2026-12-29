@@ -88,6 +88,7 @@ const BLOCK: u32 = 64;
 const FREE: u64 = 0;
 const WRITING: u64 = 1;
 const THERE: u64 = 2;
+const LEARNING: u64 = 3;
 /// A key in a frame.
 struct Class {
     /// The frame, and below it (2 bits) FREE, WRITING, THERE.
@@ -143,7 +144,7 @@ fn hash(key: &[u64; KEY]) -> u64 {
 }
 enum Offer {
     /// The engine makes its packets; what they are is written down for this class (`Table::learn`).
-    Lead(usize),
+    Lead(usize, u64),
     /// Nothing is made for it now.
     Held(usize),
     Engine,
@@ -168,6 +169,10 @@ impl Table {
             let mut state = c.state.load(Acquire);
             if state >> 2 < frame && state & 3 != WRITING && c.state.compare_exchange(state, frame << 2 | WRITING, Acquire, Relaxed).is_ok() {
                 let number = chunk();
+                if number == 0 {
+                    c.state.store(FREE, Release);
+                    return Offer::Engine;
+                }
                 c.key.iter().zip(call.key).for_each(|(to, w)| to.store(w, Relaxed));
                 c.who.store(call.second & WHO, Relaxed);
                 c.chunk.store(number, Relaxed);
@@ -183,8 +188,8 @@ impl Table {
                         Err(now) => last = now,
                     }
                 }
-                c.state.store(frame << 2 | THERE, Release);
-                return Offer::Lead(at);
+                c.state.store(frame << 2 | LEARNING, Release);
+                return Offer::Lead(at, frame);
             }
             // (whoever writes it asks for a chunk's number and nothing else)
             let mut turns = 0u32;
@@ -193,6 +198,9 @@ impl Table {
                 turns += 1;
                 if turns < 2000 { core::hint::spin_loop() } else { std::thread::yield_now() }
                 state = c.state.load(Acquire);
+            }
+            if state == frame << 2 | LEARNING && c.key.iter().zip(call.key).all(|(k, w)| k.load(Relaxed) == w) {
+                return Offer::Engine;
             }
             if state != frame << 2 | THERE || !c.key.iter().zip(call.key).all(|(k, w)| k.load(Relaxed) == w) {
                 continue;
@@ -241,7 +249,7 @@ impl Table {
     }
     /// The leader's list: what its packets are, and whether the key may be taken over from now on. `stages`: those seen
     /// recorded.
-    fn learn(&self, at: usize, call: &Call, list: &[Listed], stages: u64) {
+    fn learn(&self, at: usize, frame: u64, call: &Call, list: &[Listed], stages: u64) {
         let c = &self.classes[at];
         for (to, l) in c.packets.iter().zip(list) {
             to.store(1 << 32 | (l.first | call.first[usize::from(l.fades)]) >> 32, Release);
@@ -251,9 +259,12 @@ impl Table {
         let may = !list.is_empty() && list.len() <= LISTED && of & !stages == 0 && of & FIRST != 0;
         let h = hash(&call.key);
         let known = &self.known[h as usize % KNOWN];
-        let now = h >> 16 << 16 | (self.frame.load(Relaxed) & 0x3FFF) << 2 | if may { 1 } else { 2 };
+        let now = h >> 16 << 16 | (frame & 0x3FFF) << 2 | if may { 1 } else { 2 };
         if known.swap(now, Relaxed) >> 16 != now >> 16 {
             add(S_KEYS, 1);
+        }
+        if may {
+            let _ = c.state.compare_exchange(frame << 2 | LEARNING, frame << 2 | THERE, Release, Relaxed);
         }
     }
     /// The class whose leader's packet this is.
@@ -470,13 +481,13 @@ pub unsafe extern "C" fn emit(proxy: usize, worker: u32, desc: *const u8, contex
     let mut r = 0;
     match TABLE.offer(&call, chunk) {
         Offer::Engine => r = measured(),
-        Offer::Lead(at) => {
+        Offer::Lead(at, frame) => {
             if timed {
                 add(S_LEADERS, 1);
             }
             let (listed, n) = list(&mut r);
             // (more than the list has room for is nobody's to hold)
-            TABLE.learn(at, &call, if n > LISTED { &[] } else { &listed[..n] }, STAGES.load(Relaxed));
+            TABLE.learn(at, frame, &call, if n > LISTED { &[] } else { &listed[..n] }, STAGES.load(Relaxed));
         }
         Offer::Held(at) => {
             if timed {
@@ -557,6 +568,7 @@ pub unsafe extern "C" fn reset(manager: usize) -> usize {
             MISSED.store(0, Relaxed);
             REST.store(600, Relaxed);
             STAGES.store(0, Relaxed);
+            TABLE.known.iter().for_each(|k| k.store(0, Relaxed));
             add(S_OFF, 1);
             cvr_host::log!("[vg-early] {met} of {led} leaders were recorded: the engine makes every packet for 600 frames\n");
         }
@@ -611,6 +623,7 @@ pub unsafe fn recorded(arguments: *const c_void, stage: u32) {
     if OUTPUT.load(Relaxed) != lists + 64 {
         // (another view of the main scene, after a load)
         STAGES.store(0, Relaxed);
+        TABLE.known.iter().for_each(|k| k.store(0, Relaxed));
         OUTPUT.store(lists + 64, Relaxed);
     }
     let bit = 1 << stage;
@@ -687,9 +700,9 @@ mod tests {
                         match t.offer(&c, || thing.mesh) {
                             Offer::Held(_) => {}
                             Offer::Engine => own.extend(engine(thing)),
-                            Offer::Lead(at) => {
+                            Offer::Lead(at, frame) => {
                                 own.extend(engine(thing));
-                                t.learn(at, &c, &listed(thing.material), stages);
+                                t.learn(at, frame, &c, &listed(thing.material), stages);
                             }
                         }
                     }
@@ -760,12 +773,12 @@ mod tests {
         // the depth prepass and the G-buffer have no part in it
         let l = [Listed { stage: 10, ..Default::default() }];
         let c = call(&thing(1, 4000));
-        let Offer::Lead(at) = t.offer(&c, || 1) else { panic!() };
-        t.learn(at, &c, &l, u64::MAX);
+        let Offer::Lead(at, frame) = t.offer(&c, || 1) else { panic!() };
+        t.learn(at, frame, &c, &l, u64::MAX);
         assert!(matches!(t.offer(&c, || 2), Offer::Engine));
         // it is asked about again some time
         (0..AGAIN).for_each(|_| { t.void(); });
-        assert!(matches!(t.offer(&c, || 1), Offer::Lead(_)));
+        assert!(matches!(t.offer(&c, || 1), Offer::Lead(_, _)));
     }
     #[test]
     fn what_there_is_no_room_for_is_the_engines() {
@@ -781,14 +794,35 @@ mod tests {
         }
         // a chunk without a number is nobody's to hold
         let thing = all[0];
-        let Offer::Lead(at) = t.offer(&call(&thing), || 1) else { panic!() };
-        t.learn(at, &call(&thing), &listed(0), 1 << 6);
+        let Offer::Lead(at, lead_frame) = t.offer(&call(&thing), || 1) else { panic!() };
+        t.learn(at, lead_frame, &call(&thing), &listed(0), 1 << 6);
         assert!(matches!(t.offer(&call(&all[1]), || 0), Offer::Engine));
         // more materials than classes: the rest goes the engine's way
         t.void();
         let many: Vec<Thing> = (0..6000).map(|i| Thing { material: i * 4, mesh: 1 + i as u32, object: 1 + i, ..thing }).collect();
         let lists = frame(&t, &many, 1 << 6, 4);
         assert_eq!(lists[&6].len(), 6000);
+    }
+
+    #[test]
+    fn unlearned_leader_does_not_hold_followers_and_zero_chunk_is_ignored() {
+        let t = table();
+        let a = Thing { material: 0, mesh: 7, object: 1, first: 0, n: 1, metres: 2.0, fade: 0 };
+        let b = Thing { material: 0, mesh: 8, object: 2, first: 4, n: 1, metres: 2.0, fade: 0 };
+        let ca = call(&a);
+        let cb = call(&b);
+        // Warm `known` so `kind == 1` in frame 1.
+        let Offer::Lead(at, f1) = t.offer(&ca, || a.mesh) else { panic!() };
+        t.learn(at, f1, &ca, &listed(0), 1 << 6);
+        t.void();
+        // Frame 2: zero-chunk leader must bail cleanly without locking the class.
+        assert!(matches!(t.offer(&ca, || 0), Offer::Engine));
+        // Real leader claims LEARNING state: before `learn` runs, follower MUST NOT be held.
+        let Offer::Lead(at2, f2) = t.offer(&ca, || a.mesh) else { panic!() };
+        assert!(matches!(t.offer(&cb, || b.mesh), Offer::Engine), "follower before leader learns must not be held");
+        // If leader fails `may` (empty packets), follower still goes to Engine.
+        t.learn(at2, f2, &ca, &[], 1 << 6);
+        assert!(matches!(t.offer(&cb, || b.mesh), Offer::Engine));
     }
     #[test]
     fn a_distance_is_the_engines() {

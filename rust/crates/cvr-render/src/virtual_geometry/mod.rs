@@ -3,7 +3,7 @@
 //! Architecture & live controls (VG-251-v1):
 //!   - `CyberpunkVR_VirtualGeometryMode`:
 //!       0 = Stock REDengine (zero hot-path overhead unless tracing cohort)
-//!       7 = GPU-driven indirect mesh batching & cluster-tree culling (`groups/mod.rs`, default on via `xr_virtual_geometry=1`)
+//!       7 = GPU-driven indirect mesh batching & cluster-tree culling (`groups/mod.rs`, default off via `xr_virtual_geometry=0`)
 //!       1 = Stage 1 Passive Observation (`mapping.jsonl` correlation & cohort census)
 //!       2 = Stage 2 Exact Private Dual-Checkpoint Replay verification (`Set A` vs `Set B` + GPU bit compare)
 //!       3 = Stage 3 Exact Owned-IB replacement without culling (`exact` / `force` / `restored`)
@@ -52,7 +52,7 @@ use telemetry::{RangeOutcomeKind, RangeToken};
 // ---- Exported live runtime controls (listed in rust/exported-data.txt) ----
 
 #[no_mangle]
-pub static CyberpunkVR_VirtualGeometryMode: AtomicU32 = AtomicU32::new(groups::MODE);
+pub static CyberpunkVR_VirtualGeometryMode: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
 pub static CyberpunkVR_VirtualGeometryBackend: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
@@ -880,7 +880,24 @@ pub unsafe fn execute_broadcast_draw(
     }
 }
 
-/// Safe device-lost / resize / shutdown reset (P12-02).
+/// Swapchain resize reset: releases RTVs (including backbuffers) while preserving live scene DSVs.
+pub fn on_swapchain_resize() {
+    DEVICE_HEALTHY.store(false, Release);
+    capture::clear_all_lists();
+    live_gpu::on_swapchain_resize();
+    global_scene::on_device_reset();
+    upstream::on_device_reset();
+    buffers::on_device_reset();
+    telemetry::bump_scene_epoch();
+    telemetry::with_ledger(|l| l.clear_for_reset());
+    let frame = FRAME_INDEX.load(Relaxed);
+    let mut res = RESIDENCY.lock().unwrap_or_else(|e| e.into_inner());
+    res.on_scene_reset(frame + 1);
+    DEVICE_HEALTHY.store(true, Release);
+    cvr_host::log!("[virtual-geometry] swapchain resize reset completed cleanly (epoch={})\n", telemetry::scene_epoch());
+}
+
+/// Safe device-lost / shutdown reset (P12-02).
 pub fn on_device_lost_or_resize() {
     DEVICE_HEALTHY.store(false, Release);
     capture::clear_all_lists();

@@ -18325,6 +18325,8 @@
       "Magnifying scope lenses while the view moves: share of the stabilised image (percent). Higher: no blinking of lights and grates, softer. 0 = off. Standing still the lens is untouched.": "Увеличивающие линзы прицелов при движении вида: доля стабилизированного изображения (процент). Больше: без мерцания огней и решёток, мягче. 0 = выкл. В покое линза не меняется.",
       "Mantis close sensitivity": "Чувствительность втягивания богомола",
       "Mantis open sensitivity": "Чувствительность выдвижения богомола",
+      "Trigger + wrist flick Mantis deploy": "Выдвижение богомола триггером и взмахом",
+      "Deploy/fold Mantis Blades by squeezing trigger and flicking your wrist. Turn off to deploy only with B or the Weapon Wheel.": "Выдвигать и складывать клинки богомола нажатием триггера со взмахом запястья. Выключите, чтобы доставать их только кнопкой B или колесом оружия.",
       "Mask lens edges": "Маскировать края линз",
       "Masked %.1f %% / %.1f %% of pixels (MAIN / VRCAM)": "Скрыто %.1f %% / %.1f %% пикселей (MAIN / VRCAM)",
       "Masked %.1f %% of pixels (both eyes)": "Замаскировано %.1f %% пикселей (оба глаза)",

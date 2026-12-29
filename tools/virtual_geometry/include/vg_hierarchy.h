@@ -43,6 +43,7 @@ typedef struct CvrVgStreams {
     uint32_t stride[4];
 } CvrVgStreams;
 #define CVR_VG_TREE_CLUSTERS 4096u   // of a tree, at most: a bit each in the shader
+#define CVR_VG_TREE_ROOTS 32u        // of a tree, at most: one thread per root in vg_group_cut.hlsl
 #define CVR_VG_NEVER 3.4e38f
 #define CVR_VG_GROUP 0x80000000u
 

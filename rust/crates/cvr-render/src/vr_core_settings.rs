@@ -184,7 +184,7 @@ struct LauncherPicks {
     submitted: bool,
 }
 static PICKS: std::sync::Mutex<LauncherPicks> =
-    std::sync::Mutex::new(LauncherPicks { lobby: 1, interface_on: 1, physics: 1, gpu_geometry: 1, runtime: 0, preview: false, submitted: false });
+    std::sync::Mutex::new(LauncherPicks { lobby: 1, interface_on: 1, physics: 1, gpu_geometry: 0, runtime: 0, preview: false, submitted: false });
 fn picks() -> std::sync::MutexGuard<'static, LauncherPicks> {
     PICKS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -256,6 +256,8 @@ pub fn choose_vr_launch_detailed() -> LaunchChoice {
     // SAFETY: the C++ half's path; the C runtime's file.
     if let Some(mut file) = unsafe { cvr_crt::File::open_shared(path) } {
         let mut line = [0 as core::ffi::c_char; 256];
+        let mut saved_gpu_geometry: Option<i32> = None;
+        let mut saved_submit_chain_rev: i32 = 0;
         while file.gets_into(&mut line) {
             let key = |format: &core::ffi::CStr| {
                 let mut v = 0i32;
@@ -265,6 +267,12 @@ pub fn choose_vr_launch_detailed() -> LaunchChoice {
             if let Some(v) = key(c"xr_weapon_plane_as_scene = %d") {
                 // SAFETY: an export, written whole before anything reads it.
                 unsafe { core::ptr::write_volatile(&raw mut CyberpunkVR_WeaponPlaneAsScene, (v != 0) as i32) };
+            }
+            if let Some(v) = key(c"xr_submit_chain_rev = %d") {
+                saved_submit_chain_rev = v;
+            }
+            if let Some(v) = key(c"xr_virtual_geometry = %d") {
+                saved_gpu_geometry = Some((v > 0) as i32);
             }
             let mut p = picks();
             if let Some(v) = key(c"xr_lobby = %d") {
@@ -276,13 +284,17 @@ pub fn choose_vr_launch_detailed() -> LaunchChoice {
             if let Some(v) = key(c"xr_hand_physics = %d") {
                 p.physics = (v != 0) as i32;
             }
-            if let Some(v) = key(c"xr_virtual_geometry = %d") {
-                p.gpu_geometry = (v > 0) as i32;
-            }
             if let Some(v) = key(c"xr_runtime = %d") {
                 p.runtime = clamp_runtime_mode(v);
             }
         }
+        // Mirror the rev < 5 one-shot migration in the launcher preview so existing 0.3.3 configs
+        // do not re-enable GPU Geometry when the user clicks Start VR without touching the switch.
+        let mut p = picks();
+        p.gpu_geometry = match saved_gpu_geometry {
+            Some(v) if saved_submit_chain_rev >= cvr_settings::live_controls::GPU_GEOMETRY_OFF_DEFAULT_REV => v,
+            _ => 0,
+        };
     }
     picks().preview = true;
     cvr_settings::launcher_dialog::cvr_launcher_show();

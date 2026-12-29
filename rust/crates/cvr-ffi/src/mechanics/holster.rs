@@ -2652,10 +2652,11 @@ fn restriction_flags(pl: &Handle) -> (bool, bool) {
         return (false, false);
     }
     let blackwall = cvr_rig::vrik::xinput::BLACKWALL_FORCE_ACTIVE.load(Ordering::Relaxed);
+    let remote_veh = super::vrik::remote_vehicle_control();
     // SAFETY: a plain OS call.
     let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
     if now.saturating_sub(AT.load(Ordering::Relaxed)) < 250 {
-        return (ANSWER_FORBIDDEN.load(Ordering::Relaxed) || blackwall, ANSWER_SCRIPTED.load(Ordering::Relaxed));
+        return (ANSWER_FORBIDDEN.load(Ordering::Relaxed) || blackwall || remote_veh, ANSWER_SCRIPTED.load(Ordering::Relaxed));
     }
     AT.store(now, Ordering::Relaxed);
     let tag = |t: &str| super::blade::has_effect_tag(pl, t);
@@ -2698,7 +2699,7 @@ fn restriction_flags(pl: &Handle) -> (bool, bool) {
     let takedown = td.is_some_and(|v| v > 0.5);
     let scene_tier = tier.is_some_and(|t| t >= 3.0);
     let scripted = veh_scene || tag("NoWeapons") || felled || workspot || lore || scene_tier || ladder || swimming || takedown;
-    let forbidden = no_combat || safe || upper_empty || scripted || no_weapons || blackwall;
+    let forbidden = no_combat || safe || upper_empty || scripted || no_weapons || blackwall || remote_veh;
     ANSWER_FORBIDDEN.store(forbidden, Ordering::Relaxed);
     ANSWER_SCRIPTED.store(scripted, Ordering::Relaxed);
     if SAID.swap(u8::from(forbidden), Ordering::Relaxed) != u8::from(forbidden) {

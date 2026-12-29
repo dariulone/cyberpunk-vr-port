@@ -3159,8 +3159,12 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
             changed |= slider_int_clamped(c"Blade flex amplitude", &mut st.bpBladeAmplitude, 0, 100);
             changed |= slider_int_clamped(c"Blade flex response", &mut st.bpBladeResponse, 0, 100);
         }
-        changed |= slider_int_clamped(c"Mantis open sensitivity", &mut st.bpOpenSensitivity, 0, 100);
-        changed |= slider_int_clamped(c"Mantis close sensitivity", &mut st.bpCloseSensitivity, 0, 100);
+        changed |= checkbox_int(c"Trigger + wrist flick Mantis deploy", &mut st.bpTriggerDeploy);
+        tooltip_allow_disabled(c"Deploy/fold Mantis Blades by squeezing trigger and flicking your wrist. Turn off to deploy only with B or the Weapon Wheel.");
+        if st.bpTriggerDeploy != 0 {
+            changed |= slider_int_clamped(c"Mantis open sensitivity", &mut st.bpOpenSensitivity, 0, 100);
+            changed |= slider_int_clamped(c"Mantis close sensitivity", &mut st.bpCloseSensitivity, 0, 100);
+        }
         changed |= checkbox_int(c"Wall climbing & sliding", &mut st.bpClimb);
         tooltip_allow_disabled(c"Anchor deployed Mantis Blades into walls to climb, wall-run, mantle ledges, and slide.");
         if st.bpClimb != 0 {

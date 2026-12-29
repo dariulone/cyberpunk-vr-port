@@ -88,12 +88,17 @@ pub fn stands_for(packet: u64) -> (u32, u8, u32) {
 /// Numbers given, those of a template or factory the table does not know, those whose shader allows less than the table
 /// says.
 pub static GIVEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// Presents so far, in every mode; 0: none yet, and nothing is taken for seen.
+/// Presents / frame epochs so far, in every mode; 0: none yet, and nothing is taken for seen.
 static PRESENTS: AtomicU32 = AtomicU32::new(0);
-pub fn present() {
+/// Per-pipeline bit set when `give()` last observed `shader() == None` (not yet compiled).
+static UNRESOLVED: [AtomicU32; PIPELINES / 32] = [const { AtomicU32::new(0) }; PIPELINES / 32];
+pub fn invalidate() {
     if PRESENTS.fetch_add(1, Relaxed) == u32::MAX {
         PRESENTS.store(1, Relaxed);
     }
+}
+pub fn present() {
+    invalidate();
 }
 /// Packets made for another element manager than the one the frame is drawn with.
 pub static OTHERS: AtomicU64 = AtomicU64::new(0);
@@ -104,12 +109,19 @@ fn give(number: usize, template: u32, factory: u8, pipeline: u32, shader: impl F
     let slot = &NUMBERS[number];
     let new = pack(template, factory, pipeline);
     let old = slot.load(Relaxed);
-    if old & !VERDICT_MASK == new {
+    let bit = 1u32 << (number & 31);
+    let unresolved = UNRESOLVED[number >> 5].load(Relaxed) & bit != 0;
+    if old & !VERDICT_MASK == new && !unresolved {
         return false;
     }
     let table = known(template, factory);
     let mut verdict = table.unwrap_or(Verdict::Stock);
     let own = shader().map(Verdict::of);
+    if own.is_some() {
+        UNRESOLVED[number >> 5].fetch_and(!bit, Relaxed);
+    } else {
+        UNRESOLVED[number >> 5].fetch_or(bit, Relaxed);
+    }
     GIVEN[0].fetch_add(1, Relaxed);
     if table.is_none() {
         GIVEN[1].fetch_add(1, Relaxed);
@@ -120,6 +132,9 @@ fn give(number: usize, template: u32, factory: u8, pipeline: u32, shader: impl F
         verdict = own;
     }
     slot.store(new | (verdict as u64) << PIPELINE_BITS, Release);
+    if old & !VERDICT_MASK != 0 && old & !VERDICT_MASK != new {
+        invalidate();
+    }
     less.is_some()
 }
 

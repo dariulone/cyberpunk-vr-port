@@ -11,6 +11,7 @@ struct Shadow {
     heap: usize,
     cpu: usize,
     gpu: u64,
+    stride: usize,
     count: usize,
     source: Vec<AtomicU64>,
     /// The last draw that uses a place, and the recorder's slot of its list.
@@ -27,8 +28,13 @@ static EARLY: Mutex<BTreeMap<usize, (u64, String)>> = Mutex::new(BTreeMap::new()
 /// The place a GPU handle names in the heap that is followed.
 #[inline]
 fn place(s: &Shadow, gpu: u64) -> Option<usize> {
-    let i = gpu.wrapping_sub(s.gpu) / 32;
+    let i = gpu.wrapping_sub(s.gpu) / s.stride as u64;
     ((i as usize) < s.count).then_some(i as usize)
+}
+/// Descriptor handle increment size for the followed CBV/SRV/UAV heap (falls back to 32 before follow).
+#[inline]
+pub fn descriptor_stride() -> u64 {
+    SHADOW.get().map_or(32, |s| s.stride as u64)
 }
 /// Follows the first shader-visible heap of views a recorded draw has.
 pub unsafe fn follow(heaps: &[usize]) {
@@ -42,11 +48,15 @@ pub unsafe fn follow(heaps: &[usize]) {
         if desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
             continue;
         }
+        let mut device: Option<ID3D12Device> = None;
+        let _ = h.GetDevice(&mut device);
+        let stride = device.map_or(32, |d| d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize).max(1);
         let n = desc.NumDescriptors as usize;
         SHADOW.get_or_init(|| Shadow {
             heap,
             cpu: h.GetCPUDescriptorHandleForHeapStart().ptr,
             gpu: h.GetGPUDescriptorHandleForHeapStart().ptr,
+            stride,
             count: n,
             source: (0..n).map(|_| AtomicU64::new(0)).collect(),
             used: (0..n).map(|_| AtomicU64::new(0)).collect(),
@@ -87,9 +97,9 @@ pub unsafe fn copied(n: u32, dest: *const D3D12_CPU_DESCRIPTOR_HANDLE, sizes: *c
             if from >= m {
                 return;
             }
-            let at = (*source.add(from as usize)).ptr + 32 * within;
+            let at = (*source.add(from as usize)).ptr + s.stride * within;
             within += 1;
-            let i = (start + 32 * k).wrapping_sub(s.cpu) / 32;
+            let i = (start + s.stride * k).wrapping_sub(s.cpu) / s.stride;
             if i >= s.count {
                 continue;
             }

@@ -2,6 +2,7 @@
 
 #include "vg_chunk.hpp"
 
+#include <memory>
 #include <numeric>
 
 namespace {
@@ -201,7 +202,7 @@ void build_chunk(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk& c, 
     const Skin skin(buffer, bytes, c, d.vertices);
     const std::vector<float> vectors = garment_vectors(buffer, bytes, c, d.vertices);
     joint_spheres(skin, d, garment_push(vectors), chain, result);
-    if (!(extent > 0)) return;
+    if (!std::isfinite(extent) || !(extent * kFinest > 0.0f)) return;
     // a tree's shaders move every vertex by data of its own (vertex_shaders.py), no level would be drawn; nor would one of a
     // garment that is pushed along nobody knows what
     if (c.vertex_factory == 7 || ((c.vertex_factory == 5 || c.vertex_factory == 6) && vectors.empty())) return;
@@ -229,6 +230,7 @@ void build_chunk(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk& c, 
     }
 
     const Source measured(source, d.positions, attributes);
+    if (measured.drawn.empty()) return;
     const std::vector<uint8_t> border = chain.mirrored_half ? border_of(source, d.weld) : d.border;
 
     // One level for each allowed deviation. The simplifier's own error lets a few collapses go far past it; the vertices
@@ -238,7 +240,7 @@ void build_chunk(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk& c, 
     float error_floor = 0;
     std::vector<uint32_t> lod(source.size());
     std::vector<uint8_t> held(d.vertices), strays(d.vertices);
-    for (float allowed = extent * kFinest; allowed < extent * kCoarsest && chain.level_count < kMaxLevels; allowed *= kErrorStep) {
+    for (float allowed = extent * kFinest; allowed > 0.0f && allowed < extent * kCoarsest && chain.level_count < kMaxLevels; allowed *= kErrorStep) {
         std::copy(locks.begin(), locks.end(), held.begin());
         std::fill(strays.begin(), strays.end(), uint8_t(0));
         size_t n = 0;
@@ -248,6 +250,11 @@ void build_chunk(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk& c, 
             n = meshopt_simplifyWithAttributes(lod.data(), source.data(), source.size(), d.positions.data(), d.vertices, sizeof(float) * 3,
                                                attributes.values.data(), sizeof(float) * kMaxAttributes, weights.data(), used, held.data(), 3,
                                                allowed / extent, attempt == 0 ? meshopt_SimplifyPrune : 0, nullptr);
+            if (n < 3) {
+                n = 0;
+                if (attempt == 0) continue;   // meshopt_SimplifyPrune removed everything; retry without it
+                break;
+            }
             if (n > previous * 85 / 100) break;
             const bool within = deviation(measured, lod.data(), n, allowed, &strays) <= allowed;
             error = deviation(measured, lod.data(), n, allowed * kErrorStep);
@@ -264,7 +271,7 @@ void build_chunk(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk& c, 
                 if (strays[v]) held[v] = meshopt_SimplifyVertex_Lock;
         }
         if (n == 0) break;                                     // this level would remove the chunk
-        if (n > previous * 85 / 100 || error > allowed * kErrorStep || !kept) continue;
+        if (n > previous * 85 / 100 || !(error <= allowed * kErrorStep) || !kept) continue;
         error = std::max(error, error_floor);
         meshopt_optimizeVertexCache(lod.data(), lod.data(), n, d.vertices);
         CvrVgLodLevel out{};
@@ -288,158 +295,177 @@ void build_chunk(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk& c, 
 
 extern "C" int cvr_vg_lod_build(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk* chunks, uint32_t chunk_count, CvrVgLodResult* out) {
     if (!buffer || !chunks || !out || chunk_count == 0) return 0;
-    const auto begin = std::chrono::steady_clock::now();
-    auto* result = new Result;
-    result->chains.resize(chunk_count);
-    std::vector<Decoded> decoded(chunk_count);
-    uint32_t wanted_mask = 0;
-    for (uint32_t i = 0; i < chunk_count; ++i)
-        if (chunks[i].wanted) wanted_mask |= chunks[i].lod_mask;
-    for (uint32_t i = 0; i < chunk_count; ++i)
-        if (chunks[i].wanted || (chunks[i].lod_mask & wanted_mask)) decoded[i] = decode(buffer, bytes, chunks[i]);
-    for (uint32_t i = 0; i < chunk_count; ++i) {
-        const uint32_t own = chunks[i].replaces - 1;
-        if (!chunks[i].replaces || !decoded[i].valid) continue;
-        const bool known = own < chunk_count && decoded[own].valid;
-        if (known && part_of(decoded[i].indices, decoded[own].indices)) continue;
-        if (known && chunks[i].wanted) bound_chunk(buffer, bytes, chunks[i], decoded[i], decoded[own], result->chains[i], *result);
-        decoded[i].valid = false;
-    }
-
-    uint64_t triangles = 0;
-    for (uint32_t i = 0; i < chunk_count; ++i) {
-        const CvrVgLodChunk& c = chunks[i];
-        if (!c.wanted) continue;
-        CvrVgLodChain& chain = result->chains[i];
-        if (!decoded[i].valid) {
-            chain.status = 3;
-            continue;
+    try {
+        const auto begin = std::chrono::steady_clock::now();
+        auto result = std::make_unique<Result>();
+        result->chains.resize(chunk_count);
+        std::vector<Decoded> decoded(chunk_count);
+        uint32_t wanted_mask = 0;
+        for (uint32_t i = 0; i < chunk_count; ++i)
+            if (chunks[i].wanted) wanted_mask |= chunks[i].lod_mask;
+        for (uint32_t i = 0; i < chunk_count; ++i)
+            if (chunks[i].wanted || (chunks[i].lod_mask & wanted_mask)) decoded[i] = decode(buffer, bytes, chunks[i]);
+        for (uint32_t i = 0; i < chunk_count; ++i) {
+            const uint32_t own = chunks[i].replaces - 1;
+            if (!chunks[i].replaces || !decoded[i].valid) continue;
+            const bool known = own < chunk_count && decoded[own].valid;
+            if (known && part_of(decoded[i].indices, decoded[own].indices)) continue;
+            if (known && chunks[i].wanted) bound_chunk(buffer, bytes, chunks[i], decoded[i], decoded[own], result->chains[i], *result);
+            decoded[i].valid = false;
         }
-        triangles += c.index_count / 3;
-        const std::vector<uint8_t> locks = border_locks(buffer, bytes, chunks, decoded, i);
-        build_chunk(buffer, bytes, c, decoded[i], locks, chain, *result);
+
+        uint64_t triangles = 0;
+        for (uint32_t i = 0; i < chunk_count; ++i) {
+            const CvrVgLodChunk& c = chunks[i];
+            if (!c.wanted) continue;
+            CvrVgLodChain& chain = result->chains[i];
+            if (!decoded[i].valid) {
+                chain.status = 3;
+                continue;
+            }
+            triangles += c.index_count / 3;
+            const std::vector<uint8_t> locks = border_locks(buffer, bytes, chunks, decoded, i);
+            build_chunk(buffer, bytes, c, decoded[i], locks, chain, *result);
+        }
+        *out = CvrVgLodResult{};
+        out->chains = result->chains.data();
+        out->levels = result->levels.data();
+        out->indices = result->indices.data();
+        out->joints = result->joints.data();
+        out->chain_count = chunk_count;
+        out->level_count = uint32_t(result->levels.size());
+        out->index_count = uint32_t(result->indices.size());
+        out->source_triangles = triangles;
+        out->milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        out->handle = result.release();
+        return 1;
+    } catch (...) {
+        return 0;
     }
-    *out = CvrVgLodResult{};
-    out->handle = result;
-    out->chains = result->chains.data();
-    out->levels = result->levels.data();
-    out->indices = result->indices.data();
-    out->joints = result->joints.data();
-    out->chain_count = chunk_count;
-    out->level_count = uint32_t(result->levels.size());
-    out->index_count = uint32_t(result->indices.size());
-    out->source_triangles = triangles;
-    out->milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-    return 1;
 }
 
 extern "C" int cvr_vg_lod_errors(const uint8_t* buffer, uint64_t bytes, const CvrVgLodChunk* chunks, uint32_t chunk_count, float errors[8]) {
+    if (!errors) return -1;
     std::fill(errors, errors + 8, 0.0f);
-    uint32_t mask = 0;
-    for (uint32_t i = 0; i < chunk_count; ++i)
-        if (!chunks[i].replaces) mask |= chunks[i].lod_mask & 0xFF;
-    if (!mask) return -1;
-    int finest = 0;
-    while (!(mask >> finest & 1)) ++finest;
-    // a level is one surface, whatever it is cut into: its own points, 32 bits an index
-    struct Level {
-        bool valid = true;
-        std::vector<uint32_t> indices;
-        std::vector<float> positions;
-    };
-    std::vector<Decoded> decoded(chunk_count);
-    for (uint32_t i = 0; i < chunk_count; ++i)
-        if (!chunks[i].replaces && (chunks[i].lod_mask & 0xFF)) decoded[i] = decode(buffer, bytes, chunks[i]);
-    const auto gather = [&](int l) {
-        Level level;
-        for (uint32_t i = 0; i < chunk_count; ++i) {
-            if (chunks[i].replaces || !(chunks[i].lod_mask >> l & 1)) continue;
-            const Decoded& d = decoded[i];
-            if (!d.valid) return level.valid = false, level;
-            const uint32_t first = uint32_t(level.positions.size() / 3);
-            // (a list that has both sides is one surface twice)
-            const size_t count = chunks[i].two_sided && reversed_halves(d.indices) ? d.indices.size() / 2 : d.indices.size();
-            level.positions.insert(level.positions.end(), d.positions.begin(), d.positions.end());
-            for (size_t k = 0; k < count; ++k) level.indices.push_back(first + d.indices[k]);
-        }
-        return level;
-    };
-    const Level own = gather(finest);
-    if (!own.valid) {
-        for (int l = finest + 1; l < 8; ++l)
-            if (mask >> l & 1) errors[l] = -1;
-        return finest;
-    }
-    float low[3], high[3];
-    for (int a = 0; a < 3; ++a) low[a] = std::numeric_limits<float>::max(), high[a] = -low[a];
-    for (uint32_t i : own.indices)
-        for (int a = 0; a < 3; ++a) low[a] = std::min(low[a], own.positions[size_t(i) * 3 + a]), high[a] = std::max(high[a], own.positions[size_t(i) * 3 + a]);
-    const float radius = 0.5f * std::sqrt((high[0] - low[0]) * (high[0] - low[0]) + (high[1] - low[1]) * (high[1] - low[1]) + (high[2] - low[2]) * (high[2] - low[2]));
-    const Surface surface(own.indices.data(), own.indices.size(), own.positions);
-    const float useless = radius * 0.05f;
-    // A triangle is looked at by its corners, and taken apart where they do not settle it: not when one triangle of the other
-    // surface will do for all three (how far off a triangle's points are from ONE triangle is largest at a corner), not when
-    // none of it can be a tenth farther off than what is known already, and not below an 80th of the radius.
-    const auto farthest = [&](const Level& from, const Surface& to, float known) {
-        struct Corner { float at[3], off; uint32_t nearest; };
-        struct Part { Corner c[3]; };
-        const auto look = [&](Corner& c) {
-            c.nearest = 0, c.off = to.distance(c.at, c.nearest);
-            known = std::max(known, c.off);
+    if (!buffer || !chunks || chunk_count == 0) return -1;
+    try {
+        uint32_t mask = 0;
+        for (uint32_t i = 0; i < chunk_count; ++i)
+            if (!chunks[i].replaces) mask |= chunks[i].lod_mask & 0xFF;
+        if (!mask) return -1;
+        int finest = 0;
+        while (!(mask >> finest & 1)) ++finest;
+        // a level is one surface, whatever it is cut into: its own points, 32 bits an index
+        struct Level {
+            bool valid = true;
+            std::vector<uint32_t> indices;
+            std::vector<float> positions;
         };
-        const auto apart = [](const Corner& a, const Corner& b) {
-            float sum = 0;
-            for (int i = 0; i < 3; ++i) sum += (a.at[i] - b.at[i]) * (a.at[i] - b.at[i]);
-            return std::sqrt(sum);
-        };
-        std::vector<Corner> corners(from.positions.size() / 3);
-        std::vector<uint8_t> seen(corners.size(), 0);
-        for (uint32_t i : from.indices) {
-            if (seen[i]++) continue;
-            std::memcpy(corners[i].at, &from.positions[size_t(i) * 3], 12);
-            look(corners[i]);
-            if (known > useless) return known;
-        }
-        std::vector<Part> parts;
-        for (size_t t = 0; t + 2 < from.indices.size(); t += 3) {
-            parts.push_back({{corners[from.indices[t]], corners[from.indices[t + 1]], corners[from.indices[t + 2]]}});
-            for (bool whole = true; !parts.empty(); whole = false) {
-                const Part p = parts.back();
-                parts.pop_back();
-                const float edge[3] = {apart(p.c[0], p.c[1]), apart(p.c[1], p.c[2]), apart(p.c[2], p.c[0])};
-                float most = std::numeric_limits<float>::max();
-                for (int k = 0; k < 3; ++k) {
-                    float all = p.c[k].off;
-                    for (int o = 1; o < 3; ++o) all = std::max(all, to.distance_to(p.c[k].nearest, p.c[(k + o) % 3].at));
-                    most = std::min({most, all, p.c[k].off + std::max(edge[k], edge[(k + 2) % 3])});
-                }
-                if (most <= known * 1.1f + radius * 1e-3f || (!whole && std::max({edge[0], edge[1], edge[2]}) <= useless * 0.25f)) continue;
-                Corner middle[3];
-                for (int k = 0; k < 3; ++k) {
-                    for (int a = 0; a < 3; ++a) middle[k].at[a] = 0.5f * (p.c[k].at[a] + p.c[(k + 1) % 3].at[a]);
-                    look(middle[k]);
-                }
-                if (known > useless) return known;
-                parts.push_back({{middle[0], middle[1], middle[2]}});
-                for (int k = 0; k < 3; ++k) parts.push_back({{p.c[k], middle[k], middle[(k + 2) % 3]}});
+        std::vector<Decoded> decoded(chunk_count);
+        for (uint32_t i = 0; i < chunk_count; ++i)
+            if (!chunks[i].replaces && (chunks[i].lod_mask & 0xFF)) decoded[i] = decode(buffer, bytes, chunks[i]);
+        const auto gather = [&](int l) {
+            Level level;
+            for (uint32_t i = 0; i < chunk_count; ++i) {
+                if (chunks[i].replaces || !(chunks[i].lod_mask >> l & 1)) continue;
+                const Decoded& d = decoded[i];
+                if (!d.valid) return level.valid = false, level;
+                const uint32_t first = uint32_t(level.positions.size() / 3);
+                // (a list that has both sides is one surface twice)
+                const size_t count = chunks[i].two_sided && reversed_halves(d.indices) ? d.indices.size() / 2 : d.indices.size();
+                level.positions.insert(level.positions.end(), d.positions.begin(), d.positions.end());
+                for (size_t k = 0; k < count; ++k) level.indices.push_back(first + d.indices[k]);
             }
+            return level;
+        };
+        const Level own = gather(finest);
+        if (!own.valid || own.indices.size() < 3) {
+            for (int l = finest + 1; l < 8; ++l)
+                if (mask >> l & 1) errors[l] = -1;
+            return finest;
         }
-        return known;
-    };
-    for (int l = finest + 1; l < 8; ++l) {
-        if (!(mask >> l & 1)) continue;
-        const Level level = gather(l);
-        if (!level.valid || level.indices.empty()) {
-            errors[l] = -1;
-            continue;
+        float low[3], high[3];
+        for (int a = 0; a < 3; ++a) low[a] = std::numeric_limits<float>::max(), high[a] = -low[a];
+        for (uint32_t i : own.indices)
+            for (int a = 0; a < 3; ++a) low[a] = std::min(low[a], own.positions[size_t(i) * 3 + a]), high[a] = std::max(high[a], own.positions[size_t(i) * 3 + a]);
+        const float radius = 0.5f * std::sqrt((high[0] - low[0]) * (high[0] - low[0]) + (high[1] - low[1]) * (high[1] - low[1]) + (high[2] - low[2]) * (high[2] - low[2]));
+        if (!std::isfinite(radius) || !(radius > 0.0f)) {
+            for (int l = finest + 1; l < 8; ++l)
+                if (mask >> l & 1) errors[l] = -1;
+            return finest;
         }
-        // what the finest one has and this one lost, then what this one has where the finest is not
-        const Surface other(level.indices.data(), level.indices.size(), level.positions);
-        float e = farthest(own, other, 0);
-        if (e <= useless) e = farthest(level, surface, e);
-        errors[l] = std::min(e, useless);
+        const Surface surface(own.indices.data(), own.indices.size(), own.positions);
+        const float useless = radius * 0.05f;
+        // A triangle is looked at by its corners, and taken apart where they do not settle it: not when one triangle of the other
+        // surface will do for all three (how far off a triangle's points are from ONE triangle is largest at a corner), not when
+        // none of it can be a tenth farther off than what is known already, and not below an 80th of the radius.
+        const auto farthest = [&](const Level& from, const Surface& to, float known) {
+            if (from.indices.size() < 3) return known;
+            if (to.empty()) return std::numeric_limits<float>::max();
+            constexpr int kDeepest = 8;
+            struct Corner { float at[3], off; uint32_t nearest; };
+            struct Part { Corner c[3]; int depth; };
+            const auto look = [&](Corner& c) {
+                c.nearest = 0, c.off = to.distance(c.at, c.nearest);
+                known = std::max(known, c.off);
+            };
+            const auto apart = [](const Corner& a, const Corner& b) {
+                float sum = 0;
+                for (int i = 0; i < 3; ++i) sum += (a.at[i] - b.at[i]) * (a.at[i] - b.at[i]);
+                return std::sqrt(sum);
+            };
+            std::vector<Corner> corners(from.positions.size() / 3);
+            std::vector<uint8_t> seen(corners.size(), 0);
+            for (uint32_t i : from.indices) {
+                if (seen[i]++) continue;
+                std::memcpy(corners[i].at, &from.positions[size_t(i) * 3], 12);
+                look(corners[i]);
+                if (known > useless) return known;
+            }
+            std::vector<Part> parts;
+            for (size_t t = 0; t + 2 < from.indices.size(); t += 3) {
+                parts.push_back({{corners[from.indices[t]], corners[from.indices[t + 1]], corners[from.indices[t + 2]]}, 0});
+                for (bool whole = true; !parts.empty(); whole = false) {
+                    const Part p = parts.back();
+                    parts.pop_back();
+                    const float edge[3] = {apart(p.c[0], p.c[1]), apart(p.c[1], p.c[2]), apart(p.c[2], p.c[0])};
+                    float most = std::numeric_limits<float>::max();
+                    for (int k = 0; k < 3; ++k) {
+                        float all = p.c[k].off;
+                        for (int o = 1; o < 3; ++o) all = std::max(all, to.distance_to(p.c[k].nearest, p.c[(k + o) % 3].at));
+                        most = std::min({most, all, p.c[k].off + std::max(edge[k], edge[(k + 2) % 3])});
+                    }
+                    if (most <= known * 1.1f + radius * 1e-3f || p.depth >= kDeepest || (!whole && std::max({edge[0], edge[1], edge[2]}) <= useless * 0.25f)) continue;
+                    Corner middle[3];
+                    for (int k = 0; k < 3; ++k) {
+                        for (int a = 0; a < 3; ++a) middle[k].at[a] = 0.5f * (p.c[k].at[a] + p.c[(k + 1) % 3].at[a]);
+                        look(middle[k]);
+                    }
+                    if (known > useless) return known;
+                    parts.push_back({{middle[0], middle[1], middle[2]}, p.depth + 1});
+                    for (int k = 0; k < 3; ++k) parts.push_back({{p.c[k], middle[k], middle[(k + 2) % 3]}, p.depth + 1});
+                }
+            }
+            return known;
+        };
+        for (int l = finest + 1; l < 8; ++l) {
+            if (!(mask >> l & 1)) continue;
+            const Level level = gather(l);
+            if (!level.valid || level.indices.size() < 3) {
+                errors[l] = -1;
+                continue;
+            }
+            // what the finest one has and this one lost, then what this one has where the finest is not
+            const Surface other(level.indices.data(), level.indices.size(), level.positions);
+            float e = farthest(own, other, 0);
+            if (e <= useless) e = farthest(level, surface, e);
+            errors[l] = std::min(e, useless);
+        }
+        return finest;
+    } catch (...) {
+        std::fill(errors, errors + 8, -1.0f);
+        return -1;
     }
-    return finest;
 }
 
 extern "C" void cvr_vg_lod_free(void* handle) { delete static_cast<Result*>(handle); }

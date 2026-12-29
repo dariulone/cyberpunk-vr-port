@@ -222,20 +222,19 @@ fn publish(s: &Snapshot) {
 }
 /// The frame's snapshot, read once a frame by each recording thread.
 #[inline]
-fn snapshot() -> &'static Snapshot {
+fn snapshot() -> Snapshot {
     thread_local! {
         static HELD: UnsafeCell<(u64, Snapshot)> = const { UnsafeCell::new((u64::MAX, Snapshot {
             frame: 0, enabled: 0, cull: 0, eye: [0; 3], lens: Lens::NONE, origin: [0; 3], planes: [[[0.0; 4]; 5]; 2], at: [[0.0; 3]; 2], clip: [[[0.0; 4]; 4]; 2], gaze: [0.0; 4], books: super::groups::once::Pair { held: 0, own: 0 },
         })) };
     }
     HELD.with(|h| {
-        // SAFETY: this thread's own; it changes only here, and nothing holds it from one batch to the next.
+        // SAFETY: this thread's own; never exposed across calls.
         let held = unsafe { &mut *h.get() };
         loop {
             let n = SEQUENCE.load(Acquire);
             if held.0 == n {
-                // SAFETY: lives as long as the thread that holds it.
-                return unsafe { &*core::ptr::from_ref(&held.1) };
+                return held.1;
             }
             let words: [u64; WORDS] = core::array::from_fn(|i| SNAPSHOT[i].load(Relaxed));
             core::sync::atomic::fence(Acquire);
@@ -254,7 +253,7 @@ pub fn frame() -> u64 {
 /// The frame's snapshot for a thread about to make a draw: nothing the frame may draw is freed before `ledger::made`.
 /// None: nothing of ours in this one.
 #[inline]
-fn hold(skinned: bool) -> Option<&'static Snapshot> {
+fn hold(skinned: bool) -> Option<Snapshot> {
     loop {
         let s = snapshot();
         // (mode 7 has a tree for a rigid chunk, and the chain for one with a skeleton)
@@ -358,11 +357,12 @@ pub fn begin_frame(world_plane: usize) {
             super::groups::pictures::cameras((core::array::from_fn(|e| eyes[e].clip(&origin)), at, origin));
         }
     }
-    let mut s = *snapshot();
+    let mut s = snapshot();
     let (was, was_at) = (s.lens, s.eye);
     if !on && s.enabled == 0 {
         return;
     }
+    contract::invalidate();
     add(STAT_BEGINS, 1);
     s.frame += 1;
     s.enabled = 0;
@@ -372,24 +372,30 @@ pub fn begin_frame(world_plane: usize) {
                 s.eye = core::array::from_fn(|i| ((i64::from(eyes[0].at[i]) + i64::from(eyes[1].at[i])) / 2) as i32);
                 s.lens = Lens::between(&s.eye, &eyes).unwrap_or(Lens::NONE);
             }
-            let pixels = super::CyberpunkVR_VirtualGeometryErrorPx.load(Relaxed) as f32 * 0.01;
-            let focal = eyes[0].focal.max(eyes[1].focal);
-            s.lens.per_metre = pixels.clamp(0.0, 16.0) / focal;
-            s.origin = eyes[0].at;
-            s.planes = core::array::from_fn(|e| eyes[e].planes(&s.origin));
-            s.at = core::array::from_fn(|e| core::array::from_fn(|i| ((i64::from(eyes[e].at[i]) - i64::from(s.origin[i])) as f64 / UNITS) as f32));
-            s.clip = core::array::from_fn(|e| eyes[e].clip(&s.origin));
-            s.gaze = gaze(&s.lens);
-            if let Some((part, first)) = depth_of(&s.clip[0]) {
-                CyberpunkVR_VirtualGeometryNear[0].store((first * 1e6) as i32 as u32, Relaxed);
-                CyberpunkVR_VirtualGeometryNear[1].store((part * 1e9) as i32 as u32, Relaxed);
+            if s.lens.slack > 0.0 {
+                let pixels = super::CyberpunkVR_VirtualGeometryErrorPx.load(Relaxed) as f32 * 0.01;
+                let focal = eyes[0].focal.max(eyes[1].focal);
+                let new_per_metre = pixels.clamp(0.0, 16.0) / focal;
+                let rebuilt = s.lens != was || s.eye != was_at;
+                if rebuilt || (new_per_metre - s.lens.per_metre).abs() > s.lens.per_metre * 1e-4 {
+                    s.lens.per_metre = new_per_metre;
+                }
+                s.origin = eyes[0].at;
+                s.planes = core::array::from_fn(|e| eyes[e].planes(&s.origin));
+                s.at = core::array::from_fn(|e| core::array::from_fn(|i| ((i64::from(eyes[e].at[i]) - i64::from(s.origin[i])) as f64 / UNITS) as f32));
+                s.clip = core::array::from_fn(|e| eyes[e].clip(&s.origin));
+                s.gaze = gaze(&s.lens);
+                if let Some((part, first)) = depth_of(&s.clip[0]) {
+                    CyberpunkVR_VirtualGeometryNear[0].store((first * 1e6) as i32 as u32, Relaxed);
+                    CyberpunkVR_VirtualGeometryNear[1].store((part * 1e9) as i32 as u32, Relaxed);
+                }
+                s.cull = u32::from(CyberpunkVR_VirtualGeometryLodCull.load(Relaxed) != 0);
+                s.enabled = if groups { 2 } else { 1 };
+                put(STAT_FOCAL_X100, (focal * 100.0) as u64);
             }
-            s.cull = u32::from(CyberpunkVR_VirtualGeometryLodCull.load(Relaxed) != 0);
-            s.enabled = if groups { 2 } else { 1 };
-            put(STAT_FOCAL_X100, (focal * 100.0) as u64);
         }
     }
-    if s.enabled == 2 && s.lens != Lens::NONE {
+    if s.enabled == 2 && s.lens.slack > 0.0 {
         s.books = super::groups::begin_frame(s.frame, s.books, s.lens != was || s.eye != was_at, &mut s.seen(0));
     }
     // what changes between two frames changes here: nobody draws this one yet
@@ -850,7 +856,7 @@ fn moving_ignored() -> bool {
 }
 unsafe fn look_up(stage: u32, record: *const u8, s: &Snapshot, everything: bool) -> Option<&'static Entry> {
     let c = engine::chunk(record)?;
-    let binding = engine::binding(c.mesh, c.sub);
+    let binding = engine::binding(c.mesh, c.sub)?;
     let Some(e) = table::find(&c, binding, s.frame) else {
         #[cfg(feature = "rust-build")]
         service::request(&c, binding, s.frame);
@@ -942,8 +948,11 @@ unsafe fn arrange<const N: usize>(e: &Entry, bounds: &Bounds, levels: &[Level], 
 /// The engine's arguments.
 pub unsafe extern "C" fn flush_batch(renderer: *mut c_void, packet: *const u64, unused: usize, batch: *mut c_void) {
     let original: FlushBatch = core::mem::transmute(FLUSH_BATCH_ORIGINAL.load(Relaxed));
-    if super::groups::recording() && Batch(batch).skinned().1 == 0 {
-        return super::groups::flush(packet, Batch(batch), || original(renderer, packet, unused, batch));
+    if super::groups::recording() {
+        if Batch(batch).skinned().1 == 0 {
+            return super::groups::flush(packet, Batch(batch), || original(renderer, packet, unused, batch));
+        }
+        super::groups::flush_mixed(packet);
     }
     if let Some(stage) = stage() {
         #[cfg(feature = "rust-build")]
@@ -1004,15 +1013,22 @@ unsafe fn plan_batch(stage: u32, packet: *const u64, batch: Batch) {
         return;
     }
     requested(packet, batch, plain_count + skinned_count);
-    let Some((e, bounds, levels)) = entry_for(stage, *packet, batch.record(), s) else { return };
+    let Some((e, bounds, levels)) = entry_for(stage, *packet, batch.record(), &s) else { return };
     let persistent = *packet & engine::PACKET_PERSISTENT != 0;
+    let mut persistent_buf: Vec<[u8; 48]> = Vec::new();
     let theirs = if persistent && plain_count != 0 {
-        let Some(at) = engine::persistent_transforms(*packet.add(1), plain_count) else { return };
+        let word = *packet.add(1);
         // (written within this frame: the copy does not have it yet, and the engine draws this one as it is)
-        if engine::persistent_written(*packet.add(1), plain_count) && !super::groups::late_ignored() {
+        if engine::persistent_written(word, plain_count) && !super::groups::late_ignored() {
             return;
         }
-        at.cast_mut()
+        persistent_buf.reserve(plain_count as usize);
+        for i in 0..plain_count {
+            let Some(w) = engine::persistent_words_of(word, i) else { return };
+            // SAFETY: 12 u32 words = 48 bytes.
+            persistent_buf.push(core::mem::transmute::<[u32; 12], [u8; 48]>(w));
+        }
+        persistent_buf.as_mut_ptr()
     } else {
         plain
     };
@@ -1020,14 +1036,14 @@ unsafe fn plan_batch(stage: u32, packet: *const u64, batch: Batch) {
         let p = &mut *p.get();
         begin_plan(p, e, s.frame, batch.record(), packet);
         if skinned_count != 0 {
-            arrange(e, bounds, levels, s, skinned, skinned_count, true, &mut p.levels, &mut p.parts[0]);
+            arrange(e, bounds, levels, &s, skinned, skinned_count, true, &mut p.levels, &mut p.parts[0]);
             p.part_count = 1;
         }
         if plain_count != 0 {
             let part = p.part_count;
             // (beside skinned ones in mode 7: another pass may draw them by their tree)
             let levels = if s.enabled == 2 { &[] } else { levels };
-            arrange(e, bounds, levels, s, theirs, plain_count, !persistent, &mut p.levels, &mut p.parts[part]);
+            arrange(e, bounds, levels, &s, theirs, plain_count, !persistent, &mut p.levels, &mut p.parts[part]);
             p.part_count += 1;
         }
         if skinned_count == 0 && checking() {
@@ -1078,12 +1094,12 @@ unsafe fn plan_singles(stage: u32, transforms: *const u8, packet: *const u64, ba
     super::groups::singles(stage, packet, transforms, n as u32);
     let Some(s) = hold(false) else { return };
     requested(packet, batch, n as u32);
-    let Some((e, bounds, levels)) = entry_for(stage, *packet, batch.record(), s) else { return };
+    let Some((e, bounds, levels)) = entry_for(stage, *packet, batch.record(), &s) else { return };
     PLAN.with(|p| {
         let p = &mut *p.get();
         begin_plan(p, e, s.frame, batch.record(), packet);
         for i in 0..n {
-            let level = choose(e, bounds, levels, s, transforms.add(48 * i), None);
+            let level = choose(e, bounds, levels, &s, transforms.add(48 * i), None);
             if checking() {
                 check(e, s.frame, transforms.add(48 * i), level);
             }

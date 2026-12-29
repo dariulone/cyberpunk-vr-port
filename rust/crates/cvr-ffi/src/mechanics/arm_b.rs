@@ -13,8 +13,107 @@ use crate::script_classes::{ClassDef, Method, CB};
 use crate::script_hooks::{Call, Sig};
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::Handle;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
+
+extern "C" {
+    fn cvr_cpp_device_cam_active() -> bool;
+    fn cvr_cpp_ui_popup_open() -> i32;
+    fn cvr_cpp_vrui_captures_input() -> bool;
+}
+
+/// Zero-VM fast check for any UI/menu/map/overlay/popup/vehicle/locomotion state where arm cyberware
+/// (B-button draw or Blade Protocol Mantis trigger+flick) must NOT activate.
+pub(in crate::mechanics) fn arm_cyberware_fast_blocked() -> bool {
+    shared(31) > 0.5
+        || shared(164) > 0.5
+        || super::vrik::remote_vehicle_control()
+        || super::is_lobby_active()
+        || super::menu_main::is_open()
+        || cvr_rig::vrik::vr_menu::cvr_vrmenu_captures_buttons()
+        || super::world_touch::MENU_MOD_OPEN.load(Ordering::Relaxed)
+        || super::menu_wheel::is_open()
+        || super::hud_clearance::OVERLAY_ACTIVE.load(Ordering::Relaxed)
+        || cvr_body::vr_overlay::cvr_vrui_visible()
+        || unsafe { cvr_cpp_vrui_captures_input() }
+        || cvr_render::vrcore_exports::g_menuModeValue.load(Ordering::Relaxed) != 0
+        || super::world_map_open()
+        || unsafe { cvr_cpp_ui_popup_open() != 0 }
+        || cvr_rig::vrik::keypad::keypad_input_active()
+        || cvr_rig::vrik::patch_camera::bd_active()
+        || cvr_rig::vrik::patch_camera::scene_tier() >= 3
+        || cvr_render::fbt_calibration::cvr_cpp_fbt_calibrating()
+        || cvr_rig::vrik::swimming_input::cvr_swimming_active()
+        || cvr_rig::vrik::ladder_input::cvr_ladder_active()
+        || super::vrik::body_carrying_state() > 0
+        // SAFETY: plain lock-free atomic read in cvr-render.
+        || unsafe { cvr_cpp_device_cam_active() }
+}
+
+/// Cached photo-mode check (polled at most every 200 ms so gameplay pays zero VM overhead).
+fn photo_mode_active_cached() -> bool {
+    static AT: AtomicU64 = AtomicU64::new(0);
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    // SAFETY: plain OS call.
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    if now.saturating_sub(AT.load(Ordering::Relaxed)) < 200 {
+        return ACTIVE.load(Ordering::Relaxed);
+    }
+    AT.store(now, Ordering::Relaxed);
+    let pm = super::game_system("GetPhotoModeSystem");
+    let on = !pm.is_null() && rt::call(&pm, "IsPhotoModeActive", &[]).is_some_and(|o| Val::of(&o).bool());
+    ACTIVE.store(on, Ordering::Relaxed);
+    on
+}
+
+/// Full UI/menu/pause/photo/scene/locomotion block shared by `arm_b` and `blade_protocol` (Issue #617 + #608).
+pub(in crate::mechanics) fn arm_cyberware_ui_blocked(pl: &Handle) -> bool {
+    if arm_cyberware_fast_blocked() {
+        return true;
+    }
+    if super::game_paused() == Ok(true) || photo_mode_active_cached() {
+        return true;
+    }
+    !pl.is_null() && super::boards::in_menu_cached(pl) == Ok(Some(true))
+}
+
+/// True when `side` (0=left, 1=right) is currently owned by another VR hand interaction (smoking lighter, belt
+/// grenade, door/elevator panel, physical shard, reload mag, holster grab, VR healing, physics prop/body grasp,
+/// basketball, two-hand support, etc.) so trigger+flick must not deploy/fold Mantis Blades.
+pub(in crate::mechanics) fn hand_occupied_for_mantis(pl: &Handle, side: usize, shared_162: f32) -> bool {
+    if side >= 2 {
+        return false;
+    }
+    let slot_owned = shared_162 >= -0.5 && (shared_162.round() as i32) == side as i32;
+    slot_owned
+        || cvr_rig::vrik::reach::hand_holds(side as i32)
+        || super::vr_healing::holding_hand(side)
+        || super::reload::mag_held_by(side)
+        || super::holster::grip_consumed(side)
+        || super::ball::has()
+        || (!pl.is_null() && super::smoke::hand_owns_grip(pl, side == 0))
+}
+
+/// Whether melee arm cyberware (Mantis Blades / Monowire / Gorilla Arms) may be drawn right now.
+pub(in crate::mechanics) fn melee_arm_allowed(pl: &Handle) -> bool {
+    if pl.is_null() || super::holster::weapons_forbidden(pl) {
+        return false;
+    }
+    if rt::call(pl, "IsDead", &[]).is_some_and(|o| Val::of(&o).bool())
+        || rt::call(pl, "IsReplacer", &[]).is_some_and(|o| Val::of(&o).bool())
+    {
+        return false;
+    }
+    for tag in ["NoWeapons", "NoArmsCW", "NoCombat", "Fists"] {
+        if rt::static_call("StatusEffectSystem", "ObjectHasStatusEffectWithTag", &[A::H(pl), n(tag)])
+            .is_some_and(|o| Val::of(&o).bool())
+        {
+            return false;
+        }
+    }
+    true
+}
 
 fn shared(i: i32) -> f32 {
     super::belt::shared(i)
@@ -161,7 +260,7 @@ fn update(s: &mut State, dt: f64) {
     // No press and no launcher request running: the cached answer stands, no script call made.
     if s.launcher_pending == 0.0 && !(down && !s.previous_down) {
         if let Some(c) = s.cache.as_ref().filter(|c| c.at.elapsed().as_secs_f64() < CACHE_SECS) {
-            s.previous_down = !c.eligible || shared(31) != 0.0 || shared(164) != 0.0 || down;
+            s.previous_down = !c.eligible || arm_cyberware_fast_blocked() || down;
             return;
         }
     }
@@ -201,7 +300,7 @@ fn update(s: &mut State, dt: f64) {
     }
     set_input_guard(s, &pl, true);
     s.cache = Some(Cache { eligible: true, at: Instant::now() });
-    if shared(31) != 0.0 || shared(164) != 0.0 {
+    if arm_cyberware_ui_blocked(&pl) {
         s.previous_down = true;
         return;
     }
@@ -241,6 +340,9 @@ fn update(s: &mut State, dt: f64) {
             "RequestLeftHandCyberware"
         }
     } else {
+        if !melee_arm_allowed(&pl) {
+            return;
+        }
         "RequestActiveMeleeware"
     };
     s.cooldown = 0.75;

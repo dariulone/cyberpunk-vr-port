@@ -12,6 +12,8 @@ use super::{Eye, UNITS};
 /// finer does so at once.
 pub const HOLD_METRES: f32 = 0.08;
 pub const HOLD_TURN: f32 = 0.035;
+/// Extra tangent margin so TAA/DLSS subpixel projection jitter does not invalidate a held lens.
+pub const HOLD_SIDE: f32 = 0.02;
 /// Nearer than this in depth nothing is bounded: the near plane may cut it.
 const NEAREST: f32 = 0.02;
 
@@ -75,14 +77,15 @@ impl Lens {
             return 0.0;
         }
         // the way from the old place to the new one is inside too
-        let moved = self.per_metre * depth;
-        let depth = depth - moved;
+        let depth_new = depth / (1.0 + self.per_metre);
+        let moved = depth - depth_new;
+        let depth = depth_new;
         let t = [((e.across[0] + off + moved) / depth).min(self.side[0]), ((e.across[1] + off + moved) / depth).min(self.side[1])];
         self.per_metre * depth / (1.0 + t[0] * t[0] + t[1] * t[1]).sqrt()
     }
     /// Whether what is held still covers both eyes.
     pub fn covers(&self, at: &[i32; 3], eyes: &[Eye; 2]) -> bool {
-        self.slack > 0.0 && eyes.iter().all(|e| e.away(at) <= self.slack && self.turned(e) <= self.turn)
+        self.slack > 0.0 && eyes.iter().all(|e| e.away(at) <= self.slack && self.turned(e) <= self.turn && e.side[0] <= self.side[0] && e.side[1] <= self.side[1])
     }
     fn turned(&self, e: &Eye) -> f32 {
         let chord = |a: &[f32; 3], b: &[f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
@@ -102,7 +105,7 @@ impl Lens {
         let mut lens = Lens { axes: [right, up, ahead], ..Default::default() };
         lens.slack = eyes.iter().map(|e| e.away(at)).fold(0.0, f32::max) + HOLD_METRES;
         lens.turn = eyes.iter().map(|e| lens.turned(e)).fold(0.0, f32::max) + HOLD_TURN;
-        lens.side = [0, 1].map(|i| eyes[0].side[i].max(eyes[1].side[i]));
+        lens.side = [0, 1].map(|i| eyes[0].side[i].max(eyes[1].side[i]) + HOLD_SIDE);
         (lens.slack < 1.0 && lens.turn < 0.7).then_some(lens)
     }
 }
@@ -266,5 +269,51 @@ mod tests {
         let mut skew = p;
         skew[1] = 0.4;
         assert!(Eye::of([0; 3], v, skew, [2000, 2000]).is_none(), "sides not at a right angle");
+    }
+
+    #[test]
+    fn allowed_stays_positive_and_monotonic_for_large_per_metre() {
+        let mut lens = Lens {
+            axes: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
+            side: [1.2, 1.1],
+            slack: 0.1,
+            turn: 0.05,
+            per_metre: 0.0,
+        };
+        let ext = lens.extent(&[1.0, 10.0, 0.5], 0.5, |_| 0.5);
+        let mut prev = 0.0f32;
+        for pm in [0.01f32, 0.1, 0.5, 1.0, 2.0, 10.0] {
+            lens.per_metre = pm;
+            let a = lens.allowed(&ext, 0.0);
+            assert!(a.is_finite() && a > prev, "per_metre={pm}: allowed={a} <= prev={prev}");
+            prev = a;
+        }
+    }
+
+    #[test]
+    fn covers_rejects_wider_fov_than_held_lens() {
+        let v = view(0.0, 0.0, 0.0);
+        let narrow = projection(0.5, 0.5, 0.5, 0.5);
+        let wide = projection(1.2, 1.2, 1.2, 1.2);
+        let narrow_eyes: [Eye; 2] = core::array::from_fn(|_| Eye::of([0; 3], v, narrow, [2000, 2000]).unwrap());
+        let wide_eyes: [Eye; 2] = core::array::from_fn(|_| Eye::of([0; 3], v, wide, [2000, 2000]).unwrap());
+        let lens = Lens::between(&[0; 3], &narrow_eyes).unwrap();
+        assert!(lens.covers(&[0; 3], &narrow_eyes));
+        assert!(!lens.covers(&[0; 3], &wide_eyes), "zoom-out widens FOV beyond held lens side tangents");
+    }
+
+    #[test]
+    fn covers_absorbs_taa_subpixel_projection_jitter() {
+        let v = view(0.0, 0.0, 0.0);
+        let base = projection(0.95, 1.05, 0.9, 1.0);
+        let base_eyes: [Eye; 2] = core::array::from_fn(|_| Eye::of([0; 3], v, base, [1656, 1790]).unwrap());
+        let lens = Lens::between(&[0; 3], &base_eyes).unwrap();
+        for (jx, jy) in [(-0.002f32, -0.002f32), (0.002, -0.002), (-0.002, 0.002), (0.002, 0.002)] {
+            let mut jit = base;
+            jit[8] += jx;
+            jit[9] += jy;
+            let eyes: [Eye; 2] = core::array::from_fn(|_| Eye::of([0; 3], v, jit, [1656, 1790]).unwrap());
+            assert!(lens.covers(&[0; 3], &eyes), "subpixel TAA jitter ({jx}, {jy}) must not invalidate held lens");
+        }
     }
 }

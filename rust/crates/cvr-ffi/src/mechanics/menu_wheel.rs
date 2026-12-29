@@ -350,7 +350,7 @@ fn allowed_now(pl: &Handle, menu_open: bool) -> bool {
         return false;
     }
     let vehicle = bb_int(&bb, "Vehicle");
-    if vehicle == 4 {
+    if vehicle == 4 || super::vrik::remote_vehicle_control() {
         return false;
     }
     if bb_bool(&bb, "MountedToVehicle") && vehicle != 2 && !bb_bool(&bb, "MountedToCombatVehicle") {

@@ -292,9 +292,10 @@ pub unsafe fn note(record: *const u8, frame: u64, entry: Option<&'static Entry>)
     let s = slot(record);
     // written once a frame, so that who reads it this frame never sees it change
     let before = s.frame.load(Relaxed);
-    if before == frame || before == BUSY || s.frame.compare_exchange(before, BUSY, Acquire, Relaxed).is_err() {
+    if before >= frame || s.frame.compare_exchange(before, BUSY, AcqRel, Relaxed).is_err() {
         return;
     }
+    core::sync::atomic::fence(Release);
     for i in 0..RECORD_WORDS {
         s.record[i].store(word(record, i), Relaxed);
     }
@@ -310,7 +311,7 @@ pub unsafe fn insert(c: &Chunk, binding: *const u8, frame: u64, device: u64) -> 
     }
     let mut copy = [0u8; BINDING_BYTES];
     core::ptr::copy_nonoverlapping(binding, copy.as_mut_ptr(), BINDING_BYTES);
-    let description = engine::description(c.mesh, c.sub);
+    let Some(description) = engine::description(c.mesh, c.sub) else { return None };
     let factory = *description.add(244);
     let entry = Arc::new(Entry {
         mesh: c.mesh,
@@ -361,9 +362,11 @@ pub unsafe fn insert(c: &Chunk, binding: *const u8, frame: u64, device: u64) -> 
         ENTRIES.fetch_add(1, Relaxed);
     } else {
         // the same chunk with other contents: nobody finds the old one any more, but its range is still its own
+        core::sync::atomic::fence(SeqCst);
+        let at = super::frame().max(frame);
         let old = Arc::from_raw(old);
         ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).push(old.clone());
-        retired.push((frame, old));
+        retired.push((at, old));
     }
     Some(entry)
 }
@@ -384,6 +387,7 @@ pub fn collect(frame: u64, idle: u64) -> Vec<Arc<Entry>> {
     const LARGE: u64 = 18_000;
     let mut retired = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut resident = Vec::new();
+    let mut unlinked = Vec::new();
     for way in TABLE.iter().flatten() {
         let p = way.load(Acquire);
         // SAFETY: the table's entries are alive; only this function, `clear` and `insert` (under the lock) take them out.
@@ -404,15 +408,21 @@ pub fn collect(frame: u64, idle: u64) -> Vec<Arc<Entry>> {
                 way.store(core::ptr::null_mut(), Release);
                 ENTRIES.fetch_sub(1, Relaxed);
                 // SAFETY: the reference the table held.
-                retired.push((frame, unsafe { Arc::from_raw(p) }));
+                unlinked.push(unsafe { Arc::from_raw(p) });
             }
         }
+    }
+    if !unlinked.is_empty() {
+        core::sync::atomic::fence(SeqCst);
+        let at = super::frame().max(frame);
+        retired.extend(unlinked.into_iter().map(|e| (at, e)));
     }
     resident
 }
 /// Every entry leaves the table: they are another device's.
 pub fn clear(frame: u64) {
     let mut retired = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut unlinked = Vec::new();
     for way in TABLE.iter().flatten() {
         let p = way.swap(core::ptr::null_mut(), AcqRel);
         if !p.is_null() {
@@ -420,8 +430,13 @@ pub fn clear(frame: u64) {
             // SAFETY: the reference the table held.
             let e = unsafe { Arc::from_raw(p) };
             e.give_up(CANCELLED, 0);
-            retired.push((frame, e));
+            unlinked.push(e);
         }
+    }
+    if !unlinked.is_empty() {
+        core::sync::atomic::fence(SeqCst);
+        let at = super::frame().max(frame);
+        retired.extend(unlinked.into_iter().map(|e| (at, e)));
     }
 }
 /// Frees what left the table in a frame before `oldest`, the first one anybody may still be drawing.

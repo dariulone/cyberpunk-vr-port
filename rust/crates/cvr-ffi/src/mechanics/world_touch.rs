@@ -2,7 +2,7 @@
 //! touch_contact.lua (the original device screens touched with the rendered finger: the finger's native mesh UV ->
 //! the live ink button bounds -> that button's own device action; never UI_confirm/A). Every 0.1 s the screens within
 //! reach are discovered -- the loaded world screens' owners (VRInkWorldControllers, walked once a second or after the
-//! eyes moved 4 m: Devices within 15 m, a LiftDevice within 250 m when one of its screens is within 15 m), their
+//! eyes moved 4 m: Devices within 15 m, or any LiftDevice/PlatformDevice with a screen within 15 m), their
 //! enabled, interactable WorldWidgetComponents within 1.5 m of the eyes -- and each one's buttons collected from its
 //! ink tree (keypad digits, device action widgets, computer menus/documents/banners/links/window closes, a sleeping
 //! computer's wake target) with its vertical scroll areas. Every frame each hand's contact (VRWorldTouchPointer: ink
@@ -198,8 +198,6 @@ fn contact_step(s: &mut Hand, sample: Option<V4>, has_target: bool, dt: f64, pro
 
 /// An owner farther than this from the eyes holds no screen within touch reach.
 const OWNER_REACH_SQ: f64 = 15.0 * 15.0;
-/// A lift's floor panels belong to its LiftDevice, whose origin can lie far down the shaft.
-const FAR_OWNER_REACH_SQ: f64 = 250.0 * 250.0;
 const REWALK_SECONDS: f64 = 1.0;
 const REWALK_MOVE_SQ: f64 = 4.0 * 4.0;
 
@@ -232,6 +230,25 @@ fn screen_within(owner: &Handle, view: V4, reach_sq: f64) -> R<bool> {
     }
     Ok(false)
 }
+/// A device whose screens ride a `MovingPlatform` can travel arbitrarily far from `Entity::GetWorldPosition()`
+/// (e.g. 253 m in Megabuilding H4, 288 m in H8 Pisces, 400 m in Black Sapphire), so check its live screen position
+/// without an arbitrary origin-distance ceiling.
+fn is_far_owner(owner: &Handle) -> bool {
+    !owner.is_null()
+        // SAFETY: live entity handle from `GetOwnerEntity`.
+        && unsafe { red4ext_abi::rtti::object_class(owner.instance) }.is_some_and(|c| {
+            c.is_a(CName::hashed("LiftDevice")) || c.is_a(CName::hashed("PlatformDevice"))
+        })
+}
+fn owner_in_reach(d2: f64, far_owner: bool, screen_near: impl FnOnce() -> R<bool>) -> R<bool> {
+    if d2 < OWNER_REACH_SQ {
+        return Ok(true);
+    }
+    if far_owner {
+        return screen_near();
+    }
+    Ok(false)
+}
 /// The once-a-second walk over the loaded world screens' owners.
 fn walk(s: &mut State, view: V4) -> R<()> {
     s.near.clear();
@@ -252,7 +269,7 @@ fn walk(s: &mut State, view: V4) -> R<()> {
         }
         let o = v4(m::<[f32; 4]>(&owner, "GetWorldPosition", &[])?);
         let d2 = dist_sq(o, view);
-        if d2 < OWNER_REACH_SQ || (d2 < FAR_OWNER_REACH_SQ && is_a(&owner, "LiftDevice")? && screen_within(&owner, view, OWNER_REACH_SQ)?) {
+        if owner_in_reach(d2, is_far_owner(&owner), || screen_within(&owner, view, OWNER_REACH_SQ))? {
             s.near.push(Near { id, key, drop_point: is_a(&owner, "DropPoint")? });
         }
     }
@@ -1217,4 +1234,25 @@ pub(in crate::mechanics) fn shutdown() {
 pub(in crate::mechanics) fn detach() {
     let old = STATE.lock().unwrap_or_else(|p| p.into_inner()).take();
     drop(old);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{owner_in_reach, OWNER_REACH_SQ};
+
+    #[test]
+    fn ordinary_device_is_capped_at_owner_reach_without_screen_query() {
+        assert_eq!(owner_in_reach(10.0 * 10.0, false, || panic!("should not query screen")), Ok(true));
+        assert_eq!(owner_in_reach(OWNER_REACH_SQ, false, || panic!("should not query screen")), Ok(false));
+        assert_eq!(owner_in_reach(50.0 * 50.0, false, || panic!("should not query screen")), Ok(false));
+    }
+
+    #[test]
+    fn far_lift_or_platform_keeps_touch_above_250m_when_screen_is_near() {
+        // Issue #611: Megabuilding H4 (253.2 m), H8 Pisces (288.5 m), Black Sapphire (399.8 m), and beyond.
+        for dist in [253.2_f64, 288.5, 399.8, 1000.0] {
+            assert_eq!(owner_in_reach(dist * dist, true, || Ok(true)), Ok(true), "dist={dist}m");
+        }
+        assert_eq!(owner_in_reach(300.0 * 300.0, true, || Ok(false)), Ok(false));
+    }
 }

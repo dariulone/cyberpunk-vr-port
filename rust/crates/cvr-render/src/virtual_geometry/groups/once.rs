@@ -14,7 +14,6 @@
 
 use super::Job;
 use crate::virtual_geometry::lod::Seen;
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
 /// Books of each kind that are kept: those being recorded with or given to a queue.
@@ -69,44 +68,65 @@ pub enum Decision {
     /// By the walk of this number.
     Cut(u32),
 }
+const SEEN_WORDS: usize = core::mem::size_of::<Seen>() / 8;
+const _: () = assert!(core::mem::size_of::<Seen>() % 8 == 0);
+const JOB_WORDS: usize = core::mem::size_of::<Job>() / 4;
+const _: () = assert!(core::mem::size_of::<Job>() % 4 == 0);
+const KEY_WORDS: usize = 14;
+
 /// `Row::what` for `Decision::Whole`; else 1 and the walk's number. Above it, the book that says so: another one's word is
 /// none yet.
 const WHOLE: u32 = 0;
 struct Row {
     what: AtomicU64,
-    key: UnsafeCell<Key>,
+    key: [AtomicU32; KEY_WORDS],
+}
+impl Row {
+    fn store_key(&self, k: &Key) {
+        self.key[0].store(k.slot, Relaxed);
+        self.key[1].store(k.generation, Relaxed);
+        for (dst, &src) in self.key[2..].iter().zip(&k.transform) {
+            dst.store(src, Relaxed);
+        }
+    }
+    fn load_key(&self) -> Key {
+        Key {
+            slot: self.key[0].load(Relaxed),
+            generation: self.key[1].load(Relaxed),
+            transform: core::array::from_fn(|i| self.key[2 + i].load(Relaxed)),
+        }
+    }
 }
 pub struct Book {
     /// 0: none.
     serial: AtomicU64,
-    /// `Key::hash` of the row beside it; 0: nobody's.
+    /// Set before any thread attempts to claim a tag slot so `open` never skips clearing `tags`.
+    dirty: AtomicBool,
+    /// `(serial << 32) | (hash32 | 1)` of the row beside it; 0: nobody's.
     tags: Box<[AtomicU64]>,
     rows: Box<[Row]>,
     taken: AtomicU32,
-    jobs: Box<[UnsafeCell<Job>]>,
+    jobs: Box<[[AtomicU32; JOB_WORDS]]>,
     first: u32,
     cuts: AtomicU32,
-    seen: UnsafeCell<Seen>,
+    seen: [AtomicU64; SEEN_WORDS],
 }
-// SAFETY: a row's key is written by whoever took the row, before `what` says so, and read after; a job is written before its
-// number is given to anybody; `seen` is written while the book has no reader (`open`).
-unsafe impl Sync for Book {}
 
 static ALL: std::sync::LazyLock<[Book; BOOKS]> = std::sync::LazyLock::new(|| {
-    let zero = Key { slot: 0, generation: 0, transform: [0; 12] };
     core::array::from_fn(|b| {
         let (first, cuts) = numbers(b);
         // (twice as many places as decisions there may be, of which not all are walks)
         let rows = cuts * 4;
         Book {
             serial: AtomicU64::new(0),
+            dirty: AtomicBool::new(false),
             tags: (0..rows).map(|_| AtomicU64::new(0)).collect(),
-            rows: (0..rows).map(|_| Row { what: AtomicU64::new(0), key: UnsafeCell::new(zero) }).collect(),
+            rows: (0..rows).map(|_| Row { what: AtomicU64::new(0), key: core::array::from_fn(|_| AtomicU32::new(0)) }).collect(),
             taken: AtomicU32::new(0),
-            jobs: (0..cuts).map(|_| UnsafeCell::new(Job::default())).collect(),
+            jobs: (0..cuts).map(|_| core::array::from_fn(|_| AtomicU32::new(0))).collect(),
             first: first as u32,
             cuts: AtomicU32::new(0),
-            seen: UnsafeCell::new(Seen::default()),
+            seen: core::array::from_fn(|_| AtomicU64::new(0)),
         }
     })
 });
@@ -240,64 +260,110 @@ pub fn at(place: usize) -> (&'static Book, u64) {
 impl Book {
     fn open(&self, serial: u64, seen: &Seen) {
         self.serial.store(0, SeqCst);
-        if self.taken.swap(0, Relaxed) != 0 {
+        let dirty = self.dirty.swap(false, AcqRel);
+        if dirty || self.taken.swap(0, Relaxed) != 0 {
             self.tags.iter().for_each(|t| t.store(0, Relaxed));
         }
+        self.taken.store(0, Relaxed);
         self.cuts.store(0, Relaxed);
-        // SAFETY: nobody reads a book without its serial.
-        unsafe { *self.seen.get() = *seen };
+        // SAFETY: `Seen` is `#[repr(C)]` plain numbers with zero padding and a multiple of 8 bytes.
+        let words: [u64; SEEN_WORDS] = unsafe { core::mem::transmute(*seen) };
+        for (dst, src) in self.seen.iter().zip(words) {
+            dst.store(src, Relaxed);
+        }
         self.serial.store(serial, SeqCst);
     }
-    /// For who records the frame the book is of, or one of those it is kept for.
-    pub fn view(&self) -> &Seen {
-        // SAFETY: as in `seen`.
-        unsafe { &*self.seen.get() }
+    /// Snapshot of `seen` verified to belong to `expected_serial`.
+    pub fn seen_for(&self, expected_serial: u64) -> Option<Seen> {
+        if expected_serial == 0 || self.serial.load(Acquire) != expected_serial {
+            return None;
+        }
+        let words: [u64; SEEN_WORDS] = core::array::from_fn(|i| self.seen[i].load(Relaxed));
+        core::sync::atomic::fence(Acquire);
+        // SAFETY: words written by `open` under the same non-zero serial.
+        (self.serial.load(Relaxed) == expected_serial).then(|| unsafe { core::mem::transmute::<[u64; SEEN_WORDS], Seen>(words) })
     }
     pub fn seen(&self) -> Seen {
-        // SAFETY: written before the book was given out.
-        unsafe { *self.seen.get() }
+        loop {
+            let s = self.serial.load(Acquire);
+            if s == 0 {
+                return Seen::default();
+            }
+            if let Some(seen) = self.seen_for(s) {
+                return seen;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    /// A walk of this book, verified against `expected_serial`.
+    pub fn job_for(&self, expected_serial: u64, cut: u32) -> Option<Job> {
+        if expected_serial == 0 || self.serial.load(Acquire) != expected_serial {
+            return None;
+        }
+        let idx = cut.checked_sub(self.first)? as usize;
+        let slot = self.jobs.get(idx)?;
+        let words: [u32; JOB_WORDS] = core::array::from_fn(|i| slot[i].load(Relaxed));
+        core::sync::atomic::fence(Acquire);
+        // SAFETY: `Job` is `#[repr(C)]` plain 32-bit words with zero padding.
+        (self.serial.load(Relaxed) == expected_serial).then(|| unsafe { core::mem::transmute::<[u32; JOB_WORDS], Job>(words) })
     }
     /// A walk of this book, by its number.
     pub fn job(&self, cut: u32) -> Job {
-        // SAFETY: its number was given out after it was written, once.
-        unsafe { *self.jobs[(cut - self.first) as usize].get() }
+        let s = self.serial.load(Acquire);
+        self.job_for(s, cut).unwrap_or_default()
     }
-    fn said(&self, row: &Row) -> Decision {
-        let (now, mut spins) = (self.serial.load(Relaxed) as u32, 0u32);
+    fn said(&self, row: &Row, expected_serial: u64) -> Option<Decision> {
+        let (now, mut spins) = (expected_serial as u32, 0u32);
         loop {
             let what = row.what.load(Acquire);
             if (what >> 32) as u32 == now {
-                return match what as u32 {
+                return Some(match what as u32 {
                     WHOLE => Decision::Whole,
                     n => Decision::Cut(n - 1),
-                };
+                });
+            }
+            if self.serial.load(Acquire) != expected_serial {
+                return None;
             }
             // (the thread that decides is a few stores from its end, unless it lost its core)
             spins += 1;
             if spins > 200 { std::thread::yield_now() } else { core::hint::spin_loop() }
         }
     }
-    /// What the instance is drawn with: what was said before, or `make`'s answer: None whole, else its walk, whose number is
-    /// filled in here.
-    pub fn decide(&self, key: &Key, make: impl FnOnce() -> Option<Job>) -> Decision {
-        let tag = key.hash();
+    /// What the instance is drawn with for `expected_serial`: what was said before, or `make`'s answer: None whole, else its
+    /// walk, whose number is filled in here. Returns `Decision::Whole` if the book has moved on to another serial.
+    pub fn decide_for(&self, expected_serial: u64, key: &Key, make: impl FnOnce() -> Option<Job>) -> Decision {
+        if expected_serial == 0 || self.serial.load(Acquire) != expected_serial {
+            return Decision::Whole;
+        }
+        let hash = key.hash();
+        let tag = (expected_serial << 32) | (hash & 0xFFFF_FFFF) | 1;
         for i in 0..self.rows.len() {
-            let at = (tag >> 40) as usize + i & (self.rows.len() - 1);
+            let at = (hash >> 40) as usize + i & (self.rows.len() - 1);
             let row = &self.rows[at];
             let mut t = self.tags[at].load(Acquire);
             if t == 0 {
+                if self.serial.load(Acquire) != expected_serial {
+                    return Decision::Whole;
+                }
+                self.dirty.store(true, Release);
                 match self.tags[at].compare_exchange(0, tag, AcqRel, Acquire) {
                     Ok(_) => {
-                        // SAFETY: the row is this thread's until `what` is written.
-                        unsafe { *row.key.get() = *key };
+                        if self.serial.load(Acquire) != expected_serial {
+                            return Decision::Whole;
+                        }
+                        row.store_key(key);
                         // (what is left whole for want of a place has one, too: the next pass has to find it)
                         let full = self.taken.fetch_add(1, Relaxed) as usize >= self.rows.len() / 2;
-                        let decision = if full { None } else { make() }.map_or(Decision::Whole, |job| self.cut(job));
+                        let decision = if full { None } else { make() }.map_or(Decision::Whole, |job| self.cut(expected_serial, job));
                         let what = match decision {
                             Decision::Whole => WHOLE,
                             Decision::Cut(n) => n + 1,
                         };
-                        row.what.store(u64::from(what) | self.serial.load(Relaxed) << 32, Release);
+                        row.what.store(u64::from(what) | (expected_serial << 32), Release);
+                        if self.serial.load(Acquire) != expected_serial {
+                            return Decision::Whole;
+                        }
                         count(O_NO_ROOM, full.into());
                         count(O_DECIDED, 1);
                         count(O_CUT, u64::from(decision != Decision::Whole));
@@ -307,9 +373,15 @@ impl Book {
                 }
             }
             if t == tag {
-                let said = self.said(row);
-                // SAFETY: written before `what` was.
-                if unsafe { *row.key.get() } == *key {
+                let Some(said) = self.said(row, expected_serial) else {
+                    return Decision::Whole;
+                };
+                let stored = row.load_key();
+                core::sync::atomic::fence(Acquire);
+                if self.serial.load(Acquire) != expected_serial {
+                    return Decision::Whole;
+                }
+                if stored == *key {
                     count(O_AGAIN, 1);
                     return said;
                 }
@@ -317,14 +389,29 @@ impl Book {
         }
         Decision::Whole
     }
-    fn cut(&self, mut job: Job) -> Decision {
+    /// What the instance is drawn with: what was said before, or `make`'s answer: None whole, else its walk, whose number is
+    /// filled in here.
+    pub fn decide(&self, key: &Key, make: impl FnOnce() -> Option<Job>) -> Decision {
+        self.decide_for(self.serial.load(Acquire), key, make)
+    }
+    fn cut(&self, expected_serial: u64, mut job: Job) -> Decision {
+        if self.serial.load(Acquire) != expected_serial {
+            return Decision::Whole;
+        }
         let Ok(number) = self.cuts.fetch_update(Relaxed, Relaxed, |n| ((n as usize) < self.jobs.len()).then_some(n + 1)) else {
             count(O_NO_ROOM, 1);
             return Decision::Whole;
         };
         job.cut = self.first + number;
-        // SAFETY: the number is this thread's until it is given out.
-        unsafe { *self.jobs[number as usize].get() = job };
+        // SAFETY: `Job` is `#[repr(C)]` plain 32-bit words with zero padding.
+        let words: [u32; JOB_WORDS] = unsafe { core::mem::transmute(job) };
+        for (dst, src) in self.jobs[number as usize].iter().zip(words) {
+            dst.store(src, Relaxed);
+        }
+        core::sync::atomic::fence(Release);
+        if self.serial.load(Acquire) != expected_serial {
+            return Decision::Whole;
+        }
         Decision::Cut(job.cut)
     }
 }
@@ -450,5 +537,27 @@ pub mod tests {
         assert_eq!([301, 302, 303, 304].map(|f| (exact(f), exact_all(f))), [(true, false), (true, true), (true, true), (false, false)]);
         EXACT_ALL.store(files, SeqCst);
         EXACT.store(was, SeqCst);
+    }
+
+    #[test]
+    fn decide_for_and_said_never_spin_when_book_reopens() {
+        let _one = super::super::tests::alone();
+        let seen = Seen::default();
+        let books = fresh(&seen);
+        let b = book(books.own, true).unwrap();
+        let k = key(42, 99);
+        // Simulate a stale writer that claimed the tag slot for `books.own` without writing `what`, then book reopens.
+        let hash = k.hash();
+        let at = (hash >> 40) as usize & (b.rows.len() - 1);
+        let tag = (books.own << 32) | (hash & 0xFFFF_FFFF) | 1;
+        b.dirty.store(true, Release);
+        b.tags[at].store(tag, Release);
+        // Reopen the same book slot `KEPT` frames later: `dirty` guarantees `tags` is cleared.
+        let reopened = begin(books.own + KEPT as u64, books, false, &seen);
+        assert_eq!(b.tags[at].load(Acquire), 0);
+        // A delayed thread holding the old serial immediately gets `Decision::Whole` without spinning or writing.
+        assert_eq!(b.decide_for(books.own, &k, || panic!("must not run make on stale serial")), Decision::Whole);
+        assert!(b.seen_for(books.own).is_none());
+        assert!(b.seen_for(reopened.own).is_some());
     }
 }

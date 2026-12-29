@@ -423,6 +423,8 @@ const GRIP_OFF: f64 = 0.35;
 const LIST_EVERY: f64 = 0.25;
 const CONFIRM_WITHIN: f64 = 0.35;
 const SNUB: f64 = 1.2;
+/// How long after a shard is taken in the hand the game's prompt on it is looked at (s).
+const PROMPT_LOOK: f64 = 0.5;
 const BESIDE: f64 = 0.6;
 const USE_FOR: f32 = 0.12;
 const FLICK: f64 = 1.1;
@@ -501,6 +503,10 @@ struct Holding {
     near: bool,
     /// the nearest it came to the neck slot (m), logged when it is let go elsewhere
     closest: f64,
+    /// since when its hand could not be read (untracked)
+    lost: Option<f64>,
+    /// whether the game's prompt on it was looked at since it was switched off (logged once)
+    prompt_seen: bool,
 }
 /// What a hand holds to eat (S.eating).
 struct Eating {
@@ -766,7 +772,7 @@ fn hold_slot(w: &mut World, pl: &Handle, hand: usize) -> Option<(V3, Q)> {
     }
 }
 fn blocked_now(pl: &Handle) -> R<bool> {
-    if cvr_render::menu_lobby::active() {
+    if cvr_render::menu_lobby::active() || super::vrik::remote_vehicle_control() {
         return Ok(true);
     }
     let r = super::requests_handler()?;
@@ -1441,11 +1447,23 @@ fn hold_shard(w: &mut World, pl: &Handle, hand: usize, t: &Thing) {
         let at = super::shard_hold::pinch_world(pl, hand).map_or(w.hands[hand - 1].pos.unwrap_or(start), |(p, _)| p);
         prop = Some(super::shard_hold::Prop::spawn(hand, at, q));
     }
-    w.holding = Some(Holding { hand, thing: t.clone(), shard, start, q, since: w.time, prop, attached: false, buzz_at: 0.0, near: false, closest: f64::INFINITY });
+    w.holding = Some(Holding { hand, thing: t.clone(), shard, start, q, since: w.time, prop, attached: false, buzz_at: 0.0, near: false, closest: f64::INFINITY, lost: None, prompt_seen: false });
+    // the item stays where it was until the hand lets go: the game must not offer it meanwhile
+    super::shard_hold::offered_by_game(&t.entity, false);
     log!("[VRShard] holding the shard {} from {} in the {} hand (from Rust)\n", t.id, if shard.case { "its case" } else { "where it lay" }, if hand == 1 { "left" } else { "right" });
     haptic(hand);
 }
-/// The shard let go: a case's comes back into its case (the prop gone), one lying about back where it lay.
+/// A case whose shard was not kept: the shard shown in it again and the lid shut. One found empty (its item taken some
+/// other way while its shard was in the hand) has nothing to show, and stays open.
+fn refill_case(case: &Handle) {
+    if super::menu_rt::b(case, "IsEmpty", &[]) {
+        return;
+    }
+    super::shard_hold::case_shard_shown(case, true);
+    super::shard_hold::close_case(case);
+}
+/// The shard put back, when it can't be kept (the reach paused, its hand lost): a case's into its case (the prop gone),
+/// one lying about where it lay.
 fn let_shard_go(w: &mut World, back: bool) {
     let Some(hd) = w.holding.take() else { return };
     super::shard_hold::pinch(hd.hand, false);
@@ -1454,8 +1472,7 @@ fn let_shard_go(w: &mut World, back: bool) {
     }
     if hd.shard.case {
         if back {
-            super::shard_hold::case_shard_shown(&hd.thing.entity, true);
-            super::shard_hold::close_case(&hd.thing.entity);
+            refill_case(&hd.thing.entity);
         }
     } else {
         if hd.attached {
@@ -1465,10 +1482,14 @@ fn let_shard_go(w: &mut World, back: bool) {
             place(&hd.thing.entity, hd.start, hd.q);
         }
     }
+    if alive(&hd.thing.entity) {
+        super::shard_hold::offered_by_game(&hd.thing.entity, true);
+    }
     w.snubbed.insert(hd.thing.id, w.time + SNUB);
 }
-/// A frame of the hold: in the pinch while the grip stays closed. At the neck slot it clicks in; letting go there takes it
-/// and reads it, letting go anywhere else puts it back.
+/// A frame of the hold: in the pinch while the grip stays closed. Letting go takes it: at the neck slot, where it clicks
+/// in, it is read at once; anywhere else it is kept to be read later. A hand that can't be read for a moment still holds
+/// it.
 fn shard_frame(w: &mut World, pl: &Handle) {
     let Some(hd) = w.holding.as_ref() else { return };
     let (hand, e, case) = (hd.hand, hd.thing.entity.clone(), hd.shard.case);
@@ -1476,34 +1497,60 @@ fn shard_frame(w: &mut World, pl: &Handle) {
         let_shard_go(w, false);
         return;
     }
-    let (grip, pos) = (w.hands[hand - 1].grip, w.hands[hand - 1].pos);
-    let Some(pos) = pos.filter(|_| grip) else {
-        if w.holding.as_ref().is_some_and(|hd| hd.near) {
-            take_and_read(w, pl);
-        } else {
-            let closest = w.holding.as_ref().map_or(f64::INFINITY, |hd| hd.closest);
-            log!("[VRShard] let go away from the neck: back; it came within {:.3} m of the slot (read within {:.3}) (from Rust)\n", closest, super::shard_hold::read_range());
-            let_shard_go(w, true);
-        }
+    // its item taken some other way (the game's own prompt): the hand holds only a copy
+    if case && super::menu_rt::b(&e, "IsEmpty", &[]) {
+        log!("[VRShard] the case is empty while its shard is held: the copy dropped (from Rust)\n");
+        let_shard_go(w, false);
         return;
-    };
+    }
     let time = w.time;
+    // no ray: the hand could not be read this frame, and its grip reads open whatever the fingers do
+    let (grip, read, pos) = (w.hands[hand - 1].grip, w.hands[hand - 1].ray.is_some(), w.hands[hand - 1].pos);
+    let hd = w.holding.as_mut().expect("checked");
+    let lost_for = if read { 0.0 } else { time - *hd.lost.get_or_insert(time) };
+    if read {
+        hd.lost = None;
+    }
+    match super::shard_hold::hold_of(grip, read, lost_for) {
+        super::shard_hold::Hold::Held => {}
+        super::shard_hold::Hold::LetGo => {
+            let near = hd.near;
+            if !near {
+                log!("[VRShard] let go away from the neck; it came within {:.3} m of the slot (read within {:.3}) (from Rust)\n", hd.closest, super::shard_hold::read_range());
+            }
+            take_shard(w, pl, near);
+            return;
+        }
+        super::shard_hold::Hold::Lost => {
+            log!("[VRShard] the hand holding it was not read for {lost_for:.1} s: back (from Rust)\n");
+            let_shard_go(w, true);
+            return;
+        }
+    }
     super::shard_hold::pinch(hand, true);
     let hd = w.holding.as_mut().expect("checked");
+    if !hd.prompt_seen && time - hd.since > PROMPT_LOOK {
+        hd.prompt_seen = true;
+        log!("[VRShard] the game's prompt on the held shard is {} (from Rust)\n", if offers().0 == Some(hd.thing.id) { "still up" } else { "off" });
+    }
     if case {
         if let Some(prop) = hd.prop.as_mut() {
             prop.frame(pl);
         }
     } else if !hd.attached {
         // in the pinch, then on the hand's slot (as food is held)
-        let (p, q) = super::shard_hold::pinch_world(pl, hand).unwrap_or((pos, hd.q));
-        place(&e, p, q);
-        if time - hd.since > 0.03 {
+        let at = super::shard_hold::pinch_world(pl, hand).or(pos.map(|p| (p, hd.q)));
+        if let Some((p, q)) = at {
+            place(&e, p, q);
+        }
+        if at.is_some() && time - hd.since > 0.03 {
             let slots = h(pl, "FindComponentByName", &[Value::U64(CName::hashed("ItemAttachmentSlots").0)]).unwrap_or_else(|_| Handle::null());
             // SAFETY: the plugin's own native.
             hd.attached = !slots.is_null() && unsafe { crate::script_call::call_native::<bool>("VRAttachToSlot", &[Value::Handle(&e), Value::Handle(&slots), Value::U64(CName::hashed(HAND_SLOTS[hand - 1]).0)]) } == Some(true);
         }
     }
+    // the palm untracked: nothing to measure from this frame
+    let Some(pos) = pos else { return };
     // the nearer of the shard and the palm (as the mod measured it): the shard reaches past the fingers, and at the neck
     // the palm is what the player aims
     let shard_at = if case { hd.prop.as_ref().and_then(|p| p.world_pos()) } else { where_of(&hd.thing) };
@@ -1522,9 +1569,9 @@ fn shard_frame(w: &mut World, pl: &Handle) {
     }
     hd.near = near;
 }
-/// Let go in the neck slot: the shard moved into the inventory (a case's from the case, one lying about by its item
-/// object -- wherever the thing is), then read. If the game refuses it, the shard goes back.
-fn take_and_read(w: &mut World, pl: &Handle) {
+/// Let go: the shard moved into the inventory (a case's from the case, one lying about by its item object -- wherever the
+/// thing is), and read at once if it was in the neck slot (`read`). If the game refuses it, the shard goes back.
+fn take_shard(w: &mut World, pl: &Handle, read: bool) {
     use super::lobby_rtti::{self as rt, A};
     let Some(hd) = w.holding.take() else { return };
     let (hand, e, time) = (hd.hand, hd.thing.entity.clone(), w.time);
@@ -1533,9 +1580,9 @@ fn take_and_read(w: &mut World, pl: &Handle) {
         prop.remove();
     }
     let ts = super::game_system("GetTransactionSystem");
-    // the game's "new shard, press to read" notification skipped for this one: it is read at once
+    // read at once: the game's "new shard, press to read" notification skipped for this one; kept for later, it stays
     let expect = |item: &Option<[u8; 16]>| {
-        if let Some(it) = item {
+        if let Some(it) = item.as_ref().filter(|_| read) {
             super::shard_hold::expect_neck_read(u64::from_le_bytes(it[..8].try_into().expect("8 bytes")));
         }
     };
@@ -1552,11 +1599,13 @@ fn take_and_read(w: &mut World, pl: &Handle) {
         let io = h(&e, "GetItemObject", &[]).unwrap_or_else(|_| Handle::null());
         (!ts.is_null() && !io.is_null() && rt::call(&ts, "TakeItem", &[A::H(pl), A::H(&io)]).is_some_and(|r| super::lobby_rtti::Val::of(&r).bool()), hd.shard.item)
     };
-    log!("[VRShard] let go in the neck slot: {} (from Rust)\n", if taken { "taken" } else { "the game refused it: back" });
+    log!("[VRShard] let go{}: {} (from Rust)\n", if read { " in the neck slot" } else { "" }, if taken { "taken" } else { "the game refused it: back" });
+    if alive(&e) {
+        super::shard_hold::offered_by_game(&e, true);
+    }
     if !taken {
         if hd.shard.case {
-            super::shard_hold::case_shard_shown(&e, true);
-            super::shard_hold::close_case(&e);
+            refill_case(&e);
         } else if alive(&e) {
             place(&e, hd.start, hd.q);
         }
@@ -1564,6 +1613,9 @@ fn take_and_read(w: &mut World, pl: &Handle) {
         return;
     }
     haptic(hand);
+    if !read {
+        return;
+    }
     match item {
         Some(item) => read_now(pl, &item),
         None => log!("[VRShard] the shard's item is unknown; the game's own notification is all there is (from Rust)\n"),
@@ -1705,7 +1757,7 @@ fn world_update(w: &mut World, dt: f64, marks: &mut [Option<Mark>; 2]) {
             }
         }
     }
-    // the hand holding a shard keeps its grip closed, so it chooses nothing below; the other hand goes on
+    // the hand holding a shard chooses nothing below; the other hand goes on
     if w.holding.is_some() {
         shard_frame(w, &pl);
     }
@@ -1732,7 +1784,8 @@ fn world_update(w: &mut World, dt: f64, marks: &mut [Option<Mark>; 2]) {
         let mut score: Option<f64> = None;
         for hand in 1..=2 {
             let hd = &w.hands[hand - 1];
-            if !(hd.grip && hd.grip_prev) && !super::door_panel::owns_hand(hand - 1) {
+            let holds_shard = w.holding.as_ref().is_some_and(|s| s.hand == hand);
+            if !(hd.grip && hd.grip_prev) && !holds_shard && !super::door_panel::owns_hand(hand - 1) {
                 if let Some((i, kind, by)) = choose(w, hd) {
                     let sc = if kind == Kind::Near { 0.0 } else { 10.0 } + by;
                     if score.is_none_or(|s| sc < s) {

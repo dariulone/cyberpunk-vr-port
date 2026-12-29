@@ -45,6 +45,7 @@ struct Dump {
 }
 #[derive(Default)]
 struct State {
+    device: usize,
     dumps: Vec<Dump>,
     fence: Option<ID3D12Fence>,
     next: u64,
@@ -151,8 +152,13 @@ unsafe fn record(list: usize, stage: u32, frame: u32, all: &[(ID3D12Resource, D3
         l.ResourceBarrier(&end);
     }
 
+    let dev = device.as_raw() as usize;
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = guard.get_or_insert_with(State::default);
+    if s.device != 0 && s.device != dev {
+        *s = State::default();
+    }
+    s.device = dev;
     if s.fence.is_none() {
         s.fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok();
     }

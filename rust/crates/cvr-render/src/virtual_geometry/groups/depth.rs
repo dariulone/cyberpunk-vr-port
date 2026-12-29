@@ -65,12 +65,13 @@ static COPIES: Mutex<Option<Copies>> = Mutex::new(None);
 /// The lists there are, and those of them that wait for the queue.
 static ALL: AtomicU32 = AtomicU32::new(0);
 static WAITING: AtomicU32 = AtomicU32::new(0);
+static SERIAL: AtomicU64 = AtomicU64::new(1);
 fn with<R>(f: impl FnOnce(&mut Copies) -> R) -> R {
     let mut guard = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let c = guard.get_or_insert_with(Copies::default);
     let r = f(c);
     WAITING.store(c.lists.values().filter(|(_, given)| !given).count() as u32, Release);
-    ALL.store(c.lists.len() as u32, Release);
+    ALL.store((c.lists.len() + usize::from(!c.old.is_empty())) as u32, Release);
     r
 }
 
@@ -123,7 +124,8 @@ pub unsafe fn copy(list: usize, frame: u64) {
     ManuallyDrop::drop(&mut from.pResource);
     l.ResourceBarrier(&[transition(&info.resource, source, written), transition(&to, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
     of_depth(6);
-    with(|c| c.lists.insert(list, (Depth { pixels: to, pitch: at.Footprint.RowPitch, eyes, frame }, false)));
+    let serial = SERIAL.fetch_add(1, Relaxed);
+    with(|c| c.lists.insert(list, (Depth { pixels: to, pitch: at.Footprint.RowPitch, eyes, frame, serial }, false)));
 }
 /// The depth of this frame, if a list that copied it was given to the queue already.
 pub fn drawn(frame: Option<u64>) -> Option<gpu::Depth> {
@@ -148,8 +150,12 @@ pub fn given(lists: &[usize]) {
             if let Some((d, given)) = c.lists.get_mut(l).filter(|(_, given)| !given) {
                 of_depth(7);
                 *given = true;
-                // (that of a target that is gone since is not asked for)
-                c.given = c.to.as_ref().is_some_and(|t| t.0 == d.pixels).then(|| d.clone());
+                // (that of a target that is gone since is not asked for; never clobber a newer depth copy)
+                if c.to.as_ref().is_some_and(|t| t.0 == d.pixels)
+                    && c.given.as_ref().is_none_or(|g| d.frame > g.frame || (d.frame == g.frame && d.serial >= g.serial))
+                {
+                    c.given = Some(d.clone());
+                }
             }
         }
     });

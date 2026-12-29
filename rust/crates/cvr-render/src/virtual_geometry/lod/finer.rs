@@ -123,28 +123,31 @@ struct Row {
     finest: AtomicU32,
     errors: [AtomicU32; 8],
     triangles: [AtomicU32; 8],
-    /// The frame a level was last looked at in (32 bits), and `Why` below it.
+    /// The frame a level's mesh trees were last looked at in (32 bits), and below it:
+    /// `STATE_TREES` (waiting), `STATE_MATERIAL` (non-rigid factory), or the `whole` triangle count.
     state: [AtomicU64; 8],
 }
+const STATE_TREES: u32 = u32::MAX;
+const STATE_MATERIAL: u32 = u32::MAX - 1;
 const ROWS: usize = 4096;
 static MESHES: [Row; ROWS] = [const { Row { turn: AtomicU32::new(0), count: AtomicU32::new(0), mesh: AtomicUsize::new(0), bindings: AtomicUsize::new(0), finest: AtomicU32::new(0), errors: [const { AtomicU32::new(0) }; 8], triangles: [const { AtomicU32::new(0) }; 8], state: [const { AtomicU64::new(0) }; 8] } }; ROWS];
 impl Row {
     fn of(mesh: usize) -> &'static Row {
         &MESHES[(mesh as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize >> 52]
     }
-    fn get(&self, mesh: usize, count: u32, bindings: usize) -> Option<Errors> {
+    fn get(&self, mesh: usize, count: u32, bindings: usize) -> Option<(u32, Errors)> {
         let turn = self.turn.load(Acquire);
         if turn & 1 != 0 || self.mesh.load(Relaxed) != mesh || self.count.load(Relaxed) != count || self.bindings.load(Relaxed) != bindings {
             return None;
         }
         let e = Errors { count, bindings, finest: self.finest.load(Relaxed) as u8, errors: core::array::from_fn(|i| f32::from_bits(self.errors[i].load(Relaxed))), triangles: core::array::from_fn(|i| self.triangles[i].load(Relaxed)) };
         core::sync::atomic::fence(Acquire);
-        (self.turn.load(Relaxed) == turn).then_some(e)
+        (self.turn.load(Relaxed) == turn).then_some((turn, e))
     }
-    fn put(&self, mesh: usize, e: &Errors) {
+    fn put(&self, mesh: usize, e: &Errors) -> Option<u32> {
         let turn = self.turn.load(Relaxed);
         if turn & 1 != 0 || self.turn.compare_exchange(turn, turn + 1, Acquire, Relaxed).is_err() {
-            return; // (another thread has one for it)
+            return None; // (another thread has one for it)
         }
         core::sync::atomic::fence(Release);
         self.mesh.store(mesh, Relaxed);
@@ -154,7 +157,9 @@ impl Row {
         self.errors.iter().zip(e.errors).for_each(|(to, e)| to.store(e.to_bits(), Relaxed));
         self.triangles.iter().zip(e.triangles).for_each(|(to, n)| to.store(n, Relaxed));
         self.state.iter().for_each(|s| s.store(0, Relaxed));
-        self.turn.store(turn + 2, Release);
+        let next = turn.wrapping_add(2);
+        self.turn.store(next, Release);
+        Some(next)
     }
 }
 /// Meshes asked for at a time: every one is read back from the GPU.
@@ -238,7 +243,7 @@ pub unsafe fn choose(proxy: usize, level: i8) -> i8 {
         return given;
     }
     let held = last.filter(|l| l.0 < level && now.wrapping_sub(l.1) <= KEPT).map(|l| l.0);
-    match chosen(proxy, level, s, limit / px, held) {
+    match chosen(proxy, level, &s, limit / px, held) {
         Some((given, more)) => {
             said.put(proxy, level, given, now, more);
             given
@@ -262,18 +267,21 @@ unsafe fn chosen(proxy: usize, level: i8, s: &Snapshot, times: f32, held: Option
         return stays;
     };
     let (count, bindings) = engine::mesh(mesh);
+    if count == 0 || bindings < 0x10000 {
+        return stays;
+    }
     let body = Body { bounds: core::ptr::read_unaligned((proxy + 80) as *const [f32; 6]), scale };
     if !body.bounds.iter().all(|v| v.is_finite()) || !(0..3).all(|a| body.bounds[a] <= body.bounds[a + 3]) {
         return stays;
     }
     let Some(allowed) = allowed(&body, &s.lens, &s.eye, times * pressure(s.frame)) else { return stays };
     let row = Row::of(mesh);
-    let known = row.get(mesh, count, bindings).or_else(|| {
+    let known = row.get(mesh, count, bindings).map(|(t, e)| (Some(t), e)).or_else(|| {
         let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&mesh).copied().filter(|e| (e.count, e.bindings) == (count, bindings))?;
-        row.put(mesh, &known);
-        Some(known)
+        let turn = row.put(mesh, &known);
+        Some((turn, known))
     });
-    let Some(e) = known else {
+    let Some((row_turn, e)) = known else {
         // the most it can be off by is not too much: nobody needs to know
         let half: [f32; 3] = core::array::from_fn(|a| 0.5 * (body.bounds[a + 3] - body.bounds[a]));
         if dot(&half, &half).sqrt() * MOST > allowed {
@@ -282,7 +290,7 @@ unsafe fn chosen(proxy: usize, level: i8, s: &Snapshot, times: f32, held: Option
             let place = &ASKED[(mesh >> 6) % ASKED.len()];
             let last = place.load(Relaxed);
             if s.frame >= last + 16 && place.compare_exchange(last, s.frame, Relaxed, Relaxed).is_ok() {
-                look(proxy, mesh, count, None, level as usize, s.frame);
+                look(mesh, count, None, s.frame);
             }
         }
         return stays;
@@ -301,10 +309,11 @@ unsafe fn chosen(proxy: usize, level: i8, s: &Snapshot, times: f32, held: Option
     }
     tally(F_OFF, 1);
     let best = (e.finest + 1..level as u8).rev().find(|&l| e.triangles[usize::from(l)] != 0 && fits(l)).unwrap_or(e.finest);
+    let theirs = e.triangles[level as usize];
     // (what is shown stays until the one that is to follow it is there)
-    let mut why = state(row, proxy, mesh, count, best, level, s.frame);
+    let mut why = state(row, row_turn, proxy, mesh, count, best, theirs, s.frame);
     let mut given = best;
-    if why != Why::Ready as u32 && shown >= e.finest as i8 && (shown as u8) < best && state(row, proxy, mesh, count, shown as u8, level, s.frame) == Why::Ready as u32 {
+    if why != Why::Ready as u32 && shown >= e.finest as i8 && (shown as u8) < best && state(row, row_turn, proxy, mesh, count, shown as u8, theirs, s.frame) == Why::Ready as u32 {
         (why, given) = (Why::Ready as u32, shown as u8);
     }
     if why != Why::Ready as u32 {
@@ -339,39 +348,78 @@ unsafe fn chosen(proxy: usize, level: i8, s: &Snapshot, times: f32, held: Option
 unsafe fn stretched(proxy: usize) -> Option<f32> {
     let u = |at: usize| core::ptr::read_unaligned((proxy + at) as *const u32);
     let (array, n, index) = (core::ptr::read_unaligned((proxy + 264) as *const usize), u(272), u(276));
-    let (first, n) = match () {
-        _ if array == 0 && index == u32::MAX => ((proxy + 24) as *const u8, 1),
-        _ if n == 0 || n > INSTANCES || u(232) >> 16 & 0x2000 != 0 => return None,
-        _ if index != u32::MAX => (engine::persistent_transforms(u64::from(index) << 33, n)?.cast::<u8>(), n),
-        _ => (array as *const u8, n),
-    };
     let mut most = 0.0f32;
-    for i in 0..n as usize {
-        let f = |k: usize| core::ptr::read_unaligned(first.add(48 * i + 4 * k).cast::<f32>());
+    let check = |w: [u32; 12], most: &mut f32| -> bool {
+        let f = |k: usize| f32::from_bits(w[k]);
         let one = stretch(&core::array::from_fn(|c| [f(c), f(4 + c), f(8 + c)]));
         if !(one > 1e-6 && one < 1e6) {
+            return false;
+        }
+        *most = (*most).max(one);
+        true
+    };
+    if array == 0 && index == u32::MAX {
+        let w: [u32; 12] = core::ptr::read_unaligned((proxy + 24) as *const [u32; 12]);
+        return check(w, &mut most).then_some(most);
+    }
+    if n == 0 || n > INSTANCES || u(232) >> 16 & 0x2000 != 0 {
+        return None;
+    }
+    if index != u32::MAX {
+        let word = u64::from(index) << 33;
+        for i in 0..n {
+            if !check(engine::persistent_words_of(word, i)?, &mut most) {
+                return None;
+            }
+        }
+        return Some(most);
+    }
+    let first = array as *const u8;
+    for i in 0..n as usize {
+        let w: [u32; 12] = core::ptr::read_unaligned(first.add(48 * i).cast::<[u32; 12]>());
+        if !check(w, &mut most) {
             return None;
         }
-        most = most.max(one);
     }
     Some(most)
 }
-/// What is known of a level's trees (`Why`), looked at again when that is a while ago: soon, while it waits.
-unsafe fn state(row: &Row, proxy: usize, mesh: usize, count: u32, own: u8, level: i8, frame: u64) -> u32 {
+/// Evaluates mesh-intrinsic tree readiness (cached in `row.state` only while `row.turn == row_turn`)
+/// plus proxy-specific material/triangle checks (`still`, `whole <= WHOLE + 2 * theirs`).
+#[allow(clippy::too_many_arguments)]
+unsafe fn state(row: &Row, row_turn: Option<u32>, proxy: usize, mesh: usize, count: u32, own: u8, theirs: u32, frame: u64) -> u32 {
+    let evaluate = |raw: u32| -> u32 {
+        match raw {
+            STATE_TREES => Why::Trees as u32,
+            STATE_MATERIAL => Why::Material as u32,
+            whole if whole > WHOLE + 2 * theirs => Why::Whole as u32,
+            _ if !still(proxy, own) => Why::Material as u32,
+            _ => Why::Ready as u32,
+        }
+    };
+    let Some(turn) = row_turn.filter(|&t| row.turn.load(Acquire) == t) else {
+        return evaluate(look(mesh, count, Some(own), frame));
+    };
     let place = &row.state[usize::from(own)];
-    let state = place.load(Relaxed);
-    let why = state as u32;
-    let again = if why == Why::Ready as u32 { 64 } else { 8 };
-    if state != 0 && (frame as u32).wrapping_sub((state >> 32) as u32) < again {
-        return why;
+    let cached = place.load(Acquire);
+    core::sync::atomic::fence(Acquire);
+    if row.turn.load(Relaxed) != turn {
+        return evaluate(look(mesh, count, Some(own), frame));
+    }
+    let val = cached as u32;
+    let again = if val < STATE_MATERIAL { 64 } else { 8 };
+    if cached != 0 && (frame as u32).wrapping_sub((cached >> 32) as u32) < again {
+        return evaluate(val);
     }
     // (by one thread, the others go by what was found last)
-    if place.compare_exchange(state, frame << 32 | u64::from(why.max(Why::Trees as u32)), Relaxed, Relaxed).is_err() {
-        return why;
+    let pending = if cached != 0 { val } else { STATE_TREES };
+    if row.turn.load(Acquire) != turn || place.compare_exchange(cached, frame << 32 | u64::from(pending), AcqRel, Relaxed).is_err() {
+        return evaluate(pending);
     }
-    let found = look(proxy, mesh, count, Some(own), level as usize, frame);
-    place.store(frame << 32 | found as u64, Relaxed);
-    found as u32
+    let found = look(mesh, count, Some(own), frame);
+    if row.turn.load(Acquire) == turn {
+        let _ = place.compare_exchange(frame << 32 | u64::from(pending), frame << 32 | u64::from(found), Release, Relaxed);
+    }
+    evaluate(found)
 }
 /// A frame (32 bits) and the triangles more than the engine's that were given in it.
 static SPENT: Apart<AtomicU64> = Apart(AtomicU64::new(0));
@@ -416,52 +464,56 @@ fn room(frame: u64, triangles: u32) -> bool {
     })
     .is_ok()
 }
-/// Whether a level of the mesh can be drawn by its trees in the place of `level`; those that are not there are asked for.
+/// Whether a level of the mesh has ready trees, returning `STATE_TREES` / `STATE_MATERIAL` or the `whole` triangle count.
 /// `own` None: nothing is known of the mesh yet, one of its trees is asked for, and the builder measures it with that.
-unsafe fn look(proxy: usize, mesh: usize, count: u32, own: Option<u8>, level: usize, frame: u64) -> Why {
+unsafe fn look(mesh: usize, count: u32, own: Option<u8>, frame: u64) -> u32 {
     let least = super::super::groups::CyberpunkVR_VirtualGeometryGroupTreeLeast.load(Relaxed).saturating_mul(3);
-    let chunks = || (0..count.min(1024) as u16).map(|sub| (sub, engine::lod_mask(mesh, sub), engine::of_mesh(mesh, sub)));
-    let mask = chunks().fold(0, |m, c| m | c.1);
+    let mut chunks = Vec::with_capacity(count.min(1024) as usize);
+    for sub in 0..count.min(1024) as u16 {
+        let Some(c) = engine::of_mesh(mesh, sub) else { return STATE_TREES };
+        chunks.push((sub, engine::lod_mask(mesh, sub), c));
+    }
+    let mask = chunks.iter().fold(0, |m, c| m | c.1);
     if mask == 0 {
-        return Why::Trees;
+        return STATE_TREES;
     }
     let lowest = mask.trailing_zeros() as u8;
     let unknown = own.is_none();
     let own = own.unwrap_or(lowest);
-    let (mut whole, mut theirs, mut waiting) = (0u32, 0u32, false);
-    if chunks().any(|c| c.1 >> own & 1 != 0 && engine::factory(mesh, c.0) != engine::RIGID) {
-        return Why::Material;
+    let (mut whole, mut waiting) = (0u32, false);
+    if chunks.iter().any(|c| c.1 >> own & 1 != 0 && engine::factory(mesh, c.0) != engine::RIGID) {
+        return STATE_MATERIAL;
     }
-    let largest = chunks().filter(|c| c.1 >> own & 1 != 0).map(|c| c.2.indices).max().unwrap_or(0);
+    let largest = chunks.iter().filter(|c| c.1 >> own & 1 != 0).map(|c| c.2.indices).max().unwrap_or(0);
     // (entries are not freed while this thread is making the frame)
     if !ledger::making(frame, super::frame) {
         ledger::made();
-        return Why::Trees;
+        return STATE_TREES;
     }
-    for (sub, mask, c) in chunks() {
-        if mask >> level & 1 != 0 {
-            theirs += c.indices / 3;
-        }
+    for (sub, mask, c) in &chunks {
         if mask >> own & 1 == 0 {
             continue;
         }
         if c.indices < least && !(unknown && c.indices == largest) {
-            whole += c.indices / 3;
+            whole = whole.saturating_add(c.indices / 3);
             continue;
         }
-        let binding = engine::binding(mesh, sub);
-        match table::find(&c, binding, frame) {
+        let Some(binding) = engine::binding(mesh, *sub) else {
+            waiting = true;
+            continue;
+        };
+        match table::find(c, binding, frame) {
             Some(e) if e.tree_in(frame).is_some() => {
                 e.used.store(frame, Relaxed);
             }
             Some(e) => {
                 e.used.store(frame, Relaxed);
-                if e.state.load(Relaxed) == table::NOTHING { whole += c.indices / 3 } else { waiting = true }
+                if e.state.load(Relaxed) == table::NOTHING { whole = whole.saturating_add(c.indices / 3) } else { waiting = true }
             }
             None => {
                 waiting = true;
                 #[cfg(feature = "rust-build")]
-                super::service::request(&c, binding, frame);
+                super::service::request(c, binding, frame);
             }
         }
         if unknown {
@@ -469,11 +521,10 @@ unsafe fn look(proxy: usize, mesh: usize, count: u32, own: Option<u8>, level: us
         }
     }
     ledger::made();
-    match () {
-        _ if waiting || unknown => Why::Trees,
-        _ if whole > WHOLE + 2 * theirs => Why::Whole,
-        _ if !still(proxy, own) => Why::Material,
-        _ => Why::Ready,
+    if waiting || unknown {
+        STATE_TREES
+    } else {
+        whole.min(STATE_MATERIAL - 1)
     }
 }
 /// The materials of a proxy's level move nothing in any pass: its trees may stand for it.
@@ -537,11 +588,11 @@ mod tests {
         assert!(!missing(mesh, 7, 0x5000) && missing(mesh, 8, 0x5000) && missing(mesh, 7, 0x5010));
         let row = Row::of(mesh);
         row.put(mesh, &e);
-        assert_eq!(row.get(mesh, 7, 0x5000), Some(e));
+        assert_eq!(row.get(mesh, 7, 0x5000).map(|(_, e)| e), Some(e));
         // another mesh in its place, cut into as many chunks: what is known is that one's
         let other = Errors { errors: [0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], ..e };
         publish(mesh, other);
-        assert_eq!(row.get(mesh, 7, 0x5000), Some(other));
+        assert_eq!(row.get(mesh, 7, 0x5000).map(|(_, e)| e), Some(other));
         assert_eq!([row.get(mesh, 8, 0x5000), row.get(mesh, 7, 0x5010), row.get(mesh + 16, 7, 0x5000)], [None; 3]);
     }
     #[test]

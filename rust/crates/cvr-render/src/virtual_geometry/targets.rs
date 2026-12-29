@@ -124,6 +124,15 @@ pub fn present() {
         sweep();
     }
 }
+/// Swapchain resize: releases every RTV (including backbuffers) and sweeps dead DSVs while preserving live scene DSVs.
+pub fn clear_rtvs() {
+    let removed: Vec<_> = with(|t| {
+        let keys: Vec<usize> = t.iter().filter(|(_, info)| !info.is_dsv).map(|(&h, _)| h).collect();
+        keys.into_iter().filter_map(|h| t.remove(&h)).collect()
+    });
+    drop(removed);
+    sweep();
+}
 /// The device is another one.
 pub fn clear() {
     let all = with(core::mem::take);
@@ -204,6 +213,29 @@ mod tests {
             assert_eq!(with(|t| t.len()), 2, "the depth's two");
             clear();
             assert_eq!(references(&depth), 1);
+        }
+    }
+
+    #[test]
+    fn clear_rtvs_drops_rtvs_and_preserves_live_dsvs() {
+        unsafe {
+            let _one = super::super::groups::tests::alone();
+            let rig = Rig::new();
+            let device = &rig.gpu.device;
+            clear();
+            let live_dsv = texture(device, 512);
+            let dead_dsv = texture(device, 512);
+            let live_rtv = texture(device, 512);
+            note(live_dsv.as_raw(), 0, 101, true);
+            note(dead_dsv.as_raw(), 0, 102, true);
+            note(live_rtv.as_raw(), 0, 103, false);
+            drop(dead_dsv);
+            clear_rtvs();
+            assert!(lookup(101).is_some_and(|t| t.resource == live_dsv && t.is_dsv), "live DSV must survive swapchain resize");
+            assert!(lookup(102).is_none(), "dead DSV must be swept");
+            assert!(lookup(103).is_none(), "RTV must be released before ResizeBuffers");
+            assert_eq!(references(&live_rtv), 1, "RTV texture has no remaining table reference");
+            clear();
         }
     }
 }

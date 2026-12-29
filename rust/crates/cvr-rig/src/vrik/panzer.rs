@@ -102,13 +102,10 @@ fn diagnostics() -> bool {
     // SAFETY: a plain exported int.
     unsafe { CyberpunkVR_RuntimeDiagnostics != 0 }
 }
-/// XrDiagNowUs: QPC microseconds (diagnostics stamps).
+/// XrDiagNowUs: QPC microseconds (diagnostics stamps, overflow-free).
 fn diag_now_us() -> u64 {
     let (now, freq) = super::env::qpc();
-    if freq == 0 {
-        return 0;
-    }
-    (now * 1_000_000 / freq) as u64
+    cvr_host::qpc_to_us(now, freq)
 }
 /// ReadFloatArraySafe: float by float, stopping at the first that cannot be read.
 fn read_floats(at: usize, out: &mut [f32]) -> bool {

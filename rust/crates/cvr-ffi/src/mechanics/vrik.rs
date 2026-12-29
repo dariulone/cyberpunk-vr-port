@@ -47,6 +47,22 @@ pub(super) fn body_carrying_state() -> i32 {
     BODY_CARRYING_STATE.load(Ordering::Relaxed)
 }
 
+#[inline]
+fn set_remote_vehicle_control(active: bool, tpp: bool) {
+    cvr_render::vrcore_exports::g_isRemoteControllingVehicle.store(active, Ordering::Relaxed);
+    cvr_render::vrcore_exports::g_isRemoteVehicleCameraTpp.store(active && tpp, Ordering::Relaxed);
+}
+
+#[inline]
+pub(in crate::mechanics) fn clear_remote_vehicle_control() {
+    set_remote_vehicle_control(false, false);
+}
+
+#[inline]
+pub(in crate::mechanics) fn remote_vehicle_control() -> bool {
+    cvr_render::vrcore_exports::g_isRemoteControllingVehicle.load(Ordering::Relaxed)
+}
+
 struct State {
     /// The FPS lock's quarter-second clock and the value the settings last took (-1 none).
     fps_lock_timer: f64,
@@ -129,10 +145,19 @@ fn push_locomotion(player: &Handle) -> R<()> {
     }
     let bb = super::boards::psm_board(player)?;
     if bb.is_null() {
+        clear_remote_vehicle_control();
         return Ok(());
     }
     let int = |name: &'static str| -> R<i32> { get::<i32>(&bb, "GetInt", cached_field("PlayerStateMachine", name)?) };
     let flag = |name: &'static str| -> bool { cached_field("PlayerStateMachine", name).and_then(|f| get::<bool>(&bb, "GetBool", f)).unwrap_or(false) };
+    // Issue #608: Carhacker / quest Take Control (`VehicleRemoteControlDrive`) keeps V on foot (`g_isInVehicle=false`)
+    // with weapons force-unequipped; publish dedicated flags from PlayerStateMachine so RT/LT/steering pass through.
+    let remote_veh_id = cached_field("PlayerStateMachine", "EntityIDVehicleRemoteControlled")
+        .and_then(|f| get::<u64>(&bb, "GetEntityID", f))
+        .unwrap_or(0);
+    let remote_veh = remote_veh_id != 0;
+    let remote_veh_tpp = remote_veh && flag("IsVehicleRemoteControlCameraTPP");
+    set_remote_vehicle_control(remote_veh, remote_veh_tpp);
     // Item #18: disable PhysHands inside elevator cabs so vertical cab travel never pulls hands away from the body.
     cvr_rig::vrik::physhands::set_in_moving_elevator(flag("IsPlayerInsideMovingElevator") || flag("IsPlayerInsideElevator"));
     let (loco, loco_det, vision) = (int("Locomotion")?, int("LocomotionDetailed")?, int("Vision")?);
@@ -235,11 +260,15 @@ fn pump(s: &mut State, dt: f64) -> R<()> {
         }
     }
     if player.is_null() {
+        clear_remote_vehicle_control();
         return Ok(());
     }
-    if push_locomotion(&player).is_err() && !s.loco_warned {
-        s.loco_warned = true;
-        log!("[VRIK] locomotion state unavailable -- sprint crouch gate off\n");
+    if push_locomotion(&player).is_err() {
+        clear_remote_vehicle_control();
+        if !s.loco_warned {
+            s.loco_warned = true;
+            log!("[VRIK] locomotion state unavailable -- sprint crouch gate off\n");
+        }
     }
     let _ = apply_cam_write(s, &player);
     // The sprint animation's input zeroed every frame (the state machine re-asserts it on sprint entry). The static is

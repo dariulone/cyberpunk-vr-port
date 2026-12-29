@@ -7,8 +7,8 @@
 use core::ffi::{c_char, CStr};
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-/// The setting now in force (on by default: Mode 7).
-static SETTING: AtomicBool = AtomicBool::new(true);
+/// The setting now in force (off by default).
+static SETTING: AtomicBool = AtomicBool::new(false);
 
 pub fn setting() -> bool {
     SETTING.load(Relaxed)
@@ -36,21 +36,21 @@ fn parse(text: &str) -> bool {
         let (key, value) = line.split_once('=')?;
         (key.trim() == "xr_virtual_geometry").then(|| value.trim().parse::<u32>().unwrap_or(0) != 0)
     };
-    text.lines().filter_map(of).last().unwrap_or(true)
+    text.lines().filter_map(of).last().unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn a_missing_key_is_on_a_broken_or_zero_key_is_off_and_every_older_number_is_on() {
+    fn a_missing_key_is_off_a_broken_or_zero_key_is_off_and_every_older_number_is_on() {
         for (text, on) in [
             ("xr_vrs=2\nxr_virtual_geometry=1\n", true),
             ("xr_virtual_geometry = 2\r\n", true),
             ("xr_virtual_geometry=8\n", true),
             ("xr_virtual_geometry=100\n", true),
-            ("xr_vrs=2\n", true),
-            ("", true),
+            ("xr_vrs=2\n", false),
+            ("", false),
             ("xr_virtual_geometry=0\n", false),
             ("xr_virtual_geometry=-1\n", false),
             ("xr_virtual_geometry=on\n", false),
@@ -75,10 +75,10 @@ mod tests {
         Mode.store(groups::MODE, Relaxed);
         set(parse("xr_virtual_geometry=0\n"));
         assert_eq!(Mode.load(Relaxed), groups::MODE);
+        set(parse("xr_vrs=2\n"));
+        assert_eq!(Mode.load(Relaxed), groups::MODE, "missing key (default off) while already off changes nothing");
         set(true);
         Mode.store(0, Relaxed);
-        set(parse("xr_vrs=2\n"));
-        assert_eq!(Mode.load(Relaxed), 0, "missing key (default on) while already on changes nothing");
         set(parse("xr_virtual_geometry=3\n"));
         assert_eq!(Mode.load(Relaxed), 0, "the same setting read once more changes nothing");
         SETTING.store(was, Relaxed);

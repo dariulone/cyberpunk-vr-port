@@ -220,8 +220,10 @@ pub struct LiveControls {
     pub xrShardGuideRange: f32,
     /// Smart guns notice targets and draw their targeting frame where 0 = the head looks (default), 1 = the eyes look
     pub xrSmartLinkEyes: i32,
+    /// Blade Protocol: 1 = trigger + wrist flick deploys/folds Mantis Blades (default), 0 = off (use B / Weapon Wheel)
+    pub bpTriggerDeploy: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControls>() == 604);
+const _: () = assert!(core::mem::size_of::<LiveControls>() == 608);
 
 impl LiveControls {
     /// `LiveControls{}`: the default member initializers of include/Core/LiveControls.hpp, zero elsewhere.
@@ -377,6 +379,7 @@ impl LiveControls {
             xrShardReadRange: 0.12,
             xrShardGuideRange: 0.22,
             xrSmartLinkEyes: 0,
+            bpTriggerDeploy: 1,
     };
 }
 
@@ -427,7 +430,7 @@ mod default_tests {
     /// include/Core/LiveControls.hpp).
     #[test]
     fn default_is_the_cpp_value() {
-        const CPP: [&str; 16] = [
+        const CPP: [&str; 17] = [
             "000000000000000000000000000000000000000000000000000000000000000000000000010000000000704201000000",
             "0000000000000000000000400000964200008c420000c03f00000000010000000000803f0000803f0000000000000000",
             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -453,6 +456,8 @@ mod default_tests {
             "00000000010000008fc2f53dae47613e",
             // xrSmartLinkEyes (0) (Rust only, 2026-12-19)
             "00000000",
+            // bpTriggerDeploy (1) (Rust only, 2026-12-29)
+            "01000000",
         ];
         let expected: Vec<u8> = CPP
             .concat()

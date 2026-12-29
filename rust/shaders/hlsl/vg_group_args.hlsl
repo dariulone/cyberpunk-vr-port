@@ -251,24 +251,31 @@ void main(uint i : SV_DispatchThreadID)
         // (0: out of the pages, 2: out of a large mesh's lists, when there are any; whatever else it says, the chunk as it is)
         else if (cut.w == 0 || (cut.w == 2 && LargeBytes != 0))
         {
-            const bool large = cut.w == 2;
-            const uint2 from = large ? uint2(LargeIndicesLow, LargeIndicesHigh) : uint2(OutputLow, OutputHigh);
-            const uint2 stored = large ? uint2(LargeLow, LargeHigh) : uint2(PagesLow, PagesHigh);
-            const uint bytes = large ? LargeBytes : PageBytes;
-            // (D3D12_INDEX_BUFFER_VIEW of 32 bits an index)
-            const uint low = from.x + cut.x * 4;
-            list = uint4(low, from.y + (low < from.x), max(cut.y, 1) * 4, 42);
-            indices = cut.y;
-            // the same streams, one behind the other in each vertex
-            const uint size = vertices[0].w + vertices[1].w + vertices[2].w + vertices[3].w;
-            uint at = cut.z;
-            for (uint s = 0; s < 4; ++s)
-                if (vertices[s].w)
-                {
-                    const uint begin = stored.x + at, stride = vertices[s].w;
-                    vertices[s] = uint4(begin, stored.y + (begin < stored.x), bytes - at, size);
-                    at += stride;
-                }
+            if (cut.y == 0)
+            {
+                indices = 0;
+            }
+            else
+            {
+                const bool large = cut.w == 2;
+                const uint2 from = large ? uint2(LargeIndicesLow, LargeIndicesHigh) : uint2(OutputLow, OutputHigh);
+                const uint2 stored = large ? uint2(LargeLow, LargeHigh) : uint2(PagesLow, PagesHigh);
+                const uint bytes = large ? LargeBytes : PageBytes;
+                // (D3D12_INDEX_BUFFER_VIEW of 32 bits an index)
+                const uint low = from.x + cut.x * 4;
+                list = uint4(low, from.y + (low < from.x), cut.y * 4, 42);
+                indices = cut.y;
+                // the same streams, one behind the other in each vertex
+                const uint size = vertices[0].w + vertices[1].w + vertices[2].w + vertices[3].w;
+                uint at = cut.z;
+                for (uint s = 0; s < 4; ++s)
+                    if (vertices[s].w)
+                    {
+                        const uint begin = stored.x + at, stride = vertices[s].w;
+                        vertices[s] = uint4(begin, stored.y + (begin < stored.x), bytes - at, size);
+                        at += stride;
+                    }
+            }
         }
         instances = 1;
         if (!stale && indices < what.x)

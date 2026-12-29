@@ -4,12 +4,11 @@ local S={}
 -- An owner farther than this from the eyes cannot hold a screen within touch reach
 -- (screens sit at most ~4 m from their owner's origin); its components are not listed.
 local OWNER_REACH_SQ=15*15
--- A lift's floor panels belong to its LiftDevice, whose origin can lie far down the shaft: ~90 m from a panel half a
--- metre from the eyes in a tall building (a player's report, 2026-11: the lift buttons stopped answering when 0.2.0
--- added the owner reach above). Such an owner is kept when one of its own screens is within OWNER_REACH_SQ; they are
--- few, and this is measured once per walk, not on every look.
-local FAR_OWNER_REACH_SQ=250*250
-local FAR_OWNER_CLASSES={'LiftDevice'}
+-- A lift's or platform's floor panels belong to its LiftDevice/PlatformDevice, whose origin stays at the shaft anchor
+-- while the cab travels arbitrarily far (e.g. 253 m in Megabuilding H4, 288 m in H8 Pisces, 400 m in Black Sapphire).
+-- Such an owner is kept whenever one of its live screens is within OWNER_REACH_SQ; they are few, and this is measured
+-- once per walk, not on every look.
+local FAR_OWNER_CLASSES={'LiftDevice','PlatformDevice'}
 local WIDGET_CLASS=nil
 -- THE WORLD'S CONTROLLERS ARE WALKED ONCE A SECOND, not on every look. The city holds a few
 -- hundred world screens and the walk asks each one for its owner, the owner's class, id and
@@ -53,7 +52,7 @@ local function walk(view)
                     local o=owner:GetWorldPosition()
                     local d2=o and (o.x-view.x)^2+(o.y-view.y)^2+(o.z-view.z)^2
                     if d2 and (d2<OWNER_REACH_SQ or
-                            (d2<FAR_OWNER_REACH_SQ and farOwner(owner) and screenWithin(owner,view,OWNER_REACH_SQ))) then
+                            (farOwner(owner) and screenWithin(owner,view,OWNER_REACH_SQ))) then
                         near[#near+1]={id=id,key=key,dropPoint=owner:IsA('DropPoint')}
                     end
                 end

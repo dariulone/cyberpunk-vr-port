@@ -91,7 +91,7 @@ fn bounds(placed: &Placed, rows: impl Iterator<Item = [u8; 48]>) -> Option<[[i32
             all[1][r] = all[1][r].max(high as i32);
         }
     }
-    (0..3).all(|r| all[0][r] <= all[1][r] && all[1][r] - all[0][r] <= 1 << SIDE_BITS).then_some(all)
+    (0..3).all(|r| all[0][r] <= all[1][r] && i64::from(all[1][r]) - i64::from(all[0][r]) <= 1i64 << SIDE_BITS).then_some(all)
 }
 impl Cells {
     fn part(&mut self, b: &[[i32; 3]; 2]) -> u16 {
@@ -133,15 +133,38 @@ pub fn asking<R>(f: impl FnOnce(&mut Asking) -> R) -> Option<(u32, R)> {
 impl Asking<'_> {
     /// The part of a draw whose rows are all as the engine has them (table.rs `asked`); 0: it is in none.
     pub fn of(&mut self, slot: u32, generation: u32, first: usize, n: usize, placed: impl FnOnce() -> Option<Placed>) -> u16 {
-        let (key, version) = ((slot, first as u32 | (n as u32) << 17), version(first, n));
+        self.of_inner(slot, generation, first, n, false, placed)
+    }
+    /// Like `of`, additionally requiring every row in `first..first + n` to stay non-stale (`table::asked`) while its
+    /// version and transforms are snapshotted under `persistent_still`.
+    pub fn of_asked(&mut self, slot: u32, generation: u32, first: usize, n: usize, placed: impl FnOnce() -> Option<Placed>) -> u16 {
+        self.of_inner(slot, generation, first, n, true, placed)
+    }
+    fn of_inner(&mut self, slot: u32, generation: u32, first: usize, n: usize, require_asked: bool, placed: impl FnOnce() -> Option<Placed>) -> u16 {
+        if require_asked && !super::table::asked(first, n as u32) {
+            return 0;
+        }
+        let (key, current_version) = ((slot, first as u32 | (n as u32) << 17), version(first, n));
         let known = self.0.records.get(&key);
-        if let Some(r) = known.filter(|r| r.generation == generation && r.version == version) {
+        if let Some(r) = known.filter(|r| r.generation == generation && r.version == current_version) {
+            if require_asked && !super::table::asked(first, n as u32) {
+                return 0;
+            }
             count(1, 1);
             return r.cell;
         }
         count(if known.is_some() { 2 } else { 0 }, 1);
         let Some(placed) = placed() else { return 0 };
-        let b = bounds(&placed, (first..first + n).map(engine::persistent_row));
+        let Some((version, b)) = engine::persistent_still(|| {
+            if require_asked && !super::table::asked(first, n as u32) {
+                return None;
+            }
+            let v = version(first, n);
+            let b = bounds(&placed, (first..first + n).map(engine::persistent_row));
+            Some((v, b))
+        }) else {
+            return 0;
+        };
         let cell = b.map_or(0, |b| self.0.part(&b));
         if self.0.records.len() >= RECORDS {
             self.0.records.clear();
@@ -249,5 +272,18 @@ mod tests {
             drop(table);
             assert!(super::now().is_none() && asking(|_| ()).is_none());
         }
+    }
+
+    #[test]
+    fn bounds_handles_wide_i32_spans_without_overflow() {
+        let p = placed([0.5; 3], [0.0; 3]);
+        // Two instances ~20,000 m apart: `all[1] - all[0]` exceeds i32::MAX in 1/131072 m fixed-point units.
+        let rows: [[u8; 48]; 2] = unsafe {
+            [
+                core::mem::transmute(at(-10_000.0, 0.0, 0.0)),
+                core::mem::transmute(at(10_000.0, 0.0, 0.0)),
+            ]
+        };
+        assert!(bounds(&p, rows.into_iter()).is_none(), "span wider than 8 m must return None without i32 overflow");
     }
 }

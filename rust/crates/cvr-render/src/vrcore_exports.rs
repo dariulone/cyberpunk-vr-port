@@ -131,6 +131,12 @@ pub static g_locateCameraHits: AtomicU64 = AtomicU64::new(0);
 /// bool g_isInVehicle = false;
 #[no_mangle]
 pub static g_isInVehicle: AtomicBool = AtomicBool::new(false);
+/// True while remotely controlling a vehicle via Take Control quickhack (`PlayerStateMachine.EntityIDVehicleRemoteControlled != 0`).
+#[no_mangle]
+pub static g_isRemoteControllingVehicle: AtomicBool = AtomicBool::new(false);
+/// True while remote vehicle control uses the TPP chase camera (`PlayerStateMachine.IsVehicleRemoteControlCameraTPP`).
+#[no_mangle]
+pub static g_isRemoteVehicleCameraTpp: AtomicBool = AtomicBool::new(false);
 /// std::atomic<bool> g_isDriving{false};
 #[export_name = "?g_isDriving@@3U?$atomic@_N@std@@A"]
 pub static g_isDriving: AtomicBool = AtomicBool::new(false);

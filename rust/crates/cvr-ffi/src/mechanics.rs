@@ -3407,6 +3407,10 @@ mod world_map {
         cvr_rig::vrik::pose_rig::set_vr_menu_open(false);
     }
 }
+/// True when the native World Map (`VRWorldMapController`) or `SLOT_MENU_OPEN` (slot 81 `u32` flag) is active.
+pub(super) fn world_map_open() -> bool {
+    world_map::CONTROLLER.load(std::sync::atomic::Ordering::Relaxed) || cvr_rig::vrik::pose_rig::vr_menu_open()
+}
 
 /// A handle held across ticks; only the game's main thread touches it.
 struct Held(red4ext_abi::handle::Handle);
@@ -3598,6 +3602,9 @@ mod smoking {
     }
 
     pub(super) fn tick(dt: f32) {
+        if super::vrik::remote_vehicle_control() {
+            return;
+        }
         let mut player = Handle::null();
         // SAFETY: GetPlayer(GameInstance) into a handle of ours, released when it drops.
         unsafe { crate::anim_lookup::get_player(&mut player) };

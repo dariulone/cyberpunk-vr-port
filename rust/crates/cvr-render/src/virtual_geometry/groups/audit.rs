@@ -97,7 +97,7 @@ impl Gpu {
         Some(found)
     }
     fn queue(&self) -> Option<(*mut c_void, Execute)> {
-        self.given_by.map(|execute| (self.queue as *mut c_void, execute))
+        self.queue.as_ref().zip(self.given_by).map(|(q, execute)| (q.as_raw(), execute))
     }
 }
 

@@ -248,24 +248,14 @@ pub extern "C" fn cvr_xr_sample_shared() -> *const SampleShared {
     &SAMPLE
 }
 
-/// XrDiagNowUs: QPC microseconds (the multiplication wrapping as MSVC's does).
+/// XrDiagNowUs: QPC microseconds (overflow-free).
 pub fn now_us() -> u64 {
-    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    let (mut t, mut f) = (0i64, 0i64);
-    // SAFETY: plain out-parameters.
-    unsafe {
-        QueryPerformanceFrequency(&mut f);
-        QueryPerformanceCounter(&mut t);
-    }
-    if f == 0 {
-        return 0;
-    }
-    micros(t, f)
+    cvr_host::qpc_now_us()
 }
-/// `t` ticks of `f` a second in microseconds. (Times a million first, 10 MHz run over after 10.7 days without a restart:
-/// every sample of eye_gaze.rs, whose clock does not, was then taken for an old one.)
+/// `t` ticks of `f` a second in microseconds (delegates to shared overflow-free helper).
+#[cfg(test)]
 fn micros(t: i64, f: i64) -> u64 {
-    ((t / f).wrapping_mul(1_000_000) + (t % f) * 1_000_000 / f) as u64
+    cvr_host::qpc_to_us(t, f)
 }
 #[cfg(test)]
 #[test]
@@ -276,6 +266,7 @@ fn microseconds_go_on_after_eleven_days() {
     }
     assert_eq!(micros(10_357_602_592_646, f), 1_035_760_259_264);
     assert!(micros(9_223_372_036_860, f) > micros(9_223_372_036_850, f));
+    assert!(now_us().abs_diff(cvr_host::qpc_now_us()) < 50_000);
 }
 
 #[cfg(not(test))]

@@ -82,6 +82,7 @@ pub struct Config {
     pub physx_enabled: AtomicBool,
     pub wall_stop: AtomicBool,
     pub drop_katana: AtomicBool,
+    pub trigger_deploy: AtomicBool,
 }
 
 impl Config {
@@ -112,6 +113,7 @@ impl Config {
             physx_enabled: AtomicBool::new(true),
             wall_stop: AtomicBool::new(true),
             drop_katana: AtomicBool::new(true),
+            trigger_deploy: AtomicBool::new(true),
         }
     }
 }
@@ -155,6 +157,7 @@ fn sync_cfg_from_live_controls() {
     CFG.corpse_dismember_enabled.store(cvr_settings::lc!(bpCorpseDismember) != 0, Ordering::Relaxed);
     CFG.finisher_resistance.store(cvr_settings::lc!(bpFinisherResistance) != 0, Ordering::Relaxed);
     CFG.drop_katana.store(cvr_settings::lc!(bpDropKatana) != 0, Ordering::Relaxed);
+    CFG.trigger_deploy.store(cvr_settings::lc!(bpTriggerDeploy) != 0, Ordering::Relaxed);
 }
 
 // ------------------------------------------------------------------ Shared Geometry & Math
@@ -1275,6 +1278,8 @@ fn suspend_active_state() {
             st.body_lean.release_free(false);
             st.wall_struggle.reset();
             st.surface_stab.reset();
+            st.deploy.suspend_input();
+            st.hybrid.suspend_input();
             st.prev_blade_tips = [None, None];
             st.prev_raw_hands = [None, None];
             st.prev_body_origin = None;
@@ -1315,13 +1320,11 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         return;
     }
     let in_vehicle = unsafe { cvr_rig::vrik::env::g_isInVehicle };
-    let in_bd = cvr_rig::vrik::patch_camera::bd_active();
-    let scene_tier = cvr_rig::vrik::patch_camera::scene_tier();
     let remote_ctrl = {
         let tc = crate::mechanics::game_system("GetTakeOverControlSystem");
         !tc.is_null() && r::b(&tc, "IsDeviceControlled", &[])
     };
-    if shared(31) > 0.5 || crate::mechanics::is_lobby_active() || in_vehicle || in_bd || scene_tier >= 3 || remote_ctrl {
+    if in_vehicle || remote_ctrl || crate::mechanics::arm_b::arm_cyberware_ui_blocked(&player) {
         suspend_active_state();
         return;
     }
@@ -1400,6 +1403,16 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     } else {
         None
     };
+    let scanner_open =
+        deploy::DeployState::is_ui_scanner_open() || crate::mechanics::vrik::locomotion_snapshot().2 == 1;
+    let two_hand_active =
+        unsafe { core::ptr::read_volatile(&raw const cvr_rig::vrik::env::CyberpunkVR_TwoHandActive) != 0 };
+    let hand_busy = [
+        crate::mechanics::arm_b::hand_occupied_for_mantis(&player, 0, shared_162),
+        crate::mechanics::arm_b::hand_occupied_for_mantis(&player, 1, shared_162),
+    ];
+    let holster_recent = crate::mechanics::holster::holster_intent_active(0.6);
+    let weapons_forbidden = crate::mechanics::holster::weapons_forbidden(&player);
     let deploy_ctx = deploy::DeployContext {
         unarmed,
         mantis_equipped: is_mantis,
@@ -1423,6 +1436,10 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         leap_owns_grip: [st.traversal.owns_grip(0), st.traversal.owns_grip(1)],
         airborne,
         dodge_active: traversal::is_dodge_active(now),
+        scanner_open,
+        hand_busy,
+        holster_recent,
+        weapons_forbidden,
     };
     let charged_leap_on = CFG.charged_leap.load(Ordering::Relaxed);
     let trav_ref = &mut st.traversal;
@@ -1557,7 +1574,6 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             false
         }
     };
-    let scanner_passive = deploy::DeployState::is_ui_scanner_open();
     let hybrid_ctx = hybrid::HybridTickCtx {
         cfg: &CFG,
         player: &player,
@@ -1574,13 +1590,16 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         shared_165: shared(165),
         heat_f32: hybrid_heat_f32,
         bloody: hybrid_bloody,
-        passive: scanner_passive,
+        passive: scanner_open,
         climbing: climbing_any_pre,
         parrying: parry::is_parrying(now)[free_side],
         dive_active: st.traversal.is_dive_active(),
         touching_world: st.last_contacts[free_side].as_ref().is_some_and(|c| !c.is_flesh),
         dash_protected: hybrid_dash_protected,
         sword_dash_busy,
+        hand_busy: hand_busy[free_side] || holster_recent,
+        two_hand_active,
+        weapons_forbidden,
         dt,
         now,
     };

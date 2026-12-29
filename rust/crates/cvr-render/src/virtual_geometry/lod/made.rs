@@ -85,7 +85,15 @@ impl Made {
         let made = if tree {
             let t = Grown { status, head: u.list::<u32>()?.try_into().ok()?, nodes: u.list()?, clusters: u.list()?, members: u.list()?, places: u.list()?, pages: u.list()? };
             let sound = t.places.len() == t.clusters.len()
-                && t.places.iter().zip(&t.clusters).all(|(p, c)| u64::from(p[0]) + u64::from(p[1]) * u64::from(t.head[1]) + u64::from(c[10]) <= t.pages.len() as u64)
+                && t.head[1] != 0
+                && t.head[3] > 0
+                && t.head[3] <= 32
+                && t.clusters.len() <= 4096
+                && t.places.iter().zip(&t.clusters).all(|(p, c)| {
+                    p[1] <= 256
+                        && c[10] < 65536
+                        && u64::from(p[0]) + u64::from(p[1]) * u64::from(t.head[1]) + u64::from(c[10]) <= t.pages.len() as u64
+                })
                 && t.members.iter().all(|m| (*m as usize) < t.clusters.len())
                 && t.head[3] as usize <= t.nodes.len()
                 && t.nodes.iter().all(|n| {
@@ -258,5 +266,28 @@ mod tests {
         let (_, mut c, _) = mesh();
         c[0].index_offset = 1 << 20;
         assert!(key_of(&bytes, &c, &streams, 0, true).is_none());
+    }
+
+    #[test]
+    fn corrupt_tree_cache_headers_are_rejected() {
+        let valid = |head: [u32; 5]| {
+            Made::Tree(Grown {
+                status: 1,
+                head,
+                nodes: vec![[0; 8]],
+                clusters: vec![[0; 12]],
+                members: vec![0],
+                places: vec![[0, 1]],
+                pages: vec![0; 16],
+            })
+        };
+        assert!(Made::unpack(&valid([1, 12, 12, 1, 1]).pack(), true).is_some());
+        for bad_head in [
+            [1, 0, 12, 1, 1],  // vertex_bytes == 0
+            [1, 12, 12, 0, 1], // roots == 0
+            [1, 12, 12, 33, 1], // roots > 32
+        ] {
+            assert!(Made::unpack(&valid(bad_head).pack(), true).is_none(), "head={bad_head:?} must be rejected");
+        }
     }
 }

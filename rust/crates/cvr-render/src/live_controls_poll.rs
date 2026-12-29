@@ -702,6 +702,7 @@ fn seed(v: &mut LiveControlsValues) {
     v.bpCorpseDismember = lc!(bpCorpseDismember);
     v.bpFinisherResistance = lc!(bpFinisherResistance);
     v.bpDropKatana = lc!(bpDropKatana);
+    v.bpTriggerDeploy = lc!(bpTriggerDeploy);
     v.xrSmartLinkEyes = lc!(xrSmartLinkEyes);
     v.xrBikeBarLockDeg = bike_bar_lock_degrees(lc!(xrBikeBarLockDeg));
     v.xrBikeBodyLean = bike_body_lean_share(lc!(xrBikeBodyLean));
@@ -956,21 +957,26 @@ pub extern "C" fn cvr_poll_live_controls() {
     } {
         return;
     }
-    apply(&mut v, &subsystems);
-    // a key of its own module (not in the values the C++ half shares)
+    // Read module-owned keys before apply() so one-shot rev migrations (e.g. rev < 5 disabling
+    // xr_virtual_geometry) can override them before persist_live_controls() writes vrport.ini back.
     crate::dlss_presets::read_ini(r.live_control_path);
     crate::engine_vrs::read_ini(r.live_control_path);
     crate::virtual_geometry::lod::settings::read_ini(r.live_control_path);
+    apply(&mut v, &subsystems);
     crate::world_ui_atlas::reload();
 }
 
 fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
     let r = rt();
+    let prev_rev = v.xrSubmitChainRev;
     if cvr_settings::live_controls::migrate_defaults(v) {
+        if prev_rev < cvr_settings::live_controls::GPU_GEOMETRY_OFF_DEFAULT_REV {
+            crate::virtual_geometry::lod::settings::set(false);
+        }
         SUBMIT_CHAIN_REV_WRITE.store(true, Relaxed);
         log(&format!(
-            "Live controls: xr_submit_chain_rev {} -> {SUBMIT_CHAIN_REV}: xr_submit_chain=1, xr_defer_present=0, xr_nvidia_reflex={}, xr_physical_crouch_depth={:.3}, xr_streaming_placed={}.\n",
-            v.xrSubmitChainRev, v.nvidiaReflex, v.xrPhysicalCrouchDepth, v.xrStreamingPlaced
+            "Live controls: xr_submit_chain_rev {} -> {SUBMIT_CHAIN_REV}: xr_submit_chain=1, xr_defer_present=0, xr_nvidia_reflex={}, xr_physical_crouch_depth={:.3}, xr_streaming_placed={}, xr_virtual_geometry={}.\n",
+            prev_rev, v.nvidiaReflex, v.xrPhysicalCrouchDepth, v.xrStreamingPlaced, i32::from(crate::virtual_geometry::lod::settings::setting())
         ));
     }
     // SAFETY: the C++ half's int.
@@ -1424,6 +1430,7 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
     lc_set!(bpCorpseDismember, b(v.bpCorpseDismember != 0));
     lc_set!(bpFinisherResistance, b(v.bpFinisherResistance != 0));
     lc_set!(bpDropKatana, b(v.bpDropKatana != 0));
+    lc_set!(bpTriggerDeploy, b(v.bpTriggerDeploy != 0));
     lc_set!(xrSmartLinkEyes, b(v.xrSmartLinkEyes != 0));
     // Clamped, not trusted: below ~5 cm the grab is unreachable; above 60 cm every grip in a car is a grab.
     lc_set!(

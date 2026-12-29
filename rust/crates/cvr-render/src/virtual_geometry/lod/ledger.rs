@@ -6,7 +6,7 @@
 //! (then its draws are discarded, never completed) or submitted more than once (each time counts, as the GPU does it
 //! each time). Every queue has a fence of its own.
 
-use core::cell::UnsafeCell;
+use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -323,18 +323,46 @@ const IDLE: u64 = u64::MAX;
 struct Making(AtomicU64);
 /// The frame each recording thread is making a draw of just now.
 static MAKING: [Making; THREADS] = [const { Making(AtomicU64::new(IDLE)) }; THREADS];
-static SLOTS: AtomicU32 = AtomicU32::new(0);
+static FREE_SLOTS: [AtomicU64; THREADS / 64] = [const { AtomicU64::new(u64::MAX) }; THREADS / 64];
+
+fn acquire_slot() -> Option<usize> {
+    for (word, bits) in FREE_SLOTS.iter().enumerate() {
+        let mut cur = bits.load(Relaxed);
+        while cur != 0 {
+            let bit = cur.trailing_zeros() as usize;
+            match bits.compare_exchange_weak(cur, cur & !(1u64 << bit), AcqRel, Relaxed) {
+                Ok(_) => return Some(word * 64 + bit),
+                Err(next) => cur = next,
+            }
+        }
+    }
+    None
+}
+struct SlotGuard(Cell<Option<usize>>);
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.get() {
+            MAKING[s].0.store(IDLE, Release);
+            FREE_SLOTS[s / 64].fetch_or(1u64 << (s % 64), Release);
+        }
+    }
+}
 thread_local! {
-    static SLOT: usize = SLOTS.fetch_add(1, Relaxed) as usize;
+    static SLOT: SlotGuard = const { SlotGuard(Cell::new(None)) };
 }
 /// This thread reads index lists and entries of `frame` until `made`: true when `now` still says so afterwards (whoever
 /// frees something of `frame` looks here after the next one was announced). False: too many threads, nothing is read.
 #[inline]
 pub fn making(frame: u64, now: impl Fn() -> u64) -> bool {
-    SLOT.with(|&s| {
-        if s >= THREADS {
-            return false;
-        }
+    SLOT.with(|g| {
+        let s = match g.0.get() {
+            Some(s) => s,
+            None => {
+                let Some(s) = acquire_slot() else { return false };
+                g.0.set(Some(s));
+                s
+            }
+        };
         MAKING[s].0.store(frame, SeqCst);
         core::sync::atomic::fence(SeqCst);
         now() == frame
@@ -342,9 +370,9 @@ pub fn making(frame: u64, now: impl Fn() -> u64) -> bool {
 }
 #[inline]
 pub fn made() {
-    SLOT.with(|&s| {
-        if let Some(m) = MAKING.get(s) {
-            m.0.store(IDLE, Release);
+    SLOT.with(|g| {
+        if let Some(s) = g.0.get() {
+            MAKING[s].0.store(IDLE, Release);
         }
     });
 }

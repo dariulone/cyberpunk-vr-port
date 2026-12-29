@@ -146,6 +146,15 @@ pub fn clear_target_descriptors() {
     }
 }
 
+pub fn clear_rtv_descriptors() {
+    #[cfg(feature = "rust-build")]
+    {
+        super::targets::clear_rtvs();
+        CBV_MAP.write().unwrap_or_else(|e| e.into_inner()).clear();
+        HEAP_INFO_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 #[cfg(feature = "rust-build")]
 static CBV_MAP: LazyLock<std::sync::RwLock<cvr_host::fast::FastMap<usize, (u64, u32)>>> =
     LazyLock::new(|| std::sync::RwLock::new(cvr_host::fast::fast_map()));
@@ -3946,13 +3955,25 @@ unsafe fn run_live_visbuffer_pass(
     Some(vis_heap)
 }
 
+pub fn on_swapchain_resize() {
+    reset_gpu_state(false);
+}
+
 pub fn on_device_reset() {
+    reset_gpu_state(true);
+}
+
+fn reset_gpu_state(clear_all_targets: bool) {
     LAST_HIZ_FRAME.store(0, Release);
     HIZ_READY_FAST.store(false, Release);
     HIZ_DIMS_FAST.store(0, Release);
     REPLAY_PINNED_VISIBLE_HASH.store(0, Release);
     REPLAY_REJECTED_HASHES.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    clear_target_descriptors();
+    if clear_all_targets {
+        clear_target_descriptors();
+    } else {
+        clear_rtv_descriptors();
+    }
     #[cfg(feature = "rust-build")]
     {
         COLD_RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();

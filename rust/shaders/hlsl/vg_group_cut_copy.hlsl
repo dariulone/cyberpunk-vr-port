@@ -18,8 +18,8 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
     const uint from = t * EACH;
     if (from >= v.y)
         return;
-    // (a cluster's indices begin at a whole word)
-    const uint2 words = Pages.Load2(v.x + from);
+    // (a cluster's indices begin at a whole word; avoid reading 4 bytes past the last page's end)
+    const uint2 words = v.y - from > 4 ? Pages.Load2(v.x + from) : uint2(Pages.Load(v.x + from), 0);
     uint4 low = v.w + uint4(words.x & 0xFF, words.x >> 8 & 0xFF, words.x >> 16 & 0xFF, words.x >> 24);
     const uint4 high = v.w + uint4(words.y & 0xFF, words.y >> 8 & 0xFF, words.y >> 16 & 0xFF, words.y >> 24);
     for (uint i = 0; i < min(EACH, v.y - from); ++i)

@@ -20,6 +20,9 @@ const OPEN_SECONDS: f32 = 0.28;
 const CLOSE_SECONDS: f32 = 0.32;
 const TRIGGER_PRESS_THRESH: f32 = 0.55;
 const TRIGGER_RELEASE_THRESH: f32 = 0.35;
+/// Maximum time after squeezing trigger during which a wrist flick is accepted as a Mantis deploy/fold gesture.
+/// Prevents long trigger presses (holding ADS/zoom/UI/resting finger) from spontaneously deploying Mantis Blades.
+const MAX_STROKE_HOLD_SECS: f32 = 0.85;
 const REARM_WAIT_SECS: f32 = 0.28;
 const CLOSED_UNEQUIP_SECS: f32 = 0.12;
 const CLOSED_TIMEOUT_SECS: f32 = 0.85;
@@ -180,6 +183,10 @@ pub struct DeployContext {
     pub leap_owns_grip: [bool; 2],
     pub airborne: bool,
     pub dodge_active: bool,
+    pub scanner_open: bool,
+    pub hand_busy: [bool; 2],
+    pub holster_recent: bool,
+    pub weapons_forbidden: bool,
 }
 
 #[derive(Default)]
@@ -193,6 +200,7 @@ struct HandDeploy {
     flick: FlickDetector,
     stroke_active: bool,
     stroke_retract: bool,
+    stroke_elapsed: f32,
     trig_down: bool,
     trig_blocked: bool,
     rearm_wait: f32,
@@ -230,6 +238,21 @@ pub struct DeployState {
 }
 
 impl DeployState {
+    /// Called on menu/map/overlay/pause/vehicle/cutscene suspend so returning to gameplay never computes a fake
+    /// velocity spike from pre-menu hand positions and requires releasing any held trigger before a gesture arms.
+    pub fn suspend_input(&mut self) {
+        self.paired_action = None;
+        for h in &mut self.hands {
+            h.prev_track_pos = None;
+            h.stroke_active = false;
+            h.stroke_elapsed = 0.0;
+            h.rearm_wait = 0.0;
+            h.trig_down = true;
+            h.trig_blocked = true;
+            h.flick.reset();
+        }
+    }
+
     pub fn reset(&mut self) {
         for fx in &mut self.thermal_fx {
             if let Some(h) = fx.take() {
@@ -736,7 +759,10 @@ impl DeployState {
         }
     }
 
-    /// Exact `init.lua:7944-7979` per-hand Trigger + omnidirectional wrist flick gesture recognizer.
+    /// Per-hand Trigger + omnidirectional wrist flick gesture recognizer.
+    /// Hardened against spontaneous activations (Issue #617):
+    /// - One trigger squeeze may fire at most once (no auto-rearm while trigger stays held).
+    /// - Long trigger holds expire after `MAX_STROKE_HOLD_SECS` until released.
     fn poll_gesture(
         h: &mut HandDeploy,
         trigger: f32,
@@ -751,6 +777,7 @@ impl DeployState {
             h.trig_down = true;
             h.trig_blocked = true;
             h.stroke_active = false;
+            h.stroke_elapsed = 0.0;
             h.rearm_wait = 0.0;
             h.flick.reset();
             return None;
@@ -759,39 +786,40 @@ impl DeployState {
             h.trig_down = false;
             h.trig_blocked = false;
             h.stroke_active = false;
+            h.stroke_elapsed = 0.0;
             h.rearm_wait = 0.0;
             h.flick.reset();
             return None;
         }
-        let speed = len3(vel);
-        if speed.is_finite() && speed < 0.25 {
-            h.rearm_wait = (h.rearm_wait - dt).max(0.0);
-        }
-        if trigger >= TRIGGER_PRESS_THRESH
-            && !h.trig_blocked
-            && !h.stroke_active
-            && (!h.trig_down || h.rearm_wait <= 0.0)
-        {
+        if trigger >= TRIGGER_PRESS_THRESH && !h.trig_blocked && !h.stroke_active && !h.trig_down {
             h.trig_down = true;
             h.stroke_active = true;
             h.stroke_retract = retract;
+            h.stroke_elapsed = 0.0;
             h.flick.reset();
         }
         if !h.stroke_active {
             return None;
         }
+        h.stroke_elapsed += dt.max(0.0);
+        if h.stroke_elapsed > MAX_STROKE_HOLD_SECS {
+            h.stroke_active = false;
+            h.trig_blocked = true;
+            h.flick.reset();
+            return None;
+        }
         if h.stroke_retract != retract {
             h.stroke_active = false;
+            h.trig_blocked = true;
             h.flick.reset();
-            h.rearm_wait = 0.18;
             return None;
         }
         let sens = if retract { close_sens } else { open_sens };
         if h.flick.advance(vel, dt, sens) {
             let detected_open = !h.stroke_retract;
             h.stroke_active = false;
+            h.trig_blocked = true;
             h.flick.reset();
-            h.rearm_wait = REARM_WAIT_SECS;
             return Some(detected_open);
         }
         None
@@ -1082,17 +1110,29 @@ impl DeployState {
                         && (ctx.dodge_active
                             || ctx.leap_owns_trigger[side]
                             || (ctx.airborne && !free_at_wall)));
-                let heal_blocks = !ctx.mantis_equipped && crate::mechanics::vr_healing::holding_hand(side);
+                let trigger_deploy_off = !cfg.trigger_deploy.load(Ordering::Relaxed);
+                let heal_blocks = crate::mechanics::vr_healing::holding_hand(side);
                 // When carrying an open Hybrid blade unarmed, that arm's flick belongs to Hybrid (retract), NOT native Mantis deploy!
                 let hybrid_owns_arm = !ctx.mantis_equipped && ctx.carried_hybrid_side == Some(side);
+                let unarmed_forbidden = !ctx.mantis_equipped && ctx.weapons_forbidden;
 
-                let blocked = ctx.fists_selected || dash_protects_blade || reserving_slide || heal_blocks || hybrid_owns_arm;
+                let blocked = trigger_deploy_off
+                    || ctx.fists_selected
+                    || ctx.scanner_open
+                    || ctx.hand_busy[side]
+                    || ctx.holster_recent
+                    || unarmed_forbidden
+                    || dash_protects_blade
+                    || reserving_slide
+                    || heal_blocks
+                    || hybrid_owns_arm;
                 let action = if blocked {
                     let down = triggers[side] >= TRIGGER_RELEASE_THRESH;
                     let h = &mut self.hands[side];
                     h.trig_down = down;
-                    h.trig_blocked = (ctx.fists_selected || dash_protects_blade || hold || heal_blocks) && down;
+                    h.trig_blocked = (blocked && !reserving_slide) && down;
                     h.stroke_active = false;
+                    h.stroke_elapsed = 0.0;
                     h.flick.reset();
                     None
                 } else {
@@ -1126,6 +1166,9 @@ impl DeployState {
                         if !self.controlled {
                             // Exact `init.lua:9116-9125`: pre-arm both closed poses (preserving any carried open Hybrid arm at 1.0!),
                             // then open ONLY the flicking arm (even when paired_triggers is true, the second arm opens on its own flick!).
+                            if !crate::mechanics::arm_b::melee_arm_allowed(player) {
+                                continue;
+                            }
                             self.claim_animation(false);
                             if let Some(carry) = ctx.carried_hybrid_side {
                                 if carry < 2 && carry != side {
@@ -1161,11 +1204,16 @@ impl DeployState {
             for side in 0..2 {
                 let h = &mut self.hands[side];
                 h.stroke_active = false;
+                h.stroke_elapsed = 0.0;
                 h.flick.reset();
                 if triggers[side] < TRIGGER_RELEASE_THRESH {
                     h.trig_down = false;
                     h.trig_blocked = false;
                     h.rearm_wait = 0.0;
+                } else {
+                    // Latch held trigger while holding another weapon so holstering mid-squeeze never arms unarmed deploy.
+                    h.trig_down = true;
+                    h.trig_blocked = true;
                 }
             }
         }
@@ -1374,5 +1422,56 @@ mod tests {
             }
         }
         assert!(hi_step < lo_step, "higher sensitivity must fire earlier ({hi_step} < {lo_step})");
+    }
+
+    #[test]
+    fn poll_gesture_rejects_long_trigger_hold_and_no_rearm_while_held() {
+        let mut h = HandDeploy::default();
+        // Press and hold trigger still for > MAX_STROKE_HOLD_SECS (e.g. map/zoom/resting finger).
+        for _ in 0..60 {
+            assert_eq!(DeployState::poll_gesture(&mut h, 0.9, [0.0; 3], true, false, 50, 50, 0.016), None);
+        }
+        // Moving fast after a long hold must NOT fire until trigger is released.
+        for _ in 0..10 {
+            assert_eq!(DeployState::poll_gesture(&mut h, 0.9, [0.0, 2.0, 0.0], true, false, 50, 50, 0.016), None);
+        }
+        // Release trigger -> fresh squeeze + quick flick fires once.
+        assert_eq!(DeployState::poll_gesture(&mut h, 0.0, [0.0; 3], true, false, 50, 50, 0.016), None);
+        let mut fired = 0;
+        for _ in 0..8 {
+            if DeployState::poll_gesture(&mut h, 0.9, [0.0, 2.0, 0.0], true, false, 50, 50, 0.016) == Some(true) {
+                fired += 1;
+            }
+        }
+        assert_eq!(fired, 1, "deliberate squeeze + flick should fire once");
+        // Staying still with trigger STILL held must NOT auto-rearm a second toggle.
+        for _ in 0..30 {
+            assert_eq!(DeployState::poll_gesture(&mut h, 0.9, [0.0; 3], true, true, 50, 50, 0.016), None);
+        }
+        for _ in 0..8 {
+            assert_eq!(DeployState::poll_gesture(&mut h, 0.9, [0.0, 2.0, 0.0], true, true, 50, 50, 0.016), None);
+        }
+    }
+
+    #[test]
+    fn suspend_input_clears_velocity_history_and_blocks_held_trigger_until_release() {
+        let mut st = DeployState::default();
+        st.hands[1].prev_track_pos = Some([0.0, 0.0, 0.0]);
+        st.suspend_input();
+        assert!(st.hands[1].prev_track_pos.is_none());
+        assert!(st.hands[1].trig_down && st.hands[1].trig_blocked);
+        // Coming out of a menu with trigger still held + fast motion must not fire.
+        for _ in 0..8 {
+            assert_eq!(DeployState::poll_gesture(&mut st.hands[1], 0.95, [0.0, 2.5, 0.0], true, false, 50, 50, 0.016), None);
+        }
+        // Only after releasing trigger can a new squeeze + flick fire.
+        assert_eq!(DeployState::poll_gesture(&mut st.hands[1], 0.0, [0.0; 3], true, false, 50, 50, 0.016), None);
+        let mut fired = false;
+        for _ in 0..8 {
+            if DeployState::poll_gesture(&mut st.hands[1], 0.95, [0.0, 2.5, 0.0], true, false, 50, 50, 0.016) == Some(true) {
+                fired = true;
+            }
+        }
+        assert!(fired);
     }
 }

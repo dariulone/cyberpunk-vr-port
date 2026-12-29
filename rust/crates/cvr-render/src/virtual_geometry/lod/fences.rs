@@ -3,7 +3,7 @@
 
 use super::ledger;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
@@ -68,6 +68,7 @@ struct Mark {
     vtbl: *const IUnknown_Vtbl,
     refs: AtomicU32,
     list: usize,
+    attached: AtomicBool,
 }
 unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     const NO_INTERFACE: HRESULT = HRESULT(0x8000_4002_u32 as i32);
@@ -92,8 +93,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if let Some(marked) = MARKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             marked.remove(&mark.list);
         }
-        ledger::reset(mark.list);
-        crate::virtual_geometry::groups::list_reset(mark.list);
+        if mark.attached.load(Acquire) {
+            ledger::reset(mark.list);
+            crate::virtual_geometry::groups::list_reset(mark.list);
+        }
     }
     left
 }
@@ -107,8 +110,10 @@ pub unsafe fn mark(list: usize) {
         return;
     }
     let raw = list as *mut c_void;
-    let mark = IUnknown::from_raw(Box::into_raw(Box::new(Mark { vtbl: &VTBL, refs: AtomicU32::new(1), list })).cast());
+    let mark_ptr = Box::into_raw(Box::new(Mark { vtbl: &VTBL, refs: AtomicU32::new(1), list, attached: AtomicBool::new(false) }));
+    let mark = IUnknown::from_raw(mark_ptr.cast());
     if ID3D12Object::from_raw_borrowed(&raw).is_some_and(|o| o.SetPrivateDataInterface(&KEY, &mark).is_ok()) {
+        (*mark_ptr).attached.store(true, Release);
         MARKS.fetch_add(1, Relaxed);
     }
 }

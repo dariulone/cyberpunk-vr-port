@@ -483,19 +483,12 @@ unsafe fn controls() -> WheelControls {
     c
 }
 
-/// XrDiagNowUs (QPC microseconds), or the test clock.
+/// XrDiagNowUs (overflow-free QPC microseconds), or the test clock.
 unsafe fn now_us() -> u64 {
     if let Some(clock) = g_VRIKClockUs {
         return clock();
     }
-    let mut f = 0i64;
-    QueryPerformanceFrequency(&mut f);
-    if f == 0 {
-        return 0;
-    }
-    let mut t = 0i64;
-    QueryPerformanceCounter(&mut t);
-    (t.wrapping_mul(1_000_000) / f) as u64
+    cvr_host::qpc_now_us()
 }
 
 unsafe fn tracking_frame(out: &mut WheelTrackingFrame) -> bool {
@@ -1087,6 +1080,7 @@ pub unsafe extern "C" fn cvr_anim_wheel_reset() {
     WHEEL_FRAME = 0;
     let epoch = (GRAB_STATE.load(Ordering::Relaxed) >> 2) + 1;
     GRAB_STATE.store(epoch << 2, Ordering::Release);
+    ENGAGED.store(0, Ordering::Release);
     WHEEL_STAMP_MS.store(0, Ordering::Relaxed);
     for w in WHEEL.iter_mut() {
         w.blend = 0.0;

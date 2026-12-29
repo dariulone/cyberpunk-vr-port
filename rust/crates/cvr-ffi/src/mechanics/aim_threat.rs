@@ -248,7 +248,7 @@ fn gameplay_state(player: &Handle) -> Option<Handle> {
         return None;
     }
     let requests = super::requests_handler().ok().filter(|h| !h.is_null())?;
-    if flag(&requests, "IsPreGame", &[]) || flag(&requests, "IsGamePaused", &[]) || shared(81) > 0.5 {
+    if flag(&requests, "IsPreGame", &[]) || flag(&requests, "IsGamePaused", &[]) || super::world_map_open() {
         return None;
     }
     let defs = super::boards::defs().ok()?;

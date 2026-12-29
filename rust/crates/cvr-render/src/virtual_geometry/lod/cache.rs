@@ -129,7 +129,7 @@ impl Cache {
             let mut r = [0u8; RECORD as usize];
             read(&c.file, c.end, &mut r)?;
             let [a, b, bytes, _, of_these] = words::<5>(&r);
-            if of_these != check(&r[..32]) || bytes > size - c.end - RECORD {
+            if of_these != check(&r[..32]) || bytes > u64::from(u32::MAX) || bytes > size - c.end - RECORD {
                 break;
             }
             // (the later one of two is right)
@@ -204,8 +204,10 @@ impl Cache {
         self.end = HEAD;
         for (key, p) in all {
             let mut record = vec![0u8; (RECORD + u64::from(p.bytes)) as usize];
-            read(&self.file, p.at - RECORD, &mut record)?;
-            write(&self.file, self.end, &record)?;
+            if let Err(e) = read(&self.file, p.at - RECORD, &mut record).and_then(|()| write(&self.file, self.end, &record)) {
+                let _ = self.file.set_len(self.end);
+                return Err(e);
+            }
             self.known.insert(key, Place { at: self.end + RECORD, ..p });
             self.end += record.len() as u64;
         }

@@ -211,7 +211,7 @@ extern "C" __declspec(dllexport) int CyberpunkVR_GtSkipRenderQueueSetting = 0;
 // the chain (1) and the deferred present (1) once, and is written back with the revision; a player's own
 // choice after that stays. 0 = not seen yet (no key, or no poll so far).
 #if !CVR_RUST_VRIK
-static constexpr int kSubmitChainRev = 4;
+static constexpr int kSubmitChainRev = 5;
 #endif
 #if CVR_RUST_VRIK   // named: the UI's table (rust/crates/cvr-render/src/live_controls_ui.rs) reads it
 #else

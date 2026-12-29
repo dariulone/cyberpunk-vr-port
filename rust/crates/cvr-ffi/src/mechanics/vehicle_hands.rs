@@ -167,7 +167,7 @@ fn paused(pl: &Handle) -> bool {
         return true;
     }
     let Ok(rh) = super::requests_handler() else { return true };
-    if rh.is_null() || r::b(&rh, "IsPreGame", &[]) || r::b(&rh, "IsGamePaused", &[]) || shared(81) > 0.5 {
+    if rh.is_null() || r::b(&rh, "IsPreGame", &[]) || r::b(&rh, "IsGamePaused", &[]) || super::world_map_open() {
         return true;
     }
     if scene_tier(pl).is_none_or(|t| t >= 3) {
