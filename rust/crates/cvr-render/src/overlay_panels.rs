@@ -3294,7 +3294,7 @@ fn restart_pending() -> bool {
 fn draw_live_controls_advanced(state: *mut LiveControlsUiState, st: &mut LiveControlsUiState) -> bool {
     let mut changed = false;
 
-    crate::neural_render::draw_controls();
+    changed |= crate::neural_render::draw_controls();
 
     if ui::collapsing_header(c"F10 OVERLAY PANEL", 0) {
         // SAFETY: the caller's snapshot.

@@ -20,7 +20,7 @@
 #![allow(non_upper_case_globals, unsafe_op_in_unsafe_fn)]
 use core::ffi::{c_char, c_void, CStr};
 use core::mem::ManuallyDrop;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::core::{w, Interface, PCWSTR};
@@ -238,6 +238,20 @@ unsafe fn transition_batch(
     }
 }
 
+unsafe fn uav_barrier(list: &ID3D12GraphicsCommandList, res: &ID3D12Resource) {
+    let raw = res.as_raw();
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: core::mem::transmute_copy(&raw),
+            }),
+        },
+    };
+    list.ResourceBarrier(&[barrier]);
+}
+
 #[repr(transparent)]
 struct MaybeUninitBarrier(D3D12_RESOURCE_BARRIER);
 impl MaybeUninitBarrier {
@@ -248,16 +262,24 @@ impl MaybeUninitBarrier {
 
 // ---- Colour codec + motion shift (16 root constants, 2 SRVs + 1 UAV, static linear clamp sampler) ------------------
 
-/// 3 descriptors per dispatch (t0, t1, u0) x 256 slots = 768 descriptors (>40 frames of ring slack).
+/// 9 descriptors per dispatch (t0..t7, u0) x 256 slots = 2304 descriptors (>40 frames of ring slack).
 const CODEC_SLOTS: usize = 256;
-const CODEC_STRIDE: usize = 3;
+const CODEC_STRIDE: usize = 9;
 const CODEC_CONSTANTS: u32 = 16;
+const REPROJ_CONSTANTS: u32 = 36;
+
+const CROSS_FLAG_HAS_CROSS_EYE: u32 = 1;
+const CROSS_FLAG_HAS_OTHER_DEPTH: u32 = 2;
+const CROSS_FLAG_TEMPORAL_VALID: u32 = 4;
+const CROSS_FLAG_HAS_PREV_DEPTH: u32 = 8;
+const CROSS_FLAG_HAS_CURR_DEPTH: u32 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CodecKind {
     Encode,
     Decode,
     Shift,
+    DepthCopy,
 }
 
 #[derive(Clone, Copy)]
@@ -275,9 +297,12 @@ struct CodecParams {
 
 struct Codec {
     root: ID3D12RootSignature,
+    reproj_root: Option<ID3D12RootSignature>,
     encode: ID3D12PipelineState,
     decode: ID3D12PipelineState,
     shift: Option<ID3D12PipelineState>,
+    depth_copy: Option<ID3D12PipelineState>,
+    reproject: Option<ID3D12PipelineState>,
     heap: ID3D12DescriptorHeap,
     step: usize,
     ring: usize,
@@ -361,6 +386,83 @@ impl Codec {
         if shift.is_none() {
             log("[nr] foveated motion shift PSO unavailable: moving gaze region will reset history\n");
         }
+        let depth_copy = crate::fsr3_shaders::compile_cs(crate::fsr3_shaders::NR_DEPTH_COPY, "DepthCopy", "nr").and_then(|blob| {
+            let p = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: core::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: blob.GetBufferPointer(),
+                    BytecodeLength: blob.GetBufferSize(),
+                },
+                ..Default::default()
+            };
+            device.CreateComputePipelineState::<ID3D12PipelineState>(&p).ok()
+        });
+        if depth_copy.is_none() {
+            log("[nr] alt-eye prev-depth copy PSO unavailable: temporal depth guard disabled\n");
+        }
+        let reproj_ranges = [
+            D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 8, ..Default::default() },
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: 1,
+                OffsetInDescriptorsFromTableStart: 8,
+                ..Default::default()
+            },
+        ];
+        let reproj_params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: REPROJ_CONSTANTS },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 2,
+                        pDescriptorRanges: reproj_ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let reproj_desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 2,
+            pParameters: reproj_params.as_ptr(),
+            NumStaticSamplers: 1,
+            pStaticSamplers: &linear,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let (mut rblob, mut rerror): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+        let reproj_root = if D3D12SerializeRootSignature(&reproj_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rblob, Some(&mut rerror)).is_ok() {
+            rblob.and_then(|b| {
+                device
+                    .CreateRootSignature::<ID3D12RootSignature>(
+                        0,
+                        core::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()),
+                    )
+                    .ok()
+            })
+        } else {
+            None
+        };
+        let reproject = reproj_root.as_ref().and_then(|rr| {
+            let blob = crate::fsr3_shaders::compile_cs(crate::fsr3_shaders::NR_REPROJECT, "Reproject", "nr")?;
+            let p = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: core::mem::transmute_copy(rr),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: blob.GetBufferPointer(),
+                    BytecodeLength: blob.GetBufferSize(),
+                },
+                ..Default::default()
+            };
+            device.CreateComputePipelineState::<ID3D12PipelineState>(&p).ok()
+        });
+        if reproject.is_none() {
+            log("[nr] alt-eye hybrid reprojection PSO unavailable: Alternating modes will fall back to full eval\n");
+        }
         let hd = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             NumDescriptors: (CODEC_SLOTS * CODEC_STRIDE) as u32,
@@ -372,8 +474,8 @@ impl Codec {
             return None;
         };
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
-        log("[nr] foveated codec ready (Ratio Resolve + Legacy Reinhard + Motion Shift)\n");
-        Some(Codec { root, encode, decode, shift, heap, step, ring: 0 })
+        log("[nr] foveated codec ready (Ratio Resolve + Legacy Reinhard + Motion Shift + Alt-Eye Hybrid Cross-Eye Reproject)\n");
+        Some(Codec { root, reproj_root, encode, decode, shift, depth_copy, reproject, heap, step, ring: 0 })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -393,6 +495,10 @@ impl Codec {
             CodecKind::Encode => &self.encode,
             CodecKind::Decode => &self.decode,
             CodecKind::Shift => match &self.shift {
+                Some(s) => s,
+                None => return,
+            },
+            CodecKind::DepthCopy => match &self.depth_copy {
                 Some(s) => s,
                 None => return,
             },
@@ -453,10 +559,68 @@ impl Codec {
         list.SetComputeRoot32BitConstants(0, CODEC_CONSTANTS, k.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, gpu);
         let (dx, dy) = match kind {
-            CodecKind::Encode => (p.work[0], p.work[1]),
+            CodecKind::Encode | CodecKind::DepthCopy => (p.work[0], p.work[1]),
             CodecKind::Decode | CodecKind::Shift => (p.crop[0], p.crop[1]),
         };
         list.Dispatch(dx.div_ceil(8), dy.div_ceil(8), 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_reproject(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        src: (&ID3D12Resource, DXGI_FORMAT),
+        proxy: (&ID3D12Resource, DXGI_FORMAT),
+        motion: (&ID3D12Resource, DXGI_FORMAT),
+        depth: (&ID3D12Resource, DXGI_FORMAT),
+        other_src: (&ID3D12Resource, DXGI_FORMAT),
+        other_proxy: (&ID3D12Resource, DXGI_FORMAT),
+        other_depth: (&ID3D12Resource, DXGI_FORMAT),
+        prev_depth: (&ID3D12Resource, DXGI_FORMAT),
+        dst: (&ID3D12Resource, DXGI_FORMAT),
+        k: &[u32; 36],
+        crop: [u32; 2],
+    ) -> bool {
+        let (Some(root), Some(pso)) = (&self.reproj_root, &self.reproject) else {
+            return false;
+        };
+        let slot = (self.ring % CODEC_SLOTS) * CODEC_STRIDE;
+        self.ring = self.ring.wrapping_add(1);
+        let mut cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
+        let mut gpu = self.heap.GetGPUDescriptorHandleForHeapStart();
+        cpu.ptr += slot * self.step;
+        gpu.ptr += (slot * self.step) as u64;
+
+        let make_srv = |fmt: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        for (i, (res, fmt)) in [src, proxy, motion, depth, other_src, other_proxy, other_depth, prev_depth].into_iter().enumerate() {
+            let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + self.step * i };
+            device.CreateShaderResourceView(res, Some(&make_srv(fmt)), h);
+        }
+        let uv = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: dst.1,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+        };
+        device.CreateUnorderedAccessView(
+            dst.0,
+            None::<&ID3D12Resource>,
+            Some(&uv),
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + self.step * 8 },
+        );
+
+        list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+        list.SetComputeRootSignature(root);
+        list.SetPipelineState(pso);
+        list.SetComputeRoot32BitConstants(0, REPROJ_CONSTANTS, k.as_ptr().cast(), 0);
+        list.SetComputeRootDescriptorTable(1, gpu);
+        list.Dispatch(crop[0].div_ceil(8), crop[1].div_ceil(8), 1);
+        true
     }
 }
 
@@ -487,6 +651,8 @@ struct Context {
     output: Option<ID3D12Resource>,
     motion: Option<ID3D12Resource>,
     motion_format: DXGI_FORMAT,
+    prev_depth: Option<ID3D12Resource>,
+    prev_depth_valid: bool,
     format: DXGI_FORMAT,
     /// Model working dimensions (<= crop dimensions).
     w: u32,
@@ -501,6 +667,8 @@ struct Context {
     /// Previous crop origin in eye output pixels (for gaze motion shift / saccade reset).
     origin: [u32; 2],
     evals: u32,
+    /// Frame number of the most recent successful full NGX DLSS 5 evaluation for this context.
+    last_eval: u32,
 }
 
 const TIMER_FRAMES: u32 = 16;
@@ -551,6 +719,49 @@ impl Timer {
 }
 static WRITTEN: [AtomicU8; TIMER_FRAMES as usize] = [const { AtomicU8::new(0) }; TIMER_FRAMES as usize];
 
+/// Metadata for the eye that ran full NGX DLSS 5 this frame (consumed by the other eye's cross-eye warp).
+struct FrameEval {
+    frame: u32,
+    eye: usize,
+    index: usize,
+    output_span: [u32; 2],
+    origin: [u32; 2],
+    crop: [u32; 2],
+    depth: ID3D12Resource,
+    depth_area: EyeArea,
+    depth_format: DXGI_FORMAT,
+}
+
+/// Deferred Eye-0 reprojection held until Eye 1 finishes full NGX DLSS 5 on the same command list.
+struct PendingReproject {
+    list_raw: usize,
+    index: usize,
+    frame: u32,
+    output: ID3D12Resource,
+    format: DXGI_FORMAT,
+    at: [u32; 2],
+    crop: [u32; 2],
+    motion: ID3D12Resource,
+    motion_area: EyeArea,
+    motion_format: DXGI_FORMAT,
+    depth: ID3D12Resource,
+    depth_area: EyeArea,
+    depth_format: DXGI_FORMAT,
+    motion_scale: [f32; 2],
+    motion_span: [u32; 2],
+    output_span: [u32; 2],
+    feather: [f32; 2],
+    edges: u32,
+    origin: [u32; 2],
+    show_boundary: bool,
+    camera_near: f32,
+    camera_far: f32,
+    camera_fov: f32,
+    camera_aspect: f32,
+    depth_inverted: bool,
+    temporal_valid: bool,
+}
+
 struct State {
     ngx: Option<Ngx>,
     contexts: Vec<Context>,
@@ -571,6 +782,8 @@ struct State {
     settle: crate::foveated_nr::Settle,
     last_immediate_gen: u64,
     last_vram_mb: [f32; 2],
+    frame_eval: Option<FrameEval>,
+    pending_reproject: Option<PendingReproject>,
 }
 // SAFETY: NGX handles & D3D12 COM objects are free-threaded; accessed under STATE mutex.
 unsafe impl Send for State {}
@@ -594,6 +807,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     settle: crate::foveated_nr::Settle::NEW,
     last_immediate_gen: 0,
     last_vram_mb: [0.0; 2],
+    frame_eval: None,
+    pending_reproject: None,
 });
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -608,6 +823,49 @@ static LAST_DIMS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
 static LAST_FMT_IS_RGBA8: AtomicBool = AtomicBool::new(true);
 static FOVEATED_MOVES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4]; // [moves_L, moves_R, resets_L, resets_R]
 static FOVEATED_MOVES_SHOWN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static REPROJ_EVALS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static CROSS_EYE_EVALS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static HAS_PENDING_REPROJECT: AtomicBool = AtomicBool::new(false);
+
+use crate::foveated_nr::{
+    can_reproject_alt_eye, cross_eye_params, depth_linear_params, depth_srv_format, reproject_motion_params,
+    CrossEyeParams,
+};
+
+fn active_eye_windows(camera_fov: f32, camera_aspect: f32) -> Option<[[f32; 4]; 2]> {
+    if crate::eye_windows::projection_active() {
+        if let Some(w) = crate::eye_windows::eye_windows(true) {
+            return Some([
+                [w[0].l, w[0].r, w[0].d, w[0].u],
+                [w[1].l, w[1].r, w[1].d, w[1].u],
+            ]);
+        }
+    }
+    if camera_fov.is_finite() && camera_fov > 0.05 && camera_fov < 3.0 && camera_aspect.is_finite() && camera_aspect > 0.1 {
+        let half_y = (camera_fov * 0.5).tan();
+        let half_x = half_y * camera_aspect;
+        let sym = [-half_x, half_x, -half_y, half_y];
+        return Some([sym, sym]);
+    }
+    None
+}
+
+fn motion_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match fmt {
+        DXGI_FORMAT_R16G16_TYPELESS => Some(DXGI_FORMAT_R16G16_FLOAT),
+        DXGI_FORMAT_R32G32_TYPELESS => Some(DXGI_FORMAT_R32G32_FLOAT),
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => Some(DXGI_FORMAT_R32G32B32A32_FLOAT),
+        f @ (DXGI_FORMAT_R16G16_FLOAT
+        | DXGI_FORMAT_R32G32_FLOAT
+        | DXGI_FORMAT_R16G16_SNORM
+        | DXGI_FORMAT_R16G16_UNORM
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_SNORM
+        | DXGI_FORMAT_R32G32B32A32_FLOAT) => Some(f),
+        _ => None,
+    }
+}
 
 // ---- Detour trampolines --------------------------------------------------------------------------------------------
 
@@ -719,6 +977,13 @@ impl State {
     }
 
     unsafe fn release_context(&mut self, index: usize, why: &str) {
+        if self.frame_eval.as_ref().is_some_and(|fe| fe.index == index) {
+            self.frame_eval = None;
+        }
+        if self.pending_reproject.as_ref().is_some_and(|p| p.index == index) {
+            self.pending_reproject = None;
+            HAS_PENDING_REPROJECT.store(false, Release);
+        }
         let c = core::mem::take(&mut self.contexts[index]);
         let before = self.luid.and_then(|l| self.vram(l));
         let mut released = 0u32;
@@ -736,6 +1001,7 @@ impl State {
         drop(c.color);
         drop(c.output);
         drop(c.motion);
+        drop(c.prev_depth);
         let after = self.luid.and_then(|l| self.vram(l));
         let vram_note = match (before, after) {
             (Some((b, _)), Some((a, _))) => format!(" VRAM {b:.0}->{a:.0} MB"),
@@ -793,6 +1059,7 @@ impl State {
                 c.superseded = false;
                 if frame.wrapping_sub(c.last) > 2 {
                     c.fresh = true;
+                    c.prev_depth_valid = false;
                 }
                 return Some(i);
             }
@@ -899,6 +1166,8 @@ impl State {
             output,
             motion: None,
             motion_format: DXGI_FORMAT_UNKNOWN,
+            prev_depth: None,
+            prev_depth_valid: false,
             format,
             w,
             h,
@@ -911,6 +1180,7 @@ impl State {
             superseded: false,
             origin: [0, 0],
             evals: 0,
+            last_eval: 0,
         };
         put!(CyberpunkVR_NrContexts, self.live());
         let after = self.vram(device.GetAdapterLuid());
@@ -1015,7 +1285,7 @@ unsafe fn codec_reads(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
     })
 }
 
-/// The eye's output, depth and motion areas (in pixels of each resource) and the motion scale its DLSS was given.
+/// The eye's output, depth and motion areas (in pixels of each resource), motion scale, and projection scalars.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct EyeAreas {
     pub color: EyeArea,
@@ -1023,6 +1293,11 @@ pub struct EyeAreas {
     pub depth: EyeArea,
     pub motion: EyeArea,
     pub motion_scale: [f32; 2],
+    pub camera_near: f32,
+    pub camera_far: f32,
+    pub camera_fov: f32,
+    pub camera_aspect: f32,
+    pub depth_inverted: bool,
 }
 
 struct Job<'a> {
@@ -1037,6 +1312,7 @@ struct Job<'a> {
     motion_format: DXGI_FORMAT,
     depth: &'a ID3D12Resource,
     depth_area: EyeArea,
+    depth_format: DXGI_FORMAT,
     motion_scale: [f32; 2],
     motion_span: [u32; 2],
     output_span: [u32; 2],
@@ -1047,24 +1323,16 @@ struct Job<'a> {
     show_boundary: bool,
     eye: usize,
     frame: u32,
+    camera_near: f32,
+    camera_far: f32,
+    camera_fov: f32,
+    camera_aspect: f32,
+    depth_inverted: bool,
 }
 
 impl State {
     unsafe fn shift_motion(&mut self, index: usize, j: &Job, add: [f32; 2]) -> Option<ID3D12Resource> {
-        let source = match j.motion_format {
-            DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
-            DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
-            DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
-            DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
-            f @ (DXGI_FORMAT_R16G16_FLOAT
-            | DXGI_FORMAT_R32G32_FLOAT
-            | DXGI_FORMAT_R16G16_SNORM
-            | DXGI_FORMAT_R16G16_UNORM
-            | DXGI_FORMAT_R16G16B16A16_FLOAT
-            | DXGI_FORMAT_R16G16B16A16_SNORM
-            | DXGI_FORMAT_R32G32B32A32_FLOAT) => f,
-            _ => return None,
-        };
+        let source = motion_srv_format(j.motion_format)?;
         // Use R16G16_FLOAT when source is 16-bit (half VRAM & half bandwidth), else R32G32_FLOAT!
         let dst_fmt = match source {
             DXGI_FORMAT_R16G16_FLOAT
@@ -1117,6 +1385,305 @@ impl State {
             },
         );
         Some(copy)
+    }
+
+    /// Alternating-eye hybrid reprojection: combines temporal Ratio Resolve reprojection (`color` + `result` via
+    /// `MotionVectors`) with same-frame cross-eye depth warp (`other_color` + `other_result` via per-eye `Depth`).
+    unsafe fn run_reproject(&mut self, index: usize, j: &Job, want_cross_eye: bool, temporal_valid: bool) -> bool {
+        let Some(mv_fmt) = motion_srv_format(j.motion_format) else { return false };
+        if !self.codec.as_ref().is_some_and(|c| c.reproject.is_some() && c.reproj_root.is_some()) {
+            return false;
+        }
+        let (Some(color), Some(result)) = (
+            self.contexts[index].color.clone(),
+            self.contexts[index].output.clone(),
+        ) else {
+            return false;
+        };
+        let (proxy_fmt, prev_origin) = (self.contexts[index].format, self.contexts[index].origin);
+
+        let depth_inv = match get!(CyberpunkVR_NrDepthConversion) {
+            1 => false,
+            2 => true,
+            _ => j.depth_inverted,
+        };
+        let curr_depth_info = depth_srv_format(j.depth_format)
+            .and_then(|dfmt| depth_linear_params(j.camera_near, j.camera_far, depth_inv).map(|ab| (dfmt, ab)));
+
+        // Optional same-frame cross-eye source (must be the opposite eye on this exact frame).
+        let cross_info = if want_cross_eye {
+            self.frame_eval.as_ref().and_then(|fe| {
+                if fe.frame != j.frame || fe.eye == j.eye || fe.index == index {
+                    return None;
+                }
+                let oc = self.contexts.get(fe.index)?;
+                let (other_color, other_result) = (oc.color.clone()?, oc.output.clone()?);
+                let (d_fmt, _) = curr_depth_info?;
+                let od_fmt = depth_srv_format(fe.depth_format);
+                let windows = active_eye_windows(j.camera_fov, j.camera_aspect)?;
+                let raw_sep = crate::engine_stereo::eye_separation();
+                let eye_sep = if raw_sep.is_finite() && (0.02..=0.12).contains(&raw_sep) { raw_sep } else { 0.064 };
+                let xp = cross_eye_params(
+                    windows,
+                    eye_sep,
+                    j.camera_near,
+                    j.camera_far,
+                    depth_inv,
+                    j.eye,
+                    j.output_span,
+                    j.origin,
+                    j.crop,
+                    fe.output_span,
+                    fe.origin,
+                    fe.crop,
+                )?;
+                Some((
+                    other_color,
+                    other_result,
+                    oc.format,
+                    fe.depth.clone(),
+                    fe.depth_area,
+                    d_fmt,
+                    od_fmt,
+                    xp,
+                ))
+            })
+        } else {
+            None
+        };
+
+        let prev_depth_res = if temporal_valid && curr_depth_info.is_some() && self.contexts[index].prev_depth_valid {
+            self.contexts[index].prev_depth.clone()
+        } else {
+            None
+        };
+
+        if !temporal_valid && cross_info.is_none() {
+            return false;
+        }
+
+        let _ = cvr_gpu::command_resources::keep(j.list, &[color.as_raw(), result.as_raw(), j.motion.as_raw(), j.depth.as_raw()]);
+        if let Some((ref oc, ref or, _, ref od, _, _, _, _)) = cross_info {
+            let _ = cvr_gpu::command_resources::keep(j.list, &[oc.as_raw(), or.as_raw(), od.as_raw()]);
+        }
+        if let Some(ref pd) = prev_depth_res {
+            let _ = cvr_gpu::command_resources::keep(j.list, &[pd.as_raw()]);
+        }
+
+        let time_this = self.timer.is_some()
+            && (core::ptr::read_volatile(&raw const CyberpunkVR_XrRateLog) != 0 || (j.frame & 3) == 0);
+        let stamp = |s: &State, slot: u32| {
+            if time_this {
+                if let Some(t) = &s.timer {
+                    t.stamp(j.list, j.frame, j.eye, slot);
+                }
+            }
+        };
+
+        let (uav, srv) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        // Zero enc/NR intervals; attribute reprojection compute time to slot 2..3 (dec).
+        stamp(self, 0);
+        stamp(self, 1);
+        stamp(self, 2);
+        // Flush prior UAV writes to j.output (slEvaluateFeature or Eye 1 Decode on shared zero-copy SBS atlas).
+        uav_barrier(j.list, j.output);
+        // `color` & `other_color` rest in SRV; `result` & `other_result` transition UAV->SRV->UAV together.
+        if let Some((_, ref or, _, _, _, _, _, _)) = cross_info {
+            transition_batch(j.list, &[(&result, uav, srv), (or, uav, srv)]);
+        } else {
+            transition_batch(j.list, &[(&result, uav, srv)]);
+        }
+
+        let paper_white = get!(CyberpunkVR_NrPaperWhite);
+        let intensity = get!(CyberpunkVR_NrIntensity).clamp(0.0, 2.0);
+        let blend = get!(CyberpunkVR_NrColorStrength).clamp(0.0, 1.0)
+            * if intensity <= 0.0 { 0.0 } else { intensity.max(1.0) };
+        let moved = [j.origin[0] as i32 - prev_origin[0] as i32, j.origin[1] as i32 - prev_origin[1] as i32];
+        let (mv_scale_crop, origin_delta) = reproject_motion_params(
+            get!(CyberpunkVR_NrMVecScaleMode),
+            j.motion_scale,
+            j.motion_span,
+            j.output_span,
+            j.crop,
+            [get!(CyberpunkVR_NrMotionScaleX), get!(CyberpunkVR_NrMotionScaleY)],
+            moved,
+        );
+
+        let mut cross_flags = u32::from(temporal_valid) * CROSS_FLAG_TEMPORAL_VALID;
+        if curr_depth_info.is_some() {
+            cross_flags |= CROSS_FLAG_HAS_CURR_DEPTH;
+        }
+        let (depth_srv, other_src_srv, other_proxy_srv, other_depth_srv, od_area, xp) =
+            if let Some((ref oc, ref or, ofmt, ref od, oda, dfmt, odfmt, xp)) = cross_info {
+                cross_flags |= CROSS_FLAG_HAS_CROSS_EYE;
+                let od_srv = if let Some(f) = odfmt {
+                    cross_flags |= CROSS_FLAG_HAS_OTHER_DEPTH;
+                    (od, f)
+                } else {
+                    (j.depth, dfmt)
+                };
+                ((j.depth, dfmt), (or, ofmt), (oc, ofmt), od_srv, oda, xp)
+            } else if let Some((dfmt, (depth_a, depth_b))) = curr_depth_info {
+                // Temporal-only with valid current depth (enables previous-frame temporal occlusion guard).
+                (
+                    (j.depth, dfmt),
+                    (&result, proxy_fmt),
+                    (&color, proxy_fmt),
+                    (j.depth, dfmt),
+                    j.depth_area,
+                    CrossEyeParams {
+                        depth_a,
+                        depth_b,
+                        cross_ax: 1.0,
+                        cross_bx: 0.0,
+                        cross_cx: 0.0,
+                        cross_ay: 1.0,
+                        cross_by: 0.0,
+                    },
+                )
+            } else {
+                // Safe dummy SRV bindings (never sampled when CrossFlags bits 0 and 4 are 0).
+                let dummy_depth_fmt = depth_srv_format(j.depth_format).unwrap_or(proxy_fmt);
+                let dummy_depth_res = if dummy_depth_fmt == proxy_fmt { &color } else { j.depth };
+                (
+                    (dummy_depth_res, dummy_depth_fmt),
+                    (&result, proxy_fmt),
+                    (&color, proxy_fmt),
+                    (dummy_depth_res, dummy_depth_fmt),
+                    j.depth_area,
+                    CrossEyeParams {
+                        depth_a: 0.0,
+                        depth_b: 0.0,
+                        cross_ax: 1.0,
+                        cross_bx: 0.0,
+                        cross_cx: 0.0,
+                        cross_ay: 1.0,
+                        cross_by: 0.0,
+                    },
+                )
+            };
+        let prev_depth_srv = if let Some(ref pd) = prev_depth_res {
+            cross_flags |= CROSS_FLAG_HAS_PREV_DEPTH;
+            (pd, DXGI_FORMAT_R16_FLOAT)
+        } else {
+            (&color, proxy_fmt)
+        };
+
+        let k: [u32; 36] = [
+            j.crop[0],
+            j.crop[1],
+            j.motion_area.width,
+            j.motion_area.height,
+            j.at[0],
+            j.at[1],
+            paper_white.to_bits(),
+            blend.to_bits(),
+            j.feather[0].to_bits(),
+            j.feather[1].to_bits(),
+            j.edges,
+            u32::from(j.show_boundary) << 2,
+            RATIO_MAX_LUMA.to_bits(),
+            j.motion_area.left,
+            j.motion_area.top,
+            mv_scale_crop[0].to_bits(),
+            mv_scale_crop[1].to_bits(),
+            origin_delta[0].to_bits(),
+            origin_delta[1].to_bits(),
+            cross_flags,
+            j.depth_area.left,
+            j.depth_area.top,
+            j.depth_area.width,
+            j.depth_area.height,
+            od_area.left,
+            od_area.top,
+            od_area.width,
+            od_area.height,
+            xp.depth_a.to_bits(),
+            xp.depth_b.to_bits(),
+            xp.cross_ax.to_bits(),
+            xp.cross_bx.to_bits(),
+            xp.cross_cx.to_bits(),
+            xp.cross_ay.to_bits(),
+            xp.cross_by.to_bits(),
+            0,
+        ];
+
+        let dispatched = self.codec.as_mut().is_some_and(|codec| {
+            codec.run_reproject(
+                j.device,
+                j.list,
+                (&result, proxy_fmt),
+                (&color, proxy_fmt),
+                (j.motion, mv_fmt),
+                depth_srv,
+                other_src_srv,
+                other_proxy_srv,
+                other_depth_srv,
+                prev_depth_srv,
+                (j.output, j.format),
+                &k,
+                j.crop,
+            )
+        });
+        uav_barrier(j.list, j.output);
+        if let Some((_, ref or, _, _, _, _, _, _)) = cross_info {
+            transition_batch(j.list, &[(&result, srv, uav), (or, srv, uav)]);
+        } else {
+            transition_batch(j.list, &[(&result, srv, uav)]);
+        }
+        stamp(self, 3);
+        if time_this {
+            if let Some(t) = &self.timer {
+                t.resolve(j.list, j.frame, j.eye);
+            }
+        }
+        if dispatched {
+            self.contexts[index].last = j.frame;
+            REPROJ_EVALS[j.eye].fetch_add(1, Relaxed);
+            if cross_info.is_some() {
+                CROSS_EYE_EVALS[j.eye].fetch_add(1, Relaxed);
+            }
+        }
+        dispatched
+    }
+
+    unsafe fn run_reproject_pending(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        p: PendingReproject,
+        want_cross_eye: bool,
+    ) -> bool {
+        let job = Job {
+            list,
+            device,
+            output: &p.output,
+            format: p.format,
+            at: p.at,
+            crop: p.crop,
+            motion: &p.motion,
+            motion_area: p.motion_area,
+            motion_format: p.motion_format,
+            depth: &p.depth,
+            depth_area: p.depth_area,
+            depth_format: p.depth_format,
+            motion_scale: p.motion_scale,
+            motion_span: p.motion_span,
+            output_span: p.output_span,
+            feather: p.feather,
+            edges: p.edges,
+            origin: p.origin,
+            reinhard: false,
+            show_boundary: p.show_boundary,
+            eye: 0,
+            frame: p.frame,
+            camera_near: p.camera_near,
+            camera_far: p.camera_far,
+            camera_fov: p.camera_fov,
+            camera_aspect: p.camera_aspect,
+            depth_inverted: p.depth_inverted,
+        };
+        self.run_reproject(p.index, &job, want_cross_eye, p.temporal_valid)
     }
 
     /// Encode crop -> proxy (at working scale), evaluate DLSS 5 NR, decode/ratio-resolve back onto eye crop.
@@ -1200,9 +1767,49 @@ impl State {
             }
         }
 
-        // ---- BATCH 1 (pre-Encode): j.output UAV->SRV, proxy SRV->UAV ----
+        // Optionally snapshot linearized inv_z into `prev_depth` (R16_FLOAT @ work res) for alt-eye temporal occlusion guard.
+        let alt_mode = get!(CyberpunkVR_NrAlternateEyes);
+        let want_prev_depth = (alt_mode == crate::foveated_nr::ALT_EYES_REPROJECT
+            || alt_mode == crate::foveated_nr::ALT_EYES_TEMPORAL)
+            && !j.reinhard;
+        let depth_copy_info = if want_prev_depth
+            && self.codec.as_ref().is_some_and(|c| c.depth_copy.is_some())
+        {
+            depth_srv_format(j.depth_format).and_then(|dfmt| {
+                let depth_inv = match get!(CyberpunkVR_NrDepthConversion) {
+                    1 => false,
+                    2 => true,
+                    _ => j.depth_inverted,
+                };
+                let (depth_a, depth_b) = depth_linear_params(j.camera_near, j.camera_far, depth_inv)?;
+                if self.contexts[index].prev_depth.is_none() {
+                    self.contexts[index].prev_depth = texture_of(
+                        j.device,
+                        w,
+                        h,
+                        DXGI_FORMAT_R16_FLOAT,
+                        srv,
+                        w!("CVR_NR_PrevDepth"),
+                    );
+                }
+                let pd = self.contexts[index].prev_depth.clone()?;
+                let _ = cvr_gpu::command_resources::keep(j.list, &[pd.as_raw(), j.depth.as_raw()]);
+                Some((pd, dfmt, (depth_a, depth_b)))
+            })
+        } else {
+            None
+        };
+
+        // ---- BATCH 1 (pre-Encode): j.output UAV->SRV, proxy SRV->UAV (+ prev_depth SRV->UAV) ----
+        if depth_copy_info.is_some() {
+            self.contexts[index].prev_depth_valid = false;
+        }
         stamp(self, 0);
-        transition_batch(j.list, &[(j.output, uav, srv), (&color, srv, uav)]);
+        if let Some((ref pd, _, _)) = depth_copy_info {
+            transition_batch(j.list, &[(j.output, uav, srv), (&color, srv, uav), (pd, srv, uav)]);
+        } else {
+            transition_batch(j.list, &[(j.output, uav, srv), (&color, srv, uav)]);
+        }
         {
             let Some(codec) = self.codec.as_mut() else { return true };
             codec.run(
@@ -1226,6 +1833,29 @@ impl State {
                     max_ratio,
                 },
             );
+            if let Some((ref pd, dfmt, (depth_a, depth_b))) = depth_copy_info {
+                codec.run(
+                    j.device,
+                    j.list,
+                    CodecKind::DepthCopy,
+                    j.depth,
+                    dfmt,
+                    None,
+                    pd,
+                    DXGI_FORMAT_R16_FLOAT,
+                    CodecParams {
+                        crop: [j.depth_area.width, j.depth_area.height],
+                        work: [w, h],
+                        offset: [j.depth_area.left, j.depth_area.top],
+                        paper_white: depth_a,
+                        color_strength: depth_b,
+                        feather: [0.0; 2],
+                        edges: 0,
+                        flags: 0,
+                        max_ratio: 1.0,
+                    },
+                );
+            }
         }
         // Run optional motion shift in the SAME pre-NR phase (disjoint resources -> zero barrier between Encode & Shift!)
         let shifted = if let Some(add) = shift_add {
@@ -1244,11 +1874,20 @@ impl State {
             None
         };
 
-        // ---- BATCH 2 (pre-NR): j.output SRV->UAV, proxy UAV->SRV (+ motion_copy UAV->SRV if shifted) ----
-        if let Some(ref copy) = shifted {
-            transition_batch(j.list, &[(j.output, srv, uav), (&color, uav, srv), (copy, uav, srv)]);
-        } else {
-            transition_batch(j.list, &[(j.output, srv, uav), (&color, uav, srv)]);
+        // ---- BATCH 2 (pre-NR): j.output SRV->UAV, proxy UAV->SRV (+ prev_depth/motion_copy UAV->SRV) ----
+        match (&depth_copy_info, &shifted) {
+            (Some((pd, _, _)), Some(copy)) => {
+                transition_batch(j.list, &[(j.output, srv, uav), (&color, uav, srv), (pd, uav, srv), (copy, uav, srv)]);
+            }
+            (Some((pd, _, _)), None) => {
+                transition_batch(j.list, &[(j.output, srv, uav), (&color, uav, srv), (pd, uav, srv)]);
+            }
+            (None, Some(copy)) => {
+                transition_batch(j.list, &[(j.output, srv, uav), (&color, uav, srv), (copy, uav, srv)]);
+            }
+            (None, None) => {
+                transition_batch(j.list, &[(j.output, srv, uav), (&color, uav, srv)]);
+            }
         }
         stamp(self, 1);
 
@@ -1340,6 +1979,8 @@ impl State {
             return true;
         }
         self.contexts[index].evals = self.contexts[index].evals.saturating_add(1);
+        self.contexts[index].last_eval = j.frame;
+        self.contexts[index].prev_depth_valid = depth_copy_info.is_some();
 
         // ---- BATCH 3 (pre-Decode): result UAV->SRV (+ motion_copy SRV->UAV if shifted); proxy already in SRV! ----
         if let Some(ref copy) = shifted {
@@ -1481,6 +2122,9 @@ impl State {
     }
 
     fn teardown(&mut self, why: &str) {
+        self.frame_eval = None;
+        self.pending_reproject = None;
+        HAS_PENDING_REPROJECT.store(false, Release);
         for i in 0..self.contexts.len() {
             if self.contexts[i].handle != 0 {
                 unsafe { self.release_context(i, why) };
@@ -1530,6 +2174,11 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
         motion: whole(&md),
         depth: whole(&dd),
         motion_scale: [1.0; 2],
+        camera_near: 0.0,
+        camera_far: 0.0,
+        camera_fov: 0.0,
+        camera_aspect: 0.0,
+        depth_inverted: true,
     });
     let inside = |a: &EyeArea, d: &D3D12_RESOURCE_DESC| {
         a.width != 0 && a.height != 0 && u64::from(a.left + a.width) <= d.Width && a.top + a.height <= d.Height
@@ -1538,7 +2187,9 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
         return;
     }
     let frame = PRESENT_FRAME.load(Relaxed);
-    if get!(CyberpunkVR_NrAlternateEyes) != 0 && per_eye && (eye == 1) != (frame & 1 != 0) {
+    let alt_mode = get!(CyberpunkVR_NrAlternateEyes);
+    let is_off_eye = per_eye && (eye == 1) != (frame & 1 != 0);
+    if alt_mode == crate::foveated_nr::ALT_EYES_SKIP && is_off_eye {
         return;
     }
     let mut device: Option<ID3D12Device> = None;
@@ -1621,6 +2272,11 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
         s.timer_tried = true;
         s.timer = Timer::new(&device);
     }
+    let depth_srv_fmt = if (dd.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0) != 0 {
+        DXGI_FORMAT_UNKNOWN
+    } else {
+        dd.Format
+    };
     let job = Job {
         list,
         device: &device,
@@ -1633,6 +2289,7 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
         motion_format: md.Format,
         depth: &depth,
         depth_area,
+        depth_format: depth_srv_fmt,
         motion_scale: full.motion_scale,
         motion_span: [full.motion.width, full.motion.height],
         output_span: [full.output.width, full.output.height],
@@ -1643,18 +2300,140 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
         show_boundary: fnr.show_boundary != 0 && edges != 0,
         eye: eye_idx,
         frame,
+        camera_near: full.camera_near,
+        camera_far: full.camera_far,
+        camera_fov: full.camera_fov,
+        camera_aspect: full.camera_aspect,
+        depth_inverted: full.depth_inverted,
     };
+    let moved = {
+        let c = &s.contexts[index];
+        [job.origin[0] as i32 - c.origin[0] as i32, job.origin[1] as i32 - c.origin[1] as i32]
+    };
+    let want_cross_eye = alt_mode == crate::foveated_nr::ALT_EYES_REPROJECT;
+    let reproj_plan = {
+        let c = &s.contexts[index];
+        can_reproject_alt_eye(
+            alt_mode,
+            per_eye,
+            is_off_eye,
+            job.reinhard,
+            get!(CyberpunkVR_NrReset) != 0,
+            c.evals,
+            c.fresh,
+            frame,
+            c.last_eval,
+            moved,
+            job.crop,
+        )
+    };
+    if let Some(temporal_valid) = reproj_plan {
+        if want_cross_eye
+            && eye_idx == 0
+            && s.frame_eval.as_ref().is_none_or(|fe| fe.frame != frame || fe.eye != 1)
+        {
+            s.pending_reproject = Some(PendingReproject {
+                list_raw: list.as_raw() as usize,
+                index,
+                frame,
+                output: output.clone(),
+                format: od.Format,
+                at: job.at,
+                crop: job.crop,
+                motion: motion.clone(),
+                motion_area: job.motion_area,
+                motion_format: job.motion_format,
+                depth: depth.clone(),
+                depth_area: job.depth_area,
+                depth_format: job.depth_format,
+                motion_scale: job.motion_scale,
+                motion_span: job.motion_span,
+                output_span: job.output_span,
+                feather: job.feather,
+                edges: job.edges,
+                origin: job.origin,
+                show_boundary: job.show_boundary,
+                camera_near: job.camera_near,
+                camera_far: job.camera_far,
+                camera_fov: job.camera_fov,
+                camera_aspect: job.camera_aspect,
+                depth_inverted: job.depth_inverted,
+                temporal_valid,
+            });
+            HAS_PENDING_REPROJECT.store(true, Release);
+            return;
+        }
+        if s.run_reproject(index, &job, want_cross_eye, temporal_valid) {
+            return;
+        }
+    }
     if s.run(index, &job) {
         if !ngx_failed(get!(CyberpunkVR_NrLastResult)) {
             let mut evals = get!(CyberpunkVR_NrEvals);
             evals[eye_idx] = evals[eye_idx].wrapping_add(1);
             put!(CyberpunkVR_NrEvals, evals);
             PASSES_SINCE_PRESENT.fetch_add(1, Relaxed);
+            if per_eye && want_cross_eye {
+                s.frame_eval = Some(FrameEval {
+                    frame,
+                    eye: eye_idx,
+                    index,
+                    output_span: job.output_span,
+                    origin: job.origin,
+                    crop: job.crop,
+                    depth: depth.clone(),
+                    depth_area: job.depth_area,
+                    depth_format: job.depth_format,
+                });
+                if eye_idx == 1
+                    && s.pending_reproject
+                        .as_ref()
+                        .is_some_and(|p| p.list_raw == list.as_raw() as usize && p.frame == frame)
+                {
+                    if let Some(p) = s.pending_reproject.take() {
+                        HAS_PENDING_REPROJECT.store(false, Release);
+                        s.run_reproject_pending(&device, list, p, want_cross_eye);
+                    }
+                }
+            }
         }
     } else {
+        s.pending_reproject = None;
+        s.frame_eval = None;
+        HAS_PENDING_REPROJECT.store(false, Release);
         log("[nr] evaluate FAULTED -- NR stopped\n");
         fault(6);
     }
+}
+
+/// Flushes a deferred Eye-0 cross-eye reprojection on the same command list if Eye 1 skipped or failed NR.
+pub(crate) unsafe fn flush_pending_reproject(list: *mut c_void) {
+    if !HAS_PENDING_REPROJECT.load(Acquire) {
+        return;
+    }
+    let mut s = state();
+    let matches = s.pending_reproject.as_ref().is_some_and(|p| p.list_raw == list as usize);
+    if !matches {
+        return;
+    }
+    let Some(p) = s.pending_reproject.take() else {
+        HAS_PENDING_REPROJECT.store(false, Release);
+        return;
+    };
+    HAS_PENDING_REPROJECT.store(false, Release);
+    if get!(CyberpunkVR_NrEnable) == 0 || get!(CyberpunkVR_NrDisabled) != 0 || in_menu() {
+        return;
+    }
+    if !p.temporal_valid || list.is_null() {
+        return;
+    }
+    let Some(cmd) = ID3D12GraphicsCommandList::from_raw_borrowed(&list) else { return };
+    let mut device: Option<ID3D12Device> = None;
+    if p.output.GetDevice(&mut device).is_err() {
+        return;
+    }
+    let Some(device) = device else { return };
+    s.run_reproject_pending(&device, cmd, p, false);
 }
 
 // ---- Detours -------------------------------------------------------------------------------------------------------
@@ -1802,6 +2581,9 @@ pub fn on_present() {
     let frame = PRESENT_FRAME.fetch_add(1, Relaxed).wrapping_add(1);
     {
         let mut s = state();
+        s.frame_eval = None;
+        s.pending_reproject = None;
+        HAS_PENDING_REPROJECT.store(false, Release);
         unsafe {
             s.read_times(frame);
             s.count_frame();
@@ -1905,6 +2687,18 @@ pub fn dev_cmd(rest: &str) -> String {
                     put!(CyberpunkVR_NrStyle, v.clamp(0, 2));
                 }
             }
+            "alt" => {
+                if let Some(v) = parts.get(1) {
+                    let mode = match *v {
+                        "1" | "hybrid" | "cross" | "reproj" | "on" => crate::foveated_nr::ALT_EYES_REPROJECT,
+                        "2" | "skip" => crate::foveated_nr::ALT_EYES_SKIP,
+                        "3" | "temporal" | "temp" => crate::foveated_nr::ALT_EYES_TEMPORAL,
+                        _ => crate::foveated_nr::ALT_EYES_OFF,
+                    };
+                    fnr.alt_eyes = mode;
+                    crate::foveated_nr::set_settings_immediate(fnr);
+                }
+            }
             "status" => {}
             _ => {}
         }
@@ -1930,7 +2724,7 @@ pub fn status() -> String {
         s.last_vram_mb
     };
     format!(
-        "enable {} armed {} inited {} ctx {} dis {} fault {} create 0x{:08X} last 0x{:08X} evals {:?} passes/s {:.1} | fov={} size={:.0}x{:.0}% scale={:.0}% codec={} fmt={} eye={}x{} crop={}x{} work={}x{} | gpu_ms L={:.2}({:.2}+{:.2}+{:.2}) R={:.2}({:.2}+{:.2}+{:.2}) | vram={:.0}/{:.0}MB",
+        "enable {} armed {} inited {} ctx {} dis {} fault {} create 0x{:08X} last 0x{:08X} evals {:?} alt={} reproj=[{}, {}] xeye=[{}, {}] passes/s {:.1} | fov={} size={:.0}x{:.0}% scale={:.0}% codec={} fmt={} eye={}x{} crop={}x{} work={}x{} | gpu_ms L={:.2}({:.2}+{:.2}+{:.2}) R={:.2}({:.2}+{:.2}+{:.2}) | vram={:.0}/{:.0}MB",
         get!(CyberpunkVR_NrEnable),
         get!(CyberpunkVR_NrArmed),
         get!(CyberpunkVR_NrInited),
@@ -1940,6 +2734,11 @@ pub fn status() -> String {
         get!(CyberpunkVR_NrCreateResult),
         get!(CyberpunkVR_NrLastResult),
         get!(CyberpunkVR_NrEvals),
+        get!(CyberpunkVR_NrAlternateEyes),
+        REPROJ_EVALS[0].load(Relaxed),
+        REPROJ_EVALS[1].load(Relaxed),
+        CROSS_EYE_EVALS[0].load(Relaxed),
+        CROSS_EYE_EVALS[1].load(Relaxed),
         get!(CyberpunkVR_NrPassesPerSec),
         fnr.enabled,
         fnr.width_percent,
@@ -1996,6 +2795,27 @@ pub fn draw_foveated_controls() -> bool {
         changed = true;
     }
     ui::tooltip(c"Model resolution inside the NR region. Paired with Linear Ratio Resolve, 75%% and 50%% preserve full DLSS sharpness while cutting neural GPU cost dramatically.");
+
+    let mut alt_eyes = s.alt_eyes.clamp(0, crate::foveated_nr::ALT_EYES_TEMPORAL);
+    let alt_items: &[&CStr] = if alt_eyes == crate::foveated_nr::ALT_EYES_TEMPORAL {
+        &[
+            c"Both eyes (Full)",
+            c"Alternating (Hybrid Cross-Eye)",
+            c"Alternating (Skip, Debug)",
+            c"Alternating (Temporal, Debug)",
+        ]
+    } else {
+        &[
+            c"Both eyes (Full)",
+            c"Alternating (Hybrid Cross-Eye)",
+            c"Alternating (Skip, Debug)",
+        ]
+    };
+    if ui::combo(c"NR eye cadence", &mut alt_eyes, alt_items) {
+        s.alt_eyes = alt_eyes;
+        changed = true;
+    }
+    ui::tooltip(c"Alternating (Hybrid Cross-Eye) runs DLSS 5 on one eye per frame and blends temporal reprojection with same-frame cross-eye depth warp on the other eye, cutting NR GPU cost nearly in half.");
 
     ui::begin_disabled(!fov_on);
     changed |= ui::slider_float(c"NR region width", &mut s.width_percent, 20.0, 100.0, c"%.0f %%");
@@ -2056,7 +2876,7 @@ pub fn draw_foveated_controls() -> bool {
 }
 
 /// The ADVANCED page's DLSS 5 NEURAL RENDERING section.
-pub fn draw_controls() {
+pub fn draw_controls() -> bool {
     use crate::ui;
     use cvr_crt::Arg;
     let checkbox = |label: &CStr, value: *mut i32| {
@@ -2081,7 +2901,7 @@ pub fn draw_controls() {
         c"DLSS 5 NEURAL RENDERING",
         if get!(CyberpunkVR_NrEnable) != 0 { 1 << 5 } else { 0 },
     ) {
-        return;
+        return false;
     }
     ui::text_wrapped(
         c"Turn DLSS on in the game's graphics settings, then tick DLSS 5 Neural Render here. Needs an RTX GPU, a DLSS 5 driver (610.88/616.64+) and nvngx_dlssnr.dll in bin\\x64. Starts off at every launch; configure Foveated NR crop & scale on the FOVEATED tab.",
@@ -2127,7 +2947,7 @@ pub fn draw_controls() {
     }
     if get!(CyberpunkVR_NrEnable) == 0 {
         ui::rec_section_end();
-        return;
+        return false;
     }
     let evals = get!(CyberpunkVR_NrEvals);
     ui::text_disabled(
@@ -2150,11 +2970,30 @@ pub fn draw_controls() {
         c"GPU ms  left: enc %.2f  NR %.2f  dec %.2f   right: enc %.2f  NR %.2f  dec %.2f",
         &g.map(|v| Arg::F(v.into())),
     );
-    checkbox(c"Alternate eyes (one eye per frame)", &raw mut CyberpunkVR_NrAlternateEyes);
-
-    crate::vr_widgets::section(c"OPTIMIZATION & CODEC");
     let mut fnr = crate::foveated_nr::get_settings();
     let mut fnr_changed = false;
+    let mut alt_eyes = fnr.alt_eyes.clamp(0, crate::foveated_nr::ALT_EYES_TEMPORAL);
+    let alt_items: &[&CStr] = if alt_eyes == crate::foveated_nr::ALT_EYES_TEMPORAL {
+        &[
+            c"Both eyes (Full)",
+            c"Alternating (Hybrid Cross-Eye)",
+            c"Alternating (Skip, Debug)",
+            c"Alternating (Temporal, Debug)",
+        ]
+    } else {
+        &[
+            c"Both eyes (Full)",
+            c"Alternating (Hybrid Cross-Eye)",
+            c"Alternating (Skip, Debug)",
+        ]
+    };
+    if ui::combo(c"NR eye cadence", &mut alt_eyes, alt_items) {
+        fnr.alt_eyes = alt_eyes;
+        fnr_changed = true;
+    }
+    ui::tooltip(c"Alternating (Hybrid Cross-Eye) runs DLSS 5 on one eye per frame and blends temporal reprojection with same-frame cross-eye depth warp on the other eye, cutting NR GPU cost nearly in half.");
+
+    crate::vr_widgets::section(c"OPTIMIZATION & CODEC");
     let mut codec_mode = fnr.codec_mode;
     if ui::combo(c"HDR codec", &mut codec_mode, &[c"Ratio Resolve (Vodka, Sharp)", c"Legacy Reinhard"]) {
         fnr.codec_mode = codec_mode;
@@ -2201,6 +3040,7 @@ pub fn draw_controls() {
     slider(c"Colour strength", &raw mut CyberpunkVR_NrColorStrength, 0.0, 1.0, c"%.2f");
     slider(c"Scene paper white", &raw mut CyberpunkVR_NrPaperWhite, 0.1, 4.0, c"%.2f");
     ui::rec_section_end();
+    fnr_changed
 }
 
 #[cfg(test)]

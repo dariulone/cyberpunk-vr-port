@@ -455,6 +455,11 @@ thread_local! {
         depth: crate::neural_render::EyeArea { left: 0, top: 0, width: 0, height: 0 },
         motion: crate::neural_render::EyeArea { left: 0, top: 0, width: 0, height: 0 },
         motion_scale: [0.0; 2],
+        camera_near: 0.0,
+        camera_far: 0.0,
+        camera_fov: 0.0,
+        camera_aspect: 0.0,
+        depth_inverted: true,
     });
 }
 
@@ -2282,6 +2287,16 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                 }
             }
             areas.motion_scale = [values.mvec_scale.x, values.mvec_scale.y];
+            areas.camera_near = values.camera_near;
+            areas.camera_far = values.camera_far;
+            areas.camera_aspect = values.camera_aspect_ratio;
+            areas.depth_inverted = values.depth_inverted != crate::streamline::FALSE;
+            let projection_y = values.camera_view_to_clip[1].y.abs();
+            areas.camera_fov = if projection_y.is_finite() && projection_y > 0.001 {
+                2.0 * (1.0 / projection_y).atan()
+            } else {
+                values.camera_fov
+            };
             EVALUATING_AREAS.with(|e| e.set(areas));
             EVALUATING_EYE.with(|e| e.set(eye as i32));
             if use_zero_copy {
@@ -2335,6 +2350,7 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
                 if let Some(l) = profile_list {
                     cvr_gpu::scene_profile::mark(l, 0xD15A0030 + eye as u32, 0, 0, 0);
                 }
+                unsafe { crate::neural_render::flush_pending_reproject(list) };
                 run_copies(list, &after, true);
             }
             if let Some(l) = profile_list {
@@ -2393,6 +2409,8 @@ pub unsafe extern "C" fn cvr_engine_stereo_dlss_evaluate(
             d[6] += 1;
         }
     }
+    // SAFETY: flush any deferred Eye-0 cross-eye NR reprojection on the same command list if Eye 1 skipped/failed.
+    unsafe { crate::neural_render::flush_pending_reproject(list) };
     if rr {
         debug_rr()[0] += 1;
     } else {
