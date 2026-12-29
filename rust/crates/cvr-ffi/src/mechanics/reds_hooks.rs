@@ -105,6 +105,13 @@ pub(crate) const PORTED: &[&str] = &[
     "CyberpunkVRPort_Melee",
     "CyberpunkVRPort_Cyberware",
 ];
+// Observe the game controller without changing the window's progress bar.
+fn loading_progress(call: &mut Call) {
+    if let Some(progress) = call.arg_number(0) {
+        cvr_xr::loading_spinner::set_progress(progress as f32);
+    }
+}
+
 static DONE: AtomicBool = AtomicBool::new(false);
 
 fn native_bool(name: &str, args: &[A]) -> bool {
@@ -640,6 +647,7 @@ pub(super) fn install_all() {
     crate::class_probe::run();
     crate::script_classes::report();
     let mut hooks: Vec<(&str, &str, Kind, HookFn)> = vec![
+        ("LoadingScreenProgressBarController", "SetProgress", Kind::After, loading_progress),
         ("CarriedObjectEvents", "SetAnimFeature_Carry", Kind::After, carry),
         ("UISystem", "RequestNewVisualState", Kind::Override, visual_state_request),
         ("UISystem", "RestorePreviousVisualState", Kind::Override, visual_state_restore),
