@@ -329,8 +329,10 @@ pub struct LiveControlsValues {
     pub xrSmartLinkEyes: i32,
     /// bp_trigger_deploy (2026-12-29): 1 = trigger + wrist flick deploys/folds Mantis Blades (default), 0 = off
     pub bpTriggerDeploy: i32,
+    /// xr_vr_healing_panel (2026-12-21): 1 = a panel beside the hand while a healing item is held, 0 = none (default)
+    pub xrVrHealingPanel: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1260); // 1088 in src/Core/LiveControlsPoll.cpp, + 43 Rust-only 4-byte fields
+const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1264); // 1088 in src/Core/LiveControlsPoll.cpp, + 44 Rust-only 4-byte fields
 
 extern "C" {
     fn cvr_cpp_settings_parse_subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool;
@@ -1501,6 +1503,10 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
             }
             if ((scan(line, c"bp_trigger_deploy=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_trigger_deploy = %d", &[ptr(&mut intValue)]) == 1i32)) {
                 v.bpTriggerDeploy = intValue;
+                break 'line;
+            }
+            if ((scan(line, c"xr_vr_healing_panel=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"xr_vr_healing_panel = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.xrVrHealingPanel = intValue;
                 break 'line;
             }
             if ((scan(line, c"xr_wheel_radius2=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_wheel_radius2 = %f", &[ptr(&mut value)]) == 1i32)) {
