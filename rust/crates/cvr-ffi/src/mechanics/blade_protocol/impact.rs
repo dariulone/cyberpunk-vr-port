@@ -14,7 +14,7 @@ use crate::mechanics::lobby_rtti::{self as rt, Val, A};
 use crate::mechanics::menu_rt as r;
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::{Handle, WeakHandle};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 pub const LIGHT: f32 = 1.4;
@@ -33,6 +33,7 @@ pub const CORPSE_IMPULSE_MIN: f32 = 28.0;
 pub const CORPSE_IMPULSE_MAX: f32 = 95.0;
 pub const CORPSE_IMPULSE_PER_SPEED: f32 = 11.0;
 pub const CORPSE_IMPULSE_RADIUS: f32 = 0.45;
+pub const CORPSE_BLOW_SPEED: f32 = 5.0;
 pub const SHOVE_MIN: f32 = 5.0;
 pub const SHOVE_MAX: f32 = 30.0;
 pub const SHOVE_PER_METRE: f32 = 350.0;
@@ -135,6 +136,8 @@ struct ImpactStore {
     last_inside: HashMap<(u64, usize), f64>,
     last_dir: HashMap<(u64, usize), [f32; 3]>,
     locked_until: HashMap<(u64, usize), f64>,
+    /// Contacts begun on a living body, until the blade leaves it.
+    on_living: HashSet<(u64, usize)>,
     last_stagger: HashMap<u64, f64>,
     stops: HashMap<u64, HitStopEntry>,
     pending_corpse: Vec<PendingCorpseImpulse>,
@@ -203,6 +206,7 @@ pub fn accept(key: u64, side: usize, now: f64, move_dir: Option<[f32; 3]>, speed
                 }
             }
         }
+        st.on_living.remove(&id);
         st.last_contact.insert(id, now);
         st.last_inside.insert(id, now);
         if let Some(d) = move_dir {
@@ -401,6 +405,39 @@ fn queue_ragdoll_impulse(npc: &Handle, at: [f32; 4], impulse: [f32; 4], radius: 
 }
 
 /// Exact `impact.lua:222-248`: wake dead corpse ragdoll if needed and push locally along blade direction.
+/// This blade just struck a living body.
+pub fn struck_alive(key: u64, side: usize, now: f64) {
+    with_store(|st| {
+        st.on_living.insert((key, side));
+        st.last_inside.insert((key, side), now);
+    });
+}
+
+/// The blade is still in the blow that struck this body alive: a blow that kills does not also cut the corpse. True
+/// until the blade has left it for `SWING_REARM_GAP`.
+pub fn spent(key: u64, side: usize, now: f64) -> bool {
+    with_store(|st| {
+        let id = (key, side);
+        let still = st.on_living.contains(&id) && st.last_inside.get(&id).is_some_and(|&t| now - t < SWING_REARM_GAP);
+        if !still {
+            st.on_living.remove(&id);
+        }
+        still
+    })
+}
+
+/// `init.lua:4277-4316`: a blade's contact with a corpse this frame. `Some(speed)` when it is a new blow, with the
+/// speed its impulse is made from; `None` while the blade stays in the body, so one contact never pushes twice.
+pub fn corpse_blow(key: u64, side: usize, now: f64, vel: [f32; 3], speed: f32) -> Option<f32> {
+    if speed < MIN_HIT_SPEED {
+        note_overlap(key, side, now);
+        return None;
+    }
+    let len = len3(vel);
+    let dir = (len > 1e-4).then(|| [vel[0] / len, vel[1] / len, vel[2] / len]);
+    accept(key, side, now, dir, speed).then_some(speed.min(CORPSE_BLOW_SPEED))
+}
+
 pub fn hit_corpse(npc: &Handle, point: [f32; 3], direction: [f32; 3], speed: f32) -> bool {
     if npc.is_null() || !r::b(npc, "IsDead", &[]) {
         return false;
@@ -576,6 +613,12 @@ pub fn reset_all() {
 mod tests {
     use super::*;
 
+    /// The contacts live in one store, which `reset_all` empties: its tests run one at a time.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn zone_classification_covers_all_6_body_parts() {
         let feet = [0.0, 0.0, 0.0];
@@ -601,7 +644,67 @@ mod tests {
     }
 
     #[test]
+    fn a_blade_kept_in_a_corpse_pushes_it_once_per_blow() {
+        const BODY: u64 = 9_001;
+        let _alone = alone();
+        let push = [3.0, 0.0, 0.0];
+        // One second of pushing at 90 Hz without ever leaving the body.
+        let blows = (0..90).filter(|i| corpse_blow(BODY, 1, 10.0 + f64::from(*i) / 90.0, push, 3.0).is_some()).count();
+        assert_eq!(blows, 1, "the impulse must not repeat on every frame of one contact");
+        // Out of the body for longer than the re-arm gap: a new blow.
+        assert!(corpse_blow(BODY, 1, 11.2, push, 3.0).is_some());
+    }
+
+    #[test]
+    fn a_slow_blade_never_launches_a_corpse_and_keeps_the_contact_alive() {
+        const BODY: u64 = 9_002;
+        let _alone = alone();
+        assert!(corpse_blow(BODY, 0, 20.0, [2.0, 0.0, 0.0], 2.0).is_some());
+        for i in 1..60 {
+            assert!(corpse_blow(BODY, 0, 20.0 + f64::from(i) / 90.0, [0.5, 0.0, 0.0], 0.5).is_none());
+        }
+        // Accelerating again without leaving the body is the same contact.
+        assert!(corpse_blow(BODY, 0, 20.67, [2.0, 0.0, 0.0], 2.0).is_none());
+    }
+
+    #[test]
+    fn a_blow_on_a_corpse_is_capped_like_blade_protocol() {
+        // `init.lua:4316`: `speed = math.min(speed, 5)`.
+        let _alone = alone();
+        assert_eq!(corpse_blow(9_003, 1, 30.0, [9.0, 0.0, 0.0], 9.0), Some(5.0));
+    }
+
+    #[test]
+    fn the_blow_that_kills_does_not_also_cut_the_corpse() {
+        const BODY: u64 = 9_004;
+        let _alone = alone();
+        assert!(accept(BODY, 1, 40.0, Some([1.0, 0.0, 0.0]), 5.0));
+        struck_alive(BODY, 1, 40.0);
+        assert!(!spent(BODY, 0, 40.01), "the other hand is free");
+        // Dead from the next frame on, the blade still going through.
+        for i in 1..30 {
+            let now = 40.0 + f64::from(i) / 90.0;
+            assert!(spent(BODY, 1, now));
+            note_overlap(BODY, 1, now);
+        }
+        // Out of the body: the next blow cuts.
+        assert!(!spent(BODY, 1, 40.0 + 29.0 / 90.0 + 0.10));
+    }
+
+    #[test]
+    fn the_next_blow_on_the_body_is_free_to_cut() {
+        const BODY: u64 = 9_005;
+        let _alone = alone();
+        assert!(accept(BODY, 1, 50.0, Some([1.0, 0.0, 0.0]), 5.0));
+        struck_alive(BODY, 1, 50.0);
+        // The first touch of the next swing is counted before anyone asks whether the last one is spent.
+        assert!(corpse_blow(BODY, 1, 50.4, [4.0, 0.0, 0.0], 4.0).is_some());
+        assert!(!spent(BODY, 1, 50.4));
+    }
+
+    #[test]
     fn rearm_requires_exit_gap_or_true_reverse_slash() {
+        let _alone = alone();
         reset_all();
         assert!(accept(42, 1, 1.00, Some([1.0, 0.0, 0.0]), 2.0));
         // Inside contact cooldown (0.25 s): rejected

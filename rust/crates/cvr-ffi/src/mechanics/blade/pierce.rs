@@ -1852,6 +1852,7 @@ pub fn on_confirmed_blade_hit(
             let _ = crate::mechanics::blade_protocol::impact::hit(npc, tid, hit_pos, speed, false, now);
         }
     }
+    crate::mechanics::blade_protocol::impact::struck_alive(tid, side, crate::mechanics::melee::real_time());
 }
 
 /// Called from `blade_protocol/mod.rs` (after releasing `STATE` lock) when a free-arm Hybrid Mantis Blade strikes an NPC!

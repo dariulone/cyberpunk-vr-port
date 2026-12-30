@@ -951,10 +951,7 @@ pub(super) fn sweep(pl: &Handle, w: &Handle, old_a: &V4, old_b: &V4, a: &V4, b_:
     if let Some(t) = swept_trace(&sq, &prev_start, old_b, &cur_start, b_, passive, &mut trace) {
         let npc = trace.entity();
         if r::is_a(&npc, "NPCPuppet")
-            && self::b(&npc, "IsActive")
-            && !self::b(&npc, "IsDead")
-            && !sb("ScriptedPuppet", "IsDefeated", &[A::H(&npc)])
-            && !sb("GameObject", "IsFriendlyTowardsPlayer", &[A::H(&npc)])
+            && melee::struck(pl, &npc, self::b(&npc, "IsActive") && !sb("ScriptedPuppet", "IsDefeated", &[A::H(&npc)]))
         {
             why(&format!("the trace hit a person at {t:.2}"));
             let comp = hit_representation(&npc);

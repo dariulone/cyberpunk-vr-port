@@ -12,6 +12,7 @@
 //! - Post-mortem Corpse Dismemberment (real CP2077 `LegLeft`/`LegRight`/`LeftForeArm`/`RightForeArm` slots,
 //!   axial-thrust rejection, per-corpse severed bitmask, retry queue).
 
+use super::corpse_cut::{self, find_limb_cut, find_touch, is_slash, swing_velocity, LimbCut, Pose, SeveredLimbs, Skeleton};
 use super::{
     closest_segments, cross3, dot3, len3, norm3, play_haptic, play_haptic_pattern, play_sound,
     raycast_group, raycast_preset, spawn_fx_oriented, spawn_fx_simple, sub3, v3_add, v3_mul,
@@ -119,9 +120,13 @@ const CLASH_RUB_SPEED: f32 = 0.65;
 const CLASH_COOLDOWN: f64 = 0.22;
 
 // Exact `impale.lua` 0.9.33 corpse dismemberment constants
-const CORPSE_SLASH_SPEED: f32 = 3.00;
-const CORPSE_CUT_RADIUS: f32 = 0.18;
 const CORPSE_COOLDOWN: f64 = 0.28;
+/// The corpses near the player: how often they are looked for, how long one stays known once it has left the targeting
+/// system's list, how many at most, and how far from the blade its hips are when it is out of reach (m).
+const CORPSE_POLL: f64 = 0.25;
+const CORPSE_MEMORY: f64 = 90.0;
+const MOST_CORPSES: usize = 12;
+const CORPSE_REACH: f32 = 1.8;
 
 /// Active `world_only` destructible attack filters (`attack_ptr -> (target_eid, created_at)`).
 static WORLD_ATTACKS: Mutex<Option<HashMap<usize, (u64, f64)>>> = Mutex::new(None);
@@ -752,6 +757,8 @@ struct TimedFx {
 
 struct CorpseDismRetry {
     npc: WeakHandle,
+    eid: u64,
+    part: usize,
     part_enum: f64,
     hit_pos: [f32; 3],
     baseline: i32,
@@ -772,7 +779,9 @@ pub struct EffectsState {
     slot_comp: WeakHandle,
     step_seq: u32,
     holster_store: HashMap<u64, (f32, f32, f32, u8, f64)>, // tdbid -> (heat, blood, wet, faces, saved_at)
-    corpse_severed: HashMap<u64, (u32, f64)>,              // npc_eid -> (part_mask, last_at)
+    corpse_severed: SeveredLimbs,
+    corpses: Vec<(u64, WeakHandle, f64)>,                  // the corpses near the player: eid, body, last seen
+    corpse_poll_at: f64,
     recent_severs: HashMap<u64, f64>,                      // npc_eid -> last sever timestamp (14 s window)
     active_weapon_tdbid: u64,
     active_weapon_side: usize,
@@ -822,7 +831,9 @@ impl Default for EffectsState {
             slot_comp: WeakHandle::null(),
             step_seq: 0,
             holster_store: HashMap::new(),
-            corpse_severed: HashMap::new(),
+            corpse_severed: SeveredLimbs::default(),
+            corpses: Vec::new(),
+            corpse_poll_at: 0.0,
             recent_severs: HashMap::new(),
             active_weapon_tdbid: 0,
             active_weapon_side: 1,
@@ -1193,6 +1204,14 @@ impl EffectsState {
         let heat_on = cfg.heat_enabled.load(Ordering::Relaxed);
         let blood_on = cfg.blood_enabled.load(Ordering::Relaxed);
         let corpse_on = cfg.corpse_dismember_enabled.load(Ordering::Relaxed);
+        if now - self.corpse_poll_at >= CORPSE_POLL && blades.iter().any(Option::is_some) {
+            self.corpse_poll_at = now;
+            for body in crate::mechanics::melee::people(player, 3.5) {
+                if r::is_a(&body, "NPCPuppet") && r::b(&body, "IsDead", &[]) {
+                    self.note_corpse(&body, now);
+                }
+            }
+        }
 
         // 1. Exact `init.lua:4567-4656` Blade-to-Blade Clash & Sustained Rub (0.036 m enter / 0.052 m exit):
         // locomotion-invariant 3D relative velocity at exact contact points `(s, t)` projected into the two-blade plane.
@@ -1303,6 +1322,7 @@ impl EffectsState {
             let direct_heat_add = parry_heat[side];
 
             if let Some(blade) = blades[side] {
+                let swing = swing_velocity(blade.vel, body_delta, dt);
                 self.tb[side].last_was_sword = blade.is_katana || blade.is_knife;
                 let blocked_surface = blood_ctx.blocked[side]
                     || rub_grace
@@ -1328,25 +1348,14 @@ impl EffectsState {
                 if let Some(contact) = effective_contact.as_ref() {
                     if contact.is_flesh {
                         self.surface[side].reset_contact();
-                        // Corpse ragdoll impulse (`impact.lua`) + post-mortem dismemberment (`impale.lua`).
+                        // Corpse ragdoll impulse (`impact.lua`): one per blow.
                         let corpse_ent = contact.entity.lock();
                         if !corpse_ent.is_null() && r::b(&corpse_ent, "IsDead", &[]) {
-                            let ceid = crate::mechanics::melee::entity_id(&corpse_ent);
-                            if ceid != 0 && blade.speed >= 1.4 {
-                                let _ = super::impact::hit_corpse(&corpse_ent, contact.pos, blade.vel, blade.speed);
-                            }
-                        }
-                        if corpse_on
-                            && !blade.is_knife
-                            && transverse_blade_speed(&blade) >= CORPSE_SLASH_SPEED
-                            && (now - self.surface[side].corpse_at) >= CORPSE_COOLDOWN
-                        {
-                            if self.try_corpse_dismember(player, side, &blade, contact, now) {
-                                self.surface[side].corpse_at = now;
-                                if blood_on {
-                                    self.add_flesh_blood(side, 0.80);
+                            let ceid = self.note_corpse(&corpse_ent, now);
+                            if ceid != 0 {
+                                if let Some(speed) = super::impact::corpse_blow(ceid, side, now, swing, len3(swing)) {
+                                    let _ = super::impact::hit_corpse(&corpse_ent, contact.pos, swing, speed);
                                 }
-                                play_haptic(if side == 0 { 1 } else { 2 }, 0.72, 55.0);
                             }
                         }
                     } else if scratch_on && !blocked_surface {
@@ -1368,6 +1377,19 @@ impl EffectsState {
                     }
                 } else {
                     self.surface[side].reset_contact();
+                }
+
+                // Corpses against their own bones (`impale.lua`), on every frame of the swing whatever the blade's ray
+                // met first: it often enters by the trunk, the ground or another body, and the limb comes after. The
+                // ray also misses a body still falling.
+                let may_cut = corpse_on && !blade.is_knife && (now - self.surface[side].corpse_at) >= CORPSE_COOLDOWN;
+                let old = prev_blades[side].map(|p| (p.base, p.tip));
+                if !blood_ctx.blocked[side] && self.strike_corpses(player, side, (blade.base, blade.tip), old, swing, may_cut, now) {
+                    self.surface[side].corpse_at = now;
+                    if blood_on {
+                        self.add_flesh_blood(side, 0.80);
+                    }
+                    play_haptic(if side == 0 { 1 } else { 2 }, 0.72, 55.0);
                 }
 
                 // Exact `blade_heat.lua` warmup, nonlinear cooling, water quench, blood boil, smoke plume & glow light!
@@ -3134,51 +3156,92 @@ impl EffectsState {
         }
     }
 
-    /// Post-mortem corpse dismemberment with real CP2077 `LegLeft`/`LegRight`/`LeftForeArm`/`RightForeArm` slots,
-    /// axial-thrust rejection (`|dot(dir, axis)| > 0.68`), per-corpse severed bitmask, and SFX!
-    fn try_corpse_dismember(
+    /// A corpse near the player: its id, 0 without one.
+    fn note_corpse(&mut self, body: &Handle, now: f64) -> u64 {
+        let eid = crate::mechanics::melee::entity_id(body);
+        if eid == 0 {
+            return 0;
+        }
+        if let Some(known) = self.corpses.iter_mut().find(|c| c.0 == eid) {
+            known.2 = now;
+            return eid;
+        }
+        if self.corpses.len() >= MOST_CORPSES {
+            if let Some(oldest) = (0..self.corpses.len()).min_by(|&a, &b| self.corpses[a].2.total_cmp(&self.corpses[b].2)) {
+                self.corpses.swap_remove(oldest);
+            }
+        }
+        self.corpses.push((eid, WeakHandle::from_handle(body), now));
+        eid
+    }
+
+    /// The corpses in reach the blade meets between `old` and its pose now: each feels the blow once, and a slash that
+    /// `may_cut` takes off the limb it goes through. True when one was cut.
+    #[allow(clippy::too_many_arguments)]
+    fn strike_corpses(
         &mut self,
         player: &Handle,
         side: usize,
-        blade: &BladeGeom,
-        contact: &WorldContact,
+        blade: Pose,
+        old: Option<Pose>,
+        swing: [f32; 3],
+        may_cut: bool,
         now: f64,
     ) -> bool {
-        let npc = contact.entity.lock();
-        if npc.is_null() || !r::is_a(&npc, "NPCPuppet") || !r::b(&npc, "IsDead", &[]) {
-            return false;
+        self.corpses.retain(|c| now - c.2 < CORPSE_MEMORY && !c.1.lock().is_null());
+        let severed = &mut self.corpse_severed;
+        let met: Vec<(u64, Handle, Skeleton, u32, [f32; 3])> = self
+            .corpses
+            .iter()
+            .filter_map(|(eid, body, _)| {
+                let npc = body.lock();
+                let skel = corpse_skeleton(&npc, blade)?;
+                let gone = severed.mask(*eid, now);
+                let at = find_touch(&skel, old, blade, gone)?;
+                Some((*eid, npc, skel, gone, at))
+            })
+            .collect();
+        let slash = may_cut && is_slash(swing, blade);
+        let mut cut_one = false;
+        for (eid, npc, skel, gone, mut at) in met {
+            if len3(swing) >= super::impact::MIN_HIT_SPEED && wall_between(blade.0, at) {
+                continue;
+            }
+            // The blow that killed this person is not a cut of the corpse too.
+            if slash && !cut_one && !super::impact::spent(eid, side, now) {
+                let cut = find_limb_cut(&skel, old, blade, gone).filter(|c| !wall_between(blade.0, c.at));
+                if let Some(cut) = cut.filter(|c| self.sever(player, side, eid, &npc, c, swing, now)) {
+                    at = cut.at;
+                    cut_one = true;
+                }
+            }
+            if let Some(speed) = super::impact::corpse_blow(eid, side, now, swing, len3(swing)) {
+                let _ = super::impact::hit_corpse(&npc, at, swing, speed);
+            }
         }
-        // Reject axial thrust (must slash transversely across limb, `|dot(velDir, axis)| <= 0.68`).
-        let axis = norm3(sub3(blade.tip, blade.base));
-        if len3(blade.vel) > 1e-4 && dot3(norm3(blade.vel), axis).abs() > 0.68 {
-            return false;
-        }
-        let dcomp = rt::obj(&npc, "GetDismembermentComponent", &[]);
+        cut_one
+    }
+
+    /// Ask the game to take this limb off the corpse.
+    #[allow(clippy::too_many_arguments)]
+    fn sever(&mut self, player: &Handle, side: usize, eid: u64, npc: &Handle, cut: &LimbCut, swing: [f32; 3], now: f64) -> bool {
+        let dcomp = rt::obj(npc, "GetDismembermentComponent", &[]);
         if dcomp.is_null() {
             return false;
         }
         let baseline = dismembered_count(&dcomp);
-        let eid = crate::mechanics::melee::entity_id(&npc);
-        self.corpse_severed.retain(|_, &mut (_, t)| now - t < 60.0);
+        self.corpse_severed.cut(eid, cut.part, now);
         self.recent_severs.retain(|_, &mut t| now - t < 14.0);
-        let severed_mask = self.corpse_severed.get(&eid).map_or(0, |&(m, _)| m);
-        let Some((part_idx, part_name)) = closest_corpse_body_part(&npc, contact.pos, severed_mask) else {
-            return false;
-        };
-        let bit = 1u32 << part_idx;
-        let entry = self.corpse_severed.entry(eid).or_insert((0, now));
-        entry.0 |= bit;
-        entry.1 = now;
         self.recent_severs.insert(eid, now);
 
-        let part_enum = r::ev("gameDismBodyPart", part_name);
+        let part_enum = r::ev("gameDismBodyPart", cut.name);
         let wound_clean = r::ev("gameDismWoundType", "CLEAN");
-        let hp4 = [contact.pos[0], contact.pos[1], contact.pos[2], 1.0f32];
+        let hp4 = [cut.at[0], cut.at[1], cut.at[2], 1.0f32];
         super::combat_guards::allow_cut(eid);
         rt::static_call(
             "DismembermentComponent",
             "RequestDismemberment",
-            &[A::H(&npc), A::N(part_enum), A::N(wound_clean), A::P(hp4.as_ptr().cast()), A::B(true)],
+            &[A::H(npc), A::N(part_enum), A::N(wound_clean), A::P(hp4.as_ptr().cast()), A::B(true)],
         );
         // Blood spray FX at sever point (`impale.lua:314`).
         let spray_fx = if super::depot_has("pco_vr\\mantis\\pco_mantis_blood_flick.effect") {
@@ -3186,13 +3249,15 @@ impl EffectsState {
         } else {
             "base\\fx\\characters\\_damage\\impacts\\flesh\\imp_flesh_blades_01.effect"
         };
-        let _ = spawn_fx_simple(spray_fx, contact.pos, contact.normal);
+        let _ = spawn_fx_simple(spray_fx, cut.at, norm3(v3_mul(swing, -1.0)));
         play_sound(player, if side == 0 { "w_cyb_finisher_mantis01_hit_L" } else { "w_cyb_finisher_mantis01_hit_R" });
         self.corpse_dismember_count += 1;
         self.corpse_retries.push(CorpseDismRetry {
-            npc: WeakHandle::from_handle(&npc),
+            npc: WeakHandle::from_handle(npc),
+            eid,
+            part: cut.part,
             part_enum,
-            hit_pos: contact.pos,
+            hit_pos: cut.at,
             baseline,
             tries: 0,
             due_at: now + 0.06,
@@ -3208,7 +3273,8 @@ impl EffectsState {
                 continue;
             }
             let npc = self.corpse_retries[i].npc.lock();
-            if npc.is_null() || !r::b(&npc, "IsDead", &[]) {
+            // (a body the game has just taken away has no limb count left to read)
+            if npc.is_null() || !r::b(&npc, "IsAttached", &[]) || !r::b(&npc, "IsDead", &[]) {
                 self.corpse_retries.swap_remove(i);
                 continue;
             }
@@ -3231,7 +3297,8 @@ impl EffectsState {
                 i += 1;
             } else {
                 // 0.9.33 (`world_combat.reds:43-47`): abandon cleanly after 2 failed CLEAN retries (never HOLE).
-                self.corpse_retries.swap_remove(i);
+                let given_up = self.corpse_retries.swap_remove(i);
+                self.corpse_severed.refused(given_up.eid, given_up.part);
             }
         }
     }
@@ -3348,18 +3415,6 @@ pub fn blade_finish_chunk_mask(blood: f32, heat_stage: i32, faces: u8, is_knife:
         mask |= 1u64 << (2 + (heat_stage.clamp(1, 8) as u32));
     }
     mask
-}
-
-/// 1:1 `impale.lua:296-298` transverse slash speed (`across = speed * sqrt(max(0, 1 - along^2))`).
-#[inline]
-pub fn transverse_blade_speed(blade: &BladeGeom) -> f32 {
-    let spd = len3(blade.vel);
-    if spd <= 1e-4 {
-        return 0.0;
-    }
-    let axis = norm3(sub3(blade.tip, blade.base));
-    let along = dot3(v3_mul(blade.vel, 1.0 / spd), axis);
-    spd * (1.0 - along * along).max(0.0).sqrt()
 }
 
 fn clear_falling_drop(drop: FallingDrop) {
@@ -4128,32 +4183,11 @@ fn spawn_fx_surface(path: &str, pos: [f32; 3], normal: [f32; 3], roll_rad: f32) 
     super::spawn_fx_quat(path, pos, q)
 }
 
-/// Pure candidate scoring (`impale.lua:89, 95`): skips already-severed `part_idx` bits and SUBTRACTS `bias`
-/// so Head (`0.03`) and Arms (`0.02`) are preferred over nearby torso/forearm slots.
-fn pick_corpse_body_part_from_positions(
-    hit_pos: [f32; 3],
-    candidates: &[(usize, &'static str, f32, [f32; 3])],
-    severed_mask: u32,
-) -> Option<(usize, &'static str)> {
-    let mut best: Option<(usize, &'static str, f32)> = None;
-    for &(idx, part_name, bias, pos) in candidates {
-        if (severed_mask & (1u32 << idx)) != 0 {
-            continue;
-        }
-        let d = len3(sub3(hit_pos, pos));
-        if d <= CORPSE_CUT_RADIUS {
-            let score = d - bias;
-            if best.is_none_or(|(_, _, bs)| score < bs) {
-                best = Some((idx, part_name, score));
-            }
-        }
+/// A corpse's bones, while the game still has it and it is in the blade's reach.
+fn corpse_skeleton(npc: &Handle, blade: Pose) -> Option<Skeleton> {
+    if npc.is_null() || !r::b(npc, "IsAttached", &[]) || !r::b(npc, "IsDead", &[]) {
+        return None;
     }
-    best.map(|(idx, name, _)| (idx, name))
-}
-
-/// 0.9.33 (`impale.lua:19, 86-96, 270`, `world_combat.reds:57`): limbs & head ONLY (`0..=4`, NO `BODY`),
-/// strict `CUT_RADIUS = 0.18 m`, skips already-severed parts, subtracts anatomical bias (`Head -0.03`, `Arm -0.02`).
-fn closest_corpse_body_part(npc: &Handle, hit_pos: [f32; 3], severed_mask: u32) -> Option<(usize, &'static str)> {
     let mut slots = rt::obj(npc, "GetSlotComponent", &[]);
     if slots.is_null() {
         slots = rt::obj(npc, "FindComponentByName", &[A::Name(CName::hashed("Slots").0)]);
@@ -4161,22 +4195,21 @@ fn closest_corpse_body_part(npc: &Handle, hit_pos: [f32; 3], severed_mask: u32) 
     if slots.is_null() {
         return None;
     }
-    const CANDIDATES: [(&str, usize, &str, f32); 7] = [
-        ("Head", 4, "HEAD", 0.03),
-        ("LeftArm", 0, "LEFT_ARM", 0.02),
-        ("LeftForeArm", 0, "LEFT_ARM", 0.00),
-        ("RightArm", 1, "RIGHT_ARM", 0.02),
-        ("RightForeArm", 1, "RIGHT_ARM", 0.00),
-        ("LegLeft", 2, "LEFT_LEG", 0.00),
-        ("LegRight", 3, "RIGHT_LEG", 0.00),
-    ];
-    let mut live: Vec<(usize, &'static str, f32, [f32; 3])> = Vec::with_capacity(7);
-    for (slot_name, idx, part_name, bias) in CANDIDATES {
-        if let Some(frame) = crate::blade_natives::slot_frame(slots.instance, CName::hashed(slot_name).0) {
-            live.push((idx, part_name, bias, frame.position()));
-        }
+    let bone = |name: &str| crate::blade_natives::slot_frame(slots.instance, CName::hashed(name).0).map(|f| f.position());
+    if bone("Hips").is_some_and(|hips| closest_segments(blade.0, blade.1, hips, hips).0 > CORPSE_REACH) {
+        return None;
     }
-    pick_corpse_body_part_from_positions(hit_pos, &live, severed_mask)
+    Some(corpse_cut::BONES.map(bone))
+}
+
+/// A wall or the ground stands between these two points.
+fn wall_between(from: [f32; 3], to: [f32; 3]) -> bool {
+    let sq = crate::mechanics::game_system("GetSpatialQueriesSystem");
+    !sq.is_null()
+        && ["Static", "Terrain"].iter().any(|group| {
+            let mut tr = TraceHit::default();
+            raycast_group(&sq, from, to, group, true, false, &mut tr) && !tr.is_flesh
+        })
 }
 
 /// Exact `world_combat.reds:141-201`: queries TweakDB `VehicleDestruction_Record` wheels first (4/6-wheelers & bikes),
@@ -4344,24 +4377,6 @@ mod tests {
         assert_eq!(blade_finish_chunk_mask(0.80, 0, 1, true), 4 * 1);
         assert_eq!(blade_finish_chunk_mask(0.80, 0, 2, true), 4 * 8);
         assert_eq!(blade_finish_chunk_mask(0.40, 3, 3, false), (1 << 1) | (1 << 5));
-    }
-
-    #[test]
-    fn corpse_dismember_prefers_head_bias_and_skips_already_severed() {
-        let cands = [
-            (4usize, "HEAD", 0.03f32, [0.0, 0.0, 0.11]),
-            (0usize, "LEFT_ARM", 0.02f32, [0.0, 0.0, 0.10]),
-        ];
-        // Head is 0.01 m farther (0.11 vs 0.10), but bias 0.03 gives score 0.08 == LEFT_ARM (0.10 - 0.02 = 0.08);
-        // with Head at 0.105 (score 0.075 < 0.080), Head MUST win!
-        let cands2 = [
-            (4usize, "HEAD", 0.03f32, [0.0, 0.0, 0.105]),
-            (0usize, "LEFT_ARM", 0.02f32, [0.0, 0.0, 0.100]),
-        ];
-        assert_eq!(pick_corpse_body_part_from_positions([0.0, 0.0, 0.0], &cands2, 0), Some((4, "HEAD")));
-        // Once Head (bit 4) is already severed, LEFT_ARM must still be selectable!
-        assert_eq!(pick_corpse_body_part_from_positions([0.0, 0.0, 0.0], &cands2, 1 << 4), Some((0, "LEFT_ARM")));
-        let _ = cands;
     }
 
     #[test]

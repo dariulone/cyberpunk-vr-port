@@ -20,8 +20,10 @@ pub mod balance;
 pub mod blade_push;
 pub mod body_lean;
 pub mod combat_guards;
+pub mod corpse_cut;
 pub mod deploy;
 pub mod effects;
+pub mod gun_press;
 pub mod hybrid;
 pub mod impact;
 pub mod katana;
@@ -1574,6 +1576,11 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             false
         }
     };
+    let held_gun = (other_weapon
+        && triggers[free_side] >= hybrid::TRIGGER_RELEASE_THRESH
+        && r::b(&weapon, "IsRanged", &[]))
+    .then(|| gun_press::HeldGun::read(&weapon))
+    .flatten();
     let hybrid_ctx = hybrid::HybridTickCtx {
         cfg: &CFG,
         player: &player,
@@ -1586,6 +1593,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         snap: &snap,
         raw_hands,
         triggers,
+        gun: held_gun,
         shared_162,
         shared_165: shared(165),
         heat_f32: hybrid_heat_f32,
@@ -1998,6 +2006,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             } else if impact::accept(tid, hit.side, now, Some(dir_n), speed) {
                 let _ = impact::hit(&hit.npc, tid, hit.hit_pos, speed, false, now);
             }
+            impact::struck_alive(tid, hit.side, now);
         }
         crate::mechanics::blade::pierce::on_confirmed_hybrid_hit(
             &player,

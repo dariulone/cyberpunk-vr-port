@@ -139,8 +139,40 @@ pub(super) fn stat(id: u64, s: &str) -> f64 {
     rt::num(&stats, "GetStatValue", &[A::P(sid.as_ptr().cast()), A::N(rt::enum_value("gamedataStatType", s))]).unwrap_or(0.0)
 }
 
+/// Someone down but not dead.
+struct Down {
+    hostile: bool,
+    boss: bool,
+    mounted: bool,
+}
+fn lands_on(dead: bool, friendly: bool, active: bool, down: impl FnOnce() -> Option<Down>) -> bool {
+    !dead && !friendly && (active || down().is_some_and(|d| d.hostile && !d.boss && !d.mounted))
+}
+/// Whether a melee blow lands on this person: someone `active`, or a hostile one who is down and not dead (defeated,
+/// unconscious), whom the game's IsActive leaves out.
+pub(super) fn struck(pl: &Handle, npc: &Handle, active: bool) -> bool {
+    use super::blade_protocol::impact;
+    let friendly = super::blade::sb("GameObject", "IsFriendlyTowardsPlayer", &[A::H(npc)]);
+    lands_on(r::b(npc, "IsDead", &[]), friendly, active, || {
+        impact::is_downed(npc).then(|| {
+            let attitude = rt::static_num("GameObject", "GetAttitudeTowards", &[A::H(npc), A::H(pl)]);
+            Down {
+                hostile: attitude == Some(rt::enum_value("EAIAttitude", "AIA_Hostile")),
+                boss: r::b(npc, "IsBoss", &[]) || r::b(npc, "IsMaxTac", &[]),
+                mounted: impact::is_mounted(npc),
+            }
+        })
+    })
+}
+
 /// The NPCs (alive, each once) the targeting system finds within `max` of the player.
 pub(super) fn npcs(pl: &Handle, max: f64) -> Vec<Handle> {
+    let mut found = people(pl, max);
+    found.retain(|e| !r::b(e, "IsDead", &[]));
+    found
+}
+/// The NPCs, alive or dead, each once, the targeting system finds within `max` of the player.
+pub(super) fn people(pl: &Handle, max: f64) -> Vec<Handle> {
     let Some(mut q) = r::new_struct("TargetSearchQuery") else { return Vec::new() };
     let qv = r::val(&q);
     r::set(&qv, "testedSet", r::ev("TargetingSet", "Complete"));
@@ -159,7 +191,7 @@ pub(super) fn npcs(pl: &Handle, max: f64) -> Vec<Handle> {
     for part in r::items(&Val::of(parts)) {
         let comp = rt::static_call("TS_TargetPartInfo", "GetComponent", &[A::P(part.ptr.cast_const())]).map(|o| Val::of(&o).handle()).unwrap_or_else(Handle::null);
         let e = r::o(&comp, "GetEntity", &[]);
-        if e.is_null() || !r::is_a(&e, "GameObject") || r::b(&e, "IsDead", &[]) {
+        if e.is_null() || !r::is_a(&e, "GameObject") {
             continue;
         }
         let id = entity_id(&e);
@@ -863,11 +895,7 @@ pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], p
         let mut trace = super::blade::Trace::zeroed();
         if super::blade::swept_trace(&sq, &old_a, &old_b, &a, &b, passive || !moving, &mut trace).is_some() {
             let npc = trace.entity();
-            if r::is_a(&npc, "NPCPuppet")
-                && r::b(&npc, "IsActive", &[])
-                && !r::b(&npc, "IsDead", &[])
-                && !super::blade::sb("GameObject", "IsFriendlyTowardsPlayer", &[A::H(&npc)])
-            {
+            if r::is_a(&npc, "NPCPuppet") && struck(pl, &npc, r::b(&npc, "IsActive", &[])) {
                 let id = entity_id(&npc);
                 let shapes = super::blade::hit_representation(&npc);
                 let overlap = crate::blade_natives::swept_contact_padded(shapes.instance.cast(), &ends, None, fist_pad);
@@ -891,10 +919,7 @@ pub(super) fn contacts(pl: &Handle, weapon: &Handle, side: i32, points: &[V3], p
                 npcs(pl, 2.4)
                     .into_iter()
                     .filter(|e| {
-                        r::is_a(e, "NPCPuppet")
-                            && r::b(e, "IsActive", &[])
-                            && !r::b(e, "IsDead", &[])
-                            && !super::blade::sb("GameObject", "IsFriendlyTowardsPlayer", &[A::H(e)])
+                        r::is_a(e, "NPCPuppet") && struck(pl, e, r::b(e, "IsActive", &[]))
                     })
                     .map(|e| (entity_id(&e), e))
                     .collect()
@@ -2892,5 +2917,29 @@ mod firearm_impact_tests {
         assert!(dildo.loop_events.contains(&"w_melee_dildo_equip"));
         assert!(dildo.silent_stops.contains(&"w_melee_dildo_loop_stop"));
         assert_eq!(dildo.unequip_sound, Some("w_melee_dildo_unequip"));
+    }
+}
+
+#[cfg(test)]
+mod struck_tests {
+    use super::*;
+
+    const DOWN: Down = Down { hostile: true, boss: false, mounted: false };
+
+    #[test]
+    fn a_blow_lands_on_a_hostile_person_who_is_down() {
+        // Defeated or unconscious: the game no longer calls them active, and they are not dead.
+        assert!(lands_on(false, false, false, || Some(DOWN)));
+    }
+
+    #[test]
+    fn a_blow_spares_whom_it_always_spared() {
+        assert!(lands_on(false, false, true, || unreachable!("asked of someone standing")));
+        assert!(!lands_on(true, false, false, || Some(DOWN)), "a corpse");
+        assert!(!lands_on(false, true, false, || Some(DOWN)), "a friend");
+        assert!(!lands_on(false, false, false, || None), "inactive, yet not down");
+        assert!(!lands_on(false, false, false, || Some(Down { hostile: false, ..DOWN })), "a bystander knocked out");
+        assert!(!lands_on(false, false, false, || Some(Down { boss: true, ..DOWN })), "a boss the story keeps down");
+        assert!(!lands_on(false, false, false, || Some(Down { mounted: true, ..DOWN })), "someone in a car");
     }
 }
