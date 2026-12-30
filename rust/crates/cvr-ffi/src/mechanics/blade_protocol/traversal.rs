@@ -478,6 +478,12 @@ impl Default for TraversalState {
     }
 }
 
+/// Nothing stands in the way of a dash on the ground, and the ground goes on.
+pub fn ground_is_clear(from: [f32; 3], way: [f32; 3], far: f32) -> bool {
+    let sq = crate::mechanics::game_system("GetSpatialQueriesSystem");
+    TraversalState::dash_path_clear(&sq, from, way, far, false)
+}
+
 impl TraversalState {
     pub fn reset(&mut self) {
         self.stop_climb_internal();
@@ -843,6 +849,7 @@ impl TraversalState {
             && snap.valid
             && !sq.is_null()
             && !dive_active_now
+            && !crate::mechanics::blade::combo::stands()
             && dt > 0.0
             && dt <= 0.10
             && (is_mantis || hybrid_blade_side.is_some());

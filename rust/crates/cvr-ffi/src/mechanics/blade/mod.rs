@@ -16,6 +16,8 @@
 //! The redscript fields of WeaponObject, Attack_GameEffect, NPCPuppet and gameHitEvent are side tables here, keyed by
 //! the weapon's and the person's entity, the attack's and the hit event's object; the redscript classes are
 //! Rc<RefCell> records (their identity is the scripts' `==`).
+pub(in crate::mechanics) mod combo;
+mod combo_rules;
 mod cut;
 mod hold;
 mod hooks;

@@ -19,6 +19,7 @@
 //! 3-criterion desync guard, CP2077 puppet escape guard, and procedural `npc_grip` spine coupling.
 
 use super::pierce_left as left;
+use super::combo;
 use super::pierce_live as live;
 use super::vfx::{self, BodyZone};
 use crate::blade_natives::{self as bn, WorldTransform};
@@ -1563,6 +1564,7 @@ pub fn has_lodged_blade_in(npc_eid: u64) -> bool {
 
 /// Guaranteed cleanup on world teardown / player detach / save load (never leaves stuck stuns or detached weapons!).
 pub fn detach() {
+    combo::drop_all(&crate::mechanics::belt::player(), "turned off");
     live::forget_all();
     left::forget_all();
     let player = crate::mechanics::belt::player();
@@ -1953,7 +1955,7 @@ pub fn tick(dt: f32) {
     let t0 = (PIERCE_PERF_ENABLED.load(Ordering::Relaxed) || cvr_host::log::verbose()).then(Instant::now);
     // Ultra-fast zero-RTTI idle exit when holding a firearm (WeaponClass 1..=4) with no active pierce,
     // no lodged handheld/thrown blade, no pending impulse, and no open Hybrid Mantis blade!
-    let has_active_state = live::any() || left::any() || with_mgr(|m| {
+    let has_active_state = live::any() || left::any() || combo::is_on() || with_mgr(|m| {
         m.active[0].is_some()
             || m.active[1].is_some()
             || m.lodged_handheld[0].is_some()
@@ -1995,6 +1997,7 @@ pub fn tick(dt: f32) {
     if in_menu || in_vehicle || player_dead {
         if has_active_state {
             let reason = if in_menu { "menu_open" } else if in_vehicle { "vehicle_enter" } else { "player_dead" };
+            combo::drop_all(&player, reason);
             live::drop_all(&player, reason);
             for side in 0..2 {
                 if let Some(ap) = with_mgr(|m| m.active[side].take()) {
@@ -2036,6 +2039,7 @@ pub fn tick(dt: f32) {
 
     let snap = read_hand_world_snapshot();
     if !snap.valid {
+        combo::tick_blind(&player, now);
         return;
     }
     let weapon_in_left = crate::mechanics::weapon_in_left_hand();
@@ -2048,6 +2052,7 @@ pub fn tick(dt: f32) {
     tick_lodged_handheld(&player, &weapon, &snap, now);
     live::tick(&player, &weapon, active_arch, now);
     left::tick(&player, &weapon, now);
+    combo::tick(&player, &weapon, active_arch, now);
 
     // 2. Evaluate native PhysX honest-hitbox Impact Thrust & Slow Push-Through Pressure entry!
     let mut probed = [false, false];

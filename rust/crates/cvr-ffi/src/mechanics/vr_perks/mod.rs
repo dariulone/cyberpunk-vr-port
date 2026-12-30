@@ -1502,6 +1502,38 @@ pub(in crate::mechanics) fn queue_execution_followup_hit(
     finishers::queue_execution_followup_hit(player, weapon, target, hit_pos, hit_dir, shape_name, speed)
 }
 
+/// Blade Protocol's combo may be played on this enemy: the blade finisher perk is owned, the game says they can be
+/// finished, and no finisher is on them.
+pub(in crate::mechanics) fn blades_may_finish(player: &Handle, npc: &Handle) -> bool {
+    with_core(|c| c.levels[PerkId::Bladerunner as usize] >= 3) && finishers::may_take(player, npc)
+}
+
+const COMBO_STUN: &str = "BaseStatusEffect.NewPerkFinisherStun";
+
+pub(in crate::mechanics) fn is_held_for_combo(npc: &Handle) -> bool {
+    has_status_effect(npc, COMBO_STUN)
+}
+
+/// Held on their feet where they stand, or let go.
+pub(in crate::mechanics) fn hold_for_combo(npc: &Handle, on: bool) {
+    super::melee::set_npc_knockdown_immunity(npc, on);
+    if !on {
+        remove_status_effect(npc, COMBO_STUN);
+    } else if !is_held_for_combo(npc) {
+        apply_status_effect(npc, COMBO_STUN);
+    }
+}
+
+/// The end of Blade Protocol's combo: the death, the experience and the perks of the other finishers.
+pub(in crate::mechanics) fn finish_with_blades(player: &Handle, weapon: &Handle, npc: &Handle, at: [f32; 3], way: [f32; 3]) {
+    let flash = with_core(|c| c.levels[PerkId::FlashOfSteel as usize] >= 1);
+    finishers::finish_combo(player, weapon, npc, at.map(f64::from), way.map(f64::from), flash);
+}
+
+pub(in crate::mechanics) fn sound_on(npc: &Handle, event: &str) {
+    play_sound_on(npc, event);
+}
+
 /// True while a Savage Sling grab or Pounce dash is actively running (lock-free atomic!).
 #[inline]
 pub(in crate::mechanics) fn finisher_action_active() -> bool {

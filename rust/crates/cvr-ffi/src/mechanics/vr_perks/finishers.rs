@@ -1181,6 +1181,19 @@ pub(super) fn is_execution_target(tid: u64) -> bool {
     tid != 0 && ACTIVE_EXEC_TID.load(Ordering::Relaxed) == tid
 }
 
+/// An enemy Blade Protocol's combo may be played on (`blade::combo`).
+pub(super) fn may_take(player: &Handle, npc: &Handle) -> bool {
+    let tid = super::super::frame_entity_id(npc).unwrap_or(0);
+    let free = with_fin(|s| s.active_exec.is_none() && !s.completed.get(&tid).is_some_and(|&t| s.clock - t < 10.0));
+    tid != 0 && free && is_npc_vr_finisher_eligible(player, npc, false)
+}
+
+/// The end of that combo.
+pub(super) fn finish_combo(player: &Handle, weapon: &Handle, npc: &Handle, at: V3, way: V3, flash: bool) {
+    let now = with_fin(|s| s.clock);
+    execute_atomic_finisher(player, weapon, npc, None, None, FinisherKind::Bladerunner, at, way, None, false, 3, flash, now, 0.0);
+}
+
 /// Queue a confirmed follow-up native melee hit against the enemy currently inside the 4.0 s execution window.
 pub(super) fn queue_execution_followup_hit(
     player: &Handle,
@@ -1264,7 +1277,7 @@ pub(super) fn check_native_finisher_candidate(player: &Handle, weapon: &Handle, 
         return false;
     }
     let tid = super::super::frame_entity_id(target).unwrap_or(0);
-    if tid == 0 {
+    if tid == 0 || super::super::blade::combo::owns(tid) {
         return false;
     }
     let (already_done, locked_ok, dev_force) = with_fin(|s| {

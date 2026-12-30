@@ -90,6 +90,7 @@ pub struct Config {
     pub wall_stop: AtomicBool,
     pub drop_katana: AtomicBool,
     pub trigger_deploy: AtomicBool,
+    pub combos: AtomicBool,
 }
 
 impl Config {
@@ -121,6 +122,7 @@ impl Config {
             wall_stop: AtomicBool::new(true),
             drop_katana: AtomicBool::new(true),
             trigger_deploy: AtomicBool::new(true),
+            combos: AtomicBool::new(true),
         }
     }
 }
@@ -165,6 +167,7 @@ fn sync_cfg_from_live_controls() {
     CFG.finisher_resistance.store(cvr_settings::lc!(bpFinisherResistance) != 0, Ordering::Relaxed);
     CFG.drop_katana.store(cvr_settings::lc!(bpDropKatana) != 0, Ordering::Relaxed);
     CFG.trigger_deploy.store(cvr_settings::lc!(bpTriggerDeploy) != 0, Ordering::Relaxed);
+    CFG.combos.store(cvr_settings::lc!(bpCombos) != 0, Ordering::Relaxed);
 }
 
 // ------------------------------------------------------------------ Shared Geometry & Math
@@ -916,6 +919,9 @@ pub fn filter_process_pipeline(hit: &Handle, attack: &Handle) -> bool {
     let proj = rt::field(hit, "projectionPipeline").is_some_and(|v| v.bool());
     let tid = if target.is_null() { 0 } else { crate::mechanics::melee::entity_id(&target) };
 
+    if !proj && crate::mechanics::blade::combo::owns(tid) {
+        return true;
+    }
     if !proj && !data.is_null() && tid != 0 {
         let breach_flag = r::ev("hitFlag", "BreachExplosion");
         if breach_flag >= 0.0
@@ -1248,6 +1254,11 @@ pub fn reach(side: usize, held: Option<BladeArchetype>) -> Option<Reach> {
 /// The corpses seen near the player lately, also those the game's targeting no longer lists.
 pub fn known_corpses() -> Vec<(u64, WeakHandle)> {
     with_state(|st| st.effects.known_corpses())
+}
+
+/// The player stands on something.
+pub fn on_the_ground() -> bool {
+    with_state(|st| st.traversal.is_grounded_for_leap())
 }
 
 /// How far a blade has bent this person, m.

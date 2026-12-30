@@ -6,6 +6,7 @@
 
 use super::pierce::{BladeArchetype, PierceLeanSnapshot};
 use super::pierce_body::{self, Contact};
+use super::combo;
 use super::pierce_held as held;
 use super::pierce_hold::{self as hold, Anchor, Sight, Stop};
 use super::pierce_rules::{self as rules, Motion, Out, Strike, Wound};
@@ -135,6 +136,8 @@ struct Live {
     free_at: [f64; 2],
     near: Vec<WeakHandle>,
     near_at: f64,
+    /// A combo has just brought the player to this person: what is in them goes in, until then.
+    carry: (u64, f64),
 }
 // SAFETY: the handles are only used on the game's main thread, from `pierce::tick` and the queries of the same frame.
 unsafe impl Send for Live {}
@@ -288,7 +291,7 @@ impl Lodged {
         request_tow(side, self.eid, self.begun.to_bits(), at(self.entry, self.axis, 0.5 * self.depth.min(self.through)), bone, trunk, tow);
     }
     fn hurt(&self, player: &Handle, npc: &Handle, weapon: &Handle, side: usize, blow: Option<Strike>, now: f64) {
-        if let Some(blow) = blow.filter(|_| !self.dead && !self.mortal) {
+        if let Some(blow) = blow.filter(|_| !self.dead && !self.mortal && !combo::owns(self.eid)) {
             if strike(player, npc, weapon, self.entry, blow, now) {
                 impact::struck_alive(self.eid, side, now);
             }
@@ -356,7 +359,7 @@ fn people(player: &Handle, now: f64) -> Vec<(Handle, bool)> {
 
 /// A blade in the hand that is in nobody: does this push go in?
 fn seek(player: &Handle, weapon: &Handle, side: usize, blade: Option<Reach>, now: f64) {
-    let Some(b) = blade.filter(|b| b.free && !vr_perks::finisher_action_active()) else {
+    let Some(b) = blade.filter(|b| b.free && !combo::on_the_way() && !vr_perks::finisher_action_active()) else {
         live(|l| l.motion[side].clear());
         return;
     };
@@ -366,18 +369,20 @@ fn seek(player: &Handle, weapon: &Handle, side: usize, blade: Option<Reach>, now
     });
     let Some(travel) = ready else { return };
     let axis = norm3(sub3(b.tip, b.base));
-    if rules::thrust(rules::gate(b.arch, true), &travel, axis).is_none() {
+    let carried = live(|l| (now < l.carry.1).then_some(l.carry.0));
+    if carried.is_none() && rules::thrust(rules::gate(b.arch, true), &travel, axis).is_none() {
         return;
     }
     let mut best: Option<(Handle, bool, Handle, Skeleton, Contact)> = None;
     let mut close = false;
     for (npc, dead) in people(player, now) {
-        let Some(push) = rules::thrust(rules::gate(b.arch, dead), &travel, axis) else { continue };
+        let push = rules::thrust(rules::gate(b.arch, dead), &travel, axis).map(|p| p.along);
+        let Some(along) = push.or_else(|| (carried == Some(melee::entity_id(&npc))).then_some(1.0)) else { continue };
         let Some((slots, body)) = effects::bones(&npc) else { continue };
         match pierce_body::contact(&body, b.base, b.tip, 0.0) {
             Some(c) => {
                 let better = best.as_ref().is_none_or(|(.., other)| c.score < other.score);
-                if better && rules::zone_takes(c.zone, push.along) && !effects::wall_between(b.base, c.enter) {
+                if better && rules::zone_takes(c.zone, along) && !effects::wall_between(b.base, c.enter) {
                     best = Some((npc, dead, slots, body, c));
                 }
             }
@@ -765,7 +770,7 @@ pub fn leave(player: &Handle, weapon: &Handle, npc: &Handle, side: usize, l: &mu
     if l.low && !l.dead && !l.mortal {
         posture::hold_posture(l.eid, 0.90);
     }
-    if l.dead {
+    if l.dead || combo::owns(l.eid) {
         return;
     }
     if l.mortal {
@@ -843,6 +848,37 @@ pub fn forget_all() {
                 guards::set_lodged(&npc, false);
                 l.release_hold(&npc);
             }
+        }
+    }
+}
+
+/// Until then, a blade that is in this person goes in without a new push.
+pub fn carry(eid: u64, until: f64) {
+    live(|s| s.carry = (eid, until));
+}
+
+/// Whatever it has cost them so far, they die when the blade leaves. False: no blade is in them.
+pub fn doom(eid: u64) -> bool {
+    let mut npc = None;
+    live(|s| {
+        for l in s.sides.iter_mut().flatten().filter(|l| l.eid == eid) {
+            (l.mortal, l.slowed) = (true, true);
+            npc = Some(l.npc.lock());
+        }
+    });
+    let Some(npc) = npc else { return false };
+    if !npc.is_null() {
+        held::slow(&npc, SLOW_MORTAL, HELD_MORTAL);
+    }
+    true
+}
+
+/// Every blade in this person comes out.
+pub fn pull_out(player: &Handle, eid: u64, now: f64) {
+    for side in 0..2 {
+        if let Some(mut l) = live(|s| s.sides[side].take_if(|l| l.eid == eid)) {
+            let npc = l.npc.lock();
+            leave(player, &Handle::null(), &npc, side, &mut l, End::Gone("combo"), now);
         }
     }
 }

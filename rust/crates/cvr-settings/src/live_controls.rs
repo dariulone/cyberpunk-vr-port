@@ -329,8 +329,10 @@ pub struct LiveControlsValues {
     pub xrSmartLinkEyes: i32,
     /// bp_trigger_deploy (2026-12-29): 1 = trigger + wrist flick deploys/folds Mantis Blades (default), 0 = off
     pub bpTriggerDeploy: i32,
+    /// bp_combos (2026-12-29): both blades thrust together open the finishing combo of Blade Protocol (1 = on by default)
+    pub bpCombos: i32,
 }
-const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1260); // 1088 in src/Core/LiveControlsPoll.cpp, + 43 Rust-only 4-byte fields
+const _: () = assert!(core::mem::size_of::<LiveControlsValues>() == 1264); // 1088 in src/Core/LiveControlsPoll.cpp, + 44 Rust-only 4-byte fields
 
 extern "C" {
     fn cvr_cpp_settings_parse_subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool;
@@ -1503,6 +1505,10 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
                 v.bpTriggerDeploy = intValue;
                 break 'line;
             }
+            if ((scan(line, c"bp_combos=%d", &[ptr(&mut intValue)]) == 1i32) || (scan(line, c"bp_combos = %d", &[ptr(&mut intValue)]) == 1i32)) {
+                v.bpCombos = intValue;
+                break 'line;
+            }
             if ((scan(line, c"xr_wheel_radius2=%f", &[ptr(&mut value)]) == 1i32) || (scan(line, c"xr_wheel_radius2 = %f", &[ptr(&mut value)]) == 1i32)) {
                 v.xrWheelRadius = value;
                 break 'line;
@@ -1678,6 +1684,17 @@ mod migration_tests {
         assert_eq!(v.xrDeferPresent, 0);
         assert_eq!(v.nvidiaReflex, 1);
         assert!((v.xrPhysicalCrouchDepth - 0.40).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_finishing_combo_can_be_turned_off() {
+        for (line, wanted) in [(c"bp_combos=0", 0), (c"bp_combos = 0", 0), (c"bp_combos=1", 1)] {
+            let mut v = zeroed_values();
+            v.bpCombos = 1 - wanted;
+            // SAFETY: a literal line, and no subsystem state.
+            unsafe { parse_line(line.as_ptr(), &mut v, core::ptr::null_mut()) };
+            assert_eq!(v.bpCombos, wanted, "{line:?}");
+        }
     }
 
     #[test]
