@@ -2174,6 +2174,16 @@ impl BladeConstraint {
         self.mode
     }
 
+    /// Slow motion stops the hands' physics, not a blade that is in something: it is held there, and comes out, in real
+    /// time. The other modes answer that physics.
+    pub fn runs_in_slow_motion(&self) -> bool {
+        match self.mode {
+            ConstraintMode::Penetration => true,
+            ConstraintMode::Off => self.release_from.is_some(),
+            _ => false,
+        }
+    }
+
     pub fn applied_drag_peak(&self) -> f32 {
         if self.drag_samples > 0 { self.peak_drag } else { -1.0 }
     }
@@ -2705,6 +2715,26 @@ impl BladeConstraint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blade_in_someone_is_held_and_let_go_in_slow_motion_too() {
+        let (ahead, zero) = (Vec3::new(0.0, 1.0, 0.0), Vec3::ZERO);
+        let mut c = BladeConstraint::new();
+        assert!(!c.runs_in_slow_motion(), "nothing to hold");
+        assert!(c.configure(ConstraintMode::FleshPin, Some(zero), ahead, 0.5, 1000));
+        assert!(!c.runs_in_slow_motion(), "this one answers the hands' physics");
+        c.clear(1010, false);
+        let mut c = BladeConstraint::new();
+        assert!(c.configure_penetration(zero, ahead, 0.20, 1.0, 0.50, 1.0, 1000, true));
+        assert!(c.apply_pose(zero, None, 1011, 0.0).is_some());
+        assert!(c.runs_in_slow_motion());
+        // Slashed out of them: gone at once, then the hand is eased back.
+        assert!(c.apply_pose(Vec3::new(0.60, 0.0, 0.0), None, 1022, 0.0).is_none());
+        assert_eq!(c.current_mode(), ConstraintMode::Off);
+        assert!(c.runs_in_slow_motion(), "the hand still has to come back");
+        assert!(c.apply_pose(Vec3::new(0.60, 0.0, 0.0), None, 1100, 0.0).is_none());
+        assert!(!c.runs_in_slow_motion());
+    }
 
     #[test]
     fn compound_hulls_match_exact_blade_protocol_extents() {

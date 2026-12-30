@@ -1179,7 +1179,13 @@ pub unsafe extern "C" fn VRIK_ApplyHandStop(side: i32, target: *mut f32, handRot
         g_VRHandRotLockOn[s] = 0;
         if !handRot.is_null() {
             super::physhands::pose::note_target(s, &raw_t, &raw_r);
-            super::mantis_playback::publish_raw_hand_model(s, raw_t, raw_r, !wall_pinned, super::gestures::now_ms());
+            let (mut t, mut r) = (raw_t, raw_r);
+            let in_body = !scanner && !blade_hold_owns && super::blade_pose::apply_constraint_slowed(side, &mut t, &mut r);
+            if in_body {
+                put3(target, &t);
+                put4(handRot, &r);
+            }
+            super::mantis_playback::publish_raw_hand_model(s, raw_t, raw_r, !wall_pinned && !in_body, super::gestures::now_ms());
         }
         debug[4..7].copy_from_slice(&a3(target));
         debug[3] = 0.0;

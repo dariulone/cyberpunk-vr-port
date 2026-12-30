@@ -21,6 +21,12 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 static WALL_ACTIVE_EID: AtomicU64 = AtomicU64::new(0);
 static WALL_RESISTANCE_BITS: AtomicU32 = AtomicU32::new(0);
+static WALL_LIMIT_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// How long this person struggles against a wall before breaking free, s.
+pub fn limit_for(eid: u64) -> Option<f64> {
+    is_active_for(eid).then(|| f64::from(f32::from_bits(WALL_LIMIT_BITS.load(Ordering::Relaxed))))
+}
 
 #[inline]
 pub fn is_active_for(eid: u64) -> bool {
@@ -418,6 +424,7 @@ impl WallStruggleManager {
         let high = sp.zone == "Head" || sp.zone == "Neck";
         let offset = (0.69 - sp.depth).max(0.04).min(if high { 0.18 } else { 0.125 });
         WALL_ACTIVE_EID.store(sp.npc_eid, Ordering::Relaxed);
+        WALL_LIMIT_BITS.store(prof.limit.to_bits(), Ordering::Relaxed);
         self.struggle_count += 1;
         self.active = Some(ActiveStruggle {
             npc: WeakHandle::from_handle(npc),
@@ -448,6 +455,9 @@ impl WallStruggleManager {
         let npc = &sp.npc;
         let t = (now - act.started_at) as f32;
         let pull = sp.pulling_out;
+        if sp.mortal {
+            act.mortal_at.get_or_insert(now);
+        }
         let dying = act.mortal_at.map(|mt| (now - mt) as f32);
         let mut a = sample(act.profile, act.left_ok, act.right_ok, t, pull, dying);
         act.resistance = 0.0;

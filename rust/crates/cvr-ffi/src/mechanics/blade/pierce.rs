@@ -18,6 +18,8 @@
 //! static-friction zero-jitter pin, anti-hand-twist VRIK compliance (`preserve_combat=true`),
 //! 3-criterion desync guard, CP2077 puppet escape guard, and procedural `npc_grip` spine coupling.
 
+use super::pierce_left as left;
+use super::pierce_live as live;
 use super::vfx::{self, BodyZone};
 use crate::blade_natives::{self as bn, WorldTransform};
 use crate::mechanics::blade_protocol::{
@@ -1373,7 +1375,20 @@ pub fn is_piercing(side: usize) -> bool {
     if side >= 2 {
         return false;
     }
-    with_mgr(|m| m.active[side].is_some())
+    live::is_in(side) || with_mgr(|m| m.active[side].is_some())
+}
+
+/// The blade of this hand is in someone and leaves with it, or stays there, when it opens.
+pub fn in_hand_and_body(side: usize) -> bool {
+    live::is_in(side)
+}
+pub use super::pierce_left::{can_leave as can_leave_in_body, ended as left_ended, leave as leave_in_body, meets as left_meets};
+pub use super::pierce_left::{pushed as left_pushed, watch as left_watch, Watch as LeftWatch};
+pub use super::pierce_live::dropped as dropped_from_body;
+
+/// True while a blade is pushed at someone it is about to go into: the wall behind them must not take it first.
+pub fn is_about_to_enter(side: usize, now: f64) -> bool {
+    live::is_close(side, now)
 }
 
 /// Read-only snapshot of an active living/wall-pinned pierce slot for Blade Protocol `body_lean` & `wall_struggle`.
@@ -1395,6 +1410,8 @@ pub struct PierceLeanSnapshot {
     pub pulling_out: bool,
     pub slide_amount: f32,
     pub two_handed: bool,
+    /// The blade has already killed them: they die when it leaves.
+    pub mortal: bool,
 }
 
 /// Snapshot active NPC pierces so Blade Protocol `body_lean` (hips/knees/steps) & `wall_struggle` (35-bone wall IK)
@@ -1442,6 +1459,7 @@ pub fn active_pierce_snapshots() -> [Option<PierceLeanSnapshot>; 2] {
     let mut snaps: [Option<PierceLeanSnapshot>; 2] = [None, None];
     for s in 0..2 {
         let Some((side, wh, eid, zone, sc, slot_hash, entry_pos_bone, dir_bone, pull_w, depth, guard, wall_pinned, wall_pt, slide_amt, two_h, dead, boss)) = &raw[s] else {
+            snaps[s] = live::snapshot(s);
             continue;
         };
         let npc = wh.lock();
@@ -1498,7 +1516,16 @@ pub fn active_pierce_snapshots() -> [Option<PierceLeanSnapshot>; 2] {
             pulling_out: *slide_amt > 0.015,
             slide_amount: *slide_amt,
             two_handed: *two_h,
+            mortal: false,
         });
+    }
+    // Someone nailed to a wall by a blade nobody holds: on the side it was left by, or on the free one.
+    if let Some(mut nailed) = left::snapshot() {
+        let s = if snaps[nailed.side].is_none() { nailed.side } else { 1 - nailed.side };
+        if snaps[s].is_none() {
+            nailed.side = s;
+            snaps[s] = Some(nailed);
+        }
     }
     snaps
 }
@@ -1509,7 +1536,7 @@ pub fn is_pierce_or_lodged(side: usize) -> bool {
     if side >= 2 {
         return false;
     }
-    with_mgr(|m| m.active[side].is_some() || m.lodged_handheld[side].is_some())
+    live::is_in(side) || with_mgr(|m| m.active[side].is_some() || m.lodged_handheld[side].is_some())
 }
 
 /// True if `npc_eid` currently has an active impaled blade (used by `blade/hooks.rs::reaction_type`
@@ -1518,7 +1545,7 @@ pub fn is_npc_pierced(npc_eid: u64) -> bool {
     if npc_eid == 0 {
         return false;
     }
-    with_mgr(|m| m.active.iter().any(|a| a.as_ref().is_some_and(|x| x.npc_eid == npc_eid)))
+    live::is_in_body(npc_eid) || left::is_pinned(npc_eid) || with_mgr(|m| m.active.iter().any(|a| a.as_ref().is_some_and(|x| x.npc_eid == npc_eid)))
 }
 
 /// True if `npc_eid` currently has a lodged handheld or thrown blade pinned in it (used by `wall_struggle`
@@ -1535,6 +1562,8 @@ pub fn has_lodged_blade_in(npc_eid: u64) -> bool {
 
 /// Guaranteed cleanup on world teardown / player detach / save load (never leaves stuck stuns or detached weapons!).
 pub fn detach() {
+    live::forget_all();
+    left::forget_all();
     let player = crate::mechanics::belt::player();
     let (old, lodged_hh) = with_mgr(|m| {
         let a0 = m.active[0].take();
@@ -1564,6 +1593,7 @@ pub fn on_npc_detached(npc_eid: u64) {
     if npc_eid == 0 {
         return;
     }
+    live::forget(npc_eid);
     let player = crate::mechanics::belt::player();
     let (removed, removed_lh) = with_mgr(|m| {
         let mut out = Vec::new();
@@ -1796,7 +1826,9 @@ pub fn on_confirmed_blade_hit(
     // Attempt impact-thrust seating (or Axe chop-bite hooking perpendicular to handle!)
     let mut entered_pierce = false;
     let snap = read_hand_world_snapshot();
-    if let Some((base, tip, up)) = resolve_live_blade_segment(weapon, arch, &snap, side) {
+    // A katana, a knife and Mantis blades go in from their own motion (`pierce_live`), not from a blow that landed.
+    let segment = if live::on(arch) { None } else { resolve_live_blade_segment(weapon, arch, &snap, side) };
+    if let Some((base, tip, up)) = segment {
         let fwd = norm3(sub3(tip, base));
         let vel = v3_mul(norm3(hit_dir), speed);
         let approx_n = [-fwd[0], -fwd[1], -fwd[2]];
@@ -1868,7 +1900,7 @@ pub fn on_confirmed_hybrid_hit(
     tip: [f32; 3],
     edge: [f32; 3],
 ) {
-    if !pierce_enabled() || player.is_null() || npc.is_null() || side >= 2 {
+    if !pierce_enabled() || player.is_null() || npc.is_null() || side >= 2 || live::on(BladeArchetype::Mantis) {
         return;
     }
     let tid = crate::mechanics::melee::entity_id(npc);
@@ -1920,7 +1952,7 @@ pub fn tick(dt: f32) {
     let t0 = (PIERCE_PERF_ENABLED.load(Ordering::Relaxed) || cvr_host::log::verbose()).then(Instant::now);
     // Ultra-fast zero-RTTI idle exit when holding a firearm (WeaponClass 1..=4) with no active pierce,
     // no lodged handheld/thrown blade, no pending impulse, and no open Hybrid Mantis blade!
-    let has_active_state = with_mgr(|m| {
+    let has_active_state = live::any() || left::any() || with_mgr(|m| {
         m.active[0].is_some()
             || m.active[1].is_some()
             || m.lodged_handheld[0].is_some()
@@ -1962,6 +1994,7 @@ pub fn tick(dt: f32) {
     if in_menu || in_vehicle || player_dead {
         if has_active_state {
             let reason = if in_menu { "menu_open" } else if in_vehicle { "vehicle_enter" } else { "player_dead" };
+            live::drop_all(&player, reason);
             for side in 0..2 {
                 if let Some(ap) = with_mgr(|m| m.active[side].take()) {
                     let npc = if ap.mode == PierceMode::WorldStick { Handle::null() } else { ap.npc.lock() };
@@ -2012,10 +2045,12 @@ pub fn tick(dt: f32) {
     }
     tick_lodged_thrown(&player, &snap, now);
     tick_lodged_handheld(&player, &weapon, &snap, now);
+    live::tick(&player, &weapon, active_arch, now);
+    left::tick(&player, &weapon, now);
 
     // 2. Evaluate native PhysX honest-hitbox Impact Thrust & Slow Push-Through Pressure entry!
     let mut probed = [false, false];
-    if let Some(arch) = active_arch {
+    if let Some(arch) = active_arch.filter(|a| !live::on(*a)) {
         let sides: &[usize] = match arch {
             BladeArchetype::Mantis => &[0, 1],
             _ => if weapon_in_left { &[0] } else { &[1] },
@@ -2050,6 +2085,9 @@ pub fn tick(dt: f32) {
     }
     // Free-arm Blade Protocol Hybrid Mantis piercing (e.g. pistol/katana in right hand + open Mantis on left arm).
     for side in 0..2 {
+        if live::on(BladeArchetype::Mantis) {
+            break;
+        }
         if probed[side] || is_piercing(side) || with_mgr(|m| m.lodged_handheld[side].is_some()) {
             continue;
         }

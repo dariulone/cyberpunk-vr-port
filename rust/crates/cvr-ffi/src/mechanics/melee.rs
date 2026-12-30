@@ -167,18 +167,25 @@ pub(super) fn struck(pl: &Handle, npc: &Handle, active: bool) -> bool {
 
 /// The NPCs (alive, each once) the targeting system finds within `max` of the player.
 pub(super) fn npcs(pl: &Handle, max: f64) -> Vec<Handle> {
-    let mut found = people(pl, max);
+    let mut found = search(pl, max, false);
     found.retain(|e| !r::b(e, "IsDead", &[]));
     found
 }
 /// The NPCs, alive or dead, each once, the targeting system finds within `max` of the player.
 pub(super) fn people(pl: &Handle, max: f64) -> Vec<Handle> {
+    search(pl, max, true)
+}
+/// `secondary`: the targets the game sets aside too, and a corpse becomes one soon after death.
+fn search(pl: &Handle, max: f64, secondary: bool) -> Vec<Handle> {
     let Some(mut q) = r::new_struct("TargetSearchQuery") else { return Vec::new() };
     let qv = r::val(&q);
     r::set(&qv, "testedSet", r::ev("TargetingSet", "Complete"));
     r::set(&qv, "maxDistance", max);
     r::set(&qv, "filterObjectByDistance", 1.0);
     r::set(&qv, "ignoreInstigator", 1.0);
+    if secondary {
+        r::set(&qv, "includeSecondaryTargets", 1.0);
+    }
     if let (Some(filter), Some(sf)) = (rt::global_call("TSF_NPC", &[]), qv.f("searchFilter")) {
         // SAFETY: the filter field and the global's result of the same type.
         unsafe { sf.ty.assign(sf.ptr, filter.as_ptr().cast()) };
@@ -1189,6 +1196,7 @@ fn deal_damages(call: &mut Call) {
     }
     // Blade Protocol 1.5.1 thermal friction bonus damage & Burning ignition (applied BEFORE the execution
     // HP floor clamp below and strictly skipped on active VR finisher execution targets).
+    super::blade::pierce_strike::scale_damage(&hit);
     super::blade_protocol::effects::apply_friction_heat_damage(&hit);
     super::blade_protocol::combat_guards::apply_lodged_health_floor(&hit);
     let target = rt::field(&hit, "target").map(|v| v.handle()).unwrap_or_else(Handle::null);

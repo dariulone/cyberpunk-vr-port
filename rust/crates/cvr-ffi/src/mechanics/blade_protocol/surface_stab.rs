@@ -295,6 +295,26 @@ fn ray_surface_stab(sq: &Handle, a: [f32; 3], b: [f32; 3]) -> Option<TraceHit> {
     None
 }
 
+/// The first solid thing between two points, whoever stands before it: a wall, the ground, a car, a table.
+pub fn solid_between(a: [f32; 3], b: [f32; 3]) -> Option<TraceHit> {
+    let sq = crate::mechanics::game_system("GetSpatialQueriesSystem");
+    if sq.is_null() {
+        return None;
+    }
+    let body = |hit: &TraceHit| {
+        hit.is_flesh
+            || !hit.entity.is_null()
+                && ["ScriptedPuppet", "gameItemObject"].iter().any(|class| crate::mechanics::menu_rt::is_a(&hit.entity, class))
+    };
+    ["Static", "Terrain", "Vehicle", "Dynamic", "Destructible"]
+        .iter()
+        .filter_map(|group| {
+            let mut hit = TraceHit::default();
+            (raycast_group(&sq, a, b, group, false, false, &mut hit) && !body(&hit)).then_some(hit)
+        })
+        .min_by(|x, y| len3(sub3(x.pos, a)).total_cmp(&len3(sub3(y.pos, a))))
+}
+
 struct ActiveStab {
     weapon_eid: u64,
     knife: bool,
@@ -333,6 +353,9 @@ impl ActiveStab {
 /// Snapshot returned by `can_leave` when player releases grip on an embedded blade (`surface_stab.lua:232-236`).
 pub struct LeaveSpec {
     pub entity: Option<WeakHandle>,
+    /// The bone that carries it, with its slots component, when it is in someone.
+    pub bone: Option<(WeakHandle, u64)>,
+    pub in_body: bool,
     pub entry: [f32; 3],
     pub axis: [f32; 3],
     pub depth: f32,
@@ -645,6 +668,8 @@ impl SurfaceStabState {
         }
         Some(LeaveSpec {
             entity: st.entity.clone(),
+            bone: None,
+            in_body: false,
             entry: st.entry,
             axis: st.axis,
             depth: st.depth,

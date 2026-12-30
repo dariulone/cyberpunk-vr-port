@@ -21,6 +21,14 @@ mod hold;
 mod hooks;
 mod mark;
 pub(in crate::mechanics) mod pierce;
+mod pierce_body;
+mod pierce_held;
+mod pierce_hold;
+mod pierce_left;
+mod pierce_live;
+mod pierce_nail;
+mod pierce_rules;
+pub(in crate::mechanics) mod pierce_strike;
 mod pose;
 mod rpg;
 pub(in crate::mechanics) mod vfx;
@@ -544,10 +552,14 @@ fn record_of(attack: &Handle) -> u64 {
     // SAFETY: a TweakDBID result.
     rt::call(&record, "GetID", &[]).map_or(0, |o| unsafe { *(o.as_ptr() as *const u64) })
 }
+/// The attack is one of the swings made here.
+fn noted(attack: &Handle) -> bool {
+    store(|s| s.attacks.contains_key(&(attack.instance as usize)))
+}
 /// The attack made that this one is (itself, or the effect's copy of it: the newest attack noted within 2 s with its
 /// record, the copy remembered).
 fn key_of(attack: &Handle) -> Option<usize> {
-    if attack.is_null() {
+    if attack.is_null() || pierce_strike::made(attack.instance as usize) {
         return None;
     }
     let ptr = attack.instance as usize;

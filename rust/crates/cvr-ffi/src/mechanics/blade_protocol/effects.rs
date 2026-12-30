@@ -3156,6 +3156,10 @@ impl EffectsState {
         }
     }
 
+    pub fn known_corpses(&self) -> Vec<(u64, WeakHandle)> {
+        self.corpses.iter().map(|(eid, body, _)| (*eid, body.clone())).collect()
+    }
+
     /// A corpse near the player: its id, 0 without one.
     fn note_corpse(&mut self, body: &Handle, now: f64) -> u64 {
         let eid = crate::mechanics::melee::entity_id(body);
@@ -4188,22 +4192,34 @@ fn corpse_skeleton(npc: &Handle, blade: Pose) -> Option<Skeleton> {
     if npc.is_null() || !r::b(npc, "IsAttached", &[]) || !r::b(npc, "IsDead", &[]) {
         return None;
     }
-    let mut slots = rt::obj(npc, "GetSlotComponent", &[]);
-    if slots.is_null() {
-        slots = rt::obj(npc, "FindComponentByName", &[A::Name(CName::hashed("Slots").0)]);
+    let slots = bone_slots(npc);
+    if slots.is_null() || bone_at(&slots, "Hips").is_some_and(|hips| closest_segments(blade.0, blade.1, hips, hips).0 > CORPSE_REACH) {
+        return None;
     }
+    Some(corpse_cut::BONES.map(|name| bone_at(&slots, name)))
+}
+
+/// The component that knows where the bones are. A corpse may only have it under its name.
+fn bone_slots(npc: &Handle) -> Handle {
+    let slots = rt::obj(npc, "GetSlotComponent", &[]);
+    if slots.is_null() { rt::obj(npc, "FindComponentByName", &[A::Name(CName::hashed("Slots").0)]) } else { slots }
+}
+fn bone_at(slots: &Handle, name: &str) -> Option<[f32; 3]> {
+    crate::blade_natives::slot_frame(slots.instance, CName::hashed(name).0).map(|f| f.position())
+}
+
+/// The bones of someone, alive or dead, and the component they come from.
+pub fn bones(npc: &Handle) -> Option<(Handle, Skeleton)> {
+    let slots = bone_slots(npc);
     if slots.is_null() {
         return None;
     }
-    let bone = |name: &str| crate::blade_natives::slot_frame(slots.instance, CName::hashed(name).0).map(|f| f.position());
-    if bone("Hips").is_some_and(|hips| closest_segments(blade.0, blade.1, hips, hips).0 > CORPSE_REACH) {
-        return None;
-    }
-    Some(corpse_cut::BONES.map(bone))
+    let body = corpse_cut::BONES.map(|name| bone_at(&slots, name));
+    Some((slots, body))
 }
 
 /// A wall or the ground stands between these two points.
-fn wall_between(from: [f32; 3], to: [f32; 3]) -> bool {
+pub fn wall_between(from: [f32; 3], to: [f32; 3]) -> bool {
     let sq = crate::mechanics::game_system("GetSpatialQueriesSystem");
     !sq.is_null()
         && ["Static", "Terrain"].iter().any(|group| {

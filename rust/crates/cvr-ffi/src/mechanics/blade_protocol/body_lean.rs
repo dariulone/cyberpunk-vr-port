@@ -175,6 +175,13 @@ fn npc_weight_scale(npc: &Handle, boss: bool) -> f32 {
     s
 }
 
+impl BodyLeanState {
+    /// How far a blade has bent this person, m.
+    pub fn leaned(&self, eid: u64) -> f32 {
+        self.pelvis.get(&eid).map_or(0.0, |p| super::len3(p.cur))
+    }
+}
+
 fn move_impaled_living(npc: &Handle, world_pos: [f32; 3], yaw_deg: f32) -> bool {
     if npc.is_null() || !r::b(npc, "IsAttached", &[]) || r::b(npc, "IsDead", &[]) || r::b(npc, "IsRagdolling", &[]) {
         return false;

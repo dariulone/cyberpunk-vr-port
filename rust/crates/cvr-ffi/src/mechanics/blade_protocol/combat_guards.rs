@@ -830,7 +830,8 @@ pub(super) fn on_npc_hit(call: &mut Call) {
         let evt = call.arg_handle(0);
         if !evt.is_null() && !rt::field(&evt, "projectionPipeline").is_some_and(|v| v.bool()) {
             let data = rt::field(&evt, "attackData").map(|v| v.handle()).unwrap_or_else(Handle::null);
-            if !data.is_null() {
+            let own = |d: &Handle| crate::mechanics::blade::pierce_strike::is_ours(d, crate::mechanics::melee::entity_id(&call.this()));
+            if !data.is_null() && !own(&data) {
                 let atk_ty = rt::call(&data, "GetAttackType", &[]).and_then(|o| Val::of(&o).num()).unwrap_or(-1.0);
                 if rt::static_call("AttackData", "IsMelee", &[A::N(atk_ty)]).is_some_and(|o| Val::of(&o).bool()) {
                     let owner = r::o(&data, "GetInstigator", &[]);

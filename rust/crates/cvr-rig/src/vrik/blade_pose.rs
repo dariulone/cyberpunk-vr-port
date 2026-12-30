@@ -285,6 +285,14 @@ pub unsafe fn apply_constraint(
     true
 }
 
+/// `apply_constraint` while the world is slowed: only for a blade that is in something.
+pub unsafe fn apply_constraint_slowed(side: i32, target: &mut [f32; 3], rot: &mut [f32; 4]) -> bool {
+    let holds = (0..=1).contains(&side)
+        && CONSTRAINTS.lock().unwrap_or_else(|e| e.into_inner())[side as usize].runs_in_slow_motion();
+    let (raw, raw_rot) = (*target, *rot);
+    holds && apply_constraint(side, raw, raw, raw_rot, target, rot)
+}
+
 /// Set a world-space Blade Protocol wall pin (`anchor - pin.offset + pin.correction`, `pin.rotation`).
 /// Transformed to live model space inside `VRIK_ApplyHandStop` with zero entry lag.
 pub fn set_wall_pin_world(side: usize, wrist_world: [f32; 3], rot_world: [f32; 4], ttl_ms: u64) {
