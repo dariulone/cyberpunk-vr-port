@@ -118,7 +118,8 @@ fn is_two_hand_katana(arch: BladeArchetype) -> bool {
         return true;
     }
     // SAFETY: volatile atomic-width read of VRIK two-hand grip state flag.
-    unsafe { core::ptr::read_volatile(&raw const cvr_rig::vrik::env::CyberpunkVR_TwoHandActive) != 0 }
+    cvr_rig::vrik::sword_pair::is_active()
+        || unsafe { core::ptr::read_volatile(&raw const cvr_rig::vrik::env::CyberpunkVR_TwoHandActive) != 0 }
 }
 
 /// Apply two-handed katana leverage to an armor gate (easier breach & push-through when both hands grip the tsuka!).

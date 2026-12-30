@@ -1188,8 +1188,9 @@ pub(in crate::mechanics) fn tick(dt: f32) {
 
     // Zero-VM lock-free reads for handedness, two-hand grip, shared controller triggers/grips, and locomotion!
     // SAFETY: reads lock-free atomic/volatile globals published every frame by cvr-rig.
-    let left_handed = unsafe { cvr_rig::vrik::weapon_arm::cvr_anim_weapon_in_left_hand() };
-    let two_handed = unsafe { core::ptr::read_volatile(&raw const cvr_rig::vrik::env::CyberpunkVR_TwoHandActive) != 0 };
+    let left_handed = crate::mechanics::weapon_in_left_hand();
+    let two_handed = cvr_rig::vrik::sword_pair::is_active()
+        || unsafe { core::ptr::read_volatile(&raw const cvr_rig::vrik::env::CyberpunkVR_TwoHandActive) != 0 };
     // Shared slots: 154 = Left Trigger, 160 = Right Trigger, 155 = Left Grip, 49 = Right Grip
     let (lt, rt_tr, lg, rg) = (shared(154), shared(160), shared(155), shared(49));
     let (weapon_trigger, support_trigger, weapon_grip, support_grip, weapon_hand_mask, support_hand_mask) = if left_handed {

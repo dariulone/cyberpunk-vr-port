@@ -1325,8 +1325,7 @@ pub(super) fn queue_native_finisher_hit(
                 .unwrap_or([0.0, 1.0, 0.15])
         }
     };
-    // SAFETY: reads lock-free handedness boolean.
-    let left = unsafe { cvr_rig::vrik::weapon_arm::cvr_anim_weapon_in_left_hand() };
+    let left = crate::mechanics::weapon_in_left_hand();
     let hand_mask = if left { 1 } else { 2 };
 
     with_fin(|s| {

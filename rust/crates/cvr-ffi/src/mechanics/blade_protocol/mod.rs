@@ -31,6 +31,8 @@ pub mod parry;
 pub mod planted_blade;
 pub mod posture;
 pub mod surface_stab;
+pub mod sword_grip;
+pub mod sword_hold;
 pub mod traversal;
 pub mod wall_struggle;
 
@@ -1560,11 +1562,13 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         || st.traversal.is_dive_active()
         || st.traversal.owns_grip(free_side)
         || st.traversal.owns_trigger(free_side);
-    let sword_dash_busy = is_katana
-        && !is_knife
-        && charged_leap_on
-        && st.traversal.is_grounded_for_leap()
-        && triggers[k_side] >= 0.55;
+    // The free hand on the sword slides along it with its trigger: that is no hybrid blade.
+    let sword_dash_busy = st.katana.two_handed()
+        || is_katana
+            && !is_knife
+            && charged_leap_on
+            && st.traversal.is_grounded_for_leap()
+            && triggers[k_side] >= 0.55;
     let throwing_held = if weapon.is_null() {
         false
     } else {
@@ -1642,7 +1646,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         weapon_eid,
         is_katana,
         is_knife,
-        native_side: if weapon_in_left { 0 } else { 1 },
+        native_side: if cvr_rig::vrik::cyberware_natives::weapon_in_left_hand() { 0 } else { 1 },
         snap: &snap,
         triggers,
         grips,
@@ -1749,6 +1753,10 @@ pub(in crate::mechanics) fn tick(dt: f32) {
     let t3 = perf_on.then(Instant::now);
     let deploy_ready = [st.deploy.is_climb_ready(0), st.deploy.is_climb_ready(1)];
     let cur_heat = [st.effects.heat(0), st.effects.heat(1)];
+    let mut dash_triggers = triggers;
+    if let Some(side) = k_out.trigger_reserved {
+        dash_triggers[side] = 0.0;
+    }
     let trav_out = st.traversal.tick(
         &CFG,
         &player,
@@ -1758,7 +1766,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
         &snap,
         &blades,
         grips,
-        triggers,
+        dash_triggers,
         airborne,
         cur_heat,
         dt,
