@@ -293,6 +293,12 @@ struct State {
 // SAFETY: the handles are made, used and dropped on the game's main thread, where the mechanics tick.
 unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// `carry::wake`, from a blow.
+pub(in crate::mechanics) fn wake_corpse(id: u64) {
+    if let Some(s) = STATE.try_lock().ok().as_mut().and_then(|g| g.as_mut()) {
+        carry::wake(s, id);
+    }
+}
 /// The development switch `gun exact off`: the gun in a hand met by its boxes again instead of its exact shape.
 pub(in crate::mechanics) static EXACT_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -883,6 +889,21 @@ pub(in crate::mechanics) fn melee_handle(e: &Handle) -> Option<f64> {
         }
     }
     None
+}
+/// How far a melee weapon goes from the grip, by the same boxes.
+pub(in crate::mechanics) fn melee_end(e: &Handle) -> Option<f64> {
+    let d = data::data();
+    crate::engine_objects::entity_components(e).iter().find_map(|c| {
+        let name = component_name(c).to_lowercase();
+        let end = d.shapes.get(family_of(&name)?)?.iter().map(|b| b[5]).fold(0.0f32, f32::max);
+        (end > 0.05).then_some(f64::from(end))
+    })
+}
+/// The dead within `max` of the player. The search for people (`melee::people`) soon leaves a corpse out.
+pub(in crate::mechanics) fn corpses_near(pl: &Handle, max: f32) -> Vec<Handle> {
+    let mut found = targets_near(pl, max);
+    found.retain(|e| is_a(e, "NPCPuppet") && m::<bool>(e, "IsDead", &[]) == Some(true));
+    found
 }
 /// An attachment's key as its mesh components name it: w_att__scope_long_01_... -> w_att__scope_long_01,
 /// w_att__power_03_01 -> w_att__power_03 (main's '^(w_att_+%a+_%a+_%d+)' or '^(w_att_+%a+_%d+)').

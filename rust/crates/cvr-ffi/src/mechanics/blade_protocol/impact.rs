@@ -9,6 +9,7 @@
 //! - Local ragdoll impulses for corpses (`28..95 N`, 1-frame deferred after `CreateForceRagdollEvent`),
 //!   planted-blade shoves (`5..30 N`), and downed/unconscious NPCs (`3..16 N`, `z <= 0`, radius `0.22 m`).
 
+use super::body_blow::HARDEST_SWING;
 use super::{dot3, len3, posture};
 use crate::mechanics::lobby_rtti::{self as rt, Val, A};
 use crate::mechanics::menu_rt as r;
@@ -29,11 +30,11 @@ pub const REVERSE_REARM_SPEED: f32 = 1.85;
 pub const STOP_RATE: f32 = 0.1;
 pub const REASON: &str = "pco_mantis_impact";
 pub const FRONT: i32 = 4;
-pub const CORPSE_IMPULSE_MIN: f32 = 28.0;
-pub const CORPSE_IMPULSE_MAX: f32 = 95.0;
-pub const CORPSE_IMPULSE_PER_SPEED: f32 = 11.0;
 pub const CORPSE_IMPULSE_RADIUS: f32 = 0.45;
+/// A blow given in full (m/s).
 pub const CORPSE_BLOW_SPEED: f32 = 5.0;
+/// A blow already in the body pushes again once it is this much faster (m/s).
+const CORPSE_BLOW_STEP: f32 = 0.5;
 pub const SHOVE_MIN: f32 = 5.0;
 pub const SHOVE_MAX: f32 = 30.0;
 pub const SHOVE_PER_METRE: f32 = 350.0;
@@ -135,6 +136,8 @@ struct ImpactStore {
     last_contact: HashMap<(u64, usize), f64>,
     last_inside: HashMap<(u64, usize), f64>,
     last_dir: HashMap<(u64, usize), [f32; 3]>,
+    /// The speed a blow on a corpse has been pushed for.
+    pushed: HashMap<(u64, usize), f32>,
     locked_until: HashMap<(u64, usize), f64>,
     /// Contacts begun on a living body, until the blade leaves it.
     on_living: HashSet<(u64, usize)>,
@@ -409,6 +412,7 @@ fn queue_ragdoll_impulse(npc: &Handle, at: [f32; 4], impulse: [f32; 4], radius: 
 pub fn struck_alive(key: u64, side: usize, now: f64) {
     with_store(|st| {
         st.on_living.insert((key, side));
+        st.pushed.remove(&(key, side));
         st.last_inside.insert((key, side), now);
     });
 }
@@ -426,19 +430,47 @@ pub fn spent(key: u64, side: usize, now: f64) -> bool {
     })
 }
 
-/// `init.lua:4277-4316`: a blade's contact with a corpse this frame. `Some(speed)` when it is a new blow, with the
-/// speed its impulse is made from; `None` while the blade stays in the body, so one contact never pushes twice.
-pub fn corpse_blow(key: u64, side: usize, now: f64, vel: [f32; 3], speed: f32) -> Option<f32> {
+/// What a blow on a corpse still has to push with: the speed it has reached, and the one it was already pushed for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CorpseBlow {
+    pub speed: f32,
+    pub before: f32,
+}
+impl CorpseBlow {
+    /// The first contact of the blow, not the same one speeding up.
+    pub fn fresh(self) -> bool {
+        self.before == 0.0
+    }
+    /// The push for this speed by `push`, less the one already given.
+    pub fn impulse(self, push: impl Fn(f32) -> f32) -> f32 {
+        push(self.speed) - if self.fresh() { 0.0 } else { push(self.before) }
+    }
+}
+
+/// `init.lua:4277-4316`: a weapon's contact with a corpse this frame. `Some` when it is a new blow, or the same one
+/// faster than it was pushed for: a swing often meets the body before it is at full speed. In all a contact pushes
+/// once, for its fastest.
+pub fn corpse_blow(key: u64, side: usize, now: f64, vel: [f32; 3], speed: f32) -> Option<CorpseBlow> {
     if speed < MIN_HIT_SPEED {
         note_overlap(key, side, now);
         return None;
     }
     let len = len3(vel);
     let dir = (len > 1e-4).then(|| [vel[0] / len, vel[1] / len, vel[2] / len]);
-    accept(key, side, now, dir, speed).then_some(speed.min(CORPSE_BLOW_SPEED))
+    let speed = speed.min(HARDEST_SWING);
+    let fresh = accept(key, side, now, dir, speed);
+    with_store(|st| {
+        let id = (key, side);
+        if fresh {
+            st.pushed.insert(id, speed);
+            return Some(CorpseBlow { speed, before: 0.0 });
+        }
+        let before = st.pushed.get_mut(&id).filter(|b| speed >= **b + CORPSE_BLOW_STEP || (speed == HARDEST_SWING && speed > **b))?;
+        Some(CorpseBlow { speed, before: std::mem::replace(before, speed) })
+    })
 }
 
-pub fn hit_corpse(npc: &Handle, point: [f32; 3], direction: [f32; 3], speed: f32) -> bool {
+pub fn hit_corpse(npc: &Handle, point: [f32; 3], direction: [f32; 3], push: f32) -> bool {
     if npc.is_null() || !r::b(npc, "IsDead", &[]) {
         return false;
     }
@@ -450,8 +482,7 @@ pub fn hit_corpse(npc: &Handle, point: [f32; 3], direction: [f32; 3], speed: f32
     let uy = direction[1] / norm;
     let uz = direction[2] / norm + 0.08;
     let un = (ux * ux + uy * uy + uz * uz).sqrt().max(1e-6);
-    let mag = (speed * CORPSE_IMPULSE_PER_SPEED).clamp(CORPSE_IMPULSE_MIN, CORPSE_IMPULSE_MAX);
-    let impulse = [ux / un * mag, uy / un * mag, uz / un * mag, 0.0];
+    let impulse = [ux / un * push, uy / un * push, uz / un * push, 0.0];
     let at = [point[0], point[1], point[2], 1.0];
     if !r::b(npc, "IsRagdolling", &[]) {
         queue_force_ragdoll(npc);
@@ -668,10 +699,38 @@ mod tests {
     }
 
     #[test]
-    fn a_blow_on_a_corpse_is_capped_like_blade_protocol() {
-        // `init.lua:4316`: `speed = math.min(speed, 5)`.
+    fn a_blow_on_a_corpse_counts_up_to_the_hardest_swing() {
         let _alone = alone();
-        assert_eq!(corpse_blow(9_003, 1, 30.0, [9.0, 0.0, 0.0], 9.0), Some(5.0));
+        assert_eq!(corpse_blow(9_003, 1, 30.0, [9.0, 0.0, 0.0], 9.0).map(|b| b.speed), Some(9.0));
+        assert_eq!(corpse_blow(9_003, 0, 30.0, [19.0, 0.0, 0.0], 19.0).map(|b| b.speed), Some(10.0));
+    }
+
+    #[test]
+    fn a_blow_that_speeds_up_inside_the_body_pushes_as_much_as_its_fastest() {
+        const BODY: u64 = 9_006;
+        let _alone = alone();
+        // The blade enters the body early in its swing and is at full speed when it leaves.
+        let speeds = [1.9, 2.4, 3.1, 3.9, 4.6, 5.8, 6.4, 5.0, 3.0];
+        let blows: Vec<CorpseBlow> = speeds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| corpse_blow(BODY, 1, 60.0 + i as f64 / 90.0, [v, 0.0, 0.0], v))
+            .collect();
+        assert_eq!(blows.iter().filter(|b| b.fresh()).count(), 1, "one blow is felt once");
+        let push = |v: f32| v * v;
+        let pushed: f32 = blows.iter().map(|b| b.impulse(push)).sum();
+        let at_once = corpse_blow(BODY, 1, 61.0, [6.4, 0.0, 0.0], 6.4).expect("a new blow").impulse(push);
+        assert!((pushed - at_once).abs() < 0.01, "pushed {pushed}, a blow at full speed {at_once}");
+    }
+
+    #[test]
+    fn the_blow_that_kills_does_not_push_the_corpse_as_it_goes_on() {
+        const BODY: u64 = 9_007;
+        let _alone = alone();
+        assert!(corpse_blow(BODY, 1, 70.0, [2.0, 0.0, 0.0], 2.0).is_some());
+        assert!(accept(BODY, 1, 72.0, Some([1.0, 0.0, 0.0]), 2.0));
+        struck_alive(BODY, 1, 72.0);
+        assert_eq!(corpse_blow(BODY, 1, 72.02, [5.0, 0.0, 0.0], 5.0), None);
     }
 
     #[test]

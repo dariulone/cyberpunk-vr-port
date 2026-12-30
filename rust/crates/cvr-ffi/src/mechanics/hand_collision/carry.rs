@@ -1232,6 +1232,23 @@ fn corpse_grasp(s: &mut State, side: usize, rec_ref: &RecRef, pos: &V3, rot: &Q,
         );
     }
 }
+/// A blow is about to push this corpse: made loose again if it had been told to rest, or frozen.
+pub(super) fn wake(s: &mut State, id: u64) {
+    for (proxy, r) in s.carry.ragdolls.iter_mut().filter(|(_, r)| r.id == Some(id) && !r.piece) {
+        if r.frozen {
+            nat::<bool>("VRCorpseFreeze", &[Value::Int32(*proxy as i32), Value::Bool(false)]);
+            r.frozen = false;
+        }
+        if r.resting {
+            let ok = ragdoll_event(r.id, "entRagdollActivationRequestEvent", true);
+            log!("[HandColl] a ragdoll at rest woken by a blow: {ok}\n");
+            r.resting = false;
+        }
+        r.check = None;
+        r.still = 0.0;
+        r.next = 0.0;
+    }
+}
 /// ragdollTaken: a ragdoll a hand took woken (or found), the part taken said.
 fn ragdoll_taken(s: &mut State, rec: &RecRef, p: &V3, at: Option<&V3>) {
     let proxy = rec.borrow().proxy;

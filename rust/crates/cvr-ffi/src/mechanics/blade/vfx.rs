@@ -223,7 +223,7 @@ pub fn is_flesh_npc(npc: &Handle) -> bool {
 }
 
 /// Single crisp metallic spark + scrape SFX when piercing/cutting Robots, Mechs, Drones, or Androids (ZERO red blood!).
-fn emit_mechanical_spark(player: Option<&Handle>, pos: [f32; 3], dir: [f32; 3], fast: bool) {
+pub(crate) fn emit_mechanical_spark(player: Option<&Handle>, pos: [f32; 3], dir: [f32; 3], fast: bool) {
     let n = norm3(dir);
     spawn_fx_simple(
         "base\\fx\\weapons\\impacts\\metal\\melee\\imp_metal_refl_katana.effect",

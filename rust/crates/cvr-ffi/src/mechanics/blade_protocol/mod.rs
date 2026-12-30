@@ -19,6 +19,7 @@
 pub mod balance;
 pub mod blade_film;
 pub mod blade_push;
+pub mod body_blow;
 pub mod body_lean;
 pub mod combat_guards;
 pub mod corpse_cut;
@@ -983,6 +984,17 @@ pub fn notify_flesh_hit(side: usize, _weapon: &Handle, _heat_exempt: bool, amoun
         return;
     }
     with_state(|st| st.effects.add_flesh_blood(side.min(1), amount));
+}
+
+/// The dead in the way of a weapon the blade stages do not follow (a machete, a bat, a fist): the game's own blows
+/// pass them by.
+pub fn strike_the_dead(player: &Handle, swings: &[effects::Swing]) {
+    if !CFG.enabled.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(mut g) = STATE.try_lock() else { return };
+    let cuts = CFG.corpse_dismember_enabled.load(Ordering::Relaxed);
+    g.get_or_insert_with(State::default).effects.strike_the_dead(player, swings, cuts, crate::mechanics::melee::real_time());
 }
 
 /// Live friction heat `0.0..=1.0` on `side` (used by `blade/pierce.rs` for Thermal Armor Melt!).
@@ -1964,6 +1976,7 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             climb_sides[1] || st.surface_stab.is_active(1) || crate::mechanics::blade::pierce::is_pierce_or_lodged(1),
         ],
         katana_busy: k_out.busy_for_blood,
+        two_handed: st.katana.two_handed(),
         near_npcs: &st.near_npcs,
         element: cur_elem,
     };

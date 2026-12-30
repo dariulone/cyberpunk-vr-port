@@ -34,6 +34,7 @@ mod rpg;
 pub(in crate::mechanics) mod vfx;
 
 pub(super) use hooks::HOOKS;
+pub(super) use mark::scar_the_dead;
 pub(super) use pose::{reset as pose_reset, update as pose_update};
 pub(super) use cut::box_half_extent;
 pub(super) use rpg::{hit_primary_shape, hit_rejected, publish_hit};

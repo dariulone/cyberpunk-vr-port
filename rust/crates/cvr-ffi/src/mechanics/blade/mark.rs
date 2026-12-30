@@ -2,6 +2,9 @@
 //! physics contact names the slot, the finite blade rays select the triangles (the blade mesh, crate::blade_mesh);
 //! a lodged blade drawn along the surface traces it on.
 use super::*;
+use crate::mechanics::blade_protocol::body_blow::{Scar, Stroke};
+use cvr_physhands::blade_mesh_cut::Cut;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// One of the SlotComponent's slots: its bone, its offset and turn from the bone.
 struct SlotBone {
@@ -29,6 +32,48 @@ fn slot_bone(slots: &Handle, slot: u64) -> Option<SlotBone> {
         }
     }
     None
+}
+/// The bone of a dead body nearest to `at` among those the skin there hangs from: its slot and where that slot is.
+fn bone_under(npc: &Handle, skin: &[u64], at: &V4) -> Option<(SlotBone, WorldTransform)> {
+    [crate::mechanics::blade_protocol::effects::bone_slots(npc), hit_representation(npc)].iter().filter(|c| !c.is_null()).find_map(|slots| {
+        let list = rt::field(slots, "slots")?;
+        let mut best: Option<(f32, SlotBone, WorldTransform)> = None;
+        for i in 0..list.len() {
+            let Some(e) = list.at(i) else { continue };
+            let (Some(name), Some(bone)) = (e.f("slotName"), e.f("boneName")) else { continue };
+            // SAFETY: two CName values.
+            let (name, bone) = unsafe { (*(name.ptr as *const u64), *(bone.ptr as *const u64)) };
+            if !skin.contains(&bone) {
+                continue;
+            }
+            let (Some(sb), Some(frame)) = (slot_bone(slots, name), bn::slot_frame(slots.instance, name)) else { continue };
+            let far = dist(&to_world(&frame, &rotate(&bn::conj(&sb.rotation), &mul(&sb.position, -1.0))), at);
+            if far < 0.60 && best.as_ref().is_none_or(|b| far < b.0) {
+                best = Some((far, sb, frame));
+            }
+        }
+        best.map(|(_, sb, frame)| (sb, frame))
+    })
+}
+/// The mark of a weapon on a dead body: `at` where it met it, its edge along `along`, going by `motion`, all in the
+/// world; `skin` the bones the skin there hangs from. How many meshes took it.
+pub(in crate::mechanics) fn scar_the_dead(npc: &Handle, skin: &[&str], at: V3, along: V3, motion: V3, scar: Scar, limb: bool) -> u32 {
+    static SERIAL: AtomicU32 = AtomicU32::new(0x4000_0000);
+    let skin: Vec<u64> = skin.iter().map(|b| CName::hashed(b).0).collect();
+    let at = p4(&at, 1.0);
+    let Some((sb, frame)) = bone_under(npc, &skin, &at) else { return 0 };
+    let turned = bn::conj(&frame.orientation());
+    let way = |v: &V3| rotate(&sb.rotation, &rotate(&turned, &p4(v, 0.0)));
+    let from = add(&rotate(&sb.rotation, &to_local(&frame, &at)), &sb.position);
+    let serial = SERIAL.fetch_add(8, Ordering::Relaxed);
+    let wide = |v: V4| [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])];
+    let strokes = scar.strokes(along, motion, serial / 8);
+    let depth = if limb { 0.05 } else { 0.08 };
+    strokes.iter().enumerate().fold(0, |most, (i, Stroke { off, half, half_width, out })| {
+        let (centre, half) = (add(&from, &way(off)), way(half));
+        let gash = Cut { from: wide(sub(&centre, &half)), to: wide(add(&centre, &half)), normal: wide(way(out)), half_width: f64::from(*half_width), depth, outside: 0.06 };
+        most.max(crate::blade_mesh::queue_gash(npc, sb.bone, &skin, &gash, serial + i as u32))
+    })
 }
 /// VRBladePaintLocal: where the mesh's paint landed (its point and normal), in the slot's frame.
 fn paint_local(r: &Receipt) -> Vec<V4> {

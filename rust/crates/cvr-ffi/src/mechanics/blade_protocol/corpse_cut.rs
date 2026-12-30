@@ -25,6 +25,23 @@ pub struct LimbCut {
     pub at: V3,
 }
 
+/// Where a weapon met a body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Touch {
+    pub at: V3,
+    part: usize,
+    /// The rig's bones the skin there hangs from.
+    pub skin: &'static [&'static str],
+}
+impl Touch {
+    pub fn head(&self) -> bool {
+        self.part == 4
+    }
+    pub fn trunk(&self) -> bool {
+        self.part == TRUNK_PART
+    }
+}
+
 /// Whether `RequestDismemberment` may take the critical wound of this limb. An arm has one, `Explode_Left_Arm` or
 /// `Explode_Right_Arm`, and it leaves no piece: the arm would vanish. The legs and the head have none.
 pub fn critical(part: usize) -> bool {
@@ -41,39 +58,63 @@ struct Limb {
     radius: f32,
     from: f32,
     past: f32,
+    skin: &'static [&'static str],
 }
-const fn limb(part: usize, name: &'static str, a: usize, b: usize, radius: f32, from: f32, past: f32) -> Limb {
-    Limb { part, name, a, b, radius, from, past }
+#[allow(clippy::too_many_arguments)]
+const fn limb(part: usize, name: &'static str, a: usize, b: usize, radius: f32, from: f32, past: f32, skin: &'static [&'static str]) -> Limb {
+    Limb { part, name, a, b, radius, from, past, skin }
 }
+const TRUNK_PART: usize = 5;
 /// The trunk is not here: a slash never opens it.
 const LIMBS: [Limb; 9] = [
-    limb(4, "HEAD", 1, 0, 0.110, 0.60, 0.10),
-    limb(0, "LEFT_ARM", 3, 5, 0.080, 0.0, 0.0),
-    limb(0, "LEFT_ARM", 5, 7, 0.070, 0.0, 0.10),
-    limb(1, "RIGHT_ARM", 4, 6, 0.080, 0.0, 0.0),
-    limb(1, "RIGHT_ARM", 6, 8, 0.070, 0.0, 0.10),
-    limb(2, "LEFT_LEG", 2, 9, 0.100, 0.40, 0.0),
-    limb(2, "LEFT_LEG", 9, 11, 0.085, 0.0, 0.06),
-    limb(3, "RIGHT_LEG", 2, 10, 0.100, 0.40, 0.0),
-    limb(3, "RIGHT_LEG", 10, 12, 0.085, 0.0, 0.06),
+    limb(4, "HEAD", 1, 0, 0.110, 0.60, 0.10, &["Head"]),
+    limb(0, "LEFT_ARM", 3, 5, 0.080, 0.0, 0.0, &["LeftArm"]),
+    limb(0, "LEFT_ARM", 5, 7, 0.070, 0.0, 0.10, &["LeftForeArm", "LeftHand"]),
+    limb(1, "RIGHT_ARM", 4, 6, 0.080, 0.0, 0.0, &["RightArm"]),
+    limb(1, "RIGHT_ARM", 6, 8, 0.070, 0.0, 0.10, &["RightForeArm", "RightHand"]),
+    limb(2, "LEFT_LEG", 2, 9, 0.100, 0.40, 0.0, &["LeftUpLeg"]),
+    limb(2, "LEFT_LEG", 9, 11, 0.085, 0.0, 0.06, &["LeftLeg", "LeftFoot"]),
+    limb(3, "RIGHT_LEG", 2, 10, 0.100, 0.40, 0.0, &["RightUpLeg"]),
+    limb(3, "RIGHT_LEG", 10, 12, 0.085, 0.0, 0.06, &["RightLeg", "RightFoot"]),
 ];
 /// What a blow meets besides the limbs: the trunk, the shoulders, the neck.
-const TRUNK: [Limb; 3] = [limb(5, "", 2, 1, 0.145, 0.0, 0.0), limb(5, "", 3, 4, 0.100, 0.0, 0.0), limb(5, "", 1, 0, 0.080, 0.0, 0.0)];
+const TRUNK: [Limb; 3] = [
+    limb(TRUNK_PART, "", 2, 1, 0.145, 0.0, 0.0, TRUNK_SKIN),
+    limb(TRUNK_PART, "", 3, 4, 0.100, 0.0, 0.0, TRUNK_SKIN),
+    limb(TRUNK_PART, "", 1, 0, 0.080, 0.0, 0.0, TRUNK_SKIN),
+];
+const TRUNK_SKIN: &[&str] = &["Spine3", "Spine2", "Spine1", "Spine", "Hips", "LeftShoulder", "RightShoulder", "Neck", "Neck1"];
+/// A cut may take a limb it only grazes; a blow is felt where the skin is: this share of the radius.
+const SKIN: f32 = 0.80;
+const TRUNK_SKIN_SHARE: f32 = 0.95;
 /// The blade cuts from this share of its length on.
 const EDGE_FROM: f32 = 0.15;
 /// The blade is followed in steps no longer than this between two frames, so a thin limb does not slip through (m).
 const STEP: f32 = 0.05;
 /// Further than this in one frame the blade did not swing, it jumped: a snap turn, a teleport (m).
 const JUMP: f32 = 0.60;
+/// Unless the frame was long: a hard swing's tip goes this fast (m/s), up to this far (m).
+const FASTEST: f32 = 27.0;
+const JUMP_MOST: f32 = 0.95;
 
 /// The first limb the blade's edge goes through on its way from `old` to `cur`, but for those in `severed`.
 pub fn find_limb_cut(skel: &Skeleton, old: Option<Pose>, cur: Pose, severed: u32) -> Option<LimbCut> {
-    sweep(LIMBS.iter(), skel, old, cur, severed)
+    limb_within(skel, old, cur, severed, JUMP)
+}
+/// `find_limb_cut`, a step of up to `longest` metres still being a swing.
+pub fn limb_within(skel: &Skeleton, old: Option<Pose>, cur: Pose, severed: u32, longest: f32) -> Option<LimbCut> {
+    sweep(LIMBS.iter(), skel, old, cur, severed, longest, |l| l.radius).map(|(l, at)| LimbCut { part: l.part, name: l.name, at })
 }
 
 /// Where the blade's edge first meets the body on its way from `old` to `cur`, but for the limbs in `severed`.
 pub fn find_touch(skel: &Skeleton, old: Option<Pose>, cur: Pose, severed: u32) -> Option<V3> {
-    sweep(LIMBS.iter().chain(&TRUNK), skel, old, cur, severed).map(|c| c.at)
+    sweep(LIMBS.iter().chain(&TRUNK), skel, old, cur, severed, JUMP, |l| l.radius).map(|(_, at)| at)
+}
+/// Where a weapon `girth` thick around its line first meets the body on its way from `old` to `cur`, but for the limbs
+/// in `severed`; a step of up to `longest` metres is still a swing.
+pub fn touch_body(skel: &Skeleton, old: Option<Pose>, cur: Pose, severed: u32, longest: f32, girth: f32) -> Option<Touch> {
+    let skin = |l: &Limb| l.radius * if l.part == TRUNK_PART { TRUNK_SKIN_SHARE } else { SKIN } + girth;
+    sweep(LIMBS.iter().chain(&TRUNK), skel, old, cur, severed, longest, skin).map(|(l, at)| Touch { at, part: l.part, skin: l.skin })
 }
 
 fn sweep<'a>(
@@ -82,14 +123,16 @@ fn sweep<'a>(
     old: Option<Pose>,
     cur: Pose,
     severed: u32,
-) -> Option<LimbCut> {
+    longest: f32,
+    radius: impl Fn(&Limb) -> f32,
+) -> Option<(&'a Limb, V3)> {
     let old = old.unwrap_or(cur);
     let (heel_move, tip_move) = (sub3(cur.0, old.0), sub3(cur.1, old.1));
     let span = len3(heel_move).max(len3(tip_move));
-    if !(span <= JUMP) {
+    if !(span <= longest) {
         return None;
     }
-    let capsules: Vec<(&Limb, V3, V3)> = parts
+    let capsules: Vec<(&'a Limb, V3, V3)> = parts
         .filter(|l| severed & (1 << l.part) == 0)
         .filter_map(|l| {
             let (a, b) = (skel[l.a]?, skel[l.b]?);
@@ -106,11 +149,11 @@ fn sweep<'a>(
             .iter()
             .map(|(l, a, b)| {
                 let (gap, at, ..) = closest_segments_st(edge, tip, *a, *b);
-                (gap / l.radius, LimbCut { part: l.part, name: l.name, at })
+                (gap / radius(l), (*l, at))
             })
             .filter(|(depth, _)| *depth <= 1.0)
             .min_by(|x, y| x.0.total_cmp(&y.0))
-            .map(|(_, cut)| cut)
+            .map(|(_, met)| met)
     })
 }
 
@@ -132,6 +175,22 @@ pub fn is_slash(swing: V3, blade: Pose) -> bool {
     let speed = len3(swing);
     let along = dot3(swing, norm3(sub3(blade.1, blade.0)));
     along.abs() <= MOST_ALONG * speed && (speed * speed - along * along).max(0.0).sqrt() >= SLASH_SPEED
+}
+
+/// Whether the blade went across the body: a thrust is `blade::pierce`'s.
+pub fn is_across(swing: V3, blade: Pose) -> bool {
+    dot3(swing, norm3(sub3(blade.1, blade.0))).abs() <= MOST_ALONG * len3(swing)
+}
+
+/// The wound asked of the game at each try: some bodies have no clean one for a limb. Never `HOLE`, which takes
+/// nothing off.
+pub fn wound(tried: u8) -> Option<&'static str> {
+    ["CLEAN", "CLEAN", "COARSE", "COARSE"].get(usize::from(tried)).copied()
+}
+
+/// How far a weapon's end may go in a frame of `dt` seconds and still have swung.
+pub fn longest_step(dt: f32) -> f32 {
+    (FASTEST * dt).clamp(JUMP, JUMP_MOST)
 }
 
 /// Times the game may refuse a limb before it is left alone: the killing blow had taken it already.
@@ -244,12 +303,31 @@ mod tests {
     #[test]
     fn a_blow_on_the_trunk_is_felt() {
         let (above, below) = (across(-0.6, 0.6, 0.2, 0.4), across(-0.6, 0.6, 0.2, -0.1));
-        let at = find_touch(&lying(), Some(above), below, 0).expect("through the belly");
+        let touch = |old, cur, gone| touch_body(&lying(), old, cur, gone, JUMP, 0.0).map(|t| t.at);
+        let at = touch(Some(above), below, 0).expect("through the belly");
         assert!((at[1] - 0.2).abs() < 1e-3 && (at[2] - 0.1).abs() <= 0.15, "{at:?}");
-        assert!(find_touch(&lying(), None, across(-0.6, 0.6, 0.5, 0.15), 0).is_some(), "the shoulders");
-        assert!(find_touch(&lying(), Some(above), above, 0).is_none(), "0.30 m above it");
-        assert!(find_touch(&lying(), None, across(-0.8, 0.0, -0.675, 0.12), 0).is_some(), "a limb is felt too");
-        assert!(find_touch(&lying(), None, across(-0.8, -0.05, -0.675, 0.12), 1 << 2).is_none(), "but for one cut off");
+        assert!(touch(None, across(-0.6, 0.6, 0.5, 0.15), 0).is_some(), "the shoulders");
+        assert!(touch(Some(above), above, 0).is_none(), "0.30 m above it");
+        assert!(touch(None, across(-0.8, 0.0, -0.675, 0.12), 0).is_some(), "a limb is felt too");
+        assert!(touch(None, across(-0.8, -0.05, -0.675, 0.12), 1 << 2).is_none(), "but for one cut off");
+    }
+
+    #[test]
+    fn a_blow_beside_the_body_is_not_one() {
+        assert!(touch_body(&lying(), None, across(-0.8, -0.55, 0.44, 0.1), 0, JUMP, 0.0).is_none(), "6 cm beside the bones of the forearm");
+        assert!(touch_body(&lying(), None, across(-0.8, -0.55, 0.46, 0.1), 0, JUMP, 0.0).is_some(), "on it");
+        assert!(touch_body(&lying(), None, across(-0.6, 0.6, 0.2, 0.26), 0, JUMP, 0.0).is_none(), "2 cm above the belly");
+        assert!(touch_body(&lying(), None, across(-0.6, 0.6, 0.2, 0.26), 0, JUMP, 0.035).is_some(), "a bat is thick");
+    }
+
+    #[test]
+    fn a_touch_says_what_it_met() {
+        let on = |x0: f32, x1: f32, y: f32, z: f32| touch_body(&lying(), None, across(x0, x1, y, z), 0, JUMP, 0.0).expect("met");
+        assert_eq!(on(-0.6, 0.6, 0.2, 0.1).skin[0], "Spine3");
+        assert!(on(-0.6, 0.6, 0.2, 0.1).trunk() && !on(-0.6, 0.6, 0.2, 0.1).head());
+        assert!(on(-0.3, 0.3, 0.8, 0.1).head());
+        assert_eq!(on(-0.8, 0.0, -0.675, 0.12).skin, ["LeftLeg", "LeftFoot"]);
+        assert_eq!(on(-0.8, -0.05, -0.3, 0.12).skin, ["LeftUpLeg"]);
     }
 
     #[test]
@@ -264,6 +342,30 @@ mod tests {
         // A snap turn, a teleport: 1 m in one frame.
         let (old, cur) = (across(-0.8, 0.0, -0.675, 1.12), across(-0.8, 0.0, -0.675, 0.12));
         assert_eq!(find_limb_cut(&lying(), Some(old), cur, 0), None);
+    }
+
+    #[test]
+    fn a_fast_slash_at_a_low_frame_rate_is_still_a_slash() {
+        // 22 m/s at the tip, 30 images a second: 0.73 m from one to the next.
+        let (above, below) = (across(-0.8, 0.0, -0.675, 0.45), across(-0.8, 0.0, -0.675, -0.28));
+        let dt = 1.0 / 30.0;
+        assert_eq!(name(limb_within(&lying(), Some(above), below, 0, longest_step(dt))), Some("LEFT_LEG"));
+        // The same distance at 90 images a second is a snap turn.
+        assert_eq!(name(limb_within(&lying(), Some(above), below, 0, longest_step(1.0 / 90.0))), None);
+        assert!(longest_step(0.2) < 1.0, "a hitch does not make a teleport a swing");
+    }
+
+    #[test]
+    fn a_limb_the_game_will_not_cut_clean_is_asked_for_a_rougher_wound() {
+        let asked: Vec<_> = (0..6).map_while(wound).collect();
+        assert_eq!(asked, ["CLEAN", "CLEAN", "COARSE", "COARSE"]);
+    }
+
+    #[test]
+    fn a_thrust_is_not_a_blow_across() {
+        let blade = across(-0.8, 0.0, 0.3, 0.1);
+        assert!(is_across([0.0, 2.0, 0.0], blade));
+        assert!(!is_across([2.0, 0.2, 0.0], blade));
     }
 
     #[test]
