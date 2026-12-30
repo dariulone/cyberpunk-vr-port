@@ -1383,7 +1383,8 @@ pub fn in_hand_and_body(side: usize) -> bool {
     live::is_in(side)
 }
 pub use super::pierce_left::{can_leave as can_leave_in_body, ended as left_ended, leave as leave_in_body, meets as left_meets};
-pub use super::pierce_left::{pushed as left_pushed, watch as left_watch, Watch as LeftWatch};
+pub use super::pierce_left::{pushed as left_pushed, resumed as left_resumed, watch as left_watch, Watch as LeftWatch};
+pub use super::pierce_live::Retaken;
 pub use super::pierce_live::dropped as dropped_from_body;
 
 /// True while a blade is pushed at someone it is about to go into: the wall behind them must not take it first.

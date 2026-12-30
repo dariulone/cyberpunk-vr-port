@@ -47,6 +47,14 @@ pub fn seat(side: usize, h: &BladeHold) -> Pose {
     slot_of(side).within(h.pose)
 }
 
+/// Where the wrist is (world) when the blade that hangs at `lp` in the slot of that hand is at `blade`.
+pub fn wrist_for(side: usize, blade: Pose, lp: Pose) -> Pose {
+    wrist_of(blade, slot_of(side).join(lp))
+}
+fn wrist_of(blade: Pose, in_wrist: Pose) -> Pose {
+    blade.join(in_wrist.invert())
+}
+
 /// The hold of a hand that closes on a loose sword, `None` when that hand cannot be measured.
 pub fn take_loose(side: usize, sword: Pose) -> Option<BladeHold> {
     pickup(side, world_pose_in_wrist(side, sword.p, sword.q)?, frame_of(side)?, &fit)

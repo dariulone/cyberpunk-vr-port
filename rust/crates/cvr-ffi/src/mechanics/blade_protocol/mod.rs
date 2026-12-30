@@ -1951,10 +1951,18 @@ pub(in crate::mechanics) fn tick(dt: f32) {
             st.katana.fall(fallen, wp, now);
         }
     }
+    if let Some(((entry, axis, depth), wp, side)) = st.planted_blade.redrawn.take() {
+        let w = sword_grip::wrist_for(side, wp, katana::read_local_pose(&weapon).unwrap_or_default());
+        crate::mechanics::blade::pierce::left_resumed(crate::mechanics::blade::pierce::Retaken { side, entry, axis, depth, wrist: (w.p, w.q) });
+    }
     if let Some((emb, side)) = st.planted_blade.taken.take() {
         if let Some(wp) = st.planted_blade.last_pose {
             let was_left = crate::mechanics::weapon_in_left_hand();
-            st.katana.seize(&player, emb, wp, side, now);
+            let wound = emb.in_wound();
+            let wrist = st.katana.seize(&player, emb, wp, side, now, wound.is_some());
+            if let Some(((entry, axis, depth), w)) = wound.zip(wrist) {
+                crate::mechanics::blade::pierce::left_resumed(crate::mechanics::blade::pierce::Retaken { side, entry, axis, depth, wrist: (w.p, w.q) });
+            }
             follow_blood(st, was_left, now);
         }
     }

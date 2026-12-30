@@ -111,6 +111,17 @@ pub(super) fn abort_visual_for_swap(item_key: u64) -> Option<(Handle, ([f64; 3],
     take_embedded_real(item_key)
 }
 
+/// The hands that would take the planted blade if they closed.
+static IN_REACH: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+fn note_reach(hands: [bool; 2]) {
+    for (flag, on) in IN_REACH.iter().zip(hands) {
+        flag.store(on, Relaxed);
+    }
+}
+pub fn in_reach(side: usize) -> bool {
+    side < 2 && IN_REACH[side].load(Relaxed)
+}
+
 fn publish_embedded_bridge(ik: u64, pose: Option<Pose>, is_real: bool) {
     EMBEDDED_ITEM_KEY.store(ik, Relaxed);
     EMBEDDED_ACTIVE.store(ik != 0, Relaxed);
@@ -129,6 +140,7 @@ fn publish_embedded_bridge(ik: u64, pose: Option<Pose>, is_real: bool) {
         };
     }
     if ik == 0 {
+        note_reach([false; 2]);
         if let Ok(mut g) = EMBEDDED_HANDOFF_COPY.lock() {
             g.0 = None;
         }
@@ -252,11 +264,14 @@ pub struct EmbeddedSurfaceBlade {
     pub out_local: [f32; 3],
     pub shape: DropShape,
     pub depth: f32,
+    /// Where it went in, in the frame of what carries it.
+    pub wound: [f32; 3],
     pub push: Option<PushState>,
     pub home_side: usize,
     pub home_local: Pose,
     pub side: usize,
     pub asked_at: Option<f64>,
+    pub asked_side: usize,
     pub handoff_left_hand: bool,
 }
 
@@ -280,12 +295,21 @@ impl EmbeddedSurfaceBlade {
     fn follow(&mut self, slots: WeakHandle, bone: u64) -> bool {
         let Some((wp, frame)) = self.world_pose().zip(bone_frame(&slots, bone)) else { return false };
         let (out, back) = (self.support_frame().map_or(self.out_local, |f| qrot(f.q, self.out_local)), qinv(frame.q));
+        if let Some(was) = self.support_frame() {
+            self.wound = qrot(back, sub3(v3_add(was.p, qrot(was.q, self.wound)), frame.p));
+        }
         self.lp = qrot(back, sub3(wp.p, frame.p));
         self.lq = qmul(back, wp.q);
         self.out_local = qrot(back, out);
         self.bone = Some((slots, bone));
         self.push = None;
         true
+    }
+
+    /// In someone: where it went in, along what, and how deep it is.
+    pub fn in_wound(&self) -> Option<([f32; 3], [f32; 3], f32)> {
+        let f = self.in_body.then(|| self.support_frame())??;
+        Some((v3_add(f.p, qrot(f.q, self.wound)), v3_mul(qrot(f.q, self.out_local), -1.0), self.depth))
     }
 
     fn support_frame(&self) -> Option<Pose> {
@@ -323,6 +347,8 @@ pub struct PlantedBladeState {
     pub fallen: Option<EmbeddedSurfaceBlade>,
     /// This hand pulled it out on this frame: `katana` seats it there.
     pub taken: Option<(EmbeddedSurfaceBlade, usize)>,
+    /// The same for a blade the game had to draw again: where it was in its wound, and as a whole.
+    pub redrawn: Option<(([f32; 3], [f32; 3], f32), Pose, usize)>,
     pub last_pose: Option<Pose>,
 }
 
@@ -503,11 +529,13 @@ impl PlantedBladeState {
             out_local,
             shape,
             depth: spec.depth,
+            wound: qrot(back, sub3(spec.entry, frame.p)),
             push: None,
             home_side,
             home_local,
             side,
             asked_at: None,
+            asked_side: side,
             handoff_left_hand: false,
         });
         self.embedded_count += 1;
@@ -591,6 +619,9 @@ impl PlantedBladeState {
                 if emb.item_id != [0, 0] {
                     holster::abort_flight(&emb.item_id);
                 }
+                if emb.asked_at.is_some() && emb.asked_side == weapon_side {
+                    self.redrawn = emb.in_wound().zip(emb.world_pose()).map(|(wound, wp)| (wound, wp, weapon_side));
+                }
                 give_up(stab, player, &emb, emb.asked_at.is_none(), now);
                 publish_embedded_bridge(0, None, false);
                 return false;
@@ -670,6 +701,7 @@ impl PlantedBladeState {
             emb.out_local = ev.out_local;
             emb.depth = ev.depth;
             if emb.in_body {
+                emb.wound = qrot(qinv(frame.q), sub3(ev.entry, frame.p));
                 pierce::left_pushed(&ev);
             }
         }
@@ -686,18 +718,15 @@ impl PlantedBladeState {
             // Re-grab check: closing grip within 0.28 m of handle pulls the blade out!
             if emb.asked_at.is_none() && snap.valid {
                 let busy = cur_weapon_ik != 0 && cur_weapon_ik != emb.item_key;
+                let handle_mid = v3_add(wp.p, qrot(wp.q, v3_mul(v3_add(emb.shape.pommel, emb.shape.handle[1]), 0.5)));
+                let near = [0, 1].map(|side| {
+                    !(busy && side == weapon_side)
+                        && snap.hand_valid[side]
+                        && len3(sub3(snap.hand_world_pos[side], handle_mid)) <= 0.28
+                });
+                note_reach(near);
                 for side in 0..2 {
-                    if busy && side == weapon_side {
-                        continue;
-                    }
-                    if !snap.hand_valid[side] || grips[side] < 0.60 {
-                        continue;
-                    }
-                    let handle_mid = v3_add(
-                        wp.p,
-                        qrot(wp.q, v3_mul(v3_add(emb.shape.pommel, emb.shape.handle[1]), 0.5)),
-                    );
-                    if len3(sub3(snap.hand_world_pos[side], handle_mid)) <= 0.28 {
+                    if near[side] && grips[side] >= 0.60 {
                         if let Some(ref mut ps) = emb.push {
                             ps.grabbed();
                         }
@@ -705,12 +734,15 @@ impl PlantedBladeState {
                             // Still the real equipped weapon: it goes to the hand that pulls.
                             give_up(stab, player, &emb, false, now);
                             publish_embedded_bridge(0, None, false);
+                            // Until the next frame, when the hand holds it.
+                            note_reach([side == 0, side == 1]);
                             play_haptic(if side == 0 { 1 } else { 2 }, 0.70, 45.0);
                             self.taken = Some((emb, side));
                             return true;
                         } else if emb.item_id != [0, 0] {
                             let _ = holster::request_draw_item_id(player, emb.item_id);
                             emb.asked_at = Some(now);
+                            emb.asked_side = side;
                             play_haptic(if side == 0 { 1 } else { 2 }, 0.70, 45.0);
                         }
                         break;
@@ -728,6 +760,15 @@ impl PlantedBladeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hand_on_the_handle_of_a_planted_blade_takes_it_before_a_holster() {
+        let claims = super::super::katana::hand_claims_grip;
+        note_reach([false, true]);
+        assert!(!claims(0) && claims(1));
+        publish_embedded_bridge(0, None, false);
+        assert!(!claims(1), "it is gone");
+    }
 
     #[test]
     fn signature_matching_requires_subset_of_weapon_meshes() {

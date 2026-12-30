@@ -2064,6 +2064,10 @@ pub struct PenetrationTelemetry {
     pub end: PenetrationEnd,
     pub twist: f32,
     pub pull: Vec3,
+    /// In a body that `carry_penetration` follows: how far the hand wants the wound from where it is, and the turn it
+    /// wants of the blade (its axis, long as the sine of the angle).
+    pub strain: Vec3,
+    pub lean: Vec3,
 }
 
 #[derive(Clone, Debug)]
@@ -2090,6 +2094,16 @@ pub struct BladeConstraint {
     pen_bone_shift: Vec3,
     pen_pull: Vec3,
     pen_hand: Vec3,
+    /// A blade taken back: where its handle wants the wrist, then what that adds to the hand's own pose.
+    pen_seat: Option<(Vec3, Quat)>,
+    pen_seated: Option<(Vec3, Quat)>,
+    /// The wound when the blade went in, and how the body turned since.
+    pen_carry: Option<(Vec3, Quat)>,
+    pen_loose: f32,
+    /// The hand's turn and the blade's axis when the rail was laid.
+    pen_from: Option<(Quat, Vec3)>,
+    pen_strain: Vec3,
+    pen_lean: Vec3,
     yielded_at: Option<u64>,
     withdrawal_at: Option<u64>,
     last_motion: u64,
@@ -2126,6 +2140,12 @@ impl BladeConstraint {
     pub const RIP_OUTRUN: f32 = 1.0;
     pub const RIP_MAX_SPEED: f32 = 7.5;
     pub const MAX_PEN_BONE_SHIFT: f32 = 6.0;
+    /// How far a hand draws a dead body by a deep blade before the blade comes out instead (m), and slower than this it
+    /// has not begun to (m/s).
+    pub const LIFT: f32 = 0.05;
+    pub const LIFT_SLIP: f32 = 0.08;
+    /// A hand goes to the handle of a planted blade in this long.
+    pub const SEAT_MS: u64 = 120;
     pub const RELEASE_BLEND_MS: u64 = 45;
 
     pub const fn new() -> Self {
@@ -2152,6 +2172,13 @@ impl BladeConstraint {
             pen_bone_shift: Vec3::ZERO,
             pen_pull: Vec3::ZERO,
             pen_hand: Vec3::ZERO,
+            pen_seat: None,
+            pen_seated: None,
+            pen_carry: None,
+            pen_loose: 0.0,
+            pen_from: None,
+            pen_strain: Vec3::ZERO,
+            pen_lean: Vec3::ZERO,
             yielded_at: None,
             withdrawal_at: None,
             last_motion: 0,
@@ -2224,6 +2251,48 @@ impl BladeConstraint {
         self.pen_bone_shift = Vec3::ZERO;
         self.pen_slip_speed = 0.0;
         self.pen_tension = 0.0;
+        self.forget_body();
+    }
+
+    fn forget_body(&mut self) {
+        self.pen_seat = None;
+        self.pen_seated = None;
+        self.pen_carry = None;
+        self.pen_loose = 0.0;
+        self.pen_from = None;
+        self.pen_strain = Vec3::ZERO;
+        self.pen_lean = Vec3::ZERO;
+    }
+
+    /// The rail just laid is that of a blade already in place: the hand goes to its handle, where the wrist is at
+    /// `wrist`, turned by `turn`, and keeps from then on the same gap to the tracked one.
+    pub fn seat_penetration(&mut self, wrist: Vec3, turn: Quat) {
+        let mut turn = turn;
+        if self.mode == ConstraintMode::Penetration && self.anchor.is_none() && finite3(wrist) && qnorm(&mut turn) {
+            self.pen_seat = Some((wrist, turn));
+        }
+    }
+
+    /// The blade turns about its wound with the body: `entry` when it went in, `turn` of the body since. `loose`: how
+    /// much further than usual the hand may be from the rail, as a heavy body comes after it (m).
+    pub fn carry_penetration(&mut self, entry: Vec3, turn: Quat, loose: f32) {
+        let mut turn = turn;
+        if self.mode == ConstraintMode::Penetration && finite3(entry) && qnorm(&mut turn) {
+            self.pen_carry = Some((entry, turn));
+            self.pen_loose = loose.clamp(0.0, 0.20);
+        }
+    }
+
+    /// The hand on the handle, from the tracked one.
+    fn seated(&mut self, wrist: Vec3, turn: Option<Quat>) -> (Vec3, Option<Quat>) {
+        if let Some((at, turned)) = self.pen_seat.take() {
+            let by = turn.map_or(Quat::IDENTITY, |t| qmul(turned, qconj(t)));
+            self.pen_seated = Some((vsub(at, wrist), by));
+        }
+        match self.pen_seated {
+            Some((off, by)) if self.mode == ConstraintMode::Penetration => (vadd(wrist, off), turn.map(|t| qmul(by, t))),
+            _ => (wrist, turn),
+        }
     }
 
     fn unit_vec(v: Vec3) -> Option<Vec3> {
@@ -2330,6 +2399,7 @@ impl BladeConstraint {
             self.pen_end = PenetrationEnd::Extracted;
             self.pen_slip_speed = 0.0;
             self.pen_tension = 0.0;
+            self.forget_body();
         }
         self.duration = duration_ms;
         self.expires_at = now_ms + duration_ms;
@@ -2348,6 +2418,8 @@ impl BladeConstraint {
                 end: if self.mode == ConstraintMode::Penetration { PenetrationEnd::Expired } else { self.pen_end },
                 twist: self.pen_twist,
                 pull: Vec3::ZERO,
+                strain: Vec3::ZERO,
+                lean: Vec3::ZERO,
             };
         }
         PenetrationTelemetry {
@@ -2358,6 +2430,8 @@ impl BladeConstraint {
             end: PenetrationEnd::Extracted,
             twist: self.pen_twist,
             pull: self.pen_pull,
+            strain: self.pen_strain,
+            lean: self.pen_lean,
         }
     }
 
@@ -2483,6 +2557,8 @@ impl BladeConstraint {
             return Some(ConstraintPose { position: blended, rotation: blended_rot });
         }
 
+        let (hand, hand_rot) = (raw_wrist_world, unit_raw_rot);
+        let (raw_wrist_world, unit_raw_rot) = self.seated(hand, hand_rot);
         let anchor = match self.anchor {
             Some(a) => a,
             None => {
@@ -2496,7 +2572,8 @@ impl BladeConstraint {
             }
         };
         let effective_anchor = if self.mode == ConstraintMode::Penetration && self.pen_relative {
-            vadd(anchor, self.pen_bone_shift)
+            let from = self.pen_carry.map_or(anchor, |(entry, turn)| vadd(entry, qrot(turn, vsub(anchor, entry))));
+            vadd(from, self.pen_bone_shift)
         } else {
             anchor
         };
@@ -2507,7 +2584,7 @@ impl BladeConstraint {
             return None;
         }
 
-        let constrained;
+        let mut constrained;
         let mut constrained_rot = None;
 
         match self.mode {
@@ -2570,8 +2647,8 @@ impl BladeConstraint {
                 let raw_along = dot3(delta, self.axis);
                 let perp = vsub(delta, vmul(self.axis, raw_along));
                 let perp_len = len3(perp);
-                let hand = vsub(raw_wrist_world, anchor);
-                let hand_perp = vsub(hand, vmul(self.axis, dot3(hand, self.axis)));
+                let went = vsub(raw_wrist_world, anchor);
+                let hand_perp = vsub(went, vmul(self.axis, dot3(went, self.axis)));
                 match self.pen_lateral {
                     None => {
                         self.pen_lateral = Some(perp);
@@ -2600,12 +2677,12 @@ impl BladeConstraint {
                     }
                     _ => {}
                 }
-                if self.rip_windows >= 2 && perp_len > Self::RIP_LATERAL {
+                if self.rip_windows >= 2 && perp_len > Self::RIP_LATERAL + self.pen_loose {
                     self.clear(now_ms, false);
                     self.pen_end = PenetrationEnd::Rip;
                     return None;
                 }
-                if perp_len > Self::MAX_PEN_LATERAL_DEEP.min(Self::MAX_PEN_LATERAL_BREAK + 0.30 * self.pen_depth.max(0.0)) {
+                if perp_len > Self::MAX_PEN_LATERAL_DEEP.min(Self::MAX_PEN_LATERAL_BREAK + 0.30 * self.pen_depth.max(0.0)) + self.pen_loose {
                     let ripped = self.rip_windows > 0;
                     self.clear(now_ms, false);
                     self.pen_end = if ripped { PenetrationEnd::Rip } else { PenetrationEnd::Lateral };
@@ -2613,7 +2690,10 @@ impl BladeConstraint {
                 }
                 let depth_factor = 1.0 + 0.45 * (self.pen_depth / 0.30).clamp(0.0, 1.0);
                 let push_thresh = self.pen_stick_push * depth_factor;
-                let pull_thresh = self.pen_stick_pull * depth_factor;
+                let mut pull_thresh = self.pen_stick_pull * depth_factor;
+                if self.pen_carry.is_some() && self.pen_loose > 0.0 && self.pen_slip_speed > -Self::LIFT_SLIP {
+                    pull_thresh += Self::LIFT * ((self.pen_depth - 0.08) / 0.20).clamp(0.0, 1.0);
+                }
                 let drag_offset = self.pen_kinetic_drag * depth_factor;
                 let tension = raw_along - self.pen_depth;
                 self.pen_tension = tension;
@@ -2647,6 +2727,14 @@ impl BladeConstraint {
                     return None;
                 }
                 self.pen_pull = vsub(vsub(raw_wrist_world, anchor), vmul(self.axis, self.pen_depth));
+                if let Some((entry, _)) = self.pen_carry {
+                    let (first, axis) = *self.pen_from.get_or_insert((unit_raw_rot.unwrap_or(Quat::IDENTITY), self.axis));
+                    let turned = unit_raw_rot.map_or(Quat::IDENTITY, |now| qmul(now, qconj(first)));
+                    let reach = vsub(vsub(entry, anchor), vmul(axis, self.pen_depth));
+                    let wanted = vadd(raw_wrist_world, qrot(turned, reach));
+                    self.pen_strain = vsub(wanted, vadd(entry, self.pen_bone_shift));
+                    self.pen_lean = cross3(self.axis, qrot(turned, axis));
+                }
                 let slide_perp = clamp_len3(vmul(perp, 0.015), 0.003);
                 constrained = vadd(vadd(effective_anchor, vmul(self.axis, self.pen_depth + elastic_along)), slide_perp);
                 if let Some(ur) = unit_raw_rot {
@@ -2698,7 +2786,14 @@ impl BladeConstraint {
             ConstraintMode::Off => unreachable!(),
         }
 
-        if !finite3(constrained) || len3(vsub(constrained, raw_wrist_world)) > Self::MAX_PULL_OFF {
+        let age = now_ms.saturating_sub(self.started_at);
+        if self.mode == ConstraintMode::Penetration && self.pen_seated.is_some() && age < Self::SEAT_MS {
+            let u = age as f32 / Self::SEAT_MS as f32;
+            let u = u * u * (3.0 - 2.0 * u);
+            constrained = vadd(hand, vmul(vsub(constrained, hand), u));
+            constrained_rot = hand_rot.zip(constrained_rot).map(|(a, b)| qslerp(a, b, u));
+        }
+        if !finite3(constrained) || len3(vsub(constrained, hand)) > Self::MAX_PULL_OFF {
             let overrun = self.mode == ConstraintMode::Penetration;
             self.clear(now_ms, false);
             if overrun {
@@ -2734,6 +2829,109 @@ mod tests {
         assert!(c.runs_in_slow_motion(), "the hand still has to come back");
         assert!(c.apply_pose(Vec3::new(0.60, 0.0, 0.0), None, 1100, 0.0).is_none());
         assert!(!c.runs_in_slow_motion());
+    }
+
+    /// A turn of `deg` degrees about z.
+    fn about_z(deg: f32) -> Quat {
+        let half = deg.to_radians() * 0.5;
+        Quat::new(0.0, 0.0, half.sin(), half.cos())
+    }
+    fn near(a: Vec3, b: Vec3) -> bool {
+        len3(vsub(a, b)) < 0.004
+    }
+
+    #[test]
+    fn a_hand_that_takes_a_planted_blade_back_goes_to_its_handle() {
+        let ahead = Vec3::new(0.0, 1.0, 0.0);
+        let (raw, handle, turned) = (Vec3::new(0.15, -0.10, 0.05), Vec3::ZERO, about_z(40.0));
+        let mut c = BladeConstraint::new();
+        assert!(c.configure_penetration(Vec3::ZERO, ahead, 0.30, 1.0, 0.80, 1.0, 1000, true));
+        c.seat_penetration(handle, turned);
+        let first = c.apply_pose(raw, Some(Quat::IDENTITY), 1001, 0.0).expect("held");
+        assert!(near(first.position, raw), "the hand does not jump: {:?}", first.position);
+        let mut last = first;
+        for t in 1..=30 {
+            last = c.apply_pose(raw, Some(Quat::IDENTITY), 1001 + 10 * t, 0.0).expect("still held");
+        }
+        assert!(near(last.position, handle), "it is on the handle: {:?}", last.position);
+        assert!(q_angle_rad(qmul(last.rotation.unwrap(), qconj(turned))) < 0.02, "and turned like it");
+        assert!((c.penetration_telemetry(1301).depth - 0.30).abs() < 1e-3, "the blade did not move");
+        // From there the rail is the one of any blade: a pull takes it out.
+        for t in 1..=120 {
+            let back = vsub(raw, vmul(ahead, 0.006 * t as f32));
+            if c.apply_pose(back, Some(Quat::IDENTITY), 1301 + 8 * t, 0.0).is_none() {
+                break;
+            }
+        }
+        assert_eq!(c.penetration_telemetry(1301 + 961).end, PenetrationEnd::Extracted);
+    }
+
+    #[test]
+    fn a_body_that_turns_takes_the_blade_round_its_wound() {
+        let (ahead, entry) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.60, 0.0));
+        let mut c = BladeConstraint::new();
+        assert!(c.configure_penetration(Vec3::ZERO, ahead, 0.20, 1.0, 0.80, 1.0, 1000, true));
+        c.carry_penetration(entry, Quat::IDENTITY, 0.12);
+        assert!(c.apply_pose(Vec3::ZERO, Some(Quat::IDENTITY), 1001, 0.0).is_some());
+        let turn = about_z(20.0);
+        assert!(c.configure_penetration(Vec3::ZERO, qrot(turn, ahead), 0.20, 1.0, 0.80, 1.0, 1010, true));
+        c.carry_penetration(entry, turn, 0.12);
+        let out = c.apply_pose(Vec3::ZERO, Some(Quat::IDENTITY), 1011, 0.0).expect("held");
+        assert!(near(out.position, vadd(entry, qrot(turn, Vec3::new(0.0, -0.60, 0.0)))), "{:?}", out.position);
+    }
+
+    #[test]
+    fn the_strain_is_how_far_the_hand_wants_the_wound() {
+        let (ahead, entry) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.60, 0.0));
+        let at = |wrist: Vec3, turn: Quat| {
+            let mut c = BladeConstraint::new();
+            assert!(c.configure_penetration(Vec3::ZERO, ahead, 0.20, 1.0, 0.80, 1.0, 1000, true));
+            c.carry_penetration(entry, Quat::IDENTITY, 0.12);
+            assert!(c.apply_pose(Vec3::ZERO, Some(Quat::IDENTITY), 1001, 0.0).is_some());
+            assert!(c.apply_pose(wrist, Some(turn), 1010, 0.0).is_some());
+            c.penetration_telemetry(1011)
+        };
+        let still = at(Vec3::ZERO, Quat::IDENTITY);
+        assert!(len3(still.strain) < 1e-4 && len3(still.lean) < 1e-4);
+        assert!(near(at(Vec3::new(0.0, 0.0, 0.10), Quat::IDENTITY).strain, Vec3::new(0.0, 0.0, 0.10)), "lifted");
+        // The wound is 0.60 m from the wrist: the blade is a lever.
+        let turned = at(Vec3::ZERO, about_z(10.0));
+        assert!((turned.strain.x + 0.60 * 10f32.to_radians().sin()).abs() < 0.004, "{:?}", turned.strain);
+        assert!((turned.lean.z - 10f32.to_radians().sin()).abs() < 1e-3, "{:?}", turned.lean);
+    }
+
+    #[test]
+    fn a_deep_blade_lifts_a_dead_body_before_it_slides_out() {
+        let ahead = Vec3::new(0.0, 1.0, 0.0);
+        let pulled = |dead: bool, depth: f32, back: f32| {
+            let mut c = BladeConstraint::new();
+            assert!(c.configure_penetration(Vec3::ZERO, ahead, depth, 1.0, 0.80, 1.0, 1000, true));
+            if dead {
+                c.carry_penetration(Vec3::new(0.0, 0.60, 0.0), Quat::IDENTITY, 0.12);
+            }
+            for t in 0..=60 {
+                c.apply_pose(vmul(ahead, -back * t as f32 / 60.0), None, 1001 + 12 * t, 0.0).expect("in them");
+            }
+            c.penetration_telemetry(1001 + 721)
+        };
+        let deep = pulled(true, 0.35, 0.10);
+        assert!((deep.depth - 0.35).abs() < 1e-3 && (deep.strain.y + 0.10).abs() < 0.004, "{deep:?}");
+        assert!(pulled(true, 0.35, 0.25).depth < 0.20, "then it comes, and not by halves");
+        let shallow = |dead| pulled(dead, 0.08, 0.10).depth;
+        assert!((shallow(true) - shallow(false)).abs() < 1e-4, "a shallow one holds nothing more");
+        assert!(pulled(false, 0.35, 0.10).depth < 0.34, "someone alive is not lifted");
+    }
+
+    #[test]
+    fn a_heavy_body_may_lag_behind_the_blade_without_leaving_it() {
+        let ahead = Vec3::new(0.0, 1.0, 0.0);
+        let held = |loose: f32| {
+            let mut c = BladeConstraint::new();
+            assert!(c.configure_penetration(Vec3::ZERO, ahead, 0.20, 1.0, 0.80, 1.0, 1000, true));
+            c.carry_penetration(Vec3::new(0.0, 0.60, 0.0), Quat::IDENTITY, loose);
+            (0..=50).all(|t| c.apply_pose(Vec3::new(0.0, 0.0, 0.01 * t as f32), None, 1001 + 12 * t, 0.0).is_some())
+        };
+        assert!(!held(0.0) && held(0.12));
     }
 
     #[test]

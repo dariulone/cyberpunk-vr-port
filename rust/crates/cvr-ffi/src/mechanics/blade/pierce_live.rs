@@ -13,11 +13,13 @@ use super::pierce_strike::strike;
 use super::vfx::{self, BodyZone};
 use crate::mechanics::blade_protocol::corpse_cut::{Skeleton, BONES, V3};
 use crate::mechanics::blade_protocol::{
-    self as bp, body_lean, combat_guards as guards, dot3, effects, impact, len3, norm3, play_haptic, posture, sub3,
+    self as bp, body_lean, combat_guards as guards, dot3, effects, impact, len3, norm3, play_haptic, posture, qrot, sub3,
     surface_stab, v3_add, v3_mul, Reach, TraceHit,
 };
 use crate::mechanics::{melee, menu_rt as r, vr_perks};
+use cvr_physhands::{bp_blade_math::Vec3, corpse_tow::Tow};
 use cvr_rig::vrik::blade_pose::{self, PenetrationEnd};
+use cvr_rig::vrik::physhands::bp_blade::request_tow;
 use red4ext_abi::cname::CName;
 use red4ext_abi::handle::{Handle, WeakHandle};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -40,6 +42,9 @@ const SLOW_MORTAL: f32 = 0.04;
 const SLOW_LOW: f32 = 0.02;
 const HELD: f64 = 8.0;
 const HELD_MORTAL: f64 = 60.0;
+const STRAIGHT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+/// How much further than someone alive a dead body may stay behind the hand, m.
+const LAG: f32 = 0.12;
 /// The point shows this far out of the back before it makes a wound there, m.
 pub const OUT_THE_BACK: f32 = 0.02;
 
@@ -65,6 +70,9 @@ pub struct Lodged {
     pub entry: V3,
     pub axis: V3,
     pub shift: V3,
+    /// Dead: the blade's axis and the bone's turn it is counted from, and how it leans with the body since.
+    pub from: Option<(V3, [f32; 4])>,
+    pub lean: [f32; 4],
     pub most: f32,
     pub hardness: f32,
     pub metal: bool,
@@ -96,7 +104,18 @@ pub struct Lodged {
     pub slid_at: f64,
     pub tense_at: f64,
     pub grind_at: f64,
+    pub woken_at: f64,
     pub blood: f32,
+}
+
+/// A planted blade a hand takes back in someone: the weapon as it is there, and where its handle wants the wrist.
+#[derive(Clone, Copy, Debug)]
+pub struct Retaken {
+    pub side: usize,
+    pub entry: V3,
+    pub axis: V3,
+    pub depth: f32,
+    pub wrist: (V3, [f32; 4]),
 }
 
 /// Why the blade is no longer in.
@@ -223,7 +242,50 @@ impl Lodged {
     }
     fn rail(&self, side: usize) -> bool {
         let most = (self.limits().1 - self.sight.off).max(0.03);
-        blade_pose::configure_penetration(side as i32, self.shift, self.axis, self.depth, self.hardness, most, RAIL, true)
+        let laid = blade_pose::configure_penetration(side as i32, self.shift, self.axis, self.depth, self.hardness, most, RAIL, true);
+        if laid && self.dead {
+            blade_pose::carry_penetration(side, self.entry0, self.lean, LAG);
+        }
+        laid
+    }
+    fn bone_pose(&self) -> Option<hold::Pose> {
+        let slots = self.slots.lock();
+        let f = (!slots.is_null()).then(|| crate::blade_natives::slot_frame(slots.instance, CName::hashed(BONES[self.bone]).0))??;
+        Some((f.position(), f.orientation()))
+    }
+    /// Someone alive stays where the blade is.
+    fn keep_there(&mut self, npc: &Handle) {
+        guards::set_lodged(npc, true);
+        let (done, long) = (self.quiet || self.mortal, if self.quiet || self.mortal { HELD_MORTAL } else { HELD });
+        if self.low {
+            posture::hold_posture(self.eid, 3.0);
+            self.slow(npc, SLOW_LOW, long);
+        } else if !self.boss {
+            self.slow(npc, if done { SLOW_MORTAL } else { SLOW }, long);
+            self.order = held::keep(npc);
+        }
+    }
+    /// The hand moves the body it holds on its blade.
+    fn tow(&mut self, side: usize, npc: &Handle, bone: V3, hand: &blade_pose::PenetrationTelemetry, now: f64) {
+        let [x, y, z] = self.axis;
+        let tow = Tow {
+            strain: hand.strain,
+            lean: hand.lean,
+            axis: Vec3::new(x, y, z),
+            depth: self.depth,
+            both_hands: cvr_rig::vrik::sword_pair::is_active(),
+        };
+        if !tow.pulls() {
+            return;
+        }
+        if now >= self.woken_at {
+            // A body at rest is no longer the simulation's.
+            self.woken_at = now + 0.5;
+            crate::mechanics::hand_collision::wake_corpse(self.eid);
+            impact::wake_dead(npc);
+        }
+        let trunk = matches!(self.zone, BodyZone::Chest | BodyZone::Abdomen | BodyZone::Neck);
+        request_tow(side, self.eid, self.begun.to_bits(), at(self.entry, self.axis, 0.5 * self.depth.min(self.through)), bone, trunk, tow);
     }
     fn hurt(&self, player: &Handle, npc: &Handle, weapon: &Handle, side: usize, blow: Option<Strike>, now: f64) {
         if let Some(blow) = blow.filter(|_| !self.dead && !self.mortal) {
@@ -365,6 +427,8 @@ fn enter(
         entry: c.enter,
         axis,
         shift: [0.0; 3],
+        from: dead.then(|| (axis, frame.orientation())),
+        lean: STRAIGHT,
         most,
         hardness,
         metal,
@@ -392,6 +456,7 @@ fn enter(
         slid_at: now,
         tense_at: now,
         grind_at: now,
+        woken_at: now,
         blood: 0.0,
     };
     if let Some((depth, wall)) = behind(c.enter, axis, most, knife) {
@@ -408,14 +473,7 @@ fn enter(
     }
     // Held before they are hurt: their own reaction must not throw them off the blade, and the first blow may be the last.
     if !dead {
-        guards::set_lodged(npc, true);
-        if low {
-            posture::hold_posture(eid, 3.0);
-            l.slow(npc, SLOW_LOW, if quiet { HELD_MORTAL } else { HELD });
-        } else if !boss {
-            l.slow(npc, if quiet { SLOW_MORTAL } else { SLOW }, if quiet { HELD_MORTAL } else { HELD });
-            l.order = held::keep(npc);
-        }
+        l.keep_there(npc);
     }
     l.mark(npc, c.enter, v3_mul(axis, -1.0));
     if metal {
@@ -430,6 +488,41 @@ fn enter(
         "[pierce] IN side={side} arch={:?} zone={:?} dead={dead} quiet={quiet} low={low} first={first:.2} most={most:.2} through={:.2} stop={:?}\n",
         b.arch, c.zone, l.through, l.stop.depth()
     );
+    live(|s| s.sides[side] = Some(l));
+}
+
+/// How this person is still held by a blade that was left in them; nothing when it cannot be measured.
+pub fn hold_again(l: &Lodged, npc: &Handle, weapon: &Handle, t: &Retaken) -> Option<(Anchor, [f32; 4])> {
+    if t.side > 1 || is_in(t.side) || weapon.is_null() || t.depth < 0.02 || !r::b(npc, "IsAttached", &[]) {
+        return None;
+    }
+    let bone = l.bone_pose()?;
+    let (_, body) = effects::bones(npc)?;
+    Some((l.anchor.again(&body, bone)?, bone.1))
+}
+/// A hand takes back the blade it had left there: it slides in the same wound again, from where it is.
+pub fn resume(mut l: Lodged, npc: &Handle, weapon: &Handle, t: &Retaken, (anchor, turned): (Anchor, [f32; 4]), now: f64) {
+    let side = t.side;
+    l.dead |= is_dead(npc) || r::b(npc, "IsRagdolling", &[]);
+    l.weapon = melee::entity_id(weapon);
+    l.anchor = anchor;
+    (l.entry0, l.entry, l.axis, l.shift, l.pull) = (t.entry, t.entry, norm3(t.axis), [0.0; 3], [0.0; 3]);
+    (l.from, l.lean) = (l.dead.then_some((l.axis, turned)), STRAIGHT);
+    (l.sight, l.depth) = (Sight::default(), t.depth.clamp(0.03, l.most));
+    (l.begun, l.seen_at, l.slid_at, l.tense_at, l.grind_at, l.woken_at) = (now, now, now, now, now, now);
+    (l.spare_at, l.pose_at, l.burn_at) = (now, now + 0.40, now + 0.45);
+    blade_pose::clear_constraint(side as i32);
+    if !l.rail(side) {
+        return;
+    }
+    blade_pose::seat_penetration(side, t.wrist.0, t.wrist.1);
+    DROPPED[side].store(0, Relaxed);
+    IN[side].store(l.eid, Relaxed);
+    if !l.dead {
+        l.keep_there(npc);
+    }
+    feel(side, 0.60, 40.0);
+    cvr_host::log!("[bp] a blade taken back in a body: hand {side}, {:?}, dead {}, {:.2} m deep\n", l.zone, l.dead, l.depth);
     live(|s| s.sides[side] = Some(l));
 }
 
@@ -471,12 +564,18 @@ fn follow(player: &Handle, weapon: &Handle, npc: &Handle, side: usize, l: &mut L
     }
 
     // Where the wound went.
-    let slots = l.slots.lock();
-    let bone = (!slots.is_null()).then(|| crate::blade_natives::slot_frame(slots.instance, CName::hashed(BONES[l.bone]).0)).flatten();
     let body = effects::bones(npc).map(|(_, b)| b);
-    let Some(shift) = bone.zip(body).and_then(|(f, b)| l.anchor.moved(&b, (f.position(), f.orientation()))) else {
+    let Some((bone, moved)) = l.bone_pose().zip(body).and_then(|(f, b)| Some((f, l.anchor.moved(&b, f)?))) else {
         return Err(End::Gone("bone"));
     };
+    let mut shift = moved;
+    if l.dead {
+        let (axis, was) = l.from.get_or_insert((l.axis, bone.1));
+        l.lean = hold::leans(*axis, was, bone.1);
+        l.axis = qrot(l.lean, *axis);
+        let lever = sub3(l.entry0, l.anchor.from());
+        shift = v3_add(moved, sub3(qrot(l.lean, lever), lever));
+    }
     let leaned = if l.dead { 0.0 } else { bp::leaned(l.eid) };
     if hold::torn_away(l.dead, len3(sub3(shift, l.shift)), len3(shift) - leaned) {
         return Err(End::Gone("moved"));
@@ -526,6 +625,9 @@ fn follow(player: &Handle, weapon: &Handle, npc: &Handle, side: usize, l: &mut L
     }
     if !l.rail(side) {
         return Err(End::Gone("rail"));
+    }
+    if l.dead {
+        l.tow(side, npc, bone.0, &hand, now);
     }
     guards::mute_surface_hits(0.25);
     if l.quiet {

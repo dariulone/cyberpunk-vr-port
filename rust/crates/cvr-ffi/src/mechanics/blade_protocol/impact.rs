@@ -499,6 +499,13 @@ pub fn hit_corpse(npc: &Handle, point: [f32; 3], direction: [f32; 3], push: f32)
     true
 }
 
+/// The game puts a dead body to sleep where it lies: nothing moves it until it is a ragdoll again.
+pub fn wake_dead(npc: &Handle) {
+    if !npc.is_null() && !r::b(npc, "IsRagdolling", &[]) {
+        queue_force_ragdoll(npc);
+    }
+}
+
 /// Exact `impact.lua:251-263`: continuous gentle ragdoll shove from pushing a planted blade.
 pub fn shove(npc: &Handle, at: [f32; 3], push: [f32; 3]) -> bool {
     if npc.is_null() {

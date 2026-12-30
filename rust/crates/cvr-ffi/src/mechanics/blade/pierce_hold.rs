@@ -1,12 +1,12 @@
 //! How a blade sits in a body once it is in (`katana_penetration.lua`, Blade Protocol 0.9.33): how deep it can go, what
 //! the wound follows, what stops the tip behind the body. No game call in here: `pierce_live.rs` measures and acts.
 
-use super::pierce::BladeArchetype;
+use super::pierce::{quat_from_two_vectors, BladeArchetype};
 use super::pierce_body::{Contact, Span};
 use super::pierce_rules::Out;
 use super::vfx::BodyZone;
 use crate::mechanics::blade_protocol::corpse_cut::{Skeleton, V3};
-use crate::mechanics::blade_protocol::{closest_segments_st, dot3, len3, norm3, qrot, sub3, v3_add, v3_mul};
+use crate::mechanics::blade_protocol::{closest_segments_st, dot3, len3, norm3, qmul, qrot, sub3, v3_add, v3_mul};
 use cvr_rig::vrik::blade_pose::PenetrationEnd;
 
 /// Where a bone is and how it is turned.
@@ -92,6 +92,15 @@ impl Anchor {
         Some(Self { from, hold })
     }
 
+    /// The point it holds the body by, when the blade went in.
+    pub fn from(&self) -> V3 {
+        self.from
+    }
+    /// The same hold, counted from where the body is now.
+    pub fn again(&self, body: &Skeleton, bone: Pose) -> Option<Self> {
+        Some(Self { from: v3_add(self.from, self.moved(body, bone)?), hold: self.hold })
+    }
+
     /// How far the wound went since the blade entered.
     pub fn moved(&self, body: &Skeleton, bone: Pose) -> Option<V3> {
         let at = match self.hold {
@@ -103,6 +112,24 @@ impl Anchor {
         };
         Some(sub3(at, self.from))
     }
+}
+
+/// The most a dead body takes the blade round with it; past that it turns on the blade (cosine).
+const MOST_TURN: f32 = 0.906;
+
+/// How a blade that lay along `axis` when the bone was turned as `was` leans now with that dead body, without the turn
+/// about the blade itself.
+pub fn leans(axis: V3, was: &mut [f32; 4], bone: [f32; 4]) -> [f32; 4] {
+    let to = qrot(qmul(bone, back(*was)), axis);
+    let cos = dot3(axis, to);
+    if cos >= MOST_TURN {
+        return quat_from_two_vectors(axis, to);
+    }
+    let side = norm3(sub3(to, v3_mul(axis, cos)));
+    let most = v3_add(v3_mul(axis, MOST_TURN), v3_mul(side, (1.0 - MOST_TURN * MOST_TURN).sqrt()));
+    let lean = quat_from_two_vectors(axis, most);
+    *was = qmul(back(lean), bone);
+    lean
 }
 
 /// The body went without the blade: this far in one image, this far since the entry.
@@ -282,6 +309,33 @@ mod tests {
         let m = a.moved(&body, (bone, [0.0, 0.0, half, half])).unwrap();
         // The point 10 cm to the left of the bone ends up 10 cm behind it.
         assert!(len3(sub3(m, [0.10, -0.10, 0.0])) < 1e-3, "{m:?}");
+    }
+
+    #[test]
+    fn a_blade_taken_back_is_held_by_the_same_point() {
+        let body = standing();
+        let c = wound(&body, [0.0, 0.0, 1.35]);
+        let a = Anchor::new(&c, AHEAD, &body, ([0.10, 0.0, 1.35], STILL), true).unwrap();
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let lay = ([1.0, 2.0, 0.2], [0.0, 0.0, half, half]);
+        let again = a.again(&body, lay).unwrap();
+        assert!(len3(again.moved(&body, lay).unwrap()) < 1e-4, "it starts from there");
+        assert!(len3(sub3(v3_add(a.from(), a.moved(&body, lay).unwrap()), again.from())) < 1e-4);
+        let m = again.moved(&body, ([1.0, 2.0, 0.5], lay.1)).unwrap();
+        assert!(len3(sub3(m, [0.0, 0.0, 0.3])) < 1e-4, "{m:?}");
+    }
+
+    #[test]
+    fn a_dead_body_leans_the_blade_a_little_then_turns_on_it() {
+        let about_x = |deg: f32| [(deg.to_radians() * 0.5).sin(), 0.0, 0.0, (deg.to_radians() * 0.5).cos()];
+        let angle = |lean: [f32; 4]| dot3(AHEAD, qrot(lean, AHEAD)).clamp(-1.0, 1.0).acos().to_degrees();
+        let mut was = STILL;
+        assert!((angle(leans(AHEAD, &mut was, about_x(15.0))) - 15.0).abs() < 0.2);
+        assert!((angle(leans(AHEAD, &mut was, about_x(90.0))) - 25.0).abs() < 0.2, "a body that falls does not take the hand");
+        assert!((angle(leans(AHEAD, &mut was, about_x(80.0))) - 15.0).abs() < 0.3, "from there it comes back with it");
+        // About the blade itself, nothing.
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(angle(leans(AHEAD, &mut STILL.clone(), [0.0, half, 0.0, half])) < 0.1);
     }
 
     #[test]

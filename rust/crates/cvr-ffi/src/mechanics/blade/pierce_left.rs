@@ -8,7 +8,7 @@
 use super::pierce::PierceLeanSnapshot;
 use super::pierce_held as held;
 use super::pierce_hold::Reel;
-use super::pierce_live::{self as live, feel, is_dead, End, Lodged};
+use super::pierce_live::{self as live, feel, is_dead, End, Lodged, Retaken};
 use super::pierce_nail::{self as rules, Fate, Hung, Nail, Push, Pushes};
 use super::pierce_rules::{Out, Strike};
 use super::pierce_strike::strike;
@@ -102,6 +102,8 @@ static ENDED: AtomicU8 = AtomicU8::new(0);
 const LOST_IT: u8 = 1;
 const TAKEN: u8 = 2;
 static PUSHED: Mutex<Option<PushEvent>> = Mutex::new(None);
+/// By the hand that takes it back, when it holds it as it is there.
+static RETAKEN: Mutex<Option<Retaken>> = Mutex::new(None);
 
 fn left<R>(f: impl FnOnce(&mut Option<Left>) -> R) -> R {
     f(&mut LEFT.lock().unwrap_or_else(|e| e.into_inner()))
@@ -204,6 +206,10 @@ pub fn pushed(e: &PushEvent) {
     let mut p = PUSHED.lock().unwrap_or_else(|e| e.into_inner());
     let before = p.take().map_or((0.0, 0.0), |b| (b.sunk, b.moved));
     *p = Some(PushEvent { sunk: e.sunk + before.0, moved: e.moved + before.1, ..*e });
+}
+/// After `ended(true)`: the blade is still in them.
+pub fn resumed(t: Retaken) {
+    *RETAKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
 }
 pub fn ended(taken: bool) {
     ENDED.store(if taken { TAKEN } else { LOST_IT }, Relaxed);
@@ -466,6 +472,20 @@ impl Left {
         }
     }
 
+    /// The blade is in a hand again and still in them. `Some`: it could not be, and `end` does the rest.
+    fn resume(mut self, player: &Handle, weapon: &Handle, npc: &Handle, t: &Retaken, now: f64) -> Option<Self> {
+        let Some(held) = (!self.fell).then(|| live::hold_again(&self.l, npc, weapon, t)).flatten() else { return Some(self) };
+        if self.wall {
+            self.loosen(npc);
+        }
+        PINNED.store(0, Relaxed);
+        self.settle_death(player, npc, true, now);
+        self.unhang(npc, now);
+        self.l.mortal |= self.pending;
+        live::resume(self.l, npc, weapon, t, held, now);
+        None
+    }
+
     /// The blade is back in a hand, or gone.
     fn end(mut self, player: &Handle, weapon: &Handle, npc: &Handle, taken: bool, now: f64) {
         if self.wall && !npc.is_null() {
@@ -523,6 +543,13 @@ pub fn tick(player: &Handle, weapon: &Handle, now: f64) {
     }
     let end = ENDED.swap(0, Relaxed);
     if end != 0 {
+        let back = RETAKEN.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(t) = back.filter(|_| end == TAKEN && !npc.is_null()) {
+            match s.resume(player, weapon, &npc, &t, now) {
+                None => return,
+                Some(same) => s = same,
+            }
+        }
         s.end(player, weapon, &npc, end == TAKEN, now);
         return;
     }
