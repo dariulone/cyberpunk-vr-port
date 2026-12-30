@@ -7,6 +7,7 @@
 //! pistol is (VRHandHoldBody), the rest of it hanging from it and towed (VRCorpseHold); its ragdoll goes back to rest as
 //! a prop does. A PERSON'S PART a physics hand took is pulled by that part's own bones (cvr-rig's npc_grip). WEIGHT
 //! SLOWS THE PLAYER, and carrying a dead body is the game's own Carrying.
+use super::cut_piece;
 use super::people::NpcRef;
 use super::{add, conj, data, len, len2, mul, nat, nat_handle, qmul, qrot, sub, v4, vp, Frame, State, Q, V3};
 use crate::script_call::Value;
@@ -306,6 +307,8 @@ struct Seg {
     s: usize,
     a: V3,
     c: V3,
+    /// measured on the part itself: a cut-off piece
+    r: Option<f32>,
 }
 /// A ragdoll the hands have taken, by proxy.
 struct Ragdoll {
@@ -320,6 +323,8 @@ struct Ragdoll {
     seg_body: usize,
     seg_at: f64,
     kind: Option<String>,
+    /// a cut-off piece: no corpse's bones are its own
+    piece: bool,
 }
 /// A PERSON'S PART HELD (npc_grip): who, which part, where it stood from the controller when the grip closed.
 pub(super) struct NpcGrip {
@@ -960,6 +965,18 @@ fn corpse_radius(s: usize, r: Option<&mut Ragdoll>, along: Option<f32>) -> f32 {
     };
     radius * scale
 }
+fn seg_radius(seg: &Seg, r: Option<&mut Ragdoll>, along: Option<f32>) -> f32 {
+    seg.r.unwrap_or_else(|| corpse_radius(seg.s, r, along))
+}
+/// The capsule of a cut-off piece's own body, in that body's frame.
+fn piece_seg(proxy: u32, index: u32, pos: &V3, rot: &Q) -> Option<Seg> {
+    let shape = cut_piece::measure(pos, &|x| body_surface(proxy, index, x).filter(|p| p[3] >= 0.0).map(|p| super::f3(&p)))?;
+    let ci = conj(rot);
+    // held as a forearm, or in the palm as a head when it is no longer than it is wide
+    let s = if len(&sub(&shape.c, &shape.a)) > shape.r { 5 } else { 2 };
+    log!("[HandColl] a cut-off piece measured: {:.3} m long, r {:.3}\n", len(&sub(&shape.c, &shape.a)) + 2.0 * shape.r, shape.r);
+    Some(Seg { s, a: qrot(&ci, &sub(&shape.a, pos)), c: qrot(&ci, &sub(&shape.c, pos)), r: Some(shape.r) })
+}
 fn corpse_unhold(s: &mut State, side: usize) {
     if !s.carry.fast[side] {
         return;
@@ -1017,7 +1034,8 @@ fn corpse_hold_fast(s: &mut State, side: usize, rot: &Q, seg: usize, n: &V3, p: 
 /// in that way (asked from 40 cm out along it, so a palm already in the limb still finds its surface). b a point of the
 /// bone and u its way (world); sk the palm's skin in the drawn hand's frame (hp, hq).
 #[allow(clippy::too_many_arguments)]
-fn corpse_cloth(s: &mut State, side: usize, rec: &BodyRec, seg: usize, hp: &V3, hq: &Q, b: &V3, u: &V3, sk: &V3, along_cap: Option<f32>) -> Option<f32> {
+fn corpse_cloth(s: &mut State, side: usize, rec: &BodyRec, sg: &Seg, hp: &V3, hq: &Q, b: &V3, u: &V3, sk: &V3, along_cap: Option<f32>) -> Option<f32> {
+    let seg = sg.s;
     let w = add(hp, &qrot(hq, sk));
     // the way from the bone to the palm, across the bone
     let along = super::dot(&sub(&w, b), u);
@@ -1034,7 +1052,7 @@ fn corpse_cloth(s: &mut State, side: usize, rec: &BodyRec, seg: usize, hp: &V3, 
     let ca = super::dot(&cc, u);
     let flesh = len(&sub(&cc, &mul(u, ca)));
     // the body under the palm is not always the bone's own (a hand at an ankle has the foot's box)
-    let base = corpse_radius(seg, s.carry.ragdolls.get_mut(&rec.proxy), along_cap);
+    let base = seg_radius(sg, s.carry.ragdolls.get_mut(&rec.proxy), along_cap);
     if flesh < base * CORPSE_FLESH_LEAST || flesh > base * CORPSE_FLESH_MOST {
         log!(
             "[HandColl] the dead body's bone {} toward the {} palm: a surface {:.3} m off it is not its own ({:.3} expected): {:.3} taken\n",
@@ -1081,24 +1099,29 @@ fn corpse_grasp(s: &mut State, side: usize, rec_ref: &RecRef, pos: &V3, rot: &Q,
         let r = rec_ref.borrow();
         (r.proxy, r.body.instance as usize, r.index)
     };
-    let _ = index;
     if !s.carry.ragdolls.contains_key(&proxy) {
         return;
     }
     let Some(hl) = s.carry.hold[side].as_ref().map(|h| h.l) else { return };
     let ci = conj(rot);
-    let stale = {
+    let (piece, stale) = {
         let r = &s.carry.ragdolls[&proxy];
-        r.seg.is_none() || r.seg_body != body_id || now - r.seg_at >= CORPSE_CAP_EVERY
+        let old = now - r.seg_at >= CORPSE_CAP_EVERY;
+        // a piece keeps the shape it was measured with; one that gave none is asked again, not every frame
+        (r.piece, r.seg_body != body_id || if r.piece { r.seg.is_none() && old } else { r.seg.is_none() || old })
     };
-    if stale {
+    if stale && piece {
+        let seg = piece_seg(proxy, index, pos, rot);
+        let r = s.carry.ragdolls.get_mut(&proxy).expect("checked");
+        (r.seg, r.seg_body, r.seg_at) = (seg, body_id, now);
+    } else if stale {
         if let Some(p) = corpse_slots(&s.carry.ragdolls[&proxy]) {
             let w = qrot(rot, &hl);
             if let Some((sg, _, _)) = corpse_nearest(&p, &add(pos, &w)) {
                 let b = super::people::BONES[sg];
                 let (a, c) = (p[b.0 - 1].expect("nearest has both"), p[b.1 - 1].expect("nearest has both"));
                 let r = s.carry.ragdolls.get_mut(&proxy).expect("checked");
-                r.seg = Some(Seg { s: sg, a: qrot(&ci, &sub(&a, pos)), c: qrot(&ci, &sub(&c, pos)) });
+                r.seg = Some(Seg { s: sg, a: qrot(&ci, &sub(&a, pos)), c: qrot(&ci, &sub(&c, pos)), r: None });
                 r.seg_body = body_id;
                 r.seg_at = now;
             }
@@ -1149,9 +1172,9 @@ fn corpse_grasp(s: &mut State, side: usize, rec_ref: &RecRef, pos: &V3, rot: &Q,
             let sk = palm_skin(s, side);
             let r = {
                 let rec = rec_ref.borrow();
-                corpse_cloth(s, side, &rec, seg.s, &hp, &hq, &add(&w, pos), &dw, &sk, cap_along)
+                corpse_cloth(s, side, &rec, &seg, &hp, &hq, &add(&w, pos), &dw, &sk, cap_along)
             }
-            .unwrap_or_else(|| corpse_radius(seg.s, s.carry.ragdolls.get_mut(&proxy), cap_along) + CORPSE_CLOTH[seg.s]);
+            .unwrap_or_else(|| seg_radius(&seg, s.carry.ragdolls.get_mut(&proxy), cap_along) + CORPSE_CLOTH[seg.s]);
             if let Some(h) = s.carry.hold[side].as_mut() {
                 h.cap_r = Some(r);
             }
@@ -1164,7 +1187,7 @@ fn corpse_grasp(s: &mut State, side: usize, rec_ref: &RecRef, pos: &V3, rot: &Q,
     let mut cap_r = match (seat_on, two, cap_held) {
         (true, _, Some(r)) => r,
         (false, false, Some(r)) => r,
-        _ => corpse_radius(seg.s, s.carry.ragdolls.get_mut(&proxy), cap_along),
+        _ => seg_radius(&seg, s.carry.ragdolls.get_mut(&proxy), cap_along),
     };
     // held round, a little wider than the part: the fingers lie round its clothes, not in them
     if style != 4 {
@@ -1215,7 +1238,14 @@ fn ragdoll_taken(s: &mut State, rec: &RecRef, p: &V3, at: Option<&V3>) {
     if !s.carry.ragdolls.contains_key(&proxy) {
         let e = ragdoll_person(p);
         let id = super::entity_hash(&e);
-        s.carry.ragdolls.insert(proxy, Ragdoll { still: 0.0, next: 0.0, id, frozen: false, resting: false, check: None, looked: None, seg: None, seg_body: 0, seg_at: -1.0, kind: None });
+        let mut r = Ragdoll { still: 0.0, next: 0.0, id, frozen: false, resting: false, check: None, looked: None, seg: None, seg_body: 0, seg_at: -1.0, kind: None, piece: false };
+        let bodies = cvr_rig::vrik::debug_view::pick::proxy_bodies(proxy);
+        let off = at.and_then(|x| corpse_slots(&r).and_then(|ps| corpse_nearest(&ps, x))).map(|f| f.1);
+        if cut_piece::is_piece(bodies, off) {
+            r.piece = true;
+            r.id = None;
+        }
+        s.carry.ragdolls.insert(proxy, r);
     }
     let r = s.carry.ragdolls.get_mut(&proxy).expect("inserted");
     if r.frozen {
@@ -1241,9 +1271,10 @@ fn ragdoll_taken(s: &mut State, rec: &RecRef, p: &V3, at: Option<&V3>) {
         3..=8 => "arm",
         _ => "leg",
     });
+    let part = if s.carry.ragdolls[&proxy].piece { Some("cut-off piece") } else { part };
     let mut r = rec.borrow_mut();
     r.corpse_part = part;
-    r.limb_hang = part.is_some_and(|p| p != "trunk");
+    r.limb_hang = found.is_some_and(|f| f.0 != 0);
     log!(
         "[HandColl] a body lying dead taken by the {} ({} m off its bones), {:.1} kg in the hand: {}\n",
         part.unwrap_or("unknown part"),

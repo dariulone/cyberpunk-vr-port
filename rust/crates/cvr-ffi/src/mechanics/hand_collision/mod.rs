@@ -18,6 +18,7 @@
 //! things and their marks (GLOVES_LOOSE), and the carried things' Debug Draw boxes (a CET mod's DebugDraw, not in
 //! this build). Main's test hooks (GetMod(...).traceGrasp, canGrabNear, graspState, tune) have no caller here.
 mod carry;
+mod cut_piece;
 mod data;
 mod hair;
 mod people;
