@@ -37,6 +37,10 @@ pub struct Person {
     pub b: [f32; 3],
     pub r: f32,
     pub owner: i32,
+    /// the person's EntityID hash and the capsule's name (cvr_physhands::people_touch's part), 0 unknown: on every
+    /// capsule, the shins and feet too (owner is 0 there)
+    pub entity: u64,
+    pub part: u8,
 }
 #[derive(Clone, Copy)]
 pub struct People {
@@ -44,7 +48,7 @@ pub struct People {
     pub n: i32,
     pub at: u64,
 }
-const PEOPLE0: People = People { c: [Person { a: [0.0; 3], b: [0.0; 3], r: 0.0, owner: 0 }; MOST_PEOPLE], n: 0, at: 0 };
+const PEOPLE0: People = People { c: [Person { a: [0.0; 3], b: [0.0; 3], r: 0.0, owner: 0, entity: 0, part: 0 }; MOST_PEOPLE], n: 0, at: 0 };
 /// script thread
 pub static mut people_staged: People = PEOPLE0;
 pub static PEOPLE: Seq<People> = Seq::new(PEOPLE0);
@@ -62,6 +66,8 @@ pub unsafe fn own_body(a: P) -> bool {
 pub struct PeopleNear {
     pub s: [NearShape; MOST_BODIES],
     pub owner: [i32; MOST_BODIES],
+    pub entity: [u64; MOST_BODIES],
+    pub part: [u8; MOST_BODIES],
     pub meets: [u8; MOST_BODIES],
     pub simulates: [u8; MOST_BODIES],
     pub n: usize,
@@ -72,6 +78,8 @@ pub struct PeopleNear {
 const PEOPLE_NEAR0: PeopleNear = PeopleNear {
     s: [NearShape::ZERO; MOST_BODIES],
     owner: [0; MOST_BODIES],
+    entity: [0; MOST_BODIES],
+    part: [0; MOST_BODIES],
     meets: [0; MOST_BODIES],
     simulates: [0; MOST_BODIES],
     n: 0,
@@ -88,6 +96,10 @@ const PEOPLE_NEAR0: PeopleNear = PeopleNear {
 /// physics thread
 pub static mut person_near: [NearShape; MOST_BODIES] = [NearShape::ZERO; MOST_BODIES];
 pub static mut person_owner: [i32; MOST_BODIES] = [0; MOST_BODIES];
+pub static mut person_entity: [u64; MOST_BODIES] = [0; MOST_BODIES];
+pub static mut person_part: [u8; MOST_BODIES] = [0; MOST_BODIES];
+/// the scene's place in the game's world the shapes above are posed against
+pub static mut person_origin: [f32; 3] = [0.0; 3];
 pub static mut person_meets: [u8; MOST_BODIES] = [0; MOST_BODIES];
 pub static mut person_simulates: [u8; MOST_BODIES] = [0; MOST_BODIES];
 pub static mut person_near_n: usize = 0;
@@ -160,11 +172,11 @@ pub unsafe fn people_step(origin: &[f32; 3], s: &Settings, hands_wanted: bool) {
             park_person(i);
             continue;
         }
-        let (ca, cb, mut cr, owner, mut meets) = if own {
-            (shown.c[j].a, shown.c[j].b, shown.c[j].r, SELF_OWNER, shown.c[j].meets)
+        let (ca, cb, mut cr, owner, mut meets, entity, part) = if own {
+            (shown.c[j].a, shown.c[j].b, shown.c[j].r, SELF_OWNER, shown.c[j].meets, 0, 0)
         } else {
             let c = p.as_ref().map_or(Default::default(), |p| p.c[i]);
-            (c.a, c.b, c.r, c.owner, 3u8)
+            (c.a, c.b, c.r, c.owner, 3u8, c.entity, c.part)
         };
         let mut filter = [0u32; 4];
         if own {
@@ -278,6 +290,8 @@ pub unsafe fn people_step(origin: &[f32; 3], s: &Settings, hands_wanted: bool) {
         e.bounds = world_bounds_fn().map_or(Default::default(), |f| f(e.geometry_ptr(), &e.pose, 1.0));
         e.kind = px::GEOM_CAPSULE;
         snap.owner[m] = owner;
+        snap.entity[m] = entity;
+        snap.part[m] = part;
         snap.meets[m] = meets;
         snap.simulates[m] = if filter.iter().any(|w| *w != 0) { meets } else { 0 };
         m += 1;
@@ -286,16 +300,20 @@ pub unsafe fn people_step(origin: &[f32; 3], s: &Settings, hands_wanted: bool) {
     snap.at = tick_ms();
     person_near[..m].copy_from_slice(&snap.s[..m]);
     person_owner[..m].copy_from_slice(&snap.owner[..m]);
+    person_entity[..m].copy_from_slice(&snap.entity[..m]);
+    person_part[..m].copy_from_slice(&snap.part[..m]);
     person_meets[..m].copy_from_slice(&snap.meets[..m]);
     person_simulates[..m].copy_from_slice(&snap.simulates[..m]);
+    person_origin = *origin;
     person_near_n = m;
     snap.origin = *origin;
     snap.self_frame = if step_pose_inputs.frame.tracking.valid { step_pose_inputs.frame.tracking } else { step_pose_inputs.frame.entity };
     PEOPLE_NEAR.write(snap);
 }
 
-/// SetPerson: capsule `index` of the people near the hands (the game's world), its radius and owner. Script thread.
-pub unsafe fn set_person(index: usize, a: &[f32; 3], b: &[f32; 3], radius: f32, owner: i32) -> bool {
+/// SetPerson: capsule `index` of the people near the hands (the game's world), its radius and owner, the person's
+/// EntityID hash and the capsule's part (people_touch's names; 0 unknown). Script thread.
+pub unsafe fn set_person(index: usize, a: &[f32; 3], b: &[f32; 3], radius: f32, owner: i32, entity: u64, part: u8) -> bool {
     if index >= MOST_PEOPLE || !(a[0] + a[1] + a[2] + b[0] + b[1] + b[2] + radius).is_finite() {
         return false;
     }
@@ -304,6 +322,8 @@ pub unsafe fn set_person(index: usize, a: &[f32; 3], b: &[f32; 3], radius: f32, 
     c.b = *b;
     c.r = radius;
     c.owner = owner.max(0);
+    c.entity = entity;
+    c.part = part;
     true
 }
 /// SetPeople: the count of them, committed. Script thread.

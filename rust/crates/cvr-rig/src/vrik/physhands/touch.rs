@@ -54,24 +54,24 @@ pub const TOUCH_WORLD: i32 = 0;
 pub const TOUCH_PEOPLE: i32 = 1;
 pub const TOUCH_ALL: i32 = 2;
 
-fn apart(p: &[f32; 3], reach: f32, e: &NearShape) -> bool {
+pub(super) fn apart(p: &[f32; 3], reach: f32, e: &NearShape) -> bool {
     (0..3).any(|k| p[k] + reach < e.bounds.lo[k] || p[k] - reach > e.bounds.hi[k])
 }
-fn gptr<T>(g: &T) -> *const c_void {
+pub(super) fn gptr<T>(g: &T) -> *const c_void {
     (g as *const T).cast()
 }
-fn palm_pose(side: usize, at: &PxTransform) -> PxTransform {
+pub(super) fn palm_pose(side: usize, at: &PxTransform) -> PxTransform {
     // SAFETY: physics-thread state, read.
     let r = qrot(&at.q, unsafe { &made_centre[side] });
     PxTransform { q: at.q, p: [at.p[0] + r[0], at.p[1] + r[1], at.p[2] + r[2]] }
 }
-unsafe fn grown_box(side: usize, grow: f32) -> BoxGeometry {
+pub(super) unsafe fn grown_box(side: usize, grow: f32) -> BoxGeometry {
     BoxGeometry { kind: px::GEOM_BOX, half: [made_half[side][0] + grow, made_half[side][1] + grow, made_half[side][2] + grow] }
 }
-fn box_reach(b: &BoxGeometry) -> f32 {
+pub(super) fn box_reach(b: &BoxGeometry) -> f32 {
     (b.half[0] * b.half[0] + b.half[1] * b.half[1] + b.half[2] * b.half[2]).sqrt()
 }
-fn deep(r: Option<([f32; 3], f32)>) -> Option<([f32; 3], f32)> {
+pub(super) fn deep(r: Option<([f32; 3], f32)>) -> Option<([f32; 3], f32)> {
     r.filter(|(_, d)| *d > 0.0)
 }
 

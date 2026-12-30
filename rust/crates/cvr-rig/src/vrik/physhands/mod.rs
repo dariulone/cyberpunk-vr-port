@@ -32,6 +32,7 @@ pub mod hold;
 pub mod loose;
 pub mod near;
 pub mod people;
+pub mod people_touch;
 pub mod pose;
 pub mod px;
 pub mod seq;

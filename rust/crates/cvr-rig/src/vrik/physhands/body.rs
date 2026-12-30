@@ -799,6 +799,8 @@ pub unsafe fn steer(side: usize, to: &PxTransform, dt: f32, s: &Settings, put: b
     if touching {
         TOUCHED_STEPS[side].fetch_add(1, Relaxed);
     }
+    // who the hand is on, for another mod (people_touch.rs): every step, touching or not
+    super::people_touch::people_touch_step(side, &now);
     // ON THE WORLD OR ON A LOOSE THING. Pressed on a table the hand leans soft and turns little, so it lies still; on a
     // cup it pushes with a hand's force at the hand's own pace.
     let world = touching && touches_world(side, &now, s, TOUCH_ALL, Some(&mut motor_probes[side].touch));
